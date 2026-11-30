@@ -6,6 +6,10 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+### 🐛 Bug Fixes / 问题修复
+
+- Fix a buffer lifetime issue in macOS process CPU, memory, and thread sampling. / 修复 macOS 采集进程 CPU、内存和线程数时的缓冲区生命周期问题。
+
 ## [v3.0.0-beta.30] - 2026-11-24
 
 ### 🐛 Bug Fixes / 问题修复
