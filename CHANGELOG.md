@@ -6,13 +6,23 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
-### 🐛 Bug Fixes / 问题修复
+## [v3.0.0] - 2026-11-30
+
+### ⚠️ Breaking Changes / 破坏性变更
+
+- **Breaking:** First general-availability release of WuKongIM v3. Docker tags `latest`, `3`, and `3.0` now point to `3.0.0`. WuKongIM v3 uses a cluster-native storage layout, 256-hash-slot architecture, and `wukongim.toml` configuration; v2 clusters require an offline backup and `wkcli migrate` before upgrading and cannot roll back in place. / **破坏性变更**：WuKongIM v3 首个正式版发布，Docker 的 `latest`、`3` 与 `3.0` 标签现切换至 `3.0.0`。v3 采用集群原生存储格式、256 哈希槽架构及 `wukongim.toml` 配置，v2 集群需先停机备份并通过 `wkcli migrate` 离线迁移，不支持原地回滚。
 
 - **Breaking:** Disabled Manager authentication now closes the management APIs and MCP endpoint. The browser shows setup instructions. Configure Manager users and JWT authentication before upgrading scripts that use these endpoints. / **兼容性变更**：关闭 Manager 认证后，管理 API 与 MCP 入口均拒绝访问，浏览器显示启用指引。依赖这些入口的脚本需先配置管理账号和 JWT 认证。
+
+### 🐛 Bug Fixes / 问题修复
 
 - Fix Manager realtime monitor PromQL false alerts and >100% ratios by excluding zero-capacity pools, normal diagnostic sampling skips (`sampled_out`), and benign delivery/presence result labels, using `max` for cluster-wide node lifecycle/freshness gauges, and widening chart Y-axis labels to avoid clipping. / 修复 Manager 实时监控 PromQL 误报与超 100% 占比问题：过滤容量为 0 的无界队列/工作池、排除正常的诊断采样跳过（`sampled_out`）以及投递/在线状态维护的成功结果标签，对集群级节点状态/健康指标改用 `max` 聚合，并加宽图表 Y 轴避免数值裁切。
 
 - Fix a buffer lifetime issue in macOS process CPU, memory, and thread sampling. / 修复 macOS 采集进程 CPU、内存和线程数时的缓冲区生命周期问题。
+
+### ⬆️ Upgrade Notes / 升级说明
+
+- Upgrading from `v3.0.0-beta.*`: back up data directories and configure Manager users and JWT authentication if your tooling calls Manager APIs or `/mcp`. Once every node runs a version with durable Channel authority promises (`cluster.channel_promise.activated`), rolling back to earlier beta versions is not supported. / 从 `v3.0.0-beta.*` 升级：请先备份数据目录；若脚本调用管理 API 或 `/mcp`，请先启用 Manager 账号和 JWT 认证。所有节点升级并自动激活持久 Channel authority promise（`cluster.channel_promise.activated`）后，不支持回滚至更早的 beta 版本。
 
 ## [v3.0.0-beta.30] - 2026-11-24
 
