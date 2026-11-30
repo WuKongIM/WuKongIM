@@ -35,18 +35,29 @@ and the exact protected control revision in `WuKongIM/packages`.
 
 ## Signed native package publication
 
-Prereleases use the `preview` channel. Stable publication remains disabled
-until the package repository's required storage and signing prerequisites are
-fulfilled. Do not publish stable versions into preview or report complete
-delivery while their applicable channel is unavailable.
+Prereleases use the `preview` channel. Stable releases (`X.Y.Z` without a
+prerelease suffix) use the `stable` channel — never publish stable versions
+into `preview`, and never report complete delivery while the applicable channel
+is unavailable or unverified.
+
+Until object-storage + CDN hosting is provisioned, `WuKongIM/packages` supports
+publishing a sealed stable release alongside the active preview snapshot on
+GitHub Pages within the existing 750 MiB total site limit
+(`manifests/stable-pages.json`). Stable private signing subkeys stay on the
+operator's workstation and never enter GitHub-hosted CI. Once enabled,
+`https://packages.githubim.com/repo` installs the `stable` repository by
+default and `https://packages.githubim.com/repo-preview` installs `preview`.
 
 The native workflows currently require explicit dispatch; pushing a source
-tag does not run them. A release operator must complete the following sequence
-as part of the same release task:
+tag does not run them. A release operator must complete the applicable sequence
+below as part of the same release task:
+
+### Preview (`vX.Y.Z-prerelease`)
 
 1. Run `source-release-preflight.yml` in `WuKongIM/packages` from `main`, with
-   the exact numeric source Release ID. Require successful checksum, immutable
-   identity, provenance, and package metadata validation.
+   the exact numeric source Release ID (`source_channel=preview`). Require
+   successful checksum, immutable identity, provenance, and package metadata
+   validation.
 2. Read the live `https://packages.githubim.com/status.json`, then validate its
    immutable audit Release before selecting it as the base. Check retention
    and capacity; complete any required retirement before adding a version.
@@ -70,6 +81,36 @@ as part of the same release task:
    snapshot, deploys the complete repository, and verifies target-version
    downloads on Ubuntu, Debian, Rocky Linux, and AlmaLinux. New-release
    publication also requires installed CLI acceptance on all four distributions.
+   If `manifests/stable-pages.json` is enabled, update its
+   `preview_audit_release_id` after sealing preview and run
+   `native-package-stable-pages-publish.yml` so live `stable` is preserved.
+
+### Stable on GitHub Pages (`vX.Y.Z`)
+
+1. Ensure the `WuKongIM/packages` tag rulesets cover
+   `refs/tags/native-package-stable-r*` (create-only bypass for the Publisher
+   App; immutability without bypass).
+2. Run `source-release-preflight.yml` in `WuKongIM/packages` from `main` with
+   the exact numeric source Release ID and `source_channel=stable`.
+3. On the operator workstation holding the stable signing subkeys, build,
+   locally sign (in the pinned offline toolchain container), verify, and
+   archive the candidate with `scripts/build-stable-local-candidate.py`.
+4. Reserve an empty numeric stable draft via
+   `native-package-stable-audit-draft.yml`, bind
+   `native-package-stable-r<audit_id>` with
+   `scripts/bind-audit-release.py --channel stable`, and seal the exact
+   candidate archive and receipt into that immutable Release with
+   `scripts/seal-audit-release.py --channel stable`.
+5. Review and merge `manifests/stable-pages.json` (`enabled: true`,
+   `status: "ready"`) pinning the current `preview_audit_release_id` and exact
+   sealed stable audit metadata.
+6. Dispatch `native-package-stable-pages-publish.yml` from that exact merged
+   `main` SHA and `stable_audit_release_id`. Wait for all jobs — including
+   offline dual-channel cryptographic verification, 750 MiB composite Pages
+   deployment, public exact-byte checks (`/repo`, `/repo-preview`,
+   `/stable-status.json`, `/apt/dists/stable/InRelease`,
+   `/rpm/stable/el/9/x86_64/mirrorlist`), and four-distribution clean client +
+   installed CLI + `/repo` execution acceptance — to succeed.
 
 Never copy signing credentials into the source repository or bypass signed
 metadata verification. Recover only the exact matching draft or immutable
