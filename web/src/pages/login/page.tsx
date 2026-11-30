@@ -11,7 +11,6 @@ import {
   UserRound,
 } from "lucide-react"
 import { useIntl } from "react-intl"
-import { useNavigate } from "react-router-dom"
 
 import { DocumentTitle } from "@/app/document-title"
 import { useAuthStore } from "@/auth/auth-store"
@@ -19,7 +18,6 @@ import { LocaleSwitcher } from "@/components/i18n/locale-switcher"
 import { ThemeSwitcher } from "@/components/theme/theme-switcher"
 import { Button } from "@/components/ui/button"
 import { getManagerLoginInfo, ManagerApiError, type ManagerLoginCredentials } from "@/lib/manager-api"
-import { defaultAppPath } from "@/lib/navigation"
 
 function getLoginError(intl: ReturnType<typeof useIntl>, error: unknown) {
   if (error instanceof ManagerApiError) {
@@ -126,7 +124,6 @@ function ManagerPreview() {
 export function LoginPage() {
   const intl = useIntl()
   const login = useAuthStore((state) => state.login)
-  const navigate = useNavigate()
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
   const [isPasswordVisible, setIsPasswordVisible] = useState(false)
@@ -160,7 +157,6 @@ export function LoginPage() {
 
     try {
       await login({ username, password })
-      navigate(defaultAppPath, { replace: true })
     } catch (error) {
       const loginError = getLoginError(intl, error)
       setErrorMessage(loginError.message)

@@ -118,6 +118,9 @@ func (s *Suite) StartPreparedCluster(specs []NodeSpec) *StartedCluster {
 		spec.Env = append(envFromConfig(rendered), spec.Env...)
 		process := &NodeProcess{Spec: spec, BinaryPath: s.binaryPath}
 		require.NoError(s.t, process.Start())
+		if usesDefaultManagerAuth(spec) {
+			registerDefaultManagerAuthHost(s.t, spec.ManagerAddr)
+		}
 		cluster.Nodes = append(cluster.Nodes, StartedNode{Spec: spec, Process: process})
 	}
 	return cluster
