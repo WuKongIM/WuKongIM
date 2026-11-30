@@ -15,6 +15,7 @@ vi.mock("@/lib/manager-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/manager-api")>()
   return {
     ...actual,
+    getManagerAuthStatus: async () => ({ auth_enabled: true }),
     getOverview: (...args: unknown[]) => getOverviewMock(...args),
     getNodes: (...args: unknown[]) => getNodesMock(...args),
   }

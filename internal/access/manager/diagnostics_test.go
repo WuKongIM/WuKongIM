@@ -189,11 +189,11 @@ func TestManagerDiagnosticsEventsFiltersPhysicalSlotAndReturnsDecisionContext(t 
 }
 
 func TestManagerDiagnosticsEventsRejectsPhysicalSlotOverflow(t *testing.T) {
-	srv := New(Options{})
+	srv := authenticatedManagerHandler(t, Options{})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/diagnostics/events?slot_id=4294967296", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want bad request; body=%s", rec.Code, rec.Body.String())
@@ -250,10 +250,10 @@ func TestManagerDiagnosticsTrackingRoutesRequireWritePermission(t *testing.T) {
 
 func TestManagerDiagnosticsMessageSupportsExactlyOneStableSelector(t *testing.T) {
 	var received managementusecase.DiagnosticsQueryRequest
-	srv := New(Options{Management: managerNodesStub{diagnosticsReqSink: &received}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{diagnosticsReqSink: &received}})
 
 	client := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(client, httptest.NewRequest(http.MethodGet, "/manager/diagnostics/message?client_msg_no=client-a&node_id=2&limit=40", nil))
+	srv.ServeHTTP(client, httptest.NewRequest(http.MethodGet, "/manager/diagnostics/message?client_msg_no=client-a&node_id=2&limit=40", nil))
 	if client.Code != http.StatusOK {
 		t.Fatalf("client selector status=%d body=%s", client.Code, client.Body.String())
 	}
@@ -263,7 +263,7 @@ func TestManagerDiagnosticsMessageSupportsExactlyOneStableSelector(t *testing.T)
 
 	received = managementusecase.DiagnosticsQueryRequest{}
 	channel := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(channel, httptest.NewRequest(http.MethodGet, "/manager/diagnostics/message?channel_key=room-a%3A2&message_seq=18446744073709551615", nil))
+	srv.ServeHTTP(channel, httptest.NewRequest(http.MethodGet, "/manager/diagnostics/message?channel_key=room-a%3A2&message_seq=18446744073709551615", nil))
 	if channel.Code != http.StatusOK {
 		t.Fatalf("channel selector status=%d body=%s", channel.Code, channel.Body.String())
 	}
@@ -274,7 +274,7 @@ func TestManagerDiagnosticsMessageSupportsExactlyOneStableSelector(t *testing.T)
 
 func TestManagerDiagnosticsMessageRejectsAmbiguousOrIncompleteSelector(t *testing.T) {
 	var received managementusecase.DiagnosticsQueryRequest
-	srv := New(Options{Management: managerNodesStub{diagnosticsReqSink: &received}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{diagnosticsReqSink: &received}})
 	paths := []string{
 		"/manager/diagnostics/message",
 		"/manager/diagnostics/message?channel_key=room-a%3A2",
@@ -285,7 +285,7 @@ func TestManagerDiagnosticsMessageRejectsAmbiguousOrIncompleteSelector(t *testin
 	}
 	for _, path := range paths {
 		recorder := httptest.NewRecorder()
-		srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("path=%s status=%d body=%s", path, recorder.Code, recorder.Body.String())
 		}

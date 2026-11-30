@@ -75,11 +75,12 @@ func TestPluginLifecycleManagerConfigRestartAndUninstall(t *testing.T) {
 }
 
 type lifecycleHarness struct {
-	app         *appv2.App
-	node        *cluster.Node
-	managerAddr string
-	pluginPath  string
-	recordPath  string
+	app          *appv2.App
+	node         *cluster.Node
+	managerAddr  string
+	managerToken string
+	pluginPath   string
+	recordPath   string
 }
 
 type lifecycleRecord struct {
@@ -143,6 +144,18 @@ func startLifecycleHarness(tb testing.TB) *lifecycleHarness {
 		Gateway: appv2.GatewayConfig{SendTimeout: time.Second},
 		Manager: appv2.ManagerConfig{
 			ListenAddr: freeTCPAddr(tb),
+			AuthOn:     true,
+			JWTSecret:  "plugin-lifecycle-manager-secret",
+			JWTIssuer:  "wukongim-manager",
+			JWTExpire:  time.Hour,
+			Users: []appv2.ManagerUserConfig{{
+				Username: "admin",
+				Password: "secret",
+				Permissions: []appv2.ManagerPermissionConfig{{
+					Resource: "*",
+					Actions:  []string{"*"},
+				}},
+			}},
 		},
 		Plugin: appv2.PluginConfig{
 			Enable:                true,
@@ -181,7 +194,24 @@ func startLifecycleHarness(tb testing.TB) *lifecycleHarness {
 	require.NoError(tb, app.Start(startCtx))
 	started = true
 	h.waitPluginReady(tb)
+	h.managerToken = h.loginManager(tb)
 	return h
+}
+
+func (h *lifecycleHarness) loginManager(tb testing.TB) string {
+	tb.Helper()
+	resp, err := http.Post("http://"+h.managerAddr+"/manager/login", "application/json", bytes.NewBufferString(`{"username":"admin","password":"secret"}`))
+	require.NoError(tb, err)
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	require.NoError(tb, err)
+	require.Equalf(tb, http.StatusOK, resp.StatusCode, "manager login response: %s", respBody)
+	var out struct {
+		AccessToken string `json:"access_token"`
+	}
+	require.NoError(tb, json.Unmarshal(respBody, &out))
+	require.NotEmpty(tb, out.AccessToken)
+	return out.AccessToken
 }
 
 func buildLifecyclePlugin(tb testing.TB, outputPath string) {
@@ -207,6 +237,7 @@ func (h *lifecycleHarness) updateConfig(tb testing.TB, body string) {
 	req, err := http.NewRequest(http.MethodPut, "http://"+h.managerAddr+"/manager/nodes/1/plugins/"+lifecyclePluginNo+"/config", bytes.NewBufferString(body))
 	require.NoError(tb, err)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+h.managerToken)
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(tb, err)
 	defer resp.Body.Close()
@@ -217,7 +248,11 @@ func (h *lifecycleHarness) updateConfig(tb testing.TB, body string) {
 
 func (h *lifecycleHarness) restart(tb testing.TB) {
 	tb.Helper()
-	resp, err := http.Post("http://"+h.managerAddr+"/manager/nodes/1/plugins/"+lifecyclePluginNo+"/restart", "application/json", nil)
+	req, err := http.NewRequest(http.MethodPost, "http://"+h.managerAddr+"/manager/nodes/1/plugins/"+lifecyclePluginNo+"/restart", nil)
+	require.NoError(tb, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+h.managerToken)
+	resp, err := http.DefaultClient.Do(req)
 	require.NoError(tb, err)
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(resp.Body)
@@ -229,6 +264,7 @@ func (h *lifecycleHarness) uninstall(tb testing.TB) {
 	tb.Helper()
 	req, err := http.NewRequest(http.MethodDelete, "http://"+h.managerAddr+"/manager/nodes/1/plugins/"+lifecyclePluginNo, nil)
 	require.NoError(tb, err)
+	req.Header.Set("Authorization", "Bearer "+h.managerToken)
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(tb, err)
 	defer resp.Body.Close()
@@ -239,7 +275,10 @@ func (h *lifecycleHarness) uninstall(tb testing.TB) {
 
 func (h *lifecycleHarness) pluginDetail(tb testing.TB) lifecyclePluginDetail {
 	tb.Helper()
-	resp, err := http.Get("http://" + h.managerAddr + "/manager/nodes/1/plugins/" + lifecyclePluginNo)
+	req, err := http.NewRequest(http.MethodGet, "http://"+h.managerAddr+"/manager/nodes/1/plugins/"+lifecyclePluginNo, nil)
+	require.NoError(tb, err)
+	req.Header.Set("Authorization", "Bearer "+h.managerToken)
+	resp, err := http.DefaultClient.Do(req)
 	require.NoError(tb, err)
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(resp.Body)

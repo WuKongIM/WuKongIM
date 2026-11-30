@@ -1842,6 +1842,12 @@ specification, runbook, report, or module documentation; link to them when neede
 
 ## Operations and data safety
 
+- The Manager browser console verifies server authentication before mounting its
+  login form or any management page. When disabled, show setup instructions
+  even for direct backup links and browsers with a previously saved session.
+  Only `GET /manager/auth-status` remains registered on the Manager listener.
+  All management API operations, including the MCP transport, are denied.
+
 - Backup node RPC v2 carries explicit repository references, never credential
   ciphertext. Each target resolves the complete repository identity and exact
   credential revision from its local Controller mirror before any effect.

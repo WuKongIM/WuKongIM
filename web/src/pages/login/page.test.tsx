@@ -15,6 +15,7 @@ vi.mock("@/lib/manager-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/manager-api")>()
   return {
     ...actual,
+    getManagerAuthStatus: async () => ({ auth_enabled: true }),
     getManagerLoginInfo: (...args: unknown[]) => getManagerLoginInfoMock(...args),
     loginManager: (...args: unknown[]) => loginManagerMock(...args),
   }
@@ -48,7 +49,7 @@ test("submits credentials and redirects to the cluster live monitor on success",
 
   await user.type(await screen.findByLabelText(/username/i), "admin")
   await user.type(screen.getByLabelText("Password", { selector: "input" }), "secret")
-  await user.click(screen.getByRole("button", { name: /sign in/i }))
+  await user.click(await screen.findByRole("button", { name: /sign in/i }))
 
   expect(await screen.findByRole("heading", { name: "Live Monitor" })).toBeInTheDocument()
   expect(router.state.location.pathname).toBe("/cluster/monitor")
@@ -92,7 +93,7 @@ test("does not mark credentials invalid when the login service is unavailable", 
     </AppProviders>,
   )
 
-  await user.click(screen.getByRole("button", { name: /sign in/i }))
+  await user.click(await screen.findByRole("button", { name: /sign in/i }))
 
   expect(await screen.findByText("Login service is unavailable. Please try again.")).toBeInTheDocument()
   expect(screen.getByLabelText("Username")).toHaveAttribute("aria-invalid", "false")
@@ -141,7 +142,7 @@ test("shows a loading state while the login request is in flight", async () => {
 
   await user.type(await screen.findByLabelText(/username/i), "admin")
   await user.type(screen.getByLabelText("Password", { selector: "input" }), "secret")
-  await user.click(screen.getByRole("button", { name: /sign in/i }))
+  await user.click(await screen.findByRole("button", { name: /sign in/i }))
 
   expect(screen.getByRole("button", { name: /signing in/i })).toBeDisabled()
 

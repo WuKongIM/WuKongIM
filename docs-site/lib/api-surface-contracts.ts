@@ -116,11 +116,7 @@ export const benchHTTP: readonly HTTPSurface[] = [
   stability: 'unstable' as const,
 }));
 
-export type ManagerAuthOffBehavior =
-  | 'unguarded'
-  | 'fail-closed'
-  | 'unavailable'
-  | 'dedicated-bearer';
+export type ManagerAuthOffBehavior = 'public' | 'fail-closed';
 
 export interface ManagerRoute {
   method: HTTPMethod;
@@ -153,12 +149,13 @@ function managerGroup(
 
 /** Exact Manager registration inventory; this is an operator-private contract, not WuKongIM HTTP API. */
 export const managerRouteGroups: readonly ManagerRouteGroup[] = [
-  managerGroup('operations-mcp-endpoint', 'dedicated MCP credential', 'dedicated-bearer', [
+  managerGroup('auth-status', 'public', 'public', [['GET', '/manager/auth-status']]),
+  managerGroup('operations-mcp-endpoint', 'dedicated MCP credential', 'fail-closed', [
     ['ANY', '/mcp'],
   ]),
-  managerGroup('login-info', 'public configured guest credentials', 'unavailable', [['GET', '/manager/login']]),
-  managerGroup('login', 'fixed-user login', 'unavailable', [['POST', '/manager/login']]),
-  managerGroup('permissions', 'cluster.permission:r', 'unguarded', [
+  managerGroup('login-info', 'public configured guest credentials', 'fail-closed', [['GET', '/manager/login']]),
+  managerGroup('login', 'fixed-user login', 'fail-closed', [['POST', '/manager/login']]),
+  managerGroup('permissions', 'cluster.permission:r', 'fail-closed', [
     ['GET', '/manager/permissions'],
   ]),
   managerGroup('mcp-read', 'cluster.mcp:r', 'fail-closed', [
@@ -172,7 +169,7 @@ export const managerRouteGroups: readonly ManagerRouteGroup[] = [
     ['POST', '/manager/mcp/start'],
     ['POST', '/manager/mcp/stop'],
   ]),
-  managerGroup('node-read', 'cluster.node:r', 'unguarded', [
+  managerGroup('node-read', 'cluster.node:r', 'fail-closed', [
     ['GET', '/manager/nodes'],
     ['GET', '/manager/nodes/:node_id'],
     ['GET', '/manager/nodes/:node_id/config'],
@@ -183,7 +180,7 @@ export const managerRouteGroups: readonly ManagerRouteGroup[] = [
     ['GET', '/manager/nodes/:node_id/scale-in/status'],
     ['GET', '/manager/nodes/:node_id/diagnostics'],
   ]),
-  managerGroup('node-write', 'cluster.node:w', 'unguarded', [
+  managerGroup('node-write', 'cluster.node:w', 'fail-closed', [
     ['POST', '/manager/nodes/join'],
     ['POST', '/manager/nodes/:node_id/activate'],
     ['POST', '/manager/nodes/:node_id/onboarding/plan'],
@@ -197,17 +194,17 @@ export const managerRouteGroups: readonly ManagerRouteGroup[] = [
     ['POST', '/manager/nodes/:node_id/scale-in/remove'],
     ['POST', '/manager/nodes/:node_id/scale-in/advance'],
   ]),
-  managerGroup('slot-read', 'cluster.slot:r', 'unguarded', [
+  managerGroup('slot-read', 'cluster.slot:r', 'fail-closed', [
     ['GET', '/manager/slots'],
     ['GET', '/manager/slots/:slot_id/logs'],
     ['POST', '/manager/slots/leader-transfer-plan'],
   ]),
-  managerGroup('slot-write', 'cluster.slot:w', 'unguarded', [
+  managerGroup('slot-write', 'cluster.slot:w', 'fail-closed', [
     ['POST', '/manager/nodes/:node_id/slots/:slot_id/compact'],
     ['POST', '/manager/slots/leader-transfer-batch'],
     ['POST', '/manager/slots/:slot_id/leader-transfer'],
   ]),
-  managerGroup('controller-read', 'cluster.controller:r', 'unguarded', [
+  managerGroup('controller-read', 'cluster.controller:r', 'fail-closed', [
     ['GET', '/manager/controller/logs'],
     ['GET', '/manager/controller/tasks'],
     ['GET', '/manager/controller/tasks/:task_id'],
@@ -215,32 +212,32 @@ export const managerRouteGroups: readonly ManagerRouteGroup[] = [
     ['GET', '/manager/controller/task-audits/:task_id/events'],
     ['GET', '/manager/nodes/:node_id/controller-raft'],
   ]),
-  managerGroup('controller-write', 'cluster.controller:w', 'unguarded', [
+  managerGroup('controller-write', 'cluster.controller:w', 'fail-closed', [
     ['POST', '/manager/nodes/:node_id/controller-raft/compact'],
     ['POST', '/manager/nodes/:node_id/controller-voter/promote'],
     ['POST', '/manager/controller-raft/compact'],
   ]),
-  managerGroup('diagnostics-read', 'cluster.diagnostics:r', 'unguarded', [
+  managerGroup('diagnostics-read', 'cluster.diagnostics:r', 'fail-closed', [
     ['GET', '/manager/diagnostics/trace/:trace_id'],
     ['GET', '/manager/diagnostics/message'],
     ['GET', '/manager/diagnostics/events'],
     ['GET', '/manager/diagnostics/tracking-rules'],
   ]),
-  managerGroup('diagnostics-write', 'cluster.diagnostics:w', 'unguarded', [
+  managerGroup('diagnostics-write', 'cluster.diagnostics:w', 'fail-closed', [
     ['POST', '/manager/diagnostics/tracking-rules'],
     ['DELETE', '/manager/diagnostics/tracking-rules/:rule_id'],
   ]),
-  managerGroup('application-log-read', 'cluster.log:r', 'unguarded', [
+  managerGroup('application-log-read', 'cluster.log:r', 'fail-closed', [
     ['GET', '/manager/app-logs/sources'],
     ['GET', '/manager/app-logs'],
     ['GET', '/manager/app-logs/stream'],
   ]),
-  managerGroup('database-read', 'cluster.db:r', 'unguarded', [
+  managerGroup('database-read', 'cluster.db:r', 'fail-closed', [
     ['GET', '/manager/db/inspect/tables'],
     ['GET', '/manager/db/inspect/tables/:domain/:table'],
     ['POST', '/manager/db/inspect/query'],
   ]),
-  managerGroup('channel-read', 'cluster.channel:r', 'unguarded', [
+  managerGroup('channel-read', 'cluster.channel:r', 'fail-closed', [
     ['GET', '/manager/channel-runtime-meta'],
     ['GET', '/manager/channels'],
     ['GET', '/manager/channels/:channel_type/:channel_id'],
@@ -250,26 +247,26 @@ export const managerRouteGroups: readonly ManagerRouteGroup[] = [
     ['GET', '/manager/conversations'],
     ['GET', '/manager/messages'],
   ]),
-  managerGroup('connection-read', 'cluster.connection:r', 'unguarded', [
+  managerGroup('connection-read', 'cluster.connection:r', 'fail-closed', [
     ['GET', '/manager/connections'],
     ['GET', '/manager/connections/:session_id'],
   ]),
-  managerGroup('webhook-read', 'cluster.webhook:r', 'unguarded', [
+  managerGroup('webhook-read', 'cluster.webhook:r', 'fail-closed', [
     ['GET', '/manager/webhooks/config'],
   ]),
-  managerGroup('plugin-read', 'cluster.plugin:r', 'unguarded', [
+  managerGroup('plugin-read', 'cluster.plugin:r', 'fail-closed', [
     ['GET', '/manager/nodes/:node_id/plugins'],
     ['GET', '/manager/nodes/:node_id/plugins/:plugin_no'],
     ['GET', '/manager/plugin-bindings'],
   ]),
-  managerGroup('plugin-write', 'cluster.plugin:w', 'unguarded', [
+  managerGroup('plugin-write', 'cluster.plugin:w', 'fail-closed', [
     ['POST', '/manager/plugin-bindings'],
     ['DELETE', '/manager/plugin-bindings'],
     ['PUT', '/manager/nodes/:node_id/plugins/:plugin_no/config'],
     ['POST', '/manager/nodes/:node_id/plugins/:plugin_no/restart'],
     ['DELETE', '/manager/nodes/:node_id/plugins/:plugin_no'],
   ]),
-  managerGroup('channel-write', 'cluster.channel:w', 'unguarded', [
+  managerGroup('channel-write', 'cluster.channel:w', 'fail-closed', [
     ['POST', '/manager/messages/retention'],
     ['POST', '/manager/channels'],
     ['PATCH', '/manager/channels/:channel_type/:channel_id'],
@@ -283,22 +280,22 @@ export const managerRouteGroups: readonly ManagerRouteGroup[] = [
     ['POST', '/manager/channel-migrations/replica-replace'],
     ['POST', '/manager/channel-migrations/:task_id/abort'],
   ]),
-  managerGroup('migration-read', 'cluster.channel:r', 'unguarded', [
+  managerGroup('migration-read', 'cluster.channel:r', 'fail-closed', [
     ['GET', '/manager/channel-migrations/active'],
     ['GET', '/manager/channel-migrations/:task_id'],
   ]),
-  managerGroup('user-read', 'cluster.user:r', 'unguarded', [
+  managerGroup('user-read', 'cluster.user:r', 'fail-closed', [
     ['GET', '/manager/users'],
     ['GET', '/manager/users/:uid'],
     ['GET', '/manager/system-users'],
   ]),
-  managerGroup('user-write', 'cluster.user:w', 'unguarded', [
+  managerGroup('user-write', 'cluster.user:w', 'fail-closed', [
     ['POST', '/manager/users/:uid/kick'],
     ['POST', '/manager/users/:uid/token/reset'],
     ['POST', '/manager/system-users/add'],
     ['POST', '/manager/system-users/remove'],
   ]),
-  managerGroup('backup-read', 'cluster.backup:r', 'unguarded', [
+  managerGroup('backup-read', 'cluster.backup:r', 'fail-closed', [
     ['GET', '/manager/backups'],
     ['GET', '/manager/backups/archives/:archive_id'],
   ]),
@@ -327,7 +324,7 @@ export const managerSecurityBoundary = {
   authOn:
     'When manager.auth_on=true, HS256 Manager JWT and the route permission above are enforced.',
   authOff:
-    'When manager.auth_on=false, ordinary read and write permission middleware is absent. Only backup writes, restore, and MCP administration fail closed; /mcp keeps its own credential boundary.',
+    'When manager.auth_on=false, only GET /manager/auth-status and the browser setup instructions are available. Management API and MCP requests are rejected.',
 } as const;
 
 export interface NodeTransportService {

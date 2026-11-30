@@ -580,12 +580,12 @@ func TestManagerScaleInMapsClusterUnavailable(t *testing.T) {
 }
 
 func TestManagerScaleInCancelIsNotRegistered(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/nodes/4/scale-in/cancel", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d body=%s, want %d", rec.Code, rec.Body.String(), http.StatusNotFound)

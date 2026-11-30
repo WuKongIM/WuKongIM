@@ -150,7 +150,7 @@ export function ClusterMonitorMetricCard({ card }: ClusterMonitorMetricCardProps
                 fontSize={10}
                 tickFormatter={(value) => formatClusterChartAxisValue(value, intl.locale)}
                 tickLine={false}
-                width={44}
+                width={56}
               />
               <Tooltip
                 content={({ active, payload }) => {

@@ -11,7 +11,7 @@ import (
 
 func TestManagerSlotsReturnsTaskProofFieldsInJSON(t *testing.T) {
 	var seen managementusecase.ListSlotsOptions
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			lastSlotsOptions: &seen,
 			slots: []managementusecase.Slot{{
@@ -35,7 +35,7 @@ func TestManagerSlotsReturnsTaskProofFieldsInJSON(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/slots", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())

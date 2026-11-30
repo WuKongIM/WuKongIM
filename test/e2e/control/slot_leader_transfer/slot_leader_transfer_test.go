@@ -248,6 +248,9 @@ func postManagerJSON(ctx context.Context, url string, body any, out any) (int, [
 		return 0, nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if err := suite.AttachDefaultManagerAuth(ctx, httpReq); err != nil {
+		return 0, nil, err
+	}
 
 	resp, err := http.DefaultClient.Do(httpReq)
 	if err != nil {

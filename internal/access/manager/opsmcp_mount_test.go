@@ -8,7 +8,7 @@ import (
 
 func TestManagerMountsOpsMCPWithoutOpenCORS(t *testing.T) {
 	called := false
-	server := New(Options{OpsMCPHandler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+	server := New(Options{Auth: testAuthConfig(nil), OpsMCPHandler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		called = true
 		w.WriteHeader(http.StatusAccepted)
 	})})

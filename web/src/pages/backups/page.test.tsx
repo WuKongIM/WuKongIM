@@ -501,17 +501,11 @@ test("shows verification and retention results in recent task history", async ()
   expect(screen.getByText("Failed")).toBeInTheDocument()
 })
 
-test("keeps backup writes disabled when Manager is read-only", async () => {
-  useAuthStore.setState({
-    ...createAnonymousAuthState(),
-    status: "readonly",
-    isHydrated: true,
-    username: "read-only",
-    permissions: [{ resource: "cluster.backup", actions: ["r"] }],
-  })
+test("keeps backup writes disabled for an authenticated backup reader", async () => {
+  setAuthenticated([{ resource: "cluster.backup", actions: ["r"] }])
   renderPage()
 
-  expect(await screen.findByText("Manager authentication is disabled. Backup changes and restores are unavailable.")).toBeInTheDocument()
+  expect(await screen.findByText("The cluster.backup:w permission is required to change backup settings.")).toBeInTheDocument()
   expect(await screen.findByRole("button", { name: "Save settings" })).toBeDisabled()
   expect(screen.queryByRole("button", { name: "Restore" })).not.toBeInTheDocument()
 })

@@ -14,9 +14,9 @@ import (
 func TestChannelRuntimeHTTPSeparatesLifecycleAndActivity(t *testing.T) {
 	for _, state := range []string{"active", "inactive", "unknown", ""} {
 		t.Run("runtime_"+state, func(t *testing.T) {
-			server := New(Options{Management: managerNodesStub{channelRuntimeMeta: management.ListChannelRuntimeMetaResponse{Items: []management.ChannelRuntimeMeta{{ChannelID: "room", ChannelType: 2, Leader: 3, Status: "active", RuntimeStatus: state, RuntimeNodeID: 3}}}}})
+			server := authenticatedManagerHandler(t, Options{Management: managerNodesStub{channelRuntimeMeta: management.ListChannelRuntimeMetaResponse{Items: []management.ChannelRuntimeMeta{{ChannelID: "room", ChannelType: 2, Leader: 3, Status: "active", RuntimeStatus: state, RuntimeNodeID: 3}}}}})
 			recorder := httptest.NewRecorder()
-			server.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/channel-runtime-meta", nil))
+			server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/channel-runtime-meta", nil))
 			if recorder.Code != http.StatusOK {
 				t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 			}

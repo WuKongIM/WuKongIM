@@ -102,7 +102,7 @@ describe('operations HTTP surface', () => {
 });
 
 describe('Manager private surface', () => {
-  test('matches all 110 registered method and path pairs', async () => {
+  test('matches all 111 registered method and path pairs', async () => {
     const [server, backups, restore] = await Promise.all([
       source('../../internal/access/manager/server.go'),
       source('../../internal/access/manager/backups.go'),
@@ -138,14 +138,14 @@ describe('Manager private surface', () => {
       ...parseGinCalls(restore, { restore: '/manager/backups' }),
     ].filter((route) => route === 'ANY /mcp' || route.includes(' /manager'));
 
-    expect(managerRoutes).toHaveLength(110);
-    expect(new Set(managerRoutes.map(({ method, path }) => routeKey(method, path))).size).toBe(110);
+    expect(managerRoutes).toHaveLength(111);
+    expect(new Set(managerRoutes.map(({ method, path }) => routeKey(method, path))).size).toBe(111);
     expect(sorted(actual)).toEqual(
       sorted(managerRoutes.map(({ method, path }) => routeKey(method, path))),
     );
   });
 
-  test('records the real auth-off exceptions instead of promising blanket denial', async () => {
+  test('publishes only authentication status when Manager authentication is disabled', async () => {
     const [server, backups, restore, mcp] = await Promise.all([
       source('../../internal/access/manager/server.go'),
       source('../../internal/access/manager/backups.go'),
@@ -158,10 +158,11 @@ describe('Manager private surface', () => {
     const backupWrite = managerRoutes.find(({ path }) => path === '/manager/backups/jobs');
     const restoreWrite = managerRoutes.find(({ path }) => path.endsWith('/:archive_id/restore'));
 
-    expect(ordinaryWrite?.authOff).toBe('unguarded');
+    expect(ordinaryWrite?.authOff).toBe('fail-closed');
+    expect(managerRoutes.filter(({ authOff }) => authOff === 'public').map(({ path }) => path)).toEqual(['/manager/auth-status']);
     expect(backupWrite?.authOff).toBe('fail-closed');
     expect(restoreWrite?.authOff).toBe('fail-closed');
-    expect(server).toMatch(/if s\.auth\.enabled\(\) \{[\s\S]*channelWrites\.Use/u);
+    expect(server).toMatch(/s\.engine\.GET\("\/manager\/auth-status"[\s\S]*?if !s\.auth\.enabled\(\) \{\s*return\s*\}/u);
     expect(backups).toContain('writes.Use(s.requireAuthenticatedBackupWrites())');
     expect(restore).toContain('restore.Use(s.requireExplicitPermission("cluster.restore", "w"))');
     expect(mcp).toMatch(/!s\.auth\.enabled\(\)[\s\S]*manager_auth_required/u);

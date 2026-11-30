@@ -5,33 +5,34 @@ description: Manager、Node transport、MCP、Cloud View、插件、Webhook 和 
 
 本页回答“源码里还有哪些入口”。它是边界清单，不把内部接口升级为公共兼容承诺。
 
-## Manager：110 条私有路由
+## Manager：111 条私有路由
 
 权威注册点是 `internal/access/manager/server.go`、`backups.go` 和 `restore.go`。
 
 | 分组 | 数量 | `auth_on=true` 权限 | `auth_on=false` |
 | --- | ---: | --- | --- |
-| Operations MCP endpoint | 1 | 独立 MCP Bearer | 独立 MCP Bearer |
-| Login info | 1 | 公开已配置的 guest 凭据 | 不注册 |
-| Login | 1 | 固定用户登录 | 不注册 |
-| Permissions | 1 | `cluster.permission:r` | 无权限门槛 |
-| MCP read / write | 2 / 5 | `cluster.mcp:r` / `cluster.mcp:w` | 失败关闭 |
-| Node read / write | 9 / 12 | `cluster.node:r` / `cluster.node:w` | 无权限门槛 |
-| Slot read / write | 3 / 3 | `cluster.slot:r` / `cluster.slot:w` | 无权限门槛 |
-| Controller read / write | 6 / 3 | `cluster.controller:r` / `cluster.controller:w` | 无权限门槛 |
-| Diagnostics read / write | 4 / 2 | `cluster.diagnostics:r` / `cluster.diagnostics:w` | 无权限门槛 |
-| Application log read | 3 | `cluster.log:r` | 无权限门槛 |
-| Database inspect | 3 | `cluster.db:r` | 无权限门槛 |
-| Channel read / write | 8 / 12 | `cluster.channel:r` / `cluster.channel:w` | 无权限门槛 |
-| Migration read | 2 | `cluster.channel:r` | 无权限门槛 |
-| Connection read | 2 | `cluster.connection:r` | 无权限门槛 |
-| Webhook config read | 1 | `cluster.webhook:r` | 无权限门槛 |
-| Plugin read / write | 3 / 5 | `cluster.plugin:r` / `cluster.plugin:w` | 无权限门槛 |
-| User read / write | 3 / 4 | `cluster.user:r` / `cluster.user:w` | 无权限门槛 |
-| Backup read / write | 2 / 7 | `cluster.backup:r` / `cluster.backup:w` | 读无门槛；写失败关闭 |
-| Restore write | 2 | 精确 `cluster.restore:w` | 失败关闭 |
+| 认证状态 | 1 | 公开 | 公开 |
+| Operations MCP endpoint | 1 | 独立 MCP Bearer | 拒绝访问 |
+| Login info | 1 | 公开已配置的 guest 凭据 | 拒绝访问 |
+| Login | 1 | 固定用户登录 | 拒绝访问 |
+| Permissions | 1 | `cluster.permission:r` | 拒绝访问 |
+| MCP read / write | 2 / 5 | `cluster.mcp:r` / `cluster.mcp:w` | 拒绝访问 |
+| Node read / write | 9 / 12 | `cluster.node:r` / `cluster.node:w` | 拒绝访问 |
+| Slot read / write | 3 / 3 | `cluster.slot:r` / `cluster.slot:w` | 拒绝访问 |
+| Controller read / write | 6 / 3 | `cluster.controller:r` / `cluster.controller:w` | 拒绝访问 |
+| Diagnostics read / write | 4 / 2 | `cluster.diagnostics:r` / `cluster.diagnostics:w` | 拒绝访问 |
+| Application log read | 3 | `cluster.log:r` | 拒绝访问 |
+| Database inspect | 3 | `cluster.db:r` | 拒绝访问 |
+| Channel read / write | 8 / 12 | `cluster.channel:r` / `cluster.channel:w` | 拒绝访问 |
+| Migration read | 2 | `cluster.channel:r` | 拒绝访问 |
+| Connection read | 2 | `cluster.connection:r` | 拒绝访问 |
+| Webhook config read | 1 | `cluster.webhook:r` | 拒绝访问 |
+| Plugin read / write | 3 / 5 | `cluster.plugin:r` / `cluster.plugin:w` | 拒绝访问 |
+| User read / write | 3 / 4 | `cluster.user:r` / `cluster.user:w` | 拒绝访问 |
+| Backup read / write | 2 / 7 | `cluster.backup:r` / `cluster.backup:w` | 拒绝访问 |
+| Restore write | 2 | 精确 `cluster.restore:w` | 拒绝访问 |
 
-合计 `110`。`POST /manager/slots/leader-transfer-plan` 是只生成计划的读权限路由。`ANY /mcp` 的 MCP Handler 实际只接受 POST，拒绝非空 Origin；其余 Manager 路由使用开放 CORS。完整 method/path 集合由 `lib/api-surface-contracts.ts` 保存并由源码测试校验。
+合计 `111`。`POST /manager/slots/leader-transfer-plan` 是只生成计划的读权限路由。`ANY /mcp` 的 MCP Handler 实际只接受 POST，拒绝非空 Origin；其余 Manager 路由使用开放 CORS。完整 method/path 集合由 `lib/api-surface-contracts.ts` 保存并由源码测试校验。
 
 `GET /manager/login` 仅向登录页返回已配置的 `guest` 凭据，并设置 `Cache-Control: no-store`；其他账号保持私有。
 

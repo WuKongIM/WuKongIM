@@ -137,6 +137,18 @@ func startReceiveHookHarness(tb testing.TB) *receiveHookHarness {
 		Gateway: appv2.GatewayConfig{SendTimeout: time.Second},
 		Manager: appv2.ManagerConfig{
 			ListenAddr: freeTCPAddr(tb),
+			AuthOn:     true,
+			JWTSecret:  "plugin-receive-manager-secret",
+			JWTIssuer:  "wukongim-manager",
+			JWTExpire:  time.Hour,
+			Users: []appv2.ManagerUserConfig{{
+				Username: "admin",
+				Password: "secret",
+				Permissions: []appv2.ManagerPermissionConfig{{
+					Resource: "*",
+					Actions:  []string{"*"},
+				}},
+			}},
 		},
 		Delivery: appv2.DeliveryConfig{
 			Enabled:        true,
@@ -242,10 +254,23 @@ func (h *receiveHookHarness) seedGroupSendPermission(tb testing.TB, uids ...stri
 
 func (h *receiveHookHarness) bindReceivePluginThroughManager(tb testing.TB) {
 	tb.Helper()
+	loginResp, err := http.Post("http://"+h.managerAddr+"/manager/login", "application/json", bytes.NewBufferString(`{"username":"admin","password":"secret"}`))
+	require.NoError(tb, err)
+	defer loginResp.Body.Close()
+	loginBody, err := io.ReadAll(loginResp.Body)
+	require.NoError(tb, err)
+	require.Equalf(tb, http.StatusOK, loginResp.StatusCode, "manager login response: %s", loginBody)
+	var loginOut struct {
+		AccessToken string `json:"access_token"`
+	}
+	require.NoError(tb, json.Unmarshal(loginBody, &loginOut))
+	require.NotEmpty(tb, loginOut.AccessToken)
+
 	body := bytes.NewBufferString(`{"uid":"` + receiveHookBotUID + `","plugin_no":"` + receiveHookPluginNo + `"}`)
 	req, err := http.NewRequest(http.MethodPost, "http://"+h.managerAddr+"/manager/plugin-bindings", body)
 	require.NoError(tb, err)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+loginOut.AccessToken)
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(tb, err)
 	defer resp.Body.Close()

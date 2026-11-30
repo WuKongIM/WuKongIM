@@ -18,7 +18,7 @@ func TestDiagnosticsTrackingRoutesPreserveTargetsAndBoundedEvidence(t *testing.T
 	expiresAt := createdAt.Add(15 * time.Minute)
 	var createReq managementusecase.DiagnosticsTrackingCreateRequest
 	var deletedRuleID string
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		diagnosticsTrackingCreateReqSink:  &createReq,
 		diagnosticsTrackingDeleteRuleSink: &deletedRuleID,
 		diagnosticsTrackingCreateResponse: managementusecase.DiagnosticsTrackingMutationResponse{
@@ -54,7 +54,7 @@ func TestDiagnosticsTrackingRoutesPreserveTargetsAndBoundedEvidence(t *testing.T
 		"channel_type":2,"ttl_seconds":900,"sample_rate":0.25
 	}`))
 	createRequest.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(create, createRequest)
+	srv.ServeHTTP(create, createRequest)
 	if create.Code != http.StatusOK {
 		t.Fatalf("create status = %d, body=%s", create.Code, create.Body.String())
 	}
@@ -74,7 +74,7 @@ func TestDiagnosticsTrackingRoutesPreserveTargetsAndBoundedEvidence(t *testing.T
 	}
 
 	list := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/manager/diagnostics/tracking-rules", nil))
+	srv.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/manager/diagnostics/tracking-rules", nil))
 	if list.Code != http.StatusOK {
 		t.Fatalf("list status = %d, body=%s", list.Code, list.Body.String())
 	}
@@ -88,7 +88,7 @@ func TestDiagnosticsTrackingRoutesPreserveTargetsAndBoundedEvidence(t *testing.T
 	}
 
 	remove := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(remove, httptest.NewRequest(http.MethodDelete, "/manager/diagnostics/tracking-rules/rule-channel", nil))
+	srv.ServeHTTP(remove, httptest.NewRequest(http.MethodDelete, "/manager/diagnostics/tracking-rules/rule-channel", nil))
 	if remove.Code != http.StatusOK || deletedRuleID != "rule-channel" {
 		t.Fatalf("delete status=%d rule=%q body=%s", remove.Code, deletedRuleID, remove.Body.String())
 	}
@@ -103,7 +103,7 @@ func TestDiagnosticsTrackingRoutesPreserveTargetsAndBoundedEvidence(t *testing.T
 
 func TestDiagnosticsTrackingCreateRejectsInvalidRuleBeforeManagement(t *testing.T) {
 	var received managementusecase.DiagnosticsTrackingCreateRequest
-	srv := New(Options{Management: managerNodesStub{diagnosticsTrackingCreateReqSink: &received}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{diagnosticsTrackingCreateReqSink: &received}})
 	cases := []string{
 		`{"target":"sender_uid","ttl_seconds":60}`,
 		`{"target":"channel","channel_id":"room-a","ttl_seconds":60}`,
@@ -116,7 +116,7 @@ func TestDiagnosticsTrackingCreateRejectsInvalidRuleBeforeManagement(t *testing.
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequest(http.MethodPost, "/manager/diagnostics/tracking-rules", strings.NewReader(body))
 		request.Header.Set("Content-Type", "application/json")
-		srv.Engine().ServeHTTP(recorder, request)
+		srv.ServeHTTP(recorder, request)
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("body=%q status=%d response=%s", body, recorder.Code, recorder.Body.String())
 		}
@@ -127,7 +127,7 @@ func TestDiagnosticsTrackingCreateRejectsInvalidRuleBeforeManagement(t *testing.
 }
 
 func TestDiagnosticsTrackingErrorsFailClosed(t *testing.T) {
-	invalid := New(Options{Management: managerNodesStub{
+	invalid := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		diagnosticsTrackingCreateErr: diagnostics.ErrInvalidTrackingRule,
 	}})
 	recorder := httptest.NewRecorder()
@@ -135,23 +135,23 @@ func TestDiagnosticsTrackingErrorsFailClosed(t *testing.T) {
 		"target":"sender_uid","uid":"u1","ttl_seconds":60
 	}`))
 	request.Header.Set("Content-Type", "application/json")
-	invalid.Engine().ServeHTTP(recorder, request)
+	invalid.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("invalid-rule status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 
-	failed := New(Options{Management: managerNodesStub{
+	failed := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		diagnosticsTrackingListErr: errors.New("private node failure"),
 	}})
 	recorder = httptest.NewRecorder()
-	failed.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/diagnostics/tracking-rules", nil))
+	failed.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/diagnostics/tracking-rules", nil))
 	if recorder.Code != http.StatusInternalServerError || strings.Contains(recorder.Body.String(), "private node failure") {
 		t.Fatalf("list failure status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 
-	unwired := New(Options{})
+	unwired := authenticatedManagerHandler(t, Options{})
 	recorder = httptest.NewRecorder()
-	unwired.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodDelete, "/manager/diagnostics/tracking-rules/rule-a", nil))
+	unwired.ServeHTTP(recorder, httptest.NewRequest(http.MethodDelete, "/manager/diagnostics/tracking-rules/rule-a", nil))
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("unwired delete status=%d body=%s", recorder.Code, recorder.Body.String())
 	}

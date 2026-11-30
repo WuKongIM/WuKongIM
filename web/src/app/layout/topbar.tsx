@@ -136,7 +136,7 @@ export function Topbar({ onOpenNavigation }: { onOpenNavigation: () => void }) {
               <UserRound className="size-3.5" />
             </span>
             <span className="hidden max-w-28 truncate text-xs font-medium text-foreground 2xl:inline">
-              {authStatus === "readonly" ? intl.formatMessage({ id: "tasks.readOnly" }) : username}
+              {username}
             </span>
             {authStatus === "authenticated" ? (
               <Button

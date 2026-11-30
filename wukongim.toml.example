@@ -92,6 +92,7 @@ external_tcp_addr = "127.0.0.1:5100"
 external_ws_addr = "ws://127.0.0.1:5200"
 
 [manager]
+# With auth_on disabled, the browser shows setup instructions. Only GET /manager/auth-status is available.
 listen_addr = "127.0.0.1:5301"
 auth_on = true
 jwt_secret = "wukongim-dev-manager-secret"

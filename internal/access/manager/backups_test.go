@@ -40,9 +40,9 @@ func TestManagerBackupDashboardNeverReturnsStoredCredentials(t *testing.T) {
 			Archives:              []backupusecase.ArchiveSummary{},
 		},
 	}
-	server := New(Options{Backup: provider})
+	server := authenticatedManagerHandler(t, Options{Backup: provider})
 	recorder := httptest.NewRecorder()
-	server.Engine().ServeHTTP(
+	server.ServeHTTP(
 		recorder,
 		httptest.NewRequest(http.MethodGet, "/manager/backups", nil),
 	)

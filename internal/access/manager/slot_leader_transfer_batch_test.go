@@ -123,7 +123,7 @@ func TestManagerSlotLeaderTransferBatchPlanReturnsPreview(t *testing.T) {
 func TestManagerSlotLeaderTransferBatchExecuteReturnsAcceptedWhenCreated(t *testing.T) {
 	generatedAt := time.Date(2026, 6, 20, 9, 35, 0, 0, time.UTC)
 	var seen managementusecase.SlotLeaderTransferBatchExecuteRequest
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		slotLeaderTransferBatchExecuteSink: &seen,
 		slotLeaderTransferBatchExecute: managementusecase.SlotLeaderTransferBatchExecuteResponse{
 			GeneratedAt:   generatedAt,
@@ -155,7 +155,7 @@ func TestManagerSlotLeaderTransferBatchExecuteReturnsAcceptedWhenCreated(t *test
 	}`))
 	req.Header.Set("Content-Type", "application/json")
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusAccepted, rec.Body.String())
@@ -188,7 +188,7 @@ func TestManagerSlotLeaderTransferBatchExecuteReturnsAcceptedWhenCreated(t *test
 }
 
 func TestManagerSlotLeaderTransferBatchExecuteReturnsOKWhenNoCreates(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		slotLeaderTransferBatchExecute: managementusecase.SlotLeaderTransferBatchExecuteResponse{
 			Summary: managementusecase.SlotLeaderTransferBatchExecuteSummary{
 				Requested: 1,
@@ -201,7 +201,7 @@ func TestManagerSlotLeaderTransferBatchExecuteReturnsOKWhenNoCreates(t *testing.
 	req := httptest.NewRequest(http.MethodPost, "/manager/slots/leader-transfer-batch", strings.NewReader(`{"source_node_id":1,"target_node_id":2,"state_revision":22,"plan_id":"plan-22"}`))
 	req.Header.Set("Content-Type", "application/json")
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -230,12 +230,12 @@ func TestManagerSlotLeaderTransferBatchMapsErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{slotLeaderTransferBatchPlanErr: tt.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{slotLeaderTransferBatchPlanErr: tt.err}})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/manager/slots/leader-transfer-plan", strings.NewReader(`{"source_node_id":1}`))
 			req.Header.Set("Content-Type", "application/json")
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.status {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.status, rec.Body.String())
@@ -300,7 +300,7 @@ func TestManagerSlotLeaderTransferBatchPermissions(t *testing.T) {
 }
 
 func TestManagerSlotLeaderTransferBatchRejectsInvalidJSON(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 
 	for _, path := range []string{"/manager/slots/leader-transfer-plan", "/manager/slots/leader-transfer-batch"} {
 		t.Run(path, func(t *testing.T) {
@@ -308,7 +308,7 @@ func TestManagerSlotLeaderTransferBatchRejectsInvalidJSON(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"source_node_id":`))
 			req.Header.Set("Content-Type", "application/json")
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())

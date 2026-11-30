@@ -95,7 +95,7 @@ func TestManagerControllerTasksReturnsFilteredList(t *testing.T) {
 
 func TestManagerControllerTaskReturnsDetail(t *testing.T) {
 	var seen string
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		controllerTaskIDSink: &seen,
 		controllerTask: managementusecase.ControllerTask{
 			TaskID:              "slot-1-bootstrap-1",
@@ -118,7 +118,7 @@ func TestManagerControllerTaskReturnsDetail(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/controller/tasks/slot-1-bootstrap-1", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -189,11 +189,11 @@ func TestManagerControllerTasksRejectInvalidQueries(t *testing.T) {
 	}
 	for _, target := range tests {
 		t.Run(target, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, target, nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -207,11 +207,11 @@ func TestManagerControllerTasksRejectInvalidQueries(t *testing.T) {
 
 func TestManagerControllerTaskKindAcceptsSlotReplicaMove(t *testing.T) {
 	var seen managementusecase.ListControllerTasksRequest
-	srv := New(Options{Management: managerNodesStub{controllerTasksReqSink: &seen}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{controllerTasksReqSink: &seen}})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/controller/tasks?kind=slot_replica_move", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -235,11 +235,11 @@ func TestManagerControllerTaskMapsErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{controllerTaskErr: tt.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{controllerTaskErr: tt.err}})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/manager/controller/tasks/missing", nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.status {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.status, rec.Body.String())
@@ -252,11 +252,11 @@ func TestManagerControllerTaskMapsErrors(t *testing.T) {
 }
 
 func TestManagerControllerTasksMapsListSnapshotUnavailable(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{controllerTasksErr: cluster.ErrNotStarted}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{controllerTasksErr: cluster.ErrNotStarted}})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/controller/tasks", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusServiceUnavailable, rec.Body.String())

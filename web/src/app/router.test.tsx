@@ -13,12 +13,14 @@ const getOverviewMock = vi.fn()
 const getApplicationLogSourcesMock = vi.fn()
 const getApplicationLogEntriesMock = vi.fn()
 const getPermissionsMock = vi.fn()
+const getManagerAuthStatusMock = vi.fn()
 const getBackupDashboardMock = vi.fn()
 
 vi.mock("@/lib/manager-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/manager-api")>()
   return {
     ...actual,
+    getManagerAuthStatus: (...args: unknown[]) => getManagerAuthStatusMock(...args),
     getNodes: (...args: unknown[]) => getNodesMock(...args),
     getOverview: (...args: unknown[]) => getOverviewMock(...args),
     getApplicationLogSources: (...args: unknown[]) => getApplicationLogSourcesMock(...args),
@@ -46,6 +48,7 @@ beforeEach(() => {
   getOverviewMock.mockReset()
   getApplicationLogSourcesMock.mockReset()
   getApplicationLogEntriesMock.mockReset()
+  getManagerAuthStatusMock.mockReset().mockResolvedValue({ auth_enabled: true })
   getPermissionsMock.mockReset()
   getBackupDashboardMock.mockReset()
   getPermissionsMock.mockRejectedValue(new Error("authentication required"))
@@ -98,48 +101,43 @@ test("redirects anonymous /dashboard visits to /login", async () => {
   expect(await screen.findByRole("heading", { name: /sign in/i })).toBeInTheDocument()
 })
 
-test("opens backup management read-only for a fresh auth-disabled browser", async () => {
-  getPermissionsMock.mockResolvedValue({
-    auth_enabled: false,
-    current_user: "",
-    users: [],
-    resources: [],
-  })
-  const router = createMemoryRouter(routes, { initialEntries: ["/cluster/backups"] })
+test.each(["/", "/login", "/cluster/monitor", "/cluster/backups", "/business/users"])(
+  "shows authentication setup without opening the Manager at %s when authentication is off",
+  async (path) => {
+    getManagerAuthStatusMock.mockResolvedValue({ auth_enabled: false })
+    const router = createMemoryRouter(routes, { initialEntries: [path] })
 
-  render(
-    <AppProviders>
-      <RouterProvider router={router} />
-    </AppProviders>,
-  )
+    render(<AppProviders><RouterProvider router={router} /></AppProviders>)
 
-  expect(await screen.findByRole("heading", { name: "Backups" })).toBeInTheDocument()
-  expect(screen.getByText("Manager authentication is disabled. Backup changes and restores are unavailable.")).toBeInTheDocument()
-  expect(await screen.findByRole("button", { name: "Save settings" })).toBeDisabled()
-  expect(useAuthStore.getState()).toMatchObject({
-    status: "readonly",
-    permissions: [{ resource: "cluster.backup", actions: ["r"] }],
-  })
+    expect(await screen.findByRole("heading", { name: "Enable Manager authentication" })).toBeInTheDocument()
+    expect(screen.getByText(/auth_on = true/)).toBeInTheDocument()
+    expect(screen.queryByLabelText("Primary navigation")).not.toBeInTheDocument()
+    expect(screen.queryByLabelText("Password")).not.toBeInTheDocument()
+    expect(getOverviewMock).not.toHaveBeenCalled()
+    expect(getBackupDashboardMock).not.toHaveBeenCalled()
+  },
+)
+
+test("clears a cached login if the server has disabled authentication", async () => {
+  useAuthStore.setState(authenticatedState())
+  localStorage.setItem("wukongim_manager_auth", JSON.stringify(authenticatedState()))
+  getManagerAuthStatusMock.mockResolvedValue({ auth_enabled: false })
+  const router = createMemoryRouter(routes, { initialEntries: ["/cluster/monitor"] })
+  render(<AppProviders><RouterProvider router={router} /></AppProviders>)
+
+  expect(await screen.findByRole("heading", { name: "Enable Manager authentication" })).toBeInTheDocument()
+  expect(localStorage.getItem("wukongim_manager_auth")).toBeNull()
+  expect(getNodesMock).not.toHaveBeenCalled()
 })
 
-test("confines the auth-disabled readonly session to backup management", async () => {
-  getPermissionsMock.mockResolvedValue({
-    auth_enabled: false,
-    current_user: "",
-    users: [],
-    resources: [],
-  })
-  const router = createMemoryRouter(routes, { initialEntries: ["/cluster/nodes"] })
+test("keeps the Manager closed when the authentication status cannot be verified", async () => {
+  useAuthStore.setState(authenticatedState())
+  getManagerAuthStatusMock.mockRejectedValue(new Error("unreachable"))
+  const router = createMemoryRouter(routes, { initialEntries: ["/cluster/backups"] })
+  render(<AppProviders><RouterProvider router={router} /></AppProviders>)
 
-  render(
-    <AppProviders>
-      <RouterProvider router={router} />
-    </AppProviders>,
-  )
-
-  expect(await screen.findByRole("heading", { name: "Backups" })).toBeInTheDocument()
-  expect(router.state.location.pathname).toBe("/cluster/backups")
-  expect(getOverviewMock).toHaveBeenCalledTimes(1)
+  expect(await screen.findByRole("button", { name: /reload/i })).toBeInTheDocument()
+  expect(getBackupDashboardMock).not.toHaveBeenCalled()
 })
 
 test("redirects authenticated /login visits to the cluster live monitor", async () => {

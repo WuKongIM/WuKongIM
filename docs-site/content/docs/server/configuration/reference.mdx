@@ -126,7 +126,7 @@ description: 可搜索的 WuKongIM 配置手册，逐项说明全部公开 TOML 
 | TOML | 环境变量 | 类型 | 说明 |
 | --- | --- | --- | --- |
 | `manager.listen_addr` | `WK_MANAGER_LISTEN_ADDR` | `string` | Manager 管理服务的监听地址；留空则不启动 Manager。 |
-| `manager.auth_on` | `WK_MANAGER_AUTH_ON` | `bool` | 是否要求 Manager 路由使用 JWT 登录认证；省略时关闭。`false` 时 Manager 路由不要求 JWT，请勿将未认证服务暴露到不可信网络。 |
+| `manager.auth_on` | `WK_MANAGER_AUTH_ON` | `bool` | 启用管理 API 和 JWT 登录。省略或为 false 时，管理后台显示启用指引，仅开放 GET /manager/auth-status。 |
 | `manager.jwt_secret` | `WK_MANAGER_JWT_SECRET` | `string` | 签发和验证 Manager JWT 的密钥；Manager 正在监听且启用认证时必填。启动快照与诊断均脱敏。 |
 | `manager.jwt_issuer` | `WK_MANAGER_JWT_ISSUER` | `string` | 写入 Manager JWT `iss` 声明的签发者。 |
 | `manager.jwt_expire` | `WK_MANAGER_JWT_EXPIRE` | `duration` | Manager JWT 的有效期；Manager 正在监听且启用认证时，省略或显式 `0` 使用 `24h`，负值会导致启动失败。 |

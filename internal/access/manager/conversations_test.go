@@ -11,7 +11,7 @@ import (
 
 func TestManagerConversationsReturnsRecentList(t *testing.T) {
 	var gotReq managementusecase.RecentConversationsRequest
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			recentConversationsReqSink: &gotReq,
 			recentConversations: managementusecase.RecentConversationsResponse{
@@ -31,7 +31,7 @@ func TestManagerConversationsReturnsRecentList(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/conversations?uid=%20u1%20&limit=50&msg_count=1&only_unread=true", nil)
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -48,7 +48,7 @@ func TestManagerConversationsReturnsRecentList(t *testing.T) {
 }
 
 func TestManagerConversationsRejectsInvalidQuery(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 	for _, path := range []string{
 		"/manager/conversations",
 		"/manager/conversations?uid=u1&limit=0",
@@ -59,7 +59,7 @@ func TestManagerConversationsRejectsInvalidQuery(t *testing.T) {
 	} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, path, nil)
-		srv.Engine().ServeHTTP(rec, req)
+		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s status = %d, want %d; body=%s", path, rec.Code, http.StatusBadRequest, rec.Body.String())
 		}
@@ -78,10 +78,10 @@ func TestManagerConversationsMapsUsecaseErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{recentConversationsErr: tt.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{recentConversationsErr: tt.err}})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/manager/conversations?uid=u1", nil)
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 			if rec.Code != tt.code {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.code, rec.Body.String())
 			}

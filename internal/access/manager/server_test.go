@@ -15,10 +15,10 @@ import (
 )
 
 func TestManagerServerServesEmbeddedWebAppWithoutMaskingAPIRoutes(t *testing.T) {
-	srv := New(Options{})
+	srv := authenticatedManagerHandler(t, Options{})
 
 	web := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(web, httptest.NewRequest(http.MethodGet, "/cluster/nodes", nil))
+	srv.ServeHTTP(web, httptest.NewRequest(http.MethodGet, "/cluster/nodes", nil))
 	if web.Code != http.StatusOK {
 		t.Fatalf("web status = %d, want %d; body=%s", web.Code, http.StatusOK, web.Body.String())
 	}
@@ -27,7 +27,7 @@ func TestManagerServerServesEmbeddedWebAppWithoutMaskingAPIRoutes(t *testing.T) 
 	}
 
 	api := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(api, httptest.NewRequest(http.MethodGet, "/manager/runtime/workqueues", nil))
+	srv.ServeHTTP(api, httptest.NewRequest(http.MethodGet, "/manager/runtime/workqueues", nil))
 	if api.Code != http.StatusServiceUnavailable {
 		t.Fatalf("API status = %d, want %d; body=%s", api.Code, http.StatusServiceUnavailable, api.Body.String())
 	}
@@ -114,8 +114,8 @@ func TestManagerLoginRouteDisabledWhenAuthOff(t *testing.T) {
 
 	srv.Engine().ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, want %d", rec.Code, http.StatusNotFound)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
 	}
 }
 
@@ -284,7 +284,7 @@ func TestManagerNodesReturnsReadOnlyInventory(t *testing.T) {
 
 func TestManagerNodeReturnsExactInventoryItem(t *testing.T) {
 	generatedAt := time.Date(2026, 6, 16, 10, 0, 0, 0, time.UTC)
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{nodes: managementusecase.NodeList{
 			GeneratedAt: generatedAt,
 			Items: []managementusecase.Node{{
@@ -302,7 +302,7 @@ func TestManagerNodeReturnsExactInventoryItem(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/nodes/2", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/nodes/2", nil))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -330,7 +330,7 @@ func TestManagerNodeReturnsExactInventoryItem(t *testing.T) {
 }
 
 func TestManagerNodeRejectsInvalidOrMissingNode(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{nodes: managementusecase.NodeList{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{nodes: managementusecase.NodeList{
 		Items: []managementusecase.Node{{NodeID: 2}},
 	}}})
 
@@ -342,7 +342,7 @@ func TestManagerNodeRejectsInvalidOrMissingNode(t *testing.T) {
 		{path: "/manager/nodes/3", want: http.StatusNotFound},
 	} {
 		rec := httptest.NewRecorder()
-		srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
 		if rec.Code != tc.want {
 			t.Fatalf("%s status = %d, want %d; body=%s", tc.path, rec.Code, tc.want, rec.Body.String())
 		}
@@ -501,12 +501,12 @@ func TestManagerRuntimeWorkqueuesPreservesProviderLabels(t *testing.T) {
 }
 
 func TestManagerRuntimeWorkqueuesMapsUnavailableSources(t *testing.T) {
-	srv := New(Options{})
+	srv := authenticatedManagerHandler(t, Options{})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/runtime/workqueues", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
@@ -517,12 +517,12 @@ func TestManagerRuntimeWorkqueuesMapsUnavailableSources(t *testing.T) {
 }
 
 func TestManagerRuntimeWorkqueuesMapsWarmingUp(t *testing.T) {
-	srv := New(Options{Top: &managerTopStub{err: accessapi.ErrTopWarmingUp}})
+	srv := authenticatedManagerHandler(t, Options{Top: &managerTopStub{err: accessapi.ErrTopWarmingUp}})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/runtime/workqueues", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
@@ -542,12 +542,12 @@ func TestManagerRuntimeWorkqueuesRejectsInvalidWindow(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{Top: &managerTopStub{}})
+			srv := authenticatedManagerHandler(t, Options{Top: &managerTopStub{}})
 
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, tt.url, nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -570,12 +570,12 @@ func TestManagerRuntimeWorkqueuesRejectsInvalidLimit(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{Top: &managerTopStub{}})
+			srv := authenticatedManagerHandler(t, Options{Top: &managerTopStub{}})
 
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, tt.url, nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -589,12 +589,12 @@ func TestManagerRuntimeWorkqueuesRejectsInvalidLimit(t *testing.T) {
 
 func TestManagerRuntimeWorkqueuesPassesCustomWindow(t *testing.T) {
 	provider := &managerTopStub{}
-	srv := New(Options{Top: provider})
+	srv := authenticatedManagerHandler(t, Options{Top: provider})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/runtime/workqueues?window=30s", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -621,12 +621,12 @@ func TestManagerRuntimeWorkqueuesParsesNodeID(t *testing.T) {
 			Metrics:   accessapi.TopMetricsSource{Enabled: false, Required: false},
 		},
 	}}
-	srv := New(Options{Top: provider})
+	srv := authenticatedManagerHandler(t, Options{Top: provider})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/runtime/workqueues?window=30s&node_id=2", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -637,7 +637,7 @@ func TestManagerRuntimeWorkqueuesParsesNodeID(t *testing.T) {
 }
 
 func TestManagerRuntimeWorkqueuesRejectsInvalidNodeID(t *testing.T) {
-	srv := New(Options{Top: &managerTopStub{}})
+	srv := authenticatedManagerHandler(t, Options{Top: &managerTopStub{}})
 
 	for _, path := range []string{
 		"/manager/runtime/workqueues?node_id=bad",
@@ -646,7 +646,7 @@ func TestManagerRuntimeWorkqueuesRejectsInvalidNodeID(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 
-		srv.Engine().ServeHTTP(rec, req)
+		srv.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s status = %d, want %d; body=%s", path, rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -659,12 +659,12 @@ func TestManagerRuntimeWorkqueuesRejectsInvalidNodeID(t *testing.T) {
 
 func TestManagerRuntimeWorkqueuesClampsLargeLimit(t *testing.T) {
 	provider := &managerTopStub{}
-	srv := New(Options{Top: provider})
+	srv := authenticatedManagerHandler(t, Options{Top: provider})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/runtime/workqueues?limit=250", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -769,12 +769,12 @@ func TestManagerRealtimeMonitorReturnsUnifiedPayload(t *testing.T) {
 			Stats: []RealtimeMonitorStat{},
 		}},
 	}}
-	srv := New(Options{RealtimeMonitor: provider})
+	srv := authenticatedManagerHandler(t, Options{RealtimeMonitor: provider})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/realtime-monitor?window=15m&step=20s&category=internal", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -820,12 +820,12 @@ func TestManagerRealtimeMonitorParsesNodeID(t *testing.T) {
 		Snapshot:      []RealtimeMonitorSnapshotEntry{},
 		Cards:         []RealtimeMonitorCard{},
 	}}
-	srv := New(Options{RealtimeMonitor: provider})
+	srv := authenticatedManagerHandler(t, Options{RealtimeMonitor: provider})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/realtime-monitor?window=15m&node_id=2", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -845,12 +845,12 @@ func TestManagerRealtimeMonitorDefaultsToCommonCategory(t *testing.T) {
 		Snapshot:      []RealtimeMonitorSnapshotEntry{},
 		Cards:         []RealtimeMonitorCard{},
 	}}
-	srv := New(Options{RealtimeMonitor: provider})
+	srv := authenticatedManagerHandler(t, Options{RealtimeMonitor: provider})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/realtime-monitor", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -870,12 +870,12 @@ func TestManagerRealtimeMonitorParsesDatabaseCategory(t *testing.T) {
 		Snapshot:      []RealtimeMonitorSnapshotEntry{},
 		Cards:         []RealtimeMonitorCard{},
 	}}
-	srv := New(Options{RealtimeMonitor: provider})
+	srv := authenticatedManagerHandler(t, Options{RealtimeMonitor: provider})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/realtime-monitor?category=database", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -902,12 +902,12 @@ func TestManagerRealtimeMonitorRejectsInvalidQuery(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{RealtimeMonitor: &managerMonitorStub{}})
+			srv := authenticatedManagerHandler(t, Options{RealtimeMonitor: &managerMonitorStub{}})
 
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, tt.url, nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -1316,12 +1316,12 @@ func TestManagerChannelRuntimeMetaExactUsesPointRead(t *testing.T) {
 }
 
 func TestManagerBusinessChannelsRejectsInvalidNodeID(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/channels?node_id=bad", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -1387,7 +1387,7 @@ func TestManagerBusinessChannelCreateRouteUsesWritePermission(t *testing.T) {
 func TestManagerBusinessChannelMemberExactLookupAndMutationContracts(t *testing.T) {
 	var listReq managementusecase.ListBusinessChannelMembersRequest
 	var mutationReq managementusecase.MutateBusinessChannelMembersRequest
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		lastBusinessChannelMembersRequest:  &listReq,
 		lastBusinessChannelMutationRequest: &mutationReq,
 		businessChannelMembers: managementusecase.ListBusinessChannelMembersResponse{
@@ -1399,7 +1399,7 @@ func TestManagerBusinessChannelMemberExactLookupAndMutationContracts(t *testing.
 	}})
 
 	rec := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/channels/2/g1/subscribers?uid=u1&limit=100", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/channels/2/g1/subscribers?uid=u1&limit=100", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("exact lookup status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -1410,7 +1410,7 @@ func TestManagerBusinessChannelMemberExactLookupAndMutationContracts(t *testing.
 	rec = httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/channels/2/g1/denylist/remove", bytes.NewBufferString(`{"uids":["u1","u2"]}`))
 	req.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"requested_count":2`) || !strings.Contains(rec.Body.String(), `"changed_count":1`) {
 		t.Fatalf("mutation status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -1420,9 +1420,9 @@ func TestManagerBusinessChannelMemberExactLookupAndMutationContracts(t *testing.
 }
 
 func TestManagerBusinessChannelMemberLookupRejectsUIDWithCursor(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 	rec := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/channels/2/g1/subscribers?uid=u1&cursor=opaque", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/channels/2/g1/subscribers?uid=u1&cursor=opaque", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -1430,7 +1430,7 @@ func TestManagerBusinessChannelMemberLookupRejectsUIDWithCursor(t *testing.T) {
 
 func TestManagerBusinessChannelMutationDecodesLegacySlashID(t *testing.T) {
 	var mutationReq managementusecase.MutateBusinessChannelMembersRequest
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		lastBusinessChannelMutationRequest: &mutationReq,
 	}})
 	rec := httptest.NewRecorder()
@@ -1440,7 +1440,7 @@ func TestManagerBusinessChannelMutationDecodesLegacySlashID(t *testing.T) {
 		bytes.NewBufferString(`{"uids":["u1"]}`),
 	)
 	req.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
@@ -1451,7 +1451,7 @@ func TestManagerBusinessChannelMutationDecodesLegacySlashID(t *testing.T) {
 }
 
 func TestManagerBusinessChannelMutationRejectsMalformedUTF8(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(
 		http.MethodPost,
@@ -1459,7 +1459,7 @@ func TestManagerBusinessChannelMutationRejectsMalformedUTF8(t *testing.T) {
 		bytes.NewReader([]byte{'{', '"', 'u', 'i', 'd', 's', '"', ':', '[', '"', 0xff, '"', ']', '}'}),
 	)
 	req.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
@@ -1534,6 +1534,22 @@ type loginResponseBody struct {
 type permissionBody struct {
 	Resource string   `json:"resource"`
 	Actions  []string `json:"actions"`
+}
+
+// authenticatedManagerHandler exercises the real route and permission middleware
+// with a signed operator session for handler tests that are independent of login.
+func authenticatedManagerHandler(t *testing.T, opts Options) http.Handler {
+	t.Helper()
+	opts.Auth = testAuthConfig([]UserConfig{{
+		Username: "operator", Password: "test-password",
+		Permissions: []PermissionConfig{{Resource: "*", Actions: []string{"*"}}},
+	}})
+	srv := New(opts)
+	token := mustIssueTestToken(t, srv, "operator")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("Authorization", "Bearer "+token)
+		srv.Engine().ServeHTTP(w, r)
+	})
 }
 
 func testAuthConfig(users []UserConfig) AuthConfig {

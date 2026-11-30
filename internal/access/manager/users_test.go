@@ -15,7 +15,7 @@ import (
 func TestManagerListUsersReturnsPage(t *testing.T) {
 	nextCursor := managementusecase.UserListCursor{SlotID: 1, UID: "u1"}
 	var gotReq managementusecase.ListUsersRequest
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			usersReqSink: &gotReq,
 			usersPage: managementusecase.ListUsersResponse{
@@ -30,7 +30,7 @@ func TestManagerListUsersReturnsPage(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/users?keyword=u&limit=1", nil)
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -58,7 +58,7 @@ func TestManagerListUsersReturnsPage(t *testing.T) {
 }
 
 func TestManagerGetUserMapsDetailAndNotFound(t *testing.T) {
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			userDetail: managementusecase.UserDetail{
 				UID: "u1", SlotID: 1, HashSlot: 7, Online: true,
@@ -74,7 +74,7 @@ func TestManagerGetUserMapsDetailAndNotFound(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/users/u1", nil)
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -90,10 +90,10 @@ func TestManagerGetUserMapsDetailAndNotFound(t *testing.T) {
 		t.Fatalf("body = %s", rec.Body.String())
 	}
 
-	notFound := New(Options{Management: managerNodesStub{userDetailErr: metadb.ErrNotFound}})
+	notFound := authenticatedManagerHandler(t, Options{Management: managerNodesStub{userDetailErr: metadb.ErrNotFound}})
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/manager/users/missing", nil)
-	notFound.Engine().ServeHTTP(rec, req)
+	notFound.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("not found status = %d, want %d; body=%s", rec.Code, http.StatusNotFound, rec.Body.String())
 	}
@@ -105,7 +105,7 @@ func TestManagerGetUserMapsDetailAndNotFound(t *testing.T) {
 func TestManagerUserWritesPassParsedBodies(t *testing.T) {
 	var kickReq managementusecase.KickUserRequest
 	var resetReq managementusecase.ResetUserTokenRequest
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			kickUserReqSink: &kickReq,
 			kickUserResponse: managementusecase.KickUserResponse{
@@ -121,7 +121,7 @@ func TestManagerUserWritesPassParsedBodies(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/users/u1/kick", bytes.NewBufferString(`{"device_flag":"app"}`))
 	req.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("kick status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
 	}
@@ -135,7 +135,7 @@ func TestManagerUserWritesPassParsedBodies(t *testing.T) {
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/manager/users/u1/token/reset", bytes.NewBufferString(`{"device_flag":"web","device_level":"slave"}`))
 	req.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("reset status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
 	}
@@ -180,7 +180,7 @@ func TestManagerUsersRequireReadAndWritePermissions(t *testing.T) {
 func TestManagerSystemUsersRoutes(t *testing.T) {
 	var addReq managementusecase.MutateSystemUsersRequest
 	var removeReq managementusecase.MutateSystemUsersRequest
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			systemUsers:          managementusecase.ListSystemUsersResponse{Items: []managementusecase.SystemUser{{UID: "sys-a"}, {UID: "sys-b"}}, Total: 2},
 			systemUsersAddReq:    &addReq,
@@ -191,7 +191,7 @@ func TestManagerSystemUsersRoutes(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/system-users", nil)
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !jsonEqual(rec.Body.String(), `{"items":[{"uid":"sys-a"},{"uid":"sys-b"}],"total":2}`) {
 		t.Fatalf("list status/body = %d %s, want system user rows", rec.Code, rec.Body.String())
 	}
@@ -199,7 +199,7 @@ func TestManagerSystemUsersRoutes(t *testing.T) {
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/manager/system-users/add", bytes.NewBufferString(`{"uids":["sys-a"]}`))
 	req.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !sameStrings(addReq.UIDs, []string{"sys-a"}) || !jsonEqual(rec.Body.String(), `{"uids":["sys-a"],"changed":true}`) {
 		t.Fatalf("add status/body/request = %d %s %#v, want mutation", rec.Code, rec.Body.String(), addReq)
 	}
@@ -207,18 +207,18 @@ func TestManagerSystemUsersRoutes(t *testing.T) {
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/manager/system-users/remove", bytes.NewBufferString(`{"uids":["sys-a"]}`))
 	req.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !sameStrings(removeReq.UIDs, []string{"sys-a"}) || !jsonEqual(rec.Body.String(), `{"uids":["sys-a"],"changed":true}`) {
 		t.Fatalf("remove status/body/request = %d %s %#v, want mutation", rec.Code, rec.Body.String(), removeReq)
 	}
 }
 
 func TestManagerSystemUsersFailClosedOnInvalidInputAndStorageErrors(t *testing.T) {
-	invalid := New(Options{Management: managerNodesStub{}})
+	invalid := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPost, "/manager/system-users/add", bytes.NewBufferString(`{"uids":`))
 	request.Header.Set("Content-Type", "application/json")
-	invalid.Engine().ServeHTTP(recorder, request)
+	invalid.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("invalid body status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -237,22 +237,22 @@ func TestManagerSystemUsersFailClosedOnInvalidInputAndStorageErrors(t *testing.T
 		{name: "mutation failure", err: errors.New("storage failed"), method: http.MethodPost, path: "/manager/system-users/add", body: `{"uids":["sys-a"]}`, want: http.StatusInternalServerError},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{systemUsersErr: test.err, systemUsersMutationErr: test.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{systemUsersErr: test.err, systemUsersMutationErr: test.err}})
 			recorder := httptest.NewRecorder()
 			request := httptest.NewRequest(test.method, test.path, bytes.NewBufferString(test.body))
 			if test.body != "" {
 				request.Header.Set("Content-Type", "application/json")
 			}
-			srv.Engine().ServeHTTP(recorder, request)
+			srv.ServeHTTP(recorder, request)
 			if recorder.Code != test.want {
 				t.Fatalf("status=%d want=%d body=%s", recorder.Code, test.want, recorder.Body.String())
 			}
 		})
 	}
 
-	unwired := New(Options{})
+	unwired := authenticatedManagerHandler(t, Options{})
 	recorder = httptest.NewRecorder()
-	unwired.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/system-users", nil))
+	unwired.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/system-users", nil))
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("unwired status=%d body=%s", recorder.Code, recorder.Body.String())
 	}

@@ -438,6 +438,124 @@ func TestManagerMonitorPrometheusTransportQueueUsageSkipsUnboundedItemDepth(t *t
 	}
 }
 
+func TestManagerMonitorPrometheusFiltersZeroCapacityAndBenignLabels(t *testing.T) {
+	for _, tc := range []struct {
+		key       string
+		forbid    string
+		wantParts []string
+	}{
+		{
+			key:    "runtimePoolInflightUsage",
+			forbid: "clamp_min(",
+			wantParts: []string{
+				`sum by (component, pool) (wukongim_runtime_pool_workers) > 0`,
+			},
+		},
+		{
+			key:    "runtimePoolQueueBytesUsage",
+			forbid: "clamp_min(",
+			wantParts: []string{
+				`sum by (component, pool, queue, priority) (wukongim_runtime_pool_queue_bytes_capacity) > 0`,
+			},
+		},
+		{
+			key:    "goroutinePoolBusy",
+			forbid: "clamp_min(",
+			wantParts: []string{
+				`sum by (module, task, kind) (wukongim_goroutine_pool_capacity) > 0`,
+			},
+		},
+		{
+			key: "diagnosticsDroppedRate",
+			wantParts: []string{
+				`wukongim_diagnostics_events_dropped_total{reason!="sampled_out"}[1m]`,
+			},
+		},
+		{
+			key:    "deliveryAdmissionErrorRate",
+			forbid: `result!="ok"`,
+			wantParts: []string{
+				`wukongim_delivery_recipient_worker_admission_total{result!~"ok|accepted"}[1m]`,
+			},
+		},
+		{
+			key:    "presenceMaintenanceErrorRate",
+			forbid: `result!="ok"`,
+			wantParts: []string{
+				`wukongim_presence_expiry_total{result!~"ok|success"}[1m]`,
+				`wukongim_presence_touch_flush_total{result!~"ok|success|empty"}[1m]`,
+			},
+		},
+		{
+			key:    "nodeLifecycleState",
+			forbid: `sum by (join_state, status)`,
+			wantParts: []string{
+				`max by (join_state, status) (wukongim_node_lifecycle_nodes)`,
+			},
+		},
+		{
+			key:    "nodeHealthFreshness",
+			forbid: `sum by (freshness, status)`,
+			wantParts: []string{
+				`max by (freshness, status) (wukongim_node_health_freshness_nodes)`,
+			},
+		},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			query := requireMonitorDefinitionForTest(t, tc.key).query("1m")
+			if tc.forbid != "" && strings.Contains(query, tc.forbid) {
+				t.Fatalf("%s query = %q, must not contain %q", tc.key, query, tc.forbid)
+			}
+			for _, want := range tc.wantParts {
+				if !strings.Contains(query, want) {
+					t.Fatalf("%s query = %q, want %q", tc.key, query, want)
+				}
+			}
+		})
+	}
+
+	clusterDefs := make(map[string]clusterMonitorMetricDefinition)
+	for _, def := range managerClusterMonitorMetricDefinitions() {
+		clusterDefs[def.key] = def
+	}
+	for _, tc := range []struct {
+		key       string
+		forbid    string
+		wantParts []string
+	}{
+		{
+			key:    "workqueuePressure",
+			forbid: "clamp_min(",
+			wantParts: []string{
+				`wukongim_runtime_pool_queue_capacity > 0`,
+			},
+		},
+		{
+			key:    "internalTransportQueueUsage",
+			forbid: "clamp_min(",
+			wantParts: []string{
+				`wukongim_runtime_pool_queue_capacity{component="transport"} > 0`,
+			},
+		},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			def, ok := clusterDefs[tc.key]
+			if !ok {
+				t.Fatalf("missing cluster monitor definition %q", tc.key)
+			}
+			query := def.query("1m")
+			if tc.forbid != "" && strings.Contains(query, tc.forbid) {
+				t.Fatalf("%s query = %q, must not contain %q", tc.key, query, tc.forbid)
+			}
+			for _, want := range tc.wantParts {
+				if !strings.Contains(query, want) {
+					t.Fatalf("%s query = %q, want %q", tc.key, query, want)
+				}
+			}
+		})
+	}
+}
+
 func TestManagerMonitorPrometheusProviderOmitsTotalStatForPercentCards(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writePrometheusRangeForTest(w, "7")
@@ -556,7 +674,7 @@ func TestManagerMonitorPrometheusProviderReturnsMessageOperatorCards(t *testing.
 		`wukongim_delivery_event_queue_total{job="wukongim",result="ok"}[1m]`,
 		`wukongim_delivery_recipient_worker_queue_depth{job="wukongim"}`,
 		`wukongim_delivery_retry_total{job="wukongim",event="enqueue"}[1m]`,
-		`wukongim_delivery_recipient_worker_admission_total{job="wukongim",result!="ok"}[1m]`,
+		`wukongim_delivery_recipient_worker_admission_total{job="wukongim",result!~"ok|accepted"}[1m]`,
 		`wukongim_delivery_route_expired_total{job="wukongim"}[1m]`,
 		`wukongim_message_append_errors_total{job="wukongim"}[1m]`,
 		`wukongim_message_send_batch_stage_item_duration_seconds_bucket{job="wukongim",result="ok"}[1m]`,
@@ -570,7 +688,7 @@ func TestManagerMonitorPrometheusProviderReturnsMessageOperatorCards(t *testing.
 		`wukongim_delivery_ack_batch_rejected_total{job="wukongim"}[1m]`,
 		`wukongim_presence_endpoint_lookup_total{job="wukongim",outcome!="ok"}[1m]`,
 		`wukongim_presence_endpoint_lookup_duration_seconds_bucket{job="wukongim",outcome="ok"}[1m]`,
-		`wukongim_presence_touch_flush_total{job="wukongim",result!="ok"}[1m]`,
+		`wukongim_presence_touch_flush_total{job="wukongim",result!~"ok|success|empty"}[1m]`,
 		`wukongim_presence_expiry_duration_seconds_bucket{job="wukongim"}[1m]`,
 	} {
 		if !strings.Contains(joinedQueries, want) {

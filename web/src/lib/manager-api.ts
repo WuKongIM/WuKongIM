@@ -545,6 +545,10 @@ export async function managerFetch(path: string, init?: RequestInit) {
   return response
 }
 
+export function getManagerAuthStatus(init?: RequestInit): Promise<{ auth_enabled: boolean }> {
+  return jsonManagerFetch("/manager/auth-status", { ...init, cache: "no-store" })
+}
+
 export type ManagerLoginInfo = {
   guest?: ManagerLoginCredentials
 }

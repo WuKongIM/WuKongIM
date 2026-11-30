@@ -77,10 +77,10 @@ func TestDBInspectQuerySuccess(t *testing.T) {
 			Stats: managementusecase.DBInspectStats{ScanMode: "local-bounded", ReturnedRows: 1},
 		},
 	}
-	srv := New(Options{ListenAddr: "127.0.0.1:0", Management: mgmt})
+	srv := authenticatedManagerHandler(t, Options{ListenAddr: "127.0.0.1:0", Management: mgmt})
 	req := httptest.NewRequest(http.MethodPost, "/manager/db/inspect/query", strings.NewReader(`{"node_id":2,"query":"show tables"}`))
 	rec := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s, want 200", rec.Code, rec.Body.String())
 	}
@@ -100,10 +100,10 @@ func TestDBInspectTablesAndDescribe(t *testing.T) {
 	mgmt := &fakeDBInspectManagement{
 		resp: managementusecase.DBInspectQueryResponse{NodeID: 1, Rows: []managementusecase.DBInspectRow{{"column": "uid"}}},
 	}
-	srv := New(Options{ListenAddr: "127.0.0.1:0", Management: mgmt})
+	srv := authenticatedManagerHandler(t, Options{ListenAddr: "127.0.0.1:0", Management: mgmt})
 
 	rec := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/db/inspect/tables?node_id=1", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/db/inspect/tables?node_id=1", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("tables status = %d body=%s, want 200", rec.Code, rec.Body.String())
 	}
@@ -112,7 +112,7 @@ func TestDBInspectTablesAndDescribe(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/db/inspect/tables/meta/user?node_id=1", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/db/inspect/tables/meta/user?node_id=1", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("describe status = %d body=%s, want 200", rec.Code, rec.Body.String())
 	}
@@ -122,16 +122,16 @@ func TestDBInspectTablesAndDescribe(t *testing.T) {
 }
 
 func TestDBInspectHTTPValidationAndUnavailable(t *testing.T) {
-	srv := New(Options{ListenAddr: "127.0.0.1:0", Management: &fakeDBInspectManagement{err: managementusecase.ErrDBInspectUnavailable}})
+	srv := authenticatedManagerHandler(t, Options{ListenAddr: "127.0.0.1:0", Management: &fakeDBInspectManagement{err: managementusecase.ErrDBInspectUnavailable}})
 
 	rec := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/manager/db/inspect/query", strings.NewReader(`{"query":""}`)))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/manager/db/inspect/query", strings.NewReader(`{"query":""}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("empty query status = %d, want 400", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()
-	srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/manager/db/inspect/query", strings.NewReader(`{"query":"show tables"}`)))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/manager/db/inspect/query", strings.NewReader(`{"query":"show tables"}`)))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("unavailable status = %d, want 503", rec.Code)
 	}
@@ -148,9 +148,9 @@ func TestDBInspectMapsInvalidAndCursorErrorsToBadRequest(t *testing.T) {
 		{name: "cursor mismatch", err: dbinspect.ErrCursorMismatch},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{ListenAddr: "127.0.0.1:0", Management: &fakeDBInspectManagement{err: tt.err}})
+			srv := authenticatedManagerHandler(t, Options{ListenAddr: "127.0.0.1:0", Management: &fakeDBInspectManagement{err: tt.err}})
 			rec := httptest.NewRecorder()
-			srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/manager/db/inspect/query", strings.NewReader(`{"query":"show tables"}`)))
+			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/manager/db/inspect/query", strings.NewReader(`{"query":"show tables"}`)))
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d body=%s, want 400", rec.Code, rec.Body.String())
 			}

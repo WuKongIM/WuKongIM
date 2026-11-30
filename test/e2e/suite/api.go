@@ -101,6 +101,9 @@ func postJSONBytesWithClient(ctx context.Context, client *http.Client, url strin
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if err := AttachDefaultManagerAuth(ctx, req); err != nil {
+		return nil, err
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -131,6 +134,9 @@ func postJSONBytesWithClient(ctx context.Context, client *http.Client, url strin
 func GetJSON(ctx context.Context, url string, out any) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
+		return nil, err
+	}
+	if err := AttachDefaultManagerAuth(ctx, req); err != nil {
 		return nil, err
 	}
 	resp, err := http.DefaultClient.Do(req)

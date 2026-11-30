@@ -968,6 +968,9 @@ func postJSONStatus(ctx context.Context, url string, body any, out any) (int, []
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if err := AttachDefaultManagerAuth(ctx, req); err != nil {
+		return 0, nil, err
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

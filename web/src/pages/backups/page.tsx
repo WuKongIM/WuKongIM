@@ -486,7 +486,7 @@ export function BackupsPage() {
       {!canWrite ? (
         <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-foreground">
           {intl.formatMessage({
-            id: authStatus === "readonly" ? "backups.authReadonly" : "backups.write.permission",
+            id: "backups.write.permission",
           })}
         </div>
       ) : null}

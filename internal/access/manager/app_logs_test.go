@@ -16,7 +16,7 @@ import (
 func TestManagerApplicationLogEntriesParsesQueryAndReturnsJSON(t *testing.T) {
 	var reqSink managementusecase.ApplicationLogEntriesRequest
 	parsedAt := time.Date(2026, 6, 17, 12, 3, 4, 123456789, time.UTC)
-	srv := New(Options{Management: managerApplicationLogsStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerApplicationLogsStub{
 		entriesReqSink: &reqSink,
 		entriesPage: managementusecase.ApplicationLogEntriesResponse{
 			NodeID: 2,
@@ -40,7 +40,7 @@ func TestManagerApplicationLogEntriesParsesQueryAndReturnsJSON(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/app-logs?node_id=2&source=warn&limit=25&cursor=opaque%2Bcursor&keyword=started&levels=INFO,%20WARN,,", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -77,12 +77,12 @@ func TestManagerApplicationLogEntriesParsesQueryAndReturnsJSON(t *testing.T) {
 
 func TestManagerApplicationLogEntriesDefaultsSource(t *testing.T) {
 	var reqSink managementusecase.ApplicationLogEntriesRequest
-	srv := New(Options{Management: managerApplicationLogsStub{entriesReqSink: &reqSink}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerApplicationLogsStub{entriesReqSink: &reqSink}})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/app-logs?node_id=3", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -94,7 +94,7 @@ func TestManagerApplicationLogEntriesDefaultsSource(t *testing.T) {
 
 func TestManagerApplicationLogSourcesReturnsJSON(t *testing.T) {
 	modifiedAt := time.Date(2026, 6, 17, 13, 0, 0, 0, time.UTC)
-	srv := New(Options{Management: managerApplicationLogsStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerApplicationLogsStub{
 		sourcesPage: managementusecase.ApplicationLogSourcesResponse{
 			NodeID: 4,
 			Sources: []managementusecase.ApplicationLogSource{{
@@ -113,7 +113,7 @@ func TestManagerApplicationLogSourcesReturnsJSON(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/app-logs/sources?node_id=4", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -138,7 +138,7 @@ func TestManagerApplicationLogSourcesReturnsJSON(t *testing.T) {
 }
 
 func TestManagerApplicationLogStreamWritesLineEvent(t *testing.T) {
-	srv := New(Options{Management: managerApplicationLogsStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerApplicationLogsStub{
 		entriesPage: managementusecase.ApplicationLogEntriesResponse{
 			NodeID: 2,
 			Source: "app",
@@ -156,7 +156,7 @@ func TestManagerApplicationLogStreamWritesLineEvent(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/app-logs/stream?node_id=2", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -187,7 +187,7 @@ func TestManagerApplicationLogStreamWritesLineEvent(t *testing.T) {
 }
 
 func TestManagerApplicationLogStreamWritesRotationBeforeLineEvents(t *testing.T) {
-	srv := New(Options{Management: managerApplicationLogsStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerApplicationLogsStub{
 		entriesPage: managementusecase.ApplicationLogEntriesResponse{
 			NodeID:  2,
 			Source:  "app",
@@ -206,7 +206,7 @@ func TestManagerApplicationLogStreamWritesRotationBeforeLineEvents(t *testing.T)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/app-logs/stream?node_id=2", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -242,12 +242,12 @@ func TestManagerApplicationLogStreamWritesRotationBeforeLineEvents(t *testing.T)
 }
 
 func TestManagerApplicationLogStreamMapsReadErrorsToHTTPStatus(t *testing.T) {
-	srv := New(Options{Management: managerApplicationLogsStub{entriesErr: metadb.ErrNotFound}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerApplicationLogsStub{entriesErr: metadb.ErrNotFound}})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/app-logs/stream?node_id=1", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusNotFound, rec.Body.String())
@@ -351,11 +351,11 @@ func TestManagerApplicationLogRoutesMapErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{Management: tt.mgmt})
+			srv := authenticatedManagerHandler(t, Options{Management: tt.mgmt})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, tt.target, nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.status {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.status, rec.Body.String())

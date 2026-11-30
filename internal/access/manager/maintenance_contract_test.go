@@ -8,7 +8,7 @@ import (
 )
 
 func TestRestoreMaintenanceBlocksBusinessAndMutationRoutesButKeepsRecoveryReads(t *testing.T) {
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Maintenance: func() bool { return true },
 		Management:  managerNodesStub{},
 	})
@@ -29,7 +29,7 @@ func TestRestoreMaintenanceBlocksBusinessAndMutationRoutesButKeepsRecoveryReads(
 	}
 	for _, test := range tests {
 		recorder := httptest.NewRecorder()
-		srv.Engine().ServeHTTP(recorder, httptest.NewRequest(test.method, test.path, nil))
+		srv.ServeHTTP(recorder, httptest.NewRequest(test.method, test.path, nil))
 		if recorder.Code != test.wantStatus {
 			t.Fatalf("%s %s status=%d want=%d body=%s", test.method, test.path, recorder.Code, test.wantStatus, recorder.Body.String())
 		}
@@ -44,9 +44,9 @@ func TestRestoreMaintenanceBlocksBusinessAndMutationRoutesButKeepsRecoveryReads(
 
 func TestRestoreMaintenanceGateIsInactiveWithoutProviderOrActiveState(t *testing.T) {
 	for _, maintenance := range []func() bool{nil, func() bool { return false }} {
-		srv := New(Options{Maintenance: maintenance, Management: managerNodesStub{}})
+		srv := authenticatedManagerHandler(t, Options{Maintenance: maintenance, Management: managerNodesStub{}})
 		recorder := httptest.NewRecorder()
-		srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/channels", nil))
+		srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/channels", nil))
 		if recorder.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 		}

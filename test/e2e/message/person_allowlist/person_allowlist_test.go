@@ -48,7 +48,7 @@ func TestPersonalAllowlistPreparesMembershipAndActivatesOwner(t *testing.T) {
 			for id := 1; id <= count; id++ {
 				opts = append(opts, suite.WithNodeConfigOverrides(uint64(id), map[string]string{
 					"WK_CLUSTER_HASH_SLOT_COUNT": "256", "WK_GATEWAY_TOKEN_AUTH_ON": "false",
-					"WK_MANAGER_AUTH_ON": "false", "WK_MESSAGE_PERSON_WHITELIST_ENABLED": "true",
+					"WK_MESSAGE_PERSON_WHITELIST_ENABLED": "true",
 				}))
 			}
 			cluster := suite.New(t).StartStaticCluster(count, opts...)

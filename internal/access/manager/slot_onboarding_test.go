@@ -268,7 +268,7 @@ func TestManagerNodeOnboardingStartRequiresWritePermission(t *testing.T) {
 
 func TestManagerNodeOnboardingAdvancePreservesBoundAndAcceptedSemantics(t *testing.T) {
 	var seen managementusecase.NodeOnboardingAdvanceRequest
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		nodeOnboardingAdvanceReqSink: &seen,
 		nodeOnboardingAdvance: managementusecase.NodeOnboardingStartResponse{
 			StateRevision: 18, TargetNodeID: 4, MaxSlotMoves: 3, Created: 1,
@@ -279,7 +279,7 @@ func TestManagerNodeOnboardingAdvancePreservesBoundAndAcceptedSemantics(t *testi
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPost, "/manager/nodes/4/onboarding/advance", strings.NewReader(`{"max_slot_moves":3}`))
 	request.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(recorder, request)
+	srv.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusAccepted {
 		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -288,9 +288,9 @@ func TestManagerNodeOnboardingAdvancePreservesBoundAndAcceptedSemantics(t *testi
 		t.Fatalf("request=%#v body=%s", seen, recorder.Body.String())
 	}
 
-	noop := New(Options{Management: managerNodesStub{nodeOnboardingAdvance: managementusecase.NodeOnboardingStartResponse{TargetNodeID: 4}}})
+	noop := authenticatedManagerHandler(t, Options{Management: managerNodesStub{nodeOnboardingAdvance: managementusecase.NodeOnboardingStartResponse{TargetNodeID: 4}}})
 	recorder = httptest.NewRecorder()
-	noop.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/manager/nodes/4/onboarding/advance", nil))
+	noop.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/manager/nodes/4/onboarding/advance", nil))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("noop status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -306,18 +306,18 @@ func TestManagerNodeOnboardingAdvanceMapsStableAdmissionFailures(t *testing.T) {
 		{err: managementusecase.ErrNodeOnboardingUnavailable, want: http.StatusServiceUnavailable},
 	}
 	for _, test := range tests {
-		srv := New(Options{Management: managerNodesStub{nodeOnboardingAdvanceErr: test.err}})
+		srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{nodeOnboardingAdvanceErr: test.err}})
 		recorder := httptest.NewRecorder()
-		srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/manager/nodes/4/onboarding/advance", nil))
+		srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/manager/nodes/4/onboarding/advance", nil))
 		if recorder.Code != test.want {
 			t.Fatalf("error=%v status=%d body=%s", test.err, recorder.Code, recorder.Body.String())
 		}
 	}
 
 	for _, path := range []string{"/manager/nodes/0/onboarding/advance", "/manager/nodes/bad/onboarding/advance"} {
-		srv := New(Options{Management: managerNodesStub{}})
+		srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 		recorder := httptest.NewRecorder()
-		srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, path, nil))
+		srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, path, nil))
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("path=%s status=%d body=%s", path, recorder.Code, recorder.Body.String())
 		}

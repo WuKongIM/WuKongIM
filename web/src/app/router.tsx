@@ -1,10 +1,23 @@
 import type { ComponentType } from "react"
-import { Navigate, createBrowserRouter, useLocation, type RouteObject } from "react-router-dom"
+import { Navigate, createBrowserRouter, useLocation, type LoaderFunctionArgs, type RouteObject } from "react-router-dom"
 
-import { PublicOnlyRoute } from "@/auth/protected-route"
+import { useAuthStore } from "@/auth/auth-store"
+import { getManagerAuthStatus } from "@/lib/manager-api"
+import { ManagerRoute } from "@/auth/protected-route"
 import { LoginPage } from "@/pages/login/page"
 import { NotFoundPage, RouteErrorPage, RouteLoadingPage } from "@/pages/system/route-state-page"
 import { defaultAppPath } from "@/lib/navigation"
+
+async function loadManagerAuthStatus({ request }: LoaderFunctionArgs) {
+  const { auth_enabled } = await getManagerAuthStatus({ signal: request.signal })
+  if (typeof auth_enabled !== "boolean") {
+    throw new Error("Invalid Manager authentication status")
+  }
+  if (!auth_enabled && !request.signal.aborted) {
+    useAuthStore.getState().logout()
+  }
+  return auth_enabled
+}
 
 function RedirectWithSearch({ tab, to }: { tab?: string; to: string }) {
   const location = useLocation()
@@ -23,14 +36,19 @@ function lazyComponent(load: () => Promise<ComponentType>): NonNullable<RouteObj
 export const routes: RouteObject[] = [
   {
     path: "/login",
+    loader: loadManagerAuthStatus,
+    errorElement: <RouteErrorPage />,
+    HydrateFallback: RouteLoadingPage,
     element: (
-      <PublicOnlyRoute>
+      <ManagerRoute login>
         <LoginPage />
-      </PublicOnlyRoute>
+      </ManagerRoute>
     ),
   },
   {
     path: "/",
+    loader: loadManagerAuthStatus,
+    shouldRevalidate: () => true,
     errorElement: <RouteErrorPage />,
     HydrateFallback: RouteLoadingPage,
     lazy: lazyComponent(async () => (await import("@/app/protected-app-shell")).ProtectedAppShell),

@@ -126,7 +126,7 @@ When the corresponding `api.external_*` is omitted, default external `/route` an
 | TOML | Environment | Type | Description |
 | --- | --- | --- | --- |
 | `manager.listen_addr` | `WK_MANAGER_LISTEN_ADDR` | `string` | Listener for the Manager administration service; an empty value disables Manager. |
-| `manager.auth_on` | `WK_MANAGER_AUTH_ON` | `bool` | Requires JWT login authentication for Manager routes; disabled when omitted. With `false`, Manager routes require no JWT, so do not expose an unauthenticated service to untrusted networks. |
+| `manager.auth_on` | `WK_MANAGER_AUTH_ON` | `bool` | Enables the management API and JWT login. When omitted or false, the Manager browser shows setup instructions and only GET /manager/auth-status is available. |
 | `manager.jwt_secret` | `WK_MANAGER_JWT_SECRET` | `string` | Secret used to sign and verify Manager JWTs; required when Manager is listening with authentication enabled. Redacted in startup snapshots and diagnostics. |
 | `manager.jwt_issuer` | `WK_MANAGER_JWT_ISSUER` | `string` | Issuer written to the Manager JWT `iss` claim. |
 | `manager.jwt_expire` | `WK_MANAGER_JWT_EXPIRE` | `duration` | Manager JWT lifetime; when Manager is listening with authentication enabled, omitted or explicit `0` uses `24h`, while a negative value fails startup. |

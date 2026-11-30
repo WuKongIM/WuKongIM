@@ -254,7 +254,7 @@ func TestManagerNodePluginLifecycleMutations(t *testing.T) {
 }
 
 func TestManagerNodePluginConfigRejectsInvalidBody(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 
 	for _, tt := range []struct {
 		name string
@@ -269,7 +269,7 @@ func TestManagerNodePluginConfigRejectsInvalidBody(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPut, "/manager/nodes/2/plugins/wk.persist/config", strings.NewReader(tt.body))
 			req.Header.Set("Content-Type", "application/json")
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -421,7 +421,7 @@ func TestManagerPluginBindingsRequirePluginPermissions(t *testing.T) {
 }
 
 func TestManagerPluginBindingsRejectInvalidRequests(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 
 	for _, tt := range []struct {
 		name   string
@@ -441,7 +441,7 @@ func TestManagerPluginBindingsRejectInvalidRequests(t *testing.T) {
 			if tt.body != "" {
 				req.Header.Set("Content-Type", "application/json")
 			}
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -451,7 +451,7 @@ func TestManagerPluginBindingsRejectInvalidRequests(t *testing.T) {
 }
 
 func TestManagerNodePluginRejectsInvalidTarget(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 
 	tests := []struct {
 		name string
@@ -474,7 +474,7 @@ func TestManagerNodePluginRejectsInvalidTarget(t *testing.T) {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -514,11 +514,11 @@ func TestManagerNodePluginMapsUsecaseErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{pluginDetailErr: tt.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{pluginDetailErr: tt.err}})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/manager/nodes/2/plugins/wk.persist", nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.code {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.code, rec.Body.String())

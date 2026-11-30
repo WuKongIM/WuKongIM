@@ -30,6 +30,12 @@ type loginInfoResponse struct {
 	Guest *loginRequest `json:"guest,omitempty"`
 }
 
+// handleAuthStatus lets the browser check the current server policy before restoring access.
+func (s *Server) handleAuthStatus(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"auth_enabled": s.auth.enabled()})
+}
+
 // handleLoginInfo publishes only the explicitly configured guest credentials
 // for the anonymous login page. Other static accounts remain private.
 func (s *Server) handleLoginInfo(c *gin.Context) {

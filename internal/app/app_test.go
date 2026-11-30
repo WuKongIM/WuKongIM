@@ -1385,7 +1385,21 @@ func TestManagerServerListsLocalNodeRuntimeSummary(t *testing.T) {
 		},
 	}
 	app, err := newTestApp(t, Config{
-		Manager: ManagerConfig{ListenAddr: ":0"},
+		Manager: ManagerConfig{
+			ListenAddr: ":0",
+			AuthOn:     true,
+			JWTSecret:  "manager-secret",
+			JWTIssuer:  "wukongim-manager",
+			JWTExpire:  time.Hour,
+			Users: []ManagerUserConfig{{
+				Username: "admin",
+				Password: "secret",
+				Permissions: []ManagerPermissionConfig{{
+					Resource: "cluster.node",
+					Actions:  []string{"r"},
+				}},
+			}},
+		},
 	}, WithCluster(cluster), WithOnlineRegistry(onlineRegistry), WithGateway(gatewayRuntime), WithBuildVersion("v3.0.0-beta.7"))
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -1398,8 +1412,24 @@ func TestManagerServerListsLocalNodeRuntimeSummary(t *testing.T) {
 	app.channelRuntimeSummary.SetChannelRuntimeCount(0, channelruntime.RoleLeader, 2)
 	app.channelRuntimeSummary.SetChannelRuntimeCount(0, channelruntime.RoleFollower, 3)
 
+	loginRec := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/manager/login", strings.NewReader(`{"username":"admin","password":"secret"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	srv.Engine().ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status = %d, want %d; body=%s", loginRec.Code, http.StatusOK, loginRec.Body.String())
+	}
+	var loginBody struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginBody); err != nil {
+		t.Fatalf("Unmarshal login body error = %v", err)
+	}
+
 	rec := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/nodes", nil))
+	nodesReq := httptest.NewRequest(http.MethodGet, "/manager/nodes", nil)
+	nodesReq.Header.Set("Authorization", "Bearer "+loginBody.AccessToken)
+	srv.Engine().ServeHTTP(rec, nodesReq)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("nodes status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())

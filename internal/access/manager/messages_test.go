@@ -13,11 +13,11 @@ import (
 )
 
 func TestManagerMessagesRejectsChannelFilterWithoutChannelID(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/messages?channel_type=2", nil)
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusBadRequest || !jsonEqual(rec.Body.String(), `{"error":"bad_request","message":"channel_id is required for message filters"}`) {
 		t.Fatalf("status/body = %d %s, want missing channel_id", rec.Code, rec.Body.String())
@@ -27,7 +27,7 @@ func TestManagerMessagesRejectsChannelFilterWithoutChannelID(t *testing.T) {
 func TestManagerMessagesReturnsClusterLatestByDefault(t *testing.T) {
 	var gotReq managementusecase.ListMessagesRequest
 	nextCursor := managementusecase.MessageListCursor{BeforeMessageID: 101}
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		messagesReqSink: &gotReq,
 		messagesPage: managementusecase.ListMessagesResponse{
 			Items:   []managementusecase.Message{{MessageID: 101, MessageSeq: 10, ChannelID: "room-1", ChannelType: 2}},
@@ -37,7 +37,7 @@ func TestManagerMessagesReturnsClusterLatestByDefault(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/messages?limit=50", nil)
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
@@ -52,12 +52,12 @@ func TestManagerMessagesReturnsClusterLatestByDefault(t *testing.T) {
 }
 
 func TestManagerMessagesReportsLatestIndexBackpressure(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		messagesErr: managementusecase.ErrLatestMessagesBackpressured,
 	}})
 
 	rec := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/messages?limit=50", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/messages?limit=50", nil))
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
@@ -74,7 +74,7 @@ func TestManagerMessagesReturnsPagedList(t *testing.T) {
 	var gotReq managementusecase.ListMessagesRequest
 	inputCursor := managementusecase.MessageListCursor{BeforeSeq: 11}
 	nextCursor := managementusecase.MessageListCursor{BeforeSeq: 9}
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			messagesReqSink: &gotReq,
 			messagesPage: managementusecase.ListMessagesResponse{
@@ -91,7 +91,7 @@ func TestManagerMessagesReturnsPagedList(t *testing.T) {
 	rec := httptest.NewRecorder()
 	path := "/manager/messages?channel_id=room-1&channel_type=2&limit=1&message_id=101&client_msg_no=c-101&cursor=" + mustEncodeMessageCursorForTest(t, inputCursor)
 	req := httptest.NewRequest(http.MethodGet, path, nil)
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -107,7 +107,7 @@ func TestManagerMessagesReturnsPagedList(t *testing.T) {
 }
 
 func TestManagerMessagesPreservesUint64MessageIDsForJavaScriptClients(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		messagesPage: managementusecase.ListMessagesResponse{
 			Items: []managementusecase.Message{
 				{MessageID: 2076275923258192000, MessageSeq: 2, ChannelID: "room-1", ChannelType: 2},
@@ -118,7 +118,7 @@ func TestManagerMessagesPreservesUint64MessageIDsForJavaScriptClients(t *testing
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/messages?limit=50", nil)
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
@@ -204,7 +204,7 @@ func TestManagerMessageRetentionAdvancesBoundary(t *testing.T) {
 }
 
 func TestManagerMessageRetentionReturnsBlockedStatus(t *testing.T) {
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			retentionResult: managementusecase.AdvanceMessageRetentionResponse{
 				ChannelID: "room-1", ChannelType: 2, RequestedThroughSeq: 10,
@@ -218,7 +218,7 @@ func TestManagerMessageRetentionReturnsBlockedStatus(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/messages/retention", strings.NewReader(`{"channel_id":"room-1","channel_type":2,"through_seq":10}`))
 	req.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK || !jsonEqual(rec.Body.String(), `{"channel_id":"room-1","channel_type":2,"requested_through_seq":10,"advanced_through_seq":4,"min_available_seq":5,"status":"blocked","blocked_reason":"replay_cursor"}`) {
 		t.Fatalf("status/body = %d %s, want blocked response", rec.Code, rec.Body.String())
@@ -226,12 +226,12 @@ func TestManagerMessageRetentionReturnsBlockedStatus(t *testing.T) {
 }
 
 func TestManagerMessageRetentionMapsUnavailable(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{retentionErr: managementusecase.ErrMessageRetentionUnavailable}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{retentionErr: managementusecase.ErrMessageRetentionUnavailable}})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/messages/retention", strings.NewReader(`{"channel_id":"room-1","channel_type":2,"through_seq":10}`))
 	req.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable || !jsonEqual(rec.Body.String(), `{"error":"service_unavailable","message":"message retention unavailable"}`) {
 		t.Fatalf("status/body = %d %s, want retention unavailable", rec.Code, rec.Body.String())

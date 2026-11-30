@@ -60,14 +60,19 @@ func TestWKCLINodeOperationsLifecycleWithTraffic(t *testing.T) {
 
 	contextDir := t.TempDir()
 	runWKCLI(t, contextDir, "context", "add", "ops", "--server", "http://"+cluster.MustNode(1).ManagerAddr(), "--select")
+	tokenCtx, cancelToken := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelToken()
+	managerToken, err := suite.DefaultManagerToken(tokenCtx, cluster.MustNode(1).ManagerAddr())
+	require.NoError(t, err, cluster.DumpDiagnostics())
+
 	eventuallyWKCLIContains(t, contextDir, 30*time.Second,
-		[]string{"node", "ls", "--context", "ops"},
+		[]string{"node", "ls", "--context", "ops", "--token", managerToken},
 		[]string{"node=4", "join_state=joining", "schedulable=false", "health=fresh/alive", "control_rev="},
 		cluster.DumpDiagnostics,
 	)
 
 	eventuallyWKCLIContains(t, contextDir, 30*time.Second,
-		[]string{"node", "activate", "4", "--context", "ops"},
+		[]string{"node", "activate", "4", "--context", "ops", "--token", managerToken},
 		[]string{"node=4", "join_state=active"},
 		cluster.DumpDiagnostics,
 	)
@@ -76,7 +81,7 @@ func TestWKCLINodeOperationsLifecycleWithTraffic(t *testing.T) {
 	requireTrafficProgress(t, cluster, traffic, 3, 10*time.Second)
 
 	onboardingOut := eventuallyWKCLIContains(t, contextDir, 60*time.Second,
-		[]string{"node", "onboarding", "start", "4", "--context", "ops", "--max-slot-moves", "1", "--json"},
+		[]string{"node", "onboarding", "start", "4", "--context", "ops", "--token", managerToken, "--max-slot-moves", "1", "--json"},
 		[]string{`"created":`, `"target_node_id": 4`},
 		cluster.DumpDiagnostics,
 	)
@@ -86,26 +91,26 @@ func TestWKCLINodeOperationsLifecycleWithTraffic(t *testing.T) {
 	requireTrafficProgress(t, cluster, traffic, 3, 10*time.Second)
 
 	eventuallyWKCLIContains(t, contextDir, 90*time.Second,
-		[]string{"node", "scale-in", "start", "4", "--context", "ops"},
+		[]string{"node", "scale-in", "start", "4", "--context", "ops", "--token", managerToken},
 		[]string{"node=4", "join_state=leaving"},
 		cluster.DumpDiagnostics,
 	)
 	manager.EventuallyNodeJoinState(t, 4, "leaving", 30*time.Second)
 
 	eventuallyWKCLIContains(t, contextDir, 30*time.Second,
-		[]string{"node", "scale-in", "drain", "4", "--context", "ops", "--draining=true"},
+		[]string{"node", "scale-in", "drain", "4", "--context", "ops", "--token", managerToken, "--draining=true"},
 		[]string{"draining=true", "gateway_sessions=", "active_online=", "total_online=", "pending_activations=", "unknown="},
 		cluster.DumpDiagnostics,
 	)
 	requireTrafficProgress(t, cluster, traffic, 3, 10*time.Second)
 
 	eventuallyWKCLIContains(t, contextDir, 60*time.Second,
-		[]string{"node", "scale-in", "plan", "4", "--context", "ops", "--max-slot-moves", "1", "--json"},
+		[]string{"node", "scale-in", "plan", "4", "--context", "ops", "--token", managerToken, "--max-slot-moves", "1", "--json"},
 		[]string{`"node_id": 4`, `"blocked_by_status": false`, `"source_node_id": 4`, `"candidates": [`},
 		cluster.DumpDiagnostics,
 	)
 	advanceOut := eventuallyWKCLIContains(t, contextDir, 60*time.Second,
-		[]string{"node", "scale-in", "advance", "4", "--context", "ops", "--max-slot-moves", "1", "--json"},
+		[]string{"node", "scale-in", "advance", "4", "--context", "ops", "--token", managerToken, "--max-slot-moves", "1", "--json"},
 		[]string{`"node_id": 4`, `"created":`, `"state_revision":`},
 		cluster.DumpDiagnostics,
 	)
@@ -120,14 +125,14 @@ func TestWKCLINodeOperationsLifecycleWithTraffic(t *testing.T) {
 	safe := manager.EventuallyScaleInSafeToRemove(t, 4, 150*time.Second)
 	require.True(t, safe.SafeToRemove, "status=%#v", safe)
 	statusOut := eventuallyWKCLIContains(t, contextDir, 30*time.Second,
-		[]string{"node", "scale-in", "status", "4", "--context", "ops"},
+		[]string{"node", "scale-in", "status", "4", "--context", "ops", "--token", managerToken},
 		[]string{"safe_to_remove=true", "control_rev=", "gateway_sessions=0", "blocked_reasons="},
 		cluster.DumpDiagnostics,
 	)
 	require.Contains(t, statusOut, "health=")
 
 	eventuallyWKCLIContains(t, contextDir, 60*time.Second,
-		[]string{"node", "scale-in", "remove", "4", "--context", "ops"},
+		[]string{"node", "scale-in", "remove", "4", "--context", "ops", "--token", managerToken},
 		[]string{"node=4", "join_state=removed"},
 		cluster.DumpDiagnostics,
 	)

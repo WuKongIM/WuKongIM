@@ -112,8 +112,8 @@ func TestManagerOpsMCPAdministrationRequiresManagerAuth(t *testing.T) {
 
 	srv.Engine().ServeHTTP(recorder, request)
 
-	if recorder.Code != http.StatusServiceUnavailable ||
-		!jsonEqual(recorder.Body.String(), `{"error":"manager_auth_required","message":"manager authentication must be enabled before MCP administration"}`) {
+	if recorder.Code != http.StatusForbidden ||
+		!jsonEqual(recorder.Body.String(), `{"error":"manager_auth_disabled","message":"enable Manager authentication to use the management API"}`) {
 		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
 }

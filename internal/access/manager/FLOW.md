@@ -43,6 +43,9 @@ remote node read or action
 
 ## Invariants and Failure Semantics
 
+- The browser checks the public, uncached `GET /manager/auth-status` before
+  entering the Manager UI. Disabled authentication serves setup instructions
+  and registers only the status endpoint. Other management and MCP requests return 403.
 - With authentication enabled, `GET /manager/login` publicly returns only the
   configured `guest` credentials with `Cache-Control: no-store`; POST performs
   login. Protected Manager routes use their declared resource permission.

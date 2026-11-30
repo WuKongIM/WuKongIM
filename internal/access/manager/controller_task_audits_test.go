@@ -87,7 +87,7 @@ func TestManagerControllerTaskAuditsReturnsFilteredList(t *testing.T) {
 func TestManagerControllerTaskAuditEventsReturnsTimeline(t *testing.T) {
 	var seen string
 	at := time.Date(2026, 6, 29, 10, 0, 0, 0, time.UTC)
-	srv := New(Options{Management: managerNodesStub{
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 		controllerTaskAuditEventsIDSink: &seen,
 		controllerTaskAuditEventsResponse: managementusecase.ControllerTaskAuditEventsResponse{
 			Task: managementusecase.ControllerTaskAuditSnapshot{TaskID: "task-a", EventCount: 2},
@@ -101,7 +101,7 @@ func TestManagerControllerTaskAuditEventsReturnsTimeline(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/controller/task-audits/task-a/events", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -170,11 +170,11 @@ func TestManagerControllerTaskAuditEventsReturnsTimeline(t *testing.T) {
 }
 
 func TestManagerControllerTaskAuditUnavailableMapsToHTTP503(t *testing.T) {
-	srv := New(Options{Management: managerNodesStub{controllerTaskAuditEventsErr: managementusecase.ErrControllerTaskAuditUnavailable}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{controllerTaskAuditEventsErr: managementusecase.ErrControllerTaskAuditUnavailable}})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/manager/controller/task-audits/task-a/events", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusServiceUnavailable, rec.Body.String())

@@ -15,7 +15,7 @@ import (
 
 func TestManagerJoinNodeRouteReturnsAccepted(t *testing.T) {
 	var seen managementusecase.JoinNodeRequest
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			joinNodeReqSink: &seen,
 			joinNodeResponse: managementusecase.JoinNodeResponse{
@@ -32,7 +32,7 @@ func TestManagerJoinNodeRouteReturnsAccepted(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/manager/nodes/join", strings.NewReader(`{"node_id":4,"name":"node-4","addr":"10.0.0.4:11110","capacity_weight":3}`))
 	req.Header.Set("Content-Type", "application/json")
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusAccepted, rec.Body.String())
@@ -46,7 +46,7 @@ func TestManagerJoinNodeRouteReturnsAccepted(t *testing.T) {
 }
 
 func TestManagerJoinNodeRouteReturnsOKForIdempotent(t *testing.T) {
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			joinNodeResponse: managementusecase.JoinNodeResponse{
 				Created:   false,
@@ -62,7 +62,7 @@ func TestManagerJoinNodeRouteReturnsOKForIdempotent(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/manager/nodes/join", strings.NewReader(`{"node_id":4,"addr":"10.0.0.4:11110"}`))
 	req.Header.Set("Content-Type", "application/json")
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -71,7 +71,7 @@ func TestManagerJoinNodeRouteReturnsOKForIdempotent(t *testing.T) {
 
 func TestManagerActivateNodeRouteReturnsAccepted(t *testing.T) {
 	var seen managementusecase.ActivateNodeRequest
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			activateNodeReqSink: &seen,
 			activateNodeResponse: managementusecase.ActivateNodeResponse{
@@ -86,7 +86,7 @@ func TestManagerActivateNodeRouteReturnsAccepted(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/nodes/4/activate", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusAccepted, rec.Body.String())
@@ -118,12 +118,12 @@ func TestManagerJoinAndActivateNodeRoutesMapErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run("join "+tt.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{joinNodeErr: tt.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{joinNodeErr: tt.err}})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/manager/nodes/join", strings.NewReader(`{"node_id":4,"addr":"10.0.0.4:11110"}`))
 			req.Header.Set("Content-Type", "application/json")
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.status {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.status, rec.Body.String())
@@ -140,11 +140,11 @@ func TestManagerJoinAndActivateNodeRoutesMapErrors(t *testing.T) {
 		})
 
 		t.Run("activate "+tt.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{activateNodeErr: tt.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{activateNodeErr: tt.err}})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/manager/nodes/4/activate", nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.status {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.status, rec.Body.String())
@@ -155,11 +155,11 @@ func TestManagerJoinAndActivateNodeRoutesMapErrors(t *testing.T) {
 
 func TestManagerActivateNodeRouteReturnsReadinessDetail(t *testing.T) {
 	err := fmt.Errorf("%w: transport=false last_error=dial failed", managementusecase.ErrNodeNotReadyForActivation)
-	srv := New(Options{Management: managerNodesStub{activateNodeErr: err}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{activateNodeErr: err}})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/nodes/4/activate", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusConflict, rec.Body.String())
@@ -175,12 +175,12 @@ func TestManagerJoinNodeRouteRejectsBadRequests(t *testing.T) {
 		`{"node_id":0,"addr":"10.0.0.4:11110"}`,
 		`{"node_id":4,"addr":"   "}`,
 	} {
-		srv := New(Options{Management: managerNodesStub{}})
+		srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/manager/nodes/join", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 
-		srv.Engine().ServeHTTP(rec, req)
+		srv.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("body %q status = %d, want %d; response=%s", body, rec.Code, http.StatusBadRequest, rec.Body.String())

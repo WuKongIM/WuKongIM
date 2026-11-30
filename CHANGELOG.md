@@ -8,6 +8,10 @@ move those entries into a version section named for that exact tag.
 
 ### 🐛 Bug Fixes / 问题修复
 
+- **Breaking:** Disabled Manager authentication now closes the management APIs and MCP endpoint. The browser shows setup instructions. Configure Manager users and JWT authentication before upgrading scripts that use these endpoints. / **兼容性变更**：关闭 Manager 认证后，管理 API 与 MCP 入口均拒绝访问，浏览器显示启用指引。依赖这些入口的脚本需先配置管理账号和 JWT 认证。
+
+- Fix Manager realtime monitor PromQL false alerts and >100% ratios by excluding zero-capacity pools, normal diagnostic sampling skips (`sampled_out`), and benign delivery/presence result labels, using `max` for cluster-wide node lifecycle/freshness gauges, and widening chart Y-axis labels to avoid clipping. / 修复 Manager 实时监控 PromQL 误报与超 100% 占比问题：过滤容量为 0 的无界队列/工作池、排除正常的诊断采样跳过（`sampled_out`）以及投递/在线状态维护的成功结果标签，对集群级节点状态/健康指标改用 `max` 聚合，并加宽图表 Y 轴避免数值裁切。
+
 - Fix a buffer lifetime issue in macOS process CPU, memory, and thread sampling. / 修复 macOS 采集进程 CPU、内存和线程数时的缓冲区生命周期问题。
 
 ## [v3.0.0-beta.30] - 2026-11-24

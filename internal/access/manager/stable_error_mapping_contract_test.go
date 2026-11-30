@@ -28,9 +28,9 @@ func TestManagerChannelRuntimeMetadataMapsAuthorityFailuresStably(t *testing.T) 
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{channelRuntimeMetaErr: test.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{channelRuntimeMetaErr: test.err}})
 			recorder := httptest.NewRecorder()
-			srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, test.path, nil))
+			srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, test.path, nil))
 			if recorder.Code != test.want {
 				t.Fatalf("status=%d want=%d body=%s", recorder.Code, test.want, recorder.Body.String())
 			}
@@ -51,9 +51,9 @@ func TestManagerControllerRaftMapsControlPlaneFailuresStably(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{controllerRaftStatusErr: test.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{controllerRaftStatusErr: test.err}})
 			recorder := httptest.NewRecorder()
-			srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/nodes/2/controller-raft", nil))
+			srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/nodes/2/controller-raft", nil))
 			if recorder.Code != test.want {
 				t.Fatalf("status=%d want=%d body=%s", recorder.Code, test.want, recorder.Body.String())
 			}
@@ -75,18 +75,18 @@ func TestManagerRaftLogsMapMissingAndUnavailableEvidenceStably(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{controllerLogEntriesErr: test.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{controllerLogEntriesErr: test.err}})
 			recorder := httptest.NewRecorder()
-			srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/controller/logs?node_id=2", nil))
+			srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/controller/logs?node_id=2", nil))
 			if recorder.Code != test.want {
 				t.Fatalf("status=%d want=%d body=%s", recorder.Code, test.want, recorder.Body.String())
 			}
 		})
 	}
 
-	srv := New(Options{Management: managerNodesStub{slotLogEntriesErr: cluster.ErrSlotNotFound}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{slotLogEntriesErr: cluster.ErrSlotNotFound}})
 	recorder := httptest.NewRecorder()
-	srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/slots/9/logs?node_id=2", nil))
+	srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/slots/9/logs?node_id=2", nil))
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("missing slot status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -107,9 +107,9 @@ func TestManagerConnectionReadsDistinguishBadIdentityMissingSessionAndUnavailabl
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{connectionsErr: test.err, connectionDetailErr: test.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{connectionsErr: test.err, connectionDetailErr: test.err}})
 			recorder := httptest.NewRecorder()
-			srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, test.path, nil))
+			srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, test.path, nil))
 			if recorder.Code != test.want {
 				t.Fatalf("status=%d want=%d body=%s", recorder.Code, test.want, recorder.Body.String())
 			}
@@ -129,9 +129,9 @@ func TestManagerNodeAndSlotInventoriesNeverProjectUnavailableSnapshotsAsEmpty(t 
 		{name: "nodes unexpected", err: errors.New("node inventory failed"), path: "/manager/nodes", want: http.StatusInternalServerError},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{err: test.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{err: test.err}})
 			recorder := httptest.NewRecorder()
-			srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, test.path, nil))
+			srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, test.path, nil))
 			if recorder.Code != test.want || recorder.Code == http.StatusOK {
 				t.Fatalf("status=%d want=%d body=%s", recorder.Code, test.want, recorder.Body.String())
 			}
@@ -147,19 +147,19 @@ func TestManagerNodeAndSlotInventoriesNeverProjectUnavailableSnapshotsAsEmpty(t 
 		{name: "slots unexpected", err: errors.New("slot inventory failed"), want: http.StatusInternalServerError},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{slotsErr: test.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{slotsErr: test.err}})
 			recorder := httptest.NewRecorder()
-			srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/slots", nil))
+			srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/manager/slots", nil))
 			if recorder.Code != test.want || recorder.Code == http.StatusOK {
 				t.Fatalf("status=%d want=%d body=%s", recorder.Code, test.want, recorder.Body.String())
 			}
 		})
 	}
 
-	unwired := New(Options{})
+	unwired := authenticatedManagerHandler(t, Options{})
 	for _, path := range []string{"/manager/nodes", "/manager/slots"} {
 		recorder := httptest.NewRecorder()
-		unwired.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		unwired.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
 		if recorder.Code != http.StatusServiceUnavailable {
 			t.Fatalf("unwired path=%s status=%d body=%s", path, recorder.Code, recorder.Body.String())
 		}
@@ -177,9 +177,9 @@ func TestManagerSlotRaftCompactionMapsInvalidAndUnavailableRequestsStably(t *tes
 		{name: "unexpected", err: errors.New("slot compaction failed"), want: http.StatusInternalServerError},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{slotRaftCompactErr: test.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{slotRaftCompactErr: test.err}})
 			recorder := httptest.NewRecorder()
-			srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/manager/nodes/2/slots/9/compact", nil))
+			srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/manager/nodes/2/slots/9/compact", nil))
 			if recorder.Code != test.want {
 				t.Fatalf("status=%d want=%d body=%s", recorder.Code, test.want, recorder.Body.String())
 			}
@@ -187,9 +187,9 @@ func TestManagerSlotRaftCompactionMapsInvalidAndUnavailableRequestsStably(t *tes
 	}
 
 	for _, path := range []string{"/manager/nodes/0/slots/9/compact", "/manager/nodes/2/slots/0/compact"} {
-		srv := New(Options{Management: managerNodesStub{}})
+		srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{}})
 		recorder := httptest.NewRecorder()
-		srv.Engine().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, path, nil))
+		srv.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, path, nil))
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("path=%s status=%d body=%s", path, recorder.Code, recorder.Body.String())
 		}

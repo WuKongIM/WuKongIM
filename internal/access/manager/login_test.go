@@ -27,7 +27,7 @@ func TestManagerLoginInfo(t *testing.T) {
 			rec := httptest.NewRecorder()
 			srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/login", nil))
 			if tc.authOff {
-				if rec.Code != http.StatusNotFound || bytes.Contains(rec.Body.Bytes(), []byte("private")) {
+				if rec.Code != http.StatusForbidden || bytes.Contains(rec.Body.Bytes(), []byte("private")) {
 					t.Fatalf("disabled login info = %d %s", rec.Code, rec.Body.String())
 				}
 				return
@@ -47,5 +47,48 @@ func TestManagerLoginInfo(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestManagerAuthStatus(t *testing.T) {
+	for _, tc := range []struct {
+		on   bool
+		want string
+	}{{false, `{"auth_enabled":false}`}, {true, `{"auth_enabled":true}`}} {
+		auth := testAuthConfig([]UserConfig{{Username: "admin", Password: "private"}})
+		auth.On = tc.on
+		srv := New(Options{Auth: auth})
+		rec := httptest.NewRecorder()
+		srv.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manager/auth-status", nil))
+		if rec.Code != http.StatusOK || !jsonEqual(rec.Body.String(), tc.want) || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("auth status: status=%d body=%s cache=%s", rec.Code, rec.Body.String(), rec.Header().Get("Cache-Control"))
+		}
+	}
+}
+
+// TestDisabledManagerExposesOnlyAuthStatus checks the actual registered route
+// surface, including routes that normally use an independent MCP credential.
+func TestDisabledManagerExposesOnlyAuthStatus(t *testing.T) {
+	srv := New(Options{OpsMCPHandler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("disabled Manager dispatched MCP")
+	})})
+	routes := srv.Engine().Routes()
+	if len(routes) != 1 || routes[0].Method != http.MethodGet || routes[0].Path != "/manager/auth-status" {
+		t.Fatalf("unexpected disabled Manager route inventory: %d entries", len(routes))
+	}
+	for _, request := range []struct{ method, path string }{
+		{"GET", "/manager/permissions"}, {"GET", "/manager/realtime-monitor"},
+		{"GET", "/manager/backups"}, {"POST", "/manager/login"},
+		{"POST", "/manager/channels"}, {"PUT", "/manager/backups/plan"},
+		{"DELETE", "/manager/mcp/tokens/1"}, {"POST", "/mcp"},
+		{"GET", "/mcp"}, {"HEAD", "/manager/auth-status"}, {"GET", "/manager/unregistered"},
+	} {
+		req := httptest.NewRequest(request.method, request.path, nil)
+		req.Header.Set("Authorization", "Bearer old-session")
+		rec := httptest.NewRecorder()
+		srv.Engine().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !bytes.Contains(rec.Body.Bytes(), []byte("manager_auth_disabled")) {
+			t.Errorf("%s %s: got %d %s", request.method, request.path, rec.Code, rec.Body)
+		}
 	}
 }

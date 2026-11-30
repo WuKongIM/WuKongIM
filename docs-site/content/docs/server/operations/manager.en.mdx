@@ -20,7 +20,7 @@ The default local address is `http://127.0.0.1:5301`. For remote access, use the
 </TutorialScreenshot>
 
 <Callout type="warn" title="Enable authentication and transport protection">
-  In production, enable `manager.auth_on`, replace default credentials and `manager.jwt_secret`, and keep node port `5301` off the public network. `manager.auth_on=false` is not read-only mode; SSH / VPN / HTTPS do not replace account permissions.
+  Enable `manager.auth_on`, configure `manager.users` and a strong `manager.jwt_secret`, then restart each node. With authentication off, the UI shows setup instructions and management requests receive HTTP 403. Keep the Manager listener on a trusted network.
 </Callout>
 
 ## 2. Check nodes

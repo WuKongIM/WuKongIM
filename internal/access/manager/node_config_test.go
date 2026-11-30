@@ -165,12 +165,12 @@ func TestManagerNodeConfigErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{Management: tt.management})
+			srv := authenticatedManagerHandler(t, Options{Management: tt.management})
 
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, tt.url, nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.wantStatus {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.wantStatus, rec.Body.String())

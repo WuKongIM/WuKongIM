@@ -280,10 +280,10 @@ func managerMessageMonitorMetricDefinitions() []monitorMetricDefinition {
 			8,
 			monitorSummaryLatestSum,
 			prometheusAnySeries(
-				`sum by (operation, result) (label_replace(rate(wukongim_presence_expiry_total{result!="ok"}[%s]), "operation", "expiry", "__name__", ".*"))`,
-				`sum by (operation, result, budget_reached) (label_replace(rate(wukongim_presence_touch_flush_total{result!="ok"}[%s]), "operation", "touch_flush", "__name__", ".*"))`,
+				`sum by (operation, result) (label_replace(rate(wukongim_presence_expiry_total{result!~"ok|success"}[%s]), "operation", "expiry", "__name__", ".*"))`,
+				`sum by (operation, result, budget_reached) (label_replace(rate(wukongim_presence_touch_flush_total{result!~"ok|success|empty"}[%s]), "operation", "touch_flush", "__name__", ".*"))`,
 				`sum by (operation, result, budget_reached) (label_replace(rate(wukongim_presence_touch_flush_total{budget_reached="true"}[%s]), "operation", "touch_budget", "__name__", ".*"))`,
-			),
+			)+` or on() (0 * (sum(rate(wukongim_presence_expiry_total[%s])) or sum(rate(wukongim_presence_touch_flush_total[%s]))))`,
 		),
 		monitorCatalogLabeledMetric(
 			accessmanager.RealtimeMonitorCategoryMessage,
@@ -397,8 +397,8 @@ func managerControlMonitorMetricDefinitions() []monitorMetricDefinition {
 		monitorCatalogLabeledMetric(category, "controllerVoterPromotionRate", control, accessmanager.RealtimeMonitorToneNormal, "events/s", []string{"result"}, 8, monitorSummaryLatestSum, prometheusZeroFallback("sum by (result) (rate(wukongim_controller_voter_promotion_attempts_total[%s]))")),
 		monitorCatalogLabeledMetric(category, "controllerVoterPromotionBlockers", incident, accessmanager.RealtimeMonitorToneCritical, "events/s", []string{"reason"}, 8, monitorSummaryLatestSum, prometheusZeroFallback("sum by (reason) (rate(wukongim_controller_voter_promotion_blockers_total[%s]))")),
 		monitorCatalogLabeledMetric(category, "controllerVoterPromotionLatencyP99", control, accessmanager.RealtimeMonitorToneWarning, "ms", []string{"phase"}, 8, monitorSummaryLatestMax, "histogram_quantile(0.99, sum by (le, phase) (rate(wukongim_controller_voter_promotion_phase_seconds_bucket[%s]))) * 1000"),
-		monitorCatalogLabeledMetric(category, "nodeLifecycleState", control, accessmanager.RealtimeMonitorToneWarning, "nodes", []string{"join_state", "status"}, 8, monitorSummaryLatestSum, prometheusZeroFallback("sum by (join_state, status) (wukongim_node_lifecycle_nodes)")),
-		monitorCatalogLabeledMetric(category, "nodeHealthFreshness", control, accessmanager.RealtimeMonitorToneWarning, "nodes", []string{"freshness", "status"}, 8, monitorSummaryLatestSum, prometheusZeroFallback("sum by (freshness, status) (wukongim_node_health_freshness_nodes)")),
+		monitorCatalogLabeledMetric(category, "nodeLifecycleState", control, accessmanager.RealtimeMonitorToneWarning, "nodes", []string{"join_state", "status"}, 8, monitorSummaryLatestSum, prometheusZeroFallback("max by (join_state, status) (wukongim_node_lifecycle_nodes)")),
+		monitorCatalogLabeledMetric(category, "nodeHealthFreshness", control, accessmanager.RealtimeMonitorToneWarning, "nodes", []string{"freshness", "status"}, 8, monitorSummaryLatestSum, prometheusZeroFallback("max by (freshness, status) (wukongim_node_health_freshness_nodes)")),
 		monitorCatalogLabeledMetric(category, "nodeHealthReportAge", incident, accessmanager.RealtimeMonitorToneCritical, "s", []string{"freshness", "status"}, 8, monitorSummaryLatestMax, prometheusZeroFallback("max by (freshness, status) (wukongim_node_health_report_age_seconds)")),
 		monitorCatalogLabeledMetric(category, "nodeLifecycleFailureRate", incident, accessmanager.RealtimeMonitorToneCritical, "events/s", []string{"operation", "result"}, 8, monitorSummaryLatestSum, prometheusZeroFallback("sum by (operation, result) (rate(wukongim_node_lifecycle_attempts_total{result!=\"ok\",result!=\"noop\"}[%s]))")),
 		monitorCatalogLabeledMetric(category, "nodeLifecycleBlockers", incident, accessmanager.RealtimeMonitorToneCritical, "events/s", []string{"reason"}, 8, monitorSummaryLatestSum, "sum by (reason) (rate(wukongim_node_scale_in_blockers_total[%s]))"),
@@ -432,10 +432,10 @@ func managerNodeMonitorMetricDefinitions() []monitorMetricDefinition {
 		// Scheduler coalescing and rescheduling are successful progress, not admission errors.
 		// An observed admission rate proves zero; missing metrics must remain unavailable.
 		monitorCatalogLabeledMetric(category, "runtimePoolAdmissionErrorRate", incident, accessmanager.RealtimeMonitorToneCritical, "events/s", []string{"component", "pool", "queue", "priority", "result"}, 8, monitorSummaryLatestSum, "sum by (component, pool, queue, priority, result) (rate(wukongim_runtime_pool_admission_total{result!=\"ok\"}[%s]) unless rate(wukongim_runtime_pool_admission_total{component=\"slot\",pool=\"scheduler\",queue=\"scheduler\",priority=\"none\",result=~\"coalesced|dirty|requeued\"}[%s])) or on() (0 * sum(rate(wukongim_runtime_pool_admission_total[%s])))"),
-		monitorCatalogLabeledMetric(category, "runtimePoolInflightUsage", pressure, accessmanager.RealtimeMonitorToneWarning, "%", []string{"component", "pool"}, 8, monitorSummaryLatestMax, prometheusZeroFallback("(sum by (component, pool) (wukongim_runtime_pool_inflight) / clamp_min(sum by (component, pool) (wukongim_runtime_pool_workers), 1)) * 100")),
-		monitorCatalogLabeledMetric(category, "runtimePoolQueueBytesUsage", pressure, accessmanager.RealtimeMonitorToneWarning, "%", []string{"component", "pool", "queue", "priority"}, 8, monitorSummaryLatestMax, prometheusZeroFallback("(sum by (component, pool, queue, priority) (wukongim_runtime_pool_queue_bytes) / clamp_min(sum by (component, pool, queue, priority) (wukongim_runtime_pool_queue_bytes_capacity), 1)) * 100")),
+		monitorCatalogLabeledMetric(category, "runtimePoolInflightUsage", pressure, accessmanager.RealtimeMonitorToneWarning, "%", []string{"component", "pool"}, 8, monitorSummaryLatestMax, prometheusZeroFallback("(sum by (component, pool) (wukongim_runtime_pool_inflight) / (sum by (component, pool) (wukongim_runtime_pool_workers) > 0)) * 100")),
+		monitorCatalogLabeledMetric(category, "runtimePoolQueueBytesUsage", pressure, accessmanager.RealtimeMonitorToneWarning, "%", []string{"component", "pool", "queue", "priority"}, 8, monitorSummaryLatestMax, prometheusZeroFallback("(sum by (component, pool, queue, priority) (wukongim_runtime_pool_queue_bytes) / (sum by (component, pool, queue, priority) (wukongim_runtime_pool_queue_bytes_capacity) > 0)) * 100")),
 		monitorCatalogMetric(category, "diagnosticsBufferUsage", pressure, accessmanager.RealtimeMonitorToneWarning, "%", prometheusZeroFallback("max(wukongim_diagnostics_buffer_usage_ratio) * 100")),
-		monitorCatalogLabeledMetric(category, "diagnosticsDroppedRate", incident, accessmanager.RealtimeMonitorToneCritical, "events/s", []string{"reason"}, 8, monitorSummaryLatestSum, prometheusZeroFallback("sum by (reason) (rate(wukongim_diagnostics_events_dropped_total[%s]))")),
+		monitorCatalogLabeledMetric(category, "diagnosticsDroppedRate", incident, accessmanager.RealtimeMonitorToneCritical, "events/s", []string{"reason"}, 8, monitorSummaryLatestSum, "sum by (reason) (rate(wukongim_diagnostics_events_dropped_total{reason!=\"sampled_out\"}[%s])) or on() (0 * (sum(rate(wukongim_diagnostics_events_recorded_total[%s])) or sum(rate(wukongim_diagnostics_events_dropped_total[%s]))))"),
 	}
 }
 
@@ -447,7 +447,7 @@ func managerGoroutineMonitorMetricDefinitions() []monitorMetricDefinition {
 	return []monitorMetricDefinition{
 		monitorCatalogLabeledMetric(category, "goroutineStartRate", pressure, accessmanager.RealtimeMonitorToneNormal, "starts/s", labels, 8, monitorSummaryLatestSum, prometheusZeroFallback("sum by (module, task, kind) (rate(wukongim_goroutines_started_total[%s]))")),
 		monitorCatalogLabeledMetric(category, "goroutinePanicRate", incident, accessmanager.RealtimeMonitorToneCritical, "panics/s", labels, 8, monitorSummaryLatestSum, prometheusZeroFallback("sum by (module, task, kind) (rate(wukongim_goroutines_panics_total[%s]))")),
-		monitorCatalogLabeledMetric(category, "goroutinePoolBusy", pressure, accessmanager.RealtimeMonitorToneWarning, "%", labels, 8, monitorSummaryLatestMax, prometheusZeroFallback("(sum by (module, task, kind) (wukongim_goroutine_pool_busy_tasks) / clamp_min(sum by (module, task, kind) (wukongim_goroutine_pool_capacity), 1)) * 100")),
+		monitorCatalogLabeledMetric(category, "goroutinePoolBusy", pressure, accessmanager.RealtimeMonitorToneWarning, "%", labels, 8, monitorSummaryLatestMax, prometheusZeroFallback("(sum by (module, task, kind) (wukongim_goroutine_pool_busy_tasks) / (sum by (module, task, kind) (wukongim_goroutine_pool_capacity) > 0)) * 100")),
 		monitorCatalogLabeledMetric(category, "goroutinePoolQueueDepth", pressure, accessmanager.RealtimeMonitorToneWarning, "tasks", labels, 8, monitorSummaryLatestSum, prometheusZeroFallback("sum by (module, task, kind) (wukongim_goroutine_pool_queue_depth)")),
 		monitorCatalogLabeledMetric(category, "goroutinePoolRejectionRate", incident, accessmanager.RealtimeMonitorToneCritical, "events/s", labels, 8, monitorSummaryLatestSum, prometheusZeroFallback("sum by (module, task, kind) (rate(wukongim_goroutine_pool_rejected_total[%s]))")),
 	}

@@ -5,33 +5,34 @@ description: Private Manager, node transport, MCP, Cloud View, plugin, webhook, 
 
 This page answers “what other entry surfaces exist in source?” It inventories boundaries; it does not promote internal interfaces into public compatibility promises.
 
-## Manager: 110 private routes
+## Manager: 111 private routes
 
 The authoritative registrations are `internal/access/manager/server.go`, `backups.go`, and `restore.go`.
 
 | Group | Count | Permission with `auth_on=true` | With `auth_on=false` |
 | --- | ---: | --- | --- |
-| Operations MCP endpoint | 1 | Dedicated MCP Bearer | Dedicated MCP Bearer |
-| Login info | 1 | Public configured guest credentials | Not registered |
-| Login | 1 | Fixed-user login | Not registered |
-| Permissions | 1 | `cluster.permission:r` | Unguarded |
-| MCP read / write | 2 / 5 | `cluster.mcp:r` / `cluster.mcp:w` | Fail closed |
-| Node read / write | 9 / 12 | `cluster.node:r` / `cluster.node:w` | Unguarded |
-| Slot read / write | 3 / 3 | `cluster.slot:r` / `cluster.slot:w` | Unguarded |
-| Controller read / write | 6 / 3 | `cluster.controller:r` / `cluster.controller:w` | Unguarded |
-| Diagnostics read / write | 4 / 2 | `cluster.diagnostics:r` / `cluster.diagnostics:w` | Unguarded |
-| Application log read | 3 | `cluster.log:r` | Unguarded |
-| Database inspect | 3 | `cluster.db:r` | Unguarded |
-| Channel read / write | 8 / 12 | `cluster.channel:r` / `cluster.channel:w` | Unguarded |
-| Migration read | 2 | `cluster.channel:r` | Unguarded |
-| Connection read | 2 | `cluster.connection:r` | Unguarded |
-| Webhook config read | 1 | `cluster.webhook:r` | Unguarded |
-| Plugin read / write | 3 / 5 | `cluster.plugin:r` / `cluster.plugin:w` | Unguarded |
-| User read / write | 3 / 4 | `cluster.user:r` / `cluster.user:w` | Unguarded |
-| Backup read / write | 2 / 7 | `cluster.backup:r` / `cluster.backup:w` | Reads unguarded; writes fail closed |
-| Restore write | 2 | Exact `cluster.restore:w` | Fail closed |
+| Auth status | 1 | Public | Public |
+| Operations MCP endpoint | 1 | Dedicated MCP Bearer | Forbidden |
+| Login info | 1 | Public configured guest credentials | Forbidden |
+| Login | 1 | Fixed-user login | Forbidden |
+| Permissions | 1 | `cluster.permission:r` | Forbidden |
+| MCP read / write | 2 / 5 | `cluster.mcp:r` / `cluster.mcp:w` | Forbidden |
+| Node read / write | 9 / 12 | `cluster.node:r` / `cluster.node:w` | Forbidden |
+| Slot read / write | 3 / 3 | `cluster.slot:r` / `cluster.slot:w` | Forbidden |
+| Controller read / write | 6 / 3 | `cluster.controller:r` / `cluster.controller:w` | Forbidden |
+| Diagnostics read / write | 4 / 2 | `cluster.diagnostics:r` / `cluster.diagnostics:w` | Forbidden |
+| Application log read | 3 | `cluster.log:r` | Forbidden |
+| Database inspect | 3 | `cluster.db:r` | Forbidden |
+| Channel read / write | 8 / 12 | `cluster.channel:r` / `cluster.channel:w` | Forbidden |
+| Migration read | 2 | `cluster.channel:r` | Forbidden |
+| Connection read | 2 | `cluster.connection:r` | Forbidden |
+| Webhook config read | 1 | `cluster.webhook:r` | Forbidden |
+| Plugin read / write | 3 / 5 | `cluster.plugin:r` / `cluster.plugin:w` | Forbidden |
+| User read / write | 3 / 4 | `cluster.user:r` / `cluster.user:w` | Forbidden |
+| Backup read / write | 2 / 7 | `cluster.backup:r` / `cluster.backup:w` | Forbidden |
+| Restore write | 2 | Exact `cluster.restore:w` | Forbidden |
 
-Total: `110`. `POST /manager/slots/leader-transfer-plan` is a planning-only route under read permission. The MCP handler behind `ANY /mcp` accepts only POST and rejects non-empty Origin; all other Manager routes use open CORS. `lib/api-surface-contracts.ts` retains the complete method/path set and a source test checks it.
+Total: `111`. `POST /manager/slots/leader-transfer-plan` is a planning-only route under read permission. The MCP handler behind `ANY /mcp` accepts only POST and rejects non-empty Origin; all other Manager routes use open CORS. `lib/api-surface-contracts.ts` retains the complete method/path set and a source test checks it.
 
 `GET /manager/login` returns only the configured `guest` credentials to the login page, with `Cache-Control: no-store`; other accounts remain private.
 

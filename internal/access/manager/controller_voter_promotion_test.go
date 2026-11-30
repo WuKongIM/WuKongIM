@@ -65,7 +65,7 @@ func TestPromoteControllerVoterRouteRequiresControllerWritePermission(t *testing
 
 func TestPromoteControllerVoterRouteReturnsAccepted(t *testing.T) {
 	var seen managementusecase.PromoteControllerVoterRequest
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			promoteControllerVoterReqSink: &seen,
 			promoteControllerVoterResponse: managementusecase.PromoteControllerVoterResponse{
@@ -83,7 +83,7 @@ func TestPromoteControllerVoterRouteReturnsAccepted(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/manager/nodes/4/controller-voter/promote", strings.NewReader(`{"expected_revision":12}`))
 	req.Header.Set("Content-Type", "application/json")
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusAccepted, rec.Body.String())
@@ -105,7 +105,7 @@ func TestPromoteControllerVoterRouteReturnsAccepted(t *testing.T) {
 
 func TestPromoteControllerVoterRouteReturnsOKForIdempotent(t *testing.T) {
 	var seen managementusecase.PromoteControllerVoterRequest
-	srv := New(Options{
+	srv := authenticatedManagerHandler(t, Options{
 		Management: managerNodesStub{
 			promoteControllerVoterReqSink: &seen,
 			promoteControllerVoterResponse: managementusecase.PromoteControllerVoterResponse{
@@ -121,7 +121,7 @@ func TestPromoteControllerVoterRouteReturnsOKForIdempotent(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/nodes/1/controller-voter/promote", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
@@ -199,11 +199,11 @@ func TestPromoteControllerVoterRouteMapsErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{promoteControllerVoterErr: tt.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{promoteControllerVoterErr: tt.err}})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/manager/nodes/4/controller-voter/promote", nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.status {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.status, rec.Body.String())
@@ -236,7 +236,7 @@ func TestPromoteControllerVoterRouteRejectsBadRequests(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var seen managementusecase.PromoteControllerVoterRequest
-			srv := New(Options{Management: managerNodesStub{
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{
 				promoteControllerVoterReqSink: &seen,
 				promoteControllerVoterResponse: managementusecase.PromoteControllerVoterResponse{
 					Changed:       true,
@@ -248,7 +248,7 @@ func TestPromoteControllerVoterRouteRejectsBadRequests(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body))
 			req.Header.Set("Content-Type", "application/json")
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -261,11 +261,11 @@ func TestPromoteControllerVoterRouteRejectsBadRequests(t *testing.T) {
 }
 
 func TestPromoteControllerVoterRouteRequiresManagement(t *testing.T) {
-	srv := New(Options{})
+	srv := authenticatedManagerHandler(t, Options{})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/nodes/4/controller-voter/promote", nil)
 
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusServiceUnavailable, rec.Body.String())

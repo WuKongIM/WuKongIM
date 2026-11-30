@@ -105,12 +105,12 @@ func TestManagerSlotLeaderTransferMapsErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(Options{Management: managerNodesStub{slotLeaderTransferErr: tt.err}})
+			srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{slotLeaderTransferErr: tt.err}})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/manager/slots/1/leader-transfer", strings.NewReader(`{"target_node":2}`))
 			req.Header.Set("Content-Type", "application/json")
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.status {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.status, rec.Body.String())
@@ -121,11 +121,11 @@ func TestManagerSlotLeaderTransferMapsErrors(t *testing.T) {
 		})
 	}
 
-	srv := New(Options{Management: managerNodesStub{slotLeaderTransferErr: errors.New("unexpected")}})
+	srv := authenticatedManagerHandler(t, Options{Management: managerNodesStub{slotLeaderTransferErr: errors.New("unexpected")}})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/slots/1/leader-transfer", strings.NewReader(`{"target_node":2}`))
 	req.Header.Set("Content-Type", "application/json")
-	srv.Engine().ServeHTTP(rec, req)
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("unexpected error status = %d, want %d; body=%s", rec.Code, http.StatusInternalServerError, rec.Body.String())
 	}

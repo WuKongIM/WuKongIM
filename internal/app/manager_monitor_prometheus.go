@@ -823,7 +823,7 @@ func managerMonitorMetricDefinitions() []monitorMetricDefinition {
 			unit:  "%",
 			query: func(rateWindow string) string {
 				errors := prometheusZeroWhenPresent(
-					"sum(rate(wukongim_delivery_recipient_worker_admission_total{result!=\"ok\"}["+rateWindow+"]))",
+					"sum(rate(wukongim_delivery_recipient_worker_admission_total{result!~\"ok|accepted\"}["+rateWindow+"]))",
 					"sum(rate(wukongim_delivery_recipient_worker_admission_total["+rateWindow+"]))",
 				)
 				total := prometheusZeroFallback("sum(rate(wukongim_delivery_recipient_worker_admission_total[" + rateWindow + "]))")

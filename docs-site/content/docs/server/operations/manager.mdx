@@ -20,7 +20,7 @@ Manager 用来查看集群、任务和备份，并执行管理操作。先用只
 </TutorialScreenshot>
 
 <Callout type="warn" title="认证与传输保护都要开启">
-  生产环境开启 `manager.auth_on`，替换默认账号密码和 `manager.jwt_secret`；节点 `5301` 不向公网开放。`manager.auth_on=false` 不是只读模式，SSH / VPN / HTTPS 也不替代账号权限。
+  开启 `manager.auth_on`，配置 `manager.users` 和强随机 `manager.jwt_secret`，逐个重启节点。关闭认证时，浏览器显示启用指引，管理请求返回 HTTP 403。管理端口应位于受信任网络。
 </Callout>
 
 ## 2. 检查节点

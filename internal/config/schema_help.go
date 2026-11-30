@@ -251,8 +251,8 @@ var schemaHelp = map[string]fieldHelp{
 		ZH: "Manager 管理服务的监听地址；留空则不启动 Manager。",
 	},
 	"manager.auth_on": {
-		EN: "Requires JWT login authentication for Manager routes; disabled when omitted. With false, Manager routes require no JWT, so do not expose an unauthenticated service to untrusted networks.",
-		ZH: "是否要求 Manager 路由使用 JWT 登录认证；省略时关闭。false 时 Manager 路由不要求 JWT，请勿将未认证服务暴露到不可信网络。",
+		EN: "Enables the management API and JWT login. When omitted or false, the Manager browser shows setup instructions and only GET /manager/auth-status is available.",
+		ZH: "启用管理 API 和 JWT 登录。省略或为 false 时，管理后台显示启用指引，仅开放 GET /manager/auth-status。",
 	},
 	"manager.jwt_secret": {
 		EN: "Secret used to sign and verify Manager JWTs; required when Manager is listening with authentication enabled. Redacted in startup snapshots and diagnostics.",

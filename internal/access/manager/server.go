@@ -288,9 +288,17 @@ func New(opts Options) *Server {
 		auth:            newAuthState(opts.Auth),
 		logger:          opts.Logger,
 	}
-	engine.Use(srv.restoreMaintenanceGate())
+	if srv.auth.enabled() {
+		engine.Use(srv.restoreMaintenanceGate())
+	}
 	srv.registerRoutes()
 	engine.NoRoute(func(c *gin.Context) {
+		path := c.Request.URL.Path
+		if !srv.auth.enabled() && (path == "/manager" || strings.HasPrefix(path, "/manager/") || path == "/mcp" || strings.HasPrefix(path, "/mcp/")) {
+			c.Header("Cache-Control", "no-store")
+			jsonError(c, http.StatusForbidden, "manager_auth_disabled", "enable Manager authentication to use the management API")
+			return
+		}
 		// Gin presets NoRoute responses to 404 before running the handler. Reset
 		// the unwritten status so the web handler can select 200, 304, or 404.
 		c.Status(http.StatusOK)
@@ -421,34 +429,30 @@ func (s *Server) registerRoutes() {
 	if s == nil || s.engine == nil {
 		return
 	}
+	s.engine.GET("/manager/auth-status", s.handleAuthStatus)
+	if !s.auth.enabled() {
+		return
+	}
 	if s.opsMCPHandler != nil {
 		s.engine.Any("/mcp", gin.WrapH(s.opsMCPHandler))
 	}
-	if s.auth.enabled() {
-		s.engine.GET("/manager/login", s.handleLoginInfo)
-		s.engine.POST("/manager/login", s.handleLogin)
-	}
+	s.engine.GET("/manager/login", s.handleLoginInfo)
+	s.engine.POST("/manager/login", s.handleLogin)
 	permissions := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		permissions.Use(s.requirePermission("cluster.permission", "r"))
-	}
+	permissions.Use(s.requirePermission("cluster.permission", "r"))
 	permissions.GET("/permissions", s.handlePermissions)
 	s.registerBackupRoutes()
 	s.registerRestoreRoutes()
 
 	mcpReads := s.engine.Group("/manager")
 	mcpReads.Use(s.requireMCPAdministrationReady())
-	if s.auth.enabled() {
-		mcpReads.Use(s.requirePermission("cluster.mcp", "r"))
-	}
+	mcpReads.Use(s.requirePermission("cluster.mcp", "r"))
 	mcpReads.GET("/mcp", s.handleOpsMCPStatus)
 	mcpReads.GET("/mcp/audits", s.handleOpsMCPAudits)
 
 	mcpWrites := s.engine.Group("/manager")
 	mcpWrites.Use(s.requireMCPAdministrationReady())
-	if s.auth.enabled() {
-		mcpWrites.Use(s.requirePermission("cluster.mcp", "w"))
-	}
+	mcpWrites.Use(s.requirePermission("cluster.mcp", "w"))
 	mcpWrites.POST("/mcp/tokens", s.handleOpsMCPTokenCreate)
 	mcpWrites.DELETE("/mcp/tokens/:credential_id", s.handleOpsMCPTokenRevoke)
 	mcpWrites.PUT("/mcp/owner", s.handleOpsMCPOwnerUpdate)
@@ -456,9 +460,7 @@ func (s *Server) registerRoutes() {
 	mcpWrites.POST("/mcp/stop", s.handleOpsMCPStop)
 
 	nodes := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		nodes.Use(s.requirePermission("cluster.node", "r"))
-	}
+	nodes.Use(s.requirePermission("cluster.node", "r"))
 	nodes.GET("/nodes", s.handleNodes)
 	nodes.GET("/nodes/:node_id", s.handleNode)
 	nodes.GET("/nodes/:node_id/config", s.handleNodeConfig)
@@ -467,9 +469,7 @@ func (s *Server) registerRoutes() {
 	nodes.GET("/realtime-monitor", s.handleRealtimeMonitor)
 
 	nodeWrites := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		nodeWrites.Use(s.requirePermission("cluster.node", "w"))
-	}
+	nodeWrites.Use(s.requirePermission("cluster.node", "w"))
 	nodeWrites.POST("/nodes/join", s.handleJoinNode)
 	nodeWrites.POST("/nodes/:node_id/activate", s.handleActivateNode)
 	nodeWrites.POST("/nodes/:node_id/onboarding/plan", s.handleNodeOnboardingPlan)
@@ -487,25 +487,19 @@ func (s *Server) registerRoutes() {
 	nodes.GET("/nodes/:node_id/diagnostics", s.handleDynamicNodeDiagnostics)
 
 	slots := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		slots.Use(s.requirePermission("cluster.slot", "r"))
-	}
+	slots.Use(s.requirePermission("cluster.slot", "r"))
 	slots.GET("/slots", s.handleSlots)
 	slots.GET("/slots/:slot_id/logs", s.handleSlotLogs)
 	slots.POST("/slots/leader-transfer-plan", s.handleSlotLeaderTransferBatchPlan)
 
 	slotWrites := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		slotWrites.Use(s.requirePermission("cluster.slot", "w"))
-	}
+	slotWrites.Use(s.requirePermission("cluster.slot", "w"))
 	slotWrites.POST("/nodes/:node_id/slots/:slot_id/compact", s.handleCompactSlotRaftLog)
 	slotWrites.POST("/slots/leader-transfer-batch", s.handleSlotLeaderTransferBatchExecute)
 	slotWrites.POST("/slots/:slot_id/leader-transfer", s.handleSlotLeaderTransfer)
 
 	controllerReads := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		controllerReads.Use(s.requirePermission("cluster.controller", "r"))
-	}
+	controllerReads.Use(s.requirePermission("cluster.controller", "r"))
 	controllerReads.GET("/controller/logs", s.handleControllerLogs)
 	controllerReads.GET("/controller/tasks", s.handleControllerTasks)
 	controllerReads.GET("/controller/tasks/:task_id", s.handleControllerTask)
@@ -514,49 +508,37 @@ func (s *Server) registerRoutes() {
 	controllerReads.GET("/nodes/:node_id/controller-raft", s.handleControllerRaftStatus)
 
 	controllerRaftWrites := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		controllerRaftWrites.Use(s.requirePermission("cluster.controller", "w"))
-	}
+	controllerRaftWrites.Use(s.requirePermission("cluster.controller", "w"))
 	controllerRaftWrites.POST("/nodes/:node_id/controller-raft/compact", s.handleCompactControllerRaftLog)
 	controllerRaftWrites.POST("/nodes/:node_id/controller-voter/promote", s.handlePromoteControllerVoter)
 	controllerRaftWrites.POST("/controller-raft/compact", s.handleCompactControllerRaftLogs)
 
 	diagnostics := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		diagnostics.Use(s.requirePermission("cluster.diagnostics", "r"))
-	}
+	diagnostics.Use(s.requirePermission("cluster.diagnostics", "r"))
 	diagnostics.GET("/diagnostics/trace/:trace_id", s.handleDiagnosticsTrace)
 	diagnostics.GET("/diagnostics/message", s.handleDiagnosticsMessage)
 	diagnostics.GET("/diagnostics/events", s.handleDiagnosticsEvents)
 	diagnostics.GET("/diagnostics/tracking-rules", s.handleDiagnosticsTrackingRules)
 
 	diagnosticsWrites := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		diagnosticsWrites.Use(s.requirePermission("cluster.diagnostics", "w"))
-	}
+	diagnosticsWrites.Use(s.requirePermission("cluster.diagnostics", "w"))
 	diagnosticsWrites.POST("/diagnostics/tracking-rules", s.handleCreateDiagnosticsTrackingRule)
 	diagnosticsWrites.DELETE("/diagnostics/tracking-rules/:rule_id", s.handleDeleteDiagnosticsTrackingRule)
 
 	appLogs := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		appLogs.Use(s.requirePermission("cluster.log", "r"))
-	}
+	appLogs.Use(s.requirePermission("cluster.log", "r"))
 	appLogs.GET("/app-logs/sources", s.handleApplicationLogSources)
 	appLogs.GET("/app-logs", s.handleApplicationLogEntries)
 	appLogs.GET("/app-logs/stream", s.handleApplicationLogStream)
 
 	dbInspect := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		dbInspect.Use(s.requirePermission("cluster.db", "r"))
-	}
+	dbInspect.Use(s.requirePermission("cluster.db", "r"))
 	dbInspect.GET("/db/inspect/tables", s.handleDBInspectTables)
 	dbInspect.GET("/db/inspect/tables/:domain/:table", s.handleDBInspectTable)
 	dbInspect.POST("/db/inspect/query", s.handleDBInspectQuery)
 
 	channels := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		channels.Use(s.requirePermission("cluster.channel", "r"))
-	}
+	channels.Use(s.requirePermission("cluster.channel", "r"))
 	channels.GET("/channel-runtime-meta", s.handleChannelRuntimeMeta)
 	channels.GET("/channels", s.handleBusinessChannels)
 	channels.GET("/channels/:channel_type/:channel_id", s.handleBusinessChannel)
@@ -567,30 +549,22 @@ func (s *Server) registerRoutes() {
 	channels.GET("/messages", s.handleMessages)
 
 	connections := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		connections.Use(s.requirePermission("cluster.connection", "r"))
-	}
+	connections.Use(s.requirePermission("cluster.connection", "r"))
 	connections.GET("/connections", s.handleConnections)
 	connections.GET("/connections/:session_id", s.handleConnection)
 
 	webhooks := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		webhooks.Use(s.requirePermission("cluster.webhook", "r"))
-	}
+	webhooks.Use(s.requirePermission("cluster.webhook", "r"))
 	webhooks.GET("/webhooks/config", s.handleWebhookConfig)
 
 	pluginReads := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		pluginReads.Use(s.requirePermission("cluster.plugin", "r"))
-	}
+	pluginReads.Use(s.requirePermission("cluster.plugin", "r"))
 	pluginReads.GET("/nodes/:node_id/plugins", s.handleNodePlugins)
 	pluginReads.GET("/nodes/:node_id/plugins/:plugin_no", s.handleNodePlugin)
 	pluginReads.GET("/plugin-bindings", s.handlePluginBindings)
 
 	pluginWrites := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		pluginWrites.Use(s.requirePermission("cluster.plugin", "w"))
-	}
+	pluginWrites.Use(s.requirePermission("cluster.plugin", "w"))
 	pluginWrites.POST("/plugin-bindings", s.handlePluginBindingCreate)
 	pluginWrites.DELETE("/plugin-bindings", s.handlePluginBindingDelete)
 	pluginWrites.PUT("/nodes/:node_id/plugins/:plugin_no/config", s.handleNodePluginConfigUpdate)
@@ -598,9 +572,7 @@ func (s *Server) registerRoutes() {
 	pluginWrites.DELETE("/nodes/:node_id/plugins/:plugin_no", s.handleNodePluginUninstall)
 
 	channelWrites := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		channelWrites.Use(s.requirePermission("cluster.channel", "w"))
-	}
+	channelWrites.Use(s.requirePermission("cluster.channel", "w"))
 	channelWrites.POST("/messages/retention", s.handleAdvanceMessageRetention)
 	channelWrites.POST("/channels", s.handleBusinessChannelCreate)
 	channelWrites.PATCH("/channels/:channel_type/:channel_id", s.handleBusinessChannelUpdate)
@@ -618,17 +590,13 @@ func (s *Server) registerRoutes() {
 	channels.GET("/channel-migrations/:task_id", s.handleChannelMigration)
 
 	userReads := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		userReads.Use(s.requirePermission("cluster.user", "r"))
-	}
+	userReads.Use(s.requirePermission("cluster.user", "r"))
 	userReads.GET("/users", s.handleUsers)
 	userReads.GET("/users/:uid", s.handleUser)
 	userReads.GET("/system-users", s.handleSystemUsers)
 
 	userWrites := s.engine.Group("/manager")
-	if s.auth.enabled() {
-		userWrites.Use(s.requirePermission("cluster.user", "w"))
-	}
+	userWrites.Use(s.requirePermission("cluster.user", "w"))
 	userWrites.POST("/users/:uid/kick", s.handleUserKick)
 	userWrites.POST("/users/:uid/token/reset", s.handleUserTokenReset)
 	userWrites.POST("/system-users/add", s.handleSystemUsersAdd)

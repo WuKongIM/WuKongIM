@@ -229,6 +229,9 @@ func (s *Suite) StartSingleNodeCluster(opts ...Option) *StartedNode {
 	}
 	require.NoError(s.t, process.Start())
 	node := &StartedNode{Spec: spec, Process: process}
+	if usesDefaultManagerAuth(spec) {
+		registerDefaultManagerAuthHost(s.t, spec.ManagerAddr)
+	}
 	registerStartedNodeCleanup(s.t, node)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -298,6 +301,9 @@ func (s *Suite) StartStaticCluster(nodeCount int, opts ...Option) *StartedCluste
 	for _, spec := range specs {
 		process := &NodeProcess{Spec: spec, BinaryPath: s.binaryPath}
 		require.NoError(s.t, process.Start())
+		if usesDefaultManagerAuth(spec) {
+			registerDefaultManagerAuthHost(s.t, spec.ManagerAddr)
+		}
 		if options.tcpPartition != nil {
 			options.tcpPartition.register(spec.ID, process)
 		}
@@ -400,6 +406,9 @@ func (c *StartedCluster) StartSeedJoinNodeNoWait(t testing.TB, cfg SeedJoinNodeC
 
 	process := &NodeProcess{Spec: spec, BinaryPath: c.binaryPath}
 	require.NoError(t, process.Start())
+	if usesDefaultManagerAuth(spec) {
+		registerDefaultManagerAuthHost(t, spec.ManagerAddr)
+	}
 	c.Nodes = append(c.Nodes, StartedNode{Spec: spec, Process: process})
 	if c.lastReadyz == nil {
 		c.lastReadyz = make(map[uint64]HTTPObservation)

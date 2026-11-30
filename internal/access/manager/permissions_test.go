@@ -133,7 +133,7 @@ func TestManagerPermissionsAllowsWildcardPermission(t *testing.T) {
 	}
 }
 
-func TestManagerPermissionsAuthDisabledReturnsEmptyUsers(t *testing.T) {
+func TestManagerPermissionsRequireEnabledAuthentication(t *testing.T) {
 	srv := New(Options{})
 
 	rec := httptest.NewRecorder()
@@ -141,17 +141,9 @@ func TestManagerPermissionsAuthDisabledReturnsEmptyUsers(t *testing.T) {
 
 	srv.Engine().ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "manager_auth_disabled") {
+		t.Fatalf("permissions response = %d %s", rec.Code, rec.Body)
 	}
-	var body ManagerPermissionsResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("Unmarshal() error = %v", err)
-	}
-	if body.AuthEnabled || body.CurrentUser != "" || len(body.Users) != 0 {
-		t.Fatalf("body = %+v, want auth disabled with empty users", body)
-	}
-	requirePermissionCatalogEntry(t, body.Resources, "*", []string{"*"})
 }
 
 func requirePermissionCatalogEntry(t *testing.T, resources []ManagerPermissionResource, resource string, actions []string) {
