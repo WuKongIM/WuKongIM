@@ -816,8 +816,8 @@ export const domains: DocumentationDomain[] = [
             'linux',
             'Linux 部署',
             'Linux',
-            '从签名 APT/DNF Preview 软件源安装，并用安全配置和 systemd 运行服务。',
-            'Installs from the signed APT/DNF preview repository and runs the service with secure configuration and systemd.',
+            '从签名 APT/DNF 正式软件源安装，并用安全配置和 systemd 运行服务。',
+            'Installs from the signed APT/DNF stable repository and runs the service with secure configuration and systemd.',
           ),
           publishedPage(
             'multi-node',

@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/WuKongIM/WuKongIM/releases"><img src="https://img.shields.io/badge/status-v3%20beta-F15A3A?style=flat-square" alt="v3 beta"></a>
+  <a href="https://github.com/WuKongIM/WuKongIM/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-2EA44F?style=flat-square" alt="v3.0.0"></a>
   <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
 </p>
@@ -40,7 +40,7 @@ WuKongIM 负责连接、消息存储、同步、在线状态与在线投递。�
 | **开箱可用的工具** | 六个可运行的 Demo，以及内嵌 Manager、指标、诊断和备份工具。 |
 
 > [!NOTE]
-> **v3 目前处于 beta 阶段。** API、配置和持久化格式仍可能变化。更换版本前请阅读[升级指南](https://docs.githubim.com/zh/server/operations/upgrade-and-migration/)，安装软件包后使用 `wukongim version` 确认版本。
+> **WuKongIM v3.0.0 正式版已发布。** 从 v2 或早期 v3 beta 升级前请阅读[升级与迁移指南](https://docs.githubim.com/zh/server/operations/upgrade-and-migration/)，安装软件包后使用 `wukongim version` 确认版本。
 
 ## 应用案例
 
@@ -138,7 +138,7 @@ node demo/start.mjs
 <details>
 <summary><strong>Linux 软件包快速开始</strong>：安装、初始化并打开聊天 Demo</summary>
 
-Preview 软件源支持 **amd64/x86_64**：Ubuntu 24.04、Debian 13、Rocky Linux 9、AlmaLinux 9 和 RHEL 9。需要 systemd、sudo 和 curl，无需安装 Go。
+正式版（stable）软件源支持 **amd64/x86_64**：Ubuntu 24.04、Debian 13、Rocky Linux 9、AlmaLinux 9 和 RHEL 9。需要 systemd、sudo 和 curl，无需安装 Go。
 
 在 **Linux 服务器上**，选择自己的包管理器安装：
 
@@ -152,7 +152,7 @@ sudo apt install -y wukongim
 ```bash
 # Rocky Linux / AlmaLinux / RHEL 9
 curl -fsSL https://packages.githubim.com/repo | sudo sh
-sudo dnf -y --disablerepo='*' --enablerepo=wukongim-preview makecache --refresh
+sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh
 sudo dnf install -y wukongim
 ```
 

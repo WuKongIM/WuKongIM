@@ -3,16 +3,16 @@ title: Linux 部署
 description: 按系统选择安装方式，初始化单节点集群，再检查就绪与管理入口。
 ---
 
-用 APT 或 DNF 安装单节点集群，再通过 systemd 启动。当前 Preview：`WK_CURRENT_RELEASE_TAG` · amd64/x86_64。
+用 APT 或 DNF 安装单节点集群，再通过 systemd 启动。当前版本：`WK_CURRENT_RELEASE_TAG` · amd64/x86_64。
 
-<Callout type="warn" title="Preview 是预发布通道">
-  请先在非生产环境验证，再承载生产流量。
+<Callout type="info" title="默认使用正式版（stable）通道">
+  `https://packages.githubim.com/repo` 默认配置已签名的 `stable` 软件源（`wukongim-stable`）。如需测试预发布版本，可改用 `https://packages.githubim.com/repo-preview`。
 </Callout>
 
 <details>
   <summary>支持的系统与架构</summary>
 
-软件源仅支持 amd64/x86_64。已验证 Ubuntu 24.04、Debian 13、Rocky Linux 9 和 AlmaLinux 9；RHEL 9 可使用同一 EL9 软件源。
+正式版软件源支持 amd64/x86_64。已验证 Ubuntu 24.04、Debian 13、Rocky Linux 9 和 AlmaLinux 9；RHEL 9 可使用同一 EL9 软件源。
 
 </details>
 
@@ -50,7 +50,7 @@ sudo apt install -y wukongim
 
 ```bash
 curl -fsSL https://packages.githubim.com/repo | sudo sh
-sudo dnf -y --disablerepo='*' --enablerepo=wukongim-preview makecache --refresh
+sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh
 sudo dnf install -y wukongim
 ```
 

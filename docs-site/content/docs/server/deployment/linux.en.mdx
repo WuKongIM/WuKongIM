@@ -3,16 +3,16 @@ title: Linux
 description: Choose a package manager, initialize a single-node cluster, and verify readiness and Manager access.
 ---
 
-Install a single-node cluster with APT or DNF, then start it with systemd. Current preview: `WK_CURRENT_RELEASE_TAG` · amd64/x86_64.
+Install a single-node cluster with APT or DNF, then start it with systemd. Current release: `WK_CURRENT_RELEASE_TAG` · amd64/x86_64.
 
-<Callout type="warn" title="Preview is a prerelease channel">
-  Validate it outside production before serving production traffic.
+<Callout type="info" title="Stable is the default channel">
+  `https://packages.githubim.com/repo` configures the signed `stable` repository (`wukongim-stable`). For pre-release testing, use `https://packages.githubim.com/repo-preview` instead.
 </Callout>
 
 <details>
   <summary>Supported distributions and architecture</summary>
 
-The preview repository supports amd64/x86_64. It is verified on Ubuntu 24.04, Debian 13, Rocky Linux 9, and AlmaLinux 9; RHEL 9 can use the same EL9 repository.
+The stable repository supports amd64/x86_64. It is verified on Ubuntu 24.04, Debian 13, Rocky Linux 9, and AlmaLinux 9; RHEL 9 can use the same EL9 repository.
 
 </details>
 
@@ -50,7 +50,7 @@ sudo apt install -y wukongim
 
 ```bash
 curl -fsSL https://packages.githubim.com/repo | sudo sh
-sudo dnf -y --disablerepo='*' --enablerepo=wukongim-preview makecache --refresh
+sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh
 sudo dnf install -y wukongim
 ```
 

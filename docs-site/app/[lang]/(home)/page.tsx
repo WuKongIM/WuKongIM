@@ -272,7 +272,7 @@ export default async function HomePage({
           <p className="home-eyebrow">
             <span className="home-brand-dot" />
             {content.eyebrow}
-            <span className="home-version">v3 Beta</span>
+            <span className="home-version">v3</span>
           </p>
           <h1 id="home-title">
             {content.title}

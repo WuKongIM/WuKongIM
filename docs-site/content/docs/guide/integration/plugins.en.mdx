@@ -1,9 +1,9 @@
 ---
 title: Plugin Extensions
-description: Understand the scope, lifecycle, hooks, bindings, and safety boundaries of v3 Beta node-local plugins.
+description: Understand the scope, lifecycle, hooks, bindings, and safety boundaries of v3 node-local plugins.
 ---
 
-WuKongIM v3 Beta can extend message paths and host RPC through local `.wkp` processes. Plugins fit controlled extensions that need to run near a WuKongIM node, but they do not replace a business service, durable queue, or cluster-wide deployment orchestrator.
+WuKongIM v3 can extend message paths and host RPC through local `.wkp` processes. Plugins fit controlled extensions that need to run near a WuKongIM node, but they do not replace a business service, durable queue, or cluster-wide deployment orchestrator.
 
 <Callout type="warn" title="Node-local capability">
   Plugin processes, configuration, and desired/observed lifecycle state belong to each node. Enabling a plugin on one node does not prove that every node has installed, configured, or started the same version.

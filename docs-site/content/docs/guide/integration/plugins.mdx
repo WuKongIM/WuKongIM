@@ -1,9 +1,9 @@
 ---
 title: 插件扩展
-description: 理解 v3 Beta 节点内插件的适用范围、生命周期、Hook、绑定与安全边界。
+description: 理解 v3 节点内插件的适用范围、生命周期、Hook、绑定与安全边界。
 ---
 
-WuKongIM v3 Beta 支持以本地 `.wkp` 进程扩展消息路径和 Host RPC。插件适合需要在 WuKongIM 节点附近执行的受控扩展，但不是业务服务、可靠队列或集群级部署编排的替代品。
+WuKongIM v3 支持以本地 `.wkp` 进程扩展消息路径和 Host RPC。插件适合需要在 WuKongIM 节点附近执行的受控扩展，但不是业务服务、可靠队列或集群级部署编排的替代品。
 
 <Callout type="warn" title="节点内能力">
   插件进程、配置和启停 desired/observed 状态属于每个节点。启用一个节点的插件不会自动证明所有节点已经安装、配置或运行同一版本。

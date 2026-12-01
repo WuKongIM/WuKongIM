@@ -52,7 +52,7 @@ function BrandTitle() {
       <Image src="/logo.png" alt="" width={28} height={28} className="rounded-lg" />
       <span className="font-semibold tracking-tight">{appName}</span>
       <span className="hidden rounded-full border border-orange-200 bg-orange-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-orange-700 sm:inline-flex dark:border-orange-900 dark:bg-orange-950 dark:text-orange-300">
-        v3 Beta
+        v3
       </span>
     </span>
   );

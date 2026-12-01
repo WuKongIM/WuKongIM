@@ -22,6 +22,7 @@ describe('native deployment publication contract', () => {
       for (const contract of [
         'curl -fsSL https://packages.githubim.com/repo | sudo sh',
         'sudo apt install -y wukongim',
+        "sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh",
         'sudo dnf install -y wukongim',
         'wukongim config init',
         'wukongim config validate',
@@ -152,7 +153,7 @@ describe('native deployment publication contract', () => {
         'curl -fsSL https://packages.githubim.com/repo | sudo sh',
         'sudo apt update',
         'sudo apt install -y wukongim\n',
-        "sudo dnf -y --disablerepo='*' --enablerepo=wukongim-preview makecache --refresh",
+        "sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh",
         'sudo dnf install -y wukongim\n',
         'RHEL',
         'wukongim config init',
@@ -180,6 +181,8 @@ describe('native deployment publication contract', () => {
         'sudo apt-get install -y wukongim=',
         'sudo dnf install -y wukongim-',
         'sudo dnf -y --enablerepo=wukongim-preview install wukongim-',
+        'sudo dnf -y --enablerepo=wukongim-stable install wukongim-',
+        '--enablerepo=wukongim-preview',
         'packages.githubim.com/bootstrap/wukongim-archive-keyring_',
         'packages.githubim.com/bootstrap/wukongim-release-',
         '/tmp/wukongim-archive-keyring_',
@@ -212,7 +215,7 @@ describe('native deployment publication contract', () => {
         aptInstall,
       );
       const dnfUpdate = content.indexOf(
-        "sudo dnf -y --disablerepo='*' --enablerepo=wukongim-preview makecache --refresh",
+        "sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh",
         rpmBootstrap,
       );
       const dnfInstall = content.indexOf('sudo dnf install -y wukongim', dnfUpdate);
