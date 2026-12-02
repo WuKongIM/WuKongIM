@@ -671,10 +671,10 @@ vue@^3.2.45:
     "@vue/server-renderer" "3.5.22"
     "@vue/shared" "3.5.22"
 
-wukongimjssdk@1.4.0-beta.1:
-  version "1.4.0-beta.1"
-  resolved "https://registry.npmjs.org/wukongimjssdk/-/wukongimjssdk-1.4.0-beta.1.tgz#3ce0901354fc0b982baef30ae62bdd5fd1e6dba1"
-  integrity sha512-qZu7FqTDmQrhvAwQN4WqfLTnCQMMti2U5i2ioSeg5+cDgOmg+BjsP2617KaMcIoEaQJs+l/uG9G6eI0cRWFp4w==
+wukongimjssdk@1.4.0-beta.2:
+  version "1.4.0-beta.2"
+  resolved "https://registry.npmjs.org/wukongimjssdk/-/wukongimjssdk-1.4.0-beta.2.tgz#2bab7c42323af79d5562621e3e34d3e2f7a84aa2"
+  integrity sha512-Dmufk9PL9kKJB4p/51S5syxE3vvr7O8r/UZcTYN4wbOjEbJolGo17v3Uhqe7SE1KMMFIMJDy3bQysX29WfOGNA==
   dependencies:
     "@types/bignumber.js" "^5.0.0"
     "@types/crypto-js" "^4.0.2"

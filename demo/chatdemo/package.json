@@ -16,7 +16,7 @@
     "process": "^0.11.10",
     "vue": "^3.2.45",
     "vue-router": "^4.0.13",
-    "wukongimjssdk": "1.4.0-beta.1"
+    "wukongimjssdk": "1.4.0-beta.2"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^4.0.0",
