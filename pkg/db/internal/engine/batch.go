@@ -69,7 +69,7 @@ func (b *Batch) Commit(sync bool) error {
 		return dberrors.ErrClosed
 	}
 	opts := pebble.NoSync
-	if sync {
+	if sync && (b.db == nil || !b.db.disableSync) {
 		opts = pebble.Sync
 	}
 	if b.db != nil && b.db.seal != nil {

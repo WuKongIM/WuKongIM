@@ -43,7 +43,7 @@ func channelCounterFixture(t *testing.T, owner string, withIndex bool) string {
 			binary.BigEndian.PutUint16(key[12:], 0x0609)
 			val := make([]byte, 4)
 			binary.BigEndian.PutUint32(val, uint32(i))
-			require.NoError(t, db.Set(key, val, pebble.Sync))
+			require.NoError(t, db.Set(key, val, pebble.NoSync))
 			if i == 0 {
 				continue
 			}
@@ -53,7 +53,7 @@ func channelCounterFixture(t *testing.T, owner string, withIndex bool) string {
 			binary.BigEndian.PutUint64(pk[4:], h)
 			binary.BigEndian.PutUint64(pk[12:], member)
 			binary.BigEndian.PutUint16(pk[20:], 0x0701)
-			require.NoError(t, db.Set(pk, []byte("migrationalice"), pebble.Sync))
+			require.NoError(t, db.Set(pk, []byte("migrationalice"), pebble.NoSync))
 			if withIndex {
 				index := make([]byte, 22)
 				copy(index, []byte{7, 1, 2, 0, 7, 1})
@@ -61,7 +61,7 @@ func channelCounterFixture(t *testing.T, owner string, withIndex bool) string {
 				binary.BigEndian.PutUint64(index[14:], member)
 				value := make([]byte, 8)
 				binary.BigEndian.PutUint64(value, member)
-				require.NoError(t, db.Set(index, value, pebble.Sync))
+				require.NoError(t, db.Set(index, value, pebble.NoSync))
 			}
 		}
 		require.NoError(t, db.Close())

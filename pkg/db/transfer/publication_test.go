@@ -37,6 +37,7 @@ func seedPublicationStore(t *testing.T, metadata []byte) db.NodeStoreOptions {
 }
 
 func TestPublicationOfflineRoundTripAndOwnedInspection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, will := range []bool{false, true} {
 		metadata := publicationFixture(t)

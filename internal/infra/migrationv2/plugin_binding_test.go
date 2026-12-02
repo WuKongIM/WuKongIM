@@ -46,7 +46,7 @@ func TestOriginalPluginBindingDecodesAndValidatesBothOperationalIndexes(t *testi
 				if variant == "orphan-index" && row.Key[2] == byte(migration.Primary) {
 					continue
 				}
-				require.NoError(t, db.Set(row.Key, value, pebble.Sync))
+				require.NoError(t, db.Set(row.Key, value, pebble.NoSync))
 			}
 			require.NoError(t, db.Close())
 			before := fileDigests(t, source)

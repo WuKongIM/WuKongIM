@@ -35,6 +35,7 @@ func TestNormalizeImportOptions(t *testing.T) {
 }
 
 func TestImportBundleWritesCurrentStores(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	userSlot := testHashSlot("u1", 16)

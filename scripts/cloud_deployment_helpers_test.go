@@ -10,6 +10,7 @@ import (
 )
 
 func TestCloudDeploymentUpstreamRunGate(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "run.json")
 	fixture := `{"repository":{"full_name":"WuKongIM/WuKongIM"},"head_repository":{"full_name":"WuKongIM/WuKongIM"},"event":"workflow_dispatch","head_branch":"main","status":"completed","conclusion":"success","path":".github/workflows/cloud-deployment-bundle.yml@refs/heads/main","head_sha":"0123456789012345678901234567890123456789"}`
 	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
@@ -31,6 +32,7 @@ func TestCloudDeploymentUpstreamRunGate(t *testing.T) {
 }
 
 func TestCloudDeploymentFailureWriterIsTypedAndBounded(t *testing.T) {
+	t.Parallel()
 	outputPath := filepath.Join(t.TempDir(), "failure.json")
 	script := filepath.Join(repoRoot(t), "scripts", "cloud-deployment", "write-deployment-failure.sh")
 	command := exec.Command("bash", script, outputPath, "native_activation_failed", "hosts_prepared", "service-2", "activation failed", "service-2 prepared but inactive")
@@ -62,6 +64,7 @@ func TestCloudDeploymentFailureWriterIsTypedAndBounded(t *testing.T) {
 }
 
 func TestCloudDeploymentRuntimeContractReadsEffectiveReplicaCounts(t *testing.T) {
+	t.Parallel()
 	fixture := `{"node_id":2,"source":"effective_startup_config","requires_restart":true,"groups":[{"items":[{"key":"WK_CLUSTER_HASH_SLOT_COUNT","value":"256","sensitive":false,"redacted":false},{"key":"WK_CLUSTER_INITIAL_SLOT_COUNT","value":"12","sensitive":false,"redacted":false},{"key":"WK_CLUSTER_SLOT_REPLICA_N","value":"3","sensitive":false,"redacted":false},{"key":"WK_CLUSTER_CHANNEL_REPLICA_N","value":"3","sensitive":false,"redacted":false}]}]}`
 	filter := filepath.Join(repoRoot(t), "scripts", "cloud-deployment", "deployment-runtime-contract.jq")
 	command := exec.Command("jq", "-cer", "--argjson", "node_id", "2", "-f", filter)

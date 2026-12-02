@@ -70,11 +70,11 @@ func legacyStreamFixture(t *testing.T) (string, []migrationv2.Row) {
 		require.NoError(t, err)
 		for _, row := range rows {
 			if row.Shard == i {
-				require.NoError(t, db.Set(row.Key, row.Value, pebble.Sync))
+				require.NoError(t, db.Set(row.Key, row.Value, pebble.NoSync))
 			}
 		}
 		if parent.Shard == i {
-			require.NoError(t, db.Set(append(bytes.Clone(parent.Key), 1, 14), []byte(name), pebble.Sync))
+			require.NoError(t, db.Set(append(bytes.Clone(parent.Key), 1, 14), []byte(name), pebble.NoSync))
 		}
 		require.NoError(t, db.Close())
 	}

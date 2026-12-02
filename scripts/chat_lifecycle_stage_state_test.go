@@ -17,6 +17,7 @@ const originalActiveEmptyJob = "Result=success\nExecMainCode=0\nExecMainStatus=0
 const originalActiveEmptyJobSHA = "57c3e320a832417c5e803553961f261771af23813115c207218162f214488524"
 
 func TestChatLifecycleStageServiceStateContract(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	classifier := filepath.Join(root, "scripts/chat-lifecycle/classify-stage-service-state.sh")
 	diagnostic := filepath.Join(root, "scripts/chat-lifecycle/pre-clock-diagnostic.py")

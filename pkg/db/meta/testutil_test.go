@@ -13,7 +13,17 @@ type testMetaStore struct {
 
 func openTestMetaStore(tb testing.TB) *testMetaStore {
 	tb.Helper()
-	eng, err := engine.Open(tb.TempDir(), engine.Options{})
+	opts := engine.Options{}
+	path := tb.TempDir()
+	if engine.TestFastStorageEnabled() {
+		path = "/mem"
+		opts = engine.Options{
+			MemFS:        engine.NewMemFS(),
+			CacheSize:    4 << 20,
+			MemTableSize: 1 << 20,
+		}
+	}
+	eng, err := engine.Open(path, opts)
 	if err != nil {
 		tb.Fatalf("engine.Open(): %v", err)
 	}

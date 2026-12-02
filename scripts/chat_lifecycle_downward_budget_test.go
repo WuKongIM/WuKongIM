@@ -39,6 +39,7 @@ func budgetDocumentFixture(t *testing.T, dir string, limit int64) {
 	}
 }
 func TestChatLifecycleDownwardBudgetInput(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		value, prior string
 		ok           bool
@@ -59,6 +60,7 @@ func TestChatLifecycleDownwardBudgetInput(t *testing.T) {
 	}
 }
 func TestChatLifecycleDownwardBudgetDocuments(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, file, from, to string
 		ok                   bool

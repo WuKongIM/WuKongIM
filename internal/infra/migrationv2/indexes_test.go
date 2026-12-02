@@ -92,7 +92,7 @@ func TestPreflightRejectsOriginalBusinessIndexCorruption(t *testing.T) {
 						key[4] = 0xff
 						require.NoError(t, b.Set(key, value, nil))
 					}
-					require.NoError(t, b.Commit(pebble.Sync))
+					require.NoError(t, b.Commit(pebble.NoSync))
 					require.NoError(t, b.Close())
 				}
 				require.NoError(t, db.Close())
@@ -227,7 +227,7 @@ func TestSourceIndexRejectsMessageIDShadowAcrossShards(t *testing.T) {
 	require.NotEmpty(t, key)
 	db, err := pebble.Open(filepath.Join(source, "db", "wukongimdb", fmt.Sprintf("shard%03d", 1-fromShard)), &pebble.Options{ErrorIfNotExists: true})
 	require.NoError(t, err)
-	require.NoError(t, db.Set(key, value, pebble.Sync))
+	require.NoError(t, db.Set(key, value, pebble.NoSync))
 	require.NoError(t, db.Close())
 	_, err = prepareIndexFixture(t, source)
 	require.ErrorContains(t, err, "source index conflict")
@@ -249,7 +249,7 @@ func rewriteOriginalIndexFixture(t *testing.T, source string, change func([]byte
 		}
 		require.NoError(t, it.Error())
 		require.NoError(t, it.Close())
-		require.NoError(t, batch.Commit(pebble.Sync))
+		require.NoError(t, batch.Commit(pebble.NoSync))
 		require.NoError(t, batch.Close())
 		require.NoError(t, db.Close())
 	}

@@ -120,7 +120,7 @@ func testPluginSettingsAndArtifactsTopology(t *testing.T, program []byte) {
 								value = binary.BigEndian.AppendUint32(nil, uint32(n-1))
 							}
 						}
-						require.NoError(t, db.Set(kv.Key, value, pebble.Sync))
+						require.NoError(t, db.Set(kv.Key, value, pebble.NoSync))
 					}
 				}
 				require.NoError(t, db.Close())

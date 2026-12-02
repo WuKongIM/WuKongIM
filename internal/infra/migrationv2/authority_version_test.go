@@ -164,7 +164,7 @@ func TestOriginalZeroTypeSourceConfigurationKeepsItsControlIdentity(t *testing.T
 	for _, column := range columns {
 		require.NoError(t, b.Set(column.key, column.value, nil))
 	}
-	require.NoError(t, b.Commit(pebble.Sync))
+	require.NoError(t, b.Commit(pebble.NoSync))
 	require.NoError(t, b.Close())
 	require.NoError(t, db.Close())
 	before := fileDigests(t, source)

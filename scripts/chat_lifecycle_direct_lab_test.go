@@ -16,6 +16,7 @@ func writeDirectLabExecutable(t *testing.T, path, body string) {
 }
 
 func TestChatLifecycleDirectLabPreflightNeverTouchesProviderWithoutTemporaryCredentials(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	marker := filepath.Join(directory, "provider-called")
@@ -56,6 +57,7 @@ exit 99
 }
 
 func TestChatLifecycleDirectLabPreflightAcceptsExplicitUnregisteredCloudShellCredential(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	cloudTool := filepath.Join(directory, "wkcloudlease")
@@ -93,6 +95,7 @@ printf '%s\n' '{"schema":"wukongim.chat_lifecycle.direct_lab_preflight/v1","read
 }
 
 func TestChatLifecycleDirectLabStartRejectsAnotherUnreleasedRequestBeforeProviderContact(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	existingID := "chat-20260823T000001Z-01020304"
@@ -137,6 +140,7 @@ exit 99
 }
 
 func TestChatLifecycleDirectLabStartRejectsInvalidDurationBeforeCredentialsOrProvider(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	marker := filepath.Join(directory, "provider-called")
@@ -166,6 +170,7 @@ func TestChatLifecycleDirectLabStartRejectsInvalidDurationBeforeCredentialsOrPro
 }
 
 func TestChatLifecycleDirectLabStartRejectsUnreviewedHigherBudgetBeforeProvider(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	marker := filepath.Join(directory, "provider-called")
@@ -199,6 +204,7 @@ func TestChatLifecycleDirectLabStartRejectsUnreviewedHigherBudgetBeforeProvider(
 }
 
 func TestChatLifecycleDirectLabStopReleasesExactSelectorAndPersistsZeroProof(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	requestID := "chat-20260823T010203Z-a1b2c3d4"
@@ -244,6 +250,7 @@ jq -n --slurpfile selector "$3" '{schema:"wukongim.cloud_lease.release/v1",resul
 }
 
 func TestChatLifecycleDirectLabStopFinalizesRequestThatNeverReachedAcquire(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	requestID := "chat-20260823T011203Z-c1d2e3f4"
@@ -287,6 +294,7 @@ func TestChatLifecycleDirectLabStopFinalizesRequestThatNeverReachedAcquire(t *te
 }
 
 func TestChatLifecycleDirectLabStartDerivesMaximumAndLeaseFromQualificationDuration(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	requestID := "chat-20260823T021304Z-b1c2d3e5"
@@ -373,6 +381,7 @@ exit 99
 }
 
 func TestChatLifecycleLocalBundleBuilderUsesExactLocalRevisionWithoutGitHubActions(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	body, err := os.ReadFile(filepath.Join(root, "scripts", "cloud-deployment", "build-local-bundle.sh"))
 	if err != nil {
@@ -407,6 +416,7 @@ func TestChatLifecycleLocalBundleBuilderUsesExactLocalRevisionWithoutGitHubActio
 }
 
 func TestChatLifecycleLocalBundleBuilderNormalizesPublicPayloadModes(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	body, err := os.ReadFile(filepath.Join(root, "scripts", "cloud-deployment", "build-local-bundle.sh"))
 	if err != nil {
@@ -421,6 +431,7 @@ func TestChatLifecycleLocalBundleBuilderNormalizesPublicPayloadModes(t *testing.
 }
 
 func TestChatLifecycleLocalRuntimePreparationKeepsCredentialsLocal(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	body, err := os.ReadFile(filepath.Join(root, "scripts", "cloud-deployment", "prepare-local-runtime.sh"))
 	if err != nil {
@@ -454,6 +465,7 @@ func TestChatLifecycleLocalRuntimePreparationKeepsCredentialsLocal(t *testing.T)
 }
 
 func TestChatLifecycleDirectLabRunStopsOnStallAndKeepsLeaseForDiagnosis(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	requestID := "chat-20260823T040506Z-d1e2f3a4"
@@ -536,6 +548,7 @@ exit 10
 }
 
 func TestChatLifecycleDirectLabRunStopsRemoteStageWhenDurationHandoffDiffers(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	requestID := "chat-20260823T041506Z-d1e2f3a5"
@@ -591,6 +604,7 @@ printf '%s\n' "$*" >"$WK_TEST_SSH_LOG"
 }
 
 func TestChatLifecycleDirectLabDiagnoseUsesOnlyLocalSSHCollector(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	requestID := "chat-20260823T050607Z-e1f2a3b4"

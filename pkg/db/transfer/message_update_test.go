@@ -10,6 +10,7 @@ import (
 )
 
 func TestMessageUpdateOfflineTransferPreservesEveryProjection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const slots = 16
 	source, sourceOpts := seedVerifyNodeStore(t, slots, verifySeedOptions{})

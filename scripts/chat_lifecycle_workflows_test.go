@@ -15,6 +15,7 @@ import (
 )
 
 func TestChatLifecycleRehearsalExposesFourRequiredInputsAndExplicitReleasedContinuation(t *testing.T) {
+	t.Parallel()
 	var workflow struct {
 		On struct {
 			Dispatch struct {
@@ -45,6 +46,7 @@ func TestChatLifecycleRehearsalExposesFourRequiredInputsAndExplicitReleasedConti
 }
 
 func TestChatLifecycleRehearsalFixesBuildQuoteAcquireDeployAndRemoteOwnershipOrder(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	orchestrator := readFile(t, filepath.Join(root, "scripts", "chat-lifecycle", "stage-orchestrate.sh"))
 	ordered := []string{
@@ -114,6 +116,7 @@ func TestChatLifecycleRehearsalFixesBuildQuoteAcquireDeployAndRemoteOwnershipOrd
 }
 
 func TestChatLifecyclePreClockSummaryClassification(t *testing.T) {
+	t.Parallel()
 	classifier := filepath.Join(repoRoot(t), "scripts", "chat-lifecycle", "classify-pre-clock-summary.sh")
 	tests := []struct {
 		name    string
@@ -208,6 +211,7 @@ func TestChatLifecyclePreClockSummaryClassification(t *testing.T) {
 }
 
 func TestChatLifecycleStageServiceStateKeepsQueuedInactiveStartAlive(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	classifier := filepath.Join(root, "scripts", "chat-lifecycle", "classify-stage-service-state.sh")
 	command := exec.Command("bash", classifier)
@@ -227,6 +231,7 @@ func TestChatLifecycleStageServiceStateKeepsQueuedInactiveStartAlive(t *testing.
 }
 
 func TestChatLifecycleStageServiceStateRejectsTerminalInactiveUnit(t *testing.T) {
+	t.Parallel()
 	classifier := filepath.Join(repoRoot(t), "scripts", "chat-lifecycle", "classify-stage-service-state.sh")
 	command := exec.Command("bash", classifier)
 	command.Stdin = strings.NewReader("ActiveState=inactive\nJob=0\n")
@@ -240,6 +245,7 @@ func TestChatLifecycleStageServiceStateRejectsTerminalInactiveUnit(t *testing.T)
 }
 
 func TestChatLifecycleCapturesJournalCursorBeforeFirstUnitStart(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	binDir := t.TempDir()
 	fakeSSH := filepath.Join(binDir, "ssh")
@@ -275,6 +281,7 @@ printf '%s\n' '-- cursor: s=0123456789abcdef;i=2;b=abcdef0123456789;m=3;t=4;x=5'
 }
 
 func TestChatLifecycleEncryptedAccessHandoffNeverPublishesPlaintextCredentials(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	deployment := string(readWorkflow(t, "cloud-deployment-activate.yml"))
 	for _, required := range []string{
@@ -303,6 +310,7 @@ func TestChatLifecycleEncryptedAccessHandoffNeverPublishesPlaintextCredentials(t
 }
 
 func TestChatLifecycleAnalysisUsesExactLeaseHandoffInsteadOfCloudSimulationLocator(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	workflowPath := filepath.Join(root, ".github", "workflows", "cloud-lease-analyze.yml")
 	workflow := readFile(t, workflowPath)
@@ -362,6 +370,7 @@ func TestChatLifecycleAnalysisUsesExactLeaseHandoffInsteadOfCloudSimulationLocat
 }
 
 func TestChatLifecycleAnalysisSelectsCanonicalHandoffFiles(t *testing.T) {
+	t.Parallel()
 	var workflow struct {
 		Jobs map[string]struct {
 			Steps []struct {
@@ -434,6 +443,7 @@ func TestChatLifecycleAnalysisSelectsCanonicalHandoffFiles(t *testing.T) {
 }
 
 func TestChatLifecycleUsesOneEncryptedDeploymentIdentityPerLease(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	orchestrator := readFile(t, filepath.Join(root, "scripts", "chat-lifecycle", "stage-orchestrate.sh"))
 	for _, required := range []string{
@@ -504,6 +514,7 @@ func TestChatLifecycleUsesOneEncryptedDeploymentIdentityPerLease(t *testing.T) {
 }
 
 func TestChatLifecycleStopActionBlocksFormalProcurementAndRequestsBoundedOperatorStop(t *testing.T) {
+	t.Parallel()
 	stop := string(readWorkflow(t, "chat-lifecycle-stop.yml"))
 	for _, required := range []string{
 		"operator-stop-chat-lifecycle",
@@ -570,6 +581,7 @@ func TestChatLifecycleStopActionBlocksFormalProcurementAndRequestsBoundedOperato
 }
 
 func TestChatLifecycleWorkflowArmsAndDisarmsTheRehearsalFinalizerOnlyAtSafeLifecycleEdges(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	start := string(readWorkflow(t, "chat-lifecycle-rehearsal.yml"))
 	arm := strings.Index(start, "Enable rehearsal finalizer safety schedule before paid orchestration")
@@ -664,6 +676,7 @@ esac
 }
 
 func TestChatLifecycleFormalAndCloudSafetySchedulesArmAndDisarmAtSafeLifecycleEdges(t *testing.T) {
+	t.Parallel()
 	rehearsalFinalizer := string(readWorkflow(t, "chat-lifecycle-rehearsal-finalize.yml"))
 	formalArm := strings.Index(rehearsalFinalizer, "scripts/chat-lifecycle/formal-workflows-state.sh enable-starter")
 	transitionProducer := strings.Index(rehearsalFinalizer, "Seal fresh-formal transition after rehearsal evidence and zero inventory")
@@ -760,6 +773,7 @@ func TestChatLifecycleFormalAndCloudSafetySchedulesArmAndDisarmAtSafeLifecycleEd
 }
 
 func TestFormalWorkflowStateLeavesSchedulesArmedWhileAProducerIsActive(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	calls := filepath.Join(directory, "calls")
@@ -830,6 +844,7 @@ esac
 }
 
 func TestCloudLeaseReleaseStateLeavesScheduleArmedWhileAProducerIsActive(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	calls := filepath.Join(directory, "calls")
@@ -889,6 +904,7 @@ esac
 }
 
 func TestOperatorStopDiscoveryAuthenticatesProducerAndFailsClosedAtInventoryBound(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	bin := filepath.Join(directory, "bin")
@@ -977,6 +993,7 @@ esac
 }
 
 func TestHandoffProducerAuthenticatesRehearsalFinalizerCleanupContinuation(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	bin := filepath.Join(directory, "bin")
@@ -1020,6 +1037,7 @@ func TestHandoffProducerAuthenticatesRehearsalFinalizerCleanupContinuation(t *te
 }
 
 func TestChatLifecycleFinalizerPublishesEvidenceBeforeExactZeroInventoryCleanup(t *testing.T) {
+	t.Parallel()
 	workflow := string(readWorkflow(t, "chat-lifecycle-rehearsal-finalize.yml"))
 	upload := strings.Index(workflow, "Upload bounded terminal or diagnosis evidence before any Release")
 	release := strings.Index(workflow, "Release exact Lease until zero inventory")
@@ -1057,6 +1075,7 @@ func TestChatLifecycleFinalizerPublishesEvidenceBeforeExactZeroInventoryCleanup(
 }
 
 func TestCleanupAuthenticatorFallsBackToRetainedCompleteEvidenceAfterHandoffDeletion(t *testing.T) {
+	t.Parallel()
 	authenticator := readFile(t, filepath.Join(repoRoot(t), "scripts", "chat-lifecycle", "authenticate-cleanup-artifact.sh"))
 	for _, required := range []string{
 		`chat-lifecycle-${WK_CHAT_STAGE}-complete-${request_id}`,
@@ -1072,6 +1091,7 @@ func TestCleanupAuthenticatorFallsBackToRetainedCompleteEvidenceAfterHandoffDele
 }
 
 func TestChatLifecycleRuntimeFailureRetainsOneBoundedDiagnosisWindow(t *testing.T) {
+	t.Parallel()
 	for _, contract := range []struct {
 		workflow string
 		script   string
@@ -1106,6 +1126,7 @@ func TestChatLifecycleRuntimeFailureRetainsOneBoundedDiagnosisWindow(t *testing.
 }
 
 func TestChatLifecycleReportUploadRetriesAreBoundedByFailureEvidenceTime(t *testing.T) {
+	t.Parallel()
 	for _, workflowName := range []string{"chat-lifecycle-rehearsal-finalize.yml", "chat-lifecycle-formal-finalize.yml"} {
 		workflow := string(readWorkflow(t, workflowName))
 		for _, required := range []string{
@@ -1122,6 +1143,7 @@ func TestChatLifecycleReportUploadRetriesAreBoundedByFailureEvidenceTime(t *test
 }
 
 func TestChatLifecycleInvalidOrExpiredDeploymentIdentityStillReleasesByProvider(t *testing.T) {
+	t.Parallel()
 	for _, workflowName := range []string{"chat-lifecycle-rehearsal-finalize.yml", "chat-lifecycle-formal-finalize.yml"} {
 		workflow := string(readWorkflow(t, workflowName))
 		for _, required := range []string{
@@ -1139,6 +1161,7 @@ func TestChatLifecycleInvalidOrExpiredDeploymentIdentityStillReleasesByProvider(
 }
 
 func TestChatLifecycleCompleteArtifactCombinesTerminalAndCleanupEvidence(t *testing.T) {
+	t.Parallel()
 	for _, contract := range []struct {
 		workflow string
 		name     string
@@ -1163,6 +1186,7 @@ func TestChatLifecycleCompleteArtifactCombinesTerminalAndCleanupEvidence(t *test
 }
 
 func TestChatLifecycleWorkflowsDurablyAdvanceTheExactTrackingIssue(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	commenter := readFile(t, filepath.Join(root, "scripts", "chat-lifecycle", "comment-request-issue.sh"))
 	for _, required := range []string{
@@ -1193,6 +1217,7 @@ func TestChatLifecycleWorkflowsDurablyAdvanceTheExactTrackingIssue(t *testing.T)
 }
 
 func TestChatLifecycleIssueUpdaterIsExactAndIdempotent(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	fakeGH := filepath.Join(directory, "gh")
@@ -1255,6 +1280,7 @@ fi
 }
 
 func TestChatLifecycleFinalArtifactCombinesRehearsalFormalCapacityCostAndCleanup(t *testing.T) {
+	t.Parallel()
 	formalStarter := string(readWorkflow(t, "chat-lifecycle-formal.yml"))
 	for _, required := range []string{
 		`$WK_CHAT_OUTPUT_DIR/rehearsal`,
@@ -1292,6 +1318,7 @@ func TestChatLifecycleFinalArtifactCombinesRehearsalFormalCapacityCostAndCleanup
 }
 
 func TestCloudDeploymentRunbookUsesLeaseBoundEncryptedIdentity(t *testing.T) {
+	t.Parallel()
 	runbook := readFile(t, filepath.Join(repoRoot(t), "docs", "superpowers", "runbooks", "cloud-deployment-activate.md"))
 	if strings.Contains(runbook, "CLOUD_DEPLOYMENT_SSH_PRIVATE_KEY") {
 		t.Fatal("deployment runbook still documents a standing SSH private key")
@@ -1304,6 +1331,7 @@ func TestCloudDeploymentRunbookUsesLeaseBoundEncryptedIdentity(t *testing.T) {
 }
 
 func TestChatLifecycleFormalTransitionRunsOnFreshLeaseAndReportsBeforeRelease(t *testing.T) {
+	t.Parallel()
 	rehearsalFinalizer := string(readWorkflow(t, "chat-lifecycle-rehearsal-finalize.yml"))
 	release := strings.Index(rehearsalFinalizer, "Release exact Lease until zero inventory")
 	transition := strings.Index(rehearsalFinalizer, "Seal fresh-formal transition after rehearsal evidence and zero inventory")
@@ -1370,6 +1398,7 @@ func TestChatLifecycleFormalTransitionRunsOnFreshLeaseAndReportsBeforeRelease(t 
 }
 
 func TestRehearsalFinalizerSkipsFormalTransitionWhenFailureEvidenceHasNoRehearsalResult(t *testing.T) {
+	t.Parallel()
 	workflow := string(readWorkflow(t, "chat-lifecycle-rehearsal-finalize.yml"))
 	guard := strings.Index(workflow, `if [[ ! -f "$final_dir/rehearsal-result.json" ]]`)
 	outcome := strings.Index(workflow, `outcome="$(jq -er .outcome "$final_dir/rehearsal-result.json")"`)
@@ -1382,6 +1411,7 @@ func TestRehearsalFinalizerSkipsFormalTransitionWhenFailureEvidenceHasNoRehearsa
 }
 
 func TestChatLifecycleWorkflowClosesBudgetHandoffAndDiscoverySafetyBoundaries(t *testing.T) {
+	t.Parallel()
 	start := string(readWorkflow(t, "chat-lifecycle-rehearsal.yml"))
 	for _, required := range []string{
 		"group: chat-lifecycle-paid-${{ github.repository }}",
@@ -1453,6 +1483,7 @@ func TestChatLifecycleWorkflowClosesBudgetHandoffAndDiscoverySafetyBoundaries(t 
 }
 
 func TestChatLifecycleShellProgramsHaveValidBashSyntax(t *testing.T) {
+	t.Parallel()
 	paths, err := filepath.Glob(filepath.Join(repoRoot(t), "scripts", "chat-lifecycle", "*.sh"))
 	if err != nil {
 		t.Fatal(err)
@@ -1476,6 +1507,7 @@ func TestChatLifecycleShellProgramsHaveValidBashSyntax(t *testing.T) {
 }
 
 func TestChatLifecycleAccruedCostUsesHeldHoursObservedTrafficAndFullRetentionRisk(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	planPath := filepath.Join(directory, "run-plan.json")
@@ -1516,6 +1548,7 @@ func TestChatLifecycleAccruedCostUsesHeldHoursObservedTrafficAndFullRetentionRis
 }
 
 func TestChatLifecycleDiagnosisWindowRechecksAggregateOperationalBudget(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	planPath := filepath.Join(directory, "run-plan.json")
@@ -1561,6 +1594,7 @@ func TestChatLifecycleDiagnosisWindowRechecksAggregateOperationalBudget(t *testi
 }
 
 func TestChatLifecycleActiveHandoffDiscoveryIgnoresUnrelatedRepositoryArtifactVolume(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	bin := filepath.Join(directory, "bin")
@@ -1612,6 +1646,7 @@ esac
 }
 
 func TestChatLifecycleActiveHandoffDiscoveryFailsClosedAtInventoryBound(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	bin := filepath.Join(directory, "bin")
@@ -1650,6 +1685,7 @@ func TestChatLifecycleActiveHandoffDiscoveryFailsClosedAtInventoryBound(t *testi
 }
 
 func TestChatLifecycleActiveHandoffDiscoveryRetriesTransientArtifactInventoryFailure(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	bin := filepath.Join(directory, "bin")
@@ -1701,6 +1737,7 @@ printf '%s\n' '{"artifacts":[]}'
 }
 
 func TestChatLifecycleActiveHandoffDiscoveryFailsClosedAfterBoundedArtifactInventoryRetries(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	bin := filepath.Join(directory, "bin")
@@ -1744,6 +1781,7 @@ exit 1
 }
 
 func TestChatLifecycleLedgerSelectorsExecuteAgainstTypedEvidence(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	tests := []struct {
 		name   string
@@ -1785,6 +1823,7 @@ func TestChatLifecycleLedgerSelectorsExecuteAgainstTypedEvidence(t *testing.T) {
 }
 
 func TestChatLifecycleFinalizationMatrixCorrelatesCandidateArtifactSet(t *testing.T) {
+	t.Parallel()
 	artifacts := []map[string]any{
 		{"id": 101, "name": "chat-lifecycle-rehearsal-handoff-r1", "created_at": "2026-08-07T10:00:00Z", "workflow_run": map[string]any{"id": 1}},
 		{"id": 102, "name": "chat-lifecycle-rehearsal-handoff-r1", "created_at": "2026-08-07T11:00:00Z", "workflow_run": map[string]any{"id": 2}},
@@ -1830,6 +1869,7 @@ func TestChatLifecycleFinalizationMatrixCorrelatesCandidateArtifactSet(t *testin
 }
 
 func TestChatLifecycleDeletesEncryptedHandoffOnlyAfterZeroInventoryArtifact(t *testing.T) {
+	t.Parallel()
 	for _, workflowName := range []string{"chat-lifecycle-rehearsal-finalize.yml", "chat-lifecycle-formal-finalize.yml"} {
 		workflow := string(readWorkflow(t, workflowName))
 		zero := strings.Index(workflow, "Upload ")
@@ -1842,6 +1882,7 @@ func TestChatLifecycleDeletesEncryptedHandoffOnlyAfterZeroInventoryArtifact(t *t
 }
 
 func TestChatLifecycleFormalStartMatrixConsumesOnlyUnspentTransition(t *testing.T) {
+	t.Parallel()
 	artifacts := []map[string]any{
 		{"name": "chat-lifecycle-formal-transition-r1", "created_at": "2026-08-07T10:00:00Z", "workflow_run": map[string]any{"id": 11}},
 		{"name": "chat-lifecycle-formal-handoff-r1", "created_at": "2026-08-07T11:00:00Z", "workflow_run": map[string]any{"id": 12}},
@@ -1886,6 +1927,7 @@ func TestChatLifecycleFormalStartMatrixConsumesOnlyUnspentTransition(t *testing.
 }
 
 func TestFormalTransitionDiscoveryRetriesTransientArtifactInventoryFailure(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	bin := filepath.Join(directory, "bin")
@@ -1939,6 +1981,7 @@ printf '%s\n' '{"artifacts":[]}'
 }
 
 func TestFormalTransitionDiscoveryFailsClosedAtInventoryBound(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	bin := filepath.Join(directory, "bin")
@@ -1976,6 +2019,7 @@ func TestFormalTransitionDiscoveryFailsClosedAtInventoryBound(t *testing.T) {
 }
 
 func TestFormalTransitionDiscoveryTrustsOnlyAuthenticatedStopProducer(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	artifactsPath := filepath.Join(directory, "artifacts.json")

@@ -229,7 +229,7 @@ func TestPluginConfigPolicyCLIArchiveImportAndVerification(t *testing.T) {
 	require.NoError(t, err)
 	var no string
 	for _, row := range fixtures["descriptor"] {
-		require.NoError(t, db.Set(row.Key, row.Value, pebble.Sync))
+		require.NoError(t, db.Set(row.Key, row.Value, pebble.NoSync))
 		if row.Key[2] == byte(migration.Primary) && binary.BigEndian.Uint16(row.Key[len(row.Key)-2:]) == 0x1501 {
 			no = string(row.Value)
 		}

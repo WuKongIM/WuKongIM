@@ -47,6 +47,11 @@ func NewDB(engine *engine.DB) *MetaDB {
 	return db
 }
 
+// Close stops the commit coordinator without closing the caller-owned engine.
+func (db *MetaDB) Close() {
+	db.close()
+}
+
 func (db *MetaDB) close() {
 	if db == nil || db.committer == nil {
 		return

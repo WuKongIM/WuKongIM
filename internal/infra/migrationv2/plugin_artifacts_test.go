@@ -35,7 +35,7 @@ func putProfilePluginFixture(t *testing.T, db *pebble.DB, node int) string {
 		key[2] = byte(migration.Primary)
 		binary.BigEndian.PutUint64(key[4:], h.Sum64())
 		binary.BigEndian.PutUint16(key[12:], col)
-		require.NoError(t, db.Set(key, value, pebble.Sync))
+		require.NoError(t, db.Set(key, value, pebble.NoSync))
 	}
 	return no
 }
@@ -55,7 +55,7 @@ func TestDescriptorOnlyRegistrationCannotAuthorizeUnknownExecutable(t *testing.T
 		key[2] = byte(migration.Primary)
 		binary.BigEndian.PutUint64(key[4:], h.Sum64())
 		binary.BigEndian.PutUint16(key[12:], col)
-		require.NoError(t, db.Set(key, value, pebble.Sync))
+		require.NoError(t, db.Set(key, value, pebble.NoSync))
 	}
 	require.NoError(t, db.Close())
 	p := diagnosticPlan(t, dir)
