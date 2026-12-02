@@ -9,6 +9,7 @@ import (
 )
 
 func TestChatLifecyclePreClockSafeUnitMetadata(t *testing.T) {
+	t.Parallel()
 	helper := filepath.Join(repoRoot(t), "scripts", "chat-lifecycle", "pre-clock-diagnostic.py")
 	for _, tc := range []struct {
 		name, input string

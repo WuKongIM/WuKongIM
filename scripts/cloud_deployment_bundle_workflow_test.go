@@ -8,6 +8,7 @@ import (
 )
 
 func TestCloudDeploymentBundleBuildIsTrustedOfflineAndPreProcurement(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), ".github", "workflows", "cloud-deployment-bundle.yml")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -53,6 +54,7 @@ func TestCloudDeploymentBundleBuildIsTrustedOfflineAndPreProcurement(t *testing.
 }
 
 func TestCloudDeploymentToolchainUsesExactChecksums(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), ".github", "cloud-deployment", "toolchain.env")
 	content, err := os.ReadFile(path)
 	if err != nil {

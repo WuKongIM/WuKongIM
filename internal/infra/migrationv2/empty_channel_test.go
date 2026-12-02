@@ -88,7 +88,7 @@ func addEmptyChannelPair(t *testing.T, source string, node uint64, mode string) 
 			k = append(k, u64(123)...)
 			require.NoError(t, b.Set(k, u64(123), nil))
 		}
-		require.NoError(t, b.Commit(pebble.Sync))
+		require.NoError(t, b.Commit(pebble.NoSync))
 		require.NoError(t, b.Close())
 		require.NoError(t, db.Close())
 	}
@@ -169,7 +169,7 @@ func addEmptyChannelPair(t *testing.T, source string, node uint64, mode string) 
 	value = append(value, raw...)
 	value = append(value, prior[len(prior)-8:]...)
 	require.NoError(t, batch.Set(key, value, nil))
-	require.NoError(t, batch.Commit(pebble.Sync))
+	require.NoError(t, batch.Commit(pebble.NoSync))
 	require.NoError(t, batch.Close())
 	require.NoError(t, db.Close())
 }

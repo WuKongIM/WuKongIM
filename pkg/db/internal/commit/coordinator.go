@@ -207,6 +207,9 @@ type coordinatorShard struct {
 // NewCoordinator starts a commit coordinator for db.
 func NewCoordinator(db *engine.DB, cfg Config) *Coordinator {
 	cfg = effectiveConfig(cfg)
+	if db != nil && db.TestNoSync() && cfg.FlushWindow == defaultFlushWindow {
+		cfg.FlushWindow = -1
+	}
 	if cfg.Shards > 1 {
 		c := &Coordinator{db: db, cfg: cfg}
 		observer := newShardedObserver(cfg.Observer, cfg.Shards)

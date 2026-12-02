@@ -50,17 +50,23 @@ func OpenSpool(path, identity string, maxBytes int) (*Spool, error) {
 			return nil, err
 		}
 		_, writeErr := f.WriteString(identity)
-		err = errors.Join(writeErr, f.Sync(), f.Close())
+		var syncErr error
+		if !engine.TestFastStorageEnabled() {
+			syncErr = f.Sync()
+		}
+		err = errors.Join(writeErr, syncErr, f.Close())
 		if err != nil {
 			return nil, err
 		}
-		d, err := os.Open(path)
-		if err != nil {
-			return nil, err
-		}
-		err = errors.Join(d.Sync(), d.Close())
-		if err != nil {
-			return nil, err
+		if !engine.TestFastStorageEnabled() {
+			d, err := os.Open(path)
+			if err != nil {
+				return nil, err
+			}
+			err = errors.Join(d.Sync(), d.Close())
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		info, err := os.Lstat(marker)

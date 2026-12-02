@@ -14,6 +14,7 @@ import (
 // Exercise the actual publication shell with a classic Docker store that
 // rejects pulling an index digest under two different platform identities.
 func TestDockerCanonicalProbeSelectsUniquePlatformManifests(t *testing.T) {
+	t.Parallel()
 	var workflow struct {
 		Jobs map[string]struct{ Steps []struct{ Name, Run string } }
 	}

@@ -36,6 +36,7 @@ It does not own product policy or expose Pebble-specific APIs to callers.
 
 - Startup metadata snapshot streams use bounded pre-sized batches; the engine
   owns encoded allocation and durability while metadata owns the restart fence.
+- `pkg/db/dbtest` exposes unit-test-only in-memory and no-sync helpers (`//go:build !integration` callers); production binaries and integration suites always keep full durability and production engine defaults.
 - Optional recovery seals bind certificates to the physical commit sequence;
   uncertified batches invalidate them, including mixed group-commit requests.
   A live epoch checked per certificate under the commit lock fences stale proofs;

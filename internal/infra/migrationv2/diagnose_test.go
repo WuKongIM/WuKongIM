@@ -204,7 +204,7 @@ func TestDiagnoseContinuesAcrossMisplacedDuplicateMessageHistories(t *testing.T)
 		for _, row := range copies {
 			require.NoError(t, b.Set(row.key, row.value, nil))
 		}
-		require.NoError(t, b.Commit(pebble.Sync))
+		require.NoError(t, b.Commit(pebble.NoSync))
 		require.NoError(t, b.Close())
 		require.NoError(t, db.Close())
 	}

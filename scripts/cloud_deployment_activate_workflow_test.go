@@ -9,6 +9,7 @@ import (
 )
 
 func TestCloudDeploymentActivationHasSSHAuthorityOnly(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), ".github", "workflows", "cloud-deployment-activate.yml")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -91,6 +92,7 @@ func TestCloudDeploymentActivationHasSSHAuthorityOnly(t *testing.T) {
 }
 
 func TestCloudDeploymentActivationBindsRepairGenerationWithoutChangingLeaseIdentity(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), ".github", "workflows", "cloud-deployment-activate.yml")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -120,6 +122,7 @@ func TestCloudDeploymentActivationBindsRepairGenerationWithoutChangingLeaseIdent
 }
 
 func TestCloudDeploymentUpstreamProvenanceUsesGitHubCLITransport(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), ".github", "workflows", "cloud-deployment-activate.yml")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -143,6 +146,7 @@ func TestCloudDeploymentUpstreamProvenanceUsesGitHubCLITransport(t *testing.T) {
 }
 
 func TestCloudDeploymentReadinessCollectorIsBoundedAndUsesPrivateOrigins(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), "scripts", "cloud-deployment", "collect-readiness.sh")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -175,6 +179,7 @@ func TestCloudDeploymentReadinessCollectorIsBoundedAndUsesPrivateOrigins(t *test
 }
 
 func TestCloudDeploymentHostActivationUsesExactTypedPhases(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), "scripts", "cloud-deployment", "activate-hosts.sh")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -221,6 +226,7 @@ func TestCloudDeploymentHostActivationUsesExactTypedPhases(t *testing.T) {
 }
 
 func TestCloudDeploymentRepairGenerationResetsOnlyFixedDataRootsAfterQuiesce(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), "scripts", "cloud-deployment", "activate-hosts.sh")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -255,6 +261,7 @@ func TestCloudDeploymentRepairGenerationResetsOnlyFixedDataRootsAfterQuiesce(t *
 }
 
 func TestCloudDeploymentHostQuiesceToleratesOnlyMissingFreshHostUnits(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), "scripts", "cloud-deployment", "activate-hosts.sh")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -328,6 +335,7 @@ func extractSingleQuotedCommandAfter(t *testing.T, text, marker string) string {
 }
 
 func TestCloudDeploymentInvokedShellHelpersAreExecutable(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{
 		"deploy.sh", "activate-hosts.sh", "collect-readiness.sh", "validate-upstream-run.sh",
 		"install-orchestrator-compat-user.sh", "install-frozen-worker-health-compat.sh",
@@ -347,6 +355,7 @@ func TestCloudDeploymentInvokedShellHelpersAreExecutable(t *testing.T) {
 }
 
 func TestCloudDeploymentFrozenWorkerHealthCompatibilityIsNarrow(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), "scripts", "cloud-deployment", "install-frozen-worker-health-compat.sh")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -370,6 +379,7 @@ func TestCloudDeploymentFrozenWorkerHealthCompatibilityIsNarrow(t *testing.T) {
 }
 
 func TestCloudDeploymentFrozenStageProcessCompatibilityIsNarrow(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), "scripts", "cloud-deployment", "install-frozen-stage-process-compat.sh")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -396,6 +406,7 @@ func TestCloudDeploymentFrozenStageProcessCompatibilityIsNarrow(t *testing.T) {
 }
 
 func TestCloudDeploymentFrozenOrchestratorStagePrimingIsNarrow(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), "scripts", "cloud-deployment", "prime-frozen-orchestrator-stage.sh")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -418,6 +429,7 @@ func TestCloudDeploymentFrozenOrchestratorStagePrimingIsNarrow(t *testing.T) {
 }
 
 func TestCloudDeploymentFrozenOrchestratorCompatibilityIsNarrow(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(repoRoot(t), "scripts", "cloud-deployment", "install-orchestrator-compat-user.sh")
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -437,6 +449,7 @@ func TestCloudDeploymentFrozenOrchestratorCompatibilityIsNarrow(t *testing.T) {
 }
 
 func TestCloudDeploymentUsesTheProvisionedBootstrapUser(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	sshConfig, err := os.ReadFile(filepath.Join(root, "scripts", "cloud-deployment", "write-ssh-config.sh"))
 	if err != nil {
@@ -465,6 +478,7 @@ func TestCloudDeploymentUsesTheProvisionedBootstrapUser(t *testing.T) {
 }
 
 func TestCloudDeploymentSSHConfigUsesLeaseScopedKnownHosts(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	directory := t.TempDir()
 	keyPath := filepath.Join(directory, "deployment identity")

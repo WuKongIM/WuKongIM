@@ -40,7 +40,7 @@ func TestPrepareRejectsOriginalGlobalPluginBusinessWithoutUserBindings(t *testin
 			for _, row := range rows {
 				require.NoError(t, batch.Set(row.Key, row.Value, nil))
 			}
-			require.NoError(t, batch.Commit(pebble.Sync))
+			require.NoError(t, batch.Commit(pebble.NoSync))
 			require.NoError(t, batch.Close())
 			require.NoError(t, db.Close())
 			before := fileDigests(t, dir)

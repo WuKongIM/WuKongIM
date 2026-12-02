@@ -144,7 +144,7 @@ func appendFixtureTransition(t *testing.T, source string, node uint64, historica
 	value = append(value, raw...)
 	value = append(value, prior[len(prior)-8:]...)
 	require.NoError(t, batch.Set(key, value, nil))
-	require.NoError(t, batch.Commit(pebble.Sync))
+	require.NoError(t, batch.Commit(pebble.NoSync))
 	require.NoError(t, batch.Close())
 	require.NoError(t, db.Close())
 }

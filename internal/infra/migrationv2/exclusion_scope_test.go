@@ -48,7 +48,7 @@ func TestLegacyStreamExclusionDoesNotBypassOriginalIdentityValidation(t *testing
 			key := make([]byte, len(primary.Key)+2)
 			copy(key, primary.Key)
 			binary.BigEndian.PutUint16(key[len(primary.Key):], tc.column)
-			require.NoError(t, db.Set(key, tc.value, pebble.Sync))
+			require.NoError(t, db.Set(key, tc.value, pebble.NoSync))
 			require.NoError(t, db.Close())
 			before := fileDigests(t, source)
 			root := t.TempDir()

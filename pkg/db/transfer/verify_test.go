@@ -13,6 +13,7 @@ import (
 )
 
 func TestVerifyStoresReportsEqualForRoundTripStores(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const hashSlotCount uint16 = 16
 

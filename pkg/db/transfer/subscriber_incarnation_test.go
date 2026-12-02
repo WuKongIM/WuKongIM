@@ -8,6 +8,7 @@ import (
 )
 
 func TestSubscriberIncarnationOfflineTransfer(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const slots = 16
 	source, opts := seedVerifyNodeStore(t, slots, verifySeedOptions{})

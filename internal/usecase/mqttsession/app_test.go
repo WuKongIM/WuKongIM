@@ -12,7 +12,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/contracts/protocolmeta"
 	owner "github.com/WuKongIM/WuKongIM/internal/runtime/mqttsession"
 	app "github.com/WuKongIM/WuKongIM/internal/usecase/mqttsession"
-	"github.com/WuKongIM/WuKongIM/pkg/db"
+	"github.com/WuKongIM/WuKongIM/pkg/db/dbtest"
 	"github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
 	"github.com/stretchr/testify/require"
@@ -98,10 +98,8 @@ type fixture struct {
 func setup(t *testing.T) *fixture {
 	t.Helper()
 	f := &fixture{now: time.Now()}
-	store, e := db.OpenNodeStore(db.DefaultNodeStoreOptions(t.TempDir()))
-	require.NoError(t, e)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	f.store = &sessionStore{db: store.Meta()}
+	f.store = &sessionStore{db: dbtest.OpenMetaDB(t)}
+	var e error
 	f.owners, e = owner.NewOwners(owner.OwnerOptions{NodeID: 1, BootID: "boot", Capacity: 64, MaxOperations: 8, PendingTimeout: time.Minute, MaxLease: time.Minute, CloseRetry: time.Second, Now: func() time.Time { return f.now }})
 	require.NoError(t, e)
 	f.opts = app.Options{Store: f.store, Owners: f.owners, Isolation: f.owners, Tokens: tokenVerifier(func(context.Context, string, protocolmeta.DeviceFlag, string) (protocolmeta.DeviceLevel, error) {

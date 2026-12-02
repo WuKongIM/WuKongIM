@@ -13,6 +13,7 @@ import (
 )
 
 func TestExportBundleRoundTripsCurrentStores(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const hashSlotCount uint16 = 16
 	userSlot := testHashSlot("u1", hashSlotCount)

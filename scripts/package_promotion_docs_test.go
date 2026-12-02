@@ -116,6 +116,7 @@ func TestSlotProxyPromotedRPCRegistrationIsDocumented(t *testing.T) {
 }
 
 func TestGoImportsUsePromotedPackagePaths(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	forbiddenPrefixes := []string{
 		"github.com/WuKongIM/WuKongIM/pkg/channelv2",

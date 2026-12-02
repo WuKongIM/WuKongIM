@@ -49,7 +49,7 @@ func opaqueConversationFixture(t *testing.T) (string, []string, []string) {
 			key := make([]byte, len(prefix)+2)
 			copy(key, prefix)
 			binary.BigEndian.PutUint16(key[len(prefix):], column)
-			require.NoError(t, db.Set(key, value, pebble.Sync))
+			require.NoError(t, db.Set(key, value, pebble.NoSync))
 		}
 		for ci, channel := range channels {
 			channelHash := counterHash(channel + "-1")
@@ -91,7 +91,7 @@ func opaqueConversationFixture(t *testing.T) (string, []string, []string) {
 				binary.BigEndian.PutUint64(index[14:], channelHash)
 				value := make([]byte, 8)
 				binary.BigEndian.PutUint64(value, id)
-				require.NoError(t, db.Set(index, value, pebble.Sync))
+				require.NoError(t, db.Set(index, value, pebble.NoSync))
 			}
 		}
 		require.NoError(t, db.Close())

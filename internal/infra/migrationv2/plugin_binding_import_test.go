@@ -73,7 +73,7 @@ func addSyntheticPluginBindings(t *testing.T, dir string, bindings []migration.S
 			require.NoError(t, b.Set(key, value, nil))
 		}
 	}
-	require.NoError(t, b.Commit(pebble.Sync))
+	require.NoError(t, b.Commit(pebble.NoSync))
 	require.NoError(t, b.Close())
 	require.NoError(t, db.Close())
 }

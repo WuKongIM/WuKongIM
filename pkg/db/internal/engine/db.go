@@ -47,11 +47,19 @@ type Options struct {
 	// DiskSlowThreshold reports disk operations slower than this duration into
 	// DiskSlow metrics. Zero keeps Pebble's built-in 5s health-check threshold.
 	DiskSlowThreshold time.Duration
+	// DisableSync disables durable filesystem syncs. Intended strictly for unit
+	// tests; never enable in production or durability integration tests.
+	DisableSync bool
+	// MemFS backs this engine with an isolated in-memory filesystem. Intended
+	// strictly for unit tests.
+	MemFS *MemFS
 }
 
 // DB wraps a Pebble database without exposing Pebble types to domain packages.
 type DB struct {
 	pdb *pebble.DB
+	// disableSync skips synchronous WAL fsyncs and coordinator timers in unit tests.
+	disableSync bool
 	// sealMu serializes sequence-certified writes only when recovery sealing is enabled.
 	sealMu sync.Mutex
 	seal   *recoverySeal
@@ -68,6 +76,15 @@ func Open(path string, opts Options) (*DB, error) {
 	if path == "" {
 		return nil, dberrors.ErrInvalidArgument
 	}
+	if testFastStorage.Load() && opts.MemFS == nil && opts.DiskSlowThreshold == 0 {
+		opts.DisableSync = true
+		if opts.CacheSize <= 0 || opts.CacheSize > testFastCacheSize {
+			opts.CacheSize = testFastCacheSize
+		}
+		if opts.MemTableSize <= 0 || opts.MemTableSize > testFastMemTableSize {
+			opts.MemTableSize = testFastMemTableSize
+		}
+	}
 	stalls := newStallRecorder(time.Now)
 	disk := newDiskSlowRecorder()
 	popts, err := pebbleOptions(opts, stalls)
@@ -76,7 +93,13 @@ func Open(path string, opts Options) (*DB, error) {
 	}
 	popts.EventListener.DiskSlow = disk.observe
 	var diskHealth io.Closer
-	if opts.DiskSlowThreshold > 0 {
+	disableSync := opts.DisableSync || opts.MemFS != nil
+	switch {
+	case opts.MemFS != nil:
+		popts.FS = opts.MemFS.fs
+	case opts.DisableSync:
+		popts.FS = noSyncFS{FS: vfs.Default}
+	case opts.DiskSlowThreshold > 0:
 		// Setting FS bypasses Pebble's default 5s wrapper, so this FS is the only health checker.
 		popts.FS, diskHealth = vfs.WithDiskHealthChecks(vfs.Default, opts.DiskSlowThreshold, nil, disk.observe)
 	}
@@ -87,7 +110,12 @@ func Open(path string, opts Options) (*DB, error) {
 		}
 		return nil, err
 	}
-	return &DB{pdb: pdb, stalls: stalls, disk: disk, diskHealth: diskHealth}, nil
+	return &DB{pdb: pdb, disableSync: disableSync, stalls: stalls, disk: disk, diskHealth: diskHealth}, nil
+}
+
+// TestNoSync reports whether this engine instance skips durable filesystem syncs.
+func (e *DB) TestNoSync() bool {
+	return e != nil && e.disableSync
 }
 
 // Close closes the underlying engine.
