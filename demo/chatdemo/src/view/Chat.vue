@@ -11,13 +11,24 @@ import { ConnectStatus, ConnectStatusListener } from 'wukongimjssdk';
 import { SendackPacket, Setting } from 'wukongimjssdk';
 import { MessageListener, MessageStatusListener } from 'wukongimjssdk';
 import Conversation from '../components/Conversation/index.vue'
+import ThreadPanel from '../components/ThreadPanel.vue'
 import { CustomMessage } from '../customessage';
 import MessageUI from '../messages/Message.vue';
 import { demoLogoURL } from '../services/assets';
 import { avatarURLForUID } from '../services/avatar';
 import { enableMessageEditing } from '../services/datasource';
 import { MessageEditor, canEditMessage, sameMessage } from '../services/messageEditor';
-import type { MessageUpdateListener } from 'wukongimjssdk';
+import {
+    ChannelTypeThread,
+    applyRealtimeThreadMessage,
+    applyThreadReplyEdit,
+    canStartThread,
+    mergeServerSummaries,
+    parseThreadChannelID,
+    threadSummaryDigest,
+    type ThreadSummary,
+} from '../services/thread';
+import type { MessageUpdateListener, WKEvent, WKEventListener } from 'wukongimjssdk';
 
 const router = useRouter();
 const home = demoHomeURL(import.meta.env.DEV)
@@ -52,8 +63,9 @@ const closeOverlays = (event: KeyboardEvent) => {
         }
     }
     if (event.key !== 'Escape') return
-    if (showSettingPanel.value && !openingChannel.value) { showSettingPanel.value = false; toolsButtonRef.value?.focus() }
-    if (showTools.value) { showTools.value = false; toolsButtonRef.value?.focus() }
+    if (showSettingPanel.value && !openingChannel.value) { showSettingPanel.value = false; toolsButtonRef.value?.focus(); return }
+    if (showTools.value) { showTools.value = false; toolsButtonRef.value?.focus(); return }
+    if (activeThreadRootID.value) closeThread()
 }
 const closeToolsOutside = (event: PointerEvent) => {
     if (!toolsRef.value?.contains(event.target as Node)) showTools.value = false
@@ -67,6 +79,10 @@ const syncError = ref('')
 let disableEditing: (() => void) | undefined
 let viewGeneration = 0
 let disposed = false
+const threadSummaries = shallowRef<Record<string, ThreadSummary>>({})
+const activeThreadRootID = ref('')
+const activeThreadRootFallback = shallowRef<Message | undefined>(undefined)
+const threadPanelRef = ref<InstanceType<typeof ThreadPanel> | null>(null)
 const editError = computed(() => {
     if (editor.outcomeUnknown) return t('editOutcomeUnknown')
     if (editor.needsReload) return t('editReloadFailed')
@@ -80,6 +96,9 @@ const leaveEdit = () => {
     if (!editor.leave(() => window.confirm(t('discardEdit')))) return false
     text.value = editor.sendingDraft
     return true
+}
+const leaveAllEdits = () => {
+    return leaveEdit() && (!threadPanelRef.value || threadPanelRef.value.leaveEdit())
 }
 const beginEdit = (message: Message) => {
     if (!canEditMessage(message, uid || '') || !leaveEdit()) return
@@ -102,7 +121,9 @@ const saveEdit = async () => {
     if (saved) text.value = editor.sendingDraft
 }
 const beforeUnload = (event: BeforeUnloadEvent) => {
-    if (editor.target && (editor.dirty || editor.saving || editor.outcomeUnknown)) {
+    const parentDirty = editor.target && (editor.dirty || editor.saving || editor.outcomeUnknown)
+    const threadDirty = threadPanelRef.value?.hasUnsavedEdit()
+    if (parentDirty || threadDirty) {
         event.preventDefault(); event.returnValue = ''
     }
 }
@@ -121,6 +142,39 @@ const pulldownFinished = ref(false) // 下拉完成
 const msgInputPlaceholder = t('messagePlaceholder')
 
 const messages = shallowRef<Message[]>(new Array<Message>())
+
+const activeThreadRoot = computed(() => {
+    if (!activeThreadRootID.value) return undefined
+    return messages.value.find(message => message.messageID === activeThreadRootID.value) || activeThreadRootFallback.value
+})
+const formatReplyCount = (count: number) => count === 1 ? t('threadSingleReply') : t('threadReplyCount', { count })
+const loadThreadSummaries = async (rootIDs: string[], generation = viewGeneration) => {
+    const channel = toRaw(to.value)
+    if (!channel.channelID || channel.channelType === ChannelTypeThread || !rootIDs.length) return
+    try {
+        const summaries = await APIClient.shared.fetchThreadSummaries(channel, rootIDs, true)
+        if (disposed || generation !== viewGeneration || !to.value.isEqual(channel)) return
+        threadSummaries.value = mergeServerSummaries(threadSummaries.value, rootIDs, summaries)
+    } catch {
+        // Keep parent chat timeline interactive even if summary hydration transiently fails.
+    }
+}
+const openThread = (message: Message) => {
+    if (!canStartThread(message, to.value)) return
+    if (activeThreadRootID.value && activeThreadRootID.value !== message.messageID && threadPanelRef.value && !threadPanelRef.value.leaveEdit()) {
+        return
+    }
+    activeThreadRootID.value = message.messageID
+    activeThreadRootFallback.value = toRaw(message)
+}
+const closeThread = () => {
+    if (threadPanelRef.value && !threadPanelRef.value.leaveEdit()) return
+    activeThreadRootID.value = ''
+    activeThreadRootFallback.value = undefined
+}
+const onThreadReplyAcked = (reply: Message) => {
+    threadSummaries.value = applyRealtimeThreadMessage(threadSummaries.value, toRaw(to.value), reply)
+}
 
 const session = loadSession(window.sessionStorage)
 const uid = session?.uid
@@ -147,11 +201,24 @@ title.value = t('notConnected', { uid: uid || '' })
 let connectStatusListener!: ConnectStatusListener
 let messageListener!: MessageListener
 let messageStatusListener!: MessageStatusListener
+let eventListener!: WKEventListener
 const messageUpdateListener: MessageUpdateListener = updates => {
     const current = updates.filter(message => to.value.isEqual(message.channel))
-    if (!current.length) return
-    const replacements = new Map(current.map(message => [message.messageID, message]))
-    messages.value = messages.value.map(message => replacements.get(message.messageID) || message)
+    if (current.length) {
+        const replacements = new Map(current.map(message => [message.messageID, message]))
+        messages.value = messages.value.map(message => replacements.get(message.messageID) || message)
+        const updatedActiveRoot = activeThreadRootID.value ? replacements.get(activeThreadRootID.value) : undefined
+        if (updatedActiveRoot) activeThreadRootFallback.value = updatedActiveRoot
+    }
+    const threadUpdates = updates.filter(message => message.channel.channelType === ChannelTypeThread)
+    if (threadUpdates.length) {
+        threadPanelRef.value?.applyMessageUpdates(threadUpdates)
+        let nextSummaries = threadSummaries.value
+        for (const reply of threadUpdates) {
+            nextSummaries = applyThreadReplyEdit(nextSummaries, toRaw(to.value), reply)
+        }
+        threadSummaries.value = nextSummaries
+    }
 }
 
 onMounted(() => {
@@ -214,6 +281,12 @@ const connectIM = (addr: string) => {
             } else {
                 title.value = t('connected', { uid: uid || '' })
             }
+            if (to.value.channelID && messages.value.length) {
+                void loadThreadSummaries(messages.value.map(m => m.messageID))
+            }
+            if (activeThreadRootID.value) {
+                void threadPanelRef.value?.refreshReplies()
+            }
 
         } else if (status === ConnectStatus.ConnectFail && reasonCode === 2) {
             authenticationRejected = true
@@ -227,6 +300,11 @@ const connectIM = (addr: string) => {
 
     // 监听消息
     messageListener = (msg) => {
+        if (msg.channel.channelType === ChannelTypeThread) {
+            threadPanelRef.value?.onIncomingMessage(msg)
+            threadSummaries.value = applyRealtimeThreadMessage(threadSummaries.value, toRaw(to.value), msg)
+            return
+        }
         if (!to.value.isEqual(msg.channel)) {
             return
         }
@@ -248,6 +326,7 @@ const connectIM = (addr: string) => {
 
 
     messageStatusListener = (ack: SendackPacket) => {
+        threadPanelRef.value?.onSendAck(ack)
         if (ack.reasonCode === 1) retryPackets.delete(ack.clientSeq)
         messages.value = messages.value.map(message => {
             if (message.clientSeq !== ack.clientSeq) return message
@@ -261,6 +340,21 @@ const connectIM = (addr: string) => {
         })
     }
     WKSDK.shared().chatManager.addMessageStatusListener(messageStatusListener)
+
+    eventListener = (event: WKEvent) => {
+        if (event.type !== 'message_updated') return
+        const data = event.dataJson
+        if (!data || data.channel_type !== ChannelTypeThread || typeof data.channel_id !== 'string') return
+        const parsed = parseThreadChannelID(data.channel_id)
+        if (!parsed || parsed.parentChannelType !== to.value.channelType || parsed.parentChannelID !== to.value.channelID) {
+            return
+        }
+        void loadThreadSummaries([parsed.rootMessageID])
+        if (activeThreadRootID.value === parsed.rootMessageID) {
+            void threadPanelRef.value?.refreshReplies()
+        }
+    }
+    WKSDK.shared().eventManager.addEventListener(eventListener)
 
     WKSDK.shared().connect()
 }
@@ -278,6 +372,7 @@ onUnmounted(() => {
     WKSDK.shared().connectManager.removeConnectStatusListener(connectStatusListener)
     WKSDK.shared().chatManager.removeMessageListener(messageListener)
     WKSDK.shared().chatManager.removeMessageStatusListener(messageStatusListener)
+    if (eventListener) WKSDK.shared().eventManager.removeEventListener(eventListener)
     WKSDK.shared().disconnect()
 })
 
@@ -302,7 +397,9 @@ const retryMessage = (message: Message) => {
     manager.sendSendPacket(packet)
 }
 const backToChats = () => {
-    if (!leaveEdit()) return
+    if (!leaveAllEdits()) return
+    activeThreadRootID.value = ''
+    activeThreadRootFallback.value = undefined
     showChat.value = false
     WKSDK.shared().conversationManager.openConversation = undefined
 }
@@ -323,6 +420,7 @@ const pullLast = async () => {
     if (msgs && msgs.length > 0) {
         const known = new Set(messages.value.map(m => m.messageID))
         messages.value = [...msgs.filter(m => !known.has(m.messageID)), ...messages.value]
+        void loadThreadSummaries(msgs.filter(m => canStartThread(m, channel)).map(m => m.messageID), generation)
     }
     scrollBottom()
 
@@ -353,6 +451,7 @@ const pullDown = async () => {
     if (msgs && msgs.length > 0) {
         const known = new Set(messages.value.map(m => m.messageID))
         messages.value = [...msgs.filter(m => !known.has(m.messageID)), ...messages.value]
+        void loadThreadSummaries(msgs.filter(m => canStartThread(m, channel)).map(m => m.messageID), generation)
     }
     await nextTick()
     if (generation === viewGeneration && chatRef.value) {
@@ -384,6 +483,9 @@ const activateChannel = (channel: Channel) => {
     p2p.value = channel.channelType === ChannelTypePerson
     showSettingPanel.value = false
     messages.value = []
+    threadSummaries.value = {}
+    activeThreadRootID.value = ''
+    activeThreadRootFallback.value = undefined
     syncError.value = ''
     const generation = viewGeneration
     pullLast().catch(error => {
@@ -394,7 +496,7 @@ const activateChannel = (channel: Channel) => {
     })
 }
 const settingOKClick = async () => {
-    if (openingChannel.value || !channelID.value.trim() || !leaveEdit()) return
+    if (openingChannel.value || !channelID.value.trim() || !leaveAllEdits()) return
     openingChannel.value = true
     settingError.value = ''
     const channel = new Channel(channelID.value.trim(), p2p.value ? ChannelTypePerson : ChannelTypeGroup)
@@ -406,7 +508,7 @@ const settingOKClick = async () => {
 }
 
 const onSelectChannel = (channel: Channel): boolean => {
-    if (!leaveEdit()) return false
+    if (!leaveAllEdits()) return false
     activateChannel(channel)
     return true
 }
@@ -443,14 +545,14 @@ const onCustomMessageSend = async () => {
 
 // A full page transition drops account-specific SDK state as well as Vue state.
 const logout = () => {
-    if (!leaveEdit()) return
+    if (!leaveAllEdits()) return
     clearSession(window.sessionStorage)
     WKSDK.shared().disconnect()
     window.location.replace(window.location.pathname + window.location.search + '#/')
 }
 
 const resync = () => {
-    if (!leaveEdit()) return
+    if (!leaveAllEdits()) return
     if (text.value.trim()) {
         return
     }
@@ -549,10 +651,23 @@ const onKeydown = (e: any) => {
                                 <div class="message-body">
                                     <span v-if="!m.send && to.channelType === ChannelTypeGroup" class="sender-name">{{ m.fromUID }}</span>
                                     <div class="bubble" :class="{ right: m.send }"><MessageUI :message="m" /></div>
-                                    <div v-if="m.send" class="message-meta">
-                                        <span v-if="m.status === MessageStatus.Wait" class="status">{{ t('sending') }}…</span>
-                                        <span v-if="m.status === MessageStatus.Fail" class="status failed" role="status">{{ t('sendFailed') }}</span>
-                                        <button v-if="m.status === MessageStatus.Fail && retryPackets.has(m.clientSeq)" :disabled="!connected" @click="retryMessage(m)">{{ t('retryEdit') }}</button>
+                                    <button
+                                        v-if="threadSummaries[m.messageID]?.replyCount"
+                                        type="button"
+                                        class="thread-summary-bar"
+                                        :class="{ active: activeThreadRootID === m.messageID, right: m.send }"
+                                        @click="openThread(m)"
+                                    >
+                                        <span class="thread-summary-count">{{ formatReplyCount(threadSummaries[m.messageID].replyCount) }}</span>
+                                        <span v-if="threadSummaries[m.messageID].lastReply" class="thread-summary-preview">
+                                            {{ threadSummaries[m.messageID].lastReply!.fromUID || (threadSummaries[m.messageID].lastReply!.send ? uid : '') }}: {{ threadSummaryDigest(threadSummaries[m.messageID].lastReply, t('messageDigest')) }}
+                                        </span>
+                                    </button>
+                                    <div v-if="m.send || canStartThread(m, to)" class="message-meta" :class="{ left: !m.send }">
+                                        <span v-if="m.send && m.status === MessageStatus.Wait" class="status">{{ t('sending') }}…</span>
+                                        <span v-if="m.send && m.status === MessageStatus.Fail" class="status failed" role="status">{{ t('sendFailed') }}</span>
+                                        <button v-if="m.send && m.status === MessageStatus.Fail && retryPackets.has(m.clientSeq)" :disabled="!connected" @click="retryMessage(m)">{{ t('retryEdit') }}</button>
+                                        <button v-if="canStartThread(m, to)" type="button" class="thread-reply-button" :disabled="editor.saving || editor.outcomeUnknown" @click="openThread(m)">{{ t('replyInThread') }}</button>
                                         <button v-if="canEditMessage(m, uid || '')" class="edit-button" :disabled="editor.saving || editor.outcomeUnknown" @click="beginEdit(m)">{{ t('edit') }}</button>
                                     </div>
                                 </div>
@@ -572,6 +687,17 @@ const onKeydown = (e: any) => {
                     </div>
                 </template>
             </section>
+            <ThreadPanel
+                v-if="activeThreadRoot && to.channelID"
+                ref="threadPanelRef"
+                :parentChannel="to"
+                :rootMessage="activeThreadRoot"
+                :summary="threadSummaries[activeThreadRoot.messageID]"
+                :uid="uid || ''"
+                :connected="connected"
+                @close="closeThread"
+                @reply-acked="onThreadReplyAcked"
+            />
         </main>
         <div v-if="showSettingPanel" class="setting" @click.self="!openingChannel && (showSettingPanel = false)">
             <form class="setting-content" role="dialog" aria-modal="true" :aria-label="t('chooseChat')" @submit.prevent="settingOKClick">
@@ -610,7 +736,7 @@ const onKeydown = (e: any) => {
 .tools-menu button, .tools-menu a { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 11px 12px; border: 0; border-radius: 8px; font-size: 14px; color: var(--text); background: transparent; }
 .tools-menu span { width: 18px; color: var(--muted); text-align: center; font-size: 18px; }
 .tools-menu .logout-button { border-top: 1px solid var(--line); margin-top: 4px; border-radius: 0 0 8px 8px; }
-.content { display: flex; flex: 1; min-height: 0; }
+.content { position: relative; display: flex; flex: 1; min-height: 0; }
 .conversation-box { width: 304px; flex-shrink: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--sidebar); }
 .sidebar-heading { display: flex; justify-content: space-between; align-items: center; padding: 20px 20px 14px; }
 h1 { font-size: 18px; margin: 0; }
@@ -633,11 +759,17 @@ h1 { font-size: 18px; margin: 0; }
 .message { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 22px; }
 .message.right { flex-direction: row-reverse; }
 .avatar { width: 32px; height: 32px; border-radius: 10px; flex-shrink: 0; margin-top: 2px; }
-.message-body { min-width: 0; max-width: min(75%, 640px); }
-.bubble { padding: 12px 16px; border-radius: 4px 16px 16px; background: var(--surface); border: 1px solid var(--line); box-shadow: 0 2px 3px #00000003; }
+.message-body { min-width: 0; max-width: min(75%, 640px); display: flex; flex-direction: column; align-items: flex-start; }
+.message.right .message-body { align-items: flex-end; }
+.bubble { max-width: 100%; padding: 12px 16px; border-radius: 4px 16px 16px; background: var(--surface); border: 1px solid var(--line); box-shadow: 0 2px 3px #00000003; }
 .bubble.right { background: var(--sent); border-color: transparent; border-radius: 16px 4px 16px 16px; }
+.thread-summary-bar { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; margin-top: 6px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text); font-size: 12px; text-align: left; }
+.thread-summary-bar:hover, .thread-summary-bar.active { background: var(--accent-soft); border-color: var(--accent); }
+.thread-summary-count { color: var(--accent); font-weight: 600; flex-shrink: 0; }
+.thread-summary-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .sender-name { display: block; margin: 0 0 5px 2px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .message-meta { display: flex; justify-content: flex-end; align-items: center; gap: 8px; font-size: 11px; min-height: 24px; color: var(--muted); }
+.message-meta.left { justify-content: flex-start; }
 .message-meta button { background: transparent; border: 0; padding: 3px 2px; color: var(--muted); font-size: 11px; }
 .message-meta button:hover { color: var(--accent); }
 .failed { color: var(--danger); }

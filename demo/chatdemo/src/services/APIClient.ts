@@ -3,6 +3,7 @@ import axios, { AxiosResponse } from "axios";
 import { Channel, ChannelTypePerson, Message, SyncOptions, WKSDK, MessageUpdateError } from "wukongimjssdk";
 import { Convert } from "./convert";
 import { contentResponse, collectConversations, createEditingTransport } from "./messageEditingHTTP";
+import { ChannelTypeThread, collectThreadSummaries, type ThreadSummary } from "./thread";
 import { Buffer } from "buffer";
 
 
@@ -173,6 +174,37 @@ export default class APIClient {
         return collectConversations(async cursor => contentResponse(await this.editingTransport('/conversation/list', {
             cursor, limit: 200,
         })), row => Convert.toConversation(row))
+    }
+
+    /** Fetch batch thread reply counts and latest-reply previews for visible parent messages. */
+    fetchThreadSummaries = async (
+        parentChannel: Channel,
+        rootMessageIDs: string[],
+        includeLastReply = true,
+        signal?: AbortSignal,
+    ): Promise<ThreadSummary[]> => {
+        return collectThreadSummaries(rootMessageIDs, async batch => {
+            const response = contentResponse(await this.editingTransport('/channel/thread/summaries', {
+                channel_id: parentChannel.channelID,
+                channel_type: parentChannel.channelType,
+                root_message_ids: batch,
+                include_last_reply: includeLastReply ? 1 : 0,
+            }, signal))
+            const rows = response.data?.summaries
+            if (!Array.isArray(rows)) throw new MessageUpdateError("invalid_response")
+            return rows.map((row: any): ThreadSummary => {
+                const lastReply = row.last_reply ? Convert.toMessage(row.last_reply) : undefined
+                if (lastReply) lastReply.contentEpoch = response.contentEpoch
+                return {
+                    rootMessageID: String(row.root_message_id || ''),
+                    threadChannelID: String(row.thread_channel_id || ''),
+                    threadChannelType: Number(row.thread_channel_type ?? ChannelTypeThread),
+                    replyCount: Number(row.reply_count || 0),
+                    lastReplySeq: Number(row.last_reply_seq || 0),
+                    lastReply,
+                }
+            })
+        })
     }
     clearUnread = async (channel:Channel) => {
        return APIClient.shared.post('/conversations/setUnread', {

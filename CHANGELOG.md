@@ -8,6 +8,8 @@ move those entries into a version section named for that exact tag.
 
 ### 🚀 New Features / 新功能
 
+- Add Message Thread (`channel_type = 13`) support to the embedded Chat Demo (`demo/chatdemo`), including per-message thread panels for Direct and Group chats, batch viewport summary hydration (`POST /channel/thread/summaries`), live thread reply/edit updates (`message_updated`), desktop/mobile responsive layouts, and strict zero recent-conversation filtering. / 在内嵌聊天演示（`demo/chatdemo`）中新增消息讨论串（`channel_type = 13`）功能，支持单聊与群聊独立讨论串面板、按消息批量获取摘要（`POST /channel/thread/summaries`）、实时回复与编辑同步（`message_updated`）、桌面与移动端自适应布局，以及零最近会话过滤保护。
+
 - Add native Message Threads (`channel_type = 13`, derived `t1/...` Channel IDs) for Person and Group chats with parent-delegated permission/visibility enforcement, `thread_root_message_id` syntax sugar on `POST /message/send`, on-demand `POST /channel/thread/summaries` persisted summary reads (`X-WK-Content-Epoch`), DM peer-view projection, edit/hint support, and zero recent-conversation rows (`/conversation/list` and `/conversation/sync`). / 新增原生消息子线程（`channel_type = 13`，派生 `t1/...` 频道 ID）支持单聊与群聊：动态继承父频道权限与可见性边界，`POST /message/send` 支持 `thread_root_message_id` 语法糖，`POST /channel/thread/summaries` 提供非激活持久化批量摘要查询与 `X-WK-Content-Epoch`，支持单聊视角映射、编辑增量推送，且保证不产生任何最近会话数据。
 
 ### ⬆️ Upgrade Notes / 升级说明

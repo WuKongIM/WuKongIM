@@ -62,8 +62,9 @@ dir = "${evidence}/logs"
     async function login(page, lang = 'en') {
         page.setDefaultTimeout(30000); page.on('pageerror', error => errors.push(error.message));
         await page.goto(base + `/demo/?lang=${lang}`);
-        await page.getByPlaceholder(lang === 'en' ? 'Enter an existing user UID' : '请输入已有用户 UID').fill('alice');
-        const token = page.getByPlaceholder(lang === 'en' ? 'Enter the existing Web token' : '请输入原有 Web Token');
+        await page.getByPlaceholder(lang === 'en' ? 'Enter a test account UID' : '请输入测试账号 UID').fill('alice');
+        const token = page.getByPlaceholder(lang === 'en' ? 'Enter a test account Web token' : '请输入测试账号 Web Token');
+        await page.locator('.demo-credentials input[type="checkbox"]').uncheck();
         await page.screenshot({ path: path.join(evidence, `login-${lang}.png`) });
         await token.fill('alice-ui-test'); await token.press('Enter'); await connected(page);
     }
@@ -154,8 +155,9 @@ dir = "${evidence}/logs"
         const rejected = await browser.newPage({ viewport: { width: 390, height: 844 } });
         rejected.on('pageerror', error => errors.push(error.message));
         await rejected.goto(base + '/demo/?lang=en');
-        await rejected.getByPlaceholder('Enter an existing user UID').fill('alice');
-        await rejected.getByPlaceholder('Enter the existing Web token').fill('wrong-token');
+        await rejected.getByPlaceholder('Enter a test account UID').fill('alice');
+        await rejected.getByPlaceholder('Enter a test account Web token').fill('wrong-token');
+        await rejected.locator('.demo-credentials input[type="checkbox"]').uncheck();
         await rejected.getByRole('button', { name: 'Log in', exact: true }).click();
         await rejected.locator('[data-testid="connection-status"][data-state="rejected"]').waitFor();
         await rejected.getByRole('alert').getByText('Authentication failed: check the existing Web token', { exact: true }).waitFor();

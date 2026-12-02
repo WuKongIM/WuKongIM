@@ -5,6 +5,7 @@ import { ConversationWrap } from './ConversationWrap'
 import APIClient, { CMDType } from '../../services/APIClient'
 import { t } from '../../i18n'
 import { avatarURLForUID } from '../../services/avatar'
+import { ChannelTypeThread } from '../../services/thread'
 
 const props = defineProps<{ onSelectChannel: (channel: Channel) => boolean, selectedChannel: Channel }>()
 const conversationWraps = shallowRef<ConversationWrap[]>([])
@@ -27,7 +28,8 @@ const syncChats = async () => {
     try {
         const remote = await WKSDK.shared().conversationManager.sync()
         if (disposed || generation !== syncGeneration) return
-        conversationWraps.value = sortConversations(remote.map(wrapConversation))
+        const filtered = remote.filter(conversation => conversation.channel.channelType !== ChannelTypeThread)
+        conversationWraps.value = sortConversations(filtered.map(wrapConversation))
     } catch {
         if (!disposed && generation === syncGeneration) syncFailed.value = true
     } finally {
@@ -49,6 +51,13 @@ const cmdListener = (message: Message) => {
     if (content.cmd === CMDType.CMDTypeClearUnread) clearConversationUnread(new Channel(content.param.channelID, content.param.channelType))
 }
 const conversationListener = (conversation: Conversation, action: ConversationAction) => {
+    // Derived thread channels must never populate recent conversations.
+    if (conversation.channel.channelType === ChannelTypeThread) {
+        if (action !== ConversationAction.remove) {
+            WKSDK.shared().conversationManager.removeConversation(conversation.channel)
+        }
+        return
+    }
     const items = conversationWraps.value.filter(item => !item.channel.isEqual(conversation.channel))
     if (action !== ConversationAction.remove) items.push(wrapConversation(conversation))
     conversationWraps.value = sortConversations(items)

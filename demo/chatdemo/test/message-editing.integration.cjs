@@ -77,8 +77,9 @@ dir = "${evidence}/logs"
         for (const [page, uid] of [[alice, 'alice'], [bob, 'bob']]) {
             page.setDefaultTimeout(30000); page.on('pageerror', error => errors.push(error.message));
             await page.goto(base + '/demo/?lang=en');
-            await page.getByPlaceholder('Enter an existing user UID').fill(uid);
-            await page.getByPlaceholder('Enter the existing Web token').fill(`${uid}-demo-test`);
+            await page.getByPlaceholder('Enter a test account UID').fill(uid);
+            await page.getByPlaceholder('Enter a test account Web token').fill(`${uid}-demo-test`);
+            await page.locator('.demo-credentials input[type="checkbox"]').uncheck();
             await page.getByRole('button', { name: 'Log in', exact: true }).click();
             await page.locator('[data-testid="connection-status"][data-state="connected"]').waitFor();
         }
