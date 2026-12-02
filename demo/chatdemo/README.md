@@ -49,7 +49,7 @@ corepack yarn build
 
 ## 消息编辑
 
-Demo 固定使用 npm `wukongimjssdk@1.4.0-beta.1`，服务端需支持消息编辑接口
+Demo 固定使用 npm `wukongimjssdk@1.4.0-beta.2`，服务端需支持消息编辑接口
 与 `X-WK-Content-Epoch`（配套服务端 `v3.0.0-beta.18` 或更新版本）。
 单聊与群聊中，本人发送成功的普通文本旁显示“编辑”；CMD、SyncOnce、
 非持久化、流消息、已撤回消息及其他内容类型不显示编辑入口。
