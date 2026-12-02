@@ -373,3 +373,34 @@ func TestUserChannelMembershipShardStoreReturnsNotFound(t *testing.T) {
 		t.Fatalf("GetUserChannelMembership() err = %v, want ErrNotFound", err)
 	}
 }
+
+func TestUserChannelMembershipRejectsThreadChannelType(t *testing.T) {
+	store := openTestMetaStore(t)
+	defer store.close(t)
+	ctx := context.Background()
+	shard := store.db.HashSlot(7)
+	threadKey := ChannelKey{ChannelID: "t1/2/100/ZzE", ChannelType: 13}
+
+	if err := shard.UpsertUserChannelMembership(ctx, UserChannelMembership{
+		UID: "u1", ChannelID: threadKey.ChannelID, ChannelType: threadKey.ChannelType, JoinSeq: 1, UpdatedAt: 100,
+	}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("UpsertUserChannelMembership(thread) err = %v, want ErrInvalidArgument", err)
+	}
+
+	batch := store.db.NewBatch()
+	defer batch.Close()
+	if err := batch.UpsertUserChannelMembership(7, UserChannelMembership{
+		UID: "u1", ChannelID: threadKey.ChannelID, ChannelType: threadKey.ChannelType, JoinSeq: 1, UpdatedAt: 100,
+	}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("Batch.UpsertUserChannelMembership(thread) err = %v, want ErrInvalidArgument", err)
+	}
+	if err := batch.AdvanceUserChannelMembershipReadSeq(7, "u1", threadKey, 1, 100); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("Batch.AdvanceUserChannelMembershipReadSeq(thread) err = %v, want ErrInvalidArgument", err)
+	}
+	if err := batch.HideUserChannelMembership(7, "u1", threadKey, 1, 100); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("Batch.HideUserChannelMembership(thread) err = %v, want ErrInvalidArgument", err)
+	}
+	if err := batch.ActivateUserChannelMembership(7, "u1", threadKey, 100, 100); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("Batch.ActivateUserChannelMembership(thread) err = %v, want ErrInvalidArgument", err)
+	}
+}

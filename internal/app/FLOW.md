@@ -99,15 +99,9 @@ Stop or startup rollback
 - The normalized message system UID is injected consistently into user
   privilege checks, Product HTTP compatibility, legacy conversation projection,
   and plugin-origin default sends.
-- Personal whitelist addition and ordinary SEND share the same bounded
-  person-directory admission store, joined by existing Stop/startup rollback.
-  Channel management receives that directory port and the UID membership
-  activation adapter; business sequencing remains in the channel usecase.
-- The legacy conversation-sync adapter only translates sibling DTOs; directory
-  scanning, filtering, whole-request failure, and message ordering stay in the
-  conversation use case. It transfers the message usecase's already-detached
-  base/stream bytes without another copy; the conversation port retains its
-  defensive response ownership boundary.
+- Personal whitelist addition and ordinary SEND share bounded person-directory admission joined by Stop/startup rollback; channel management receives directory/activation ports while business sequencing stays in the channel usecase.
+- The legacy conversation-sync adapter only translates sibling DTOs; scanning, filtering, failure policy and ordering stay in the conversation usecase, transferring detached base/stream bytes without extra copies.
+- Message threads wire `ThreadSummaryReader` into message usecases and API handlers without altering conversation storage or cluster membership.
 - The benchmark terminal controller is advertised only with a non-empty token,
   the real Gateway SEND drainer, Channel append group, and Online Delivery
   runtime. Partial compositions cannot mint a terminal capability.

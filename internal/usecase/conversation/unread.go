@@ -142,5 +142,8 @@ func validateUnreadTarget(uid, channelID string, channelType uint8) error {
 	if channelID == "" || channelType == 0 {
 		return errors.New("channel_id or channel_type cannot be empty")
 	}
+	if channelType == channelTypeThread {
+		return errors.New("thread channels do not support conversation state")
+	}
 	return nil
 }

@@ -58,6 +58,7 @@ describe('shared protocol dictionary contracts', () => {
       { name: 'ChannelTypeVisitors', value: 10 },
       { name: 'ChannelTypeAgent', value: 11 },
       { name: 'ChannelTypeAgentGroup', value: 12 },
+      { name: 'ChannelTypeThread', value: 13 },
     ]);
 
     const goSource = await Bun.file(
@@ -133,6 +134,7 @@ describe('shared protocol dictionary contracts', () => {
     const flags = renderProtocolDictionaryMarkdown('en', 'message-flags');
 
     expect(channels).toContain('| 12 | `ChannelTypeAgentGroup` |');
+    expect(channels).toContain('| 13 | `ChannelTypeThread` |');
     expect(devices).toContain('| 99 | `SYSTEM` |');
     expect(devices).toContain('| 1 | `DeviceLevelMaster` |');
     expect(flags).toContain('| 0 | `NoPersist` |');

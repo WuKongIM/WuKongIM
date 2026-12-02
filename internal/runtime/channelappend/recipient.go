@@ -133,6 +133,22 @@ func dispatchRecipientsForTarget(ctx context.Context, mode onlinedelivery.Mode, 
 		_, dispatchErr := dispatchRecipientSetResultForMode(ctx, mode, event, []Recipient{{UID: left}, {UID: right}}, ports)
 		return recipientDispatchResult{}, dispatchErr
 	}
+	if event.ChannelType == channelTypeThread {
+		parsed, err := runtimechannelid.DecodeThreadChannel(event.ChannelID)
+		if err != nil {
+			return recipientDispatchResult{}, withPostCommitFailureDetail(err, PostCommitFailureDetail{Phase: "thread_channel_decode"})
+		}
+		if parsed.ParentChannelType == channelTypePerson {
+			left, right, decErr := runtimechannelid.DecodePersonChannel(parsed.ParentChannelID)
+			if decErr != nil {
+				return recipientDispatchResult{}, withPostCommitFailureDetail(decErr, PostCommitFailureDetail{Phase: "person_channel_decode"})
+			}
+			_, dispatchErr := dispatchRecipientSetResultForMode(ctx, mode, event, []Recipient{{UID: left}, {UID: right}}, ports)
+			return recipientDispatchResult{}, dispatchErr
+		}
+		// Derived threads have no parent-group membership version fence; always page parent subscribers.
+		return dispatchSubscriberPagesForChannel(ctx, mode, ChannelID{ID: parsed.ParentChannelID, Type: parsed.ParentChannelType}, event, ports)
+	}
 	// Command runtime metadata has no version fence for the source group's
 	// membership. Read bounded source pages on each send instead of reusing a
 	// snapshot fenced by the command Channel's unrelated mutation version.
@@ -144,10 +160,14 @@ func dispatchRecipientsForTarget(ctx context.Context, mode onlinedelivery.Mode, 
 }
 
 func dispatchSubscriberPages(ctx context.Context, mode onlinedelivery.Mode, event CommittedEnvelope, ports commitPorts) (recipientDispatchResult, error) {
+	sourceID, _ := ports.commandChannels.FromCommandChannel(event.ChannelID)
+	return dispatchSubscriberPagesForChannel(ctx, mode, ChannelID{ID: sourceID, Type: event.ChannelType}, event, ports)
+}
+
+func dispatchSubscriberPagesForChannel(ctx context.Context, mode onlinedelivery.Mode, subscriberChannel ChannelID, event CommittedEnvelope, ports commitPorts) (recipientDispatchResult, error) {
 	if ports.subscribers == nil {
 		return recipientDispatchResult{}, nil
 	}
-	sourceID, _ := ports.commandChannels.FromCommandChannel(event.ChannelID)
 	pageSize := boundedPositive(ports.subscriberPageSize, defaultSubscriberScanPageSize)
 	cursor := ""
 	var result recipientDispatchResult
@@ -158,7 +178,7 @@ func dispatchSubscriberPages(ctx context.Context, mode onlinedelivery.Mode, even
 			return result, withPostCommitFailureDetail(err, PostCommitFailureDetail{Phase: "context"})
 		}
 		page, err := ports.subscribers.NextSubscriberPage(ctx, SubscriberPageRequest{
-			ChannelID: ChannelID{ID: sourceID, Type: event.ChannelType},
+			ChannelID: subscriberChannel,
 			Cursor:    cursor,
 			Limit:     pageSize,
 		})

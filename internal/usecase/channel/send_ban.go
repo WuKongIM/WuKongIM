@@ -14,7 +14,7 @@ type sendBanStore interface {
 }
 
 func (a *App) validateSendBanKey(k ChannelKey) error {
-	if k.ChannelID == "" || strings.TrimSpace(k.ChannelID) != k.ChannelID || len(k.ChannelID) > 1024 || k.ChannelType == 0 || a.commandChannels.IsCommandChannel(k.ChannelID) {
+	if k.ChannelID == "" || strings.TrimSpace(k.ChannelID) != k.ChannelID || len(k.ChannelID) > 1024 || k.ChannelType == 0 || k.ChannelType == channelTypeThread || a.commandChannels.IsCommandChannel(k.ChannelID) {
 		return metadb.ErrInvalidArgument
 	}
 	if k.ChannelType == 1 {

@@ -91,26 +91,40 @@ func (a *App) checkSendPermissionsBatch(ctx context.Context, items []SendBatchIt
 		cmd := items[groups[index].representative].Command
 		out[i].channelID = cmd.ChannelID
 		add(PermissionRead{Kind: PermissionReadUserSendPolicy, UID: cmd.FromUID})
-		if cmd.RequestScoped || (len(cmd.MessageScopedUIDs) > 0 && cmd.ChannelID == "") {
-			continue
-		}
-		id, _ := a.commandChannels.FromCommandChannel(cmd.ChannelID)
-		if cmd.ChannelType == channelTypePerson && cmd.NormalizePersonChannel {
-			var err error
-			id, err = runtimechannelid.NormalizePersonChannel(cmd.FromUID, id)
+		var id string
+		var channelType uint8
+		if cmd.ChannelType == channelTypeThread {
+			canonicalThreadID, parentCmd, err := a.resolveThreadSendPermissionTarget(cmd)
 			if err != nil {
 				out[i].err = err
 				continue
 			}
+			out[i].channelID = canonicalThreadID
+			id = parentCmd.ChannelID
+			channelType = parentCmd.ChannelType
+		} else {
+			if cmd.RequestScoped || (len(cmd.MessageScopedUIDs) > 0 && cmd.ChannelID == "") {
+				continue
+			}
+			id, _ = a.commandChannels.FromCommandChannel(cmd.ChannelID)
+			channelType = cmd.ChannelType
+			if channelType == channelTypePerson && cmd.NormalizePersonChannel {
+				var err error
+				id, err = runtimechannelid.NormalizePersonChannel(cmd.FromUID, id)
+				if err != nil {
+					out[i].err = err
+					continue
+				}
+			}
+			sources[i] = id
 		}
-		sources[i] = id
-		channel(id, cmd.ChannelType)
+		channel(id, channelType)
 		if a.systemUIDs != nil && a.systemUIDs.IsSystemUID(cmd.FromUID) || a.systemDeviceID != "" && cmd.DeviceID == a.systemDeviceID {
 			continue
 		}
-		switch cmd.ChannelType {
+		switch channelType {
 		case channelTypeGroup:
-			common(id, cmd.ChannelType, cmd.FromUID)
+			common(id, channelType, cmd.FromUID)
 		case channelTypeVisitors:
 			if cmd.FromUID != id {
 				common(id, channelTypeCustomerService, cmd.FromUID)

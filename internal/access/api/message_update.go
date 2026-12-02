@@ -9,6 +9,7 @@ import (
 
 	messageusecase "github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 	"github.com/gin-gonic/gin"
 )
 
@@ -127,7 +128,7 @@ func writeUpdateError(c *gin.Context, err error) {
 			status = http.StatusTooManyRequests
 		}
 	}
-	if errors.Is(err, metadb.ErrInvalidArgument) {
+	if errors.Is(err, metadb.ErrInvalidArgument) || errors.Is(err, runtimechannelid.ErrInvalidThreadChannel) || errors.Is(err, runtimechannelid.ErrInvalidPersonChannel) {
 		status = http.StatusBadRequest
 		code = "invalid_request"
 	}

@@ -26,6 +26,8 @@ const channelMetaApplyLockCount = 256
 
 const coldReadActivationWorkers = 16
 
+const channelTypeThread uint8 = 13
+
 const (
 	appendStageForwardAppend       = "forward_append"
 	appendStageForwardAppendRPC    = "forward_append_rpc"
@@ -1435,14 +1437,18 @@ func (s *Service) readStoredConversationHead(ctx context.Context, id ch.ChannelI
 	if committed == 0 {
 		return head, false, nil
 	}
-	lookup, ok := store.(channelstore.SenderSequenceLookup)
-	if !ok {
-		return ConversationHead{}, false, ch.ErrInvalidConfig
-	}
-	if seq, found, lookupErr := lookup.GetLastSenderMessageSeq(ctx, uid, committed); lookupErr != nil {
-		return ConversationHead{}, false, lookupErr
-	} else if found {
-		head.CurrentUserLastSendSeq = seq
+	// Derived thread channels exclude sender-last-send suppression so
+	// NonBusinessUnread retains every SyncOnce barrier above retention.
+	if id.Type != channelTypeThread {
+		lookup, ok := store.(channelstore.SenderSequenceLookup)
+		if !ok {
+			return ConversationHead{}, false, ch.ErrInvalidConfig
+		}
+		if seq, found, lookupErr := lookup.GetLastSenderMessageSeq(ctx, uid, committed); lookupErr != nil {
+			return ConversationHead{}, false, lookupErr
+		} else if found {
+			head.CurrentUserLastSendSeq = seq
+		}
 	}
 	badge := ConversationBadgeQuery{}
 	if len(badges) != 0 {

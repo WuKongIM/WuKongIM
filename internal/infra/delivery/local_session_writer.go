@@ -132,6 +132,8 @@ func (w *LocalSessionWriter) buildOnlineDeliveryRecvPacket(event channelappendco
 		source := event
 		source.ChannelID = channelID
 		channelID = onlineDeliveryPersonChannelView(source, uid)
+	} else if event.ChannelType == frame.ChannelTypeThread {
+		channelID = runtimechannelid.ProjectThreadChannelForUser(uid, channelID)
 	}
 	return &frame.RecvPacket{
 		// Transient envelopes have no durable Channel sequence.

@@ -33,6 +33,8 @@ const (
 	ChannelTypePerson ChannelType = 1
 	// ChannelTypeTemp identifies a request-scoped temporary channel.
 	ChannelTypeTemp ChannelType = 8
+	// ChannelTypeThread identifies a derived message-thread channel.
+	ChannelTypeThread ChannelType = 13
 	// ChannelTypeSystemUIDRegistry identifies the reserved system UID storage channel.
 	ChannelTypeSystemUIDRegistry ChannelType = 99
 )

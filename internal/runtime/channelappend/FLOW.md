@@ -121,14 +121,8 @@ complete setting bitset, topic, and expiration just as durable envelopes do.
   in the same Channel batch. Positive committed proofs remain recoverable, and
   earlier misses may replay as a prefix; no unknown prior submission gains a
   non-submission capability.
-- Command IDs use the configured per-instance suffix. Person validation and
-  recipient derivation strip it before parsing UIDs; event and authority IDs
-  retain it. Router and local preparation must produce the same canonical ID.
-- Group commands page current subscribers from their source Channel while retaining
-  their command Channel in delivery and persistence. They never reuse a snapshot
-  fenced only by the command Channel metadata version.
-- Persistent command messages use their command Channel; transient messages
-  write neither Channel logs nor directory membership.
+- Command IDs use the configured per-instance suffix. Person validation and recipient derivation strip it before parsing UIDs; event and authority IDs retain it. Router and local preparation produce the same canonical ID. Group commands page current subscribers from their source Channel while retaining command metadata/persistence boundaries. Persistent commands use their command Channel; transient sends write neither logs nor membership.
+- Message threads (`ChannelTypeThread = 13`) route persistent appends to thread Slots while planning fanout and routing `NoPersist` signals via parent channel authority without creating thread runtime meta.
 - Observability is aggregate and low-cardinality: never label Channel, UID,
   Slot, route, or authority identities.
   Pool pressure republishes after the final running count decrement so a

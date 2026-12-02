@@ -1245,6 +1245,9 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 	if err := b.ensure(); err != nil {
 		return nil, err
 	}
+	if channelType == channelTypeThread {
+		return nil, dberrors.ErrInvalidArgument
+	}
 	normalized, err := normalizeSubscriberUIDs(uids)
 	if err != nil {
 		return nil, err

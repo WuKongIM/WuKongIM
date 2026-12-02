@@ -1331,6 +1331,164 @@ func (n *Node) readChannelConversationHeads(ctx context.Context, ids []channelru
 	return results, nil
 }
 
+const (
+	maxPersistedThreadSummaries       = 200
+	threadChannelType           uint8 = 13
+)
+
+// ThreadSummaryHeadResult reports non-activating persisted disk summary state for
+// one candidate derived thread channel. Exists is false when no thread channel exists
+// or when it contains zero ordinary replies.
+type ThreadSummaryHeadResult struct {
+	// Exists reports whether persisted thread metadata and ordinary replies exist.
+	Exists bool
+	// ReplyCount is the non-system persistent reply count above retention.
+	ReplyCount uint64
+	// LastReplySeq is the thread sequence of the latest ordinary reply.
+	LastReplySeq uint64
+	// Head stores the persisted conversation head and optional hydrated message.
+	Head channels.ConversationHead
+	// Err preserves any per-thread storage or routing error.
+	Err error
+}
+
+// ReadChannelPersistedThreadSummaries reads disk-only reply counts and optional
+// latest reply heads for up to maxPersistedThreadSummaries derived thread channels
+// without activating cold runtimes or failing on absent thread channels.
+func (n *Node) ReadChannelPersistedThreadSummaries(ctx context.Context, ids []channelruntime.ChannelID, uid string, includeLastReply bool) ([]ThreadSummaryHeadResult, error) {
+	if len(ids) > maxPersistedThreadSummaries || uid == "" {
+		return nil, channelruntime.ErrInvalidConfig
+	}
+	for _, id := range ids {
+		if id.ID == "" || id.Type != threadChannelType {
+			return nil, channelruntime.ErrInvalidConfig
+		}
+	}
+	results := make([]ThreadSummaryHeadResult, len(ids))
+	if len(ids) == 0 {
+		return results, nil
+	}
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	if err := n.ensureForeground(); err != nil {
+		return nil, err
+	}
+	persistedReader, hasPersistedReader := n.channels.(interface {
+		ReadPersistedConversationHeads(context.Context, []channelruntime.ChannelID, string, ...channels.ConversationBadgeQuery) ([]channels.ConversationHeadResult, error)
+	})
+	resolvedReader, hasResolvedReader := n.channels.(interface {
+		ReadPersistedConversationHeadsResolved(context.Context, []channelruntime.ChannelID, string, []channelruntime.Meta, ...channels.ConversationBadgeQuery) ([]channels.ConversationHeadResult, error)
+	})
+	useResolved := n.defaultChannels && n.defaultSlotProxy != nil && hasResolvedReader
+	if !useResolved && !hasPersistedReader {
+		return nil, ErrNotStarted
+	}
+
+	headCtx, cancel := context.WithTimeout(ctx, channels.PersistedConversationReadTimeout)
+	defer cancel()
+
+	eligibleIDs := ids
+	eligibleIndexes := make([]int, 0, len(ids))
+	var eligibleMetas []channelruntime.Meta
+	if useResolved {
+		eligibleIDs = make([]channelruntime.ChannelID, 0, len(ids))
+		eligibleMetas = make([]channelruntime.Meta, 0, len(ids))
+		metadataResults := n.readConversationChannelMetadataBatch(headCtx, ids, true)
+		for index, id := range ids {
+			err := metadataResults[index].Err
+			if err != nil {
+				results[index].Err = err
+				continue
+			}
+			raw := metadataResults[index].Runtime
+			if raw == nil {
+				// Absent thread channel means zero replies; short-circuit without Channel RPC.
+				continue
+			}
+			if raw.ChannelID != id.ID || raw.ChannelType != int64(id.Type) {
+				results[index].Err = channelruntime.ErrStaleMeta
+				continue
+			}
+			if raw.Status == uint8(channelruntime.StatusDeleting) || raw.Status == uint8(channelruntime.StatusDeleted) {
+				continue
+			}
+			eligibleIDs = append(eligibleIDs, id)
+			eligibleMetas = append(eligibleMetas, channels.ProjectRuntimeMeta(*raw))
+			eligibleIndexes = append(eligibleIndexes, index)
+		}
+	} else {
+		for index := range ids {
+			eligibleIndexes = append(eligibleIndexes, index)
+		}
+	}
+	if len(eligibleIDs) == 0 {
+		return results, nil
+	}
+
+	var (
+		batch []channels.ConversationHeadResult
+		err   error
+	)
+	if useResolved {
+		batch, err = resolvedReader.ReadPersistedConversationHeadsResolved(headCtx, eligibleIDs, uid, eligibleMetas)
+	} else {
+		batch, err = persistedReader.ReadPersistedConversationHeads(headCtx, eligibleIDs, uid)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(batch) != len(eligibleIDs) {
+		return nil, channelruntime.ErrInvalidConfig
+	}
+
+	overlayTargets := make([]*channelruntime.Message, 0, len(batch))
+	for i, item := range batch {
+		origIdx := eligibleIndexes[i]
+		if item.Err != nil {
+			if errors.Is(item.Err, channelruntime.ErrChannelNotFound) {
+				continue
+			}
+			results[origIdx].Err = item.Err
+			continue
+		}
+		head := item.Head
+		var replyCount uint64
+		if head.ReadThroughSeq > head.RetentionThroughSeq {
+			span := head.ReadThroughSeq - head.RetentionThroughSeq
+			if span > head.NonBusinessUnread {
+				replyCount = span - head.NonBusinessUnread
+			}
+		}
+		if replyCount == 0 {
+			continue
+		}
+		var lastReplySeq uint64
+		if head.Found {
+			lastReplySeq = head.Message.MessageSeq
+		}
+		if !includeLastReply {
+			head.Message = channelruntime.Message{}
+			head.Found = false
+		}
+		results[origIdx] = ThreadSummaryHeadResult{
+			Exists:       true,
+			ReplyCount:   replyCount,
+			LastReplySeq: lastReplySeq,
+			Head:         head,
+		}
+		if includeLastReply && results[origIdx].Head.Found {
+			overlayTargets = append(overlayTargets, &results[origIdx].Head.Message)
+		}
+	}
+	if includeLastReply && len(overlayTargets) > 0 {
+		if err := n.overlayMessageContent(ctx, overlayTargets); err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
+}
+
 func (n *Node) readConversationChannelMetadataBatch(ctx context.Context, ids []channelruntime.ChannelID, includeRuntime bool) []slotproxy.PermissionMetadataReadResult {
 	results := make([]slotproxy.PermissionMetadataReadResult, len(ids))
 	if n != nil && n.defaultSlotProxy != nil {

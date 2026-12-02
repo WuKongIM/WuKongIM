@@ -72,8 +72,8 @@ export const productHTTPOpenAPIContracts = {
     documentId: 'wukongim-product-http-complete-beta',
     label: { zh: '完整运行时合同', en: 'complete runtime contract' },
     llmScope: {
-      zh: '此机器可读摘要与页面中的 Fumadocs 参考来自完整的 48 操作运行时合同；WuKongIM HTTP API 没有内建鉴权，只能由受信后端或运维边界调用。',
-      en: 'This machine-readable summary and the Fumadocs reference on the page come from the complete 48-operation runtime contract. WuKongIM HTTP API has no built-in authentication and is callable only from a trusted backend or operator boundary.',
+      zh: '此机器可读摘要与页面中的 Fumadocs 参考来自完整的 49 操作运行时合同；WuKongIM HTTP API 没有内建鉴权，只能由受信后端或运维边界调用。',
+      en: 'This machine-readable summary and the Fumadocs reference on the page come from the complete 49-operation runtime contract. WuKongIM HTTP API has no built-in authentication and is callable only from a trusted backend or operator boundary.',
     },
   },
   'golden-path': {

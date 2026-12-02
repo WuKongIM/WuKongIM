@@ -170,6 +170,9 @@ func (a *App) listMembershipDirectory(ctx context.Context, req ListRequest) (Lis
 func (a *App) hydrateMembershipDirectory(ctx context.Context, uid string, rows []metadb.UserChannelMembership, result ListResult) (ListResult, error) {
 	live := make([]metadb.UserChannelMembership, 0, len(rows))
 	for _, row := range rows {
+		if row.ChannelType == int64(channelTypeThread) {
+			continue
+		}
 		if row.Tombstone {
 			result.Deletes = append(result.Deletes, ConversationKey{ChannelID: row.ChannelID, ChannelType: row.ChannelType})
 			continue

@@ -125,6 +125,8 @@ func (h *MessageUpdateHints) WriteMessageUpdateHints(ctx context.Context, routes
 			default:
 				continue
 			}
+		} else if hint.ChannelType == frame.ChannelTypeThread {
+			projected.ChannelID = runtimechannelid.ProjectThreadChannelForUser(route.UID, hint.ChannelID)
 		}
 		body, err := json.Marshal(projected)
 		if err != nil {

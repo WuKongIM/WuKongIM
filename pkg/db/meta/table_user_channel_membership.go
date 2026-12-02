@@ -9,6 +9,8 @@ import (
 )
 
 const (
+	channelTypeThread int64 = 13
+
 	userChannelMembershipColumnUID                uint16 = 1
 	userChannelMembershipColumnChannelID          uint16 = 2
 	userChannelMembershipColumnChannelType        uint16 = 3
@@ -609,6 +611,9 @@ func validateUserChannelMembership(membership UserChannelMembership) error {
 func validateUserChannelMembershipIdentity(uid, channelID string, channelType int64) error {
 	if err := validateUID(uid); err != nil {
 		return err
+	}
+	if channelType == channelTypeThread {
+		return dberrors.ErrInvalidArgument
 	}
 	return validateChannelKey(ChannelKey{ChannelID: channelID, ChannelType: channelType})
 }

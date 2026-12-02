@@ -18,7 +18,7 @@ func writeReadUnavailable(c *gin.Context, err error) bool {
 		errors.Is(err, message.ErrRouteNotReady) || errors.Is(err, message.ErrNotLeader) ||
 		errors.Is(err, message.ErrNotChannelAuthority) || errors.Is(err, message.ErrStaleRoute) ||
 		errors.Is(err, message.ErrBackpressured) || errors.Is(err, message.ErrChannelBusy) ||
-		errors.Is(err, message.ErrUpdateUnavailable)
+		errors.Is(err, message.ErrUpdateUnavailable) || errors.Is(err, message.ErrThreadSummaryUnavailable)
 	if !unavailable {
 		return false
 	}

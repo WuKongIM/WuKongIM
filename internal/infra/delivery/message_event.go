@@ -111,6 +111,13 @@ func (h *MessageEvents) WriteMessageEvents(ctx context.Context, routes []onlined
 			if err != nil {
 				return err
 			}
+		} else if event.ChannelType == frame.ChannelTypeThread {
+			projected := event
+			projected.ChannelID = runtimechannelid.ProjectThreadChannelForUser(route.UID, event.ChannelID)
+			data, err = json.Marshal(projected)
+			if err != nil {
+				return err
+			}
 		}
 		_ = session.Session.WriteDelivery(&frame.EventPacket{Id: event.EventID, Type: event.EventType, Timestamp: event.Timestamp, Data: data})
 	}

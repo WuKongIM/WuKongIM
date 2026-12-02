@@ -24,6 +24,7 @@ var (
 const (
 	// channelTypePerson identifies ordinary person conversations without entry-protocol types.
 	channelTypePerson                   = 1
+	channelTypeThread                   = 13
 	legacyConversationSyncMaxCandidates = 1000
 	legacyMessageBatchMaxItems          = 200
 	legacyRecentMessageBudget           = 10000
@@ -385,6 +386,9 @@ func (a *App) listLegacyConversationCandidates(ctx context.Context, uid string, 
 			return nil, err
 		}
 		for _, row := range page {
+			if row.ChannelType == channelTypeThread {
+				continue
+			}
 			if row.ActivatedAt > 0 || row.ChannelType == channelTypePerson {
 				preferred = append(preferred, row)
 				fallback = fallback[:min(len(fallback), legacyConversationSyncMaxCandidates-len(preferred))]
@@ -492,7 +496,7 @@ func legacyConversationCursorMap(cursors []LegacyConversationCursor) map[Convers
 	result := make(map[ConversationKey]uint64, len(cursors))
 	for _, cursor := range cursors {
 		channelID := strings.TrimSpace(cursor.ChannelID)
-		if channelID == "" || cursor.ChannelType == 0 {
+		if channelID == "" || cursor.ChannelType == 0 || cursor.ChannelType == channelTypeThread {
 			continue
 		}
 		result[ConversationKey{ChannelID: channelID, ChannelType: int64(cursor.ChannelType)}] = cursor.LastMessageSeq

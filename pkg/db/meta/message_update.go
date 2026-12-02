@@ -137,13 +137,24 @@ func (b *WriteBatch) ApplyMessageUpdate(slot uint16, q MessageUpdateMutation) (*
 	cpk := KeyParts{String(q.ChannelID), Int64Ordered(q.ChannelType)}
 	b.batch.addOp(hs, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		*result = MessageUpdateMutationResult{Status: "message_not_found"}
-		channelKey := encodeChannelRowKey(hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
-		channel, exists, err := state.loadChannel(ctx, channelKey, q.ChannelID, q.ChannelType)
-		if err != nil {
-			return err
-		}
-		if !exists || channel.Disband != 0 {
-			return nil
+		if q.ChannelType != channelTypeThread {
+			channelKey := encodeChannelRowKey(hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
+			channel, exists, err := state.loadChannel(ctx, channelKey, q.ChannelID, q.ChannelType)
+			if err != nil {
+				return err
+			}
+			if !exists || channel.Disband != 0 {
+				return nil
+			}
+		} else if q.Op == "init" {
+			// Derived thread channels intentionally do not have TableIDChannel rows;
+			// anchor initialization to active runtime metadata instead.
+			runtimeKey := encodeChannelRuntimeMetaRowKey(hs, q.ChannelID, q.ChannelType, channelRuntimeMetaPrimaryFamilyID)
+			if _, exists, err := state.loadRuntimeMeta(ctx, hs, runtimeKey, q.ChannelID, q.ChannelType); err != nil {
+				return err
+			} else if !exists {
+				return nil
+			}
 		}
 		head, headExists, err := loadUpdateRow(messageUpdateHeadTable, state, hs, cpk)
 		if err != nil {

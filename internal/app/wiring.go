@@ -947,6 +947,9 @@ func (a *App) wireMessages() {
 			messageOpts.Updates = clusterinfra.NewMessageUpdateStore(node)
 			messageOpts.ContentEpoch = a.messageContentEpoch
 		}
+		if node, ok := a.cluster.(clusterinfra.ThreadSummaryNode); ok {
+			messageOpts.ThreadSummaries = clusterinfra.NewThreadSummaryReader(node)
+		}
 		a.wireMessageUpdateHints(&messageOpts)
 		a.wireMessageEvents(&messageOpts)
 		if a.channelSubmissions != nil {

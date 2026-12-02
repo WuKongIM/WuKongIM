@@ -52,6 +52,7 @@ It does not own entry protocols, concrete storage, cluster transport, or caches.
   large-group refresh succeed.
 - First allowlist or denylist add may create its derived channel; removal from
   a missing list is a zero-change no-op.
+- Derived thread channels (`ChannelTypeThread = 13`) are rejected across metadata, subscriber, ACL, delete, and send-ban mutations (`rejectThreadChannel`).
 
 - Source-Channel send-ban operations validate canonical person identity and
   reject CMD-derived keys. Channel-info updates preserve an omitted send_ban at

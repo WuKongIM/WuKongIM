@@ -40,6 +40,11 @@ func (b *Batch) deleteChannelRuntimeMeta(slot HashSlot, id string, typ int64, re
 		if err := invalidateMQTTInboxAdmission(state, batch, slot, id, typ); err != nil {
 			return err
 		}
+		if typ == channelTypeThread {
+			if err := deleteChannelMessageUpdates(state, batch, slot, id, typ); err != nil {
+				return err
+			}
+		}
 		state.runtimeMeta[string(key)] = runtimeMetaOverlay{exists: false}
 		return batch.Delete(key)
 	})

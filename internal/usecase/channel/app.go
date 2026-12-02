@@ -14,9 +14,17 @@ import (
 var ErrStoreRequired = errors.New("internal/usecase/channel: store required")
 
 const (
-	defaultSubscriberPageLimit           = 1000
-	defaultLargeGroupSubscriberThreshold = 500
+	channelTypeThread                    uint8 = 13
+	defaultSubscriberPageLimit                 = 1000
+	defaultLargeGroupSubscriberThreshold       = 500
 )
+
+func rejectThreadChannel(channelType uint8) error {
+	if channelType == channelTypeThread {
+		return metadb.ErrInvalidArgument
+	}
+	return nil
+}
 
 // Store persists channel metadata and member-like channel lists through the
 // cluster-authoritative slot store.
@@ -172,6 +180,9 @@ func (a *App) Upsert(ctx context.Context, cmd UpsertCommand) error {
 
 // UpdateInfo upserts the persisted channel flags supported by the slot store.
 func (a *App) UpdateInfo(ctx context.Context, info Info) error {
+	if err := rejectThreadChannel(info.ChannelType); err != nil {
+		return err
+	}
 	if err := a.requireStore(); err != nil {
 		return err
 	}
@@ -235,6 +246,9 @@ func (a *App) CreateMetadata(ctx context.Context, info Info) (err error) {
 		}
 		sendbanaudit.RecordMutation(ctx, a.sendBanAudit, metadb.SendBanMutation{ChannelID: info.ChannelID, ChannelType: int64(info.ChannelType), SendBan: boolToInt64(info.SendBan)}, result, err)
 	}()
+	if err := rejectThreadChannel(info.ChannelType); err != nil {
+		return err
+	}
 	if err := a.requireStore(); err != nil {
 		return err
 	}
@@ -261,6 +275,9 @@ func (a *App) CreateMetadata(ctx context.Context, info Info) (err error) {
 
 // PatchMetadataFlags updates only the three Manager-editable flags.
 func (a *App) PatchMetadataFlags(ctx context.Context, key ChannelKey, flags BusinessFlags) error {
+	if err := rejectThreadChannel(key.ChannelType); err != nil {
+		return err
+	}
 	if err := a.requireStore(); err != nil {
 		return err
 	}
@@ -305,6 +322,9 @@ func (a *App) PatchMetadataFlags(ctx context.Context, key ChannelKey, flags Busi
 
 // Delete terminally disbands a channel while retaining its durable identity.
 func (a *App) Delete(ctx context.Context, key ChannelKey) error {
+	if err := rejectThreadChannel(key.ChannelType); err != nil {
+		return err
+	}
 	if err := a.requireStore(); err != nil {
 		return err
 	}
@@ -326,6 +346,9 @@ func (a *App) Delete(ctx context.Context, key ChannelKey) error {
 // AddSubscribers appends subscribers to a channel, replacing existing members
 // when Reset is set.
 func (a *App) AddSubscribers(ctx context.Context, cmd SubscriberCommand) error {
+	if err := rejectThreadChannel(cmd.ChannelType); err != nil {
+		return err
+	}
 	if err := a.requireStore(); err != nil {
 		return err
 	}
@@ -364,6 +387,9 @@ func (a *App) AddSubscribers(ctx context.Context, cmd SubscriberCommand) error {
 
 // RemoveSubscribers removes selected channel subscribers.
 func (a *App) RemoveSubscribers(ctx context.Context, cmd SubscriberCommand) error {
+	if err := rejectThreadChannel(cmd.ChannelType); err != nil {
+		return err
+	}
 	if err := a.requireStore(); err != nil {
 		return err
 	}
@@ -387,6 +413,9 @@ func (a *App) RemoveSubscribers(ctx context.Context, cmd SubscriberCommand) erro
 
 // MutateSubscribersCounted applies one bounded ordinary subscriber-set mutation.
 func (a *App) MutateSubscribersCounted(ctx context.Context, cmd SubscriberCommand, add bool) (metadb.SubscriberMutationResult, error) {
+	if err := rejectThreadChannel(cmd.ChannelType); err != nil {
+		return metadb.SubscriberMutationResult{}, err
+	}
 	if err := a.ensureChannelExistsWithoutCreate(ctx, cmd.ChannelID, int64(cmd.ChannelType)); err != nil {
 		return metadb.SubscriberMutationResult{}, err
 	}
@@ -438,6 +467,9 @@ func (a *App) MutateSubscribersCounted(ctx context.Context, cmd SubscriberComman
 
 // RemoveAllSubscribers removes every ordinary subscriber for the channel.
 func (a *App) RemoveAllSubscribers(ctx context.Context, key ChannelKey) error {
+	if err := rejectThreadChannel(key.ChannelType); err != nil {
+		return err
+	}
 	if err := a.requireStore(); err != nil {
 		return err
 	}
@@ -484,6 +516,9 @@ func (a *App) RemoveAllDenylist(ctx context.Context, key ChannelKey) error {
 // AddAllowlist appends allowlist members, then prepares personal Memberships
 // and activates only the allowlist owner. Partial failures require caller retry.
 func (a *App) AddAllowlist(ctx context.Context, cmd MemberCommand) error {
+	if err := rejectThreadChannel(cmd.ChannelType); err != nil {
+		return err
+	}
 	if err := a.validatePersonalAllowlist(ctx, cmd); err != nil {
 		return err
 	}
@@ -583,6 +618,9 @@ func (a *App) HasDenylist(ctx context.Context, key ChannelKey) (bool, error) {
 }
 
 func (a *App) mutateMemberListCounted(ctx context.Context, kind memberListKind, cmd MemberCommand, add bool) (metadb.SubscriberMutationResult, error) {
+	if err := rejectThreadChannel(cmd.ChannelType); err != nil {
+		return metadb.SubscriberMutationResult{}, err
+	}
 	if err := a.ensureChannelExistsWithoutCreate(ctx, cmd.ChannelID, int64(cmd.ChannelType)); err != nil {
 		return metadb.SubscriberMutationResult{}, err
 	}
@@ -656,6 +694,9 @@ func (a *App) hasSubscribersFor(ctx context.Context, channelID string, channelTy
 }
 
 func (a *App) addMemberList(ctx context.Context, kind memberListKind, key ChannelKey, uids []string) error {
+	if err := rejectThreadChannel(key.ChannelType); err != nil {
+		return err
+	}
 	if err := a.requireStore(); err != nil {
 		return err
 	}
@@ -666,6 +707,9 @@ func (a *App) addMemberList(ctx context.Context, kind memberListKind, key Channe
 }
 
 func (a *App) setMemberList(ctx context.Context, kind memberListKind, key ChannelKey, uids []string) error {
+	if err := rejectThreadChannel(key.ChannelType); err != nil {
+		return err
+	}
 	if err := a.removeAllMemberList(ctx, kind, key); err != nil {
 		return err
 	}
@@ -673,6 +717,9 @@ func (a *App) setMemberList(ctx context.Context, kind memberListKind, key Channe
 }
 
 func (a *App) removeMemberList(ctx context.Context, kind memberListKind, key ChannelKey, uids []string) error {
+	if err := rejectThreadChannel(key.ChannelType); err != nil {
+		return err
+	}
 	if err := a.requireStore(); err != nil {
 		return err
 	}
@@ -683,6 +730,9 @@ func (a *App) removeMemberList(ctx context.Context, kind memberListKind, key Cha
 }
 
 func (a *App) removeAllMemberList(ctx context.Context, kind memberListKind, key ChannelKey) error {
+	if err := rejectThreadChannel(key.ChannelType); err != nil {
+		return err
+	}
 	return a.removeAllSubscribersFor(ctx, namespacedListChannelID(kind, key), int64(key.ChannelType), 1)
 }
 

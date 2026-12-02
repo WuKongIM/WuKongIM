@@ -130,6 +130,9 @@ func newLegacyMessageEventSyncHint(hint *messageusecase.MessageEventSyncHint) *l
 }
 
 func legacyMessageChannelID(uid, channelID string, channelType uint8) string {
+	if channelType == frame.ChannelTypeThread {
+		return runtimechannelid.ProjectThreadChannelForUser(uid, channelID)
+	}
 	if channelType != frame.ChannelTypePerson {
 		return channelID
 	}

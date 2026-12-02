@@ -37,7 +37,7 @@ func sendCommandFromPluginReq(req *pluginproto.SendReq, defaultSenderUID string)
 		NoPersist:              header.GetNoPersist(),
 		SyncOnce:               header.GetSyncOnce(),
 		RedDot:                 header.GetRedDot(),
-		NormalizePersonChannel: protocolmeta.ChannelType(channelType) == protocolmeta.ChannelTypePerson,
+		NormalizePersonChannel: protocolmeta.ChannelType(channelType) == protocolmeta.ChannelTypePerson || protocolmeta.ChannelType(channelType) == protocolmeta.ChannelTypeThread,
 		Origin:                 message.SendOriginPlugin,
 	}, nil
 }

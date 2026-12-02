@@ -110,21 +110,8 @@ bench or debug request
   envelope/status. Errors publish no partial rows or next cursor. CMD and batch
   responses are unchanged.
 
-- `/streamdemo/*` serves a separate embedded EasySDK demo bundle with the same immutable-asset/index-revalidation policy as the chat demo. It remains reachable during maintenance.
-- `/` redirects to the read-only `/demos/` catalog; it lists six existing Demo
-  entrances without starting sessions or models. Both remain available during maintenance.
-- `/agentdemo/*` serves the task assistant UI with the same read-only bundle
-  policy. Tool approvals, task control and model calls stay in the separate
-  loopback Demo business process.
-- `/supportdemo/*` serves the customer support UI with the same read-only bundle
-  policy. Its session ownership, model calls and handoff remain in the separate
-  loopback Demo business process; these are not Product HTTP endpoints.
-- `/mqttdemo/*` serves the smart-store UI. Browser clients connect directly to
-  the MQTT WebSocket listener; identity and group provisioning stay in the
-  separate loopback Demo process. The static bundle remains available in maintenance.
-- `/livedemo/*` serves the live-room UI; browser SDK clients send transient
-  interactions, while the loopback Demo process owns identities, room snapshots
-  and moderation. Static assets remain available during maintenance.
+- `/streamdemo/*`, `/agentdemo/*`, `/supportdemo/*`, `/mqttdemo/*`, `/livedemo/*` and `/` -> `/demos/` serve embedded Demo static assets (available during maintenance) while tool/business control and provisioning remain in separate Demo processes or MQTT WebSocket listeners, not Product HTTP endpoints.
+- `POST /message/send` accepts `thread_root_message_id` sugar for `1`/`2` parents returning `thread_channel_id`/`thread_channel_type`; `POST /channel/thread/summaries` exposes persisted counts, optional `last_reply` and `X-WK-Content-Epoch` with DM peer projection.
 
 - User/channel send-ban POST and GET routes expose policy values and decimal
   CAS versions through the existing management boundary. Strict bounded bodies

@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	defaultActiveScanLimit = 2000
-	defaultSyncLimit       = 200
-	defaultMaxSyncLimit    = 10000
+	channelTypeThread      uint8 = 13
+	defaultActiveScanLimit       = 2000
+	defaultSyncLimit             = 200
+	defaultMaxSyncLimit          = 10000
 )
 
 // App owns durable CMD sync and ack business rules.
@@ -175,7 +176,7 @@ func validateBindingIdentity(uid, channelID string, channelType uint8) (string, 
 	if channelID == "" {
 		return "", "", ErrChannelRequired
 	}
-	if channelType == 0 {
+	if channelType == 0 || channelType == channelTypeThread {
 		return "", "", ErrChannelTypeRequired
 	}
 	return uid, channelID, nil
