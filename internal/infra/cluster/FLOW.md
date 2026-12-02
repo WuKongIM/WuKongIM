@@ -64,7 +64,7 @@ management, plugins, diagnostics, and bounded operations observations.
    read the Controller-visible snapshot separately from the Node-applied read
    model so runtime reconciliation cannot stall their CAS convergence.
    Channel observations group exact leader targets with four-call concurrency
-   and a five-second budget. Local reads never activate runtimes; unavailable
+   and five-second budget; retention delegates to cold/hot leader evaluation (rejecting `Deleting`/`Deleted` as `ErrNotFound`, active `WriteFence` non-dry-run as retryable `ErrRouteNotReady`, and pool/backpressure as `ErrMessageRetentionUnavailable`) and triggers follower commit refresh after CAS advance. Local reads never activate runtimes; unavailable
    peers, malformed replies and stale fences remain unknown, preserving alignment.
 
 - Conversation list and legacy-sync previews use explicit persisted-head and

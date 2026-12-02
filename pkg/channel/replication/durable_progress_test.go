@@ -18,11 +18,11 @@ func TestDurableProgressFencesAuthorityAndNeverRegresses(t *testing.T) {
 	a := AuthorityID{ChannelEpoch: 1, LeaderTerm: 1}
 	b := AuthorityID{ChannelEpoch: 1, LeaderTerm: 2}
 	p.reset(a)
-	p.record(a, 2, 5)
-	p.record(a, 2, 3)
-	p.record(a, 3, 7)
-	p.record(b, 3, 9)
-	p.record(a, 0, 9)
+	p.record(a, 2, 5, 4)
+	p.record(a, 2, 3, 2)
+	p.record(a, 3, 7, 5)
+	p.record(b, 3, 9, 9)
+	p.record(a, 0, 9, 9)
 	id, got := p.snapshot()
 	if id != a || len(got) != 2 || got[2] != 5 || got[3] != 7 {
 		t.Fatalf("snapshot = %v %v, want authority a with 2->5 3->7", id, got)
@@ -35,7 +35,7 @@ func TestDurableProgressFencesAuthorityAndNeverRegresses(t *testing.T) {
 	if id, got := p.snapshot(); id != b || len(got) != 0 {
 		t.Fatalf("authority advance kept old proofs: %v %v", id, got)
 	}
-	p.record(a, 2, 50)
+	p.record(a, 2, 50, 50)
 	if _, got := p.snapshot(); len(got) != 0 {
 		t.Fatal("late proof from the previous authority was accepted")
 	}
@@ -49,7 +49,7 @@ func TestDurableRoundReportsEveryVoterProofIncludingDeferred(t *testing.T) {
 		3: {outcome: ch.AppendOutcomeAlreadyDurable},
 	}}
 	proofs := make(chan [2]uint64, 4)
-	sink := func(voter ch.NodeID, through uint64) { proofs <- [2]uint64{uint64(voter), through} }
+	sink := func(voter ch.NodeID, through uint64, _ uint64) { proofs <- [2]uint64{uint64(voter), through} }
 	_, err := runDurableRoundWithProofs(context.Background(), 1, []ch.NodeID{1, 2, 3}, 2, durableProposal{first: 4, last: 6, channelKey: "1:proofs"}, dispatcher, sink)
 	if err != nil {
 		t.Fatalf("runDurableRound() error = %v", err)
@@ -81,7 +81,7 @@ func TestDurableRoundNeverReportsUnprovenOutcomes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dispatcher := &proofDispatcher{follower: map[ch.NodeID]durabilityCompletion{2: completion, 3: completion}}
 			var reported []ch.NodeID
-			sink := func(voter ch.NodeID, _ uint64) { reported = append(reported, voter) }
+			sink := func(voter ch.NodeID, _ uint64, _ uint64) { reported = append(reported, voter) }
 			_, _ = runDurableRoundWithProofs(context.Background(), 1, []ch.NodeID{1, 2, 3}, 2, durableProposal{first: 1, last: 1, channelKey: "1:unproven"}, dispatcher, sink)
 			for _, voter := range reported {
 				if voter != 1 {

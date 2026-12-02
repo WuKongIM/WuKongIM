@@ -2,9 +2,25 @@ package cluster
 
 import (
 	"context"
+	"time"
 
 	channelruntime "github.com/WuKongIM/WuKongIM/pkg/channel"
+	"github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
+	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 )
+
+const (
+	coldRetentionMaxProbesPerTick      = 32
+	coldRetentionMaxActivationsPerTick = 8
+	coldRetentionProbeTimeout          = 2 * time.Second
+	coldRetentionMaxPassDuration       = 5 * time.Second
+)
+
+type retentionChannelService interface {
+	EvaluateRetention(ctx context.Context, meta channelruntime.Meta, requestedThroughSeq uint64, dryRun bool) (channelruntime.RetentionView, uint64, error)
+	RefreshCommittedReplicasForRetention(ctx context.Context, id channelruntime.ChannelID, throughSeq uint64)
+	ApplyRetentionForMeta(ctx context.Context, meta channelruntime.Meta, opts channelruntime.RetentionApplyOptions, budget *channels.ColdRetentionBudget) (channelruntime.RetentionApplyResult, bool, error)
+}
 
 // ChannelRetentionGCResult summarizes one bounded local physical retention pass.
 type ChannelRetentionGCResult struct {
@@ -36,6 +52,47 @@ func (n *Node) ChannelRetentionView(ctx context.Context, id channelruntime.Chann
 		return channelruntime.RetentionView{}, ErrNotStarted
 	}
 	return n.channels.RetentionView(ctx, id)
+}
+
+// EvaluateChannelRetention computes a leader's retention view and highest
+// readable committed sequence across both loaded and cold channels.
+func (n *Node) EvaluateChannelRetention(
+	ctx context.Context,
+	meta metadb.ChannelRuntimeMeta,
+	requestedThroughSeq uint64,
+	dryRun bool,
+) (channelruntime.RetentionView, uint64, error) {
+	if err := ctxErr(ctx); err != nil {
+		return channelruntime.RetentionView{}, 0, err
+	}
+	if err := n.ensureForeground(); err != nil {
+		return channelruntime.RetentionView{}, 0, err
+	}
+	if n.channels == nil {
+		return channelruntime.RetentionView{}, 0, ErrNotStarted
+	}
+	if eval, ok := n.channels.(retentionChannelService); ok {
+		return eval.EvaluateRetention(ctx, channels.ProjectRuntimeMeta(meta), requestedThroughSeq, dryRun)
+	}
+	view, err := n.channels.RetentionView(ctx, channelruntime.ChannelID{ID: meta.ChannelID, Type: uint8(meta.ChannelType)})
+	if err != nil {
+		return channelruntime.RetentionView{}, 0, err
+	}
+	return view, view.HW, nil
+}
+
+// NotifyChannelRetentionAdvanced triggers best-effort follower committed
+// propagation after a logical retention boundary advances.
+func (n *Node) NotifyChannelRetentionAdvanced(ctx context.Context, id channelruntime.ChannelID, throughSeq uint64) {
+	if n == nil || n.channels == nil {
+		return
+	}
+	if err := n.ensureForeground(); err != nil {
+		return
+	}
+	if eval, ok := n.channels.(retentionChannelService); ok {
+		eval.RefreshCommittedReplicasForRetention(ctx, id, throughSeq)
+	}
 }
 
 // ApplyChannelRetentionBoundary adopts a local logical boundary and attempts bounded physical cleanup.
@@ -80,6 +137,13 @@ func (n *Node) RunChannelRetentionGCOnce(ctx context.Context) (ChannelRetentionG
 		MaxTrimMessages: n.cfg.ChannelRetention.MaxTrimMessages,
 		MaxTrimBytes:    n.cfg.ChannelRetention.MaxTrimBytes,
 	}
+	budget := &channels.ColdRetentionBudget{
+		MaxProbes:      coldRetentionMaxProbesPerTick,
+		MaxActivations: coldRetentionMaxActivationsPerTick,
+		ProbeTimeout:   coldRetentionProbeTimeout,
+		Deadline:       time.Now().Add(coldRetentionMaxPassDuration),
+	}
+	coldAware, hasColdAware := n.channels.(retentionChannelService)
 	for _, entry := range entries {
 		meta, err := n.GetChannelRuntimeMeta(ctx, entry.ID.ID, int64(entry.ID.Type))
 		if err != nil {
@@ -89,9 +153,18 @@ func (n *Node) RunChannelRetentionGCOnce(ctx context.Context) (ChannelRetentionG
 		if meta.RetentionThroughSeq == 0 {
 			continue
 		}
-		applied, err := n.ApplyChannelRetentionBoundary(ctx, entry.ID, meta.RetentionThroughSeq, opts)
+		var applied channelruntime.RetentionApplyResult
+		var skipped bool
+		if hasColdAware {
+			applied, skipped, err = coldAware.ApplyRetentionForMeta(ctx, channels.ProjectRuntimeMeta(meta), opts, budget)
+		} else {
+			applied, err = n.ApplyChannelRetentionBoundary(ctx, entry.ID, meta.RetentionThroughSeq, opts)
+		}
 		if err != nil {
 			result.Errors++
+			continue
+		}
+		if skipped {
 			continue
 		}
 		result.AppliedChannels++

@@ -296,7 +296,7 @@ func (r *durableRound) reportProof(voter ch.NodeID, c durabilityCompletion) {
 	if r.proofs == nil || !c.outcome.Durable() || c.err != nil || c.follower != 0 || c.needFrom != 0 {
 		return
 	}
-	r.proofs(voter, r.proposal.last)
+	r.proofs(voter, r.proposal.last, r.proposal.committed)
 }
 
 // finishLocked transfers terminal publication once every planned submission has

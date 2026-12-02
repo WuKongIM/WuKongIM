@@ -34,6 +34,9 @@ type quorumLogConfig struct {
 	// RecoveryTimeout and RecoveryPageBytes bound one proof and repair attempt.
 	RecoveryTimeout   time.Duration
 	RecoveryPageBytes int
+	// RetentionTailVoterGrace bounds how long a read-only retention probe waits
+	// for a silent straggler voter after a write quorum has already answered.
+	RetentionTailVoterGrace time.Duration
 	// MaxChannels bounds resident sequencers without per-Channel goroutines.
 	MaxChannels int
 	// MaxVoters bounds installed authority membership and the follower-repair
@@ -212,6 +215,12 @@ func (l *quorumLog) Install(ctx context.Context, authority Authority) (installed
 		installedFrontier = barrier.State
 	}
 
+	if selection.Index > 0 {
+		for _, supporter := range selection.Supporters {
+			state.progress.record(authority.ID, supporter.Voter, selection.Index, min(supporter.State.Committed, selection.Index))
+		}
+	}
+
 	state.frontier = installedFrontier
 	state.hw = installedFrontier.LEO
 	state.promised = promise
@@ -274,6 +283,7 @@ func (l *quorumLog) Release(key ch.ChannelKey, expected AuthorityID) bool {
 	}
 	state.released = true
 	state.ready = false
+	state.progress.reset(AuthorityID{})
 	state.id = ch.ChannelID{}
 	state.authority = Authority{}
 	state.frontier = ReplicaState{}

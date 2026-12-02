@@ -18,17 +18,30 @@ type DurableProgressReader interface {
 	DurableProgress(key ch.ChannelKey) (authority AuthorityID, through map[ch.NodeID]uint64, ok bool)
 }
 
-// durableProofSink receives one voter's exact durable proof through an index.
-type durableProofSink func(voter ch.NodeID, through uint64)
+// DurableCommittedProgressReader exposes process-local committed checkpoint
+// proofs per voter for retention physical trim safety. A multi-replica leader
+// must not trim tail proposals before every ISR voter persists Committed >= throughSeq.
+type DurableCommittedProgressReader interface {
+	DurableCommittedProgress(key ch.ChannelKey) (authority AuthorityID, committed map[ch.NodeID]uint64, ok bool)
+}
 
-// durableProgress records the highest proven durable index per voter under one
-// authority. It uses its own lock so retention reads never wait for Install,
-// which holds the Channel sequencer lock across recovery. Entries are bounded
-// by the authority's voters (MaxVoters) and cleared on every authority advance.
+// VoterProgress tracks one voter's highest durable and committed offsets under one authority.
+type VoterProgress struct {
+	Durable   uint64
+	Committed uint64
+}
+
+// durableProofSink receives one voter's exact durable and committed proofs.
+type durableProofSink func(voter ch.NodeID, durableThrough uint64, committedThrough uint64)
+
+// durableProgress records the highest proven durable and committed indexes per
+// voter under one authority. It uses its own lock so retention reads never wait
+// for Install, which holds the Channel sequencer lock across recovery. Entries
+// are bounded by the authority's voters (MaxVoters) and cleared on every authority advance.
 type durableProgress struct {
 	mu        sync.Mutex
 	authority AuthorityID
-	through   map[ch.NodeID]uint64
+	through   map[ch.NodeID]VoterProgress
 }
 
 // reset discards proofs from any previous authority. A new leader may
@@ -40,11 +53,14 @@ func (p *durableProgress) reset(authority AuthorityID) {
 	clear(p.through)
 }
 
-// record advances voter to through when the proof belongs to the current
-// authority. Proofs never move a voter backwards.
-func (p *durableProgress) record(authority AuthorityID, voter ch.NodeID, through uint64) {
-	if voter == 0 || through == 0 {
+// record advances voter's durable and committed proofs when the proof belongs
+// to the current authority. Proofs never move a voter backwards.
+func (p *durableProgress) record(authority AuthorityID, voter ch.NodeID, durableThrough uint64, committedThrough uint64) {
+	if voter == 0 || (durableThrough == 0 && committedThrough == 0) {
 		return
+	}
+	if committedThrough > durableThrough && durableThrough > 0 {
+		committedThrough = durableThrough
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -52,25 +68,45 @@ func (p *durableProgress) record(authority AuthorityID, voter ch.NodeID, through
 		return
 	}
 	if p.through == nil {
-		p.through = make(map[ch.NodeID]uint64)
+		p.through = make(map[ch.NodeID]VoterProgress)
 	}
-	if through > p.through[voter] {
-		p.through[voter] = through
+	cur := p.through[voter]
+	if durableThrough > cur.Durable {
+		cur.Durable = durableThrough
 	}
+	if committedThrough > cur.Committed && committedThrough <= cur.Durable {
+		cur.Committed = committedThrough
+	}
+	p.through[voter] = cur
 }
 
 // sink binds proofs to authority, so late proofs from a fenced round are ignored.
 func (p *durableProgress) sink(authority AuthorityID) durableProofSink {
-	return func(voter ch.NodeID, through uint64) { p.record(authority, voter, through) }
+	return func(voter ch.NodeID, durableThrough uint64, committedThrough uint64) {
+		p.record(authority, voter, durableThrough, committedThrough)
+	}
 }
 
-// snapshot returns the current authority and a copy of its proofs.
+// snapshot returns the current authority and a copy of its durable proofs.
 func (p *durableProgress) snapshot() (AuthorityID, map[ch.NodeID]uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make(map[ch.NodeID]uint64, len(p.through))
-	for voter, through := range p.through {
-		out[voter] = through
+	for voter, progress := range p.through {
+		if progress.Durable > 0 {
+			out[voter] = progress.Durable
+		}
+	}
+	return p.authority, out
+}
+
+// snapshotAll returns the current authority and a copy of both durable and committed proofs.
+func (p *durableProgress) snapshotAll() (AuthorityID, map[ch.NodeID]VoterProgress) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make(map[ch.NodeID]VoterProgress, len(p.through))
+	for voter, progress := range p.through {
+		out[voter] = progress
 	}
 	return p.authority, out
 }
@@ -86,4 +122,38 @@ func (l *quorumLog) DurableProgress(key ch.ChannelKey) (AuthorityID, map[ch.Node
 	}
 	authority, through := state.progress.snapshot()
 	return authority, through, authority != (AuthorityID{})
+}
+
+// DurableCommittedProgress implements DurableCommittedProgressReader for loaded Channels.
+func (l *quorumLog) DurableCommittedProgress(key ch.ChannelKey) (AuthorityID, map[ch.NodeID]uint64, bool) {
+	if l == nil {
+		return AuthorityID{}, nil, false
+	}
+	state := l.existingChannel(key)
+	if state == nil {
+		return AuthorityID{}, nil, false
+	}
+	authority, progressMap := state.progress.snapshotAll()
+	if authority == (AuthorityID{}) {
+		return AuthorityID{}, nil, false
+	}
+	out := make(map[ch.NodeID]uint64, len(progressMap))
+	for voter, progress := range progressMap {
+		if progress.Committed > 0 {
+			out[voter] = progress.Committed
+		}
+	}
+	return authority, out, true
+}
+
+// recordDurableProof records a dual-watermark proof for an already-resident Channel.
+func (l *quorumLog) recordDurableProof(key ch.ChannelKey, authority AuthorityID, voter ch.NodeID, durableThrough, committedThrough uint64) {
+	if l == nil || key == "" || authority == (AuthorityID{}) {
+		return
+	}
+	state := l.existingChannel(key)
+	if state == nil {
+		return
+	}
+	state.progress.record(authority, voter, durableThrough, committedThrough)
 }
