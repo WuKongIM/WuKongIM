@@ -12,6 +12,10 @@ move those entries into a version section named for that exact tag.
 
 - Add native Message Threads (`channel_type = 13`, derived `t1/...` Channel IDs) for Person and Group chats with parent-delegated permission/visibility enforcement, `thread_root_message_id` syntax sugar on `POST /message/send`, on-demand `POST /channel/thread/summaries` persisted summary reads (`X-WK-Content-Epoch`), DM peer-view projection, edit/hint support, and zero recent-conversation rows (`/conversation/list` and `/conversation/sync`). / 新增原生消息子线程（`channel_type = 13`，派生 `t1/...` 频道 ID）支持单聊与群聊：动态继承父频道权限与可见性边界，`POST /message/send` 支持 `thread_root_message_id` 语法糖，`POST /channel/thread/summaries` 提供非激活持久化批量摘要查询与 `X-WK-Content-Epoch`，支持单聊视角映射、编辑增量推送，且保证不产生任何最近会话数据。
 
+### 🐛 Bug Fixes / 问题修复
+
+- Message retention (`POST /manager/messages/retention`) and background physical GC now work on cold/unloaded Channels after node restarts or idle eviction (Fixes [#1109](https://github.com/WuKongIM/WuKongIM/issues/1109)). Cold single-node clusters and multi-replica leaders evaluate safe compaction boundaries without unnecessary runtime residency, complete dual `(Durable, Committed)` quorum proofs (preventing premature leader tail deletion before followers persist commit checkpoints), fail closed on unproven/offline ISR voters, and let cold followers physically trim retained logs directly without loading reactor runtimes. / 修复节点重启或频道空闲驱逐后，未加载频道调用消息保留接口（`POST /manager/messages/retention`）报错 `404 channel not found` 以及后台物理 GC 跳过清理的问题（修复 [#1109](https://github.com/WuKongIM/WuKongIM/issues/1109)）。现在冷态单节点集群与多副本 Leader 无需驻留 reactor 即可评估保留边界，补齐了 `(Durable, Committed)` 双水位 quorum 证明（避免 Leader 在 Follower 落盘 commit 前误删尾条消息），对未证明/离线 ISR 副本严格 fail-closed 拦截，且冷态 Follower 可直接完成物理清理。
+
 ### ⬆️ Upgrade Notes / 升级说明
 
 - Upgrade all cluster nodes before enabling `channel_type = 13` Message Thread client or API traffic so every Slot leader recognizes thread routing, permission delegation, and `ReadChannelPersistedThreadSummaries`. / 启用 `channel_type = 13` 消息子线程流量前，请先完成集群全部节点滚动升级，以确保各分片主节点均具备子线程路由、父频道鉴权与持久化摘要读取能力。

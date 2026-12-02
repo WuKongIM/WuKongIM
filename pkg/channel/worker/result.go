@@ -106,6 +106,10 @@ type StoreRetentionResult struct {
 	PhysicalRetentionThroughSeq uint64
 	// RetainedMaxSeq preserves LEO when the physical tail has been fully removed.
 	RetainedMaxSeq uint64
+	// StoreLEO is the store-loaded LEO observed when VerifyStoreCheckpoint ran.
+	StoreLEO uint64
+	// StoreCheckpointHW is the store-loaded CheckpointHW observed when VerifyStoreCheckpoint ran.
+	StoreCheckpointHW uint64
 	// DeletedThroughSeq is the highest sequence deleted by this task.
 	DeletedThroughSeq uint64
 	// Deleted is the number of message rows removed by this task.

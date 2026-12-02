@@ -145,6 +145,7 @@ type runtimeRepairOwner struct {
 	maxPageBytes int
 	retryDelay   time.Duration
 	maxPending   int
+	onProof      func(key ch.ChannelKey, authority AuthorityID, voter ch.NodeID, durableThrough, committedThrough uint64)
 
 	mu          sync.Mutex
 	pending     map[runtimeRepairKey]*runtimeRepairEntry
@@ -252,10 +253,16 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		return nil, err
 	}
 
+	var logPtr atomic.Pointer[quorumLog]
 	repairs, err := newRuntimeRepairOwner(runtimeRepairOwnerConfig{
 		Context: ctx, Store: cfg.Store, Peers: peers, Goroutines: cfg.Goroutines,
 		Workers: cfg.RepairWorkers, Timeout: cfg.RecoveryTimeout, RetryDelay: defaultRuntimeRepairRetry,
 		MaxPageBytes: cfg.RecoveryPageBytes, MaxPending: cfg.MaxChannels * (cfg.MaxVoters + 1),
+		OnProof: func(key ch.ChannelKey, authority AuthorityID, voter ch.NodeID, durableThrough, committedThrough uint64) {
+			if log := logPtr.Load(); log != nil {
+				log.recordDurableProof(key, authority, voter, durableThrough, committedThrough)
+			}
+		},
 	})
 	if err != nil {
 		cancel()
@@ -327,6 +334,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		return nil, err
 	}
 	runtime.log = log
+	logPtr.Store(log)
 	runtime.server = server
 	runtime.peers = peers
 	runtime.deferredFlushDone = make(chan struct{})
@@ -621,6 +629,7 @@ type runtimeRepairOwnerConfig struct {
 	RetryDelay   time.Duration
 	MaxPageBytes int
 	MaxPending   int
+	OnProof      func(key ch.ChannelKey, authority AuthorityID, voter ch.NodeID, durableThrough, committedThrough uint64)
 }
 
 func newRuntimeRepairOwner(cfg runtimeRepairOwnerConfig) (*runtimeRepairOwner, error) {
@@ -630,7 +639,7 @@ func newRuntimeRepairOwner(cfg runtimeRepairOwnerConfig) (*runtimeRepairOwner, e
 	}
 	owner := &runtimeRepairOwner{
 		ctx: cfg.Context, store: cfg.Store, peers: cfg.Peers, timeout: cfg.Timeout,
-		maxPageBytes: cfg.MaxPageBytes, retryDelay: cfg.RetryDelay, maxPending: cfg.MaxPending,
+		maxPageBytes: cfg.MaxPageBytes, retryDelay: cfg.RetryDelay, maxPending: cfg.MaxPending, onProof: cfg.OnProof,
 		pending: make(map[runtimeRepairKey]*runtimeRepairEntry), authorities: make(map[ch.ChannelKey]runtimeRepairAuthority),
 		notify: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -1024,6 +1033,7 @@ func (o *runtimeRepairOwner) repairFromFrontier(ctx context.Context, repair foll
 					return from, false
 				}
 			}
+			o.recordProof(repair.channelKey, repairAuthorityID(repair), repair.follower, proposal.Manifest.LastOffset, request.Committed)
 			_, entries, ok := ch.SealProposalManifest(proposal.Manifest, proposal.Records)
 			if !ok || len(entries) == 0 {
 				return from, false
@@ -1068,6 +1078,7 @@ func (o *runtimeRepairOwner) resumeRepairAtVerifiedTail(ctx context.Context, rep
 		!local.Entries[0].Present || local.Entries[0].Identity != follower.TailIdentity {
 		return from, false
 	}
+	o.recordProof(repair.channelKey, repairAuthorityID(repair), repair.follower, follower.LEO, minUint64(follower.Committed, follower.LEO))
 	if follower.LEO < through {
 		return follower.LEO + 1, false
 	}
@@ -1077,6 +1088,13 @@ func (o *runtimeRepairOwner) resumeRepairAtVerifiedTail(ctx context.Context, rep
 	// The bytes may be durable before their commit checkpoint. Replay the final
 	// exact proposal to carry HW; LEO alone cannot complete that obligation.
 	return max(from, repair.manifest.BaseOffset+1), false
+}
+
+func (o *runtimeRepairOwner) recordProof(key ch.ChannelKey, authority AuthorityID, voter ch.NodeID, durableThrough, committedThrough uint64) {
+	if o == nil || o.onProof == nil {
+		return
+	}
+	o.onProof(key, authority, voter, durableThrough, committedThrough)
 }
 
 func minUint64(left, right uint64) uint64 {

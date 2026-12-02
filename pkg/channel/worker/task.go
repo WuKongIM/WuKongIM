@@ -183,6 +183,9 @@ type StoreRetentionTask struct {
 	TrimAllowed bool
 	// BlockedReason explains why physical deletion was skipped when TrimAllowed is false.
 	BlockedReason string
+	// VerifyStoreCheckpoint asks the worker to re-check durable store LEO and CheckpointHW
+	// before skipping trim on loaded DurableQuorumLog followers whose ExchangeServer bypasses Reactor.
+	VerifyStoreCheckpoint bool
 	// Options bounds one physical trim.
 	Options store.RetentionTrimOptions
 }
@@ -368,18 +371,61 @@ func runStoreRetention(ctx context.Context, deps Deps, t Task) Result {
 		return invalidResult(t)
 	}
 	defer func() { _ = cs.Close() }()
+	trimAllowed := payload.TrimAllowed
+	blockedReason := payload.BlockedReason
+	var storeLEO, storeCheckpointHW uint64
+	if payload.VerifyStoreCheckpoint && !trimAllowed {
+		initial, loadErr := cs.Load(ctx)
+		if loadErr != nil {
+			return Result{Kind: t.Kind, Fence: t.Fence, Err: loadErr, StoreRetention: &StoreRetentionResult{ThroughSeq: payload.ThroughSeq, BlockedReason: blockedReason}}
+		}
+		storeLEO = initial.LEO
+		storeCheckpointHW = initial.CheckpointHW
+		switch {
+		case initial.LEO < payload.ThroughSeq:
+			// Never call AdoptRetentionBoundary when local LEO lags throughSeq;
+			// adopting a future boundary would advance RetainedMaxSeq / ChannelLog.leo past durable entries.
+			retention, retErr := cs.LoadRetentionState(ctx)
+			if retErr != nil {
+				return Result{Kind: t.Kind, Fence: t.Fence, Err: retErr, StoreRetention: &StoreRetentionResult{ThroughSeq: payload.ThroughSeq, BlockedReason: ch.RetentionBlockedLEOLag}}
+			}
+			return Result{
+				Kind:  t.Kind,
+				Fence: t.Fence,
+				StoreRetention: &StoreRetentionResult{
+					ThroughSeq:                  payload.ThroughSeq,
+					LocalRetentionThroughSeq:    retention.LocalRetentionThroughSeq,
+					PhysicalRetentionThroughSeq: retention.PhysicalRetentionThroughSeq,
+					RetainedMaxSeq:              retention.RetainedMaxSeq,
+					StoreLEO:                    storeLEO,
+					StoreCheckpointHW:           storeCheckpointHW,
+					BlockedReason:               ch.RetentionBlockedLEOLag,
+					TrimAllowed:                 false,
+					TrimSkippedSafe:             true,
+				},
+			}
+		case initial.CheckpointHW < payload.ThroughSeq:
+			blockedReason = ch.RetentionBlockedCheckpointLag
+		default:
+			trimAllowed = true
+			blockedReason = ""
+		}
+	}
+
 	retainedMaxSeq, err := cs.AdoptRetentionBoundary(ctx, payload.ThroughSeq, ch.RetentionCursorCommitted)
 	if err != nil {
-		return Result{Kind: t.Kind, Fence: t.Fence, Err: err, StoreRetention: &StoreRetentionResult{ThroughSeq: payload.ThroughSeq, BlockedReason: payload.BlockedReason}}
+		return Result{Kind: t.Kind, Fence: t.Fence, Err: err, StoreRetention: &StoreRetentionResult{ThroughSeq: payload.ThroughSeq, BlockedReason: blockedReason}}
 	}
 	result := StoreRetentionResult{
-		ThroughSeq:      payload.ThroughSeq,
-		RetainedMaxSeq:  retainedMaxSeq,
-		BlockedReason:   payload.BlockedReason,
-		TrimAllowed:     payload.TrimAllowed,
-		TrimSkippedSafe: !payload.TrimAllowed,
+		ThroughSeq:        payload.ThroughSeq,
+		RetainedMaxSeq:    retainedMaxSeq,
+		StoreLEO:          storeLEO,
+		StoreCheckpointHW: storeCheckpointHW,
+		BlockedReason:     blockedReason,
+		TrimAllowed:       trimAllowed,
+		TrimSkippedSafe:   !trimAllowed,
 	}
-	if payload.TrimAllowed {
+	if trimAllowed {
 		trimmed, trimErr := cs.TrimMessagesThrough(ctx, payload.ThroughSeq, payload.Options)
 		if trimErr != nil {
 			return Result{Kind: t.Kind, Fence: t.Fence, Err: trimErr, StoreRetention: &result}

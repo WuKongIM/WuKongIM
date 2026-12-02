@@ -54,7 +54,9 @@ typed bounded workers and returns as `EventWorkerResult`.
   completes directly from its exact quorum-commit receipt, without hot-path
   PullHint or AckOffset signals. Metadata projects ISR voters separately from
   non-voting replica learners into the native replication owner.
-  Retention ISR safety uses the installed authority's quorum durable proofs; unproven voters block trim.
+  Retention ISR safety uses the installed authority's quorum durable proofs; unproven voters fail closed (`0`).
+  Multi-replica durable-quorum leader physical trim additionally requires all ISR voters' checkpointed `Committed >= throughSeq` (`minISRCommittedOffset`), preventing tail proposal deletion before followers persist commit checkpoints.
+  Loaded durable-quorum followers whose store state lags in memory recheck durable `LEO` and `CheckpointHW` inside `TaskStoreRetention` (`VerifyStoreCheckpoint`) before blocking physical trim, keeping `ApplyRetentionBoundary` non-blocking while reflecting `ExchangeServer` progress.
   Quorum completions do not populate the legacy recent-record cache; any
   compatibility pull falls back to the durable store on a cache miss.
 - One loaded runtime has one lifecycle controller. Hot follower replication

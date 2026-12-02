@@ -138,7 +138,7 @@ func (r *Reactor) submitStoreCheckpoint(ctx context.Context, channelID ch.Channe
 	})
 }
 
-func (r *Reactor) submitStoreRetention(ctx context.Context, channelID ch.ChannelID, fence ch.Fence, req ch.RetentionApplyRequest, trimAllowed bool, blockedReason string) error {
+func (r *Reactor) submitStoreRetention(ctx context.Context, channelID ch.ChannelID, fence ch.Fence, req ch.RetentionApplyRequest, trimAllowed bool, blockedReason string, verifyStoreCheckpoint bool) error {
 	if r.cfg.Pools == nil {
 		return ch.ErrInvalidConfig
 	}
@@ -147,10 +147,11 @@ func (r *Reactor) submitStoreRetention(ctx context.Context, channelID ch.Channel
 		Fence:   fence,
 		Context: ctx,
 		StoreRetention: &worker.StoreRetentionTask{
-			ChannelID:     channelID,
-			ThroughSeq:    req.ThroughSeq,
-			TrimAllowed:   trimAllowed,
-			BlockedReason: blockedReason,
+			ChannelID:             channelID,
+			ThroughSeq:            req.ThroughSeq,
+			TrimAllowed:           trimAllowed,
+			BlockedReason:         blockedReason,
+			VerifyStoreCheckpoint: verifyStoreCheckpoint,
 			Options: store.RetentionTrimOptions{
 				MaxMessages: req.Options.MaxTrimMessages,
 				MaxBytes:    req.Options.MaxTrimBytes,

@@ -316,13 +316,15 @@ type Service struct {
 	replicaStore replication.ReplicaStore
 	// replicaCommitRefresh propagates only an installed native sequencer frontier.
 	replicaCommitRefresh replication.CommittedReplicaRefresher
-	runtime              channelRuntime
-	localNode            ch.NodeID
-	metaSource           ChannelMetaSource
-	ensurer              ChannelMetaEnsurer
-	forward              ForwardClient
-	store                channelstore.Factory
-	metaCache            channelMetaCache
+	// retentionProber performs bounded read-only ISR probes for hot/cold retention.
+	retentionProber replication.RetentionProber
+	runtime         channelRuntime
+	localNode       ch.NodeID
+	metaSource      ChannelMetaSource
+	ensurer         ChannelMetaEnsurer
+	forward         ForwardClient
+	store           channelstore.Factory
+	metaCache       channelMetaCache
 	// metaApplyLocks serialize complete application only for the same Channel.
 	// Shard guards never remain held across runtime activation or recovery.
 	metaApplyLocks [channelMetaApplyLockCount]channelMetaApplyShard
@@ -389,7 +391,8 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	ensurer, _ := cfg.MetaSource.(ChannelMetaEnsurer)
 	commitRefresh, _ := cfg.QuorumLog.(replication.CommittedReplicaRefresher)
-	return &Service{willReceiptReads: make(chan struct{}, willReceiptConcurrent), mqttConsumerReads: make(chan struct{}, mqttConsumerConcurrent), mqttRepairReceivers: make(chan struct{}, mqttRepairConcurrent), mqttRepairDonors: make(chan struct{}, mqttRepairConcurrent), mqttCopyCoordinators: make(chan struct{}, mqttCopyConcurrent), mqttCopyReceivers: make(chan struct{}, mqttCopyConcurrent), persistedReads: make(chan struct{}, persistedConversationReadBatches), replicaStore: replicaStore, replicaCommitRefresh: commitRefresh, runtime: combined, localNode: cfg.LocalNode, metaSource: cfg.MetaSource, ensurer: ensurer, forward: cfg.Forward, store: cfg.Store, observer: cfg.Observer, migration: cfg.MigrationStore, goroutines: cfg.Goroutines, metaCache: channelMetaCache{canReload: appendMetaReloadability(cfg.MetaSource)}}, nil
+	retentionProber, _ := cfg.QuorumLog.(replication.RetentionProber)
+	return &Service{willReceiptReads: make(chan struct{}, willReceiptConcurrent), mqttConsumerReads: make(chan struct{}, mqttConsumerConcurrent), mqttRepairReceivers: make(chan struct{}, mqttRepairConcurrent), mqttRepairDonors: make(chan struct{}, mqttRepairConcurrent), mqttCopyCoordinators: make(chan struct{}, mqttCopyConcurrent), mqttCopyReceivers: make(chan struct{}, mqttCopyConcurrent), persistedReads: make(chan struct{}, persistedConversationReadBatches), replicaStore: replicaStore, replicaCommitRefresh: commitRefresh, retentionProber: retentionProber, runtime: combined, localNode: cfg.LocalNode, metaSource: cfg.MetaSource, ensurer: ensurer, forward: cfg.Forward, store: cfg.Store, observer: cfg.Observer, migration: cfg.MigrationStore, goroutines: cfg.Goroutines, metaCache: channelMetaCache{canReload: appendMetaReloadability(cfg.MetaSource)}}, nil
 }
 
 // Runtime returns the Channel public cluster surface.

@@ -406,3 +406,107 @@ func (s *recordingRemoteRetentionService) AdvanceMessageRetention(_ context.Cont
 	s.req = req
 	return s.result, s.err
 }
+
+type recordingEvaluatorRetentionNode struct {
+	recordingRetentionNode
+	evalCalls   int
+	evalDryRun  bool
+	evalView    channelruntime.RetentionView
+	evalLatest  uint64
+	evalErr     error
+	notifyCalls int
+	notifyID    channelruntime.ChannelID
+	notifySeq   uint64
+}
+
+func (n *recordingEvaluatorRetentionNode) EvaluateChannelRetention(_ context.Context, _ metadb.ChannelRuntimeMeta, _ uint64, dryRun bool) (channelruntime.RetentionView, uint64, error) {
+	n.evalCalls++
+	n.evalDryRun = dryRun
+	return n.evalView, n.evalLatest, n.evalErr
+}
+
+func (n *recordingEvaluatorRetentionNode) NotifyChannelRetentionAdvanced(_ context.Context, id channelruntime.ChannelID, throughSeq uint64) {
+	n.notifyCalls++
+	n.notifyID = id
+	n.notifySeq = throughSeq
+}
+
+func TestManagementMessageRetentionStatusWriteFenceErrorsAndEvaluatorDelegation(t *testing.T) {
+	for _, status := range []channelruntime.Status{channelruntime.StatusDeleting, channelruntime.StatusDeleted} {
+		node := &recordingEvaluatorRetentionNode{
+			recordingRetentionNode: recordingRetentionNode{
+				nodeID: 7,
+				meta: func() metadb.ChannelRuntimeMeta {
+					m := localRetentionMeta("room-del", 2, 7)
+					m.Status = uint8(status)
+					return m
+				}(),
+			},
+		}
+		_, err := NewManagementMessageRetentionOperator(node).AdvanceMessageRetention(context.Background(), managementusecase.AdvanceMessageRetentionRequest{
+			ChannelID: "room-del", ChannelType: 2, ThroughSeq: 1,
+		})
+		if !errors.Is(err, metadb.ErrNotFound) {
+			t.Fatalf("status=%v error = %v, want ErrNotFound", status, err)
+		}
+	}
+
+	creating := localRetentionMeta("room-creating", 2, 7)
+	creating.Status = uint8(channelruntime.StatusCreating)
+	_, err := NewManagementMessageRetentionOperator(&recordingRetentionNode{nodeID: 7, meta: creating}).
+		AdvanceMessageRetention(context.Background(), managementusecase.AdvanceMessageRetentionRequest{ChannelID: "room-creating", ChannelType: 2, ThroughSeq: 1})
+	if !errors.Is(err, channelappend.ErrRouteNotReady) {
+		t.Fatalf("creating error = %v, want ErrRouteNotReady", err)
+	}
+
+	// WriteFence blocks !DryRun with ErrRouteNotReady, while DryRun still evaluates.
+	fenced := localRetentionMeta("room-fenced", 2, 7)
+	fenced.WriteFenceToken = "migration-1"
+	fenced.WriteFenceVersion = 2
+	fenced.WriteFenceReason = uint8(channelruntime.WriteFenceReasonLeaderTransfer)
+	fencedNode := &recordingEvaluatorRetentionNode{
+		recordingRetentionNode: recordingRetentionNode{nodeID: 7, meta: fenced},
+		evalView:               channelruntime.RetentionView{HW: 5, CheckpointHW: 5, MinISRMatchOffset: 5},
+		evalLatest:             5,
+	}
+	op := NewManagementMessageRetentionOperator(fencedNode)
+	_, err = op.AdvanceMessageRetention(context.Background(), managementusecase.AdvanceMessageRetentionRequest{
+		ChannelID: "room-fenced", ChannelType: 2, ThroughSeq: 3, DryRun: false,
+	})
+	if !errors.Is(err, channelappend.ErrRouteNotReady) || fencedNode.evalCalls != 0 {
+		t.Fatalf("fenced !DryRun = (%v, evalCalls=%d), want ErrRouteNotReady and 0 evalCalls", err, fencedNode.evalCalls)
+	}
+	dryResp, err := op.AdvanceMessageRetention(context.Background(), managementusecase.AdvanceMessageRetentionRequest{
+		ChannelID: "room-fenced", ChannelType: 2, ThroughSeq: 3, DryRun: true,
+	})
+	if err != nil || dryResp.Status != managementusecase.MessageRetentionStatusWouldAdvance || fencedNode.evalCalls != 1 || fencedNode.notifyCalls != 0 {
+		t.Fatalf("fenced DryRun = (%+v, %v, eval=%d, notify=%d)", dryResp, err, fencedNode.evalCalls, fencedNode.notifyCalls)
+	}
+
+	// ErrBackpressured / ErrTooManyChannels must map to ErrMessageRetentionUnavailable (503).
+	for _, evalErr := range []error{channelruntime.ErrBackpressured, channelruntime.ErrTooManyChannels} {
+		errNode := &recordingEvaluatorRetentionNode{
+			recordingRetentionNode: recordingRetentionNode{nodeID: 7, meta: localRetentionMeta("room-bp", 2, 7)},
+			evalErr:                evalErr,
+		}
+		_, err := NewManagementMessageRetentionOperator(errNode).AdvanceMessageRetention(context.Background(), managementusecase.AdvanceMessageRetentionRequest{
+			ChannelID: "room-bp", ChannelType: 2, ThroughSeq: 1,
+		})
+		if !errors.Is(err, managementusecase.ErrMessageRetentionUnavailable) {
+			t.Fatalf("evalErr=%v mapped to %v, want ErrMessageRetentionUnavailable", evalErr, err)
+		}
+	}
+
+	// Evaluator delegation: !DryRun triggers NotifyChannelRetentionAdvanced after CAS succeeds.
+	advNode := &recordingEvaluatorRetentionNode{
+		recordingRetentionNode: recordingRetentionNode{nodeID: 7, meta: localRetentionMeta("room-adv", 2, 7)},
+		evalView:               channelruntime.RetentionView{HW: 5, CheckpointHW: 0, MinISRMatchOffset: 5},
+		evalLatest:             5,
+	}
+	advResp, err := NewManagementMessageRetentionOperator(advNode).AdvanceMessageRetention(context.Background(), managementusecase.AdvanceMessageRetentionRequest{
+		ChannelID: "room-adv", ChannelType: 2, ThroughSeq: 4, DryRun: false,
+	})
+	if err != nil || advResp.Status != managementusecase.MessageRetentionStatusAdvanced || advNode.notifyCalls != 1 || advNode.notifySeq != 4 || advNode.notifyID.ID != "room-adv" {
+		t.Fatalf("advResp=%+v err=%v notifyCalls=%d notifySeq=%d", advResp, err, advNode.notifyCalls, advNode.notifySeq)
+	}
+}

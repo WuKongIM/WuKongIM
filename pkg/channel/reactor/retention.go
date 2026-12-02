@@ -98,7 +98,14 @@ func (r *Reactor) handleApplyRetentionBoundary(event Event) {
 		event.Future.Complete(Result{RetentionApply: retentionNoopResult(rc.state, req)})
 		return
 	}
-	trimAllowed, blockedReason := retentionTrimDecision(rc.state, req.ThroughSeq, r.quorumDurableMatches(rc))
+	enforceCommitted := r.cfg.QuorumLog != nil && rc.quorumAuthority.ID != (replication.AuthorityID{})
+	trimAllowed, blockedReason := retentionTrimDecision(rc.state, req.ThroughSeq, r.quorumDurableMatches(rc), r.quorumCommittedMatches(rc), enforceCommitted)
+	verifyStoreCheckpoint := r.cfg.QuorumLog != nil &&
+		rc.state.Role == ch.RoleFollower &&
+		!trimAllowed &&
+		(blockedReason == ch.RetentionBlockedHWLag ||
+			blockedReason == ch.RetentionBlockedCheckpointLag ||
+			blockedReason == ch.RetentionBlockedLEOLag)
 	opID := event.OpID
 	if opID == 0 {
 		opID = r.nextOpID()
@@ -116,11 +123,11 @@ func (r *Reactor) handleApplyRetentionBoundary(event Event) {
 		event.Future.Complete(Result{Err: err})
 		return
 	}
-	if blockedReason == ch.RetentionBlockedCheckpointLag {
+	if !verifyStoreCheckpoint && blockedReason == ch.RetentionBlockedCheckpointLag {
 		r.trySubmitRetentionCheckpoint(ctx, rc, req.ThroughSeq)
 	}
 	fence := ch.Fence{ChannelKey: rc.state.Key, Generation: rc.state.Generation, Epoch: rc.state.Epoch, LeaderEpoch: rc.state.LeaderEpoch, OpID: opID}
-	if err := r.submitStoreRetention(ctx, rc.state.ID, fence, req, trimAllowed, blockedReason); err != nil {
+	if err := r.submitStoreRetention(ctx, rc.state.ID, fence, req, trimAllowed, blockedReason, verifyStoreCheckpoint); err != nil {
 		delete(rc.retentionWaiters, opID)
 		event.Future.Complete(Result{Err: err})
 	}
@@ -191,6 +198,15 @@ func (r *Reactor) handleStoreRetentionResult(result worker.Result) {
 	if stored.RetainedMaxSeq > rc.state.LEO {
 		rc.state.LEO = stored.RetainedMaxSeq
 	}
+	if stored.StoreLEO > rc.state.LEO {
+		rc.state.LEO = stored.StoreLEO
+	}
+	if stored.StoreCheckpointHW > rc.state.CheckpointHW {
+		rc.state.CheckpointHW = stored.StoreCheckpointHW
+	}
+	if stored.StoreCheckpointHW > rc.state.HW {
+		rc.state.HW = stored.StoreCheckpointHW
+	}
 	apply := ch.RetentionApplyResult{
 		ChannelID:                   rc.state.ID,
 		ThroughSeq:                  stored.ThroughSeq,
@@ -204,7 +220,7 @@ func (r *Reactor) handleStoreRetentionResult(result worker.Result) {
 	if apply.ThroughSeq == 0 {
 		apply.ThroughSeq = waiter.throughSeq
 	}
-	if apply.BlockedReason == "" {
+	if apply.BlockedReason == "" && !stored.TrimAllowed {
 		apply.BlockedReason = waiter.blockedReason
 	}
 	future.Complete(Result{RetentionApply: apply})
@@ -243,7 +259,13 @@ func retentionViewFromChannel(rc *runtimeChannel, proofs map[ch.NodeID]uint64) c
 	}
 }
 
-func retentionTrimDecision(state *machine.ChannelState, throughSeq uint64, proofs map[ch.NodeID]uint64) (bool, string) {
+func retentionTrimDecision(
+	state *machine.ChannelState,
+	throughSeq uint64,
+	proofs map[ch.NodeID]uint64,
+	committedProofs map[ch.NodeID]uint64,
+	enforceCommitted bool,
+) (bool, string) {
 	if state == nil || throughSeq == 0 {
 		return false, ch.RetentionBlockedLEOLag
 	}
@@ -262,20 +284,23 @@ func retentionTrimDecision(state *machine.ChannelState, throughSeq uint64, proof
 	if state.Role == ch.RoleLeader && throughSeq > minISRMatchOffset(state, proofs) {
 		return false, ch.RetentionBlockedMinISRLag
 	}
+	if state.Role == ch.RoleLeader && enforceCommitted && len(state.ISR) > 1 && throughSeq > minISRCommittedOffset(state, committedProofs) {
+		return false, ch.RetentionBlockedMinISRLag
+	}
 	return true, ""
 }
 
 // minISRMatchOffset is the lowest position every ISR member is known to hold.
 // Legacy replication learns followers from ACKs; durable quorum learns them
 // only from proofs (a round reaches a write quorum in the foreground), so a
-// follower counts as the higher of the two and is unknown without either.
+// follower counts as the higher of the two and is unknown (0) without either.
 func minISRMatchOffset(state *machine.ChannelState, proofs map[ch.NodeID]uint64) uint64 {
 	if state == nil || len(state.ISR) == 0 {
 		return 0
 	}
 	var min uint64
 	for i, node := range state.ISR {
-		match := state.RetentionThroughSeq
+		var match uint64
 		if node == state.LocalNode {
 			match = state.LEO
 		} else if progress, ok := state.Progress[node]; ok {
@@ -288,6 +313,27 @@ func minISRMatchOffset(state *machine.ChannelState, proofs map[ch.NodeID]uint64)
 		}
 		if i == 0 || match < min {
 			min = match
+		}
+	}
+	return min
+}
+
+// minISRCommittedOffset is the lowest checkpointed committed position proven
+// across every ISR member for multi-replica durable-quorum leader trim safety.
+func minISRCommittedOffset(state *machine.ChannelState, committedProofs map[ch.NodeID]uint64) uint64 {
+	if state == nil || len(state.ISR) == 0 {
+		return 0
+	}
+	var min uint64
+	for i, node := range state.ISR {
+		var committed uint64
+		if node == state.LocalNode {
+			committed = state.CheckpointHW
+		} else if proven, ok := committedProofs[node]; ok {
+			committed = proven
+		}
+		if i == 0 || committed < min {
+			min = committed
 		}
 	}
 	return min
@@ -339,4 +385,21 @@ func (r *Reactor) quorumDurableMatches(rc *runtimeChannel) map[ch.NodeID]uint64 
 		return nil
 	}
 	return through
+}
+
+// quorumCommittedMatches returns per-voter committed checkpoint proofs for rc's
+// installed authority, or nil when unsupported, uninstalled, or stale.
+func (r *Reactor) quorumCommittedMatches(rc *runtimeChannel) map[ch.NodeID]uint64 {
+	if r == nil || rc == nil || rc.state == nil || rc.quorumAuthority.ID == (replication.AuthorityID{}) {
+		return nil
+	}
+	reader, ok := r.cfg.QuorumLog.(replication.DurableCommittedProgressReader)
+	if !ok {
+		return nil
+	}
+	authority, committed, loaded := reader.DurableCommittedProgress(rc.state.Key)
+	if !loaded || authority != rc.quorumAuthority.ID {
+		return nil
+	}
+	return committed
 }

@@ -27,6 +27,11 @@ type messageRetentionRPCNode interface {
 	CallRPC(context.Context, uint64, uint8, []byte) ([]byte, error)
 }
 
+type retentionEvaluatorNode interface {
+	EvaluateChannelRetention(ctx context.Context, meta metadb.ChannelRuntimeMeta, requestedThroughSeq uint64, dryRun bool) (channelruntime.RetentionView, uint64, error)
+	NotifyChannelRetentionAdvanced(ctx context.Context, id channelruntime.ChannelID, throughSeq uint64)
+}
+
 // ManagementMessageRetentionOperator advances channel message retention through Slot metadata.
 type ManagementMessageRetentionOperator struct {
 	node   MessageRetentionNode
@@ -61,9 +66,18 @@ func (o *ManagementMessageRetentionOperator) AdvanceMessageRetention(ctx context
 	if err != nil {
 		return managementusecase.AdvanceMessageRetentionResponse{}, mapMessageRetentionError(err)
 	}
+	if meta.Status == uint8(channelruntime.StatusDeleting) || meta.Status == uint8(channelruntime.StatusDeleted) {
+		return managementusecase.AdvanceMessageRetentionResponse{}, metadb.ErrNotFound
+	}
+	if meta.Status != 0 && meta.Status != uint8(channelruntime.StatusActive) {
+		return managementusecase.AdvanceMessageRetentionResponse{}, channelappend.ErrRouteNotReady
+	}
 	current := meta.RetentionThroughSeq
 	if req.ThroughSeq <= current {
 		return retentionResponse(req, current, managementusecase.MessageRetentionStatusNoop, managementusecase.MessageRetentionBlockedReasonCurrentBoundary), nil
+	}
+	if !req.DryRun && meta.WriteFenceToken != "" {
+		return managementusecase.AdvanceMessageRetentionResponse{}, channelappend.ErrRouteNotReady
 	}
 	if meta.Leader == 0 {
 		return managementusecase.AdvanceMessageRetentionResponse{}, channelappend.ErrRouteNotReady
@@ -76,13 +90,24 @@ func (o *ManagementMessageRetentionOperator) AdvanceMessageRetention(ctx context
 	}
 
 	channelID := channelruntime.ChannelID{ID: req.ChannelID, Type: uint8(req.ChannelType)}
-	view, err := o.node.ChannelRetentionView(ctx, channelID)
-	if err != nil {
-		return managementusecase.AdvanceMessageRetentionResponse{}, mapMessageRetentionError(err)
-	}
-	latestSeq, err := o.latestCommittedSeq(ctx, req, current)
-	if err != nil {
-		return managementusecase.AdvanceMessageRetentionResponse{}, err
+	var (
+		view      channelruntime.RetentionView
+		latestSeq uint64
+	)
+	if evalNode, ok := o.node.(retentionEvaluatorNode); ok {
+		view, latestSeq, err = evalNode.EvaluateChannelRetention(ctx, meta, req.ThroughSeq, req.DryRun)
+		if err != nil {
+			return managementusecase.AdvanceMessageRetentionResponse{}, mapMessageRetentionError(err)
+		}
+	} else {
+		view, err = o.node.ChannelRetentionView(ctx, channelID)
+		if err != nil {
+			return managementusecase.AdvanceMessageRetentionResponse{}, mapMessageRetentionError(err)
+		}
+		latestSeq, err = o.latestCommittedSeq(ctx, req, current)
+		if err != nil {
+			return managementusecase.AdvanceMessageRetentionResponse{}, err
+		}
 	}
 	safeSeq, blockedReason := retentionSafeBoundary(req.ThroughSeq, latestSeq, view)
 	if safeSeq < req.ThroughSeq {
@@ -110,6 +135,9 @@ func (o *ManagementMessageRetentionOperator) AdvanceMessageRetention(ctx context
 	}
 	if err := o.node.AdvanceChannelRetentionThroughSeq(ctx, advance); err != nil {
 		return managementusecase.AdvanceMessageRetentionResponse{}, mapMessageRetentionError(err)
+	}
+	if evalNode, ok := o.node.(retentionEvaluatorNode); ok {
+		evalNode.NotifyChannelRetentionAdvanced(ctx, channelID, safeSeq)
 	}
 	return retentionResponse(req, safeSeq, managementusecase.MessageRetentionStatusAdvanced, managementusecase.MessageRetentionBlockedReasonNone), nil
 }
@@ -188,6 +216,9 @@ func mapMessageRetentionError(err error) error {
 	}
 	if errors.Is(err, metadb.ErrStaleMeta) {
 		return errors.Join(channelappend.ErrStaleRoute, err)
+	}
+	if appendErrorMatches(err, channelruntime.ErrBackpressured) || appendErrorMatches(err, channelruntime.ErrTooManyChannels) || errors.Is(err, channelappend.ErrBackpressured) {
+		return errors.Join(managementusecase.ErrMessageRetentionUnavailable, err)
 	}
 	return mapAppendError(err)
 }

@@ -42,8 +42,7 @@ committed progress, retention, lifecycle, and synchronous reactor facades.
 3. Committed reads expose only HW-covered records above the logical retention
    floor. Runtime probes distinguish a loaded Leader from completed quorum
    recovery, including when a durable write fence permits only reads. Optional
-   physical trim runs later when all local and replica safety
-   watermarks cover that boundary; durable-quorum ISR coverage comes from per-voter durable proofs (`DurableProgressReader`).
+   physical trim runs when local and ISR watermarks cover that boundary; durable-quorum ISR safety comes from dual `(Durable, Committed)` proofs (`DurableProgressReader` / `DurableCommittedProgressReader`), seeded on `Install`, repair, and read-only `RetentionProber` probes (including cold unloaded channels without consuming `MaxChannels`).
 
 ## Invariants and Failure Semantics
 
