@@ -1,64 +1,194 @@
 <p align="center">
-  <img src="./resources/images/logo.png" alt="WuKongIM logo" height="64">
+  <a href="https://demo.githubim.com/">
+    <img src="./resources/readme/wukongim-hero.webp" alt="WuKongIM — One binary. Your entire real-time messaging core." width="100%">
+  </a>
 </p>
 
-<h1 align="center">WuKongIM</h1>
+<h2 align="center">One binary. Your entire real-time messaging core.</h2>
 
 <p align="center">
-  <strong>Real-time messaging. Your infrastructure. Your product.</strong><br>
-  Open-source messaging for chat, notifications, and AI conversations.<br>
-  Built-in storage and clustering. No external database, cache, or message queue required.
-</p>
-
-<p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="https://demo.githubim.com/">Demo home</a> ·
-  <a href="#built-with-wukongim">Showcase</a> ·
-  <a href="https://docs.githubim.com/en/">Documentation</a> ·
-  <a href="./README_CN.md">简体中文</a>
+  Open-source, self-hosted real-time messaging for <strong>chat, AI streaming, Agent workflows, customer support, live rooms, and IoT</strong>.<br>
+  Built-in Pebble storage, 256-slot Raft clustering, and embedded observability — <strong>no MySQL, Redis, Kafka, or Etcd required.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/WuKongIM/WuKongIM/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-2EA44F?style=flat-square" alt="v3.0.0"></a>
+  <a href="https://github.com/WuKongIM/WuKongIM/stargazers"><img src="https://img.shields.io/github/stars/WuKongIM/WuKongIM?style=flat-square&color=FF7E52&logo=github" alt="GitHub Stars"></a>
   <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
+  <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multi-arch"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
+  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/Live%20Demo-6%20Scenarios-FF6B42?style=flat-square" alt="6 Live Demos"></a>
 </p>
 
 <p align="center">
-  <img src="./resources/readme/wukongim-hero.webp" alt="WuKongIM — real-time chat, notifications, and AI messaging" width="100%">
+  <a href="https://demo.githubim.com/"><strong>Try 6 Live Demos ↗</strong></a> ·
+  <a href="#quick-start-30-seconds">Quick Start</a> ·
+  <a href="#why-wukongim">Architecture</a> ·
+  <a href="https://docs.githubim.com/en/">Documentation</a> ·
+  <a href="https://docs.githubim.com/v3">v3.0.0 Launch</a> ·
+  <a href="./README_CN.md">简体中文</a>
 </p>
 
-WuKongIM handles connections, message storage, synchronization, presence, and online delivery. Build your own experience on top: personal and group chat, customer support, application notifications, or streaming AI replies. Your application owns the UI, accounts, and business rules.
+> [!TIP]
+> **WuKongIM v3.0.0 is now generally available.** Upgrading from v2 or an earlier v3 beta? Read the [upgrade & offline migration guide](https://docs.githubim.com/en/server/operations/upgrade-and-migration/) (`wkcli migrate`).
+
+---
+
+## See It in Action
+
+Explore **six live end-to-end scenarios** running on a real WuKongIM cluster at **[demo.githubim.com](https://demo.githubim.com/)** — zero installation, zero LLM API key required. Click any preview to try it in your browser.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/streamdemo/"><img src="./resources/readme/stream-demo.webp" alt="AI Streaming Replies Demo" width="100%"></a><br>
+      <strong>AI Streaming Replies</strong> · <a href="https://demo.githubim.com/streamdemo/">Live Demo ↗</a> · <a href="./demo/streamdemo/README.md">Source</a><br>
+      Incremental LLM output over durable channels with mid-stream cancel, error boundaries, and reconnect recovery.
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/agentdemo/"><img src="./resources/readme/agent-demo.webp" alt="Agent Tool Calling and Confirmation Demo" width="100%"></a><br>
+      <strong>Agent Task Assistant</strong> · <a href="https://demo.githubim.com/agentdemo/">Live Demo ↗</a> · <a href="./demo/agentdemo/README.md">Source</a><br>
+      Live tool-call traces, human-in-the-loop approval cards, pause, and cancel — synced across devices and durably audited.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/supportdemo/"><img src="./resources/readme/support-demo.webp" alt="Customer Support AI and Human Takeover Demo" width="100%"></a><br>
+      <strong>Customer Support Desk</strong> · <a href="https://demo.githubim.com/supportdemo/">Live Demo ↗</a> · <a href="./demo/supportdemo/README.md">Source</a><br>
+      AI first-response with seamless handoff to human agents, preserving full visitor context across isolated channels.
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/livedemo/"><img src="./resources/readme/live-demo.webp" alt="Live Product Launch Barrage Demo" width="100%"></a><br>
+      <strong>Live Room &amp; Barrage</strong> · <a href="https://demo.githubim.com/livedemo/">Live Demo ↗</a> · <a href="./demo/livedemo/README.md">Source</a><br>
+      Transient real-time barrage, burst likes, pinned host notices, per-room mute moderation, and snapshot reconnect recovery.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/mqttdemo/"><img src="./resources/readme/mqtt-demo.webp" alt="MQTT 5 Smart Store IoT and IM Demo" width="100%"></a><br>
+      <strong>MQTT 5 Smart Store (IoT × IM)</strong> · <a href="https://demo.githubim.com/mqttdemo/">Live Demo ↗</a> · <a href="./demo/mqttdemo/README.md">Source</a><br>
+      Freezer alarms, remote commands, QoS 1 receipts, offline session backlog, and direct IM colleague collaboration on one cluster.
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/demo/"><img src="./resources/readme/chat-demo-en.png" alt="Direct and Group Chat Demo" width="100%"></a><br>
+      <strong>Direct &amp; Group Chat</strong> · <a href="https://demo.githubim.com/demo/">Live Demo ↗</a> · <a href="./demo/chatdemo/README.md">Source</a><br>
+      Ordered delivery, edits, multi-device sessions, and offline history recovery (also responsive on <a href="./resources/readme/chat-demo-mobile-cn.webp">mobile</a>).
+    </td>
+  </tr>
+</table>
+
+---
 
 ## Why WuKongIM?
 
-| Capability | What it gives you |
+Most teams either pay recurring per-MAU SaaS bills with vendor lock-in, or stitch together MySQL, Redis, Kafka, Etcd, custom sync workers, and monitoring stacks just to ship reliable messaging.
+
+**WuKongIM collapses the entire messaging core into one self-hosted Go binary.**
+
+<p align="center">
+  <img src="./resources/readme/architecture-en.svg" alt="WuKongIM v3 Single-Binary Architecture — zero external dependencies" width="100%">
+</p>
+
+### Built for Production Scale
+
+| Pillar | What You Get Out of the Box |
 | --- | --- |
-| **Self-contained messaging core** | Built-in message, metadata, and replication storage; fewer services to deploy and operate. |
-| **One cluster model** | Start with a single-node cluster, then deploy multiple nodes using the same messaging model. 256 hash slots by default. |
-| **Messaging building blocks** | Per-channel ordering, offline synchronization, multi-device sessions, and personal, group, or custom channels. |
-| **Tools you can use immediately** | Six runnable demos, an embedded Manager, metrics, diagnostics, and backup tools. |
+| **Zero External Middleware** | Built-in Pebble message/metadata storage, Raft replication, and online backup/restore. No database, cache, or MQ to operate. |
+| **One Cluster Model (1 → N)** | A single-node cluster executes the exact same 256-hash-slot Raft path as a multi-node cluster. Add or drain nodes online without rewriting business logic. |
+| **100k-Member Group Ready** | Multicore `gnet` gateway, bounded backpressure queues, durable Channel Authority Promises, and per-channel ordered delivery with offline sync. |
+| **AI & Multi-Protocol Native** | Binary WKProto (TCP / WS / WSS), JSON-RPC, durable incremental AI streams (`POST /message/event`), MQTT 5 (preview), HTTP API, and sync `before_send` Webhooks. |
+| **Extensible & Observable** | Hot-reload sandboxed `.wkp` plugins, embedded Web Manager, bundled Prometheus, unified `wkcli` (`top`, `bench`, `db`, `migrate`), and read-only Operations MCP. |
+| **100% Ownership** | Apache 2.0 licensed. Your app keeps full ownership of UI, accounts, permissions, and data. |
 
-> [!NOTE]
-> **WuKongIM v3.0.0 is now generally available.** Review the [upgrade & migration guide](https://docs.githubim.com/en/server/operations/upgrade-and-migration/) before upgrading from v2 or an earlier v3 beta; check installed packages with `wukongim version`.
+### Verified Performance Baseline
 
-## Built with WuKongIM
+From our reproducible three-process local acceptance gate (**3 nodes · 3 replicas · 256 hash slots · 5,000 channels · 30-minute sustained load**):
 
-### TangSengDaoDao · 唐僧叨叨
+| Metric | Measured Result |
+| --- | --- |
+| Sustained throughput | **4,499.7 msg/s** (**8.1M** SENDs / **16.2M** deliveries) |
+| Tail latency (P99) | **379 ms** SENDACK · **320 ms** RECV |
+| Admission / rejection errors | **0** (continuous process, full drain) |
+| Aggregate 3-node heap | **< 859 MB** |
+| Large group acceptance | **100,000-member group** gate passed |
 
-**An open-source, self-hosted messaging application.** TangSengDaoDao provides chat applications for iOS, Android, Web, Windows, macOS, and Ubuntu Linux, helping enterprises run their own messaging service.
+> Results reflect the recorded hardware and revision in the [full acceptance report](./docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md). Benchmark your own hardware and workload anytime with [`wkcli bench`](./cmd/wkcli/internal/benchmark/README.md).
 
-WuKongIM powers its persistent connections, message delivery, and storage. TangSengDaoDao builds the product experience on top, including chat interfaces, contacts, groups, and other business features—a concrete example of using WuKongIM as the messaging core of a complete application.
+---
 
-[Website](https://tsdaodao.com/) · [Source code and architecture](https://github.com/TangSengDaoDao/TangSengDaoDaoServer)
+## Quick Start (30 Seconds)
 
-## Quick start
+Pick the fastest way to spin up a **single-node cluster** (256 hash slots, embedded Manager, and Chat Demo included):
 
-Open the **[Demo home page](https://demo.githubim.com/)** to try all six demos in your browser: chat, streaming replies, customer support, Agent, MQTT smart store, and live product launch. To run them on your own computer, follow the steps below.
+### Option 1: Linux Package (APT / DNF)
 
-### 1. Run the demos on your computer
+Signed stable repositories for **Ubuntu 24.04**, **Debian 13**, **Rocky Linux 9**, **AlmaLinux 9**, and **RHEL 9** (`amd64/x86_64`). No Go required.
 
-Requires **Go 1.26+**, **Node.js 22.12+ or 20.19+**, and **npm**. From a fresh checkout:
+```bash
+# Ubuntu / Debian (see below for Rocky / Alma / RHEL 9)
+curl -fsSL https://packages.githubim.com/repo | sudo sh
+sudo apt update && sudo apt install -y wukongim
+
+# Initialize secure config (save the printed Manager password), start & verify
+sudo wukongim init
+sudo systemctl enable --now wukongim
+curl --fail http://127.0.0.1:5001/readyz
+```
+
+Once `{"ready":true}` returns, open **Chat Demo** at `http://127.0.0.1:5001/demo/?lang=en` and **Manager** at `http://127.0.0.1:5301`.
+
+<details>
+<summary><strong>Rocky / Alma / RHEL 9 commands &amp; remote SSH tunnel</strong></summary>
+
+```bash
+# Rocky Linux / AlmaLinux / RHEL 9
+curl -fsSL https://packages.githubim.com/repo | sudo sh
+sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh
+sudo dnf install -y wukongim
+sudo wukongim init && sudo systemctl enable --now wukongim
+```
+
+Default config binds to loopback (`127.0.0.1`). Accessing from your laptop over SSH:
+
+```bash
+ssh -N -L 5001:127.0.0.1:5001 -L 5200:127.0.0.1:5200 -L 5301:127.0.0.1:5301 user@server-ip
+```
+
+See the full [Linux deployment guide](https://docs.githubim.com/en/server/deployment/linux/) and [Multi-node cluster guide](https://docs.githubim.com/en/server/deployment/multi-node/).
+
+</details>
+
+### Option 2: Docker (`linux/amd64` & `linux/arm64`)
+
+Identical canonical digest published across **GHCR**, **Docker Hub**, and **Alibaba Cloud Registry**, with bundled Prometheus.
+
+```bash
+cat > wukongim.toml <<'EOF'
+[node]
+id = 1
+data_dir = "/var/lib/wukongim"
+[api]
+listen_addr = "0.0.0.0:5001"
+[manager]
+listen_addr = "0.0.0.0:5301"
+auth_on = true
+jwt_secret = "replace-with-a-random-64-character-secret-before-production-use!"
+users = [{ username = "admin", password = "change-me-now", permissions = [{ resource = "*", actions = ["*"] }] }]
+EOF
+
+docker run -d --name wukongim --restart unless-stopped \
+  -p 127.0.0.1:5001:5001 -p 5100:5100 -p 5200:5200 -p 127.0.0.1:5301:5301 \
+  -v "$PWD/wukongim.toml:/etc/wukongim/wukongim.toml:ro" \
+  -v wukongim-data:/var/lib/wukongim \
+  ghcr.io/wukongim/wukongim:3.0.0
+```
+
+> Mainland China mirror (identical digest): `registry.cn-shanghai.aliyuncs.com/wukongim/wukongim:3.0.0`. Full setup & Linux non-root (`10001:10001`) notes in the [Docker guide](https://docs.githubim.com/en/server/deployment/docker/).
+
+<details>
+<summary><strong>Option 3: Run all 6 interactive demos locally from source</strong></summary>
+
+Requires **Go 1.26+**, **Node.js 22.12+ (or 20.19+)**, and **npm** (uses a built-in simulated model — no API key needed):
 
 ```bash
 git clone https://github.com/WuKongIM/WuKongIM.git
@@ -66,195 +196,131 @@ cd WuKongIM
 node demo/start.mjs
 ```
 
-Already have the repository? Run `node demo/start.mjs` from its root.
-
-The launcher builds the server, prepares the demo backends, and opens the demo home page when ready. It starts a single-node cluster with **256 hash slots**; all services listen on loopback. The default model is simulated, so **no model API key is needed**. The first run downloads Go and npm dependencies.
-
-| Demo | Explore | Source and guide |
-| --- | --- | --- |
-| **Chat** | Direct and group conversations, message editing, and history recovery | [Chat Demo](./demo/chatdemo/README.md) |
-| **Streaming replies** | Incremental replies, model integration, cancellation, and failures | [Streaming Demo](./demo/streamdemo/README.md) |
-| **Customer support** | AI reception, human takeover, and multiple visitor conversations | [Support Demo](./demo/supportdemo/README.md) |
-| **Agent** | Tool calls, task confirmation, pause, and cancellation | [Agent Demo](./demo/agentdemo/README.md) |
-| **MQTT smart store** | Freezer alarms, remote cooling, device receipts, offline alerts, and IM collaboration | [MQTT Demo](./demo/mqttdemo/README.md) |
-| **Live product launch** | Real-time barrage, likes, pinned announcements, per-room moderation, and reconnect recovery | [Live Demo](./demo/livedemo/README.md) |
-
-<details>
-<summary><strong>Preview the current demos</strong> — streaming replies, customer support, Agent, and mobile chat</summary>
-
-Captured from the running repository demos on October 2, 2026. These interfaces use Chinese; the Chat Demo supports Chinese and English. Click any screenshot to view it at full size.
-
-<p><strong>Streaming replies</strong> — a completed reply from the simulated model, delivered through the real messaging service.</p>
-<p align="center">
-  <a href="./resources/readme/stream-demo.webp"><img src="./resources/readme/stream-demo.webp" alt="Current Streaming Demo with a completed reply" width="100%"></a>
-</p>
-
-<p><strong>Customer support</strong> — a visitor hands off to a human agent, who replies from the support workspace.</p>
-<p align="center">
-  <a href="./resources/readme/support-demo.webp"><img src="./resources/readme/support-demo.webp" alt="Current Support Demo showing the visitor and human support agent" width="100%"></a>
-</p>
-
-<p><strong>Agent</strong> — document retrieval completes; creating a test to-do awaits confirmation.</p>
-<p align="center">
-  <a href="./resources/readme/agent-demo.webp"><img src="./resources/readme/agent-demo.webp" alt="Current Agent Demo with tool results and a pending confirmation" width="100%"></a>
-</p>
-
-<p><strong>Mobile chat</strong> — the same conversation, with history synchronized on a phone-sized viewport.</p>
-<p align="center">
-  <a href="./resources/readme/chat-demo-mobile-cn.webp"><img src="./resources/readme/chat-demo-mobile-cn.webp" alt="Current Chat Demo on a mobile viewport" width="320"></a>
-</p>
+Starts a local 256-slot single-node cluster + all six demo backends on loopback and opens the Demo Home automatically. Pass `--no-open` for headless output; press `Ctrl+C` to stop. See the [launcher guide](./demo/README.md).
 
 </details>
 
-Keep the launcher running while exploring. Press **Ctrl+C** to stop its processes. Each run keeps its configuration, logs, data, and `run.json` under `demo/.runs/`; the next launch creates a fresh run. For terminal-only startup, use `node demo/start.mjs --no-open`. See the [launcher guide](./demo/README.md) for options.
+---
 
-### 2. Exchange your first messages
+## 10 Lines to Your First Real-Time Message
 
-Open **Chat** from the demo home page in two independent browser sessions, such as a normal window and a private window. Keep the supplied **API base URL** and use these test credentials:
+WuKongIM stays cleanly decoupled from your business logic: your backend authenticates users and calls the **WuKongIM HTTP API**; your clients connect directly to the **WuKongIM Gateway** via our SDKs.
 
-| Session | Account (UID) | Token |
+**1. Connect & listen on the client (`easyjssdk`)**
+
+```ts
+import { WKIM, WKIMChannelType, WKIMEvent } from 'easyjssdk';
+
+// Obtain { uid, token, websocketUrl } from your own authenticated backend
+const im = WKIM.init(bootstrap.websocketUrl, {
+  uid: bootstrap.uid,
+  token: bootstrap.token,
+  deviceFlag: 1,
+});
+
+im.on(WKIMEvent.Message, (msg) => console.log('Message:', msg.payload));
+im.on(WKIMEvent.CustomEvent, (ev) => console.log('AI stream chunk:', ev));
+
+await im.connect();
+await im.send('bob', WKIMChannelType.Person, { type: 1, content: 'Hello from WuKongIM!' });
+```
+
+**2. Push from your trusted backend (`HTTP API`)**
+
+```bash
+# Register a client token (trusted backend only)
+curl -fsS -X POST http://127.0.0.1:5001/user/token \
+  -H 'Content-Type: application/json' \
+  -d '{"uid":"bob","token":"bob-token","device_flag":1,"device_level":1}'
+
+# Deliver a durable real-time message (base64 payload: {"type":1,"content":"Hello from WuKongIM!"})
+curl -fsS -X POST http://127.0.0.1:5001/message/send \
+  -H 'Content-Type: application/json' \
+  -d '{"from_uid":"alice","channel_id":"bob","channel_type":1,"payload":"eyJ0eXBlIjoxLCJjb250ZW50IjoiSGVsbG8gZnJvbSBXdUtvbmdJTSEifQ=="}'
+```
+
+> [!IMPORTANT]
+> Always keep the WuKongIM HTTP API behind your trusted backend or an authenticated API gateway — it intentionally delegates user identity and business authorization to your application. Walk through the runnable end-to-end sample in the [JavaScript / Web quickstart](https://docs.githubim.com/en/sdk/javascript/quickstart/).
+
+### Official Client SDKs
+
+| SDK | Best For | Supported Platforms |
 | --- | --- | --- |
-| Alice | `quickstart-alice` | `alice-local-token` |
-| Bob | `quickstart-bob` | `bob-local-token` |
+| [**WuKongIMSDK**](https://docs.githubim.com/en/sdk/wukongim/) | Full chat UX: local storage, conversations, unread counts & offline sync | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
+| [**WuKongEasySDK**](https://docs.githubim.com/en/sdk/easy/) | Lightweight real-time connections, AI streaming, notifications & IoT | Android · iOS · JavaScript / Web · Flutter · Rust · C# · C++ · Python |
 
-1. On both pages, select **Create or update demo credentials (test accounts only)** and click **Log in**. Wait for both to show **Connected**.
-2. On Alice's page, open **Demo tools** → **Start a chat** → **Direct chat**, enter `quickstart-bob`, and confirm. On Bob's page, start a direct chat with `quickstart-alice`.
-3. Send `hello from alice` and confirm it appears on Bob's page. Reply with `hello from bob` and confirm Alice receives it.
+---
 
-You have now verified connection, sending, and online delivery in both directions. Test credential registration calls `/user/token` directly; in your product, your trusted backend must verify identity and issue tokens.
+## Operate with Full Visibility
 
-<p align="center">
-  <a href="./resources/readme/chat-demo-en.png"><img src="./resources/readme/chat-demo-en.png" alt="Current English Chat Demo showing Alice's verified conversation with Bob" width="100%"></a>
-</p>
+Every `wukongim` binary embeds the **Manager Operations Console** (JWT / RBAC protected), bundled Prometheus metrics, hot-path diagnostics, live slot migration, and online backup/restore.
 
-### Prefer a server deployment?
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./resources/readme/manager-cluster-en.webp"><img src="./resources/readme/manager-cluster-en.webp" alt="WuKongIM Manager showing a healthy 3-node Raft cluster" width="100%"></a><br>
+      <strong>3-Node Cluster Health &amp; Lifecycle</strong> — Live node readiness, Raft Controller Leader/Followers, and online slot draining.
+    </td>
+    <td width="50%" valign="top">
+      <a href="./resources/readme/manager-slots-en.webp"><img src="./resources/readme/manager-slots-en.webp" alt="WuKongIM Manager showing 256 hash slots distributed across 3 Raft replicas" width="100%"></a><br>
+      <strong>256 Hash Slots &amp; Raft Quorum</strong> — Per-slot replica placement, quorum status, leader balance, and commit/apply heights.
+    </td>
+  </tr>
+</table>
 
-| Deployment | Start here |
-| --- | --- |
-| **Linux packages** | [APT / RPM installation](https://docs.githubim.com/en/server/deployment/linux/) — systemd service, configuration initialization, and readiness checks |
-| **Docker** | [Docker deployment](https://docs.githubim.com/en/server/deployment/docker/) — run a single-node cluster in a container |
-| **Multiple nodes** | [Multi-node deployment](https://docs.githubim.com/en/server/deployment/multi-node/) — cluster configuration and network setup |
+[Security & Access](https://docs.githubim.com/en/server/configuration/security/) · [Backup & Restore](https://docs.githubim.com/en/server/operations/backup-and-restore/) · [Architecture](https://docs.githubim.com/en/server/architecture/) · [Operations & `wkcli`](https://docs.githubim.com/en/server/tools/) · [Performance Runbook](./docs/development/PERF_TRIAGE.md)
 
-<details>
-<summary><strong>Linux package quick start</strong> — install, initialize, and open Chat Demo</summary>
+---
 
-The stable package repository supports **amd64/x86_64** on Ubuntu 24.04, Debian 13, Rocky Linux 9, AlmaLinux 9, and RHEL 9. Requires systemd, sudo, and curl; Go is not required.
+## Built with WuKongIM
 
-On the **Linux server**, install using your package manager:
+### TangSengDaoDao · 唐僧叨叨
 
-```bash
-# Ubuntu / Debian
-curl -fsSL https://packages.githubim.com/repo | sudo sh
-sudo apt update
-sudo apt install -y wukongim
-```
+An open-source, self-hosted enterprise messaging product with native clients for **iOS, Android, Web, Windows, macOS, and Ubuntu Linux**. WuKongIM powers its persistent connections, message routing, and storage, while TangSengDaoDao owns the complete chat UI, contacts, groups, and enterprise features.
 
-```bash
-# Rocky Linux / AlmaLinux / RHEL 9
-curl -fsSL https://packages.githubim.com/repo | sudo sh
-sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh
-sudo dnf install -y wukongim
-```
+[Website ↗](https://tsdaodao.com/) · [Source Code & Architecture ↗](https://github.com/TangSengDaoDao/TangSengDaoDaoServer)
 
-Initialize configuration, save the Manager administrator password printed once, then start the service:
+---
 
-```bash
-wukongim version
-sudo wukongim init
-sudo wukongim config validate --config /etc/wukongim/wukongim.toml
-sudo systemctl enable --now wukongim
-curl --retry 30 --retry-delay 2 --retry-all-errors --max-time 5 --fail \
-  http://127.0.0.1:5001/readyz
-```
+## Build & Contribute
 
-Wait for `{"ready":true}`. The generated configuration listens on loopback. To use a remote server, run this **on your computer**, replacing `user@server-ip` with your SSH login, and keep the terminal open:
-
-```bash
-ssh -N \
-  -L 127.0.0.1:5001:127.0.0.1:5001 \
-  -L 127.0.0.1:5200:127.0.0.1:5200 \
-  -L 127.0.0.1:5301:127.0.0.1:5301 \
-  user@server-ip
-```
-
-Skip the tunnel if your browser runs on the server itself.
-
-| Application | Address | Login |
-| --- | --- | --- |
-| Chat Demo | <http://127.0.0.1:5001/demo/?lang=en> | Follow the two-user exchange above; use API base URL `http://127.0.0.1:5001` |
-| Manager | <http://127.0.0.1:5301> | `admin` / the password saved during initialization |
-
-Older packages may have a different Demo UI. If readiness or connections fail, inspect `sudo journalctl -u wukongim -n 100 --no-pager` and confirm the tunnel forwards port `5200`.
-
-Stop with `sudo systemctl stop wukongim`; resume with `sudo systemctl start wukongim`. Package data remains in `/var/lib/wukongim`.
-
-</details>
-
-## Connect your application
-
-Start with the [JavaScript / Web quickstart](https://docs.githubim.com/en/sdk/javascript/quickstart/). Its runnable example includes a development backend, two client sessions, and offline recovery. Then replace the example backend with your own authenticated application backend.
-
-```mermaid
-flowchart TB
-    Client["Your app<br/>+ client SDK"] -->|"Login / credentials"| Backend["Your application backend"]
-    Client <-->|"Authenticated messaging"| Gateway["WuKongIM Gateway"]
-    Backend -->|"Trusted HTTP calls"| API["WuKongIM HTTP API"]
-    Gateway --> Core["WuKongIM cluster<br/>+ built-in storage"]
-    API --> Core
-```
-
-| WuKongIM provides | Your application owns |
-| --- | --- |
-| Connections, channel message storage, replication, and online delivery | Account login, token issuance, and WuKongIM HTTP API access control |
-| Channel, subscriber, and synchronization APIs | Business permissions, friend/group workflows, and SDK synchronization providers |
-| Client SDKs, webhooks, and plugin interfaces | Product UI, media storage, and application-specific behavior |
-
-**Keep the WuKongIM HTTP API behind a trusted backend or an authenticated API gateway:** it has no built-in business caller authentication. Manager login protects Manager only. A successful send confirms the server send result; recipient delivery and processing are separate events. Offline recovery requires client synchronization.
-
-### Choose your SDK
-
-| SDK | Best for | Platforms |
-| --- | --- | --- |
-| [**WuKongIMSDK**](https://docs.githubim.com/en/sdk/wukongim/) | Chat state, conversations, unread counts, and offline recovery | Android, iOS, JavaScript/Web, Flutter, HarmonyOS |
-| [**WuKongEasySDK**](https://docs.githubim.com/en/sdk/easy/) | Lightweight online connections, messaging, and events | Android, iOS, JavaScript/Web, Flutter, Rust, C#, C++, Python |
-
-See [SDK selection](https://docs.githubim.com/en/sdk/) for maintained versions and platform guides. For the discontinued standalone UniApp SDK, follow the [JavaScript / UniApp migration guide](https://docs.githubim.com/en/sdk/javascript/advanced/offline-and-uniapp/).
-
-## Operate with visibility
-
-The embedded **Manager** brings cluster state, connections, channels, messages, diagnostics, and backups into one interface.
-
-<p align="center">
-  <a href="./resources/readme/manager-nodes-en.jpg"><img src="./resources/readme/manager-nodes-en.jpg" alt="Current English Manager showing one alive and ready node in a single-node cluster" width="100%"></a>
-</p>
-
-| Task | Guide |
-| --- | --- |
-| Configure credentials and network access | [Security and access](https://docs.githubim.com/en/server/configuration/security/) |
-| Protect data and rehearse recovery | [Backup and restore](https://docs.githubim.com/en/server/operations/backup-and-restore/) |
-| Understand the cluster and its tools | [Architecture](https://docs.githubim.com/en/server/architecture/) · [Operations tools](https://docs.githubim.com/en/server/tools/) |
-| Measure your workload | [`wkcli bench`](./cmd/wkcli/internal/benchmark/README.md) · [Performance runbook](./docs/development/PERF_TRIAGE.md) |
-
-For published measurements, see the [conversation and messaging performance report](./docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md). Its results describe the historical revision and three-process, single-host setup recorded there; measure your own version, hardware, and workload.
-
-## Build and contribute
-
-The repository pins **Go 1.26.10**. Follow the [configuration and startup guide](https://docs.githubim.com/en/server/configuration/) for source development.
+The repository pins **Go 1.26.10**. See the [configuration guide](https://docs.githubim.com/en/server/configuration/), [repository conventions](./AGENTS.md), and [CI guide](./docs/development/CI.md).
 
 ```bash
 GOWORK=off go build ./cmd/wukongim ./cmd/wkcli
 GOWORK=off go test ./cmd/... ./internal/... ./pkg/... ./scripts/... ./docker/... -count=1
 ```
 
-Read the [repository conventions](./AGENTS.md) and [CI guide](./docs/development/CI.md). For frontend work, follow the [Manager](./web/README.md) and [Chat Demo](./demo/chatdemo/README.md) build guides; rebuild and commit their generated assets, which are embedded in the Go binary.
+Frontend work lives in [`web/`](./web/README.md) (Manager) and [`demo/chatdemo/`](./demo/chatdemo/README.md); rebuild and commit embedded assets after UI changes.
 
-[Report an issue](https://github.com/WuKongIM/WuKongIM/issues) · [Browse releases](https://github.com/WuKongIM/WuKongIM/releases) · [Read the changelog](./CHANGELOG.md)
+## Community & Support
 
-For the community group, add **`wukongimgo`** on WeChat and mention WuKongIM.
+- **Issues & Feature Requests**: [GitHub Issues](https://github.com/WuKongIM/WuKongIM/issues)
+- **Releases & Changelog**: [GitHub Releases](https://github.com/WuKongIM/WuKongIM/releases) · [CHANGELOG.md](./CHANGELOG.md)
+- **WeChat Community (Chinese)**: Add **`wukongimgo`** on WeChat with note `WuKongIM`
+
+## Acknowledgements
+
+WuKongIM stands on the shoulders of outstanding open-source projects. Special thanks to:
+
+- **Storage & Consensus**: [CockroachDB Pebble](https://github.com/cockroachdb/pebble) · [etcd/raft](https://github.com/etcd-io/raft)
+- **Networking, HTTP & Concurrency**: [gnet](https://github.com/panjf2000/gnet) · [ants](https://github.com/panjf2000/ants) · [Gin](https://github.com/gin-gonic/gin) · [Zap](https://github.com/uber-go/zap) · [Cobra](https://github.com/spf13/cobra)
+- **Observability & Protocols**: [Prometheus](https://github.com/prometheus/prometheus) · [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk) · [Eclipse Paho](https://github.com/eclipse-paho/paho.golang)
+- **Manager Console & Docs**: [React](https://github.com/facebook/react) · [Vite](https://github.com/vitejs/vite) · [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss) · [shadcn/ui](https://github.com/shadcn-ui/ui) · [Recharts](https://github.com/recharts/recharts) · [Fumadocs](https://github.com/fuma-nama/fumadocs)
+
+And thanks to every contributor and community member who reports issues, benchmarks clusters, and helps improve WuKongIM.
+
+---
+
+<p align="center">
+  If WuKongIM saves you from building and operating a complex messaging stack,<br>
+  <strong>give it a ⭐ on GitHub</strong> — it helps more developers discover the project!
+</p>
 
 <p align="center">
   <a href="https://githubim.com">Website</a> ·
   <a href="https://docs.githubim.com/en/">Documentation</a> ·
+  <a href="https://demo.githubim.com/">Live Demos</a> ·
   <a href="./README_CN.md">简体中文</a><br>
   Licensed under the <a href="./LICENSE">Apache License 2.0</a>.
 </p>

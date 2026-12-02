@@ -100,6 +100,90 @@
       "bytes": 62166,
       "sha256": "a726e3b4a4f15a50d78f6844a4aca02cfaa8692b77dd0c453f9bd362aae7dcab",
       "verifiedState": "New generated banner illustration"
+    },
+    {
+      "file": "mqtt-demo.webp",
+      "capturedOn": "2026-12-02",
+      "sourceRevision": "9557e677a",
+      "serverBinarySha256": "2d22b7c1bb5cceea2daf79f65aa77cb1c12798ac9b6fd5f8462579b8fa7df86b",
+      "width": 1440,
+      "height": 900,
+      "bytes": 45230,
+      "sha256": "6791cc7f74f1cebaa3227cf21ffa0d9187b9deb48f03f407c817e4dcd82a6893",
+      "verifiedState": "MQTT 5 Smart Store Demo; freezer alarm, remote cooling command, QoS 1 execution receipt, recovery, and IM colleague collaboration"
+    },
+    {
+      "file": "live-demo.webp",
+      "capturedOn": "2026-12-02",
+      "sourceRevision": "9557e677a",
+      "serverBinarySha256": "2d22b7c1bb5cceea2daf79f65aa77cb1c12798ac9b6fd5f8462579b8fa7df86b",
+      "width": 1440,
+      "height": 900,
+      "bytes": 57912,
+      "sha256": "7425f682675b2dbcf99d14e608de74c16f6bdf766195fa7618cadb806043a0f5",
+      "verifiedState": "Live Product Launch Demo; two live viewers exchanging transient barrages and likes with pinned host announcement"
+    },
+    {
+      "file": "manager-cluster-en.webp",
+      "capturedOn": "2026-12-02",
+      "sourceRevision": "9557e677a",
+      "serverBinarySha256": "2d22b7c1bb5cceea2daf79f65aa77cb1c12798ac9b6fd5f8462579b8fa7df86b",
+      "width": 1680,
+      "height": 945,
+      "bytes": 77832,
+      "sha256": "93dec639c277edb8d68592f027ef34753e6152159e2cb620ce52353ef040c5b4",
+      "verifiedState": "English Manager; 3-node loopback Raft cluster (256 hash slots, 12 logical Slots, 3 replicas) viewed with read-only permissions"
+    },
+    {
+      "file": "manager-cluster-cn.webp",
+      "capturedOn": "2026-12-02",
+      "sourceRevision": "9557e677a",
+      "serverBinarySha256": "2d22b7c1bb5cceea2daf79f65aa77cb1c12798ac9b6fd5f8462579b8fa7df86b",
+      "width": 1680,
+      "height": 945,
+      "bytes": 71882,
+      "sha256": "2814adfa32cc23b854003d190bd447e800dce67807decbf416ec8044b793d51d",
+      "verifiedState": "Chinese Manager; 3-node loopback Raft cluster (256 hash slots, 12 logical Slots, 3 replicas) viewed with read-only permissions"
+    },
+    {
+      "file": "manager-slots-en.webp",
+      "capturedOn": "2026-12-02",
+      "sourceRevision": "9557e677a",
+      "serverBinarySha256": "2d22b7c1bb5cceea2daf79f65aa77cb1c12798ac9b6fd5f8462579b8fa7df86b",
+      "width": 1680,
+      "height": 945,
+      "bytes": 74998,
+      "sha256": "96ecba0a6cdbb8ea7c79cb8b6003b30fbb3d095c3bb637ab6936ed5c6343493f",
+      "verifiedState": "English Manager Slots view; 256 hash slots across 12 Raft Slot groups with 3-replica quorum ready and matched"
+    },
+    {
+      "file": "manager-slots-cn.webp",
+      "capturedOn": "2026-12-02",
+      "sourceRevision": "9557e677a",
+      "serverBinarySha256": "2d22b7c1bb5cceea2daf79f65aa77cb1c12798ac9b6fd5f8462579b8fa7df86b",
+      "width": 1680,
+      "height": 945,
+      "bytes": 72034,
+      "sha256": "379cde5b7ef1d6a8985ea651d4a5e79f478feda6e067598149790868c82cc645",
+      "verifiedState": "Chinese Manager Slots view; 256 hash slots across 12 Raft Slot groups with 3-replica quorum ready and matched"
+    },
+    {
+      "file": "architecture-en.svg",
+      "capturedOn": "2026-12-02",
+      "width": 1200,
+      "height": 500,
+      "bytes": 12514,
+      "sha256": "e2a8354363e6e6485971f51c4dc5a3a339ab7bc3899a5d268a055e301b92190e",
+      "verifiedState": "English SVG architecture overview diagram (single-binary core vs external middleware stack)"
+    },
+    {
+      "file": "architecture-cn.svg",
+      "capturedOn": "2026-12-02",
+      "width": 1200,
+      "height": 500,
+      "bytes": 12674,
+      "sha256": "8b117f2f48d99be6a1aa7f171b69d29cc72325c7393ca7eeaaab900622457116",
+      "verifiedState": "Chinese SVG architecture overview diagram (single-binary core vs external middleware stack)"
     }
   ]
 }

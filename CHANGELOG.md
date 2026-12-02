@@ -16,6 +16,10 @@ move those entries into a version section named for that exact tag.
 
 - Upgrade all cluster nodes before enabling `channel_type = 13` Message Thread client or API traffic so every Slot leader recognizes thread routing, permission delegation, and `ReadChannelPersistedThreadSummaries`. / 启用 `channel_type = 13` 消息子线程流量前，请先完成集群全部节点滚动升级，以确保各分片主节点均具备子线程路由、父频道鉴权与持久化摘要读取能力。
 
+### 📚 Documentation / 文档
+
+- Overhaul the English and Chinese project READMEs with an expanded 6-scenario live demo gallery (adding MQTT Smart Store and Live Product Launch captures), single-binary architecture visuals, 3-node Manager cluster/slot captures, faster Linux/Docker quick starts, 10-line SDK/HTTP code examples, benchmark highlights, and open-source acknowledgements. / 全面改版中英文项目 README：将 6 大在线场景画廊直接展开（补齐 MQTT 智能门店与直播弹幕实拍），新增单二进制架构对比图与 3 节点 Manager 集群/槽位双视图，优化 Linux 软件源与 Docker 30 秒上手路径、10 行接入代码示例、性能基准与开源致谢。
+
 ## [v3.0.0] - 2026-11-30
 
 ### ⚠️ Breaking Changes / 破坏性变更

@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-labelledby="title desc">
+  <title id="title">WuKongIM v3 Single-Binary Architecture</title>
+  <desc id="desc">WuKongIM fuses multicore gateway, 256 hash-slot Raft clustering, built-in Pebble storage, plugins, and embedded observability into one binary with zero external middleware dependencies.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#121316"/>
+      <stop offset="55%" stop-color="#171618"/>
+      <stop offset="100%" stop-color="#121417"/>
+    </linearGradient>
+    <radialGradient id="coreGlow" cx="50%" cy="48%" r="52%">
+      <stop offset="0%" stop-color="#FF6B42" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#FF6B42" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FF6B42" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="coralBorder" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FF8A61" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#FF6B42" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#FF9F78" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="flowLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF8A61" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#FF7E52" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="flowGold" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#FBBF24" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="flowGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.9"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#FFFFFF" fill-opacity="0.05"/>
+    </pattern>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+
+  <!-- Outer Canvas -->
+  <rect x="0" y="0" width="1200" height="500" rx="18" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1200" height="500" rx="18" fill="url(#dots)"/>
+  <rect x="1" y="1" width="1198" height="498" rx="17" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1.5"/>
+  <ellipse cx="600" cy="255" rx="340" ry="220" fill="url(#coreGlow)"/>
+
+  <!-- Top Header Bar -->
+  <text x="42" y="42" class="mono" font-size="11.5" font-weight="700" fill="#FF8A61" letter-spacing="1.6">WUKONGIM v3 ARCHITECTURE</text>
+  <text x="1158" y="42" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#8B929E">SINGLE-NODE CLUSTER &#x2192; MULTI-NODE RAFT</text>
+  <line x1="42" y1="58" x2="1158" y2="58" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1"/>
+
+  <!-- COLUMN 1: CLIENTS & PROTOCOLS -->
+  <text x="42" y="88" class="mono" font-size="11" font-weight="700" fill="#9CA3AF" letter-spacing="1.2">CLIENTS &amp; PROTOCOLS</text>
+
+  <!-- Card 1: Chat & Apps -->
+  <rect x="42" y="104" width="234" height="74" rx="12" fill="#1C1E23" stroke="#FFFFFF" stroke-opacity="0.11" stroke-width="1"/>
+  <circle cx="64" cy="131" r="5" fill="#FF7E52"/>
+  <text x="78" y="135" class="sans" font-size="14.5" font-weight="700" fill="#F5F3F0">Chat, Web &amp; Mobile</text>
+  <text x="64" y="159" class="mono" font-size="11.5" fill="#9CA3AF">WKProto &#xB7; TCP / WS / WSS</text>
+
+  <!-- Card 2: AI & Agents -->
+  <rect x="42" y="192" width="234" height="74" rx="12" fill="#1C1E23" stroke="#FBBF24" stroke-opacity="0.28" stroke-width="1"/>
+  <circle cx="64" cy="219" r="5" fill="#FBBF24"/>
+  <text x="78" y="223" class="sans" font-size="14.5" font-weight="700" fill="#F5F3F0">AI &amp; Agent Apps</text>
+  <text x="64" y="247" class="mono" font-size="11.5" fill="#D6C399">Streaming &#xB7; Tool Approvals</text>
+
+  <!-- Card 3: IoT / MQTT -->
+  <rect x="42" y="280" width="234" height="74" rx="12" fill="#1C1E23" stroke="#34D399" stroke-opacity="0.26" stroke-width="1"/>
+  <circle cx="64" cy="307" r="5" fill="#34D399"/>
+  <text x="78" y="311" class="sans" font-size="14.5" font-weight="700" fill="#F5F3F0">IoT &amp; Devices</text>
+  <text x="64" y="335" class="mono" font-size="11.5" fill="#8CD7BC">MQTT 5 &#xB7; TCP / WebSocket</text>
+
+  <!-- Card 4: App Backend -->
+  <rect x="42" y="368" width="234" height="74" rx="12" fill="#1C1E23" stroke="#FFFFFF" stroke-opacity="0.11" stroke-width="1"/>
+  <circle cx="64" cy="395" r="5" fill="#60A5FA"/>
+  <text x="78" y="399" class="sans" font-size="14.5" font-weight="700" fill="#F5F3F0">Your App Backend</text>
+  <text x="64" y="423" class="mono" font-size="11.5" fill="#9CA3AF">Trusted HTTP API &#xB7; Webhooks</text>
+
+  <!-- Connector Paths Left -> Core -->
+  <path d="M 276 141 C 314 141, 314 185, 344 185" fill="none" stroke="url(#flowLine)" stroke-width="2"/>
+  <circle cx="344" cy="185" r="3.5" fill="#FF7E52"/>
+  <path d="M 276 229 C 312 229, 316 238, 344 238" fill="none" stroke="url(#flowGold)" stroke-width="2"/>
+  <circle cx="344" cy="238" r="3.5" fill="#FBBF24"/>
+  <path d="M 276 317 C 312 317, 316 300, 344 300" fill="none" stroke="url(#flowGreen)" stroke-width="2"/>
+  <circle cx="344" cy="300" r="3.5" fill="#34D399"/>
+  <path d="M 276 405 C 314 405, 314 360, 344 360" fill="none" stroke="#60A5FA" stroke-opacity="0.7" stroke-width="2"/>
+  <circle cx="344" cy="360" r="3.5" fill="#60A5FA"/>
+
+  <!-- COLUMN 2: WUKONGIM SINGLE BINARY CORE -->
+  <rect x="348" y="84" width="516" height="374" rx="16" fill="#1A1717" stroke="url(#coralBorder)" stroke-width="1.8"/>
+
+  <!-- Core Header -->
+  <rect x="368" y="102" width="166" height="24" rx="12" fill="#FF6B42" fill-opacity="0.16" stroke="#FF7E52" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="451" y="118" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#FF9874">ONE BINARY · ZERO DEPS</text>
+  <text x="844" y="119" text-anchor="end" class="sans" font-size="15" font-weight="800" fill="#FFFFFF">wukongim v3</text>
+
+  <!-- Layer 1: Gateway -->
+  <rect x="368" y="140" width="476" height="62" rx="11" fill="#232020" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1"/>
+  <text x="386" y="164" class="sans" font-size="14" font-weight="700" fill="#F5F3F0">Multicore Gateway (gnet)</text>
+  <text x="828" y="164" text-anchor="end" class="mono" font-size="11" fill="#34D399">BOUNDED BACKPRESSURE</text>
+  <text x="386" y="186" class="mono" font-size="11.5" fill="#A6ADBB">WKProto &#xB7; WebSocket &#xB7; JSON-RPC &#xB7; MQTT 5 &#xB7; PROXY v1/v2</text>
+
+  <!-- Layer 2: Two Core Engines Side by Side -->
+  <!-- Left Engine: 256 Hash Slots + Raft -->
+  <rect x="368" y="216" width="232" height="122" rx="11" fill="#261B17" stroke="#FF7E52" stroke-opacity="0.38" stroke-width="1"/>
+  <text x="384" y="241" class="sans" font-size="14" font-weight="700" fill="#FFFFFF">256 Hash Slots &amp; Raft</text>
+  <text x="384" y="264" class="sans" font-size="12" fill="#D5C8C0">Quorum replication &amp; failover</text>
+  <text x="384" y="285" class="sans" font-size="12" fill="#D5C8C0">100k-member group fanout</text>
+  <text x="384" y="306" class="sans" font-size="12" fill="#D5C8C0">Online scale-out &amp; slot move</text>
+  <rect x="384" y="316" width="198" height="10" rx="5" fill="#181210"/>
+  <rect x="386" y="318" width="24" height="6" rx="3" fill="#FF7E52"/>
+  <rect x="415" y="318" width="18" height="6" rx="3" fill="#FF7E52" fill-opacity="0.35"/>
+  <rect x="438" y="318" width="32" height="6" rx="3" fill="#FF9F78"/>
+  <rect x="475" y="318" width="20" height="6" rx="3" fill="#FF7E52" fill-opacity="0.35"/>
+  <rect x="500" y="318" width="28" height="6" rx="3" fill="#34D399"/>
+  <rect x="533" y="318" width="46" height="6" rx="3" fill="#FF7E52" fill-opacity="0.55"/>
+
+  <!-- Right Engine: Built-in Storage -->
+  <rect x="612" y="216" width="232" height="122" rx="11" fill="#232020" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1"/>
+  <text x="628" y="241" class="sans" font-size="14" font-weight="700" fill="#FFFFFF">Built-In Pebble Storage</text>
+  <text x="628" y="264" class="sans" font-size="12" fill="#C4C9D4">Per-channel ordered logs</text>
+  <text x="628" y="285" class="sans" font-size="12" fill="#C4C9D4">Offline sync &amp; unread cursors</text>
+  <text x="628" y="306" class="sans" font-size="12" fill="#C4C9D4">Durable streams &amp; backups</text>
+  <text x="628" y="325" class="mono" font-size="10.5" fill="#8CD7BC">No MySQL &#xB7; No Redis &#xB7; No Kafka</text>
+
+  <!-- Layer 3: Built-in Ops & Extensibility -->
+  <rect x="368" y="352" width="152" height="86" rx="10" fill="#1F2228" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1"/>
+  <text x="382" y="376" class="sans" font-size="13" font-weight="700" fill="#F5F3F0">Embedded Manager</text>
+  <text x="382" y="397" class="sans" font-size="11.5" fill="#9CA3AF">Nodes, slots, traces</text>
+  <text x="382" y="416" class="sans" font-size="11.5" fill="#9CA3AF">&amp; bundled Prometheus</text>
+
+  <rect x="530" y="352" width="152" height="86" rx="10" fill="#1F2228" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1"/>
+  <text x="544" y="376" class="sans" font-size="13" font-weight="700" fill="#F5F3F0">Plugins &amp; Hooks</text>
+  <text x="544" y="397" class="sans" font-size="11.5" fill="#9CA3AF">Hot-reload .wkp</text>
+  <text x="544" y="416" class="sans" font-size="11.5" fill="#9CA3AF">Sync before_send</text>
+
+  <rect x="692" y="352" width="152" height="86" rx="10" fill="#1F2228" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1"/>
+  <text x="706" y="376" class="sans" font-size="13" font-weight="700" fill="#F5F3F0">wkcli &amp; Ops MCP</text>
+  <text x="706" y="397" class="sans" font-size="11.5" fill="#9CA3AF">bench, top, migrate</text>
+  <text x="706" y="416" class="sans" font-size="11.5" fill="#9CA3AF">AI cluster diagnostics</text>
+
+  <!-- Connector Core -> Right -->
+  <line x1="864" y1="268" x2="914" y2="268" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2" stroke-dasharray="4 4"/>
+  <polygon points="914,263 924,268 914,273" fill="#9CA3AF" fill-opacity="0.6"/>
+
+  <!-- COLUMN 3: REPLACES 6+ EXTERNAL SERVICES -->
+  <text x="932" y="88" class="mono" font-size="11" font-weight="700" fill="#9CA3AF" letter-spacing="1.2">REPLACES DIY STACK</text>
+
+  <rect x="932" y="104" width="226" height="354" rx="14" fill="#181A1F" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1"/>
+  <text x="952" y="132" class="sans" font-size="13.5" font-weight="700" fill="#D1D5DB">No middleware sprawl</text>
+  <text x="952" y="152" class="sans" font-size="11.5" fill="#8B929E">Eliminate 6+ external services:</text>
+
+  <!-- Crossed-out middleware pills -->
+  <g>
+    <rect x="952" y="168" width="186" height="28" rx="7" fill="#23252C"/>
+    <text x="966" y="186" class="mono" font-size="11.5" fill="#7D8490" text-decoration="line-through">MySQL Sharding</text>
+
+    <rect x="952" y="204" width="186" height="28" rx="7" fill="#23252C"/>
+    <text x="966" y="222" class="mono" font-size="11.5" fill="#7D8490" text-decoration="line-through">Redis Cluster</text>
+
+    <rect x="952" y="240" width="186" height="28" rx="7" fill="#23252C"/>
+    <text x="966" y="258" class="mono" font-size="11.5" fill="#7D8490" text-decoration="line-through">Kafka / RabbitMQ</text>
+
+    <rect x="952" y="276" width="186" height="28" rx="7" fill="#23252C"/>
+    <text x="966" y="294" class="mono" font-size="11.5" fill="#7D8490" text-decoration="line-through">Etcd / Coordinator</text>
+
+    <rect x="952" y="312" width="186" height="28" rx="7" fill="#23252C"/>
+    <text x="966" y="330" class="mono" font-size="11.5" fill="#7D8490" text-decoration="line-through">Custom Sync Workers</text>
+
+    <rect x="952" y="348" width="186" height="28" rx="7" fill="#23252C"/>
+    <text x="966" y="366" class="mono" font-size="11.5" fill="#7D8490" text-decoration="line-through">External Metrics Stack</text>
+  </g>
+
+  <!-- Bottom Win Badge -->
+  <rect x="952" y="392" width="186" height="48" rx="9" fill="#34D399" fill-opacity="0.12" stroke="#34D399" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="966" y="413" class="sans" font-size="12.5" font-weight="700" fill="#6EE7B7">&#x2713; Deploy in 30 seconds</text>
+  <text x="966" y="430" class="mono" font-size="10.5" fill="#A7F3D0">1 node &#x2192; 3+ nodes HA</text>
+</svg>

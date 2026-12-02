@@ -26,7 +26,12 @@ painted, replaced, or generated.
 | `stream-demo.webp` | Question sent through the SDK; simulated-model reply received and completed |
 | `support-demo.webp` | Visitor handoff accepted; human agent reply received in the visitor UI |
 | `agent-demo.webp` | Document retrieval completed; creating a test to-do awaits confirmation |
-| `manager-nodes-en.jpg`, `manager-nodes-cn.jpg` | One alive, ready node with fresh reported health, viewed with read permissions |
+| `manager-nodes-en.jpg`, `manager-nodes-cn.jpg` | One alive, ready node with fresh reported health, viewed with read permissions (2026-10-02 capture) |
+| `mqtt-demo.webp` | MQTT 5 Smart Store Demo: freezer alarm, remote cooling command, QoS 1 execution receipt, recovery, and IM colleague note (2026-12-02 capture from `9557e677a`) |
+| `live-demo.webp` | Live Product Launch Demo: two live viewers exchanging transient barrages and likes with pinned host notice (2026-12-02 capture from `9557e677a`) |
+| `manager-cluster-en.webp`, `manager-cluster-cn.webp` | Three-node loopback Raft cluster (`256` hash slots, `12` logical Slots, `3` replicas) viewed in English and Chinese Manager with read-only permissions (2026-12-02 capture at `1680 × 945`) |
+| `manager-slots-en.webp`, `manager-slots-cn.webp` | Three-node Manager Slots view showing 256 hash-slot distribution, quorum status, leaders, and Raft log heights (2026-12-02 capture at `1680 × 945`) |
+| `architecture-en.svg`, `architecture-cn.svg` | Vector architecture diagrams summarizing WuKongIM v3's single-binary core and zero external middleware design |
 | `wukongim-hero.webp` | New 3:1 banner illustration generated with the built-in `image_gen` tool |
 
 The asset hashes, dimensions, source identities, and verified states are recorded

@@ -1,64 +1,195 @@
 <p align="center">
-  <img src="./resources/images/logo.png" alt="WuKongIM 标志" height="64">
+  <a href="https://demo.githubim.com/">
+    <img src="./resources/readme/wukongim-hero.webp" alt="WuKongIM — 一个二进制，撑起整个实时通信底座" width="100%">
+  </a>
 </p>
 
-<h1 align="center">WuKongIM</h1>
+<h2 align="center">一个二进制，撑起整个实时通信底座。</h2>
 
 <p align="center">
-  <strong>让消息实时流动，让产品掌握在你手中。</strong><br>
-  自托管的开源即时通信，连接聊天、通知与 AI 对话。<br>
-  内置存储与集群能力，通信核心无需外部数据库、缓存或消息队列。
-</p>
-
-<p align="center">
-  <a href="#快速开始">快速开始</a> ·
-  <a href="https://demo.githubim.com/">Demo 首页</a> ·
-  <a href="#应用案例">应用案例</a> ·
-  <a href="https://docs.githubim.com/zh/">文档</a> ·
-  <a href="./README.md">English</a>
+  自托管开源实时通信引擎，覆盖 <strong>即时聊天、AI 流式回复、Agent 协作、在线客服、直播弹幕与 IoT</strong>。<br>
+  内置 Pebble 存储、256 哈希槽 Raft 集群与可观测控制台——<strong>无需 MySQL、Redis、Kafka 或 Etcd。</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/WuKongIM/WuKongIM/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-2EA44F?style=flat-square" alt="v3.0.0"></a>
+  <a href="https://github.com/WuKongIM/WuKongIM/stargazers"><img src="https://img.shields.io/github/stars/WuKongIM/WuKongIM?style=flat-square&color=FF7E52&logo=github" alt="GitHub Stars"></a>
   <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
+  <a href="https://docs.githubim.com/zh/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 多架构镜像"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
+  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%20Demo-6%20%E5%A4%A7%E5%9C%BA%E6%99%AF-FF6B42?style=flat-square" alt="6 大在线 Demo"></a>
 </p>
 
 <p align="center">
-  <img src="./resources/readme/wukongim-hero.webp" alt="WuKongIM：实时聊天、通知与 AI 消息" width="100%">
+  <a href="https://demo.githubim.com/"><strong>在线体验 6 大 Demo ↗</strong></a> ·
+  <a href="#30-秒快速上手">快速上手</a> ·
+  <a href="#为什么选择-wukongim">核心架构</a> ·
+  <a href="https://docs.githubim.com/zh/">开发者文档</a> ·
+  <a href="https://docs.githubim.com/v3">v3.0.0 发布页</a> ·
+  <a href="./README.md">English</a>
 </p>
 
-WuKongIM 负责连接、消息存储、同步、在线状态与在线投递。你可以在此基础上构建单聊群聊、在线客服、应用通知或 AI 流式回复；产品界面、账号体系和业务规则由你的应用掌握。
+> [!TIP]
+> **WuKongIM v3.0.0 正式版已发布。** 从 v2 或早期 v3 beta 升级？请先阅读[升级与离线迁移指南](https://docs.githubim.com/zh/server/operations/upgrade-and-migration/)（内置 `wkcli migrate` 离线核验迁移工具）。
+
+---
+
+## 真实场景实拍
+
+打开 **[demo.githubim.com](https://demo.githubim.com/)**，零安装、无需大模型 API Key，在浏览器中直接体验运行在真实 WuKongIM 集群上的 **6 大完整场景**。点击任意截图即可直达在线演示。
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/streamdemo/"><img src="./resources/readme/stream-demo.webp" alt="AI 流式回复 Demo 实拍" width="100%"></a><br>
+      <strong>AI 流式回复</strong> · <a href="https://demo.githubim.com/streamdemo/">在线体验 ↗</a> · <a href="./demo/streamdemo/README.md">源码</a><br>
+      经真实可靠通道逐段推送大模型输出，原生支持生成中断取消、异常边界与断线历史恢复。
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/agentdemo/"><img src="./resources/readme/agent-demo.webp" alt="Agent 工具调用与人机确认 Demo 实拍" width="100%"></a><br>
+      <strong>Agent 任务助手</strong> · <a href="https://demo.githubim.com/agentdemo/">在线体验 ↗</a> · <a href="./demo/agentdemo/README.md">源码</a><br>
+      工具调用轨迹、高敏操作人工确认卡片、随时暂停与取消——多端实时同步、全链路持久化留痕。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/supportdemo/"><img src="./resources/readme/support-demo.webp" alt="在线客服 AI 接待与人工接管 Demo 实拍" width="100%"></a><br>
+      <strong>在线客服工作台</strong> · <a href="https://demo.githubim.com/supportdemo/">在线体验 ↗</a> · <a href="./demo/supportdemo/README.md">源码</a><br>
+      AI 先行接待并一键平滑转交人工坐席，完整保留访客上下文，清晰隔离多访客会话。
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/livedemo/"><img src="./resources/readme/live-demo.webp" alt="直播新品发布会弹幕 Demo 实拍" width="100%"></a><br>
+      <strong>直播弹幕与互动</strong> · <a href="https://demo.githubim.com/livedemo/">在线体验 ↗</a> · <a href="./demo/livedemo/README.md">源码</a><br>
+      高并发瞬时弹幕、点赞爆发、主播置顶公告、房间禁言治理与断线最新快照恢复。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/mqttdemo/"><img src="./resources/readme/mqtt-demo.webp" alt="MQTT 5 智能门店物联网与 IM 互通 Demo 实拍" width="100%"></a><br>
+      <strong>MQTT 5 智能门店（IoT × IM）</strong> · <a href="https://demo.githubim.com/mqttdemo/">在线体验 ↗</a> · <a href="./demo/mqttdemo/README.md">源码</a><br>
+      冷柜告警、远程制冷指令、QoS 1 执行回执、离线会话积压恢复，与门店 IM 同事无缝互通。
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/demo/"><img src="./resources/readme/chat-demo.jpg" alt="单聊与群聊即时通信 Demo 实拍" width="100%"></a><br>
+      <strong>单聊与群聊</strong> · <a href="https://demo.githubim.com/demo/">在线体验 ↗</a> · <a href="./demo/chatdemo/README.md">源码</a><br>
+      频道内严格有序投递、消息编辑、多设备同步与离线历史拉取（同步适配<a href="./resources/readme/chat-demo-mobile-cn.webp">移动端布局</a>）。
+    </td>
+  </tr>
+</table>
+
+---
 
 ## 为什么选择 WuKongIM？
 
-| 能力 | 带来的价值 |
+做实时通信通常面临两难：要么长期支付按 MAU 计费且数据受限的商业云 IM 账单；要么自己拼装 MySQL + Redis + Kafka + Etcd + 离线同步服务 + 监控体系，把大量精力耗在跨组件一致性和运维胶水上。
+
+**WuKongIM 将整个实时消息内核收拢为一个开源、自托管的 Go 二进制。**
+
+<p align="center">
+  <img src="./resources/readme/architecture-cn.svg" alt="WuKongIM v3 单二进制架构总览 — 零外部中间件依赖" width="100%">
+</p>
+
+### 为生产尺度原生设计
+
+| 核心维度 | 开箱即得的能力 |
 | --- | --- |
-| **自带存储的通信核心** | 消息、元数据和复制日志存储内置，减少部署与运维所需的外部服务。 |
-| **统一的集群模型** | 从单节点集群起步，多节点部署沿用相同的消息模型，默认采用 256 个 Hash Slot。 |
-| **完整的消息基础能力** | 频道内有序消息、离线同步、多设备会话，以及个人、群组和自定义频道。 |
-| **开箱可用的工具** | 六个可运行的 Demo，以及内嵌 Manager、指标、诊断和备份工具。 |
+| **零外部中间件依赖** | 内置 Pebble 消息与元数据存储、Raft 日志复制和在线备份恢复，告别数据库、缓存与消息队列拼装。 |
+| **统一集群模型（1 → N）** | 单节点即**单节点集群**，与多节点生产集群走完全相同的 256 哈希槽 Raft 路径，支持在线扩缩容与槽位迁移。 |
+| **十万人超大群架构** | 多核 `gnet` 异步网关、有界队列与背压保护、持久化 Channel Authority Promise，保障高并发下的有序投递与离线同步。 |
+| **AI 原生与多协议融合** | 支持 WKProto（TCP / WS / WSS）、JSON-RPC、持久化 AI 流式消息（`POST /message/event`）、MQTT 5（预览）、HTTP API 与同步 `before_send` 拦截回调。 |
+| **可扩展、看得见的运维** | 沙箱热加载 `.wkp` 插件、内嵌 Web Manager、嵌入式 Prometheus、统一命令行 `wkcli`（`top` / `bench` / `db` / `migrate`）与只读运维 MCP。 |
+| **100% 自主可控** | Apache 2.0 协议商用友好；产品界面、账号体系、业务权限与消息数据完全掌握在你自己手中。 |
 
-> [!NOTE]
-> **WuKongIM v3.0.0 正式版已发布。** 从 v2 或早期 v3 beta 升级前请阅读[升级与迁移指南](https://docs.githubim.com/zh/server/operations/upgrade-and-migration/)，安装软件包后使用 `wukongim version` 确认版本。
+### 可复现性能基准
 
-## 应用案例
+来自仓库公开的三节点本机验收基线（**3 节点 · 3 副本 · 256 哈希槽 · 5,000 频道 · 30 分钟持续压力**）：
 
-### 唐僧叨叨 · TangSengDaoDao
+| 验收指标 | 实测数据 |
+| --- | --- |
+| 持续写入与投递吞吐 | **4,499.7 msg/s**（累计 **810 万** 发送 / **1,620 万** 接收投递） |
+| 尾延迟（P99） | **379 ms** SENDACK · **320 ms** RECV |
+| 准入拒收 / 丢包数 | **0**（全程零异常、完整排空） |
+| 三节点总堆内存峰值 | **< 859 MB** |
+| 超大群门禁验证 | 通过 **100,000 成员大群** 专项验收 |
 
-**基于 WuKongIM 构建、支持私有化部署的开源即时通讯产品。** 唐僧叨叨提供 iOS、Android、Web、Windows、macOS 和 Ubuntu Linux 客户端，帮助企业拥有自己的即时通讯服务。
+> 上述数据对应[完整性能验收报告](./docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md)所记录的版本与环境；欢迎随时用内置压测工具 [`wkcli bench`](./cmd/wkcli/internal/benchmark/README.md) 在你自己的硬件上实测。
 
-WuKongIM 为其提供长连接维护、消息投递与消息存储能力；唐僧叨叨在此基础上实现聊天界面、好友关系、群组等产品功能，展示了如何以 WuKongIM 为通信核心构建完整的即时通讯应用。
+---
 
-[产品官网](https://tsdaodao.com/) · [开源代码与架构说明](https://github.com/TangSengDaoDao/TangSengDaoDaoServer)
+## 30 秒快速上手
 
-## 快速开始
+任选一种方式，立即拉起一套完整的 **256 哈希槽单节点集群**（内置 Manager 控制台与聊天 Demo）：
 
-打开 **[Demo 首页](https://demo.githubim.com/)**，即可在浏览器中体验全部六个 Demo：即时聊天、流式回复、在线客服、Agent 任务助手、MQTT 智能门店与直播弹幕。希望在自己的电脑上运行时，按下方步骤启动。
+### 方式一：Linux 官方软件源（APT / DNF）
 
-### 1. 在自己的电脑上启动 Demo
+支持 **Ubuntu 24.04、Debian 13、Rocky Linux 9、AlmaLinux 9 与 RHEL 9**（`amd64/x86_64`），离线签名校验，无需安装 Go。
 
-需要 **Go 1.26+**、**Node.js 22.12+ 或 20.19+** 和 **npm**。首次使用：
+```bash
+# Ubuntu / Debian（Rocky / Alma / RHEL 9 见下方展开）
+curl -fsSL https://packages.githubim.com/repo | sudo sh
+sudo apt update && sudo apt install -y wukongim
+
+# 初始化安全配置（请保存仅打印一次的 Manager 密码）、启动并检查就绪
+sudo wukongim init
+sudo systemctl enable --now wukongim
+curl --fail http://127.0.0.1:5001/readyz
+```
+
+返回 `{"ready":true}` 后，打开 **聊天 Demo** `http://127.0.0.1:5001/demo/?lang=zh` 与 **Manager 控制台** `http://127.0.0.1:5301`。
+
+<details>
+<summary><strong>Rocky / Alma / RHEL 9 安装命令与远程 SSH 隧道</strong></summary>
+
+```bash
+# Rocky Linux / AlmaLinux / RHEL 9
+curl -fsSL https://packages.githubim.com/repo | sudo sh
+sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh
+sudo dnf install -y wukongim
+sudo wukongim init && sudo systemctl enable --now wukongim
+```
+
+初始化配置默认监听本机回环地址；在本地电脑访问远程服务器时，建立 SSH 端口转发：
+
+```bash
+ssh -N -L 5001:127.0.0.1:5001 -L 5200:127.0.0.1:5200 -L 5301:127.0.0.1:5301 user@server-ip
+```
+
+更多细节见 [Linux 部署文档](https://docs.githubim.com/zh/server/deployment/linux/) 与 [多节点集群部署](https://docs.githubim.com/zh/server/deployment/multi-node/)。
+
+</details>
+
+### 方式二：Docker 多架构部署（`amd64 / arm64`）
+
+GHCR、Docker Hub 与阿里云容器镜像服务三仓同摘要发布，内置可选嵌入式 Prometheus。
+
+```bash
+cat > wukongim.toml <<'EOF'
+[node]
+id = 1
+data_dir = "/var/lib/wukongim"
+[api]
+listen_addr = "0.0.0.0:5001"
+[manager]
+listen_addr = "0.0.0.0:5301"
+auth_on = true
+jwt_secret = "replace-with-a-random-64-character-secret-before-production-use!"
+users = [{ username = "admin", password = "change-me-now", permissions = [{ resource = "*", actions = ["*"] }] }]
+EOF
+
+# 中国大陆推荐阿里云镜像；海外可使用 ghcr.io/wukongim/wukongim:3.0.0
+docker run -d --name wukongim --restart unless-stopped \
+  -p 127.0.0.1:5001:5001 -p 5100:5100 -p 5200:5200 -p 127.0.0.1:5301:5301 \
+  -v "$PWD/wukongim.toml:/etc/wukongim/wukongim.toml:ro" \
+  -v wukongim-data:/var/lib/wukongim \
+  registry.cn-shanghai.aliyuncs.com/wukongim/wukongim:3.0.0
+```
+
+> Linux 宿主机挂载配置权限（非 root 用户 `10001:10001`）与 Docker Compose 配置见 [Docker 部署文档](https://docs.githubim.com/zh/server/deployment/docker/)。
+
+<details>
+<summary><strong>方式三：本机源码一键拉起全部 6 大 Demo</strong></summary>
+
+需要 **Go 1.26+、Node.js 22.12+（或 20.19+）与 npm**（内置模拟模型，无需大模型 API Key）：
 
 ```bash
 git clone https://github.com/WuKongIM/WuKongIM.git
@@ -66,195 +197,131 @@ cd WuKongIM
 node demo/start.mjs
 ```
 
-已经克隆仓库？直接在仓库根目录执行 `node demo/start.mjs`。
-
-启动器会构建服务端、准备 Demo 后端，并在就绪后自动打开 Demo 首页。它启动一个采用 **256 个 Hash Slot** 的单节点集群，所有服务只监听回环地址。默认使用模拟模型，**无需模型 API Key**；首次运行会下载 Go 与 npm 依赖。
-
-| Demo | 可以体验 | 源码与指南 |
-| --- | --- | --- |
-| **即时聊天** | 单聊、群聊、消息编辑与历史恢复 | [聊天 Demo](./demo/chatdemo/README.md) |
-| **流式回复** | 逐段回复、模型接入、取消与失败处理 | [流式 Demo](./demo/streamdemo/README.md) |
-| **在线客服** | AI 接待、人工接管与多访客会话 | [客服 Demo](./demo/supportdemo/README.md) |
-| **Agent** | 工具调用、任务确认、暂停与取消 | [Agent Demo](./demo/agentdemo/README.md) |
-| **MQTT 智能门店** | 冷柜告警、远程制冷、设备回执、离线告警与 IM 协作 | [MQTT Demo](./demo/mqttdemo/README.md) |
-| **直播新品发布会** | 实时弹幕、点赞、置顶公告、房间禁言与重连恢复 | [直播 Demo](./demo/livedemo/README.md) |
-
-<details>
-<summary><strong>预览当前 Demo 界面</strong>：流式回复、在线客服、Agent 与手机聊天</summary>
-
-以下截图于 2026 年 10 月 2 日从实际运行的仓库 Demo 截取。点击图片可查看原图。
-
-<p><strong>流式回复</strong>：模拟模型的完整回复，通过真实消息服务逐段送达。</p>
-<p align="center">
-  <a href="./resources/readme/stream-demo.webp"><img src="./resources/readme/stream-demo.webp" alt="当前流式 Demo 展示已完成的回复" width="100%"></a>
-</p>
-
-<p><strong>在线客服</strong>：访客转人工，客服从工作台接入并回复。</p>
-<p align="center">
-  <a href="./resources/readme/support-demo.webp"><img src="./resources/readme/support-demo.webp" alt="当前客服 Demo 展示访客端与人工客服工作台" width="100%"></a>
-</p>
-
-<p><strong>Agent</strong>：资料检索已完成，创建测试待办前等待确认。</p>
-<p align="center">
-  <a href="./resources/readme/agent-demo.webp"><img src="./resources/readme/agent-demo.webp" alt="当前 Agent Demo 展示工具结果与待确认操作" width="100%"></a>
-</p>
-
-<p><strong>手机聊天</strong>：同一会话在手机尺寸的界面中同步恢复历史消息。</p>
-<p align="center">
-  <a href="./resources/readme/chat-demo-mobile-cn.webp"><img src="./resources/readme/chat-demo-mobile-cn.webp" alt="当前聊天 Demo 的手机界面" width="320"></a>
-</p>
+自动启动本机 256 哈希槽单节点集群与全部 6 个 Demo 后端，就绪后自动打开首页。无浏览器环境可加 `--no-open`，按 `Ctrl+C` 一键停止。详情见[启动器指南](./demo/README.md)。
 
 </details>
 
-体验时保持启动器运行，按 **Ctrl+C** 关闭本次启动的进程。每次运行的配置、日志、数据与 `run.json` 保存在 `demo/.runs/`，下次启动会创建新的运行目录。只输出地址、不打开浏览器时，使用 `node demo/start.mjs --no-open`。更多选项见[启动器指南](./demo/README.md)。
+---
 
-### 2. 完成第一次双向收发
+## 10 行代码，接入你的第一条实时消息
 
-从 Demo 首页打开**即时聊天**，使用两个独立的浏览器会话，例如普通窗口与无痕窗口。保留页面提供的 **API 地址**，填写以下测试凭据：
+WuKongIM 与你的业务系统彻底解耦：业务后端负责登录鉴权并调用 **WuKongIM HTTP API**，客户端通过官方 SDK 直连 **WuKongIM 网关**。
 
-| 会话 | 账号（UID） | Token |
+**1. 前端连接并接收普通消息与 AI 流式分片（`easyjssdk`）**
+
+```ts
+import { WKIM, WKIMChannelType, WKIMEvent } from 'easyjssdk';
+
+// 由你自己的已鉴权业务后端下发 { uid, token, websocketUrl }
+const im = WKIM.init(bootstrap.websocketUrl, {
+  uid: bootstrap.uid,
+  token: bootstrap.token,
+  deviceFlag: 1,
+});
+
+im.on(WKIMEvent.Message, (msg) => console.log('收到消息:', msg.payload));
+im.on(WKIMEvent.CustomEvent, (ev) => console.log('AI 流式分片:', ev));
+
+await im.connect();
+await im.send('bob', WKIMChannelType.Person, { type: 1, content: 'Hello from WuKongIM!' });
+```
+
+**2. 业务后端通过 HTTP API 实时推送**
+
+```bash
+# 为用户签发连接凭据（仅限可信后端调用）
+curl -fsS -X POST http://127.0.0.1:5001/user/token \
+  -H 'Content-Type: application/json' \
+  -d '{"uid":"bob","token":"bob-token","device_flag":1,"device_level":1}'
+
+# 向用户实时发送持久化消息（payload 为 {"type":1,"content":"Hello from WuKongIM!"} 的 Base64）
+curl -fsS -X POST http://127.0.0.1:5001/message/send \
+  -H 'Content-Type: application/json' \
+  -d '{"from_uid":"alice","channel_id":"bob","channel_type":1,"payload":"eyJ0eXBlIjoxLCJjb250ZW50IjoiSGVsbG8gZnJvbSBXdUtvbmdJTSEifQ=="}'
+```
+
+> [!IMPORTANT]
+> 请务必将 WuKongIM HTTP API 部署在可信业务后端或鉴权网关之后，不要直接暴露给公网客户端。完整可运行前后端示例（含离线恢复）见 [JavaScript / Web 快速接入](https://docs.githubim.com/zh/sdk/javascript/quickstart/)。
+
+### 官方多端 SDK
+
+| SDK | 适用场景 | 支持平台 |
 | --- | --- | --- |
-| Alice | `quickstart-alice` | `alice-local-token` |
-| Bob | `quickstart-bob` | `bob-local-token` |
+| [**WuKongIMSDK**](https://docs.githubim.com/zh/sdk/wukongim/) | 完整 IM 体验：本地存储、会话列表、未读数与离线同步 | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
+| [**WuKongEasySDK**](https://docs.githubim.com/zh/sdk/easy/) | 轻量实时连接、AI 流式回复、业务通知、直播与 IoT | Android · iOS · JavaScript / Web · Flutter · Rust · C# · C++ · Python |
 
-1. 在两个页面均勾选**创建或更新演示凭据（仅测试账号）**，点击**登录**，等待双方均显示**已连接**。
-2. 在 Alice 页面打开右上角 **`⋯` 演示工具** → **开始聊天** → **单聊**，填写 `quickstart-bob` 并确认。在 Bob 页面以相同方式选择 `quickstart-alice`。
-3. 发送 `hello from alice`，确认消息出现在 Bob 页面；再回复 `hello from bob`，确认 Alice 收到。
+---
 
-至此，你已验证连接、发送与在线投递的双向链路。演示凭据直接通过 `/user/token` 注册；正式接入时，身份验证与 Token 签发必须由可信业务后端负责。
+## 看得见的集群运维
 
-<p align="center">
-  <a href="./resources/readme/chat-demo.jpg"><img src="./resources/readme/chat-demo.jpg" alt="当前中文聊天 Demo 展示 Alice 与 Bob 已验证的双向会话" width="100%"></a>
-</p>
+每个 `wukongim` 二进制都内置 **Manager 运维控制台**（强制 JWT / RBAC 鉴权），将多节点状态、256 哈希槽分布、嵌入式 Prometheus 监控、热路径诊断、在线槽位迁移与集群备份收拢于同一界面。
 
-### 希望直接部署到服务器？
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./resources/readme/manager-cluster-cn.webp"><img src="./resources/readme/manager-cluster-cn.webp" alt="WuKongIM Manager 展示运行正常的 3 节点 Raft 集群" width="100%"></a><br>
+      <strong>3 节点集群状态与生命周期</strong> — 实时节点健康、Controller 主从角色与在线槽位迁入/迁出。
+    </td>
+    <td width="50%" valign="top">
+      <a href="./resources/readme/manager-slots-cn.webp"><img src="./resources/readme/manager-slots-cn.webp" alt="WuKongIM Manager 展示 256 哈希槽在 3 副本中的分布与日志高度" width="100%"></a><br>
+      <strong>256 哈希槽与 Raft 法定人数</strong> — 副本集合、主节点分布、同步状态与日志提交/应用高度一目了然。
+    </td>
+  </tr>
+</table>
 
-| 部署方式 | 从这里开始 |
-| --- | --- |
-| **Linux 软件包** | [APT / RPM 安装](https://docs.githubim.com/zh/server/deployment/linux/)：systemd 服务、配置初始化与就绪检查 |
-| **Docker** | [Docker 部署](https://docs.githubim.com/zh/server/deployment/docker/)：在容器中运行单节点集群 |
-| **多节点集群** | [多节点部署](https://docs.githubim.com/zh/server/deployment/multi-node/)：集群配置与网络接入 |
+[安全与访问控制](https://docs.githubim.com/zh/server/configuration/security/) · [备份与恢复](https://docs.githubim.com/zh/server/operations/backup-and-restore/) · [架构说明](https://docs.githubim.com/zh/server/architecture/) · [运维工具与 `wkcli`](https://docs.githubim.com/zh/server/tools/) · [性能排查手册](./docs/development/PERF_TRIAGE.md)
 
-<details>
-<summary><strong>Linux 软件包快速开始</strong>：安装、初始化并打开聊天 Demo</summary>
+---
 
-正式版（stable）软件源支持 **amd64/x86_64**：Ubuntu 24.04、Debian 13、Rocky Linux 9、AlmaLinux 9 和 RHEL 9。需要 systemd、sudo 和 curl，无需安装 Go。
+## 生产应用案例
 
-在 **Linux 服务器上**，选择自己的包管理器安装：
+### 唐僧叨叨 · TangSengDaoDao
 
-```bash
-# Ubuntu / Debian
-curl -fsSL https://packages.githubim.com/repo | sudo sh
-sudo apt update
-sudo apt install -y wukongim
-```
+基于 WuKongIM 构建的开源私有化即时通讯产品，覆盖 **iOS、Android、Web、Windows、macOS 与 Ubuntu Linux** 全平台客户端。WuKongIM 承担底层长连接、路由投递与消息持久化，唐僧叨叨专注打造完整的企业聊天、联系人、群组与协作体验。
 
-```bash
-# Rocky Linux / AlmaLinux / RHEL 9
-curl -fsSL https://packages.githubim.com/repo | sudo sh
-sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh
-sudo dnf install -y wukongim
-```
+[产品官网 ↗](https://tsdaodao.com/) · [开源代码与架构说明 ↗](https://github.com/TangSengDaoDao/TangSengDaoDaoServer)
 
-初始化配置，保存仅输出一次的 Manager 管理员密码，然后启动服务：
+---
 
-```bash
-wukongim version
-sudo wukongim init
-sudo wukongim config validate --config /etc/wukongim/wukongim.toml
-sudo systemctl enable --now wukongim
-curl --retry 30 --retry-delay 2 --retry-all-errors --max-time 5 --fail \
-  http://127.0.0.1:5001/readyz
-```
+## 源码构建与贡献
 
-等待返回 `{"ready":true}`。生成的配置只监听回环地址；使用远程服务器时，在**自己的电脑上**执行以下命令，将 `user@server-ip` 替换为实际 SSH 登录信息，并保持终端开启：
-
-```bash
-ssh -N \
-  -L 127.0.0.1:5001:127.0.0.1:5001 \
-  -L 127.0.0.1:5200:127.0.0.1:5200 \
-  -L 127.0.0.1:5301:127.0.0.1:5301 \
-  user@server-ip
-```
-
-浏览器就在服务器上运行时，可以跳过隧道。
-
-| 应用 | 地址 | 登录方式 |
-| --- | --- | --- |
-| 聊天 Demo | <http://127.0.0.1:5001/demo/?lang=zh> | 按上方双用户步骤体验；API 地址使用 `http://127.0.0.1:5001` |
-| Manager | <http://127.0.0.1:5301> | `admin` / 初始化时保存的密码 |
-
-较旧软件包的 Demo 界面可能不同。就绪检查或连接失败时，查看 `sudo journalctl -u wukongim -n 100 --no-pager`，并确认 SSH 隧道转发了端口 `5200`。
-
-使用 `sudo systemctl stop wukongim` 停止服务，使用 `sudo systemctl start wukongim` 恢复。软件包数据保留在 `/var/lib/wukongim`。
-
-</details>
-
-## 接入自己的应用
-
-从 [JavaScript / Web 快速接入](https://docs.githubim.com/zh/sdk/javascript/quickstart/)开始。可运行示例包含开发用后端、两个客户端会话与离线恢复；跑通后，用自己的身份认证与业务后端替换示例后端。
-
-```mermaid
-flowchart TB
-    Client["你的应用<br/>+ 客户端 SDK"] -->|"登录并获取连接凭据"| Backend["你的业务后端"]
-    Client <-->|"经鉴权的消息连接"| Gateway["WuKongIM Gateway"]
-    Backend -->|"可信服务间调用"| API["WuKongIM HTTP API"]
-    Gateway --> Core["WuKongIM 集群<br/>+ 内置存储"]
-    API --> Core
-```
-
-| WuKongIM 提供 | 你的应用负责 |
-| --- | --- |
-| 连接、频道消息存储、复制与在线投递 | 账号登录、Token 签发与 WuKongIM HTTP API 访问控制 |
-| 频道、订阅者与同步 API | 业务权限、好友/群组流程与 SDK 同步 Provider |
-| 客户端 SDK、Webhook 与插件接口 | 产品界面、媒体存储与具体业务逻辑 |
-
-**请将 WuKongIM HTTP API 放在可信业务后端或带认证的 API 网关之后：** 它没有内置的业务调用方认证，Manager 登录仅保护 Manager。发送成功表示服务端返回发送结果；接收方收到和处理消息是不同阶段，离线恢复需要客户端发起同步。
-
-### 选择 SDK
-
-| SDK | 适用需求 | 平台 |
-| --- | --- | --- |
-| [**WuKongIMSDK**](https://docs.githubim.com/zh/sdk/wukongim/) | 聊天状态、会话列表、未读数与离线恢复 | Android、iOS、JavaScript/Web、Flutter、HarmonyOS |
-| [**WuKongEasySDK**](https://docs.githubim.com/zh/sdk/easy/) | 轻量在线连接、消息收发与事件 | Android、iOS、JavaScript/Web、Flutter、Rust、C#、C++、Python |
-
-维护中的版本与平台教程见 [SDK 选型](https://docs.githubim.com/zh/sdk/)。旧的独立 UniApp SDK 已停止维护，请参照 [JavaScript / UniApp 迁移指南](https://docs.githubim.com/zh/sdk/javascript/advanced/offline-and-uniapp/)。
-
-## 看得见的运维
-
-内嵌 **Manager** 将集群状态、连接、频道、消息、诊断与备份集中在一个界面中。
-
-<p align="center">
-  <a href="./resources/readme/manager-nodes-cn.jpg"><img src="./resources/readme/manager-nodes-cn.jpg" alt="当前中文 Manager 展示单节点集群中存活且就绪的节点" width="100%"></a>
-</p>
-
-| 任务 | 指南 |
-| --- | --- |
-| 配置凭据与网络访问 | [安全与访问控制](https://docs.githubim.com/zh/server/configuration/security/) |
-| 保护数据并演练恢复 | [备份与恢复](https://docs.githubim.com/zh/server/operations/backup-and-restore/) |
-| 理解集群与工具 | [架构说明](https://docs.githubim.com/zh/server/architecture/) · [运维工具](https://docs.githubim.com/zh/server/tools/) |
-| 测量自己的业务负载 | [`wkcli bench`](./cmd/wkcli/internal/benchmark/README.md) · [性能排查手册](./docs/development/PERF_TRIAGE.md) |
-
-已公开的测量结果见[会话与消息性能报告](./docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md)。结果对应报告记录的历史版本与单台主机、三个进程的环境，请针对自己的版本、硬件与负载重新测量。
-
-## 开发与贡献
-
-仓库固定使用 **Go 1.26.10**。源码开发参照[配置与启动指南](https://docs.githubim.com/zh/server/configuration/)。
+仓库固定使用 **Go 1.26.10**，开发前请阅读[配置与启动指南](https://docs.githubim.com/zh/server/configuration/)、[仓库约定](./AGENTS.md)与 [CI 指南](./docs/development/CI.md)。
 
 ```bash
 GOWORK=off go build ./cmd/wukongim ./cmd/wkcli
 GOWORK=off go test ./cmd/... ./internal/... ./pkg/... ./scripts/... ./docker/... -count=1
 ```
 
-阅读[仓库约定](./AGENTS.md)与 [CI 指南](./docs/development/CI.md)。前端开发请参照 [Manager](./web/README.md) 和[聊天 Demo](./demo/chatdemo/README.md) 的构建指南；生成资源会嵌入 Go 二进制，变更后需重新构建并提交。
+前端源码位于 [`web/`](./web/README.md)（Manager）与 [`demo/chatdemo/`](./demo/chatdemo/README.md)，变更后请重新构建并提交嵌入到 Go 二进制的静态产物。
 
-[反馈问题](https://github.com/WuKongIM/WuKongIM/issues) · [查看版本](https://github.com/WuKongIM/WuKongIM/releases) · [更新日志](./CHANGELOG.md)
+## 社区与交流
 
-加入社区交流群：微信添加 **`wukongimgo`**，请注明 WuKongIM。
+- **问题反馈与需求建议**：[GitHub Issues](https://github.com/WuKongIM/WuKongIM/issues)
+- **版本发布与更新记录**：[GitHub Releases](https://github.com/WuKongIM/WuKongIM/releases) · [CHANGELOG.md](./CHANGELOG.md)
+- **微信技术交流群**：添加微信 **`wukongimgo`**，请注明 `WuKongIM`
+
+## 致谢
+
+WuKongIM 的构建离不开众多优秀开源项目的支持，特别感谢以下项目及其社区：
+
+- **存储与分布式共识**：[CockroachDB Pebble](https://github.com/cockroachdb/pebble) · [etcd/raft](https://github.com/etcd-io/raft)
+- **网络、HTTP 与并发基础设施**：[gnet](https://github.com/panjf2000/gnet) · [ants](https://github.com/panjf2000/ants) · [Gin](https://github.com/gin-gonic/gin) · [Zap](https://github.com/uber-go/zap) · [Cobra](https://github.com/spf13/cobra)
+- **可观测性与协议生态**：[Prometheus](https://github.com/prometheus/prometheus) · [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk) · [Eclipse Paho](https://github.com/eclipse-paho/paho.golang)
+- **控制台界面与文档站**：[React](https://github.com/facebook/react) · [Vite](https://github.com/vitejs/vite) · [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss) · [shadcn/ui](https://github.com/shadcn-ui/ui) · [Recharts](https://github.com/recharts/recharts) · [Fumadocs](https://github.com/fuma-nama/fumadocs)
+
+同时也衷心感谢每一位提交 Issue、参与压测与代码贡献的社区开发者。
+
+---
+
+<p align="center">
+  如果 WuKongIM 帮你省去了维护一堆消息中间件的烦恼，<br>
+  <strong>欢迎点亮一颗 ⭐ Star</strong>，让更多开发者看到它！
+</p>
 
 <p align="center">
   <a href="https://githubim.com">官网</a> ·
   <a href="https://docs.githubim.com/zh/">文档</a> ·
+  <a href="https://demo.githubim.com/">在线 Demo</a> ·
   <a href="./README.md">English</a><br>
   采用 <a href="./LICENSE">Apache License 2.0</a> 开源许可证。
 </p>
