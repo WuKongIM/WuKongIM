@@ -1,0 +1,241 @@
+---
+title: 批量读取消息讨论串摘要
+full: true
+_openapi:
+  preload:
+    - wukongim-product-http-complete-beta-zh
+  method: POST
+  webhook: false
+  toc:
+    - depth: 2
+      title: 请求体
+      url: '#request-body'
+    - depth: 2
+      title: 响应体
+      url: '#response-body'
+  structuredData:
+    headings:
+      - content: 批量读取消息讨论串摘要
+        id: 批量读取消息讨论串摘要
+    contents:
+      - content: 校验父频道成员可见性，非激活式读取最多 100 条根消息的回复数、最新回复序号及可选末条回复。
+        heading: 批量读取消息讨论串摘要
+      - content: >-
+          POST /channel/thread/summaries
+
+          listChannelThreadSummaries
+
+          批量读取消息讨论串摘要
+
+          校验父频道成员可见性，非激活式读取最多 100 条根消息的回复数、最新回复序号及可选末条回复。
+
+          ChannelThreadSummariesRequest
+
+          批量读取父频道下指定根消息讨论串摘要的请求参数。
+
+          additionalProperties true
+
+          login_uid `string` — 查看方用户 UID；用于校验父频道成员资格及个人会话 Thread ID 投影。
+
+          channel_id `string` minLength: 1 父频道 ID；普通频道 ID 或对称个人频道 ID 均可，个人对端 UID
+          会在配合 login_uid 时规范化。
+
+          channel_type `integer:uint8` 1–255 父频道类型；不能为 ChannelTypeThread（13）。
+
+          root_message_ids array<`string`> minItems: 1; maxItems: 100
+          要查询的十进制正整数根消息 ID 列表，至少 1 条、最多 100 条。
+
+          include_last_reply `integer` default: `0` 非 0 时为存在回复的讨论串额外读取最新一条可见回复。
+
+          200 Thread summaries for the requested root messages
+
+          ChannelThreadSummariesResponse
+
+          与请求根消息对应的讨论串摘要列表。
+
+          additionalProperties false
+
+          summaries array<`ChannelThreadSummaryResponse`> — 按请求顺序返回的讨论串摘要条目。
+
+          ChannelThreadSummaryResponse
+
+          单条根消息的讨论串摘要投影。
+
+          root_message_id `string` — 十进制字符串形式的根消息 ID。
+
+          thread_channel_id `string` — 派生并按 login_uid 投影后的 Thread Channel
+          ID（t1/...）。
+
+          thread_channel_type `integer:uint8` 13–13 固定为 ChannelTypeThread（13）。
+
+          reply_count `integer:uint64` 0–∞ 可见范围内当前存在的回复总数；无回复时为 0。
+
+          last_reply_seq `integer:uint64` 0–∞ 讨论串内最新已提交回复序号；无回复时为 0。
+
+          last_reply `LegacyMessage` additionalProperties: `false` 仅当请求
+          include_last_reply 非 0 且存在可见回复时返回。
+
+          LegacyMessage
+
+          仅当请求 include_last_reply 非 0 且存在可见回复时返回。
+
+          header `LegacyMessageHeader` additionalProperties: `false` 旧式消息
+          Header。
+
+          setting `integer:uint8` 0–255 WKProto Setting 位图。
+
+          message_id `integer:int64` — 服务端 int64 消息 ID。
+
+          message_idstr `string` — 仅 message_id 的十进制字符串镜像；不是 message_seq 的替代字段。
+
+          client_msg_no `string` — 原客户端编号；旧记录为空且有消息 ID 时，返回稳定的
+          wk3-legacy-<message_id> 只读兼容编号。可用于 /messages 查询，不是发送幂等键或事件写入键；原始记录不改写。
+
+          end `integer:uint8` 0–255 流消息结束兼容标志。
+
+          end_reason `integer:uint8` 0–255 流消息结束 Reason Code。
+
+          error `string` — 流消息错误说明。
+
+          stream_data `string | null` encoding: base64 Base64 编码的流数据；可能为 null。
+
+          event_meta `LegacyMessageEventMeta` additionalProperties: `false`
+          可选消息事件摘要。
+
+          event_sync_hint `LegacyMessageEventSyncHint` additionalProperties:
+          `false` 可选消息事件继续同步提示。
+
+          message_seq `integer:uint64` 0–∞ 消息在该 Channel 内的 uint64 序号。
+
+          from_uid `string` — 消息发送者 UID。
+
+          channel_id `string` — 消息所属 Channel ID。
+
+          channel_type `integer:uint8` 0–255 消息所属 Channel 类型。
+
+          topic `string` — 可选消息 Topic。
+
+          expire `integer:uint32` 0–∞ 消息过期秒数；0 表示未设置。
+
+          timestamp `integer:int32` — 服务端旧式秒级时间戳。
+
+          payload `string | null` encoding: base64 Base64 编码消息 Payload；可能为 null。
+
+          version `string` pattern: `^[0-9]+$` 内容修改版本；同一恢复代数内省略表示 0。
+
+          updated_at_ms `integer:int64` 0–∞ 服务端修改时间，Unix 毫秒；不改变原消息排序。
+
+          LegacyMessageHeader
+
+          旧式消息 Header。
+
+          no_persist `integer` enum: `0`, `1` 1 表示消息不持久化。
+
+          red_dot `integer` enum: `0`, `1` 1 表示客户端应显示红点。
+
+          sync_once `integer` enum: `0`, `1` 1 表示一次性命令消息。
+
+          LegacyMessageEventMeta
+
+          可选消息事件摘要。
+
+          has_events `boolean` — 是否存在事件。
+
+          completed `boolean` — 所有已知事件 lane 是否已结束。
+
+          event_version `integer:uint64` 0–∞ 事件摘要版本。
+
+          last_msg_event_seq `integer:uint64` 0–∞ 所有 lane 中最新的事件序号。
+
+          event_count `integer` 0–∞ 事件总数。
+
+          open_event_count `integer` 0–∞ 仍未结束的事件 lane 数量。
+
+          events array<`LegacyMessageEventKeyMeta`> — 按事件 lane 返回的摘要。
+
+          LegacyMessageEventKeyMeta
+
+          一条事件 lane 的摘要。
+
+          event_key `string` — 事件 lane Key。
+
+          status `string` — 该 lane 的当前状态。
+
+          last_msg_event_seq `integer:uint64` 0–∞ 该 lane 已知的最新事件序号。
+
+          snapshot `unknown` — full 摘要模式下的任意 JSON 快照。
+
+          end_reason `integer:uint8` 0–255 事件流结束 Reason Code。
+
+          error `string` — 事件流错误说明。
+
+          LegacyMessageEventSyncHint
+
+          可选消息事件继续同步提示。
+
+          client_msg_no `string` — 目标消息的客户端消息编号。
+
+          from_msg_event_seq `integer:uint64` 0–∞ 下一次事件同步的起始序号。
+
+          400 Input, validation, dependency, or downstream error
+
+          CompatibilityError
+
+          多个旧式入口共用的 HTTP 400 错误体。
+
+          msg `string` — 供人阅读且不保证稳定的错误文本；不要据此做机器分支。
+
+          status `integer` const: `400` 固定为 400 的应用层状态。
+
+          403 Parent channel membership required or channel disbanded
+
+          SendError
+
+          消息发送的 HTTP 错误体。
+
+          error `string` — 供人诊断的错误文本；不要按完整文本匹配。
+
+          503 Temporary read unavailability or restore maintenance; retry with
+          bounded backoff.
+
+          MaintenanceError
+
+          集群处于恢复维护期间的 503 错误体。
+
+          error `string` const: `"maintenance"` 稳定的 maintenance 错误类别。
+
+          message `string` const: `"restore maintenance is active"` 当前恢复维护说明。
+
+          MessageUpdateError
+
+          修改或临时读取失败；不返回部分结果。
+
+          status `integer` — HTTP 状态。
+
+          code `string` — 稳定错误码；结果不确定的写入保留完整重试身份。
+
+          msg `string` — 可选旧式诊断文本。
+---
+
+<Callout type="warn" title="接口边界">
+
+- **调用方**：仅限受信业务后端
+- **作用域**：在父频道成员可见范围内，非激活式读取最多 100 条根消息的讨论串摘要；不会激活 Thread 频道或创建会话目录条目。
+- **成功判定**：对尚无讨论串回复的根消息返回 reply_count=0、last_reply_seq=0 的零值摘要，并按 login_uid 投影个人父频道的 Thread ID。
+- **恢复**：临时读取不可用时直接返回 503，不返回部分结果；按退避策略重试，并丢弃旧 X-WK-Content-Epoch 代数的延迟响应。
+
+</Callout>
+
+{/* This file was generated by Fumadocs. Do not edit this file directly. Any changes should be made by running the generation command again. */}
+
+export default function Layout(props) {
+  const { APIPage, OpenAPIPage } = props.components ?? {};
+  // "APIPage" is the old name from v10, this allows both for backward compatibility
+  const Comp = OpenAPIPage ?? APIPage;
+  return (
+    <>
+      {props.children}
+      <Comp document="wukongim-product-http-complete-beta-zh" operations={[{"path":"/channel/thread/summaries","method":"post"}]} showDescription />
+    </>
+  );
+}

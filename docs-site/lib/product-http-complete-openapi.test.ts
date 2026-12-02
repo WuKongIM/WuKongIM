@@ -178,12 +178,12 @@ function jsonFieldsForStruct(file: string, typeName: string, seen = new Set<stri
 }
 
 describe('complete WuKongIM HTTP API OpenAPI contract', () => {
-  test('matches all and only the 48 runtime WuKongIM HTTP API registrations', async () => {
+  test('matches all and only the 49 runtime WuKongIM HTTP API registrations', async () => {
     const registered = await registeredProductOperations();
     const contracted = operationKeys().sort();
 
-    expect(registered).toHaveLength(48);
-    expect(contracted).toHaveLength(48);
+    expect(registered).toHaveLength(49);
+    expect(contracted).toHaveLength(49);
     expect(contracted).toEqual(registered);
   });
 
@@ -431,6 +431,7 @@ describe('complete WuKongIM HTTP API OpenAPI contract', () => {
       ['ChannelMessageSyncRequest', 'channel_messagesync.go', 'syncChannelMessagesRequest'],
       ['ChannelMessageSyncBatchItemRequest', 'channel_messagesync.go', 'syncChannelMessagesRequest'],
       ['ChannelMessageSyncBatchRequest', 'channel_messagesync.go', 'syncChannelMessagesBatchRequest'],
+      ['ChannelThreadSummariesRequest', 'message_thread.go', 'channelThreadSummariesRequest'],
       ['ConversationListRequest', 'conversation_list.go', 'conversationListRequest'],
       ['ConversationKey', 'conversation_list.go', 'conversationListKey'],
       ['ConversationMutationRequest', 'conversation_mutation.go', 'clearConversationUnreadRequest'],
@@ -554,6 +555,8 @@ describe('complete WuKongIM HTTP API OpenAPI contract', () => {
       'ChannelMessageSyncResponse',
       'ChannelMessageSyncBatchItemResponse',
       'ChannelMessageSyncBatchResponse',
+      'ChannelThreadSummaryResponse',
+      'ChannelThreadSummariesResponse',
       'ConversationListResponse',
       'ConversationListItem',
       'ConversationLastMessage',

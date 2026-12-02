@@ -366,6 +366,8 @@ const (
 	ChannelTypeAgent uint8 = 11 // 单聊Agent频道（AI Agent频道，频道ID内部结构为UID@AgentID的结构，类似单聊频道，此频道会针对于AI Agent场景做优化）
 	// ChannelTypeAgentGroup 群聊Agent频道
 	ChannelTypeAgentGroup uint8 = 12 // 群聊Agent频道（AI Agent群聊频道，类似群聊频道，此频道会针对于多Agent协同场景做优化）
+	// ChannelTypeThread is a derived message thread channel inheriting parent authorization without subscribers or conversations.
+	ChannelTypeThread uint8 = 13
 )
 
 const (

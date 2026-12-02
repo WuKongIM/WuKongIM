@@ -3,11 +3,11 @@
   "info": {
     "title": "WuKongIM HTTP API",
     "version": "3.0.0-beta-snapshot",
-    "description": "The 48 core WuKongIM HTTP API JSON operations, plus the plugin-defined ANY route in x-wukongim-extension-routes. Routes have no built-in authentication.",
+    "description": "The 49 core WuKongIM HTTP API JSON operations, plus the plugin-defined ANY route in x-wukongim-extension-routes. Routes have no built-in authentication.",
     "x-i18n": {
       "zh": {
         "title": "WuKongIM HTTP API",
-        "description": "与当前运行时的 48 个核心 WuKongIM HTTP API JSON 操作对齐；插件定义的 ANY 路由见 x-wukongim-extension-routes。这些路由没有内建鉴权。"
+        "description": "与当前运行时的 49 个核心 WuKongIM HTTP API JSON 操作对齐；插件定义的 ANY 路由见 x-wukongim-extension-routes。这些路由没有内建鉴权。"
       }
     }
   },
@@ -1343,6 +1343,83 @@
         }
       }
     },
+    "/channel/thread/summaries": {
+      "post": {
+        "operationId": "listChannelThreadSummaries",
+        "summary": "Read thread summaries for root messages",
+        "description": "Checks parent-channel membership and returns non-activating reply counts, latest reply sequence, and optional last reply for up to 100 root message IDs.",
+        "x-i18n": {
+          "zh": {
+            "summary": "批量读取消息讨论串摘要",
+            "description": "校验父频道成员可见性，非激活式读取最多 100 条根消息的回复数、最新回复序号及可选末条回复。"
+          }
+        },
+        "tags": [
+          "Messages"
+        ],
+        "security": [],
+        "x-wukongim-trust": "trusted-backend-only",
+        "requestBody": {
+          "$ref": "#/components/requestBodies/ChannelThreadSummaries"
+        },
+        "responses": {
+          "200": {
+            "description": "Thread summaries for the requested root messages",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelThreadSummariesResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-WK-Content-Epoch": {
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "description": "Successful-restore generation. Invalidate cached comparisons when it increases; discard delayed older generations.",
+                "x-i18n": {
+                  "zh": {
+                    "description": "成功恢复代数；增加后重置缓存版本比较，丢弃延迟到达的旧代数响应。"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/CompatibilityBadRequest"
+          },
+          "403": {
+            "description": "Parent channel membership required or channel disbanded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporary read unavailability or restore maintenance; retry with bounded backoff.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/MaintenanceError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessageUpdateError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/conversation/list": {
       "post": {
         "operationId": "listConversations",
@@ -2606,6 +2683,16 @@
           }
         }
       },
+      "ChannelThreadSummaries": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ChannelThreadSummariesRequest"
+            }
+          }
+        }
+      },
       "ConversationList": {
         "required": true,
         "content": {
@@ -3742,6 +3829,10 @@
             "minimum": 0,
             "maximum": 255
           },
+          "thread_root_message_id": {
+            "type": "string",
+            "description": "Optional decimal root message ID in the parent Channel. When non-blank, routes the reply into the derived ChannelTypeThread channel; rejected with subscribers, sync_once, or no_persist."
+          },
           "client_msg_no": {
             "type": "string",
             "description": "Optional client idempotency key. Omitted or blank values receive a new unique key, returned as client_msg_no; reuse an explicit key for retries."
@@ -3838,6 +3929,15 @@
           "client_msg_no": {
             "type": "string",
             "description": "Caller-provided client number, or a generated unique number when omitted or blank."
+          },
+          "thread_channel_id": {
+            "type": "string"
+          },
+          "thread_channel_type": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
           }
         }
       },
@@ -6214,6 +6314,96 @@
         "x-i18n": {
           "zh": {
             "description": "策略错误响应；维护状态使用独立 MaintenanceError 响应。"
+          }
+        }
+      },
+      "ChannelThreadSummariesRequest": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "channel_id",
+          "channel_type",
+          "root_message_ids"
+        ],
+        "properties": {
+          "login_uid": {
+            "type": "string"
+          },
+          "channel_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "channel_type": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 255
+          },
+          "root_message_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            }
+          },
+          "include_last_reply": {
+            "type": "integer",
+            "default": 0
+          }
+        }
+      },
+      "ChannelThreadSummaryResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "root_message_id",
+          "thread_channel_id",
+          "thread_channel_type",
+          "reply_count",
+          "last_reply_seq"
+        ],
+        "properties": {
+          "root_message_id": {
+            "type": "string"
+          },
+          "thread_channel_id": {
+            "type": "string"
+          },
+          "thread_channel_type": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 13,
+            "maximum": 13
+          },
+          "reply_count": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "last_reply_seq": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "last_reply": {
+            "$ref": "#/components/schemas/LegacyMessage"
+          }
+        }
+      },
+      "ChannelThreadSummariesResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "summaries"
+        ],
+        "properties": {
+          "summaries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelThreadSummaryResponse"
+            }
           }
         }
       }

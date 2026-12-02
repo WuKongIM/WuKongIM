@@ -282,20 +282,51 @@ func (a *App) prepareSyncChannelMessages(ctx context.Context, query SyncChannelM
 	if err != nil {
 		return preparedSyncChannelMessages{}, err
 	}
-	membership, ok, err := a.memberships.GetUserChannelMembership(ctx, query.LoginUID, query.ChannelID, int64(query.ChannelType))
+	authTarget, rootMsgID, isThread, err := threadParentTarget(query.ChannelID, query.ChannelType)
 	if err != nil {
 		return preparedSyncChannelMessages{}, err
 	}
-	prepared, err := prepareSyncMembership(query, membership, ok)
+	membership, ok, err := a.memberships.GetUserChannelMembership(ctx, query.LoginUID, authTarget.ID, int64(authTarget.Type))
+	if err != nil {
+		return preparedSyncChannelMessages{}, err
+	}
+	authQuery := query
+	authQuery.ChannelID = authTarget.ID
+	authQuery.ChannelType = authTarget.Type
+	prepared, err := prepareSyncMembership(authQuery, membership, ok)
 	if err != nil || prepared.empty {
 		return prepared, err
 	}
 	if a.channelState != nil {
-		channel, err := a.channelState.GetChannelForMessagePull(ctx, query.ChannelID, int64(query.ChannelType))
+		channel, err := a.channelState.GetChannelForMessagePull(ctx, authTarget.ID, int64(authTarget.Type))
 		if err := validateSyncChannelState(channel, err); err != nil {
 			return preparedSyncChannelMessages{}, err
 		}
 	}
+	if isThread {
+		return a.finalizeThreadSyncPrepared(ctx, query.ChannelID, authTarget, rootMsgID, membership, prepared)
+	}
+	return prepared, nil
+}
+
+// finalizeThreadSyncPrepared checks parent-root visibility against membership
+// floors and rewrites the scan target to the thread channel with MinSeq = 1.
+func (a *App) finalizeThreadSyncPrepared(ctx context.Context, threadID string, parent ChannelID, rootMsgID uint64, membership metadb.UserChannelMembership, prepared preparedSyncChannelMessages) (preparedSyncChannelMessages, error) {
+	if prepared.empty {
+		return prepared, nil
+	}
+	if floor := visibilityFloorFromMembership(membership); floor > 0 {
+		rootSeq, visible, err := a.resolveThreadRootSeq(ctx, parent.ID, parent.Type, rootMsgID)
+		if err != nil {
+			return preparedSyncChannelMessages{}, err
+		}
+		if !visible || rootSeq <= floor {
+			prepared.empty = true
+			return prepared, nil
+		}
+	}
+	prepared.query.ChannelID = ChannelID{ID: threadID, Type: channelTypeThread}
+	prepared.query.MinSeq = 1
 	return prepared, nil
 }
 
@@ -313,6 +344,12 @@ func (a *App) normalizeSyncChannelMessages(query SyncChannelMessagesQuery) (Sync
 	}
 	if query.ChannelType == channelTypePerson {
 		normalized, err := runtimechannelid.NormalizePersonChannel(loginUID, channelID)
+		if err != nil {
+			return SyncChannelMessagesQuery{}, err
+		}
+		channelID = normalized
+	} else if query.ChannelType == channelTypeThread {
+		normalized, err := a.normalizeThreadIDForUser(loginUID, channelID, true)
 		if err != nil {
 			return SyncChannelMessagesQuery{}, err
 		}

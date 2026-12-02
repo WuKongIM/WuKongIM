@@ -22,8 +22,53 @@ func (a *App) GatewaySendOrderKey(fromUID, id string, kind uint8) ChannelID {
 			return ChannelID{}
 		}
 		source = peer
+	} else if kind == channelTypeThread {
+		canonical, _, err := runtimechannelid.NormalizeThreadChannelForUser(fromUID, source)
+		if err != nil {
+			return ChannelID{}
+		}
+		source = canonical
 	}
 	return ChannelID{ID: source, Type: kind}
+}
+
+// resolveThreadSendPermissionTarget validates a thread target, checks for
+// disallowed CMD or nesting suffixes, canonicalizes or normalizes its DM parent,
+// and returns the canonical thread ChannelID along with a parent SendCommand.
+func (a *App) resolveThreadSendPermissionTarget(cmd SendCommand) (string, SendCommand, error) {
+	if cmd.SyncOnce || cmd.RequestScoped || (len(cmd.MessageScopedUIDs) > 0 && cmd.ChannelID == "") {
+		return "", SendCommand{}, ErrInvalidCommand
+	}
+	var channels runtimechannelid.CommandCodec
+	if a != nil {
+		channels = a.commandChannels
+	}
+	sourceID, alreadyCommandChannel := channels.FromCommandChannel(cmd.ChannelID)
+	if alreadyCommandChannel || sourceID == "" {
+		return "", SendCommand{}, ErrInvalidCommand
+	}
+	isSystem := a.isThreadSystemSender(cmd)
+	var (
+		canonicalThreadID string
+		parsed            runtimechannelid.ThreadChannel
+		err               error
+	)
+	if isSystem && !cmd.NormalizePersonChannel {
+		canonicalThreadID, parsed, err = runtimechannelid.CanonicalizeThreadChannel(sourceID)
+	} else {
+		canonicalThreadID, parsed, err = runtimechannelid.NormalizeThreadChannelForUser(cmd.FromUID, sourceID)
+	}
+	if err != nil {
+		return "", SendCommand{}, err
+	}
+	if channels.IsCommandChannel(parsed.ParentChannelID) {
+		return "", SendCommand{}, ErrInvalidCommand
+	}
+	parent := cmd
+	parent.ChannelID = parsed.ParentChannelID
+	parent.ChannelType = parsed.ParentChannelType
+	parent.NormalizePersonChannel = false
+	return canonicalThreadID, parent, nil
 }
 
 func (a *App) checkSendPermission(ctx context.Context, cmd SendCommand) (SendCommand, Reason, error) {
@@ -36,6 +81,35 @@ func (a *App) checkSendPermission(ctx context.Context, cmd SendCommand) (SendCom
 		if reason, err := a.checkSenderSendPermission(ctx, cmd.FromUID); reason != ReasonSuccess || err != nil {
 			return cmd, reason, err
 		}
+	}
+	if cmd.ChannelType == channelTypeThread {
+		canonicalThreadID, parentCmd, err := a.resolveThreadSendPermissionTarget(cmd)
+		if err != nil {
+			return cmd, 0, err
+		}
+		cmd.ChannelID = canonicalThreadID
+		if a == nil || a.permissions == nil {
+			return cmd, ReasonSuccess, nil
+		}
+		if (a.systemUIDs != nil && a.systemUIDs.IsSystemUID(cmd.FromUID)) || (a.systemDeviceID != "" && cmd.DeviceID == a.systemDeviceID) {
+			reason, err := a.checkTerminalChannelPermission(ctx, parentCmd)
+			return cmd, reason, err
+		}
+		var (
+			reason  Reason
+			permErr error
+		)
+		switch parentCmd.ChannelType {
+		case channelTypePerson:
+			if reason, permErr = a.checkTerminalChannelPermission(ctx, parentCmd); permErr == nil && reason == ReasonSuccess {
+				reason, permErr = a.checkPersonSendPermission(ctx, parentCmd)
+			}
+		case channelTypeGroup:
+			reason, permErr = a.checkGroupSendPermission(ctx, parentCmd)
+		default:
+			return cmd, ReasonInvalidRequest, ErrInvalidCommand
+		}
+		return cmd, reason, permErr
 	}
 	if cmd.RequestScoped || (len(cmd.MessageScopedUIDs) > 0 && cmd.ChannelID == "") {
 		return cmd, ReasonSuccess, nil

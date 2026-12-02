@@ -3,6 +3,7 @@ package meta
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -291,5 +292,33 @@ func TestSubscriberMutationVersionAdvancesAndInvalidatesChannelCache(t *testing.
 	}
 	if got.SubscriberMutationVersion != 8 {
 		t.Fatalf("version after high request = %d, want 8", got.SubscriberMutationVersion)
+	}
+}
+
+func TestSubscriberRejectsThreadChannelType(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+	}()
+	shard := db.ForHashSlot(7)
+	threadID := "t1/2/100/ZzE"
+
+	if err := shard.AddSubscribers(ctx, threadID, 13, []string{"u1"}, 1); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("Shard.AddSubscribers(thread) err = %v, want ErrInvalidArgument", err)
+	}
+
+	batch := db.NewWriteBatch()
+	defer batch.Close()
+	if err := batch.AddSubscribers(7, threadID, 13, []string{"u1"}, 1); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("WriteBatch.AddSubscribers(thread) err = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := batch.AddSubscribersCounted(7, threadID, 13, []string{"u1"}, 1); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("WriteBatch.AddSubscribersCounted(thread) err = %v, want ErrInvalidArgument", err)
 	}
 }

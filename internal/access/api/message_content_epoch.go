@@ -15,7 +15,7 @@ func (s *Server) messageContentEpochMiddleware() gin.HandlerFunc {
 			return
 		}
 		switch c.Request.URL.Path {
-		case "/message/update", "/channel/messageupdates", "/messages", "/channel/messagesync", "/channel/messagesyncbatch", "/conversation/list", "/conversation/sync":
+		case "/message/update", "/channel/messageupdates", "/messages", "/channel/messagesync", "/channel/messagesyncbatch", "/channel/thread/summaries", "/conversation/list", "/conversation/sync":
 		default:
 			return
 		}

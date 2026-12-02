@@ -9,7 +9,10 @@ import (
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 )
 
-const channelTypePerson uint8 = 1
+const (
+	channelTypePerson uint8 = 1
+	channelTypeThread uint8 = 13
+)
 
 const (
 	idempotencyFNV64aOffset = 14695981039346656037
@@ -101,7 +104,37 @@ type canonicalTerminalResult struct {
 	command SendCommand
 }
 
+func resolveThreadChannelForAppend(fromUID, channelID string, normalizePerson bool, codec runtimechannelid.CommandCodec) (string, runtimechannelid.ThreadChannel, error) {
+	if codec.IsCommandChannel(channelID) {
+		return "", runtimechannelid.ThreadChannel{}, ErrInvalidCommand
+	}
+	var (
+		canonical string
+		parsed    runtimechannelid.ThreadChannel
+		err       error
+	)
+	if normalizePerson {
+		canonical, parsed, err = runtimechannelid.NormalizeThreadChannelForUser(fromUID, channelID)
+	} else {
+		canonical, parsed, err = runtimechannelid.CanonicalizeThreadChannel(channelID)
+	}
+	if err != nil {
+		return "", runtimechannelid.ThreadChannel{}, err
+	}
+	if codec.IsCommandChannel(parsed.ParentChannelID) {
+		return "", runtimechannelid.ThreadChannel{}, ErrInvalidCommand
+	}
+	return canonical, parsed, nil
+}
+
 func preparedCommandMatchesTarget(target AuthorityTarget, cmd SendCommand) bool {
+	if cmd.NoPersist && cmd.ChannelType == channelTypeThread {
+		_, parsed, err := resolveThreadChannelForAppend(cmd.FromUID, cmd.ChannelID, cmd.NormalizePersonChannel, runtimechannelid.CommandCodec{})
+		if err != nil {
+			return false
+		}
+		return target.ChannelID.ID == parsed.ParentChannelID && target.ChannelID.Type == parsed.ParentChannelType
+	}
 	f := cmd.PersonDirectoryFence
 	return target.ChannelID.ID == cmd.ChannelID && target.ChannelID.Type == cmd.ChannelType &&
 		(f == (metadb.PersonDirectoryAppendFence{}) || (f.Valid() && f.ChannelEpoch == target.Epoch && f.LeaderEpoch == target.LeaderEpoch && f.RouteGeneration == target.RouteGeneration))
@@ -244,7 +277,16 @@ func prepareValidatedCommand(ctx context.Context, cmd SendCommand, ports prepare
 			return cmd, prepareSendResult{result: SendResult{Reason: reason}}, true
 		}
 	}
-	if normalizePerson && cmd.NormalizePersonChannel && cmd.ChannelType == channelTypePerson {
+	if cmd.ChannelType == channelTypeThread {
+		if cmd.SyncOnce {
+			return cmd, prepareSendResult{err: ErrInvalidCommand}, true
+		}
+		channelID, _, err := resolveThreadChannelForAppend(cmd.FromUID, cmd.ChannelID, normalizePerson && cmd.NormalizePersonChannel, ports.commandChannels)
+		if err != nil {
+			return cmd, prepareSendResult{err: err}, true
+		}
+		cmd.ChannelID = channelID
+	} else if normalizePerson && cmd.NormalizePersonChannel && cmd.ChannelType == channelTypePerson {
 		// A command suffix belongs to the channel, never to either participant UID.
 		sourceID, isCommand := ports.commandChannels.FromCommandChannel(cmd.ChannelID)
 		channelID, err := runtimechannelid.NormalizePersonChannel(cmd.FromUID, sourceID)

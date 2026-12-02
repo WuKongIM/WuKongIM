@@ -47,7 +47,7 @@ func mapSendCommandWithPayload(ctx *coregateway.Context, pkt *frame.SendPacket, 
 	cmd.Setting = pkt.Setting.Uint8()
 	cmd.Topic = pkt.Topic
 	cmd.Expire = pkt.Expire
-	cmd.NormalizePersonChannel = pkt.ChannelType == frame.ChannelTypePerson
+	cmd.NormalizePersonChannel = pkt.ChannelType == frame.ChannelTypePerson || pkt.ChannelType == frame.ChannelTypeThread
 	cmd.Payload = pkt.Payload
 	cmd.NoPersist = pkt.Framer.NoPersist
 	cmd.SyncOnce = pkt.Framer.SyncOnce

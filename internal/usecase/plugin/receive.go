@@ -229,6 +229,9 @@ func (a *App) receivePacketFromOfflineEvent(event pluginevents.ReceiveOffline) *
 
 func (a *App) receiveChannelIDForRecipient(event pluginevents.ReceiveOffline) string {
 	sourceChannelID, _ := a.commandChannels.FromCommandChannel(event.ChannelID)
+	if protocolmeta.ChannelType(event.ChannelType) == protocolmeta.ChannelTypeThread && event.UID != "" {
+		return runtimechannelid.ProjectThreadChannelForUser(event.UID, sourceChannelID)
+	}
 	if protocolmeta.ChannelType(event.ChannelType) != protocolmeta.ChannelTypePerson || event.UID == "" {
 		return sourceChannelID
 	}

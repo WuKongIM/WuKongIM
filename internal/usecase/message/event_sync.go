@@ -80,6 +80,12 @@ func (a *App) SyncMessageEvents(ctx context.Context, q MessageEventSyncQuery) (M
 		if err != nil {
 			return out, err
 		}
+	} else if q.ChannelType == int64(channelTypeThread) {
+		var err error
+		channel, err = a.normalizeThreadIDForUser(q.FromUID, q.ChannelID, false)
+		if err != nil {
+			return out, err
+		}
 	}
 	states, err := reader.ListMessageEventStatesBySequence(ctx, MessageEventMessageKey{ChannelID: channel, ChannelType: q.ChannelType, ClientMsgNo: q.ClientMsgNo}, q.FromMsgEventSeq, q.EventKey, q.Limit+1)
 	if err != nil {

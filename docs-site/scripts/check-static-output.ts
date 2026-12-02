@@ -694,7 +694,7 @@ export async function checkStaticOutput() {
       }
     }
     const protocolDictionaryFacts = {
-      'channel-types': ['| 1 | `ChannelTypePerson` |', '| 12 | `ChannelTypeAgentGroup` |'],
+      'channel-types': ['| 1 | `ChannelTypePerson` |', '| 12 | `ChannelTypeAgentGroup` |', '| 13 | `ChannelTypeThread` |'],
       'device-flags': [
         '| 0 | `APP` |',
         '| 99 | `SYSTEM` |',

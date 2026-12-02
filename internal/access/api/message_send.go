@@ -7,26 +7,28 @@ import (
 
 	"github.com/WuKongIM/WuKongIM/internal/observability/diagnostics/tracectx"
 	messageusecase "github.com/WuKongIM/WuKongIM/internal/usecase/message"
+	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
 
 type sendMessageRequest struct {
-	FromUID       string                   `json:"from_uid"`
-	LegacyFromUID string                   `json:"sender_uid"`
-	DeviceID      string                   `json:"device_id"`
-	ChannelID     string                   `json:"channel_id"`
-	ChannelType   uint8                    `json:"channel_type"`
-	ClientMsgNo   string                   `json:"client_msg_no"`
-	Setting       uint8                    `json:"setting"`
-	Topic         string                   `json:"topic"`
-	Expire        uint32                   `json:"expire"`
-	Payload       string                   `json:"payload"`
-	Subscribers   []string                 `json:"subscribers"`
-	Header        sendMessageHeaderRequest `json:"header"`
-	NoPersist     int                      `json:"no_persist"`
-	SyncOnce      int                      `json:"sync_once"`
+	FromUID             string                   `json:"from_uid"`
+	LegacyFromUID       string                   `json:"sender_uid"`
+	DeviceID            string                   `json:"device_id"`
+	ChannelID           string                   `json:"channel_id"`
+	ChannelType         uint8                    `json:"channel_type"`
+	ThreadRootMessageID string                   `json:"thread_root_message_id,omitempty"`
+	ClientMsgNo         string                   `json:"client_msg_no"`
+	Setting             uint8                    `json:"setting"`
+	Topic               string                   `json:"topic"`
+	Expire              uint32                   `json:"expire"`
+	Payload             string                   `json:"payload"`
+	Subscribers         []string                 `json:"subscribers"`
+	Header              sendMessageHeaderRequest `json:"header"`
+	NoPersist           int                      `json:"no_persist"`
+	SyncOnce            int                      `json:"sync_once"`
 }
 
 type sendMessageHeaderRequest struct {
@@ -40,10 +42,12 @@ type sendMessageHeaderRequest struct {
 
 type sendMessageResponse struct {
 	// ClientMsgNo is the caller-provided or generated identifier stored with the message.
-	ClientMsgNo string `json:"client_msg_no"`
-	MessageID   int64  `json:"message_id"`
-	MessageSeq  uint64 `json:"message_seq"`
-	Reason      uint8  `json:"reason"`
+	ClientMsgNo       string `json:"client_msg_no"`
+	MessageID         int64  `json:"message_id"`
+	MessageSeq        uint64 `json:"message_seq"`
+	Reason            uint8  `json:"reason"`
+	ThreadChannelID   string `json:"thread_channel_id,omitempty"`
+	ThreadChannelType uint8  `json:"thread_channel_type,omitempty"`
 }
 
 func (s *Server) registerMessageRoutes() {
@@ -62,6 +66,7 @@ func (s *Server) registerMessageRoutes() {
 	s.engine.POST("/message/cmd/unbind", s.handleMessageCMDUnbind)
 	s.engine.POST("/channel/messagesync", s.handleChannelMessageSync)
 	s.engine.POST("/channel/messagesyncbatch", s.handleChannelMessageSyncBatch)
+	s.engine.POST("/channel/thread/summaries", s.handleChannelThreadSummaries)
 }
 
 func (s *Server) handleSendMessage(c *gin.Context) {
@@ -119,12 +124,37 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 	reqCtx, traceCtx := tracectx.Ensure(reqCtx, nil)
 	noPersist := req.Header.NoPersist != 0 || req.NoPersist != 0
 	syncOnce := req.Header.SyncOnce != 0 || req.SyncOnce != 0
+	channelID := req.ChannelID
+	channelType := req.ChannelType
+	if req.ThreadRootMessageID != "" {
+		threadRootRaw := strings.TrimSpace(req.ThreadRootMessageID)
+		if requestScoped || syncOnce || channelType == frame.ChannelTypeThread || (channelType != frame.ChannelTypePerson && channelType != frame.ChannelTypeGroup) {
+			writeSendJSONError(c, http.StatusBadRequest, "invalid request")
+			return
+		}
+		rootID, ok := runtimechannelid.ParseStrictPositiveUint64(threadRootRaw)
+		if !ok {
+			writeSendJSONError(c, http.StatusBadRequest, "invalid request")
+			return
+		}
+		encoded, encErr := runtimechannelid.EncodeThreadChannel(runtimechannelid.ThreadChannel{
+			ParentChannelID:   channelID,
+			ParentChannelType: channelType,
+			RootMessageID:     rootID,
+		})
+		if encErr != nil {
+			writeSendJSONError(c, http.StatusBadRequest, "invalid channel id")
+			return
+		}
+		channelID = encoded
+		channelType = frame.ChannelTypeThread
+	}
 	cmd := messageusecase.SendCommand{
 		TraceID:                traceCtx.TraceID,
 		FromUID:                req.FromUID,
 		DeviceID:               req.DeviceID,
-		ChannelID:              req.ChannelID,
-		ChannelType:            req.ChannelType,
+		ChannelID:              channelID,
+		ChannelType:            channelType,
 		ClientMsgNo:            req.ClientMsgNo,
 		Setting:                req.Setting,
 		Topic:                  req.Topic,
@@ -133,7 +163,7 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 		NoPersist:              noPersist,
 		RedDot:                 req.Header.RedDot != 0,
 		SyncOnce:               syncOnce,
-		NormalizePersonChannel: req.ChannelType == frame.ChannelTypePerson,
+		NormalizePersonChannel: channelType == frame.ChannelTypePerson || channelType == frame.ChannelTypeThread,
 		ProtocolVersion:        frame.LatestVersion,
 	}
 	if requestScoped {
@@ -152,12 +182,21 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 		writeSendJSONError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	c.JSON(http.StatusOK, sendMessageResponse{
+	resp := sendMessageResponse{
 		ClientMsgNo: req.ClientMsgNo,
 		MessageID:   int64(result.MessageID),
 		MessageSeq:  result.MessageSeq,
 		Reason:      uint8(mapMessageReason(result.Reason)),
-	})
+	}
+	if cmd.ChannelType == frame.ChannelTypeThread && result.Reason == messageusecase.ReasonSuccess {
+		canonicalID := cmd.ChannelID
+		if normalized, _, normErr := runtimechannelid.NormalizeThreadChannelForUser(req.FromUID, canonicalID); normErr == nil {
+			canonicalID = normalized
+		}
+		resp.ThreadChannelID = runtimechannelid.ProjectThreadChannelForUser(req.FromUID, canonicalID)
+		resp.ThreadChannelType = frame.ChannelTypeThread
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func writeSendJSONError(c *gin.Context, status int, message string) {

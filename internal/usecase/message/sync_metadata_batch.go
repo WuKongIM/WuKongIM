@@ -2,6 +2,8 @@ package message
 
 import (
 	"context"
+
+	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 )
 
@@ -24,14 +26,24 @@ func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChan
 		})
 		return errs
 	}
-	normalized := make([]SyncChannelMessagesQuery, len(items))
+	type syncBatchItemState struct {
+		normalized SyncChannelMessagesQuery
+		authTarget ChannelID
+		rootMsgID  uint64
+		isThread   bool
+		membership metadb.UserChannelMembership
+	}
+	itemStates := make([]syncBatchItemState, len(items))
 	keys := make([]ChannelID, 0, len(items))
 	indexes := make([]int, 0, len(items))
 	for i, item := range items {
 		item.LoginUID = uid
-		normalized[i], errs[i] = a.normalizeSyncChannelMessages(item)
+		itemStates[i].normalized, errs[i] = a.normalizeSyncChannelMessages(item)
 		if errs[i] == nil {
-			keys = append(keys, ChannelID{ID: normalized[i].ChannelID, Type: item.ChannelType})
+			itemStates[i].authTarget, itemStates[i].rootMsgID, itemStates[i].isThread, errs[i] = threadParentTarget(itemStates[i].normalized.ChannelID, item.ChannelType)
+		}
+		if errs[i] == nil {
+			keys = append(keys, itemStates[i].authTarget)
 			indexes = append(indexes, i)
 		}
 	}
@@ -55,24 +67,64 @@ func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChan
 			errs[i] = facts[j].Err
 			continue
 		}
-		prepared[i], errs[i] = prepareSyncMembership(normalized[i], facts[j].Membership, facts[j].Found)
+		authQuery := itemStates[i].normalized
+		authQuery.ChannelID = itemStates[i].authTarget.ID
+		authQuery.ChannelType = itemStates[i].authTarget.Type
+		prepared[i], errs[i] = prepareSyncMembership(authQuery, facts[j].Membership, facts[j].Found)
+		itemStates[i].membership = facts[j].Membership
 		if errs[i] == nil && !prepared[i].empty {
 			channelKeys = append(channelKeys, keys[j])
 			channelIndexes = append(channelIndexes, i)
 		}
 	}
-	if a.channelState == nil || len(channelKeys) == 0 {
-		return errs
+	if a.channelState != nil && len(channelKeys) > 0 {
+		states, err := channels.GetChannelsForMessagePull(ctx, channelKeys)
+		if err == nil && len(states) != len(channelKeys) {
+			err = ErrSyncBatchResultMismatch
+		}
+		for j, i := range channelIndexes {
+			if err != nil {
+				errs[i] = err
+			} else {
+				errs[i] = validateSyncChannelState(states[j].Channel, states[j].Err)
+			}
+		}
 	}
-	states, err := channels.GetChannelsForMessagePull(ctx, channelKeys)
-	if err == nil && len(states) != len(channelKeys) {
-		err = ErrSyncBatchResultMismatch
+	var (
+		threadItemIndexes []int
+		threadRootKeys    []threadRootCacheKey
+	)
+	for _, i := range channelIndexes {
+		if errs[i] != nil || !itemStates[i].isThread || prepared[i].empty {
+			continue
+		}
+		st := itemStates[i]
+		if floor := visibilityFloorFromMembership(st.membership); floor > 0 {
+			threadItemIndexes = append(threadItemIndexes, i)
+			threadRootKeys = append(threadRootKeys, threadRootCacheKey{
+				parentID:      st.authTarget.ID,
+				parentType:    st.authTarget.Type,
+				rootMessageID: st.rootMsgID,
+			})
+			continue
+		}
+		prepared[i].query.ChannelID = ChannelID{ID: st.normalized.ChannelID, Type: channelTypeThread}
+		prepared[i].query.MinSeq = 1
 	}
-	for j, i := range channelIndexes {
-		if err != nil {
-			errs[i] = err
-		} else {
-			errs[i] = validateSyncChannelState(states[j].Channel, states[j].Err)
+	if len(threadRootKeys) > 0 {
+		seqs, visibleList, rootErrs := a.resolveThreadRootSeqBatch(ctx, threadRootKeys, 0)
+		for tIdx, i := range threadItemIndexes {
+			if rootErrs[tIdx] != nil {
+				errs[i] = rootErrs[tIdx]
+				continue
+			}
+			floor := visibilityFloorFromMembership(itemStates[i].membership)
+			if !visibleList[tIdx] || seqs[tIdx] <= floor {
+				prepared[i].empty = true
+				continue
+			}
+			prepared[i].query.ChannelID = ChannelID{ID: itemStates[i].normalized.ChannelID, Type: channelTypeThread}
+			prepared[i].query.MinSeq = 1
 		}
 	}
 	return errs

@@ -167,6 +167,8 @@ var (
 	ErrAppendFailed = contract.ErrAppendFailed
 	// ErrAppendResultMissing reports a successful batch append response without a matching item result.
 	ErrAppendResultMissing = contract.ErrAppendResultMissing
+	// ErrInvalidCommand reports a malformed send command.
+	ErrInvalidCommand = contract.ErrInvalidCommand
 	// ErrRequestSubscribersRequireSyncOnce reports that request-scoped sends must be sync_once.
 	ErrRequestSubscribersRequireSyncOnce = contract.ErrRequestSubscribersRequireSyncOnce
 	// ErrRequestSubscribersConflictChannel reports that request-scoped sends cannot specify a channel.

@@ -16,8 +16,10 @@ func mapSendError(err error) (int, string, bool) {
 		return http.StatusNotFound, "channel not found", true
 	case errors.Is(err, messageusecase.ErrNotLeader), errors.Is(err, messageusecase.ErrStaleRoute), errors.Is(err, messageusecase.ErrRouteNotReady):
 		return http.StatusServiceUnavailable, "retry required", true
-	case errors.Is(err, runtimechannelid.ErrInvalidPersonChannel), errors.Is(err, runtimechannelid.ErrInvalidAgentChannel):
+	case errors.Is(err, runtimechannelid.ErrInvalidPersonChannel), errors.Is(err, runtimechannelid.ErrInvalidAgentChannel), errors.Is(err, runtimechannelid.ErrInvalidThreadChannel):
 		return http.StatusBadRequest, "invalid channel id", true
+	case errors.Is(err, messageusecase.ErrInvalidCommand):
+		return http.StatusBadRequest, "invalid request", true
 	case errors.Is(err, messageusecase.ErrRequestSubscribersRequireSyncOnce):
 		return http.StatusBadRequest, "request subscribers require sync_once", true
 	case errors.Is(err, messageusecase.ErrRequestSubscribersConflictChannel):

@@ -21,6 +21,7 @@ const (
 	channelTypeInfo            uint8 = 6
 	channelTypeVisitors        uint8 = 10
 	channelTypeAgent           uint8 = 11
+	channelTypeThread          uint8 = 13
 
 	// sendBatchPermissionWorkers bounds concurrent authoritative metadata reads
 	// without changing the original item order used by hooks and append admission.
@@ -119,6 +120,11 @@ func (a *App) Send(ctx context.Context, cmd SendCommand) (SendResult, error) {
 	}
 	if reason != ReasonSuccess {
 		return SendResult{Reason: reason}, nil
+	}
+	if cmd.ChannelType == channelTypeThread {
+		if rootReason, rootErr := a.validateThreadRootForSend(ctx, cmd); rootErr != nil || rootReason != ReasonSuccess {
+			return SendResult{Reason: rootReason}, rootErr
+		}
 	}
 	permissionChannelID, permissionChannelType := cmd.ChannelID, cmd.ChannelType
 	cmd, reason, err = a.beforeSendHook(ctx, cmd)
@@ -253,6 +259,7 @@ func (a *App) sendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemR
 	for _, item := range items {
 		recordPreparationAttempt(item.Context, sendtrace.StageMessagePermissionBatch, permissionStartedAt, permissionDuration, permissionResult)
 	}
+	a.validateThreadRootsForBatch(items, prepared, contexts, allowedItems, results)
 	for i := range items {
 		if !allowedItems[i] {
 			finalize(i, results[i])
@@ -418,6 +425,14 @@ func (a *App) sendBatchEachOne(item SendBatchItem, emit func(int, SendBatchItemR
 		})
 	}
 	item.Command.ChannelID = outcome.channelID
+	if item.Command.ChannelType == channelTypeThread {
+		if rootReason, rootErr := a.validateThreadRootForSend(ctx, item.Command); rootErr != nil || rootReason != ReasonSuccess {
+			return emit(0, SendBatchItemResult{
+				Result: SendResult{Reason: rootReason},
+				Err:    rootErr,
+			})
+		}
+	}
 
 	preAppendStartedAt := time.Now()
 	directoryErr, invariantErr := a.admitSinglePersonDirectory(ctx, &item.Command, outcome.personDirectoryFact)
@@ -890,7 +905,7 @@ func sendBatchPermissionDeadlineCohorts(items []SendBatchItem, groups []sendBatc
 func permissionScopeForBatch(cmd SendCommand) (sendPermissionScope, bool) {
 	// Request-scoped delivery can depend on the complete target slice and is
 	// independently scoped. Its user fact is still deduplicated in the read plan.
-	if cmd.RequestScoped || len(cmd.MessageScopedUIDs) > 0 {
+	if cmd.RequestScoped || len(cmd.MessageScopedUIDs) > 0 || (cmd.ChannelType == channelTypeThread && cmd.SyncOnce) {
 		return sendPermissionScope{}, false
 	}
 	return sendPermissionScope{
@@ -985,6 +1000,11 @@ func (a *App) beforePluginSendHook(ctx context.Context, cmd SendCommand) (SendCo
 		checked, reason, err := a.checkSendPermission(ctx, mutated)
 		if err != nil || reason != ReasonSuccess {
 			return checked, reason, err
+		}
+		if checked.ChannelType == channelTypeThread {
+			if rootReason, rootErr := a.validateThreadRootForSend(ctx, checked); rootErr != nil || rootReason != ReasonSuccess {
+				return checked, rootReason, rootErr
+			}
 		}
 		if directoryErr, invariantErr := a.admitSinglePersonDirectory(ctx, &checked, nil); directoryErr != nil || invariantErr != nil {
 			return checked, ReasonSystemError, errors.Join(directoryErr, invariantErr)

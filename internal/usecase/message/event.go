@@ -13,7 +13,7 @@ func (a *App) AppendMessageEvent(ctx context.Context, event MessageEventAppend) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	event, err := normalizeMessageEventAppendCommand(event)
+	event, err := a.normalizeMessageEventAppendCommand(event)
 	if err != nil {
 		return MessageEventAppendResult{}, err
 	}
@@ -61,7 +61,7 @@ func (a *App) AppendMessageEvent(ctx context.Context, event MessageEventAppend) 
 	return result, nil
 }
 
-func normalizeMessageEventAppendCommand(event MessageEventAppend) (MessageEventAppend, error) {
+func (a *App) normalizeMessageEventAppendCommand(event MessageEventAppend) (MessageEventAppend, error) {
 	event.ChannelID = strings.TrimSpace(event.ChannelID)
 	event.FromUID = strings.TrimSpace(event.FromUID)
 	event.ClientMsgNo = strings.TrimSpace(event.ClientMsgNo)
@@ -93,7 +93,7 @@ func normalizeMessageEventAppendCommand(event MessageEventAppend) (MessageEventA
 		event.EventKey = EventKeyFinish
 	}
 
-	channelID, err := normalizeMessageEventChannelID(event)
+	channelID, err := a.normalizeMessageEventChannelID(event)
 	if err != nil {
 		return MessageEventAppend{}, err
 	}
@@ -101,10 +101,12 @@ func normalizeMessageEventAppendCommand(event MessageEventAppend) (MessageEventA
 	return event, nil
 }
 
-func normalizeMessageEventChannelID(event MessageEventAppend) (string, error) {
+func (a *App) normalizeMessageEventChannelID(event MessageEventAppend) (string, error) {
 	switch event.ChannelType {
 	case int64(channelTypePerson):
 		return runtimechannelid.NormalizePersonChannel(event.FromUID, event.ChannelID)
+	case int64(channelTypeThread):
+		return a.normalizeThreadIDForUser(event.FromUID, event.ChannelID, true)
 	case int64(channelTypeAgent):
 		if strings.Contains(event.ChannelID, "@") {
 			uid, agentUID, err := runtimechannelid.DecodeAgentChannel(event.ChannelID)

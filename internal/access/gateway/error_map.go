@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/WuKongIM/WuKongIM/internal/usecase/message"
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 )
 
@@ -56,7 +57,7 @@ func reasonForError(err error) message.Reason {
 		return message.ReasonSystemBusy
 	case errors.Is(err, message.ErrNotLeader), errors.Is(err, message.ErrStaleRoute), errors.Is(err, message.ErrRouteNotReady):
 		return message.ReasonNodeNotMatch
-	case errors.Is(err, message.ErrInvalidCommand):
+	case errors.Is(err, message.ErrInvalidCommand), errors.Is(err, channelid.ErrInvalidThreadChannel), errors.Is(err, channelid.ErrInvalidPersonChannel):
 		return message.ReasonInvalidRequest
 	case errors.Is(err, context.DeadlineExceeded):
 		return message.ReasonNodeNotMatch
@@ -79,7 +80,7 @@ func sendackErrorClassForError(err error) string {
 		return sendackErrorClassStaleRoute
 	case errors.Is(err, message.ErrRouteNotReady):
 		return sendackErrorClassRouteNotReady
-	case errors.Is(err, message.ErrInvalidCommand):
+	case errors.Is(err, message.ErrInvalidCommand), errors.Is(err, channelid.ErrInvalidThreadChannel), errors.Is(err, channelid.ErrInvalidPersonChannel):
 		return sendackErrorClassInvalidRequest
 	case errors.Is(err, context.Canceled):
 		return sendackErrorClassCanceled

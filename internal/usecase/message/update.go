@@ -97,15 +97,27 @@ func (a *App) UpdateMessage(ctx context.Context, q UpdateMessageCommand) (Update
 	if a.commandChannels.IsCommandChannel(strings.TrimSpace(q.ChannelID)) {
 		return out, ErrNotUpdatable
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	if q.ChannelType == 1 {
 		var err error
 		q.ChannelID, err = runtimechannelid.NormalizePersonChannel(strings.TrimSpace(q.LoginUID), q.ChannelID)
 		if err != nil {
 			return out, ErrUpdateInvalid
 		}
+	} else if q.ChannelType == channelTypeThread {
+		normalized, parsed, err := runtimechannelid.NormalizeThreadChannelForUser(strings.TrimSpace(q.LoginUID), q.ChannelID)
+		if err != nil || a.commandChannels.IsCommandChannel(parsed.ParentChannelID) {
+			return out, ErrUpdateInvalid
+		}
+		q.ChannelID = normalized
+		if a.channelState != nil {
+			parent, err := a.channelState.GetChannelForMessagePull(ctx, parsed.ParentChannelID, int64(parsed.ParentChannelType))
+			if err := validateSyncChannelState(parent, err); err != nil {
+				return out, err
+			}
+		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	epoch := uint64(0)
 	if a.contentEpoch != nil {
 		var err error
@@ -275,13 +287,23 @@ func (a *App) MessageUpdates(ctx context.Context, q MessageUpdatesQuery) (Messag
 	}
 	normalized, err := a.normalizeSyncChannelMessages(SyncChannelMessagesQuery{LoginUID: q.LoginUID, ChannelID: q.ChannelID, ChannelType: q.ChannelType})
 	if err != nil {
+		if errors.Is(err, runtimechannelid.ErrInvalidThreadChannel) || errors.Is(err, runtimechannelid.ErrInvalidPersonChannel) {
+			return out, ErrUpdateInvalid
+		}
 		return out, err
 	}
-	membership, found, err := a.memberships.GetUserChannelMembership(ctx, normalized.LoginUID, normalized.ChannelID, int64(normalized.ChannelType))
+	authTarget, rootMsgID, isThread, err := threadParentTarget(normalized.ChannelID, normalized.ChannelType)
+	if err != nil {
+		return out, ErrUpdateInvalid
+	}
+	membership, found, err := a.memberships.GetUserChannelMembership(ctx, normalized.LoginUID, authTarget.ID, int64(authTarget.Type))
 	if err != nil {
 		return out, err
 	}
-	prepared, err := prepareSyncMembership(normalized, membership, found)
+	authQuery := normalized
+	authQuery.ChannelID = authTarget.ID
+	authQuery.ChannelType = authTarget.Type
+	prepared, err := prepareSyncMembership(authQuery, membership, found)
 	if err != nil {
 		return out, err
 	}
@@ -301,22 +323,32 @@ func (a *App) MessageUpdates(ctx context.Context, q MessageUpdatesQuery) (Messag
 			return out, ErrUpdateInvalid
 		}
 	}
+	if !prepared.empty && a.channelState != nil {
+		channel, e := a.channelState.GetChannelForMessagePull(ctx, authTarget.ID, int64(authTarget.Type))
+		if e = validateSyncChannelState(channel, e); e != nil {
+			return out, e
+		}
+	}
+	if isThread && !prepared.empty {
+		prepared, err = a.finalizeThreadSyncPrepared(ctx, id.ID, authTarget, rootMsgID, membership, prepared)
+		if err != nil {
+			return out, err
+		}
+	}
 	if prepared.empty {
-		// A new person channel has no visible history until its directory projection exists.
+		// A new person channel or invisible thread has no visible history.
 		baseline := updateCursor{RestoreEpoch: epoch, Format: 2, Binding: binding}
 		out.NextUpdateCursor = encodeUpdateCursor(baseline)
 		out.ResetRequired = q.UpdateCursor != out.NextUpdateCursor
 		return out, nil
 	}
-	if a.channelState != nil {
-		channel, e := a.channelState.GetChannelForMessagePull(ctx, id.ID, int64(id.Type))
-		if e = validateSyncChannelState(channel, e); e != nil {
-			return out, e
-		}
-	}
 	head, err := a.updateHead(ctx, id)
 	if err != nil {
-		return out, err
+		if !isThread || !errors.Is(err, ErrUpdateMissing) {
+			return out, err
+		}
+		// An active-parent thread with zero persisted replies has no runtime meta yet.
+		head = metadb.MessageUpdateHead{}
 	}
 	current := updateCursor{RestoreEpoch: epoch, Format: 2, Binding: binding, Generation: head.Generation, SourceVersion: membership.SourceVersion, JoinSeq: membership.JoinSeq, DeletedToSeq: membership.DeletedToSeq, After: head.UpdateSeq}
 	reset := func() (MessageUpdatesResult, error) {
@@ -329,6 +361,10 @@ func (a *App) MessageUpdates(ctx context.Context, q MessageUpdatesQuery) (Messag
 	}
 	if cursor.RestoreEpoch != current.RestoreEpoch || cursor.Generation != current.Generation || cursor.SourceVersion != current.SourceVersion || cursor.JoinSeq != current.JoinSeq || cursor.DeletedToSeq != current.DeletedToSeq || cursor.After > head.UpdateSeq || cursor.Through > head.UpdateSeq {
 		return reset()
+	}
+	if isThread && head.Generation == "" {
+		out.NextUpdateCursor = encodeUpdateCursor(current)
+		return out, nil
 	}
 	pages, err := a.updates.ReadMessageUpdatesBatch(ctx, []metadb.MessageUpdateRead{{ChannelID: id.ID, ChannelType: int64(id.Type), After: cursor.After, Through: cursor.Through, Limit: q.Limit}})
 	if err != nil {
@@ -458,14 +494,23 @@ func (a *App) DispatchMessageUpdate(ctx context.Context, task metadb.MessageUpda
 	var next string
 	done := true
 	if visible {
-		if id.Type == 1 {
-			left, right, e := runtimechannelid.DecodePersonChannel(id.ID)
+		targetID, targetType := id.ID, int64(id.Type)
+		if id.Type == channelTypeThread {
+			tc, decErr := runtimechannelid.DecodeThreadChannel(id.ID)
+			if decErr != nil {
+				return false, decErr
+			}
+			targetID = tc.ParentChannelID
+			targetType = int64(tc.ParentChannelType)
+		}
+		if targetType == int64(channelTypePerson) {
+			left, right, e := runtimechannelid.DecodePersonChannel(targetID)
 			if e != nil {
 				return false, e
 			}
 			uids = []string{left, right}
 		} else {
-			uids, next, done, err = a.updateSubscribers.ListChannelSubscribersAuthoritative(ctx, id.ID, task.ChannelType, latest.PendingAfterUID, 128)
+			uids, next, done, err = a.updateSubscribers.ListChannelSubscribersAuthoritative(ctx, targetID, targetType, latest.PendingAfterUID, 128)
 			if err != nil {
 				return false, err
 			}

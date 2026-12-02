@@ -132,11 +132,8 @@ summary: Composes Controller state, Slot Multi-Raft metadata, typed node RPC, ro
 - Maintenance closes business admission before storage replacement and keeps
   only explicitly allowed restore RPC available. Backup and restore retain
   cluster routing and exact authority fences.
-- Node RPC negotiates budget/cancel via a reserved wire-v1 service; explicit unsupported peers retain v1.
-  Client completion uses one request-owned original-deadline decision; delayed waiters retain timely committed responses, while true expiry remains failed. Queued work expires under caller budgets or five seconds. Execution defaults to 30 seconds
-  (one minute for Operations MCP, five minutes for repository probes, 48 hours for backup/restore).
-  Trusted mixed-service opcode policies preserve read cancellation through Node registration; started mutations execute
-  independently. Ready frames batch without an idle coalescing delay.
+- Node RPC negotiates budget/cancel via reserved wire-v1 service (unsupported peers retain v1); client completion decides timeouts via one request-owned original deadline, while started mutations execute independently under 30s defaults (1m ops MCP, 5m probes, 48h backup/restore). Ready frames batch without coalescing delay.
+- Non-activating persisted thread summary reads query each thread Slot leader under restore admission without loading runtime actors.
 - Default-off RPC phase tracing negotiates a connection-generation token before setting a sampled RequestID bit. Trusted registration may classify a fixed operation scalar only for admitted server observations before enqueue; transport retains opaque declarations without business decoding or execution/cancellation changes, and missing observations remain unknown.
   Both endpoints retain bounded local intervals through the existing observer drain. Selected bound server declarations may retain 16 atomic dispatch points with explicit unknowns and a separate planned queue deadline; concurrent points are not totally ordered. The same runtime enablement controls optional Slot barrier subphases; no separate operator setting or global switch changes the unsampled Ready path.
   Explicit unsupported peers keep original business frames; other negotiation failures stop dispatch.

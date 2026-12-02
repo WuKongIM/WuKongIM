@@ -30,8 +30,8 @@ It does not own plan admission, retries, ACK tracking, or offline classification
 ## Invariants and Failure Semantics
 
 - Packet projection removes the configured command suffix before deriving a
-  person peer UID and preserves command and non-persistence flags on the receive
-  packet. It also preserves the complete message setting bitset, topic, and
+  person peer UID and preserves command, thread-DM peer-view projection (`ChannelTypeThread = 13`), and non-persistence flags on the receive
+  packet and `message_updated` hints. It also preserves the complete message setting bitset, topic, and
   expiration from the envelope. Sequence-zero envelopes are transient.
 - The writer performs the final owner fence immediately before the write.
 - Accepted writes return success; missing registry state is retryable, while

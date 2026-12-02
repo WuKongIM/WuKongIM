@@ -44,6 +44,8 @@ type Options struct {
 	EventNotificationResult func(error)
 	// EventStore owns durable message event projection reads and writes.
 	EventStore MessageEventStore
+	// ThreadSummaries supplies non-activating persisted thread summary reads.
+	ThreadSummaries ThreadSummaryStore
 	// PermissionStore provides authoritative membership and channel reads for send authorization.
 	// SendBatch may call it concurrently for independent items.
 	PermissionStore PermissionStore
@@ -95,6 +97,8 @@ type App struct {
 	eventNotificationResult func(error)
 	// eventNotificationSlots caps active request-owned fanouts; there is no waiting queue.
 	eventNotificationSlots chan struct{}
+	threadSummaries        ThreadSummaryStore
+	threadRoots            *threadRootCache
 	permissions            PermissionStore
 	// permissionBatch performs one authoritative, batch-scoped metadata read
 	// including mandatory policies regardless of the auxiliary cache TTL.
@@ -137,6 +141,8 @@ func New(opts Options) *App {
 		eventSubscribers:        opts.EventSubscribers,
 		eventNotificationResult: opts.EventNotificationResult,
 		eventNotificationSlots:  make(chan struct{}, 4),
+		threadSummaries:         opts.ThreadSummaries,
+		threadRoots:             newThreadRootCache(),
 		permissions:             permissions,
 		permissionBatch:         permissionBatch,
 		permissionAuthority:     opts.PermissionStore,

@@ -457,6 +457,7 @@ export const channelTypes: ProtocolValueDefinition[] = [
   protocolValue(10, 'ChannelTypeVisitors', 'specialized', '访客频道；Channel ID 是访客 UID，可对应一个访客和多个客服订阅者。', 'Visitor Channel; the Channel ID is the visitor UID and may represent one visitor with multiple support subscribers.'),
   protocolValue(11, 'ChannelTypeAgent', 'specialized', '单聊 Agent 频道；内部身份形如 UID@AgentID，业务服务仍负责 Agent 授权。', 'Direct Agent Channel; its internal identity is shaped like UID@AgentID while the product service still owns Agent authorization.'),
   protocolValue(12, 'ChannelTypeAgentGroup', 'specialized', '群聊 Agent 频道；用于多 Agent 协同，不是普通群聊的透明别名。', 'Group Agent Channel for multi-Agent collaboration; it is not a transparent alias for ordinary group chat.'),
+  protocolValue(13, 'ChannelTypeThread', 'specialized', '消息讨论串（Thread）频道；ID 由父频道与根消息 ID 派生（t1/...），继承父频道权限且不产生会话目录条目。', 'Message-thread Channel derived from a parent Channel and root message ID (t1/...); inherits parent-Channel permissions and creates no Conversation directory entry.'),
 ];
 
 /** Device category values calibrated against protocolmeta and the frame authority. */

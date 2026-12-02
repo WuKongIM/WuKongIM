@@ -134,6 +134,9 @@ func (s *Shard) mutateSubscribers(ctx context.Context, channelID string, channel
 	if err := s.check(ctx); err != nil {
 		return err
 	}
+	if channelType == channelTypeThread {
+		return dberrors.ErrInvalidArgument
+	}
 	if err := validateKeyString(channelID); err != nil {
 		return err
 	}
@@ -218,6 +221,9 @@ func subscriberRowKey(hashSlot HashSlot, channelID string, channelType int64, ui
 }
 
 func validateSubscriber(subscriber Subscriber) error {
+	if subscriber.ChannelType == channelTypeThread {
+		return dberrors.ErrInvalidArgument
+	}
 	if err := validateKeyString(subscriber.ChannelID); err != nil {
 		return err
 	}

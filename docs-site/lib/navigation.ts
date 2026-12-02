@@ -1265,8 +1265,8 @@ export const domains: DocumentationDomain[] = [
             'channel-types',
             'Channel Type',
             'Channel Type',
-            '列出当前 1–12 Channel Type，并标注基础、专用和旧类型边界。',
-            'Lists current Channel Types 1–12 with baseline, specialized, and legacy boundaries.',
+            '列出当前 1–13 Channel Type，并标注基础、专用和旧类型边界。',
+            'Lists current Channel Types 1–13 with baseline, specialized, and legacy boundaries.',
           ),
           publishedPage(
             'device-flags',

@@ -130,6 +130,7 @@ export const productHTTPParameterExplanations = {
     MessageCMDBinding: explanation('用户与命令 Channel 的持久发现绑定。', 'Persistent discovery binding between a user and command Channel.'),
     ChannelMessageSync: explanation('单个 Channel 的已提交消息读取条件。', 'Committed-message read criteria for one Channel.'),
     ChannelMessageSyncBatch: explanation('一个用户及最多 200 个 Channel 的消息读取条件。', 'One user and message-read criteria for up to 200 Channels.'),
+    ChannelThreadSummaries: explanation('按父频道和根消息 ID 列表批量读取讨论串摘要的请求体。', 'Request body for reading thread summaries by parent Channel and root message IDs.'),
     ConversationList: explanation('会话目录分页与删除覆盖参数。', 'Conversation-directory pagination and deletion-coverage inputs.'),
     ConversationRetry: explanation('要重新解析的有界会话 Key 集合。', 'Bounded set of Conversation keys to resolve again.'),
     ConversationMutation: explanation('要清未读、隐藏或激活的用户会话 Key。', 'User Conversation key to clear, hide, or activate.'),
@@ -272,6 +273,7 @@ export const productHTTPParameterExplanations = {
         device_id: explanation('调用方提供的发送设备标识；可为空。', 'Caller-supplied sending-device identifier; it may be empty.'),
         channel_id: explanation('目标 Channel ID；普通发送时必须非空，请求级 subscribers 发送时必须为空。', 'Target Channel ID; required for an ordinary send and required to be empty for a request-scoped subscribers send.'),
         channel_type: explanation('目标 Channel 类型；普通发送时必须大于 0，请求级 subscribers 发送时使用 0。', 'Target Channel type; it must be greater than 0 for an ordinary send and is 0 for a request-scoped subscribers send.'),
+        thread_root_message_id: explanation('可选的父频道根消息十进制 ID；非空白时服务端将本次发送派生路由到对应的 ChannelTypeThread（13）讨论串频道，禁止与 subscribers、sync_once 或 no_persist 同时使用。', 'Optional decimal root message ID in the parent Channel. When non-blank, the server derives and routes this reply into the corresponding ChannelTypeThread (13) channel; rejected with subscribers, sync_once, or no_persist.'),
         client_msg_no: explanation('可选的客户端幂等键；省略或空白时生成唯一编号并在响应返回。重试同一消息时应显式复用编号。', 'Optional client idempotency key; omitted or blank values generate a unique number returned in the response. Reuse an explicit key when retrying the same message.'),
         setting: explanation('WKProto Setting 位图；应使用 SDK 常量组合，不要手写未知位。', 'WKProto Setting bitset; combine SDK constants instead of writing unknown bits by hand.'),
         topic: explanation('可选 Topic；只有相应 Setting 位和客户端能力匹配时才有协议含义。', 'Optional Topic; it has protocol meaning only when the matching Setting bit and client capability are present.'),
@@ -488,6 +490,8 @@ export const productHTTPParameterExplanations = {
         message_id: explanation('服务端消息 ID；JavaScript 需使用不会损失 int64 精度的解析方式。', 'Server message ID; JavaScript must parse it without losing int64 precision.'),
         message_seq: explanation('该消息在目标 Channel 内的序号；JavaScript 需使用不会损失 uint64 精度的解析方式。', 'Sequence of this message within the target Channel; JavaScript must parse it without losing uint64 precision.'),
         reason: explanation('WKProto Reason Code；HTTP 200 不替代此成功判定。', 'WKProto Reason Code; HTTP 200 does not replace this success check.'),
+        thread_channel_id: explanation('仅当通过 thread_root_message_id 发送讨论串回复时返回的目标 Thread Channel ID。', 'Target Thread Channel ID returned only when replying via thread_root_message_id.'),
+        thread_channel_type: explanation('仅当通过 thread_root_message_id 发送讨论串回复时返回的目标 Thread Channel 类型（13）。', 'Target Thread Channel type (13) returned only when replying via thread_root_message_id.'),
       },
     },
     SendError: {
@@ -609,6 +613,33 @@ export const productHTTPParameterExplanations = {
       description: explanation('与请求 items 保持顺序对齐的批量结果。', 'Batch result aligned in order with request items.'),
       properties: {
         items: explanation('逐 Channel 的独立同步结果。', 'Independent per-Channel synchronization results.'),
+      },
+    },
+    ChannelThreadSummariesRequest: {
+      description: explanation('批量读取父频道下指定根消息讨论串摘要的请求参数。', 'Parameters for reading thread summaries under a parent Channel by root message IDs.'),
+      properties: {
+        login_uid: explanation('查看方用户 UID；用于校验父频道成员资格及个人会话 Thread ID 投影。', 'Viewer UID used for parent-Channel membership validation and person-Channel Thread ID projection.'),
+        channel_id: explanation('父频道 ID；普通频道 ID 或对称个人频道 ID 均可，个人对端 UID 会在配合 login_uid 时规范化。', 'Parent Channel ID; accepts group/channel IDs or person peer/pair IDs normalized with login_uid.'),
+        channel_type: explanation('父频道类型；不能为 ChannelTypeThread（13）。', 'Parent Channel type; must not be ChannelTypeThread (13).'),
+        root_message_ids: explanation('要查询的十进制正整数根消息 ID 列表，至少 1 条、最多 100 条。', 'List of strictly positive decimal root message IDs to query (1 to 100 items).'),
+        include_last_reply: explanation('非 0 时为存在回复的讨论串额外读取最新一条可见回复。', 'When non-zero, additionally loads the latest visible reply for non-empty threads.'),
+      },
+    },
+    ChannelThreadSummaryResponse: {
+      description: explanation('单条根消息的讨论串摘要投影。', 'Thread summary projection for one root message.'),
+      properties: {
+        root_message_id: explanation('十进制字符串形式的根消息 ID。', 'Root message ID as a decimal string.'),
+        thread_channel_id: explanation('派生并按 login_uid 投影后的 Thread Channel ID（t1/...）。', 'Derived Thread Channel ID (t1/...) projected for login_uid.'),
+        thread_channel_type: explanation('固定为 ChannelTypeThread（13）。', 'Fixed to ChannelTypeThread (13).'),
+        reply_count: explanation('可见范围内当前存在的回复总数；无回复时为 0。', 'Current visible reply count; 0 when no replies exist.'),
+        last_reply_seq: explanation('讨论串内最新已提交回复序号；无回复时为 0。', 'Latest committed reply sequence in the thread; 0 when empty.'),
+        last_reply: explanation('仅当请求 include_last_reply 非 0 且存在可见回复时返回。', 'Present only when include_last_reply is non-zero and a visible reply exists.'),
+      },
+    },
+    ChannelThreadSummariesResponse: {
+      description: explanation('与请求根消息对应的讨论串摘要列表。', 'List of thread summaries matching the requested root messages.'),
+      properties: {
+        summaries: explanation('按请求顺序返回的讨论串摘要条目。', 'Thread summary items returned in request order.'),
       },
     },
     ConversationListResponse: {

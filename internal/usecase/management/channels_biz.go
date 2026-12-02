@@ -15,6 +15,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/control"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/routing"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 )
 
 const (
@@ -652,7 +653,7 @@ func slotIDForHashSlot(table control.HashSlotTable, hashSlot uint16) uint32 {
 }
 
 func (a *App) businessChannelMatches(ch metadb.Channel, typeFilter int64, keyword string) bool {
-	if a.isInternalBusinessChannelID(ch.ChannelID) {
+	if ch.ChannelType == int64(protocolmeta.ChannelTypeThread) || a.isInternalBusinessChannelID(ch.ChannelID) {
 		return false
 	}
 	if typeFilter != 0 && ch.ChannelType != typeFilter {
@@ -692,11 +693,11 @@ func (c ChannelListCursor) shardCursor() metadb.ChannelCursor {
 }
 
 func (a *App) isInternalBusinessChannelID(channelID string) bool {
-	return strings.HasPrefix(channelID, internalMemberListChannelPrefix) || a.commandChannels.IsCommandChannel(channelID)
+	return strings.HasPrefix(channelID, internalMemberListChannelPrefix) || a.commandChannels.IsCommandChannel(channelID) || channelid.IsThreadChannelID(channelID)
 }
 
 func (a *App) validateExistingBusinessChannelKey(channelID string, channelType int64) (string, uint8, error) {
-	if channelID == "" || !utf8.ValidString(channelID) || a.isInternalBusinessChannelID(channelID) || channelType <= 0 || channelType > math.MaxUint8 {
+	if channelID == "" || !utf8.ValidString(channelID) || a.isInternalBusinessChannelID(channelID) || channelType <= 0 || channelType > math.MaxUint8 || channelType == int64(protocolmeta.ChannelTypeThread) {
 		return "", 0, metadb.ErrInvalidArgument
 	}
 	return channelID, uint8(channelType), nil

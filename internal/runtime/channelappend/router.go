@@ -886,6 +886,23 @@ func preRouteChannel(cmd SendCommand, channels runtimechannelid.CommandCodec) (C
 		return ChannelID{}, SendBatchItemResult{Result: SendResult{Reason: ReasonInvalidRequest}}, true
 	}
 	channelID, isCommand := channels.FromCommandChannel(cmd.ChannelID)
+	if cmd.ChannelType == channelTypeThread {
+		if cmd.SyncOnce || isCommand {
+			return ChannelID{}, SendBatchItemResult{Err: ErrInvalidCommand}, true
+		}
+		var err error
+		var parsed runtimechannelid.ThreadChannel
+		channelID, parsed, err = resolveThreadChannelForAppend(cmd.FromUID, channelID, cmd.NormalizePersonChannel, channels)
+		if err != nil {
+			return ChannelID{}, SendBatchItemResult{Err: err}, true
+		}
+		if cmd.NoPersist {
+			// Route transient thread messages via parent channel authority so they
+			// never materialize a phantom TableIDChannelRuntimeMeta row.
+			return ChannelID{ID: parsed.ParentChannelID, Type: parsed.ParentChannelType}, SendBatchItemResult{}, false
+		}
+		return ChannelID{ID: channelID, Type: cmd.ChannelType}, SendBatchItemResult{}, false
+	}
 	if cmd.NormalizePersonChannel && cmd.ChannelType == channelTypePerson {
 		normalizedChannelID, err := runtimechannelid.NormalizePersonChannel(cmd.FromUID, channelID)
 		if err != nil {

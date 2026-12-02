@@ -118,8 +118,18 @@ func (a *App) notifyStreamEvent(ctx context.Context, base SyncedMessage, event M
 			a.eventNotificationResult(err)
 		}
 	}()
-	if event.ChannelType == 1 {
-		left, right, e := runtimechannelid.DecodePersonChannel(event.ChannelID)
+	fanoutID, fanoutType := event.ChannelID, event.ChannelType
+	if event.ChannelType == int64(channelTypeThread) {
+		tc, decErr := runtimechannelid.DecodeThreadChannel(event.ChannelID)
+		if decErr != nil {
+			err = decErr
+			return
+		}
+		fanoutID = tc.ParentChannelID
+		fanoutType = int64(tc.ParentChannelType)
+	}
+	if fanoutType == int64(channelTypePerson) {
+		left, right, e := runtimechannelid.DecodePersonChannel(fanoutID)
 		if e != nil {
 			err = e
 			return
@@ -132,7 +142,7 @@ func (a *App) notifyStreamEvent(ctx context.Context, base SyncedMessage, event M
 		var uids []string
 		var next string
 		var done bool
-		uids, next, done, err = a.eventSubscribers.ListChannelSubscribersAuthoritative(ctx, event.ChannelID, event.ChannelType, after, 128)
+		uids, next, done, err = a.eventSubscribers.ListChannelSubscribersAuthoritative(ctx, fanoutID, fanoutType, after, 128)
 		if err != nil {
 			return
 		}

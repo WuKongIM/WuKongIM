@@ -59,6 +59,11 @@ export const productHTTPOperationSemantics = {
     success: text('先获得基线再读取可见历史；more=true 时继续分页，即使 updates 为空。消息与游标在同一事务合并；旧消息修改不能覆盖新末条摘要。', 'Obtain a baseline before loading visible history; continue while more=true even when updates is empty. Merge messages and cursor transactionally; an older message edit must not replace a newer tail preview.'),
     recovery: text('reset_required=true 时按新基线重载可见历史；503 保留原游标并退避重试。忽略旧恢复代数的延迟响应。', 'On reset_required=true, reload visible history from the new baseline; on 503, preserve the cursor and retry with backoff. Discard delayed responses from older content epochs.'),
   },
+  'POST /channel/thread/summaries': {
+    scope: text('在父频道成员可见范围内，非激活式读取最多 100 条根消息的讨论串摘要；不会激活 Thread 频道或创建会话目录条目。', 'Performs non-activating summary reads under parent-channel membership visibility for up to 100 root message IDs; never activates thread channels or creates Conversation directory entries.'),
+    success: text('对尚无讨论串回复的根消息返回 reply_count=0、last_reply_seq=0 的零值摘要，并按 login_uid 投影个人父频道的 Thread ID。', 'Returns zero-filled summaries (reply_count=0, last_reply_seq=0) for root messages without thread replies and projects person-parent thread IDs for login_uid.'),
+    recovery: text('临时读取不可用时直接返回 503，不返回部分结果；按退避策略重试，并丢弃旧 X-WK-Content-Epoch 代数的延迟响应。', 'Fails closed with 503 on temporary read unavailability without partial results; retry with bounded backoff and discard delayed responses from older X-WK-Content-Epoch generations.'),
+  },
   'POST /conversation/sync': {
     scope: text('最近消息包含最新修改；即使 last_msg_seqs 已追平，修改过的末条消息也会重复返回，按消息 ID 和版本合并。', 'Recents contain the latest edits; an edited tail is returned again even when last_msg_seqs is caught up. Merge by message ID and version.'),
     success: text('不改变旧数组结构、会话版本、未读、排序、only_unread 或 msg_count=0 规则。', 'The legacy array, conversation version, unread, ordering, only_unread and msg_count=0 behavior are preserved.'),
