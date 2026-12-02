@@ -85,6 +85,6 @@ type noSyncFile struct {
 	vfs.File
 }
 
-func (f noSyncFile) Sync() error                  { return nil }
-func (f noSyncFile) SyncData() error              { return nil }
-func (f noSyncFile) SyncTo(int64) (bool, error)   { return false, nil }
+func (f noSyncFile) Sync() error                { return nil }
+func (f noSyncFile) SyncData() error            { return nil }
+func (f noSyncFile) SyncTo(int64) (bool, error) { return false, nil }
