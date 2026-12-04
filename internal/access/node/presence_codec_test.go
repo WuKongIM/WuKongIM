@@ -484,3 +484,58 @@ func TestPresenceCodecUsesTaskMagicHeaders(t *testing.T) {
 		t.Fatal("decodePresenceRPCResponse() accepted v1 response magic")
 	}
 }
+
+func TestPresenceCodecApplyRouteActionReasonCodeCompatibility(t *testing.T) {
+	legacyReq := presenceRPCRequest{
+		Op: presenceOpApplyRouteAction,
+		Action: presence.RouteAction{
+			UID:         "u1",
+			OwnerNodeID: 2,
+			OwnerBootID: 9,
+			SessionID:   101,
+			Kind:        presence.ActionKindKickThenClose,
+			Reason:      "presence_conflict",
+			DelayMS:     0,
+		},
+	}
+	legacyBody, err := encodePresenceRPCRequestBinary(legacyReq)
+	if err != nil {
+		t.Fatalf("encodePresenceRPCRequestBinary(legacy) error = %v", err)
+	}
+	if legacyBody[len(presenceRPCRequestMagic)] != presenceOpApplyRouteActionID {
+		t.Fatalf("legacy op id = %d, want %d", legacyBody[len(presenceRPCRequestMagic)], presenceOpApplyRouteActionID)
+	}
+
+	customReq := presenceRPCRequest{
+		Op: presenceOpApplyRouteActionWithCode,
+		Action: presence.RouteAction{
+			UID:         "u1",
+			OwnerNodeID: 2,
+			OwnerBootID: 9,
+			SessionID:   101,
+			Kind:        presence.ActionKindKickThenClose,
+			Reason:      "account suspended",
+			ReasonCode:  130,
+		},
+	}
+	customBody, err := encodePresenceRPCRequestBinary(customReq)
+	if err != nil {
+		t.Fatalf("encodePresenceRPCRequestBinary(custom) error = %v", err)
+	}
+	if customBody[len(presenceRPCRequestMagic)] != presenceOpApplyRouteActionWithCodeID {
+		t.Fatalf("custom op id = %d, want %d", customBody[len(presenceRPCRequestMagic)], presenceOpApplyRouteActionWithCodeID)
+	}
+	got, err := decodePresenceRPCRequest(customBody)
+	if err != nil {
+		t.Fatalf("decodePresenceRPCRequest(custom) error = %v", err)
+	}
+	if got.Action != customReq.Action {
+		t.Fatalf("decoded action = %#v, want %#v", got.Action, customReq.Action)
+	}
+	if _, err := decodePresenceRPCRequest(customBody[:len(customBody)-1]); err == nil {
+		t.Fatal("decodePresenceRPCRequest(truncated custom) accepted missing reason code byte")
+	}
+	if _, err := decodePresenceRPCRequest(append(append([]byte(nil), customBody...), 0)); err == nil {
+		t.Fatal("decodePresenceRPCRequest(trailing custom) accepted trailing bytes")
+	}
+}

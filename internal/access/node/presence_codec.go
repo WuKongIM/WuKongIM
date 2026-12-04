@@ -24,6 +24,7 @@ const (
 	presenceOpReadOwnerRoutesID
 	presenceOpReadOwnerRoutesByTargetsID
 	presenceOpReadOwnerRouteCallsID
+	presenceOpApplyRouteActionWithCodeID
 )
 
 const maxPresenceRPCCollectionLen = 4096
@@ -82,6 +83,11 @@ func encodePresenceRPCRequestBinary(req presenceRPCRequest) ([]byte, error) {
 	dst := make([]byte, 0, 128)
 	dst = append(dst, presenceRPCRequestMagic[:]...)
 	dst = append(dst, opID)
+	if req.Op == presenceOpApplyRouteActionWithCode {
+		dst = appendPresenceAction(dst, req.Action)
+		dst = append(dst, req.Action.ReasonCode)
+		return dst, nil
+	}
 	if req.Op == presenceOpReadOwnerRouteCalls {
 		return appendOwnerRouteCallsRequest(dst, req.RecoveryCalls, req.RecoveryStart)
 	}
@@ -116,6 +122,18 @@ func decodePresenceRPCRequest(body []byte) (presenceRPCRequest, error) {
 
 	var req presenceRPCRequest
 	req.Op = op
+	if req.Op == presenceOpApplyRouteActionWithCode {
+		if req.Action, offset, err = readPresenceAction(body, offset); err != nil {
+			return presenceRPCRequest{}, err
+		}
+		if req.Action.ReasonCode, offset, err = readByte(body, offset, "presence action reason code"); err != nil {
+			return presenceRPCRequest{}, err
+		}
+		if offset != len(body) {
+			return presenceRPCRequest{}, fmt.Errorf("internal/access/node: trailing presence request bytes")
+		}
+		return req, nil
+	}
 	if req.Op == presenceOpReadOwnerRouteCalls {
 		req.RecoveryCalls, req.RecoveryStart, offset, err = readOwnerRouteCallsRequest(body, offset)
 		if err != nil {
@@ -282,6 +300,8 @@ func presenceOpID(op string) (byte, error) {
 		return presenceOpTouchRoutesID, nil
 	case presenceOpApplyRouteAction:
 		return presenceOpApplyRouteActionID, nil
+	case presenceOpApplyRouteActionWithCode:
+		return presenceOpApplyRouteActionWithCodeID, nil
 	case presenceOpReadOwnerRoutesByTargets:
 		return presenceOpReadOwnerRoutesByTargetsID, nil
 	case presenceOpReadOwnerRouteCalls:
@@ -311,6 +331,8 @@ func presenceOpFromID(op byte) (string, error) {
 		return presenceOpTouchRoutes, nil
 	case presenceOpApplyRouteActionID:
 		return presenceOpApplyRouteAction, nil
+	case presenceOpApplyRouteActionWithCodeID:
+		return presenceOpApplyRouteActionWithCode, nil
 	case presenceOpReadOwnerRoutesByTargetsID:
 		return presenceOpReadOwnerRoutesByTargets, nil
 	case presenceOpReadOwnerRouteCallsID:

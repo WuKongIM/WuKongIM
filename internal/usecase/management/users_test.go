@@ -2,7 +2,9 @@ package management
 
 import (
 	"context"
+	"errors"
 	"hash/crc32"
+	"strings"
 	"testing"
 
 	"github.com/WuKongIM/WuKongIM/internal/contracts/protocolmeta"
@@ -190,6 +192,55 @@ func TestKickUserClearsTokenAndAppliesRouteActions(t *testing.T) {
 	}
 	if !sameRouteActions(actions.calls, wantActions) {
 		t.Fatalf("route actions = %#v, want %#v", actions.calls, wantActions)
+	}
+}
+
+func TestKickUserForwardsCustomReasonAndReasonCodeAndValidatesLength(t *testing.T) {
+	operator := &fakeManagementUserOperator{}
+	actions := &fakeManagementRouteActions{}
+	presenceDir := &fakeManagementPresence{routes: map[string][]presence.Route{
+		"u1": {
+			{UID: "u1", OwnerNodeID: 2, OwnerBootID: 9, SessionID: 10, DeviceFlag: uint8(frame.APP)},
+		},
+	}}
+	app := New(Options{UserOperator: operator, UserPresence: presenceDir, UserActions: actions})
+
+	got, err := app.KickUser(context.Background(), KickUserRequest{
+		UID:        "u1",
+		DeviceFlag: "app",
+		Reason:     "account suspended",
+		ReasonCode: 130,
+	})
+	if err != nil {
+		t.Fatalf("KickUser(custom) error = %v", err)
+	}
+	if got != (KickUserResponse{UID: "u1", DeviceFlag: "app", Changed: true}) {
+		t.Fatalf("KickUser(custom) = %#v", got)
+	}
+	wantQuit := userusecase.DeviceQuitCommand{UID: "u1", DeviceFlag: int(protocolmeta.DeviceFlagApp), Reason: "account suspended", ReasonCode: 130}
+	if len(operator.deviceQuitCalls) != 1 || operator.deviceQuitCalls[0] != wantQuit {
+		t.Fatalf("deviceQuitCalls = %#v, want [%#v]", operator.deviceQuitCalls, wantQuit)
+	}
+	wantActions := []presence.RouteAction{{
+		UID:         "u1",
+		OwnerNodeID: 2,
+		OwnerBootID: 9,
+		SessionID:   10,
+		Kind:        presence.ActionKindKickThenClose,
+		Reason:      "account suspended",
+		ReasonCode:  130,
+	}}
+	if !sameRouteActions(actions.calls, wantActions) {
+		t.Fatalf("route actions = %#v, want %#v", actions.calls, wantActions)
+	}
+
+	_, err = app.KickUser(context.Background(), KickUserRequest{
+		UID:        "u1",
+		DeviceFlag: "app",
+		Reason:     strings.Repeat("a", userusecase.MaxKickReasonBytes+1),
+	})
+	if !errors.Is(err, metadb.ErrInvalidArgument) {
+		t.Fatalf("KickUser(oversized reason) error = %v, want ErrInvalidArgument", err)
 	}
 }
 

@@ -77,8 +77,8 @@ export const productHTTPOperationSemantics = {
   },
   'POST /user/token': {
     scope: text(
-      'Token 持久化到集群；Master 设备的旧连接由请求处理节点在约 10 秒后发起关闭。',
-      'The token is persisted cluster-wide; for a Master device, the handling node starts closing old sessions after about 10 seconds.',
+      'Token 持久化到集群；Master 设备的旧连接会在约 10 秒后按权威路由跨节点发送 DISCONNECT 并关闭。',
+      'The token is persisted cluster-wide; for a Master device, matching prior sessions across the cluster receive DISCONNECT and close after about 10 seconds.',
     ),
     success: text(
       '200 表示 Token 写入已完成，不表示旧连接已经关闭。',
@@ -87,16 +87,16 @@ export const productHTTPOperationSemantics = {
   },
   'POST /user/device_quit': {
     scope: text(
-      '设备关闭由请求处理节点在约 2 秒后执行；device_flag=-1 会依次处理 APP、Web、PC。',
-      'The handling node performs session closure after about 2 seconds; device_flag=-1 processes APP, Web, and PC sequentially.',
+      '会按权威路由跨节点在约 2 秒后向匹配在线连接发送 DISCONNECT 并关闭（即使未保存 Token 行也会踢下线）；device_flag=-1 会依次处理 APP、Web、PC。',
+      'Matching online sessions across cluster nodes receive DISCONNECT and close after about 2 seconds (even without a stored token row); device_flag=-1 processes APP, Web, and PC sequentially.',
     ),
     atomicity: text(
       '多设备退出不是事务；较早的设备可能已退出，而较后的设备失败。',
       'Multi-device sign-out is not transactional; earlier device classes may be signed out before a later one fails.',
     ),
     success: text(
-      '目标设备不存在时仍返回 200。',
-      'A missing target device still returns 200.',
+      '目标设备不存在时仍返回 200；reason 超过 512 字节或 reason_code 超出 0–255 返回 400。',
+      'A missing stored device still returns 200; reason exceeding 512 bytes or reason_code outside 0-255 returns 400.',
     ),
   },
   'POST /user/systemuids_add': {

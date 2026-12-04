@@ -89,7 +89,7 @@ _openapi:
 <Callout type="warn" title="Operation boundary">
 
 - **Caller**: Trusted backend only
-- **Scope**: The token is persisted cluster-wide; for a Master device, the handling node starts closing old sessions after about 10 seconds.
+- **Scope**: The token is persisted cluster-wide; for a Master device, matching prior sessions across the cluster receive DISCONNECT and close after about 10 seconds.
 - **Success**: A 200 response means the token write completed, not that old sessions are already closed.
 
 </Callout>

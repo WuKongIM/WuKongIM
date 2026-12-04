@@ -3,6 +3,7 @@ package user
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -163,6 +164,108 @@ func TestDeviceQuitClearsSelectedTokenAndSchedulesClose(t *testing.T) {
 	}
 	if session.closed != 1 {
 		t.Fatalf("session closed = %d, want 1", session.closed)
+	}
+}
+
+func TestDeviceQuitDispatchesCrossNodeKickAndHandlesMissingStoredDevice(t *testing.T) {
+	directory := &fakePresenceDirectory{
+		routes: map[string][]presence.Route{
+			"u1": {
+				{UID: "u1", OwnerNodeID: 2, OwnerBootID: 9, SessionID: 55, DeviceFlag: uint8(frame.APP)},
+				{UID: "u1", OwnerNodeID: 3, OwnerBootID: 8, SessionID: 56, DeviceFlag: uint8(frame.WEB)},
+			},
+		},
+	}
+	actions := &recordingRouteActionDispatcher{}
+	var scheduled []time.Duration
+	app := New(Options{
+		Devices:      &fakeDeviceStore{}, // returns ErrNotFound for GetDevice
+		Presence:     directory,
+		OwnerActions: actions,
+		AfterFunc: func(d time.Duration, fn func()) {
+			scheduled = append(scheduled, d)
+			fn()
+		},
+	})
+
+	err := app.DeviceQuit(context.Background(), DeviceQuitCommand{
+		UID:        "u1",
+		DeviceFlag: int(frame.APP),
+		Reason:     "user signed out",
+		ReasonCode: 131,
+	})
+	if err != nil {
+		t.Fatalf("DeviceQuit() error = %v", err)
+	}
+	if len(scheduled) != 1 || scheduled[0] != deviceQuitCloseDelay {
+		t.Fatalf("scheduled = %#v, want one %v close", scheduled, deviceQuitCloseDelay)
+	}
+	wantActions := []presence.RouteAction{{
+		UID:         "u1",
+		OwnerNodeID: 2,
+		OwnerBootID: 9,
+		SessionID:   55,
+		Kind:        presence.ActionKindKickThenClose,
+		Reason:      "user signed out",
+		ReasonCode:  131,
+	}}
+	if len(actions.calls) != 1 || actions.calls[0] != wantActions[0] {
+		t.Fatalf("route actions = %#v, want %#v", actions.calls, wantActions)
+	}
+
+	if err := app.DeviceQuit(context.Background(), DeviceQuitCommand{
+		UID:        "u1",
+		DeviceFlag: int(frame.APP),
+		Reason:     strings.Repeat("x", MaxKickReasonBytes+1),
+	}); err == nil {
+		t.Fatal("DeviceQuit() accepted oversized reason")
+	}
+}
+
+func TestUpdateTokenMasterDispatchesCrossNodeKickAction(t *testing.T) {
+	directory := &fakePresenceDirectory{
+		routes: map[string][]presence.Route{
+			"u1": {
+				{UID: "u1", OwnerNodeID: 2, OwnerBootID: 9, SessionID: 77, DeviceFlag: uint8(frame.APP)},
+				{UID: "u1", OwnerNodeID: 3, OwnerBootID: 8, SessionID: 78, DeviceFlag: uint8(frame.WEB)},
+			},
+		},
+	}
+	actions := &recordingRouteActionDispatcher{}
+	var scheduled []time.Duration
+	app := New(Options{
+		Users:        &fakeUserStore{getErr: metadb.ErrNotFound},
+		Devices:      &fakeDeviceStore{},
+		Presence:     directory,
+		OwnerActions: actions,
+		AfterFunc: func(d time.Duration, fn func()) {
+			scheduled = append(scheduled, d)
+			fn()
+		},
+	})
+
+	err := app.UpdateToken(context.Background(), UpdateTokenCommand{
+		UID:         "u1",
+		Token:       "token-new",
+		DeviceFlag:  protocolmeta.DeviceFlagApp,
+		DeviceLevel: protocolmeta.DeviceLevelMaster,
+	})
+	if err != nil {
+		t.Fatalf("UpdateToken() error = %v", err)
+	}
+	if len(scheduled) != 1 || scheduled[0] != updateTokenCloseDelay {
+		t.Fatalf("scheduled = %#v, want one %v close", scheduled, updateTokenCloseDelay)
+	}
+	wantAction := presence.RouteAction{
+		UID:         "u1",
+		OwnerNodeID: 2,
+		OwnerBootID: 9,
+		SessionID:   77,
+		Kind:        presence.ActionKindKickThenClose,
+		Reason:      updateTokenKickReason,
+	}
+	if len(actions.calls) != 1 || actions.calls[0] != wantAction {
+		t.Fatalf("route actions = %#v, want [%#v]", actions.calls, wantAction)
 	}
 }
 
@@ -362,6 +465,16 @@ func (r *recordingSession) CloseSession(reason string) error {
 	r.reason = reason
 	r.closed++
 	return nil
+}
+
+type recordingRouteActionDispatcher struct {
+	calls []presence.RouteAction
+	err   error
+}
+
+func (r *recordingRouteActionDispatcher) ApplyRouteAction(_ context.Context, action presence.RouteAction) error {
+	r.calls = append(r.calls, action)
+	return r.err
 }
 
 func equalOnlineStatuses(a, b []OnlineStatus) bool {

@@ -52,6 +52,7 @@ owner-local session handles. It is not a distributed presence directory.
   End/Abort release cache ownership; consumers release their own references.
   These limits exclude wire buffers, live sessions, allocator overhead and RSS.
 - Message-update EVENT capability is stored only on the exact active local session. Reconnecting requires negotiation again; unrelated sessions cannot enable it by UID alone.
+- Optional `SessionKicker` extends `SessionHandle` for `kick_then_close` owner actions without coupling the registry to gateway frame types.
 
 ## Read First
 

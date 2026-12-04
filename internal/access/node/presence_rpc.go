@@ -39,6 +39,7 @@ const (
 	presenceOpEndpointsByTargets       = "endpoints_by_targets"
 	presenceOpTouchRoutes              = "touch_routes"
 	presenceOpApplyRouteAction         = "apply_route_action"
+	presenceOpApplyRouteActionWithCode = "apply_route_action_with_code"
 	presenceOpReadOwnerRoutes          = "read_owner_routes"
 	presenceOpReadOwnerRoutesByTargets = "read_owner_routes_by_targets"
 	presenceOpReadOwnerRouteCalls      = "read_owner_route_calls"
@@ -575,7 +576,7 @@ func (a *Adapter) HandlePresenceOwnerRPC(ctx context.Context, payload []byte) ([
 	if a == nil || a.owner == nil {
 		return encodePresenceRPCResponseBinary(presenceRPCResponse{Status: rpcStatusRejected})
 	}
-	if req.Op != presenceOpApplyRouteAction {
+	if req.Op != presenceOpApplyRouteAction && req.Op != presenceOpApplyRouteActionWithCode {
 		err := fmt.Errorf("internal/access/node: unknown presence owner rpc op %q", req.Op)
 		a.rpcLogger().Warn("presence owner rpc unknown operation",
 			wklog.Event("internal.access.node.presence_owner_unknown_op"),
@@ -820,7 +821,11 @@ func (c *Client) TouchRoutes(ctx context.Context, target presence.RouteTarget, r
 
 // ApplyRouteAction applies one conflict action on the owner node.
 func (c *Client) ApplyRouteAction(ctx context.Context, ownerNodeID uint64, action presence.RouteAction) error {
-	resp, err := c.callService(ctx, ownerNodeID, PresenceOwnerRPCServiceID, presenceRPCRequest{Op: presenceOpApplyRouteAction, Action: action})
+	op := presenceOpApplyRouteAction
+	if action.ReasonCode != 0 {
+		op = presenceOpApplyRouteActionWithCode
+	}
+	resp, err := c.callService(ctx, ownerNodeID, PresenceOwnerRPCServiceID, presenceRPCRequest{Op: op, Action: action})
 	if err != nil {
 		return err
 	}

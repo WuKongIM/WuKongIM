@@ -4784,6 +4784,56 @@ func TestPresenceOwnerActionsIgnoresMismatchedLocalSession(t *testing.T) {
 	}
 }
 
+func TestPresenceOwnerActionsKicksOnKickThenCloseAndSilentClosesOnClose(t *testing.T) {
+	reg := online.NewRegistry(online.RegistryOptions{ShardCount: 1})
+	kickedSession := &recordingKickingSessionHandle{}
+	silentSession := &recordingKickingSessionHandle{}
+	routeKick := online.OwnerRoute{UID: "u1", OwnerNodeID: 1, OwnerBootID: 7, OwnerSeq: 11, SessionID: 201, ConnectedUnix: 1001}
+	routeSilent := online.OwnerRoute{UID: "u1", OwnerNodeID: 1, OwnerBootID: 7, OwnerSeq: 12, SessionID: 202, ConnectedUnix: 1002}
+	if err := reg.RegisterPending(online.LocalSession{Route: routeKick, Session: kickedSession}); err != nil {
+		t.Fatalf("RegisterPending(kick) error = %v", err)
+	}
+	if err := reg.RegisterPending(online.LocalSession{Route: routeSilent, Session: silentSession}); err != nil {
+		t.Fatalf("RegisterPending(silent) error = %v", err)
+	}
+
+	actions := presenceOwnerActions{local: reg}
+	if err := actions.ApplyRouteAction(context.Background(), presence.RouteAction{
+		UID:         routeKick.UID,
+		OwnerNodeID: routeKick.OwnerNodeID,
+		OwnerBootID: routeKick.OwnerBootID,
+		SessionID:   routeKick.SessionID,
+		Kind:        presence.ActionKindKickThenClose,
+		ReasonCode:  130,
+		Reason:      "manager kick",
+	}); err != nil {
+		t.Fatalf("ApplyRouteAction(kick) error = %v", err)
+	}
+	if kickedSession.kickCalls != 1 || kickedSession.kickCode != 130 || kickedSession.kickReason != "manager kick" || kickedSession.closeCalls != 0 {
+		t.Fatalf("kicked session = %+v, want KickSession(130, manager kick)", kickedSession)
+	}
+	if _, ok := reg.LocalSession(routeKick.SessionID); ok {
+		t.Fatalf("kicked session %d still registered", routeKick.SessionID)
+	}
+
+	if err := actions.ApplyRouteAction(context.Background(), presence.RouteAction{
+		UID:         routeSilent.UID,
+		OwnerNodeID: routeSilent.OwnerNodeID,
+		OwnerBootID: routeSilent.OwnerBootID,
+		SessionID:   routeSilent.SessionID,
+		Kind:        presence.ActionKindClose,
+		Reason:      "presence_conflict",
+	}); err != nil {
+		t.Fatalf("ApplyRouteAction(close) error = %v", err)
+	}
+	if silentSession.kickCalls != 0 || silentSession.closeCalls != 1 || silentSession.closeReason != "presence_conflict" {
+		t.Fatalf("silent session = %+v, want CloseSession without KickSession", silentSession)
+	}
+	if _, ok := reg.LocalSession(routeSilent.SessionID); ok {
+		t.Fatalf("silent session %d still registered", routeSilent.SessionID)
+	}
+}
+
 func TestPresenceTouchWorkerIgnoresStaleAuthorityAfterNewerEvent(t *testing.T) {
 	directory := &recordingPresenceDirectory{}
 	worker := newPresenceTouchWorker(presenceTouchWorkerOptions{
@@ -7236,6 +7286,29 @@ func (r *recordingSessionHandle) WriteDelivery(payload any) error {
 
 func (r *recordingSessionHandle) CloseSession(reason string) error {
 	r.reason = reason
+	return nil
+}
+
+type recordingKickingSessionHandle struct {
+	kickCalls   int
+	kickCode    uint8
+	kickReason  string
+	closeCalls  int
+	closeReason string
+}
+
+func (r *recordingKickingSessionHandle) WriteDelivery(any) error { return nil }
+
+func (r *recordingKickingSessionHandle) CloseSession(reason string) error {
+	r.closeCalls++
+	r.closeReason = reason
+	return nil
+}
+
+func (r *recordingKickingSessionHandle) KickSession(reasonCode uint8, reason string) error {
+	r.kickCalls++
+	r.kickCode = reasonCode
+	r.kickReason = reason
 	return nil
 }
 

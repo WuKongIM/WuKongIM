@@ -77,6 +77,9 @@ remote node read or action
   carried as policy intent to the atomic Channel-info command. Policy creation
   and patch audit attribution uses the authenticated Manager principal; disabled
   authentication leaves that identity explicitly unknown.
+- `POST /manager/users/:uid/kick` accepts optional `reason` (bounded to 512
+  bytes) and `reason_code` (`0..255`, defaulting to `ReasonConnectKick`),
+  rejecting invalid values with `400`.
 
 ## Read First
 

@@ -151,10 +151,12 @@ export const productHTTPParameterExplanations = {
       },
     },
     DeviceQuitRequest: {
-      description: explanation('设备退出参数；入口保留旧式弱校验。', 'Device sign-out parameters with legacy weak validation.'),
+      description: explanation('设备退出参数；入口保留 uid/device_flag 旧式弱校验，并对可选 reason/reason_code 做边界校验。', 'Device sign-out parameters retaining legacy weak validation on uid/device_flag while bounding optional reason/reason_code.'),
       properties: {
         uid: explanation('要退出设备的用户 ID；入口本身不校验空值。', 'User ID whose device is signed out; the entry itself does not reject an empty value.'),
         device_flag: explanation('要退出的设备类别；-1 同时选择 APP、Web 与 PC，其他整数在用例层转为 uint8。', 'Device category to sign out; -1 selects APP, Web, and PC together, while other integers are converted to uint8 by the use case.'),
+        reason: explanation('可选的 DISCONNECT 下线原因说明，最大长度 512 字节。', 'Optional DISCONNECT reason message sent to kicked sessions, up to 512 bytes.'),
+        reason_code: explanation('可选的协议 DISCONNECT 原因码（0–255）；省略或为 0 时默认使用 ReasonConnectKick（12）。', 'Optional protocol DISCONNECT reason code (0-255); omitted or 0 defaults to ReasonConnectKick (12).'),
       },
     },
     OnlineStatusRequest: {

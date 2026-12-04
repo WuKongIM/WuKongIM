@@ -11,6 +11,8 @@ import (
 type deviceQuitRequest struct {
 	UID        string `json:"uid"`
 	DeviceFlag int    `json:"device_flag"`
+	Reason     string `json:"reason,omitempty"`
+	ReasonCode *int   `json:"reason_code,omitempty"`
 }
 
 type systemUIDsRequest struct {
@@ -37,6 +39,18 @@ func (s *Server) handleDeviceQuit(c *gin.Context) {
 		writeJSONError(c, "数据格式有误！")
 		return
 	}
+	if len(req.Reason) > userusecase.MaxKickReasonBytes {
+		writeJSONError(c, "reason长度超出限制！")
+		return
+	}
+	var reasonCode uint8
+	if req.ReasonCode != nil {
+		if *req.ReasonCode < 0 || *req.ReasonCode > 255 {
+			writeJSONError(c, "reason_code范围必须在0到255之间！")
+			return
+		}
+		reasonCode = uint8(*req.ReasonCode)
+	}
 	if err := s.requireUserUsecase(); err != nil {
 		writeJSONError(c, err.Error())
 		return
@@ -44,6 +58,8 @@ func (s *Server) handleDeviceQuit(c *gin.Context) {
 	writeMutationResult(c, s.users.DeviceQuit(c.Request.Context(), userusecase.DeviceQuitCommand{
 		UID:        req.UID,
 		DeviceFlag: req.DeviceFlag,
+		Reason:     req.Reason,
+		ReasonCode: reasonCode,
 	}))
 }
 
