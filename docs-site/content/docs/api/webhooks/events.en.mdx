@@ -3,15 +3,16 @@ title: Webhook Event Types
 description: Synchronous before-send admission and asynchronous notification triggers.
 ---
 
-The asynchronous notification runtime emits these three events. `focus_events` filters these exact names; an empty list enables all of them.
+The asynchronous notification runtime supports four events. An empty `focus_events` list enables the three default compatibility events (`msg.notify`, `msg.offline`, `user.onlinestatus`); `user.session.status` is explicit opt-in and is delivered only when named in `focus_events`.
 
 | Event | Trigger boundary | Body / default batch |
 | --- | --- | --- |
 | `msg.notify` | after quorum-durable commit of an ordinary message | message array; up to 100 items or 500ms |
 | `msg.offline` | when an eligible durable message has recipients without an online route | one flattened object; up to 512 UIDs per chunk |
-| `user.onlinestatus` | when a UID owner's local active session comes online or its last local session goes offline | status-string array; up to 512 items or 2s |
+| `user.onlinestatus` | on every local active session activation or deactivation at the UID owner | status-string array; up to 512 items or 2s |
+| `user.session.status` (opt-in) | same trigger; requires explicit inclusion in `focus_events` | structured JSON object array with disconnect reasons and kick codes; up to 512 items or 2s |
 
-`msg.before_send` is independently enabled synchronous admission; its response allows, replaces, or rejects the send. Queue and retry semantics below apply only to the three asynchronous notifications. See [Before-send business callback](/en/guide/integration/webhooks#before-send-business-callback) for configuration, requests, and failure policies.
+`msg.before_send` is independently enabled synchronous admission; its response allows, replaces, or rejects the send. Queue and retry semantics below apply only to the asynchronous notification events. See [Before-send business callback](/en/guide/integration/webhooks#before-send-business-callback) for configuration, requests, and failure policies.
 
 ## `msg.notify`
 
@@ -28,9 +29,13 @@ A commit is eligible for offline-candidate calculation only when all of these ar
 
 This event is a **push candidate**, not unread-message truth and not a replacement for reconnect synchronization. A recipient may come online, or routing state may change, after the callback was admitted.
 
-## `user.onlinestatus`
+## `user.onlinestatus` and `user.session.status`
 
-This event reports session transitions observed at the UID owner. It is a compatibility string, not a globally ordered presence log, and intermediate states can be missing. See [Payloads](/en/api/webhooks/payloads) for its format.
+Both events fire on every active session activation and deactivation at the UID owner node. `device_online_count` and `total_online_count` reflect only that owner node's local active sessions (no extra authority RPC is added to the disconnect hot path).
+
+- `user.onlinestatus` preserves the legacy 6-field string format; consumers that only care about the last local session going offline can check `total_online_count == 0`.
+- `user.session.status` is an opt-in structured JSON array adding `device_id`, `node_id`, `close_reason`, `reason_code`, `reason`, and `timestamp_ms`; add `"user.session.status"` to `webhook.focus_events` to enable it.
+- For authoritative cluster-wide online device routes, query Product HTTP `POST /user/onlinestatus` (or Manager `GET /manager/users/:uid`). See [Payloads](/en/api/webhooks/payloads) for exact schemas.
 
 <Callout type="info" title="There are no other webhook events">
   Plugin Send/Receive/PersistAfter hooks, cluster RPC, and the benchmark `EVENT` frame are not HTTP webhook events.

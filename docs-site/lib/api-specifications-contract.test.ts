@@ -80,6 +80,7 @@ describe('API specification pages', () => {
       'msg.notify',
       'msg.offline',
       'user.onlinestatus',
+      'user.session.status',
       'msg.before_send',
     ]);
     expect(operationCount(goldenPath)).toBe(3);

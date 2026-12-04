@@ -452,6 +452,7 @@ describe('protocol surface contracts', () => {
       { name: 'msg.notify', body: 'message-array' },
       { name: 'msg.offline', body: 'offline-message-object' },
       { name: 'user.onlinestatus', body: 'status-string-array' },
+      { name: 'user.session.status', body: 'session-status-array' },
       { name: 'msg.before_send', body: 'before-send-object' },
     ]);
     expect(webhookDeliveryDefaults).toEqual({
@@ -486,6 +487,7 @@ describe('protocol surface contracts', () => {
     expect(mapper).toContain('json:"message_idstr"');
     expect(mapper).toContain('json:"to_uids,omitempty"');
     expect(mapper).toContain('json:"compress_to_uids,omitempty"');
+    expect(mapper).toContain('json:"close_reason,omitempty"');
     expect(mapper).toContain('resp.Compress = "gzip"');
     expect(sender).toContain('query.Set("event", req.Event)');
     expect(sender).toContain('query := target.Query()');

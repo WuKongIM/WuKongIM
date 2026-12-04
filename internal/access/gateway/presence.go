@@ -37,15 +37,39 @@ func activateCommandFromContext(ctx *coregateway.Context, now time.Time) (presen
 	}, nil
 }
 
+const sessionValueCloseDetail = "access.gateway.close_detail"
+
+type sessionCloseDetail struct {
+	closeReason string
+	reasonCode  uint8
+	reason      string
+}
+
+func setSessionCloseDetailOnce(sess session.Session, detail sessionCloseDetail) {
+	if sess == nil || sess.Value(sessionValueCloseDetail) != nil {
+		return
+	}
+	sess.SetValue(sessionValueCloseDetail, detail)
+}
+
 func deactivateCommandFromContext(ctx *coregateway.Context) presence.DeactivateCommand {
 	if ctx == nil || ctx.Session == nil {
 		return presence.DeactivateCommand{}
 	}
 	uid, _ := ctx.Session.Value(coregateway.SessionValueUID).(string)
-	return presence.DeactivateCommand{
-		UID:       uid,
-		SessionID: ctx.Session.ID(),
+	cmd := presence.DeactivateCommand{
+		UID:         uid,
+		SessionID:   ctx.Session.ID(),
+		CloseReason: string(ctx.CloseReason),
 	}
+	if detail, ok := ctx.Session.Value(sessionValueCloseDetail).(sessionCloseDetail); ok {
+		if detail.closeReason != "" {
+			cmd.CloseReason = detail.closeReason
+		}
+		cmd.ReasonCode = detail.reasonCode
+		cmd.Reason = detail.reason
+	}
+	return cmd
 }
 
 func requestContextFromContext(ctx *coregateway.Context) context.Context {
@@ -126,6 +150,13 @@ func (s gatewayPresenceSession) KickSession(reasonCode uint8, reason string) err
 	if code == 0 {
 		code = frame.ReasonConnectKick
 	}
+	// Record kick metadata before writing DISCONNECT so close observers still classify the
+	// disconnect as kicked even if the client closes TCP first after reading DISCONNECT.
+	setSessionCloseDetailOnce(s.ctx.Session, sessionCloseDetail{
+		closeReason: presence.CloseReasonKicked,
+		reasonCode:  uint8(code),
+		reason:      reason,
+	})
 	pkt := &frame.DisconnectPacket{
 		ReasonCode: code,
 		Reason:     reason,
@@ -145,6 +176,14 @@ func (s gatewayPresenceSession) CloseSession(reason string) error {
 	if s.ctx == nil {
 		return session.ErrSessionClosed
 	}
+	closeReason := string(coregateway.CloseReasonPolicyViolation)
+	if reason == "presence_conflict" {
+		closeReason = presence.CloseReasonReplaced
+	}
+	setSessionCloseDetailOnce(s.ctx.Session, sessionCloseDetail{
+		closeReason: closeReason,
+		reason:      reason,
+	})
 	var err error
 	if reason != "" {
 		err = errors.New(reason)

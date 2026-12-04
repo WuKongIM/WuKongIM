@@ -134,3 +134,83 @@ func TestGatewayPresenceSessionCloseSessionRemainsSilent(t *testing.T) {
 		t.Fatalf("calls = (write:%d, close:%d), want (0, 1)", writeCalls, closeCalls)
 	}
 }
+
+func TestDeactivateCommandCapturesGatewayCloseReasonAndKickDetails(t *testing.T) {
+	t.Run("plain gateway close reason", func(t *testing.T) {
+		sess := session.New(session.Config{ID: 51})
+		sess.SetValue(coregateway.SessionValueUID, "u1")
+		cmd := deactivateCommandFromContext(&coregateway.Context{
+			Session:     sess,
+			CloseReason: coregateway.CloseReasonIdleTimeout,
+		})
+		if cmd.UID != "u1" || cmd.SessionID != 51 || cmd.CloseReason != "idle_timeout" || cmd.ReasonCode != 0 || cmd.Reason != "" {
+			t.Fatalf("cmd = %+v, want idle_timeout with zero kick detail", cmd)
+		}
+	})
+
+	t.Run("kick detail survives peer_closed race", func(t *testing.T) {
+		sess := session.New(session.Config{
+			ID: 52,
+			WriteFrameFn: func(frame.Frame, session.OutboundMeta) error {
+				return nil
+			},
+		})
+		sess.SetValue(coregateway.SessionValueUID, "u2")
+		ctx := &coregateway.Context{
+			Session:        sess,
+			CloseSessionFn: func(coregateway.CloseReason, error) {},
+		}
+		if err := (gatewayPresenceSession{ctx: ctx}).KickSession(130, "security logout"); err != nil {
+			t.Fatalf("KickSession() error = %v", err)
+		}
+		// Simulate client FIN arriving before CloseSession reached core state.close.
+		cmd := deactivateCommandFromContext(&coregateway.Context{
+			Session:     sess,
+			CloseReason: coregateway.CloseReasonPeerClosed,
+		})
+		if cmd.CloseReason != "kicked" || cmd.ReasonCode != 130 || cmd.Reason != "security logout" {
+			t.Fatalf("cmd = %+v, want kicked/130/security logout", cmd)
+		}
+	})
+
+	t.Run("default kick reason code resolves to ReasonConnectKick", func(t *testing.T) {
+		sess := session.New(session.Config{
+			ID:           53,
+			WriteFrameFn: func(frame.Frame, session.OutboundMeta) error { return nil },
+		})
+		sess.SetValue(coregateway.SessionValueUID, "u3")
+		ctx := &coregateway.Context{
+			Session:        sess,
+			CloseSessionFn: func(coregateway.CloseReason, error) {},
+		}
+		if err := (gatewayPresenceSession{ctx: ctx}).KickSession(0, "presence_conflict"); err != nil {
+			t.Fatalf("KickSession() error = %v", err)
+		}
+		cmd := deactivateCommandFromContext(&coregateway.Context{
+			Session:     sess,
+			CloseReason: coregateway.CloseReasonPolicyViolation,
+		})
+		if cmd.CloseReason != "kicked" || cmd.ReasonCode != uint8(frame.ReasonConnectKick) || cmd.Reason != "presence_conflict" {
+			t.Fatalf("cmd = %+v, want kicked/%d/presence_conflict", cmd, frame.ReasonConnectKick)
+		}
+	})
+
+	t.Run("silent same-device replacement records replaced", func(t *testing.T) {
+		sess := session.New(session.Config{ID: 54})
+		sess.SetValue(coregateway.SessionValueUID, "u4")
+		ctx := &coregateway.Context{
+			Session:        sess,
+			CloseSessionFn: func(coregateway.CloseReason, error) {},
+		}
+		if err := (gatewayPresenceSession{ctx: ctx}).CloseSession("presence_conflict"); err != nil {
+			t.Fatalf("CloseSession() error = %v", err)
+		}
+		cmd := deactivateCommandFromContext(&coregateway.Context{
+			Session:     sess,
+			CloseReason: coregateway.CloseReasonPolicyViolation,
+		})
+		if cmd.CloseReason != "replaced" || cmd.ReasonCode != 0 || cmd.Reason != "presence_conflict" {
+			t.Fatalf("cmd = %+v, want replaced/0/presence_conflict", cmd)
+		}
+	})
+}

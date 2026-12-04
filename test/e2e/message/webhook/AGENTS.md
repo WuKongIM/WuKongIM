@@ -15,6 +15,13 @@ overload isolation and recovery, callback counts, and public metric deltas.
 separate process, and checks Product HTTP decisions and committed history in a
 single-node cluster. Gateway Token auth stays enabled; explicit denial is also
 checked with `on_error=allow`.
+`TestWebhookOnlineStatusEmitsPerSessionOfflineAndKeepsSessionStatusOptIn` and
+`TestWebhookSessionStatusOptInCapturesDisconnectReasonsAndCounts` verify
+per-session `user.onlinestatus` offline emission when sibling sessions remain on
+the same node, default opt-in isolation of `user.session.status`, and structured
+disconnect reasons (`peer_closed`, `replaced`, `kicked` with `reason_code` and
+`reason` across conflict kick, `/user/device_quit`, and Manager kick); set
+`WK_E2E_ONLINE_STATUS_WEBHOOK_REPORT` to persist the JSON evidence artifact.
 
 ## Run
 

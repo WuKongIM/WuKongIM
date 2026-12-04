@@ -26,12 +26,32 @@ type OwnerActionClient interface {
 	ApplyRouteAction(context.Context, RouteAction) error
 }
 
-// OnlineStatusEvent describes a UID-level owner-local online status transition.
+// OnlineStatusEvent describes one session-level owner-local online or offline transition.
 type OnlineStatusEvent struct {
-	// UID is the authenticated user ID whose local online status changed.
+	// UID is the authenticated user ID whose local session status changed.
 	UID string
-	// Online reports whether the UID has at least one owner-local session.
+	// DeviceFlag is the protocol device category for the transitioning session.
+	DeviceFlag uint8
+	// DeviceID is the authenticated client device identifier for the session.
+	DeviceID string
+	// SessionID is the owner-local gateway session identifier.
+	SessionID uint64
+	// OwnerNodeID is the cluster node ID that owned the session.
+	OwnerNodeID uint64
+	// Online reports whether the session transitioned online (true) or offline (false).
 	Online bool
+	// DeviceOnlineCount is the remaining active local session count for (UID, DeviceFlag) after the transition.
+	DeviceOnlineCount int
+	// TotalOnlineCount is the remaining active local session count for UID on this node after the transition.
+	TotalOnlineCount int
+	// CloseReason is the bounded low-cardinality disconnect category on offline transitions; empty when Online is true.
+	CloseReason string
+	// ReasonCode carries the protocol DISCONNECT reason code when CloseReason is kicked; zero otherwise.
+	ReasonCode uint8
+	// Reason carries optional kick or conflict detail text when present.
+	Reason string
+	// TimestampUnixMS is the owner-local Unix timestamp in milliseconds when the transition was observed.
+	TimestampUnixMS int64
 	// Value carries the legacy webhook status value: uid-deviceFlag-online-sessionID-deviceOnlineCount-totalOnlineCount.
 	Value string
 }

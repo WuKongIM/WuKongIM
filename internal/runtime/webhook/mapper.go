@@ -39,8 +39,26 @@ type offlineResp struct {
 	SourceID       int64    `json:"source_id,omitempty"`
 }
 
+type sessionStatusResp struct {
+	UID               string `json:"uid"`
+	DeviceFlag        uint8  `json:"device_flag"`
+	DeviceID          string `json:"device_id"`
+	SessionID         uint64 `json:"session_id"`
+	NodeID            uint64 `json:"node_id"`
+	Online            bool   `json:"online"`
+	DeviceOnlineCount int    `json:"device_online_count"`
+	TotalOnlineCount  int    `json:"total_online_count"`
+	CloseReason       string `json:"close_reason,omitempty"`
+	ReasonCode        uint8  `json:"reason_code,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+	TimestampMS       int64  `json:"timestamp_ms"`
+}
+
 // MessageResp exposes the legacy-compatible encoded message shape for app adapters.
 type MessageResp = messageResp
+
+// SessionStatusResp exposes the encoded structured session-status shape for callers and tests.
+type SessionStatusResp = sessionStatusResp
 
 func buildNotifyBody(messages []Message) ([]byte, error) {
 	out := make([]messageResp, 0, len(messages))
@@ -76,6 +94,33 @@ func buildOnlineStatusBody(statuses []OnlineStatus) ([]byte, error) {
 		}
 	}
 	return json.Marshal(values)
+}
+
+func buildSessionStatusBody(statuses []SessionStatus) ([]byte, error) {
+	out := make([]sessionStatusResp, 0, len(statuses))
+	for _, status := range statuses {
+		if status.UID == "" {
+			continue
+		}
+		item := sessionStatusResp{
+			UID:               status.UID,
+			DeviceFlag:        status.DeviceFlag,
+			DeviceID:          status.DeviceID,
+			SessionID:         status.SessionID,
+			NodeID:            status.NodeID,
+			Online:            status.Online,
+			DeviceOnlineCount: status.DeviceOnlineCount,
+			TotalOnlineCount:  status.TotalOnlineCount,
+			TimestampMS:       status.TimestampMS,
+		}
+		if !status.Online {
+			item.CloseReason = status.CloseReason
+			item.ReasonCode = status.ReasonCode
+			item.Reason = status.Reason
+		}
+		out = append(out, item)
+	}
+	return json.Marshal(out)
 }
 
 func messageRespFromMessage(msg Message) messageResp {

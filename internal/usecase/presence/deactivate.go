@@ -21,7 +21,7 @@ func (a *App) Deactivate(ctx context.Context, cmd DeactivateCommand) error {
 	if conn.UID == "" {
 		conn.UID = cmd.UID
 	}
-	a.observeOfflineIfLastLocalSession(ctx, conn, hadRemoved && removed.State == RouteStateActive)
+	a.observeOfflineStatus(ctx, conn, hadRemoved && removed.State == RouteStateActive, cmd)
 	route := routeFromOwnerRoute(conn)
 	a.authority.EnqueueUnregister(ctx, route.Identity(), route.OwnerSeq)
 	return nil

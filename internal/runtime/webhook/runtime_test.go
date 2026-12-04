@@ -193,8 +193,182 @@ func TestRuntimeFocusEventsFiltersDisabledEvents(t *testing.T) {
 	if req.Event != EventMsgNotify {
 		t.Fatalf("event = %q, want %q", req.Event, EventMsgNotify)
 	}
-	if observer.hasResult(EventMsgOffline, "accepted") || observer.hasResult(EventUserOnlineStatus, "accepted") {
+	if observer.hasResult(EventMsgOffline, "accepted") || observer.hasResult(EventUserOnlineStatus, "accepted") || observer.hasResult(EventUserSessionStatus, "accepted") {
 		t.Fatalf("disabled events were admitted: %#v", observer.snapshot())
+	}
+}
+
+func TestRuntimeSessionStatusIsOptInWhenFocusEventsEmpty(t *testing.T) {
+	sender := &recordingSender{requests: make(chan SendRequest, 4)}
+	observer := &recordingObserver{}
+	rt, err := New(RuntimeOptions{
+		Sender:              sender,
+		Observer:            observer,
+		QueueSize:           8,
+		Workers:             1,
+		NotifyBatchMaxItems: 1,
+		NotifyBatchMaxWait:  time.Millisecond,
+		OnlineBatchMaxItems: 1,
+		OnlineBatchMaxWait:  time.Millisecond,
+		OfflineUIDBatchSize: 1,
+		RequestTimeout:      time.Second,
+		RetryMaxAttempts:    1,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer rt.Stop(context.Background())
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	rt.SessionStatus(context.Background(), SessionStatus{
+		UID:               "u1",
+		DeviceFlag:        0,
+		DeviceID:          "app-1",
+		SessionID:         11,
+		NodeID:            1,
+		Online:            false,
+		DeviceOnlineCount: 0,
+		TotalOnlineCount:  1,
+		CloseReason:       "peer_closed",
+		TimestampMS:       1785398400123,
+	})
+	rt.OnlineStatus(context.Background(), OnlineStatus{Value: "u1-0-0-11-0-1"})
+
+	req := sender.wait(t)
+	if req.Event != EventUserOnlineStatus {
+		t.Fatalf("event = %q, want %q", req.Event, EventUserOnlineStatus)
+	}
+	if observer.hasResult(EventUserSessionStatus, "accepted") || observer.hasResult(EventUserSessionStatus, "ok") {
+		t.Fatalf("opt-in event %q should not be admitted when focus_events is empty: %#v", EventUserSessionStatus, observer.snapshot())
+	}
+}
+
+func TestRuntimeSessionStatusBatchesStructuredPayloadWhenFocused(t *testing.T) {
+	sender := &recordingSender{requests: make(chan SendRequest, 4)}
+	observer := &recordingObserver{}
+	rt, err := New(RuntimeOptions{
+		Sender:              sender,
+		Observer:            observer,
+		QueueSize:           8,
+		Workers:             1,
+		FocusEvents:         []string{EventUserSessionStatus},
+		NotifyBatchMaxItems: 1,
+		NotifyBatchMaxWait:  time.Millisecond,
+		OnlineBatchMaxItems: 2,
+		OnlineBatchMaxWait:  time.Hour,
+		OfflineUIDBatchSize: 1,
+		RequestTimeout:      time.Second,
+		RetryMaxAttempts:    1,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	// Pre-start admission when opted-in must be observed as closed without panicking.
+	rt.SessionStatus(context.Background(), SessionStatus{UID: "pre-start", SessionID: 1})
+	if !observer.hasResult(EventUserSessionStatus, "closed") {
+		t.Fatalf("pre-start session status admission was not observed as closed: %#v", observer.snapshot())
+	}
+
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer rt.Stop(context.Background())
+
+	rt.OnlineStatus(context.Background(), OnlineStatus{Value: "u1-0-1-11-1-1"})
+	rt.SessionStatus(context.Background(), SessionStatus{
+		UID:               "u1",
+		DeviceFlag:        0,
+		DeviceID:          "app-1",
+		SessionID:         11,
+		NodeID:            1,
+		Online:            true,
+		DeviceOnlineCount: 1,
+		TotalOnlineCount:  2,
+		TimestampMS:       1785398400100,
+	})
+	rt.SessionStatus(context.Background(), SessionStatus{
+		UID:               "u1",
+		DeviceFlag:        0,
+		DeviceID:          "app-1",
+		SessionID:         11,
+		NodeID:            1,
+		Online:            false,
+		DeviceOnlineCount: 0,
+		TotalOnlineCount:  1,
+		CloseReason:       "kicked",
+		ReasonCode:        130,
+		Reason:            "security logout",
+		TimestampMS:       1785398400200,
+	})
+
+	req := sender.wait(t)
+	if req.Event != EventUserSessionStatus {
+		t.Fatalf("event = %q, want %q", req.Event, EventUserSessionStatus)
+	}
+	if observer.hasResult(EventUserOnlineStatus, "accepted") {
+		t.Fatalf("unfocused legacy user.onlinestatus was admitted: %#v", observer.snapshot())
+	}
+
+	var raw []map[string]any
+	if err := json.Unmarshal(req.Body, &raw); err != nil {
+		t.Fatalf("json.Unmarshal(raw) error = %v", err)
+	}
+	if len(raw) != 2 {
+		t.Fatalf("len(raw) = %d, want 2", len(raw))
+	}
+	if _, exists := raw[0]["close_reason"]; exists {
+		t.Fatalf("online event unexpectedly included close_reason: %#v", raw[0])
+	}
+	if _, exists := raw[0]["reason_code"]; exists {
+		t.Fatalf("online event unexpectedly included reason_code: %#v", raw[0])
+	}
+	if _, exists := raw[0]["reason"]; exists {
+		t.Fatalf("online event unexpectedly included reason: %#v", raw[0])
+	}
+
+	var got []SessionStatusResp
+	if err := json.Unmarshal(req.Body, &got); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	want := []SessionStatusResp{
+		{
+			UID:               "u1",
+			DeviceFlag:        0,
+			DeviceID:          "app-1",
+			SessionID:         11,
+			NodeID:            1,
+			Online:            true,
+			DeviceOnlineCount: 1,
+			TotalOnlineCount:  2,
+			TimestampMS:       1785398400100,
+		},
+		{
+			UID:               "u1",
+			DeviceFlag:        0,
+			DeviceID:          "app-1",
+			SessionID:         11,
+			NodeID:            1,
+			Online:            false,
+			DeviceOnlineCount: 0,
+			TotalOnlineCount:  1,
+			CloseReason:       "kicked",
+			ReasonCode:        130,
+			Reason:            "security logout",
+			TimestampMS:       1785398400200,
+		},
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got = %+v, want %+v", got, want)
+	}
+
+	// Verify Stop + Restart cleanly reopens sessionStatus pool.
+	if err := rt.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("restart Start() error = %v", err)
 	}
 }
 

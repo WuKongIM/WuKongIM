@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -164,14 +165,18 @@ func TestActivateEmitsOnlineStatusAfterSuccessfulMarkActive(t *testing.T) {
 	var calls []string
 	local := newFakeLocalRegistry(&calls)
 	observer := &fakeOnlineStatusObserver{calls: &calls, err: errBoom}
+	fixedNow := time.UnixMilli(1785398400123)
 	app := New(Options{
 		Local:                local,
 		Authority:            &fakeAuthorityClient{calls: &calls},
 		OnlineStatusObserver: observer,
+		OwnerNodeID:          3,
+		Now:                  func() time.Time { return fixedNow },
 	})
 
 	err := app.Activate(context.Background(), ActivateCommand{
 		UID:        "u1",
+		DeviceID:   "dev-pc-1",
 		DeviceFlag: 2,
 		SessionID:  11,
 		Session:    fakeSessionHandle{},
@@ -179,7 +184,18 @@ func TestActivateEmitsOnlineStatusAfterSuccessfulMarkActive(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, []string{"local.register_pending", "authority.register", "local.mark_active", "observer.online_status"}, calls)
-	require.Equal(t, []OnlineStatusEvent{{UID: "u1", Online: true, Value: "u1-2-1-11-1-1"}}, observer.events)
+	require.Equal(t, []OnlineStatusEvent{{
+		UID:               "u1",
+		DeviceFlag:        2,
+		DeviceID:          "dev-pc-1",
+		SessionID:         11,
+		OwnerNodeID:       3,
+		Online:            true,
+		DeviceOnlineCount: 1,
+		TotalOnlineCount:  1,
+		TimestampUnixMS:   fixedNow.UnixMilli(),
+		Value:             "u1-2-1-11-1-1",
+	}}, observer.events)
 }
 
 func TestActivateOnlineStatusCountsActiveLocalSessionsAfterTransition(t *testing.T) {
@@ -190,21 +206,36 @@ func TestActivateOnlineStatusCountsActiveLocalSessionsAfterTransition(t *testing
 	local.pending[13] = LocalSession{Route: OwnerRoute{UID: "u1", DeviceFlag: 2, SessionID: 13}, State: RouteStatePending}
 	local.pending[14] = LocalSession{Route: OwnerRoute{UID: "u2", DeviceFlag: 2, SessionID: 14}, State: RouteStateActive}
 	observer := &fakeOnlineStatusObserver{calls: &calls}
+	fixedNow := time.UnixMilli(1785398400456)
 	app := New(Options{
 		Local:                local,
 		Authority:            &fakeAuthorityClient{calls: &calls},
 		OnlineStatusObserver: observer,
+		OwnerNodeID:          5,
+		Now:                  func() time.Time { return fixedNow },
 	})
 
 	err := app.Activate(context.Background(), ActivateCommand{
 		UID:        "u1",
+		DeviceID:   "dev-pc-2",
 		DeviceFlag: 2,
 		SessionID:  11,
 		Session:    fakeSessionHandle{},
 	})
 	require.NoError(t, err)
 
-	require.Equal(t, []OnlineStatusEvent{{UID: "u1", Online: true, Value: "u1-2-1-11-2-3"}}, observer.events)
+	require.Equal(t, []OnlineStatusEvent{{
+		UID:               "u1",
+		DeviceFlag:        2,
+		DeviceID:          "dev-pc-2",
+		SessionID:         11,
+		OwnerNodeID:       5,
+		Online:            true,
+		DeviceOnlineCount: 2,
+		TotalOnlineCount:  3,
+		TimestampUnixMS:   fixedNow.UnixMilli(),
+		Value:             "u1-2-1-11-2-3",
+	}}, observer.events)
 }
 
 func TestActivateFailurePathsDoNotEmitOnlineStatus(t *testing.T) {
@@ -413,19 +444,37 @@ func TestDeactivateRemovesLocalRouteAndQueuesAuthorityTombstone(t *testing.T) {
 func TestDeactivateEmitsOfflineStatusForLastLocalSession(t *testing.T) {
 	var calls []string
 	local := newFakeLocalRegistry(&calls)
-	local.pending[11] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 5, SessionID: 11, DeviceFlag: 2}, State: RouteStateActive}
+	local.pending[11] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 5, SessionID: 11, DeviceFlag: 2, DeviceID: "pc-1"}, State: RouteStateActive}
 	observer := &fakeOnlineStatusObserver{calls: &calls, err: errBoom}
+	fixedNow := time.UnixMilli(1785398410000)
 	app := New(Options{
 		Local:                local,
 		Authority:            &fakeAuthorityClient{calls: &calls},
 		OnlineStatusObserver: observer,
+		Now:                  func() time.Time { return fixedNow },
 	})
 
-	err := app.Deactivate(context.Background(), DeactivateCommand{UID: "u1", SessionID: 11})
+	err := app.Deactivate(context.Background(), DeactivateCommand{
+		UID:         "u1",
+		SessionID:   11,
+		CloseReason: "peer_closed",
+	})
 	require.NoError(t, err)
 
 	require.Equal(t, []string{"local.mark_closing_unregister", "observer.online_status", "authority.enqueue_unregister"}, calls)
-	require.Equal(t, []OnlineStatusEvent{{UID: "u1", Online: false, Value: "u1-2-0-11-0-0"}}, observer.events)
+	require.Equal(t, []OnlineStatusEvent{{
+		UID:               "u1",
+		DeviceFlag:        2,
+		DeviceID:          "pc-1",
+		SessionID:         11,
+		OwnerNodeID:       3,
+		Online:            false,
+		DeviceOnlineCount: 0,
+		TotalOnlineCount:  0,
+		CloseReason:       "peer_closed",
+		TimestampUnixMS:   fixedNow.UnixMilli(),
+		Value:             "u1-2-0-11-0-0",
+	}}, observer.events)
 }
 
 func TestDeactivateDoesNotEmitOfflineStatusForPendingSession(t *testing.T) {
@@ -446,42 +495,101 @@ func TestDeactivateDoesNotEmitOfflineStatusForPendingSession(t *testing.T) {
 	require.Equal(t, []string{"local.mark_closing_unregister", "authority.enqueue_unregister"}, calls)
 }
 
-func TestDeactivateDoesNotEmitOfflineStatusWhenSameUIDSessionRemains(t *testing.T) {
+func TestDeactivateEmitsOfflineStatusWithRemainingCountsWhenSameUIDSessionRemains(t *testing.T) {
 	var calls []string
 	local := newFakeLocalRegistry(&calls)
-	local.pending[11] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 5, SessionID: 11}, State: RouteStateActive}
-	local.pending[12] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 6, SessionID: 12}, State: RouteStateActive}
+	local.pending[11] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 5, SessionID: 11, DeviceFlag: 0, DeviceID: "app-1"}, State: RouteStateActive}
+	local.pending[12] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 6, SessionID: 12, DeviceFlag: 0, DeviceID: "app-2"}, State: RouteStateActive}
+	local.pending[13] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 7, SessionID: 13, DeviceFlag: 2, DeviceID: "pc-1"}, State: RouteStateActive}
+	local.pending[14] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 8, SessionID: 14, DeviceFlag: 0, DeviceID: "app-pending"}, State: RouteStatePending}
 	observer := &fakeOnlineStatusObserver{calls: &calls}
+	fixedNow := time.UnixMilli(1785398420000)
 	app := New(Options{
 		Local:                local,
 		Authority:            &fakeAuthorityClient{calls: &calls},
 		OnlineStatusObserver: observer,
+		Now:                  func() time.Time { return fixedNow },
 	})
 
-	err := app.Deactivate(context.Background(), DeactivateCommand{UID: "u1", SessionID: 11})
+	// Closing one of two active APP sessions while PC also remains must report device=1, total=2.
+	err := app.Deactivate(context.Background(), DeactivateCommand{
+		UID:         "u1",
+		SessionID:   11,
+		CloseReason: CloseReasonKicked,
+		ReasonCode:  130,
+		Reason:      "security logout",
+	})
 	require.NoError(t, err)
+	require.Equal(t, []OnlineStatusEvent{{
+		UID:               "u1",
+		DeviceFlag:        0,
+		DeviceID:          "app-1",
+		SessionID:         11,
+		OwnerNodeID:       3,
+		Online:            false,
+		DeviceOnlineCount: 1,
+		TotalOnlineCount:  2,
+		CloseReason:       CloseReasonKicked,
+		ReasonCode:        130,
+		Reason:            "security logout",
+		TimestampUnixMS:   fixedNow.UnixMilli(),
+		Value:             "u1-0-0-11-1-2",
+	}}, observer.events)
 
-	require.Empty(t, observer.events)
-	require.Equal(t, []string{"local.mark_closing_unregister", "authority.enqueue_unregister"}, calls)
+	// Closing the second APP session while PC remains must report device=0, total=1.
+	err = app.Deactivate(context.Background(), DeactivateCommand{
+		UID:         "u1",
+		SessionID:   12,
+		CloseReason: "peer_closed",
+	})
+	require.NoError(t, err)
+	require.Len(t, observer.events, 2)
+	require.Equal(t, OnlineStatusEvent{
+		UID:               "u1",
+		DeviceFlag:        0,
+		DeviceID:          "app-2",
+		SessionID:         12,
+		OwnerNodeID:       3,
+		Online:            false,
+		DeviceOnlineCount: 0,
+		TotalOnlineCount:  1,
+		CloseReason:       "peer_closed",
+		TimestampUnixMS:   fixedNow.UnixMilli(),
+		Value:             "u1-0-0-12-0-1",
+	}, observer.events[1])
 }
 
 func TestDeactivateEmitsOfflineStatusWhenOnlySameUIDPendingSessionRemains(t *testing.T) {
 	var calls []string
 	local := newFakeLocalRegistry(&calls)
-	local.pending[11] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 5, SessionID: 11, DeviceFlag: 2}, State: RouteStateActive}
-	local.pending[12] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 6, SessionID: 12, DeviceFlag: 2}, State: RouteStatePending}
+	local.pending[11] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 5, SessionID: 11, DeviceFlag: 2, DeviceID: "pc-1"}, State: RouteStateActive}
+	local.pending[12] = LocalSession{Route: OwnerRoute{UID: "u1", OwnerNodeID: 3, OwnerBootID: 4, OwnerSeq: 6, SessionID: 12, DeviceFlag: 2, DeviceID: "pc-2"}, State: RouteStatePending}
 	observer := &fakeOnlineStatusObserver{calls: &calls}
+	fixedNow := time.UnixMilli(1785398430000)
 	app := New(Options{
 		Local:                local,
 		Authority:            &fakeAuthorityClient{calls: &calls},
 		OnlineStatusObserver: observer,
+		Now:                  func() time.Time { return fixedNow },
 	})
 
-	err := app.Deactivate(context.Background(), DeactivateCommand{UID: "u1", SessionID: 11})
+	err := app.Deactivate(context.Background(), DeactivateCommand{UID: "u1", SessionID: 11, CloseReason: "idle_timeout"})
 	require.NoError(t, err)
 
 	require.Equal(t, []string{"local.mark_closing_unregister", "observer.online_status", "authority.enqueue_unregister"}, calls)
-	require.Equal(t, []OnlineStatusEvent{{UID: "u1", Online: false, Value: "u1-2-0-11-0-0"}}, observer.events)
+	require.Equal(t, []OnlineStatusEvent{{
+		UID:               "u1",
+		DeviceFlag:        2,
+		DeviceID:          "pc-1",
+		SessionID:         11,
+		OwnerNodeID:       3,
+		Online:            false,
+		DeviceOnlineCount: 0,
+		TotalOnlineCount:  0,
+		CloseReason:       "idle_timeout",
+		TimestampUnixMS:   fixedNow.UnixMilli(),
+		Value:             "u1-2-0-11-0-0",
+	}}, observer.events)
 }
 
 func TestDeactivateWithNilOnlineStatusObserverIsNoop(t *testing.T) {

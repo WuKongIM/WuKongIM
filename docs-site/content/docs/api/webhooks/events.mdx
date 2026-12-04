@@ -3,15 +3,16 @@ title: Webhook 事件类型
 description: 同步发送前回调与异步通知的触发条件、批次及用途。
 ---
 
-异步通知运行时产生以下三个事件。`focus_events` 只用于筛选这些精确名称；空数组表示全部启用。
+异步通知运行时支持以下四个事件。`focus_events` 为空数组时默认启用前三个兼容事件（`msg.notify`、`msg.offline`、`user.onlinestatus`）；`user.session.status` 为显式按需启用事件，只有被明确写入 `focus_events` 时才会投递。
 
 | 事件 | 触发边界 | 请求体 / 默认批次 |
 | --- | --- | --- |
 | `msg.notify` | 普通消息完成多数派持久提交后 | 消息数组；最多 100 条，最多等待 500ms |
 | `msg.offline` | 合格的持久消息存在无在线路由的接收者时 | 单个扁平对象；UID 每批最多 512 个 |
-| `user.onlinestatus` | UID Owner 本地活跃会话上线，或最后一个本地会话下线时 | 状态字符串数组；最多 512 条，最多等待 2s |
+| `user.onlinestatus` | UID Owner 当前节点每次活跃会话上线或下线时 | 兼容状态字符串数组；最多 512 条，最多等待 2s |
+| `user.session.status`（按需启用） | 同上，需在 `focus_events` 中显式配置 | 结构化 JSON 对象数组（含断开原因与踢出码）；最多 512 条，最多等待 2s |
 
-`msg.before_send` 是独立启用的同步发送前回调，响应决定放行、修改或拒绝；以下队列和重试语义仅适用于三个异步通知事件。配置、完整请求和失败策略见[发送前业务回调](/zh/guide/integration/webhooks#发送前业务回调)。
+`msg.before_send` 是独立启用的同步发送前回调，响应决定放行、修改或拒绝；以下队列和重试语义仅适用于上述异步通知事件。配置、完整请求和失败策略见[发送前业务回调](/zh/guide/integration/webhooks#发送前业务回调)。
 
 ## `msg.notify`
 
@@ -28,9 +29,13 @@ description: 同步发送前回调与异步通知的触发条件、批次及用�
 
 这是**推送候选**，不是未读消息真相，也不能代替客户端重连同步。一个接收者后来上线或另一节点状态变化时，回调仍可能已经发出。
 
-## `user.onlinestatus`
+## `user.onlinestatus` 与 `user.session.status`
 
-事件记录 Owner 上观察到的会话过渡。它是兼容字符串，不保证每个中间状态都到达，也不是全局有序的 Presence 日志。字段格式见[请求结构](/zh/api/webhooks/payloads)。
+这两个事件均在 UID Owner 节点每次活跃会话上线或下线时触发，其中的 `device_online_count` 与 `total_online_count` 仅反映该 Owner 节点当前的本地活跃会话数（不在断开热路径增加跨节点 Authority RPC）。
+
+- `user.onlinestatus` 保持 6 段兼容字符串格式；接收端若只关心节点内全部设备离线，判断 `total_online_count == 0` 即可。
+- `user.session.status` 为结构化 JSON 数组，额外提供 `device_id`、`node_id`、`close_reason`、`reason_code`、`reason` 与 `timestamp_ms`，需在 `focus_events` 中显式启用。
+- 需要集群全局在线设备真相时，请调用 Product HTTP `POST /user/onlinestatus`（或 Manager `GET /manager/users/:uid`）。字段格式见[请求结构](/zh/api/webhooks/payloads)。
 
 <Callout type="info" title="插件与其他协议">
   Plugin 的 Send/Receive/PersistAfter Hook、集群 RPC 和 benchmark `EVENT` 帧都不是 HTTP Webhook 事件。
