@@ -6,6 +6,10 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+### 🔒 Security / 安全
+
+- Harden Manager authentication by comparing login passwords in constant time and emitting a startup warning (`internal.access.manager.insecure_jwt_secret`, without logging the secret value) whenever `manager.auth_on` is enabled with a published example or legacy default `manager.jwt_secret`, along with explicit production warnings in example configs (related to [#1051](https://github.com/WuKongIM/WuKongIM/issues/1051)). / 加固 Manager 认证：登录密码比对改为常量时间比较，并在启用 `manager.auth_on` 且 `manager.jwt_secret` 仍使用公开示例值或历史默认值时打印脱敏启动告警（`internal.access.manager.insecure_jwt_secret`），同时在示例配置中补充生产环境替换提示（关联 [#1051](https://github.com/WuKongIM/WuKongIM/issues/1051)）。
+
 ### 🐛 Bug Fixes / 问题修复
 
 - Emit `user.onlinestatus` offline webhooks on every active session deactivation (with accurate remaining owner-local `device_online_count` and `total_online_count`, preserving the 6-field compatibility string format) even when the user still has other active sessions on the same node, and add an explicit opt-in structured JSON webhook event `user.session.status` (enabled only when listed in `webhook.focus_events`) carrying `uid`, `device_flag`, `device_id`, `session_id`, `node_id`, `online`, `device_online_count`, `total_online_count`, `close_reason`, `reason_code`, `reason`, and `timestamp_ms` (Fixes [#1086](https://github.com/WuKongIM/WuKongIM/issues/1086)). / 修复同节点仍有该用户其他活跃会话时不触发 `user.onlinestatus` 下线事件的问题（修复 [#1086](https://github.com/WuKongIM/WuKongIM/issues/1086)）：每次活跃会话下线都会发出 `user.onlinestatus`（保持原有 6 段兼容字符串格式并携带节点内准确的剩余设备数与总会话数）；同时新增显式按需启用的结构化 JSON 事件 `user.session.status`（仅在 `webhook.focus_events` 中显式配置时投递，不影响现有接收端），完整携带 `uid`、`device_flag`、`device_id`、`session_id`、`node_id`、`online`、`device_online_count`、`total_online_count`、`close_reason`、`reason_code`、`reason` 与 `timestamp_ms`。
