@@ -6,6 +6,10 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+### 🐛 Bug Fixes / 问题修复
+
+- Retry failed node health reports with bounded exponential backoff capped at `cluster.node_health_report_interval` instead of waiting a full steady-state interval after transient startup or Controller-election errors, preventing restarted nodes from remaining marked `RuntimeReady=false` and triggering spurious Channel leader-failover write fences. / 修复节点健康上报在启动或 Controller 选主期间首次失败后会空等整个 `cluster.node_health_report_interval` 周期的问题，改为以该周期为上限的有界指数退避重试，避免重启节点长时间停留在 `RuntimeReady=false` 而触发误判的频道主切换写栅栏。
+
 ## [v3.1.0] - 2026-12-04
 
 ### 🚀 New Features / 新功能

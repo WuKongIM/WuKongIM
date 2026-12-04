@@ -267,6 +267,95 @@ func TestReportNodeHealthDoesNotRefreshLeaseWhenReportFails(t *testing.T) {
 	}
 }
 
+func TestStartHealthReportLoopRetriesInitialFailureBeforeSteadyInterval(t *testing.T) {
+	controller := newFlakyHealthReportController(2, errors.New("controller leader not elected"))
+	node := &Node{
+		cfg: Config{
+			NodeID:     1,
+			ListenAddr: "127.0.0.1:7001",
+			HealthReport: HealthReportConfig{
+				Interval: time.Hour,
+				TTL:      2 * time.Hour,
+			},
+		},
+		control:               controller,
+		channelDataPlaneLease: newChannelDataPlaneLeaseGuard(time.Now, time.Hour),
+		snapshot: Snapshot{
+			RoutesReady:   true,
+			SlotsReady:    true,
+			ChannelsReady: true,
+		},
+	}
+	node.started.Store(true)
+	node.startHealthReportLoop()
+	t.Cleanup(func() { node.stopHealthReportLoop(context.Background()) })
+
+	select {
+	case report := <-controller.succeeded:
+		if !report.RuntimeReady {
+			t.Fatalf("recovered report RuntimeReady = false, want true")
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("health report loop did not retry initial failure before steady interval (attempts=%d)", controller.attemptCount())
+	}
+	if attempts := controller.attemptCount(); attempts < 3 {
+		t.Fatalf("attempts = %d, want >= 3 after two initial failures", attempts)
+	}
+	// Join the initial reporter goroutine before checking lease publication, or poll briefly.
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for node.channelDataPlaneLease.snapshot().lastVisibleAt.IsZero() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := node.channelDataPlaneLease.snapshot().lastVisibleAt; got.IsZero() {
+		t.Fatal("channel data-plane lease lastVisibleAt is zero after retried ready report succeeded")
+	}
+}
+
+func TestStartHealthReportLoopStopCancelsRetryWait(t *testing.T) {
+	controller := newFlakyHealthReportController(100, errors.New("controller unavailable"))
+	node := &Node{
+		cfg: Config{
+			NodeID:     1,
+			ListenAddr: "127.0.0.1:7001",
+			HealthReport: HealthReportConfig{
+				Interval: time.Hour,
+				TTL:      2 * time.Hour,
+			},
+		},
+		control: controller,
+		snapshot: Snapshot{
+			RoutesReady:   true,
+			SlotsReady:    true,
+			ChannelsReady: true,
+		},
+	}
+	node.started.Store(true)
+	node.startHealthReportLoop()
+
+	select {
+	case <-controller.firstAttempt:
+	case <-time.After(time.Second):
+		t.Fatal("initial health report attempt did not start")
+	}
+
+	node.stopping.Store(true)
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		node.stopHealthReportLoop(context.Background())
+	}()
+
+	select {
+	case <-stopDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("stopHealthReportLoop blocked on health-report retry backoff")
+	}
+	reports := controller.reportsSnapshot()
+	if len(reports) == 0 || reports[len(reports)-1].RuntimeReady {
+		t.Fatalf("final stop report RuntimeReady = true (reports=%#v), want false", reports)
+	}
+}
+
 type blockingHealthReportController struct {
 	done chan struct{}
 
@@ -488,4 +577,52 @@ func (c *failingHealthReportController) ReportNode(_ context.Context, report con
 
 func (c *failingHealthReportController) ReportSlots(context.Context, control.SlotRuntimeReport) error {
 	return nil
+}
+
+type flakyHealthReportController struct {
+	*recordingHealthReportController
+	failFirst    int
+	failErr      error
+	firstAttempt chan struct{}
+	succeeded    chan control.NodeReport
+
+	attemptMu sync.Mutex
+	attempts  int
+}
+
+func newFlakyHealthReportController(failFirst int, err error) *flakyHealthReportController {
+	return &flakyHealthReportController{
+		recordingHealthReportController: newRecordingHealthReportController(),
+		failFirst:                       failFirst,
+		failErr:                         err,
+		firstAttempt:                    make(chan struct{}),
+		succeeded:                       make(chan control.NodeReport, 4),
+	}
+}
+
+func (c *flakyHealthReportController) ReportNode(ctx context.Context, report control.NodeReport) error {
+	c.attemptMu.Lock()
+	c.attempts++
+	attempt := c.attempts
+	if attempt == 1 {
+		close(c.firstAttempt)
+	}
+	c.attemptMu.Unlock()
+	_ = c.recordingHealthReportController.ReportNode(ctx, report)
+	if report.RuntimeReady && attempt <= c.failFirst {
+		return c.failErr
+	}
+	if report.RuntimeReady {
+		select {
+		case c.succeeded <- report:
+		default:
+		}
+	}
+	return nil
+}
+
+func (c *flakyHealthReportController) attemptCount() int {
+	c.attemptMu.Lock()
+	defer c.attemptMu.Unlock()
+	return c.attempts
 }

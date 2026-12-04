@@ -8,6 +8,10 @@ import (
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 )
 
+// defaultLoopInitialRetryDelay is the starting backoff when a periodic report fails
+// (for example, during Controller leader election). Backoff doubles up to interval.
+const defaultLoopInitialRetryDelay = 100 * time.Millisecond
+
 // Loop runs a function periodically until stopped.
 type Loop struct {
 	interval time.Duration
@@ -34,19 +38,43 @@ func (l *Loop) Start(parent context.Context) {
 	l.wg.Add(1)
 	goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskClusterObserveLoop, func() {
 		defer l.wg.Done()
-		ticker := time.NewTicker(l.interval)
-		defer ticker.Stop()
+		delay := l.interval
+		var retryDelay time.Duration
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
+				var err error
 				if l.fn != nil {
-					_ = l.fn(ctx)
+					err = l.fn(ctx)
 				}
+				if err != nil {
+					retryDelay = nextRetryDelay(retryDelay, l.interval)
+					delay = retryDelay
+				} else {
+					retryDelay = 0
+					delay = l.interval
+				}
+				timer.Reset(delay)
 			}
 		}
 	})
+}
+
+func nextRetryDelay(current, maxInterval time.Duration) time.Duration {
+	if maxInterval <= 0 {
+		maxInterval = time.Second
+	}
+	if current <= 0 {
+		return min(defaultLoopInitialRetryDelay, maxInterval)
+	}
+	if current >= maxInterval/2 {
+		return maxInterval
+	}
+	return current * 2
 }
 
 // Stop stops the loop and waits for it to exit.

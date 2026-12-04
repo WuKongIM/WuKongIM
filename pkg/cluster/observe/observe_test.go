@@ -2,6 +2,8 @@ package observe
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +27,51 @@ func TestLoopRunsUntilStopped(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if len(calls) != count {
 		t.Fatal("loop continued after Stop")
+	}
+}
+
+func TestLoopRetriesFailedExecutionBeforeIntervalAndResetsOnSuccess(t *testing.T) {
+	var attempts atomic.Int32
+	recovered := make(chan time.Time, 1)
+	afterRecovery := make(chan time.Time, 1)
+	loop := NewLoop(500*time.Millisecond, func(context.Context) error {
+		n := attempts.Add(1)
+		switch {
+		case n <= 2:
+			return errors.New("transient failure")
+		case n == 3:
+			recovered <- time.Now()
+			return nil
+		default:
+			select {
+			case afterRecovery <- time.Now():
+			default:
+			}
+			return nil
+		}
+	})
+	started := time.Now()
+	loop.Start(context.Background())
+	defer loop.Stop()
+
+	var recoveredAt time.Time
+	select {
+	case recoveredAt = <-recovered:
+	case <-time.After(1100 * time.Millisecond):
+		t.Fatalf("loop did not retry transient failures faster than 500ms interval (attempts=%d)", attempts.Load())
+	}
+	// Initial wait is 500ms, then two retries with 100ms + 200ms backoff should recover in ~800ms,
+	// well before the 1500ms required if every failure waited the full 500ms interval.
+	if elapsed := recoveredAt.Sub(started); elapsed > 1050*time.Millisecond {
+		t.Fatalf("recovery elapsed = %s, want faster retry backoff than full interval", elapsed)
+	}
+	select {
+	case nextAt := <-afterRecovery:
+		if gap := nextAt.Sub(recoveredAt); gap < 350*time.Millisecond {
+			t.Fatalf("post-recovery interval = %s, want reset back to steady 500ms interval", gap)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("loop did not resume steady interval after recovery")
 	}
 }
 
