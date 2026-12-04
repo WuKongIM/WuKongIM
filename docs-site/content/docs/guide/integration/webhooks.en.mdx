@@ -113,6 +113,8 @@ Configure `wukongim.toml`:
 ```toml
 [webhook]
 http_addr = "https://events.example.com/wukongim"
+# An empty list enables msg.notify, msg.offline, and user.onlinestatus;
+# list "user.session.status" explicitly to opt into structured JSON session events with disconnect reasons.
 focus_events = ["msg.notify", "msg.offline", "user.onlinestatus"]
 queue_size = 1024
 workers = 16

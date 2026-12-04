@@ -51,12 +51,25 @@ type ActivateCommand struct {
 	Session SessionHandle
 }
 
+const (
+	// CloseReasonKicked marks a session closed after sending a server-initiated DISCONNECT frame.
+	CloseReasonKicked = "kicked"
+	// CloseReasonReplaced marks a session silently closed by a same-device replacement connection.
+	CloseReasonReplaced = "replaced"
+)
+
 // DeactivateCommand removes one owner-local session route.
 type DeactivateCommand struct {
 	// UID is the authenticated user ID for this connection.
 	UID string
 	// SessionID is the owner-local gateway session identifier.
 	SessionID uint64
+	// CloseReason is the bounded low-cardinality disconnect reason observed by the gateway.
+	CloseReason string
+	// ReasonCode carries the protocol DISCONNECT reason code when the session was kicked.
+	ReasonCode uint8
+	// Reason carries optional human-readable kick or conflict details when present.
+	Reason string
 }
 
 // TouchCommand records owner-observed activity for one local gateway session.

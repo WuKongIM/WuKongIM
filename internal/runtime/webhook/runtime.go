@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	webhookNotifyQueue  = "webhook_notify"
-	webhookOfflineQueue = "webhook_offline"
-	webhookOnlineQueue  = "webhook_online_status"
+	webhookNotifyQueue        = "webhook_notify"
+	webhookOfflineQueue       = "webhook_offline"
+	webhookOnlineQueue        = "webhook_online_status"
+	webhookSessionStatusQueue = "webhook_session_status"
 
 	resultAccepted       = "accepted"
 	resultOK             = "ok"
@@ -54,9 +55,9 @@ type RuntimeOptions struct {
 	NotifyBatchMaxItems int
 	// NotifyBatchMaxWait bounds how long msg.notify waits for adjacent messages.
 	NotifyBatchMaxWait time.Duration
-	// OnlineBatchMaxItems limits user.onlinestatus records sent in one request.
+	// OnlineBatchMaxItems limits user.onlinestatus and user.session.status records sent in one request.
 	OnlineBatchMaxItems int
-	// OnlineBatchMaxWait bounds how long user.onlinestatus waits for adjacent records.
+	// OnlineBatchMaxWait bounds how long user.onlinestatus and user.session.status wait for adjacent records.
 	OnlineBatchMaxWait time.Duration
 	// OfflineUIDBatchSize is the compression threshold used for msg.offline UID chunks.
 	OfflineUIDBatchSize int
@@ -64,7 +65,7 @@ type RuntimeOptions struct {
 	RequestTimeout time.Duration
 	// RetryMaxAttempts bounds attempts for one admitted webhook batch before drop.
 	RetryMaxAttempts int
-	// FocusEvents limits delivered event names. Empty means all events are delivered.
+	// FocusEvents limits delivered event names. Empty delivers default legacy events (msg.notify, msg.offline, user.onlinestatus); opt-in events such as user.session.status require explicit inclusion.
 	FocusEvents []string
 }
 
@@ -75,12 +76,13 @@ type Runtime struct {
 	observer Observer
 	focus    map[string]struct{}
 
-	mu      sync.RWMutex
-	state   runtimeState
-	stopCh  chan struct{}
-	notify  *workqueue.BoundedBatchPool[Message]
-	online  *workqueue.BoundedBatchPool[OnlineStatus]
-	offline *workqueue.ShardedMailbox[OfflineMessage]
+	mu            sync.RWMutex
+	state         runtimeState
+	stopCh        chan struct{}
+	notify        *workqueue.BoundedBatchPool[Message]
+	online        *workqueue.BoundedBatchPool[OnlineStatus]
+	sessionStatus *workqueue.BoundedBatchPool[SessionStatus]
+	offline       *workqueue.ShardedMailbox[OfflineMessage]
 }
 
 // New creates a webhook runtime. Start opens the queues.
@@ -168,6 +170,25 @@ func (r *Runtime) Start(ctx context.Context) error {
 		return err
 	}
 
+	var sessionStatus *workqueue.BoundedBatchPool[SessionStatus]
+	if r.enabled(EventUserSessionStatus) {
+		sessionStatus, err = workqueue.NewBoundedBatchPool[SessionStatus](workqueue.BoundedBatchPoolConfig[SessionStatus]{
+			Name:       webhookSessionStatusQueue,
+			Goroutines: r.opts.Goroutines,
+			Task:       goruntimeregistry.TaskWebhookSessionStatus,
+			Workers:    r.opts.Workers,
+			QueueSize:  r.opts.QueueSize,
+			Policy: func(SessionStatus) workqueue.BatchOptions {
+				return workqueue.BatchOptions{MaxItems: r.opts.OnlineBatchMaxItems, MaxWait: r.opts.OnlineBatchMaxWait}
+			},
+		}, r.handleSessionStatusBatch)
+		if err != nil {
+			_ = online.Close(context.Background())
+			_ = notify.Close(context.Background())
+			return err
+		}
+	}
+
 	shards, queueSizePerShard := offlineMailboxSizing(r.opts.QueueSize)
 	offline, err := workqueue.NewShardedMailbox[OfflineMessage](workqueue.ShardedMailboxConfig{
 		Name:              webhookOfflineQueue,
@@ -179,6 +200,9 @@ func (r *Runtime) Start(ctx context.Context) error {
 		BatchMaxItems:     1,
 	}, r.handleOfflineBatch)
 	if err != nil {
+		if sessionStatus != nil {
+			_ = sessionStatus.Close(context.Background())
+		}
 		_ = online.Close(context.Background())
 		_ = notify.Close(context.Background())
 		return err
@@ -186,6 +210,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 
 	r.notify = notify
 	r.online = online
+	r.sessionStatus = sessionStatus
 	r.offline = offline
 	r.state = runtimeStateStarted
 	return nil
@@ -217,19 +242,26 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	r.state = runtimeStateStopping
 	notify := r.notify
 	online := r.online
+	sessionStatus := r.sessionStatus
 	offline := r.offline
 	stopCh := r.ensureStopChLocked()
 	r.mu.Unlock()
 
+	var sessionStatusErr error
+	if sessionStatus != nil {
+		sessionStatusErr = sessionStatus.Close(ctx)
+	}
 	err := errors.Join(
 		notify.Close(ctx),
 		online.Close(ctx),
+		sessionStatusErr,
 		offline.Close(ctx),
 	)
 
 	r.mu.Lock()
 	r.notify = nil
 	r.online = nil
+	r.sessionStatus = nil
 	r.offline = nil
 	r.state = runtimeStateStopped
 	close(stopCh)
@@ -299,6 +331,26 @@ func (r *Runtime) OnlineStatus(ctx context.Context, status OnlineStatus) {
 	r.observeAdmission(EventUserOnlineStatus, webhookOnlineQueue, admissionResult(err), 1, depth, capacity, err)
 }
 
+// SessionStatus admits one opt-in structured session status record.
+func (r *Runtime) SessionStatus(ctx context.Context, status SessionStatus) {
+	if r == nil || !r.enabled(EventUserSessionStatus) || status.UID == "" {
+		return
+	}
+
+	r.mu.RLock()
+	sessionStatus := r.sessionStatus
+	if r.state != runtimeStateStarted || sessionStatus == nil {
+		r.mu.RUnlock()
+		r.observeAdmission(EventUserSessionStatus, webhookSessionStatusQueue, resultClosed, 1, 0, r.opts.QueueSize, nil)
+		return
+	}
+	err := sessionStatus.Submit(ctx, status)
+	depth := sessionStatus.QueueDepth()
+	capacity := sessionStatus.QueueCapacity()
+	r.mu.RUnlock()
+	r.observeAdmission(EventUserSessionStatus, webhookSessionStatusQueue, admissionResult(err), 1, depth, capacity, err)
+}
+
 func (r *Runtime) handleNotifyBatch(ctx context.Context, batch []Message) error {
 	body, err := buildNotifyBody(batch)
 	if err != nil {
@@ -316,6 +368,16 @@ func (r *Runtime) handleOnlineBatch(ctx context.Context, batch []OnlineStatus) e
 		return nil
 	}
 	r.sendWithRetry(ctx, EventUserOnlineStatus, body, len(batch))
+	return nil
+}
+
+func (r *Runtime) handleSessionStatusBatch(ctx context.Context, batch []SessionStatus) error {
+	body, err := buildSessionStatusBody(batch)
+	if err != nil {
+		r.observeSend(EventUserSessionStatus, resultEncodeError, len(batch), 0, 0, err)
+		return nil
+	}
+	r.sendWithRetry(ctx, EventUserSessionStatus, body, len(batch))
 	return nil
 }
 
@@ -373,6 +435,10 @@ func (r *Runtime) sendWithRetry(ctx context.Context, event string, body []byte, 
 func (r *Runtime) enabled(event string) bool {
 	if r == nil {
 		return false
+	}
+	if event == EventUserSessionStatus {
+		_, ok := r.focus[event]
+		return ok
 	}
 	if len(r.focus) == 0 {
 		return true

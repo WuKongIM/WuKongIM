@@ -3,6 +3,7 @@ package presence
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 // HashSlotResolver resolves the current hash slot for a UID.
@@ -29,6 +30,8 @@ type Options struct {
 	HashSlot HashSlotResolver
 	// OwnerSeq allocates monotonic owner sequences; nil falls back to SessionID.
 	OwnerSeq OwnerSeqGenerator
+	// Now returns the current owner-local wall clock for status transition timestamps; nil uses time.Now.
+	Now func() time.Time
 }
 
 // App orchestrates entry-agnostic presence activation and lookup.
@@ -41,10 +44,15 @@ type App struct {
 	ownerBootID  uint64
 	hashSlot     HashSlotResolver
 	ownerSeq     OwnerSeqGenerator
+	now          func() time.Time
 }
 
 // New creates a presence App.
 func New(opts Options) *App {
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &App{
 		local:        opts.Local,
 		authority:    opts.Authority,
@@ -54,6 +62,7 @@ func New(opts Options) *App {
 		ownerBootID:  opts.OwnerBootID,
 		hashSlot:     opts.HashSlot,
 		ownerSeq:     opts.OwnerSeq,
+		now:          nowFn,
 	}
 }
 
@@ -66,25 +75,46 @@ func (a *App) observeOnlineStatus(ctx context.Context, route OwnerRoute) {
 		return
 	}
 	_ = a.onlineStatus.ObserveOnlineStatus(ctx, OnlineStatusEvent{
-		UID:    route.UID,
-		Online: true,
-		Value:  onlineStatusValue(route.UID, route.DeviceFlag, true, route.SessionID, deviceOnlineCount, totalOnlineCount),
+		UID:               route.UID,
+		DeviceFlag:        route.DeviceFlag,
+		DeviceID:          route.DeviceID,
+		SessionID:         route.SessionID,
+		OwnerNodeID:       route.OwnerNodeID,
+		Online:            true,
+		DeviceOnlineCount: deviceOnlineCount,
+		TotalOnlineCount:  totalOnlineCount,
+		TimestampUnixMS:   a.nowUnixMilli(),
+		Value:             onlineStatusValue(route.UID, route.DeviceFlag, true, route.SessionID, deviceOnlineCount, totalOnlineCount),
 	})
 }
 
-func (a *App) observeOfflineIfLastLocalSession(ctx context.Context, route OwnerRoute, removedActive bool) {
+func (a *App) observeOfflineStatus(ctx context.Context, route OwnerRoute, removedActive bool, cmd DeactivateCommand) {
 	if !removedActive || a.onlineStatus == nil || a.local == nil || route.UID == "" {
 		return
 	}
 	deviceOnlineCount, totalOnlineCount := a.activeLocalSessionCounts(route.UID, route.DeviceFlag)
-	if totalOnlineCount > 0 {
-		return
-	}
 	_ = a.onlineStatus.ObserveOnlineStatus(ctx, OnlineStatusEvent{
-		UID:    route.UID,
-		Online: false,
-		Value:  onlineStatusValue(route.UID, route.DeviceFlag, false, route.SessionID, deviceOnlineCount, totalOnlineCount),
+		UID:               route.UID,
+		DeviceFlag:        route.DeviceFlag,
+		DeviceID:          route.DeviceID,
+		SessionID:         route.SessionID,
+		OwnerNodeID:       route.OwnerNodeID,
+		Online:            false,
+		DeviceOnlineCount: deviceOnlineCount,
+		TotalOnlineCount:  totalOnlineCount,
+		CloseReason:       cmd.CloseReason,
+		ReasonCode:        cmd.ReasonCode,
+		Reason:            cmd.Reason,
+		TimestampUnixMS:   a.nowUnixMilli(),
+		Value:             onlineStatusValue(route.UID, route.DeviceFlag, false, route.SessionID, deviceOnlineCount, totalOnlineCount),
 	})
+}
+
+func (a *App) nowUnixMilli() int64 {
+	if a != nil && a.now != nil {
+		return a.now().UnixMilli()
+	}
+	return time.Now().UnixMilli()
 }
 
 func (a *App) activeLocalSessionCounts(uid string, deviceFlag uint8) (int, int) {

@@ -570,7 +570,7 @@ export const pluginHostRPCPaths = [
   '/plugin/httpForward',
 ] as const;
 
-export const webhookEvents = ['msg.notify', 'msg.offline', 'user.onlinestatus', 'msg.before_send'] as const;
+export const webhookEvents = ['msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status', 'msg.before_send'] as const;
 
 export const benchmarkWorkerHTTP = [
   'GET /healthz',

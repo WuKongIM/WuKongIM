@@ -24,8 +24,11 @@ It does not own message durability, presence, Channel ordering, or crash replay.
    array to the `msg.notify` endpoint.
 2. Delivery-classified offline recipients enter a sharded mailbox in bounded
    UID chunks and send `msg.offline` objects.
-3. Successful presence activation or deactivation enters the bounded status
-   pool and sends legacy `user.onlinestatus` strings.
+3. Successful presence activation or active-session deactivation enters the
+   bounded status pool and sends legacy `user.onlinestatus` strings (enabled by
+   default); when `user.session.status` is explicitly listed in `focus_events`,
+   an opt-in bounded pool also delivers structured JSON session status objects
+   with disconnect reasons and kick codes.
 
 ## Invariants and Failure Semantics
 

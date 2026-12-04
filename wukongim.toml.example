@@ -266,6 +266,8 @@ recipient_authority_dispatch_concurrency = 0
 
 [webhook]
 http_addr = ""
+# Empty enables msg.notify, msg.offline, and user.onlinestatus.
+# List "user.session.status" explicitly to opt into structured JSON session status events with disconnect reasons.
 focus_events = []
 queue_size = 1024
 workers = 16

@@ -67,12 +67,31 @@ _openapi:
 
 ## `user.onlinestatus`
 
-请求体是字符串数组，每项格式为：
+请求体是字符串数组，每次活跃会话上线或下线都会发出，格式为：
 
 ```text
 {uid}-{device_flag}-{online:0|1}-{session_id}-{device_online_count}-{total_online_count}
 ```
 
-计数来自 UID Owner 的本地活跃会话投影。UID 本身可能包含连字符；兼容接收端应把整串视为不透明值，或从右侧解析最后五个数字段，不能直接按 `-` 固定切片。
+计数来自 UID Owner 当前节点的本地活跃会话投影。UID 本身可能包含连字符；兼容接收端应把整串视为不透明值，或从右侧解析最后五个数字段，不能直接按 `-` 固定切片。
 
-<OpenAPIPage document="wukongim-webhooks-beta-zh" webhooks={[{"name":"msg.before_send","method":"post"},{"name":"msg.notify","method":"post"},{"name":"msg.offline","method":"post"},{"name":"user.onlinestatus","method":"post"}]} showDescription />
+## `user.session.status`（按需启用）
+
+在 `webhook.focus_events` 中显式配置 `"user.session.status"` 后投递，请求体为结构化对象数组：
+
+| 字段 | JSON 类型 | 含义 |
+| --- | --- | --- |
+| `uid` | string | 用户 UID |
+| `device_flag` | number (u8) | 协议设备类型标志 |
+| `device_id` | string | 设备标识 |
+| `session_id` | number (u64) | 节点本地会话 ID |
+| `node_id` | number (u64) | 会话所属 Owner 节点 ID |
+| `online` | boolean | `true` 上线，`false` 下线 |
+| `device_online_count` | number | 本次变化后该节点同 `(uid, device_flag)` 剩余活跃会话数 |
+| `total_online_count` | number | 本次变化后该节点该 `uid` 剩余活跃会话总数 |
+| `close_reason` | string，上线省略 | 下线分类：`peer_closed`、`kicked`、`replaced`、`idle_timeout`、`protocol_error`、`policy_violation`、`server_stop`、`maintenance` 等 |
+| `reason_code` | number (u8)，可选 | 仅 `close_reason="kicked"` 时出现，对应协议 `DISCONNECT` 原因码（默认 `12`） |
+| `reason` | string，可选 | 踢出或冲突说明（如 `presence_conflict`、`manager force offline` 或接口自定义原因），空值省略 |
+| `timestamp_ms` | number (i64) | Owner 节点观察到该变化的 Unix 毫秒时间戳 |
+
+<OpenAPIPage document="wukongim-webhooks-beta-zh" webhooks={[{"name":"msg.before_send","method":"post"},{"name":"msg.notify","method":"post"},{"name":"msg.offline","method":"post"},{"name":"user.onlinestatus","method":"post"},{"name":"user.session.status","method":"post"}]} showDescription />

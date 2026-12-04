@@ -54,7 +54,7 @@ func TestWebhookConfigSnapshotUsesNormalizedStartupConfig(t *testing.T) {
 		Enabled:                   true,
 		HTTPAddr:                  "http://127.0.0.1:8080/webhook",
 		FocusEvents:               []string{runtimewebhook.EventMsgNotify},
-		SupportedEvents:           []string{runtimewebhook.EventMsgNotify, runtimewebhook.EventMsgOffline, runtimewebhook.EventUserOnlineStatus},
+		SupportedEvents:           []string{runtimewebhook.EventMsgNotify, runtimewebhook.EventMsgOffline, runtimewebhook.EventUserOnlineStatus, runtimewebhook.EventUserSessionStatus},
 		QueueSize:                 2048,
 		Workers:                   8,
 		MsgNotifyBatchMaxItems:    100,
@@ -84,7 +84,7 @@ func TestWebhookConfigSnapshotReportsDisabledDefaults(t *testing.T) {
 		Enabled:                   false,
 		HTTPAddr:                  "",
 		FocusEvents:               []string{},
-		SupportedEvents:           []string{runtimewebhook.EventMsgNotify, runtimewebhook.EventMsgOffline, runtimewebhook.EventUserOnlineStatus},
+		SupportedEvents:           []string{runtimewebhook.EventMsgNotify, runtimewebhook.EventMsgOffline, runtimewebhook.EventUserOnlineStatus, runtimewebhook.EventUserSessionStatus},
 		QueueSize:                 1024,
 		Workers:                   16,
 		MsgNotifyBatchMaxItems:    100,
@@ -121,11 +121,23 @@ func TestWirePresencePassesWebhookOnlineStatusObserver(t *testing.T) {
 
 	err := app.presence.Activate(context.Background(), presence.ActivateCommand{
 		UID:       "u1",
+		DeviceID:  "dev-1",
 		SessionID: 11,
 	})
 
 	require.NoError(t, err)
-	require.Equal(t, []presence.OnlineStatusEvent{{UID: "u1", Online: true, Value: "u1-0-1-11-1-1"}}, observer.events)
+	require.Len(t, observer.events, 1)
+	got := observer.events[0]
+	require.Equal(t, "u1", got.UID)
+	require.Equal(t, uint8(0), got.DeviceFlag)
+	require.Equal(t, "dev-1", got.DeviceID)
+	require.Equal(t, uint64(11), got.SessionID)
+	require.Equal(t, uint64(1), got.OwnerNodeID)
+	require.True(t, got.Online)
+	require.Equal(t, 1, got.DeviceOnlineCount)
+	require.Equal(t, 1, got.TotalOnlineCount)
+	require.Positive(t, got.TimestampUnixMS)
+	require.Equal(t, "u1-0-1-11-1-1", got.Value)
 }
 
 func TestComposePersistAfterEnqueuersCallsBoth(t *testing.T) {
@@ -266,10 +278,38 @@ func TestWebhookPresenceObserverIsBestEffort(t *testing.T) {
 	runtime := &recordingWebhookRuntime{}
 	observer := webhookPresenceObserver{runtime: runtime}
 
-	err := observer.ObserveOnlineStatus(context.Background(), presence.OnlineStatusEvent{Value: "u1-1"})
+	err := observer.ObserveOnlineStatus(context.Background(), presence.OnlineStatusEvent{
+		UID:               "u1",
+		DeviceFlag:        0,
+		DeviceID:          "app-1",
+		SessionID:         11,
+		OwnerNodeID:       2,
+		Online:            false,
+		DeviceOnlineCount: 0,
+		TotalOnlineCount:  1,
+		CloseReason:       "kicked",
+		ReasonCode:        130,
+		Reason:            "security logout",
+		TimestampUnixMS:   1785398400123,
+		Value:             "u1-0-0-11-0-1",
+	})
 
 	require.NoError(t, err)
-	require.Equal(t, []runtimewebhook.OnlineStatus{{Value: "u1-1"}}, runtime.online)
+	require.Equal(t, []runtimewebhook.OnlineStatus{{Value: "u1-0-0-11-0-1"}}, runtime.online)
+	require.Equal(t, []runtimewebhook.SessionStatus{{
+		UID:               "u1",
+		DeviceFlag:        0,
+		DeviceID:          "app-1",
+		SessionID:         11,
+		NodeID:            2,
+		Online:            false,
+		DeviceOnlineCount: 0,
+		TotalOnlineCount:  1,
+		CloseReason:       "kicked",
+		ReasonCode:        130,
+		Reason:            "security logout",
+		TimestampMS:       1785398400123,
+	}}, runtime.sessionStatus)
 }
 
 func TestWebhookLifecycleStartsBeforeChannelAppendAndStopsAfterDelivery(t *testing.T) {
@@ -313,9 +353,10 @@ func TestWebhookLifecycleStartsBeforeChannelAppendAndStopsAfterDelivery(t *testi
 }
 
 type recordingWebhookRuntime struct {
-	notify  []runtimewebhook.Message
-	offline []runtimewebhook.OfflineMessage
-	online  []runtimewebhook.OnlineStatus
+	notify        []runtimewebhook.Message
+	offline       []runtimewebhook.OfflineMessage
+	online        []runtimewebhook.OnlineStatus
+	sessionStatus []runtimewebhook.SessionStatus
 }
 
 func (r *recordingWebhookRuntime) Notify(_ context.Context, msg runtimewebhook.Message) {
@@ -328,6 +369,10 @@ func (r *recordingWebhookRuntime) Offline(_ context.Context, msg runtimewebhook.
 
 func (r *recordingWebhookRuntime) OnlineStatus(_ context.Context, status runtimewebhook.OnlineStatus) {
 	r.online = append(r.online, status)
+}
+
+func (r *recordingWebhookRuntime) SessionStatus(_ context.Context, status runtimewebhook.SessionStatus) {
+	r.sessionStatus = append(r.sessionStatus, status)
 }
 
 type recordingOnlineStatusObserverForWebhookTest struct {

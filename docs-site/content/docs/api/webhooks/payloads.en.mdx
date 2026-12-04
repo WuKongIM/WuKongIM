@@ -67,7 +67,7 @@ In addition to the message fields, the top level has one of these **mutually exc
 
 ## `user.onlinestatus`
 
-The body is an array of strings in this format:
+The body is an array of strings emitted on every active session activation and deactivation:
 
 ```text
 {uid}-{device_flag}-{online:0|1}-{session_id}-{device_online_count}-{total_online_count}
@@ -75,4 +75,23 @@ The body is an array of strings in this format:
 
 Counts come from the UID owner's local active-session projection. A UID can contain hyphens. Treat the whole record as opaque for compatibility, or parse the final five numeric fields from the right; do not use a fixed naïve `-` split.
 
-<OpenAPIPage document="wukongim-webhooks-beta-en" webhooks={[{"name":"msg.before_send","method":"post"},{"name":"msg.notify","method":"post"},{"name":"msg.offline","method":"post"},{"name":"user.onlinestatus","method":"post"}]} showDescription />
+## `user.session.status` (opt-in)
+
+Delivered only when `"user.session.status"` is explicitly listed in `webhook.focus_events`. The body is an array of structured JSON objects:
+
+| Field | JSON type | Meaning |
+| --- | --- | --- |
+| `uid` | string | User ID |
+| `device_flag` | number (u8) | Protocol device flag |
+| `device_id` | string | Client device identifier |
+| `session_id` | number (u64) | Owner-local gateway session ID |
+| `node_id` | number (u64) | Owner cluster node ID |
+| `online` | boolean | `true` on activation, `false` on deactivation |
+| `device_online_count` | number | Remaining active local sessions for `(uid, device_flag)` on `node_id` |
+| `total_online_count` | number | Remaining active local sessions for `uid` on `node_id` |
+| `close_reason` | string, optional | Omitted when `online=true`; bounded category such as `peer_closed`, `kicked`, `replaced`, `idle_timeout`, `protocol_error`, `policy_violation`, `server_stop`, `maintenance` |
+| `reason_code` | number (u8), optional | Present when `close_reason="kicked"`; protocol `DISCONNECT` reason code (default `12`) |
+| `reason` | string, optional | Optional kick or conflict detail (for example `presence_conflict`, `manager force offline`, or custom API reason); omitted when empty |
+| `timestamp_ms` | number (i64) | Owner-local Unix timestamp in milliseconds |
+
+<OpenAPIPage document="wukongim-webhooks-beta-en" webhooks={[{"name":"msg.before_send","method":"post"},{"name":"msg.notify","method":"post"},{"name":"msg.offline","method":"post"},{"name":"user.onlinestatus","method":"post"},{"name":"user.session.status","method":"post"}]} showDescription />

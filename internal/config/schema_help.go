@@ -524,8 +524,8 @@ var schemaHelp = map[string]fieldHelp{
 		ZH: "接收 JSON Webhook POST 的目标地址；留空则不启动 Webhook Runtime。诊断制品脱敏。",
 	},
 	"webhook.focus_events": {
-		EN: "Limits delivery to these names: msg.notify, msg.offline, or user.onlinestatus; an empty list selects all supported events.",
-		ZH: "只投递这些事件名；支持 msg.notify、msg.offline、user.onlinestatus，空列表表示全部。",
+		EN: "Limits delivery to these names: msg.notify, msg.offline, user.onlinestatus, or opt-in user.session.status; an empty list selects the three default events (msg.notify, msg.offline, user.onlinestatus) and keeps user.session.status disabled until explicitly listed.",
+		ZH: "只投递这些事件名；支持 msg.notify、msg.offline、user.onlinestatus 以及显式启用的 user.session.status。空列表默认启用前三个兼容事件，不会自动投递 user.session.status。",
 	},
 	"webhook.queue_size": {
 		EN: "Maximum webhook events queued in memory before worker execution; 0 uses 1024.",
@@ -544,12 +544,12 @@ var schemaHelp = map[string]fieldHelp{
 		ZH: "msg.notify 为合并相邻消息最多等待的时间；0 使用默认值 500ms。",
 	},
 	"webhook.online_status_batch_max_items": {
-		EN: "Maximum records in one user.onlinestatus request; 0 uses 512.",
-		ZH: "单个 user.onlinestatus 请求最多携带的状态记录数；0 使用默认值 512。",
+		EN: "Maximum records in one user.onlinestatus or user.session.status request; 0 uses 512.",
+		ZH: "单个 user.onlinestatus 或 user.session.status 请求最多携带的状态记录数；0 使用默认值 512。",
 	},
 	"webhook.online_status_batch_max_wait": {
-		EN: "Maximum wait to collect adjacent user.onlinestatus records; 0 uses 2s.",
-		ZH: "user.onlinestatus 为合并相邻记录最多等待的时间；0 使用默认值 2s。",
+		EN: "Maximum wait to collect adjacent user.onlinestatus or user.session.status records; 0 uses 2s.",
+		ZH: "user.onlinestatus 或 user.session.status 为合并相邻记录最多等待的时间；0 使用默认值 2s。",
 	},
 	"webhook.offline_uid_batch_size": {
 		EN: "Maximum offline UIDs in one msg.offline request; 0 uses 512.",

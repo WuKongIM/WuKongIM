@@ -17,8 +17,8 @@ Entry-independent orchestration connects the online registry and UID authority; 
    registers authority, executes returned owner actions, commits a pending
    token, performs the final local active recheck, then observes online status.
 2. Deactivate snapshots active state, removes local indexes first, observes
-   offline only for the last active owner-local session, then queues the exact
-   authority unregister tombstone.
+   offline for every active local session with remaining counts and close
+   reason, then queues the exact authority unregister tombstone.
 3. Authority recovery owns a FIFO of at most 512 waiting-plus-active caller
    entries. Joint admission bounds 8,192 distinct fenced UID keys, 128 MiB of
    cloned UIDs plus scheduler/caller metadata, and 32 MiB per new UID subset;

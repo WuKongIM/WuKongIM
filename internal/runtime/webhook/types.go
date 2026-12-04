@@ -12,6 +12,8 @@ const (
 	EventMsgOffline = "msg.offline"
 	// EventUserOnlineStatus reports online/offline route status strings.
 	EventUserOnlineStatus = "user.onlinestatus"
+	// EventUserSessionStatus reports opt-in structured JSON session online/offline events with disconnect reasons.
+	EventUserSessionStatus = "user.session.status"
 )
 
 // Message is the event-neutral committed message shape accepted by the webhook runtime.
@@ -58,6 +60,34 @@ type OfflineMessage struct {
 type OnlineStatus struct {
 	// Value is the preformatted legacy online-status string.
 	Value string
+}
+
+// SessionStatus records one structured session online/offline transition for opt-in delivery.
+type SessionStatus struct {
+	// UID is the authenticated user ID whose local session transitioned.
+	UID string
+	// DeviceFlag is the protocol device category for the session.
+	DeviceFlag uint8
+	// DeviceID is the client device identifier for the session.
+	DeviceID string
+	// SessionID is the owner-local gateway session identifier.
+	SessionID uint64
+	// NodeID is the cluster node ID that owned the session.
+	NodeID uint64
+	// Online reports whether the session came online (true) or went offline (false).
+	Online bool
+	// DeviceOnlineCount is the remaining active local session count for (UID, DeviceFlag) on NodeID.
+	DeviceOnlineCount int
+	// TotalOnlineCount is the remaining active local session count for UID on NodeID.
+	TotalOnlineCount int
+	// CloseReason is the bounded low-cardinality disconnect category when Online is false.
+	CloseReason string
+	// ReasonCode carries the protocol DISCONNECT reason code when CloseReason is kicked.
+	ReasonCode uint8
+	// Reason carries optional kick or conflict detail text when present.
+	Reason string
+	// TimestampMS is the owner-local Unix timestamp in milliseconds when the transition was observed.
+	TimestampMS int64
 }
 
 // SendRequest is one encoded webhook request.

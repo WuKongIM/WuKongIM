@@ -13,6 +13,7 @@ type webhookEventRuntime interface {
 	Notify(context.Context, runtimewebhook.Message)
 	Offline(context.Context, runtimewebhook.OfflineMessage)
 	OnlineStatus(context.Context, runtimewebhook.OnlineStatus)
+	SessionStatus(context.Context, runtimewebhook.SessionStatus)
 }
 
 type webhookNotifyEnqueuer struct {
@@ -122,6 +123,20 @@ func (o webhookPresenceObserver) ObserveOnlineStatus(ctx context.Context, event 
 		return nil
 	}
 	o.runtime.OnlineStatus(ctx, runtimewebhook.OnlineStatus{Value: event.Value})
+	o.runtime.SessionStatus(ctx, runtimewebhook.SessionStatus{
+		UID:               event.UID,
+		DeviceFlag:        event.DeviceFlag,
+		DeviceID:          event.DeviceID,
+		SessionID:         event.SessionID,
+		NodeID:            event.OwnerNodeID,
+		Online:            event.Online,
+		DeviceOnlineCount: event.DeviceOnlineCount,
+		TotalOnlineCount:  event.TotalOnlineCount,
+		CloseReason:       event.CloseReason,
+		ReasonCode:        event.ReasonCode,
+		Reason:            event.Reason,
+		TimestampMS:       event.TimestampUnixMS,
+	})
 	return nil
 }
 

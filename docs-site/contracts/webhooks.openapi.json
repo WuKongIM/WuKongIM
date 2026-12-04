@@ -122,11 +122,11 @@
       "post": {
         "operationId": "onUserOnlineStatus",
         "summary": "Receive user presence changes",
-        "description": "Receives a bounded, best-effort array of legacy status strings derived from active sessions on the UID owner's current node; it is not cluster-global presence.",
+        "description": "Receives bounded legacy status strings on every active session online or offline event at the UID owner's current node; not cluster-global.",
         "x-i18n": {
           "zh": {
             "summary": "接收用户在线状态变化",
-            "description": "接收一批有界、尽力而为的兼容状态字符串；它们来自 UID Owner 当前节点的活跃会话，不是集群全局在线状态。"
+            "description": "接收 UID Owner 当前节点每次活跃会话上线或下线的兼容状态字符串；非集群全局，全局请查 POST /user/onlinestatus。"
           }
         },
         "tags": [
@@ -151,7 +151,79 @@
                 }
               },
               "example": [
-                "alice-1-1-42-1-2"
+                "alice-1-1-42-1-2",
+                "alice-1-0-42-0-1"
+              ]
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/RetryableFailure"
+          }
+        }
+      }
+    },
+    "user.session.status": {
+      "post": {
+        "operationId": "onUserSessionStatus",
+        "summary": "Receive structured session status changes (opt-in)",
+        "description": "Opt-in structured JSON session status events with disconnect reasons on the UID owner's current node; enable explicitly in webhook.focus_events.",
+        "x-i18n": {
+          "zh": {
+            "summary": "接收结构化会话在线状态变化（按需启用）",
+            "description": "按需启用的结构化 JSON 会话上下线事件（含断开原因与踢出码），仅统计当前节点本地会话；需在 webhook.focus_events 中显式开启。"
+          }
+        },
+        "tags": [
+          "Presence"
+        ],
+        "security": [],
+        "x-wukongim-delivery": "best-effort-memory-queue",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UserSessionStatusEvent"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/SessionStatusWebhook"
+                }
+              },
+              "example": [
+                {
+                  "uid": "alice",
+                  "device_flag": 0,
+                  "device_id": "ios-1",
+                  "session_id": 42,
+                  "node_id": 1,
+                  "online": true,
+                  "device_online_count": 1,
+                  "total_online_count": 2,
+                  "timestamp_ms": 1785398400123
+                },
+                {
+                  "uid": "alice",
+                  "device_flag": 0,
+                  "device_id": "ios-1",
+                  "session_id": 42,
+                  "node_id": 1,
+                  "online": false,
+                  "device_online_count": 0,
+                  "total_online_count": 1,
+                  "close_reason": "kicked",
+                  "reason_code": 12,
+                  "reason": "presence_conflict",
+                  "timestamp_ms": 1785398460456
+                }
               ]
             }
           }
@@ -267,6 +339,15 @@
         "schema": {
           "type": "string",
           "const": "user.onlinestatus"
+        }
+      },
+      "UserSessionStatusEvent": {
+        "name": "event",
+        "in": "query",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "const": "user.session.status"
         }
       }
     },
@@ -437,6 +518,93 @@
           }
         ],
         "unevaluatedProperties": false
+      },
+      "SessionStatusWebhook": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "uid",
+          "device_flag",
+          "device_id",
+          "session_id",
+          "node_id",
+          "online",
+          "device_online_count",
+          "total_online_count",
+          "timestamp_ms"
+        ],
+        "properties": {
+          "uid": {
+            "type": "string"
+          },
+          "device_flag": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "node_id": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "device_online_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Remaining active local sessions for (uid, device_flag) on node_id."
+          },
+          "total_online_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Remaining active local sessions for uid on node_id."
+          },
+          "close_reason": {
+            "type": "string",
+            "description": "Bounded disconnect category present on offline events; omitted on online events.",
+            "enum": [
+              "peer_closed",
+              "kicked",
+              "replaced",
+              "idle_timeout",
+              "protocol_error",
+              "policy_violation",
+              "server_stop",
+              "maintenance",
+              "inbound_overflow",
+              "outbound_overflow",
+              "async_dispatch_queue_full",
+              "async_auth_queue_full",
+              "handler_error"
+            ]
+          },
+          "reason_code": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 255,
+            "description": "Protocol DISCONNECT reason code when close_reason is kicked; omitted otherwise."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional kick or conflict detail text when present; omitted when empty or on online events."
+          },
+          "timestamp_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Owner-local Unix timestamp in milliseconds."
+          }
+        }
       },
       "BeforeSendRequest": {
         "type": "object",

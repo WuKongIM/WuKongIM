@@ -113,6 +113,8 @@ Content-Type: application/json
 ```toml
 [webhook]
 http_addr = "https://events.example.com/wukongim"
+# 空数组默认启用 msg.notify、msg.offline、user.onlinestatus；
+# 需要携带断开原因与踢出码的结构化 JSON 事件时显式加入 user.session.status。
 focus_events = ["msg.notify", "msg.offline", "user.onlinestatus"]
 queue_size = 1024
 workers = 16
