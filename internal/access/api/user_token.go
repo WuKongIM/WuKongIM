@@ -13,6 +13,7 @@ type updateTokenRequest struct {
 	Token       string `json:"token"`
 	DeviceFlag  uint8  `json:"device_flag"`
 	DeviceLevel uint8  `json:"device_level"`
+	DeviceID    string `json:"device_id,omitempty"`
 }
 
 func (s *Server) handleUpdateToken(c *gin.Context) {
@@ -30,6 +31,7 @@ func (s *Server) handleUpdateToken(c *gin.Context) {
 		Token:       req.Token,
 		DeviceFlag:  protocolmeta.DeviceFlag(req.DeviceFlag),
 		DeviceLevel: protocolmeta.DeviceLevel(req.DeviceLevel),
+		DeviceID:    req.DeviceID,
 	})
 	if err != nil {
 		writeJSONError(c, err.Error())

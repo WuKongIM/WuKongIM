@@ -1,6 +1,8 @@
 package manager
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -110,10 +112,45 @@ type ResetUserTokenResponseDTO struct {
 	Token       string `json:"token"`
 }
 
+type flexibleUint64 uint64
+
+func (f *flexibleUint64) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = 0
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(trimmed, &raw); err != nil {
+			return err
+		}
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			*f = 0
+			return nil
+		}
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			return err
+		}
+		*f = flexibleUint64(v)
+		return nil
+	}
+	var v uint64
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	*f = flexibleUint64(v)
+	return nil
+}
+
 type kickUserRequestBody struct {
-	DeviceFlag string `json:"device_flag"`
-	Reason     string `json:"reason,omitempty"`
-	ReasonCode *int   `json:"reason_code,omitempty"`
+	DeviceFlag string         `json:"device_flag"`
+	DeviceID   string         `json:"device_id,omitempty"`
+	SessionID  flexibleUint64 `json:"session_id,omitempty"`
+	Reason     string         `json:"reason,omitempty"`
+	ReasonCode *int           `json:"reason_code,omitempty"`
 }
 
 type resetUserTokenRequestBody struct {
@@ -185,6 +222,20 @@ func (s *Server) handleUserKick(c *gin.Context) {
 		jsonError(c, http.StatusBadRequest, "bad_request", "reason too long")
 		return
 	}
+	if body.DeviceID != "" && strings.TrimSpace(body.DeviceID) == "" {
+		jsonError(c, http.StatusBadRequest, "bad_request", "invalid device_id")
+		return
+	}
+	deviceID := strings.TrimSpace(body.DeviceID)
+	if len(deviceID) > userusecase.MaxDeviceIDBytes {
+		jsonError(c, http.StatusBadRequest, "bad_request", "device_id too long")
+		return
+	}
+	sessionID := uint64(body.SessionID)
+	if deviceID != "" && sessionID != 0 {
+		jsonError(c, http.StatusBadRequest, "bad_request", "device_id and session_id cannot both be set")
+		return
+	}
 	var reasonCode uint8
 	if body.ReasonCode != nil {
 		if *body.ReasonCode < 0 || *body.ReasonCode > 255 {
@@ -196,6 +247,8 @@ func (s *Server) handleUserKick(c *gin.Context) {
 	resp, err := s.management.KickUser(c.Request.Context(), managementusecase.KickUserRequest{
 		UID:        c.Param("uid"),
 		DeviceFlag: body.DeviceFlag,
+		DeviceID:   deviceID,
+		SessionID:  sessionID,
 		Reason:     body.Reason,
 		ReasonCode: reasonCode,
 	})

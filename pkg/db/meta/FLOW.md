@@ -122,6 +122,7 @@ Metadata table 28 stores the one bounded, body-free MQTT storage ledger. Encoded
 
 - Format-1 startup conversion uses bounded synchronous batches and global System-7 progress. Legacy UID-person bans become User policies without losing credentials. Snapshot installation normalizes exact old User/Channel rows with batch-local user overlays; live decoders stay strict.
 - `channelTypeThread` (`13`) is rejected from UID channel membership writes; thread `MessageUpdate` skips parent-less `loadChannel` (anchoring `init` to `TableIDChannelRuntimeMeta`), and runtime meta deletion cleans thread edit spans.
+- Table 29 (`device_credential`) stores per-`(uid, device_flag, device_id)` tokens capped at 64 rows per `(uid, device_flag)` with deterministic `(updated_at, device_id)` eviction; empty-token rows represent explicit revocations, and portable snapshot restore blanks their leading token field alongside users and legacy devices.
 
 ## Read First
 

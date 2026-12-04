@@ -17,6 +17,7 @@ const (
 	identityRPCGetUser       = "get_user"
 	identityRPCGetDevice     = "get_device"
 	identityRPCScanUsersPage = "scan_users_page"
+	identityRPCResolveDevice = "resolve_device"
 )
 
 type identityRPCRequest struct {
@@ -24,6 +25,7 @@ type identityRPCRequest struct {
 	SlotID     uint64            `json:"slot_id"`
 	UID        string            `json:"uid,omitempty"`
 	DeviceFlag int64             `json:"device_flag,omitempty"`
+	DeviceID   string            `json:"device_id,omitempty"`
 	After      metadb.UserCursor `json:"after,omitempty"`
 	Limit      int               `json:"limit,omitempty"`
 }
@@ -85,6 +87,48 @@ func (s *Store) getDeviceAuthoritative(ctx context.Context, slotID multiraft.Slo
 	return *resp.Device, nil
 }
 
+func (s *Store) resolveDeviceLocal(ctx context.Context, hashSlot uint16, uid string, deviceFlag int64, deviceID string) (metadb.Device, error) {
+	shard := s.db.ForHashSlot(hashSlot)
+	if deviceID != "" {
+		cred, err := shard.GetDeviceCredential(ctx, uid, deviceFlag, deviceID)
+		if err == nil {
+			// Return the exact per-device row even when Token is empty (revoked)
+			// so verification never falls back to a legacy shared device token.
+			return metadb.Device{
+				UID:         cred.UID,
+				DeviceFlag:  cred.DeviceFlag,
+				Token:       cred.Token,
+				DeviceLevel: cred.DeviceLevel,
+			}, nil
+		}
+		if !errors.Is(err, metadb.ErrNotFound) {
+			return metadb.Device{}, err
+		}
+	}
+	return shard.GetDevice(ctx, uid, deviceFlag)
+}
+
+func (s *Store) resolveDeviceAuthoritative(ctx context.Context, slotID multiraft.SlotID, hashSlot uint16, uid string, deviceFlag int64, deviceID string) (metadb.Device, error) {
+	if s.shouldServeSlotLocally(slotID) {
+		return s.resolveDeviceLocal(ctx, hashSlot, uid, deviceFlag, deviceID)
+	}
+
+	resp, err := s.callIdentityRPC(ctx, slotID, identityRPCRequest{
+		Op:         identityRPCResolveDevice,
+		SlotID:     uint64(slotID),
+		UID:        uid,
+		DeviceFlag: deviceFlag,
+		DeviceID:   deviceID,
+	})
+	if err != nil {
+		return metadb.Device{}, err
+	}
+	if resp.Device == nil {
+		return metadb.Device{}, metadb.ErrNotFound
+	}
+	return *resp.Device, nil
+}
+
 // ScanUsersSlotPage reads one authoritative user page for a physical Slot.
 func (s *Store) ScanUsersSlotPage(ctx context.Context, slotID multiraft.SlotID, after metadb.UserCursor, limit int) ([]metadb.User, metadb.UserCursor, bool, error) {
 	if s.shouldServeSlotLocally(slotID) {
@@ -127,7 +171,7 @@ func (s *Store) handleDeviceIdentityRPC(ctx context.Context, body []byte) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	if req.Op != identityRPCGetDevice {
+	if req.Op != identityRPCGetDevice && req.Op != identityRPCResolveDevice {
 		return nil, metadb.ErrInvalidArgument
 	}
 	return s.handleIdentityRequest(ctx, req)
@@ -161,6 +205,19 @@ func (s *Store) handleIdentityRequest(ctx context.Context, req identityRPCReques
 	case identityRPCGetDevice:
 		hashSlot := hashSlotForKey(s.cluster, req.UID)
 		device, err := s.db.ForHashSlot(hashSlot).GetDevice(ctx, req.UID, req.DeviceFlag)
+		if errors.Is(err, metadb.ErrNotFound) {
+			return encodeIdentityRPCResponse(identityRPCResponse{Status: rpcStatusNotFound})
+		}
+		if err != nil {
+			return nil, err
+		}
+		return encodeIdentityRPCResponse(identityRPCResponse{
+			Status: rpcStatusOK,
+			Device: &device,
+		})
+	case identityRPCResolveDevice:
+		hashSlot := hashSlotForKey(s.cluster, req.UID)
+		device, err := s.resolveDeviceLocal(ctx, hashSlot, req.UID, req.DeviceFlag, req.DeviceID)
 		if errors.Is(err, metadb.ErrNotFound) {
 			return encodeIdentityRPCResponse(identityRPCResponse{Status: rpcStatusNotFound})
 		}

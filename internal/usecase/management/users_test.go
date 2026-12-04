@@ -244,6 +244,56 @@ func TestKickUserForwardsCustomReasonAndReasonCodeAndValidatesLength(t *testing.
 	}
 }
 
+func TestKickUserFiltersByDeviceIDAndSessionID(t *testing.T) {
+	operator := &fakeManagementUserOperator{}
+	actions := &fakeManagementRouteActions{}
+	presenceDir := &fakeManagementPresence{routes: map[string][]presence.Route{
+		"u1": {
+			{UID: "u1", OwnerNodeID: 1, OwnerBootID: 10, SessionID: 100, DeviceFlag: uint8(frame.WEB), DeviceID: "web-1"},
+			{UID: "u1", OwnerNodeID: 2, OwnerBootID: 20, SessionID: 200, DeviceFlag: uint8(frame.WEB), DeviceID: "web-2"},
+		},
+	}}
+	app := New(Options{UserOperator: operator, UserPresence: presenceDir, UserActions: actions})
+
+	if _, err := app.KickUser(context.Background(), KickUserRequest{
+		UID:        "u1",
+		DeviceFlag: "web",
+		DeviceID:   "web-2",
+		Reason:     "browser revoked",
+	}); err != nil {
+		t.Fatalf("KickUser(device_id) error = %v", err)
+	}
+	if len(actions.calls) != 1 || actions.calls[0].SessionID != 200 {
+		t.Fatalf("device_id actions = %#v, want only session 200", actions.calls)
+	}
+	if len(operator.deviceQuitCalls) != 1 || operator.deviceQuitCalls[0].DeviceID != "web-2" {
+		t.Fatalf("deviceQuitCalls = %#v, want DeviceID=web-2", operator.deviceQuitCalls)
+	}
+
+	actions.calls = nil
+	operator.deviceQuitCalls = nil
+	if _, err := app.KickUser(context.Background(), KickUserRequest{
+		UID:       "u1",
+		SessionID: 100,
+	}); err != nil {
+		t.Fatalf("KickUser(session_id) error = %v", err)
+	}
+	if len(actions.calls) != 1 || actions.calls[0].SessionID != 100 {
+		t.Fatalf("session_id actions = %#v, want only session 100", actions.calls)
+	}
+	if len(operator.deviceQuitCalls) != 1 || operator.deviceQuitCalls[0].SessionID != 100 {
+		t.Fatalf("deviceQuitCalls = %#v, want SessionID=100", operator.deviceQuitCalls)
+	}
+
+	if _, err := app.KickUser(context.Background(), KickUserRequest{
+		UID:       "u1",
+		DeviceID:  "web-1",
+		SessionID: 100,
+	}); !errors.Is(err, metadb.ErrInvalidArgument) {
+		t.Fatalf("KickUser(both device_id and session_id) error = %v, want ErrInvalidArgument", err)
+	}
+}
+
 func TestResetUserTokenGeneratesTokenAndUpdatesDevice(t *testing.T) {
 	operator := &fakeManagementUserOperator{}
 	app := New(Options{UserOperator: operator})

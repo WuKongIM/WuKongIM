@@ -21,7 +21,7 @@ plugin, migration, message projections, and MQTT session state.
 - Slot proxy handlers register through the promoted
   `pkg/cluster.Node.RegisterRPC` bridge; they do not construct a second cluster
   transport or routing table. Device identity reads use promoted service ID 87; the default runtime handler
-  accepts only device lookups and does not expose user scans.
+  accepts only device/per-device lookups (`get_device`, `resolve_device`) and does not expose user scans.
 - Local reads are valid only for explicitly local contracts. A proxy must not
   answer a cluster-authoritative query from a convenient local replica.
 - Code/tests own the FSM command and RPC catalogs.

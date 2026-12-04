@@ -295,7 +295,9 @@ func (db *MetaDB) importHashSlotSnapshotReader(ctx context.Context, hashSlots []
 
 func invalidateSnapshotAuthenticationToken(key, value []byte, hashSlots []HashSlot) ([]byte, error) {
 	for _, hashSlot := range hashSlots {
-		if !bytesHasPrefix(key, encodeRowPrefix(hashSlot, TableIDUser)) && !bytesHasPrefix(key, encodeRowPrefix(hashSlot, TableIDDevice)) {
+		if !bytesHasPrefix(key, encodeRowPrefix(hashSlot, TableIDUser)) &&
+			!bytesHasPrefix(key, encodeRowPrefix(hashSlot, TableIDDevice)) &&
+			!bytesHasPrefix(key, encodeRowPrefix(hashSlot, TableIDDeviceCredential)) {
 			continue
 		}
 		_, rest, err := readValueString(value)

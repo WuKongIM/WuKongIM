@@ -364,6 +364,35 @@ func (s *ShardStore) GetDevice(ctx context.Context, uid string, deviceFlag int64
 	return device, foundError(ok, err)
 }
 
+func (s *ShardStore) UpsertDeviceCredential(ctx context.Context, cred DeviceCredential) error {
+	if err := s.validate(); err != nil {
+		return err
+	}
+	return s.shard.UpsertDeviceCredential(ctx, cred)
+}
+
+func (s *ShardStore) GetDeviceCredential(ctx context.Context, uid string, deviceFlag int64, deviceID string) (DeviceCredential, error) {
+	if err := s.validate(); err != nil {
+		return DeviceCredential{}, err
+	}
+	cred, ok, err := s.shard.GetDeviceCredential(ctx, uid, deviceFlag, deviceID)
+	return cred, foundError(ok, err)
+}
+
+func (s *ShardStore) ListDeviceCredentials(ctx context.Context, uid string, deviceFlag int64) ([]DeviceCredential, error) {
+	if err := s.validate(); err != nil {
+		return nil, err
+	}
+	return s.shard.ListDeviceCredentials(ctx, uid, deviceFlag)
+}
+
+func (s *ShardStore) ClearDeviceCredentials(ctx context.Context, uid string, deviceFlag int64) error {
+	if err := s.validate(); err != nil {
+		return err
+	}
+	return s.shard.ClearDeviceCredentials(ctx, uid, deviceFlag)
+}
+
 func (s *ShardStore) UpsertChannelRuntimeMeta(ctx context.Context, meta ChannelRuntimeMeta) error {
 	if err := s.validate(); err != nil {
 		return err
@@ -966,6 +995,20 @@ func (b *WriteBatch) UpsertDevice(hashSlot uint16, device Device) error {
 		return err
 	}
 	return deviceTable.StageUpsert(b.batch, HashSlot(hashSlot), device)
+}
+
+func (b *WriteBatch) UpsertDeviceCredential(hashSlot uint16, cred DeviceCredential) error {
+	if err := b.ensure(); err != nil {
+		return err
+	}
+	return stageUpsertDeviceCredential(b.batch, HashSlot(hashSlot), cred)
+}
+
+func (b *WriteBatch) ClearDeviceCredentials(hashSlot uint16, uid string, deviceFlag int64) error {
+	if err := b.ensure(); err != nil {
+		return err
+	}
+	return stageClearDeviceCredentials(b.batch, HashSlot(hashSlot), uid, deviceFlag)
 }
 
 func (b *WriteBatch) UpsertChannel(hashSlot uint16, channel Channel) error {

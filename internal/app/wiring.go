@@ -775,11 +775,13 @@ func (a *App) wireUsers() {
 				systemUIDs = clusterinfra.NewChannelMetadataStore(channelNode, nil, a.goroutines)
 			}
 			a.users = userusecase.New(userusecase.Options{
-				SendBanAudit: a.sendBanAuditObserver,
-				Users:        userStore,
-				Devices:      userStore,
-				DeviceReader: userStore,
-				Online:       a.online,
+				SendBanAudit:             a.sendBanAuditObserver,
+				Users:                    userStore,
+				Devices:                  userStore,
+				DeviceReader:             userStore,
+				DeviceCredentials:        userStore,
+				DeviceCredentialResolver: userStore,
+				Online:                   a.online,
 				Presence:     a.presence,
 				OwnerActions: a.presenceAuthorityClient,
 				SystemUIDs:   systemUIDs,
@@ -1455,6 +1457,10 @@ func (a *App) newGatewayAuthenticator(nodeID uint64) gateway.Authenticator {
 	if a.users != nil {
 		opts.VerifyToken = func(uid string, deviceFlag frame.DeviceFlag, token string) (frame.DeviceLevel, error) {
 			level, err := a.users.VerifyToken(context.Background(), uid, protocolmeta.DeviceFlag(deviceFlag), token)
+			return frame.DeviceLevel(level), err
+		}
+		opts.VerifyDeviceToken = func(uid string, deviceFlag frame.DeviceFlag, deviceID string, token string) (frame.DeviceLevel, error) {
+			level, err := a.users.VerifyDeviceToken(context.Background(), uid, protocolmeta.DeviceFlag(deviceFlag), deviceID, token)
 			return frame.DeviceLevel(level), err
 		}
 	}

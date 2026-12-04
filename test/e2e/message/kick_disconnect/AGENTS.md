@@ -35,7 +35,19 @@ Gateway Token authentication, WebSocket `wsmux`, and authenticated Manager HTTP 
    - Replacing a Master token on a different node kicks the prior session after the
      scheduled grace window with `DISCONNECT(ReasonConnectKick, "账号在其他设备上登录")`
      before EOF.
-7. **Verifiable JSON artifact**: writes a post-cleanup JSON report summarizing both
+7. **Per-device independent tokens & targeted `device_id`/`session_id` kicks (`#1087`)**:
+   - Registers a legacy shared WEB token plus two independent Slave `device_id` tokens
+     under the same `device_flag = WEB`; proves cross-device tokens are rejected while
+     all three sessions stay online concurrently across nodes and expose `device_id` /
+     `session_id` via `POST /user/onlinestatus`.
+   - Proves cross-node `POST /user/device_quit` with `device_id` revokes only that
+     device (kicks only its session, keeps siblings responsive, and blocks reconnect
+     with both its old token and the legacy shared token).
+   - Proves cross-node `POST /user/device_quit` with `session_id` (and omitted
+     `device_flag`) kicks only that live session without revoking durable tokens.
+   - Proves flag-wide `POST /user/device_quit` clears both legacy and remaining
+     per-device credentials.
+8. **Verifiable JSON artifact**: writes a post-cleanup JSON report summarizing both
    topologies and every verified wire-level observation.
 
 ## Run
