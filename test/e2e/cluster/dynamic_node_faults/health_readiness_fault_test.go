@@ -128,6 +128,9 @@ func onboardingPlanStatus(t testing.TB, f faultableDynamicCluster, nodeID uint64
 		return 0, nil, fmt.Errorf("build onboarding plan request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if err := suite.AttachDefaultManagerAuth(ctx, req); err != nil {
+		return 0, nil, fmt.Errorf("attach manager auth for onboarding plan request: %w", err)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

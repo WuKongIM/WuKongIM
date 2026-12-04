@@ -17,6 +17,7 @@ const (
 	defaultTaskReconcileIdleInterval = time.Second
 	maxTaskReconcileIdleInterval     = 5 * time.Second
 	minHealthReportTimeout           = 10 * time.Millisecond
+	healthReportInitialRetryDelay    = 100 * time.Millisecond
 	// healthReportRenewalAttempts reserves repeated Controller write opportunities within one lease TTL.
 	healthReportRenewalAttempts = 3
 )
@@ -75,7 +76,9 @@ func (n *Node) startHealthReportLoop() {
 	n.healthReportWG.Add(1)
 	goruntimeregistry.SafeGo(n.cfg.Goroutines, goruntimeregistry.TaskClusterHealthReport, func() {
 		defer n.healthReportWG.Done()
-		_ = n.reportNodeHealth(ctx, reporter)
+		if !n.reportInitialNodeHealth(ctx, reporter) {
+			return
+		}
 		loop := observe.NewLoop(n.cfg.HealthReport.Interval, func(ctx context.Context) error {
 			return n.reportNodeHealth(ctx, reporter)
 		})
@@ -83,6 +86,48 @@ func (n *Node) startHealthReportLoop() {
 		<-ctx.Done()
 		loop.Stop()
 	})
+}
+
+// reportInitialNodeHealth retries a failed startup report with bounded backoff
+// capped at HealthReport.Interval so restarted nodes publish RuntimeReady soon
+// after Controller leader election instead of waiting an entire steady interval.
+func (n *Node) reportInitialNodeHealth(ctx context.Context, reporter *observe.Reporter) bool {
+	maxInterval := n.cfg.HealthReport.Interval
+	if maxInterval <= 0 {
+		maxInterval = time.Second
+	}
+	var retryDelay time.Duration
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		if err := n.reportNodeHealth(ctx, reporter); err == nil {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		if retryDelay <= 0 {
+			retryDelay = min(healthReportInitialRetryDelay, maxInterval)
+		} else if retryDelay >= maxInterval/2 {
+			retryDelay = maxInterval
+		} else {
+			retryDelay *= 2
+		}
+		if timer == nil {
+			timer = time.NewTimer(retryDelay)
+		} else {
+			timer.Reset(retryDelay)
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+		}
+	}
 }
 
 func (n *Node) stopHealthReportLoop(ctx context.Context) {
