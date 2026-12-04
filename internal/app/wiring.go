@@ -781,6 +781,7 @@ func (a *App) wireUsers() {
 				DeviceReader: userStore,
 				Online:       a.online,
 				Presence:     a.presence,
+				OwnerActions: a.presenceAuthorityClient,
 				SystemUIDs:   systemUIDs,
 				SystemUID:    a.cfg.Message.SystemUID,
 				Logger:       a.logger.Named("usecase.user"),

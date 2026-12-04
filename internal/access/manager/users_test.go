@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	managementusecase "github.com/WuKongIM/WuKongIM/internal/usecase/management"
@@ -144,6 +145,44 @@ func TestManagerUserWritesPassParsedBodies(t *testing.T) {
 	}
 	if !jsonEqual(rec.Body.String(), `{"uid":"u1","device_flag":"web","device_level":"slave","token":"next"}`) {
 		t.Fatalf("reset body = %s", rec.Body.String())
+	}
+}
+
+func TestManagerUserKickParsesOptionalReasonAndValidatesReasonCode(t *testing.T) {
+	var kickReq managementusecase.KickUserRequest
+	srv := authenticatedManagerHandler(t, Options{
+		Management: managerNodesStub{
+			kickUserReqSink: &kickReq,
+			kickUserResponse: managementusecase.KickUserResponse{
+				UID: "u1", DeviceFlag: "app", Changed: true,
+			},
+		},
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/manager/users/u1/kick", bytes.NewBufferString(`{"device_flag":"app","reason":"account suspended","reason_code":130}`))
+	req.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("kick status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	want := managementusecase.KickUserRequest{UID: "u1", DeviceFlag: "app", Reason: "account suspended", ReasonCode: 130}
+	if kickReq != want {
+		t.Fatalf("kick request = %#v, want %#v", kickReq, want)
+	}
+
+	for _, body := range []string{
+		`{"device_flag":"app","reason_code":-1}`,
+		`{"device_flag":"app","reason_code":256}`,
+		`{"device_flag":"app","reason":"` + strings.Repeat("y", 513) + `"}`,
+	} {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPost, "/manager/users/u1/kick", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid kick body %s status = %d, want 400", body, rec.Code)
+		}
 	}
 }
 

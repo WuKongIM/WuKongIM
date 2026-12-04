@@ -18,8 +18,9 @@ _openapi:
       - content: Clear a user device token
         id: clear-a-user-device-token
     contents:
-      - content: Clears one stored device token and schedules owner-local Session
-          closure; device_flag -1 selects APP, Web, and PC.
+      - content: Clears any stored device token and schedules cluster-routed DISCONNECT
+          kick closure for matching sessions; device_flag -1 selects APP, Web,
+          and PC.
         heading: clear-a-user-device-token
       - content: >-
           POST /user/device_quit
@@ -28,12 +29,14 @@ _openapi:
 
           Clear a user device token
 
-          Clears one stored device token and schedules owner-local Session
-          closure; device_flag -1 selects APP, Web, and PC.
+          Clears any stored device token and schedules cluster-routed DISCONNECT
+          kick closure for matching sessions; device_flag -1 selects APP, Web,
+          and PC.
 
           DeviceQuitRequest
 
-          Device sign-out parameters with legacy weak validation.
+          Device sign-out parameters retaining legacy weak validation on
+          uid/device_flag while bounding optional reason/reason_code.
 
           additionalProperties true
 
@@ -43,6 +46,12 @@ _openapi:
           device_flag `integer` default: `0` Device category to sign out; -1
           selects APP, Web, and PC together, while other integers are converted
           to uint8 by the use case.
+
+          reason `string` maxLength: 512 Optional DISCONNECT reason message sent
+          to kicked sessions, up to 512 bytes.
+
+          reason_code `integer` 0–255 Optional protocol DISCONNECT reason code
+          (0-255); omitted or 0 defaults to ReasonConnectKick (12).
 
           200 Mutation accepted
 
@@ -81,9 +90,9 @@ _openapi:
 <Callout type="warn" title="Operation boundary">
 
 - **Caller**: Protected operator boundary only
-- **Scope**: The handling node performs session closure after about 2 seconds; device_flag=-1 processes APP, Web, and PC sequentially.
+- **Scope**: Matching online sessions across cluster nodes receive DISCONNECT and close after about 2 seconds (even without a stored token row); device_flag=-1 processes APP, Web, and PC sequentially.
 - **Atomicity**: Multi-device sign-out is not transactional; earlier device classes may be signed out before a later one fails.
-- **Success**: A missing target device still returns 200.
+- **Success**: A missing stored device still returns 200; reason exceeding 512 bytes or reason_code outside 0-255 returns 400.
 
 </Callout>
 

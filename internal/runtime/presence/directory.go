@@ -676,9 +676,9 @@ func conflicts(incoming, existing Route) bool {
 }
 
 func actionForReplacement(incoming, existing Route) RouteAction {
-	kind := "close"
+	kind := ActionKindClose
 	if incoming.DeviceLevel == deviceLevelMaster && incoming.DeviceID != existing.DeviceID {
-		kind = "kick_then_close"
+		kind = ActionKindKickThenClose
 	}
 	return RouteAction{
 		UID:         existing.UID,

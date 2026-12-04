@@ -132,6 +132,7 @@ scheduled backup or restore
 
 Channel append replies have a closed `not_submitted` error code. Decoder rejects it alongside any successful receipt or nonzero message identity; older peers reject the new code. The code is whole-invocation evidence, not a generic backpressure classification.
 - Stream EVENT service uses an independent version-1, 256 KiB envelope with at most 512 owner routes. It delegates exact session writes and never reuses the body-free edit notification wire contract.
+- Presence owner action op 7 retains exact wire-v2 bytes when `ReasonCode` is zero; explicit non-zero `ReasonCode` uses op 12 without lossy downgrade.
 
 ## Read First
 

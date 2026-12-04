@@ -22,20 +22,24 @@ It does not own HTTP, gateway frames, concrete storage, or cluster transport.
 ## Main Flows
 
 1. Token update validates identity and device fields, creates missing UID
-   metadata, upserts per-device token state, and schedules owner-local
-   same-device close for master-device replacement. CONNECT verification reads
-   the same UID/device row, compares the opaque token, and returns its durable
-   device level only after a match.
-2. Device quit clears the selected stored token and schedules owner-local
-   matching-device close; online status prefers authority routes when configured.
+   metadata, upserts per-device token state, and schedules delayed
+   `kick_then_close` route actions across the cluster (with local fallback)
+   for master-device replacement. CONNECT verification reads the same
+   UID/device row, compares the opaque token, and returns its durable device
+   level only after a match.
+2. Device quit validates optional kick reason length (at most 512 bytes),
+   clears any existing stored token row, and schedules delayed cluster-routed
+   `kick_then_close` actions (including when no stored token row exists);
+   online status prefers authority routes when configured.
 3. System UID commands persist the reserved set and maintain the process-local
    fast-check cache; restore resume replaces that cache from the restore port
    before foreground admission.
 
 ## Invariants and Failure Semantics
 
-- Session close actions are owner-local effects triggered after the relevant
-  durable token mutation.
+- Session kick actions capture matching cluster routes (plus local-only
+  sessions) after the durable token mutation and dispatch owner actions with a
+  bounded background timeout; lookup failures fall back to local sessions.
 - Missing, cleared, or mismatched device tokens fail CONNECT verification
   closed without exposing the stored credential.
 - Online results contain one legacy item per active authority route.

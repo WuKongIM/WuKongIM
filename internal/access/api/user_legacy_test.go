@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/WuKongIM/WuKongIM/internal/contracts/protocolmeta"
@@ -91,6 +92,37 @@ func TestDeviceQuitMapsCompatibleRequestToUsecaseCommand(t *testing.T) {
 	}
 	if got, want := users.deviceQuitCommands, []userusecase.DeviceQuitCommand{{UID: "u1", DeviceFlag: -1}}; !equalDeviceQuitCommands(got, want) {
 		t.Fatalf("device quit commands = %#v, want %#v", got, want)
+	}
+}
+
+func TestDeviceQuitParsesOptionalReasonAndValidatesReasonCode(t *testing.T) {
+	users := &recordingUserUsecase{}
+	srv := New(Options{Users: users})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/user/device_quit", bytes.NewBufferString(`{"uid":"u1","device_flag":0,"reason":"signed out","reason_code":131}`))
+	req.Header.Set("Content-Type", "application/json")
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s, want 200", rec.Code, rec.Body.String())
+	}
+	want := []userusecase.DeviceQuitCommand{{UID: "u1", DeviceFlag: 0, Reason: "signed out", ReasonCode: 131}}
+	if !equalDeviceQuitCommands(users.deviceQuitCommands, want) {
+		t.Fatalf("device quit commands = %#v, want %#v", users.deviceQuitCommands, want)
+	}
+
+	for _, body := range []string{
+		`{"uid":"u1","device_flag":0,"reason_code":-1}`,
+		`{"uid":"u1","device_flag":0,"reason_code":256}`,
+		`{"uid":"u1","device_flag":0,"reason":"` + strings.Repeat("x", userusecase.MaxKickReasonBytes+1) + `"}`,
+	} {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPost, "/user/device_quit", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid body %s status = %d, want 400", body, rec.Code)
+		}
 	}
 }
 

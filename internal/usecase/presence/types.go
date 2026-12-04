@@ -70,6 +70,9 @@ type TouchCommand struct {
 // SessionHandle closes a concrete gateway session through an entry-agnostic boundary.
 type SessionHandle = online.SessionHandle
 
+// SessionKicker sends a protocol DISCONNECT notice before closing a concrete gateway session.
+type SessionKicker = online.SessionKicker
+
 // OwnerRoute is the usecase DTO stored through the local owner route registry port.
 type OwnerRoute = online.OwnerRoute
 
@@ -98,6 +101,13 @@ type Route = authority.Route
 
 // RouteIdentity identifies one route independently from mutable route metadata.
 type RouteIdentity = authority.RouteIdentity
+
+const (
+	// ActionKindClose silently closes a replaced session without sending DISCONNECT.
+	ActionKindClose = authority.ActionKindClose
+	// ActionKindKickThenClose sends a protocol DISCONNECT notice before closing the session.
+	ActionKindKickThenClose = authority.ActionKindKickThenClose
+)
 
 // RouteAction asks an owner node to resolve an authority-side route conflict.
 type RouteAction = authority.RouteAction

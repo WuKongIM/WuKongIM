@@ -223,11 +223,11 @@
       "post": {
         "operationId": "quitUserDevice",
         "summary": "Clear a user device token",
-        "description": "Clears one stored device token and schedules owner-local Session closure; device_flag -1 selects APP, Web, and PC.",
+        "description": "Clears any stored device token and schedules cluster-routed DISCONNECT kick closure for matching sessions; device_flag -1 selects APP, Web, and PC.",
         "x-i18n": {
           "zh": {
             "summary": "退出用户设备",
-            "description": "清空一个已存设备 Token 并调度 owner-local Session 关闭；device_flag=-1 选择 APP、Web 与 PC。"
+            "description": "清空已存设备 Token 并向集群中匹配的在线 Session 调度带 DISCONNECT 通知的踢下线关闭；device_flag=-1 选择 APP、Web 与 PC。"
           }
         },
         "tags": [
@@ -3208,6 +3208,17 @@
             "type": "integer",
             "default": 0,
             "description": "-1 selects APP, Web, and PC; other values are converted to uint8 by the use case."
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 512,
+            "description": "Optional DISCONNECT reason string sent to kicked sessions (at most 512 bytes)."
+          },
+          "reason_code": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255,
+            "description": "Optional protocol DISCONNECT reason code (0-255; 0 or omitted defaults to ReasonConnectKick = 12)."
           }
         }
       },

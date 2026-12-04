@@ -930,7 +930,15 @@ func (a presenceOwnerActions) ApplyRouteAction(ctx context.Context, action prese
 		return nil
 	}
 	if session.Session != nil {
-		if err := session.Session.CloseSession(action.Reason); err != nil {
+		if action.Kind == presence.ActionKindKickThenClose {
+			if kicker, ok := session.Session.(online.SessionKicker); ok {
+				if err := kicker.KickSession(action.ReasonCode, action.Reason); err != nil {
+					return err
+				}
+			} else if err := session.Session.CloseSession(action.Reason); err != nil {
+				return err
+			}
+		} else if err := session.Session.CloseSession(action.Reason); err != nil {
 			return err
 		}
 	}

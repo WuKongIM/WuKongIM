@@ -18,8 +18,8 @@ _openapi:
       - content: 退出用户设备
         id: 退出用户设备
     contents:
-      - content: 清空一个已存设备 Token 并调度 owner-local Session 关闭；device_flag=-1 选择 APP、Web 与
-          PC。
+      - content: 清空已存设备 Token 并向集群中匹配的在线 Session 调度带 DISCONNECT 通知的踢下线关闭；device_flag=-1
+          选择 APP、Web 与 PC。
         heading: 退出用户设备
       - content: >-
           POST /user/device_quit
@@ -28,12 +28,12 @@ _openapi:
 
           退出用户设备
 
-          清空一个已存设备 Token 并调度 owner-local Session 关闭；device_flag=-1 选择 APP、Web 与
-          PC。
+          清空已存设备 Token 并向集群中匹配的在线 Session 调度带 DISCONNECT 通知的踢下线关闭；device_flag=-1
+          选择 APP、Web 与 PC。
 
           DeviceQuitRequest
 
-          设备退出参数；入口保留旧式弱校验。
+          设备退出参数；入口保留 uid/device_flag 旧式弱校验，并对可选 reason/reason_code 做边界校验。
 
           additionalProperties true
 
@@ -41,6 +41,11 @@ _openapi:
 
           device_flag `integer` default: `0` 要退出的设备类别；-1 同时选择 APP、Web 与
           PC，其他整数在用例层转为 uint8。
+
+          reason `string` maxLength: 512 可选的 DISCONNECT 下线原因说明，最大长度 512 字节。
+
+          reason_code `integer` 0–255 可选的协议 DISCONNECT 原因码（0–255）；省略或为 0 时默认使用
+          ReasonConnectKick（12）。
 
           200 Mutation accepted
 
@@ -76,9 +81,9 @@ _openapi:
 <Callout type="warn" title="接口边界">
 
 - **调用方**：仅限受保护的运维边界
-- **作用域**：设备关闭由请求处理节点在约 2 秒后执行；device_flag=-1 会依次处理 APP、Web、PC。
+- **作用域**：会按权威路由跨节点在约 2 秒后向匹配在线连接发送 DISCONNECT 并关闭（即使未保存 Token 行也会踢下线）；device_flag=-1 会依次处理 APP、Web、PC。
 - **原子性**：多设备退出不是事务；较早的设备可能已退出，而较后的设备失败。
-- **成功判定**：目标设备不存在时仍返回 200。
+- **成功判定**：目标设备不存在时仍返回 200；reason 超过 512 字节或 reason_code 超出 0–255 返回 400。
 
 </Callout>
 

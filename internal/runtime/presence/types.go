@@ -73,6 +73,13 @@ type Route struct {
 	LastSeenUnix int64
 }
 
+const (
+	// ActionKindClose silently closes a replaced session without sending DISCONNECT.
+	ActionKindClose = "close"
+	// ActionKindKickThenClose sends a protocol DISCONNECT notice before closing the session.
+	ActionKindKickThenClose = "kick_then_close"
+)
+
 // RouteAction asks an owner node to resolve an authority-side route conflict.
 type RouteAction struct {
 	// UID is the user whose existing route should be acted on.
@@ -87,6 +94,9 @@ type RouteAction struct {
 	Kind string
 	// Reason explains why the authority requested the action.
 	Reason string
+	// ReasonCode optionally overrides the protocol DISCONNECT reason code for
+	// kick_then_close actions. Zero selects the protocol default (ReasonConnectKick).
+	ReasonCode uint8
 	// DelayMS optionally delays the owner action.
 	DelayMS int64
 }

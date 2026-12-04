@@ -4,10 +4,14 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/internal/contracts/protocolmeta"
+	"github.com/WuKongIM/WuKongIM/internal/runtime/online"
+	"github.com/WuKongIM/WuKongIM/internal/usecase/presence"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/wklog"
 )
 
 // UpdateToken creates missing user metadata and upserts the selected device token.
@@ -40,7 +44,7 @@ func (a *App) UpdateToken(ctx context.Context, cmd UpdateTokenCommand) error {
 		return err
 	}
 	if cmd.DeviceLevel == protocolmeta.DeviceLevelMaster {
-		a.kickLocalDevice(cmd.UID, cmd.DeviceFlag, updateTokenCloseDelay, updateTokenKickReason)
+		a.kickDevice(ctx, cmd.UID, cmd.DeviceFlag, updateTokenCloseDelay, 0, updateTokenKickReason)
 	}
 	return nil
 }
@@ -69,13 +73,17 @@ func (a *App) VerifyToken(ctx context.Context, uid string, deviceFlag protocolme
 	return protocolmeta.DeviceLevel(device.DeviceLevel), nil
 }
 
-// DeviceQuit clears stored device tokens and closes matching owner-local sessions.
+// DeviceQuit clears stored device tokens and kicks matching sessions across the cluster.
 func (a *App) DeviceQuit(ctx context.Context, cmd DeviceQuitCommand) error {
+	if len(cmd.Reason) > MaxKickReasonBytes {
+		return ErrKickReasonTooLong
+	}
 	if a == nil || a.devices == nil || a.deviceReader == nil {
 		return ErrDeviceStoreRequired
 	}
+	reason := strings.TrimSpace(cmd.Reason)
 	for _, flag := range deviceQuitFlags(cmd.DeviceFlag) {
-		if err := a.quitDevice(ctx, cmd.UID, flag); err != nil {
+		if err := a.quitDevice(ctx, cmd.UID, flag, cmd.ReasonCode, reason); err != nil {
 			return err
 		}
 	}
@@ -236,44 +244,112 @@ func (a *App) IsSystemUID(uid string) bool {
 	return ok
 }
 
-func (a *App) quitDevice(ctx context.Context, uid string, flag protocolmeta.DeviceFlag) error {
+func (a *App) quitDevice(ctx context.Context, uid string, flag protocolmeta.DeviceFlag, reasonCode uint8, reason string) error {
 	device, err := a.deviceReader.GetDevice(ctx, uid, int64(flag))
-	if errors.Is(err, metadb.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, metadb.ErrNotFound) {
 		return err
 	}
-	if device.UID == "" {
-		return nil
+	if err == nil && device.UID != "" {
+		if err := a.devices.UpsertDevice(ctx, metadb.Device{
+			UID:         uid,
+			DeviceFlag:  int64(flag),
+			Token:       deviceQuitMissingToken,
+			DeviceLevel: int64(protocolmeta.DeviceLevelMaster),
+		}); err != nil {
+			return err
+		}
 	}
-	if err := a.devices.UpsertDevice(ctx, metadb.Device{
-		UID:         uid,
-		DeviceFlag:  int64(flag),
-		Token:       deviceQuitMissingToken,
-		DeviceLevel: int64(protocolmeta.DeviceLevelMaster),
-	}); err != nil {
-		return err
-	}
-	a.kickLocalDevice(uid, flag, deviceQuitCloseDelay, "")
+	a.kickDevice(ctx, uid, flag, deviceQuitCloseDelay, reasonCode, reason)
 	return nil
 }
 
-func (a *App) kickLocalDevice(uid string, flag protocolmeta.DeviceFlag, delay time.Duration, reason string) {
-	if a == nil || a.online == nil || a.afterFunc == nil {
+type localKickTarget struct {
+	sessionID uint64
+	handle    online.SessionHandle
+}
+
+func (a *App) kickDevice(ctx context.Context, uid string, flag protocolmeta.DeviceFlag, delay time.Duration, reasonCode uint8, reason string) {
+	if a == nil || a.afterFunc == nil || uid == "" {
 		return
 	}
-	for _, session := range a.online.LocalSessionsByUID(uid) {
-		if session.Route.DeviceFlag != uint8(flag) || session.Session == nil {
-			continue
+	var actions []presence.RouteAction
+	seenLocalSessionIDs := make(map[uint64]struct{})
+	if a.presence != nil && a.ownerActions != nil {
+		if ctx == nil {
+			ctx = context.Background()
 		}
-		sessionID := session.Route.SessionID
-		handle := session.Session
-		a.afterFunc(delay, func() {
-			_ = handle.CloseSession(reason)
-			a.online.MarkClosingAndUnregister(sessionID)
-		})
+		routesByUID, err := a.presence.EndpointsByUIDs(ctx, []string{uid})
+		if err != nil {
+			a.logger.Warn("lookup presence routes for device kick failed; falling back to local sessions",
+				wklog.Event("internal.usecase.user.kick_lookup_failed"),
+				wklog.UID(uid),
+				wklog.Uint64("deviceFlag", uint64(flag)),
+				wklog.Error(err),
+			)
+		} else {
+			for _, route := range routesByUID[uid] {
+				if route.DeviceFlag != uint8(flag) {
+					continue
+				}
+				actions = append(actions, presence.RouteAction{
+					UID:         route.UID,
+					OwnerNodeID: route.OwnerNodeID,
+					OwnerBootID: route.OwnerBootID,
+					SessionID:   route.SessionID,
+					Kind:        presence.ActionKindKickThenClose,
+					ReasonCode:  reasonCode,
+					Reason:      reason,
+				})
+				seenLocalSessionIDs[route.SessionID] = struct{}{}
+			}
+		}
 	}
+
+	var localTargets []localKickTarget
+	if a.online != nil {
+		for _, sess := range a.online.LocalSessionsByUID(uid) {
+			if sess.Route.DeviceFlag != uint8(flag) || sess.Session == nil {
+				continue
+			}
+			if _, covered := seenLocalSessionIDs[sess.Route.SessionID]; covered {
+				continue
+			}
+			localTargets = append(localTargets, localKickTarget{
+				sessionID: sess.Route.SessionID,
+				handle:    sess.Session,
+			})
+		}
+	}
+	if len(actions) == 0 && len(localTargets) == 0 {
+		return
+	}
+	a.afterFunc(delay, func() {
+		if len(actions) > 0 && a.ownerActions != nil {
+			kickCtx, cancel := context.WithTimeout(context.Background(), userKickActionTimeout)
+			defer cancel()
+			for _, action := range actions {
+				if err := a.ownerActions.ApplyRouteAction(kickCtx, action); err != nil {
+					a.logger.Warn("apply delayed device kick route action failed",
+						wklog.Event("internal.usecase.user.kick_action_failed"),
+						wklog.UID(action.UID),
+						wklog.Uint64("ownerNodeID", action.OwnerNodeID),
+						wklog.SessionID(action.SessionID),
+						wklog.Error(err),
+					)
+				}
+			}
+		}
+		for _, target := range localTargets {
+			if kicker, ok := target.handle.(online.SessionKicker); ok {
+				_ = kicker.KickSession(reasonCode, reason)
+			} else {
+				_ = target.handle.CloseSession(reason)
+			}
+			if a.online != nil {
+				a.online.MarkClosingAndUnregister(target.sessionID)
+			}
+		}
+	})
 }
 
 func deviceQuitFlags(flag int) []protocolmeta.DeviceFlag {

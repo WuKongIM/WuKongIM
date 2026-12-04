@@ -568,6 +568,47 @@ func TestPresenceClientEncodesOwnerActionRPC(t *testing.T) {
 	}
 }
 
+func TestPresenceClientAndAdapterRouteCustomReasonCodeWithoutDowngrade(t *testing.T) {
+	node := &fakePresenceRPCNode{
+		response: presenceRPCResponse{Status: rpcStatusOK},
+	}
+	client := NewClient(node)
+	action := presence.RouteAction{
+		UID:         "u1",
+		OwnerNodeID: 2,
+		OwnerBootID: 23,
+		SessionID:   101,
+		Kind:        presence.ActionKindKickThenClose,
+		Reason:      "account suspended",
+		ReasonCode:  130,
+	}
+
+	if err := client.ApplyRouteAction(context.Background(), 2, action); err != nil {
+		t.Fatalf("ApplyRouteAction(custom) error = %v", err)
+	}
+	req, err := decodePresenceRPCRequest(node.payload)
+	if err != nil {
+		t.Fatalf("decodePresenceRPCRequest(custom payload) error = %v", err)
+	}
+	if req.Op != presenceOpApplyRouteActionWithCode || !reflect.DeepEqual(req.Action, action) {
+		t.Fatalf("client request = %#v, want custom op with exact action", req)
+	}
+
+	owner := &fakePresenceOwner{}
+	adapter := New(Options{Owner: owner})
+	respBody, err := adapter.HandlePresenceOwnerRPC(context.Background(), node.payload)
+	if err != nil {
+		t.Fatalf("HandlePresenceOwnerRPC(custom) error = %v", err)
+	}
+	resp, err := decodePresenceRPCResponse(respBody)
+	if err != nil || resp.Status != rpcStatusOK {
+		t.Fatalf("HandlePresenceOwnerRPC(custom) resp = (%#v, %v)", resp, err)
+	}
+	if len(owner.actions) != 1 || owner.actions[0] != action {
+		t.Fatalf("owner actions = %#v, want [%#v]", owner.actions, action)
+	}
+}
+
 func TestPresenceClientRejectsUnknownStatus(t *testing.T) {
 	client := NewClient(&fakePresenceRPCNode{
 		response: presenceRPCResponse{Status: "mystery"},

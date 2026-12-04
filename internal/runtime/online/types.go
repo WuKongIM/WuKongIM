@@ -78,6 +78,14 @@ type SessionHandle interface {
 	CloseSession(reason string) error
 }
 
+// SessionKicker optionally sends a protocol-level DISCONNECT notice before closing a session.
+type SessionKicker interface {
+	// KickSession writes a terminal DISCONNECT notice (using the protocol's default
+	// kick code when reasonCode is zero), seals further outbound writes, and closes
+	// the concrete session.
+	KickSession(reasonCode uint8, reason string) error
+}
+
 // RegistryOptions configures the owner-local online registry.
 type RegistryOptions struct {
 	// ShardCount controls the number of session ID shards; values <= 0 use the default.

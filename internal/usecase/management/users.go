@@ -163,6 +163,10 @@ type KickUserRequest struct {
 	UID string
 	// DeviceFlag is all, app, web, or pc.
 	DeviceFlag string
+	// Reason optionally overrides the DISCONNECT reason string sent to kicked sessions.
+	Reason string
+	// ReasonCode optionally overrides the protocol DISCONNECT reason code (0 selects ReasonConnectKick).
+	ReasonCode uint8
 }
 
 // KickUserResponse reports the accepted manager force-offline action.
@@ -345,16 +349,29 @@ func (a *App) KickUser(ctx context.Context, req KickUserRequest) (KickUserRespon
 	if uid == "" {
 		return KickUserResponse{}, metadb.ErrInvalidArgument
 	}
+	if len(req.Reason) > userusecase.MaxKickReasonBytes {
+		return KickUserResponse{}, metadb.ErrInvalidArgument
+	}
 	label, quitFlag, matchFlags, err := parseKickUserDeviceFlag(req.DeviceFlag)
 	if err != nil {
 		return KickUserResponse{}, err
 	}
-	if err := a.userOperator.DeviceQuit(ctx, userusecase.DeviceQuitCommand{UID: uid, DeviceFlag: quitFlag}); err != nil {
+	trimmedReason := strings.TrimSpace(req.Reason)
+	if err := a.userOperator.DeviceQuit(ctx, userusecase.DeviceQuitCommand{
+		UID:        uid,
+		DeviceFlag: quitFlag,
+		Reason:     trimmedReason,
+		ReasonCode: req.ReasonCode,
+	}); err != nil {
 		return KickUserResponse{}, err
 	}
 	routesByUID, err := a.userRoutes(ctx, []string{uid})
 	if err != nil {
 		return KickUserResponse{}, err
+	}
+	kickReason := trimmedReason
+	if kickReason == "" {
+		kickReason = "manager force offline"
 	}
 	if a.userActions != nil {
 		for _, route := range routesByUID[uid] {
@@ -366,8 +383,9 @@ func (a *App) KickUser(ctx context.Context, req KickUserRequest) (KickUserRespon
 				OwnerNodeID: route.OwnerNodeID,
 				OwnerBootID: route.OwnerBootID,
 				SessionID:   route.SessionID,
-				Kind:        "kick_then_close",
-				Reason:      "manager force offline",
+				Kind:        presence.ActionKindKickThenClose,
+				ReasonCode:  req.ReasonCode,
+				Reason:      kickReason,
 			}); err != nil {
 				return KickUserResponse{}, err
 			}

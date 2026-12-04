@@ -18,10 +18,14 @@ import (
 // DefaultSystemUID is the built-in system account UID reserved by the user usecase.
 const DefaultSystemUID = "____system"
 
+// MaxKickReasonBytes bounds optional DISCONNECT kick reason strings across HTTP and node RPC boundaries.
+const MaxKickReasonBytes = 512
+
 const (
 	updateTokenCloseDelay  = 10 * time.Second
 	updateTokenKickReason  = "账号在其他设备上登录"
 	deviceQuitCloseDelay   = 2 * time.Second
+	userKickActionTimeout  = 5 * time.Second
 	deviceQuitMissingToken = ""
 	systemUIDChannelID     = "__wk_internal_system_uids__"
 	systemUIDChannelType   = int64(protocolmeta.ChannelTypeSystemUIDRegistry)
@@ -35,6 +39,8 @@ var (
 	ErrDeviceStoreRequired = errors.New("internal/usecase/user: device store required")
 	// ErrInvalidToken reports that CONNECT credentials do not match durable device metadata.
 	ErrInvalidToken = errors.New("internal/usecase/user: invalid token")
+	// ErrKickReasonTooLong reports that an optional kick reason exceeds MaxKickReasonBytes.
+	ErrKickReasonTooLong = errors.New("internal/usecase/user: kick reason exceeds maximum length")
 )
 
 // UserStore persists UID metadata.
@@ -56,6 +62,12 @@ type DeviceReader interface {
 // PresenceDirectory exposes authoritative online route lookups.
 type PresenceDirectory interface {
 	EndpointsByUIDs(ctx context.Context, uids []string) (map[string][]presence.Route, error)
+}
+
+// RouteActionDispatcher applies kick/close actions on the owner node for each target route.
+type RouteActionDispatcher interface {
+	// ApplyRouteAction executes one owner-side kick or close action locally or over node RPC.
+	ApplyRouteAction(ctx context.Context, action presence.RouteAction) error
 }
 
 // SystemUIDStore persists the reserved system account UID list.
@@ -83,8 +95,10 @@ type Options struct {
 	DeviceReader DeviceReader
 	// Online indexes owner-local gateway sessions.
 	Online *online.Registry
-	// Presence reads authoritative online routes for status queries.
+	// Presence reads authoritative online routes for status queries and cross-node kicks.
 	Presence PresenceDirectory
+	// OwnerActions dispatches kick actions to the node owning each matching route.
+	OwnerActions RouteActionDispatcher
 	// SystemUIDs stores reserved system account UIDs.
 	SystemUIDs SystemUIDStore
 	// SystemUID identifies the configured primary system account; empty uses DefaultSystemUID.
@@ -104,6 +118,7 @@ type App struct {
 	deviceReader DeviceReader
 	online       *online.Registry
 	presence     PresenceDirectory
+	ownerActions RouteActionDispatcher
 	systemUIDs   SystemUIDStore
 	systemUID    string
 	afterFunc    func(time.Duration, func())
@@ -125,12 +140,16 @@ type UpdateTokenCommand struct {
 	DeviceLevel protocolmeta.DeviceLevel
 }
 
-// DeviceQuitCommand requests that a user's device token be cleared.
+// DeviceQuitCommand requests that a user's device token be cleared and sessions kicked.
 type DeviceQuitCommand struct {
 	// UID identifies the user.
 	UID string
 	// DeviceFlag selects one device flag, or -1 for APP/WEB/PC.
 	DeviceFlag int
+	// Reason optionally specifies the DISCONNECT reason string sent to kicked sessions.
+	Reason string
+	// ReasonCode optionally overrides the protocol DISCONNECT reason code (0 selects ReasonConnectKick).
+	ReasonCode uint8
 }
 
 // OnlineStatus describes one device-level online entry returned by the legacy API.
@@ -163,6 +182,7 @@ func New(opts Options) *App {
 		deviceReader:   opts.DeviceReader,
 		online:         opts.Online,
 		presence:       opts.Presence,
+		ownerActions:   opts.OwnerActions,
 		systemUIDs:     opts.SystemUIDs,
 		systemUID:      opts.SystemUID,
 		afterFunc:      opts.AfterFunc,

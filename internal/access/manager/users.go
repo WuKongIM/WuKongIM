@@ -9,6 +9,7 @@ import (
 	"time"
 
 	managementusecase "github.com/WuKongIM/WuKongIM/internal/usecase/management"
+	userusecase "github.com/WuKongIM/WuKongIM/internal/usecase/user"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/gin-gonic/gin"
 )
@@ -111,6 +112,8 @@ type ResetUserTokenResponseDTO struct {
 
 type kickUserRequestBody struct {
 	DeviceFlag string `json:"device_flag"`
+	Reason     string `json:"reason,omitempty"`
+	ReasonCode *int   `json:"reason_code,omitempty"`
 }
 
 type resetUserTokenRequestBody struct {
@@ -178,12 +181,26 @@ func (s *Server) handleUserKick(c *gin.Context) {
 		jsonError(c, http.StatusBadRequest, "bad_request", "invalid json")
 		return
 	}
+	if len(body.Reason) > userusecase.MaxKickReasonBytes {
+		jsonError(c, http.StatusBadRequest, "bad_request", "reason too long")
+		return
+	}
+	var reasonCode uint8
+	if body.ReasonCode != nil {
+		if *body.ReasonCode < 0 || *body.ReasonCode > 255 {
+			jsonError(c, http.StatusBadRequest, "bad_request", "invalid reason_code")
+			return
+		}
+		reasonCode = uint8(*body.ReasonCode)
+	}
 	resp, err := s.management.KickUser(c.Request.Context(), managementusecase.KickUserRequest{
 		UID:        c.Param("uid"),
 		DeviceFlag: body.DeviceFlag,
+		Reason:     body.Reason,
+		ReasonCode: reasonCode,
 	})
 	if err != nil {
-		writeUserError(c, err, "invalid device_flag", "user not found")
+		writeUserError(c, err, "invalid kick request", "user not found")
 		return
 	}
 	c.JSON(http.StatusOK, kickUserResponseDTO(resp))

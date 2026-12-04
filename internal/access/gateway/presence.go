@@ -103,6 +103,7 @@ type gatewayPresenceSession struct {
 }
 
 var _ presence.SessionHandle = gatewayPresenceSession{}
+var _ presence.SessionKicker = gatewayPresenceSession{}
 
 // WriteDelivery writes a server-push frame to the concrete gateway session.
 func (s gatewayPresenceSession) WriteDelivery(payload any) error {
@@ -114,6 +115,29 @@ func (s gatewayPresenceSession) WriteDelivery(payload any) error {
 		return session.ErrSessionClosed
 	}
 	return s.ctx.Session.WriteFrame(f)
+}
+
+// KickSession seals outbound writes with a DISCONNECT frame before closing the concrete session.
+func (s gatewayPresenceSession) KickSession(reasonCode uint8, reason string) error {
+	if s.ctx == nil {
+		return session.ErrSessionClosed
+	}
+	code := frame.ReasonCode(reasonCode)
+	if code == 0 {
+		code = frame.ReasonConnectKick
+	}
+	pkt := &frame.DisconnectPacket{
+		ReasonCode: code,
+		Reason:     reason,
+	}
+	if s.ctx.Session != nil {
+		if sealer, ok := s.ctx.Session.(session.OutboundSealer); ok {
+			_ = sealer.SealOutboundAndWrite(pkt)
+		} else {
+			_ = s.ctx.Session.WriteFrame(pkt)
+		}
+	}
+	return s.CloseSession(reason)
 }
 
 // CloseSession closes the concrete gateway session using the core close path when present.
