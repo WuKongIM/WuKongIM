@@ -35,8 +35,9 @@ _openapi:
 
           DeviceQuitRequest
 
-          Device sign-out parameters retaining legacy weak validation on
-          uid/device_flag while bounding optional reason/reason_code.
+          Device sign-out parameters supporting flag-wide quit, single device_id
+          revocation (blank-token tombstone without legacy fallback), or single
+          session_id disconnect without token revocation.
 
           additionalProperties true
 
@@ -44,8 +45,18 @@ _openapi:
           entry itself does not reject an empty value.
 
           device_flag `integer` default: `0` Device category to sign out; -1
-          selects APP, Web, and PC together, while other integers are converted
-          to uint8 by the use case.
+          selects APP, Web, and PC together, while other integers convert to
+          uint8; omitting it with session_id matches that session across all
+          flags.
+
+          device_id `string` maxLength: 128 Optional target device identifier
+          (up to 128 bytes, mutually exclusive with session_id); revokes only
+          this device via a blank-token tombstone and kicks matching sessions
+          cluster-wide.
+
+          session_id `integer:uint64` | `string` — Optional exact live session
+          ID as a uint64 integer or decimal string (mutually exclusive with
+          device_id); kicks only that session without revoking durable tokens.
 
           reason `string` maxLength: 512 Optional DISCONNECT reason message sent
           to kicked sessions, up to 512 bytes.
@@ -90,9 +101,9 @@ _openapi:
 <Callout type="warn" title="Operation boundary">
 
 - **Caller**: Protected operator boundary only
-- **Scope**: Matching online sessions across cluster nodes receive DISCONNECT and close after about 2 seconds (even without a stored token row); device_flag=-1 processes APP, Web, and PC sequentially.
+- **Scope**: Matching online sessions across cluster nodes receive DISCONNECT and close after about 2 seconds; device_id revokes and kicks only that device, session_id kicks only that live session without revoking tokens, and omitting both clears legacy and per-device tokens for the flag; device_flag=-1 processes APP, Web, and PC sequentially.
 - **Atomicity**: Multi-device sign-out is not transactional; earlier device classes may be signed out before a later one fails.
-- **Success**: A missing stored device still returns 200; reason exceeding 512 bytes or reason_code outside 0-255 returns 400.
+- **Success**: A missing stored device still returns 200; reason > 512 bytes, device_id > 128 bytes, setting both device_id and session_id, or reason_code outside 0-255 returns 400.
 
 </Callout>
 

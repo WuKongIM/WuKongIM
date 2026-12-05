@@ -3192,6 +3192,11 @@
             "minimum": 0,
             "maximum": 255,
             "default": 0
+          },
+          "device_id": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "Optional per-device identifier (up to 128 bytes) scoping the token under (uid, device_flag); capped at 64 entries per (uid, device_flag) with deterministic oldest eviction."
           }
         }
       },
@@ -3207,7 +3212,26 @@
           "device_flag": {
             "type": "integer",
             "default": 0,
-            "description": "-1 selects APP, Web, and PC; other values are converted to uint8 by the use case."
+            "description": "-1 selects APP, Web, and PC; other values are converted to uint8 by the use case. Omitting device_flag when session_id is set matches that session across all flags."
+          },
+          "device_id": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "Optional device identifier (up to 128 bytes, mutually exclusive with session_id). Revokes only this device via a blank-token tombstone (preventing fallback to legacy shared tokens) and kicks matching sessions."
+          },
+          "session_id": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              {
+                "type": "string",
+                "pattern": "^[0-9]+$"
+              }
+            ],
+            "description": "Optional exact live session ID as uint64 or decimal string (mutually exclusive with device_id). Kicks only that session without revoking durable tokens."
           },
           "reason": {
             "type": "string",
@@ -3253,6 +3277,16 @@
           "online": {
             "type": "integer",
             "const": 1
+          },
+          "device_id": {
+            "type": "string",
+            "description": "Active session device identifier when present."
+          },
+          "session_id": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Active session identifier when present."
           }
         }
       },

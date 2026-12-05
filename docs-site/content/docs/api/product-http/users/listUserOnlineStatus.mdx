@@ -39,6 +39,8 @@ _openapi:
           uid `string` — 目标用户的唯一标识。
           device_flag `integer:uint8` 0–255 在线设备类别。
           online `integer` const: `1` 固定为 1，表示该路由在线。
+          device_id `string` — 在线会话对应的设备 ID（存在时返回）。
+          session_id `integer:uint64` 0–∞ 在线会话的唯一 Session ID（存在时返回，可用于按会话踢下线）。
           400 Input, validation, dependency, or downstream error
           CompatibilityError
           多个旧式入口共用的 HTTP 400 错误体。
