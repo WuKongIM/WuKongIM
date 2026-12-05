@@ -39,6 +39,7 @@ external_ws_addr = "ws://127.0.0.1:5211"
 [manager]
 listen_addr = "127.0.0.1:5311"
 auth_on = true
+# Development-only example secret; replace with a unique cryptographically random value (or run `wkcli init`) before production deployment.
 jwt_secret = "wukongim-dev-manager-secret"
 jwt_issuer = "wukongim-manager"
 jwt_expire = "24h"
