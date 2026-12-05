@@ -113,18 +113,18 @@ func (l *recordingWarnLogger) Warn(msg string, fields ...wklog.Field) {
 		fields: append([]wklog.Field(nil), fields...),
 	})
 }
-func (l *recordingWarnLogger) Error(string, ...wklog.Field)       {}
-func (l *recordingWarnLogger) Fatal(string, ...wklog.Field)       {}
-func (l *recordingWarnLogger) Named(string) wklog.Logger          { return l }
-func (l *recordingWarnLogger) With(...wklog.Field) wklog.Logger   { return l }
-func (l *recordingWarnLogger) Sync() error                        { return nil }
+func (l *recordingWarnLogger) Error(string, ...wklog.Field)     {}
+func (l *recordingWarnLogger) Fatal(string, ...wklog.Field)     {}
+func (l *recordingWarnLogger) Named(string) wklog.Logger        { return l }
+func (l *recordingWarnLogger) With(...wklog.Field) wklog.Logger { return l }
+func (l *recordingWarnLogger) Sync() error                      { return nil }
 
 func TestManagerServerWarnsOnKnownExampleJWTSecret(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		authOn    bool
-		secret    string
-		wantWarn  bool
+		name     string
+		authOn   bool
+		secret   string
+		wantWarn bool
 	}{
 		{name: "v3 example dev secret", authOn: true, secret: "wukongim-dev-manager-secret", wantWarn: true},
 		{name: "v2 legacy hardcoded secret", authOn: true, secret: "secret_wukongim", wantWarn: true},
