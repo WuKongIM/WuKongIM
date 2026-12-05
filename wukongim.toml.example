@@ -267,6 +267,11 @@ recipient_authority_dispatch_concurrency = 0
 
 [webhook]
 http_addr = ""
+# Optional shared secret for HMAC-SHA256 signing of outbound webhooks.
+# When non-empty, each POST includes X-WK-Timestamp (Unix seconds) and
+# X-WK-Signature ("sha256=" + hex(HMAC-SHA256(secret, timestamp + "." + rawBody))).
+# Empty disables signature headers for backwards compatibility.
+secret = ""
 # Empty enables msg.notify, msg.offline, and user.onlinestatus.
 # List "user.session.status" explicitly to opt into structured JSON session status events with disconnect reasons.
 focus_events = []
@@ -287,6 +292,9 @@ retry_max_attempts = 3
 enabled = false
 # Receives one JSON message per POST with event=msg.before_send.
 http_addr = ""
+# Optional dedicated HMAC-SHA256 signing secret for msg.before_send callbacks.
+# When empty, inherits webhook.secret if configured; when both are empty, signing headers are omitted.
+secret = ""
 # Bounds each callback within the original send deadline; zero uses 500ms.
 timeout = "500ms"
 # Callback timeout policy: allow preserves the input payload; deny rejects.

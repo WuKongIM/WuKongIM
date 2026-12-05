@@ -1145,6 +1145,7 @@ func buildConfig(values map[string]string) (app.Config, error) {
 		cfg.Delivery.RecipientWorkerConcurrency = concurrency
 	}
 	cfg.Webhook.HTTPAddr = configValue(values, "WK_WEBHOOK_HTTP_ADDR")
+	cfg.Webhook.Secret = configValue(values, "WK_WEBHOOK_SECRET")
 	if raw := configValue(values, "WK_WEBHOOK_FOCUS_EVENTS"); raw != "" {
 		focusEvents, err := parseStringList("WK_WEBHOOK_FOCUS_EVENTS", raw)
 		if err != nil {
@@ -1264,6 +1265,7 @@ func buildConfig(values map[string]string) (app.Config, error) {
 		cfg.Webhook.BeforeSend.MaxInFlight = value
 	}
 	cfg.Webhook.BeforeSend.HTTPAddr = configValue(values, "WK_WEBHOOK_BEFORE_SEND_HTTP_ADDR")
+	cfg.Webhook.BeforeSend.Secret = configValue(values, "WK_WEBHOOK_BEFORE_SEND_SECRET")
 	cfg.Webhook.BeforeSend.OnTimeout = configValue(values, "WK_WEBHOOK_BEFORE_SEND_ON_TIMEOUT")
 	cfg.Webhook.BeforeSend.OnError = configValue(values, "WK_WEBHOOK_BEFORE_SEND_ON_ERROR")
 	cfg.Webhook, err = app.NormalizeWebhookConfig(cfg.Webhook)

@@ -2,12 +2,17 @@ package webhook
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	runtimewebhook "github.com/WuKongIM/WuKongIM/internal/runtime/webhook"
 	"github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	"github.com/stretchr/testify/require"
 )
@@ -24,6 +29,10 @@ func TestBeforeSendClientRequestAndResponse(t *testing.T) {
 		require.Equal(t, EventBeforeSend, req.URL.Query().Get("event"))
 		require.Equal(t, "one", req.URL.Query().Get("tenant"))
 		require.Equal(t, "application/json", req.Header.Get("Content-Type"))
+		_, hasTimestamp := req.Header[runtimewebhook.HeaderTimestamp]
+		_, hasSignature := req.Header[runtimewebhook.HeaderSignature]
+		require.False(t, hasTimestamp)
+		require.False(t, hasSignature)
 		var body map[string]any
 		require.NoError(t, json.NewDecoder(req.Body).Decode(&body))
 		require.Equal(t, map[string]any{"from_uid": "u1", "channel_id": "g1", "channel_type": float64(2), "client_msg_no": "c1", "payload": "aGVsbG8=", "no_persist": true, "sync_once": false}, body)
@@ -35,6 +44,34 @@ func TestBeforeSendClientRequestAndResponse(t *testing.T) {
 	require.True(t, decision.Allow)
 	require.Equal(t, "new", string(decision.Payload))
 	require.Equal(t, 1, calls)
+}
+
+func TestBeforeSendClientSignsRequestWhenSecretConfigured(t *testing.T) {
+	const secret = "before-send-secret-key"
+	fixedNow := time.Unix(1765000456, 0).UTC()
+
+	client, err := NewBeforeSendClient(
+		"https://business.example/hook",
+		roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rawBody, readErr := io.ReadAll(req.Body)
+			require.NoError(t, readErr)
+			require.Equal(t, "1765000456", req.Header.Get(runtimewebhook.HeaderTimestamp))
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write([]byte("1765000456."))
+			mac.Write(rawBody)
+			wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+			require.Equal(t, wantSig, req.Header.Get(runtimewebhook.HeaderSignature))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"allow":true}`)), Header: make(http.Header)}, nil
+		}),
+		WithBeforeSendSecret(secret),
+		WithBeforeSendClock(func() time.Time { return fixedNow }),
+	)
+	require.NoError(t, err)
+	decision, err := client.BeforeSend(context.Background(), message.BeforeSendRequest{
+		FromUID: "u1", ChannelID: "g1", ChannelType: 2, ClientMsgNo: "c-signed", Payload: []byte("hello"),
+	})
+	require.NoError(t, err)
+	require.True(t, decision.Allow)
 }
 
 func TestBeforeSendClientRejectsInvalidResponsesAndDoesNotFollowRedirects(t *testing.T) {

@@ -54,6 +54,7 @@ func (a *App) wireWebhook() error {
 	}
 	sender := runtimewebhook.NewHTTPSender(runtimewebhook.HTTPSenderOptions{
 		Addr:    a.cfg.Webhook.HTTPAddr,
+		Secret:  a.cfg.Webhook.Secret,
 		Timeout: a.cfg.Webhook.RequestTimeout,
 	})
 	runtime, err := runtimewebhook.New(runtimewebhook.RuntimeOptions{

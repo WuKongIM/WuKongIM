@@ -38,7 +38,7 @@ go run .
 
 For asynchronous notifications, implement a receiver that validates the source, parses `event`, and durably deduplicates accepted events before returning HTTP `200`.
 
-**Callbacks have no built-in signature or shared-secret header.** Establish trust through HTTPS and a private network, service mesh, or protected proxy. Client Token authentication does not authenticate callback requests.
+**Enable request signing and network controls in production.** Configuring `webhook.secret` (or a dedicated `webhook.before_send.secret`) attaches `X-WK-Timestamp` and `X-WK-Signature` (`sha256=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>`) to outbound callbacks. Combine signature verification with HTTPS, source IP allowlists, and a private network or protected proxy; client Token authentication does not authenticate callback requests.
 
 The Go example listens only on same-host loopback. In another host or container, `127.0.0.1` refers to that environment; use a reachable trusted endpoint.
 
@@ -51,17 +51,21 @@ The Go example listens only on same-host loopback. In another host or container,
 [webhook.before_send]
 enabled = true
 http_addr = "https://business.example.com/im/webhook"
+# Inherits webhook.secret when empty; omit both to disable signing headers.
+secret = "replace-with-strong-before-send-secret"
 timeout = "500ms"
 on_timeout = "deny"
 on_error = "deny"
 max_in_flight = 256
 ```
 
-Environment overrides are `WK_WEBHOOK_BEFORE_SEND_ENABLED`, `WK_WEBHOOK_BEFORE_SEND_HTTP_ADDR`, `WK_WEBHOOK_BEFORE_SEND_TIMEOUT`, `WK_WEBHOOK_BEFORE_SEND_ON_TIMEOUT`, `WK_WEBHOOK_BEFORE_SEND_ON_ERROR`, and `WK_WEBHOOK_BEFORE_SEND_MAX_IN_FLIGHT`. The URL must use HTTP(S), without userinfo or a fragment.
+Environment overrides are `WK_WEBHOOK_BEFORE_SEND_ENABLED`, `WK_WEBHOOK_BEFORE_SEND_HTTP_ADDR`, `WK_WEBHOOK_BEFORE_SEND_SECRET`, `WK_WEBHOOK_BEFORE_SEND_TIMEOUT`, `WK_WEBHOOK_BEFORE_SEND_ON_TIMEOUT`, `WK_WEBHOOK_BEFORE_SEND_ON_ERROR`, and `WK_WEBHOOK_BEFORE_SEND_MAX_IN_FLIGHT`. The URL must use HTTP(S), without userinfo or a fragment.
 
 ```http
 POST /im/webhook?event=msg.before_send
 Content-Type: application/json
+X-WK-Timestamp: 1765000123
+X-WK-Signature: sha256=<hmac-sha256-hex>
 ```
 
 ```json
@@ -101,7 +105,7 @@ Both failure policies default to `deny`. Calls are not automatically retried, re
 
 Client retries may repeat callbacks. Deduplicate by sender, source channel, and `client_msg_no`; callers needing retry correlation must provide a stable nonempty `client_msg_no`. Business approval does not guarantee later message commit, so do not perform irreversible billing solely on this callback. NoPersist and SyncOnce also pass through it while retaining their existing delivery and storage semantics.
 
-Monitor `wukongim_webhook_before_send_total{result}` and `wukongim_webhook_before_send_duration_seconds{result}` for `allow`, `reject`, `timeout_allow`, `timeout_deny`, `error_allow`, `error_deny`, `overloaded`, `invalid_request`, and `canceled`. Labels contain no UID, channel, endpoint, or message content. The client sets only Content-Type, with no built-in signature or authentication header; establish callback trust through a controlled network or proxy.
+Monitor `wukongim_webhook_before_send_total{result}` and `wukongim_webhook_before_send_duration_seconds{result}` for `allow`, `reject`, `timeout_allow`, `timeout_deny`, `error_allow`, `error_deny`, `overloaded`, `invalid_request`, and `canceled`. Labels contain no UID, channel, endpoint, or message content. When `webhook.before_send.secret` (or inherited `webhook.secret`) is set, callbacks include `X-WK-Timestamp` and `X-WK-Signature`; combine with HTTPS and source IP allowlists in production.
 
 </details>
 
@@ -113,6 +117,8 @@ Configure `wukongim.toml`:
 ```toml
 [webhook]
 http_addr = "https://events.example.com/wukongim"
+# Optional: when non-empty, outbound requests include X-WK-Timestamp and X-WK-Signature (HMAC-SHA256).
+secret = "replace-with-strong-webhook-secret"
 # An empty list enables msg.notify, msg.offline, and user.onlinestatus;
 # list "user.session.status" explicitly to opt into structured JSON session events with disconnect reasons.
 focus_events = ["msg.notify", "msg.offline", "user.onlinestatus"]
@@ -122,11 +128,30 @@ request_timeout = "5s"
 retry_max_attempts = 3
 ```
 
-The server puts the event name in the query string:
+The server puts the event name in the query string (and attaches signature headers when `secret` is configured):
 
 ```text
 POST https://events.example.com/wukongim?event=msg.notify
 Content-Type: application/json
+X-WK-Timestamp: 1765000123
+X-WK-Signature: sha256=<hmac-sha256-hex>
+```
+
+Verify signatures over the exact raw request body bytes (`timestamp + "." + rawBody`) and enforce a replay window (for example, ±300 seconds):
+
+```go
+func verifyWebhookSignature(secret, ts, sig string, rawBody []byte) bool {
+	unixSec, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil || math.Abs(time.Since(time.Unix(unixSec, 0)).Seconds()) > 300 {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(ts))
+	mac.Write([]byte{'.'})
+	mac.Write(rawBody)
+	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(sig), []byte(expected))
+}
 ```
 
 Only HTTP 200 is success. Connection errors, timeouts, and other status codes receive a finite number of attempts within the current in-memory job.

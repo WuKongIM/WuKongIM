@@ -34,6 +34,9 @@ It does not own message durability, presence, Channel ordering, or crash replay.
 
 - Admission is bounded and best effort; full, closed, canceled, and exhausted
   events are observed and dropped.
+- When `webhook.secret` is non-empty, outbound requests include `X-WK-Timestamp`
+  (Unix seconds) and `X-WK-Signature` (`sha256=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>`);
+  an empty secret omits both headers for backwards compatibility.
 - Webhook failure never changes SENDACK, durable append, membership, or owner
   delivery results.
 - Large offline fanout remains batched; never enqueue one item per recipient.
@@ -45,6 +48,7 @@ It does not own message durability, presence, Channel ordering, or crash replay.
 - [Event types](types.go)
 - [JSON mapper](mapper.go)
 - [HTTP sender](sender.go)
+- [HMAC signer](signature.go)
 
 ## Update Triggers
 

@@ -237,6 +237,7 @@ var schemaFields = []fieldSpec{
 	{TOMLPath: "delivery.recipient_worker_concurrency", EnvKey: "WK_DELIVERY_RECIPIENT_WORKER_CONCURRENCY", Kind: kindInt, Group: "delivery", Label: "Delivery recipient worker concurrency"},
 
 	{TOMLPath: "webhook.http_addr", EnvKey: "WK_WEBHOOK_HTTP_ADDR", Kind: kindString, Group: "webhook", Label: "Webhook HTTP address", DiagnosticSensitive: true},
+	{TOMLPath: "webhook.secret", EnvKey: "WK_WEBHOOK_SECRET", Kind: kindString, Group: "webhook", Label: "Webhook signing secret", Sensitive: true},
 	{TOMLPath: "webhook.focus_events", EnvKey: "WK_WEBHOOK_FOCUS_EVENTS", Kind: kindStringList, Group: "webhook", Label: "Webhook focus events"},
 	{TOMLPath: "webhook.queue_size", EnvKey: "WK_WEBHOOK_QUEUE_SIZE", Kind: kindInt, Group: "webhook", Label: "Webhook queue size"},
 	{TOMLPath: "webhook.workers", EnvKey: "WK_WEBHOOK_WORKERS", Kind: kindInt, Group: "webhook", Label: "Webhook workers"},
@@ -250,6 +251,7 @@ var schemaFields = []fieldSpec{
 
 	{TOMLPath: "webhook.before_send.enabled", EnvKey: "WK_WEBHOOK_BEFORE_SEND_ENABLED", Kind: kindBool, Group: "webhook", Label: "Before-send webhook Enabled"},
 	{TOMLPath: "webhook.before_send.http_addr", EnvKey: "WK_WEBHOOK_BEFORE_SEND_HTTP_ADDR", Kind: kindString, Group: "webhook", Label: "Before-send webhook HTTP address", DiagnosticSensitive: true},
+	{TOMLPath: "webhook.before_send.secret", EnvKey: "WK_WEBHOOK_BEFORE_SEND_SECRET", Kind: kindString, Group: "webhook", Label: "Before-send webhook signing secret", Sensitive: true},
 	{TOMLPath: "webhook.before_send.timeout", EnvKey: "WK_WEBHOOK_BEFORE_SEND_TIMEOUT", Kind: kindDuration, Group: "webhook", Label: "Before-send webhook Timeout"},
 	{TOMLPath: "webhook.before_send.on_timeout", EnvKey: "WK_WEBHOOK_BEFORE_SEND_ON_TIMEOUT", Kind: kindString, Group: "webhook", Label: "Before-send webhook Timeout policy"},
 	{TOMLPath: "webhook.before_send.on_error", EnvKey: "WK_WEBHOOK_BEFORE_SEND_ON_ERROR", Kind: kindString, Group: "webhook", Label: "Before-send webhook Error policy"},
@@ -435,6 +437,7 @@ func supportedConfigKeysForBuilder() []string {
 		"WK_DELIVERY_EVENT_QUEUE_SIZE",
 		"WK_DELIVERY_RECIPIENT_WORKER_CONCURRENCY",
 		"WK_WEBHOOK_HTTP_ADDR",
+		"WK_WEBHOOK_SECRET",
 		"WK_WEBHOOK_FOCUS_EVENTS",
 		"WK_WEBHOOK_QUEUE_SIZE",
 		"WK_WEBHOOK_WORKERS",
@@ -447,6 +450,7 @@ func supportedConfigKeysForBuilder() []string {
 		"WK_WEBHOOK_RETRY_MAX_ATTEMPTS",
 		"WK_WEBHOOK_BEFORE_SEND_ENABLED",
 		"WK_WEBHOOK_BEFORE_SEND_HTTP_ADDR",
+		"WK_WEBHOOK_BEFORE_SEND_SECRET",
 		"WK_WEBHOOK_BEFORE_SEND_TIMEOUT",
 		"WK_WEBHOOK_BEFORE_SEND_ON_TIMEOUT",
 		"WK_WEBHOOK_BEFORE_SEND_ON_ERROR",
