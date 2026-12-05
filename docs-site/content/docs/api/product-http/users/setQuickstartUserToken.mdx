@@ -48,6 +48,10 @@ _openapi:
           device_level `integer:uint8` 0–255; default: `0`
           同类设备冲突级别；0=Slave、1=Master，省略时为 0。
 
+          device_id `string` maxLength: 128 可选的设备唯一标识（最长 128 字节）；传入后按 (uid,
+          device_flag, device_id) 独立保存 Token，单 (uid, device_flag) 上限 64
+          条，超限淘汰最旧条目。
+
           200 Mutation accepted
 
           StatusEnvelope
@@ -82,7 +86,7 @@ _openapi:
 <Callout type="warn" title="接口边界">
 
 - **调用方**：仅限受信业务后端
-- **作用域**：Token 持久化到集群；Master 设备的旧连接会在约 10 秒后按权威路由跨节点发送 DISCONNECT 并关闭。
+- **作用域**：Token 持久化到集群；传入 device_id 时按 (uid, device_flag, device_id) 独立保存（每类上限 64 条，超限淘汰最旧）；Master 设备的其他旧连接会在约 10 秒后按权威路由跨节点发送 DISCONNECT 并关闭。
 - **成功判定**：200 表示 Token 写入已完成，不表示旧连接已经关闭。
 
 </Callout>

@@ -194,6 +194,8 @@ const (
 	TableIDMQTTWill uint32 = 27
 	// TableIDMQTTStorageLedger retains non-expiring cluster capacity grants.
 	TableIDMQTTStorageLedger uint32 = 28
+	// TableIDDeviceCredential stores per-(UID, DeviceFlag, DeviceID) token credentials.
+	TableIDDeviceCredential uint32 = 29
 )
 
 const (
@@ -202,6 +204,9 @@ const (
 
 	devicePrimaryFamilyID uint16 = 0
 	devicePrimaryIndexID  uint16 = 1
+
+	deviceCredentialPrimaryFamilyID uint16 = 0
+	deviceCredentialPrimaryIndexID  uint16 = 1
 
 	channelPrimaryFamilyID    uint16 = 0
 	channelPrimaryIndexID     uint16 = 1

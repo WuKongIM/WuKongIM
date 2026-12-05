@@ -52,6 +52,11 @@ _openapi:
           device_level `integer:uint8` 0–255; default: `0` Same-category device
           conflict level; 0=Slave and 1=Master, defaulting to 0 when omitted.
 
+          device_id `string` maxLength: 128 Optional per-device identifier (up
+          to 128 bytes); stores an independent token under (uid, device_flag,
+          device_id), capped at 64 entries per (uid, device_flag) with
+          oldest-entry eviction.
+
           200 Mutation accepted
 
           StatusEnvelope
@@ -89,7 +94,7 @@ _openapi:
 <Callout type="warn" title="Operation boundary">
 
 - **Caller**: Trusted backend only
-- **Scope**: The token is persisted cluster-wide; for a Master device, matching prior sessions across the cluster receive DISCONNECT and close after about 10 seconds.
+- **Scope**: The token is persisted cluster-wide; providing device_id scopes it under (uid, device_flag, device_id) (capped at 64 entries per flag with oldest eviction); for a Master device, other matching sessions across the cluster receive DISCONNECT and close after about 10 seconds.
 - **Success**: A 200 response means the token write completed, not that old sessions are already closed.
 
 </Callout>

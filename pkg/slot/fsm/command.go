@@ -233,6 +233,8 @@ var commandDecoders = map[uint8]commandDecoder{
 	cmdTypeDeleteChannelRuntimeMeta:            decodeDeleteChannelRuntimeMeta,
 	cmdTypeCreateUser:                          decodeCreateUser,
 	cmdTypeUpsertDevice:                        decodeUpsertDevice,
+	cmdTypeUpsertDeviceCredential:              decodeUpsertDeviceCredential,
+	cmdTypeClearDeviceCredentials:              decodeClearDeviceCredentials,
 	cmdTypeAddSubscribers:                      decodeAddSubscribers,
 	cmdTypeRemoveSubscribers:                   decodeRemoveSubscribers,
 	cmdTypeAdvanceChannelRetention:             decodeAdvanceChannelRetentionThroughSeq,

@@ -77,8 +77,8 @@ export const productHTTPOperationSemantics = {
   },
   'POST /user/token': {
     scope: text(
-      'Token 持久化到集群；Master 设备的旧连接会在约 10 秒后按权威路由跨节点发送 DISCONNECT 并关闭。',
-      'The token is persisted cluster-wide; for a Master device, matching prior sessions across the cluster receive DISCONNECT and close after about 10 seconds.',
+      'Token 持久化到集群；传入 device_id 时按 (uid, device_flag, device_id) 独立保存（每类上限 64 条，超限淘汰最旧）；Master 设备的其他旧连接会在约 10 秒后按权威路由跨节点发送 DISCONNECT 并关闭。',
+      'The token is persisted cluster-wide; providing device_id scopes it under (uid, device_flag, device_id) (capped at 64 entries per flag with oldest eviction); for a Master device, other matching sessions across the cluster receive DISCONNECT and close after about 10 seconds.',
     ),
     success: text(
       '200 表示 Token 写入已完成，不表示旧连接已经关闭。',
@@ -87,16 +87,16 @@ export const productHTTPOperationSemantics = {
   },
   'POST /user/device_quit': {
     scope: text(
-      '会按权威路由跨节点在约 2 秒后向匹配在线连接发送 DISCONNECT 并关闭（即使未保存 Token 行也会踢下线）；device_flag=-1 会依次处理 APP、Web、PC。',
-      'Matching online sessions across cluster nodes receive DISCONNECT and close after about 2 seconds (even without a stored token row); device_flag=-1 processes APP, Web, and PC sequentially.',
+      '会按权威路由跨节点在约 2 秒后向匹配在线连接发送 DISCONNECT 并关闭；传入 device_id 仅吊销该设备并踢出匹配连接，传入 session_id 仅踢出该会话而不吊销 Token，两者均不传时清空该类别全部旧表及独立设备 Token；device_flag=-1 会依次处理 APP、Web、PC。',
+      'Matching online sessions across cluster nodes receive DISCONNECT and close after about 2 seconds; device_id revokes and kicks only that device, session_id kicks only that live session without revoking tokens, and omitting both clears legacy and per-device tokens for the flag; device_flag=-1 processes APP, Web, and PC sequentially.',
     ),
     atomicity: text(
       '多设备退出不是事务；较早的设备可能已退出，而较后的设备失败。',
       'Multi-device sign-out is not transactional; earlier device classes may be signed out before a later one fails.',
     ),
     success: text(
-      '目标设备不存在时仍返回 200；reason 超过 512 字节或 reason_code 超出 0–255 返回 400。',
-      'A missing stored device still returns 200; reason exceeding 512 bytes or reason_code outside 0-255 returns 400.',
+      '目标设备不存在时仍返回 200；reason 超 512 字节、device_id 超 128 字节、同时传入 device_id 与 session_id 或 reason_code 超出 0–255 返回 400。',
+      'A missing stored device still returns 200; reason > 512 bytes, device_id > 128 bytes, setting both device_id and session_id, or reason_code outside 0-255 returns 400.',
     ),
   },
   'POST /user/systemuids_add': {

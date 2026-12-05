@@ -311,6 +311,51 @@ func TestAuthenticatorFailsClosedWhenBanLookupFails(t *testing.T) {
 	}
 }
 
+func TestAuthenticatorPassesDeviceIDToVerifyDeviceToken(t *testing.T) {
+	var gotUID, gotDeviceID, gotToken string
+	var gotFlag frame.DeviceFlag
+	auth := gateway.NewWKProtoAuthenticator(gateway.WKProtoAuthOptions{
+		TokenAuthOn:       true,
+		DisableEncryption: true,
+		VerifyDeviceToken: func(uid string, deviceFlag frame.DeviceFlag, deviceID string, token string) (frame.DeviceLevel, error) {
+			gotUID, gotFlag, gotDeviceID, gotToken = uid, deviceFlag, deviceID, token
+			if deviceID == "web-2" && token == "tok-2" {
+				return frame.DeviceLevelSlave, nil
+			}
+			return 0, errors.New("invalid token")
+		},
+	})
+
+	res, err := auth.Authenticate(nil, &frame.ConnectPacket{
+		UID:        "alice",
+		DeviceFlag: frame.WEB,
+		DeviceID:   "web-2",
+		Token:      "tok-2",
+	})
+	if err != nil {
+		t.Fatalf("Authenticate() error = %v", err)
+	}
+	if res.Connack.ReasonCode != frame.ReasonSuccess {
+		t.Fatalf("ReasonCode = %v, want success", res.Connack.ReasonCode)
+	}
+	if gotUID != "alice" || gotFlag != frame.WEB || gotDeviceID != "web-2" || gotToken != "tok-2" {
+		t.Fatalf("got (%q, %v, %q, %q)", gotUID, gotFlag, gotDeviceID, gotToken)
+	}
+
+	res, err = auth.Authenticate(nil, &frame.ConnectPacket{
+		UID:        "alice",
+		DeviceFlag: frame.WEB,
+		DeviceID:   "web-2",
+		Token:      "tok-1",
+	})
+	if err != nil {
+		t.Fatalf("Authenticate(mismatch) error = %v", err)
+	}
+	if res.Connack.ReasonCode != frame.ReasonAuthFail {
+		t.Fatalf("ReasonCode(mismatch) = %v, want auth fail", res.Connack.ReasonCode)
+	}
+}
+
 func testClientPublicKey(t *testing.T) string {
 	t.Helper()
 

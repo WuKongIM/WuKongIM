@@ -99,6 +99,8 @@ func InspectScan(ctx context.Context, db *MetaDB, req InspectScanRequest) (Inspe
 		return inspectScanTable(ctx, db, req, slots, userTable, inspectUserRow)
 	case "device":
 		return inspectScanTable(ctx, db, req, slots, deviceTable, inspectDeviceRow)
+	case "device_credential":
+		return inspectScanTable(ctx, db, req, slots, deviceCredentialTable, inspectDeviceCredentialRow)
 	case "channel":
 		return inspectScanTable(ctx, db, req, slots, channelTable, inspectChannelRow)
 	case "channel_runtime_meta":
@@ -477,6 +479,17 @@ func inspectDeviceRow(device Device) InspectRow {
 		"device_flag":  device.DeviceFlag,
 		"token":        device.Token,
 		"device_level": device.DeviceLevel,
+	}
+}
+
+func inspectDeviceCredentialRow(cred DeviceCredential) InspectRow {
+	return InspectRow{
+		"uid":          cred.UID,
+		"device_flag":  cred.DeviceFlag,
+		"device_id":    cred.DeviceID,
+		"token":        cred.Token,
+		"device_level": cred.DeviceLevel,
+		"updated_at":   cred.UpdatedAt,
 	}
 }
 

@@ -149,6 +149,13 @@ func inspectCommand(cmd command) (CommandInspection, error) {
 		return userInspection("create_user", typed.user), nil
 	case *upsertDeviceCmd:
 		return deviceInspection("upsert_device", typed.device), nil
+	case *upsertDeviceCredentialCmd:
+		return deviceCredentialInspection("upsert_device_credential", typed.cred), nil
+	case *clearDeviceCredentialsCmd:
+		return simpleInspection("clear_device_credentials", map[string]any{
+			"uid":         typed.uid,
+			"device_flag": typed.deviceFlag,
+		}), nil
 	case *upsertChannelCmd:
 		return channelInspection("upsert_channel", typed.channel), nil
 	case *createChannelCmd:
@@ -331,6 +338,17 @@ func deviceInspection(commandType string, device metadb.Device) CommandInspectio
 		"device_flag":  device.DeviceFlag,
 		"token":        redactedSecret,
 		"device_level": device.DeviceLevel,
+	})
+}
+
+func deviceCredentialInspection(commandType string, cred metadb.DeviceCredential) CommandInspection {
+	return simpleInspection(commandType, map[string]any{
+		"uid":          cred.UID,
+		"device_flag":  cred.DeviceFlag,
+		"device_id":    cred.DeviceID,
+		"token":        redactedSecret,
+		"device_level": cred.DeviceLevel,
+		"updated_at":   cred.UpdatedAt,
 	})
 }
 

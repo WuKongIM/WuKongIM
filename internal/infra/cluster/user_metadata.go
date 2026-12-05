@@ -19,16 +19,25 @@ type UserMetadataScanNode interface {
 	ScanUsersSlotPage(context.Context, uint32, metadb.UserCursor, int) ([]metadb.User, metadb.UserCursor, bool, error)
 }
 
+// UserDeviceCredentialNode exposes per-device credential mutations and resolution.
+type UserDeviceCredentialNode interface {
+	UpsertDeviceCredentialMetadata(context.Context, metadb.DeviceCredential) error
+	ClearDeviceCredentialsMetadata(context.Context, string, int64) error
+	ResolveDeviceMetadata(context.Context, string, int64, string) (metadb.Device, error)
+}
+
 // UserMetadataStore adapts cluster Slot metadata to the entry-agnostic user usecase.
 type UserMetadataStore struct {
 	node     UserMetadataNode
 	scanNode UserMetadataScanNode
+	credNode UserDeviceCredentialNode
 }
 
 // NewUserMetadataStore creates a cluster-backed user metadata store.
 func NewUserMetadataStore(node UserMetadataNode) *UserMetadataStore {
 	scanNode, _ := node.(UserMetadataScanNode)
-	return &UserMetadataStore{node: node, scanNode: scanNode}
+	credNode, _ := node.(UserDeviceCredentialNode)
+	return &UserMetadataStore{node: node, scanNode: scanNode, credNode: credNode}
 }
 
 // CreateUser persists UID metadata through Slot ownership.
@@ -61,6 +70,33 @@ func (s *UserMetadataStore) GetDevice(ctx context.Context, uid string, deviceFla
 		return metadb.Device{}, metadb.ErrNotFound
 	}
 	return s.node.GetDeviceMetadata(ctx, uid, deviceFlag)
+}
+
+// UpsertDeviceCredential persists a per-(UID, DeviceFlag, DeviceID) credential through Slot ownership.
+func (s *UserMetadataStore) UpsertDeviceCredential(ctx context.Context, cred metadb.DeviceCredential) error {
+	if s == nil || s.credNode == nil {
+		return metadb.ErrNotFound
+	}
+	return s.credNode.UpsertDeviceCredentialMetadata(ctx, cred)
+}
+
+// ClearDeviceCredentials clears all per-device credentials under (UID, DeviceFlag) through Slot ownership.
+func (s *UserMetadataStore) ClearDeviceCredentials(ctx context.Context, uid string, deviceFlag int64) error {
+	if s == nil || s.credNode == nil {
+		return metadb.ErrNotFound
+	}
+	return s.credNode.ClearDeviceCredentialsMetadata(ctx, uid, deviceFlag)
+}
+
+// ResolveDevice reads authoritative CONNECT credentials for (UID, DeviceFlag, DeviceID).
+func (s *UserMetadataStore) ResolveDevice(ctx context.Context, uid string, deviceFlag int64, deviceID string) (metadb.Device, error) {
+	if s == nil {
+		return metadb.Device{}, metadb.ErrNotFound
+	}
+	if s.credNode != nil {
+		return s.credNode.ResolveDeviceMetadata(ctx, uid, deviceFlag, deviceID)
+	}
+	return s.GetDevice(ctx, uid, deviceFlag)
 }
 
 // ScanUsersSlotPage returns one user metadata page for a physical Slot.

@@ -86,6 +86,51 @@ func (n *Node) GetDeviceMetadata(ctx context.Context, uid string, deviceFlag int
 	return n.defaultSlotProxy.GetDevice(ctx, uid, deviceFlag)
 }
 
+// UpsertDeviceCredentialMetadata persists a per-(UID, DeviceFlag, DeviceID)
+// token credential through Slot ownership.
+func (n *Node) UpsertDeviceCredentialMetadata(ctx context.Context, cred metadb.DeviceCredential) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	if n == nil {
+		return ErrNotStarted
+	}
+	return n.Propose(ctx, ProposeRequest{
+		Key:     cred.UID,
+		Command: metafsm.EncodeUpsertDeviceCredentialCommand(cred),
+	})
+}
+
+// ClearDeviceCredentialsMetadata removes all per-device credentials under
+// (UID, DeviceFlag) through Slot ownership.
+func (n *Node) ClearDeviceCredentialsMetadata(ctx context.Context, uid string, deviceFlag int64) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	if n == nil {
+		return ErrNotStarted
+	}
+	return n.Propose(ctx, ProposeRequest{
+		Key:     uid,
+		Command: metafsm.EncodeClearDeviceCredentialsCommand(uid, deviceFlag),
+	})
+}
+
+// ResolveDeviceMetadata reads authoritative CONNECT credentials from the Slot
+// leader, preferring exact per-device rows before legacy (UID, DeviceFlag) rows.
+func (n *Node) ResolveDeviceMetadata(ctx context.Context, uid string, deviceFlag int64, deviceID string) (metadb.Device, error) {
+	if err := ctxErr(ctx); err != nil {
+		return metadb.Device{}, err
+	}
+	if err := n.ensureForeground(); err != nil {
+		return metadb.Device{}, err
+	}
+	if n.defaultSlotProxy == nil {
+		return metadb.Device{}, ErrNotStarted
+	}
+	return n.defaultSlotProxy.ResolveDevice(ctx, uid, deviceFlag, deviceID)
+}
+
 // BindPluginUser persists one UID-owned plugin binding through Slot ownership.
 func (n *Node) BindPluginUser(ctx context.Context, binding metadb.PluginUserBinding) error {
 	if err := ctxErr(ctx); err != nil {

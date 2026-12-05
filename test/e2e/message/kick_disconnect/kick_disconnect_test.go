@@ -50,6 +50,10 @@ type topologyReport struct {
 	TCPDeviceQuitCustom      disconnectResult  `json:"tcp_device_quit_custom"`
 	WSJSONRPCDeviceQuit      disconnectResult  `json:"ws_jsonrpc_device_quit"`
 	TCPMasterTokenKick       *disconnectResult `json:"tcp_master_token_kick,omitempty"`
+	TCPPerDeviceQuit         disconnectResult  `json:"tcp_per_device_quit"`
+	TCPPerSessionQuit        disconnectResult  `json:"tcp_per_session_quit"`
+	PerDeviceFallbackBlocked bool              `json:"per_device_fallback_blocked"`
+	SessionKickReconnectOK   bool              `json:"session_kick_reconnect_ok"`
 	ClientPkgDisconnectSeen  bool              `json:"client_pkg_disconnect_seen"`
 	ValidationRejectedCount  int               `json:"validation_rejected_count"`
 }
@@ -214,6 +218,8 @@ func runKickDisconnectMatrix(
 		{"device_flag": "app", "reason_code": -1},
 		{"device_flag": "app", "reason_code": 256},
 		{"device_flag": "app", "reason": strings.Repeat("x", 513)},
+		{"device_flag": "web", "device_id": "web-1", "session_id": 123},
+		{"device_flag": "web", "device_id": strings.Repeat("d", 129)},
 	} {
 		_, err := suite.PostJSON(ctx, "http://"+remoteNode.ManagerAddr()+"/manager/users/"+uidMgrCustom+"/kick", invalidBody, nil)
 		var statusErr *suite.HTTPStatusError
@@ -261,6 +267,8 @@ func runKickDisconnectMatrix(
 		{"uid": uidQuitDefault, "device_flag": deviceFlagWeb, "reason_code": -1},
 		{"uid": uidQuitDefault, "device_flag": deviceFlagWeb, "reason_code": 256},
 		{"uid": uidQuitDefault, "device_flag": deviceFlagWeb, "reason": strings.Repeat("y", 513)},
+		{"uid": uidQuitDefault, "device_flag": deviceFlagWeb, "device_id": "web-1", "session_id": 123},
+		{"uid": uidQuitDefault, "device_flag": deviceFlagWeb, "device_id": strings.Repeat("d", 129)},
 	} {
 		_, err := suite.PostJSON(ctx, "http://"+remoteNode.APIAddr()+"/user/device_quit", invalidBody, nil)
 		var statusErr *suite.HTTPStatusError
@@ -285,6 +293,106 @@ func runKickDisconnectMatrix(
 		result.TCPMasterTokenKick = &tokRes
 	}
 
+	// 7. Per-device independent tokens under the same device_flag + targeted device_id & session_id kicks (#1087).
+	uidPerDev := fmt.Sprintf("kick-per-dev-%d", nodeCount)
+	legacyWebTok := uidPerDev + "-legacy-shared"
+	dev1Tok := uidPerDev + "-dev1-tok"
+	dev2Tok := uidPerDev + "-dev2-tok"
+	require.NoError(t, registerDeviceToken(ctx, ownerNode.APIAddr(), uidPerDev, legacyWebTok, deviceFlagWeb, deviceLevelSlave), dumpDiagnostics())
+	require.NoError(t, registerPerDeviceToken(ctx, remoteNode.APIAddr(), uidPerDev, dev1Tok, "web-dev-1", deviceFlagWeb, deviceLevelSlave), dumpDiagnostics())
+	require.NoError(t, registerPerDeviceToken(ctx, thirdNode.APIAddr(), uidPerDev, dev2Tok, "web-dev-2", deviceFlagWeb, deviceLevelSlave), dumpDiagnostics())
+
+	// Cross-device and legacy tokens must be rejected for devices with dedicated credentials.
+	require.Equal(t, frame.ReasonAuthFail, tryRawWKProtoConnect(t, ownerNode.GatewayAddr(), uidPerDev, "web-dev-1", dev2Tok, frame.WEB, dumpDiagnostics).ReasonCode, dumpDiagnostics())
+	require.Equal(t, frame.ReasonAuthFail, tryRawWKProtoConnect(t, ownerNode.GatewayAddr(), uidPerDev, "web-dev-1", legacyWebTok, frame.WEB, dumpDiagnostics).ReasonCode, dumpDiagnostics())
+
+	// Connect all three concurrently across nodes: two per-device tokens + one legacy fallback device.
+	dev1Conn := dialRawWKProtoTCP(t, ownerNode.GatewayAddr(), uidPerDev, "web-dev-1", dev1Tok, frame.WEB, dumpDiagnostics)
+	defer func() { _ = dev1Conn.Close() }()
+	dev2Conn := dialRawWKProtoTCP(t, remoteNode.GatewayAddr(), uidPerDev, "web-dev-2", dev2Tok, frame.WEB, dumpDiagnostics)
+	defer func() { _ = dev2Conn.Close() }()
+	legacyConn := dialRawWKProtoTCP(t, thirdNode.GatewayAddr(), uidPerDev, "web-legacy", legacyWebTok, frame.WEB, dumpDiagnostics)
+	defer func() { _ = legacyConn.Close() }()
+
+	// Query /user/onlinestatus to discover device_id and session_id for web-dev-2.
+	var onlineEntries []struct {
+		UID        string `json:"uid"`
+		DeviceFlag uint8  `json:"device_flag"`
+		Online     int    `json:"online"`
+		DeviceID   string `json:"device_id"`
+		SessionID  uint64 `json:"session_id"`
+	}
+	var dev2SessionID uint64
+	require.Eventually(t, func() bool {
+		onlineEntries = nil
+		if _, err := suite.PostJSON(ctx, "http://"+ownerNode.APIAddr()+"/user/onlinestatus", []string{uidPerDev}, &onlineEntries); err != nil {
+			return false
+		}
+		foundDev1, foundDev2, foundLegacy := false, false, false
+		for _, entry := range onlineEntries {
+			if entry.UID == uidPerDev && entry.DeviceFlag == deviceFlagWeb && entry.Online == 1 {
+				switch entry.DeviceID {
+				case "web-dev-1":
+					foundDev1 = entry.SessionID != 0
+				case "web-dev-2":
+					foundDev2 = entry.SessionID != 0
+					dev2SessionID = entry.SessionID
+				case "web-legacy":
+					foundLegacy = entry.SessionID != 0
+				}
+			}
+		}
+		return foundDev1 && foundDev2 && foundLegacy && dev2SessionID != 0
+	}, 5*time.Second, 100*time.Millisecond, "expected all 3 WEB sessions with device_id and session_id in /user/onlinestatus, got %+v\n%s", onlineEntries, dumpDiagnostics())
+
+	// 7a. Kick ONLY web-dev-1 via POST /user/device_quit (cross-node).
+	_, err = suite.PostJSON(ctx, "http://"+remoteNode.APIAddr()+"/user/device_quit", map[string]any{
+		"uid":         uidPerDev,
+		"device_flag": deviceFlagWeb,
+		"device_id":   "web-dev-1",
+		"reason":      "single device revoked",
+		"reason_code": 132,
+	}, nil)
+	require.NoError(t, err, dumpDiagnostics())
+	result.TCPPerDeviceQuit = expectRawWKProtoDisconnect(t, dev1Conn, frame.ReasonCode(132), "single device revoked", 8*time.Second, dumpDiagnostics)
+
+	// Sibling devices must remain connected and responsive.
+	requireRawWKProtoPing(t, dev2Conn, 5*time.Second, dumpDiagnostics)
+	requireRawWKProtoPing(t, legacyConn, 5*time.Second, dumpDiagnostics)
+
+	// Revoked web-dev-1 must fail with both its old token AND the legacy shared token (no fallback bypass).
+	require.Equal(t, frame.ReasonAuthFail, tryRawWKProtoConnect(t, ownerNode.GatewayAddr(), uidPerDev, "web-dev-1", dev1Tok, frame.WEB, dumpDiagnostics).ReasonCode, dumpDiagnostics())
+	require.Equal(t, frame.ReasonAuthFail, tryRawWKProtoConnect(t, ownerNode.GatewayAddr(), uidPerDev, "web-dev-1", legacyWebTok, frame.WEB, dumpDiagnostics).ReasonCode, dumpDiagnostics())
+	result.PerDeviceFallbackBlocked = true
+
+	// 7b. Kick ONLY web-dev-2's live session via session_id (omitted device_flag, cross-node).
+	_, err = suite.PostJSON(ctx, "http://"+ownerNode.APIAddr()+"/user/device_quit", map[string]any{
+		"uid":         uidPerDev,
+		"session_id":  fmt.Sprintf("%d", dev2SessionID),
+		"reason":      "session evicted",
+		"reason_code": 133,
+	}, nil)
+	require.NoError(t, err, dumpDiagnostics())
+	result.TCPPerSessionQuit = expectRawWKProtoDisconnect(t, dev2Conn, frame.ReasonCode(133), "session evicted", 8*time.Second, dumpDiagnostics)
+	requireRawWKProtoPing(t, legacyConn, 5*time.Second, dumpDiagnostics)
+
+	// Session-only kick must NOT revoke web-dev-2's durable token.
+	dev2Reconnected := dialRawWKProtoTCP(t, remoteNode.GatewayAddr(), uidPerDev, "web-dev-2", dev2Tok, frame.WEB, dumpDiagnostics)
+	defer func() { _ = dev2Reconnected.Close() }()
+	requireRawWKProtoPing(t, dev2Reconnected, 5*time.Second, dumpDiagnostics)
+	result.SessionKickReconnectOK = true
+
+	// 7c. Flag-wide device_quit clears both legacy and remaining per-device credentials.
+	_, err = suite.PostJSON(ctx, "http://"+thirdNode.APIAddr()+"/user/device_quit", map[string]any{
+		"uid":         uidPerDev,
+		"device_flag": deviceFlagWeb,
+	}, nil)
+	require.NoError(t, err, dumpDiagnostics())
+	_ = expectRawWKProtoDisconnect(t, dev2Reconnected, frame.ReasonConnectKick, "", 8*time.Second, dumpDiagnostics)
+	_ = expectRawWKProtoDisconnect(t, legacyConn, frame.ReasonConnectKick, "", 8*time.Second, dumpDiagnostics)
+	require.Equal(t, frame.ReasonAuthFail, tryRawWKProtoConnect(t, ownerNode.GatewayAddr(), uidPerDev, "web-dev-2", dev2Tok, frame.WEB, dumpDiagnostics).ReasonCode, dumpDiagnostics())
+	require.Equal(t, frame.ReasonAuthFail, tryRawWKProtoConnect(t, ownerNode.GatewayAddr(), uidPerDev, "web-legacy", legacyWebTok, frame.WEB, dumpDiagnostics).ReasonCode, dumpDiagnostics())
+
 	return result
 }
 
@@ -294,6 +402,17 @@ func registerDeviceToken(ctx context.Context, apiAddr, uid, token string, device
 		"token":        token,
 		"device_flag":  deviceFlag,
 		"device_level": deviceLevel,
+	}, nil)
+	return err
+}
+
+func registerPerDeviceToken(ctx context.Context, apiAddr, uid, token, deviceID string, deviceFlag, deviceLevel uint8) error {
+	_, err := suite.PostJSON(ctx, "http://"+apiAddr+"/user/token", map[string]any{
+		"uid":          uid,
+		"token":        token,
+		"device_flag":  deviceFlag,
+		"device_level": deviceLevel,
+		"device_id":    deviceID,
 	}, nil)
 	return err
 }

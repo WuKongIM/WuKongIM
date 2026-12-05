@@ -60,6 +60,12 @@ _openapi:
           online `integer` const: `1` Fixed at 1 to indicate that this route is
           online.
 
+          device_id `string` — Device identifier of the active session when
+          present.
+
+          session_id `integer:uint64` 0–∞ Unique live Session ID when present
+          (can be passed to /user/device_quit for session-scoped kicks).
+
           400 Input, validation, dependency, or downstream error
 
           CompatibilityError

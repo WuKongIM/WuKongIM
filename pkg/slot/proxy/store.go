@@ -326,3 +326,28 @@ func (s *Store) GetDevice(ctx context.Context, uid string, deviceFlag int64) (me
 	hashSlot := hashSlotForKey(s.cluster, uid)
 	return s.getDeviceAuthoritative(ctx, slotID, hashSlot, uid, deviceFlag)
 }
+
+// UpsertDeviceCredential persists a per-(UID, DeviceFlag, DeviceID) credential through Slot ownership.
+func (s *Store) UpsertDeviceCredential(ctx context.Context, cred metadb.DeviceCredential) error {
+	slotID := s.cluster.SlotForKey(cred.UID)
+	hashSlot := hashSlotForKey(s.cluster, cred.UID)
+	cmd := metafsm.EncodeUpsertDeviceCredentialCommand(cred)
+	return proposeWithHashSlot(ctx, s.cluster, slotID, hashSlot, cmd)
+}
+
+// ClearDeviceCredentials removes all per-device credentials under (UID, DeviceFlag) through Slot ownership.
+func (s *Store) ClearDeviceCredentials(ctx context.Context, uid string, deviceFlag int64) error {
+	slotID := s.cluster.SlotForKey(uid)
+	hashSlot := hashSlotForKey(s.cluster, uid)
+	cmd := metafsm.EncodeClearDeviceCredentialsCommand(uid, deviceFlag)
+	return proposeWithHashSlot(ctx, s.cluster, slotID, hashSlot, cmd)
+}
+
+// ResolveDevice authoritatively resolves CONNECT credentials for (UID, DeviceFlag, DeviceID),
+// preferring an exact per-device credential (including empty-token revocations) before
+// falling back to the legacy (UID, DeviceFlag) row when absent.
+func (s *Store) ResolveDevice(ctx context.Context, uid string, deviceFlag int64, deviceID string) (metadb.Device, error) {
+	slotID := s.cluster.SlotForKey(uid)
+	hashSlot := hashSlotForKey(s.cluster, uid)
+	return s.resolveDeviceAuthoritative(ctx, slotID, hashSlot, uid, deviceFlag, deviceID)
+}

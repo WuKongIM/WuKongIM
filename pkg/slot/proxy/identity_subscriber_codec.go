@@ -17,6 +17,7 @@ const (
 	identityRPCGetUserID byte = iota + 1
 	identityRPCGetDeviceID
 	identityRPCScanUsersPageID
+	identityRPCResolveDeviceID
 )
 
 // encodeIdentityRPCRequestBinary encodes identity lookups without JSON reflection.
@@ -25,7 +26,7 @@ func encodeIdentityRPCRequestBinary(req identityRPCRequest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	dst := make([]byte, 0, len(identityRPCRequestMagic)+len(req.UID)+32)
+	dst := make([]byte, 0, len(identityRPCRequestMagic)+len(req.UID)+len(req.DeviceID)+32)
 	dst = append(dst, identityRPCRequestMagic[:]...)
 	dst = append(dst, opID)
 	dst = runtimeMetaAppendUvarint(dst, req.SlotID)
@@ -33,6 +34,9 @@ func encodeIdentityRPCRequestBinary(req identityRPCRequest) ([]byte, error) {
 	dst = runtimeMetaAppendVarint(dst, req.DeviceFlag)
 	dst = runtimeMetaAppendString(dst, req.After.UID)
 	dst = runtimeMetaAppendVarint(dst, int64(req.Limit))
+	if req.Op == identityRPCResolveDevice {
+		dst = runtimeMetaAppendString(dst, req.DeviceID)
+	}
 	return dst, nil
 }
 
@@ -65,6 +69,11 @@ func decodeIdentityRPCRequest(body []byte) (identityRPCRequest, error) {
 	}
 	if req.Limit, offset, err = runtimeMetaReadInt(body, offset, "identity user scan limit"); err != nil {
 		return identityRPCRequest{}, err
+	}
+	if op == identityRPCResolveDevice {
+		if req.DeviceID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+			return identityRPCRequest{}, err
+		}
 	}
 	if offset != len(body) {
 		return identityRPCRequest{}, fmt.Errorf("metastore: trailing identity request bytes")
@@ -135,6 +144,8 @@ func identityOpID(op string) (byte, error) {
 		return identityRPCGetDeviceID, nil
 	case identityRPCScanUsersPage:
 		return identityRPCScanUsersPageID, nil
+	case identityRPCResolveDevice:
+		return identityRPCResolveDeviceID, nil
 	default:
 		return 0, fmt.Errorf("metastore: unknown identity rpc op %q", op)
 	}
@@ -148,6 +159,8 @@ func identityOpFromID(op byte) (string, error) {
 		return identityRPCGetDevice, nil
 	case identityRPCScanUsersPageID:
 		return identityRPCScanUsersPage, nil
+	case identityRPCResolveDeviceID:
+		return identityRPCResolveDevice, nil
 	default:
 		return "", fmt.Errorf("metastore: unknown identity rpc op id %d", op)
 	}
