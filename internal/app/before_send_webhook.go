@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	webhookinfra "github.com/WuKongIM/WuKongIM/internal/infra/webhook"
@@ -17,6 +18,9 @@ type BeforeSendWebhookConfig struct {
 	// HTTPAddr is the HTTP(S) endpoint called with event=msg.before_send.
 	// Userinfo and fragments are forbidden; diagnostic projections redact the URL.
 	HTTPAddr string
+	// Secret optionally enables HMAC-SHA256 signing for msg.before_send callbacks.
+	// When empty, wiring inherits WebhookConfig.Secret if configured.
+	Secret string
 	// Timeout bounds one callback; zero uses 500ms. The send deadline still wins.
 	Timeout time.Duration
 	// OnTimeout selects allow or deny for callback timeout, defaulting to deny.
@@ -52,6 +56,9 @@ func validateBeforeSendWebhookConfig(cfg BeforeSendWebhookConfig) error {
 	if (cfg.OnTimeout != "allow" && cfg.OnTimeout != "deny") || (cfg.OnError != "allow" && cfg.OnError != "deny") {
 		return fmt.Errorf("%w: webhook.before_send policies must be allow or deny", ErrInvalidConfig)
 	}
+	if cfg.Secret != "" && strings.TrimSpace(cfg.Secret) == "" {
+		return fmt.Errorf("%w: webhook.before_send.secret must not be whitespace-only", ErrInvalidConfig)
+	}
 	if cfg.Enabled || cfg.HTTPAddr != "" {
 		if _, err := webhookinfra.NewBeforeSendClient(cfg.HTTPAddr, nil); err != nil {
 			return fmt.Errorf("%w: %s", ErrInvalidConfig, err)
@@ -65,7 +72,11 @@ func (a *App) wireBeforeSendWebhook() error {
 	if !cfg.Enabled || a.beforeSendWebhook != nil {
 		return nil
 	}
-	client, err := webhookinfra.NewBeforeSendClient(cfg.HTTPAddr, nil)
+	secret := cfg.Secret
+	if secret == "" {
+		secret = a.cfg.Webhook.Secret
+	}
+	client, err := webhookinfra.NewBeforeSendClient(cfg.HTTPAddr, nil, webhookinfra.WithBeforeSendSecret(secret))
 	if err != nil {
 		return err
 	}

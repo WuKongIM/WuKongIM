@@ -468,10 +468,11 @@ describe('protocol surface contracts', () => {
       successStatus: 200,
     });
 
-    const [types, mapper, sender, runtime, config, offline, presence] = await Promise.all([
+    const [types, mapper, sender, signature, runtime, config, offline, presence] = await Promise.all([
       Promise.all([source('internal/runtime/webhook/types.go'), source('internal/infra/webhook/before_send.go')]).then((parts) => parts.join('\n')),
       source('internal/runtime/webhook/mapper.go'),
       source('internal/runtime/webhook/sender.go'),
+      source('internal/runtime/webhook/signature.go'),
       source('internal/runtime/webhook/runtime.go'),
       source('internal/app/config.go'),
       source('internal/runtime/channelappend/offline.go'),
@@ -492,6 +493,9 @@ describe('protocol surface contracts', () => {
     expect(sender).toContain('query.Set("event", req.Event)');
     expect(sender).toContain('query := target.Query()');
     expect(sender).toContain('httpReq.Header.Set("Content-Type", "application/json")');
+    expect(sender).toContain('ApplySignatureHeaders(httpReq.Header, s.secret, req.Body, s.now())');
+    expect(signature).toContain('HeaderTimestamp = "X-WK-Timestamp"');
+    expect(signature).toContain('HeaderSignature = "X-WK-Signature"');
     expect([...sender.matchAll(/httpReq\.Header\.Set\("([^"]+)"/gu)].map((match) => match[1])).toEqual([
       'Content-Type',
     ]);
@@ -563,7 +567,8 @@ describe('protocol surface contracts', () => {
     expect(payloads).toContain('message_idstr');
     expect(payloads).toContain('compress_to_uids');
     expect(reliability).toContain('For asynchronous notifications, only HTTP `200`');
-    expect(reliability).toContain('no signature');
+    expect(reliability).toContain('X-WK-Timestamp');
+    expect(reliability).toContain('X-WK-Signature');
     expect(guideZh).toContain('UID Owner 当前节点');
     expect(guideZh).toContain('从右侧取最后五个数字段');
     expect(guideEn).toContain("UID owner's current node only");

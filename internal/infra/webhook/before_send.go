@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"time"
 
+	runtimewebhook "github.com/WuKongIM/WuKongIM/internal/runtime/webhook"
 	"github.com/WuKongIM/WuKongIM/internal/usecase/message"
 )
 
@@ -18,16 +20,37 @@ const EventBeforeSend = "msg.before_send"
 // BeforeSendResponseMaxBytes bounds JSON decoding, including the Base64 payload.
 const BeforeSendResponseMaxBytes = 64 << 10
 
+// BeforeSendClientOption configures optional BeforeSendClient behavior.
+type BeforeSendClientOption func(*BeforeSendClient)
+
+// WithBeforeSendSecret enables optional HMAC-SHA256 signing headers on before-send callbacks.
+func WithBeforeSendSecret(secret string) BeforeSendClientOption {
+	return func(c *BeforeSendClient) {
+		c.secret = secret
+	}
+}
+
+// WithBeforeSendClock overrides the timestamp clock used when computing signatures in tests.
+func WithBeforeSendClock(now func() time.Time) BeforeSendClientOption {
+	return func(c *BeforeSendClient) {
+		if now != nil {
+			c.now = now
+		}
+	}
+}
+
 // BeforeSendClient performs a single HTTP callback without redirects or retries.
 // The caller owns the deadline, concurrency limit, and business failure policy.
 type BeforeSendClient struct {
 	target string
+	secret string
+	now    func() time.Time
 	client *http.Client
 }
 
 // NewBeforeSendClient validates the configured endpoint and isolates client policy.
 // A supplied transport is useful for deterministic tests and managed connections.
-func NewBeforeSendClient(addr string, transport http.RoundTripper) (*BeforeSendClient, error) {
+func NewBeforeSendClient(addr string, transport http.RoundTripper, opts ...BeforeSendClientOption) (*BeforeSendClient, error) {
 	target, err := url.Parse(addr)
 	if err != nil || target == nil || (target.Scheme != "http" && target.Scheme != "https") ||
 		target.Hostname() == "" || target.User != nil || target.Fragment != "" {
@@ -36,13 +59,20 @@ func NewBeforeSendClient(addr string, transport http.RoundTripper) (*BeforeSendC
 	query := target.Query()
 	query.Set("event", EventBeforeSend)
 	target.RawQuery = query.Encode()
-	return &BeforeSendClient{
+	c := &BeforeSendClient{
 		target: target.String(),
+		now:    time.Now,
 		client: &http.Client{
 			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-	}, nil
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c, nil
 }
 
 // BeforeSend encodes an uncommitted message and strictly decodes an explicit decision.
@@ -64,6 +94,7 @@ func (c *BeforeSendClient) BeforeSend(ctx context.Context, req message.BeforeSen
 		return message.BeforeSendDecision{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	runtimewebhook.ApplySignatureHeaders(httpReq.Header, c.secret, body, c.now())
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
 		return message.BeforeSendDecision{}, err

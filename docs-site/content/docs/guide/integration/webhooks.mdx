@@ -38,7 +38,7 @@ go run .
 
 异步通知则由业务实现接收端：验证来源、解析 `event`，对已收到的事件持久化去重后返回 HTTP `200`。
 
-**回调没有内置签名或共享密钥 Header。** 先通过 HTTPS、私网、服务网格或受保护代理建立来源信任；客户端 Token 鉴权不等于业务回调鉴权。
+**生产环境建议同时启用签名校验与网络防护。** 配置 `webhook.secret`（或独立的 `webhook.before_send.secret`）后，服务端会自动附带 `X-WK-Timestamp` 与 `X-WK-Signature`（`sha256=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>`）；并结合 HTTPS、来源 IP 白名单、私网或受保护代理建立纵深信任（客户端 Token 鉴权不等于业务回调鉴权）。
 
 Go 示例只监听同机回环地址。另一主机或容器里的 `127.0.0.1` 指向它自身；跨环境接入需使用可达的可信端点。
 
@@ -51,17 +51,21 @@ Go 示例只监听同机回环地址。另一主机或容器里的 `127.0.0.1` �
 [webhook.before_send]
 enabled = true
 http_addr = "https://business.example.com/im/webhook"
+# 留空时若已配置 webhook.secret 则自动继承；均留空则不发送签名头。
+secret = "replace-with-strong-before-send-secret"
 timeout = "500ms"
 on_timeout = "deny"
 on_error = "deny"
 max_in_flight = 256
 ```
 
-对应环境变量为 `WK_WEBHOOK_BEFORE_SEND_ENABLED`、`WK_WEBHOOK_BEFORE_SEND_HTTP_ADDR`、`WK_WEBHOOK_BEFORE_SEND_TIMEOUT`、`WK_WEBHOOK_BEFORE_SEND_ON_TIMEOUT`、`WK_WEBHOOK_BEFORE_SEND_ON_ERROR`、`WK_WEBHOOK_BEFORE_SEND_MAX_IN_FLIGHT`；环境变量覆盖 TOML。URL 必须为 HTTP(S)，不能包含 userinfo 或 fragment。
+对应环境变量为 `WK_WEBHOOK_BEFORE_SEND_ENABLED`、`WK_WEBHOOK_BEFORE_SEND_HTTP_ADDR`、`WK_WEBHOOK_BEFORE_SEND_SECRET`、`WK_WEBHOOK_BEFORE_SEND_TIMEOUT`、`WK_WEBHOOK_BEFORE_SEND_ON_TIMEOUT`、`WK_WEBHOOK_BEFORE_SEND_ON_ERROR`、`WK_WEBHOOK_BEFORE_SEND_MAX_IN_FLIGHT`；环境变量覆盖 TOML。URL 必须为 HTTP(S)，不能包含 userinfo 或 fragment。
 
 ```http
 POST /im/webhook?event=msg.before_send
 Content-Type: application/json
+X-WK-Timestamp: 1765000123
+X-WK-Signature: sha256=<hmac-sha256-hex>
 ```
 
 ```json
@@ -101,7 +105,7 @@ Content-Type: application/json
 
 客户端重试可能再次回调。业务端应按发送者、源频道、`client_msg_no` 做幂等；需要重试关联的调用方必须提供稳定且非空的 `client_msg_no`。业务放行不代表随后一定提交成功，不应仅凭此回调完成不可逆扣费等业务事务。NoPersist 和 SyncOnce 同样经过回调，但保留各自的投递、存储语义。
 
-监控 `wukongim_webhook_before_send_total{result}` 和 `wukongim_webhook_before_send_duration_seconds{result}`，区分 `allow`、`reject`、`timeout_allow`、`timeout_deny`、`error_allow`、`error_deny`、`overloaded`、`invalid_request`、`canceled`。指标不包含 UID、频道、回调地址或消息内容。当前只发送 Content-Type，无内置签名或鉴权头；应通过受控网络或代理建立业务端对回调来源的信任。
+监控 `wukongim_webhook_before_send_total{result}` 和 `wukongim_webhook_before_send_duration_seconds{result}`，区分 `allow`、`reject`、`timeout_allow`、`timeout_deny`、`error_allow`、`error_deny`、`overloaded`、`invalid_request`、`canceled`。指标不包含 UID、频道、回调地址或消息内容。配置 `webhook.before_send.secret`（或继承 `webhook.secret`）后请求携带 `X-WK-Timestamp` 与 `X-WK-Signature`，并建议配合 HTTPS 与来源 IP 白名单建立来源信任。
 
 </details>
 
@@ -113,6 +117,8 @@ Content-Type: application/json
 ```toml
 [webhook]
 http_addr = "https://events.example.com/wukongim"
+# 可选：配置非空密钥后，请求附带 X-WK-Timestamp 与 X-WK-Signature（HMAC-SHA256）。
+secret = "replace-with-strong-webhook-secret"
 # 空数组默认启用 msg.notify、msg.offline、user.onlinestatus；
 # 需要携带断开原因与踢出码的结构化 JSON 事件时显式加入 user.session.status。
 focus_events = ["msg.notify", "msg.offline", "user.onlinestatus"]
@@ -122,11 +128,30 @@ request_timeout = "5s"
 retry_max_attempts = 3
 ```
 
-服务端会把事件名放在查询参数中：
+服务端会把事件名放在查询参数中（配置 `secret` 后附带签名头）：
 
 ```text
 POST https://events.example.com/wukongim?event=msg.notify
 Content-Type: application/json
+X-WK-Timestamp: 1765000123
+X-WK-Signature: sha256=<hmac-sha256-hex>
+```
+
+接收端使用原始请求体字节按 `timestamp + "." + rawBody` 验证签名，并检查时间戳窗口（如 ±300 秒）：
+
+```go
+func verifyWebhookSignature(secret, ts, sig string, rawBody []byte) bool {
+	unixSec, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil || math.Abs(time.Since(time.Unix(unixSec, 0)).Seconds()) > 300 {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(ts))
+	mac.Write([]byte{'.'})
+	mac.Write(rawBody)
+	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(sig), []byte(expected))
+}
 ```
 
 只有 HTTP 200 被视为成功。连接错误、超时或其他状态码会在本次内存任务中有限重试。
