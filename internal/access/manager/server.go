@@ -289,6 +289,11 @@ func New(opts Options) *Server {
 		logger:          opts.Logger,
 	}
 	if srv.auth.enabled() {
+		if srv.auth.usesKnownExampleJWTSecret() {
+			srv.httpLogger().Warn("manager jwt_secret matches a published example default; configure a unique random secret before production use",
+				wklog.Event("internal.access.manager.insecure_jwt_secret"),
+			)
+		}
 		engine.Use(srv.restoreMaintenanceGate())
 	}
 	srv.registerRoutes()

@@ -48,7 +48,9 @@ remote node read or action
   and registers only the status endpoint. Other management and MCP requests return 403.
 - With authentication enabled, `GET /manager/login` publicly returns only the
   configured `guest` credentials with `Cache-Control: no-store`; POST performs
-  login. Protected Manager routes use their declared resource permission.
+  login using constant-time password verification, and server initialization
+  emits a redacted warning (`internal.access.manager.insecure_jwt_secret`) if
+  `manager.jwt_secret` matches a published example or legacy default. Protected Manager routes use their declared resource permission.
   Backup writes, restore, and MCP administration fail closed when
   authentication is disabled.
 - Restore requires exact `cluster.restore:w`; wildcard permission is
