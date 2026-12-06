@@ -62,10 +62,11 @@ type batchCommitState struct {
 	migrationTasks map[string]migrationTaskOverlay
 	subscriberRows map[string]bool
 	// subscriberDeletes bounds range tombstones to channels touched by this batch.
-	subscriberDeletes   [][]byte
-	subscriberSequences map[HashSlot]uint64
-	channelPublishes    map[string]Channel
-	channelDeletes      map[string]struct{}
+	subscriberDeletes      [][]byte
+	subscriberSequences    map[HashSlot]uint64
+	channelPublishes       map[string]Channel
+	channelDeletes         map[string]struct{}
+	deviceCredentialGroups map[deviceCredentialGroupKey]map[string]DeviceCredential
 }
 
 type tableRowOverlay struct {

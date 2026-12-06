@@ -34,9 +34,10 @@ type WKProtoAuthOptions struct {
 	NodeID            uint64
 	Now               func() time.Time
 
-	IsVisitor   func(uid string) bool
-	VerifyToken func(uid string, deviceFlag frame.DeviceFlag, token string) (frame.DeviceLevel, error)
-	IsBanned    func(uid string) (bool, error)
+	IsVisitor         func(uid string) bool
+	VerifyToken       func(uid string, deviceFlag frame.DeviceFlag, token string) (frame.DeviceLevel, error)
+	VerifyDeviceToken func(uid string, deviceFlag frame.DeviceFlag, deviceID string, token string) (frame.DeviceLevel, error)
+	IsBanned          func(uid string) (bool, error)
 }
 
 func NewWKProtoAuthenticator(opts WKProtoAuthOptions) Authenticator {
@@ -61,13 +62,21 @@ func NewWKProtoAuthenticator(opts WKProtoAuthOptions) Authenticator {
 
 		deviceLevel := frame.DeviceLevelSlave
 		if opts.TokenAuthOn && !isVisitor(opts.IsVisitor, connect.UID) {
-			if connect.Token == "" || opts.VerifyToken == nil {
+			if connect.Token == "" || (opts.VerifyDeviceToken == nil && opts.VerifyToken == nil) {
 				return &AuthResult{
 					Connack: &frame.ConnackPacket{ReasonCode: frame.ReasonAuthFail},
 				}, nil
 			}
 
-			level, err := opts.VerifyToken(connect.UID, connect.DeviceFlag, connect.Token)
+			var (
+				level frame.DeviceLevel
+				err   error
+			)
+			if opts.VerifyDeviceToken != nil {
+				level, err = opts.VerifyDeviceToken(connect.UID, connect.DeviceFlag, connect.DeviceID, connect.Token)
+			} else {
+				level, err = opts.VerifyToken(connect.UID, connect.DeviceFlag, connect.Token)
+			}
 			if err != nil {
 				return &AuthResult{
 					Connack: &frame.ConnackPacket{ReasonCode: frame.ReasonAuthFail},

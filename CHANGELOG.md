@@ -6,9 +6,17 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+### 🚀 New Features / 新功能
+
+- Support independent per-device tokens under the same `device_flag` and targeted per-device / per-session kicking across Product HTTP and Manager APIs (Fixes [#1087](https://github.com/WuKongIM/WuKongIM/issues/1087)). `POST /user/token` now accepts an optional `device_id` (up to 128 bytes) stored in the new `device_credential` metadata table (capped at 64 entries per `(uid, device_flag)` with deterministic oldest-`updated_at` eviction); Gateway `CONNECT` resolves exact `(uid, device_flag, device_id)` rows first—treating empty-token revocations as authoritative denials without falling back to legacy shared `(uid, device_flag)` tokens—and falls back to legacy rows only when no per-device row exists. `POST /user/device_quit` and `POST /manager/users/:uid/kick` accept mutually exclusive optional `device_id` (revoking only that device via a blank-token tombstone and kicking matching sessions cluster-wide) or `session_id` (kicking only that exact live session without revoking durable tokens), and `POST /user/onlinestatus` now exposes optional `device_id` and `session_id` fields on active sessions. / 支持同一 `device_flag` 下多台设备使用独立 Token 及按设备 / 会话精准踢下线（修复 [#1087](https://github.com/WuKongIM/WuKongIM/issues/1087)）：`POST /user/token` 新增可选 `device_id`（上限 128 字节），写入新增的 `device_credential` 元数据表（单 `(uid, device_flag)` 上限 64 条，超限按最旧 `updated_at` 确定性淘汰）；Gateway `CONNECT` 校验优先查 `(uid, device_flag, device_id)`，命中已置空吊销行直接拒绝且不回退旧共享 Token，仅在无独立行时回退兼容旧表；`POST /user/device_quit` 与 `POST /manager/users/:uid/kick` 新增互斥的可选 `device_id`（置空吊销该设备 Token 并全集群精准踢出对应会话）与 `session_id`（仅全集群踢出该精确会话、不吊销持久化凭证）；`POST /user/onlinestatus` 同步向后兼容地返回可选 `device_id` 与 `session_id`。
+
 ### 🔒 Security / 安全
 
 - Harden Manager authentication by comparing login passwords in constant time and emitting a startup warning (`internal.access.manager.insecure_jwt_secret`, without logging the secret value) whenever `manager.auth_on` is enabled with a published example or legacy default `manager.jwt_secret`, along with explicit production warnings in example configs (related to [#1051](https://github.com/WuKongIM/WuKongIM/issues/1051)). / 加固 Manager 认证：登录密码比对改为常量时间比较，并在启用 `manager.auth_on` 且 `manager.jwt_secret` 仍使用公开示例值或历史默认值时打印脱敏启动告警（`internal.access.manager.insecure_jwt_secret`），同时在示例配置中补充生产环境替换提示（关联 [#1051](https://github.com/WuKongIM/WuKongIM/issues/1051)）。
+
+### ⬆️ Upgrade Notes / 升级说明
+
+- Upgrade all cluster nodes before issuing `device_id`-scoped tokens via `POST /user/token` or per-device revocations via `POST /user/device_quit` so every Slot leader recognizes the new `device_credential` FSM commands (`83`/`84`) and `resolve_device` identity RPC. / 使用带 `device_id` 的 `POST /user/token` 或按设备吊销的 `POST /user/device_quit` 前，请先完成集群全部节点滚动升级，以确保各分片主节点均支持新增的 `device_credential` FSM 命令（`83`/`84`）与 `resolve_device` 身份查询 RPC。
 
 ### 🐛 Bug Fixes / 问题修复
 

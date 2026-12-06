@@ -33,14 +33,21 @@ _openapi:
 
           DeviceQuitRequest
 
-          设备退出参数；入口保留 uid/device_flag 旧式弱校验，并对可选 reason/reason_code 做边界校验。
+          设备退出参数；支持按整类 device_flag、按单个 device_id（置空吊销并防回退旧共享 Token）或按单个
+          session_id（仅踢连接不吊销凭证）下线。
 
           additionalProperties true
 
           uid `string` default: `""` 要退出设备的用户 ID；入口本身不校验空值。
 
           device_flag `integer` default: `0` 要退出的设备类别；-1 同时选择 APP、Web 与
-          PC，其他整数在用例层转为 uint8。
+          PC，其他整数在用例层转为 uint8；仅传 session_id 且省略本字段时跨设备类别匹配该会话。
+
+          device_id `string` maxLength: 128 可选的目标设备标识（最长 128 字节，与 session_id
+          互斥）；将置空吊销该设备 Token 并全集群踢出其在线连接。
+
+          session_id `integer:uint64` | `string` — 可选的精确在线会话 ID（uint64
+          整数或十进制字符串，与 device_id 互斥）；仅踢出该活跃连接，不吊销持久化 Token。
 
           reason `string` maxLength: 512 可选的 DISCONNECT 下线原因说明，最大长度 512 字节。
 
@@ -81,9 +88,9 @@ _openapi:
 <Callout type="warn" title="接口边界">
 
 - **调用方**：仅限受保护的运维边界
-- **作用域**：会按权威路由跨节点在约 2 秒后向匹配在线连接发送 DISCONNECT 并关闭（即使未保存 Token 行也会踢下线）；device_flag=-1 会依次处理 APP、Web、PC。
+- **作用域**：会按权威路由跨节点在约 2 秒后向匹配在线连接发送 DISCONNECT 并关闭；传入 device_id 仅吊销该设备并踢出匹配连接，传入 session_id 仅踢出该会话而不吊销 Token，两者均不传时清空该类别全部旧表及独立设备 Token；device_flag=-1 会依次处理 APP、Web、PC。
 - **原子性**：多设备退出不是事务；较早的设备可能已退出，而较后的设备失败。
-- **成功判定**：目标设备不存在时仍返回 200；reason 超过 512 字节或 reason_code 超出 0–255 返回 400。
+- **成功判定**：目标设备不存在时仍返回 200；reason 超 512 字节、device_id 超 128 字节、同时传入 device_id 与 session_id 或 reason_code 超出 0–255 返回 400。
 
 </Callout>
 

@@ -25,6 +25,36 @@ func (a *App) UpdateToken(ctx context.Context, cmd UpdateTokenCommand) error {
 	if a == nil || a.users == nil {
 		return ErrUserStoreRequired
 	}
+	deviceID := strings.TrimSpace(cmd.DeviceID)
+	if deviceID != "" {
+		if a.deviceCredentials == nil {
+			return ErrDeviceCredentialStoreRequired
+		}
+		if _, err := a.users.GetUser(ctx, cmd.UID); errors.Is(err, metadb.ErrNotFound) {
+			if createErr := a.users.CreateUser(ctx, metadb.User{UID: cmd.UID}); createErr != nil && !errors.Is(createErr, metadb.ErrAlreadyExists) {
+				return createErr
+			}
+		} else if err != nil {
+			return err
+		}
+		if err := a.deviceCredentials.UpsertDeviceCredential(ctx, metadb.DeviceCredential{
+			UID:         cmd.UID,
+			DeviceFlag:  int64(cmd.DeviceFlag),
+			DeviceID:    deviceID,
+			Token:       cmd.Token,
+			DeviceLevel: int64(cmd.DeviceLevel),
+			UpdatedAt:   a.nowMS(),
+		}); err != nil {
+			return err
+		}
+		if cmd.DeviceLevel == protocolmeta.DeviceLevelMaster {
+			a.kickMatchingSessions(ctx, cmd.UID, kickFilter{
+				flags:           map[uint8]struct{}{uint8(cmd.DeviceFlag): {}},
+				excludeDeviceID: deviceID,
+			}, updateTokenCloseDelay, 0, updateTokenKickReason)
+		}
+		return nil
+	}
 	if a.devices == nil {
 		return ErrDeviceStoreRequired
 	}
@@ -49,7 +79,7 @@ func (a *App) UpdateToken(ctx context.Context, cmd UpdateTokenCommand) error {
 	return nil
 }
 
-// VerifyToken validates one CONNECT credential against durable UID/device metadata.
+// VerifyToken validates one CONNECT credential against legacy durable (UID, DeviceFlag) metadata.
 func (a *App) VerifyToken(ctx context.Context, uid string, deviceFlag protocolmeta.DeviceFlag, token string) (protocolmeta.DeviceLevel, error) {
 	if a == nil || a.deviceReader == nil {
 		return 0, ErrDeviceStoreRequired
@@ -73,15 +103,90 @@ func (a *App) VerifyToken(ctx context.Context, uid string, deviceFlag protocolme
 	return protocolmeta.DeviceLevel(device.DeviceLevel), nil
 }
 
+// VerifyDeviceToken validates one CONNECT credential against authoritative
+// per-device metadata when present, falling back to legacy (UID, DeviceFlag)
+// metadata only when no per-device row (including revoked tombstones) exists.
+func (a *App) VerifyDeviceToken(ctx context.Context, uid string, deviceFlag protocolmeta.DeviceFlag, deviceID string, token string) (protocolmeta.DeviceLevel, error) {
+	if a == nil {
+		return 0, ErrDeviceStoreRequired
+	}
+	if token == "" {
+		return 0, ErrInvalidToken
+	}
+	trimmedDeviceID := strings.TrimSpace(deviceID)
+	if trimmedDeviceID == "" || a.deviceCredentialResolver == nil {
+		return a.VerifyToken(ctx, uid, deviceFlag, token)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	device, err := a.deviceCredentialResolver.ResolveDevice(ctx, uid, int64(deviceFlag), trimmedDeviceID)
+	if errors.Is(err, metadb.ErrNotFound) {
+		return 0, ErrInvalidToken
+	}
+	if err != nil {
+		return 0, err
+	}
+	if device.Token == "" || subtle.ConstantTimeCompare([]byte(device.Token), []byte(token)) != 1 {
+		return 0, ErrInvalidToken
+	}
+	return protocolmeta.DeviceLevel(device.DeviceLevel), nil
+}
+
 // DeviceQuit clears stored device tokens and kicks matching sessions across the cluster.
 func (a *App) DeviceQuit(ctx context.Context, cmd DeviceQuitCommand) error {
 	if len(cmd.Reason) > MaxKickReasonBytes {
 		return ErrKickReasonTooLong
 	}
+	if cmd.DeviceID != "" && strings.TrimSpace(cmd.DeviceID) == "" {
+		return errors.New("device_id不能为空白！")
+	}
+	deviceID := strings.TrimSpace(cmd.DeviceID)
+	if len(deviceID) > MaxDeviceIDBytes {
+		return ErrDeviceIDTooLong
+	}
+	if deviceID != "" && cmd.SessionID != 0 {
+		return ErrConflictingQuitTargets
+	}
+	reason := strings.TrimSpace(cmd.Reason)
+
+	// Session-targeted kick closes only the exact session without revoking durable tokens.
+	if cmd.SessionID != 0 {
+		var flagSet map[uint8]struct{}
+		if cmd.DeviceFlag >= 0 {
+			flagSet = map[uint8]struct{}{uint8(cmd.DeviceFlag): {}}
+		}
+		a.kickMatchingSessions(ctx, cmd.UID, kickFilter{
+			flags:     flagSet,
+			sessionID: cmd.SessionID,
+		}, deviceQuitCloseDelay, cmd.ReasonCode, reason)
+		return nil
+	}
+
+	// Device-targeted quit revokes only (UID, DeviceFlag, DeviceID) via a blank-token
+	// tombstone (preventing fallback to legacy shared tokens) and kicks matching sessions.
+	if deviceID != "" {
+		if a == nil || a.deviceCredentials == nil {
+			return ErrDeviceCredentialStoreRequired
+		}
+		flags := deviceQuitFlags(cmd.DeviceFlag)
+		flagSet := make(map[uint8]struct{}, len(flags))
+		for _, flag := range flags {
+			flagSet[uint8(flag)] = struct{}{}
+			if err := a.revokeSingleDevice(ctx, cmd.UID, flag, deviceID, cmd.DeviceFlag == -1); err != nil {
+				return err
+			}
+		}
+		a.kickMatchingSessions(ctx, cmd.UID, kickFilter{
+			flags:    flagSet,
+			deviceID: deviceID,
+		}, deviceQuitCloseDelay, cmd.ReasonCode, reason)
+		return nil
+	}
+
 	if a == nil || a.devices == nil || a.deviceReader == nil {
 		return ErrDeviceStoreRequired
 	}
-	reason := strings.TrimSpace(cmd.Reason)
 	for _, flag := range deviceQuitFlags(cmd.DeviceFlag) {
 		if err := a.quitDevice(ctx, cmd.UID, flag, cmd.ReasonCode, reason); err != nil {
 			return err
@@ -107,6 +212,8 @@ func (a *App) OnlineStatus(ctx context.Context, uids []string) ([]OnlineStatus, 
 					UID:        route.UID,
 					DeviceFlag: route.DeviceFlag,
 					Online:     1,
+					DeviceID:   route.DeviceID,
+					SessionID:  route.SessionID,
 				})
 			}
 		}
@@ -244,6 +351,33 @@ func (a *App) IsSystemUID(uid string) bool {
 	return ok
 }
 
+func (a *App) nowMS() int64 {
+	if a != nil && a.now != nil {
+		return a.now().UnixMilli()
+	}
+	return time.Now().UnixMilli()
+}
+
+func (a *App) revokeSingleDevice(ctx context.Context, uid string, flag protocolmeta.DeviceFlag, deviceID string, onlyIfKnown bool) error {
+	if onlyIfKnown && a.deviceCredentialResolver != nil {
+		_, err := a.deviceCredentialResolver.ResolveDevice(ctx, uid, int64(flag), deviceID)
+		if errors.Is(err, metadb.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return a.deviceCredentials.UpsertDeviceCredential(ctx, metadb.DeviceCredential{
+		UID:         uid,
+		DeviceFlag:  int64(flag),
+		DeviceID:    deviceID,
+		Token:       deviceQuitMissingToken,
+		DeviceLevel: int64(protocolmeta.DeviceLevelSlave),
+		UpdatedAt:   a.nowMS(),
+	})
+}
+
 func (a *App) quitDevice(ctx context.Context, uid string, flag protocolmeta.DeviceFlag, reasonCode uint8, reason string) error {
 	device, err := a.deviceReader.GetDevice(ctx, uid, int64(flag))
 	if err != nil && !errors.Is(err, metadb.ErrNotFound) {
@@ -259,6 +393,11 @@ func (a *App) quitDevice(ctx context.Context, uid string, flag protocolmeta.Devi
 			return err
 		}
 	}
+	if a.deviceCredentials != nil {
+		if err := a.deviceCredentials.ClearDeviceCredentials(ctx, uid, int64(flag)); err != nil {
+			return err
+		}
+	}
 	a.kickDevice(ctx, uid, flag, deviceQuitCloseDelay, reasonCode, reason)
 	return nil
 }
@@ -268,7 +407,38 @@ type localKickTarget struct {
 	handle    online.SessionHandle
 }
 
+type kickFilter struct {
+	flags           map[uint8]struct{}
+	deviceID        string
+	excludeDeviceID string
+	sessionID       uint64
+}
+
+func (f kickFilter) matches(deviceFlag uint8, deviceID string, sessionID uint64) bool {
+	if len(f.flags) > 0 {
+		if _, ok := f.flags[deviceFlag]; !ok {
+			return false
+		}
+	}
+	if f.deviceID != "" && deviceID != f.deviceID {
+		return false
+	}
+	if f.excludeDeviceID != "" && deviceID == f.excludeDeviceID {
+		return false
+	}
+	if f.sessionID != 0 && sessionID != f.sessionID {
+		return false
+	}
+	return true
+}
+
 func (a *App) kickDevice(ctx context.Context, uid string, flag protocolmeta.DeviceFlag, delay time.Duration, reasonCode uint8, reason string) {
+	a.kickMatchingSessions(ctx, uid, kickFilter{
+		flags: map[uint8]struct{}{uint8(flag): {}},
+	}, delay, reasonCode, reason)
+}
+
+func (a *App) kickMatchingSessions(ctx context.Context, uid string, filter kickFilter, delay time.Duration, reasonCode uint8, reason string) {
 	if a == nil || a.afterFunc == nil || uid == "" {
 		return
 	}
@@ -283,12 +453,11 @@ func (a *App) kickDevice(ctx context.Context, uid string, flag protocolmeta.Devi
 			a.logger.Warn("lookup presence routes for device kick failed; falling back to local sessions",
 				wklog.Event("internal.usecase.user.kick_lookup_failed"),
 				wklog.UID(uid),
-				wklog.Uint64("deviceFlag", uint64(flag)),
 				wklog.Error(err),
 			)
 		} else {
 			for _, route := range routesByUID[uid] {
-				if route.DeviceFlag != uint8(flag) {
+				if !filter.matches(route.DeviceFlag, route.DeviceID, route.SessionID) {
 					continue
 				}
 				actions = append(actions, presence.RouteAction{
@@ -308,7 +477,7 @@ func (a *App) kickDevice(ctx context.Context, uid string, flag protocolmeta.Devi
 	var localTargets []localKickTarget
 	if a.online != nil {
 		for _, sess := range a.online.LocalSessionsByUID(uid) {
-			if sess.Route.DeviceFlag != uint8(flag) || sess.Session == nil {
+			if sess.Session == nil || !filter.matches(sess.Route.DeviceFlag, sess.Route.DeviceID, sess.Route.SessionID) {
 				continue
 			}
 			if _, covered := seenLocalSessionIDs[sess.Route.SessionID]; covered {

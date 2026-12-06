@@ -53,6 +53,8 @@ func TestCommandInspectionCoversRegisteredDecoders(t *testing.T) {
 		{"update_channel_info", checked(EncodeChannelInfoCommand(metadb.ChannelInfoMutation{ChannelID: "g1", ChannelType: 2}))},
 		{"set_send_ban", checked(EncodeSendBanCommand(metadb.SendBanMutation{UID: "u1", SendBan: 1}))},
 		{"upsert_device", EncodeUpsertDeviceCommand(device)},
+		{"upsert_device_credential", EncodeUpsertDeviceCredentialCommand(metadb.DeviceCredential{UID: "u1", DeviceFlag: 1, DeviceID: "web-1", Token: "inspection-secret", DeviceLevel: 0, UpdatedAt: 100})},
+		{"clear_device_credentials", EncodeClearDeviceCredentialsCommand("u1", 1)},
 		{"upsert_channel", EncodeUpsertChannelCommand(channel)},
 		{"create_channel", EncodeCreateChannelCommand(channel)},
 		{"patch_channel_business_flags", EncodePatchChannelBusinessFlagsCommand("g1", 2, metadb.ChannelBusinessFlags{Ban: 1, SendBan: 1})},
