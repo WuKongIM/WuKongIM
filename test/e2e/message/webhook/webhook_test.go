@@ -4,7 +4,10 @@ package webhook
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -77,6 +80,8 @@ func TestWukongIMWebhookReceivesNotifyOfflineAndOnlineStatus(t *testing.T) {
 		return fmt.Errorf("online status values = %#v, want %s-0-1-*", values, fromUID)
 	})
 	require.Equal(t, http.MethodPost, onlineReq.Method)
+	require.Empty(t, onlineReq.Timestamp)
+	require.Empty(t, onlineReq.Signature)
 
 	require.NoError(t, client.SendFrame(&frame.SendPacket{
 		Setting:     frame.SettingTopic,
@@ -110,6 +115,8 @@ func TestWukongIMWebhookReceivesNotifyOfflineAndOnlineStatus(t *testing.T) {
 		return fmt.Errorf("notify messages = %#v, want committed sendack message", messages)
 	})
 	require.Equal(t, "application/json", notifyReq.ContentType)
+	require.Empty(t, notifyReq.Timestamp)
+	require.Empty(t, notifyReq.Signature)
 
 	sink.requireEvent(t, webhookEventMsgOffline, node, func(req webhookRequest) error {
 		offline, err := decodeOffline(req.Body)
@@ -505,6 +512,8 @@ type webhookRequest struct {
 	Method      string
 	ContentType string
 	Event       string
+	Timestamp   string
+	Signature   string
 	Body        []byte
 }
 
@@ -522,6 +531,8 @@ func newWebhookSink(t *testing.T) *webhookSink {
 			Method:      r.Method,
 			ContentType: r.Header.Get("Content-Type"),
 			Event:       r.URL.Query().Get("event"),
+			Timestamp:   r.Header.Get("X-WK-Timestamp"),
+			Signature:   r.Header.Get("X-WK-Signature"),
 			Body:        append([]byte(nil), body...),
 		})
 		sink.mu.Unlock()
@@ -834,5 +845,164 @@ func TestBeforeSendWebhookThreeNodeAdmission(t *testing.T) {
 	defer mu.Unlock()
 	for _, id := range []string{"before-wk-deny", "before-wk-modify", "before-http-deny", "before-timeout-deny", "before-timeout-allow", "before-error-deny", "before-error-allow", "before-transient"} {
 		require.Equal(t, 1, counts[id], id+": authority forwarding must not repeat the callback")
+	}
+}
+
+func requireValidHMACSignature(t *testing.T, secret, timestamp, signature string, body []byte) {
+	t.Helper()
+	ts, err := strconv.ParseInt(timestamp, 10, 64)
+	require.NoError(t, err, "X-WK-Timestamp must be Unix seconds")
+	diff := time.Since(time.Unix(ts, 0))
+	if diff < 0 {
+		diff = -diff
+	}
+	require.Less(t, diff, 30*time.Second, "X-WK-Timestamp drifted too far from now: %s", timestamp)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp))
+	mac.Write([]byte{'.'})
+	mac.Write(body)
+	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	require.True(t, hmac.Equal([]byte(signature), []byte(want)), "signature=%q want=%q", signature, want)
+}
+
+func TestWukongIMWebhookHMACSigningAcrossAsyncAndBeforeSend(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		webhookSecret      string
+		beforeSendSecret   string
+		expectedBeforeSign string
+	}{
+		{
+			name:               "shared secret inherited by before_send",
+			webhookSecret:      "e2e-shared-webhook-secret",
+			beforeSendSecret:   "",
+			expectedBeforeSign: "e2e-shared-webhook-secret",
+		},
+		{
+			name:               "dedicated before_send secret overrides shared secret",
+			webhookSecret:      "e2e-async-webhook-secret",
+			beforeSendSecret:   "e2e-before-send-override-secret",
+			expectedBeforeSign: "e2e-before-send-override-secret",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asyncSink := newWebhookSink(t)
+			defer asyncSink.close()
+
+			var beforeMu sync.Mutex
+			var beforeEvents []webhookRequest
+			beforeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				beforeMu.Lock()
+				beforeEvents = append(beforeEvents, webhookRequest{
+					Method:      r.Method,
+					ContentType: r.Header.Get("Content-Type"),
+					Event:       r.URL.Query().Get("event"),
+					Timestamp:   r.Header.Get("X-WK-Timestamp"),
+					Signature:   r.Header.Get("X-WK-Signature"),
+					Body:        append([]byte(nil), body...),
+				})
+				beforeMu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"allow": true})
+			}))
+			defer beforeServer.Close()
+
+			overrides := map[string]string{
+				"WK_GATEWAY_TOKEN_AUTH_ON":                 "false",
+				"WK_WEBHOOK_HTTP_ADDR":                     asyncSink.URL(),
+				"WK_WEBHOOK_SECRET":                        tc.webhookSecret,
+				"WK_WEBHOOK_QUEUE_SIZE":                    "64",
+				"WK_WEBHOOK_WORKERS":                       "2",
+				"WK_WEBHOOK_MSG_NOTIFY_BATCH_MAX_ITEMS":    "1",
+				"WK_WEBHOOK_MSG_NOTIFY_BATCH_MAX_WAIT":     "1ms",
+				"WK_WEBHOOK_ONLINE_STATUS_BATCH_MAX_ITEMS": "1",
+				"WK_WEBHOOK_ONLINE_STATUS_BATCH_MAX_WAIT":  "1ms",
+				"WK_WEBHOOK_OFFLINE_UID_BATCH_SIZE":        "32",
+				"WK_WEBHOOK_REQUEST_TIMEOUT":               "2s",
+				"WK_WEBHOOK_RETRY_MAX_ATTEMPTS":            "1",
+				"WK_WEBHOOK_BEFORE_SEND_ENABLED":           "true",
+				"WK_WEBHOOK_BEFORE_SEND_HTTP_ADDR":         beforeServer.URL + "/before-send",
+				"WK_WEBHOOK_BEFORE_SEND_TIMEOUT":           "2s",
+			}
+			if tc.beforeSendSecret != "" {
+				overrides["WK_WEBHOOK_BEFORE_SEND_SECRET"] = tc.beforeSendSecret
+			}
+
+			node := suite.New(t).StartSingleNodeCluster(suite.WithNodeConfigOverrides(1, overrides))
+
+			client, err := suite.NewWKProtoClient()
+			require.NoError(t, err)
+			defer func() { _ = client.Close() }()
+
+			const (
+				fromUID     = "signed-sender"
+				toUID       = "signed-recipient"
+				clientMsgNo = "signed-e2e-msg-1"
+				payload     = "signed webhook payload"
+			)
+
+			require.NoError(t, client.Connect(node.GatewayAddr(), fromUID, fromUID+"-device"), node.DumpDiagnostics())
+			onlineReq := asyncSink.requireEvent(t, webhookEventUserOnlineStatus, node, func(req webhookRequest) error {
+				values, err := decodeOnlineStatus(req.Body)
+				if err != nil {
+					return err
+				}
+				for _, value := range values {
+					if strings.HasPrefix(value, fromUID+"-") {
+						return nil
+					}
+				}
+				return fmt.Errorf("online status values = %#v", values)
+			})
+			requireValidHMACSignature(t, tc.webhookSecret, onlineReq.Timestamp, onlineReq.Signature, onlineReq.Body)
+
+			require.NoError(t, client.SendFrame(&frame.SendPacket{
+				ClientSeq:   1,
+				ClientMsgNo: clientMsgNo,
+				ChannelID:   toUID,
+				ChannelType: frame.ChannelTypePerson,
+				Payload:     []byte(payload),
+			}), node.DumpDiagnostics())
+			ack, err := client.ReadSendAck()
+			require.NoError(t, err, node.DumpDiagnostics())
+			require.Equal(t, frame.ReasonSuccess, ack.ReasonCode, node.DumpDiagnostics())
+
+			beforeMu.Lock()
+			require.NotEmpty(t, beforeEvents, "before-send callback must be invoked")
+			beforeReq := beforeEvents[len(beforeEvents)-1]
+			beforeMu.Unlock()
+			require.Equal(t, "msg.before_send", beforeReq.Event)
+			requireValidHMACSignature(t, tc.expectedBeforeSign, beforeReq.Timestamp, beforeReq.Signature, beforeReq.Body)
+
+			notifyReq := asyncSink.requireEvent(t, webhookEventMsgNotify, node, func(req webhookRequest) error {
+				messages, err := decodeNotify(req.Body)
+				if err != nil {
+					return err
+				}
+				for _, msg := range messages {
+					if msg.ClientMsgNo == clientMsgNo {
+						return nil
+					}
+				}
+				return fmt.Errorf("notify messages = %#v", messages)
+			})
+			requireValidHMACSignature(t, tc.webhookSecret, notifyReq.Timestamp, notifyReq.Signature, notifyReq.Body)
+
+			offlineReq := asyncSink.requireEvent(t, webhookEventMsgOffline, node, func(req webhookRequest) error {
+				offline, err := decodeOffline(req.Body)
+				if err != nil {
+					return err
+				}
+				if offline.ClientMsgNo == clientMsgNo && containsString(offline.ToUIDs, toUID) {
+					return nil
+				}
+				return fmt.Errorf("offline payload = %+v", offline)
+			})
+			requireValidHMACSignature(t, tc.webhookSecret, offlineReq.Timestamp, offlineReq.Signature, offlineReq.Body)
+		})
 	}
 }

@@ -44,14 +44,16 @@ flowchart TD
 
 Critical product state must remain reconstructable from the product database or message history.
 
-## Security boundary
+## Security boundary and request signing
 
-The sender adds only `Content-Type: application/json`. It adds **no signature, shared-secret, or Authorization header**. Do not place long-lived secrets in the webhook URL where logs may capture them.
+When no secret is configured, the sender adds only `Content-Type: application/json` and omits signature headers for backwards compatibility. When a non-empty `webhook.secret` (asynchronous events) or `webhook.before_send.secret` (synchronous `msg.before_send`; inherits `webhook.secret` when empty) is configured, every outbound POST carries:
 
-Production controls must establish trust outside this protocol:
+- `X-WK-Timestamp`: Unix timestamp in seconds;
+- `X-WK-Signature`: `sha256=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>` (lowercase hex).
 
-- use HTTPS only; prefer a private network, service mesh, or fixed egress proxy;
-- enforce mTLS, fixed egress identity, or controlled credentials at a reverse proxy;
-- limit source IPs, rate, and body size;
-- avoid logging complete Payloads or personal data;
-- never expose the callback as an anonymous public write endpoint.
+Receiver verification and defense-in-depth:
+
+1. Read the exact raw request body bytes (do not re-serialize JSON) and enforce a tight timestamp window (for example, ±300 seconds) on `X-WK-Timestamp` to block replays.
+2. Compute HMAC-SHA256 over `timestamp + "." + rawBody` with the shared secret and compare `X-WK-Signature` in constant time (for example, `hmac.Equal` in Go).
+3. Never place long-lived secrets in the webhook URL where access logs may capture them.
+4. Keep transport and network controls in production: use HTTPS only, prefer a private network, service mesh, or fixed egress proxy, enforce source IP allowlists, rate limits, and body-size caps, and avoid logging complete Payloads or personal data.

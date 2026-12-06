@@ -523,6 +523,10 @@ var schemaHelp = map[string]fieldHelp{
 		EN: "Target receiving JSON webhook POST requests; empty disables the webhook runtime. Redacted from diagnostic artifacts.",
 		ZH: "接收 JSON Webhook POST 的目标地址；留空则不启动 Webhook Runtime。诊断制品脱敏。",
 	},
+	"webhook.secret": {
+		EN: "Optional shared secret enabling HMAC-SHA256 signing headers (X-WK-Timestamp, X-WK-Signature) on outbound webhooks; empty disables signing. Redacted in snapshots and diagnostics.",
+		ZH: "可选共享密钥，配置非空后为出站 Webhook 附带 HMAC-SHA256 签名请求头（X-WK-Timestamp、X-WK-Signature）；留空关闭签名。配置快照与诊断输出脱敏。",
+	},
 	"webhook.focus_events": {
 		EN: "Limits delivery to these names: msg.notify, msg.offline, user.onlinestatus, or opt-in user.session.status; an empty list selects the three default events (msg.notify, msg.offline, user.onlinestatus) and keeps user.session.status disabled until explicitly listed.",
 		ZH: "只投递这些事件名；支持 msg.notify、msg.offline、user.onlinestatus 以及显式启用的 user.session.status。空列表默认启用前三个兼容事件，不会自动投递 user.session.status。",
@@ -570,6 +574,10 @@ var schemaHelp = map[string]fieldHelp{
 	"webhook.before_send.http_addr": {
 		EN: "HTTP(S) callback endpoint, required when enabled and redacted in diagnostics.",
 		ZH: "同步回调 HTTP(S) 地址；启用时必填，诊断输出脱敏。",
+	},
+	"webhook.before_send.secret": {
+		EN: "Optional dedicated HMAC-SHA256 signing secret for msg.before_send callbacks; empty inherits webhook.secret if set. Redacted in snapshots and diagnostics.",
+		ZH: "可选同步发送前回调独立 HMAC-SHA256 签名密钥；留空时若已配置 webhook.secret 则自动继承。配置快照与诊断输出脱敏。",
 	},
 	"webhook.before_send.timeout": {
 		EN: "Callback deadline; zero uses 500ms, capped by the original send deadline.",

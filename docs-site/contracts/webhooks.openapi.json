@@ -52,6 +52,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/MsgNotifyEvent"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookTimestampHeader"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookSignatureHeader"
           }
         ],
         "requestBody": {
@@ -96,6 +102,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/MsgOfflineEvent"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookTimestampHeader"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookSignatureHeader"
           }
         ],
         "requestBody": {
@@ -137,6 +149,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UserOnlineStatusEvent"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookTimestampHeader"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookSignatureHeader"
           }
         ],
         "requestBody": {
@@ -186,6 +204,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UserSessionStatusEvent"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookTimestampHeader"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookSignatureHeader"
           }
         ],
         "requestBody": {
@@ -263,6 +287,12 @@
               "const": "msg.before_send",
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/WebhookTimestampHeader"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookSignatureHeader"
           }
         ],
         "requestBody": {
@@ -348,6 +378,26 @@
         "schema": {
           "type": "string",
           "const": "user.session.status"
+        }
+      },
+      "WebhookTimestampHeader": {
+        "name": "X-WK-Timestamp",
+        "in": "header",
+        "required": false,
+        "description": "Unix timestamp in seconds used when computing X-WK-Signature; present only when a webhook signing secret is configured.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9]+$"
+        }
+      },
+      "WebhookSignatureHeader": {
+        "name": "X-WK-Signature",
+        "in": "header",
+        "required": false,
+        "description": "HMAC-SHA256 digest over '<X-WK-Timestamp>.<rawBody>' formatted as 'sha256=<lowercase hex>'; present only when a webhook signing secret is configured.",
+        "schema": {
+          "type": "string",
+          "pattern": "^sha256=[0-9a-f]{64}$"
         }
       }
     },

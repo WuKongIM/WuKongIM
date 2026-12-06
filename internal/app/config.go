@@ -402,6 +402,8 @@ type WebhookConfig struct {
 	Enabled bool
 	// HTTPAddr receives JSON webhook POST requests as {HTTPAddr}?event=<event>.
 	HTTPAddr string
+	// Secret optionally enables HMAC-SHA256 signing via X-WK-Timestamp and X-WK-Signature headers.
+	Secret string
 	// FocusEvents limits delivered event names. Empty means all supported webhook events are delivered.
 	FocusEvents []string
 	// QueueSize bounds accepted webhook events waiting in memory before worker execution.
@@ -473,6 +475,9 @@ func validateWebhookConfig(cfg WebhookConfig) error {
 	}
 	if cfg.Enabled && cfg.HTTPAddr == "" {
 		return fmt.Errorf("%w: webhook HTTPAddr is required when webhook is enabled", ErrInvalidConfig)
+	}
+	if cfg.Secret != "" && strings.TrimSpace(cfg.Secret) == "" {
+		return fmt.Errorf("%w: webhook.secret must not be whitespace-only", ErrInvalidConfig)
 	}
 	if cfg.QueueSize < 0 {
 		return fmt.Errorf("%w: webhook QueueSize must be >= 0", ErrInvalidConfig)

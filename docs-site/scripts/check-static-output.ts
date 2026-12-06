@@ -781,7 +781,7 @@ export async function checkStaticOutput() {
       'operations-http/stability': ['auth_on=false', 'Manager', 'Node transport'],
       'webhooks/events': ['msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status'],
       'webhooks/payloads': ['message_idstr', 'compress_to_uids', 'msg.notify', 'user.session.status'],
-      'webhooks/reliability-and-security': ['HTTP `200`', 'Authorization'],
+      'webhooks/reliability-and-security': ['HTTP `200`', 'X-WK-Timestamp', 'X-WK-Signature'],
       'specifications/openapi': [
         '/contracts/product-http.openapi.json',
         '/contracts/operations-http.openapi.json',

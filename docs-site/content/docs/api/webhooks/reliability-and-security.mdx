@@ -44,14 +44,16 @@ flowchart TD
 
 关键业务状态必须能从业务数据库或消息历史重建。
 
-## 安全边界
+## 安全边界与请求签名
 
-当前 Sender 只添加 `Content-Type: application/json`，**没有签名、共享密钥或 Authorization Header**。Webhook URL 本身也不应携带会进入日志的长期秘密。
+默认未配置密钥时，Sender 只添加 `Content-Type: application/json`，不发送签名头（兼容存量接收端）。配置非空 `webhook.secret`（异步事件）或 `webhook.before_send.secret`（同步发送前回调；留空时自动继承 `webhook.secret`）后，每个出站 POST 请求自动附带：
 
-生产环境必须在协议外建立信任：
+- `X-WK-Timestamp`：Unix 秒级时间戳；
+- `X-WK-Signature`：`sha256=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>`（小写十六进制）。
 
-- 仅使用 HTTPS；优先私网、服务网格或固定出口代理；
-- 在反向代理层使用 mTLS、固定出口身份或受控凭据；
-- 对来源 IP、速率和请求体大小设限；
-- 避免记录完整 Payload 与个人数据；
-- 不把回调暴露为匿名公网写入口。
+接收端校验建议：
+
+1. 读取原始请求体字节（不要重新序列化 JSON），校验 `X-WK-Timestamp` 在允许的时间窗口内（如 ±300 秒）以防重放；
+2. 使用相同共享密钥按 `timestamp + "." + rawBody` 计算 HMAC-SHA256，并以常量时间比较（如 Go `hmac.Equal`）校验 `X-WK-Signature`；
+3. 切勿将长期密钥放入 Webhook URL 中（避免进入访问日志）；
+4. 生产环境仍应叠加传输与网络层纵深防护：仅使用 HTTPS，优先私网、服务网格或固定出口代理，配合来源 IP 白名单、速率和请求体大小限制，并避免记录完整 Payload 与个人数据。
