@@ -448,6 +448,16 @@ func buildConfig(values map[string]string) (app.Config, error) {
 		}
 		cfg.Cluster.ChannelMigration.TaskLimit = limit
 	}
+	if raw := configValue(values, "WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE"); raw != "" {
+		maxAge, err := parseDuration("WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE", raw)
+		if err != nil {
+			return app.Config{}, err
+		}
+		if maxAge < 0 {
+			return app.Config{}, fmt.Errorf("parse WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE: value must be >= 0")
+		}
+		cfg.ChannelMessageRetention.MaxAge = maxAge
+	}
 	if raw := configValue(values, "WK_CHANNEL_MESSAGE_RETENTION_PHYSICAL_GC_ENABLE"); raw != "" {
 		enabled, err := parseBool("WK_CHANNEL_MESSAGE_RETENTION_PHYSICAL_GC_ENABLE", raw)
 		if err != nil {
@@ -1331,6 +1341,7 @@ func buildConfig(values map[string]string) (app.Config, error) {
 	cfg.Plugin.SetEnableExplicit(pluginEnableSet)
 	cfg.Plugin.SetExplicitFlags(configValue(values, "WK_PLUGIN_HOT_RELOAD") != "")
 	cfg.Cluster.ChannelRetention = cluster.ChannelRetentionConfig{
+		MaxAge:            cfg.ChannelMessageRetention.MaxAge,
 		PhysicalGCEnabled: cfg.ChannelMessageRetention.PhysicalGCEnabled,
 		ScanInterval:      cfg.ChannelMessageRetention.ScanInterval,
 		ChannelBatchSize:  cfg.ChannelMessageRetention.ChannelBatchSize,

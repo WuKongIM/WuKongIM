@@ -208,6 +208,7 @@ type Node struct {
 	channelRetentionWG              sync.WaitGroup
 	channelRetentionGCMu            sync.Mutex
 	channelRetentionCursor          channelruntime.ChannelKey
+	channelRetentionNow             func() time.Time
 	channelMigrationMu              sync.Mutex
 	channelMigrationCancel          context.CancelFunc
 	channelMigrationWG              sync.WaitGroup

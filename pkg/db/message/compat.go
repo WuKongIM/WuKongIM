@@ -2982,7 +2982,8 @@ func (s *ChannelStore) ScanExpiredMessagePrefix(fromSeq uint64, cutoff time.Time
 		if err := decodeMessageHeader(key, value, &row); err != nil {
 			return RetentionScanResult{}, toChannelError(err)
 		}
-		if row.Timestamp <= 0 || time.Unix(row.Timestamp, 0).After(cutoff) {
+		msgTime, ok := messageRowTime(row)
+		if !ok || msgTime.After(cutoff) {
 			break
 		}
 		result.ThroughSeq = seq
@@ -2993,6 +2994,23 @@ func (s *ChannelStore) ScanExpiredMessagePrefix(fromSeq uint64, cutoff time.Time
 		return RetentionScanResult{}, toChannelError(err)
 	}
 	return result, nil
+}
+
+// messageRowTime returns the authoritative server timestamp for retention aging.
+// Production v3 rows leave legacy Timestamp at 0 and store Unix-millisecond ServerTimestampMS.
+// Legacy rows with an explicit Unix-second Timestamp keep that timestamp (using ServerTimestampMS
+// for sub-second precision when both agree, such as v2-to-v3 migrated rows).
+func messageRowTime(row messageRow) (time.Time, bool) {
+	if row.Timestamp > 0 {
+		if row.ServerTimestampMS > 0 && row.ServerTimestampMS/1000 == int64(row.Timestamp) {
+			return time.UnixMilli(row.ServerTimestampMS), true
+		}
+		return time.Unix(int64(row.Timestamp), 0), true
+	}
+	if row.ServerTimestampMS > 0 {
+		return time.UnixMilli(row.ServerTimestampMS), true
+	}
+	return time.Time{}, false
 }
 
 // AdoptRetentionBoundary records a local retention boundary and advances replay cursor.

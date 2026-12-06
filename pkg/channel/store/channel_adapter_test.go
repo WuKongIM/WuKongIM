@@ -971,3 +971,67 @@ func requireBatchKeysReclaimed(t *testing.T, factory *MessageDBFactory, keys []c
 		closeChannelStoreOnCleanup(t, store)
 	}
 }
+
+func TestMessageDBStoreAdapterScanExpiredMessagePrefix(t *testing.T) {
+	ctx := context.Background()
+	factory := NewMessageDBFactory(t.TempDir())
+	t.Cleanup(func() { _ = factory.Close() })
+	id := ch.ChannelID{ID: "scan-expired-prefix", Type: 2}
+	key := ch.ChannelKeyForID(id)
+	store, err := factory.ChannelStore(key, id)
+	require.NoError(t, err)
+	closeChannelStoreOnCleanup(t, store)
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	_, err = store.AppendLeader(ctx, AppendLeaderRequest{
+		Records: []ch.Record{
+			{ID: 101, ClientMsgNo: "old-1", ServerTimestampMS: base.Add(-3 * time.Hour).UnixMilli(), Payload: []byte("a"), SizeBytes: 1},
+			{ID: 102, ClientMsgNo: "old-2", ServerTimestampMS: base.Add(-2 * time.Hour).UnixMilli(), Payload: []byte("b"), SizeBytes: 1},
+			{ID: 103, ClientMsgNo: "fresh-3", ServerTimestampMS: base.Add(-10 * time.Minute).UnixMilli(), Payload: []byte("c"), SizeBytes: 1},
+		},
+	})
+	require.NoError(t, err)
+
+	scanner, ok := store.(ExpiredMessagePrefixScanner)
+	require.True(t, ok, "messageDBChannelStoreAdapter must implement ExpiredMessagePrefixScanner")
+
+	res, err := scanner.ScanExpiredMessagePrefix(ctx, 1, base.Add(-time.Hour), 10)
+	require.NoError(t, err)
+	require.Equal(t, ExpiredPrefixScanResult{FromSeq: 1, ThroughSeq: 2, Count: 2}, res)
+
+	limited, err := scanner.ScanExpiredMessagePrefix(ctx, 1, base.Add(-time.Hour), 1)
+	require.NoError(t, err)
+	require.Equal(t, ExpiredPrefixScanResult{FromSeq: 1, ThroughSeq: 1, Count: 1}, limited)
+
+	resumed, err := scanner.ScanExpiredMessagePrefix(ctx, 3, base.Add(-time.Hour), 10)
+	require.NoError(t, err)
+	require.Equal(t, ExpiredPrefixScanResult{FromSeq: 3, ThroughSeq: 0, Count: 0}, resumed)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = scanner.ScanExpiredMessagePrefix(canceledCtx, 1, base.Add(-time.Hour), 10)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestMemoryChannelStoreScanExpiredMessagePrefix(t *testing.T) {
+	ctx := context.Background()
+	factory := NewMemoryFactory()
+	id := ch.ChannelID{ID: "mem-scan-expired", Type: 1}
+	store, err := factory.ChannelStore(ch.ChannelKeyForID(id), id)
+	require.NoError(t, err)
+	closeChannelStoreOnCleanup(t, store)
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	_, err = store.AppendLeader(ctx, AppendLeaderRequest{
+		Records: []ch.Record{
+			{ID: 201, ServerTimestampMS: base.Add(-2 * time.Hour).UnixMilli(), Payload: []byte("a"), SizeBytes: 1},
+			{ID: 202, ServerTimestampMS: base.Add(-5 * time.Minute).UnixMilli(), Payload: []byte("b"), SizeBytes: 1},
+		},
+	})
+	require.NoError(t, err)
+
+	scanner, ok := store.(ExpiredMessagePrefixScanner)
+	require.True(t, ok, "MemoryChannelStore must implement ExpiredMessagePrefixScanner")
+	res, err := scanner.ScanExpiredMessagePrefix(ctx, 1, base.Add(-time.Hour), 10)
+	require.NoError(t, err)
+	require.Equal(t, ExpiredPrefixScanResult{FromSeq: 1, ThroughSeq: 1, Count: 1}, res)
+}

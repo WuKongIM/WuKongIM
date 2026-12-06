@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	managementusecase "github.com/WuKongIM/WuKongIM/internal/usecase/management"
 )
@@ -534,4 +535,51 @@ func writeFile(t *testing.T, path, body string) {
 
 func cleanEnv() []string {
 	return []string{"PATH=" + os.Getenv("PATH")}
+}
+
+func TestLoadChannelMessageRetentionMaxAgeTOMLAndEnv(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wukongim.toml")
+	writeFile(t, path, `
+[node]
+id = 1
+data_dir = "`+filepath.Join(dir, "data")+`"
+
+[cluster]
+listen_addr = "127.0.0.1:7001"
+
+[channel]
+message_retention_max_age = "720h"
+message_retention_physical_gc_enable = true
+`)
+
+	cfg, err := Load(Options{Args: []string{"-config", path}, Environ: cleanEnv()})
+	if err != nil {
+		t.Fatalf("Load(TOML max_age) error = %v", err)
+	}
+	want := 720 * time.Hour
+	if cfg.ChannelMessageRetention.MaxAge != want || cfg.Cluster.ChannelRetention.MaxAge != want {
+		t.Fatalf("MaxAge = %s/%s, want %s", cfg.ChannelMessageRetention.MaxAge, cfg.Cluster.ChannelRetention.MaxAge, want)
+	}
+	if item, ok := snapshotItem(cfg.StartupConfigSnapshot, "WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE"); !ok || item.Value != "720h" || item.Source != managementusecase.NodeConfigValueSourceTOML {
+		t.Fatalf("snapshot WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE = (%#v, %v), want value %q source %q", item, ok, "720h", managementusecase.NodeConfigValueSourceTOML)
+	}
+
+	envCfg, err := Load(Options{
+		Args:    []string{"-config", path},
+		Environ: append(cleanEnv(), "WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE=24h"),
+	})
+	if err != nil {
+		t.Fatalf("Load(env override max_age) error = %v", err)
+	}
+	if envCfg.ChannelMessageRetention.MaxAge != 24*time.Hour || envCfg.Cluster.ChannelRetention.MaxAge != 24*time.Hour {
+		t.Fatalf("env MaxAge = %s/%s, want 24h", envCfg.ChannelMessageRetention.MaxAge, envCfg.Cluster.ChannelRetention.MaxAge)
+	}
+
+	if _, err := Load(Options{
+		Args:    []string{"-config", path},
+		Environ: append(cleanEnv(), "WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE=-1s"),
+	}); err == nil {
+		t.Fatal("Load(negative max_age) error = nil, want error")
+	}
 }

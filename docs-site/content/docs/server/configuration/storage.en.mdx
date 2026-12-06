@@ -67,7 +67,7 @@ Directories that must survive need to remain available after container replaceme
 
 ## Message retention
 
-Before enabling physical GC through `channel.message_retention_*`:
+Set `channel.message_retention_max_age` (Go duration, e.g. `"720h"` for 30 days; `"0s"` disables) to expire old message prefixes automatically, and enable `channel.message_retention_physical_gc_enable = true` to physically delete expired rows from disk. Before enabling automatic expiration or physical GC:
 
 1. Define retention, recovery objectives, and backup boundaries.
 2. Test scan interval, channels per batch, and message/byte limits at representative data scale.
@@ -78,7 +78,9 @@ Larger batches also raise IO bursts, lock duration, memory, and foreground tail 
 <details>
   <summary>Complete retention and physical trimming boundaries</summary>
 
-`channel.message_retention_*` controls scanning and physical trimming. Before enabling physical GC, define the business retention period, recovery objectives, and backup boundary, then verify trimming preserves required historical reads.
+`channel.message_retention_*` controls age-based logical retention advancement and background physical trimming. When `channel.message_retention_max_age > 0`, each channel leader scans continuous expired prefixes on `channel.message_retention_scan_interval` and advances durable Slot `RetentionThroughSeq` once clamped to `HW` and `MinISRMatchOffset` (including fully expired idle channels). Physical disk deletion stays explicitly gated by `channel.message_retention_physical_gc_enable = true`; if left disabled while `max_age > 0`, the node logs a startup `pkg.cluster.channel_retention.physical_gc_disabled` warning and only hides expired logical history.
+
+Before enabling physical GC, define the business retention period, recovery objectives, and backup boundary, then verify trimming preserves required historical reads.
 
 Scan interval, channels per batch, and per-run message and byte limits bound background work together. Larger batches may improve throughput while increasing IO bursts, lock duration, memory, and foreground tail latency. Validate production values at representative data scale.
 

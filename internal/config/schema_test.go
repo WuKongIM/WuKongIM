@@ -73,3 +73,19 @@ func TestSchemaFieldsExposeMessageSystemUID(t *testing.T) {
 	}
 	t.Fatal("SchemaFields() missing message.system_uid")
 }
+
+func TestSchemaFieldsExposeChannelMessageRetentionMaxAge(t *testing.T) {
+	for _, field := range SchemaFields() {
+		if field.TOMLPath != "channel.message_retention_max_age" {
+			continue
+		}
+		if field.EnvKey != "WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE" {
+			t.Fatalf("EnvKey = %q, want WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE", field.EnvKey)
+		}
+		if field.Kind != "duration" {
+			t.Fatalf("Kind = %q, want duration", field.Kind)
+		}
+		return
+	}
+	t.Fatal("SchemaFields() missing channel.message_retention_max_age")
+}

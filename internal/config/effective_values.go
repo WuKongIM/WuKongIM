@@ -66,6 +66,7 @@ func effectiveConfigValues(cfg app.Config) map[string]any {
 		"WK_CHANNEL_MIGRATION_MAX_PAGES_PER_TICK":                    cfg.Cluster.ChannelMigration.MaxPagesPerTick,
 		"WK_CHANNEL_MIGRATION_MAX_TASKS_PER_TICK":                    cfg.Cluster.ChannelMigration.MaxTasksPerTick,
 		"WK_CHANNEL_MIGRATION_TASK_LIMIT":                            cfg.Cluster.ChannelMigration.TaskLimit,
+		"WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE":                       cfg.ChannelMessageRetention.MaxAge,
 		"WK_CHANNEL_MESSAGE_RETENTION_PHYSICAL_GC_ENABLE":            cfg.ChannelMessageRetention.PhysicalGCEnabled,
 		"WK_CHANNEL_MESSAGE_RETENTION_SCAN_INTERVAL":                 cfg.ChannelMessageRetention.ScanInterval,
 		"WK_CHANNEL_MESSAGE_RETENTION_CHANNEL_BATCH_SIZE":            cfg.ChannelMessageRetention.ChannelBatchSize,

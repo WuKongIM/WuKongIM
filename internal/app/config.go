@@ -328,8 +328,12 @@ type MessageConfig struct {
 	PermissionCacheTTL time.Duration
 }
 
-// ChannelMessageRetentionConfig contains node-local physical cleanup settings for retained channel messages.
+// ChannelMessageRetentionConfig contains node-local automatic expiration and physical cleanup settings for channel messages.
 type ChannelMessageRetentionConfig struct {
+	// MaxAge automatically advances each leader channel's durable logical retention
+	// boundary for continuous expired message prefixes older than MaxAge. Zero disables
+	// automatic age-based expiration.
+	MaxAge time.Duration
 	// PhysicalGCEnabled enables the background local physical cleanup loop.
 	PhysicalGCEnabled bool
 	// ScanInterval controls how often the background cleanup loop scans one channel catalog page.
@@ -913,6 +917,9 @@ func validateMessageConfig(cfg MessageConfig) error {
 }
 
 func validateChannelMessageRetentionConfig(cfg ChannelMessageRetentionConfig) error {
+	if cfg.MaxAge < 0 {
+		return fmt.Errorf("%w: channel message retention max age must be non-negative", ErrInvalidConfig)
+	}
 	if cfg.ScanInterval < 0 {
 		return fmt.Errorf("%w: channel message retention scan interval must be non-negative", ErrInvalidConfig)
 	}

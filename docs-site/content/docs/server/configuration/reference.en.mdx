@@ -103,6 +103,7 @@ For task-oriented field discovery, start with [Common Configurations](/en/server
 
 | TOML | Environment | Type | Description |
 | --- | --- | --- | --- |
+| `channel.message_retention_max_age` | `WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE` | `duration` | Maximum age of retained channel messages (Go duration, e.g. `720h` for 30 days) before each channel leader automatically advances its logical retention boundary; `0s` disables automatic age-based expiration. Enable `channel.message_retention_physical_gc_enable` to also delete expired rows from disk. |
 | `channel.message_retention_physical_gc_enable` | `WK_CHANNEL_MESSAGE_RETENTION_PHYSICAL_GC_ENABLE` | `bool` | Enables background physical deletion of local messages beyond each channel's retention boundary; disabled when omitted. |
 | `channel.message_retention_scan_interval` | `WK_CHANNEL_MESSAGE_RETENTION_SCAN_INTERVAL` | `duration` | Interval for scanning one channel-catalog page for retention cleanup; `0` uses `1m`. |
 | `channel.message_retention_channel_batch_size` | `WK_CHANNEL_MESSAGE_RETENTION_CHANNEL_BATCH_SIZE` | `int` | Maximum local channel-catalog entries processed per cleanup pass; `0` uses `128`. |
