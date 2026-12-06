@@ -71,6 +71,24 @@ func TestIdentityRPCBinaryCodecRoundTripsUserScanPage(t *testing.T) {
 	require.Equal(t, resp, gotResp)
 }
 
+func TestIdentityRPCBinaryCodecRoundTripsResolveDevice(t *testing.T) {
+	req := identityRPCRequest{
+		Op:         identityRPCResolveDevice,
+		SlotID:     2,
+		UID:        "u1",
+		DeviceFlag: 1,
+		DeviceID:   "browser-2",
+	}
+
+	reqBody, err := encodeIdentityRPCRequestBinary(req)
+	require.NoError(t, err)
+	require.True(t, isIdentityRPCRequestBinary(reqBody))
+
+	gotReq, err := decodeIdentityRPCRequest(reqBody)
+	require.NoError(t, err)
+	require.Equal(t, req, gotReq)
+}
+
 func TestSubscriberRPCBinaryCodecRoundTrip(t *testing.T) {
 	req := subscriberRPCRequest{
 		SlotID:      2,

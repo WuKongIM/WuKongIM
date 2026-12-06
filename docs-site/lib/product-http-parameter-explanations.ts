@@ -148,13 +148,16 @@ export const productHTTPParameterExplanations = {
         token: explanation('与该用户和设备类别一起持久化的不透明 Token；默认 Gateway 要求后续 CONNECT 凭据与它完全匹配。', 'Opaque token persisted for this user and device category; the default Gateway requires later CONNECT credentials to match it exactly.'),
         device_flag: explanation('设备类别；0=APP、1=Web、2=PC、99=系统设备，省略时为 0。', 'Device category; 0=APP, 1=Web, 2=PC, and 99=system, defaulting to 0 when omitted.'),
         device_level: explanation('同类设备冲突级别；0=Slave、1=Master，省略时为 0。', 'Same-category device conflict level; 0=Slave and 1=Master, defaulting to 0 when omitted.'),
+        device_id: explanation('可选的设备唯一标识（最长 128 字节）；传入后按 (uid, device_flag, device_id) 独立保存 Token，单 (uid, device_flag) 上限 64 条，超限淘汰最旧条目。', 'Optional per-device identifier (up to 128 bytes); stores an independent token under (uid, device_flag, device_id), capped at 64 entries per (uid, device_flag) with oldest-entry eviction.'),
       },
     },
     DeviceQuitRequest: {
-      description: explanation('设备退出参数；入口保留 uid/device_flag 旧式弱校验，并对可选 reason/reason_code 做边界校验。', 'Device sign-out parameters retaining legacy weak validation on uid/device_flag while bounding optional reason/reason_code.'),
+      description: explanation('设备退出参数；支持按整类 device_flag、按单个 device_id（置空吊销并防回退旧共享 Token）或按单个 session_id（仅踢连接不吊销凭证）下线。', 'Device sign-out parameters supporting flag-wide quit, single device_id revocation (blank-token tombstone without legacy fallback), or single session_id disconnect without token revocation.'),
       properties: {
         uid: explanation('要退出设备的用户 ID；入口本身不校验空值。', 'User ID whose device is signed out; the entry itself does not reject an empty value.'),
-        device_flag: explanation('要退出的设备类别；-1 同时选择 APP、Web 与 PC，其他整数在用例层转为 uint8。', 'Device category to sign out; -1 selects APP, Web, and PC together, while other integers are converted to uint8 by the use case.'),
+        device_flag: explanation('要退出的设备类别；-1 同时选择 APP、Web 与 PC，其他整数在用例层转为 uint8；仅传 session_id 且省略本字段时跨设备类别匹配该会话。', 'Device category to sign out; -1 selects APP, Web, and PC together, while other integers convert to uint8; omitting it with session_id matches that session across all flags.'),
+        device_id: explanation('可选的目标设备标识（最长 128 字节，与 session_id 互斥）；将置空吊销该设备 Token 并全集群踢出其在线连接。', 'Optional target device identifier (up to 128 bytes, mutually exclusive with session_id); revokes only this device via a blank-token tombstone and kicks matching sessions cluster-wide.'),
+        session_id: explanation('可选的精确在线会话 ID（uint64 整数或十进制字符串，与 device_id 互斥）；仅踢出该活跃连接，不吊销持久化 Token。', 'Optional exact live session ID as a uint64 integer or decimal string (mutually exclusive with device_id); kicks only that session without revoking durable tokens.'),
         reason: explanation('可选的 DISCONNECT 下线原因说明，最大长度 512 字节。', 'Optional DISCONNECT reason message sent to kicked sessions, up to 512 bytes.'),
         reason_code: explanation('可选的协议 DISCONNECT 原因码（0–255）；省略或为 0 时默认使用 ReasonConnectKick（12）。', 'Optional protocol DISCONNECT reason code (0-255); omitted or 0 defaults to ReasonConnectKick (12).'),
       },
@@ -476,6 +479,8 @@ export const productHTTPParameterExplanations = {
         uid,
         device_flag: explanation('在线设备类别。', 'Online device category.'),
         online: explanation('固定为 1，表示该路由在线。', 'Fixed at 1 to indicate that this route is online.'),
+        device_id: explanation('在线会话对应的设备 ID（存在时返回）。', 'Device identifier of the active session when present.'),
+        session_id: explanation('在线会话的唯一 Session ID（存在时返回，可用于按会话踢下线）。', 'Unique live Session ID when present (can be passed to /user/device_quit for session-scoped kicks).'),
       },
     },
     ChannelMember: {

@@ -146,6 +146,7 @@ func TestMetaSchemaValidateAllTables(t *testing.T) {
 	for _, tableID := range []uint32{
 		TableIDUser,
 		TableIDDevice,
+		TableIDDeviceCredential,
 		TableIDChannel,
 		TableIDSubscriber,
 		TableIDChannelRuntimeMeta,

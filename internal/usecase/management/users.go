@@ -163,6 +163,10 @@ type KickUserRequest struct {
 	UID string
 	// DeviceFlag is all, app, web, or pc.
 	DeviceFlag string
+	// DeviceID optionally targets one specific device for token revocation and kick.
+	DeviceID string
+	// SessionID optionally targets one exact live session for kick without revoking tokens.
+	SessionID uint64
 	// Reason optionally overrides the DISCONNECT reason string sent to kicked sessions.
 	Reason string
 	// ReasonCode optionally overrides the protocol DISCONNECT reason code (0 selects ReasonConnectKick).
@@ -352,6 +356,16 @@ func (a *App) KickUser(ctx context.Context, req KickUserRequest) (KickUserRespon
 	if len(req.Reason) > userusecase.MaxKickReasonBytes {
 		return KickUserResponse{}, metadb.ErrInvalidArgument
 	}
+	if req.DeviceID != "" && strings.TrimSpace(req.DeviceID) == "" {
+		return KickUserResponse{}, metadb.ErrInvalidArgument
+	}
+	deviceID := strings.TrimSpace(req.DeviceID)
+	if len(deviceID) > userusecase.MaxDeviceIDBytes {
+		return KickUserResponse{}, metadb.ErrInvalidArgument
+	}
+	if deviceID != "" && req.SessionID != 0 {
+		return KickUserResponse{}, metadb.ErrInvalidArgument
+	}
 	label, quitFlag, matchFlags, err := parseKickUserDeviceFlag(req.DeviceFlag)
 	if err != nil {
 		return KickUserResponse{}, err
@@ -360,6 +374,8 @@ func (a *App) KickUser(ctx context.Context, req KickUserRequest) (KickUserRespon
 	if err := a.userOperator.DeviceQuit(ctx, userusecase.DeviceQuitCommand{
 		UID:        uid,
 		DeviceFlag: quitFlag,
+		DeviceID:   deviceID,
+		SessionID:  req.SessionID,
 		Reason:     trimmedReason,
 		ReasonCode: req.ReasonCode,
 	}); err != nil {
@@ -376,6 +392,12 @@ func (a *App) KickUser(ctx context.Context, req KickUserRequest) (KickUserRespon
 	if a.userActions != nil {
 		for _, route := range routesByUID[uid] {
 			if !matchFlags[protocolmeta.DeviceFlag(route.DeviceFlag)] {
+				continue
+			}
+			if deviceID != "" && route.DeviceID != deviceID {
+				continue
+			}
+			if req.SessionID != 0 && route.SessionID != req.SessionID {
 				continue
 			}
 			if err := a.userActions.ApplyRouteAction(ctx, presence.RouteAction{

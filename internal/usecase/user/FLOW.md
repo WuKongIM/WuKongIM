@@ -22,15 +22,21 @@ It does not own HTTP, gateway frames, concrete storage, or cluster transport.
 ## Main Flows
 
 1. Token update validates identity and device fields, creates missing UID
-   metadata, upserts per-device token state, and schedules delayed
+   metadata, upserts legacy `(uid, device_flag)` or per-device
+   `(uid, device_flag, device_id)` token state, and schedules delayed
    `kick_then_close` route actions across the cluster (with local fallback)
-   for master-device replacement. CONNECT verification reads the same
-   UID/device row, compares the opaque token, and returns its durable device
-   level only after a match.
-2. Device quit validates optional kick reason length (at most 512 bytes),
-   clears any existing stored token row, and schedules delayed cluster-routed
-   `kick_then_close` actions (including when no stored token row exists);
-   online status prefers authority routes when configured.
+   for master-device replacement (excluding the updated `device_id` when set).
+   CONNECT verification prefers an exact per-device credential (including
+   empty-token revocation tombstones without legacy fallback) before falling
+   back to the legacy row when absent, compares the opaque token in constant
+   time, and returns its durable device level only after a match.
+2. Device quit validates optional `reason` (at most 512 bytes), `device_id`
+   (at most 128 bytes), and mutually exclusive `device_id`/`session_id`:
+   flag-wide quit clears both legacy and per-device tokens for the flag;
+   `device_id` quit writes a blank-token revocation tombstone for that device
+   and kicks only matching routes; `session_id` quit kicks only the exact live
+   session without revoking durable tokens. Online status prefers authority
+   routes when configured and includes optional `device_id`/`session_id`.
 3. System UID commands persist the reserved set and maintain the process-local
    fast-check cache; restore resume replaces that cache from the restore port
    before foreground admission.

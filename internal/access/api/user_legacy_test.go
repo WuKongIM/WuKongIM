@@ -115,6 +115,11 @@ func TestDeviceQuitParsesOptionalReasonAndValidatesReasonCode(t *testing.T) {
 		`{"uid":"u1","device_flag":0,"reason_code":-1}`,
 		`{"uid":"u1","device_flag":0,"reason_code":256}`,
 		`{"uid":"u1","device_flag":0,"reason":"` + strings.Repeat("x", userusecase.MaxKickReasonBytes+1) + `"}`,
+		`{"uid":"u1","device_flag":1,"device_id":"   "}`,
+		`{"uid":"u1","device_flag":1,"device_id":"` + strings.Repeat("d", userusecase.MaxDeviceIDBytes+1) + `"}`,
+		`{"uid":"u1","device_flag":1,"device_id":"web-1","session_id":42}`,
+		`{"uid":"u1","session_id":"not-a-number"}`,
+		`{"uid":"u1","session_id":-1}`,
 	} {
 		rec = httptest.NewRecorder()
 		req = httptest.NewRequest(http.MethodPost, "/user/device_quit", bytes.NewBufferString(body))
@@ -123,6 +128,59 @@ func TestDeviceQuitParsesOptionalReasonAndValidatesReasonCode(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("invalid body %s status = %d, want 400", body, rec.Code)
 		}
+	}
+}
+
+func TestUpdateTokenAndDeviceQuitPassDeviceIDAndSessionID(t *testing.T) {
+	users := &recordingUserUsecase{}
+	srv := New(Options{Users: users})
+
+	// /user/token with optional device_id
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/user/token", bytes.NewBufferString(`{"uid":"u1","token":"tok-w1","device_flag":1,"device_level":0,"device_id":"web-1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("token status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if len(users.tokenCommands) != 1 || users.tokenCommands[0].DeviceID != "web-1" {
+		t.Fatalf("tokenCommands = %#v, want DeviceID=web-1", users.tokenCommands)
+	}
+
+	// /user/device_quit by device_id
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/user/device_quit", bytes.NewBufferString(`{"uid":"u1","device_flag":1,"device_id":"web-1","reason":"logout"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("device_id quit status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	// /user/device_quit by numeric session_id with omitted device_flag -> DeviceFlag=-1
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/user/device_quit", bytes.NewBufferString(`{"uid":"u1","session_id":98765}`))
+	req.Header.Set("Content-Type", "application/json")
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("numeric session_id quit status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	// /user/device_quit by string session_id with explicit device_flag
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/user/device_quit", bytes.NewBufferString(`{"uid":"u1","device_flag":1,"session_id":"18446744073709551615"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("string session_id quit status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	want := []userusecase.DeviceQuitCommand{
+		{UID: "u1", DeviceFlag: 1, DeviceID: "web-1", Reason: "logout"},
+		{UID: "u1", DeviceFlag: -1, SessionID: 98765},
+		{UID: "u1", DeviceFlag: 1, SessionID: ^uint64(0)},
+	}
+	if !equalDeviceQuitCommands(users.deviceQuitCommands, want) {
+		t.Fatalf("deviceQuitCommands = %#v, want %#v", users.deviceQuitCommands, want)
 	}
 }
 
