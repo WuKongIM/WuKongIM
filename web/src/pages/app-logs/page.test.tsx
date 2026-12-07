@@ -360,7 +360,8 @@ test("appends rotation and line events when live follow is enabled", async () =>
   renderPanel()
 
   await screen.findByRole("heading", { name: "Node Process Logs" })
-  expect((await screen.findAllByText("0 events")).length).toBeGreaterThan(0)
+  await screen.findByRole("log")
+  expect(screen.getAllByText("0 events").length).toBeGreaterThan(0)
   await user.click(screen.getByLabelText("Follow tail"))
 
   expect((await screen.findAllByText("Log rotated; cursor moved to the new file.")).length).toBeGreaterThan(0)

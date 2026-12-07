@@ -21,7 +21,7 @@ else
         sel_go=true ;;
     esac
     case "$path" in
-      web/*|internal/access/manager/*|internal/usecase/management/*|internal/runtime/online/*|test/e2e/cluster/*)
+      web/*|internal/access/manager/*|internal/usecase/management/*|internal/runtime/online/*|internal/config/schema.go|test/e2e/cluster/*)
         sel_web=true ;;
     esac
     case "$path" in
