@@ -69,6 +69,11 @@ commit_coordinator_shards = 1
 storage_disk_slow_threshold = "1s"
 
 [channel]
+# Automatic time-based message retention age (Go duration, e.g. "720h" for 30 days).
+# "0s" disables automatic expiration. When > 0, each channel leader automatically
+# advances its durable logical retention boundary for continuous expired message prefixes.
+# Set message_retention_physical_gc_enable = true to also delete expired rows from disk.
+message_retention_max_age = "0s"
 message_retention_physical_gc_enable = false
 message_retention_scan_interval = "1m"
 message_retention_channel_batch_size = 128

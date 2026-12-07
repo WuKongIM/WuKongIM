@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -969,4 +970,237 @@ func requirePhysicalMessagesDeleted(t *testing.T, node suite.StartedNode, channe
 		require.NoError(t, err)
 		require.False(t, found, "retained message id %d should be removed from index on node %d", msg.ID, node.Spec.ID)
 	}
+}
+
+func requirePhysicalMessagesPresent(t *testing.T, node suite.StartedNode, channelID string, channelType uint8, messages []sentMessage) {
+	t.Helper()
+
+	factory := channelstore.NewMessageDBFactory(filepath.Join(node.Spec.DataDir, "messages"))
+	defer func() { require.NoError(t, factory.Close()) }()
+	id := channel.ChannelID{ID: channelID, Type: channelType}
+	store, err := factory.ChannelStore(channel.ChannelKeyForID(id), id)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	ctx := context.Background()
+	for _, msg := range messages {
+		read, err := store.ReadCommitted(ctx, channelstore.ReadCommittedRequest{FromSeq: msg.Seq, MaxSeq: msg.Seq, Limit: 1, MaxBytes: 1024})
+		require.NoError(t, err)
+		require.Len(t, read.Messages, 1, "message seq %d should remain physically present on node %d when physical GC is disabled", msg.Seq, node.Spec.ID)
+		require.Equal(t, msg.ID, read.Messages[0].MessageID)
+	}
+}
+
+func requireSingleNodeManagerMessageSeqsEventually(t *testing.T, node *suite.StartedNode, channelID string, channelType uint8, want []uint64) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	var lastSeqs []uint64
+	var lastErr error
+	for {
+		seqs, err := managerMessageSeqs(ctx, *node, channelID, channelType)
+		if err == nil {
+			lastSeqs = seqs
+			if equalSeqs(seqs, want) {
+				return
+			}
+			lastErr = fmt.Errorf("seqs = %v, want %v", seqs, want)
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("manager messages on node %d timed out: lastSeqs=%v lastErr=%v\n%s", node.Spec.ID, lastSeqs, lastErr, node.DumpDiagnostics())
+		case <-ticker.C:
+		}
+	}
+}
+
+func readNodeCombinedLogs(node suite.StartedNode) string {
+	var b strings.Builder
+	for _, path := range []string{node.Spec.StdoutPath, node.Spec.StderrPath} {
+		if path == "" {
+			continue
+		}
+		if data, err := os.ReadFile(path); err == nil {
+			b.Write(data)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func TestSingleNodeAutoMessageRetentionMaxAgeLogicalAndPhysical(t *testing.T) {
+	t.Run("logical_only_without_physical_gc", func(t *testing.T) {
+		s := suite.New(t)
+		node := s.StartSingleNodeCluster(
+			suite.WithManagerHTTP(),
+			suite.WithNodeConfigOverrides(1, map[string]string{
+				"WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE":            "1500ms",
+				"WK_CHANNEL_MESSAGE_RETENTION_PHYSICAL_GC_ENABLE": "false",
+				"WK_CHANNEL_MESSAGE_RETENTION_SCAN_INTERVAL":      "100ms",
+				"WK_CHANNEL_MESSAGE_RETENTION_CHANNEL_BATCH_SIZE": "16",
+				"WK_CHANNEL_MESSAGE_RETENTION_MAX_TRIM_MESSAGES":  "10",
+			}),
+		)
+
+		const (
+			channelID   = "issue374-single-logical-only"
+			channelType = frame.ChannelTypeGroup
+		)
+		oldMsgs := appendGroupMessages(t, node, channelID, channelType, 2)
+		require.Len(t, oldMsgs, 2)
+		requireSingleNodeManagerMessageSeqsEventually(t, node, channelID, channelType, []uint64{oldMsgs[1].Seq, oldMsgs[0].Seq})
+
+		// Wait until oldMsgs exceed MaxAge, then send a fresh message.
+		time.Sleep(1800 * time.Millisecond)
+		freshMsg := appendGroupMessages(t, node, channelID, channelType, 1)[0]
+		require.Equal(t, oldMsgs[1].Seq+1, freshMsg.Seq)
+
+		// Logical retention must hide oldMsgs while keeping freshMsg visible.
+		requireSingleNodeManagerMessageSeqsEventually(t, node, channelID, channelType, []uint64{freshMsg.Seq})
+
+		// Verify startup warning log reminded operator that physical GC is disabled.
+		logs := readNodeCombinedLogs(*node)
+		require.Contains(t, logs, "pkg.cluster.channel_retention.physical_gc_disabled", node.DumpDiagnostics())
+
+		// Stop node and inspect disk: physical rows must remain intact when physical GC is disabled.
+		require.NoError(t, node.Stop())
+		requirePhysicalMessagesPresent(t, *node, channelID, channelType, append(oldMsgs, freshMsg))
+	})
+
+	t.Run("logical_and_physical_gc_including_full_expiry", func(t *testing.T) {
+		s := suite.New(t)
+		node := s.StartSingleNodeCluster(
+			suite.WithManagerHTTP(),
+			suite.WithNodeConfigOverrides(1, map[string]string{
+				"WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE":            "2500ms",
+				"WK_CHANNEL_MESSAGE_RETENTION_PHYSICAL_GC_ENABLE": "true",
+				"WK_CHANNEL_MESSAGE_RETENTION_SCAN_INTERVAL":      "100ms",
+				"WK_CHANNEL_MESSAGE_RETENTION_CHANNEL_BATCH_SIZE": "16",
+				"WK_CHANNEL_MESSAGE_RETENTION_MAX_TRIM_MESSAGES":  "10",
+			}),
+		)
+
+		const (
+			channelID   = "issue374-single-physical-full"
+			channelType = frame.ChannelTypeGroup
+		)
+		oldMsgs := appendGroupMessages(t, node, channelID, channelType, 2)
+		require.Len(t, oldMsgs, 2)
+		requireSingleNodeManagerMessageSeqsEventually(t, node, channelID, channelType, []uint64{oldMsgs[1].Seq, oldMsgs[0].Seq})
+
+		// Age oldMsgs past MaxAge (2.5s), then send a fresh message so only oldMsgs expire first.
+		time.Sleep(2700 * time.Millisecond)
+		freshMsg := appendGroupMessages(t, node, channelID, channelType, 1)[0]
+		require.Equal(t, oldMsgs[1].Seq+1, freshMsg.Seq)
+
+		requireSingleNodeManagerMessageSeqsEventually(t, node, channelID, channelType, []uint64{freshMsg.Seq})
+		// Give physical GC loop a short moment to complete disk trim before stopping for disk verification.
+		time.Sleep(400 * time.Millisecond)
+
+		require.NotNil(t, node.Process)
+		binaryPath := node.Process.BinaryPath
+		require.NoError(t, node.Stop())
+		requirePhysicalRetentionApplied(t, *node, channelID, channelType, oldMsgs, freshMsg)
+
+		// Restart node and allow freshMsg to also expire (2A: full channel expiry).
+		proc := &suite.NodeProcess{Spec: node.Spec, BinaryPath: binaryPath}
+		require.NoError(t, proc.Start(), node.DumpDiagnostics())
+		node.Process = proc
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err := node.Process.WaitHTTPReady(ctx, node.APIAddr(), "/readyz")
+		require.NoError(t, err, node.DumpDiagnostics())
+		_, err = node.Process.WaitHTTPReady(ctx, node.ManagerAddr(), "/manager/auth-status")
+		require.NoError(t, err, node.DumpDiagnostics())
+
+		requireSingleNodeManagerMessageSeqsEventually(t, node, channelID, channelType, []uint64{})
+		time.Sleep(400 * time.Millisecond)
+
+		// Stop and verify freshMsg is physically deleted as well.
+		require.NoError(t, node.Stop())
+		requirePhysicalMessagesDeleted(t, *node, channelID, channelType, []sentMessage{freshMsg})
+
+		// Restart and verify subsequent send commits monotonically at seq=4 and is visible.
+		proc2 := &suite.NodeProcess{Spec: node.Spec, BinaryPath: binaryPath}
+		require.NoError(t, proc2.Start(), node.DumpDiagnostics())
+		node.Process = proc2
+		_, err = node.Process.WaitHTTPReady(ctx, node.APIAddr(), "/readyz")
+		require.NoError(t, err, node.DumpDiagnostics())
+		_, err = node.Process.WaitHTTPReady(ctx, node.ManagerAddr(), "/manager/auth-status")
+		require.NoError(t, err, node.DumpDiagnostics())
+
+		postExpiry := appendGroupMessages(t, node, channelID, channelType, 1)[0]
+		require.Equal(t, freshMsg.Seq+1, postExpiry.Seq)
+		requireSingleNodeManagerMessageSeqsEventually(t, node, channelID, channelType, []uint64{postExpiry.Seq})
+	})
+}
+
+func TestThreeNodeAutoMessageRetentionMaxAgeAcrossReplicas(t *testing.T) {
+	s := suite.New(t)
+	opts := []suite.Option{suite.WithManagerHTTP()}
+	for nodeID := uint64(1); nodeID <= 3; nodeID++ {
+		opts = append(opts, suite.WithNodeConfigOverrides(nodeID, map[string]string{
+			"WK_CLUSTER_SLOT_REPLICA_N":                       "2",
+			"WK_CLUSTER_CHANNEL_REPLICA_N":                    "2",
+			"WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE":            "3s",
+			"WK_CHANNEL_MESSAGE_RETENTION_PHYSICAL_GC_ENABLE": "true",
+			"WK_CHANNEL_MESSAGE_RETENTION_SCAN_INTERVAL":      "100ms",
+			"WK_CHANNEL_MESSAGE_RETENTION_CHANNEL_BATCH_SIZE": "16",
+			"WK_CHANNEL_MESSAGE_RETENTION_MAX_TRIM_MESSAGES":  "10",
+		}))
+	}
+	cluster := s.StartThreeNodeCluster(opts...)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	require.NoError(t, cluster.WaitClusterReady(ctx), cluster.DumpDiagnostics())
+
+	const (
+		channelID   = "issue374-three-node-auto-retention"
+		channelType = frame.ChannelTypeGroup
+	)
+	oldMsgs := appendGroupMessages(t, cluster.MustNode(1), channelID, channelType, 2)
+	require.Len(t, oldMsgs, 2)
+	for _, node := range cluster.Nodes {
+		requireManagerMessageSeqsEventually(t, cluster, node, channelID, channelType, []uint64{oldMsgs[1].Seq, oldMsgs[0].Seq})
+	}
+
+	meta := suite.RequireChannelRuntimeMetaEventually(t, cluster, cluster.MustNode(1), channelID, channelType, 10*time.Second)
+	require.NotZero(t, meta.Leader, cluster.DumpDiagnostics())
+	require.Len(t, meta.Replicas, 2, cluster.DumpDiagnostics())
+
+	// Age oldMsgs past MaxAge (3s), then append a fresh message.
+	time.Sleep(3300 * time.Millisecond)
+	freshMsg := appendGroupMessages(t, cluster.MustNode(1), channelID, channelType, 1)[0]
+	require.Equal(t, oldMsgs[1].Seq+1, freshMsg.Seq)
+
+	// Every node (leader, follower, and non-replica ingress) must reflect the automatically advanced retention boundary.
+	for _, node := range cluster.Nodes {
+		requireManagerMessageSeqsEventually(t, cluster, node, channelID, channelType, []uint64{freshMsg.Seq})
+	}
+
+	// Allow follower committed refresh and physical GC to complete across replicas before inspecting disk.
+	time.Sleep(800 * time.Millisecond)
+	require.NotNil(t, cluster.Nodes[0].Process)
+	binaryPath := cluster.Nodes[0].Process.BinaryPath
+	stopNodesConcurrently(t, cluster.Nodes)
+
+	for _, replicaID := range meta.Replicas {
+		requirePhysicalRetentionApplied(t, *cluster.MustNode(replicaID), channelID, channelType, oldMsgs, freshMsg)
+	}
+
+	// Restart cluster and confirm post-restart writes still commit cleanly on the channel.
+	startNodesConcurrently(t, cluster.Nodes, binaryPath)
+	require.NoError(t, cluster.WaitClusterReady(ctx), cluster.DumpDiagnostics())
+	recoveredMeta := requireChannelWritableEventually(t, cluster, cluster.MustNode(1), channelID, channelType, meta.LeaderEpoch, 45*time.Second)
+	t.Logf("issue374 post-restart channel writable: leader=%d leader_epoch=%d", recoveredMeta.Leader, recoveredMeta.LeaderEpoch)
+
+	afterRestart := appendGroupMessages(t, cluster.MustNode(1), channelID, channelType, 1)[0]
+	require.Greater(t, afterRestart.Seq, freshMsg.Seq, cluster.DumpDiagnostics())
 }

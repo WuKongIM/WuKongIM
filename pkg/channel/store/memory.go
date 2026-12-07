@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 )
@@ -778,6 +779,36 @@ func (s *MemoryChannelStore) LoadRetentionState(ctx context.Context) (RetentionS
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.retention, nil
+}
+
+// ScanExpiredMessagePrefix scans the continuous in-memory message prefix whose timestamps are at or before cutoff.
+func (s *MemoryChannelStore) ScanExpiredMessagePrefix(ctx context.Context, fromSeq uint64, cutoff time.Time, limit int) (ExpiredPrefixScanResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ExpiredPrefixScanResult{}, err
+	}
+	if fromSeq == 0 {
+		fromSeq = 1
+	}
+	result := ExpiredPrefixScanResult{FromSeq: fromSeq}
+	if limit <= 0 {
+		return result, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	expectedSeq := fromSeq
+	for result.Count < limit {
+		record, ok := s.recordBySeqLocked(expectedSeq)
+		if !ok {
+			break
+		}
+		if record.ServerTimestampMS <= 0 || time.UnixMilli(record.ServerTimestampMS).After(cutoff) {
+			break
+		}
+		result.ThroughSeq = expectedSeq
+		result.Count++
+		expectedSeq++
+	}
+	return result, nil
 }
 
 // AdoptRetentionBoundary records a monotonic local retention boundary.

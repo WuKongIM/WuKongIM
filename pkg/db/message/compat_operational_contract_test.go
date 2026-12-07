@@ -181,3 +181,133 @@ func compatOperationalRecord(t *testing.T, id channel.ChannelID, messageID uint6
 	payload := encodeCompatTestMessage(t, message)
 	return channel.Record{ID: messageID, Payload: payload, SizeBytes: len(payload)}
 }
+
+func compatOperationalRecordWithTimes(t *testing.T, id channel.ChannelID, messageID uint64, clientMsgNo, fromUID string, timestamp int32, serverTimestampMS int64) channel.Record {
+	t.Helper()
+	message := channel.Message{
+		MessageID: messageID, ClientMsgNo: clientMsgNo, FromUID: fromUID, Timestamp: timestamp, ServerTimestampMS: serverTimestampMS,
+		ChannelID: id.ID, ChannelType: id.Type, Payload: []byte(clientMsgNo),
+	}
+	record, err := EncodeMessageRecord(message, 0)
+	if err != nil {
+		t.Fatalf("EncodeMessageRecord() error = %v", err)
+	}
+	return record
+}
+
+func TestScanExpiredMessagePrefixUsesServerTimestampMSAndLegacyFallback(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("server_timestamp_ms_prefix_boundary_limit_and_resume", func(t *testing.T) {
+		engine := openCompatEngine(t)
+		id := channel.ChannelID{ID: "expired-ms", Type: 1}
+		store := mustForChannel(t, engine, channel.ChannelKey("expired-ms"), id)
+		defer store.Close()
+
+		_, err := store.Append([]channel.Record{
+			compatOperationalRecordWithTimes(t, id, 3001, "m1", "u1", 0, base.Add(-2*time.Hour).UnixMilli()),
+			compatOperationalRecordWithTimes(t, id, 3002, "m2", "u1", 0, base.Add(-time.Hour).UnixMilli()),
+			compatOperationalRecordWithTimes(t, id, 3003, "m3", "u1", 0, base.Add(-time.Hour+time.Millisecond).UnixMilli()),
+		})
+		if err != nil {
+			t.Fatalf("Append() error = %v", err)
+		}
+
+		// Exact cutoff inclusive: seq 1 and 2 expire, seq 3 (+1ms) stops the prefix scan.
+		cutoff := base.Add(-time.Hour)
+		got, err := store.ScanExpiredMessagePrefix(1, cutoff, 10)
+		if err != nil || got.FromSeq != 1 || got.ThroughSeq != 2 || got.Count != 2 {
+			t.Fatalf("ScanExpiredMessagePrefix(1, cutoff, 10) = %#v, %v; want FromSeq=1 ThroughSeq=2 Count=2", got, err)
+		}
+
+		// Limit caps the scanned count even when more rows are expired.
+		limited, err := store.ScanExpiredMessagePrefix(1, cutoff, 1)
+		if err != nil || limited.FromSeq != 1 || limited.ThroughSeq != 1 || limited.Count != 1 {
+			t.Fatalf("ScanExpiredMessagePrefix(1, cutoff, 1) = %#v, %v; want FromSeq=1 ThroughSeq=1 Count=1", limited, err)
+		}
+
+		// Resuming from seq 2 scans only seq 2.
+		resumed, err := store.ScanExpiredMessagePrefix(2, cutoff, 10)
+		if err != nil || resumed.FromSeq != 2 || resumed.ThroughSeq != 2 || resumed.Count != 1 {
+			t.Fatalf("ScanExpiredMessagePrefix(2, cutoff, 10) = %#v, %v; want FromSeq=2 ThroughSeq=2 Count=1", resumed, err)
+		}
+
+		// Full-channel expiry when cutoff passes seq 3.
+		all, err := store.ScanExpiredMessagePrefix(3, base, 10)
+		if err != nil || all.FromSeq != 3 || all.ThroughSeq != 3 || all.Count != 1 {
+			t.Fatalf("ScanExpiredMessagePrefix(3, base, 10) = %#v, %v; want FromSeq=3 ThroughSeq=3 Count=1", all, err)
+		}
+
+		// Past LEO returns zero ThroughSeq cleanly.
+		past, err := store.ScanExpiredMessagePrefix(4, base, 10)
+		if err != nil || past.FromSeq != 4 || past.ThroughSeq != 0 || past.Count != 0 {
+			t.Fatalf("ScanExpiredMessagePrefix(4, base, 10) = %#v, %v; want empty", past, err)
+		}
+	})
+
+	t.Run("stops_conservatively_on_zero_timestamp_and_supports_legacy_timestamp", func(t *testing.T) {
+		if _, ok := messageRowTime(messageRow{}); ok {
+			t.Fatal("messageRowTime(zero) ok = true, want false")
+		}
+
+		engine := openCompatEngine(t)
+		id := channel.ChannelID{ID: "expired-mixed", Type: 1}
+		store := mustForChannel(t, engine, channel.ChannelKey("expired-mixed"), id)
+		defer store.Close()
+
+		_, err := store.Append([]channel.Record{
+			// Legacy Timestamp only (expired even after Append fills default ServerTimestampMS=now).
+			compatOperationalRecordWithTimes(t, id, 4001, "legacy", "u1", int32(base.Add(-2*time.Hour).Unix()), 0),
+			// Fresh v3 row stops the prefix scan even though seq 3 has an expired timestamp.
+			compatOperationalRecordWithTimes(t, id, 4002, "fresh", "u1", 0, base.Add(-10*time.Minute).UnixMilli()),
+			compatOperationalRecordWithTimes(t, id, 4003, "after-fresh", "u1", 0, base.Add(-2*time.Hour).UnixMilli()),
+		})
+		if err != nil {
+			t.Fatalf("Append() error = %v", err)
+		}
+
+		got, err := store.ScanExpiredMessagePrefix(1, base.Add(-time.Hour), 10)
+		if err != nil || got.ThroughSeq != 1 || got.Count != 1 {
+			t.Fatalf("ScanExpiredMessagePrefix(mixed) = %#v, %v; want ThroughSeq=1 Count=1", got, err)
+		}
+
+		// Write an untimestamped row (Timestamp=0, ServerTimestampMS=0) directly to verify conservative stop.
+		zeroKey := encodeMessageRowKey(store.log.key, 1, messageHeaderFamilyID)
+		zeroVal, err := encodeMessageHeader(zeroKey, messageRow{MessageSeq: 1, MessageID: 4001})
+		if err != nil {
+			t.Fatalf("encodeMessageHeader() error = %v", err)
+		}
+		batch := store.log.db.engine.NewBatch()
+		defer batch.Close()
+		if err := batch.Set(zeroKey, zeroVal); err != nil {
+			t.Fatalf("batch.Set(zero header) error = %v", err)
+		}
+		if err := batch.Commit(true); err != nil {
+			t.Fatalf("batch.Commit(zero header) error = %v", err)
+		}
+		stopped, err := store.ScanExpiredMessagePrefix(1, base, 10)
+		if err != nil || stopped.ThroughSeq != 0 || stopped.Count != 0 {
+			t.Fatalf("ScanExpiredMessagePrefix(zero header) = %#v, %v; want ThroughSeq=0 Count=0", stopped, err)
+		}
+
+		// Migrated row with matching Timestamp + ServerTimestampMS preserves sub-second precision.
+		id2 := channel.ChannelID{ID: "expired-migrated", Type: 1}
+		store2 := mustForChannel(t, engine, channel.ChannelKey("expired-migrated"), id2)
+		defer store2.Close()
+		migratedSec := base.Add(-time.Hour)
+		_, err = store2.Append([]channel.Record{
+			compatOperationalRecordWithTimes(t, id2, 4004, "migrated-subsec", "u1", int32(migratedSec.Unix()), migratedSec.Add(500*time.Millisecond).UnixMilli()),
+		})
+		if err != nil {
+			t.Fatalf("Append(migrated) error = %v", err)
+		}
+		beforeHalf, err := store2.ScanExpiredMessagePrefix(1, migratedSec.Add(200*time.Millisecond), 10)
+		if err != nil || beforeHalf.ThroughSeq != 0 || beforeHalf.Count != 0 {
+			t.Fatalf("ScanExpiredMessagePrefix(migrated before +500ms) = %#v, %v; want ThroughSeq=0 Count=0", beforeHalf, err)
+		}
+		atHalf, err := store2.ScanExpiredMessagePrefix(1, migratedSec.Add(500*time.Millisecond), 10)
+		if err != nil || atHalf.ThroughSeq != 1 || atHalf.Count != 1 {
+			t.Fatalf("ScanExpiredMessagePrefix(migrated at +500ms) = %#v, %v; want ThroughSeq=1 Count=1", atHalf, err)
+		}
+	})
+}

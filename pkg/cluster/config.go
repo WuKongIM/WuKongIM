@@ -248,8 +248,12 @@ type ChannelMigrationConfig struct {
 	TaskLimit int
 }
 
-// ChannelRetentionConfig contains node-owned Channel physical cleanup settings.
+// ChannelRetentionConfig contains node-owned Channel automatic expiration and physical cleanup settings.
 type ChannelRetentionConfig struct {
+	// MaxAge automatically advances each leader channel's durable logical retention
+	// boundary for continuous expired message prefixes older than MaxAge. Zero disables
+	// automatic age-based expiration.
+	MaxAge time.Duration
 	// PhysicalGCEnabled enables the background local physical retention cleanup loop.
 	PhysicalGCEnabled bool
 	// ScanInterval controls how often the background cleanup loop scans one catalog page.
@@ -619,6 +623,9 @@ func (c Config) validate() error {
 		return ErrInvalidConfig
 	}
 	if c.ChannelMigration.TaskLimit < 0 {
+		return ErrInvalidConfig
+	}
+	if c.ChannelRetention.MaxAge < 0 {
 		return ErrInvalidConfig
 	}
 	if c.ChannelRetention.ScanInterval < 0 {

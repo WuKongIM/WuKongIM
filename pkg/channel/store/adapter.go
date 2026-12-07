@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"time"
+
 	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
@@ -42,6 +44,21 @@ type CheckpointBatcher interface {
 // ChannelCatalogLister pages the local message-store channel catalog.
 type ChannelCatalogLister interface {
 	ListChannelsPage(ctx context.Context, after ch.ChannelKey, limit int) ([]ChannelCatalogEntry, ch.ChannelKey, bool, error)
+}
+
+// ExpiredPrefixScanResult summarizes one continuous local message prefix whose timestamps are at or before cutoff.
+type ExpiredPrefixScanResult struct {
+	// FromSeq is the starting message sequence inspected.
+	FromSeq uint64
+	// ThroughSeq is the highest contiguous expired message sequence found, or zero if none expired.
+	ThroughSeq uint64
+	// Count is the number of contiguous expired messages found up to the requested limit.
+	Count int
+}
+
+// ExpiredMessagePrefixScanner scans the continuous local message prefix whose timestamps have expired.
+type ExpiredMessagePrefixScanner interface {
+	ScanExpiredMessagePrefix(ctx context.Context, fromSeq uint64, cutoff time.Time, limit int) (ExpiredPrefixScanResult, error)
 }
 
 // ChannelStore is the narrow persistence contract used by the channel runtime.

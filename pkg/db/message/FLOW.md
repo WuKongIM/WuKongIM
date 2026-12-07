@@ -93,7 +93,7 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
 - Caller cancellation stops waiting but cannot release commit-owned locks or
   pins before build, physical commit, publish, or terminal shutdown. Native timings retain availability and count physical batches, not logical requests. Optional typed commit observation binds only prepared writers and dependent staged replays; already-durable independent rows and filtered failures never inherit a sibling cohort. Bounded owner sets retain no caller context/payload. Two whole links distinguish discarded/rebuilt attempts, copied native facts and terminal cleanup; continuous windows are not legacy phase sums, and published Traces never reopen.
 - Retention and truncation remove primary and secondary rows together. Logical
-  retention preserves canonical lookup state until physical deletion.
+  retention preserves canonical lookup state until physical deletion; `ScanExpiredMessagePrefix` reads v3 `ServerTimestampMS` with legacy `Timestamp` fallback and stops conservatively on untimestamped rows.
   MQTT System 12 clamps physical trim at copied-through independently of logical visibility.
   Bounded original reads fence incarnation/HW and reject gaps; local CAS proves no distributed authority.
   Format 4's System 13 protects pending prefixes; HW atomically creates System 12.

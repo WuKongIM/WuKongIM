@@ -499,3 +499,11 @@ func TestConfigRejectsVoterRoleMissingLocalNode(t *testing.T) {
 		t.Fatalf("validate() error = %v, want ErrInvalidConfig", err)
 	}
 }
+
+func TestConfigRejectsNegativeChannelRetentionMaxAge(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.ChannelRetention.MaxAge = -time.Second
+	if err := cfg.validate(); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("validate() error = %v, want ErrInvalidConfig", err)
+	}
+}

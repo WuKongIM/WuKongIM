@@ -170,6 +170,7 @@ func TestChannelMessageRetentionConfigDefaults(t *testing.T) {
 	app := &App{cfg: Config{DataDir: t.TempDir()}}
 	require.NoError(t, app.applyConfigDefaults())
 
+	require.Equal(t, time.Duration(0), app.cfg.ChannelMessageRetention.MaxAge)
 	require.False(t, app.cfg.ChannelMessageRetention.PhysicalGCEnabled)
 	require.Equal(t, time.Minute, app.cfg.ChannelMessageRetention.ScanInterval)
 	require.Equal(t, 128, app.cfg.ChannelMessageRetention.ChannelBatchSize)
@@ -177,6 +178,7 @@ func TestChannelMessageRetentionConfigDefaults(t *testing.T) {
 	require.Equal(t, 0, app.cfg.ChannelMessageRetention.MaxTrimBytes)
 
 	cluster := defaultClusterConfig(app.cfg)
+	require.Equal(t, app.cfg.ChannelMessageRetention.MaxAge, cluster.ChannelRetention.MaxAge)
 	require.Equal(t, app.cfg.ChannelMessageRetention.PhysicalGCEnabled, cluster.ChannelRetention.PhysicalGCEnabled)
 	require.Equal(t, app.cfg.ChannelMessageRetention.ScanInterval, cluster.ChannelRetention.ScanInterval)
 	require.Equal(t, app.cfg.ChannelMessageRetention.ChannelBatchSize, cluster.ChannelRetention.ChannelBatchSize)
@@ -186,6 +188,7 @@ func TestChannelMessageRetentionConfigDefaults(t *testing.T) {
 
 func TestChannelMessageRetentionConfigValidationRejectsInvalidBounds(t *testing.T) {
 	cases := []ChannelMessageRetentionConfig{
+		{MaxAge: -time.Second},
 		{ScanInterval: -time.Second},
 		{ChannelBatchSize: -1},
 		{MaxTrimMessages: -1},

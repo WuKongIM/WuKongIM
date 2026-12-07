@@ -67,7 +67,7 @@ flowchart TD
 
 ## 消息保留
 
-启用 `channel.message_retention_*` 物理 GC 前：
+通过 `channel.message_retention_max_age`（Go 时长格式，如 `"720h"` 表示 30 天，默认 `"0s"` 关闭）可自动按时间过期历史消息；需同时启用 `channel.message_retention_physical_gc_enable = true` 才会实际删除磁盘上的过期行并释放空间。启用自动过期或物理 GC 前：
 
 1. 明确保留期、恢复目标与备份边界。
 2. 在真实数据规模下验证扫描间隔、每批频道数、消息数与字节上限。
@@ -78,7 +78,9 @@ flowchart TD
 <details>
   <summary>完整消息保留与物理裁剪说明</summary>
 
-`channel.message_retention_*` 控制扫描与物理裁剪。启用物理 GC 前，先定义业务保留期、恢复目标和备份边界，并验证裁剪不会破坏所需的历史读取。
+`channel.message_retention_*` 控制按时间自动推进逻辑边界与后台物理裁剪。配置 `channel.message_retention_max_age > 0` 后，各频道 Leader 会按 `channel.message_retention_scan_interval` 周期扫描超过保留时长的连续历史前缀，并在确认安全复制水位（`HW` 与 `MinISRMatchOffset`）后通过 Slot 元数据推进持久化的 `RetentionThroughSeq`（包括整个空闲频道的全部过期消息）；若未开启 `channel.message_retention_physical_gc_enable = true`，节点启动时会记录 `pkg.cluster.channel_retention.physical_gc_disabled` 告警，此时仅隐藏逻辑可读历史而不物理删盘。
+
+启用物理 GC 前，先定义业务保留期、恢复目标和备份边界，并验证裁剪不会破坏所需的历史读取。
 
 扫描间隔、每批频道数、单次最大消息数与字节数共同约束后台工作。更大的批次可能提高吞吐，也会增加 IO 突发、锁持有、内存和前台尾延迟；生产值必须通过真实数据规模验证。
 

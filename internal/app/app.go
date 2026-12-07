@@ -593,6 +593,7 @@ func defaultClusterConfig(cfg Config) cluster.Config {
 		clusterCfg.DataDir = cfg.DataDir
 	}
 	clusterCfg.ChannelRetention = cluster.ChannelRetentionConfig{
+		MaxAge:            cfg.ChannelMessageRetention.MaxAge,
 		PhysicalGCEnabled: cfg.ChannelMessageRetention.PhysicalGCEnabled,
 		ScanInterval:      cfg.ChannelMessageRetention.ScanInterval,
 		ChannelBatchSize:  cfg.ChannelMessageRetention.ChannelBatchSize,

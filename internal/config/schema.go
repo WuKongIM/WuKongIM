@@ -144,6 +144,7 @@ var schemaFields = []fieldSpec{
 	{TOMLPath: "channel_migration.max_tasks_per_tick", EnvKey: "WK_CHANNEL_MIGRATION_MAX_TASKS_PER_TICK", Kind: kindInt, Group: "channel_migration", Label: "Channel migration max tasks per tick"},
 	{TOMLPath: "channel_migration.task_limit", EnvKey: "WK_CHANNEL_MIGRATION_TASK_LIMIT", Kind: kindInt, Group: "channel_migration", Label: "Channel migration task limit"},
 
+	{TOMLPath: "channel.message_retention_max_age", EnvKey: "WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE", Kind: kindDuration, Group: "channel", Label: "Message retention max age"},
 	{TOMLPath: "channel.message_retention_physical_gc_enable", EnvKey: "WK_CHANNEL_MESSAGE_RETENTION_PHYSICAL_GC_ENABLE", Kind: kindBool, Group: "channel", Label: "Message retention physical GC"},
 	{TOMLPath: "channel.message_retention_scan_interval", EnvKey: "WK_CHANNEL_MESSAGE_RETENTION_SCAN_INTERVAL", Kind: kindDuration, Group: "channel", Label: "Message retention scan interval"},
 	{TOMLPath: "channel.message_retention_channel_batch_size", EnvKey: "WK_CHANNEL_MESSAGE_RETENTION_CHANNEL_BATCH_SIZE", Kind: kindInt, Group: "channel", Label: "Message retention channel batch size"},
@@ -350,6 +351,7 @@ func supportedConfigKeysForBuilder() []string {
 		"WK_CHANNEL_MIGRATION_MAX_PAGES_PER_TICK",
 		"WK_CHANNEL_MIGRATION_MAX_TASKS_PER_TICK",
 		"WK_CHANNEL_MIGRATION_TASK_LIMIT",
+		"WK_CHANNEL_MESSAGE_RETENTION_MAX_AGE",
 		"WK_CHANNEL_MESSAGE_RETENTION_PHYSICAL_GC_ENABLE",
 		"WK_CHANNEL_MESSAGE_RETENTION_SCAN_INTERVAL",
 		"WK_CHANNEL_MESSAGE_RETENTION_CHANNEL_BATCH_SIZE",

@@ -206,6 +206,10 @@ var schemaHelp = map[string]fieldHelp{
 		EN: "Maximum active migration tasks inspected by the executor per tick; omitted uses 1, and an explicit value must be positive.",
 		ZH: "执行器每个 Tick 最多检查的活跃迁移任务数；省略时使用 1，显式值必须大于 0。",
 	},
+	"channel.message_retention_max_age": {
+		EN: "Maximum age of retained channel messages before each channel leader automatically advances its logical retention boundary; 0s disables automatic age-based expiration. Enable channel.message_retention_physical_gc_enable to also delete expired rows from disk.",
+		ZH: "频道消息的最大保留时长，超过该时长的连续历史前缀会由频道 Leader 自动推进逻辑保留边界；0s 表示关闭按时间自动过期。如需同步回收磁盘空间，请同时开启 channel.message_retention_physical_gc_enable。",
+	},
 	"channel.message_retention_physical_gc_enable": {
 		EN: "Enables background physical deletion of local messages beyond each channel's retention boundary; disabled when omitted.",
 		ZH: "是否启用后台物理删除已超过频道保留边界的本地消息；省略时关闭。",

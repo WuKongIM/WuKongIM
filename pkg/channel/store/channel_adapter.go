@@ -1082,6 +1082,24 @@ func (a *messageDBChannelStoreAdapter) TrimMessagesThrough(ctx context.Context, 
 	}, nil
 }
 
+func (a *messageDBChannelStoreAdapter) ScanExpiredMessagePrefix(ctx context.Context, fromSeq uint64, cutoff time.Time, limit int) (ExpiredPrefixScanResult, error) {
+	if err := a.ensureOpen(); err != nil {
+		return ExpiredPrefixScanResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return ExpiredPrefixScanResult{}, err
+	}
+	result, err := a.store.ScanExpiredMessagePrefix(fromSeq, cutoff, limit)
+	if err != nil {
+		return ExpiredPrefixScanResult{}, a.mapError(err)
+	}
+	return ExpiredPrefixScanResult{
+		FromSeq:    result.FromSeq,
+		ThroughSeq: result.ThroughSeq,
+		Count:      result.Count,
+	}, nil
+}
+
 func (a *messageDBChannelStoreAdapter) StoreCheckpoint(ctx context.Context, checkpoint ch.Checkpoint) error {
 	if err := a.ensureOpen(); err != nil {
 		return err

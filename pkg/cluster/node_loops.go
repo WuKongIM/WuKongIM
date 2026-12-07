@@ -11,6 +11,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/tasks"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
+	"github.com/WuKongIM/WuKongIM/pkg/wklog"
 )
 
 const (
@@ -562,11 +563,23 @@ func (n *Node) startChannelRetentionGCLoop() {
 	}
 	n.channelRetentionMu.Lock()
 	defer n.channelRetentionMu.Unlock()
-	if n.channelRetentionCancel != nil || !n.cfg.ChannelRetention.PhysicalGCEnabled {
+	if n.channelRetentionCancel != nil {
+		return
+	}
+	if !n.cfg.ChannelRetention.PhysicalGCEnabled && n.cfg.ChannelRetention.MaxAge <= 0 {
 		return
 	}
 	if n.channels == nil || n.defaultChannelStore == nil || n.defaultSlotMetaDB == nil {
 		return
+	}
+	if n.cfg.ChannelRetention.MaxAge > 0 && !n.cfg.ChannelRetention.PhysicalGCEnabled {
+		if logger := namedLogger(n.cfg.Logger, "channel_retention"); logger != nil {
+			logger.Warn("automatic message retention is advancing logical boundaries while physical GC is disabled",
+				wklog.Event("pkg.cluster.channel_retention.physical_gc_disabled"),
+				wklog.Duration("max_age", n.cfg.ChannelRetention.MaxAge),
+				wklog.String("hint", "set channel.message_retention_physical_gc_enable=true to delete expired messages from disk"),
+			)
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n.channelRetentionCancel = cancel

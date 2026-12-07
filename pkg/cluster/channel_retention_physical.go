@@ -2,9 +2,11 @@ package cluster
 
 import (
 	"context"
+	"math"
 	"time"
 
 	channelruntime "github.com/WuKongIM/WuKongIM/pkg/channel"
+	channelstore "github.com/WuKongIM/WuKongIM/pkg/channel/store"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 )
@@ -14,6 +16,7 @@ const (
 	coldRetentionMaxActivationsPerTick = 8
 	coldRetentionProbeTimeout          = 2 * time.Second
 	coldRetentionMaxPassDuration       = 5 * time.Second
+	defaultExpiredPrefixScanLimit      = 1000
 )
 
 type retentionChannelService interface {
@@ -22,10 +25,12 @@ type retentionChannelService interface {
 	ApplyRetentionForMeta(ctx context.Context, meta channelruntime.Meta, opts channelruntime.RetentionApplyOptions, budget *channels.ColdRetentionBudget) (channelruntime.RetentionApplyResult, bool, error)
 }
 
-// ChannelRetentionGCResult summarizes one bounded local physical retention pass.
+// ChannelRetentionGCResult summarizes one bounded local automatic retention and physical cleanup pass.
 type ChannelRetentionGCResult struct {
 	// ScannedChannels is the number of local message catalog entries inspected.
 	ScannedChannels int
+	// AdvancedChannels is the number of leader channels whose durable logical retention boundary advanced automatically by age.
+	AdvancedChannels int
 	// AppliedChannels is the number of channels that received a retention apply request.
 	AppliedChannels int
 	// TrimmedChannels is the number of channels where at least one message row was removed.
@@ -113,7 +118,9 @@ func (n *Node) ApplyChannelRetentionBoundary(ctx context.Context, id channelrunt
 	})
 }
 
-// RunChannelRetentionGCOnce scans one local channel catalog page and applies committed retention boundaries.
+// RunChannelRetentionGCOnce scans one local channel catalog page, advances leader logical
+// retention boundaries for expired message prefixes when MaxAge is configured, and applies
+// committed physical retention boundaries when enabled.
 func (n *Node) RunChannelRetentionGCOnce(ctx context.Context) (ChannelRetentionGCResult, error) {
 	if err := ctxErr(ctx); err != nil {
 		return ChannelRetentionGCResult{}, err
@@ -143,6 +150,11 @@ func (n *Node) RunChannelRetentionGCOnce(ctx context.Context) (ChannelRetentionG
 		ProbeTimeout:   coldRetentionProbeTimeout,
 		Deadline:       time.Now().Add(coldRetentionMaxPassDuration),
 	}
+	now := n.retentionNow()
+	maxAge := n.cfg.ChannelRetention.MaxAge
+	// Direct RunChannelRetentionGCOnce calls with MaxAge==0 keep physical trim enabled
+	// for callers and tests; when MaxAge>0, physical disk deletion requires explicit opt-in.
+	runPhysicalGC := n.cfg.ChannelRetention.PhysicalGCEnabled || maxAge == 0
 	coldAware, hasColdAware := n.channels.(retentionChannelService)
 	for _, entry := range entries {
 		meta, err := n.GetChannelRuntimeMeta(ctx, entry.ID.ID, int64(entry.ID.Type))
@@ -150,7 +162,16 @@ func (n *Node) RunChannelRetentionGCOnce(ctx context.Context) (ChannelRetentionG
 			result.Errors++
 			continue
 		}
-		if meta.RetentionThroughSeq == 0 {
+		if maxAge > 0 {
+			updatedMeta, advanced, advanceErr := n.advanceExpiredChannelRetention(ctx, entry, meta, now, maxAge, opts.MaxTrimMessages, budget)
+			if advanceErr != nil {
+				result.Errors++
+			} else if advanced {
+				meta = updatedMeta
+				result.AdvancedChannels++
+			}
+		}
+		if !runPhysicalGC || meta.RetentionThroughSeq == 0 {
 			continue
 		}
 		var applied channelruntime.RetentionApplyResult
@@ -182,4 +203,102 @@ func (n *Node) RunChannelRetentionGCOnce(ctx context.Context) (ChannelRetentionG
 		n.channelRetentionCursor = ""
 	}
 	return result, nil
+}
+
+func (n *Node) retentionNow() time.Time {
+	if n != nil && n.channelRetentionNow != nil {
+		return n.channelRetentionNow()
+	}
+	return time.Now()
+}
+
+// advanceExpiredChannelRetention inspects one leader channel's local message prefix for messages
+// older than maxAge and commits a safe, monotonic logical RetentionThroughSeq boundary in Slot metadata.
+func (n *Node) advanceExpiredChannelRetention(
+	ctx context.Context,
+	entry channelstore.ChannelCatalogEntry,
+	meta metadb.ChannelRuntimeMeta,
+	now time.Time,
+	maxAge time.Duration,
+	scanLimit int,
+	budget *channels.ColdRetentionBudget,
+) (metadb.ChannelRuntimeMeta, bool, error) {
+	if maxAge <= 0 || meta.Leader == 0 || meta.Leader != n.NodeID() {
+		return meta, false, nil
+	}
+	if meta.Status != 0 && meta.Status != uint8(channelruntime.StatusActive) {
+		return meta, false, nil
+	}
+	if meta.WriteFenceToken != "" || meta.RetentionThroughSeq == math.MaxUint64 {
+		return meta, false, nil
+	}
+	if scanLimit <= 0 {
+		scanLimit = defaultExpiredPrefixScanLimit
+	}
+	cs, err := n.defaultChannelStore.ChannelStore(entry.Key, entry.ID)
+	if err != nil {
+		return meta, false, err
+	}
+	scanner, ok := cs.(channelstore.ExpiredMessagePrefixScanner)
+	if !ok {
+		_ = cs.Close()
+		return meta, false, nil
+	}
+	expired, scanErr := scanner.ScanExpiredMessagePrefix(ctx, meta.RetentionThroughSeq+1, now.Add(-maxAge), scanLimit)
+	closeErr := cs.Close()
+	if scanErr != nil {
+		return meta, false, scanErr
+	}
+	if closeErr != nil {
+		return meta, false, closeErr
+	}
+	if expired.ThroughSeq <= meta.RetentionThroughSeq {
+		return meta, false, nil
+	}
+	if budget != nil && !budget.Deadline.IsZero() && !time.Now().Before(budget.Deadline) {
+		return meta, false, nil
+	}
+
+	evalTimeout := coldRetentionProbeTimeout
+	if budget != nil && !budget.Deadline.IsZero() {
+		if remaining := time.Until(budget.Deadline); remaining < evalTimeout {
+			if remaining <= 0 {
+				return meta, false, nil
+			}
+			evalTimeout = remaining
+		}
+	}
+	evalCtx, evalCancel := context.WithTimeout(ctx, evalTimeout)
+	view, latestSeq, err := n.EvaluateChannelRetention(evalCtx, meta, expired.ThroughSeq, false)
+	evalCancel()
+	if err != nil {
+		return meta, false, err
+	}
+	if latestSeq == 0 {
+		return meta, false, nil
+	}
+	safeSeq := min(expired.ThroughSeq, latestSeq, view.HW, view.MinISRMatchOffset)
+	if safeSeq <= meta.RetentionThroughSeq {
+		return meta, false, nil
+	}
+
+	advance := metadb.ChannelRetentionAdvance{
+		ChannelID:            meta.ChannelID,
+		ChannelType:          meta.ChannelType,
+		ExpectedChannelEpoch: meta.ChannelEpoch,
+		ExpectedLeaderEpoch:  meta.LeaderEpoch,
+		ExpectedLeader:       meta.Leader,
+		ExpectedLeaseUntilMS: meta.LeaseUntilMS,
+		RetentionThroughSeq:  safeSeq,
+		RetentionUpdatedAtMS: now.UTC().UnixMilli(),
+	}
+	if err := n.AdvanceChannelRetentionThroughSeq(ctx, advance); err != nil {
+		return meta, false, err
+	}
+	n.NotifyChannelRetentionAdvanced(ctx, entry.ID, safeSeq)
+	if refreshed, err := n.GetChannelRuntimeMeta(ctx, entry.ID.ID, int64(entry.ID.Type)); err == nil {
+		return refreshed, true, nil
+	}
+	meta.RetentionThroughSeq = safeSeq
+	return meta, true, nil
 }
