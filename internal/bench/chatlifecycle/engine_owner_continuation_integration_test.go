@@ -199,7 +199,7 @@ func TestEngineOwnerContinuationSDKAndSnapshotProgress(t *testing.T) {
 				f, clock, transport := newOwnerContinuationFixture(t, 128)
 				defer ownerContinuationClose(f, clock, transport)
 				ownerContinuationQueue(t, f, 128)
-				clock.arm(32, 65, 99)
+				clock.arm(32, 65, 97, 99)
 				done := ownerContinuationCall(f, operation, context.Background())
 				ownerContinuationAtBarrier(t, clock, 0)
 				if len(f.engine.commands) == 0 {
@@ -211,7 +211,7 @@ func TestEngineOwnerContinuationSDKAndSnapshotProgress(t *testing.T) {
 				clock.barriers[0].open()
 				ownerContinuationAtBarrier(t, clock, 1)
 				// This is canonical clock-sample 65, not work 65: interleaved SDK
-				// starts also use that same sample. At least64 due items remain.
+				// starts also use that same sample. At least 64 due items remain.
 				if len(transport.entries()) <= 1 {
 					t.Error("real SDK start remains queued behind the whole logical advance")
 				}
@@ -232,9 +232,24 @@ func TestEngineOwnerContinuationSDKAndSnapshotProgress(t *testing.T) {
 				}
 				clock.barriers[1].open()
 				ownerContinuationAtBarrier(t, clock, 2)
+				// Opening barrier 1 drains the first SDK finish command (no clock
+				// read) before the third 32-item portion (samples 66..97). Holding
+				// at sample 97 lets the released UID lane enqueue its second SDK
+				// start command deterministically before the owner enters portion 4.
+				if len(f.engine.commands) == 0 {
+					t.Error("released UID lane did not queue its second SDK start command")
+				}
+				select {
+				case result := <-done:
+					t.Fatalf("logical operation replied before its fourth SEND portion: %+v", result)
+				default:
+				}
+				clock.barriers[2].open()
+				ownerContinuationAtBarrier(t, clock, 3)
 				// One UID lane cannot call its second SDK send until its first
-				// finish command has rejoined the real owner. By sample99 it
-				// must progress without waiting for all128 due sends to finish.
+				// finish command has rejoined the real owner and its second start
+				// command runs at sample 98. By sample 99 it must progress without
+				// waiting for all 128 due sends to finish.
 				if len(transport.entries()) < 3 {
 					t.Error("SDK finish/lane release cannot progress between SEND portions")
 				}
@@ -243,7 +258,7 @@ func TestEngineOwnerContinuationSDKAndSnapshotProgress(t *testing.T) {
 					t.Fatalf("logical operation replied before its remaining SENDs: %+v", result)
 				default:
 				}
-				clock.barriers[2].open()
+				clock.barriers[3].open()
 				synctest.Wait()
 				result := <-done
 				if result.err != nil || (result.processed >= 0 && result.processed != 128) || (operation == "first_grant" && !result.grant.Admitted) {
