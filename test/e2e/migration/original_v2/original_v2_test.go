@@ -112,7 +112,7 @@ func runOriginalV2(t *testing.T, sourceCount, nodeCount int, emptyGroup bool) {
 		defer client.Close()
 		_, err = client.Connect(ctx, wkclient.ConnectOptions{UID: "emptyalice", DeviceID: "empty-group-check", DeviceFlag: frame.DeviceFlag(1), Token: "synthetic-emptyalice"})
 		require.NoError(t, err)
-		sent, err := client.Send(ctx, wkclient.Message{ClientSeq: 1, ClientMsgNo: "first-after-migration", ChannelID: "emptygroup", ChannelType: 2, Payload: []byte("first message")})
+		sent, _, err := suite.SendClientWithRetry(ctx, client, wkclient.Message{ClientSeq: 1, ClientMsgNo: "first-after-migration", ChannelID: "emptygroup", ChannelType: 2, Payload: []byte("first message")})
 		require.NoError(t, err)
 		require.Equal(t, frame.ReasonSuccess, sent.ReasonCode, "the original subscriber must retain send permission")
 		require.Equal(t, uint64(1), sent.MessageSeq)
