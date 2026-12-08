@@ -378,6 +378,11 @@ type Coordinator struct {
 	continuation                *CoordinatorContinuation
 	stopRequests                <-chan struct{}
 
+	// onHookResultCollected is a nil-by-default internal test synchronization
+	// hook invoked on the coordinator loop right after an async hook cut result
+	// is collected and hookResults is cleared. Production runs leave it nil.
+	onHookResultCollected func(CoordinatorCutKind)
+
 	mu   sync.Mutex
 	used bool
 }
@@ -984,12 +989,18 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 		}()
 		return true
 	}
+	notifyHookCollected := func(kind CoordinatorCutKind) {
+		if c.onHookResultCollected != nil {
+			c.onHookResultCollected(kind)
+		}
+	}
 	joinHookAsync := func() coordinatorHookRoundResult {
 		if hookResults == nil {
 			return coordinatorHookRoundResult{disposition: coordinatorRoundSucceeded}
 		}
 		observed := <-hookResults
 		hookResults = nil
+		notifyHookCollected(observed.kind)
 		return observed
 	}
 	if capacityStaircase != nil {
@@ -1173,6 +1184,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 				goto observationComplete
 			case hook := <-hookResults:
 				hookResults = nil
+				notifyHookCollected(hook.kind)
 				if hook.disposition != coordinatorRoundSucceeded {
 					failureCode, failureDisposition = CoordinatorCodeCheckpoint, hook.disposition
 					goto observationFailure
@@ -1387,6 +1399,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 			goto observationComplete
 		case hook := <-hookResults:
 			hookResults = nil
+			notifyHookCollected(hook.kind)
 			if hook.disposition != coordinatorRoundSucceeded {
 				failureCode, failureDisposition = CoordinatorCodeCheckpoint, hook.disposition
 				goto observationFailure
@@ -1464,6 +1477,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 					select {
 					case hook := <-hookResults:
 						hookResults = nil
+						notifyHookCollected(hook.kind)
 						if hook.disposition != coordinatorRoundSucceeded {
 							failureCode, failureDisposition = CoordinatorCodeCheckpoint, hook.disposition
 							goto observationFailure

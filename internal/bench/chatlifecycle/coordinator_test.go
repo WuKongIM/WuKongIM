@@ -792,6 +792,7 @@ func TestCoordinatorRunHooksCaptureContinuousQualificationAndFinalCuts(t *testin
 		workers[workerID] = &recordingCoordinatorWorker{id: uint64(workerID), log: &log}
 	}
 	hooks := newRecordingCoordinatorRunHooks()
+	hookCollected := make(chan CoordinatorCutKind, 16)
 	coordinator, err := NewCoordinator(CoordinatorOptions{
 		Generation: 91,
 		Preflight: coordinatorPreflightFunc(func(context.Context, Config) PreflightResult {
@@ -809,6 +810,9 @@ func TestCoordinatorRunHooksCaptureContinuousQualificationAndFinalCuts(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	coordinator.onHookResultCollected = func(kind CoordinatorCutKind) {
+		hookCollected <- kind
+	}
 	resultChannel := make(chan CoordinatorResult, 1)
 	go func() { resultChannel <- coordinator.Run(context.Background(), cfg) }()
 	<-observerStarted
@@ -822,8 +826,10 @@ func TestCoordinatorRunHooksCaptureContinuousQualificationAndFinalCuts(t *testin
 
 	clock.advance(cfg.Observation.Cadence)
 	_ = waitCoordinatorHookCut(t, hooks.cuts, CoordinatorCutPeriodic)
+	waitCoordinatorHookCollected(t, hookCollected, CoordinatorCutPeriodic)
 	clock.advance(cfg.Observation.Cadence)
 	qualification := waitCoordinatorHookCut(t, hooks.cuts, CoordinatorCutQualification)
+	waitCoordinatorHookCollected(t, hookCollected, CoordinatorCutQualification)
 	if qualification.At.Before(start.StartedAt.Add(cfg.Thresholds.Timeline.Checkpoint)) || len(qualification.Snapshots) != coordinatorWorkerCount {
 		t.Fatalf("qualification cut = %+v", qualification)
 	}
@@ -853,6 +859,140 @@ func TestCoordinatorRunHooksCaptureContinuousQualificationAndFinalCuts(t *testin
 	if final.Start.Fence != start.Fence || len(final.FinalSnapshots) != coordinatorWorkerCount || final.Decision != CoordinatorCompleted {
 		t.Fatalf("final hook cut = %+v", final)
 	}
+}
+
+// Failure inventory:
+//  1. Advancing a fake clock immediately after Observe records a cut races with
+//     the async hook goroutine handing its result back to the coordinator loop,
+//     producing spurious harness_invalid/checkpoint failures under CPU contention.
+//     Waiting on the coordinator-side join point (onHookResultCollected) must
+//     eliminate that race across back-to-back cuts.
+//  2. Adding a test-side join point must never weaken genuine overlap detection:
+//     when Observe is still blocked as the next status tick arrives, the
+//     coordinator must still terminate with CoordinatorHarnessInvalid /
+//     CoordinatorCodeCheckpoint.
+func TestCoordinatorHookResultJoinPreventsFakeClockOverlapAndPreservesRealOverlap(t *testing.T) {
+	t.Run("back_to_back_cuts_via_join_point", func(t *testing.T) {
+		cfg := LocalConfig()
+		cfg.RunID = "coordinator-hook-join-sequential"
+		configureFastCoordinatorCutoff(&cfg)
+		cfg.Thresholds.Timeline.Checkpoint = 10 * cfg.Observation.Cadence
+		cfg.Thresholds.Timeline.Final = 12 * cfg.Observation.Cadence
+		clock := newManualCoordinatorClock(time.Unix(1_700_000_000, 0))
+		observerStarted := make(chan struct{})
+		log := []string{}
+		workers := make([]CoordinatorWorker, coordinatorWorkerCount)
+		for workerID := range workers {
+			workers[workerID] = &recordingCoordinatorWorker{id: uint64(workerID), log: &log}
+		}
+		hooks := newRecordingCoordinatorRunHooks()
+		hookCollected := make(chan CoordinatorCutKind, 32)
+		coordinator, err := NewCoordinator(CoordinatorOptions{
+			Generation: 92,
+			Preflight: coordinatorPreflightFunc(func(context.Context, Config) PreflightResult {
+				return PreflightResult{Outcome: PreflightPass, Code: PreflightCodeOK}
+			}),
+			Setup:   coordinatorSetupFunc(func(context.Context, Config) error { return nil }),
+			Workers: workers,
+			Observer: coordinatorObserverFunc(func(ctx context.Context, _ Config) ObserverResult {
+				close(observerStarted)
+				<-ctx.Done()
+				return ObserverResult{Outcome: ObserverStopped, Code: ObserverCodeStopped}
+			}),
+			Clock: clock, Hooks: hooks,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		coordinator.onHookResultCollected = func(kind CoordinatorCutKind) {
+			hookCollected <- kind
+		}
+		results := make(chan CoordinatorResult, 1)
+		go func() { results <- coordinator.Run(context.Background(), cfg) }()
+		<-observerStarted
+		for tickerIndex := 0; tickerIndex < 2; tickerIndex++ {
+			<-clock.created
+		}
+		<-hooks.started
+
+		for step := 1; step < 10; step++ {
+			clock.advance(cfg.Observation.Cadence)
+			_ = waitCoordinatorHookCut(t, hooks.cuts, CoordinatorCutPeriodic)
+			waitCoordinatorHookCollected(t, hookCollected, CoordinatorCutPeriodic)
+		}
+		clock.advance(cfg.Observation.Cadence)
+		_ = waitCoordinatorHookCut(t, hooks.cuts, CoordinatorCutQualification)
+		waitCoordinatorHookCollected(t, hookCollected, CoordinatorCutQualification)
+
+		clock.advance(cfg.Thresholds.Timeline.Final - cfg.Thresholds.Timeline.Checkpoint)
+		result := <-results
+		if result.Outcome != CoordinatorCompleted || result.Code != CoordinatorCodeCompleted {
+			t.Fatalf("coordinator result = %+v, want completed", result)
+		}
+		<-hooks.finalized
+	})
+
+	t.Run("real_overlapping_hook_still_fails_checkpoint", func(t *testing.T) {
+		cfg := LocalConfig()
+		cfg.RunID = "coordinator-hook-real-overlap"
+		configureFastCoordinatorCutoff(&cfg)
+		clock := newManualCoordinatorClock(time.Unix(1_700_000_000, 0))
+		observerStarted := make(chan struct{})
+		log := []string{}
+		workers := make([]CoordinatorWorker, coordinatorWorkerCount)
+		for workerID := range workers {
+			workers[workerID] = &recordingCoordinatorWorker{id: uint64(workerID), log: &log}
+		}
+		observeEntered := make(chan struct{}, 1)
+		releaseObserve := make(chan struct{})
+		defer close(releaseObserve)
+		hooks := &blockingCoordinatorRunHooks{
+			recordingCoordinatorRunHooks: newRecordingCoordinatorRunHooks(),
+			observeEntered:               observeEntered,
+			releaseObserve:               releaseObserve,
+		}
+		hookCollected := make(chan CoordinatorCutKind, 8)
+		coordinator, err := NewCoordinator(CoordinatorOptions{
+			Generation: 93,
+			Preflight: coordinatorPreflightFunc(func(context.Context, Config) PreflightResult {
+				return PreflightResult{Outcome: PreflightPass, Code: PreflightCodeOK}
+			}),
+			Setup:   coordinatorSetupFunc(func(context.Context, Config) error { return nil }),
+			Workers: workers,
+			Observer: coordinatorObserverFunc(func(ctx context.Context, _ Config) ObserverResult {
+				close(observerStarted)
+				<-ctx.Done()
+				return ObserverResult{Outcome: ObserverStopped, Code: ObserverCodeStopped}
+			}),
+			Clock: clock, Hooks: hooks,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		coordinator.onHookResultCollected = func(kind CoordinatorCutKind) {
+			hookCollected <- kind
+		}
+		results := make(chan CoordinatorResult, 1)
+		go func() { results <- coordinator.Run(context.Background(), cfg) }()
+		<-observerStarted
+		for tickerIndex := 0; tickerIndex < 2; tickerIndex++ {
+			<-clock.created
+		}
+		<-hooks.started
+
+		clock.advance(cfg.Observation.Cadence)
+		select {
+		case <-observeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for periodic Observe entry")
+		}
+		// Advance to the next status tick while the first Observe is still blocked.
+		clock.advance(cfg.Observation.Cadence)
+		result := <-results
+		if result.Outcome != CoordinatorHarnessInvalid || result.Code != CoordinatorCodeCheckpoint {
+			t.Fatalf("overlapping hook result = %+v, want harness_invalid/checkpoint", result)
+		}
+	})
 }
 
 func TestCoordinatorRehearsalMeasuresExactlyTwoHoursAfterTrafficBarrier(t *testing.T) {
@@ -1464,6 +1604,42 @@ func waitCoordinatorHookCut(t *testing.T, cuts <-chan CoordinatorEvidenceCut, ki
 			t.Fatalf("timed out waiting for coordinator cut %s", kind)
 		}
 	}
+}
+
+func waitCoordinatorHookCollected(t *testing.T, collected <-chan CoordinatorCutKind, kind CoordinatorCutKind) {
+	t.Helper()
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case got := <-collected:
+			if got == kind {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for coordinator to collect hook cut %s", kind)
+		}
+	}
+}
+
+type blockingCoordinatorRunHooks struct {
+	*recordingCoordinatorRunHooks
+	observeEntered chan<- struct{}
+	releaseObserve <-chan struct{}
+}
+
+func (h *blockingCoordinatorRunHooks) Observe(ctx context.Context, cut CoordinatorEvidenceCut) (CoordinatorOutcome, error) {
+	if cut.Kind == CoordinatorCutPeriodic {
+		select {
+		case h.observeEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-h.releaseObserve:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return h.recordingCoordinatorRunHooks.Observe(ctx, cut)
 }
 
 func TestCoordinatorStartUsesStrictOrderAndFinalizesExactWorkers(t *testing.T) {
