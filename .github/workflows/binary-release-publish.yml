@@ -714,11 +714,36 @@ jobs:
                   chmod +x "$regctl_bin"
                   test "$("$regctl_bin" version --format '{{.VCSTag}}')" = "$REGCTL_VERSION"
                   export REGCTL_CONFIG="$crane_dir/regctl.json"
+                  oci_stage="$crane_dir/aliyun-oci-stage"
+                  rm -rf "$oci_stage"
+                  # Stage the canonical multi-platform index locally first so slow
+                  # trans-Pacific chunk uploads never leave GHCR download sockets idle.
+                  if ! timeout --kill-after=30 300 "$regctl_bin" --verbosity info image copy \
+                    "$CANONICAL_IMAGE@$CANONICAL_DIGEST" \
+                    "ocidir://${oci_stage}@${CANONICAL_DIGEST}"; then
+                    rm -rf "$oci_stage"
+                    exit 1
+                  fi
                   "$regctl_bin" registry set "${image%%/*}" \
-                    --blob-chunk 1048576 --blob-max 1048576 --req-concurrent 1
-                  # Bound each upload request before creating the immutable tag.
-                  # Copy only by digest so this preparation cannot replace any tag.
-                  "$regctl_bin" image copy "$CANONICAL_IMAGE@$CANONICAL_DIGEST" "$image@$CANONICAL_DIGEST"
+                    --blob-chunk 8388608 --blob-max 8388608 --req-concurrent 2
+                  # Bound each upload request and each copy attempt before creating the
+                  # immutable tag. Copy only by digest so retries cannot create or replace
+                  # any tag and reuse blobs already present in Alibaba Cloud.
+                  aliyun_copied=false
+                  for attempt in 1 2 3; do
+                    if timeout --kill-after=30 600 "$regctl_bin" --verbosity info image copy \
+                      "ocidir://${oci_stage}@${CANONICAL_DIGEST}" \
+                      "$image@$CANONICAL_DIGEST"; then
+                      aliyun_copied=true
+                      break
+                    fi
+                    echo "Aliyun digest copy attempt $attempt/3 failed or timed out" >&2
+                    if ((attempt < 3)); then
+                      sleep 10
+                    fi
+                  done
+                  rm -rf "$oci_stage"
+                  test "$aliyun_copied" = true
                 fi
                 # Serialize layer transfers and refuse any concurrent tag creation.
                 "$crane_bin" --platform all copy --jobs 1 --no-clobber \
