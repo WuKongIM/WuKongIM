@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,18 +20,10 @@ type GofailEndpoint struct {
 	Addr string
 }
 
-// ReserveGofailEndpoint reserves and releases one loopback address for a gofail HTTP server.
+// ReserveGofailEndpoint reserves one non-ephemeral loopback address for a gofail HTTP server.
 func ReserveGofailEndpoint(t testing.TB) GofailEndpoint {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve gofail endpoint: %v", err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("close reserved gofail listener: %v", err)
-	}
-	return GofailEndpoint{Addr: addr}
+	return GofailEndpoint{Addr: reserveLoopbackAddr(t)}
 }
 
 // Env returns the GOFAIL_HTTP environment assignment for this endpoint.

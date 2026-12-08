@@ -90,6 +90,8 @@ func TestMQTTCopyThreeNodeDurabilityAndIsolation(t *testing.T) {
 	startNode(t, replacement)
 	waitClusterReady(t, nodes...)
 	waitNodeWriteReady(t, nodes[1])
+	waitNodeWriteReady(t, replacement)
+	waitRouteKeyLeaderConverged(t, nodes, id.ID)
 	readReplica(replacement)
 	// A new leader must bind a new authority, while retaining identical full content.
 	meta.Leader = 3

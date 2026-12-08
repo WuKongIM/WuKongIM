@@ -57,6 +57,12 @@ func ReserveLoopbackPorts(t testing.TB) PortSet {
 	}
 }
 
+// ReserveLoopbackAddr reserves one distinct non-ephemeral loopback listener address.
+func ReserveLoopbackAddr(t testing.TB) string {
+	t.Helper()
+	return reserveLoopbackAddr(t)
+}
+
 func reserveLoopbackAddr(t testing.TB) string {
 	t.Helper()
 

@@ -95,6 +95,9 @@ func TestMessageUpdateThreeNodeQuorumAndLeaderTransfer(t *testing.T) {
 	victim = restarted
 	startNode(t, victim)
 	waitClusterReady(t, nodes...)
+	// Wait for the restarted node to observe Slot leadership before authoritative reads.
+	waitNodeWriteReady(t, victim)
+	waitRouteKeyLeaderConverged(t, nodes, id.ID)
 	pages, err = victim.ReadMessageUpdatesBatch(ctx, []metadb.MessageUpdateRead{{ChannelID: id.ID, ChannelType: 2, IDs: []uint64{1001}}})
 	if err != nil || len(pages) != 1 || len(pages[0].Updates) != 1 || string(pages[0].Updates[0].Payload) != "second edit" {
 		t.Fatalf("restart=%+v err=%v", pages, err)

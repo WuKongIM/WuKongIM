@@ -8,6 +8,7 @@ import (
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 	"github.com/stretchr/testify/require"
 )
 
@@ -161,6 +162,128 @@ func TestChannelRuntimeMetaFreshRereadsAfterOneStaleRoute(t *testing.T) {
 		})
 	}
 }
+
+func TestMQTTMetadataNodeRereadsAfterRemoteStaleRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		alwaysErr bool
+		wantErr   error
+		wantCalls int
+	}{
+		{name: "remote stale route once", wantCalls: 2},
+		{name: "remote stale route twice", alwaysErr: true, wantErr: slotproxy.ErrReadStaleRoute, wantCalls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, db := newLocalMetadataScanNode(t)
+			uid := keyForNodeHashSlot(t, node.controlSnapshot.HashSlots.Count, 0)
+			key := metadb.ChannelKey{ChannelID: "remote-mailbox", ChannelType: 1}
+			ctx := context.Background()
+			require.NoError(t, db.ForHashSlot(0).UpsertUserChannelMembership(ctx, metadb.UserChannelMembership{
+				UID: uid, ChannelID: key.ChannelID, ChannelType: key.ChannelType,
+			}))
+
+			leaderNode, leaderDB := newLocalMetadataScanNode(t)
+			require.NoError(t, leaderDB.ForHashSlot(0).UpsertUserChannelMembership(ctx, metadb.UserChannelMembership{
+				UID: uid, ChannelID: key.ChannelID, ChannelType: key.ChannelType,
+			}))
+			var registered func(context.Context, []byte) ([]byte, error)
+			leaderPort := &mqttRemoteTestPort{
+				Node:     leaderNode,
+				leaderID: 1,
+				localID:  1,
+				peers:    []multiraft.NodeID{1, 2},
+				onRegister: func(serviceID uint8, handler func(context.Context, []byte) ([]byte, error)) {
+					if serviceID == 106 {
+						registered = handler
+					}
+				},
+			}
+			_ = slotproxy.NewChannelMetadataStore(leaderPort, leaderDB)
+			require.NotNil(t, registered)
+
+			var leaderCalls int
+			var seenPeers []multiraft.NodeID
+			followerPort := &mqttRemoteTestPort{
+				Node:     node,
+				leaderID: 1,
+				localID:  2,
+				peers:    []multiraft.NodeID{1, 2},
+				rpc: func(ctx context.Context, peer multiraft.NodeID, _ multiraft.SlotID, _ uint8, payload []byte) ([]byte, error) {
+					seenPeers = append(seenPeers, peer)
+					if peer != 1 {
+						return nil, errors.New("follower must not serve remote leader read")
+					}
+					leaderCalls++
+					if leaderCalls == 1 || tc.alwaysErr {
+						return nil, transport.RemoteError{
+							Code:    transport.RemoteErrorCodeGeneric,
+							Message: slotproxy.ErrReadStaleRoute.Error(),
+						}
+					}
+					return registered(ctx, payload)
+				},
+			}
+			node.defaultSlotProxy = slotproxy.NewChannelMetadataStore(followerPort, db)
+			got, err := node.ReadMQTT(ctx, metadb.MQTTRead{
+				Kind: metadb.MQTTReadInboxDirectory, Owner: metadb.MQTTBindingOwner{Kind: metadb.MQTTBindingUID, ID: uid}, Limit: 2,
+			})
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+				require.Equal(t, []metadb.ChannelKey{key}, got.Directory)
+				require.True(t, got.Done)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Zero(t, got)
+			}
+			require.Equal(t, tc.wantCalls, leaderCalls)
+			require.Equal(t, []multiraft.NodeID{1, 1}, seenPeers)
+		})
+	}
+}
+
+func TestMQTTRecoveryNodeRereadsAfterOneStaleRoute(t *testing.T) {
+	node, db := newLocalMetadataScanNode(t)
+	ctx := context.Background()
+	route := &mqttReadBarrierPort{Node: node, revision: node.HashSlotTableVersion()}
+	route.barrier = func() error {
+		if route.calls == 1 {
+			route.revision++
+		}
+		return nil
+	}
+	node.defaultSlotProxy = slotproxy.NewChannelMetadataStore(route, db)
+	got, err := node.ReadMQTTRecovery(ctx, 0, metadb.MQTTRead{Kind: metadb.MQTTReadSessionDeadlines, Limit: 2})
+	require.NoError(t, err)
+	require.Empty(t, got.Sessions)
+	require.True(t, got.Done)
+	require.Equal(t, 2, route.calls)
+}
+
+type mqttRemoteTestPort struct {
+	*Node
+	leaderID   multiraft.NodeID
+	localID    multiraft.NodeID
+	peers      []multiraft.NodeID
+	rpc        func(context.Context, multiraft.NodeID, multiraft.SlotID, uint8, []byte) ([]byte, error)
+	onRegister func(uint8, func(context.Context, []byte) ([]byte, error))
+}
+
+func (p *mqttRemoteTestPort) LeaderOf(multiraft.SlotID) (multiraft.NodeID, error) {
+	return p.leaderID, nil
+}
+func (p *mqttRemoteTestPort) IsLocal(id multiraft.NodeID) bool { return id == p.localID }
+func (p *mqttRemoteTestPort) PeersForSlot(multiraft.SlotID) []multiraft.NodeID {
+	return append([]multiraft.NodeID(nil), p.peers...)
+}
+func (p *mqttRemoteTestPort) RPCService(ctx context.Context, nodeID multiraft.NodeID, slotID multiraft.SlotID, serviceID uint8, payload []byte) ([]byte, error) {
+	return p.rpc(ctx, nodeID, slotID, serviceID, payload)
+}
+func (p *mqttRemoteTestPort) RegisterSlotProxyRPC(serviceID uint8, handler func(context.Context, []byte) ([]byte, error)) {
+	if p.onRegister != nil {
+		p.onRegister(serviceID, handler)
+	}
+}
+func (p *mqttRemoteTestPort) ReadSlotBarrier(context.Context, multiraft.SlotID) error { return nil }
 
 type mqttReadBarrierPort struct {
 	*Node

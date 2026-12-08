@@ -42,8 +42,20 @@ func (n *Node) ReadMQTT(ctx context.Context, q metadb.MQTTRead) (metadb.MQTTRead
 }
 
 // ReadMQTTRecovery scans one logical hash Slot at its current authority.
+// A discarded stale-route result permits one fresh read within the same context.
 func (n *Node) ReadMQTTRecovery(ctx context.Context, hashSlot uint16, q metadb.MQTTRead) (metadb.MQTTReadResult, error) {
 	s, err := n.mqttMetadataStore()
+	if err != nil {
+		return metadb.MQTTReadResult{}, err
+	}
+	result, err := s.ReadMQTTRecovery(ctx, hashSlot, q)
+	if !errors.Is(err, slotproxy.ErrReadStaleRoute) {
+		return result, err
+	}
+	if err := ctx.Err(); err != nil {
+		return metadb.MQTTReadResult{}, err
+	}
+	s, err = n.mqttMetadataStore()
 	if err != nil {
 		return metadb.MQTTReadResult{}, err
 	}

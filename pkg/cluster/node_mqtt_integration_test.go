@@ -136,6 +136,8 @@ func TestMQTTMetadataThreeNodeAuthorityAndRecovery(t *testing.T) {
 	nodes[victim.NodeID()-1] = restarted
 	startNode(t, restarted)
 	waitClusterReady(t, nodes...)
+	waitNodeWriteReady(t, restarted)
+	waitRouteKeyLeaderConverged(t, nodes, key)
 	read, err = restarted.ReadMQTT(ctx, query)
 	require.NoError(t, err)
 	require.Equal(t, &updated, read.Session)
