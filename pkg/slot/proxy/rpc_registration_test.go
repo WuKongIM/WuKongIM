@@ -32,6 +32,9 @@ func TestNewRegistersRPCHandlersOnPromotedCluster(t *testing.T) {
 		int(pluginBindingRPCServiceID),
 		int(membershipRPCServiceID),
 		int(messageUpdateRPCServiceID),
+		int(nodeMessageUpdateRPCServiceID),
+		int(nodePermissionBatchRPCServiceID),
+		int(nodeRuntimeMetaBatchRPCServiceID),
 		int(mqttReadRPCServiceID),
 	}
 	sort.Ints(want)
@@ -59,6 +62,9 @@ func TestNewChannelMetadataStoreRegistersAuthoritativeReadHandlers(t *testing.T)
 		int(sendPermissionRPCServiceID),
 		int(membershipRPCServiceID),
 		int(messageUpdateRPCServiceID),
+		int(nodeMessageUpdateRPCServiceID),
+		int(nodePermissionBatchRPCServiceID),
+		int(nodeRuntimeMetaBatchRPCServiceID),
 		int(mqttReadRPCServiceID),
 	}
 	sort.Ints(want)

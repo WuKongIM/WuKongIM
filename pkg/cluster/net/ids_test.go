@@ -87,6 +87,9 @@ func rpcServiceIDsForTest() map[string]uint8 {
 		"slot_user_membership":           RPCSlotUserMembership,
 		"slot_runtime_metadata":          RPCSlotRuntimeMetadata,
 		"slot_permission_metadata_batch": RPCSlotPermissionMetadataBatch,
+		"node_message_updates":           RPCNodeMessageUpdates,
+		"node_permission_metadata_batch": RPCNodePermissionMetadataBatch,
+		"node_runtime_metadata_batch":    RPCNodeRuntimeMetadataBatch,
 		"channel_quorum_exchange":        RPCChannelQuorumExchange,
 		"slot_identity_metadata":         RPCSlotIdentityMetadata,
 	}
@@ -195,5 +198,17 @@ func TestMQTTOriginalsServiceIdentityAndCancellation(t *testing.T) {
 	s := &TransportServer{}
 	if !s.serviceOptions(RPCChannelMQTTOriginals).CancelRunning {
 		t.Fatal("bounded original reads must follow caller cancellation")
+	}
+}
+
+func TestNodeBatchedSlotReadServiceIdentities(t *testing.T) {
+	if RPCNodeMessageUpdates != 111 || transportServiceAlias(RPCNodeMessageUpdates) != "node message updates" {
+		t.Fatal("node message updates service identity or alias changed")
+	}
+	if RPCNodePermissionMetadataBatch != 112 || transportServiceAlias(RPCNodePermissionMetadataBatch) != "node permission metadata batch" {
+		t.Fatal("node permission metadata batch service identity or alias changed")
+	}
+	if RPCNodeRuntimeMetadataBatch != 113 || transportServiceAlias(RPCNodeRuntimeMetadataBatch) != "node runtime metadata batch" {
+		t.Fatal("node runtime metadata batch service identity or alias changed")
 	}
 }

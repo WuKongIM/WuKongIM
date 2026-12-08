@@ -427,6 +427,9 @@ export const nodeTransportServices: readonly NodeTransportService[] = [
   nodeService(108, 'RPCPresenceControl', 'presence_control'),
   nodeService(109, 'RPCPersonDirectoryPrepare', 'person_directory_prepare'),
   nodeService(110, 'RPCChannelReplicationControl', 'channel_replication_control'),
+  nodeService(111, 'RPCNodeMessageUpdates', 'node_message_updates'),
+  nodeService(112, 'RPCNodePermissionMetadataBatch', 'node_permission_metadata_batch'),
+  nodeService(113, 'RPCNodeRuntimeMetadataBatch', 'node_runtime_metadata_batch'),
 ];
 
 export const nodeTransportBoundary =

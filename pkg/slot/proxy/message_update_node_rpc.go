@@ -1,0 +1,1199 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+
+	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
+	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	metafsm "github.com/WuKongIM/WuKongIM/pkg/slot/fsm"
+	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
+)
+
+const nodeMessageUpdateRPCServiceID = clusternet.RPCNodeMessageUpdates
+
+var (
+	nodeMessageUpdateRequestMagic  = [...]byte{'W', 'K', 'M', 'Q', '1'}
+	nodeMessageUpdateResponseMagic = [...]byte{'W', 'K', 'M', 'S', '1'}
+)
+
+const (
+	rpcStatusStaleRoute      = "stale_route"
+	rpcStatusInvalidArgument = "invalid_argument"
+	rpcStatusCorruptValue    = "corrupt_value"
+	rpcStatusError           = "error"
+)
+
+const (
+	nodeBatchStatusCodeOK byte = iota
+	nodeBatchStatusCodeNotLeader
+	nodeBatchStatusCodeNoLeader
+	nodeBatchStatusCodeNoSlot
+	nodeBatchStatusCodeStaleRoute
+	nodeBatchStatusCodeInvalidArgument
+	nodeBatchStatusCodeCorruptValue
+	nodeBatchStatusCodeError
+)
+
+const (
+	msgUpdateReadFlagPending byte = 1 << iota
+	msgUpdateReadFlagIDs
+	msgUpdateReadFlagAfter
+	msgUpdateReadFlagThrough
+	msgUpdateReadFlagLimit
+)
+
+const (
+	msgUpdatePageFlagHead byte = 1 << iota
+	msgUpdatePageFlagUpdates
+	msgUpdatePageFlagNext
+	msgUpdatePageFlagThrough
+	msgUpdatePageFlagMore
+)
+
+type nodeMessageUpdateRPCRequest struct {
+	Groups []nodeMessageUpdateSlotRequest
+}
+
+type nodeMessageUpdateSlotRequest struct {
+	SlotID uint64
+	Reads  []metadb.MessageUpdateRead
+}
+
+type nodeMessageUpdateRPCResponse struct {
+	Groups []nodeMessageUpdateSlotReply
+}
+
+type nodeMessageUpdateSlotReply struct {
+	SlotID   uint64
+	Status   string
+	LeaderID uint64
+	Pages    []metadb.MessageUpdatePage
+}
+
+type messageUpdateSlotBatch struct {
+	slotID  multiraft.SlotID
+	indices []int
+	reads   []metadb.MessageUpdateRead
+}
+
+type messageUpdateNodeTask struct {
+	local    bool
+	fallback bool
+	nodeID   multiraft.NodeID
+	groups   []messageUpdateSlotBatch
+}
+
+func (s *Store) handleNodeMessageUpdateReadRPC(ctx context.Context, body []byte) ([]byte, error) {
+	req, err := decodeNodeMessageUpdateRPCRequest(body)
+	if err != nil {
+		return nil, err
+	}
+	reply, err := s.readMessageUpdatesNodeLocal(ctx, req.Groups)
+	if err != nil {
+		return nil, err
+	}
+	return encodeNodeMessageUpdateRPCResponse(reply)
+}
+
+func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMessageUpdateSlotRequest) (nodeMessageUpdateRPCResponse, error) {
+	if len(groups) == 0 || len(groups) > metadb.MaxMessageUpdatePage {
+		return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+	}
+	totalReads := 0
+	totalTargets := 0
+	seenSlots := make(map[uint64]struct{}, len(groups))
+	for _, g := range groups {
+		if g.SlotID == 0 || len(g.Reads) == 0 {
+			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+		}
+		if _, dup := seenSlots[g.SlotID]; dup {
+			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+		}
+		seenSlots[g.SlotID] = struct{}{}
+		totalReads += len(g.Reads)
+		if totalReads > metadb.MaxMessageUpdatePage {
+			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+		}
+		for _, q := range g.Reads {
+			if q.ChannelID == "" {
+				return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+			}
+			totalTargets += max(1, max(len(q.IDs), q.Limit))
+			if totalTargets > metadb.MaxMessageUpdatePage {
+				return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+			}
+		}
+	}
+
+	type slotCheck struct {
+		groupIndex int
+		slot       multiraft.SlotID
+		leader     multiraft.NodeID
+		revision   uint64
+		barrierErr error
+		ready      bool
+	}
+
+	out := nodeMessageUpdateRPCResponse{
+		Groups: make([]nodeMessageUpdateSlotReply, len(groups)),
+	}
+	eligible := make([]slotCheck, 0, len(groups))
+	for gi, g := range groups {
+		slot := multiraft.SlotID(g.SlotID)
+		out.Groups[gi].SlotID = g.SlotID
+
+		staleMapping := false
+		for _, q := range g.Reads {
+			if s.cluster.SlotForKey(q.ChannelID) != slot {
+				staleMapping = true
+				break
+			}
+		}
+		if staleMapping {
+			out.Groups[gi].Status = rpcStatusStaleRoute
+			continue
+		}
+		revision := s.cluster.HashSlotTableVersion()
+		leader, err := s.cluster.LeaderOf(slot)
+		if err != nil {
+			if isSlotNotFound(err) {
+				out.Groups[gi].Status = rpcStatusNoSlot
+			} else {
+				out.Groups[gi].Status = rpcStatusNoLeader
+			}
+			continue
+		}
+		if !s.cluster.IsLocal(leader) {
+			out.Groups[gi].Status = rpcStatusNotLeader
+			out.Groups[gi].LeaderID = uint64(leader)
+			continue
+		}
+		eligible = append(eligible, slotCheck{
+			groupIndex: gi,
+			slot:       slot,
+			leader:     leader,
+			revision:   revision,
+		})
+	}
+	if len(eligible) == 0 {
+		return out, nil
+	}
+
+	// Overlap independent Slot ReadIndex barriers while keeping worker count bounded.
+	runBarrier := func(idx int) {
+		item := &eligible[idx]
+		g := groups[item.groupIndex]
+		barrierStart := s.startMessageUpdateStage()
+		var err error
+		if reader, ok := s.cluster.(interface {
+			ReadSlotBarrier(context.Context, multiraft.SlotID) error
+		}); ok {
+			err = reader.ReadSlotBarrier(ctx, item.slot)
+		} else {
+			hs := hashSlotForKey(s.cluster, g.Reads[0].ChannelID)
+			err = proposeLocalWithHashSlot(ctx, s.cluster, item.slot, hs, metafsm.EncodeNoopCommand())
+		}
+		s.finishMessageUpdateStage("barrier", barrierStart, err)
+		item.barrierErr = err
+		item.ready = err == nil
+	}
+
+	if len(eligible) == 1 {
+		runBarrier(0)
+	} else {
+		runMessageUpdateWorkers(len(eligible), runBarrier)
+	}
+
+	flatReads := make([]metadb.MessageUpdateRead, 0, totalReads)
+	flatHashSlots := make([]uint16, 0, totalReads)
+	type readySlice struct {
+		checkIndex int
+		start      int
+		count      int
+	}
+	readySlices := make([]readySlice, 0, len(eligible))
+
+	for i := range eligible {
+		item := &eligible[i]
+		gi := item.groupIndex
+		if item.barrierErr != nil {
+			if err := ctx.Err(); err != nil {
+				return nodeMessageUpdateRPCResponse{}, err
+			}
+			switch {
+			case isReadStaleRoute(item.barrierErr):
+				out.Groups[gi].Status = rpcStatusStaleRoute
+			case isSlotNotFound(item.barrierErr):
+				out.Groups[gi].Status = rpcStatusNoSlot
+			case isNotLeader(item.barrierErr) || isNoLeader(item.barrierErr):
+				leader, lErr := s.cluster.LeaderOf(item.slot)
+				if lErr == nil && leader != 0 && !s.cluster.IsLocal(leader) {
+					out.Groups[gi].Status = rpcStatusNotLeader
+					out.Groups[gi].LeaderID = uint64(leader)
+				} else {
+					out.Groups[gi].Status = rpcStatusNoLeader
+				}
+			default:
+				return nodeMessageUpdateRPCResponse{}, item.barrierErr
+			}
+			continue
+		}
+		g := groups[gi]
+		start := len(flatReads)
+		mappingOK := true
+		for _, q := range g.Reads {
+			if s.cluster.SlotForKey(q.ChannelID) != item.slot {
+				mappingOK = false
+				break
+			}
+		}
+		if !mappingOK {
+			out.Groups[gi].Status = rpcStatusStaleRoute
+			continue
+		}
+		for _, q := range g.Reads {
+			flatReads = append(flatReads, q)
+			flatHashSlots = append(flatHashSlots, hashSlotForKey(s.cluster, q.ChannelID))
+		}
+		readySlices = append(readySlices, readySlice{
+			checkIndex: i,
+			start:      start,
+			count:      len(g.Reads),
+		})
+	}
+	if len(readySlices) == 0 {
+		return out, nil
+	}
+
+	// Share one pinned Pebble snapshot across all barrier-passed local Slots in
+	// this node batch, eliminating redundant per-Slot snapshot bookkeeping.
+	storageStart := s.startMessageUpdateStage()
+	flatPages, err := s.db.ReadMessageUpdatesBatch(ctx, flatHashSlots, flatReads)
+	if err != nil {
+		s.finishMessageUpdateStage("storage", storageStart, err)
+		if errors.Is(err, metadb.ErrInvalidArgument) {
+			for _, rs := range readySlices {
+				gi := eligible[rs.checkIndex].groupIndex
+				out.Groups[gi].Status = rpcStatusInvalidArgument
+			}
+			return out, nil
+		}
+		return nodeMessageUpdateRPCResponse{}, err
+	}
+
+	var storageErr error
+	for _, rs := range readySlices {
+		item := &eligible[rs.checkIndex]
+		gi := item.groupIndex
+		g := groups[gi]
+		now, lErr := s.cluster.LeaderOf(item.slot)
+		valid := lErr == nil && now == item.leader && s.cluster.IsLocal(now) && item.revision == s.cluster.HashSlotTableVersion()
+		if valid {
+			for _, q := range g.Reads {
+				if s.cluster.SlotForKey(q.ChannelID) != item.slot {
+					valid = false
+					break
+				}
+			}
+		}
+		if !valid {
+			out.Groups[gi].Status = rpcStatusStaleRoute
+			if storageErr == nil {
+				storageErr = ErrReadStaleRoute
+			}
+			continue
+		}
+		out.Groups[gi].Status = rpcStatusOK
+		out.Groups[gi].Pages = flatPages[rs.start : rs.start+rs.count]
+	}
+	s.finishMessageUpdateStage("storage", storageStart, storageErr)
+	return out, nil
+}
+
+func runMessageUpdateWorkers(count int, run func(int)) {
+	workers := min(messageUpdateReadWorkers, count)
+	if workers <= 1 {
+		for i := 0; i < count; i++ {
+			run(i)
+		}
+		return
+	}
+	jobs := make(chan int, count)
+	for i := 0; i < count; i++ {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskSlotMessageUpdateRead, func() {
+			defer wg.Done()
+			for idx := range jobs {
+				run(idx)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []metadb.MessageUpdateRead) ([]metadb.MessageUpdatePage, error) {
+	if len(reads) > metadb.MaxMessageUpdatePage {
+		return nil, metadb.ErrInvalidArgument
+	}
+	out := make([]metadb.MessageUpdatePage, len(reads))
+	if len(reads) == 0 {
+		return out, nil
+	}
+
+	totalTargets := 0
+	slotIndices := make(map[multiraft.SlotID][]int)
+	for i, q := range reads {
+		totalTargets += max(1, max(len(q.IDs), q.Limit))
+		if totalTargets > metadb.MaxMessageUpdatePage {
+			return nil, metadb.ErrInvalidArgument
+		}
+		slot := s.cluster.SlotForKey(q.ChannelID)
+		slotIndices[slot] = append(slotIndices[slot], i)
+	}
+	slots := make([]multiraft.SlotID, 0, len(slotIndices))
+	for slot := range slotIndices {
+		slots = append(slots, slot)
+	}
+	sort.Slice(slots, func(i, j int) bool { return slots[i] < slots[j] })
+
+	var localGroups []messageUpdateSlotBatch
+	remoteByNode := make(map[multiraft.NodeID][]messageUpdateSlotBatch)
+	var fallbackGroups []messageUpdateSlotBatch
+	for _, slot := range slots {
+		idxs := slotIndices[slot]
+		slotReads := make([]metadb.MessageUpdateRead, len(idxs))
+		for j, idx := range idxs {
+			slotReads[j] = reads[idx]
+		}
+		batch := messageUpdateSlotBatch{slotID: slot, indices: idxs, reads: slotReads}
+		leader, err := s.cluster.LeaderOf(slot)
+		switch {
+		case err == nil && s.cluster.IsLocal(leader):
+			localGroups = append(localGroups, batch)
+		case err == nil && leader != 0:
+			remoteByNode[leader] = append(remoteByNode[leader], batch)
+		default:
+			fallbackGroups = append(fallbackGroups, batch)
+		}
+	}
+
+	tasks := make([]messageUpdateNodeTask, 0, 1+len(remoteByNode)+len(fallbackGroups))
+	if len(localGroups) > 0 {
+		tasks = append(tasks, messageUpdateNodeTask{local: true, groups: localGroups})
+	}
+	if len(remoteByNode) > 0 {
+		remoteNodes := make([]multiraft.NodeID, 0, len(remoteByNode))
+		for nodeID := range remoteByNode {
+			remoteNodes = append(remoteNodes, nodeID)
+		}
+		sort.Slice(remoteNodes, func(i, j int) bool { return remoteNodes[i] < remoteNodes[j] })
+		for _, nodeID := range remoteNodes {
+			tasks = append(tasks, messageUpdateNodeTask{nodeID: nodeID, groups: remoteByNode[nodeID]})
+		}
+	}
+	for _, fb := range fallbackGroups {
+		tasks = append(tasks, messageUpdateNodeTask{fallback: true, groups: []messageUpdateSlotBatch{fb}})
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var retainedMu sync.Mutex
+	retainedBytes := 0
+	budgetExceeded := false
+	errs := make([]error, len(tasks))
+
+	applyPages := func(indices []int, pages []metadb.MessageUpdatePage) bool {
+		size := messageUpdatePagesRetainedBytes(pages)
+		retainedMu.Lock()
+		defer retainedMu.Unlock()
+		if retainedBytes+size > metadb.MaxMessageUpdatePageBytes {
+			budgetExceeded = true
+			cancel()
+			return false
+		}
+		if !budgetExceeded {
+			retainedBytes += size
+			for j, idx := range indices {
+				out[idx] = pages[j]
+			}
+		}
+		return true
+	}
+
+	runTask := func(taskIdx int) {
+		task := tasks[taskIdx]
+		if err := ctx.Err(); err != nil {
+			errs[taskIdx] = err
+			return
+		}
+		if task.fallback {
+			g := task.groups[0]
+			pages, err := s.readMessageUpdatesSlotFallback(ctx, g.slotID, g.reads, 0, 0)
+			if err != nil {
+				if errors.Is(err, metadb.ErrInvalidArgument) {
+					retainedMu.Lock()
+					budgetExceeded = true
+					cancel()
+					retainedMu.Unlock()
+					return
+				}
+				errs[taskIdx] = err
+				return
+			}
+			applyPages(g.indices, pages)
+			return
+		}
+
+		reqGroups := make([]nodeMessageUpdateSlotRequest, len(task.groups))
+		for i, g := range task.groups {
+			reqGroups[i] = nodeMessageUpdateSlotRequest{SlotID: uint64(g.slotID), Reads: g.reads}
+		}
+
+		var reply nodeMessageUpdateRPCResponse
+		var err error
+		if task.local {
+			reply, err = s.readMessageUpdatesNodeLocal(ctx, reqGroups)
+		} else {
+			reply, err = s.callNodeMessageUpdateRPC(ctx, task.nodeID, task.groups[0].slotID, reqGroups)
+			if err != nil && isRPCServiceNotFound(err) {
+				// Rolling-upgrade fallback: peer does not yet register RPCNodeMessageUpdates.
+				for _, g := range task.groups {
+					pages, legacyErr := s.readMessageUpdatesSlotLegacy(ctx, g.slotID, g.reads)
+					if legacyErr != nil {
+						if errors.Is(legacyErr, metadb.ErrInvalidArgument) {
+							retainedMu.Lock()
+							budgetExceeded = true
+							cancel()
+							retainedMu.Unlock()
+							return
+						}
+						errs[taskIdx] = legacyErr
+						return
+					}
+					if !applyPages(g.indices, pages) {
+						return
+					}
+				}
+				return
+			}
+			if err != nil && !isReadStaleRoute(err) && !errors.Is(err, metadb.ErrInvalidArgument) && ctx.Err() == nil {
+				// Target node may have failed or become unreachable; fall back per Slot
+				// so other replicas in PeersForSlot can be probed.
+				for _, g := range task.groups {
+					pages, fbErr := s.readMessageUpdatesSlotFallback(ctx, g.slotID, g.reads, 0, task.nodeID)
+					if fbErr != nil {
+						if errors.Is(fbErr, metadb.ErrInvalidArgument) {
+							retainedMu.Lock()
+							budgetExceeded = true
+							cancel()
+							retainedMu.Unlock()
+							return
+						}
+						errs[taskIdx] = fbErr
+						return
+					}
+					if !applyPages(g.indices, pages) {
+						return
+					}
+				}
+				return
+			}
+		}
+		if err != nil {
+			if isReadStaleRoute(err) {
+				errs[taskIdx] = ErrReadStaleRoute
+				return
+			}
+			if errors.Is(err, metadb.ErrInvalidArgument) {
+				retainedMu.Lock()
+				budgetExceeded = true
+				cancel()
+				retainedMu.Unlock()
+				return
+			}
+			errs[taskIdx] = err
+			return
+		}
+		if len(reply.Groups) != len(task.groups) {
+			errs[taskIdx] = metadb.ErrStaleMeta
+			return
+		}
+
+		for i, groupReply := range reply.Groups {
+			g := task.groups[i]
+			if groupReply.SlotID != uint64(g.slotID) {
+				errs[taskIdx] = metadb.ErrStaleMeta
+				return
+			}
+			switch groupReply.Status {
+			case rpcStatusOK:
+				if len(groupReply.Pages) != len(g.reads) {
+					errs[taskIdx] = metadb.ErrStaleMeta
+					return
+				}
+				if !applyPages(g.indices, groupReply.Pages) {
+					return
+				}
+			case rpcStatusInvalidArgument:
+				retainedMu.Lock()
+				budgetExceeded = true
+				cancel()
+				retainedMu.Unlock()
+				return
+			case rpcStatusStaleRoute:
+				errs[taskIdx] = ErrReadStaleRoute
+				return
+			case rpcStatusNotLeader, rpcStatusNoLeader, rpcStatusNoSlot:
+				hint := multiraft.NodeID(groupReply.LeaderID)
+				pages, fbErr := s.readMessageUpdatesSlotFallback(ctx, g.slotID, g.reads, hint, task.nodeID)
+				if fbErr != nil {
+					if errors.Is(fbErr, metadb.ErrInvalidArgument) {
+						retainedMu.Lock()
+						budgetExceeded = true
+						cancel()
+						retainedMu.Unlock()
+						return
+					}
+					errs[taskIdx] = fbErr
+					return
+				}
+				if !applyPages(g.indices, pages) {
+					return
+				}
+			default:
+				errs[taskIdx] = metadb.ErrStaleMeta
+				return
+			}
+		}
+	}
+
+	if len(tasks) == 1 {
+		runTask(0)
+	} else {
+		jobs := make(chan int)
+		var wg sync.WaitGroup
+		for worker := 0; worker < min(messageUpdateReadWorkers, len(tasks)); worker++ {
+			wg.Add(1)
+			goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskSlotMessageUpdateRead, func() {
+				defer wg.Done()
+				for taskIdx := range jobs {
+					runTask(taskIdx)
+				}
+			})
+		}
+	schedule:
+		for i := range tasks {
+			select {
+			case jobs <- i:
+			case <-ctx.Done():
+				break schedule
+			}
+		}
+		close(jobs)
+		wg.Wait()
+	}
+
+	if budgetExceeded {
+		return nil, metadb.ErrInvalidArgument
+	}
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Store) callNodeMessageUpdateRPC(
+	ctx context.Context,
+	nodeID multiraft.NodeID,
+	routeSlot multiraft.SlotID,
+	groups []nodeMessageUpdateSlotRequest,
+) (nodeMessageUpdateRPCResponse, error) {
+	payload, err := encodeNodeMessageUpdateRPCRequest(nodeMessageUpdateRPCRequest{Groups: groups})
+	if err != nil {
+		return nodeMessageUpdateRPCResponse{}, err
+	}
+	body, err := s.cluster.RPCService(ctx, nodeID, routeSlot, nodeMessageUpdateRPCServiceID, payload)
+	if err != nil {
+		return nodeMessageUpdateRPCResponse{}, err
+	}
+	return decodeNodeMessageUpdateRPCResponse(body)
+}
+
+func (s *Store) readMessageUpdatesSlotLegacy(ctx context.Context, slot multiraft.SlotID, reads []metadb.MessageUpdateRead) ([]metadb.MessageUpdatePage, error) {
+	req := messageUpdateReadRPC{Format: 1, SlotID: uint64(slot), Reads: reads}
+	if s.shouldServeSlotLocally(slot) {
+		reply, err := s.readMessageUpdatesLocal(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if reply.Status != rpcStatusOK || len(reply.Pages) != len(reads) {
+			return nil, metadb.ErrStaleMeta
+		}
+		return reply.Pages, nil
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	reply, err := callAuthoritativeRPC(ctx, s, slot, messageUpdateRPCServiceID, body, decodeMessageUpdateReply)
+	if err != nil {
+		return nil, err
+	}
+	if reply.Status != rpcStatusOK || len(reply.Pages) != len(reads) {
+		return nil, metadb.ErrStaleMeta
+	}
+	return reply.Pages, nil
+}
+
+// readMessageUpdatesSlotFallback reroutes one Slot whose initial leader missed
+// or rejected ownership, preferring a hinted leader before legacy peer probing.
+func (s *Store) readMessageUpdatesSlotFallback(
+	ctx context.Context,
+	slot multiraft.SlotID,
+	reads []metadb.MessageUpdateRead,
+	hintLeader multiraft.NodeID,
+	avoidNode multiraft.NodeID,
+) ([]metadb.MessageUpdatePage, error) {
+	if hintLeader != 0 && hintLeader != avoidNode {
+		if s.cluster.IsLocal(hintLeader) {
+			reply, err := s.readMessageUpdatesLocal(ctx, messageUpdateReadRPC{Format: 1, SlotID: uint64(slot), Reads: reads})
+			if err != nil {
+				return nil, err
+			}
+			if reply.Status == rpcStatusOK && len(reply.Pages) == len(reads) {
+				return reply.Pages, nil
+			}
+		} else {
+			reply, err := s.callNodeMessageUpdateRPC(ctx, hintLeader, slot, []nodeMessageUpdateSlotRequest{{SlotID: uint64(slot), Reads: reads}})
+			if err == nil && len(reply.Groups) == 1 && reply.Groups[0].SlotID == uint64(slot) {
+				switch reply.Groups[0].Status {
+				case rpcStatusOK:
+					if len(reply.Groups[0].Pages) == len(reads) {
+						return reply.Groups[0].Pages, nil
+					}
+				case rpcStatusStaleRoute:
+					return nil, ErrReadStaleRoute
+				case rpcStatusInvalidArgument:
+					return nil, metadb.ErrInvalidArgument
+				}
+			} else if isReadStaleRoute(err) {
+				return nil, ErrReadStaleRoute
+			} else if errors.Is(err, metadb.ErrInvalidArgument) {
+				return nil, metadb.ErrInvalidArgument
+			}
+		}
+	}
+	return s.readMessageUpdatesSlotLegacy(ctx, slot, reads)
+}
+
+func messageUpdatePagesRetainedBytes(pages []metadb.MessageUpdatePage) int {
+	size := 0
+	for _, page := range pages {
+		for _, row := range page.Updates {
+			size += len(row.Payload) + len(row.ChannelID) + len(row.PendingAfterUID) + 128
+		}
+	}
+	return size
+}
+
+func encodeNodeMessageUpdateRPCRequest(req nodeMessageUpdateRPCRequest) ([]byte, error) {
+	if len(req.Groups) == 0 || len(req.Groups) > metadb.MaxMessageUpdatePage {
+		return nil, metadb.ErrInvalidArgument
+	}
+	totalReads := 0
+	totalTargets := 0
+	for _, g := range req.Groups {
+		if g.SlotID == 0 || len(g.Reads) == 0 {
+			return nil, metadb.ErrInvalidArgument
+		}
+		totalReads += len(g.Reads)
+		if totalReads > metadb.MaxMessageUpdatePage {
+			return nil, metadb.ErrInvalidArgument
+		}
+		for _, r := range g.Reads {
+			totalTargets += max(1, max(len(r.IDs), r.Limit))
+			if totalTargets > metadb.MaxMessageUpdatePage {
+				return nil, metadb.ErrInvalidArgument
+			}
+		}
+	}
+	dst := make([]byte, 0, len(nodeMessageUpdateRequestMagic)+len(req.Groups)*8+totalReads*32)
+	dst = append(dst, nodeMessageUpdateRequestMagic[:]...)
+	dst = runtimeMetaAppendUvarint(dst, uint64(len(req.Groups)))
+	for _, g := range req.Groups {
+		dst = runtimeMetaAppendUvarint(dst, g.SlotID)
+		dst = runtimeMetaAppendUvarint(dst, uint64(len(g.Reads)))
+		for _, r := range g.Reads {
+			dst = runtimeMetaAppendString(dst, r.ChannelID)
+			dst = runtimeMetaAppendVarint(dst, r.ChannelType)
+			var flags byte
+			if r.IncludePending {
+				flags |= msgUpdateReadFlagPending
+			}
+			if len(r.IDs) > 0 {
+				flags |= msgUpdateReadFlagIDs
+			}
+			if r.After != 0 {
+				flags |= msgUpdateReadFlagAfter
+			}
+			if r.Through != 0 {
+				flags |= msgUpdateReadFlagThrough
+			}
+			if r.Limit != 0 {
+				flags |= msgUpdateReadFlagLimit
+			}
+			dst = append(dst, flags)
+			if len(r.IDs) > 0 {
+				dst = runtimeMetaAppendUvarint(dst, uint64(len(r.IDs)))
+				for _, id := range r.IDs {
+					dst = runtimeMetaAppendUvarint(dst, id)
+				}
+			}
+			if r.After != 0 {
+				dst = runtimeMetaAppendUvarint(dst, r.After)
+			}
+			if r.Through != 0 {
+				dst = runtimeMetaAppendUvarint(dst, r.Through)
+			}
+			if r.Limit != 0 {
+				if r.Limit < 0 || r.Limit > metadb.MaxMessageUpdatePage {
+					return nil, metadb.ErrInvalidArgument
+				}
+				dst = runtimeMetaAppendUvarint(dst, uint64(r.Limit))
+			}
+		}
+	}
+	if len(dst) > 256<<10 {
+		return nil, metadb.ErrInvalidArgument
+	}
+	return dst, nil
+}
+
+func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest, error) {
+	if len(body) > 256<<10 || !runtimeMetaHasMagic(body, nodeMessageUpdateRequestMagic[:]) {
+		return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+	}
+	offset := len(nodeMessageUpdateRequestMagic)
+	groupCountU64, next, err := runtimeMetaReadUvarint(body, offset)
+	if err != nil {
+		return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+	}
+	offset = next
+	if groupCountU64 == 0 || groupCountU64 > metadb.MaxMessageUpdatePage {
+		return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+	}
+	groupCount, err := runtimeMetaCollectionLen(groupCountU64, len(body)-offset, "node message update groups")
+	if err != nil {
+		return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+	}
+	req := nodeMessageUpdateRPCRequest{
+		Groups: make([]nodeMessageUpdateSlotRequest, groupCount),
+	}
+	totalReads := 0
+	totalTargets := 0
+	seenSlots := make(map[uint64]struct{}, groupCount)
+	for g := range req.Groups {
+		slotID, next, err := runtimeMetaReadUvarint(body, offset)
+		if err != nil || slotID == 0 {
+			return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+		}
+		if _, dup := seenSlots[slotID]; dup {
+			return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+		}
+		seenSlots[slotID] = struct{}{}
+		offset = next
+
+		readCountU64, next, err := runtimeMetaReadUvarint(body, offset)
+		if err != nil || readCountU64 == 0 || readCountU64 > metadb.MaxMessageUpdatePage {
+			return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+		}
+		offset = next
+		readCount, err := runtimeMetaCollectionLen(readCountU64, len(body)-offset, "node message update reads")
+		if err != nil {
+			return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+		}
+		totalReads += readCount
+		if totalReads > metadb.MaxMessageUpdatePage {
+			return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+		}
+		reads := make([]metadb.MessageUpdateRead, readCount)
+		for i := range reads {
+			if reads[i].ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+			}
+			if reads[i].ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+			}
+			if offset >= len(body) {
+				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+			}
+			flags := body[offset]
+			offset++
+			const validReadFlags = msgUpdateReadFlagPending | msgUpdateReadFlagIDs | msgUpdateReadFlagAfter | msgUpdateReadFlagThrough | msgUpdateReadFlagLimit
+			if flags&^validReadFlags != 0 {
+				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+			}
+			reads[i].IncludePending = flags&msgUpdateReadFlagPending != 0
+			if flags&msgUpdateReadFlagIDs != 0 {
+				idCountU64, next, err := runtimeMetaReadUvarint(body, offset)
+				if err != nil || idCountU64 == 0 || idCountU64 > metadb.MaxMessageUpdatePage {
+					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+				}
+				offset = next
+				idCount, err := runtimeMetaCollectionLen(idCountU64, len(body)-offset, "message update ids")
+				if err != nil {
+					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+				}
+				ids := make([]uint64, idCount)
+				for j := range ids {
+					if ids[j], offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+						return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+					}
+				}
+				reads[i].IDs = ids
+			}
+			if flags&msgUpdateReadFlagAfter != 0 {
+				if reads[i].After, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+				}
+			}
+			if flags&msgUpdateReadFlagThrough != 0 {
+				if reads[i].Through, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+				}
+			}
+			if flags&msgUpdateReadFlagLimit != 0 {
+				limitU64, next, err := runtimeMetaReadUvarint(body, offset)
+				if err != nil || limitU64 == 0 || limitU64 > metadb.MaxMessageUpdatePage {
+					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+				}
+				offset = next
+				reads[i].Limit = int(limitU64)
+			}
+			totalTargets += max(1, max(len(reads[i].IDs), reads[i].Limit))
+			if totalTargets > metadb.MaxMessageUpdatePage {
+				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+			}
+		}
+		req.Groups[g] = nodeMessageUpdateSlotRequest{SlotID: slotID, Reads: reads}
+	}
+	if offset != len(body) {
+		return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+	}
+	return req, nil
+}
+
+func encodeNodeMessageUpdateRPCResponse(resp nodeMessageUpdateRPCResponse) ([]byte, error) {
+	if len(resp.Groups) == 0 || len(resp.Groups) > metadb.MaxMessageUpdatePage {
+		return nil, metadb.ErrInvalidArgument
+	}
+	est := len(nodeMessageUpdateResponseMagic) + len(resp.Groups)*8
+	for _, g := range resp.Groups {
+		est += len(g.Pages) * 2
+		for _, p := range g.Pages {
+			for _, u := range p.Updates {
+				est += len(u.Payload) + len(u.ChannelID) + len(u.PendingAfterUID) + 48
+			}
+		}
+	}
+	dst := make([]byte, 0, est)
+	dst = append(dst, nodeMessageUpdateResponseMagic[:]...)
+	dst = runtimeMetaAppendUvarint(dst, uint64(len(resp.Groups)))
+	for _, g := range resp.Groups {
+		dst = runtimeMetaAppendUvarint(dst, g.SlotID)
+		code, err := encodeNodeBatchStatusCode(g.Status)
+		if err != nil {
+			return nil, err
+		}
+		dst = append(dst, code)
+		if code == nodeBatchStatusCodeNotLeader {
+			dst = runtimeMetaAppendUvarint(dst, g.LeaderID)
+			continue
+		}
+		if code != nodeBatchStatusCodeOK {
+			continue
+		}
+		dst = runtimeMetaAppendUvarint(dst, uint64(len(g.Pages)))
+		for _, p := range g.Pages {
+			hasHead := p.Head != (metadb.MessageUpdateHead{})
+			var flags byte
+			if hasHead {
+				flags |= msgUpdatePageFlagHead
+			}
+			if len(p.Updates) > 0 {
+				flags |= msgUpdatePageFlagUpdates
+			}
+			if p.Next != 0 {
+				flags |= msgUpdatePageFlagNext
+			}
+			if p.Through != 0 {
+				flags |= msgUpdatePageFlagThrough
+			}
+			if p.More {
+				flags |= msgUpdatePageFlagMore
+			}
+			dst = append(dst, flags)
+			if hasHead {
+				dst = runtimeMetaAppendString(dst, p.Head.ChannelID)
+				dst = runtimeMetaAppendVarint(dst, p.Head.ChannelType)
+				dst = runtimeMetaAppendString(dst, p.Head.Generation)
+				dst = runtimeMetaAppendString(dst, p.Head.ReplicaSet)
+				dst = runtimeMetaAppendUvarint(dst, p.Head.UpdateSeq)
+			}
+			if len(p.Updates) > 0 {
+				dst = runtimeMetaAppendUvarint(dst, uint64(len(p.Updates)))
+				for _, u := range p.Updates {
+					dst = runtimeMetaAppendString(dst, u.ChannelID)
+					dst = runtimeMetaAppendVarint(dst, u.ChannelType)
+					dst = runtimeMetaAppendUvarint(dst, u.MessageID)
+					dst = runtimeMetaAppendUvarint(dst, u.MessageSeq)
+					dst = runtimeMetaAppendUvarint(dst, u.Version)
+					dst = runtimeMetaAppendUvarint(dst, u.UpdateSeq)
+					dst = runtimeMetaAppendUvarint(dst, uint64(len(u.Payload)))
+					dst = append(dst, u.Payload...)
+					dst = runtimeMetaAppendVarint(dst, u.UpdatedAtMS)
+					dst = append(dst, u.Pending)
+					dst = runtimeMetaAppendString(dst, u.PendingAfterUID)
+				}
+			}
+			if p.Next != 0 {
+				dst = runtimeMetaAppendUvarint(dst, p.Next)
+			}
+			if p.Through != 0 {
+				dst = runtimeMetaAppendUvarint(dst, p.Through)
+			}
+		}
+	}
+	if len(dst) > 2*metadb.MaxMessageUpdatePageBytes {
+		return nil, metadb.ErrInvalidArgument
+	}
+	return dst, nil
+}
+
+func decodeNodeMessageUpdateRPCResponse(body []byte) (nodeMessageUpdateRPCResponse, error) {
+	if len(body) > 2*metadb.MaxMessageUpdatePageBytes || !runtimeMetaHasMagic(body, nodeMessageUpdateResponseMagic[:]) {
+		return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+	}
+	offset := len(nodeMessageUpdateResponseMagic)
+	groupCountU64, next, err := runtimeMetaReadUvarint(body, offset)
+	if err != nil || groupCountU64 == 0 || groupCountU64 > metadb.MaxMessageUpdatePage {
+		return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+	}
+	offset = next
+	groupCount, err := runtimeMetaCollectionLen(groupCountU64, len(body)-offset, "node message update reply groups")
+	if err != nil {
+		return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+	}
+	resp := nodeMessageUpdateRPCResponse{
+		Groups: make([]nodeMessageUpdateSlotReply, groupCount),
+	}
+	retainedBytes := 0
+	totalPages := 0
+	for g := range resp.Groups {
+		slotID, next, err := runtimeMetaReadUvarint(body, offset)
+		if err != nil || slotID == 0 {
+			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+		}
+		offset = next
+		if offset >= len(body) {
+			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+		}
+		statusCode := body[offset]
+		offset++
+		status, err := decodeNodeBatchStatusCode(statusCode)
+		if err != nil {
+			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+		}
+		resp.Groups[g].SlotID = slotID
+		resp.Groups[g].Status = status
+		if statusCode == nodeBatchStatusCodeNotLeader {
+			if resp.Groups[g].LeaderID, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+				return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+			}
+			continue
+		}
+		if statusCode != nodeBatchStatusCodeOK {
+			continue
+		}
+		pageCountU64, next, err := runtimeMetaReadUvarint(body, offset)
+		if err != nil || pageCountU64 > metadb.MaxMessageUpdatePage {
+			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+		}
+		offset = next
+		pageCount, err := runtimeMetaCollectionLen(pageCountU64, len(body)-offset, "node message update pages")
+		if err != nil {
+			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+		}
+		totalPages += pageCount
+		if totalPages > metadb.MaxMessageUpdatePage {
+			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+		}
+		pages := make([]metadb.MessageUpdatePage, pageCount)
+		const validPageFlags = msgUpdatePageFlagHead | msgUpdatePageFlagUpdates | msgUpdatePageFlagNext | msgUpdatePageFlagThrough | msgUpdatePageFlagMore
+		for p := range pages {
+			if offset >= len(body) {
+				return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+			}
+			flags := body[offset]
+			offset++
+			if flags&^validPageFlags != 0 {
+				return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+			}
+			pages[p].More = flags&msgUpdatePageFlagMore != 0
+			if flags&msgUpdatePageFlagHead != 0 {
+				head := &pages[p].Head
+				if head.ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+				if head.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+				if head.Generation, offset, err = runtimeMetaReadString(body, offset); err != nil {
+					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+				if head.ReplicaSet, offset, err = runtimeMetaReadString(body, offset); err != nil {
+					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+				if head.UpdateSeq, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+			}
+			if flags&msgUpdatePageFlagUpdates != 0 {
+				updCountU64, next, err := runtimeMetaReadUvarint(body, offset)
+				if err != nil || updCountU64 == 0 || updCountU64 > metadb.MaxMessageUpdatePage {
+					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+				offset = next
+				updCount, err := runtimeMetaCollectionLen(updCountU64, len(body)-offset, "message updates")
+				if err != nil {
+					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+				updates := make([]metadb.MessageUpdate, updCount)
+				for u := range updates {
+					row := &updates[u]
+					if row.ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					if row.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					if row.MessageID, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					if row.MessageSeq, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					if row.Version, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					if row.UpdateSeq, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					payloadLenU64, next, err := runtimeMetaReadUvarint(body, offset)
+					if err != nil || payloadLenU64 > metadb.MaxMessageUpdatePayload || int(payloadLenU64) > len(body)-next {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					offset = next
+					if payloadLenU64 > 0 {
+						row.Payload = append([]byte(nil), body[offset:offset+int(payloadLenU64)]...)
+						offset += int(payloadLenU64)
+					}
+					if row.UpdatedAtMS, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					if offset >= len(body) {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					row.Pending = body[offset]
+					offset++
+					if row.PendingAfterUID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					retainedBytes += len(row.Payload) + len(row.ChannelID) + len(row.PendingAfterUID) + 128
+					if retainedBytes > metadb.MaxMessageUpdatePageBytes {
+						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+				}
+				pages[p].Updates = updates
+			}
+			if flags&msgUpdatePageFlagNext != 0 {
+				if pages[p].Next, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+			}
+			if flags&msgUpdatePageFlagThrough != 0 {
+				if pages[p].Through, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+			}
+		}
+		resp.Groups[g].Pages = pages
+	}
+	if offset != len(body) {
+		return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+	}
+	return resp, nil
+}
+
+func encodeNodeBatchStatusCode(status string) (byte, error) {
+	switch status {
+	case rpcStatusOK:
+		return nodeBatchStatusCodeOK, nil
+	case rpcStatusNotLeader:
+		return nodeBatchStatusCodeNotLeader, nil
+	case rpcStatusNoLeader:
+		return nodeBatchStatusCodeNoLeader, nil
+	case rpcStatusNoSlot:
+		return nodeBatchStatusCodeNoSlot, nil
+	case rpcStatusStaleRoute:
+		return nodeBatchStatusCodeStaleRoute, nil
+	case rpcStatusInvalidArgument:
+		return nodeBatchStatusCodeInvalidArgument, nil
+	case rpcStatusCorruptValue:
+		return nodeBatchStatusCodeCorruptValue, nil
+	case rpcStatusError:
+		return nodeBatchStatusCodeError, nil
+	default:
+		return 0, fmt.Errorf("metastore: unsupported node batch status %q", status)
+	}
+}
+
+func decodeNodeBatchStatusCode(code byte) (string, error) {
+	switch code {
+	case nodeBatchStatusCodeOK:
+		return rpcStatusOK, nil
+	case nodeBatchStatusCodeNotLeader:
+		return rpcStatusNotLeader, nil
+	case nodeBatchStatusCodeNoLeader:
+		return rpcStatusNoLeader, nil
+	case nodeBatchStatusCodeNoSlot:
+		return rpcStatusNoSlot, nil
+	case nodeBatchStatusCodeStaleRoute:
+		return rpcStatusStaleRoute, nil
+	case nodeBatchStatusCodeInvalidArgument:
+		return rpcStatusInvalidArgument, nil
+	case nodeBatchStatusCodeCorruptValue:
+		return rpcStatusCorruptValue, nil
+	case nodeBatchStatusCodeError:
+		return rpcStatusError, nil
+	default:
+		return "", fmt.Errorf("metastore: unknown node batch status code %d", code)
+	}
+}

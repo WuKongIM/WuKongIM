@@ -9,7 +9,6 @@ import (
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
-	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 )
 
@@ -144,70 +143,11 @@ func (s *Store) BatchGetChannelRuntimeMetas(ctx context.Context, keys []metadb.C
 	return out, nil
 }
 
-// ReadChannelRuntimeMetadataBatch groups arbitrary keys by physical Slot and
-// preserves item-scoped missing or Slot failures without discarding siblings.
+// ReadChannelRuntimeMetadataBatch groups arbitrary keys by physical Slot,
+// coalescing same-leader Slots into one node-scoped binary RPC, and preserves
+// item-scoped missing or Slot failures without discarding siblings.
 func (s *Store) ReadChannelRuntimeMetadataBatch(ctx context.Context, keys []metadb.ChannelKey) ([]ChannelRuntimeMetaReadResult, error) {
-	if len(keys) == 0 {
-		return []ChannelRuntimeMetaReadResult{}, nil
-	}
-	if len(keys) > runtimeMetaBatchMaxReads {
-		return nil, fmt.Errorf("%w: runtime metadata batch has %d reads, max %d", metadb.ErrInvalidArgument, len(keys), runtimeMetaBatchMaxReads)
-	}
-	results := make([]ChannelRuntimeMetaReadResult, len(keys))
-	if s == nil || s.cluster == nil || s.db == nil {
-		return nil, fmt.Errorf("metastore: runtime metadata batch store not ready")
-	}
-
-	type indexedKey struct {
-		index int
-		key   metadb.ChannelKey
-	}
-	grouped := make(map[multiraft.SlotID][]indexedKey, len(keys))
-	for i, key := range keys {
-		if key.ChannelID == "" {
-			results[i].Err = metadb.ErrInvalidArgument
-			continue
-		}
-		slotID := s.cluster.SlotForKey(key.ChannelID)
-		if slotID == 0 {
-			results[i].Err = errSlotNotFound
-			continue
-		}
-		grouped[slotID] = append(grouped[slotID], indexedKey{index: i, key: key})
-	}
-
-	type slotGroup struct {
-		slotID multiraft.SlotID
-		items  []indexedKey
-	}
-	groups := make([]slotGroup, 0, len(grouped))
-	for slotID, items := range grouped {
-		groups = append(groups, slotGroup{slotID: slotID, items: items})
-	}
-	runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotRuntimeMetaBatch, len(groups), func(groupIndex int) {
-		group := groups[groupIndex]
-		items := group.items
-		groupKeys := make([]metadb.ChannelKey, len(items))
-		for i, item := range items {
-			groupKeys[i] = item.key
-		}
-		metasByKey, err := s.batchGetChannelRuntimeMetaAuthoritative(ctx, group.slotID, groupKeys)
-		if err != nil {
-			for _, item := range items {
-				results[item.index].Err = err
-			}
-			return
-		}
-		for _, item := range items {
-			meta, ok := metasByKey[item.key]
-			if !ok {
-				results[item.index].Err = metadb.ErrNotFound
-				continue
-			}
-			results[item.index].Meta = meta
-		}
-	})
-	return results, nil
+	return s.readChannelRuntimeMetadataBatchNodeGrouped(ctx, keys)
 }
 
 func (s *Store) callRuntimeMetaRPC(ctx context.Context, slotID multiraft.SlotID, req runtimeMetaRPCRequest) (runtimeMetaRPCResponse, error) {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 
+	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
@@ -91,6 +92,15 @@ func isReadStaleRoute(err error) bool {
 	return errors.As(err, &remote) &&
 		remote.Code == transport.RemoteErrorCodeGeneric &&
 		remote.Message == ErrReadStaleRoute.Error()
+}
+
+// isRPCServiceNotFound reports that the remote peer does not register the called RPC service ID.
+func isRPCServiceNotFound(err error) bool {
+	if errors.Is(err, clusternet.ErrServiceNotFound) {
+		return true
+	}
+	var remote transport.RemoteError
+	return errors.As(err, &remote) && remote.Code == transport.RemoteErrorCodeServiceNotFound
 }
 
 func routeErrorMatches(err error, sentinel *routeError) bool {

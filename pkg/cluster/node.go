@@ -1491,7 +1491,6 @@ func (n *Node) ReadChannelPersistedThreadSummaries(ctx context.Context, ids []ch
 }
 
 func (n *Node) readConversationChannelMetadataBatch(ctx context.Context, ids []channelruntime.ChannelID, includeRuntime bool) []slotproxy.PermissionMetadataReadResult {
-	results := make([]slotproxy.PermissionMetadataReadResult, len(ids))
 	if n != nil && n.defaultSlotProxy != nil {
 		reads := make([]slotproxy.PermissionMetadataRead, len(ids))
 		kind := slotproxy.PermissionMetadataReadChannel
@@ -1505,6 +1504,7 @@ func (n *Node) readConversationChannelMetadataBatch(ctx context.Context, ids []c
 		}
 		return n.readPermissionMetadataBatchWithRetry(ctx, reads)
 	}
+	results := make([]slotproxy.PermissionMetadataReadResult, len(ids))
 	for i, id := range ids {
 		metadata, err := n.GetChannelMetadata(ctx, id.ID, int64(id.Type))
 		if errors.Is(err, metadb.ErrNotFound) {

@@ -236,6 +236,141 @@ func TestProxyRPCBinaryFramesRejectEveryTruncatedPrefix(t *testing.T) {
 			},
 			decode: func(body []byte) error { _, err := decodePluginBindingRPCResponse(body); return err },
 		},
+		{
+			name: "node message updates request",
+			encode: func(t *testing.T) []byte {
+				body, err := encodeNodeMessageUpdateRPCRequest(nodeMessageUpdateRPCRequest{
+					Groups: []nodeMessageUpdateSlotRequest{
+						{
+							SlotID: 2,
+							Reads: []metadb.MessageUpdateRead{
+								{ChannelID: "channel-a", ChannelType: 2, IDs: []uint64{10, 20}, IncludePending: true, After: 1, Through: 9, Limit: 5},
+								{ChannelID: "channel-b", ChannelType: 1},
+							},
+						},
+						{
+							SlotID: 5,
+							Reads:  []metadb.MessageUpdateRead{{ChannelID: "channel-c", ChannelType: 2, Limit: 10}},
+						},
+					},
+				})
+				mustEncodeRPCFrame(t, err)
+				return body
+			},
+			decode: func(body []byte) error { _, err := decodeNodeMessageUpdateRPCRequest(body); return err },
+		},
+		{
+			name: "node message updates response",
+			encode: func(t *testing.T) []byte {
+				body, err := encodeNodeMessageUpdateRPCResponse(nodeMessageUpdateRPCResponse{
+					Groups: []nodeMessageUpdateSlotReply{
+						{
+							SlotID: 2,
+							Status: rpcStatusOK,
+							Pages: []metadb.MessageUpdatePage{
+								{
+									Head: metadb.MessageUpdateHead{
+										ChannelID: "channel-a", ChannelType: 2, Generation: "gen-1", ReplicaSet: "[1,2,3]", UpdateSeq: 42,
+									},
+									Updates: []metadb.MessageUpdate{{
+										ChannelID: "channel-a", ChannelType: 2, MessageID: 10, MessageSeq: 11,
+										Version: 2, UpdateSeq: 42, Payload: []byte("edited-body"), UpdatedAtMS: 999,
+										Pending: 1, PendingAfterUID: "u1",
+									}},
+									Next: 42, Through: 42, More: true,
+								},
+								{},
+							},
+						},
+						{
+							SlotID:   5,
+							Status:   rpcStatusNotLeader,
+							LeaderID: 3,
+						},
+					},
+				})
+				mustEncodeRPCFrame(t, err)
+				return body
+			},
+			decode: func(body []byte) error { _, err := decodeNodeMessageUpdateRPCResponse(body); return err },
+		},
+		{
+			name: "node permission batch request",
+			encode: func(t *testing.T) []byte {
+				body, err := encodeNodePermissionBatchRPCRequest(nodePermissionBatchRPCRequest{
+					Groups: []nodePermissionBatchSlotRequest{
+						{
+							SlotID: 2,
+							Reads: []PermissionMetadataRead{
+								{Kind: PermissionMetadataReadConversation, ChannelID: "channel-a", ChannelType: 2},
+								{Kind: PermissionMetadataReadSubscriberContains, ChannelID: "channel-a", ChannelType: 2, UID: "user-a"},
+							},
+						},
+						{
+							SlotID: 5,
+							Reads:  []PermissionMetadataRead{{Kind: PermissionMetadataReadChannel, ChannelID: "channel-b", ChannelType: 1}},
+						},
+					},
+				})
+				mustEncodeRPCFrame(t, err)
+				return body
+			},
+			decode: func(body []byte) error { _, err := decodeNodePermissionBatchRPCRequest(body); return err },
+		},
+		{
+			name: "node permission batch response",
+			encode: func(t *testing.T) []byte {
+				body, err := encodeNodePermissionBatchRPCResponse(nodePermissionBatchRPCResponse{
+					Groups: []nodePermissionBatchSlotReply{
+						{
+							SlotID:          2,
+							Status:          rpcStatusOK,
+							RuntimeIncluded: true,
+							Results: []PermissionMetadataReadResult{
+								{Found: true, Channel: metadb.Channel{ChannelID: "channel-a", ChannelType: 2, Ban: 1}, Runtime: &runtimeMeta},
+								{Value: true},
+							},
+						},
+						{
+							SlotID:   5,
+							Status:   rpcStatusNotLeader,
+							LeaderID: 3,
+						},
+					},
+				})
+				mustEncodeRPCFrame(t, err)
+				return body
+			},
+			decode: func(body []byte) error { _, err := decodeNodePermissionBatchRPCResponse(body); return err },
+		},
+		{
+			name: "node runtime meta batch request",
+			encode: func(t *testing.T) []byte {
+				body, err := encodeNodeRuntimeMetaBatchRPCRequest(nodeRuntimeMetaBatchRPCRequest{
+					Groups: []nodeRuntimeMetaBatchSlotRequest{
+						{SlotID: 2, Keys: []metadb.ChannelKey{{ChannelID: "channel-a", ChannelType: 2}}},
+						{SlotID: 5, Keys: []metadb.ChannelKey{{ChannelID: "channel-b", ChannelType: 1}}},
+					},
+				})
+				mustEncodeRPCFrame(t, err)
+				return body
+			},
+			decode: func(body []byte) error { _, err := decodeNodeRuntimeMetaBatchRPCRequest(body); return err },
+		},
+		{
+			name: "node runtime meta batch response",
+			encode: func(t *testing.T) []byte {
+				body, err := encodeNodeRuntimeMetaBatchRPCResponse(nodeRuntimeMetaBatchRPCResponse{
+					Groups: []nodeRuntimeMetaBatchSlotReply{
+						{SlotID: 2, Status: rpcStatusOK, Metas: []*metadb.ChannelRuntimeMeta{&runtimeMeta, nil}},
+						{SlotID: 5, Status: rpcStatusNotLeader, LeaderID: 3},
+					},
+				})
+				mustEncodeRPCFrame(t, err)
+				return body
+			},
+			decode: func(body []byte) error { _, err := decodeNodeRuntimeMetaBatchRPCResponse(body); return err },
+		},
 	}
 
 	for _, test := range tests {
