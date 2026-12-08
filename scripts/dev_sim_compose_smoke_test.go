@@ -132,9 +132,9 @@ func TestDockerfileInjectsProductBuildIdentity(t *testing.T) {
 			t.Errorf("product builder missing %q", want)
 		}
 	}
-	commands := strings.ReplaceAll(builder, "\\\n", " ")
+	commands := strings.Join(strings.Fields(strings.ReplaceAll(builder, "\\\n", " ")), " ")
 	for _, command := range []string{"wukongim", "wkcli"} {
-		want := `go build -ldflags "-X main.buildVersion=$BUILD_VERSION -X main.buildCommit=$BUILD_COMMIT -X main.buildSource=$BUILD_SOURCE" -o /out/` + command + ` ./cmd/` + command
+		want := `go build -trimpath -ldflags "-s -w -buildid= -X main.buildVersion=$BUILD_VERSION -X main.buildCommit=$BUILD_COMMIT -X main.buildSource=$BUILD_SOURCE" -o /out/` + command + ` ./cmd/` + command
 		if !strings.Contains(commands, want) {
 			t.Errorf("%s Docker build does not inject the program identity", command)
 		}
