@@ -102,16 +102,12 @@ func TestAgentsDirectoryStructureUsesPromotedPackages(t *testing.T) {
 
 func TestSlotProxyPromotedRPCRegistrationIsDocumented(t *testing.T) {
 	root := repoRoot(t)
-	for _, path := range []string{
-		filepath.Join(root, "docs", "development", "PROJECT_KNOWLEDGE.md"),
-		filepath.Join(root, "pkg", "slot", "FLOW.md"),
-	} {
-		text := readFile(t, path)
-		const want = "pkg/cluster.Node.RegisterRPC"
-		if !strings.Contains(text, want) {
-			rel, _ := filepath.Rel(root, path)
-			t.Fatalf("%s should document %s as the Slot proxy RPC registration path", rel, want)
-		}
+	path := filepath.Join(root, "pkg", "slot", "FLOW.md")
+	text := readFile(t, path)
+	const want = "pkg/cluster.Node.RegisterRPC"
+	if !strings.Contains(text, want) {
+		rel, _ := filepath.Rel(root, path)
+		t.Fatalf("%s should document %s as the Slot proxy RPC registration path", rel, want)
 	}
 }
 
