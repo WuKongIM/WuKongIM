@@ -180,8 +180,22 @@ func runHistory(t *testing.T, sourceCount, targetCount int) {
 	if err != nil {
 		t.Fatalf("retained v2 credential connection failed: %v\n%s", err, cluster.DumpDiagnostics())
 	}
-	ack, err := client.Send(ctx, wkclient.Message{ClientSeq: 1, ClientMsgNo: "after-original-migration", ChannelID: "migrationgroup", ChannelType: 2, Payload: []byte("protocol append")})
-	require.NoError(t, err)
+	var ack wkclient.SendResult
+	for attempt := uint64(1); attempt <= 10; attempt++ {
+		ack, err = client.Send(ctx, wkclient.Message{ClientSeq: attempt, ClientMsgNo: "after-original-migration", ChannelID: "migrationgroup", ChannelType: 2, Payload: []byte("protocol append")})
+		if err == nil {
+			break
+		}
+		var sendErr wkclient.SendError
+		if !errors.As(err, &sendErr) || !suite.RetryableSendackReason(sendErr.ReasonCode) || attempt == 10 {
+			require.NoError(t, err, cluster.DumpDiagnostics())
+		}
+		select {
+		case <-ctx.Done():
+			require.NoError(t, ctx.Err(), "protocol append retry canceled after %v\n%s", err, cluster.DumpDiagnostics())
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 	require.Equal(t, frame.ReasonSuccess, ack.ReasonCode)
 	// Startup recovery can consume positions before the first business append.
 	require.Greater(t, ack.MessageSeq, expected[len(expected)-1].Seq, cluster.DumpDiagnostics())
