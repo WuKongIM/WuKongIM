@@ -186,8 +186,11 @@ app -> access/usecase/runtime/infra/pkg
 
 ## Documentation and Knowledge
 
-- Important repository rules and business knowledge MUST be recorded concisely
-  in `docs/development/PROJECT_KNOWLEDGE.md`.
+- Record durable knowledge in its owning document rather than a single global
+  file: shared domain vocabulary in `CONTEXT.md`, cross-cutting architectural
+  decisions in `docs/adr/`, package invariants and runtime flows in the
+  applicable `FLOW.md`, and operational or testing notes under
+  `docs/development/`.
 - Material unrelated defects, flaky tests, or tech-debt findings MAY be filed
   as GitHub Issues (using canonical triage labels from
   `docs/agents/triage-labels.md`); then continue the current task.
