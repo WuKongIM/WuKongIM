@@ -55,10 +55,8 @@ go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9 -shellcheck=
 bash scripts/ci/changes.sh origin/main HEAD
 ```
 
-## Local macOS and locale notes
+## Local macOS notes
 
 - On macOS, `internal/usecase/mqttsession` and `internal/infra/migrationv2` can
   exceed Go's default 10-minute test timeout locally (each completes in ~20s on
   Linux CI); pass an explicit `-timeout` when running them locally.
-- Run `scripts` awk summary tests with `LC_ALL=C` under comma-decimal locales
-  until every summary script enforces `LC_ALL=C` internally (tracked in `#1179`).

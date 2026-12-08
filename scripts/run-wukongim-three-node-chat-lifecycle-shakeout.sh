@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 umask 077
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -1404,8 +1405,8 @@ capture_graceful_stop_worker_snapshot() {
   local temporary="$GRACEFUL_STOP_SNAPSHOT_DIR/node-$1.json.next.$$"
   local relative="graceful-stop-timeout/node-$1.json" worker_id=$((node - 1))
   set +x
-  if curl -fsS --connect-timeout 2 --max-time 4 \
-    --header @<(write_worker_authorization_header) \
+  if write_worker_authorization_header | curl -fsS --connect-timeout 2 --max-time 4 \
+    --header @- \
     "http://127.0.0.1:$(worker_port "$node")/v1/chat-lifecycle/snapshot" >"$temporary" 2>/dev/null &&
     jq -e --arg run_id "$RUN_ID" --argjson worker_id "$worker_id" '
       def uint: type == "number" and . >= 0 and . == floor;

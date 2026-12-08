@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One clean build and one sustained run; no retry or best-window selection.
 set -euo pipefail
+export LC_ALL=C
 [[ $# == 2 ]] || { echo 'usage: run-500qps-seam.sh channel-append|mixed-send|tcp-sendack EVIDENCE_DIR' >&2; exit 2; }
 seam="$1"
 evidence="$2"

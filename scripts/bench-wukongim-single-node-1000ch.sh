@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 umask 077
 # Do not allow an inherited xtrace setting to expose the benchmark API token
 # when the threshold helper receives it through its environment.

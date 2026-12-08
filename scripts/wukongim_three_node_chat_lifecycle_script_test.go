@@ -204,7 +204,7 @@ wukongim_runtime_pool_inflight{component="slot",pool="scheduler"} 2
 	if err := os.WriteFile(metrics, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("awk", "-f", "scripts/product-queue-snapshot.awk", metrics)
+	cmd := execCommandCLocale("awk", "-f", "scripts/product-queue-snapshot.awk", metrics)
 	cmd.Dir = root
 	output, err := cmd.CombinedOutput()
 	if err != nil || string(output) != "complete\t10\t7\n" {
@@ -214,7 +214,7 @@ wukongim_runtime_pool_inflight{component="slot",pool="scheduler"} 2
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd = exec.Command("awk", "-f", "scripts/product-queue-snapshot.awk", metrics)
+	cmd = execCommandCLocale("awk", "-f", "scripts/product-queue-snapshot.awk", metrics)
 	cmd.Dir = root
 	output, err = cmd.CombinedOutput()
 	if err == nil || string(output) != "missing\t0\t0\n" {
@@ -472,7 +472,7 @@ wkbench_host_block_io_available{field="read_write_split",physical_device="unavai
 				{"invalid-version", "service-host", invalidVersion, "rate-100\tservice-host\tmissing\tdisk0\t1\t208.000000\t1\t1593835.520000\t0\tunavailable\t0\tunavailable\t0\n"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					command := exec.Command(interpreter, "-v", "tag=rate-100", "-v", "host="+tc.host, "-f",
+					command := execCommandCLocale(interpreter, "-v", "tag=rate-100", "-v", "host="+tc.host, "-f",
 						filepath.Join(root, "scripts", "host-io-summary.awk"), tc.input)
 					var diagnostics strings.Builder
 					command.Stderr = &diagnostics

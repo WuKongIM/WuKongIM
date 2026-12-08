@@ -129,7 +129,7 @@ func TestCloudSimulationBootstrapScenarioScaleParserAcceptsRenderedIndentation(t
 		{name: "quoted with comment", input: "objectives:\n    scale: 'large' # reviewed\n", want: "large\n"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			command := exec.Command("awk", "-f", program)
+			command := execCommandCLocale("awk", "-f", program)
 			command.Stdin = strings.NewReader(testCase.input)
 			output, err := command.CombinedOutput()
 			if err != nil {
@@ -146,7 +146,7 @@ func TestCloudSimulationBootstrapScenarioScaleParserAcceptsRenderedIndentation(t
 		"objectives:\n    scale: unsupported\n",
 		"objectives:\nlimits: {}\n",
 	} {
-		command := exec.Command("awk", "-f", program)
+		command := execCommandCLocale("awk", "-f", program)
 		command.Stdin = strings.NewReader(input)
 		if output, err := command.CombinedOutput(); err == nil {
 			t.Fatalf("invalid scale unexpectedly passed: output=%q input=%q", output, input)

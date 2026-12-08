@@ -50,7 +50,9 @@ contains no scenario-specific business assertions and follows `test/e2e/AGENTS.m
 ## Invariants and Failure Semantics
 
 - One `NodeProcess` owns the only leader `Wait`; readiness fails immediately on
-  child exit. Restart never reuses ports/data before prior group cleanup.
+  child exit. HTTP, TCP, and token-registration readiness probes bound each
+  individual attempt (non-keepalive HTTP) so one stalled loopback probe retries
+  instead of exhausting the outer deadline. Restart never reuses ports/data before prior group cleanup.
 - A node still running after a failed suite readiness wait gets SIGQUIT; its
   goroutine dump lands in `goroutines.txt` beside stderr and diagnostics print a
   bounded grouped summary. The node does not survive; process-level waits never do this.

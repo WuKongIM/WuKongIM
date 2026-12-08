@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${WK_WKCLI_SIM_THREE_SMOKE_OUT_DIR:-$ROOT_DIR/data/wkcli-sim-three-node-smoke}"
