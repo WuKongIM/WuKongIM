@@ -146,7 +146,14 @@ stop_node() {
 }
 
 cleanup() {
+  local original_status=$?
+  # Only the top-level shell owns the node process; a forked subshell running
+  # an inherited EXIT trap must not stop it mid-run.
+  if [[ "${BASH_SUBSHELL:-0}" -ne 0 ]] || [[ -n "${BASHPID:-}" && "$BASHPID" != "$$" ]]; then
+    return "$original_status"
+  fi
   stop_node
+  return "$original_status"
 }
 
 trap cleanup EXIT
@@ -265,6 +272,7 @@ start_node() {
   listen="$(api_listen_addr)"
   log "starting cmd/wukongim: api=${API_ADDR} gateway=${GATEWAY_ADDR} cluster=${CLUSTER_ADDR}"
   (
+    trap - EXIT
     cd "$ROOT_DIR"
     env \
       WK_NODE_ID=1 \

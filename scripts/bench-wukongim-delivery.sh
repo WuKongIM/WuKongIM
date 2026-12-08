@@ -259,6 +259,12 @@ stop_worker_exact_from_status() {
 }
 
 cleanup() {
+  local original_status=$?
+  # Only the top-level shell owns cluster/worker resources; a forked subshell
+  # running an inherited EXIT trap must not tear them down mid-run.
+  if [[ "${BASH_SUBSHELL:-0}" -ne 0 ]] || [[ -n "${BASHPID:-}" && "$BASHPID" != "$$" ]]; then
+    return "$original_status"
+  fi
   if [[ -n "$WORKER_PID" ]]; then
     log "stopping temporary worker pid=$WORKER_PID"
     stop_worker_exact_from_status "script cleanup" || true
@@ -270,6 +276,7 @@ cleanup() {
     kill "$CLUSTER_PID" >/dev/null 2>&1 || true
     wait "$CLUSTER_PID" 2>/dev/null || true
   fi
+  return "$original_status"
 }
 trap cleanup EXIT
 
