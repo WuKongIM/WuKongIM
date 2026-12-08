@@ -265,6 +265,7 @@ func TestNodeDefaultControllerForwardsControlWriteOverTransport(t *testing.T) {
 	}
 
 	var follower *control.Runtime
+	var followerAddr string
 	for _, node := range nodes {
 		runtime, ok := node.control.(*control.Runtime)
 		if !ok {
@@ -272,6 +273,7 @@ func TestNodeDefaultControllerForwardsControlWriteOverTransport(t *testing.T) {
 		}
 		if runtime.LeaderID() != node.NodeID() {
 			follower = runtime
+			followerAddr = node.cfg.ListenAddr
 			break
 		}
 	}
@@ -279,10 +281,39 @@ func TestNodeDefaultControllerForwardsControlWriteOverTransport(t *testing.T) {
 		t.Fatal("no follower runtime found")
 	}
 
-	result, err := follower.JoinNode(context.Background(), control.JoinNodeRequest{
+	// Start a real candidate node 4 so the Controller leader's capability probe
+	// succeeds even if background ChannelAuthorityPromise activation completes
+	// before the forwarded JoinNode call runs.
+	joinAddr := freeTCPAddr(t)
+	joining, err := New(Config{
+		NodeID:     4,
+		ListenAddr: joinAddr,
+		DataDir:    t.TempDir(),
+		Control:    ControlConfig{ClusterID: "node-default-control-write"},
+		Join: JoinConfig{
+			Seeds:         []string{followerAddr},
+			AdvertiseAddr: joinAddr,
+			Token:         "join-secret",
+		},
+		Slots: SlotConfig{ReplicaCount: 3},
+	})
+	if err != nil {
+		t.Fatalf("New(joining) error = %v", err)
+	}
+	joinStartCtx, joinStartCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err = joining.Start(joinStartCtx)
+	joinStartCancel()
+	if err != nil {
+		t.Fatalf("Start(joining) error = %v", err)
+	}
+	t.Cleanup(func() { _ = joining.Stop(context.Background()) })
+
+	joinCtx, joinCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer joinCancel()
+	result, err := follower.JoinNode(joinCtx, control.JoinNodeRequest{
 		NodeID:         4,
 		Name:           "node-4",
-		Addr:           "n4",
+		Addr:           joinAddr,
 		Roles:          []control.Role{control.RoleData},
 		CapacityWeight: 2,
 	})

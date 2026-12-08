@@ -2,10 +2,12 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
 )
 
 // EnsureChannelMQTTSource routes source protection through the hosted Channel
@@ -28,6 +30,7 @@ func (n *Node) EnsureChannelMQTTSource(ctx context.Context, req ch.MQTTSourceReq
 }
 
 // GetChannelRuntimeMetaFresh returns one bounded, freshly confirmed Slot read.
+// A discarded stale-route result permits one fresh read within the same context.
 func (n *Node) GetChannelRuntimeMetaFresh(ctx context.Context, id string, typ int64) (metadb.ChannelRuntimeMeta, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -37,13 +40,22 @@ func (n *Node) GetChannelRuntimeMetaFresh(ctx context.Context, id string, typ in
 	if err := ctx.Err(); err != nil {
 		return metadb.ChannelRuntimeMeta{}, err
 	}
-	if err := n.ensureForeground(); err != nil {
+	s, err := n.mqttMetadataStore()
+	if err != nil {
 		return metadb.ChannelRuntimeMeta{}, err
 	}
-	if n.defaultSlotProxy == nil {
-		return metadb.ChannelRuntimeMeta{}, ErrNotStarted
+	meta, err := s.GetChannelRuntimeMetaFresh(ctx, id, typ)
+	if !errors.Is(err, slotproxy.ErrReadStaleRoute) {
+		return meta, err
 	}
-	return n.defaultSlotProxy.GetChannelRuntimeMetaFresh(ctx, id, typ)
+	if err := ctx.Err(); err != nil {
+		return metadb.ChannelRuntimeMeta{}, err
+	}
+	s, err = n.mqttMetadataStore()
+	if err != nil {
+		return metadb.ChannelRuntimeMeta{}, err
+	}
+	return s.GetChannelRuntimeMetaFresh(ctx, id, typ)
 }
 
 func (s defaultChannelRuntimeMetaStore) GetChannelRuntimeMetaFresh(ctx context.Context, id string, typ int64) (metadb.ChannelRuntimeMeta, error) {
