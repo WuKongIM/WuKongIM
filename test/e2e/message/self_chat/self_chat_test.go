@@ -174,7 +174,7 @@ func runSelfChat(t *testing.T, out *caseReceipt) {
 		web := connectDevice(t, ctx, cluster.MustNode(uint64(out.Nodes)), frame.WEB, "web")
 		for i, pair := range [][2]*device{{app, web}, {web, app}} {
 			key := fmt.Sprintf("self-%d-wkproto-%d", generation, i)
-			ack, err := pair[0].client.Send(ctx, wkclient.Message{ClientSeq: uint64(i + 1), ClientMsgNo: key,
+			ack, _, err := suite.SendClientWithRetry(ctx, pair[0].client, wkclient.Message{ClientSeq: uint64(i + 1), ClientMsgNo: key,
 				ChannelID: selfUID, ChannelType: frame.ChannelTypePerson, Payload: []byte(key)})
 			require.NoError(t, err)
 			require.Equal(t, frame.ReasonSuccess, ack.ReasonCode)

@@ -91,6 +91,9 @@ contains no scenario-specific business assertions and follows `test/e2e/AGENTS.m
   no samples; a partial-body hash does not prove a complete snapshot.
 - Message-send recovery retries only exact public
   `503 {"error":"retry required"}` with one stable body and idempotency key.
+- WKProto send helpers (`SendWithRetry`, `SendClientWithRetry`) retry only
+  transient `RetryableSendackReason` codes with the same `ClientSeq` and
+  `ClientMsgNo` under bounded attempts and backoff.
 - A bounded HTTP fault proxy may forward one real POST and withhold its response
   until the caller deadline. It records only the upstream status, joins its
   canceled handler, and leaves commit verification to subsequent public reads.

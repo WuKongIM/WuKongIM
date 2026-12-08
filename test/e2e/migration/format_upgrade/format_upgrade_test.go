@@ -187,7 +187,7 @@ func runUpgrade(t *testing.T, old, candidate string, out *receipt) {
 	_, err = bob.Connect(ctx, wkclient.ConnectOptions{UID: "bob", Token: "original-bob", DeviceID: "retained-bob", DeviceFlag: frame.APP})
 	require.NoError(t, err)
 	defer bob.Close()
-	ack, err := client.Send(ctx, wkclient.Message{ClientMsgNo: "new-protocol", ChannelID: "upgrade-group", ChannelType: 2, Payload: []byte("new-protocol")})
+	ack, _, err := suite.SendClientWithRetry(ctx, client, wkclient.Message{ClientMsgNo: "new-protocol", ChannelID: "upgrade-group", ChannelType: 2, Payload: []byte("new-protocol")})
 	require.NoError(t, err)
 	require.Equal(t, frame.ReasonSuccess, ack.ReasonCode)
 	packet, err := bob.Recv(ctx)
