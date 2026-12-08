@@ -6,6 +6,10 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+### ⚡ Improvements / 性能与体验优化
+
+- Slim down the published WuKongIM Docker runtime image by compiling `wukongim` and `wkcli` with `-trimpath` and `-ldflags "-s -w -buildid="` (matching native release packages while keeping Go runtime stack traces, `pprof` symbols, and build-info SBOM/vulnerability metadata intact), excluding internal `wkcloudsim` from the container image, and moving `wkanalysis` to a dedicated `analysis` Dockerfile target used by the local `docker-compose.yml` `analysis` profile. / 精简发布的 WuKongIM 生产 Docker 镜像体积：为镜像内的 `wukongim` 与 `wkcli` 统一启用 `-trimpath` 与 `-ldflags "-s -w -buildid="`（与原生安装包构建参数保持一致，保留 Go 运行时堆栈、`pprof` 符号及 SBOM/漏洞扫描所需的构建元数据），从生产镜像中移除内部 `wkcloudsim` 工具，并将 `wkanalysis` 拆分至专用的 `analysis` 构建阶段供本地 `docker-compose.yml` 的 `analysis` profile 使用。
+
 ## [v3.2.1] - 2026-12-08
 
 ### 🐛 Bug Fixes / 问题修复

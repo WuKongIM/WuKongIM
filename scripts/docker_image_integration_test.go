@@ -104,6 +104,10 @@ func TestDockerImageRuntimeContract(t *testing.T) {
 
 	runDockerContract(t, root, "exec", container, "sh", "-c", strings.Join([]string{
 		`test "$(id -u):$(id -g)" = "10001:10001"`,
+		`test -x /usr/local/bin/wukongim`,
+		`test -x /usr/local/bin/wkcli`,
+		`test ! -e /usr/local/bin/wkanalysis`,
+		`test ! -e /usr/local/bin/wkcloudsim`,
 		`test -r /etc/wukongim/wukongim.toml`,
 		`test -w /var/lib/wukongim`,
 		`test -w /run/wukongim`,
