@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"sort"
 	"sync"
 	"testing"
@@ -552,7 +551,7 @@ func benchmarkThreeNodeChannelAppendWithSlotMetaPressure1000QPS(b *testing.B, op
 
 func newChannelMetaPressureCluster(tb testing.TB, observer *channelMetaPressureObserver) []*Node {
 	tb.Helper()
-	addrs := []string{channelMetaPressureAddr(tb), channelMetaPressureAddr(tb), channelMetaPressureAddr(tb)}
+	addrs := []string{freeTCPAddr(tb), freeTCPAddr(tb), freeTCPAddr(tb)}
 	snapshot := channelMetaPressureSnapshot(addrs)
 	voters := make([]ControlVoter, len(addrs))
 	for index, addr := range addrs {
@@ -692,19 +691,6 @@ func channelMetaPressureSnapshot(addrs []string) control.Snapshot {
 		})
 	}
 	return snapshot
-}
-
-func channelMetaPressureAddr(tb testing.TB) string {
-	tb.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	addr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		tb.Fatal(err)
-	}
-	return addr
 }
 
 func waitChannelMetaPlacementReady(tb testing.TB, nodes []*Node) {
