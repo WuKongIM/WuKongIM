@@ -780,7 +780,7 @@ header=""
 url=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --header) header_path="${2#@}"; header="$(<"$header_path")"; shift 2 ;;
+    --header) header_path="${2#@}"; if [[ "$header_path" == "-" ]]; then header="$(cat)"; else header="$(<"$header_path")"; fi; shift 2 ;;
     --connect-timeout|--max-time) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
