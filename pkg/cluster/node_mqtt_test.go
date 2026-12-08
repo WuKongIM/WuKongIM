@@ -23,6 +23,8 @@ func TestMQTTMetadataNodeForegroundGates(t *testing.T) {
 	}{{absent, ErrNotStarted}, {&Node{}, ErrNotStarted}, {maintenance, ErrMaintenance}} {
 		_, err := tc.node.ReadMQTT(ctx, metadb.MQTTRead{})
 		require.ErrorIs(t, err, tc.err)
+		_, err = tc.node.GetChannelRuntimeMetaFresh(ctx, "ch-1", 1)
+		require.ErrorIs(t, err, tc.err)
 		_, err = tc.node.ReadMQTTRecovery(ctx, 0, metadb.MQTTRead{})
 		require.ErrorIs(t, err, tc.err)
 		_, err = tc.node.CompareAndSwapMQTTSession(ctx, 0, metadb.MQTTSession{})
@@ -74,7 +76,7 @@ func TestMQTTMetadataNodeRereadsAfterOneStaleRoute(t *testing.T) {
 			}))
 			route := &mqttReadBarrierPort{Node: node, revision: node.HashSlotTableVersion()}
 			route.barrier = func() error {
-				if route.calls == 1 || tc.advanceAlways {
+				if tc.barrierError == nil && (route.calls == 1 || tc.advanceAlways) {
 					route.revision++
 				}
 				if tc.cancel {
@@ -90,6 +92,67 @@ func TestMQTTMetadataNodeRereadsAfterOneStaleRoute(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, []metadb.ChannelKey{key}, got.Directory)
 				require.True(t, got.Done)
+			} else {
+				require.ErrorIs(t, err, tc.wantError)
+				require.Zero(t, got)
+			}
+			require.Equal(t, tc.wantBarriers, route.calls)
+		})
+	}
+}
+
+func TestChannelRuntimeMetaFreshRereadsAfterOneStaleRoute(t *testing.T) {
+	unavailable := errors.New("test fresh runtime meta read unavailable")
+	for _, tc := range []struct {
+		name          string
+		seedMeta      bool
+		advanceAlways bool
+		cancel        bool
+		barrierError  error
+		wantError     error
+		wantBarriers  int
+	}{
+		{name: "one route publication", seedMeta: true, wantBarriers: 2},
+		{name: "one route publication missing row", seedMeta: false, wantError: metadb.ErrNotFound, wantBarriers: 2},
+		{name: "route keeps changing", seedMeta: true, advanceAlways: true, wantError: slotproxy.ErrReadStaleRoute, wantBarriers: 2},
+		{name: "caller cancels", seedMeta: true, cancel: true, wantError: context.Canceled, wantBarriers: 1},
+		{name: "other read failure", seedMeta: true, barrierError: unavailable, wantError: unavailable, wantBarriers: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, db := newLocalMetadataScanNode(t)
+			channelID := keyForNodeHashSlot(t, node.controlSnapshot.HashSlots.Count, 0)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			want := metadb.ChannelRuntimeMeta{
+				ChannelID:       channelID,
+				ChannelType:     1,
+				ChannelEpoch:    2,
+				LeaderEpoch:     3,
+				RouteGeneration: 4,
+				Leader:          1,
+				Replicas:        []uint64{1},
+				ISR:             []uint64{1},
+				MinISR:          1,
+				Status:          1,
+			}
+			if tc.seedMeta {
+				require.NoError(t, db.ForHashSlot(0).UpsertChannelRuntimeMeta(ctx, want))
+			}
+			route := &mqttReadBarrierPort{Node: node, revision: node.HashSlotTableVersion()}
+			route.barrier = func() error {
+				if tc.barrierError == nil && (route.calls == 1 || tc.advanceAlways) {
+					route.revision++
+				}
+				if tc.cancel {
+					cancel()
+				}
+				return tc.barrierError
+			}
+			node.defaultSlotProxy = slotproxy.NewChannelMetadataStore(route, db)
+			got, err := node.GetChannelRuntimeMetaFresh(ctx, channelID, 1)
+			if tc.wantError == nil {
+				require.NoError(t, err)
+				require.Equal(t, metadb.NormalizeChannelRuntimeMeta(want), got)
 			} else {
 				require.ErrorIs(t, err, tc.wantError)
 				require.Zero(t, got)
