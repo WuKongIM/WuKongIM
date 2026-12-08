@@ -2,10 +2,13 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	store "github.com/WuKongIM/WuKongIM/pkg/channel/store"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
+	"github.com/stretchr/testify/require"
 	"testing"
 )
 
@@ -139,5 +142,53 @@ func TestMessageUpdatePageJoinPreservesChannelAndSequenceIdentity(t *testing.T) 
 		if string(messages[2].Payload) != "original" || messages[2].Version != 0 {
 			t.Fatalf("size=%d overlaid a different retained sequence", size)
 		}
+	}
+}
+
+func TestMessageUpdatesBatchRereadsAfterOneStaleRoute(t *testing.T) {
+	unavailable := errors.New("test message update read unavailable")
+	for _, tc := range []struct {
+		name          string
+		advanceAlways bool
+		cancel        bool
+		barrierError  error
+		wantError     error
+		wantBarriers  int
+	}{
+		{name: "one route publication", wantBarriers: 2},
+		{name: "route keeps changing", advanceAlways: true, wantError: slotproxy.ErrReadStaleRoute, wantBarriers: 2},
+		{name: "caller cancels", cancel: true, wantError: context.Canceled, wantBarriers: 1},
+		{name: "other read failure", barrierError: unavailable, wantError: unavailable, wantBarriers: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, db := newLocalMetadataScanNode(t)
+			channelID := keyForNodeHashSlot(t, node.controlSnapshot.HashSlots.Count, 0)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			route := &mqttReadBarrierPort{Node: node, revision: node.HashSlotTableVersion()}
+			route.barrier = func() error {
+				if tc.barrierError == nil && (route.calls == 1 || tc.advanceAlways) {
+					route.revision++
+				}
+				if tc.cancel {
+					cancel()
+				}
+				return tc.barrierError
+			}
+			node.defaultSlotProxy = slotproxy.NewChannelMetadataStore(route, db)
+			pages, err := node.ReadMessageUpdatesBatch(ctx, []metadb.MessageUpdateRead{{
+				ChannelID:   channelID,
+				ChannelType: 2,
+				Limit:       10,
+			}})
+			if tc.wantError == nil {
+				require.NoError(t, err)
+				require.Len(t, pages, 1)
+			} else {
+				require.ErrorIs(t, err, tc.wantError)
+				require.Nil(t, pages)
+			}
+			require.Equal(t, tc.wantBarriers, route.calls)
+		})
 	}
 }

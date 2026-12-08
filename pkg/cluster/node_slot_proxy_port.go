@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/routing"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
@@ -224,6 +225,7 @@ func (n *Node) HasChannelSubscribersAuthoritative(ctx context.Context, channelID
 
 // ReadPermissionMetadataBatchAuthoritative reads raw send-permission facts in
 // Slot-grouped authoritative batches while preserving request alignment.
+// Items rejected with ErrReadStaleRoute are retried once within the same context.
 func (n *Node) ReadPermissionMetadataBatchAuthoritative(ctx context.Context, reads []slotproxy.PermissionMetadataRead) []slotproxy.PermissionMetadataReadResult {
 	if n == nil || n.defaultSlotProxy == nil {
 		results := make([]slotproxy.PermissionMetadataReadResult, len(reads))
@@ -232,7 +234,50 @@ func (n *Node) ReadPermissionMetadataBatchAuthoritative(ctx context.Context, rea
 		}
 		return results
 	}
-	return n.defaultSlotProxy.ReadPermissionMetadataBatch(ctx, reads)
+	return n.readPermissionMetadataBatchWithRetry(ctx, reads)
+}
+
+func (n *Node) readPermissionMetadataBatchWithRetry(ctx context.Context, reads []slotproxy.PermissionMetadataRead) []slotproxy.PermissionMetadataReadResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	results := n.defaultSlotProxy.ReadPermissionMetadataBatch(ctx, reads)
+	var retryIndices []int
+	var retryReads []slotproxy.PermissionMetadataRead
+	for i := 0; i < len(results) && i < len(reads); i++ {
+		if errors.Is(results[i].Err, slotproxy.ErrReadStaleRoute) {
+			retryIndices = append(retryIndices, i)
+			retryReads = append(retryReads, reads[i])
+		}
+	}
+	if len(retryReads) == 0 {
+		return results
+	}
+	if err := ctx.Err(); err != nil {
+		for _, idx := range retryIndices {
+			results[idx] = slotproxy.PermissionMetadataReadResult{Err: err}
+		}
+		return results
+	}
+	if err := n.ensureForeground(); err != nil {
+		for _, idx := range retryIndices {
+			results[idx] = slotproxy.PermissionMetadataReadResult{Err: err}
+		}
+		return results
+	}
+	if n.defaultSlotProxy == nil {
+		for _, idx := range retryIndices {
+			results[idx] = slotproxy.PermissionMetadataReadResult{Err: ErrNotStarted}
+		}
+		return results
+	}
+	retried := n.defaultSlotProxy.ReadPermissionMetadataBatch(ctx, retryReads)
+	for j, idx := range retryIndices {
+		if j < len(retried) {
+			results[idx] = retried[j]
+		}
+	}
+	return results
 }
 
 // AddChannelSubscribersCounted applies a set add and returns its durable change count.
