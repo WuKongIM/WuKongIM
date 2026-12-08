@@ -234,6 +234,82 @@ func TestDiffCommandReturnsOKForEqualStores(t *testing.T) {
 	}
 }
 
+func TestExportImportDiffMixedLengthSubscribersAndMessageChannels(t *testing.T) {
+	root := t.TempDir()
+	const slots uint16 = 16
+	g1Slot := hashslot.HashSlotForKey("g1", slots)
+	alphaSlot := hashslot.HashSlotForKey("alpha-room", slots)
+	writeWKDBBundle(t, root, slots, []wkdbBundleFile{
+		{
+			path: "meta/channels.jsonl",
+			kind: transfer.FileKindMetaChannels,
+			lines: []string{
+				`{"hash_slot":` + strconv.Itoa(int(alphaSlot)) + `,"channel_id":"alpha-room","channel_type":2,"ban":0,"disband":0,"send_ban":0,"allow_stranger":1,"large":0,"subscriber_mutation_version":1}`,
+				`{"hash_slot":` + strconv.Itoa(int(g1Slot)) + `,"channel_id":"g1","channel_type":2,"ban":0,"disband":0,"send_ban":0,"allow_stranger":1,"large":0,"subscriber_mutation_version":2}`,
+			},
+		},
+		{
+			path: "meta/subscribers.jsonl",
+			kind: transfer.FileKindMetaSubscribers,
+			lines: []string{
+				`{"hash_slot":` + strconv.Itoa(int(g1Slot)) + `,"channel_id":"g1","channel_type":2,"uid":"new"}`,
+				`{"hash_slot":` + strconv.Itoa(int(g1Slot)) + `,"channel_id":"g1","channel_type":2,"uid":"u1"}`,
+			},
+		},
+		{
+			path: "message/channels.jsonl",
+			kind: transfer.FileKindMessageChannels,
+			lines: []string{
+				`{"channel_key":"alpha-room:2","channel_id":"alpha-room","channel_type":2}`,
+				`{"channel_key":"g1:2","channel_id":"g1","channel_type":2}`,
+			},
+		},
+		{
+			path: "message/messages-000001.jsonl",
+			kind: transfer.FileKindMessageMessages,
+			lines: []string{
+				`{"channel_key":"alpha-room:2","message_seq":1,"message_id":2001,"client_msg_no":"c-alpha","from_uid":"new","server_timestamp_ms":3001,"payload_b64":"YWxwaGE="}`,
+				`{"channel_key":"g1:2","message_seq":1,"message_id":2002,"client_msg_no":"c-g1","from_uid":"u1","server_timestamp_ms":3002,"payload_b64":"ZzE="}`,
+			},
+		},
+	})
+
+	sourceDir := t.TempDir()
+	importBundleToDataDir(t, root, sourceDir)
+
+	exportRoot := filepath.Join(t.TempDir(), "exported")
+	var out, errOut bytes.Buffer
+	if code := runWithStreams([]string{
+		"--data-dir", sourceDir, "--hash-slot-count", "16",
+		"export", "--output", exportRoot, "--page-size", "1",
+	}, nil, &out, &errOut); code != exitOK {
+		t.Fatalf("export exit=%d stderr=%q", code, errOut.String())
+	}
+
+	targetDir := t.TempDir()
+	out.Reset()
+	errOut.Reset()
+	if code := runWithStreams([]string{
+		"--data-dir", targetDir, "--hash-slot-count", "16",
+		"import", "--input", exportRoot, "--dry-run",
+	}, nil, &out, &errOut); code != exitOK {
+		t.Fatalf("import --dry-run exit=%d stderr=%q", code, errOut.String())
+	}
+	importBundleToDataDir(t, exportRoot, targetDir)
+
+	out.Reset()
+	errOut.Reset()
+	if code := runWithStreams([]string{
+		"--hash-slot-count", "16",
+		"diff", "--source-data-dir", sourceDir, "--target-data-dir", targetDir, "--mode", "full",
+	}, nil, &out, &errOut); code != exitOK {
+		t.Fatalf("diff exit=%d stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "equal=true") {
+		t.Fatalf("diff stdout=%q want equal=true", out.String())
+	}
+}
+
 func TestDiffCommandReturnsQueryExitForMismatch(t *testing.T) {
 	sourceDir := t.TempDir()
 	importBundleToDataDir(t, writeMinimalImportBundleWithUserToken(t, "user-token"), sourceDir)
