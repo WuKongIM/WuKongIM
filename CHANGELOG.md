@@ -6,6 +6,8 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+## [v3.2.1] - 2026-12-08
+
 ### 🐛 Bug Fixes / 问题修复
 
 - Allow `pkg/cluster.Node.ReadMessageUpdatesBatch` and `Node.ReadPermissionMetadataBatchAuthoritative` (including conversation metadata batch reads) to perform one bounded fresh-route reread on `slot/proxy: stale read route` within the caller's context while foreground admission remains open, preventing concurrent Controller revision updates (such as background Presence generation claims or `EnsureChannelAuthorityPromise` activation) from surfacing spurious `503 unavailable` responses on `/channel/messageupdates` and message/conversation reads. / 为 `pkg/cluster.Node.ReadMessageUpdatesBatch` 及 `Node.ReadPermissionMetadataBatchAuthoritative`（含会话元数据批量读取）补齐与 MQTT 权威读一致的单次有界 `slot/proxy: stale read route` 刷新重读（沿用调用方上下文与前台门控），避免后台 Controller revision 推进（例如 Presence generation 认领或 `EnsureChannelAuthorityPromise` 激活）导致 `/channel/messageupdates` 及消息/会话读取偶发返回 `503 unavailable`。
