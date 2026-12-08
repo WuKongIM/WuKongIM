@@ -305,8 +305,9 @@ func (p *BoundedPool[T]) submitToExecutor(task boundedPoolTask[T]) bool {
 		p.taskWG.Add(1)
 		err := p.pool.Invoke(task)
 		if err == nil {
-			p.releaseSlots(1)
-			p.observeDepth()
+			// Release the slot inside runTask on worker entry so the handler
+			// always observes freed queue capacity even if it starts before
+			// Invoke returns here.
 			return true
 		}
 		p.taskWG.Done()
@@ -334,6 +335,8 @@ func (p *BoundedPool[T]) submitToExecutor(task boundedPoolTask[T]) bool {
 
 func (p *BoundedPool[T]) runTask(task boundedPoolTask[T]) {
 	defer p.taskWG.Done()
+	p.releaseSlots(1)
+	p.observeDepth()
 	running := int(p.running.Add(1))
 	p.observeWorker(running)
 	defer func() {

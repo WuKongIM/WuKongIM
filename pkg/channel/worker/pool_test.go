@@ -103,6 +103,15 @@ func TestPoolDoesNotPublishOlderInflightAfterPhysicalZero(t *testing.T) {
 	secondStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	releaseSecond := make(chan struct{})
+	var releaseFirstOnce, releaseSecondOnce, releaseObsOnce sync.Once
+	unblockFirst := func() { releaseFirstOnce.Do(func() { close(releaseFirst) }) }
+	unblockSecond := func() { releaseSecondOnce.Do(func() { close(releaseSecond) }) }
+	unblockObs := func() { releaseObsOnce.Do(func() { close(obs.release) }) }
+	defer func() {
+		unblockObs()
+		unblockFirst()
+		unblockSecond()
+	}()
 	for index, task := range []struct {
 		started chan struct{}
 		release chan struct{}
@@ -130,15 +139,15 @@ func TestPoolDoesNotPublishOlderInflightAfterPhysicalZero(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return obs.Inflight("test") == 2 }, time.Second, time.Millisecond)
 	obs.Arm()
-	close(releaseFirst)
+	unblockFirst()
 	select {
 	case <-obs.blocked:
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for older inflight=1 publication")
 	}
-	close(releaseSecond)
+	unblockSecond()
 	require.Eventually(t, func() bool { return pool.inflight.Load() == 0 }, time.Second, time.Millisecond)
-	close(obs.release)
+	unblockObs()
 	require.Eventually(t, func() bool { return sink.Len() == 2 }, time.Second, time.Millisecond)
 	if got := obs.Inflight("test"); got != 0 {
 		t.Fatalf("published inflight = %d, want physical zero", got)
@@ -359,6 +368,9 @@ func TestPoolReportsFullClosedAndCanceledAdmission(t *testing.T) {
 	}
 	pool.SetQueueObserver(obs)
 	defer pool.Close()
+	var releaseBlockOnce sync.Once
+	releaseBlock := func() { releaseBlockOnce.Do(func() { close(block) }) }
+	defer releaseBlock()
 
 	started := make(chan struct{})
 	mustSubmit := func(onRun func()) {
@@ -389,7 +401,7 @@ func TestPoolReportsFullClosedAndCanceledAdmission(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_ = pool.Submit(ctx, Task{Kind: TaskFunc, RunFunc: func(context.Context) Result { return Result{} }})
-	close(block)
+	releaseBlock()
 	_ = pool.Close()
 	_ = pool.Submit(context.Background(), Task{Kind: TaskFunc, RunFunc: func(context.Context) Result { return Result{} }})
 
@@ -866,6 +878,9 @@ func runQueuedRPCPullCallCountScenario(t *testing.T, workers int, batchMaxItems 
 	}, Deps{Transport: tr}, sink)
 	require.NoError(t, err)
 	defer pool.Close()
+	var releaseOnce sync.Once
+	releaseTransport := func() { releaseOnce.Do(func() { close(tr.release) }) }
+	defer releaseTransport()
 
 	require.NoError(t, pool.Submit(context.Background(), Task{
 		Kind:  TaskRPCPull,
@@ -892,7 +907,7 @@ func runQueuedRPCPullCallCountScenario(t *testing.T, workers int, batchMaxItems 
 			},
 		}))
 	}
-	close(tr.release)
+	releaseTransport()
 	require.Eventually(t, func() bool { return sink.Len() == taskCount }, 3*time.Second, time.Millisecond)
 	require.Equal(t, batchMaxItems, tr.PullBatchMaxItems())
 	return tr.PullCalls() + tr.PullBatchCalls()
@@ -906,6 +921,9 @@ func TestPoolRPCPullTimeoutStartsWhenWorkerExecutes(t *testing.T) {
 	defer pool.Close()
 
 	block := make(chan struct{})
+	var releaseBlockOnce sync.Once
+	releaseBlock := func() { releaseBlockOnce.Do(func() { close(block) }) }
+	defer releaseBlock()
 	started := make(chan struct{})
 	blockFence := ch.Fence{ChannelKey: "1:block", OpID: 1}
 	require.NoError(t, pool.Submit(context.Background(), Task{
@@ -934,7 +952,7 @@ func TestPoolRPCPullTimeoutStartsWhenWorkerExecutes(t *testing.T) {
 		},
 	}))
 	time.Sleep(5 * time.Millisecond)
-	close(block)
+	releaseBlock()
 
 	require.Eventually(t, func() bool { return sink.Len() == 2 }, time.Second, time.Millisecond)
 	result := resultByOpID(t, sink.Results(), 2)
@@ -950,6 +968,9 @@ func TestPoolRPCPullBatchTimeoutStartsWhenWorkerExecutes(t *testing.T) {
 	defer pool.Close()
 
 	block := make(chan struct{})
+	var releaseBlockOnce sync.Once
+	releaseBlock := func() { releaseBlockOnce.Do(func() { close(block) }) }
+	defer releaseBlock()
 	started := make(chan struct{})
 	blockFence := ch.Fence{ChannelKey: "1:block", OpID: 1}
 	require.NoError(t, pool.Submit(context.Background(), Task{
@@ -988,7 +1009,7 @@ func TestPoolRPCPullBatchTimeoutStartsWhenWorkerExecutes(t *testing.T) {
 	require.NoError(t, pool.Submit(context.Background(), first))
 	require.NoError(t, pool.Submit(context.Background(), second))
 	time.Sleep(5 * time.Millisecond)
-	close(block)
+	releaseBlock()
 
 	require.Eventually(t, func() bool { return sink.Len() == 3 }, time.Second, time.Millisecond)
 	firstResult := resultByOpID(t, sink.Results(), 2)

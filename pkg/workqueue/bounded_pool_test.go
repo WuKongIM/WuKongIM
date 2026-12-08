@@ -194,6 +194,109 @@ func TestBoundedPoolRejectsFullAdmission(t *testing.T) {
 	}
 }
 
+func TestBoundedPoolReleasesQueueSlotBeforeHandlerStarts(t *testing.T) {
+	t.Run("runTask releases slot before handler", func(t *testing.T) {
+		var pool *BoundedPool[int]
+		gotDepth := -1
+		pool = &BoundedPool[int]{
+			cfg: BoundedPoolConfig{
+				Name:      "direct-pool-slot-release",
+				Workers:   1,
+				QueueSize: 1,
+			},
+			slots: make(chan struct{}, 1),
+			ctx:   context.Background(),
+			handler: func(ctx context.Context, item int) error {
+				gotDepth = pool.QueueDepth()
+				return nil
+			},
+		}
+		pool.slots <- struct{}{}
+		pool.taskWG.Add(1)
+		pool.runTask(boundedPoolTask[int]{item: 1, enqueuedAt: time.Now()})
+		if gotDepth != 0 {
+			t.Fatalf("QueueDepth() inside runTask handler = %d, want 0", gotDepth)
+		}
+	})
+
+	const rounds = 64
+	type roundResult struct {
+		depth     int
+		secondErr error
+		thirdErr  error
+	}
+	var pool *BoundedPool[int]
+	checked := make(chan roundResult, 1)
+	release := make(chan struct{}, 1)
+	drained := make(chan struct{}, 1)
+	stop := make(chan struct{})
+	stopHandler := func() {
+		select {
+		case <-stop:
+		default:
+			close(stop)
+		}
+	}
+
+	var err error
+	pool, err = NewBoundedPool[int](BoundedPoolConfig{
+		Name:      "pool-slot-release",
+		Workers:   1,
+		QueueSize: 1,
+	}, func(ctx context.Context, item int) error {
+		switch item {
+		case 1:
+			depth := pool.QueueDepth()
+			secondErr := pool.Submit(context.Background(), 2)
+			thirdErr := pool.Submit(context.Background(), 3)
+			checked <- roundResult{depth: depth, secondErr: secondErr, thirdErr: thirdErr}
+			select {
+			case <-release:
+			case <-stop:
+			}
+		case 2:
+			drained <- struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewBoundedPool() error = %v", err)
+	}
+	defer func() {
+		stopHandler()
+		_ = pool.Close(context.Background())
+	}()
+
+	for i := 0; i < rounds; i++ {
+		if err := pool.Submit(context.Background(), 1); err != nil {
+			t.Fatalf("round %d: Submit(first) error = %v", i, err)
+		}
+		var res roundResult
+		select {
+		case res = <-checked:
+		case <-time.After(time.Second):
+			t.Fatalf("round %d: timed out waiting for handler check", i)
+		}
+		release <- struct{}{}
+		if res.secondErr == nil {
+			select {
+			case <-drained:
+			case <-time.After(time.Second):
+				t.Fatalf("round %d: timed out waiting for follow-up item drain", i)
+			}
+		}
+		if res.depth != 0 {
+			t.Fatalf("round %d: QueueDepth() inside handler = %d, want 0", i, res.depth)
+		}
+		if res.secondErr != nil {
+			t.Fatalf("round %d: Submit(second) inside handler error = %v, want nil", i, res.secondErr)
+		}
+		if !errors.Is(res.thirdErr, ErrFull) {
+			t.Fatalf("round %d: Submit(third) while second queued error = %v, want ErrFull", i, res.thirdErr)
+		}
+	}
+}
+
 func TestBoundedPoolSubmitWaitHonorsCallerContext(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
