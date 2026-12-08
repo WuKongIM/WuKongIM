@@ -2015,7 +2015,9 @@ func isPermissionSlotRPCQueueSample(sample suite.MetricSample) bool {
 func isPermissionSlotRPCServiceLabel(label string) bool {
 	return label == "slot channel metadata" ||
 		label == "slot subscriber metadata" ||
-		label == "slot permission metadata batch" || label == "node send permissions"
+		label == "slot permission metadata batch" ||
+		label == "node permission metadata batch" ||
+		label == "node send permissions"
 }
 
 type hotPathCounters struct {

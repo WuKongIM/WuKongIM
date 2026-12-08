@@ -13,15 +13,16 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 )
 
-// Delayed authoritative replies keep independent Slot work outstanding without
+// Delayed authoritative replies keep independent node work outstanding without
 // introducing wall-clock sleeps or depending on the scheduler's speed.
 type blockedMessageUpdateCluster struct {
 	*promotedRPCRegistrationCluster
-	release chan struct{}
-	active  atomic.Int64
-	peak    atomic.Int64
-	calls   atomic.Int64
-	payload []byte
+	perSlotLeader bool
+	release       chan struct{}
+	active        atomic.Int64
+	peak          atomic.Int64
+	calls         atomic.Int64
+	payload       []byte
 }
 
 func (c *blockedMessageUpdateCluster) SlotForKey(key string) multiraft.SlotID {
@@ -29,11 +30,21 @@ func (c *blockedMessageUpdateCluster) SlotForKey(key string) multiraft.SlotID {
 	return multiraft.SlotID(n)
 }
 
-func (c *blockedMessageUpdateCluster) PeersForSlot(multiraft.SlotID) []multiraft.NodeID {
+func (c *blockedMessageUpdateCluster) LeaderOf(slot multiraft.SlotID) (multiraft.NodeID, error) {
+	if c.perSlotLeader {
+		return multiraft.NodeID(slot) + 1, nil
+	}
+	return c.promotedRPCRegistrationCluster.LeaderOf(slot)
+}
+
+func (c *blockedMessageUpdateCluster) PeersForSlot(slot multiraft.SlotID) []multiraft.NodeID {
+	if c.perSlotLeader {
+		return []multiraft.NodeID{multiraft.NodeID(slot) + 1}
+	}
 	return []multiraft.NodeID{2}
 }
 
-func (c *blockedMessageUpdateCluster) RPCService(ctx context.Context, _ multiraft.NodeID, slot multiraft.SlotID, service uint8, body []byte) ([]byte, error) {
+func (c *blockedMessageUpdateCluster) RPCService(ctx context.Context, node multiraft.NodeID, slot multiraft.SlotID, service uint8, body []byte) ([]byte, error) {
 	current := c.active.Add(1)
 	defer c.active.Add(-1)
 	c.calls.Add(1)
@@ -46,6 +57,28 @@ func (c *blockedMessageUpdateCluster) RPCService(ctx context.Context, _ multiraf
 	case <-c.release:
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+	if service == nodeMessageUpdateRPCServiceID {
+		request, err := decodeNodeMessageUpdateRPCRequest(body)
+		if err != nil {
+			return nil, err
+		}
+		groups := make([]nodeMessageUpdateSlotReply, len(request.Groups))
+		for g, group := range request.Groups {
+			if c.perSlotLeader && multiraft.NodeID(group.SlotID)+1 != node {
+				return nil, errors.New("incorrect node-batched authoritative route")
+			}
+			pages := make([]metadb.MessageUpdatePage, len(group.Reads))
+			for i, read := range group.Reads {
+				pages[i].Head.ChannelID = read.ChannelID
+				pages[i].Next = read.After
+				if c.payload != nil {
+					pages[i].Updates = []metadb.MessageUpdate{{ChannelID: read.ChannelID, Payload: c.payload}}
+				}
+			}
+			groups[g] = nodeMessageUpdateSlotReply{SlotID: group.SlotID, Status: rpcStatusOK, Pages: pages}
+		}
+		return encodeNodeMessageUpdateRPCResponse(nodeMessageUpdateRPCResponse{Groups: groups})
 	}
 	var request messageUpdateReadRPC
 	if err := json.Unmarshal(body, &request); err != nil {
@@ -69,6 +102,7 @@ func TestMessageUpdateReadConcurrentRepliesRetainSharedByteBudget(t *testing.T) 
 	synctest.Test(t, func(t *testing.T) {
 		c := &blockedMessageUpdateCluster{
 			promotedRPCRegistrationCluster: &promotedRPCRegistrationCluster{leaderID: 2, localNodeID: 1},
+			perSlotLeader:                  true,
 			release:                        make(chan struct{}),
 			payload:                        make([]byte, metadb.MaxMessageUpdatePayload),
 		}
@@ -97,6 +131,7 @@ func TestMessageUpdateReadOverlapsEightSlotsAndRetainsBounds(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c := &blockedMessageUpdateCluster{
 					promotedRPCRegistrationCluster: &promotedRPCRegistrationCluster{leaderID: 2, localNodeID: 1},
+					perSlotLeader:                  true,
 					release:                        make(chan struct{}),
 				}
 				store := New(c, nil)
@@ -113,7 +148,7 @@ func TestMessageUpdateReadOverlapsEightSlotsAndRetainsBounds(t *testing.T) {
 				go func() { pages, err = store.ReadMessageUpdatesBatch(ctx, reads) }()
 				synctest.Wait()
 				if got := c.active.Load(); got != 8 {
-					t.Errorf("outstanding independent Slots = %d, want 8", got)
+					t.Errorf("outstanding independent leader RPCs = %d, want 8", got)
 				}
 				if canceled {
 					cancel()
@@ -141,4 +176,35 @@ func TestMessageUpdateReadOverlapsEightSlotsAndRetainsBounds(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestMessageUpdateReadSameLeaderCoalescesTwelveSlotsToOneRPC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &blockedMessageUpdateCluster{
+			promotedRPCRegistrationCluster: &promotedRPCRegistrationCluster{leaderID: 2, localNodeID: 1},
+			release:                        make(chan struct{}),
+		}
+		store := New(c, nil)
+		reads := make([]metadb.MessageUpdateRead, 24)
+		for i := range reads {
+			reads[i] = metadb.MessageUpdateRead{ChannelID: strconv.Itoa(12 - i%12), ChannelType: 2, After: uint64(i + 1)}
+		}
+		var pages []metadb.MessageUpdatePage
+		var err error
+		go func() { pages, err = store.ReadMessageUpdatesBatch(context.Background(), reads) }()
+		synctest.Wait()
+		if got := c.active.Load(); got != 1 {
+			t.Errorf("outstanding RPCs for single remote leader = %d, want 1", got)
+		}
+		close(c.release)
+		synctest.Wait()
+		if err != nil || len(pages) != len(reads) || c.calls.Load() != 1 {
+			t.Fatalf("pages=%d calls=%d err=%v", len(pages), c.calls.Load(), err)
+		}
+		for i, page := range pages {
+			if page.Head.ChannelID != reads[i].ChannelID || page.Next != reads[i].After {
+				t.Fatalf("misaligned page %d: %+v", i, page)
+			}
+		}
+	})
 }

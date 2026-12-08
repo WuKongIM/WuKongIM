@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/hashslot"
 	raftstorage "github.com/WuKongIM/WuKongIM/pkg/raftlog"
@@ -486,7 +487,7 @@ func (c *proxyTestCluster) RPCService(ctx context.Context, nodeID multiraft.Node
 	handler := target.handlers[serviceID]
 	target.mu.RUnlock()
 	if handler == nil {
-		return nil, fmt.Errorf("missing rpc handler %d", serviceID)
+		return nil, fmt.Errorf("%w: missing rpc handler %d", clusternet.ErrServiceNotFound, serviceID)
 	}
 	return handler(ctx, append([]byte(nil), payload...))
 }

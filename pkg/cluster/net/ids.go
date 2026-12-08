@@ -173,6 +173,15 @@ const (
 	// probe that gates one-way activation of authority promises. Older nodes do
 	// not register it, so probing them fails closed.
 	RPCChannelReplicationControl
+	// RPCNodeMessageUpdates multiplexes bounded authoritative message-edit reads
+	// for Slots led by the target node using a binary wire codec.
+	RPCNodeMessageUpdates
+	// RPCNodePermissionMetadataBatch multiplexes authoritative permission and
+	// conversation metadata reads for Slots led by the target node.
+	RPCNodePermissionMetadataBatch
+	// RPCNodeRuntimeMetadataBatch multiplexes authoritative Channel runtime
+	// metadata batch reads for Slots led by the target node.
+	RPCNodeRuntimeMetadataBatch
 )
 
 func transportServiceAlias(serviceID uint8) string {
@@ -307,6 +316,12 @@ func transportServiceAlias(serviceID uint8) string {
 		return "presence control"
 	case RPCChannelReplicationControl:
 		return "channel replication control"
+	case RPCNodeMessageUpdates:
+		return "node message updates"
+	case RPCNodePermissionMetadataBatch:
+		return "node permission metadata batch"
+	case RPCNodeRuntimeMetadataBatch:
+		return "node runtime metadata batch"
 	case RPCMQTTOwner:
 		return "mqtt owner"
 	case RPCChannelMQTTSource:

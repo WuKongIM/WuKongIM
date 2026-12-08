@@ -4,10 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	"slices"
-	"sort"
-	"sync"
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
@@ -66,106 +63,12 @@ func (s *Store) ApplyMessageUpdate(ctx context.Context, q metadb.MessageUpdateMu
 	return out, nil
 }
 
-// ReadMessageUpdatesBatch groups bounded reads by physical Slot and uses one
-// fresh quorum/applied barrier per group. It never caches negative edit reads.
+// ReadMessageUpdatesBatch groups bounded reads by physical Slot and coalesces
+// same-leader Slots into one node-scoped binary RPC (with one shared local
+// snapshot after per-Slot quorum/applied barriers). It never caches negative
+// edit reads and falls back to per-Slot legacy RPCs when talking to older peers.
 func (s *Store) ReadMessageUpdatesBatch(ctx context.Context, reads []metadb.MessageUpdateRead) ([]metadb.MessageUpdatePage, error) {
-	if len(reads) > metadb.MaxMessageUpdatePage {
-		return nil, metadb.ErrInvalidArgument
-	}
-	out := make([]metadb.MessageUpdatePage, len(reads))
-	if len(reads) == 0 {
-		return out, nil
-	}
-	totalTargets := 0
-	groups := map[multiraft.SlotID][]int{}
-	for i, q := range reads {
-		totalTargets += max(1, max(len(q.IDs), q.Limit))
-		if totalTargets > metadb.MaxMessageUpdatePage {
-			return nil, metadb.ErrInvalidArgument
-		}
-		slot := s.cluster.SlotForKey(q.ChannelID)
-		groups[slot] = append(groups[slot], i)
-	}
-	slots := make([]multiraft.SlotID, 0, len(groups))
-	for slot := range groups {
-		slots = append(slots, slot)
-	}
-	sort.Slice(slots, func(i, j int) bool { return slots[i] < slots[j] })
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var retainedMu sync.Mutex
-	retainedBytes := 0
-	budgetExceeded := false
-	errs := make([]error, len(slots))
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	for worker := 0; worker < min(messageUpdateReadWorkers, len(slots)); worker++ {
-		wg.Add(1)
-		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskSlotMessageUpdateRead, func() {
-			defer wg.Done()
-			for g := range jobs {
-				slot := slots[g]
-				req := messageUpdateReadRPC{Format: 1, SlotID: uint64(slot)}
-				for _, i := range groups[slot] {
-					req.Reads = append(req.Reads, reads[i])
-				}
-				var reply messageUpdateReadReply
-				var err error
-				if s.shouldServeSlotLocally(slot) {
-					reply, err = s.readMessageUpdatesLocal(ctx, req)
-				} else {
-					body, _ := json.Marshal(req)
-					reply, err = callAuthoritativeRPC(ctx, s, slot, messageUpdateRPCServiceID, body, decodeMessageUpdateReply)
-				}
-				if err == nil && (reply.Status != rpcStatusOK || len(reply.Pages) != len(req.Reads)) {
-					err = metadb.ErrStaleMeta
-				}
-				if err != nil {
-					errs[g] = err
-					continue
-				}
-				size := 0
-				for _, page := range reply.Pages {
-					for _, row := range page.Updates {
-						size += len(row.Payload) + len(row.ChannelID) + len(row.PendingAfterUID) + 128
-					}
-				}
-				retainedMu.Lock()
-				if retainedBytes+size > metadb.MaxMessageUpdatePageBytes {
-					budgetExceeded = true
-					cancel()
-				} else if !budgetExceeded {
-					retainedBytes += size
-					for j, i := range groups[slot] {
-						out[i] = reply.Pages[j]
-					}
-				}
-				retainedMu.Unlock()
-			}
-		})
-	}
-schedule:
-	for i := range slots {
-		select {
-		case jobs <- i:
-		case <-ctx.Done():
-			break schedule
-		}
-	}
-	close(jobs)
-	wg.Wait()
-	if budgetExceeded {
-		return nil, metadb.ErrInvalidArgument
-	}
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return s.readMessageUpdatesBatchNodeGrouped(ctx, reads)
 }
 
 func decodeMessageUpdateReply(body []byte) (messageUpdateReadReply, error) {

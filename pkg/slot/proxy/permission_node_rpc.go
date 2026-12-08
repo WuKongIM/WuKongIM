@@ -1,0 +1,822 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+
+	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
+	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
+)
+
+const nodePermissionBatchRPCServiceID uint8 = clusternet.RPCNodePermissionMetadataBatch
+
+var (
+	nodePermissionBatchRequestMagic  = [...]byte{'W', 'K', 'N', 'Q', '1'}
+	nodePermissionBatchResponseMagic = [...]byte{'W', 'K', 'N', 'S', '1'}
+)
+
+const nodePermissionGroupFlagRuntime byte = 1 << 0
+
+type nodePermissionBatchRPCRequest struct {
+	Groups []nodePermissionBatchSlotRequest
+}
+
+type nodePermissionBatchSlotRequest struct {
+	SlotID uint64
+	Reads  []PermissionMetadataRead
+}
+
+type nodePermissionBatchRPCResponse struct {
+	Groups []nodePermissionBatchSlotReply
+}
+
+type nodePermissionBatchSlotReply struct {
+	SlotID          uint64
+	Status          string
+	LeaderID        uint64
+	ErrorMessage    string
+	RuntimeIncluded bool
+	Results         []PermissionMetadataReadResult
+}
+
+type permissionSlotSlice struct {
+	slotID  multiraft.SlotID
+	indices []int
+}
+
+type permissionNodeTask struct {
+	local    bool
+	fallback bool
+	nodeID   multiraft.NodeID
+	slots    []permissionSlotSlice
+}
+
+func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, reads []PermissionMetadataRead) []PermissionMetadataReadResult {
+	results := make([]PermissionMetadataReadResult, len(reads))
+	if len(reads) == 0 {
+		return results
+	}
+	if s == nil || s.cluster == nil || s.db == nil {
+		return permissionMetadataErrorResults(results, fmt.Errorf("metastore: permission batch store not ready"))
+	}
+	if len(reads) > permissionBatchMaxReads {
+		return permissionMetadataErrorResults(results, fmt.Errorf("metastore: permission batch has %d reads, max %d", len(reads), permissionBatchMaxReads))
+	}
+
+	// Two-pass flat grouping avoids repeated per-Slot slice growth and copying
+	// PermissionMetadataRead values for local Slots.
+	slotOf := make([]multiraft.SlotID, len(reads))
+	slotPos := make(map[multiraft.SlotID]int, 16)
+	slotIDs := make([]multiraft.SlotID, 0, 16)
+	slotCounts := make([]int, 0, 16)
+	validCount := 0
+	for index, read := range reads {
+		if read.ChannelID == "" {
+			results[index].Err = metadb.ErrInvalidArgument
+			continue
+		}
+		slotID := s.cluster.SlotForKey(read.ChannelID)
+		if slotID == 0 {
+			results[index].Err = errSlotNotFound
+			continue
+		}
+		slotOf[index] = slotID
+		pos, ok := slotPos[slotID]
+		if !ok {
+			pos = len(slotIDs)
+			slotPos[slotID] = pos
+			slotIDs = append(slotIDs, slotID)
+			slotCounts = append(slotCounts, 0)
+		}
+		slotCounts[pos]++
+		validCount++
+	}
+	if validCount == 0 {
+		return results
+	}
+
+	flatIndices := make([]int, validCount)
+	offsets := make([]int, len(slotIDs))
+	cursor := 0
+	for i, c := range slotCounts {
+		offsets[i] = cursor
+		cursor += c
+	}
+	writePos := make([]int, len(slotIDs))
+	copy(writePos, offsets)
+	for index, slotID := range slotOf {
+		if slotID == 0 {
+			continue
+		}
+		pos := slotPos[slotID]
+		flatIndices[writePos[pos]] = index
+		writePos[pos]++
+	}
+
+	var localSlots []permissionSlotSlice
+	remoteByNode := make(map[multiraft.NodeID][]permissionSlotSlice)
+	var fallbackSlots []permissionSlotSlice
+	for i, slotID := range slotIDs {
+		slice := permissionSlotSlice{
+			slotID:  slotID,
+			indices: flatIndices[offsets[i] : offsets[i]+slotCounts[i]],
+		}
+		leader, err := s.cluster.LeaderOf(slotID)
+		switch {
+		case err == nil && s.cluster.IsLocal(leader):
+			localSlots = append(localSlots, slice)
+		case err == nil && leader != 0:
+			remoteByNode[leader] = append(remoteByNode[leader], slice)
+		default:
+			fallbackSlots = append(fallbackSlots, slice)
+		}
+	}
+
+	tasks := make([]permissionNodeTask, 0, 1+len(remoteByNode)+len(fallbackSlots))
+	if len(localSlots) > 0 {
+		tasks = append(tasks, permissionNodeTask{local: true, slots: localSlots})
+	}
+	if len(remoteByNode) > 0 {
+		remoteNodes := make([]multiraft.NodeID, 0, len(remoteByNode))
+		for nodeID := range remoteByNode {
+			remoteNodes = append(remoteNodes, nodeID)
+		}
+		sort.Slice(remoteNodes, func(i, j int) bool { return remoteNodes[i] < remoteNodes[j] })
+		for _, nodeID := range remoteNodes {
+			tasks = append(tasks, permissionNodeTask{nodeID: nodeID, slots: remoteByNode[nodeID]})
+		}
+	}
+	for _, fb := range fallbackSlots {
+		tasks = append(tasks, permissionNodeTask{fallback: true, slots: []permissionSlotSlice{fb}})
+	}
+
+	runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(tasks), func(taskIdx int) {
+		task := tasks[taskIdx]
+		if task.local {
+			s.runLocalPermissionSlots(ctx, reads, task.slots, results)
+			return
+		}
+		if task.fallback || len(task.slots) == 1 {
+			slot := task.slots[0]
+			s.runSingleRemotePermissionSlot(ctx, reads, slot, results)
+			return
+		}
+		s.runNodeRemotePermissionSlots(ctx, reads, task.nodeID, task.slots, results)
+	})
+	return results
+}
+
+func (s *Store) runLocalPermissionSlots(
+	ctx context.Context,
+	reads []PermissionMetadataRead,
+	slots []permissionSlotSlice,
+	results []PermissionMetadataReadResult,
+) {
+	convCount := 0
+	for _, sl := range slots {
+		for _, idx := range sl.indices {
+			if reads[idx].Kind == PermissionMetadataReadConversation {
+				convCount++
+			}
+		}
+	}
+	var runtimePool []metadb.ChannelRuntimeMeta
+	if convCount > 0 {
+		runtimePool = make([]metadb.ChannelRuntimeMeta, 0, convCount)
+	}
+	for _, sl := range slots {
+		err := s.readPermissionMetadataLocalIndices(ctx, sl.slotID, reads, sl.indices, results, &runtimePool)
+		if err == nil {
+			continue
+		}
+		if isNotLeader(err) || isNoLeader(err) {
+			s.runSingleRemotePermissionSlot(ctx, reads, sl, results)
+			continue
+		}
+		for _, idx := range sl.indices {
+			results[idx] = PermissionMetadataReadResult{Err: err}
+		}
+	}
+}
+
+func (s *Store) readPermissionMetadataLocalIndices(
+	ctx context.Context,
+	slotID multiraft.SlotID,
+	reads []PermissionMetadataRead,
+	indices []int,
+	results []PermissionMetadataReadResult,
+	runtimePool *[]metadb.ChannelRuntimeMeta,
+) error {
+	compound := false
+	for _, idx := range indices {
+		if reads[idx].Kind == PermissionMetadataReadConversation {
+			compound = true
+			break
+		}
+	}
+	revision := uint64(0)
+	var leader multiraft.NodeID
+	if compound {
+		var err error
+		revision = s.cluster.HashSlotTableVersion()
+		leader, err = s.cluster.LeaderOf(slotID)
+		if err != nil {
+			return err
+		}
+		if !s.cluster.IsLocal(leader) {
+			return ErrReadStaleRoute
+		}
+	} else {
+		leader, err := s.cluster.LeaderOf(slotID)
+		if err != nil {
+			return err
+		}
+		if !s.cluster.IsLocal(leader) {
+			return errNotLeader
+		}
+	}
+
+	for pos, idx := range indices {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		read := reads[idx]
+		if read.ChannelID == "" || s.cluster.SlotForKey(read.ChannelID) != slotID {
+			return fmt.Errorf("metastore: permission read %d is not owned by slot %d", pos, slotID)
+		}
+		hashSlot := hashSlotForKey(s.cluster, read.ChannelID)
+		shard := s.db.ForHashSlot(hashSlot)
+		res := &results[idx]
+		*res = PermissionMetadataReadResult{}
+		switch read.Kind {
+		case PermissionMetadataReadChannel, PermissionMetadataReadConversation:
+			channel, err := shard.GetChannel(ctx, read.ChannelID, read.ChannelType)
+			if err != nil && !errors.Is(err, metadb.ErrNotFound) {
+				return err
+			}
+			res.Channel = channel
+			res.Found = err == nil
+			if read.Kind == PermissionMetadataReadConversation && channel.Disband == 0 {
+				meta, metaErr := shard.GetChannelRuntimeMeta(ctx, read.ChannelID, read.ChannelType)
+				if metaErr != nil && !errors.Is(metaErr, metadb.ErrNotFound) {
+					return metaErr
+				}
+				if metaErr == nil {
+					*runtimePool = append(*runtimePool, meta)
+					res.Runtime = &(*runtimePool)[len(*runtimePool)-1]
+				}
+			}
+		case PermissionMetadataReadSubscriberContains:
+			value, err := shard.ContainsSubscriber(ctx, read.ChannelID, read.ChannelType, read.UID)
+			if err != nil {
+				return err
+			}
+			res.Value = value
+		case PermissionMetadataReadSubscriberHasAny:
+			value, err := shard.HasSubscribers(ctx, read.ChannelID, read.ChannelType)
+			if err != nil {
+				return err
+			}
+			res.Value = value
+		default:
+			return fmt.Errorf("metastore: unknown permission read kind %d", read.Kind)
+		}
+	}
+	if compound {
+		current, err := s.cluster.LeaderOf(slotID)
+		if err != nil || current != leader || !s.cluster.IsLocal(current) || revision != s.cluster.HashSlotTableVersion() {
+			return ErrReadStaleRoute
+		}
+		for _, idx := range indices {
+			if s.cluster.SlotForKey(reads[idx].ChannelID) != slotID {
+				return ErrReadStaleRoute
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) runSingleRemotePermissionSlot(
+	ctx context.Context,
+	reads []PermissionMetadataRead,
+	slot permissionSlotSlice,
+	results []PermissionMetadataReadResult,
+) {
+	slotReads := make([]PermissionMetadataRead, len(slot.indices))
+	for i, idx := range slot.indices {
+		slotReads[i] = reads[idx]
+	}
+	groupResults, err := s.readPermissionMetadataGroup(ctx, slot.slotID, slotReads)
+	applyPermissionSlotResults(slot.indices, groupResults, err, results)
+}
+
+func (s *Store) runNodeRemotePermissionSlots(
+	ctx context.Context,
+	reads []PermissionMetadataRead,
+	nodeID multiraft.NodeID,
+	slots []permissionSlotSlice,
+	results []PermissionMetadataReadResult,
+) {
+	reqGroups := make([]nodePermissionBatchSlotRequest, len(slots))
+	for i, sl := range slots {
+		slotReads := make([]PermissionMetadataRead, len(sl.indices))
+		for j, idx := range sl.indices {
+			slotReads[j] = reads[idx]
+		}
+		reqGroups[i] = nodePermissionBatchSlotRequest{
+			SlotID: uint64(sl.slotID),
+			Reads:  slotReads,
+		}
+	}
+
+	payload, err := encodeNodePermissionBatchRPCRequest(nodePermissionBatchRPCRequest{Groups: reqGroups})
+	if err != nil {
+		for _, sl := range slots {
+			for _, idx := range sl.indices {
+				results[idx] = PermissionMetadataReadResult{Err: err}
+			}
+		}
+		return
+	}
+
+	body, err := s.cluster.RPCService(ctx, nodeID, slots[0].slotID, nodePermissionBatchRPCServiceID, payload)
+	if err != nil {
+		if isReadStaleRoute(err) {
+			for _, sl := range slots {
+				for _, idx := range sl.indices {
+					results[idx] = PermissionMetadataReadResult{Err: ErrReadStaleRoute}
+				}
+			}
+			return
+		}
+		if ctx.Err() != nil {
+			for _, sl := range slots {
+				for _, idx := range sl.indices {
+					results[idx] = PermissionMetadataReadResult{Err: err}
+				}
+			}
+			return
+		}
+		// Rolling-upgrade fallback on ErrServiceNotFound, or replica fallback when
+		// the initially observed leader node is unreachable.
+		for i, sl := range slots {
+			groupResults, fbErr := s.readPermissionMetadataGroup(ctx, sl.slotID, reqGroups[i].Reads)
+			applyPermissionSlotResults(sl.indices, groupResults, fbErr, results)
+		}
+		return
+	}
+
+	resp, err := decodeNodePermissionBatchRPCResponse(body)
+	if err != nil || len(resp.Groups) != len(slots) {
+		if err == nil {
+			err = fmt.Errorf("metastore: node permission batch returned %d groups for %d slots", len(resp.Groups), len(slots))
+		}
+		for _, sl := range slots {
+			for _, idx := range sl.indices {
+				results[idx] = PermissionMetadataReadResult{Err: err}
+			}
+		}
+		return
+	}
+
+	for i, groupReply := range resp.Groups {
+		sl := slots[i]
+		slotReads := reqGroups[i].Reads
+		if groupReply.SlotID != uint64(sl.slotID) {
+			err := fmt.Errorf("metastore: node permission batch group %d slot mismatch %d != %d", i, groupReply.SlotID, sl.slotID)
+			applyPermissionSlotResults(sl.indices, nil, err, results)
+			continue
+		}
+		switch groupReply.Status {
+		case rpcStatusOK:
+			if permissionReadsIncludeRuntime(slotReads) && !groupReply.RuntimeIncluded {
+				applyPermissionSlotResults(sl.indices, nil, fmt.Errorf("%w: conversation runtime metadata missing from reply", metadb.ErrCorruptValue), results)
+				continue
+			}
+			applyPermissionSlotResults(sl.indices, groupReply.Results, nil, results)
+		case rpcStatusStaleRoute:
+			applyPermissionSlotResults(sl.indices, nil, ErrReadStaleRoute, results)
+		case rpcStatusInvalidArgument:
+			applyPermissionSlotResults(sl.indices, nil, metadb.ErrInvalidArgument, results)
+		case rpcStatusCorruptValue:
+			applyPermissionSlotResults(sl.indices, nil, metadb.ErrCorruptValue, results)
+		case rpcStatusError:
+			msg := groupReply.ErrorMessage
+			if msg == "" {
+				msg = "metastore: remote permission batch slot error"
+			}
+			applyPermissionSlotResults(sl.indices, nil, errors.New(msg), results)
+		case rpcStatusNotLeader, rpcStatusNoLeader, rpcStatusNoSlot:
+			groupResults, fbErr := s.readPermissionMetadataSlotFallback(ctx, sl.slotID, slotReads, multiraft.NodeID(groupReply.LeaderID), nodeID)
+			applyPermissionSlotResults(sl.indices, groupResults, fbErr, results)
+		default:
+			applyPermissionSlotResults(sl.indices, nil, fmt.Errorf("metastore: unexpected node permission batch status %q", groupReply.Status), results)
+		}
+	}
+}
+
+func (s *Store) readPermissionMetadataSlotFallback(
+	ctx context.Context,
+	slotID multiraft.SlotID,
+	reads []PermissionMetadataRead,
+	hintLeader multiraft.NodeID,
+	avoidNode multiraft.NodeID,
+) ([]PermissionMetadataReadResult, error) {
+	if hintLeader != 0 && hintLeader != avoidNode {
+		if s.cluster.IsLocal(hintLeader) {
+			return s.readPermissionMetadataLocal(ctx, slotID, reads)
+		}
+		payload, err := encodePermissionBatchRPCRequest(permissionBatchRPCRequest{SlotID: uint64(slotID), Reads: reads})
+		if err != nil {
+			return nil, err
+		}
+		body, err := s.cluster.RPCService(ctx, hintLeader, slotID, permissionBatchRPCServiceID, payload)
+		if err == nil {
+			resp, decErr := decodePermissionBatchRPCResponse(body)
+			if decErr == nil && resp.Status == rpcStatusOK {
+				if permissionReadsIncludeRuntime(reads) && !resp.RuntimeIncluded {
+					return nil, fmt.Errorf("%w: conversation runtime metadata missing from reply", metadb.ErrCorruptValue)
+				}
+				return resp.Results, nil
+			}
+		} else if isReadStaleRoute(err) {
+			return nil, ErrReadStaleRoute
+		}
+	}
+	return s.readPermissionMetadataGroup(ctx, slotID, reads)
+}
+
+func applyPermissionSlotResults(
+	indices []int,
+	groupResults []PermissionMetadataReadResult,
+	err error,
+	results []PermissionMetadataReadResult,
+) {
+	if err != nil {
+		for _, idx := range indices {
+			results[idx] = PermissionMetadataReadResult{Err: err}
+		}
+		return
+	}
+	if len(groupResults) != len(indices) {
+		mismatch := fmt.Errorf("metastore: permission batch returned %d results for %d reads", len(groupResults), len(indices))
+		for _, idx := range indices {
+			results[idx] = PermissionMetadataReadResult{Err: mismatch}
+		}
+		return
+	}
+	for i, idx := range indices {
+		results[idx] = groupResults[i]
+	}
+}
+
+func (s *Store) handleNodePermissionBatchRPC(ctx context.Context, body []byte) ([]byte, error) {
+	req, err := decodeNodePermissionBatchRPCRequest(body)
+	if err != nil {
+		return nil, err
+	}
+	resp := nodePermissionBatchRPCResponse{
+		Groups: make([]nodePermissionBatchSlotReply, len(req.Groups)),
+	}
+	for i, g := range req.Groups {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		slotID := multiraft.SlotID(g.SlotID)
+		reply := &resp.Groups[i]
+		reply.SlotID = g.SlotID
+
+		leaderID, leaderErr := s.cluster.LeaderOf(slotID)
+		switch {
+		case isSlotNotFound(leaderErr):
+			reply.Status = rpcStatusNoSlot
+			continue
+		case leaderErr != nil:
+			reply.Status = rpcStatusNoLeader
+			continue
+		case !s.cluster.IsLocal(leaderID):
+			reply.Status = rpcStatusNotLeader
+			reply.LeaderID = uint64(leaderID)
+			continue
+		}
+
+		slotResults, readErr := s.readPermissionMetadataLocal(ctx, slotID, g.Reads)
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, readErr
+			}
+			switch {
+			case isReadStaleRoute(readErr):
+				reply.Status = rpcStatusStaleRoute
+			case isSlotNotFound(readErr):
+				reply.Status = rpcStatusNoSlot
+			case isNotLeader(readErr) || isNoLeader(readErr):
+				if cur, lErr := s.cluster.LeaderOf(slotID); lErr == nil && cur != 0 && !s.cluster.IsLocal(cur) {
+					reply.Status = rpcStatusNotLeader
+					reply.LeaderID = uint64(cur)
+				} else {
+					reply.Status = rpcStatusNoLeader
+				}
+			case errors.Is(readErr, metadb.ErrInvalidArgument):
+				reply.Status = rpcStatusInvalidArgument
+			case errors.Is(readErr, metadb.ErrCorruptValue):
+				reply.Status = rpcStatusCorruptValue
+			default:
+				reply.Status = rpcStatusError
+				reply.ErrorMessage = readErr.Error()
+			}
+			continue
+		}
+		reply.Status = rpcStatusOK
+		reply.RuntimeIncluded = permissionReadsIncludeRuntime(g.Reads)
+		reply.Results = slotResults
+	}
+	return encodeNodePermissionBatchRPCResponse(resp)
+}
+
+func encodeNodePermissionBatchRPCRequest(req nodePermissionBatchRPCRequest) ([]byte, error) {
+	if len(req.Groups) == 0 || len(req.Groups) > permissionBatchMaxReads {
+		return nil, fmt.Errorf("metastore: node permission batch has %d groups, max %d", len(req.Groups), permissionBatchMaxReads)
+	}
+	totalReads := 0
+	for _, g := range req.Groups {
+		if g.SlotID == 0 || len(g.Reads) == 0 {
+			return nil, fmt.Errorf("metastore: invalid node permission batch slot group")
+		}
+		totalReads += len(g.Reads)
+		if totalReads > permissionBatchMaxReads {
+			return nil, fmt.Errorf("metastore: node permission batch has %d reads, max %d", totalReads, permissionBatchMaxReads)
+		}
+	}
+	dst := make([]byte, 0, len(nodePermissionBatchRequestMagic)+len(req.Groups)*8+totalReads*32)
+	dst = append(dst, nodePermissionBatchRequestMagic[:]...)
+	dst = runtimeMetaAppendUvarint(dst, uint64(len(req.Groups)))
+	for _, g := range req.Groups {
+		dst = runtimeMetaAppendUvarint(dst, g.SlotID)
+		dst = runtimeMetaAppendUvarint(dst, uint64(len(g.Reads)))
+		for _, read := range g.Reads {
+			dst = append(dst, byte(read.Kind))
+			dst = runtimeMetaAppendString(dst, read.ChannelID)
+			dst = runtimeMetaAppendVarint(dst, read.ChannelType)
+			dst = runtimeMetaAppendString(dst, read.UID)
+		}
+	}
+	return dst, nil
+}
+
+func decodeNodePermissionBatchRPCRequest(body []byte) (nodePermissionBatchRPCRequest, error) {
+	if !runtimeMetaHasMagic(body, nodePermissionBatchRequestMagic[:]) {
+		return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: invalid node permission batch request codec")
+	}
+	offset := len(nodePermissionBatchRequestMagic)
+	groupCountU64, next, err := runtimeMetaReadUvarint(body, offset)
+	if err != nil {
+		return nodePermissionBatchRPCRequest{}, err
+	}
+	offset = next
+	if groupCountU64 == 0 || groupCountU64 > permissionBatchMaxReads {
+		return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: node permission batch has %d groups, max %d", groupCountU64, permissionBatchMaxReads)
+	}
+	groupCount, err := runtimeMetaCollectionLen(groupCountU64, len(body)-offset, "node permission batch groups")
+	if err != nil {
+		return nodePermissionBatchRPCRequest{}, err
+	}
+	req := nodePermissionBatchRPCRequest{
+		Groups: make([]nodePermissionBatchSlotRequest, groupCount),
+	}
+	totalReads := 0
+	seenSlots := make(map[uint64]struct{}, groupCount)
+	for g := range req.Groups {
+		slotID, next, err := runtimeMetaReadUvarint(body, offset)
+		if err != nil {
+			return nodePermissionBatchRPCRequest{}, err
+		}
+		if slotID == 0 {
+			return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: node permission batch slot id is zero")
+		}
+		if _, dup := seenSlots[slotID]; dup {
+			return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: duplicate slot %d in node permission batch", slotID)
+		}
+		seenSlots[slotID] = struct{}{}
+		offset = next
+
+		count, next, err := runtimeMetaReadUvarint(body, offset)
+		if err != nil {
+			return nodePermissionBatchRPCRequest{}, err
+		}
+		offset = next
+		if count == 0 || count > permissionBatchMaxReads {
+			return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: node permission batch slot has %d reads, max %d", count, permissionBatchMaxReads)
+		}
+		readCount, err := runtimeMetaCollectionLen(count, len(body)-offset, "node permission batch reads")
+		if err != nil {
+			return nodePermissionBatchRPCRequest{}, err
+		}
+		totalReads += readCount
+		if totalReads > permissionBatchMaxReads {
+			return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: node permission batch has %d reads, max %d", totalReads, permissionBatchMaxReads)
+		}
+		reads := make([]PermissionMetadataRead, readCount)
+		for i := range reads {
+			if offset >= len(body) {
+				return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: short node permission batch read kind")
+			}
+			reads[i].Kind = PermissionMetadataReadKind(body[offset])
+			offset++
+			if reads[i].ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+				return nodePermissionBatchRPCRequest{}, err
+			}
+			if reads[i].ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+				return nodePermissionBatchRPCRequest{}, err
+			}
+			if reads[i].UID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+				return nodePermissionBatchRPCRequest{}, err
+			}
+		}
+		req.Groups[g] = nodePermissionBatchSlotRequest{SlotID: slotID, Reads: reads}
+	}
+	if offset != len(body) {
+		return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: trailing node permission batch request bytes")
+	}
+	return req, nil
+}
+
+func encodeNodePermissionBatchRPCResponse(resp nodePermissionBatchRPCResponse) ([]byte, error) {
+	if len(resp.Groups) == 0 || len(resp.Groups) > permissionBatchMaxReads {
+		return nil, fmt.Errorf("metastore: node permission batch response has %d groups, max %d", len(resp.Groups), permissionBatchMaxReads)
+	}
+	est := len(nodePermissionBatchResponseMagic) + len(resp.Groups)*8
+	for _, g := range resp.Groups {
+		est += len(g.Results) * 48
+	}
+	dst := make([]byte, 0, est)
+	dst = append(dst, nodePermissionBatchResponseMagic[:]...)
+	dst = runtimeMetaAppendUvarint(dst, uint64(len(resp.Groups)))
+	for _, g := range resp.Groups {
+		dst = runtimeMetaAppendUvarint(dst, g.SlotID)
+		code, err := encodeNodeBatchStatusCode(g.Status)
+		if err != nil {
+			return nil, err
+		}
+		dst = append(dst, code)
+		switch code {
+		case nodeBatchStatusCodeNotLeader:
+			dst = runtimeMetaAppendUvarint(dst, g.LeaderID)
+		case nodeBatchStatusCodeError:
+			dst = runtimeMetaAppendString(dst, g.ErrorMessage)
+		case nodeBatchStatusCodeOK:
+			var flags byte
+			if g.RuntimeIncluded {
+				flags |= nodePermissionGroupFlagRuntime
+			}
+			dst = append(dst, flags)
+			dst = runtimeMetaAppendUvarint(dst, uint64(len(g.Results)))
+			for _, result := range g.Results {
+				if result.Err != nil {
+					return nil, fmt.Errorf("metastore: node permission batch response contains local error: %w", result.Err)
+				}
+				if result.Found {
+					dst = append(dst, 1)
+					dst = appendChannel(dst, result.Channel)
+				} else {
+					dst = append(dst, 0)
+				}
+				dst = runtimeMetaAppendBool(dst, result.Value)
+				if g.RuntimeIncluded {
+					dst = runtimeMetaAppendMetaPtr(dst, result.Runtime)
+				}
+			}
+		}
+	}
+	return dst, nil
+}
+
+func decodeNodePermissionBatchRPCResponse(body []byte) (nodePermissionBatchRPCResponse, error) {
+	if !runtimeMetaHasMagic(body, nodePermissionBatchResponseMagic[:]) {
+		return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: invalid node permission batch response codec")
+	}
+	offset := len(nodePermissionBatchResponseMagic)
+	groupCountU64, next, err := runtimeMetaReadUvarint(body, offset)
+	if err != nil {
+		return nodePermissionBatchRPCResponse{}, err
+	}
+	offset = next
+	if groupCountU64 == 0 || groupCountU64 > permissionBatchMaxReads {
+		return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: node permission batch response has %d groups, max %d", groupCountU64, permissionBatchMaxReads)
+	}
+	groupCount, err := runtimeMetaCollectionLen(groupCountU64, len(body)-offset, "node permission batch reply groups")
+	if err != nil {
+		return nodePermissionBatchRPCResponse{}, err
+	}
+	resp := nodePermissionBatchRPCResponse{
+		Groups: make([]nodePermissionBatchSlotReply, groupCount),
+	}
+	totalResults := 0
+	runtimeOpts := runtimeMetaEncodeOptions{includeWriteFence: true, includeRouteGeneration: true}
+	for g := range resp.Groups {
+		slotID, next, err := runtimeMetaReadUvarint(body, offset)
+		if err != nil {
+			return nodePermissionBatchRPCResponse{}, err
+		}
+		if slotID == 0 {
+			return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: node permission batch reply slot id is zero")
+		}
+		offset = next
+		if offset >= len(body) {
+			return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: short node permission batch reply status")
+		}
+		statusCode := body[offset]
+		offset++
+		status, err := decodeNodeBatchStatusCode(statusCode)
+		if err != nil {
+			return nodePermissionBatchRPCResponse{}, err
+		}
+		reply := &resp.Groups[g]
+		reply.SlotID = slotID
+		reply.Status = status
+		switch statusCode {
+		case nodeBatchStatusCodeNotLeader:
+			if reply.LeaderID, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+				return nodePermissionBatchRPCResponse{}, err
+			}
+		case nodeBatchStatusCodeError:
+			if reply.ErrorMessage, offset, err = runtimeMetaReadString(body, offset); err != nil {
+				return nodePermissionBatchRPCResponse{}, err
+			}
+		case nodeBatchStatusCodeOK:
+			if offset >= len(body) {
+				return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: short node permission batch reply flags")
+			}
+			flags := body[offset]
+			offset++
+			if flags&^nodePermissionGroupFlagRuntime != 0 {
+				return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: invalid node permission batch reply flags %d", flags)
+			}
+			reply.RuntimeIncluded = flags&nodePermissionGroupFlagRuntime != 0
+			count, next, err := runtimeMetaReadUvarint(body, offset)
+			if err != nil {
+				return nodePermissionBatchRPCResponse{}, err
+			}
+			offset = next
+			if count > permissionBatchMaxReads {
+				return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: node permission batch response has %d results, max %d", count, permissionBatchMaxReads)
+			}
+			resultCount, err := runtimeMetaCollectionLen(count, len(body)-offset, "node permission batch results")
+			if err != nil {
+				return nodePermissionBatchRPCResponse{}, err
+			}
+			totalResults += resultCount
+			if totalResults > permissionBatchMaxReads {
+				return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: node permission batch response total %d results exceeds max %d", totalResults, permissionBatchMaxReads)
+			}
+			results := make([]PermissionMetadataReadResult, resultCount)
+			var runtimePool []metadb.ChannelRuntimeMeta
+			if reply.RuntimeIncluded && resultCount > 0 {
+				runtimePool = make([]metadb.ChannelRuntimeMeta, resultCount)
+			}
+			runtimeUsed := 0
+			for i := range results {
+				marker, next, err := runtimeMetaReadMarker(body, offset, "channel")
+				if err != nil {
+					return nodePermissionBatchRPCResponse{}, err
+				}
+				offset = next
+				if marker != 0 {
+					if results[i].Channel, offset, err = readChannel(body, offset); err != nil {
+						return nodePermissionBatchRPCResponse{}, err
+					}
+					results[i].Found = true
+				}
+				if results[i].Value, offset, err = runtimeMetaReadBool(body, offset); err != nil {
+					return nodePermissionBatchRPCResponse{}, err
+				}
+				if reply.RuntimeIncluded {
+					rMarker, next, err := runtimeMetaReadMarker(body, offset, "runtime meta")
+					if err != nil {
+						return nodePermissionBatchRPCResponse{}, err
+					}
+					offset = next
+					if rMarker != 0 {
+						meta, next, err := runtimeMetaReadMeta(body, offset, runtimeOpts)
+						if err != nil {
+							return nodePermissionBatchRPCResponse{}, err
+						}
+						offset = next
+						runtimePool[runtimeUsed] = meta
+						results[i].Runtime = &runtimePool[runtimeUsed]
+						runtimeUsed++
+					}
+				}
+			}
+			reply.Results = results
+		}
+	}
+	if offset != len(body) {
+		return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: trailing node permission batch response bytes")
+	}
+	return resp, nil
+}

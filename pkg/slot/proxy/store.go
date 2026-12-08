@@ -68,6 +68,9 @@ func NewChannelMetadataStore(cluster Cluster, db *metadb.DB, observers ...Messag
 		{serviceID: sendPermissionRPCServiceID, handler: store.handleSendPermissionRPC},
 		{serviceID: membershipRPCServiceID, handler: store.handleMembershipRPC},
 		{serviceID: messageUpdateRPCServiceID, handler: store.handleMessageUpdateReadRPC},
+		{serviceID: nodeMessageUpdateRPCServiceID, handler: store.handleNodeMessageUpdateReadRPC},
+		{serviceID: nodePermissionBatchRPCServiceID, handler: store.handleNodePermissionBatchRPC},
+		{serviceID: nodeRuntimeMetaBatchRPCServiceID, handler: store.handleNodeRuntimeMetaBatchRPC},
 		{serviceID: mqttReadRPCServiceID, handler: store.handleMQTTReadRPC},
 	})
 	return store
