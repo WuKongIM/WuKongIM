@@ -71,15 +71,18 @@ func callAuthoritativeRPCWithStatuses[T authoritativeRPCResponse](
 	candidates := append([]multiraft.NodeID(nil), peers...)
 	// Prefer the observed leader so an unavailable earlier peer cannot consume
 	// the request deadline before the authoritative node is attempted.
+	var preferredLeader multiraft.NodeID
 	if leaderID, err := s.cluster.LeaderOf(slotID); err == nil {
 		for index, peer := range candidates {
 			if peer == leaderID {
+				preferredLeader = leaderID
 				candidates[0], candidates[index] = candidates[index], candidates[0]
 				break
 			}
 		}
 	}
 	var lastErr error
+	var sawStaleRoute bool
 
 	for len(candidates) > 0 {
 		peer := candidates[0]
@@ -91,7 +94,15 @@ func callAuthoritativeRPCWithStatuses[T authoritativeRPCResponse](
 
 		body, err := s.cluster.RPCService(ctx, peer, slotID, serviceID, payload)
 		if err != nil {
-			lastErr = err
+			if isReadStaleRoute(err) {
+				if peer == preferredLeader {
+					return zero, ErrReadStaleRoute
+				}
+				sawStaleRoute = true
+				lastErr = ErrReadStaleRoute
+			} else {
+				lastErr = err
+			}
 			continue
 		}
 
@@ -125,6 +136,9 @@ func callAuthoritativeRPCWithStatuses[T authoritativeRPCResponse](
 		}
 	}
 
+	if sawStaleRoute && ctx.Err() == nil {
+		return zero, ErrReadStaleRoute
+	}
 	if lastErr != nil {
 		return zero, lastErr
 	}

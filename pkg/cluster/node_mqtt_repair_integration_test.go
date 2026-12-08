@@ -144,6 +144,8 @@ func TestMQTTRepairThreeNodeLearnerRestartAndIsolation(t *testing.T) {
 	startNode(t, replacement)
 	waitClusterReady(t, nodes...)
 	waitNodeWriteReady(t, nodes[0])
+	waitNodeWriteReady(t, replacement)
+	waitRouteKeyLeaderConverged(t, nodes, id.ID)
 	got, err = read(replacement)
 	require.NoError(t, err)
 	require.Equal(t, want, got)

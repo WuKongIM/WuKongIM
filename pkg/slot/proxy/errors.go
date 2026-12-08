@@ -3,6 +3,8 @@ package proxy
 import (
 	"errors"
 	"strings"
+
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 var (
@@ -78,6 +80,17 @@ func isNotLeader(err error) bool {
 
 func isSlotNotFound(err error) bool {
 	return routeErrorMatches(err, ErrSlotNotFound)
+}
+
+// isReadStaleRoute preserves ErrReadStaleRoute across generic cluster RPC errors.
+func isReadStaleRoute(err error) bool {
+	if errors.Is(err, ErrReadStaleRoute) {
+		return true
+	}
+	var remote transport.RemoteError
+	return errors.As(err, &remote) &&
+		remote.Code == transport.RemoteErrorCodeGeneric &&
+		remote.Message == ErrReadStaleRoute.Error()
 }
 
 func routeErrorMatches(err error, sentinel *routeError) bool {

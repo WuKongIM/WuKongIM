@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,33 @@ func TestReserveGofailEndpointReturnsFreePort(t *testing.T) {
 	ln, err := net.Listen("tcp", endpoint.Addr)
 	require.NoError(t, err)
 	require.NoError(t, ln.Close())
+}
+
+func TestReserveGofailEndpointReturnsDistinctNonEphemeralPorts(t *testing.T) {
+	seen := make(map[string]struct{})
+	ports := ReserveLoopbackPorts(t)
+	for _, addr := range []string{
+		ports.ClusterAddr,
+		ports.GatewayAddr,
+		ports.WebSocketAddr,
+		ports.MQTTWebSocketAddr,
+		ports.APIAddr,
+		ports.ManagerAddr,
+	} {
+		seen[addr] = struct{}{}
+	}
+	for range 16 {
+		endpoint := ReserveGofailEndpoint(t)
+		require.NotContains(t, seen, endpoint.Addr)
+		seen[endpoint.Addr] = struct{}{}
+		host, rawPort, err := net.SplitHostPort(endpoint.Addr)
+		require.NoError(t, err)
+		require.Equal(t, "127.0.0.1", host)
+		port, err := strconv.Atoi(rawPort)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, port, loopbackPortStart)
+		require.Less(t, port, loopbackPortStart+loopbackPortCount)
+	}
 }
 
 func TestGofailEndpointWaitListedFindsAllNames(t *testing.T) {
