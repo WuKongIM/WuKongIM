@@ -163,6 +163,198 @@ func TestBoundedBatchPoolRejectsFullAdmission(t *testing.T) {
 	}
 }
 
+func TestBoundedBatchPoolReleasesQueueSlotBeforeHandlerStarts(t *testing.T) {
+	t.Run("runBatch releases slots before handler", func(t *testing.T) {
+		var pool *BoundedBatchPool[int]
+		gotDepth := -1
+		pool = &BoundedBatchPool[int]{
+			cfg: BoundedBatchPoolConfig[int]{
+				Name:      "direct-batch-slot-release",
+				Workers:   1,
+				QueueSize: 2,
+			},
+			slots: make(chan struct{}, 2),
+			ctx:   context.Background(),
+			handler: func(ctx context.Context, items []int) error {
+				gotDepth = pool.QueueDepth()
+				return nil
+			},
+		}
+		pool.slots <- struct{}{}
+		pool.slots <- struct{}{}
+		pool.taskWG.Add(1)
+		pool.runBatch([]boundedBatchPoolTask[int]{
+			{item: 1, enqueuedAt: time.Now()},
+			{item: 2, enqueuedAt: time.Now()},
+		})
+		if gotDepth != 0 {
+			t.Fatalf("QueueDepth() inside runBatch handler = %d, want 0", gotDepth)
+		}
+	})
+
+	const rounds = 64
+	type roundResult struct {
+		depth     int
+		secondErr error
+		thirdErr  error
+	}
+	var pool *BoundedBatchPool[int]
+	checked := make(chan roundResult, 1)
+	release := make(chan struct{}, 1)
+	drained := make(chan struct{}, 1)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	stopHandler := func() { stopOnce.Do(func() { close(stop) }) }
+
+	var err error
+	pool, err = NewBoundedBatchPool[int](BoundedBatchPoolConfig[int]{
+		Name:      "batch-slot-release",
+		Workers:   1,
+		QueueSize: 1,
+		Policy:    func(int) BatchOptions { return BatchOptions{MaxItems: 1} },
+	}, func(ctx context.Context, items []int) error {
+		switch items[0] {
+		case 1:
+			depth := pool.QueueDepth()
+			secondErr := pool.Submit(context.Background(), 2)
+			thirdErr := pool.Submit(context.Background(), 3)
+			checked <- roundResult{depth: depth, secondErr: secondErr, thirdErr: thirdErr}
+			select {
+			case <-release:
+			case <-stop:
+			}
+		case 2:
+			drained <- struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewBoundedBatchPool() error = %v", err)
+	}
+	defer func() {
+		stopHandler()
+		closeBatchPoolForTest(t, pool)
+	}()
+
+	for i := 0; i < rounds; i++ {
+		if err := pool.Submit(context.Background(), 1); err != nil {
+			t.Fatalf("round %d: Submit(first) error = %v", i, err)
+		}
+		var res roundResult
+		select {
+		case res = <-checked:
+		case <-time.After(time.Second):
+			t.Fatalf("round %d: timed out waiting for handler check", i)
+		}
+		release <- struct{}{}
+		if res.secondErr == nil {
+			select {
+			case <-drained:
+			case <-time.After(time.Second):
+				t.Fatalf("round %d: timed out waiting for follow-up item drain", i)
+			}
+		}
+		if res.depth != 0 {
+			t.Fatalf("round %d: QueueDepth() inside handler = %d, want 0", i, res.depth)
+		}
+		if res.secondErr != nil {
+			t.Fatalf("round %d: Submit(second) inside handler error = %v, want nil", i, res.secondErr)
+		}
+		if !errors.Is(res.thirdErr, ErrFull) {
+			t.Fatalf("round %d: Submit(third) while second queued error = %v, want ErrFull", i, res.thirdErr)
+		}
+	}
+}
+
+func TestBoundedBatchPoolReleasesAllBatchSlotsBeforeHandlerStarts(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var pool *BoundedBatchPool[int]
+	batchDepth := make(chan int, 1)
+	batchSize := make(chan int, 1)
+	followUpErr := make(chan error, 1)
+	var err error
+	pool, err = NewBoundedBatchPool[int](BoundedBatchPoolConfig[int]{
+		Name:      "batch-multi-slot-release",
+		Workers:   1,
+		QueueSize: 2,
+		Policy: func(first int) BatchOptions {
+			if first == 1 {
+				return BatchOptions{MaxItems: 1}
+			}
+			return BatchOptions{MaxItems: 2}
+		},
+	}, func(ctx context.Context, items []int) error {
+		switch items[0] {
+		case 1:
+			close(started)
+			<-release
+		case 2:
+			batchSize <- len(items)
+			batchDepth <- pool.QueueDepth()
+			// While items 2 and 3 execute as one batch, both slots must already
+			// be released so two new items can be admitted and a third rejected.
+			if err := pool.Submit(context.Background(), 4); err != nil {
+				followUpErr <- err
+				return err
+			}
+			if err := pool.Submit(context.Background(), 5); err != nil {
+				followUpErr <- err
+				return err
+			}
+			if err := pool.Submit(context.Background(), 6); !errors.Is(err, ErrFull) {
+				err := errors.New("expected third follow-up submit to return ErrFull")
+				followUpErr <- err
+				return err
+			}
+			followUpErr <- nil
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewBoundedBatchPool() error = %v", err)
+	}
+	defer func() {
+		unblock()
+		closeBatchPoolForTest(t, pool)
+	}()
+
+	if err := pool.Submit(context.Background(), 1); err != nil {
+		t.Fatalf("Submit(1) error = %v", err)
+	}
+	waitForBatchPoolSignal(t, started, "first blocking item")
+	if err := pool.Submit(context.Background(), 2); err != nil {
+		t.Fatalf("Submit(2) error = %v", err)
+	}
+	if err := pool.Submit(context.Background(), 3); err != nil {
+		t.Fatalf("Submit(3) error = %v", err)
+	}
+	if err := pool.Submit(context.Background(), 99); !errors.Is(err, ErrFull) {
+		t.Fatalf("Submit(overflow) error = %v, want ErrFull", err)
+	}
+	unblock()
+
+	gotSize := waitForBatchPoolItem(t, batchSize, "batched execution size")
+	gotDepth := waitForBatchPoolItem(t, batchDepth, "batched handler depth")
+	select {
+	case err := <-followUpErr:
+		if err != nil {
+			t.Fatalf("follow-up admission inside 2-item batch failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for follow-up admission result")
+	}
+	if gotSize != 2 {
+		t.Fatalf("batched size = %d, want 2", gotSize)
+	}
+	if gotDepth != 0 {
+		t.Fatalf("QueueDepth() inside 2-item batch handler = %d, want 0", gotDepth)
+	}
+}
+
 func TestBoundedBatchPoolCancelAcceptedOnCloseCancelsQueuedItemsWithoutCancelingRunningBatch(t *testing.T) {
 	type canceledItem struct {
 		item int
