@@ -269,10 +269,12 @@ type exportRunHeap[T any] struct {
 	cmp   func(a, b T) int
 }
 
-func (h *exportRunHeap[T]) Len() int           { return len(h.items) }
-func (h *exportRunHeap[T]) Less(i, j int) bool { return h.cmp(h.items[i].current, h.items[j].current) < 0 }
-func (h *exportRunHeap[T]) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
-func (h *exportRunHeap[T]) Push(x any)         { h.items = append(h.items, x.(*exportRunCursor[T])) }
+func (h *exportRunHeap[T]) Len() int { return len(h.items) }
+func (h *exportRunHeap[T]) Less(i, j int) bool {
+	return h.cmp(h.items[i].current, h.items[j].current) < 0
+}
+func (h *exportRunHeap[T]) Swap(i, j int) { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *exportRunHeap[T]) Push(x any)    { h.items = append(h.items, x.(*exportRunCursor[T])) }
 func (h *exportRunHeap[T]) Pop() any {
 	n := len(h.items)
 	item := h.items[n-1]
