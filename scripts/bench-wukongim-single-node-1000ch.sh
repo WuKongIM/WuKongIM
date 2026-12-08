@@ -549,6 +549,11 @@ operator_signal_exit() {
 
 cleanup() {
   local original_status=$?
+  # Only the top-level shell owns cluster/worker/sampler resources; a forked
+  # subshell running an inherited EXIT trap must not tear them down mid-run.
+  if [[ "${BASH_SUBSHELL:-0}" -ne 0 ]] || [[ -n "${BASHPID:-}" && "$BASHPID" != "$$" ]]; then
+    return "$original_status"
+  fi
   # A further operator signal may interrupt wait(1), but must not abandon a
   # child owned by this wrapper while EXIT cleanup is joining it.
   trap 'OPERATOR_SIGNAL_STATUS=130' INT
@@ -1499,6 +1504,7 @@ lifecycle_sampler_loop() {
 }
 
 lifecycle_sampler_process() {
+  trap - EXIT
   local tag="$1" stop_file="$2" start_file="$3" status_file="$4"
   local identity loop_status=0 reason=unexpected_exit
   while [[ ! -f "$start_file" ]]; do
@@ -1736,6 +1742,7 @@ write_threshold_profile_status() {
 }
 
 threshold_profile_watcher_loop() {
+  trap - EXIT
   local tag="$1" offered_qps="$2" run_id="$3" stop_file="$4"
   local evidence_dir query_file log_file phase_file watcher_child_pid="" watcher_child_kind="" helper_exit="" child_status=0
   local live_phase trigger trigger_kind previous_utc current_utc
@@ -1931,6 +1938,7 @@ start_server_resource_sampler() {
     return
   fi
   (
+    trap - EXIT
     while true; do
       sleep "$RESOURCE_SAMPLE_INTERVAL"
       sample_server_resources interval || true
@@ -2123,6 +2131,7 @@ capture_storage_overlap_cut() {
 }
 
 runtime_pool_sampler_loop() {
+  trap - EXIT
   local tag="$1"
   local stop_file="$2"
   local metrics_dir="$OUT_DIR/metrics/$tag"
@@ -2288,6 +2297,7 @@ capture_terminal_queue_candidate() {
 }
 
 terminal_cut_observer_loop() {
+  trap - EXIT
   local tag="$1" run_id="$2" stop_file="$3"
   local report_dir metrics_dir metrics_id baseline candidate query_result terminal_metrics storage_evidence
   local status assignment_id ready_at deadline_at deadline_epoch now_epoch query_status=0

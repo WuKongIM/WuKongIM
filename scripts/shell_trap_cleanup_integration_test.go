@@ -85,3 +85,108 @@ wk_cleanup_local_cloud_tools() { printf 'tools\n' >>"$TEST_TRACE"; }
 		}
 	}
 }
+
+// Failure inventory:
+//  1. A forked subshell (synchronous or background) whose inherited EXIT trap
+//     invokes cleanup() must not execute any resource teardown and must preserve
+//     the subshell's exit status.
+//  2. The owning top-level shell exiting must still execute cleanup() once and
+//     preserve its original exit status on both Bash 3.2 (no BASHPID) and Bash 4+.
+func TestBenchAndSmokeExitTrapCleanupRunsOnlyInOwningShell(t *testing.T) {
+	root := repoRoot(t)
+	scripts := []struct {
+		path      string
+		wantTrace string
+	}{
+		{path: "scripts/bench-wukongim-single-node-1000ch.sh", wantTrace: "stop_cluster_writer"},
+		{path: "scripts/bench-wukongim-three-nodes-1000ch.sh", wantTrace: "kill:cluster-pid"},
+		{path: "scripts/bench-wukongim-three-nodes-10kch.sh", wantTrace: "kill:cluster-pid"},
+		{path: "scripts/bench-wukongim-three-nodes-message-event.sh", wantTrace: "kill:cluster-pid"},
+		{path: "scripts/bench-wukongim-three-nodes-presence.sh", wantTrace: "kill:cluster-pid"},
+		{path: "scripts/bench-wukongim-delivery.sh", wantTrace: "kill:cluster-pid"},
+		{path: "scripts/smoke-wkcli-sim-wukongim-three-nodes.sh", wantTrace: "stop_cluster"},
+		{path: "scripts/smoke-wkcli-sim-wukongim.sh", wantTrace: "stop_node"},
+	}
+
+	for _, tc := range scripts {
+		t.Run(filepath.Base(tc.path), func(t *testing.T) {
+			production := readFile(t, filepath.Join(root, filepath.FromSlash(tc.path)))
+			cleanupFn := extractBashFunction(t, production, "cleanup")
+			dir := t.TempDir()
+			tracePath := filepath.Join(dir, "cleanup.trace")
+
+			harness := `set -euo pipefail
+CLUSTER_PID="cluster-pid"
+WORKER_PID=""
+RUNTIME_POOL_SAMPLER_STOP_FILE=""
+RUNTIME_POOL_SAMPLER_PID=""
+RUN_PPROF_STOP_FILE=""
+RUN_PPROF_PID=""
+OPERATOR_SIGNAL_STATUS=0
+log() { :; }
+kill() { printf 'kill:%s\n' "$*" >>"$TEST_TRACE"; }
+wait() { :; }
+stop_server_resource_sampler() { printf 'stop_server_resource_sampler\n' >>"$TEST_TRACE"; }
+stop_live_metrics_sampler() { printf 'stop_live_metrics_sampler\n' >>"$TEST_TRACE"; }
+stop_worker_writer() { printf 'stop_worker_writer\n' >>"$TEST_TRACE"; }
+stop_worker_exact_from_status() { printf 'stop_worker_exact_from_status\n' >>"$TEST_TRACE"; }
+stop_host_metrics_writer() { printf 'stop_host_metrics_writer\n' >>"$TEST_TRACE"; }
+stop_cluster_writer() { printf 'stop_cluster_writer\n' >>"$TEST_TRACE"; }
+stop_fault_timer() { printf 'stop_fault_timer\n' >>"$TEST_TRACE"; }
+stop_auto_join_node() { printf 'stop_auto_join_node\n' >>"$TEST_TRACE"; }
+stop_cluster() { printf 'stop_cluster\n' >>"$TEST_TRACE"; }
+stop_node() { printf 'stop_node\n' >>"$TEST_TRACE"; }
+` + cleanupFn + `
+trap cleanup EXIT
+
+sub_status=0
+(
+  trap cleanup EXIT
+  exit 19
+) || sub_status=$?
+if [[ "$sub_status" -ne 19 ]]; then
+  printf 'sync subshell status=%s want=19\n' "$sub_status" >&2
+  exit 91
+fi
+
+bg_status=0
+(
+  trap cleanup EXIT
+  exit 21
+) &
+bg_pid=$!
+builtin wait "$bg_pid" || bg_status=$?
+if [[ "$bg_status" -ne 21 ]]; then
+  printf 'bg subshell status=%s want=21\n' "$bg_status" >&2
+  exit 92
+fi
+
+if [[ -s "$TEST_TRACE" ]]; then
+  printf 'subshell executed teardown:\n' >&2
+  cat "$TEST_TRACE" >&2
+  exit 93
+fi
+
+exit 23
+`
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", "-c", harness)
+			cmd.Env = append(os.Environ(), "LC_ALL=C", "TEST_TRACE="+tracePath)
+			output, err := cmd.CombinedOutput()
+			requireLocalBaselineExitCode(t, err, output, 23)
+
+			traceBytes, readErr := os.ReadFile(tracePath)
+			if readErr != nil {
+				t.Fatalf("expected owning-shell cleanup trace: %v; output:\n%s", readErr, output)
+			}
+			trace := string(traceBytes)
+			if !strings.Contains(trace, tc.wantTrace) {
+				t.Fatalf("owning-shell cleanup trace missing %q:\n%s", tc.wantTrace, trace)
+			}
+			if gotCount := strings.Count(trace, tc.wantTrace); gotCount != 1 {
+				t.Fatalf("owning-shell cleanup ran %d times for %q, want 1:\n%s", gotCount, tc.wantTrace, trace)
+			}
+		})
+	}
+}
