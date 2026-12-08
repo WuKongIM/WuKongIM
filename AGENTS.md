@@ -188,8 +188,9 @@ app -> access/usecase/runtime/infra/pkg
 
 - Important repository rules and business knowledge MUST be recorded concisely
   in `docs/development/PROJECT_KNOWLEDGE.md`.
-- Unrelated code-quality findings MAY be recorded in
-  `docs/development/CODE_QUALITY.md`; then continue the current task.
+- Material unrelated defects, flaky tests, or tech-debt findings MAY be filed
+  as GitHub Issues (using canonical triage labels from
+  `docs/agents/triage-labels.md`); then continue the current task.
 - When the stable repository structure changes, update the directory guide
   below.
 

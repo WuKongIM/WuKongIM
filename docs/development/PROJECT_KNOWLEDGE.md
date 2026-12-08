@@ -3380,3 +3380,11 @@ Person-directory preparation consumes actual admission callbacks while independe
   work. Mixed cohorts join at most two Ready workers with the membership wave's
   existing ten Slot proposal credits. A slow Ready return cannot stall membership
   publication for another group. Release task capacity only after both paths join.
+
+## Local macOS and locale test notes
+
+- On macOS, `internal/usecase/mqttsession` and `internal/infra/migrationv2` can
+  exceed Go's default 10-minute test timeout locally (each completes in ~20s on
+  Linux CI); pass an explicit `-timeout` when running them locally.
+- Run `scripts` awk summary tests with `LC_ALL=C` under comma-decimal locales
+  until every summary script enforces `LC_ALL=C` internally (tracked in `#1179`).
