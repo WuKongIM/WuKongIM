@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/WuKongIM/WuKongIM/releases/tag/v3.2.0"><img src="https://img.shields.io/badge/release-v3.2.0-2EA44F?style=flat-square" alt="v3.2.0"></a>
+  <a href="https://github.com/WuKongIM/WuKongIM/releases/tag/v3.2.1"><img src="https://img.shields.io/badge/release-v3.2.1-2EA44F?style=flat-square" alt="v3.2.1"></a>
   <a href="https://github.com/WuKongIM/WuKongIM/stargazers"><img src="https://img.shields.io/github/stars/WuKongIM/WuKongIM?style=flat-square&color=FF7E52&logo=github" alt="GitHub Stars"></a>
   <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multi-arch"></a>
