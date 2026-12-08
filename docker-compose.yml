@@ -102,10 +102,11 @@ services:
 
   wk-analysis:
     profiles: ["analysis"]
-    image: wukongim-dev:local
+    image: wukongim-analysis-dev:local
     build:
       context: .
       dockerfile: Dockerfile
+      target: analysis
     restart: unless-stopped
     depends_on:
       - wk-node1
