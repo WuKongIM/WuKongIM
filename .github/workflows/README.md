@@ -302,7 +302,12 @@ One run executes three jobs in order:
    finding and on the embedded-Prometheus probe, pushes the canonical
    `ghcr.io/wukongim/wukongim` image, attests provenance and per-platform
    CycloneDX SBOMs, and copies the exact digest to `docker.io/wukongim/wukongim`
-   and `registry.cn-shanghai.aliyuncs.com/wukongim/wukongim`. Exact tags are
+   and `registry.cn-shanghai.aliyuncs.com/wukongim/wukongim`. Before tagging the
+   Alibaba Cloud mirror with `crane --no-clobber`, `regctl` stages the canonical
+   index to a local OCI directory (preventing idle GHCR download sockets from
+   resetting during trans-Pacific transfers) and uploads by digest in bounded
+   8 MiB chunks with two concurrent requests and up to three 10-minute attempts
+   over HTTP/1.1. Exact tags are
    never overwritten; a stable tag advances `MAJOR.MINOR`, `MAJOR` and `latest`
    only when it is the highest stable version in that range. In recovery it
    reuses the canonical digest and fills only missing mirrors; when every
