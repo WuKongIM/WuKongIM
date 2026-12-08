@@ -647,9 +647,16 @@ stop_fault_timer() {
 }
 
 cleanup() {
+  local original_status=$?
+  # Only the top-level shell owns cluster/auto-join/timer resources; a forked
+  # subshell running an inherited EXIT trap must not tear them down mid-run.
+  if [[ "${BASH_SUBSHELL:-0}" -ne 0 ]] || [[ -n "${BASHPID:-}" && "$BASHPID" != "$$" ]]; then
+    return "$original_status"
+  fi
   stop_fault_timer
   stop_auto_join_node
   stop_cluster
+  return "$original_status"
 }
 
 trap cleanup EXIT
@@ -1078,6 +1085,7 @@ start_cluster() {
   env_args+=("${CLUSTER_START_ENV[@]}")
   log "starting three-node cluster: $START_SCRIPT"
   (
+    trap - EXIT
     cd "$ROOT_DIR"
     exec env "${env_args[@]}" "${args[@]}"
   ) >"$(cluster_log)" 2>&1 &
@@ -1165,6 +1173,7 @@ start_auto_join_node() {
   : >"$(auto_join_log)"
   log "starting auto-join node${AUTO_JOIN_NODE_ID}: delay=${AUTO_JOIN_AFTER}s config=${AUTO_JOIN_CONFIG_PATH}"
   (
+    trap - EXIT
     cd "$ROOT_DIR"
     exec env "${env_args[@]}" "$bin" -config "$AUTO_JOIN_CONFIG_PATH"
   ) >"$(auto_join_log)" 2>&1 &
@@ -1390,6 +1399,7 @@ schedule_auto_join_node() {
   if [[ "$AUTO_JOIN_AFTER" == "0" ]]; then
     start_auto_join_node
     (
+      trap - EXIT
       wait_auto_join_ready
       touch "$(auto_join_ready_file)"
       promote_auto_join_controller_voter
@@ -1399,6 +1409,7 @@ schedule_auto_join_node() {
     return
   fi
   (
+    trap - EXIT
     sleep "$AUTO_JOIN_AFTER"
     if [[ -f "$(sim_done_file)" ]]; then
       exit 0
@@ -1490,6 +1501,7 @@ schedule_fault_kill_node() {
   fi
   rm -f "$(fault_event_file)"
   (
+    trap - EXIT
     sleep "$FAULT_AFTER"
     if [[ -f "$(sim_done_file)" ]]; then
       exit 0
@@ -1593,6 +1605,7 @@ run_sim() {
   local status=0
   rm -f "$(sim_done_file)"
   (
+    trap - EXIT
     set -o pipefail
     cd "$ROOT_DIR"
     "${cmd[@]}" | tee "$(sim_output)"

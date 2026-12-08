@@ -232,12 +232,19 @@ split_csv "$GATEWAY_ADDRS" GATEWAY_VALUES
 split_csv "$METRICS_ADDRS" METRICS_VALUES
 
 cleanup() {
+  local original_status=$?
+  # Only the top-level shell owns cluster/sampler resources; a forked subshell
+  # running an inherited EXIT trap must not tear them down mid-run.
+  if [[ "${BASH_SUBSHELL:-0}" -ne 0 ]] || [[ -n "${BASHPID:-}" && "$BASHPID" != "$$" ]]; then
+    return "$original_status"
+  fi
   stop_server_resource_sampler
   if [[ -n "$CLUSTER_PID" ]]; then
     log "stopping three-node cluster pid=$CLUSTER_PID"
     kill "$CLUSTER_PID" >/dev/null 2>&1 || true
     wait "$CLUSTER_PID" 2>/dev/null || true
   fi
+  return "$original_status"
 }
 
 trap cleanup EXIT
@@ -608,6 +615,7 @@ start_server_resource_sampler() {
     return
   fi
   (
+    trap - EXIT
     while true; do
       sleep "$RESOURCE_SAMPLE_INTERVAL"
       sample_server_resources interval

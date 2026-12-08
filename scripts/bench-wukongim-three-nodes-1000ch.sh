@@ -424,6 +424,12 @@ stop_worker_exact_from_status() {
 }
 
 cleanup() {
+  local original_status=$?
+  # Only the top-level shell owns cluster/worker/sampler resources; a forked
+  # subshell running an inherited EXIT trap must not tear them down mid-run.
+  if [[ "${BASH_SUBSHELL:-0}" -ne 0 ]] || [[ -n "${BASHPID:-}" && "$BASHPID" != "$$" ]]; then
+    return "$original_status"
+  fi
   stop_server_resource_sampler
   if [[ -n "$RUNTIME_POOL_SAMPLER_STOP_FILE" ]]; then
     touch "$RUNTIME_POOL_SAMPLER_STOP_FILE"
@@ -450,6 +456,7 @@ cleanup() {
     kill "$CLUSTER_PID" >/dev/null 2>&1 || true
     wait "$CLUSTER_PID" 2>/dev/null || true
   fi
+  return "$original_status"
 }
 
 trap cleanup EXIT
@@ -1002,6 +1009,7 @@ capture_node_pprof() {
   for addr in "${API_VALUES[@]}"; do
     id="$(metric_file_id "$addr")"
     (
+      trap - EXIT
       cpu_pid=""
       if [[ "$phase" == "run" ]] && (( PROFILE_SECONDS > 0 )); then
         curl -fsS -H "X-WK-Bench-Evidence: pprof-${phase}" "${addr%/}/debug/pprof/profile?seconds=${PROFILE_SECONDS}" >"$pprof_dir/${id}-cpu.pb.gz" || true &
@@ -1141,6 +1149,7 @@ start_server_resource_sampler() {
     return
   fi
   (
+    trap - EXIT
     while true; do
       sleep "$RESOURCE_SAMPLE_INTERVAL"
       sample_server_resources interval || true
@@ -1254,6 +1263,7 @@ runtime_pool_sampler_stop_file() {
 }
 
 runtime_pool_sampler_loop() {
+  trap - EXIT
   local tag="$1"
   local stop_file="$2"
   local metrics_dir="$OUT_DIR/metrics/$tag"
@@ -1313,6 +1323,7 @@ write_run_pprof_sampler_result() {
 }
 
 run_pprof_sampler_loop() {
+  trap - EXIT
   local expected_run_id="$1"
   local stop_file="$2"
   local tag="$3"
