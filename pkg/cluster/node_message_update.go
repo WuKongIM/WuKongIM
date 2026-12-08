@@ -7,6 +7,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
+	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
 	"time"
 )
 
@@ -29,7 +30,24 @@ func (n *Node) ApplyMessageUpdate(ctx context.Context, q metadb.MessageUpdateMut
 }
 
 // ReadMessageUpdatesBatch reads latest content through authoritative Slot barriers.
+// A discarded stale-route result permits one fresh read within the same context.
 func (n *Node) ReadMessageUpdatesBatch(ctx context.Context, q []metadb.MessageUpdateRead) ([]metadb.MessageUpdatePage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := n.ensureForeground(); err != nil {
+		return nil, err
+	}
+	if n.defaultSlotProxy == nil {
+		return nil, ErrNotStarted
+	}
+	pages, err := n.defaultSlotProxy.ReadMessageUpdatesBatch(ctx, q)
+	if !errors.Is(err, slotproxy.ErrReadStaleRoute) {
+		return pages, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := n.ensureForeground(); err != nil {
 		return nil, err
 	}

@@ -1503,7 +1503,7 @@ func (n *Node) readConversationChannelMetadataBatch(ctx context.Context, ids []c
 				Kind: kind, ChannelID: id.ID, ChannelType: int64(id.Type),
 			}
 		}
-		return n.defaultSlotProxy.ReadPermissionMetadataBatch(ctx, reads)
+		return n.readPermissionMetadataBatchWithRetry(ctx, reads)
 	}
 	for i, id := range ids {
 		metadata, err := n.GetChannelMetadata(ctx, id.ID, int64(id.Type))
