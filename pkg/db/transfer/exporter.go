@@ -25,6 +25,10 @@ const (
 
 // ExportBundle writes a read-only WKDB store into a WKDB import bundle.
 func ExportBundle(ctx context.Context, root string, store *inspect.Store, opts ExportOptions) (ExportStats, error) {
+	return exportBundle(ctx, root, store, opts, defaultExportSortLimits())
+}
+
+func exportBundle(ctx context.Context, root string, store *inspect.Store, opts ExportOptions, sortLimits exportSortLimits) (ExportStats, error) {
 	var stats ExportStats
 	if store == nil {
 		return stats, fmt.Errorf("export bundle: nil source store")
@@ -45,12 +49,12 @@ func ExportBundle(ctx context.Context, root string, store *inspect.Store, opts E
 		Version:       bundleVersion,
 		HashSlotCount: int(opts.HashSlotCount),
 	}
-	metaEntries, err := exportMetaFiles(ctx, root, store.Meta(), opts, &stats)
+	metaEntries, err := exportMetaFiles(ctx, root, store.Meta(), opts, sortLimits, &stats)
 	if err != nil {
 		return stats, err
 	}
 	manifest.Files = append(manifest.Files, metaEntries...)
-	messageEntries, err := exportMessageFiles(ctx, root, store.Messages(), opts, &stats)
+	messageEntries, err := exportMessageFiles(ctx, root, store.Messages(), opts, sortLimits, &stats)
 	if err != nil {
 		return stats, err
 	}
@@ -140,7 +144,7 @@ type exportMetaSpec struct {
 	count   func(*ExportStats)
 }
 
-func exportMetaFiles(ctx context.Context, root string, meta *metadb.MetaDB, opts ExportOptions, stats *ExportStats) ([]FileEntry, error) {
+func exportMetaFiles(ctx context.Context, root string, meta *metadb.MetaDB, opts ExportOptions, sortLimits exportSortLimits, stats *ExportStats) ([]FileEntry, error) {
 	if meta == nil {
 		return nil, fmt.Errorf("export bundle: metadata store is not open")
 	}
@@ -169,7 +173,15 @@ func exportMetaFiles(ctx context.Context, root string, meta *metadb.MetaDB, opts
 		entries = append(entries, *sequenceEntry)
 	}
 	for _, spec := range specs {
-		entry, err := exportMetaFile(ctx, root, meta, opts, spec, stats)
+		var (
+			entry FileEntry
+			err   error
+		)
+		if spec.kind == FileKindMetaSubscribers {
+			entry, err = exportSubscribersFile(ctx, root, meta, opts, sortLimits, spec, stats)
+		} else {
+			entry, err = exportMetaFile(ctx, root, meta, opts, spec, stats)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -238,7 +250,75 @@ func exportMetaFile(ctx context.Context, root string, meta *metadb.MetaDB, opts 
 	return entry, nil
 }
 
-func exportMessageFiles(ctx context.Context, root string, messages *msgdb.MessageDB, opts ExportOptions, stats *ExportStats) ([]FileEntry, error) {
+// exportSubscribersFile reorders each slot's length-prefixed native subscriber
+// rows into canonical lexical (hash_slot, channel_id, channel_type, uid) order
+// required by ValidateBundle while bounding memory and open files.
+func exportSubscribersFile(ctx context.Context, root string, meta *metadb.MetaDB, opts ExportOptions, sortLimits exportSortLimits, spec exportMetaSpec, stats *ExportStats) (FileEntry, error) {
+	writer, err := newExportFileWriter(root, spec.path, spec.kind)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	for slot := uint16(0); slot < opts.HashSlotCount; slot++ {
+		if err := exportSubscribersSlot(ctx, meta, slot, opts, sortLimits, spec, writer, stats); err != nil {
+			_, _ = writer.Close()
+			return FileEntry{}, err
+		}
+	}
+	entry, err := writer.Close()
+	if err != nil {
+		return FileEntry{}, err
+	}
+	stats.FilesWritten++
+	stats.BytesWritten += entryFileSize(root, entry.Path)
+	return entry, nil
+}
+
+func exportSubscribersSlot(ctx context.Context, meta *metadb.MetaDB, slot uint16, opts ExportOptions, sortLimits exportSortLimits, spec exportMetaSpec, writer *exportFileWriter, stats *ExportStats) error {
+	sorter := newExportSorter(sortLimits, compareSubscriberRecord, subscriberRecordApproxBytes)
+	defer func() { _ = sorter.Close() }()
+
+	var after *metadb.InspectCursor
+	for {
+		result, err := metadb.InspectScan(ctx, meta, metadb.InspectScanRequest{
+			Table:       spec.table,
+			HashSlot:    slot,
+			HashSlotSet: true,
+			After:       after,
+			Limit:       opts.PageSize,
+		})
+		if err != nil {
+			return fmt.Errorf("export %s slot %d: %w", spec.table, slot, err)
+		}
+		for _, row := range result.Rows {
+			converted, err := spec.convert(slot, row)
+			if err != nil {
+				return fmt.Errorf("export %s slot %d: %w", spec.table, slot, err)
+			}
+			if err := sorter.Add(ctx, converted.(SubscriberRecord)); err != nil {
+				return fmt.Errorf("export %s slot %d: %w", spec.table, slot, err)
+			}
+		}
+		if result.Done {
+			break
+		}
+		if result.Next == nil {
+			return fmt.Errorf("export %s slot %d: missing inspect cursor", spec.table, slot)
+		}
+		after = result.Next
+	}
+	return sorter.Drain(ctx, func(record SubscriberRecord) error {
+		if err := writer.Write(record); err != nil {
+			return err
+		}
+		stats.RowsExported++
+		if spec.count != nil {
+			spec.count(stats)
+		}
+		return nil
+	})
+}
+
+func exportMessageFiles(ctx context.Context, root string, messages *msgdb.MessageDB, opts ExportOptions, sortLimits exportSortLimits, stats *ExportStats) ([]FileEntry, error) {
 	if messages == nil {
 		return nil, fmt.Errorf("export bundle: message store is not open")
 	}
@@ -247,6 +327,8 @@ func exportMessageFiles(ctx context.Context, root string, messages *msgdb.Messag
 		return nil, err
 	}
 	messageFiles := newExportMessageFileSet(root, opts.MessageFileRows, stats)
+	channelSorter := newExportSorter(sortLimits, compareMessageChannelRecord, messageChannelRecordApproxBytes)
+	defer func() { _ = channelSorter.Close() }()
 
 	var afterChannelKey string
 	for {
@@ -266,16 +348,10 @@ func exportMessageFiles(ctx context.Context, root string, messages *msgdb.Messag
 				_, _ = messageFiles.Close()
 				return nil, err
 			}
-			if err := channelWriter.Write(record); err != nil {
+			if err := channelSorter.Add(ctx, record); err != nil {
 				_, _ = channelWriter.Close()
 				_, _ = messageFiles.Close()
-				return nil, err
-			}
-			stats.RowsExported++
-			if err := exportChannelMessages(ctx, messages, record.ChannelKey, opts, messageFiles); err != nil {
-				_, _ = channelWriter.Close()
-				_, _ = messageFiles.Close()
-				return nil, err
+				return nil, fmt.Errorf("export message channels: %w", err)
 			}
 		}
 		if result.Done {
@@ -287,6 +363,20 @@ func exportMessageFiles(ctx context.Context, root string, messages *msgdb.Messag
 			return nil, fmt.Errorf("export message channels: missing inspect cursor")
 		}
 		afterChannelKey = result.Next.AfterChannelKey
+	}
+
+	// Emit channels and their messages in canonical lexical channel_key order
+	// so ValidateBundle and ImportBundle can stream-join them in one pass.
+	if err := channelSorter.Drain(ctx, func(record MessageChannelRecord) error {
+		if err := channelWriter.Write(record); err != nil {
+			return err
+		}
+		stats.RowsExported++
+		return exportChannelMessages(ctx, messages, record.ChannelKey, opts, messageFiles)
+	}); err != nil {
+		_, _ = channelWriter.Close()
+		_, _ = messageFiles.Close()
+		return nil, err
 	}
 
 	channelEntry, err := channelWriter.Close()

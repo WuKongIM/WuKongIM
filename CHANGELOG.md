@@ -6,6 +6,10 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+### 🐛 Bug Fixes / 问题修复
+
+- Fix `wkcli db export` / `pkg/db/transfer.ExportBundle` ordering mismatch for mixed-length subscriber UIDs, channel IDs, and message channel keys by reordering per-slot subscribers and message channel catalogs into canonical lexical order with bounded-memory, bounded-fan-in disk-spill merging, ensuring exported WKDB v1 bundles always pass `ValidateBundle` and `wkcli db import` without weakening validation. / 修复 `wkcli db export` 与 `pkg/db/transfer.ExportBundle` 在导出不同长度订阅者 UID、频道 ID 及消息频道键时，因底层存储采用长度前缀编码顺序而与 WKDB v1 字典序校验冲突导致导出的备份包无法通过自检与导入的问题；导出阶段现通过有界内存与有限扇入磁盘溢写归并排序输出规范字典序，不改变 bundle v1 格式且保持严格完整性校验。
+
 ## [v3.2.0] - 2026-12-07
 
 ### 🚀 New Features / 新功能

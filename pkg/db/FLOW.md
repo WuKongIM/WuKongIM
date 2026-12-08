@@ -93,6 +93,7 @@ It does not own product policy or expose Pebble-specific APIs to callers.
 
 - Offline subscriber transfer preserves join incarnations and per-Slot System-1 sequence witnesses,
   including empty Slots. Imports reject conflicting identities; empty-target checks include sequences.
+  JSONL export reorders per-Slot subscribers and message channel catalogs from native length-prefixed key order into canonical lexical order with bounded memory and disk-spill merging so exported bundles always pass strict validation.
 - Offline inspect/export/import/verify preserve all four message-edit tables. New
   JSONL edit datasets are omitted when empty; populated bundles require a
   matching CLI and import heads before their dependent projections.
