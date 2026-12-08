@@ -3,7 +3,6 @@ package scripts_test
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -74,7 +73,7 @@ func TestStorageMetricsSummaryReportsCommitAndPebbleEvidence(t *testing.T) {
 		sstable: 11000, debt: 500, compactions: 2, readAmplification: 6, diskUsage: 125,
 	})
 
-	command := exec.Command("awk", "-v", "tag=001000", "-v", "node=node-1", "-f",
+	command := execCommandCLocale("awk", "-v", "tag=001000", "-v", "node=node-1", "-f",
 		filepath.Join(root, "scripts", "storage-metrics-summary.awk"), before, sample, after)
 	output, err := command.CombinedOutput()
 	if err != nil {
@@ -95,7 +94,7 @@ func TestStorageMetricsCutConsistencyRejectsTornBatchObservation(t *testing.T) {
 		collectSum: .01, buildSum: .02, commitSum: .05, publishSum: .01, totalSum: .09,
 	})
 	validator := filepath.Join(root, "scripts", "storage-metrics-cut-consistent.awk")
-	if output, err := exec.Command("awk", "-f", validator, consistent).CombinedOutput(); err != nil {
+	if output, err := execCommandCLocale("awk", "-f", validator, consistent).CombinedOutput(); err != nil {
 		t.Fatalf("consistent storage cut rejected: %v\n%s", err, output)
 	}
 
@@ -107,14 +106,14 @@ func TestStorageMetricsCutConsistencyRejectsTornBatchObservation(t *testing.T) {
 	if err := os.WriteFile(torn, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command("awk", "-f", validator, torn).CombinedOutput(); err == nil {
+	if output, err := execCommandCLocale("awk", "-f", validator, torn).CombinedOutput(); err == nil {
 		t.Fatalf("torn storage cut accepted:\n%s", output)
 	}
 }
 
 func TestStorageMetricsSummaryReportsBatchSizeDistributionForFixedNodes(t *testing.T) {
 	root := repoRoot(t)
-	headerOutput, err := exec.Command("awk", "-v", "header=1", "-f",
+	headerOutput, err := execCommandCLocale("awk", "-v", "header=1", "-f",
 		filepath.Join(root, "scripts", "storage-metrics-summary.awk"), "/dev/null").CombinedOutput()
 	if err != nil {
 		t.Fatalf("storage summary header failed: %v\n%s", err, headerOutput)
@@ -177,7 +176,7 @@ func TestStorageMetricsSummaryReportsBatchSizeDistributionForFixedNodes(t *testi
 				filepath.Join(testdata, test.node+"-before.prom"),
 				filepath.Join(testdata, test.node+"-sample.prom"),
 				filepath.Join(testdata, test.node+"-after.prom")}
-			output, err := exec.Command("awk", arguments...).CombinedOutput()
+			output, err := execCommandCLocale("awk", arguments...).CombinedOutput()
 			if err != nil {
 				t.Fatalf("storage summary failed: %v\n%s", err, output)
 			}
@@ -236,7 +235,7 @@ func TestStorageMetricsSummaryFailsClosedOnMissingOrResetCounters(t *testing.T) 
 		if err := os.WriteFile(beforePath, []byte(strings.Join(kept, "\n")), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		output, err := exec.Command("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
+		output, err := execCommandCLocale("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -267,7 +266,7 @@ func TestStorageMetricsSummaryFailsClosedOnMissingOrResetCounters(t *testing.T) 
 				t.Fatal(err)
 			}
 		}
-		output, err := exec.Command("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
+		output, err := execCommandCLocale("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -286,7 +285,7 @@ func TestStorageMetricsSummaryFailsClosedOnMissingOrResetCounters(t *testing.T) 
 		if err := os.WriteFile(afterPath, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		output, err := exec.Command("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
+		output, err := execCommandCLocale("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -306,7 +305,7 @@ func TestStorageMetricsSummaryFailsClosedOnMissingOrResetCounters(t *testing.T) 
 				t.Fatal(err)
 			}
 		}
-		output, err := exec.Command("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
+		output, err := execCommandCLocale("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -326,7 +325,7 @@ func TestStorageMetricsSummaryFailsClosedOnMissingOrResetCounters(t *testing.T) 
 				t.Fatal(err)
 			}
 		}
-		output, err := exec.Command("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
+		output, err := execCommandCLocale("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -347,7 +346,7 @@ func TestStorageMetricsSummaryFailsClosedOnMissingOrResetCounters(t *testing.T) 
 					t.Fatal(err)
 				}
 			}
-			output, err := exec.Command("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
+			output, err := execCommandCLocale("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -371,7 +370,7 @@ func TestStorageMetricsSummaryFailsClosedOnMissingOrResetCounters(t *testing.T) 
 		reset := after
 		reset.walIn = 10
 		writeStorageMetricsFixture(t, afterPath, reset)
-		output, err := exec.Command("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
+		output, err := execCommandCLocale("awk", "-v", "tag=t", "-v", "node=n", "-f", script, beforePath, afterPath).CombinedOutput()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -898,7 +897,7 @@ wukongim_runtime_pool_admission_total{node_id="1",node_name="node-1",component="
 wukongim_runtime_pool_admission_total{node_id="1",node_name="node-1",component="slot",pool="scheduler",queue="scheduler",priority="none",result="requeued"} 5
 `)
 
-	cmd := exec.Command("awk",
+	cmd := execCommandCLocale("awk",
 		"-v", "tag=qps_1000",
 		"-v", "node=node1",
 		"-v", "duration=10",
@@ -978,7 +977,7 @@ wukongim_channel_worker_task_duration_seconds_count{kind="store_append",result="
 wukongim_channel_worker_task_duration_seconds_sum{kind="store_append",result="ok"} 0.070
 `)
 
-	cmd := exec.Command("awk",
+	cmd := execCommandCLocale("awk",
 		"-v", "tag=qps_1000",
 		"-v", "node=node1",
 		"-v", "duration=5",
@@ -1031,7 +1030,7 @@ func TestChannelRuntimeMetricsSummaryAwkPromotedEntrypoint(t *testing.T) {
 	writeFile(t, after, `wukongim_channel_active_runtimes{role="leader"} 1
 `)
 
-	cmd := exec.Command("awk",
+	cmd := execCommandCLocale("awk",
 		"-v", "tag=qps_1000",
 		"-v", "node=node1",
 		"-v", "duration=5",
@@ -1069,7 +1068,7 @@ func TestChannelRuntimeMetricsSummaryAwkLegacyEntrypointMatchesPromotedEntrypoin
 wukongim_channel_worker_queue_depth{pool="store_append"} 3
 `)
 
-	promotedCmd := exec.Command("awk",
+	promotedCmd := execCommandCLocale("awk",
 		"-v", "tag=qps_1000",
 		"-v", "node=node1",
 		"-v", "duration=5",
@@ -1083,7 +1082,7 @@ wukongim_channel_worker_queue_depth{pool="store_append"} 3
 	}
 
 	legacyEntrypoint := "channelv2" + "-metrics-summary.awk"
-	legacyCmd := exec.Command("awk",
+	legacyCmd := execCommandCLocale("awk",
 		"-v", "tag=qps_1000",
 		"-v", "node=node1",
 		"-v", "duration=5",
@@ -1109,7 +1108,7 @@ func TestRuntimePoolPressureSummaryAwkReportsTimeoutAdmissions(t *testing.T) {
 	writeFile(t, after, `wukongim_runtime_pool_admission_total{node_id="1",node_name="node-1",component="db",pool="message_commit",queue="commit",priority="none",result="timeout"} 5
 `)
 
-	cmd := exec.Command("awk",
+	cmd := execCommandCLocale("awk",
 		"-v", "tag=000100",
 		"-v", "node=node1",
 		"-f", filepath.Join(root, "scripts", "runtime-pool-pressure-summary.awk"),
@@ -1149,7 +1148,7 @@ wukongim_runtime_pool_queue_capacity{node_id="1",node_name="node-1",component="t
 wukongim_runtime_pool_admission_total{node_id="1",node_name="node-1",component="transportv2",pool="service",queue="service_9",priority="rpc",result="busy"} 4
 `)
 
-	cmd := exec.Command("awk",
+	cmd := execCommandCLocale("awk",
 		"-v", "tag=000100",
 		"-v", "node=node1",
 		"-f", filepath.Join(root, "scripts", "runtime-pool-pressure-summary.awk"),
@@ -1221,7 +1220,7 @@ wukongim_ants_pool_waiting{node_id="1",node_name="node-1",component="transportv2
 wukongim_ants_pool_utilization{node_id="1",node_name="node-1",component="transportv2",pool="service_executor"} 0.500
 `)
 
-	cmd := exec.Command("awk",
+	cmd := execCommandCLocale("awk",
 		"-v", "tag=000100",
 		"-v", "node=node1",
 		"-f", filepath.Join(root, "scripts", "ants-pool-usage-summary.awk"),

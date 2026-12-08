@@ -17,6 +17,19 @@ import (
 
 const readyPollInterval = 100 * time.Millisecond
 
+// readyProbeTimeout bounds each individual HTTP/TCP readiness probe attempt so
+// a single stalled loopback connection retries instead of consuming the entire
+// outer readiness deadline. Tests may shorten it.
+var readyProbeTimeout = 3 * time.Second
+
+func newReadyHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+		},
+	}
+}
+
 // HTTPObservation captures the last observed HTTP status/body pair from a probe.
 type HTTPObservation struct {
 	StatusCode int
@@ -46,7 +59,10 @@ func waitWKProtoReady(ctx context.Context, addr string, process *NodeProcess) er
 			return err
 		}
 		if !tokenRegistered {
-			if err := RegisterUserToken(ctx, process.Spec.APIAddr, uid, token); err != nil {
+			attemptCtx, cancelAttempt := context.WithTimeout(ctx, readyProbeTimeout)
+			regErr := RegisterUserToken(attemptCtx, process.Spec.APIAddr, uid, token)
+			cancelAttempt()
+			if regErr != nil {
 				// Never include registration payloads or a server echo in diagnostics.
 				lastErr = fmt.Errorf("WKProto readiness token registration failed")
 			} else {
@@ -103,8 +119,10 @@ func WaitTCPReady(ctx context.Context, addr string) error {
 
 	var lastErr error
 	for {
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, readyProbeTimeout)
 		dialer := net.Dialer{}
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		conn, err := dialer.DialContext(attemptCtx, "tcp", addr)
+		cancelAttempt()
 		if err == nil {
 			_ = conn.Close()
 			return nil
@@ -135,6 +153,7 @@ func waitHTTPReadyDetailedForProcess(ctx context.Context, addr, path string, pro
 		path = "/" + path
 	}
 
+	client := newReadyHTTPClient()
 	var (
 		lastErr error
 		lastObs HTTPObservation
@@ -143,15 +162,18 @@ func waitHTTPReadyDetailedForProcess(ctx context.Context, addr, path string, pro
 		if err := processReadinessExitError(process, "HTTP readiness"); err != nil {
 			return lastObs, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, readyProbeTimeout)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, "http://"+addr+path, nil)
 		if err != nil {
+			cancelAttempt()
 			return lastObs, err
 		}
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err == nil {
 			body, readErr := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
+			cancelAttempt()
 			if readErr != nil {
 				lastErr = readErr
 			} else {
@@ -165,6 +187,7 @@ func waitHTTPReadyDetailedForProcess(ctx context.Context, addr, path string, pro
 				lastErr = fmt.Errorf("http readiness %s returned %d: %s", path, resp.StatusCode, lastObs.Body)
 			}
 		} else {
+			cancelAttempt()
 			lastErr = err
 		}
 

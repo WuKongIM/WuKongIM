@@ -170,6 +170,7 @@ func runHistory(t *testing.T, sourceCount, targetCount int) {
 	// HTTP history can be ready before the WKProto listener. Preserve the cold
 	// history check above, then prove protocol readiness before using v2 credentials.
 	if err := cluster.MustNode(1).Process.WaitWKProtoReady(ctx, cluster.MustNode(1).GatewayAddr()); err != nil {
+		_, _ = cluster.MustNode(1).Process.CaptureGoroutineDump()
 		t.Fatalf("target ingress protocol readiness failed: %v\n%s", err, cluster.DumpDiagnostics())
 	}
 	// Authenticate through the real protocol using the token retained from v2.
