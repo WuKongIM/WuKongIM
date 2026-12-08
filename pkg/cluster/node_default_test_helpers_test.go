@@ -14,7 +14,7 @@ import (
 
 func newDefaultSingleNode(t testing.TB) *Node {
 	t.Helper()
-	cfg := Config{NodeID: 1, ListenAddr: freeTCPAddr(t.(*testing.T)), DataDir: t.TempDir()}
+	cfg := Config{NodeID: 1, ListenAddr: freeTCPAddr(t), DataDir: t.TempDir()}
 	cfg.Control.ClusterID = "cluster-integration-single"
 	cfg.Slots.InitialSlotCount = 1
 	cfg.Slots.HashSlotCount = 4
@@ -29,8 +29,7 @@ func newDefaultSingleNode(t testing.TB) *Node {
 
 func newDefaultThreeNodeCluster(t testing.TB) []*Node {
 	t.Helper()
-	tb := t.(*testing.T)
-	addrs := []string{freeTCPAddr(tb), freeTCPAddr(tb), freeTCPAddr(tb)}
+	addrs := []string{freeTCPAddr(t), freeTCPAddr(t), freeTCPAddr(t)}
 	voters := []ControlVoter{
 		{NodeID: 1, Addr: addrs[0]},
 		{NodeID: 2, Addr: addrs[1]},

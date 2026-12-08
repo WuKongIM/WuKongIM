@@ -5,7 +5,6 @@ package cluster_test
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -38,10 +37,7 @@ func runColdHistoryReplicaRestart(t *testing.T, empty, staleRuntime bool) {
 	defer cancel()
 	var voters []cluster.ControlVoter
 	for i := 0; i < 3; i++ {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		voters = append(voters, cluster.ControlVoter{NodeID: uint64(201 + i), Addr: listener.Addr().String()})
-		require.NoError(t, listener.Close())
+		voters = append(voters, cluster.ControlVoter{NodeID: uint64(201 + i), Addr: cluster.ReserveTestTCPAddr(t)})
 	}
 	nodes := make([]*cluster.Node, 3)
 	cfgs := make([]cluster.Config, 3)
