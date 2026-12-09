@@ -303,7 +303,7 @@ retain the actual listener as `LocalAddr`, and expose the physical proxy through
 | --- | --- | --- | --- |
 | `webhook.http_addr` | `WK_WEBHOOK_HTTP_ADDR` | `string` | Target receiving JSON webhook POST requests; empty disables the webhook runtime. Redacted from diagnostic artifacts. |
 | `webhook.secret` | `WK_WEBHOOK_SECRET` | `string` | Optional shared secret enabling HMAC-SHA256 signing headers (`X-WK-Timestamp`, `X-WK-Signature`) on outbound webhooks; empty disables signing. Redacted in snapshots and diagnostics. |
-| `webhook.focus_events` | `WK_WEBHOOK_FOCUS_EVENTS` | `string_list` | Limits delivery to these names: `msg.notify`, `msg.offline`, or `user.onlinestatus`; an empty list selects all supported events. |
+| `webhook.focus_events` | `WK_WEBHOOK_FOCUS_EVENTS` | `string_list` | Limits delivery to these event names; an empty list enables `msg.notify`, `msg.offline`, and `user.onlinestatus`, while `user.session.status` and `agent.loop_limit` require explicit inclusion. |
 | `webhook.queue_size` | `WK_WEBHOOK_QUEUE_SIZE` | `int` | Maximum webhook events queued in memory before worker execution; `0` uses `1024`. |
 | `webhook.workers` | `WK_WEBHOOK_WORKERS` | `int` | Maximum concurrent webhook sender workers; `0` uses `16`. |
 | `webhook.msg_notify_batch_max_items` | `WK_WEBHOOK_MSG_NOTIFY_BATCH_MAX_ITEMS` | `int` | Maximum messages in one `msg.notify` webhook request; `0` uses `100`. |

@@ -20,71 +20,57 @@ _openapi:
     contents:
       - content: 全量更新元数据标志并可重置订阅者；disband 为终态。
         heading: 创建或更新-channel-元数据
-      - content: >-
+      - content: |-
           POST /channel
-
           upsertChannel
-
           创建或更新 Channel 元数据
-
           全量更新元数据标志并可重置订阅者；disband 为终态。
-
           ChannelUpsertRequest
-
           Channel 元数据全量更新及可选订阅者替换参数。
-
           additionalProperties true
-
-          channel_id `string` minLength: 1; pattern: `^(?!.*[#@])(?=.*\S).+$`
-          要创建或更新的非空白 Channel ID；不得包含 # 或 @。
-
-          channel_type `integer:uint8` 1–255 Channel 类型编号；1 表示个人 Channel，2 表示群组
-          Channel，其他值属于扩展类型。
-
+          channel_id `string` minLength: 1; pattern: `^(?!.*[#@])(?=.*\S).+$` 要创建或更新的非空白 Channel ID；不得包含 # 或 @。
+          channel_type `integer:uint8` 1–255 Channel 类型编号；1 表示个人 Channel，2 表示群组 Channel，其他值属于扩展类型。
           large `integer` default: `0` 大群组兼容标志；仅 1 表示启用，其他整数均表示关闭。
-
           ban `integer` default: `0` 全 Channel 禁用兼容标志；仅 1 表示启用，其他整数均表示关闭。
-
           disband `integer` default: `0` 终态解散兼容标志；仅 1 表示启用，其他整数均表示关闭。
-
-          send_ban `integer | null` enum: `0`, `1`, `null` 可选严格 0/1 发送限制；省略或
-          null 保留原值，显式 0 清除。
-
+          send_ban `integer | null` enum: `0`, `1`, `null` 可选严格 0/1 发送限制；省略或 null 保留原值，显式 0 清除。
           allow_stranger `integer` default: `0` 允许陌生人发送兼容标志；仅 1 表示启用，其他整数均表示关闭。
-
           reset `integer` default: `0` 订阅者快照替换兼容标志；仅 1 表示启用，其他整数均表示关闭。
-
-          subscribers `array | null` — 要添加的普通订阅者 UID；可省略、为空或为 null，个人 Channel
-          不允许非空列表，入口不校验元素。
-
+          subscribers `array | null` — 要添加的普通订阅者 UID；可省略、为空或为 null，个人 Channel 不允许非空列表，入口不校验元素。
+          agent_group_policy `AgentGroupPolicyRequest` | `null` — 可选 AgentGroup（12）防循环策略（max_consecutive_agent_turns、max_hop_depth）；省略或 null 保留默认/当前值。
+          member_specs `array | null` — 可选 AgentGroup（12）结构化成员列表（支持 role 预设或显式 actor_kind/wake_mode/read_only）；与 subscribers 中出现重复 UID 时返回 400。
+          AgentGroupPolicyRequest
+          AgentGroup（12）防循环护栏策略参数；合法范围为 1–64，省略或 null 保持默认值（16 / 16）或当前值。
+          max_consecutive_agent_turns `integer | null` 1–64 连续 Agent 发言轮次上限（1–64，默认 16；超出上限拒绝并返回 ReasonAgentLoopLimitExceeded=31）。
+          max_hop_depth `integer | null` 1–64 单条因果链允许的最大 Agent 接力跳数（1–64，默认 16）。
+          AgentGroupMemberSpecRequest
+          AgentGroup（12）成员规格；可使用 role 预设（human/coordinator/agent/observer）或显式指定正交属性。
+          uid `string` minLength: 1; pattern: `\S` 成员非空白 UID。
+          role `string` enum: `"human"`, `"coordinator"`, `"agent"`, `"observer"`, `""` 可选预设角色别名（human、coordinator、agent、observer），由显式属性覆盖。
+          actor_kind `string` enum: `"human"`, `"agent"`, `""` 不可变参与者类别（human 或 agent）；省略且无 role 时默认为 human。
+          wake_mode `string` enum: `"always"`, `"targeted"`, `""` 在线选择性唤醒模式（always 或 targeted）。
+          read_only `boolean | null` — 是否只读禁言（true 拒绝发送，false 允许发送）。
           200 Mutation accepted
-
           StatusEnvelope
-
           旧式变更成功响应。
-
           additionalProperties false
-
           status `integer` const: `200` 固定为 200 的应用层状态。
-
           400 Input, validation, dependency, or downstream error
-
           CompatibilityError
-
           多个旧式入口共用的 HTTP 400 错误体。
-
           msg `string` — 供人阅读且不保证稳定的错误文本；不要据此做机器分支。
-
           status `integer` const: `400` 固定为 400 的应用层状态。
-
+          409 Attempted to mutate immutable actor_kind on an existing AgentGroup (12) member
+          AgentGroupError
+          AgentGroup 校验或状态冲突返回的结构化错误体。
+          code `string` — 稳定机器错误码（如 invalid_request、member_not_found、actor_kind_immutable、member_limit_exceeded）。
+          msg `string` — 供人诊断的错误说明。
+          status `integer` — 与 HTTP 状态码一致的应用层状态数值。
+          422 AgentGroup (12) hard 1,024-member limit exceeded
           503 Controller restore maintenance is active
-
           MaintenanceError
-
           集群处于恢复维护期间的 503 错误体。
-
           error `string` const: `"maintenance"` 稳定的 maintenance 错误类别。
-
           message `string` const: `"restore maintenance is active"` 当前恢复维护说明。
 ---
 

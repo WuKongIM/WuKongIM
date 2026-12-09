@@ -430,6 +430,7 @@ export const nodeTransportServices: readonly NodeTransportService[] = [
   nodeService(111, 'RPCNodeMessageUpdates', 'node_message_updates'),
   nodeService(112, 'RPCNodePermissionMetadataBatch', 'node_permission_metadata_batch'),
   nodeService(113, 'RPCNodeRuntimeMetadataBatch', 'node_runtime_metadata_batch'),
+  nodeService(114, 'RPCSlotAgentGroupRead', 'slot_agent_group_read'),
 ];
 
 export const nodeTransportBoundary =
@@ -573,7 +574,7 @@ export const pluginHostRPCPaths = [
   '/plugin/httpForward',
 ] as const;
 
-export const webhookEvents = ['msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status', 'msg.before_send'] as const;
+export const webhookEvents = ['msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status', 'agent.loop_limit', 'msg.before_send'] as const;
 
 export const benchmarkWorkerHTTP = [
   'GET /healthz',

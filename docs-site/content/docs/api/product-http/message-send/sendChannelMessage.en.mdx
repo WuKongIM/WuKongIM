@@ -99,6 +99,10 @@ _openapi:
           non-zero means a one-shot command message and is ORed with
           header.sync_once.
 
+          agent_routing `AgentRoutingRequest` | `null` — Optional AgentGroup
+          (12) and derived Thread selective-wakeup and causal-chain metadata;
+          omitted or null uses default behavior.
+
           SendMessageHeaderRequest
 
           Compatibility flags for the message fixed header; same-named top-level
@@ -112,6 +116,27 @@ _openapi:
 
           sync_once `integer` default: `0` A non-zero value treats the message
           as a one-shot command message.
+
+          AgentRoutingRequest
+
+          Optional selective-wakeup and causal-chain routing metadata for
+          AgentGroup (12) and derived Threads.
+
+          wake_uids `array | null` maxItems: 64 Targeted member UIDs to wake for
+          this message (at most 64, deduplicated).
+
+          wake_all `boolean` — Whether to wake all members; allowed for human
+          senders or trusted backends, rejected for client agent senders.
+
+          trace_id `string` maxLength: 128 Optional distributed trace identifier
+          (up to 128 bytes).
+
+          causation_msg_id `string` — Optional strictly positive decimal
+          causation message ID linking an agent relay chain.
+
+          hop_depth `integer` 0–64 Optional caller-reported hop depth (0–64);
+          the server enforces authoritative chain counters against
+          max_hop_depth.
 
           200 Transport completed; inspect reason
 

@@ -9,9 +9,9 @@ Every file uses OpenAPI 3.1. Complete contracts describe the current source surf
 
 | Contract | Scope | Trust boundary | Download |
 | --- | --- | --- | --- |
-| WuKongIM HTTP API | 49 current business HTTP operations | No built-in business authentication; trusted backends only | [JSON](/contracts/product-http.openapi.json) |
+| WuKongIM HTTP API | 51 current business HTTP operations | No built-in business authentication; trusted backends only | [JSON](/contracts/product-http.openapi.json) |
 | Operations HTTP | `/healthz`, `/readyz`, `/metrics`, `/top/v1/snapshot` | No built-in authentication; operations network only | [JSON](/contracts/operations-http.openapi.json) |
-| Webhooks | `msg.notify`, `msg.offline`, `user.onlinestatus` | Outbound POST JSON; unsigned and best effort | [JSON](/contracts/webhooks.openapi.json) |
+| Webhooks | `msg.before_send`, `msg.notify`, `msg.offline`, `user.onlinestatus`, `user.session.status`, `agent.loop_limit` | Outbound POST JSON; optional HMAC signing, async best effort | [JSON](/contracts/webhooks.openapi.json) |
 
 The Webhook contract uses the OpenAPI `webhooks` object; it does not fake callbacks as inbound server `paths`. Prometheus `/metrics` remains exposition format rather than an ordinary JSON resource.
 

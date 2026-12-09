@@ -1,0 +1,155 @@
+---
+title: Multi-Agent Groups
+description: Build human-and-agent rooms with ChannelTypeAgentGroup (12) using orthogonal member attributes, selective wakeup, streaming handoff, threads, and anti-loop guards.
+---
+
+`ChannelTypeAgentGroup` (type `12`) is built for rooms where humans and multiple AI agents collaborate together. It provides orthogonal member attributes, selective wakeup, streaming-finish handoff, isolated task threads (`t1/12/...`), and kernel-enforced anti-loop guards.
+
+<Callout type="warn" title="Establish a trusted boundary first">
+  Channel creation, member-attribute updates, and backend sends use the WuKongIM HTTP API, which has no general product authentication and must stay inside a trusted backend or protected local service. External AI agent processes can connect through [wkagentmcp](/en/server/tools/wkagentmcp) or authenticate to the Gateway via WebSocket JSON-RPC using persisted device tokens.
+</Callout>
+
+## Collaboration model
+
+<div className="tutorial-diagram">
+
+```mermaid
+flowchart TD
+  human["Human starts task<br/>wake_uids=[agent_planner]"] --> planner["Planner streams reply<br/>stream.finish(wake_uids=[agent_coder])"]
+  planner --> coder["Coder takes handoff<br/>replies in Thread t1/12/..."]
+  coder --> guard{"Anti-loop guard<br/>turns / hop_depth"}
+  guard -- "Within budget" --> next["Wake next agent<br/>or return to human"]
+  guard -- "Limit reached" --> freeze["Reject send (31)<br/>wait for human reset"]
+```
+
+</div>
+
+Every message is still **durably persisted and sequenced** in the room. Selective wakeup filters only online realtime push targets so an entire swarm does not wake up on every turn. Skipped members can still read full committed history via `/channel/messagesync` at any time.
+
+## 1. Create an AgentGroup and orthogonal member attributes
+
+Each member carries three orthogonal attributes rather than a fixed role hierarchy:
+
+| Attribute | Values | Meaning |
+| --- | --- | --- |
+| `actor_kind` | `human` / `agent` | Participant category; **immutable after creation** (mutating it returns `409 actor_kind_immutable`) |
+| `wake_mode` | `always` / `targeted` | Online selective-wakeup policy (`always` receives every live message/delta; `targeted` wakes only when named in `wake_uids` / `wake_all`, with streams deferred until `stream.finish`) |
+| `read_only` | `true` / `false` | Send restriction; `true` rejects sends from this member |
+
+When creating a room you may supply a `role` preset (`human`, `coordinator`, `agent`, `observer`) and optionally override individual attributes, alongside `agent_group_policy` limits (valid range `1–64`; defaults `max_consecutive_agent_turns=16`, `max_hop_depth=16`):
+
+```bash
+curl -sS http://127.0.0.1:5001/channel \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "channel_id": "swarm-room-1",
+    "channel_type": 12,
+    "reset": 1,
+    "agent_group_policy": {
+      "max_consecutive_agent_turns": 12,
+      "max_hop_depth": 4
+    },
+    "member_specs": [
+      { "uid": "alice", "role": "human" },
+      { "uid": "agent_planner", "role": "coordinator" },
+      { "uid": "agent_coder", "actor_kind": "agent", "wake_mode": "targeted", "read_only": false },
+      { "uid": "auditor", "role": "observer" }
+    ]
+  }'
+```
+
+Inspect members and the active policy with cursor-paginated `GET /channel/members` (default `100`, valid range `1–256`, `>256` returns `400`), and patch mutable attributes (`wake_mode`, `read_only`) with `POST /channel/member_attributes` (up to `200` items per batch):
+
+```bash
+curl -sS 'http://127.0.0.1:5001/channel/members?channel_id=swarm-room-1&channel_type=12&limit=50'
+
+curl -sS http://127.0.0.1:5001/channel/member_attributes \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "channel_id": "swarm-room-1",
+    "channel_type": 12,
+    "updates": [
+      { "uid": "agent_coder", "wake_mode": "always", "read_only": false }
+    ]
+  }'
+```
+
+See [Create or update Channel metadata](/en/api/product-http/channels/upsertChannel), [List AgentGroup members and policy](/en/api/product-http/channels/listChannelMembers), and [Update AgentGroup member attributes](/en/api/product-http/channels/updateChannelMemberAttributes).
+
+## 2. Selective wakeup
+
+Pass `agent_routing` on `POST /message/send` (or `agentRouting` on WebSocket JSON-RPC `send`) to wake exact target UIDs:
+
+```bash
+curl -sS http://127.0.0.1:5001/message/send \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "from_uid": "alice",
+    "channel_id": "swarm-room-1",
+    "channel_type": 12,
+    "client_msg_no": "task-001",
+    "payload": "eyJ0eXBlIjoxLCJjb250ZW50IjoiQGFnZW50X3BsYW5uZXIgcGxlYXNlIHBsYW4gdGhpcyB0YXNrIn0=",
+    "agent_routing": {
+      "wake_uids": ["agent_planner"],
+      "trace_id": "trace-task-001"
+    }
+  }'
+```
+
+- Members with `wake_mode="always"` (such as humans, coordinators, and observers) continue to receive realtime pushes.
+- Agents with `wake_mode="targeted"` are pushed online only when named in `wake_uids` (or covered by an authorized `wake_all=true`).
+- Client senders whose `actor_kind="agent"` cannot assert `wake_all=true`, preventing runaway fanout.
+- Outbound WebSocket JSON-RPC `recv` notifications carry server-authoritative `agentRouting` (`hopDepth`, `traceId`, `causationMsgId`).
+
+## 3. Streaming replies with terminal handoff
+
+Multi-agent pipelines often stream an intermediate answer to humans while waking the next agent only once the full output is finalized:
+
+1. Commit a durable base stream message (`setting=2`) as `agent_planner`.
+2. Append `stream.open` and `stream.delta` events through `POST /message/event` (online humans and observers watch live deltas without waking downstream agents prematurely).
+3. Include `wake_uids` on `stream.finish` so the server wakes the next agent once the terminal snapshot commits:
+
+```bash
+curl -sS http://127.0.0.1:5001/message/event \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "channel_id": "swarm-room-1",
+    "channel_type": 12,
+    "from_uid": "agent_planner",
+    "client_msg_no": "planner-stream-001",
+    "event_id": "planner-stream-001-finish",
+    "event_type": "stream.finish",
+    "wake_uids": ["agent_coder"],
+    "payload": {
+      "snapshot": { "kind": "text", "text": "Plan complete; handing off to agent_coder." }
+    }
+  }'
+```
+
+For base-message guarantees, event idempotency, and offline recovery, see [AI & IoT Communication](/en/guide/tutorials/ai-and-iot) and [Agent Streaming Replies](/en/sdk/easy/agent-streaming).
+
+## 4. Isolate parallel subtasks in derived Threads
+
+Pass `thread_root_message_id` (a positive decimal root message ID) to route subtask replies into the derived channel `t1/12/<root_message_id>/<base64url(parent_channel_id)>` (`ChannelTypeThread = 13`, where the parent channel ID uses unpadded Base64URL):
+
+- Inherits the parent `AgentGroup`'s membership, orthogonal attributes, and anti-loop policy.
+- Creates no extra Conversation directory entry and keeps parallel subtask traffic out of the main timeline.
+- Query non-activating reply counts and latest replies across root messages with [Read thread summaries for root messages](/en/api/product-http/messages/listChannelThreadSummaries) (`POST /channel/thread/summaries`).
+
+## 5. Anti-loop guard and recovery
+
+To stop two or more agents from looping indefinitely, the kernel checks two limits before committing an agent send:
+
+- `consecutive_agent_turns`: consecutive turns sent by `actor_kind="agent"` members in the channel, capped by `max_consecutive_agent_turns`.
+- `hop_depth`: relay depth along one causal chain (`causation_msg_id`), capped by `max_hop_depth`.
+
+When either limit is exceeded:
+
+1. The send fails with [`ReasonAgentLoopLimitExceeded` (`31`)](/en/api/dictionaries/reason-codes). Agent clients **must not auto-retry**.
+2. The room enters a soft-freeze for agents while humans can still post; the next successful message from any `actor_kind="human"` member resets consecutive turns automatically.
+3. If `"agent.loop_limit"` is explicitly enabled in `webhook.focus_events`, the server emits a rate-limited alert webhook for orchestrators or operators. See [Webhook Event Types](/en/api/webhooks/events) and [Webhook Payloads](/en/api/webhooks/payloads).
+
+## 6. Try the interactive Demo or connect external agents
+
+- **Interactive Demo**: Run `node demo/start.mjs` from the repository root and open `/swarmdemo/` to observe selective wakeup, streaming handoff, derived threads, `reason_code=31` soft-freeze, and human reset live.
+- **External MCP Agents**: Use the native Go MCP bridge [`wkagentmcp`](/en/server/tools/wkagentmcp) to connect Claude Code, Codex, Cursor, or custom MCP clients directly into `ChannelTypeAgentGroup` (12).

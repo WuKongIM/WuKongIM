@@ -293,7 +293,7 @@ Session 的 `RemoteAddr` 使用声明的客户端地址，`LocalAddr` 保留实�
 | --- | --- | --- | --- |
 | `webhook.http_addr` | `WK_WEBHOOK_HTTP_ADDR` | `string` | 接收 JSON Webhook POST 的目标地址；留空则不启动 Webhook Runtime。诊断制品脱敏。 |
 | `webhook.secret` | `WK_WEBHOOK_SECRET` | `string` | 可选共享密钥，配置非空后为出站 Webhook 附带 HMAC-SHA256 签名请求头（`X-WK-Timestamp`、`X-WK-Signature`）；留空关闭签名。配置快照与诊断输出脱敏。 |
-| `webhook.focus_events` | `WK_WEBHOOK_FOCUS_EVENTS` | `string_list` | 只投递这些事件名；支持 `msg.notify`、`msg.offline`、`user.onlinestatus`，空列表表示全部。 |
+| `webhook.focus_events` | `WK_WEBHOOK_FOCUS_EVENTS` | `string_list` | 只投递这些事件名；空列表默认投递 `msg.notify`、`msg.offline`、`user.onlinestatus`，显式配置可按需启用 `user.session.status` 与 `agent.loop_limit`。 |
 | `webhook.queue_size` | `WK_WEBHOOK_QUEUE_SIZE` | `int` | Worker 执行前可在内存中排队的 Webhook 事件上限；`0` 使用默认值 `1024`。 |
 | `webhook.workers` | `WK_WEBHOOK_WORKERS` | `int` | 并发发送 Webhook 请求的 Worker 上限；`0` 使用默认值 `16`。 |
 | `webhook.msg_notify_batch_max_items` | `WK_WEBHOOK_MSG_NOTIFY_BATCH_MAX_ITEMS` | `int` | 单个 `msg.notify` Webhook 请求最多携带的消息数；`0` 使用默认值 `100`。 |

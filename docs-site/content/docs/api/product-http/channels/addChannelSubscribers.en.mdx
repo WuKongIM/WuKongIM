@@ -54,6 +54,31 @@ _openapi:
           subscribers array<`string`> minItems: 1 One or more non-blank
           subscriber UIDs to add.
 
+          member_specs `array | null` — Optional structured AgentGroup (12)
+          member specs writing orthogonal attributes alongside subscriber
+          addition.
+
+          AgentGroupMemberSpecRequest
+
+          AgentGroup (12) member specification supporting role presets
+          (human/coordinator/agent/observer) or explicit orthogonal attributes.
+
+          uid `string` minLength: 1; pattern: `\S` Non-blank member UID.
+
+          role `string` enum: `"human"`, `"coordinator"`, `"agent"`,
+          `"observer"`, `""` Optional preset role alias (human, coordinator,
+          agent, observer) overridden by explicit attributes.
+
+          actor_kind `string` enum: `"human"`, `"agent"`, `""` Immutable actor
+          category (human or agent); defaults to human when omitted without a
+          role.
+
+          wake_mode `string` enum: `"always"`, `"targeted"`, `""` Online
+          selective-wakeup mode (always or targeted).
+
+          read_only `boolean | null` — Whether this member is read-only (true
+          blocks sending; false allows sending).
+
           200 Mutation accepted
 
           StatusEnvelope
@@ -74,6 +99,23 @@ _openapi:
           do not branch on it.
 
           status `integer` const: `400` Application-level status fixed at 400.
+
+          409 Attempted to mutate immutable actor_kind on an existing AgentGroup
+          (12) member
+
+          AgentGroupError
+
+          Structured error body returned for AgentGroup validation or state
+          conflicts.
+
+          code `string` — Stable machine error code (such as invalid_request,
+          member_not_found, actor_kind_immutable, member_limit_exceeded).
+
+          msg `string` — Human-readable error description.
+
+          status `integer` — Application status code matching the HTTP status.
+
+          422 AgentGroup (12) hard 1,024-member limit exceeded
 
           503 Controller restore maintenance is active
 

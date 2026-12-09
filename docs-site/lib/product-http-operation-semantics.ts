@@ -181,6 +181,26 @@ export const productHTTPOperationSemantics = {
       'Removal and large refresh are not one transaction.',
     ),
   },
+  'POST /channel/member_attributes': {
+    scope: text(
+      '仅适用于 ChannelTypeAgentGroup（12）现有成员；actor_kind 一旦创建不可变，尝试修改会返回 409 actor_kind_immutable。',
+      'Applies only to existing ChannelTypeAgentGroup (12) members; actor_kind is immutable once created and mutating it returns 409 actor_kind_immutable.',
+    ),
+    atomicity: text(
+      '单次请求内的成员属性更新在 Slot Raft 权威日志中原子应用并递增 attr_version；若任一目标成员不存在则返回 404 member_not_found。',
+      'Updates in one request apply atomically through Slot Raft authority and increment attr_version; any missing member returns 404 member_not_found.',
+    ),
+  },
+  'GET /channel/members': {
+    scope: text(
+      '仅适用于 ChannelTypeAgentGroup（12）；通过 Slot 权威读（RPCSlotAgentGroupRead）按 UID 字典序游标分页返回成员属性与当前防循环策略。',
+      'Applies only to ChannelTypeAgentGroup (12); reads Slot authority (RPCSlotAgentGroupRead) in lexicographical UID order with cursor pagination alongside the active anti-loop policy.',
+    ),
+    success: text(
+      '按 next_cursor 原样回传 after_uid 直到 has_more=false；每页默认 100，超过 256 或负数返回 400。',
+      'Echo next_cursor as after_uid until has_more=false; each page defaults to 100, and negative values or values above 256 return 400.',
+    ),
+  },
   'POST /tmpchannel/subscriber_set': {
     scope: text(
       '临时订阅者采用全量替换语义。',

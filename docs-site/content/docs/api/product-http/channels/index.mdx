@@ -12,6 +12,8 @@ description: Channel 元数据、订阅者与名单管理。
 <Card href="/zh/api/product-http/channels/addChannelSubscribers" title="添加或替换持久订阅者" description="添加非空白订阅者；channel_type=0 转为群组类型 2，reset=1 替换快照。" />
 <Card href="/zh/api/product-http/channels/removeChannelSubscribers" title="移除持久订阅者" description="移除非空白订阅者；与 subscriber_add 不同，channel_type=0 不会被归一化。" />
 <Card href="/zh/api/product-http/channels/removeAllChannelSubscribers" title="移除全部持久订阅者" description="通过内部有界分页清空普通订阅者；个人 Channel 会被拒绝。" />
+<Card href="/zh/api/product-http/channels/updateChannelMemberAttributes" title="更新 AgentGroup 成员属性" description="原子更新现有 ChannelTypeAgentGroup（12）成员的正交属性（actor_kind、wake_mode、read_only）。" />
+<Card href="/zh/api/product-http/channels/listChannelMembers" title="分页列出 AgentGroup 成员与策略" description="游标分页返回 ChannelTypeAgentGroup（12）成员及其正交属性，并附带当前生效的防循环策略。" />
 <Card href="/zh/api/product-http/channels/setTemporaryChannelSubscribers" title="替换临时 Channel 订阅者" description="替换派生 Type-8 临时订阅者列表；入口适配器不校验 UID 元素。" />
 <Card href="/zh/api/product-http/channels/addChannelDenylistMembers" title="添加 Channel 拒绝列表成员" description="把给定 UID 字符串加入派生 Channel 拒绝列表。" />
 <Card href="/zh/api/product-http/channels/setChannelDenylistMembers" title="替换 Channel 拒绝列表" description="先移除旧列表再添加给定值；入口只校验 channel_id。" />

@@ -1,6 +1,6 @@
 ---
 title: Reason Code
-description: 完整查阅当前 0–29 协议原因码的名称、阶段、重试建议和可达性。
+description: 完整查阅当前 0–31 协议原因码的名称、阶段、重试建议和可达性。
 ---
 
 业务发送拒绝另外保留 128–255，由 `msg.before_send` 返回，并在 SENDACK `reason_code` 与 WuKongIM HTTP API `reason` 中原样透传。它们不是下表的系统枚举；SDK/业务层应保留原值、显示自定义文案，避免自动重试明确拒绝。
@@ -11,7 +11,7 @@ description: 完整查阅当前 0–29 协议原因码的名称、阶段、重�
 
 ## 兼容目标
 
-下表由 Go 权威枚举与共享元数据生成，并由 CI 校验数值 `0–29` 和名称。它绑定[当前 API 兼容快照](/zh/api/compatibility)，不会在中英文 MDX 中各维护一份手写副本。
+下表由 Go 权威枚举与共享元数据生成，并由 CI 校验数值 `0–31` 和名称。它绑定[当前 API 兼容快照](/zh/api/compatibility)，不会在中英文 MDX 中各维护一份手写副本。
 
 <ReasonCodeTable locale="zh" />
 

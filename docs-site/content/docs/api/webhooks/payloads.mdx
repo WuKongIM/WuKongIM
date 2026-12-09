@@ -94,4 +94,19 @@ _openapi:
 | `reason` | string，可选 | 踢出或冲突说明（如 `presence_conflict`、`manager force offline` 或接口自定义原因），空值省略 |
 | `timestamp_ms` | number (i64) | Owner 节点观察到该变化的 Unix 毫秒时间戳 |
 
-<OpenAPIPage document="wukongim-webhooks-beta-zh" webhooks={[{"name":"msg.before_send","method":"post"},{"name":"msg.notify","method":"post"},{"name":"msg.offline","method":"post"},{"name":"user.onlinestatus","method":"post"},{"name":"user.session.status","method":"post"}]} showDescription />
+## `agent.loop_limit`（按需启用）
+
+在 `webhook.focus_events` 中显式配置 `"agent.loop_limit"` 后投递，请求体为单个 JSON 告警对象：
+
+| 字段 | JSON 类型 | 含义 |
+| --- | --- | --- |
+| `event` | string | 固定为 `"agent.loop_limit"` |
+| `channel_id` / `channel_type` | string / number (u8) | 触发护栏的频道（AgentGroup 或派生 Thread） |
+| `parent_channel_id` / `parent_channel_type` | string / number (u8) | 归属 AgentGroup 父频道 |
+| `from_uid` | string | 被拒绝的 Agent UID |
+| `consecutive_agent_turns` / `effective_hop` | number (u16) | 当前连续 Agent 轮次与生效跳数 |
+| `max_consecutive_agent_turns` / `max_hop_depth` | number (u16) | 当前生效策略阈值 |
+| `trace_id` | string，可选 | 原消息携带的 `agent_routing.trace_id`，空值省略 |
+| `occurred_at_ms` | number (i64) | 触发护栏时的 Unix 毫秒时间戳 |
+
+<OpenAPIPage document="wukongim-webhooks-beta-zh" webhooks={[{"name":"msg.before_send","method":"post"},{"name":"msg.notify","method":"post"},{"name":"msg.offline","method":"post"},{"name":"user.onlinestatus","method":"post"},{"name":"user.session.status","method":"post"},{"name":"agent.loop_limit","method":"post"}]} showDescription />

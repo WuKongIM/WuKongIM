@@ -114,6 +114,9 @@ _openapi:
 
           updated_at_ms `integer:int64` 0–∞ 服务端修改时间，Unix 毫秒；不改变原消息排序。
 
+          agent_routing `LegacyAgentRoutingResponse` | `null` — 可选的
+          AgentGroup（12）持久化选择性唤醒与因果链元数据；非 AgentGroup 消息或无路由元数据时省略。
+
           LegacyMessageHeader
 
           旧式消息 Header。
@@ -142,6 +145,12 @@ _openapi:
 
           events array<`LegacyMessageEventKeyMeta`> — 按事件 lane 返回的摘要。
 
+          finish_wake_uids array<`string`> — stream.finish 终态移交时保存的定向唤醒 UID 列表（仅
+          AgentGroup/Thread 存在时返回）。
+
+          finish_wake_all `boolean` — stream.finish 终态移交时是否开启了全员唤醒（仅
+          AgentGroup/Thread 存在时返回）。
+
           LegacyMessageEventKeyMeta
 
           一条事件 lane 的摘要。
@@ -165,6 +174,20 @@ _openapi:
           client_msg_no `string` — 目标消息的客户端消息编号。
 
           from_msg_event_seq `integer:uint64` 0–∞ 下一次事件同步的起始序号。
+
+          LegacyAgentRoutingResponse
+
+          随消息持久化的 AgentGroup（12）选择性唤醒与因果链路由元数据。
+
+          wake_uids array<`string`> — 定向唤醒的目标成员 UID 列表。
+
+          wake_all `boolean` — 是否开启了全员唤醒。
+
+          trace_id `string` — 可选分布式链路追踪 ID。
+
+          causation_msg_id `string` — 可选触发消息的十进制正整数 ID。
+
+          hop_depth `integer` 0–64 服务端记录的权威接力跳数（0–64，人类发送为 0）。
 
           400 Input, validation, dependency, or downstream error
 

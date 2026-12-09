@@ -92,6 +92,7 @@ func rpcServiceIDsForTest() map[string]uint8 {
 		"node_runtime_metadata_batch":    RPCNodeRuntimeMetadataBatch,
 		"channel_quorum_exchange":        RPCChannelQuorumExchange,
 		"slot_identity_metadata":         RPCSlotIdentityMetadata,
+		"slot_agent_group_read":          RPCSlotAgentGroupRead,
 	}
 }
 

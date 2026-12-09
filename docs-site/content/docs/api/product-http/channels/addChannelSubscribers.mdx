@@ -20,61 +20,48 @@ _openapi:
     contents:
       - content: 添加非空白订阅者；channel_type=0 转为群组类型 2，reset=1 替换快照。
         heading: 添加或替换持久订阅者
-      - content: >-
+      - content: |-
           POST /channel/subscriber_add
-
           addChannelSubscribers
-
           添加或替换持久订阅者
-
           添加非空白订阅者；channel_type=0 转为群组类型 2，reset=1 替换快照。
-
           ChannelSubscriberAddRequest
-
           普通订阅者添加或替换参数。
-
           additionalProperties true
-
-          channel_id `string` minLength: 1; pattern: `^(?!.*[#@])(?=.*\S).+$`
-          目标非空白 Channel ID；不得包含 # 或 @。
-
-          channel_type `integer:uint8` 0–255; default: `2`; not: `1` 目标 Channel
-          类型；省略或为 0 时转为群组类型 2，类型 1 会被拒绝。
-
+          channel_id `string` minLength: 1; pattern: `^(?!.*[#@])(?=.*\S).+$` 目标非空白 Channel ID；不得包含 # 或 @。
+          channel_type `integer:uint8` 0–255; default: `2`; not: `1` 目标 Channel 类型；省略或为 0 时转为群组类型 2，类型 1 会被拒绝。
           reset `integer` default: `0` 订阅者快照替换兼容标志；仅 1 表示启用，其他整数均表示关闭。
-
           temp_subscriber `integer` not: `1` 已废弃的临时订阅者标志；值 1 会被拒绝，其他值被忽略。
-
           subscribers array<`string`> minItems: 1 一个或多个要添加的非空白订阅者 UID。
-
+          member_specs `array | null` — 可选 AgentGroup（12）结构化成员规格列表，添加成员时同步写入正交属性。
+          AgentGroupMemberSpecRequest
+          AgentGroup（12）成员规格；可使用 role 预设（human/coordinator/agent/observer）或显式指定正交属性。
+          uid `string` minLength: 1; pattern: `\S` 成员非空白 UID。
+          role `string` enum: `"human"`, `"coordinator"`, `"agent"`, `"observer"`, `""` 可选预设角色别名（human、coordinator、agent、observer），由显式属性覆盖。
+          actor_kind `string` enum: `"human"`, `"agent"`, `""` 不可变参与者类别（human 或 agent）；省略且无 role 时默认为 human。
+          wake_mode `string` enum: `"always"`, `"targeted"`, `""` 在线选择性唤醒模式（always 或 targeted）。
+          read_only `boolean | null` — 是否只读禁言（true 拒绝发送，false 允许发送）。
           200 Mutation accepted
-
           StatusEnvelope
-
           旧式变更成功响应。
-
           additionalProperties false
-
           status `integer` const: `200` 固定为 200 的应用层状态。
-
           400 Input, validation, dependency, or downstream error
-
           CompatibilityError
-
           多个旧式入口共用的 HTTP 400 错误体。
-
           msg `string` — 供人阅读且不保证稳定的错误文本；不要据此做机器分支。
-
           status `integer` const: `400` 固定为 400 的应用层状态。
-
+          409 Attempted to mutate immutable actor_kind on an existing AgentGroup (12) member
+          AgentGroupError
+          AgentGroup 校验或状态冲突返回的结构化错误体。
+          code `string` — 稳定机器错误码（如 invalid_request、member_not_found、actor_kind_immutable、member_limit_exceeded）。
+          msg `string` — 供人诊断的错误说明。
+          status `integer` — 与 HTTP 状态码一致的应用层状态数值。
+          422 AgentGroup (12) hard 1,024-member limit exceeded
           503 Controller restore maintenance is active
-
           MaintenanceError
-
           集群处于恢复维护期间的 503 错误体。
-
           error `string` const: `"maintenance"` 稳定的 maintenance 错误类别。
-
           message `string` const: `"restore maintenance is active"` 当前恢复维护说明。
 ---
 

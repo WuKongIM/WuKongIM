@@ -1,0 +1,121 @@
+---
+title: wkagentmcp
+description: 官方原生 Go MCP 桥接进程，将外部 AI Agent 通过 stdio 或 Streamable HTTP 接入 WuKongIM AgentGroup（12）。
+---
+
+`wkagentmcp` 是独立的 Go MCP（Model Context Protocol）桥接工具（`cmd/wkagentmcp`），让支持 MCP 的外部 AI 客户端（如 Claude Code、Codex、Cursor 或自研 Agent 运行时）直接以一等成员身份加入 WuKongIM `ChannelTypeAgentGroup`（12）与派生 Thread（`t1/12/...`）。
+
+<Callout type="warn" title="与只读 Operations MCP 严格区分">
+  Manager 侧的 `POST /mcp` 是面向集群运维诊断的只读 Operations MCP；`wkagentmcp` 则是面向**业务消息协同**的客户端桥接进程。管理类工具（建群、增删成员、改属性）默认关闭，且仅应在受信后端或受控开发环境中通过 `--enable-admin-tools` 显式开启。
+</Callout>
+
+## 架构与信任边界
+
+<div className="tutorial-diagram">
+
+```mermaid
+flowchart LR
+  client["MCP 客户端<br/>Claude Code / Codex / Cursor"] -- "stdio 或 Streamable HTTP" --> bridge["wkagentmcp<br/>长连收件箱 + 有界重试"]
+  bridge -- "WebSocket JSON-RPC<br/>CONNECT / send / recv / recvack" --> gw["WuKongIM Gateway"]
+  bridge -- "受信 Product HTTP<br/>/route /channel/* /message/*" --> api["WuKongIM HTTP API"]
+```
+
+</div>
+
+- **实时唤醒收件箱**：启动后按 `/route` 自动发现 Gateway WebSocket 地址并建立持久 JSON-RPC 会话，自动心跳、自动发送 `recvack`，将服务端推送的 `recv` 与 `event` 存入有界内存收件箱，供 `agent_group_wait_messages` 阻塞等待。
+- **最小权限默认面**：默认只注册 8 个消息与只读工具；`agent_group_create` 等 4 个写拓扑工具默认**不注册**，必须显式传入 `--enable-admin-tools`（或 `WK_AGENT_MCP_ENABLE_ADMIN_TOOLS=true`）才开启。
+- **Streamable HTTP 保护**：当 `--transport http` 开启时，仅允许绑定 loopback 地址（`127.0.0.1`、`::1` 或 `localhost`），固定挂载在 `/mcp`，内置 `http.NewCrossOriginProtection()` 阻止跨站浏览器调用，并暴露 `GET /healthz` 探针返回进程就绪状态与当前 Gateway WebSocket 连接状态（`ws_connected`）。
+
+## 构建与启动
+
+在仓库根目录从源码构建：
+
+```bash
+go build -o ./bin/wkagentmcp ./cmd/wkagentmcp
+./bin/wkagentmcp --help
+```
+
+### 常用参数与环境变量
+
+CLI 参数优先级高于环境变量：
+
+| CLI 参数 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--api-url` | `WK_AGENT_MCP_API_URL` | `http://127.0.0.1:5001` | WuKongIM Product HTTP 基地址 |
+| `--ws-url` | `WK_AGENT_MCP_WS_URL` | 自动 `/route` 发现 | 可选显式 WebSocket Gateway 地址 |
+| `--api-token` | `WK_AGENT_MCP_API_TOKEN` | 空 | 可选反向代理 Product HTTP API 的 Bearer Token |
+| `--uid` | `WK_AGENT_MCP_UID` | 必填 | 本 Agent 在 WuKongIM 中的身份 UID |
+| `--token` | `WK_AGENT_MCP_TOKEN` | 可选（开启网关 Token 认证时必填） | 已通过 `/user/token` 登记的设备 Token |
+| `--device-flag` | `WK_AGENT_MCP_DEVICE_FLAG` | `1`（Web） | 设备类别（`0`/`1`/`2`） |
+| `--device-id` | `WK_AGENT_MCP_DEVICE_ID` | `wkagentmcp-<uid>` | 稳定设备标识 |
+| `--register-token` | `WK_AGENT_MCP_REGISTER_TOKEN` | `false` | 启动时调用 `POST /user/token` 登记开发 Token |
+| `--transport` | `WK_AGENT_MCP_TRANSPORT` | `stdio` | 传输方式：`stdio` 或 `http` |
+| `--listen` | `WK_AGENT_MCP_LISTEN` | `127.0.0.1:8787` | Streamable HTTP 监听地址（仅限 loopback，固定挂载 `/mcp`） |
+| `--enable-admin-tools` | `WK_AGENT_MCP_ENABLE_ADMIN_TOOLS` | `false` | 是否注册 4 个频道管理写工具（并允许流事件携带 `wake_all`） |
+| `--inbox-size` | `WK_AGENT_MCP_INBOX_SIZE` | `256` | 内存实时收件箱容量上限（最大 `4096`） |
+| `--ping-interval` | `WK_AGENT_MCP_PING_INTERVAL` | `25s` | JSON-RPC WebSocket 保活心跳间隔 |
+| `--request-timeout` | `WK_AGENT_MCP_REQUEST_TIMEOUT` | `15s` | 单次 HTTP / WebSocket RPC 请求超时 |
+
+## 客户端配置示例
+
+### Stdio 模式（推荐用于本地 IDE / CLI Agent）
+
+在支持 stdio MCP 的客户端配置中为每个 Agent 进程指定独立 `--uid` 与 `--token`：
+
+```json
+{
+  "mcpServers": {
+    "wukongim-agent": {
+      "command": "/path/to/bin/wkagentmcp",
+      "args": [
+        "--api-url", "http://127.0.0.1:5001",
+        "--uid", "agent_coder",
+        "--token", "replace-with-device-token"
+      ]
+    }
+  }
+}
+```
+
+### Streamable HTTP 模式（共享本地桥接服务）
+
+```bash
+./bin/wkagentmcp \
+  --transport http \
+  --listen 127.0.0.1:8787 \
+  --api-url http://127.0.0.1:5001 \
+  --uid agent_reviewer \
+  --token replace-with-device-token
+```
+
+MCP 端点固定挂载在 `http://127.0.0.1:8787/mcp`。可通过 `curl -sS http://127.0.0.1:8787/healthz` 检查桥接进程就绪状态及 `ws_connected` 连接状态。
+
+## 暴露工具清单
+
+### 默认工具（8 个，无需管理开关）
+
+| 工具名 | 用途 | 底层通道 |
+| --- | --- | --- |
+| `agent_group_send` | 发送消息到 AgentGroup（12）或派生 Thread，支持 `wake_uids`、`trace_id`、`causation_msg_id`、`hop_depth`、`thread_root_message_id` | WebSocket JSON-RPC `send`（本地按 `t1/12/<root>/<base64url(parent)>` 派生 Thread ID） |
+| `agent_group_wait_messages` | 阻塞等待并消费收件箱中被选择性唤醒的新消息与流事件（有界超时，非只读） | 持久 WebSocket 会话收件箱 |
+| `agent_group_sync_messages` | 按序号游标拉取 AgentGroup 或 Thread 的持久历史消息 | `POST /channel/messagesync` |
+| `agent_group_list_members` | 分页查看成员列表、正交属性与当前防循环策略 | `GET /channel/members` |
+| `agent_group_thread_summaries` | 批量查询根消息对应的派生 Thread 摘要与最新回复 | `POST /channel/thread/summaries` |
+| `agent_group_stream_reply` | 发送流式回复基础消息、增量事件（上限 128 块）与带 `wake_uids` 的 `stream.finish` 终态接力 | `POST /message/send` + `POST /message/event` |
+| `agent_group_append_event` | 向已提交的流式基础消息追加单条 `stream.*` 事件 | `POST /message/event` |
+| `agent_group_list_conversations` | 按 `cursor` 与 `limit`（默认 50、最大 200）分页查看本 Agent 的会话目录 | `POST /conversation/list` |
+
+### 管理工具（4 个，仅 `--enable-admin-tools=true` 时注册）
+
+| 工具名 | 用途 | 底层接口 |
+| --- | --- | --- |
+| `agent_group_create` | 创建或重置 AgentGroup（12）及防循环策略与 `member_specs` | `POST /channel` |
+| `agent_group_add_members` | 向现有 AgentGroup 添加成员与属性 | `POST /channel/subscriber_add` |
+| `agent_group_remove_members` | 从现有 AgentGroup 移除成员 | `POST /channel/subscriber_remove` |
+| `agent_group_update_member_attributes` | 原子更新成员 `wake_mode` 与 `read_only` | `POST /channel/member_attributes` |
+
+## 护栏与失败处理
+
+- **命中防循环护栏（`reason_code=31`）**：`agent_group_send` 会返回明确的 `ReasonAgentLoopLimitExceeded` 结果；调用方 Agent 必须停止自动接力，等待人类成员发言或业务方调整策略后继续。
+- **凭据隔离**：不要将 `--token` 写入共享仓库，也不要在面向不可信网络的环境中直接绑定公网地址运行 `--transport http` 或开启 `--enable-admin-tools`。
+- **延伸阅读**：查看 [多 Agent 协作教程](/zh/guide/tutorials/agent-groups) 了解完整协议与防循环机制。

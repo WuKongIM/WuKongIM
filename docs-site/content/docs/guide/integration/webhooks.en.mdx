@@ -120,7 +120,8 @@ http_addr = "https://events.example.com/wukongim"
 # Optional: when non-empty, outbound requests include X-WK-Timestamp and X-WK-Signature (HMAC-SHA256).
 secret = "replace-with-strong-webhook-secret"
 # An empty list enables msg.notify, msg.offline, and user.onlinestatus;
-# list "user.session.status" explicitly to opt into structured JSON session events with disconnect reasons.
+# list "user.session.status" explicitly to opt into structured JSON session events with disconnect reasons,
+# and "agent.loop_limit" to opt into AgentGroup anti-loop alerts.
 focus_events = ["msg.notify", "msg.offline", "user.onlinestatus"]
 queue_size = 1024
 workers = 16

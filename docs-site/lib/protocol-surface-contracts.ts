@@ -247,6 +247,7 @@ export type WebhookBodyShape =
   | 'offline-message-object'
   | 'status-string-array'
   | 'session-status-array'
+  | 'agent-loop-limit-object'
   | 'before-send-object';
 
 export interface WebhookEventContract {
@@ -261,6 +262,7 @@ export const webhookEventContracts: readonly WebhookEventContract[] = [
   { name: 'msg.offline', body: 'offline-message-object', boundary: 'eligible durable offline-recipient candidates' },
   { name: 'user.onlinestatus', body: 'status-string-array', boundary: 'legacy-compatible presence records' },
   { name: 'user.session.status', body: 'session-status-array', boundary: 'opt-in structured owner-local session status records with disconnect reason' },
+  { name: 'agent.loop_limit', body: 'agent-loop-limit-object', boundary: 'opt-in rate-limited AgentGroup anti-loop soft-freeze alert' },
   { name: 'msg.before_send', body: 'before-send-object', boundary: 'permission-accepted final payload before submission' },
 ];
 

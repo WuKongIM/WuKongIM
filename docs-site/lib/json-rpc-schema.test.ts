@@ -146,6 +146,42 @@ describe('experimental JSON-RPC schema', () => {
         },
       }),
     ).toBe(true);
+    expect(
+      validateEnvelope({
+        jsonrpc: '2.0',
+        id: 'agent-send',
+        method: 'send',
+        params: {
+          clientMsgNo: 'ag-1',
+          channelId: 'swarm-room',
+          channelType: 12,
+          agentRouting: {
+            wakeUids: ['agent_coder'],
+            traceId: 'trace-1',
+            causationMsgId: '1001',
+            hopDepth: 1,
+          },
+          payload: { type: 1, content: 'handoff' },
+        },
+      }),
+    ).toBe(true);
+    expect(
+      validateEnvelope({
+        jsonrpc: '2.0',
+        method: 'recv',
+        params: {
+          header: {},
+          channelId: 'swarm-room',
+          channelType: 12,
+          fromUid: 'agent_planner',
+          agentRouting: {
+            wakeUids: ['agent_coder'],
+            hopDepth: 1,
+          },
+          payload: { type: 1, content: 'handoff' },
+        },
+      }),
+    ).toBe(true);
   });
 
   test('publishes the schema from a deterministic static route', async () => {

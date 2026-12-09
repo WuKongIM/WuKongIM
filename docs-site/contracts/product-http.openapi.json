@@ -3,11 +3,11 @@
   "info": {
     "title": "WuKongIM HTTP API",
     "version": "3.0.0-beta-snapshot",
-    "description": "The 49 core WuKongIM HTTP API JSON operations, plus the plugin-defined ANY route in x-wukongim-extension-routes. Routes have no built-in authentication.",
+    "description": "The 51 core WuKongIM HTTP API JSON operations, plus the plugin-defined ANY route in x-wukongim-extension-routes. Routes have no built-in authentication.",
     "x-i18n": {
       "zh": {
         "title": "WuKongIM HTTP API",
-        "description": "与当前运行时的 49 个核心 WuKongIM HTTP API JSON 操作对齐；插件定义的 ANY 路由见 x-wukongim-extension-routes。这些路由没有内建鉴权。"
+        "description": "与当前运行时的 51 个核心 WuKongIM HTTP API JSON 操作对齐；插件定义的 ANY 路由见 x-wukongim-extension-routes。这些路由没有内建鉴权。"
       }
     }
   },
@@ -472,6 +472,26 @@
           },
           "503": {
             "$ref": "#/components/responses/MaintenanceUnavailable"
+          },
+          "409": {
+            "description": "Attempted to mutate immutable actor_kind on an existing AgentGroup (12) member",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentGroupError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "AgentGroup (12) hard 1,024-member limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentGroupError"
+                }
+              }
+            }
           }
         }
       }
@@ -570,6 +590,26 @@
           },
           "503": {
             "$ref": "#/components/responses/MaintenanceUnavailable"
+          },
+          "409": {
+            "description": "Attempted to mutate immutable actor_kind on an existing AgentGroup (12) member",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentGroupError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "AgentGroup (12) hard 1,024-member limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentGroupError"
+                }
+              }
+            }
           }
         }
       }
@@ -632,6 +672,202 @@
           },
           "400": {
             "$ref": "#/components/responses/CompatibilityBadRequest"
+          },
+          "503": {
+            "$ref": "#/components/responses/MaintenanceUnavailable"
+          }
+        }
+      }
+    },
+    "/channel/member_attributes": {
+      "post": {
+        "operationId": "updateChannelMemberAttributes",
+        "summary": "Update AgentGroup member attributes",
+        "description": "Atomically patches orthogonal member attributes (actor_kind, wake_mode, read_only) for existing ChannelTypeAgentGroup (12) members.",
+        "x-i18n": {
+          "zh": {
+            "summary": "更新 AgentGroup 成员属性",
+            "description": "原子更新现有 ChannelTypeAgentGroup（12）成员的正交属性（actor_kind、wake_mode、read_only）。"
+          }
+        },
+        "tags": [
+          "Channels"
+        ],
+        "security": [],
+        "x-wukongim-trust": "trusted-backend-only",
+        "requestBody": {
+          "$ref": "#/components/requestBodies/ChannelMemberAttributes"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/StatusOK"
+          },
+          "400": {
+            "description": "Invalid request or unsupported channel type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/AgentGroupError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CompatibilityError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "AgentGroup channel or target member not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentGroupError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Attempted to mutate immutable actor_kind on an existing member",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentGroupError"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/MaintenanceUnavailable"
+          }
+        }
+      }
+    },
+    "/channel/members": {
+      "get": {
+        "operationId": "listChannelMembers",
+        "summary": "List AgentGroup members and policy",
+        "description": "Returns a cursor-paginated page of ChannelTypeAgentGroup (12) members, their orthogonal attributes, and the active anti-loop policy.",
+        "x-i18n": {
+          "zh": {
+            "summary": "分页列出 AgentGroup 成员与策略",
+            "description": "游标分页返回 ChannelTypeAgentGroup（12）成员及其正交属性，并附带当前生效的防循环策略。"
+          }
+        },
+        "tags": [
+          "Channels"
+        ],
+        "security": [],
+        "x-wukongim-trust": "trusted-backend-only",
+        "parameters": [
+          {
+            "name": "channel_id",
+            "in": "query",
+            "required": true,
+            "description": "Target ChannelTypeAgentGroup (12) channel ID.",
+            "x-i18n": {
+              "zh": {
+                "description": "目标 ChannelTypeAgentGroup（12）频道 ID。"
+              }
+            },
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          },
+          {
+            "name": "channel_type",
+            "in": "query",
+            "required": true,
+            "description": "Must be 12 (ChannelTypeAgentGroup).",
+            "x-i18n": {
+              "zh": {
+                "description": "必须为 12（ChannelTypeAgentGroup）。"
+              }
+            },
+            "schema": {
+              "type": "integer",
+              "const": 12
+            }
+          },
+          {
+            "name": "after_uid",
+            "in": "query",
+            "required": false,
+            "description": "Exclusive UID cursor from the previous page's next_cursor; takes precedence over cursor.",
+            "x-i18n": {
+              "zh": {
+                "description": "上一页 next_cursor 返回的排除边界 UID 游标；优先级高于 cursor。"
+              }
+            },
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Alias for after_uid read only when after_uid is empty.",
+            "x-i18n": {
+              "zh": {
+                "description": "after_uid 的别名，仅在 after_uid 为空时读取。"
+              }
+            },
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum members returned per page (0 uses default 100; negative values or values above 256 return 400).",
+            "x-i18n": {
+              "zh": {
+                "description": "每页最多返回的成员数（0 使用默认 100，超过 256 或负数返回 400）。"
+              }
+            },
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 256
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated AgentGroup members and active policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelMembersPageResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter or channel_type != 12",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentGroupError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "AgentGroup channel not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentGroupError"
+                }
+              }
+            }
           },
           "503": {
             "$ref": "#/components/responses/MaintenanceUnavailable"
@@ -2553,6 +2789,16 @@
           }
         }
       },
+      "ChannelMemberAttributes": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ChannelMemberAttributesRequest"
+            }
+          }
+        }
+      },
       "TemporarySubscribers": {
         "required": true,
         "content": {
@@ -3380,6 +3626,16 @@
           "allow_stranger": {
             "type": "integer",
             "default": 0
+          },
+          "agent_group_policy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentGroupPolicyRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -3448,6 +3704,25 @@
             "items": {
               "type": "string"
             }
+          },
+          "agent_group_policy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentGroupPolicyRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "member_specs": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AgentGroupMemberSpecRequest"
+            }
           }
         },
         "allOf": [
@@ -3496,8 +3771,7 @@
         "type": "object",
         "additionalProperties": true,
         "required": [
-          "channel_id",
-          "subscribers"
+          "channel_id"
         ],
         "properties": {
           "channel_id": {
@@ -3535,8 +3809,29 @@
               "minLength": 1,
               "pattern": "\\S"
             }
+          },
+          "member_specs": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AgentGroupMemberSpecRequest"
+            }
           }
-        }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "subscribers"
+            ]
+          },
+          {
+            "required": [
+              "member_specs"
+            ]
+          }
+        ]
       },
       "ChannelSubscriberRemoveRequest": {
         "type": "object",
@@ -3577,6 +3872,15 @@
               "type": "string",
               "minLength": 1,
               "pattern": "\\S"
+            }
+          },
+          "member_specs": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AgentGroupMemberSpecRequest"
             }
           }
         }
@@ -3930,6 +4234,16 @@
             "type": "integer",
             "default": 0,
             "description": "Any non-zero value means true."
+          },
+          "agent_routing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentRoutingRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -4227,6 +4541,21 @@
             "type": "null",
             "deprecated": true,
             "description": "Only absent or null is accepted."
+          },
+          "wake_uids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "wake_all": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         }
       },
@@ -4700,6 +5029,15 @@
             "items": {
               "$ref": "#/components/schemas/LegacyMessageEventKeyMeta"
             }
+          },
+          "finish_wake_uids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "finish_wake_all": {
+            "type": "boolean"
           }
         }
       },
@@ -4843,6 +5181,16 @@
                 "description": "服务端修改时间，Unix 毫秒；不改变原消息排序。"
               }
             }
+          },
+          "agent_routing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LegacyAgentRoutingResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -5864,6 +6212,16 @@
                 "description": "服务端修改时间，Unix 毫秒；不改变原消息排序。"
               }
             }
+          },
+          "agent_routing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LegacyAgentRoutingResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -6449,6 +6807,318 @@
             "items": {
               "$ref": "#/components/schemas/ChannelThreadSummaryResponse"
             }
+          }
+        }
+      },
+      "AgentGroupPolicyRequest": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "max_consecutive_agent_turns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 64
+          },
+          "max_hop_depth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 64
+          }
+        }
+      },
+      "AgentGroupMemberSpecRequest": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "uid"
+        ],
+        "properties": {
+          "uid": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "human",
+              "coordinator",
+              "agent",
+              "observer",
+              ""
+            ]
+          },
+          "actor_kind": {
+            "type": "string",
+            "enum": [
+              "human",
+              "agent",
+              ""
+            ]
+          },
+          "wake_mode": {
+            "type": "string",
+            "enum": [
+              "always",
+              "targeted",
+              ""
+            ]
+          },
+          "read_only": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "ChannelMemberAttrUpdateItemRequest": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "uid"
+        ],
+        "properties": {
+          "uid": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "actor_kind": {
+            "type": "string",
+            "enum": [
+              "human",
+              "agent",
+              ""
+            ]
+          },
+          "wake_mode": {
+            "type": "string",
+            "enum": [
+              "always",
+              "targeted",
+              ""
+            ]
+          },
+          "read_only": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "ChannelMemberAttributesRequest": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "channel_id",
+          "channel_type",
+          "updates"
+        ],
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!.*[#@])(?=.*\\S).+$"
+          },
+          "channel_type": {
+            "type": "integer",
+            "const": 12
+          },
+          "updates": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/ChannelMemberAttrUpdateItemRequest"
+            },
+            "maxItems": 200
+          }
+        }
+      },
+      "AgentRoutingRequest": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "wake_uids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "maxItems": 64,
+            "items": {
+              "type": "string"
+            }
+          },
+          "wake_all": {
+            "type": "boolean"
+          },
+          "trace_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "causation_msg_id": {
+            "type": "string"
+          },
+          "hop_depth": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 64
+          }
+        }
+      },
+      "AgentGroupPolicyResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "max_consecutive_agent_turns",
+          "max_hop_depth",
+          "policy_version"
+        ],
+        "properties": {
+          "max_consecutive_agent_turns": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "max_hop_depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "policy_version": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        }
+      },
+      "AgentGroupMemberResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "uid",
+          "actor_kind",
+          "wake_mode",
+          "read_only",
+          "attr_version"
+        ],
+        "properties": {
+          "uid": {
+            "type": "string"
+          },
+          "actor_kind": {
+            "type": "string",
+            "enum": [
+              "human",
+              "agent"
+            ]
+          },
+          "wake_mode": {
+            "type": "string",
+            "enum": [
+              "always",
+              "targeted"
+            ]
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "attr_version": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        }
+      },
+      "ChannelMembersPageResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "channel_id",
+          "channel_type",
+          "agent_group_policy",
+          "members",
+          "next_cursor",
+          "has_more"
+        ],
+        "properties": {
+          "channel_id": {
+            "type": "string"
+          },
+          "channel_type": {
+            "type": "integer",
+            "const": 12
+          },
+          "agent_group_policy": {
+            "$ref": "#/components/schemas/AgentGroupPolicyResponse"
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentGroupMemberResponse"
+            }
+          },
+          "next_cursor": {
+            "type": "string"
+          },
+          "has_more": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AgentGroupError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "msg",
+          "status"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          }
+        }
+      },
+      "LegacyAgentRoutingResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "hop_depth"
+        ],
+        "properties": {
+          "wake_uids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "wake_all": {
+            "type": "boolean"
+          },
+          "trace_id": {
+            "type": "string"
+          },
+          "causation_msg_id": {
+            "type": "string"
+          },
+          "hop_depth": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 64
           }
         }
       }

@@ -17,6 +17,7 @@ description: 按在线、离线、压测、迁移和诊断目标选择工具，�
   <Card title="验证负载" description="wkcli bench：隔离集群中的真实流量。" href="/zh/server/tools/wkbench" />
   <Card title="迁移原版 v2" description="wkcli migrate：冷备迁入全新离线 v3 目录。" href="/zh/server/operations/v2-to-v3-migration" />
   <Card title="有界诊断" description="关联日志、指标、Top 与限量 pprof。" href="/zh/server/tools/diagnostics" />
+  <Card title="接入外部 AI Agent" description="wkagentmcp：将外部 MCP 客户端桥接入 AgentGroup（12）。" href="/zh/server/tools/wkagentmcp" />
   <Card title="按现象排查" description="从当前症状选择第一项检查。" href="/zh/server/operations/troubleshooting" />
 </Cards>
 
@@ -34,6 +35,7 @@ WuKongIM 使用统一运维工具 `wkcli`，通过子命令区分操作目标：
 | 验证协议流量、容量假设和回归门槛 | [wkcli bench](/zh/server/tools/wkbench) | 产生真实连接、频道、用户和消息 | 无界生产压测或通用容量数字 |
 | 将原版 v2 停机备份迁入全新 v3 集群 | [wkcli migrate](/zh/server/operations/v2-to-v3-migration) | 读取冷备并写入全新离线目标目录 | 原地升级或在线增量同步 |
 | 关联日志、指标、Top、诊断事件与 pprof | [诊断能力](/zh/server/tools/diagnostics) | 默认只读；pprof 是有界的主动观察 | 自动修复、任意命令或任意查询 |
+| 将外部 AI Agent 接入 AgentGroup（12） | [wkagentmcp](/zh/server/tools/wkagentmcp) | 默认仅消息与读工具；拓扑写工具需显式开启 `--enable-admin-tools` | 替代集群运维诊断 Operations MCP 或直接暴露公网 |
 
 </details>
 

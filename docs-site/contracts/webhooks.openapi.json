@@ -3,11 +3,11 @@
   "info": {
     "title": "WuKongIM Outbound Webhooks",
     "version": "3.0.0-beta-snapshot",
-    "description": "Synchronous before-send admission and three asynchronous notification events.",
+    "description": "Synchronous before-send admission and five asynchronous notification events (three default plus two opt-in).",
     "x-i18n": {
       "zh": {
         "title": "WuKongIM 出站 Webhook",
-        "description": "同步发送前准入与三个异步通知事件。"
+        "description": "同步发送前准入与五个异步通知事件（三个默认与两个按需启用）。"
       }
     }
   },
@@ -262,6 +262,67 @@
         }
       }
     },
+    "agent.loop_limit": {
+      "post": {
+        "operationId": "onAgentLoopLimit",
+        "summary": "Receive AgentGroup anti-loop alerts (opt-in)",
+        "description": "Opt-in rate-limited alert when an AgentGroup (12) or derived Thread hits the anti-loop guard; enable explicitly in webhook.focus_events.",
+        "x-i18n": {
+          "zh": {
+            "summary": "接收 AgentGroup 防循环护栏告警（按需启用）",
+            "description": "AgentGroup（12）或派生 Thread 触发防循环护栏时发出的限频告警；需在 webhook.focus_events 中显式开启。"
+          }
+        },
+        "tags": [
+          "Messages"
+        ],
+        "security": [],
+        "x-wukongim-delivery": "best-effort-memory-queue",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentLoopLimitEvent"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookTimestampHeader"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookSignatureHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentLoopLimitWebhook"
+              },
+              "example": {
+                "event": "agent.loop_limit",
+                "channel_id": "swarm-room-1",
+                "channel_type": 12,
+                "parent_channel_id": "swarm-room-1",
+                "parent_channel_type": 12,
+                "from_uid": "agent_reviewer",
+                "consecutive_agent_turns": 6,
+                "effective_hop": 6,
+                "max_consecutive_agent_turns": 6,
+                "max_hop_depth": 6,
+                "trace_id": "trace-demo-01",
+                "occurred_at_ms": 1785398460456
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/RetryableFailure"
+          }
+        }
+      }
+    },
     "msg.before_send": {
       "post": {
         "operationId": "onMessageBeforeSend",
@@ -378,6 +439,15 @@
         "schema": {
           "type": "string",
           "const": "user.session.status"
+        }
+      },
+      "AgentLoopLimitEvent": {
+        "name": "event",
+        "in": "query",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "const": "agent.loop_limit"
         }
       },
       "WebhookTimestampHeader": {
@@ -653,6 +723,82 @@
             "type": "integer",
             "format": "int64",
             "description": "Owner-local Unix timestamp in milliseconds."
+          }
+        }
+      },
+      "AgentLoopLimitWebhook": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "event",
+          "channel_id",
+          "channel_type",
+          "parent_channel_id",
+          "parent_channel_type",
+          "from_uid",
+          "consecutive_agent_turns",
+          "effective_hop",
+          "max_consecutive_agent_turns",
+          "max_hop_depth",
+          "occurred_at_ms"
+        ],
+        "properties": {
+          "event": {
+            "type": "string",
+            "const": "agent.loop_limit"
+          },
+          "channel_id": {
+            "type": "string",
+            "description": "Channel ID that hit the anti-loop guard (an AgentGroup or derived Thread ID)."
+          },
+          "channel_type": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "parent_channel_id": {
+            "type": "string",
+            "description": "Owning AgentGroup channel ID (equal to channel_id when not in a Thread)."
+          },
+          "parent_channel_type": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "from_uid": {
+            "type": "string",
+            "description": "Agent UID whose send was rejected with ReasonAgentLoopLimitExceeded (31)."
+          },
+          "consecutive_agent_turns": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "effective_hop": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "max_consecutive_agent_turns": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "max_hop_depth": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "trace_id": {
+            "type": "string",
+            "description": "Optional agent_routing trace_id when supplied on the rejected message."
+          },
+          "occurred_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in milliseconds when the guard triggered."
           }
         }
       },

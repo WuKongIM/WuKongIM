@@ -117,6 +117,7 @@ export const productHTTPParameterExplanations = {
     ChannelSubscriberAdd: explanation('要添加或替换的普通订阅者。', 'Ordinary subscribers to add or replace.'),
     ChannelSubscriberRemove: explanation('要移除的普通订阅者。', 'Ordinary subscribers to remove.'),
     NonPersonChannelKey: explanation('要清空订阅者的非个人 Channel Key。', 'Non-person Channel key whose subscribers are cleared.'),
+    ChannelMemberAttributes: explanation('要批量更新的 AgentGroup（12）成员正交属性变更列表。', 'Batch of orthogonal member-attribute updates for an AgentGroup (12) channel.'),
     TemporarySubscribers: explanation('临时 Channel ID 与替换后的 UID 集合。', 'Temporary Channel ID and replacement UID set.'),
     ChannelMembers: explanation('要添加或移除的拒绝列表成员。', 'Denylist members to add or remove.'),
     ChannelMemberSet: explanation('要写入的完整允许列表或拒绝列表快照。', 'Complete allowlist or denylist snapshot to write.'),
@@ -184,6 +185,7 @@ export const productHTTPParameterExplanations = {
         disband: compatibilityFlag('终态解散', 'Terminal-disband'),
         send_ban: explanation('可选严格 0/1 发送限制；省略或 null 保留原值，显式 0 清除。', 'Optional strict 0/1 send restriction; omission or null preserves the current value, explicit 0 clears it.'),
         allow_stranger: compatibilityFlag('允许陌生人发送', 'Allow-stranger'),
+        agent_group_policy: explanation('可选 AgentGroup（12）防循环策略；仅适用于 channel_type=12，省略或 null 保留当前策略。', 'Optional AgentGroup (12) anti-loop policy; valid only for channel_type=12, and omitted or null preserves the current policy.'),
       },
     },
     ChannelUpsertRequest: {
@@ -196,8 +198,10 @@ export const productHTTPParameterExplanations = {
         disband: compatibilityFlag('终态解散', 'Terminal-disband'),
         send_ban: explanation('可选严格 0/1 发送限制；省略或 null 保留原值，显式 0 清除。', 'Optional strict 0/1 send restriction; omission or null preserves the current value, explicit 0 clears it.'),
         allow_stranger: compatibilityFlag('允许陌生人发送', 'Allow-stranger'),
+        agent_group_policy: explanation('可选 AgentGroup（12）防循环策略（max_consecutive_agent_turns、max_hop_depth）；省略或 null 保留默认/当前值。', 'Optional AgentGroup (12) anti-loop policy (max_consecutive_agent_turns, max_hop_depth); omitted or null preserves defaults or current values.'),
         reset: compatibilityFlag('订阅者快照替换', 'Subscriber-snapshot replacement'),
         subscribers: explanation('要添加的普通订阅者 UID；可省略、为空或为 null，个人 Channel 不允许非空列表，入口不校验元素。', 'Ordinary subscriber UIDs to add; it may be omitted, empty, or null, a person Channel rejects a non-empty list, and elements are not validated at entry.'),
+        member_specs: explanation('可选 AgentGroup（12）结构化成员列表（支持 role 预设或显式 actor_kind/wake_mode/read_only）；与 subscribers 中出现重复 UID 时返回 400。', 'Optional structured AgentGroup (12) member specs (role preset or explicit actor_kind/wake_mode/read_only); overlapping UIDs with subscribers return 400.'),
       },
     },
     WeakChannelKeyRequest: {
@@ -215,6 +219,7 @@ export const productHTTPParameterExplanations = {
         reset: compatibilityFlag('订阅者快照替换', 'Subscriber-snapshot replacement'),
         temp_subscriber: explanation('已废弃的临时订阅者标志；值 1 会被拒绝，其他值被忽略。', 'Deprecated temporary-subscriber flag; value 1 is rejected and every other value is ignored.'),
         subscribers: explanation('一个或多个要添加的非空白订阅者 UID。', 'One or more non-blank subscriber UIDs to add.'),
+        member_specs: explanation('可选 AgentGroup（12）结构化成员规格列表，添加成员时同步写入正交属性。', 'Optional structured AgentGroup (12) member specs writing orthogonal attributes alongside subscriber addition.'),
       },
     },
     ChannelSubscriberRemoveRequest: {
@@ -225,6 +230,51 @@ export const productHTTPParameterExplanations = {
         reset: explanation('兼容接收的整数标志；当前移除操作不会使用它。', 'Integer flag accepted for compatibility but not used by the removal operation.'),
         temp_subscriber: explanation('兼容接收但被忽略的旧临时订阅者标志。', 'Legacy temporary-subscriber flag accepted and ignored for compatibility.'),
         subscribers: explanation('一个或多个要移除的非空白订阅者 UID。', 'One or more non-blank subscriber UIDs to remove.'),
+        member_specs: explanation('共用请求 DTO 兼容接收的字段；移除订阅者操作忽略此字段。', 'Accepted on the shared Go request DTO for compatibility and ignored during subscriber removal.'),
+      },
+    },
+    AgentGroupPolicyRequest: {
+      description: explanation('AgentGroup（12）防循环护栏策略参数；合法范围为 1–64，省略或 null 保持默认值（16 / 16）或当前值。', 'AgentGroup (12) anti-loop guard policy parameters; valid range is 1–64, and omitted or null preserves defaults (16 / 16) or current values.'),
+      properties: {
+        max_consecutive_agent_turns: explanation('连续 Agent 发言轮次上限（1–64，默认 16；超出上限拒绝并返回 ReasonAgentLoopLimitExceeded=31）。', 'Maximum consecutive agent turns before soft-freeze (1–64, default 16; exceeding returns ReasonAgentLoopLimitExceeded=31).'),
+        max_hop_depth: explanation('单条因果链允许的最大 Agent 接力跳数（1–64，默认 16）。', 'Maximum agent relay hop depth along one causal chain (1–64, default 16).'),
+      },
+    },
+    AgentGroupMemberSpecRequest: {
+      description: explanation('AgentGroup（12）成员规格；可使用 role 预设（human/coordinator/agent/observer）或显式指定正交属性。', 'AgentGroup (12) member specification supporting role presets (human/coordinator/agent/observer) or explicit orthogonal attributes.'),
+      properties: {
+        uid: explanation('成员非空白 UID。', 'Non-blank member UID.'),
+        role: explanation('可选预设角色别名（human、coordinator、agent、observer），由显式属性覆盖。', 'Optional preset role alias (human, coordinator, agent, observer) overridden by explicit attributes.'),
+        actor_kind: explanation('不可变参与者类别（human 或 agent）；省略且无 role 时默认为 human。', 'Immutable actor category (human or agent); defaults to human when omitted without a role.'),
+        wake_mode: explanation('在线选择性唤醒模式（always 或 targeted）。', 'Online selective-wakeup mode (always or targeted).'),
+        read_only: explanation('是否只读禁言（true 拒绝发送，false 允许发送）。', 'Whether this member is read-only (true blocks sending; false allows sending).'),
+      },
+    },
+    ChannelMemberAttrUpdateItemRequest: {
+      description: explanation('单个 AgentGroup（12）成员的正交属性增量更新项。', 'Orthogonal attribute patch item for one existing AgentGroup (12) member.'),
+      properties: {
+        uid: explanation('要更新的现有成员 UID。', 'Existing member UID to update.'),
+        actor_kind: explanation('可选校验字段；若提供且与当前值不同会返回 409 actor_kind_immutable。', 'Optional validation field; supplying a value different from the existing actor_kind returns 409 actor_kind_immutable.'),
+        wake_mode: explanation('要更新的唤醒模式（always 或 targeted）；留空保持原值。', 'Updated wakeup mode (always or targeted); empty preserves the current value.'),
+        read_only: explanation('要更新的只读开关；省略或 null 保持原值。', 'Updated read-only switch; omitted or null preserves the current value.'),
+      },
+    },
+    ChannelMemberAttributesRequest: {
+      description: explanation('AgentGroup（12）成员属性批量更新请求参数（单批 1–200 项）。', 'Batch member-attribute patch parameters for an AgentGroup (12) channel (1–200 updates per batch).'),
+      properties: {
+        channel_id: explanation('目标非空白 AgentGroup 频道 ID；不得包含 # 或 @。', 'Target non-blank AgentGroup channel ID; must not contain # or @.'),
+        channel_type: explanation('必须为 12（ChannelTypeAgentGroup）。', 'Must be 12 (ChannelTypeAgentGroup).'),
+        updates: explanation('1–200 条成员属性更新项；目标成员必须已存在。', '1–200 member-attribute patch items; every target UID must already be a member.'),
+      },
+    },
+    AgentRoutingRequest: {
+      description: explanation('可选的 AgentGroup（12）与派生 Thread 选择性唤醒及因果链元数据。', 'Optional selective-wakeup and causal-chain routing metadata for AgentGroup (12) and derived Threads.'),
+      properties: {
+        wake_uids: explanation('精确唤醒的目标成员 UID 列表（最多 64 个，去重）。', 'Targeted member UIDs to wake for this message (at most 64, deduplicated).'),
+        wake_all: explanation('是否唤醒全部成员；仅人类成员或受信后端可开启，客户端 Agent 发送会被拒绝。', 'Whether to wake all members; allowed for human senders or trusted backends, rejected for client agent senders.'),
+        trace_id: explanation('可选分布式链路追踪 ID（最长 128 字节）。', 'Optional distributed trace identifier (up to 128 bytes).'),
+        causation_msg_id: explanation('可选正整数触发消息 ID（十进制字符串），用于串联 Agent 接力因果链。', 'Optional strictly positive decimal causation message ID linking an agent relay chain.'),
+        hop_depth: explanation('可选调用方声明跳数（0–64）；服务端仍以链内权威计数与 max_hop_depth 为准。', 'Optional caller-reported hop depth (0–64); the server enforces authoritative chain counters against max_hop_depth.'),
       },
     },
     NonPersonChannelKeyRequest: {
@@ -288,6 +338,7 @@ export const productHTTPParameterExplanations = {
         header: explanation('可选兼容 Header 标志；可为对象、null 或省略。', 'Optional compatibility header flags; it may be an object, null, or omitted.'),
         no_persist: explanation('顶层兼容标志；非 0 表示不持久化，并与 header.no_persist 执行逻辑或。', 'Top-level compatibility flag; non-zero means non-durable and is ORed with header.no_persist.'),
         sync_once: explanation('顶层兼容标志；非 0 表示一次性命令消息，并与 header.sync_once 执行逻辑或。', 'Top-level compatibility flag; non-zero means a one-shot command message and is ORed with header.sync_once.'),
+        agent_routing: explanation('可选 AgentGroup（12）及派生 Thread 的选择性唤醒与因果链路由元数据；省略或 null 使用默认行为。', 'Optional AgentGroup (12) and derived Thread selective-wakeup and causal-chain metadata; omitted or null uses default behavior.'),
       },
     },
     MessageEventSyncRequest: {
@@ -348,6 +399,8 @@ export const productHTTPParameterExplanations = {
         occurred_at: explanation('调用方提供的事件发生时间整数；入口不解释时间单位。', 'Caller-supplied integer event time; the entry does not interpret its unit.'),
         payload: explanation('任意 JSON 事件 Payload；服务端按原始 JSON 字节传给事件存储。', 'Arbitrary JSON event payload passed to event storage as raw JSON bytes.'),
         headers: explanation('预留字段；只能省略或传 null，任何非 null JSON 值都会被拒绝。', 'Reserved field; it must be omitted or null, and every non-null JSON value is rejected.'),
+        wake_uids: explanation('可选接力唤醒目标 UID 列表；仅在 AgentGroup（12）或派生 Thread 的 stream.finish 事件生效，用于流式回复完成后唤醒下一个 Agent。', 'Optional handoff wakeup UIDs; valid only on stream.finish events in AgentGroup (12) or derived Threads to wake downstream agents upon completion.'),
+        wake_all: explanation('可选全员唤醒开关；仅在 stream.finish 事件上由受信后端使用，广播唤醒所有符合条件的成员。', 'Optional broadcast wakeup switch; valid only on trusted-backend stream.finish events to wake all eligible members.'),
       },
     },
     MessageSyncRequest: {
@@ -490,6 +543,43 @@ export const productHTTPParameterExplanations = {
         uid,
       },
     },
+    AgentGroupPolicyResponse: {
+      description: explanation('当前生效的 AgentGroup（12）防循环策略及版本号。', 'Active AgentGroup (12) anti-loop policy and monotonic version.'),
+      properties: {
+        max_consecutive_agent_turns: explanation('生效的连续 Agent 轮次上限。', 'Active maximum consecutive agent turns.'),
+        max_hop_depth: explanation('生效的最大因果接力跳数。', 'Active maximum causal relay hop depth.'),
+        policy_version: explanation('策略每次变更单调递增的版本号。', 'Version incremented monotonically on each policy change.'),
+      },
+    },
+    AgentGroupMemberResponse: {
+      description: explanation('AgentGroup（12）成员的正交属性快照。', 'Orthogonal attribute snapshot for one AgentGroup (12) member.'),
+      properties: {
+        uid: explanation('成员 UID。', 'Member UID.'),
+        actor_kind: explanation('不可变参与者类别（human 或 agent）。', 'Immutable actor category (human or agent).'),
+        wake_mode: explanation('当前在线选择性唤醒模式（always 或 targeted）。', 'Current online selective-wakeup mode (always or targeted).'),
+        read_only: explanation('当前是否只读禁言。', 'Whether the member is currently read-only.'),
+        attr_version: explanation('成员属性每次变更单调递增的版本号。', 'Version incremented monotonically on each member-attribute update.'),
+      },
+    },
+    ChannelMembersPageResponse: {
+      description: explanation('AgentGroup（12）成员与防循环策略游标分页响应。', 'Cursor-paginated AgentGroup (12) members and active anti-loop policy response.'),
+      properties: {
+        channel_id: explanation('目标 AgentGroup 频道 ID。', 'Target AgentGroup channel ID.'),
+        channel_type: explanation('固定为 12（ChannelTypeAgentGroup）。', 'Fixed to 12 (ChannelTypeAgentGroup).'),
+        agent_group_policy: explanation('该频道当前生效的防循环策略。', 'Active anti-loop policy for this channel.'),
+        members: explanation('当前页按 UID 字典序返回的成员属性列表。', 'Current page of members ordered lexicographically by UID.'),
+        next_cursor: explanation('下一页 after_uid 游标；无更多页时为空字符串。', 'Next-page after_uid cursor; empty when no further pages exist.'),
+        has_more: explanation('true 表示仍有后续页可继续拉取。', 'true when additional member pages remain.'),
+      },
+    },
+    AgentGroupError: {
+      description: explanation('AgentGroup 校验或状态冲突返回的结构化错误体。', 'Structured error body returned for AgentGroup validation or state conflicts.'),
+      properties: {
+        code: explanation('稳定机器错误码（如 invalid_request、member_not_found、actor_kind_immutable、member_limit_exceeded）。', 'Stable machine error code (such as invalid_request, member_not_found, actor_kind_immutable, member_limit_exceeded).'),
+        msg: explanation('供人诊断的错误说明。', 'Human-readable error description.'),
+        status: explanation('与 HTTP 状态码一致的应用层状态数值。', 'Application status code matching the HTTP status.'),
+      },
+    },
     SendMessageResponse: {
       description: explanation('消息发送传输完成响应；仍需检查 reason。', 'Completed message-send transport response; reason still requires inspection.'),
       properties: {
@@ -561,7 +651,19 @@ export const productHTTPParameterExplanations = {
         last_msg_event_seq: explanation('所有 lane 中最新的事件序号。', 'Latest event sequence across all lanes.'),
         event_count: explanation('事件总数。', 'Total event count.'),
         open_event_count: explanation('仍未结束的事件 lane 数量。', 'Number of event lanes still open.'),
+        finish_wake_uids: explanation('stream.finish 终态移交时保存的定向唤醒 UID 列表（仅 AgentGroup/Thread 存在时返回）。', 'Targeted wakeup UIDs recorded on stream.finish handoff (present for AgentGroup/Thread streams when set).'),
+        finish_wake_all: explanation('stream.finish 终态移交时是否开启了全员唤醒（仅 AgentGroup/Thread 存在时返回）。', 'Whether stream.finish handoff requested broadcast wakeup (present for AgentGroup/Thread streams when set).'),
         events: explanation('按事件 lane 返回的摘要。', 'Per-lane event summaries.'),
+      },
+    },
+    LegacyAgentRoutingResponse: {
+      description: explanation('随消息持久化的 AgentGroup（12）选择性唤醒与因果链路由元数据。', 'Persisted AgentGroup (12) selective-wakeup and causal-chain routing metadata returned on synced messages.'),
+      properties: {
+        wake_uids: explanation('定向唤醒的目标成员 UID 列表。', 'Targeted member UIDs woken by this message.'),
+        wake_all: explanation('是否开启了全员唤醒。', 'Whether broadcast wakeup was requested.'),
+        trace_id: explanation('可选分布式链路追踪 ID。', 'Optional distributed trace identifier.'),
+        causation_msg_id: explanation('可选触发消息的十进制正整数 ID。', 'Optional decimal positive causation message ID.'),
+        hop_depth: explanation('服务端记录的权威接力跳数（0–64，人类发送为 0）。', 'Server-authoritative relay hop depth (0–64; 0 for human sends).'),
       },
     },
     LegacyMessageEventSyncHint: {
@@ -593,6 +695,7 @@ export const productHTTPParameterExplanations = {
         expire: explanation('消息过期秒数；0 表示未设置。', 'Message expiration in seconds; 0 means unset.'),
         timestamp: explanation('服务端旧式秒级时间戳。', 'Legacy server timestamp in seconds.'),
         payload: explanation('Base64 编码消息 Payload；可能为 null。', 'Base64-encoded message payload; it may be null.'),
+        agent_routing: explanation('可选的 AgentGroup（12）持久化选择性唤醒与因果链元数据；非 AgentGroup 消息或无路由元数据时省略。', 'Optional persisted AgentGroup (12) selective-wakeup and causal-chain metadata; omitted when absent.'),
       },
     },
     ChannelMessageSyncResponse: {
@@ -683,6 +786,7 @@ export const productHTTPParameterExplanations = {
         from_uid: explanation('消息发送者 UID。', 'Message sender UID.'),
         server_timestamp_ms: explanation('服务端毫秒时间戳。', 'Server timestamp in milliseconds.'),
         payload: explanation('Base64 编码消息 Payload；可能为 null。', 'Base64-encoded message payload; it may be null.'),
+        agent_routing: explanation('可选的 AgentGroup（12）持久化选择性唤醒与因果链元数据；非 AgentGroup 消息或无路由元数据时省略。', 'Optional persisted AgentGroup (12) selective-wakeup and causal-chain metadata; omitted when absent.'),
       },
     },
     ConversationSyncLegacyItem: {

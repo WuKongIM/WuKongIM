@@ -178,12 +178,12 @@ function jsonFieldsForStruct(file: string, typeName: string, seen = new Set<stri
 }
 
 describe('complete WuKongIM HTTP API OpenAPI contract', () => {
-  test('matches all and only the 49 runtime WuKongIM HTTP API registrations', async () => {
+  test('matches all and only the 51 runtime WuKongIM HTTP API registrations', async () => {
     const registered = await registeredProductOperations();
     const contracted = operationKeys().sort();
 
-    expect(registered).toHaveLength(49);
-    expect(contracted).toHaveLength(49);
+    expect(registered).toHaveLength(51);
+    expect(contracted).toHaveLength(51);
     expect(contracted).toEqual(registered);
   });
 
@@ -415,6 +415,7 @@ describe('complete WuKongIM HTTP API OpenAPI contract', () => {
       ['WeakChannelKeyRequest', 'channel_management.go', 'channelKeyRequest'],
       ['ChannelSubscriberAddRequest', 'channel_management.go', 'channelSubscriberRequest'],
       ['ChannelSubscriberRemoveRequest', 'channel_management.go', 'channelSubscriberRequest'],
+      ['ChannelMemberAttributesRequest', 'channel_management.go', 'channelMemberAttributesRequest'],
       ['NonPersonChannelKeyRequest', 'channel_management.go', 'channelKeyRequest'],
       ['TemporarySubscriberSetRequest', 'channel_management.go', 'tmpChannelSubscriberRequest'],
       ['ChannelMemberMutationRequest', 'channel_management.go', 'channelMemberRequest'],
@@ -534,6 +535,10 @@ describe('complete WuKongIM HTTP API OpenAPI contract', () => {
       'RouteBatchItem',
       'UserOnlineStatus',
       'ChannelMember',
+      'AgentGroupPolicyResponse',
+      'AgentGroupMemberResponse',
+      'ChannelMembersPageResponse',
+      'AgentGroupError',
       'SendMessageResponse',
       'SendError',
       'RetryRequiredError',
@@ -546,6 +551,7 @@ describe('complete WuKongIM HTTP API OpenAPI contract', () => {
       'LegacyMessageEventKeyMeta',
       'LegacyMessageEventMeta',
       'LegacyMessageEventSyncHint',
+      'LegacyAgentRoutingResponse',
       'LegacyMessage',
       'UpdatedMessage',
       'MessageUpdateResult',

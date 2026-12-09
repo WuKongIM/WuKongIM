@@ -3,7 +3,7 @@ title: Webhook 事件类型
 description: 同步发送前回调与异步通知的触发条件、批次及用途。
 ---
 
-异步通知运行时支持以下四个事件。`focus_events` 为空数组时默认启用前三个兼容事件（`msg.notify`、`msg.offline`、`user.onlinestatus`）；`user.session.status` 为显式按需启用事件，只有被明确写入 `focus_events` 时才会投递。
+异步通知运行时支持以下五个事件。`focus_events` 为空数组时默认启用前三个兼容事件（`msg.notify`、`msg.offline`、`user.onlinestatus`）；`user.session.status` 与 `agent.loop_limit` 为显式按需启用事件，只有被明确写入 `focus_events` 时才会投递。
 
 | 事件 | 触发边界 | 请求体 / 默认批次 |
 | --- | --- | --- |
@@ -11,6 +11,7 @@ description: 同步发送前回调与异步通知的触发条件、批次及用�
 | `msg.offline` | 合格的持久消息存在无在线路由的接收者时 | 单个扁平对象；UID 每批最多 512 个 |
 | `user.onlinestatus` | UID Owner 当前节点每次活跃会话上线或下线时 | 兼容状态字符串数组；最多 512 条，最多等待 2s |
 | `user.session.status`（按需启用） | 同上，需在 `focus_events` 中显式配置 | 结构化 JSON 对象数组（含断开原因与踢出码）；最多 512 条，最多等待 2s |
+| `agent.loop_limit`（按需启用） | `ChannelTypeAgentGroup`（12）或派生 Thread 触发防循环护栏（返回 `31`）时；每频道限频 | 单个 JSON 告警对象，不批处理 |
 
 `msg.before_send` 是独立启用的同步发送前回调，响应决定放行、修改或拒绝；以下队列和重试语义仅适用于上述异步通知事件。配置、完整请求和失败策略见[发送前业务回调](/zh/guide/integration/webhooks#发送前业务回调)。
 
@@ -36,6 +37,10 @@ description: 同步发送前回调与异步通知的触发条件、批次及用�
 - `user.onlinestatus` 保持 6 段兼容字符串格式；接收端若只关心节点内全部设备离线，判断 `total_online_count == 0` 即可。
 - `user.session.status` 为结构化 JSON 数组，额外提供 `device_id`、`node_id`、`close_reason`、`reason_code`、`reason` 与 `timestamp_ms`，需在 `focus_events` 中显式启用。
 - 需要集群全局在线设备真相时，请调用 Product HTTP `POST /user/onlinestatus`（或 Manager `GET /manager/users/:uid`）。字段格式见[请求结构](/zh/api/webhooks/payloads)。
+
+## `agent.loop_limit`（按需启用）
+
+当 `ChannelTypeAgentGroup`（12）或其派生 Thread（`t1/12/...`）因连续 Agent 轮次或跳数超限拒绝发送并返回 `ReasonAgentLoopLimitExceeded`（31）时，服务端按频道限频发出单个告警对象，用于通知编排层或运营人员介入（由人类成员发言或调整频道策略重置）。需在 `webhook.focus_events` 中显式加入 `"agent.loop_limit"` 启用。
 
 <Callout type="info" title="插件与其他协议">
   Plugin 的 Send/Receive/PersistAfter Hook、集群 RPC 和 benchmark `EVENT` 帧都不是 HTTP Webhook 事件。

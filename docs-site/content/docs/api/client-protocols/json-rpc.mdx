@@ -26,7 +26,7 @@ WebSocket `wsmux` 在首个非空白字节为 `{` 或 `[` 时选择 JSON-RPC，�
 | notification | `recv` / `disconnect` / `event` | 仅解码 | 缺少 frame bridge |
 | response | 任意合法 response | 仅解码为 generic response | 缺少 frame bridge |
 
-CONNACK 与 SENDACK 成功时同时输出 camelCase 与 Android snake_case 字段，客户端可忽略另一套别名；非成功 Reason Code 输出为 JSON-RPC `error`，避免 EasySDK 把失败误判为成功。RECV 是无 ID 的 `recv` notification，始终包含 `header: {}`；有效 JSON 对象 Payload 直接输出对象，非对象字节回退为 Base64。Android `WK_EASYSDK_ANDROID_TAG` README 的普通消息示例仍把已编码的 JSON 消息作为文本字符串传入，协议边界也兼容直接 JSON 对象和 Base64 字符串；服务端对四个固定 profile 的常规 JSON 消息字节都以对象形式输出 RECV。
+CONNACK 与 SENDACK 成功时同时输出 camelCase 与 Android snake_case 字段，客户端可忽略另一套别名；非成功 Reason Code 输出为 JSON-RPC `error`，避免 EasySDK 把失败误判为成功。RECV 是无 ID 的 `recv` notification，始终包含 `header: {}`；有效 JSON 对象 Payload 直接输出对象，非对象字节回退为 Base64。`ChannelTypeAgentGroup`（12）与派生 Thread 的 `send`（兼容 `agentRouting`/`agent_routing`）与 `recv`（输出 `agentRouting`）额外支持选择性唤醒与因果链字段（`wakeUids`/`wakeAll`/`traceId`/`causationMsgId`/`hopDepth`）。Android `WK_EASYSDK_ANDROID_TAG` README 的普通消息示例仍把已编码的 JSON 消息作为文本字符串传入，协议边界也兼容直接 JSON 对象和 Base64 字符串；服务端对四个固定 profile 的常规 JSON 消息字节都以对象形式输出 RECV。
 
 ## 在线流式事件
 

@@ -54,6 +54,30 @@ _openapi:
           subscribers array<`string`> minItems: 1 One or more non-blank
           subscriber UIDs to remove.
 
+          member_specs `array | null` — Accepted on the shared Go request DTO
+          for compatibility and ignored during subscriber removal.
+
+          AgentGroupMemberSpecRequest
+
+          AgentGroup (12) member specification supporting role presets
+          (human/coordinator/agent/observer) or explicit orthogonal attributes.
+
+          uid `string` minLength: 1; pattern: `\S` Non-blank member UID.
+
+          role `string` enum: `"human"`, `"coordinator"`, `"agent"`,
+          `"observer"`, `""` Optional preset role alias (human, coordinator,
+          agent, observer) overridden by explicit attributes.
+
+          actor_kind `string` enum: `"human"`, `"agent"`, `""` Immutable actor
+          category (human or agent); defaults to human when omitted without a
+          role.
+
+          wake_mode `string` enum: `"always"`, `"targeted"`, `""` Online
+          selective-wakeup mode (always or targeted).
+
+          read_only `boolean | null` — Whether this member is read-only (true
+          blocks sending; false allows sending).
+
           200 Mutation accepted
 
           StatusEnvelope

@@ -454,6 +454,7 @@ describe('protocol surface contracts', () => {
       { name: 'msg.offline', body: 'offline-message-object' },
       { name: 'user.onlinestatus', body: 'status-string-array' },
       { name: 'user.session.status', body: 'session-status-array' },
+      { name: 'agent.loop_limit', body: 'agent-loop-limit-object' },
       { name: 'msg.before_send', body: 'before-send-object' },
     ]);
     expect(webhookDeliveryDefaults).toEqual({

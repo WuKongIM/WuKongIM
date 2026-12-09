@@ -499,10 +499,10 @@ export async function checkStaticOutput() {
     webhooksOpenAPI['x-wukongim-scope'] !== 'outbound-webhooks-beta' ||
     Object.keys(webhooksOpenAPI.paths ?? {}).length !== 0 ||
     Object.keys(webhooksOpenAPI.webhooks ?? {}).sort().join('\n') !==
-      ['msg.before_send', 'msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status'].join('\n') ||
+      ['agent.loop_limit', 'msg.before_send', 'msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status'].join('\n') ||
     Object.values(webhooksOpenAPI.webhooks ?? {}).some((item) => !item.post)
   ) {
-    throw new Error('Webhook OpenAPI must use exactly five top-level webhooks');
+    throw new Error('Webhook OpenAPI must use exactly six top-level webhooks');
   }
 
   const jsonRPCSchema = JSON.parse(
@@ -779,8 +779,8 @@ export async function checkStaticOutput() {
       'operations-http/metrics': ['/metrics', 'Prometheus'],
       'operations-http/read-only': ['/top/v1/snapshot', '/debug/', '/bench/v1/', '/debug/diagnostics/send-attempts/query'],
       'operations-http/stability': ['auth_on=false', 'Manager', 'Node transport'],
-      'webhooks/events': ['msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status'],
-      'webhooks/payloads': ['message_idstr', 'compress_to_uids', 'msg.notify', 'user.session.status'],
+      'webhooks/events': ['msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status', 'agent.loop_limit'],
+      'webhooks/payloads': ['message_idstr', 'compress_to_uids', 'msg.notify', 'user.session.status', 'agent.loop_limit'],
       'webhooks/reliability-and-security': ['HTTP `200`', 'X-WK-Timestamp', 'X-WK-Signature'],
       'specifications/openapi': [
         '/contracts/product-http.openapi.json',
@@ -791,7 +791,7 @@ export async function checkStaticOutput() {
         '/contracts/json-rpc.experimental.schema.json',
         'Experimental',
       ],
-      'interface-inventory': ['113', String(nodeTransportServices.length), 'message_event_delivery', 'slot_message_updates', 'node_message_updates', 'node_permission_metadata_batch', 'node_runtime_metadata_batch', 'message_update_hint', 'slot_identity_metadata', 'manager_node_config_document', 'slot_mqtt_metadata', 'mqtt_owner', 'presence_control', '/manager/nodes/:node_id/config/toml', 'cluster_health', '/plugin/start'],
+      'interface-inventory': ['113', '114', String(nodeTransportServices.length), 'slot_agent_group_read', 'message_event_delivery', 'slot_message_updates', 'node_message_updates', 'node_permission_metadata_batch', 'node_runtime_metadata_batch', 'message_update_hint', 'slot_identity_metadata', 'manager_node_config_document', 'slot_mqtt_metadata', 'mqtt_owner', 'presence_control', '/manager/nodes/:node_id/config/toml', 'cluster_health', '/plugin/start'],
     } as const;
     for (const [page, facts] of Object.entries(alignedSurfaceFacts)) {
       const markdown = await text(`llms.mdx/${locale}/api/${page}/content.md`);
@@ -999,10 +999,10 @@ export async function checkStaticOutput() {
     for (const [page, facts] of Object.entries({
       'operations-http/health-and-readiness': ['/healthz', '/readyz'],
       'operations-http/read-only': ['/top/v1/snapshot', '/bench/v1/', '/debug/diagnostics/send-attempts/query'],
-      'webhooks/events': ['msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status'],
+      'webhooks/events': ['msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status', 'agent.loop_limit'],
       'webhooks/payloads': ['message_idstr', 'compress_to_uids'],
       'specifications/openapi': ['OpenAPI 3.1', String(productHTTPOpenAPIReferenceOperations.length), 'webhooks'],
-      'interface-inventory': ['113', String(nodeTransportServices.length), 'message_event_delivery', 'slot_message_updates', 'node_message_updates', 'node_permission_metadata_batch', 'node_runtime_metadata_batch', 'message_update_hint', 'slot_identity_metadata', 'manager_node_config_document', 'presence_control', '/plugin/start'],
+      'interface-inventory': ['113', '114', String(nodeTransportServices.length), 'slot_agent_group_read', 'message_event_delivery', 'slot_message_updates', 'node_message_updates', 'node_permission_metadata_batch', 'node_runtime_metadata_batch', 'message_update_hint', 'slot_identity_metadata', 'manager_node_config_document', 'presence_control', '/plugin/start'],
     })) {
       const pageId = `/${locale}/api/${page}`;
       for (const fact of facts) {

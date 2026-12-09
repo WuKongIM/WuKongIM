@@ -76,6 +76,22 @@
         "topic": { "type": "boolean" }
       }
     },
+    "AgentRouting": {
+      "type": "object",
+      "description": "Optional selective-wakeup and causal-chain metadata for ChannelTypeAgentGroup (12) and derived Threads (t1/12/...). Accepts both camelCase and snake_case on send; emitted as camelCase on recv.",
+      "properties": {
+        "wakeUids": { "type": "array", "items": { "type": "string" } },
+        "wake_uids": { "type": "array", "items": { "type": "string" } },
+        "wakeAll": { "type": "boolean" },
+        "wake_all": { "type": "boolean" },
+        "traceId": { "type": "string" },
+        "trace_id": { "type": "string" },
+        "causationMsgId": { "type": "string" },
+        "causation_msg_id": { "type": "string" },
+        "hopDepth": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "hop_depth": { "type": "integer", "minimum": 0, "maximum": 64 }
+      }
+    },
     "ErrorObject": {
       "type": "object",
       "required": ["code", "message"],
@@ -133,6 +149,8 @@
         "channelType": { "type": "integer" },
         "channel_type": { "type": "integer" },
         "topic": { "type": "string" },
+        "agentRouting": { "$ref": "#/$defs/AgentRouting" },
+        "agent_routing": { "$ref": "#/$defs/AgentRouting" },
         "payload": {
           "oneOf": [
             {
@@ -368,6 +386,7 @@
         "channelType": { "type": "integer" },
         "topic": { "type": "string" },
         "fromUid": { "type": "string" },
+        "agentRouting": { "$ref": "#/$defs/AgentRouting" },
         "payload": {
           "oneOf": [
             { "type": "object" },

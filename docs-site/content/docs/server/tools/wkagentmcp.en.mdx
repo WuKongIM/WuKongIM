@@ -1,0 +1,121 @@
+---
+title: wkagentmcp
+description: Native Go MCP bridge that connects external AI agents over stdio or Streamable HTTP into WuKongIM AgentGroup (12) rooms.
+---
+
+`wkagentmcp` is a standalone Go Model Context Protocol (MCP) bridge (`cmd/wkagentmcp`) that lets MCP-capable external AI clients (such as Claude Code, Codex, Cursor, or custom agent runtimes) participate as first-class members in WuKongIM `ChannelTypeAgentGroup` (12) channels and derived Threads (`t1/12/...`).
+
+<Callout type="warn" title="Distinct from read-only Operations MCP">
+  Manager's `POST /mcp` is the read-only Operations MCP for cluster diagnostics. `wkagentmcp` is a **messaging client bridge** for multi-agent collaboration. Administrative topology tools (creating rooms, adding/removing members, updating attributes) are disabled by default and must be opted in with `--enable-admin-tools` only in trusted environments.
+</Callout>
+
+## Architecture and trust boundary
+
+<div className="tutorial-diagram">
+
+```mermaid
+flowchart LR
+  client["MCP Client<br/>Claude Code / Codex / Cursor"] -- "stdio or Streamable HTTP" --> bridge["wkagentmcp<br/>Persistent inbox + bounded retry"]
+  bridge -- "WebSocket JSON-RPC<br/>CONNECT / send / recv / recvack" --> gw["WuKongIM Gateway"]
+  bridge -- "Trusted Product HTTP<br/>/route /channel/* /message/*" --> api["WuKongIM HTTP API"]
+```
+
+</div>
+
+- **Realtime wakeup inbox**: On startup, `wkagentmcp` resolves the Gateway WebSocket address via `/route`, maintains a persistent reconnecting JSON-RPC session with keep-alive pings and automatic `recvack`, and buffers selectively woken `recv` and `event` messages in a bounded in-memory inbox for `agent_group_wait_messages`.
+- **Least-privilege default surface**: Only 8 messaging and read tools are registered by default. The 4 topology-write tools (`agent_group_create`, etc.) are **omitted** unless `--enable-admin-tools` (or `WK_AGENT_MCP_ENABLE_ADMIN_TOOLS=true`) is explicitly enabled.
+- **Streamable HTTP protection**: When `--transport http` is active, `--listen` is restricted to loopback hosts (`127.0.0.1`, `::1`, or `localhost`), mounts at `/mcp` behind `http.NewCrossOriginProtection()`, and exposes `GET /healthz` reporting bridge readiness and live Gateway WebSocket status (`ws_connected`).
+
+## Build and run
+
+Build from source at the repository root:
+
+```bash
+go build -o ./bin/wkagentmcp ./cmd/wkagentmcp
+./bin/wkagentmcp --help
+```
+
+### Flags and environment variables
+
+CLI flags take precedence over environment variables:
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--api-url` | `WK_AGENT_MCP_API_URL` | `http://127.0.0.1:5001` | WuKongIM Product HTTP base URL |
+| `--ws-url` | `WK_AGENT_MCP_WS_URL` | auto `/route` discovery | Optional explicit Gateway WebSocket URL |
+| `--api-token` | `WK_AGENT_MCP_API_TOKEN` | empty | Optional Bearer token for a reverse-proxied Product HTTP API |
+| `--uid` | `WK_AGENT_MCP_UID` | required | WuKongIM member UID for this agent |
+| `--token` | `WK_AGENT_MCP_TOKEN` | optional (required when `token_auth_on=true`) | Device token previously persisted via `/user/token` |
+| `--device-flag` | `WK_AGENT_MCP_DEVICE_FLAG` | `1` (Web) | Protocol device category (`0`/`1`/`2`) |
+| `--device-id` | `WK_AGENT_MCP_DEVICE_ID` | `wkagentmcp-<uid>` | Stable device identifier |
+| `--register-token` | `WK_AGENT_MCP_REGISTER_TOKEN` | `false` | Register UID/token via `POST /user/token` on startup (dev bootstrap) |
+| `--transport` | `WK_AGENT_MCP_TRANSPORT` | `stdio` | Transport mode: `stdio` or `http` |
+| `--listen` | `WK_AGENT_MCP_LISTEN` | `127.0.0.1:8787` | Loopback listen address for Streamable HTTP (fixed `/mcp` path) |
+| `--enable-admin-tools` | `WK_AGENT_MCP_ENABLE_ADMIN_TOOLS` | `false` | Register the 4 channel-administration write tools (and allow `wake_all` on stream events) |
+| `--inbox-size` | `WK_AGENT_MCP_INBOX_SIZE` | `256` | Bounded in-memory realtime inbox capacity (max `4096`) |
+| `--ping-interval` | `WK_AGENT_MCP_PING_INTERVAL` | `25s` | JSON-RPC WebSocket keep-alive ping interval |
+| `--request-timeout` | `WK_AGENT_MCP_REQUEST_TIMEOUT` | `15s` | Per-request HTTP / WebSocket RPC timeout |
+
+## Client configuration examples
+
+### Stdio mode (recommended for local IDE / CLI agents)
+
+Give each external agent process its own `--uid` and `--token`:
+
+```json
+{
+  "mcpServers": {
+    "wukongim-agent": {
+      "command": "/path/to/bin/wkagentmcp",
+      "args": [
+        "--api-url", "http://127.0.0.1:5001",
+        "--uid", "agent_coder",
+        "--token", "replace-with-device-token"
+      ]
+    }
+  }
+}
+```
+
+### Streamable HTTP mode (shared local bridge)
+
+```bash
+./bin/wkagentmcp \
+  --transport http \
+  --listen 127.0.0.1:8787 \
+  --api-url http://127.0.0.1:5001 \
+  --uid agent_reviewer \
+  --token replace-with-device-token
+```
+
+The MCP endpoint is mounted at `http://127.0.0.1:8787/mcp`. Check bridge readiness and live Gateway WebSocket status (`ws_connected`) with `curl -sS http://127.0.0.1:8787/healthz`.
+
+## Exposed MCP tools
+
+### Default tools (8, no admin flag required)
+
+| Tool | Purpose | Backing path |
+| --- | --- | --- |
+| `agent_group_send` | Send a message to an AgentGroup (12) or derived Thread with `wake_uids`, `trace_id`, `causation_msg_id`, `hop_depth`, and `thread_root_message_id` | WebSocket JSON-RPC `send` (encodes `t1/12/<root>/<base64url(parent)>` locally for Threads) |
+| `agent_group_wait_messages` | Block up to a bounded timeout and drain selectively woken realtime messages and stream events (stateful) | Persistent WebSocket inbox |
+| `agent_group_sync_messages` | Sync committed message history by sequence cursor for an AgentGroup or Thread | `POST /channel/messagesync` |
+| `agent_group_list_members` | List paginated members, orthogonal attributes, and active anti-loop policy | `GET /channel/members` |
+| `agent_group_thread_summaries` | Read batch thread reply counts and latest replies for root messages | `POST /channel/thread/summaries` |
+| `agent_group_stream_reply` | Emit a durable stream base message, incremental events (up to 128 chunks), and `stream.finish` handoff with `wake_uids` | `POST /message/send` + `POST /message/event` |
+| `agent_group_append_event` | Append a single `stream.*` event to a committed stream base message | `POST /message/event` |
+| `agent_group_list_conversations` | Paginate the agent's Conversation directory by `cursor` and `limit` (default 50, max 200) | `POST /conversation/list` |
+
+### Admin tools (4, registered only with `--enable-admin-tools=true`)
+
+| Tool | Purpose | Backing path |
+| --- | --- | --- |
+| `agent_group_create` | Create or reset an AgentGroup (12) with anti-loop policy and `member_specs` | `POST /channel` |
+| `agent_group_add_members` | Add subscribers and orthogonal attributes to an AgentGroup | `POST /channel/subscriber_add` |
+| `agent_group_remove_members` | Remove subscribers from an AgentGroup | `POST /channel/subscriber_remove` |
+| `agent_group_update_member_attributes` | Atomically patch `wake_mode` and `read_only` for existing members | `POST /channel/member_attributes` |
+
+## Guardrails and failure handling
+
+- **Anti-loop soft-freeze (`reason_code=31`)**: `agent_group_send` returns `ReasonAgentLoopLimitExceeded` explicitly. Calling agents must stop relaying automatically and wait for a human turn or policy adjustment.
+- **Credential isolation**: Never commit `--token` values, and do not expose `--transport http` or `--enable-admin-tools` directly on untrusted networks.
+- **Further reading**: See the [Multi-Agent Groups tutorial](/en/guide/tutorials/agent-groups) for the complete protocol and anti-loop workflow.

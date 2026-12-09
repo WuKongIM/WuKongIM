@@ -61,6 +61,23 @@ _openapi:
           allow_stranger `integer` default: `0` Allow-stranger compatibility
           flag; exactly 1 enables it and every other integer disables it.
 
+          agent_group_policy `AgentGroupPolicyRequest` | `null` — Optional
+          AgentGroup (12) anti-loop policy; valid only for channel_type=12, and
+          omitted or null preserves the current policy.
+
+          AgentGroupPolicyRequest
+
+          AgentGroup (12) anti-loop guard policy parameters; valid range is
+          1–64, and omitted or null preserves defaults (16 / 16) or current
+          values.
+
+          max_consecutive_agent_turns `integer | null` 1–64 Maximum consecutive
+          agent turns before soft-freeze (1–64, default 16; exceeding returns
+          ReasonAgentLoopLimitExceeded=31).
+
+          max_hop_depth `integer | null` 1–64 Maximum agent relay hop depth
+          along one causal chain (1–64, default 16).
+
           200 Mutation accepted
 
           StatusEnvelope

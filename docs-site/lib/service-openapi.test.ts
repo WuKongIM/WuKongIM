@@ -74,7 +74,7 @@ describe('service OpenAPI contracts', () => {
     ]);
     const names = Object.keys(webhooks.webhooks).sort();
 
-    expect(names).toEqual(['msg.before_send', 'msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status']);
+    expect(names).toEqual(['agent.loop_limit', 'msg.before_send', 'msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status']);
     for (const event of names) expect(types).toContain(`= "${event}"`);
     expect(mapper).toContain('json:"compress_to_uids,omitempty"');
     expect(mapper).toContain('json:"source_id,omitempty"');
@@ -128,7 +128,7 @@ describe('service OpenAPI contracts', () => {
       expect(top).toContain('"path":"/top/v1/snapshot","method":"get"');
       expect(payloads).toContain(`- ${webhooksId}`);
       expect(payloads).toContain(`<OpenAPIPage document="${webhooksId}"`);
-      for (const name of ['msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status']) {
+      for (const name of ['msg.notify', 'msg.offline', 'user.onlinestatus', 'user.session.status', 'agent.loop_limit']) {
         expect(payloads).toContain(`"name":"${name}","method":"post"`);
       }
     }

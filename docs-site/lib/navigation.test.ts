@@ -124,6 +124,7 @@ describe('documentation navigation contract', () => {
       ['large-groups', 'published'],
       ['push', 'published'],
       ['ai-and-iot', 'published'],
+      ['agent-groups', 'published'],
       ['mqtt', 'published'],
     ]);
   });
@@ -483,6 +484,7 @@ describe('documentation navigation contract', () => {
         `/${locale}/guide/tutorials/large-groups`,
         `/${locale}/guide/tutorials/push`,
         `/${locale}/guide/tutorials/ai-and-iot`,
+        `/${locale}/guide/tutorials/agent-groups`,
         `/${locale}/guide/tutorials/mqtt`,
         `/${locale}/server`,
         `/${locale}/server/deployment`,
@@ -511,6 +513,7 @@ describe('documentation navigation contract', () => {
         `/${locale}/server/tools/wkdb`,
         `/${locale}/server/tools/wkbench`,
         `/${locale}/server/tools/diagnostics`,
+        `/${locale}/server/tools/wkagentmcp`,
         `/${locale}/server/architecture`,
         `/${locale}/server/architecture/controller`,
         `/${locale}/server/architecture/slots`,
@@ -934,6 +937,8 @@ describe('documentation navigation contract', () => {
     expect(isPublishedContentPath('server/tools/wkbench.en.mdx')).toBe(true);
     expect(isPublishedContentPath('server/tools/diagnostics.mdx')).toBe(true);
     expect(isPublishedContentPath('server/tools/diagnostics.en.mdx')).toBe(true);
+    expect(isPublishedContentPath('server/tools/wkagentmcp.mdx')).toBe(true);
+    expect(isPublishedContentPath('server/tools/wkagentmcp.en.mdx')).toBe(true);
     expect(isPublishedContentPath('server/architecture/index.mdx')).toBe(true);
     expect(isPublishedContentPath('server/architecture/index.en.mdx')).toBe(true);
     expect(isPublishedContentPath('server/architecture/controller.mdx')).toBe(true);
@@ -970,6 +975,8 @@ describe('documentation navigation contract', () => {
     expect(isPublishedContentPath('guide/tutorials/push.en.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/tutorials/ai-and-iot.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/tutorials/ai-and-iot.en.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/tutorials/agent-groups.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/tutorials/agent-groups.en.mdx')).toBe(true);
     expect(isPublishedContentPath('unknown/index.mdx')).toBe(false);
   });
 });

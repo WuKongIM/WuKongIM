@@ -94,4 +94,19 @@ Delivered only when `"user.session.status"` is explicitly listed in `webhook.foc
 | `reason` | string, optional | Optional kick or conflict detail (for example `presence_conflict`, `manager force offline`, or custom API reason); omitted when empty |
 | `timestamp_ms` | number (i64) | Owner-local Unix timestamp in milliseconds |
 
-<OpenAPIPage document="wukongim-webhooks-beta-en" webhooks={[{"name":"msg.before_send","method":"post"},{"name":"msg.notify","method":"post"},{"name":"msg.offline","method":"post"},{"name":"user.onlinestatus","method":"post"},{"name":"user.session.status","method":"post"}]} showDescription />
+## `agent.loop_limit` (opt-in)
+
+Delivered only when `"agent.loop_limit"` is explicitly listed in `webhook.focus_events`. The body is a single JSON alert object:
+
+| Field | JSON type | Meaning |
+| --- | --- | --- |
+| `event` | string | Fixed to `"agent.loop_limit"` |
+| `channel_id` / `channel_type` | string / number (u8) | Channel that hit the guard (AgentGroup or derived Thread) |
+| `parent_channel_id` / `parent_channel_type` | string / number (u8) | Owning AgentGroup parent channel |
+| `from_uid` | string | Rejected agent UID |
+| `consecutive_agent_turns` / `effective_hop` | number (u16) | Observed consecutive agent turns and effective hop depth |
+| `max_consecutive_agent_turns` / `max_hop_depth` | number (u16) | Effective channel policy limits |
+| `trace_id` | string, optional | `agent_routing.trace_id` from the rejected message; omitted when empty |
+| `occurred_at_ms` | number (i64) | Unix timestamp in milliseconds when the guard triggered |
+
+<OpenAPIPage document="wukongim-webhooks-beta-en" webhooks={[{"name":"msg.before_send","method":"post"},{"name":"msg.notify","method":"post"},{"name":"msg.offline","method":"post"},{"name":"user.onlinestatus","method":"post"},{"name":"user.session.status","method":"post"},{"name":"agent.loop_limit","method":"post"}]} showDescription />

@@ -68,6 +68,48 @@ _openapi:
           be omitted, empty, or null, a person Channel rejects a non-empty list,
           and elements are not validated at entry.
 
+          agent_group_policy `AgentGroupPolicyRequest` | `null` — Optional
+          AgentGroup (12) anti-loop policy (max_consecutive_agent_turns,
+          max_hop_depth); omitted or null preserves defaults or current values.
+
+          member_specs `array | null` — Optional structured AgentGroup (12)
+          member specs (role preset or explicit actor_kind/wake_mode/read_only);
+          overlapping UIDs with subscribers return 400.
+
+          AgentGroupPolicyRequest
+
+          AgentGroup (12) anti-loop guard policy parameters; valid range is
+          1–64, and omitted or null preserves defaults (16 / 16) or current
+          values.
+
+          max_consecutive_agent_turns `integer | null` 1–64 Maximum consecutive
+          agent turns before soft-freeze (1–64, default 16; exceeding returns
+          ReasonAgentLoopLimitExceeded=31).
+
+          max_hop_depth `integer | null` 1–64 Maximum agent relay hop depth
+          along one causal chain (1–64, default 16).
+
+          AgentGroupMemberSpecRequest
+
+          AgentGroup (12) member specification supporting role presets
+          (human/coordinator/agent/observer) or explicit orthogonal attributes.
+
+          uid `string` minLength: 1; pattern: `\S` Non-blank member UID.
+
+          role `string` enum: `"human"`, `"coordinator"`, `"agent"`,
+          `"observer"`, `""` Optional preset role alias (human, coordinator,
+          agent, observer) overridden by explicit attributes.
+
+          actor_kind `string` enum: `"human"`, `"agent"`, `""` Immutable actor
+          category (human or agent); defaults to human when omitted without a
+          role.
+
+          wake_mode `string` enum: `"always"`, `"targeted"`, `""` Online
+          selective-wakeup mode (always or targeted).
+
+          read_only `boolean | null` — Whether this member is read-only (true
+          blocks sending; false allows sending).
+
           200 Mutation accepted
 
           StatusEnvelope
@@ -88,6 +130,23 @@ _openapi:
           do not branch on it.
 
           status `integer` const: `400` Application-level status fixed at 400.
+
+          409 Attempted to mutate immutable actor_kind on an existing AgentGroup
+          (12) member
+
+          AgentGroupError
+
+          Structured error body returned for AgentGroup validation or state
+          conflicts.
+
+          code `string` — Stable machine error code (such as invalid_request,
+          member_not_found, actor_kind_immutable, member_limit_exceeded).
+
+          msg `string` — Human-readable error description.
+
+          status `integer` — Application status code matching the HTTP status.
+
+          422 AgentGroup (12) hard 1,024-member limit exceeded
 
           503 Controller restore maintenance is active
 

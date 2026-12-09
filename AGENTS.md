@@ -233,6 +233,7 @@ follow its authorization, retry, and monitoring contracts.
 | `.github/` | CI workflows and cloud-simulation support. |
 | `cmd/wukongim/` | Product entrypoint that loads configuration and starts `internal/app`. |
 | `cmd/wkcli/` | Unified operator CLI: operations, black-box benchmarks, offline database inspection/transfer, and original v2-to-v3 migration. |
+| `cmd/wkagentmcp/` | Standalone Go MCP server (stdio and Streamable HTTP) bridging external AI agents into WuKongIM `ChannelTypeAgentGroup = 12` and derived `t1/12/...` Threads. |
 | `cmd/wkchatlifecycle/` | Fixed Run Plan materialization, Lease selector, and rehearsal-report validation. |
 | `cmd/wkcloud*/`, `cmd/wkanalysis/` | Cloud lease identity/lifecycle, deployment, validation, viewing, and analysis tools. |
 | `cmd/wkcicheck/` | Single catalog of named CI checks, run identically by Workflows and developers. |
@@ -251,7 +252,7 @@ follow its authorization, retry, and monitoring contracts.
 | `docker/` | Development clusters, simulation, and observability configurations. |
 | `web/` | Manager React/Vite source. |
 | `demo/` | One-command loopback Demo launcher and process-level acceptance. |
-| `demo/shared/` | Shared catalog navigation and link styles for the six Demo frontends. |
+| `demo/shared/` | Shared catalog navigation and link styles for the seven Demo frontends. |
 | `demo/chatdemo/` | Embedded chat demo Vue/Vite source. |
 | `demo/home/` | Dependency-free Demo catalog, embedded bundle build and loopback preview. |
 | `demo/agentdemo/` | Task assistant UI, bounded tool-calling backend and process-level acceptance. |
@@ -259,4 +260,5 @@ follow its authorization, retry, and monitoring contracts.
 | `demo/supportdemo/` | Embedded customer support UI, loopback Demo business backend, and process-level acceptance. |
 | `demo/mqttdemo/` | Embedded smart-store UI, browser MQTT WebSocket clients, provisioning backend, and browser acceptance. |
 | `demo/livedemo/` | Embedded live-room UI, browser transient SDK interactions, loopback moderation backend, and browser acceptance. |
+| `demo/swarmdemo/` | Embedded Multi-Agent Swarm UI (`ChannelTypeAgentGroup = 12`), real multi-agent JSON-RPC WebSocket orchestrator backend, and process-level acceptance. |
 | `resources/` | Repository resources used by product and tooling. |

@@ -409,6 +409,7 @@ export const reasonCodes: ReasonCodeDefinition[] = [
   reason(28, 'ReasonIdempotencyConflict', 'SEND', 'do-not-retry', 'reserved', '保留的幂等冲突结果；当前产品路径未发出该值。', 'Reserved idempotency-conflict result; no current product path emits this value.'),
   reason(29, 'ReasonMessageSeqExhausted', 'SEND', 'do-not-retry', 'reserved', '保留的消息序号耗尽结果；当前产品路径未发出该值。', 'Reserved message-sequence-exhausted result; no current product path emits this value.'),
   reason(30, 'ReasonSystemBusy', 'SEND', 'retry-with-backoff', 'active', '服务端有界准入已满（网关发送队列或权限读准入），请求未被接受；连接保持，使用同一 ClientMsgNo 退避重试。', 'Bounded server admission is saturated (gateway send queue or permission-read admission) and the request was not accepted; the connection stays open, so retry with backoff and the same ClientMsgNo.'),
+  reason(31, 'ReasonAgentLoopLimitExceeded', 'SEND', 'do-not-retry', 'active', 'AgentGroup（12）或派生 Thread 触发防循环护栏（连续 Agent 轮次或跳数超限）；停止自动重试，等待人类成员发言或调整频道策略重置。', 'AgentGroup (12) or derived Thread hit the anti-loop guard (consecutive agent turns or hop depth exceeded); do not auto-retry—wait for a human message or policy reset.'),
 ];
 
 type DeveloperContractLocale = 'zh' | 'en';
@@ -456,7 +457,7 @@ export const channelTypes: ProtocolValueDefinition[] = [
   protocolValue(9, 'ChannelTypeLive', 'specialized', '直播频道；当前语义不保存最近会话数据。', 'Live Channel; current semantics do not retain recent-conversation data.'),
   protocolValue(10, 'ChannelTypeVisitors', 'specialized', '访客频道；Channel ID 是访客 UID，可对应一个访客和多个客服订阅者。', 'Visitor Channel; the Channel ID is the visitor UID and may represent one visitor with multiple support subscribers.'),
   protocolValue(11, 'ChannelTypeAgent', 'specialized', '单聊 Agent 频道；内部身份形如 UID@AgentID，业务服务仍负责 Agent 授权。', 'Direct Agent Channel; its internal identity is shaped like UID@AgentID while the product service still owns Agent authorization.'),
-  protocolValue(12, 'ChannelTypeAgentGroup', 'specialized', '群聊 Agent 频道；用于多 Agent 协同，不是普通群聊的透明别名。', 'Group Agent Channel for multi-Agent collaboration; it is not a transparent alias for ordinary group chat.'),
+  protocolValue(12, 'ChannelTypeAgentGroup', 'specialized', '群聊 Agent 频道；用于多 Agent 与人类协同，支持正交成员属性（actor_kind/wake_mode/read_only）、选择性唤醒、stream.finish 接力、派生 Thread（t1/12/...）与防循环护栏。', 'Group Agent Channel for multi-Agent and human collaboration with orthogonal member attributes (actor_kind/wake_mode/read_only), selective wakeup, stream.finish handoff, derived Threads (t1/12/...), and anti-loop guards.'),
   protocolValue(13, 'ChannelTypeThread', 'specialized', '消息讨论串（Thread）频道；ID 由父频道与根消息 ID 派生（t1/...），继承父频道权限且不产生会话目录条目。', 'Message-thread Channel derived from a parent Channel and root message ID (t1/...); inherits parent-Channel permissions and creates no Conversation directory entry.'),
 ];
 

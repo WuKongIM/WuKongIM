@@ -81,6 +81,9 @@ _openapi:
           sync_once `integer` default: `0` 顶层兼容标志；非 0 表示一次性命令消息，并与
           header.sync_once 执行逻辑或。
 
+          agent_routing `AgentRoutingRequest` | `null` — 可选 AgentGroup（12）及派生
+          Thread 的选择性唤醒与因果链路由元数据；省略或 null 使用默认行为。
+
           SendMessageHeaderRequest
 
           消息固定 Header 的兼容标志；no_persist 和 sync_once 的同名顶层字段会与 Header 值执行逻辑或。
@@ -90,6 +93,21 @@ _openapi:
           no_persist `integer` default: `0` 非 0 表示不持久化该消息。
 
           sync_once `integer` default: `0` 非 0 表示按一次性命令消息处理。
+
+          AgentRoutingRequest
+
+          可选的 AgentGroup（12）与派生 Thread 选择性唤醒及因果链元数据。
+
+          wake_uids `array | null` maxItems: 64 精确唤醒的目标成员 UID 列表（最多 64 个，去重）。
+
+          wake_all `boolean` — 是否唤醒全部成员；仅人类成员或受信后端可开启，客户端 Agent 发送会被拒绝。
+
+          trace_id `string` maxLength: 128 可选分布式链路追踪 ID（最长 128 字节）。
+
+          causation_msg_id `string` — 可选正整数触发消息 ID（十进制字符串），用于串联 Agent 接力因果链。
+
+          hop_depth `integer` 0–64 可选调用方声明跳数（0–64）；服务端仍以链内权威计数与 max_hop_depth
+          为准。
 
           200 Transport completed; inspect reason
 

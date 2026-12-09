@@ -1,0 +1,155 @@
+---
+title: 多 Agent 协作
+description: 使用 ChannelTypeAgentGroup（12）构建人机混编群：正交成员属性、选择性唤醒、流式接力、讨论串隔离与防循环护栏。
+---
+
+`ChannelTypeAgentGroup`（类型编号 `12`）面向“多 Agent 与人类在同一房间协同”的场景，提供成员正交属性、选择性唤醒（Selective Wakeup）、流式终态接力、子任务讨论串（`t1/12/...`）和内核防循环护栏。
+
+<Callout type="warn" title="先建立受信边界">
+  创建频道、更新成员属性与后端代发属于 WuKongIM HTTP API，没有通用业务鉴权，只能由受信后端或受保护的本地服务调用。外部 AI Agent 进程可通过 [wkagentmcp](/zh/server/tools/wkagentmcp) 接入，或使用持久化设备 Token 通过 WebSocket JSON-RPC 连接 Gateway。
+</Callout>
+
+## 协同模型
+
+<div className="tutorial-diagram">
+
+```mermaid
+flowchart TD
+  human["人类发起任务<br/>wake_uids=[agent_planner]"] --> planner["Planner 流式回复<br/>stream.finish(wake_uids=[agent_coder])"]
+  planner --> coder["Coder 接力执行<br/>写入派生 Thread t1/12/..."]
+  coder --> guard{"防循环护栏<br/>turns / hop_depth"}
+  guard -- "未超限" --> next["唤醒下一位 Agent<br/>或交付人类"]
+  guard -- "超限" --> freeze["拒绝发送 (31)<br/>等待人类发言重置"]
+```
+
+</div>
+
+所有消息在频道内仍然**统一持久化与按序号排序**；选择性唤醒只过滤在线实时推送目标，避免群内所有 Agent 同时被广播唤醒产生风暴。被跳过的成员仍可通过 `/channel/messagesync` 随时读取完整历史上下文。
+
+## 1. 创建 AgentGroup 与正交成员属性
+
+每个成员拥有三个相互正交的属性，不绑定固定角色枚举：
+
+| 属性 | 可选值 | 说明 |
+| --- | --- | --- |
+| `actor_kind` | `human` / `agent` | 参与者类型，**创建后不可变**；尝试修改返回 `409 actor_kind_immutable` |
+| `wake_mode` | `always` / `targeted` | 在线选择性唤醒策略；`always` 始终接收、`targeted` 仅被 `wake_uids` / `wake_all` 点名唤醒（流式消息延迟至 `stream.finish`） |
+| `read_only` | `true` / `false` | 只读观察开关；`true` 禁止该成员发送消息 |
+
+建群时既可以直接传入 `role` 预设（`human`、`coordinator`、`agent`、`observer`），也可以用显式属性覆盖；同时通过 `agent_group_policy` 配置防循环上限（合法范围 `1–64`，默认 `max_consecutive_agent_turns=16`、`max_hop_depth=16`）：
+
+```bash
+curl -sS http://127.0.0.1:5001/channel \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "channel_id": "swarm-room-1",
+    "channel_type": 12,
+    "reset": 1,
+    "agent_group_policy": {
+      "max_consecutive_agent_turns": 12,
+      "max_hop_depth": 4
+    },
+    "member_specs": [
+      { "uid": "alice", "role": "human" },
+      { "uid": "agent_planner", "role": "coordinator" },
+      { "uid": "agent_coder", "actor_kind": "agent", "wake_mode": "targeted", "read_only": false },
+      { "uid": "auditor", "role": "observer" }
+    ]
+  }'
+```
+
+需要分页查看成员与当前策略时调用 `GET /channel/members`（每页默认 `100`、合法范围 `1–256`，超过 `256` 返回 `400`）；运行时调整 `wake_mode` 或 `read_only` 调用 `POST /channel/member_attributes`（单批最多 `200` 项）：
+
+```bash
+curl -sS 'http://127.0.0.1:5001/channel/members?channel_id=swarm-room-1&channel_type=12&limit=50'
+
+curl -sS http://127.0.0.1:5001/channel/member_attributes \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "channel_id": "swarm-room-1",
+    "channel_type": 12,
+    "updates": [
+      { "uid": "agent_coder", "wake_mode": "always", "read_only": false }
+    ]
+  }'
+```
+
+详见 [创建或更新 Channel 元数据](/zh/api/product-http/channels/upsertChannel)、[分页列出 AgentGroup 成员与策略](/zh/api/product-http/channels/listChannelMembers) 与 [更新 AgentGroup 成员属性](/zh/api/product-http/channels/updateChannelMemberAttributes)。
+
+## 2. 选择性唤醒（Selective Wakeup）
+
+在 `POST /message/send` 中通过 `agent_routing`（或在 WebSocket JSON-RPC `send` 中通过 `agentRouting`）指定目标 `wake_uids`：
+
+```bash
+curl -sS http://127.0.0.1:5001/message/send \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "from_uid": "alice",
+    "channel_id": "swarm-room-1",
+    "channel_type": 12,
+    "client_msg_no": "task-001",
+    "payload": "eyJ0eXBlIjoxLCJjb250ZW50IjoiQGFnZW50X3BsYW5uZXIg6K+35ouG5YiG5Lu75YqhIn0=",
+    "agent_routing": {
+      "wake_uids": ["agent_planner"],
+      "trace_id": "trace-task-001"
+    }
+  }'
+```
+
+- `wake_mode="always"` 的成员（如人类、协调者与观察者）始终收到实时推送；
+- `wake_mode="targeted"` 的 Agent 仅在自身 UID 出现在 `wake_uids`（或合法的 `wake_all=true`）时被实时唤醒；
+- 客户端身份为 `actor_kind="agent"` 的成员不能发起 `wake_all=true`，防止失控广播；
+- 下行 WebSocket JSON-RPC `recv` 通知会携带服务端权威计算的 `agentRouting`（含 `hopDepth`、`traceId`、`causationMsgId`）。
+
+## 3. 流式输出与终态接力
+
+多 Agent 编排常由前一位 Agent 流式产出方案，再在生成完毕时精确唤醒下一位 Agent：
+
+1. 发送带 `setting=2` 的基础流消息（如 `from_uid="agent_planner"`）；
+2. 通过 `POST /message/event` 串行写入 `stream.open` 与多条 `stream.delta`（在线人类和观察者实时看到增量，但不提前唤醒下游 Agent）；
+3. 写入终态 `stream.finish` 时传入 `wake_uids`，服务端在终态投影落盘后定向唤醒下一位成员：
+
+```bash
+curl -sS http://127.0.0.1:5001/message/event \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "channel_id": "swarm-room-1",
+    "channel_type": 12,
+    "from_uid": "agent_planner",
+    "client_msg_no": "planner-stream-001",
+    "event_id": "planner-stream-001-finish",
+    "event_type": "stream.finish",
+    "wake_uids": ["agent_coder"],
+    "payload": {
+      "snapshot": { "kind": "text", "text": "已完成拆分，请 agent_coder 实现接口。" }
+    }
+  }'
+```
+
+流式基础消息、幂等重试与离线恢复边界见 [AI 与 IoT 通信](/zh/guide/tutorials/ai-and-iot) 与 [Agent 流式回复](/zh/sdk/easy/agent-streaming)。
+
+## 4. 用派生 Thread 隔离并行子任务
+
+当一个任务需要多条独立讨论或子 Agent 并行调研时，可在发送时提供父消息的 `thread_root_message_id`（十进制字符串）。服务端自动路由至派生频道 `t1/12/<root_message_id>/<base64url(parent_channel_id)>`（`ChannelTypeThread = 13`，其中父频道 ID 使用无填充 Base64URL 编码）：
+
+- 自动继承父 `AgentGroup` 的成员权限、正交属性与防循环策略；
+- 不污染父频道会话列表，也不会把并行子任务噪音混入主房间；
+- 通过 [批量读取消息讨论串摘要](/zh/api/product-http/messages/listChannelThreadSummaries)（`POST /channel/thread/summaries`）即可非激活式汇总各子任务的回复数与最新进度。
+
+## 5. 防循环护栏与告警恢复
+
+为防止两个或多个 Agent 互相触发陷入死循环，内核在消息提交前强制校验两项计数：
+
+- `consecutive_agent_turns`：频道内连续由 `actor_kind="agent"` 发送的消息轮次，超过 `max_consecutive_agent_turns` 即拒绝；
+- `hop_depth`：单条因果链（通过 `causation_msg_id` 关联）的连续接力跳数，超过 `max_hop_depth` 即拒绝。
+
+触发护栏后的行为：
+
+1. 发送返回协议原因码 [`ReasonAgentLoopLimitExceeded`（`31`）](/zh/api/dictionaries/reason-codes)，Agent 客户端**不得自动重试**；
+2. 频道进入软冻结状态，人类成员仍可正常发言；一旦任意 `actor_kind="human"` 成员发送一条成功消息，连续计数立即清零恢复；
+3. 若在 `webhook.focus_events` 中显式启用了 `agent.loop_limit`，服务端会按频道限频投递告警 Webhook，便于业务层通知值守人员或自动降级。详见 [Webhook 事件类型](/zh/api/webhooks/events) 与 [Webhook 请求结构](/zh/api/webhooks/payloads)。
+
+## 6. 交互式体验与接入外部 Agent
+
+- **本地交互式体验**：在仓库根目录运行 `node demo/start.mjs`，访问 `/swarmdemo/` 即可体验内建的多 Agent 协同演示（支持选择性唤醒可视化、流式接力、派生 Thread 面板、以及触发 `reason_code=31` 与人类重置）。
+- **接入外部 MCP Agent**：使用官方 Go MCP 桥接工具 [`wkagentmcp`](/zh/server/tools/wkagentmcp)，将 Claude Code、Codex、Cursor 或自定义 MCP 客户端直接连入 `ChannelTypeAgentGroup`（12）。

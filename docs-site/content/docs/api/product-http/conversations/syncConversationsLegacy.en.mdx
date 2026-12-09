@@ -170,6 +170,10 @@ _openapi:
           updated_at_ms `integer:int64` 0–∞ Server edit time in Unix
           milliseconds; original ordering is unchanged.
 
+          agent_routing `LegacyAgentRoutingResponse` | `null` — Optional
+          persisted AgentGroup (12) selective-wakeup and causal-chain metadata;
+          omitted when absent.
+
           LegacyMessageHeader
 
           Legacy message header.
@@ -201,6 +205,13 @@ _openapi:
 
           events array<`LegacyMessageEventKeyMeta`> — Per-lane event summaries.
 
+          finish_wake_uids array<`string`> — Targeted wakeup UIDs recorded on
+          stream.finish handoff (present for AgentGroup/Thread streams when
+          set).
+
+          finish_wake_all `boolean` — Whether stream.finish handoff requested
+          broadcast wakeup (present for AgentGroup/Thread streams when set).
+
           LegacyMessageEventKeyMeta
 
           Summary of one event lane.
@@ -226,6 +237,24 @@ _openapi:
 
           from_msg_event_seq `integer:uint64` 0–∞ Starting sequence for the next
           event synchronization.
+
+          LegacyAgentRoutingResponse
+
+          Persisted AgentGroup (12) selective-wakeup and causal-chain routing
+          metadata returned on synced messages.
+
+          wake_uids array<`string`> — Targeted member UIDs woken by this
+          message.
+
+          wake_all `boolean` — Whether broadcast wakeup was requested.
+
+          trace_id `string` — Optional distributed trace identifier.
+
+          causation_msg_id `string` — Optional decimal positive causation
+          message ID.
+
+          hop_depth `integer` 0–64 Server-authoritative relay hop depth (0–64; 0
+          for human sends).
 
           400 Input, validation, dependency, or downstream error
 

@@ -48,6 +48,26 @@ _openapi:
 
           subscribers array<`string`> minItems: 1 一个或多个要移除的非空白订阅者 UID。
 
+          member_specs `array | null` — 共用请求 DTO 兼容接收的字段；移除订阅者操作忽略此字段。
+
+          AgentGroupMemberSpecRequest
+
+          AgentGroup（12）成员规格；可使用 role
+          预设（human/coordinator/agent/observer）或显式指定正交属性。
+
+          uid `string` minLength: 1; pattern: `\S` 成员非空白 UID。
+
+          role `string` enum: `"human"`, `"coordinator"`, `"agent"`,
+          `"observer"`, `""` 可选预设角色别名（human、coordinator、agent、observer），由显式属性覆盖。
+
+          actor_kind `string` enum: `"human"`, `"agent"`, `""` 不可变参与者类别（human 或
+          agent）；省略且无 role 时默认为 human。
+
+          wake_mode `string` enum: `"always"`, `"targeted"`, `""`
+          在线选择性唤醒模式（always 或 targeted）。
+
+          read_only `boolean | null` — 是否只读禁言（true 拒绝发送，false 允许发送）。
+
           200 Mutation accepted
 
           StatusEnvelope

@@ -41,6 +41,8 @@ _openapi:
           occurred_at `integer:int64` — Caller-supplied integer event time; the entry does not interpret its unit.
           payload `unknown` — Arbitrary JSON event payload passed to event storage as raw JSON bytes.
           headers `null` — Reserved field; it must be omitted or null, and every non-null JSON value is rejected.
+          wake_uids `array | null` — Optional handoff wakeup UIDs; valid only on stream.finish events in AgentGroup (12) or derived Threads to wake downstream agents upon completion.
+          wake_all `boolean | null` — Optional broadcast wakeup switch; valid only on trusted-backend stream.finish events to wake all eligible members.
           200 Applied event projection
           AppendMessageEventResponse
           Successful event-projection response.

@@ -74,13 +74,14 @@ describe('API specification pages', () => {
       expect(artifact).toBeTrue();
     }
 
-    expect(operationCount(productHTTP)).toBe(49);
+    expect(operationCount(productHTTP)).toBe(51);
     expect(operationCount(operations)).toBe(4);
     expect(Object.keys(webhooks.webhooks)).toEqual([
       'msg.notify',
       'msg.offline',
       'user.onlinestatus',
       'user.session.status',
+      'agent.loop_limit',
       'msg.before_send',
     ]);
     expect(operationCount(goldenPath)).toBe(3);

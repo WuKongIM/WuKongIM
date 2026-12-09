@@ -1,6 +1,6 @@
 ---
 title: Webhook
-description: 配置同步发送前回调与三个异步通知事件。
+description: 配置同步发送前回调与异步通知事件（含按需启用的会话状态与防循环告警）。
 ---
 
 Webhook 把已提交消息、离线候选接收者和在线状态变化 POST 到一个业务端点。它是服务端出站协议，不是客户端收件箱，也不属于 WuKongIM HTTP API 的入站 `paths`。
@@ -24,10 +24,12 @@ Content-Type: application/json
 | `msg.notify` | 已提交消息数组 |
 | `msg.offline` | 一条消息与离线 UID 的扁平对象 |
 | `user.onlinestatus` | 兼容状态字符串数组 |
+| `user.session.status`（按需启用） | 结构化会话上下线对象数组（含断开原因） |
+| `agent.loop_limit`（按需启用） | 单个 AgentGroup 防循环护栏告警对象 |
 
 ## 配置
 
-`webhook.http_addr` 非空即启用异步通知；`focus_events=[]` 表示投递全部三个事件。
+`webhook.http_addr` 非空即启用异步通知；`focus_events=[]` 默认投递前三个兼容事件，显式写入 `user.session.status` 或 `agent.loop_limit` 可按需开启对应事件。
 
 ```toml
 [webhook]

@@ -37,6 +37,7 @@ Route: `/{lang}/guide`
   - **群聊与超大群 / Groups & Large Groups** `/{lang}/guide/tutorials/large-groups` — 实现群成员维护和群消息，并说明十万级成员约束。 / Implements group membership and messaging with constraints for 100,000-member groups.
   - **消息推送 / Message Push** `/{lang}/guide/tutorials/push` — 实现通知、系统消息、离线设备处理和失败恢复。 / Implements notifications, system messages, offline-device handling, and recovery.
   - **AI 与 IoT 通信 / AI & IoT Communication** `/{lang}/guide/tutorials/ai-and-iot` — 展示流式 AI 回复、设备上报和服务端指令。 / Demonstrates streaming AI replies, device telemetry, and server commands.
+  - **多 Agent 协作 / Multi-Agent Groups** `/{lang}/guide/tutorials/agent-groups` — 使用 AgentGroup（12）实现正交属性、选择性唤醒、流式接力、讨论串隔离与防循环护栏。 / Build multi-agent rooms with AgentGroup (12) orthogonal attributes, selective wakeup, streaming handoff, threads, and anti-loop guards.
   - **MQTT 快速开始 / MQTT Quickstart** `/{lang}/guide/tutorials/mqtt` — 用 Node.js 和 MQTT.js 完成认证、订阅和双向消息验证。 / Authenticates, subscribes and verifies a two-way exchange using Node.js and MQTT.js.
 
 ## 服务端 / Server
@@ -71,6 +72,7 @@ Route: `/{lang}/server`
   - **wkcli db / wkcli db** `/{lang}/server/tools/wkdb` — 执行本地只读存储诊断和离线导入导出。 / Performs node-local read-only storage diagnostics and offline import/export.
   - **wkcli bench / wkcli bench** `/{lang}/server/tools/wkbench` — 执行黑盒压力测试、容量评估和回归验证。 / Runs black-box load tests, capacity evaluations, and regression checks.
   - **诊断能力 / Diagnostics** `/{lang}/server/tools/diagnostics` — 选择日志、指标、Top、pprof 和只读 Operations MCP。 / Selects among logs, metrics, Top, pprof, and the read-only Operations MCP.
+  - **wkagentmcp / wkagentmcp** `/{lang}/server/tools/wkagentmcp` — 通过 stdio 或 Streamable HTTP 将外部 AI Agent 接入 AgentGroup（12）。 / Bridges external AI agents into AgentGroup (12) rooms over stdio or Streamable HTTP.
 - **架构 / Architecture** `/{lang}/server/architecture` — 从控制、元数据、消息和网络层理解系统。 / Understand the system through control, metadata, messaging, and network layers.
   - **Controller 控制层 / Controller Layer** `/{lang}/server/architecture/controller` — 解释集群元数据、节点管理、任务和一致性控制。 / Explains cluster metadata, node management, tasks, and consistency control.
   - **Slot 元数据层 / Slot Metadata Layer** `/{lang}/server/architecture/slots` — 解释默认 256 个 Hash Slot、归属、副本和 Leader 路由。 / Explains the default 256 hash slots, ownership, replicas, and leader routing.
@@ -167,7 +169,7 @@ Route: `/{lang}/api`
 
 - **接口清单与信任边界 / Interface Inventory & Trust Boundaries** `/{lang}/api/interface-inventory` — 盘点 Manager、Node transport、MCP、插件与 Agent 私有合同。 / Inventories Manager, node transport, MCP, plugin, and agent-private contracts.
 
-- **WuKongIM HTTP API / WuKongIM HTTP API** `/{lang}/api/product-http` — 浏览当前源码注册的全部 49 条 WuKongIM HTTP API 操作。 / Browse all 49 WuKongIM HTTP API operations registered by the current source.
+- **WuKongIM HTTP API / WuKongIM HTTP API** `/{lang}/api/product-http` — 浏览当前源码注册的全部 51 条 WuKongIM HTTP API 操作。 / Browse all 51 WuKongIM HTTP API operations registered by the current source.
   - **用户 / Users** `/{lang}/api/product-http/users` — 设备 Token、在线状态与系统身份。 / Device tokens, presence, and system identities.
     - **创建或更新设备 Token / Create or update a device token** **POST** `/{lang}/api/product-http/users/setQuickstartUserToken` — 创建缺失的 UID 元数据并更新一个设备 Token；Gateway Token 鉴权默认启用，后续相同 UID 与设备类别的 CONNECT 凭据必须与它匹配。 / Upserts one UID/device token; default Gateway authentication requires later CONNECT credentials for the same UID and device category to match it.
     - **退出用户设备 / Clear a user device token** **POST** `/{lang}/api/product-http/users/quitUserDevice` — 清空已存设备 Token 并向集群中匹配的在线 Session 调度带 DISCONNECT 通知的踢下线关闭；device_flag=-1 选择 APP、Web 与 PC。 / Clears any stored device token and schedules cluster-routed DISCONNECT kick closure for matching sessions; device_flag -1 selects APP, Web, and PC.
@@ -204,6 +206,8 @@ Route: `/{lang}/api`
     - **添加或替换持久订阅者 / Add or replace durable subscribers** **POST** `/{lang}/api/product-http/channels/addChannelSubscribers` — 添加非空白订阅者；channel_type=0 转为群组类型 2，reset=1 替换快照。 / Adds non-blank subscribers; channel_type 0 becomes group type 2 and reset=1 replaces the snapshot.
     - **移除持久订阅者 / Remove durable subscribers** **POST** `/{lang}/api/product-http/channels/removeChannelSubscribers` — 移除非空白订阅者；与 subscriber_add 不同，channel_type=0 不会被归一化。 / Removes non-blank subscribers; unlike subscriber_add, channel_type 0 is not normalized.
     - **移除全部持久订阅者 / Remove all durable subscribers** **POST** `/{lang}/api/product-http/channels/removeAllChannelSubscribers` — 通过内部有界分页清空普通订阅者；个人 Channel 会被拒绝。 / Clears ordinary subscribers through bounded internal pages; person Channels are rejected.
+    - **更新 AgentGroup 成员属性 / Update AgentGroup member attributes** **POST** `/{lang}/api/product-http/channels/updateChannelMemberAttributes` — 原子更新现有 ChannelTypeAgentGroup（12）成员的正交属性（actor_kind、wake_mode、read_only）。 / Atomically patches orthogonal member attributes (actor_kind, wake_mode, read_only) for existing ChannelTypeAgentGroup (12) members.
+    - **分页列出 AgentGroup 成员与策略 / List AgentGroup members and policy** **GET** `/{lang}/api/product-http/channels/listChannelMembers` — 游标分页返回 ChannelTypeAgentGroup（12）成员及其正交属性，并附带当前生效的防循环策略。 / Returns a cursor-paginated page of ChannelTypeAgentGroup (12) members, their orthogonal attributes, and the active anti-loop policy.
     - **替换临时 Channel 订阅者 / Replace temporary Channel subscribers** **POST** `/{lang}/api/product-http/channels/setTemporaryChannelSubscribers` — 替换派生 Type-8 临时订阅者列表；入口适配器不校验 UID 元素。 / Replaces the derived Type-8 temporary subscriber list; UID elements are not validated by the entry adapter.
     - **添加 Channel 拒绝列表成员 / Add Channel denylist members** **POST** `/{lang}/api/product-http/channels/addChannelDenylistMembers` — 把给定 UID 字符串加入派生 Channel 拒绝列表。 / Adds the supplied UID strings to the derived Channel denylist.
     - **替换 Channel 拒绝列表 / Replace Channel denylist members** **POST** `/{lang}/api/product-http/channels/setChannelDenylistMembers` — 先移除旧列表再添加给定值；入口只校验 channel_id。 / Removes the old list before adding the supplied values; only channel_id is validated at entry.
@@ -250,7 +254,7 @@ Route: `/{lang}/api`
   - **Channel Type / Channel Type** `/{lang}/api/dictionaries/channel-types` — 列出当前 1–13 Channel Type，并标注基础、专用和旧类型边界。 / Lists current Channel Types 1–13 with baseline, specialized, and legacy boundaries.
   - **Device Flag / Device Flag** `/{lang}/api/dictionaries/device-flags` — 列出 APP、WEB、PC、SYSTEM 与 Device Level 冲突策略。 / Lists APP, WEB, PC, SYSTEM, and Device Level conflict policies.
   - **Message Flags / Message Flags** `/{lang}/api/dictionaries/message-flags` — 列出固定 Header 与 Setting 位，并解释持久化、红点、命令、回执和流语义。 / Lists fixed-header and Setting bits for persistence, red dots, commands, receipts, and streams.
-  - **Reason Code / Reason Code** `/{lang}/api/dictionaries/reason-codes` — 完整列出当前 0–29 协议枚举并标注使用阶段、重试和可达性。 / Lists the complete current 0–29 protocol enum with stage, retry, and reachability guidance.
+  - **Reason Code / Reason Code** `/{lang}/api/dictionaries/reason-codes` — 完整列出当前 0–31 协议枚举并标注使用阶段、重试和可达性。 / Lists the complete current 0–31 protocol enum with stage, retry, and reachability guidance.
 - **规范下载 / Specifications** `/{lang}/api/specifications` — 提供校准后、可机器读取的接口与协议规范。 / Provides aligned, machine-readable API and protocol specifications.
   - **OpenAPI / OpenAPI** `/{lang}/api/specifications/openapi` — 在线浏览并下载校准后的 v3 HTTP API 规范。 / Browse and download the aligned v3 HTTP API specification.
   - **JSON-RPC Schema / JSON-RPC Schema** `/{lang}/api/specifications/json-rpc-schema` — 浏览并下载 WebSocket JSON-RPC Schema。 / Browse and download the WebSocket JSON-RPC schema.

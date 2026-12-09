@@ -1,6 +1,6 @@
 ---
 title: Webhooks
-description: Configure synchronous before-send admission and three asynchronous notifications.
+description: Configure synchronous before-send admission and asynchronous notifications (including opt-in session and anti-loop alerts).
 ---
 
 Webhooks POST committed messages, offline-candidate recipients, and presence changes to one product endpoint. This is a server-outbound protocol, not a client inbox and not an inbound WuKongIM HTTP API `path`.
@@ -24,10 +24,12 @@ Existing query parameters are preserved and `event` is set or replaced. The even
 | `msg.notify` | array of committed messages |
 | `msg.offline` | flattened message object with offline UIDs |
 | `user.onlinestatus` | array of compatibility status strings |
+| `user.session.status` (opt-in) | array of structured session status objects with disconnect reasons |
+| `agent.loop_limit` (opt-in) | single AgentGroup anti-loop guard alert object |
 
 ## Configuration
 
-A non-empty `webhook.http_addr` enables asynchronous notifications. `focus_events=[]` delivers all three events.
+A non-empty `webhook.http_addr` enables asynchronous notifications. `focus_events=[]` delivers the three default compatibility events; list `user.session.status` or `agent.loop_limit` explicitly to opt in.
 
 ```toml
 [webhook]

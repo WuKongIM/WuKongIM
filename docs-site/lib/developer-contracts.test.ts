@@ -67,6 +67,7 @@ const expectedReasonCodeNames = [
   'ReasonIdempotencyConflict',
   'ReasonMessageSeqExhausted',
   'ReasonSystemBusy',
+  'ReasonAgentLoopLimitExceeded',
 ];
 
 function parseGoReasonCodeAuthority(source: string): Array<{ name: string; value: number }> {
@@ -313,7 +314,8 @@ const (
     expect(reasons).toContain('| 0 | `ReasonUnknown` |');
     expect(reasons).toContain('| 29 | `ReasonMessageSeqExhausted` |');
     expect(reasons).toContain('| 30 | `ReasonSystemBusy` |');
-    expect(reasons.match(/\n\| \d+ \|/g)).toHaveLength(31);
+    expect(reasons).toContain('| 31 | `ReasonAgentLoopLimitExceeded` |');
+    expect(reasons.match(/\n\| \d+ \|/g)).toHaveLength(32);
 
     const quickstart = renderDeveloperContractSupplement('en', [
       'sdk',

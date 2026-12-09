@@ -17,6 +17,7 @@ One `wkcli`; choose its command family by target. Start with bounded read-only c
   <Card title="Validate workloads" description="wkcli bench: real traffic in an isolated cluster." href="/en/server/tools/wkbench" />
   <Card title="Migrate original v2" description="wkcli migrate: cold backups into new offline v3 directories." href="/en/server/operations/v2-to-v3-migration" />
   <Card title="Bounded diagnostics" description="Correlate logs, metrics, Top, and bounded pprof." href="/en/server/tools/diagnostics" />
+  <Card title="Connect external AI agents" description="wkagentmcp: bridge external MCP clients into AgentGroup (12) rooms." href="/en/server/tools/wkagentmcp" />
   <Card title="Check a symptom" description="Choose the first check from the current symptom." href="/en/server/operations/troubleshooting" />
 </Cards>
 
@@ -34,6 +35,7 @@ WuKongIM provides one operator binary, `wkcli`, with command families for each t
 | Validate protocol traffic, a capacity hypothesis, or a regression gate | [wkcli bench](/en/server/tools/wkbench) | Generates real connections, channels, users, and messages | Unbounded production load or universal capacity numbers |
 | Migrate stopped original v2 backups to a new v3 cluster | [wkcli migrate](/en/server/operations/v2-to-v3-migration) | Reads cold backups and writes new offline target directories | In-place upgrades or online incremental replication |
 | Correlate logs, metrics, Top, diagnostics, and pprof | [Diagnostics](/en/server/tools/diagnostics) | Read-only by default; pprof is a bounded active observation | Automatic repair, arbitrary commands, or arbitrary queries |
+| Bridge external AI agents into AgentGroup (12) | [wkagentmcp](/en/server/tools/wkagentmcp) | Messaging and read tools by default; admin writes require `--enable-admin-tools` | Replacing cluster Operations MCP or direct untrusted public exposure |
 
 </details>
 

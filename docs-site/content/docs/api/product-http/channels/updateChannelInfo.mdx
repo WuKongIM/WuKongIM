@@ -52,6 +52,18 @@ _openapi:
 
           allow_stranger `integer` default: `0` 允许陌生人发送兼容标志；仅 1 表示启用，其他整数均表示关闭。
 
+          agent_group_policy `AgentGroupPolicyRequest` | `null` — 可选
+          AgentGroup（12）防循环策略；仅适用于 channel_type=12，省略或 null 保留当前策略。
+
+          AgentGroupPolicyRequest
+
+          AgentGroup（12）防循环护栏策略参数；合法范围为 1–64，省略或 null 保持默认值（16 / 16）或当前值。
+
+          max_consecutive_agent_turns `integer | null` 1–64 连续 Agent
+          发言轮次上限（1–64，默认 16；超出上限拒绝并返回 ReasonAgentLoopLimitExceeded=31）。
+
+          max_hop_depth `integer | null` 1–64 单条因果链允许的最大 Agent 接力跳数（1–64，默认 16）。
+
           200 Mutation accepted
 
           StatusEnvelope

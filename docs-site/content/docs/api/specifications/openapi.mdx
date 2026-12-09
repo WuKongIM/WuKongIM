@@ -9,9 +9,9 @@ description: 下载完整 HTTP 合同或一个边界更窄的接入 Profile。
 
 | 合同 | 范围 | 信任边界 | 下载 |
 | --- | --- | --- | --- |
-| WuKongIM HTTP API | 49 条当前业务 HTTP 操作 | 无内建业务认证；仅可信后端 | [JSON](/contracts/product-http.openapi.json) |
+| WuKongIM HTTP API | 51 条当前业务 HTTP 操作 | 无内建业务认证；仅可信后端 | [JSON](/contracts/product-http.openapi.json) |
 | Operations HTTP | `/healthz`、`/readyz`、`/metrics`、`/top/v1/snapshot` | 无内建认证；仅运维网络 | [JSON](/contracts/operations-http.openapi.json) |
-| Webhooks | `msg.notify`、`msg.offline`、`user.onlinestatus` | 出站 POST JSON；无签名、best effort | [JSON](/contracts/webhooks.openapi.json) |
+| Webhooks | `msg.before_send`、`msg.notify`、`msg.offline`、`user.onlinestatus`、`user.session.status`、`agent.loop_limit` | 出站 POST JSON；可选 HMAC 签名、异步事件 best effort | [JSON](/contracts/webhooks.openapi.json) |
 
 Webhook 合同使用 OpenAPI `webhooks` 对象，不把回调伪装成服务端入站 `paths`。Prometheus `/metrics` 仍是 exposition format，不是普通 JSON 资源。
 

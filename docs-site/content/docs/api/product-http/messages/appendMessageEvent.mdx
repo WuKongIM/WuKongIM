@@ -40,6 +40,8 @@ _openapi:
           occurred_at `integer:int64` — 调用方提供的事件发生时间整数；入口不解释时间单位。
           payload `unknown` — 任意 JSON 事件 Payload；服务端按原始 JSON 字节传给事件存储。
           headers `null` — 预留字段；只能省略或传 null，任何非 null JSON 值都会被拒绝。
+          wake_uids `array | null` — 可选接力唤醒目标 UID 列表；仅在 AgentGroup（12）或派生 Thread 的 stream.finish 事件生效，用于流式回复完成后唤醒下一个 Agent。
+          wake_all `boolean | null` — 可选全员唤醒开关；仅在 stream.finish 事件上由受信后端使用，广播唤醒所有符合条件的成员。
           200 Applied event projection
           AppendMessageEventResponse
           事件投影成功响应。
