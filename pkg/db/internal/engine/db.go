@@ -155,6 +155,55 @@ func (e *DB) Get(key []byte) ([]byte, bool, error) {
 	return append([]byte(nil), value...), true, nil
 }
 
+// View passes Pebble's borrowed value slice to fn while its closer is pinned.
+// Callers must copy any bytes retained after fn returns.
+func (e *DB) View(key []byte, fn func(value []byte) error) (bool, error) {
+	if e == nil || e.pdb == nil {
+		return false, dberrors.ErrClosed
+	}
+	value, closer, err := e.pdb.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	fnErr := fn(value)
+	closeErr := closer.Close()
+	if fnErr != nil {
+		return true, fnErr
+	}
+	return true, closeErr
+}
+
+// ViewLastKey invokes fn with the largest key in [start, end) without cloning
+// caller-pinned bounds or returning a long-lived iterator wrapper.
+// Callers must not mutate start/end during the call or retain key after fn returns.
+func (e *DB) ViewLastKey(start, end []byte, fn func(key []byte) error) (bool, error) {
+	if e == nil || e.pdb == nil {
+		return false, dberrors.ErrClosed
+	}
+	opts := pebble.IterOptions{LowerBound: start, UpperBound: end}
+	iter, err := e.pdb.NewIter(&opts)
+	if err != nil {
+		return false, err
+	}
+	if !iter.Last() {
+		iterErr := iter.Error()
+		closeErr := iter.Close()
+		if iterErr != nil {
+			return false, iterErr
+		}
+		return false, closeErr
+	}
+	fnErr := fn(iter.Key())
+	closeErr := iter.Close()
+	if fnErr != nil {
+		return true, fnErr
+	}
+	return true, closeErr
+}
+
 // NewBatch creates a write batch. The caller must close it.
 func (e *DB) NewBatch() *Batch {
 	if e == nil || e.pdb == nil {

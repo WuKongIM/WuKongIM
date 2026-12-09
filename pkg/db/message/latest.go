@@ -144,23 +144,35 @@ func decodeGlobalMessageIDIndexValue(value []byte) (ChannelKey, uint64, error) {
 }
 
 func getMessageRowBySeq(ctx context.Context, db *MessageDB, channelKey ChannelKey, seq uint64) (messageRow, bool, error) {
+	return getMessageRowBySeqWithPrefix(ctx, db, channelKey, nil, seq)
+}
+
+func getMessageRowBySeqWithPrefix(ctx context.Context, db *MessageDB, channelKey ChannelKey, rowPrefix []byte, seq uint64) (messageRow, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return messageRow{}, false, err
 	}
 	if db == nil || db.engine == nil {
 		return messageRow{}, false, dberrors.ErrClosed
 	}
-	headerKey := encodeMessageRowKey(channelKey, seq, messageHeaderFamilyID)
-	headerValue, okHeader, err := db.engine.Get(headerKey)
+	keyBuf := borrowKeyScratch()
+	defer releaseKeyScratch(keyBuf)
+	var headerKey []byte
+	if len(rowPrefix) > 0 {
+		headerKey = append(keyBuf[:0], rowPrefix...)
+		headerKey = keycodec.AppendUint64(headerKey, seq)
+		headerKey = keycodec.AppendUint16(headerKey, messageHeaderFamilyID)
+	} else {
+		headerKey = appendMessageRowKey(keyBuf[:0], channelKey, seq, messageHeaderFamilyID)
+	}
+	row := messageRow{MessageSeq: seq}
+	okHeader, err := db.engine.View(headerKey, func(headerValue []byte) error {
+		return decodeMessageHeader(headerKey, headerValue, &row)
+	})
 	if err != nil {
 		return messageRow{}, false, err
 	}
 	if !okHeader {
 		return messageRow{}, false, nil
-	}
-	row := messageRow{MessageSeq: seq}
-	if err := decodeMessageHeader(headerKey, headerValue, &row); err != nil {
-		return messageRow{}, false, err
 	}
 	if err := validateMaterializedMessageRow(row); err != nil {
 		return messageRow{}, false, err

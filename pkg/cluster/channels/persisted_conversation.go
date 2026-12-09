@@ -22,37 +22,133 @@ func (s *Service) readSelectedConversationHeads(ctx context.Context, uid string,
 		return s.readLocalConversationHeads(ctx, uid, requests)
 	}
 	results := make([]ConversationHeadResult, len(requests))
+	s.readPersistedConversationHeadsInto(ctx, uid, requests, results, nil)
+	return results
+}
+
+// readPersistedConversationHeadsInto writes persisted head results directly
+// into dst (indexed by indexes when non-nil) to avoid allocating duplicate
+// intermediate result slices for batched local reads.
+func (s *Service) readPersistedConversationHeadsInto(ctx context.Context, uid string, requests []ConversationHeadRequest, dst []ConversationHeadResult, indexes []int) {
 	if len(requests) == 0 {
-		return results
+		return
+	}
+	setErr := func(i int, err error) {
+		if indexes != nil {
+			dst[indexes[i]].Err = err
+		} else {
+			dst[i].Err = err
+		}
 	}
 	outcome := "ok"
-	fail := func(err error) []ConversationHeadResult {
+	fail := func(err error) {
 		outcome = "error"
-		for i := range results {
-			results[i].Err = err
+		for i := range requests {
+			setErr(i, err)
 		}
-		return results
 	}
 	if err := ctx.Err(); err != nil {
-		return fail(err)
+		fail(err)
+		return
 	}
 	started, admitted := s.beginPersistedRead("heads")
 	if !admitted {
-		return fail(ch.ErrBackpressured)
+		fail(ch.ErrBackpressured)
+		return
 	}
 	defer func() { s.endPersistedRead("heads", outcome, len(requests), started) }()
 	for i, req := range requests {
 		if err := ctx.Err(); err != nil {
-			return fail(err)
+			fail(err)
+			return
 		}
-		results[i].Head, _, results[i].Err = s.readStoredConversationHead(ctx, req.ChannelID, uid, req.RetentionThroughSeq, req.ExpectedMinISR, 0, false, true, req.Badge)
+		head, _, readErr := s.readStoredConversationHead(ctx, req.ChannelID, uid, req.RetentionThroughSeq, req.ExpectedMinISR, 0, false, true, req.Badge)
 		// Only metadata can prove deletion. Missing storage under valid metadata is a read failure.
-		if results[i].Err != nil {
+		if readErr != nil {
 			outcome = "error"
+			if errors.Is(readErr, ch.ErrChannelNotFound) {
+				readErr = ch.ErrNotReady
+			}
 		}
-		if errors.Is(results[i].Err, ch.ErrChannelNotFound) {
-			results[i].Err = ch.ErrNotReady
+		target := i
+		if indexes != nil {
+			target = indexes[i]
+		}
+		dst[target].Head = head
+		dst[target].Err = readErr
+	}
+}
+
+// readLocalPersistedBatchDirect executes local persisted head reads directly
+// into results under one serving-node admission slot without allocating
+// intermediate local request or index slices.
+func (s *Service) readLocalPersistedBatchDirect(
+	ctx context.Context,
+	uid string,
+	ids []ch.ChannelID,
+	metaResults []ChannelMetaResult,
+	resolvedMetas []ch.Meta,
+	badges []ConversationBadgeQuery,
+	localCount int,
+	results []ConversationHeadResult,
+) {
+	if localCount == 0 {
+		return
+	}
+	isLocalEligible := func(index int) (ch.Meta, bool) {
+		if results[index].Err != nil {
+			return ch.Meta{}, false
+		}
+		var meta ch.Meta
+		if resolvedMetas != nil {
+			meta = resolvedMetas[index]
+		} else {
+			meta = metaResults[index].Meta
+		}
+		return meta, meta.Leader == s.localNode
+	}
+	outcome := "ok"
+	failAllLocal := func(err error) {
+		outcome = "error"
+		for index := range ids {
+			if _, ok := isLocalEligible(index); ok {
+				results[index].Err = err
+			}
 		}
 	}
-	return results
+	if err := ctx.Err(); err != nil {
+		failAllLocal(err)
+		return
+	}
+	started, admitted := s.beginPersistedRead("heads")
+	if !admitted {
+		failAllLocal(ch.ErrBackpressured)
+		return
+	}
+	defer func() { s.endPersistedRead("heads", outcome, localCount, started) }()
+	for index, id := range ids {
+		meta, ok := isLocalEligible(index)
+		if !ok {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			failAllLocal(err)
+			return
+		}
+		var head ConversationHead
+		var readErr error
+		if len(badges) != 0 {
+			head, _, readErr = s.readStoredConversationHead(ctx, id, uid, meta.RetentionThroughSeq, meta.MinISR, 0, false, true, badges[index])
+		} else {
+			head, _, readErr = s.readStoredConversationHead(ctx, id, uid, meta.RetentionThroughSeq, meta.MinISR, 0, false, true)
+		}
+		if readErr != nil {
+			outcome = "error"
+			if errors.Is(readErr, ch.ErrChannelNotFound) {
+				readErr = ch.ErrNotReady
+			}
+		}
+		results[index].Head = head
+		results[index].Err = readErr
+	}
 }

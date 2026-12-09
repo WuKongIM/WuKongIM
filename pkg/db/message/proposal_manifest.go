@@ -270,7 +270,7 @@ func (s *ChannelStore) validateDurableProposalPredecessor(manifest DurablePropos
 	if manifest.BaseOffset == 0 {
 		return nil
 	}
-	if cached := s.log.durableProposalTail; allowCached && cached.loaded && cached.entry.Index == manifest.BaseOffset {
+	if cached := s.log.durableProposalTail; allowCached && cached != nil && cached.loaded && cached.entry.Index == manifest.BaseOffset {
 		if !durableProposalTailMatchesPredecessor(cached.proposal, cached.entry, manifest) {
 			return dberrors.ErrCorruptState
 		}
@@ -292,7 +292,7 @@ func (s *ChannelStore) validateDurableProposalPredecessor(manifest DurablePropos
 	if !present || !durableProposalTailMatchesPredecessor(previous, tail, manifest) {
 		return dberrors.ErrCorruptState
 	}
-	s.log.durableProposalTail = durableProposalTail{proposal: previous, entry: tail, loaded: true}
+	s.log.setDurableProposalTailLocked(previous, tail)
 	return nil
 }
 
@@ -310,7 +310,15 @@ func durableProposalTailConsistent(proposal durableProposalRecord, tail quorumlo
 }
 
 func (e *channelEntry) clearDurableProposalTailLocked() {
-	e.durableProposalTail = durableProposalTail{}
+	e.durableProposalTail = nil
+}
+
+func (e *channelEntry) setDurableProposalTailLocked(proposal durableProposalRecord, entry quorumlog.EntryIdentity) {
+	if e.durableProposalTail == nil {
+		e.durableProposalTail = &durableProposalTail{proposal: proposal, entry: entry, loaded: true}
+		return
+	}
+	*e.durableProposalTail = durableProposalTail{proposal: proposal, entry: entry, loaded: true}
 }
 
 func (e *channelEntry) publishDurableProposalTailLocked(proposals []durableProposalRecord, entries []quorumlog.EntryIdentity, nextLEO uint64) {
@@ -329,7 +337,7 @@ func (e *channelEntry) publishDurableProposalTailLocked(proposals []durablePropo
 		e.clearDurableProposalTailLocked()
 		return
 	}
-	e.durableProposalTail = durableProposalTail{proposal: proposal, entry: entry, loaded: true}
+	e.setDurableProposalTailLocked(proposal, entry)
 }
 
 func sameDurableProposal(left, right durableProposalRecord) bool {

@@ -3,9 +3,28 @@ package message
 import (
 	"bytes"
 	"encoding/binary"
+	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 )
+
+const keyScratchBufSize = 256
+
+var keyScratchPool = sync.Pool{
+	New: func() any {
+		return new([keyScratchBufSize]byte)
+	},
+}
+
+func borrowKeyScratch() *[keyScratchBufSize]byte {
+	return keyScratchPool.Get().(*[keyScratchBufSize]byte)
+}
+
+func releaseKeyScratch(buf *[keyScratchBufSize]byte) {
+	if buf != nil {
+		keyScratchPool.Put(buf)
+	}
+}
 
 func channelPartitionID(key ChannelKey) []byte {
 	return keycodec.AppendString(nil, string(key))
@@ -37,6 +56,37 @@ func encodeMessageChannelPartitionPrefix(channelKey ChannelKey) []byte {
 
 func encodeMessageRowPrefix(channelKey ChannelKey) []byte {
 	return messageTableKey(channelKey, keycodec.SpaceRow, 0)
+}
+
+func appendMessageKey(dst []byte, channelKey ChannelKey) []byte {
+	if len(channelKey) > int(^uint16(0)) {
+		return keycodec.AppendString(nil, string(channelKey))
+	}
+	dst = append(dst, byte(keycodec.DomainMessage), byte(keycodec.PartitionChannel))
+	return keycodec.AppendString(dst, string(channelKey))
+}
+
+func appendMessageTableKey(dst []byte, channelKey ChannelKey, space keycodec.Space) []byte {
+	dst = appendMessageKey(dst, channelKey)
+	dst = append(dst, byte(space))
+	return keycodec.AppendUint32(dst, TableIDMessage)
+}
+
+func appendMessageRowKey(dst []byte, channelKey ChannelKey, seq uint64, familyID uint16) []byte {
+	dst = appendMessageTableKey(dst, channelKey, keycodec.SpaceRow)
+	dst = keycodec.AppendUint64(dst, seq)
+	return keycodec.AppendUint16(dst, familyID)
+}
+
+func appendMessageSystemKey(dst []byte, channelKey ChannelKey, systemID uint16) []byte {
+	dst = appendMessageTableKey(dst, channelKey, keycodec.SpaceSystem)
+	return keycodec.AppendUint16(dst, systemID)
+}
+
+func appendMessageSenderSeqIndexPrefix(dst []byte, channelKey ChannelKey, fromUID string) []byte {
+	dst = appendMessageTableKey(dst, channelKey, keycodec.SpaceIndex)
+	dst = keycodec.AppendUint16(dst, messageIndexIDFromUIDMessageSeq)
+	return keycodec.AppendString(dst, fromUID)
 }
 
 func encodeMessageRowKey(channelKey ChannelKey, seq uint64, familyID uint16) []byte {

@@ -53,6 +53,8 @@ func NewDB(engine *engine.DB) *MessageDB {
 		registry:    newChannelRegistry(),
 		latestIndex: newLatestMessageIndexState(),
 	}
+	// Start at epoch 1 so zero always represents an unproven or invalidated state.
+	db.ordinaryIndexEpoch.Store(1)
 	db.initializeLatestMessageIndex()
 	return db
 }

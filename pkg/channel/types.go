@@ -270,7 +270,17 @@ type AppendBatchItemResult struct {
 	Err        error
 }
 
+var smallChannelTypePrefixes = [...]string{
+	"0:", "1:", "2:", "3:", "4:", "5:", "6:", "7:",
+	"8:", "9:", "10:", "11:", "12:", "13:", "14:", "15:",
+	"16:", "17:", "18:", "19:", "20:", "21:", "22:", "23:",
+	"24:", "25:", "26:", "27:", "28:", "29:", "30:", "31:",
+}
+
 // ChannelKeyForID derives the default reactor key for a channel id.
 func ChannelKeyForID(id ChannelID) ChannelKey {
+	if int(id.Type) < len(smallChannelTypePrefixes) {
+		return ChannelKey(smallChannelTypePrefixes[id.Type] + id.ID)
+	}
 	return ChannelKey(strconv.Itoa(int(id.Type)) + ":" + id.ID)
 }

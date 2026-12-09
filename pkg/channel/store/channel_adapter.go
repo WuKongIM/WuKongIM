@@ -6,6 +6,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"io"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -131,6 +132,102 @@ func (f *MessageDBFactory) ChannelStore(key ch.ChannelKey, id ch.ChannelID) (Cha
 		return nil, f.mapError(err)
 	}
 	return &messageDBChannelStoreAdapter{store: dbStore, id: id, owner: f}, nil
+}
+
+// ReadPersistedHead reads one warm or active channel's persisted head preview
+// without acquiring a mutable ChannelStore lease or allocating intermediate
+// message slices. Returns (zero, false, nil) when the caller should fall back
+// to ChannelStore (e.g., cold channels or SyncOnce-containing logs).
+func (f *MessageDBFactory) ReadPersistedHead(ctx context.Context, req PersistedHeadRequest) (PersistedHeadResult, bool, error) {
+	if err := f.availabilityError(); err != nil {
+		return PersistedHeadResult{}, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return PersistedHeadResult{}, false, err
+	}
+	var keyBuf [128]byte
+	key := appendChannelKeyForID(keyBuf[:0], req.ID)
+	view, ok, err := f.engine.TryOpenPersistedViewBytes(key, channel.ChannelID{ID: req.ID.ID, Type: req.ID.Type})
+	if err != nil {
+		return PersistedHeadResult{}, false, f.mapError(err)
+	}
+	if !ok {
+		return PersistedHeadResult{}, false, nil
+	}
+	defer view.Close()
+
+	leo := view.LEO()
+	ret, _ := view.RetentionState()
+	retentionThrough := req.MinRetentionSeq
+	if ret.LocalRetentionThroughSeq > retentionThrough {
+		retentionThrough = ret.LocalRetentionThroughSeq
+	}
+	res := PersistedHeadResult{
+		LEO:                 leo,
+		RetentionThroughSeq: retentionThrough,
+	}
+	if leo == 0 {
+		return res, true, nil
+	}
+	if req.SenderUID != "" {
+		seq, found, lookupErr := view.GetLastSenderMessageSeq(ctx, req.SenderUID, leo)
+		if lookupErr != nil {
+			return PersistedHeadResult{}, false, f.mapError(lookupErr)
+		}
+		if found {
+			res.LastSenderSeq = seq
+		}
+	}
+	floor := req.CountAfterSeq
+	if retentionThrough > floor {
+		floor = retentionThrough
+	}
+	if res.LastSenderSeq > floor {
+		floor = res.LastSenderSeq
+	}
+	ordinary, err := view.CountOrdinaryMessages(ctx, floor, leo)
+	if err != nil {
+		return PersistedHeadResult{}, false, f.mapError(err)
+	}
+	res.OrdinaryCount = ordinary
+	if req.KeepOrdinaryCount != nil {
+		low, high := min(floor, leo), leo
+		for low < high {
+			middle := low + (high-low)/2
+			count, countErr := view.CountOrdinaryMessages(ctx, middle, leo)
+			if countErr != nil {
+				return PersistedHeadResult{}, false, f.mapError(countErr)
+			}
+			if count > *req.KeepOrdinaryCount {
+				low = middle + 1
+			} else {
+				high = middle
+			}
+		}
+		res.UnreadBoundary = low
+		res.BoundaryComputed = true
+	}
+	if leo > retentionThrough {
+		minSeq := retentionThrough
+		if minSeq != ^uint64(0) {
+			minSeq++
+		}
+		msg, found, readErr := view.ReadLastOrdinaryChannelMessage(ctx, leo, minSeq, req.MaxMessageBytes)
+		if readErr != nil {
+			return PersistedHeadResult{}, false, f.mapError(readErr)
+		}
+		if found {
+			res.Message = fromOwnedDBMessage(msg)
+			res.Found = true
+		}
+	}
+	return res, true, nil
+}
+
+func appendChannelKeyForID(dst []byte, id ch.ChannelID) []byte {
+	dst = strconv.AppendInt(dst, int64(id.Type), 10)
+	dst = append(dst, ':')
+	return append(dst, id.ID...)
 }
 
 // DiscardRestoreChannels removes partial live Channel state after a failed

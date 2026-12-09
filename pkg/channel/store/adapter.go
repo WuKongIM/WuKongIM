@@ -84,6 +84,44 @@ type PersistedFrontierLoader interface {
 	LoadPersistedFrontier(ctx context.Context) (uint64, error)
 }
 
+// PersistedHeadRequest carries pure storage bounds for one disk-only head preview.
+type PersistedHeadRequest struct {
+	// ID is the durable channel identity whose default storage key is queried.
+	ID ch.ChannelID
+	// SenderUID optionally queries the sender's latest sequence through LEO.
+	// Empty skips sender sequence lookup.
+	SenderUID string
+	// MinRetentionSeq is the authority-known retention floor combined with local retention.
+	MinRetentionSeq uint64
+	// CountAfterSeq is the caller's lower sequence floor for counting ordinary records.
+	CountAfterSeq uint64
+	// KeepOrdinaryCount optionally computes the sequence boundary leaving at most
+	// *KeepOrdinaryCount ordinary records above the floor through LEO.
+	KeepOrdinaryCount *uint64
+	// MaxMessageBytes bounds reverse-scan fallback bytes when the tail is non-ordinary.
+	MaxMessageBytes int
+}
+
+// PersistedHeadResult returns the exact storage facts for one persisted head preview.
+type PersistedHeadResult struct {
+	LEO                 uint64
+	RetentionThroughSeq uint64
+	LastSenderSeq       uint64
+	OrdinaryCount       uint64
+	UnreadBoundary      uint64
+	BoundaryComputed    bool
+	Message             ch.Message
+	Found               bool
+}
+
+// PersistedHeadReader is an optional Factory port for non-activating persisted
+// head previews that borrow warm or active channel metadata without allocating
+// a mutable ChannelStore lease. Implementations return (zero, false, nil) when
+// the caller must fall back to ChannelStore.
+type PersistedHeadReader interface {
+	ReadPersistedHead(ctx context.Context, req PersistedHeadRequest) (PersistedHeadResult, bool, error)
+}
+
 // ExactStateLoader reads the exact proposal identity at the durable local
 // frontier. Implementations must take one consistent append/checkpoint view.
 type ExactStateLoader interface {

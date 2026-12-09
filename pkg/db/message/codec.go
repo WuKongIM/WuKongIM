@@ -160,9 +160,9 @@ func decodeMessageHeader(key []byte, value []byte, row *messageRow) error {
 	if env.Version != messageValueVersion || env.Codec != rowcodec.CodecColumns {
 		return fmt.Errorf("%w: invalid message header envelope", dberrors.ErrCorruptValue)
 	}
-	s := rowcodec.NewBorrowedScanner(env.Payload)
+	s := rowcodec.BorrowedScanner(env.Payload)
 	for s.Next() {
-		if err := decodeMessageHeaderColumn(s, row); err != nil {
+		if err := decodeMessageHeaderColumn(&s, row); err != nil {
 			return err
 		}
 	}

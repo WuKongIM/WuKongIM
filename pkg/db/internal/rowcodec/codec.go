@@ -146,6 +146,12 @@ func NewBorrowedScanner(payload []byte) *Scanner {
 	return &Scanner{data: payload, borrow: true}
 }
 
+// BorrowedScanner returns a stack-allocatable value scanner that borrows the
+// input through a synchronous scan while still returning owned String/Bytes values.
+func BorrowedScanner(payload []byte) Scanner {
+	return Scanner{data: payload, borrow: true}
+}
+
 // Next advances to the next column.
 func (s *Scanner) Next() bool {
 	if s == nil || s.err != nil || len(s.data) == 0 {
