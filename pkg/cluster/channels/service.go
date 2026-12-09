@@ -824,20 +824,59 @@ func (s *Service) handleForwardConversationHeads(ctx context.Context, req Conver
 		defer cancel()
 	}
 	response := ConversationHeadsResponse{Items: make([]ConversationHeadResult, len(req.Items))}
-	localItems := make([]ConversationHeadRequest, 0, len(req.Items))
-	localIndexes := make([]int, 0, len(req.Items))
+	if len(req.Items) == 0 {
+		return response, nil
+	}
 	ids := make([]ch.ChannelID, len(req.Items))
 	for i, item := range req.Items {
 		ids[i] = item.ChannelID
 	}
-	metaResults, err := s.resolveReadMetas(ctx, ids)
+	metaResults, err := s.resolveReadMetasForRead(ctx, ids)
 	if err != nil {
 		return ConversationHeadsResponse{}, err
 	}
+	if req.Persisted {
+		localCount := 0
+		for index := range req.Items {
+			item := &req.Items[index]
+			metaResult := metaResults[index]
+			meta, ok, metaErr := metaResult.Meta, metaResult.Found, metaResult.Err
+			if metaErr != nil {
+				response.Items[index].Err = metaErr
+				continue
+			}
+			if !ok || meta.Leader == 0 {
+				response.Items[index].Err = ch.ErrNotReady
+				continue
+			}
+			if meta.Status == ch.StatusDeleting || meta.Status == ch.StatusDeleted {
+				response.Items[index].Err = ch.ErrChannelNotFound
+				continue
+			}
+			if meta.Leader != s.localNode || (item.ExpectedLeader != 0 && item.ExpectedLeader != s.localNode) {
+				response.Items[index].Err = ch.ErrNotLeader
+				continue
+			}
+			if (item.ExpectedChannelEpoch != 0 && meta.Epoch < item.ExpectedChannelEpoch) ||
+				(item.ExpectedLeaderEpoch != 0 && meta.LeaderEpoch < item.ExpectedLeaderEpoch) {
+				response.Items[index].Err = ch.ErrStaleMeta
+				continue
+			}
+			item.RetentionThroughSeq = maxUint64Value(item.RetentionThroughSeq, meta.RetentionThroughSeq)
+			item.ExpectedMinISR = meta.MinISR
+			localCount++
+		}
+		if localCount > 0 {
+			s.readForwardedPersistedHeadsDirect(ctx, req.UID, req.Items, localCount, response.Items)
+		}
+		return response, nil
+	}
+	localItems := make([]ConversationHeadRequest, 0, len(req.Items))
+	localIndexes := make([]int, 0, len(req.Items))
 	for index, item := range req.Items {
 		metaResult := metaResults[index]
 		meta, ok, err := metaResult.Meta, metaResult.Found, metaResult.Err
-		if err != nil && (req.Persisted || !canFallbackConversationHeadOnMissingMeta(s.localNode, item, err)) {
+		if err != nil && !canFallbackConversationHeadOnMissingMeta(s.localNode, item, err) {
 			response.Items[index].Err = err
 			continue
 		}
@@ -871,13 +910,9 @@ func (s *Service) handleForwardConversationHeads(ctx context.Context, req Conver
 		localItems = append(localItems, item)
 		localIndexes = append(localIndexes, index)
 	}
-	if req.Persisted {
-		s.readPersistedConversationHeadsInto(ctx, req.UID, localItems, response.Items, localIndexes)
-	} else {
-		localResults := s.readLocalConversationHeads(ctx, req.UID, localItems)
-		for index, result := range localResults {
-			response.Items[localIndexes[index]] = result
-		}
+	localResults := s.readLocalConversationHeads(ctx, req.UID, localItems)
+	for index, result := range localResults {
+		response.Items[localIndexes[index]] = result
 	}
 	return response, nil
 }
@@ -2262,9 +2297,16 @@ func (s *Service) resolveReadMeta(ctx context.Context, id ch.ChannelID) (ch.Meta
 }
 
 func (s *Service) resolveReadMetas(ctx context.Context, ids []ch.ChannelID) ([]ChannelMetaResult, error) {
-	results := make([]ChannelMetaResult, len(ids))
+	return s.resolveReadMetasMode(ctx, ids, false)
+}
+
+func (s *Service) resolveReadMetasForRead(ctx context.Context, ids []ch.ChannelID) ([]ChannelMetaResult, error) {
+	return s.resolveReadMetasMode(ctx, ids, true)
+}
+
+func (s *Service) resolveReadMetasMode(ctx context.Context, ids []ch.ChannelID, skipKeyMaterialize bool) ([]ChannelMetaResult, error) {
 	if s == nil || s.metaSource == nil {
-		return results, nil
+		return make([]ChannelMetaResult, len(ids)), nil
 	}
 	if source, ok := s.metaSource.(ChannelMetaBatchSource); ok {
 		batchResults := source.ResolveChannelMetas(ctx, ids)
@@ -2273,14 +2315,23 @@ func (s *Service) resolveReadMetas(ctx context.Context, ids []ch.ChannelID) ([]C
 		}
 		for i, id := range ids {
 			if batchResults[i].Err != nil || !batchResults[i].Found {
-				results[i] = batchResults[i]
 				continue
 			}
-			meta, found, err := normalizeAppendMeta(id, batchResults[i].Meta)
-			results[i] = ChannelMetaResult{Meta: meta, Found: found, Err: err}
+			var (
+				meta  ch.Meta
+				found bool
+				err   error
+			)
+			if skipKeyMaterialize {
+				meta, found, err = validateResolvedReadMeta(id, batchResults[i].Meta)
+			} else {
+				meta, found, err = normalizeAppendMeta(id, batchResults[i].Meta)
+			}
+			batchResults[i] = ChannelMetaResult{Meta: meta, Found: found, Err: err}
 		}
-		return results, nil
+		return batchResults, nil
 	}
+	results := make([]ChannelMetaResult, len(ids))
 	for i, id := range ids {
 		if err := ctxErr(ctx); err != nil {
 			return nil, err

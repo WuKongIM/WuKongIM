@@ -1,7 +1,6 @@
 package api
 
 import (
-	"net/http"
 	"strconv"
 	"strings"
 
@@ -72,10 +71,25 @@ func (s *Server) handleConversationSyncLegacy(c *gin.Context) {
 		return
 	}
 	responseStart := timer.start()
+	bp := borrowConversationJSONBuf(len(result.Items)*512 + 128)
+	encoded, encodeErr := appendConversationSyncLegacyJSON((*bp)[:0], req.UID, s.systemUID, result)
+	if encodeErr != nil {
+		releaseConversationJSONBuf(bp)
+		writeJSONError(c, encodeErr.Error())
+		return
+	}
+	*bp = encoded
+	writeConversationJSON(c, *bp)
+	releaseConversationJSONBuf(bp)
+	succeeded = true
+	timer.finish(c, "response", responseStart, true)
+}
+
+func buildConversationSyncLegacyResponse(uid, systemUID string, result conversationusecase.LegacySyncResult) []conversationSyncLegacyResponse {
 	resp := make([]conversationSyncLegacyResponse, 0, len(result.Items))
 	for _, item := range result.Items {
-		channelID := legacyMessageChannelID(req.UID, item.ChannelID, item.ChannelType)
-		if item.ChannelType == frame.ChannelTypePerson && channelID == s.systemUID {
+		channelID := legacyMessageChannelID(uid, item.ChannelID, item.ChannelType)
+		if item.ChannelType == frame.ChannelTypePerson && channelID == systemUID {
 			continue
 		}
 		row := conversationSyncLegacyResponse{
@@ -92,10 +106,10 @@ func (s *Server) handleConversationSyncLegacy(c *gin.Context) {
 		}
 		for _, msg := range item.Recents {
 			synced := legacyRecentMessageToSynced(msg)
-			if synced.FromUID == s.systemUID {
+			if synced.FromUID == systemUID {
 				synced.FromUID = ""
 			}
-			recent := newLegacyMessageResp(req.UID, synced)
+			recent := newLegacyMessageResp(uid, synced)
 			row.Recents = append(row.Recents, recent)
 			if row.LastClientMsgNo == "" && recent.MessageSeq == row.LastMessageSeq {
 				row.LastClientMsgNo = recent.ClientMsgNo
@@ -103,12 +117,13 @@ func (s *Server) handleConversationSyncLegacy(c *gin.Context) {
 		}
 		resp = append(resp, row)
 	}
-	c.JSON(http.StatusOK, resp)
-	succeeded = true
-	timer.finish(c, "response", responseStart, true)
+	return resp
 }
 
 func parseLegacyConversationCursors(uid, encoded string) []conversationusecase.LegacyConversationCursor {
+	if encoded == "" {
+		return nil
+	}
 	parts := strings.Split(encoded, "|")
 	result := make([]conversationusecase.LegacyConversationCursor, 0, len(parts))
 	for _, part := range parts {

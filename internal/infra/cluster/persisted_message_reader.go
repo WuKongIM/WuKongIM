@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/WuKongIM/WuKongIM/internal/usecase/message"
+	pkgcluster "github.com/WuKongIM/WuKongIM/pkg/cluster"
 	clusterchannels "github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
 )
 
@@ -32,13 +33,18 @@ func (r *PersistedMessageReader) ReadPersistedMessages(ctx context.Context, quer
 	if len(batch) != len(reads) {
 		return nil, message.ErrSyncBatchResultMismatch
 	}
+	_, ownedNode := r.node.(*pkgcluster.Node)
 	results := make([]message.MessageScanResult, len(batch))
 	for i, item := range batch {
 		results[i].Err = mapAppendError(item.Err)
 		if item.Err != nil {
 			continue
 		}
-		results[i].Messages = committedMessagesFromChannel(item.Read.Messages)
+		if ownedNode {
+			results[i].Messages = ownedMessagesFromChannel(item.Read.Messages)
+		} else {
+			results[i].Messages = committedMessagesFromChannel(item.Read.Messages)
+		}
 		// A short byte-limited scan is not proof that the requested range ended.
 		if len(item.Read.Messages) > 0 {
 			q := queries[i]

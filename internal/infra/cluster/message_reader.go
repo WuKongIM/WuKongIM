@@ -6,6 +6,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	channelruntime "github.com/WuKongIM/WuKongIM/pkg/channel"
 	channelstore "github.com/WuKongIM/WuKongIM/pkg/channel/store"
+	pkgcluster "github.com/WuKongIM/WuKongIM/pkg/cluster"
 	clusterchannels "github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 )
@@ -69,13 +70,18 @@ func (r *CommittedMessageReader) ReadCommittedMessages(ctx context.Context, quer
 	if len(readResults) != len(queries) {
 		return nil, message.ErrSyncBatchResultMismatch
 	}
+	_, ownedNode := r.node.(*pkgcluster.Node)
 	results := make([]message.MessageScanResult, len(readResults))
 	for index, read := range readResults {
 		if read.Err != nil {
 			results[index].Err = mapAppendError(read.Err)
 			continue
 		}
-		results[index].Messages = committedMessagesFromChannel(read.Read.Messages)
+		if ownedNode {
+			results[index].Messages = ownedMessagesFromChannel(read.Read.Messages)
+		} else {
+			results[index].Messages = committedMessagesFromChannel(read.Read.Messages)
+		}
 		results[index].HasMore = read.ContentTruncated
 	}
 	return results, nil
@@ -91,6 +97,26 @@ func committedMessagesFromChannel(in []channelruntime.Message) []message.SyncedM
 			Setting: msg.Setting, FromUID: msg.FromUID, ClientMsgNo: msg.ClientMsgNo, Expire: msg.Expire,
 			Timestamp: int32(msg.ServerTimestampMS / 1000),
 			Payload:   append([]byte(nil), msg.Payload...),
+		}
+	}
+	return out
+}
+
+// ownedMessagesFromChannel transfers freshly decoded cluster-node payloads
+// without a second copy, honoring pkg/cluster/FLOW.md read ownership.
+func ownedMessagesFromChannel(in []channelruntime.Message) []message.SyncedMessage {
+	if len(in) == 0 {
+		return []message.SyncedMessage{}
+	}
+	out := make([]message.SyncedMessage, len(in))
+	for index, msg := range in {
+		out[index] = message.SyncedMessage{
+			Flags:     message.MessageFlags{SyncOnce: msg.SyncOnce, RedDot: msg.RedDot},
+			MessageID: msg.MessageID, MessageSeq: msg.MessageSeq, Version: msg.Version, UpdatedAtMS: msg.UpdatedAtMS,
+			ChannelID: msg.ChannelID, ChannelType: msg.ChannelType,
+			Setting: msg.Setting, FromUID: msg.FromUID, ClientMsgNo: msg.ClientMsgNo, Expire: msg.Expire,
+			Timestamp: int32(msg.ServerTimestampMS / 1000),
+			Payload:   msg.Payload,
 		}
 	}
 	return out

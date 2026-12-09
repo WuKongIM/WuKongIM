@@ -79,7 +79,10 @@ It does not subscribe users, deliver messages, or implement storage and transpor
 - SEND, receive, delivery, and pull never mutate `read_seq` or `activated_at`.
 - The opaque cursor contains `(ActivatedAt, ChannelID, ChannelType)` only.
 - Hydrated payload bytes are cloned once into usecase-owned immutable data and
-  may then be transferred through synchronous response adapters without another copy.
+  may then be transferred through synchronous response adapters without another
+  copy; optional `OwnedHeadHydrator` and `OwnedLegacyMessageReader` ports
+  explicitly transfer already-detached head/recent slices in place without a
+  second defensive clone, while default ports retain defensive cloning.
 - Imported list-only hidden memberships remain accessible to history reads.
   They appear after a newer ordinary message or explicit activation, without
   modifying read/delete floors or native unread calculations.
