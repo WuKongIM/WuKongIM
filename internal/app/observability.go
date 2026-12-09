@@ -1702,9 +1702,20 @@ func fallbackRuntimePressureLabel(value, fallback string) string {
 	return value
 }
 
+var channelReactorPoolLabels = func() [64]string {
+	var labels [64]string
+	for i := range labels {
+		labels[i] = "reactor_" + strconv.Itoa(i)
+	}
+	return labels
+}()
+
 func channelReactorPoolLabel(reactorID int) string {
 	if reactorID < 0 {
 		return "reactor_unknown"
+	}
+	if reactorID < len(channelReactorPoolLabels) {
+		return channelReactorPoolLabels[reactorID]
 	}
 	return "reactor_" + strconv.Itoa(reactorID)
 }

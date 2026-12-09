@@ -2,12 +2,17 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	"github.com/stretchr/testify/require"
 )
@@ -177,4 +182,260 @@ func TestSendPermissionMalformedEnvelopeReleasesPermit(t *testing.T) {
 	_, err = s.handleSendPermissionRPC(context.Background(), []byte("invalid JSON"))
 	require.Error(t, err)
 	require.Zero(t, s.permissionInflight.Load())
+}
+
+type sendPermissionBatchCluster struct {
+	mu             sync.Mutex
+	node           multiraft.NodeID
+	remote         *Store
+	admitted       atomic.Int64
+	admissionCalls atomic.Int64
+	routeCalls     atomic.Int64
+	singleBarriers atomic.Int64
+	batchBarriers  atomic.Int64
+	lastBatchSlots []multiraft.SlotID
+	slotEpochs     map[multiraft.SlotID]uint64
+	failSlots      map[multiraft.SlotID]error
+	onBatchBarrier func()
+}
+
+func (c *sendPermissionBatchCluster) SlotIDs() []multiraft.SlotID {
+	return []multiraft.SlotID{1, 2, 3, 4}
+}
+func (c *sendPermissionBatchCluster) SlotForKey(k string) multiraft.SlotID {
+	switch {
+	case strings.HasPrefix(k, "s1-"):
+		return 1
+	case strings.HasPrefix(k, "s2-"):
+		return 2
+	case strings.HasPrefix(k, "s3-"):
+		return 3
+	default:
+		return 4
+	}
+}
+func (c *sendPermissionBatchCluster) HashSlotForKey(k string) uint16 {
+	return uint16(c.SlotForKey(k))
+}
+func (c *sendPermissionBatchCluster) HashSlotsOf(s multiraft.SlotID) []uint16 {
+	return []uint16{uint16(s)}
+}
+func (c *sendPermissionBatchCluster) HashSlotTableVersion() uint64 { return 1 }
+func (c *sendPermissionBatchCluster) LeaderOf(multiraft.SlotID) (multiraft.NodeID, error) {
+	return 2, nil
+}
+func (c *sendPermissionBatchCluster) IsLocal(n multiraft.NodeID) bool { return c.node == n }
+func (c *sendPermissionBatchCluster) PeersForSlot(multiraft.SlotID) []multiraft.NodeID {
+	return []multiraft.NodeID{2}
+}
+func (c *sendPermissionBatchCluster) RPCService(ctx context.Context, _ multiraft.NodeID, _ multiraft.SlotID, _ uint8, p []byte) ([]byte, error) {
+	return c.remote.handleSendPermissionRPC(ctx, p)
+}
+func (c *sendPermissionBatchCluster) AcquireSendPermissionRead(context.Context) (func(), error) {
+	c.admissionCalls.Add(1)
+	c.admitted.Add(1)
+	return func() { c.admitted.Add(-1) }, nil
+}
+func (c *sendPermissionBatchCluster) SendPermissionRoutes(keys []string) []SendPermissionRoute {
+	c.routeCalls.Add(1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]SendPermissionRoute, len(keys))
+	for i, k := range keys {
+		slot := c.SlotForKey(k)
+		epoch := uint64(1)
+		if c.slotEpochs != nil && c.slotEpochs[slot] != 0 {
+			epoch = c.slotEpochs[slot]
+		}
+		out[i] = SendPermissionRoute{
+			HashSlot:            uint16(slot),
+			LocalAuthorityEpoch: epoch,
+			Fence: SendPermissionFence{
+				SlotID:        uint64(slot),
+				LeaderNodeID:  2,
+				LeaderTerm:    1,
+				ConfigEpoch:   1,
+				RouteRevision: 1,
+			},
+		}
+	}
+	return out
+}
+func (c *sendPermissionBatchCluster) ReadSlotBarrier(_ context.Context, slot multiraft.SlotID) error {
+	c.singleBarriers.Add(1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failSlots[slot]
+}
+func (c *sendPermissionBatchCluster) ReadSlotBarriers(_ context.Context, slots []multiraft.SlotID) []error {
+	if c.admitted.Load() == 0 {
+		errs := make([]error, len(slots))
+		for i := range errs {
+			errs[i] = errors.New("unfenced batch read")
+		}
+		return errs
+	}
+	c.batchBarriers.Add(1)
+	c.mu.Lock()
+	c.lastBatchSlots = append([]multiraft.SlotID(nil), slots...)
+	after := c.onBatchBarrier
+	errs := make([]error, len(slots))
+	for i, s := range slots {
+		errs[i] = c.failSlots[s]
+	}
+	c.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	return errs
+}
+
+type recordingSendPermissionObserver struct {
+	mu     sync.Mutex
+	stages map[string]int
+}
+
+func (o *recordingSendPermissionObserver) ObserveSendPermissionStage(stage, _ string, _ time.Duration) {
+	o.mu.Lock()
+	if o.stages == nil {
+		o.stages = make(map[string]int)
+	}
+	o.stages[stage]++
+	o.mu.Unlock()
+}
+func (*recordingSendPermissionObserver) ObserveSendPermissionCount(string, int) {}
+func (*recordingSendPermissionObserver) ObserveSendPermissionInflight(int)      {}
+
+func TestSendPermissionServeAdmittedBatchesReadSlotBarriersAndSnapshot(t *testing.T) {
+	db, err := metadb.Open(t.TempDir())
+	require.NoError(t, err)
+	defer db.Close()
+
+	wb := db.NewWriteBatch()
+	for slot := 1; slot <= 4; slot++ {
+		uid := fmt.Sprintf("s%d-u", slot)
+		_, err = wb.ApplySendBan(metadb.HashSlot(slot), metadb.SendBanMutation{UID: uid, SendBan: 1})
+		require.NoError(t, err)
+	}
+	require.NoError(t, wb.Commit())
+	require.NoError(t, wb.Close())
+
+	observer := &recordingSendPermissionObserver{}
+	servingCluster := &sendPermissionBatchCluster{node: 2}
+	serving := New(servingCluster, db)
+	serving.SetSendPermissionObserver(observer)
+	originCluster := &sendPermissionBatchCluster{node: 1, remote: serving}
+	origin := New(originCluster, db)
+	t.Cleanup(origin.CloseSendPermissionReads)
+	t.Cleanup(serving.CloseSendPermissionReads)
+
+	reads := []PermissionMetadataRead{
+		{Kind: PermissionMetadataReadUserSendPolicy, UID: "s1-u"},
+		{Kind: PermissionMetadataReadUserSendPolicy, UID: "s2-u"},
+		{Kind: PermissionMetadataReadUserSendPolicy, UID: "s3-u"},
+		{Kind: PermissionMetadataReadUserSendPolicy, UID: "s4-u"},
+	}
+
+	// 1. Happy path across 4 Slots: 1 ReadSlotBarriers call (0 single calls),
+	// 1 admission, 2 receiver SendPermissionRoutes calls (pre + post), 4 barrier
+	// and 4 snapshot stage observations.
+	out := origin.ReadSendPermissionMetadataBatch(context.Background(), reads)
+	require.Len(t, out, 4)
+	for i, r := range out {
+		require.NoError(t, r.Err, "slot %d", i+1)
+		require.True(t, r.Found)
+		require.EqualValues(t, 1, r.UserPolicy.SendBan)
+	}
+	require.EqualValues(t, 0, servingCluster.singleBarriers.Load(), "multi-Slot envelope must use ReadSlotBarriers, not per-Slot ReadSlotBarrier")
+	require.EqualValues(t, 1, servingCluster.batchBarriers.Load(), "multi-Slot envelope must issue one ReadSlotBarriers call")
+	require.EqualValues(t, 1, servingCluster.admissionCalls.Load(), "multi-Slot envelope must share one maintenance admission")
+	require.EqualValues(t, 2, servingCluster.routeCalls.Load(), "multi-Slot envelope must pre/post validate routes in two batched calls")
+	require.Zero(t, servingCluster.admitted.Load())
+	observer.mu.Lock()
+	require.Equal(t, 4, observer.stages["barrier"])
+	require.Equal(t, 4, observer.stages["snapshot"])
+	observer.mu.Unlock()
+
+	// 2. Partial barrier failure on Slot 2 must fail only Slot 2 while Slots 1, 3, 4 succeed.
+	servingCluster.mu.Lock()
+	servingCluster.failSlots = map[multiraft.SlotID]error{2: errors.New("no quorum")}
+	servingCluster.mu.Unlock()
+	out = origin.ReadSendPermissionMetadataBatch(context.Background(), reads)
+	require.NoError(t, out[0].Err)
+	require.Error(t, out[1].Err)
+	require.NoError(t, out[2].Err)
+	require.NoError(t, out[3].Err)
+
+	// 3. Partial ABA local epoch bump on Slot 3 between pre- and post-validation
+	// must reject ONLY Slot 3 as stale_route (triggering retry only for Slot 3).
+	servingCluster.mu.Lock()
+	servingCluster.failSlots = nil
+	servingCluster.slotEpochs = map[multiraft.SlotID]uint64{1: 1, 2: 1, 3: 1, 4: 1}
+	bumped := false
+	servingCluster.onBatchBarrier = func() {
+		servingCluster.mu.Lock()
+		if !bumped {
+			bumped = true
+			servingCluster.slotEpochs[3] = 2
+		}
+		servingCluster.mu.Unlock()
+	}
+	servingCluster.mu.Unlock()
+	servingCluster.batchBarriers.Store(0)
+	servingCluster.singleBarriers.Store(0)
+	out = origin.ReadSendPermissionMetadataBatch(context.Background(), reads)
+	for i, r := range out {
+		require.NoError(t, r.Err, "after single retry of slot 3, index %d must succeed", i)
+		require.EqualValues(t, 1, r.UserPolicy.SendBan)
+	}
+	require.EqualValues(t, 1, servingCluster.batchBarriers.Load(), "initial 4-slot attempt uses ReadSlotBarriers")
+	require.EqualValues(t, 1, servingCluster.singleBarriers.Load(), "retry must re-read ONLY stale Slot 3")
+
+	// 4. All-groups barrier failure must never reach StagePermissionSnapshot.
+	servingCluster.mu.Lock()
+	servingCluster.onBatchBarrier = nil
+	servingCluster.failSlots = map[multiraft.SlotID]error{
+		1: context.Canceled, 2: context.Canceled, 3: context.Canceled, 4: context.Canceled,
+	}
+	servingCluster.mu.Unlock()
+	recorder, err := rpctrace.NewRecorder(1)
+	require.NoError(t, err)
+	trace := recorder.Start(context.Background(), rpctrace.SideServer, uint16(sendPermissionRPCServiceID))
+	req := sendPermissionRequest{Format: 1}
+	for slot := 1; slot <= 4; slot++ {
+		req.Groups = append(req.Groups, sendPermissionGroup{
+			Fence: SendPermissionFence{SlotID: uint64(slot), LeaderNodeID: 2, LeaderTerm: 1, ConfigEpoch: 1, RouteRevision: 1},
+			Reads: []sendPermissionRead{{Index: slot - 1, HashSlot: uint16(slot), Read: reads[slot-1]}},
+		})
+	}
+	reply, err := serving.serveAdmittedSendPermissions(rpctrace.With(context.Background(), trace), req)
+	require.NoError(t, err)
+	for _, g := range reply.Groups {
+		require.Equal(t, "unavailable", g.Status)
+	}
+	sample := trace.Finish(rpctrace.ResultError)
+	for _, sp := range sample.Spans {
+		require.NotEqual(t, rpctrace.StagePermissionSnapshot, sp.Stage, "failed barriers must never reach snapshot stage")
+	}
+}
+
+func TestEstimateSendPermissionReadJSONBytesMatchesMarshalWithZeroAllocs(t *testing.T) {
+	cases := []sendPermissionRead{
+		{Index: 0, HashSlot: 0, Read: PermissionMetadataRead{Kind: PermissionMetadataReadUserSendPolicy, UID: "u1"}},
+		{Index: 4095, HashSlot: 255, Read: PermissionMetadataRead{Kind: PermissionMetadataReadSubscriberContains, ChannelID: "group-abc-123", ChannelType: 2, UID: "user_999"}},
+		{Index: 12, HashSlot: 7, Read: PermissionMetadataRead{Kind: PermissionMetadataReadChannel, ChannelID: "ch\"\\<>&\n\t\x00中文\u2028\u2029", ChannelType: 255, UID: "u\"test"}},
+	}
+	for i, tc := range cases {
+		raw, err := json.Marshal(tc)
+		require.NoError(t, err)
+		est := estimateSendPermissionReadJSONBytes(tc)
+		require.GreaterOrEqual(t, est, len(raw), "case %d estimate must never underestimate JSON bytes", i)
+		if i < 2 {
+			require.Equal(t, len(raw), est, "case %d ASCII estimate must match exact JSON length", i)
+		}
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = estimateSendPermissionReadJSONBytes(cases[1])
+	})
+	require.Zero(t, allocs, "estimateSendPermissionReadJSONBytes must not allocate")
 }

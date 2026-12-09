@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -42,6 +43,23 @@ type ChannelAppendMetrics struct {
 	effectDuration           *prometheus.HistogramVec
 	effectItems              *prometheus.HistogramVec
 	idempotencyRecoveryItems *prometheus.CounterVec
+
+	routerPressureOnce       sync.Once
+	routerGroupInflightGauge prometheus.Gauge
+	routerGroupCapacityGauge prometheus.Gauge
+
+	writerPressureOnce            sync.Once
+	writerAdmissionGauge          prometheus.Gauge
+	writerAdmissionCapGauge       prometheus.Gauge
+	writerPoolRunningGauge        prometheus.Gauge
+	writerPoolCapGauge            prometheus.Gauge
+	writerStatePendingAppendGauge prometheus.Gauge
+	writerStateInflightGauge      prometheus.Gauge
+	writerStatePostCommitGauge    prometheus.Gauge
+	postCommitHandoffGauge        prometheus.Gauge
+	postCommitHandoffCapGauge     prometheus.Gauge
+	postCommitRetryQueueGauge     prometheus.Gauge
+	postCommitRetryContendedGauge prometheus.Gauge
 }
 
 func newChannelAppendMetrics(registry prometheus.Registerer, labels prometheus.Labels) *ChannelAppendMetrics {
@@ -276,8 +294,12 @@ func (m *ChannelAppendMetrics) SetRouterGroupPressure(inflight int, capacity int
 	if capacity < 0 {
 		capacity = 0
 	}
-	m.routerGroupInflight.WithLabelValues().Set(float64(inflight))
-	m.routerGroupCapacity.WithLabelValues().Set(float64(capacity))
+	m.routerPressureOnce.Do(func() {
+		m.routerGroupInflightGauge = m.routerGroupInflight.WithLabelValues()
+		m.routerGroupCapacityGauge = m.routerGroupCapacity.WithLabelValues()
+	})
+	m.routerGroupInflightGauge.Set(float64(inflight))
+	m.routerGroupCapacityGauge.Set(float64(capacity))
 }
 
 // ObserveLocalAdmission records one local writer admission attempt.
@@ -297,21 +319,34 @@ func (m *ChannelAppendMetrics) SetWriterPressure(admissionDepth int, admissionCa
 	if m == nil {
 		return
 	}
-	m.writerAdmission.WithLabelValues().Set(float64(admissionDepth))
-	m.writerAdmissionCap.WithLabelValues().Set(float64(admissionCapacity))
-	m.writerPoolRunning.WithLabelValues().Set(float64(workerRunning))
-	m.writerPoolCap.WithLabelValues().Set(float64(workerCapacity))
-	m.writerStateItems.WithLabelValues("pending_append").Set(float64(pendingAppendItems))
-	m.writerStateItems.WithLabelValues("append_inflight").Set(float64(appendInflightItems))
-	m.writerStateItems.WithLabelValues("post_commit_backlog").Set(float64(postCommitBacklog))
-	m.postCommitHandoff.WithLabelValues().Set(float64(postCommitHandoffDepth))
-	m.postCommitHandoffCap.WithLabelValues().Set(float64(postCommitHandoffCapacity))
-	m.postCommitRetryQueue.WithLabelValues().Set(float64(postCommitRetryQueueDepth))
+	m.writerPressureOnce.Do(func() {
+		m.writerAdmissionGauge = m.writerAdmission.WithLabelValues()
+		m.writerAdmissionCapGauge = m.writerAdmissionCap.WithLabelValues()
+		m.writerPoolRunningGauge = m.writerPoolRunning.WithLabelValues()
+		m.writerPoolCapGauge = m.writerPoolCap.WithLabelValues()
+		m.writerStatePendingAppendGauge = m.writerStateItems.WithLabelValues("pending_append")
+		m.writerStateInflightGauge = m.writerStateItems.WithLabelValues("append_inflight")
+		m.writerStatePostCommitGauge = m.writerStateItems.WithLabelValues("post_commit_backlog")
+		m.postCommitHandoffGauge = m.postCommitHandoff.WithLabelValues()
+		m.postCommitHandoffCapGauge = m.postCommitHandoffCap.WithLabelValues()
+		m.postCommitRetryQueueGauge = m.postCommitRetryQueue.WithLabelValues()
+		m.postCommitRetryContendedGauge = m.postCommitRetryContended.WithLabelValues()
+	})
+	m.writerAdmissionGauge.Set(float64(admissionDepth))
+	m.writerAdmissionCapGauge.Set(float64(admissionCapacity))
+	m.writerPoolRunningGauge.Set(float64(workerRunning))
+	m.writerPoolCapGauge.Set(float64(workerCapacity))
+	m.writerStatePendingAppendGauge.Set(float64(pendingAppendItems))
+	m.writerStateInflightGauge.Set(float64(appendInflightItems))
+	m.writerStatePostCommitGauge.Set(float64(postCommitBacklog))
+	m.postCommitHandoffGauge.Set(float64(postCommitHandoffDepth))
+	m.postCommitHandoffCapGauge.Set(float64(postCommitHandoffCapacity))
+	m.postCommitRetryQueueGauge.Set(float64(postCommitRetryQueueDepth))
 	if postCommitRetryContended {
-		m.postCommitRetryContended.WithLabelValues().Set(1)
+		m.postCommitRetryContendedGauge.Set(1)
 		return
 	}
-	m.postCommitRetryContended.WithLabelValues().Set(0)
+	m.postCommitRetryContendedGauge.Set(0)
 }
 
 // ObserveEffectPool records effect pool admission and pressure.

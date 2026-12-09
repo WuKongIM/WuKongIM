@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -20,6 +21,10 @@ type SlotMetrics struct {
 	// readBarrierDuration records caller-visible ReadIndex/apply waits by a
 	// fixed result label only; per-Slot series would not scale to 256 Slots.
 	readBarrierDuration *prometheus.HistogramVec
+
+	seriesMu          sync.RWMutex
+	applyGapSeries    map[uint32]prometheus.Gauge
+	readBarrierSeries map[string]prometheus.Observer
 }
 
 func newSlotMetrics(registry prometheus.Registerer, labels prometheus.Labels) *SlotMetrics {
@@ -136,7 +141,22 @@ func (m *SlotMetrics) ObserveReadBarrier(result string, d time.Duration) {
 	if d < 0 {
 		d = 0
 	}
-	m.readBarrierDuration.WithLabelValues(result).Observe(d.Seconds())
+	m.seriesMu.RLock()
+	obs := m.readBarrierSeries[result]
+	m.seriesMu.RUnlock()
+	if obs == nil {
+		m.seriesMu.Lock()
+		if m.readBarrierSeries == nil {
+			m.readBarrierSeries = make(map[string]prometheus.Observer)
+		}
+		obs = m.readBarrierSeries[result]
+		if obs == nil {
+			obs = m.readBarrierDuration.WithLabelValues(result)
+			m.readBarrierSeries[result] = obs
+		}
+		m.seriesMu.Unlock()
+	}
+	obs.Observe(d.Seconds())
 }
 
 func (m *SlotMetrics) ObserveProposal(slotID uint32, dur time.Duration) {
@@ -181,7 +201,22 @@ func (m *SlotMetrics) SetApplyGap(slotID uint32, gap uint64) {
 	if m == nil {
 		return
 	}
-	m.applyGap.WithLabelValues(strconv.FormatUint(uint64(slotID), 10)).Set(float64(gap))
+	m.seriesMu.RLock()
+	gauge := m.applyGapSeries[slotID]
+	m.seriesMu.RUnlock()
+	if gauge == nil {
+		m.seriesMu.Lock()
+		if m.applyGapSeries == nil {
+			m.applyGapSeries = make(map[uint32]prometheus.Gauge)
+		}
+		gauge = m.applyGapSeries[slotID]
+		if gauge == nil {
+			gauge = m.applyGap.WithLabelValues(strconv.FormatUint(uint64(slotID), 10))
+			m.applyGapSeries[slotID] = gauge
+		}
+		m.seriesMu.Unlock()
+	}
+	gauge.Set(float64(gap))
 }
 
 // SetReplicaLag records the current lag for one bounded Slot replica.

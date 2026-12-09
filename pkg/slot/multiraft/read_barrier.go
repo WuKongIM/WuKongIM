@@ -150,9 +150,14 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 	if len(slotIDs) > len(pendingStack) {
 		pending = make([]pendingBarrier, 0, len(slotIDs))
 	}
+	var envStack [8]Envelope
 	var batchTx batchTransport
 	if !tracing {
-		batchTx.envelopes = make([]Envelope, 0, len(slotIDs)*2)
+		if len(slotIDs)*2 <= len(envStack) {
+			batchTx.envelopes = envStack[:0]
+		} else {
+			batchTx.envelopes = make([]Envelope, 0, len(slotIDs)*2)
+		}
 	}
 
 	for i, id := range slotIDs {
@@ -270,7 +275,13 @@ func (r *Runtime) StepBatch(ctx context.Context, envelopes []Envelope) error {
 	}
 	r.mu.RUnlock()
 
-	batchTx := batchTransport{envelopes: make([]Envelope, 0, len(envelopes))}
+	var envStack [8]Envelope
+	var batchTx batchTransport
+	if len(envelopes) <= len(envStack) {
+		batchTx.envelopes = envStack[:0]
+	} else {
+		batchTx.envelopes = make([]Envelope, 0, len(envelopes))
+	}
 	for i := range envelopes {
 		g := slots[i]
 		if g == nil {
