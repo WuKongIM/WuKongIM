@@ -83,17 +83,20 @@ func Decode(data []byte) (ClusterState, error) {
 	return st, nil
 }
 
+var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+
 // Checksum returns the CRC32C Castagnoli checksum over canonical JSON without checksum.
 func Checksum(st ClusterState) (string, error) {
-	st = st.Clone()
+	if !st.isNormalized() {
+		st = st.Clone()
+		st.Normalize()
+	}
 	st.Checksum = ""
-	st.Normalize()
 	payload, err := json.Marshal(checksumView(st))
 	if err != nil {
 		return "", err
 	}
-	table := crc32.MakeTable(crc32.Castagnoli)
-	return fmt.Sprintf("crc32c:%08x", crc32.Checksum(payload, table)), nil
+	return fmt.Sprintf("crc32c:%08x", crc32.Checksum(payload, castagnoliTable)), nil
 }
 
 func checksumView(st ClusterState) checksumClusterState {

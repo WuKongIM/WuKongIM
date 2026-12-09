@@ -109,7 +109,7 @@ func preparedCommitEntries(prepared []preparedCommitRows) (appendEntries, checkp
 		}
 		entry := item.store.log.channelEntry
 		entries := []*channelEntry{entry}
-		if item.checkpointLocked || item.checkpoint != nil {
+		if item.checkpointLocked || item.hasCheckpoint {
 			return entries, entries, false
 		}
 		return entries, nil, false
@@ -128,7 +128,7 @@ func preparedCommitEntries(prepared []preparedCommitRows) (appendEntries, checkp
 			} else {
 				appendEntries = append(appendEntries, entry)
 			}
-			if item.checkpointLocked || item.checkpoint != nil {
+			if item.checkpointLocked || item.hasCheckpoint {
 				if !slices.Contains(checkpointEntries, entry) {
 					checkpointEntries = append(checkpointEntries, entry)
 				}
@@ -154,7 +154,7 @@ func preparedCommitEntries(prepared []preparedCommitRows) (appendEntries, checkp
 			seenAppend[entry] = struct{}{}
 			appendEntries = append(appendEntries, entry)
 		}
-		if item.checkpointLocked || item.checkpoint != nil {
+		if item.checkpointLocked || item.hasCheckpoint {
 			if _, ok := seenCheckpoint[entry]; !ok {
 				seenCheckpoint[entry] = struct{}{}
 				checkpointEntries = append(checkpointEntries, entry)

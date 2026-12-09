@@ -463,24 +463,102 @@ func (b *peerBatcher) ensureTargetWorkersLocked(node ch.NodeID, target *peerTarg
 	return scheduleErr
 }
 
+type peerExchangeIntoLink interface {
+	ExchangeInto(context.Context, ch.NodeID, ExchangeBatch, []ExchangeItemResult) (ExchangeBatchResult, error)
+}
+
+const (
+	initialPooledPeerDrainCap = 8
+	maxPooledPeerDrainCap     = 64
+)
+
+func nextPooledDrainCap(want int) int {
+	n := initialPooledPeerDrainCap
+	for n < want {
+		n *= 2
+	}
+	return n
+}
+
+type peerDrainScratch struct {
+	items           []queuedPeerItem
+	results         []peerExchangeResult
+	errs            []error
+	exchangeItems   []ExchangeItem
+	replicateCopies []ReplicateRequest
+	decodedResults  []ExchangeItemResult
+}
+
+var peerDrainScratchPool = sync.Pool{
+	New: func() any {
+		return &peerDrainScratch{}
+	},
+}
+
+func borrowPeerDrainScratch() *peerDrainScratch {
+	return peerDrainScratchPool.Get().(*peerDrainScratch)
+}
+
+func releasePeerDrainScratch(s *peerDrainScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.items)
+	if cap(s.items) <= maxPooledPeerDrainCap {
+		s.items = s.items[:0]
+	} else {
+		s.items = nil
+	}
+	clear(s.results)
+	if cap(s.results) <= maxPooledPeerDrainCap {
+		s.results = s.results[:0]
+	} else {
+		s.results = nil
+	}
+	clear(s.errs)
+	if cap(s.errs) <= maxPooledPeerDrainCap {
+		s.errs = s.errs[:0]
+	} else {
+		s.errs = nil
+	}
+	clear(s.exchangeItems)
+	if cap(s.exchangeItems) <= maxPooledPeerDrainCap {
+		s.exchangeItems = s.exchangeItems[:0]
+	} else {
+		s.exchangeItems = nil
+	}
+	clear(s.replicateCopies)
+	if cap(s.replicateCopies) <= maxPooledPeerDrainCap {
+		s.replicateCopies = s.replicateCopies[:0]
+	} else {
+		s.replicateCopies = nil
+	}
+	clear(s.decodedResults)
+	if cap(s.decodedResults) <= maxPooledPeerDrainCap {
+		s.decodedResults = s.decodedResults[:0]
+	} else {
+		s.decodedResults = nil
+	}
+	peerDrainScratchPool.Put(s)
+}
+
 func (b *peerBatcher) drainTarget(node ch.NodeID, class peerWorkClass) {
 	defer b.finishTargetWorker(node, class)
-	var itemsBuf []queuedPeerItem
-	var resultsBuf []peerExchangeResult
-	var errsBuf []error
+	scratch := borrowPeerDrainScratch()
+	defer releasePeerDrainScratch(scratch)
 	for {
-		items := b.takeBatchInto(itemsBuf[:0], node, class)
+		items := b.takeBatchInto(scratch.items[:0], node, class)
 		if len(items) == 0 {
 			return
 		}
-		itemsBuf = items
+		scratch.items = items
 		queueStage, exchangeStage, endToEndStage := peerStageNames(class)
 		exchangeStarted := time.Now()
 		for index := range items {
 			observeReplicationStage(b.cfg.Observer, queueStage, nil, exchangeStarted.Sub(items[index].queuedAt))
 		}
-		results, errs := b.exchangeInto(resultsBuf[:0], errsBuf[:0], node, class, items)
-		resultsBuf, errsBuf = results, errs
+		results, errs := b.exchangeIntoScratch(scratch, node, class, items)
+		scratch.results, scratch.errs = results, errs
 		exchangeFinished := time.Now()
 		var exchangeErr error
 		for index := range errs {
@@ -626,28 +704,59 @@ func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class 
 }
 
 func (b *peerBatcher) exchangeInto(resultsDst []peerExchangeResult, errsDst []error, node ch.NodeID, class peerWorkClass, items []queuedPeerItem) ([]peerExchangeResult, []error) {
+	scratch := peerDrainScratch{results: resultsDst, errs: errsDst}
+	return b.exchangeIntoScratch(&scratch, node, class, items)
+}
+
+func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.NodeID, class peerWorkClass, items []queuedPeerItem) ([]peerExchangeResult, []error) {
 	var results []peerExchangeResult
-	if cap(resultsDst) >= len(items) {
-		results = resultsDst[:len(items)]
+	if cap(scratch.results) >= len(items) {
+		results = scratch.results[:len(items)]
 		clear(results)
 	} else {
-		results = make([]peerExchangeResult, len(items))
+		results = make([]peerExchangeResult, len(items), nextPooledDrainCap(len(items)))
 	}
 	var errs []error
-	if cap(errsDst) >= len(items) {
-		errs = errsDst[:len(items)]
+	if cap(scratch.errs) >= len(items) {
+		errs = scratch.errs[:len(items)]
 		clear(errs)
 	} else {
-		errs = make([]error, len(items))
+		errs = make([]error, len(items), nextPooledDrainCap(len(items)))
 	}
 	priority := ExchangePriorityForeground
 	if class == peerWorkBackground {
 		priority = ExchangePriorityBackground
 	}
-	batch := ExchangeBatch{Version: ExchangeVersion, Priority: priority, Items: make([]ExchangeItem, len(items))}
+	_, borrowScratch := b.cfg.Link.(peerExchangeIntoLink)
+	var exchangeItems []ExchangeItem
+	if borrowScratch {
+		if cap(scratch.exchangeItems) >= len(items) {
+			exchangeItems = scratch.exchangeItems[:len(items)]
+			clear(exchangeItems)
+		} else {
+			exchangeItems = make([]ExchangeItem, len(items), nextPooledDrainCap(len(items)))
+		}
+		scratch.exchangeItems = exchangeItems
+	} else {
+		exchangeItems = make([]ExchangeItem, len(items))
+	}
+	batch := ExchangeBatch{Version: ExchangeVersion, Priority: priority, Items: exchangeItems}
 	var replicateCopies []ReplicateRequest
-	if len(items) > 1 && (items[0].kind == ExchangeReplicate || items[0].kind == ExchangeStoragePrepare || items[0].kind == ExchangeStorageCancel) {
-		replicateCopies = make([]ReplicateRequest, len(items))
+	if items[0].kind == ExchangeReplicate || items[0].kind == ExchangeStoragePrepare || items[0].kind == ExchangeStorageCancel {
+		if borrowScratch {
+			if cap(scratch.replicateCopies) >= len(items) {
+				replicateCopies = scratch.replicateCopies[:len(items)]
+				clear(replicateCopies)
+			} else {
+				replicateCopies = make([]ReplicateRequest, len(items), nextPooledDrainCap(len(items)))
+			}
+			scratch.replicateCopies = replicateCopies
+		} else {
+			replicateCopies = make([]ReplicateRequest, len(items))
+		}
+	}
+	if borrowScratch && cap(scratch.decodedResults) < len(items) {
+		scratch.decodedResults = make([]ExchangeItemResult, 0, nextPooledDrainCap(len(items)))
 	}
 	for index := range items {
 		item := &items[index]
@@ -671,8 +780,11 @@ func (b *peerBatcher) exchangeInto(resultsDst []peerExchangeResult, errsDst []er
 		}
 	}
 	ctx, cancel := context.WithTimeout(b.cfg.OwnerContext, b.cfg.ExchangeTimeout)
-	response, err := callPeerExchange(ctx, b.cfg.Link, node, batch)
+	response, ownedResponse, err := callPeerExchangeInto(ctx, b.cfg.Link, node, batch, scratch.decodedResults)
 	cancel()
+	if ownedResponse && cap(response.Items) > cap(scratch.decodedResults) && cap(response.Items) <= maxPooledPeerDrainCap {
+		scratch.decodedResults = response.Items
+	}
 	if err != nil {
 		for index := range items {
 			if items[index].kind == ExchangeReplicate {
@@ -751,14 +863,20 @@ func (b *peerBatcher) exchangeInto(resultsDst []peerExchangeResult, errsDst []er
 	return results, errs
 }
 
-func callPeerExchange(ctx context.Context, link PeerLink, node ch.NodeID, batch ExchangeBatch) (response ExchangeBatchResult, err error) {
+func callPeerExchangeInto(ctx context.Context, link PeerLink, node ch.NodeID, batch ExchangeBatch, dst []ExchangeItemResult) (response ExchangeBatchResult, owned bool, err error) {
 	defer func() {
 		if recover() != nil {
 			response = ExchangeBatchResult{}
+			owned = false
 			err = errPeerExchangePanic
 		}
 	}()
-	return link.Exchange(ctx, node, batch)
+	if into, ok := link.(peerExchangeIntoLink); ok {
+		resp, callErr := into.ExchangeInto(ctx, node, batch, dst)
+		return resp, true, callErr
+	}
+	resp, callErr := link.Exchange(ctx, node, batch)
+	return resp, false, callErr
 }
 
 func validReplicateResult(request ReplicateRequest, result ReplicateResult) bool {

@@ -42,6 +42,12 @@ func (g *QuorumExchangeGateway) Clear() {
 
 // Handle forwards one bounded exchange to the current runtime.
 func (g *QuorumExchangeGateway) Handle(ctx context.Context, from ch.NodeID, batch replication.ExchangeBatch) (replication.ExchangeBatchResult, error) {
+	return g.HandleInto(ctx, from, batch, nil)
+}
+
+// HandleInto forwards one bounded exchange to the current runtime, reusing dst
+// for response items when supported by the underlying server.
+func (g *QuorumExchangeGateway) HandleInto(ctx context.Context, from ch.NodeID, batch replication.ExchangeBatch, dst []replication.ExchangeItemResult) (replication.ExchangeBatchResult, error) {
 	if g == nil {
 		return replication.ExchangeBatchResult{}, ch.ErrNotReady
 	}
@@ -49,7 +55,23 @@ func (g *QuorumExchangeGateway) Handle(ctx context.Context, from ch.NodeID, batc
 	if target == nil || target.server == nil {
 		return replication.ExchangeBatchResult{}, ch.ErrNotReady
 	}
+	if into, ok := target.server.(quorumExchangeServerInto); ok {
+		return into.HandleInto(ctx, from, batch, dst)
+	}
 	return target.server.Handle(ctx, from, batch)
 }
 
+func (g *QuorumExchangeGateway) supportsBorrowedExchange() bool {
+	if g == nil {
+		return false
+	}
+	target := g.current.Load()
+	if target == nil || target.server == nil {
+		return false
+	}
+	_, ok := target.server.(quorumExchangeServerInto)
+	return ok
+}
+
 var _ QuorumExchangeServer = (*QuorumExchangeGateway)(nil)
+var _ quorumExchangeServerInto = (*QuorumExchangeGateway)(nil)

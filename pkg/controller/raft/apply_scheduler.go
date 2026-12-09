@@ -58,6 +58,8 @@ type applyScheduler struct {
 	completeMembership membershipCompletion
 	onApplied          func(context.Context, uint64) error
 	onTaskTransitions  func([]fsm.TaskTransition)
+	batchBuf           []fsm.AppliedCommand
+	indexesBuf         []uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -164,9 +166,34 @@ func (s *applyScheduler) applyJob(ctx context.Context, job toApply) error {
 	return s.applyEntries(ctx, job.entries, job.confChangeC)
 }
 
+const maxRetainedApplyScratchCap = 64
+
 func (s *applyScheduler) applyEntries(ctx context.Context, entries []raftpb.Entry, confChangeC chan confChangeRequest) error {
-	batch := make([]fsm.AppliedCommand, 0, s.cfg.MaxEntries)
-	indexes := make([]uint64, 0, s.cfg.MaxEntries)
+	if len(entries) == 0 {
+		return nil
+	}
+	wantCap := min(len(entries), s.cfg.MaxEntries)
+	batch := s.batchBuf[:0]
+	if cap(batch) < wantCap {
+		batch = make([]fsm.AppliedCommand, 0, wantCap)
+	}
+	indexes := s.indexesBuf[:0]
+	if cap(indexes) < wantCap {
+		indexes = make([]uint64, 0, wantCap)
+	}
+	defer func() {
+		clear(batch)
+		if cap(batch) <= maxRetainedApplyScratchCap {
+			s.batchBuf = batch[:0]
+		} else {
+			s.batchBuf = nil
+		}
+		if cap(indexes) <= maxRetainedApplyScratchCap {
+			s.indexesBuf = indexes[:0]
+		} else {
+			s.indexesBuf = nil
+		}
+	}()
 	var batchBytes uint64
 	flush := func() error {
 		if len(batch) == 0 {
@@ -197,6 +224,7 @@ func (s *applyScheduler) applyEntries(ctx context.Context, entries []raftpb.Entr
 				s.complete(indexes[i], proposalResultFromApplyResult(applyResult), proposalErr)
 			}
 		}
+		clear(batch)
 		batch = batch[:0]
 		indexes = indexes[:0]
 		batchBytes = 0

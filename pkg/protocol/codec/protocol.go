@@ -165,8 +165,19 @@ func (l *WKProto) DecodeFrame(data []byte, version uint8) (frame.Frame, int, err
 
 // EncodeFrame encodes a WKProto frame into an exact-sized newly allocated byte slice.
 func (l *WKProto) EncodeFrame(f frame.Frame, version uint8) ([]byte, error) {
+	return l.EncodeFrameInto(nil, f, version)
+}
+
+// EncodeFrameInto encodes a WKProto frame into dst when dst has sufficient
+// capacity, or into an exact-sized newly allocated byte slice otherwise.
+func (l *WKProto) EncodeFrameInto(dst []byte, f frame.Frame, version uint8) ([]byte, error) {
 	var enc Encoder
-	enc.buf = make([]byte, 0, encodedFrameSize(f, version))
+	size := encodedFrameSize(f, version)
+	if cap(dst) >= size {
+		enc.buf = dst[:0]
+	} else {
+		enc.buf = make([]byte, 0, size)
+	}
 	if err := l.encodeFrameWithEncoder(&enc, f, version); err != nil {
 		return nil, err
 	}

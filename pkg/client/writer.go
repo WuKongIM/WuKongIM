@@ -3,7 +3,6 @@ package client
 import (
 	"bytes"
 	"context"
-	"io"
 	"net"
 	"reflect"
 	"sync"
@@ -18,27 +17,42 @@ type writeKind uint8
 const (
 	writeKindSend writeKind = iota + 1
 	writeKindFrame
+	writeKindRecvack
 	writeKindClose
 )
 
 const maxPooledWriteBufferCapacity = 1 << 20
 
-var writeBufferPool = sync.Pool{
-	New: func() any {
-		return new(bytes.Buffer)
-	},
-}
+var (
+	writeBufferPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+	controlResultChanPool = sync.Pool{
+		New: func() any {
+			return make(chan error, 1)
+		},
+	}
+	deadlineCancelChanPool = sync.Pool{
+		New: func() any {
+			return make(chan struct{})
+		},
+	}
+)
 
 // writeRequest is one item accepted by the single socket writer pump.
 type writeRequest struct {
-	// kind selects whether this request is a SEND, control frame, or close marker.
+	// kind selects whether this request is a SEND, control frame, inline RECVACK, or close marker.
 	kind writeKind
 	// msg carries the high-level SEND payload before it is encoded as a frame.
 	msg Message
 	// pkt is the immutable SEND packet captured when the request was admitted.
 	pkt *frame.SendPacket
-	// frame carries non-SEND control frames such as PING or RECVACK.
+	// frame carries non-SEND control frames such as PING.
 	frame frame.Frame
+	// recvack carries inline RECVACK fields to avoid per-ACK heap allocation.
+	recvack frame.RecvackPacket
 	// entry tracks the pending SENDACK future for SEND requests.
 	entry *pendingEntry
 	// result receives the terminal write result for synchronous control requests.
@@ -246,7 +260,8 @@ func (c *Client) writeBatch(batch []writeRequest) (int, error) {
 
 	buf := acquireWriteBuffer(writeBatchSizeHint(batch))
 	defer releaseWriteBuffer(buf)
-	for _, req := range batch {
+	for i := range batch {
+		req := &batch[i]
 		switch req.kind {
 		case writeKindSend:
 			pkt := req.pkt
@@ -271,6 +286,10 @@ func (c *Client) writeBatch(batch []writeRequest) (int, error) {
 			if err := c.proto.WriteFrame(buf, req.frame, frame.LatestVersion); err != nil {
 				return buf.Len(), err
 			}
+		case writeKindRecvack:
+			if err := c.proto.WriteFrame(buf, &req.recvack, frame.LatestVersion); err != nil {
+				return buf.Len(), err
+			}
 		case writeKindClose:
 			return buf.Len(), ErrClosed
 		}
@@ -286,19 +305,7 @@ func (c *Client) writeBatch(batch []writeRequest) (int, error) {
 	}
 	writeCtx, cancel := writeContextForBatch(batch)
 	defer cancel()
-	err := c.withDeadline(writeCtx, conn.SetWriteDeadline, func() error {
-		for len(data) > 0 {
-			n, err := conn.Write(data)
-			if err != nil {
-				return err
-			}
-			if n == 0 {
-				return io.ErrShortWrite
-			}
-			data = data[n:]
-		}
-		return nil
-	})
+	err := c.writeDataWithDeadline(writeCtx, conn, data)
 	if err != nil {
 		return bytesWritten, err
 	}
@@ -429,7 +436,7 @@ func writeRequestEncodedSizeHint(req writeRequest) int {
 			return 64 + len(req.msg.Payload) + len(req.msg.ClientMsgNo) + len(req.msg.ChannelID) + len(req.msg.Topic)
 		}
 		return 64 + len(pkt.Payload) + len(pkt.ClientMsgNo) + len(pkt.ChannelID) + len(pkt.MsgKey) + len(pkt.Topic) + len(pkt.StreamNo)
-	case writeKindFrame:
+	case writeKindFrame, writeKindRecvack:
 		return 64
 	default:
 		return 0

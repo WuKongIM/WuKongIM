@@ -27,12 +27,29 @@ const (
 
 var errInvalidExchangeFrame = errors.New("channel replication: invalid exchange frame")
 
+// EstimateExchangeBatchSize returns a tight initial byte capacity estimate for
+// encoding batch without extra wire reallocations.
+func EstimateExchangeBatchSize(batch ExchangeBatch) int {
+	return estimateExchangeBatchSize(batch)
+}
+
 // EncodeExchangeBatch encodes one bounded peer request batch.
 func EncodeExchangeBatch(batch ExchangeBatch) ([]byte, error) {
 	if batch.Version != ExchangeVersion || !batch.Priority.Valid() || len(batch.Items) == 0 || len(batch.Items) > MaxExchangeBatchItems {
 		return nil, ch.ErrInvalidConfig
 	}
 	buf := make([]byte, 0, estimateExchangeBatchSize(batch))
+	return AppendExchangeBatch(buf, batch)
+}
+
+// AppendExchangeBatch appends one bounded peer request batch to dst, enforcing
+// the per-batch encoded byte bound on the appended portion.
+func AppendExchangeBatch(dst []byte, batch ExchangeBatch) ([]byte, error) {
+	if batch.Version != ExchangeVersion || !batch.Priority.Valid() || len(batch.Items) == 0 || len(batch.Items) > MaxExchangeBatchItems {
+		return nil, ch.ErrInvalidConfig
+	}
+	startLen := len(dst)
+	buf := dst
 	buf = appendCodecUvarint(buf, uint64(batch.Version))
 	buf = append(buf, byte(batch.Priority))
 	buf = appendCodecUvarint(buf, uint64(len(batch.Items)))
@@ -86,7 +103,7 @@ func EncodeExchangeBatch(batch ExchangeBatch) ([]byte, error) {
 		default:
 			return nil, ch.ErrInvalidConfig
 		}
-		if len(buf) > MaxExchangeBatchBytes {
+		if len(buf)-startLen > MaxExchangeBatchBytes {
 			return nil, ch.ErrBackpressured
 		}
 	}
@@ -95,29 +112,49 @@ func EncodeExchangeBatch(batch ExchangeBatch) ([]byte, error) {
 
 // DecodeExchangeBatch decodes one bounded peer request batch.
 func DecodeExchangeBatch(data []byte) (ExchangeBatch, error) {
+	batch, _, err := DecodeExchangeBatchInto(data, nil, nil)
+	return batch, err
+}
+
+// DecodeExchangeBatchInto decodes one bounded peer request batch into optional
+// caller-owned scratch slices for items and replicate requests.
+func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []ReplicateRequest) (ExchangeBatch, []ReplicateRequest, error) {
 	if len(data) == 0 || len(data) > MaxExchangeBatchBytes {
-		return ExchangeBatch{}, errInvalidExchangeFrame
+		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
 	}
 	c := exchangeCursor{data: data}
 	version, ok := c.uvarint()
 	if !ok || version != uint64(ExchangeVersion) {
-		return ExchangeBatch{}, errInvalidExchangeFrame
+		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
 	}
 	priorityByte, ok := c.byte()
 	priority := ExchangePriority(priorityByte)
 	if !ok || !priority.Valid() {
-		return ExchangeBatch{}, errInvalidExchangeFrame
+		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
 	}
 	count, ok := c.count(MaxExchangeBatchItems)
 	if !ok || count == 0 {
-		return ExchangeBatch{}, errInvalidExchangeFrame
+		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
 	}
-	batch := ExchangeBatch{Version: ExchangeVersion, Priority: priority, Items: make([]ExchangeItem, count)}
+	var items []ExchangeItem
+	if cap(itemsDst) >= count {
+		items = itemsDst[:count]
+		clear(items)
+	} else {
+		items = make([]ExchangeItem, count)
+	}
+	var reqs []ReplicateRequest
+	if cap(reqsDst) >= count {
+		reqs = reqsDst[:0]
+	} else {
+		reqs = nil
+	}
+	batch := ExchangeBatch{Version: ExchangeVersion, Priority: priority, Items: items}
 	for index := range batch.Items {
 		requestID, valid := c.uvarint()
 		kind, validKind := c.byte()
 		if !valid || !validKind || requestID == 0 {
-			return ExchangeBatch{}, errInvalidExchangeFrame
+			return ExchangeBatch{}, reqs, errInvalidExchangeFrame
 		}
 		item := ExchangeItem{RequestID: requestID, Kind: ExchangeKind(kind)}
 		switch kind {
@@ -135,13 +172,17 @@ func DecodeExchangeBatch(data []byte) (ExchangeBatch, error) {
 				valid = valid && okWriter && request.Writer != (AuthorityID{})
 			}
 			if !valid || !request.Valid() {
-				return ExchangeBatch{}, errInvalidExchangeFrame
+				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
 			}
-			item.Replicate = &request
+			if reqs == nil {
+				reqs = make([]ReplicateRequest, 0, count)
+			}
+			reqs = append(reqs, request)
+			item.Replicate = &reqs[len(reqs)-1]
 			if item.Kind != ExchangeReplicate {
 				nonce, ok := c.uvarint()
 				if priority != ExchangePriorityForeground || !ok || nonce == 0 {
-					return ExchangeBatch{}, errInvalidExchangeFrame
+					return ExchangeBatch{}, reqs, errInvalidExchangeFrame
 				}
 				item.FundingNonce = nonce
 			}
@@ -153,24 +194,24 @@ func DecodeExchangeBatch(data []byte) (ExchangeBatch, error) {
 				valid = valid && okPromise && request.Promise != (AuthorityID{})
 			}
 			if priority != ExchangePriorityForeground || !valid || !request.Valid() {
-				return ExchangeBatch{}, errInvalidExchangeFrame
+				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
 			}
 			item.Probe = &request
 		case ExchangeFetch:
 			request, valid := c.fetchRequest()
 			if priority != ExchangePriorityForeground || !valid || !request.Valid() {
-				return ExchangeBatch{}, errInvalidExchangeFrame
+				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
 			}
 			item.Fetch = &request
 		default:
-			return ExchangeBatch{}, errInvalidExchangeFrame
+			return ExchangeBatch{}, reqs, errInvalidExchangeFrame
 		}
 		batch.Items[index] = item
 	}
 	if c.offset != len(data) {
-		return ExchangeBatch{}, errInvalidExchangeFrame
+		return ExchangeBatch{}, reqs, errInvalidExchangeFrame
 	}
-	return batch, nil
+	return batch, reqs, nil
 }
 
 // EncodeExchangeBatchResult encodes one bounded position-correlated response.
@@ -209,6 +250,12 @@ func EncodeExchangeBatchResult(result ExchangeBatchResult) ([]byte, error) {
 
 // DecodeExchangeBatchResult decodes one bounded position-correlated response.
 func DecodeExchangeBatchResult(data []byte) (ExchangeBatchResult, error) {
+	return DecodeExchangeBatchResultInto(data, nil)
+}
+
+// DecodeExchangeBatchResultInto decodes one bounded position-correlated response
+// into dst when dst has sufficient capacity, avoiding per-call slice allocation.
+func DecodeExchangeBatchResultInto(data []byte, dst []ExchangeItemResult) (ExchangeBatchResult, error) {
 	if len(data) == 0 || len(data) > MaxExchangeBatchBytes {
 		return ExchangeBatchResult{}, errInvalidExchangeFrame
 	}
@@ -221,7 +268,14 @@ func DecodeExchangeBatchResult(data []byte) (ExchangeBatchResult, error) {
 	if !ok || count == 0 {
 		return ExchangeBatchResult{}, errInvalidExchangeFrame
 	}
-	result := ExchangeBatchResult{Version: ExchangeVersion, Items: make([]ExchangeItemResult, count)}
+	var items []ExchangeItemResult
+	if cap(dst) >= count {
+		items = dst[:count]
+		clear(items)
+	} else {
+		items = make([]ExchangeItemResult, count)
+	}
+	result := ExchangeBatchResult{Version: ExchangeVersion, Items: items}
 	for index := range result.Items {
 		requestID, valid := c.uvarint()
 		nonce, okNonce := c.uvarint()
