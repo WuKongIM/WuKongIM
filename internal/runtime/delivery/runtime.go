@@ -702,7 +702,8 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	}
 	resolved := r.presence.EndpointsByTargets(ctx, plan.Targets)
 	var inlineOwners [inlineOwnerBuckets]ownerRouteBucket
-	owners := inlineOwners[:0]
+	inlineOwnerCount := 0
+	var overflowOwners []ownerRouteBucket
 	var ownerOverflow map[uint64]int
 	totalRoutes := 0
 	var firstErr error
@@ -737,32 +738,37 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 				continue
 			}
 			totalRoutes++
-			ownerIdx := -1
 			if ownerOverflow != nil {
 				if idx, ok := ownerOverflow[route.OwnerNodeID]; ok {
-					ownerIdx = idx
+					overflowOwners[idx].count++
+					continue
 				}
-			} else {
-				for idx := range owners {
-					if owners[idx].nodeID == route.OwnerNodeID {
-						ownerIdx = idx
-						break
-					}
+				ownerOverflow[route.OwnerNodeID] = len(overflowOwners)
+				overflowOwners = append(overflowOwners, ownerRouteBucket{nodeID: route.OwnerNodeID, count: 1})
+				continue
+			}
+			ownerIdx := -1
+			for idx := 0; idx < inlineOwnerCount; idx++ {
+				if inlineOwners[idx].nodeID == route.OwnerNodeID {
+					ownerIdx = idx
+					break
 				}
 			}
 			if ownerIdx >= 0 {
-				owners[ownerIdx].count++
+				inlineOwners[ownerIdx].count++
 				continue
 			}
-			ownerIdx = len(owners)
-			owners = append(owners, ownerRouteBucket{nodeID: route.OwnerNodeID, count: 1})
-			if ownerOverflow != nil {
-				ownerOverflow[route.OwnerNodeID] = ownerIdx
-			} else if len(owners) > inlineOwnerBuckets {
-				ownerOverflow = make(map[uint64]int, len(owners)*2)
-				for idx := range owners {
-					ownerOverflow[owners[idx].nodeID] = idx
-				}
+			if inlineOwnerCount < len(inlineOwners) {
+				inlineOwners[inlineOwnerCount] = ownerRouteBucket{nodeID: route.OwnerNodeID, count: 1}
+				inlineOwnerCount++
+				continue
+			}
+			overflowOwners = make([]ownerRouteBucket, inlineOwnerCount+1, inlineOwnerCount*2)
+			copy(overflowOwners, inlineOwners[:inlineOwnerCount])
+			overflowOwners[inlineOwnerCount] = ownerRouteBucket{nodeID: route.OwnerNodeID, count: 1}
+			ownerOverflow = make(map[uint64]int, len(overflowOwners)*2)
+			for idx := range overflowOwners {
+				ownerOverflow[overflowOwners[idx].nodeID] = idx
 			}
 		}
 	}
@@ -771,21 +777,53 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		return firstErr
 	}
 
+	if ownerOverflow == nil && inlineOwnerCount == 1 {
+		bucket := inlineOwners[0]
+		var routes []onlinedelivery.Route
+		if len(plan.Targets) == 1 && len(resolved) > 0 && resolved[0].Err == nil && totalRoutes == len(resolved[0].Routes) {
+			routes = resolved[0].Routes[:totalRoutes:totalRoutes]
+		} else {
+			routes = make([]onlinedelivery.Route, 0, totalRoutes)
+			for i := range plan.Targets {
+				if i >= len(resolved) || resolved[i].Err != nil {
+					continue
+				}
+				for _, route := range resolved[i].Routes {
+					if route.OwnerNodeID == 0 || suppressSenderRoute(plan, route) {
+						continue
+					}
+					routes = append(routes, route)
+				}
+			}
+		}
+		if sample := r.runOwnerBatches(ctx, plan, resolved, bucket.nodeID, routes); sample.Err != nil && firstErr == nil {
+			firstErr = &planFailureError{sample: sample}
+		}
+		return firstErr
+	}
+
+	var multiOwners []ownerRouteBucket
+	if ownerOverflow != nil {
+		multiOwners = overflowOwners
+	} else {
+		multiOwners = make([]ownerRouteBucket, inlineOwnerCount)
+		copy(multiOwners, inlineOwners[:inlineOwnerCount])
+	}
 	routeBacking := make([]onlinedelivery.Route, totalRoutes)
 	nextOffset := 0
-	for idx := range owners {
-		owners[idx].offset = nextOffset
-		nextOffset += owners[idx].count
+	for idx := range multiOwners {
+		multiOwners[idx].offset = nextOffset
+		nextOffset += multiOwners[idx].count
 	}
 	var cursorStack [inlineOwnerBuckets]int
 	var cursors []int
-	if len(owners) <= len(cursorStack) {
-		cursors = cursorStack[:len(owners)]
+	if len(multiOwners) <= len(cursorStack) {
+		cursors = cursorStack[:len(multiOwners)]
 	} else {
-		cursors = make([]int, len(owners))
+		cursors = make([]int, len(multiOwners))
 	}
-	for idx := range owners {
-		cursors[idx] = owners[idx].offset
+	for idx := range multiOwners {
+		cursors[idx] = multiOwners[idx].offset
 	}
 	for i := range plan.Targets {
 		if i >= len(resolved) || resolved[i].Err != nil {
@@ -799,8 +837,8 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			if ownerOverflow != nil {
 				ownerIdx = ownerOverflow[route.OwnerNodeID]
 			} else {
-				for idx := range owners {
-					if owners[idx].nodeID == route.OwnerNodeID {
+				for idx := range multiOwners {
+					if multiOwners[idx].nodeID == route.OwnerNodeID {
 						ownerIdx = idx
 						break
 					}
@@ -811,22 +849,18 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			cursors[ownerIdx] = pos + 1
 		}
 	}
+	return r.runMultiOwnerBatches(ctx, plan, resolved, multiOwners, routeBacking, firstErr)
+}
 
-	if len(owners) == 1 {
-		bucket := owners[0]
-		if sample := r.runOwnerBatches(ctx, plan, resolved, bucket.nodeID, routeBacking[:bucket.count]); sample.Err != nil && firstErr == nil {
-			firstErr = &planFailureError{sample: sample}
-		}
-		return firstErr
-	}
-
-	var failureStack [inlineOwnerBuckets]PlanFailureSample
-	var ownerFailures []PlanFailureSample
-	if len(owners) <= len(failureStack) {
-		ownerFailures = failureStack[:len(owners)]
-	} else {
-		ownerFailures = make([]PlanFailureSample, len(owners))
-	}
+func (r *Runtime) runMultiOwnerBatches(
+	ctx context.Context,
+	plan onlinedelivery.RecipientDeliveryPlan,
+	resolved []TargetPresenceResult,
+	owners []ownerRouteBucket,
+	routeBacking []onlinedelivery.Route,
+	firstErr error,
+) error {
+	ownerFailures := make([]PlanFailureSample, len(owners))
 	runOwner := func(index int) {
 		bucket := owners[index]
 		routes := routeBacking[bucket.offset : bucket.offset+bucket.count]
