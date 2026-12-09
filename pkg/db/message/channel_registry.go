@@ -1,7 +1,6 @@
 package message
 
 import (
-	"container/list"
 	"sync"
 	"sync/atomic"
 
@@ -15,6 +14,10 @@ const defaultChannelWarmCacheEntries = 32 * 1024
 // Bound retained encoded bytes as well as entry count for long channel keys.
 const defaultChannelWarmKeyBytes = 16 << 20
 
+// Cap idle recycled warm-list nodes so churn stays allocation-free while
+// released warm memory remains tightly bounded.
+const maxWarmFreeEntries = 256
+
 // channelWarmState is the bounded, lease-independent append state retained
 // after a canonical entry reaches zero references. It never retains a usable
 // ChannelLog or a database operation admission.
@@ -27,14 +30,73 @@ type channelWarmState struct {
 	loaded                      bool
 	idempotencyMembership       idempotencyMembershipFilter
 	idempotencyMembershipLoaded bool
-	durableProposalTail         durableProposalTail
-	ordinaryIndexProof          ordinaryIndexProof
+	durableProposalTail         *durableProposalTail
+	ordinaryIndexProofEpoch     uint64
 	retentionRead               *retentionReadState
 }
 
 type channelWarmCacheEntry struct {
 	key   ChannelKey
 	state channelWarmState
+	prev  *channelWarmCacheEntry
+	next  *channelWarmCacheEntry
+}
+
+// channelWarmList is an intrusive doubly-linked LRU list for warm cache entries.
+type channelWarmList struct {
+	head   *channelWarmCacheEntry
+	tail   *channelWarmCacheEntry
+	length int
+}
+
+func (l *channelWarmList) Len() int {
+	return l.length
+}
+
+func (l *channelWarmList) front() *channelWarmCacheEntry {
+	return l.head
+}
+
+func (l *channelWarmList) init() {
+	l.head = nil
+	l.tail = nil
+	l.length = 0
+}
+
+func (l *channelWarmList) pushBack(node *channelWarmCacheEntry) {
+	node.prev = l.tail
+	node.next = nil
+	if l.tail != nil {
+		l.tail.next = node
+	} else {
+		l.head = node
+	}
+	l.tail = node
+	l.length++
+}
+
+func (l *channelWarmList) remove(node *channelWarmCacheEntry) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		l.head = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		l.tail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+	l.length--
+}
+
+func (l *channelWarmList) moveToBack(node *channelWarmCacheEntry) {
+	if node == l.tail {
+		return
+	}
+	l.remove(node)
+	l.pushBack(node)
 }
 
 // channelRegistry owns one canonical mutable entry per active channel key.
@@ -50,9 +112,12 @@ type channelRegistry struct {
 	// entries contains the one canonical mutable entry for each active key.
 	entries map[ChannelKey]*channelEntry
 	// warmEntries retains bounded append state without retaining a live lease.
-	warmEntries map[ChannelKey]*list.Element
-	// warmOrder orders retained state from least to most recently reclaimed.
-	warmOrder *list.List
+	warmEntries map[ChannelKey]*channelWarmCacheEntry
+	// warmOrder orders retained state from least to most recently used/reclaimed.
+	warmOrder channelWarmList
+	// warmFree recycles detached warm cache nodes under mu to avoid heap churn.
+	warmFree      *channelWarmCacheEntry
+	warmFreeCount int
 	// maxWarmEntries bounds retained state independently from channel count.
 	maxWarmEntries int
 	// warmKeyBytes counts encoded key backing arrays in the warm cache only.
@@ -93,8 +158,7 @@ type channelRegistrySnapshot struct {
 func newChannelRegistry() *channelRegistry {
 	r := &channelRegistry{
 		entries:         make(map[ChannelKey]*channelEntry),
-		warmEntries:     make(map[ChannelKey]*list.Element),
-		warmOrder:       list.New(),
+		warmEntries:     make(map[ChannelKey]*channelWarmCacheEntry),
 		maxWarmEntries:  defaultChannelWarmCacheEntries,
 		maxWarmKeyBytes: defaultChannelWarmKeyBytes,
 	}
@@ -117,19 +181,16 @@ func (r *channelRegistry) acquire(db *MessageDB, key ChannelKey, id ChannelID) (
 			return nil, dberrors.ErrConflict
 		}
 	} else {
-		warm, err := r.takeWarmLocked(key, id)
-		if err != nil {
-			return nil, err
-		}
+		warm, ok := r.takeWarmStateLocked(key, id)
 		entry = &channelEntry{db: db, key: key, id: id}
-		if warm != nil {
+		if ok {
 			entry.appendKeyCache = warm.appendKeyCache
 			entry.leo.Store(warm.leo)
 			entry.loaded.Store(warm.loaded)
 			entry.idempotencyMembership = warm.idempotencyMembership
 			entry.idempotencyMembershipLoaded = warm.idempotencyMembershipLoaded
 			entry.durableProposalTail = warm.durableProposalTail
-			entry.ordinaryIndexProof = warm.ordinaryIndexProof
+			entry.ordinaryIndexProofEpoch.Store(warm.ordinaryIndexProofEpoch)
 			entry.retentionRead.Store(warm.retentionRead)
 		}
 		if entry.appendKeyCache == nil {
@@ -204,21 +265,51 @@ func (r *channelRegistry) reclaimLocked(entry *channelEntry) {
 }
 
 func (r *channelRegistry) takeWarmLocked(key ChannelKey, id ChannelID) (*channelWarmState, error) {
-	element := r.warmEntries[key]
-	if element == nil {
+	state, ok := r.takeWarmStateLocked(key, id)
+	if !ok {
 		return nil, nil
 	}
-	cached := element.Value.(*channelWarmCacheEntry)
+	return &state, nil
+}
+
+func (r *channelRegistry) takeWarmStateLocked(key ChannelKey, id ChannelID) (channelWarmState, bool) {
+	cached := r.warmEntries[key]
+	if cached == nil {
+		return channelWarmState{}, false
+	}
 	if cached.state.id != id {
 		// A key reused with another durable identity must not inherit append
 		// state from the previous zero-reference generation.
-		r.removeWarmLocked(element)
-		return nil, nil
+		r.removeWarmLocked(cached)
+		return channelWarmState{}, false
 	}
-	r.removeWarmLocked(element)
-	// Removal transfers this retired state to the acquiring call. No cache
-	// entry can observe it again, so a second full-state copy is unnecessary.
-	return &cached.state, nil
+	state := cached.state
+	r.removeWarmLocked(cached)
+	return state, true
+}
+
+func (r *channelRegistry) allocWarmNodeLocked() *channelWarmCacheEntry {
+	if node := r.warmFree; node != nil {
+		r.warmFree = node.next
+		r.warmFreeCount--
+		node.next = nil
+		return node
+	}
+	return &channelWarmCacheEntry{}
+}
+
+func (r *channelRegistry) freeWarmNodeLocked(node *channelWarmCacheEntry) {
+	if node == nil {
+		return
+	}
+	// Clear references before recycling or dropping so retired state is GC-eligible.
+	*node = channelWarmCacheEntry{}
+	if r.warmFreeCount >= maxWarmFreeEntries {
+		return
+	}
+	node.next = r.warmFree
+	r.warmFree = node
+	r.warmFreeCount++
 }
 
 func (r *channelRegistry) retainWarmLocked(entry *channelEntry) {
@@ -228,7 +319,9 @@ func (r *channelRegistry) retainWarmLocked(entry *channelEntry) {
 	if existing := r.warmEntries[entry.key]; existing != nil {
 		r.removeWarmLocked(existing)
 	}
-	state := channelWarmState{
+	node := r.allocWarmNodeLocked()
+	node.key = entry.key
+	node.state = channelWarmState{
 		appendKeyCache:              entry.appendKeyCache,
 		key:                         entry.key,
 		id:                          entry.id,
@@ -237,17 +330,17 @@ func (r *channelRegistry) retainWarmLocked(entry *channelEntry) {
 		idempotencyMembership:       entry.idempotencyMembership,
 		idempotencyMembershipLoaded: entry.idempotencyMembershipLoaded,
 		durableProposalTail:         entry.durableProposalTail,
-		ordinaryIndexProof:          entry.ordinaryIndexProof,
+		ordinaryIndexProofEpoch:     entry.ordinaryIndexProofEpoch.Load(),
 		retentionRead:               entry.retentionRead.Load(),
 	}
 	entry.idempotencyMembership = idempotencyMembershipFilter{}
 	entry.idempotencyMembershipLoaded = false
-	entry.durableProposalTail = durableProposalTail{}
-	element := r.warmOrder.PushBack(&channelWarmCacheEntry{key: entry.key, state: state})
-	r.warmEntries[entry.key] = element
-	r.warmKeyBytes += state.appendKeyCache.retainedBytes()
+	entry.durableProposalTail = nil
+	r.warmOrder.pushBack(node)
+	r.warmEntries[entry.key] = node
+	r.warmKeyBytes += node.state.appendKeyCache.retainedBytes()
 	for len(r.warmEntries) > r.maxWarmEntries || r.warmKeyBytes > r.maxWarmKeyBytes {
-		oldest := r.warmOrder.Front()
+		oldest := r.warmOrder.front()
 		if oldest == nil {
 			break
 		}
@@ -257,11 +350,11 @@ func (r *channelRegistry) retainWarmLocked(entry *channelEntry) {
 
 // removeWarmLocked keeps byte accounting aligned with identity replacement,
 // acquisition, explicit invalidation and LRU eviction under the registry lock.
-func (r *channelRegistry) removeWarmLocked(element *list.Element) {
-	cached := element.Value.(*channelWarmCacheEntry)
-	r.warmKeyBytes -= cached.state.appendKeyCache.retainedBytes()
-	delete(r.warmEntries, cached.key)
-	r.warmOrder.Remove(element)
+func (r *channelRegistry) removeWarmLocked(node *channelWarmCacheEntry) {
+	r.warmKeyBytes -= node.state.appendKeyCache.retainedBytes()
+	delete(r.warmEntries, node.key)
+	r.warmOrder.remove(node)
+	r.freeWarmNodeLocked(node)
 }
 
 func (r *channelRegistry) invalidateWarm(key ChannelKey) {
@@ -270,11 +363,11 @@ func (r *channelRegistry) invalidateWarm(key ChannelKey) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	element := r.warmEntries[key]
-	if element == nil {
+	node := r.warmEntries[key]
+	if node == nil {
 		return
 	}
-	r.removeWarmLocked(element)
+	r.removeWarmLocked(node)
 }
 
 func (r *channelRegistry) beginClose() {
@@ -331,8 +424,10 @@ func (r *channelRegistry) detachEntries() {
 		entry.detached.Store(true)
 	}
 	r.entries = make(map[ChannelKey]*channelEntry)
-	r.warmEntries = make(map[ChannelKey]*list.Element)
-	r.warmOrder.Init()
+	r.warmEntries = make(map[ChannelKey]*channelWarmCacheEntry)
+	r.warmOrder.init()
+	r.warmFree = nil
+	r.warmFreeCount = 0
 	r.warmKeyBytes = 0
 	r.mu.Unlock()
 }

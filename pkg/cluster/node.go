@@ -1225,10 +1225,9 @@ func (n *Node) readChannelConversationHeads(ctx context.Context, ids []channelru
 	if !ok {
 		return nil, ErrNotStarted
 	}
-	results := make([]channels.ConversationHeadResult, len(ids))
-	eligibleIDs := make([]channelruntime.ChannelID, 0, len(ids))
-	eligibleBadges := make([]channels.ConversationBadgeQuery, 0, len(ids))
-	eligibleIndexes := make([]int, 0, len(ids))
+	if len(ids) == 0 {
+		return make([]channels.ConversationHeadResult, 0), nil
+	}
 	timer := n.conversationReadTimer(persisted)
 	metadataStart := timer.start()
 	metadataFailed := false
@@ -1246,47 +1245,86 @@ func (n *Node) readChannelConversationHeads(ctx context.Context, ids []channelru
 		defer cancel()
 	}
 	metadataResults := n.readConversationChannelMetadataBatch(headCtx, ids, useResolved)
+	var (
+		results         []channels.ConversationHeadResult
+		eligibleIDs     []channelruntime.ChannelID
+		eligibleBadges  []channels.ConversationBadgeQuery
+		eligibleIndexes []int
+	)
+	ensureFiltered := func(upto int) {
+		if results != nil {
+			return
+		}
+		results = make([]channels.ConversationHeadResult, len(ids))
+		eligibleIDs = make([]channelruntime.ChannelID, 0, len(ids)-1)
+		eligibleIndexes = make([]int, 0, len(ids)-1)
+		if len(badges) != 0 {
+			eligibleBadges = make([]channels.ConversationBadgeQuery, 0, len(ids)-1)
+		}
+		for i := 0; i < upto; i++ {
+			eligibleIDs = append(eligibleIDs, ids[i])
+			eligibleIndexes = append(eligibleIndexes, i)
+			if len(badges) != 0 {
+				eligibleBadges = append(eligibleBadges, badges[i])
+			}
+		}
+	}
 	for index, id := range ids {
 		metadata := metadataResults[index].Channel
 		err := metadataResults[index].Err
 		metadataFailed = metadataFailed || err != nil
 		switch {
 		case err == nil && metadataResults[index].Found && metadata.Disband != 0:
+			ensureFiltered(index)
 			results[index].Err = channelruntime.ErrChannelNotFound
 		case err == nil:
 			if useResolved {
 				raw := metadataResults[index].Runtime
 				if raw == nil {
+					ensureFiltered(index)
 					results[index].Err = channelruntime.ErrChannelNotFound
 					metadataFailed = true
 					continue
 				}
 				if raw.ChannelID != id.ID || raw.ChannelType != int64(id.Type) ||
 					(metadataResults[index].Found && (metadata.ChannelID != id.ID || metadata.ChannelType != int64(id.Type))) {
+					ensureFiltered(index)
 					results[index].Err = channelruntime.ErrStaleMeta
 					metadataFailed = true
 					continue
 				}
 				eligibleMetas = append(eligibleMetas, channels.ProjectRuntimeMeta(*raw))
 			}
-			eligibleIDs = append(eligibleIDs, id)
-			if len(badges) != 0 {
-				eligibleBadges = append(eligibleBadges, badges[index])
+			if results != nil {
+				eligibleIDs = append(eligibleIDs, id)
+				if len(badges) != 0 {
+					eligibleBadges = append(eligibleBadges, badges[index])
+				}
+				eligibleIndexes = append(eligibleIndexes, index)
 			}
-			eligibleIndexes = append(eligibleIndexes, index)
 		default:
+			ensureFiltered(index)
 			results[index].Err = err
 		}
 	}
 	timer.finish("metadata", metadataStart, metadataFailed)
-	if len(eligibleIDs) == 0 {
+	allEligible := results == nil
+	if !allEligible && len(eligibleIDs) == 0 {
 		return results, nil
 	}
-	read := reader.ReadConversationHeads
+	queryIDs := ids
+	queryBadges := badges
+	if !allEligible {
+		queryIDs = eligibleIDs
+		queryBadges = eligibleBadges
+	}
+	headsStart := timer.start()
+	var (
+		batch []channels.ConversationHeadResult
+		err   error
+	)
 	if useResolved {
-		read = func(ctx context.Context, ids []channelruntime.ChannelID, uid string, badges ...channels.ConversationBadgeQuery) ([]channels.ConversationHeadResult, error) {
-			return resolvedReader.ReadPersistedConversationHeadsResolved(ctx, ids, uid, eligibleMetas, badges...)
-		}
+		batch, err = resolvedReader.ReadPersistedConversationHeadsResolved(headCtx, queryIDs, uid, eligibleMetas, queryBadges...)
 	} else if persisted {
 		persistedReader, ok := n.channels.(interface {
 			ReadPersistedConversationHeads(context.Context, []channelruntime.ChannelID, string, ...channels.ConversationBadgeQuery) ([]channels.ConversationHeadResult, error)
@@ -1294,11 +1332,11 @@ func (n *Node) readChannelConversationHeads(ctx context.Context, ids []channelru
 		if !ok {
 			return nil, ErrNotStarted
 		}
-		read = persistedReader.ReadPersistedConversationHeads
+		batch, err = persistedReader.ReadPersistedConversationHeads(headCtx, queryIDs, uid, queryBadges...)
+	} else {
+		batch, err = reader.ReadConversationHeads(headCtx, queryIDs, uid, queryBadges...)
 	}
-	headsStart := timer.start()
-	batch, err := read(headCtx, eligibleIDs, uid, eligibleBadges...)
-	headsFailed := err != nil || len(batch) != len(eligibleIDs)
+	headsFailed := err != nil || len(batch) != len(queryIDs)
 	if timer.observer != nil {
 		for i := range batch {
 			headsFailed = headsFailed || batch[i].Err != nil
@@ -1308,7 +1346,7 @@ func (n *Node) readChannelConversationHeads(ctx context.Context, ids []channelru
 	if err != nil {
 		return nil, err
 	}
-	if len(batch) != len(eligibleIDs) {
+	if len(batch) != len(queryIDs) {
 		return nil, channelruntime.ErrInvalidConfig
 	}
 	targets := make([]*channelruntime.Message, 0, len(batch))
@@ -1325,7 +1363,9 @@ func (n *Node) readChannelConversationHeads(ctx context.Context, ids []channelru
 	if err != nil {
 		return nil, err
 	}
-
+	if allEligible {
+		return batch, nil
+	}
 	for index, result := range batch {
 		results[eligibleIndexes[index]] = result
 	}

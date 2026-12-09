@@ -79,8 +79,9 @@ committed progress, retention, lifecycle, and synchronous reactor facades.
   only positive sequences covered by local HW and the logical retention floor.
    Committed-read results own their payload bytes beyond store-handle closure,
    so upper layers may transfer them without another deep copy.
-   The optional persisted-frontier port reads LEO without an unused checkpoint;
-   committed reads keep the full Load contract and quorum boundary.
+   The optional persisted-frontier and read-only `PersistedHeadReader` ports read
+   LEO/head previews without unused checkpoints or mutable lease churn; committed
+   reads keep the full Load contract and quorum boundary.
 - Nonzero lifetimes require exact proposal format 2; publication metadata
   requires format 3 and message record codec 2. Native hashes remain unchanged.
   Channel RPC 11 and quorum exchange 6 preserve metadata; opt-in append RPC 12 also preserves exact route fences;

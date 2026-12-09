@@ -250,7 +250,7 @@ func TestExactAppendPublishesTailOnlyAfterCommit(t *testing.T) {
 		t.Fatalf("failed StoreAppendBatch() = %+v, want %v", secondResult, wantErr)
 	}
 	tail := store.log.durableProposalTail
-	if !tail.loaded || tail.proposal.manifest.CommandID != firstManifest.CommandID || tail.entry.Index != 1 {
+	if tail == nil || !tail.loaded || tail.proposal.manifest.CommandID != firstManifest.CommandID || tail.entry.Index != 1 {
 		t.Fatalf("tail after failed commit = %+v, want first committed proposal", tail)
 	}
 }

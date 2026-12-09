@@ -70,14 +70,14 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
   row, global message-ID index, idempotency/client index, sender index, and
   catalog as one atomic unit where applicable. System 19 holds the durable authority promise outside the log: an exact append whose writer authority (or, without one, its proposal's own authority) is below it is rejected; only an explicit higher writer raises it in the same commit.
 - Admitted promises share one synchronous batch per store. Canonical locks avoid hold-and-wait; input-order comparisons, durability-before-publication and ownership through commit remain mandatory.
-- A 32,768-entry bounded warm cache retains LEO, idempotency membership, and the
-  last committed exact proposal/entry identity across Channel lease reclamation.
-  It also shares immutable encoded keys across matching identity generations;
-  retained key backing arrays have a separate 16 MiB LRU bound. Reacquisition
-  always creates a fresh mutable entry and independently closable lease.
-  Fresh exact extensions with node-scoped message-ID allocation proof may
-  validate that immutable tail in memory; restart, eviction, replay, recovery,
-  suffix mutation, or an invalidated LEO falls back to durable validation.
+- A 32,768-entry intrusive LRU warm cache (with bounded node reuse and a 16 MiB
+  key-byte bound) retains LEO, idempotency membership, immutable keys, and a
+  pointer-transferred exact proposal/entry tail across reclamation. Reacquisition
+  always creates a fresh mutable entry and lease; read-only `PersistedChannelView`
+  borrows warm/active LEO, retention and atomic empty-SyncOnce proofs under
+  `beginUse`/`endUse` with zero-copy `engine.View` reads, falling back on cold,
+  stale-retention or SyncOnce channels. Fresh exact extensions with allocator
+  proof may validate the tail; restart, eviction, replay or recovery fall back.
 - Server-allocation proof may skip only existing message-ID reads. In-batch
   duplicate IDs and durable sender/client idempotency remain mandatory.
 - Exact retries return only durable, already-durable, definitely-not-written,

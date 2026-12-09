@@ -285,22 +285,11 @@ func (l *ChannelLog) getRowBySeq(ctx context.Context, seq uint64) (messageRow, b
 	if seq == 0 {
 		return messageRow{}, false, dberrors.ErrInvalidArgument
 	}
-	headerKey := encodeMessageRowKey(l.key, seq, messageHeaderFamilyID)
-	headerValue, okHeader, err := l.db.engine.Get(headerKey)
-	if err != nil {
-		return messageRow{}, false, err
+	var rowPrefix []byte
+	if l.appendKeyCache != nil {
+		rowPrefix = l.appendKeyCache.rowPrefix
 	}
-	if !okHeader {
-		return messageRow{}, false, nil
-	}
-	row := messageRow{MessageSeq: seq}
-	if err := decodeMessageHeader(headerKey, headerValue, &row); err != nil {
-		return messageRow{}, false, err
-	}
-	if err := validateMaterializedMessageRow(row); err != nil {
-		return messageRow{}, false, err
-	}
-	return row, true, nil
+	return getMessageRowBySeqWithPrefix(ctx, l.db, l.key, rowPrefix, seq)
 }
 
 func appendReadMessage(messages []Message, totalBytes int, msg Message, opts ReadOptions) ([]Message, int, bool) {

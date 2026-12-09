@@ -29,16 +29,17 @@ func (l *ChannelLog) loadRetentionState(ctx context.Context) (RetentionState, bo
 	if cached := l.retentionRead.Load(); cacheable && cached != nil && cached.generation == generation {
 		return cached.state, cached.present, nil
 	}
-	value, ok, err := l.db.engine.Get(encodeRetentionStateKey(l.key))
+	keyBuf := borrowKeyScratch()
+	defer releaseKeyScratch(keyBuf)
+	retentionKey := appendMessageSystemKey(keyBuf[:0], l.key, messageSystemIDRetention)
+	var state RetentionState
+	ok, err := l.db.engine.View(retentionKey, func(value []byte) error {
+		var decodeErr error
+		state, decodeErr = decodeRetentionState(value)
+		return decodeErr
+	})
 	if err != nil {
 		return RetentionState{}, false, err
-	}
-	var state RetentionState
-	if ok {
-		state, err = decodeRetentionState(value)
-		if err != nil {
-			return RetentionState{}, false, err
-		}
 	}
 	if current, idle := l.db.retentionReadGeneration(); cacheable && idle && current == generation {
 		l.retentionRead.Store(&retentionReadState{generation: generation, state: state, present: ok})

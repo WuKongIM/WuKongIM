@@ -30,13 +30,16 @@ type channelEntry struct {
 	idempotencyMembershipLoaded bool
 	// durableProposalTail caches the committed exact-append predecessor. It is
 	// guarded by appendMu and may only be published after the physical commit.
-	durableProposalTail durableProposalTail
+	// Stored behind a pointer so read-only channels avoid inline hash-struct overhead.
+	durableProposalTail *durableProposalTail
 	// authorityPromise caches the durable authority promise (system ID 19)
 	// under appendMu, fenced by the database mutation generation.
 	authorityPromise authorityPromiseCache
-	// ordinaryIndexProof records durable sparse-index absence under appendMu;
-	// SyncOnce staging, restore discard and import generations invalidate it.
-	ordinaryIndexProof ordinaryIndexProof
+	// ordinaryIndexProofEpoch stores the ordinaryIndexEpoch at which the
+	// durable SyncOnce sparse index was proven empty, or 0 when unproven/non-empty.
+	// Writers clear it to 0 before staging SyncOnce rows so concurrent readers
+	// loading leo before ordinaryIndexProofEpoch never observe a stale proof.
+	ordinaryIndexProofEpoch atomic.Uint64
 	// retentionRead holds immutable durable state under the DB mutation generation.
 	retentionRead atomic.Pointer[retentionReadState]
 	// checkpointMu serializes checkpoint reads followed by writes.

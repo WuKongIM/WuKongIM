@@ -1,6 +1,7 @@
 package message
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -172,33 +173,49 @@ func (l *ChannelLog) GetLastSenderMessageSeq(ctx context.Context, fromUID string
 		return 0, false, err
 	}
 	defer l.endUse()
+	var senderSeqPrefix []byte
+	if l.appendKeyCache != nil {
+		senderSeqPrefix = l.appendKeyCache.senderSeqIndexPrefix
+	}
+	return getLastSenderMessageSeqWithPrefix(ctx, l.db, l.key, senderSeqPrefix, fromUID, throughSeq)
+}
+
+func getLastSenderMessageSeqWithPrefix(ctx context.Context, db *MessageDB, channelKey ChannelKey, senderSeqPrefix []byte, fromUID string, throughSeq uint64) (uint64, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
+	}
+	if db == nil || db.engine == nil {
+		return 0, false, dberrors.ErrClosed
 	}
 	if fromUID == "" || throughSeq == 0 {
 		return 0, false, dberrors.ErrInvalidArgument
 	}
-
-	prefix := encodeMessageSenderSeqIndexPrefix(l.key, fromUID)
-	span := keycodec.NewPrefixSpan(prefix)
-	end := span.End
+	keyBuf := borrowKeyScratch()
+	defer releaseKeyScratch(keyBuf)
+	var start, end []byte
+	if len(senderSeqPrefix) > 0 {
+		start = append(keyBuf[:0], senderSeqPrefix...)
+		start = keycodec.AppendString(start, fromUID)
+	} else {
+		start = appendMessageSenderSeqIndexPrefix(keyBuf[:0], channelKey, fromUID)
+	}
+	prefixLen := len(start)
 	if throughSeq != ^uint64(0) {
-		end = encodeMessageSenderSeqIndexKey(l.key, fromUID, throughSeq+1)
+		end = keycodec.AppendUint64(start, throughSeq+1)
+		start = end[:prefixLen]
+	} else {
+		end = keycodec.NewPrefixSpan(start).End
 	}
-	iter, err := l.db.engine.NewIter(engine.Span{Start: span.Start, End: end}, engine.IterOptions{})
-	if err != nil {
-		return 0, false, err
-	}
-	defer iter.Close()
-	if !iter.Last() {
-		if err := iter.Error(); err != nil {
-			return 0, false, err
+	var seq uint64
+	found, err := db.engine.ViewLastKey(start, end, func(key []byte) error {
+		if len(key) != prefixLen+8 || !bytes.HasPrefix(key, start) {
+			return fmt.Errorf("%w: corrupt sender sequence index", dberrors.ErrCorruptValue)
 		}
-		return 0, false, nil
-	}
-	seq, ok := decodeMessageSenderSeqIndexSeq(l.key, fromUID, iter.Key())
-	if !ok {
-		return 0, false, fmt.Errorf("%w: corrupt sender sequence index", dberrors.ErrCorruptValue)
+		seq = binary.BigEndian.Uint64(key[prefixLen:])
+		return nil
+	})
+	if err != nil || !found {
+		return 0, false, err
 	}
 	return seq, true, nil
 }

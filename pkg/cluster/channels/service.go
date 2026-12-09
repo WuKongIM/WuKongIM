@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -608,21 +609,16 @@ func (s *Service) ReadPersistedConversationHeadsResolved(ctx context.Context, id
 	if len(ids) > persistedConversationMaxChannels || len(metas) != len(ids) {
 		return nil, ch.ErrInvalidConfig
 	}
-	resolved := make([]ChannelMetaResult, len(ids))
-	for i, id := range ids {
-		meta, found, err := normalizeAppendMeta(id, metas[i])
-		resolved[i] = ChannelMetaResult{Meta: meta, Found: found, Err: err}
-	}
 	ctx, cancel := context.WithTimeout(ctx, PersistedConversationReadTimeout)
 	defer cancel()
-	return s.readConversationHeadsWithMetadata(ctx, ids, uid, true, resolved, badges...)
+	return s.readConversationHeadsWithMetadata(ctx, ids, uid, true, nil, metas, badges...)
 }
 
 func (s *Service) readConversationHeads(ctx context.Context, ids []ch.ChannelID, uid string, persisted bool, badges ...ConversationBadgeQuery) ([]ConversationHeadResult, error) {
-	return s.readConversationHeadsWithMetadata(ctx, ids, uid, persisted, nil, badges...)
+	return s.readConversationHeadsWithMetadata(ctx, ids, uid, persisted, nil, nil, badges...)
 }
 
-func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []ch.ChannelID, uid string, persisted bool, metaResults []ChannelMetaResult, badges ...ConversationBadgeQuery) ([]ConversationHeadResult, error) {
+func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []ch.ChannelID, uid string, persisted bool, metaResults []ChannelMetaResult, resolvedMetas []ch.Meta, badges ...ConversationBadgeQuery) ([]ConversationHeadResult, error) {
 	started := time.Now()
 	resultLabel := "ok"
 	remoteCalls := 0
@@ -638,7 +634,7 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 	if len(ids) == 0 {
 		return results, nil
 	}
-	if metaResults == nil {
+	if metaResults == nil && resolvedMetas == nil {
 		var err error
 		metaResults, err = s.resolveReadMetas(ctx, ids)
 		if err != nil {
@@ -646,28 +642,45 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 			return nil, err
 		}
 	}
-	type remoteItem struct {
-		index   int
-		request ConversationHeadRequest
+	type remoteLeaderBucket struct {
+		leader   ch.NodeID
+		count    int
+		indexes  []int
+		requests []ConversationHeadRequest
 	}
-	localItems := make([]remoteItem, 0, len(ids))
-	remoteByLeader := make(map[ch.NodeID][]remoteItem)
+	var bucketBuf [4]remoteLeaderBucket
+	remoteBuckets := bucketBuf[:0]
+	findOrAddBucket := func(leader ch.NodeID) int {
+		for i := range remoteBuckets {
+			if remoteBuckets[i].leader == leader {
+				return i
+			}
+		}
+		remoteBuckets = append(remoteBuckets, remoteLeaderBucket{leader: leader})
+		return len(remoteBuckets) - 1
+	}
+	localCount := 0
+	// Pre-count local and per-leader remote items so every bucket allocates exact capacity once.
 	for index, id := range ids {
 		if err := ctx.Err(); err != nil {
 			resultLabel = "error"
 			return nil, err
 		}
-		badge := ConversationBadgeQuery{}
-		if len(badges) != 0 {
-			badge = badges[index]
+		var (
+			meta  ch.Meta
+			found bool
+			err   error
+		)
+		if resolvedMetas != nil {
+			meta, found, err = validateResolvedReadMeta(id, resolvedMetas[index])
+		} else {
+			meta, found, err = metaResults[index].Meta, metaResults[index].Found, metaResults[index].Err
 		}
-		metaResult := metaResults[index]
-		meta := metaResult.Meta
-		if metaResult.Err != nil {
-			results[index].Err = metaResult.Err
+		if err != nil {
+			results[index].Err = err
 			continue
 		}
-		if !metaResult.Found || meta.Leader == 0 {
+		if !found || meta.Leader == 0 {
 			results[index].Err = ch.ErrNotReady
 			continue
 		}
@@ -676,7 +689,72 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 			continue
 		}
 		if meta.Leader == s.localNode {
-			localItems = append(localItems, remoteItem{index: index, request: ConversationHeadRequest{
+			localCount++
+		} else {
+			remoteBuckets[findOrAddBucket(meta.Leader)].count++
+		}
+	}
+	var (
+		localIndexes  []int
+		localRequests []ConversationHeadRequest
+	)
+	if localCount > 0 && !persisted {
+		localIndexes = make([]int, 0, localCount)
+		localRequests = make([]ConversationHeadRequest, 0, localCount)
+	}
+	for i := range remoteBuckets {
+		remoteBuckets[i].indexes = make([]int, 0, remoteBuckets[i].count)
+		remoteBuckets[i].requests = make([]ConversationHeadRequest, 0, remoteBuckets[i].count)
+	}
+	// Run local persisted head reads directly into results without allocating
+	// intermediate localRequests/localIndexes slices.
+	if localCount > 0 && persisted {
+		s.readLocalPersistedBatchDirect(ctx, uid, ids, metaResults, resolvedMetas, badges, localCount, results)
+		localReads += localCount
+	}
+	if (!persisted && localCount > 0) || len(remoteBuckets) > 0 {
+		for index, id := range ids {
+			if results[index].Err != nil {
+				continue
+			}
+			var (
+				meta      ch.Meta
+				localMeta *ch.Meta
+			)
+			if resolvedMetas != nil {
+				meta = resolvedMetas[index]
+			} else {
+				meta = metaResults[index].Meta
+				localMeta = &metaResults[index].Meta
+			}
+			if meta.Leader == s.localNode {
+				if persisted {
+					continue
+				}
+				badge := ConversationBadgeQuery{}
+				if len(badges) != 0 {
+					badge = badges[index]
+				}
+				localIndexes = append(localIndexes, index)
+				localRequests = append(localRequests, ConversationHeadRequest{
+					Badge:                badge,
+					ChannelID:            id,
+					RetentionThroughSeq:  meta.RetentionThroughSeq,
+					ExpectedLeader:       meta.Leader,
+					ExpectedChannelEpoch: meta.Epoch,
+					ExpectedLeaderEpoch:  meta.LeaderEpoch,
+					ExpectedMinISR:       meta.MinISR,
+					localMeta:            localMeta,
+				})
+				continue
+			}
+			badge := ConversationBadgeQuery{}
+			if len(badges) != 0 {
+				badge = badges[index]
+			}
+			bi := findOrAddBucket(meta.Leader)
+			remoteBuckets[bi].indexes = append(remoteBuckets[bi].indexes, index)
+			remoteBuckets[bi].requests = append(remoteBuckets[bi].requests, ConversationHeadRequest{
 				Badge:                badge,
 				ChannelID:            id,
 				RetentionThroughSeq:  meta.RetentionThroughSeq,
@@ -684,59 +762,42 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 				ExpectedChannelEpoch: meta.Epoch,
 				ExpectedLeaderEpoch:  meta.LeaderEpoch,
 				ExpectedMinISR:       meta.MinISR,
-				localMeta:            &metaResults[index].Meta,
-			}})
-			continue
-		}
-		remoteByLeader[meta.Leader] = append(remoteByLeader[meta.Leader], remoteItem{index: index, request: ConversationHeadRequest{
-			Badge:                badge,
-			ChannelID:            id,
-			RetentionThroughSeq:  meta.RetentionThroughSeq,
-			ExpectedLeader:       meta.Leader,
-			ExpectedChannelEpoch: meta.Epoch,
-			ExpectedLeaderEpoch:  meta.LeaderEpoch,
-			ExpectedMinISR:       meta.MinISR,
-		}})
-	}
-	if len(localItems) > 0 {
-		requests := make([]ConversationHeadRequest, len(localItems))
-		for index, item := range localItems {
-			requests[index] = item.request
-		}
-		localResults := s.readSelectedConversationHeads(ctx, uid, requests, persisted)
-		localReads += len(localItems)
-		for index, item := range localItems {
-			results[item.index] = localResults[index]
+			})
 		}
 	}
-	for leader, items := range remoteByLeader {
+	if len(localRequests) > 0 {
+		localResults := s.readLocalConversationHeads(ctx, uid, localRequests)
+		for i, idx := range localIndexes {
+			results[idx] = localResults[i]
+		}
+		localReads += len(localRequests)
+	}
+	for i := range remoteBuckets {
+		bucket := &remoteBuckets[i]
 		if s.forward == nil {
-			for _, item := range items {
-				results[item.index].Err = ch.ErrNotLeader
+			for _, idx := range bucket.indexes {
+				results[idx].Err = ch.ErrNotLeader
 			}
 			continue
 		}
-		request := ConversationHeadsRequest{Persisted: persisted, UID: uid, Items: make([]ConversationHeadRequest, len(items))}
-		for index, item := range items {
-			request.Items[index] = item.request
-		}
-		response, err := s.forward.ForwardConversationHeads(ctx, leader, request)
+		request := ConversationHeadsRequest{Persisted: persisted, UID: uid, Items: bucket.requests}
+		response, err := s.forward.ForwardConversationHeads(ctx, bucket.leader, request)
 		remoteCalls++
 		if err != nil {
-			for _, item := range items {
-				results[item.index].Err = err
+			for _, idx := range bucket.indexes {
+				results[idx].Err = err
 			}
 			continue
 		}
-		if len(response.Items) != len(items) {
-			for _, item := range items {
-				results[item.index].Err = ch.ErrInvalidConfig
+		if len(response.Items) != len(bucket.indexes) {
+			for _, idx := range bucket.indexes {
+				results[idx].Err = ch.ErrInvalidConfig
 			}
 			continue
 		}
-		localReads += len(items)
-		for index, item := range items {
-			results[item.index] = response.Items[index]
+		localReads += len(bucket.indexes)
+		for j, idx := range bucket.indexes {
+			results[idx] = response.Items[j]
 		}
 	}
 	return results, nil
@@ -810,9 +871,13 @@ func (s *Service) handleForwardConversationHeads(ctx context.Context, req Conver
 		localItems = append(localItems, item)
 		localIndexes = append(localIndexes, index)
 	}
-	localResults := s.readSelectedConversationHeads(ctx, req.UID, localItems, req.Persisted)
-	for index, result := range localResults {
-		response.Items[localIndexes[index]] = result
+	if req.Persisted {
+		s.readPersistedConversationHeadsInto(ctx, req.UID, localItems, response.Items, localIndexes)
+	} else {
+		localResults := s.readLocalConversationHeads(ctx, req.UID, localItems)
+		for index, result := range localResults {
+			response.Items[localIndexes[index]] = result
+		}
 	}
 	return response, nil
 }
@@ -1412,6 +1477,50 @@ func (s *Service) readLocalConversationHead(ctx context.Context, id ch.ChannelID
 func (s *Service) readStoredConversationHead(ctx context.Context, id ch.ChannelID, uid string, retentionThroughSeq uint64, minISR int, liveCommitted uint64, hasLiveCommitted, persisted bool, badges ...ConversationBadgeQuery) (ConversationHead, bool, error) {
 	if s == nil || s.store == nil || uid == "" {
 		return ConversationHead{}, false, ch.ErrNotReady
+	}
+	if persisted {
+		if reader, ok := s.store.(channelstore.PersistedHeadReader); ok {
+			badge := ConversationBadgeQuery{}
+			if len(badges) != 0 {
+				badge = badges[0]
+			}
+			senderUID := uid
+			if id.Type == channelTypeThread {
+				senderUID = ""
+			}
+			res, hit, readErr := reader.ReadPersistedHead(ctx, channelstore.PersistedHeadRequest{
+				ID:                id,
+				SenderUID:         senderUID,
+				MinRetentionSeq:   retentionThroughSeq,
+				CountAfterSeq:     badge.AfterSeq,
+				KeepOrdinaryCount: badge.KeepUnread,
+				MaxMessageBytes:   1 << 20,
+			})
+			if readErr != nil {
+				return ConversationHead{}, false, readErr
+			}
+			if hit {
+				head := ConversationHead{
+					Message:                res.Message,
+					Found:                  res.Found,
+					ReadThroughSeq:         res.LEO,
+					RetentionThroughSeq:    res.RetentionThroughSeq,
+					CurrentUserLastSendSeq: res.LastSenderSeq,
+					UnreadBoundary:         res.UnreadBoundary,
+					BoundaryComputed:       res.BoundaryComputed,
+				}
+				if res.LEO > 0 {
+					floor := maxUint64Value(badge.AfterSeq, maxUint64Value(res.RetentionThroughSeq, res.LastSenderSeq))
+					if res.LEO > floor {
+						if res.OrdinaryCount > res.LEO-floor {
+							return ConversationHead{}, false, ch.ErrInvalidConfig
+						}
+						head.NonBusinessUnread = res.LEO - floor - res.OrdinaryCount
+					}
+				}
+				return head, false, nil
+			}
+		}
 	}
 	store, err := s.store.ChannelStore(ch.ChannelKeyForID(id), id)
 	if err != nil {
@@ -2186,13 +2295,44 @@ func normalizeAppendMeta(id ch.ChannelID, meta ch.Meta) (ch.Meta, bool, error) {
 	if meta.ID == (ch.ChannelID{}) {
 		meta.ID = id
 	}
-	if meta.Key == "" {
-		meta.Key = ch.ChannelKeyForID(meta.ID)
+	if meta.ID != id {
+		return ch.Meta{}, true, ch.ErrStaleMeta
 	}
-	if meta.ID != id || meta.Key != ch.ChannelKeyForID(id) {
+	if meta.Key == "" {
+		meta.Key = ch.ChannelKeyForID(id)
+		return meta, true, nil
+	}
+	if !matchesChannelKeyForID(meta.Key, id) {
 		return ch.Meta{}, true, ch.ErrStaleMeta
 	}
 	return meta, true, nil
+}
+
+// validateResolvedReadMeta checks identity and optional key consistency without
+// allocating a ChannelKey string when meta.Key is empty.
+func validateResolvedReadMeta(id ch.ChannelID, meta ch.Meta) (ch.Meta, bool, error) {
+	if meta.ID != (ch.ChannelID{}) && meta.ID != id {
+		return ch.Meta{}, true, ch.ErrStaleMeta
+	}
+	if meta.Key != "" && !matchesChannelKeyForID(meta.Key, id) {
+		return ch.Meta{}, true, ch.ErrStaleMeta
+	}
+	return meta, true, nil
+}
+
+func matchesChannelKeyForID(key ch.ChannelKey, id ch.ChannelID) bool {
+	var typeBuf [4]byte
+	prefix := strconv.AppendInt(typeBuf[:0], int64(id.Type), 10)
+	prefix = append(prefix, ':')
+	if len(key) != len(prefix)+len(id.ID) {
+		return false
+	}
+	for i := range prefix {
+		if key[i] != prefix[i] {
+			return false
+		}
+	}
+	return string(key[len(prefix):]) == id.ID
 }
 
 func maxUint64() uint64 {

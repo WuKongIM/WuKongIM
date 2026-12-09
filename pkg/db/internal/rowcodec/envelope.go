@@ -24,7 +24,10 @@ const (
 	FlagChecksum byte = 1 << iota
 )
 
-var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+var (
+	crc32cTable          = crc32.MakeTable(crc32.Castagnoli)
+	envelopeChecksumZero [4]byte
+)
 
 // Envelope is the decoded value envelope header and payload.
 type Envelope struct {
@@ -107,8 +110,7 @@ func UnwrapBorrowed(key []byte, value []byte) (Envelope, error) {
 func envelopeChecksum(key []byte, value []byte) uint32 {
 	sum := crc32.Update(0, crc32cTable, key)
 	sum = crc32.Update(sum, crc32cTable, value[:3])
-	var zero [4]byte
-	sum = crc32.Update(sum, crc32cTable, zero[:])
+	sum = crc32.Update(sum, crc32cTable, envelopeChecksumZero[:])
 	sum = crc32.Update(sum, crc32cTable, value[envelopeHeaderLen:])
 	if sum == 0 {
 		return 1

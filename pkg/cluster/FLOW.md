@@ -65,8 +65,9 @@ summary: Composes Controller state, Slot Multi-Raft metadata, typed node RPC, ro
    share that serving-node admission, and batch authoritative route metadata.
    Their scans retain LEO, retention, byte-bounded continuation and item errors;
    history keeps the committed path.
-   Persisted heads/recents select the optional LEO-only storage port, falling
-   back to full Load for other stores. Owned local and decoded remote message
+   Persisted heads/recents select the optional read-only `PersistedHeadReader` /
+   LEO-only storage ports, falling back to `ChannelStore` / full Load on cold,
+   SyncOnce or non-MessageDB stores. Owned local and decoded remote message
    pages transfer without another deep copy; caller isolation remains required.
    Read RPCs preserve typed temporary transport failures from nested authority
    reads using the existing not-ready code; unknown error text stays unknown.
