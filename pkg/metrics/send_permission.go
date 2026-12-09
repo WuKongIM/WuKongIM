@@ -1,9 +1,16 @@
 package metrics
 
 import (
-	"github.com/prometheus/client_golang/prometheus"
+	"sync"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
+
+type sendPermissionStageKey struct {
+	stage  string
+	result string
+}
 
 type sendPermissionMetrics struct {
 	counts   *prometheus.CounterVec
@@ -11,6 +18,11 @@ type sendPermissionMetrics struct {
 	rejected *prometheus.CounterVec
 	inflight prometheus.Gauge
 	owned    *prometheus.GaugeVec
+
+	seriesMu    sync.RWMutex
+	countSeries map[string]prometheus.Counter
+	stageSeries map[sendPermissionStageKey]prometheus.Observer
+	ownedSeries map[string]prometheus.Gauge
 }
 
 func newSendPermissionMetrics(reg prometheus.Registerer, labels prometheus.Labels) *sendPermissionMetrics {
@@ -38,7 +50,23 @@ func (m *MessageMetrics) ObserveSendPermissionCount(kind string, n int) {
 	default:
 		kind = "unknown"
 	}
-	m.sendPermission.counts.WithLabelValues(kind).Add(float64(n))
+	sp := m.sendPermission
+	sp.seriesMu.RLock()
+	counter := sp.countSeries[kind]
+	sp.seriesMu.RUnlock()
+	if counter == nil {
+		sp.seriesMu.Lock()
+		if sp.countSeries == nil {
+			sp.countSeries = make(map[string]prometheus.Counter)
+		}
+		counter = sp.countSeries[kind]
+		if counter == nil {
+			counter = sp.counts.WithLabelValues(kind)
+			sp.countSeries[kind] = counter
+		}
+		sp.seriesMu.Unlock()
+	}
+	counter.Add(float64(n))
 }
 
 // ObserveSendPermissionStage separates fresh-read work from end-to-end SEND time.
@@ -56,7 +84,24 @@ func (m *MessageMetrics) ObserveSendPermissionStage(stage, result string, d time
 	default:
 		result = "unknown"
 	}
-	m.sendPermission.stages.WithLabelValues(stage, result).Observe(d.Seconds())
+	sp := m.sendPermission
+	key := sendPermissionStageKey{stage: stage, result: result}
+	sp.seriesMu.RLock()
+	obs := sp.stageSeries[key]
+	sp.seriesMu.RUnlock()
+	if obs == nil {
+		sp.seriesMu.Lock()
+		if sp.stageSeries == nil {
+			sp.stageSeries = make(map[sendPermissionStageKey]prometheus.Observer)
+		}
+		obs = sp.stageSeries[key]
+		if obs == nil {
+			obs = sp.stages.WithLabelValues(stage, result)
+			sp.stageSeries[key] = obs
+		}
+		sp.seriesMu.Unlock()
+	}
+	obs.Observe(d.Seconds())
 }
 
 // ObserveSendPermissionInflight balances admission and completion without queues.
@@ -88,5 +133,21 @@ func (m *MessageMetrics) ObserveSendPermissionCohortOwned(kind string, delta int
 	default:
 		kind = "unknown"
 	}
-	m.sendPermission.owned.WithLabelValues(kind).Add(float64(delta))
+	sp := m.sendPermission
+	sp.seriesMu.RLock()
+	gauge := sp.ownedSeries[kind]
+	sp.seriesMu.RUnlock()
+	if gauge == nil {
+		sp.seriesMu.Lock()
+		if sp.ownedSeries == nil {
+			sp.ownedSeries = make(map[string]prometheus.Gauge)
+		}
+		gauge = sp.ownedSeries[kind]
+		if gauge == nil {
+			gauge = sp.owned.WithLabelValues(kind)
+			sp.ownedSeries[kind] = gauge
+		}
+		sp.seriesMu.Unlock()
+	}
+	gauge.Add(float64(delta))
 }

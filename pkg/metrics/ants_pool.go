@@ -1,6 +1,22 @@
 package metrics
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"sync"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+type antsPoolKey struct {
+	component string
+	pool      string
+}
+
+type antsPoolSeries struct {
+	running     prometheus.Gauge
+	capacity    prometheus.Gauge
+	waiting     prometheus.Gauge
+	utilization prometheus.Gauge
+}
 
 // AntsPoolMetrics exposes occupancy gauges for pools backed by github.com/panjf2000/ants/v2.
 type AntsPoolMetrics struct {
@@ -8,6 +24,9 @@ type AntsPoolMetrics struct {
 	capacity    *prometheus.GaugeVec
 	waiting     *prometheus.GaugeVec
 	utilization *prometheus.GaugeVec
+
+	seriesMu sync.RWMutex
+	series   map[antsPoolKey]antsPoolSeries
 }
 
 func newAntsPoolMetrics(registry prometheus.Registerer, labels prometheus.Labels) *AntsPoolMetrics {
@@ -56,12 +75,32 @@ func (m *AntsPoolMetrics) SetUsage(component, pool string, running int, capacity
 	if capacity > 0 {
 		utilization = float64(running) / float64(capacity)
 	}
-	labelValues := []string{
-		normalizeRuntimePressureLabel(component),
-		normalizeRuntimePressureLabel(pool),
+	key := antsPoolKey{
+		component: normalizeRuntimePressureLabel(component),
+		pool:      normalizeRuntimePressureLabel(pool),
 	}
-	m.running.WithLabelValues(labelValues...).Set(float64(running))
-	m.capacity.WithLabelValues(labelValues...).Set(float64(capacity))
-	m.waiting.WithLabelValues(labelValues...).Set(float64(waiting))
-	m.utilization.WithLabelValues(labelValues...).Set(utilization)
+	m.seriesMu.RLock()
+	series, ok := m.series[key]
+	m.seriesMu.RUnlock()
+	if !ok {
+		m.seriesMu.Lock()
+		if m.series == nil {
+			m.series = make(map[antsPoolKey]antsPoolSeries)
+		}
+		series, ok = m.series[key]
+		if !ok {
+			series = antsPoolSeries{
+				running:     m.running.WithLabelValues(key.component, key.pool),
+				capacity:    m.capacity.WithLabelValues(key.component, key.pool),
+				waiting:     m.waiting.WithLabelValues(key.component, key.pool),
+				utilization: m.utilization.WithLabelValues(key.component, key.pool),
+			}
+			m.series[key] = series
+		}
+		m.seriesMu.Unlock()
+	}
+	series.running.Set(float64(running))
+	series.capacity.Set(float64(capacity))
+	series.waiting.Set(float64(waiting))
+	series.utilization.Set(utilization)
 }

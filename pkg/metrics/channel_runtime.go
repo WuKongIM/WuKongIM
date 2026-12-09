@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -17,9 +18,16 @@ var channelRuntimeMetaCreateBatchResults = []string{"ok", "recovered", "error"}
 
 const maxMaterializedLogicalSlotGroups uint32 = 256
 
+type reactorMailboxDepthKey struct {
+	reactorID int
+	priority  string
+}
+
 // ChannelRuntimeMetrics keeps legacy collectors and exposes promoted names through Registry gather aliases.
 type ChannelRuntimeMetrics struct {
 	reactorMailboxDepth      *prometheus.GaugeVec
+	mailboxDepthMu           sync.RWMutex
+	mailboxDepthSeries       map[reactorMailboxDepthKey]prometheus.Gauge
 	workerQueueDepth         *prometheus.GaugeVec
 	workerQueueCapacity      *prometheus.GaugeVec
 	workerInflight           *prometheus.GaugeVec
@@ -370,7 +378,23 @@ func (m *ChannelRuntimeMetrics) SetReactorMailboxDepth(reactorID int, priority s
 	if m == nil {
 		return
 	}
-	m.reactorMailboxDepth.WithLabelValues(strconv.Itoa(reactorID), priority).Set(float64(depth))
+	key := reactorMailboxDepthKey{reactorID: reactorID, priority: priority}
+	m.mailboxDepthMu.RLock()
+	gauge := m.mailboxDepthSeries[key]
+	m.mailboxDepthMu.RUnlock()
+	if gauge == nil {
+		m.mailboxDepthMu.Lock()
+		if m.mailboxDepthSeries == nil {
+			m.mailboxDepthSeries = make(map[reactorMailboxDepthKey]prometheus.Gauge)
+		}
+		gauge = m.mailboxDepthSeries[key]
+		if gauge == nil {
+			gauge = m.reactorMailboxDepth.WithLabelValues(strconv.Itoa(reactorID), priority)
+			m.mailboxDepthSeries[key] = gauge
+		}
+		m.mailboxDepthMu.Unlock()
+	}
+	gauge.Set(float64(depth))
 }
 
 func (m *ChannelRuntimeMetrics) SetWorkerQueueDepth(pool string, depth int) {
