@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"strings"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
@@ -337,7 +338,17 @@ func (s *Shard) ListUserChannelMembershipPage(ctx context.Context, uid string, c
 		span.Start = keycodec.PrefixEnd(afterKey)
 	}
 
-	iter, err := s.newTableReadIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
+	snap := s.readSnapshot
+	if snap == nil {
+		var snapErr error
+		snap, snapErr = s.db.engine.NewSnapshot()
+		if snapErr != nil {
+			return nil, UserChannelMembershipCursor{}, false, snapErr
+		}
+		defer snap.Close()
+	}
+
+	iter, err := snap.NewIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
 	if err != nil {
 		return nil, UserChannelMembershipCursor{}, false, err
 	}
@@ -350,7 +361,25 @@ func (s *Shard) ListUserChannelMembershipPage(ctx context.Context, uid string, c
 	rowKeyPrefixLen := len(rowKeyPrefix)
 	rowKeyBuf := rowKeyPrefix
 
+	var (
+		rowIter     *engine.Iter
+		idBuilder   strings.Builder
+		idLensStack [128]uint16
+		idLens      []uint16
+	)
+	defer func() {
+		if rowIter != nil {
+			_ = rowIter.Close()
+		}
+	}()
+	if limit <= len(idLensStack) {
+		idLens = idLensStack[:0]
+	} else {
+		idLens = make([]uint16, 0, limit)
+	}
+
 	rows := make([]UserChannelMembership, 0, limit)
+	done := true
 	for ok := iter.First(); ok; ok = iter.Next() {
 		if err := contextErr(ctx); err != nil {
 			return nil, UserChannelMembershipCursor{}, false, err
@@ -386,39 +415,61 @@ func (s *Shard) ListUserChannelMembershipPage(ctx context.Context, uid string, c
 		rowKeyBuf = append(rowKeyBuf, rawChannelType...)
 		rowKeyBuf = binary.BigEndian.AppendUint16(rowKeyBuf, userChannelMembershipPrimaryFamilyID)
 
-		var (
-			row    UserChannelMembership
-			exists bool
-		)
-		decodeFn := func(value []byte) error {
-			var decErr error
-			row, decErr = decodeUserChannelMembershipValue(uid, "", idxChannelType, value)
-			return decErr
+		if rowIter == nil {
+			rowIter, err = snap.NewIter(engine.Span{
+				Start: rowKeyBuf[:rowKeyPrefixLen],
+				End:   keycodec.PrefixEnd(rowKeyBuf[:rowKeyPrefixLen]),
+			}, engine.IterOptions{})
+			if err != nil {
+				return nil, UserChannelMembershipCursor{}, false, err
+			}
 		}
-		if s.readSnapshot != nil {
-			exists, err = s.readSnapshot.View(rowKeyBuf, decodeFn)
-		} else {
-			exists, err = s.db.engine.View(rowKeyBuf, decodeFn)
+		if !rowIter.SeekGE(rowKeyBuf) {
+			if err := rowIter.Error(); err != nil {
+				return nil, UserChannelMembershipCursor{}, false, err
+			}
+			continue
 		}
+		if !bytes.Equal(rowIter.KeyView(), rowKeyBuf) {
+			continue
+		}
+		value, err := rowIter.ValueView()
 		if err != nil {
 			return nil, UserChannelMembershipCursor{}, false, err
 		}
-		if !exists || row.ActivatedAt != idxActivatedAt || row.ChannelType != idxChannelType {
+		row, err := decodeUserChannelMembershipValue(uid, "", idxChannelType, value)
+		if err != nil {
+			return nil, UserChannelMembershipCursor{}, false, err
+		}
+		if row.ActivatedAt != idxActivatedAt || row.ChannelType != idxChannelType {
 			continue
 		}
 		if len(rows) == limit {
-			last := rows[len(rows)-1]
-			return rows, UserChannelMembershipCursor{
-				ActivatedAt: last.ActivatedAt,
-				ChannelID:   last.ChannelID,
-				ChannelType: last.ChannelType,
-			}, false, nil
+			done = false
+			break
 		}
-		row.ChannelID = string(rawChannelID)
+		if len(rows) == 0 {
+			growCap := limit
+			if growCap > 256 {
+				growCap = 256
+			}
+			idBuilder.Grow(growCap * 32)
+		}
+		idBuilder.Write(rawChannelID)
+		idLens = append(idLens, uint16(len(rawChannelID)))
 		rows = append(rows, row)
 	}
 	if err := iter.Error(); err != nil {
 		return nil, UserChannelMembershipCursor{}, false, err
+	}
+	if len(rows) > 0 {
+		idPool := idBuilder.String()
+		pos := 0
+		for i, n := range idLens {
+			end := pos + int(n)
+			rows[i].ChannelID = idPool[pos:end]
+			pos = end
+		}
 	}
 	nextCursor := cursor
 	if len(rows) > 0 {
@@ -429,7 +480,7 @@ func (s *Shard) ListUserChannelMembershipPage(ctx context.Context, uid string, c
 			ChannelType: last.ChannelType,
 		}
 	}
-	return rows, nextCursor, true, nil
+	return rows, nextCursor, done, nil
 }
 
 func readRawKeyString(src []byte) ([]byte, []byte, bool) {

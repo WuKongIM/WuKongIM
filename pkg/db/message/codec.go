@@ -150,10 +150,10 @@ func encodeMessageHeaderTo(dst []byte, key []byte, row messageRow) error {
 }
 
 func decodeMessageHeader(key []byte, value []byte, row *messageRow) error {
-	return decodeMessageHeaderExpected(key, value, row, "")
+	return decodeMessageHeaderExpected(key, value, row, "", "")
 }
 
-func decodeMessageHeaderExpected(key []byte, value []byte, row *messageRow, expectedChannelID string) error {
+func decodeMessageHeaderExpected(key []byte, value []byte, row *messageRow, expectedChannelID, expectedFromUID string) error {
 	if row == nil {
 		return dberrors.ErrInvalidArgument
 	}
@@ -166,7 +166,7 @@ func decodeMessageHeaderExpected(key []byte, value []byte, row *messageRow, expe
 	}
 	s := rowcodec.BorrowedScanner(env.Payload)
 	for s.Next() {
-		if err := decodeMessageHeaderColumn(&s, row, expectedChannelID); err != nil {
+		if err := decodeMessageHeaderColumn(&s, row, expectedChannelID, expectedFromUID); err != nil {
 			return err
 		}
 	}
@@ -179,7 +179,7 @@ func decodeMessageHeaderExpected(key []byte, value []byte, row *messageRow, expe
 	return nil
 }
 
-func decodeMessageHeaderColumn(s *rowcodec.Scanner, row *messageRow, expectedChannelID string) error {
+func decodeMessageHeaderColumn(s *rowcodec.Scanner, row *messageRow, expectedChannelID, expectedFromUID string) error {
 	switch s.ColumnID() {
 	case messageColumnIDMessageID:
 		value, err := s.Uint64()
@@ -238,7 +238,7 @@ func decodeMessageHeaderColumn(s *rowcodec.Scanner, row *messageRow, expectedCha
 		row.Topic = value
 		return err
 	case messageColumnIDFromUID:
-		value, err := s.String()
+		value, err := s.StringMatch(expectedFromUID)
 		row.FromUID = value
 		return err
 	case messageColumnIDPayloadHash:

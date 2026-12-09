@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 
@@ -473,6 +474,49 @@ func (s defaultChannelRuntimeMetaStore) BatchReadChannelRuntimeMetas(ctx context
 // while borrowing cached immutable Replicas/ISR slices on local cache hits.
 func (s defaultChannelRuntimeMetaStore) BatchReadChannelRuntimeMetasReadOnly(ctx context.Context, keys []metadb.ChannelKey) ([]channels.RuntimeMetaReadResult, error) {
 	return s.batchReadChannelRuntimeMetas(ctx, keys, true)
+}
+
+// BatchResolveChannelReadMetas resolves Slot-owned runtime metadata directly
+// into scalar persisted-read ChannelMetaResult entries without allocating an
+// intermediate []channels.RuntimeMetaReadResult slice.
+func (s defaultChannelRuntimeMetaStore) BatchResolveChannelReadMetas(ctx context.Context, ids []channelruntime.ChannelID, out []channels.ChannelMetaResult) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	if s.node == nil || s.node.defaultSlotProxy == nil {
+		return ErrNotStarted
+	}
+	if len(out) < len(ids) {
+		return fmt.Errorf("%w: aligned runtime metadata batch", channelruntime.ErrInvalidConfig)
+	}
+	keys := make([]metadb.ChannelKey, len(ids))
+	for i, id := range ids {
+		keys[i] = metadb.ChannelKey{ChannelID: id.ID, ChannelType: int64(id.Type)}
+	}
+	reads, err := s.node.defaultSlotProxy.ReadChannelRuntimeMetadataBatchReadOnly(ctx, keys)
+	if err != nil {
+		return err
+	}
+	if len(reads) != len(ids) {
+		return fmt.Errorf("%w: aligned runtime metadata batch", channelruntime.ErrInvalidConfig)
+	}
+	for i, id := range ids {
+		if reads[i].Err != nil {
+			if errors.Is(reads[i].Err, metadb.ErrNotFound) {
+				out[i].Err = fmt.Errorf("%w: %v", channelruntime.ErrChannelNotFound, id)
+			} else {
+				out[i].Err = reads[i].Err
+			}
+			continue
+		}
+		meta := reads[i].Meta
+		if meta.ChannelID != id.ID || meta.ChannelType != int64(id.Type) {
+			out[i].Err = fmt.Errorf("%w: resolved %s/%d for %v", channelruntime.ErrStaleMeta, meta.ChannelID, meta.ChannelType, id)
+			continue
+		}
+		out[i] = channels.ChannelMetaResult{Meta: channels.ProjectPersistedReadMeta(meta), Found: true}
+	}
+	return nil
 }
 
 func (s defaultChannelRuntimeMetaStore) batchReadChannelRuntimeMetas(ctx context.Context, keys []metadb.ChannelKey, readOnly bool) ([]channels.RuntimeMetaReadResult, error) {

@@ -277,10 +277,10 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 			return
 		}
 		if task.fallback || len(task.slots) == 1 {
-			s.runSingleRemoteRuntimeMetaSlot(ctx, keys, task.slots[0], results)
+			s.runSingleRemoteRuntimeMetaSlot(ctx, keys, task.slots[0], readOnly, results)
 			return
 		}
-		s.runNodeRemoteRuntimeMetaSlots(ctx, keys, task.nodeID, task.slots, results)
+		s.runNodeRemoteRuntimeMetaSlots(ctx, keys, task.nodeID, task.slots, readOnly, results)
 	})
 	return results, nil
 }
@@ -294,7 +294,7 @@ func (s *Store) runLocalRuntimeMetaSlots(
 ) {
 	for _, sl := range slots {
 		if !s.shouldServeSlotLocally(sl.slotID) {
-			s.runSingleRemoteRuntimeMetaSlot(ctx, keys, sl, results)
+			s.runSingleRemoteRuntimeMetaSlot(ctx, keys, sl, readOnly, results)
 			continue
 		}
 		for _, idx := range sl.indices {
@@ -329,13 +329,14 @@ func (s *Store) runSingleRemoteRuntimeMetaSlot(
 	ctx context.Context,
 	keys []metadb.ChannelKey,
 	sl runtimeMetaSlotSlice,
+	readOnly bool,
 	results []ChannelRuntimeMetaReadResult,
 ) {
 	slotKeys := make([]metadb.ChannelKey, len(sl.indices))
 	for i, idx := range sl.indices {
 		slotKeys[i] = keys[idx]
 	}
-	metasByKey, err := s.batchGetChannelRuntimeMetaAuthoritative(ctx, sl.slotID, slotKeys)
+	metasByKey, err := s.batchGetChannelRuntimeMetaAuthoritative(ctx, sl.slotID, slotKeys, readOnly)
 	if err != nil {
 		for _, idx := range sl.indices {
 			results[idx] = ChannelRuntimeMetaReadResult{Err: err}
@@ -357,6 +358,7 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 	keys []metadb.ChannelKey,
 	nodeID multiraft.NodeID,
 	slots []runtimeMetaSlotSlice,
+	readOnly bool,
 	results []ChannelRuntimeMetaReadResult,
 ) {
 	totalSlotKeys := 0
@@ -400,7 +402,7 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 		}
 		// Rolling-upgrade fallback on ErrServiceNotFound or unreachable node.
 		for _, sl := range slots {
-			s.runSingleRemoteRuntimeMetaSlot(ctx, keys, sl, results)
+			s.runSingleRemoteRuntimeMetaSlot(ctx, keys, sl, readOnly, results)
 		}
 		return
 	}
@@ -461,7 +463,7 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 				results[idx] = ChannelRuntimeMetaReadResult{Err: slotErr}
 			}
 		case rpcStatusNotLeader, rpcStatusNoLeader, rpcStatusNoSlot:
-			s.runRuntimeMetaSlotFallback(ctx, keys, sl, reqGroups[i].Keys, multiraft.NodeID(groupReply.LeaderID), nodeID, results)
+			s.runRuntimeMetaSlotFallback(ctx, keys, sl, reqGroups[i].Keys, multiraft.NodeID(groupReply.LeaderID), nodeID, readOnly, results)
 		default:
 			unexpected := fmt.Errorf("metastore: unexpected node runtime metadata batch status %q", groupReply.Status)
 			for _, idx := range sl.indices {
@@ -478,11 +480,12 @@ func (s *Store) runRuntimeMetaSlotFallback(
 	slotKeys []metadb.ChannelKey,
 	hintLeader multiraft.NodeID,
 	avoidNode multiraft.NodeID,
+	readOnly bool,
 	results []ChannelRuntimeMetaReadResult,
 ) {
 	if hintLeader != 0 && hintLeader != avoidNode {
 		if s.cluster.IsLocal(hintLeader) {
-			s.runLocalRuntimeMetaSlots(ctx, keys, []runtimeMetaSlotSlice{sl}, false, results)
+			s.runLocalRuntimeMetaSlots(ctx, keys, []runtimeMetaSlotSlice{sl}, readOnly, results)
 			return
 		}
 		payload, err := encodeRuntimeMetaRPCRequestBinary(runtimeMetaRPCRequest{
@@ -513,7 +516,7 @@ func (s *Store) runRuntimeMetaSlotFallback(
 			}
 		}
 	}
-	s.runSingleRemoteRuntimeMetaSlot(ctx, keys, sl, results)
+	s.runSingleRemoteRuntimeMetaSlot(ctx, keys, sl, readOnly, results)
 }
 
 func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) ([]byte, error) {

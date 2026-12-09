@@ -277,12 +277,21 @@ func (s *Store) handleRuntimeMetaRPC(ctx context.Context, body []byte) ([]byte, 
 	}
 }
 
-func (s *Store) batchGetChannelRuntimeMetaAuthoritative(ctx context.Context, slotID multiraft.SlotID, keys []metadb.ChannelKey) (map[metadb.ChannelKey]metadb.ChannelRuntimeMeta, error) {
+func (s *Store) batchGetChannelRuntimeMetaAuthoritative(ctx context.Context, slotID multiraft.SlotID, keys []metadb.ChannelKey, readOnly bool) (map[metadb.ChannelKey]metadb.ChannelRuntimeMeta, error) {
 	if s.shouldServeSlotLocally(slotID) {
 		out := make(map[metadb.ChannelKey]metadb.ChannelRuntimeMeta, len(keys))
 		for _, key := range keys {
 			hashSlot := hashSlotForKey(s.cluster, key.ChannelID)
-			meta, err := s.db.ForHashSlot(hashSlot).GetChannelRuntimeMeta(ctx, key.ChannelID, key.ChannelType)
+			shard := s.db.ForHashSlot(hashSlot)
+			var (
+				meta metadb.ChannelRuntimeMeta
+				err  error
+			)
+			if readOnly {
+				meta, err = shard.GetChannelRuntimeMetaReadOnly(ctx, key.ChannelID, key.ChannelType)
+			} else {
+				meta, err = shard.GetChannelRuntimeMeta(ctx, key.ChannelID, key.ChannelType)
+			}
 			if errors.Is(err, metadb.ErrNotFound) {
 				continue
 			}

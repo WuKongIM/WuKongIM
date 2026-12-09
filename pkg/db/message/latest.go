@@ -171,7 +171,7 @@ func getMessageRowBySeqWithPrefixExpected(ctx context.Context, db *MessageDB, ch
 	}
 	row := messageRow{MessageSeq: seq}
 	okHeader, err := db.engine.View(headerKey, func(headerValue []byte) error {
-		return decodeMessageHeaderExpected(headerKey, headerValue, &row, expectedChannelID)
+		return decodeMessageHeaderExpected(headerKey, headerValue, &row, expectedChannelID, "")
 	})
 	if err != nil {
 		return messageRow{}, false, err
@@ -194,6 +194,7 @@ func getMessageRowBySeqWithIterExpected(
 	channelKey ChannelKey,
 	rowPrefix []byte,
 	expectedChannelID string,
+	expectedFromUID string,
 	seq uint64,
 	keyBuf *[keyScratchBufSize]byte,
 ) (messageRow, bool, error) {
@@ -220,7 +221,7 @@ func getMessageRowBySeqWithIterExpected(
 		return messageRow{}, false, err
 	}
 	row := messageRow{MessageSeq: seq}
-	if err := decodeMessageHeaderExpected(foundKey, headerValue, &row, expectedChannelID); err != nil {
+	if err := decodeMessageHeaderExpected(foundKey, headerValue, &row, expectedChannelID, expectedFromUID); err != nil {
 		return messageRow{}, false, err
 	}
 	if err := validateMaterializedMessageRow(row); err != nil {

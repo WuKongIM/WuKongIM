@@ -106,6 +106,10 @@ type runtimeMetaReadOnlyBatchReader interface {
 	BatchReadChannelRuntimeMetasReadOnly(ctx context.Context, keys []metadb.ChannelKey) ([]RuntimeMetaReadResult, error)
 }
 
+type runtimeMetaDirectReadRouteBatchReader interface {
+	BatchResolveChannelReadMetas(ctx context.Context, ids []ch.ChannelID, out []ChannelMetaResult) error
+}
+
 // ResolveChannelMetas batch-reads Slot-owned runtime metadata while preserving
 // input alignment and item-scoped missing or stale outcomes.
 func (s *SlotMetaSource) ResolveChannelMetas(ctx context.Context, ids []ch.ChannelID) []ChannelMetaResult {
@@ -123,6 +127,19 @@ func (s *SlotMetaSource) resolveChannelMetasMode(ctx context.Context, ids []ch.C
 	resolved := make([]ChannelMetaResult, len(ids))
 	if len(ids) == 0 {
 		return resolved
+	}
+	if readOnlyRoute {
+		if directReader, ok := s.reader.(runtimeMetaDirectReadRouteBatchReader); ok {
+			started := time.Now()
+			err := directReader.BatchResolveChannelReadMetas(ctx, ids, resolved)
+			s.observeMetaStage(channelMetaStageSlotRead, metaStageResult(err), time.Since(started))
+			if err != nil {
+				for i := range resolved {
+					resolved[i] = ChannelMetaResult{Err: err}
+				}
+			}
+			return resolved
+		}
 	}
 	reader, ok := s.reader.(RuntimeMetaBatchReader)
 	if !ok {

@@ -314,6 +314,105 @@ func (f *MessageDBFactory) ReadPersistedHeads(
 	return nil
 }
 
+// ReadPersistedMessages executes a batch of warm or active channel persisted
+// message scans under one MessageDB registry lookup, Pebble snapshot, and
+// reusable iterator without acquiring mutable ChannelStore leases.
+func (f *MessageDBFactory) ReadPersistedMessages(
+	ctx context.Context,
+	reqs []PersistedMessageBatchRequest,
+	maxBatchBytes int,
+	out []ReadCommittedResult,
+	hits []bool,
+	itemErrs []error,
+) (bool, error) {
+	if len(reqs) == 0 {
+		return false, nil
+	}
+	if len(out) < len(reqs) || len(hits) < len(reqs) || len(itemErrs) < len(reqs) {
+		return false, ch.ErrInvalidConfig
+	}
+	if err := f.availabilityError(); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	totalKeyBytes := 0
+	for i := range reqs {
+		totalKeyBytes += len(reqs[i].ID.ID) + 5
+	}
+	keyArena := make([]byte, 0, totalKeyBytes)
+
+	var (
+		itemsBuf    [64]messagedb.PersistedMessageBatchItem
+		outcomesBuf [64]messagedb.PersistedMessageBatchOutcome
+		items       []messagedb.PersistedMessageBatchItem
+		outcomes    []messagedb.PersistedMessageBatchOutcome
+	)
+	if len(reqs) <= len(itemsBuf) {
+		items = itemsBuf[:len(reqs)]
+		outcomes = outcomesBuf[:len(reqs)]
+	} else {
+		items = make([]messagedb.PersistedMessageBatchItem, len(reqs))
+		outcomes = make([]messagedb.PersistedMessageBatchOutcome, len(reqs))
+	}
+
+	for i := range reqs {
+		req := &reqs[i]
+		start := len(keyArena)
+		keyArena = appendChannelKeyForID(keyArena, req.ID)
+		items[i] = messagedb.PersistedMessageBatchItem{
+			Key:             keyArena[start:],
+			ID:              channel.ChannelID{ID: req.ID.ID, Type: req.ID.Type},
+			MinRetentionSeq: req.MinRetentionSeq,
+			FromSeq:         req.Request.FromSeq,
+			MinSeq:          req.Request.MinSeq,
+			MaxSeq:          req.Request.MaxSeq,
+			Limit:           req.Request.Limit,
+			MaxBytes:        req.Request.MaxBytes,
+			Reverse:         req.Request.Reverse,
+		}
+	}
+
+	budgetExceeded, err := f.engine.ReadPersistedMessagesBatch(ctx, items, maxBatchBytes, outcomes, func(index int, msg channel.Message) {
+		if out[index].Messages == nil {
+			capHint := 16
+			if limit := reqs[index].Request.Limit; limit > 0 && limit < capHint {
+				capHint = limit
+			}
+			out[index].Messages = make([]ch.Message, 0, capHint)
+		}
+		out[index].Messages = append(out[index].Messages, fromOwnedDBMessage(msg))
+	})
+	if err != nil {
+		return false, f.mapError(err)
+	}
+	if budgetExceeded {
+		return true, nil
+	}
+	for i := range outcomes {
+		o := &outcomes[i]
+		if o.Err != nil {
+			itemErrs[i] = f.mapError(o.Err)
+			out[i] = ReadCommittedResult{}
+			hits[i] = false
+			continue
+		}
+		if !o.Hit {
+			out[i] = ReadCommittedResult{}
+			hits[i] = false
+			continue
+		}
+		hits[i] = true
+		if o.Scanned && out[i].Messages == nil {
+			out[i].Messages = []ch.Message{}
+		}
+		out[i].NextSeq = o.NextSeq
+	}
+	return false, nil
+}
+
 func appendChannelKeyForID(dst []byte, id ch.ChannelID) []byte {
 	dst = strconv.AppendInt(dst, int64(id.Type), 10)
 	dst = append(dst, ':')

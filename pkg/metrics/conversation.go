@@ -1,13 +1,36 @@
 package metrics
 
 import (
-	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-var conversationListSizeBuckets = []float64{0, 1, 2, 4, 8, 16, 32, 64, 128, 200, 256}
+var (
+	conversationListSizeBuckets = []float64{0, 1, 2, 4, 8, 16, 32, 64, 128, 200, 256}
+	conversationResultLabels    = [4]string{"ok", "invalid_request", "not_configured", "error"}
+	conversationDoneLabels      = [2]string{"false", "true"}
+	membershipDirectoryLabels   = [2]string{"ordinary", "cmd"}
+	membershipOperationLabels   = [6]string{"upsert", "tombstone", "read_seq", "hide", "activate", "ack"}
+)
+
+type directoryListSeries struct {
+	total             prometheus.Counter
+	duration          prometheus.Observer
+	scannedCandidates prometheus.Observer
+	returnedItems     prometheus.Observer
+	deletes           prometheus.Observer
+	unresolved        prometheus.Observer
+}
+
+type hydrationBatchSeries struct {
+	total       prometheus.Counter
+	duration    prometheus.Observer
+	items       prometheus.Observer
+	remoteCalls prometheus.Observer
+	localReads  prometheus.Observer
+}
 
 // ConversationMetrics exposes bounded membership-directory and Channel-head
 // hydration costs. Labels deliberately exclude UID and channel identity.
@@ -26,6 +49,10 @@ type ConversationMetrics struct {
 	hydrationRemoteCalls   *prometheus.HistogramVec
 	hydrationLocalReads    *prometheus.HistogramVec
 	membershipMutationRows *prometheus.CounterVec
+
+	listSeriesBound      [4][2]atomic.Pointer[directoryListSeries]
+	hydrationSeriesBound [4]atomic.Pointer[hydrationBatchSeries]
+	membershipRowsBound  [2][6]prometheus.Counter
 }
 
 func newConversationMetrics(registry prometheus.Registerer, labels prometheus.Labels) *ConversationMetrics {
@@ -70,9 +97,9 @@ func newConversationMetrics(registry prometheus.Registerer, labels prometheus.La
 		}, []string{"directory", "operation"}),
 	}
 	// Export bounded zero series so cold-process read gates can distinguish no writes from missing instrumentation.
-	for _, directory := range []string{"ordinary", "cmd"} {
-		for _, operation := range []string{"upsert", "tombstone", "read_seq", "hide", "activate", "ack"} {
-			_ = m.membershipMutationRows.WithLabelValues(directory, operation)
+	for di, directory := range membershipDirectoryLabels {
+		for oi, operation := range membershipOperationLabels {
+			m.membershipRowsBound[di][oi] = m.membershipMutationRows.WithLabelValues(directory, operation)
 		}
 	}
 	registry.MustRegister(
@@ -89,9 +116,43 @@ func (m *ConversationMetrics) ObserveMembershipMutation(directory, operation str
 	if m == nil || rows <= 0 {
 		return
 	}
-	directory = boundedMembershipDirectory(directory)
-	operation = boundedMembershipOperation(operation)
-	m.membershipMutationRows.WithLabelValues(directory, operation).Add(float64(rows))
+	if di, okDir := membershipDirectoryIndex(directory); okDir {
+		if oi, okOp := membershipOperationIndex(operation); okOp {
+			m.membershipRowsBound[di][oi].Add(float64(rows))
+			return
+		}
+	}
+	m.membershipMutationRows.WithLabelValues(boundedMembershipDirectory(directory), boundedMembershipOperation(operation)).Add(float64(rows))
+}
+
+func membershipDirectoryIndex(directory string) (int, bool) {
+	switch directory {
+	case "ordinary":
+		return 0, true
+	case "cmd":
+		return 1, true
+	default:
+		return 0, false
+	}
+}
+
+func membershipOperationIndex(operation string) (int, bool) {
+	switch operation {
+	case "upsert":
+		return 0, true
+	case "tombstone":
+		return 1, true
+	case "read_seq":
+		return 2, true
+	case "hide":
+		return 3, true
+	case "activate":
+		return 4, true
+	case "ack":
+		return 5, true
+	default:
+		return 0, false
+	}
 }
 
 func boundedMembershipDirectory(directory string) string {
@@ -112,19 +173,58 @@ func boundedMembershipOperation(operation string) string {
 	}
 }
 
+func (m *ConversationMetrics) directoryListHandles(resultIdx, doneIdx int) *directoryListSeries {
+	slot := &m.listSeriesBound[resultIdx][doneIdx]
+	if h := slot.Load(); h != nil {
+		return h
+	}
+	result := conversationResultLabels[resultIdx]
+	doneLabel := conversationDoneLabels[doneIdx]
+	h := &directoryListSeries{
+		total:             m.listTotal.WithLabelValues(result, doneLabel),
+		duration:          m.listDuration.WithLabelValues(result, doneLabel),
+		scannedCandidates: m.listScannedCandidates.WithLabelValues(result, doneLabel),
+		returnedItems:     m.listReturnedItems.WithLabelValues(result, doneLabel),
+		deletes:           m.listDeletes.WithLabelValues(result, doneLabel),
+		unresolved:        m.listUnresolved.WithLabelValues(result, doneLabel),
+	}
+	slot.Store(h)
+	return h
+}
+
+func (m *ConversationMetrics) hydrationBatchHandles(resultIdx int) *hydrationBatchSeries {
+	slot := &m.hydrationSeriesBound[resultIdx]
+	if h := slot.Load(); h != nil {
+		return h
+	}
+	result := conversationResultLabels[resultIdx]
+	h := &hydrationBatchSeries{
+		total:       m.hydrationTotal.WithLabelValues(result),
+		duration:    m.hydrationDuration.WithLabelValues(result),
+		items:       m.hydrationItems.WithLabelValues(result),
+		remoteCalls: m.hydrationRemoteCalls.WithLabelValues(result),
+		localReads:  m.hydrationLocalReads.WithLabelValues(result),
+	}
+	slot.Store(h)
+	return h
+}
+
 // ObserveDirectoryList records one membership page and its client-visible outcomes.
 func (m *ConversationMetrics) ObserveDirectoryList(result string, done bool, duration time.Duration, scanned, returned, deletes, unresolved int) {
 	if m == nil {
 		return
 	}
-	result = boundedConversationResult(result)
-	doneLabel := strconv.FormatBool(done)
-	m.listTotal.WithLabelValues(result, doneLabel).Inc()
-	m.listDuration.WithLabelValues(result, doneLabel).Observe(nonNegativeConversationDuration(duration).Seconds())
-	m.listScannedCandidates.WithLabelValues(result, doneLabel).Observe(float64(nonNegativeConversationCount(scanned)))
-	m.listReturnedItems.WithLabelValues(result, doneLabel).Observe(float64(nonNegativeConversationCount(returned)))
-	m.listDeletes.WithLabelValues(result, doneLabel).Observe(float64(nonNegativeConversationCount(deletes)))
-	m.listUnresolved.WithLabelValues(result, doneLabel).Observe(float64(nonNegativeConversationCount(unresolved)))
+	doneIdx := 0
+	if done {
+		doneIdx = 1
+	}
+	h := m.directoryListHandles(boundedConversationResultIndex(result), doneIdx)
+	h.total.Inc()
+	h.duration.Observe(nonNegativeConversationDuration(duration).Seconds())
+	h.scannedCandidates.Observe(float64(nonNegativeConversationCount(scanned)))
+	h.returnedItems.Observe(float64(nonNegativeConversationCount(returned)))
+	h.deletes.Observe(float64(nonNegativeConversationCount(deletes)))
+	h.unresolved.Observe(float64(nonNegativeConversationCount(unresolved)))
 }
 
 // ObserveHydrationBatch records route grouping and local read amplification.
@@ -132,20 +232,24 @@ func (m *ConversationMetrics) ObserveHydrationBatch(result string, duration time
 	if m == nil {
 		return
 	}
-	result = boundedConversationResult(result)
-	m.hydrationTotal.WithLabelValues(result).Inc()
-	m.hydrationDuration.WithLabelValues(result).Observe(nonNegativeConversationDuration(duration).Seconds())
-	m.hydrationItems.WithLabelValues(result).Observe(float64(nonNegativeConversationCount(items)))
-	m.hydrationRemoteCalls.WithLabelValues(result).Observe(float64(nonNegativeConversationCount(remoteCalls)))
-	m.hydrationLocalReads.WithLabelValues(result).Observe(float64(nonNegativeConversationCount(localReads)))
+	h := m.hydrationBatchHandles(boundedConversationResultIndex(result))
+	h.total.Inc()
+	h.duration.Observe(nonNegativeConversationDuration(duration).Seconds())
+	h.items.Observe(float64(nonNegativeConversationCount(items)))
+	h.remoteCalls.Observe(float64(nonNegativeConversationCount(remoteCalls)))
+	h.localReads.Observe(float64(nonNegativeConversationCount(localReads)))
 }
 
-func boundedConversationResult(result string) string {
+func boundedConversationResultIndex(result string) int {
 	switch result {
-	case "ok", "invalid_request", "not_configured", "error":
-		return result
+	case "ok":
+		return 0
+	case "invalid_request":
+		return 1
+	case "not_configured":
+		return 2
 	default:
-		return "error"
+		return 3
 	}
 }
 
