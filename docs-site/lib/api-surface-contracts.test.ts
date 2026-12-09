@@ -102,7 +102,7 @@ describe('operations HTTP surface', () => {
 });
 
 describe('Manager private surface', () => {
-  test('matches all 111 registered method and path pairs', async () => {
+  test('matches all 115 registered method and path pairs', async () => {
     const [server, backups, restore] = await Promise.all([
       source('../../internal/access/manager/server.go'),
       source('../../internal/access/manager/backups.go'),
@@ -138,8 +138,8 @@ describe('Manager private surface', () => {
       ...parseGinCalls(restore, { restore: '/manager/backups' }),
     ].filter((route) => route === 'ANY /mcp' || route.includes(' /manager'));
 
-    expect(managerRoutes).toHaveLength(111);
-    expect(new Set(managerRoutes.map(({ method, path }) => routeKey(method, path))).size).toBe(111);
+    expect(managerRoutes).toHaveLength(115);
+    expect(new Set(managerRoutes.map(({ method, path }) => routeKey(method, path))).size).toBe(115);
     expect(sorted(actual)).toEqual(
       sorted(managerRoutes.map(({ method, path }) => routeKey(method, path))),
     );
