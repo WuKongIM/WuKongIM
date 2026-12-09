@@ -9,6 +9,7 @@ import (
 
 	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 	raft "go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
 )
 
 const maxPendingReadBarriers = 256
@@ -74,6 +75,318 @@ func (r *Runtime) ReadBarrier(ctx context.Context, slotID SlotID) (err error) {
 	started := time.Now()
 	defer func() { observeReadBarrier(r.opts.Observer, err, time.Since(started)) }()
 	return r.readBarrier(ctx, slotID)
+}
+
+// batchTransport buffers outbound Ready envelopes produced across multiple idle
+// Slots during one ReadBarriers or StepBatch pass so the underlying Transport
+// can pack all peer-bound messages into one frame per peer. It intentionally
+// does not implement ReadyMessagePayloadOwner because envelopes outlive each
+// Slot's individual processReady turn.
+type batchTransport struct {
+	envelopes []Envelope
+}
+
+func (b *batchTransport) Send(_ context.Context, batch []Envelope) error {
+	b.envelopes = append(b.envelopes, batch...)
+	return nil
+}
+
+// ReadBarriers obtains a fresh quorum read index for every Slot in slotIDs and
+// waits for durable application on each Slot independently. When multiple idle
+// local Slots are queried without per-request tracing, their outbound ReadIndex
+// heartbeats are collected and flushed through Transport.Send in one batch so
+// peer frames coalesce deterministically without artificial delay.
+func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
+	if len(slotIDs) == 0 {
+		return nil
+	}
+	if len(slotIDs) == 1 {
+		return []error{r.ReadBarrier(ctx, slotIDs[0])}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	errs := make([]error, len(slotIDs))
+	started := time.Now()
+	if err := ctx.Err(); err != nil {
+		for i := range errs {
+			errs[i] = err
+			observeReadBarrier(r.opts.Observer, err, time.Since(started))
+		}
+		return errs
+	}
+	trace := rpctrace.From(ctx)
+	tracing := r.opts.ReadBarrierTracing && trace != nil
+
+	var slotStack [16]*slot
+	var slots []*slot
+	if len(slotIDs) <= len(slotStack) {
+		slots = slotStack[:len(slotIDs)]
+	} else {
+		slots = make([]*slot, len(slotIDs))
+	}
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		for i := range errs {
+			errs[i] = ErrRuntimeClosed
+			observeReadBarrier(r.opts.Observer, ErrRuntimeClosed, time.Since(started))
+		}
+		return errs
+	}
+	for i, id := range slotIDs {
+		slots[i] = r.slots[id]
+	}
+	r.mu.RUnlock()
+
+	type pendingBarrier struct {
+		idx    int
+		slot   *slot
+		req    *readBarrierRequest
+		timing *readBarrierTiming
+	}
+	var pendingStack [16]pendingBarrier
+	pending := pendingStack[:0]
+	if len(slotIDs) > len(pendingStack) {
+		pending = make([]pendingBarrier, 0, len(slotIDs))
+	}
+	var batchTx batchTransport
+	if !tracing {
+		batchTx.envelopes = make([]Envelope, 0, len(slotIDs)*2)
+	}
+
+	for i, id := range slotIDs {
+		g := slots[i]
+		if g == nil {
+			errs[i] = ErrSlotNotFound
+			observeReadBarrier(r.opts.Observer, ErrSlotNotFound, time.Since(started))
+			continue
+		}
+		req := &readBarrierRequest{ctx: ctx, resp: make(chan error, 1)}
+		var timing *readBarrierTiming
+		if tracing && g.readBarrierTracing {
+			t := &readBarrierTiming{}
+			t.points[0] = time.Now()
+			if g.registerReadTiming(t) {
+				req.timing.Store(t)
+				timing = t
+			} else {
+				trace.DropBarrierGroup()
+			}
+		}
+		if !tracing && r.tryInlineReadBarrier(g, req, &batchTx) {
+			select {
+			case err := <-req.resp:
+				errs[i] = err
+				observeReadBarrier(r.opts.Observer, err, time.Since(started))
+			default:
+				pending = append(pending, pendingBarrier{idx: i, slot: g, req: req})
+			}
+			continue
+		}
+		if err := g.enqueueControl(controlAction{kind: controlReadBarrier, readBarrier: req}); err != nil {
+			if timing != nil {
+				req.timing.Store(nil)
+				timing.finish(err)
+				g.unregisterReadTiming(timing)
+				timing.publish(trace)
+			}
+			errs[i] = err
+			observeReadBarrier(r.opts.Observer, err, time.Since(started))
+			continue
+		}
+		r.scheduler.enqueue(id)
+		pending = append(pending, pendingBarrier{idx: i, slot: g, req: req, timing: timing})
+	}
+
+	if len(batchTx.envelopes) > 0 {
+		_ = r.opts.Transport.Send(context.Background(), batchTx.envelopes)
+	}
+
+	for _, item := range pending {
+		var err error
+		select {
+		case err = <-item.req.resp:
+		case <-ctx.Done():
+			item.req.finish(ctx.Err())
+			err = <-item.req.resp
+		}
+		if item.timing != nil {
+			item.req.timing.Store(nil)
+			item.timing.finish(err)
+			item.slot.unregisterReadTiming(item.timing)
+			item.timing.publish(trace)
+		}
+		errs[item.idx] = err
+		observeReadBarrier(r.opts.Observer, err, time.Since(started))
+	}
+	return errs
+}
+
+// StepBatch delivers a transport batch of Raft envelopes to their local Slots.
+// Pure in-memory heartbeats (MsgHeartbeat and MsgHeartbeatResp) targeting idle
+// Slots at the current term without commit advancement are stepped inline and
+// their outbound replies are flushed through Transport.Send in one batch. All
+// other messages and busy Slots use the standard queued worker pipeline.
+// Missing or closed Slots are ignored so one removed Slot cannot drop Raft
+// traffic for sibling Slots in the same transport frame.
+func (r *Runtime) StepBatch(ctx context.Context, envelopes []Envelope) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(envelopes) == 0 {
+		return nil
+	}
+	if r.opts.ReadBarrierTracing {
+		for _, env := range envelopes {
+			err := r.Step(ctx, env)
+			if errors.Is(err, ErrSlotNotFound) || errors.Is(err, ErrSlotClosed) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var slotStack [16]*slot
+	var slots []*slot
+	if len(envelopes) <= len(slotStack) {
+		slots = slotStack[:len(envelopes)]
+	} else {
+		slots = make([]*slot, len(envelopes))
+	}
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return ErrRuntimeClosed
+	}
+	for i := range envelopes {
+		slots[i] = r.slots[envelopes[i].SlotID]
+	}
+	r.mu.RUnlock()
+
+	batchTx := batchTransport{envelopes: make([]Envelope, 0, len(envelopes))}
+	for i := range envelopes {
+		g := slots[i]
+		if g == nil {
+			continue
+		}
+		env := envelopes[i]
+		if (env.Message.Type == raftpb.MsgHeartbeat || env.Message.Type == raftpb.MsgHeartbeatResp) &&
+			r.tryInlineStep(g, env.Message, &batchTx) {
+			continue
+		}
+		if err := g.enqueueRequest(env.Message); err != nil {
+			if errors.Is(err, ErrSlotClosed) {
+				continue
+			}
+			if len(batchTx.envelopes) > 0 {
+				_ = r.opts.Transport.Send(context.Background(), batchTx.envelopes)
+			}
+			return err
+		}
+		r.scheduler.enqueue(env.SlotID)
+	}
+	if len(batchTx.envelopes) > 0 {
+		_ = r.opts.Transport.Send(context.Background(), batchTx.envelopes)
+	}
+	return nil
+}
+
+func (g *slot) hasPendingInlineBlocker() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.requests) > 0 ||
+		len(g.controls) > 0 ||
+		g.tickPending ||
+		len(g.storageCompletions) > 0 ||
+		g.compactionPending
+}
+
+func (r *Runtime) tryInlineReadBarrier(g *slot, req *readBarrierRequest, batchTx *batchTransport) bool {
+	if !r.scheduler.tryBegin(g.id) {
+		return false
+	}
+	if !g.beginProcessing() {
+		r.scheduler.finish(g.id, false)
+		return false
+	}
+	if g.storageCountPaused || g.hasPendingInlineBlocker() || g.rawNode.HasReady() {
+		g.finishProcessing()
+		r.scheduler.finish(g.id, false)
+		return false
+	}
+	g.statusRefreshedInPass = false
+	g.issueReadBarrier(req)
+	requeue := false
+	if g.rawNode.HasReady() {
+		_, requeue = g.processReady(context.Background(), batchTx)
+	}
+	if g.shouldProcess() {
+		st := g.rawNode.BasicStatus()
+		if st != g.lastRefreshedBasic || g.needsFullStatusRefresh() {
+			g.refreshStatus()
+		}
+	}
+	g.finishProcessing()
+	r.scheduler.finish(g.id, requeue)
+	return true
+}
+
+func (r *Runtime) tryInlineStep(g *slot, msg raftpb.Message, batchTx *batchTransport) bool {
+	if !r.scheduler.tryBegin(g.id) {
+		return false
+	}
+	if !g.beginProcessing() {
+		r.scheduler.finish(g.id, false)
+		return false
+	}
+	if g.storageCountPaused || g.hasPendingInlineBlocker() || g.rawNode.HasReady() {
+		g.finishProcessing()
+		r.scheduler.finish(g.id, false)
+		return false
+	}
+	st := g.rawNode.BasicStatus()
+	canStep := false
+	switch msg.Type {
+	case raftpb.MsgHeartbeat:
+		// Only same-term follower heartbeats without commit advancement are
+		// guaranteed pure in-memory (no HardState/entry/apply storage work).
+		canStep = st.RaftState == raft.StateFollower &&
+			msg.Term == st.Term &&
+			msg.From == st.Lead &&
+			msg.Commit <= st.Commit
+	case raftpb.MsgHeartbeatResp:
+		// Same-term leader heartbeat responses never produce HardState or log
+		// writes; any ReadStates complete immediately and any lag catch-up
+		// MsgApp is routed out through batchTx.
+		canStep = st.RaftState == raft.StateLeader && msg.Term == st.Term
+	}
+	if !canStep {
+		g.finishProcessing()
+		r.scheduler.finish(g.id, false)
+		return false
+	}
+	g.statusRefreshedInPass = false
+	_ = g.rawNode.Step(msg)
+	requeue := false
+	if g.rawNode.HasReady() {
+		_, requeue = g.processReady(context.Background(), batchTx)
+	}
+	if g.shouldProcess() {
+		after := g.rawNode.BasicStatus()
+		if after != g.lastRefreshedBasic || g.needsFullStatusRefresh() {
+			g.refreshStatus()
+		}
+	}
+	g.finishProcessing()
+	r.scheduler.finish(g.id, requeue)
+	return true
 }
 
 func (r *Runtime) readBarrier(ctx context.Context, slotID SlotID) (err error) {

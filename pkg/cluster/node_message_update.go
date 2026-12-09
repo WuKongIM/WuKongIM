@@ -3,12 +3,14 @@ package cluster
 import (
 	"context"
 	"errors"
+	"sort"
+	"time"
+
 	channelruntime "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
-	"time"
 )
 
 // ApplyMessageUpdate delegates a channel-owned mutation to the Slot FSM.
@@ -63,12 +65,62 @@ func (n *Node) overlayMessageContent(ctx context.Context, messages []*channelrun
 	if len(messages) == 0 || n.defaultSlotProxy == nil {
 		return nil
 	}
+	// When multiple bounded chunks are required, group pointers by (leader, slot)
+	// so each physical Slot and leader node is visited in as few chunks as possible.
+	ordered := messages
+	var leaders []multiraft.NodeID
+	var slots []multiraft.SlotID
+	if len(messages) > metadb.MaxMessageUpdatePage {
+		ordered = make([]*channelruntime.Message, len(messages))
+		copy(ordered, messages)
+		slotCache := make(map[string]multiraft.SlotID)
+		leaderCache := make(map[multiraft.SlotID]multiraft.NodeID)
+		slotOf := func(chID string) multiraft.SlotID {
+			if s, ok := slotCache[chID]; ok {
+				return s
+			}
+			s := n.SlotForKey(chID)
+			slotCache[chID] = s
+			return s
+		}
+		leaderOf := func(slot multiraft.SlotID) multiraft.NodeID {
+			if slot == 0 {
+				return 0
+			}
+			if l, ok := leaderCache[slot]; ok {
+				return l
+			}
+			l, _ := n.LeaderOf(slot)
+			leaderCache[slot] = l
+			return l
+		}
+		sort.SliceStable(ordered, func(i, j int) bool {
+			si := slotOf(ordered[i].ChannelID)
+			sj := slotOf(ordered[j].ChannelID)
+			li := leaderOf(si)
+			lj := leaderOf(sj)
+			if li != lj {
+				return li < lj
+			}
+			return si < sj
+		})
+		leaders = make([]multiraft.NodeID, len(ordered))
+		slots = make([]multiraft.SlotID, len(ordered))
+		for i, m := range ordered {
+			s := slotOf(m.ChannelID)
+			slots[i] = s
+			leaders[i] = leaderOf(s)
+		}
+	}
 	// Bound retained overlay bytes independently of the original read size.
-	for start := 0; start < len(messages); start += metadb.MaxMessageUpdatePage {
-		end := min(start+metadb.MaxMessageUpdatePage, len(messages))
+	for start := 0; start < len(ordered); {
+		end := min(start+metadb.MaxMessageUpdatePage, len(ordered))
+		if len(slots) > 0 {
+			end = alignOverlayChunkEnd(start, end, len(ordered), metadb.MaxMessageUpdatePage, leaders, slots)
+		}
 		reads := make([]metadb.MessageUpdateRead, 0, end-start)
 		groups := make(map[metadb.ChannelKey]int)
-		for _, m := range messages[start:end] {
+		for _, m := range ordered[start:end] {
 			key := metadb.ChannelKey{ChannelID: m.ChannelID, ChannelType: int64(m.ChannelType)}
 			g, ok := groups[key]
 			if !ok {
@@ -82,7 +134,8 @@ func (n *Node) overlayMessageContent(ctx context.Context, messages []*channelrun
 		if err != nil {
 			return err
 		}
-		applyMessageUpdatePages(messages[start:end], pages, groups)
+		applyMessageUpdatePages(ordered[start:end], pages, groups)
+		start = end
 	}
 	return nil
 }
@@ -143,31 +196,116 @@ func applyMessageUpdatePages(messages []*channelruntime.Message, pages []metadb.
 // overlayMessageReads keeps replacement growth inside the caller's page budget.
 // A larger edited body shortens the page and preserves the next sequence.
 func (n *Node) overlayMessageReads(ctx context.Context, reads []channels.CommittedRead, results []channels.CommittedReadResult) error {
-	return overlayMessageReadResults(ctx, reads, results, n.overlayMessageContent)
+	var slotForKey func(string) multiraft.SlotID
+	var leaderOf func(multiraft.SlotID) (multiraft.NodeID, error)
+	if n != nil {
+		slotForKey = n.SlotForKey
+		leaderOf = n.LeaderOf
+	}
+	return overlayMessageReadResultsBySlot(ctx, reads, results, slotForKey, leaderOf, n.overlayMessageContent)
 }
 
 // overlayMessageReadResults bounds replacement reads and preserves each source page.
 func overlayMessageReadResults(ctx context.Context, reads []channels.CommittedRead, results []channels.CommittedReadResult, overlay func(context.Context, []*channelruntime.Message) error) error {
+	return overlayMessageReadResultsBySlot(ctx, reads, results, nil, nil, overlay)
+}
+
+// overlayMessageReadResultsBySlot groups multi-chunk overlay rows by
+// (leaderNodeID, slotID) before chunking at MaxMessageUpdatePage so wide
+// multi-conversation reads avoid issuing duplicate Slot ReadIndex barriers and
+// cross-node RPCs across chunks while preserving exact per-row sequence order.
+func overlayMessageReadResultsBySlot(
+	ctx context.Context,
+	reads []channels.CommittedRead,
+	results []channels.CommittedReadResult,
+	slotForKey func(string) multiraft.SlotID,
+	leaderOf func(multiraft.SlotID) (multiraft.NodeID, error),
+	overlay func(context.Context, []*channelruntime.Message) error,
+) error {
 	if len(reads) != len(results) {
 		return channelruntime.ErrInvalidConfig
 	}
+	totalTargets := 0
+	for i := range results {
+		if results[i].Err == nil {
+			totalTargets += len(results[i].Read.Messages)
+		}
+	}
+	if totalTargets == 0 {
+		return nil
+	}
+
+	type rowOrder struct {
+		row    int
+		leader multiraft.NodeID
+		slot   multiraft.SlotID
+	}
+	rows := make([]rowOrder, 0, len(results))
+	groupBySlot := totalTargets > metadb.MaxMessageUpdatePage && slotForKey != nil
+	var leaderCache map[multiraft.SlotID]multiraft.NodeID
+	if groupBySlot && leaderOf != nil {
+		leaderCache = make(map[multiraft.SlotID]multiraft.NodeID)
+	}
+	for i := range results {
+		if results[i].Err != nil || len(results[i].Read.Messages) == 0 {
+			continue
+		}
+		entry := rowOrder{row: i}
+		if groupBySlot {
+			chID := results[i].Read.Messages[0].ChannelID
+			if chID == "" {
+				chID = reads[i].ChannelID.ID
+			}
+			entry.slot = slotForKey(chID)
+			if leaderCache != nil && entry.slot != 0 {
+				l, ok := leaderCache[entry.slot]
+				if !ok {
+					l, _ = leaderOf(entry.slot)
+					leaderCache[entry.slot] = l
+				}
+				entry.leader = l
+			}
+		}
+		rows = append(rows, entry)
+	}
+	if groupBySlot {
+		sort.SliceStable(rows, func(i, j int) bool {
+			if rows[i].leader != rows[j].leader {
+				return rows[i].leader < rows[j].leader
+			}
+			return rows[i].slot < rows[j].slot
+		})
+	}
+
 	type target struct {
 		row, index int
 		message    *channelruntime.Message
 	}
-	targets := make([]target, 0)
-	for i := range results {
-		if results[i].Err == nil {
-			for j := range results[i].Read.Messages {
-				targets = append(targets, target{i, j, &results[i].Read.Messages[j]})
+	targets := make([]target, 0, totalTargets)
+	var targetLeaders []multiraft.NodeID
+	var targetSlots []multiraft.SlotID
+	if groupBySlot {
+		targetLeaders = make([]multiraft.NodeID, 0, totalTargets)
+		targetSlots = make([]multiraft.SlotID, 0, totalTargets)
+	}
+	for _, r := range rows {
+		for j := range results[r.row].Read.Messages {
+			targets = append(targets, target{r.row, j, &results[r.row].Read.Messages[j]})
+			if groupBySlot {
+				targetLeaders = append(targetLeaders, r.leader)
+				targetSlots = append(targetSlots, r.slot)
 			}
 		}
 	}
+
 	used := make([]int, len(results))
 	done := make([]bool, len(results))
 	batchLimit := metadb.MaxMessageUpdatePage
 	for start := 0; start < len(targets); {
 		end := min(start+batchLimit, len(targets))
+		if groupBySlot && batchLimit == metadb.MaxMessageUpdatePage {
+			end = alignOverlayChunkEnd(start, end, len(targets), batchLimit, targetLeaders, targetSlots)
+		}
 		chunk := make([]*channelruntime.Message, 0, end-start)
 		for _, item := range targets[start:end] {
 			if !done[item.row] {
@@ -207,6 +345,36 @@ func overlayMessageReadResults(ctx context.Context, reads []channels.CommittedRe
 		start = end
 	}
 	return nil
+}
+
+// alignOverlayChunkEnd avoids straddling a leader or physical Slot boundary
+// when pulling the chunk end back does not increase total remaining chunks.
+func alignOverlayChunkEnd(start, end, total, limit int, leaders []multiraft.NodeID, slots []multiraft.SlotID) int {
+	if end >= total || end <= start || limit <= 0 {
+		return end
+	}
+	baseRemainingChunks := (total - end + limit - 1) / limit
+	// First prefer avoiding a leader split across chunks when chunk count stays constant.
+	if len(leaders) == total && leaders[end] != 0 && leaders[end] == leaders[end-1] {
+		leaderStart := end - 1
+		for leaderStart > start && leaders[leaderStart-1] == leaders[end] {
+			leaderStart--
+		}
+		if leaderStart > start && (total-leaderStart+limit-1)/limit <= baseRemainingChunks {
+			return leaderStart
+		}
+	}
+	// Otherwise avoid splitting a single physical Slot across chunks when chunk count stays constant.
+	if len(slots) == total && slots[end] != 0 && slots[end] == slots[end-1] {
+		slotStart := end - 1
+		for slotStart > start && slots[slotStart-1] == slots[end] {
+			slotStart--
+		}
+		if slotStart > start && (total-slotStart+limit-1)/limit <= baseRemainingChunks {
+			return slotStart
+		}
+	}
+	return end
 }
 func truncateMessageUpdateRead(read channels.CommittedRead, result *channels.CommittedReadResult, count int) {
 	if count == 0 {
@@ -266,6 +434,9 @@ func (n *Node) messageContentEpoch(ctx context.Context) (uint64, error) {
 // ReadSlotBarrier confirms current local Slot leadership with a quorum read
 // index and waits for durable apply without creating a metadata log entry.
 func (n *Node) ReadSlotBarrier(ctx context.Context, slot multiraft.SlotID) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := n.ensureForeground(); err != nil {
 		return err
 	}
@@ -280,4 +451,40 @@ func (n *Node) ReadSlotBarrier(ctx context.Context, slot multiraft.SlotID) error
 	}
 	defer release()
 	return n.defaultSlotRuntime.ReadBarrier(ctx, slot)
+}
+
+// ReadSlotBarriers confirms current local Slot leadership for every Slot in
+// slots with quorum read indexes and waits for durable apply on each Slot
+// without creating metadata log entries, coalescing outbound heartbeats per peer.
+func (n *Node) ReadSlotBarriers(ctx context.Context, slots []multiraft.SlotID) []error {
+	if len(slots) == 0 {
+		return nil
+	}
+	if len(slots) == 1 {
+		return []error{n.ReadSlotBarrier(ctx, slots[0])}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fillErr := func(err error) []error {
+		errs := make([]error, len(slots))
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+	if err := n.ensureForeground(); err != nil {
+		return fillErr(err)
+	}
+	if n.defaultSlotRuntime == nil {
+		return fillErr(ErrNotStarted)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	release, err := n.acquireWriteAdmission()
+	if err != nil {
+		return fillErr(err)
+	}
+	defer release()
+	return n.defaultSlotRuntime.ReadBarriers(ctx, slots)
 }

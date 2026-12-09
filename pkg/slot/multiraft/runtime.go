@@ -96,9 +96,7 @@ func (r *Runtime) runWorker() {
 			r.observeSchedulerTask("process_slot", time.Since(started))
 			r.inflight.Add(-1)
 			r.observeSchedulerInflight()
-			if r.scheduler.done(slotID) || requeue {
-				r.scheduler.requeue(slotID)
-			}
+			r.scheduler.finish(slotID, requeue)
 		}
 	}
 }

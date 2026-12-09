@@ -64,6 +64,51 @@ func (s *scheduler) begin(slotID SlotID) {
 	s.emitObservation(obs)
 }
 
+// tryBegin claims exclusive scheduler ownership of an idle Slot for an inline
+// fast-path turn. If the Slot is already queued or processing, it returns false
+// so the caller leaves scheduling to the worker pool without double ownership.
+func (s *scheduler) tryBegin(slotID SlotID) bool {
+	s.mu.Lock()
+	if _, ok := s.queued[slotID]; ok {
+		s.mu.Unlock()
+		return false
+	}
+	if _, ok := s.processing[slotID]; ok {
+		s.mu.Unlock()
+		return false
+	}
+	s.processing[slotID] = struct{}{}
+	obs := s.observationLocked("")
+	s.mu.Unlock()
+	s.emitObservation(obs)
+	return true
+}
+
+// finish releases scheduler processing ownership and atomically requeues the
+// Slot when concurrent work marked it dirty or the turn requested another pass.
+func (s *scheduler) finish(slotID SlotID, requeue bool) {
+	s.mu.Lock()
+	delete(s.processing, slotID)
+	_, dirty := s.dirty[slotID]
+	if dirty {
+		delete(s.dirty, slotID)
+	}
+	if dirty || requeue {
+		if _, ok := s.queued[slotID]; !ok {
+			s.queued[slotID] = struct{}{}
+			s.pending = append(s.pending, slotID)
+			s.dispatchLocked()
+			obs := s.observationLocked("requeued")
+			s.mu.Unlock()
+			s.emitObservation(obs)
+			return
+		}
+	}
+	obs := s.observationLocked("")
+	s.mu.Unlock()
+	s.emitObservation(obs)
+}
+
 func (s *scheduler) done(slotID SlotID) bool {
 	s.mu.Lock()
 
@@ -85,6 +130,13 @@ func (s *scheduler) requeue(slotID SlotID) {
 	s.mu.Lock()
 	if _, ok := s.queued[slotID]; ok {
 		obs := s.observationLocked("")
+		s.mu.Unlock()
+		s.emitObservation(obs)
+		return
+	}
+	if _, ok := s.processing[slotID]; ok {
+		s.dirty[slotID] = struct{}{}
+		obs := s.observationLocked("dirty")
 		s.mu.Unlock()
 		s.emitObservation(obs)
 		return
