@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -116,20 +115,8 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 		}
 		return errs
 	}
-	if r.opts.ReadBarrierTracing && rpctrace.From(ctx) != nil {
-		// Preserve exact per-Slot overlay tracing spans when diagnostic sampling is enabled.
-		var wg sync.WaitGroup
-		wg.Add(len(slotIDs))
-		for i, id := range slotIDs {
-			idx, slotID := i, id
-			go func() {
-				defer wg.Done()
-				errs[idx] = r.ReadBarrier(ctx, slotID)
-			}()
-		}
-		wg.Wait()
-		return errs
-	}
+	trace := rpctrace.From(ctx)
+	tracing := r.opts.ReadBarrierTracing && trace != nil
 
 	var slotStack [16]*slot
 	var slots []*slot
@@ -153,15 +140,20 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 	r.mu.RUnlock()
 
 	type pendingBarrier struct {
-		idx int
-		req *readBarrierRequest
+		idx    int
+		slot   *slot
+		req    *readBarrierRequest
+		timing *readBarrierTiming
 	}
 	var pendingStack [16]pendingBarrier
 	pending := pendingStack[:0]
 	if len(slotIDs) > len(pendingStack) {
 		pending = make([]pendingBarrier, 0, len(slotIDs))
 	}
-	batchTx := batchTransport{envelopes: make([]Envelope, 0, len(slotIDs)*2)}
+	var batchTx batchTransport
+	if !tracing {
+		batchTx.envelopes = make([]Envelope, 0, len(slotIDs)*2)
+	}
 
 	for i, id := range slotIDs {
 		g := slots[i]
@@ -171,23 +163,40 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 			continue
 		}
 		req := &readBarrierRequest{ctx: ctx, resp: make(chan error, 1)}
-		if r.tryInlineReadBarrier(g, req, &batchTx) {
+		var timing *readBarrierTiming
+		if tracing && g.readBarrierTracing {
+			t := &readBarrierTiming{}
+			t.points[0] = time.Now()
+			if g.registerReadTiming(t) {
+				req.timing.Store(t)
+				timing = t
+			} else {
+				trace.DropBarrierGroup()
+			}
+		}
+		if !tracing && r.tryInlineReadBarrier(g, req, &batchTx) {
 			select {
 			case err := <-req.resp:
 				errs[i] = err
 				observeReadBarrier(r.opts.Observer, err, time.Since(started))
 			default:
-				pending = append(pending, pendingBarrier{idx: i, req: req})
+				pending = append(pending, pendingBarrier{idx: i, slot: g, req: req})
 			}
 			continue
 		}
 		if err := g.enqueueControl(controlAction{kind: controlReadBarrier, readBarrier: req}); err != nil {
+			if timing != nil {
+				req.timing.Store(nil)
+				timing.finish(err)
+				g.unregisterReadTiming(timing)
+				timing.publish(trace)
+			}
 			errs[i] = err
 			observeReadBarrier(r.opts.Observer, err, time.Since(started))
 			continue
 		}
 		r.scheduler.enqueue(id)
-		pending = append(pending, pendingBarrier{idx: i, req: req})
+		pending = append(pending, pendingBarrier{idx: i, slot: g, req: req, timing: timing})
 	}
 
 	if len(batchTx.envelopes) > 0 {
@@ -195,16 +204,21 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 	}
 
 	for _, item := range pending {
+		var err error
 		select {
-		case err := <-item.req.resp:
-			errs[item.idx] = err
-			observeReadBarrier(r.opts.Observer, err, time.Since(started))
+		case err = <-item.req.resp:
 		case <-ctx.Done():
 			item.req.finish(ctx.Err())
-			err := <-item.req.resp
-			errs[item.idx] = err
-			observeReadBarrier(r.opts.Observer, err, time.Since(started))
+			err = <-item.req.resp
 		}
+		if item.timing != nil {
+			item.req.timing.Store(nil)
+			item.timing.finish(err)
+			item.slot.unregisterReadTiming(item.timing)
+			item.timing.publish(trace)
+		}
+		errs[item.idx] = err
+		observeReadBarrier(r.opts.Observer, err, time.Since(started))
 	}
 	return errs
 }
