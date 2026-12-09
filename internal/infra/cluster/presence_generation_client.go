@@ -8,7 +8,14 @@ import (
 	accessnode "github.com/WuKongIM/WuKongIM/internal/access/node"
 	authority "github.com/WuKongIM/WuKongIM/internal/runtime/presence"
 	"github.com/WuKongIM/WuKongIM/internal/usecase/presence"
+	"github.com/WuKongIM/WuKongIM/pkg/controller"
 )
+
+// presenceGenerationClaimNode optionally exposes local claim and owner-set epoch
+// reads without cloning the owner roster slice on hot touch and unregister calls.
+type presenceGenerationClaimNode interface {
+	GetLocalPresenceGenerationClaim(uint16) (controller.PresenceGeneration, uint64, error)
+}
 
 // SetGenerationAuthority fixes strict receipt mode before entry admission. A
 // failed full-protocol operation never replays a legacy register or commit.
@@ -98,17 +105,27 @@ func (c *PresenceAuthorityClient) abortGeneration(ctx context.Context, token pre
 	return c.remote.AbortPresenceGeneration(ctx, *ref.claim, ref.rawToken)
 }
 func (c *PresenceAuthorityClient) observedGeneration(target presence.RouteTarget) (presence.GenerationClaim, error) {
-	node, ok := c.node.(PresenceGenerationNode)
-	if !ok {
-		return presence.GenerationClaim{}, authority.ErrSlotIncomplete
+	var (
+		rawClaim      controller.PresenceGeneration
+		ownerSetEpoch uint64
+		err           error
+	)
+	if fastNode, ok := c.node.(presenceGenerationClaimNode); ok {
+		rawClaim, ownerSetEpoch, err = fastNode.GetLocalPresenceGenerationClaim(target.HashSlot)
+	} else {
+		node, ok := c.node.(PresenceGenerationNode)
+		if !ok {
+			return presence.GenerationClaim{}, authority.ErrSlotIncomplete
+		}
+		snapshot, snapErr := node.GetLocalPresenceGeneration(target.HashSlot)
+		rawClaim, ownerSetEpoch, err = snapshot.Generation, snapshot.OwnerSet.Epoch, snapErr
 	}
-	snapshot, err := node.GetLocalPresenceGeneration(target.HashSlot)
 	if err != nil {
 		return presence.GenerationClaim{}, generationPortError(err)
 	}
-	claim := generationFromCluster(snapshot.Generation)
+	claim := generationFromCluster(rawClaim)
 	t := claim.Target
-	if !claim.Valid() || snapshot.OwnerSet.Epoch != claim.OwnerSetEpoch || t.HashSlot != target.HashSlot || t.SlotID != target.SlotID || t.LeaderNodeID != target.LeaderNodeID || t.LeaderTerm != target.LeaderTerm || t.ConfigEpoch != target.ConfigEpoch {
+	if !claim.Valid() || ownerSetEpoch != claim.OwnerSetEpoch || t.HashSlot != target.HashSlot || t.SlotID != target.SlotID || t.LeaderNodeID != target.LeaderNodeID || t.LeaderTerm != target.LeaderTerm || t.ConfigEpoch != target.ConfigEpoch {
 		return presence.GenerationClaim{}, authority.ErrStaleGeneration
 	}
 	return claim, nil

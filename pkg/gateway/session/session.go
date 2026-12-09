@@ -298,6 +298,40 @@ func (s *session) SetValue(key string, value any) {
 	s.values.Store(key, value)
 }
 
+// SetValues applies a map of session values in one batch, collapsing all hot
+// session keys into a single copy-on-write snapshot update on CONNECT.
+func (s *session) SetValues(values map[string]any) {
+	if s == nil || len(values) == 0 {
+		return
+	}
+	hasHot := false
+	for key, value := range values {
+		if isHotValueKey(key) {
+			hasHot = true
+			continue
+		}
+		s.values.Store(key, value)
+	}
+	if !hasHot {
+		return
+	}
+	for {
+		current := s.hotValues.Load()
+		next := new(sessionHotValues)
+		if current != nil {
+			*next = *current
+		}
+		for key, value := range values {
+			if isHotValueKey(key) {
+				next.set(key, value)
+			}
+		}
+		if s.hotValues.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
 func (s *session) Value(key string) any {
 	if s == nil {
 		return nil

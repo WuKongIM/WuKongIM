@@ -291,7 +291,7 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 	}
 	started := time.Now()
 	observation := presenceTouchFlushObservation{Result: presenceTouchResultSuccess}
-	requeue := make([]online.OwnerRoute, 0)
+	var requeue []online.OwnerRoute
 	defer func() {
 		if len(requeue) > 0 && w.opts.Local != nil {
 			w.opts.Local.RequeueTouched(requeue)
@@ -345,17 +345,23 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 			return
 		}
 
-		uids := uniqueOwnerRouteUIDs(touched)
+		var uidIdxStack [512]int
+		var uidIdx []int
+		if len(touched) <= len(uidIdxStack) {
+			uidIdx = uidIdxStack[:len(touched)]
+		} else {
+			uidIdx = make([]int, len(touched))
+		}
+		uids := uniqueOwnerRouteUIDsInto(touched, uidIdx)
 		results := w.opts.Authority.ResolveRouteTargets(ctx, uids)
 		if ctx.Err() != nil {
 			requeue = append(requeue, touched...)
 			return
 		}
 
-		resolved := make(map[string]presence.RouteTarget, len(uids))
-		failed := make(map[string]struct{}, len(uids))
+		failedUIDCount := 0
 		resolveErrorClass := ""
-		for i, uid := range uids {
+		for i := range uids {
 			var err error
 			if i >= len(results) {
 				err = fmt.Errorf("presence touch route target result missing at index %d", i)
@@ -363,39 +369,95 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 				err = results[i].Err
 			}
 			if err != nil {
-				failed[uid] = struct{}{}
+				failedUIDCount++
 				resolveErrorClass = mergePresenceTouchResolveErrorClass(resolveErrorClass, presenceTouchResolveErrorClass(err))
-				continue
 			}
-			resolved[uid] = results[i].Target
 		}
 
-		groups := make([]presenceTouchRouteGroup, 0)
-		groupIndex := make(map[presence.RouteTarget]int)
+		var groupsStack [256]presenceTouchRouteGroup
+		groups := groupsStack[:0]
+		// slotToGroup maps standard hash slots (< 256) to groupIndex+1 in O(1);
+		// distinct targets sharing a hash slot or overflow slots fall back lazily.
+		var slotToGroup [256]int32
+		var overflowGroups map[presence.RouteTarget]int
+		var routeGroupStack [512]int
+		var routeGroupIdx []int
+		if len(touched) <= len(routeGroupStack) {
+			routeGroupIdx = routeGroupStack[:len(touched)]
+		} else {
+			routeGroupIdx = make([]int, len(touched))
+		}
 		failedRoutes := 0
-		for _, conn := range touched {
-			if _, ok := failed[conn.UID]; ok {
+		for k, conn := range touched {
+			ri := uidIdx[k]
+			if ri >= len(results) || results[ri].Err != nil {
+				routeGroupIdx[k] = -1
 				requeue = append(requeue, conn)
 				failedRoutes++
 				continue
 			}
-			target := resolved[conn.UID]
-			index, ok := groupIndex[target]
-			if !ok {
-				index = len(groups)
-				groupIndex[target] = index
-				groups = append(groups, presenceTouchRouteGroup{target: target})
+			target := results[ri].Target
+			groupIdx := -1
+			if target.HashSlot < uint16(len(slotToGroup)) {
+				if encoded := slotToGroup[target.HashSlot]; encoded > 0 {
+					candidate := int(encoded - 1)
+					if groups[candidate].target == target {
+						groupIdx = candidate
+					} else if overflowGroups != nil {
+						if existing, ok := overflowGroups[target]; ok {
+							groupIdx = existing
+						}
+					}
+				}
+			} else if overflowGroups != nil {
+				if existing, ok := overflowGroups[target]; ok {
+					groupIdx = existing
+				}
 			}
-			groups[index].ownerRoutes = append(groups[index].ownerRoutes, conn)
-			groups[index].routes = append(groups[index].routes, routeFromOwnerRoute(conn))
+			if groupIdx < 0 {
+				groupIdx = len(groups)
+				groups = append(groups, presenceTouchRouteGroup{target: target})
+				if target.HashSlot < uint16(len(slotToGroup)) && slotToGroup[target.HashSlot] == 0 {
+					slotToGroup[target.HashSlot] = int32(groupIdx + 1)
+				} else {
+					if overflowGroups == nil {
+						overflowGroups = make(map[presence.RouteTarget]int, 4)
+					}
+					overflowGroups[target] = groupIdx
+				}
+			}
+			groups[groupIdx].count++
+			routeGroupIdx[k] = groupIdx
 		}
-		observation.Resolved += len(touched) - failedRoutes
+
+		resolvedRoutes := len(touched) - failedRoutes
+		if resolvedRoutes > 0 {
+			routeBacking := make([]presence.Route, resolvedRoutes)
+			ownerBacking := make([]online.OwnerRoute, resolvedRoutes)
+			offset := 0
+			for i := range groups {
+				end := offset + groups[i].count
+				groups[i].routes = routeBacking[offset:offset:end]
+				groups[i].ownerRoutes = ownerBacking[offset:offset:end]
+				offset = end
+			}
+			for k, conn := range touched {
+				groupIdx := routeGroupIdx[k]
+				if groupIdx < 0 {
+					continue
+				}
+				groups[groupIdx].ownerRoutes = append(groups[groupIdx].ownerRoutes, conn)
+				groups[groupIdx].routes = append(groups[groupIdx].routes, routeFromOwnerRoute(conn))
+			}
+		}
+
+		observation.Resolved += resolvedRoutes
 		observation.TargetGroups += len(groups)
-		if len(failed) > 0 {
+		if failedUIDCount > 0 {
 			w.logger().Warn("presence touch route target resolve failed",
 				wklog.Event("internal.app.presence_touch_resolve_failed"),
 				wklog.String("errorClass", resolveErrorClass),
-				wklog.Int("failedUIDs", len(failed)),
+				wklog.Int("failedUIDs", failedUIDCount),
 				wklog.Int("failedRoutes", failedRoutes),
 				wklog.Int("chunkRoutes", len(touched)),
 			)
@@ -441,16 +503,20 @@ type presenceTouchRouteGroup struct {
 	target      presence.RouteTarget
 	routes      []presence.Route
 	ownerRoutes []online.OwnerRoute
+	count       int
 }
 
-func uniqueOwnerRouteUIDs(routes []online.OwnerRoute) []string {
-	seen := make(map[string]struct{}, len(routes))
+func uniqueOwnerRouteUIDsInto(routes []online.OwnerRoute, uidIdx []int) []string {
+	seen := make(map[string]int, len(routes))
 	uids := make([]string, 0, len(routes))
-	for _, route := range routes {
-		if _, ok := seen[route.UID]; ok {
+	for i, route := range routes {
+		if idx, ok := seen[route.UID]; ok {
+			uidIdx[i] = idx
 			continue
 		}
-		seen[route.UID] = struct{}{}
+		idx := len(uids)
+		seen[route.UID] = idx
+		uidIdx[i] = idx
 		uids = append(uids, route.UID)
 	}
 	return uids

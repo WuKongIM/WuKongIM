@@ -132,7 +132,10 @@ type sessionState struct {
 	openDone       chan struct{}
 
 	closeOnce sync.Once
-	closedCh  chan struct{}
+	// idleHeapIdxPlusOne stores this session's 1-based position in idleTracker.heap
+	// (0 means untracked); packed into closeOnce trailing padding, protected by idleTracker.mu.
+	idleHeapIdxPlusOne int32
+	closedCh           chan struct{}
 
 	requestContext       context.Context
 	cancelRequestContext context.CancelFunc
@@ -863,11 +866,10 @@ func (s *Server) runAuthTask(task asyncAuthTask) {
 	}
 
 	if result.SessionValues == nil {
-		result.SessionValues = make(map[string]any, 1)
-	}
-	result.SessionValues[gatewaytypes.SessionValueDeviceID] = connect.DeviceID
-	for key, value := range result.SessionValues {
-		state.session.SetValue(key, value)
+		state.session.SetValue(gatewaytypes.SessionValueDeviceID, connect.DeviceID)
+	} else {
+		result.SessionValues[gatewaytypes.SessionValueDeviceID] = connect.DeviceID
+		applySessionValues(state.session, result.SessionValues)
 	}
 
 	ctx = s.dispatcher.context(state, task.replyToken, state.closeReason(), nil)

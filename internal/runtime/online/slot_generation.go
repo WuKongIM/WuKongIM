@@ -117,6 +117,16 @@ func (r *Registry) SlotPageBudget() SlotPageBudgetStats {
 }
 
 func (r *Registry) slot(hashSlot uint16) *ownerSlot {
+	if hashSlot < fastHashSlotBuckets {
+		if slot := r.fastSlots[hashSlot].Load(); slot != nil {
+			return slot
+		}
+		next := &ownerSlot{active: btreemap.New[uint64, OwnerRoute](16, cmp.Compare[uint64])}
+		if r.fastSlots[hashSlot].CompareAndSwap(nil, next) {
+			return next
+		}
+		return r.fastSlots[hashSlot].Load()
+	}
 	if value, ok := r.slots.Load(hashSlot); ok {
 		return value.(*ownerSlot)
 	}

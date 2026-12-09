@@ -499,8 +499,10 @@ func (d *Directory) expireGenerationLocked(slot *authoritySlot, route Route) {
 	if g == nil {
 		// A legacy UID proof also becomes unknown when known authority activity
 		// expires; it cannot justify a successful empty response.
-		delete(slot.recovered, route.UID)
-		slot.recoveryGeneration = &recoveryGeneration{}
+		// slot.recoveryGeneration is rotated once at the end of expireLocked.
+		if len(slot.recovered) > 0 {
+			delete(slot.recovered, route.UID)
+		}
 		return
 	}
 	if g.state == generationClosed {
