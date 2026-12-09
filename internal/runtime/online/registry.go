@@ -5,13 +5,21 @@ import (
 	"sync/atomic"
 )
 
-const defaultShardCount = 32
+const (
+	defaultShardCount   = 32
+	fastHashSlotBuckets = 256
+)
 
 // Registry stores owner-local gateway session routes in sharded indexes.
 type Registry struct {
 	shards         []registryShard
 	nextDrainShard atomic.Uint64
-	// slots retains one ordered active index and activation barrier per used hash slot.
+	// dirtyCount tracks the total number of dirty session IDs across all shards
+	// so idle DrainTouched ticks return without locking shards or allocating.
+	dirtyCount atomic.Int64
+	// fastSlots caches the standard 256 hash slots without sync.Map boxing.
+	fastSlots [fastHashSlotBuckets]atomic.Pointer[ownerSlot]
+	// slots retains overflow hash slots (>= 256) when custom slot counts are used.
 	slots      sync.Map
 	pageBudget slotPageBudget
 }
@@ -23,6 +31,7 @@ type registryShard struct {
 	activeByUID map[string]map[uint64]struct{}
 	dirtyIDs    map[uint64]struct{}
 	dirtyOrder  []uint64
+	dirtyHead   int
 }
 
 // NewRegistry creates an owner-local online registry.
@@ -95,7 +104,7 @@ func (r *Registry) RegisterPending(session LocalSession) error {
 				second.active.Delete(route.SessionID)
 			}
 		}
-		delete(shard.dirtyIDs, route.SessionID)
+		r.clearDirtyLocked(shard, route.SessionID)
 		shard.bySession[route.SessionID] = session
 		shard.mu.Unlock()
 		if second != first {
@@ -135,7 +144,7 @@ func (r *Registry) MarkClosingAndUnregister(sessionID uint64) (OwnerRoute, bool)
 	shard.removeActiveUID(session)
 	slot.active.Delete(sessionID)
 	delete(shard.bySession, sessionID)
-	delete(shard.dirtyIDs, sessionID)
+	r.clearDirtyLocked(shard, sessionID)
 	session.State = RouteStateClosing
 	return session.Route, true
 }
@@ -226,6 +235,37 @@ func (r *Registry) LocalSessions() []LocalSession {
 
 // MarkTouched records owner-observed client activity on an active route.
 func (r *Registry) MarkTouched(sessionID uint64, activityUnix int64) (OwnerRoute, bool) {
+	shard := r.sessionShard(sessionID)
+	shard.mu.RLock()
+	sample, ok := shard.bySession[sessionID]
+	if !ok || sample.State != RouteStateActive {
+		shard.mu.RUnlock()
+		return OwnerRoute{}, false
+	}
+	if activityUnix <= sample.Route.LastActivityUnix {
+		if _, dirty := shard.dirtyIDs[sessionID]; dirty {
+			shard.mu.RUnlock()
+			return sample.Route, true
+		}
+		shard.mu.RUnlock()
+
+		shard.mu.Lock()
+		current, ok := shard.bySession[sessionID]
+		if !ok || current.State != RouteStateActive {
+			shard.mu.Unlock()
+			return OwnerRoute{}, false
+		}
+		if activityUnix <= current.Route.LastActivityUnix {
+			r.markDirtyLocked(shard, sessionID)
+			route := current.Route
+			shard.mu.Unlock()
+			return route, true
+		}
+		shard.mu.Unlock()
+	} else {
+		shard.mu.RUnlock()
+	}
+
 	slot, shard, session, ok := r.lockSessionSlot(sessionID)
 	if !ok {
 		return OwnerRoute{}, false
@@ -237,10 +277,10 @@ func (r *Registry) MarkTouched(sessionID uint64, activityUnix int64) (OwnerRoute
 	}
 	if activityUnix > session.Route.LastActivityUnix {
 		session.Route.LastActivityUnix = activityUnix
+		shard.bySession[sessionID] = session
+		slot.active.ReplaceOrInsert(sessionID, session.Route)
 	}
-	shard.bySession[sessionID] = session
-	slot.active.ReplaceOrInsert(sessionID, session.Route)
-	shard.markDirtyLocked(sessionID)
+	r.markDirtyLocked(shard, sessionID)
 	return session.Route, true
 }
 
@@ -249,7 +289,15 @@ func (r *Registry) DrainTouched(limit int) []OwnerRoute {
 	if limit <= 0 {
 		return nil
 	}
-	batch := make([]OwnerRoute, 0, limit)
+	dirty := r.dirtyCount.Load()
+	if dirty <= 0 {
+		return nil
+	}
+	capHint := limit
+	if dirty < int64(capHint) {
+		capHint = int(dirty)
+	}
+	batch := make([]OwnerRoute, 0, capHint)
 	shardCount := len(r.shards)
 	start := int(r.nextDrainShard.Add(1)-1) % shardCount
 	for offset := 0; offset < shardCount; offset++ {
@@ -258,8 +306,15 @@ func (r *Registry) DrainTouched(limit int) []OwnerRoute {
 		}
 		shard := &r.shards[(start+offset)%shardCount]
 		shard.mu.Lock()
-		batch = shard.drainDirtyLocked(batch, limit-len(batch))
+		var removed int64
+		batch, removed = shard.drainDirtyLocked(batch, limit-len(batch))
 		shard.mu.Unlock()
+		if removed > 0 {
+			r.dirtyCount.Add(-removed)
+		}
+	}
+	if len(batch) == 0 {
+		return nil
 	}
 	return batch
 }
@@ -277,7 +332,7 @@ func (r *Registry) RequeueTouched(routes []OwnerRoute) {
 				shard.bySession[current.Route.SessionID] = current
 				slot.active.ReplaceOrInsert(current.Route.SessionID, current.Route)
 			}
-			shard.markDirtyLocked(current.Route.SessionID)
+			r.markDirtyLocked(shard, current.Route.SessionID)
 		}
 		shard.mu.Unlock()
 		slot.mu.Unlock()
@@ -311,40 +366,53 @@ func (r *Registry) sessionShard(sessionID uint64) *registryShard {
 	return &r.shards[sessionID%uint64(len(r.shards))]
 }
 
-func (s *registryShard) markDirtyLocked(sessionID uint64) {
+func (r *Registry) markDirtyLocked(s *registryShard, sessionID uint64) {
 	if _, ok := s.dirtyIDs[sessionID]; ok {
 		return
 	}
 	s.dirtyIDs[sessionID] = struct{}{}
 	s.dirtyOrder = append(s.dirtyOrder, sessionID)
+	r.dirtyCount.Add(1)
 }
 
-func (s *registryShard) drainDirtyLocked(batch []OwnerRoute, remaining int) []OwnerRoute {
-	if remaining <= 0 || len(s.dirtyOrder) == 0 {
-		return batch
+func (r *Registry) clearDirtyLocked(s *registryShard, sessionID uint64) {
+	if _, ok := s.dirtyIDs[sessionID]; !ok {
+		return
 	}
-	write := 0
-	for _, sessionID := range s.dirtyOrder {
+	delete(s.dirtyIDs, sessionID)
+	r.dirtyCount.Add(-1)
+}
+
+func (s *registryShard) drainDirtyLocked(batch []OwnerRoute, remaining int) ([]OwnerRoute, int64) {
+	if remaining <= 0 || s.dirtyHead >= len(s.dirtyOrder) {
+		return batch, 0
+	}
+	var removed int64
+	for s.dirtyHead < len(s.dirtyOrder) && remaining > 0 {
+		sessionID := s.dirtyOrder[s.dirtyHead]
+		s.dirtyOrder[s.dirtyHead] = 0
+		s.dirtyHead++
 		if _, dirty := s.dirtyIDs[sessionID]; !dirty {
 			continue
 		}
-		if remaining > 0 {
-			delete(s.dirtyIDs, sessionID)
-			session, ok := s.bySession[sessionID]
-			if ok && session.State == RouteStateActive {
-				batch = append(batch, session.Route)
-				remaining--
-			}
-			continue
+		delete(s.dirtyIDs, sessionID)
+		removed++
+		session, ok := s.bySession[sessionID]
+		if ok && session.State == RouteStateActive {
+			batch = append(batch, session.Route)
+			remaining--
 		}
-		s.dirtyOrder[write] = sessionID
-		write++
 	}
-	for i := write; i < len(s.dirtyOrder); i++ {
-		s.dirtyOrder[i] = 0
+	if s.dirtyHead >= len(s.dirtyOrder) {
+		s.dirtyOrder = s.dirtyOrder[:0]
+		s.dirtyHead = 0
+	} else if s.dirtyHead > 64 && s.dirtyHead*2 >= len(s.dirtyOrder) {
+		n := copy(s.dirtyOrder, s.dirtyOrder[s.dirtyHead:])
+		clear(s.dirtyOrder[n:])
+		s.dirtyOrder = s.dirtyOrder[:n]
+		s.dirtyHead = 0
 	}
-	s.dirtyOrder = s.dirtyOrder[:write]
-	return batch
+	return batch, removed
 }
 
 func sameRoute(a, b OwnerRoute) bool {

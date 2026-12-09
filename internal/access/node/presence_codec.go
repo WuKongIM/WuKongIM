@@ -83,17 +83,33 @@ func encodePresenceRPCRequestBinary(req presenceRPCRequest) ([]byte, error) {
 	if req.Op == presenceOpEndpointsByTargets || req.Op == presenceOpReadOwnerRoutes || req.Op == presenceOpReadOwnerRoutesByTargets {
 		return encodePresenceEndpointLookupGroupsRequest(opID, req.EndpointGroups)
 	}
-	dst := make([]byte, 0, 128)
-	dst = append(dst, presenceRPCRequestMagic[:]...)
-	dst = append(dst, opID)
 	if req.Op == presenceOpApplyRouteActionWithCode {
+		size := len(presenceRPCRequestMagic) + 1 + presenceActionWireSize(req.Action) + 1
+		dst := make([]byte, 0, size)
+		dst = append(dst, presenceRPCRequestMagic[:]...)
+		dst = append(dst, opID)
 		dst = appendPresenceAction(dst, req.Action)
 		dst = append(dst, req.Action.ReasonCode)
 		return dst, nil
 	}
 	if req.Op == presenceOpReadOwnerRouteCalls {
+		dst := make([]byte, 0, 128)
+		dst = append(dst, presenceRPCRequestMagic[:]...)
+		dst = append(dst, opID)
 		return appendOwnerRouteCallsRequest(dst, req.RecoveryCalls, req.RecoveryStart)
 	}
+	size := len(presenceRPCRequestMagic) + 1 +
+		presenceRouteTargetWireSize(req.Target) +
+		presenceRouteWireSize(req.Route) +
+		presenceRoutesWireSize(req.Routes) +
+		presenceActionWireSize(req.Action) +
+		presenceRouteIdentityWireSize(req.Identity) +
+		stringFieldLen(req.PendingToken) +
+		stringFieldLen(req.UID) +
+		uvarintLen(req.OwnerSeq)
+	dst := make([]byte, 0, size)
+	dst = append(dst, presenceRPCRequestMagic[:]...)
+	dst = append(dst, opID)
 	dst = appendPresenceRouteTarget(dst, req.Target)
 	dst = appendPresenceRoute(dst, req.Route)
 	dst = appendPresenceRoutes(dst, req.Routes)
@@ -184,7 +200,12 @@ func decodePresenceRPCRequest(body []byte) (presenceRPCRequest, error) {
 }
 
 func encodePresenceRPCResponseBinary(resp presenceRPCResponse) ([]byte, error) {
-	dst := make([]byte, 0, 128)
+	size := len(presenceRPCResponseMagic) +
+		stringFieldLen(resp.Status) +
+		stringFieldLen(string(resp.Register.PendingToken)) +
+		presenceActionsWireSize(resp.Register.Actions) +
+		presenceRoutesWireSize(resp.Endpoints)
+	dst := make([]byte, 0, size)
 	dst = append(dst, presenceRPCResponseMagic[:]...)
 	dst = appendString(dst, resp.Status)
 	dst = appendPresenceRegisterResult(dst, resp.Register)
@@ -239,6 +260,39 @@ func presenceRouteWireSize(route presence.Route) int {
 		stringFieldLen(route.Listener) +
 		varintLen(route.ConnectedUnix) +
 		varintLen(route.LastSeenUnix)
+}
+
+func presenceRoutesWireSize(routes []presence.Route) int {
+	size := uvarintLen(uint64(len(routes)))
+	for _, route := range routes {
+		size += presenceRouteWireSize(route)
+	}
+	return size
+}
+
+func presenceRouteIdentityWireSize(identity presence.RouteIdentity) int {
+	return stringFieldLen(identity.UID) +
+		uvarintLen(identity.OwnerNodeID) +
+		uvarintLen(identity.OwnerBootID) +
+		uvarintLen(identity.SessionID)
+}
+
+func presenceActionWireSize(action presence.RouteAction) int {
+	return stringFieldLen(action.UID) +
+		uvarintLen(action.OwnerNodeID) +
+		uvarintLen(action.OwnerBootID) +
+		uvarintLen(action.SessionID) +
+		stringFieldLen(action.Kind) +
+		stringFieldLen(action.Reason) +
+		varintLen(action.DelayMS)
+}
+
+func presenceActionsWireSize(actions []presence.RouteAction) int {
+	size := uvarintLen(uint64(len(actions)))
+	for _, action := range actions {
+		size += presenceActionWireSize(action)
+	}
+	return size
 }
 
 func encodePresenceEndpointLookupGroupsRequest(opID byte, groups []presence.EndpointLookupGroup) ([]byte, error) {

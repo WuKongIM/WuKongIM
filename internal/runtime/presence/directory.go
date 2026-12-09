@@ -1,9 +1,8 @@
 package presence
 
 import (
-	"fmt"
 	"slices"
-	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -250,19 +249,22 @@ func (d *Directory) TouchRoutes(target RouteTarget, routes []Route) error {
 }
 
 func (d *Directory) touchLocked(slot *authoritySlot, routes []Route) {
+	g := slot.generation
 	for _, route := range routes {
-		if g := slot.generation; g != nil {
+		if g != nil {
 			cut, ok := g.owners[route.OwnerNodeID]
 			if !ok || cut.cut.BootID != route.OwnerBootID {
 				continue
 			}
-			key := makeRouteIdentityKey(route)
-			if old, ok := g.suspects[key]; ok {
-				if route.OwnerSeq < old.OwnerSeq || route.LastSeenUnix <= old.LastSeenUnix {
-					continue
+			if len(g.suspects) > 0 {
+				key := makeRouteIdentityKey(route)
+				if old, ok := g.suspects[key]; ok {
+					if route.OwnerSeq < old.OwnerSeq || route.LastSeenUnix <= old.LastSeenUnix {
+						continue
+					}
+					d.removeSuspectLocked(g, key)
+					d.retireEmptySuspectBackingLocked(g)
 				}
-				d.removeSuspectLocked(g, key)
-				d.retireEmptySuspectBackingLocked(g)
 			}
 		}
 		slot.touchLocked(route)
@@ -277,7 +279,7 @@ func (d *Directory) ExpireRoutesDetailed(now time.Time, ttl time.Duration) Expir
 		shard := &d.shards[i]
 		shard.mu.Lock()
 		for _, slot := range shard.slots {
-			slotResult := slot.expireLocked(now, ttl, func(route Route) { d.expireGenerationLocked(slot, route) })
+			slotResult := slot.expireLocked(now, ttl, d)
 			result.Expired += slotResult.Expired
 			result.DueBuckets += slotResult.DueBuckets
 			result.Examined += slotResult.Examined
@@ -670,7 +672,8 @@ func (s *authoritySlot) touchLocked(route Route) {
 		if route.LastSeenUnix < existing.LastSeenUnix {
 			route.LastSeenUnix = existing.LastSeenUnix
 		}
-		s.upsertActiveLocked(route)
+		s.active[key] = route
+		s.scheduleExpiryLocked(key, route)
 		return
 	}
 	if len(s.conflictsLocked(route)) != 0 {
@@ -685,7 +688,7 @@ func (s *authoritySlot) conflictsLocked(route Route) []identityKey {
 		return nil
 	}
 	incomingKey := makeRouteIdentityKey(route)
-	conflictKeys := make([]identityKey, 0, len(keys))
+	var conflictKeys []identityKey
 	for key := range keys {
 		if key == incomingKey {
 			continue
@@ -695,28 +698,36 @@ func (s *authoritySlot) conflictsLocked(route Route) []identityKey {
 			conflictKeys = append(conflictKeys, key)
 		}
 	}
-	sort.Slice(conflictKeys, func(i, j int) bool {
-		return lessIdentityKey(conflictKeys[i], conflictKeys[j])
-	})
+	if len(conflictKeys) > 1 {
+		slices.SortFunc(conflictKeys, compareIdentityKey)
+	}
 	return conflictKeys
 }
 
 func (s *authoritySlot) upsertActiveLocked(route Route) {
 	route = normalizeRouteSeen(route)
 	key := makeRouteIdentityKey(route)
-	if existing, ok := s.active[key]; ok {
-		s.removeActiveLocked(key, existing)
+	if _, ok := s.active[key]; ok {
+		s.active[key] = route
+		s.scheduleExpiryLocked(key, route)
+		return
 	}
 	s.active[key] = route
-	if s.byUID[route.UID] == nil {
-		s.byUID[route.UID] = make(map[identityKey]struct{})
+	routes := s.byUID[route.UID]
+	if routes == nil {
+		routes = make(map[identityKey]struct{}, 1)
+		s.byUID[route.UID] = routes
 	}
-	s.byUID[route.UID][key] = struct{}{}
+	routes[key] = struct{}{}
 	s.scheduleExpiryLocked(key, route)
 }
 
 func (s *authoritySlot) removeActiveLocked(key identityKey, route Route) {
 	s.unscheduleExpiryLocked(key)
+	s.removeActiveWithoutExpiryLocked(key, route)
+}
+
+func (s *authoritySlot) removeActiveWithoutExpiryLocked(key identityKey, route Route) {
 	delete(s.active, key)
 	if routes := s.byUID[route.UID]; routes != nil {
 		delete(routes, key)
@@ -728,7 +739,7 @@ func (s *authoritySlot) removeActiveLocked(key identityKey, route Route) {
 
 func (s *authoritySlot) nextPendingToken() PendingRouteToken {
 	s.nextID++
-	return PendingRouteToken(fmt.Sprintf("%d", s.nextID))
+	return PendingRouteToken(strconv.FormatUint(s.nextID, 10))
 }
 
 func sameAuthorityIdentity(left, right RouteTarget) bool {
@@ -807,6 +818,16 @@ func sortRoutes(routes []Route) {
 		}
 		return 0
 	})
+}
+
+func compareIdentityKey(left, right identityKey) int {
+	if lessIdentityKey(left, right) {
+		return -1
+	}
+	if lessIdentityKey(right, left) {
+		return 1
+	}
+	return 0
 }
 
 func lessIdentityKey(left, right identityKey) bool {

@@ -395,8 +395,11 @@ describe('protocol surface contracts', () => {
       publicKeyEncoding: 'standard Base64 of 32 bytes',
     });
     expect(crypto).toContain('curve25519.X25519');
-    expect(crypto).toContain('md5.Sum([]byte(base64.StdEncoding.EncodeToString(secret)))');
-    expect(crypto).toContain('hexLower(sum[:])[:16]');
+    expect(crypto).toContain('ecdh.X25519()');
+    expect(crypto).toContain('base64.StdEncoding.Encode(encoded[:encodedLen], secret)');
+    expect(crypto).toContain('sum = md5.Sum(encoded[:encodedLen])');
+    expect(crypto).toContain('const digits = "0123456789abcdef"');
+    expect(crypto).toContain('out := make([]byte, aes.BlockSize)');
     expect(crypto).toContain('const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"');
     expectTokenOrder(crypto, [
       'strconv.AppendUint(buf, packet.ClientSeq, 10)',

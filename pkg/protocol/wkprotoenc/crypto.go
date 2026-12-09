@@ -4,6 +4,7 @@ package wkprotoenc
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
@@ -75,6 +76,20 @@ func EncodePublicKey(public [32]byte) string {
 // DecodePublicKey decodes a WKProto base64 X25519 public key.
 func DecodePublicKey(encoded string) ([32]byte, error) {
 	var public [32]byte
+	if len(encoded) > 0 && len(encoded) <= 64 {
+		var src [64]byte
+		var raw [48]byte
+		copy(src[:], encoded)
+		n, err := base64.StdEncoding.Decode(raw[:], src[:len(encoded)])
+		if err != nil {
+			return public, err
+		}
+		if n != len(public) {
+			return public, ErrInvalidPublicKey
+		}
+		copy(public[:], raw[:n])
+		return public, nil
+	}
 	decoded, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return public, err
@@ -92,11 +107,16 @@ func NegotiateServerSession(clientKey string) (SessionKeys, string, error) {
 	if err != nil {
 		return SessionKeys{}, "", err
 	}
-	serverPrivate, serverPublic, err := GenerateKeyPair()
+	curve := ecdh.X25519()
+	peerKey, err := curve.NewPublicKey(clientPublic[:])
 	if err != nil {
 		return SessionKeys{}, "", err
 	}
-	secret, err := sharedSecret(serverPrivate, clientPublic)
+	serverPriv, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		return SessionKeys{}, "", err
+	}
+	secret, err := serverPriv.ECDH(peerKey)
 	if err != nil {
 		return SessionKeys{}, "", err
 	}
@@ -104,7 +124,7 @@ func NegotiateServerSession(clientKey string) (SessionKeys, string, error) {
 	if err != nil {
 		return SessionKeys{}, "", err
 	}
-	return SessionKeys{AESKey: deriveAESKey(secret), AESIV: iv}, EncodePublicKey(serverPublic), nil
+	return SessionKeys{AESKey: deriveAESKey(secret), AESIV: iv}, base64.StdEncoding.EncodeToString(serverPriv.PublicKey().Bytes()), nil
 }
 
 // DeriveClientSession derives client-side session keys from a server public key and salt.
@@ -300,19 +320,34 @@ func sharedSecret(private, public [32]byte) ([]byte, error) {
 }
 
 func deriveAESKey(secret []byte) []byte {
-	sum := md5.Sum([]byte(base64.StdEncoding.EncodeToString(secret)))
-	return []byte(string(hexLower(sum[:])[:16]))
+	const digits = "0123456789abcdef"
+	var sum [md5.Size]byte
+	if encodedLen := base64.StdEncoding.EncodedLen(len(secret)); encodedLen <= 64 {
+		var encoded [64]byte
+		base64.StdEncoding.Encode(encoded[:encodedLen], secret)
+		sum = md5.Sum(encoded[:encodedLen])
+	} else {
+		encoded := make([]byte, encodedLen)
+		base64.StdEncoding.Encode(encoded, secret)
+		sum = md5.Sum(encoded)
+	}
+	out := make([]byte, aes.BlockSize)
+	for i := 0; i < aes.BlockSize/2; i++ {
+		b := sum[i]
+		out[i*2] = digits[b>>4]
+		out[i*2+1] = digits[b&0x0f]
+	}
+	return out
 }
 
 func randomIV() ([]byte, error) {
 	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	buf := make([]byte, sessionIVSize)
-	raw := make([]byte, sessionIVSize)
-	if _, err := rand.Read(raw); err != nil {
+	if _, err := rand.Read(buf); err != nil {
 		return nil, err
 	}
-	for i := range buf {
-		buf[i] = alphabet[int(raw[i])%len(alphabet)]
+	for i, b := range buf {
+		buf[i] = alphabet[int(b)%len(alphabet)]
 	}
 	return buf, nil
 }
@@ -416,16 +451,6 @@ func pkcs7UnpadView(payload []byte, blockSize int) ([]byte, error) {
 		}
 	}
 	return payload[:len(payload)-padding], nil
-}
-
-func hexLower(src []byte) []byte {
-	const digits = "0123456789abcdef"
-	out := make([]byte, len(src)*2)
-	for i, b := range src {
-		out[i*2] = digits[b>>4]
-		out[i*2+1] = digits[b&0x0f]
-	}
-	return out
 }
 
 func getMsgKeyScratch(size int) (*pooledMsgKeyScratch, []byte) {

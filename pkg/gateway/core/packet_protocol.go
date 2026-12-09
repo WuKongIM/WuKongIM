@@ -166,9 +166,7 @@ func (s *Server) runPacketAuthTask(task asyncAuthTask) {
 		state.close(gt.CloseReasonPolicyViolation, errors.New("gateway: missing packet authentication reply"))
 		return
 	}
-	for key, value := range result.SessionValues {
-		state.session.SetValue(key, value)
-	}
+	applySessionValues(state.session, result.SessionValues)
 	if !result.Accepted {
 		failure = authFailureConnackAuthFail
 		err = ctx.WritePacket(result.Reply)
@@ -196,6 +194,23 @@ func (s *Server) runPacketAuthTask(task asyncAuthTask) {
 	transferred = true
 	if err = s.dispatchSessionOpen(state); err != nil {
 		state.close(gt.CloseReasonHandlerError, err)
+	}
+}
+
+type batchSessionValueSetter interface {
+	SetValues(map[string]any)
+}
+
+func applySessionValues(sess session.Session, values map[string]any) {
+	if sess == nil || len(values) == 0 {
+		return
+	}
+	if batch, ok := sess.(batchSessionValueSetter); ok {
+		batch.SetValues(values)
+		return
+	}
+	for key, value := range values {
+		sess.SetValue(key, value)
 	}
 }
 

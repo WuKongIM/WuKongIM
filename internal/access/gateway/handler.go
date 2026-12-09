@@ -48,6 +48,9 @@ const defaultSendTimeout = DefaultSendTimeout
 
 var fallbackTraceIDCounter uint64
 
+// sharedPongPacket is an immutable zero-value PONG frame reused across PING replies.
+var sharedPongPacket = &frame.PongPacket{}
+
 // TraceIDGenerator creates one diagnostics trace id for a gateway SEND.
 type TraceIDGenerator func() string
 
@@ -300,7 +303,7 @@ func (h *Handler) OnFrame(ctx coregateway.Context, f frame.Frame) error {
 	switch pkt := f.(type) {
 	case *frame.PingPacket:
 		h.touchPresence(&ctx, time.Now())
-		return ctx.WriteFrame(&frame.PongPacket{})
+		return ctx.WriteFrame(sharedPongPacket)
 	case *frame.SendPacket:
 		return h.handleSend(&ctx, pkt)
 	case *frame.RecvackPacket:

@@ -7,7 +7,11 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/runtime/channelappend"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
-	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
+)
+
+const (
+	channelTypeAgentGroup uint8 = 12
+	channelTypeThread     uint8 = 13
 )
 
 // AgentGroupMemberAddSpec describes one member added to an AgentGroup (12) via Manager.
@@ -117,14 +121,14 @@ func (a *App) InspectAgentGroup(ctx context.Context, channelID string, threadRoo
 		return AgentGroupInspection{}, metadb.ErrInvalidArgument
 	}
 	targetID := cid
-	targetType := int64(frame.ChannelTypeAgentGroup)
+	targetType := int64(channelTypeAgentGroup)
 	if rootRaw := strings.TrimSpace(threadRootMsgID); rootRaw != "" {
 		rootID, ok := runtimechannelid.ParseStrictPositiveUint64(rootRaw)
 		if !ok {
 			return AgentGroupInspection{}, metadb.ErrInvalidArgument
 		}
 		encoded, err := runtimechannelid.EncodeThreadChannel(runtimechannelid.ThreadChannel{
-			ParentChannelType: frame.ChannelTypeAgentGroup,
+			ParentChannelType: channelTypeAgentGroup,
 			ParentChannelID:   cid,
 			RootMessageID:     rootID,
 		})
@@ -132,7 +136,7 @@ func (a *App) InspectAgentGroup(ctx context.Context, channelID string, threadRoo
 			return AgentGroupInspection{}, metadb.ErrInvalidArgument
 		}
 		targetID = encoded
-		targetType = int64(frame.ChannelTypeThread)
+		targetType = int64(channelTypeThread)
 	}
 
 	state, err := a.agentGroupOperator.GetAgentGroupState(ctx, cid)
@@ -187,7 +191,7 @@ func (a *App) InspectAgentGroup(ctx context.Context, channelID string, threadRoo
 
 	return AgentGroupInspection{
 		ChannelID:         cid,
-		ChannelType:       int64(frame.ChannelTypeAgentGroup),
+		ChannelType:       int64(channelTypeAgentGroup),
 		TargetChannelID:   targetID,
 		TargetChannelType: targetType,
 		Policy: AgentGroupPolicyInfo{
@@ -257,7 +261,7 @@ func (a *App) AddAgentGroupMembers(ctx context.Context, channelID string, specs 
 	}
 	return MutateBusinessChannelMembersResponse{
 		ChannelID:      cid,
-		ChannelType:    int64(frame.ChannelTypeAgentGroup),
+		ChannelType:    int64(channelTypeAgentGroup),
 		ListKind:       businessMemberListSubscribers,
 		RequestedCount: res.RequestedCount,
 		ChangedCount:   res.ChangedCount,

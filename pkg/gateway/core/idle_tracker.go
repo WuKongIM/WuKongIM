@@ -6,11 +6,11 @@ import (
 )
 
 // idleTracker tracks session read deadlines without scanning every session on every tick.
+// Heap positions are stored intrusively on sessionState.idleHeapIdxPlusOne under mu.
 type idleTracker struct {
 	mu      sync.Mutex
 	timeout time.Duration
 	heap    idleDeadlineHeap
-	indexes map[*sessionState]int
 	// wake interrupts the shared monitor when a new earlier deadline is added.
 	wake chan struct{}
 }
@@ -22,7 +22,7 @@ type idleDeadline struct {
 }
 
 func newIdleTracker(timeout time.Duration) *idleTracker {
-	return &idleTracker{timeout: timeout, indexes: make(map[*sessionState]int), wake: make(chan struct{}, 1)}
+	return &idleTracker{timeout: timeout, wake: make(chan struct{}, 1)}
 }
 
 // touch records a new read deadline by updating the state's existing heap entry.
@@ -44,9 +44,6 @@ func (t *idleTracker) touchWithTimeout(state *sessionState, now time.Time, timeo
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.indexes == nil {
-		t.indexes = make(map[*sessionState]int)
-	}
 	deadline := now.Add(timeout)
 	if len(t.heap) == 0 || deadline.Before(t.heap[0].deadline) {
 		select {
@@ -54,15 +51,15 @@ func (t *idleTracker) touchWithTimeout(state *sessionState, now time.Time, timeo
 		default:
 		}
 	}
-	if idx, ok := t.indexes[state]; ok && idx >= 0 && idx < len(t.heap) && t.heap[idx].state == state {
+	if idx := int(state.idleHeapIdxPlusOne) - 1; idx >= 0 && idx < len(t.heap) && t.heap[idx].state == state {
 		t.heap[idx].deadline = deadline
-		t.heap.fix(idx, t.indexes)
+		t.heap.fix(idx)
 		return
 	}
 	t.heap.push(idleDeadline{
 		deadline: deadline,
 		state:    state,
-	}, t.indexes)
+	})
 }
 
 // remove deletes the tracked deadline for the state.
@@ -74,13 +71,13 @@ func (t *idleTracker) remove(state *sessionState) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if idx, ok := t.indexes[state]; ok {
-		t.heap.removeAt(idx, t.indexes)
+	if idx := int(state.idleHeapIdxPlusOne) - 1; idx >= 0 && idx < len(t.heap) && t.heap[idx].state == state {
+		t.heap.removeAt(idx)
 	}
 }
 
 func (t *idleTracker) removeRootLocked() idleDeadline {
-	return t.heap.removeAt(0, t.indexes)
+	return t.heap.removeAt(0)
 }
 
 // nextWait returns how long the monitor should wait before checking the next deadline.
@@ -150,22 +147,22 @@ func (t *idleTracker) entryIsStaleLocked(entry idleDeadline) bool {
 	if entry.state == nil || entry.state.isClosed() {
 		return true
 	}
-	idx, ok := t.indexes[entry.state]
-	return !ok || idx < 0 || idx >= len(t.heap) || t.heap[idx].state != entry.state || !t.heap[idx].deadline.Equal(entry.deadline)
+	idx := int(entry.state.idleHeapIdxPlusOne) - 1
+	return idx < 0 || idx >= len(t.heap) || t.heap[idx].state != entry.state || !t.heap[idx].deadline.Equal(entry.deadline)
 }
 
 type idleDeadlineHeap []idleDeadline
 
-func (h *idleDeadlineHeap) push(entry idleDeadline, indexes map[*sessionState]int) {
+func (h *idleDeadlineHeap) push(entry idleDeadline) {
 	*h = append(*h, entry)
 	idx := len(*h) - 1
 	if entry.state != nil {
-		indexes[entry.state] = idx
+		entry.state.idleHeapIdxPlusOne = int32(idx + 1)
 	}
-	h.up(idx, indexes)
+	h.up(idx)
 }
 
-func (h *idleDeadlineHeap) removeAt(index int, indexes map[*sessionState]int) idleDeadline {
+func (h *idleDeadlineHeap) removeAt(index int) idleDeadline {
 	old := *h
 	n := len(old)
 	if index < 0 || index >= n {
@@ -174,10 +171,8 @@ func (h *idleDeadlineHeap) removeAt(index int, indexes map[*sessionState]int) id
 	entry := old[index]
 	last := old[n-1]
 	old[n-1] = idleDeadline{}
-	if entry.state != nil {
-		if current, ok := indexes[entry.state]; ok && current == index {
-			delete(indexes, entry.state)
-		}
+	if entry.state != nil && entry.state.idleHeapIdxPlusOne == int32(index+1) {
+		entry.state.idleHeapIdxPlusOne = 0
 	}
 	if index == n-1 {
 		*h = old[:n-1]
@@ -186,33 +181,33 @@ func (h *idleDeadlineHeap) removeAt(index int, indexes map[*sessionState]int) id
 	old[index] = last
 	*h = old[:n-1]
 	if last.state != nil {
-		indexes[last.state] = index
+		last.state.idleHeapIdxPlusOne = int32(index + 1)
 	}
-	h.fix(index, indexes)
+	h.fix(index)
 	return entry
 }
 
-func (h idleDeadlineHeap) fix(index int, indexes map[*sessionState]int) {
+func (h idleDeadlineHeap) fix(index int) {
 	if index < 0 || index >= len(h) {
 		return
 	}
-	if !h.down(index, indexes) {
-		h.up(index, indexes)
+	if !h.down(index) {
+		h.up(index)
 	}
 }
 
-func (h idleDeadlineHeap) up(child int, indexes map[*sessionState]int) {
+func (h idleDeadlineHeap) up(child int) {
 	for child > 0 {
 		parent := (child - 1) / 2
 		if !h[child].deadline.Before(h[parent].deadline) {
 			return
 		}
-		h.swap(child, parent, indexes)
+		h.swap(child, parent)
 		child = parent
 	}
 }
 
-func (h idleDeadlineHeap) down(parent int, indexes map[*sessionState]int) bool {
+func (h idleDeadlineHeap) down(parent int) bool {
 	n := len(h)
 	moved := false
 	for {
@@ -227,18 +222,18 @@ func (h idleDeadlineHeap) down(parent int, indexes map[*sessionState]int) bool {
 		if !h[smallest].deadline.Before(h[parent].deadline) {
 			return moved
 		}
-		h.swap(parent, smallest, indexes)
+		h.swap(parent, smallest)
 		parent = smallest
 		moved = true
 	}
 }
 
-func (h idleDeadlineHeap) swap(i, j int, indexes map[*sessionState]int) {
+func (h idleDeadlineHeap) swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
 	if h[i].state != nil {
-		indexes[h[i].state] = i
+		h[i].state.idleHeapIdxPlusOne = int32(i + 1)
 	}
 	if h[j].state != nil {
-		indexes[h[j].state] = j
+		h[j].state.idleHeapIdxPlusOne = int32(j + 1)
 	}
 }

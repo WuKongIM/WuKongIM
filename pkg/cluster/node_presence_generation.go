@@ -515,21 +515,39 @@ func newPresenceBoot() (uint64, error) {
 // GetLocalPresenceGeneration reads only the applied local publication. It never
 // manufactures a claim for a legacy request or performs a Controller probe.
 func (n *Node) GetLocalPresenceGeneration(hashSlot uint16) (controller.PresenceGenerationSnapshot, error) {
-	if n == nil || n.presenceProtocol.Load() != controller.PresenceProtocolVersion {
-		return controller.PresenceGenerationSnapshot{}, controller.ErrPresenceGenerationNotReady
-	}
-	view := n.presenceRead.Load()
-	if view == nil || !view.ready || int(hashSlot) >= len(view.generations) {
-		return controller.PresenceGenerationSnapshot{}, controller.ErrPresenceGenerationNotReady
-	}
-	claim := view.generations[hashSlot]
-	if claim.Generation == 0 || claim.OwnerSetEpoch != view.epoch {
-		return controller.PresenceGenerationSnapshot{}, controller.ErrPresenceGenerationNotReady
-	}
-	if err := n.CheckPresenceOwnerGeneration(claim); err != nil {
+	view, claim, err := n.localPresenceGenerationView(hashSlot)
+	if err != nil {
 		return controller.PresenceGenerationSnapshot{}, err
 	}
 	return controller.PresenceGenerationSnapshot{RosterRevision: view.rosterRevision, Revision: view.revision, Generation: claim, OwnerSet: view.owners.Clone()}, nil
+}
+
+// GetLocalPresenceGenerationClaim returns the applied local generation claim
+// and owner-set epoch without cloning the owner roster slice.
+func (n *Node) GetLocalPresenceGenerationClaim(hashSlot uint16) (controller.PresenceGeneration, uint64, error) {
+	view, claim, err := n.localPresenceGenerationView(hashSlot)
+	if err != nil {
+		return controller.PresenceGeneration{}, 0, err
+	}
+	return claim, view.owners.Epoch, nil
+}
+
+func (n *Node) localPresenceGenerationView(hashSlot uint16) (*presenceReadView, controller.PresenceGeneration, error) {
+	if n == nil || n.presenceProtocol.Load() != controller.PresenceProtocolVersion {
+		return nil, controller.PresenceGeneration{}, controller.ErrPresenceGenerationNotReady
+	}
+	view := n.presenceRead.Load()
+	if view == nil || !view.ready || int(hashSlot) >= len(view.generations) {
+		return nil, controller.PresenceGeneration{}, controller.ErrPresenceGenerationNotReady
+	}
+	claim := view.generations[hashSlot]
+	if claim.Generation == 0 || claim.OwnerSetEpoch != view.epoch {
+		return nil, controller.PresenceGeneration{}, controller.ErrPresenceGenerationNotReady
+	}
+	if err := n.CheckPresenceOwnerGeneration(claim); err != nil {
+		return nil, controller.PresenceGeneration{}, err
+	}
+	return view, claim, nil
 }
 
 // A rare linearizable owner Begin may arrive before the mirror watch. Publish

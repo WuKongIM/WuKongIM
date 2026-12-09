@@ -64,10 +64,11 @@ type generationResponse struct {
 func generationOperation(op byte) bool { return op >= generationRegister && op <= generationUnregister }
 func appendGenerationClaim(dst []byte, c authority.GenerationClaim) []byte {
 	dst = appendPresenceRouteTarget(dst, c.Target)
-	for _, v := range []uint64{c.OwnerSetEpoch, c.ServingBoot, c.Generation, c.PreviousGeneration, c.AppliedRaftIndex} {
-		dst = appendUvarint(dst, v)
-	}
-	return dst
+	dst = appendUvarint(dst, c.OwnerSetEpoch)
+	dst = appendUvarint(dst, c.ServingBoot)
+	dst = appendUvarint(dst, c.Generation)
+	dst = appendUvarint(dst, c.PreviousGeneration)
+	return appendUvarint(dst, c.AppliedRaftIndex)
 }
 func readGenerationClaim(c *ownerPageCursor) authority.GenerationClaim {
 	target, offset, err := readPresenceRouteTarget(c.body, c.offset)
@@ -120,77 +121,136 @@ func readGenerationReceipt(c *ownerPageCursor, allowed bool) *authority.Activati
 	return &authority.ActivationReceipt{Claim: claim, Owner: cut, Identity: identity, OwnerSeq: c.unsigned()}
 }
 
-// generationRouteWireBound counts borrowed input before allocating a wire
-// backing. Scalar varints and string prefixes use their maximum encoded size.
-func generationRouteWireBound(route presence.Route) int {
-	return 128 + len(route.UID) + len(route.DeviceID) + len(route.Listener)
+func generationClaimWireSize(c authority.GenerationClaim) int {
+	return presenceRouteTargetWireSize(c.Target) +
+		uvarintLen(c.OwnerSetEpoch) +
+		uvarintLen(c.ServingBoot) +
+		uvarintLen(c.Generation) +
+		uvarintLen(c.PreviousGeneration) +
+		uvarintLen(c.AppliedRaftIndex)
 }
-func generationRequestWireBound(req generationRequest) (int, bool) {
-	n := 1024 + len(req.Token) + len(req.Identity.UID) + generationRouteWireBound(req.Route)
-	if n > generationMaxRequestWire {
+
+func generationCutWireSize(o authority.OwnerCut) int {
+	return uvarintLen(o.NodeID) + uvarintLen(o.BootID) + uvarintLen(o.Cut)
+}
+
+func generationReceiptWireSize(r *authority.ActivationReceipt) int {
+	if r == nil {
+		return 1
+	}
+	return 1 + generationClaimWireSize(r.Claim) +
+		generationCutWireSize(r.Owner) +
+		presenceRouteIdentityWireSize(r.Identity) +
+		uvarintLen(r.OwnerSeq)
+}
+
+func addBoundedWireSize(total, add, limit int) (int, bool) {
+	if add < 0 || add > limit-total {
+		return 0, false
+	}
+	return total + add, true
+}
+
+// generationRequestWireSize computes the exact encoded byte size before allocating
+// a wire backing while enforcing generationMaxRequestWire without overflow.
+func generationRequestWireSize(req generationRequest) (int, bool) {
+	n := len(generationRequestMagic) + 1 +
+		generationClaimWireSize(req.Claim) +
+		generationCutWireSize(req.Owner) +
+		uvarintLen(req.Sequence) +
+		uvarintLen(req.AfterSessionID) +
+		uvarintLen(req.RowsTotal) +
+		uvarintLen(uint64(req.MaxRows)) +
+		uvarintLen(uint64(req.MaxBytes)) +
+		uvarintLen(uint64(len(req.Routes))) +
+		uvarintLen(req.OwnerSeq) +
+		uvarintLen(uint64(len(req.UIDs)))
+	var ok bool
+	if n, ok = addBoundedWireSize(n, presenceRouteWireSize(req.Route), generationMaxRequestWire); !ok {
 		return 0, false
 	}
 	for _, route := range req.Routes {
-		size := generationRouteWireBound(route)
-		if size > generationMaxRequestWire-n {
+		if n, ok = addBoundedWireSize(n, presenceRouteWireSize(route), generationMaxRequestWire); !ok {
 			return 0, false
 		}
-		n += size
 	}
-	for _, uid := range req.UIDs {
-		if len(uid) > generationMaxRequestWire-n-10 {
-			return 0, false
-		}
-		n += len(uid) + 10
-	}
-	return n, n <= generationMaxRequestWire
-}
-func generationResponseWireBound(resp generationResponse) (int, bool) {
-	n := 2048 + len(resp.Status) + len(resp.Register.PendingToken)
-	for _, receipt := range []*authority.ActivationReceipt{resp.Receipt, resp.Register.Receipt} {
-		if receipt != nil {
-			if len(receipt.Identity.UID) > generationMaxWire-n {
-				return 0, false
-			}
-			n += len(receipt.Identity.UID)
-		}
-	}
-	if n > generationMaxWire {
+	if n, ok = addBoundedWireSize(n, presenceRouteIdentityWireSize(req.Identity), generationMaxRequestWire); !ok {
 		return 0, false
 	}
-	for _, route := range resp.Routes {
-		size := generationRouteWireBound(route)
-		if size > generationMaxWire-n {
+	if n, ok = addBoundedWireSize(n, stringFieldLen(req.Token), generationMaxRequestWire); !ok {
+		return 0, false
+	}
+	for _, uid := range req.UIDs {
+		if n, ok = addBoundedWireSize(n, stringFieldLen(uid), generationMaxRequestWire); !ok {
 			return 0, false
 		}
-		n += size
+	}
+	return n, true
+}
+
+// generationResponseWireSize computes the exact encoded byte size before allocating
+// a wire backing while enforcing generationMaxWire without overflow.
+func generationResponseWireSize(resp generationResponse) (int, bool) {
+	n := len(generationResponseMagic) + 1 +
+		generationClaimWireSize(resp.Claim) +
+		generationCutWireSize(resp.Owner) +
+		uvarintLen(resp.Sequence) +
+		uvarintLen(resp.AfterSessionID) +
+		uvarintLen(resp.NextSessionID) +
+		uvarintLen(resp.RowsTotal) +
+		1 + // Exhausted
+		1 + // PendingClaim present flag
+		uvarintLen(uint64(len(resp.Register.Actions))) +
+		uvarintLen(uint64(len(resp.Routes)))
+	var ok bool
+	if n, ok = addBoundedWireSize(n, stringFieldLen(resp.Status), generationMaxWire); !ok {
+		return 0, false
+	}
+	if n, ok = addBoundedWireSize(n, generationReceiptWireSize(resp.Receipt), generationMaxWire); !ok {
+		return 0, false
+	}
+	if n, ok = addBoundedWireSize(n, generationReceiptWireSize(resp.Register.Receipt), generationMaxWire); !ok {
+		return 0, false
+	}
+	if resp.Register.PendingClaim != nil {
+		if n, ok = addBoundedWireSize(n, generationClaimWireSize(*resp.Register.PendingClaim), generationMaxWire); !ok {
+			return 0, false
+		}
+	}
+	if n, ok = addBoundedWireSize(n, stringFieldLen(string(resp.Register.PendingToken)), generationMaxWire); !ok {
+		return 0, false
 	}
 	for _, action := range resp.Register.Actions {
-		size := 128 + len(action.UID) + len(action.Kind) + len(action.Reason)
-		if size > generationMaxWire-n {
+		if n, ok = addBoundedWireSize(n, presenceActionWireSize(action), generationMaxWire); !ok {
 			return 0, false
 		}
-		n += size
 	}
-	return n, n <= generationMaxWire
+	for _, route := range resp.Routes {
+		if n, ok = addBoundedWireSize(n, presenceRouteWireSize(route), generationMaxWire); !ok {
+			return 0, false
+		}
+	}
+	return n, true
 }
 
 func encodeGenerationRequest(req generationRequest) ([]byte, error) {
 	if !generationOperation(req.Op) || len(req.UIDs) > 512 || len(req.Routes) > 4096 || req.MaxRows < 0 || req.MaxRows > 4096 || req.MaxBytes < 0 || req.MaxBytes > 128<<20 {
 		return nil, errGenerationWire
 	}
-	wireBound, ok := generationRequestWireBound(req)
+	wireSize, ok := generationRequestWireSize(req)
 	if !ok {
 		return nil, errGenerationWire
 	}
-	b := make([]byte, 0, wireBound)
+	b := make([]byte, 0, wireSize)
 	b = append(b, generationRequestMagic...)
 	b = append(b, req.Op)
 	b = appendGenerationClaim(b, req.Claim)
 	b = appendGenerationCut(b, req.Owner)
-	for _, v := range []uint64{req.Sequence, req.AfterSessionID, req.RowsTotal, uint64(req.MaxRows), uint64(req.MaxBytes)} {
-		b = appendUvarint(b, v)
-	}
+	b = appendUvarint(b, req.Sequence)
+	b = appendUvarint(b, req.AfterSessionID)
+	b = appendUvarint(b, req.RowsTotal)
+	b = appendUvarint(b, uint64(req.MaxRows))
+	b = appendUvarint(b, uint64(req.MaxBytes))
 	b = appendPresenceRoute(b, req.Route)
 	b = appendPresenceRoutes(b, req.Routes)
 	b = appendPresenceRouteIdentity(b, req.Identity)
@@ -270,19 +330,20 @@ func encodeGenerationResponse(resp generationResponse) ([]byte, error) {
 	if !generationOperation(resp.Op) || !knownGenerationStatus(resp.Status) || len(resp.Routes) > 4096 || len(resp.Register.Actions) > 4096 {
 		return nil, errGenerationWire
 	}
-	wireBound, ok := generationResponseWireBound(resp)
+	wireSize, ok := generationResponseWireSize(resp)
 	if !ok {
 		return nil, errGenerationWire
 	}
-	b := make([]byte, 0, wireBound)
+	b := make([]byte, 0, wireSize)
 	b = append(b, generationResponseMagic...)
 	b = append(b, resp.Op)
 	b = appendString(b, resp.Status)
 	b = appendGenerationClaim(b, resp.Claim)
 	b = appendGenerationCut(b, resp.Owner)
-	for _, v := range []uint64{resp.Sequence, resp.AfterSessionID, resp.NextSessionID, resp.RowsTotal} {
-		b = appendUvarint(b, v)
-	}
+	b = appendUvarint(b, resp.Sequence)
+	b = appendUvarint(b, resp.AfterSessionID)
+	b = appendUvarint(b, resp.NextSessionID)
+	b = appendUvarint(b, resp.RowsTotal)
 	if resp.Exhausted {
 		b = append(b, 1)
 	} else {

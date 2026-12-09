@@ -5,7 +5,7 @@ description: Private Manager, node transport, MCP, Cloud View, plugin, webhook, 
 
 This page answers “what other entry surfaces exist in source?” It inventories boundaries; it does not promote internal interfaces into public compatibility promises.
 
-## Manager: 111 private routes
+## Manager: 115 private routes
 
 The authoritative registrations are `internal/access/manager/server.go`, `backups.go`, and `restore.go`.
 
@@ -23,7 +23,7 @@ The authoritative registrations are `internal/access/manager/server.go`, `backup
 | Diagnostics read / write | 4 / 2 | `cluster.diagnostics:r` / `cluster.diagnostics:w` | Forbidden |
 | Application log read | 3 | `cluster.log:r` | Forbidden |
 | Database inspect | 3 | `cluster.db:r` | Forbidden |
-| Channel read / write | 8 / 12 | `cluster.channel:r` / `cluster.channel:w` | Forbidden |
+| Channel read / write | 9 / 15 | `cluster.channel:r` / `cluster.channel:w` | Forbidden |
 | Migration read | 2 | `cluster.channel:r` | Forbidden |
 | Connection read | 2 | `cluster.connection:r` | Forbidden |
 | Webhook config read | 1 | `cluster.webhook:r` | Forbidden |
@@ -32,7 +32,7 @@ The authoritative registrations are `internal/access/manager/server.go`, `backup
 | Backup read / write | 2 / 7 | `cluster.backup:r` / `cluster.backup:w` | Forbidden |
 | Restore write | 2 | Exact `cluster.restore:w` | Forbidden |
 
-Total: `111`. `POST /manager/slots/leader-transfer-plan` is a planning-only route under read permission. The MCP handler behind `ANY /mcp` accepts only POST and rejects non-empty Origin; all other Manager routes use open CORS. `lib/api-surface-contracts.ts` retains the complete method/path set and a source test checks it.
+Total: `115`. `POST /manager/slots/leader-transfer-plan` is a planning-only route under read permission. The MCP handler behind `ANY /mcp` accepts only POST and rejects non-empty Origin; all other Manager routes use open CORS. `lib/api-surface-contracts.ts` retains the complete method/path set and a source test checks it.
 
 `GET /manager/login` returns only the configured `guest` credentials to the login page, with `Cache-Control: no-store`; other accounts remain private.
 

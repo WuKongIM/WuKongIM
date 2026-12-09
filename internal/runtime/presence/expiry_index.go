@@ -1,9 +1,6 @@
 package presence
 
-import (
-	"container/heap"
-	"time"
-)
+import "time"
 
 // expiryBucket groups active route identities by their last observed activity second.
 type expiryBucket struct {
@@ -15,37 +12,78 @@ type expiryBucket struct {
 	keys map[identityKey]struct{}
 }
 
-// expiryBucketHeap orders activity buckets from oldest to newest.
+// expiryBucketHeap orders activity buckets from oldest to newest without interface boxing.
 type expiryBucketHeap []*expiryBucket
 
-func (h expiryBucketHeap) Len() int {
-	return len(h)
-}
-
-func (h expiryBucketHeap) Less(i, j int) bool {
+func (h expiryBucketHeap) less(i, j int) bool {
 	return h[i].seenUnix < h[j].seenUnix
 }
 
-func (h expiryBucketHeap) Swap(i, j int) {
+func (h expiryBucketHeap) swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
 	h[i].heapIndex = i
 	h[j].heapIndex = j
 }
 
-func (h *expiryBucketHeap) Push(value any) {
-	bucket := value.(*expiryBucket)
-	bucket.heapIndex = len(*h)
+func (h *expiryBucketHeap) push(bucket *expiryBucket) {
+	idx := len(*h)
+	bucket.heapIndex = idx
 	*h = append(*h, bucket)
+	h.up(idx)
 }
 
-func (h *expiryBucketHeap) Pop() any {
+func (h *expiryBucketHeap) pop() *expiryBucket {
+	return h.removeAt(0)
+}
+
+func (h *expiryBucketHeap) removeAt(idx int) *expiryBucket {
 	old := *h
 	last := len(old) - 1
-	bucket := old[last]
+	bucket := old[idx]
+	if idx != last {
+		old.swap(idx, last)
+	}
 	old[last] = nil
 	bucket.heapIndex = -1
 	*h = old[:last]
+	if idx < last {
+		if !h.down(idx) {
+			h.up(idx)
+		}
+	}
 	return bucket
+}
+
+func (h expiryBucketHeap) up(idx int) {
+	for {
+		parent := (idx - 1) / 2
+		if parent == idx || !h.less(idx, parent) {
+			return
+		}
+		h.swap(parent, idx)
+		idx = parent
+	}
+}
+
+func (h expiryBucketHeap) down(idx int) bool {
+	start := idx
+	n := len(h)
+	for {
+		left := 2*idx + 1
+		if left >= n || left < 0 {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && h.less(right, left) {
+			smallest = right
+		}
+		if !h.less(smallest, idx) {
+			break
+		}
+		h.swap(idx, smallest)
+		idx = smallest
+	}
+	return idx > start
 }
 
 func routeSeenUnix(route Route) int64 {
@@ -56,20 +94,30 @@ func routeSeenUnix(route Route) int64 {
 }
 
 func (s *authoritySlot) scheduleExpiryLocked(key identityKey, route Route) {
-	s.unscheduleExpiryLocked(key)
 	seenUnix := routeSeenUnix(route)
+	existing := s.expiryByKey[key]
 	if seenUnix == 0 {
+		if existing != nil {
+			delete(s.expiryByKey, key)
+			s.detachKeyFromExpiryBucketLocked(key, existing)
+		}
 		return
+	}
+	if existing != nil {
+		if existing.seenUnix == seenUnix {
+			return
+		}
+		s.detachKeyFromExpiryBucketLocked(key, existing)
 	}
 	bucket := s.expiryBySeen[seenUnix]
 	if bucket == nil {
 		bucket = &expiryBucket{
 			seenUnix:  seenUnix,
 			heapIndex: -1,
-			keys:      make(map[identityKey]struct{}),
+			keys:      make(map[identityKey]struct{}, 1),
 		}
 		s.expiryBySeen[seenUnix] = bucket
-		heap.Push(&s.expiryHeap, bucket)
+		s.expiryHeap.push(bucket)
 	}
 	bucket.keys[key] = struct{}{}
 	s.expiryByKey[key] = bucket
@@ -81,6 +129,10 @@ func (s *authoritySlot) unscheduleExpiryLocked(key identityKey) {
 		return
 	}
 	delete(s.expiryByKey, key)
+	s.detachKeyFromExpiryBucketLocked(key, bucket)
+}
+
+func (s *authoritySlot) detachKeyFromExpiryBucketLocked(key identityKey, bucket *expiryBucket) {
 	delete(bucket.keys, key)
 	if len(bucket.keys) != 0 {
 		return
@@ -89,19 +141,20 @@ func (s *authoritySlot) unscheduleExpiryLocked(key identityKey) {
 		delete(s.expiryBySeen, bucket.seenUnix)
 	}
 	if bucket.heapIndex >= 0 {
-		heap.Remove(&s.expiryHeap, bucket.heapIndex)
+		s.expiryHeap.removeAt(bucket.heapIndex)
 	}
 }
 
-func (s *authoritySlot) expireLocked(now time.Time, ttl time.Duration, beforeRemove func(Route)) ExpireResult {
+func (s *authoritySlot) expireLocked(now time.Time, ttl time.Duration, dir *Directory) ExpireResult {
 	result := ExpireResult{}
 	if ttl > 0 && !now.IsZero() {
+		hasGenHook := dir != nil && (s.generation != nil || len(s.recovered) > 0)
 		for len(s.expiryHeap) > 0 {
 			bucket := s.expiryHeap[0]
 			if !time.Unix(bucket.seenUnix, 0).Add(ttl).Before(now) {
 				break
 			}
-			heap.Pop(&s.expiryHeap)
+			s.expiryHeap.pop()
 			if current := s.expiryBySeen[bucket.seenUnix]; current == bucket {
 				delete(s.expiryBySeen, bucket.seenUnix)
 			}
@@ -116,10 +169,17 @@ func (s *authoritySlot) expireLocked(now time.Time, ttl time.Duration, beforeRem
 				if !ok {
 					continue
 				}
-				beforeRemove(route)
-				s.removeActiveLocked(key, route)
+				if hasGenHook {
+					dir.expireGenerationLocked(s, route)
+				}
+				s.removeActiveWithoutExpiryLocked(key, route)
 				result.Expired++
 			}
+		}
+		if result.Expired > 0 && s.generation == nil {
+			// Rotate legacy recovery proof generation once for the whole expiry pass
+			// held under the shard write lock instead of allocating per expired route.
+			s.recoveryGeneration = &recoveryGeneration{}
 		}
 	}
 	result.IndexRoutes = len(s.expiryByKey)
