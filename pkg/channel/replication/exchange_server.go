@@ -3,10 +3,49 @@ package replication
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 )
+
+const maxPooledExchangeServerCap = 64
+
+type exchangeServerScratch struct {
+	mutations         []Mutation
+	mutationPositions []int
+}
+
+var exchangeServerScratchPool = sync.Pool{
+	New: func() any {
+		return &exchangeServerScratch{
+			mutations:         make([]Mutation, 0, 8),
+			mutationPositions: make([]int, 0, 8),
+		}
+	},
+}
+
+func borrowExchangeServerScratch() *exchangeServerScratch {
+	return exchangeServerScratchPool.Get().(*exchangeServerScratch)
+}
+
+func releaseExchangeServerScratch(s *exchangeServerScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.mutations)
+	if cap(s.mutations) <= maxPooledExchangeServerCap {
+		s.mutations = s.mutations[:0]
+	} else {
+		s.mutations = make([]Mutation, 0, 8)
+	}
+	if cap(s.mutationPositions) <= maxPooledExchangeServerCap {
+		s.mutationPositions = s.mutationPositions[:0]
+	} else {
+		s.mutationPositions = make([]int, 0, 8)
+	}
+	exchangeServerScratchPool.Put(s)
+}
 
 // ExchangeServerConfig configures one bounded follower exchange endpoint.
 type ExchangeServerConfig struct {
@@ -32,34 +71,67 @@ func NewExchangeServer(cfg ExchangeServerConfig) (*ExchangeServer, error) {
 
 // Handle validates and synchronously applies one bounded data-bearing batch.
 func (s *ExchangeServer) Handle(ctx context.Context, from ch.NodeID, batch ExchangeBatch) (ExchangeBatchResult, error) {
+	return s.HandleInto(ctx, from, batch, nil)
+}
+
+// HandleInto validates and synchronously applies one bounded data-bearing batch,
+// reusing dst for response items when dst has sufficient capacity.
+func (s *ExchangeServer) HandleInto(ctx context.Context, from ch.NodeID, batch ExchangeBatch, dst []ExchangeItemResult) (ExchangeBatchResult, error) {
 	if s == nil || ctx == nil || from == 0 || batch.Version != ExchangeVersion || !batch.Priority.Valid() || len(batch.Items) == 0 || len(batch.Items) > s.cfg.MaxBatchItems {
 		return ExchangeBatchResult{}, ch.ErrInvalidConfig
 	}
 	if err := ctx.Err(); err != nil {
 		return ExchangeBatchResult{}, err
 	}
-	seen := make(map[uint64]struct{}, len(batch.Items))
+	const inlineCheckLimit = 8
+	nItems := len(batch.Items)
 	type channelOperationKey struct {
 		key ch.ChannelKey
 		id  ch.ChannelID
 	}
-	channelKinds := make(map[channelOperationKey]ExchangeKind, len(batch.Items))
-	mutations := make([]Mutation, 0, len(batch.Items))
-	mutationPositions := make([]int, 0, len(batch.Items))
-	loads := make([]LoadRequest, 0, len(batch.Items))
-	loadPositions := make([]int, 0, len(batch.Items))
-	fetches := make([]FetchRange, 0, len(batch.Items))
-	fetchPositions := make([]int, 0, len(batch.Items))
-	fundingPositions := make([]int, 0, len(batch.Items))
+	type inlineOpEntry struct {
+		reqID uint64
+		opKey channelOperationKey
+		kind  ExchangeKind
+	}
+	var inlineOps [inlineCheckLimit]inlineOpEntry
+	inlineCount := 0
+	var seen map[uint64]struct{}
+	var channelKinds map[channelOperationKey]ExchangeKind
+	if nItems > inlineCheckLimit {
+		seen = make(map[uint64]struct{}, nItems)
+		channelKinds = make(map[channelOperationKey]ExchangeKind, nItems)
+	}
+	scratch := borrowExchangeServerScratch()
+	mutations := scratch.mutations[:0]
+	mutationPositions := scratch.mutationPositions[:0]
+	defer func() {
+		scratch.mutations = mutations
+		scratch.mutationPositions = mutationPositions
+		releaseExchangeServerScratch(scratch)
+	}()
+	var loads []LoadRequest
+	var loadPositions []int
+	var fetches []FetchRange
+	var fetchPositions []int
+	var fundingPositions []int
 	totalBytes := 0
 	for index, item := range batch.Items {
 		if item.RequestID == 0 || item.Kind != ExchangeStoragePrepare && item.Kind != ExchangeStorageCancel && item.FundingNonce != 0 {
 			return ExchangeBatchResult{}, ch.ErrInvalidConfig
 		}
-		if _, exists := seen[item.RequestID]; exists {
-			return ExchangeBatchResult{}, ch.ErrInvalidConfig
+		if seen != nil {
+			if _, exists := seen[item.RequestID]; exists {
+				return ExchangeBatchResult{}, ch.ErrInvalidConfig
+			}
+			seen[item.RequestID] = struct{}{}
+		} else {
+			for i := 0; i < inlineCount; i++ {
+				if inlineOps[i].reqID == item.RequestID {
+					return ExchangeBatchResult{}, ch.ErrInvalidConfig
+				}
+			}
 		}
-		seen[item.RequestID] = struct{}{}
 		itemBytes := 0
 		var operationKey channelOperationKey
 		switch item.Kind {
@@ -129,16 +201,33 @@ func (s *ExchangeServer) Handle(ctx context.Context, from ch.NodeID, batch Excha
 		default:
 			return ExchangeBatchResult{}, ch.ErrInvalidConfig
 		}
-		if previous, exists := channelKinds[operationKey]; exists && previous != item.Kind {
-			return ExchangeBatchResult{}, ch.ErrInvalidConfig
+		if channelKinds != nil {
+			if previous, exists := channelKinds[operationKey]; exists && previous != item.Kind {
+				return ExchangeBatchResult{}, ch.ErrInvalidConfig
+			}
+			channelKinds[operationKey] = item.Kind
+		} else {
+			for i := 0; i < inlineCount; i++ {
+				if inlineOps[i].opKey == operationKey && inlineOps[i].kind != item.Kind {
+					return ExchangeBatchResult{}, ch.ErrInvalidConfig
+				}
+			}
+			inlineOps[inlineCount] = inlineOpEntry{reqID: item.RequestID, opKey: operationKey, kind: item.Kind}
+			inlineCount++
 		}
-		channelKinds[operationKey] = item.Kind
 		if itemBytes > s.cfg.MaxBatchBytes || totalBytes > s.cfg.MaxBatchBytes-itemBytes {
 			return ExchangeBatchResult{}, ch.ErrBackpressured
 		}
 		totalBytes += itemBytes
 	}
-	response := ExchangeBatchResult{Version: ExchangeVersion, Items: make([]ExchangeItemResult, len(batch.Items))}
+	var responseItems []ExchangeItemResult
+	if cap(dst) >= nItems {
+		responseItems = dst[:nItems]
+		clear(responseItems)
+	} else {
+		responseItems = make([]ExchangeItemResult, nItems)
+	}
+	response := ExchangeBatchResult{Version: ExchangeVersion, Items: responseItems}
 	for index, item := range batch.Items {
 		response.Items[index].RequestID = item.RequestID
 	}

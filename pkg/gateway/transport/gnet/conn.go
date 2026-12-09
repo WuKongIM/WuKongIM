@@ -94,6 +94,7 @@ type connState struct {
 type outboundWrite struct {
 	size       int
 	frame      *wsWritevFrame
+	releaser   transport.OwnedPayloadReleaser
 	completion func(error)
 }
 
@@ -573,6 +574,49 @@ func (c *stateConn) WriteObserved(data []byte, _ string, complete func(error)) e
 	return c.writeTCP(data, complete)
 }
 
+// WriteOwned submits a caller-owned TCP payload and invokes releaser once the
+// gnet eventloop has finished consuming the slice.
+func (c *stateConn) WriteOwned(data []byte, releaser transport.OwnedPayloadReleaser) error {
+	if c.state.closeReceipt.Load() != nil {
+		if releaser != nil {
+			releaser.ReleasePayload()
+		}
+		return transport.ErrConnectionClosing
+	}
+	if c.state.runtime != nil && c.state.runtime.opts.Network == "websocket" {
+		return c.writeWebSocket(data, transport.WebSocketMessageUnknown)
+	}
+	if len(data) == 0 {
+		if releaser != nil {
+			releaser.ReleasePayload()
+		}
+		return c.state.raw.AsyncWrite(data, nil)
+	}
+	c.state.outboundSubmitMu.Lock()
+	defer c.state.outboundSubmitMu.Unlock()
+	if c.state.outboundSubmitErr != nil {
+		if releaser != nil {
+			releaser.ReleasePayload()
+		}
+		return c.state.outboundSubmitErr
+	}
+	snapshot, admitted := c.state.beginOutboundWriteWithReleaser(len(data), nil, releaser, nil)
+	if !admitted {
+		if releaser != nil {
+			releaser.ReleasePayload()
+		}
+		return transport.ErrOutboundBytesExceeded
+	}
+	err := c.state.raw.AsyncWrite(data, releaseOutboundWriteCallback)
+	c.state.observeTransportSnapshot(snapshot)
+	if err != nil {
+		// Preserve FIFO reservation until callback or close so an ambiguous
+		// gnet Trigger error cannot release a still-referenced buffer.
+		c.state.outboundSubmitErr = err
+	}
+	return err
+}
+
 func (c *stateConn) writeTCP(data []byte, complete func(error)) error {
 	if c.state.maxOutboundBytes <= 0 || len(data) == 0 {
 		if complete == nil {
@@ -699,6 +743,10 @@ func (c *stateConn) asyncWriteWithOutboundLimit(size int, frame *wsWritevFrame, 
 }
 
 func (s *connState) beginOutboundWrite(size int, frame *wsWritevFrame, completion func(error)) (transportPressureSnapshot, bool) {
+	return s.beginOutboundWriteWithReleaser(size, frame, nil, completion)
+}
+
+func (s *connState) beginOutboundWriteWithReleaser(size int, frame *wsWritevFrame, releaser transport.OwnedPayloadReleaser, completion func(error)) (transportPressureSnapshot, bool) {
 	s.outboundMu.Lock()
 	if s.maxOutboundBytes > 0 && size > 0 && s.outboundPendingBytes+s.outboundBufferedBytes+int64(size) > s.maxOutboundBytes {
 		depth := len(s.outboundWrites)
@@ -713,7 +761,7 @@ func (s *connState) beginOutboundWrite(size int, frame *wsWritevFrame, completio
 		reservedSize = size
 		s.outboundPendingBytes += int64(size)
 	}
-	s.outboundWrites = append(s.outboundWrites, outboundWrite{size: reservedSize, frame: frame, completion: completion})
+	s.outboundWrites = append(s.outboundWrites, outboundWrite{size: reservedSize, frame: frame, releaser: releaser, completion: completion})
 	if s.maxOutboundBytes <= 0 {
 		s.outboundMu.Unlock()
 		return transportPressureSnapshot{}, true
@@ -1081,6 +1129,9 @@ func (s *connState) finishNextOutboundWrite(conn gnetv2.Conn, err error) {
 	}
 	s.outboundMu.Unlock()
 	s.releaseOutboundWriteFrame(write.frame)
+	if write.releaser != nil {
+		write.releaser.ReleasePayload()
+	}
 	if write.completion != nil {
 		write.completion(err)
 	}

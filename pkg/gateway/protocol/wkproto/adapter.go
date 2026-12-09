@@ -1,8 +1,11 @@
 package wkproto
 
 import (
+	"sync"
+
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/protocol"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/session"
+	"github.com/WuKongIM/WuKongIM/pkg/gateway/transport"
 	gatewaytypes "github.com/WuKongIM/WuKongIM/pkg/gateway/types"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/wkprotoenc"
 	codec "github.com/WuKongIM/WuKongIM/pkg/protocol/codec"
@@ -10,6 +13,29 @@ import (
 )
 
 const Name = "wkproto"
+
+const maxPooledEncodeBufferCap = 64 << 10
+
+type pooledEncodeBuffer struct {
+	buf []byte
+}
+
+var encodeBufferPool = sync.Pool{
+	New: func() any {
+		return &pooledEncodeBuffer{}
+	},
+}
+
+func (b *pooledEncodeBuffer) ReleasePayload() {
+	if b == nil {
+		return
+	}
+	if cap(b.buf) > maxPooledEncodeBufferCap {
+		return
+	}
+	b.buf = b.buf[:0]
+	encodeBufferPool.Put(b)
+}
 
 type Adapter struct {
 	codec *codec.WKProto
@@ -107,6 +133,33 @@ func (a *Adapter) Encode(sess session.Session, f frame.Frame, _ session.Outbound
 		version = uint8(frame.LegacyMessageSeqVersion)
 	}
 	return a.codec.EncodeFrame(f, version)
+}
+
+// EncodeOwned encodes f into a pooled buffer whose ownership transfers to an
+// OwnedWriter transport until ReleasePayload is invoked after write completion.
+func (a *Adapter) EncodeOwned(sess session.Session, f frame.Frame, _ session.OutboundMeta) ([]byte, transport.OwnedPayloadReleaser, error) {
+	if a == nil {
+		return nil, nil, nil
+	}
+	if recv, ok := f.(*frame.RecvPacket); ok && !recv.Setting.IsSet(frame.SettingNoEncrypt) && wkprotoenc.SessionEncryptionEnabled(sess) {
+		sealed, err := sealRecvPacketForSession(sess, recv)
+		if err != nil {
+			return nil, nil, err
+		}
+		f = sealed
+	}
+	version, ok := sessionVersion(sess, true)
+	if !ok {
+		version = uint8(frame.LegacyMessageSeqVersion)
+	}
+	entry := encodeBufferPool.Get().(*pooledEncodeBuffer)
+	encoded, err := a.codec.EncodeFrameInto(entry.buf, f, version)
+	if err != nil {
+		entry.ReleasePayload()
+		return nil, nil, err
+	}
+	entry.buf = encoded
+	return encoded, entry, nil
 }
 
 func sealRecvPacketForSession(sess session.Session, recv *frame.RecvPacket) (*frame.RecvPacket, error) {

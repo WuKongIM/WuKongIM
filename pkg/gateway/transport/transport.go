@@ -57,6 +57,19 @@ type ObservedWriter interface {
 	WriteObserved(data []byte, frameType string, complete func(error)) error
 }
 
+// OwnedPayloadReleaser returns a caller-owned write buffer once the transport
+// no longer references the submitted byte slice.
+type OwnedPayloadReleaser interface {
+	ReleasePayload()
+}
+
+// OwnedWriter submits a caller-owned TCP payload and invokes releaser at most
+// once after transport ownership of the payload ends (or synchronously if the
+// write is rejected before submission).
+type OwnedWriter interface {
+	WriteOwned(data []byte, releaser OwnedPayloadReleaser) error
+}
+
 // WebSocketMessageType identifies the websocket opcode for an outbound application message.
 type WebSocketMessageType uint8
 

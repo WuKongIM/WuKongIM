@@ -9,8 +9,10 @@ import (
 
 // Validate checks whether the cluster state satisfies durable Controller invariants.
 func (s ClusterState) Validate() error {
-	s = s.Clone()
-	s.Normalize()
+	if !s.isNormalized() {
+		s = s.Clone()
+		s.Normalize()
+	}
 	if s.SchemaVersion != CurrentSchemaVersion {
 		return fmt.Errorf("%w: %d", ErrUnsupportedSchema, s.SchemaVersion)
 	}

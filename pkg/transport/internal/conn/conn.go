@@ -4,6 +4,7 @@ package conn
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -19,7 +20,8 @@ import (
 )
 
 var (
-	writeFramesInto   = wire.WriteFramesInto
+	// writeFramesInto is an optional test hook overriding wire.WriteFramesWithScratch.
+	writeFramesInto   func(io.Writer, *net.Buffers, []wire.Frame, int) error
 	waitForWriteBatch = waitForBatch
 )
 
@@ -129,6 +131,8 @@ type Conn struct {
 	traceErr      error
 	traceReady    chan struct{}
 	nextRequestID atomic.Uint64
+	readHeader    [wire.HeaderSize]byte
+	writeHeaders  [][wire.HeaderSize]byte
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -321,7 +325,7 @@ func (c *Conn) WaitContext(ctx context.Context) error {
 func (c *Conn) readLoop() {
 	defer close(c.readDone)
 	for {
-		frame, err := wire.ReadFrame(c.raw, c.cfg.Limits.MaxFrameBodyBytes)
+		frame, err := wire.ReadFrameInto(c.raw, &c.readHeader, c.cfg.Limits.MaxFrameBodyBytes)
 		if err != nil {
 			c.shutdown(err)
 			return
@@ -454,7 +458,13 @@ func (c *Conn) writeOutboundBatch(items []sched.Item, outbounds []Outbound, fram
 			}
 			outbounds[i].traceWrite = outbounds[i].Trace.Begin(stage)
 		}
-		if err := writeFramesInto(c.raw, buffers, frames, c.cfg.Limits.MaxFrameBodyBytes); err != nil {
+		var err error
+		if writeFramesInto != nil {
+			err = writeFramesInto(c.raw, buffers, frames, c.cfg.Limits.MaxFrameBodyBytes)
+		} else {
+			err = wire.WriteFramesWithScratch(c.raw, buffers, &c.writeHeaders, frames, c.cfg.Limits.MaxFrameBodyBytes)
+		}
+		if err != nil {
 			finishOutbounds(outbounds, err)
 			return err
 		}

@@ -1494,8 +1494,8 @@ func encodeRecordsForMessageDB(id ch.ChannelID, records []ch.Record) ([]channel.
 			FromUID:             record.FromUID,
 			ClientMsgNo:         record.ClientMsgNo,
 			ServerTimestampMS:   record.ServerTimestampMS,
-			Payload:             cloneBytes(record.Payload),
-			PublicationMetadata: cloneBytes(record.PublicationMetadata),
+			Payload:             record.Payload,
+			PublicationMetadata: record.PublicationMetadata,
 		}
 		payload, err := encodeDBCompatibleMessage(msg)
 		if err != nil {
