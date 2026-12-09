@@ -42,6 +42,7 @@ delivery policy, persistence or network packets.
 - Will configuration has no ingress clock and does not forward Will Delay.
 - Setup reserves the 79-byte v2 identity tail within the complete size bound.
 - V2 is Will-only and carries the immutable intent key; native/v1 bytes stay fixed.
+- V3 (`SourceAgentGroup = 3`, bounded to 4 KiB) carries durable AgentGroup (`12`) and derived Thread (`t1/12/...`) selective-wakeup `wake_uids` (<=64), `wake_all`, `trace_id` (<=128 B), `causation_msg_id`, and `hop_depth` (<=64) with no ingress clock; `AllowsEmptyPayload` remains false for v3.
 - An expiry deadline does not authorize abandoning an already begun exchange.
 - This format grants no execution authority and proves no committed result.
 

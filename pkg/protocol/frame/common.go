@@ -167,6 +167,9 @@ const (
 	// ReasonSystemBusy means bounded server admission is saturated; the request
 	// was not accepted and may be retried with backoff and the same ClientMsgNo.
 	ReasonSystemBusy
+	// ReasonAgentLoopLimitExceeded means an AgentGroup channel or derived thread
+	// reached its consecutive agent turn or causal hop depth guardrail.
+	ReasonAgentLoopLimitExceeded
 )
 
 func (r ReasonCode) String() string {
@@ -233,6 +236,8 @@ func (r ReasonCode) String() string {
 		return "ReasonMessageSeqExhausted"
 	case ReasonSystemBusy:
 		return "ReasonSystemBusy"
+	case ReasonAgentLoopLimitExceeded:
+		return "ReasonAgentLoopLimitExceeded"
 	}
 	return fmt.Sprintf("UNKNOWN[%d]", r)
 }

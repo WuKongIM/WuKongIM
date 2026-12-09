@@ -13,6 +13,7 @@ func TestThreadChannelCodecRoundTrip(t *testing.T) {
 		{ParentChannelID: "group_123", ParentChannelType: 2, RootMessageID: 123456789012345},
 		{ParentChannelID: "alice@bob", ParentChannelType: 1, RootMessageID: 1},
 		{ParentChannelID: "org/team#general:dev@中文", ParentChannelType: 2, RootMessageID: ^uint64(0)},
+		{ParentChannelID: "mission-42", ParentChannelType: 12, RootMessageID: 987654321},
 	}
 	for _, tc := range cases {
 		encoded, err := EncodeThreadChannel(tc)

@@ -66,7 +66,16 @@ func (a *Adapter) Decode(sess session.Session, in []byte) ([]frame.Frame, int, e
 
 	f, replyToken, err := pkgjsonrpc.ToFrame(msg)
 	if err != nil {
-		return nil, 0, err
+		if sendReq, ok := msg.(pkgjsonrpc.SendRequest); ok && sendReq.Params.AgentRouting != nil {
+			// Invalid agentRouting params must yield a correlated JSON-RPC error response
+			// rather than dropping the WebSocket session. SendParams.ToProto stamps a
+			// fail-closed metadata marker rejected at Step 1 of send admission.
+			f = sendReq.Params.ToProto()
+			replyToken = sendReq.ID
+			err = nil
+		} else {
+			return nil, 0, err
+		}
 	}
 	if replyToken != "" {
 		a.pushReplyToken(sess, replyToken)

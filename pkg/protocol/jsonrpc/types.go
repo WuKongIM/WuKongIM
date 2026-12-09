@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
 )
 
 // Constants based on the schema enums
@@ -194,17 +196,118 @@ func (p *ConnectParams) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// AgentRoutingParams carries optional selective-wakeup and causal routing
+// metadata for ChannelTypeAgentGroup (12) and derived Thread (t1/12/...) sends
+// and receive notifications.
+type AgentRoutingParams struct {
+	// WakeUIDs lists targeted member UIDs to wake for this message (<= 64).
+	WakeUIDs []string `json:"wakeUids,omitempty"`
+	// WakeAll requests waking every eligible member (restricted for client agent senders).
+	WakeAll bool `json:"wakeAll,omitempty"`
+	// TraceID is an optional caller-supplied distributed trace identifier (<= 128 B).
+	TraceID string `json:"traceId,omitempty"`
+	// CausationMsgID is an optional positive uint64 message ID encoded as a decimal string.
+	CausationMsgID string `json:"causationMsgId,omitempty"`
+	// HopDepth carries the server-authoritative consecutive agent hop depth (0 for human sends).
+	HopDepth uint16 `json:"hopDepth"`
+}
+
+// UnmarshalJSON accepts both camelCase and snake_case field names.
+func (a *AgentRoutingParams) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		WakeUIDs            []string `json:"wakeUids"`
+		WakeUIDsSnake       []string `json:"wake_uids"`
+		WakeAll             *bool    `json:"wakeAll"`
+		WakeAllSnake        *bool    `json:"wake_all"`
+		TraceID             *string  `json:"traceId"`
+		TraceIDSnake        *string  `json:"trace_id"`
+		CausationMsgID      *string  `json:"causationMsgId"`
+		CausationMsgIDSnake *string  `json:"causation_msg_id"`
+		HopDepth            *uint16  `json:"hopDepth"`
+		HopDepthSnake       *uint16  `json:"hop_depth"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*a = AgentRoutingParams{}
+	if wire.WakeUIDs != nil {
+		a.WakeUIDs = wire.WakeUIDs
+	} else if wire.WakeUIDsSnake != nil {
+		a.WakeUIDs = wire.WakeUIDsSnake
+	}
+	if wire.WakeAll != nil {
+		a.WakeAll = *wire.WakeAll
+	} else if wire.WakeAllSnake != nil {
+		a.WakeAll = *wire.WakeAllSnake
+	}
+	if wire.TraceID != nil {
+		a.TraceID = *wire.TraceID
+	} else if wire.TraceIDSnake != nil {
+		a.TraceID = *wire.TraceIDSnake
+	}
+	if wire.CausationMsgID != nil {
+		a.CausationMsgID = *wire.CausationMsgID
+	} else if wire.CausationMsgIDSnake != nil {
+		a.CausationMsgID = *wire.CausationMsgIDSnake
+	}
+	if wire.HopDepth != nil {
+		a.HopDepth = *wire.HopDepth
+	} else if wire.HopDepthSnake != nil {
+		a.HopDepth = *wire.HopDepthSnake
+	}
+	return nil
+}
+
+func (a *AgentRoutingParams) encodePublicationMetadata() ([]byte, error) {
+	if a == nil {
+		return nil, nil
+	}
+	var causation uint64
+	if a.CausationMsgID != "" {
+		v, ok := channelid.ParseStrictPositiveUint64(a.CausationMsgID)
+		if !ok {
+			return nil, fmt.Errorf("jsonrpc: invalid agentRouting.causationMsgId")
+		}
+		causation = v
+	}
+	return publication.EncodeAgentRouting(publication.AgentRouting{
+		WakeUIDs:       a.WakeUIDs,
+		WakeAll:        a.WakeAll,
+		TraceID:        a.TraceID,
+		CausationMsgID: causation,
+		HopDepth:       a.HopDepth,
+	})
+}
+
+func agentRoutingParamsFromPublication(raw []byte) *AgentRoutingParams {
+	routing, ok, err := publication.DecodeAgentRouting(raw)
+	if err != nil || !ok {
+		return nil
+	}
+	out := &AgentRoutingParams{
+		WakeUIDs: routing.WakeUIDs,
+		WakeAll:  routing.WakeAll,
+		TraceID:  routing.TraceID,
+		HopDepth: routing.HopDepth,
+	}
+	if routing.CausationMsgID != 0 {
+		out.CausationMsgID = strconv.FormatUint(routing.CausationMsgID, 10)
+	}
+	return out
+}
+
 type SendParams struct {
-	Header      Header       `json:"header,omitempty"`
-	Setting     SettingFlags `json:"setting,omitempty"`
-	MsgKey      string       `json:"msgKey,omitempty"`
-	Expire      uint32       `json:"expire,omitempty"`
-	ClientMsgNo string       `json:"clientMsgNo,omitempty"`
-	StreamNo    string       `json:"streamNo,omitempty"`
-	ChannelID   string       `json:"channelId"`
-	ChannelType int          `json:"channelType"`
-	Topic       string       `json:"topic,omitempty"`
-	Payload     []byte       `json:"payload"`
+	Header       Header              `json:"header,omitempty"`
+	Setting      SettingFlags        `json:"setting,omitempty"`
+	MsgKey       string              `json:"msgKey,omitempty"`
+	Expire       uint32              `json:"expire,omitempty"`
+	ClientMsgNo  string              `json:"clientMsgNo,omitempty"`
+	StreamNo     string              `json:"streamNo,omitempty"`
+	ChannelID    string              `json:"channelId"`
+	ChannelType  int                 `json:"channelType"`
+	Topic        string              `json:"topic,omitempty"`
+	Payload      []byte              `json:"payload"`
+	AgentRouting *AgentRoutingParams `json:"agentRouting,omitempty"`
 }
 
 // UnmarshalJSON accepts the payload and field-name variants emitted by the
@@ -212,21 +315,23 @@ type SendParams struct {
 // string, while the other clients use camelCase with objects or Base64.
 func (p *SendParams) UnmarshalJSON(data []byte) error {
 	var wire struct {
-		Header           Header          `json:"header"`
-		Setting          SettingFlags    `json:"setting"`
-		MsgKey           *string         `json:"msgKey"`
-		MsgKeySnake      *string         `json:"msg_key"`
-		Expire           uint32          `json:"expire"`
-		ClientMsgNo      *string         `json:"clientMsgNo"`
-		ClientMsgNoSnake *string         `json:"client_msg_no"`
-		StreamNo         *string         `json:"streamNo"`
-		StreamNoSnake    *string         `json:"stream_no"`
-		ChannelID        *string         `json:"channelId"`
-		ChannelIDSnake   *string         `json:"channel_id"`
-		ChannelType      *int            `json:"channelType"`
-		ChannelTypeSnake *int            `json:"channel_type"`
-		Topic            string          `json:"topic"`
-		Payload          json.RawMessage `json:"payload"`
+		Header            Header              `json:"header"`
+		Setting           SettingFlags        `json:"setting"`
+		MsgKey            *string             `json:"msgKey"`
+		MsgKeySnake       *string             `json:"msg_key"`
+		Expire            uint32              `json:"expire"`
+		ClientMsgNo       *string             `json:"clientMsgNo"`
+		ClientMsgNoSnake  *string             `json:"client_msg_no"`
+		StreamNo          *string             `json:"streamNo"`
+		StreamNoSnake     *string             `json:"stream_no"`
+		ChannelID         *string             `json:"channelId"`
+		ChannelIDSnake    *string             `json:"channel_id"`
+		ChannelType       *int                `json:"channelType"`
+		ChannelTypeSnake  *int                `json:"channel_type"`
+		Topic             string              `json:"topic"`
+		Payload           json.RawMessage     `json:"payload"`
+		AgentRouting      *AgentRoutingParams `json:"agentRouting"`
+		AgentRoutingSnake *AgentRoutingParams `json:"agent_routing"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -267,6 +372,11 @@ func (p *SendParams) UnmarshalJSON(data []byte) error {
 		p.ChannelType = *wire.ChannelType
 	} else if wire.ChannelTypeSnake != nil {
 		p.ChannelType = *wire.ChannelTypeSnake
+	}
+	if wire.AgentRouting != nil {
+		p.AgentRouting = wire.AgentRouting
+	} else if wire.AgentRoutingSnake != nil {
+		p.AgentRouting = wire.AgentRoutingSnake
 	}
 	return nil
 }
@@ -442,22 +552,23 @@ type SubscriptionResult struct {
 // --- Specific Notification Payloads (Params) ---
 
 type RecvNotificationParams struct {
-	Header      *Header        `json:"header,omitempty"`
-	Setting     *SettingFlags  `json:"setting,omitempty"`
-	MsgKey      string         `json:"msgKey,omitempty"`
-	Expire      uint32         `json:"expire,omitempty"`
-	MessageID   string         `json:"messageId"`
-	MessageSeq  uint64         `json:"messageSeq"`
-	ClientMsgNo string         `json:"clientMsgNo,omitempty"`
-	StreamNo    string         `json:"streamNo,omitempty"`
-	StreamID    string         `json:"streamId,omitempty"`
-	StreamFlag  StreamFlagEnum `json:"streamFlag,omitempty"`
-	Timestamp   int32          `json:"timestamp"`
-	ChannelID   string         `json:"channelId"`
-	ChannelType int            `json:"channelType"`
-	Topic       string         `json:"topic,omitempty"`
-	FromUID     string         `json:"fromUid"`
-	Payload     []byte         `json:"payload"`
+	Header       *Header             `json:"header,omitempty"`
+	Setting      *SettingFlags       `json:"setting,omitempty"`
+	MsgKey       string              `json:"msgKey,omitempty"`
+	Expire       uint32              `json:"expire,omitempty"`
+	MessageID    string              `json:"messageId"`
+	MessageSeq   uint64              `json:"messageSeq"`
+	ClientMsgNo  string              `json:"clientMsgNo,omitempty"`
+	StreamNo     string              `json:"streamNo,omitempty"`
+	StreamID     string              `json:"streamId,omitempty"`
+	StreamFlag   StreamFlagEnum      `json:"streamFlag,omitempty"`
+	Timestamp    int32               `json:"timestamp"`
+	ChannelID    string              `json:"channelId"`
+	ChannelType  int                 `json:"channelType"`
+	Topic        string              `json:"topic,omitempty"`
+	FromUID      string              `json:"fromUid"`
+	Payload      []byte              `json:"payload"`
+	AgentRouting *AgentRoutingParams `json:"agentRouting,omitempty"`
 }
 
 // UnmarshalJSON mirrors the flexible payload handling used for SEND so receive
@@ -494,39 +605,41 @@ func (p RecvNotificationParams) MarshalJSON() ([]byte, error) {
 	}
 
 	return json.Marshal(struct {
-		Header      Header         `json:"header"`
-		Setting     *SettingFlags  `json:"setting,omitempty"`
-		MsgKey      string         `json:"msgKey,omitempty"`
-		Expire      uint32         `json:"expire,omitempty"`
-		MessageID   string         `json:"messageId"`
-		MessageSeq  uint64         `json:"messageSeq"`
-		ClientMsgNo string         `json:"clientMsgNo,omitempty"`
-		StreamNo    string         `json:"streamNo,omitempty"`
-		StreamID    string         `json:"streamId,omitempty"`
-		StreamFlag  StreamFlagEnum `json:"streamFlag,omitempty"`
-		Timestamp   int32          `json:"timestamp"`
-		ChannelID   string         `json:"channelId"`
-		ChannelType int            `json:"channelType"`
-		Topic       string         `json:"topic,omitempty"`
-		FromUID     string         `json:"fromUid"`
-		Payload     any            `json:"payload"`
+		Header       Header              `json:"header"`
+		Setting      *SettingFlags       `json:"setting,omitempty"`
+		MsgKey       string              `json:"msgKey,omitempty"`
+		Expire       uint32              `json:"expire,omitempty"`
+		MessageID    string              `json:"messageId"`
+		MessageSeq   uint64              `json:"messageSeq"`
+		ClientMsgNo  string              `json:"clientMsgNo,omitempty"`
+		StreamNo     string              `json:"streamNo,omitempty"`
+		StreamID     string              `json:"streamId,omitempty"`
+		StreamFlag   StreamFlagEnum      `json:"streamFlag,omitempty"`
+		Timestamp    int32               `json:"timestamp"`
+		ChannelID    string              `json:"channelId"`
+		ChannelType  int                 `json:"channelType"`
+		Topic        string              `json:"topic,omitempty"`
+		FromUID      string              `json:"fromUid"`
+		Payload      any                 `json:"payload"`
+		AgentRouting *AgentRoutingParams `json:"agentRouting,omitempty"`
 	}{
-		Header:      header,
-		Setting:     p.Setting,
-		MsgKey:      p.MsgKey,
-		Expire:      p.Expire,
-		MessageID:   p.MessageID,
-		MessageSeq:  p.MessageSeq,
-		ClientMsgNo: p.ClientMsgNo,
-		StreamNo:    p.StreamNo,
-		StreamID:    p.StreamID,
-		StreamFlag:  p.StreamFlag,
-		Timestamp:   p.Timestamp,
-		ChannelID:   p.ChannelID,
-		ChannelType: p.ChannelType,
-		Topic:       p.Topic,
-		FromUID:     p.FromUID,
-		Payload:     payload,
+		Header:       header,
+		Setting:      p.Setting,
+		MsgKey:       p.MsgKey,
+		Expire:       p.Expire,
+		MessageID:    p.MessageID,
+		MessageSeq:   p.MessageSeq,
+		ClientMsgNo:  p.ClientMsgNo,
+		StreamNo:     p.StreamNo,
+		StreamID:     p.StreamID,
+		StreamFlag:   p.StreamFlag,
+		Timestamp:    p.Timestamp,
+		ChannelID:    p.ChannelID,
+		ChannelType:  p.ChannelType,
+		Topic:        p.Topic,
+		FromUID:      p.FromUID,
+		Payload:      payload,
+		AgentRouting: p.AgentRouting,
 	})
 }
 
@@ -708,21 +821,37 @@ func FromProtoConnectAck(ack *frame.ConnackPacket) *ConnectResult {
 	return res
 }
 
-// ToProto converts JSON-RPC SendParams to frame.SendPacket.
-func (p SendParams) ToProto() *frame.SendPacket {
-	req := &frame.SendPacket{
-		Framer:      headerToFramer(p.Header),
-		Setting:     p.Setting.ToProto(),
-		ClientMsgNo: p.ClientMsgNo,
-		ChannelID:   p.ChannelID,
-		ChannelType: uint8(p.ChannelType),
-		Payload:     p.Payload,
-		MsgKey:      p.MsgKey,
-		Expire:      p.Expire,
-		StreamNo:    p.StreamNo,
-		Topic:       p.Topic,
+func buildSendPacket(p SendParams, pubMeta []byte) *frame.SendPacket {
+	return &frame.SendPacket{
+		Framer:              headerToFramer(p.Header),
+		Setting:             p.Setting.ToProto(),
+		ClientMsgNo:         p.ClientMsgNo,
+		ChannelID:           p.ChannelID,
+		ChannelType:         uint8(p.ChannelType),
+		Payload:             p.Payload,
+		MsgKey:              p.MsgKey,
+		Expire:              p.Expire,
+		StreamNo:            p.StreamNo,
+		Topic:               p.Topic,
+		PublicationMetadata: pubMeta,
 	}
-	return req
+}
+
+// ToProto converts JSON-RPC SendParams to frame.SendPacket.
+// When AgentRouting is present but fails encoding validation, PublicationMetadata
+// carries a fail-closed invalid version marker ([]byte{0}) so downstream validation
+// rejects the send cleanly instead of silently dropping routing metadata.
+func (p SendParams) ToProto() *frame.SendPacket {
+	var pubMeta []byte
+	if p.AgentRouting != nil {
+		encoded, err := p.AgentRouting.encodePublicationMetadata()
+		if err != nil {
+			pubMeta = []byte{0}
+		} else {
+			pubMeta = encoded
+		}
+	}
+	return buildSendPacket(p, pubMeta)
 }
 
 // FromProtoSendAck converts frame.SendackPacket to JSON-RPC SendResult
@@ -755,22 +884,23 @@ func (p RecvAckParams) ToProto() *frame.RecvackPacket {
 func FromProtoRecvPacket(pkt *frame.RecvPacket) RecvNotificationParams {
 
 	params := RecvNotificationParams{
-		Header:      fromProtoHeader(pkt.Framer),
-		Setting:     fromProtoSetting(pkt.Setting),
-		MsgKey:      pkt.MsgKey,
-		Expire:      pkt.Expire,
-		MessageID:   strconv.FormatInt(pkt.MessageID, 10),
-		MessageSeq:  pkt.MessageSeq,
-		ClientMsgNo: pkt.ClientMsgNo,
-		StreamNo:    pkt.StreamNo,
-		StreamID:    strconv.FormatUint(pkt.StreamId, 10),
-		StreamFlag:  StreamFlagEnum(pkt.StreamFlag),
-		Timestamp:   pkt.Timestamp,
-		ChannelID:   pkt.ChannelID,
-		ChannelType: int(pkt.ChannelType),
-		Topic:       pkt.Topic,
-		FromUID:     pkt.FromUID,
-		Payload:     pkt.Payload,
+		Header:       fromProtoHeader(pkt.Framer),
+		Setting:      fromProtoSetting(pkt.Setting),
+		MsgKey:       pkt.MsgKey,
+		Expire:       pkt.Expire,
+		MessageID:    strconv.FormatInt(pkt.MessageID, 10),
+		MessageSeq:   pkt.MessageSeq,
+		ClientMsgNo:  pkt.ClientMsgNo,
+		StreamNo:     pkt.StreamNo,
+		StreamID:     strconv.FormatUint(pkt.StreamId, 10),
+		StreamFlag:   StreamFlagEnum(pkt.StreamFlag),
+		Timestamp:    pkt.Timestamp,
+		ChannelID:    pkt.ChannelID,
+		ChannelType:  int(pkt.ChannelType),
+		Topic:        pkt.Topic,
+		FromUID:      pkt.FromUID,
+		Payload:      pkt.Payload,
+		AgentRouting: agentRoutingParamsFromPublication(pkt.PublicationMetadata),
 	}
 	return params
 }
@@ -951,20 +1081,11 @@ func (r ConnectRequest) ToProto() *frame.ConnectPacket {
 
 // ToProto converts the full SendRequest to its proto representation
 func (r SendRequest) ToProto() (*frame.SendPacket, error) {
-	payloadBytes := r.Params.Payload
-	pkt := &frame.SendPacket{
-		Framer:      headerToFramer(r.Params.Header),
-		Setting:     r.Params.Setting.ToProto(),
-		ClientMsgNo: r.Params.ClientMsgNo,
-		ChannelID:   r.Params.ChannelID,
-		ChannelType: uint8(r.Params.ChannelType),
-		Payload:     payloadBytes,
-		MsgKey:      r.Params.MsgKey,
-		Expire:      r.Params.Expire,
-		StreamNo:    r.Params.StreamNo,
-		Topic:       r.Params.Topic,
+	pubMeta, err := r.Params.AgentRouting.encodePublicationMetadata()
+	if err != nil {
+		return nil, err
 	}
-	return pkt, nil
+	return buildSendPacket(r.Params, pubMeta), nil
 }
 
 // Example: FromProto... for full response

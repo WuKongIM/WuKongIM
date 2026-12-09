@@ -133,3 +133,28 @@ func TestAdapterBridgesSubscriptionRequestAndCorrelatedAcknowledgement(t *testin
 		t.Fatalf("subscription response = %#v", response)
 	}
 }
+
+func TestAdapterDecodeInvalidAgentRoutingPreservesSessionAndReplyToken(t *testing.T) {
+	adapter := adapterpkg.New()
+	sess := testkit.NewProtocolSession()
+
+	request := []byte(`{"jsonrpc":"2.0","id":"bad-ar-1","method":"send","params":{"channelId":"mission-42","channelType":12,"payload":{"type":1,"content":"hi"},"agentRouting":{"causationMsgId":"not-a-uint64"}}}`)
+	frames, consumed, err := adapter.Decode(sess, request)
+	if err != nil {
+		t.Fatalf("Decode() must not return fatal framing error on invalid agentRouting: %v", err)
+	}
+	if consumed != len(request) || len(frames) != 1 {
+		t.Fatalf("Decode() consumed=%d frames=%d", consumed, len(frames))
+	}
+	sendPkt, ok := frames[0].(*frame.SendPacket)
+	if !ok {
+		t.Fatalf("expected *frame.SendPacket, got %T", frames[0])
+	}
+	if len(sendPkt.PublicationMetadata) == 0 {
+		t.Fatal("expected fail-closed invalid PublicationMetadata marker, got empty slice")
+	}
+	tokens := adapter.TakeReplyTokens(sess, 1)
+	if len(tokens) != 1 || tokens[0] != "bad-ar-1" {
+		t.Fatalf("reply tokens = %v, want [bad-ar-1]", tokens)
+	}
+}

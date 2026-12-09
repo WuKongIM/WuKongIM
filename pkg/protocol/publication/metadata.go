@@ -33,8 +33,9 @@ var (
 type Source byte
 
 const (
-	SourceMQTT Source = 1
-	SourceWill Source = 2
+	SourceMQTT       Source = 1
+	SourceWill       Source = 2
+	SourceAgentGroup Source = 3
 )
 
 // Kind is a durable semantic property identifier, independent of wire IDs.
@@ -79,6 +80,9 @@ type Metadata struct {
 	// values retain the v1 template format; only SourceWill may use this domain.
 	// The key does not prove execution authority and is never a wire property.
 	ServerWillKey string
+	// AgentRouting holds bounded selective-wakeup and causal metadata for
+	// SourceAgentGroup publications (wire version 3).
+	AgentRouting *AgentRouting
 }
 
 // ExpiryDeadlineMS preserves the original lifetime without restarting it on a
@@ -86,6 +90,15 @@ type Metadata struct {
 // A present zero interval expires immediately; absence means no message expiry.
 // Delivery policy must not abandon an already begun QoS exchange at this time.
 func (m Metadata) ExpiryDeadlineMS(serverTimestampMS int64) (int64, bool, error) {
+	if m.Source == SourceAgentGroup {
+		if m.AgentRouting == nil {
+			return 0, false, ErrInvalid
+		}
+		if _, _, err := validateAndSizeAgentRouting(*m.AgentRouting); err != nil {
+			return 0, false, err
+		}
+		return 0, false, nil
+	}
 	if _, err := m.encodedSize(); err != nil {
 		return 0, false, err
 	}
@@ -109,6 +122,12 @@ func (m Metadata) ExpiryDeadlineMS(serverTimestampMS int64) (int64, bool, error)
 // Encode returns an owned canonical value: v2 for a keyed Will, otherwise v1.
 // The full allocation, including the server identity, is bounded.
 func Encode(m Metadata) ([]byte, error) {
+	if m.Source == SourceAgentGroup {
+		if m.AgentRouting == nil {
+			return nil, ErrInvalid
+		}
+		return EncodeAgentRouting(*m.AgentRouting)
+	}
 	n, err := m.encodedSize()
 	if err != nil {
 		return nil, err
@@ -160,6 +179,16 @@ func Decode(b []byte) (Metadata, error) {
 	}
 	if len(b) == 0 {
 		return m, ErrInvalid
+	}
+	if b[0] == agentGroupWireVersion {
+		routing, err := decodeAgentRoutingRaw(b)
+		if err != nil {
+			return Metadata{}, err
+		}
+		return Metadata{
+			Source:       SourceAgentGroup,
+			AgentRouting: &routing,
+		}, nil
 	}
 	if b[0] != 1 && b[0] != 2 {
 		return m, ErrUnsupported
@@ -335,22 +364,33 @@ func SameContent(left, right []byte) (bool, error) {
 			}
 		}
 	}
+	if len(left) == 0 && len(right) == 0 {
+		return true, nil
+	}
+	if (len(left) > 0 && left[0] == agentGroupWireVersion) || (len(right) > 0 && right[0] == agentGroupWireVersion) {
+		return sameAgentGroupContent(left, right), nil
+	}
 	if len(left) == 0 || len(right) == 0 {
-		return len(left) == len(right), nil
+		return false, nil
 	}
 	// Both versions have version/source/QoS, then the eight-byte ingress clock.
 	return bytes.Equal(left[:3], right[:3]) && bytes.Equal(left[11:], right[11:]), nil
 }
 
 // ContentFingerprint returns a bounded lookup hash that excludes the ingress
-// clock. It validates optional metadata and returns zero for native messages.
-// Collisions remain possible: callers must confirm matches with SameContent.
+// clock (for MQTT/Will) or server-authoritative hop_depth (for AgentGroup). It
+// validates optional metadata and returns zero for native messages and default
+// AgentGroup routing metadata. Collisions remain possible: callers must confirm
+// matches with SameContent.
 func ContentFingerprint(value []byte) (uint64, error) {
 	if len(value) == 0 {
 		return 0, nil
 	}
 	if _, err := Decode(value); err != nil {
 		return 0, err
+	}
+	if value[0] == agentGroupWireVersion {
+		return agentGroupContentFingerprint(value), nil
 	}
 	hash := uint64(14695981039346656037)
 	for _, part := range [][]byte{value[:3], value[11:]} {

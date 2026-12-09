@@ -39,6 +39,9 @@ type RecvPacket struct {
 
 	// ---------- 以下不参与编码 ------------
 	ClientSeq uint64 // 客户端提供的序列号，在客户端内唯一
+	// PublicationMetadata carries optional durable publication metadata for
+	// JSON-RPC RECV projection without altering the binary WKProto v6 wire frame.
+	PublicationMetadata []byte
 }
 
 func (r *RecvPacket) Reset() {
@@ -67,6 +70,7 @@ func (r *RecvPacket) Reset() {
 	r.FromUID = ""
 	r.Payload = nil
 	r.ClientSeq = 0
+	r.PublicationMetadata = nil
 }
 
 // GetPacketType 获得包类型

@@ -15,6 +15,11 @@ type SendPacket struct {
 	ChannelType uint8  // 频道类型（1.个人 2.群组）
 	Topic       string // 消息topic
 	Payload     []byte // 消息内容
+
+	// ---------- 以下不参与二进制 WKProto 编码 ------------
+	// PublicationMetadata carries optional entry-decoded durable publication metadata
+	// (e.g. JSON-RPC AgentRouting) without altering the binary WKProto v6 frame layout.
+	PublicationMetadata []byte
 }
 
 func (s *SendPacket) UniqueKey() string {

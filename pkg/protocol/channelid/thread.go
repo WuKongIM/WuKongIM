@@ -14,9 +14,10 @@ const (
 	// MaxThreadChannelIDBytes bounds encoded derived thread channel IDs.
 	MaxThreadChannelIDBytes = 1024
 
-	threadParentTypePerson uint8 = 1
-	threadParentTypeGroup  uint8 = 2
-	internalMemberPrefix         = "__wk_internal_memberlist__/"
+	threadParentTypePerson     uint8 = 1
+	threadParentTypeGroup      uint8 = 2
+	threadParentTypeAgentGroup uint8 = 12
+	internalMemberPrefix             = "__wk_internal_memberlist__/"
 )
 
 // ErrInvalidThreadChannel reports a malformed or disallowed thread channel ID.
@@ -27,7 +28,7 @@ var ErrInvalidThreadChannel = errors.New("runtime/channelid: invalid thread chan
 type ThreadChannel struct {
 	// ParentChannelID is the raw parent channel identifier (canonical a@b or peer UID for DM).
 	ParentChannelID string
-	// ParentChannelType identifies the parent channel domain (1=Person or 2=Group).
+	// ParentChannelType identifies the parent channel domain (1=Person, 2=Group, or 12=AgentGroup).
 	ParentChannelType uint8
 	// RootMessageID is the persistent parent message ID anchoring this thread.
 	RootMessageID uint64
@@ -88,6 +89,8 @@ func DecodeThreadChannel(channelID string) (ThreadChannel, error) {
 		parentType = threadParentTypePerson
 	case "2":
 		parentType = threadParentTypeGroup
+	case "12":
+		parentType = threadParentTypeAgentGroup
 	default:
 		return ThreadChannel{}, ErrInvalidThreadChannel
 	}
@@ -182,7 +185,7 @@ func validateThreadChannel(t ThreadChannel) error {
 	if t.RootMessageID == 0 {
 		return ErrInvalidThreadChannel
 	}
-	if t.ParentChannelType != threadParentTypePerson && t.ParentChannelType != threadParentTypeGroup {
+	if t.ParentChannelType != threadParentTypePerson && t.ParentChannelType != threadParentTypeGroup && t.ParentChannelType != threadParentTypeAgentGroup {
 		return ErrInvalidThreadChannel
 	}
 	if t.ParentChannelID == "" || !utf8.ValidString(t.ParentChannelID) || strings.ContainsRune(t.ParentChannelID, 0) {
