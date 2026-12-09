@@ -210,3 +210,63 @@ func (f *fakeDeliveryRPCNode) CallRPC(_ context.Context, nodeID uint64, serviceI
 	}
 	return encodeDeliveryPushResponse(f.response)
 }
+
+type noopOnlineDeliveryOwnerPush struct{}
+
+func (noopOnlineDeliveryOwnerPush) PushOwner(_ context.Context, push onlinedelivery.OwnerPush) (onlinedelivery.OwnerPushResult, error) {
+	return onlinedelivery.OwnerPushResult{Accepted: push.Routes}, nil
+}
+
+type loopbackDeliveryRPCNode struct {
+	adapter *Adapter
+}
+
+func (n loopbackDeliveryRPCNode) CallRPC(ctx context.Context, _ uint64, _ uint8, payload []byte) ([]byte, error) {
+	return n.adapter.HandleDeliveryPushRPC(ctx, payload)
+}
+
+func BenchmarkDeliveryPushOwnerLoopback64(b *testing.B) {
+	routes := make([]onlinedelivery.Route, 64)
+	for i := range routes {
+		routes[i] = onlinedelivery.Route{
+			UID:         "bench-uid-" + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i%10))),
+			OwnerNodeID: 2,
+			OwnerBootID: 7,
+			OwnerSeq:    uint64(1000 + i),
+			SessionID:   uint64(100 + i),
+			DeviceID:    "dev-mobile-01",
+			DeviceFlag:  1,
+			DeviceLevel: 1,
+		}
+	}
+	push := onlinedelivery.OwnerPush{
+		OwnerNodeID: 2,
+		Event: channelappendcontract.CommittedEnvelope{
+			MessageID:         99999,
+			MessageSeq:        12345,
+			ChannelID:         "group-cloud-medium-01",
+			ChannelType:       2,
+			FromUID:           "sender-uid-1",
+			SenderNodeID:      1,
+			SenderSessionID:   42,
+			ClientMsgNo:       "client-msg-no-1234567890",
+			Setting:           1,
+			ServerTimestampMS: 1700000000123,
+			RedDot:            true,
+			Payload:           make([]byte, 256),
+		},
+		Routes: routes,
+	}
+	adapter := New(Options{Delivery: AdaptOnlineDeliveryOwnerPush(noopOnlineDeliveryOwnerPush{})})
+	client := NewClient(loopbackDeliveryRPCNode{adapter: adapter})
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := client.PushOwner(ctx, push)
+		if err != nil || len(res.Accepted) != len(routes) {
+			b.Fatalf("PushOwner() = (%d, %v)", len(res.Accepted), err)
+		}
+	}
+}

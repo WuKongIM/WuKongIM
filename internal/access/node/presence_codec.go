@@ -80,6 +80,9 @@ func encodePresenceRPCRequestBinary(req presenceRPCRequest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if req.Op == presenceOpEndpointsByTargets || req.Op == presenceOpReadOwnerRoutes || req.Op == presenceOpReadOwnerRoutesByTargets {
+		return encodePresenceEndpointLookupGroupsRequest(opID, req.EndpointGroups)
+	}
 	dst := make([]byte, 0, 128)
 	dst = append(dst, presenceRPCRequestMagic[:]...)
 	dst = append(dst, opID)
@@ -90,9 +93,6 @@ func encodePresenceRPCRequestBinary(req presenceRPCRequest) ([]byte, error) {
 	}
 	if req.Op == presenceOpReadOwnerRouteCalls {
 		return appendOwnerRouteCallsRequest(dst, req.RecoveryCalls, req.RecoveryStart)
-	}
-	if req.Op == presenceOpEndpointsByTargets || req.Op == presenceOpReadOwnerRoutes || req.Op == presenceOpReadOwnerRoutesByTargets {
-		return appendPresenceEndpointLookupGroups(dst, req.EndpointGroups)
 	}
 	dst = appendPresenceRouteTarget(dst, req.Target)
 	dst = appendPresenceRoute(dst, req.Route)
@@ -218,14 +218,86 @@ func decodePresenceRPCResponseBinary(body []byte) (presenceRPCResponse, error) {
 	return resp, nil
 }
 
+func presenceRouteTargetWireSize(target presence.RouteTarget) int {
+	return uvarintLen(uint64(target.HashSlot)) +
+		uvarintLen(uint64(target.SlotID)) +
+		uvarintLen(target.LeaderNodeID) +
+		uvarintLen(target.LeaderTerm) +
+		uvarintLen(target.ConfigEpoch) +
+		uvarintLen(target.RouteRevision) +
+		uvarintLen(target.AuthorityEpoch)
+}
+
+func presenceRouteWireSize(route presence.Route) int {
+	return stringFieldLen(route.UID) +
+		uvarintLen(route.OwnerNodeID) +
+		uvarintLen(route.OwnerBootID) +
+		uvarintLen(route.OwnerSeq) +
+		uvarintLen(route.SessionID) +
+		stringFieldLen(route.DeviceID) +
+		2 +
+		stringFieldLen(route.Listener) +
+		varintLen(route.ConnectedUnix) +
+		varintLen(route.LastSeenUnix)
+}
+
+func encodePresenceEndpointLookupGroupsRequest(opID byte, groups []presence.EndpointLookupGroup) ([]byte, error) {
+	if len(groups) > maxPresenceRPCCollectionLen {
+		return nil, fmt.Errorf("internal/access/node: presence endpoint groups length exceeds limit")
+	}
+	totalUIDs := 0
+	size := len(presenceRPCRequestMagic) + 1 + uvarintLen(uint64(len(groups)))
+	for _, group := range groups {
+		if len(group.UIDs) > maxPresenceRPCCollectionLen {
+			return nil, fmt.Errorf("internal/access/node: presence endpoint UIDs length exceeds limit")
+		}
+		totalUIDs += len(group.UIDs)
+		if totalUIDs > maxPresenceRPCCollectionLen {
+			return nil, fmt.Errorf("internal/access/node: aggregate presence endpoint UIDs length exceeds limit")
+		}
+		size += presenceRouteTargetWireSize(group.Target) + uvarintLen(uint64(len(group.UIDs)))
+		for _, uid := range group.UIDs {
+			size += stringFieldLen(uid)
+		}
+	}
+	dst := make([]byte, 0, size)
+	dst = append(dst, presenceRPCRequestMagic[:]...)
+	dst = append(dst, opID)
+	dst = appendUvarint(dst, uint64(len(groups)))
+	for _, group := range groups {
+		dst = appendPresenceRouteTarget(dst, group.Target)
+		dst = appendUvarint(dst, uint64(len(group.UIDs)))
+		for _, uid := range group.UIDs {
+			dst = appendString(dst, uid)
+		}
+	}
+	return dst, nil
+}
+
 func encodePresenceEndpointsByTargetsResponseBinary(results []presenceRPCEndpointLookupResult) ([]byte, error) {
 	if len(results) > maxPresenceRPCCollectionLen {
 		return nil, fmt.Errorf("internal/access/node: presence endpoint results length exceeds limit")
 	}
-	dst := make([]byte, 0, 128)
+	size := len(presenceRPCResponseMagic) + uvarintLen(uint64(len(results)))
+	totalRoutes := 0
+	for _, result := range results {
+		status := result.Status
+		routes := result.Routes
+		if len(routes) > maxPresenceRPCCollectionLen || totalRoutes+len(routes) > maxPresenceRPCCollectionLen {
+			status = rpcStatusRejected
+			routes = nil
+		} else {
+			totalRoutes += len(routes)
+		}
+		size += stringFieldLen(status) + uvarintLen(uint64(len(routes)))
+		for _, route := range routes {
+			size += presenceRouteWireSize(route)
+		}
+	}
+	dst := make([]byte, 0, size)
 	dst = append(dst, presenceRPCResponseMagic[:]...)
 	dst = appendUvarint(dst, uint64(len(results)))
-	totalRoutes := 0
+	totalRoutes = 0
 	for _, result := range results {
 		status := result.Status
 		routes := result.Routes

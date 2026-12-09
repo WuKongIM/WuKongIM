@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/WuKongIM/WuKongIM/internal/contracts/onlinedelivery"
 	runtimedelivery "github.com/WuKongIM/WuKongIM/internal/runtime/delivery"
 )
 
@@ -137,5 +138,85 @@ func testDeliveryRoute(uid string, sessionID uint64) runtimedelivery.Route {
 		DeviceID:    "device-" + uid,
 		DeviceFlag:  1,
 		DeviceLevel: 2,
+	}
+}
+
+func TestOnlineDeliveryCodecByteParityAndMutationIsolation(t *testing.T) {
+	v1Legacy := testDeliveryPushCommand()
+	v1Online := onlineDeliveryPushFromLegacy(v1Legacy)
+
+	v2Legacy := testDeliveryPushCommand()
+	v2Legacy.Envelope.Setting = 0x35
+	v2Legacy.Envelope.Topic = "alerts"
+	v2Legacy.Envelope.Expire = 7200
+	v2Legacy.Envelope.ServerTimestampMS = 1700000123456
+	v2Legacy.Envelope.SyncOnce = true
+	v2Online := onlineDeliveryPushFromLegacy(v2Legacy)
+
+	for _, tc := range []struct {
+		name   string
+		legacy runtimedelivery.PushCommand
+		online onlinedelivery.OwnerPush
+	}{
+		{name: "v1", legacy: v1Legacy, online: v1Online},
+		{name: "v2", legacy: v2Legacy, online: v2Online},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantBytes, err := encodeDeliveryPushRequest(deliveryPushRequest{Command: tc.legacy})
+			if err != nil {
+				t.Fatalf("encodeDeliveryPushRequest() error = %v", err)
+			}
+			gotBytes, err := encodeOnlineDeliveryPushRequest(tc.online)
+			if err != nil {
+				t.Fatalf("encodeOnlineDeliveryPushRequest() error = %v", err)
+			}
+			if !bytes.Equal(gotBytes, wantBytes) {
+				t.Fatalf("online request wire bytes differ from legacy:\ngot:  %x\nwant: %x", gotBytes, wantBytes)
+			}
+			decoded, err := decodeOnlineDeliveryPushRequest(gotBytes)
+			if err != nil {
+				t.Fatalf("decodeOnlineDeliveryPushRequest() error = %v", err)
+			}
+			wantPush := tc.online.Clone()
+			if !reflect.DeepEqual(decoded, wantPush) {
+				t.Fatalf("decodeOnlineDeliveryPushRequest() = %#v, want %#v", decoded, wantPush)
+			}
+			clear(gotBytes)
+			if !reflect.DeepEqual(decoded, wantPush) {
+				t.Fatalf("decoded online request mutated after wire buffer cleared")
+			}
+		})
+	}
+
+	legacyResp := deliveryPushResponse{
+		Status: rpcStatusOK,
+		Result: runtimedelivery.PushResult{
+			Accepted:  []runtimedelivery.Route{testDeliveryRoute("u1", 101)},
+			Retryable: []runtimedelivery.Route{testDeliveryRoute("u2", 202)},
+			Dropped:   []runtimedelivery.Route{testDeliveryRoute("u3", 303)},
+		},
+	}
+	onlineResp := onlineDeliveryResultFromLegacy(legacyResp.Result)
+	wantRespBytes, err := encodeDeliveryPushResponse(legacyResp)
+	if err != nil {
+		t.Fatalf("encodeDeliveryPushResponse() error = %v", err)
+	}
+	gotRespBytes, err := encodeOnlineDeliveryPushResponse(rpcStatusOK, onlineResp)
+	if err != nil {
+		t.Fatalf("encodeOnlineDeliveryPushResponse() error = %v", err)
+	}
+	if !bytes.Equal(gotRespBytes, wantRespBytes) {
+		t.Fatalf("online response wire bytes differ from legacy:\ngot:  %x\nwant: %x", gotRespBytes, wantRespBytes)
+	}
+	status, decodedResp, err := decodeOnlineDeliveryPushResponse(gotRespBytes)
+	if err != nil {
+		t.Fatalf("decodeOnlineDeliveryPushResponse() error = %v", err)
+	}
+	if status != rpcStatusOK || !reflect.DeepEqual(decodedResp, onlineResp) {
+		t.Fatalf("decodeOnlineDeliveryPushResponse() = (%q, %#v), want (%q, %#v)", status, decodedResp, rpcStatusOK, onlineResp)
+	}
+	clear(gotRespBytes)
+	if !reflect.DeepEqual(decodedResp, onlineResp) {
+		t.Fatalf("decoded online response mutated after wire buffer cleared")
 	}
 }

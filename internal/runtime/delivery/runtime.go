@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	channelappendcontract "github.com/WuKongIM/WuKongIM/internal/contracts/channelappend"
 	"github.com/WuKongIM/WuKongIM/internal/contracts/onlinedelivery"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
@@ -31,12 +32,59 @@ const (
 	inlineOwnerPushDupLimit  = 256
 	inlineOwnerPushDupSlots  = 512
 	maxPooledOwnerPushRoutes = 512
+	maxPooledPlanResults     = 4096
+	maxPooledPlanRoutes      = 16384
 )
 
 type ownerRouteBucket struct {
 	nodeID uint64
 	count  int
 	offset int
+}
+
+type planProcessScratch struct {
+	results        []TargetPresenceResult
+	presenceRoutes []onlinedelivery.Route
+	ownerRoutes    []onlinedelivery.Route
+}
+
+var planProcessScratchPool = sync.Pool{
+	New: func() any {
+		return &planProcessScratch{}
+	},
+}
+
+func putPlanProcessScratch(s *planProcessScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.results) > maxPooledPlanResults {
+		s.results = nil
+	} else {
+		clear(s.results[:cap(s.results)])
+		s.results = s.results[:0]
+	}
+	if cap(s.presenceRoutes) > maxPooledPlanRoutes {
+		s.presenceRoutes = nil
+	} else {
+		clear(s.presenceRoutes[:cap(s.presenceRoutes)])
+		s.presenceRoutes = s.presenceRoutes[:0]
+	}
+	if cap(s.ownerRoutes) > maxPooledPlanRoutes {
+		s.ownerRoutes = nil
+	} else {
+		clear(s.ownerRoutes[:cap(s.ownerRoutes)])
+		s.ownerRoutes = s.ownerRoutes[:0]
+	}
+	planProcessScratchPool.Put(s)
+}
+
+func putOfflineDedupScratch(s *offlineDedupScratch) {
+	if s == nil {
+		return
+	}
+	s.reset()
+	offlineDedupPool.Put(s)
 }
 
 type offlineDedupScratch struct {
@@ -702,7 +750,15 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	if r.presence == nil {
 		return newPlanFailure(PlanFailurePhasePresence, plan, 0, 0, ErrPresenceResolverUnavailable)
 	}
-	resolved := r.presence.EndpointsByTargets(ctx, plan.Targets)
+	planScratch := planProcessScratchPool.Get().(*planProcessScratch)
+	defer putPlanProcessScratch(planScratch)
+	var resolved []TargetPresenceResult
+	if buffered, ok := r.presence.(TargetPresenceBufferResolver); ok {
+		resolved, planScratch.presenceRoutes = buffered.EndpointsByTargetsInto(ctx, plan.Targets, planScratch.results[:0], planScratch.presenceRoutes[:0])
+		planScratch.results = resolved
+	} else {
+		resolved = r.presence.EndpointsByTargets(ctx, plan.Targets)
+	}
 	var inlineOwners [inlineOwnerBuckets]ownerRouteBucket
 	inlineOwnerCount := 0
 	var overflowOwners []ownerRouteBucket
@@ -715,10 +771,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	if plan.Mode == onlinedelivery.ModeDurable && r.offlineRecipientsObserver != nil {
 		offlineDedup = offlineDedupPool.Get().(*offlineDedupScratch)
 		offlineSelfSuppressUID = agentGroupOfflineSelfSuppressUID(plan)
-		defer func() {
-			offlineDedup.reset()
-			offlineDedupPool.Put(offlineDedup)
-		}()
+		defer putOfflineDedupScratch(offlineDedup)
 	}
 	for i, target := range plan.Targets {
 		if i >= len(resolved) {
@@ -787,7 +840,11 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		if len(plan.Targets) == 1 && len(resolved) > 0 && resolved[0].Err == nil && totalRoutes == len(resolved[0].Routes) {
 			routes = resolved[0].Routes[:totalRoutes:totalRoutes]
 		} else {
-			routes = make([]onlinedelivery.Route, 0, totalRoutes)
+			if cap(planScratch.ownerRoutes) >= totalRoutes {
+				routes = planScratch.ownerRoutes[:0]
+			} else {
+				routes = make([]onlinedelivery.Route, 0, totalRoutes)
+			}
 			for i := range plan.Targets {
 				if i >= len(resolved) || resolved[i].Err != nil {
 					continue
@@ -799,6 +856,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 					routes = append(routes, route)
 				}
 			}
+			planScratch.ownerRoutes = routes
 		}
 		if sample := r.runOwnerBatches(ctx, plan, resolved, bucket.nodeID, routes); sample.Err != nil && firstErr == nil {
 			firstErr = &planFailureError{sample: sample}
@@ -813,7 +871,13 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		multiOwners = make([]ownerRouteBucket, inlineOwnerCount)
 		copy(multiOwners, inlineOwners[:inlineOwnerCount])
 	}
-	routeBacking := make([]onlinedelivery.Route, totalRoutes)
+	var routeBacking []onlinedelivery.Route
+	if cap(planScratch.ownerRoutes) >= totalRoutes {
+		routeBacking = planScratch.ownerRoutes[:totalRoutes]
+	} else {
+		routeBacking = make([]onlinedelivery.Route, totalRoutes)
+		planScratch.ownerRoutes = routeBacking
+	}
 	nextOffset := 0
 	for idx := range multiOwners {
 		multiOwners[idx].offset = nextOffset
@@ -1067,7 +1131,7 @@ func firstOwnerPushRoute(push onlinedelivery.OwnerPush) onlinedelivery.Route {
 // owner seam while containing remote adapter panics as retryable failures.
 func (r *Runtime) routeOwnerPush(ctx context.Context, push onlinedelivery.OwnerPush) (result onlinedelivery.OwnerPushResult, err error) {
 	if push.OwnerNodeID == r.localNodeID {
-		return r.pushOwnerLocal(ctx, push)
+		return r.pushOwnerLocal(ctx, push, false)
 	}
 	return r.pushOwnerRemote(ctx, push)
 }
@@ -1083,7 +1147,7 @@ func (r *Runtime) pushOwnerRemote(ctx context.Context, push onlinedelivery.Owner
 		if err != nil && len(push.Routes) > 0 {
 			failure = OwnerPushFailureSample{Err: err, Route: push.Routes[0]}
 		}
-		r.observeOwnerPushResult(push, result, err, failure, started)
+		r.observeOwnerPushCounts(push, len(result.Accepted), len(result.Retryable), len(result.Dropped), err, failure, started)
 	}()
 	if r.remoteOwnerPusher == nil {
 		return onlinedelivery.OwnerPushResult{Retryable: append([]onlinedelivery.Route(nil), push.Routes...)}, nil
@@ -1107,17 +1171,21 @@ func (r *Runtime) PushOwner(ctx context.Context, push onlinedelivery.OwnerPush) 
 	r.ownerPushes.Add(1)
 	r.mu.Unlock()
 	defer r.ownerPushes.Done()
-	return r.pushOwnerLocal(ctx, push)
+	return r.pushOwnerLocal(ctx, push, true)
 }
 
 // pushOwnerLocal owns the complete reserve-write-finish-or-rollback ACK
 // transaction and never exposes reservation tokens to the session adapter.
-func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerPush) (result onlinedelivery.OwnerPushResult, err error) {
+// When collectOutcomeRoutes is false (internal local plan execution), accepted
+// and dropped route slices are omitted while exact counts remain observed.
+func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerPush, collectOutcomeRoutes bool) (result onlinedelivery.OwnerPushResult, err error) {
 	started := time.Now()
 	var recoveryPending []PendingRecvAck
 	var recoveryTokens []AckBindToken
 	var failure OwnerPushFailureSample
 	var scratch *ownerPushScratch
+	acceptedCount := 0
+	droppedCount := 0
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			for i := range recoveryPending {
@@ -1127,12 +1195,14 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 			}
 			result = onlinedelivery.OwnerPushResult{Retryable: append([]onlinedelivery.Route(nil), push.Routes...)}
 			err = ErrOwnerPushPanic
+			acceptedCount = 0
+			droppedCount = 0
 			if len(push.Routes) > 0 {
 				failure = OwnerPushFailureSample{Err: err, Route: push.Routes[0]}
 			}
 		}
 		putOwnerPushScratch(scratch)
-		r.observeOwnerPushResult(push, result, err, failure, started)
+		r.observeOwnerPushCounts(push, acceptedCount, len(result.Retryable), droppedCount, err, failure, started)
 	}()
 	if r.localNodeID == 0 || push.OwnerNodeID == 0 || push.OwnerNodeID != r.localNodeID {
 		return onlinedelivery.OwnerPushResult{}, ErrOwnerPushNotLocal
@@ -1170,8 +1240,14 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 	recoveryPending = pendings
 	recoveryTokens = bind.Tokens
 	acceptedIndexes := scratch.acceptedIndexes
-	if bind.Bound > 0 {
+	if collectOutcomeRoutes && bind.Bound > 0 {
 		result.Accepted = make([]onlinedelivery.Route, 0, bind.Bound)
+	}
+	var preparedWriter PreparedEventSessionWriter
+	if r.sessionWriter != nil && routeCount > 1 && bind.Bound > 0 {
+		if preparer, ok := r.sessionWriter.(PreparedSessionWriter); ok {
+			preparedWriter = prepareEventSafely(preparer, push.Event)
+		}
 	}
 	rollbackCount := 0
 	for i, route := range push.Routes {
@@ -1185,7 +1261,10 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 		}
 		pending := pendings[i]
 		if pending.UID == "" || i >= len(bind.Tokens) || !bind.Tokens[i].Valid() {
-			result.Dropped = append(result.Dropped, route)
+			droppedCount++
+			if collectOutcomeRoutes {
+				result.Dropped = append(result.Dropped, route)
+			}
 			setOwnerPushFailure(&failure, route, ErrInvalidPlan)
 			continue
 		}
@@ -1200,7 +1279,10 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 			}
 			refreshed := r.bindPendingAckResult(pending)
 			if !refreshed.Bound {
-				result.Dropped = append(result.Dropped, route)
+				droppedCount++
+				if collectOutcomeRoutes {
+					result.Dropped = append(result.Dropped, route)
+				}
 				setOwnerPushFailure(&failure, route, ErrInvalidPlan)
 				continue
 			}
@@ -1208,13 +1290,18 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 			bind.Tokens[i] = token
 		}
 		writeResult := SessionWriteResult{Disposition: SessionWriteRetryable, Err: ErrSessionWriterUnavailable}
-		if r.sessionWriter != nil {
+		if preparedWriter != nil {
+			writeResult = writePreparedSessionSafely(ctx, preparedWriter, route)
+		} else if r.sessionWriter != nil {
 			writeResult = r.writeSessionSafely(ctx, LocalSessionWrite{Event: push.Event, Route: route})
 		}
 		switch writeResult.Disposition {
 		case SessionWriteAccepted:
 			acceptedIndexes = append(acceptedIndexes, i)
-			result.Accepted = append(result.Accepted, route)
+			acceptedCount++
+			if collectOutcomeRoutes {
+				result.Accepted = append(result.Accepted, route)
+			}
 		case SessionWriteRetryable:
 			if r.rollbackPendingAck(pending, token) {
 				rollbackCount++
@@ -1225,7 +1312,10 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 			if r.rollbackPendingAck(pending, token) {
 				rollbackCount++
 			}
-			result.Dropped = append(result.Dropped, route)
+			droppedCount++
+			if collectOutcomeRoutes {
+				result.Dropped = append(result.Dropped, route)
+			}
 			setOwnerPushFailure(&failure, route, writeResult.Err)
 		}
 	}
@@ -1235,30 +1325,31 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 	return result, nil
 }
 
-func (r *Runtime) observeOwnerPushResult(
+func (r *Runtime) observeOwnerPushCounts(
 	push onlinedelivery.OwnerPush,
-	result onlinedelivery.OwnerPushResult,
+	accepted int,
+	retryable int,
+	dropped int,
 	err error,
 	failure OwnerPushFailureSample,
 	started time.Time,
 ) {
 	label := ObservationResultOK
-	retryable := len(result.Retryable)
 	if err != nil {
 		label = ObservationResultError
 		retryable = len(push.Routes)
 	} else if retryable > 0 {
 		label = ObservationResultRetryable
-	} else if len(result.Dropped) > 0 {
+	} else if dropped > 0 {
 		label = ObservationResultDropped
 	}
 	r.observeOwnerPush(OwnerPushEvent{
 		OwnerNodeID: push.OwnerNodeID,
 		Result:      label,
 		Routes:      len(push.Routes),
-		Accepted:    len(result.Accepted),
+		Accepted:    accepted,
 		Retryable:   retryable,
-		Dropped:     len(result.Dropped),
+		Dropped:     dropped,
 		Duration:    positiveRuntimeDuration(time.Since(started)),
 		Failure:     failure,
 	})
@@ -1281,21 +1372,39 @@ func (r *Runtime) writeSessionSafely(ctx context.Context, write LocalSessionWrit
 	return r.sessionWriter.WriteSession(ctx, write)
 }
 
+func prepareEventSafely(preparer PreparedSessionWriter, event channelappendcontract.CommittedEnvelope) (writer PreparedEventSessionWriter) {
+	defer func() {
+		if recover() != nil {
+			writer = nil
+		}
+	}()
+	return preparer.PrepareEvent(event)
+}
+
+func writePreparedSessionSafely(ctx context.Context, writer PreparedEventSessionWriter, route onlinedelivery.Route) (result SessionWriteResult) {
+	defer func() {
+		if recover() != nil {
+			result = SessionWriteResult{Disposition: SessionWriteRetryable, Err: ErrOwnerPushPanic}
+		}
+	}()
+	return writer.WriteRoute(ctx, route)
+}
+
 // Recvack clears one exact pending identity and ignores unknown feedback.
 func (r *Runtime) Recvack(_ context.Context, cmd Recvack) error {
 	if r == nil || r.acks == nil {
 		return nil
 	}
-	r.ackMu.Lock()
-	defer r.ackMu.Unlock()
 	_, ok := r.acks.Ack(cmd)
-	result := DeliveryAckResultMiss
-	changed := 0
-	if ok {
-		result = DeliveryAckResultOK
-		changed = 1
+	if r.ackObserver != nil {
+		result := DeliveryAckResultMiss
+		changed := 0
+		if ok {
+			result = DeliveryAckResultOK
+			changed = 1
+		}
+		r.observeAckLocked(DeliveryAckActionAck, result, changed)
 	}
-	r.observeAck(DeliveryAckActionAck, result, changed)
 	return nil
 }
 
@@ -1304,43 +1413,43 @@ func (r *Runtime) SessionClosed(_ context.Context, cmd SessionClosed) error {
 	if r == nil || r.acks == nil {
 		return nil
 	}
-	r.ackMu.Lock()
-	defer r.ackMu.Unlock()
 	removed := r.acks.SessionClosed(cmd.UID, cmd.SessionID)
-	result := DeliveryAckResultNoop
-	if len(removed) > 0 {
-		result = DeliveryAckResultOK
+	if r.ackObserver != nil {
+		result := DeliveryAckResultNoop
+		if len(removed) > 0 {
+			result = DeliveryAckResultOK
+		}
+		r.observeAckLocked(DeliveryAckActionSessionClosed, result, len(removed))
 	}
-	r.observeAck(DeliveryAckActionSessionClosed, result, len(removed))
 	return nil
 }
 
 func (r *Runtime) bindPendingAckResult(pending PendingRecvAck) AckBindResult {
-	r.ackMu.Lock()
-	defer r.ackMu.Unlock()
 	result := r.acks.BindResult(pending)
-	label := DeliveryAckResultRejected
-	changed := 0
-	if result.Bound {
-		label = DeliveryAckResultOK
-		if result.Added {
-			changed = 1
+	if r.ackObserver != nil {
+		label := DeliveryAckResultRejected
+		changed := 0
+		if result.Bound {
+			label = DeliveryAckResultOK
+			if result.Added {
+				changed = 1
+			}
 		}
+		r.observeAckLocked(DeliveryAckActionBind, label, changed)
 	}
-	r.observeAck(DeliveryAckActionBind, label, changed)
 	return result
 }
 
 func (r *Runtime) bindPendingAckBatchInto(pending []PendingRecvAck, tokens []AckBindToken) AckBindBatchResult {
 	started := time.Now()
-	r.ackMu.Lock()
 	result := r.acks.bindBatchInto(pending, tokens)
-	label := DeliveryAckResultRejected
-	if result.Bound > 0 {
-		label = DeliveryAckResultOK
+	if r.ackObserver != nil {
+		label := DeliveryAckResultRejected
+		if result.Bound > 0 {
+			label = DeliveryAckResultOK
+		}
+		r.observeAckLocked(DeliveryAckActionBind, label, result.Added)
 	}
-	r.observeAck(DeliveryAckActionBind, label, result.Added)
-	r.ackMu.Unlock()
 	rejected := len(pending) - result.Bound
 	r.observeAckBatch(AckBatchEvent{
 		Phase: DeliveryAckBatchPhaseBind, Outcome: bindAckBatchOutcome(result.Bound, rejected),
@@ -1351,18 +1460,18 @@ func (r *Runtime) bindPendingAckBatchInto(pending []PendingRecvAck, tokens []Ack
 }
 
 func (r *Runtime) rollbackPendingAck(pending PendingRecvAck, token AckBindToken) bool {
-	r.ackMu.Lock()
-	defer r.ackMu.Unlock()
 	result := r.acks.CancelBind(pending, token)
-	label := DeliveryAckResultMiss
-	changed := 0
-	if result.Canceled {
-		label = DeliveryAckResultOK
-		if result.Removed {
-			changed = 1
+	if r.ackObserver != nil {
+		label := DeliveryAckResultMiss
+		changed := 0
+		if result.Canceled {
+			label = DeliveryAckResultOK
+			if result.Removed {
+				changed = 1
+			}
 		}
+		r.observeAckLocked(DeliveryAckActionRollback, label, changed)
 	}
-	r.observeAck(DeliveryAckActionRollback, label, changed)
 	return result.Canceled
 }
 
@@ -1420,14 +1529,14 @@ func finishAckBatchOutcome(finished, selected, rejected, rollback int) string {
 }
 
 func (r *Runtime) expirePendingAcks() []PendingRecvAck {
-	r.ackMu.Lock()
-	defer r.ackMu.Unlock()
 	removed := r.acks.Expire(r.pendingAckTTL)
-	label := DeliveryAckResultNoop
-	if len(removed) > 0 {
-		label = DeliveryAckResultOK
+	if r.ackObserver != nil {
+		label := DeliveryAckResultNoop
+		if len(removed) > 0 {
+			label = DeliveryAckResultOK
+		}
+		r.observeAckLocked(DeliveryAckActionExpire, label, len(removed))
 	}
-	r.observeAck(DeliveryAckActionExpire, label, len(removed))
 	return removed
 }
 
@@ -1454,6 +1563,15 @@ func (r *Runtime) PendingAckCount() int {
 		return 0
 	}
 	return r.acks.PendingCount()
+}
+
+func (r *Runtime) observeAckLocked(action, result string, changed int) {
+	if r.ackObserver == nil {
+		return
+	}
+	r.ackMu.Lock()
+	r.observeAck(action, result, changed)
+	r.ackMu.Unlock()
 }
 
 func (r *Runtime) observeAck(action, result string, changed int) {

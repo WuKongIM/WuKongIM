@@ -13,6 +13,12 @@ type TargetBatchAuthorityClient interface {
 	EndpointsByTargets(context.Context, []EndpointLookupGroup) []EndpointLookupResult
 }
 
+// TargetBatchBufferAuthorityClient optionally resolves exact-target endpoint groups
+// into caller-supplied result and route backing slices to avoid temporary allocations.
+type TargetBatchBufferAuthorityClient interface {
+	EndpointsByTargetsInto(context.Context, []EndpointLookupGroup, []EndpointLookupResult, []Route) ([]EndpointLookupResult, []Route)
+}
+
 // EndpointsByUID returns authoritative online routes for one UID.
 func (a *App) EndpointsByUID(ctx context.Context, uid string) ([]Route, error) {
 	if ctx == nil {
@@ -79,4 +85,34 @@ func (a *App) EndpointsByTargets(ctx context.Context, groups []EndpointLookupGro
 		}
 	}
 	return results
+}
+
+// EndpointsByTargetsInto resolves exact-target endpoint groups while reusing
+// caller-supplied result and route backing buffers when supported by the authority.
+func (a *App) EndpointsByTargetsInto(
+	ctx context.Context,
+	groups []EndpointLookupGroup,
+	dstResults []EndpointLookupResult,
+	dstRoutes []Route,
+) ([]EndpointLookupResult, []Route) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if a.authority == nil {
+		var results []EndpointLookupResult
+		if cap(dstResults) >= len(groups) {
+			results = dstResults[:len(groups)]
+			clear(results)
+		} else {
+			results = make([]EndpointLookupResult, len(groups))
+		}
+		for i := range results {
+			results[i].Err = ErrAuthorityUnavailable
+		}
+		return results, dstRoutes[:0]
+	}
+	if buffered, ok := a.authority.(TargetBatchBufferAuthorityClient); ok {
+		return buffered.EndpointsByTargetsInto(ctx, groups, dstResults, dstRoutes)
+	}
+	return a.EndpointsByTargets(ctx, groups), dstRoutes
 }
