@@ -137,6 +137,8 @@ type App struct {
 	webhookOffline channelappend.OfflineRecipientsObserver
 	// webhookPresence adapts owner-local online status transitions into webhook events.
 	webhookPresence presence.OnlineStatusObserver
+	// webhookAgentLoop adapts rate-limited AgentGroup anti-loop soft-freeze alerts into webhook events.
+	webhookAgentLoop channelappend.AgentLoopAlertObserver
 	// plugins exposes v2 plugin lifecycle and hook usecases.
 	plugins       *pluginusecase.App
 	channels      *channelusecase.App

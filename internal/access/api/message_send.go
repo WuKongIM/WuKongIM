@@ -9,9 +9,18 @@ import (
 	messageusecase "github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
+
+type agentRoutingRequest struct {
+	WakeUIDs       []string `json:"wake_uids,omitempty"`
+	WakeAll        bool     `json:"wake_all,omitempty"`
+	TraceID        string   `json:"trace_id,omitempty"`
+	CausationMsgID string   `json:"causation_msg_id,omitempty"`
+	HopDepth       uint16   `json:"hop_depth,omitempty"`
+}
 
 type sendMessageRequest struct {
 	FromUID             string                   `json:"from_uid"`
@@ -29,6 +38,7 @@ type sendMessageRequest struct {
 	Header              sendMessageHeaderRequest `json:"header"`
 	NoPersist           int                      `json:"no_persist"`
 	SyncOnce            int                      `json:"sync_once"`
+	AgentRouting        *agentRoutingRequest     `json:"agent_routing,omitempty"`
 }
 
 type sendMessageHeaderRequest struct {
@@ -128,7 +138,7 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 	channelType := req.ChannelType
 	if req.ThreadRootMessageID != "" {
 		threadRootRaw := strings.TrimSpace(req.ThreadRootMessageID)
-		if requestScoped || syncOnce || channelType == frame.ChannelTypeThread || (channelType != frame.ChannelTypePerson && channelType != frame.ChannelTypeGroup) {
+		if requestScoped || syncOnce || channelType == frame.ChannelTypeThread || (channelType != frame.ChannelTypePerson && channelType != frame.ChannelTypeGroup && channelType != frame.ChannelTypeAgentGroup) {
 			writeSendJSONError(c, http.StatusBadRequest, "invalid request")
 			return
 		}
@@ -149,6 +159,30 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 		channelID = encoded
 		channelType = frame.ChannelTypeThread
 	}
+	var pubMeta []byte
+	if req.AgentRouting != nil {
+		var causationID uint64
+		if raw := strings.TrimSpace(req.AgentRouting.CausationMsgID); raw != "" {
+			parsedID, ok := runtimechannelid.ParseStrictPositiveUint64(raw)
+			if !ok {
+				writeSendJSONError(c, http.StatusBadRequest, "invalid agent_routing")
+				return
+			}
+			causationID = parsedID
+		}
+		encodedMeta, metaErr := publication.EncodeAgentRouting(publication.AgentRouting{
+			WakeUIDs:       req.AgentRouting.WakeUIDs,
+			WakeAll:        req.AgentRouting.WakeAll,
+			TraceID:        req.AgentRouting.TraceID,
+			CausationMsgID: causationID,
+			HopDepth:       req.AgentRouting.HopDepth,
+		})
+		if metaErr != nil {
+			writeSendJSONError(c, http.StatusBadRequest, "invalid agent_routing")
+			return
+		}
+		pubMeta = encodedMeta
+	}
 	cmd := messageusecase.SendCommand{
 		TraceID:                traceCtx.TraceID,
 		FromUID:                req.FromUID,
@@ -160,11 +194,13 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 		Topic:                  req.Topic,
 		Expire:                 req.Expire,
 		Payload:                payload,
+		PublicationMetadata:    pubMeta,
 		NoPersist:              noPersist,
 		RedDot:                 req.Header.RedDot != 0,
 		SyncOnce:               syncOnce,
 		NormalizePersonChannel: channelType == frame.ChannelTypePerson || channelType == frame.ChannelTypeThread,
 		ProtocolVersion:        frame.LatestVersion,
+		EntryTrust:             messageusecase.EntryTrustTrustedHTTP,
 	}
 	if requestScoped {
 		cmd.ChannelID = ""

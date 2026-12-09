@@ -29,6 +29,35 @@ type webhookPresenceObserver struct {
 	runtime webhookEventRuntime
 }
 
+type agentLoopLimitWebhookRuntime interface {
+	AgentLoopLimit(context.Context, runtimewebhook.AgentLoopLimit)
+}
+
+type agentLoopLimitWebhookObserver struct {
+	runtime agentLoopLimitWebhookRuntime
+}
+
+// ObserveAgentLoopLimitAlert forwards a rate-limited AgentGroup anti-loop soft-freeze alert
+// into the opt-in webhook runtime.
+func (o agentLoopLimitWebhookObserver) ObserveAgentLoopLimitAlert(ctx context.Context, alert channelappend.AgentLoopLimitAlert) {
+	if o.runtime == nil {
+		return
+	}
+	o.runtime.AgentLoopLimit(ctx, runtimewebhook.AgentLoopLimit{
+		ChannelID:                alert.ChannelID,
+		ChannelType:              alert.ChannelType,
+		ParentChannelID:          alert.ParentChannelID,
+		ParentChannelType:        alert.ParentChannelType,
+		FromUID:                  alert.FromUID,
+		ConsecutiveAgentTurns:    alert.ConsecutiveAgentTurns,
+		EffectiveHop:             alert.EffectiveHop,
+		MaxConsecutiveAgentTurns: alert.MaxConsecutiveAgentTurns,
+		MaxHopDepth:              alert.MaxHopDepth,
+		TraceID:                  alert.TraceID,
+		OccurredAtMS:             alert.OccurredAtMS,
+	})
+}
+
 type composedPersistAfterEnqueuer struct {
 	left  channelappend.PersistAfterEnqueuer
 	right channelappend.PersistAfterEnqueuer
@@ -78,6 +107,7 @@ func (a *App) wireWebhook() error {
 	a.webhookNotify = webhookNotifyEnqueuer{runtime: runtime}
 	a.webhookOffline = webhookOfflineObserver{runtime: runtime, uidBatchSize: a.cfg.Webhook.OfflineUIDBatchSize}
 	a.webhookPresence = webhookPresenceObserver{runtime: runtime}
+	a.webhookAgentLoop = agentLoopLimitWebhookObserver{runtime: runtime}
 	return nil
 }
 

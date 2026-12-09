@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	channelusecase "github.com/WuKongIM/WuKongIM/internal/usecase/channel"
 	managementusecase "github.com/WuKongIM/WuKongIM/internal/usecase/management"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/wklog"
@@ -430,7 +431,15 @@ func writeBusinessChannelListError(c *gin.Context, err error) {
 
 func writeBusinessChannelError(c *gin.Context, err error) {
 	switch {
-	case errors.Is(err, metadb.ErrInvalidArgument):
+	case errors.Is(err, channelusecase.ErrAgentGroupMemberLimitExceeded):
+		jsonError(c, http.StatusUnprocessableEntity, "member_limit_exceeded", err.Error())
+	case errors.Is(err, channelusecase.ErrAgentGroupActorKindImmutable):
+		jsonError(c, http.StatusConflict, "actor_kind_immutable", err.Error())
+	case errors.Is(err, channelusecase.ErrAgentGroupMemberNotFound):
+		jsonError(c, http.StatusNotFound, "member_not_found", err.Error())
+	case errors.Is(err, channelusecase.ErrAgentGroupInvalidPolicy),
+		errors.Is(err, channelusecase.ErrAgentGroupLargeUnsupported),
+		errors.Is(err, metadb.ErrInvalidArgument):
 		jsonError(c, http.StatusBadRequest, "bad_request", "invalid business channel request")
 	case errors.Is(err, metadb.ErrNotFound):
 		jsonError(c, http.StatusNotFound, "not_found", "channel not found")

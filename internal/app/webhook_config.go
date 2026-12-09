@@ -37,6 +37,7 @@ func supportedWebhookEvents() []string {
 		runtimewebhook.EventMsgOffline,
 		runtimewebhook.EventUserOnlineStatus,
 		runtimewebhook.EventUserSessionStatus,
+		runtimewebhook.EventAgentLoopLimit,
 	}
 }
 

@@ -1966,6 +1966,100 @@
       "title": "Send permission cohort memory credits",
       "type": "timeseries",
       "description": "Conservative retained-input/result/index memory credits, limited to 16 MiB per ingress Store. These are neither allocator bytes nor receiver undecoded queue bytes."
+    },
+    {
+      "datasource": "Prometheus",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "mappings": [],
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 113
+      },
+      "id": 45,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node_name, scope, outcome) (rate(wukongim_agent_group_delivery_recipients_total{node_name=~\"$node_name\"}[$__rate_interval]))",
+          "legendFormat": "delivery {{node_name}} {{scope}} {{outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (node_name, outcome) (rate(wukongim_agent_group_stream_finish_wakeups_total{node_name=~\"$node_name\"}[$__rate_interval]))",
+          "legendFormat": "stream.finish {{node_name}} {{outcome}}"
+        }
+      ],
+      "title": "AgentGroup selective wakeup & stream finish rate",
+      "type": "timeseries",
+      "description": "Low-cardinality selective wakeup delivery outcomes and deferred stream.finish handoff wakeup rates across AgentGroup (12) and derived Thread (t1/12/...) channels."
+    },
+    {
+      "datasource": "Prometheus",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "mappings": [],
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 113
+      },
+      "id": 46,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node_name, scope, reason) (rate(wukongim_agent_group_loop_rejections_total{node_name=~\"$node_name\"}[$__rate_interval]))",
+          "legendFormat": "loop reject {{node_name}} {{scope}} {{reason}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (node_name, result) (rate(wukongim_agent_group_loop_guard_rebuilds_total{node_name=~\"$node_name\"}[$__rate_interval]))",
+          "legendFormat": "guard rebuild {{node_name}} {{result}}"
+        }
+      ],
+      "title": "AgentGroup anti-loop rejections & guard rebuilds",
+      "type": "timeseries",
+      "description": "Low-cardinality AgentGroup (12) and Thread (t1/12/...) anti-loop soft-freeze rejections and cold/failover <=64-record tail rebuild rates."
     }
   ],
   "refresh": "10s",

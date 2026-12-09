@@ -532,8 +532,8 @@ var schemaHelp = map[string]fieldHelp{
 		ZH: "可选共享密钥，配置非空后为出站 Webhook 附带 HMAC-SHA256 签名请求头（X-WK-Timestamp、X-WK-Signature）；留空关闭签名。配置快照与诊断输出脱敏。",
 	},
 	"webhook.focus_events": {
-		EN: "Limits delivery to these names: msg.notify, msg.offline, user.onlinestatus, or opt-in user.session.status; an empty list selects the three default events (msg.notify, msg.offline, user.onlinestatus) and keeps user.session.status disabled until explicitly listed.",
-		ZH: "只投递这些事件名；支持 msg.notify、msg.offline、user.onlinestatus 以及显式启用的 user.session.status。空列表默认启用前三个兼容事件，不会自动投递 user.session.status。",
+		EN: "Limits delivery to these names: msg.notify, msg.offline, user.onlinestatus, or opt-in user.session.status and agent.loop_limit; an empty list selects the three default events (msg.notify, msg.offline, user.onlinestatus) and keeps opt-in events disabled until explicitly listed.",
+		ZH: "只投递这些事件名；支持 msg.notify、msg.offline、user.onlinestatus 以及显式启用的 user.session.status 和 agent.loop_limit。空列表默认启用前三个兼容事件，不会自动投递显式启用事件。",
 	},
 	"webhook.queue_size": {
 		EN: "Maximum webhook events queued in memory before worker execution; 0 uses 1024.",

@@ -38,6 +38,18 @@ _Avoid_: Group membership, user-channel membership
 The responsibility to preserve and deliver a qualifying message for a valid MQTT Subscription until completion, expiry, permission revocation, or explicit session termination. Ordinary Channel history retention does not by itself discharge this responsibility.
 _Avoid_: History visibility, unread count, read receipt
 
+**AgentGroup**:
+A human-and-agent collaborative Channel (`channel_type = 12`, capped at 1,024 members, never large-group mode) whose members carry orthogonal per-channel attributes (`actor_kind`, `wake_mode`, `read_only`) and support derived Threads (`t1/12/...`), Selective Wakeup, and anti-loop Chain Guards.
+_Avoid_: Bot group, large agent group, global agent user type
+
+**Selective Wakeup**:
+Online delivery and offline webhook filtering in an AgentGroup (`12`) or derived Thread (`t1/12/...`) that pushes every committed message to `always`-mode members (excluding `coordinator` auto-wakeup in threads) while waking `targeted`-mode members only when named in `agent_routing.wake_uids` or authorized `wake_all`.
+_Avoid_: Mention filter, message suppression, access control
+
+**Chain Guard**:
+A Leader-local O(1) anti-loop limiter on an AgentGroup (`12`) or derived Thread (`t1/12/...`) that tracks consecutive durable agent turns and authoritative causal hop depth, soft-freezing further agent sends with `ReasonAgentLoopLimitExceeded` (31) until a human sends a durable message.
+_Avoid_: Hard channel ban, global rate limiter
+
 ### Cloud Simulation
 
 **Simulation Run**:

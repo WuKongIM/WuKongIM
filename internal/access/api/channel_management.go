@@ -1,38 +1,97 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
 	channelusecase "github.com/WuKongIM/WuKongIM/internal/usecase/channel"
+	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 	"github.com/gin-gonic/gin"
 )
 
+type agentGroupChannelUsecase interface {
+	UpdateAgentGroupMemberAttributes(ctx context.Context, cmd channelusecase.AgentGroupMemberAttrUpdateCommand) error
+	ListAgentGroupMembersPage(ctx context.Context, query channelusecase.AgentGroupMembersPageQuery) (channelusecase.AgentGroupMembersPageResult, error)
+}
+
+type agentGroupPolicyRequest struct {
+	MaxConsecutiveAgentTurns *uint16 `json:"max_consecutive_agent_turns,omitempty"`
+	MaxHopDepth              *uint16 `json:"max_hop_depth,omitempty"`
+}
+
+type agentGroupMemberSpecRequest struct {
+	UID       string `json:"uid"`
+	Role      string `json:"role,omitempty"`
+	ActorKind string `json:"actor_kind,omitempty"`
+	WakeMode  string `json:"wake_mode,omitempty"`
+	ReadOnly  *bool  `json:"read_only,omitempty"`
+}
+
 type channelInfoRequest struct {
-	ChannelID     string `json:"channel_id"`
-	ChannelType   uint8  `json:"channel_type"`
-	Large         int    `json:"large"`
-	Ban           int    `json:"ban"`
-	Disband       int    `json:"disband"`
-	SendBan       *int   `json:"send_ban"`
-	AllowStranger int    `json:"allow_stranger"`
+	ChannelID        string                   `json:"channel_id"`
+	ChannelType      uint8                    `json:"channel_type"`
+	Large            int                      `json:"large"`
+	Ban              int                      `json:"ban"`
+	Disband          int                      `json:"disband"`
+	SendBan          *int                     `json:"send_ban"`
+	AllowStranger    int                      `json:"allow_stranger"`
+	AgentGroupPolicy *agentGroupPolicyRequest `json:"agent_group_policy,omitempty"`
 }
 
 type channelUpsertRequest struct {
 	channelInfoRequest
-	Reset       int      `json:"reset"`
-	Subscribers []string `json:"subscribers"`
+	Reset       int                           `json:"reset"`
+	Subscribers []string                      `json:"subscribers"`
+	MemberSpecs []agentGroupMemberSpecRequest `json:"member_specs,omitempty"`
 }
 
 type channelSubscriberRequest struct {
-	ChannelID      string   `json:"channel_id"`
-	ChannelType    uint8    `json:"channel_type"`
-	Reset          int      `json:"reset"`
-	TempSubscriber int      `json:"temp_subscriber"`
-	Subscribers    []string `json:"subscribers"`
+	ChannelID      string                        `json:"channel_id"`
+	ChannelType    uint8                         `json:"channel_type"`
+	Reset          int                           `json:"reset"`
+	TempSubscriber int                           `json:"temp_subscriber"`
+	Subscribers    []string                      `json:"subscribers"`
+	MemberSpecs    []agentGroupMemberSpecRequest `json:"member_specs,omitempty"`
+}
+
+type channelMemberAttrUpdateItemRequest struct {
+	UID       string `json:"uid"`
+	ActorKind string `json:"actor_kind,omitempty"`
+	WakeMode  string `json:"wake_mode,omitempty"`
+	ReadOnly  *bool  `json:"read_only,omitempty"`
+}
+
+type channelMemberAttributesRequest struct {
+	ChannelID   string                               `json:"channel_id"`
+	ChannelType uint8                                `json:"channel_type"`
+	Updates     []channelMemberAttrUpdateItemRequest `json:"updates"`
+}
+
+type agentGroupPolicyResponse struct {
+	MaxConsecutiveAgentTurns uint16 `json:"max_consecutive_agent_turns"`
+	MaxHopDepth              uint16 `json:"max_hop_depth"`
+	PolicyVersion            uint64 `json:"policy_version"`
+}
+
+type agentGroupMemberResponse struct {
+	UID         string `json:"uid"`
+	ActorKind   string `json:"actor_kind"`
+	WakeMode    string `json:"wake_mode"`
+	ReadOnly    bool   `json:"read_only"`
+	AttrVersion uint64 `json:"attr_version"`
+}
+
+type channelMembersPageResponse struct {
+	ChannelID        string                     `json:"channel_id"`
+	ChannelType      uint8                      `json:"channel_type"`
+	AgentGroupPolicy agentGroupPolicyResponse   `json:"agent_group_policy"`
+	Members          []agentGroupMemberResponse `json:"members"`
+	NextCursor       string                     `json:"next_cursor"`
+	HasMore          bool                       `json:"has_more"`
 }
 
 type tmpChannelSubscriberRequest struct {
@@ -61,6 +120,8 @@ func (s *Server) registerChannelRoutes() {
 	s.engine.POST("/channel/subscriber_add", s.handleChannelSubscriberAdd)
 	s.engine.POST("/channel/subscriber_remove", s.handleChannelSubscriberRemove)
 	s.engine.POST("/channel/subscriber_remove_all", s.handleChannelSubscriberRemoveAll)
+	s.engine.POST("/channel/member_attributes", s.handleChannelMemberAttributes)
+	s.engine.GET("/channel/members", s.handleChannelMembersGet)
 	s.engine.POST("/tmpchannel/subscriber_set", s.handleTmpChannelSubscriberSet)
 	s.engine.POST("/channel/blacklist_add", s.handleChannelDenylistAdd)
 	s.engine.POST("/channel/blacklist_set", s.handleChannelDenylistSet)
@@ -90,10 +151,11 @@ func (s *Server) handleChannelUpsert(c *gin.Context) {
 		writeJSONError(c, err.Error())
 		return
 	}
-	writeMutationResult(c, s.channels.Upsert(sendBanManagementContext(c), channelusecase.UpsertCommand{
+	writeChannelMutationResult(c, s.channels.Upsert(sendBanManagementContext(c), channelusecase.UpsertCommand{
 		Info:        req.toInfo(),
 		Reset:       req.Reset == 1,
 		Subscribers: req.Subscribers,
+		MemberSpecs: toAgentGroupMemberSpecs(req.MemberSpecs),
 	}))
 }
 
@@ -110,7 +172,7 @@ func (s *Server) handleChannelInfo(c *gin.Context) {
 		writeJSONError(c, err.Error())
 		return
 	}
-	writeMutationResult(c, s.channels.UpdateInfo(sendBanManagementContext(c), req.toInfo()))
+	writeChannelMutationResult(c, s.channels.UpdateInfo(sendBanManagementContext(c), req.toInfo()))
 }
 
 func (s *Server) handleChannelDelete(c *gin.Context) {
@@ -134,7 +196,7 @@ func (s *Server) handleChannelSubscriberAdd(c *gin.Context) {
 	if !bindJSON(c, &req) {
 		return
 	}
-	if errMsg := validateSubscriberChange(req); errMsg != "" {
+	if errMsg := validateSubscriberAdd(req); errMsg != "" {
 		writeJSONError(c, errMsg)
 		return
 	}
@@ -153,7 +215,7 @@ func (s *Server) handleChannelSubscriberAdd(c *gin.Context) {
 		writeJSONError(c, err.Error())
 		return
 	}
-	writeMutationResult(c, s.channels.AddSubscribers(c.Request.Context(), req.toSubscriberCommand()))
+	writeChannelMutationResult(c, s.channels.AddSubscribers(c.Request.Context(), req.toSubscriberCommand()))
 }
 
 func (s *Server) handleChannelSubscriberRemove(c *gin.Context) {
@@ -173,7 +235,7 @@ func (s *Server) handleChannelSubscriberRemove(c *gin.Context) {
 		writeJSONError(c, err.Error())
 		return
 	}
-	writeMutationResult(c, s.channels.RemoveSubscribers(c.Request.Context(), req.toSubscriberCommand()))
+	writeChannelMutationResult(c, s.channels.RemoveSubscribers(c.Request.Context(), req.toSubscriberCommand()))
 }
 
 func (s *Server) handleChannelSubscriberRemoveAll(c *gin.Context) {
@@ -193,7 +255,104 @@ func (s *Server) handleChannelSubscriberRemoveAll(c *gin.Context) {
 		writeJSONError(c, err.Error())
 		return
 	}
-	writeMutationResult(c, s.channels.RemoveAllSubscribers(c.Request.Context(), req.toKey()))
+	writeChannelMutationResult(c, s.channels.RemoveAllSubscribers(c.Request.Context(), req.toKey()))
+}
+
+func (s *Server) handleChannelMemberAttributes(c *gin.Context) {
+	var req channelMemberAttributesRequest
+	if !bindJSON(c, &req) {
+		return
+	}
+	if strings.TrimSpace(req.ChannelID) == "" || req.ChannelType != frame.ChannelTypeAgentGroup || len(req.Updates) == 0 {
+		writeChannelStructuredError(c, http.StatusBadRequest, "invalid_request", "invalid channel_id, channel_type, or updates")
+		return
+	}
+	if err := s.requireChannelUsecase(); err != nil {
+		writeJSONError(c, err.Error())
+		return
+	}
+	ag, ok := s.channels.(agentGroupChannelUsecase)
+	if !ok {
+		writeChannelStructuredError(c, http.StatusNotImplemented, "unsupported", "agent group member attributes unsupported")
+		return
+	}
+	updates := make([]channelusecase.AgentGroupMemberAttrUpdate, len(req.Updates))
+	for i, item := range req.Updates {
+		updates[i] = channelusecase.AgentGroupMemberAttrUpdate{
+			UID:       item.UID,
+			ActorKind: item.ActorKind,
+			WakeMode:  item.WakeMode,
+			ReadOnly:  item.ReadOnly,
+		}
+	}
+	writeChannelMutationResult(c, ag.UpdateAgentGroupMemberAttributes(c.Request.Context(), channelusecase.AgentGroupMemberAttrUpdateCommand{
+		ChannelID:   req.ChannelID,
+		ChannelType: req.ChannelType,
+		Updates:     updates,
+	}))
+}
+
+func (s *Server) handleChannelMembersGet(c *gin.Context) {
+	channelID := strings.TrimSpace(c.Query("channel_id"))
+	channelType, parseErr := strconv.ParseUint(strings.TrimSpace(c.Query("channel_type")), 10, 8)
+	if channelID == "" || parseErr != nil || uint8(channelType) != frame.ChannelTypeAgentGroup {
+		writeChannelStructuredError(c, http.StatusBadRequest, "invalid_request", "channel_id and channel_type=12 are required")
+		return
+	}
+	limit := 0
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		parsedLimit, err := strconv.Atoi(rawLimit)
+		if err != nil || parsedLimit < 0 {
+			writeChannelStructuredError(c, http.StatusBadRequest, "invalid_request", "invalid limit")
+			return
+		}
+		limit = parsedLimit
+	}
+	if err := s.requireChannelUsecase(); err != nil {
+		writeJSONError(c, err.Error())
+		return
+	}
+	ag, ok := s.channels.(agentGroupChannelUsecase)
+	if !ok {
+		writeChannelStructuredError(c, http.StatusNotImplemented, "unsupported", "agent group member listing unsupported")
+		return
+	}
+	afterUID := c.Query("after_uid")
+	if afterUID == "" {
+		afterUID = c.Query("cursor")
+	}
+	page, err := ag.ListAgentGroupMembersPage(c.Request.Context(), channelusecase.AgentGroupMembersPageQuery{
+		ChannelID:   channelID,
+		ChannelType: uint8(channelType),
+		AfterUID:    afterUID,
+		Limit:       limit,
+	})
+	if err != nil {
+		writeChannelMutationResult(c, err)
+		return
+	}
+	members := make([]agentGroupMemberResponse, 0, len(page.Members))
+	for _, m := range page.Members {
+		members = append(members, agentGroupMemberResponse{
+			UID:         m.UID,
+			ActorKind:   channelusecase.AgentActorKindString(m.ActorKind),
+			WakeMode:    channelusecase.AgentWakeModeString(m.WakeMode),
+			ReadOnly:    m.ReadOnly,
+			AttrVersion: m.AttrVersion,
+		})
+	}
+	c.JSON(http.StatusOK, channelMembersPageResponse{
+		ChannelID:   channelID,
+		ChannelType: uint8(channelType),
+		AgentGroupPolicy: agentGroupPolicyResponse{
+			MaxConsecutiveAgentTurns: page.Policy.MaxConsecutiveAgentTurns,
+			MaxHopDepth:              page.Policy.MaxHopDepth,
+			PolicyVersion:            page.Policy.PolicyVersion,
+		},
+		Members:    members,
+		NextCursor: page.NextCursor,
+		HasMore:    page.HasMore,
+	})
 }
 
 func (s *Server) handleTmpChannelSubscriberSet(c *gin.Context) {
@@ -391,16 +550,41 @@ func (s *Server) requireChannelUsecase() error {
 var errChannelUsecaseRequired = errors.New("channel usecase not configured")
 
 func (r channelInfoRequest) toInfo() channelusecase.Info {
-	return channelusecase.Info{
-		ChannelID:     r.ChannelID,
-		ChannelType:   r.ChannelType,
-		Large:         r.Large == 1,
-		Ban:           r.Ban == 1,
-		Disband:       r.Disband == 1,
-		SendBan:       r.SendBan != nil && *r.SendBan == 1,
-		SendBanSet:    r.SendBan != nil,
-		AllowStranger: r.AllowStranger == 1,
+	var pol *channelusecase.AgentGroupPolicySpec
+	if r.AgentGroupPolicy != nil {
+		pol = &channelusecase.AgentGroupPolicySpec{
+			MaxConsecutiveAgentTurns: r.AgentGroupPolicy.MaxConsecutiveAgentTurns,
+			MaxHopDepth:              r.AgentGroupPolicy.MaxHopDepth,
+		}
 	}
+	return channelusecase.Info{
+		ChannelID:        r.ChannelID,
+		ChannelType:      r.ChannelType,
+		Large:            r.Large == 1,
+		Ban:              r.Ban == 1,
+		Disband:          r.Disband == 1,
+		SendBan:          r.SendBan != nil && *r.SendBan == 1,
+		SendBanSet:       r.SendBan != nil,
+		AllowStranger:    r.AllowStranger == 1,
+		AgentGroupPolicy: pol,
+	}
+}
+
+func toAgentGroupMemberSpecs(in []agentGroupMemberSpecRequest) []channelusecase.AgentGroupMemberSpec {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]channelusecase.AgentGroupMemberSpec, len(in))
+	for i, item := range in {
+		out[i] = channelusecase.AgentGroupMemberSpec{
+			UID:       item.UID,
+			Role:      item.Role,
+			ActorKind: item.ActorKind,
+			WakeMode:  item.WakeMode,
+			ReadOnly:  item.ReadOnly,
+		}
+	}
+	return out
 }
 
 func (r channelSubscriberRequest) toSubscriberCommand() channelusecase.SubscriberCommand {
@@ -409,6 +593,7 @@ func (r channelSubscriberRequest) toSubscriberCommand() channelusecase.Subscribe
 		ChannelType: r.ChannelType,
 		Reset:       r.Reset == 1,
 		Subscribers: r.Subscribers,
+		MemberSpecs: toAgentGroupMemberSpecs(r.MemberSpecs),
 	}
 }
 
@@ -439,12 +624,32 @@ func validateChannelUpsert(req channelUpsertRequest) string {
 	return ""
 }
 
-func validateSubscriberChange(req channelSubscriberRequest) string {
-	if strings.TrimSpace(req.ChannelID) == "" {
+func validateSubscriberChannelID(channelID string) string {
+	if strings.TrimSpace(channelID) == "" {
 		return "频道ID不能为空！"
 	}
-	if containsSpecialChar(req.ChannelID) {
+	if containsSpecialChar(channelID) {
 		return "频道ID不能包含特殊字符！"
+	}
+	return ""
+}
+
+func validateSubscriberAdd(req channelSubscriberRequest) string {
+	if msg := validateSubscriberChannelID(req.ChannelID); msg != "" {
+		return msg
+	}
+	if len(req.Subscribers) == 0 && len(req.MemberSpecs) == 0 {
+		return "订阅者不能为空！"
+	}
+	if len(req.Subscribers) > 0 && stringArrayIsEmpty(req.Subscribers) {
+		return "订阅者不能为空！"
+	}
+	return ""
+}
+
+func validateSubscriberChange(req channelSubscriberRequest) string {
+	if msg := validateSubscriberChannelID(req.ChannelID); msg != "" {
+		return msg
 	}
 	if stringArrayIsEmpty(req.Subscribers) {
 		return "订阅者不能为空！"
@@ -528,6 +733,37 @@ func writeJSONError(c *gin.Context, message string) {
 		"msg":    message,
 		"status": http.StatusBadRequest,
 	})
+}
+
+func writeChannelStructuredError(c *gin.Context, status int, code string, message string) {
+	c.JSON(status, gin.H{
+		"code":   code,
+		"msg":    message,
+		"status": status,
+	})
+}
+
+func writeChannelMutationResult(c *gin.Context, err error) {
+	if err == nil {
+		c.JSON(http.StatusOK, gin.H{"status": http.StatusOK})
+		return
+	}
+	switch {
+	case errors.Is(err, channelusecase.ErrAgentGroupMemberLimitExceeded):
+		writeChannelStructuredError(c, http.StatusUnprocessableEntity, "member_limit_exceeded", err.Error())
+	case errors.Is(err, channelusecase.ErrAgentGroupActorKindImmutable):
+		writeChannelStructuredError(c, http.StatusConflict, "actor_kind_immutable", err.Error())
+	case errors.Is(err, channelusecase.ErrAgentGroupMemberNotFound):
+		writeChannelStructuredError(c, http.StatusNotFound, "member_not_found", err.Error())
+	case errors.Is(err, metadb.ErrNotFound):
+		writeChannelStructuredError(c, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, channelusecase.ErrAgentGroupInvalidPolicy),
+		errors.Is(err, channelusecase.ErrAgentGroupLargeUnsupported),
+		errors.Is(err, metadb.ErrInvalidArgument):
+		writeChannelStructuredError(c, http.StatusBadRequest, "invalid_request", err.Error())
+	default:
+		writeJSONError(c, err.Error())
+	}
 }
 
 func writeMutationResult(c *gin.Context, err error) {

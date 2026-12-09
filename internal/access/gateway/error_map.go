@@ -39,6 +39,8 @@ func mapReason(reason message.Reason) frame.ReasonCode {
 		return frame.ReasonSendBan
 	case message.ReasonSystemBusy:
 		return frame.ReasonSystemBusy
+	case message.ReasonAgentLoopLimitExceeded:
+		return frame.ReasonAgentLoopLimitExceeded
 	case message.ReasonInvalidRequest, message.ReasonUnsupported:
 		return frame.ReasonPayloadDecodeError
 	default:

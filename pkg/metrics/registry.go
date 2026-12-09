@@ -37,6 +37,7 @@ type Registry struct {
 	NodeLifecycle     *NodeLifecycleMetrics
 	OpsMCP            *OpsMCPMetrics
 	MQTT              *MQTTMetrics
+	AgentGroup        *AgentGroupMetrics
 }
 
 func New(nodeID uint64, nodeName string) *Registry {
@@ -76,6 +77,7 @@ func New(nodeID uint64, nodeName string) *Registry {
 		NodeLifecycle:     newNodeLifecycleMetrics(registry, labels),
 		OpsMCP:            newOpsMCPMetrics(registry, labels),
 		MQTT:              newMQTTMetrics(registry, labels),
+		AgentGroup:        newAgentGroupMetrics(registry, labels),
 	}
 }
 

@@ -372,6 +372,7 @@ func (a *App) wireChannels() {
 				SendBanAudit:                  a.sendBanAuditObserver,
 				CommandChannelSuffix:          a.cfg.Message.CMDChannelSuffix,
 				Store:                         store,
+				AgentGroupStore:               store,
 				LargeGroupSubscriberThreshold: a.cfg.Channel.LargeGroupSubscriberThreshold,
 				SubscriberMutationObserver:    channelAppendSubscriberMutationObserver{app: a},
 			}
@@ -859,6 +860,26 @@ func (a *App) wireChannelAppend(nodeID uint64) error {
 			if a.cfg.Delivery.Enabled {
 				opts.OnlineDeliveryEnqueuer = a.onlineDelivery
 			}
+			if channelStore := a.messageChannelStore; channelStore != nil {
+				opts.AgentGroupStates = channelStore
+			} else if channelNode, ok := a.cluster.(clusterinfra.ChannelMetadataNode); ok {
+				channelStore := clusterinfra.NewChannelMetadataStore(channelNode, metadata, a.goroutines)
+				a.messageChannelStore = channelStore
+				opts.AgentGroupStates = channelStore
+			}
+			if tailNode, ok := a.cluster.(clusterinfra.AgentGroupTailReadNode); ok {
+				opts.AgentGroupTail = clusterinfra.NewAgentGroupTailReader(tailNode)
+			}
+			if a.users != nil {
+				opts.SystemUIDs = a.users
+			}
+			opts.SystemDeviceID = a.cfg.Message.SystemDeviceID
+			if a.webhookAgentLoop != nil {
+				opts.AgentLoopAlerts = a.webhookAgentLoop
+			}
+			if a.metrics != nil && a.metrics.AgentGroup != nil {
+				opts.AgentGroupMetrics = a.metrics.AgentGroup
+			}
 			group := channelappend.New(opts)
 			var remote clusterinfra.ChannelAppendRemoteForwarder
 			if rpcNode, ok := a.cluster.(accessnode.PresenceRPCNode); ok {
@@ -929,6 +950,7 @@ func (a *App) wireMessages() {
 				messageOpts.PermissionBatchStore = channelStore
 			}
 			messageOpts.ChannelState = channelStore
+			messageOpts.AgentGroupReader = channelStore
 			if _, ok := a.cluster.(clusterinfra.PersonDirectoryNode); ok && a.personDirectoryProjector != nil {
 				messageOpts.PersonDirectory = channelStore
 			}

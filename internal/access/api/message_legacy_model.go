@@ -6,7 +6,16 @@ import (
 	messageusecase "github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
 )
+
+type legacyAgentRoutingResp struct {
+	WakeUIDs       []string `json:"wake_uids,omitempty"`
+	WakeAll        bool     `json:"wake_all,omitempty"`
+	TraceID        string   `json:"trace_id,omitempty"`
+	CausationMsgID string   `json:"causation_msg_id,omitempty"`
+	HopDepth       uint16   `json:"hop_depth"`
+}
 
 type legacyMessageHeader struct {
 	NoPersist int `json:"no_persist"`
@@ -30,14 +39,35 @@ type legacyMessageResp struct {
 	EventMeta     *legacyMessageEventMeta     `json:"event_meta,omitempty"`
 	EventSyncHint *legacyMessageEventSyncHint `json:"event_sync_hint,omitempty"`
 
-	MessageSeq  uint64 `json:"message_seq"`
-	FromUID     string `json:"from_uid"`
-	ChannelID   string `json:"channel_id"`
-	ChannelType uint8  `json:"channel_type"`
-	Topic       string `json:"topic,omitempty"`
-	Expire      uint32 `json:"expire"`
-	Timestamp   int32  `json:"timestamp"`
-	Payload     []byte `json:"payload"`
+	MessageSeq   uint64                  `json:"message_seq"`
+	FromUID      string                  `json:"from_uid"`
+	ChannelID    string                  `json:"channel_id"`
+	ChannelType  uint8                   `json:"channel_type"`
+	Topic        string                  `json:"topic,omitempty"`
+	Expire       uint32                  `json:"expire"`
+	Timestamp    int32                   `json:"timestamp"`
+	Payload      []byte                  `json:"payload"`
+	AgentRouting *legacyAgentRoutingResp `json:"agent_routing,omitempty"`
+}
+
+func newLegacyAgentRoutingResp(meta []byte) *legacyAgentRoutingResp {
+	if len(meta) == 0 {
+		return nil
+	}
+	routing, ok, err := publication.DecodeAgentRouting(meta)
+	if err != nil || !ok {
+		return nil
+	}
+	resp := &legacyAgentRoutingResp{
+		WakeUIDs: append([]string(nil), routing.WakeUIDs...),
+		WakeAll:  routing.WakeAll,
+		TraceID:  routing.TraceID,
+		HopDepth: routing.HopDepth,
+	}
+	if routing.CausationMsgID != 0 {
+		resp.CausationMsgID = strconv.FormatUint(routing.CausationMsgID, 10)
+	}
+	return resp
 }
 
 func newLegacyMessageResp(uid string, msg messageusecase.SyncedMessage) legacyMessageResp {
@@ -60,6 +90,7 @@ func newLegacyMessageResp(uid string, msg messageusecase.SyncedMessage) legacyMe
 		Expire:        msg.Expire,
 		Timestamp:     msg.Timestamp,
 		Payload:       append([]byte(nil), msg.Payload...),
+		AgentRouting:  newLegacyAgentRoutingResp(msg.PublicationMetadata),
 		End:           msg.End,
 		EndReason:     msg.EndReason,
 		Error:         msg.Error,
@@ -76,6 +107,8 @@ type legacyMessageEventMeta struct {
 	LastMsgEventSeq uint64                      `json:"last_msg_event_seq,omitempty"`
 	EventCount      int                         `json:"event_count,omitempty"`
 	OpenEventCount  int                         `json:"open_event_count,omitempty"`
+	FinishWakeUIDs  []string                    `json:"finish_wake_uids,omitempty"`
+	FinishWakeAll   bool                        `json:"finish_wake_all,omitempty"`
 	Events          []legacyMessageEventKeyMeta `json:"events,omitempty"`
 }
 
@@ -104,6 +137,8 @@ func newLegacyMessageEventMeta(meta *messageusecase.MessageEventMeta) *legacyMes
 		LastMsgEventSeq: meta.LastMsgEventSeq,
 		EventCount:      meta.EventCount,
 		OpenEventCount:  meta.OpenEventCount,
+		FinishWakeUIDs:  append([]string(nil), meta.FinishWakeUIDs...),
+		FinishWakeAll:   meta.FinishWakeAll,
 		Events:          make([]legacyMessageEventKeyMeta, 0, len(meta.Events)),
 	}
 	for _, event := range meta.Events {

@@ -279,6 +279,7 @@ http_addr = ""
 secret = ""
 # Empty enables msg.notify, msg.offline, and user.onlinestatus.
 # List "user.session.status" explicitly to opt into structured JSON session status events with disconnect reasons.
+# List "agent.loop_limit" explicitly to opt into rate-limited (10s per channel/thread) AgentGroup (channel_type=12) anti-loop soft-freeze alerts.
 focus_events = []
 queue_size = 1024
 workers = 16
