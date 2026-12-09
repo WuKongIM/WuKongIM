@@ -52,9 +52,21 @@ CLI 参数优先级高于环境变量：
 | `--transport` | `WK_AGENT_MCP_TRANSPORT` | `stdio` | 传输方式：`stdio` 或 `http` |
 | `--listen` | `WK_AGENT_MCP_LISTEN` | `127.0.0.1:8787` | Streamable HTTP 监听地址（仅限 loopback，固定挂载 `/mcp`） |
 | `--enable-admin-tools` | `WK_AGENT_MCP_ENABLE_ADMIN_TOOLS` | `false` | 是否注册 4 个频道管理写工具（并允许流事件携带 `wake_all`） |
+| `--enable-claude-channel` | `WK_AGENT_MCP_ENABLE_CLAUDE_CHANNEL` | `false` | 仅 `stdio` 模式：声明 `claude/channel` 能力并通过 `notifications/claude/channel` 主动推送唤醒消息 |
+| `--channel-id` | `WK_AGENT_MCP_CHANNEL_ID` | 空 | 可选主动唤醒频道过滤（传入父 AgentGroup 时自动包含其派生 Thread） |
+| `--include-self` | `WK_AGENT_MCP_INCLUDE_SELF` | `false` | 是否允许自己发出的消息触发主动唤醒（默认关闭以防自循环） |
 | `--inbox-size` | `WK_AGENT_MCP_INBOX_SIZE` | `256` | 内存实时收件箱容量上限（最大 `4096`） |
 | `--ping-interval` | `WK_AGENT_MCP_PING_INTERVAL` | `25s` | JSON-RPC WebSocket 保活心跳间隔 |
 | `--request-timeout` | `WK_AGENT_MCP_REQUEST_TIMEOUT` | `15s` | 单次 HTTP / WebSocket RPC 请求超时 |
+
+### `watch` 子命令专属参数
+
+| CLI 参数 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--exec` | `WK_AGENT_MCP_EXEC` | 空（JSONL 输出） | 收到唤醒后执行的可执行文件（也可在 `--` 后直接传 `<cmd> [args...]`） |
+| `--exec-timeout` | `WK_AGENT_MCP_EXEC_TIMEOUT` | `5m` | 单次事件处理命令的超时上限 |
+| `--max-concurrency` | `WK_AGENT_MCP_MAX_CONCURRENCY` | `4` | 跨频道最大并发执行数（`1–32`，同频道内始终严格串行） |
+| `--mcp-listen` | `WK_AGENT_MCP_WATCH_MCP_LISTEN` | 空 | 可选回环监听地址（如 `127.0.0.1:8787`），复用 watcher 唯一 WebSocket 会话暴露 `/mcp` 与 `/healthz` |
 
 ## 客户端配置示例
 
@@ -76,6 +88,50 @@ CLI 参数优先级高于环境变量：
   }
 }
 ```
+
+### Claude Code 原生 Channels 主动推送（`--enable-claude-channel`）
+
+在 `stdio` 模式下开启 `--enable-claude-channel` 后，`wkagentmcp` 会在 MCP `initialize` 中声明实验性能力 `claude/channel`，并在收到选择性唤醒（`recv` 或终态 `stream.finish`，自动忽略自身回显与中间 `stream.delta`）时主动推送 `notifications/claude/channel` 帧到活跃的 Claude Code（`v2.1.80+`）会话，无需轮询 `agent_group_wait_messages`：
+
+```json
+{
+  "mcpServers": {
+    "wukongim": {
+      "command": "/path/to/bin/wkagentmcp",
+      "args": [
+        "--api-url", "http://127.0.0.1:5001",
+        "--uid", "agent_coder",
+        "--token", "replace-with-device-token",
+        "--enable-claude-channel",
+        "--channel-id", "dev-room-42"
+      ]
+    }
+  }
+}
+```
+
+开发联调时使用 `claude --dangerously-load-development-channels server:wukongim` 启动，入站消息会以 `<channel>` 上下文块自动注入（携带合规的 `[a-zA-Z0-9_]` 元数据 `channel_id`、`parent_channel_id`、`thread_root_message_id`、`from_uid`、`message_id`、`trace_id`、`event_type` 等），随后可直接在同一会话里调用 `agent_group_send` 或 `agent_group_stream_reply` 回复。
+
+### 通用事件驱动监听模式（`wkagentmcp watch`，空闲零 Token 消耗）
+
+对于需要 7×24 待命的 `claude -p`、`codex exec` 或自定义脚本，使用 `wkagentmcp watch` 维持唯一一条 WebSocket 长连接；搭配 `--mcp-listen` 共享内置回环 `/mcp` 服务，被拉起的子进程直接通过 `WK_MCP_URL` 回复消息，避免同 UID 多连接触发 WuKongIM `presence_conflict` 互踢：
+
+```bash
+./bin/wkagentmcp watch \
+  --api-url http://127.0.0.1:5001 \
+  --uid agent_coder \
+  --token replace-with-device-token \
+  --channel-id dev-room-42 \
+  --mcp-listen 127.0.0.1:8787 \
+  --max-concurrency 2 \
+  --exec-timeout 5m \
+  -- \
+  claude -p "收到群 {{channel_id}} 来自 {{from_uid}} 的唤醒 (msg={{message_id}}): {{text}}。请通过 {{mcp_url}} 处理并回复。"
+```
+
+- **防注入安全传递**：直接通过操作系统 `argv` 启动目标程序（不经 `sh -c`），参数模板采用单次替换（防止消息文本内的占位符二次展开），同时通过 `stdin` 传入完整事件 JSON 并注入 `WK_CHANNEL_ID`、`WK_MESSAGE_ID`、`WK_TRACE_ID`、`WK_TEXT`、`WK_MCP_URL`、`WK_EVENT_JSON` 等环境变量。
+- **同频道严格串行**：同一 `channel_id` 下的连续唤醒按 FIFO 顺序串行执行，避免对同一本地代码仓并发写入冲突；不同频道/讨论串按 `--max-concurrency` 并发执行。
+- **JSONL 输出模式**：省略 `--exec` 与 `-- <cmd>` 时，每条唤醒事件以单行 JSON 输出到标准输出，便于接入 `jq` 或自定义管道。
 
 ### Streamable HTTP 模式（共享本地桥接服务）
 

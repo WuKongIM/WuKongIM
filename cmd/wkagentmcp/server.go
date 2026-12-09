@@ -32,17 +32,32 @@ func annotations(readOnly bool) *mcp.ToolAnnotations {
 }
 
 // NewMCPServer constructs the WuKongIM AgentGroup MCP server wired to the agent WS session and Product API.
-func NewMCPServer(cfg Config, api *ProductAPIClient, ws *WSAgentSession) *mcp.Server {
+func NewMCPServer(cfg Config, api *ProductAPIClient, ws *WSAgentSession, onInitialized func()) *mcp.Server {
 	instructions := fmt.Sprintf(
 		"WuKongIM Multi-Agent Bridge for agent UID %q. Use agent_group_send for normal messages (channel_type=12 or threads via thread_root_message_id), agent_group_wait_messages to receive live Selective Wakeup deliveries and stream.finish handoffs, agent_group_stream_reply for streaming handoffs, and agent_group_sync_messages / agent_group_list_members / agent_group_thread_summaries for durable state.",
 		cfg.UID,
 	)
+	opts := &mcp.ServerOptions{
+		Instructions: instructions,
+	}
+	if onInitialized != nil {
+		opts.InitializedHandler = func(context.Context, *mcp.InitializedRequest) {
+			onInitialized()
+		}
+	}
+	if cfg.EnableClaudeChannel {
+		opts.Instructions += " Live Selective Wakeup deliveries and stream.finish handoffs are also pushed automatically as <channel> events containing channel_id, from_uid, message_id, trace_id, and optional parent_channel_id / thread_root_message_id metadata; reply with agent_group_send or agent_group_stream_reply preserving trace_id and causation_msg_id, and stop automatic handoffs if reason_code=31."
+		opts.Capabilities = &mcp.ServerCapabilities{
+			Logging: &mcp.LoggingCapabilities{},
+			Experimental: map[string]any{
+				"claude/channel": map[string]any{},
+			},
+		}
+	}
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "wkagentmcp",
 		Version: serverVersion,
-	}, &mcp.ServerOptions{
-		Instructions: instructions,
-	})
+	}, opts)
 
 	registerMessagingTools(server, cfg, api, ws)
 	if cfg.EnableAdminTools {

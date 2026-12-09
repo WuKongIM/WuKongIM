@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -91,6 +91,7 @@ type WSAgentSession struct {
 	writeMu      sync.Mutex
 	connected    bool
 	kicked       bool
+	kickedCh     chan struct{}
 	readyCh      chan struct{}
 	connClosedCh chan struct{}
 
@@ -101,6 +102,10 @@ type WSAgentSession struct {
 	inbox        []InboxItem
 	droppedCount uint64
 	inboxWaitCh  chan struct{}
+
+	subMu     sync.Mutex
+	nextSubID uint64
+	subs      map[uint64]chan InboxItem
 }
 
 // NewWSAgentSession constructs a new managed JSON-RPC WebSocket session.
@@ -110,12 +115,41 @@ func NewWSAgentSession(cfg Config, api *ProductAPIClient, stderr io.Writer) *WSA
 		api:          api,
 		stderr:       stderr,
 		stopCh:       make(chan struct{}),
+		kickedCh:     make(chan struct{}),
 		readyCh:      make(chan struct{}),
 		connClosedCh: make(chan struct{}),
 		pending:      make(map[string]*wsPendingReply),
 		inbox:        make([]InboxItem, 0, min(cfg.InboxSize, 64)),
 		inboxWaitCh:  make(chan struct{}),
+		subs:         make(map[uint64]chan InboxItem),
 	}
+}
+
+// Subscribe registers a live non-blocking fan-out channel that receives every inbound
+// WebSocket InboxItem in arrival order. Call the returned cancel func to unregister.
+func (s *WSAgentSession) Subscribe(bufSize int) (<-chan InboxItem, func()) {
+	if bufSize < 1 {
+		bufSize = defaultInboxSize
+	}
+	ch := make(chan InboxItem, bufSize)
+	s.subMu.Lock()
+	s.nextSubID++
+	id := s.nextSubID
+	s.subs[id] = ch
+	s.subMu.Unlock()
+
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			s.subMu.Lock()
+			if existing, ok := s.subs[id]; ok {
+				delete(s.subs, id)
+				close(existing)
+			}
+			s.subMu.Unlock()
+		})
+	}
+	return ch, cancel
 }
 
 // Connected reports whether the Gateway JSON-RPC WebSocket session is currently authenticated and live.
@@ -123,6 +157,11 @@ func (s *WSAgentSession) Connected() bool {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	return s.connected && s.conn != nil
+}
+
+// Kicked returns a channel that is closed if the Gateway disconnects this session with ReasonConnectKick.
+func (s *WSAgentSession) Kicked() <-chan struct{} {
+	return s.kickedCh
 }
 
 // Start connects to WuKongIM and maintains the session in the background until ctx is canceled or Close is called.
@@ -534,7 +573,10 @@ func (s *WSAgentSession) readLoop(conn *websocket.Conn) error {
 			var dp pkgjsonrpc.DisconnectNotificationParams
 			if json.Unmarshal(env.Params, &dp) == nil && frame.ReasonCode(dp.ReasonCode) == frame.ReasonConnectKick {
 				s.connMu.Lock()
-				s.kicked = true
+				if !s.kicked {
+					s.kicked = true
+					close(s.kickedCh)
+				}
 				s.connMu.Unlock()
 			}
 			return fmt.Errorf("server disconnect notification: %s", string(env.Params))
@@ -544,15 +586,15 @@ func (s *WSAgentSession) readLoop(conn *websocket.Conn) error {
 
 func (s *WSAgentSession) handleRecv(conn *websocket.Conn, rawParams json.RawMessage) {
 	var p struct {
-		Header       *pkgjsonrpc.Header            `json:"header,omitempty"`
-		MessageID    string                        `json:"messageId"`
-		MessageSeq   uint64                        `json:"messageSeq"`
-		ClientMsgNo  string                        `json:"clientMsgNo"`
-		Timestamp    int64                         `json:"timestamp"`
-		ChannelID    string                        `json:"channelId"`
-		ChannelType  int                           `json:"channelType"`
-		FromUID      string                        `json:"fromUid"`
-		Payload      json.RawMessage               `json:"payload"`
+		Header       *pkgjsonrpc.Header             `json:"header,omitempty"`
+		MessageID    string                         `json:"messageId"`
+		MessageSeq   uint64                         `json:"messageSeq"`
+		ClientMsgNo  string                         `json:"clientMsgNo"`
+		Timestamp    int64                          `json:"timestamp"`
+		ChannelID    string                         `json:"channelId"`
+		ChannelType  int                            `json:"channelType"`
+		FromUID      string                         `json:"fromUid"`
+		Payload      json.RawMessage                `json:"payload"`
 		AgentRouting *pkgjsonrpc.AgentRoutingParams `json:"agentRouting,omitempty"`
 	}
 	if err := json.Unmarshal(rawParams, &p); err != nil {
@@ -607,12 +649,14 @@ func (s *WSAgentSession) handleEvent(rawParams json.RawMessage) {
 		Timestamp:    p.Timestamp,
 	}
 	var parsed map[string]any
-	if err := json.Unmarshal([]byte(p.Data), &parsed); err == nil {
+	dec := json.NewDecoder(strings.NewReader(p.Data))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err == nil {
 		item.EventData = parsed
 		if cid, ok := parsed["channel_id"].(string); ok {
 			item.ChannelID = cid
 		}
-		if ct, ok := parsed["channel_type"].(float64); ok {
+		if ct, ok := jsonInt64(parsed["channel_type"]); ok {
 			item.ChannelType = int(ct)
 		}
 		if from, ok := parsed["from_uid"].(string); ok {
@@ -621,19 +665,20 @@ func (s *WSAgentSession) handleEvent(rawParams json.RawMessage) {
 		if cmn, ok := parsed["client_msg_no"].(string); ok {
 			item.ClientMsgNo = cmn
 		}
-		if mid, ok := parsed["message_id"].(string); ok {
+		if mid := jsonDecimalString(parsed["message_id"]); mid != "" {
 			item.MessageID = mid
 		}
-		if seqStr, ok := parsed["message_seq"].(string); ok {
-			if n, err := strconv.ParseUint(seqStr, 10, 64); err == nil {
-				item.MessageSeq = n
-			}
+		if seq, ok := jsonUint64(parsed["message_seq"]); ok {
+			item.MessageSeq = seq
 		}
 		if et, ok := parsed["event_type"].(string); ok && et != "" {
 			item.EventType = et
 		}
 		if eid, ok := parsed["event_id"].(string); ok && eid != "" {
 			item.EventID = eid
+		}
+		if txt := extractStreamEventText(parsed); txt != "" {
+			item.Text = txt
 		}
 		if arRaw, ok := parsed["agent_routing"]; ok {
 			if b, err := json.Marshal(arRaw); err == nil {
@@ -649,6 +694,28 @@ func (s *WSAgentSession) handleEvent(rawParams json.RawMessage) {
 	s.pushInbox(item)
 }
 
+func extractStreamEventText(parsed map[string]any) string {
+	if payload, ok := parsed["payload"].(map[string]any); ok {
+		if snap, ok := payload["snapshot"].(map[string]any); ok {
+			if txt, ok := snap["text"].(string); ok && txt != "" {
+				return txt
+			}
+		}
+		if txt, ok := payload["text"].(string); ok && txt != "" {
+			return txt
+		}
+		if delta, ok := payload["delta"].(string); ok && delta != "" {
+			return delta
+		}
+	}
+	if snap, ok := parsed["snapshot"].(map[string]any); ok {
+		if txt, ok := snap["text"].(string); ok && txt != "" {
+			return txt
+		}
+	}
+	return ""
+}
+
 func (s *WSAgentSession) pushInbox(item InboxItem) {
 	s.inboxMu.Lock()
 	if len(s.inbox) >= s.cfg.InboxSize {
@@ -662,6 +729,18 @@ func (s *WSAgentSession) pushInbox(item InboxItem) {
 	close(s.inboxWaitCh)
 	s.inboxWaitCh = make(chan struct{})
 	s.inboxMu.Unlock()
+
+	s.subMu.Lock()
+	for _, ch := range s.subs {
+		select {
+		case ch <- item:
+		default:
+			if s.stderr != nil {
+				_, _ = fmt.Fprintf(s.stderr, "wkagentmcp: live subscriber buffer full, dropped event kind=%s channel=%q msg=%q\n", item.Kind, item.ChannelID, item.MessageID)
+			}
+		}
+	}
+	s.subMu.Unlock()
 }
 
 // WaitInbox drains up to limit items (optionally filtered by channelID), waiting up to timeout

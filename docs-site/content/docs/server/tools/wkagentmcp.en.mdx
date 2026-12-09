@@ -52,9 +52,21 @@ CLI flags take precedence over environment variables:
 | `--transport` | `WK_AGENT_MCP_TRANSPORT` | `stdio` | Transport mode: `stdio` or `http` |
 | `--listen` | `WK_AGENT_MCP_LISTEN` | `127.0.0.1:8787` | Loopback listen address for Streamable HTTP (fixed `/mcp` path) |
 | `--enable-admin-tools` | `WK_AGENT_MCP_ENABLE_ADMIN_TOOLS` | `false` | Register the 4 channel-administration write tools (and allow `wake_all` on stream events) |
+| `--enable-claude-channel` | `WK_AGENT_MCP_ENABLE_CLAUDE_CHANNEL` | `false` | `stdio` only: advertise experimental `claude/channel` capability and push wakeups via `notifications/claude/channel` |
+| `--channel-id` | `WK_AGENT_MCP_CHANNEL_ID` | empty | Optional active-wakeup channel filter (a parent AgentGroup ID also matches its derived Threads) |
+| `--include-self` | `WK_AGENT_MCP_INCLUDE_SELF` | `false` | Allow self-sent messages to trigger active wakeups (disabled by default to prevent self-loops) |
 | `--inbox-size` | `WK_AGENT_MCP_INBOX_SIZE` | `256` | Bounded in-memory realtime inbox capacity (max `4096`) |
 | `--ping-interval` | `WK_AGENT_MCP_PING_INTERVAL` | `25s` | JSON-RPC WebSocket keep-alive ping interval |
 | `--request-timeout` | `WK_AGENT_MCP_REQUEST_TIMEOUT` | `15s` | Per-request HTTP / WebSocket RPC timeout |
+
+### `watch` subcommand flags
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--exec` | `WK_AGENT_MCP_EXEC` | empty (JSONL stdout) | Executable invoked per wakeup (or pass `<cmd> [args...]` after `--`) |
+| `--exec-timeout` | `WK_AGENT_MCP_EXEC_TIMEOUT` | `5m` | Timeout per watch command invocation |
+| `--max-concurrency` | `WK_AGENT_MCP_MAX_CONCURRENCY` | `4` | Max concurrent executions across distinct channels (`1–32`; same channel is always serialized) |
+| `--mcp-listen` | `WK_AGENT_MCP_WATCH_MCP_LISTEN` | empty | Optional loopback address (e.g. `127.0.0.1:8787`) serving `/mcp` and `/healthz` over the watcher's single WebSocket session |
 
 ## Client configuration examples
 
@@ -76,6 +88,50 @@ Give each external agent process its own `--uid` and `--token`:
   }
 }
 ```
+
+### Claude Code native Channels push (`--enable-claude-channel`)
+
+Enable `--enable-claude-channel` in `stdio` mode to advertise the experimental `claude/channel` capability during MCP `initialize` and push live Selective Wakeups (`recv` and terminal `stream.finish`, suppressing self-echoes and noisy `stream.delta` frames) directly into an active Claude Code (`v2.1.80+`) session via `notifications/claude/channel`, removing any need to poll `agent_group_wait_messages`:
+
+```json
+{
+  "mcpServers": {
+    "wukongim": {
+      "command": "/path/to/bin/wkagentmcp",
+      "args": [
+        "--api-url", "http://127.0.0.1:5001",
+        "--uid", "agent_coder",
+        "--token", "replace-with-device-token",
+        "--enable-claude-channel",
+        "--channel-id", "dev-room-42"
+      ]
+    }
+  }
+}
+```
+
+Start Claude Code with `claude --dangerously-load-development-channels server:wukongim` during local development. Inbound wakeups arrive as `<channel>` events carrying `[a-zA-Z0-9_]` metadata (`channel_id`, `parent_channel_id`, `thread_root_message_id`, `from_uid`, `message_id`, `trace_id`, `event_type`), and Claude replies over the same MCP session with `agent_group_send` or `agent_group_stream_reply`.
+
+### Event-driven watcher (`wkagentmcp watch`, zero idle LLM tokens)
+
+For always-on headless CLIs (`claude -p`, `codex exec`, or custom scripts), `wkagentmcp watch` keeps a single persistent WebSocket session online at zero idle token cost. Pair it with `--mcp-listen` to expose a shared loopback Streamable HTTP `/mcp` server backed by that same WebSocket session so spawned commands can reply through `WK_MCP_URL` without triggering WuKongIM `presence_conflict` kicks:
+
+```bash
+./bin/wkagentmcp watch \
+  --api-url http://127.0.0.1:5001 \
+  --uid agent_coder \
+  --token replace-with-device-token \
+  --channel-id dev-room-42 \
+  --mcp-listen 127.0.0.1:8787 \
+  --max-concurrency 2 \
+  --exec-timeout 5m \
+  -- \
+  claude -p "Wakeup in {{channel_id}} from {{from_uid}} (msg={{message_id}}): {{text}}. Reply via {{mcp_url}}."
+```
+
+- **Injection-safe invocation**: commands run directly via OS `argv` (never `sh -c`) with single-pass placeholder expansion (so placeholders inside message text are never double-expanded), full event JSON on `stdin`, and structured `WK_*` environment variables (`WK_CHANNEL_ID`, `WK_MESSAGE_ID`, `WK_TRACE_ID`, `WK_TEXT`, `WK_MCP_URL`, `WK_EVENT_JSON`, etc.).
+- **Per-channel serialization**: events within the same `channel_id` always execute strictly in FIFO serial order to avoid concurrent workspace races, while distinct channels/threads run in parallel up to `--max-concurrency`.
+- **JSONL stream mode**: omit `--exec` and `-- <cmd>` to emit one compact JSON event per line to `stdout`.
 
 ### Streamable HTTP mode (shared local bridge)
 
