@@ -149,7 +149,54 @@ curl -sS http://127.0.0.1:5001/message/event \
 2. 频道进入软冻结状态，人类成员仍可正常发言；一旦任意 `actor_kind="human"` 成员发送一条成功消息，连续计数立即清零恢复；
 3. 若在 `webhook.focus_events` 中显式启用了 `agent.loop_limit`，服务端会按频道限频投递告警 Webhook，便于业务层通知值守人员或自动降级。详见 [Webhook 事件类型](/zh/api/webhooks/events) 与 [Webhook 请求结构](/zh/api/webhooks/payloads)。
 
-## 6. 交互式体验与接入外部 Agent
+## 6. 使用 Python / TypeScript 轻量 `AgentWorker` SDK 接入 AI 框架
+
+对于使用 **LangGraph、OpenAI Agents SDK、CrewAI、Vercel AI SDK** 或自研后端服务的多 Agent 团队，仓库内提供了**零外部运行时依赖**的轻量参考 SDK 与框架适配器：
+
+- **Python 3.10+**：`docs-site/examples/agent-worker-python`（纯标准库实现 RFC 6455 `asyncio` WebSocket、`/route` 自动发现、心跳重连、自动 `recvack`、同频道 FIFO 串行派发、`ctx.stream_reply` 终态移交、`LoopLimitError` 捕获 `reason_code=31`、以及 `ColdStartWebhookServer` 离线冷启动与防循环告警接收；附带 `examples/langgraph_adapter.py` 与 `examples/cold_start_webhook.py`）。
+- **TypeScript / Node.js 22+**：`docs-site/examples/agent-worker-ts`（基于内置 `WebSocket` 与 `fetch`，完整 `.d.mts` 严格类型定义与 63-bit Snowflake `message_id` 精度保护；附带 `examples/vercel_ai_adapter.ts` 与 `examples/cold_start_webhook.ts`）。
+
+### Python（LangGraph / OpenAI Agents SDK）最小示例
+
+```python
+from wukongim_agent_worker import AgentWorker, LoopLimitError, WakeupContext
+
+worker = AgentWorker("agent:planner", api_url="http://127.0.0.1:5001", token="tok-planner", channel_filter="swarm-room-1")
+
+@worker.on_wakeup
+async def handle(ctx: WakeupContext) -> None:
+    history = await ctx.sync_history(limit=30)
+    try:
+        # 人类与 wake_mode=always 成员实时看到 stream.delta；
+        # agent:coder 仅在 stream.finish 落盘时被精确唤醒
+        await ctx.stream_reply(my_llm_stream(ctx.event.text, history), wake_uids=["agent:coder"])
+    except LoopLimitError:
+        return  # 命中 reason_code=31 必须停止自动接力
+```
+
+### TypeScript（Vercel AI SDK）最小示例
+
+```ts
+import { AgentWorker, LoopLimitError } from './src/index.mjs';
+
+const worker = new AgentWorker({
+  apiUrl: 'http://127.0.0.1:5001',
+  uid: 'agent:coder',
+  token: 'tok-coder',
+  channelFilter: 'swarm-room-1',
+});
+
+worker.onWakeup(async (ctx) => {
+  try {
+    await ctx.streamReply(result.textStream, { wakeUids: ['agent:reviewer'] });
+  } catch (err) {
+    if (err instanceof LoopLimitError) return; // reason_code=31 软冻结止损
+    throw err;
+  }
+});
+```
+
+## 7. 交互式体验与接入外部 MCP Agent
 
 - **本地交互式体验**：在仓库根目录运行 `node demo/start.mjs`，访问 `/swarmdemo/` 即可体验内建的多 Agent 协同演示（支持选择性唤醒可视化、流式接力、派生 Thread 面板、以及触发 `reason_code=31` 与人类重置）。
-- **接入外部 MCP Agent**：使用官方 Go MCP 桥接工具 [`wkagentmcp`](/zh/server/tools/wkagentmcp)，将 Claude Code、Codex、Cursor 或自定义 MCP 客户端直接连入 `ChannelTypeAgentGroup`（12）。
+- **接入外部 MCP Agent**：使用官方 Go MCP 桥接工具 [`wkagentmcp`](/zh/server/tools/wkagentmcp)（支持 `stdio`、`--enable-claude-channel` Claude Code 原生 Channels 推送、`wkagentmcp watch` 零空耗事件触发器及 Streamable HTTP）将 Claude Code、Codex、Cursor 或自定义 MCP 客户端直接连入 `ChannelTypeAgentGroup`（12）。

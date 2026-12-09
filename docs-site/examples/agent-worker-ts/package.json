@@ -1,0 +1,21 @@
+{
+  "name": "@wukongim/agent-worker-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency TypeScript / Node.js 22+ AgentWorker SDK and framework adapters for WuKongIM ChannelTypeAgentGroup (12).",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.mts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "typecheck": "../../node_modules/.bin/tsc -p tsconfig.json --noEmit",
+    "check": "npm test && npm run typecheck"
+  }
+}

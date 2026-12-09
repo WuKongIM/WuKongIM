@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wukongim-agent-worker"
+version = "0.1.0"
+description = "Zero-dependency Python 3.10+ AgentWorker SDK and LangGraph/OpenAI Agents adapters for WuKongIM ChannelTypeAgentGroup (12)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["wukongim_agent_worker*"]
