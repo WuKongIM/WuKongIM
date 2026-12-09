@@ -387,110 +387,29 @@ func (c *PresenceAuthorityClient) EndpointsByTargets(ctx context.Context, groups
 	return results
 }
 
+type presenceEndpointLeaderBatch struct {
+	indexes []int
+	groups  []presence.EndpointLookupGroup
+	items   int
+}
+
 func (c *PresenceAuthorityClient) endpointsByTargetsOnce(ctx context.Context, groups []presence.EndpointLookupGroup, staleRetry bool) []presence.EndpointLookupResult {
-	results := make([]presence.EndpointLookupResult, len(groups))
 	if len(groups) == 0 {
-		return results
+		return make([]presence.EndpointLookupResult, 0)
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if c == nil || c.node == nil {
-		return fillPresenceEndpointLookupErrors(results, nil, authoritypresence.ErrRouteNotReady)
+		return fillPresenceEndpointLookupErrors(make([]presence.EndpointLookupResult, len(groups)), nil, authoritypresence.ErrRouteNotReady)
 	}
 
-	type leaderBatch struct {
-		indexes []int
-		groups  []presence.EndpointLookupGroup
-		items   int
-	}
-
-	processLeader := func(leaderNodeID uint64, batch *leaderBatch) {
-		resultIndexes := batch.indexes
-		resultIndex := func(batchIndex int) int {
-			if resultIndexes == nil {
-				return batchIndex
-			}
-			return resultIndexes[batchIndex]
-		}
-		path := ""
-		observer := c.endpointObserver
-		var started time.Time
-		if observer != nil {
-			started = time.Now()
-		}
-		defer func() {
-			if recover() != nil {
-				fillPresenceEndpointLookupErrors(results, resultIndexes, errPresenceEndpointLookupPanic)
-			}
-			if observer != nil {
-				observePresenceEndpointLookupSafely(observer, PresenceEndpointLookupObservation{
-					Path:       path,
-					Outcome:    presenceEndpointLookupOutcome(results, resultIndexes),
-					StaleRetry: staleRetry,
-					Items:      batch.items,
-					Groups:     len(batch.groups),
-					Duration:   time.Since(started),
-				})
-			}
-		}()
-		localNodeID := c.node.NodeID()
-		path = PresenceEndpointLookupPathRemoteBulk
-		if leaderNodeID == localNodeID {
-			path = PresenceEndpointLookupPathLegacyFallback
-			if _, ok := c.local.(accessnode.PresenceTargetBatchAuthority); ok {
-				path = PresenceEndpointLookupPathLocalBulk
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			fillPresenceEndpointLookupErrors(results, resultIndexes, err)
-			return
-		}
-		if leaderNodeID == localNodeID {
-			if targetBatch, ok := c.local.(accessnode.PresenceTargetBatchAuthority); ok {
-				localResults := targetBatch.EndpointsByTargets(ctx, batch.groups)
-				if len(localResults) != len(batch.groups) {
-					err := fmt.Errorf("%w: aligned local endpoint result count %d does not match group count %d", authoritypresence.ErrRouteNotReady, len(localResults), len(batch.groups))
-					fillPresenceEndpointLookupErrors(results, resultIndexes, err)
-					return
-				}
-				for i, result := range localResults {
-					results[resultIndex(i)] = result
-				}
-				return
-			}
-			for i, group := range batch.groups {
-				results[resultIndex(i)] = c.endpointsByExactTarget(ctx, group)
-			}
-			return
-		}
-		if c.remote == nil {
-			fillPresenceEndpointLookupErrors(results, resultIndexes, authoritypresence.ErrRouteNotReady)
-			return
-		}
-		remoteResults, err := c.remote.EndpointsByTargets(ctx, leaderNodeID, batch.groups)
-		if err != nil {
-			fillPresenceEndpointLookupErrors(results, resultIndexes, err)
-			return
-		}
-		if len(remoteResults) != len(batch.groups) {
-			err := fmt.Errorf("%w: aligned endpoint result count %d does not match group count %d", authoritypresence.ErrRouteNotReady, len(remoteResults), len(batch.groups))
-			fillPresenceEndpointLookupErrors(results, resultIndexes, err)
-			return
-		}
-		for i, result := range remoteResults {
-			results[resultIndex(i)] = result
-		}
-	}
 	if leaderNodeID, items, ok := singlePresenceEndpointLeader(groups); ok {
-		processLeader(leaderNodeID, &leaderBatch{
-			groups: groups,
-			items:  items,
-		})
-		return results
+		return c.processSinglePresenceEndpointLeader(ctx, leaderNodeID, groups, items, staleRetry)
 	}
 
-	byLeader := make(map[uint64]*leaderBatch)
+	results := make([]presence.EndpointLookupResult, len(groups))
+	byLeader := make(map[uint64]*presenceEndpointLeaderBatch)
 	leaderOrder := make([]uint64, 0)
 	for i, group := range groups {
 		if len(group.UIDs) == 0 {
@@ -502,7 +421,7 @@ func (c *PresenceAuthorityClient) endpointsByTargetsOnce(ctx context.Context, gr
 		}
 		batch := byLeader[group.Target.LeaderNodeID]
 		if batch == nil {
-			batch = &leaderBatch{}
+			batch = &presenceEndpointLeaderBatch{}
 			byLeader[group.Target.LeaderNodeID] = batch
 			leaderOrder = append(leaderOrder, group.Target.LeaderNodeID)
 		}
@@ -514,10 +433,169 @@ func (c *PresenceAuthorityClient) endpointsByTargetsOnce(ctx context.Context, gr
 		leaderOrder,
 		defaultPresenceEndpointLeaderConcurrency,
 		func(leaderNodeID uint64) {
-			processLeader(leaderNodeID, byLeader[leaderNodeID])
+			c.processPresenceEndpointLeaderBatch(ctx, leaderNodeID, byLeader[leaderNodeID], results, staleRetry)
 		},
 	)
 	return results
+}
+
+func (c *PresenceAuthorityClient) processSinglePresenceEndpointLeader(
+	ctx context.Context,
+	leaderNodeID uint64,
+	groups []presence.EndpointLookupGroup,
+	items int,
+	staleRetry bool,
+) (results []presence.EndpointLookupResult) {
+	path := ""
+	observer := c.endpointObserver
+	var started time.Time
+	if observer != nil {
+		started = time.Now()
+	}
+	defer func() {
+		if recover() != nil {
+			if results == nil {
+				results = make([]presence.EndpointLookupResult, len(groups))
+			}
+			fillPresenceEndpointLookupErrors(results, nil, errPresenceEndpointLookupPanic)
+		}
+		if observer != nil {
+			if results == nil {
+				results = make([]presence.EndpointLookupResult, len(groups))
+			}
+			observePresenceEndpointLookupSafely(observer, PresenceEndpointLookupObservation{
+				Path:       path,
+				Outcome:    presenceEndpointLookupOutcome(results, nil),
+				StaleRetry: staleRetry,
+				Items:      items,
+				Groups:     len(groups),
+				Duration:   time.Since(started),
+			})
+		}
+	}()
+	localNodeID := c.node.NodeID()
+	path = PresenceEndpointLookupPathRemoteBulk
+	if leaderNodeID == localNodeID {
+		path = PresenceEndpointLookupPathLegacyFallback
+		if _, ok := c.local.(accessnode.PresenceTargetBatchAuthority); ok {
+			path = PresenceEndpointLookupPathLocalBulk
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		results = fillPresenceEndpointLookupErrors(make([]presence.EndpointLookupResult, len(groups)), nil, err)
+		return results
+	}
+	if leaderNodeID == localNodeID {
+		if targetBatch, ok := c.local.(accessnode.PresenceTargetBatchAuthority); ok {
+			localResults := targetBatch.EndpointsByTargets(ctx, groups)
+			if len(localResults) != len(groups) {
+				err := fmt.Errorf("%w: aligned local endpoint result count %d does not match group count %d", authoritypresence.ErrRouteNotReady, len(localResults), len(groups))
+				results = fillPresenceEndpointLookupErrors(make([]presence.EndpointLookupResult, len(groups)), nil, err)
+				return results
+			}
+			results = localResults
+			return results
+		}
+		results = make([]presence.EndpointLookupResult, len(groups))
+		for i, group := range groups {
+			results[i] = c.endpointsByExactTarget(ctx, group)
+		}
+		return results
+	}
+	if c.remote == nil {
+		results = fillPresenceEndpointLookupErrors(make([]presence.EndpointLookupResult, len(groups)), nil, authoritypresence.ErrRouteNotReady)
+		return results
+	}
+	remoteResults, err := c.remote.EndpointsByTargets(ctx, leaderNodeID, groups)
+	if err != nil {
+		results = fillPresenceEndpointLookupErrors(make([]presence.EndpointLookupResult, len(groups)), nil, err)
+		return results
+	}
+	if len(remoteResults) != len(groups) {
+		err := fmt.Errorf("%w: aligned endpoint result count %d does not match group count %d", authoritypresence.ErrRouteNotReady, len(remoteResults), len(groups))
+		results = fillPresenceEndpointLookupErrors(make([]presence.EndpointLookupResult, len(groups)), nil, err)
+		return results
+	}
+	results = remoteResults
+	return results
+}
+
+func (c *PresenceAuthorityClient) processPresenceEndpointLeaderBatch(
+	ctx context.Context,
+	leaderNodeID uint64,
+	batch *presenceEndpointLeaderBatch,
+	results []presence.EndpointLookupResult,
+	staleRetry bool,
+) {
+	resultIndexes := batch.indexes
+	path := ""
+	observer := c.endpointObserver
+	var started time.Time
+	if observer != nil {
+		started = time.Now()
+	}
+	defer func() {
+		if recover() != nil {
+			fillPresenceEndpointLookupErrors(results, resultIndexes, errPresenceEndpointLookupPanic)
+		}
+		if observer != nil {
+			observePresenceEndpointLookupSafely(observer, PresenceEndpointLookupObservation{
+				Path:       path,
+				Outcome:    presenceEndpointLookupOutcome(results, resultIndexes),
+				StaleRetry: staleRetry,
+				Items:      batch.items,
+				Groups:     len(batch.groups),
+				Duration:   time.Since(started),
+			})
+		}
+	}()
+	localNodeID := c.node.NodeID()
+	path = PresenceEndpointLookupPathRemoteBulk
+	if leaderNodeID == localNodeID {
+		path = PresenceEndpointLookupPathLegacyFallback
+		if _, ok := c.local.(accessnode.PresenceTargetBatchAuthority); ok {
+			path = PresenceEndpointLookupPathLocalBulk
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		fillPresenceEndpointLookupErrors(results, resultIndexes, err)
+		return
+	}
+	if leaderNodeID == localNodeID {
+		if targetBatch, ok := c.local.(accessnode.PresenceTargetBatchAuthority); ok {
+			localResults := targetBatch.EndpointsByTargets(ctx, batch.groups)
+			if len(localResults) != len(batch.groups) {
+				err := fmt.Errorf("%w: aligned local endpoint result count %d does not match group count %d", authoritypresence.ErrRouteNotReady, len(localResults), len(batch.groups))
+				fillPresenceEndpointLookupErrors(results, resultIndexes, err)
+				return
+			}
+			for i, result := range localResults {
+				results[resultIndexes[i]] = result
+			}
+			return
+		}
+		for i, group := range batch.groups {
+			results[resultIndexes[i]] = c.endpointsByExactTarget(ctx, group)
+		}
+		return
+	}
+	if c.remote == nil {
+		fillPresenceEndpointLookupErrors(results, resultIndexes, authoritypresence.ErrRouteNotReady)
+		return
+	}
+	remoteResults, err := c.remote.EndpointsByTargets(ctx, leaderNodeID, batch.groups)
+	if err != nil {
+		fillPresenceEndpointLookupErrors(results, resultIndexes, err)
+		return
+	}
+	if len(remoteResults) != len(batch.groups) {
+		err := fmt.Errorf("%w: aligned endpoint result count %d does not match group count %d", authoritypresence.ErrRouteNotReady, len(remoteResults), len(batch.groups))
+		fillPresenceEndpointLookupErrors(results, resultIndexes, err)
+		return
+	}
+	for i, result := range remoteResults {
+		results[resultIndexes[i]] = result
+	}
 }
 
 func singlePresenceEndpointLeader(groups []presence.EndpointLookupGroup) (uint64, int, bool) {

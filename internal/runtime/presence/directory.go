@@ -397,7 +397,41 @@ func (d *Directory) EndpointsByTargets(groups []EndpointLookupGroup) []EndpointL
 	}
 
 	shardCount := len(d.shards)
-	scratch := make([]int, shardCount*3+1)
+	if len(groups) == 1 {
+		group := groups[0]
+		shard := &d.shards[int(group.Target.HashSlot)%shardCount]
+		shard.mu.RLock()
+		slot, err := d.validateTargetLocked(shard, group.Target)
+		if err != nil {
+			results[0].Err = err
+		} else if (d.requireRecovery || slot.generation != nil) && !slot.recoveryReady(group.UIDs) {
+			results[0].Err = ErrRouteNotReady
+		} else {
+			routeCount := 0
+			for _, uid := range group.UIDs {
+				routeCount += len(slot.byUID[uid])
+			}
+			if routeCount > 0 {
+				routes := make([]Route, 0, routeCount)
+				routes = slot.appendEndpointsByUIDsLocked(routes, group.UIDs)
+				if len(routes) > 0 {
+					results[0].Routes = routes[:len(routes):len(routes)]
+				}
+			}
+		}
+		shard.mu.RUnlock()
+		return results
+	}
+
+	const stackDirectoryShards = 64
+	const stackDirectoryGroups = 512
+	var scratchStack [stackDirectoryShards*3 + 1]int
+	var scratch []int
+	if shardCount <= stackDirectoryShards {
+		scratch = scratchStack[:shardCount*3+1]
+	} else {
+		scratch = make([]int, shardCount*3+1)
+	}
 	counts := scratch[:shardCount]
 	offsets := scratch[shardCount : shardCount*2+1]
 	next := scratch[shardCount*2+1:]
@@ -408,13 +442,23 @@ func (d *Directory) EndpointsByTargets(groups []EndpointLookupGroup) []EndpointL
 		offsets[shardIndex+1] = offsets[shardIndex] + count
 	}
 	copy(next, offsets[:shardCount])
-	order := make([]int, len(groups))
+	var orderStack [stackDirectoryGroups]int
+	var order []int
+	if len(groups) <= len(orderStack) {
+		order = orderStack[:len(groups)]
+	} else {
+		order = make([]int, len(groups))
+	}
 	for groupIndex, group := range groups {
 		shardIndex := int(group.Target.HashSlot) % shardCount
 		order[next[shardIndex]] = groupIndex
 		next[shardIndex]++
 	}
 
+	// Share one growing backing buffer across shards so multi-shard lookups
+	// avoid allocating one small slice per shard. Each group's view is
+	// capacity-capped via 3-index slicing so later appends cannot alias it.
+	var allRoutes []Route
 	for shardIndex, count := range counts {
 		if count == 0 {
 			continue
@@ -438,18 +482,28 @@ func (d *Directory) EndpointsByTargets(groups []EndpointLookupGroup) []EndpointL
 				routeCount += len(slot.byUID[uid])
 			}
 		}
+		if routeCount == 0 {
+			shard.mu.RUnlock()
+			continue
+		}
 
-		shardRoutes := make([]Route, 0, routeCount)
+		if cap(allRoutes)-len(allRoutes) < routeCount {
+			nextCap := max(routeCount, min(len(groups), 64))
+			if double := cap(allRoutes) * 2; double > nextCap {
+				nextCap = double
+			}
+			allRoutes = make([]Route, 0, nextCap)
+		}
 		for _, groupIndex := range groupIndexes {
 			if results[groupIndex].Err != nil {
 				continue
 			}
 			group := groups[groupIndex]
 			slot := shard.slots[group.Target.HashSlot]
-			groupStart := len(shardRoutes)
-			shardRoutes = slot.appendEndpointsByUIDsLocked(shardRoutes, group.UIDs)
-			if groupEnd := len(shardRoutes); groupEnd > groupStart {
-				results[groupIndex].Routes = shardRoutes[groupStart:groupEnd:groupEnd]
+			groupStart := len(allRoutes)
+			allRoutes = slot.appendEndpointsByUIDsLocked(allRoutes, group.UIDs)
+			if groupEnd := len(allRoutes); groupEnd > groupStart {
+				results[groupIndex].Routes = allRoutes[groupStart:groupEnd:groupEnd]
 			}
 		}
 		shard.mu.RUnlock()

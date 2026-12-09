@@ -141,12 +141,26 @@ func (a *Adapter) EncodeOwned(sess session.Session, f frame.Frame, _ session.Out
 	if a == nil {
 		return nil, nil, nil
 	}
+	var sealed frame.RecvPacket
+	var sealedPayloadEntry *pooledEncodeBuffer
 	if recv, ok := f.(*frame.RecvPacket); ok && !recv.Setting.IsSet(frame.SettingNoEncrypt) && wkprotoenc.SessionEncryptionEnabled(sess) {
-		sealed, err := sealRecvPacketForSession(sess, recv)
-		if err != nil {
-			return nil, nil, err
+		if sessionCrypto, hasCrypto := wkprotoenc.SessionCryptoFromSession(sess); hasCrypto {
+			sealedPayloadEntry = encodeBufferPool.Get().(*pooledEncodeBuffer)
+			encrypted, err := wkprotoenc.SealRecvPacketWithCryptoInto(&sealed, recv, sessionCrypto, sealedPayloadEntry.buf[:0])
+			if err != nil {
+				clear(sealedPayloadEntry.buf)
+				sealedPayloadEntry.ReleasePayload()
+				return nil, nil, err
+			}
+			sealedPayloadEntry.buf = encrypted
+			f = &sealed
+		} else {
+			sealedPkt, err := sealRecvPacketForSession(sess, recv)
+			if err != nil {
+				return nil, nil, err
+			}
+			f = sealedPkt
 		}
-		f = sealed
 	}
 	version, ok := sessionVersion(sess, true)
 	if !ok {
@@ -154,6 +168,10 @@ func (a *Adapter) EncodeOwned(sess session.Session, f frame.Frame, _ session.Out
 	}
 	entry := encodeBufferPool.Get().(*pooledEncodeBuffer)
 	encoded, err := a.codec.EncodeFrameInto(entry.buf, f, version)
+	if sealedPayloadEntry != nil {
+		clear(sealedPayloadEntry.buf)
+		sealedPayloadEntry.ReleasePayload()
+	}
 	if err != nil {
 		entry.ReleasePayload()
 		return nil, nil, err
