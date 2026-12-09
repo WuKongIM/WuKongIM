@@ -219,6 +219,24 @@ func (s *Scanner) String() (string, error) {
 	if err := s.require(TypeString); err != nil {
 		return "", err
 	}
+	if len(s.bytes) == 0 {
+		return "", nil
+	}
+	return string(s.bytes), nil
+}
+
+// StringMatch returns the current string column value, reusing expected without
+// heap allocation when the encoded bytes match verbatim.
+func (s *Scanner) StringMatch(expected string) (string, error) {
+	if err := s.require(TypeString); err != nil {
+		return "", err
+	}
+	if len(s.bytes) == 0 {
+		return "", nil
+	}
+	if len(expected) == len(s.bytes) && string(s.bytes) == expected {
+		return expected, nil
+	}
 	return string(s.bytes), nil
 }
 

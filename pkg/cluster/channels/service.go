@@ -702,9 +702,20 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 		localIndexes = make([]int, 0, localCount)
 		localRequests = make([]ConversationHeadRequest, 0, localCount)
 	}
-	for i := range remoteBuckets {
-		remoteBuckets[i].indexes = make([]int, 0, remoteBuckets[i].count)
-		remoteBuckets[i].requests = make([]ConversationHeadRequest, 0, remoteBuckets[i].count)
+	if len(remoteBuckets) > 0 {
+		remoteTotal := 0
+		for i := range remoteBuckets {
+			remoteTotal += remoteBuckets[i].count
+		}
+		allIndexes := make([]int, remoteTotal)
+		allRequests := make([]ConversationHeadRequest, remoteTotal)
+		cursor := 0
+		for i := range remoteBuckets {
+			c := remoteBuckets[i].count
+			remoteBuckets[i].indexes = allIndexes[cursor : cursor : cursor+c]
+			remoteBuckets[i].requests = allRequests[cursor : cursor : cursor+c]
+			cursor += c
+		}
 	}
 	// Run local persisted head reads directly into results without allocating
 	// intermediate localRequests/localIndexes slices.
@@ -928,12 +939,6 @@ func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, p
 	if len(reads) == 0 {
 		return results, nil
 	}
-	type remoteItem struct {
-		index   int
-		request CommittedReadRequest
-	}
-	localItems := make([]remoteItem, 0, len(reads))
-	remoteByLeader := make(map[ch.NodeID][]remoteItem)
 	ids := make([]ch.ChannelID, len(reads))
 	for i, read := range reads {
 		ids[i] = read.ChannelID
@@ -942,7 +947,26 @@ func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, p
 	if err != nil {
 		return nil, err
 	}
-	for index, read := range reads {
+	type remoteReadBucket struct {
+		leader   ch.NodeID
+		count    int
+		indexes  []int
+		requests []CommittedReadRequest
+	}
+	var bucketBuf [4]remoteReadBucket
+	remoteBuckets := bucketBuf[:0]
+	findOrAddBucket := func(leader ch.NodeID) int {
+		for i := range remoteBuckets {
+			if remoteBuckets[i].leader == leader {
+				return i
+			}
+		}
+		remoteBuckets = append(remoteBuckets, remoteReadBucket{leader: leader})
+		return len(remoteBuckets) - 1
+	}
+	localCount := 0
+	remoteTotal := 0
+	for index := range reads {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -959,7 +983,38 @@ func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, p
 			results[index].Err = ch.ErrChannelNotFound
 			continue
 		}
-		item := remoteItem{index: index, request: CommittedReadRequest{
+		if meta.Leader == s.localNode {
+			localCount++
+		} else {
+			remoteBuckets[findOrAddBucket(meta.Leader)].count++
+			remoteTotal++
+		}
+	}
+	var (
+		localIndexes  []int
+		localRequests []CommittedReadRequest
+	)
+	if localCount > 0 {
+		localIndexes = make([]int, 0, localCount)
+		localRequests = make([]CommittedReadRequest, 0, localCount)
+	}
+	if remoteTotal > 0 {
+		allIndexes := make([]int, remoteTotal)
+		allRequests := make([]CommittedReadRequest, remoteTotal)
+		cursor := 0
+		for i := range remoteBuckets {
+			c := remoteBuckets[i].count
+			remoteBuckets[i].indexes = allIndexes[cursor : cursor : cursor+c]
+			remoteBuckets[i].requests = allRequests[cursor : cursor : cursor+c]
+			cursor += c
+		}
+	}
+	for index, read := range reads {
+		if results[index].Err != nil {
+			continue
+		}
+		meta := metas[index].Meta
+		req := CommittedReadRequest{
 			CommittedRead:        read,
 			RetentionThroughSeq:  meta.RetentionThroughSeq,
 			ExpectedLeader:       meta.Leader,
@@ -967,51 +1022,48 @@ func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, p
 			ExpectedLeaderEpoch:  meta.LeaderEpoch,
 			ExpectedMinISR:       meta.MinISR,
 			localMeta:            &metas[index].Meta,
-		}}
+		}
 		if meta.Leader == s.localNode {
-			localItems = append(localItems, item)
+			localIndexes = append(localIndexes, index)
+			localRequests = append(localRequests, req)
 			continue
 		}
-		remoteByLeader[meta.Leader] = append(remoteByLeader[meta.Leader], item)
+		bi := findOrAddBucket(meta.Leader)
+		remoteBuckets[bi].indexes = append(remoteBuckets[bi].indexes, index)
+		remoteBuckets[bi].requests = append(remoteBuckets[bi].requests, req)
 	}
-	if len(localItems) > 0 {
-		requests := make([]CommittedReadRequest, len(localItems))
-		for index, item := range localItems {
-			requests[index] = item.request
-		}
-		localResults := s.readSelectedMessageBatch(ctx, requests, persisted)
-		for index, item := range localItems {
-			results[item.index] = localResults[index]
+	if len(localRequests) > 0 {
+		localResults := s.readSelectedMessageBatch(ctx, localRequests, persisted)
+		for index, origIdx := range localIndexes {
+			results[origIdx] = localResults[index]
 		}
 	}
-	for leader, items := range remoteByLeader {
+	for i := range remoteBuckets {
+		bucket := &remoteBuckets[i]
 		if s.forward == nil {
-			for _, item := range items {
-				results[item.index].Err = ch.ErrNotLeader
+			for _, origIdx := range bucket.indexes {
+				results[origIdx].Err = ch.ErrNotLeader
 			}
 			continue
 		}
-		request := CommittedReadsRequest{Persisted: persisted, Items: make([]CommittedReadRequest, len(items))}
-		for index, item := range items {
-			request.Items[index] = item.request
-		}
-		response, err := s.forward.ForwardCommittedReads(ctx, leader, request)
+		request := CommittedReadsRequest{Persisted: persisted, Items: bucket.requests}
+		response, err := s.forward.ForwardCommittedReads(ctx, bucket.leader, request)
 		if err != nil {
-			for _, item := range items {
-				results[item.index].Err = err
+			for _, origIdx := range bucket.indexes {
+				results[origIdx].Err = err
 			}
 			continue
 		}
-		if len(response.Items) != len(items) {
-			for _, item := range items {
-				results[item.index].Err = ch.ErrInvalidConfig
+		if len(response.Items) != len(bucket.indexes) {
+			for _, origIdx := range bucket.indexes {
+				results[origIdx].Err = ch.ErrInvalidConfig
 			}
 			continue
 		}
-		for index, item := range items {
+		for index, origIdx := range bucket.indexes {
 			result := response.Items[index]
 			result.Read.Messages = normalizeOwnedMessages(result.Read.Messages)
-			results[item.index] = result
+			results[origIdx] = result
 		}
 	}
 	return results, nil

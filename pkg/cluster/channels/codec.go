@@ -334,7 +334,13 @@ func encodeConversationHeadsRequestVersion(req ConversationHeadsRequest, version
 	if req.Persisted {
 		kind = kindPersistedConversationHeads
 	}
-	return encodeRequestFrame(version, kind, appendConversationHeadsRequest(nil, req, version))
+	if !isValidRequestCodecVersion(version, kind) {
+		return nil, errInvalidCodecFrame
+	}
+	est := 2 + 8 + len(req.UID) + len(req.Items)*48
+	dst := make([]byte, 2, est)
+	dst[0], dst[1] = version, kind
+	return appendConversationHeadsRequest(dst, req, version), nil
 }
 
 func decodeConversationHeadsRequest(data []byte) (ConversationHeadsRequest, error) {
@@ -362,8 +368,22 @@ func encodeConversationHeadsResponse(resp ConversationHeadsResponse) ([]byte, er
 }
 
 func decodeConversationHeadsResponse(data []byte) (ConversationHeadsResponse, error) {
-	var resp ConversationHeadsResponse
-	return resp, decodeRPCResult(data, kindConversationHeadsResponse, &resp)
+	return decodeConversationHeadsResponseWithHints(data, nil)
+}
+
+func decodeConversationHeadsResponseWithHints(data []byte, hints []ConversationHeadRequest) (ConversationHeadsResponse, error) {
+	version, body, offset, err := decodeRPCResultHeader(data, kindConversationHeadsResponse)
+	if err != nil {
+		return ConversationHeadsResponse{}, err
+	}
+	resp, next, err := readConversationHeadsResponseWithHints(body, offset, version, hints)
+	if err != nil {
+		return ConversationHeadsResponse{}, err
+	}
+	if next != len(body) {
+		return ConversationHeadsResponse{}, fmt.Errorf("channels: trailing result payload bytes")
+	}
+	return resp, nil
 }
 
 func encodeCommittedReadsRequestVersion(req CommittedReadsRequest, version uint8) ([]byte, error) {
@@ -380,7 +400,13 @@ func encodeCommittedReadsRequestVersion(req CommittedReadsRequest, version uint8
 		}
 		kind = kindPersistedMessageReads
 	}
-	return encodeRequestFrame(version, kind, appendCommittedReadsRequest(nil, req))
+	if !isValidRequestCodecVersion(version, kind) {
+		return nil, errInvalidCodecFrame
+	}
+	est := 2 + 8 + len(req.Items)*48
+	dst := make([]byte, 2, est)
+	dst[0], dst[1] = version, kind
+	return appendCommittedReadsRequest(dst, req), nil
 }
 
 func decodeCommittedReadsRequest(data []byte) (CommittedReadsRequest, error) {
@@ -417,8 +443,22 @@ func decodeCommittedReadsRequest(data []byte) (CommittedReadsRequest, error) {
 }
 
 func decodeCommittedReadsResponse(data []byte) (CommittedReadsResponse, error) {
-	var resp CommittedReadsResponse
-	return resp, decodeRPCResult(data, kindCommittedReadsResponse, &resp)
+	return decodeCommittedReadsResponseWithHints(data, nil)
+}
+
+func decodeCommittedReadsResponseWithHints(data []byte, hints []CommittedReadRequest) (CommittedReadsResponse, error) {
+	version, body, offset, err := decodeRPCResultHeader(data, kindCommittedReadsResponse)
+	if err != nil {
+		return CommittedReadsResponse{}, err
+	}
+	resp, next, err := readCommittedReadsResponseWithHints(body, offset, version, hints)
+	if err != nil {
+		return CommittedReadsResponse{}, err
+	}
+	if next != len(body) {
+		return CommittedReadsResponse{}, fmt.Errorf("channels: trailing result payload bytes")
+	}
+	return resp, nil
 }
 
 // rpcApplicationError is the compact cross-node form for sentinel errors.
@@ -555,28 +595,36 @@ func messageWireSize(message *ch.Message, version uint8) int {
 	return size
 }
 
-func decodeRPCResult(data []byte, kind uint8, payload any) error {
+func decodeRPCResultHeader(data []byte, kind uint8) (uint8, []byte, int, error) {
 	version, body, err := decodeFrameWithVersion(data, kind)
 	if err != nil {
-		return err
+		return 0, nil, 0, err
 	}
 	if len(body) == 0 {
-		return fmt.Errorf("channels: missing result status")
+		return 0, nil, 0, fmt.Errorf("channels: missing result status")
 	}
 	status := body[0]
 	offset := 1
 	if status == rpcResultErr {
 		appErr, next, err := readRPCApplicationError(body, offset)
 		if err != nil {
-			return err
+			return 0, nil, 0, err
 		}
 		if next != len(body) {
-			return fmt.Errorf("channels: trailing result error bytes")
+			return 0, nil, 0, fmt.Errorf("channels: trailing result error bytes")
 		}
-		return decodeRPCApplicationError(appErr)
+		return 0, nil, 0, decodeRPCApplicationError(appErr)
 	}
 	if status != rpcResultOK {
-		return fmt.Errorf("channels: invalid result status")
+		return 0, nil, 0, fmt.Errorf("channels: invalid result status")
+	}
+	return version, body, offset, nil
+}
+
+func decodeRPCResult(data []byte, kind uint8, payload any) error {
+	version, body, offset, err := decodeRPCResultHeader(data, kind)
+	if err != nil {
+		return err
 	}
 	if payload == nil {
 		if offset != len(body) {
@@ -594,6 +642,17 @@ func decodeRPCResult(data []byte, kind uint8, payload any) error {
 	return nil
 }
 
+func isValidRequestCodecVersion(version uint8, kind uint8) bool {
+	return version == legacyCodecVersionV5 ||
+		version == legacyCodecVersionV6 ||
+		version == legacyCodecVersionV7 ||
+		version == legacyCodecVersionV8 ||
+		version == legacyCodecVersionV9 ||
+		version == legacyCodecVersionV10 ||
+		version == codecVersion ||
+		(version == appendRouteCodecVersion && (kind == kindAppend || kind == kindAppendBatch))
+}
+
 func encodeFrame(kind uint8, payload []byte) []byte {
 	return encodeFrameVersion(codecVersion, kind, payload)
 }
@@ -605,7 +664,7 @@ func encodeFrameVersion(version uint8, kind uint8, payload []byte) []byte {
 }
 
 func encodeRequestFrame(version uint8, kind uint8, payload []byte) ([]byte, error) {
-	if version != legacyCodecVersionV5 && version != legacyCodecVersionV6 && version != legacyCodecVersionV7 && version != legacyCodecVersionV8 && version != legacyCodecVersionV9 && version != legacyCodecVersionV10 && version != codecVersion && !(version == appendRouteCodecVersion && (kind == kindAppend || kind == kindAppendBatch)) {
+	if !isValidRequestCodecVersion(version, kind) {
 		return nil, errInvalidCodecFrame
 	}
 	return encodeFrameVersion(version, kind, payload), nil
@@ -1363,13 +1422,17 @@ func appendLastVisibleResponse(dst []byte, resp LastVisibleResponse, version uin
 }
 
 func readLastVisibleResponse(body []byte, offset int, version uint8) (LastVisibleResponse, int, error) {
+	return readLastVisibleResponseExpected(body, offset, version, "", "")
+}
+
+func readLastVisibleResponseExpected(body []byte, offset int, version uint8, expectedChannelID string, expectedFromUID string) (LastVisibleResponse, int, error) {
 	var resp LastVisibleResponse
 	var err error
 	if resp.Found, offset, err = readBool(body, offset, "last visible found"); err != nil {
 		return LastVisibleResponse{}, offset, err
 	}
 	if resp.Found {
-		if resp.Message, offset, err = readMessage(body, offset, version); err != nil {
+		if resp.Message, offset, err = readMessageExpected(body, offset, version, expectedChannelID, "", expectedFromUID); err != nil {
 			return LastVisibleResponse{}, offset, err
 		}
 	}
@@ -1403,6 +1466,10 @@ func appendConversationHeadsResponse(dst []byte, resp ConversationHeadsResponse,
 }
 
 func readConversationHeadsResponse(body []byte, offset int, version uint8) (ConversationHeadsResponse, int, error) {
+	return readConversationHeadsResponseWithHints(body, offset, version, nil)
+}
+
+func readConversationHeadsResponseWithHints(body []byte, offset int, version uint8, hints []ConversationHeadRequest) (ConversationHeadsResponse, int, error) {
 	nilSlice, count, next, err := readSliceHeader(body, offset, "conversation head results")
 	if err != nil {
 		return ConversationHeadsResponse{}, offset, err
@@ -1412,13 +1479,21 @@ func readConversationHeadsResponse(body []byte, offset int, version uint8) (Conv
 		return ConversationHeadsResponse{}, offset, nil
 	}
 	response := ConversationHeadsResponse{Items: make([]ConversationHeadResult, count)}
+	var lastFromUID string
 	for index := range response.Items {
 		if response.Items[index].Err, offset, err = readOptionalRPCApplicationError(body, offset); err != nil {
 			return ConversationHeadsResponse{}, offset, err
 		}
+		var expectedChannelID string
+		if index < len(hints) {
+			expectedChannelID = hints[index].ChannelID.ID
+		}
 		var lastVisible LastVisibleResponse
-		if lastVisible, offset, err = readLastVisibleResponse(body, offset, version); err != nil {
+		if lastVisible, offset, err = readLastVisibleResponseExpected(body, offset, version, expectedChannelID, lastFromUID); err != nil {
 			return ConversationHeadsResponse{}, offset, err
+		}
+		if lastVisible.Found && lastVisible.Message.FromUID != "" {
+			lastFromUID = lastVisible.Message.FromUID
 		}
 		response.Items[index].Head = conversationHeadFromResponse(lastVisible)
 		if version >= legacyCodecVersionV10 {
@@ -1553,6 +1628,10 @@ func appendCommittedReadsResponse(dst []byte, resp CommittedReadsResponse, versi
 }
 
 func readCommittedReadsResponse(body []byte, offset int, version uint8) (CommittedReadsResponse, int, error) {
+	return readCommittedReadsResponseWithHints(body, offset, version, nil)
+}
+
+func readCommittedReadsResponseWithHints(body []byte, offset int, version uint8, hints []CommittedReadRequest) (CommittedReadsResponse, int, error) {
 	nilSlice, count, next, err := readSliceHeader(body, offset, "committed read results")
 	if err != nil {
 		return CommittedReadsResponse{}, offset, err
@@ -1567,7 +1646,11 @@ func readCommittedReadsResponse(body []byte, offset int, version uint8) (Committ
 		if item.Err, offset, err = readOptionalRPCApplicationError(body, offset); err != nil {
 			return CommittedReadsResponse{}, offset, err
 		}
-		if item.Read.Messages, offset, err = readMessages(body, offset, version); err != nil {
+		var expectedChannelID string
+		if index < len(hints) {
+			expectedChannelID = hints[index].ChannelID.ID
+		}
+		if item.Read.Messages, offset, err = readMessagesExpected(body, offset, version, expectedChannelID); err != nil {
 			return CommittedReadsResponse{}, offset, err
 		}
 		if item.Read.NextSeq, offset, err = readUvarint(body, offset); err != nil {
@@ -1630,6 +1713,10 @@ func appendMessage(dst []byte, msg ch.Message, version uint8) []byte {
 }
 
 func readMessage(body []byte, offset int, version uint8) (ch.Message, int, error) {
+	return readMessageExpected(body, offset, version, "", "", "")
+}
+
+func readMessageExpected(body []byte, offset int, version uint8, expectedChannelID, expectedChannelKey, expectedFromUID string) (ch.Message, int, error) {
 	var msg ch.Message
 	var err error
 	if msg.MessageID, offset, err = readUvarint(body, offset); err != nil {
@@ -1638,13 +1725,13 @@ func readMessage(body []byte, offset int, version uint8) (ch.Message, int, error
 	if msg.MessageSeq, offset, err = readUvarint(body, offset); err != nil {
 		return ch.Message{}, offset, err
 	}
-	if msg.ChannelID, offset, err = readString(body, offset); err != nil {
+	if msg.ChannelID, offset, err = readStringMatch(body, offset, expectedChannelID); err != nil {
 		return ch.Message{}, offset, err
 	}
 	if msg.ChannelType, offset, err = readByte(body, offset, "message channel type"); err != nil {
 		return ch.Message{}, offset, err
 	}
-	if msg.FromUID, offset, err = readString(body, offset); err != nil {
+	if msg.FromUID, offset, err = readStringMatch(body, offset, expectedFromUID); err != nil {
 		return ch.Message{}, offset, err
 	}
 	if msg.ClientMsgNo, offset, err = readString(body, offset); err != nil {
@@ -1652,13 +1739,13 @@ func readMessage(body []byte, offset int, version uint8) (ch.Message, int, error
 	}
 	switch version {
 	case legacyCodecVersionV3:
-		return readMessageV3LegacyRemainder(body, offset, msg)
+		return readMessageV3LegacyRemainder(body, offset, msg, expectedChannelKey)
 	case legacyCodecVersionV4:
-		return readMessageV4Remainder(body, offset, msg)
+		return readMessageV4Remainder(body, offset, msg, expectedChannelKey)
 	case legacyCodecVersionV5, legacyCodecVersionV6, legacyCodecVersionV7:
-		return readMessageV5Remainder(body, offset, msg)
+		return readMessageV5Remainder(body, offset, msg, expectedChannelKey)
 	case legacyCodecVersionV8, legacyCodecVersionV9, legacyCodecVersionV10, codecVersion, appendRouteCodecVersion:
-		msg, offset, err = readMessageV5Remainder(body, offset, msg)
+		msg, offset, err = readMessageV5Remainder(body, offset, msg, expectedChannelKey)
 		if err == nil {
 			msg.RedDot, offset, err = readBool(body, offset, "red dot")
 		}
@@ -1677,7 +1764,7 @@ func readMessage(body []byte, offset int, version uint8) (ch.Message, int, error
 	}
 }
 
-func readMessageV5Remainder(body []byte, offset int, msg ch.Message) (ch.Message, int, error) {
+func readMessageV5Remainder(body []byte, offset int, msg ch.Message, expectedChannelKey string) (ch.Message, int, error) {
 	var err error
 	if msg.ServerTimestampMS, offset, err = readInt64(body, offset, "message server timestamp ms"); err != nil {
 		return ch.Message{}, offset, err
@@ -1688,10 +1775,10 @@ func readMessageV5Remainder(body []byte, offset int, msg ch.Message) (ch.Message
 	if msg.TraceID, offset, err = readString(body, offset); err != nil {
 		return ch.Message{}, offset, err
 	}
-	return readMessageV3AfterTrace(body, offset, msg)
+	return readMessageV3AfterTrace(body, offset, msg, expectedChannelKey)
 }
 
-func readMessageV4Remainder(body []byte, offset int, msg ch.Message) (ch.Message, int, error) {
+func readMessageV4Remainder(body []byte, offset int, msg ch.Message, expectedChannelKey string) (ch.Message, int, error) {
 	var err error
 	if msg.ServerTimestampMS, offset, err = readInt64(body, offset, "message server timestamp ms"); err != nil {
 		return ch.Message{}, offset, err
@@ -1699,27 +1786,25 @@ func readMessageV4Remainder(body []byte, offset int, msg ch.Message) (ch.Message
 	if msg.TraceID, offset, err = readString(body, offset); err != nil {
 		return ch.Message{}, offset, err
 	}
-	return readMessageV3AfterTrace(body, offset, msg)
+	return readMessageV3AfterTrace(body, offset, msg, expectedChannelKey)
 }
 
 // readMessageV3LegacyRemainder decodes the original v3 message tail used before
 // ServerTimestampMS was inserted, which keeps rolling upgrades from misreading
 // old v3 frames.
-func readMessageV3LegacyRemainder(body []byte, offset int, msg ch.Message) (ch.Message, int, error) {
+func readMessageV3LegacyRemainder(body []byte, offset int, msg ch.Message, expectedChannelKey string) (ch.Message, int, error) {
 	var err error
 	if msg.TraceID, offset, err = readString(body, offset); err != nil {
 		return ch.Message{}, offset, err
 	}
-	return readMessageV3AfterTrace(body, offset, msg)
+	return readMessageV3AfterTrace(body, offset, msg, expectedChannelKey)
 }
 
-func readMessageV3AfterTrace(body []byte, offset int, msg ch.Message) (ch.Message, int, error) {
+func readMessageV3AfterTrace(body []byte, offset int, msg ch.Message, expectedChannelKey string) (ch.Message, int, error) {
 	var err error
-	var channelKey ch.ChannelKey
-	if channelKey, offset, err = readChannelKey(body, offset); err != nil {
+	if msg.ChannelKey, offset, err = readStringMatch(body, offset, expectedChannelKey); err != nil {
 		return ch.Message{}, offset, err
 	}
-	msg.ChannelKey = string(channelKey)
 	if msg.Payload, offset, err = readOptionalBytes(body, offset, "message payload"); err != nil {
 		return ch.Message{}, offset, err
 	}
@@ -1735,6 +1820,10 @@ func appendMessages(dst []byte, messages []ch.Message, version uint8) []byte {
 }
 
 func readMessages(body []byte, offset int, version uint8) ([]ch.Message, int, error) {
+	return readMessagesExpected(body, offset, version, "")
+}
+
+func readMessagesExpected(body []byte, offset int, version uint8, expectedChannelID string) ([]ch.Message, int, error) {
 	nilSlice, count, next, err := readSliceHeader(body, offset, "messages")
 	if err != nil {
 		return nil, offset, err
@@ -1744,9 +1833,23 @@ func readMessages(body []byte, offset int, version uint8) ([]ch.Message, int, er
 		return nil, offset, nil
 	}
 	messages := make([]ch.Message, count)
+	var (
+		prevChannelID  = expectedChannelID
+		prevChannelKey string
+		prevFromUID    string
+	)
 	for i := range messages {
-		if messages[i], offset, err = readMessage(body, offset, version); err != nil {
+		if messages[i], offset, err = readMessageExpected(body, offset, version, prevChannelID, prevChannelKey, prevFromUID); err != nil {
 			return nil, offset, err
+		}
+		if messages[i].ChannelID != "" {
+			prevChannelID = messages[i].ChannelID
+		}
+		if messages[i].ChannelKey != "" {
+			prevChannelKey = messages[i].ChannelKey
+		}
+		if messages[i].FromUID != "" {
+			prevFromUID = messages[i].FromUID
 		}
 	}
 	return messages, offset, nil
@@ -2242,9 +2345,21 @@ func appendString(dst []byte, value string) []byte {
 }
 
 func readString(body []byte, offset int) (string, int, error) {
+	return readStringMatch(body, offset, "")
+}
+
+// readStringMatch decodes a length-prefixed string, reusing expected without
+// heap allocation when the wire bytes match verbatim.
+func readStringMatch(body []byte, offset int, expected string) (string, int, error) {
 	value, next, err := readBytes(body, offset, "string")
 	if err != nil {
 		return "", offset, err
+	}
+	if len(value) == 0 {
+		return "", next, nil
+	}
+	if len(expected) == len(value) && string(value) == expected {
+		return expected, next, nil
 	}
 	return string(value), next, nil
 }

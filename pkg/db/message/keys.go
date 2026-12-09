@@ -96,7 +96,12 @@ func encodeMessageRowKey(channelKey ChannelKey, seq uint64, familyID uint16) []b
 }
 
 func decodeMessageRowKey(channelKey ChannelKey, key []byte) (seq uint64, familyID uint16, ok bool) {
-	prefix := encodeMessageRowPrefix(channelKey)
+	var prefixBuf [128]byte
+	prefix := appendMessageTableKey(prefixBuf[:0], channelKey, keycodec.SpaceRow)
+	return decodeMessageRowKeyWithPrefix(prefix, key)
+}
+
+func decodeMessageRowKeyWithPrefix(prefix []byte, key []byte) (seq uint64, familyID uint16, ok bool) {
 	if !bytes.HasPrefix(key, prefix) {
 		return 0, 0, false
 	}
@@ -105,6 +110,19 @@ func decodeMessageRowKey(channelKey ChannelKey, key []byte) (seq uint64, familyI
 		return 0, 0, false
 	}
 	return binary.BigEndian.Uint64(rest[:8]), binary.BigEndian.Uint16(rest[8:]), true
+}
+
+// appendPrefixEnd appends the exclusive upper bound for prefix into dst without
+// allocating when dst has sufficient capacity, matching keycodec.PrefixEnd.
+func appendPrefixEnd(dst []byte, prefix []byte) []byte {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] < 0xff {
+			dst = append(dst, prefix[:i+1]...)
+			dst[len(dst)-1]++
+			return dst
+		}
+	}
+	return nil
 }
 
 func encodeMessageIndexPrefix(channelKey ChannelKey, indexID uint16) []byte {

@@ -1530,27 +1530,62 @@ func (s *ChannelStore) GetLastSenderMessageSeq(ctx context.Context, fromUID stri
 
 // ListMessagesBySeq scans persisted messages by sequence while preserving caller cancellation.
 func (s *ChannelStore) ListMessagesBySeq(ctx context.Context, fromSeq uint64, limit int, maxBytes int, reverse bool) ([]channel.Message, error) {
-	if err := s.beginUse(); err != nil {
+	messages := make([]channel.Message, 0, boundedCapacity(16, limit))
+	if err := s.VisitMessagesBySeq(ctx, fromSeq, 0, 0, limit, maxBytes, reverse, func(msg channel.Message) bool {
+		messages = append(messages, msg)
+		return true
+	}); err != nil {
 		return nil, err
 	}
-	defer s.endUse()
-	var (
-		rows []messageRow
-		err  error
-	)
-	if reverse {
-		rows, err = s.log.readRowsReverse(ctx, fromSeq, ReadOptions{Limit: limit, MaxBytes: maxBytes})
-	} else {
-		rows, err = s.log.readRows(ctx, fromSeq, 0, ReadOptions{Limit: limit, MaxBytes: maxBytes})
-	}
-	if err != nil {
-		return nil, toChannelError(err)
-	}
-	messages := make([]channel.Message, 0, len(rows))
-	for _, row := range rows {
-		messages = append(messages, channelMessageFromOwnedRow(row))
-	}
 	return messages, nil
+}
+
+// VisitMessagesBySeq streams persisted messages directly into visit without
+// allocating intermediate []messageRow or []channel.Message slices.
+func (s *ChannelStore) VisitMessagesBySeq(
+	ctx context.Context,
+	fromSeq uint64,
+	minSeq uint64,
+	maxSeq uint64,
+	limit int,
+	maxBytes int,
+	reverse bool,
+	visit func(channel.Message) bool,
+) error {
+	if err := s.beginUse(); err != nil {
+		return err
+	}
+	defer s.endUse()
+	var rowPrefix []byte
+	if s.log.appendKeyCache != nil {
+		rowPrefix = s.log.appendKeyCache.rowPrefix
+	}
+	opts := ReadOptions{Limit: limit, MaxBytes: maxBytes}
+	if reverse {
+		if fromSeq == 0 {
+			s.log.appendMu.Lock()
+			leo, err := s.log.loadLEOLocked(ctx)
+			s.log.appendMu.Unlock()
+			if err != nil {
+				return toChannelError(err)
+			}
+			fromSeq = leo
+		}
+		err := scanMessageRowsReverseRaw(ctx, s.log.db, s.log.key, rowPrefix, s.id.ID, fromSeq, minSeq, opts, func(row messageRow) bool {
+			return visit(channelMessageFromOwnedRow(row))
+		})
+		return toChannelError(err)
+	}
+	if fromSeq == 0 {
+		fromSeq = 1
+	}
+	if minSeq > 0 && fromSeq < minSeq {
+		fromSeq = minSeq
+	}
+	err := scanMessageRowsForwardRaw(ctx, s.log.db, s.log.key, rowPrefix, s.id.ID, fromSeq, maxSeq, opts, func(row messageRow) bool {
+		return visit(channelMessageFromOwnedRow(row))
+	})
+	return toChannelError(err)
 }
 
 // ListMessagesByClientMsgNo scans one client_msg_no page in descending sequence order.
@@ -3532,85 +3567,14 @@ func readRowsRaw(ctx context.Context, db *MessageDB, channelKey ChannelKey, from
 	if err := ctxErr(ctx); err != nil {
 		return nil, err
 	}
-	if db == nil || db.engine == nil {
-		return nil, dberrors.ErrClosed
-	}
-	if fromSeq == 0 {
-		fromSeq = 1
-	}
-	prefix := encodeMessageRowPrefix(channelKey)
-	span := keycodec.NewPrefixSpan(prefix)
-	iter, err := db.engine.NewIter(engine.Span{Start: encodeMessageRowKey(channelKey, fromSeq, messageHeaderFamilyID), End: span.End}, engine.IterOptions{})
-	if err != nil {
-		return nil, err
-	}
-	defer iter.Close()
 	rows := make([]messageRow, 0, boundedCapacity(16, opts.Limit))
-	var totalBytes int
-	var current messageRow
-	var currentSeq uint64
-	var haveRow, haveHeader bool
-	flush := func() (bool, error) {
-		if !haveRow {
-			return false, nil
-		}
-		if !haveHeader {
-			return false, fmt.Errorf("%w: incomplete message row at seq %d", dberrors.ErrCorruptState, currentSeq)
-		}
-		if err := validateMaterializedMessageRow(current); err != nil {
-			return false, err
-		}
-		if opts.MaxBytes > 0 && len(rows) > 0 && totalBytes+len(current.Payload)+len(current.PublicationMetadata) > opts.MaxBytes {
-			return true, nil
-		}
-		rows = append(rows, current)
-		totalBytes += len(current.Payload) + len(current.PublicationMetadata)
-		if opts.Limit > 0 && len(rows) >= opts.Limit {
-			return true, nil
-		}
-		haveRow, haveHeader = false, false
-		current = messageRow{}
-		currentSeq = 0
-		return false, nil
-	}
-	for ok := iter.First(); ok; ok = iter.Next() {
-		if err := ctxErr(ctx); err != nil {
-			return nil, err
-		}
-		key := iter.Key()
-		seq, familyID, ok := decodeMessageRowKey(channelKey, key)
-		if !ok {
-			continue
-		}
-		if maxSeq > 0 && seq > maxSeq {
-			break
-		}
-		if !haveRow || seq != currentSeq {
-			stop, err := flush()
-			if err != nil || stop {
-				return rows, err
-			}
-			current = messageRow{MessageSeq: seq}
-			currentSeq = seq
-			haveRow = true
-		}
-		value, err := iter.Value()
-		if err != nil {
-			return nil, err
-		}
-		switch familyID {
-		case messageHeaderFamilyID:
-			if err := decodeMessageHeader(key, value, &current); err != nil {
-				return nil, err
-			}
-			haveHeader = true
-		}
-	}
-	if err := iter.Error(); err != nil {
+	if err := scanMessageRowsForwardRaw(ctx, db, channelKey, nil, "", fromSeq, maxSeq, opts, func(row messageRow) bool {
+		rows = append(rows, row)
+		return true
+	}); err != nil {
 		return nil, err
 	}
-	_, err = flush()
-	return rows, err
+	return rows, nil
 }
 
 func (l *ChannelLog) readRowsReverse(ctx context.Context, fromSeq uint64, opts ReadOptions) ([]messageRow, error) {

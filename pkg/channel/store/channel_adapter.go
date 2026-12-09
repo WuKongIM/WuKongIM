@@ -947,25 +947,27 @@ func (a *messageDBChannelStoreAdapter) ReadCommitted(ctx context.Context, req Re
 	if !req.Reverse && req.MaxSeq > 0 && req.MinSeq > 0 && req.MaxSeq < req.MinSeq {
 		return ReadCommittedResult{NextSeq: readFrom}, nil
 	}
-	messages, err := a.store.ListMessagesBySeq(ctx, readFrom, req.Limit, req.MaxBytes, req.Reverse)
-	if err != nil {
-		return ReadCommittedResult{}, a.mapError(err)
+	capHint := 16
+	if req.Limit > 0 && req.Limit < capHint {
+		capHint = req.Limit
 	}
-	out := make([]ch.Message, 0, len(messages))
+	out := make([]ch.Message, 0, capHint)
 	next := readFrom
-	for _, msg := range messages {
+	// Stream messages directly into out without intermediate []messageRow or
+	// []channel.Message slices while preserving exact NextSeq boundary semantics.
+	err := a.store.VisitMessagesBySeq(ctx, readFrom, 0, req.MaxSeq, req.Limit, req.MaxBytes, req.Reverse, func(msg channel.Message) bool {
 		if req.MinSeq > 0 && msg.MessageSeq < req.MinSeq {
 			if req.Reverse {
 				next = req.MinSeq - 1
-				break
+				return false
 			}
-			continue
+			return true
 		}
 		if req.MaxSeq > 0 && msg.MessageSeq > req.MaxSeq {
 			if req.Reverse {
-				continue
+				return true
 			}
-			break
+			return false
 		}
 		out = append(out, fromOwnedDBMessage(msg))
 		if req.Reverse {
@@ -977,6 +979,10 @@ func (a *messageDBChannelStoreAdapter) ReadCommitted(ctx context.Context, req Re
 		} else {
 			next = msg.MessageSeq + 1
 		}
+		return true
+	})
+	if err != nil {
+		return ReadCommittedResult{}, a.mapError(err)
 	}
 	return ReadCommittedResult{Messages: out, NextSeq: next}, nil
 }

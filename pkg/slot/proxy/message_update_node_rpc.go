@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"sync"
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
@@ -443,8 +442,14 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 	for i, id := range slotIDs {
 		buckets = append(buckets, slotBucket{slotID: id, count: slotCounts[i]})
 	}
-	if len(buckets) > 1 {
-		sort.Slice(buckets, func(i, j int) bool { return buckets[i].slotID < buckets[j].slotID })
+	for i := 1; i < len(buckets); i++ {
+		cur := buckets[i]
+		j := i - 1
+		for j >= 0 && buckets[j].slotID > cur.slotID {
+			buckets[j+1] = buckets[j]
+			j--
+		}
+		buckets[j+1] = cur
 	}
 	if slotPos != nil {
 		for i, b := range buckets {
@@ -492,30 +497,46 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 		writePos[pos] = w + 1
 	}
 
-	var (
-		localGroupsBuf [32]messageUpdateSlotBatch
-		localGroups    = localGroupsBuf[:0]
-		fallbackGroups []messageUpdateSlotBatch
+	const (
+		msgUpdateGroupFallback uint8 = iota
+		msgUpdateGroupLocal
+		msgUpdateGroupRemote
 	)
-	type remoteUpdateBucket struct {
-		nodeID multiraft.NodeID
-		groups []messageUpdateSlotBatch
+	var (
+		groupKindStack   [32]uint8
+		groupLeaderStack [32]multiraft.NodeID
+		groupKind        []uint8
+		groupLeader      []multiraft.NodeID
+	)
+	if len(buckets) <= len(groupKindStack) {
+		groupKind = groupKindStack[:len(buckets)]
+		groupLeader = groupLeaderStack[:len(buckets)]
+	} else {
+		groupKind = make([]uint8, len(buckets))
+		groupLeader = make([]multiraft.NodeID, len(buckets))
 	}
-	var remoteBucketsBuf [8]remoteUpdateBucket
-	remoteBuckets := remoteBucketsBuf[:0]
+
+	type remoteUpdateBucket struct {
+		nodeID   multiraft.NodeID
+		count    int
+		offset   int
+		writePos int
+	}
+	var (
+		remoteBucketsBuf [8]remoteUpdateBucket
+		remoteBuckets    = remoteBucketsBuf[:0]
+		localCount       int
+		fallbackCount    int
+	)
 	for i, b := range buckets {
-		start := offsets[i]
-		end := start + b.count
-		batch := messageUpdateSlotBatch{
-			slotID:  b.slotID,
-			indices: flatIndices[start:end],
-			reads:   flatReads[start:end],
-		}
 		leader, err := s.cluster.LeaderOf(b.slotID)
 		switch {
 		case err == nil && s.cluster.IsLocal(leader):
-			localGroups = append(localGroups, batch)
+			groupKind[i] = msgUpdateGroupLocal
+			localCount++
 		case err == nil && leader != 0:
+			groupKind[i] = msgUpdateGroupRemote
+			groupLeader[i] = leader
 			found := -1
 			for bi := range remoteBuckets {
 				if remoteBuckets[bi].nodeID == leader {
@@ -524,30 +545,82 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 				}
 			}
 			if found < 0 {
-				remoteBuckets = append(remoteBuckets, remoteUpdateBucket{nodeID: leader, groups: make([]messageUpdateSlotBatch, 0, 8)})
-				found = len(remoteBuckets) - 1
+				remoteBuckets = append(remoteBuckets, remoteUpdateBucket{nodeID: leader, count: 1})
+			} else {
+				remoteBuckets[found].count++
 			}
-			remoteBuckets[found].groups = append(remoteBuckets[found].groups, batch)
 		default:
-			fallbackGroups = append(fallbackGroups, batch)
+			groupKind[i] = msgUpdateGroupFallback
+			fallbackCount++
 		}
 	}
 
-	var tasksBuf [16]messageUpdateNodeTask
-	tasks := tasksBuf[:0]
-	if len(localGroups) > 0 {
-		tasks = append(tasks, messageUpdateNodeTask{local: true, groups: localGroups})
-	}
-	if len(remoteBuckets) > 0 {
-		if len(remoteBuckets) > 1 {
-			sort.Slice(remoteBuckets, func(i, j int) bool { return remoteBuckets[i].nodeID < remoteBuckets[j].nodeID })
+	for i := 1; i < len(remoteBuckets); i++ {
+		cur := remoteBuckets[i]
+		j := i - 1
+		for j >= 0 && remoteBuckets[j].nodeID > cur.nodeID {
+			remoteBuckets[j+1] = remoteBuckets[j]
+			j--
 		}
-		for _, bucket := range remoteBuckets {
-			tasks = append(tasks, messageUpdateNodeTask{nodeID: bucket.nodeID, groups: bucket.groups})
+		remoteBuckets[j+1] = cur
+	}
+
+	allGroups := make([]messageUpdateSlotBatch, len(buckets))
+	localCursor := 0
+	groupCursor := localCount
+	for bi := range remoteBuckets {
+		remoteBuckets[bi].offset = groupCursor
+		remoteBuckets[bi].writePos = groupCursor
+		groupCursor += remoteBuckets[bi].count
+	}
+	fallbackBase := groupCursor
+	fallbackCursor := fallbackBase
+
+	for i, b := range buckets {
+		start := offsets[i]
+		end := start + b.count
+		batch := messageUpdateSlotBatch{
+			slotID:  b.slotID,
+			indices: flatIndices[start:end],
+			reads:   flatReads[start:end],
+		}
+		switch groupKind[i] {
+		case msgUpdateGroupLocal:
+			allGroups[localCursor] = batch
+			localCursor++
+		case msgUpdateGroupRemote:
+			leader := groupLeader[i]
+			for bi := range remoteBuckets {
+				if remoteBuckets[bi].nodeID == leader {
+					w := remoteBuckets[bi].writePos
+					allGroups[w] = batch
+					remoteBuckets[bi].writePos = w + 1
+					break
+				}
+			}
+		default:
+			allGroups[fallbackCursor] = batch
+			fallbackCursor++
 		}
 	}
-	for _, fb := range fallbackGroups {
-		tasks = append(tasks, messageUpdateNodeTask{fallback: true, groups: []messageUpdateSlotBatch{fb}})
+
+	taskCount := len(remoteBuckets) + fallbackCount
+	if localCount > 0 {
+		taskCount++
+	}
+	tasks := make([]messageUpdateNodeTask, 0, taskCount)
+	if localCount > 0 {
+		tasks = append(tasks, messageUpdateNodeTask{local: true, groups: allGroups[:localCount]})
+	}
+	for _, bucket := range remoteBuckets {
+		tasks = append(tasks, messageUpdateNodeTask{
+			nodeID: bucket.nodeID,
+			groups: allGroups[bucket.offset : bucket.offset+bucket.count],
+		})
+	}
+	for fi := 0; fi < fallbackCount; fi++ {
+		idx := fallbackBase + fi
+		tasks = append(tasks, messageUpdateNodeTask{fallback: true, groups: allGroups[idx : idx+1]})
 	}
 
 	ctx, cancel := context.WithCancel(ctx)

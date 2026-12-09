@@ -14,6 +14,7 @@ import (
 type PersistedChannelView struct {
 	db            *MessageDB
 	key           ChannelKey
+	channelID     string
 	keyCache      *appendKeyCache
 	leo           uint64
 	retention     RetentionState
@@ -100,6 +101,7 @@ func (db *MessageDB) TryOpenPersistedViewBytes(key []byte, id ChannelID) (Persis
 	return PersistedChannelView{
 		db:            db,
 		key:           chanKey,
+		channelID:     id.ID,
 		keyCache:      keyCache,
 		leo:           leo,
 		retention:     ret.state,
@@ -203,7 +205,7 @@ func (v *PersistedChannelView) readLastOrdinaryRow(ctx context.Context, fromSeq,
 	}
 	// Fast path: check exact tail row first via zero-copy point read.
 	if fromSeq < math.MaxUint64 {
-		row, found, err := getMessageRowBySeqWithPrefix(ctx, v.db, v.key, rowPrefix, fromSeq)
+		row, found, err := getMessageRowBySeqWithPrefixExpected(ctx, v.db, v.key, rowPrefix, v.channelID, fromSeq)
 		if err != nil {
 			return messageRow{}, false, err
 		}
@@ -217,34 +219,23 @@ func (v *PersistedChannelView) readLastOrdinaryRow(ctx context.Context, fromSeq,
 			fromSeq--
 		}
 	}
-	// Missing bound or SyncOnce tail: fall back to bounded reverse batches.
-	for fromSeq > 0 && (minSeq == 0 || fromSeq >= minSeq) {
-		rows, err := readMessageRowsReverseRaw(ctx, v.db, v.key, fromSeq, ReadOptions{Limit: 64, MaxBytes: maxBytes})
-		if err != nil {
-			return messageRow{}, false, err
+	// Missing bound or SyncOnce tail: fall back to bounded reverse scan without intermediate slices.
+	var (
+		foundRow messageRow
+		found    bool
+	)
+	err := scanMessageRowsReverseRaw(ctx, v.db, v.key, rowPrefix, v.channelID, fromSeq, minSeq, ReadOptions{MaxBytes: maxBytes}, func(row messageRow) bool {
+		if row.FramerFlags&4 == 0 {
+			foundRow = row
+			found = true
+			return false
 		}
-		if len(rows) == 0 {
-			return messageRow{}, false, nil
-		}
-		var nextSeq uint64
-		for _, row := range rows {
-			if minSeq > 0 && row.MessageSeq < minSeq {
-				return messageRow{}, false, nil
-			}
-			if row.FramerFlags&4 == 0 {
-				return row, true, nil
-			}
-			if row.MessageSeq == 0 {
-				return messageRow{}, false, nil
-			}
-			nextSeq = row.MessageSeq - 1
-		}
-		if nextSeq == 0 || nextSeq >= fromSeq || (minSeq > 0 && nextSeq < minSeq) {
-			return messageRow{}, false, nil
-		}
-		fromSeq = nextSeq
+		return true
+	})
+	if err != nil || !found {
+		return messageRow{}, false, err
 	}
-	return messageRow{}, false, nil
+	return foundRow, true, nil
 }
 
 // ownedMessageFromRow transfers a freshly decoded row's owned payload bytes
