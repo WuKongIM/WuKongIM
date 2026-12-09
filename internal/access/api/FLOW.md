@@ -41,7 +41,7 @@ bench or debug request
   -> bounded runtime/read-model port or strict terminal-fence prepare
   -> low-cardinality response, opaque grant, or stable failure
 
-/demos/* and the six Demo bundles
+/demos/* and the seven Demo bundles
   -> embedded immutable asset or revalidated index
   -> same-origin product APIs and /route discovery
 ```
@@ -113,7 +113,7 @@ bench or debug request
   envelope/status. Errors publish no partial rows or next cursor. CMD and batch
   responses are unchanged.
 
-- `/streamdemo/*`, `/agentdemo/*`, `/supportdemo/*`, `/mqttdemo/*`, `/livedemo/*` and `/` -> `/demos/` serve embedded Demo static assets (available during maintenance) while tool/business control and provisioning remain in separate Demo processes or MQTT WebSocket listeners, not Product HTTP endpoints.
+- `/streamdemo/*`, `/agentdemo/*`, `/supportdemo/*`, `/mqttdemo/*`, `/livedemo/*`, `/swarmdemo/*` and `/` -> `/demos/` serve embedded Demo static assets (available during maintenance) while tool/business control and provisioning remain in separate Demo processes or MQTT WebSocket listeners, not Product HTTP endpoints.
 - `POST /message/send` accepts `thread_root_message_id` sugar for `1`/`2`/`12` parents returning `thread_channel_id`/`thread_channel_type` and optional `agent_routing` (`SourceAgentGroup = 3`); `POST /channel/thread/summaries` exposes persisted counts, optional `last_reply` and `X-WK-Content-Epoch` with DM peer projection.
 - AgentGroup (`12`) management adds `POST /channel/member_attributes` and paginated `GET /channel/members`, accepts `member_specs`/`agent_group_policy` on channel routes (`409 actor_kind_immutable`, `422 member_limit_exceeded`), and accepts `wake_uids`/`wake_all` on `/message/event` `stream.finish`.
 

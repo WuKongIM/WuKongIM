@@ -1,6 +1,6 @@
 # WuKongIM Demo
 
-**共 6 个 Demo。** 一条命令启动并打开首页：
+**共 7 个 Demo。** 一条命令启动并打开首页：
 
 ```bash
 node demo/start.mjs
@@ -11,12 +11,12 @@ node demo/start.mjs
 
 | 启动行为 | 结果 |
 | --- | --- |
-| 自动准备 | WuKongIM 单节点集群 + 首页 + 模型代理 + 客服、Agent、MQTT 与直播演示后端 |
+| 自动准备 | WuKongIM 单节点集群 + 首页 + 模型代理 + 客服、Agent、MQTT、直播与 Multi-Agent Swarm 演示后端 |
 | 就绪后 | 自动打开首页；首页端口默认 5174，占用时换用空闲端口 |
 | Ctrl+C / 进程异常 | 关闭本次启动的全部进程 |
 | 数据与日志 | 每次独立目录 `demo/.runs/`；保留配置、日志、数据和 `run.json` |
 
-所有服务只监听本机，默认模拟模型无需 Key。六个 Demo 自动指向本次集群。
+所有服务只监听本机，默认模拟模型无需 Key。七个 Demo 自动指向本次集群。
 每个 Demo 顶部都有“返回首页”，聊天登录页也可返回；动态端口和刷新后仍指向进入时的首页。
 聊天 Demo 默认勾选“创建或更新演示凭据”，填写自选测试 UID / Token 即可登录；使用已有凭据时取消勾选。
 使用现有 WuKongIM 服务时，按下表各 Demo 的说明独立启动；Product HTTP 根地址会打开内嵌首页。
@@ -29,6 +29,7 @@ node demo/start.mjs
 | Agent | 工具调用、待办确认、暂停与取消 | `/agentdemo/` | [agentdemo](agentdemo/README.md) |
 | MQTT 智能门店 | 冷柜告警、远程制冷、设备回执、离线恢复与 IM 协作 | `/mqttdemo/` | [mqttdemo](mqttdemo/README.md) |
 | 直播新品发布会 | 实时弹幕、点赞、置顶公告、房间禁言与重连恢复 | `/livedemo/` | [livedemo](livedemo/README.md) |
+| Multi-Agent 群聊协作 | `AgentGroup (12)` 选择性唤醒、`stream.finish` 交接、Thread 与防循环熔断 | `/swarmdemo/` | [swarmdemo](swarmdemo/README.md) |
 
 MQTT Demo 的设备与店员工作台在浏览器中各自建立真实 MQTT 5 WebSocket 连接。
 演示后端只准备身份和门店群；告警、指令、执行回执与离线积压都经过 WuKongIM。
@@ -112,13 +113,13 @@ git archive "$WK_DEMO_STREAM_UI_REVISION" internal/access/api/demoui/streamdist 
 ```
 
 准备 `public-demo/source`，保留仓库目录结构，包含所选 `source_revision` 下的
-`demo/{stream,support,agent,mqtt,live}demo` 和 `internal/access/api/demoui`。
+`demo/{stream,support,agent,mqtt,live,swarm}demo` 和 `internal/access/api/demoui`。
 例如在此仓库使用配置中的版本导出：
 
 ```bash
 mkdir public-demo/source public-demo/data
 WK_DEMO_SOURCE_REVISION=$(node -p "require('./public-demo/deployment.json').source_revision")
-git archive "$WK_DEMO_SOURCE_REVISION" demo/streamdemo demo/supportdemo demo/agentdemo demo/mqttdemo demo/livedemo internal/access/api/demoui | tar -x -C public-demo/source
+git archive "$WK_DEMO_SOURCE_REVISION" demo/streamdemo demo/supportdemo demo/agentdemo demo/mqttdemo demo/livedemo demo/swarmdemo internal/access/api/demoui | tar -x -C public-demo/source
 WK_DEMO_NODE_IMAGE=$(node -p "require('./public-demo/deployment.json').node_image")
 for WK_DEMO_HELPER in agent support; do
   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/public-demo/source:/workspace" -w "/workspace/demo/${WK_DEMO_HELPER}demo" "$WK_DEMO_NODE_IMAGE" npm ci --ignore-scripts --no-audit --no-fund
@@ -131,7 +132,7 @@ docker compose -f public-demo/compose.json up -d --wait
 
 已有 TLS 网关仅将该域名请求转发至生成器输出的 `upstream`，使用 HTTP/1.1，传递
 `Upgrade` / `Connection`，关闭响应缓冲并设置至少 190 秒读取超时。
-前门负责 `/demos/` 首页、当前 Product 的 `/demo/`、五个独立业务后端、WSMUX 和 MQTT。
+前门负责 `/demos/` 首页、当前 Product 的 `/demo/`、六个独立业务后端、WSMUX 和 MQTT。
 `/ws` 转发至 WSMUX 的 `/`；MQTT 保留 `/mqtt`，不能复用 WSMUX 监听器。
 业务后端仍只监听 loopback，代理先检查页面 Origin，再按各后端的 loopback Host 契约转发。
 流式模型代理还需要 loopback Origin；实际模型密钥仍为请求级配置，默认模拟模型无需 Key。
@@ -159,6 +160,7 @@ node demo/home/server.mjs
 | `WK_DEMO_AGENT_URL` | `http://127.0.0.1:5178/agentdemo/` |
 | `WK_DEMO_MQTT_URL` | `http://127.0.0.1:5179/mqttdemo/` |
 | `WK_DEMO_LIVE_URL` | `http://127.0.0.1:5180/livedemo/` |
+| `WK_DEMO_SWARM_URL` | `http://127.0.0.1:5181/swarmdemo/` |
 
 例如聊天 Demo 使用 Vite 默认端口时，设置 `WK_DEMO_CHAT_URL=http://127.0.0.1:5173/demo/`。
 `WK_DEMO_PORT` 可修改首页预览端口。

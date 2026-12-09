@@ -17,6 +17,7 @@ var embeddedSupportHandler = newBundleHandler(embeddedSupportDist, "supportdist"
 var embeddedAgentHandler = newBundleHandler(embeddedAgentDist, "agentdist")
 var embeddedMQTTHandler = newBundleHandler(embeddedMQTTDist, "mqttdist")
 var embeddedLiveHandler = newBundleHandler(embeddedLiveDist, "livedist")
+var embeddedSwarmHandler = newBundleHandler(embeddedSwarmDist, "swarmdist")
 
 // HomeHandler returns the stateless catalog without starting Demo business work.
 func HomeHandler() http.Handler { return embeddedHomeHandler }
@@ -35,6 +36,9 @@ func MQTTHandler() http.Handler { return embeddedMQTTHandler }
 
 // LiveHandler serves the UI; room management stays in the Demo backend.
 func LiveHandler() http.Handler { return embeddedLiveHandler }
+
+// SwarmHandler serves the Multi-Agent Swarm UI; swarm orchestration stays in the Demo backend.
+func SwarmHandler() http.Handler { return embeddedSwarmHandler }
 
 // Handler returns the read-only HTTP handler for the embedded chat Demo.
 func Handler() http.Handler {

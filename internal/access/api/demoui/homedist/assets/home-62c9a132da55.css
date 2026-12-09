@@ -198,3 +198,16 @@ h1 span::after { content: ""; position: absolute; z-index: -1; background: #ffdf
   .live-card { grid-template-columns: 1fr; }
   .live-preview { min-height: 236px; border-right: 0; border-bottom: 1px solid #e1e7dc; padding: 24px 22px; }
 }
+.swarm-card { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; }
+.swarm-preview { height: 100%; min-height: 250px; background: #e8f0ec; border-bottom: 0; border-right: 1px solid #e1e7dc; padding: 28px 32px; display: flex; align-items: center; }
+.mini-swarm-stage { width: 100%; min-height: 186px; padding: 14px; background: #fff; border: 1px solid #d5e2da; border-radius: 12px; box-shadow: 0 12px 28px #18332912; display: flex; flex-direction: column; justify-content: space-between; gap: 10px; }
+.mini-swarm-nodes { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.swarm-node { padding: 7px 9px; border-radius: 8px; font-size: 9px; font-weight: 600; background: #f2f5f0; color: #364438; border: 1px solid #dde4da; }
+.swarm-node.active { background: #e4f3ec; color: #165941; border-color: #b4dcc9; }
+.swarm-node.wake { background: #eaf0fd; color: #1e4ca3; border-color: #c2d4f8; }
+.swarm-node.muted { background: #f6f3ee; color: #7a6b54; }
+.mini-swarm-guard { font-size: 8px; padding: 6px 8px; border-radius: 6px; background: #fdeceb; color: #b72f25; font-weight: 600; }
+@media (max-width: 680px) {
+  .swarm-card { grid-template-columns: 1fr; }
+  .swarm-preview { min-height: 236px; border-right: 0; border-bottom: 1px solid #e1e7dc; padding: 24px 22px; }
+}

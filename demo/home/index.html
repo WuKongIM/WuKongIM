@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="体验 WuKongIM 的六个 Demo：即时聊天、流式回复、在线客服、Agent 任务助手、MQTT 智能门店和直播弹幕。">
+  <meta name="description" content="体验 WuKongIM 的七个 Demo：即时聊天、流式回复、在线客服、Agent 任务助手、MQTT 智能门店、直播弹幕与 Multi-Agent 群聊协作。">
   <meta name="theme-color" content="#f8f9f5">
   <title>WuKongIM Demo · 从消息到任务</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23ffda70'/%3E%3Ctext x='20' y='29' text-anchor='middle' font-family='sans-serif' font-size='27' font-weight='700'%3EW%3C/text%3E%3C/svg%3E">
@@ -17,6 +17,7 @@
     <symbol id="agent-icon" viewBox="0 0 24 24"><path d="m12 2 3 7 7 3-7 3-3 7-3-7-7-3 7-3Z"/></symbol>
     <symbol id="mqtt-icon" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M5 10h14M8 5v2M8 13v3M8 22v1M16 22v1"/></symbol>
     <symbol id="live-icon" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="3"/><path d="m10 8 5 3-5 3ZM8 22h8M12 18v4"/></symbol>
+    <symbol id="swarm-icon" viewBox="0 0 24 24"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="M10.4 7.5 6.6 15.5M13.6 7.5l3.8 8M8 18h8"/></symbol>
     <symbol id="arrow-icon" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></symbol>
     <symbol id="check-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
   </svg>
@@ -47,7 +48,7 @@
       </div>
     </section>
     <section id="demos" aria-labelledby="demos-title">
-      <div class="section-heading"><h2 id="demos-title">找到你的场景 <span>6 个 Demo</span></h2><p>连接用户、智能助手、设备与现场。</p></div>
+      <div class="section-heading"><h2 id="demos-title">找到你的场景 <span>7 个 Demo</span></h2><p>连接用户、智能助手、多 Agent 协作、设备与现场。</p></div>
       <div class="demo-grid">
         <a class="demo-card chat-card" data-demo="chat" href="/demo/" aria-labelledby="chat-title" aria-describedby="chat-description">
           <div class="card-preview chat-preview" aria-hidden="true">
@@ -130,9 +131,31 @@
             <div class="card-action"><span>进入直播 Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
+        <a class="demo-card swarm-card" data-demo="swarm" href="/swarmdemo/" aria-labelledby="swarm-title" aria-describedby="swarm-description">
+          <div class="card-preview swarm-preview" aria-hidden="true">
+            <div class="mini-swarm-stage">
+              <div class="mini-topline"><strong>AgentGroup · type=12</strong><span><i></i>4 Agents 在线</span></div>
+              <div class="mini-swarm-nodes">
+                <span class="swarm-node active">调度官 · always</span>
+                <span class="swarm-node wake">Coder · stream.finish →</span>
+                <span class="swarm-node wake">Reviewer · targeted</span>
+                <span class="swarm-node muted">Auditor · read_only</span>
+              </div>
+              <div class="mini-swarm-guard">Chain Guard · hopDepth 1→4 · 越界熔断 (31)</div>
+            </div>
+            <span class="preview-badge"><svg><use href="#swarm-icon"/></svg>选择性唤醒 × 防循环</span>
+          </div>
+          <div class="card-content">
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#swarm-icon"/></svg></span><span class="card-kicker">07 / MULTI-AGENT SWARM</span></div>
+            <h3 id="swarm-title">Multi-Agent 群聊协作</h3>
+            <p id="swarm-description">体验 AgentGroup (12) 选择性唤醒、流式终态交接、Thread 隔离与防死循环熔断。</p>
+            <ul class="features"><li>选择性唤醒 / 静默</li><li>stream.finish 交接</li><li>Thread 与反循环守卫</li></ul>
+            <div class="card-action"><span>进入 Swarm Demo</span><svg><use href="#arrow-icon"/></svg></div>
+          </div>
+        </a>
       </div>
     </section>
-    <section class="developer-note" aria-label="开发者提示"><div class="developer-icon">&lt;/&gt;</div><div><h2>从体验，走向你的产品。</h2><p>六个场景的接入代码，都在 <code>demo/</code> 目录中。</p></div><a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener">查看项目源码 <svg><use href="#arrow-icon"/></svg></a></section>
+    <section class="developer-note" aria-label="开发者提示"><div class="developer-icon">&lt;/&gt;</div><div><h2>从体验，走向你的产品。</h2><p>七个场景的接入代码，都在 <code>demo/</code> 目录中。</p></div><a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener">查看项目源码 <svg><use href="#arrow-icon"/></svg></a></section>
   </main>
   <footer class="site-footer page-width"><span><span class="footer-logo">W</span>WuKongIM · 消息连接一切</span><a href="#demos">选择一个 Demo，开始体验 ↑</a></footer>
 </body>

@@ -30,7 +30,7 @@ import (
 
 const versionV1 = "bench/v1"
 
-// DemoHomePath is the catalog linking the five independent Demo scenarios.
+// DemoHomePath is the catalog linking the seven independent Demo scenarios.
 const DemoHomePath = "/demos/"
 
 // DemoPath is the canonical route for the embedded chat Demo.
@@ -50,6 +50,9 @@ const MQTTDemoPath = "/mqttdemo/"
 
 // LiveDemoPath serves the live-room UI backed by browser SDK clients.
 const LiveDemoPath = "/livedemo/"
+
+// SwarmDemoPath serves the Multi-Agent Swarm UI backed by its Demo process.
+const SwarmDemoPath = "/swarmdemo/"
 
 // ErrListenAddrRequired reports that the HTTP API listen address is empty.
 var ErrListenAddrRequired = errors.New("internal/access/api: listen address required")
@@ -464,7 +467,8 @@ func restoreMaintenanceAllowedPath(path string) bool {
 		strings.HasPrefix(path, SupportDemoPath) || path == strings.TrimSuffix(SupportDemoPath, "/") ||
 		strings.HasPrefix(path, AgentDemoPath) || path == strings.TrimSuffix(AgentDemoPath, "/") ||
 		strings.HasPrefix(path, MQTTDemoPath) || path == strings.TrimSuffix(MQTTDemoPath, "/") ||
-		strings.HasPrefix(path, LiveDemoPath) || path == strings.TrimSuffix(LiveDemoPath, "/")
+		strings.HasPrefix(path, LiveDemoPath) || path == strings.TrimSuffix(LiveDemoPath, "/") ||
+		strings.HasPrefix(path, SwarmDemoPath) || path == strings.TrimSuffix(SwarmDemoPath, "/")
 }
 
 func cloneLegacyRouteNodes(nodes map[uint64]LegacyRouteNodeAddresses) map[uint64]LegacyRouteNodeAddresses {
@@ -636,7 +640,7 @@ func (s *Server) registerDemoRoutes() {
 	for _, bundle := range []struct {
 		path    string
 		handler http.Handler
-	}{{DemoHomePath, demoui.HomeHandler()}, {DemoPath, demoui.Handler()}, {StreamDemoPath, demoui.StreamHandler()}, {SupportDemoPath, demoui.SupportHandler()}, {AgentDemoPath, demoui.AgentHandler()}, {MQTTDemoPath, demoui.MQTTHandler()}, {LiveDemoPath, demoui.LiveHandler()}} {
+	}{{DemoHomePath, demoui.HomeHandler()}, {DemoPath, demoui.Handler()}, {StreamDemoPath, demoui.StreamHandler()}, {SupportDemoPath, demoui.SupportHandler()}, {AgentDemoPath, demoui.AgentHandler()}, {MQTTDemoPath, demoui.MQTTHandler()}, {LiveDemoPath, demoui.LiveHandler()}, {SwarmDemoPath, demoui.SwarmHandler()}} {
 		prefix := strings.TrimSuffix(bundle.path, "/")
 		handler := http.StripPrefix(prefix, bundle.handler)
 		redirect := func(c *gin.Context) {

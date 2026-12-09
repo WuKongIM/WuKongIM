@@ -14,6 +14,7 @@ const destinations = new Map([
   ['/agentdemo/', process.env.WK_DEMO_AGENT_URL || 'http://127.0.0.1:5178/agentdemo/'],
   ['/mqttdemo/', process.env.WK_DEMO_MQTT_URL || 'http://127.0.0.1:5179/mqttdemo/'],
   ['/livedemo/', process.env.WK_DEMO_LIVE_URL || 'http://127.0.0.1:5180/livedemo/'],
+  ['/swarmdemo/', process.env.WK_DEMO_SWARM_URL || 'http://127.0.0.1:5181/swarmdemo/'],
 ]);
 for (const [path, value] of destinations) {
   const url = new URL(value);

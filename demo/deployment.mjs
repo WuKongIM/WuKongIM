@@ -135,7 +135,7 @@ server {
   try_files $uri $uri/ =404;
  }
 `;
-  for(const [name,port] of [['stream',5175],['support',5177],['agent',5178],['mqtt',5179],['live',5180]]) {
+  for(const [name,port] of [['stream',5175],['support',5177],['agent',5178],['mqtt',5179],['live',5180],['swarm',5181]]) {
     if(name==='stream' && config.stream_ui_revision) continue;
     front += ` location /${name}demo/ {
   if ($demo_origin_allowed = 0) { return 403; }

@@ -143,10 +143,10 @@ try {
   const explicit=process.env.WK_DEMO_HOME_PORT;
   if(explicit && (!/^\d+$/.test(explicit) || Number(explicit)<1 || Number(explicit)>65535)) throw Error('WK_DEMO_HOME_PORT 必须为 1–65535 的端口。');
   const homePort=await reserve(Number(explicit||5174),!!explicit);
-  const [http,raft,ws,manager,stream,support,agent,mqttTcp,mqttWs,mqtt,live]=await Promise.all(Array.from({length:11},()=>reserve()));
+  const [http,raft,ws,manager,stream,support,agent,mqttTcp,mqttWs,mqtt,live,swarm]=await Promise.all(Array.from({length:12},()=>reserve()));
   const supplied=process.env.WK_DEMO_SERVER_BIN;
   if(supplied) {try {await access(resolve(supplied),constants.X_OK);} catch {throw Error('WK_DEMO_SERVER_BIN 必须指向可执行的 WuKongIM 二进制。');}}
-  for(const bundle of ['homedist','dist','streamdist','supportdist','agentdist','mqttdist','livedist']) {
+  for(const bundle of ['homedist','dist','streamdist','supportdist','agentdist','mqttdist','livedist','swarmdist']) {
     try {await access(join(root,'internal/access/api/demoui',bundle,'index.html'));} catch {throw Error('缺少 '+bundle+' 页面资源，请按 demo/README.md 构建。');}
   }
   await mkdir(resolve(directory,'..'),{recursive:true});
@@ -156,7 +156,7 @@ try {
   report.home=`http://127.0.0.1:${homePort.port}/demos/`;
   report.mqttWs=`ws://127.0.0.1:${mqttWs.port}/mqtt`;
   report.mqttTcp=`tcp://127.0.0.1:${mqttTcp.port}`;
-  report.demos={chat:report.api+'/demo/',stream:`http://127.0.0.1:${stream.port}/streamdemo/`,support:`http://127.0.0.1:${support.port}/supportdemo/`,agent:`http://127.0.0.1:${agent.port}/agentdemo/`,mqtt:`http://127.0.0.1:${mqtt.port}/mqttdemo/`,live:`http://127.0.0.1:${live.port}/livedemo/`};
+  report.demos={chat:report.api+'/demo/',stream:`http://127.0.0.1:${stream.port}/streamdemo/`,support:`http://127.0.0.1:${support.port}/supportdemo/`,agent:`http://127.0.0.1:${agent.port}/agentdemo/`,mqtt:`http://127.0.0.1:${mqtt.port}/mqttdemo/`,live:`http://127.0.0.1:${live.port}/livedemo/`,swarm:`http://127.0.0.1:${swarm.port}/swarmdemo/`};
   await saveReport('starting'); console.log('运行目录：'+directory);
   const binary=supplied?resolve(supplied):join(directory,process.platform==='win32'?'wukongim.exe':'wukongim');
   if(!supplied) {console.log('构建 WuKongIM…');await command('build','go',['build','-o',binary,'./cmd/wukongim'],root,{GOWORK:'off'});}
@@ -168,15 +168,15 @@ try {
   await ready('wukongim',report.api+'/readyz',async r=>(await r.json()).ready===true);
   const route=await fetch(report.api+'/route?uid=demo-launcher',{signal:AbortSignal.timeout(3000)}).then(r=>r.json());
   if(route.ws_addr!==`ws://127.0.0.1:${ws.port}`) throw Error('WuKongIM 未发布本次演示的 WebSocket 地址。');
-  for(const [name,port] of [['stream',stream],['support',support],['agent',agent],['mqtt',mqtt],['live',live]]) {
+  for(const [name,port] of [['stream',stream],['support',support],['agent',agent],['mqtt',mqtt],['live',live],['swarm',swarm]]) {
     await port.release();
     start(name,process.execPath,['server.mjs'],join(root,'demo',name+'demo'),{WK_DEMO_PORT:String(port.port),WK_DEMO_API_URL:report.api,...(name==='mqtt'?{WK_DEMO_MQTT_WS_URL:report.mqttWs}:{})},true,report.demos[name]);
     const health=name==='stream'?report.demos[name]:report.demos[name]+'api/health';
     await ready(name,health,name==='stream'?async r=>(await r.text()).includes('wk-model-proxy'):async r=>(await r.json()).ready===true);
   }
   await homePort.release();
-  start('home',process.execPath,['server.mjs'],join(root,'demo/home'),{WK_DEMO_PORT:String(homePort.port),WK_DEMO_CHAT_URL:report.demos.chat,WK_DEMO_STREAM_URL:report.demos.stream,WK_DEMO_SUPPORT_URL:report.demos.support,WK_DEMO_AGENT_URL:report.demos.agent,WK_DEMO_MQTT_URL:report.demos.mqtt,WK_DEMO_LIVE_URL:report.demos.live},true,report.home);
-  await ready('home',report.home,async r=>(await r.text()).includes('data-demo="live"'));
+  start('home',process.execPath,['server.mjs'],join(root,'demo/home'),{WK_DEMO_PORT:String(homePort.port),WK_DEMO_CHAT_URL:report.demos.chat,WK_DEMO_STREAM_URL:report.demos.stream,WK_DEMO_SUPPORT_URL:report.demos.support,WK_DEMO_AGENT_URL:report.demos.agent,WK_DEMO_MQTT_URL:report.demos.mqtt,WK_DEMO_LIVE_URL:report.demos.live,WK_DEMO_SWARM_URL:report.demos.swarm},true,report.home);
+  await ready('home',report.home,async r=>(await r.text()).includes('data-demo="swarm"'));
   interrupted(); await saveReport('ready');
   console.log('\n全部 Demo 已就绪：'+report.home+'\n按 Ctrl+C 退出；日志与数据保留在运行目录。');
   if(!args.includes('--no-open')) await openHome(report.home);

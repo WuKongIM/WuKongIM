@@ -56,7 +56,7 @@ try {
   check('product_keeps_loopback_and_256_hash_slots',toml.includes('hash_slot_count = 256') && toml.includes('listen_addr = "127.0.0.1:5001"') && toml.includes('address = "127.0.0.1:5200"'));
   check('websocket_path_is_stripped',proxy.includes('location = /ws') && proxy.includes('proxy_pass http://127.0.0.1:5200/;'));
   check('mqtt_has_independent_upgraded_transport',proxy.includes('location /mqtt') && proxy.includes('proxy_pass http://127.0.0.1:1884;') && proxy.includes('proxy_set_header Upgrade $http_upgrade;'));
-  check('five_backend_routes_exist',['stream','support','agent','mqtt','live'].every(name=>proxy.includes('location /'+name+'demo/')));
+  check('six_backend_routes_exist',['stream','support','agent','mqtt','live','swarm'].every(name=>proxy.includes('location /'+name+'demo/')));
   check('origin_guard_uses_configuration',proxy.includes('"https://other.example.com:8443" 1;') && proxy.includes('if ($demo_origin_allowed = 0) { return 403; }') && !proxy.includes('demo.githubim.com'));
   check('stream_relay_uses_guarded_loopback_origin',proxy.includes('location = /streamdemo/api/chat') && proxy.includes('proxy_set_header Origin "http://127.0.0.1:5175";'));
   check('default_chat_ui_stays_embedded',!proxy.includes('location /demo/') && !compose.services['demo-proxy'].volumes.some(v=>v.includes('/srv/demo:')));

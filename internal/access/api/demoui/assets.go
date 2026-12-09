@@ -2,7 +2,7 @@ package demoui
 
 import "embed"
 
-// embeddedHomeDist contains the read-only catalog for all six Demo scenarios.
+// embeddedHomeDist contains the read-only catalog for all seven Demo scenarios.
 //
 //go:embed all:homedist
 var embeddedHomeDist embed.FS
@@ -36,3 +36,8 @@ var embeddedMQTTDist embed.FS
 //
 //go:embed all:livedist
 var embeddedLiveDist embed.FS
+
+// embeddedSwarmDist contains the Multi-Agent Swarm UI backed by its Demo process.
+//
+//go:embed all:swarmdist
+var embeddedSwarmDist embed.FS
