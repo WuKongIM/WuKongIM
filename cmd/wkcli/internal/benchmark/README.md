@@ -24,6 +24,7 @@ go run ./cmd/wkcli bench <command> [flags]
 | `capacity hot-channel` | Searches maximum stable ingress QPS for one fixed group channel with configurable sender fan-in. |
 | `capacity activate-channels` | Activates a fixed number of group channels through real SEND traffic, holds them live, and probes Channel runtime state. |
 | `capacity message-event` | Runs fixed-shape `/message/event` stream pressure, captures message event metrics, and writes a report. |
+| `capacity agent-group` | Benchmarks `ChannelTypeAgentGroup = 12` Selective Wakeup (`wakeUids`) vs Broadcast (`wakeAll`) over JSON-RPC WebSockets with leak/completeness gates and Prometheus deltas. |
 | `metrics classify` | Compares before/after Prometheus snapshots and prints gateway, Controller Raft, Channel runtime, and storage attribution hints. |
 | `report local-chat-lifecycle-step` | Classifies one non-formal local lifecycle rate step from closed evidence. |
 | `report chat-lifecycle-timeline` | Reduces typed worker cuts and wrapper boundaries into bounded UTC JSON/TSV evidence. |
@@ -58,10 +59,7 @@ api_enable = true
 
 The current bench API is intended for controlled benchmark environments. Do not expose `/bench/v1/*` on public networks.
 
-`capacity message-event` is the exception: it uses only public `/channel`,
-`/message/send`, `/message/event`, and `/metrics` endpoints. It does not require
-`/bench/v1/*`, but it should still be run only against controlled benchmark
-clusters because it mutates generated channels and messages.
+`capacity message-event` and `capacity agent-group` are the exceptions: they use only public HTTP (`/user/token`, `/route`, `/channel`, `/channel/subscriber_add`, `/message/send`, `/message/event`), JSON-RPC 2.0 WebSocket, and `/metrics` endpoints. They do not require `/bench/v1/*`, but they should still be run only against controlled benchmark clusters because they mutate generated channels and messages.
 
 ## Minimal Workflow
 
@@ -518,6 +516,24 @@ The report and `metrics classify` include the message event gauges and counters:
 `message_event_propose_batch_events_p99{path=...}`,
 `message_event_backpressured_count`, and
 `message_event_cache_miss_count`.
+
+## AgentGroup Selective Wakeup vs Broadcast Benchmark
+
+`capacity agent-group` benchmarks `ChannelTypeAgentGroup = 12` Selective Wakeup (`wakeUids`) against full Broadcast (`wakeAll: true`) over real JSON-RPC 2.0 WebSocket sessions (up to the 1,024-member ceiling).
+
+```bash
+wkcli bench capacity agent-group \
+  --api http://127.0.0.1:5001 \
+  --mode compare \
+  --humans 10 \
+  --agents 490 \
+  --wake-targets 1 \
+  --messages 200 \
+  --concurrency 8 \
+  --report-dir ./tmp/wkbench-agent-group
+```
+
+Each phase validates hard gates for zero send errors, 100% expected client delivery completeness, zero duplicate deliveries, zero untargeted agent leaks (in `selective` mode), and exact server-side Prometheus recipient deltas (`wukongim_agent_group_delivery_recipients_total{scope="group",outcome="delivered|skipped_targeted"}`), alongside Go allocator deltas (`go_memstats_alloc_bytes_total`, `go_memstats_mallocs_total`). Reports are persisted to `agent_group_report.json` and `summary.md`.
 
 ## Compose Development Simulator
 

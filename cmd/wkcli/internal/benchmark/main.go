@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/WuKongIM/WuKongIM/internal/bench/agentgroup"
 	"github.com/WuKongIM/WuKongIM/internal/bench/capacity"
 	"github.com/WuKongIM/WuKongIM/internal/bench/chatlifecycle"
 	"github.com/WuKongIM/WuKongIM/internal/bench/config"
@@ -324,6 +325,10 @@ type messageEventRunner interface {
 	Run(context.Context) (messageevent.Result, error)
 }
 
+type agentGroupRunner interface {
+	Run(context.Context) (agentgroup.Result, error)
+}
+
 type capacityRunner interface {
 	Run(context.Context) (capacity.Result, error)
 }
@@ -348,6 +353,10 @@ var newActivateChannelsRunner = func(cfg capacity.ActivateChannelsConfig, discov
 
 var newMessageEventRunner = func(cfg messageevent.Config) messageEventRunner {
 	return messageevent.NewRunner(cfg)
+}
+
+var newAgentGroupRunner = func(cfg agentgroup.Config) agentGroupRunner {
+	return agentgroup.NewRunner(cfg)
 }
 
 func runCapacitySendConfig(cfg capacity.Config, stderr io.Writer) int {
@@ -419,6 +428,25 @@ func runCapacityMessageEventConfig(cfg messageevent.Config, stderr io.Writer) in
 		return exitWorker
 	}
 	if result.Status != messageevent.StatusPassed {
+		return exitWorker
+	}
+	return 0
+}
+
+func runCapacityAgentGroupConfig(cfg agentgroup.Config, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	result, err := newAgentGroupRunner(cfg).Run(ctx)
+	if writeErr := agentgroup.WriteResult(result.ReportDir, result); writeErr != nil {
+		fmt.Fprintf(stderr, "agent-group report write failed: %v\n", writeErr)
+		return exitInternal
+	}
+	fmt.Fprint(stderr, agentgroup.ConsoleSummary(result))
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-group run failed: %v\n", err)
+		return exitWorker
+	}
+	if result.Status != agentgroup.StatusPassed {
 		return exitWorker
 	}
 	return 0
@@ -529,6 +557,19 @@ func finalizeCapacityActivateChannelsConfig(cfg *capacity.ActivateChannelsConfig
 
 func finalizeCapacityMessageEventConfig(cfg *messageevent.Config, apiCSV string) error {
 	cfg.APIAddrs = splitCSV(apiCSV)
+	if len(cfg.APIAddrs) == 0 {
+		return fmt.Errorf("--api is required")
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("config validation failed: %w", err)
+	}
+	return nil
+}
+
+func finalizeCapacityAgentGroupConfig(cfg *agentgroup.Config, apiCSV, wsCSV, metricsCSV string) error {
+	cfg.APIAddrs = splitCSV(apiCSV)
+	cfg.WSAddrs = splitCSV(wsCSV)
+	cfg.MetricsAddrs = splitCSV(metricsCSV)
 	if len(cfg.APIAddrs) == 0 {
 		return fmt.Errorf("--api is required")
 	}

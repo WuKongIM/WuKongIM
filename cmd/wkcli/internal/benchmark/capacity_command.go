@@ -3,6 +3,7 @@ package benchmark
 import (
 	"io"
 
+	"github.com/WuKongIM/WuKongIM/internal/bench/agentgroup"
 	"github.com/WuKongIM/WuKongIM/internal/bench/capacity"
 	"github.com/WuKongIM/WuKongIM/internal/bench/messageevent"
 	"github.com/spf13/cobra"
@@ -26,6 +27,7 @@ func newCapacityCommand(stderr io.Writer) *cobra.Command {
 		newCapacityHotChannelCommand(stderr),
 		newCapacityActivateChannelsCommand(stderr),
 		newCapacityMessageEventCommand(stderr),
+		newCapacityAgentGroupCommand(stderr),
 	)
 	return cmd
 }
@@ -98,6 +100,25 @@ func newCapacityMessageEventCommand(stderr io.Writer) *cobra.Command {
 		},
 	}
 	bindCapacityMessageEventFlags(cmd.Flags(), &cfg, &apiCSV)
+	return cmd
+}
+
+func newCapacityAgentGroupCommand(stderr io.Writer) *cobra.Command {
+	cfg := agentgroup.DefaultConfig()
+	var apiCSV string
+	var wsCSV string
+	var metricsCSV string
+	cmd := &cobra.Command{
+		Use:   "agent-group",
+		Short: "Benchmark AgentGroup (type 12) Selective Wakeup vs Broadcast over JSON-RPC WebSocket",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := finalizeCapacityAgentGroupConfig(&cfg, apiCSV, wsCSV, metricsCSV); err != nil {
+				return exitConfigError(err)
+			}
+			return exitCodeError(runCapacityAgentGroupConfig(cfg, stderr))
+		},
+	}
+	bindCapacityAgentGroupFlags(cmd.Flags(), &cfg, &apiCSV, &wsCSV, &metricsCSV)
 	return cmd
 }
 
@@ -177,4 +198,26 @@ func bindCapacityMessageEventFlags(flags *pflag.FlagSet, cfg *messageevent.Confi
 	flags.BoolVar(&cfg.WarmChannels, "warm-channels", cfg.WarmChannels, "create generated channels before measured message-event metrics snapshots")
 	flags.BoolVar(&cfg.WarmRuntime, "warm-runtime", cfg.WarmRuntime, "send one normal message per generated channel before measured message-event metrics snapshots")
 	flags.StringVar(&cfg.ReportDir, "report-dir", cfg.ReportDir, "message event report output directory")
+}
+
+func bindCapacityAgentGroupFlags(flags *pflag.FlagSet, cfg *agentgroup.Config, apiCSV *string, wsCSV *string, metricsCSV *string) {
+	flags.StringVar(apiCSV, "api", "", "comma-separated target Product HTTP API base addresses")
+	flags.StringVar(wsCSV, "ws", "", "optional comma-separated JSON-RPC WebSocket URLs (auto-discovered via GET /route when empty)")
+	flags.StringVar(metricsCSV, "metrics", "", "optional comma-separated Prometheus /metrics URLs (defaults to <api>/metrics)")
+	flags.StringVar(&cfg.APIToken, "api-token", cfg.APIToken, "optional Bearer token for Product HTTP API calls")
+	flags.StringVar(&cfg.RunID, "run-id", cfg.RunID, "stable benchmark run identifier")
+	flags.StringVar(&cfg.Mode, "mode", cfg.Mode, "benchmark mode: compare, selective, or broadcast")
+	flags.IntVar(&cfg.Humans, "humans", cfg.Humans, "number of wake_mode=always human members (>= 1)")
+	flags.IntVar(&cfg.Agents, "agents", cfg.Agents, "number of wake_mode=targeted agent members (humans+agents <= 1024)")
+	flags.IntVar(&cfg.WakeTargets, "wake-targets", cfg.WakeTargets, "number of targeted agents woken per message in selective mode")
+	flags.IntVar(&cfg.Messages, "messages", cfg.Messages, "number of measured messages sent per phase")
+	flags.Float64Var(&cfg.Rate, "rate", cfg.Rate, "offered send QPS cap per phase; 0 means unthrottled")
+	flags.IntVar(&cfg.Concurrency, "concurrency", cfg.Concurrency, "maximum concurrent in-flight JSON-RPC send calls")
+	flags.IntVar(&cfg.ConnectConcurrency, "connect-concurrency", cfg.ConnectConcurrency, "maximum parallel token registrations and WebSocket connects")
+	flags.IntVar(&cfg.PayloadBytes, "payload-bytes", cfg.PayloadBytes, "approximate message content size in bytes")
+	flags.BoolVar(&cfg.WarmChannels, "warm-channels", cfg.WarmChannels, "send and drain one warmup broadcast per room before measuring")
+	flags.BoolVar(&cfg.SkipMetrics, "skip-metrics", cfg.SkipMetrics, "skip Prometheus /metrics scraping")
+	flags.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "timeout for individual HTTP API and JSON-RPC calls")
+	flags.DurationVar(&cfg.DrainTimeout, "drain-timeout", cfg.DrainTimeout, "maximum wait for expected recv notifications after final SENDACK")
+	flags.StringVar(&cfg.ReportDir, "report-dir", cfg.ReportDir, "agent-group benchmark report output directory")
 }

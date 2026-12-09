@@ -113,6 +113,7 @@ native local baseline
   three declared source positions without exposing metric contents or endpoint
   errors, or changing the existing harness-only aggregate error chain.
 - Static/config, target, worker, hard-limit, cancellation, and internal failures retain distinct outcomes.
+- `internal/bench/agentgroup` exercises `ChannelTypeAgentGroup = 12` Selective Wakeup vs Broadcast strictly over public HTTP APIs, JSON-RPC 2.0 WebSockets, and `/metrics`, enforcing zero untargeted agent leaks, complete delivery, and exact Prometheus recipient deltas as hard gates.
 
 ## Read First
 
