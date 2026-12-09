@@ -191,6 +191,13 @@ type LegacyMessageReader interface {
 	ReadLegacyMessagesBatch(context.Context, string, []LegacyMessageQuery) ([]LegacyMessageReadResult, error)
 }
 
+// OwnedLegacyMessageReader is an optional LegacyMessageReader port whose
+// returned message slices and payloads are already detached from reader state
+// and may be reversed and returned without another defensive clone.
+type OwnedLegacyMessageReader interface {
+	ReadOwnedLegacyMessagesBatch(context.Context, string, []LegacyMessageQuery) ([]LegacyMessageReadResult, error)
+}
+
 // LegacyConversation is the entry-independent form of one old sync response.
 type LegacyConversation struct {
 	// ChannelID is the canonical internal channel identifier.
@@ -303,10 +310,22 @@ func (a *App) SyncLegacy(ctx context.Context, req LegacySyncRequest) (LegacySync
 		queries[index].Limit = messageCount
 	}
 	responseBytes := 0
-	readResults := make([]LegacyMessageReadResult, 0, len(queries))
+	ownedReader, ownedMessages := a.legacyMessages.(OwnedLegacyMessageReader)
+	var readResults []LegacyMessageReadResult
+	if len(queries) > legacyMessageBatchMaxItems {
+		readResults = make([]LegacyMessageReadResult, 0, len(queries))
+	}
 	for start := 0; start < len(queries); start += legacyMessageBatchMaxItems {
 		end := min(start+legacyMessageBatchMaxItems, len(queries))
-		batch, err := a.legacyMessages.ReadLegacyMessagesBatch(ctx, uid, queries[start:end])
+		var (
+			batch []LegacyMessageReadResult
+			err   error
+		)
+		if ownedMessages {
+			batch, err = ownedReader.ReadOwnedLegacyMessagesBatch(ctx, uid, queries[start:end])
+		} else {
+			batch, err = a.legacyMessages.ReadLegacyMessagesBatch(ctx, uid, queries[start:end])
+		}
 		if err != nil {
 			return LegacySyncResult{}, err
 		}
@@ -324,11 +343,16 @@ func (a *App) SyncLegacy(ctx context.Context, req LegacySyncRequest) (LegacySync
 				}
 			}
 		}
-		readResults = append(readResults, batch...)
+		if start == 0 && end == len(queries) {
+			readResults = batch
+		} else {
+			readResults = append(readResults, batch...)
+		}
 	}
 	if len(readResults) != len(selected) {
 		return LegacySyncResult{}, ErrLegacyMessageResultMismatch
 	}
+	result.Items = make([]LegacyConversation, 0, len(selected))
 	for index, item := range selected {
 		readResult := readResults[index]
 		if readResult.ChannelID != item.ChannelID || int64(readResult.ChannelType) != item.ChannelType {
@@ -337,7 +361,10 @@ func (a *App) SyncLegacy(ctx context.Context, req LegacySyncRequest) (LegacySync
 		if readResult.Err != nil {
 			return LegacySyncResult{}, readResult.Err
 		}
-		messages := cloneLegacyRecentMessages(readResult.Messages)
+		messages := readResult.Messages
+		if !ownedMessages {
+			messages = cloneLegacyRecentMessages(readResult.Messages)
+		}
 		if len(messages) == 0 {
 			continue
 		}

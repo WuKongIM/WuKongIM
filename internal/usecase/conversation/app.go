@@ -64,6 +64,13 @@ type HeadHydrator interface {
 	HydrateConversationHeads(ctx context.Context, uid string, memberships []metadb.UserChannelMembership, keepUnread ...uint64) ([]HydrationResult, error)
 }
 
+// OwnedHeadHydrator is an optional HeadHydrator port whose persisted head
+// results transfer freshly detached LastMessage and Payload ownership, avoiding
+// a second defensive clone inside hydrateMembershipDirectory.
+type OwnedHeadHydrator interface {
+	HydrateOwnedPersistedConversationHeads(context.Context, string, []metadb.UserChannelMembership) ([]HydrationResult, error)
+}
+
 // MembershipMutationStore reads and mutates UID-owned personal membership
 // state. It is the durable source for badge, hide, and activation commands.
 type MembershipMutationStore interface {
@@ -168,21 +175,43 @@ func (a *App) listMembershipDirectory(ctx context.Context, req ListRequest) (Lis
 // hydrateMembershipDirectory shares aligned persisted hydration and visibility
 // rules between canonical directory pages and sorted legacy candidates.
 func (a *App) hydrateMembershipDirectory(ctx context.Context, uid string, rows []metadb.UserChannelMembership, result ListResult) (ListResult, error) {
-	live := make([]metadb.UserChannelMembership, 0, len(rows))
+	allLive := true
 	for _, row := range rows {
-		if row.ChannelType == int64(channelTypeThread) {
-			continue
+		if row.ChannelType == int64(channelTypeThread) || row.Tombstone {
+			allLive = false
+			break
 		}
-		if row.Tombstone {
-			result.Deletes = append(result.Deletes, ConversationKey{ChannelID: row.ChannelID, ChannelType: row.ChannelType})
-			continue
+	}
+	var live []metadb.UserChannelMembership
+	if allLive {
+		live = rows
+	} else {
+		live = make([]metadb.UserChannelMembership, 0, len(rows))
+		for _, row := range rows {
+			if row.ChannelType == int64(channelTypeThread) {
+				continue
+			}
+			if row.Tombstone {
+				result.Deletes = append(result.Deletes, ConversationKey{ChannelID: row.ChannelID, ChannelType: row.ChannelType})
+				continue
+			}
+			live = append(live, row)
 		}
-		live = append(live, row)
 	}
 	if len(live) == 0 {
 		return result, nil
 	}
-	hydrated, err := a.hydrator.HydratePersistedConversationHeads(ctx, uid, live)
+	var (
+		hydrated []HydrationResult
+		err      error
+		owned    bool
+	)
+	if ownedHydrator, ok := a.hydrator.(OwnedHeadHydrator); ok {
+		hydrated, err = ownedHydrator.HydrateOwnedPersistedConversationHeads(ctx, uid, live)
+		owned = true
+	} else {
+		hydrated, err = a.hydrator.HydratePersistedConversationHeads(ctx, uid, live)
+	}
 	if err != nil {
 		return ListResult{}, err
 	}
@@ -201,7 +230,7 @@ func (a *App) hydrateMembershipDirectory(ctx context.Context, uid string, rows [
 		case HydrationRetryable:
 			return ListResult{}, ErrRouteNotReady
 		case HydrationOK, HydrationNoVisibleMessage:
-			if item, ok := conversationFromMembership(row, head); ok {
+			if item, ok := conversationFromMembershipOwned(row, head, owned); ok {
 				result.Items = append(result.Items, item)
 			}
 		default:
@@ -212,6 +241,10 @@ func (a *App) hydrateMembershipDirectory(ctx context.Context, uid string, rows [
 }
 
 func conversationFromMembership(row metadb.UserChannelMembership, head HydrationResult) (Conversation, bool) {
+	return conversationFromMembershipOwned(row, head, false)
+}
+
+func conversationFromMembershipOwned(row metadb.UserChannelMembership, head HydrationResult, owned bool) (Conversation, bool) {
 	// Recovery barriers advance the log frontier without adding a business message.
 	if row.ConversationHiddenThroughSeq > 0 && row.ActivatedAt <= 0 && (head.LastMessage == nil || head.LastMessage.MessageSeq <= row.ConversationHiddenThroughSeq) {
 		return Conversation{}, false
@@ -229,9 +262,13 @@ func conversationFromMembership(row metadb.UserChannelMembership, head Hydration
 	}
 	var last *LastMessage
 	if visibleMessage && head.LastMessage != nil && head.LastMessage.MessageSeq > visibilityFloor {
-		cloned := *head.LastMessage
-		cloned.Payload = append([]byte(nil), cloned.Payload...)
-		last = &cloned
+		if owned {
+			last = head.LastMessage
+		} else {
+			cloned := *head.LastMessage
+			cloned.Payload = append([]byte(nil), cloned.Payload...)
+			last = &cloned
+		}
 	}
 	return Conversation{
 		effectiveReadSeq: effectiveRead, effectiveReadKnown: true,

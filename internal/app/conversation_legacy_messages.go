@@ -13,6 +13,14 @@ type conversationLegacyMessageReader struct {
 	messages *messageusecase.App
 }
 
+var _ conversationusecase.OwnedLegacyMessageReader = conversationLegacyMessageReader{}
+
+// ReadOwnedLegacyMessagesBatch transfers freshly allocated recent slices and
+// detached payloads produced by messageusecase without a redundant clone.
+func (r conversationLegacyMessageReader) ReadOwnedLegacyMessagesBatch(ctx context.Context, uid string, queries []conversationusecase.LegacyMessageQuery) ([]conversationusecase.LegacyMessageReadResult, error) {
+	return r.ReadLegacyMessagesBatch(ctx, uid, queries)
+}
+
 func (r conversationLegacyMessageReader) ReadLegacyMessagesBatch(ctx context.Context, uid string, queries []conversationusecase.LegacyMessageQuery) ([]conversationusecase.LegacyMessageReadResult, error) {
 	items := make([]messageusecase.SyncChannelMessagesQuery, len(queries))
 	for index, query := range queries {
@@ -36,6 +44,9 @@ func (r conversationLegacyMessageReader) ReadLegacyMessagesBatch(ctx context.Con
 		result.ChannelID = item.ChannelID
 		result.ChannelType = item.ChannelType
 		result.Err = item.Err
+		if len(item.Result.Messages) == 0 {
+			continue
+		}
 		result.Messages = make([]conversationusecase.LegacyRecentMessage, 0, len(item.Result.Messages))
 		// Message sync already detached base/stream bytes from its reader and
 		// event store. Transfer those result-owned buffers through this synchronous

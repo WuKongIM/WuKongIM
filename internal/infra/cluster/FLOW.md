@@ -113,7 +113,10 @@ management, plugins, diagnostics, and bounded operations observations.
   Eight active batches and 4096 mutations/waiters bound cold preparation. A 1 ms timer ends initial collection unless the 32-item target seals the batch first; partial batches keep collecting while execution is busy, avoiding a backlog of sealed tiny batches. An owner that waited for an execution credit takes an already-ready admission-order prefix within the existing 128-item physical call bound; an unfitting ready head is not bypassed. Collection adds no new timer, and the executing owner retains every transferred mutation and physical call through Stop. Retryable failures precede append.
   MQTT future-source protection/registration retains its additional barrier; ordinary Ready does not replace it.
 - Mutable request and response payloads crossing runtime ownership boundaries
-  are cloned unless the contract explicitly transfers ownership.
+  are cloned unless the contract explicitly transfers ownership. Concrete
+  `*pkg/cluster.Node` read adapters transfer freshly decoded storage/RPC payloads
+  without redundant copies and expose `OwnedHeadHydrator` with contiguous head
+  storage, while injected test fakes retain defensive cloning.
 - Node lifecycle, Slot movement, retention, and Controller changes are executed
   only after the usecase's safety gates; this package never mutates assignments
   or durable state as a shortcut.

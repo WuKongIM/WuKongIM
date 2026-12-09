@@ -100,7 +100,7 @@ Stop or startup rollback
   privilege checks, Product HTTP compatibility, legacy conversation projection,
   and plugin-origin default sends.
 - Personal whitelist addition and ordinary SEND share bounded person-directory admission joined by Stop/startup rollback; channel management receives directory/activation ports while business sequencing stays in the channel usecase.
-- The legacy conversation-sync adapter only translates sibling DTOs; scanning, filtering, failure policy and ordering stay in the conversation usecase, transferring detached base/stream bytes without extra copies.
+- The legacy conversation-sync adapter only translates sibling DTOs and implements `OwnedLegacyMessageReader`; scanning, filtering, failure policy and ordering stay in the conversation usecase, transferring detached base/stream bytes without extra copies.
 - Message threads wire `ThreadSummaryReader` into message usecases and API handlers without altering conversation storage or cluster membership.
 - The benchmark terminal controller is advertised only with a non-empty token,
   the real Gateway SEND drainer, Channel append group, and Online Delivery

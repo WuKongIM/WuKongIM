@@ -43,7 +43,18 @@ type ConversationStore struct {
 
 var _ conversationusecase.DirectoryStore = (*ConversationStore)(nil)
 var _ conversationusecase.HeadHydrator = (*ConversationStore)(nil)
+var _ conversationusecase.OwnedHeadHydrator = (*ConversationStore)(nil)
 var _ conversationusecase.MembershipMutationStore = (*ConversationStore)(nil)
+
+// ownsNodeReadPayloads reports whether the backing cluster node guarantees
+// freshly allocated caller-owned read slices and payload bytes per pkg/cluster/FLOW.md.
+func (s *ConversationStore) ownsNodeReadPayloads() bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.node.(*pkgcluster.Node)
+	return ok
+}
 
 // NewConversationStore creates a cluster-backed membership directory.
 func NewConversationStore(node ConversationNode) *ConversationStore {
@@ -64,6 +75,9 @@ func (s *ConversationStore) ListUserChannelMembershipPage(ctx context.Context, u
 	if err != nil {
 		return nil, metadb.UserChannelMembershipCursor{}, false, err
 	}
+	if s.ownsNodeReadPayloads() {
+		return rows, cursor, done, nil
+	}
 	return append([]metadb.UserChannelMembership(nil), rows...), cursor, done, nil
 }
 
@@ -75,6 +89,12 @@ func (s *ConversationStore) HydrateConversationHeads(ctx context.Context, uid st
 
 // HydratePersistedConversationHeads constructs list previews without Channel activation.
 func (s *ConversationStore) HydratePersistedConversationHeads(ctx context.Context, uid string, memberships []metadb.UserChannelMembership) ([]conversationusecase.HydrationResult, error) {
+	return s.hydrateHeads(ctx, uid, memberships, true)
+}
+
+// HydrateOwnedPersistedConversationHeads returns freshly detached persisted
+// head results whose ownership transfers directly to the conversation use case.
+func (s *ConversationStore) HydrateOwnedPersistedConversationHeads(ctx context.Context, uid string, memberships []metadb.UserChannelMembership) ([]conversationusecase.HydrationResult, error) {
 	return s.hydrateHeads(ctx, uid, memberships, true)
 }
 
@@ -114,6 +134,8 @@ func (s *ConversationStore) hydrateHeads(ctx context.Context, uid string, member
 	if len(heads) != len(memberships) {
 		return nil, channelruntime.ErrInvalidConfig
 	}
+	ownedNode := s.ownsNodeReadPayloads()
+	var lastMessages []conversationusecase.LastMessage
 	for index, item := range heads {
 		if item.Err != nil {
 			switch {
@@ -136,8 +158,15 @@ func (s *ConversationStore) hydrateHeads(ctx context.Context, uid string, member
 		results[index].RetentionThroughSeq = head.RetentionThroughSeq
 		results[index].CurrentUserLastSendSeq = head.CurrentUserLastSendSeq
 		if head.Found {
-			message := lastMessageFromChannel(head.Message)
-			results[index].LastMessage = &message
+			if lastMessages == nil {
+				lastMessages = make([]conversationusecase.LastMessage, len(heads))
+			}
+			if ownedNode {
+				lastMessages[index] = ownedLastMessageFromChannel(head.Message)
+			} else {
+				lastMessages[index] = lastMessageFromChannel(head.Message)
+			}
+			results[index].LastMessage = &lastMessages[index]
 			results[index].Outcome = conversationusecase.HydrationOK
 		} else {
 			results[index].Outcome = conversationusecase.HydrationNoVisibleMessage
@@ -202,5 +231,13 @@ func lastMessageFromChannel(msg channelruntime.Message) conversationusecase.Last
 		MessageID: msg.MessageID, Version: msg.Version, UpdatedAtMS: msg.UpdatedAtMS, MessageSeq: msg.MessageSeq, FromUID: msg.FromUID,
 		ClientMsgNo: msg.ClientMsgNo, ServerTimestampMS: msg.ServerTimestampMS,
 		Payload: append([]byte(nil), msg.Payload...),
+	}
+}
+
+func ownedLastMessageFromChannel(msg channelruntime.Message) conversationusecase.LastMessage {
+	return conversationusecase.LastMessage{
+		MessageID: msg.MessageID, Version: msg.Version, UpdatedAtMS: msg.UpdatedAtMS, MessageSeq: msg.MessageSeq, FromUID: msg.FromUID,
+		ClientMsgNo: msg.ClientMsgNo, ServerTimestampMS: msg.ServerTimestampMS,
+		Payload: msg.Payload,
 	}
 }

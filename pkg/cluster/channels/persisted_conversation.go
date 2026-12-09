@@ -152,3 +152,61 @@ func (s *Service) readLocalPersistedBatchDirect(
 		results[index].Err = readErr
 	}
 }
+
+// readForwardedPersistedHeadsDirect executes validated forwarded persisted head
+// reads directly into dst under one serving-node admission slot without
+// allocating intermediate local request or index slices.
+func (s *Service) readForwardedPersistedHeadsDirect(ctx context.Context, uid string, items []ConversationHeadRequest, localCount int, dst []ConversationHeadResult) {
+	if localCount == 0 {
+		return
+	}
+	// Capture which slots passed metadata validation before any per-item read errors.
+	var eligibleBuf [persistedConversationMaxChannels]bool
+	var eligible []bool
+	if len(items) <= len(eligibleBuf) {
+		eligible = eligibleBuf[:len(items)]
+	} else {
+		eligible = make([]bool, len(items))
+	}
+	for i := range items {
+		eligible[i] = dst[i].Err == nil
+	}
+	outcome := "ok"
+	failAll := func(err error) {
+		outcome = "error"
+		for i := range items {
+			if eligible[i] {
+				dst[i].Err = err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		failAll(err)
+		return
+	}
+	started, admitted := s.beginPersistedRead("heads")
+	if !admitted {
+		failAll(ch.ErrBackpressured)
+		return
+	}
+	defer func() { s.endPersistedRead("heads", outcome, localCount, started) }()
+	for i := range items {
+		if !eligible[i] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			failAll(err)
+			return
+		}
+		req := items[i]
+		head, _, readErr := s.readStoredConversationHead(ctx, req.ChannelID, uid, req.RetentionThroughSeq, req.ExpectedMinISR, 0, false, true, req.Badge)
+		if readErr != nil {
+			outcome = "error"
+			if errors.Is(readErr, ch.ErrChannelNotFound) {
+				readErr = ch.ErrNotReady
+			}
+		}
+		dst[i].Head = head
+		dst[i].Err = readErr
+	}
+}
