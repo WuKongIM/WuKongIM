@@ -35,6 +35,10 @@ func (a *onlineDeliveryOwnerPushAdapter) Push(
 	return legacyDeliveryResultFromOnline(result), err
 }
 
+func (a *onlineDeliveryOwnerPushAdapter) onlineDeliveryOwnerPush() OnlineDeliveryOwnerPush {
+	return a.push
+}
+
 func onlineDeliveryPushFromLegacy(cmd runtimedelivery.PushCommand) onlinedelivery.OwnerPush {
 	return onlinedelivery.OwnerPush{
 		OwnerNodeID: cmd.OwnerNodeID,

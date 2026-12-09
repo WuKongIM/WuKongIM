@@ -1,8 +1,13 @@
 package node
 
 import (
+	"bytes"
 	"fmt"
+	"math/bits"
+	"sync"
 
+	channelappendcontract "github.com/WuKongIM/WuKongIM/internal/contracts/channelappend"
+	"github.com/WuKongIM/WuKongIM/internal/contracts/onlinedelivery"
 	runtimedelivery "github.com/WuKongIM/WuKongIM/internal/runtime/delivery"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
 )
@@ -13,7 +18,534 @@ var (
 	deliveryRPCResponseMagic       = [...]byte{'W', 'K', 'V', 'd', 1}
 )
 
-const maxDeliveryRPCCollectionLen = 4096
+const (
+	maxDeliveryRPCCollectionLen = 4096
+	maxPooledDeliveryArenaBytes = 64 << 10
+	maxPooledDeliveryRouteSpans = 512
+)
+
+type deliveryStringSpan struct {
+	start uint32
+	end   uint32
+}
+
+type deliveryRouteStringSpans struct {
+	uid    deliveryStringSpan
+	device deliveryStringSpan
+}
+
+type deliveryDecodeScratch struct {
+	arena      []byte
+	routeSpans []deliveryRouteStringSpans
+}
+
+var deliveryDecodeScratchPool = sync.Pool{
+	New: func() any {
+		return &deliveryDecodeScratch{
+			arena:      make([]byte, 0, 1024),
+			routeSpans: make([]deliveryRouteStringSpans, 0, 64),
+		}
+	},
+}
+
+func putDeliveryDecodeScratch(s *deliveryDecodeScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.arena) > maxPooledDeliveryArenaBytes {
+		s.arena = nil
+	} else {
+		s.arena = s.arena[:0]
+	}
+	if cap(s.routeSpans) > maxPooledDeliveryRouteSpans {
+		s.routeSpans = nil
+	} else {
+		s.routeSpans = s.routeSpans[:0]
+	}
+	deliveryDecodeScratchPool.Put(s)
+}
+
+func uvarintLen(v uint64) int {
+	if v == 0 {
+		return 1
+	}
+	return (bits.Len64(v) + 6) / 7
+}
+
+func varintLen(v int64) int {
+	ux := uint64(v) << 1
+	if v < 0 {
+		ux = ^ux
+	}
+	return uvarintLen(ux)
+}
+
+func stringFieldLen(s string) int {
+	return uvarintLen(uint64(len(s))) + len(s)
+}
+
+func bytesFieldLen(b []byte) int {
+	return uvarintLen(uint64(len(b))) + len(b)
+}
+
+func stringSliceFieldLen(values []string) int {
+	size := uvarintLen(uint64(len(values)))
+	for _, value := range values {
+		size += stringFieldLen(value)
+	}
+	return size
+}
+
+func deliveryRouteWireSize(uid, deviceID string, ownerNodeID, ownerBootID, ownerSeq, sessionID uint64) int {
+	return stringFieldLen(uid) +
+		uvarintLen(ownerNodeID) +
+		uvarintLen(ownerBootID) +
+		uvarintLen(ownerSeq) +
+		uvarintLen(sessionID) +
+		stringFieldLen(deviceID) +
+		2
+}
+
+func deliveryPushRequestSize(cmd runtimedelivery.PushCommand, version byte) int {
+	env := cmd.Envelope
+	size := len(deliveryRPCRequestMagic) +
+		uvarintLen(cmd.OwnerNodeID) +
+		uvarintLen(env.MessageID) +
+		uvarintLen(env.MessageSeq) +
+		stringFieldLen(env.ChannelID) +
+		1 +
+		stringFieldLen(env.FromUID) +
+		uvarintLen(env.SenderNodeID) +
+		uvarintLen(env.SenderSessionID) +
+		stringFieldLen(env.ClientMsgNo) +
+		1 +
+		bytesFieldLen(env.Payload) +
+		stringSliceFieldLen(env.MessageScopedUIDs)
+	if version == 2 {
+		size += 1 +
+			stringFieldLen(env.Topic) +
+			uvarintLen(uint64(env.Expire)) +
+			varintLen(env.ServerTimestampMS) +
+			1 +
+			bytesFieldLen(env.PublicationMetadata)
+	}
+	size += uvarintLen(uint64(len(cmd.Routes)))
+	for _, route := range cmd.Routes {
+		size += deliveryRouteWireSize(route.UID, route.DeviceID, route.OwnerNodeID, route.OwnerBootID, route.OwnerSeq, route.SessionID)
+	}
+	return size
+}
+
+func deliveryPushResponseSize(resp deliveryPushResponse) int {
+	size := len(deliveryRPCResponseMagic) + stringFieldLen(resp.Status)
+	for _, routes := range [][]runtimedelivery.Route{resp.Result.Accepted, resp.Result.Retryable, resp.Result.Dropped} {
+		size += uvarintLen(uint64(len(routes)))
+		for _, route := range routes {
+			size += deliveryRouteWireSize(route.UID, route.DeviceID, route.OwnerNodeID, route.OwnerBootID, route.OwnerSeq, route.SessionID)
+		}
+	}
+	return size
+}
+
+func onlineDeliveryPushRequestSize(push onlinedelivery.OwnerPush, version byte) int {
+	env := push.Event
+	size := len(deliveryRPCRequestMagic) +
+		uvarintLen(push.OwnerNodeID) +
+		uvarintLen(env.MessageID) +
+		uvarintLen(env.MessageSeq) +
+		stringFieldLen(env.ChannelID) +
+		1 +
+		stringFieldLen(env.FromUID) +
+		uvarintLen(env.SenderNodeID) +
+		uvarintLen(env.SenderSessionID) +
+		stringFieldLen(env.ClientMsgNo) +
+		1 +
+		bytesFieldLen(env.Payload) +
+		stringSliceFieldLen(env.MessageScopedUIDs)
+	if version == 2 {
+		size += 1 +
+			stringFieldLen(env.Topic) +
+			uvarintLen(uint64(env.Expire)) +
+			varintLen(env.ServerTimestampMS) +
+			1 +
+			bytesFieldLen(env.PublicationMetadata)
+	}
+	size += uvarintLen(uint64(len(push.Routes)))
+	for _, route := range push.Routes {
+		size += deliveryRouteWireSize(route.UID, route.DeviceID, route.OwnerNodeID, route.OwnerBootID, route.OwnerSeq, route.SessionID)
+	}
+	return size
+}
+
+func onlineDeliveryPushResponseSize(status string, result onlinedelivery.OwnerPushResult) int {
+	size := len(deliveryRPCResponseMagic) + stringFieldLen(status)
+	for _, routes := range [][]onlinedelivery.Route{result.Accepted, result.Retryable, result.Dropped} {
+		size += uvarintLen(uint64(len(routes)))
+		for _, route := range routes {
+			size += deliveryRouteWireSize(route.UID, route.DeviceID, route.OwnerNodeID, route.OwnerBootID, route.OwnerSeq, route.SessionID)
+		}
+	}
+	return size
+}
+
+func appendOnlineDeliveryRoutes(dst []byte, routes []onlinedelivery.Route) []byte {
+	dst = appendUvarint(dst, uint64(len(routes)))
+	for _, route := range routes {
+		dst = appendString(dst, route.UID)
+		dst = appendUvarint(dst, route.OwnerNodeID)
+		dst = appendUvarint(dst, route.OwnerBootID)
+		dst = appendUvarint(dst, route.OwnerSeq)
+		dst = appendUvarint(dst, route.SessionID)
+		dst = appendString(dst, route.DeviceID)
+		dst = append(dst, route.DeviceFlag, route.DeviceLevel)
+	}
+	return dst
+}
+
+func encodeOnlineDeliveryPushRequest(push onlinedelivery.OwnerPush) ([]byte, error) {
+	magic := deliveryRPCRequestMagic
+	env := push.Event
+	if len(env.PublicationMetadata) != 0 {
+		if _, err := publication.Decode(env.PublicationMetadata); err != nil {
+			return nil, err
+		}
+	}
+	if env.Setting != 0 || env.Topic != "" || env.Expire != 0 || env.ServerTimestampMS != 0 || env.SyncOnce || len(env.PublicationMetadata) != 0 {
+		magic = deliveryRPCContentRequestMagic
+	}
+	version := magic[4]
+	dst := make([]byte, 0, onlineDeliveryPushRequestSize(push, version))
+	dst = append(dst, magic[:]...)
+	dst = appendUvarint(dst, push.OwnerNodeID)
+	dst = appendUvarint(dst, env.MessageID)
+	dst = appendUvarint(dst, env.MessageSeq)
+	dst = appendString(dst, env.ChannelID)
+	dst = append(dst, env.ChannelType)
+	dst = appendString(dst, env.FromUID)
+	dst = appendUvarint(dst, env.SenderNodeID)
+	dst = appendUvarint(dst, env.SenderSessionID)
+	dst = appendString(dst, env.ClientMsgNo)
+	if env.RedDot {
+		dst = append(dst, 1)
+	} else {
+		dst = append(dst, 0)
+	}
+	dst = appendBytes(dst, env.Payload)
+	dst = appendStringSlice(dst, env.MessageScopedUIDs)
+	if version == 2 {
+		dst = append(dst, env.Setting)
+		dst = appendString(dst, env.Topic)
+		dst = appendUvarint(dst, uint64(env.Expire))
+		dst = appendVarint(dst, env.ServerTimestampMS)
+		dst = appendBoolByte(dst, env.SyncOnce)
+		dst = appendBytes(dst, env.PublicationMetadata)
+	}
+	dst = appendOnlineDeliveryRoutes(dst, push.Routes)
+	return dst, nil
+}
+
+func readStringIntoArena(body []byte, offset int, arena *[]byte) (deliveryStringSpan, int, error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return deliveryStringSpan{}, offset, err
+	}
+	offset = next
+	if n > uint64(len(body)-offset) {
+		return deliveryStringSpan{}, offset, fmt.Errorf("internal/access/node: short string")
+	}
+	if n == 0 {
+		return deliveryStringSpan{}, offset, nil
+	}
+	start := uint32(len(*arena))
+	*arena = append(*arena, body[offset:offset+int(n)]...)
+	return deliveryStringSpan{start: start, end: uint32(len(*arena))}, offset + int(n), nil
+}
+
+func spanString(arena string, span deliveryStringSpan) string {
+	if span.start == span.end {
+		return ""
+	}
+	return arena[span.start:span.end]
+}
+
+func readKnownDeliveryStatus(body []byte, offset int) (string, int, error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return "", offset, err
+	}
+	offset = next
+	if n > uint64(len(body)-offset) {
+		return "", offset, fmt.Errorf("internal/access/node: short string")
+	}
+	raw := body[offset : offset+int(n)]
+	end := offset + int(n)
+	if bytes.Equal(raw, []byte(rpcStatusOK)) {
+		return rpcStatusOK, end, nil
+	}
+	if bytes.Equal(raw, []byte(rpcStatusRejected)) {
+		return rpcStatusRejected, end, nil
+	}
+	return string(raw), end, nil
+}
+
+func decodeOnlineDeliveryPushRequest(body []byte) (onlinedelivery.OwnerPush, error) {
+	if !hasMagic(body, deliveryRPCRequestMagic[:]) && !hasMagic(body, deliveryRPCContentRequestMagic[:]) {
+		return onlinedelivery.OwnerPush{}, fmt.Errorf("internal/access/node: invalid delivery request codec")
+	}
+	version := body[4]
+	offset := len(deliveryRPCRequestMagic)
+	var push onlinedelivery.OwnerPush
+	var env channelappendcontract.CommittedEnvelope
+	var redDot byte
+	var err error
+	if push.OwnerNodeID, offset, err = readUvarint(body, offset); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	if env.MessageID, offset, err = readUvarint(body, offset); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	if env.MessageSeq, offset, err = readUvarint(body, offset); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	// ChannelID and route UIDs remain individually copied so AckTracker entries
+	// never pin a batch-wide string arena across unrelated sessions.
+	if env.ChannelID, offset, err = readString(body, offset); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	if env.ChannelType, offset, err = readByte(body, offset, "delivery channel type"); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+
+	scratch := deliveryDecodeScratchPool.Get().(*deliveryDecodeScratch)
+	defer putDeliveryDecodeScratch(scratch)
+
+	var fromSpan, clientMsgNoSpan, topicSpan deliveryStringSpan
+	if fromSpan, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	if env.SenderNodeID, offset, err = readUvarint(body, offset); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	if env.SenderSessionID, offset, err = readUvarint(body, offset); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	if clientMsgNoSpan, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	if redDot, offset, err = readByte(body, offset, "delivery red dot"); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	switch redDot {
+	case 0:
+		env.RedDot = false
+	case 1:
+		env.RedDot = true
+	default:
+		return onlinedelivery.OwnerPush{}, fmt.Errorf("internal/access/node: invalid delivery red dot flag")
+	}
+	if env.Payload, offset, err = readBytes(body, offset); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	if env.MessageScopedUIDs, offset, err = readStringSlice(body, offset, "delivery message scoped uids"); err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	if version == 2 {
+		if env.Setting, offset, err = readByte(body, offset, "delivery setting"); err != nil {
+			return onlinedelivery.OwnerPush{}, err
+		}
+		if topicSpan, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+			return onlinedelivery.OwnerPush{}, err
+		}
+		expire, next, err := readUvarint(body, offset)
+		if err != nil {
+			return onlinedelivery.OwnerPush{}, err
+		}
+		if expire > uint64(^uint32(0)) {
+			return onlinedelivery.OwnerPush{}, fmt.Errorf("internal/access/node: delivery expire overflows uint32")
+		}
+		env.Expire, offset = uint32(expire), next
+		if env.ServerTimestampMS, offset, err = readVarint(body, offset); err != nil {
+			return onlinedelivery.OwnerPush{}, err
+		}
+		if env.SyncOnce, offset, err = readBoolByte(body, offset, "delivery sync once"); err != nil {
+			return onlinedelivery.OwnerPush{}, err
+		}
+		if env.PublicationMetadata, offset, err = readPublicationBytes(body, offset); err != nil {
+			return onlinedelivery.OwnerPush{}, err
+		}
+	}
+
+	routeCount, next, err := readUvarint(body, offset)
+	if err != nil {
+		return onlinedelivery.OwnerPush{}, err
+	}
+	offset = next
+	if routeCount > 0 {
+		if err := validateDeliveryCollectionLen(routeCount, len(body)-offset, "delivery routes"); err != nil {
+			return onlinedelivery.OwnerPush{}, err
+		}
+		n := int(routeCount)
+		routes := make([]onlinedelivery.Route, n)
+		if cap(scratch.routeSpans) < n {
+			scratch.routeSpans = make([]deliveryRouteStringSpans, n)
+		} else {
+			scratch.routeSpans = scratch.routeSpans[:n]
+		}
+		for i := 0; i < n; i++ {
+			var route onlinedelivery.Route
+			if route.UID, offset, err = readString(body, offset); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
+			if route.OwnerNodeID, offset, err = readUvarint(body, offset); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
+			if route.OwnerBootID, offset, err = readUvarint(body, offset); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
+			if route.OwnerSeq, offset, err = readUvarint(body, offset); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
+			if route.SessionID, offset, err = readUvarint(body, offset); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
+			if scratch.routeSpans[i].device, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
+			if route.DeviceFlag, offset, err = readByte(body, offset, "delivery device flag"); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
+			if route.DeviceLevel, offset, err = readByte(body, offset, "delivery device level"); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
+			routes[i] = route
+		}
+		push.Routes = routes
+	}
+	if offset != len(body) {
+		return onlinedelivery.OwnerPush{}, fmt.Errorf("internal/access/node: trailing delivery request bytes")
+	}
+
+	if len(scratch.arena) > 0 {
+		arena := string(scratch.arena)
+		env.FromUID = spanString(arena, fromSpan)
+		env.ClientMsgNo = spanString(arena, clientMsgNoSpan)
+		env.Topic = spanString(arena, topicSpan)
+		for i := range push.Routes {
+			push.Routes[i].DeviceID = spanString(arena, scratch.routeSpans[i].device)
+		}
+	}
+	push.Event = env
+	return push, nil
+}
+
+func encodeOnlineDeliveryPushResponse(status string, result onlinedelivery.OwnerPushResult) ([]byte, error) {
+	dst := make([]byte, 0, onlineDeliveryPushResponseSize(status, result))
+	dst = append(dst, deliveryRPCResponseMagic[:]...)
+	dst = appendString(dst, status)
+	dst = appendOnlineDeliveryRoutes(dst, result.Accepted)
+	dst = appendOnlineDeliveryRoutes(dst, result.Retryable)
+	dst = appendOnlineDeliveryRoutes(dst, result.Dropped)
+	return dst, nil
+}
+
+func readOnlineDeliveryRoutesIntoArena(
+	body []byte,
+	offset int,
+	scratch *deliveryDecodeScratch,
+) ([]onlinedelivery.Route, int, int, error) {
+	count, next, err := readUvarint(body, offset)
+	if err != nil {
+		return nil, offset, 0, err
+	}
+	offset = next
+	if count == 0 {
+		return nil, offset, len(scratch.routeSpans), nil
+	}
+	if err := validateDeliveryCollectionLen(count, len(body)-offset, "delivery routes"); err != nil {
+		return nil, offset, 0, err
+	}
+	n := int(count)
+	routes := make([]onlinedelivery.Route, n)
+	spanStart := len(scratch.routeSpans)
+	for i := 0; i < n; i++ {
+		var route onlinedelivery.Route
+		var spans deliveryRouteStringSpans
+		if spans.uid, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+			return nil, offset, 0, err
+		}
+		if route.OwnerNodeID, offset, err = readUvarint(body, offset); err != nil {
+			return nil, offset, 0, err
+		}
+		if route.OwnerBootID, offset, err = readUvarint(body, offset); err != nil {
+			return nil, offset, 0, err
+		}
+		if route.OwnerSeq, offset, err = readUvarint(body, offset); err != nil {
+			return nil, offset, 0, err
+		}
+		if route.SessionID, offset, err = readUvarint(body, offset); err != nil {
+			return nil, offset, 0, err
+		}
+		if spans.device, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+			return nil, offset, 0, err
+		}
+		if route.DeviceFlag, offset, err = readByte(body, offset, "delivery device flag"); err != nil {
+			return nil, offset, 0, err
+		}
+		if route.DeviceLevel, offset, err = readByte(body, offset, "delivery device level"); err != nil {
+			return nil, offset, 0, err
+		}
+		routes[i] = route
+		scratch.routeSpans = append(scratch.routeSpans, spans)
+	}
+	return routes, offset, spanStart, nil
+}
+
+func decodeOnlineDeliveryPushResponse(body []byte) (string, onlinedelivery.OwnerPushResult, error) {
+	if !hasMagic(body, deliveryRPCResponseMagic[:]) {
+		return "", onlinedelivery.OwnerPushResult{}, fmt.Errorf("internal/access/node: invalid delivery response codec")
+	}
+	offset := len(deliveryRPCResponseMagic)
+	status, offset, err := readKnownDeliveryStatus(body, offset)
+	if err != nil {
+		return "", onlinedelivery.OwnerPushResult{}, err
+	}
+	scratch := deliveryDecodeScratchPool.Get().(*deliveryDecodeScratch)
+	defer putDeliveryDecodeScratch(scratch)
+
+	var result onlinedelivery.OwnerPushResult
+	var acceptedSpanStart, retryableSpanStart, droppedSpanStart int
+	if result.Accepted, offset, acceptedSpanStart, err = readOnlineDeliveryRoutesIntoArena(body, offset, scratch); err != nil {
+		return "", onlinedelivery.OwnerPushResult{}, err
+	}
+	if result.Retryable, offset, retryableSpanStart, err = readOnlineDeliveryRoutesIntoArena(body, offset, scratch); err != nil {
+		return "", onlinedelivery.OwnerPushResult{}, err
+	}
+	if result.Dropped, offset, droppedSpanStart, err = readOnlineDeliveryRoutesIntoArena(body, offset, scratch); err != nil {
+		return "", onlinedelivery.OwnerPushResult{}, err
+	}
+	if offset != len(body) {
+		return "", onlinedelivery.OwnerPushResult{}, fmt.Errorf("internal/access/node: trailing delivery response bytes")
+	}
+	if len(scratch.arena) > 0 {
+		arena := string(scratch.arena)
+		for i := range result.Accepted {
+			spans := scratch.routeSpans[acceptedSpanStart+i]
+			result.Accepted[i].UID = spanString(arena, spans.uid)
+			result.Accepted[i].DeviceID = spanString(arena, spans.device)
+		}
+		for i := range result.Retryable {
+			spans := scratch.routeSpans[retryableSpanStart+i]
+			result.Retryable[i].UID = spanString(arena, spans.uid)
+			result.Retryable[i].DeviceID = spanString(arena, spans.device)
+		}
+		for i := range result.Dropped {
+			spans := scratch.routeSpans[droppedSpanStart+i]
+			result.Dropped[i].UID = spanString(arena, spans.uid)
+			result.Dropped[i].DeviceID = spanString(arena, spans.device)
+		}
+	}
+	return status, result, nil
+}
 
 // deliveryPushRequest is the deterministic binary DTO for owner-node delivery push calls.
 type deliveryPushRequest struct {
@@ -40,7 +572,7 @@ func encodeDeliveryPushRequest(req deliveryPushRequest) ([]byte, error) {
 	if env.Setting != 0 || env.Topic != "" || env.Expire != 0 || env.ServerTimestampMS != 0 || env.SyncOnce || len(env.PublicationMetadata) != 0 {
 		magic = deliveryRPCContentRequestMagic
 	}
-	dst := make([]byte, 0, 128)
+	dst := make([]byte, 0, deliveryPushRequestSize(req.Command, magic[4]))
 	dst = append(dst, magic[:]...)
 	dst = appendDeliveryPushCommand(dst, req.Command, magic[4])
 	return dst, nil
@@ -63,7 +595,7 @@ func decodeDeliveryPushRequest(body []byte) (deliveryPushRequest, error) {
 }
 
 func encodeDeliveryPushResponse(resp deliveryPushResponse) ([]byte, error) {
-	dst := make([]byte, 0, 128)
+	dst := make([]byte, 0, deliveryPushResponseSize(resp))
 	dst = append(dst, deliveryRPCResponseMagic[:]...)
 	dst = appendString(dst, resp.Status)
 	dst = appendDeliveryPushResult(dst, resp.Result)

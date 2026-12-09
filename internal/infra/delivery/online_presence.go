@@ -2,12 +2,62 @@ package delivery
 
 import (
 	"context"
+	"sync"
 
 	"github.com/WuKongIM/WuKongIM/internal/contracts/authority"
 	"github.com/WuKongIM/WuKongIM/internal/contracts/onlinedelivery"
 	runtimedelivery "github.com/WuKongIM/WuKongIM/internal/runtime/delivery"
 	presenceusecase "github.com/WuKongIM/WuKongIM/internal/usecase/presence"
 )
+
+const (
+	maxPooledPresenceGroups = 4096
+	maxPooledPresenceItems  = 16384
+)
+
+type presenceLookupScratch struct {
+	groups          []presenceusecase.EndpointLookupGroup
+	uidBacking      []string
+	presenceResults []presenceusecase.EndpointLookupResult
+	presenceRoutes  []presenceusecase.Route
+}
+
+var presenceLookupScratchPool = sync.Pool{
+	New: func() any {
+		return &presenceLookupScratch{}
+	},
+}
+
+func putPresenceLookupScratch(s *presenceLookupScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.groups) > maxPooledPresenceGroups {
+		s.groups = nil
+	} else {
+		clear(s.groups[:cap(s.groups)])
+		s.groups = s.groups[:0]
+	}
+	if cap(s.uidBacking) > maxPooledPresenceItems {
+		s.uidBacking = nil
+	} else {
+		clear(s.uidBacking[:cap(s.uidBacking)])
+		s.uidBacking = s.uidBacking[:0]
+	}
+	if cap(s.presenceResults) > maxPooledPresenceGroups {
+		s.presenceResults = nil
+	} else {
+		clear(s.presenceResults[:cap(s.presenceResults)])
+		s.presenceResults = s.presenceResults[:0]
+	}
+	if cap(s.presenceRoutes) > maxPooledPresenceItems {
+		s.presenceRoutes = nil
+	} else {
+		clear(s.presenceRoutes[:cap(s.presenceRoutes)])
+		s.presenceRoutes = s.presenceRoutes[:0]
+	}
+	presenceLookupScratchPool.Put(s)
+}
 
 // PresenceResolver adapts exact-target presence lookups to Online Delivery.
 type PresenceResolver struct {
@@ -16,6 +66,7 @@ type PresenceResolver struct {
 }
 
 var _ runtimedelivery.PlanPresenceResolver = (*PresenceResolver)(nil)
+var _ runtimedelivery.TargetPresenceBufferResolver = (*PresenceResolver)(nil)
 
 // NewPresenceResolver creates the exact-target Online Delivery presence adapter.
 func NewPresenceResolver(presence *presenceusecase.App) *PresenceResolver {
@@ -24,24 +75,56 @@ func NewPresenceResolver(presence *presenceusecase.App) *PresenceResolver {
 
 // EndpointsByTargets preserves input alignment and exact authority fences.
 func (r *PresenceResolver) EndpointsByTargets(ctx context.Context, batches []onlinedelivery.RecipientTargetBatch) []runtimedelivery.TargetPresenceResult {
-	results := make([]runtimedelivery.TargetPresenceResult, len(batches))
+	results, _ := r.EndpointsByTargetsInto(ctx, batches, nil, nil)
+	return results
+}
+
+// EndpointsByTargetsInto resolves exact-target presence groups into caller-provided
+// result and route backing buffers while pooling temporary lookup conversion slices.
+func (r *PresenceResolver) EndpointsByTargetsInto(
+	ctx context.Context,
+	batches []onlinedelivery.RecipientTargetBatch,
+	dstResults []runtimedelivery.TargetPresenceResult,
+	dstRoutes []onlinedelivery.Route,
+) ([]runtimedelivery.TargetPresenceResult, []onlinedelivery.Route) {
+	var results []runtimedelivery.TargetPresenceResult
+	if cap(dstResults) >= len(batches) {
+		results = dstResults[:len(batches)]
+		clear(results)
+	} else {
+		results = make([]runtimedelivery.TargetPresenceResult, len(batches))
+	}
 	if len(batches) == 0 {
-		return results
+		return results, dstRoutes[:0]
 	}
 	if r == nil || r.presence == nil {
 		for i := range results {
 			results[i].Err = presenceusecase.ErrAuthorityUnavailable
 		}
-		return results
+		return results, dstRoutes[:0]
 	}
-	groups := make([]presenceusecase.EndpointLookupGroup, len(batches))
+
+	scratch := presenceLookupScratchPool.Get().(*presenceLookupScratch)
+	defer putPresenceLookupScratch(scratch)
+
+	if cap(scratch.groups) < len(batches) {
+		scratch.groups = make([]presenceusecase.EndpointLookupGroup, len(batches))
+	} else {
+		scratch.groups = scratch.groups[:len(batches)]
+	}
+	groups := scratch.groups
 	totalUIDs := 0
 	for _, batch := range batches {
 		totalUIDs += len(batch.Recipients)
 	}
 	var uidBacking []string
 	if totalUIDs > 0 {
-		uidBacking = make([]string, totalUIDs)
+		if cap(scratch.uidBacking) < totalUIDs {
+			scratch.uidBacking = make([]string, totalUIDs)
+		} else {
+			scratch.uidBacking = scratch.uidBacking[:totalUIDs]
+		}
+		uidBacking = scratch.uidBacking
 	}
 	uidOffset := 0
 	for i, batch := range batches {
@@ -58,7 +141,11 @@ func (r *PresenceResolver) EndpointsByTargets(ctx context.Context, batches []onl
 		groups[i].UIDs = uids
 		uidOffset += n
 	}
-	resolved := r.presence.EndpointsByTargets(ctx, groups)
+
+	resolved, presenceRoutes := r.presence.EndpointsByTargetsInto(ctx, groups, scratch.presenceResults[:0], scratch.presenceRoutes[:0])
+	scratch.presenceResults = resolved
+	scratch.presenceRoutes = presenceRoutes
+
 	totalRoutes := 0
 	limit := len(results)
 	if len(resolved) < limit {
@@ -69,7 +156,13 @@ func (r *PresenceResolver) EndpointsByTargets(ctx context.Context, batches []onl
 	}
 	var routeBacking []onlinedelivery.Route
 	if totalRoutes > 0 {
-		routeBacking = make([]onlinedelivery.Route, totalRoutes)
+		if cap(dstRoutes) >= totalRoutes {
+			routeBacking = dstRoutes[:totalRoutes]
+		} else {
+			routeBacking = make([]onlinedelivery.Route, totalRoutes)
+		}
+	} else {
+		routeBacking = dstRoutes[:0]
 	}
 	routeOffset := 0
 	for i := range results {
@@ -97,7 +190,7 @@ func (r *PresenceResolver) EndpointsByTargets(ctx context.Context, batches []onl
 		results[i].Routes = dst
 		routeOffset += len(routes)
 	}
-	return results
+	return results, routeBacking
 }
 
 func presenceTargetFromOnlineDeliveryTarget(target authority.Target) presenceusecase.RouteTarget {

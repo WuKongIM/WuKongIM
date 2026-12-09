@@ -15,6 +15,32 @@ const DeliveryPushRPCServiceID uint8 = clusternet.RPCDeliveryPush
 
 // HandleDeliveryPushRPC handles one encoded delivery push RPC payload.
 func (a *Adapter) HandleDeliveryPushRPC(ctx context.Context, payload []byte) ([]byte, error) {
+	if canonical := canonicalDeliveryOwnerPush(a); canonical != nil {
+		push, err := decodeOnlineDeliveryPushRequest(payload)
+		if err != nil {
+			a.rpcLogger().Warn("delivery push rpc decode failed",
+				wklog.Event("internal.access.node.delivery_push_decode_failed"),
+				wklog.Int("payloadBytes", len(payload)),
+				wklog.Error(err),
+			)
+			return nil, err
+		}
+		result, err := canonical.PushOwner(ctx, push)
+		if err != nil {
+			a.rpcLogger().Warn("delivery push rpc rejected",
+				wklog.Event("internal.access.node.delivery_push_rejected"),
+				wklog.Uint64("ownerNodeID", push.OwnerNodeID),
+				wklog.ChannelID(push.Event.ChannelID),
+				wklog.ChannelType(int64(push.Event.ChannelType)),
+				wklog.Uint64("messageID", push.Event.MessageID),
+				wklog.MessageSeq(push.Event.MessageSeq),
+				wklog.Int("routes", len(push.Routes)),
+				wklog.Error(err),
+			)
+			return encodeOnlineDeliveryPushResponse(rpcStatusRejected, onlinedelivery.OwnerPushResult{})
+		}
+		return encodeOnlineDeliveryPushResponse(rpcStatusOK, result)
+	}
 	req, err := decodeDeliveryPushRequest(payload)
 	if err != nil {
 		a.rpcLogger().Warn("delivery push rpc decode failed",
@@ -42,6 +68,23 @@ func (a *Adapter) HandleDeliveryPushRPC(ctx context.Context, payload []byte) ([]
 		return encodeDeliveryPushResponse(deliveryPushResponse{Status: rpcStatusRejected})
 	}
 	return encodeDeliveryPushResponse(deliveryPushResponse{Status: rpcStatusOK, Result: result})
+}
+
+type canonicalDeliveryOwnerPushProvider interface {
+	onlineDeliveryOwnerPush() OnlineDeliveryOwnerPush
+}
+
+func canonicalDeliveryOwnerPush(a *Adapter) OnlineDeliveryOwnerPush {
+	if a == nil || a.delivery == nil {
+		return nil
+	}
+	if provider, ok := a.delivery.(canonicalDeliveryOwnerPushProvider); ok {
+		return provider.onlineDeliveryOwnerPush()
+	}
+	if direct, ok := a.delivery.(OnlineDeliveryOwnerPush); ok {
+		return direct
+	}
+	return nil
 }
 
 // PushBatch forwards one owner-node delivery batch to nodeID.
@@ -74,9 +117,27 @@ func (c *Client) PushBatch(ctx context.Context, nodeID uint64, cmd runtimedelive
 // PushOwner forwards a canonical owner push through the lossless delivery wire
 // version selected for its content. It never downgrades an extended envelope.
 func (c *Client) PushOwner(ctx context.Context, cmd onlinedelivery.OwnerPush) (onlinedelivery.OwnerPushResult, error) {
-	result, err := c.PushBatch(ctx, cmd.OwnerNodeID, legacyDeliveryPushFromOnline(cmd))
+	if c == nil || c.node == nil {
+		return onlinedelivery.OwnerPushResult{}, fmt.Errorf("internal/access/node: delivery rpc client not configured")
+	}
+	body, err := encodeOnlineDeliveryPushRequest(cmd)
 	if err != nil {
 		return onlinedelivery.OwnerPushResult{}, err
 	}
-	return onlineDeliveryResultFromLegacy(result), nil
+	respBody, err := c.node.CallRPC(ctx, cmd.OwnerNodeID, DeliveryPushRPCServiceID, body)
+	if err != nil {
+		return onlinedelivery.OwnerPushResult{}, err
+	}
+	status, result, err := decodeOnlineDeliveryPushResponse(respBody)
+	if err != nil {
+		return onlinedelivery.OwnerPushResult{}, err
+	}
+	switch status {
+	case rpcStatusOK:
+		return result, nil
+	case rpcStatusRejected:
+		return onlinedelivery.OwnerPushResult{}, fmt.Errorf("internal/access/node: delivery rpc rejected")
+	default:
+		return onlinedelivery.OwnerPushResult{}, fmt.Errorf("internal/access/node: unknown delivery rpc status %q", status)
+	}
 }

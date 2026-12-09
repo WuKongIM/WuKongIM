@@ -242,3 +242,89 @@ func TestLocalSessionWriterPreservesMessageSettingsOnWire(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalSessionWriterPrepareEventGroupPersonThreadAndErrorSemantics(t *testing.T) {
+	registry := online.NewRegistry(online.RegistryOptions{ShardCount: 4})
+	s1 := &localSessionWriterTestSession{}
+	s2 := &localSessionWriterTestSession{}
+	r1 := registerLocalSessionWriterTestSession(t, registry, 1, "u1", 10, s1)
+	r2 := registerLocalSessionWriterTestSession(t, registry, 1, "u2", 20, s2)
+	stale := r2
+	stale.OwnerSeq++
+
+	writer := NewLocalSessionWriter(LocalSessionWriterOptions{
+		CommandChannelSuffix: "__cmd",
+		Online:               registry,
+	})
+	batcher, ok := any(writer).(runtimedelivery.PreparedSessionWriter)
+	if !ok {
+		t.Fatal("LocalSessionWriter does not implement PreparedSessionWriter")
+	}
+
+	// 1. Group channel with command suffix: every recipient receives the same immutable packet fields.
+	pubMeta := []byte{0x03, 0x01, 0x02}
+	groupEvent := channelappendcontract.CommittedEnvelope{
+		MessageID: 77, MessageSeq: 8, ChannelID: "group-1__cmd", ChannelType: frame.ChannelTypeGroup,
+		FromUID: "sender", ClientMsgNo: "c-77", Setting: frame.SettingReceiptEnabled.Uint8(),
+		Topic: "news", Expire: 60, RedDot: true, SyncOnce: true, Payload: []byte("group-body"),
+		PublicationMetadata: pubMeta,
+	}
+	preparedGroup := batcher.PrepareEvent(groupEvent)
+	if res := preparedGroup.WriteRoute(context.Background(), r1); res.Disposition != runtimedelivery.SessionWriteAccepted {
+		t.Fatalf("prepared group write r1 = %#v", res)
+	}
+	if res := preparedGroup.WriteRoute(context.Background(), r2); res.Disposition != runtimedelivery.SessionWriteAccepted {
+		t.Fatalf("prepared group write r2 = %#v", res)
+	}
+	p1, p2 := s1.last.Load(), s2.last.Load()
+	if p1 == nil || p2 == nil || p1.ChannelID != "group-1" || p2.ChannelID != "group-1" || p1.Timestamp != p2.Timestamp || p1.Topic != "news" || !p1.SyncOnce || string(p1.PublicationMetadata) != string(pubMeta) || string(p2.PublicationMetadata) != string(pubMeta) {
+		t.Fatalf("prepared group packets mismatch: p1=%#v p2=%#v", p1, p2)
+	}
+
+	// 2. Person channel must still project recipient-specific peer ChannelIDs without aliasing.
+	personEvent := channelappendcontract.CommittedEnvelope{
+		MessageID: 78, MessageSeq: 9, ChannelID: runtimechannelid.EncodePersonChannel("u1", "u2") + "__cmd",
+		ChannelType: frame.ChannelTypePerson, FromUID: "u1", Payload: []byte("dm-body"),
+	}
+	preparedPerson := batcher.PrepareEvent(personEvent)
+	if res := preparedPerson.WriteRoute(context.Background(), r1); res.Disposition != runtimedelivery.SessionWriteAccepted {
+		t.Fatalf("prepared person write r1 = %#v", res)
+	}
+	if res := preparedPerson.WriteRoute(context.Background(), r2); res.Disposition != runtimedelivery.SessionWriteAccepted {
+		t.Fatalf("prepared person write r2 = %#v", res)
+	}
+	if got := s1.last.Load().ChannelID; got != "u2" {
+		t.Fatalf("person recipient u1 channelID = %q, want u2", got)
+	}
+	if got := s2.last.Load().ChannelID; got != "u1" {
+		t.Fatalf("person recipient u2 channelID = %q, want u1", got)
+	}
+
+	// 3. Thread DM channel must project distinct recipient views.
+	threadParent := runtimechannelid.EncodePersonChannel("u1", "u2")
+	threadEvent := channelappendcontract.CommittedEnvelope{
+		MessageID: 79, MessageSeq: 10, ChannelID: "t1/1/" + threadParent + "/999",
+		ChannelType: frame.ChannelTypeThread, FromUID: "u1", Payload: []byte("thread-body"),
+	}
+	preparedThread := batcher.PrepareEvent(threadEvent)
+	if res := preparedThread.WriteRoute(context.Background(), r1); res.Disposition != runtimedelivery.SessionWriteAccepted {
+		t.Fatalf("prepared thread write r1 = %#v", res)
+	}
+	if res := preparedThread.WriteRoute(context.Background(), r2); res.Disposition != runtimedelivery.SessionWriteAccepted {
+		t.Fatalf("prepared thread write r2 = %#v", res)
+	}
+	wantT1 := runtimechannelid.ProjectThreadChannelForUser("u1", threadEvent.ChannelID)
+	wantT2 := runtimechannelid.ProjectThreadChannelForUser("u2", threadEvent.ChannelID)
+	if s1.last.Load().ChannelID != wantT1 || s2.last.Load().ChannelID != wantT2 {
+		t.Fatalf("thread projections = (%q, %q), want (%q, %q)", s1.last.Load().ChannelID, s2.last.Load().ChannelID, wantT1, wantT2)
+	}
+
+	// 4. Overflow message ID must still drop stale routes with Err=nil and active routes with Err=overflow.
+	overflowPrepared := batcher.PrepareEvent(channelappendcontract.CommittedEnvelope{MessageID: uint64(1 << 63), ChannelType: frame.ChannelTypeGroup})
+	if res := overflowPrepared.WriteRoute(context.Background(), stale); res.Disposition != runtimedelivery.SessionWriteDropped || res.Err != nil {
+		t.Fatalf("stale route with overflow event = %#v, want dropped with nil err", res)
+	}
+	if res := overflowPrepared.WriteRoute(context.Background(), r1); res.Disposition != runtimedelivery.SessionWriteDropped || !errors.Is(res.Err, errOnlineDeliveryMessageIDOverflow) {
+		t.Fatalf("active route with overflow event = %#v, want dropped with overflow err", res)
+	}
+}

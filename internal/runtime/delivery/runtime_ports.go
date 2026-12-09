@@ -38,6 +38,12 @@ type PlanPresenceResolver interface {
 	EndpointsByTargets(context.Context, []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult
 }
 
+// TargetPresenceBufferResolver is an optional extension of PlanPresenceResolver
+// that writes aligned results and routes into caller-supplied buffers.
+type TargetPresenceBufferResolver interface {
+	EndpointsByTargetsInto(context.Context, []onlinedelivery.RecipientTargetBatch, []TargetPresenceResult, []onlinedelivery.Route) ([]TargetPresenceResult, []onlinedelivery.Route)
+}
+
 // RemoteOwnerPusher forwards a push to a non-local owner node.
 type RemoteOwnerPusher interface {
 	PushOwner(context.Context, onlinedelivery.OwnerPush) (onlinedelivery.OwnerPushResult, error)
@@ -75,6 +81,17 @@ type SessionWriteResult struct {
 // It never receives pending-ACK tokens.
 type LocalSessionWriter interface {
 	WriteSession(context.Context, LocalSessionWrite) SessionWriteResult
+}
+
+// PreparedSessionWriter is an optional extension of LocalSessionWriter that
+// prepares immutable per-envelope state once before writing multiple local routes.
+type PreparedSessionWriter interface {
+	PrepareEvent(channelappendcontract.CommittedEnvelope) PreparedEventSessionWriter
+}
+
+// PreparedEventSessionWriter writes one prepared envelope to one exact local route.
+type PreparedEventSessionWriter interface {
+	WriteRoute(context.Context, onlinedelivery.Route) SessionWriteResult
 }
 
 // OfflineRecipientsEvent reports durable recipients with no online route.

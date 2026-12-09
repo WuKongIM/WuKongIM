@@ -1781,3 +1781,122 @@ func TestRuntimeProcessPlanManyOwnersOfflineDedupAndLazyErrorSample(t *testing.T
 		t.Fatalf("failure sample = %#v, want failingRoute %#v on target %#v", terminal.Failure, failingRoute, failingTarget)
 	}
 }
+
+type preparedPanicAndCountWriter struct {
+	panicSessionID uint64
+	dropSessionID  uint64
+	preparedCalls  atomic.Int64
+	writeCalls     atomic.Int64
+}
+
+func (w *preparedPanicAndCountWriter) WriteSession(_ context.Context, write LocalSessionWrite) SessionWriteResult {
+	return w.writeRoute(write.Route)
+}
+
+func (w *preparedPanicAndCountWriter) PrepareEvent(_ channelappendcontract.CommittedEnvelope) PreparedEventSessionWriter {
+	w.preparedCalls.Add(1)
+	return preparedRouteWriterFunc(func(_ context.Context, route onlinedelivery.Route) SessionWriteResult {
+		return w.writeRoute(route)
+	})
+}
+
+func (w *preparedPanicAndCountWriter) writeRoute(route onlinedelivery.Route) SessionWriteResult {
+	w.writeCalls.Add(1)
+	if route.SessionID == w.panicSessionID {
+		panic("prepared write boom")
+	}
+	if route.SessionID == w.dropSessionID {
+		return SessionWriteResult{Disposition: SessionWriteDropped}
+	}
+	return SessionWriteResult{Disposition: SessionWriteAccepted}
+}
+
+type preparedRouteWriterFunc func(context.Context, onlinedelivery.Route) SessionWriteResult
+
+func (f preparedRouteWriterFunc) WriteRoute(ctx context.Context, route onlinedelivery.Route) SessionWriteResult {
+	return f(ctx, route)
+}
+
+func TestRuntimeConcurrentShardedAckAndPreparedBatchParity(t *testing.T) {
+	writer := &preparedPanicAndCountWriter{panicSessionID: 99, dropSessionID: 98}
+	observer := &recordingRuntimeObserver{}
+	ackObserver := &recordingRuntimeAckObserver{}
+	runtime := NewRuntime(RuntimeOptions{
+		LocalNodeID:         1,
+		Workers:             4,
+		RetryMaxAttempts:    1,
+		RetryInitialBackoff: time.Nanosecond,
+		RetryMaxBackoff:     time.Nanosecond,
+		Presence: planPresenceResolverFunc(func(_ context.Context, _ []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
+			return []TargetPresenceResult{{
+				Routes: []onlinedelivery.Route{
+					{UID: "u1", OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 1, SessionID: 10},
+					{UID: "u2", OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 2, SessionID: 98},
+					{UID: "u3", OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 3, SessionID: 99},
+				},
+			}}
+		}),
+		SessionWriter: writer,
+		Observer:      observer,
+		AckObserver:   ackObserver,
+		Acks:          NewAckTracker(AckTrackerOptions{ShardCount: 32, MaxPendingPerSession: 128}),
+	})
+	startRuntimeForTest(t, runtime)
+
+	// 1. Internal local plan push uses PreparedSessionWriter, isolates panic, rolls back failed ACKs,
+	//    and reports exact Accepted/Retryable/Dropped counts without collecting unused outcome slices.
+	runtime.runPlan(context.Background(), runtimePlanForTest(501))
+	if writer.preparedCalls.Load() != 1 {
+		t.Fatalf("PrepareEvent calls = %d, want 1", writer.preparedCalls.Load())
+	}
+	if got := runtime.PendingAckCount(); got != 1 {
+		t.Fatalf("pending acks after mixed accepted/dropped/panic batch = %d, want 1", got)
+	}
+	if err := runtime.Recvack(context.Background(), Recvack{UID: "u1", SessionID: 10, MessageID: 501}); err != nil {
+		t.Fatalf("Recvack() error = %v", err)
+	}
+	if got := runtime.PendingAckCount(); got != 0 {
+		t.Fatalf("pending acks after Recvack = %d, want 0", got)
+	}
+	if ev := ackObserver.last(); ev.PendingCount != 0 {
+		t.Fatalf("last ack observer pending = %d, want 0", ev.PendingCount)
+	}
+
+	// 2. Concurrent multi-shard PushOwner + Recvack + SessionClosed must stay race-free and settle to 0.
+	const workers = 8
+	const perWorker = 25
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for g := 0; g < workers; g++ {
+		workerID := g
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				msgID := uint64(1000 + workerID*100 + j)
+				sid1 := uint64(1000 + workerID*10 + 1)
+				sid2 := uint64(1000 + workerID*10 + 2)
+				res, err := runtime.PushOwner(context.Background(), onlinedelivery.OwnerPush{
+					OwnerNodeID: 1,
+					Event:       channelappendcontract.CommittedEnvelope{MessageID: msgID, MessageSeq: msgID, ChannelID: "g", ChannelType: 2},
+					Routes: []onlinedelivery.Route{
+						{UID: "cu-a", OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 1, SessionID: sid1},
+						{UID: "cu-b", OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 2, SessionID: sid2},
+					},
+				})
+				if err != nil || len(res.Accepted) != 2 {
+					t.Errorf("PushOwner(msg=%d) = (%d accepted, %v), want 2", msgID, len(res.Accepted), err)
+					return
+				}
+				_ = runtime.Recvack(context.Background(), Recvack{UID: "cu-a", SessionID: sid1, MessageID: msgID})
+				_ = runtime.SessionClosed(context.Background(), SessionClosed{UID: "cu-b", SessionID: sid2})
+			}
+		}()
+	}
+	wg.Wait()
+	if got := runtime.PendingAckCount(); got != 0 {
+		t.Fatalf("pending acks after concurrent multi-shard work = %d, want 0", got)
+	}
+	if ev := ackObserver.last(); ev.PendingCount != 0 {
+		t.Fatalf("last ack observer pending after concurrent work = %d, want 0", ev.PendingCount)
+	}
+}

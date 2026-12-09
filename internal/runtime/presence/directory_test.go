@@ -1048,3 +1048,55 @@ func TestDirectoryExpireRoutesExaminesOnlyDueCandidates(t *testing.T) {
 		t.Fatalf("post-expiry snapshot = %#v, want 100000 active indexed fresh routes", snap)
 	}
 }
+
+func TestDirectoryEndpointsByTargetsIntoReuseAndGrowthPreventsAliasing(t *testing.T) {
+	dir := NewDirectory(DirectoryOptions{LocalNodeID: 1, ShardCount: 4})
+	t0 := RouteTarget{HashSlot: 0, SlotID: 1, LeaderNodeID: 1, LeaderTerm: 1, ConfigEpoch: 1, RouteRevision: 1, AuthorityEpoch: 1}
+	t1 := RouteTarget{HashSlot: 1, SlotID: 2, LeaderNodeID: 1, LeaderTerm: 1, ConfigEpoch: 1, RouteRevision: 1, AuthorityEpoch: 1}
+	tMissing := RouteTarget{HashSlot: 2, SlotID: 3, LeaderNodeID: 1, LeaderTerm: 1, ConfigEpoch: 1, RouteRevision: 1, AuthorityEpoch: 1}
+	dir.BecomeAuthority(t0)
+	dir.BecomeAuthority(t1)
+	if _, err := dir.RegisterRoute(t0, Route{UID: "u0", OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 1, SessionID: 10}); err != nil {
+		t.Fatalf("RegisterRoute(u0) error = %v", err)
+	}
+	if _, err := dir.RegisterRoute(t1, Route{UID: "u1", OwnerNodeID: 1, OwnerBootID: 1, OwnerSeq: 2, SessionID: 20}); err != nil {
+		t.Fatalf("RegisterRoute(u1) error = %v", err)
+	}
+
+	// Pre-populate caller buffers with stale errors and routes to verify complete reset on reuse.
+	resBuf := []EndpointLookupResult{
+		{Err: ErrNotLeader, Routes: []Route{{UID: "stale-0"}}},
+		{Err: ErrRouteNotReady, Routes: []Route{{UID: "stale-1"}}},
+		{Err: ErrNotLeader, Routes: []Route{{UID: "stale-2"}}},
+	}
+	routeBuf := make([]Route, 0, 1) // deliberately tiny to force growth across shards
+
+	results, routeBuf := dir.EndpointsByTargetsInto([]EndpointLookupGroup{
+		{Target: t0, UIDs: []string{"u0"}},
+		{Target: tMissing, UIDs: []string{"u2"}},
+		{Target: t1, UIDs: []string{"u1"}},
+	}, resBuf, routeBuf)
+	if len(results) != 3 {
+		t.Fatalf("len(results) = %d, want 3", len(results))
+	}
+	if results[0].Err != nil || len(results[0].Routes) != 1 || results[0].Routes[0].UID != "u0" {
+		t.Fatalf("results[0] = %#v, want u0", results[0])
+	}
+	if !errors.Is(results[1].Err, ErrNotLeader) || len(results[1].Routes) != 0 {
+		t.Fatalf("results[1] = %#v, want ErrNotLeader with no routes", results[1])
+	}
+	if results[2].Err != nil || len(results[2].Routes) != 1 || results[2].Routes[0].UID != "u1" {
+		t.Fatalf("results[2] = %#v, want u1", results[2])
+	}
+	// Verify 3-index capacity cap prevents appending into sibling target routes.
+	_ = append(results[0].Routes, Route{UID: "mutated"})
+	if results[2].Routes[0].UID != "u1" {
+		t.Fatalf("sibling route aliased after append: %#v", results[2].Routes)
+	}
+
+	// Second call shrinking to single group must clear previous error/route state cleanly.
+	single, _ := dir.EndpointsByTargetsInto([]EndpointLookupGroup{{Target: t1, UIDs: []string{"u1"}}}, results, routeBuf)
+	if len(single) != 1 || single[0].Err != nil || len(single[0].Routes) != 1 || single[0].Routes[0].UID != "u1" {
+		t.Fatalf("reused single result = %#v, want clean u1", single)
+	}
+}
