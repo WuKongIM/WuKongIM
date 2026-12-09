@@ -385,15 +385,33 @@ func (s *authoritySlot) appendEndpointsByUIDsLocked(routes []Route, uids []strin
 
 // EndpointsByTargets resolves exact-target groups while acquiring each directory shard once.
 func (d *Directory) EndpointsByTargets(groups []EndpointLookupGroup) []EndpointLookupResult {
-	results := make([]EndpointLookupResult, len(groups))
+	results, _ := d.EndpointsByTargetsInto(groups, nil, nil)
+	return results
+}
+
+// EndpointsByTargetsInto resolves exact-target groups into caller-provided result
+// and route backing slices when they have sufficient capacity. Each group's Routes
+// view is capacity-capped via 3-index slicing so later appends cannot alias it.
+func (d *Directory) EndpointsByTargetsInto(
+	groups []EndpointLookupGroup,
+	dstResults []EndpointLookupResult,
+	dstRoutes []Route,
+) ([]EndpointLookupResult, []Route) {
+	var results []EndpointLookupResult
+	if cap(dstResults) >= len(groups) {
+		results = dstResults[:len(groups)]
+		clear(results)
+	} else {
+		results = make([]EndpointLookupResult, len(groups))
+	}
 	if len(groups) == 0 {
-		return results
+		return results, dstRoutes[:0]
 	}
 	if d == nil || len(d.shards) == 0 {
 		for i := range results {
 			results[i].Err = ErrNotLeader
 		}
-		return results
+		return results, dstRoutes[:0]
 	}
 
 	shardCount := len(d.shards)
@@ -412,15 +430,21 @@ func (d *Directory) EndpointsByTargets(groups []EndpointLookupGroup) []EndpointL
 				routeCount += len(slot.byUID[uid])
 			}
 			if routeCount > 0 {
-				routes := make([]Route, 0, routeCount)
+				var routes []Route
+				if cap(dstRoutes) >= routeCount {
+					routes = dstRoutes[:0]
+				} else {
+					routes = make([]Route, 0, routeCount)
+				}
 				routes = slot.appendEndpointsByUIDsLocked(routes, group.UIDs)
 				if len(routes) > 0 {
 					results[0].Routes = routes[:len(routes):len(routes)]
 				}
+				dstRoutes = routes
 			}
 		}
 		shard.mu.RUnlock()
-		return results
+		return results, dstRoutes
 	}
 
 	const stackDirectoryShards = 64
@@ -458,7 +482,7 @@ func (d *Directory) EndpointsByTargets(groups []EndpointLookupGroup) []EndpointL
 	// Share one growing backing buffer across shards so multi-shard lookups
 	// avoid allocating one small slice per shard. Each group's view is
 	// capacity-capped via 3-index slicing so later appends cannot alias it.
-	var allRoutes []Route
+	allRoutes := dstRoutes[:0]
 	for shardIndex, count := range counts {
 		if count == 0 {
 			continue
@@ -508,7 +532,7 @@ func (d *Directory) EndpointsByTargets(groups []EndpointLookupGroup) []EndpointL
 		}
 		shard.mu.RUnlock()
 	}
-	return results
+	return results, allRoutes
 }
 
 func (s *authoritySlot) endpointsByUIDLocked(uid string) []Route {

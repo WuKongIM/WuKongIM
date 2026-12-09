@@ -26,6 +26,9 @@ type orderedPlanQueue struct {
 	// plus the fixed worker count, independent of historical Channel count.
 	channels             map[planChannelKey]*orderedPlanChannel
 	readyHead, readyTail *orderedPlanChannel
+	freeChannels         *orderedPlanChannel
+	freeChannelCount     int
+	maxFreeChannels      int
 	freeHead             int
 	depth                atomic.Int64
 }
@@ -58,12 +61,13 @@ func newOrderedPlanQueue(capacity int) *orderedPlanQueue {
 		return nil
 	}
 	queue := &orderedPlanQueue{
-		capacity: capacity,
-		nodes:    make([]orderedPlanNode, capacity),
-		slots:    make(chan struct{}, capacity),
-		ready:    make(chan struct{}, 1),
-		channels: make(map[planChannelKey]*orderedPlanChannel),
-		freeHead: 0,
+		capacity:        capacity,
+		nodes:           make([]orderedPlanNode, capacity),
+		slots:           make(chan struct{}, capacity),
+		ready:           make(chan struct{}, 1),
+		channels:        make(map[planChannelKey]*orderedPlanChannel),
+		maxFreeChannels: max(capacity, 64),
+		freeHead:        0,
 	}
 	for index := range queue.nodes {
 		queue.nodes[index].next = index + 1
@@ -79,11 +83,23 @@ func (q *orderedPlanQueue) enqueue(ctx context.Context, acceptDone <-chan struct
 		return ErrRuntimeClosed
 	}
 	select {
-	case <-q.slots:
 	case <-acceptDone:
 		return ErrRuntimeClosed
-	case <-ctx.Done():
-		return ctx.Err()
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-q.slots:
+	default:
+		select {
+		case <-q.slots:
+		case <-acceptDone:
+			return ErrRuntimeClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	select {
 	case <-acceptDone:
@@ -100,7 +116,18 @@ func (q *orderedPlanQueue) enqueue(ctx context.Context, acceptDone <-chan struct
 	node.plan, node.next = plan, noPlanQueueNode
 	channel := q.channels[key]
 	if channel == nil {
-		channel = &orderedPlanChannel{key: key, head: noPlanQueueNode, tail: noPlanQueueNode}
+		if q.freeChannels != nil {
+			channel = q.freeChannels
+			q.freeChannels = channel.nextReady
+			q.freeChannelCount--
+			channel.key = key
+			channel.head = noPlanQueueNode
+			channel.tail = noPlanQueueNode
+			channel.active = false
+			channel.nextReady = nil
+		} else {
+			channel = &orderedPlanChannel{key: key, head: noPlanQueueNode, tail: noPlanQueueNode}
+		}
 		q.channels[key] = channel
 	}
 	wasEmpty := channel.head == noPlanQueueNode
@@ -193,6 +220,12 @@ func (q *orderedPlanQueue) complete(plan onlinedelivery.RecipientDeliveryPlan) {
 	channel.active = false
 	if channel.head == noPlanQueueNode {
 		delete(q.channels, key)
+		if q.freeChannelCount < q.maxFreeChannels {
+			channel.key = planChannelKey{}
+			channel.nextReady = q.freeChannels
+			q.freeChannels = channel
+			q.freeChannelCount++
+		}
 	} else {
 		q.appendReady(channel)
 	}

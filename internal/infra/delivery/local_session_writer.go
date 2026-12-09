@@ -44,10 +44,129 @@ type LocalSessionWriter struct {
 }
 
 var _ runtimedelivery.LocalSessionWriter = (*LocalSessionWriter)(nil)
+var _ runtimedelivery.PreparedSessionWriter = (*LocalSessionWriter)(nil)
 
 // NewLocalSessionWriter creates the owner-local physical write adapter.
 func NewLocalSessionWriter(opts LocalSessionWriterOptions) *LocalSessionWriter {
 	return &LocalSessionWriter{commandChannels: runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix}, online: opts.Online, now: opts.Now, logger: opts.Logger}
+}
+
+// preparedOnlineDeliveryWriter caches immutable per-envelope RecvPacket state
+// for one multi-route owner-local push batch. Embedding packet avoids a second
+// heap allocation for recipient-independent channels (group, community, etc.).
+type preparedOnlineDeliveryWriter struct {
+	writer        *LocalSessionWriter
+	event         channelappendcontract.CommittedEnvelope
+	baseChannelID string
+	buildErr      error
+	sharedPacket  bool
+	packet        frame.RecvPacket
+}
+
+// PrepareEvent constructs immutable per-envelope state once for a batch of local
+// session writes. Channels whose client-facing ChannelID does not vary by
+// recipient share one immutable *frame.RecvPacket across every route in the batch.
+func (w *LocalSessionWriter) PrepareEvent(event channelappendcontract.CommittedEnvelope) runtimedelivery.PreparedEventSessionWriter {
+	prepared := &preparedOnlineDeliveryWriter{
+		writer: w,
+		event:  event,
+	}
+	if w == nil {
+		return prepared
+	}
+	if event.MessageID > uint64(1<<63-1) {
+		prepared.buildErr = errOnlineDeliveryMessageIDOverflow
+		return prepared
+	}
+	channelID, _ := w.commandChannels.FromCommandChannel(event.ChannelID)
+	prepared.baseChannelID = channelID
+	prepared.packet = frame.RecvPacket{
+		// Transient envelopes have no durable Channel sequence.
+		Framer:              frame.Framer{NoPersist: event.MessageSeq == 0, RedDot: event.RedDot, SyncOnce: event.SyncOnce},
+		Setting:             frame.Setting(event.Setting),
+		Topic:               event.Topic,
+		Expire:              event.Expire,
+		MessageID:           int64(event.MessageID),
+		MessageSeq:          event.MessageSeq,
+		ClientMsgNo:         event.ClientMsgNo,
+		Timestamp:           int32(w.nowTime().Unix()),
+		ChannelID:           channelID,
+		ChannelType:         event.ChannelType,
+		FromUID:             event.FromUID,
+		Payload:             event.Payload,
+		PublicationMetadata: event.PublicationMetadata,
+	}
+	prepared.sharedPacket = event.ChannelType != frame.ChannelTypePerson && event.ChannelType != frame.ChannelTypeThread
+	return prepared
+}
+
+// WriteRoute performs exact-session validation and writes the prepared packet.
+func (p *preparedOnlineDeliveryWriter) WriteRoute(ctx context.Context, route onlinedelivery.Route) runtimedelivery.SessionWriteResult {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteRetryable, Err: err}
+		}
+	}
+	w := p.writer
+	if w == nil || w.online == nil {
+		return runtimedelivery.SessionWriteResult{
+			Disposition: runtimedelivery.SessionWriteRetryable,
+			Err:         runtimedelivery.ErrSessionWriterUnavailable,
+		}
+	}
+	session, ok := exactLocalSession(w.online, route)
+	if !ok {
+		return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteDropped}
+	}
+	if p.buildErr != nil {
+		w.loggerOrNop().Warn("delivery recv packet build failed",
+			wklog.Event("internal.infra.delivery.recv_packet_build_failed"),
+			wklog.UID(route.UID),
+			wklog.SessionID(route.SessionID),
+			wklog.Uint64("messageID", p.event.MessageID),
+			wklog.Error(p.buildErr),
+		)
+		return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteDropped, Err: p.buildErr}
+	}
+	var packet *frame.RecvPacket
+	if p.sharedPacket {
+		packet = &p.packet
+	} else {
+		projected := p.packet
+		if p.event.ChannelType == frame.ChannelTypePerson {
+			source := p.event
+			source.ChannelID = p.baseChannelID
+			projected.ChannelID = onlineDeliveryPersonChannelView(source, route.UID)
+		} else if p.event.ChannelType == frame.ChannelTypeThread {
+			projected.ChannelID = runtimechannelid.ProjectThreadChannelForUser(route.UID, p.baseChannelID)
+		}
+		packet = &projected
+	}
+	return w.writePreparedPacket(session, route, p.event.MessageID, packet)
+}
+
+func (w *LocalSessionWriter) writePreparedPacket(
+	session online.LocalSession,
+	route onlinedelivery.Route,
+	messageID uint64,
+	packet *frame.RecvPacket,
+) runtimedelivery.SessionWriteResult {
+	if err := session.Session.WriteDelivery(packet); err != nil {
+		disposition := runtimedelivery.SessionWriteRetryable
+		if terminalOnlineDeliveryWriteError(err) {
+			disposition = runtimedelivery.SessionWriteDropped
+		}
+		w.loggerOrNop().Warn("delivery write failed",
+			wklog.Event("internal.infra.delivery.write_failed"),
+			wklog.UID(route.UID),
+			wklog.SessionID(route.SessionID),
+			wklog.Uint64("messageID", messageID),
+			wklog.Bool("terminal", disposition == runtimedelivery.SessionWriteDropped),
+			wklog.Error(err),
+		)
+		return runtimedelivery.SessionWriteResult{Disposition: disposition, Err: err}
+	}
+	return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteAccepted}
 }
 
 // WriteSession performs final exact-session validation and one physical write.
@@ -78,22 +197,7 @@ func (w *LocalSessionWriter) WriteSession(ctx context.Context, write runtimedeli
 		)
 		return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteDropped, Err: err}
 	}
-	if err := session.Session.WriteDelivery(packet); err != nil {
-		disposition := runtimedelivery.SessionWriteRetryable
-		if terminalOnlineDeliveryWriteError(err) {
-			disposition = runtimedelivery.SessionWriteDropped
-		}
-		w.loggerOrNop().Warn("delivery write failed",
-			wklog.Event("internal.infra.delivery.write_failed"),
-			wklog.UID(write.Route.UID),
-			wklog.SessionID(write.Route.SessionID),
-			wklog.Uint64("messageID", write.Event.MessageID),
-			wklog.Bool("terminal", disposition == runtimedelivery.SessionWriteDropped),
-			wklog.Error(err),
-		)
-		return runtimedelivery.SessionWriteResult{Disposition: disposition, Err: err}
-	}
-	return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteAccepted}
+	return w.writePreparedPacket(session, write.Route, write.Event.MessageID, packet)
 }
 
 func exactLocalSession(registry *online.Registry, route onlinedelivery.Route) (online.LocalSession, bool) {
