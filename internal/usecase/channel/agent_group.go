@@ -779,3 +779,111 @@ func (a *App) ListAgentGroupMembersPage(ctx context.Context, query AgentGroupMem
 		HasMore:    !done,
 	}, nil
 }
+
+// GetAgentGroupState returns the single-snapshot authoritative policy and complete member list (<=1,024)
+// for an existing AgentGroup (12) channel.
+func (a *App) GetAgentGroupState(ctx context.Context, channelID string) (metadb.AgentGroupState, error) {
+	cid := strings.TrimSpace(channelID)
+	if cid == "" {
+		return metadb.AgentGroupState{}, metadb.ErrInvalidArgument
+	}
+	store, err := a.resolveAgentGroupStore()
+	if err != nil {
+		return metadb.AgentGroupState{}, err
+	}
+	state, err := store.GetAgentGroupStateAuthoritative(ctx, cid, metadb.ChannelTypeAgentGroup)
+	if err != nil {
+		return metadb.AgentGroupState{}, err
+	}
+	if !state.ChannelExists {
+		return metadb.AgentGroupState{}, metadb.ErrNotFound
+	}
+	if !state.HasPolicy {
+		state.Policy = metadb.DefaultAgentGroupPolicy(cid)
+	}
+	return state, nil
+}
+
+// UpdateAgentGroupPolicy atomically patches the anti-loop guardrail policy for an existing AgentGroup (12)
+// while preserving existing channel ban/disband/send_ban flags.
+func (a *App) UpdateAgentGroupPolicy(ctx context.Context, channelID string, spec AgentGroupPolicySpec) (metadb.AgentGroupPolicy, error) {
+	cid := strings.TrimSpace(channelID)
+	if cid == "" {
+		return metadb.AgentGroupPolicy{}, metadb.ErrInvalidArgument
+	}
+	if spec.MaxConsecutiveAgentTurns == nil && spec.MaxHopDepth == nil {
+		return metadb.AgentGroupPolicy{}, ErrAgentGroupInvalidPolicy
+	}
+	store, err := a.resolveAgentGroupStore()
+	if err != nil {
+		return metadb.AgentGroupPolicy{}, err
+	}
+	existingCh, err := a.GetMetadata(ctx, ChannelKey{ChannelID: cid, ChannelType: ChannelTypeAgentGroup})
+	if err != nil {
+		return metadb.AgentGroupPolicy{}, err
+	}
+	state, err := store.GetAgentGroupStateAuthoritative(ctx, cid, metadb.ChannelTypeAgentGroup)
+	if err != nil {
+		return metadb.AgentGroupPolicy{}, err
+	}
+	if !state.ChannelExists {
+		return metadb.AgentGroupPolicy{}, metadb.ErrNotFound
+	}
+	base := state.Policy
+	if !state.HasPolicy {
+		base = metadb.DefaultAgentGroupPolicy(cid)
+	}
+	nextTurns := base.MaxConsecutiveAgentTurns
+	nextHop := base.MaxHopDepth
+	if spec.MaxConsecutiveAgentTurns != nil {
+		v := *spec.MaxConsecutiveAgentTurns
+		if v < 1 || v > metadb.AgentGroupMaxPolicyLimit {
+			return metadb.AgentGroupPolicy{}, ErrAgentGroupInvalidPolicy
+		}
+		nextTurns = v
+	}
+	if spec.MaxHopDepth != nil {
+		v := *spec.MaxHopDepth
+		if v < 1 || v > metadb.AgentGroupMaxPolicyLimit {
+			return metadb.AgentGroupPolicy{}, ErrAgentGroupInvalidPolicy
+		}
+		nextHop = v
+	}
+	policy := metadb.AgentGroupPolicy{
+		ChannelID:                cid,
+		ChannelType:              metadb.ChannelTypeAgentGroup,
+		MaxConsecutiveAgentTurns: nextTurns,
+		MaxHopDepth:              nextHop,
+	}
+	result, err := store.UpdateAgentGroupPolicy(ctx, metadb.AgentGroupPolicyMutation{
+		Channel: metadb.ChannelInfoMutation{
+			ChannelID:     cid,
+			ChannelType:   metadb.ChannelTypeAgentGroup,
+			Ban:           existingCh.Ban,
+			Disband:       existingCh.Disband,
+			AllowStranger: existingCh.AllowStranger,
+			Large:         0,
+			ExistingOnly:  true,
+			FlagsOnly:     true,
+		},
+		Policy:    &policy,
+		UpdatedAt: a.now().UnixMilli(),
+	})
+	if err := mapAgentGroupMutationResult(result, err); err != nil {
+		return metadb.AgentGroupPolicy{}, err
+	}
+	a.notifySubscriberMutation(ctx, metadb.Channel{
+		ChannelID:                 cid,
+		ChannelType:               metadb.ChannelTypeAgentGroup,
+		Large:                     0,
+		SubscriberCount:           result.SubscriberCount,
+		SubscriberMutationVersion: result.SubscriberMutationVersion,
+	}, false, nil, nil)
+	updated, err := store.GetAgentGroupStateAuthoritative(ctx, cid, metadb.ChannelTypeAgentGroup)
+	if err == nil && updated.HasPolicy {
+		return updated.Policy, nil
+	}
+	policy.PolicyVersion = base.PolicyVersion + 1
+	policy.UpdatedAt = a.now().UnixMilli()
+	return policy, nil
+}

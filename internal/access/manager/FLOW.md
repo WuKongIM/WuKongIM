@@ -83,6 +83,11 @@ remote node read or action
   bytes), `session_id` (uint64/decimal string, mutually exclusive with
   `device_id`), `reason` (bounded to 512 bytes), and `reason_code` (`0..255`,
   defaulting to `ReasonConnectKick`), rejecting invalid values with `400`.
+- AgentGroup routes under `/manager/channels/:channel_type/:channel_id/agent-group*`
+  require `channel_type == 12`, inherit restore-maintenance gating and
+  `cluster.channel:r|w` RBAC, validate policy bounds (`1..64`), and expose
+  decoded `agent_routing` (with decimal-string `causation_msg_id`) on
+  `/manager/messages`.
 
 ## Read First
 

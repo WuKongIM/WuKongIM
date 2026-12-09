@@ -118,6 +118,10 @@ export const routes: RouteObject[] = [
         lazy: lazyComponent(async () => (await import("@/pages/messages/page")).MessagesPage),
       },
       {
+        path: "business/agent-groups",
+        lazy: lazyComponent(async () => (await import("@/pages/agent-groups/page")).AgentGroupsPage),
+      },
+      {
         path: "business/conversations",
         lazy: lazyComponent(async () => (await import("@/pages/conversations/page")).ConversationsPage),
       },
@@ -166,6 +170,7 @@ export const routes: RouteObject[] = [
       { path: "users", element: <Navigate replace to="/business/users" /> },
       { path: "channels-biz", element: <Navigate replace to="/business/channels" /> },
       { path: "messages", element: <Navigate replace to="/business/messages" /> },
+      { path: "agent-groups", element: <Navigate replace to="/business/agent-groups" /> },
       { path: "conversations", element: <Navigate replace to="/business/conversations" /> },
       { path: "system-users", element: <Navigate replace to="/business/system-users" /> },
       { path: "db-inspect", element: <Navigate replace to="/system/db" /> },

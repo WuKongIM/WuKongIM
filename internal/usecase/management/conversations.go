@@ -69,6 +69,20 @@ type RecentConversation struct {
 	RecentMessages []Message
 }
 
+// AgentRoutingInfo carries persisted AgentGroup routing metadata decoded from PublicationMetadata.
+type AgentRoutingInfo struct {
+	// WakeUIDs lists targeted recipient UIDs woken by this message.
+	WakeUIDs []string
+	// WakeAll reports whether this message requested broadcast wakeup across eligible members.
+	WakeAll bool
+	// TraceID correlates a multi-agent relay chain across turns.
+	TraceID string
+	// CausationMsgID points to the triggering message ID when present.
+	CausationMsgID uint64
+	// HopDepth is the server-authoritative relay hop depth recorded on the message.
+	HopDepth uint16
+}
+
 // Message is the manager-facing channel message DTO.
 type Message struct {
 	// MessageID is the durable message identifier.
@@ -87,6 +101,8 @@ type Message struct {
 	Timestamp int64
 	// Payload is the raw message payload bytes.
 	Payload []byte
+	// AgentRouting carries persisted AgentGroup routing metadata when present.
+	AgentRouting *AgentRoutingInfo
 }
 
 // ListRecentConversations returns one bounded UID-scoped recent conversation working set.

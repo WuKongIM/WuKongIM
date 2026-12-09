@@ -139,6 +139,14 @@ type Management interface {
 	ListBusinessChannelMembers(ctx context.Context, req managementusecase.ListBusinessChannelMembersRequest) (managementusecase.ListBusinessChannelMembersResponse, error)
 	// MutateBusinessChannelMembers applies one bounded member-set mutation.
 	MutateBusinessChannelMembers(ctx context.Context, req managementusecase.MutateBusinessChannelMembersRequest) (managementusecase.MutateBusinessChannelMembersResponse, error)
+	// InspectAgentGroup returns authoritative AgentGroup (12) policy, members, and anti-loop Chain Guard status.
+	InspectAgentGroup(ctx context.Context, channelID string, threadRootMsgID string) (managementusecase.AgentGroupInspection, error)
+	// UpdateAgentGroupPolicy patches the anti-loop policy bounds of an existing AgentGroup (12).
+	UpdateAgentGroupPolicy(ctx context.Context, channelID string, req managementusecase.UpdateAgentGroupPolicyRequest) (managementusecase.AgentGroupPolicyInfo, error)
+	// UpdateAgentGroupMemberAttributes patches wake_mode / read_only for existing AgentGroup (12) members.
+	UpdateAgentGroupMemberAttributes(ctx context.Context, channelID string, updates []managementusecase.AgentGroupMemberAttrPatch) error
+	// AddAgentGroupMembers adds members with preset roles or orthogonal attributes to an AgentGroup (12).
+	AddAgentGroupMembers(ctx context.Context, channelID string, specs []managementusecase.AgentGroupMemberAddSpec) (managementusecase.MutateBusinessChannelMembersResponse, error)
 	// ListChannelRuntimeMeta returns manager-facing channel runtime metadata rows.
 	ListChannelRuntimeMeta(ctx context.Context, req managementusecase.ListChannelRuntimeMetaRequest) (managementusecase.ListChannelRuntimeMetaResponse, error)
 	// GetChannelRuntimeMeta returns one exact authoritative runtime metadata row.
@@ -550,6 +558,7 @@ func (s *Server) registerRoutes() {
 	channels.GET("/channels/:channel_type/:channel_id/subscribers", s.handleBusinessChannelSubscribers)
 	channels.GET("/channels/:channel_type/:channel_id/allowlist", s.handleBusinessChannelAllowlist)
 	channels.GET("/channels/:channel_type/:channel_id/denylist", s.handleBusinessChannelDenylist)
+	channels.GET("/channels/:channel_type/:channel_id/agent-group", s.handleAgentGroupInspect)
 	channels.GET("/conversations", s.handleConversations)
 	channels.GET("/messages", s.handleMessages)
 
@@ -587,6 +596,9 @@ func (s *Server) registerRoutes() {
 	channelWrites.POST("/channels/:channel_type/:channel_id/allowlist/remove", s.handleBusinessChannelAllowlistRemove)
 	channelWrites.POST("/channels/:channel_type/:channel_id/denylist/add", s.handleBusinessChannelDenylistAdd)
 	channelWrites.POST("/channels/:channel_type/:channel_id/denylist/remove", s.handleBusinessChannelDenylistRemove)
+	channelWrites.PATCH("/channels/:channel_type/:channel_id/agent-group/policy", s.handleAgentGroupPolicyUpdate)
+	channelWrites.POST("/channels/:channel_type/:channel_id/agent-group/member-attributes", s.handleAgentGroupMemberAttributesUpdate)
+	channelWrites.POST("/channels/:channel_type/:channel_id/agent-group/members/add", s.handleAgentGroupMembersAdd)
 	channelWrites.POST("/channel-migrations/leader-transfer", s.handleChannelMigrationLeaderTransfer)
 	channelWrites.POST("/channel-migrations/replica-replace", s.handleChannelMigrationReplicaReplace)
 	channelWrites.POST("/channel-migrations/:task_id/abort", s.handleChannelMigrationAbort)

@@ -70,6 +70,12 @@ user, message, and operations concerns while keeping one stable usecase API.
 
 - Business-channel send-ban updates carry field presence separately from the
   boolean value so other Manager edits cannot accidentally lift a restriction.
+- AgentGroup inspection (`InspectAgentGroup`) reads authoritative policy and
+  member attributes (bounded to 1,024 members) via `AgentGroupOperator` and
+  derives anti-loop guard state (`consecutive_agent_turns`, `soft_frozen`,
+  `last_human_seq`) for the room or a derived `t1/12/...` Thread via bounded
+  tail scanning (`<= 64/page`, `<= 4 pages`), failing closed when ports are
+  unconfigured.
 
 ## Read First
 

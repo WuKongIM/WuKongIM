@@ -1,5 +1,7 @@
 import { getManagerApiBaseUrl } from "@/lib/env"
 import type {
+  AgentGroupMemberAttrPatchInput,
+  AgentGroupMemberSpecInput,
   ChannelRuntimeMetaListParams,
   ChannelClusterUnhealthyParams,
   ControllerTaskAuditListParams,
@@ -47,6 +49,8 @@ import type {
   ManagerJoinNodeInput,
   ManagerJoinNodeResponse,
   ManagerActivateNodeResponse,
+  ManagerAgentGroupInspectionResponse,
+  ManagerAgentGroupPolicy,
   ManagerLoginResponse,
   ManagerMCPAuditsResponse,
   ManagerMCPMutationInput,
@@ -139,6 +143,7 @@ import type {
   RepairChannelClusterLeaderInput,
   TransferChannelClusterLeaderInput,
   CreateBusinessChannelInput,
+  UpdateAgentGroupPolicyInput,
   UpdateBusinessChannelInput,
   UserListParams,
 } from "@/lib/manager-api.types"
@@ -1269,6 +1274,53 @@ export function removeBusinessChannelMembers(
     {
       method: "POST",
       body: JSON.stringify({ uids: input.uids }),
+    },
+  )
+}
+
+export function getAgentGroupInspection(channelId: string, threadRootMessageId?: string) {
+  const params = new URLSearchParams()
+  const root = threadRootMessageId?.trim()
+  if (root) {
+    params.set("thread_root_message_id", root)
+  }
+  const suffix = params.toString() ? `?${params.toString()}` : ""
+  return jsonManagerFetch<ManagerAgentGroupInspectionResponse>(
+    `/manager/channels/12/${encodeBusinessChannelPathID(channelId)}/agent-group${suffix}`,
+  )
+}
+
+export function updateAgentGroupPolicy(channelId: string, input: UpdateAgentGroupPolicyInput) {
+  return jsonManagerFetch<ManagerAgentGroupPolicy>(
+    `/manager/channels/12/${encodeBusinessChannelPathID(channelId)}/agent-group/policy`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        ...(input.maxConsecutiveAgentTurns !== undefined
+          ? { max_consecutive_agent_turns: input.maxConsecutiveAgentTurns }
+          : {}),
+        ...(input.maxHopDepth !== undefined ? { max_hop_depth: input.maxHopDepth } : {}),
+      }),
+    },
+  )
+}
+
+export function updateAgentGroupMemberAttributes(channelId: string, updates: AgentGroupMemberAttrPatchInput[]) {
+  return jsonManagerFetch<{ ok: boolean }>(
+    `/manager/channels/12/${encodeBusinessChannelPathID(channelId)}/agent-group/member-attributes`,
+    {
+      method: "POST",
+      body: JSON.stringify({ updates }),
+    },
+  )
+}
+
+export function addAgentGroupMembers(channelId: string, memberSpecs: AgentGroupMemberSpecInput[]) {
+  return jsonManagerFetch<MutateBusinessChannelMembersResponse>(
+    `/manager/channels/12/${encodeBusinessChannelPathID(channelId)}/agent-group/members/add`,
+    {
+      method: "POST",
+      body: JSON.stringify({ member_specs: memberSpecs }),
     },
   )
 }

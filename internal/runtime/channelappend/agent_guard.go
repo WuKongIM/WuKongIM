@@ -223,14 +223,33 @@ func (e appendEffect) loadAgentGroupStateForAppend(ctx context.Context, parentID
 	return state, nextCache, nil
 }
 
-func rebuildAgentLoopGuardFromTail(
+// AgentLoopGuardInspection reports the non-activating tail-reconstructed anti-loop state
+// for an AgentGroup (12) or derived Thread (t1/12/...).
+type AgentLoopGuardInspection struct {
+	// ConsecutiveAgentTurns counts consecutive committed agent messages since the latest human message.
+	ConsecutiveAgentTurns uint16
+	// LastHumanSeq is the committed message sequence of the latest human message terminating the tail scan (0 if none in scanned window).
+	LastHumanSeq uint64
+	// SoftFrozen reports whether ConsecutiveAgentTurns has reached or exceeded policy.MaxConsecutiveAgentTurns.
+	SoftFrozen bool
+	// RemainingAgentTurns is the remaining consecutive agent turn budget before soft-freeze.
+	RemainingAgentTurns uint16
+	// ScannedRecords counts raw committed tail records inspected across bounded pages.
+	ScannedRecords int
+	// Truncated reports whether the bounded raw scan cap was reached before hitting a human message or channel start.
+	Truncated bool
+}
+
+// InspectAgentLoopGuardFromTail deterministically computes the current anti-loop Chain Guard
+// state for channelID using the exact bounded reverse committed tail scan used by Leader rebuilds.
+func InspectAgentLoopGuardFromTail(
 	ctx context.Context,
 	channelID ChannelID,
 	policy metadb.AgentGroupPolicy,
 	actorByUID map[string]uint8,
-	guard agentLoopGuard,
-	ports appendPorts,
-) (agentLoopGuard, error) {
+	tailReader AgentGroupTailReader,
+	systemUIDs AgentGroupSystemChecker,
+) (AgentLoopGuardInspection, error) {
 	limit := int(policy.MaxConsecutiveAgentTurns)
 	if limit <= 0 {
 		limit = int(metadb.AgentGroupDefaultMaxAgentTurns)
@@ -238,25 +257,26 @@ func rebuildAgentLoopGuardFromTail(
 	if limit > agentLoopGuardMaxRebuildCap {
 		limit = agentLoopGuardMaxRebuildCap
 	}
-	var turns uint16
-	if ports.agentGroupTail != nil {
+	var (
+		turns        uint16
+		lastHumanSeq uint64
+		scannedRaw   int
+		truncated    bool
+	)
+	if tailReader != nil {
 		var beforeSeq uint64
-		scannedRaw := 0
 		stopped := false
 		for page := 0; page < agentLoopGuardMaxRebuildPage && !stopped && int(turns) < limit && scannedRaw < agentLoopGuardMaxRawScanCap; page++ {
 			pageLimit := limit - int(turns)
 			if page > 0 && pageLimit < agentLoopGuardMaxRebuildCap {
-				// When previous pages contained SystemUID/SyncOnce skips, read a full bounded page
-				// to avoid excessive round trips while staying <= 64 records per RPC.
 				pageLimit = agentLoopGuardMaxRebuildCap
 			}
 			if remRaw := agentLoopGuardMaxRawScanCap - scannedRaw; pageLimit > remRaw {
 				pageLimit = remRaw
 			}
-			records, err := ports.agentGroupTail.ReadAgentGroupCommittedTail(ctx, channelID, beforeSeq, pageLimit)
+			records, err := tailReader.ReadAgentGroupCommittedTail(ctx, channelID, beforeSeq, pageLimit)
 			if err != nil {
-				ports.observeLoopGuardRebuild("error")
-				return guard, err
+				return AgentLoopGuardInspection{}, err
 			}
 			if len(records) == 0 {
 				break
@@ -270,23 +290,22 @@ func rebuildAgentLoopGuardFromTail(
 				if rec.SyncOnce || rec.NoPersist {
 					continue
 				}
-				if ports.systemUIDs != nil && ports.systemUIDs.IsSystemUID(rec.FromUID) {
+				if systemUIDs != nil && systemUIDs.IsSystemUID(rec.FromUID) {
 					continue
 				}
 				if actorKind, ok := actorByUID[rec.FromUID]; ok {
 					if actorKind == metadb.AgentActorKindHuman {
-						guard.lastHumanSeq = rec.MessageSeq
+						lastHumanSeq = rec.MessageSeq
 						stopped = true
 						break
 					}
 					turns++
 				} else {
-					// Removed member fallback (Spec §5.3): persisted hop_depth > 0 counts as agent; otherwise human terminates scan.
 					routing, hasRouting, decErr := publication.DecodeAgentRouting(rec.PublicationMetadata)
 					if decErr == nil && hasRouting && routing.HopDepth > 0 {
 						turns++
 					} else {
-						guard.lastHumanSeq = rec.MessageSeq
+						lastHumanSeq = rec.MessageSeq
 						stopped = true
 						break
 					}
@@ -301,8 +320,39 @@ func rebuildAgentLoopGuardFromTail(
 			}
 			beforeSeq = lowestSeq - 1
 		}
+		if !stopped && int(turns) < limit && scannedRaw >= agentLoopGuardMaxRawScanCap {
+			truncated = true
+		}
 	}
-	guard.consecutiveAgentTurns = turns
+	var remaining uint16
+	if int(turns) < limit {
+		remaining = uint16(limit - int(turns))
+	}
+	return AgentLoopGuardInspection{
+		ConsecutiveAgentTurns: turns,
+		LastHumanSeq:          lastHumanSeq,
+		SoftFrozen:            int(turns) >= limit,
+		RemainingAgentTurns:   remaining,
+		ScannedRecords:        scannedRaw,
+		Truncated:             truncated,
+	}, nil
+}
+
+func rebuildAgentLoopGuardFromTail(
+	ctx context.Context,
+	channelID ChannelID,
+	policy metadb.AgentGroupPolicy,
+	actorByUID map[string]uint8,
+	guard agentLoopGuard,
+	ports appendPorts,
+) (agentLoopGuard, error) {
+	inspected, err := InspectAgentLoopGuardFromTail(ctx, channelID, policy, actorByUID, ports.agentGroupTail, ports.systemUIDs)
+	if err != nil {
+		ports.observeLoopGuardRebuild("error")
+		return guard, err
+	}
+	guard.consecutiveAgentTurns = inspected.ConsecutiveAgentTurns
+	guard.lastHumanSeq = inspected.LastHumanSeq
 	guard.initialized = true
 	ports.observeLoopGuardRebuild("ok")
 	return guard, nil

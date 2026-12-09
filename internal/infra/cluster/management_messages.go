@@ -16,6 +16,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/control"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
 )
 
 // ManagementMessageReader adapts cluster committed message reads to manager message pages.
@@ -307,7 +308,7 @@ func managementReadCommittedRequest(req managementusecase.MessageQueryRequest) c
 func managementMessagesFromChannel(items []channelruntime.Message) []managementusecase.Message {
 	out := make([]managementusecase.Message, 0, len(items))
 	for _, item := range items {
-		out = append(out, managementusecase.Message{
+		msg := managementusecase.Message{
 			MessageID:   item.MessageID,
 			MessageSeq:  item.MessageSeq,
 			ClientMsgNo: item.ClientMsgNo,
@@ -316,7 +317,17 @@ func managementMessagesFromChannel(items []channelruntime.Message) []managementu
 			FromUID:     item.FromUID,
 			Timestamp:   item.ServerTimestampMS / 1000,
 			Payload:     append([]byte(nil), item.Payload...),
-		})
+		}
+		if routing, ok, err := publication.DecodeAgentRouting(item.PublicationMetadata); err == nil && ok {
+			msg.AgentRouting = &managementusecase.AgentRoutingInfo{
+				WakeUIDs:       append([]string(nil), routing.WakeUIDs...),
+				WakeAll:        routing.WakeAll,
+				TraceID:        routing.TraceID,
+				CausationMsgID: routing.CausationMsgID,
+				HopDepth:       routing.HopDepth,
+			}
+		}
+		out = append(out, msg)
 	}
 	return out
 }

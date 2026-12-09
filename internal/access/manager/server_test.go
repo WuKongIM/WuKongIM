@@ -1706,6 +1706,11 @@ type managerNodesStub struct {
 	businessChannelsErr                error
 	recentConversationsErr             error
 	messagesErr                        error
+	listMessagesFn                     func(context.Context, managementusecase.ListMessagesRequest) (managementusecase.ListMessagesResponse, error)
+	inspectAgentGroupFn                func(context.Context, string, string) (managementusecase.AgentGroupInspection, error)
+	updateAgentGroupPolicyFn           func(context.Context, string, managementusecase.UpdateAgentGroupPolicyRequest) (managementusecase.AgentGroupPolicyInfo, error)
+	updateAgentGroupMemberAttrsFn      func(context.Context, string, []managementusecase.AgentGroupMemberAttrPatch) error
+	addAgentGroupMembersFn             func(context.Context, string, []managementusecase.AgentGroupMemberAddSpec) (managementusecase.MutateBusinessChannelMembersResponse, error)
 	connectionsErr                     error
 	connectionDetailErr                error
 	pluginListErr                      error
@@ -2162,9 +2167,40 @@ func (s managerNodesStub) ListRecentConversations(_ context.Context, req managem
 	return s.recentConversations, s.recentConversationsErr
 }
 
-func (s managerNodesStub) ListMessages(_ context.Context, req managementusecase.ListMessagesRequest) (managementusecase.ListMessagesResponse, error) {
+func (s managerNodesStub) InspectAgentGroup(ctx context.Context, channelID string, threadRootMsgID string) (managementusecase.AgentGroupInspection, error) {
+	if s.inspectAgentGroupFn != nil {
+		return s.inspectAgentGroupFn(ctx, channelID, threadRootMsgID)
+	}
+	return managementusecase.AgentGroupInspection{ChannelID: channelID, ChannelType: 12, TargetChannelID: channelID, TargetChannelType: 12}, s.businessChannelsErr
+}
+
+func (s managerNodesStub) UpdateAgentGroupPolicy(ctx context.Context, channelID string, req managementusecase.UpdateAgentGroupPolicyRequest) (managementusecase.AgentGroupPolicyInfo, error) {
+	if s.updateAgentGroupPolicyFn != nil {
+		return s.updateAgentGroupPolicyFn(ctx, channelID, req)
+	}
+	return managementusecase.AgentGroupPolicyInfo{}, s.businessChannelsErr
+}
+
+func (s managerNodesStub) UpdateAgentGroupMemberAttributes(ctx context.Context, channelID string, updates []managementusecase.AgentGroupMemberAttrPatch) error {
+	if s.updateAgentGroupMemberAttrsFn != nil {
+		return s.updateAgentGroupMemberAttrsFn(ctx, channelID, updates)
+	}
+	return s.businessChannelsErr
+}
+
+func (s managerNodesStub) AddAgentGroupMembers(ctx context.Context, channelID string, specs []managementusecase.AgentGroupMemberAddSpec) (managementusecase.MutateBusinessChannelMembersResponse, error) {
+	if s.addAgentGroupMembersFn != nil {
+		return s.addAgentGroupMembersFn(ctx, channelID, specs)
+	}
+	return managementusecase.MutateBusinessChannelMembersResponse{ChannelID: channelID, ChannelType: 12, ListKind: "subscribers", RequestedCount: len(specs), ChangedCount: len(specs)}, s.businessChannelsErr
+}
+
+func (s managerNodesStub) ListMessages(ctx context.Context, req managementusecase.ListMessagesRequest) (managementusecase.ListMessagesResponse, error) {
 	if s.messagesReqSink != nil {
 		*s.messagesReqSink = req
+	}
+	if s.listMessagesFn != nil {
+		return s.listMessagesFn(ctx, req)
 	}
 	return s.messagesPage, s.messagesErr
 }

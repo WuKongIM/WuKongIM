@@ -756,6 +756,40 @@ export function MessagesPage() {
               ]}
             />
 
+            {selectedMessage.agent_routing ? (
+              <section className="rounded-md border border-border bg-card">
+                <div className="border-b border-border px-4 py-3">
+                  <h3 className="text-sm font-medium text-foreground">
+                    {intl.formatMessage({ id: "messages.detail.agentRoutingTitle" })}
+                  </h3>
+                </div>
+                <div className="p-4">
+                  <KeyValueList
+                    items={[
+                      {
+                        label: intl.formatMessage({ id: "messages.detail.agentTraceId" }),
+                        value: selectedMessage.agent_routing.trace_id || "-",
+                      },
+                      {
+                        label: intl.formatMessage({ id: "messages.detail.agentHopDepth" }),
+                        value: selectedMessage.agent_routing.hop_depth ?? 0,
+                      },
+                      {
+                        label: intl.formatMessage({ id: "messages.detail.agentCausationMsgId" }),
+                        value: selectedMessage.agent_routing.causation_msg_id || "-",
+                      },
+                      {
+                        label: intl.formatMessage({ id: "messages.detail.agentWakeTargets" }),
+                        value: selectedMessage.agent_routing.wake_all
+                          ? "wake_all"
+                          : selectedMessage.agent_routing.wake_uids?.join(", ") || "-",
+                      },
+                    ]}
+                  />
+                </div>
+              </section>
+            ) : null}
+
             <section className="rounded-md border border-border bg-card">
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-4 py-4">
                 <div>

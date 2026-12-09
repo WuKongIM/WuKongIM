@@ -179,6 +179,14 @@ export const navigationSections: NavigationSection[] = [
         aliases: ["/messages"],
       },
       {
+        href: "/business/agent-groups",
+        titleMessageId: "nav.agentGroups.title",
+        descriptionMessageId: "nav.agentGroups.description",
+        pathLabelMessageId: "nav.path.business.agentGroups",
+        icon: Bot,
+        aliases: ["/agent-groups"],
+      },
+      {
         href: "/business/system-users",
         titleMessageId: "nav.systemUsers.title",
         descriptionMessageId: "nav.systemUsers.description",
@@ -254,6 +262,7 @@ export const legacyRouteRedirects: Record<string, string> = {
   "/users": "/business/users",
   "/channels-biz": "/business/channels",
   "/messages": "/business/messages",
+  "/agent-groups": "/business/agent-groups",
   "/conversations": "/business/conversations",
   "/system-users": "/business/system-users",
   "/db-inspect": "/system/db",

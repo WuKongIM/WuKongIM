@@ -1259,6 +1259,13 @@ func (a *App) newManagerManagement() accessmanager.Management {
 			Cluster:                 clusterinfra.NewManagementSnapshotReader(node),
 			Conversations:           a.conversations,
 			ChannelBusinessOperator: newManagerChannelBusinessOperator(a.channels),
+			AgentGroupOperator:      newManagerAgentGroupOperator(a.channels),
+		}
+		if tailNode, ok := a.cluster.(clusterinfra.AgentGroupTailReadNode); ok {
+			opts.AgentGroupTail = clusterinfra.NewAgentGroupTailReader(tailNode)
+		}
+		if a.users != nil {
+			opts.AgentGroupSystemUIDs = a.users
 		}
 		if a.metrics != nil {
 			observer := &nodeLifecycleMetricsObserver{metrics: a.metrics}

@@ -27,6 +27,20 @@ type MessageListResponse struct {
 	NextCursor string `json:"next_cursor,omitempty"`
 }
 
+// AgentRoutingDTO is the manager-facing AgentGroup routing metadata persisted on a message.
+type AgentRoutingDTO struct {
+	// WakeUIDs lists targeted recipient UIDs woken by this message.
+	WakeUIDs []string `json:"wake_uids,omitempty"`
+	// WakeAll reports whether this message requested broadcast wakeup across eligible members.
+	WakeAll bool `json:"wake_all,omitempty"`
+	// TraceID correlates a multi-agent relay chain across turns.
+	TraceID string `json:"trace_id,omitempty"`
+	// CausationMsgID points to the triggering message ID encoded as a decimal string.
+	CausationMsgID uint64 `json:"causation_msg_id,string,omitempty"`
+	// HopDepth is the server-authoritative relay hop depth recorded on the message.
+	HopDepth uint16 `json:"hop_depth,omitempty"`
+}
+
 // MessageDTO is the manager-facing message response item.
 type MessageDTO struct {
 	// MessageID is the durable message identifier.
@@ -45,6 +59,8 @@ type MessageDTO struct {
 	Timestamp int64 `json:"timestamp"`
 	// Payload is the raw message payload bytes encoded as base64 in JSON.
 	Payload []byte `json:"payload"`
+	// AgentRouting carries persisted AgentGroup routing metadata when present.
+	AgentRouting *AgentRoutingDTO `json:"agent_routing,omitempty"`
 }
 
 // AdvanceMessageRetentionRequestDTO is the manager message retention request body.
@@ -218,7 +234,7 @@ func advanceMessageRetentionDTO(resp managementusecase.AdvanceMessageRetentionRe
 func messageDTOs(items []managementusecase.Message) []MessageDTO {
 	out := make([]MessageDTO, 0, len(items))
 	for _, item := range items {
-		out = append(out, MessageDTO{
+		dto := MessageDTO{
 			MessageID:   item.MessageID,
 			MessageSeq:  item.MessageSeq,
 			ClientMsgNo: item.ClientMsgNo,
@@ -227,7 +243,17 @@ func messageDTOs(items []managementusecase.Message) []MessageDTO {
 			FromUID:     item.FromUID,
 			Timestamp:   item.Timestamp,
 			Payload:     append([]byte(nil), item.Payload...),
-		})
+		}
+		if item.AgentRouting != nil {
+			dto.AgentRouting = &AgentRoutingDTO{
+				WakeUIDs:       append([]string(nil), item.AgentRouting.WakeUIDs...),
+				WakeAll:        item.AgentRouting.WakeAll,
+				TraceID:        item.AgentRouting.TraceID,
+				CausationMsgID: item.AgentRouting.CausationMsgID,
+				HopDepth:       item.AgentRouting.HopDepth,
+			}
+		}
+		out = append(out, dto)
 	}
 	return out
 }

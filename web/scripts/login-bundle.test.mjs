@@ -26,6 +26,7 @@ const expectedLazyRoutes = [
   "src/pages/users/page.tsx",
   "src/pages/channels-biz/page.tsx",
   "src/pages/messages/page.tsx",
+  "src/pages/agent-groups/page.tsx",
   "src/pages/conversations/page.tsx",
   "src/pages/system-users/page.tsx",
   "src/pages/connections/page.tsx",

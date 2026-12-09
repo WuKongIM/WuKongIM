@@ -8,6 +8,7 @@ import (
 
 	opscontract "github.com/WuKongIM/WuKongIM/internal/contracts/opsmcp"
 	"github.com/WuKongIM/WuKongIM/internal/observability/diagnostics"
+	"github.com/WuKongIM/WuKongIM/internal/runtime/channelappend"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/control"
 	controller "github.com/WuKongIM/WuKongIM/pkg/controller"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
@@ -164,6 +165,12 @@ type Options struct {
 	ChannelBusinessReader ChannelBusinessReader
 	// ChannelBusinessOperator reads and mutates authoritative business channel state.
 	ChannelBusinessOperator ChannelBusinessOperator
+	// AgentGroupOperator reads and mutates AgentGroup (12) policies and orthogonal member attributes.
+	AgentGroupOperator AgentGroupOperator
+	// AgentGroupTail performs bounded non-activating committed tail reads for anti-loop guard inspection.
+	AgentGroupTail channelappend.AgentGroupTailReader
+	// AgentGroupSystemUIDs identifies system UIDs excluded from anti-loop consecutive turn counts.
+	AgentGroupSystemUIDs channelappend.AgentGroupSystemChecker
 	// RemoteBusinessChannels reads manager channel pages from peer nodes.
 	RemoteBusinessChannels RemoteBusinessChannelReader
 	// Users scans durable UID and device metadata for manager user pages.
@@ -270,6 +277,12 @@ type channelManagementDeps struct {
 	channelBusinessReader ChannelBusinessReader
 	// channelBusinessOperator reads and mutates one business channel and its member sets.
 	channelBusinessOperator ChannelBusinessOperator
+	// agentGroupOperator reads and mutates AgentGroup (12) policies and member attributes.
+	agentGroupOperator AgentGroupOperator
+	// agentGroupTail performs bounded non-activating committed tail reads for anti-loop inspection.
+	agentGroupTail channelappend.AgentGroupTailReader
+	// agentGroupSystemUIDs identifies system UIDs excluded from anti-loop turn counting.
+	agentGroupSystemUIDs channelappend.AgentGroupSystemChecker
 	// remoteBusinessChannels reads channel pages from peer nodes.
 	remoteBusinessChannels RemoteBusinessChannelReader
 }
@@ -380,6 +393,8 @@ func New(opts Options) *App {
 			channelRuntimeMetaPoint: opts.ChannelRuntimeMetaPoint,
 			channelObservations:     opts.ChannelObservations,
 			channelBusinessReader:   opts.ChannelBusinessReader, channelBusinessOperator: opts.ChannelBusinessOperator,
+			agentGroupOperator: opts.AgentGroupOperator, agentGroupTail: opts.AgentGroupTail,
+			agentGroupSystemUIDs:   opts.AgentGroupSystemUIDs,
 			remoteBusinessChannels: opts.RemoteBusinessChannels,
 		},
 		userManagementDeps: userManagementDeps{

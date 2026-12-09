@@ -23,6 +23,73 @@ func newManagerChannelBusinessOperator(channels *channelusecase.App) managementu
 	return managerChannelBusinessOperator{channels: channels}
 }
 
+func newManagerAgentGroupOperator(channels *channelusecase.App) managementusecase.AgentGroupOperator {
+	if channels == nil {
+		return nil
+	}
+	return managerChannelBusinessOperator{channels: channels}
+}
+
+func (o managerChannelBusinessOperator) GetAgentGroupState(ctx context.Context, channelID string) (metadb.AgentGroupState, error) {
+	return normalizeManagerChannelBusinessResult(o.channels.GetAgentGroupState(ctx, channelID))
+}
+
+func (o managerChannelBusinessOperator) UpdateAgentGroupPolicy(ctx context.Context, channelID string, req managementusecase.UpdateAgentGroupPolicyRequest) (metadb.AgentGroupPolicy, error) {
+	var spec channelusecase.AgentGroupPolicySpec
+	if req.MaxConsecutiveAgentTurns != nil {
+		v := *req.MaxConsecutiveAgentTurns
+		if v < 1 || v > int(metadb.AgentGroupMaxPolicyLimit) {
+			return metadb.AgentGroupPolicy{}, channelusecase.ErrAgentGroupInvalidPolicy
+		}
+		u := uint16(v)
+		spec.MaxConsecutiveAgentTurns = &u
+	}
+	if req.MaxHopDepth != nil {
+		v := *req.MaxHopDepth
+		if v < 1 || v > int(metadb.AgentGroupMaxPolicyLimit) {
+			return metadb.AgentGroupPolicy{}, channelusecase.ErrAgentGroupInvalidPolicy
+		}
+		u := uint16(v)
+		spec.MaxHopDepth = &u
+	}
+	return normalizeManagerChannelBusinessResult(o.channels.UpdateAgentGroupPolicy(ctx, channelID, spec))
+}
+
+func (o managerChannelBusinessOperator) UpdateAgentGroupMemberAttributes(ctx context.Context, channelID string, updates []managementusecase.AgentGroupMemberAttrPatch) error {
+	converted := make([]channelusecase.AgentGroupMemberAttrUpdate, 0, len(updates))
+	for _, u := range updates {
+		converted = append(converted, channelusecase.AgentGroupMemberAttrUpdate{
+			UID:       u.UID,
+			ActorKind: u.ActorKind,
+			WakeMode:  u.WakeMode,
+			ReadOnly:  u.ReadOnly,
+		})
+	}
+	return normalizeManagerChannelBusinessError(o.channels.UpdateAgentGroupMemberAttributes(ctx, channelusecase.AgentGroupMemberAttrUpdateCommand{
+		ChannelID:   channelID,
+		ChannelType: channelusecase.ChannelTypeAgentGroup,
+		Updates:     converted,
+	}))
+}
+
+func (o managerChannelBusinessOperator) AddAgentGroupMembers(ctx context.Context, channelID string, specs []managementusecase.AgentGroupMemberAddSpec) (metadb.SubscriberMutationResult, error) {
+	converted := make([]channelusecase.AgentGroupMemberSpec, 0, len(specs))
+	for _, s := range specs {
+		converted = append(converted, channelusecase.AgentGroupMemberSpec{
+			UID:       s.UID,
+			Role:      s.Role,
+			ActorKind: s.ActorKind,
+			WakeMode:  s.WakeMode,
+			ReadOnly:  s.ReadOnly,
+		})
+	}
+	return normalizeManagerChannelBusinessResult(o.channels.MutateSubscribersCounted(ctx, channelusecase.SubscriberCommand{
+		ChannelID:   channelID,
+		ChannelType: channelusecase.ChannelTypeAgentGroup,
+		MemberSpecs: converted,
+	}, true))
+}
+
 func (o managerChannelBusinessOperator) GetMetadata(ctx context.Context, key managementusecase.BusinessChannelKey) (metadb.Channel, error) {
 	return normalizeManagerChannelBusinessResult(o.channels.GetMetadata(ctx, channelBusinessKey(key)))
 }

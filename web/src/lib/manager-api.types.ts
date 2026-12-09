@@ -1798,6 +1798,14 @@ export type ManagerConnectionsResponse = {
 
 export type ManagerConnectionDetailResponse = ManagerConnection
 
+export type ManagerAgentRouting = {
+  wake_uids?: string[]
+  wake_all?: boolean
+  trace_id?: string
+  causation_msg_id?: string
+  hop_depth?: number
+}
+
 export type ManagerMessage = {
   message_id: string
   message_seq: number
@@ -1807,6 +1815,71 @@ export type ManagerMessage = {
   from_uid: string
   timestamp: number
   payload: string
+  agent_routing?: ManagerAgentRouting
+}
+
+export type ManagerAgentGroupPolicy = {
+  max_consecutive_agent_turns: number
+  max_hop_depth: number
+  policy_version: number
+  updated_at: number
+}
+
+export type ManagerAgentGroupGuard = {
+  consecutive_agent_turns: number
+  last_human_seq: number
+  soft_frozen: boolean
+  remaining_agent_turns: number
+  tail_scanned_records: number
+  tail_truncated: boolean
+}
+
+export type ManagerAgentGroupSummary = {
+  total_members: number
+  human_count: number
+  agent_count: number
+  always_count: number
+  targeted_count: number
+  read_only_count: number
+}
+
+export type ManagerAgentGroupMember = {
+  uid: string
+  actor_kind: "human" | "agent"
+  wake_mode: "always" | "targeted"
+  read_only: boolean
+  attr_version: number
+  updated_at: number
+}
+
+export type ManagerAgentGroupInspectionResponse = {
+  channel_id: string
+  channel_type: number
+  target_channel_id: string
+  target_channel_type: number
+  policy: ManagerAgentGroupPolicy
+  guard: ManagerAgentGroupGuard
+  summary: ManagerAgentGroupSummary
+  members: ManagerAgentGroupMember[]
+}
+
+export type UpdateAgentGroupPolicyInput = {
+  maxConsecutiveAgentTurns?: number
+  maxHopDepth?: number
+}
+
+export type AgentGroupMemberAttrPatchInput = {
+  uid: string
+  wake_mode?: "always" | "targeted"
+  read_only?: boolean
+}
+
+export type AgentGroupMemberSpecInput = {
+  uid: string
+  role?: "human" | "coordinator" | "agent" | "observer"
+  actor_kind?: "human" | "agent"
+  wake_mode?: "always" | "targeted"
+  read_only?: boolean
 }
 
 export type ManagerMessagesResponse = {
