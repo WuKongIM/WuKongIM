@@ -45,6 +45,15 @@ func (it *Iter) Key() []byte {
 	return append([]byte(nil), it.iter.Key()...)
 }
 
+// KeyView returns a borrowed view of the current key valid until the next
+// iterator positioning call or Close. Callers must not mutate or retain it.
+func (it *Iter) KeyView() []byte {
+	if it == nil || it.iter == nil {
+		return nil
+	}
+	return it.iter.Key()
+}
+
 // Value returns a copy of the current value.
 func (it *Iter) Value() ([]byte, error) {
 	if it == nil || it.iter == nil {
@@ -55,6 +64,15 @@ func (it *Iter) Value() ([]byte, error) {
 		return nil, err
 	}
 	return append([]byte(nil), value...), nil
+}
+
+// ValueView returns a borrowed view of the current value valid until the next
+// iterator positioning call or Close. Callers must not mutate or retain it.
+func (it *Iter) ValueView() ([]byte, error) {
+	if it == nil || it.iter == nil {
+		return nil, nil
+	}
+	return it.iter.ValueAndErr()
 }
 
 // Error returns any accumulated iterator error.

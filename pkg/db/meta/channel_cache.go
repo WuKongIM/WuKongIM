@@ -64,6 +64,21 @@ func (c *channelReadCache) get(key string) (Channel, bool) {
 	return element.Value.(*channelReadCacheEntry).channel, true
 }
 
+// getBytes performs a zero-allocation lookup using Go's map[string] byte-slice key optimization.
+func (c *channelReadCache) getBytes(key []byte) (Channel, bool) {
+	if c == nil {
+		return Channel{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	element := c.entries[string(key)]
+	if element == nil {
+		return Channel{}, false
+	}
+	c.lru.MoveToFront(element)
+	return element.Value.(*channelReadCacheEntry).channel, true
+}
+
 func (c *channelReadCache) remove(key string) {
 	if c == nil {
 		return

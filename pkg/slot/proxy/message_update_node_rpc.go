@@ -107,15 +107,26 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 	}
 	totalReads := 0
 	totalTargets := 0
-	seenSlots := make(map[uint64]struct{}, len(groups))
-	for _, g := range groups {
+	var seenSlots map[uint64]struct{}
+	if len(groups) > 16 {
+		seenSlots = make(map[uint64]struct{}, len(groups))
+	}
+	for gi, g := range groups {
 		if g.SlotID == 0 || len(g.Reads) == 0 {
 			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
 		}
-		if _, dup := seenSlots[g.SlotID]; dup {
-			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+		if seenSlots != nil {
+			if _, dup := seenSlots[g.SlotID]; dup {
+				return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+			}
+			seenSlots[g.SlotID] = struct{}{}
+		} else {
+			for prev := 0; prev < gi; prev++ {
+				if groups[prev].SlotID == g.SlotID {
+					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+			}
 		}
-		seenSlots[g.SlotID] = struct{}{}
 		totalReads += len(g.Reads)
 		if totalReads > metadb.MaxMessageUpdatePage {
 			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
@@ -374,55 +385,165 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 		return out, nil
 	}
 
+	// Two-pass flat grouping keeps slot bucketing on stack and packs per-Slot
+	// read slices into a single contiguous allocation while preserving sorted-Slot order.
+	var (
+		slotOfStack     [metadb.MaxMessageUpdatePage]multiraft.SlotID
+		slotIDsStack    [32]multiraft.SlotID
+		slotCountsStack [32]int
+		slotOf          = slotOfStack[:len(reads)]
+		slotIDs         = slotIDsStack[:0]
+		slotCounts      = slotCountsStack[:0]
+		slotPos         map[multiraft.SlotID]int
+	)
 	totalTargets := 0
-	slotIndices := make(map[multiraft.SlotID][]int)
 	for i, q := range reads {
 		totalTargets += max(1, max(len(q.IDs), q.Limit))
 		if totalTargets > metadb.MaxMessageUpdatePage {
 			return nil, metadb.ErrInvalidArgument
 		}
 		slot := s.cluster.SlotForKey(q.ChannelID)
-		slotIndices[slot] = append(slotIndices[slot], i)
-	}
-	slots := make([]multiraft.SlotID, 0, len(slotIndices))
-	for slot := range slotIndices {
-		slots = append(slots, slot)
-	}
-	sort.Slice(slots, func(i, j int) bool { return slots[i] < slots[j] })
-
-	var localGroups []messageUpdateSlotBatch
-	remoteByNode := make(map[multiraft.NodeID][]messageUpdateSlotBatch)
-	var fallbackGroups []messageUpdateSlotBatch
-	for _, slot := range slots {
-		idxs := slotIndices[slot]
-		slotReads := make([]metadb.MessageUpdateRead, len(idxs))
-		for j, idx := range idxs {
-			slotReads[j] = reads[idx]
+		slotOf[i] = slot
+		pos := -1
+		if slotPos != nil {
+			if existing, ok := slotPos[slot]; ok {
+				pos = existing
+			}
+		} else {
+			for k, id := range slotIDs {
+				if id == slot {
+					pos = k
+					break
+				}
+			}
 		}
-		batch := messageUpdateSlotBatch{slotID: slot, indices: idxs, reads: slotReads}
-		leader, err := s.cluster.LeaderOf(slot)
+		if pos < 0 {
+			pos = len(slotIDs)
+			slotIDs = append(slotIDs, slot)
+			slotCounts = append(slotCounts, 0)
+			if slotPos != nil {
+				slotPos[slot] = pos
+			} else if len(slotIDs) > len(slotIDsStack) {
+				slotPos = make(map[multiraft.SlotID]int, len(slotIDs)*2)
+				for k, id := range slotIDs {
+					slotPos[id] = k
+				}
+			}
+		}
+		slotCounts[pos]++
+	}
+
+	// Sort slot buckets deterministically by SlotID.
+	type slotBucket struct {
+		slotID multiraft.SlotID
+		count  int
+	}
+	var bucketsBuf [32]slotBucket
+	buckets := bucketsBuf[:0]
+	for i, id := range slotIDs {
+		buckets = append(buckets, slotBucket{slotID: id, count: slotCounts[i]})
+	}
+	if len(buckets) > 1 {
+		sort.Slice(buckets, func(i, j int) bool { return buckets[i].slotID < buckets[j].slotID })
+	}
+	if slotPos != nil {
+		for i, b := range buckets {
+			slotPos[b.slotID] = i
+		}
+	}
+
+	var (
+		offsetsStack  [32]int
+		writePosStack [32]int
+		offsets       []int
+		writePos      []int
+	)
+	if len(buckets) <= len(offsetsStack) {
+		offsets = offsetsStack[:len(buckets)]
+		writePos = writePosStack[:len(buckets)]
+	} else {
+		offsets = make([]int, len(buckets))
+		writePos = make([]int, len(buckets))
+	}
+	cursor := 0
+	for i, b := range buckets {
+		offsets[i] = cursor
+		cursor += b.count
+	}
+	copy(writePos, offsets)
+
+	flatIndices := make([]int, len(reads))
+	flatReads := make([]metadb.MessageUpdateRead, len(reads))
+	for i, slot := range slotOf {
+		var pos int
+		if slotPos != nil {
+			pos = slotPos[slot]
+		} else {
+			for k, b := range buckets {
+				if b.slotID == slot {
+					pos = k
+					break
+				}
+			}
+		}
+		w := writePos[pos]
+		flatIndices[w] = i
+		flatReads[w] = reads[i]
+		writePos[pos] = w + 1
+	}
+
+	var (
+		localGroupsBuf [32]messageUpdateSlotBatch
+		localGroups    = localGroupsBuf[:0]
+		fallbackGroups []messageUpdateSlotBatch
+	)
+	type remoteUpdateBucket struct {
+		nodeID multiraft.NodeID
+		groups []messageUpdateSlotBatch
+	}
+	var remoteBucketsBuf [8]remoteUpdateBucket
+	remoteBuckets := remoteBucketsBuf[:0]
+	for i, b := range buckets {
+		start := offsets[i]
+		end := start + b.count
+		batch := messageUpdateSlotBatch{
+			slotID:  b.slotID,
+			indices: flatIndices[start:end],
+			reads:   flatReads[start:end],
+		}
+		leader, err := s.cluster.LeaderOf(b.slotID)
 		switch {
 		case err == nil && s.cluster.IsLocal(leader):
 			localGroups = append(localGroups, batch)
 		case err == nil && leader != 0:
-			remoteByNode[leader] = append(remoteByNode[leader], batch)
+			found := -1
+			for bi := range remoteBuckets {
+				if remoteBuckets[bi].nodeID == leader {
+					found = bi
+					break
+				}
+			}
+			if found < 0 {
+				remoteBuckets = append(remoteBuckets, remoteUpdateBucket{nodeID: leader, groups: make([]messageUpdateSlotBatch, 0, 8)})
+				found = len(remoteBuckets) - 1
+			}
+			remoteBuckets[found].groups = append(remoteBuckets[found].groups, batch)
 		default:
 			fallbackGroups = append(fallbackGroups, batch)
 		}
 	}
 
-	tasks := make([]messageUpdateNodeTask, 0, 1+len(remoteByNode)+len(fallbackGroups))
+	var tasksBuf [16]messageUpdateNodeTask
+	tasks := tasksBuf[:0]
 	if len(localGroups) > 0 {
 		tasks = append(tasks, messageUpdateNodeTask{local: true, groups: localGroups})
 	}
-	if len(remoteByNode) > 0 {
-		remoteNodes := make([]multiraft.NodeID, 0, len(remoteByNode))
-		for nodeID := range remoteByNode {
-			remoteNodes = append(remoteNodes, nodeID)
+	if len(remoteBuckets) > 0 {
+		if len(remoteBuckets) > 1 {
+			sort.Slice(remoteBuckets, func(i, j int) bool { return remoteBuckets[i].nodeID < remoteBuckets[j].nodeID })
 		}
-		sort.Slice(remoteNodes, func(i, j int) bool { return remoteNodes[i] < remoteNodes[j] })
-		for _, nodeID := range remoteNodes {
-			tasks = append(tasks, messageUpdateNodeTask{nodeID: nodeID, groups: remoteByNode[nodeID]})
+		for _, bucket := range remoteBuckets {
+			tasks = append(tasks, messageUpdateNodeTask{nodeID: bucket.nodeID, groups: bucket.groups})
 		}
 	}
 	for _, fb := range fallbackGroups {
@@ -831,16 +952,28 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 	}
 	totalReads := 0
 	totalTargets := 0
-	seenSlots := make(map[uint64]struct{}, groupCount)
+	var seenSlots map[uint64]struct{}
+	if groupCount > 16 {
+		seenSlots = make(map[uint64]struct{}, groupCount)
+	}
 	for g := range req.Groups {
 		slotID, next, err := runtimeMetaReadUvarint(body, offset)
 		if err != nil || slotID == 0 {
 			return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 		}
-		if _, dup := seenSlots[slotID]; dup {
-			return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+		if seenSlots != nil {
+			if _, dup := seenSlots[slotID]; dup {
+				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+			}
+			seenSlots[slotID] = struct{}{}
+		} else {
+			for prev := 0; prev < g; prev++ {
+				if req.Groups[prev].SlotID == slotID {
+					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+				}
+			}
 		}
-		seenSlots[slotID] = struct{}{}
+		req.Groups[g].SlotID = slotID
 		offset = next
 
 		readCountU64, next, err := runtimeMetaReadUvarint(body, offset)

@@ -131,14 +131,37 @@ func decodeKeyParts(src []byte, layout KeyLayout) (KeyParts, []byte, error) {
 	return parts, rest, nil
 }
 
-func encodeTablePrimaryRowKey(hashSlot HashSlot, tableID uint32, primary KeyParts, familyID uint16) ([]byte, error) {
-	key := encodeRowPrefix(hashSlot, tableID)
+func keyPartsEncodedSize(parts KeyParts) int {
+	n := 0
+	for _, part := range parts {
+		switch part.Kind {
+		case KeyString:
+			n += 2 + len(part.S)
+		case KeyInt64Ordered, KeyInt64Desc, KeyUint64:
+			n += 8
+		case KeyUint8:
+			n++
+		}
+	}
+	return n
+}
+
+func appendTablePrimaryRowKey(dst []byte, hashSlot HashSlot, tableID uint32, primary KeyParts, familyID uint16, omitFamilySuffix bool) ([]byte, error) {
+	dst = appendRowPrefix(dst, hashSlot, tableID)
 	var err error
-	key, err = encodeKeyParts(key, primary)
+	dst, err = encodeKeyParts(dst, primary)
 	if err != nil {
 		return nil, err
 	}
-	return keycodec.AppendUint16(key, familyID), nil
+	if !omitFamilySuffix {
+		dst = keycodec.AppendUint16(dst, familyID)
+	}
+	return dst, nil
+}
+
+func encodeTablePrimaryRowKey(hashSlot HashSlot, tableID uint32, primary KeyParts, familyID uint16) ([]byte, error) {
+	key := make([]byte, 0, metaRowPrefixLen+keyPartsEncodedSize(primary)+2)
+	return appendTablePrimaryRowKey(key, hashSlot, tableID, primary, familyID, false)
 }
 
 func decodeTablePrimaryRowKey(prefix []byte, key []byte, layout KeyLayout, familyID uint16) (KeyParts, bool) {
@@ -153,12 +176,16 @@ func decodeTablePrimaryRowKey(prefix []byte, key []byte, layout KeyLayout, famil
 }
 
 func encodeTableIndexScanPrefix(hashSlot HashSlot, tableID uint32, indexID uint16, prefixParts KeyParts) ([]byte, error) {
-	key := encodeIndexPrefix(hashSlot, tableID, indexID)
+	key := make([]byte, 0, metaIndexPrefixLen+keyPartsEncodedSize(prefixParts))
+	key = appendIndexPrefix(key, hashSlot, tableID, indexID)
 	return encodeKeyParts(key, prefixParts)
 }
 
 func encodeTableIndexKey(hashSlot HashSlot, tableID uint32, indexID uint16, indexParts KeyParts, primary KeyParts) ([]byte, error) {
-	key, err := encodeTableIndexScanPrefix(hashSlot, tableID, indexID, indexParts)
+	key := make([]byte, 0, metaIndexPrefixLen+keyPartsEncodedSize(indexParts)+keyPartsEncodedSize(primary))
+	key = appendIndexPrefix(key, hashSlot, tableID, indexID)
+	var err error
+	key, err = encodeKeyParts(key, indexParts)
 	if err != nil {
 		return nil, err
 	}

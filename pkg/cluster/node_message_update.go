@@ -113,31 +113,152 @@ func (n *Node) overlayMessageContent(ctx context.Context, messages []*channelrun
 		}
 	}
 	// Bound retained overlay bytes independently of the original read size.
+	var msgGroupBuf [metadb.MaxMessageUpdatePage]int
 	for start := 0; start < len(ordered); {
 		end := min(start+metadb.MaxMessageUpdatePage, len(ordered))
 		if len(slots) > 0 {
 			end = alignOverlayChunkEnd(start, end, len(ordered), metadb.MaxMessageUpdatePage, leaders, slots)
 		}
-		reads := make([]metadb.MessageUpdateRead, 0, end-start)
-		groups := make(map[metadb.ChannelKey]int)
-		for _, m := range ordered[start:end] {
-			key := metadb.ChannelKey{ChannelID: m.ChannelID, ChannelType: int64(m.ChannelType)}
-			g, ok := groups[key]
+		chunk := ordered[start:end]
+		msgGroup := msgGroupBuf[:len(chunk)]
+		reads := buildMessageUpdateOverlayReads(chunk, msgGroup)
+		pages, err := n.ReadMessageUpdatesBatch(ctx, reads)
+		if err != nil {
+			return err
+		}
+		applyMessageUpdatePagesByGroup(chunk, pages, msgGroup)
+		start = end
+	}
+	return nil
+}
+
+// buildMessageUpdateOverlayReads groups a bounded overlay chunk by ChannelKey,
+// packing all per-channel ID lists into one backing slice with full-slice bounds
+// and recording each message's group index in msgGroup.
+func buildMessageUpdateOverlayReads(chunk []*channelruntime.Message, msgGroup []int) []metadb.MessageUpdateRead {
+	if len(chunk) == 0 {
+		return nil
+	}
+	first := chunk[0]
+	firstKey := metadb.ChannelKey{ChannelID: first.ChannelID, ChannelType: int64(first.ChannelType)}
+	singleChannel := true
+	for i := 1; i < len(chunk); i++ {
+		if chunk[i].ChannelID != firstKey.ChannelID || int64(chunk[i].ChannelType) != firstKey.ChannelType {
+			singleChannel = false
+			break
+		}
+	}
+	idPool := make([]uint64, len(chunk))
+	if singleChannel {
+		for i, m := range chunk {
+			idPool[i] = m.MessageID
+			msgGroup[i] = 0
+		}
+		return []metadb.MessageUpdateRead{{
+			ChannelID:   firstKey.ChannelID,
+			ChannelType: firstKey.ChannelType,
+			IDs:         idPool[:len(chunk):len(chunk)],
+		}}
+	}
+
+	var countsBuf [metadb.MaxMessageUpdatePage]int
+	reads := make([]metadb.MessageUpdateRead, 0, len(chunk))
+	groups := make(map[metadb.ChannelKey]int, len(chunk))
+	var prevKey metadb.ChannelKey
+	prevGroup := -1
+	for i, m := range chunk {
+		key := metadb.ChannelKey{ChannelID: m.ChannelID, ChannelType: int64(m.ChannelType)}
+		var g int
+		if prevGroup >= 0 && key == prevKey {
+			g = prevGroup
+		} else {
+			var ok bool
+			g, ok = groups[key]
 			if !ok {
 				g = len(reads)
 				groups[key] = g
 				reads = append(reads, metadb.MessageUpdateRead{ChannelID: key.ChannelID, ChannelType: key.ChannelType})
 			}
-			reads[g].IDs = append(reads[g].IDs, m.MessageID)
+			prevKey = key
+			prevGroup = g
 		}
-		pages, err := n.ReadMessageUpdatesBatch(ctx, reads)
-		if err != nil {
-			return err
-		}
-		applyMessageUpdatePages(ordered[start:end], pages, groups)
-		start = end
+		msgGroup[i] = g
+		countsBuf[g]++
 	}
-	return nil
+
+	var (
+		offsetsBuf  [metadb.MaxMessageUpdatePage]int
+		writePosBuf [metadb.MaxMessageUpdatePage]int
+	)
+	cursor := 0
+	for g := range reads {
+		offsetsBuf[g] = cursor
+		writePosBuf[g] = cursor
+		cursor += countsBuf[g]
+	}
+	for i, m := range chunk {
+		g := msgGroup[i]
+		w := writePosBuf[g]
+		idPool[w] = m.MessageID
+		writePosBuf[g] = w + 1
+	}
+	for g := range reads {
+		start := offsetsBuf[g]
+		end := start + countsBuf[g]
+		reads[g].IDs = idPool[start:end:end]
+	}
+	return reads
+}
+
+// applyMessageUpdatePagesByGroup joins exact replacements to detached original
+// rows using precomputed per-message group indices instead of map lookups.
+func applyMessageUpdatePagesByGroup(messages []*channelruntime.Message, pages []metadb.MessageUpdatePage, msgGroup []int) {
+	var indexes []map[uint64]int
+	anyUpdates := false
+	for i, page := range pages {
+		anyUpdates = anyUpdates || len(page.Updates) > 0
+		if len(page.Updates) > 8 {
+			if indexes == nil {
+				indexes = make([]map[uint64]int, len(pages))
+			}
+			indexes[i] = make(map[uint64]int, len(page.Updates))
+			for j := range page.Updates {
+				indexes[i][page.Updates[j].MessageID] = j
+			}
+		}
+	}
+	if !anyUpdates {
+		return
+	}
+	for i, m := range messages {
+		group := msgGroup[i]
+		if group < 0 || group >= len(pages) {
+			continue
+		}
+		rows := pages[group].Updates
+		index := -1
+		if len(rows) > 8 {
+			if pos, found := indexes[group][m.MessageID]; found {
+				index = pos
+			}
+		} else {
+			for pos := len(rows) - 1; pos >= 0; pos-- {
+				if rows[pos].MessageID == m.MessageID {
+					index = pos
+					break
+				}
+			}
+		}
+		if index < 0 {
+			continue
+		}
+		row := &rows[index]
+		if row.MessageSeq == m.MessageSeq {
+			m.Payload = row.Payload
+			m.Version = row.Version
+			m.UpdatedAtMS = row.UpdatedAtMS
+		}
+	}
 }
 
 // applyMessageUpdatePages joins exact replacements to detached original rows.

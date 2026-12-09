@@ -586,7 +586,11 @@ func readChannels(body []byte, offset int) ([]metadb.Channel, int, error) {
 }
 
 func readChannel(body []byte, offset int) (metadb.Channel, int, error) {
-	ch, offset, err := readChannelBase(body, offset)
+	return readChannelExpected(body, offset, "")
+}
+
+func readChannelExpected(body []byte, offset int, expectedChannelID string) (metadb.Channel, int, error) {
+	ch, offset, err := readChannelBaseExpected(body, offset, expectedChannelID)
 	if err != nil {
 		return metadb.Channel{}, offset, err
 	}
@@ -702,9 +706,13 @@ func readChannelsBase(body []byte, offset int) ([]metadb.Channel, int, error) {
 }
 
 func readChannelBase(body []byte, offset int) (metadb.Channel, int, error) {
+	return readChannelBaseExpected(body, offset, "")
+}
+
+func readChannelBaseExpected(body []byte, offset int, expectedChannelID string) (metadb.Channel, int, error) {
 	var ch metadb.Channel
 	var err error
-	if ch.ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if ch.ChannelID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedChannelID); err != nil {
 		return metadb.Channel{}, offset, err
 	}
 	if ch.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {

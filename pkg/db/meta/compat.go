@@ -52,6 +52,19 @@ type Subscriber struct {
 type DB struct {
 	meta   *MetaDB
 	engine *engine.DB
+	// fastShards caches immutable ShardStore handles for standard 0..255 hash slots
+	// so ForHashSlot avoids per-call heap allocations on hot metadata read loops.
+	fastShards [fastHashSlotCount]ShardStore
+}
+
+func (db *DB) initFastShards() {
+	if db == nil || db.meta == nil {
+		return
+	}
+	for i := range db.fastShards {
+		hs := HashSlot(i)
+		db.fastShards[i] = ShardStore{db: db, shard: db.meta.HashSlot(hs), hashSlot: hs}
+	}
 }
 
 // Open opens a metadata DB at path.
@@ -65,7 +78,9 @@ func OpenWithLogger(path string, logger wklog.Logger) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DB{meta: NewDB(eng), engine: eng}, nil
+	db := &DB{meta: NewDB(eng), engine: eng}
+	db.initFastShards()
+	return db, nil
 }
 
 // Close closes the metadata DB.
@@ -102,6 +117,9 @@ func (db *DB) ForSlot(slot uint64) *ShardStore {
 func (db *DB) ForHashSlot(hashSlot uint16) *ShardStore {
 	if db == nil || db.meta == nil {
 		return &ShardStore{err: dberrors.ErrClosed}
+	}
+	if int(hashSlot) < len(db.fastShards) && db.fastShards[hashSlot].shard != nil {
+		return &db.fastShards[hashSlot]
 	}
 	return &ShardStore{db: db, shard: db.meta.HashSlot(HashSlot(hashSlot)), hashSlot: HashSlot(hashSlot)}
 }

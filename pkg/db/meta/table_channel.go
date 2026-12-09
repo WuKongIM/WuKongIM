@@ -160,7 +160,8 @@ func (s *Shard) GetChannel(ctx context.Context, channelID string, channelType in
 	if err := validateKeyString(channelID); err != nil {
 		return Channel{}, false, err
 	}
-	primaryKey := encodeChannelRowKey(s.hashSlot, channelID, channelType, channelPrimaryFamilyID)
+	var keyBuf [128]byte
+	primaryKey := appendChannelRowKey(keyBuf[:0], s.hashSlot, channelID, channelType, channelPrimaryFamilyID)
 	if channel, ok := s.db.cachedChannel(primaryKey); ok {
 		return channel, true, nil
 	}

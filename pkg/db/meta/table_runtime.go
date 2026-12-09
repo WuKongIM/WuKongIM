@@ -618,16 +618,18 @@ func (t Table[R]) getByPrimaryKey(db *MetaDB, hashSlot HashSlot, pk KeyParts) (R
 	if err := t.validatePrimaryKey(pk); err != nil {
 		return zero, false, err
 	}
-	primaryKey, err := t.primaryRowKey(hashSlot, pk)
+	var keyBuf [128]byte
+	primaryKey, err := appendTablePrimaryRowKey(keyBuf[:0], hashSlot, t.spec.ID, pk, t.spec.Primary.FamilyID, t.spec.Primary.OmitFamilySuffix)
 	if err != nil {
 		return zero, false, err
 	}
-	value, ok, err := db.get(primaryKey)
+	var row R
+	ok, err := db.engine.View(primaryKey, func(value []byte) error {
+		var decodeErr error
+		row, decodeErr = t.decodeValue(primaryKey, pk, value)
+		return decodeErr
+	})
 	if err != nil || !ok {
-		return zero, ok, err
-	}
-	row, err := t.decodeValue(primaryKey, pk, value)
-	if err != nil {
 		return zero, false, err
 	}
 	return row, true, nil
@@ -984,11 +986,12 @@ func (t Table[R]) primaryRowKey(hashSlot HashSlot, pk KeyParts) ([]byte, error) 
 	if err := t.validatePrimaryKey(pk); err != nil {
 		return nil, err
 	}
+	extra := 2
 	if t.spec.Primary.OmitFamilySuffix {
-		key := encodeRowPrefix(hashSlot, t.spec.ID)
-		return encodeKeyParts(key, pk)
+		extra = 0
 	}
-	return encodeTablePrimaryRowKey(hashSlot, t.spec.ID, pk, t.spec.Primary.FamilyID)
+	key := make([]byte, 0, metaRowPrefixLen+keyPartsEncodedSize(pk)+extra)
+	return appendTablePrimaryRowKey(key, hashSlot, t.spec.ID, pk, t.spec.Primary.FamilyID, t.spec.Primary.OmitFamilySuffix)
 }
 
 func (t Table[R]) decodePrimaryRowKey(prefix []byte, key []byte) (KeyParts, bool) {

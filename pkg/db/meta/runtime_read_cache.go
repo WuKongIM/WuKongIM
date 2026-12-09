@@ -2,7 +2,6 @@ package meta
 
 import (
 	"container/list"
-	"slices"
 	"strings"
 	"sync"
 )
@@ -47,8 +46,7 @@ func newRuntimeReadCache() *runtimeReadCache {
 }
 
 func cloneRuntimeReadMeta(m ChannelRuntimeMeta) ChannelRuntimeMeta {
-	m.Replicas = slices.Clone(m.Replicas)
-	m.ISR = slices.Clone(m.ISR)
+	m.Replicas, m.ISR = cloneUint64SlicePair(m.Replicas, m.ISR)
 	return m
 }
 

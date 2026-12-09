@@ -65,11 +65,23 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 	}
 
 	// Two-pass flat grouping avoids repeated slice growth and avoids building
-	// intermediate key maps for local Slots.
-	slotOf := make([]multiraft.SlotID, len(keys))
-	slotPos := make(map[multiraft.SlotID]int, 16)
-	slotIDs := make([]multiraft.SlotID, 0, 16)
-	slotCounts := make([]int, 0, 16)
+	// intermediate key maps for local Slots. Small batches stay on stack.
+	var (
+		slotOfStack     [256]multiraft.SlotID
+		slotIDsStack    [32]multiraft.SlotID
+		slotCountsStack [32]int
+		slotOf          []multiraft.SlotID
+		slotIDs         []multiraft.SlotID
+		slotCounts      []int
+		slotPos         map[multiraft.SlotID]int
+	)
+	if len(keys) <= len(slotOfStack) {
+		slotOf = slotOfStack[:len(keys)]
+	} else {
+		slotOf = make([]multiraft.SlotID, len(keys))
+	}
+	slotIDs = slotIDsStack[:0]
+	slotCounts = slotCountsStack[:0]
 	validCount := 0
 	for i, key := range keys {
 		if key.ChannelID == "" {
@@ -82,12 +94,31 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 			continue
 		}
 		slotOf[i] = slotID
-		pos, ok := slotPos[slotID]
-		if !ok {
+		pos := -1
+		if slotPos != nil {
+			if existing, ok := slotPos[slotID]; ok {
+				pos = existing
+			}
+		} else {
+			for k, id := range slotIDs {
+				if id == slotID {
+					pos = k
+					break
+				}
+			}
+		}
+		if pos < 0 {
 			pos = len(slotIDs)
-			slotPos[slotID] = pos
 			slotIDs = append(slotIDs, slotID)
 			slotCounts = append(slotCounts, 0)
+			if slotPos != nil {
+				slotPos[slotID] = pos
+			} else if len(slotIDs) > len(slotIDsStack) {
+				slotPos = make(map[multiraft.SlotID]int, len(slotIDs)*2)
+				for k, id := range slotIDs {
+					slotPos[id] = k
+				}
+			}
 		}
 		slotCounts[pos]++
 		validCount++
@@ -96,27 +127,62 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 		return results, nil
 	}
 
-	flatIndices := make([]int, validCount)
-	offsets := make([]int, len(slotIDs))
+	var (
+		flatIndicesStack [256]int
+		offsetsStack     [32]int
+		writePosStack    [32]int
+		flatIndices      []int
+		offsets          []int
+		writePos         []int
+	)
+	if validCount <= len(flatIndicesStack) {
+		flatIndices = flatIndicesStack[:validCount]
+	} else {
+		flatIndices = make([]int, validCount)
+	}
+	if len(slotIDs) <= len(offsetsStack) {
+		offsets = offsetsStack[:len(slotIDs)]
+		writePos = writePosStack[:len(slotIDs)]
+	} else {
+		offsets = make([]int, len(slotIDs))
+		writePos = make([]int, len(slotIDs))
+	}
 	cursor := 0
 	for i, c := range slotCounts {
 		offsets[i] = cursor
 		cursor += c
 	}
-	writePos := make([]int, len(slotIDs))
 	copy(writePos, offsets)
 	for i, slotID := range slotOf {
 		if slotID == 0 {
 			continue
 		}
-		pos := slotPos[slotID]
+		var pos int
+		if slotPos != nil {
+			pos = slotPos[slotID]
+		} else {
+			for k, id := range slotIDs {
+				if id == slotID {
+					pos = k
+					break
+				}
+			}
+		}
 		flatIndices[writePos[pos]] = i
 		writePos[pos]++
 	}
 
-	var localSlots []runtimeMetaSlotSlice
-	remoteByNode := make(map[multiraft.NodeID][]runtimeMetaSlotSlice)
-	var fallbackSlots []runtimeMetaSlotSlice
+	var (
+		localSlotsBuf [32]runtimeMetaSlotSlice
+		localSlots    = localSlotsBuf[:0]
+		fallbackSlots []runtimeMetaSlotSlice
+	)
+	type remoteNodeBucket struct {
+		nodeID multiraft.NodeID
+		slots  []runtimeMetaSlotSlice
+	}
+	var remoteBucketsBuf [8]remoteNodeBucket
+	remoteBuckets := remoteBucketsBuf[:0]
 	for i, slotID := range slotIDs {
 		sl := runtimeMetaSlotSlice{
 			slotID:  slotID,
@@ -127,24 +193,34 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 		case err == nil && s.cluster.IsLocal(leader):
 			localSlots = append(localSlots, sl)
 		case err == nil && leader != 0:
-			remoteByNode[leader] = append(remoteByNode[leader], sl)
+			found := -1
+			for bi := range remoteBuckets {
+				if remoteBuckets[bi].nodeID == leader {
+					found = bi
+					break
+				}
+			}
+			if found < 0 {
+				remoteBuckets = append(remoteBuckets, remoteNodeBucket{nodeID: leader, slots: make([]runtimeMetaSlotSlice, 0, 8)})
+				found = len(remoteBuckets) - 1
+			}
+			remoteBuckets[found].slots = append(remoteBuckets[found].slots, sl)
 		default:
 			fallbackSlots = append(fallbackSlots, sl)
 		}
 	}
 
-	tasks := make([]runtimeMetaNodeTask, 0, 1+len(remoteByNode)+len(fallbackSlots))
+	var tasksBuf [16]runtimeMetaNodeTask
+	tasks := tasksBuf[:0]
 	if len(localSlots) > 0 {
 		tasks = append(tasks, runtimeMetaNodeTask{local: true, slots: localSlots})
 	}
-	if len(remoteByNode) > 0 {
-		remoteNodes := make([]multiraft.NodeID, 0, len(remoteByNode))
-		for nodeID := range remoteByNode {
-			remoteNodes = append(remoteNodes, nodeID)
+	if len(remoteBuckets) > 0 {
+		if len(remoteBuckets) > 1 {
+			sort.Slice(remoteBuckets, func(i, j int) bool { return remoteBuckets[i].nodeID < remoteBuckets[j].nodeID })
 		}
-		sort.Slice(remoteNodes, func(i, j int) bool { return remoteNodes[i] < remoteNodes[j] })
-		for _, nodeID := range remoteNodes {
-			tasks = append(tasks, runtimeMetaNodeTask{nodeID: nodeID, slots: remoteByNode[nodeID]})
+		for _, bucket := range remoteBuckets {
+			tasks = append(tasks, runtimeMetaNodeTask{nodeID: bucket.nodeID, slots: bucket.slots})
 		}
 	}
 	for _, fb := range fallbackSlots {
@@ -230,9 +306,16 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 	slots []runtimeMetaSlotSlice,
 	results []ChannelRuntimeMetaReadResult,
 ) {
+	totalSlotKeys := 0
+	for _, sl := range slots {
+		totalSlotKeys += len(sl.indices)
+	}
+	flatSlotKeys := make([]metadb.ChannelKey, totalSlotKeys)
 	reqGroups := make([]nodeRuntimeMetaBatchSlotRequest, len(slots))
+	keyCursor := 0
 	for i, sl := range slots {
-		slotKeys := make([]metadb.ChannelKey, len(sl.indices))
+		slotKeys := flatSlotKeys[keyCursor : keyCursor+len(sl.indices)]
+		keyCursor += len(sl.indices)
 		for j, idx := range sl.indices {
 			slotKeys[j] = keys[idx]
 		}
@@ -269,7 +352,7 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 		return
 	}
 
-	resp, err := decodeNodeRuntimeMetaBatchRPCResponse(body)
+	resp, err := decodeNodeRuntimeMetaBatchRPCResponseWithHints(body, keys, slots)
 	if err != nil || len(resp.Groups) != len(slots) {
 		if err == nil {
 			err = fmt.Errorf("metastore: node runtime metadata batch returned %d groups for %d slots", len(resp.Groups), len(slots))
@@ -385,10 +468,20 @@ func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) 
 	if err != nil {
 		return nil, err
 	}
+	totalKeys := 0
+	for _, g := range req.Groups {
+		totalKeys += len(g.Keys)
+	}
+	allMetas := make([]*metadb.ChannelRuntimeMeta, totalKeys)
+	allPool := make([]metadb.ChannelRuntimeMeta, totalKeys)
+	metaCursor := 0
+	poolUsed := 0
 	resp := nodeRuntimeMetaBatchRPCResponse{
 		Groups: make([]nodeRuntimeMetaBatchSlotReply, len(req.Groups)),
 	}
 	for i, g := range req.Groups {
+		metas := allMetas[metaCursor : metaCursor+len(g.Keys)]
+		metaCursor += len(g.Keys)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -410,9 +503,6 @@ func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) 
 			continue
 		}
 
-		metas := make([]*metadb.ChannelRuntimeMeta, len(g.Keys))
-		pool := make([]metadb.ChannelRuntimeMeta, len(g.Keys))
-		used := 0
 		var slotErr error
 		for j, key := range g.Keys {
 			if err := ctx.Err(); err != nil {
@@ -431,9 +521,9 @@ func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) 
 				slotErr = err
 				break
 			}
-			pool[used] = meta
-			metas[j] = &pool[used]
-			used++
+			allPool[poolUsed] = meta
+			metas[j] = &allPool[poolUsed]
+			poolUsed++
 		}
 		if slotErr != nil {
 			switch {
@@ -566,6 +656,14 @@ func encodeNodeRuntimeMetaBatchRPCResponse(resp nodeRuntimeMetaBatchRPCResponse)
 }
 
 func decodeNodeRuntimeMetaBatchRPCResponse(body []byte) (nodeRuntimeMetaBatchRPCResponse, error) {
+	return decodeNodeRuntimeMetaBatchRPCResponseWithHints(body, nil, nil)
+}
+
+func decodeNodeRuntimeMetaBatchRPCResponseWithHints(
+	body []byte,
+	hintKeys []metadb.ChannelKey,
+	hintSlots []runtimeMetaSlotSlice,
+) (nodeRuntimeMetaBatchRPCResponse, error) {
 	if !runtimeMetaHasMagic(body, nodeRuntimeMetaBatchResponseMagic[:]) {
 		return nodeRuntimeMetaBatchRPCResponse{}, fmt.Errorf("metastore: invalid node runtime metadata batch response codec")
 	}
@@ -584,6 +682,22 @@ func decodeNodeRuntimeMetaBatchRPCResponse(body []byte) (nodeRuntimeMetaBatchRPC
 	}
 	resp := nodeRuntimeMetaBatchRPCResponse{
 		Groups: make([]nodeRuntimeMetaBatchSlotReply, groupCount),
+	}
+	var (
+		allMetas   []*metadb.ChannelRuntimeMeta
+		allPool    []metadb.ChannelRuntimeMeta
+		metaCursor int
+		poolCursor int
+	)
+	if len(hintSlots) == groupCount && len(hintKeys) > 0 {
+		totalHint := 0
+		for _, sl := range hintSlots {
+			totalHint += len(sl.indices)
+		}
+		if totalHint > 0 && totalHint <= runtimeMetaBatchMaxReads {
+			allMetas = make([]*metadb.ChannelRuntimeMeta, totalHint)
+			allPool = make([]metadb.ChannelRuntimeMeta, totalHint)
+		}
 	}
 	totalMetas := 0
 	opts := runtimeMetaEncodeOptions{includeWriteFence: true, includeRouteGeneration: true}
@@ -634,8 +748,18 @@ func decodeNodeRuntimeMetaBatchRPCResponse(body []byte) (nodeRuntimeMetaBatchRPC
 			if totalMetas > runtimeMetaBatchMaxReads {
 				return nodeRuntimeMetaBatchRPCResponse{}, fmt.Errorf("metastore: node runtime metadata batch response total %d metas exceeds max %d", totalMetas, runtimeMetaBatchMaxReads)
 			}
-			metas := make([]*metadb.ChannelRuntimeMeta, metaCount)
-			pool := make([]metadb.ChannelRuntimeMeta, metaCount)
+			var metas []*metadb.ChannelRuntimeMeta
+			if metaCursor+metaCount <= len(allMetas) {
+				metas = allMetas[metaCursor : metaCursor+metaCount]
+				metaCursor += metaCount
+			} else {
+				metas = make([]*metadb.ChannelRuntimeMeta, metaCount)
+			}
+			var groupIndices []int
+			if g < len(hintSlots) && uint64(hintSlots[g].slotID) == slotID && len(hintSlots[g].indices) == metaCount {
+				groupIndices = hintSlots[g].indices
+			}
+			var pool []metadb.ChannelRuntimeMeta
 			used := 0
 			for j := range metas {
 				marker, next, err := runtimeMetaReadMarker(body, offset, "runtime meta")
@@ -646,14 +770,29 @@ func decodeNodeRuntimeMetaBatchRPCResponse(body []byte) (nodeRuntimeMetaBatchRPC
 				if marker == 0 {
 					continue
 				}
-				meta, next, err := runtimeMetaReadMeta(body, offset, opts)
+				var expectedChannelID string
+				if j < len(groupIndices) {
+					if idx := groupIndices[j]; idx >= 0 && idx < len(hintKeys) {
+						expectedChannelID = hintKeys[idx].ChannelID
+					}
+				}
+				meta, next, err := runtimeMetaReadMetaExpected(body, offset, opts, expectedChannelID)
 				if err != nil {
 					return nodeRuntimeMetaBatchRPCResponse{}, err
 				}
 				offset = next
-				pool[used] = meta
-				metas[j] = &pool[used]
-				used++
+				if poolCursor < len(allPool) {
+					allPool[poolCursor] = meta
+					metas[j] = &allPool[poolCursor]
+					poolCursor++
+				} else {
+					if pool == nil {
+						pool = make([]metadb.ChannelRuntimeMeta, metaCount-j)
+					}
+					pool[used] = meta
+					metas[j] = &pool[used]
+					used++
+				}
 			}
 			reply.Metas = metas
 		}
