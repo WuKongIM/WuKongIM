@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/control"
@@ -128,7 +128,7 @@ func (n *Node) applySnapshot(ctx context.Context, snapshot control.Snapshot) err
 				}
 			}
 		}
-		sort.Slice(members, func(i, j int) bool { return members[i] < members[j] })
+		slices.Sort(members)
 		n.mqttStorageMemberIDs = members
 	}
 	n.snapshot = Snapshot{
@@ -253,7 +253,7 @@ func activeDataNodeIDs(nodes []control.Node) []uint64 {
 		}
 		out = append(out, node.NodeID)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	slices.Sort(out)
 	return out
 }
 

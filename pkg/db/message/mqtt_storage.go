@@ -158,7 +158,7 @@ func (e *channelEntry) mqttStorageSource(proposals []durableProposalRecord) (MQT
 	if err != nil || found {
 		return s, found, err
 	}
-	p, present, err := loadMQTTActivation(e.db.engine, e.key)
+	p, present, err := e.loadMQTTActivationCached()
 	if err != nil {
 		return s, false, err
 	}

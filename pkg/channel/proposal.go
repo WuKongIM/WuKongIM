@@ -51,6 +51,19 @@ func SealProposalManifest(manifest ProposalManifest, records []Record) (Proposal
 	return manifest, entries, true
 }
 
+// VerifyProposalManifest validates manifest and records and verifies the final
+// chained entry digest without allocating an intermediate []EntryIdentity slice.
+func VerifyProposalManifest(manifest ProposalManifest, records []Record) bool {
+	return quorumlog.VerifyProposalManifest(manifest, len(records), func(index int) quorumlog.Record {
+		record := records[index]
+		return quorumlog.Record{
+			ID: record.ID, Index: record.Index, Epoch: record.Epoch, Setting: record.Setting,
+			FromUID: record.FromUID, ClientMsgNo: record.ClientMsgNo,
+			ServerTimestampMS: record.ServerTimestampMS, SyncOnce: record.SyncOnce, Payload: record.Payload, Expire: record.Expire, PublicationMetadata: record.PublicationMetadata,
+		}
+	})
+}
+
 // ProposalVersionForRecords selects a format only for a new business proposal.
 func ProposalVersionForRecords(records []Record) uint16 {
 	version := ProposalManifestVersion

@@ -5,6 +5,7 @@ package quorumlog
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"sync"
 )
 
 // ProposalManifestVersion preserves the original non-expiring entry format.
@@ -206,6 +207,60 @@ func DeriveProposalEntries(manifest ProposalManifest, recordCount int, recordAt 
 	return entries, true
 }
 
+// VerifyProposalManifest validates manifest and records and verifies the final
+// chained entry digest without allocating an intermediate []EntryIdentity slice.
+func VerifyProposalManifest(manifest ProposalManifest, recordCount int, recordAt func(int) Record) bool {
+	if InternalProposalVersion(manifest.Version) && recordCount != 1 {
+		return false
+	}
+	if recordAt == nil || recordCount <= 0 || uint64(recordCount) > ^uint64(0)-manifest.BaseOffset ||
+		!SupportedProposalVersion(manifest.Version) || manifest.ChannelEpoch == 0 || manifest.LeaderTerm == 0 || manifest.FenceVersion == 0 ||
+		manifest.CommandID == (CommandID{}) || manifest.LastOffset != manifest.BaseOffset+uint64(recordCount) ||
+		manifest.PreviousIndex != manifest.BaseOffset {
+		return false
+	}
+	if manifest.BaseOffset == 0 {
+		if manifest.PreviousTerm != 0 || manifest.PreviousDigest != (EntryDigest{}) {
+			return false
+		}
+	} else if manifest.PreviousTerm == 0 || manifest.PreviousDigest == (EntryDigest{}) {
+		return false
+	}
+	previousTerm := manifest.PreviousTerm
+	previousIndex := manifest.PreviousIndex
+	previousDigest := manifest.PreviousDigest
+	for offset := 0; offset < recordCount; offset++ {
+		index := manifest.BaseOffset + uint64(offset) + 1
+		record := recordAt(offset)
+		if manifest.Version == MQTTSourceProposalManifestVersion && !validMQTTSourceRecord(record) {
+			return false
+		}
+		if manifest.Version == MQTTReplayAnchorProposalManifestVersion && !validMQTTReplayAnchorRecord(record, index) {
+			return false
+		}
+		if manifest.Version == MQTTReplayRetirementProposalManifestVersion && !validMQTTReplayRetirementRecord(record, index) {
+			return false
+		}
+		if manifest.Version == RecoveryBarrierProposalManifestVersion && !validRecoveryBarrierRecord(record, manifest.ChannelEpoch, manifest.LeaderTerm, manifest.FenceVersion) {
+			return false
+		}
+		if record.ID == 0 || (record.Index != 0 && record.Index != index) || record.Epoch != manifest.ChannelEpoch || record.ServerTimestampMS <= 0 ||
+			manifest.Version < PublicationProposalManifestVersion && len(record.PublicationMetadata) != 0 {
+			return false
+		}
+		entry := EntryIdentity{
+			Version: manifest.Version, ChannelEpoch: manifest.ChannelEpoch,
+			LeaderTerm: manifest.LeaderTerm, FenceVersion: manifest.FenceVersion,
+			Index: index, PreviousTerm: previousTerm, PreviousIndex: previousIndex,
+			CommandID: manifest.CommandID, PreviousDigest: previousDigest,
+		}
+		previousDigest = digestProposalEntry(entry, record)
+		previousTerm = entry.LeaderTerm
+		previousIndex = entry.Index
+	}
+	return previousDigest == manifest.Digest
+}
+
 // SealProposalManifest derives and assigns the proposal's final entry digest.
 func SealProposalManifest(manifest ProposalManifest, records []Record) (ProposalManifest, []EntryIdentity, bool) {
 	manifest.Digest = EntryDigest{}
@@ -249,58 +304,106 @@ func VerifyEntry(entry EntryIdentity, record Record) bool {
 	return digestProposalEntry(entry, record) == entry.Digest
 }
 
-func digestProposalEntry(entry EntryIdentity, record Record) EntryDigest {
-	hash := sha256.New()
-	if entry.Version == RecoveryBarrierProposalManifestVersion {
-		_, _ = hash.Write([]byte("wukongim/channel-entry/v7\x00"))
-	} else if entry.Version == MQTTReplayRetirementProposalManifestVersion {
-		_, _ = hash.Write([]byte("wukongim/channel-entry/v6\x00"))
-	} else if entry.Version == MQTTReplayAnchorProposalManifestVersion {
-		_, _ = hash.Write([]byte("wukongim/channel-entry/v5\x00"))
-	} else if entry.Version == MQTTSourceProposalManifestVersion {
-		_, _ = hash.Write([]byte("wukongim/channel-entry/v4\x00"))
-	} else if entry.Version == PublicationProposalManifestVersion {
-		_, _ = hash.Write([]byte("wukongim/channel-entry/v3\x00"))
-	} else if entry.Version == ExpirationProposalManifestVersion {
-		_, _ = hash.Write([]byte("wukongim/channel-entry/v2\x00"))
-	} else {
-		_, _ = hash.Write([]byte("wukongim/channel-entry/v1\x00"))
+const (
+	proposalDigestStackCap = 2048
+	proposalDigestPoolMax  = 64 << 10
+)
+
+var proposalDigestBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 4096)
+		return &buf
+	},
+}
+
+func proposalEntryDomainTag(version uint16) string {
+	switch version {
+	case RecoveryBarrierProposalManifestVersion:
+		return "wukongim/channel-entry/v7\x00"
+	case MQTTReplayRetirementProposalManifestVersion:
+		return "wukongim/channel-entry/v6\x00"
+	case MQTTReplayAnchorProposalManifestVersion:
+		return "wukongim/channel-entry/v5\x00"
+	case MQTTSourceProposalManifestVersion:
+		return "wukongim/channel-entry/v4\x00"
+	case PublicationProposalManifestVersion:
+		return "wukongim/channel-entry/v3\x00"
+	case ExpirationProposalManifestVersion:
+		return "wukongim/channel-entry/v2\x00"
+	default:
+		return "wukongim/channel-entry/v1\x00"
 	}
-	var encoded [8]byte
-	writeUint64 := func(value uint64) {
-		binary.BigEndian.PutUint64(encoded[:], value)
-		_, _ = hash.Write(encoded[:])
-	}
-	writeUint64(entry.ChannelEpoch)
-	writeUint64(entry.LeaderTerm)
-	writeUint64(entry.FenceVersion)
-	writeUint64(entry.Index)
-	writeUint64(entry.PreviousTerm)
-	writeUint64(entry.PreviousIndex)
-	_, _ = hash.Write(entry.CommandID[:])
-	_, _ = hash.Write(entry.PreviousDigest[:])
-	writeUint64(record.ID)
+}
+
+func appendProposalEntryDigestBytes(b []byte, tag string, entry EntryIdentity, record Record) []byte {
+	b = append(b, tag...)
+	b = binary.BigEndian.AppendUint64(b, entry.ChannelEpoch)
+	b = binary.BigEndian.AppendUint64(b, entry.LeaderTerm)
+	b = binary.BigEndian.AppendUint64(b, entry.FenceVersion)
+	b = binary.BigEndian.AppendUint64(b, entry.Index)
+	b = binary.BigEndian.AppendUint64(b, entry.PreviousTerm)
+	b = binary.BigEndian.AppendUint64(b, entry.PreviousIndex)
+	b = append(b, entry.CommandID[:]...)
+	b = append(b, entry.PreviousDigest[:]...)
+	b = binary.BigEndian.AppendUint64(b, record.ID)
 	if entry.Version >= ExpirationProposalManifestVersion {
-		writeUint64(uint64(record.Expire))
+		b = binary.BigEndian.AppendUint64(b, uint64(record.Expire))
 	}
-	_, _ = hash.Write([]byte{record.Setting})
+	var syncByte byte
 	if record.SyncOnce {
-		_, _ = hash.Write([]byte{1})
-	} else {
-		_, _ = hash.Write([]byte{0})
+		syncByte = 1
 	}
-	writeUint64(uint64(record.ServerTimestampMS))
-	writeBytes := func(value []byte) {
-		writeUint64(uint64(len(value)))
-		_, _ = hash.Write(value)
-	}
-	writeBytes([]byte(record.FromUID))
-	writeBytes([]byte(record.ClientMsgNo))
-	writeBytes(record.Payload)
+	b = append(b, record.Setting, syncByte)
+	b = binary.BigEndian.AppendUint64(b, uint64(record.ServerTimestampMS))
+	b = binary.BigEndian.AppendUint64(b, uint64(len(record.FromUID)))
+	b = append(b, record.FromUID...)
+	b = binary.BigEndian.AppendUint64(b, uint64(len(record.ClientMsgNo)))
+	b = append(b, record.ClientMsgNo...)
+	b = binary.BigEndian.AppendUint64(b, uint64(len(record.Payload)))
+	b = append(b, record.Payload...)
 	if entry.Version >= PublicationProposalManifestVersion {
-		writeBytes(record.PublicationMetadata)
+		b = binary.BigEndian.AppendUint64(b, uint64(len(record.PublicationMetadata)))
+		b = append(b, record.PublicationMetadata...)
 	}
-	var digest EntryDigest
-	copy(digest[:], hash.Sum(nil))
-	return digest
+	return b
+}
+
+func digestProposalEntry(entry EntryIdentity, record Record) EntryDigest {
+	tag := proposalEntryDomainTag(entry.Version)
+	// Fixed fields: tag(26) + 6*u64(48) + cmd(16) + prevDigest(32) + id(8) +
+	// optional expire(8) + setting(1) + synconce(1) + ts(8) + 3 len prefixes(24) + optional pubMeta len(8).
+	totalSize := len(tag) + 48 + 16 + 32 + 8 + 1 + 1 + 8 + 8 + len(record.FromUID) + 8 + len(record.ClientMsgNo) + 8 + len(record.Payload)
+	if entry.Version >= ExpirationProposalManifestVersion {
+		totalSize += 8
+	}
+	if entry.Version >= PublicationProposalManifestVersion {
+		totalSize += 8 + len(record.PublicationMetadata)
+	}
+	if totalSize <= proposalDigestStackCap {
+		var fastBuf [proposalDigestStackCap]byte
+		return EntryDigest(sha256.Sum256(appendProposalEntryDigestBytes(fastBuf[:0], tag, entry, record)))
+	}
+	return digestProposalEntryLarge(totalSize, tag, entry, record)
+}
+
+func digestProposalEntryLarge(totalSize int, tag string, entry EntryIdentity, record Record) EntryDigest {
+	if totalSize <= proposalDigestPoolMax {
+		bp := proposalDigestBufPool.Get().(*[]byte)
+		buf := *bp
+		if cap(buf) < totalSize {
+			buf = make([]byte, 0, totalSize)
+		} else {
+			buf = buf[:0]
+		}
+		buf = appendProposalEntryDigestBytes(buf, tag, entry, record)
+		digest := EntryDigest(sha256.Sum256(buf))
+		if cap(buf) <= proposalDigestPoolMax {
+			*bp = buf[:0]
+			proposalDigestBufPool.Put(bp)
+		}
+		return digest
+	}
+	buf := make([]byte, 0, totalSize)
+	buf = appendProposalEntryDigestBytes(buf, tag, entry, record)
+	return EntryDigest(sha256.Sum256(buf))
 }

@@ -138,11 +138,16 @@ func validateCheckpoint(checkpoint Checkpoint) error {
 }
 
 func encodeCheckpoint(checkpoint Checkpoint) []byte {
-	value := make([]byte, 0, 24)
-	value = binary.BigEndian.AppendUint64(value, checkpoint.Epoch)
-	value = binary.BigEndian.AppendUint64(value, checkpoint.LogStartOffset)
-	value = binary.BigEndian.AppendUint64(value, checkpoint.HW)
-	return value
+	var buf [24]byte
+	putCheckpoint(&buf, checkpoint)
+	return append([]byte(nil), buf[:]...)
+}
+
+func putCheckpoint(dst *[24]byte, checkpoint Checkpoint) []byte {
+	binary.BigEndian.PutUint64(dst[0:8], checkpoint.Epoch)
+	binary.BigEndian.PutUint64(dst[8:16], checkpoint.LogStartOffset)
+	binary.BigEndian.PutUint64(dst[16:24], checkpoint.HW)
+	return dst[:]
 }
 
 func decodeCheckpoint(value []byte) (Checkpoint, error) {

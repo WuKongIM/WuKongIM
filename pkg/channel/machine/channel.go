@@ -196,3 +196,16 @@ func copyNodeIDs(in []ch.NodeID) []ch.NodeID {
 	copy(out, in)
 	return out
 }
+
+func copyNodeIDPair(a, b []ch.NodeID) ([]ch.NodeID, []ch.NodeID) {
+	if len(a) == 0 {
+		return nil, copyNodeIDs(b)
+	}
+	if len(b) == 0 {
+		return copyNodeIDs(a), nil
+	}
+	buf := make([]ch.NodeID, len(a)+len(b))
+	copy(buf, a)
+	copy(buf[len(a):], b)
+	return buf[:len(a):len(a)], buf[len(a):]
+}

@@ -10,9 +10,11 @@ const maxAppendKeyStringLen = 1<<16 - 1
 
 // appendKeyCache stores immutable key prefixes used by append and append validation.
 type appendKeyCache struct {
+	// prefixArena packs the five immutable per-channel prefix slices in one allocation.
+	prefixArena []byte
 	// rowPrefix is the primary message row prefix before sequence and family suffixes.
 	rowPrefix []byte
-	// globalMessageIDIndexPrefix is the canonical message ID index prefix.
+	// globalMessageIDIndexPrefix is the canonical message ID index prefix (shared static slice).
 	globalMessageIDIndexPrefix []byte
 	// clientMsgNoIndexPrefix is the client message number index prefix before client key parts.
 	clientMsgNoIndexPrefix []byte
@@ -24,18 +26,63 @@ type appendKeyCache struct {
 	catalogKey []byte
 	// catalogValue is the immutable catalog value for this channel identity.
 	catalogValue []byte
+	// systemPrefix is the SpaceSystem table prefix before the 2-byte systemID.
+	systemPrefix []byte
 }
 
 func newAppendKeyCache(key ChannelKey, id ChannelID) *appendKeyCache {
+	if len(key) > maxAppendKeyStringLen {
+		// Preserve keycodec rejection semantics for oversized keys.
+		_ = encodeMessageRowPrefix(key)
+	}
+	tablePrefixLen := 4 + len(key) + 5
+	indexPrefixLen := tablePrefixLen + 2
+	total := tablePrefixLen*2 + indexPrefixLen*3
+	arena := make([]byte, 0, total)
+
+	rowStart := len(arena)
+	arena = appendMessageTableKey(arena, key, keycodec.SpaceRow)
+	rowEnd := len(arena)
+
+	clientStart := len(arena)
+	arena = appendMessageTableKey(arena, key, keycodec.SpaceIndex)
+	arena = keycodec.AppendUint16(arena, messageIndexIDClientMsgNo)
+	clientEnd := len(arena)
+
+	idempStart := len(arena)
+	arena = appendMessageTableKey(arena, key, keycodec.SpaceIndex)
+	arena = keycodec.AppendUint16(arena, messageIndexIDFromUIDClientMsgNo)
+	idempEnd := len(arena)
+
+	senderStart := len(arena)
+	arena = appendMessageTableKey(arena, key, keycodec.SpaceIndex)
+	arena = keycodec.AppendUint16(arena, messageIndexIDFromUIDMessageSeq)
+	senderEnd := len(arena)
+
+	sysStart := len(arena)
+	arena = appendMessageTableKey(arena, key, keycodec.SpaceSystem)
+	sysEnd := len(arena)
+
 	return &appendKeyCache{
-		rowPrefix:                  encodeMessageRowPrefix(key),
-		globalMessageIDIndexPrefix: encodeGlobalMessageIDIndexPrefix(),
-		clientMsgNoIndexPrefix:     encodeMessageIndexPrefix(key, messageIndexIDClientMsgNo),
-		idempotencyIndexPrefix:     encodeMessageIndexPrefix(key, messageIndexIDFromUIDClientMsgNo),
-		senderSeqIndexPrefix:       encodeMessageIndexPrefix(key, messageIndexIDFromUIDMessageSeq),
+		prefixArena:                arena,
+		rowPrefix:                  arena[rowStart:rowEnd:rowEnd],
+		globalMessageIDIndexPrefix: globalMessageIDIndexPrefixBytes,
+		clientMsgNoIndexPrefix:     arena[clientStart:clientEnd:clientEnd],
+		idempotencyIndexPrefix:     arena[idempStart:idempEnd:idempEnd],
+		senderSeqIndexPrefix:       arena[senderStart:senderEnd:senderEnd],
 		catalogKey:                 encodeCatalogKey(key),
 		catalogValue:               encodeCatalogValue(id),
+		systemPrefix:               arena[sysStart:sysEnd:sysEnd],
 	}
+}
+
+func (c *appendKeyCache) appendSystemPrefix(dst []byte, key ChannelKey, systemID uint16) []byte {
+	if c != nil && len(c.systemPrefix) > 0 {
+		dst = append(dst, c.systemPrefix...)
+	} else {
+		dst = appendMessageTableKey(dst, key, keycodec.SpaceSystem)
+	}
+	return keycodec.AppendUint16(dst, systemID)
 }
 
 func (c *appendKeyCache) initialized() bool {
@@ -48,7 +95,7 @@ func (c *appendKeyCache) retainedBytes() int {
 	if c == nil {
 		return 0
 	}
-	return cap(c.rowPrefix) + cap(c.globalMessageIDIndexPrefix) + cap(c.clientMsgNoIndexPrefix) + cap(c.idempotencyIndexPrefix) + cap(c.senderSeqIndexPrefix) + cap(c.catalogKey) + cap(c.catalogValue)
+	return cap(c.prefixArena) + cap(c.catalogKey) + cap(c.catalogValue)
 }
 
 func (c *appendKeyCache) messageRowKey(seq uint64, familyID uint16) []byte {

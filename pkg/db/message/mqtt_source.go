@@ -92,13 +92,16 @@ func (e *channelEntry) loadMQTTSourceState(ctx context.Context) (MQTTSourceState
 	if err := ctx.Err(); err != nil {
 		return MQTTSourceState{}, false, err
 	}
-	key := mqttSourceKey(e.key)
-	value, ok, err := e.db.engine.Get(key)
-	if err != nil || !ok {
-		return MQTTSourceState{}, ok, err
-	}
-	s, err := decodeMQTTSourceState(key, value)
-	return s, err == nil, err
+	keyScratch := borrowKeyScratch()
+	defer releaseKeyScratch(keyScratch)
+	key := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDMQTTSource)
+	var s MQTTSourceState
+	ok, err := e.db.engine.View(key, func(value []byte) error {
+		var decErr error
+		s, decErr = decodeMQTTSourceState(key, value)
+		return decErr
+	})
+	return s, ok && err == nil, err
 }
 
 // ApplyMQTTSourceState materializes one externally replicated CAS decision.

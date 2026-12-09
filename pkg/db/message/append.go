@@ -2,6 +2,7 @@ package message
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"time"
 
@@ -183,7 +184,18 @@ func (l *channelEntry) stageMessageRow(batch *engine.Batch, row messageRow, cach
 }
 
 func (l *channelEntry) stageGlobalMessageIDIndexRow(batch *engine.Batch, row messageRow) error {
-	return batch.Set(encodeGlobalMessageIDIndexKey(row.MessageID), encodeGlobalMessageIDIndexValue(l.key, row.MessageSeq))
+	if len(l.key) > maxAppendKeyStringLen {
+		return batch.Set(encodeGlobalMessageIDIndexKey(row.MessageID), encodeGlobalMessageIDIndexValue(l.key, row.MessageSeq))
+	}
+	prefix := globalMessageIDIndexPrefixBytes
+	return batch.SetDeferred(len(prefix)+8, 2+len(l.key)+8, func(key, value []byte) error {
+		copy(key, prefix)
+		binary.BigEndian.PutUint64(key[len(prefix):], row.MessageID)
+		binary.BigEndian.PutUint16(value[:2], uint16(len(l.key)))
+		copy(value[2:2+len(l.key)], l.key)
+		binary.BigEndian.PutUint64(value[2+len(l.key):], row.MessageSeq)
+		return nil
+	})
 }
 
 func (l *channelEntry) stageMessageHeaderRow(batch *engine.Batch, row messageRow, cache *appendKeyCache) error {
@@ -219,6 +231,8 @@ func (l *channelEntry) stageSenderSeqIndexRow(batch *engine.Batch, row messageRo
 // appendValidationSeen tracks in-batch duplicate keys during one append.
 type appendValidationSeen struct {
 	messageIDs          map[uint64]struct{}
+	firstMessageID      uint64
+	hasMessageID        bool
 	idempotencyKeys     map[IdempotencyKey]struct{}
 	firstIdempotencyKey IdempotencyKey
 	hasIdempotencyKey   bool
@@ -227,12 +241,23 @@ type appendValidationSeen struct {
 
 func newAppendValidationSeen(recordCount int) appendValidationSeen {
 	return appendValidationSeen{
-		messageIDs:          make(map[uint64]struct{}, recordCount),
 		idempotencyCapacity: recordCount,
 	}
 }
 
 func (s *appendValidationSeen) rememberMessageID(messageID uint64) bool {
+	if !s.hasMessageID {
+		s.firstMessageID = messageID
+		s.hasMessageID = true
+		return false
+	}
+	if s.firstMessageID == messageID {
+		return true
+	}
+	if s.messageIDs == nil {
+		s.messageIDs = make(map[uint64]struct{}, s.idempotencyCapacity)
+		s.messageIDs[s.firstMessageID] = struct{}{}
+	}
 	if _, ok := s.messageIDs[messageID]; ok {
 		return true
 	}

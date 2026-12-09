@@ -112,8 +112,7 @@ func (r ReplicateRequest) Valid() bool {
 	if !validProposalRecords(r.Records, MaxExchangeBatchBytes) {
 		return false
 	}
-	entries, ok := ch.DeriveProposalEntries(r.Manifest, len(r.Records), func(index int) ch.Record { return r.Records[index] })
-	return ok && len(entries) == len(r.Records) && entries[len(entries)-1].Digest == r.Manifest.Digest
+	return ch.VerifyProposalManifest(r.Manifest, r.Records)
 }
 
 // ReplicateResult is the follower's durable response for one request.

@@ -2,13 +2,14 @@ package message
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -951,6 +952,10 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		}
 		return
 	}
+	if len(indexes) == 1 {
+		storeAppendSingleOwner(ctx, owner, items, indexes[0], results, lane)
+		return
+	}
 	indexesByEntry := make(map[*channelEntry][]int, len(indexes))
 	checkpointByEntry := make(map[*channelEntry]struct{}, len(indexes))
 	// Preparation ownership includes all admitted group items. Actual cohort
@@ -972,8 +977,8 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	for entry := range checkpointByEntry {
 		checkpointEntries = append(checkpointEntries, entry)
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
-	sort.Slice(checkpointEntries, func(i, j int) bool { return checkpointEntries[i].key < checkpointEntries[j].key })
+	slices.SortFunc(entries, func(a, b *channelEntry) int { return cmp.Compare(a.key, b.key) })
+	slices.SortFunc(checkpointEntries, func(a, b *channelEntry) int { return cmp.Compare(a.key, b.key) })
 	// This wall interval includes lock retries and scheduling, not just blocking.
 	locksPhase := groupObservation.BeginStage(rpctrace.StageStoreAppendLocks, nil)
 	// Waiting for a busy Channel must not retain an unrelated earlier lock.
@@ -1050,9 +1055,14 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 			totalRecords += len(items[index].Records)
 		}
 		seen := newAppendValidationSeen(totalRecords)
-		stagedCommands := make(map[quorumlog.CommandID]durableProposalRecord, len(entryIndexes))
-		stagedLast := make(map[uint64]durableProposalRecord, len(entryIndexes))
-		stagedEntries := make(map[uint64]quorumlog.EntryIdentity, totalRecords)
+		var stagedCommands map[quorumlog.CommandID]durableProposalRecord
+		var stagedLast map[uint64]durableProposalRecord
+		var stagedEntries map[uint64]quorumlog.EntryIdentity
+		if len(entryIndexes) > 1 {
+			stagedCommands = make(map[quorumlog.CommandID]durableProposalRecord, len(entryIndexes))
+			stagedLast = make(map[uint64]durableProposalRecord, len(entryIndexes))
+			stagedEntries = make(map[uint64]quorumlog.EntryIdentity, totalRecords)
+		}
 		var previousStaged quorumlog.EntryIdentity
 		var combined preparedCommitRows
 		var (
@@ -1062,7 +1072,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 			promise        AuthorityPromise
 			stagedPromise  *AuthorityPromise
 		)
-		for _, index := range entryIndexes {
+		for pos, index := range entryIndexes {
 			item := items[index]
 			if item.ExactBaseOffset && !promiseLoaded {
 				promise, promisePresent, promiseErr = entry.loadAuthorityPromiseLocked()
@@ -1137,15 +1147,17 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 			commitObservation = rpctrace.CombineCommitObservations(commitObservation, item.CommitObservation)
 			if len(prepared.rows) > 0 {
 				virtualLEO = prepared.nextLEO
-				for _, proposal := range prepared.proposals {
-					stagedCommands[proposal.manifest.CommandID] = proposal
-					stagedLast[proposal.manifest.LastOffset] = proposal
-				}
-				for _, stagedEntry := range prepared.entries {
-					stagedEntries[stagedEntry.Index] = stagedEntry
-				}
-				if len(prepared.entries) > 0 {
-					previousStaged = prepared.entries[len(prepared.entries)-1]
+				if pos+1 < len(entryIndexes) {
+					for _, proposal := range prepared.proposals {
+						stagedCommands[proposal.manifest.CommandID] = proposal
+						stagedLast[proposal.manifest.LastOffset] = proposal
+					}
+					for _, stagedEntry := range prepared.entries {
+						stagedEntries[stagedEntry.Index] = stagedEntry
+					}
+					if len(prepared.entries) > 0 {
+						previousStaged = prepared.entries[len(prepared.entries)-1]
+					}
 				}
 			}
 		}
@@ -1196,6 +1208,144 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	}
 }
 
+func storeAppendSingleOwner(ctx context.Context, owner *Engine, items []AppendBatchItem, index int, results []AppendBatchResult, lane string) {
+	item := items[index]
+	entry := item.Store.log.channelEntry
+	needCheckpoint := item.Committed > 0 || item.Proposal.Version == quorumlog.MQTTSourceProposalManifestVersion
+	var entryBuf [1]*channelEntry
+	entryBuf[0] = entry
+	var checkpointEntries []*channelEntry
+	var checkpointBuf [1]*channelEntry
+	if needCheckpoint {
+		checkpointBuf[0] = entry
+		checkpointEntries = checkpointBuf[:]
+	}
+	locksPhase := item.CommitObservation.BeginStage(rpctrace.StageStoreAppendLocks, nil)
+	if err := lockCommitEntriesWithoutHoldAndWait(ctx, entryBuf[:], checkpointEntries); err != nil {
+		locksPhase.End(rpctrace.ResultFor(err))
+		results[index].Err = err
+		results[index].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
+		return
+	}
+	locksPhase.End(rpctrace.ResultOK)
+	preparePhase := item.CommitObservation.BeginStage(rpctrace.StageStoreAppendPrepare, nil)
+	prepareDetail := preparePhase.StorePrepareDetail()
+	lockedAppend := true
+	lockedCheckpoint := needCheckpoint
+	defer func() {
+		if lockedCheckpoint {
+			entry.checkpointMu.Unlock()
+		}
+		if lockedAppend {
+			entry.appendMu.Unlock()
+		}
+	}()
+
+	var prepared preparedCommitRows
+	var successOutcome quorumlog.AppendOutcome
+	var hasPending bool
+	if err := ctxErr(ctx); err != nil {
+		results[index].Err = err
+		results[index].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
+	} else {
+		frontierDetail := prepareDetail.BeginFrontier()
+		physicalLEO, err := item.Store.log.loadLEOLocked(ctx)
+		frontierDetail.End()
+		if err != nil {
+			err = toChannelError(err)
+			results[index].Err = err
+			results[index].Outcome = appendOutcomeForPreCommitError(err)
+		} else {
+			seen := newAppendValidationSeen(len(item.Records))
+			var (
+				promisePresent bool
+				promiseErr     error
+				promise        AuthorityPromise
+			)
+			if item.ExactBaseOffset {
+				promise, promisePresent, promiseErr = entry.loadAuthorityPromiseLocked()
+			}
+			mode := AppendStrict
+			if item.ServerAllocatedMessageIDs {
+				mode = AppendServerAllocatedMessageID
+			}
+			var prepareErr error
+			itemDetail := prepareDetail.BeginItemPrepare()
+			writerFence := authorityWriterFence(item, promise, promisePresent, promiseErr)
+			if writerFence != nil {
+				prepareErr = writerFence
+			} else if item.ExactBaseOffset {
+				if item.ExpectedBaseOffset > physicalLEO {
+					prepareErr = &exactAppendGapError{needFrom: physicalLEO + 1}
+				} else {
+					prepared, prepareErr = item.Store.prepareExactAppendRecordsLocked(
+						ctx, item.ExpectedBaseOffset, item.Records, item.Proposal, item.Committed, mode, &seen,
+					)
+				}
+			} else {
+				if item.Committed != 0 {
+					prepareErr = channel.ErrInvalidArgument
+				} else {
+					prepared, prepareErr = item.Store.prepareAppendRecordsLocked(ctx, item.Records, mode)
+				}
+			}
+			itemDetail.End()
+			if prepareErr != nil {
+				results[index].Err = prepareErr
+				results[index].Outcome = appendOutcomeForPreCommitError(prepareErr)
+				var gap *exactAppendGapError
+				if errors.As(prepareErr, &gap) {
+					results[index].NeedFrom = gap.needFrom
+				}
+			} else {
+				prepared.index = index
+				results[index].BaseOffset = prepared.baseOffset
+				results[index].LastOffset = prepared.nextLEO
+				successOutcome = quorumlog.AppendOutcomeDurable
+				if prepared.alreadyDurable {
+					successOutcome = quorumlog.AppendOutcomeAlreadyDurable
+				}
+				if !prepared.hasWrites() && !prepared.dependsOnCommit {
+					results[index].Outcome = successOutcome
+				} else {
+					if prepared.hasWrites() {
+						if writer := item.WriterAuthority; writer != nil && (!promisePresent || writer.Compare(promise) > 0) {
+							raised := *writer
+							prepared.promise = &raised
+						}
+						prepared.checkpointLocked = lockedCheckpoint
+						lockedAppend = false
+						lockedCheckpoint = false
+					}
+					hasPending = true
+				}
+			}
+		}
+	}
+	if !item.CommitObservation.Empty() {
+		prepareResult := rpctrace.ResultOK
+		if results[index].Err != nil {
+			prepareResult = rpctrace.ResultFor(results[index].Err)
+		}
+		preparePhase.End(prepareResult)
+	}
+	if !hasPending || !prepared.hasWrites() {
+		return
+	}
+	var preparedBuf [1]preparedCommitRows
+	preparedBuf[0] = prepared
+	commitResult := commitPreparedRowsBatchResult(ctx, owner, preparedBuf[:], lane, item.CommitObservation)
+	if commitResult.Outcome == commit.OutcomeCommitted {
+		results[index].Outcome = successOutcome
+		results[index].Err = nil
+		return
+	}
+	results[index].BaseOffset = 0
+	results[index].LastOffset = 0
+	results[index].Outcome = appendOutcomeForCommitResult(commitResult)
+	results[index].Err = toChannelError(commitResult.Err)
+}
+
 func mergePreparedCommitRows(target *preparedCommitRows, item preparedCommitRows) error {
 	if target == nil || item.store == nil {
 		return channel.ErrInvalidArgument
@@ -1208,13 +1358,29 @@ func mergePreparedCommitRows(target *preparedCommitRows, item preparedCommitRows
 		target.store.log.channelEntry != item.store.log.channelEntry {
 		return channel.ErrInvalidArgument
 	}
-	target.rows = append(target.rows, item.rows...)
-	target.proposals = append(target.proposals, item.proposals...)
-	target.entries = append(target.entries, item.entries...)
+	if len(target.rows) == 0 {
+		target.rows = item.rows
+	} else {
+		target.rows = append(target.rows, item.rows...)
+	}
+	if len(target.proposals) == 0 {
+		target.proposals = item.proposals
+	} else {
+		target.proposals = append(target.proposals, item.proposals...)
+	}
+	if len(target.entries) == 0 {
+		target.entries = item.entries
+	} else {
+		target.entries = append(target.entries, item.entries...)
+	}
 	target.checkpointLocked = target.checkpointLocked || item.checkpointLocked
 	if item.checkpoint != nil && (target.checkpoint == nil || item.checkpoint.HW > target.checkpoint.HW) {
-		checkpoint := *item.checkpoint
-		target.checkpoint = &checkpoint
+		if target.checkpoint == nil {
+			checkpoint := *item.checkpoint
+			target.checkpoint = &checkpoint
+		} else {
+			*target.checkpoint = *item.checkpoint
+		}
 	}
 	target.nextLEO = max(target.nextLEO, item.nextLEO)
 	return nil
@@ -1991,7 +2157,7 @@ func storeCheckpointHWBatchOwner(ctx context.Context, owner *Engine, items []Che
 		entries = append(entries, entry)
 		indexByEntry[entry] = index
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+	slices.SortFunc(entries, func(a, b *channelEntry) int { return cmp.Compare(a.key, b.key) })
 	if err := lockCommitEntriesWithoutHoldAndWait(ctx, nil, entries); err != nil {
 		for _, index := range indexes {
 			results[index].Err = err
@@ -2126,8 +2292,8 @@ func storeApplyFetchBatchOwner(ctx context.Context, owner *Engine, items []Apply
 			checkpointSet[entry] = struct{}{}
 		}
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
-	sort.Slice(checkpointEntries, func(i, j int) bool { return checkpointEntries[i].key < checkpointEntries[j].key })
+	slices.SortFunc(entries, func(a, b *channelEntry) int { return cmp.Compare(a.key, b.key) })
+	slices.SortFunc(checkpointEntries, func(a, b *channelEntry) int { return cmp.Compare(a.key, b.key) })
 	if err := lockCommitEntriesWithoutHoldAndWait(ctx, entries, checkpointEntries); err != nil {
 		for _, index := range indexes {
 			results[index].Err = err
@@ -3277,20 +3443,49 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 	if len(prepared) == 0 {
 		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted}
 	}
-	appendEntries, checkpointEntries, duplicate := preparedCommitEntries(prepared)
-	if len(appendEntries) == 0 {
-		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: channel.ErrInvalidArgument}
+	var (
+		singleEntry       *channelEntry
+		singleCPLocked    bool
+		appendEntries     []*channelEntry
+		checkpointEntries []*channelEntry
+		duplicate         bool
+		registry          *channelRegistry
+	)
+	if len(prepared) == 1 {
+		item := &prepared[0]
+		if item.store == nil || item.store.log == nil || item.store.log.channelEntry == nil {
+			return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: channel.ErrInvalidArgument}
+		}
+		singleEntry = item.store.log.channelEntry
+		singleCPLocked = item.checkpointLocked || item.checkpoint != nil
+		registry = singleEntry.db.registry
+	} else {
+		appendEntries, checkpointEntries, duplicate = preparedCommitEntries(prepared)
+		if len(appendEntries) == 0 {
+			return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: channel.ErrInvalidArgument}
+		}
+		if duplicate {
+			unlockCommitEntries(appendEntries, checkpointEntries)
+			return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: channel.ErrInvalidArgument}
+		}
+		registry = appendEntries[0].db.registry
 	}
-	if duplicate {
+	unlockAll := func() {
+		if singleEntry != nil {
+			if singleCPLocked {
+				singleEntry.checkpointMu.Unlock()
+			}
+			singleEntry.appendMu.Unlock()
+			return
+		}
 		unlockCommitEntries(appendEntries, checkpointEntries)
-		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: channel.ErrInvalidArgument}
 	}
 	if err := ctxErr(ctx); err != nil {
-		unlockCommitEntries(appendEntries, checkpointEntries)
+		unlockAll()
 		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: err}
 	}
 	if owner == nil {
-		unlockCommitEntries(appendEntries, checkpointEntries)
+		unlockAll()
 		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: channel.ErrInvalidArgument}
 	}
 	owner.mu.Lock()
@@ -3298,7 +3493,7 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 	committer := owner.committer
 	owner.mu.Unlock()
 	if physical == nil {
-		unlockCommitEntries(appendEntries, checkpointEntries)
+		unlockAll()
 		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: channel.ErrClosed}
 	}
 	type storageReservation struct {
@@ -3306,7 +3501,7 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 		charges []mqttStorageCharge
 		bytes   uint64
 	}
-	reservations := make([]storageReservation, 0, len(prepared))
+	var reservations []storageReservation
 	cancelStorage := func() {
 		for _, r := range reservations {
 			r.entry.db.mqttStorage.cancelReservation(r.bytes)
@@ -3317,19 +3512,27 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 		charges, n, err := e.prepareMQTTStorage(ctx, item.rows, item.proposals)
 		if err != nil {
 			cancelStorage()
-			unlockCommitEntries(appendEntries, checkpointEntries)
+			unlockAll()
 			return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: toChannelError(err)}
 		}
-		reservations = append(reservations, storageReservation{e, charges, n})
+		if len(charges) > 0 || n > 0 {
+			reservations = append(reservations, storageReservation{e, charges, n})
+		}
 	}
-	ownership, err := newCommitOwnership(appendEntries[0].db.registry, appendEntries, checkpointEntries)
+	var ownership *commitOwnership
+	var err error
+	if singleEntry != nil {
+		ownership, err = newSingleCommitOwnership(registry, singleEntry, singleCPLocked)
+	} else {
+		ownership, err = newCommitOwnership(registry, appendEntries, checkpointEntries)
+	}
 	if err != nil {
 		cancelStorage()
 		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: toChannelError(err)}
 	}
-	mutations := make([]preparedCommitMutation, 0, len(prepared))
-	for _, item := range prepared {
-		mutations = append(mutations, preparedCommitMutation{
+	mutations := make([]preparedCommitMutation, len(prepared))
+	for i, item := range prepared {
+		mutations[i] = preparedCommitMutation{
 			entry:      item.store.log.channelEntry,
 			rows:       item.rows,
 			checkpoint: item.checkpoint,
@@ -3338,7 +3541,7 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 			entries:    item.entries,
 			nextLEO:    item.nextLEO,
 			promise:    item.promise,
-		})
+		}
 	}
 	var commitObservation rpctrace.CommitObservation
 	for _, observation := range observations {
@@ -3351,7 +3554,8 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 		Records:           preparedRowsRecordCount(prepared),
 		Bytes:             preparedRowsBytes(prepared),
 		Build: func(batch *engine.Batch) error {
-			for i, mutation := range mutations {
+			for i := range mutations {
+				mutation := &mutations[i]
 				if err := mutation.entry.stageCommitRows(batch, mutation.rows, mutation.checkpoint, mutation.point, mutation.proposals, mutation.entries, ^uint64(0)); err != nil {
 					return err
 				}
@@ -3363,7 +3567,9 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 						return err
 					}
 				}
-				if err := stageMQTTStorageCharges(batch, mutation.entry.key, reservations[i].charges); err != nil {
+			}
+			for _, r := range reservations {
+				if err := stageMQTTStorageCharges(batch, r.entry.key, r.charges); err != nil {
 					return err
 				}
 			}
@@ -3457,8 +3663,15 @@ func (e *channelEntry) stageCommitRows(batch *engine.Batch, rows []messageRow, c
 	if err := e.stageMessageRows(context.Background(), batch, rows); err != nil {
 		return toChannelError(err)
 	}
+	var keyScratch *[keyScratchBufSize]byte
+	if checkpoint != nil || len(proposals) > 0 || len(entries) > 0 {
+		keyScratch = borrowKeyScratch()
+		defer releaseKeyScratch(keyScratch)
+	}
 	if checkpoint != nil {
-		if err := batch.Set(encodeCheckpointKey(e.key), encodeCheckpoint(*checkpoint)); err != nil {
+		cpKey := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDCheckpoint)
+		var cpVal [24]byte
+		if err := batch.Set(cpKey, putCheckpoint(&cpVal, *checkpoint)); err != nil {
 			return toChannelError(err)
 		}
 	}
@@ -3468,11 +3681,16 @@ func (e *channelEntry) stageCommitRows(batch *engine.Batch, rows []messageRow, c
 		}
 	}
 	for _, proposal := range proposals {
-		value := encodeDurableProposalRecord(proposal)
-		if err := batch.Set(encodeProposalByLastKey(e.key, proposal.manifest.LastOffset), value); err != nil {
+		var propVal [durableProposalRecordSize]byte
+		value := putDurableProposalRecord(&propVal, proposal)
+		lastKey := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDProposalByLast)
+		lastKey = keycodec.AppendUint64(lastKey, proposal.manifest.LastOffset)
+		if err := batch.Set(lastKey, value); err != nil {
 			return toChannelError(err)
 		}
-		if err := batch.Set(encodeProposalByCommandKey(e.key, proposal.manifest.CommandID), value); err != nil {
+		cmdKey := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDProposalByCommand)
+		cmdKey = append(cmdKey, proposal.manifest.CommandID[:]...)
+		if err := batch.Set(cmdKey, value); err != nil {
 			return toChannelError(err)
 		}
 	}
@@ -3480,11 +3698,14 @@ func (e *channelEntry) stageCommitRows(batch *engine.Batch, rows []messageRow, c
 		if len(entries) != len(rows) {
 			return channel.ErrCorruptState
 		}
+		var entryVal [durableEntryIdentitySize]byte
 		for index, entry := range entries {
 			if entry.Index != rows[index].MessageSeq {
 				return channel.ErrCorruptState
 			}
-			if err := batch.Set(encodeEntryIdentityKey(e.key, entry.Index), encodeDurableEntryIdentity(entry)); err != nil {
+			entryKey := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDEntryIdentity)
+			entryKey = keycodec.AppendUint64(entryKey, entry.Index)
+			if err := batch.Set(entryKey, putDurableEntryIdentity(&entryVal, entry)); err != nil {
 				return toChannelError(err)
 			}
 		}

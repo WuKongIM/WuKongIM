@@ -1,8 +1,9 @@
 package state
 
 import (
+	"cmp"
 	"reflect"
-	"sort"
+	"slices"
 )
 
 const (
@@ -135,7 +136,7 @@ func (s ClusterState) PresenceParticipants() ([]Node, error) {
 		}
 		out = append(out, node)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
+	slices.SortFunc(out, func(a, b Node) int { return cmp.Compare(a.NodeID, b.NodeID) })
 	return out, nil
 }
 
@@ -225,11 +226,11 @@ func (s ClusterState) PresenceAdmissionBasis() *PresenceBasis {
 	b := &PresenceBasis{Members: make([]PresenceMember, 0, len(s.Nodes)), Controllers: append([]ControllerVoter(nil), s.Controllers...)}
 	for _, n := range s.Nodes {
 		roles := append([]NodeRole(nil), n.Roles...)
-		sort.Slice(roles, func(i, j int) bool { return roles[i] < roles[j] })
+		slices.Sort(roles)
 		b.Members = append(b.Members, PresenceMember{NodeID: n.NodeID, Addr: n.Addr, JoinState: n.JoinState, Roles: roles})
 	}
-	sort.Slice(b.Members, func(i, j int) bool { return b.Members[i].NodeID < b.Members[j].NodeID })
-	sort.Slice(b.Controllers, func(i, j int) bool { return b.Controllers[i].NodeID < b.Controllers[j].NodeID })
+	slices.SortFunc(b.Members, func(a, b PresenceMember) int { return cmp.Compare(a.NodeID, b.NodeID) })
+	slices.SortFunc(b.Controllers, func(a, b ControllerVoter) int { return cmp.Compare(a.NodeID, b.NodeID) })
 	if s.Presence != nil {
 		b.RosterRevision = s.Presence.RosterRevision
 		b.OwnerSetEpoch = s.Presence.OwnerSet.Epoch

@@ -32,7 +32,8 @@ func EncodeExchangeBatch(batch ExchangeBatch) ([]byte, error) {
 	if batch.Version != ExchangeVersion || !batch.Priority.Valid() || len(batch.Items) == 0 || len(batch.Items) > MaxExchangeBatchItems {
 		return nil, ch.ErrInvalidConfig
 	}
-	buf := appendCodecUvarint(nil, uint64(batch.Version))
+	buf := make([]byte, 0, estimateExchangeBatchSize(batch))
+	buf = appendCodecUvarint(buf, uint64(batch.Version))
 	buf = append(buf, byte(batch.Priority))
 	buf = appendCodecUvarint(buf, uint64(len(batch.Items)))
 	for _, item := range batch.Items {
@@ -177,7 +178,8 @@ func EncodeExchangeBatchResult(result ExchangeBatchResult) ([]byte, error) {
 	if result.Version != ExchangeVersion || len(result.Items) == 0 || len(result.Items) > MaxExchangeBatchItems {
 		return nil, ch.ErrInvalidConfig
 	}
-	buf := appendCodecUvarint(nil, uint64(result.Version))
+	buf := make([]byte, 0, estimateExchangeBatchResultSize(result))
+	buf = appendCodecUvarint(buf, uint64(result.Version))
 	buf = appendCodecUvarint(buf, uint64(len(result.Items)))
 	for _, item := range result.Items {
 		if item.RequestID == 0 || len(item.Probe.Entries) > maxRecoveryProbeIndexes ||
@@ -750,4 +752,75 @@ func (c *exchangeCursor) records() ([]ch.Record, bool) {
 		okCount = okCount && okID && okIndex && okEpoch && okSetting && okFrom && okClient && okTimestamp && okSync && okRedDot && okExpire && okPayload && okMetadata && okSize
 	}
 	return records, okCount && validProposalRecords(records, MaxExchangeBatchBytes)
+}
+
+const (
+	encodedManifestEstimateBytes = 128
+	encodedEntryEstimateBytes    = 128
+)
+
+func estimateRecordsSize(records []ch.Record) int {
+	size := 4
+	for i := range records {
+		r := &records[i]
+		size += 56 + len(r.FromUID) + len(r.ClientMsgNo) + len(r.Payload) + len(r.PublicationMetadata)
+	}
+	return size
+}
+
+func estimateExchangeBatchSize(batch ExchangeBatch) int {
+	size := 16
+	for i := range batch.Items {
+		item := &batch.Items[i]
+		size += 16
+		switch item.Kind {
+		case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
+			if item.Replicate != nil {
+				r := item.Replicate
+				size += 48 + len(r.ChannelKey) + len(r.ChannelID.ID) + encodedManifestEstimateBytes + estimateRecordsSize(r.Records)
+				if r.Writer != (AuthorityID{}) {
+					size += 30
+				}
+			}
+		case ExchangeProbe:
+			if item.Probe != nil {
+				p := item.Probe
+				size += 48 + len(p.ChannelKey) + len(p.ChannelID.ID) + len(p.Indexes)*10
+				if p.Promise != (AuthorityID{}) {
+					size += 30
+				}
+			}
+		case ExchangeFetch:
+			if item.Fetch != nil {
+				f := item.Fetch
+				size += 64 + len(f.ChannelKey) + len(f.ChannelID.ID) + encodedManifestEstimateBytes + 2*encodedEntryEstimateBytes
+			}
+		}
+		if size >= MaxExchangeBatchBytes {
+			return MaxExchangeBatchBytes
+		}
+	}
+	return size
+}
+
+func estimateExchangeBatchResultSize(result ExchangeBatchResult) int {
+	size := 16
+	for i := range result.Items {
+		item := &result.Items[i]
+		// Funding + ReplicateResult + ProbeResult + FetchResult fixed headers & manifests/states.
+		size += 96 +
+			len(item.Funding.Proof.ChannelKey) + len(item.Funding.Proof.ChannelID.ID) + encodedManifestEstimateBytes +
+			len(item.Replicate.Proof.ChannelKey) + len(item.Replicate.Proof.ChannelID.ID) + encodedManifestEstimateBytes +
+			len(item.Probe.Proof.ChannelKey) + len(item.Probe.Proof.ChannelID.ID) + len(item.Probe.Proof.Indexes)*10 +
+			encodedManifestEstimateBytes + encodedEntryEstimateBytes + len(item.Probe.Entries)*(encodedEntryEstimateBytes+12) +
+			len(item.Fetch.Proof.ChannelKey) + len(item.Fetch.Proof.ChannelID.ID) +
+			2*encodedManifestEstimateBytes + 3*encodedEntryEstimateBytes
+		for j := range item.Fetch.Proposals {
+			size += encodedManifestEstimateBytes + estimateRecordsSize(item.Fetch.Proposals[j].Records)
+		}
+		if size >= MaxExchangeBatchBytes {
+			return MaxExchangeBatchBytes
+		}
+	}
+	return size
 }

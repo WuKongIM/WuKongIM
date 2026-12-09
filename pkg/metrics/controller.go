@@ -58,6 +58,8 @@ type ControllerMetrics struct {
 	stateRevision          prometheus.Gauge
 	leaderPresent          prometheus.Gauge
 	applyGap               *prometheus.GaugeVec
+	applyGapOnce           sync.Once
+	applyGapCurrentGauge   prometheus.Gauge
 	raftStepDepth          prometheus.Gauge
 	raftStepCapacity       prometheus.Gauge
 	raftStepEnqueue        *prometheus.HistogramVec
@@ -451,7 +453,10 @@ func (m *ControllerMetrics) SetApplyGap(gap uint64) {
 	if m == nil {
 		return
 	}
-	m.applyGap.WithLabelValues("current").Set(float64(gap))
+	m.applyGapOnce.Do(func() {
+		m.applyGapCurrentGauge = m.applyGap.WithLabelValues("current")
+	})
+	m.applyGapCurrentGauge.Set(float64(gap))
 }
 
 func (m *ControllerMetrics) SetControllerRaftStepQueue(depth int, capacity int) {

@@ -60,6 +60,37 @@ type ChannelAppendMetrics struct {
 	postCommitHandoffCapGauge     prometheus.Gauge
 	postCommitRetryQueueGauge     prometheus.Gauge
 	postCommitRetryContendedGauge prometheus.Gauge
+
+	hotSeriesMu          sync.RWMutex
+	routerSeries         map[[2]string]*channelAppendRouterSeries
+	localAdmissionSeries map[string]*channelAppendLocalAdmissionSeries
+	effectSeries         map[[2]string]*channelAppendEffectSeries
+	effectPoolStage      map[string]*channelAppendEffectPoolStageSeries
+	effectPoolSubmitMap  map[[2]string]prometheus.Counter
+}
+
+type channelAppendRouterSeries struct {
+	total        prometheus.Counter
+	duration     prometheus.Observer
+	items        prometheus.Observer
+	itemDuration prometheus.Observer
+}
+
+type channelAppendLocalAdmissionSeries struct {
+	total prometheus.Counter
+	items prometheus.Observer
+}
+
+type channelAppendEffectSeries struct {
+	total    prometheus.Counter
+	duration prometheus.Observer
+	items    prometheus.Observer
+}
+
+type channelAppendEffectPoolStageSeries struct {
+	inflight  prometheus.Gauge
+	cap       prometheus.Gauge
+	saturated prometheus.Gauge
 }
 
 func newChannelAppendMetrics(registry prometheus.Registerer, labels prometheus.Labels) *ChannelAppendMetrics {
@@ -271,16 +302,39 @@ func (m *ChannelAppendMetrics) ObserveRouter(path, result string, items int, dur
 	if items < 0 {
 		items = 0
 	}
-	m.routerTotal.WithLabelValues(path, result).Inc()
-	m.routerDuration.WithLabelValues(path, result).Observe(dur.Seconds())
-	if path == "batch" && items > 0 {
-		histogram := m.routerItemDuration.WithLabelValues(path, result)
-		seconds := dur.Seconds()
+	key := [2]string{path, result}
+	needItemHist := path == "batch" && items > 0
+	m.hotSeriesMu.RLock()
+	s := m.routerSeries[key]
+	m.hotSeriesMu.RUnlock()
+	if s == nil || (needItemHist && s.itemDuration == nil) {
+		m.hotSeriesMu.Lock()
+		if m.routerSeries == nil {
+			m.routerSeries = make(map[[2]string]*channelAppendRouterSeries, 8)
+		}
+		s = m.routerSeries[key]
+		if s == nil {
+			s = &channelAppendRouterSeries{
+				total:    m.routerTotal.WithLabelValues(path, result),
+				duration: m.routerDuration.WithLabelValues(path, result),
+				items:    m.routerItems.WithLabelValues(path, result),
+			}
+			m.routerSeries[key] = s
+		}
+		if needItemHist && s.itemDuration == nil {
+			s.itemDuration = m.routerItemDuration.WithLabelValues(path, result)
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	seconds := dur.Seconds()
+	s.total.Inc()
+	s.duration.Observe(seconds)
+	if needItemHist {
 		for range items {
-			histogram.Observe(seconds)
+			s.itemDuration.Observe(seconds)
 		}
 	}
-	m.routerItems.WithLabelValues(path, result).Observe(float64(items))
+	s.items.Observe(float64(items))
 }
 
 // SetRouterGroupPressure sets shared router group submission pressure.
@@ -310,8 +364,26 @@ func (m *ChannelAppendMetrics) ObserveLocalAdmission(result string, items int) {
 	if items < 0 {
 		items = 0
 	}
-	m.localAdmissionTotal.WithLabelValues(result).Inc()
-	m.localAdmissionItems.WithLabelValues(result).Observe(float64(items))
+	m.hotSeriesMu.RLock()
+	s := m.localAdmissionSeries[result]
+	m.hotSeriesMu.RUnlock()
+	if s == nil {
+		m.hotSeriesMu.Lock()
+		if m.localAdmissionSeries == nil {
+			m.localAdmissionSeries = make(map[string]*channelAppendLocalAdmissionSeries, 8)
+		}
+		s = m.localAdmissionSeries[result]
+		if s == nil {
+			s = &channelAppendLocalAdmissionSeries{
+				total: m.localAdmissionTotal.WithLabelValues(result),
+				items: m.localAdmissionItems.WithLabelValues(result),
+			}
+			m.localAdmissionSeries[result] = s
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	s.total.Inc()
+	s.items.Observe(float64(items))
 }
 
 // SetWriterPressure sets current local writer-group pressure gauges.
@@ -366,16 +438,51 @@ func (m *ChannelAppendMetrics) ObserveEffectPool(stage, result string, inflight 
 	if capacity < 0 {
 		capacity = 0
 	}
-	if result != "released" {
-		m.effectPoolSubmit.WithLabelValues(stage, result).Inc()
+	needSubmit := result != "released"
+	submitKey := [2]string{stage, result}
+	m.hotSeriesMu.RLock()
+	ps := m.effectPoolStage[stage]
+	var submitCounter prometheus.Counter
+	if needSubmit {
+		submitCounter = m.effectPoolSubmitMap[submitKey]
 	}
-	m.effectPoolInflight.WithLabelValues(stage).Set(float64(inflight))
-	m.effectPoolCap.WithLabelValues(stage).Set(float64(capacity))
+	m.hotSeriesMu.RUnlock()
+	if ps == nil || (needSubmit && submitCounter == nil) {
+		m.hotSeriesMu.Lock()
+		if m.effectPoolStage == nil {
+			m.effectPoolStage = make(map[string]*channelAppendEffectPoolStageSeries, 4)
+		}
+		ps = m.effectPoolStage[stage]
+		if ps == nil {
+			ps = &channelAppendEffectPoolStageSeries{
+				inflight:  m.effectPoolInflight.WithLabelValues(stage),
+				cap:       m.effectPoolCap.WithLabelValues(stage),
+				saturated: m.effectPoolSaturated.WithLabelValues(stage),
+			}
+			m.effectPoolStage[stage] = ps
+		}
+		if needSubmit {
+			if m.effectPoolSubmitMap == nil {
+				m.effectPoolSubmitMap = make(map[[2]string]prometheus.Counter, 8)
+			}
+			submitCounter = m.effectPoolSubmitMap[submitKey]
+			if submitCounter == nil {
+				submitCounter = m.effectPoolSubmit.WithLabelValues(stage, result)
+				m.effectPoolSubmitMap[submitKey] = submitCounter
+			}
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	if needSubmit {
+		submitCounter.Inc()
+	}
+	ps.inflight.Set(float64(inflight))
+	ps.cap.Set(float64(capacity))
 	if saturated {
-		m.effectPoolSaturated.WithLabelValues(stage).Set(1)
+		ps.saturated.Set(1)
 		return
 	}
-	m.effectPoolSaturated.WithLabelValues(stage).Set(0)
+	ps.saturated.Set(0)
 }
 
 // ObserveEffect records one asynchronous channel append effect.
@@ -389,9 +496,29 @@ func (m *ChannelAppendMetrics) ObserveEffect(stage, result string, items int, du
 	if stage == "post_commit" {
 		result = normalizeChannelAppendPostCommitResult(result)
 	}
-	m.effectTotal.WithLabelValues(stage, result).Inc()
-	m.effectDuration.WithLabelValues(stage, result).Observe(dur.Seconds())
-	m.effectItems.WithLabelValues(stage, result).Observe(float64(items))
+	key := [2]string{stage, result}
+	m.hotSeriesMu.RLock()
+	s := m.effectSeries[key]
+	m.hotSeriesMu.RUnlock()
+	if s == nil {
+		m.hotSeriesMu.Lock()
+		if m.effectSeries == nil {
+			m.effectSeries = make(map[[2]string]*channelAppendEffectSeries, 16)
+		}
+		s = m.effectSeries[key]
+		if s == nil {
+			s = &channelAppendEffectSeries{
+				total:    m.effectTotal.WithLabelValues(stage, result),
+				duration: m.effectDuration.WithLabelValues(stage, result),
+				items:    m.effectItems.WithLabelValues(stage, result),
+			}
+			m.effectSeries[key] = s
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	s.total.Inc()
+	s.duration.Observe(dur.Seconds())
+	s.items.Observe(float64(items))
 }
 
 func normalizeChannelAppendPostCommitResult(result string) string {

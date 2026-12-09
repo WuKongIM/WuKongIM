@@ -99,9 +99,16 @@ type Context struct {
 	TransportCloser TransportCloser
 }
 
+type frameMetaWriter interface {
+	WriteFrameWithMeta(frame.Frame, session.OutboundMeta) error
+}
+
 func (ctx *Context) WriteFrame(f frame.Frame) error {
 	if ctx == nil || ctx.Session == nil {
 		return session.ErrSessionClosed
+	}
+	if w, ok := ctx.Session.(frameMetaWriter); ok {
+		return w.WriteFrameWithMeta(f, session.OutboundMeta{ReplyToken: ctx.ReplyToken})
 	}
 	return ctx.Session.WriteFrame(f, session.WithReplyToken(ctx.ReplyToken))
 }

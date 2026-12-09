@@ -1,6 +1,9 @@
 package state
 
-import "sort"
+import (
+	"cmp"
+	"slices"
+)
 
 // Normalize applies deterministic defaults and ordering to a cluster state.
 func (s *ClusterState) Normalize() {
@@ -27,16 +30,16 @@ func (s *ClusterState) Normalize() {
 		if s.Nodes[i].CapacityWeight == 0 {
 			s.Nodes[i].CapacityWeight = 1
 		}
-		sort.Slice(s.Nodes[i].Roles, func(a, b int) bool { return s.Nodes[i].Roles[a] < s.Nodes[i].Roles[b] })
+		slices.Sort(s.Nodes[i].Roles)
 	}
 	for i := range s.Slots {
-		sort.Slice(s.Slots[i].DesiredPeers, func(a, b int) bool { return s.Slots[i].DesiredPeers[a] < s.Slots[i].DesiredPeers[b] })
+		slices.Sort(s.Slots[i].DesiredPeers)
 	}
-	sort.Slice(s.NodeHealthReports, func(i, j int) bool { return s.NodeHealthReports[i].NodeID < s.NodeHealthReports[j].NodeID })
+	slices.SortFunc(s.NodeHealthReports, func(a, b NodeHealthReport) int { return cmp.Compare(a.NodeID, b.NodeID) })
 	for i := range s.Tasks {
-		sort.Slice(s.Tasks[i].TargetPeers, func(a, b int) bool { return s.Tasks[i].TargetPeers[a] < s.Tasks[i].TargetPeers[b] })
-		sort.Slice(s.Tasks[i].ObservedVoters, func(a, b int) bool { return s.Tasks[i].ObservedVoters[a] < s.Tasks[i].ObservedVoters[b] })
-		sort.Slice(s.Tasks[i].ObservedLearners, func(a, b int) bool { return s.Tasks[i].ObservedLearners[a] < s.Tasks[i].ObservedLearners[b] })
+		slices.Sort(s.Tasks[i].TargetPeers)
+		slices.Sort(s.Tasks[i].ObservedVoters)
+		slices.Sort(s.Tasks[i].ObservedLearners)
 		normalizeTaskProgress(&s.Tasks[i])
 	}
 	if s.ScheduledBackup != nil {
@@ -47,9 +50,8 @@ func (s *ClusterState) Normalize() {
 			if s.ScheduledBackup.ActiveBackup.Slots == nil {
 				s.ScheduledBackup.ActiveBackup.Slots = []BackupSlotProgress{}
 			}
-			sort.Slice(s.ScheduledBackup.ActiveBackup.Slots, func(i, j int) bool {
-				return s.ScheduledBackup.ActiveBackup.Slots[i].HashSlot <
-					s.ScheduledBackup.ActiveBackup.Slots[j].HashSlot
+			slices.SortFunc(s.ScheduledBackup.ActiveBackup.Slots, func(a, b BackupSlotProgress) int {
+				return cmp.Compare(a.HashSlot, b.HashSlot)
 			})
 		}
 		if s.ScheduledBackup.ActiveRestore != nil {
@@ -57,14 +59,10 @@ func (s *ClusterState) Normalize() {
 				s.ScheduledBackup.ActiveRestore.Slots = []RestoreSlotProgress{}
 			}
 			for i := range s.ScheduledBackup.ActiveRestore.Slots {
-				sort.Slice(s.ScheduledBackup.ActiveRestore.Slots[i].ReplicaNodeIDs, func(a, b int) bool {
-					return s.ScheduledBackup.ActiveRestore.Slots[i].ReplicaNodeIDs[a] <
-						s.ScheduledBackup.ActiveRestore.Slots[i].ReplicaNodeIDs[b]
-				})
+				slices.Sort(s.ScheduledBackup.ActiveRestore.Slots[i].ReplicaNodeIDs)
 			}
-			sort.Slice(s.ScheduledBackup.ActiveRestore.Slots, func(i, j int) bool {
-				return s.ScheduledBackup.ActiveRestore.Slots[i].HashSlot <
-					s.ScheduledBackup.ActiveRestore.Slots[j].HashSlot
+			slices.SortFunc(s.ScheduledBackup.ActiveRestore.Slots, func(a, b RestoreSlotProgress) int {
+				return cmp.Compare(a.HashSlot, b.HashSlot)
 			})
 		}
 	}
@@ -72,32 +70,32 @@ func (s *ClusterState) Normalize() {
 		if s.OpsMCP.Credentials == nil {
 			s.OpsMCP.Credentials = []OpsMCPCredential{}
 		}
-		sort.Slice(s.OpsMCP.Credentials, func(i, j int) bool {
-			return s.OpsMCP.Credentials[i].ID < s.OpsMCP.Credentials[j].ID
+		slices.SortFunc(s.OpsMCP.Credentials, func(a, b OpsMCPCredential) int {
+			return cmp.Compare(a.ID, b.ID)
 		})
 	}
 	if s.Presence != nil {
-		sort.Slice(s.Presence.OwnerSet.Owners, func(i, j int) bool {
-			return s.Presence.OwnerSet.Owners[i].NodeID < s.Presence.OwnerSet.Owners[j].NodeID
+		slices.SortFunc(s.Presence.OwnerSet.Owners, func(a, b PresenceOwner) int {
+			return cmp.Compare(a.NodeID, b.NodeID)
 		})
-		sort.Slice(s.Presence.Generations, func(i, j int) bool {
-			return s.Presence.Generations[i].Fence.HashSlot < s.Presence.Generations[j].Fence.HashSlot
+		slices.SortFunc(s.Presence.Generations, func(a, b PresenceGeneration) int {
+			return cmp.Compare(a.Fence.HashSlot, b.Fence.HashSlot)
 		})
 	}
-	sort.Slice(s.Controllers, func(i, j int) bool { return s.Controllers[i].NodeID < s.Controllers[j].NodeID })
-	sort.Slice(s.Nodes, func(i, j int) bool { return s.Nodes[i].NodeID < s.Nodes[j].NodeID })
-	sort.Slice(s.Slots, func(i, j int) bool { return s.Slots[i].SlotID < s.Slots[j].SlotID })
-	sort.Slice(s.HashSlots.Ranges, func(i, j int) bool {
-		if s.HashSlots.Ranges[i].From == s.HashSlots.Ranges[j].From {
-			return s.HashSlots.Ranges[i].To < s.HashSlots.Ranges[j].To
+	slices.SortFunc(s.Controllers, func(a, b ControllerVoter) int { return cmp.Compare(a.NodeID, b.NodeID) })
+	slices.SortFunc(s.Nodes, func(a, b Node) int { return cmp.Compare(a.NodeID, b.NodeID) })
+	slices.SortFunc(s.Slots, func(a, b SlotAssignment) int { return cmp.Compare(a.SlotID, b.SlotID) })
+	slices.SortFunc(s.HashSlots.Ranges, func(a, b HashSlotRange) int {
+		if c := cmp.Compare(a.From, b.From); c != 0 {
+			return c
 		}
-		return s.HashSlots.Ranges[i].From < s.HashSlots.Ranges[j].From
+		return cmp.Compare(a.To, b.To)
 	})
-	sort.Slice(s.Tasks, func(i, j int) bool {
-		if s.Tasks[i].SlotID == s.Tasks[j].SlotID {
-			return s.Tasks[i].TaskID < s.Tasks[j].TaskID
+	slices.SortFunc(s.Tasks, func(a, b ReconcileTask) int {
+		if c := cmp.Compare(a.SlotID, b.SlotID); c != 0 {
+			return c
 		}
-		return s.Tasks[i].SlotID < s.Tasks[j].SlotID
+		return cmp.Compare(a.TaskID, b.TaskID)
 	})
 }
 
@@ -160,8 +158,8 @@ func normalizeTaskProgress(task *ReconcileTask) {
 			task.ParticipantProgress = append(task.ParticipantProgress, TaskParticipantProgress{NodeID: peerID, Status: TaskParticipantStatusPending})
 		}
 	}
-	sort.Slice(task.ParticipantProgress, func(i, j int) bool {
-		return task.ParticipantProgress[i].NodeID < task.ParticipantProgress[j].NodeID
+	slices.SortFunc(task.ParticipantProgress, func(a, b TaskParticipantProgress) int {
+		return cmp.Compare(a.NodeID, b.NodeID)
 	})
 }
 
