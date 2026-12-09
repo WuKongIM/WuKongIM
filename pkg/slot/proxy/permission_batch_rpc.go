@@ -126,9 +126,9 @@ func permissionMetadataErrorResults(results []PermissionMetadataReadResult, err 
 	return results
 }
 
-func (s *Store) readPermissionMetadataGroup(ctx context.Context, slotID multiraft.SlotID, reads []PermissionMetadataRead) ([]PermissionMetadataReadResult, error) {
+func (s *Store) readPermissionMetadataGroup(ctx context.Context, slotID multiraft.SlotID, reads []PermissionMetadataRead, readOnly bool) ([]PermissionMetadataReadResult, error) {
 	if s.shouldServeSlotLocally(slotID) {
-		return s.readPermissionMetadataLocal(ctx, slotID, reads)
+		return s.readPermissionMetadataLocalMode(ctx, slotID, reads, readOnly)
 	}
 	payload, err := encodePermissionBatchRPCRequest(permissionBatchRPCRequest{SlotID: uint64(slotID), Reads: reads})
 	if err != nil {
@@ -155,7 +155,7 @@ func (s *Store) handlePermissionBatchRPC(ctx context.Context, body []byte) ([]by
 	}); handled || err != nil {
 		return statusBody, err
 	}
-	results, err := s.readPermissionMetadataLocal(ctx, slotID, req.Reads)
+	results, err := s.readPermissionMetadataLocalMode(ctx, slotID, req.Reads, true)
 	if err != nil {
 		return nil, err
 	}
@@ -163,6 +163,10 @@ func (s *Store) handlePermissionBatchRPC(ctx context.Context, body []byte) ([]by
 }
 
 func (s *Store) readPermissionMetadataLocal(ctx context.Context, slotID multiraft.SlotID, reads []PermissionMetadataRead) ([]PermissionMetadataReadResult, error) {
+	return s.readPermissionMetadataLocalMode(ctx, slotID, reads, false)
+}
+
+func (s *Store) readPermissionMetadataLocalMode(ctx context.Context, slotID multiraft.SlotID, reads []PermissionMetadataRead, readOnly bool) ([]PermissionMetadataReadResult, error) {
 	// Compound routing facts are usable only while their serving ownership stays
 	// unchanged. Ordinary permission-only reads retain their existing contract.
 	compound := permissionReadsIncludeRuntime(reads)
@@ -203,7 +207,15 @@ func (s *Store) readPermissionMetadataLocal(ctx context.Context, slotID multiraf
 			results[i].Channel = channel
 			results[i].Found = err == nil
 			if read.Kind == PermissionMetadataReadConversation && channel.Disband == 0 {
-				meta, metaErr := shard.GetChannelRuntimeMeta(ctx, read.ChannelID, read.ChannelType)
+				var (
+					meta    metadb.ChannelRuntimeMeta
+					metaErr error
+				)
+				if readOnly {
+					meta, metaErr = shard.GetChannelRuntimeMetaReadOnly(ctx, read.ChannelID, read.ChannelType)
+				} else {
+					meta, metaErr = shard.GetChannelRuntimeMeta(ctx, read.ChannelID, read.ChannelType)
+				}
 				if metaErr != nil && !errors.Is(metaErr, metadb.ErrNotFound) {
 					return nil, metaErr
 				}

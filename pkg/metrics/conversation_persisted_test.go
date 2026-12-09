@@ -38,3 +38,22 @@ func TestPersistedReadMetricsAccountForRejectedAndFinishedBatches(t *testing.T) 
 	disabled.ObservePersistedReadAdmission("heads", true, 1, 16)
 	disabled.ObservePersistedReadCompletion("heads", "ok", 1, time.Millisecond)
 }
+
+func TestConversationMetricsHotPathZeroAllocs(t *testing.T) {
+	reg := New(1, "node-1")
+	m := reg.Conversation
+	// Warm lazy caches once.
+	m.ObserveDirectoryList("ok", false, time.Millisecond, 100, 100, 0, 0)
+	m.ObserveHydrationBatch("ok", time.Millisecond, 100, 2, 33)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		m.ObservePersistedReadAdmission("heads", true, 1, 16)
+		m.ObservePersistedReadCompletion("heads", "ok", 33, time.Millisecond)
+		m.ObservePersistedReadAdmission("recents", true, 1, 16)
+		m.ObservePersistedReadCompletion("recents", "ok", 33, time.Millisecond)
+		m.ObserveDirectoryList("ok", false, time.Millisecond, 100, 100, 0, 0)
+		m.ObserveHydrationBatch("ok", time.Millisecond, 100, 2, 33)
+		m.ObserveMembershipMutation("ordinary", "upsert", 1)
+	})
+	require.Equal(t, float64(0), allocs, "steady-state ConversationMetrics observations must allocate zero objects")
+}

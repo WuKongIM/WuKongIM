@@ -284,10 +284,10 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 		}
 		if task.fallback || len(task.slots) == 1 {
 			slot := task.slots[0]
-			s.runSingleRemotePermissionSlot(ctx, reads, slot, results)
+			s.runSingleRemotePermissionSlot(ctx, reads, slot, readOnly, results)
 			return
 		}
-		s.runNodeRemotePermissionSlots(ctx, reads, task.nodeID, task.slots, results)
+		s.runNodeRemotePermissionSlots(ctx, reads, task.nodeID, task.slots, readOnly, results)
 	})
 	return results
 }
@@ -317,7 +317,7 @@ func (s *Store) runLocalPermissionSlots(
 			continue
 		}
 		if isNotLeader(err) || isNoLeader(err) {
-			s.runSingleRemotePermissionSlot(ctx, reads, sl, results)
+			s.runSingleRemotePermissionSlot(ctx, reads, sl, readOnly, results)
 			continue
 		}
 		for _, idx := range sl.indices {
@@ -436,13 +436,14 @@ func (s *Store) runSingleRemotePermissionSlot(
 	ctx context.Context,
 	reads []PermissionMetadataRead,
 	slot permissionSlotSlice,
+	readOnly bool,
 	results []PermissionMetadataReadResult,
 ) {
 	slotReads := make([]PermissionMetadataRead, len(slot.indices))
 	for i, idx := range slot.indices {
 		slotReads[i] = reads[idx]
 	}
-	groupResults, err := s.readPermissionMetadataGroup(ctx, slot.slotID, slotReads)
+	groupResults, err := s.readPermissionMetadataGroup(ctx, slot.slotID, slotReads, readOnly)
 	applyPermissionSlotResults(slot.indices, groupResults, err, results)
 }
 
@@ -451,6 +452,7 @@ func (s *Store) runNodeRemotePermissionSlots(
 	reads []PermissionMetadataRead,
 	nodeID multiraft.NodeID,
 	slots []permissionSlotSlice,
+	readOnly bool,
 	results []PermissionMetadataReadResult,
 ) {
 	totalSlotReads := 0
@@ -503,7 +505,7 @@ func (s *Store) runNodeRemotePermissionSlots(
 		// Rolling-upgrade fallback on ErrServiceNotFound, or replica fallback when
 		// the initially observed leader node is unreachable.
 		for i, sl := range slots {
-			groupResults, fbErr := s.readPermissionMetadataGroup(ctx, sl.slotID, reqGroups[i].Reads)
+			groupResults, fbErr := s.readPermissionMetadataGroup(ctx, sl.slotID, reqGroups[i].Reads, readOnly)
 			applyPermissionSlotResults(sl.indices, groupResults, fbErr, results)
 		}
 		return
@@ -550,7 +552,7 @@ func (s *Store) runNodeRemotePermissionSlots(
 			}
 			applyPermissionSlotResults(sl.indices, nil, errors.New(msg), results)
 		case rpcStatusNotLeader, rpcStatusNoLeader, rpcStatusNoSlot:
-			groupResults, fbErr := s.readPermissionMetadataSlotFallback(ctx, sl.slotID, slotReads, multiraft.NodeID(groupReply.LeaderID), nodeID)
+			groupResults, fbErr := s.readPermissionMetadataSlotFallback(ctx, sl.slotID, slotReads, multiraft.NodeID(groupReply.LeaderID), nodeID, readOnly)
 			applyPermissionSlotResults(sl.indices, groupResults, fbErr, results)
 		default:
 			applyPermissionSlotResults(sl.indices, nil, fmt.Errorf("metastore: unexpected node permission batch status %q", groupReply.Status), results)
@@ -564,10 +566,11 @@ func (s *Store) readPermissionMetadataSlotFallback(
 	reads []PermissionMetadataRead,
 	hintLeader multiraft.NodeID,
 	avoidNode multiraft.NodeID,
+	readOnly bool,
 ) ([]PermissionMetadataReadResult, error) {
 	if hintLeader != 0 && hintLeader != avoidNode {
 		if s.cluster.IsLocal(hintLeader) {
-			return s.readPermissionMetadataLocal(ctx, slotID, reads)
+			return s.readPermissionMetadataLocalMode(ctx, slotID, reads, readOnly)
 		}
 		payload, err := encodePermissionBatchRPCRequest(permissionBatchRPCRequest{SlotID: uint64(slotID), Reads: reads})
 		if err != nil {
@@ -586,7 +589,7 @@ func (s *Store) readPermissionMetadataSlotFallback(
 			return nil, ErrReadStaleRoute
 		}
 	}
-	return s.readPermissionMetadataGroup(ctx, slotID, reads)
+	return s.readPermissionMetadataGroup(ctx, slotID, reads, readOnly)
 }
 
 func applyPermissionSlotResults(

@@ -2245,11 +2245,11 @@ func appendSliceHeader(dst []byte, length int, nilSlice bool) []byte {
 }
 
 func readSliceHeader(body []byte, offset int, label string) (bool, int, int, error) {
-	present, next, err := readByte(body, offset, label+" presence")
-	if err != nil {
-		return false, 0, offset, err
+	if offset >= len(body) {
+		return false, 0, offset, fmt.Errorf("channels: short %s presence", label)
 	}
-	offset = next
+	present := body[offset]
+	offset++
 	if present == 0 {
 		return true, 0, offset, nil
 	}
@@ -2276,11 +2276,11 @@ func appendOptionalBytes(dst []byte, value []byte) []byte {
 }
 
 func readOptionalBytes(body []byte, offset int, label string) ([]byte, int, error) {
-	present, next, err := readByte(body, offset, label+" presence")
-	if err != nil {
-		return nil, offset, err
+	if offset >= len(body) {
+		return nil, offset, fmt.Errorf("channels: short %s presence", label)
 	}
-	offset = next
+	present := body[offset]
+	offset++
 	if present == 0 {
 		return nil, offset, nil
 	}

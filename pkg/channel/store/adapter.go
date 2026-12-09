@@ -130,6 +130,22 @@ type PersistedHeadBatchReader interface {
 	ReadPersistedHeads(ctx context.Context, reqs []PersistedHeadRequest, out []PersistedHeadResult, hits []bool, itemErrs []error) error
 }
 
+// PersistedMessageBatchRequest describes one persisted range scan inside
+// PersistedMessageBatchReader.
+type PersistedMessageBatchRequest struct {
+	ID              ch.ChannelID
+	MinRetentionSeq uint64
+	Request         ReadCommittedRequest
+}
+
+// PersistedMessageBatchReader is an optional Factory port that executes a batch
+// of warm/active persisted message range scans under one shared storage snapshot
+// and reusable iterator. Callers fall back to ChannelStore for items where
+// hits[i] is false and itemErrs[i] is nil.
+type PersistedMessageBatchReader interface {
+	ReadPersistedMessages(ctx context.Context, reqs []PersistedMessageBatchRequest, maxBatchBytes int, out []ReadCommittedResult, hits []bool, itemErrs []error) (budgetExceeded bool, err error)
+}
+
 // ExactStateLoader reads the exact proposal identity at the durable local
 // frontier. Implementations must take one consistent append/checkpoint view.
 type ExactStateLoader interface {

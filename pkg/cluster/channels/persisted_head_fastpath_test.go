@@ -85,6 +85,88 @@ func TestReadPersistedConversationHeadsUsesFastPathAfterWarmupWithParity(t *test
 	require.Equal(t, cold, warm, "warm fast-path results must match cold fallback bit-for-bit")
 }
 
+func TestReadPersistedMessagesUsesFastPathAfterWarmupWithParity(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	seedFactory := channelstore.NewMessageDBFactory(dir)
+
+	ids := []ch.ChannelID{
+		{ID: "empty-sync-conv", Type: 2},
+		{ID: "reverse-sync-conv", Type: 2},
+		{ID: "forward-sync-conv", Type: 2},
+		{ID: "synconce-sync-conv", Type: 2},
+	}
+	seed := func(id ch.ChannelID, recs []ch.Record) {
+		s, err := seedFactory.ChannelStore(ch.ChannelKeyForID(id), id)
+		require.NoError(t, err)
+		_, err = s.AppendLeader(ctx, channelstore.AppendLeaderRequest{Records: recs})
+		require.NoError(t, err)
+		require.NoError(t, s.Close())
+	}
+	seed(ids[1], []ch.Record{
+		{ID: 101, FromUID: "u1", ClientMsgNo: "r1", Payload: []byte("m1")},
+		{ID: 102, FromUID: "u1", ClientMsgNo: "r2", Payload: []byte("m2")},
+		{ID: 103, FromUID: "u2", ClientMsgNo: "r3", Payload: []byte("m3")},
+	})
+	seed(ids[2], []ch.Record{
+		{ID: 201, FromUID: "u1", ClientMsgNo: "f1", Payload: []byte("f1")},
+		{ID: 202, FromUID: "u1", ClientMsgNo: "f2", Payload: []byte("f2")},
+		{ID: 203, FromUID: "u1", ClientMsgNo: "f3", Payload: []byte("f3")},
+	})
+	seed(ids[3], []ch.Record{
+		{ID: 301, FromUID: "u1", ClientMsgNo: "s1", Payload: []byte("ord")},
+		{ID: 302, FromUID: "sys", ClientMsgNo: "s2", SyncOnce: true, Payload: []byte("sync")},
+	})
+	require.NoError(t, seedFactory.Close())
+
+	// Reopen cold so Pass 1 warms every channel via ChannelStore fallback.
+	baseFactory := channelstore.NewMessageDBFactory(dir)
+	t.Cleanup(func() { require.NoError(t, baseFactory.Close()) })
+	factory := &countingPersistedFactory{MessageDBFactory: baseFactory}
+
+	svc, err := NewService(Config{LocalNode: 1, Runtime: &fakeRuntime{}, Store: factory})
+	require.NoError(t, err)
+
+	reqs := []CommittedReadRequest{
+		{
+			CommittedRead: CommittedRead{
+				ChannelID: ids[0],
+				Request:   channelstore.ReadCommittedRequest{FromSeq: 10, Limit: 5, MaxBytes: 1 << 20, Reverse: true},
+			},
+		},
+		{
+			CommittedRead: CommittedRead{
+				ChannelID: ids[1],
+				Request:   channelstore.ReadCommittedRequest{FromSeq: 10, Limit: 2, MaxBytes: 1 << 20, Reverse: true},
+			},
+		},
+		{
+			CommittedRead: CommittedRead{
+				ChannelID: ids[2],
+				Request:   channelstore.ReadCommittedRequest{FromSeq: 1, MinSeq: 2, MaxSeq: 3, Limit: 5, MaxBytes: 1 << 20, Reverse: false},
+			},
+			RetentionThroughSeq: 1,
+		},
+		{
+			CommittedRead: CommittedRead{
+				ChannelID: ids[3],
+				Request:   channelstore.ReadCommittedRequest{FromSeq: 10, Limit: 5, MaxBytes: 1 << 20, Reverse: true},
+			},
+		},
+	}
+
+	// Pass 1 (cold): all channels start cold -> warms all channels via ChannelStore fallback.
+	cold := svc.readSelectedMessageBatch(ctx, reqs, true)
+	require.Len(t, cold, len(reqs))
+	require.Equal(t, len(reqs), factory.channelStoreCalls, "cold pass should warm all channels through ChannelStore")
+
+	// Pass 2 (warm): every channel (including empty and SyncOnce) hits batched persisted scan (0 ChannelStore calls).
+	factory.channelStoreCalls = 0
+	warm := svc.readSelectedMessageBatch(ctx, reqs, true)
+	require.Equal(t, 0, factory.channelStoreCalls, "warm pass should serve all channels via batched persisted reader")
+	require.Equal(t, cold, warm, "warm batched persisted scan must match cold fallback bit-for-bit")
+}
+
 func BenchmarkReadPersistedConversationHeads100(b *testing.B) {
 	ctx := context.Background()
 	factory := channelstore.NewMessageDBFactory(b.TempDir())

@@ -559,6 +559,7 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 		return err
 	}
 	boundsUnbounded := false
+	var prevFromUID string
 	for i := range items {
 		if !resolved[i].eligible || out[i].Err != nil || !out[i].Hit {
 			continue
@@ -586,12 +587,16 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 			readErr  error
 		)
 		fromSeq := leo
+		expectedFromUID := prevFromUID
+		if expectedFromUID == "" {
+			expectedFromUID = items[i].SenderUID
+		}
 		if fromSeq < math.MaxUint64 {
 			if !boundsUnbounded {
 				iter.SetBounds(nil, nil)
 				boundsUnbounded = true
 			}
-			row, foundRow, readErr = getMessageRowBySeqWithIterExpected(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, fromSeq, keyBuf)
+			row, foundRow, readErr = getMessageRowBySeqWithIterExpected(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, expectedFromUID, fromSeq, keyBuf)
 			if readErr != nil {
 				out[i] = PersistedHeadBatchOutcome{Err: readErr}
 				continue
@@ -607,7 +612,7 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 		}
 		if !foundRow && fromSeq > 0 && (minSeq == 0 || fromSeq >= minSeq) {
 			boundsUnbounded = false
-			readErr = scanMessageRowsReverseWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, fromSeq, minSeq, ReadOptions{MaxBytes: items[i].MaxMessageBytes}, keyBuf, endBuf, func(candidate messageRow) bool {
+			readErr = scanMessageRowsReverseWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &prevFromUID, fromSeq, minSeq, ReadOptions{MaxBytes: items[i].MaxMessageBytes}, keyBuf, endBuf, func(candidate messageRow) bool {
 				if candidate.FramerFlags&4 == 0 {
 					row = candidate
 					foundRow = true
@@ -621,6 +626,9 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 			}
 		}
 		if foundRow {
+			if row.FromUID != "" {
+				prevFromUID = row.FromUID
+			}
 			out[i].Message = channelMessageFromOwnedRow(row)
 			out[i].Found = true
 		}
@@ -649,4 +657,354 @@ func (e *Engine) ReadPersistedHeadsBatch(ctx context.Context, items []PersistedH
 		}
 	}
 	return nil
+}
+
+// PersistedMessageBatchItem describes one warm/active channel persisted message
+// range scan inside ReadPersistedMessagesBatch.
+type PersistedMessageBatchItem struct {
+	Key             []byte
+	ID              channel.ChannelID
+	MinRetentionSeq uint64
+	FromSeq         uint64
+	MinSeq          uint64
+	MaxSeq          uint64
+	Limit           int
+	MaxBytes        int
+	Reverse         bool
+}
+
+// PersistedMessageBatchOutcome holds one channel's persisted scan result.
+// When Hit is false and Err is nil, the caller falls back to ChannelStore.
+type PersistedMessageBatchOutcome struct {
+	Messages []channel.Message
+	NextSeq  uint64
+	Hit      bool
+	Scanned  bool
+	Err      error
+}
+
+// ReadPersistedMessagesBatch executes a batch of warm/active persisted message
+// scans under one registry lock, one Pebble snapshot, and at most one reusable
+// Pebble iterator via SetBounds. When maxBatchBytes > 0 and cumulative returned
+// payload+publication bytes exceed maxBatchBytes, scanning stops immediately
+// and returns (true, nil). When onMessage is non-nil, emitted messages are
+// streamed directly to onMessage(itemIndex, msg) without allocating an
+// intermediate []channel.Message slice in out[itemIndex].Messages.
+func (db *MessageDB) ReadPersistedMessagesBatch(
+	ctx context.Context,
+	items []PersistedMessageBatchItem,
+	maxBatchBytes int,
+	out []PersistedMessageBatchOutcome,
+	onMessage func(index int, msg channel.Message),
+) (bool, error) {
+	if len(items) == 0 {
+		return false, nil
+	}
+	if len(out) < len(items) {
+		return false, dberrors.ErrInvalidArgument
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if db == nil || db.registry == nil {
+		return false, dberrors.ErrClosed
+	}
+	if err := db.beginUse(); err != nil {
+		return false, err
+	}
+	defer db.endUse()
+
+	retGen, retCacheable := db.retentionReadGeneration()
+	if !retCacheable {
+		return false, nil
+	}
+
+	var resolvedBuf [64]persistedBatchResolved
+	var resolved []persistedBatchResolved
+	if len(items) <= len(resolvedBuf) {
+		resolved = resolvedBuf[:len(items)]
+	} else {
+		resolved = make([]persistedBatchResolved, len(items))
+	}
+
+	r := db.registry
+	r.mu.Lock()
+	if r.closed || r.closing.Load() || db.engine == nil {
+		r.mu.Unlock()
+		return false, dberrors.ErrClosed
+	}
+	anyEligible := false
+	for i := range items {
+		item := &items[i]
+		if len(item.Key) == 0 {
+			out[i].Err = dberrors.ErrInvalidArgument
+			continue
+		}
+		targetID := ChannelID{ID: item.ID.ID, Type: item.ID.Type}
+		var (
+			chanKey  ChannelKey
+			keyCache *appendKeyCache
+			loaded   bool
+			leo      uint64
+			ret      *retentionReadState
+		)
+		if entry := r.entries[ChannelKey(item.Key)]; entry != nil {
+			if entry.id != targetID {
+				out[i].Err = dberrors.ErrConflict
+				continue
+			}
+			chanKey = entry.key
+			keyCache = entry.appendKeyCache
+			loaded = entry.loaded.Load()
+			leo = entry.leo.Load()
+			ret = entry.retentionRead.Load()
+		} else if warm := r.warmEntries[ChannelKey(item.Key)]; warm != nil {
+			if warm.state.id != targetID {
+				r.removeWarmLocked(warm)
+				continue
+			}
+			r.warmOrder.moveToBack(warm)
+			chanKey = warm.state.key
+			keyCache = warm.state.appendKeyCache
+			loaded = warm.state.loaded
+			leo = warm.state.leo
+			ret = warm.state.retentionRead
+		}
+		if !loaded || keyCache == nil || ret == nil || ret.generation != retGen {
+			continue
+		}
+		resolved[i] = persistedBatchResolved{
+			key:       chanKey,
+			channelID: item.ID.ID,
+			keyCache:  keyCache,
+			leo:       leo,
+			retention: ret.state,
+			eligible:  true,
+		}
+		anyEligible = true
+	}
+	r.mu.Unlock()
+
+	if !anyEligible {
+		return false, nil
+	}
+	if curGen, idle := db.retentionReadGeneration(); !idle || curGen != retGen {
+		return false, nil
+	}
+
+	needSnapshot := false
+	for i := range resolved {
+		if resolved[i].eligible && resolved[i].leo > 0 {
+			needSnapshot = true
+			break
+		}
+	}
+
+	var (
+		snap       *engine.Snapshot
+		sharedIter *engine.Iter
+		keyBuf     *[keyScratchBufSize]byte
+		endBuf     *[keyScratchBufSize]byte
+	)
+	if needSnapshot {
+		var err error
+		snap, err = db.engine.NewSnapshot()
+		if err != nil {
+			return false, err
+		}
+		defer snap.Close()
+		keyBuf = borrowKeyScratch()
+		defer releaseKeyScratch(keyBuf)
+		endBuf = borrowKeyScratch()
+		defer releaseKeyScratch(endBuf)
+		defer func() {
+			if sharedIter != nil {
+				_ = sharedIter.Close()
+			}
+		}()
+	}
+
+	ensureSharedIter := func() (*engine.Iter, error) {
+		if sharedIter != nil {
+			return sharedIter, nil
+		}
+		iter, err := snap.NewIter(engine.Span{}, engine.IterOptions{})
+		if err != nil {
+			return nil, err
+		}
+		sharedIter = iter
+		return sharedIter, nil
+	}
+
+	batchUsedBytes := 0
+	var prevFromUID string
+	for i := range items {
+		if !resolved[i].eligible {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		item := &items[i]
+		resEntry := &resolved[i]
+		committed := resEntry.leo
+
+		retentionThrough := item.MinRetentionSeq
+		if resEntry.retention.LocalRetentionThroughSeq > retentionThrough {
+			retentionThrough = resEntry.retention.LocalRetentionThroughSeq
+		}
+		nextRet := retentionThrough
+		if nextRet != ^uint64(0) {
+			nextRet++
+		}
+		minSeq := item.MinSeq
+		if nextRet > minSeq {
+			minSeq = nextRet
+		}
+		maxSeq := item.MaxSeq
+		if maxSeq == 0 || maxSeq > committed {
+			maxSeq = committed
+		}
+		fromSeq := item.FromSeq
+		if !item.Reverse && fromSeq > committed {
+			out[i] = PersistedMessageBatchOutcome{NextSeq: fromSeq, Hit: true}
+			continue
+		}
+		if item.Reverse && fromSeq > committed {
+			fromSeq = committed
+		}
+		if committed == 0 {
+			out[i] = PersistedMessageBatchOutcome{NextSeq: fromSeq, Hit: true}
+			continue
+		}
+		readFrom := fromSeq
+		if !item.Reverse && minSeq > 0 && readFrom < minSeq {
+			readFrom = minSeq
+		}
+		if item.Reverse && minSeq > 0 && readFrom < minSeq {
+			out[i] = PersistedMessageBatchOutcome{NextSeq: readFrom, Hit: true}
+			continue
+		}
+		if !item.Reverse && maxSeq > 0 && minSeq > 0 && maxSeq < minSeq {
+			out[i] = PersistedMessageBatchOutcome{NextSeq: readFrom, Hit: true}
+			continue
+		}
+
+		iter, err := ensureSharedIter()
+		if err != nil {
+			return false, err
+		}
+		var msgs []channel.Message
+		if onMessage == nil {
+			capHint := 16
+			if item.Limit > 0 && item.Limit < capHint {
+				capHint = item.Limit
+			}
+			msgs = make([]channel.Message, 0, capHint)
+		}
+		next := readFrom
+		budgetExceeded := false
+		var rowPrefix []byte
+		if resEntry.keyCache != nil {
+			rowPrefix = resEntry.keyCache.rowPrefix
+		}
+		opts := ReadOptions{Limit: item.Limit, MaxBytes: item.MaxBytes}
+		emit := func(row messageRow) bool {
+			msg := channelMessageFromOwnedRow(row)
+			if minSeq > 0 && msg.MessageSeq < minSeq {
+				if item.Reverse {
+					next = minSeq - 1
+					return false
+				}
+				return true
+			}
+			if maxSeq > 0 && msg.MessageSeq > maxSeq {
+				if item.Reverse {
+					return true
+				}
+				return false
+			}
+			if maxBatchBytes > 0 {
+				batchUsedBytes += len(msg.Payload) + len(msg.PublicationMetadata)
+				if batchUsedBytes > maxBatchBytes {
+					budgetExceeded = true
+					return false
+				}
+			}
+			if onMessage != nil {
+				onMessage(i, msg)
+			} else {
+				msgs = append(msgs, msg)
+			}
+			if item.Reverse {
+				if msg.MessageSeq == 0 {
+					next = 0
+				} else {
+					next = msg.MessageSeq - 1
+				}
+			} else {
+				next = msg.MessageSeq + 1
+			}
+			return true
+		}
+
+		var scanErr error
+		if item.Reverse {
+			scanFrom := readFrom
+			if scanFrom == 0 {
+				scanFrom = committed
+			}
+			scanErr = scanMessageRowsReverseWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &prevFromUID, scanFrom, 0, opts, keyBuf, endBuf, emit)
+		} else {
+			scanFrom := readFrom
+			if scanFrom == 0 {
+				scanFrom = 1
+			}
+			scanErr = scanMessageRowsForwardWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &prevFromUID, scanFrom, maxSeq, opts, keyBuf, endBuf, emit)
+		}
+		if budgetExceeded {
+			return true, nil
+		}
+		if scanErr != nil {
+			out[i] = PersistedMessageBatchOutcome{Err: scanErr}
+			continue
+		}
+		out[i] = PersistedMessageBatchOutcome{
+			Messages: msgs,
+			NextSeq:  next,
+			Hit:      true,
+			Scanned:  true,
+		}
+	}
+	return false, nil
+}
+
+// ReadPersistedMessagesBatch exposes the shared-snapshot/iterator persisted
+// message batch reader on the compatibility Engine.
+func (e *Engine) ReadPersistedMessagesBatch(
+	ctx context.Context,
+	items []PersistedMessageBatchItem,
+	maxBatchBytes int,
+	out []PersistedMessageBatchOutcome,
+	onMessage func(index int, msg channel.Message),
+) (bool, error) {
+	if e == nil {
+		return false, channel.ErrClosed
+	}
+	e.mu.Lock()
+	db := e.db
+	e.mu.Unlock()
+	if db == nil {
+		return false, channel.ErrClosed
+	}
+	budgetExceeded, err := db.ReadPersistedMessagesBatch(ctx, items, maxBatchBytes, out, onMessage)
+	if err != nil {
+		return false, toChannelError(err)
+	}
+	for i := range out {
+		if out[i].Err != nil {
+			out[i].Err = toChannelError(out[i].Err)
+		}
+	}
+	return budgetExceeded, nil
 }
