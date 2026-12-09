@@ -42,6 +42,24 @@ low-level Shard upserts remain offline import primitives.
 
 ## Stable Durable IDs
 
+AgentGroup (`ChannelTypeAgentGroup = 12`) adds metadata tables 30
+(`agent_group_policy`) and 31 (`agent_group_member`), Slot FSM commands 85–89
+(`UpsertAgentGroupChannel`, `UpdateAgentGroupPolicy`, `AddAgentGroupMembers`,
+`RemoveAgentGroupMembers`, `UpdateAgentGroupMemberAttributes`), Slot read RPC
+114 (`RPCSlotAgentGroupRead`), optional `MessageEventAppendResult` TLV tag 10
+(`Mutated`), and message `publication_metadata` wire version 3
+(`SourceAgentGroup = 3`, carrying selective wakeup `wake_uids`/`wake_all`,
+`trace_id`, `causation_msg_id`, and `hop_depth`, bounded to 4,096 bytes).
+`pkg/dataformat.CurrentVersion` remains `2` and no existing table row layout or
+native WKProto v6 wire frame changes. Native Hash-Slot snapshots, `pkg/db/inspect`
+(`meta.agent_group_policy`, `meta.agent_group_member`), and offline JSONL transfer
+(`meta.agent_group_policies`, `meta.agent_group_members`, omitted when empty for
+legacy bundle parity) preserve both tables and publication metadata. Upgrade all
+cluster nodes to a build supporting tables 30–31, commands 85–89, RPC 114, and
+publication wire version 3 before enabling `channel_type = 12` traffic; rollback
+after writing `channel_type = 12` data requires restoring a pre-feature backup.
+See [the AgentGroup specification](../../docs/specs/agent-group-channel.md).
+
 MQTT aggregate storage adds metadata table 28 (`mqtt_storage_ledger`) and Slot
 command 79. One hash-Slot row holds at most 1,024 non-expiring node grants with
 revision/bytes CAS, startup debt and Controller roster revision. Key-bound v1

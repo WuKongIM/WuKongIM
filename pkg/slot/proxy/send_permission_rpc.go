@@ -94,11 +94,14 @@ func permissionReadKey(q PermissionMetadataRead) (string, error) {
 			return "", metadb.ErrInvalidArgument
 		}
 		return q.UID, nil
-	case PermissionMetadataReadChannel, PermissionMetadataReadSubscriberContains, PermissionMetadataReadSubscriberHasAny:
+	case PermissionMetadataReadChannel, PermissionMetadataReadSubscriberContains, PermissionMetadataReadSubscriberHasAny, PermissionMetadataReadAgentGroupMember:
 		if q.ChannelID == "" || q.ChannelType < 1 || q.ChannelType > 255 {
 			return "", metadb.ErrInvalidArgument
 		}
-		if q.Kind == PermissionMetadataReadSubscriberContains && q.UID == "" {
+		if (q.Kind == PermissionMetadataReadSubscriberContains || q.Kind == PermissionMetadataReadAgentGroupMember) && q.UID == "" {
+			return "", metadb.ErrInvalidArgument
+		}
+		if q.Kind == PermissionMetadataReadAgentGroupMember && q.ChannelType != metadb.ChannelTypeAgentGroup {
 			return "", metadb.ErrInvalidArgument
 		}
 		return q.ChannelID, nil
@@ -304,7 +307,7 @@ func (s *Store) readSendPermissionMetadataProgress(ctx context.Context, reads []
 						continue
 					}
 					fact := g.Results[k].Fact
-					out[r.Index] = PermissionMetadataReadResult{PersonDirectoryFence: fact.PersonDirectoryFence, Channel: fact.Channel, Found: fact.Found, Value: fact.Value, UserPolicy: fact.UserPolicy}
+					out[r.Index] = PermissionMetadataReadResult{PersonDirectoryFence: fact.PersonDirectoryFence, Channel: fact.Channel, AgentMember: fact.AgentMember, Found: fact.Found, Value: fact.Value, UserPolicy: fact.UserPolicy}
 					publish(r.Index, false)
 				}
 			}
@@ -770,10 +773,7 @@ func (s *Store) serveAdmittedSendPermissionsBatched(
 		g := q.Groups[item.groupIndex]
 		readyKeys = append(readyKeys, allKeys[item.keyStart:item.keyStart+len(g.Reads)]...)
 		for _, r := range g.Reads {
-			kind := metadb.PermissionFactKind(r.Read.Kind)
-			if r.Read.Kind == PermissionMetadataReadUserSendPolicy {
-				kind = metadb.PermissionFactUser
-			}
+			kind := permissionMetadataReadKindToMeta(r.Read.Kind)
 			flatReads = append(flatReads, metadb.PermissionFactRead{
 				Kind:        kind,
 				HashSlot:    r.HashSlot,
@@ -940,11 +940,7 @@ func (s *Store) readSendPermissionSlot(ctx context.Context, g sendPermissionGrou
 	s.permissionStage("barrier", "ok", barrierStarted)
 	reads := make([]metadb.PermissionFactRead, len(g.Reads))
 	for i, r := range g.Reads {
-		kind := metadb.PermissionFactKind(r.Read.Kind)
-		if r.Read.Kind == PermissionMetadataReadUserSendPolicy {
-			kind = metadb.PermissionFactUser
-		}
-		reads[i] = metadb.PermissionFactRead{Kind: kind, HashSlot: r.HashSlot, ChannelID: r.Read.ChannelID, ChannelType: r.Read.ChannelType, UID: r.Read.UID}
+		reads[i] = metadb.PermissionFactRead{Kind: permissionMetadataReadKindToMeta(r.Read.Kind), HashSlot: r.HashSlot, ChannelID: r.Read.ChannelID, ChannelType: r.Read.ChannelType, UID: r.Read.UID}
 	}
 	snapshotStarted := s.permissionStart()
 	snapshotSpan := rpctrace.Begin(ctx, rpctrace.StagePermissionSnapshot)
@@ -1014,8 +1010,33 @@ func validSendPermissionFact(q PermissionMetadataRead, f metadb.PermissionFact) 
 			return false
 		}
 		return f.Found || (f.UserPolicy.SendBan == 0 && f.UserPolicy.Version == 0)
+	case PermissionMetadataReadAgentGroupMember:
+		if f.Channel != (metadb.Channel{}) || f.UserPolicy != (metadb.SendBanResult{}) || f.Found != f.Value {
+			return false
+		}
+		if !f.Found {
+			return f.AgentMember == (metadb.AgentGroupMember{})
+		}
+		return f.AgentMember.ChannelID == q.ChannelID && f.AgentMember.ChannelType == q.ChannelType && f.AgentMember.UID == q.UID
 	default:
 		return !f.Found && f.Channel == (metadb.Channel{}) && f.UserPolicy == (metadb.SendBanResult{})
+	}
+}
+
+func permissionMetadataReadKindToMeta(kind PermissionMetadataReadKind) metadb.PermissionFactKind {
+	switch kind {
+	case PermissionMetadataReadChannel:
+		return metadb.PermissionFactChannel
+	case PermissionMetadataReadSubscriberContains:
+		return metadb.PermissionFactSubscriber
+	case PermissionMetadataReadSubscriberHasAny:
+		return metadb.PermissionFactHasSubscribers
+	case PermissionMetadataReadUserSendPolicy:
+		return metadb.PermissionFactUser
+	case PermissionMetadataReadAgentGroupMember:
+		return metadb.PermissionFactAgentGroupMember
+	default:
+		return 0
 	}
 }
 

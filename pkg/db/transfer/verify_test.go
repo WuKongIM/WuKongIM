@@ -52,8 +52,8 @@ func TestVerifyStoresReportsEqualForRoundTripStores(t *testing.T) {
 	if report.Mode != VerifyModeFull {
 		t.Fatalf("report.Mode = %q, want %q", report.Mode, VerifyModeFull)
 	}
-	if len(report.Meta) != 13 {
-		t.Fatalf("len(report.Meta) = %d, want 13: %+v", len(report.Meta), report.Meta)
+	if len(report.Meta) != 15 {
+		t.Fatalf("len(report.Meta) = %d, want 15: %+v", len(report.Meta), report.Meta)
 	}
 	if len(report.Message) != 2 {
 		t.Fatalf("len(report.Message) = %d, want 2: %+v", len(report.Message), report.Message)

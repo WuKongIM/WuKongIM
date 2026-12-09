@@ -15,6 +15,7 @@ const (
 	PermissionFactSubscriber
 	PermissionFactHasSubscribers
 	PermissionFactUser
+	PermissionFactAgentGroupMember
 )
 
 // PermissionFactRead is scoped to a caller-validated logical Hash Slot.
@@ -45,6 +46,7 @@ type PermissionFact struct {
 	PersonDirectoryFence PersonDirectoryAppendFence `json:"PersonDirectoryFence,omitzero"`
 	Channel              Channel
 	UserPolicy           SendBanResult
+	AgentMember          AgentGroupMember `json:"AgentMember,omitzero"`
 	Found                bool
 	Value                bool
 }
@@ -92,6 +94,9 @@ func (db *DB) ReadPermissionSnapshot(ctx context.Context, reads []PermissionFact
 			}
 		case PermissionFactSubscriber:
 			_, out[i].Value, err = snapshotUpdateRow(snap, subscriberTable, hs, subscriberPrimaryKey(q.ChannelID, q.ChannelType, q.UID))
+		case PermissionFactAgentGroupMember:
+			out[i].AgentMember, out[i].Found, err = snapshotUpdateRow(snap, agentGroupMemberTable, hs, agentGroupMemberPrimaryKey(q.ChannelID, q.ChannelType, q.UID))
+			out[i].Value = out[i].Found
 		case PermissionFactHasSubscribers:
 			span := prefixSpan(encodeSubscriberRowPrefix(hs, q.ChannelID, q.ChannelType))
 			var iter *engine.Iter

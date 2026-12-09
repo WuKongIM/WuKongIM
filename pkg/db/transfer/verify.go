@@ -85,6 +85,8 @@ var verifyMetaSpecs = []verifyMetaSpec{
 	{name: "meta.message_update_head", table: "message_update_head"},
 	{name: "meta.message_update_request", table: "message_update_request"},
 	{name: "meta.message_update_pending", table: "message_update_pending"},
+	{name: "meta.agent_group_policies", table: "agent_group_policy"},
+	{name: "meta.agent_group_members", table: "agent_group_member"},
 }
 
 // VerifyStores compares supported bundle-v1 datasets from two read-only WKDB stores.

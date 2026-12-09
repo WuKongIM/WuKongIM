@@ -163,6 +163,10 @@ func exportMetaFiles(ctx context.Context, root string, meta *metadb.MetaDB, opts
 	for _, table := range []string{"message_update_head", "message_update", "message_update_request", "message_update_pending"} {
 		specs = append(specs, exportMetaSpec{table: table, path: "meta/" + table + ".jsonl", kind: FileKindMetaMessageUpdates, convert: exportMessageUpdateRecord(table)})
 	}
+	specs = append(specs,
+		exportMetaSpec{table: "agent_group_policy", path: "meta/agent_group_policies.jsonl", kind: FileKindMetaAgentGroupPolicies, convert: exportAgentGroupPolicyRecord},
+		exportMetaSpec{table: "agent_group_member", path: "meta/agent_group_members.jsonl", kind: FileKindMetaAgentGroupMembers, convert: exportAgentGroupMemberRecord},
+	)
 
 	entries := make([]FileEntry, 0, len(specs)+1)
 	sequenceEntry, err := exportSubscriberSequences(ctx, root, meta, opts, stats)
@@ -185,7 +189,7 @@ func exportMetaFiles(ctx context.Context, root string, meta *metadb.MetaDB, opts
 		if err != nil {
 			return nil, err
 		}
-		if spec.kind == FileKindMetaMessageUpdates && entry.Rows == 0 {
+		if (spec.kind == FileKindMetaMessageUpdates || spec.kind == FileKindMetaAgentGroupPolicies || spec.kind == FileKindMetaAgentGroupMembers) && entry.Rows == 0 {
 			if err = os.Remove(filepath.Join(root, spec.path)); err != nil {
 				return nil, err
 			}
@@ -1095,4 +1099,92 @@ func exportMessageUpdateRecord(table string) func(uint16, metadb.InspectRow) (an
 		}
 		return MessageUpdateRecord{HashSlot: slot, MessageUpdateImport: metadb.MessageUpdateImport{Table: table, Row: body}}, nil
 	}
+}
+
+func exportAgentGroupPolicyRecord(slot uint16, row metadb.InspectRow) (any, error) {
+	channelID, err := rowString(row, "channel_id")
+	if err != nil {
+		return nil, err
+	}
+	channelType, err := rowInt64(row, "channel_type")
+	if err != nil {
+		return nil, err
+	}
+	maxTurns, err := rowUint64(row, "max_consecutive_agent_turns")
+	if err != nil {
+		return nil, err
+	}
+	if maxTurns > 65535 {
+		return nil, fmt.Errorf("%w: field max_consecutive_agent_turns overflows uint16", ErrValidation)
+	}
+	maxHop, err := rowUint64(row, "max_hop_depth")
+	if err != nil {
+		return nil, err
+	}
+	if maxHop > 65535 {
+		return nil, fmt.Errorf("%w: field max_hop_depth overflows uint16", ErrValidation)
+	}
+	policyVersion, err := rowUint64(row, "policy_version")
+	if err != nil {
+		return nil, err
+	}
+	updatedAt, err := rowInt64(row, "updated_at")
+	if err != nil {
+		return nil, err
+	}
+	return AgentGroupPolicyRecord{
+		HashSlot:                 slot,
+		ChannelID:                channelID,
+		ChannelType:              channelType,
+		MaxConsecutiveAgentTurns: uint16(maxTurns),
+		MaxHopDepth:              uint16(maxHop),
+		PolicyVersion:            Uint64(policyVersion),
+		UpdatedAt:                updatedAt,
+	}, nil
+}
+
+func exportAgentGroupMemberRecord(slot uint16, row metadb.InspectRow) (any, error) {
+	channelID, err := rowString(row, "channel_id")
+	if err != nil {
+		return nil, err
+	}
+	channelType, err := rowInt64(row, "channel_type")
+	if err != nil {
+		return nil, err
+	}
+	uid, err := rowString(row, "uid")
+	if err != nil {
+		return nil, err
+	}
+	actorKind, err := rowUint8(row, "actor_kind")
+	if err != nil {
+		return nil, err
+	}
+	wakeMode, err := rowUint8(row, "wake_mode")
+	if err != nil {
+		return nil, err
+	}
+	readOnly, err := rowBool(row, "read_only")
+	if err != nil {
+		return nil, err
+	}
+	attrVersion, err := rowUint64(row, "attr_version")
+	if err != nil {
+		return nil, err
+	}
+	updatedAt, err := rowInt64(row, "updated_at")
+	if err != nil {
+		return nil, err
+	}
+	return AgentGroupMemberRecord{
+		HashSlot:    slot,
+		ChannelID:   channelID,
+		ChannelType: channelType,
+		UID:         uid,
+		ActorKind:   actorKind,
+		WakeMode:    wakeMode,
+		ReadOnly:    readOnly,
+		AttrVersion: Uint64(attrVersion),
+		UpdatedAt:   updatedAt,
+	}, nil
 }

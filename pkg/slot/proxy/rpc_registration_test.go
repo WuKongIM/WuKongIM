@@ -36,6 +36,7 @@ func TestNewRegistersRPCHandlersOnPromotedCluster(t *testing.T) {
 		int(nodePermissionBatchRPCServiceID),
 		int(nodeRuntimeMetaBatchRPCServiceID),
 		int(mqttReadRPCServiceID),
+		int(agentGroupRPCServiceID),
 	}
 	sort.Ints(want)
 	if !reflect.DeepEqual(got, want) {
@@ -66,6 +67,7 @@ func TestNewChannelMetadataStoreRegistersAuthoritativeReadHandlers(t *testing.T)
 		int(nodePermissionBatchRPCServiceID),
 		int(nodeRuntimeMetaBatchRPCServiceID),
 		int(mqttReadRPCServiceID),
+		int(agentGroupRPCServiceID),
 	}
 	sort.Ints(want)
 	if !reflect.DeepEqual(got, want) {

@@ -101,6 +101,10 @@ func InspectScan(ctx context.Context, db *MetaDB, req InspectScanRequest) (Inspe
 		return inspectScanTable(ctx, db, req, slots, deviceTable, inspectDeviceRow)
 	case "device_credential":
 		return inspectScanTable(ctx, db, req, slots, deviceCredentialTable, inspectDeviceCredentialRow)
+	case "agent_group_policy":
+		return inspectScanTable(ctx, db, req, slots, agentGroupPolicyTable, inspectAgentGroupPolicyRow)
+	case "agent_group_member":
+		return inspectScanTable(ctx, db, req, slots, agentGroupMemberTable, inspectAgentGroupMemberRow)
 	case "channel":
 		return inspectScanTable(ctx, db, req, slots, channelTable, inspectChannelRow)
 	case "channel_runtime_meta":
@@ -645,6 +649,30 @@ func inspectPluginBindingRow(binding PluginUserBinding) InspectRow {
 		"plugin_no":     binding.PluginNo,
 		"created_at_ms": binding.CreatedAtMS,
 		"updated_at_ms": binding.UpdatedAtMS,
+	}
+}
+
+func inspectAgentGroupPolicyRow(policy AgentGroupPolicy) InspectRow {
+	return InspectRow{
+		"channel_id":                  policy.ChannelID,
+		"channel_type":                policy.ChannelType,
+		"max_consecutive_agent_turns": policy.MaxConsecutiveAgentTurns,
+		"max_hop_depth":               policy.MaxHopDepth,
+		"policy_version":              policy.PolicyVersion,
+		"updated_at":                  policy.UpdatedAt,
+	}
+}
+
+func inspectAgentGroupMemberRow(member AgentGroupMember) InspectRow {
+	return InspectRow{
+		"channel_id":   member.ChannelID,
+		"channel_type": member.ChannelType,
+		"uid":          member.UID,
+		"actor_kind":   member.ActorKind,
+		"wake_mode":    member.WakeMode,
+		"read_only":    member.ReadOnly,
+		"attr_version": member.AttrVersion,
+		"updated_at":   member.UpdatedAt,
 	}
 }
 

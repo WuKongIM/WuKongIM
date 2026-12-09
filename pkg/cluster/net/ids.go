@@ -182,12 +182,16 @@ const (
 	// RPCNodeRuntimeMetadataBatch multiplexes authoritative Channel runtime
 	// metadata batch reads for Slots led by the target node.
 	RPCNodeRuntimeMetadataBatch
+	// RPCSlotAgentGroupRead serves bounded authoritative AgentGroup (12) policy and member reads.
+	RPCSlotAgentGroupRead
 )
 
 func transportServiceAlias(serviceID uint8) string {
 	switch serviceID {
 	case RPCPersonDirectoryPrepare:
 		return "person directory prepare"
+	case RPCSlotAgentGroupRead:
+		return "slot agent group read"
 	case MsgSlotRaft:
 		return "slot raft"
 	case MsgSlotRaftBatch:

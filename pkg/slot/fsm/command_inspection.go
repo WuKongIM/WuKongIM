@@ -45,6 +45,21 @@ func inspectCommand(cmd command) (CommandInspection, error) {
 	case *mqttStorageCmd:
 		q := typed.query
 		return simpleInspection("mqtt_storage", map[string]any{"node_id": q.NodeID, "expected_revision": q.ExpectedRevision, "expected_bytes": q.ExpectedBytes, "target_bytes": q.TargetBytes, "cluster_limit": q.ClusterLimit}), nil
+	case *upsertAgentGroupCmd:
+		m := typed.mutation
+		return simpleInspection("upsert_agent_group", map[string]any{"channel_id": m.Channel.ChannelID, "channel_type": m.Channel.ChannelType, "reset": m.Reset, "member_count": len(m.Members), "has_policy": m.Policy != nil}), nil
+	case *updateAgentGroupPolicyCmd:
+		m := typed.mutation
+		return simpleInspection("update_agent_group_policy", map[string]any{"channel_id": m.Channel.ChannelID, "channel_type": m.Channel.ChannelType, "has_policy": m.Policy != nil}), nil
+	case *addAgentGroupMembersCmd:
+		m := typed.mutation
+		return simpleInspection("add_agent_group_members", map[string]any{"channel_id": m.ChannelID, "channel_type": m.ChannelType, "reset": m.Reset, "member_count": len(m.Members)}), nil
+	case *removeAgentGroupMembersCmd:
+		m := typed.mutation
+		return simpleInspection("remove_agent_group_members", map[string]any{"channel_id": m.ChannelID, "channel_type": m.ChannelType, "remove_all": m.RemoveAll, "uid_count": len(m.UIDs)}), nil
+	case *updateAgentGroupMemberAttrsCmd:
+		m := typed.mutation
+		return simpleInspection("update_agent_group_member_attrs", map[string]any{"channel_id": m.ChannelID, "channel_type": m.ChannelType, "update_count": len(m.Updates)}), nil
 	case *mqttSourceBindingRetireCmd:
 		p := typed.payload
 		return simpleInspection("mqtt_source_binding_retire", map[string]any{

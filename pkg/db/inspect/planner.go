@@ -32,6 +32,8 @@ var partitionKeys = map[string]string{
 	"meta.channel":                     "channel_id",
 	"meta.channel_runtime_meta":        "channel_id",
 	"meta.subscriber":                  "channel_id",
+	"meta.agent_group_policy":          "channel_id",
+	"meta.agent_group_member":          "channel_id",
 	"meta.user_channel_membership":     "uid",
 	"meta.user_cmd_channel_membership": "uid",
 	"meta.plugin_binding":              "uid",

@@ -158,6 +158,8 @@ func TestMetaSchemaValidateAllTables(t *testing.T) {
 		TableIDMessageEventState,
 		TableIDMessageEventCursor,
 		TableIDMessageEventApplied,
+		TableIDAgentGroupPolicy,
+		TableIDAgentGroupMember,
 	} {
 		if _, ok := seen[tableID]; !ok {
 			t.Fatalf("table id %d missing from Tables()", tableID)

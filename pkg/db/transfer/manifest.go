@@ -99,6 +99,8 @@ func knownFileKind(kind FileKind) bool {
 		FileKindMetaChannelLatest,
 		FileKindMetaPersonDirectoryTasks,
 		FileKindMetaMessageUpdates,
+		FileKindMetaAgentGroupPolicies,
+		FileKindMetaAgentGroupMembers,
 		FileKindMessageChannels,
 		FileKindMessageMessages:
 		return true

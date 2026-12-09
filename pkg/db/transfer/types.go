@@ -41,6 +41,10 @@ const (
 	FileKindMetaPersonDirectoryTasks FileKind = "meta.person_directory_tasks"
 	// FileKindMetaMessageUpdates preserves all four exact message-edit projections.
 	FileKindMetaMessageUpdates FileKind = "meta.message_updates"
+	// FileKindMetaAgentGroupPolicies stores ChannelTypeAgentGroup (12) guardrail policy rows.
+	FileKindMetaAgentGroupPolicies FileKind = "meta.agent_group_policies"
+	// FileKindMetaAgentGroupMembers stores ChannelTypeAgentGroup (12) orthogonal member attribute rows.
+	FileKindMetaAgentGroupMembers FileKind = "meta.agent_group_members"
 	// FileKindMessageChannels stores message channel index rows.
 	FileKindMessageChannels FileKind = "message.channels"
 	// FileKindMessageMessages stores message log rows.
@@ -336,4 +340,44 @@ type MessageRecord struct {
 type MessageUpdateRecord struct {
 	HashSlot uint16 `json:"hash_slot"`
 	metadb.MessageUpdateImport
+}
+
+// AgentGroupPolicyRecord represents one imported ChannelTypeAgentGroup (12) anti-loop guardrail policy row.
+type AgentGroupPolicyRecord struct {
+	// HashSlot is the hash slot that owns this channel policy.
+	HashSlot uint16 `json:"hash_slot"`
+	// ChannelID is the stable AgentGroup channel identifier.
+	ChannelID string `json:"channel_id"`
+	// ChannelType is always 12 (ChannelTypeAgentGroup).
+	ChannelType int64 `json:"channel_type"`
+	// MaxConsecutiveAgentTurns bounds consecutive agent turns without human intervention (1..64).
+	MaxConsecutiveAgentTurns uint16 `json:"max_consecutive_agent_turns"`
+	// MaxHopDepth bounds authoritative causal hop depth (1..64).
+	MaxHopDepth uint16 `json:"max_hop_depth"`
+	// PolicyVersion preserves the monotonic policy revision.
+	PolicyVersion Uint64 `json:"policy_version"`
+	// UpdatedAt is the last policy update timestamp in Unix milliseconds.
+	UpdatedAt int64 `json:"updated_at"`
+}
+
+// AgentGroupMemberRecord represents one imported ChannelTypeAgentGroup (12) orthogonal member attribute row.
+type AgentGroupMemberRecord struct {
+	// HashSlot is the hash slot that owns this member attribute row.
+	HashSlot uint16 `json:"hash_slot"`
+	// ChannelID is the stable AgentGroup channel identifier.
+	ChannelID string `json:"channel_id"`
+	// ChannelType is always 12 (ChannelTypeAgentGroup).
+	ChannelType int64 `json:"channel_type"`
+	// UID is the stable member user or agent identifier.
+	UID string `json:"uid"`
+	// ActorKind distinguishes human (0) and agent (1) participants.
+	ActorKind uint8 `json:"actor_kind"`
+	// WakeMode distinguishes always (0) and targeted (1) wakeup modes.
+	WakeMode uint8 `json:"wake_mode"`
+	// ReadOnly reports whether the member is forbidden from sending.
+	ReadOnly bool `json:"read_only"`
+	// AttrVersion preserves the monotonic member attribute revision.
+	AttrVersion Uint64 `json:"attr_version"`
+	// UpdatedAt is the last member attribute update timestamp in Unix milliseconds.
+	UpdatedAt int64 `json:"updated_at"`
 }

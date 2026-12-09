@@ -232,6 +232,9 @@ func (b *Batch) DeleteChannel(hashSlot HashSlot, channelID string, channelType i
 		if err := deleteChannelMessageUpdates(state, engineBatch, hashSlot, channelID, channelType); err != nil {
 			return err
 		}
+		if err := deleteChannelAgentGroupState(state, engineBatch, hashSlot, channelID, channelType); err != nil {
+			return err
+		}
 		delete(state.channelPublishes, string(primaryKey))
 		state.channelDeletes[string(primaryKey)] = struct{}{}
 		if len(directoryTaskKey) != 0 {

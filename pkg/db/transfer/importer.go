@@ -51,6 +51,8 @@ func ImportBundle(ctx context.Context, root string, store *db.NodeStore, opts Im
 		FileKindMetaChannelLatest,
 		FileKindMetaPersonDirectoryTasks,
 		FileKindMetaMessageUpdates,
+		FileKindMetaAgentGroupPolicies,
+		FileKindMetaAgentGroupMembers,
 	} {
 		for _, entry := range entries[kind] {
 			if err := importMetaEntry(ctx, root, entry, store, opts, &stats); err != nil {
@@ -240,6 +242,38 @@ func importMetaRecord(ctx context.Context, meta *metadb.MetaDB, kind FileKind, r
 		if err := batch.EnsurePersonDirectoryTask(metadb.HashSlot(row.HashSlot), metadb.PersonDirectoryTask{
 			ChannelID: row.ChannelID, ChannelType: row.ChannelType,
 			CommittedTail: uint64(row.CommittedTail), CreatedAt: row.CreatedAt, Generation: uint64(row.Generation),
+		}); err != nil {
+			return err
+		}
+		return batch.Commit(ctx)
+	case FileKindMetaAgentGroupPolicies:
+		row := record.(AgentGroupPolicyRecord)
+		batch := meta.NewBatch()
+		defer batch.Close()
+		if err := batch.UpsertAgentGroupPolicy(metadb.HashSlot(row.HashSlot), metadb.AgentGroupPolicy{
+			ChannelID:                row.ChannelID,
+			ChannelType:              row.ChannelType,
+			MaxConsecutiveAgentTurns: row.MaxConsecutiveAgentTurns,
+			MaxHopDepth:              row.MaxHopDepth,
+			PolicyVersion:            uint64(row.PolicyVersion),
+			UpdatedAt:                row.UpdatedAt,
+		}); err != nil {
+			return err
+		}
+		return batch.Commit(ctx)
+	case FileKindMetaAgentGroupMembers:
+		row := record.(AgentGroupMemberRecord)
+		batch := meta.NewBatch()
+		defer batch.Close()
+		if err := batch.UpsertAgentGroupMember(metadb.HashSlot(row.HashSlot), metadb.AgentGroupMember{
+			ChannelID:   row.ChannelID,
+			ChannelType: row.ChannelType,
+			UID:         row.UID,
+			ActorKind:   row.ActorKind,
+			WakeMode:    row.WakeMode,
+			ReadOnly:    row.ReadOnly,
+			AttrVersion: uint64(row.AttrVersion),
+			UpdatedAt:   row.UpdatedAt,
 		}); err != nil {
 			return err
 		}

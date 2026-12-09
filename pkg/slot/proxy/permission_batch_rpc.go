@@ -36,6 +36,8 @@ const (
 	PermissionMetadataReadConversation
 	// PermissionMetadataReadUserSendPolicy reads the UID-owned sending restriction.
 	PermissionMetadataReadUserSendPolicy
+	// PermissionMetadataReadAgentGroupMember reads orthogonal AgentGroup (12) member attributes.
+	PermissionMetadataReadAgentGroupMember
 )
 
 // PermissionMetadataRead is one channel-owned authoritative lookup.
@@ -51,6 +53,7 @@ type PermissionMetadataReadResult struct {
 	PersonDirectoryFence metadb.PersonDirectoryAppendFence `json:"PersonDirectoryFence,omitzero"`
 	UserPolicy           metadb.SendBanResult
 	Channel              metadb.Channel
+	AgentMember          metadb.AgentGroupMember `json:"AgentMember,omitzero"`
 	// Runtime is present only for an existing runtime in a conversation metadata read.
 	Runtime *metadb.ChannelRuntimeMeta
 	Found   bool

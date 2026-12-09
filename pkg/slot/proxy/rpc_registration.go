@@ -56,5 +56,6 @@ func storeRPCHandlers(store *Store) []storeRPCRegistration {
 		{serviceID: nodePermissionBatchRPCServiceID, handler: store.handleNodePermissionBatchRPC},
 		{serviceID: nodeRuntimeMetaBatchRPCServiceID, handler: store.handleNodeRuntimeMetaBatchRPC},
 		{serviceID: mqttReadRPCServiceID, handler: store.handleMQTTReadRPC},
+		{serviceID: agentGroupRPCServiceID, handler: store.handleAgentGroupRPC},
 	}
 }

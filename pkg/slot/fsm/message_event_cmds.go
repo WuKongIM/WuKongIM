@@ -30,6 +30,7 @@ const (
 	tagMessageEventResultStatus      uint8 = 7
 	tagMessageEventResultState       uint8 = 8
 	tagMessageEventResultBatchEntry  uint8 = 9
+	tagMessageEventResultMutated     uint8 = 10
 
 	tagMessageEventStateChannelID       uint8 = 1
 	tagMessageEventStateChannelType     uint8 = 2
@@ -166,6 +167,9 @@ func appendMessageEventResultFields(buf []byte, result metadb.MessageEventAppend
 	buf = appendUint64TLVField(buf, tagMessageEventResultSeq, result.MsgEventSeq)
 	buf = appendStringTLVField(buf, tagMessageEventResultStatus, result.Status)
 	buf = appendBytesTLVField(buf, tagMessageEventResultState, encodeMessageEventStateResult(result.State))
+	if result.Mutated {
+		buf = appendBytesTLVField(buf, tagMessageEventResultMutated, []byte{1})
+	}
 	return buf
 }
 
@@ -284,6 +288,11 @@ func decodeAppendMessageEventResultFields(data []byte) (metadb.MessageEventAppen
 			}
 			result.State = state
 			haveState = true
+		case tagMessageEventResultMutated:
+			if len(value) != 1 || (value[0] != 0 && value[0] != 1) {
+				return metadb.MessageEventAppendResult{}, fmt.Errorf("%w: invalid message event result Mutated", metadb.ErrCorruptValue)
+			}
+			result.Mutated = value[0] == 1
 		default:
 			// Unknown tag -- skip for forward compatibility.
 		}

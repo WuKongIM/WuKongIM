@@ -97,6 +97,7 @@ const (
 	TaskWebhookNotify                    TaskID = "webhook/notify"
 	TaskWebhookOnline                    TaskID = "webhook/online"
 	TaskWebhookSessionStatus             TaskID = "webhook/session_status"
+	TaskWebhookAgentLoopLimit            TaskID = "webhook/agent_loop_limit"
 	TaskWebhookOffline                   TaskID = "webhook/offline"
 	TaskTransportConnRead                TaskID = "transport/conn_read"
 	TaskTransportConnWrite               TaskID = "transport/conn_write"
@@ -221,6 +222,7 @@ var defaultTaskCatalog = []TaskSpec{
 	{ID: TaskWebhookNotify, Module: ModuleWebhook, Name: "notify", Kind: TaskKindPool, PanicPolicy: PanicPolicyRecover},
 	{ID: TaskWebhookOnline, Module: ModuleWebhook, Name: "online", Kind: TaskKindPool, PanicPolicy: PanicPolicyRecover},
 	{ID: TaskWebhookSessionStatus, Module: ModuleWebhook, Name: "session_status", Kind: TaskKindPool, PanicPolicy: PanicPolicyRecover},
+	{ID: TaskWebhookAgentLoopLimit, Module: ModuleWebhook, Name: "agent_loop_limit", Kind: TaskKindPool, PanicPolicy: PanicPolicyRecover},
 	{ID: TaskWebhookOffline, Module: ModuleWebhook, Name: "offline", Kind: TaskKindPool, PanicPolicy: PanicPolicyRecover},
 	{ID: TaskTransportConnRead, Module: ModuleTransport, Name: "conn_read", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskTransportConnWrite, Module: ModuleTransport, Name: "conn_write", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRepanic},

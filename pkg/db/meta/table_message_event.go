@@ -507,6 +507,9 @@ func reduceMessageEventAppend(state MessageEventState, stateExists bool, cursor 
 		}
 	case EventTypeStreamFinish:
 		state.Status = EventStatusClosed
+		if len(event.Payload) != 0 {
+			state.SnapshotPayload = cloneBytes(event.Payload)
+		}
 	}
 	state.LastMsgEventSeq = nextSeq
 	state.LastEventID = event.EventID
@@ -517,7 +520,9 @@ func reduceMessageEventAppend(state MessageEventState, stateExists bool, cursor 
 
 	cursor.LastMsgEventSeq = nextSeq
 	cursor.UpdatedAt = event.UpdatedAt
-	return state, cursor, true, messageEventAppendResult(event, state)
+	res := messageEventAppendResult(event, state)
+	res.Mutated = true
+	return state, cursor, true, res
 }
 
 func messageEventAppliedFromResult(event MessageEventAppend, result MessageEventAppendResult) MessageEventApplied {

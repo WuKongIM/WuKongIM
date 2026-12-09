@@ -252,6 +252,29 @@ func (c *messageEventStreamCache) openStatesForFinish(event metadb.MessageEventA
 	return out
 }
 
+func (c *messageEventStreamCache) terminalStatesForFinish(event metadb.MessageEventAppend) []metadb.MessageEventState {
+	if c == nil || event.EventType != metadb.EventTypeStreamFinish {
+		return nil
+	}
+	key := messageEventCacheKey(event)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	session := c.sessions[key]
+	if session == nil || len(session.states) == 0 {
+		return nil
+	}
+	out := make([]metadb.MessageEventState, 0, len(session.states))
+	for _, state := range session.states {
+		if state.EventKey == "" || state.EventKey == metadb.EventKeyFinish || !isMessageEventTerminalStatus(state.Status) {
+			continue
+		}
+		out = append(out, cloneMessageEventState(state))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].EventKey < out[j].EventKey })
+	return out
+}
+
 func (c *messageEventStreamCache) states(key metadb.MessageEventMessageKey) []metadb.MessageEventState {
 	if c == nil {
 		return nil
@@ -635,8 +658,44 @@ func (n *Node) appendMessageEventFinishLocal(ctx context.Context, event metadb.M
 	start := time.Now()
 	stageStart := time.Now()
 	openStates := n.messageEventStreamCache.openStatesForFinish(event)
+	var mainSnapshot []byte
+	for _, state := range openStates {
+		if state.EventKey == metadb.EventKeyDefault && len(state.SnapshotPayload) > 0 {
+			mainSnapshot = cloneBytes(state.SnapshotPayload)
+			break
+		}
+	}
+	hasPersistedLane := false
+	if len(openStates) == 0 {
+		cachedTerminals := n.messageEventStreamCache.terminalStatesForFinish(event)
+		if len(cachedTerminals) > 0 {
+			hasPersistedLane = true
+			for _, state := range cachedTerminals {
+				if state.EventKey == metadb.EventKeyDefault && len(state.SnapshotPayload) > 0 {
+					mainSnapshot = cloneBytes(state.SnapshotPayload)
+					break
+				}
+			}
+		}
+		if (!hasPersistedLane || (len(mainSnapshot) == 0 && !messageEventPayloadHasSnapshot(event.Payload))) && n.defaultSlotMetaDB != nil {
+			if route, err := n.RouteKey(event.ChannelID); err == nil && route.Leader == n.cfg.NodeID {
+				persisted, listErr := n.defaultSlotMetaDB.ForHashSlot(route.HashSlot).ListMessageEventStates(ctx, event.ChannelID, event.ChannelType, event.ClientMsgNo, 32)
+				if listErr == nil && len(persisted) > 0 {
+					hasPersistedLane = true
+					if len(mainSnapshot) == 0 {
+						for _, state := range persisted {
+							if state.EventKey == metadb.EventKeyDefault && len(state.SnapshotPayload) > 0 {
+								mainSnapshot = cloneBytes(state.SnapshotPayload)
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	cacheOpenDur := time.Since(stageStart)
-	if len(openStates) == 0 && !messageEventPayloadHasSnapshot(event.Payload) {
+	if len(openStates) == 0 && !hasPersistedLane && !messageEventPayloadHasSnapshot(event.Payload) {
 		n.observeMessageEventAppendStage(messageEventPathFinishBatch, messageEventResultCacheMiss, messageEventAppendStageFinishCacheOpen, cacheOpenDur)
 		n.observeMessageEventAppend(messageEventPathFinishBatch, event, messageEventResultCacheMiss, time.Since(start))
 		n.setMessageEventStreamCache(n.messageEventStreamCache.observation())
@@ -647,7 +706,11 @@ func (n *Node) appendMessageEventFinishLocal(ctx context.Context, event metadb.M
 	for _, state := range openStates {
 		events = append(events, finishFlushMessageEvent(event, state))
 	}
-	events = append(events, event)
+	finishEvent := event
+	if len(mainSnapshot) > 0 && !messageEventPayloadHasSnapshot(finishEvent.Payload) {
+		finishEvent.Payload = mergeMessageEventTerminalPayload(finishEvent.Payload, mainSnapshot)
+	}
+	events = append(events, finishEvent)
 	batchBuildDur := time.Since(stageStart)
 	var (
 		result metadb.MessageEventAppendResult
@@ -770,8 +833,20 @@ func (c *messageEventFinishCoalescer) flush(n *Node, key messageEventFinishCoale
 	path := messageEventPathFinishBatch
 	ctx := messageEventFinishCoalesceContext(live)
 	allEvents := make([]metadb.MessageEventAppend, 0, len(live))
-	for _, req := range live {
+	reqFinishIdx := make([]int, len(live))
+	for i, req := range live {
+		if len(req.events) == 0 {
+			reqFinishIdx[i] = -1
+			continue
+		}
 		allEvents = append(allEvents, req.events...)
+		reqFinishIdx[i] = len(allEvents) - 1
+	}
+	if len(allEvents) == 0 {
+		for _, req := range live {
+			req.done <- messageEventFinishCoalesceResult{path: path, err: metadb.ErrInvalidArgument}
+		}
+		return
 	}
 	results, err := n.appendMessageEventsCoalesced(ctx, allEvents)
 	if len(allEvents) == 1 {
@@ -783,13 +858,20 @@ func (c *messageEventFinishCoalescer) flush(n *Node, key messageEventFinishCoale
 		}
 		return
 	}
-	byEvent := make(map[messageEventResultKey]metadb.MessageEventAppendResult, len(results))
-	for _, result := range results {
-		byEvent[messageEventResultKey{clientMsgNo: result.ClientMsgNo, eventID: result.EventID}] = result
+	if len(results) != len(allEvents) {
+		for _, req := range live {
+			req.done <- messageEventFinishCoalesceResult{path: path, err: metadb.ErrCorruptValue}
+		}
+		return
 	}
-	for _, req := range live {
-		result, ok := byEvent[messageEventResultKey{clientMsgNo: req.event.ClientMsgNo, eventID: req.event.EventID}]
-		if !ok {
+	for i, req := range live {
+		idx := reqFinishIdx[i]
+		if idx < 0 || idx >= len(results) {
+			req.done <- messageEventFinishCoalesceResult{path: path, err: metadb.ErrCorruptValue}
+			continue
+		}
+		result := results[idx]
+		if result.ClientMsgNo != req.event.ClientMsgNo || result.EventID != req.event.EventID {
 			req.done <- messageEventFinishCoalesceResult{path: path, err: metadb.ErrCorruptValue}
 			continue
 		}
@@ -815,11 +897,6 @@ func messageEventFinishCoalesceContext(requests []*messageEventFinishCoalesceReq
 		}
 	}
 	return context.Background()
-}
-
-type messageEventResultKey struct {
-	clientMsgNo string
-	eventID     string
 }
 
 func (n *Node) clearMessageEventStreamCacheForLostLocalAuthority(before, after *routing.Table) {

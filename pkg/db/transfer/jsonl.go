@@ -81,6 +81,45 @@ func decodeRecord(kind FileKind, line []byte) (any, error) {
 			return nil, err
 		}
 		return record, nil
+	case FileKindMetaAgentGroupPolicies:
+		var record AgentGroupPolicyRecord
+		if err := decodeStrict(line, &record); err != nil {
+			return nil, err
+		}
+		if err := requireString("channel_id", record.ChannelID); err != nil {
+			return nil, err
+		}
+		if record.ChannelType != metadb.ChannelTypeAgentGroup {
+			return nil, fmt.Errorf("%w: agent_group_policy channel_type must be %d", ErrValidation, metadb.ChannelTypeAgentGroup)
+		}
+		if record.MaxConsecutiveAgentTurns < 1 || record.MaxConsecutiveAgentTurns > metadb.AgentGroupMaxPolicyLimit {
+			return nil, fmt.Errorf("%w: agent_group_policy max_consecutive_agent_turns out of range", ErrValidation)
+		}
+		if record.MaxHopDepth < 1 || record.MaxHopDepth > metadb.AgentGroupMaxPolicyLimit {
+			return nil, fmt.Errorf("%w: agent_group_policy max_hop_depth out of range", ErrValidation)
+		}
+		return record, nil
+	case FileKindMetaAgentGroupMembers:
+		var record AgentGroupMemberRecord
+		if err := decodeStrict(line, &record); err != nil {
+			return nil, err
+		}
+		if err := requireString("channel_id", record.ChannelID); err != nil {
+			return nil, err
+		}
+		if err := requireString("uid", record.UID); err != nil {
+			return nil, err
+		}
+		if record.ChannelType != metadb.ChannelTypeAgentGroup {
+			return nil, fmt.Errorf("%w: agent_group_member channel_type must be %d", ErrValidation, metadb.ChannelTypeAgentGroup)
+		}
+		if record.ActorKind > metadb.AgentActorKindAgent {
+			return nil, fmt.Errorf("%w: agent_group_member invalid actor_kind %d", ErrValidation, record.ActorKind)
+		}
+		if record.WakeMode > metadb.AgentWakeModeTargeted {
+			return nil, fmt.Errorf("%w: agent_group_member invalid wake_mode %d", ErrValidation, record.WakeMode)
+		}
+		return record, nil
 	case FileKindMetaUsers:
 		var record UserRecord
 		if err := decodeStrict(line, &record); err != nil {

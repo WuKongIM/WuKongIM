@@ -100,6 +100,7 @@ It does not own product policy or expose Pebble-specific APIs to callers.
 - Message JSONL preserves optional publication metadata and validates its bounds
   and source timestamp before import. Native rows/digests remain unchanged;
   import budgets and both comparison modes include the complete metadata.
+- Offline inspect (`meta.agent_group_policy`, `meta.agent_group_member`) and JSONL transfer (`meta.agent_group_policies`, `meta.agent_group_members`, omitted when empty) preserve AgentGroup (`12`) policies and orthogonal member attributes.
 - Shared replay stays in the message domain, separate from Slot metadata. Binary
   backups use version 2 for full copies, 3 for retired baselines/suffixes and 4 for retained Will receipts.
   JSONL export rejects durable MQTT metadata/replay/Will/funding evidence before

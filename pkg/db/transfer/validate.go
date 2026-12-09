@@ -102,6 +102,12 @@ func (v *bundleValidator) Visit(kind FileKind, record any) error {
 			return err
 		}
 		return v.validateHashSlot("message_updates", key.ChannelID, row.HashSlot)
+	case FileKindMetaAgentGroupPolicies:
+		row := record.(AgentGroupPolicyRecord)
+		return v.validateHashSlot("agent_group_policies", row.ChannelID, row.HashSlot)
+	case FileKindMetaAgentGroupMembers:
+		row := record.(AgentGroupMemberRecord)
+		return v.validateHashSlot("agent_group_members", row.ChannelID, row.HashSlot)
 	case FileKindMetaUsers:
 		row := record.(UserRecord)
 		return v.validateHashSlot("users", row.UID, row.HashSlot)
