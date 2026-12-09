@@ -65,73 +65,260 @@ func (l *ChannelLog) ReadReverse(ctx context.Context, fromSeq uint64, opts ReadO
 }
 
 func readMessageRowsReverseRaw(ctx context.Context, db *MessageDB, channelKey ChannelKey, fromSeq uint64, opts ReadOptions) ([]messageRow, error) {
-	if err := ctx.Err(); err != nil {
+	rows := make([]messageRow, 0, boundedCapacity(16, opts.Limit))
+	if err := scanMessageRowsReverseRaw(ctx, db, channelKey, nil, "", fromSeq, 0, opts, func(row messageRow) bool {
+		rows = append(rows, row)
+		return true
+	}); err != nil {
 		return nil, err
 	}
+	return rows, nil
+}
+
+// scanMessageRowsReverseRaw streams reverse-ordered message rows using zero-copy
+// Pebble iterator key/value views and pooled scratch bounds without building an
+// intermediate []messageRow slice.
+func scanMessageRowsReverseRaw(
+	ctx context.Context,
+	db *MessageDB,
+	channelKey ChannelKey,
+	cachedRowPrefix []byte,
+	expectedChannelID string,
+	fromSeq uint64,
+	minSeq uint64,
+	opts ReadOptions,
+	emit func(messageRow) bool,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if db == nil || db.engine == nil {
-		return nil, dberrors.ErrClosed
+		return dberrors.ErrClosed
+	}
+	if minSeq > 0 && fromSeq < minSeq {
+		return nil
 	}
 	// A persisted preview already knows its selected sequence. Read that exact
 	// row without a range iterator; a missing bound still needs predecessor
 	// lookup. Decode/corruption and I/O errors must never fall back to older data.
 	if opts.Limit == 1 && fromSeq > 0 && fromSeq < math.MaxUint64 {
-		row, found, err := getMessageRowBySeq(ctx, db, channelKey, fromSeq)
+		row, found, err := getMessageRowBySeqWithPrefixExpected(ctx, db, channelKey, cachedRowPrefix, expectedChannelID, fromSeq)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if found {
 			// As with range reads, the first record is returned even when its
 			// payload exceeds MaxBytes; callers enforce their response budget.
-			return []messageRow{row}, nil
+			emit(row)
+			return nil
 		}
 	}
-	prefix := encodeMessageRowPrefix(channelKey)
-	span := keycodec.NewPrefixSpan(prefix)
-	end := span.End
-	if fromSeq < math.MaxUint64 {
-		end = encodeMessageRowKey(channelKey, fromSeq+1, messageHeaderFamilyID)
+	prefixScratch := borrowKeyScratch()
+	defer releaseKeyScratch(prefixScratch)
+	var prefix []byte
+	if len(cachedRowPrefix) > 0 {
+		prefix = cachedRowPrefix
+	} else {
+		prefix = appendMessageTableKey(prefixScratch[:0], channelKey, keycodec.SpaceRow)
 	}
-	iter, err := db.engine.NewIter(engine.Span{Start: span.Start, End: end}, engine.IterOptions{})
+	endScratch := borrowKeyScratch()
+	defer releaseKeyScratch(endScratch)
+	var end []byte
+	if fromSeq < math.MaxUint64 {
+		end = append(endScratch[:0], prefix...)
+		end = keycodec.AppendUint64(end, fromSeq+1)
+		end = keycodec.AppendUint16(end, messageHeaderFamilyID)
+	} else {
+		end = appendPrefixEnd(endScratch[:0], prefix)
+	}
+	start := prefix
+	var startScratch *[keyScratchBufSize]byte
+	if minSeq > 0 {
+		startScratch = borrowKeyScratch()
+		defer releaseKeyScratch(startScratch)
+		start = append(startScratch[:0], prefix...)
+		start = keycodec.AppendUint64(start, minSeq)
+		start = keycodec.AppendUint16(start, messageHeaderFamilyID)
+	}
+	iter, err := db.engine.NewIter(engine.Span{Start: start, End: end}, engine.IterOptions{})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer iter.Close()
 
-	rows := make([]messageRow, 0, boundedCapacity(16, opts.Limit))
-	var totalBytes int
+	var (
+		emitted    int
+		totalBytes int
+	)
 	for ok := iter.Last(); ok; ok = iter.Prev() {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		key := iter.Key()
-		seq, familyID, ok := decodeMessageRowKey(channelKey, key)
+		key := iter.KeyView()
+		seq, familyID, ok := decodeMessageRowKeyWithPrefix(prefix, key)
 		if !ok || seq > fromSeq || familyID != messageHeaderFamilyID {
 			continue
 		}
-		value, err := iter.Value()
+		if minSeq > 0 && seq < minSeq {
+			break
+		}
+		value, err := iter.ValueView()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		row := messageRow{MessageSeq: seq}
-		if err := decodeMessageHeader(key, value, &row); err != nil {
-			return nil, err
+		if err := decodeMessageHeaderExpected(key, value, &row, expectedChannelID); err != nil {
+			return err
 		}
 		if err := validateMaterializedMessageRow(row); err != nil {
-			return nil, err
+			return err
 		}
-		if opts.MaxBytes > 0 && len(rows) > 0 && totalBytes+len(row.Payload)+len(row.PublicationMetadata) > opts.MaxBytes {
+		if opts.MaxBytes > 0 && emitted > 0 && totalBytes+len(row.Payload)+len(row.PublicationMetadata) > opts.MaxBytes {
 			break
 		}
-		rows = append(rows, row)
+		emitted++
 		totalBytes += len(row.Payload) + len(row.PublicationMetadata)
-		if opts.Limit > 0 && len(rows) >= opts.Limit {
+		if !emit(row) {
 			break
+		}
+		if opts.Limit > 0 && emitted >= opts.Limit {
+			break
+		}
+	}
+	return iter.Error()
+}
+
+// scanMessageRowsForwardRaw streams ascending-ordered message rows using
+// zero-copy Pebble iterator key/value views and pooled scratch bounds.
+func scanMessageRowsForwardRaw(
+	ctx context.Context,
+	db *MessageDB,
+	channelKey ChannelKey,
+	cachedRowPrefix []byte,
+	expectedChannelID string,
+	fromSeq uint64,
+	maxSeq uint64,
+	opts ReadOptions,
+	emit func(messageRow) bool,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if db == nil || db.engine == nil {
+		return dberrors.ErrClosed
+	}
+	if fromSeq == 0 {
+		fromSeq = 1
+	}
+	if maxSeq > 0 && fromSeq > maxSeq {
+		return nil
+	}
+	prefixScratch := borrowKeyScratch()
+	defer releaseKeyScratch(prefixScratch)
+	var prefix []byte
+	if len(cachedRowPrefix) > 0 {
+		prefix = cachedRowPrefix
+	} else {
+		prefix = appendMessageTableKey(prefixScratch[:0], channelKey, keycodec.SpaceRow)
+	}
+	startScratch := borrowKeyScratch()
+	defer releaseKeyScratch(startScratch)
+	start := append(startScratch[:0], prefix...)
+	start = keycodec.AppendUint64(start, fromSeq)
+	start = keycodec.AppendUint16(start, messageHeaderFamilyID)
+
+	endScratch := borrowKeyScratch()
+	defer releaseKeyScratch(endScratch)
+	var end []byte
+	if maxSeq > 0 && maxSeq < math.MaxUint64 {
+		end = append(endScratch[:0], prefix...)
+		end = keycodec.AppendUint64(end, maxSeq+1)
+		end = keycodec.AppendUint16(end, messageHeaderFamilyID)
+	} else {
+		end = appendPrefixEnd(endScratch[:0], prefix)
+	}
+	iter, err := db.engine.NewIter(engine.Span{Start: start, End: end}, engine.IterOptions{})
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+
+	var (
+		emitted    int
+		totalBytes int
+		current    messageRow
+		currentSeq uint64
+		haveRow    bool
+		haveHeader bool
+	)
+	flush := func() (bool, error) {
+		if !haveRow {
+			return false, nil
+		}
+		if !haveHeader {
+			return false, fmt.Errorf("%w: incomplete message row at seq %d", dberrors.ErrCorruptState, currentSeq)
+		}
+		if err := validateMaterializedMessageRow(current); err != nil {
+			return false, err
+		}
+		payloadBytes := len(current.Payload) + len(current.PublicationMetadata)
+		if opts.MaxBytes > 0 && emitted > 0 && totalBytes+payloadBytes > opts.MaxBytes {
+			return true, nil
+		}
+		emitted++
+		totalBytes += payloadBytes
+		row := current
+		haveRow = false
+		haveHeader = false
+		current = messageRow{}
+		currentSeq = 0
+		if !emit(row) {
+			return true, nil
+		}
+		if opts.Limit > 0 && emitted >= opts.Limit {
+			return true, nil
+		}
+		return false, nil
+	}
+
+	for ok := iter.First(); ok; ok = iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		storageKey := iter.KeyView()
+		seq, familyID, ok := decodeMessageRowKeyWithPrefix(prefix, storageKey)
+		if !ok {
+			continue
+		}
+		if maxSeq > 0 && seq > maxSeq {
+			break
+		}
+		if !haveRow || seq != currentSeq {
+			stop, err := flush()
+			if err != nil || stop {
+				return err
+			}
+			current = messageRow{MessageSeq: seq}
+			currentSeq = seq
+			haveRow = true
+		}
+		value, err := iter.ValueView()
+		if err != nil {
+			return err
+		}
+		switch familyID {
+		case messageHeaderFamilyID:
+			if err := decodeMessageHeaderExpected(storageKey, value, &current, expectedChannelID); err != nil {
+				return err
+			}
+			haveHeader = true
 		}
 	}
 	if err := iter.Error(); err != nil {
-		return nil, err
+		return err
 	}
-	return rows, nil
+	_, err = flush()
+	return err
 }
 
 // GetLastVisibleMessage returns the newest message whose sequence is greater than visibleAfterSeq.
@@ -143,9 +330,18 @@ func (l *ChannelLog) GetLastVisibleMessage(ctx context.Context, visibleAfterSeq 
 	if err := ctx.Err(); err != nil {
 		return Message{}, false, err
 	}
-	prefix := encodeMessageRowPrefix(l.key)
-	span := keycodec.NewPrefixSpan(prefix)
-	iter, err := l.db.engine.NewIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
+	prefixScratch := borrowKeyScratch()
+	defer releaseKeyScratch(prefixScratch)
+	var prefix []byte
+	if l.appendKeyCache != nil && len(l.appendKeyCache.rowPrefix) > 0 {
+		prefix = l.appendKeyCache.rowPrefix
+	} else {
+		prefix = appendMessageTableKey(prefixScratch[:0], l.key, keycodec.SpaceRow)
+	}
+	endScratch := borrowKeyScratch()
+	defer releaseKeyScratch(endScratch)
+	end := appendPrefixEnd(endScratch[:0], prefix)
+	iter, err := l.db.engine.NewIter(engine.Span{Start: prefix, End: end}, engine.IterOptions{})
 	if err != nil {
 		return Message{}, false, err
 	}
@@ -155,7 +351,7 @@ func (l *ChannelLog) GetLastVisibleMessage(ctx context.Context, visibleAfterSeq 
 		if err := ctx.Err(); err != nil {
 			return Message{}, false, err
 		}
-		seq, familyID, ok := decodeMessageRowKey(l.key, iter.Key())
+		seq, familyID, ok := decodeMessageRowKeyWithPrefix(prefix, iter.KeyView())
 		if !ok {
 			continue
 		}
@@ -184,93 +380,12 @@ func (l *ChannelLog) readForward(ctx context.Context, fromSeq uint64, maxSeq uin
 }
 
 func readMessagesRaw(ctx context.Context, db *MessageDB, channelKey ChannelKey, fromSeq uint64, maxSeq uint64, opts ReadOptions) ([]Message, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if db == nil || db.engine == nil {
-		return nil, dberrors.ErrClosed
-	}
-	prefix := encodeMessageRowPrefix(channelKey)
-	span := keycodec.NewPrefixSpan(prefix)
-	start := encodeMessageRowKey(channelKey, fromSeq, messageHeaderFamilyID)
-	iter, err := db.engine.NewIter(engine.Span{Start: start, End: span.End}, engine.IterOptions{})
-	if err != nil {
-		return nil, err
-	}
-	defer iter.Close()
-
 	messages := make([]Message, 0, boundedCapacity(16, opts.Limit))
-	var totalBytes int
-	var current messageRow
-	var currentSeq uint64
-	var haveRow bool
-	var haveHeader bool
-
-	flush := func() (bool, error) {
-		if !haveRow {
-			return false, nil
-		}
-		if !haveHeader {
-			return false, fmt.Errorf("%w: incomplete message row at seq %d", dberrors.ErrCorruptState, currentSeq)
-		}
-		if err := validateMaterializedMessageRow(current); err != nil {
-			return false, err
-		}
-		msg := messageFromRow(current)
-		var stop bool
-		messages, totalBytes, stop = appendReadMessage(messages, totalBytes, msg, opts)
-		haveRow = false
-		haveHeader = false
-		current = messageRow{}
-		currentSeq = 0
-		return stop, nil
-	}
-
-	for ok := iter.First(); ok; ok = iter.Next() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		storageKey := iter.Key()
-		seq, familyID, ok := decodeMessageRowKey(channelKey, storageKey)
-		if !ok {
-			continue
-		}
-		if maxSeq > 0 && seq > maxSeq {
-			break
-		}
-		if !haveRow || seq != currentSeq {
-			stop, err := flush()
-			if err != nil {
-				return nil, err
-			}
-			if stop {
-				return messages, nil
-			}
-			current = messageRow{MessageSeq: seq}
-			currentSeq = seq
-			haveRow = true
-		}
-		value, err := iter.Value()
-		if err != nil {
-			return nil, err
-		}
-		switch familyID {
-		case messageHeaderFamilyID:
-			if err := decodeMessageHeader(storageKey, value, &current); err != nil {
-				return nil, err
-			}
-			haveHeader = true
-		}
-	}
-	if err := iter.Error(); err != nil {
+	if err := scanMessageRowsForwardRaw(ctx, db, channelKey, nil, "", fromSeq, maxSeq, opts, func(row messageRow) bool {
+		messages = append(messages, ownedMessageFromRow(row))
+		return true
+	}); err != nil {
 		return nil, err
-	}
-	stop, err := flush()
-	if err != nil {
-		return nil, err
-	}
-	if stop {
-		return messages, nil
 	}
 	return messages, nil
 }

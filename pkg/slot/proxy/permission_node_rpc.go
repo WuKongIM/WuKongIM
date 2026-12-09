@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
@@ -131,18 +130,11 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 	}
 
 	var (
-		flatIndicesStack [256]int
-		offsetsStack     [32]int
-		writePosStack    [32]int
-		flatIndices      []int
-		offsets          []int
-		writePos         []int
+		offsetsStack  [32]int
+		writePosStack [32]int
+		offsets       []int
+		writePos      []int
 	)
-	if validCount <= len(flatIndicesStack) {
-		flatIndices = flatIndicesStack[:validCount]
-	} else {
-		flatIndices = make([]int, validCount)
-	}
 	if len(slotIDs) <= len(offsetsStack) {
 		offsets = offsetsStack[:len(slotIDs)]
 		writePos = writePosStack[:len(slotIDs)]
@@ -156,6 +148,7 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 		cursor += c
 	}
 	copy(writePos, offsets)
+	flatIndices := make([]int, validCount)
 	for index, slotID := range slotOf {
 		if slotID == 0 {
 			continue
@@ -175,26 +168,32 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 		writePos[pos]++
 	}
 
+	// Classify slots by leader on stack, then pack all slot slices into one exact
+	// backing array so worker closures never pull oversized fixed buffers onto the heap.
 	var (
-		localSlotsBuf [32]permissionSlotSlice
-		localSlots    = localSlotsBuf[:0]
-		fallbackSlots []permissionSlotSlice
-	)
-	type remoteNodeBucket struct {
-		nodeID multiraft.NodeID
-		slots  []permissionSlotSlice
-	}
-	var remoteBucketsBuf [8]remoteNodeBucket
-	remoteBuckets := remoteBucketsBuf[:0]
-	for i, slotID := range slotIDs {
-		slice := permissionSlotSlice{
-			slotID:  slotID,
-			indices: flatIndices[offsets[i] : offsets[i]+slotCounts[i]],
+		slotClassStack  [32]int // -1 local, -2 fallback, >=0 remoteBucket index
+		slotClass       []int
+		localCount      int
+		fallbackCount   int
+		remoteBucketCap [8]struct {
+			nodeID multiraft.NodeID
+			count  int
+			offset int
+			write  int
 		}
+		remoteBuckets = remoteBucketCap[:0]
+	)
+	if len(slotIDs) <= len(slotClassStack) {
+		slotClass = slotClassStack[:len(slotIDs)]
+	} else {
+		slotClass = make([]int, len(slotIDs))
+	}
+	for i, slotID := range slotIDs {
 		leader, err := s.cluster.LeaderOf(slotID)
 		switch {
 		case err == nil && s.cluster.IsLocal(leader):
-			localSlots = append(localSlots, slice)
+			slotClass[i] = -1
+			localCount++
 		case err == nil && leader != 0:
 			found := -1
 			for bi := range remoteBuckets {
@@ -204,30 +203,77 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 				}
 			}
 			if found < 0 {
-				remoteBuckets = append(remoteBuckets, remoteNodeBucket{nodeID: leader, slots: make([]permissionSlotSlice, 0, 8)})
+				remoteBuckets = append(remoteBuckets, struct {
+					nodeID multiraft.NodeID
+					count  int
+					offset int
+					write  int
+				}{nodeID: leader})
 				found = len(remoteBuckets) - 1
 			}
-			remoteBuckets[found].slots = append(remoteBuckets[found].slots, slice)
+			slotClass[i] = found
+			remoteBuckets[found].count++
 		default:
-			fallbackSlots = append(fallbackSlots, slice)
+			slotClass[i] = -2
+			fallbackCount++
 		}
 	}
 
-	var tasksBuf [16]permissionNodeTask
-	tasks := tasksBuf[:0]
-	if len(localSlots) > 0 {
-		tasks = append(tasks, permissionNodeTask{local: true, slots: localSlots})
+	allSlots := make([]permissionSlotSlice, len(slotIDs))
+	localWrite := 0
+	slotCursor := localCount
+	for bi := range remoteBuckets {
+		remoteBuckets[bi].offset = slotCursor
+		remoteBuckets[bi].write = slotCursor
+		slotCursor += remoteBuckets[bi].count
 	}
-	if len(remoteBuckets) > 0 {
-		if len(remoteBuckets) > 1 {
-			sort.Slice(remoteBuckets, func(i, j int) bool { return remoteBuckets[i].nodeID < remoteBuckets[j].nodeID })
+	fallbackStart := slotCursor
+	fallbackWrite := fallbackStart
+	for i, slotID := range slotIDs {
+		sl := permissionSlotSlice{
+			slotID:  slotID,
+			indices: flatIndices[offsets[i] : offsets[i]+slotCounts[i]],
 		}
-		for _, bucket := range remoteBuckets {
-			tasks = append(tasks, permissionNodeTask{nodeID: bucket.nodeID, slots: bucket.slots})
+		cls := slotClass[i]
+		switch {
+		case cls == -1:
+			allSlots[localWrite] = sl
+			localWrite++
+		case cls >= 0:
+			w := remoteBuckets[cls].write
+			allSlots[w] = sl
+			remoteBuckets[cls].write = w + 1
+		default:
+			allSlots[fallbackWrite] = sl
+			fallbackWrite++
 		}
 	}
-	for _, fb := range fallbackSlots {
-		tasks = append(tasks, permissionNodeTask{fallback: true, slots: []permissionSlotSlice{fb}})
+
+	// Inline insertion sort avoids capturing remoteBuckets in a sort.Slice closure.
+	for i := 1; i < len(remoteBuckets); i++ {
+		cur := remoteBuckets[i]
+		j := i - 1
+		for j >= 0 && remoteBuckets[j].nodeID > cur.nodeID {
+			remoteBuckets[j+1] = remoteBuckets[j]
+			j--
+		}
+		remoteBuckets[j+1] = cur
+	}
+
+	taskCount := len(remoteBuckets) + fallbackCount
+	if localCount > 0 {
+		taskCount++
+	}
+	tasks := make([]permissionNodeTask, 0, taskCount)
+	if localCount > 0 {
+		tasks = append(tasks, permissionNodeTask{local: true, slots: allSlots[:localCount]})
+	}
+	for _, b := range remoteBuckets {
+		tasks = append(tasks, permissionNodeTask{nodeID: b.nodeID, slots: allSlots[b.offset : b.offset+b.count]})
+	}
+	for i := 0; i < fallbackCount; i++ {
+		pos := fallbackStart + i
+		tasks = append(tasks, permissionNodeTask{fallback: true, slots: allSlots[pos : pos+1]})
 	}
 
 	runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(tasks), func(taskIdx int) {

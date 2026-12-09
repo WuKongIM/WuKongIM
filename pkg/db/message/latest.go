@@ -144,10 +144,14 @@ func decodeGlobalMessageIDIndexValue(value []byte) (ChannelKey, uint64, error) {
 }
 
 func getMessageRowBySeq(ctx context.Context, db *MessageDB, channelKey ChannelKey, seq uint64) (messageRow, bool, error) {
-	return getMessageRowBySeqWithPrefix(ctx, db, channelKey, nil, seq)
+	return getMessageRowBySeqWithPrefixExpected(ctx, db, channelKey, nil, "", seq)
 }
 
 func getMessageRowBySeqWithPrefix(ctx context.Context, db *MessageDB, channelKey ChannelKey, rowPrefix []byte, seq uint64) (messageRow, bool, error) {
+	return getMessageRowBySeqWithPrefixExpected(ctx, db, channelKey, rowPrefix, "", seq)
+}
+
+func getMessageRowBySeqWithPrefixExpected(ctx context.Context, db *MessageDB, channelKey ChannelKey, rowPrefix []byte, expectedChannelID string, seq uint64) (messageRow, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return messageRow{}, false, err
 	}
@@ -166,7 +170,7 @@ func getMessageRowBySeqWithPrefix(ctx context.Context, db *MessageDB, channelKey
 	}
 	row := messageRow{MessageSeq: seq}
 	okHeader, err := db.engine.View(headerKey, func(headerValue []byte) error {
-		return decodeMessageHeader(headerKey, headerValue, &row)
+		return decodeMessageHeaderExpected(headerKey, headerValue, &row, expectedChannelID)
 	})
 	if err != nil {
 		return messageRow{}, false, err

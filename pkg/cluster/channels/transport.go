@@ -286,7 +286,7 @@ func (c *TransportClient) ForwardConversationHeads(ctx context.Context, node ch.
 	if err != nil {
 		return ConversationHeadsResponse{}, err
 	}
-	return decodeConversationHeadsResponse(resp)
+	return decodeConversationHeadsResponseWithHints(resp, req.Items)
 }
 
 // ForwardCommittedReads sends one aligned same-leader committed-message batch to node.
@@ -299,7 +299,7 @@ func (c *TransportClient) ForwardCommittedReads(ctx context.Context, node ch.Nod
 	if err != nil {
 		return CommittedReadsResponse{}, err
 	}
-	return decodeCommittedReadsResponse(resp)
+	return decodeCommittedReadsResponseWithHints(resp, req.Items)
 }
 
 func (c *TransportClient) call(ctx context.Context, node uint64, serviceID uint8, payload []byte) ([]byte, error) {

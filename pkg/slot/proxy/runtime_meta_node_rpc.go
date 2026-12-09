@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
@@ -128,18 +127,11 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 	}
 
 	var (
-		flatIndicesStack [256]int
-		offsetsStack     [32]int
-		writePosStack    [32]int
-		flatIndices      []int
-		offsets          []int
-		writePos         []int
+		offsetsStack  [32]int
+		writePosStack [32]int
+		offsets       []int
+		writePos      []int
 	)
-	if validCount <= len(flatIndicesStack) {
-		flatIndices = flatIndicesStack[:validCount]
-	} else {
-		flatIndices = make([]int, validCount)
-	}
 	if len(slotIDs) <= len(offsetsStack) {
 		offsets = offsetsStack[:len(slotIDs)]
 		writePos = writePosStack[:len(slotIDs)]
@@ -153,6 +145,7 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 		cursor += c
 	}
 	copy(writePos, offsets)
+	flatIndices := make([]int, validCount)
 	for i, slotID := range slotOf {
 		if slotID == 0 {
 			continue
@@ -173,25 +166,29 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 	}
 
 	var (
-		localSlotsBuf [32]runtimeMetaSlotSlice
-		localSlots    = localSlotsBuf[:0]
-		fallbackSlots []runtimeMetaSlotSlice
-	)
-	type remoteNodeBucket struct {
-		nodeID multiraft.NodeID
-		slots  []runtimeMetaSlotSlice
-	}
-	var remoteBucketsBuf [8]remoteNodeBucket
-	remoteBuckets := remoteBucketsBuf[:0]
-	for i, slotID := range slotIDs {
-		sl := runtimeMetaSlotSlice{
-			slotID:  slotID,
-			indices: flatIndices[offsets[i] : offsets[i]+slotCounts[i]],
+		slotClassStack  [32]int
+		slotClass       []int
+		localCount      int
+		fallbackCount   int
+		remoteBucketCap [8]struct {
+			nodeID multiraft.NodeID
+			count  int
+			offset int
+			write  int
 		}
+		remoteBuckets = remoteBucketCap[:0]
+	)
+	if len(slotIDs) <= len(slotClassStack) {
+		slotClass = slotClassStack[:len(slotIDs)]
+	} else {
+		slotClass = make([]int, len(slotIDs))
+	}
+	for i, slotID := range slotIDs {
 		leader, err := s.cluster.LeaderOf(slotID)
 		switch {
 		case err == nil && s.cluster.IsLocal(leader):
-			localSlots = append(localSlots, sl)
+			slotClass[i] = -1
+			localCount++
 		case err == nil && leader != 0:
 			found := -1
 			for bi := range remoteBuckets {
@@ -201,30 +198,76 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 				}
 			}
 			if found < 0 {
-				remoteBuckets = append(remoteBuckets, remoteNodeBucket{nodeID: leader, slots: make([]runtimeMetaSlotSlice, 0, 8)})
+				remoteBuckets = append(remoteBuckets, struct {
+					nodeID multiraft.NodeID
+					count  int
+					offset int
+					write  int
+				}{nodeID: leader})
 				found = len(remoteBuckets) - 1
 			}
-			remoteBuckets[found].slots = append(remoteBuckets[found].slots, sl)
+			slotClass[i] = found
+			remoteBuckets[found].count++
 		default:
-			fallbackSlots = append(fallbackSlots, sl)
+			slotClass[i] = -2
+			fallbackCount++
 		}
 	}
 
-	var tasksBuf [16]runtimeMetaNodeTask
-	tasks := tasksBuf[:0]
-	if len(localSlots) > 0 {
-		tasks = append(tasks, runtimeMetaNodeTask{local: true, slots: localSlots})
+	allSlots := make([]runtimeMetaSlotSlice, len(slotIDs))
+	localWrite := 0
+	slotCursor := localCount
+	for bi := range remoteBuckets {
+		remoteBuckets[bi].offset = slotCursor
+		remoteBuckets[bi].write = slotCursor
+		slotCursor += remoteBuckets[bi].count
 	}
-	if len(remoteBuckets) > 0 {
-		if len(remoteBuckets) > 1 {
-			sort.Slice(remoteBuckets, func(i, j int) bool { return remoteBuckets[i].nodeID < remoteBuckets[j].nodeID })
+	fallbackStart := slotCursor
+	fallbackWrite := fallbackStart
+	for i, slotID := range slotIDs {
+		sl := runtimeMetaSlotSlice{
+			slotID:  slotID,
+			indices: flatIndices[offsets[i] : offsets[i]+slotCounts[i]],
 		}
-		for _, bucket := range remoteBuckets {
-			tasks = append(tasks, runtimeMetaNodeTask{nodeID: bucket.nodeID, slots: bucket.slots})
+		cls := slotClass[i]
+		switch {
+		case cls == -1:
+			allSlots[localWrite] = sl
+			localWrite++
+		case cls >= 0:
+			w := remoteBuckets[cls].write
+			allSlots[w] = sl
+			remoteBuckets[cls].write = w + 1
+		default:
+			allSlots[fallbackWrite] = sl
+			fallbackWrite++
 		}
 	}
-	for _, fb := range fallbackSlots {
-		tasks = append(tasks, runtimeMetaNodeTask{fallback: true, slots: []runtimeMetaSlotSlice{fb}})
+
+	for i := 1; i < len(remoteBuckets); i++ {
+		cur := remoteBuckets[i]
+		j := i - 1
+		for j >= 0 && remoteBuckets[j].nodeID > cur.nodeID {
+			remoteBuckets[j+1] = remoteBuckets[j]
+			j--
+		}
+		remoteBuckets[j+1] = cur
+	}
+
+	taskCount := len(remoteBuckets) + fallbackCount
+	if localCount > 0 {
+		taskCount++
+	}
+	tasks := make([]runtimeMetaNodeTask, 0, taskCount)
+	if localCount > 0 {
+		tasks = append(tasks, runtimeMetaNodeTask{local: true, slots: allSlots[:localCount]})
+	}
+	for _, b := range remoteBuckets {
+		tasks = append(tasks, runtimeMetaNodeTask{nodeID: b.nodeID, slots: allSlots[b.offset : b.offset+b.count]})
+	}
+	for i := 0; i < fallbackCount; i++ {
+		pos := fallbackStart + i
+		tasks = append(tasks, runtimeMetaNodeTask{fallback: true, slots: allSlots[pos : pos+1]})
 	}
 
 	runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotRuntimeMetaBatch, len(tasks), func(taskIdx int) {
