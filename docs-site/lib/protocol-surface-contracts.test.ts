@@ -276,7 +276,8 @@ describe('protocol surface contracts', () => {
     expect(protocol).toContain('digit&127');
     expect(encoder).toContain('if bl > math.MaxInt16');
     expect(encoder).toContain('e.WriteInt16(bl)');
-    expect(encoder).toContain('byte(i >> 56)');
+    expect(encoder).toContain('binary.BigEndian.AppendUint64');
+    expect(encoder).toContain('binary.BigEndian.PutUint64');
     expect(frameCommon).toContain('LegacyMessageSeqVersion = 5');
     expect(frameCommon).toContain('MessageSeqU64Version    = 6');
     expect(messageSeq).toContain('version <= frame.LegacyMessageSeqVersion');
