@@ -206,6 +206,29 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 
 	if len(eligible) == 1 {
 		runBarrier(0)
+	} else if batchReader, ok := s.cluster.(interface {
+		ReadSlotBarriers(context.Context, []multiraft.SlotID) []error
+	}); ok {
+		// Batch all eligible local Slots in one runtime call so outbound Raft
+		// ReadIndex heartbeats coalesce into one frame per follower peer without
+		// spawning per-Slot worker goroutines.
+		slots := make([]multiraft.SlotID, len(eligible))
+		for i := range eligible {
+			slots[i] = eligible[i].slot
+		}
+		barrierStart := s.startMessageUpdateStage()
+		errs := batchReader.ReadSlotBarriers(ctx, slots)
+		for i := range eligible {
+			var err error
+			if i < len(errs) {
+				err = errs[i]
+			} else {
+				err = ErrReadStaleRoute
+			}
+			s.finishMessageUpdateStage("barrier", barrierStart, err)
+			eligible[i].barrierErr = err
+			eligible[i].ready = err == nil
+		}
 	} else {
 		runMessageUpdateWorkers(len(eligible), runBarrier)
 	}

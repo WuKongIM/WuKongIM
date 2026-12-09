@@ -178,9 +178,72 @@ type networkSlotTransport struct {
 func (networkSlotTransport) OwnsReadyMessagePayloads() bool { return true }
 
 func (t networkSlotTransport) Send(ctx context.Context, batch []multiraft.Envelope) error {
-	if t.sender == nil {
+	if t.sender == nil || len(batch) == 0 {
 		return nil
 	}
+	if len(batch) == 1 {
+		nodeID := batch[0].Message.To
+		if nodeID == 0 {
+			return nil
+		}
+		payload, err := encodeSlotRaftBatch(batch)
+		if err != nil {
+			return fmt.Errorf("encode Slot Raft batch for node %d: %w", nodeID, err)
+		}
+		if err := clusternet.SendOwnedPayload(ctx, t.sender, nodeID, clusternet.MsgSlotRaftBatch, payload); err != nil {
+			return fmt.Errorf("send Slot Raft batch to node %d: %w", nodeID, err)
+		}
+		return nil
+	}
+
+	// Fast path for up to 4 distinct peers (covers 3-node and 5-node Raft groups)
+	// without allocating a grouping map or per-peer envelope slices.
+	var peers [4]uint64
+	peerCount := 0
+	overflow := false
+	for i := range batch {
+		to := batch[i].Message.To
+		if to == 0 {
+			continue
+		}
+		found := false
+		for j := 0; j < peerCount; j++ {
+			if peers[j] == to {
+				found = true
+				break
+			}
+		}
+		if !found {
+			if peerCount == len(peers) {
+				overflow = true
+				break
+			}
+			peers[peerCount] = to
+			peerCount++
+		}
+	}
+
+	if !overflow {
+		if peerCount == 0 {
+			return nil
+		}
+		var sendErrs []error
+		for i := 0; i < peerCount; i++ {
+			nodeID := peers[i]
+			payload, err := encodeSlotRaftBatchForNode(batch, nodeID)
+			if err != nil {
+				sendErrs = append(sendErrs, fmt.Errorf("encode Slot Raft batch for node %d: %w", nodeID, err))
+				continue
+			}
+			if err := clusternet.SendOwnedPayload(ctx, t.sender, nodeID, clusternet.MsgSlotRaftBatch, payload); err != nil {
+				// One unavailable voter must not suppress election or replication
+				// messages for the remaining live voters in the same Ready batch.
+				sendErrs = append(sendErrs, fmt.Errorf("send Slot Raft batch to node %d: %w", nodeID, err))
+			}
+		}
+		return errors.Join(sendErrs...)
+	}
+
 	var sendErrs []error
 	for nodeID, envelopes := range groupSlotRaftEnvelopes(batch) {
 		payload, err := encodeSlotRaftBatch(envelopes)
@@ -218,41 +281,71 @@ func (h slotRaftBatchHandler) HandleRPC(ctx context.Context, payload []byte) ([]
 	if err != nil {
 		return nil, err
 	}
-	for _, env := range envelopes {
-		if h.runtime == nil {
-			continue
-		}
-		err := h.runtime.Step(ctx, env)
-		if errors.Is(err, multiraft.ErrSlotNotFound) || errors.Is(err, multiraft.ErrSlotClosed) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
+	if h.runtime == nil || len(envelopes) == 0 {
+		return nil, nil
+	}
+	if err := h.runtime.StepBatch(ctx, envelopes); err != nil {
+		return nil, err
 	}
 	return nil, nil
 }
 
 func encodeSlotRaftBatch(batch []multiraft.Envelope) ([]byte, error) {
-	messages := make([][]byte, len(batch))
-	size := len(slotRaftBatchMagic) + binary.MaxVarintLen64
-	for i, env := range batch {
-		message, err := env.Message.Marshal()
-		if err != nil {
-			return nil, err
+	return encodeSlotRaftBatchFiltered(batch, 0)
+}
+
+func encodeSlotRaftBatchForNode(batch []multiraft.Envelope, targetNodeID uint64) ([]byte, error) {
+	return encodeSlotRaftBatchFiltered(batch, targetNodeID)
+}
+
+// encodeSlotRaftBatchFiltered encodes all envelopes (when targetNodeID == 0) or
+// only envelopes addressed to targetNodeID directly into one pre-sized buffer
+// via raftpb.Message.MarshalToSizedBuffer with zero intermediate allocations.
+func encodeSlotRaftBatchFiltered(batch []multiraft.Envelope, targetNodeID uint64) ([]byte, error) {
+	count := uint64(0)
+	bodySize := 0
+	for i := range batch {
+		if targetNodeID != 0 && batch[i].Message.To != targetNodeID {
+			continue
 		}
-		messages[i] = message
-		size += binary.MaxVarintLen64 + binary.MaxVarintLen64 + len(message)
+		count++
+		msgSize := batch[i].Message.Size()
+		bodySize += slotRaftBatchUvarintLen(uint64(batch[i].SlotID)) +
+			slotRaftBatchUvarintLen(uint64(msgSize)) +
+			msgSize
 	}
-	payload := make([]byte, 0, size)
-	payload = append(payload, slotRaftBatchMagic...)
-	payload = appendSlotRaftBatchUvarint(payload, uint64(len(batch)))
-	for i, env := range batch {
-		payload = appendSlotRaftBatchUvarint(payload, uint64(env.SlotID))
-		payload = appendSlotRaftBatchUvarint(payload, uint64(len(messages[i])))
-		payload = append(payload, messages[i]...)
+	totalSize := len(slotRaftBatchMagic) + slotRaftBatchUvarintLen(count) + bodySize
+	payload := make([]byte, totalSize)
+	pos := copy(payload, slotRaftBatchMagic)
+	pos += binary.PutUvarint(payload[pos:], count)
+	for i := range batch {
+		if targetNodeID != 0 && batch[i].Message.To != targetNodeID {
+			continue
+		}
+		msgSize := batch[i].Message.Size()
+		pos += binary.PutUvarint(payload[pos:], uint64(batch[i].SlotID))
+		pos += binary.PutUvarint(payload[pos:], uint64(msgSize))
+		if msgSize > 0 {
+			n, err := batch[i].Message.MarshalToSizedBuffer(payload[pos : pos+msgSize])
+			if err != nil {
+				return nil, err
+			}
+			if n != msgSize {
+				return nil, fmt.Errorf("cluster: Slot Raft message marshal size mismatch (%d != %d)", n, msgSize)
+			}
+			pos += msgSize
+		}
 	}
 	return payload, nil
+}
+
+func slotRaftBatchUvarintLen(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
 }
 
 func decodeSlotRaftBatch(payload []byte) ([]multiraft.Envelope, error) {
@@ -292,12 +385,6 @@ func decodeSlotRaftBatch(payload []byte) ([]multiraft.Envelope, error) {
 		return nil, fmt.Errorf("cluster: trailing bytes in Slot Raft batch frame")
 	}
 	return out, nil
-}
-
-func appendSlotRaftBatchUvarint(dst []byte, value uint64) []byte {
-	var buf [binary.MaxVarintLen64]byte
-	n := binary.PutUvarint(buf[:], value)
-	return append(dst, buf[:n]...)
 }
 
 func readSlotRaftBatchUvarint(payload []byte, pos *int) (uint64, error) {

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
@@ -587,6 +588,136 @@ func TestIsRPCServiceNotFoundMatchesClusterNetSentinel(t *testing.T) {
 	wrapped := fmt.Errorf("%w: node 2 service %d", clusternet.ErrServiceNotFound, nodeMessageUpdateRPCServiceID)
 	require.True(t, isRPCServiceNotFound(wrapped))
 	require.False(t, isRPCServiceNotFound(errors.New("other error")))
+}
+
+type batchBarrierTrackingCluster struct {
+	*proxyTestCluster
+	mu           sync.Mutex
+	singleCalls  int
+	batchCalls   int
+	batchInputs  [][]multiraft.SlotID
+	failSlot     multiraft.SlotID
+	failSlotErr  error
+	onBatchAfter func()
+}
+
+func (c *batchBarrierTrackingCluster) ReadSlotBarrier(_ context.Context, slot multiraft.SlotID) error {
+	c.mu.Lock()
+	c.singleCalls++
+	failSlot, failErr := c.failSlot, c.failSlotErr
+	c.mu.Unlock()
+	if slot == failSlot && failErr != nil {
+		return failErr
+	}
+	return nil
+}
+
+func (c *batchBarrierTrackingCluster) ReadSlotBarriers(_ context.Context, slots []multiraft.SlotID) []error {
+	c.mu.Lock()
+	c.batchCalls++
+	c.batchInputs = append(c.batchInputs, append([]multiraft.SlotID(nil), slots...))
+	failSlot, failErr, after := c.failSlot, c.failSlotErr, c.onBatchAfter
+	c.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	errs := make([]error, len(slots))
+	for i, s := range slots {
+		if s == failSlot && failErr != nil {
+			errs[i] = failErr
+		}
+	}
+	return errs
+}
+
+type recordingMessageUpdateObserver struct {
+	mu     sync.Mutex
+	stages map[string]int
+}
+
+func (o *recordingMessageUpdateObserver) MessageUpdateReadObservationEnabled() bool { return true }
+
+func (o *recordingMessageUpdateObserver) ObserveMessageUpdateReadStage(stage string, _ string, _ time.Duration) {
+	o.mu.Lock()
+	if o.stages == nil {
+		o.stages = make(map[string]int)
+	}
+	o.stages[stage]++
+	o.mu.Unlock()
+}
+
+func TestNodeMessageUpdatesUsesReadSlotBarriersBatchOncePerNode(t *testing.T) {
+	ctx := context.Background()
+	nodes := startThreeNodeTwelveSlotStores(t)
+	observer := &recordingMessageUpdateObserver{}
+	tracked := &batchBarrierTrackingCluster{proxyTestCluster: nodes[1].cluster}
+	nodes[1].store = newProxyTestStore(nodes[1].cluster, nodes[1].db)
+	nodes[1].store.messageUpdateObserver = observer
+	nodes[1].store.cluster = tracked
+
+	// All 4 Slots (2, 5, 8, 11) are led by Node 2.
+	var reads []metadb.MessageUpdateRead
+	for _, slot := range []uint64{2, 5, 8, 11} {
+		chID := findChannelIDForSlot(t, nodes[0].cluster, slot, fmt.Sprintf("batch-barrier-s%d", slot))
+		reads = append(reads, metadb.MessageUpdateRead{ChannelID: chID, ChannelType: 2, IDs: []uint64{1}})
+	}
+
+	pages, err := nodes[0].store.ReadMessageUpdatesBatch(ctx, reads)
+	require.NoError(t, err)
+	require.Len(t, pages, 4)
+
+	tracked.mu.Lock()
+	singleCalls := tracked.singleCalls
+	batchCalls := tracked.batchCalls
+	batchInputs := tracked.batchInputs
+	tracked.mu.Unlock()
+
+	require.Equal(t, 0, singleCalls, "multi-Slot local batch must not invoke per-Slot ReadSlotBarrier")
+	require.Equal(t, 1, batchCalls, "multi-Slot local batch must invoke ReadSlotBarriers exactly once")
+	require.Len(t, batchInputs, 1)
+	require.ElementsMatch(t, []multiraft.SlotID{2, 5, 8, 11}, batchInputs[0])
+
+	observer.mu.Lock()
+	barrierStageCount := observer.stages["barrier"]
+	observer.mu.Unlock()
+	require.Equal(t, 4, barrierStageCount, "per-Slot barrier observer count must remain preserved")
+
+	// Partial ErrNotLeader on Slot 5 during ReadSlotBarriers must isolate only
+	// Slot 5 and redirect it to Node 3 while keeping Slots 2, 8, 11 served.
+	tracked.mu.Lock()
+	tracked.batchCalls = 0
+	tracked.failSlot = 5
+	tracked.failSlotErr = ErrNotLeader
+	tracked.mu.Unlock()
+	// Node 3 actually leads Slot 5; Node 2 discovers leadership loss inside
+	// ReadSlotBarriers and returns a leader hint to Node 3 for Slot 5 only.
+	nodes[2].cluster.mu.Lock()
+	nodes[2].cluster.leaders[5] = 3
+	nodes[2].cluster.mu.Unlock()
+	tracked.onBatchAfter = func() {
+		nodes[1].cluster.mu.Lock()
+		nodes[1].cluster.leaders[5] = 3
+		nodes[1].cluster.mu.Unlock()
+	}
+	pages, err = nodes[0].store.ReadMessageUpdatesBatch(ctx, reads)
+	require.NoError(t, err)
+	require.Len(t, pages, 4)
+
+	// Partial ErrReadStaleRoute on Slot 5 must surface ErrReadStaleRoute cleanly.
+	nodes[0].cluster.mu.Lock()
+	nodes[0].cluster.leaders[5] = 2
+	nodes[0].cluster.mu.Unlock()
+	nodes[1].cluster.mu.Lock()
+	nodes[1].cluster.leaders[5] = 2
+	nodes[1].cluster.mu.Unlock()
+	tracked.mu.Lock()
+	tracked.onBatchAfter = nil
+	tracked.failSlot = 5
+	tracked.failSlotErr = ErrReadStaleRoute
+	tracked.mu.Unlock()
+	pages, err = nodes[0].store.ReadMessageUpdatesBatch(ctx, reads)
+	require.ErrorIs(t, err, ErrReadStaleRoute)
+	require.Nil(t, pages)
 }
 
 func BenchmarkMessageUpdateBinaryVsJSONRoundtrip(b *testing.B) {
