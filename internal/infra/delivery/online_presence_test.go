@@ -108,3 +108,27 @@ func TestPresenceResolverReportsUnavailableDependencyPerTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestPresenceResolverFlatSlicesPreventCrossTargetAliasing(t *testing.T) {
+	first := authority.Target{HashSlot: 1, SlotID: 1, LeaderNodeID: 1, LeaderTerm: 1, ConfigEpoch: 1, RouteRevision: 1, AuthorityEpoch: 1}
+	second := authority.Target{HashSlot: 2, SlotID: 2, LeaderNodeID: 1, LeaderTerm: 1, ConfigEpoch: 1, RouteRevision: 1, AuthorityEpoch: 1}
+	fake := &targetedPresenceAuthorityForOnlineDeliveryTest{
+		results: []presenceusecase.EndpointLookupResult{
+			{Routes: []presenceusecase.Route{{UID: "u1", OwnerNodeID: 1, SessionID: 11}}},
+			{Routes: []presenceusecase.Route{{UID: "u2", OwnerNodeID: 2, SessionID: 22}}},
+		},
+	}
+	resolver := NewPresenceResolver(presenceusecase.New(presenceusecase.Options{Authority: fake}))
+	got := resolver.EndpointsByTargets(context.Background(), []onlinedelivery.RecipientTargetBatch{
+		{Target: first, Recipients: []channelappendcontract.Recipient{{UID: "u1"}}},
+		{Target: second, Recipients: []channelappendcontract.Recipient{{UID: "u2"}}},
+	})
+	if len(got) != 2 || len(got[0].Routes) != 1 || len(got[1].Routes) != 1 {
+		t.Fatalf("unexpected results: %#v", got)
+	}
+	// Appending to got[0].Routes must never overwrite got[1].Routes.
+	_ = append(got[0].Routes, onlinedelivery.Route{UID: "corrupted", SessionID: 99})
+	if got[1].Routes[0].UID != "u2" || got[1].Routes[0].SessionID != 22 {
+		t.Fatalf("flat backing aliased sibling target routes: %#v", got[1].Routes)
+	}
+}

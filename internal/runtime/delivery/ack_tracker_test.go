@@ -741,3 +741,75 @@ func TestAckTrackerPendingCountStaysConsistentAcrossMutations(t *testing.T) {
 		t.Fatalf("PendingCount() after expire = %d, want 0", got)
 	}
 }
+
+func TestAckTrackerSessionSetInlineAndOverflowLifecycle(t *testing.T) {
+	now := int64(500)
+	tracker := NewAckTracker(AckTrackerOptions{
+		ShardCount:           4,
+		MaxPendingPerSession: 6,
+		Now:                  func() int64 { return now },
+	})
+
+	// Bind 1..6 distinct messages on session 10 to cross the inline->map spill threshold.
+	for id := uint64(1); id <= 6; id++ {
+		res := tracker.BindResult(PendingRecvAck{UID: "u1", SessionID: 10, MessageID: id, DeliveredAt: int64(400 + id)})
+		if !res.Bound || !res.Added {
+			t.Fatalf("BindResult(msg=%d) = %#v, want bound & added", id, res)
+		}
+		if !tracker.FinishBind(PendingRecvAck{UID: "u1", SessionID: 10, MessageID: id}, res.Token) {
+			t.Fatalf("FinishBind(msg=%d) = false", id)
+		}
+	}
+	// Re-binding an already-present message must succeed without inflating session count.
+	dup := tracker.BindResult(PendingRecvAck{UID: "u1", SessionID: 10, MessageID: 3, DeliveredAt: 500})
+	if !dup.Bound || dup.Added {
+		t.Fatalf("duplicate BindResult(msg=3) = %#v, want bound & not added", dup)
+	}
+	tracker.FinishBind(PendingRecvAck{UID: "u1", SessionID: 10, MessageID: 3}, dup.Token)
+
+	// 7th distinct message must be rejected by MaxPendingPerSession=6.
+	if rejected := tracker.BindResult(PendingRecvAck{UID: "u1", SessionID: 10, MessageID: 7, DeliveredAt: 500}); rejected.Bound {
+		t.Fatalf("BindResult(msg=7) unexpectedly bound beyond limit: %#v", rejected)
+	}
+
+	// Ack one message from spilled session -> 7th must now be accepted.
+	if _, ok := tracker.Ack(Recvack{UID: "u1", SessionID: 10, MessageID: 2}); !ok {
+		t.Fatal("Ack(msg=2) = false, want true")
+	}
+	if accepted := tracker.BindResult(PendingRecvAck{UID: "u1", SessionID: 10, MessageID: 7, DeliveredAt: 500}); !accepted.Bound || !accepted.Added {
+		t.Fatalf("BindResult(msg=7) after Ack = %#v, want bound & added", accepted)
+	} else {
+		tracker.FinishBind(PendingRecvAck{UID: "u1", SessionID: 10, MessageID: 7}, accepted.Token)
+	}
+
+	// Inline-only session 20 (3 messages): delete middle, then expire remaining.
+	for id := uint64(101); id <= 103; id++ {
+		if !tracker.Bind(PendingRecvAck{UID: "u2", SessionID: 20, MessageID: id, DeliveredAt: 410}) {
+			t.Fatalf("Bind(session=20, msg=%d) = false", id)
+		}
+	}
+	if _, ok := tracker.Ack(Recvack{UID: "u2", SessionID: 20, MessageID: 102}); !ok {
+		t.Fatal("Ack(session=20, msg=102) = false, want true")
+	}
+	if got := tracker.PendingCount(); got != 8 {
+		t.Fatalf("PendingCount() = %d, want 8", got)
+	}
+
+	// Expire old entries across both spilled session 10 (msgs 1,4,5,6 <= 450) and inline session 20 (msgs 101,103).
+	expired := tracker.Expire(50 * time.Second)
+	if len(expired) != 6 {
+		t.Fatalf("Expire() removed %d items, want 6", len(expired))
+	}
+	if got := tracker.PendingCount(); got != 2 {
+		t.Fatalf("PendingCount() after expire = %d, want 2 (msgs 3 & 7)", got)
+	}
+
+	// SessionClosed clears remaining spilled entries cleanly.
+	removed := tracker.SessionClosed("u1", 10)
+	if len(removed) != 2 {
+		t.Fatalf("SessionClosed(u1, 10) removed %d, want 2", len(removed))
+	}
+	if got := tracker.PendingCount(); got != 0 {
+		t.Fatalf("PendingCount() after close = %d, want 0", got)
+	}
+}
