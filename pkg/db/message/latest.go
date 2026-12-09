@@ -1,6 +1,7 @@
 package message
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 
@@ -177,6 +178,50 @@ func getMessageRowBySeqWithPrefixExpected(ctx context.Context, db *MessageDB, ch
 	}
 	if !okHeader {
 		return messageRow{}, false, nil
+	}
+	if err := validateMaterializedMessageRow(row); err != nil {
+		return messageRow{}, false, err
+	}
+	return row, true, nil
+}
+
+// getMessageRowBySeqWithIterExpected looks up one exact message header row
+// using an unbounded shared iterator, avoiding per-channel Pebble Get/keyspan
+// setup and callback closure escapes during batched persisted head reads.
+func getMessageRowBySeqWithIterExpected(
+	ctx context.Context,
+	iter *engine.Iter,
+	channelKey ChannelKey,
+	rowPrefix []byte,
+	expectedChannelID string,
+	seq uint64,
+	keyBuf *[keyScratchBufSize]byte,
+) (messageRow, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return messageRow{}, false, err
+	}
+	var headerKey []byte
+	if len(rowPrefix) > 0 {
+		headerKey = append(keyBuf[:0], rowPrefix...)
+		headerKey = keycodec.AppendUint64(headerKey, seq)
+		headerKey = keycodec.AppendUint16(headerKey, messageHeaderFamilyID)
+	} else {
+		headerKey = appendMessageRowKey(keyBuf[:0], channelKey, seq, messageHeaderFamilyID)
+	}
+	if !iter.SeekGE(headerKey) {
+		return messageRow{}, false, iter.Error()
+	}
+	foundKey := iter.KeyView()
+	if !bytes.Equal(foundKey, headerKey) {
+		return messageRow{}, false, nil
+	}
+	headerValue, err := iter.ValueView()
+	if err != nil {
+		return messageRow{}, false, err
+	}
+	row := messageRow{MessageSeq: seq}
+	if err := decodeMessageHeaderExpected(foundKey, headerValue, &row, expectedChannelID); err != nil {
+		return messageRow{}, false, err
 	}
 	if err := validateMaterializedMessageRow(row); err != nil {
 		return messageRow{}, false, err

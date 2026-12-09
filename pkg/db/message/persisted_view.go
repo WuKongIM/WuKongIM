@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	channel "github.com/WuKongIM/WuKongIM/pkg/db/message/channelcompat"
 )
 
@@ -277,4 +278,375 @@ func (e *Engine) TryOpenPersistedViewBytes(key []byte, id channel.ChannelID) (Pe
 		return PersistedChannelView{}, false, toChannelError(err)
 	}
 	return view, ok, nil
+}
+
+// PersistedHeadBatchItem describes one warm/active channel lookup inside
+// ReadPersistedHeadsBatch.
+type PersistedHeadBatchItem struct {
+	Key               []byte
+	ID                channel.ChannelID
+	SenderUID         string
+	MinRetentionSeq   uint64
+	CountAfterSeq     uint64
+	KeepOrdinaryCount *uint64
+	MaxMessageBytes   int
+}
+
+// PersistedHeadBatchOutcome holds the resolved persisted preview for one batch
+// item. When Hit is false and Err is nil, the caller falls back to ChannelStore.
+type PersistedHeadBatchOutcome struct {
+	LEO                 uint64
+	RetentionThroughSeq uint64
+	LastSenderSeq       uint64
+	OrdinaryCount       uint64
+	UnreadBoundary      uint64
+	BoundaryComputed    bool
+	Message             channel.Message
+	Found               bool
+	Hit                 bool
+	Err                 error
+}
+
+type persistedBatchResolved struct {
+	key           ChannelKey
+	channelID     string
+	keyCache      *appendKeyCache
+	leo           uint64
+	retention     RetentionState
+	ordinaryEpoch uint64
+	eligible      bool
+}
+
+// ReadPersistedHeadsBatch resolves a batch of warm/active persisted channel
+// previews under one registry lock acquisition, one Pebble snapshot, and at
+// most one reusable Pebble iterator via SetBounds.
+func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []PersistedHeadBatchItem, out []PersistedHeadBatchOutcome) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(out) < len(items) {
+		return dberrors.ErrInvalidArgument
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if db == nil || db.registry == nil {
+		return dberrors.ErrClosed
+	}
+	if err := db.beginUse(); err != nil {
+		return err
+	}
+	defer db.endUse()
+
+	retGen, retCacheable := db.retentionReadGeneration()
+	if !retCacheable {
+		return nil
+	}
+	ordEpoch := db.ordinaryIndexEpoch.Load()
+
+	var resolvedBuf [64]persistedBatchResolved
+	var resolved []persistedBatchResolved
+	if len(items) <= len(resolvedBuf) {
+		resolved = resolvedBuf[:len(items)]
+	} else {
+		resolved = make([]persistedBatchResolved, len(items))
+	}
+
+	r := db.registry
+	r.mu.Lock()
+	if r.closed || r.closing.Load() || db.engine == nil {
+		r.mu.Unlock()
+		return dberrors.ErrClosed
+	}
+	anyEligible := false
+	for i := range items {
+		item := &items[i]
+		if len(item.Key) == 0 {
+			out[i].Err = dberrors.ErrInvalidArgument
+			continue
+		}
+		targetID := ChannelID{ID: item.ID.ID, Type: item.ID.Type}
+		var (
+			chanKey       ChannelKey
+			keyCache      *appendKeyCache
+			loaded        bool
+			leo           uint64
+			ret           *retentionReadState
+			ordinaryEpoch uint64
+		)
+		if entry := r.entries[ChannelKey(item.Key)]; entry != nil {
+			if entry.id != targetID {
+				out[i].Err = dberrors.ErrConflict
+				continue
+			}
+			chanKey = entry.key
+			keyCache = entry.appendKeyCache
+			loaded = entry.loaded.Load()
+			leo = entry.leo.Load()
+			ordinaryEpoch = entry.ordinaryIndexProofEpoch.Load()
+			ret = entry.retentionRead.Load()
+		} else if warm := r.warmEntries[ChannelKey(item.Key)]; warm != nil {
+			if warm.state.id != targetID {
+				r.removeWarmLocked(warm)
+				continue
+			}
+			r.warmOrder.moveToBack(warm)
+			chanKey = warm.state.key
+			keyCache = warm.state.appendKeyCache
+			loaded = warm.state.loaded
+			leo = warm.state.leo
+			ordinaryEpoch = warm.state.ordinaryIndexProofEpoch
+			ret = warm.state.retentionRead
+		}
+		if !loaded || keyCache == nil || ret == nil || ret.generation != retGen {
+			continue
+		}
+		resolved[i] = persistedBatchResolved{
+			key:           chanKey,
+			channelID:     item.ID.ID,
+			keyCache:      keyCache,
+			leo:           leo,
+			retention:     ret.state,
+			ordinaryEpoch: ordinaryEpoch,
+			eligible:      true,
+		}
+		anyEligible = true
+	}
+	r.mu.Unlock()
+
+	if !anyEligible {
+		return nil
+	}
+	if curGen, idle := db.retentionReadGeneration(); !idle || curGen != retGen {
+		return nil
+	}
+	curOrdEpoch := db.ordinaryIndexEpoch.Load()
+
+	needSnapshot := false
+	for i := range resolved {
+		if !resolved[i].eligible {
+			continue
+		}
+		ordinaryEmpty := ordEpoch != 0 && resolved[i].ordinaryEpoch == ordEpoch && curOrdEpoch == ordEpoch
+		if resolved[i].leo > 0 && !ordinaryEmpty {
+			resolved[i].eligible = false
+			continue
+		}
+		if resolved[i].leo > 0 {
+			needSnapshot = true
+		}
+	}
+
+	var (
+		snap       *engine.Snapshot
+		sharedIter *engine.Iter
+		keyBuf     *[keyScratchBufSize]byte
+		endBuf     *[keyScratchBufSize]byte
+	)
+	if needSnapshot {
+		var err error
+		// Snapshot is opened strictly after reading all cached LEOs so every
+		// channel's committed writes through LEO are visible in snap.
+		snap, err = db.engine.NewSnapshot()
+		if err != nil {
+			return err
+		}
+		defer snap.Close()
+		keyBuf = borrowKeyScratch()
+		defer releaseKeyScratch(keyBuf)
+		endBuf = borrowKeyScratch()
+		defer releaseKeyScratch(endBuf)
+		defer func() {
+			if sharedIter != nil {
+				_ = sharedIter.Close()
+			}
+		}()
+	}
+
+	ensureSharedIter := func() (*engine.Iter, error) {
+		if sharedIter != nil {
+			return sharedIter, nil
+		}
+		iter, err := snap.NewIter(engine.Span{}, engine.IterOptions{})
+		if err != nil {
+			return nil, err
+		}
+		sharedIter = iter
+		return sharedIter, nil
+	}
+
+	// Pass 1: resolve sender-last-send sequences using bounded SetBounds+Last
+	// on the shared iterator, and compute unread counts / boundaries.
+	anyTailRead := false
+	for i := range items {
+		if !resolved[i].eligible {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		item := &items[i]
+		resEntry := &resolved[i]
+		leo := resEntry.leo
+		retentionThrough := item.MinRetentionSeq
+		if resEntry.retention.LocalRetentionThroughSeq > retentionThrough {
+			retentionThrough = resEntry.retention.LocalRetentionThroughSeq
+		}
+		outcome := PersistedHeadBatchOutcome{
+			LEO:                 leo,
+			RetentionThroughSeq: retentionThrough,
+			Hit:                 true,
+		}
+		if leo == 0 {
+			out[i] = outcome
+			continue
+		}
+		if item.SenderUID != "" {
+			iter, err := ensureSharedIter()
+			if err != nil {
+				out[i] = PersistedHeadBatchOutcome{Err: err}
+				resolved[i].eligible = false
+				continue
+			}
+			var senderSeqPrefix []byte
+			if resEntry.keyCache != nil {
+				senderSeqPrefix = resEntry.keyCache.senderSeqIndexPrefix
+			}
+			seq, found, lookupErr := getLastSenderMessageSeqWithIter(ctx, iter, resEntry.key, senderSeqPrefix, item.SenderUID, leo, keyBuf, endBuf)
+			if lookupErr != nil {
+				out[i] = PersistedHeadBatchOutcome{Err: lookupErr}
+				resolved[i].eligible = false
+				continue
+			}
+			if found {
+				outcome.LastSenderSeq = seq
+			}
+		}
+		floor := item.CountAfterSeq
+		if retentionThrough > floor {
+			floor = retentionThrough
+		}
+		if outcome.LastSenderSeq > floor {
+			floor = outcome.LastSenderSeq
+		}
+		if leo > floor {
+			outcome.OrdinaryCount = leo - floor
+		}
+		if item.KeepOrdinaryCount != nil {
+			low := min(floor, leo)
+			keep := *item.KeepOrdinaryCount
+			if leo-low > keep {
+				low = leo - keep
+			}
+			outcome.UnreadBoundary = low
+			outcome.BoundaryComputed = true
+		}
+		out[i] = outcome
+		if leo > retentionThrough {
+			anyTailRead = true
+		}
+	}
+
+	if !anyTailRead {
+		return nil
+	}
+
+	// Pass 2: clear iterator bounds once and read exact tail message rows via
+	// SeekGE on the shared iterator (avoiding per-channel Pebble Get/keyspan
+	// allocation), falling back to bounded reverse scan only on missing/SyncOnce tails.
+	iter, err := ensureSharedIter()
+	if err != nil {
+		return err
+	}
+	boundsUnbounded := false
+	for i := range items {
+		if !resolved[i].eligible || out[i].Err != nil || !out[i].Hit {
+			continue
+		}
+		resEntry := &resolved[i]
+		leo := resEntry.leo
+		retentionThrough := out[i].RetentionThroughSeq
+		if leo <= retentionThrough {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		minSeq := retentionThrough
+		if minSeq != ^uint64(0) {
+			minSeq++
+		}
+		var rowPrefix []byte
+		if resEntry.keyCache != nil {
+			rowPrefix = resEntry.keyCache.rowPrefix
+		}
+		var (
+			row      messageRow
+			foundRow bool
+			readErr  error
+		)
+		fromSeq := leo
+		if fromSeq < math.MaxUint64 {
+			if !boundsUnbounded {
+				iter.SetBounds(nil, nil)
+				boundsUnbounded = true
+			}
+			row, foundRow, readErr = getMessageRowBySeqWithIterExpected(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, fromSeq, keyBuf)
+			if readErr != nil {
+				out[i] = PersistedHeadBatchOutcome{Err: readErr}
+				continue
+			}
+			if foundRow && row.FramerFlags&4 != 0 {
+				foundRow = false
+				if fromSeq <= minSeq || fromSeq == 1 {
+					fromSeq = 0
+				} else {
+					fromSeq--
+				}
+			}
+		}
+		if !foundRow && fromSeq > 0 && (minSeq == 0 || fromSeq >= minSeq) {
+			boundsUnbounded = false
+			readErr = scanMessageRowsReverseWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, fromSeq, minSeq, ReadOptions{MaxBytes: items[i].MaxMessageBytes}, keyBuf, endBuf, func(candidate messageRow) bool {
+				if candidate.FramerFlags&4 == 0 {
+					row = candidate
+					foundRow = true
+					return false
+				}
+				return true
+			})
+			if readErr != nil {
+				out[i] = PersistedHeadBatchOutcome{Err: readErr}
+				continue
+			}
+		}
+		if foundRow {
+			out[i].Message = channelMessageFromOwnedRow(row)
+			out[i].Found = true
+		}
+	}
+	return nil
+}
+
+// ReadPersistedHeadsBatch exposes the batched shared-snapshot/iterator persisted
+// head reader on the compatibility Engine.
+func (e *Engine) ReadPersistedHeadsBatch(ctx context.Context, items []PersistedHeadBatchItem, out []PersistedHeadBatchOutcome) error {
+	if e == nil {
+		return channel.ErrClosed
+	}
+	e.mu.Lock()
+	db := e.db
+	e.mu.Unlock()
+	if db == nil {
+		return channel.ErrClosed
+	}
+	if err := db.ReadPersistedHeadsBatch(ctx, items, out); err != nil {
+		return toChannelError(err)
+	}
+	for i := range out {
+		if out[i].Err != nil {
+			out[i].Err = toChannelError(out[i].Err)
+		}
+	}
+	return nil
 }

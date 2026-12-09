@@ -636,7 +636,11 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 	}
 	if metaResults == nil && resolvedMetas == nil {
 		var err error
-		metaResults, err = s.resolveReadMetas(ctx, ids)
+		if persisted {
+			metaResults, err = s.resolveReadMetasForRead(ctx, ids)
+		} else {
+			metaResults, err = s.resolveReadMetas(ctx, ids)
+		}
 		if err != nil {
 			resultLabel = "error"
 			return nil, err
@@ -842,7 +846,15 @@ func (s *Service) handleForwardConversationHeads(ctx context.Context, req Conver
 	for i, item := range req.Items {
 		ids[i] = item.ChannelID
 	}
-	metaResults, err := s.resolveReadMetasForRead(ctx, ids)
+	var (
+		metaResults []ChannelMetaResult
+		err         error
+	)
+	if req.Persisted {
+		metaResults, err = s.resolveReadMetasForRead(ctx, ids)
+	} else {
+		metaResults, err = s.resolveReadMetas(ctx, ids)
+	}
 	if err != nil {
 		return ConversationHeadsResponse{}, err
 	}
@@ -943,7 +955,15 @@ func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, p
 	for i, read := range reads {
 		ids[i] = read.ChannelID
 	}
-	metas, err := s.resolveReadMetas(ctx, ids)
+	var (
+		metas []ChannelMetaResult
+		err   error
+	)
+	if persisted {
+		metas, err = s.resolveReadMetasForRead(ctx, ids)
+	} else {
+		metas, err = s.resolveReadMetas(ctx, ids)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1085,7 +1105,15 @@ func (s *Service) handleForwardCommittedReads(ctx context.Context, req Committed
 	for i, item := range req.Items {
 		ids[i] = item.ChannelID
 	}
-	metas, err := s.resolveReadMetas(ctx, ids)
+	var (
+		metas []ChannelMetaResult
+		err   error
+	)
+	if req.Persisted {
+		metas, err = s.resolveReadMetasForRead(ctx, ids)
+	} else {
+		metas, err = s.resolveReadMetas(ctx, ids)
+	}
 	if err != nil {
 		return CommittedReadsResponse{}, err
 	}
@@ -1587,27 +1615,39 @@ func (s *Service) readStoredConversationHead(ctx context.Context, id ch.ChannelI
 				return ConversationHead{}, false, readErr
 			}
 			if hit {
-				head := ConversationHead{
-					Message:                res.Message,
-					Found:                  res.Found,
-					ReadThroughSeq:         res.LEO,
-					RetentionThroughSeq:    res.RetentionThroughSeq,
-					CurrentUserLastSendSeq: res.LastSenderSeq,
-					UnreadBoundary:         res.UnreadBoundary,
-					BoundaryComputed:       res.BoundaryComputed,
-				}
-				if res.LEO > 0 {
-					floor := maxUint64Value(badge.AfterSeq, maxUint64Value(res.RetentionThroughSeq, res.LastSenderSeq))
-					if res.LEO > floor {
-						if res.OrdinaryCount > res.LEO-floor {
-							return ConversationHead{}, false, ch.ErrInvalidConfig
-						}
-						head.NonBusinessUnread = res.LEO - floor - res.OrdinaryCount
-					}
-				}
-				return head, false, nil
+				head, convErr := conversationHeadFromPersistedResult(res, badge)
+				return head, false, convErr
 			}
 		}
+	}
+	return s.readStoredConversationHeadFromStore(ctx, id, uid, retentionThroughSeq, minISR, liveCommitted, hasLiveCommitted, persisted, badges...)
+}
+
+func conversationHeadFromPersistedResult(res channelstore.PersistedHeadResult, badge ConversationBadgeQuery) (ConversationHead, error) {
+	head := ConversationHead{
+		Message:                res.Message,
+		Found:                  res.Found,
+		ReadThroughSeq:         res.LEO,
+		RetentionThroughSeq:    res.RetentionThroughSeq,
+		CurrentUserLastSendSeq: res.LastSenderSeq,
+		UnreadBoundary:         res.UnreadBoundary,
+		BoundaryComputed:       res.BoundaryComputed,
+	}
+	if res.LEO > 0 {
+		floor := maxUint64Value(badge.AfterSeq, maxUint64Value(res.RetentionThroughSeq, res.LastSenderSeq))
+		if res.LEO > floor {
+			if res.OrdinaryCount > res.LEO-floor {
+				return ConversationHead{}, ch.ErrInvalidConfig
+			}
+			head.NonBusinessUnread = res.LEO - floor - res.OrdinaryCount
+		}
+	}
+	return head, nil
+}
+
+func (s *Service) readStoredConversationHeadFromStore(ctx context.Context, id ch.ChannelID, uid string, retentionThroughSeq uint64, minISR int, liveCommitted uint64, hasLiveCommitted, persisted bool, badges ...ConversationBadgeQuery) (ConversationHead, bool, error) {
+	if s == nil || s.store == nil || uid == "" {
+		return ConversationHead{}, false, ch.ErrNotReady
 	}
 	store, err := s.store.ChannelStore(ch.ChannelKeyForID(id), id)
 	if err != nil {
@@ -2356,9 +2396,29 @@ func (s *Service) resolveReadMetasForRead(ctx context.Context, ids []ch.ChannelI
 	return s.resolveReadMetasMode(ctx, ids, true)
 }
 
+type channelReadRouteBatchSource interface {
+	ResolveChannelReadMetas(ctx context.Context, ids []ch.ChannelID) []ChannelMetaResult
+}
+
 func (s *Service) resolveReadMetasMode(ctx context.Context, ids []ch.ChannelID, skipKeyMaterialize bool) ([]ChannelMetaResult, error) {
 	if s == nil || s.metaSource == nil {
 		return make([]ChannelMetaResult, len(ids)), nil
+	}
+	if skipKeyMaterialize {
+		if source, ok := s.metaSource.(channelReadRouteBatchSource); ok {
+			batchResults := source.ResolveChannelReadMetas(ctx, ids)
+			if len(batchResults) != len(ids) {
+				return nil, ch.ErrInvalidConfig
+			}
+			for i, id := range ids {
+				if batchResults[i].Err != nil || !batchResults[i].Found {
+					continue
+				}
+				meta, found, err := validateResolvedReadMeta(id, batchResults[i].Meta)
+				batchResults[i] = ChannelMetaResult{Meta: meta, Found: found, Err: err}
+			}
+			return batchResults, nil
+		}
 	}
 	if source, ok := s.metaSource.(ChannelMetaBatchSource); ok {
 		batchResults := source.ResolveChannelMetas(ctx, ids)

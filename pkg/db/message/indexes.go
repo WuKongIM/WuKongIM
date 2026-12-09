@@ -220,6 +220,47 @@ func getLastSenderMessageSeqWithPrefix(ctx context.Context, db *MessageDB, chann
 	return seq, true, nil
 }
 
+func getLastSenderMessageSeqWithIter(
+	ctx context.Context,
+	iter *engine.Iter,
+	channelKey ChannelKey,
+	senderSeqPrefix []byte,
+	fromUID string,
+	throughSeq uint64,
+	keyBuf *[keyScratchBufSize]byte,
+	endBuf *[keyScratchBufSize]byte,
+) (uint64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	if fromUID == "" || throughSeq == 0 {
+		return 0, false, dberrors.ErrInvalidArgument
+	}
+	var start, end []byte
+	if len(senderSeqPrefix) > 0 {
+		start = append(keyBuf[:0], senderSeqPrefix...)
+		start = keycodec.AppendString(start, fromUID)
+	} else {
+		start = appendMessageSenderSeqIndexPrefix(keyBuf[:0], channelKey, fromUID)
+	}
+	prefixLen := len(start)
+	if throughSeq != ^uint64(0) {
+		end = keycodec.AppendUint64(start, throughSeq+1)
+		start = end[:prefixLen]
+	} else {
+		end = appendPrefixEnd(endBuf[:0], start)
+	}
+	iter.SetBounds(start, end)
+	if !iter.Last() {
+		return 0, false, iter.Error()
+	}
+	key := iter.KeyView()
+	if len(key) != prefixLen+8 || !bytes.HasPrefix(key, start) {
+		return 0, false, fmt.Errorf("%w: corrupt sender sequence index", dberrors.ErrCorruptValue)
+	}
+	return binary.BigEndian.Uint64(key[prefixLen:]), true, nil
+}
+
 func (l *ChannelLog) lookupMessageIDSeq(ctx context.Context, messageID uint64) (uint64, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, false, err

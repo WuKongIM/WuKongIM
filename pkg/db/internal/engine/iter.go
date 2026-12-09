@@ -7,6 +7,15 @@ type Iter struct {
 	iter *pebble.Iterator
 }
 
+// SetBounds updates the iterator bounds in place without allocating a new
+// Pebble iterator. Callers must reposition the iterator before reading.
+func (it *Iter) SetBounds(lower, upper []byte) {
+	if it == nil || it.iter == nil {
+		return
+	}
+	it.iter.SetBounds(lower, upper)
+}
+
 // First positions the iterator at the first key in bounds.
 func (it *Iter) First() bool {
 	return it != nil && it.iter != nil && it.iter.First()

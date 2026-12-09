@@ -140,12 +140,66 @@ func scanMessageRowsReverseRaw(
 		start = keycodec.AppendUint64(start, minSeq)
 		start = keycodec.AppendUint16(start, messageHeaderFamilyID)
 	}
-	iter, err := db.engine.NewIter(engine.Span{Start: start, End: end}, engine.IterOptions{})
-	if err != nil {
+	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
+		return scanMessageRowsReverseWithIter(ctx, iter, prefix, expectedChannelID, fromSeq, minSeq, opts, emit)
+	})
+}
+
+func scanMessageRowsReverseWithSharedIter(
+	ctx context.Context,
+	iter *engine.Iter,
+	channelKey ChannelKey,
+	cachedRowPrefix []byte,
+	expectedChannelID string,
+	fromSeq uint64,
+	minSeq uint64,
+	opts ReadOptions,
+	startBuf *[keyScratchBufSize]byte,
+	endBuf *[keyScratchBufSize]byte,
+	emit func(messageRow) bool,
+) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	defer iter.Close()
+	if fromSeq == 0 || (minSeq > 0 && fromSeq < minSeq) {
+		return nil
+	}
+	var prefix []byte
+	if len(cachedRowPrefix) > 0 {
+		prefix = cachedRowPrefix
+	} else {
+		prefixScratch := borrowKeyScratch()
+		defer releaseKeyScratch(prefixScratch)
+		prefix = appendMessageTableKey(prefixScratch[:0], channelKey, keycodec.SpaceRow)
+	}
+	var end []byte
+	if fromSeq < math.MaxUint64 {
+		end = append(endBuf[:0], prefix...)
+		end = keycodec.AppendUint64(end, fromSeq+1)
+		end = keycodec.AppendUint16(end, messageHeaderFamilyID)
+	} else {
+		end = appendPrefixEnd(endBuf[:0], prefix)
+	}
+	start := prefix
+	if minSeq > 0 {
+		start = append(startBuf[:0], prefix...)
+		start = keycodec.AppendUint64(start, minSeq)
+		start = keycodec.AppendUint16(start, messageHeaderFamilyID)
+	}
+	iter.SetBounds(start, end)
+	return scanMessageRowsReverseWithIter(ctx, iter, prefix, expectedChannelID, fromSeq, minSeq, opts, emit)
+}
 
+func scanMessageRowsReverseWithIter(
+	ctx context.Context,
+	iter *engine.Iter,
+	prefix []byte,
+	expectedChannelID string,
+	fromSeq uint64,
+	minSeq uint64,
+	opts ReadOptions,
+	emit func(messageRow) bool,
+) error {
 	var (
 		emitted    int
 		totalBytes int
@@ -237,88 +291,84 @@ func scanMessageRowsForwardRaw(
 	} else {
 		end = appendPrefixEnd(endScratch[:0], prefix)
 	}
-	iter, err := db.engine.NewIter(engine.Span{Start: start, End: end}, engine.IterOptions{})
-	if err != nil {
-		return err
-	}
-	defer iter.Close()
-
-	var (
-		emitted    int
-		totalBytes int
-		current    messageRow
-		currentSeq uint64
-		haveRow    bool
-		haveHeader bool
-	)
-	flush := func() (bool, error) {
-		if !haveRow {
+	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
+		var (
+			emitted    int
+			totalBytes int
+			current    messageRow
+			currentSeq uint64
+			haveRow    bool
+			haveHeader bool
+		)
+		flush := func() (bool, error) {
+			if !haveRow {
+				return false, nil
+			}
+			if !haveHeader {
+				return false, fmt.Errorf("%w: incomplete message row at seq %d", dberrors.ErrCorruptState, currentSeq)
+			}
+			if err := validateMaterializedMessageRow(current); err != nil {
+				return false, err
+			}
+			payloadBytes := len(current.Payload) + len(current.PublicationMetadata)
+			if opts.MaxBytes > 0 && emitted > 0 && totalBytes+payloadBytes > opts.MaxBytes {
+				return true, nil
+			}
+			emitted++
+			totalBytes += payloadBytes
+			row := current
+			haveRow = false
+			haveHeader = false
+			current = messageRow{}
+			currentSeq = 0
+			if !emit(row) {
+				return true, nil
+			}
+			if opts.Limit > 0 && emitted >= opts.Limit {
+				return true, nil
+			}
 			return false, nil
 		}
-		if !haveHeader {
-			return false, fmt.Errorf("%w: incomplete message row at seq %d", dberrors.ErrCorruptState, currentSeq)
-		}
-		if err := validateMaterializedMessageRow(current); err != nil {
-			return false, err
-		}
-		payloadBytes := len(current.Payload) + len(current.PublicationMetadata)
-		if opts.MaxBytes > 0 && emitted > 0 && totalBytes+payloadBytes > opts.MaxBytes {
-			return true, nil
-		}
-		emitted++
-		totalBytes += payloadBytes
-		row := current
-		haveRow = false
-		haveHeader = false
-		current = messageRow{}
-		currentSeq = 0
-		if !emit(row) {
-			return true, nil
-		}
-		if opts.Limit > 0 && emitted >= opts.Limit {
-			return true, nil
-		}
-		return false, nil
-	}
 
-	for ok := iter.First(); ok; ok = iter.Next() {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		storageKey := iter.KeyView()
-		seq, familyID, ok := decodeMessageRowKeyWithPrefix(prefix, storageKey)
-		if !ok {
-			continue
-		}
-		if maxSeq > 0 && seq > maxSeq {
-			break
-		}
-		if !haveRow || seq != currentSeq {
-			stop, err := flush()
-			if err != nil || stop {
+		for ok := iter.First(); ok; ok = iter.Next() {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			current = messageRow{MessageSeq: seq}
-			currentSeq = seq
-			haveRow = true
-		}
-		value, err := iter.ValueView()
-		if err != nil {
-			return err
-		}
-		switch familyID {
-		case messageHeaderFamilyID:
-			if err := decodeMessageHeaderExpected(storageKey, value, &current, expectedChannelID); err != nil {
+			storageKey := iter.KeyView()
+			seq, familyID, ok := decodeMessageRowKeyWithPrefix(prefix, storageKey)
+			if !ok {
+				continue
+			}
+			if maxSeq > 0 && seq > maxSeq {
+				break
+			}
+			if !haveRow || seq != currentSeq {
+				stop, err := flush()
+				if err != nil || stop {
+					return err
+				}
+				current = messageRow{MessageSeq: seq}
+				currentSeq = seq
+				haveRow = true
+			}
+			value, err := iter.ValueView()
+			if err != nil {
 				return err
 			}
-			haveHeader = true
+			switch familyID {
+			case messageHeaderFamilyID:
+				if err := decodeMessageHeaderExpected(storageKey, value, &current, expectedChannelID); err != nil {
+					return err
+				}
+				haveHeader = true
+			}
 		}
-	}
-	if err := iter.Error(); err != nil {
+		if err := iter.Error(); err != nil {
+			return err
+		}
+		_, err := flush()
 		return err
-	}
-	_, err = flush()
-	return err
+	})
 }
 
 // GetLastVisibleMessage returns the newest message whose sequence is greater than visibleAfterSeq.
@@ -341,38 +391,41 @@ func (l *ChannelLog) GetLastVisibleMessage(ctx context.Context, visibleAfterSeq 
 	endScratch := borrowKeyScratch()
 	defer releaseKeyScratch(endScratch)
 	end := appendPrefixEnd(endScratch[:0], prefix)
-	iter, err := l.db.engine.NewIter(engine.Span{Start: prefix, End: end}, engine.IterOptions{})
+	var (
+		foundMsg Message
+		found    bool
+	)
+	err := l.db.engine.ViewIter(prefix, end, func(iter *engine.Iter) error {
+		for ok := iter.Last(); ok; ok = iter.Prev() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			seq, familyID, ok := decodeMessageRowKeyWithPrefix(prefix, iter.KeyView())
+			if !ok {
+				continue
+			}
+			if seq <= visibleAfterSeq {
+				return nil
+			}
+			if familyID != messageHeaderFamilyID {
+				continue
+			}
+			row, ok, err := l.getRowBySeq(ctx, seq)
+			if err != nil {
+				return err
+			}
+			if ok {
+				foundMsg = messageFromRow(row)
+				found = true
+				return nil
+			}
+		}
+		return iter.Error()
+	})
 	if err != nil {
 		return Message{}, false, err
 	}
-	defer iter.Close()
-
-	for ok := iter.Last(); ok; ok = iter.Prev() {
-		if err := ctx.Err(); err != nil {
-			return Message{}, false, err
-		}
-		seq, familyID, ok := decodeMessageRowKeyWithPrefix(prefix, iter.KeyView())
-		if !ok {
-			continue
-		}
-		if seq <= visibleAfterSeq {
-			return Message{}, false, nil
-		}
-		if familyID != messageHeaderFamilyID {
-			continue
-		}
-		row, ok, err := l.getRowBySeq(ctx, seq)
-		if err != nil {
-			return Message{}, false, err
-		}
-		if ok {
-			return messageFromRow(row), true, nil
-		}
-	}
-	if err := iter.Error(); err != nil {
-		return Message{}, false, err
-	}
-	return Message{}, false, nil
+	return foundMsg, found, nil
 }
 
 func (l *ChannelLog) readForward(ctx context.Context, fromSeq uint64, maxSeq uint64, opts ReadOptions) ([]Message, error) {

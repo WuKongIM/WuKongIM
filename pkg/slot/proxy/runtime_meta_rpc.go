@@ -147,7 +147,14 @@ func (s *Store) BatchGetChannelRuntimeMetas(ctx context.Context, keys []metadb.C
 // coalescing same-leader Slots into one node-scoped binary RPC, and preserves
 // item-scoped missing or Slot failures without discarding siblings.
 func (s *Store) ReadChannelRuntimeMetadataBatch(ctx context.Context, keys []metadb.ChannelKey) ([]ChannelRuntimeMetaReadResult, error) {
-	return s.readChannelRuntimeMetadataBatchNodeGrouped(ctx, keys)
+	return s.readChannelRuntimeMetadataBatchNodeGrouped(ctx, keys, false)
+}
+
+// ReadChannelRuntimeMetadataBatchReadOnly matches ReadChannelRuntimeMetadataBatch
+// while borrowing cached immutable Replicas/ISR slices on local cache hits.
+// Callers must treat returned Replicas and ISR slices as strictly read-only.
+func (s *Store) ReadChannelRuntimeMetadataBatchReadOnly(ctx context.Context, keys []metadb.ChannelKey) ([]ChannelRuntimeMetaReadResult, error) {
+	return s.readChannelRuntimeMetadataBatchNodeGrouped(ctx, keys, true)
 }
 
 func (s *Store) callRuntimeMetaRPC(ctx context.Context, slotID multiraft.SlotID, req runtimeMetaRPCRequest) (runtimeMetaRPCResponse, error) {
@@ -213,7 +220,7 @@ func (s *Store) handleRuntimeMetaRPC(ctx context.Context, body []byte) ([]byte, 
 	switch req.Op {
 	case runtimeMetaRPCGet:
 		hashSlot := hashSlotForKey(s.cluster, req.ChannelID)
-		meta, err := s.db.ForHashSlot(hashSlot).GetChannelRuntimeMeta(ctx, req.ChannelID, req.ChannelType)
+		meta, err := s.db.ForHashSlot(hashSlot).GetChannelRuntimeMetaReadOnly(ctx, req.ChannelID, req.ChannelType)
 		if errors.Is(err, metadb.ErrNotFound) {
 			return encodeRuntimeMetaRPCResponseForRequest(req, runtimeMetaRPCResponse{Status: rpcStatusNotFound})
 		}
@@ -228,7 +235,7 @@ func (s *Store) handleRuntimeMetaRPC(ctx context.Context, body []byte) ([]byte, 
 		out := make([]metadb.ChannelRuntimeMeta, 0, len(req.Keys))
 		for _, key := range req.Keys {
 			hashSlot := hashSlotForKey(s.cluster, key.ChannelID)
-			meta, err := s.db.ForHashSlot(hashSlot).GetChannelRuntimeMeta(ctx, key.ChannelID, key.ChannelType)
+			meta, err := s.db.ForHashSlot(hashSlot).GetChannelRuntimeMetaReadOnly(ctx, key.ChannelID, key.ChannelType)
 			if errors.Is(err, metadb.ErrNotFound) {
 				continue
 			}

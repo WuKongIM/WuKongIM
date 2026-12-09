@@ -77,7 +77,7 @@ func (s *Store) ListUserChannelMembershipPage(ctx context.Context, uid string, a
 	if err != nil {
 		return nil, metadb.UserChannelMembershipCursor{}, false, err
 	}
-	return append([]metadb.UserChannelMembership(nil), resp.Memberships...), resp.OrdinaryCursor, resp.Done, nil
+	return resp.Memberships, resp.OrdinaryCursor, resp.Done, nil
 }
 
 // GetUserChannelMembership reads one UID-owned ordinary membership from the
@@ -116,7 +116,7 @@ func (s *Store) ListUserCMDChannelMembershipPage(ctx context.Context, uid string
 	if err != nil {
 		return nil, metadb.UserCMDChannelMembershipCursor{}, false, err
 	}
-	return append([]metadb.UserCMDChannelMembership(nil), resp.CMDMemberships...), resp.CMDCursor, resp.Done, nil
+	return resp.CMDMemberships, resp.CMDCursor, resp.Done, nil
 }
 
 func (s *Store) callMembershipRPC(ctx context.Context, slotID multiraft.SlotID, req membershipRPCRequest) (membershipRPCResponse, error) {
@@ -124,7 +124,9 @@ func (s *Store) callMembershipRPC(ctx context.Context, slotID multiraft.SlotID, 
 	if err != nil {
 		return membershipRPCResponse{}, err
 	}
-	return callAuthoritativeRPC(ctx, s, slotID, membershipRPCServiceID, payload, decodeMembershipRPCResponse)
+	return callAuthoritativeRPC(ctx, s, slotID, membershipRPCServiceID, payload, func(body []byte) (membershipRPCResponse, error) {
+		return decodeMembershipRPCResponseWithHint(body, req.UID)
+	})
 }
 
 func (s *Store) handleMembershipRPC(ctx context.Context, body []byte) ([]byte, error) {
@@ -304,6 +306,10 @@ func encodeMembershipRPCResponse(resp membershipRPCResponse) ([]byte, error) {
 }
 
 func decodeMembershipRPCResponse(body []byte) (membershipRPCResponse, error) {
+	return decodeMembershipRPCResponseWithHint(body, "")
+}
+
+func decodeMembershipRPCResponseWithHint(body []byte, expectedUID string) (membershipRPCResponse, error) {
 	hasVisibility := runtimeMetaHasMagic(body, membershipRPCResponseVisibilityMagic[:])
 	if !hasVisibility && !runtimeMetaHasMagic(body, membershipRPCResponseMagic[:]) {
 		return membershipRPCResponse{}, fmt.Errorf("metastore: invalid membership response codec")
@@ -311,25 +317,33 @@ func decodeMembershipRPCResponse(body []byte) (membershipRPCResponse, error) {
 	offset := len(membershipRPCResponseMagic)
 	var resp membershipRPCResponse
 	var err error
-	if resp.Status, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if resp.Status, offset, err = runtimeMetaReadStringMatch(body, offset, rpcStatusOK); err != nil {
 		return membershipRPCResponse{}, err
 	}
 	if resp.LeaderID, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
 		return membershipRPCResponse{}, err
 	}
-	if resp.Membership, offset, err = readOrdinaryMembershipPtr(body, offset); err != nil {
+	if resp.Membership, offset, err = readOrdinaryMembershipPtrWithHint(body, offset, expectedUID); err != nil {
 		return membershipRPCResponse{}, err
 	}
-	if resp.Memberships, offset, err = readOrdinaryMemberships(body, offset); err != nil {
+	if resp.Memberships, offset, err = readOrdinaryMembershipsWithHint(body, offset, expectedUID); err != nil {
 		return membershipRPCResponse{}, err
 	}
-	if resp.OrdinaryCursor, offset, err = readOrdinaryMembershipCursor(body, offset); err != nil {
+	var cursorChanHint string
+	if len(resp.Memberships) > 0 {
+		cursorChanHint = resp.Memberships[len(resp.Memberships)-1].ChannelID
+	}
+	if resp.OrdinaryCursor, offset, err = readOrdinaryMembershipCursorWithHint(body, offset, cursorChanHint); err != nil {
 		return membershipRPCResponse{}, err
 	}
-	if resp.CMDMemberships, offset, err = readCMDMemberships(body, offset); err != nil {
+	if resp.CMDMemberships, offset, err = readCMDMembershipsWithHint(body, offset, expectedUID); err != nil {
 		return membershipRPCResponse{}, err
 	}
-	if resp.CMDCursor, offset, err = readCMDMembershipCursor(body, offset); err != nil {
+	var cmdCursorChanHint string
+	if len(resp.CMDMemberships) > 0 {
+		cmdCursorChanHint = resp.CMDMemberships[len(resp.CMDMemberships)-1].CommandChannelID
+	}
+	if resp.CMDCursor, offset, err = readCMDMembershipCursorWithHint(body, offset, cmdCursorChanHint); err != nil {
 		return membershipRPCResponse{}, err
 	}
 	if resp.Done, offset, err = runtimeMetaReadBool(body, offset); err != nil {
@@ -390,12 +404,16 @@ func appendOrdinaryMembershipCursor(dst []byte, cursor metadb.UserChannelMembers
 }
 
 func readOrdinaryMembershipCursor(body []byte, offset int) (metadb.UserChannelMembershipCursor, int, error) {
+	return readOrdinaryMembershipCursorWithHint(body, offset, "")
+}
+
+func readOrdinaryMembershipCursorWithHint(body []byte, offset int, expectedChannelID string) (metadb.UserChannelMembershipCursor, int, error) {
 	var cursor metadb.UserChannelMembershipCursor
 	var err error
 	if cursor.ActivatedAt, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
 		return metadb.UserChannelMembershipCursor{}, offset, err
 	}
-	if cursor.ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if cursor.ChannelID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedChannelID); err != nil {
 		return metadb.UserChannelMembershipCursor{}, offset, err
 	}
 	if cursor.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
@@ -410,9 +428,13 @@ func appendCMDMembershipCursor(dst []byte, cursor metadb.UserCMDChannelMembershi
 }
 
 func readCMDMembershipCursor(body []byte, offset int) (metadb.UserCMDChannelMembershipCursor, int, error) {
+	return readCMDMembershipCursorWithHint(body, offset, "")
+}
+
+func readCMDMembershipCursorWithHint(body []byte, offset int, expectedChannelID string) (metadb.UserCMDChannelMembershipCursor, int, error) {
 	var cursor metadb.UserCMDChannelMembershipCursor
 	var err error
-	if cursor.CommandChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if cursor.CommandChannelID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedChannelID); err != nil {
 		return metadb.UserCMDChannelMembershipCursor{}, offset, err
 	}
 	if cursor.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
@@ -429,12 +451,12 @@ func appendOrdinaryMembershipPtr(dst []byte, row *metadb.UserChannelMembership) 
 	return appendOrdinaryMembership(dst, *row)
 }
 
-func readOrdinaryMembershipPtr(body []byte, offset int) (*metadb.UserChannelMembership, int, error) {
+func readOrdinaryMembershipPtrWithHint(body []byte, offset int, expectedUID string) (*metadb.UserChannelMembership, int, error) {
 	marker, next, err := runtimeMetaReadMarker(body, offset, "ordinary membership")
 	if err != nil || marker == 0 {
 		return nil, next, err
 	}
-	row, next, err := readOrdinaryMembership(body, next)
+	row, next, err := readOrdinaryMembershipWithHint(body, next, expectedUID)
 	return &row, next, err
 }
 
@@ -446,7 +468,7 @@ func appendOrdinaryMemberships(dst []byte, rows []metadb.UserChannelMembership) 
 	return dst
 }
 
-func readOrdinaryMemberships(body []byte, offset int) ([]metadb.UserChannelMembership, int, error) {
+func readOrdinaryMembershipsWithHint(body []byte, offset int, expectedUID string) ([]metadb.UserChannelMembership, int, error) {
 	count, next, err := runtimeMetaReadUvarint(body, offset)
 	if err != nil {
 		return nil, offset, err
@@ -456,9 +478,13 @@ func readOrdinaryMemberships(body []byte, offset int) ([]metadb.UserChannelMembe
 	}
 	rows := make([]metadb.UserChannelMembership, int(count))
 	offset = next
+	uidHint := expectedUID
 	for index := range rows {
-		if rows[index], offset, err = readOrdinaryMembership(body, offset); err != nil {
+		if rows[index], offset, err = readOrdinaryMembershipWithHint(body, offset, uidHint); err != nil {
 			return nil, offset, err
+		}
+		if rows[index].UID != "" {
+			uidHint = rows[index].UID
 		}
 	}
 	return rows, offset, nil
@@ -478,10 +504,10 @@ func appendOrdinaryMembership(dst []byte, row metadb.UserChannelMembership) []by
 	return runtimeMetaAppendVarint(dst, row.UpdatedAt)
 }
 
-func readOrdinaryMembership(body []byte, offset int) (metadb.UserChannelMembership, int, error) {
+func readOrdinaryMembershipWithHint(body []byte, offset int, expectedUID string) (metadb.UserChannelMembership, int, error) {
 	var row metadb.UserChannelMembership
 	var err error
-	if row.UID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if row.UID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedUID); err != nil {
 		return row, offset, err
 	}
 	if row.ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
@@ -532,7 +558,7 @@ func appendCMDMemberships(dst []byte, rows []metadb.UserCMDChannelMembership) []
 	return dst
 }
 
-func readCMDMemberships(body []byte, offset int) ([]metadb.UserCMDChannelMembership, int, error) {
+func readCMDMembershipsWithHint(body []byte, offset int, expectedUID string) ([]metadb.UserCMDChannelMembership, int, error) {
 	count, next, err := runtimeMetaReadUvarint(body, offset)
 	if err != nil {
 		return nil, offset, err
@@ -542,10 +568,14 @@ func readCMDMemberships(body []byte, offset int) ([]metadb.UserCMDChannelMembers
 	}
 	rows := make([]metadb.UserCMDChannelMembership, int(count))
 	offset = next
+	uidHint := expectedUID
 	for index := range rows {
 		row := &rows[index]
-		if row.UID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+		if row.UID, offset, err = runtimeMetaReadStringMatch(body, offset, uidHint); err != nil {
 			return nil, offset, err
+		}
+		if row.UID != "" {
+			uidHint = row.UID
 		}
 		if row.CommandChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
 			return nil, offset, err

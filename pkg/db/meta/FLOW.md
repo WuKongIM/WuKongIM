@@ -42,7 +42,8 @@ It does not own product business policy or expose engine-specific APIs.
    8 MiB LRU. Typed mutations/snapshots and offline restore chunks disable cache
    hits/fills while active, advancing Hash-Slot generations on entry and exit
    even after failure. Late misses cannot fill a newer generation. Replica slices
-   are cloned on return, and authority/routing checks remain outside storage.
+   are cloned on ordinary return; read-only callers may borrow cached immutable
+   slices via `GetChannelRuntimeMetaReadOnly`, and authority/routing checks remain outside storage.
 7. MQTT sessions separate lifetime/owner generations, revision and deadline pages;
    ended rows retain UID binding. Optional Session column 30 records child reclamation; bounded intent pages precede atomic cursor/accounting/inflight range deletion. Index 3 discovers ended generations only after bounded historical backfill certifies table-22 System-1 coverage; kind 23 pins and strictly checks candidates. Missing coverage permits an empty primary table proved in that same snapshot; later rows still require coverage, and corrupt certificates/indexes fail closed. Same-batch range masks preserve replay grouping independence; newer lifetimes, source tombstones and Will remain. Subscription writes fence owner/revision and
    preserve generation on option replacement; child receipts prove exact retries.

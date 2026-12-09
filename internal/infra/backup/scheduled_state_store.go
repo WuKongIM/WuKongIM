@@ -60,6 +60,55 @@ func (s *ScheduledControllerStateStore) Load(
 	return result, nil
 }
 
+type backupSessionEpochController interface {
+	LocalBackupSessionEpoch(context.Context) (uint64, uint64, error)
+}
+
+// ManagerSessionEpoch returns the current durable ManagerSessionEpoch while
+// preserving read-your-writes minimumRevision visibility without deep-cloning
+// Controller cluster state on every HTTP request.
+func (s *ScheduledControllerStateStore) ManagerSessionEpoch(ctx context.Context) (uint64, error) {
+	reader, ok := s.controller.(backupSessionEpochController)
+	if !ok {
+		state, err := s.Load(ctx)
+		return state.ManagerSessionEpoch, err
+	}
+	revision, epoch, err := reader.LocalBackupSessionEpoch(ctx)
+	if err != nil {
+		return 0, err
+	}
+	minRev := s.minimumRevision.Load()
+	if revision >= minRev {
+		return epoch, nil
+	}
+	return s.waitForVisibleBackupSessionEpoch(ctx, reader, minRev)
+}
+
+func (s *ScheduledControllerStateStore) waitForVisibleBackupSessionEpoch(
+	ctx context.Context,
+	reader backupSessionEpochController,
+	minRev uint64,
+) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-ticker.C:
+		}
+		revision, epoch, err := reader.LocalBackupSessionEpoch(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if revision >= minRev {
+			return epoch, nil
+		}
+	}
+}
+
 // waitForVisibleControllerState only polls this node's mirror. Normal reads
 // allocate no timer or RPC; lagging reads retain cancellation and a fixed bound.
 func (s *ScheduledControllerStateStore) waitForVisibleControllerState(ctx context.Context) (controller.ClusterState, error) {

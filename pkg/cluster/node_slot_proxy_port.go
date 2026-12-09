@@ -238,10 +238,23 @@ func (n *Node) ReadPermissionMetadataBatchAuthoritative(ctx context.Context, rea
 }
 
 func (n *Node) readPermissionMetadataBatchWithRetry(ctx context.Context, reads []slotproxy.PermissionMetadataRead) []slotproxy.PermissionMetadataReadResult {
+	return n.readPermissionMetadataBatchWithRetryMode(ctx, reads, false)
+}
+
+func (n *Node) readPermissionMetadataBatchWithRetryReadOnly(ctx context.Context, reads []slotproxy.PermissionMetadataRead) []slotproxy.PermissionMetadataReadResult {
+	return n.readPermissionMetadataBatchWithRetryMode(ctx, reads, true)
+}
+
+func (n *Node) readPermissionMetadataBatchWithRetryMode(ctx context.Context, reads []slotproxy.PermissionMetadataRead, readOnly bool) []slotproxy.PermissionMetadataReadResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	results := n.defaultSlotProxy.ReadPermissionMetadataBatch(ctx, reads)
+	var results []slotproxy.PermissionMetadataReadResult
+	if readOnly {
+		results = n.defaultSlotProxy.ReadPermissionMetadataBatchReadOnly(ctx, reads)
+	} else {
+		results = n.defaultSlotProxy.ReadPermissionMetadataBatch(ctx, reads)
+	}
 	var retryIndices []int
 	var retryReads []slotproxy.PermissionMetadataRead
 	for i := 0; i < len(results) && i < len(reads); i++ {
@@ -271,7 +284,12 @@ func (n *Node) readPermissionMetadataBatchWithRetry(ctx context.Context, reads [
 		}
 		return results
 	}
-	retried := n.defaultSlotProxy.ReadPermissionMetadataBatch(ctx, retryReads)
+	var retried []slotproxy.PermissionMetadataReadResult
+	if readOnly {
+		retried = n.defaultSlotProxy.ReadPermissionMetadataBatchReadOnly(ctx, retryReads)
+	} else {
+		retried = n.defaultSlotProxy.ReadPermissionMetadataBatch(ctx, retryReads)
+	}
 	for j, idx := range retryIndices {
 		if j < len(retried) {
 			results[idx] = retried[j]

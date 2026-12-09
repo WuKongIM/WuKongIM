@@ -196,12 +196,12 @@ func (r *Router) UpdateControlSnapshot(snapshot control.Snapshot) error {
 
 // UpdateSlotLeaders atomically installs observed Slot leaders on top of the current table.
 func (r *Router) UpdateSlotLeaders(status []SlotStatus) {
-	if r == nil {
+	if r == nil || len(status) == 0 {
 		return
 	}
 	for {
 		current := r.current.Load()
-		if current == nil {
+		if current == nil || !current.leadersNeedUpdate(status) {
 			return
 		}
 		next := current.cloneWithLeaders(status)

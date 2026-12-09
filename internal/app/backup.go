@@ -257,11 +257,7 @@ func (a *App) managerSessionEpoch() (uint64, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	state, err := a.scheduledBackup.State(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return state.ManagerSessionEpoch, nil
+	return a.scheduledBackup.ManagerSessionEpoch(ctx)
 }
 
 func newBackupIdentity(prefix string) string {

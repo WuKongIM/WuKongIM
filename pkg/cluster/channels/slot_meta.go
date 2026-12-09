@@ -102,9 +102,24 @@ func (s *SlotMetaSource) ResolveChannelMeta(ctx context.Context, id ch.ChannelID
 	return projectRuntimeMeta(meta), nil
 }
 
+type runtimeMetaReadOnlyBatchReader interface {
+	BatchReadChannelRuntimeMetasReadOnly(ctx context.Context, keys []metadb.ChannelKey) ([]RuntimeMetaReadResult, error)
+}
+
 // ResolveChannelMetas batch-reads Slot-owned runtime metadata while preserving
 // input alignment and item-scoped missing or stale outcomes.
 func (s *SlotMetaSource) ResolveChannelMetas(ctx context.Context, ids []ch.ChannelID) []ChannelMetaResult {
+	return s.resolveChannelMetasMode(ctx, ids, false)
+}
+
+// ResolveChannelReadMetas batch-reads Slot-owned runtime metadata for persisted
+// read routing, projecting only scalar route and retention fields without
+// allocating ChannelKey strings or Replicas/ISR slices.
+func (s *SlotMetaSource) ResolveChannelReadMetas(ctx context.Context, ids []ch.ChannelID) []ChannelMetaResult {
+	return s.resolveChannelMetasMode(ctx, ids, true)
+}
+
+func (s *SlotMetaSource) resolveChannelMetasMode(ctx context.Context, ids []ch.ChannelID, readOnlyRoute bool) []ChannelMetaResult {
 	resolved := make([]ChannelMetaResult, len(ids))
 	if len(ids) == 0 {
 		return resolved
@@ -122,7 +137,19 @@ func (s *SlotMetaSource) ResolveChannelMetas(ctx context.Context, ids []ch.Chann
 		keys[i] = metadb.ChannelKey{ChannelID: id.ID, ChannelType: int64(id.Type)}
 	}
 	started := time.Now()
-	readResults, err := reader.BatchReadChannelRuntimeMetas(ctx, keys)
+	var (
+		readResults []RuntimeMetaReadResult
+		err         error
+	)
+	if readOnlyRoute {
+		if roReader, ok := s.reader.(runtimeMetaReadOnlyBatchReader); ok {
+			readResults, err = roReader.BatchReadChannelRuntimeMetasReadOnly(ctx, keys)
+		} else {
+			readResults, err = reader.BatchReadChannelRuntimeMetas(ctx, keys)
+		}
+	} else {
+		readResults, err = reader.BatchReadChannelRuntimeMetas(ctx, keys)
+	}
 	s.observeMetaStage(channelMetaStageSlotRead, metaStageResult(err), time.Since(started))
 	if err != nil {
 		for i := range resolved {
@@ -151,7 +178,11 @@ func (s *SlotMetaSource) ResolveChannelMetas(ctx context.Context, ids []ch.Chann
 			resolved[i].Err = fmt.Errorf("%w: resolved %s/%d for %v", ch.ErrStaleMeta, result.Meta.ChannelID, result.Meta.ChannelType, ids[i])
 			continue
 		}
-		resolved[i] = ChannelMetaResult{Meta: projectRuntimeMeta(result.Meta), Found: true}
+		if readOnlyRoute {
+			resolved[i] = ChannelMetaResult{Meta: ProjectPersistedReadMeta(result.Meta), Found: true}
+		} else {
+			resolved[i] = ChannelMetaResult{Meta: projectRuntimeMeta(result.Meta), Found: true}
+		}
 	}
 	return resolved
 }

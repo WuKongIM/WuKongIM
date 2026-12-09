@@ -542,14 +542,8 @@ func (n *Node) ListMessageUpdateRetentionCandidates(ctx context.Context, hs meta
 // The serving proposer invokes it under maintenance admission, including RPCs
 // delayed across restore. Accepted proposals precede restore's Slot drain.
 func (n *Node) messageContentEpoch(ctx context.Context) (uint64, error) {
-	state, err := n.LocalState(ctx)
-	if err != nil {
-		return 0, err
-	}
-	if state.ScheduledBackup == nil {
-		return 0, nil
-	}
-	return state.ScheduledBackup.ManagerSessionEpoch, nil
+	_, epoch, err := n.LocalBackupSessionEpoch(ctx)
+	return epoch, err
 }
 
 // ReadSlotBarrier confirms current local Slot leadership with a quorum read

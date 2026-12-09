@@ -122,6 +122,14 @@ type PersistedHeadReader interface {
 	ReadPersistedHead(ctx context.Context, req PersistedHeadRequest) (PersistedHeadResult, bool, error)
 }
 
+// PersistedHeadBatchReader is an optional Factory port that resolves a batch of
+// warm/active persisted head previews under one shared storage snapshot and
+// reusable iterator. Callers fall back to ChannelStore for items where
+// hits[i] is false and itemErrs[i] is nil.
+type PersistedHeadBatchReader interface {
+	ReadPersistedHeads(ctx context.Context, reqs []PersistedHeadRequest, out []PersistedHeadResult, hits []bool, itemErrs []error) error
+}
+
 // ExactStateLoader reads the exact proposal identity at the durable local
 // frontier. Implementations must take one consistent append/checkpoint view.
 type ExactStateLoader interface {

@@ -49,6 +49,23 @@ func (s *ScheduledService) State(
 	return s.store.Load(ctx)
 }
 
+type managerSessionEpochStore interface {
+	ManagerSessionEpoch(context.Context) (uint64, error)
+}
+
+// ManagerSessionEpoch returns the current durable restore session epoch without
+// cloning full backup or cluster state when supported by the backing store.
+func (s *ScheduledService) ManagerSessionEpoch(ctx context.Context) (uint64, error) {
+	if s == nil || s.store == nil {
+		return 0, ErrDisabled
+	}
+	if reader, ok := s.store.(managerSessionEpochStore); ok {
+		return reader.ManagerSessionEpoch(ctx)
+	}
+	state, err := s.store.Load(ctx)
+	return state.ManagerSessionEpoch, err
+}
+
 // ConfigureRequest replaces the only cluster backup plan.
 type ConfigureRequest struct {
 	ExpectedRevision       uint64

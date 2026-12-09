@@ -93,6 +93,30 @@ func (n *Node) LocalState(ctx context.Context) (controller.ClusterState, error) 
 	return runtime.LocalControllerState(ctx)
 }
 
+type backupSessionEpochReader interface {
+	LocalBackupSessionEpoch(context.Context) (uint64, uint64, error)
+}
+
+// LocalBackupSessionEpoch returns the latest locally visible Controller
+// revision and ScheduledBackup.ManagerSessionEpoch without cloning cluster state.
+func (n *Node) LocalBackupSessionEpoch(ctx context.Context) (uint64, uint64, error) {
+	if n == nil || n.control == nil {
+		return 0, 0, ErrNotStarted
+	}
+	if reader, ok := n.control.(backupSessionEpochReader); ok {
+		return reader.LocalBackupSessionEpoch(ctx)
+	}
+	state, err := n.LocalState(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	var epoch uint64
+	if state.ScheduledBackup != nil {
+		epoch = state.ScheduledBackup.ManagerSessionEpoch
+	}
+	return state.Revision, epoch, nil
+}
+
 // ReplaceScheduledBackupState commits one complete revision-fenced backup
 // subsystem state.
 func (n *Node) ReplaceScheduledBackupState(

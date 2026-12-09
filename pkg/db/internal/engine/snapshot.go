@@ -25,7 +25,11 @@ func (s *Snapshot) NewIter(span Span, opts IterOptions) (*Iter, error) {
 	if s == nil || s.snapshot == nil {
 		return nil, dberrors.ErrClosed
 	}
-	iter, err := s.snapshot.NewIter(pebbleIterOptions(span, opts))
+	var iterOpts *pebble.IterOptions
+	if len(span.Start) > 0 || len(span.End) > 0 {
+		iterOpts = pebbleIterOptions(span, opts)
+	}
+	iter, err := s.snapshot.NewIter(iterOpts)
 	if err != nil {
 		return nil, err
 	}

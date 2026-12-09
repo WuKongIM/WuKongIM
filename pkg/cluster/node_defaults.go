@@ -16,6 +16,7 @@ import (
 	messagedb "github.com/WuKongIM/WuKongIM/pkg/db/message"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	metafsm "github.com/WuKongIM/WuKongIM/pkg/slot/fsm"
+	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
 )
 
 func (n *Node) ensureDefaultRuntime() (bool, error) {
@@ -465,13 +466,31 @@ func (s defaultChannelRuntimeMetaStore) BatchGetChannelRuntimeMetas(ctx context.
 // BatchReadChannelRuntimeMetas reads arbitrary channel identities through the
 // Slot proxy and returns one outcome aligned with every key.
 func (s defaultChannelRuntimeMetaStore) BatchReadChannelRuntimeMetas(ctx context.Context, keys []metadb.ChannelKey) ([]channels.RuntimeMetaReadResult, error) {
+	return s.batchReadChannelRuntimeMetas(ctx, keys, false)
+}
+
+// BatchReadChannelRuntimeMetasReadOnly matches BatchReadChannelRuntimeMetas
+// while borrowing cached immutable Replicas/ISR slices on local cache hits.
+func (s defaultChannelRuntimeMetaStore) BatchReadChannelRuntimeMetasReadOnly(ctx context.Context, keys []metadb.ChannelKey) ([]channels.RuntimeMetaReadResult, error) {
+	return s.batchReadChannelRuntimeMetas(ctx, keys, true)
+}
+
+func (s defaultChannelRuntimeMetaStore) batchReadChannelRuntimeMetas(ctx context.Context, keys []metadb.ChannelKey, readOnly bool) ([]channels.RuntimeMetaReadResult, error) {
 	if err := ctxErr(ctx); err != nil {
 		return nil, err
 	}
 	if s.node == nil || s.node.defaultSlotProxy == nil {
 		return nil, ErrNotStarted
 	}
-	reads, err := s.node.defaultSlotProxy.ReadChannelRuntimeMetadataBatch(ctx, keys)
+	var (
+		reads []slotproxy.ChannelRuntimeMetaReadResult
+		err   error
+	)
+	if readOnly {
+		reads, err = s.node.defaultSlotProxy.ReadChannelRuntimeMetadataBatchReadOnly(ctx, keys)
+	} else {
+		reads, err = s.node.defaultSlotProxy.ReadChannelRuntimeMetadataBatch(ctx, keys)
+	}
 	if err != nil {
 		return nil, err
 	}

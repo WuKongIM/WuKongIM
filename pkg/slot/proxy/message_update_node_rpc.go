@@ -850,7 +850,7 @@ func (s *Store) callNodeMessageUpdateRPC(
 	if err != nil {
 		return nodeMessageUpdateRPCResponse{}, err
 	}
-	return decodeNodeMessageUpdateRPCResponse(body)
+	return decodeNodeMessageUpdateRPCResponseWithHints(body, groups)
 }
 
 func (s *Store) readMessageUpdatesSlotLegacy(ctx context.Context, slot multiraft.SlotID, reads []metadb.MessageUpdateRead) ([]metadb.MessageUpdatePage, error) {
@@ -1217,6 +1217,10 @@ func encodeNodeMessageUpdateRPCResponse(resp nodeMessageUpdateRPCResponse) ([]by
 }
 
 func decodeNodeMessageUpdateRPCResponse(body []byte) (nodeMessageUpdateRPCResponse, error) {
+	return decodeNodeMessageUpdateRPCResponseWithHints(body, nil)
+}
+
+func decodeNodeMessageUpdateRPCResponseWithHints(body []byte, reqGroups []nodeMessageUpdateSlotRequest) (nodeMessageUpdateRPCResponse, error) {
 	if len(body) > 2*metadb.MaxMessageUpdatePageBytes || !runtimeMetaHasMagic(body, nodeMessageUpdateResponseMagic[:]) {
 		return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
 	}
@@ -1235,6 +1239,11 @@ func decodeNodeMessageUpdateRPCResponse(body []byte) (nodeMessageUpdateRPCRespon
 	}
 	retainedBytes := 0
 	totalPages := 0
+	var (
+		prevGeneration string
+		prevReplicaSet string
+		prevPendingUID string
+	)
 	for g := range resp.Groups {
 		slotID, next, err := runtimeMetaReadUvarint(body, offset)
 		if err != nil || slotID == 0 {
@@ -1274,6 +1283,10 @@ func decodeNodeMessageUpdateRPCResponse(body []byte) (nodeMessageUpdateRPCRespon
 		if totalPages > metadb.MaxMessageUpdatePage {
 			return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
 		}
+		var hintReads []metadb.MessageUpdateRead
+		if g < len(reqGroups) && reqGroups[g].SlotID == slotID {
+			hintReads = reqGroups[g].Reads
+		}
 		pages := make([]metadb.MessageUpdatePage, pageCount)
 		const validPageFlags = msgUpdatePageFlagHead | msgUpdatePageFlagUpdates | msgUpdatePageFlagNext | msgUpdatePageFlagThrough | msgUpdatePageFlagMore
 		for p := range pages {
@@ -1285,20 +1298,33 @@ func decodeNodeMessageUpdateRPCResponse(body []byte) (nodeMessageUpdateRPCRespon
 			if flags&^validPageFlags != 0 {
 				return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
 			}
+			var expectedChannelID string
+			if p < len(hintReads) {
+				expectedChannelID = hintReads[p].ChannelID
+			}
 			pages[p].More = flags&msgUpdatePageFlagMore != 0
 			if flags&msgUpdatePageFlagHead != 0 {
 				head := &pages[p].Head
-				if head.ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+				if head.ChannelID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedChannelID); err != nil {
 					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+				if head.ChannelID != "" {
+					expectedChannelID = head.ChannelID
 				}
 				if head.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
 					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
 				}
-				if head.Generation, offset, err = runtimeMetaReadString(body, offset); err != nil {
+				if head.Generation, offset, err = runtimeMetaReadStringMatch(body, offset, prevGeneration); err != nil {
 					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
 				}
-				if head.ReplicaSet, offset, err = runtimeMetaReadString(body, offset); err != nil {
+				if head.Generation != "" {
+					prevGeneration = head.Generation
+				}
+				if head.ReplicaSet, offset, err = runtimeMetaReadStringMatch(body, offset, prevReplicaSet); err != nil {
 					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+				}
+				if head.ReplicaSet != "" {
+					prevReplicaSet = head.ReplicaSet
 				}
 				if head.UpdateSeq, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
 					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
@@ -1317,8 +1343,11 @@ func decodeNodeMessageUpdateRPCResponse(body []byte) (nodeMessageUpdateRPCRespon
 				updates := make([]metadb.MessageUpdate, updCount)
 				for u := range updates {
 					row := &updates[u]
-					if row.ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+					if row.ChannelID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedChannelID); err != nil {
 						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					if row.ChannelID != "" {
+						expectedChannelID = row.ChannelID
 					}
 					if row.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
 						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
@@ -1352,8 +1381,11 @@ func decodeNodeMessageUpdateRPCResponse(body []byte) (nodeMessageUpdateRPCRespon
 					}
 					row.Pending = body[offset]
 					offset++
-					if row.PendingAfterUID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+					if row.PendingAfterUID, offset, err = runtimeMetaReadStringMatch(body, offset, prevPendingUID); err != nil {
 						return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
+					}
+					if row.PendingAfterUID != "" {
+						prevPendingUID = row.PendingAfterUID
 					}
 					retainedBytes += len(row.Payload) + len(row.ChannelID) + len(row.PendingAfterUID) + 128
 					if retainedBytes > metadb.MaxMessageUpdatePageBytes {

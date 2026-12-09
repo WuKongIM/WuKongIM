@@ -79,7 +79,14 @@ func (r permissionBatchRPCResponse) rpcLeaderID() uint64 { return r.LeaderID }
 // same-leader Slots into one node-scoped binary RPC while preserving input
 // alignment. A Slot-local failure affects only reads owned by that Slot.
 func (s *Store) ReadPermissionMetadataBatch(ctx context.Context, reads []PermissionMetadataRead) []PermissionMetadataReadResult {
-	return s.readPermissionMetadataBatchNodeGrouped(ctx, reads)
+	return s.readPermissionMetadataBatchNodeGrouped(ctx, reads, false)
+}
+
+// ReadPermissionMetadataBatchReadOnly matches ReadPermissionMetadataBatch while
+// borrowing cached immutable runtime Replicas/ISR slices on local cache hits.
+// Callers must treat returned Runtime Replicas and ISR slices as read-only.
+func (s *Store) ReadPermissionMetadataBatchReadOnly(ctx context.Context, reads []PermissionMetadataRead) []PermissionMetadataReadResult {
+	return s.readPermissionMetadataBatchNodeGrouped(ctx, reads, true)
 }
 
 func runSlotMetadataBatchWorkers(task goruntimeregistry.TaskID, groupCount int, run func(int)) {
