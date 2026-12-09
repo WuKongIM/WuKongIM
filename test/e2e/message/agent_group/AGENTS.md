@@ -23,6 +23,7 @@ Manager HTTP, Webhook HTTP receivers, and Prometheus `/metrics`:
 - **E11**: Three-node 256-Hash-Slot Channel Leader transfer and bounce-back rebuilding the Chain Guard from committed tail history with zero drift.
 - **E12**: Three-node online backup and full restore preserving AgentGroup policies, orthogonal member attributes, persisted `agent_routing`, threads, and Chain Guard enforcement.
 - **Metrics**: Verifies low-cardinality `wukongim_agent_group_*` Prometheus counters on `/metrics` with no `channel_id`, `uid`, or `trace_id` labels.
+- **MCP Bridge (`agent_mcp_test.go`)**: Launches real `cmd/wkagentmcp` child processes over both stdio (`mcp.CommandTransport`) and Streamable HTTP (`mcp.StreamableClientTransport`) against a 256-Hash-Slot single-node cluster, verifying admin-tool gating, Selective Wakeup delivery and untargeted online-agent silence, `stream.finish` deferred handoff to a `targeted` agent, derived `t1/12/...` Thread replies/summaries/sync, `ReasonAgentLoopLimitExceeded = 31`, `/healthz` WS connectivity reporting, and cross-origin HTTP `/mcp` rejection.
 
 ## Running
 
