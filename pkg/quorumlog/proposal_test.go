@@ -116,3 +116,67 @@ func TestExpirationProposalBindsLifetimeWithoutReinterpretingLegacyDigests(t *te
 		t.Fatal("unsupported format accepted")
 	}
 }
+
+func TestVerifyProposalManifestZeroAllocs(t *testing.T) {
+	manifest := ProposalManifest{
+		Version: ProposalManifestVersion, ChannelEpoch: 3, LeaderTerm: 5, FenceVersion: 7,
+		CommandID: CommandID{1}, BaseOffset: 0, LastOffset: 2,
+	}
+	records := []Record{
+		{ID: 11, Index: 1, Epoch: 3, Setting: 1, FromUID: "u1", ClientMsgNo: "c1", ServerTimestampMS: 1001, SyncOnce: true, Payload: []byte("one")},
+		{ID: 12, Index: 2, Epoch: 3, Setting: 2, FromUID: "u2", ClientMsgNo: "c2", ServerTimestampMS: 1002, Payload: []byte("two")},
+	}
+	sealed, _, ok := SealProposalManifest(manifest, records)
+	if !ok {
+		t.Fatal("SealProposalManifest failed")
+	}
+	if !VerifyProposalManifest(sealed, len(records), func(i int) Record { return records[i] }) {
+		t.Fatal("VerifyProposalManifest(valid) = false")
+	}
+	bad := sealed
+	bad.Digest[0] ^= 0xff
+	if VerifyProposalManifest(bad, len(records), func(i int) Record { return records[i] }) {
+		t.Fatal("VerifyProposalManifest(corrupt digest) = true")
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if !VerifyProposalManifest(sealed, len(records), func(i int) Record { return records[i] }) {
+			t.Fatal("VerifyProposalManifest failed")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("VerifyProposalManifest(small) allocs = %.1f, want 0", allocs)
+	}
+	// Payloads fitting inside the stack buffer must allocate zero times even under -race.
+	mediumRecords := []Record{
+		{ID: 21, Index: 1, Epoch: 3, Setting: 1, FromUID: "u1", ClientMsgNo: "c1", ServerTimestampMS: 1001, Payload: make([]byte, 1500)},
+	}
+	mediumManifest := manifest
+	mediumManifest.LastOffset = 1
+	mediumSealed, _, ok := SealProposalManifest(mediumManifest, mediumRecords)
+	if !ok {
+		t.Fatal("SealProposalManifest(len=1500) failed")
+	}
+	mediumAllocs := testing.AllocsPerRun(100, func() {
+		if !VerifyProposalManifest(mediumSealed, len(mediumRecords), func(i int) Record { return mediumRecords[i] }) {
+			t.Fatal("VerifyProposalManifest(len=1500) failed")
+		}
+	})
+	if mediumAllocs != 0 {
+		t.Fatalf("VerifyProposalManifest(len=1500) allocs = %.1f, want 0", mediumAllocs)
+	}
+	// Large payloads exercise the pooled and streaming digest paths.
+	for _, payloadLen := range []int{4096, 70000} {
+		largeRecords := []Record{
+			{ID: 22, Index: 1, Epoch: 3, Setting: 1, FromUID: "u1", ClientMsgNo: "c1", ServerTimestampMS: 1001, Payload: make([]byte, payloadLen)},
+		}
+		largeManifest := manifest
+		largeManifest.LastOffset = 1
+		largeSealed, _, ok := SealProposalManifest(largeManifest, largeRecords)
+		if !ok {
+			t.Fatalf("SealProposalManifest(len=%d) failed", payloadLen)
+		}
+		if !VerifyProposalManifest(largeSealed, len(largeRecords), func(i int) Record { return largeRecords[i] }) {
+			t.Fatalf("VerifyProposalManifest(len=%d) failed", payloadLen)
+		}
+	}
+}

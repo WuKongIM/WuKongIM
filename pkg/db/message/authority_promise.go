@@ -46,12 +46,17 @@ const (
 )
 
 func encodeAuthorityPromise(p AuthorityPromise) []byte {
-	value := make([]byte, authorityPromiseValueSize)
-	value[0] = authorityPromiseCodecVersion
-	binary.BigEndian.PutUint64(value[1:9], p.ChannelEpoch)
-	binary.BigEndian.PutUint64(value[9:17], p.LeaderTerm)
-	binary.BigEndian.PutUint64(value[17:25], p.FenceVersion)
-	return value
+	var buf [authorityPromiseValueSize]byte
+	putAuthorityPromise(&buf, p)
+	return append([]byte(nil), buf[:]...)
+}
+
+func putAuthorityPromise(dst *[authorityPromiseValueSize]byte, p AuthorityPromise) []byte {
+	dst[0] = authorityPromiseCodecVersion
+	binary.BigEndian.PutUint64(dst[1:9], p.ChannelEpoch)
+	binary.BigEndian.PutUint64(dst[9:17], p.LeaderTerm)
+	binary.BigEndian.PutUint64(dst[17:25], p.FenceVersion)
+	return dst[:]
 }
 
 func decodeAuthorityPromise(value []byte) (AuthorityPromise, error) {
@@ -86,15 +91,17 @@ func (e *channelEntry) loadAuthorityPromiseLocked() (AuthorityPromise, bool, err
 	if stable && e.authorityPromise.loaded && e.authorityPromise.generation == generation {
 		return e.authorityPromise.promise, e.authorityPromise.present, nil
 	}
-	value, ok, err := e.db.engine.Get(encodeAuthorityPromiseKey(e.key))
+	keyScratch := borrowKeyScratch()
+	defer releaseKeyScratch(keyScratch)
+	key := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDAuthorityPromise)
+	var promise AuthorityPromise
+	ok, err := e.db.engine.View(key, func(value []byte) error {
+		var decErr error
+		promise, decErr = decodeAuthorityPromise(value)
+		return decErr
+	})
 	if err != nil {
 		return AuthorityPromise{}, false, err
-	}
-	var promise AuthorityPromise
-	if ok {
-		if promise, err = decodeAuthorityPromise(value); err != nil {
-			return AuthorityPromise{}, false, err
-		}
 	}
 	if stable {
 		e.authorityPromise = authorityPromiseCache{generation: generation, loaded: true, present: ok, promise: promise}
@@ -104,7 +111,11 @@ func (e *channelEntry) loadAuthorityPromiseLocked() (AuthorityPromise, bool, err
 
 // stageAuthorityPromise adds the promise to batch.
 func (e *channelEntry) stageAuthorityPromise(batch *engine.Batch, promise AuthorityPromise) error {
-	return batch.Set(encodeAuthorityPromiseKey(e.key), encodeAuthorityPromise(promise))
+	keyScratch := borrowKeyScratch()
+	defer releaseKeyScratch(keyScratch)
+	key := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDAuthorityPromise)
+	var valBuf [authorityPromiseValueSize]byte
+	return batch.Set(key, putAuthorityPromise(&valBuf, promise))
 }
 
 // publishAuthorityPromiseLocked publishes a committed promise. appendMu must be

@@ -142,21 +142,29 @@ func (l *WKProto) DecodeFrame(data []byte, version uint8) (frame.Frame, int, err
 	return f, 1 + remainingLengthLength + int(framer.RemainingLength), nil
 }
 
-// EncodePacket 编码包
+// EncodeFrame encodes a WKProto frame into an exact-sized newly allocated byte slice.
 func (l *WKProto) EncodeFrame(f frame.Frame, version uint8) ([]byte, error) {
-	buffer := bytes.NewBuffer(make([]byte, 0, encodedFrameSize(f, version)))
-	err := l.encodeFrameWithWriter(buffer, f, version)
-	if err != nil {
+	var enc Encoder
+	enc.buf = make([]byte, 0, encodedFrameSize(f, version))
+	if err := l.encodeFrameWithEncoder(&enc, f, version); err != nil {
 		return nil, err
 	}
-	return buffer.Bytes(), nil
+	return enc.buf, nil
 }
 
-// encodeFrameWithWriter 编码包
+// encodeFrameWithWriter encodes a WKProto frame directly into w without
+// allocating an intermediate bytes.Buffer or per-field byte slices.
 func (l *WKProto) encodeFrameWithWriter(w Writer, f frame.Frame, version uint8) error {
-	frameType := f.GetFrameType()
+	var enc Encoder
+	enc.w = w
+	if bb, ok := w.(*bytes.Buffer); ok {
+		enc.bb = bb
+	}
+	return l.encodeFrameWithEncoder(&enc, f, version)
+}
 
-	enc := NewEncoderBuffer(w)
+func (l *WKProto) encodeFrameWithEncoder(enc *Encoder, f frame.Frame, version uint8) error {
+	frameType := f.GetFrameType()
 	defer enc.End()
 
 	if frameType == frame.PING || frameType == frame.PONG {

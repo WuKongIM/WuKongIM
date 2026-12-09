@@ -23,13 +23,35 @@ func (m *stateMachine) recoveryIsolated() bool {
 // reassignment invalidates an older proof instead of blocking business applies.
 func (m *stateMachine) recoveryOwnership() [32]byte {
 	m.ownershipMu.RLock()
-	slots := m.runtimeSnapshotHashSlotsLocked()
+	if m.ownedDigestValid {
+		digest := m.ownedDigest
+		m.ownershipMu.RUnlock()
+		return digest
+	}
 	m.ownershipMu.RUnlock()
-	data := make([]byte, 2*len(slots))
+
+	m.ownershipMu.Lock()
+	if m.ownedDigestValid {
+		digest := m.ownedDigest
+		m.ownershipMu.Unlock()
+		return digest
+	}
+	slots := m.runtimeSnapshotHashSlotsLocked()
+	var stackBuf [512]byte
+	var data []byte
+	if 2*len(slots) <= len(stackBuf) {
+		data = stackBuf[:2*len(slots)]
+	} else {
+		data = make([]byte, 2*len(slots))
+	}
 	for i, slot := range slots {
 		binary.BigEndian.PutUint16(data[i*2:], slot)
 	}
-	return sha256.Sum256(data)
+	digest := sha256.Sum256(data)
+	m.ownedDigest = digest
+	m.ownedDigestValid = true
+	m.ownershipMu.Unlock()
+	return digest
 }
 
 // RecoveryState reads only the small certificate; it never scans business rows.

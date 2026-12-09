@@ -112,6 +112,19 @@ func readMQTTActivationEvidence(view proposalReadView, key ChannelKey) (mqttActi
 // stageMQTTActivation projects exact controls and HW in their owning physical
 // batch. keepThrough is MaxUint64 unless replacing/truncating an uncommitted
 // suffix. The caller owns checkpointMu; new controls also own appendMu.
+func (e *channelEntry) loadMQTTActivationCached() (DurableProposalManifest, bool, error) {
+	keyScratch := borrowKeyScratch()
+	defer releaseKeyScratch(keyScratch)
+	key := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDMQTTActivation)
+	var manifest DurableProposalManifest
+	ok, err := e.db.engine.View(key, func(value []byte) error {
+		var decErr error
+		manifest, decErr = decodeMQTTActivation(key, value)
+		return decErr
+	})
+	return manifest, ok && err == nil, err
+}
+
 func (e *channelEntry) stageMQTTActivation(batch *engine.Batch, checkpoint *Checkpoint, proposals []durableProposalRecord, keepThrough uint64) error {
 	hasControl := false
 	for _, p := range proposals {
@@ -120,7 +133,7 @@ func (e *channelEntry) stageMQTTActivation(batch *engine.Batch, checkpoint *Chec
 	if checkpoint == nil && !hasControl && keepThrough == math.MaxUint64 {
 		return nil
 	}
-	_, exists, err := loadMQTTActivation(e.db.engine, e.key)
+	_, exists, err := e.loadMQTTActivationCached()
 	if err != nil {
 		return err
 	}

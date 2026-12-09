@@ -183,7 +183,26 @@ func (s *session) LocalAddr() string {
 	return s.localAddr
 }
 
+func applyWriteOptions(opts []WriteOption) OutboundMeta {
+	var meta OutboundMeta
+	for _, opt := range opts {
+		if opt != nil {
+			opt.apply(&meta)
+		}
+	}
+	return meta
+}
+
 func (s *session) WriteFrame(f frame.Frame, opts ...WriteOption) error {
+	if len(opts) == 0 {
+		return s.WriteFrameWithMeta(f, OutboundMeta{})
+	}
+	return s.WriteFrameWithMeta(f, applyWriteOptions(opts))
+}
+
+// WriteFrameWithMeta writes f using pre-populated outbound metadata without
+// variadic option slice or closure allocations on hot paths.
+func (s *session) WriteFrameWithMeta(f frame.Frame, meta OutboundMeta) error {
 	if s == nil {
 		return ErrSessionClosed
 	}
@@ -200,13 +219,6 @@ func (s *session) WriteFrame(f frame.Frame, opts ...WriteOption) error {
 	}
 	if s.outboundSealed.Load() {
 		return ErrOutboundSealed
-	}
-
-	meta := OutboundMeta{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt.apply(&meta)
-		}
 	}
 	if s.writeFrameFn == nil {
 		return nil

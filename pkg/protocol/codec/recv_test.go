@@ -1,6 +1,7 @@
 package codec
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -89,6 +90,41 @@ func TestRecvEncodeFramePreallocatesExactCapacity(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, len(packetBytes), cap(packetBytes))
+}
+
+func TestRecvEncodeFrameAndWriteFrameAllocBudget(t *testing.T) {
+	packet := &frame.RecvPacket{
+		MessageID:   1223,
+		Expire:      10,
+		MessageSeq:  9238934,
+		Timestamp:   1700000000,
+		ChannelID:   "3434",
+		ChannelType: 2,
+		FromUID:     "123",
+		ClientMsgNo: "bench-client-msg-no",
+		Payload:     []byte("benchmark recv payload"),
+	}
+	proto := New()
+	want, err := proto.EncodeFrame(packet, frame.LatestVersion)
+	assert.NoError(t, err)
+
+	encodeAllocs := testing.AllocsPerRun(100, func() {
+		got, err := proto.EncodeFrame(packet, frame.LatestVersion)
+		if err != nil || len(got) != len(want) {
+			t.Fatalf("EncodeFrame() = (%d, %v)", len(got), err)
+		}
+	})
+	assert.Equal(t, float64(1), encodeAllocs, "EncodeFrame should allocate only the returned frame slice")
+
+	buf := bytes.NewBuffer(make([]byte, 0, len(want)))
+	writeAllocs := testing.AllocsPerRun(100, func() {
+		buf.Reset()
+		if err := proto.WriteFrame(buf, packet, frame.LatestVersion); err != nil {
+			t.Fatalf("WriteFrame() error = %v", err)
+		}
+	})
+	assert.Equal(t, want, buf.Bytes())
+	assert.Equal(t, float64(0), writeAllocs, "WriteFrame into a pre-sized *bytes.Buffer should allocate zero objects")
 }
 
 func BenchmarkRecvEncodeFrame(b *testing.B) {

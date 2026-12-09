@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -97,4 +98,86 @@ func TestAntsPoolSlotAndSendPermissionMetricsZeroAllocsAfterWarmup(t *testing.T)
 		msgM.ObserveSendPermissionCohortOwned("calls", 1)
 	})
 	require.Zero(t, allocs, "warmed ants, slot, and send-permission hot-path metrics must not allocate")
+}
+
+func TestSendWritePathMetricsZeroAllocsAfterWarmup(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	labels := prometheus.Labels{"node_id": "1"}
+	ctrlM := newControllerMetrics(reg, labels)
+	msgM := newMessageMetrics(reg, labels)
+	storageM := newStorageMetrics(reg, labels)
+	appendM := newChannelAppendMetrics(reg, labels)
+	rtM := newChannelRuntimeMetrics(reg, labels)
+
+	batchObs := StorageCommitBatchObservation{
+		Requests:        2,
+		Records:         4,
+		Bytes:           512,
+		CollectDuration: time.Millisecond,
+		BuildDuration:   time.Millisecond,
+		CommitDuration:  2 * time.Millisecond,
+		PublishDuration: time.Millisecond,
+		TotalDuration:   5 * time.Millisecond,
+		Native: StorageNativeCommitObservation{
+			Available:                   true,
+			TotalDuration:               2 * time.Millisecond,
+			SemaphoreWaitDuration:       time.Microsecond,
+			WALQueueWaitDuration:        time.Microsecond,
+			MemTableWriteStallDuration:  time.Microsecond,
+			L0ReadAmpWriteStallDuration: time.Microsecond,
+			WALRotationDuration:         time.Microsecond,
+			CommitWaitDuration:          time.Millisecond,
+		},
+	}
+
+	reqObs := StorageCommitRequestObservation{Records: 1, Bytes: 64, Duration: time.Millisecond}
+	// Warm series once (preserving lazy Prometheus series materialization).
+	ctrlM.SetApplyGap(1)
+	msgM.ObserveAppend("batch", "ok", time.Millisecond)
+	msgM.ObserveSendBatchStage("permission", "ok", 2, time.Millisecond)
+	msgM.ObserveSendBatchStage("submitter", "ok", 2, time.Millisecond)
+	storageM.ObserveCommitBatch("channel_log", "ok", batchObs)
+	storageM.SetCommitQueueDepth("channel_log", 3)
+	storageM.ObserveCommitRequest("channel_log", "sync", "ok", reqObs)
+	appendM.ObserveRouter("batch", "ok", 2, time.Millisecond)
+	appendM.ObserveLocalAdmission("admitted", 2)
+	appendM.ObserveEffectPool("append", "submitted", 1, 8, false)
+	appendM.ObserveEffectPool("append", "released", 0, 8, false)
+	appendM.ObserveEffect("append", "ok", 2, time.Millisecond)
+	rtM.SetWorkerQueueDepth("storage", 1)
+	rtM.SetWorkerInflight("storage", 1)
+	rtM.SetWorkerInflightPeak("storage", 2)
+	rtM.ObserveAppendLatency("quorum", time.Millisecond)
+	rtM.ObserveAppendStage("admit", "ok", time.Millisecond)
+	rtM.ObserveAppendWaitStage("storage", "quorum", "ok", time.Millisecond)
+	rtM.ObserveReplicationStage("apply", "ok", time.Millisecond)
+	rtM.ObserveWorkerResult("storage_append", "ok", time.Millisecond)
+	rtM.ObserveWorkerAdmission("storage", "storage_append", "enqueued")
+	rtM.ObserveWorkerBatch("storage_append", "ok", 2)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		ctrlM.SetApplyGap(0)
+		msgM.ObserveAppend("batch", "ok", time.Millisecond)
+		msgM.ObserveSendBatchStage("permission", "ok", 2, time.Millisecond)
+		msgM.ObserveSendBatchStage("submitter", "ok", 2, time.Millisecond)
+		storageM.ObserveCommitBatch("channel_log", "ok", batchObs)
+		storageM.SetCommitQueueDepth("channel_log", 2)
+		storageM.ObserveCommitRequest("channel_log", "sync", "ok", reqObs)
+		appendM.ObserveRouter("batch", "ok", 2, time.Millisecond)
+		appendM.ObserveLocalAdmission("admitted", 2)
+		appendM.ObserveEffectPool("append", "submitted", 1, 8, false)
+		appendM.ObserveEffectPool("append", "released", 0, 8, false)
+		appendM.ObserveEffect("append", "ok", 2, time.Millisecond)
+		rtM.SetWorkerQueueDepth("storage", 0)
+		rtM.SetWorkerInflight("storage", 1)
+		rtM.SetWorkerInflightPeak("storage", 2)
+		rtM.ObserveAppendLatency("quorum", time.Millisecond)
+		rtM.ObserveAppendStage("admit", "ok", time.Millisecond)
+		rtM.ObserveAppendWaitStage("storage", "quorum", "ok", time.Millisecond)
+		rtM.ObserveReplicationStage("apply", "ok", time.Millisecond)
+		rtM.ObserveWorkerResult("storage_append", "ok", time.Millisecond)
+		rtM.ObserveWorkerAdmission("storage", "storage_append", "enqueued")
+		rtM.ObserveWorkerBatch("storage_append", "ok", 2)
+	})
+	require.Zero(t, allocs, "warmed SEND write-path metrics must not allocate")
 }

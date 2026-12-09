@@ -1,6 +1,10 @@
 package machine
 
-import ch "github.com/WuKongIM/WuKongIM/pkg/channel"
+import (
+	"slices"
+
+	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
+)
 
 // ApplyMeta applies the authoritative control-plane view to local state.
 func (s *ChannelState) ApplyMeta(meta ch.Meta) Decision {
@@ -14,8 +18,16 @@ func (s *ChannelState) ApplyMeta(meta ch.Meta) Decision {
 	s.Epoch = meta.Epoch
 	s.LeaderEpoch = meta.LeaderEpoch
 	s.Leader = meta.Leader
-	s.Replicas = copyNodeIDs(meta.Replicas)
-	s.ISR = copyNodeIDs(meta.ISR)
+	replicasChanged := !slices.Equal(s.Replicas, meta.Replicas)
+	isrChanged := !slices.Equal(s.ISR, meta.ISR)
+	switch {
+	case replicasChanged && isrChanged:
+		s.Replicas, s.ISR = copyNodeIDPair(meta.Replicas, meta.ISR)
+	case replicasChanged:
+		s.Replicas = copyNodeIDs(meta.Replicas)
+	case isrChanged:
+		s.ISR = copyNodeIDs(meta.ISR)
+	}
 	s.MinISR = meta.MinISR
 	s.LeaseUntil = meta.LeaseUntil
 	if meta.RetentionThroughSeq > s.RetentionThroughSeq {

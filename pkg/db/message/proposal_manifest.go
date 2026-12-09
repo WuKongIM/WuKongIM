@@ -73,8 +73,14 @@ func deriveDurableProposalEntries(manifest DurableProposalManifest, records []ch
 }
 
 func encodeDurableProposalRecord(record durableProposalRecord) []byte {
+	var buf [durableProposalRecordSize]byte
+	putDurableProposalRecord(&buf, record)
+	return append([]byte(nil), buf[:]...)
+}
+
+func putDurableProposalRecord(dst *[durableProposalRecordSize]byte, record durableProposalRecord) []byte {
 	manifest := record.manifest
-	value := make([]byte, 0, durableProposalRecordSize)
+	value := dst[:0]
 	value = binary.BigEndian.AppendUint16(value, manifest.Version)
 	value = binary.BigEndian.AppendUint64(value, manifest.ChannelEpoch)
 	value = binary.BigEndian.AppendUint64(value, manifest.LeaderTerm)
@@ -120,7 +126,13 @@ func decodeDurableProposalRecord(value []byte) (durableProposalRecord, error) {
 }
 
 func encodeDurableEntryIdentity(entry quorumlog.EntryIdentity) []byte {
-	value := make([]byte, 0, durableEntryIdentitySize)
+	var buf [durableEntryIdentitySize]byte
+	putDurableEntryIdentity(&buf, entry)
+	return append([]byte(nil), buf[:]...)
+}
+
+func putDurableEntryIdentity(dst *[durableEntryIdentitySize]byte, entry quorumlog.EntryIdentity) []byte {
+	value := dst[:0]
 	value = binary.BigEndian.AppendUint16(value, entry.Version)
 	value = binary.BigEndian.AppendUint64(value, entry.ChannelEpoch)
 	value = binary.BigEndian.AppendUint64(value, entry.LeaderTerm)

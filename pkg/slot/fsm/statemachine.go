@@ -49,6 +49,8 @@ type stateMachine struct {
 	ownedHashSlotList  []uint16
 	ownedHashSlots     map[uint16]struct{}
 	incomingDeltaSlots map[uint16]struct{}
+	ownedDigest        [32]byte
+	ownedDigestValid   bool
 	legacyHashSlot     uint16
 	allowLegacyDefault bool
 	migrations         map[uint16]migrationRuntimeState
@@ -122,6 +124,7 @@ func (m *stateMachine) UpdateOwnedHashSlots(hashSlots []uint16) {
 	m.ownedHashSlotList = ownedHashSlotList
 	m.ownedHashSlots = ownedHashSlots
 	m.legacyHashSlot = legacyHashSlot
+	m.ownedDigestValid = false
 	m.ownershipMu.Unlock()
 }
 
@@ -152,6 +155,7 @@ func (m *stateMachine) UpdateIncomingDeltaHashSlots(hashSlots []uint16) {
 	_, incoming := normalizeOwnedHashSlots(hashSlots)
 	m.ownershipMu.Lock()
 	m.incomingDeltaSlots = incoming
+	m.ownedDigestValid = false
 	m.ownershipMu.Unlock()
 }
 
@@ -857,6 +861,7 @@ func (m *stateMachine) addIncomingDeltaHashSlots(hashSlots []uint16) {
 	for _, hashSlot := range hashSlots {
 		m.incomingDeltaSlots[hashSlot] = struct{}{}
 	}
+	m.ownedDigestValid = false
 }
 
 func (m *stateMachine) ListHashSlotMigrationOutbox(ctx context.Context, hashSlot uint16, sourceSlot, targetSlot, afterSourceIndex uint64, limit int) ([]metadb.HashSlotMigrationOutboxRow, error) {
@@ -946,7 +951,11 @@ func (m *stateMachine) runtimeSnapshotHashSlotsLocked() []uint16 {
 	if m == nil {
 		return nil
 	}
-	hashSlots := append([]uint16(nil), m.ownedHashSlotList...)
+	if len(m.incomingDeltaSlots) == 0 {
+		return m.ownedHashSlotList
+	}
+	hashSlots := make([]uint16, 0, len(m.ownedHashSlotList)+len(m.incomingDeltaSlots))
+	hashSlots = append(hashSlots, m.ownedHashSlotList...)
 	for hashSlot := range m.incomingDeltaSlots {
 		hashSlots = append(hashSlots, hashSlot)
 	}

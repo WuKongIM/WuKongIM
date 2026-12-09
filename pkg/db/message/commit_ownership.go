@@ -1,7 +1,8 @@
 package message
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
@@ -13,12 +14,41 @@ type commitOwnership struct {
 	once sync.Once
 	// registry owns every background pin in pins.
 	registry *channelRegistry
+	// singlePin avoids a separate pins slice allocation for single-channel commits.
+	singlePin [1]*channelEntry
+	// singleAppendLock avoids a separate appendLocks slice allocation for single-channel commits.
+	singleAppendLock [1]*channelEntry
+	// singleCheckpointLock avoids a separate checkpointLocks slice allocation for single-channel commits.
+	singleCheckpointLock [1]*channelEntry
 	// pins keep canonical entries alive until commit terminalization.
 	pins []*channelEntry
 	// appendLocks are transferred from preparation to the commit finalizer.
 	appendLocks []*channelEntry
 	// checkpointLocks are optional locks transferred with apply requests.
 	checkpointLocks []*channelEntry
+}
+
+func newSingleCommitOwnership(registry *channelRegistry, entry *channelEntry, checkpointLocked bool) (*commitOwnership, error) {
+	ownership := &commitOwnership{
+		registry: registry,
+	}
+	ownership.singleAppendLock[0] = entry
+	ownership.appendLocks = ownership.singleAppendLock[:]
+	if checkpointLocked {
+		ownership.singleCheckpointLock[0] = entry
+		ownership.checkpointLocks = ownership.singleCheckpointLock[:]
+	}
+	if registry == nil {
+		ownership.finalize()
+		return nil, dberrors.ErrClosed
+	}
+	if err := registry.retainPin(entry); err != nil {
+		ownership.finalize()
+		return nil, err
+	}
+	ownership.singlePin[0] = entry
+	ownership.pins = ownership.singlePin[:]
+	return ownership, nil
 }
 
 func newCommitOwnership(registry *channelRegistry, appendLocks, checkpointLocks []*channelEntry) (*commitOwnership, error) {
@@ -38,6 +68,11 @@ func newCommitOwnershipWithPins(registry *channelRegistry, pinEntries, appendLoc
 	if registry == nil {
 		ownership.finalize()
 		return nil, dberrors.ErrClosed
+	}
+	if len(pinEntries) <= len(ownership.singlePin) {
+		ownership.pins = ownership.singlePin[:0]
+	} else {
+		ownership.pins = make([]*channelEntry, 0, len(pinEntries))
 	}
 	for _, entry := range pinEntries {
 		if err := registry.retainPin(entry); err != nil {
@@ -67,9 +102,47 @@ func (o *commitOwnership) finalize() {
 }
 
 func preparedCommitEntries(prepared []preparedCommitRows) (appendEntries, checkpointEntries []*channelEntry, duplicate bool) {
+	if len(prepared) == 1 {
+		item := &prepared[0]
+		if item.store == nil || item.store.log == nil || item.store.log.channelEntry == nil {
+			return nil, nil, true
+		}
+		entry := item.store.log.channelEntry
+		entries := []*channelEntry{entry}
+		if item.checkpointLocked || item.checkpoint != nil {
+			return entries, entries, false
+		}
+		return entries, nil, false
+	}
+	if len(prepared) <= 16 {
+		appendEntries = make([]*channelEntry, 0, len(prepared))
+		for i := range prepared {
+			item := &prepared[i]
+			if item.store == nil || item.store.log == nil || item.store.log.channelEntry == nil {
+				duplicate = true
+				continue
+			}
+			entry := item.store.log.channelEntry
+			if slices.Contains(appendEntries, entry) {
+				duplicate = true
+			} else {
+				appendEntries = append(appendEntries, entry)
+			}
+			if item.checkpointLocked || item.checkpoint != nil {
+				if !slices.Contains(checkpointEntries, entry) {
+					checkpointEntries = append(checkpointEntries, entry)
+				}
+			}
+		}
+		slices.SortFunc(appendEntries, func(a, b *channelEntry) int { return cmp.Compare(a.key, b.key) })
+		slices.SortFunc(checkpointEntries, func(a, b *channelEntry) int { return cmp.Compare(a.key, b.key) })
+		return appendEntries, checkpointEntries, duplicate
+	}
 	seenAppend := make(map[*channelEntry]struct{}, len(prepared))
 	seenCheckpoint := make(map[*channelEntry]struct{}, len(prepared))
-	for _, item := range prepared {
+	appendEntries = make([]*channelEntry, 0, len(prepared))
+	for i := range prepared {
+		item := &prepared[i]
 		if item.store == nil || item.store.log == nil || item.store.log.channelEntry == nil {
 			duplicate = true
 			continue
@@ -88,8 +161,8 @@ func preparedCommitEntries(prepared []preparedCommitRows) (appendEntries, checkp
 			}
 		}
 	}
-	sort.Slice(appendEntries, func(i, j int) bool { return appendEntries[i].key < appendEntries[j].key })
-	sort.Slice(checkpointEntries, func(i, j int) bool { return checkpointEntries[i].key < checkpointEntries[j].key })
+	slices.SortFunc(appendEntries, func(a, b *channelEntry) int { return cmp.Compare(a.key, b.key) })
+	slices.SortFunc(checkpointEntries, func(a, b *channelEntry) int { return cmp.Compare(a.key, b.key) })
 	return appendEntries, checkpointEntries, duplicate
 }
 

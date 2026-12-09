@@ -56,3 +56,30 @@ func (contextSessionWithoutOutboundSeal) WriteFrame(frame.Frame, ...session.Writ
 func (contextSessionWithoutOutboundSeal) Close() error         { return nil }
 func (contextSessionWithoutOutboundSeal) SetValue(string, any) {}
 func (contextSessionWithoutOutboundSeal) Value(string) any     { return nil }
+
+func TestContextWriteFrameZeroAllocs(t *testing.T) {
+	var lastToken string
+	sess := session.New(session.Config{
+		ID: 1,
+		WriteFrameFn: func(_ frame.Frame, meta session.OutboundMeta) error {
+			lastToken = meta.ReplyToken
+			return nil
+		},
+	})
+	ctx := Context{Session: sess, ReplyToken: "reply-1"}
+	pong := &frame.PongPacket{}
+	if err := ctx.WriteFrame(pong); err != nil {
+		t.Fatalf("WriteFrame() warmup error = %v", err)
+	}
+	if lastToken != "reply-1" {
+		t.Fatalf("ReplyToken = %q, want reply-1", lastToken)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := ctx.WriteFrame(pong); err != nil {
+			t.Fatalf("WriteFrame() error = %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Context.WriteFrame allocs = %.1f, want 0", allocs)
+	}
+}

@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -65,6 +66,11 @@ type StorageMetrics struct {
 	commitBatchDuration             *prometheus.HistogramVec
 	// commitBatchSnapshot publishes all batch families from one observation cut.
 	commitBatchSnapshot      *storageCommitBatchSnapshot
+	commitBatchSeries        map[[2]string]*storageCommitBatchSeries
+	commitQueueMu            sync.RWMutex
+	commitQueueSeries        map[string]prometheus.Gauge
+	commitRequestMu          sync.RWMutex
+	commitRequestSeries      map[[3]string]prometheus.Observer
 	commitRequestDuration    *prometheus.HistogramVec
 	channelEntrySnapshot     *storageChannelEntryAtomicSnapshot
 	channelEntriesActive     prometheus.GaugeFunc
@@ -658,6 +664,25 @@ func (m *StorageMetrics) SetPebbleMetrics(store string, obs StoragePebbleObserva
 	m.messageIdempotencyPointReads.WithLabelValues(store).Set(float64(obs.IdempotencyPointReads))
 }
 
+type storageCommitBatchSeries struct {
+	requests          prometheus.Observer
+	records           prometheus.Observer
+	bytes             prometheus.Observer
+	collect           prometheus.Observer
+	build             prometheus.Observer
+	commit            prometheus.Observer
+	publish           prometheus.Observer
+	total             prometheus.Observer
+	nativeReady       bool
+	nativeTotal       prometheus.Observer
+	nativeSemWait     prometheus.Observer
+	nativeWALQueue    prometheus.Observer
+	nativeMemTable    prometheus.Observer
+	nativeL0ReadAmp   prometheus.Observer
+	nativeWALRotation prometheus.Observer
+	nativeCommitWait  prometheus.Observer
+}
+
 func (m *StorageMetrics) SetCommitQueueDepth(store string, depth int) {
 	if m == nil {
 		return
@@ -665,7 +690,22 @@ func (m *StorageMetrics) SetCommitQueueDepth(store string, depth int) {
 	if store == "" {
 		store = "unknown"
 	}
-	m.commitQueueDepth.WithLabelValues(store).Set(float64(depth))
+	m.commitQueueMu.RLock()
+	g := m.commitQueueSeries[store]
+	m.commitQueueMu.RUnlock()
+	if g == nil {
+		m.commitQueueMu.Lock()
+		if m.commitQueueSeries == nil {
+			m.commitQueueSeries = make(map[string]prometheus.Gauge, 8)
+		}
+		g = m.commitQueueSeries[store]
+		if g == nil {
+			g = m.commitQueueDepth.WithLabelValues(store)
+			m.commitQueueSeries[store] = g
+		}
+		m.commitQueueMu.Unlock()
+	}
+	g.Set(float64(depth))
 }
 
 func (m *StorageMetrics) ObserveCommitBatch(store string, result string, obs StorageCommitBatchObservation) {
@@ -680,23 +720,51 @@ func (m *StorageMetrics) ObserveCommitBatch(store string, result string, obs Sto
 	}
 	m.commitBatchSnapshot.mu.Lock()
 	defer m.commitBatchSnapshot.mu.Unlock()
-	m.commitBatchRequests.WithLabelValues(store).Observe(float64(obs.Requests))
-	m.commitBatchRecords.WithLabelValues(store).Observe(float64(obs.Records))
-	m.commitBatchBytes.WithLabelValues(store).Observe(float64(obs.Bytes))
-	m.commitBatchDuration.WithLabelValues(store, "collect", result).Observe(obs.CollectDuration.Seconds())
-	m.commitBatchDuration.WithLabelValues(store, "build", result).Observe(obs.BuildDuration.Seconds())
-	m.commitBatchDuration.WithLabelValues(store, "commit", result).Observe(obs.CommitDuration.Seconds())
-	m.commitBatchDuration.WithLabelValues(store, "publish", result).Observe(obs.PublishDuration.Seconds())
-	m.commitBatchDuration.WithLabelValues(store, "total", result).Observe(obs.TotalDuration.Seconds())
+	if m.commitBatchSeries == nil {
+		m.commitBatchSeries = make(map[[2]string]*storageCommitBatchSeries, 8)
+	}
+	key := [2]string{store, result}
+	s := m.commitBatchSeries[key]
+	if s == nil {
+		s = &storageCommitBatchSeries{
+			requests: m.commitBatchRequests.WithLabelValues(store),
+			records:  m.commitBatchRecords.WithLabelValues(store),
+			bytes:    m.commitBatchBytes.WithLabelValues(store),
+			collect:  m.commitBatchDuration.WithLabelValues(store, "collect", result),
+			build:    m.commitBatchDuration.WithLabelValues(store, "build", result),
+			commit:   m.commitBatchDuration.WithLabelValues(store, "commit", result),
+			publish:  m.commitBatchDuration.WithLabelValues(store, "publish", result),
+			total:    m.commitBatchDuration.WithLabelValues(store, "total", result),
+		}
+		m.commitBatchSeries[key] = s
+	}
+	s.requests.Observe(float64(obs.Requests))
+	s.records.Observe(float64(obs.Records))
+	s.bytes.Observe(float64(obs.Bytes))
+	s.collect.Observe(obs.CollectDuration.Seconds())
+	s.build.Observe(obs.BuildDuration.Seconds())
+	s.commit.Observe(obs.CommitDuration.Seconds())
+	s.publish.Observe(obs.PublishDuration.Seconds())
+	s.total.Observe(obs.TotalDuration.Seconds())
 	// Keep all native and coordinator observations within the existing atomic scrape cut.
 	if obs.Native.Available {
-		m.commitBatchDuration.WithLabelValues(store, "native_total", result).Observe(obs.Native.TotalDuration.Seconds())
-		m.commitBatchDuration.WithLabelValues(store, "native_semaphore_wait", result).Observe(obs.Native.SemaphoreWaitDuration.Seconds())
-		m.commitBatchDuration.WithLabelValues(store, "native_wal_queue_wait", result).Observe(obs.Native.WALQueueWaitDuration.Seconds())
-		m.commitBatchDuration.WithLabelValues(store, "native_memtable_write_stall", result).Observe(obs.Native.MemTableWriteStallDuration.Seconds())
-		m.commitBatchDuration.WithLabelValues(store, "native_l0_read_amp_write_stall", result).Observe(obs.Native.L0ReadAmpWriteStallDuration.Seconds())
-		m.commitBatchDuration.WithLabelValues(store, "native_wal_rotation", result).Observe(obs.Native.WALRotationDuration.Seconds())
-		m.commitBatchDuration.WithLabelValues(store, "native_commit_wait", result).Observe(obs.Native.CommitWaitDuration.Seconds())
+		if !s.nativeReady {
+			s.nativeTotal = m.commitBatchDuration.WithLabelValues(store, "native_total", result)
+			s.nativeSemWait = m.commitBatchDuration.WithLabelValues(store, "native_semaphore_wait", result)
+			s.nativeWALQueue = m.commitBatchDuration.WithLabelValues(store, "native_wal_queue_wait", result)
+			s.nativeMemTable = m.commitBatchDuration.WithLabelValues(store, "native_memtable_write_stall", result)
+			s.nativeL0ReadAmp = m.commitBatchDuration.WithLabelValues(store, "native_l0_read_amp_write_stall", result)
+			s.nativeWALRotation = m.commitBatchDuration.WithLabelValues(store, "native_wal_rotation", result)
+			s.nativeCommitWait = m.commitBatchDuration.WithLabelValues(store, "native_commit_wait", result)
+			s.nativeReady = true
+		}
+		s.nativeTotal.Observe(obs.Native.TotalDuration.Seconds())
+		s.nativeSemWait.Observe(obs.Native.SemaphoreWaitDuration.Seconds())
+		s.nativeWALQueue.Observe(obs.Native.WALQueueWaitDuration.Seconds())
+		s.nativeMemTable.Observe(obs.Native.MemTableWriteStallDuration.Seconds())
+		s.nativeL0ReadAmp.Observe(obs.Native.L0ReadAmpWriteStallDuration.Seconds())
+		s.nativeWALRotation.Observe(obs.Native.WALRotationDuration.Seconds())
+		s.nativeCommitWait.Observe(obs.Native.CommitWaitDuration.Seconds())
 	}
 }
 
@@ -713,5 +781,21 @@ func (m *StorageMetrics) ObserveCommitRequest(store string, lane string, result 
 	if result == "" {
 		result = "unknown"
 	}
-	m.commitRequestDuration.WithLabelValues(store, lane, result).Observe(obs.Duration.Seconds())
+	key := [3]string{store, lane, result}
+	m.commitRequestMu.RLock()
+	h := m.commitRequestSeries[key]
+	m.commitRequestMu.RUnlock()
+	if h == nil {
+		m.commitRequestMu.Lock()
+		if m.commitRequestSeries == nil {
+			m.commitRequestSeries = make(map[[3]string]prometheus.Observer, 16)
+		}
+		h = m.commitRequestSeries[key]
+		if h == nil {
+			h = m.commitRequestDuration.WithLabelValues(store, lane, result)
+			m.commitRequestSeries[key] = h
+		}
+		m.commitRequestMu.Unlock()
+	}
+	h.Observe(obs.Duration.Seconds())
 }

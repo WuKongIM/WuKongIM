@@ -69,6 +69,18 @@ type ChannelRuntimeMetrics struct {
 	workerAdmissionTotal     *prometheus.CounterVec
 	workerBatchItems         *prometheus.HistogramVec
 	rpcPullTotal             *prometheus.CounterVec
+
+	hotSeriesMu            sync.RWMutex
+	workerQueueDepthSeries map[string]prometheus.Gauge
+	workerInflightSeries   map[string]prometheus.Gauge
+	workerPeakSeries       map[string]prometheus.Gauge
+	appendDurationSeries   map[string]prometheus.Observer
+	appendStageSeries      map[[2]string]prometheus.Observer
+	appendWaitStageSeries  map[[3]string]prometheus.Observer
+	replicationStageSeries map[[2]string]prometheus.Observer
+	workerTaskSeries       map[[2]string]prometheus.Observer
+	workerAdmissionSeries  map[[3]string]prometheus.Counter
+	workerBatchItemsSeries map[[2]string]prometheus.Observer
 }
 
 func newChannelRuntimeMetrics(registry prometheus.Registerer, labels prometheus.Labels) *ChannelRuntimeMetrics {
@@ -401,7 +413,22 @@ func (m *ChannelRuntimeMetrics) SetWorkerQueueDepth(pool string, depth int) {
 	if m == nil {
 		return
 	}
-	m.workerQueueDepth.WithLabelValues(pool).Set(float64(depth))
+	m.hotSeriesMu.RLock()
+	g := m.workerQueueDepthSeries[pool]
+	m.hotSeriesMu.RUnlock()
+	if g == nil {
+		m.hotSeriesMu.Lock()
+		if m.workerQueueDepthSeries == nil {
+			m.workerQueueDepthSeries = make(map[string]prometheus.Gauge, 8)
+		}
+		g = m.workerQueueDepthSeries[pool]
+		if g == nil {
+			g = m.workerQueueDepth.WithLabelValues(pool)
+			m.workerQueueDepthSeries[pool] = g
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	g.Set(float64(depth))
 }
 
 // SetWorkerQueueCapacity publishes the configured bound for one closed worker pool label.
@@ -416,14 +443,44 @@ func (m *ChannelRuntimeMetrics) SetWorkerInflight(pool string, inflight int) {
 	if m == nil {
 		return
 	}
-	m.workerInflight.WithLabelValues(pool).Set(float64(inflight))
+	m.hotSeriesMu.RLock()
+	g := m.workerInflightSeries[pool]
+	m.hotSeriesMu.RUnlock()
+	if g == nil {
+		m.hotSeriesMu.Lock()
+		if m.workerInflightSeries == nil {
+			m.workerInflightSeries = make(map[string]prometheus.Gauge, 8)
+		}
+		g = m.workerInflightSeries[pool]
+		if g == nil {
+			g = m.workerInflight.WithLabelValues(pool)
+			m.workerInflightSeries[pool] = g
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	g.Set(float64(inflight))
 }
 
 func (m *ChannelRuntimeMetrics) SetWorkerInflightPeak(pool string, peak int) {
 	if m == nil {
 		return
 	}
-	m.workerInflightPeak.WithLabelValues(pool).Set(float64(peak))
+	m.hotSeriesMu.RLock()
+	g := m.workerPeakSeries[pool]
+	m.hotSeriesMu.RUnlock()
+	if g == nil {
+		m.hotSeriesMu.Lock()
+		if m.workerPeakSeries == nil {
+			m.workerPeakSeries = make(map[string]prometheus.Gauge, 8)
+		}
+		g = m.workerPeakSeries[pool]
+		if g == nil {
+			g = m.workerInflightPeak.WithLabelValues(pool)
+			m.workerPeakSeries[pool] = g
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	g.Set(float64(peak))
 }
 
 func (m *ChannelRuntimeMetrics) SetChannelRuntimeCount(reactorID int, role string, count int) {
@@ -634,35 +691,114 @@ func (m *ChannelRuntimeMetrics) ObserveAppendLatency(commitMode string, d time.D
 	if m == nil {
 		return
 	}
-	m.appendDuration.WithLabelValues(commitMode).Observe(d.Seconds())
+	m.hotSeriesMu.RLock()
+	h := m.appendDurationSeries[commitMode]
+	m.hotSeriesMu.RUnlock()
+	if h == nil {
+		m.hotSeriesMu.Lock()
+		if m.appendDurationSeries == nil {
+			m.appendDurationSeries = make(map[string]prometheus.Observer, 4)
+		}
+		h = m.appendDurationSeries[commitMode]
+		if h == nil {
+			h = m.appendDuration.WithLabelValues(commitMode)
+			m.appendDurationSeries[commitMode] = h
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	h.Observe(d.Seconds())
 }
 
 func (m *ChannelRuntimeMetrics) ObserveAppendStage(stage string, result string, d time.Duration) {
 	if m == nil {
 		return
 	}
-	m.appendStageDuration.WithLabelValues(stage, result).Observe(d.Seconds())
+	key := [2]string{stage, result}
+	m.hotSeriesMu.RLock()
+	h := m.appendStageSeries[key]
+	m.hotSeriesMu.RUnlock()
+	if h == nil {
+		m.hotSeriesMu.Lock()
+		if m.appendStageSeries == nil {
+			m.appendStageSeries = make(map[[2]string]prometheus.Observer, 16)
+		}
+		h = m.appendStageSeries[key]
+		if h == nil {
+			h = m.appendStageDuration.WithLabelValues(stage, result)
+			m.appendStageSeries[key] = h
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	h.Observe(d.Seconds())
 }
 
 func (m *ChannelRuntimeMetrics) ObserveAppendWaitStage(stage string, commitMode string, result string, d time.Duration) {
 	if m == nil {
 		return
 	}
-	m.appendWaitStageDuration.WithLabelValues(stage, commitMode, result).Observe(d.Seconds())
+	key := [3]string{stage, commitMode, result}
+	m.hotSeriesMu.RLock()
+	h := m.appendWaitStageSeries[key]
+	m.hotSeriesMu.RUnlock()
+	if h == nil {
+		m.hotSeriesMu.Lock()
+		if m.appendWaitStageSeries == nil {
+			m.appendWaitStageSeries = make(map[[3]string]prometheus.Observer, 16)
+		}
+		h = m.appendWaitStageSeries[key]
+		if h == nil {
+			h = m.appendWaitStageDuration.WithLabelValues(stage, commitMode, result)
+			m.appendWaitStageSeries[key] = h
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	h.Observe(d.Seconds())
 }
 
 func (m *ChannelRuntimeMetrics) ObserveReplicationStage(stage string, result string, d time.Duration) {
 	if m == nil {
 		return
 	}
-	m.replicationStageDuration.WithLabelValues(stage, result).Observe(d.Seconds())
+	key := [2]string{stage, result}
+	m.hotSeriesMu.RLock()
+	h := m.replicationStageSeries[key]
+	m.hotSeriesMu.RUnlock()
+	if h == nil {
+		m.hotSeriesMu.Lock()
+		if m.replicationStageSeries == nil {
+			m.replicationStageSeries = make(map[[2]string]prometheus.Observer, 16)
+		}
+		h = m.replicationStageSeries[key]
+		if h == nil {
+			h = m.replicationStageDuration.WithLabelValues(stage, result)
+			m.replicationStageSeries[key] = h
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	h.Observe(d.Seconds())
 }
 
 func (m *ChannelRuntimeMetrics) ObserveWorkerResult(kind string, result string, d time.Duration, errorClass ...string) {
 	if m == nil {
 		return
 	}
-	m.workerTaskDuration.WithLabelValues(kind, result).Observe(d.Seconds())
+	key := [2]string{kind, result}
+	m.hotSeriesMu.RLock()
+	h := m.workerTaskSeries[key]
+	m.hotSeriesMu.RUnlock()
+	if h == nil {
+		m.hotSeriesMu.Lock()
+		if m.workerTaskSeries == nil {
+			m.workerTaskSeries = make(map[[2]string]prometheus.Observer, 16)
+		}
+		h = m.workerTaskSeries[key]
+		if h == nil {
+			h = m.workerTaskDuration.WithLabelValues(kind, result)
+			m.workerTaskSeries[key] = h
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	h.Observe(d.Seconds())
 	if result == "err" {
 		class := "other"
 		if len(errorClass) > 0 && errorClass[0] != "" {
@@ -679,12 +815,44 @@ func (m *ChannelRuntimeMetrics) ObserveWorkerAdmission(pool string, kind string,
 	if m == nil {
 		return
 	}
-	m.workerAdmissionTotal.WithLabelValues(pool, kind, result).Inc()
+	key := [3]string{pool, kind, result}
+	m.hotSeriesMu.RLock()
+	c := m.workerAdmissionSeries[key]
+	m.hotSeriesMu.RUnlock()
+	if c == nil {
+		m.hotSeriesMu.Lock()
+		if m.workerAdmissionSeries == nil {
+			m.workerAdmissionSeries = make(map[[3]string]prometheus.Counter, 16)
+		}
+		c = m.workerAdmissionSeries[key]
+		if c == nil {
+			c = m.workerAdmissionTotal.WithLabelValues(pool, kind, result)
+			m.workerAdmissionSeries[key] = c
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	c.Inc()
 }
 
 func (m *ChannelRuntimeMetrics) ObserveWorkerBatch(kind string, result string, items int) {
 	if m == nil || items <= 0 {
 		return
 	}
-	m.workerBatchItems.WithLabelValues(kind, result).Observe(float64(items))
+	key := [2]string{kind, result}
+	m.hotSeriesMu.RLock()
+	h := m.workerBatchItemsSeries[key]
+	m.hotSeriesMu.RUnlock()
+	if h == nil {
+		m.hotSeriesMu.Lock()
+		if m.workerBatchItemsSeries == nil {
+			m.workerBatchItemsSeries = make(map[[2]string]prometheus.Observer, 16)
+		}
+		h = m.workerBatchItemsSeries[key]
+		if h == nil {
+			h = m.workerBatchItems.WithLabelValues(kind, result)
+			m.workerBatchItemsSeries[key] = h
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	h.Observe(float64(items))
 }

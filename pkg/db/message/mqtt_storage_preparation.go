@@ -40,40 +40,48 @@ func mqttStorageTicketKey(key ChannelKey) []byte {
 	return encodeMessageSystemPrefix(key, messageSystemIDMQTTStoragePreparation)
 }
 func loadMQTTStorageTicket(view proposalReadView, key ChannelKey) (mqttStorageTicket, bool, error) {
-	var out mqttStorageTicket
 	k := mqttStorageTicketKey(key)
 	v, found, err := view.Get(k)
 	if err != nil || !found {
-		return out, found, err
+		return mqttStorageTicket{}, found, err
 	}
+	out, err := decodeMQTTStorageTicket(k, v)
+	if err != nil {
+		return mqttStorageTicket{}, false, err
+	}
+	return out, true, nil
+}
+
+func decodeMQTTStorageTicket(k, v []byte) (mqttStorageTicket, error) {
+	var out mqttStorageTicket
 	if len(v) > 32<<10 {
-		return out, false, dberrors.ErrCorruptValue
+		return out, dberrors.ErrCorruptValue
 	}
 	e, err := rowcodec.UnwrapBorrowed(k, v)
 	if err != nil {
-		return out, false, err
+		return out, err
 	}
 	if e.Version != 1 || e.Codec != rowcodec.CodecFixed || e.Flags != rowcodec.FlagChecksum {
-		return out, false, dberrors.ErrCorruptValue
+		return out, dberrors.ErrCorruptValue
 	}
 	d := json.NewDecoder(bytes.NewReader(e.Payload))
 	d.DisallowUnknownFields()
 	if d.Decode(&out) != nil {
-		return out, false, dberrors.ErrCorruptValue
+		return out, dberrors.ErrCorruptValue
 	}
 	var extra any
 	if d.Decode(&extra) != io.EOF || out.Nonce == 0 || out.Phase < mqttStoragePrepared || out.Phase > mqttStorageConsumed || !out.Manifest.StructurallyValid() || len(out.Charges) > 256 || out.Phase != mqttStoragePrepared && len(out.Charges) != 0 {
-		return out, false, dberrors.ErrCorruptValue
+		return out, dberrors.ErrCorruptValue
 	}
 	var last, total uint64
 	for _, c := range out.Charges {
 		if c.Position <= last || c.Position <= out.Manifest.BaseOffset || c.Position > out.Manifest.LastOffset || c.Bytes == 0 || c.Bytes > math.MaxUint64-total {
-			return out, false, dberrors.ErrCorruptValue
+			return out, dberrors.ErrCorruptValue
 		}
 		last = c.Position
 		total += c.Bytes
 	}
-	return out, true, nil
+	return out, nil
 }
 func stageMQTTStorageTicket(batch *engine.Batch, key ChannelKey, t mqttStorageTicket) error {
 	p, err := json.Marshal(t)
@@ -323,7 +331,15 @@ func (e *channelEntry) stageMQTTStorageConsumption(batch *engine.Batch, proposal
 	if e.db.mqttStorage == nil || len(proposals) == 0 {
 		return nil
 	}
-	ticket, found, err := loadMQTTStorageTicket(e.db.engine, e.key)
+	keyScratch := borrowKeyScratch()
+	defer releaseKeyScratch(keyScratch)
+	key := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDMQTTStoragePreparation)
+	var ticket mqttStorageTicket
+	found, err := e.db.engine.View(key, func(v []byte) error {
+		var decErr error
+		ticket, decErr = decodeMQTTStorageTicket(key, v)
+		return decErr
+	})
 	if err != nil || !found {
 		return err
 	}

@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -27,6 +28,11 @@ type MessageEventStreamCacheObservation struct {
 	MaxSessions int
 }
 
+type messageAppendSeries struct {
+	total    prometheus.Counter
+	duration prometheus.Observer
+}
+
 // MessageMetrics exposes message send, metadata, dispatch, and replay metrics.
 type MessageMetrics struct {
 	sendPermission                 *sendPermissionMetrics
@@ -34,8 +40,11 @@ type MessageMetrics struct {
 	metaRefreshDuration            *prometheus.HistogramVec
 	appendTotal                    *prometheus.CounterVec
 	appendDuration                 *prometheus.HistogramVec
+	appendSeriesMu                 sync.RWMutex
+	appendSeries                   map[[2]string]*messageAppendSeries
 	appendErrorTotal               *prometheus.CounterVec
 	sendBatchStageItemDuration     *prometheus.HistogramVec
+	sendBatchStageBound            [4][3]atomic.Pointer[prometheus.Observer]
 	eventAppendTotal               *prometheus.CounterVec
 	eventAppendDuration            *prometheus.HistogramVec
 	eventAppendStageDuration       *prometheus.HistogramVec
@@ -225,8 +234,27 @@ func (m *MessageMetrics) ObserveAppend(path, result string, dur time.Duration) {
 	if m == nil {
 		return
 	}
-	m.appendTotal.WithLabelValues(path, result).Inc()
-	m.appendDuration.WithLabelValues(path, result).Observe(dur.Seconds())
+	key := [2]string{path, result}
+	m.appendSeriesMu.RLock()
+	s := m.appendSeries[key]
+	m.appendSeriesMu.RUnlock()
+	if s == nil {
+		m.appendSeriesMu.Lock()
+		if m.appendSeries == nil {
+			m.appendSeries = make(map[[2]string]*messageAppendSeries, 8)
+		}
+		s = m.appendSeries[key]
+		if s == nil {
+			s = &messageAppendSeries{
+				total:    m.appendTotal.WithLabelValues(path, result),
+				duration: m.appendDuration.WithLabelValues(path, result),
+			}
+			m.appendSeries[key] = s
+		}
+		m.appendSeriesMu.Unlock()
+	}
+	s.total.Inc()
+	s.duration.Observe(dur.Seconds())
 }
 
 // ObserveAppendError records a failed message append attempt by low-cardinality class.
@@ -240,25 +268,40 @@ func (m *MessageMetrics) ObserveAppendError(path, class string) {
 	m.appendErrorTotal.WithLabelValues(path, class).Inc()
 }
 
+var (
+	sendBatchStageLabels  = [4]string{"permission", "pre_append", "submitter", "unknown"}
+	sendBatchResultLabels = [3]string{"ok", "error", "unknown"}
+)
+
 // ObserveSendBatchStage records one bounded message SendBatch stage latency.
 func (m *MessageMetrics) ObserveSendBatchStage(stage, result string, items int, dur time.Duration) {
-	if m == nil {
+	if m == nil || items <= 0 {
 		return
 	}
+	si := 3
 	switch stage {
-	case "permission", "pre_append", "submitter":
-	default:
-		stage = "unknown"
+	case "permission":
+		si = 0
+	case "pre_append":
+		si = 1
+	case "submitter":
+		si = 2
 	}
+	ri := 2
 	switch result {
-	case "ok", "error":
-	default:
-		result = "unknown"
+	case "ok":
+		ri = 0
+	case "error":
+		ri = 1
 	}
-	if items <= 0 {
-		return
+	slot := &m.sendBatchStageBound[si][ri]
+	obsPtr := slot.Load()
+	if obsPtr == nil {
+		obs := m.sendBatchStageItemDuration.WithLabelValues(sendBatchStageLabels[si], sendBatchResultLabels[ri])
+		obsPtr = &obs
+		slot.Store(obsPtr)
 	}
-	histogram := m.sendBatchStageItemDuration.WithLabelValues(stage, result)
+	histogram := *obsPtr
 	seconds := dur.Seconds()
 	for range items {
 		histogram.Observe(seconds)

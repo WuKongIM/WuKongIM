@@ -190,25 +190,31 @@ func decodeMessageSenderSeqIndexSeq(channelKey ChannelKey, fromUID string, key [
 	return binary.BigEndian.Uint64(key[len(prefix):]), true
 }
 
-func encodeGlobalMessageIDIndexPrefix() []byte {
+var globalMessageIDIndexPrefixBytes = func() []byte {
 	var builder keycodec.Builder
 	return builder.Reset().
 		Domain(keycodec.DomainMessage).
 		Partition(keycodec.PartitionGlobal, nil).
 		Index(TableIDMessage, messageIndexIDGlobalMessageID).
 		Key()
+}()
+
+func encodeGlobalMessageIDIndexPrefix() []byte {
+	return append([]byte(nil), globalMessageIDIndexPrefixBytes...)
 }
 
 func encodeGlobalMessageIDIndexKey(messageID uint64) []byte {
-	return keycodec.AppendUint64(encodeGlobalMessageIDIndexPrefix(), messageID)
+	key := make([]byte, len(globalMessageIDIndexPrefixBytes)+8)
+	copy(key, globalMessageIDIndexPrefixBytes)
+	binary.BigEndian.PutUint64(key[len(globalMessageIDIndexPrefixBytes):], messageID)
+	return key
 }
 
 func decodeGlobalMessageIDIndexKey(key []byte) (uint64, bool) {
-	prefix := encodeGlobalMessageIDIndexPrefix()
-	if !bytes.HasPrefix(key, prefix) || len(key) != len(prefix)+8 {
+	if !bytes.HasPrefix(key, globalMessageIDIndexPrefixBytes) || len(key) != len(globalMessageIDIndexPrefixBytes)+8 {
 		return 0, false
 	}
-	return binary.BigEndian.Uint64(key[len(prefix):]), true
+	return binary.BigEndian.Uint64(key[len(globalMessageIDIndexPrefixBytes):]), true
 }
 
 func decodeMessageIDIndexKey(channelKey ChannelKey, key []byte) (uint64, bool) {
