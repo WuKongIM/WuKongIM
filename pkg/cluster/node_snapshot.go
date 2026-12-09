@@ -340,7 +340,8 @@ func convertRoute(route routing.Route, err error) (Route, error) {
 	if err != nil {
 		return Route{}, mapRouteError(err)
 	}
-	return Route{HashSlot: route.HashSlot, SlotID: route.SlotID, Leader: route.Leader, LeaderTerm: route.LeaderTerm, ConfigEpoch: route.ConfigEpoch, PreferredLeader: route.PreferredLeader, Peers: append([]uint64(nil), route.Peers...), Revision: route.Revision}, nil
+	// Router lookup methods already return a freshly cloned Peers slice.
+	return Route{HashSlot: route.HashSlot, SlotID: route.SlotID, Leader: route.Leader, LeaderTerm: route.LeaderTerm, ConfigEpoch: route.ConfigEpoch, PreferredLeader: route.PreferredLeader, Peers: route.Peers, Revision: route.Revision}, nil
 }
 
 func mapRouteError(err error) error {

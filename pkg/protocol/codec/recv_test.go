@@ -127,6 +127,27 @@ func TestRecvEncodeFrameAndWriteFrameAllocBudget(t *testing.T) {
 	assert.Equal(t, float64(0), writeAllocs, "WriteFrame into a pre-sized *bytes.Buffer should allocate zero objects")
 }
 
+func TestDecodeRecvackAllocBudget(t *testing.T) {
+	proto := New()
+	raw, err := proto.EncodeFrame(&frame.RecvackPacket{
+		MessageID:  123456789,
+		MessageSeq: 42,
+	}, frame.LatestVersion)
+	assert.NoError(t, err)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		decoded, n, err := proto.DecodeFrame(raw, frame.LatestVersion)
+		if err != nil || n != len(raw) {
+			t.Fatalf("DecodeFrame() = (%v, %d, %v)", decoded, n, err)
+		}
+		ack, ok := decoded.(*frame.RecvackPacket)
+		if !ok || ack.MessageID != 123456789 || ack.MessageSeq != 42 {
+			t.Fatalf("decoded = %#v", decoded)
+		}
+	})
+	assert.Equal(t, float64(1), allocs, "DecodeFrame(RECVACK) should allocate only the returned packet")
+}
+
 func BenchmarkRecvEncodeFrame(b *testing.B) {
 	packet := &frame.RecvPacket{
 		MessageID:   1223,

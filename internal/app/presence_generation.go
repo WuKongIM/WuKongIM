@@ -7,6 +7,7 @@ import (
 
 	authority "github.com/WuKongIM/WuKongIM/internal/runtime/presence"
 	"github.com/WuKongIM/WuKongIM/internal/usecase/presence"
+	"github.com/WuKongIM/WuKongIM/pkg/cluster"
 	"github.com/WuKongIM/WuKongIM/pkg/wklog"
 )
 
@@ -82,20 +83,37 @@ func (a *App) preparePresenceFoundation(ctx context.Context, startedAt time.Time
 	if available {
 		count := routes.Snapshot().HashSlotCount
 		coverageKnown = count != 0
+		scalarRoutes, useScalar := a.cluster.(hashSlotAuthorityRouter)
 		for hash := uint16(0); hash < count; hash++ {
-			route, err := routes.RouteHashSlot(hash)
-			if err != nil || route.HashSlot != hash || route.Leader == 0 {
+			var authority cluster.RouteAuthority
+			var err error
+			if useScalar {
+				authority, err = scalarRoutes.RouteAuthorityHashSlot(hash)
+			} else {
+				var route cluster.Route
+				route, err = routes.RouteHashSlot(hash)
+				authority = cluster.RouteAuthority{
+					HashSlot:       route.HashSlot,
+					SlotID:         route.SlotID,
+					LeaderNodeID:   route.Leader,
+					LeaderTerm:     route.LeaderTerm,
+					ConfigEpoch:    route.ConfigEpoch,
+					RouteRevision:  route.Revision,
+					AuthorityEpoch: route.AuthorityEpoch,
+				}
+			}
+			if err != nil || authority.HashSlot != hash || authority.LeaderNodeID == 0 {
 				unknownRoutes++
 				continue
 			}
-			if route.Leader != node.NodeID() {
+			if authority.LeaderNodeID != node.NodeID() {
 				continue
 			}
 			if len(targets) == 256 {
 				pendingLocal++
 				continue
 			}
-			targets = append(targets, presence.RouteTarget{HashSlot: route.HashSlot, SlotID: route.SlotID, LeaderNodeID: route.Leader, LeaderTerm: route.LeaderTerm, ConfigEpoch: route.ConfigEpoch, RouteRevision: route.Revision, AuthorityEpoch: route.AuthorityEpoch})
+			targets = append(targets, presence.RouteTarget{HashSlot: authority.HashSlot, SlotID: authority.SlotID, LeaderNodeID: authority.LeaderNodeID, LeaderTerm: authority.LeaderTerm, ConfigEpoch: authority.ConfigEpoch, RouteRevision: authority.RouteRevision, AuthorityEpoch: authority.AuthorityEpoch})
 		}
 	}
 	// Preparation consumes the remaining initial control-readiness budget; it

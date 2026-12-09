@@ -6,9 +6,13 @@ import (
 )
 
 func decodeDisConnect(f frame.Frame, data []byte, version uint8) (frame.Frame, error) {
-	dec := NewDecoder(data)
+	return decodeDisConnectFramer(f.(frame.Framer), data, version)
+}
+
+func decodeDisConnectFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
+	dec := &Decoder{p: data}
 	disConnectPacket := &frame.DisconnectPacket{}
-	disConnectPacket.Framer = f.(frame.Framer)
+	disConnectPacket.Framer = framer
 	var err error
 	var reasonCode uint8
 	if reasonCode, err = dec.Uint8(); err != nil {

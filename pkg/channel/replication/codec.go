@@ -510,14 +510,25 @@ func (c *exchangeCursor) bytesBounded(maxBytes int) ([]byte, bool) {
 	if !ok || count > len(c.data)-c.offset {
 		return nil, false
 	}
+	if count == 0 {
+		return nil, true
+	}
 	value := append([]byte(nil), c.data[c.offset:c.offset+count]...)
 	c.offset += count
 	return value, true
 }
 
 func (c *exchangeCursor) string() (string, bool) {
-	value, ok := c.bytes()
-	return string(value), ok
+	count, ok := c.count(MaxExchangeBatchBytes)
+	if !ok || count > len(c.data)-c.offset {
+		return "", false
+	}
+	if count == 0 {
+		return "", true
+	}
+	value := string(c.data[c.offset : c.offset+count])
+	c.offset += count
+	return value, true
 }
 
 func (c *exchangeCursor) fixed32() ([32]byte, bool) {

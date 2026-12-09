@@ -103,14 +103,16 @@ type connKey struct {
 }
 
 type sessionState struct {
-	server   *Server
-	listener *listenerRuntime
-	conn     transport.Conn
-	session  session.Session
-	key      connKey
+	server         *Server
+	listener       *listenerRuntime
+	conn           transport.Conn
+	session        session.Session
+	key            connKey
+	closeSessionFn func(gatewaytypes.CloseReason, error)
 
 	inboundMu sync.Mutex
 	inbound   []byte
+	decodeBuf [8]frame.Frame
 
 	metaMu           sync.RWMutex
 	closeReasonValue gatewaytypes.CloseReason
@@ -476,6 +478,7 @@ func (s *Server) onOpen(listener *listenerRuntime, conn transport.Conn) error {
 		closedCh: make(chan struct{}),
 	}
 	state.requestContext, state.cancelRequestContext = context.WithCancel(context.Background())
+	state.closeSessionFn = state.close
 	state.touchReadActivity()
 
 	sess := session.New(session.Config{
@@ -541,21 +544,25 @@ func (s *Server) onData(listener *listenerRuntime, conn transport.Conn, data []b
 			return nil
 		}
 
-		frames, consumed, ok := s.decodeInboundFrames(listener, state, data)
+		frames, consumed, ok := s.decodeInboundFramesInto(listener, state, data, state.decodeBuf[:0])
 		if state.isClosed() {
+			clear(frames)
 			return nil
 		}
 		if !ok {
+			clear(frames)
 			state.inbound = append(state.inbound, data...)
 			return nil
 		}
 		if err := s.syncSessionProtocol(state); err != nil {
 			s.handleHandlerError(state, err)
 			if state.isClosed() {
+				clear(frames)
 				return nil
 			}
 		}
 		s.dispatchInboundFrames(listener, state, frames)
+		clear(frames)
 		if state.isClosed() || consumed == len(data) {
 			return nil
 		}
@@ -570,13 +577,15 @@ func (s *Server) onData(listener *listenerRuntime, conn transport.Conn, data []b
 	}
 
 	for !state.isClosed() {
-		frames, consumed, ok := s.decodeInboundFrames(listener, state, state.inbound)
+		frames, consumed, ok := s.decodeInboundFramesInto(listener, state, state.inbound, state.decodeBuf[:0])
 		if state.isClosed() || !ok {
+			clear(frames)
 			return nil
 		}
 		if err := s.syncSessionProtocol(state); err != nil {
 			s.handleHandlerError(state, err)
 			if state.isClosed() {
+				clear(frames)
 				return nil
 			}
 		}
@@ -587,13 +596,27 @@ func (s *Server) onData(listener *listenerRuntime, conn transport.Conn, data []b
 			state.inbound = state.inbound[consumed:]
 		}
 		s.dispatchInboundFrames(listener, state, frames)
+		clear(frames)
 	}
 
 	return nil
 }
 
-func (s *Server) decodeInboundFrames(listener *listenerRuntime, state *sessionState, data []byte) ([]frame.Frame, int, bool) {
-	frames, consumed, err := listener.adapter.Decode(state.session, data)
+type frameIntoDecoder interface {
+	DecodeInto(session.Session, []byte, []frame.Frame) ([]frame.Frame, int, error)
+}
+
+func (s *Server) decodeInboundFramesInto(listener *listenerRuntime, state *sessionState, data []byte, dst []frame.Frame) ([]frame.Frame, int, bool) {
+	var (
+		frames   []frame.Frame
+		consumed int
+		err      error
+	)
+	if into, ok := listener.adapter.(frameIntoDecoder); ok {
+		frames, consumed, err = into.DecodeInto(state.session, data, dst)
+	} else {
+		frames, consumed, err = listener.adapter.Decode(state.session, data)
+	}
 	if err != nil {
 		state.close(gatewaytypes.CloseReasonProtocolError, err)
 		return nil, 0, false

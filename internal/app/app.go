@@ -566,6 +566,16 @@ func (a *App) currentPresenceAuthorities() []cluster.RouteAuthority {
 		return nil
 	}
 	authorities := make([]cluster.RouteAuthority, 0, snapshot.HashSlotCount)
+	if scalarRoutes, ok := a.cluster.(hashSlotAuthorityRouter); ok {
+		for hashSlot := uint16(0); hashSlot < snapshot.HashSlotCount; hashSlot++ {
+			authority, err := scalarRoutes.RouteAuthorityHashSlot(hashSlot)
+			if err != nil {
+				continue
+			}
+			authorities = append(authorities, authority)
+		}
+		return authorities
+	}
 	for hashSlot := uint16(0); hashSlot < snapshot.HashSlotCount; hashSlot++ {
 		route, err := routes.RouteHashSlot(hashSlot)
 		if err != nil {

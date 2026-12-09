@@ -968,11 +968,29 @@ func clusterWriteReady(ctx context.Context, routes clusterWriteReadyRuntime, las
 	return true
 }
 
+type hashSlotAuthorityRouter interface {
+	RouteAuthorityHashSlot(uint16) (cluster.RouteAuthority, error)
+}
+
 func clusterRestoreRoutingReady(routes clusterWriteReadyRuntime, lastErr *error) (cluster.Snapshot, bool) {
 	snapshot := routes.Snapshot()
 	if !snapshot.RoutesReady || !snapshot.SlotsReady || !snapshot.ChannelsReady || snapshot.HashSlotCount == 0 {
 		*lastErr = fmt.Errorf("snapshot not ready: routes=%t slots=%t channels=%t hashSlotCount=%d", snapshot.RoutesReady, snapshot.SlotsReady, snapshot.ChannelsReady, snapshot.HashSlotCount)
 		return snapshot, false
+	}
+	if scalarRoutes, ok := routes.(hashSlotAuthorityRouter); ok {
+		for hashSlot := uint16(0); hashSlot < snapshot.HashSlotCount; hashSlot++ {
+			authority, err := scalarRoutes.RouteAuthorityHashSlot(hashSlot)
+			if err != nil {
+				*lastErr = fmt.Errorf("route hash slot %d: %w", hashSlot, err)
+				return snapshot, false
+			}
+			if authority.LeaderNodeID == 0 {
+				*lastErr = fmt.Errorf("route hash slot %d has no leader", hashSlot)
+				return snapshot, false
+			}
+		}
+		return snapshot, true
 	}
 	for hashSlot := uint16(0); hashSlot < snapshot.HashSlotCount; hashSlot++ {
 		route, err := routes.RouteHashSlot(hashSlot)

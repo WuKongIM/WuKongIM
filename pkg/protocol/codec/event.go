@@ -2,10 +2,14 @@ package codec
 
 import "github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 
-func decodeEvent(f frame.Frame, data []byte, _ uint8) (frame.Frame, error) {
-	dec := NewDecoder(data)
+func decodeEvent(f frame.Frame, data []byte, version uint8) (frame.Frame, error) {
+	return decodeEventFramer(f.(frame.Framer), data, version)
+}
+
+func decodeEventFramer(framer frame.Framer, data []byte, _ uint8) (frame.Frame, error) {
+	dec := &Decoder{p: data}
 	eventPacket := &frame.EventPacket{}
-	eventPacket.Framer = f.(frame.Framer)
+	eventPacket.Framer = framer
 	var err error
 	if eventPacket.Id, err = dec.String(); err != nil {
 		return nil, err

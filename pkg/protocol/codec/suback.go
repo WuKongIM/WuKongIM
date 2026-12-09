@@ -6,10 +6,14 @@ import (
 )
 
 func decodeSuback(f frame.Frame, data []byte, version uint8) (frame.Frame, error) {
-	dec := NewDecoder(data)
+	return decodeSubackFramer(f.(frame.Framer), data, version)
+}
+
+func decodeSubackFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
+	dec := &Decoder{p: data}
 
 	subackPacket := &frame.SubackPacket{}
-	subackPacket.Framer = f.(frame.Framer)
+	subackPacket.Framer = framer
 
 	var err error
 	// 客户端消息编号

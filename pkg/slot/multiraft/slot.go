@@ -958,6 +958,10 @@ func (g *slot) processTick() bool {
 }
 
 func (g *slot) processReady(ctx context.Context, transport Transport) (bool, bool) {
+	return g.processReadyWithBatch(ctx, transport, nil)
+}
+
+func (g *slot) processReadyWithBatch(ctx context.Context, transport Transport, batchTx *batchTransport) (bool, bool) {
 	completed := g.drainStorageCompletions()
 	if !g.shouldProcess() {
 		return completed, false
@@ -988,26 +992,43 @@ func (g *slot) processReady(ctx context.Context, transport Transport) (bool, boo
 		g.refreshStatus()
 		g.acceptReadStates(ready.ReadStates)
 	}
-	accepted := g.rawNode.BasicStatus()
-	work := &storageWork{slot: g, transport: transport, commitBefore: accepted.Commit, acceptedTerm: accepted.Term}
-	charge := storageReadyCharge(ready)
+	var appendMsg, applyMsg raftpb.Message
+	var hasAppend, hasApply bool
 	network := ready.Messages[:0]
 	for _, m := range ready.Messages {
 		switch m.Type {
 		case raftpb.MsgStorageAppend:
-			work.append = m
-			work.hasAppend = true
+			appendMsg = m
+			hasAppend = true
 		case raftpb.MsgStorageApply:
-			work.apply = m
-			work.hasApply = true
+			applyMsg = m
+			hasApply = true
 		default:
 			network = append(network, m)
 		}
 	}
-	g.sendReadyMessages(ctx, network, transport)
-	if !work.hasAppend && !work.hasApply {
+	if batchTx != nil {
+		if len(network) > 0 {
+			batchTx.envelopes = appendWrappedMessagesWithPayloadMode(batchTx.envelopes, g.id, network, true)
+		}
+	} else {
+		g.sendReadyMessages(ctx, network, transport)
+	}
+	if !hasAppend && !hasApply {
 		return true, g.rawNode.HasReady()
 	}
+	accepted := g.rawNode.BasicStatus()
+	work := &storageWork{
+		slot:         g,
+		transport:    transport,
+		commitBefore: accepted.Commit,
+		acceptedTerm: accepted.Term,
+		append:       appendMsg,
+		hasAppend:    hasAppend,
+		apply:        applyMsg,
+		hasApply:     hasApply,
+	}
+	charge := storageReadyCharge(ready)
 	synchronous := readyRequiresSynchronousApply(ready)
 	var rejectMask, otherMask uint8
 	var rejectOut *uint8
@@ -1950,6 +1971,23 @@ func (g *slot) nodeID() NodeID {
 	return g.status.NodeID
 }
 
+func (g *slot) leaderSummary() (LeaderSummary, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return LeaderSummary{}, ErrSlotClosed
+	}
+	if g.fatalErr != nil {
+		return LeaderSummary{}, g.fatalErr
+	}
+	return LeaderSummary{
+		SlotID:   g.status.SlotID,
+		LeaderID: g.status.LeaderID,
+		Term:     g.status.Term,
+		Role:     g.status.Role,
+	}, nil
+}
+
 func (g *slot) statusSnapshot() (Status, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -2518,7 +2556,10 @@ func transportOwnsReadyMessagePayloads(transport Transport) bool {
 }
 
 func wrapMessagesIntoWithPayloadMode(dst []Envelope, slotID SlotID, messages []raftpb.Message, clonePayloads bool) []Envelope {
-	out := dst[:0]
+	return appendWrappedMessagesWithPayloadMode(dst[:0], slotID, messages, clonePayloads)
+}
+
+func appendWrappedMessagesWithPayloadMode(out []Envelope, slotID SlotID, messages []raftpb.Message, clonePayloads bool) []Envelope {
 	// Exact temporary command loss keeps heartbeats, voting and the ordinary
 	// Raft retry path. The empty ordinary selector adds no payload inspection.
 	dropMatch := ""

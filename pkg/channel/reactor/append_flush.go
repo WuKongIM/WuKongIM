@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"hash"
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
@@ -146,30 +145,29 @@ func (r *Reactor) appendQueueReadyToFlush(rc *runtimeChannel, now time.Time) boo
 const appendProposalCommandDomain = "wukongim/channel/append-proposal/v1"
 
 func appendProposalCommandID(key ch.ChannelKey, authority replication.AuthorityID, records []ch.Record) ch.CommandID {
-	digest := sha256.New()
-	writeAppendCommandBytes(digest, []byte(appendProposalCommandDomain))
-	writeAppendCommandBytes(digest, []byte(key))
-	writeAppendCommandUint64(digest, authority.ChannelEpoch)
-	writeAppendCommandUint64(digest, authority.LeaderTerm)
-	writeAppendCommandUint64(digest, authority.FenceVersion)
-	writeAppendCommandUint64(digest, uint64(len(records)))
-	for _, record := range records {
-		writeAppendCommandUint64(digest, record.ID)
+	totalSize := 8 + len(appendProposalCommandDomain) + 8 + len(key) + 8*4 + 8*len(records)
+	var stackBuf [256]byte
+	var b []byte
+	if totalSize <= len(stackBuf) {
+		b = stackBuf[:0]
+	} else {
+		b = make([]byte, 0, totalSize)
 	}
+	b = binary.BigEndian.AppendUint64(b, uint64(len(appendProposalCommandDomain)))
+	b = append(b, appendProposalCommandDomain...)
+	b = binary.BigEndian.AppendUint64(b, uint64(len(key)))
+	b = append(b, key...)
+	b = binary.BigEndian.AppendUint64(b, authority.ChannelEpoch)
+	b = binary.BigEndian.AppendUint64(b, authority.LeaderTerm)
+	b = binary.BigEndian.AppendUint64(b, authority.FenceVersion)
+	b = binary.BigEndian.AppendUint64(b, uint64(len(records)))
+	for i := range records {
+		b = binary.BigEndian.AppendUint64(b, records[i].ID)
+	}
+	sum := sha256.Sum256(b)
 	var command ch.CommandID
-	copy(command[:], digest.Sum(nil))
+	copy(command[:], sum[:])
 	return command
-}
-
-func writeAppendCommandBytes(dst hash.Hash, value []byte) {
-	writeAppendCommandUint64(dst, uint64(len(value)))
-	_, _ = dst.Write(value)
-}
-
-func writeAppendCommandUint64(dst hash.Hash, value uint64) {
-	var encoded [8]byte
-	binary.BigEndian.PutUint64(encoded[:], value)
-	_, _ = dst.Write(encoded[:])
 }
 
 func appendBatchWaiters(requests []appendRequest) []machine.AppendBatchWaiter {
