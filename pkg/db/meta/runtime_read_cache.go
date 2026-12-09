@@ -51,6 +51,17 @@ func cloneRuntimeReadMeta(m ChannelRuntimeMeta) ChannelRuntimeMeta {
 }
 
 func (c *runtimeReadCache) get(key runtimeReadKey) (ChannelRuntimeMeta, bool, uint64) {
+	m, ok, generation := c.getBorrowed(key)
+	if !ok {
+		return ChannelRuntimeMeta{}, false, generation
+	}
+	return cloneRuntimeReadMeta(m), true, generation
+}
+
+// getBorrowed returns the cached immutable ChannelRuntimeMeta without cloning
+// its full-slice-capped Replicas and ISR slices. Callers must treat returned
+// slices as strictly read-only.
+func (c *runtimeReadCache) getBorrowed(key runtimeReadKey) (ChannelRuntimeMeta, bool, uint64) {
 	if c == nil {
 		return ChannelRuntimeMeta{}, false, 0
 	}
@@ -65,7 +76,7 @@ func (c *runtimeReadCache) get(key runtimeReadKey) (ChannelRuntimeMeta, bool, ui
 		row := e.Value.(*runtimeReadEntry)
 		if row.generation == generation {
 			c.lru.MoveToFront(e)
-			return cloneRuntimeReadMeta(row.meta), true, generation
+			return row.meta, true, generation
 		}
 		c.remove(e)
 	}

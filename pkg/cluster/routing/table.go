@@ -228,18 +228,39 @@ func (t *Table) routeAuthorityHashSlot(hashSlot uint16) (AuthorityRoute, error) 
 	}, nil
 }
 
+func (t *Table) leadersNeedUpdate(status []SlotStatus) bool {
+	if t == nil {
+		return false
+	}
+	for _, item := range status {
+		if item.SlotID == 0 || item.Leader == 0 {
+			continue
+		}
+		currentTerm := t.SlotLeaderTerms[item.SlotID]
+		if currentTerm != 0 && item.LeaderTerm < currentTerm {
+			continue
+		}
+		if t.SlotLeaders[item.SlotID] != item.Leader || currentTerm != item.LeaderTerm {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *Table) cloneWithLeaders(status []SlotStatus) *Table {
 	if t == nil {
 		return nil
 	}
+	// Share immutable placement slices/maps (matching cloneWithRevision) and
+	// copy only the mutable Slot leader and leader-term maps.
 	out := &Table{
 		Revision:             t.Revision,
-		HashToSlot:           append([]uint32(nil), t.HashToSlot...),
+		HashToSlot:           t.HashToSlot,
 		SlotLeaders:          make(map[uint32]uint64, len(t.SlotLeaders)+len(status)),
 		SlotLeaderTerms:      make(map[uint32]uint64, len(t.SlotLeaderTerms)+len(status)),
-		SlotConfigEpochs:     make(map[uint32]uint64, len(t.SlotConfigEpochs)),
-		SlotPreferredLeaders: make(map[uint32]uint64, len(t.SlotPreferredLeaders)),
-		SlotPeers:            make(map[uint32][]uint64, len(t.SlotPeers)),
+		SlotConfigEpochs:     t.SlotConfigEpochs,
+		SlotPreferredLeaders: t.SlotPreferredLeaders,
+		SlotPeers:            t.SlotPeers,
 		HashSlotCount:        t.HashSlotCount,
 	}
 	for slotID, leader := range t.SlotLeaders {
@@ -247,15 +268,6 @@ func (t *Table) cloneWithLeaders(status []SlotStatus) *Table {
 	}
 	for slotID, term := range t.SlotLeaderTerms {
 		out.SlotLeaderTerms[slotID] = term
-	}
-	for slotID, epoch := range t.SlotConfigEpochs {
-		out.SlotConfigEpochs[slotID] = epoch
-	}
-	for slotID, leader := range t.SlotPreferredLeaders {
-		out.SlotPreferredLeaders[slotID] = leader
-	}
-	for slotID, peers := range t.SlotPeers {
-		out.SlotPeers[slotID] = append([]uint64(nil), peers...)
 	}
 	for _, item := range status {
 		if item.SlotID == 0 {

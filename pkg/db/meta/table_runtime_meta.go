@@ -196,6 +196,17 @@ func (s *Shard) UpsertChannelRuntimeMeta(ctx context.Context, meta ChannelRuntim
 
 // GetChannelRuntimeMeta returns one runtime metadata row by channel.
 func (s *Shard) GetChannelRuntimeMeta(ctx context.Context, channelID string, channelType int64) (ChannelRuntimeMeta, bool, error) {
+	return s.getChannelRuntimeMeta(ctx, channelID, channelType, false)
+}
+
+// GetChannelRuntimeMetaReadOnly returns one runtime metadata row by channel
+// without cloning cached immutable Replicas/ISR slices on cache hits. Callers
+// must treat the returned Replicas and ISR slices as strictly read-only.
+func (s *Shard) GetChannelRuntimeMetaReadOnly(ctx context.Context, channelID string, channelType int64) (ChannelRuntimeMeta, bool, error) {
+	return s.getChannelRuntimeMeta(ctx, channelID, channelType, true)
+}
+
+func (s *Shard) getChannelRuntimeMeta(ctx context.Context, channelID string, channelType int64, borrowed bool) (ChannelRuntimeMeta, bool, error) {
 	if err := s.check(ctx); err != nil {
 		return ChannelRuntimeMeta{}, false, err
 	}
@@ -206,15 +217,24 @@ func (s *Shard) GetChannelRuntimeMeta(ctx context.Context, channelID string, cha
 		return ChannelRuntimeMeta{}, false, dberrors.ErrClosed
 	}
 	key := runtimeReadKey{hashSlot: s.hashSlot, channelID: channelID, channelType: channelType}
-	if m, ok, generation := s.db.runtimeCache.get(key); ok {
-		return m, true, nil
+	var (
+		m          ChannelRuntimeMeta
+		ok         bool
+		generation uint64
+	)
+	if borrowed {
+		m, ok, generation = s.db.runtimeCache.getBorrowed(key)
 	} else {
-		m, found, err := channelRuntimeMetaTable.Get(ctx, s, channelRuntimeMetaPrimaryKey(channelID, channelType))
-		if err == nil && found {
-			s.db.runtimeCache.put(key, m, generation)
-		}
-		return m, found, err
+		m, ok, generation = s.db.runtimeCache.get(key)
 	}
+	if ok {
+		return m, true, nil
+	}
+	m, found, err := channelRuntimeMetaTable.Get(ctx, s, channelRuntimeMetaPrimaryKey(channelID, channelType))
+	if err == nil && found {
+		s.db.runtimeCache.put(key, m, generation)
+	}
+	return m, found, err
 }
 
 // DeleteChannelRuntimeMeta removes one runtime row while retaining its authority

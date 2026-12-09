@@ -516,5 +516,5 @@ func cacheableAppendMeta(id ch.ChannelID, meta ch.Meta) bool {
 }
 
 func validAppendMetaIdentity(id ch.ChannelID, meta ch.Meta) bool {
-	return meta.ID == id && meta.Key == ch.ChannelKeyForID(id)
+	return meta.ID == id && matchesChannelKeyForID(meta.Key, id)
 }

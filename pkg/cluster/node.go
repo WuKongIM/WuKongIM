@@ -1293,7 +1293,7 @@ func (n *Node) readChannelConversationHeads(ctx context.Context, ids []channelru
 					metadataFailed = true
 					continue
 				}
-				eligibleMetas = append(eligibleMetas, channels.ProjectRuntimeMeta(*raw))
+				eligibleMetas = append(eligibleMetas, channels.ProjectPersistedReadMeta(*raw))
 			}
 			if results != nil {
 				eligibleIDs = append(eligibleIDs, id)
@@ -1455,7 +1455,7 @@ func (n *Node) ReadChannelPersistedThreadSummaries(ctx context.Context, ids []ch
 				continue
 			}
 			eligibleIDs = append(eligibleIDs, id)
-			eligibleMetas = append(eligibleMetas, channels.ProjectRuntimeMeta(*raw))
+			eligibleMetas = append(eligibleMetas, channels.ProjectPersistedReadMeta(*raw))
 			eligibleIndexes = append(eligibleIndexes, index)
 		}
 	} else {
@@ -1542,7 +1542,7 @@ func (n *Node) readConversationChannelMetadataBatch(ctx context.Context, ids []c
 				Kind: kind, ChannelID: id.ID, ChannelType: int64(id.Type),
 			}
 		}
-		return n.readPermissionMetadataBatchWithRetry(ctx, reads)
+		return n.readPermissionMetadataBatchWithRetryReadOnly(ctx, reads)
 	}
 	results := make([]slotproxy.PermissionMetadataReadResult, len(ids))
 	for i, id := range ids {

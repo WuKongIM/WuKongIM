@@ -6,6 +6,7 @@ import (
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
+	channelstore "github.com/WuKongIM/WuKongIM/pkg/channel/store"
 )
 
 const (
@@ -57,6 +58,68 @@ func (s *Service) readPersistedConversationHeadsInto(ctx context.Context, uid st
 		return
 	}
 	defer func() { s.endPersistedRead("heads", outcome, len(requests), started) }()
+	if batchReader, ok := s.store.(channelstore.PersistedHeadBatchReader); ok && uid != "" {
+		reqs := make([]channelstore.PersistedHeadRequest, len(requests))
+		for i, req := range requests {
+			senderUID := uid
+			if req.ChannelID.Type == channelTypeThread {
+				senderUID = ""
+			}
+			reqs[i] = channelstore.PersistedHeadRequest{
+				ID:                req.ChannelID,
+				SenderUID:         senderUID,
+				MinRetentionSeq:   req.RetentionThroughSeq,
+				CountAfterSeq:     req.Badge.AfterSeq,
+				KeepOrdinaryCount: req.Badge.KeepUnread,
+				MaxMessageBytes:   1 << 20,
+			}
+		}
+		batchOut := make([]channelstore.PersistedHeadResult, len(requests))
+		hits := make([]bool, len(requests))
+		itemErrs := make([]error, len(requests))
+		if err := batchReader.ReadPersistedHeads(ctx, reqs, batchOut, hits, itemErrs); err != nil {
+			if ctx.Err() != nil {
+				fail(err)
+				return
+			}
+			if errors.Is(err, ch.ErrChannelNotFound) {
+				err = ch.ErrNotReady
+			}
+			fail(err)
+			return
+		}
+		for i, req := range requests {
+			var (
+				head    ConversationHead
+				readErr error
+			)
+			switch {
+			case itemErrs[i] != nil:
+				readErr = itemErrs[i]
+			case hits[i]:
+				head, readErr = conversationHeadFromPersistedResult(batchOut[i], req.Badge)
+			default:
+				if err := ctx.Err(); err != nil {
+					fail(err)
+					return
+				}
+				head, _, readErr = s.readStoredConversationHeadFromStore(ctx, req.ChannelID, uid, req.RetentionThroughSeq, req.ExpectedMinISR, 0, false, true, req.Badge)
+			}
+			if readErr != nil {
+				outcome = "error"
+				if errors.Is(readErr, ch.ErrChannelNotFound) {
+					readErr = ch.ErrNotReady
+				}
+			}
+			target := i
+			if indexes != nil {
+				target = indexes[i]
+			}
+			dst[target].Head = head
+			dst[target].Err = readErr
+		}
+		return
+	}
 	for i, req := range requests {
 		if err := ctx.Err(); err != nil {
 			fail(err)
@@ -126,6 +189,79 @@ func (s *Service) readLocalPersistedBatchDirect(
 		return
 	}
 	defer func() { s.endPersistedRead("heads", outcome, localCount, started) }()
+	if batchReader, ok := s.store.(channelstore.PersistedHeadBatchReader); ok && uid != "" {
+		reqs := make([]channelstore.PersistedHeadRequest, 0, localCount)
+		origIndexes := make([]int, 0, localCount)
+		for index, id := range ids {
+			meta, ok := isLocalEligible(index)
+			if !ok {
+				continue
+			}
+			senderUID := uid
+			if id.Type == channelTypeThread {
+				senderUID = ""
+			}
+			var badge ConversationBadgeQuery
+			if len(badges) != 0 {
+				badge = badges[index]
+			}
+			reqs = append(reqs, channelstore.PersistedHeadRequest{
+				ID:                id,
+				SenderUID:         senderUID,
+				MinRetentionSeq:   meta.RetentionThroughSeq,
+				CountAfterSeq:     badge.AfterSeq,
+				KeepOrdinaryCount: badge.KeepUnread,
+				MaxMessageBytes:   1 << 20,
+			})
+			origIndexes = append(origIndexes, index)
+		}
+		batchOut := make([]channelstore.PersistedHeadResult, len(reqs))
+		hits := make([]bool, len(reqs))
+		itemErrs := make([]error, len(reqs))
+		if err := batchReader.ReadPersistedHeads(ctx, reqs, batchOut, hits, itemErrs); err != nil {
+			if ctx.Err() == nil && errors.Is(err, ch.ErrChannelNotFound) {
+				err = ch.ErrNotReady
+			}
+			failAllLocal(err)
+			return
+		}
+		for k, index := range origIndexes {
+			var badge ConversationBadgeQuery
+			if len(badges) != 0 {
+				badge = badges[index]
+			}
+			var (
+				head    ConversationHead
+				readErr error
+			)
+			switch {
+			case itemErrs[k] != nil:
+				readErr = itemErrs[k]
+			case hits[k]:
+				head, readErr = conversationHeadFromPersistedResult(batchOut[k], badge)
+			default:
+				if err := ctx.Err(); err != nil {
+					failAllLocal(err)
+					return
+				}
+				meta, _ := isLocalEligible(index)
+				if len(badges) != 0 {
+					head, _, readErr = s.readStoredConversationHeadFromStore(ctx, ids[index], uid, meta.RetentionThroughSeq, meta.MinISR, 0, false, true, badge)
+				} else {
+					head, _, readErr = s.readStoredConversationHeadFromStore(ctx, ids[index], uid, meta.RetentionThroughSeq, meta.MinISR, 0, false, true)
+				}
+			}
+			if readErr != nil {
+				outcome = "error"
+				if errors.Is(readErr, ch.ErrChannelNotFound) {
+					readErr = ch.ErrNotReady
+				}
+			}
+			results[index].Head = head
+			results[index].Err = readErr
+		}
+		return
+	}
 	for index, id := range ids {
 		meta, ok := isLocalEligible(index)
 		if !ok {
@@ -190,6 +326,67 @@ func (s *Service) readForwardedPersistedHeadsDirect(ctx context.Context, uid str
 		return
 	}
 	defer func() { s.endPersistedRead("heads", outcome, localCount, started) }()
+	if batchReader, ok := s.store.(channelstore.PersistedHeadBatchReader); ok && uid != "" {
+		reqs := make([]channelstore.PersistedHeadRequest, 0, localCount)
+		origIndexes := make([]int, 0, localCount)
+		for i := range items {
+			if !eligible[i] {
+				continue
+			}
+			req := items[i]
+			senderUID := uid
+			if req.ChannelID.Type == channelTypeThread {
+				senderUID = ""
+			}
+			reqs = append(reqs, channelstore.PersistedHeadRequest{
+				ID:                req.ChannelID,
+				SenderUID:         senderUID,
+				MinRetentionSeq:   req.RetentionThroughSeq,
+				CountAfterSeq:     req.Badge.AfterSeq,
+				KeepOrdinaryCount: req.Badge.KeepUnread,
+				MaxMessageBytes:   1 << 20,
+			})
+			origIndexes = append(origIndexes, i)
+		}
+		batchOut := make([]channelstore.PersistedHeadResult, len(reqs))
+		hits := make([]bool, len(reqs))
+		itemErrs := make([]error, len(reqs))
+		if err := batchReader.ReadPersistedHeads(ctx, reqs, batchOut, hits, itemErrs); err != nil {
+			if ctx.Err() == nil && errors.Is(err, ch.ErrChannelNotFound) {
+				err = ch.ErrNotReady
+			}
+			failAll(err)
+			return
+		}
+		for k, i := range origIndexes {
+			req := items[i]
+			var (
+				head    ConversationHead
+				readErr error
+			)
+			switch {
+			case itemErrs[k] != nil:
+				readErr = itemErrs[k]
+			case hits[k]:
+				head, readErr = conversationHeadFromPersistedResult(batchOut[k], req.Badge)
+			default:
+				if err := ctx.Err(); err != nil {
+					failAll(err)
+					return
+				}
+				head, _, readErr = s.readStoredConversationHeadFromStore(ctx, req.ChannelID, uid, req.RetentionThroughSeq, req.ExpectedMinISR, 0, false, true, req.Badge)
+			}
+			if readErr != nil {
+				outcome = "error"
+				if errors.Is(readErr, ch.ErrChannelNotFound) {
+					readErr = ch.ErrNotReady
+				}
+			}
+			dst[i].Head = head
+			dst[i].Err = readErr
+		}
+		return
+	}
 	for i := range items {
 		if !eligible[i] {
 			continue

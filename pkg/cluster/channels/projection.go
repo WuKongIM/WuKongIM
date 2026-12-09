@@ -75,6 +75,44 @@ func projectRuntimeMeta(meta metadb.ChannelRuntimeMeta) ch.Meta {
 	return ProjectRuntimeMeta(meta)
 }
 
+// ProjectPersistedReadMeta projects only the scalar routing and retention
+// fields required by persisted read paths, avoiding ChannelKey string and
+// Replicas/ISR slice allocations when roster membership is not consumed.
+func ProjectPersistedReadMeta(meta metadb.ChannelRuntimeMeta) ch.Meta {
+	routeGeneration := meta.RouteGeneration
+	if routeGeneration == 0 {
+		routeGeneration = max(meta.ChannelEpoch, meta.LeaderEpoch, meta.WriteFenceVersion, 1)
+	}
+	id := ch.ChannelID{ID: meta.ChannelID, Type: uint8(meta.ChannelType)}
+	var leaseUntil time.Time
+	if meta.LeaseUntilMS > 0 {
+		leaseUntil = time.UnixMilli(meta.LeaseUntilMS).UTC()
+	}
+	var writeFence ch.WriteFence
+	if meta.WriteFenceToken != "" || meta.WriteFenceVersion != 0 || meta.WriteFenceReason != 0 || meta.WriteFenceUntilMS != 0 {
+		writeFence = ch.WriteFence{
+			Token:   meta.WriteFenceToken,
+			Version: meta.WriteFenceVersion,
+			Reason:  ch.WriteFenceReason(meta.WriteFenceReason),
+		}
+		if meta.WriteFenceUntilMS > 0 {
+			writeFence.Until = time.UnixMilli(meta.WriteFenceUntilMS).UTC()
+		}
+	}
+	return ch.Meta{
+		ID:                  id,
+		Epoch:               meta.ChannelEpoch,
+		LeaderEpoch:         meta.LeaderEpoch,
+		RouteGeneration:     routeGeneration,
+		Leader:              ch.NodeID(meta.Leader),
+		MinISR:              int(meta.MinISR),
+		LeaseUntil:          leaseUntil,
+		RetentionThroughSeq: meta.RetentionThroughSeq,
+		WriteFence:          writeFence,
+		Status:              ch.Status(meta.Status),
+	}
+}
+
 // projectNormalizedNodeIDPair projects and canonicalizes Replicas and ISR into
 // one packed backing slice with full-slice capacity bounds so callers cannot
 // mutate or append across slices while avoiding intermediate []uint64 clones.

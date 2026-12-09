@@ -224,6 +224,96 @@ func (f *MessageDBFactory) ReadPersistedHead(ctx context.Context, req PersistedH
 	return res, true, nil
 }
 
+// ReadPersistedHeads resolves a batch of warm or active channel persisted head
+// previews under a single MessageDB registry lookup, Pebble snapshot, and
+// reusable iterator.
+func (f *MessageDBFactory) ReadPersistedHeads(
+	ctx context.Context,
+	reqs []PersistedHeadRequest,
+	out []PersistedHeadResult,
+	hits []bool,
+	itemErrs []error,
+) error {
+	if len(reqs) == 0 {
+		return nil
+	}
+	if len(out) < len(reqs) || len(hits) < len(reqs) || len(itemErrs) < len(reqs) {
+		return ch.ErrInvalidConfig
+	}
+	if err := f.availabilityError(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	totalKeyBytes := 0
+	for i := range reqs {
+		totalKeyBytes += len(reqs[i].ID.ID) + 5
+	}
+	keyArena := make([]byte, 0, totalKeyBytes)
+
+	var (
+		itemsBuf    [64]messagedb.PersistedHeadBatchItem
+		outcomesBuf [64]messagedb.PersistedHeadBatchOutcome
+		items       []messagedb.PersistedHeadBatchItem
+		outcomes    []messagedb.PersistedHeadBatchOutcome
+	)
+	if len(reqs) <= len(itemsBuf) {
+		items = itemsBuf[:len(reqs)]
+		outcomes = outcomesBuf[:len(reqs)]
+	} else {
+		items = make([]messagedb.PersistedHeadBatchItem, len(reqs))
+		outcomes = make([]messagedb.PersistedHeadBatchOutcome, len(reqs))
+	}
+
+	for i := range reqs {
+		req := &reqs[i]
+		start := len(keyArena)
+		keyArena = appendChannelKeyForID(keyArena, req.ID)
+		items[i] = messagedb.PersistedHeadBatchItem{
+			Key:               keyArena[start:],
+			ID:                channel.ChannelID{ID: req.ID.ID, Type: req.ID.Type},
+			SenderUID:         req.SenderUID,
+			MinRetentionSeq:   req.MinRetentionSeq,
+			CountAfterSeq:     req.CountAfterSeq,
+			KeepOrdinaryCount: req.KeepOrdinaryCount,
+			MaxMessageBytes:   req.MaxMessageBytes,
+		}
+	}
+
+	if err := f.engine.ReadPersistedHeadsBatch(ctx, items, outcomes); err != nil {
+		return f.mapError(err)
+	}
+	for i := range outcomes {
+		o := &outcomes[i]
+		if o.Err != nil {
+			itemErrs[i] = f.mapError(o.Err)
+			hits[i] = false
+			continue
+		}
+		if !o.Hit {
+			hits[i] = false
+			continue
+		}
+		hits[i] = true
+		res := PersistedHeadResult{
+			LEO:                 o.LEO,
+			RetentionThroughSeq: o.RetentionThroughSeq,
+			LastSenderSeq:       o.LastSenderSeq,
+			OrdinaryCount:       o.OrdinaryCount,
+			UnreadBoundary:      o.UnreadBoundary,
+			BoundaryComputed:    o.BoundaryComputed,
+			Found:               o.Found,
+		}
+		if o.Found {
+			res.Message = fromOwnedDBMessage(o.Message)
+		}
+		out[i] = res
+	}
+	return nil
+}
+
 func appendChannelKeyForID(dst []byte, id ch.ChannelID) []byte {
 	dst = strconv.AppendInt(dst, int64(id.Type), 10)
 	dst = append(dst, ':')

@@ -51,7 +51,7 @@ type runtimeMetaNodeTask struct {
 	slots    []runtimeMetaSlotSlice
 }
 
-func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, keys []metadb.ChannelKey) ([]ChannelRuntimeMetaReadResult, error) {
+func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, keys []metadb.ChannelKey, readOnly bool) ([]ChannelRuntimeMetaReadResult, error) {
 	if len(keys) == 0 {
 		return []ChannelRuntimeMetaReadResult{}, nil
 	}
@@ -273,7 +273,7 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 	runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotRuntimeMetaBatch, len(tasks), func(taskIdx int) {
 		task := tasks[taskIdx]
 		if task.local {
-			s.runLocalRuntimeMetaSlots(ctx, keys, task.slots, results)
+			s.runLocalRuntimeMetaSlots(ctx, keys, task.slots, readOnly, results)
 			return
 		}
 		if task.fallback || len(task.slots) == 1 {
@@ -289,6 +289,7 @@ func (s *Store) runLocalRuntimeMetaSlots(
 	ctx context.Context,
 	keys []metadb.ChannelKey,
 	slots []runtimeMetaSlotSlice,
+	readOnly bool,
 	results []ChannelRuntimeMetaReadResult,
 ) {
 	for _, sl := range slots {
@@ -305,7 +306,16 @@ func (s *Store) runLocalRuntimeMetaSlots(
 			}
 			key := keys[idx]
 			hashSlot := hashSlotForKey(s.cluster, key.ChannelID)
-			meta, err := s.db.ForHashSlot(hashSlot).GetChannelRuntimeMeta(ctx, key.ChannelID, key.ChannelType)
+			shard := s.db.ForHashSlot(hashSlot)
+			var (
+				meta metadb.ChannelRuntimeMeta
+				err  error
+			)
+			if readOnly {
+				meta, err = shard.GetChannelRuntimeMetaReadOnly(ctx, key.ChannelID, key.ChannelType)
+			} else {
+				meta, err = shard.GetChannelRuntimeMeta(ctx, key.ChannelID, key.ChannelType)
+			}
 			if err != nil {
 				results[idx] = ChannelRuntimeMetaReadResult{Err: err}
 				continue
@@ -472,7 +482,7 @@ func (s *Store) runRuntimeMetaSlotFallback(
 ) {
 	if hintLeader != 0 && hintLeader != avoidNode {
 		if s.cluster.IsLocal(hintLeader) {
-			s.runLocalRuntimeMetaSlots(ctx, keys, []runtimeMetaSlotSlice{sl}, results)
+			s.runLocalRuntimeMetaSlots(ctx, keys, []runtimeMetaSlotSlice{sl}, false, results)
 			return
 		}
 		payload, err := encodeRuntimeMetaRPCRequestBinary(runtimeMetaRPCRequest{
@@ -556,7 +566,7 @@ func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) 
 				break
 			}
 			hashSlot := hashSlotForKey(s.cluster, key.ChannelID)
-			meta, err := s.db.ForHashSlot(hashSlot).GetChannelRuntimeMeta(ctx, key.ChannelID, key.ChannelType)
+			meta, err := s.db.ForHashSlot(hashSlot).GetChannelRuntimeMetaReadOnly(ctx, key.ChannelID, key.ChannelType)
 			if errors.Is(err, metadb.ErrNotFound) {
 				continue
 			}

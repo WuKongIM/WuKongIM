@@ -60,8 +60,7 @@ func (a *App) messageContentEpoch(ctx context.Context) (uint64, error) {
 	if a.scheduledBackup == nil {
 		return 0, nil
 	}
-	state, err := a.scheduledBackup.State(ctx)
-	return state.ManagerSessionEpoch, err
+	return a.scheduledBackup.ManagerSessionEpoch(ctx)
 }
 
 // messageContentReadFence samples one atomic state; it never reads Controller or DB.

@@ -204,6 +204,27 @@ func (e *DB) ViewLastKey(start, end []byte, fn func(key []byte) error) (bool, er
 	return true, closeErr
 }
 
+// ViewIter opens an iterator over caller-pinned bounds [start, end) without
+// cloning bound slices or allocating heap IterOptions, closing it before return.
+// Callers must not mutate start/end or retain the iterator after fn returns.
+func (e *DB) ViewIter(start, end []byte, fn func(*Iter) error) error {
+	if e == nil || e.pdb == nil {
+		return dberrors.ErrClosed
+	}
+	opts := pebble.IterOptions{LowerBound: start, UpperBound: end}
+	iter, err := e.pdb.NewIter(&opts)
+	if err != nil {
+		return err
+	}
+	wrapped := Iter{iter: iter}
+	fnErr := fn(&wrapped)
+	closeErr := wrapped.Close()
+	if fnErr != nil {
+		return fnErr
+	}
+	return closeErr
+}
+
 // NewBatch creates a write batch. The caller must close it.
 func (e *DB) NewBatch() *Batch {
 	if e == nil || e.pdb == nil {

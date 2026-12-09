@@ -427,6 +427,17 @@ func (s *ShardStore) GetChannelRuntimeMeta(ctx context.Context, channelID string
 	return meta, foundError(ok, err)
 }
 
+// GetChannelRuntimeMetaReadOnly returns one runtime metadata row without cloning
+// cached immutable Replicas/ISR slices on cache hits. Callers must not mutate
+// the returned Replicas or ISR slices.
+func (s *ShardStore) GetChannelRuntimeMetaReadOnly(ctx context.Context, channelID string, channelType int64) (ChannelRuntimeMeta, error) {
+	if err := s.validate(); err != nil {
+		return ChannelRuntimeMeta{}, err
+	}
+	meta, ok, err := s.shard.GetChannelRuntimeMetaReadOnly(ctx, channelID, channelType)
+	return meta, foundError(ok, err)
+}
+
 func (s *ShardStore) DeleteChannelRuntimeMeta(ctx context.Context, channelID string, channelType int64) error {
 	if err := s.validate(); err != nil {
 		return err

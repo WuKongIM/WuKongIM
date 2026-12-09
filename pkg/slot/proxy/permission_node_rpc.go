@@ -54,7 +54,7 @@ type permissionNodeTask struct {
 	slots    []permissionSlotSlice
 }
 
-func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, reads []PermissionMetadataRead) []PermissionMetadataReadResult {
+func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, reads []PermissionMetadataRead, readOnly bool) []PermissionMetadataReadResult {
 	results := make([]PermissionMetadataReadResult, len(reads))
 	if len(reads) == 0 {
 		return results
@@ -279,7 +279,7 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 	runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(tasks), func(taskIdx int) {
 		task := tasks[taskIdx]
 		if task.local {
-			s.runLocalPermissionSlots(ctx, reads, task.slots, results)
+			s.runLocalPermissionSlots(ctx, reads, task.slots, readOnly, results)
 			return
 		}
 		if task.fallback || len(task.slots) == 1 {
@@ -296,6 +296,7 @@ func (s *Store) runLocalPermissionSlots(
 	ctx context.Context,
 	reads []PermissionMetadataRead,
 	slots []permissionSlotSlice,
+	readOnly bool,
 	results []PermissionMetadataReadResult,
 ) {
 	convCount := 0
@@ -311,7 +312,7 @@ func (s *Store) runLocalPermissionSlots(
 		runtimePool = make([]metadb.ChannelRuntimeMeta, 0, convCount)
 	}
 	for _, sl := range slots {
-		err := s.readPermissionMetadataLocalIndices(ctx, sl.slotID, reads, sl.indices, results, &runtimePool)
+		err := s.readPermissionMetadataLocalIndices(ctx, sl.slotID, reads, sl.indices, readOnly, results, &runtimePool)
 		if err == nil {
 			continue
 		}
@@ -330,6 +331,7 @@ func (s *Store) readPermissionMetadataLocalIndices(
 	slotID multiraft.SlotID,
 	reads []PermissionMetadataRead,
 	indices []int,
+	readOnly bool,
 	results []PermissionMetadataReadResult,
 	runtimePool *[]metadb.ChannelRuntimeMeta,
 ) error {
@@ -383,7 +385,15 @@ func (s *Store) readPermissionMetadataLocalIndices(
 			res.Channel = channel
 			res.Found = err == nil
 			if read.Kind == PermissionMetadataReadConversation && channel.Disband == 0 {
-				meta, metaErr := shard.GetChannelRuntimeMeta(ctx, read.ChannelID, read.ChannelType)
+				var (
+					meta    metadb.ChannelRuntimeMeta
+					metaErr error
+				)
+				if readOnly {
+					meta, metaErr = shard.GetChannelRuntimeMetaReadOnly(ctx, read.ChannelID, read.ChannelType)
+				} else {
+					meta, metaErr = shard.GetChannelRuntimeMeta(ctx, read.ChannelID, read.ChannelType)
+				}
 				if metaErr != nil && !errors.Is(metaErr, metadb.ErrNotFound) {
 					return metaErr
 				}
@@ -651,7 +661,7 @@ func (s *Store) handleNodePermissionBatchRPC(ctx context.Context, body []byte) (
 			continue
 		}
 
-		readErr := s.readPermissionMetadataLocalInto(ctx, slotID, g.Reads, slotResults, &runtimePool)
+		readErr := s.readPermissionMetadataLocalInto(ctx, slotID, g.Reads, true, slotResults, &runtimePool)
 		if readErr != nil {
 			if ctx.Err() != nil {
 				return nil, readErr
@@ -689,6 +699,7 @@ func (s *Store) readPermissionMetadataLocalInto(
 	ctx context.Context,
 	slotID multiraft.SlotID,
 	reads []PermissionMetadataRead,
+	readOnly bool,
 	results []PermissionMetadataReadResult,
 	runtimePool *[]metadb.ChannelRuntimeMeta,
 ) error {
@@ -726,7 +737,15 @@ func (s *Store) readPermissionMetadataLocalInto(
 			res.Channel = channel
 			res.Found = err == nil
 			if read.Kind == PermissionMetadataReadConversation && channel.Disband == 0 {
-				meta, metaErr := shard.GetChannelRuntimeMeta(ctx, read.ChannelID, read.ChannelType)
+				var (
+					meta    metadb.ChannelRuntimeMeta
+					metaErr error
+				)
+				if readOnly {
+					meta, metaErr = shard.GetChannelRuntimeMetaReadOnly(ctx, read.ChannelID, read.ChannelType)
+				} else {
+					meta, metaErr = shard.GetChannelRuntimeMeta(ctx, read.ChannelID, read.ChannelType)
+				}
 				if metaErr != nil && !errors.Is(metaErr, metadb.ErrNotFound) {
 					return metaErr
 				}
@@ -816,7 +835,11 @@ func decodeNodePermissionBatchRPCRequest(body []byte) (nodePermissionBatchRPCReq
 		Groups: make([]nodePermissionBatchSlotRequest, groupCount),
 	}
 	totalReads := 0
-	seenSlots := make(map[uint64]struct{}, groupCount)
+	var seenSlots map[uint64]struct{}
+	if groupCount > 16 {
+		seenSlots = make(map[uint64]struct{}, groupCount)
+	}
+	var prevUID string
 	for g := range req.Groups {
 		slotID, next, err := runtimeMetaReadUvarint(body, offset)
 		if err != nil {
@@ -825,10 +848,18 @@ func decodeNodePermissionBatchRPCRequest(body []byte) (nodePermissionBatchRPCReq
 		if slotID == 0 {
 			return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: node permission batch slot id is zero")
 		}
-		if _, dup := seenSlots[slotID]; dup {
-			return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: duplicate slot %d in node permission batch", slotID)
+		if seenSlots != nil {
+			if _, dup := seenSlots[slotID]; dup {
+				return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: duplicate slot %d in node permission batch", slotID)
+			}
+			seenSlots[slotID] = struct{}{}
+		} else {
+			for prev := 0; prev < g; prev++ {
+				if req.Groups[prev].SlotID == slotID {
+					return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: duplicate slot %d in node permission batch", slotID)
+				}
+			}
 		}
-		seenSlots[slotID] = struct{}{}
 		offset = next
 
 		count, next, err := runtimeMetaReadUvarint(body, offset)
@@ -860,8 +891,11 @@ func decodeNodePermissionBatchRPCRequest(body []byte) (nodePermissionBatchRPCReq
 			if reads[i].ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
 				return nodePermissionBatchRPCRequest{}, err
 			}
-			if reads[i].UID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+			if reads[i].UID, offset, err = runtimeMetaReadStringMatch(body, offset, prevUID); err != nil {
 				return nodePermissionBatchRPCRequest{}, err
+			}
+			if reads[i].UID != "" {
+				prevUID = reads[i].UID
 			}
 		}
 		req.Groups[g] = nodePermissionBatchSlotRequest{SlotID: slotID, Reads: reads}
