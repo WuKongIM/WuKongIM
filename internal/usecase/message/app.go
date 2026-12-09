@@ -42,6 +42,12 @@ type Options struct {
 	EventSubscribers   UpdateSubscribers
 	// EventNotificationResult observes incomplete fanout without publishing identities.
 	EventNotificationResult func(error)
+	// AgentGroupReader reads authoritative AgentGroup (12) state and orthogonal member attributes.
+	AgentGroupReader AgentGroupReader
+	// StreamFinishOffline dispatches Presence-confirmed offline AgentGroup stream.finish wakeups.
+	StreamFinishOffline StreamFinishOfflineDispatcher
+	// AgentGroupStreamFinishObserver records low-cardinality stream.finish wakeup outcomes.
+	AgentGroupStreamFinishObserver func(outcome string, count int)
 	// EventStore owns durable message event projection reads and writes.
 	EventStore MessageEventStore
 	// ThreadSummaries supplies non-activating persisted thread summary reads.
@@ -95,6 +101,10 @@ type App struct {
 	eventNotifications      EventNotificationSender
 	eventSubscribers        UpdateSubscribers
 	eventNotificationResult func(error)
+	agentGroupReader        AgentGroupReader
+	agentGroupMemberReader  agentGroupMemberReader
+	streamFinishOffline     StreamFinishOfflineDispatcher
+	streamFinishObserver    func(outcome string, count int)
 	// eventNotificationSlots caps active request-owned fanouts; there is no waiting queue.
 	eventNotificationSlots chan struct{}
 	threadSummaries        ThreadSummaryStore
@@ -122,6 +132,16 @@ func New(opts Options) *App {
 	}
 	permissions := newPermissionCache(opts.PermissionStore, opts.PermissionCacheTTL, opts.Now)
 	permissionBatch := opts.PermissionBatchStore
+	agReader := opts.AgentGroupReader
+	if agReader == nil {
+		if r, ok := opts.PermissionStore.(AgentGroupReader); ok {
+			agReader = r
+		}
+	}
+	var agMemberReader agentGroupMemberReader
+	if agReader != nil {
+		agMemberReader = agReader
+	}
 	return &App{
 		permissionObserver: opts.PermissionObserver,
 		updates:            opts.Updates,
@@ -140,6 +160,10 @@ func New(opts Options) *App {
 		eventNotifications:      opts.EventNotifications,
 		eventSubscribers:        opts.EventSubscribers,
 		eventNotificationResult: opts.EventNotificationResult,
+		agentGroupReader:        agReader,
+		agentGroupMemberReader:  agMemberReader,
+		streamFinishOffline:     opts.StreamFinishOffline,
+		streamFinishObserver:    opts.AgentGroupStreamFinishObserver,
 		eventNotificationSlots:  make(chan struct{}, 4),
 		threadSummaries:         opts.ThreadSummaries,
 		threadRoots:             newThreadRootCache(),
@@ -240,6 +264,8 @@ const (
 	PermissionReadSubscriberHasAny
 	// PermissionReadUserSendPolicy reads UID-owned policy without credentials.
 	PermissionReadUserSendPolicy
+	// PermissionReadAgentGroupMember reads orthogonal AgentGroup (12) member attributes fresh from Slot authority.
+	PermissionReadAgentGroupMember
 )
 
 // PermissionRead describes one channel-owned authorization metadata lookup.
@@ -255,6 +281,7 @@ type PermissionReadResult struct {
 	PersonDirectoryFence metadb.PersonDirectoryAppendFence
 	UserPolicy           metadb.SendBanResult
 	Channel              metadb.Channel
+	AgentMember          metadb.AgentGroupMember
 	Found                bool
 	Value                bool
 	Err                  error

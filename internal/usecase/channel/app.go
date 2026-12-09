@@ -82,6 +82,8 @@ type Options struct {
 	// CommandChannelSuffix reserves derived command identities from management.
 	CommandChannelSuffix string
 	Store                Store
+	// AgentGroupStore optionally provides atomic AgentGroup (12) operations; falls back to Store when nil.
+	AgentGroupStore AgentGroupStore
 	// MembershipIndex receives ordinary subscriber membership projections.
 	MembershipIndex MembershipIndex
 	// PersonDirectory ensures both person Memberships after a personal allowlist add.
@@ -107,6 +109,7 @@ type App struct {
 	sendBanAudit                  sendbanaudit.Observer
 	commandChannels               channelid.CommandCodec
 	store                         Store
+	agentGroupStore               AgentGroupStore
 	membershipIndex               MembershipIndex
 	personDirectory               PersonDirectory
 	membershipActivation          MembershipActivation
@@ -135,6 +138,7 @@ func New(opts Options) *App {
 		sendBanAudit:                  opts.SendBanAudit,
 		commandChannels:               channelid.CommandCodec{Suffix: opts.CommandChannelSuffix},
 		store:                         opts.Store,
+		agentGroupStore:               opts.AgentGroupStore,
 		membershipIndex:               opts.MembershipIndex,
 		personDirectory:               opts.PersonDirectory,
 		membershipActivation:          opts.MembershipActivation,
@@ -148,8 +152,17 @@ func New(opts Options) *App {
 
 // Upsert updates channel metadata and optionally replaces subscribers.
 func (a *App) Upsert(ctx context.Context, cmd UpsertCommand) error {
+	if err := rejectThreadChannel(cmd.Info.ChannelType); err != nil {
+		return err
+	}
+	if cmd.Info.ChannelType != ChannelTypeAgentGroup && (cmd.Info.AgentGroupPolicy != nil || len(cmd.MemberSpecs) > 0) {
+		return metadb.ErrInvalidArgument
+	}
 	if err := a.requireStore(); err != nil {
 		return err
+	}
+	if cmd.Info.ChannelType == ChannelTypeAgentGroup {
+		return a.upsertAgentGroup(ctx, cmd)
 	}
 	if err := a.UpdateInfo(ctx, cmd.Info); err != nil {
 		return err
@@ -183,8 +196,14 @@ func (a *App) UpdateInfo(ctx context.Context, info Info) error {
 	if err := rejectThreadChannel(info.ChannelType); err != nil {
 		return err
 	}
+	if info.ChannelType != ChannelTypeAgentGroup && info.AgentGroupPolicy != nil {
+		return metadb.ErrInvalidArgument
+	}
 	if err := a.requireStore(); err != nil {
 		return err
+	}
+	if info.ChannelType == ChannelTypeAgentGroup {
+		return a.updateAgentGroupInfo(ctx, info)
 	}
 	if store, ok := a.store.(channelInfoStore); ok {
 		q := metadb.ChannelInfoMutation{ChannelID: info.ChannelID, ChannelType: int64(info.ChannelType), Ban: boolToInt64(info.Ban), Disband: boolToInt64(info.Disband), AllowStranger: boolToInt64(info.AllowStranger), Large: boolToInt64(info.Large)}
@@ -249,6 +268,12 @@ func (a *App) CreateMetadata(ctx context.Context, info Info) (err error) {
 	if err := rejectThreadChannel(info.ChannelType); err != nil {
 		return err
 	}
+	if info.ChannelType != ChannelTypeAgentGroup && info.AgentGroupPolicy != nil {
+		return metadb.ErrInvalidArgument
+	}
+	if info.ChannelType == ChannelTypeAgentGroup && info.Large {
+		return ErrAgentGroupLargeUnsupported
+	}
 	if err := a.requireStore(); err != nil {
 		return err
 	}
@@ -270,7 +295,13 @@ func (a *App) CreateMetadata(ctx context.Context, info Info) (err error) {
 	if !ok {
 		return ErrStoreRequired
 	}
-	return store.CreateChannelStrict(ctx, channel)
+	if err := store.CreateChannelStrict(ctx, channel); err != nil {
+		return err
+	}
+	if info.ChannelType == ChannelTypeAgentGroup {
+		return a.initAgentGroupDefaultPolicy(ctx, info)
+	}
+	return nil
 }
 
 // PatchMetadataFlags updates only the three Manager-editable flags.
@@ -349,8 +380,14 @@ func (a *App) AddSubscribers(ctx context.Context, cmd SubscriberCommand) error {
 	if err := rejectThreadChannel(cmd.ChannelType); err != nil {
 		return err
 	}
+	if cmd.ChannelType != ChannelTypeAgentGroup && len(cmd.MemberSpecs) > 0 {
+		return metadb.ErrInvalidArgument
+	}
 	if err := a.requireStore(); err != nil {
 		return err
+	}
+	if cmd.ChannelType == ChannelTypeAgentGroup {
+		return a.addAgentGroupSubscribers(ctx, cmd)
 	}
 	if err := a.ensureChannelExists(ctx, cmd.ChannelID, int64(cmd.ChannelType)); err != nil {
 		return err
@@ -393,6 +430,9 @@ func (a *App) RemoveSubscribers(ctx context.Context, cmd SubscriberCommand) erro
 	if err := a.requireStore(); err != nil {
 		return err
 	}
+	if cmd.ChannelType == ChannelTypeAgentGroup {
+		return a.removeAgentGroupSubscribers(ctx, cmd)
+	}
 	if len(cmd.Subscribers) == 0 {
 		return nil
 	}
@@ -415,6 +455,12 @@ func (a *App) RemoveSubscribers(ctx context.Context, cmd SubscriberCommand) erro
 func (a *App) MutateSubscribersCounted(ctx context.Context, cmd SubscriberCommand, add bool) (metadb.SubscriberMutationResult, error) {
 	if err := rejectThreadChannel(cmd.ChannelType); err != nil {
 		return metadb.SubscriberMutationResult{}, err
+	}
+	if cmd.ChannelType != ChannelTypeAgentGroup && len(cmd.MemberSpecs) > 0 {
+		return metadb.SubscriberMutationResult{}, metadb.ErrInvalidArgument
+	}
+	if cmd.ChannelType == ChannelTypeAgentGroup {
+		return a.mutateAgentGroupSubscribersCounted(ctx, cmd, add)
 	}
 	if err := a.ensureChannelExistsWithoutCreate(ctx, cmd.ChannelID, int64(cmd.ChannelType)); err != nil {
 		return metadb.SubscriberMutationResult{}, err
@@ -472,6 +518,9 @@ func (a *App) RemoveAllSubscribers(ctx context.Context, key ChannelKey) error {
 	}
 	if err := a.requireStore(); err != nil {
 		return err
+	}
+	if key.ChannelType == ChannelTypeAgentGroup {
+		return a.removeAllAgentGroupSubscribers(ctx, key)
 	}
 	mutationVersion, err := a.subscriberMutationVersionFor(ctx, key.ChannelID, int64(key.ChannelType))
 	if err != nil {
@@ -960,6 +1009,9 @@ func (a *App) refreshLargeGroupFlag(ctx context.Context, channelID string, chann
 	channel, err := a.store.GetChannel(ctx, channelID, channelType)
 	if err != nil {
 		return metadb.Channel{}, err
+	}
+	if channelType == metadb.ChannelTypeAgentGroup {
+		return channel, nil
 	}
 	large := int64(0)
 	if channel.SubscriberCount > uint64(a.largeGroupSubscriberThreshold) {

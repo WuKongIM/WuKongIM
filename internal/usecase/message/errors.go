@@ -49,6 +49,8 @@ var (
 	ErrMessageEventIDRequired = errors.New("event_id不能为空！")
 	// ErrMessageEventTypeRequired reports that a message event append has no event type.
 	ErrMessageEventTypeRequired = errors.New("event_type不能为空！")
+	// ErrMessageEventNotAllowed rejects an unauthorized message event action (such as client agent wake_all).
+	ErrMessageEventNotAllowed = errors.New("internal/message: message event not allowed")
 	// ErrSendHookDepthExceeded reports that a plugin-origin send exceeded hook recursion limits.
 	ErrSendHookDepthExceeded = errors.New("internal/message: send hook depth exceeded")
 	// ErrSendBatchEmitterRequired reports a missing per-item result emitter.

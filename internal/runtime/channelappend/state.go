@@ -34,6 +34,10 @@ type channelState struct {
 	commitAttempts       int
 	// subscriberCache stores the full non-large subscriber snapshot for post-commit fanout.
 	subscriberCache subscriberCache
+	// agentGuard tracks O(1) consecutive agent turns and alert cooldown on the Leader writer.
+	agentGuard agentLoopGuard
+	// agentGroupCache caches the versioned bounded AgentGroup (12) policy and members snapshot.
+	agentGroupCache agentGroupStateCache
 }
 
 type channelStateLimits struct {
@@ -60,10 +64,14 @@ type subscriberCache struct {
 }
 
 func newChannelState(target AuthorityTarget, limits channelStateLimits) *channelState {
+	appendLimit := limits.appendInflightLimit
+	if isAgentGroupChannelID(target.ChannelID) {
+		appendLimit = 1
+	}
 	return &channelState{
 		target:                   target,
 		pendingItemHighWatermark: limits.pendingItemHighWatermark,
-		appendInflightLimit:      limits.appendInflightLimit,
+		appendInflightLimit:      appendLimit,
 	}
 }
 
@@ -77,6 +85,7 @@ func (s *channelState) enqueuePrepared(items []preparedSend) {
 func (s *channelState) refreshRecipientMetadata(target AuthorityTarget) {
 	if s.target.Large != target.Large || s.target.SubscriberMutationVersion != target.SubscriberMutationVersion {
 		s.subscriberCache = subscriberCache{}
+		s.agentGroupCache = agentGroupStateCache{}
 	}
 	s.target.Large = target.Large
 	s.target.SubscriberMutationVersion = target.SubscriberMutationVersion
@@ -86,25 +95,38 @@ func (s *channelState) refreshTargetMetadata(target AuthorityTarget) {
 	s.refreshRecipientMetadata(target)
 	if target.ChannelID != (ChannelID{}) {
 		s.target.ChannelID = target.ChannelID
+		if isAgentGroupChannelID(target.ChannelID) {
+			s.appendInflightLimit = 1
+		}
 	}
 	if target.ChannelKey != "" {
 		s.target.ChannelKey = target.ChannelKey
 	}
+	leaderChanged := target.LeaderNodeID != 0 && s.target.LeaderNodeID != 0 && target.LeaderNodeID != s.target.LeaderNodeID
 	if target.LeaderNodeID != 0 {
 		s.target.LeaderNodeID = target.LeaderNodeID
 	}
 	if target.RouteGeneration > s.target.RouteGeneration {
 		s.target.RouteGeneration = target.RouteGeneration
 	}
+	epochAdvanced := false
 	if target.Epoch > s.target.Epoch {
 		s.target.Epoch = target.Epoch
+		epochAdvanced = true
 	}
 	if target.LeaderEpoch > s.target.LeaderEpoch {
 		s.target.LeaderEpoch = target.LeaderEpoch
+		epochAdvanced = true
+	}
+	if epochAdvanced || leaderChanged {
+		// Invalidate guard and member/policy cache on leadership transfer or bounce-back.
+		s.agentGuard.initialized = false
+		s.agentGroupCache = agentGroupStateCache{}
 	}
 }
 
 func (s *channelState) applySubscriberMutation(update SubscriberMutationUpdate) {
+	s.agentGroupCache = agentGroupStateCache{}
 	s.target.Large = update.Large
 	s.target.SubscriberMutationVersion = update.SubscriberMutationVersion
 	if update.Large {

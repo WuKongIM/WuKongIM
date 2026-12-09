@@ -186,7 +186,7 @@ func (a *App) validateThreadRootForSend(ctx context.Context, cmd SendCommand) (R
 	}
 	var floor uint64
 	if !a.isThreadSystemSender(cmd) && a != nil && a.memberships != nil {
-		membership, found, mErr := a.memberships.GetUserChannelMembership(ctx, cmd.FromUID, parsed.ParentChannelID, int64(parsed.ParentChannelType))
+		membership, found, mErr := a.resolveChannelReadMembership(ctx, cmd.FromUID, ChannelID{ID: parsed.ParentChannelID, Type: parsed.ParentChannelType})
 		if mErr != nil {
 			return reasonForThreadRootLookupError(mErr), mErr
 		}
@@ -271,7 +271,7 @@ func (a *App) validateThreadRootsForBatch(
 			}
 			mRes, seen := memberCache[mKey]
 			if !seen {
-				m, found, mErr := a.memberships.GetUserChannelMembership(ctx, cmd.FromUID, parsed.ParentChannelID, int64(parsed.ParentChannelType))
+				m, found, mErr := a.resolveChannelReadMembership(ctx, cmd.FromUID, ChannelID{ID: parsed.ParentChannelID, Type: parsed.ParentChannelType})
 				if mErr != nil {
 					mRes = threadMembershipResult{reason: reasonForThreadRootLookupError(mErr), err: mErr}
 				} else if found && m.Tombstone {
@@ -557,7 +557,7 @@ func (a *App) ListThreadSummaries(ctx context.Context, q ListThreadSummariesQuer
 	if a.memberships == nil {
 		return out, ErrSyncMembershipRequired
 	}
-	if q.ParentChannelType != channelTypePerson && q.ParentChannelType != channelTypeGroup {
+	if q.ParentChannelType != channelTypePerson && q.ParentChannelType != channelTypeGroup && q.ParentChannelType != channelTypeAgentGroup {
 		return out, ErrThreadSummaryQueryInvalid
 	}
 	if len(q.RootMessageIDs) == 0 || len(q.RootMessageIDs) > MaxThreadSummaryRootIDs {
@@ -588,7 +588,7 @@ func (a *App) ListThreadSummaries(ctx context.Context, q ListThreadSummariesQuer
 	parentID := normalizedParent.ChannelID
 	parentType := normalizedParent.ChannelType
 
-	membership, ok, err := a.memberships.GetUserChannelMembership(ctx, loginUID, parentID, int64(parentType))
+	membership, ok, err := a.resolveChannelReadMembership(ctx, loginUID, ChannelID{ID: parentID, Type: parentType})
 	if err != nil {
 		return out, err
 	}

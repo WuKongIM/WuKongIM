@@ -87,6 +87,7 @@ func messageEventAppendResultFromMeta(result metadb.MessageEventAppendResult) me
 		EventKey:    result.EventKey,
 		MsgEventSeq: result.MsgEventSeq,
 		Status:      result.Status,
+		Mutated:     result.Mutated,
 		State:       messageEventStateFromMeta(result.State),
 	}
 }

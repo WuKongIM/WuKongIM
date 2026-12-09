@@ -375,6 +375,18 @@ type Options struct {
 	RecipientBatchSize int
 	// Clock supplies runtime timestamps. Nil uses the system clock.
 	Clock Clock
+	// AgentGroupStates reads authoritative bounded AgentGroup (12) policy and member state.
+	AgentGroupStates AgentGroupStateReader
+	// AgentGroupTail scans recent committed tail records on cold/failover loop-guard rebuild.
+	AgentGroupTail AgentGroupTailReader
+	// SystemUIDs identifies internal system senders that are neutral to anti-loop counting.
+	SystemUIDs AgentGroupSystemChecker
+	// SystemDeviceID identifies trusted system devices that are neutral to anti-loop counting.
+	SystemDeviceID string
+	// AgentLoopAlerts receives rate-limited soft-freeze alerts (best effort, non-blocking).
+	AgentLoopAlerts AgentLoopAlertObserver
+	// AgentGroupMetrics records low-cardinality Prometheus counters for AgentGroup paths.
+	AgentGroupMetrics AgentGroupMetricsObserver
 }
 
 type systemClock struct{}
@@ -459,9 +471,17 @@ func preparePortsFromOptions(opts Options) preparePorts {
 
 func appendPortsFromOptions(opts Options) appendPorts {
 	return appendPorts{
-		appender:    opts.Appender,
-		idempotency: opts.Idempotency,
-		observer:    opts.Observer,
+		commandChannels:   runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix},
+		appender:          opts.Appender,
+		idempotency:       opts.Idempotency,
+		observer:          opts.Observer,
+		clock:             opts.Clock,
+		agentGroupStates:  opts.AgentGroupStates,
+		agentGroupTail:    opts.AgentGroupTail,
+		systemUIDs:        opts.SystemUIDs,
+		systemDeviceID:    opts.SystemDeviceID,
+		agentLoopAlerts:   opts.AgentLoopAlerts,
+		agentGroupMetrics: opts.AgentGroupMetrics,
 	}
 }
 
@@ -475,6 +495,9 @@ func commitPortsFromOptions(opts Options) commitPorts {
 		subscriberPageSize:         opts.SubscriberScanPageSize,
 		recipientBatchSize:         opts.RecipientBatchSize,
 		observer:                   opts.Observer,
+		agentGroupStates:           opts.AgentGroupStates,
+		systemUIDs:                 opts.SystemUIDs,
+		agentGroupMetrics:          opts.AgentGroupMetrics,
 	}
 }
 

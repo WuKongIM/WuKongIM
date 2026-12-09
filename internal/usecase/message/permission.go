@@ -77,15 +77,19 @@ func (a *App) checkSendPermission(ctx context.Context, cmd SendCommand) (SendCom
 		cmd.ChannelID = out.channelID
 		return cmd, out.reason, out.err
 	}
-	if a != nil && a.permissions != nil {
-		if reason, err := a.checkSenderSendPermission(ctx, cmd.FromUID); reason != ReasonSuccess || err != nil {
-			return cmd, reason, err
-		}
-	}
 	if cmd.ChannelType == channelTypeThread {
 		canonicalThreadID, parentCmd, err := a.resolveThreadSendPermissionTarget(cmd)
 		if err != nil {
 			return cmd, 0, err
+		}
+		routing, hasRouting, routingReason, routingErr := validateAgentRoutingScope(cmd, false, true, parentCmd.ChannelType)
+		if routingErr != nil || routingReason != ReasonSuccess {
+			return cmd, routingReason, routingErr
+		}
+		if a != nil && a.permissions != nil {
+			if reason, err := a.checkSenderSendPermission(ctx, cmd.FromUID); reason != ReasonSuccess || err != nil {
+				return cmd, reason, err
+			}
 		}
 		cmd.ChannelID = canonicalThreadID
 		if a == nil || a.permissions == nil {
@@ -106,12 +110,22 @@ func (a *App) checkSendPermission(ctx context.Context, cmd SendCommand) (SendCom
 			}
 		case channelTypeGroup:
 			reason, permErr = a.checkGroupSendPermission(ctx, parentCmd)
+		case channelTypeAgentGroup:
+			reason, permErr = a.checkAgentGroupSendPermission(ctx, parentCmd, hasRouting, routing)
 		default:
 			return cmd, ReasonInvalidRequest, ErrInvalidCommand
 		}
 		return cmd, reason, permErr
 	}
 	if cmd.RequestScoped || (len(cmd.MessageScopedUIDs) > 0 && cmd.ChannelID == "") {
+		if _, _, routingReason, routingErr := validateAgentRoutingScope(cmd, false, false, 0); routingErr != nil || routingReason != ReasonSuccess {
+			return cmd, routingReason, routingErr
+		}
+		if a != nil && a.permissions != nil {
+			if reason, err := a.checkSenderSendPermission(ctx, cmd.FromUID); reason != ReasonSuccess || err != nil {
+				return cmd, reason, err
+			}
+		}
 		return cmd, ReasonSuccess, nil
 	}
 
@@ -120,6 +134,15 @@ func (a *App) checkSendPermission(ctx context.Context, cmd SendCommand) (SendCom
 		channels = a.commandChannels
 	}
 	sourceChannelID, alreadyCommandChannel := channels.FromCommandChannel(cmd.ChannelID)
+	routing, hasRouting, routingReason, routingErr := validateAgentRoutingScope(cmd, alreadyCommandChannel, false, 0)
+	if routingErr != nil || routingReason != ReasonSuccess {
+		return cmd, routingReason, routingErr
+	}
+	if a != nil && a.permissions != nil {
+		if reason, err := a.checkSenderSendPermission(ctx, cmd.FromUID); reason != ReasonSuccess || err != nil {
+			return cmd, reason, err
+		}
+	}
 	cmd.ChannelID = sourceChannelID
 	if cmd.ChannelType == channelTypePerson && cmd.NormalizePersonChannel {
 		channelID, err := runtimechannelid.NormalizePersonChannel(cmd.FromUID, cmd.ChannelID)
@@ -160,6 +183,8 @@ func (a *App) checkSendPermission(ctx context.Context, cmd SendCommand) (SendCom
 		reason, err = a.checkPersonSendPermission(ctx, cmd)
 	case channelTypeGroup:
 		reason, err = a.checkGroupSendPermission(ctx, cmd)
+	case channelTypeAgentGroup:
+		reason, err = a.checkAgentGroupSendPermission(ctx, cmd, hasRouting, routing)
 	case channelTypeInfo, channelTypeCustomerService:
 		reason, err = a.checkTerminalChannelPermission(ctx, cmd)
 	case channelTypeAgent:

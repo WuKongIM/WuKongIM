@@ -69,6 +69,8 @@ type SyncedMessage struct {
 	Timestamp int32
 	// Payload is the immutable message payload.
 	Payload []byte
+	// PublicationMetadata carries bounded immutable routing/provenance metadata (e.g. SourceAgentGroup).
+	PublicationMetadata []byte
 	// End reports the legacy stream terminal marker.
 	End uint8
 	// EndReason stores the stream terminal reason when present.
@@ -286,7 +288,7 @@ func (a *App) prepareSyncChannelMessages(ctx context.Context, query SyncChannelM
 	if err != nil {
 		return preparedSyncChannelMessages{}, err
 	}
-	membership, ok, err := a.memberships.GetUserChannelMembership(ctx, query.LoginUID, authTarget.ID, int64(authTarget.Type))
+	membership, ok, err := a.resolveChannelReadMembership(ctx, query.LoginUID, authTarget)
 	if err != nil {
 		return preparedSyncChannelMessages{}, err
 	}
@@ -437,6 +439,7 @@ func cloneSyncedMessages(in []SyncedMessage) []SyncedMessage {
 	copy(out, in)
 	for i := range out {
 		out[i].Payload = cloneBytes(out[i].Payload)
+		out[i].PublicationMetadata = cloneBytes(out[i].PublicationMetadata)
 		out[i].StreamData = cloneBytes(out[i].StreamData)
 		out[i].EventMeta = cloneMessageEventMeta(out[i].EventMeta)
 		if out[i].EventHint != nil {
@@ -516,6 +519,11 @@ func applyMessageEventSummary(msg *SyncedMessage, states []MessageEventState, fu
 	for _, state := range states {
 		if state.EventKey == EventKeyFinish {
 			meta.Completed = true
+			if full && len(state.SnapshotPayload) > 0 {
+				wakeUIDs, wakeAll := extractFinishWakeRouting(state.SnapshotPayload)
+				meta.FinishWakeUIDs = wakeUIDs
+				meta.FinishWakeAll = wakeAll
+			}
 			continue
 		}
 		keyMeta := MessageEventKeyMeta{
@@ -605,6 +613,7 @@ func cloneMessageEventMeta(meta *MessageEventMeta) *MessageEventMeta {
 		return nil
 	}
 	cp := *meta
+	cp.FinishWakeUIDs = append([]string(nil), meta.FinishWakeUIDs...)
 	cp.Events = append([]MessageEventKeyMeta(nil), meta.Events...)
 	for i := range cp.Events {
 		cp.Events[i].Snapshot = cloneMessageEventSnapshot(cp.Events[i].Snapshot)

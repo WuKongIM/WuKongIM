@@ -34,7 +34,12 @@ It does not perform permission checks, durable append, routing, or delivery.
   participant treats them as immutable; concrete durable/async owners copy.
 - Publication metadata follows the same immutable ownership through commands,
   messages and committed envelopes. Retry queries borrow body and metadata;
-  their comparison excludes only the server-assigned ingress clock.
+  their comparison excludes only the server-assigned MQTT ingress clock and
+  server-assigned `SourceAgentGroup` `hop_depth` (treating nil and default
+  empty `SourceAgentGroup` routing identically).
+- `SendEntryTrust` distinguishes untrusted client gateway sends from trusted
+  HTTP server sends (for `AgentGroup` `wake_all` policy); `ReasonAgentLoopLimitExceeded`
+  is the stable anti-loop soft-freeze reason mapped to wire code `31`.
 - A trusted process-local item callback grants append submission only at the origin
   router, including retries. It is stripped before local handoff and never encoded
   in node RPC or stored as publication metadata. Cloning preserves the same callback.

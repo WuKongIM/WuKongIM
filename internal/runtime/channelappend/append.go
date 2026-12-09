@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
+	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
 )
 
@@ -35,23 +36,37 @@ const (
 )
 
 type appendPorts struct {
-	appender    Appender
-	idempotency IdempotencyStore
-	observer    AppendObserver
+	commandChannels   runtimechannelid.CommandCodec
+	appender          Appender
+	idempotency       IdempotencyStore
+	observer          AppendObserver
+	clock             Clock
+	agentGroupStates  AgentGroupStateReader
+	agentGroupTail    AgentGroupTailReader
+	systemUIDs        AgentGroupSystemChecker
+	systemDeviceID    string
+	agentLoopAlerts   AgentLoopAlertObserver
+	agentGroupMetrics AgentGroupMetricsObserver
 }
 
 type appendEffect struct {
-	target AuthorityTarget
-	key    string
-	seq    uint64
-	items  []preparedSend
+	target          AuthorityTarget
+	key             string
+	seq             uint64
+	items           []preparedSend
+	agentGuard      agentLoopGuard
+	agentGroupCache agentGroupStateCache
 }
 
 type appendCompletedEvent struct {
-	key      string
-	seq      uint64
-	duration time.Duration
-	items    []appendItemCompletion
+	key             string
+	seq             uint64
+	duration        time.Duration
+	items           []appendItemCompletion
+	agentGuard      agentLoopGuard
+	hasAgentGuard   bool
+	agentGuardReset bool
+	agentGroupCache agentGroupStateCache
 }
 
 type appendItemCompletion struct {
@@ -103,6 +118,10 @@ func (e appendEffect) run(runtimeCtx context.Context, ports appendPorts) appendC
 	}
 
 	batch := newIdempotentAppendBatch(active)
+	if parentID, isThread, isAgentGroup := agentGroupScopeForAppend(e.target.ChannelID, ports.commandChannels); isAgentGroup && ports.agentGroupStates != nil {
+		effectResult = e.runAgentGroupAppend(runtimeCtx, ports, batch, parentID, isThread, &completion)
+		return completion
+	}
 	phaseObserver := newAppendPhaseObserver(e.seq, batch)
 	req := appendRequest(e.target, batch.items, appendInitialAttempt)
 	// gofail: var wkMQTTWillAcceptedAppendDelay int
@@ -239,9 +258,11 @@ func logicalSendFingerprint(cmd SendCommand) uint64 {
 	if len(cmd.PublicationMetadata) != 0 {
 		// Admission validates metadata; SameContent still rejects invalid values
 		// and confirms every candidate, including any fingerprint collision.
-		content, _ := publication.ContentFingerprint(cmd.PublicationMetadata)
-		hash ^= content
-		hash *= idempotencyFNV64aPrime
+		// Only mix non-zero fingerprints so default SourceAgentGroup matches nil.
+		if content, _ := publication.ContentFingerprint(cmd.PublicationMetadata); content != 0 {
+			hash ^= content
+			hash *= idempotencyFNV64aPrime
+		}
 	}
 	return hash
 }
@@ -264,7 +285,9 @@ func (b idempotentAppendBatch) expandCompletions(unique []appendItemCompletion) 
 	emitted := make([]bool, len(unique))
 	for index, owner := range b.ownerByItem {
 		completion := unique[owner]
+		authoritativeMeta := completion.item.Command.PublicationMetadata
 		completion.item = b.original[index]
+		completion.item.Command.PublicationMetadata = authoritativeMeta
 		if emitted[owner] {
 			completion.committed = false
 		}

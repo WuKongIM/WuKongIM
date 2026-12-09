@@ -146,6 +146,9 @@ func dispatchRecipientsForTarget(ctx context.Context, mode onlinedelivery.Mode, 
 			_, dispatchErr := dispatchRecipientSetResultForMode(ctx, mode, event, []Recipient{{UID: left}, {UID: right}}, ports)
 			return recipientDispatchResult{}, dispatchErr
 		}
+		if parsed.ParentChannelType == channelTypeAgentGroup {
+			return dispatchAgentGroupRecipients(ctx, mode, target, parsed.ParentChannelID, true, event, ports)
+		}
 		// Derived threads have no parent-group membership version fence; always page parent subscribers.
 		return dispatchSubscriberPagesForChannel(ctx, mode, ChannelID{ID: parsed.ParentChannelID, Type: parsed.ParentChannelType}, event, ports)
 	}
@@ -153,6 +156,9 @@ func dispatchRecipientsForTarget(ctx context.Context, mode onlinedelivery.Mode, 
 	// membership. Read bounded source pages on each send instead of reusing a
 	// snapshot fenced by the command Channel's unrelated mutation version.
 	_, command := ports.commandChannels.FromCommandChannel(event.ChannelID)
+	if event.ChannelType == channelTypeAgentGroup && !command {
+		return dispatchAgentGroupRecipients(ctx, mode, target, event.ChannelID, false, event, ports)
+	}
 	if target.Large || command {
 		return dispatchSubscriberPages(ctx, mode, event, ports)
 	}

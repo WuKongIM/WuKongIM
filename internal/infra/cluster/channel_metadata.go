@@ -344,6 +344,7 @@ func (s *ChannelMetadataStore) ReadPermissionsBatch(ctx context.Context, reads [
 			Channel:              result.Channel,
 			PersonDirectoryFence: result.PersonDirectoryFence,
 			UserPolicy:           result.UserPolicy,
+			AgentMember:          result.AgentMember,
 			Found:                result.Found,
 			Value:                result.Value,
 			Err:                  mapChannelPermissionReadError(result.Err),
@@ -362,6 +363,8 @@ func permissionReadKindToProxy(kind messageusecase.PermissionReadKind) (slotprox
 		return slotproxy.PermissionMetadataReadSubscriberContains, true
 	case messageusecase.PermissionReadSubscriberHasAny:
 		return slotproxy.PermissionMetadataReadSubscriberHasAny, true
+	case messageusecase.PermissionReadAgentGroupMember:
+		return slotproxy.PermissionMetadataReadAgentGroupMember, true
 	default:
 		return 0, false
 	}

@@ -176,9 +176,9 @@ func prepareSend(ctx context.Context, cmd SendCommand, ports preparePorts, looku
 	if cmd.FromUID == "" {
 		return prepareSendResult{result: SendResult{Reason: ReasonAuthFail}}, true
 	}
-	// MQTT content may be empty; native sends still require a body. Validate the
+	// MQTT content may be empty; native and AgentGroup sends still require a body. Validate the
 	// complete provenance before any scoped/transient branch can allocate an ID.
-	if !validSendPublication(cmd.PublicationMetadata) || (len(cmd.Payload) == 0 && len(cmd.PublicationMetadata) == 0) {
+	if !validSendPublication(cmd.PublicationMetadata) || (len(cmd.Payload) == 0 && !allowsEmptySendPayload(cmd.PublicationMetadata)) {
 		return prepareSendResult{result: SendResult{Reason: ReasonInvalidRequest}}, true
 	}
 	if cmd.RequestScoped || (len(cmd.MessageScopedUIDs) > 0 && cmd.ChannelID == "") {
@@ -328,7 +328,7 @@ func lookupIdempotentSend(ctx context.Context, cmd SendCommand, ports preparePor
 		return SendResult{}, false, nil
 	}
 	var payload []byte
-	if len(cmd.PublicationMetadata) != 0 {
+	if len(cmd.PublicationMetadata) != 0 || isAgentGroupChannelID(ChannelID{ID: cmd.ChannelID, Type: cmd.ChannelType}) {
 		payload = cmd.Payload
 	}
 	return ports.idempotency.LookupSend(ctx, IdempotencyQuery{

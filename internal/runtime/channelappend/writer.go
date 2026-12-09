@@ -425,6 +425,8 @@ func (w *channelWriter) nextAppendLocked(out *appendEffect) bool {
 	out.key = w.key
 	out.seq = seq
 	out.items = items
+	out.agentGuard = w.state.agentGuard
+	out.agentGroupCache = w.state.agentGroupCache
 	return true
 }
 
@@ -523,6 +525,17 @@ func (w *channelWriter) applyAppendCompletion(event appendCompletedEvent) {
 			break
 		}
 		w.state.finishAppend(len(next.items))
+		if next.agentGuardReset {
+			w.state.agentGuard.initialized = false
+			if next.agentGuard.lastAlertUnixSec > w.state.agentGuard.lastAlertUnixSec {
+				w.state.agentGuard.lastAlertUnixSec = next.agentGuard.lastAlertUnixSec
+			}
+		} else if next.hasAgentGuard {
+			w.state.agentGuard = next.agentGuard
+		}
+		if next.agentGroupCache.ready && next.agentGroupCache.mutationVersion == w.state.target.SubscriberMutationVersion {
+			w.state.agentGroupCache = next.agentGroupCache
+		}
 		w.ports.metrics.addAppendInflightItems(-len(next.items))
 		for _, completion := range next.items {
 			handedOff := false

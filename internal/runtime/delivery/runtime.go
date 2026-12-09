@@ -9,6 +9,8 @@ import (
 
 	"github.com/WuKongIM/WuKongIM/internal/contracts/onlinedelivery"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 )
 
 const (
@@ -543,7 +545,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			continue
 		}
 		if seenOffline != nil {
-			offline = appendOfflineUIDs(offline, seenOffline, target, resolved[i].Routes)
+			offline = appendOfflineUIDs(offline, seenOffline, target, resolved[i].Routes, agentGroupOfflineSelfSuppressUID(plan))
 		}
 		for _, route := range resolved[i].Routes {
 			if route.OwnerNodeID == 0 || suppressSenderRoute(plan, route) {
@@ -1116,12 +1118,31 @@ func (r *Runtime) notifyOfflineSafely(ctx context.Context, plan onlinedelivery.R
 	})
 }
 
-func appendOfflineUIDs(out []string, seen map[string]struct{}, target onlinedelivery.RecipientTargetBatch, routes []onlinedelivery.Route) []string {
+func agentGroupOfflineSelfSuppressUID(plan onlinedelivery.RecipientDeliveryPlan) string {
+	event := plan.Event
+	if event.FromUID == "" {
+		return ""
+	}
+	if event.ChannelType == frame.ChannelTypeAgentGroup {
+		return event.FromUID
+	}
+	if event.ChannelType == frame.ChannelTypeThread {
+		if parsed, err := runtimechannelid.DecodeThreadChannel(event.ChannelID); err == nil && parsed.ParentChannelType == frame.ChannelTypeAgentGroup {
+			return event.FromUID
+		}
+	}
+	return ""
+}
+
+func appendOfflineUIDs(out []string, seen map[string]struct{}, target onlinedelivery.RecipientTargetBatch, routes []onlinedelivery.Route, suppressFromUID string) []string {
 	online := make(map[string]struct{}, len(routes))
 	for _, route := range routes {
 		online[route.UID] = struct{}{}
 	}
 	for _, recipient := range target.Recipients {
+		if suppressFromUID != "" && recipient.UID == suppressFromUID {
+			continue
+		}
 		if _, ok := online[recipient.UID]; ok {
 			continue
 		}

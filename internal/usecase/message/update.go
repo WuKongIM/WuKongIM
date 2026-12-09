@@ -296,7 +296,7 @@ func (a *App) MessageUpdates(ctx context.Context, q MessageUpdatesQuery) (Messag
 	if err != nil {
 		return out, ErrUpdateInvalid
 	}
-	membership, found, err := a.memberships.GetUserChannelMembership(ctx, normalized.LoginUID, authTarget.ID, int64(authTarget.Type))
+	membership, found, err := a.resolveChannelReadMembership(ctx, normalized.LoginUID, authTarget)
 	if err != nil {
 		return out, err
 	}

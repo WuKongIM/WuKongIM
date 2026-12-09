@@ -27,7 +27,15 @@ func (a *App) AppendMessageEvent(ctx context.Context, event MessageEventAppend) 
 		}
 		event.UpdatedAt = now().UnixMilli()
 	}
-	var base SyncedMessage
+	var (
+		base           SyncedMessage
+		existingStates []MessageEventState
+		aborted        bool
+	)
+	parentID, isThread, isAgentGroup, scopeErr := agentGroupScopeForChannel(event.ChannelID, event.ChannelType)
+	if scopeErr != nil {
+		return MessageEventAppendResult{}, scopeErr
+	}
 	if a.eventNotifications != nil && a.eventSubscribers != nil {
 		select {
 		case a.eventNotificationSlots <- struct{}{}:
@@ -42,10 +50,36 @@ func (a *App) AppendMessageEvent(ctx context.Context, event MessageEventAppend) 
 		// A retry arriving after finish must not recreate an open cache overlay.
 		// Return the authoritative terminal projection without another mutation
 		// or broadcast. This also makes lost finish acknowledgments retryable.
-		if completed, ok, e := a.finishedStreamResult(ctx, event, base); e != nil {
-			return MessageEventAppendResult{}, e
-		} else if ok {
+		var completed MessageEventAppendResult
+		var ok bool
+		completed, existingStates, ok, err = a.inspectStreamEventStates(ctx, event, base)
+		if err != nil {
+			return MessageEventAppendResult{}, err
+		}
+		if ok {
 			return completed, nil
+		}
+	} else if isAgentGroup && event.EventType == EventTypeStreamFinish {
+		if a.lookupReader != nil {
+			base, err = a.streamEventBase(ctx, event)
+			if err != nil {
+				return MessageEventAppendResult{}, err
+			}
+		}
+		var completed MessageEventAppendResult
+		var ok bool
+		completed, existingStates, ok, err = a.inspectStreamEventStates(ctx, event, base)
+		if err != nil {
+			return MessageEventAppendResult{}, err
+		}
+		if ok {
+			return completed, nil
+		}
+	}
+	if isAgentGroup && event.EventType == EventTypeStreamFinish {
+		event, aborted, err = a.prepareAgentGroupStreamFinish(ctx, parentID, base, event, existingStates)
+		if err != nil {
+			return MessageEventAppendResult{}, err
 		}
 	}
 	result, err := a.eventStore.AppendMessageEvent(ctx, event)
@@ -53,7 +87,7 @@ func (a *App) AppendMessageEvent(ctx context.Context, event MessageEventAppend) 
 		return MessageEventAppendResult{}, err
 	}
 	if a.eventNotifications != nil && a.eventSubscribers != nil {
-		a.notifyStreamEvent(ctx, base, event, result)
+		a.notifyStreamEventWithScope(ctx, base, event, result, parentID, isThread, isAgentGroup, aborted)
 	}
 	result.FromUID = event.FromUID
 	result.MessageID = event.MessageID
@@ -98,6 +132,20 @@ func (a *App) normalizeMessageEventAppendCommand(event MessageEventAppend) (Mess
 		return MessageEventAppend{}, err
 	}
 	event.ChannelID = channelID
+	_, _, isAgentGroup, scopeErr := agentGroupScopeForChannel(event.ChannelID, event.ChannelType)
+	if scopeErr != nil {
+		return MessageEventAppend{}, scopeErr
+	}
+	if event.HasWakeFields || len(event.WakeUIDs) > 0 || event.WakeAll {
+		if !isAgentGroup || event.EventType != EventTypeStreamFinish {
+			return MessageEventAppend{}, ErrInvalidCommand
+		}
+		normalizedUIDs, normErr := normalizeAgentWakeUIDs(event.WakeUIDs)
+		if normErr != nil {
+			return MessageEventAppend{}, normErr
+		}
+		event.WakeUIDs = normalizedUIDs
+	}
 	return event, nil
 }
 

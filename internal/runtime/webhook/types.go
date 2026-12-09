@@ -14,6 +14,8 @@ const (
 	EventUserOnlineStatus = "user.onlinestatus"
 	// EventUserSessionStatus reports opt-in structured JSON session online/offline events with disconnect reasons.
 	EventUserSessionStatus = "user.session.status"
+	// EventAgentLoopLimit reports opt-in rate-limited AgentGroup (12) / Thread (t1/12/...) anti-loop soft-freeze alerts.
+	EventAgentLoopLimit = "agent.loop_limit"
 )
 
 // Message is the event-neutral committed message shape accepted by the webhook runtime.
@@ -88,6 +90,32 @@ type SessionStatus struct {
 	Reason string
 	// TimestampMS is the owner-local Unix timestamp in milliseconds when the transition was observed.
 	TimestampMS int64
+}
+
+// AgentLoopLimit records one opt-in soft-freeze alert emitted by an AgentGroup (12) or Thread (t1/12/...) anti-loop guard.
+type AgentLoopLimit struct {
+	// ChannelID is the frozen channel or thread identifier.
+	ChannelID string
+	// ChannelType is 12 (AgentGroup) or 13 (Thread).
+	ChannelType uint8
+	// ParentChannelID is the enclosing AgentGroup (12) channel identifier.
+	ParentChannelID string
+	// ParentChannelType is 12.
+	ParentChannelType uint8
+	// FromUID is the rejected agent UID.
+	FromUID string
+	// ConsecutiveAgentTurns is the current frozen consecutive agent turn counter.
+	ConsecutiveAgentTurns uint16
+	// EffectiveHop is the effective causal hop depth that tripped the guard.
+	EffectiveHop uint16
+	// MaxConsecutiveAgentTurns is the channel policy consecutive-turn ceiling.
+	MaxConsecutiveAgentTurns uint16
+	// MaxHopDepth is the channel policy hop-depth ceiling.
+	MaxHopDepth uint16
+	// TraceID is the optional caller trace identifier.
+	TraceID string
+	// OccurredAtMS is the Unix millisecond timestamp when rejection occurred.
+	OccurredAtMS int64
 }
 
 // SendRequest is one encoded webhook request.

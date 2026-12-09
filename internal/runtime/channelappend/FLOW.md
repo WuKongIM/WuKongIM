@@ -123,6 +123,7 @@ complete setting bitset, topic, and expiration just as durable envelopes do.
   non-submission capability.
 - Command IDs use the configured per-instance suffix. Person validation and recipient derivation strip it before parsing UIDs; event and authority IDs retain it. Router and local preparation produce the same canonical ID. Group commands page current subscribers from their source Channel while retaining command metadata/persistence boundaries. Persistent commands use their command Channel; transient sends write neither logs nor membership.
 - Message threads (`ChannelTypeThread = 13`) route persistent appends to thread Slots while planning fanout and routing `NoPersist` signals via parent channel authority without creating thread runtime meta.
+- `ChannelTypeAgentGroup = 12` and `t1/12/...` serialize appends (`inflight=1`), run the Leader-local O(1) anti-loop Chain Guard (`ReasonAgentLoopLimitExceeded = 31`, <=64-record tail rebuild on cold/failover, 10s rate-limited alert callback, human durable auto-reset), and apply Selective Wakeup recipient filtering before delivery planning.
 - Observability is aggregate and low-cardinality: never label Channel, UID,
   Slot, route, or authority identities.
   Pool pressure republishes after the final running count decrement so a

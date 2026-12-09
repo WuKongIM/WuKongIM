@@ -20,6 +20,16 @@ const (
 	SendOriginPlugin = channelappend.SendOriginPlugin
 )
 
+// SendEntryTrust distinguishes untrusted client-facing gateways from trusted HTTP APIs.
+type SendEntryTrust = channelappend.SendEntryTrust
+
+const (
+	// EntryTrustClient marks client-facing entrypoints (WKProto / JSON-RPC gateway).
+	EntryTrustClient = channelappend.EntryTrustClient
+	// EntryTrustTrustedHTTP marks trusted server-to-server HTTP API entrypoints.
+	EntryTrustTrustedHTTP = channelappend.EntryTrustTrustedHTTP
+)
+
 const (
 	// ReasonSuccess means the send was durably accepted.
 	ReasonSuccess = channelappend.ReasonSuccess
@@ -51,6 +61,8 @@ const (
 	ReasonSendBan = channelappend.ReasonSendBan
 	// ReasonSystemBusy means bounded admission is saturated and the send may be retried.
 	ReasonSystemBusy = channelappend.ReasonSystemBusy
+	// ReasonAgentLoopLimitExceeded means an AgentGroup anti-loop turn or hop limit froze agent sends.
+	ReasonAgentLoopLimitExceeded = channelappend.ReasonAgentLoopLimitExceeded
 )
 
 // ChannelID identifies a message channel.

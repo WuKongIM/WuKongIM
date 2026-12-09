@@ -95,8 +95,9 @@ func committedMessagesFromChannel(in []channelruntime.Message) []message.SyncedM
 			MessageID: msg.MessageID, MessageSeq: msg.MessageSeq, Version: msg.Version, UpdatedAtMS: msg.UpdatedAtMS,
 			ChannelID: msg.ChannelID, ChannelType: msg.ChannelType,
 			Setting: msg.Setting, FromUID: msg.FromUID, ClientMsgNo: msg.ClientMsgNo, Expire: msg.Expire,
-			Timestamp: int32(msg.ServerTimestampMS / 1000),
-			Payload:   append([]byte(nil), msg.Payload...),
+			Timestamp:           int32(msg.ServerTimestampMS / 1000),
+			Payload:             append([]byte(nil), msg.Payload...),
+			PublicationMetadata: append([]byte(nil), msg.PublicationMetadata...),
 		}
 	}
 	return out
@@ -115,8 +116,9 @@ func ownedMessagesFromChannel(in []channelruntime.Message) []message.SyncedMessa
 			MessageID: msg.MessageID, MessageSeq: msg.MessageSeq, Version: msg.Version, UpdatedAtMS: msg.UpdatedAtMS,
 			ChannelID: msg.ChannelID, ChannelType: msg.ChannelType,
 			Setting: msg.Setting, FromUID: msg.FromUID, ClientMsgNo: msg.ClientMsgNo, Expire: msg.Expire,
-			Timestamp: int32(msg.ServerTimestampMS / 1000),
-			Payload:   msg.Payload,
+			Timestamp:           int32(msg.ServerTimestampMS / 1000),
+			Payload:             msg.Payload,
+			PublicationMetadata: msg.PublicationMetadata,
 		}
 	}
 	return out

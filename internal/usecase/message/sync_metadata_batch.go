@@ -67,11 +67,16 @@ func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChan
 			errs[i] = facts[j].Err
 			continue
 		}
+		membership, found, fbErr := a.fallbackAgentGroupReadMembership(ctx, uid, itemStates[i].authTarget, facts[j].Membership, facts[j].Found)
+		if fbErr != nil {
+			errs[i] = fbErr
+			continue
+		}
 		authQuery := itemStates[i].normalized
 		authQuery.ChannelID = itemStates[i].authTarget.ID
 		authQuery.ChannelType = itemStates[i].authTarget.Type
-		prepared[i], errs[i] = prepareSyncMembership(authQuery, facts[j].Membership, facts[j].Found)
-		itemStates[i].membership = facts[j].Membership
+		prepared[i], errs[i] = prepareSyncMembership(authQuery, membership, found)
+		itemStates[i].membership = membership
 		if errs[i] == nil && !prepared[i].empty {
 			channelKeys = append(channelKeys, keys[j])
 			channelIndexes = append(channelIndexes, i)

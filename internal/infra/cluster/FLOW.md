@@ -129,8 +129,8 @@ management, plugins, diagnostics, and bounded operations observations.
 - Message-update storage maps a narrow usecase port to authoritative Slot operations. Read adapters preserve edit version/time and byte-limited continuation after content growth; committed history and persisted previews retain separate base-read semantics.
 
 The append adapter promotes storage non-submission evidence only with `errors.Is`, never string matching. The closed result remains distinct from a durability receipt and can enter ordinary positive idempotency recovery.
-- Send-policy adapters map narrow user/channel mutations and mixed permission facts to Slot-owned commands and fresh node-batched reads. User policy results omit credentials; message policy stays in the usecase. Scalar/batch reads map stale authority and saturated admission to typed retryables; ingress admission snapshots copy Slot occupancy without altering error text or implying busy occupancy on receiver errors.
-- Non-activating thread summary reads (`ThreadSummaryReader`) adapt persisted cluster summary queries and map transient routing failures to retryable usecase errors.
+- Send-policy adapters map narrow user/channel mutations and mixed permission facts (including authoritative `AgentGroup` member facts) to Slot-owned commands and fresh node-batched reads. User policy results omit credentials; message policy stays in the usecase. Scalar/batch reads map stale authority and saturated admission to typed retryables; ingress admission snapshots copy Slot occupancy without altering error text or implying busy occupancy on receiver errors.
+- Non-activating thread summary reads (`ThreadSummaryReader`) adapt persisted cluster summary queries and map transient routing failures to retryable usecase errors. `ChannelMetadataStore` (`agent_group.go`) and `AgentGroupTailReader` (`agent_group_tail_reader.go`) adapt atomic AgentGroup (12) Slot mutations/reads (invalidating local append metadata cache on committed mutation) and bounded reverse original-committed tail scans (`<= 64` per page) for anti-loop guard rebuilds.
 
 ## Read First
 - [Append adapter](channel_append.go)

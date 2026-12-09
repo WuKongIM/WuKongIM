@@ -66,6 +66,15 @@ type MessageEventAppend struct {
 	Payload []byte
 	// UpdatedAt records when the projection update was created.
 	UpdatedAt int64
+	// WakeUIDs optionally specifies dynamic stream.finish wakeup targets for AgentGroup (12) / t1/12/... streams.
+	WakeUIDs []string
+	// WakeAll optionally requests waking all eligible members on AgentGroup (12) / t1/12/... stream.finish.
+	WakeAll bool
+	// HasWakeFields records whether wake_uids or wake_all was explicitly supplied by the caller
+	// (including empty wake_uids: [] or wake_all: false) so non-finish/non-AgentGroup scopes fail closed.
+	HasWakeFields bool
+	// EntryTrust distinguishes client gateway vs trusted HTTP callers for wake_all authorization.
+	EntryTrust SendEntryTrust
 }
 
 // MessageEventAppendResult reports the durable state after applying an event.
@@ -88,6 +97,8 @@ type MessageEventAppendResult struct {
 	MsgEventSeq uint64
 	// Status is the projected lane status after the append.
 	Status string
+	// Mutated reports whether this exact append call transitioned durable state (false on idempotent replay).
+	Mutated bool
 	// State is the full projected lane state after the append.
 	State MessageEventState
 }
@@ -148,6 +159,10 @@ type MessageEventMeta struct {
 	EventCount int
 	// OpenEventCount is the number of non-finish lanes still open.
 	OpenEventCount int
+	// FinishWakeUIDs carries the final merged AgentGroup stream.finish wake_uids in full summary mode.
+	FinishWakeUIDs []string
+	// FinishWakeAll reports whether the final merged AgentGroup stream.finish requested wake_all in full summary mode.
+	FinishWakeAll bool
 	// Events contains compact per-lane state in event-key order.
 	Events []MessageEventKeyMeta
 }

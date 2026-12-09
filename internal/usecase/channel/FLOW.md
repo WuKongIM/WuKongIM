@@ -53,6 +53,7 @@ It does not own entry protocols, concrete storage, cluster transport, or caches.
 - First allowlist or denylist add may create its derived channel; removal from
   a missing list is a zero-change no-op.
 - Derived thread channels (`ChannelTypeThread = 13`) are rejected across metadata, subscriber, ACL, delete, and send-ban mutations (`rejectThreadChannel`).
+- `ChannelTypeAgentGroup = 12` enforces a hard 1,024-member cap, rejects `large=1`, resolves preset role aliases plus orthogonal overrides (`actor_kind` immutable in-place), projects only `human` members into `user_channel_membership` in `<=128`-UID chunks (skipping `agent` rows), and exposes `UpdateAgentGroupMemberAttributes` and paginated `ListAgentGroupMembersPage`.
 
 - Source-Channel send-ban operations validate canonical person identity and
   reject CMD-derived keys. Channel-info updates preserve an omitted send_ban at

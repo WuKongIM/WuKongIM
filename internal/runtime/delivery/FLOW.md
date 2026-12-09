@@ -39,7 +39,7 @@ It does not select subscribers, append messages, or build gateway packets.
   behind ready siblings. Drained Channel state is removed; retained identities
   are bounded by queue capacity plus workers, never historical Channel count.
 - A failed presence group does not discard successful sibling groups.
-- Transient plans never create offline effects.
+- Transient plans never create offline effects. For `ChannelTypeAgentGroup` (`12`) and derived `t1/12/...` threads, the sender UID is suppressed from `OfflineRecipientsEvent` so self-sent messages do not emit `msg.offline` back to the sender.
 - Duplicate recipient rows intentionally produce duplicate writes and retain
   independent ACK attempt state.
 - Gateway calls the FeedbackHandler directly; protocol frame mapping stays in

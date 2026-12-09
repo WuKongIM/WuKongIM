@@ -49,6 +49,8 @@ const (
 	ReasonSendBan = contract.ReasonSendBan
 	// ReasonSystemBusy means bounded admission is saturated and the send may be retried.
 	ReasonSystemBusy = contract.ReasonSystemBusy
+	// ReasonAgentLoopLimitExceeded means an AgentGroup anti-loop turn or hop limit froze agent sends.
+	ReasonAgentLoopLimitExceeded = contract.ReasonAgentLoopLimitExceeded
 )
 
 // SendResult is the client-facing SEND outcome.

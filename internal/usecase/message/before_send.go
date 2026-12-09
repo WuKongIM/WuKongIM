@@ -98,7 +98,7 @@ func (w *BeforeSendWebhook) check(ctx context.Context, cmd SendCommand, commandC
 		return cmd, ReasonSystemError, nil
 	}
 	// Only fully validated MQTT provenance permits empty input or replacement.
-	allowEmpty := len(cmd.PublicationMetadata) != 0
+	allowEmpty := publication.AllowsEmptyPayload(cmd.PublicationMetadata)
 	if publication.ValidateSend(cmd.PublicationMetadata) != nil || (!allowEmpty && len(cmd.Payload) == 0) || len(cmd.Payload) > w.opts.MaxPayloadBytes {
 		outcome = "invalid_request"
 		return cmd, ReasonInvalidRequest, nil

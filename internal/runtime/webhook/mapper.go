@@ -60,6 +60,24 @@ type MessageResp = messageResp
 // SessionStatusResp exposes the encoded structured session-status shape for callers and tests.
 type SessionStatusResp = sessionStatusResp
 
+type agentLoopLimitResp struct {
+	Event                    string `json:"event"`
+	ChannelID                string `json:"channel_id"`
+	ChannelType              uint8  `json:"channel_type"`
+	ParentChannelID          string `json:"parent_channel_id"`
+	ParentChannelType        uint8  `json:"parent_channel_type"`
+	FromUID                  string `json:"from_uid"`
+	ConsecutiveAgentTurns    uint16 `json:"consecutive_agent_turns"`
+	EffectiveHop             uint16 `json:"effective_hop"`
+	MaxConsecutiveAgentTurns uint16 `json:"max_consecutive_agent_turns"`
+	MaxHopDepth              uint16 `json:"max_hop_depth"`
+	TraceID                  string `json:"trace_id,omitempty"`
+	OccurredAtMS             int64  `json:"occurred_at_ms"`
+}
+
+// AgentLoopLimitResp exposes the encoded agent.loop_limit JSON shape for callers and tests.
+type AgentLoopLimitResp = agentLoopLimitResp
+
 func buildNotifyBody(messages []Message) ([]byte, error) {
 	out := make([]messageResp, 0, len(messages))
 	for _, msg := range messages {
@@ -121,6 +139,23 @@ func buildSessionStatusBody(statuses []SessionStatus) ([]byte, error) {
 		out = append(out, item)
 	}
 	return json.Marshal(out)
+}
+
+func buildAgentLoopLimitBody(alert AgentLoopLimit) ([]byte, error) {
+	return json.Marshal(agentLoopLimitResp{
+		Event:                    EventAgentLoopLimit,
+		ChannelID:                alert.ChannelID,
+		ChannelType:              alert.ChannelType,
+		ParentChannelID:          alert.ParentChannelID,
+		ParentChannelType:        alert.ParentChannelType,
+		FromUID:                  alert.FromUID,
+		ConsecutiveAgentTurns:    alert.ConsecutiveAgentTurns,
+		EffectiveHop:             alert.EffectiveHop,
+		MaxConsecutiveAgentTurns: alert.MaxConsecutiveAgentTurns,
+		MaxHopDepth:              alert.MaxHopDepth,
+		TraceID:                  alert.TraceID,
+		OccurredAtMS:             alert.OccurredAtMS,
+	})
 }
 
 func messageRespFromMessage(msg Message) messageResp {

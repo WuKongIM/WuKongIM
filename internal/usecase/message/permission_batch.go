@@ -48,11 +48,15 @@ func (f *permissionFacts) HasChannelSubscribers(_ context.Context, id string, ki
 	r, err := f.get(PermissionRead{Kind: PermissionReadSubscriberHasAny, ChannelID: id, ChannelType: kind})
 	return r.Value, err
 }
+func (f *permissionFacts) GetAgentGroupMemberAuthoritative(_ context.Context, id string, kind int64, uid string) (metadb.AgentGroupMember, bool, error) {
+	r, err := f.get(PermissionRead{Kind: PermissionReadAgentGroupMember, ChannelID: id, ChannelType: kind, UID: uid})
+	return r.AgentMember, r.Found, err
+}
 
 // checkSendPermissionsBatch collects user, source-Channel and auxiliary facts in
 // one plan, including mixed channel types and explicit-recipient commands.
 func (a *App) checkSendPermissionsBatch(ctx context.Context, items []SendBatchItem, groups []sendBatchPermissionGroup, indexes []int) []sendBatchPermissionOutcome {
-	const maxPlanGroups = 512 // at most six facts per ordinary group, below the 4096 fact cap
+	const maxPlanGroups = 512 // at most seven facts per group (AgentGroup adds 1 member fact), below the 4096 fact cap
 	if len(indexes) > maxPlanGroups {
 		out := make([]sendBatchPermissionOutcome, 0, len(indexes))
 		for start := 0; start < len(indexes); start += maxPlanGroups {
@@ -62,8 +66,8 @@ func (a *App) checkSendPermissionsBatch(ctx context.Context, items []SendBatchIt
 	}
 	planStarted := a.permissionStart()
 	beforeCount := 0
-	reads := make([]PermissionRead, 0, len(indexes)*6)
-	facts := &permissionFacts{indexes: make(map[PermissionRead]int, len(indexes)*6)}
+	reads := make([]PermissionRead, 0, len(indexes)*7)
+	facts := &permissionFacts{indexes: make(map[PermissionRead]int, len(indexes)*7)}
 	add := func(q PermissionRead) {
 		beforeCount++
 		if _, ok := facts.indexes[q]; !ok {
@@ -125,6 +129,9 @@ func (a *App) checkSendPermissionsBatch(ctx context.Context, items []SendBatchIt
 		switch channelType {
 		case channelTypeGroup:
 			common(id, channelType, cmd.FromUID)
+		case channelTypeAgentGroup:
+			common(id, channelType, cmd.FromUID)
+			add(PermissionRead{Kind: PermissionReadAgentGroupMember, ChannelID: id, ChannelType: int64(channelType), UID: cmd.FromUID})
 		case channelTypeVisitors:
 			if cmd.FromUID != id {
 				common(id, channelTypeCustomerService, cmd.FromUID)
@@ -193,6 +200,7 @@ func (a *App) checkSendPermissionsBatch(ctx context.Context, items []SendBatchIt
 	evaluator.permissionBatch = nil
 	evaluator.permissions = facts
 	evaluator.permissionAuthority = facts
+	evaluator.agentGroupMemberReader = facts
 	for i, index := range indexes {
 		if out[i].err != nil {
 			continue

@@ -29,6 +29,9 @@ It does not own message durability, presence, Channel ordering, or crash replay.
    default); when `user.session.status` is explicitly listed in `focus_events`,
    an opt-in bounded pool also delivers structured JSON session status objects
    with disconnect reasons and kick codes.
+4. When `agent.loop_limit` is explicitly listed in `focus_events`, an opt-in
+   bounded pool delivers rate-limited AgentGroup (`12`) and derived Thread
+   (`t1/12/...`) anti-loop soft-freeze JSON alerts.
 
 ## Invariants and Failure Semantics
 

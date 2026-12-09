@@ -78,7 +78,7 @@ func (s *ChannelIdempotencyStore) LookupSend(ctx context.Context, query channela
 	if contentErr != nil {
 		return channelappend.SendResult{}, false, channelappend.ErrAppendFailed
 	}
-	if !same || len(query.PublicationMetadata) != 0 && !bytes.Equal(query.Payload, hit.Message.Payload) {
+	if !same || (len(query.PublicationMetadata) != 0 || len(hit.Message.PublicationMetadata) != 0) && !bytes.Equal(query.Payload, hit.Message.Payload) {
 		return channelappend.SendResult{}, false, nil
 	}
 	// A failed quorum attempt may leave an exact local index entry. Only a

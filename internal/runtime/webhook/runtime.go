@@ -11,10 +11,11 @@ import (
 )
 
 const (
-	webhookNotifyQueue        = "webhook_notify"
-	webhookOfflineQueue       = "webhook_offline"
-	webhookOnlineQueue        = "webhook_online_status"
-	webhookSessionStatusQueue = "webhook_session_status"
+	webhookNotifyQueue         = "webhook_notify"
+	webhookOfflineQueue        = "webhook_offline"
+	webhookOnlineQueue         = "webhook_online_status"
+	webhookSessionStatusQueue  = "webhook_session_status"
+	webhookAgentLoopLimitQueue = "webhook_agent_loop_limit"
 
 	resultAccepted       = "accepted"
 	resultOK             = "ok"
@@ -76,13 +77,14 @@ type Runtime struct {
 	observer Observer
 	focus    map[string]struct{}
 
-	mu            sync.RWMutex
-	state         runtimeState
-	stopCh        chan struct{}
-	notify        *workqueue.BoundedBatchPool[Message]
-	online        *workqueue.BoundedBatchPool[OnlineStatus]
-	sessionStatus *workqueue.BoundedBatchPool[SessionStatus]
-	offline       *workqueue.ShardedMailbox[OfflineMessage]
+	mu             sync.RWMutex
+	state          runtimeState
+	stopCh         chan struct{}
+	notify         *workqueue.BoundedBatchPool[Message]
+	online         *workqueue.BoundedBatchPool[OnlineStatus]
+	sessionStatus  *workqueue.BoundedBatchPool[SessionStatus]
+	agentLoopLimit *workqueue.BoundedBatchPool[AgentLoopLimit]
+	offline        *workqueue.ShardedMailbox[OfflineMessage]
 }
 
 // New creates a webhook runtime. Start opens the queues.
@@ -189,6 +191,28 @@ func (r *Runtime) Start(ctx context.Context) error {
 		}
 	}
 
+	var agentLoopLimit *workqueue.BoundedBatchPool[AgentLoopLimit]
+	if r.enabled(EventAgentLoopLimit) {
+		agentLoopLimit, err = workqueue.NewBoundedBatchPool[AgentLoopLimit](workqueue.BoundedBatchPoolConfig[AgentLoopLimit]{
+			Name:       webhookAgentLoopLimitQueue,
+			Goroutines: r.opts.Goroutines,
+			Task:       goruntimeregistry.TaskWebhookAgentLoopLimit,
+			Workers:    r.opts.Workers,
+			QueueSize:  r.opts.QueueSize,
+			Policy: func(AgentLoopLimit) workqueue.BatchOptions {
+				return workqueue.BatchOptions{MaxItems: 1}
+			},
+		}, r.handleAgentLoopLimitBatch)
+		if err != nil {
+			if sessionStatus != nil {
+				_ = sessionStatus.Close(context.Background())
+			}
+			_ = online.Close(context.Background())
+			_ = notify.Close(context.Background())
+			return err
+		}
+	}
+
 	shards, queueSizePerShard := offlineMailboxSizing(r.opts.QueueSize)
 	offline, err := workqueue.NewShardedMailbox[OfflineMessage](workqueue.ShardedMailboxConfig{
 		Name:              webhookOfflineQueue,
@@ -200,6 +224,9 @@ func (r *Runtime) Start(ctx context.Context) error {
 		BatchMaxItems:     1,
 	}, r.handleOfflineBatch)
 	if err != nil {
+		if agentLoopLimit != nil {
+			_ = agentLoopLimit.Close(context.Background())
+		}
 		if sessionStatus != nil {
 			_ = sessionStatus.Close(context.Background())
 		}
@@ -211,6 +238,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.notify = notify
 	r.online = online
 	r.sessionStatus = sessionStatus
+	r.agentLoopLimit = agentLoopLimit
 	r.offline = offline
 	r.state = runtimeStateStarted
 	return nil
@@ -243,6 +271,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	notify := r.notify
 	online := r.online
 	sessionStatus := r.sessionStatus
+	agentLoopLimit := r.agentLoopLimit
 	offline := r.offline
 	stopCh := r.ensureStopChLocked()
 	r.mu.Unlock()
@@ -251,10 +280,15 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	if sessionStatus != nil {
 		sessionStatusErr = sessionStatus.Close(ctx)
 	}
+	var agentLoopLimitErr error
+	if agentLoopLimit != nil {
+		agentLoopLimitErr = agentLoopLimit.Close(ctx)
+	}
 	err := errors.Join(
 		notify.Close(ctx),
 		online.Close(ctx),
 		sessionStatusErr,
+		agentLoopLimitErr,
 		offline.Close(ctx),
 	)
 
@@ -262,6 +296,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	r.notify = nil
 	r.online = nil
 	r.sessionStatus = nil
+	r.agentLoopLimit = nil
 	r.offline = nil
 	r.state = runtimeStateStopped
 	close(stopCh)
@@ -351,6 +386,26 @@ func (r *Runtime) SessionStatus(ctx context.Context, status SessionStatus) {
 	r.observeAdmission(EventUserSessionStatus, webhookSessionStatusQueue, admissionResult(err), 1, depth, capacity, err)
 }
 
+// AgentLoopLimit admits one opt-in AgentGroup anti-loop soft-freeze alert.
+func (r *Runtime) AgentLoopLimit(ctx context.Context, alert AgentLoopLimit) {
+	if r == nil || !r.enabled(EventAgentLoopLimit) || alert.ChannelID == "" {
+		return
+	}
+
+	r.mu.RLock()
+	agentLoopLimit := r.agentLoopLimit
+	if r.state != runtimeStateStarted || agentLoopLimit == nil {
+		r.mu.RUnlock()
+		r.observeAdmission(EventAgentLoopLimit, webhookAgentLoopLimitQueue, resultClosed, 1, 0, r.opts.QueueSize, nil)
+		return
+	}
+	err := agentLoopLimit.Submit(ctx, alert)
+	depth := agentLoopLimit.QueueDepth()
+	capacity := agentLoopLimit.QueueCapacity()
+	r.mu.RUnlock()
+	r.observeAdmission(EventAgentLoopLimit, webhookAgentLoopLimitQueue, admissionResult(err), 1, depth, capacity, err)
+}
+
 func (r *Runtime) handleNotifyBatch(ctx context.Context, batch []Message) error {
 	body, err := buildNotifyBody(batch)
 	if err != nil {
@@ -378,6 +433,18 @@ func (r *Runtime) handleSessionStatusBatch(ctx context.Context, batch []SessionS
 		return nil
 	}
 	r.sendWithRetry(ctx, EventUserSessionStatus, body, len(batch))
+	return nil
+}
+
+func (r *Runtime) handleAgentLoopLimitBatch(ctx context.Context, batch []AgentLoopLimit) error {
+	for _, alert := range batch {
+		body, err := buildAgentLoopLimitBody(alert)
+		if err != nil {
+			r.observeSend(EventAgentLoopLimit, resultEncodeError, 1, 0, 0, err)
+			continue
+		}
+		r.sendWithRetry(ctx, EventAgentLoopLimit, body, 1)
+	}
 	return nil
 }
 
@@ -436,7 +503,7 @@ func (r *Runtime) enabled(event string) bool {
 	if r == nil {
 		return false
 	}
-	if event == EventUserSessionStatus {
+	if event == EventUserSessionStatus || event == EventAgentLoopLimit {
 		_, ok := r.focus[event]
 		return ok
 	}
@@ -492,6 +559,10 @@ func queueForEvent(event string) string {
 		return webhookOfflineQueue
 	case EventUserOnlineStatus:
 		return webhookOnlineQueue
+	case EventUserSessionStatus:
+		return webhookSessionStatusQueue
+	case EventAgentLoopLimit:
+		return webhookAgentLoopLimitQueue
 	default:
 		return ""
 	}

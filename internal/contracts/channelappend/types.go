@@ -40,6 +40,19 @@ const (
 	ReasonSendBan
 	// ReasonSystemBusy means bounded admission is saturated and the send may be retried.
 	ReasonSystemBusy
+	// ReasonAgentLoopLimitExceeded means an AgentGroup anti-loop turn or hop limit froze agent sends.
+	ReasonAgentLoopLimitExceeded
+)
+
+// SendEntryTrust distinguishes untrusted client-facing gateways from trusted server-side HTTP APIs.
+// It is consumed solely at entry authorization and is never carried across node RPCs.
+type SendEntryTrust uint8
+
+const (
+	// EntryTrustClient marks client-facing entrypoints (WKProto / JSON-RPC gateway).
+	EntryTrustClient SendEntryTrust = iota
+	// EntryTrustTrustedHTTP marks trusted server-to-server HTTP API entrypoints.
+	EntryTrustTrustedHTTP
 )
 
 // CommitMode controls when durable append completes.
@@ -152,6 +165,8 @@ type SendCommand struct {
 	HookDepth int
 	// SkipPluginHooks bypasses Send hook invocation for trusted internal paths.
 	SkipPluginHooks bool
+	// EntryTrust records whether this command arrived via a client gateway or trusted HTTP API.
+	EntryTrust SendEntryTrust
 }
 
 // Clone returns an independent copy of the send command.

@@ -17,6 +17,9 @@ type commitPorts struct {
 	subscriberPageSize         int
 	recipientBatchSize         int
 	observer                   AppendObserver
+	agentGroupStates           AgentGroupStateReader
+	systemUIDs                 AgentGroupSystemChecker
+	agentGroupMetrics          AgentGroupMetricsObserver
 }
 
 func (p commitPorts) hasPostCommitWork() bool {

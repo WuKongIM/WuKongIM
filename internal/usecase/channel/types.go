@@ -6,7 +6,11 @@ import (
 	channelmembers "github.com/WuKongIM/WuKongIM/internal/contracts/channelmembers"
 )
 
-const tempChannelType uint8 = 8
+const (
+	tempChannelType uint8 = 8
+	// ChannelTypeAgentGroup identifies the bounded Multi-Agent workspace channel domain.
+	ChannelTypeAgentGroup uint8 = 12
+)
 
 type memberListKind string
 
@@ -42,6 +46,8 @@ type Info struct {
 	SendBanSet bool
 	// AllowStranger permits stranger sends to person channels when personal whitelist enforcement is enabled.
 	AllowStranger bool
+	// AgentGroupPolicy optionally configures anti-loop guardrails for ChannelTypeAgentGroup (12).
+	AgentGroupPolicy *AgentGroupPolicySpec
 }
 
 // BusinessFlags contains the Manager-editable channel flags.
@@ -64,6 +70,8 @@ type UpsertCommand struct {
 	Reset bool
 	// Subscribers contains legacy subscriber UIDs.
 	Subscribers []string
+	// MemberSpecs carries orthogonal AgentGroup (12) member attributes or preset roles.
+	MemberSpecs []AgentGroupMemberSpec
 }
 
 // SubscriberCommand changes ordinary channel subscribers.
@@ -76,6 +84,8 @@ type SubscriberCommand struct {
 	Reset bool
 	// Subscribers contains legacy subscriber UIDs.
 	Subscribers []string
+	// MemberSpecs carries orthogonal AgentGroup (12) member attributes or preset roles.
+	MemberSpecs []AgentGroupMemberSpec
 }
 
 // SubscriberMutationEvent reports a successful ordinary subscriber-list mutation.

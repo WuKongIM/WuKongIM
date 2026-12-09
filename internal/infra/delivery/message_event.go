@@ -23,20 +23,42 @@ type MessageEvents struct {
 	NodeID   uint64
 }
 
+var _ message.EventNotificationRouteSender = (*MessageEvents)(nil)
+
 func (h *MessageEvents) SendMessageEvent(ctx context.Context, uids []string, event message.MessageEventNotification) error {
+	_, err := h.sendMessageEventInternal(ctx, uids, event, false)
+	return err
+}
+
+// SendMessageEventWithUnrouted delivers a stream event notification to active Presence routes
+// and reports which requested target UIDs had zero active routes (transport-level routing fact;
+// Presence errors fail closed and never report UIDs as unrouted).
+func (h *MessageEvents) SendMessageEventWithUnrouted(ctx context.Context, uids []string, event message.MessageEventNotification) ([]string, error) {
+	return h.sendMessageEventInternal(ctx, uids, event, true)
+}
+
+func (h *MessageEvents) sendMessageEventInternal(ctx context.Context, uids []string, event message.MessageEventNotification, reportUnrouted bool) ([]string, error) {
 	if len(uids) > 128 {
-		return errors.New("stream recipient budget")
+		return nil, errors.New("stream recipient budget")
 	}
 	if len(uids) == 0 {
-		return nil
+		return nil, nil
 	}
 	routes, err := h.Presence.EndpointsByUIDs(ctx, uids)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	owners := make(map[uint64][]onlinedelivery.Route)
+	var unroutedUIDs []string
 	for _, uid := range uids {
-		for _, r := range routes[uid] {
+		uidRoutes := routes[uid]
+		if len(uidRoutes) == 0 {
+			if reportUnrouted {
+				unroutedUIDs = append(unroutedUIDs, uid)
+			}
+			continue
+		}
+		for _, r := range uidRoutes {
 			owners[r.OwnerNodeID] = append(owners[r.OwnerNodeID], onlinedelivery.Route{UID: r.UID, OwnerNodeID: r.OwnerNodeID, OwnerBootID: r.OwnerBootID, OwnerSeq: r.OwnerSeq, SessionID: r.SessionID, DeviceID: r.DeviceID, DeviceFlag: r.DeviceFlag, DeviceLevel: r.DeviceLevel})
 		}
 	}
@@ -66,12 +88,12 @@ func (h *MessageEvents) SendMessageEvent(ctx context.Context, uids []string, eve
 				first = err
 			}
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return unroutedUIDs, ctx.Err()
 			}
 			start = end
 		}
 	}
-	return first
+	return unroutedUIDs, first
 }
 
 // WriteMessageEvents fences each active owner session. Slow/closed sessions

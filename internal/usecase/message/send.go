@@ -12,6 +12,7 @@ import (
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
 )
 
 const (
@@ -21,6 +22,7 @@ const (
 	channelTypeInfo            uint8 = 6
 	channelTypeVisitors        uint8 = 10
 	channelTypeAgent           uint8 = 11
+	channelTypeAgentGroup      uint8 = 12
 	channelTypeThread          uint8 = 13
 
 	// sendBatchPermissionWorkers bounds concurrent authoritative metadata reads
@@ -43,6 +45,9 @@ type sendPermissionScope struct {
 	channelID              string
 	channelType            uint8
 	normalizePersonChannel bool
+	entryTrust             SendEntryTrust
+	hasAgentRouting        bool
+	wakeAll                bool
 }
 
 // sendBatchPermissionGroupKey prevents one item's deadline from becoming the
@@ -908,12 +913,32 @@ func permissionScopeForBatch(cmd SendCommand) (sendPermissionScope, bool) {
 	if cmd.RequestScoped || len(cmd.MessageScopedUIDs) > 0 || (cmd.ChannelType == channelTypeThread && cmd.SyncOnce) {
 		return sendPermissionScope{}, false
 	}
+	var (
+		hasAgentRouting bool
+		wakeAll         bool
+	)
+	if len(cmd.PublicationMetadata) > 0 {
+		routing, ok, err := publication.DecodeAgentRouting(cmd.PublicationMetadata)
+		if err != nil {
+			return sendPermissionScope{}, false
+		}
+		if ok {
+			if cmd.SyncOnce {
+				return sendPermissionScope{}, false
+			}
+			hasAgentRouting = true
+			wakeAll = routing.WakeAll
+		}
+	}
 	return sendPermissionScope{
 		fromUID:                cmd.FromUID,
 		deviceID:               cmd.DeviceID,
 		channelID:              cmd.ChannelID,
 		channelType:            cmd.ChannelType,
 		normalizePersonChannel: cmd.NormalizePersonChannel,
+		entryTrust:             cmd.EntryTrust,
+		hasAgentRouting:        hasAgentRouting,
+		wakeAll:                wakeAll,
 	}, true
 }
 
