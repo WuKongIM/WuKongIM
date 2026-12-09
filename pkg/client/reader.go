@@ -110,7 +110,7 @@ func (c *Client) routeInboundFrameWithPendingAt(f frame.Frame, pending *pendingT
 	case *frame.RecvPacket:
 		if c.cfg.DiscardInboundRecv {
 			if c.cfg.AutoRecvAck {
-				_ = c.writeControlToConn(nil, &frame.RecvackPacket{MessageID: pkt.MessageID, MessageSeq: pkt.MessageSeq}, conn, false)
+				_ = c.writeRecvAckToConn(nil, pkt.MessageID, pkt.MessageSeq, conn, false)
 			}
 			return nil
 		}
@@ -119,7 +119,7 @@ func (c *Client) routeInboundFrameWithPendingAt(f frame.Frame, pending *pendingT
 		}
 		c.enqueueRecv(pkt, conn)
 		if c.cfg.AutoRecvAck {
-			_ = c.writeControlToConn(nil, &frame.RecvackPacket{MessageID: pkt.MessageID, MessageSeq: pkt.MessageSeq}, conn, false)
+			_ = c.writeRecvAckToConn(nil, pkt.MessageID, pkt.MessageSeq, conn, false)
 		}
 		return nil
 	case *frame.PongPacket:

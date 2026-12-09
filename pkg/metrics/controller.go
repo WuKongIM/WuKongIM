@@ -63,6 +63,10 @@ type ControllerMetrics struct {
 	raftStepDepth          prometheus.Gauge
 	raftStepCapacity       prometheus.Gauge
 	raftStepEnqueue        *prometheus.HistogramVec
+	raftStepEnqueueOKOnce  sync.Once
+	raftStepEnqueueOK      prometheus.Observer
+	raftStepEnqueueErrOnce sync.Once
+	raftStepEnqueueErr     prometheus.Observer
 	raftVoters             prometheus.Gauge
 	raftLearners           prometheus.Gauge
 	voterPromotionAttempts *prometheus.CounterVec
@@ -471,7 +475,20 @@ func (m *ControllerMetrics) ObserveControllerRaftStepEnqueue(result string, d ti
 	if m == nil {
 		return
 	}
-	m.raftStepEnqueue.WithLabelValues(result).Observe(d.Seconds())
+	switch result {
+	case "ok":
+		m.raftStepEnqueueOKOnce.Do(func() {
+			m.raftStepEnqueueOK = m.raftStepEnqueue.WithLabelValues("ok")
+		})
+		m.raftStepEnqueueOK.Observe(d.Seconds())
+	case "err":
+		m.raftStepEnqueueErrOnce.Do(func() {
+			m.raftStepEnqueueErr = m.raftStepEnqueue.WithLabelValues("err")
+		})
+		m.raftStepEnqueueErr.Observe(d.Seconds())
+	default:
+		m.raftStepEnqueue.WithLabelValues(result).Observe(d.Seconds())
+	}
 }
 
 // SetControllerRaftMembership records the latest locally observed Controller Raft membership size.

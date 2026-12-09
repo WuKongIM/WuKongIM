@@ -339,3 +339,60 @@ func TestAdapterReturnsErrorWhenEncryptedSessionIsMissingKeys(t *testing.T) {
 		t.Fatal("expected error for missing session keys")
 	}
 }
+
+func TestAdapterEncodeOwnedEncryptsRecvPacketWithoutMutatingInput(t *testing.T) {
+	adapter := adapterpkg.New()
+	sess := testkit.NewProtocolSession()
+	keys := wkprotoenc.SessionKeys{
+		AESKey: []byte("1234567890abcdef"),
+		AESIV:  []byte("abcdef1234567890"),
+	}
+	sessionCrypto, err := wkprotoenc.NewSessionCrypto(keys)
+	if err != nil {
+		t.Fatalf("NewSessionCrypto() error = %v", err)
+	}
+	sess.SetValue(gateway.SessionValueProtocolVersion, uint8(frame.LatestVersion))
+	sess.SetValue(gateway.SessionValueEncryptionEnabled, true)
+	sess.SetValue(gateway.SessionValueAESKey, keys.AESKey)
+	sess.SetValue(gateway.SessionValueAESIV, keys.AESIV)
+	sess.SetValue(gateway.SessionValueCrypto, sessionCrypto)
+
+	original := &frame.RecvPacket{
+		MessageID:   42,
+		MessageSeq:  9,
+		ClientMsgNo: "cmsg-owned",
+		Timestamp:   1700000000,
+		FromUID:     "sender-1",
+		ChannelID:   "group-1",
+		ChannelType: frame.ChannelTypeGroup,
+		Payload:     []byte("hello-owned-encrypted-recv"),
+	}
+
+	want, err := adapter.Encode(sess, original, session.OutboundMeta{})
+	if err != nil {
+		t.Fatalf("Encode() error = %v", err)
+	}
+	got, releaser, err := adapter.EncodeOwned(sess, original, session.OutboundMeta{})
+	if err != nil {
+		t.Fatalf("EncodeOwned() error = %v", err)
+	}
+	if releaser == nil {
+		t.Fatal("EncodeOwned() returned nil releaser")
+	}
+	gotCopy := append([]byte(nil), got...)
+	releaser.ReleasePayload()
+
+	if string(gotCopy) != string(want) {
+		t.Fatalf("EncodeOwned() wire bytes differ from Encode(): got %x, want %x", gotCopy, want)
+	}
+	if string(original.Payload) != "hello-owned-encrypted-recv" || original.MsgKey != "" {
+		t.Fatalf("EncodeOwned() mutated caller RecvPacket: payload=%q msgKey=%q", original.Payload, original.MsgKey)
+	}
+
+	missingKeySess := testkit.NewProtocolSession()
+	missingKeySess.SetValue(gateway.SessionValueProtocolVersion, uint8(frame.LatestVersion))
+	missingKeySess.SetValue(gateway.SessionValueEncryptionEnabled, true)
+	if _, badReleaser, err := adapter.EncodeOwned(missingKeySess, original, session.OutboundMeta{}); err == nil || badReleaser != nil {
+		t.Fatalf("EncodeOwned(missing keys) = (releaser=%v, err=%v), want (nil, error)", badReleaser, err)
+	}
+}

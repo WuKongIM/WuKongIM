@@ -83,19 +83,24 @@ type Frame struct {
 // EncodeHeader serializes header as a fixed 24-byte big-endian prefix.
 func EncodeHeader(header Header) [HeaderSize]byte {
 	var encoded [HeaderSize]byte
-	binary.BigEndian.PutUint16(encoded[headerMagicOffset:], Magic)
-	encoded[headerVersionOffset] = Version
-	if header.Kind == core.FrameKindRPCBudgetRequest || header.Kind == core.FrameKindRPCCancel {
-		encoded[headerVersionOffset] = BudgetVersion
-	}
-	encoded[headerFlagsOffset] = 0
-	encoded[headerKindOffset] = uint8(header.Kind)
-	encoded[headerPriorityOffset] = uint8(header.Priority)
-	binary.BigEndian.PutUint16(encoded[headerServiceIDOffset:], header.ServiceID)
-	binary.BigEndian.PutUint64(encoded[headerRequestIDOffset:], header.RequestID)
-	binary.BigEndian.PutUint32(encoded[headerBodyLenOffset:], header.BodyLen)
-	binary.BigEndian.PutUint32(encoded[headerReservedOffset:], header.BudgetMillis)
+	EncodeHeaderInto(&encoded, header)
 	return encoded
+}
+
+// EncodeHeaderInto serializes header into caller-owned dst without allocating.
+func EncodeHeaderInto(dst *[HeaderSize]byte, header Header) {
+	binary.BigEndian.PutUint16(dst[headerMagicOffset:], Magic)
+	dst[headerVersionOffset] = Version
+	if header.Kind == core.FrameKindRPCBudgetRequest || header.Kind == core.FrameKindRPCCancel {
+		dst[headerVersionOffset] = BudgetVersion
+	}
+	dst[headerFlagsOffset] = 0
+	dst[headerKindOffset] = uint8(header.Kind)
+	dst[headerPriorityOffset] = uint8(header.Priority)
+	binary.BigEndian.PutUint16(dst[headerServiceIDOffset:], header.ServiceID)
+	binary.BigEndian.PutUint64(dst[headerRequestIDOffset:], header.RequestID)
+	binary.BigEndian.PutUint32(dst[headerBodyLenOffset:], header.BodyLen)
+	binary.BigEndian.PutUint32(dst[headerReservedOffset:], header.BudgetMillis)
 }
 
 // DecodeHeader validates and decodes a fixed transport wire header.

@@ -24,7 +24,188 @@ const (
 	defaultRuntimeRetryBackoff    = 5 * time.Millisecond
 	defaultRuntimeRetryMaxBackoff = 100 * time.Millisecond
 	runtimeAckExpiryInterval      = time.Second
+
+	inlineOwnerBuckets       = 8
+	inlineOfflineDedupLimit  = 512
+	inlineOfflineDedupSlots  = 1024
+	inlineOwnerPushDupLimit  = 256
+	inlineOwnerPushDupSlots  = 512
+	maxPooledOwnerPushRoutes = 512
 )
+
+type ownerRouteBucket struct {
+	nodeID uint64
+	count  int
+	offset int
+}
+
+type offlineDedupScratch struct {
+	hashes   [inlineOfflineDedupSlots]uint64
+	slots    [inlineOfflineDedupSlots]uint16
+	used     []uint16
+	overflow map[string]struct{}
+}
+
+var offlineDedupPool = sync.Pool{
+	New: func() any {
+		return &offlineDedupScratch{used: make([]uint16, 0, 64)}
+	},
+}
+
+func (s *offlineDedupScratch) reset() {
+	for _, pos := range s.used {
+		s.slots[pos] = 0
+	}
+	s.used = s.used[:0]
+	if s.overflow != nil {
+		clear(s.overflow)
+		s.overflow = nil
+	}
+}
+
+func (s *offlineDedupScratch) add(uid string, offline []string) bool {
+	if s.overflow != nil {
+		if _, exists := s.overflow[uid]; exists {
+			return false
+		}
+		s.overflow[uid] = struct{}{}
+		return true
+	}
+	if len(offline) >= inlineOfflineDedupLimit {
+		overflow := make(map[string]struct{}, len(offline)+16)
+		for _, existing := range offline {
+			overflow[existing] = struct{}{}
+		}
+		s.overflow = overflow
+		if _, exists := overflow[uid]; exists {
+			return false
+		}
+		overflow[uid] = struct{}{}
+		return true
+	}
+	hash := hashDeliveryString64(uid)
+	pos := uint16(hash & (inlineOfflineDedupSlots - 1))
+	for {
+		entry := s.slots[pos]
+		if entry == 0 {
+			s.hashes[pos] = hash
+			s.slots[pos] = uint16(len(offline) + 1)
+			s.used = append(s.used, pos)
+			return true
+		}
+		if s.hashes[pos] == hash && offline[entry-1] == uid {
+			return false
+		}
+		pos = (pos + 1) & (inlineOfflineDedupSlots - 1)
+	}
+}
+
+type ownerPushScratch struct {
+	pendings        []PendingRecvAck
+	duplicates      []bool
+	acceptedIndexes []int
+	tokens          []AckBindToken
+	dupSlots        [inlineOwnerPushDupSlots]uint16
+	dupUsed         []uint16
+}
+
+var ownerPushScratchPool = sync.Pool{
+	New: func() any {
+		return &ownerPushScratch{
+			dupUsed: make([]uint16, 0, 64),
+		}
+	},
+}
+
+func getOwnerPushScratch(n int) *ownerPushScratch {
+	s := ownerPushScratchPool.Get().(*ownerPushScratch)
+	if cap(s.pendings) < n {
+		s.pendings = make([]PendingRecvAck, n)
+	} else {
+		s.pendings = s.pendings[:n]
+	}
+	if cap(s.duplicates) < n {
+		s.duplicates = make([]bool, n)
+	} else {
+		s.duplicates = s.duplicates[:n]
+	}
+	if cap(s.tokens) < n {
+		s.tokens = make([]AckBindToken, n)
+	} else {
+		s.tokens = s.tokens[:n]
+	}
+	if cap(s.acceptedIndexes) < n {
+		s.acceptedIndexes = make([]int, 0, n)
+	} else {
+		s.acceptedIndexes = s.acceptedIndexes[:0]
+	}
+	return s
+}
+
+func putOwnerPushScratch(s *ownerPushScratch) {
+	if s == nil {
+		return
+	}
+	for _, pos := range s.dupUsed {
+		s.dupSlots[pos] = 0
+	}
+	s.dupUsed = s.dupUsed[:0]
+	if cap(s.pendings) > maxPooledOwnerPushRoutes {
+		s.pendings = nil
+		s.duplicates = nil
+		s.acceptedIndexes = nil
+		s.tokens = nil
+		ownerPushScratchPool.Put(s)
+		return
+	}
+	clear(s.pendings)
+	clear(s.duplicates)
+	clear(s.tokens)
+	s.pendings = s.pendings[:0]
+	s.duplicates = s.duplicates[:0]
+	s.acceptedIndexes = s.acceptedIndexes[:0]
+	s.tokens = s.tokens[:0]
+	ownerPushScratchPool.Put(s)
+}
+
+func (s *ownerPushScratch) markDuplicate(index int, uid string, sessionID uint64, pendings []PendingRecvAck) bool {
+	hash := hashDeliverySessionUID64(sessionID, uid)
+	pos := uint16(hash & (inlineOwnerPushDupSlots - 1))
+	for {
+		entry := s.dupSlots[pos]
+		if entry == 0 {
+			s.dupSlots[pos] = uint16(index + 1)
+			s.dupUsed = append(s.dupUsed, pos)
+			return false
+		}
+		existing := pendings[entry-1]
+		if existing.SessionID == sessionID && existing.UID == uid {
+			return true
+		}
+		pos = (pos + 1) & (inlineOwnerPushDupSlots - 1)
+	}
+}
+
+func hashDeliveryString64(value string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	hash := uint64(offset64)
+	for i := 0; i < len(value); i++ {
+		hash ^= uint64(value[i])
+		hash *= prime64
+	}
+	return hash
+}
+
+func hashDeliverySessionUID64(sessionID uint64, uid string) uint64 {
+	const prime64 = 1099511628211
+	hash := hashDeliveryString64(uid)
+	hash ^= sessionID
+	hash *= prime64
+	return hash ^ (hash >> 32)
+}
 
 var (
 	// ErrRuntimeClosed reports that Online Delivery is not accepting work.
@@ -522,14 +703,22 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		return newPlanFailure(PlanFailurePhasePresence, plan, 0, 0, ErrPresenceResolverUnavailable)
 	}
 	resolved := r.presence.EndpointsByTargets(ctx, plan.Targets)
-	grouped := make(map[uint64][]onlinedelivery.Route)
-	groupedSamples := make(map[uint64][]PlanFailureSample)
-	ownerOrder := make([]uint64, 0)
+	var inlineOwners [inlineOwnerBuckets]ownerRouteBucket
+	inlineOwnerCount := 0
+	var overflowOwners []ownerRouteBucket
+	var ownerOverflow map[uint64]int
+	totalRoutes := 0
 	var firstErr error
 	var offline []string
-	var seenOffline map[string]struct{}
+	var offlineDedup *offlineDedupScratch
+	var offlineSelfSuppressUID string
 	if plan.Mode == onlinedelivery.ModeDurable && r.offlineRecipientsObserver != nil {
-		seenOffline = make(map[string]struct{}, plan.RecipientCount())
+		offlineDedup = offlineDedupPool.Get().(*offlineDedupScratch)
+		offlineSelfSuppressUID = agentGroupOfflineSelfSuppressUID(plan)
+		defer func() {
+			offlineDedup.reset()
+			offlineDedupPool.Put(offlineDedup)
+		}()
 	}
 	for i, target := range plan.Targets {
 		if i >= len(resolved) {
@@ -544,64 +733,235 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			}
 			continue
 		}
-		if seenOffline != nil {
-			offline = appendOfflineUIDs(offline, seenOffline, target, resolved[i].Routes, agentGroupOfflineSelfSuppressUID(plan))
+		routes := resolved[i].Routes
+		if offlineDedup != nil {
+			offline = appendOfflineUIDs(offline, offlineDedup, target, routes, plan.RecipientCount(), offlineSelfSuppressUID)
+		}
+		for _, route := range routes {
+			if route.OwnerNodeID == 0 || suppressSenderRoute(plan, route) {
+				continue
+			}
+			totalRoutes++
+			if ownerOverflow != nil {
+				if idx, ok := ownerOverflow[route.OwnerNodeID]; ok {
+					overflowOwners[idx].count++
+					continue
+				}
+				ownerOverflow[route.OwnerNodeID] = len(overflowOwners)
+				overflowOwners = append(overflowOwners, ownerRouteBucket{nodeID: route.OwnerNodeID, count: 1})
+				continue
+			}
+			ownerIdx := -1
+			for idx := 0; idx < inlineOwnerCount; idx++ {
+				if inlineOwners[idx].nodeID == route.OwnerNodeID {
+					ownerIdx = idx
+					break
+				}
+			}
+			if ownerIdx >= 0 {
+				inlineOwners[ownerIdx].count++
+				continue
+			}
+			if inlineOwnerCount < len(inlineOwners) {
+				inlineOwners[inlineOwnerCount] = ownerRouteBucket{nodeID: route.OwnerNodeID, count: 1}
+				inlineOwnerCount++
+				continue
+			}
+			overflowOwners = make([]ownerRouteBucket, inlineOwnerCount+1, inlineOwnerCount*2)
+			copy(overflowOwners, inlineOwners[:inlineOwnerCount])
+			overflowOwners[inlineOwnerCount] = ownerRouteBucket{nodeID: route.OwnerNodeID, count: 1}
+			ownerOverflow = make(map[uint64]int, len(overflowOwners)*2)
+			for idx := range overflowOwners {
+				ownerOverflow[overflowOwners[idx].nodeID] = idx
+			}
+		}
+	}
+	r.notifyOfflineSafely(ctx, plan, offline)
+	if totalRoutes == 0 {
+		return firstErr
+	}
+
+	if ownerOverflow == nil && inlineOwnerCount == 1 {
+		bucket := inlineOwners[0]
+		var routes []onlinedelivery.Route
+		if len(plan.Targets) == 1 && len(resolved) > 0 && resolved[0].Err == nil && totalRoutes == len(resolved[0].Routes) {
+			routes = resolved[0].Routes[:totalRoutes:totalRoutes]
+		} else {
+			routes = make([]onlinedelivery.Route, 0, totalRoutes)
+			for i := range plan.Targets {
+				if i >= len(resolved) || resolved[i].Err != nil {
+					continue
+				}
+				for _, route := range resolved[i].Routes {
+					if route.OwnerNodeID == 0 || suppressSenderRoute(plan, route) {
+						continue
+					}
+					routes = append(routes, route)
+				}
+			}
+		}
+		if sample := r.runOwnerBatches(ctx, plan, resolved, bucket.nodeID, routes); sample.Err != nil && firstErr == nil {
+			firstErr = &planFailureError{sample: sample}
+		}
+		return firstErr
+	}
+
+	var multiOwners []ownerRouteBucket
+	if ownerOverflow != nil {
+		multiOwners = overflowOwners
+	} else {
+		multiOwners = make([]ownerRouteBucket, inlineOwnerCount)
+		copy(multiOwners, inlineOwners[:inlineOwnerCount])
+	}
+	routeBacking := make([]onlinedelivery.Route, totalRoutes)
+	nextOffset := 0
+	for idx := range multiOwners {
+		multiOwners[idx].offset = nextOffset
+		nextOffset += multiOwners[idx].count
+	}
+	var cursorStack [inlineOwnerBuckets]int
+	var cursors []int
+	if len(multiOwners) <= len(cursorStack) {
+		cursors = cursorStack[:len(multiOwners)]
+	} else {
+		cursors = make([]int, len(multiOwners))
+	}
+	for idx := range multiOwners {
+		cursors[idx] = multiOwners[idx].offset
+	}
+	for i := range plan.Targets {
+		if i >= len(resolved) || resolved[i].Err != nil {
+			continue
 		}
 		for _, route := range resolved[i].Routes {
 			if route.OwnerNodeID == 0 || suppressSenderRoute(plan, route) {
 				continue
 			}
-			if _, ok := grouped[route.OwnerNodeID]; !ok {
-				ownerOrder = append(ownerOrder, route.OwnerNodeID)
-			}
-			grouped[route.OwnerNodeID] = append(grouped[route.OwnerNodeID], route)
-			groupedSamples[route.OwnerNodeID] = append(groupedSamples[route.OwnerNodeID], PlanFailureSample{
-				Phase:        PlanFailurePhaseOwnerPush,
-				RecipientUID: route.UID,
-				Target:       target.Target,
-				OwnerNodeID:  route.OwnerNodeID,
-			})
-		}
-	}
-	r.notifyOfflineSafely(ctx, plan, offline)
-	ownerFailures := make([]PlanFailureSample, len(ownerOrder))
-	runOwner := func(index int) {
-		ownerNodeID := ownerOrder[index]
-		routes := grouped[ownerNodeID]
-		samples := groupedSamples[ownerNodeID]
-		for start := 0; start < len(routes); start += r.ownerPushBatchSize {
-			end := start + r.ownerPushBatchSize
-			if end > len(routes) {
-				end = len(routes)
-			}
-			failedRoute, err := r.pushWithRetry(ctx, onlinedelivery.OwnerPush{
-				OwnerNodeID: ownerNodeID,
-				Event:       plan.Event,
-				Routes:      routes[start:end],
-			})
-			if err != nil && ownerFailures[index].Err == nil {
-				sample := samples[start]
-				for offset, route := range routes[start:end] {
-					if route == failedRoute {
-						sample = samples[start+offset]
+			ownerIdx := 0
+			if ownerOverflow != nil {
+				ownerIdx = ownerOverflow[route.OwnerNodeID]
+			} else {
+				for idx := range multiOwners {
+					if multiOwners[idx].nodeID == route.OwnerNodeID {
+						ownerIdx = idx
 						break
 					}
 				}
-				sample.Err = err
-				ownerFailures[index] = sample
 			}
-			if err != nil && ctx.Err() != nil {
-				return
-			}
+			pos := cursors[ownerIdx]
+			routeBacking[pos] = route
+			cursors[ownerIdx] = pos + 1
 		}
 	}
-	runBoundedRuntime(r.goroutines, len(ownerOrder), r.ownerConcurrency, runOwner)
+	return r.runMultiOwnerBatches(ctx, plan, resolved, multiOwners, routeBacking, firstErr)
+}
+
+func (r *Runtime) runMultiOwnerBatches(
+	ctx context.Context,
+	plan onlinedelivery.RecipientDeliveryPlan,
+	resolved []TargetPresenceResult,
+	owners []ownerRouteBucket,
+	routeBacking []onlinedelivery.Route,
+	firstErr error,
+) error {
+	ownerFailures := make([]PlanFailureSample, len(owners))
+	runOwner := func(index int) {
+		bucket := owners[index]
+		routes := routeBacking[bucket.offset : bucket.offset+bucket.count]
+		if sample := r.runOwnerBatches(ctx, plan, resolved, bucket.nodeID, routes); sample.Err != nil {
+			ownerFailures[index] = sample
+		}
+	}
+	runBoundedRuntime(r.goroutines, len(owners), r.ownerConcurrency, runOwner)
 	for _, sample := range ownerFailures {
 		if sample.Err != nil && firstErr == nil {
 			firstErr = &planFailureError{sample: sample}
 		}
 	}
 	return firstErr
+}
+
+func (r *Runtime) runOwnerBatches(
+	ctx context.Context,
+	plan onlinedelivery.RecipientDeliveryPlan,
+	resolved []TargetPresenceResult,
+	ownerNodeID uint64,
+	routes []onlinedelivery.Route,
+) PlanFailureSample {
+	var firstFailure PlanFailureSample
+	for start := 0; start < len(routes); start += r.ownerPushBatchSize {
+		end := start + r.ownerPushBatchSize
+		if end > len(routes) {
+			end = len(routes)
+		}
+		batch := routes[start:end]
+		failedRoute, err := r.pushWithRetry(ctx, onlinedelivery.OwnerPush{
+			OwnerNodeID: ownerNodeID,
+			Event:       plan.Event,
+			Routes:      batch,
+		})
+		if err != nil && firstFailure.Err == nil {
+			firstFailure = buildOwnerPushFailureSample(plan, resolved, ownerNodeID, start, batch, failedRoute, err)
+		}
+		if err != nil && ctx.Err() != nil {
+			return firstFailure
+		}
+	}
+	return firstFailure
+}
+
+// buildOwnerPushFailureSample reconstructs the exact PlanFailureSample lazily
+// on error, avoiding per-route PlanFailureSample allocation on the happy path.
+func buildOwnerPushFailureSample(
+	plan onlinedelivery.RecipientDeliveryPlan,
+	resolved []TargetPresenceResult,
+	ownerNodeID uint64,
+	batchStart int,
+	batch []onlinedelivery.Route,
+	failedRoute onlinedelivery.Route,
+	err error,
+) PlanFailureSample {
+	failedOffset := 0
+	for offset, route := range batch {
+		if route == failedRoute {
+			failedOffset = offset
+			break
+		}
+	}
+	targetOccurrence := batchStart + failedOffset
+	occurrence := 0
+	for i, target := range plan.Targets {
+		if i >= len(resolved) || resolved[i].Err != nil {
+			continue
+		}
+		for _, route := range resolved[i].Routes {
+			if route.OwnerNodeID == 0 || suppressSenderRoute(plan, route) {
+				continue
+			}
+			if route.OwnerNodeID != ownerNodeID {
+				continue
+			}
+			if occurrence == targetOccurrence {
+				return PlanFailureSample{
+					Phase:        PlanFailurePhaseOwnerPush,
+					RecipientUID: route.UID,
+					Target:       target.Target,
+					OwnerNodeID:  route.OwnerNodeID,
+					Err:          err,
+				}
+			}
+			occurrence++
+		}
+	}
+	sample := PlanFailureSample{
+		Phase:       PlanFailurePhaseOwnerPush,
+		OwnerNodeID: ownerNodeID,
+		Err:         err,
+	}
+	if len(batch) > 0 {
+		sample.RecipientUID = batch[failedOffset].UID
+	}
+	return sample
 }
 
 type planFailureError struct {
@@ -757,6 +1117,7 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 	var recoveryPending []PendingRecvAck
 	var recoveryTokens []AckBindToken
 	var failure OwnerPushFailureSample
+	var scratch *ownerPushScratch
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			for i := range recoveryPending {
@@ -770,15 +1131,21 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 				failure = OwnerPushFailureSample{Err: err, Route: push.Routes[0]}
 			}
 		}
+		putOwnerPushScratch(scratch)
 		r.observeOwnerPushResult(push, result, err, failure, started)
 	}()
 	if r.localNodeID == 0 || push.OwnerNodeID == 0 || push.OwnerNodeID != r.localNodeID {
 		return onlinedelivery.OwnerPushResult{}, ErrOwnerPushNotLocal
 	}
 	r.expirePendingAcksIfDue()
-	pendings := make([]PendingRecvAck, len(push.Routes))
-	duplicates := make([]bool, len(push.Routes))
-	seen := make(map[ackMessageKey]struct{}, len(push.Routes))
+	routeCount := len(push.Routes)
+	scratch = getOwnerPushScratch(routeCount)
+	pendings := scratch.pendings
+	duplicates := scratch.duplicates
+	var seenOverflow map[ackMessageKey]struct{}
+	if routeCount > inlineOwnerPushDupLimit {
+		seenOverflow = make(map[ackMessageKey]struct{}, routeCount)
+	}
 	for i, route := range push.Routes {
 		if route.UID == "" || route.SessionID == 0 || route.OwnerNodeID != push.OwnerNodeID || push.Event.MessageID == 0 {
 			continue
@@ -788,14 +1155,24 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 			MessageID: push.Event.MessageID, MessageSeq: push.Event.MessageSeq,
 			ChannelID: push.Event.ChannelID, ChannelType: push.Event.ChannelType,
 		}
-		key := ackMessageKey{uid: route.UID, sessionID: route.SessionID, messageID: push.Event.MessageID}
-		_, duplicates[i] = seen[key]
-		seen[key] = struct{}{}
+		if routeCount <= 1 {
+			continue
+		}
+		if seenOverflow != nil {
+			key := ackMessageKey{uid: route.UID, sessionID: route.SessionID, messageID: push.Event.MessageID}
+			_, duplicates[i] = seenOverflow[key]
+			seenOverflow[key] = struct{}{}
+		} else {
+			duplicates[i] = scratch.markDuplicate(i, route.UID, route.SessionID, pendings)
+		}
 	}
-	bind := r.bindPendingAckBatch(pendings)
+	bind := r.bindPendingAckBatchInto(pendings, scratch.tokens)
 	recoveryPending = pendings
 	recoveryTokens = bind.Tokens
-	acceptedIndexes := make([]int, 0, bind.Bound)
+	acceptedIndexes := scratch.acceptedIndexes
+	if bind.Bound > 0 {
+		result.Accepted = make([]onlinedelivery.Route, 0, bind.Bound)
+	}
 	rollbackCount := 0
 	for i, route := range push.Routes {
 		if err := ctx.Err(); err != nil {
@@ -954,10 +1331,10 @@ func (r *Runtime) bindPendingAckResult(pending PendingRecvAck) AckBindResult {
 	return result
 }
 
-func (r *Runtime) bindPendingAckBatch(pending []PendingRecvAck) AckBindBatchResult {
+func (r *Runtime) bindPendingAckBatchInto(pending []PendingRecvAck, tokens []AckBindToken) AckBindBatchResult {
 	started := time.Now()
 	r.ackMu.Lock()
-	result := r.acks.BindBatch(pending)
+	result := r.acks.bindBatchInto(pending, tokens)
 	label := DeliveryAckResultRejected
 	if result.Bound > 0 {
 		label = DeliveryAckResultOK
@@ -1114,7 +1491,7 @@ func (r *Runtime) notifyOfflineSafely(ctx context.Context, plan onlinedelivery.R
 	}()
 	r.offlineRecipientsObserver.ObserveOfflineRecipients(ctx, OfflineRecipientsEvent{
 		Event: plan.Event,
-		UIDs:  append([]string(nil), uids...),
+		UIDs:  uids[:len(uids):len(uids)],
 	})
 }
 
@@ -1134,7 +1511,45 @@ func agentGroupOfflineSelfSuppressUID(plan onlinedelivery.RecipientDeliveryPlan)
 	return ""
 }
 
-func appendOfflineUIDs(out []string, seen map[string]struct{}, target onlinedelivery.RecipientTargetBatch, routes []onlinedelivery.Route, suppressFromUID string) []string {
+func appendOfflineUIDs(out []string, seen *offlineDedupScratch, target onlinedelivery.RecipientTargetBatch, routes []onlinedelivery.Route, maxOffline int, suppressFromUID string) []string {
+	if len(routes) == 0 {
+		for _, recipient := range target.Recipients {
+			if suppressFromUID != "" && recipient.UID == suppressFromUID {
+				continue
+			}
+			if seen.add(recipient.UID, out) {
+				if out == nil {
+					out = make([]string, 0, maxOffline)
+				}
+				out = append(out, recipient.UID)
+			}
+		}
+		return out
+	}
+	if len(routes) <= 8 {
+		for _, recipient := range target.Recipients {
+			if suppressFromUID != "" && recipient.UID == suppressFromUID {
+				continue
+			}
+			isOnline := false
+			for _, route := range routes {
+				if route.UID == recipient.UID {
+					isOnline = true
+					break
+				}
+			}
+			if isOnline {
+				continue
+			}
+			if seen.add(recipient.UID, out) {
+				if out == nil {
+					out = make([]string, 0, maxOffline)
+				}
+				out = append(out, recipient.UID)
+			}
+		}
+		return out
+	}
 	online := make(map[string]struct{}, len(routes))
 	for _, route := range routes {
 		online[route.UID] = struct{}{}
@@ -1146,11 +1561,12 @@ func appendOfflineUIDs(out []string, seen map[string]struct{}, target onlinedeli
 		if _, ok := online[recipient.UID]; ok {
 			continue
 		}
-		if _, ok := seen[recipient.UID]; ok {
-			continue
+		if seen.add(recipient.UID, out) {
+			if out == nil {
+				out = make([]string, 0, maxOffline)
+			}
+			out = append(out, recipient.UID)
 		}
-		seen[recipient.UID] = struct{}{}
-		out = append(out, recipient.UID)
 	}
 	return out
 }

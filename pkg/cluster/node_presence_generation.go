@@ -299,6 +299,12 @@ func (n *Node) presenceController() (uint64, presenceController, error) {
 }
 
 func (n *Node) publishPresenceSnapshot(snapshot control.Snapshot) {
+	if old := n.presenceRead.Load(); old != nil && old.revision > snapshot.Revision {
+		return
+	}
+	if old := n.presenceRead.Load(); old != nil && old.revision == snapshot.Revision && presenceViewMatchesSnapshot(old, snapshot) {
+		return
+	}
 	view := &presenceReadView{revision: snapshot.Revision}
 	if snapshot.Presence != nil && snapshot.HashSlots.Count > 0 {
 		view.generations = make([]controller.PresenceGeneration, int(snapshot.HashSlots.Count))
@@ -323,6 +329,49 @@ func (n *Node) publishPresenceSnapshot(snapshot control.Snapshot) {
 			return
 		}
 	}
+}
+
+func presenceViewMatchesSnapshot(view *presenceReadView, snapshot control.Snapshot) bool {
+	if snapshot.Presence == nil || snapshot.HashSlots.Count == 0 {
+		return !view.ready && view.epoch == 0 && view.rosterRevision == 0 && len(view.generations) == 0 && len(view.owners.Owners) == 0
+	}
+	if len(view.generations) != int(snapshot.HashSlots.Count) ||
+		view.rosterRevision != snapshot.Presence.RosterRevision ||
+		view.epoch != snapshot.Presence.OwnerSet.Epoch ||
+		view.owners.Epoch != snapshot.Presence.OwnerSet.Epoch ||
+		len(view.owners.Owners) != len(snapshot.Presence.OwnerSet.Owners) {
+		return false
+	}
+	ready := snapshot.PresenceRosterCurrent && view.rosterRevision > 0 && view.rosterRevision <= view.epoch && !snapshot.Maintenance
+	for i := range view.owners.Owners {
+		if view.owners.Owners[i] != snapshot.Presence.OwnerSet.Owners[i] {
+			return false
+		}
+	}
+	matched := 0
+	for _, generation := range snapshot.Presence.Generations {
+		slot := int(generation.Fence.HashSlot)
+		if slot >= len(view.generations) {
+			ready = false
+			continue
+		}
+		if view.generations[slot] != generation {
+			return false
+		}
+		if generation != (controller.PresenceGeneration{}) {
+			matched++
+		}
+	}
+	if view.ready != ready {
+		return false
+	}
+	nonZero := 0
+	for i := range view.generations {
+		if view.generations[i] != (controller.PresenceGeneration{}) {
+			nonZero++
+		}
+	}
+	return nonZero == matched
 }
 func (n *Node) refreshPresenceRead(ctx context.Context) {
 	st, err := n.LocalState(ctx)
@@ -501,24 +550,39 @@ func (n *Node) publishPresenceCutAt(hashSlot uint16, cut controller.PresenceGene
 	n.mu.RLock()
 	count := n.controlSnapshot.HashSlots.Count
 	n.mu.RUnlock()
-	if count == 0 {
+	slot := int(hashSlot)
+	if count == 0 || slot >= int(count) {
 		return
 	}
 	for {
 		old := n.presenceRead.Load()
-		if old != nil && old.revision > cut.Revision {
-			return
+		if old != nil {
+			if old.revision > cut.Revision {
+				return
+			}
+			if old.epoch == cut.OwnerSet.Epoch && slot < len(old.generations) {
+				if old.generations[slot].Generation > cut.Generation.Generation {
+					return
+				}
+				if old.revision == cut.Revision && old.rosterRevision == cut.RosterRevision &&
+					old.ready && old.generations[slot] == cut.Generation &&
+					old.owners.Epoch == cut.OwnerSet.Epoch && len(old.owners.Owners) == len(cut.OwnerSet.Owners) {
+					sameOwners := true
+					for i := range old.owners.Owners {
+						if old.owners.Owners[i] != cut.OwnerSet.Owners[i] {
+							sameOwners = false
+							break
+						}
+					}
+					if sameOwners {
+						return
+					}
+				}
+			}
 		}
 		view := &presenceReadView{rosterRevision: cut.RosterRevision, revision: cut.Revision, epoch: cut.OwnerSet.Epoch, owners: cut.OwnerSet.Clone(), ready: true, generations: make([]controller.PresenceGeneration, int(count))}
 		if old != nil && old.epoch == view.epoch {
 			copy(view.generations, old.generations)
-		}
-		slot := int(hashSlot)
-		if slot >= len(view.generations) {
-			return
-		}
-		if view.generations[slot].Generation > cut.Generation.Generation {
-			return
 		}
 		view.generations[slot] = cut.Generation
 		if n.presenceRead.CompareAndSwap(old, view) {

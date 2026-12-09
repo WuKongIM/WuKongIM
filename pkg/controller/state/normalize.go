@@ -3,6 +3,7 @@ package state
 import (
 	"cmp"
 	"slices"
+	"time"
 )
 
 // Normalize applies deterministic defaults and ordering to a cluster state.
@@ -97,6 +98,130 @@ func (s *ClusterState) Normalize() {
 		}
 		return cmp.Compare(a.TaskID, b.TaskID)
 	})
+}
+
+// isNormalized reports whether s already satisfies every deterministic default
+// and ordering applied by Normalize without allocating or mutating s.
+func (s ClusterState) isNormalized() bool {
+	if s.UpdatedAt.Location() != time.UTC {
+		return false
+	}
+	if s.Controllers == nil || s.Nodes == nil || s.Slots == nil || s.HashSlots.Ranges == nil || s.Tasks == nil {
+		return false
+	}
+	for i := range s.Nodes {
+		if s.Nodes[i].CapacityWeight == 0 || !slices.IsSorted(s.Nodes[i].Roles) {
+			return false
+		}
+		if i > 0 && s.Nodes[i-1].NodeID > s.Nodes[i].NodeID {
+			return false
+		}
+	}
+	for i := range s.Controllers {
+		if i > 0 && s.Controllers[i-1].NodeID > s.Controllers[i].NodeID {
+			return false
+		}
+	}
+	for i := range s.Slots {
+		if !slices.IsSorted(s.Slots[i].DesiredPeers) {
+			return false
+		}
+		if i > 0 && s.Slots[i-1].SlotID > s.Slots[i].SlotID {
+			return false
+		}
+	}
+	for i := 1; i < len(s.NodeHealthReports); i++ {
+		if s.NodeHealthReports[i-1].NodeID > s.NodeHealthReports[i].NodeID {
+			return false
+		}
+	}
+	for i := 1; i < len(s.HashSlots.Ranges); i++ {
+		prev, cur := s.HashSlots.Ranges[i-1], s.HashSlots.Ranges[i]
+		if prev.From > cur.From || (prev.From == cur.From && prev.To > cur.To) {
+			return false
+		}
+	}
+	for i := range s.Tasks {
+		task := &s.Tasks[i]
+		if !slices.IsSorted(task.TargetPeers) || !slices.IsSorted(task.ObservedVoters) || !slices.IsSorted(task.ObservedLearners) {
+			return false
+		}
+		if !taskProgressIsNormalized(task) {
+			return false
+		}
+		if i > 0 {
+			prev := &s.Tasks[i-1]
+			if prev.SlotID > task.SlotID || (prev.SlotID == task.SlotID && prev.TaskID > task.TaskID) {
+				return false
+			}
+		}
+	}
+	if s.ScheduledBackup != nil {
+		if s.ScheduledBackup.History == nil {
+			return false
+		}
+		if s.ScheduledBackup.ActiveBackup != nil {
+			if s.ScheduledBackup.ActiveBackup.Slots == nil {
+				return false
+			}
+			for i := 1; i < len(s.ScheduledBackup.ActiveBackup.Slots); i++ {
+				if s.ScheduledBackup.ActiveBackup.Slots[i-1].HashSlot > s.ScheduledBackup.ActiveBackup.Slots[i].HashSlot {
+					return false
+				}
+			}
+		}
+		if s.ScheduledBackup.ActiveRestore != nil {
+			if s.ScheduledBackup.ActiveRestore.Slots == nil {
+				return false
+			}
+			for i := range s.ScheduledBackup.ActiveRestore.Slots {
+				if !slices.IsSorted(s.ScheduledBackup.ActiveRestore.Slots[i].ReplicaNodeIDs) {
+					return false
+				}
+				if i > 0 && s.ScheduledBackup.ActiveRestore.Slots[i-1].HashSlot > s.ScheduledBackup.ActiveRestore.Slots[i].HashSlot {
+					return false
+				}
+			}
+		}
+	}
+	if s.OpsMCP != nil {
+		if s.OpsMCP.Credentials == nil {
+			return false
+		}
+		for i := 1; i < len(s.OpsMCP.Credentials); i++ {
+			if s.OpsMCP.Credentials[i-1].ID > s.OpsMCP.Credentials[i].ID {
+				return false
+			}
+		}
+	}
+	if s.Presence != nil {
+		for i := 1; i < len(s.Presence.OwnerSet.Owners); i++ {
+			if s.Presence.OwnerSet.Owners[i-1].NodeID > s.Presence.OwnerSet.Owners[i].NodeID {
+				return false
+			}
+		}
+		for i := 1; i < len(s.Presence.Generations); i++ {
+			if s.Presence.Generations[i-1].Fence.HashSlot > s.Presence.Generations[i].Fence.HashSlot {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func taskProgressIsNormalized(task *ReconcileTask) bool {
+	if task.CompletionPolicy == "" && (task.Kind == TaskKindBootstrap || task.Kind == TaskKindLeaderTransfer || task.Kind == TaskKindSlotReplicaMove) {
+		return false
+	}
+	if task.CompletionPolicy == TaskCompletionPolicyAllTargetPeers && len(task.ParticipantProgress) == 0 && len(task.TargetPeers) > 0 {
+		return false
+	}
+	for i := 1; i < len(task.ParticipantProgress); i++ {
+		if task.ParticipantProgress[i-1].NodeID > task.ParticipantProgress[i].NodeID {
+			return false
+		}
+	}
+	return true
 }
 
 // Clone returns a deep copy of the cluster state.

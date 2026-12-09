@@ -171,6 +171,7 @@ fi
 		t.Fatal(err)
 	}
 	outputDir := filepath.Join(directory, "output")
+	operatorStop := filepath.Join(directory, "operator-stop")
 	monitor := exec.Command("bash", filepath.Join(root, "scripts", "chat-lifecycle", "repair-monitor.sh"))
 	monitor.Env = append(os.Environ(),
 		"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -180,12 +181,14 @@ fi
 		"WK_CHAT_REPAIR_OUTPUT_DIR="+outputDir,
 		"WK_CHAT_REPAIR_SSH_CONFIG="+sshConfig,
 		"WK_CHAT_REPAIR_REQUEST_ID=repair-monitor-retry",
+		"WK_CHAT_REPAIR_OPERATOR_STOP_FILE="+operatorStop,
 		"WK_CHAT_REPAIR_POLL_SECONDS=1",
 		"WK_CHAT_REPAIR_MAX_SECONDS=4500",
 		"WK_TEST_SNAPSHOT_CALLS="+callState,
 		"WK_TEST_FAILURE_MARKER="+failureMarker,
 	)
-	if output, err := monitor.CombinedOutput(); err == nil {
+	output, err := monitor.CombinedOutput()
+	if err == nil {
 		t.Fatal("repair monitor unexpectedly qualified stalled traffic")
 	} else if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 10 {
 		t.Fatalf("repair monitor exit = %v\n%s", err, output)
@@ -195,7 +198,7 @@ fi
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(decisionBody), `"reason":"message_progress_stalled"`) {
-		t.Fatalf("repair monitor did not recover from transient remote and inconsistent cuts: %s", decisionBody)
+		t.Fatalf("repair monitor did not recover from transient remote and inconsistent cuts: %s\n%s", decisionBody, formatRepairMonitorDebug(outputDir, output))
 	}
 	for worker := 1; worker <= 3; worker++ {
 		for _, kind := range []string{"status", "snapshot"} {
@@ -242,7 +245,8 @@ case "$command_line" in
     calls=0
     [[ -f "$WK_TEST_SERVICE_CALLS" ]] && calls="$(cat "$WK_TEST_SERVICE_CALLS")"
     calls=$(( calls + 1 ))
-    printf '%s\n' "$calls" >"$WK_TEST_SERVICE_CALLS"
+    printf '%s\n' "$calls" >"${WK_TEST_SERVICE_CALLS}.next"
+    mv -f "${WK_TEST_SERVICE_CALLS}.next" "$WK_TEST_SERVICE_CALLS"
     [[ "$calls" == 1 ]] && exit 255
     printf 'active\n'
     exit 0
@@ -264,6 +268,7 @@ fi
 		t.Fatal(err)
 	}
 	outputDir := filepath.Join(directory, "output")
+	operatorStop := filepath.Join(directory, "operator-stop")
 	monitor := exec.Command("bash", filepath.Join(root, "scripts", "chat-lifecycle", "repair-monitor.sh"))
 	monitor.Env = append(os.Environ(),
 		"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -273,11 +278,13 @@ fi
 		"WK_CHAT_REPAIR_OUTPUT_DIR="+outputDir,
 		"WK_CHAT_REPAIR_SSH_CONFIG="+sshConfig,
 		"WK_CHAT_REPAIR_REQUEST_ID=repair-monitor-service-probe",
+		"WK_CHAT_REPAIR_OPERATOR_STOP_FILE="+operatorStop,
 		"WK_CHAT_REPAIR_POLL_SECONDS=1",
 		"WK_CHAT_REPAIR_MAX_SECONDS=4500",
 		"WK_TEST_SERVICE_CALLS="+serviceCalls,
 	)
-	if output, err := monitor.CombinedOutput(); err == nil {
+	output, err := monitor.CombinedOutput()
+	if err == nil {
 		t.Fatal("repair monitor unexpectedly qualified stalled traffic")
 	} else if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 10 {
 		t.Fatalf("repair monitor exit = %v\n%s", err, output)
@@ -287,7 +294,8 @@ fi
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(decisionBody), `"reason":"message_progress_stalled"`) {
-		t.Fatalf("one failed service probe was misclassified as terminal: %s", decisionBody)
+		callsBody, _ := os.ReadFile(serviceCalls)
+		t.Fatalf("one failed service probe was misclassified as terminal: %s\nservice_calls=%q\n%s", decisionBody, strings.TrimSpace(string(callsBody)), formatRepairMonitorDebug(outputDir, output))
 	}
 	callsBody, err := os.ReadFile(serviceCalls)
 	if err != nil {
@@ -662,4 +670,22 @@ func writeRepairRunStart(t *testing.T, directory string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func formatRepairMonitorDebug(outputDir string, output []byte) string {
+	var builder strings.Builder
+	if trimmed := strings.TrimSpace(string(output)); trimmed != "" {
+		builder.WriteString("monitor_output:\n")
+		builder.WriteString(trimmed)
+		builder.WriteByte('\n')
+	}
+	for _, rel := range []string{"repair-diagnosis.json", filepath.Join("observation-failure", "failure.json")} {
+		if body, err := os.ReadFile(filepath.Join(outputDir, rel)); err == nil {
+			builder.WriteString(rel)
+			builder.WriteString(": ")
+			builder.WriteString(strings.TrimSpace(string(body)))
+			builder.WriteByte('\n')
+		}
+	}
+	return builder.String()
 }

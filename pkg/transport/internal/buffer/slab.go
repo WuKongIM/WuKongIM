@@ -10,6 +10,25 @@ import (
 // DefaultSlabPool provides shared payload buffers for common transport frame sizes.
 var DefaultSlabPool = NewSlabPool([]int{512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576})
 
+type slabEntry struct {
+	class *slabClass
+	slab  []byte
+	state core.PooledBufferState
+}
+
+func (e *slabEntry) ReleasePooledBuffer() {
+	e.class.pool.Put(e)
+}
+
+func newSlabEntry(class *slabClass) *slabEntry {
+	entry := &slabEntry{
+		class: class,
+		slab:  make([]byte, class.size),
+	}
+	entry.state.Init(class.size, entry)
+	return entry
+}
+
 type slabClass struct {
 	size int
 	pool sync.Pool
@@ -38,13 +57,11 @@ func NewSlabPool(sizes []int) *SlabPool {
 
 	pool := &SlabPool{classes: make([]slabClass, len(classes))}
 	for i, size := range classes {
-		size := size
-		pool.classes[i] = slabClass{
-			size: size,
-			pool: sync.Pool{
-				New: func() any {
-					return make([]byte, size)
-				},
+		class := &pool.classes[i]
+		class.size = size
+		class.pool = sync.Pool{
+			New: func() any {
+				return newSlabEntry(class)
 			},
 		}
 	}
@@ -64,15 +81,12 @@ func (p *SlabPool) Get(n int) core.OwnedBuffer {
 		if n > class.size {
 			continue
 		}
-		buf, ok := class.pool.Get().([]byte)
-		if !ok || cap(buf) < class.size {
-			buf = make([]byte, class.size)
+		entry, ok := class.pool.Get().(*slabEntry)
+		if !ok || entry == nil || cap(entry.slab) < class.size {
+			entry = newSlabEntry(class)
 		}
-		slab := buf[:class.size]
-		payload := slab[:n:n]
-		return core.NewOwnedBufferWithCost(payload, class.size, func([]byte) {
-			class.pool.Put(slab)
-		})
+		payload := entry.slab[:n:n]
+		return entry.state.Acquire(payload)
 	}
 	return core.NewOwnedBuffer(make([]byte, n), nil)
 }

@@ -319,17 +319,56 @@ var (
 	ErrInvalidConfig   = errors.New("transport: invalid config")
 )
 
+// PooledBufferReleaser returns a pooled backing buffer once its OwnedBuffer is released.
+type PooledBufferReleaser interface {
+	ReleasePooledBuffer()
+}
+
+// PooledBufferState embeds generation-fenced ownership state inside a pooled slab
+// object so repeated acquire/release cycles avoid heap allocations and ABA races.
+type PooledBufferState struct {
+	state ownedState
+}
+
+// Init binds the constant backing capacity and releaser once at slab creation.
+func (s *PooledBufferState) Init(retainedBytes int, releaser PooledBufferReleaser) {
+	s.state.retainedBytes = retainedBytes
+	s.state.releaser = releaser
+}
+
+// Acquire activates the next odd generation for data and returns an OwnedBuffer
+// without allocating. Callers must only invoke Acquire while the slab is idle in its pool.
+func (s *PooledBufferState) Acquire(data []byte) OwnedBuffer {
+	cur := s.state.gen.Load()
+	next := cur + 1
+	if next&1 == 0 {
+		next++
+	}
+	if next == 0 {
+		next = 1
+	}
+	s.state.gen.Store(next)
+	return OwnedBuffer{
+		state: &s.state,
+		gen:   next,
+		data:  data,
+	}
+}
+
 type ownedState struct {
+	// gen is odd while active and even after release; OwnedBuffer matches gen to
+	// guard against double release and stale reads after pooled slab reuse.
+	gen atomic.Uint64
 	// retainedBytes includes pool capacity hidden from the payload slice.
 	retainedBytes int
-	data          []byte
 	release       func([]byte)
-	released      atomic.Bool
+	releaser      PooledBufferReleaser
 }
 
 // OwnedBuffer carries payload bytes plus explicit release ownership.
 type OwnedBuffer struct {
 	state *ownedState
+	gen   uint64
 	data  []byte
 }
 
@@ -348,7 +387,9 @@ func NewOwnedBufferWithCost(data []byte, retainedBytes int, release func([]byte)
 	if retainedBytes < cap(data) {
 		retainedBytes = cap(data)
 	}
-	return OwnedBuffer{state: &ownedState{data: data, retainedBytes: retainedBytes, release: release}}
+	state := &ownedState{retainedBytes: retainedBytes, release: release}
+	state.gen.Store(1)
+	return OwnedBuffer{state: state, gen: 1, data: data}
 }
 
 // RetainedBytes returns the backing-byte admission cost, excluding object headers.
@@ -357,7 +398,7 @@ func (b OwnedBuffer) RetainedBytes() int {
 	if b.state == nil {
 		return cap(b.data)
 	}
-	if b.state.released.Load() {
+	if b.state.gen.Load() != b.gen {
 		return 0
 	}
 	return b.state.retainedBytes
@@ -375,10 +416,10 @@ func (b OwnedBuffer) Bytes() []byte {
 	if b.state == nil {
 		return b.data
 	}
-	if b.state.released.Load() {
+	if b.state.gen.Load() != b.gen {
 		return nil
 	}
-	return b.state.data
+	return b.data
 }
 
 // Len returns the payload length.
@@ -393,12 +434,16 @@ func (b *OwnedBuffer) Release() {
 		return
 	}
 	state := b.state
-	if !state.released.CompareAndSwap(false, true) {
+	if !state.gen.CompareAndSwap(b.gen, b.gen+1) {
 		return
 	}
-	data := state.data
-	release := state.release
-	if release != nil {
-		release(data)
+	data := b.data
+	b.data = nil
+	if state.releaser != nil {
+		state.releaser.ReleasePooledBuffer()
+		return
+	}
+	if state.release != nil {
+		state.release(data)
 	}
 }

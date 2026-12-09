@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
@@ -276,8 +277,27 @@ type slotRaftBatchHandler struct {
 	runtime *multiraft.Runtime
 }
 
+const maxPooledSlotRaftEnvelopes = 64
+
+var slotRaftEnvelopePool = sync.Pool{
+	New: func() any {
+		buf := make([]multiraft.Envelope, 0, 16)
+		return &buf
+	},
+}
+
 func (h slotRaftBatchHandler) HandleRPC(ctx context.Context, payload []byte) ([]byte, error) {
-	envelopes, err := decodeSlotRaftBatch(payload)
+	bufPtr := slotRaftEnvelopePool.Get().(*[]multiraft.Envelope)
+	envelopes, err := decodeSlotRaftBatchInto(payload, (*bufPtr)[:0])
+	defer func() {
+		clear(envelopes)
+		if cap(envelopes) <= maxPooledSlotRaftEnvelopes {
+			*bufPtr = envelopes[:0]
+		} else {
+			*bufPtr = make([]multiraft.Envelope, 0, 16)
+		}
+		slotRaftEnvelopePool.Put(bufPtr)
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -349,6 +369,10 @@ func slotRaftBatchUvarintLen(v uint64) int {
 }
 
 func decodeSlotRaftBatch(payload []byte) ([]multiraft.Envelope, error) {
+	return decodeSlotRaftBatchInto(payload, nil)
+}
+
+func decodeSlotRaftBatchInto(payload []byte, dst []multiraft.Envelope) ([]multiraft.Envelope, error) {
 	if !bytes.HasPrefix(payload, []byte(slotRaftBatchMagic)) {
 		return nil, fmt.Errorf("cluster: invalid Slot Raft batch frame")
 	}
@@ -360,7 +384,12 @@ func decodeSlotRaftBatch(payload []byte) ([]multiraft.Envelope, error) {
 	if count > uint64(len(payload)-pos)/2 {
 		return nil, fmt.Errorf("cluster: Slot Raft batch envelope count %d exceeds payload size", count)
 	}
-	out := make([]multiraft.Envelope, 0, int(count))
+	var out []multiraft.Envelope
+	if cap(dst) >= int(count) {
+		out = dst[:0]
+	} else {
+		out = make([]multiraft.Envelope, 0, int(count))
+	}
 	for i := uint64(0); i < count; i++ {
 		slotID, err := readSlotRaftBatchUvarint(payload, &pos)
 		if err != nil {

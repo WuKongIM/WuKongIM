@@ -21,7 +21,7 @@ func TestCommitPreparedRowsBatchDuplicateReleasesLaterCheckpointLock(t *testing.
 
 	err := commitPreparedRowsBatch(context.Background(), eng, []preparedCommitRows{
 		{store: first},
-		{store: second, checkpoint: &Checkpoint{HW: 1}},
+		{store: second, hasCheckpoint: true, checkpoint: Checkpoint{HW: 1}},
 	}, commitLaneFollowerApply)
 	if !errors.Is(err, channel.ErrInvalidArgument) {
 		t.Fatalf("commitPreparedRowsBatch() err = %v, want %v", err, channel.ErrInvalidArgument)
@@ -47,7 +47,7 @@ func TestPreparedCommitEntriesIncludesCheckpointOwnerFromDuplicateItem(t *testin
 
 	appendEntries, checkpointEntries, duplicate := preparedCommitEntries([]preparedCommitRows{
 		{store: first},
-		{store: second, checkpoint: &Checkpoint{HW: 1}},
+		{store: second, hasCheckpoint: true, checkpoint: Checkpoint{HW: 1}},
 	})
 	if !duplicate {
 		t.Fatal("preparedCommitEntries() duplicate = false, want true")

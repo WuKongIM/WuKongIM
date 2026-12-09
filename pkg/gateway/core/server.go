@@ -1076,6 +1076,10 @@ func (s *Server) onClose(listener *listenerRuntime, conn transport.Conn, err err
 	state.close(gatewaytypes.CloseReasonPeerClosed, nil)
 }
 
+type ownedFrameEncoder interface {
+	EncodeOwned(session.Session, frame.Frame, session.OutboundMeta) ([]byte, transport.OwnedPayloadReleaser, error)
+}
+
 func (s *Server) encodeAndWrite(state *sessionState, f frame.Frame, meta session.OutboundMeta) error {
 	if state == nil || state.listener == nil {
 		return session.ErrSessionClosed
@@ -1083,6 +1087,21 @@ func (s *Server) encodeAndWrite(state *sessionState, f frame.Frame, meta session
 
 	if state.listener.adapter == nil {
 		return session.ErrPacketWriteUnsupported
+	}
+	if state.conn != nil && webSocketMessageTypeForState(state) == transport.WebSocketMessageUnknown {
+		needObserved := s.transportWriteObserver() != nil && f != nil && f.GetFrameType() == frame.SENDACK
+		if !needObserved {
+			if ownedWriter, ok := state.conn.(transport.OwnedWriter); ok {
+				if ownedEncoder, ok := state.listener.adapter.(ownedFrameEncoder); ok {
+					encoded, releaser, err := ownedEncoder.EncodeOwned(state.session, f, meta)
+					if err != nil {
+						return err
+					}
+					s.observeFrameOut(state, f, len(encoded))
+					return ownedWriter.WriteOwned(encoded, releaser)
+				}
+			}
+		}
 	}
 	encoded, err := state.listener.adapter.Encode(state.session, f, meta)
 	if err != nil {

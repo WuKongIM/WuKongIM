@@ -9,11 +9,17 @@ import (
 // ReadFrame reads one full frame, validating the header before allocating the body.
 func ReadFrame(r io.Reader, maxBodyBytes int) (Frame, error) {
 	var encoded [HeaderSize]byte
-	if _, err := io.ReadFull(r, encoded[:]); err != nil {
+	return ReadFrameInto(r, &encoded, maxBodyBytes)
+}
+
+// ReadFrameInto reads one full frame using caller-owned headerBuf to avoid
+// per-frame header buffer escape on long-lived connection reader loops.
+func ReadFrameInto(r io.Reader, headerBuf *[HeaderSize]byte, maxBodyBytes int) (Frame, error) {
+	if _, err := io.ReadFull(r, headerBuf[:]); err != nil {
 		return Frame{}, err
 	}
 
-	header, err := DecodeHeader(encoded[:], maxBodyBytes)
+	header, err := DecodeHeader(headerBuf[:], maxBodyBytes)
 	if err != nil {
 		return Frame{}, err
 	}

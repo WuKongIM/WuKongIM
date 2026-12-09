@@ -12,6 +12,13 @@ import (
 // The appended net.Buffers borrow frame.Body.Bytes(); callers must keep the payload
 // alive and release it only after net.Buffers.WriteTo completes.
 func AppendFrame(buffers *net.Buffers, frame Frame, maxBodyBytes int) error {
+	var encoded [HeaderSize]byte
+	return AppendFrameWithHeader(buffers, &encoded, frame, maxBodyBytes)
+}
+
+// AppendFrameWithHeader appends a frame header encoded into caller-owned
+// headerBuf and borrows frame.Body.Bytes() without heap allocations.
+func AppendFrameWithHeader(buffers *net.Buffers, headerBuf *[HeaderSize]byte, frame Frame, maxBodyBytes int) error {
 	body := frame.Body.Bytes()
 	if len(body) > maxBodyBytes {
 		return fmt.Errorf("%w: body %d > max %d", core.ErrMsgTooLarge, len(body), maxBodyBytes)
@@ -26,8 +33,8 @@ func AppendFrame(buffers *net.Buffers, frame Frame, maxBodyBytes int) error {
 		return err
 	}
 
-	encoded := EncodeHeader(header)
-	*buffers = append(*buffers, encoded[:])
+	EncodeHeaderInto(headerBuf, header)
+	*buffers = append(*buffers, headerBuf[:])
 	if len(body) > 0 {
 		*buffers = append(*buffers, body)
 	}
@@ -53,15 +60,35 @@ func WriteFrames(w io.Writer, frames []Frame, maxBodyBytes int) error {
 // It borrows every frame.Body.Bytes() for the duration of the call and does not
 // release bodies.
 func WriteFramesInto(w io.Writer, buffers *net.Buffers, frames []Frame, maxBodyBytes int) error {
+	var headers [][HeaderSize]byte
+	return WriteFramesWithScratch(w, buffers, &headers, frames, maxBodyBytes)
+}
+
+// WriteFramesWithScratch writes frames as one net.Buffers batch using
+// caller-owned net.Buffers and header scratch slices to avoid per-frame
+// header and net.Buffers allocations on long-lived connection writer loops.
+func WriteFramesWithScratch(w io.Writer, buffers *net.Buffers, headers *[][HeaderSize]byte, frames []Frame, maxBodyBytes int) error {
 	*buffers = (*buffers)[:0]
-	for _, frame := range frames {
-		if err := AppendFrame(buffers, frame, maxBodyBytes); err != nil {
+	if len(frames) == 0 {
+		return nil
+	}
+	if cap(*headers) < len(frames) {
+		*headers = make([][HeaderSize]byte, len(frames))
+	} else {
+		*headers = (*headers)[:len(frames)]
+	}
+	headerSlice := *headers
+	for i, frame := range frames {
+		if err := AppendFrameWithHeader(buffers, &headerSlice[i], frame, maxBodyBytes); err != nil {
+			clear(*buffers)
+			*buffers = (*buffers)[:0]
 			return err
 		}
 	}
-	writeBuffers := *buffers
-	_, err := writeBuffers.WriteTo(w)
-	*buffers = (*buffers)[:0]
+	backing := *buffers
+	_, err := buffers.WriteTo(w)
+	clear(backing)
+	*buffers = backing[:0]
 	return err
 }
 

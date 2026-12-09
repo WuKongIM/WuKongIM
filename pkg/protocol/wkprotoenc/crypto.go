@@ -19,10 +19,15 @@ import (
 const sessionIVSize = 16
 const msgKeyScratchMaxRetained = 64 * 1024
 
-// msgKeyScratchPool reuses short-lived buffers used while calculating packet verification keys.
+type pooledMsgKeyScratch struct {
+	buf []byte
+}
+
+// msgKeyScratchPool reuses short-lived buffers used while calculating packet verification keys
+// and temporary AES-CBC encryption blocks. Storing pointers avoids slice-header boxing on Put.
 var msgKeyScratchPool = sync.Pool{
 	New: func() any {
-		return make([]byte, 0, 256)
+		return &pooledMsgKeyScratch{buf: make([]byte, 0, 256)}
 	},
 }
 
@@ -137,20 +142,32 @@ func EncryptPayload(payload []byte, keys SessionKeys) ([]byte, error) {
 
 // EncryptPayloadWithCrypto encrypts a payload using cached session AES state.
 func EncryptPayloadWithCrypto(payload []byte, sessionCrypto *SessionCrypto) ([]byte, error) {
+	return EncryptPayloadWithCryptoInto(nil, payload, sessionCrypto)
+}
+
+// EncryptPayloadWithCryptoInto encrypts and base64-encodes payload into dst using cached session AES state.
+func EncryptPayloadWithCryptoInto(dst []byte, payload []byte, sessionCrypto *SessionCrypto) ([]byte, error) {
 	if sessionCrypto == nil || sessionCrypto.block == nil {
 		return nil, ErrMissingSessionKey
 	}
 	padding := pkcs7PaddingSize(len(payload), aes.BlockSize)
-	encrypted := make([]byte, len(payload)+padding)
+	encryptedLen := len(payload) + padding
+	encEntry, encrypted := getMsgKeyScratch(encryptedLen)
+	defer putMsgKeyScratch(encEntry, encryptedLen)
 	copy(encrypted, payload)
-	for i := len(payload); i < len(encrypted); i++ {
+	for i := len(payload); i < encryptedLen; i++ {
 		encrypted[i] = byte(padding)
 	}
 	encryptCBCBlocks(sessionCrypto.block, sessionCrypto.iv, encrypted)
 
-	out := make([]byte, base64.StdEncoding.EncodedLen(len(encrypted)))
-	base64.StdEncoding.Encode(out, encrypted)
-	return out, nil
+	outLen := base64.StdEncoding.EncodedLen(encryptedLen)
+	if cap(dst) < outLen {
+		dst = make([]byte, outLen)
+	} else {
+		dst = dst[:outLen]
+	}
+	base64.StdEncoding.Encode(dst, encrypted)
+	return dst, nil
 }
 
 // DecryptPayload decrypts one base64-encoded WKProto payload.
@@ -198,13 +215,20 @@ func SendMsgKeyWithCrypto(packet *frame.SendPacket, sessionCrypto *SessionCrypto
 	if packet == nil {
 		return "", ErrMsgKeyMismatch
 	}
-	buf := make([]byte, 0, len(packet.ClientMsgNo)+len(packet.ChannelID)+len(packet.Payload)+32)
+	signCap := len(packet.ClientMsgNo) + len(packet.ChannelID) + len(packet.Payload) + 32
+	entry, scratch := getMsgKeyScratch(signCap)
+	buf := scratch[:0]
 	buf = strconv.AppendUint(buf, packet.ClientSeq, 10)
 	buf = append(buf, packet.ClientMsgNo...)
 	buf = append(buf, packet.ChannelID...)
 	buf = strconv.AppendInt(buf, int64(packet.ChannelType), 10)
 	buf = append(buf, packet.Payload...)
-	return msgKeyWithCrypto(buf, sessionCrypto)
+	if entry != nil {
+		entry.buf = buf
+	}
+	key, err := msgKeyWithCrypto(buf, sessionCrypto)
+	putMsgKeyScratch(entry, len(buf))
+	return key, err
 }
 
 // ValidateSendPacket verifies a send packet verification key.
@@ -245,17 +269,30 @@ func SealRecvPacketWithCrypto(packet *frame.RecvPacket, sessionCrypto *SessionCr
 	if packet == nil {
 		return nil, ErrMsgKeyMismatch
 	}
-	sealed := *packet
-	encrypted, err := EncryptPayloadWithCrypto(packet.Payload, sessionCrypto)
-	if err != nil {
-		return nil, err
-	}
-	sealed.Payload = encrypted
-	sealed.MsgKey, err = recvMsgKeyWithCrypto(&sealed, sessionCrypto)
-	if err != nil {
+	var sealed frame.RecvPacket
+	if _, err := SealRecvPacketWithCryptoInto(&sealed, packet, sessionCrypto, nil); err != nil {
 		return nil, err
 	}
 	return &sealed, nil
+}
+
+// SealRecvPacketWithCryptoInto seals src into caller-owned dst using payloadDst
+// to avoid allocating a temporary RecvPacket and encrypted payload slice on hot encode paths.
+func SealRecvPacketWithCryptoInto(dst *frame.RecvPacket, src *frame.RecvPacket, sessionCrypto *SessionCrypto, payloadDst []byte) ([]byte, error) {
+	if dst == nil || src == nil {
+		return nil, ErrMsgKeyMismatch
+	}
+	*dst = *src
+	encrypted, err := EncryptPayloadWithCryptoInto(payloadDst, src.Payload, sessionCrypto)
+	if err != nil {
+		return nil, err
+	}
+	dst.Payload = encrypted
+	dst.MsgKey, err = recvMsgKeyWithCrypto(dst, sessionCrypto)
+	if err != nil {
+		return nil, err
+	}
+	return encrypted, nil
 }
 
 func sharedSecret(private, public [32]byte) ([]byte, error) {
@@ -300,16 +337,18 @@ func msgKeyWithCrypto(sign []byte, sessionCrypto *SessionCrypto) (string, error)
 		return "", ErrMissingSessionKey
 	}
 	padding := pkcs7PaddingSize(len(sign), aes.BlockSize)
-	encrypted := getMsgKeyScratch(len(sign) + padding)
-	defer putMsgKeyScratch(encrypted)
+	encryptedLen := len(sign) + padding
+	encEntry, encrypted := getMsgKeyScratch(encryptedLen)
+	defer putMsgKeyScratch(encEntry, encryptedLen)
 	copy(encrypted, sign)
-	for i := len(sign); i < len(encrypted); i++ {
+	for i := len(sign); i < encryptedLen; i++ {
 		encrypted[i] = byte(padding)
 	}
 	encryptCBCBlocks(sessionCrypto.block, sessionCrypto.iv, encrypted)
 
-	encoded := getMsgKeyScratch(base64.StdEncoding.EncodedLen(len(encrypted)))
-	defer putMsgKeyScratch(encoded)
+	encodedLen := base64.StdEncoding.EncodedLen(encryptedLen)
+	b64Entry, encoded := getMsgKeyScratch(encodedLen)
+	defer putMsgKeyScratch(b64Entry, encodedLen)
 	base64.StdEncoding.Encode(encoded, encrypted)
 
 	sum := md5.Sum(encoded)
@@ -389,21 +428,35 @@ func hexLower(src []byte) []byte {
 	return out
 }
 
-func getMsgKeyScratch(size int) []byte {
-	scratch := msgKeyScratchPool.Get().([]byte)
-	if cap(scratch) >= size {
-		return scratch[:size]
+func getMsgKeyScratch(size int) (*pooledMsgKeyScratch, []byte) {
+	entry := msgKeyScratchPool.Get().(*pooledMsgKeyScratch)
+	if cap(entry.buf) >= size {
+		return entry, entry.buf[:size]
 	}
-	return make([]byte, size)
+	if size <= msgKeyScratchMaxRetained {
+		entry.buf = make([]byte, size)
+		return entry, entry.buf
+	}
+	// Oversized request: return the reusable entry immediately and use an unpooled slice.
+	msgKeyScratchPool.Put(entry)
+	return nil, make([]byte, size)
 }
 
-func putMsgKeyScratch(buf []byte) {
-	if cap(buf) == 0 || cap(buf) > msgKeyScratchMaxRetained {
+func putMsgKeyScratch(entry *pooledMsgKeyScratch, used int) {
+	if entry == nil {
 		return
 	}
-	whole := buf[:cap(buf)]
-	clear(whole)
-	msgKeyScratchPool.Put(whole[:0])
+	if cap(entry.buf) == 0 || cap(entry.buf) > msgKeyScratchMaxRetained {
+		return
+	}
+	if used > cap(entry.buf) {
+		used = cap(entry.buf)
+	}
+	if used > 0 {
+		clear(entry.buf[:used])
+	}
+	entry.buf = entry.buf[:0]
+	msgKeyScratchPool.Put(entry)
 }
 
 func hexMD5String(sum [md5.Size]byte) string {

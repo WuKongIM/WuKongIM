@@ -195,7 +195,9 @@ query_stage_service_state() {
   local attempt candidate=''
   for attempt in 1 2 3; do
     candidate=''
-    if candidate="$(wk_run_bounded 5 ssh -F "$WK_CHAT_REPAIR_SSH_CONFIG" wukong-load \
+    # Give transient SSH handshake and host scheduling stalls bounded headroom
+    # consistent with the 30-60s limits used by the other SSH probes here.
+    if candidate="$(wk_run_bounded 15 ssh -F "$WK_CHAT_REPAIR_SSH_CONFIG" wukong-load \
       "sudo systemctl is-active '$stage_service' || true" 2>/dev/null)"; then
       candidate="${candidate//$'\r'/}"
       if [[ "$candidate" != *$'\n'* && ${#candidate} -le 64 ]]; then

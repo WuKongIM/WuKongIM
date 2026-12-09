@@ -1400,13 +1400,9 @@ func mergePreparedCommitRows(target *preparedCommitRows, item preparedCommitRows
 		target.entries = append(target.entries, item.entries...)
 	}
 	target.checkpointLocked = target.checkpointLocked || item.checkpointLocked
-	if item.checkpoint != nil && (target.checkpoint == nil || item.checkpoint.HW > target.checkpoint.HW) {
-		if target.checkpoint == nil {
-			checkpoint := *item.checkpoint
-			target.checkpoint = &checkpoint
-		} else {
-			*target.checkpoint = *item.checkpoint
-		}
+	if item.hasCheckpoint && (!target.hasCheckpoint || item.checkpoint.HW > target.checkpoint.HW) {
+		target.checkpoint = item.checkpoint
+		target.hasCheckpoint = true
 	}
 	target.nextLEO = max(target.nextLEO, item.nextLEO)
 	return nil
@@ -2452,7 +2448,8 @@ type preparedCommitRows struct {
 	rows  []messageRow
 	// checkpointLocked transfers the caller's checkpoint mutex even when the checkpoint mutation is a no-op.
 	checkpointLocked bool
-	checkpoint       *Checkpoint
+	hasCheckpoint    bool
+	checkpoint       Checkpoint
 	point            *EpochPoint
 	proposals        []durableProposalRecord
 	entries          []quorumlog.EntryIdentity
@@ -2474,19 +2471,20 @@ func (e *exactAppendGapError) Unwrap() error { return channel.ErrCorruptState }
 
 type preparedCommitMutation struct {
 	// entry is the canonical state pinned for asynchronous commit work.
-	entry      *channelEntry
-	rows       []messageRow
-	checkpoint *Checkpoint
-	point      *EpochPoint
-	proposals  []durableProposalRecord
-	entries    []quorumlog.EntryIdentity
-	nextLEO    uint64
+	entry         *channelEntry
+	rows          []messageRow
+	hasCheckpoint bool
+	checkpoint    Checkpoint
+	point         *EpochPoint
+	proposals     []durableProposalRecord
+	entries       []quorumlog.EntryIdentity
+	nextLEO       uint64
 	// promise is a raised authority promise staged with these rows.
 	promise *AuthorityPromise
 }
 
 func (p preparedCommitRows) hasWrites() bool {
-	return len(p.rows) > 0 || p.checkpoint != nil || p.point != nil || len(p.proposals) > 0 || len(p.entries) > 0
+	return len(p.rows) > 0 || p.hasCheckpoint || p.point != nil || len(p.proposals) > 0 || len(p.entries) > 0
 }
 
 func (s *ChannelStore) prepareAppendRecordsLocked(ctx context.Context, records []channel.Record, mode AppendMode) (preparedCommitRows, error) {
@@ -2605,7 +2603,8 @@ func (s *ChannelStore) prepareExactCheckpointLocked(ctx context.Context, committ
 	}
 	if committed > checkpoint.HW || activation {
 		checkpoint.HW = max(committed, checkpoint.HW)
-		prepared.checkpoint = &checkpoint
+		prepared.checkpoint = checkpoint
+		prepared.hasCheckpoint = true
 	}
 	return nil
 }
@@ -2750,8 +2749,8 @@ func (s *ChannelStore) prepareApplyFetchedRecordsLocked(ctx context.Context, req
 		if err := s.log.validateCheckpointMonotonicLocked(ctx, checkpointFromChannel(*req.Checkpoint), nextLEO, nextLEO); err != nil {
 			return preparedCommitRows{}, toChannelError(err)
 		}
-		converted := checkpointFromChannel(*req.Checkpoint)
-		prepared.checkpoint = &converted
+		prepared.checkpoint = checkpointFromChannel(*req.Checkpoint)
+		prepared.hasCheckpoint = true
 	} else if req.CheckpointHW != nil {
 		if *req.CheckpointHW > nextLEO {
 			return preparedCommitRows{}, channel.ErrCorruptState
@@ -2768,7 +2767,8 @@ func (s *ChannelStore) prepareApplyFetchedRecordsLocked(ctx context.Context, req
 			if err := s.log.validateCheckpointMonotonicLocked(ctx, current, nextLEO, nextLEO); err != nil {
 				return preparedCommitRows{}, toChannelError(err)
 			}
-			prepared.checkpoint = &current
+			prepared.checkpoint = current
+			prepared.hasCheckpoint = true
 		}
 	}
 	if epochPoint != nil {
@@ -3483,7 +3483,7 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 			return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: channel.ErrInvalidArgument}
 		}
 		singleEntry = item.store.log.channelEntry
-		singleCPLocked = item.checkpointLocked || item.checkpoint != nil
+		singleCPLocked = item.checkpointLocked || item.hasCheckpoint
 		registry = singleEntry.db.registry
 	} else {
 		appendEntries, checkpointEntries, duplicate = preparedCommitEntries(prepared)
@@ -3556,17 +3556,24 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 		cancelStorage()
 		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: toChannelError(err)}
 	}
-	mutations := make([]preparedCommitMutation, len(prepared))
+	var singleMutation [1]preparedCommitMutation
+	var mutations []preparedCommitMutation
+	if len(prepared) == 1 {
+		mutations = singleMutation[:1]
+	} else {
+		mutations = make([]preparedCommitMutation, len(prepared))
+	}
 	for i, item := range prepared {
 		mutations[i] = preparedCommitMutation{
-			entry:      item.store.log.channelEntry,
-			rows:       item.rows,
-			checkpoint: item.checkpoint,
-			point:      item.point,
-			proposals:  item.proposals,
-			entries:    item.entries,
-			nextLEO:    item.nextLEO,
-			promise:    item.promise,
+			entry:         item.store.log.channelEntry,
+			rows:          item.rows,
+			hasCheckpoint: item.hasCheckpoint,
+			checkpoint:    item.checkpoint,
+			point:         item.point,
+			proposals:     item.proposals,
+			entries:       item.entries,
+			nextLEO:       item.nextLEO,
+			promise:       item.promise,
 		}
 	}
 	var commitObservation rpctrace.CommitObservation
@@ -3582,7 +3589,11 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 		Build: func(batch *engine.Batch) error {
 			for i := range mutations {
 				mutation := &mutations[i]
-				if err := mutation.entry.stageCommitRows(batch, mutation.rows, mutation.checkpoint, mutation.point, mutation.proposals, mutation.entries, ^uint64(0)); err != nil {
+				var checkpoint *Checkpoint
+				if mutation.hasCheckpoint {
+					checkpoint = &mutation.checkpoint
+				}
+				if err := mutation.entry.stageCommitRows(batch, mutation.rows, checkpoint, mutation.point, mutation.proposals, mutation.entries, ^uint64(0)); err != nil {
 					return err
 				}
 				if err := mutation.entry.stageMQTTStorageConsumption(batch, mutation.proposals); err != nil {
@@ -3850,7 +3861,7 @@ func compatibilityRowsFromRecords(startSeq uint64, records []channel.Record) ([]
 		if record.Index != 0 && record.Index != expectedSeq {
 			return nil, channel.ErrCorruptState
 		}
-		row, err := decodeCompatibilityRecordPayload(record.Payload)
+		row, err := decodeCompatibilityRecordPayloadBorrowed(record.Payload)
 		if err != nil {
 			return nil, err
 		}
@@ -3867,6 +3878,17 @@ func compatibilityRowsFromRecords(startSeq uint64, records []channel.Record) ([]
 }
 
 func decodeCompatibilityRecordPayload(payload []byte) (messageRow, error) {
+	return decodeCompatibilityRecordPayloadWithOwnership(payload, true)
+}
+
+// decodeCompatibilityRecordPayloadBorrowed decodes an immutable record payload
+// without copying Payload or PublicationMetadata bytes when the caller keeps
+// the input slice alive through synchronous commit staging.
+func decodeCompatibilityRecordPayloadBorrowed(payload []byte) (messageRow, error) {
+	return decodeCompatibilityRecordPayloadWithOwnership(payload, false)
+}
+
+func decodeCompatibilityRecordPayloadWithOwnership(payload []byte, cloneBytes bool) (messageRow, error) {
 	if len(payload) < channel.DurableMessageHeaderSize {
 		return messageRow{}, io.ErrUnexpectedEOF
 	}
@@ -3918,7 +3940,11 @@ func decodeCompatibilityRecordPayload(payload []byte) (messageRow, error) {
 	if err != nil {
 		return messageRow{}, err
 	}
-	row.Payload = append([]byte(nil), row.Payload...)
+	if cloneBytes {
+		row.Payload = append([]byte(nil), row.Payload...)
+	} else {
+		row.Payload = row.Payload[:len(row.Payload):len(row.Payload)]
+	}
 	if payload[0] == channel.PublicationMessageCodecVersion {
 		if len(payload)-pos < 8 {
 			return messageRow{}, channel.ErrCorruptValue
@@ -3932,7 +3958,11 @@ func decodeCompatibilityRecordPayload(payload []byte) (messageRow, error) {
 		if err := row.validate(); err != nil {
 			return messageRow{}, channel.ErrCorruptValue
 		}
-		row.PublicationMetadata = bytes.Clone(row.PublicationMetadata)
+		if cloneBytes {
+			row.PublicationMetadata = bytes.Clone(row.PublicationMetadata)
+		} else {
+			row.PublicationMetadata = row.PublicationMetadata[:len(row.PublicationMetadata):len(row.PublicationMetadata)]
+		}
 	} else if serverTimestampMS, ok := decodeCompatibilityServerTimestamp(payload, pos); ok {
 		row.ServerTimestampMS = serverTimestampMS
 	}

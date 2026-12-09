@@ -35,38 +35,69 @@ func (r *PresenceResolver) EndpointsByTargets(ctx context.Context, batches []onl
 		return results
 	}
 	groups := make([]presenceusecase.EndpointLookupGroup, len(batches))
+	totalUIDs := 0
+	for _, batch := range batches {
+		totalUIDs += len(batch.Recipients)
+	}
+	var uidBacking []string
+	if totalUIDs > 0 {
+		uidBacking = make([]string, totalUIDs)
+	}
+	uidOffset := 0
 	for i, batch := range batches {
 		groups[i].Target = presenceTargetFromOnlineDeliveryTarget(batch.Target)
-		groups[i].UIDs = make([]string, 0, len(batch.Recipients))
-		for _, recipient := range batch.Recipients {
-			groups[i].UIDs = append(groups[i].UIDs, recipient.UID)
+		n := len(batch.Recipients)
+		if n == 0 {
+			groups[i].UIDs = []string{}
+			continue
 		}
+		uids := uidBacking[uidOffset : uidOffset+n : uidOffset+n]
+		for j, recipient := range batch.Recipients {
+			uids[j] = recipient.UID
+		}
+		groups[i].UIDs = uids
+		uidOffset += n
 	}
 	resolved := r.presence.EndpointsByTargets(ctx, groups)
+	totalRoutes := 0
+	limit := len(results)
+	if len(resolved) < limit {
+		limit = len(resolved)
+	}
+	for i := 0; i < limit; i++ {
+		totalRoutes += len(resolved[i].Routes)
+	}
+	var routeBacking []onlinedelivery.Route
+	if totalRoutes > 0 {
+		routeBacking = make([]onlinedelivery.Route, totalRoutes)
+	}
+	routeOffset := 0
 	for i := range results {
 		if i >= len(resolved) {
 			results[i].Err = runtimedelivery.ErrPresenceResultMissing
 			continue
 		}
 		results[i].Err = resolved[i].Err
-		results[i].Routes = onlineDeliveryRoutesFromPresence(resolved[i].Routes)
+		routes := resolved[i].Routes
+		if routes == nil {
+			continue
+		}
+		if len(routes) == 0 {
+			results[i].Routes = []onlinedelivery.Route{}
+			continue
+		}
+		dst := routeBacking[routeOffset : routeOffset+len(routes) : routeOffset+len(routes)]
+		for j, route := range routes {
+			dst[j] = onlinedelivery.Route{
+				UID: route.UID, OwnerNodeID: route.OwnerNodeID, OwnerBootID: route.OwnerBootID,
+				OwnerSeq: route.OwnerSeq, SessionID: route.SessionID, DeviceID: route.DeviceID,
+				DeviceFlag: route.DeviceFlag, DeviceLevel: route.DeviceLevel,
+			}
+		}
+		results[i].Routes = dst
+		routeOffset += len(routes)
 	}
 	return results
-}
-
-func onlineDeliveryRoutesFromPresence(routes []presenceusecase.Route) []onlinedelivery.Route {
-	if routes == nil {
-		return nil
-	}
-	out := make([]onlinedelivery.Route, 0, len(routes))
-	for _, route := range routes {
-		out = append(out, onlinedelivery.Route{
-			UID: route.UID, OwnerNodeID: route.OwnerNodeID, OwnerBootID: route.OwnerBootID,
-			OwnerSeq: route.OwnerSeq, SessionID: route.SessionID, DeviceID: route.DeviceID,
-			DeviceFlag: route.DeviceFlag, DeviceLevel: route.DeviceLevel,
-		})
-	}
-	return out
 }
 
 func presenceTargetFromOnlineDeliveryTarget(target authority.Target) presenceusecase.RouteTarget {

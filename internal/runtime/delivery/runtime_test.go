@@ -6,6 +6,7 @@ import (
 	"reflect"
 	goruntime "runtime"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1686,5 +1687,97 @@ func waitForRuntimeState(t *testing.T, runtime *Runtime, want runtimeState) {
 			t.Fatalf("runtime state = %d, want %d", got, want)
 		}
 		goruntime.Gosched()
+	}
+}
+
+func TestRuntimeProcessPlanManyOwnersOfflineDedupAndLazyErrorSample(t *testing.T) {
+	// 12 distinct owners (>8 inline owner table threshold), duplicate offline UIDs
+	// across targets, and a retry-exhausted failure on owner 11's second route.
+	const ownerCount = 12
+	plan := onlinedelivery.RecipientDeliveryPlan{
+		Mode:    onlinedelivery.ModeDurable,
+		Event:   channelappendcontract.CommittedEnvelope{MessageID: 88, MessageSeq: 88},
+		Targets: make([]onlinedelivery.RecipientTargetBatch, ownerCount+1),
+	}
+	results := make([]TargetPresenceResult, ownerCount+1)
+	for i := 0; i < ownerCount; i++ {
+		uid := "online-" + strconv.Itoa(i)
+		offlineUID := "offline-dup-" + strconv.Itoa(i%3)
+		plan.Targets[i] = onlinedelivery.RecipientTargetBatch{
+			Target: runtimeTargetForTest(uint16(i + 1)),
+			Recipients: []channelappendcontract.Recipient{
+				{UID: uid},
+				{UID: offlineUID},
+			},
+		}
+		results[i] = TargetPresenceResult{
+			Routes: []onlinedelivery.Route{{
+				UID:         uid,
+				OwnerNodeID: uint64(i + 2),
+				OwnerBootID: 1,
+				OwnerSeq:    uint64(i + 1),
+				SessionID:   uint64(i + 100),
+			}},
+		}
+	}
+	// Extra target routed to owner 12 (OwnerNodeID = 13) whose route fails retries.
+	failingTarget := runtimeTargetForTest(200)
+	failingRoute := onlinedelivery.Route{
+		UID:         "failing-uid",
+		OwnerNodeID: uint64(ownerCount + 1),
+		OwnerBootID: 1,
+		OwnerSeq:    999,
+		SessionID:   999,
+	}
+	plan.Targets[ownerCount] = onlinedelivery.RecipientTargetBatch{
+		Target:     failingTarget,
+		Recipients: []channelappendcontract.Recipient{{UID: failingRoute.UID}, {UID: "offline-dup-0"}},
+	}
+	results[ownerCount] = TargetPresenceResult{Routes: []onlinedelivery.Route{failingRoute}}
+
+	offline := &recordingOfflineRecipientsObserver{}
+	observer := &recordingRuntimeObserver{}
+	runtime := NewRuntime(RuntimeOptions{
+		LocalNodeID: 1,
+		Presence: planPresenceResolverFunc(func(context.Context, []onlinedelivery.RecipientTargetBatch) []TargetPresenceResult {
+			return results
+		}),
+		RemoteOwnerPusher: remoteOwnerPusherFunc(func(_ context.Context, push onlinedelivery.OwnerPush) (onlinedelivery.OwnerPushResult, error) {
+			var res onlinedelivery.OwnerPushResult
+			for _, route := range push.Routes {
+				if route == failingRoute {
+					res.Retryable = append(res.Retryable, route)
+				} else {
+					res.Accepted = append(res.Accepted, route)
+				}
+			}
+			return res, nil
+		}),
+		OfflineRecipientsObserver: offline,
+		OwnerConcurrency:          4,
+		RetryMaxAttempts:          1,
+		RetryInitialBackoff:       time.Nanosecond,
+		RetryMaxBackoff:           time.Nanosecond,
+		Observer:                  observer,
+	})
+
+	runtime.runPlan(context.Background(), plan)
+
+	observedOffline := offline.snapshot()
+	sort.Strings(observedOffline)
+	wantOffline := []string{"offline-dup-0", "offline-dup-1", "offline-dup-2"}
+	if !reflect.DeepEqual(observedOffline, wantOffline) {
+		t.Fatalf("offline UIDs = %v, want %v", observedOffline, wantOffline)
+	}
+	terminal := observer.lastTerminal()
+	if terminal.Result != ObservationResultRetryExhausted {
+		t.Fatalf("terminal result = %q, want retry_exhausted", terminal.Result)
+	}
+	if terminal.Failure.Phase != PlanFailurePhaseOwnerPush ||
+		terminal.Failure.RecipientUID != failingRoute.UID ||
+		terminal.Failure.Target != failingTarget ||
+		terminal.Failure.OwnerNodeID != failingRoute.OwnerNodeID ||
+		!errors.Is(terminal.Failure.Err, ErrOwnerPushRetryExhausted) {
+		t.Fatalf("failure sample = %#v, want failingRoute %#v on target %#v", terminal.Failure, failingRoute, failingTarget)
 	}
 }

@@ -9,8 +9,9 @@ import (
 const defaultAckTrackerShardCount = 32
 
 const ackBindBatchStackShards = 64
-const ackBindBatchStackEntries = 128
+const ackBindBatchStackEntries = 256
 const localAckFinishBatchStackEntries = 512
+const ackSessionInlineMessages = 4
 
 // AckTrackerOptions configures an owner-local recvack tracker.
 type AckTrackerOptions struct {
@@ -79,7 +80,68 @@ type ackTrackerShard struct {
 	// byMessage stores protocol state and bind ownership by exact message identity.
 	byMessage map[ackMessageKey]ackTrackerEntry
 	// bySession indexes pending message IDs for session cleanup and limits.
-	bySession map[ackSessionKey]map[uint64]struct{}
+	bySession map[ackSessionKey]ackSessionMessages
+}
+
+// ackSessionMessages stores up to ackSessionInlineMessages pending message IDs
+// inline to avoid per-message map allocation and deletion churn on the common
+// steady-state path, spilling to extra only when a session exceeds that bound.
+type ackSessionMessages struct {
+	inline [ackSessionInlineMessages]uint64
+	count  uint8
+	extra  map[uint64]struct{}
+}
+
+func (s *ackSessionMessages) len() int {
+	if s.extra != nil {
+		return len(s.extra)
+	}
+	return int(s.count)
+}
+
+func (s *ackSessionMessages) add(messageID uint64) {
+	if s.extra != nil {
+		s.extra[messageID] = struct{}{}
+		return
+	}
+	n := int(s.count)
+	for i := 0; i < n; i++ {
+		if s.inline[i] == messageID {
+			return
+		}
+	}
+	if n < len(s.inline) {
+		s.inline[n] = messageID
+		s.count = uint8(n + 1)
+		return
+	}
+	extra := make(map[uint64]struct{}, len(s.inline)+1)
+	for i := 0; i < n; i++ {
+		extra[s.inline[i]] = struct{}{}
+	}
+	extra[messageID] = struct{}{}
+	s.inline = [ackSessionInlineMessages]uint64{}
+	s.count = 0
+	s.extra = extra
+}
+
+func (s *ackSessionMessages) remove(messageID uint64) bool {
+	if s.extra != nil {
+		delete(s.extra, messageID)
+		return len(s.extra) == 0
+	}
+	n := int(s.count)
+	for i := 0; i < n; i++ {
+		if s.inline[i] != messageID {
+			continue
+		}
+		last := n - 1
+		s.inline[i] = s.inline[last]
+		s.inline[last] = 0
+		s.count = uint8(last)
+		return last == 0
+	}
+	return n == 0
 }
 
 // ackTrackerEntry keeps protocol-visible pending state separate from internal
@@ -143,7 +205,7 @@ func NewAckTracker(opts AckTrackerOptions) *AckTracker {
 	}
 	for i := range tracker.shards {
 		tracker.shards[i].byMessage = make(map[ackMessageKey]ackTrackerEntry)
-		tracker.shards[i].bySession = make(map[ackSessionKey]map[uint64]struct{})
+		tracker.shards[i].bySession = make(map[ackSessionKey]ackSessionMessages)
 	}
 	return tracker
 }
@@ -181,17 +243,14 @@ func (t *AckTracker) BindResult(pending PendingRecvAck) AckBindResult {
 	sessionKey := ackSessionKey{uid: pending.UID, sessionID: pending.SessionID}
 	messages := shard.bySession[sessionKey]
 	entry, existed := shard.byMessage[messageKey]
-	if t.maxPendingPerSession > 0 && !existed && len(messages) >= t.maxPendingPerSession {
+	if t.maxPendingPerSession > 0 && !existed && messages.len() >= t.maxPendingPerSession {
 		return AckBindResult{PendingCount: int(t.pendingCount.Load())}
-	}
-	if messages == nil {
-		messages = make(map[uint64]struct{})
-		shard.bySession[sessionKey] = messages
 	}
 	token := t.newBindToken()
 	entry.addAttempt(pending, token)
 	shard.byMessage[messageKey] = entry
-	messages[pending.MessageID] = struct{}{}
+	messages.add(pending.MessageID)
+	shard.bySession[sessionKey] = messages
 	if !existed {
 		return AckBindResult{Bound: true, Added: true, Token: token, PendingCount: int(t.pendingCount.Add(1))}
 	}
@@ -202,7 +261,17 @@ func (t *AckTracker) BindResult(pending PendingRecvAck) AckBindResult {
 // affected shard once. Every non-zero token must receive exactly one finish or
 // cancel unless identity-based ack/session/expiry cleanup wins first.
 func (t *AckTracker) BindBatch(pending []PendingRecvAck) AckBindBatchResult {
-	result := AckBindBatchResult{Tokens: make([]AckBindToken, len(pending))}
+	return t.bindBatchInto(pending, make([]AckBindToken, len(pending)))
+}
+
+func (t *AckTracker) bindBatchInto(pending []PendingRecvAck, tokens []AckBindToken) AckBindBatchResult {
+	if cap(tokens) < len(pending) {
+		tokens = make([]AckBindToken, len(pending))
+	} else {
+		tokens = tokens[:len(pending)]
+		clear(tokens)
+	}
+	result := AckBindBatchResult{Tokens: tokens}
 	if t == nil {
 		return result
 	}
@@ -272,17 +341,14 @@ func (t *AckTracker) BindBatch(pending []PendingRecvAck) AckBindBatchResult {
 			sessionKey := ackSessionKey{uid: item.UID, sessionID: item.SessionID}
 			messages := shard.bySession[sessionKey]
 			entry, existed := shard.byMessage[messageKey]
-			if t.maxPendingPerSession > 0 && !existed && len(messages) >= t.maxPendingPerSession {
+			if t.maxPendingPerSession > 0 && !existed && messages.len() >= t.maxPendingPerSession {
 				continue
-			}
-			if messages == nil {
-				messages = make(map[uint64]struct{})
-				shard.bySession[sessionKey] = messages
 			}
 			token := t.newBindToken()
 			entry.addAttempt(item, token)
 			shard.byMessage[messageKey] = entry
-			messages[item.MessageID] = struct{}{}
+			messages.add(item.MessageID)
+			shard.bySession[sessionKey] = messages
 			result.Tokens[inputIndex] = token
 			result.Bound++
 			if !existed {
@@ -441,16 +507,26 @@ func (t *AckTracker) SessionClosed(uid string, sessionID uint64) []PendingRecvAc
 	defer shard.mu.Unlock()
 
 	sessionKey := ackSessionKey{uid: uid, sessionID: sessionID}
-	messageIDs := shard.bySession[sessionKey]
-	if len(messageIDs) == 0 {
+	messageIDs, ok := shard.bySession[sessionKey]
+	if !ok || messageIDs.len() == 0 {
 		return nil
 	}
-	removed := make([]PendingRecvAck, 0, len(messageIDs))
-	for messageID := range messageIDs {
-		messageKey := ackMessageKey{uid: uid, sessionID: sessionID, messageID: messageID}
-		if entry, ok := shard.byMessage[messageKey]; ok {
-			removed = append(removed, entry.pending)
-			delete(shard.byMessage, messageKey)
+	removed := make([]PendingRecvAck, 0, messageIDs.len())
+	if messageIDs.extra != nil {
+		for messageID := range messageIDs.extra {
+			messageKey := ackMessageKey{uid: uid, sessionID: sessionID, messageID: messageID}
+			if entry, ok := shard.byMessage[messageKey]; ok {
+				removed = append(removed, entry.pending)
+				delete(shard.byMessage, messageKey)
+			}
+		}
+	} else {
+		for i := 0; i < int(messageIDs.count); i++ {
+			messageKey := ackMessageKey{uid: uid, sessionID: sessionID, messageID: messageIDs.inline[i]}
+			if entry, ok := shard.byMessage[messageKey]; ok {
+				removed = append(removed, entry.pending)
+				delete(shard.byMessage, messageKey)
+			}
 		}
 	}
 	delete(shard.bySession, sessionKey)
@@ -640,12 +716,13 @@ func (e ackTrackerEntry) hasDeliveryAfter(cutoff int64) bool {
 }
 
 func (t *AckTracker) deleteSessionMessageLocked(shard *ackTrackerShard, key ackSessionKey, messageID uint64) {
-	messages := shard.bySession[key]
-	if messages == nil {
+	messages, ok := shard.bySession[key]
+	if !ok {
 		return
 	}
-	delete(messages, messageID)
-	if len(messages) == 0 {
+	if messages.remove(messageID) {
 		delete(shard.bySession, key)
+		return
 	}
+	shard.bySession[key] = messages
 }

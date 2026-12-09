@@ -542,7 +542,27 @@ func (c *Client) Recv(ctx context.Context) (*frame.RecvPacket, error) {
 
 // RecvAck sends a RECVACK control frame for one received message.
 func (c *Client) RecvAck(ctx context.Context, messageID int64, messageSeq uint64) error {
-	return c.writeControl(ctx, &frame.RecvackPacket{MessageID: messageID, MessageSeq: messageSeq})
+	if c == nil {
+		return ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	conn := c.conn
+	if conn == nil {
+		c.mu.Unlock()
+		return ErrNotConnected
+	}
+	c.mu.Unlock()
+	return c.writeRecvAckToConn(ctx, messageID, messageSeq, conn, true)
 }
 
 // Ping sends a PING control frame.
@@ -588,6 +608,23 @@ func (c *Client) writeControl(ctx context.Context, f frame.Frame) error {
 }
 
 func (c *Client) writeControlToConn(ctx context.Context, f frame.Frame, conn net.Conn, wait bool) error {
+	return c.writeControlRequestToConn(ctx, writeRequest{
+		kind:  writeKindFrame,
+		frame: f,
+	}, conn, wait)
+}
+
+func (c *Client) writeRecvAckToConn(ctx context.Context, messageID int64, messageSeq uint64, conn net.Conn, wait bool) error {
+	return c.writeControlRequestToConn(ctx, writeRequest{
+		kind: writeKindRecvack,
+		recvack: frame.RecvackPacket{
+			MessageID:  messageID,
+			MessageSeq: messageSeq,
+		},
+	}, conn, wait)
+}
+
+func (c *Client) writeControlRequestToConn(ctx context.Context, req writeRequest, conn net.Conn, wait bool) error {
 	if conn == nil {
 		return ErrNotConnected
 	}
@@ -600,15 +637,11 @@ func (c *Client) writeControlToConn(ctx context.Context, f frame.Frame, conn net
 
 	var result chan error
 	if wait {
-		result = make(chan error, 1)
+		result = controlResultChanPool.Get().(chan error)
 	}
-	req := writeRequest{
-		kind:   writeKindFrame,
-		frame:  f,
-		result: result,
-		ctx:    ctx,
-		conn:   conn,
-	}
+	req.result = result
+	req.ctx = ctx
+	req.conn = conn
 	if !wait {
 		select {
 		case c.writeCh <- req:
@@ -625,12 +658,15 @@ func (c *Client) writeControlToConn(ctx context.Context, f frame.Frame, conn net
 	select {
 	case c.writeCh <- req:
 	case <-c.closeCh:
+		controlResultChanPool.Put(result)
 		return ErrClosed
 	case <-ctx.Done():
+		controlResultChanPool.Put(result)
 		return ctx.Err()
 	}
 	select {
 	case err := <-result:
+		controlResultChanPool.Put(result)
 		return err
 	case <-c.closeCh:
 		return ErrClosed
@@ -1062,7 +1098,7 @@ func (c *Client) withDeadline(ctx context.Context, setDeadline func(time.Time) e
 	var canceled chan struct{}
 	var stopCancellation func() bool
 	if ctx.Done() != nil {
-		canceled = make(chan struct{})
+		canceled = deadlineCancelChanPool.Get().(chan struct{})
 		stopCancellation = context.AfterFunc(ctx, func() {
 			_ = setDeadline(time.Now())
 			close(canceled)
@@ -1070,10 +1106,61 @@ func (c *Client) withDeadline(ctx context.Context, setDeadline func(time.Time) e
 	}
 
 	err := op()
-	if stopCancellation != nil && !stopCancellation() {
-		<-canceled
+	if stopCancellation != nil {
+		if stopCancellation() {
+			deadlineCancelChanPool.Put(canceled)
+		} else {
+			<-canceled
+		}
 	}
 	_ = setDeadline(time.Time{})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
+	return err
+}
+
+func (c *Client) writeDataWithDeadline(ctx context.Context, conn net.Conn, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := conn.SetWriteDeadline(c.operationDeadline(ctx)); err != nil {
+		return err
+	}
+
+	var canceled chan struct{}
+	var stopCancellation func() bool
+	if ctx.Done() != nil {
+		canceled = deadlineCancelChanPool.Get().(chan struct{})
+		stopCancellation = context.AfterFunc(ctx, func() {
+			_ = conn.SetWriteDeadline(time.Now())
+			close(canceled)
+		})
+	}
+
+	var err error
+	for len(data) > 0 {
+		var n int
+		n, err = conn.Write(data)
+		if err != nil {
+			break
+		}
+		if n == 0 {
+			err = io.ErrShortWrite
+			break
+		}
+		data = data[n:]
+	}
+	if stopCancellation != nil {
+		if stopCancellation() {
+			deadlineCancelChanPool.Put(canceled)
+		} else {
+			<-canceled
+		}
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr

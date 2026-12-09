@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +14,31 @@ import (
 )
 
 const maxPendingReadBarriers = 256
+
+const maxPooledBatchTransportCap = 128
+
+var batchTransportPool = sync.Pool{
+	New: func() any {
+		return &batchTransport{envelopes: make([]Envelope, 0, 16)}
+	},
+}
+
+func borrowBatchTransport() *batchTransport {
+	return batchTransportPool.Get().(*batchTransport)
+}
+
+func releaseBatchTransport(tx *batchTransport) {
+	if tx == nil {
+		return
+	}
+	clear(tx.envelopes)
+	if cap(tx.envelopes) <= maxPooledBatchTransportCap {
+		tx.envelopes = tx.envelopes[:0]
+	} else {
+		tx.envelopes = make([]Envelope, 0, 16)
+	}
+	batchTransportPool.Put(tx)
+}
 
 // readBarrierRequest completes only after ReadIndex quorum confirmation and
 // durable local apply. Canceled unconfirmed requests remain counted until Raft
@@ -150,14 +176,10 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 	if len(slotIDs) > len(pendingStack) {
 		pending = make([]pendingBarrier, 0, len(slotIDs))
 	}
-	var envStack [8]Envelope
-	var batchTx batchTransport
+	var batchTx *batchTransport
 	if !tracing {
-		if len(slotIDs)*2 <= len(envStack) {
-			batchTx.envelopes = envStack[:0]
-		} else {
-			batchTx.envelopes = make([]Envelope, 0, len(slotIDs)*2)
-		}
+		batchTx = borrowBatchTransport()
+		defer releaseBatchTransport(batchTx)
 	}
 
 	for i, id := range slotIDs {
@@ -179,7 +201,7 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 				trace.DropBarrierGroup()
 			}
 		}
-		if !tracing && r.tryInlineReadBarrier(g, req, &batchTx) {
+		if !tracing && r.tryInlineReadBarrier(g, req, batchTx) {
 			select {
 			case err := <-req.resp:
 				errs[i] = err
@@ -204,7 +226,7 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 		pending = append(pending, pendingBarrier{idx: i, slot: g, req: req, timing: timing})
 	}
 
-	if len(batchTx.envelopes) > 0 {
+	if batchTx != nil && len(batchTx.envelopes) > 0 {
 		_ = r.opts.Transport.Send(context.Background(), batchTx.envelopes)
 	}
 
@@ -275,13 +297,8 @@ func (r *Runtime) StepBatch(ctx context.Context, envelopes []Envelope) error {
 	}
 	r.mu.RUnlock()
 
-	var envStack [8]Envelope
-	var batchTx batchTransport
-	if len(envelopes) <= len(envStack) {
-		batchTx.envelopes = envStack[:0]
-	} else {
-		batchTx.envelopes = make([]Envelope, 0, len(envelopes))
-	}
+	batchTx := borrowBatchTransport()
+	defer releaseBatchTransport(batchTx)
 	for i := range envelopes {
 		g := slots[i]
 		if g == nil {
@@ -289,7 +306,7 @@ func (r *Runtime) StepBatch(ctx context.Context, envelopes []Envelope) error {
 		}
 		env := envelopes[i]
 		if (env.Message.Type == raftpb.MsgHeartbeat || env.Message.Type == raftpb.MsgHeartbeatResp) &&
-			r.tryInlineStep(g, env.Message, &batchTx) {
+			r.tryInlineStep(g, env.Message, batchTx) {
 			continue
 		}
 		if err := g.enqueueRequest(env.Message); err != nil {
