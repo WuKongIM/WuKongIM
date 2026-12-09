@@ -313,12 +313,19 @@ func (s *Shard) getChannelRuntimeMetaByKey(ctx context.Context, key []byte, chan
 			return ChannelRuntimeMeta{}, false, err
 		}
 	}
-	value, ok, err := s.db.get(key)
+	var (
+		meta      ChannelRuntimeMeta
+		decodeErr error
+	)
+	ok, err := s.db.engine.View(key, func(value []byte) error {
+		meta, decodeErr = decodeChannelRuntimeMetaValue(key, value)
+		if decodeErr == nil {
+			meta.ChannelID = channelID
+			meta.ChannelType = channelType
+		}
+		return decodeErr
+	})
 	if err != nil || !ok {
-		return ChannelRuntimeMeta{}, ok, err
-	}
-	meta, err := channelRuntimeMetaTable.decodeValue(key, channelRuntimeMetaPrimaryKey(channelID, channelType), value)
-	if err != nil {
 		return ChannelRuntimeMeta{}, false, err
 	}
 	return meta, true, nil
@@ -364,9 +371,28 @@ func validateChannelRuntimeMeta(meta ChannelRuntimeMeta) error {
 }
 
 func normalizeChannelRuntimeMeta(meta ChannelRuntimeMeta) ChannelRuntimeMeta {
-	meta.Replicas = append([]uint64(nil), meta.Replicas...)
-	meta.ISR = append([]uint64(nil), meta.ISR...)
+	meta.Replicas, meta.ISR = cloneUint64SlicePair(meta.Replicas, meta.ISR)
 	return normalizeOwnedChannelRuntimeMeta(meta)
+}
+
+// cloneUint64SlicePair packs both replica and ISR copies into a single backing
+// allocation while preserving full-slice capacity isolation between the two.
+func cloneUint64SlicePair(a, b []uint64) ([]uint64, []uint64) {
+	na, nb := len(a), len(b)
+	if na == 0 && nb == 0 {
+		return nil, nil
+	}
+	buf := make([]uint64, na+nb)
+	var outA, outB []uint64
+	if na > 0 {
+		copy(buf[:na], a)
+		outA = buf[:na:na]
+	}
+	if nb > 0 {
+		copy(buf[na:], b)
+		outB = buf[na : na+nb : na+nb]
+	}
+	return outA, outB
 }
 
 // normalizeOwnedChannelRuntimeMeta consumes freshly decoded or cloned replica
@@ -386,6 +412,13 @@ func normalizeOwnedChannelRuntimeMeta(meta ChannelRuntimeMeta) ChannelRuntimeMet
 // NormalizeChannelRuntimeMeta returns the canonical representation of runtime metadata.
 func NormalizeChannelRuntimeMeta(meta ChannelRuntimeMeta) ChannelRuntimeMeta {
 	return normalizeChannelRuntimeMeta(meta)
+}
+
+// NormalizeOwnedChannelRuntimeMeta canonicalizes runtime metadata whose Replicas
+// and ISR slices are already exclusively owned by the caller (for example right
+// after RPC decoding), avoiding redundant slice clones.
+func NormalizeOwnedChannelRuntimeMeta(meta ChannelRuntimeMeta) ChannelRuntimeMeta {
+	return normalizeOwnedChannelRuntimeMeta(meta)
 }
 
 func resolveMonotonicChannelRuntimeMeta(existing ChannelRuntimeMeta, exists bool, candidate ChannelRuntimeMeta) (ChannelRuntimeMeta, MonotonicResult) {
@@ -655,8 +688,20 @@ func normalizeOwnedUint64Set(values []uint64) []uint64 {
 	if len(values) == 0 {
 		return nil
 	}
+	if isStrictlyIncreasingUint64(values) {
+		return values
+	}
 	slices.Sort(values)
 	return slices.Compact(values)
+}
+
+func isStrictlyIncreasingUint64(values []uint64) bool {
+	for i := 1; i < len(values); i++ {
+		if values[i] <= values[i-1] {
+			return false
+		}
+	}
+	return true
 }
 
 func containsUint64(values []uint64, target uint64) bool {

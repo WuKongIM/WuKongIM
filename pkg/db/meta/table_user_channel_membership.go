@@ -1,10 +1,13 @@
 package meta
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/schema"
 )
 
@@ -316,22 +319,129 @@ func (s *Shard) ListUserChannelMembershipPage(ctx context.Context, uid string, c
 	if err := validatePageLimit(limit); err != nil {
 		return nil, UserChannelMembershipCursor{}, false, err
 	}
-	var after KeyParts
+
+	// Build scan bounds on stack buffers to avoid KeyParts and prefix slice churn.
+	var baseBuf [metaIndexPrefixLen]byte
+	basePrefix := appendIndexPrefix(baseBuf[:0], s.hashSlot, TableIDUserChannelMembership, userChannelMembershipActivationIndexID)
+
+	var scanPrefixBuf [128]byte
+	scanPrefix := append(scanPrefixBuf[:0], basePrefix...)
+	scanPrefix = keycodec.AppendString(scanPrefix, uid)
+	span := keycodec.NewPrefixSpan(scanPrefix)
 	if cursor != (UserChannelMembershipCursor{}) {
-		after = KeyParts{String(uid), Int64Desc(cursor.ActivatedAt), String(cursor.ChannelID), Int64Ordered(cursor.ChannelType)}
+		var afterBuf [256]byte
+		afterKey := append(afterBuf[:0], scanPrefix...)
+		afterKey = keycodec.AppendInt64Desc(afterKey, cursor.ActivatedAt)
+		afterKey = keycodec.AppendString(afterKey, cursor.ChannelID)
+		afterKey = keycodec.AppendInt64Ordered(afterKey, cursor.ChannelType)
+		span.Start = keycodec.PrefixEnd(afterKey)
 	}
-	rows, next, done, err := userChannelMembershipTable.ScanIndex(ctx, s, userChannelMembershipActivationIndexID, KeyParts{String(uid)}, after, limit)
+
+	iter, err := s.newTableReadIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
 	if err != nil {
 		return nil, UserChannelMembershipCursor{}, false, err
 	}
-	nextCursor := cursor
-	if len(next) >= 4 {
-		nextCursor = UserChannelMembershipCursor{ActivatedAt: next[1].I64, ChannelID: next[2].S, ChannelType: next[3].I64}
-	} else if len(rows) > 0 {
-		last := rows[len(rows)-1]
-		nextCursor = UserChannelMembershipCursor{ActivatedAt: last.ActivatedAt, ChannelID: last.ChannelID, ChannelType: last.ChannelType}
+	defer iter.Close()
+
+	// Pre-build constant primary-key prefix: rowPrefix + KeyString(uid).
+	var rowKeyStack [256]byte
+	rowKeyPrefix := appendRowPrefix(rowKeyStack[:0], s.hashSlot, TableIDUserChannelMembership)
+	rowKeyPrefix = keycodec.AppendString(rowKeyPrefix, uid)
+	rowKeyPrefixLen := len(rowKeyPrefix)
+	rowKeyBuf := rowKeyPrefix
+
+	rows := make([]UserChannelMembership, 0, limit)
+	for ok := iter.First(); ok; ok = iter.Next() {
+		if err := contextErr(ctx); err != nil {
+			return nil, UserChannelMembershipCursor{}, false, err
+		}
+		rawKey := iter.KeyView()
+		if !bytes.HasPrefix(rawKey, basePrefix) {
+			continue
+		}
+		rest := rawKey[len(basePrefix):]
+		rawUID, rest, ok := readRawKeyString(rest)
+		if !ok || len(rest) < 8 {
+			return nil, UserChannelMembershipCursor{}, false, dberrors.ErrCorruptValue
+		}
+		idxActivatedAt := int64((^binary.BigEndian.Uint64(rest[:8])) ^ (uint64(1) << 63))
+		rest = rest[8:]
+		rawChannelID, rest, ok := readRawKeyString(rest)
+		if !ok || len(rest) != 8 {
+			return nil, UserChannelMembershipCursor{}, false, dberrors.ErrCorruptValue
+		}
+		rawChannelType := rest[:8]
+		idxChannelType := int64(binary.BigEndian.Uint64(rawChannelType) ^ (uint64(1) << 63))
+		if len(rawUID) == 0 || len(rawUID) > maxKeyStringLen || len(rawChannelID) == 0 || len(rawChannelID) > maxKeyStringLen {
+			return nil, UserChannelMembershipCursor{}, false, dberrors.ErrCorruptValue
+		}
+		if string(rawUID) != uid {
+			continue
+		}
+
+		// Assemble primary key into reusable scratch buffer without heap allocations.
+		rowKeyBuf = rowKeyBuf[:rowKeyPrefixLen]
+		rowKeyBuf = binary.BigEndian.AppendUint16(rowKeyBuf, uint16(len(rawChannelID)))
+		rowKeyBuf = append(rowKeyBuf, rawChannelID...)
+		rowKeyBuf = append(rowKeyBuf, rawChannelType...)
+		rowKeyBuf = binary.BigEndian.AppendUint16(rowKeyBuf, userChannelMembershipPrimaryFamilyID)
+
+		var (
+			row    UserChannelMembership
+			exists bool
+		)
+		decodeFn := func(value []byte) error {
+			var decErr error
+			row, decErr = decodeUserChannelMembershipValue(uid, "", idxChannelType, value)
+			return decErr
+		}
+		if s.readSnapshot != nil {
+			exists, err = s.readSnapshot.View(rowKeyBuf, decodeFn)
+		} else {
+			exists, err = s.db.engine.View(rowKeyBuf, decodeFn)
+		}
+		if err != nil {
+			return nil, UserChannelMembershipCursor{}, false, err
+		}
+		if !exists || row.ActivatedAt != idxActivatedAt || row.ChannelType != idxChannelType {
+			continue
+		}
+		if len(rows) == limit {
+			last := rows[len(rows)-1]
+			return rows, UserChannelMembershipCursor{
+				ActivatedAt: last.ActivatedAt,
+				ChannelID:   last.ChannelID,
+				ChannelType: last.ChannelType,
+			}, false, nil
+		}
+		row.ChannelID = string(rawChannelID)
+		rows = append(rows, row)
 	}
-	return rows, nextCursor, done, nil
+	if err := iter.Error(); err != nil {
+		return nil, UserChannelMembershipCursor{}, false, err
+	}
+	nextCursor := cursor
+	if len(rows) > 0 {
+		last := rows[len(rows)-1]
+		nextCursor = UserChannelMembershipCursor{
+			ActivatedAt: last.ActivatedAt,
+			ChannelID:   last.ChannelID,
+			ChannelType: last.ChannelType,
+		}
+	}
+	return rows, nextCursor, true, nil
+}
+
+func readRawKeyString(src []byte) ([]byte, []byte, bool) {
+	if len(src) < 2 {
+		return nil, nil, false
+	}
+	n := int(binary.BigEndian.Uint16(src[:2]))
+	src = src[2:]
+	if len(src) < n {
+		return nil, nil, false
+	}
+	return src[:n], src[n:], true
 }
 
 func (b *Batch) UpsertUserChannelMembership(hashSlot HashSlot, membership UserChannelMembership) error {

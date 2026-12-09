@@ -73,42 +73,46 @@ var messageUpdateSpec = TableSpec[MessageUpdate]{
 		return value, nil
 	},
 	DecodeValue: func(pk KeyParts, value []byte) (MessageUpdate, error) {
-		r := MessageUpdate{ChannelID: pk[0].S, ChannelType: pk[1].I64, MessageID: pk[2].U64}
-		var err error
-		r.MessageSeq, value, err = readValueUint64(value)
-		if err != nil {
-			return r, err
-		}
-		r.Version, value, err = readValueUint64(value)
-		if err != nil {
-			return r, err
-		}
-		r.UpdateSeq, value, err = readValueUint64(value)
-		if err != nil {
-			return r, err
-		}
-		r.Payload, value, err = readValueBytes(value)
-		if err != nil {
-			return r, err
-		}
-		r.UpdatedAtMS, value, err = readValueInt64(value)
-		if err != nil {
-			return r, err
-		}
-		if len(value) < 1 {
-			return r, dberrors.ErrCorruptValue
-		}
-		r.Pending = value[0]
-		value = value[1:]
-		r.PendingAfterUID, value, err = readValueString(value)
-		if err != nil {
-			return r, err
-		}
-		if len(value) != 0 {
-			return r, dberrors.ErrCorruptValue
-		}
-		return r, nil
+		return decodeMessageUpdateValue(pk[0].S, pk[1].I64, pk[2].U64, value)
 	},
+}
+
+func decodeMessageUpdateValue(channelID string, channelType int64, messageID uint64, value []byte) (MessageUpdate, error) {
+	r := MessageUpdate{ChannelID: channelID, ChannelType: channelType, MessageID: messageID}
+	var err error
+	r.MessageSeq, value, err = readValueUint64(value)
+	if err != nil {
+		return r, err
+	}
+	r.Version, value, err = readValueUint64(value)
+	if err != nil {
+		return r, err
+	}
+	r.UpdateSeq, value, err = readValueUint64(value)
+	if err != nil {
+		return r, err
+	}
+	r.Payload, value, err = readValueBytes(value)
+	if err != nil {
+		return r, err
+	}
+	r.UpdatedAtMS, value, err = readValueInt64(value)
+	if err != nil {
+		return r, err
+	}
+	if len(value) < 1 {
+		return r, dberrors.ErrCorruptValue
+	}
+	r.Pending = value[0]
+	value = value[1:]
+	r.PendingAfterUID, value, err = readValueString(value)
+	if err != nil {
+		return r, err
+	}
+	if len(value) != 0 {
+		return r, dberrors.ErrCorruptValue
+	}
+	return r, nil
 }
 
 var messageUpdateTable = registerMetaTable(func() TableSpec[MessageUpdate] {
@@ -153,26 +157,30 @@ var messageUpdateHeadTable = registerMetaTable(TableSpec[MessageUpdateHead]{
 		return value, nil
 	},
 	DecodeValue: func(pk KeyParts, value []byte) (MessageUpdateHead, error) {
-		r := MessageUpdateHead{ChannelID: pk[0].S, ChannelType: pk[1].I64}
-		var err error
-		r.Generation, value, err = readValueString(value)
-		if err != nil {
-			return r, err
-		}
-		r.UpdateSeq, value, err = readValueUint64(value)
-		if err != nil {
-			return r, err
-		}
-		r.ReplicaSet, value, err = readValueString(value)
-		if err != nil {
-			return r, err
-		}
-		if len(value) != 0 {
-			return r, dberrors.ErrCorruptValue
-		}
-		return r, nil
+		return decodeMessageUpdateHeadValue(pk[0].S, pk[1].I64, value)
 	},
 })
+
+func decodeMessageUpdateHeadValue(channelID string, channelType int64, value []byte) (MessageUpdateHead, error) {
+	r := MessageUpdateHead{ChannelID: channelID, ChannelType: channelType}
+	var err error
+	r.Generation, value, err = readValueString(value)
+	if err != nil {
+		return r, err
+	}
+	r.UpdateSeq, value, err = readValueUint64(value)
+	if err != nil {
+		return r, err
+	}
+	r.ReplicaSet, value, err = readValueString(value)
+	if err != nil {
+		return r, err
+	}
+	if len(value) != 0 {
+		return r, dberrors.ErrCorruptValue
+	}
+	return r, nil
+}
 
 // MessageUpdateRequest is a channel-owned durable message-edit record.
 type MessageUpdateRequest struct {

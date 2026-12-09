@@ -48,6 +48,27 @@ func (s *Snapshot) Get(key []byte) ([]byte, bool, error) {
 	return append([]byte(nil), value...), true, nil
 }
 
+// View passes Pebble's borrowed value slice from the pinned snapshot to fn
+// while its closer is pinned. Callers must copy any bytes retained after fn returns.
+func (s *Snapshot) View(key []byte, fn func(value []byte) error) (bool, error) {
+	if s == nil || s.snapshot == nil {
+		return false, dberrors.ErrClosed
+	}
+	value, closer, err := s.snapshot.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	fnErr := fn(value)
+	closeErr := closer.Close()
+	if fnErr != nil {
+		return true, fnErr
+	}
+	return true, closeErr
+}
+
 // Close releases the pinned engine view.
 func (s *Snapshot) Close() error {
 	if s == nil || s.snapshot == nil {

@@ -8,7 +8,10 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 )
 
-const channelCacheCapacity = 8192
+const (
+	channelCacheCapacity = 8192
+	fastHashSlotCount    = 256
+)
 
 // MetaDB owns hash-slot-scoped metadata storage.
 type MetaDB struct {
@@ -18,6 +21,10 @@ type MetaDB struct {
 	recoveryEnabled bool
 	recoverySealed  bool
 	recoveryDBID    [16]byte
+
+	// fastShards pre-allocates immutable shard handles for standard 0..255 hash
+	// slots so hot point reads avoid MetaDB.mu contention and map lookups.
+	fastShards [fastHashSlotCount]Shard
 
 	mu         sync.Mutex
 	shards     map[HashSlot]*Shard
@@ -36,6 +43,9 @@ func NewDB(engine *engine.DB) *MetaDB {
 		shardLocks:   make(map[HashSlot]*sync.Mutex),
 		channelCache: newChannelReadCache(channelCacheCapacity),
 		runtimeCache: newRuntimeReadCache(),
+	}
+	for i := range db.fastShards {
+		db.fastShards[i] = Shard{db: db, hashSlot: HashSlot(i)}
 	}
 	if engine != nil {
 		db.committer = commit.NewCoordinator(engine, commit.Config{
@@ -64,6 +74,9 @@ func (db *MetaDB) close() {
 func (db *MetaDB) HashSlot(hashSlot HashSlot) *Shard {
 	if db == nil {
 		return nil
+	}
+	if int(hashSlot) < len(db.fastShards) && db.fastShards[hashSlot].db == db {
+		return &db.fastShards[hashSlot]
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -134,7 +147,7 @@ func (db *MetaDB) cachedChannel(cacheKey []byte) (Channel, bool) {
 	if db == nil || db.channelCache == nil {
 		return Channel{}, false
 	}
-	return db.channelCache.get(string(cacheKey))
+	return db.channelCache.getBytes(cacheKey)
 }
 
 func (db *MetaDB) forgetChannel(cacheKey []byte) {

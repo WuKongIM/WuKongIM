@@ -1,6 +1,7 @@
 package channels
 
 import (
+	"slices"
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
@@ -8,14 +9,35 @@ import (
 )
 
 func cloneMeta(meta ch.Meta) ch.Meta {
-	meta.Replicas = append([]ch.NodeID(nil), meta.Replicas...)
-	meta.ISR = append([]ch.NodeID(nil), meta.ISR...)
+	nr, ni := len(meta.Replicas), len(meta.ISR)
+	if nr == 0 && ni == 0 {
+		meta.Replicas = nil
+		meta.ISR = nil
+		return meta
+	}
+	buf := make([]ch.NodeID, nr+ni)
+	if nr > 0 {
+		copy(buf[:nr], meta.Replicas)
+		meta.Replicas = buf[:nr:nr]
+	} else {
+		meta.Replicas = nil
+	}
+	if ni > 0 {
+		copy(buf[nr:], meta.ISR)
+		meta.ISR = buf[nr : nr+ni : nr+ni]
+	} else {
+		meta.ISR = nil
+	}
 	return meta
 }
 
 // ProjectRuntimeMeta converts Slot-owned runtime metadata into the Channel runtime view.
 func ProjectRuntimeMeta(meta metadb.ChannelRuntimeMeta) ch.Meta {
-	meta = metadb.NormalizeChannelRuntimeMeta(meta)
+	routeGeneration := meta.RouteGeneration
+	if routeGeneration == 0 {
+		routeGeneration = max(meta.ChannelEpoch, meta.LeaderEpoch, meta.WriteFenceVersion, 1)
+	}
+	replicas, isr := projectNormalizedNodeIDPair(meta.Replicas, meta.ISR)
 	id := ch.ChannelID{ID: meta.ChannelID, Type: uint8(meta.ChannelType)}
 	var leaseUntil time.Time
 	if meta.LeaseUntilMS > 0 {
@@ -37,10 +59,10 @@ func ProjectRuntimeMeta(meta metadb.ChannelRuntimeMeta) ch.Meta {
 		ID:                  id,
 		Epoch:               meta.ChannelEpoch,
 		LeaderEpoch:         meta.LeaderEpoch,
-		RouteGeneration:     meta.RouteGeneration,
+		RouteGeneration:     routeGeneration,
 		Leader:              ch.NodeID(meta.Leader),
-		Replicas:            projectNodeIDs(meta.Replicas),
-		ISR:                 projectNodeIDs(meta.ISR),
+		Replicas:            replicas,
+		ISR:                 isr,
 		MinISR:              int(meta.MinISR),
 		LeaseUntil:          leaseUntil,
 		RetentionThroughSeq: meta.RetentionThroughSeq,
@@ -51,6 +73,51 @@ func ProjectRuntimeMeta(meta metadb.ChannelRuntimeMeta) ch.Meta {
 
 func projectRuntimeMeta(meta metadb.ChannelRuntimeMeta) ch.Meta {
 	return ProjectRuntimeMeta(meta)
+}
+
+// projectNormalizedNodeIDPair projects and canonicalizes Replicas and ISR into
+// one packed backing slice with full-slice capacity bounds so callers cannot
+// mutate or append across slices while avoiding intermediate []uint64 clones.
+func projectNormalizedNodeIDPair(replicas, isr []uint64) ([]ch.NodeID, []ch.NodeID) {
+	nr, ni := len(replicas), len(isr)
+	if nr == 0 && ni == 0 {
+		return nil, nil
+	}
+	buf := make([]ch.NodeID, nr+ni)
+	var outR, outI []ch.NodeID
+	if nr > 0 {
+		dst := buf[:nr:nr]
+		sorted := true
+		for i, id := range replicas {
+			dst[i] = ch.NodeID(id)
+			if i > 0 && id <= replicas[i-1] {
+				sorted = false
+			}
+		}
+		if !sorted {
+			slices.Sort(dst)
+			dst = slices.Compact(dst)
+			dst = dst[:len(dst):len(dst)]
+		}
+		outR = dst
+	}
+	if ni > 0 {
+		dst := buf[nr : nr+ni : nr+ni]
+		sorted := true
+		for i, id := range isr {
+			dst[i] = ch.NodeID(id)
+			if i > 0 && id <= isr[i-1] {
+				sorted = false
+			}
+		}
+		if !sorted {
+			slices.Sort(dst)
+			dst = slices.Compact(dst)
+			dst = dst[:len(dst):len(dst)]
+		}
+		outI = dst
+	}
+	return outR, outI
 }
 
 func projectNodeIDs(ids []uint64) []ch.NodeID {

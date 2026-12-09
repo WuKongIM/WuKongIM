@@ -463,9 +463,13 @@ func runtimeMetaAppendMeta(dst []byte, meta metadb.ChannelRuntimeMeta, opts runt
 }
 
 func runtimeMetaReadMeta(body []byte, offset int, opts runtimeMetaEncodeOptions) (metadb.ChannelRuntimeMeta, int, error) {
+	return runtimeMetaReadMetaExpected(body, offset, opts, "")
+}
+
+func runtimeMetaReadMetaExpected(body []byte, offset int, opts runtimeMetaEncodeOptions, expectedChannelID string) (metadb.ChannelRuntimeMeta, int, error) {
 	var meta metadb.ChannelRuntimeMeta
 	var err error
-	if meta.ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if meta.ChannelID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedChannelID); err != nil {
 		return metadb.ChannelRuntimeMeta{}, offset, err
 	}
 	if meta.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
@@ -477,10 +481,7 @@ func runtimeMetaReadMeta(body []byte, offset int, opts runtimeMetaEncodeOptions)
 	if meta.LeaderEpoch, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
 		return metadb.ChannelRuntimeMeta{}, offset, err
 	}
-	if meta.Replicas, offset, err = runtimeMetaReadUint64s(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
-	}
-	if meta.ISR, offset, err = runtimeMetaReadUint64s(body, offset); err != nil {
+	if meta.Replicas, meta.ISR, offset, err = runtimeMetaReadUint64Pair(body, offset); err != nil {
 		return metadb.ChannelRuntimeMeta{}, offset, err
 	}
 	if meta.Leader, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
@@ -512,7 +513,7 @@ func runtimeMetaReadMeta(body []byte, offset int, opts runtimeMetaEncodeOptions)
 				return metadb.ChannelRuntimeMeta{}, offset, err
 			}
 		}
-		return metadb.NormalizeChannelRuntimeMeta(meta), offset, nil
+		return metadb.NormalizeOwnedChannelRuntimeMeta(meta), offset, nil
 	}
 	if meta.WriteFenceToken, offset, err = runtimeMetaReadString(body, offset); err != nil {
 		return metadb.ChannelRuntimeMeta{}, offset, err
@@ -533,7 +534,80 @@ func runtimeMetaReadMeta(body []byte, offset int, opts runtimeMetaEncodeOptions)
 			return metadb.ChannelRuntimeMeta{}, offset, err
 		}
 	}
-	return metadb.NormalizeChannelRuntimeMeta(meta), offset, nil
+	return metadb.NormalizeOwnedChannelRuntimeMeta(meta), offset, nil
+}
+
+// runtimeMetaReadUint64Pair decodes adjacent Replicas and ISR lists into one
+// packed allocation with full-slice capacity isolation for small clusters.
+func runtimeMetaReadUint64Pair(body []byte, offset int) ([]uint64, []uint64, int, error) {
+	var rStack [8]uint64
+	rLen, rHeap, next, err := runtimeMetaReadUint64sInto(body, offset, rStack[:])
+	if err != nil {
+		return nil, nil, offset, err
+	}
+	offset = next
+	var iStack [8]uint64
+	iLen, iHeap, next, err := runtimeMetaReadUint64sInto(body, offset, iStack[:])
+	if err != nil {
+		return nil, nil, offset, err
+	}
+	offset = next
+
+	if rHeap == nil && iHeap == nil {
+		if rLen == 0 && iLen == 0 {
+			return nil, nil, offset, nil
+		}
+		buf := make([]uint64, rLen+iLen)
+		var outR, outI []uint64
+		if rLen > 0 {
+			copy(buf[:rLen], rStack[:rLen])
+			outR = buf[:rLen:rLen]
+		}
+		if iLen > 0 {
+			copy(buf[rLen:], iStack[:iLen])
+			outI = buf[rLen : rLen+iLen : rLen+iLen]
+		}
+		return outR, outI, offset, nil
+	}
+	var outR, outI []uint64
+	if rHeap != nil {
+		outR = rHeap
+	} else if rLen > 0 {
+		outR = append([]uint64(nil), rStack[:rLen]...)
+	}
+	if iHeap != nil {
+		outI = iHeap
+	} else if iLen > 0 {
+		outI = append([]uint64(nil), iStack[:iLen]...)
+	}
+	return outR, outI, offset, nil
+}
+
+func runtimeMetaReadUint64sInto(body []byte, offset int, scratch []uint64) (int, []uint64, int, error) {
+	count, next, err := runtimeMetaReadUvarint(body, offset)
+	if err != nil {
+		return 0, nil, offset, err
+	}
+	offset = next
+	valuesLen, err := runtimeMetaCollectionLen(count, len(body)-offset, "runtime meta uint64 list")
+	if err != nil {
+		return 0, nil, offset, err
+	}
+	if valuesLen <= len(scratch) {
+		for i := 0; i < valuesLen; i++ {
+			if scratch[i], offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+				return 0, nil, offset, err
+			}
+		}
+		return valuesLen, nil, offset, nil
+	}
+	values := make([]uint64, valuesLen)
+	for i := range values {
+		if values[i], offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+			return 0, nil, offset, err
+		}
+	}
+	return valuesLen, values, offset, nil
 }
 
 func runtimeMetaAppendUint64s(dst []byte, values []uint64) []byte {
@@ -639,6 +713,12 @@ func runtimeMetaReadInt(body []byte, offset int, label string) (int, int, error)
 }
 
 func runtimeMetaReadString(body []byte, offset int) (string, int, error) {
+	return runtimeMetaReadStringMatch(body, offset, "")
+}
+
+// runtimeMetaReadStringMatch decodes a length-prefixed string, reusing expected
+// without heap allocation when the wire bytes match verbatim.
+func runtimeMetaReadStringMatch(body []byte, offset int, expected string) (string, int, error) {
 	length, next, err := runtimeMetaReadUvarint(body, offset)
 	if err != nil {
 		return "", offset, err
@@ -648,7 +728,14 @@ func runtimeMetaReadString(body []byte, offset int) (string, int, error) {
 	if end < offset || end > len(body) {
 		return "", offset, fmt.Errorf("metastore: short string")
 	}
-	return string(body[offset:end]), end, nil
+	if length == 0 {
+		return "", end, nil
+	}
+	raw := body[offset:end]
+	if len(expected) == len(raw) && string(raw) == expected {
+		return expected, end, nil
+	}
+	return string(raw), end, nil
 }
 
 func runtimeMetaCollectionLen(count uint64, remaining int, label string) (int, error) {

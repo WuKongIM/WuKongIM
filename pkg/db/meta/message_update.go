@@ -295,16 +295,24 @@ type MessageUpdatePage struct {
 
 func snapshotUpdateRow[R any](snap *engine.Snapshot, t Table[R], slot HashSlot, pk KeyParts) (R, bool, error) {
 	var zero R
-	key, err := t.primaryRowKey(slot, pk)
+	if err := t.validatePrimaryKey(pk); err != nil {
+		return zero, false, err
+	}
+	var keyBuf [128]byte
+	key, err := appendTablePrimaryRowKey(keyBuf[:0], slot, t.spec.ID, pk, t.spec.Primary.FamilyID, t.spec.Primary.OmitFamilySuffix)
 	if err != nil {
 		return zero, false, err
 	}
-	value, exists, err := snap.Get(key)
+	var row R
+	exists, err := snap.View(key, func(value []byte) error {
+		var decErr error
+		row, decErr = t.decodeValue(key, pk, value)
+		return decErr
+	})
 	if err != nil || !exists {
-		return zero, exists, err
+		return zero, false, err
 	}
-	row, err := t.decodeValue(key, pk, value)
-	return row, true, err
+	return row, true, nil
 }
 
 // ReadMessageUpdates reads only the requested channel prefix or exact IDs. It
@@ -371,11 +379,40 @@ func (db *DB) ReadMessageUpdatesBatch(ctx context.Context, hashSlots []uint16, r
 	}
 	defer snap.Close()
 	total := 0
+	var headState struct {
+		channelID   string
+		channelType int64
+		head        MessageUpdateHead
+	}
+	headDecode := func(value []byte) error {
+		var decErr error
+		headState.head, decErr = decodeMessageUpdateHeadValue(headState.channelID, headState.channelType, value)
+		return decErr
+	}
+	var headKeyBuf [128]byte
 	for i, read := range reads {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		page, err := readMessageUpdatesSnapshot(ctx, snap, HashSlot(hashSlots[i]), read)
+		headKey := appendRowPrefix(headKeyBuf[:0], HashSlot(hashSlots[i]), TableIDMessageUpdateHead)
+		headKey = keycodec.AppendString(headKey, read.ChannelID)
+		headKey = keycodec.AppendInt64Ordered(headKey, read.ChannelType)
+		headKey = keycodec.AppendUint16(headKey, 0)
+		headState.channelID = read.ChannelID
+		headState.channelType = read.ChannelType
+		headState.head = MessageUpdateHead{}
+		_, err := snap.View(headKey, headDecode)
+		if err != nil {
+			return nil, err
+		}
+		if len(read.IDs) > 0 && headState.head.UpdateSeq == 0 {
+			pages[i] = MessageUpdatePage{
+				Head: headState.head,
+				Next: read.After,
+			}
+			continue
+		}
+		page, err := readMessageUpdatesSnapshotWithHead(ctx, snap, HashSlot(hashSlots[i]), read, headState.head)
 		if err != nil {
 			return nil, err
 		}
@@ -393,13 +430,26 @@ func (db *DB) ReadMessageUpdatesBatch(ctx context.Context, hashSlots []uint16, r
 // readMessageUpdatesSnapshot keeps head, index and replacement rows in the
 // caller's pinned view. Both single-shard and grouped reads use this decoder.
 func readMessageUpdatesSnapshot(ctx context.Context, snap *engine.Snapshot, hs HashSlot, q MessageUpdateRead) (MessageUpdatePage, error) {
-	var out MessageUpdatePage
-	var err error
-	cpk := KeyParts{String(q.ChannelID), Int64Ordered(q.ChannelType)}
-	out.Head, _, err = snapshotUpdateRow(snap, messageUpdateHeadTable, hs, cpk)
+	var head MessageUpdateHead
+	var headKeyBuf [128]byte
+	headKey := appendRowPrefix(headKeyBuf[:0], hs, TableIDMessageUpdateHead)
+	headKey = keycodec.AppendString(headKey, q.ChannelID)
+	headKey = keycodec.AppendInt64Ordered(headKey, q.ChannelType)
+	headKey = keycodec.AppendUint16(headKey, 0)
+	_, err := snap.View(headKey, func(value []byte) error {
+		var decErr error
+		head, decErr = decodeMessageUpdateHeadValue(q.ChannelID, q.ChannelType, value)
+		return decErr
+	})
 	if err != nil {
-		return out, err
+		return MessageUpdatePage{}, err
 	}
+	return readMessageUpdatesSnapshotWithHead(ctx, snap, hs, q, head)
+}
+
+func readMessageUpdatesSnapshotWithHead(ctx context.Context, snap *engine.Snapshot, hs HashSlot, q MessageUpdateRead, head MessageUpdateHead) (MessageUpdatePage, error) {
+	out := MessageUpdatePage{Head: head}
+	var err error
 	out.Through = q.Through
 	if out.Through == 0 || out.Through > out.Head.UpdateSeq {
 		out.Through = out.Head.UpdateSeq
@@ -422,15 +472,29 @@ func readMessageUpdatesSnapshot(ctx context.Context, snap *engine.Snapshot, hs H
 		if out.Head.UpdateSeq == 0 {
 			return out, ctx.Err()
 		}
+		tableID := TableIDMessageUpdate
+		if q.IncludePending {
+			tableID = TableIDMessageUpdatePending
+		}
+		var rowKeyBuf [128]byte
+		rowKeyPrefix := appendRowPrefix(rowKeyBuf[:0], hs, tableID)
+		rowKeyPrefix = keycodec.AppendString(rowKeyPrefix, q.ChannelID)
+		rowKeyPrefix = keycodec.AppendInt64Ordered(rowKeyPrefix, q.ChannelType)
+		prefixLen := len(rowKeyPrefix)
+		rowKey := rowKeyPrefix
 		for _, id := range q.IDs {
 			if err = ctx.Err(); err != nil {
 				return MessageUpdatePage{}, err
 			}
-			table := messageUpdateTable
-			if q.IncludePending {
-				table = messageUpdatePendingTable
-			}
-			row, ok, e := snapshotUpdateRow(snap, table, hs, append(append(KeyParts(nil), cpk...), Uint64(id)))
+			rowKey = rowKey[:prefixLen]
+			rowKey = keycodec.AppendUint64(rowKey, id)
+			rowKey = keycodec.AppendUint16(rowKey, 0)
+			var row MessageUpdate
+			ok, e := snap.View(rowKey, func(value []byte) error {
+				var decErr error
+				row, decErr = decodeMessageUpdateValue(q.ChannelID, q.ChannelType, id, value)
+				return decErr
+			})
 			if e != nil {
 				return MessageUpdatePage{}, e
 			}
@@ -447,6 +511,7 @@ func readMessageUpdatesSnapshot(ctx context.Context, snap *engine.Snapshot, hs H
 		out.Next = out.Through
 		return out, nil
 	}
+	cpk := KeyParts{String(q.ChannelID), Int64Ordered(q.ChannelType)}
 	base, err := encodeTableIndexScanPrefix(hs, TableIDMessageUpdate, 2, cpk)
 	if err != nil {
 		return out, err
