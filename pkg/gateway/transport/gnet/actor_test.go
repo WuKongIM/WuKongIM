@@ -205,3 +205,27 @@ func TestActorReadyPressureHasNoFixedItemCapacity(t *testing.T) {
 		})
 	}
 }
+
+func TestActorPressureSourceAndQueueReuseZeroAllocs(t *testing.T) {
+	if got := actorPressureSource(0); got != "actor_0" {
+		t.Fatalf("actorPressureSource(0) = %q, want actor_0", got)
+	}
+	state := &connState{}
+	payload := []byte("ping")
+	allocs := testing.AllocsPerRun(100, func() {
+		if actorPressureSource(3) != "actor_3" {
+			t.Fatal("unexpected actor pressure source")
+		}
+		if !state.enqueueDataWithOpcode(0, payload) {
+			t.Fatal("enqueueDataWithOpcode failed")
+		}
+		ev, ok := state.nextEvent()
+		if !ok || len(ev.data) != len(payload) {
+			t.Fatalf("nextEvent = (%+v, %v)", ev, ok)
+		}
+		state.releaseEvent(ev)
+	})
+	if allocs != 0 {
+		t.Fatalf("actorPressureSource + connState queue reuse allocs = %.1f, want 0", allocs)
+	}
+}

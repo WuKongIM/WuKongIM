@@ -6,9 +6,13 @@ import (
 )
 
 func decodeConnect(f frame.Frame, data []byte, version uint8) (frame.Frame, error) {
-	dec := NewDecoder(data)
+	return decodeConnectFramer(f.(frame.Framer), data, version)
+}
+
+func decodeConnectFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
+	dec := &Decoder{p: data}
 	connectPacket := &frame.ConnectPacket{}
-	connectPacket.Framer = f.(frame.Framer)
+	connectPacket.Framer = framer
 	var err error
 	if connectPacket.Version, err = dec.Uint8(); err != nil {
 		return nil, errors.Wrap(err, "解码version失败！")

@@ -65,6 +65,21 @@ var packetDecodeMap = map[frame.FrameType]PacketDecodeFunc{
 // 	DISCONNECT: encodeDisConnect,
 // }
 
+type framerDecodeFunc func(framer frame.Framer, remainingBytes []byte, version uint8) (frame.Frame, error)
+
+var packetFramerDecodeTable = [16]framerDecodeFunc{
+	frame.CONNECT:    decodeConnectFramer,
+	frame.CONNACK:    decodeConnackFramer,
+	frame.SEND:       decodeSendFramer,
+	frame.SENDACK:    decodeSendackFramer,
+	frame.RECV:       decodeRecvFramer,
+	frame.RECVACK:    decodeRecvackFramer,
+	frame.DISCONNECT: decodeDisConnectFramer,
+	frame.SUB:        decodeSubFramer,
+	frame.SUBACK:     decodeSubackFramer,
+	frame.EVENT:      decodeEventFramer,
+}
+
 // DecodePacketWithConn 解码包
 func (l *WKProto) DecodePacketWithConn(conn io.Reader, version uint8) (frame.Frame, error) {
 	framer, err := l.decodeFramerWithConn(conn)
@@ -89,7 +104,10 @@ func (l *WKProto) DecodePacketWithConn(conn io.Reader, version uint8) (frame.Fra
 	if err != nil {
 		return nil, err
 	}
-	decodeFunc := packetDecodeMap[framer.GetFrameType()]
+	var decodeFunc framerDecodeFunc
+	if ft := framer.GetFrameType(); int(ft) < len(packetFramerDecodeTable) {
+		decodeFunc = packetFramerDecodeTable[ft]
+	}
 	if decodeFunc == nil {
 		return nil, errors.New(fmt.Sprintf("不支持对[%s]包的解码！", framer.GetFrameType()))
 	}
@@ -130,7 +148,10 @@ func (l *WKProto) DecodeFrame(data []byte, version uint8) (frame.Frame, int, err
 		return nil, 0, nil
 	}
 	body := data[1+remainingLengthLength : msgLen]
-	decodeFunc := packetDecodeMap[frameType]
+	var decodeFunc framerDecodeFunc
+	if int(frameType) < len(packetFramerDecodeTable) {
+		decodeFunc = packetFramerDecodeTable[frameType]
+	}
 	if decodeFunc == nil {
 		return nil, 0, errors.New(fmt.Sprintf("不支持对[%s]包的解码！", frameType))
 	}

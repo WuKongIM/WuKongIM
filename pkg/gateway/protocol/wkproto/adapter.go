@@ -42,11 +42,20 @@ func (a *Adapter) ConnectAuthenticationRequired(session.Session) (bool, bool) {
 }
 
 func (a *Adapter) Decode(sess session.Session, in []byte) ([]frame.Frame, int, error) {
+	return a.DecodeInto(sess, in, nil)
+}
+
+// DecodeInto decodes complete frames from in into dst, avoiding a per-call
+// slice allocation when the caller supplies a reusable or stack-backed buffer.
+func (a *Adapter) DecodeInto(sess session.Session, in []byte, dst []frame.Frame) ([]frame.Frame, int, error) {
 	if a == nil || len(in) == 0 {
 		return nil, 0, nil
 	}
 
-	frames := make([]frame.Frame, 0, 1)
+	frames := dst[:0]
+	if cap(frames) == 0 {
+		frames = make([]frame.Frame, 0, 1)
+	}
 	consumed := 0
 	version := uint8(frame.LatestVersion)
 	if sessVersion, ok := sessionVersion(sess, false); ok {

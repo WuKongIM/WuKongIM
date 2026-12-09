@@ -214,7 +214,7 @@ func (l *ChannelLog) mqttActivationCheckpoint(ctx context.Context, source MQTTSo
 	if err := ctx.Err(); err != nil {
 		return Checkpoint{}, false, true, err
 	}
-	_, present, err := loadMQTTActivation(l.db.engine, l.key)
+	_, present, err := l.channelEntry.loadMQTTActivationCached()
 	if err != nil {
 		return Checkpoint{}, false, true, err
 	}

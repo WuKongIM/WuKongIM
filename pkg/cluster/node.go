@@ -493,6 +493,27 @@ func (n *Node) RouteHashSlot(hashSlot uint16) (Route, error) {
 	return n.routeWithAuthorityEpoch(convertRoute(n.router.RouteHashSlot(hashSlot)))
 }
 
+// RouteAuthorityHashSlot routes hashSlot using one installed route snapshot and
+// returns scalar distributed authority fields plus the local observation epoch
+// without cloning placement peer slices.
+func (n *Node) RouteAuthorityHashSlot(hashSlot uint16) (RouteAuthority, error) {
+	if err := n.ensureForeground(); err != nil {
+		return RouteAuthority{}, err
+	}
+	view := n.loadRouteAuthorityReadView()
+	if view == nil || view.table == nil {
+		return RouteAuthority{}, mapRouteError(routing.ErrRouteNotReady)
+	}
+	authority, err := view.table.RouteAuthorityHashSlot(hashSlot)
+	if err != nil {
+		return RouteAuthority{}, mapRouteError(err)
+	}
+	if int(authority.HashSlot) < len(view.epochs) {
+		authority.AuthorityEpoch = view.epochs[authority.HashSlot]
+	}
+	return authority, nil
+}
+
 // Propose submits a Slot metadata command through cluster routing.
 func (n *Node) Propose(ctx context.Context, req ProposeRequest) error {
 	if err := ctxErr(ctx); err != nil {

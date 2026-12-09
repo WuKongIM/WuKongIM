@@ -6,9 +6,13 @@ import (
 )
 
 func decodeRecv(f frame.Frame, data []byte, version uint8) (frame.Frame, error) {
-	dec := NewDecoder(data)
+	return decodeRecvFramer(f.(frame.Framer), data, version)
+}
+
+func decodeRecvFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
+	dec := &Decoder{p: data}
 	recvPacket := &frame.RecvPacket{}
-	recvPacket.Framer = f.(frame.Framer)
+	recvPacket.Framer = framer
 	var err error
 	setting, err := dec.Uint8()
 	if err != nil {

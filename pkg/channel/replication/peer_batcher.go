@@ -63,11 +63,25 @@ type peerBatcher struct {
 	nextID         atomic.Uint64
 	// callbackReady is a global FIFO of eligible Channel heads. Accepted and
 	// executing tasks share callbackOwners until the original callback returns.
-	callbackReady  []peerCallbackKey
-	callbackOwners int
-	stopping       bool
-	progress       chan struct{}
+	callbackReady     []peerCallbackKey
+	callbackReadyHead int
+	callbackOwners    int
+	stopping          bool
+	progress          chan struct{}
 }
+
+var (
+	peerCallbackEnvelopePool = sync.Pool{
+		New: func() any {
+			return new(peerCallbackEnvelope)
+		},
+	}
+	peerCallbackQueuePool = sync.Pool{
+		New: func() any {
+			return new(peerCallbackQueue)
+		},
+	}
+)
 
 type peerTargetQueue struct {
 	urgent            []queuedPeerItem
@@ -88,9 +102,33 @@ type peerCallbackKey struct {
 }
 
 type peerCallbackQueue struct {
+	inline  [4]*peerCallbackEnvelope
 	items   []*peerCallbackEnvelope
+	head    int
 	running bool
 	ready   bool
+}
+
+func (q *peerCallbackQueue) pendingLen() int {
+	return len(q.items) - q.head
+}
+
+func (q *peerCallbackQueue) push(envelope *peerCallbackEnvelope) {
+	if q.items == nil {
+		q.items = q.inline[:0]
+	}
+	q.items = append(q.items, envelope)
+}
+
+func (q *peerCallbackQueue) popHead() *peerCallbackEnvelope {
+	envelope := q.items[q.head]
+	q.items[q.head] = nil
+	q.head++
+	if q.head == len(q.items) {
+		q.items = q.inline[:0]
+		q.head = 0
+	}
+	return envelope
 }
 
 // peerCallbackEnvelope owns only one returned item, never its sibling batch.
@@ -427,17 +465,22 @@ func (b *peerBatcher) ensureTargetWorkersLocked(node ch.NodeID, target *peerTarg
 
 func (b *peerBatcher) drainTarget(node ch.NodeID, class peerWorkClass) {
 	defer b.finishTargetWorker(node, class)
+	var itemsBuf []queuedPeerItem
+	var resultsBuf []peerExchangeResult
+	var errsBuf []error
 	for {
-		items := b.takeBatch(node, class)
+		items := b.takeBatchInto(itemsBuf[:0], node, class)
 		if len(items) == 0 {
 			return
 		}
+		itemsBuf = items
 		queueStage, exchangeStage, endToEndStage := peerStageNames(class)
 		exchangeStarted := time.Now()
 		for index := range items {
 			observeReplicationStage(b.cfg.Observer, queueStage, nil, exchangeStarted.Sub(items[index].queuedAt))
 		}
-		results, errs := b.exchange(node, class, items)
+		results, errs := b.exchangeInto(resultsBuf[:0], errsBuf[:0], node, class, items)
+		resultsBuf, errsBuf = results, errs
 		exchangeFinished := time.Now()
 		var exchangeErr error
 		for index := range errs {
@@ -508,6 +551,10 @@ func peerQueueHasReadyItem(queue []queuedPeerItem, inflight map[ch.ChannelKey]st
 }
 
 func (b *peerBatcher) takeBatch(node ch.NodeID, class peerWorkClass) []queuedPeerItem {
+	return b.takeBatchInto(nil, node, class)
+}
+
+func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class peerWorkClass) []queuedPeerItem {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	target := b.targets[node]
@@ -522,7 +569,11 @@ func (b *peerBatcher) takeBatch(node ch.NodeID, class peerWorkClass) []queuedPee
 		return nil
 	}
 	kind := queue[0].kind
-	items := make([]queuedPeerItem, 0, min(len(queue), b.cfg.MaxBatchItems))
+	wantCap := min(len(queue), b.cfg.MaxBatchItems)
+	items := dst[:0]
+	if cap(items) < wantCap {
+		items = make([]queuedPeerItem, 0, wantCap)
+	}
 	remaining := queue[:0]
 	batchBytes := 0
 	var blockedChannels map[ch.ChannelKey]struct{}
@@ -574,19 +625,43 @@ func (b *peerBatcher) takeBatch(node ch.NodeID, class peerWorkClass) []queuedPee
 	return items
 }
 
-func (b *peerBatcher) exchange(node ch.NodeID, class peerWorkClass, items []queuedPeerItem) ([]peerExchangeResult, []error) {
-	results := make([]peerExchangeResult, len(items))
-	errs := make([]error, len(items))
+func (b *peerBatcher) exchangeInto(resultsDst []peerExchangeResult, errsDst []error, node ch.NodeID, class peerWorkClass, items []queuedPeerItem) ([]peerExchangeResult, []error) {
+	var results []peerExchangeResult
+	if cap(resultsDst) >= len(items) {
+		results = resultsDst[:len(items)]
+		clear(results)
+	} else {
+		results = make([]peerExchangeResult, len(items))
+	}
+	var errs []error
+	if cap(errsDst) >= len(items) {
+		errs = errsDst[:len(items)]
+		clear(errs)
+	} else {
+		errs = make([]error, len(items))
+	}
 	priority := ExchangePriorityForeground
 	if class == peerWorkBackground {
 		priority = ExchangePriorityBackground
 	}
 	batch := ExchangeBatch{Version: ExchangeVersion, Priority: priority, Items: make([]ExchangeItem, len(items))}
-	for index, item := range items {
+	var replicateCopies []ReplicateRequest
+	if len(items) > 1 && (items[0].kind == ExchangeReplicate || items[0].kind == ExchangeStoragePrepare || items[0].kind == ExchangeStorageCancel) {
+		replicateCopies = make([]ReplicateRequest, len(items))
+	}
+	for index := range items {
+		item := &items[index]
 		switch item.kind {
 		case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
-			request := item.replicate
-			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: item.kind, FundingNonce: item.fundingNonce, Replicate: &request}
+			var reqPtr *ReplicateRequest
+			if replicateCopies != nil {
+				replicateCopies[index] = item.replicate
+				reqPtr = &replicateCopies[index]
+			} else {
+				request := item.replicate
+				reqPtr = &request
+			}
+			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: item.kind, FundingNonce: item.fundingNonce, Replicate: reqPtr}
 		case ExchangeProbe:
 			request := item.probe
 			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: ExchangeProbe, Probe: &request}
@@ -610,21 +685,38 @@ func (b *peerBatcher) exchange(node ch.NodeID, class peerWorkClass, items []queu
 	if response.Version != ExchangeVersion || len(response.Items) != len(items) {
 		return invalidExchangeResults(items, results, errs)
 	}
-	byID := make(map[uint64]ExchangeItemResult, len(response.Items))
-	for _, item := range response.Items {
-		if item.RequestID == 0 {
-			return invalidExchangeResults(items, results, errs)
+	aligned := true
+	for index := range items {
+		if response.Items[index].RequestID == 0 || response.Items[index].RequestID != items[index].requestID {
+			aligned = false
+			break
 		}
-		if _, exists := byID[item.RequestID]; exists {
-			return invalidExchangeResults(items, results, errs)
-		}
-		byID[item.RequestID] = item
 	}
-	for index, item := range items {
-		result, ok := byID[item.requestID]
-		if !ok {
-			return invalidExchangeResults(items, results, errs)
+	var byID map[uint64]int
+	if !aligned {
+		byID = make(map[uint64]int, len(response.Items))
+		for index := range response.Items {
+			reqID := response.Items[index].RequestID
+			if reqID == 0 {
+				return invalidExchangeResults(items, results, errs)
+			}
+			if _, exists := byID[reqID]; exists {
+				return invalidExchangeResults(items, results, errs)
+			}
+			byID[reqID] = index
 		}
+	}
+	for index := range items {
+		item := &items[index]
+		resIdx := index
+		if !aligned {
+			var ok bool
+			resIdx, ok = byID[item.requestID]
+			if !ok {
+				return invalidExchangeResults(items, results, errs)
+			}
+		}
+		result := response.Items[resIdx]
 		switch item.kind {
 		case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
 			if item.kind != ExchangeReplicate {
@@ -721,17 +813,28 @@ func (b *peerBatcher) publishCallbacks(node ch.NodeID, items []queuedPeerItem, r
 	if target.callbacks == nil {
 		target.callbacks = make(map[ch.ChannelKey]*peerCallbackQueue)
 	}
-	keys := make([]ch.ChannelKey, len(items))
+	var keyStack [16]ch.ChannelKey
+	var keys []ch.ChannelKey
+	if len(items) <= len(keyStack) {
+		keys = keyStack[:len(items)]
+	} else {
+		keys = make([]ch.ChannelKey, len(items))
+	}
 	for i := range items {
 		key := items[i].channelKey()
 		keys[i] = key
 		queue := target.callbacks[key]
 		if queue == nil {
-			queue = &peerCallbackQueue{}
+			queue = peerCallbackQueuePool.Get().(*peerCallbackQueue)
+			queue.items = queue.inline[:0]
+			queue.head = 0
+			queue.running = false
+			queue.ready = false
 			target.callbacks[key] = queue
 		}
-		envelope := &peerCallbackEnvelope{item: items[i], result: results[i], err: errs[i]}
-		queue.items = append(queue.items, envelope)
+		envelope := peerCallbackEnvelopePool.Get().(*peerCallbackEnvelope)
+		*envelope = peerCallbackEnvelope{item: items[i], result: results[i], err: errs[i]}
+		queue.push(envelope)
 		items[i] = queuedPeerItem{}
 		results[i] = peerExchangeResult{}
 		errs[i] = nil
@@ -746,7 +849,7 @@ func (b *peerBatcher) publishCallbacks(node ch.NodeID, items []queuedPeerItem, r
 }
 
 func (b *peerBatcher) readyCallbackLocked(key peerCallbackKey, queue *peerCallbackQueue) {
-	if queue.running || queue.ready || len(queue.items) == 0 {
+	if queue.running || queue.ready || queue.pendingLen() == 0 {
 		return
 	}
 	queue.ready = true
@@ -756,18 +859,18 @@ func (b *peerBatcher) readyCallbackLocked(key peerCallbackKey, queue *peerCallba
 // scheduleCallbacksLocked counts queued and executing tasks alike. Refusal
 // restores the exact FIFO head; the supervised retry never loses ownership.
 func (b *peerBatcher) scheduleCallbacksLocked() error {
-	for b.callbackOwners < b.cfg.CallbackWorkers && len(b.callbackReady) > 0 {
-		key := b.callbackReady[0]
+	for b.callbackOwners < b.cfg.CallbackWorkers && b.callbackReadyHead < len(b.callbackReady) {
+		key := b.callbackReady[b.callbackReadyHead]
 		target := b.targets[key.node]
 		var queue *peerCallbackQueue
 		if target != nil {
 			queue = target.callbacks[key.channel]
 		}
-		if queue == nil || !queue.ready || queue.running || len(queue.items) == 0 {
+		if queue == nil || !queue.ready || queue.running || queue.pendingLen() == 0 {
 			b.popReadyCallbackLocked()
 			continue
 		}
-		envelope := queue.items[0]
+		envelope := queue.items[queue.head]
 		queue.running, queue.ready = true, false
 		b.callbackOwners++
 		if err := b.cfg.CallbackExecutor.Submit(func() { b.runCallback(key, envelope) }); err != nil {
@@ -775,21 +878,22 @@ func (b *peerBatcher) scheduleCallbacksLocked() error {
 			queue.running, queue.ready = false, true
 			return err
 		}
-		queue.items[0] = nil
-		queue.items = queue.items[1:]
-		if len(queue.items) == 0 {
-			queue.items = nil
-		}
+		_ = queue.popHead()
 		b.popReadyCallbackLocked()
 	}
 	return nil
 }
 
 func (b *peerBatcher) popReadyCallbackLocked() {
-	b.callbackReady[0] = peerCallbackKey{}
-	b.callbackReady = b.callbackReady[1:]
-	if len(b.callbackReady) == 0 {
-		b.callbackReady = nil
+	b.callbackReady[b.callbackReadyHead] = peerCallbackKey{}
+	b.callbackReadyHead++
+	if b.callbackReadyHead == len(b.callbackReady) {
+		if cap(b.callbackReady) > 64 {
+			b.callbackReady = nil
+		} else {
+			b.callbackReady = b.callbackReady[:0]
+		}
+		b.callbackReadyHead = 0
 	}
 }
 
@@ -825,6 +929,7 @@ func (b *peerBatcher) finishCallback(key peerCallbackKey, envelope *peerCallback
 	}()
 	bytes := envelope.item.bytes
 	*envelope = peerCallbackEnvelope{}
+	peerCallbackEnvelopePool.Put(envelope)
 	b.callbackOwners--
 	b.ownedItems--
 	b.ownedBytes -= bytes
@@ -834,8 +939,10 @@ func (b *peerBatcher) finishCallback(key peerCallbackKey, envelope *peerCallback
 		target.ownedBytes -= bytes
 		if queue := target.callbacks[key.channel]; queue != nil {
 			queue.running = false
-			if len(queue.items) == 0 {
+			if queue.pendingLen() == 0 {
 				delete(target.callbacks, key.channel)
+				*queue = peerCallbackQueue{}
+				peerCallbackQueuePool.Put(queue)
 			} else {
 				b.readyCallbackLocked(key, queue)
 			}

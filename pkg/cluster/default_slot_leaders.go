@@ -114,6 +114,20 @@ func defaultSlotStatuses(reader slots.StatusReader, slotIDs []uint32) []slots.St
 	if reader == nil {
 		return statuses
 	}
+	if summaryReader, ok := reader.(leaderSummaryReader); ok {
+		for _, slotID := range slotIDs {
+			summary, err := summaryReader.LeaderSummary(multiraft.SlotID(slotID))
+			if err != nil || uint32(summary.SlotID) != slotID {
+				continue
+			}
+			statuses = append(statuses, slots.Status{
+				SlotID: uint32(summary.SlotID),
+				Leader: uint64(summary.LeaderID),
+				Term:   summary.Term,
+			})
+		}
+		return statuses
+	}
 	for _, slotID := range slotIDs {
 		status, err := reader.Status(multiraft.SlotID(slotID))
 		if err != nil || uint32(status.SlotID) != slotID {

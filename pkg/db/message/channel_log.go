@@ -166,28 +166,36 @@ func (l *ChannelLog) loadLEOLocked(ctx context.Context) (uint64, error) {
 }
 
 func (l *ChannelLog) recoverLEO(ctx context.Context) (uint64, error) {
-	prefix := encodeMessageRowPrefix(l.key)
-	span := keycodec.NewPrefixSpan(prefix)
-	iter, err := l.db.engine.NewIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	defer iter.Close()
+	var prefixBuf [128]byte
+	var prefix []byte
+	if l.appendKeyCache != nil && len(l.appendKeyCache.rowPrefix) > 0 {
+		prefix = l.appendKeyCache.rowPrefix
+	} else {
+		prefix = appendMessageTableKey(prefixBuf[:0], l.key, keycodec.SpaceRow)
+	}
+	var endBuf [128]byte
+	end := appendPrefixEnd(endBuf[:0], prefix)
 
 	var leo uint64
-	for ok := iter.First(); ok; ok = iter.Next() {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		seq, familyID, ok := decodeMessageRowKey(l.key, iter.Key())
-		if !ok || familyID != messageHeaderFamilyID {
-			continue
-		}
-		if seq > leo {
+	if err := l.db.engine.ViewIter(prefix, end, func(iter *engine.Iter) error {
+		// Row keys are ordered by ascending (seq, familyID), so stepping
+		// backward from Last locates the highest header sequence in O(1).
+		for ok := iter.Last(); ok; ok = iter.Prev() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			seq, familyID, valid := decodeMessageRowKeyWithPrefix(prefix, iter.KeyView())
+			if !valid || familyID != messageHeaderFamilyID {
+				continue
+			}
 			leo = seq
+			return nil
 		}
-	}
-	if err := iter.Error(); err != nil {
+		return nil
+	}); err != nil {
 		return 0, err
 	}
 	if state, ok, err := l.loadRetentionState(ctx); err != nil {

@@ -6,9 +6,13 @@ import (
 )
 
 func decodeSend(f frame.Frame, data []byte, version uint8) (frame.Frame, error) {
-	dec := NewDecoder(data)
+	return decodeSendFramer(f.(frame.Framer), data, version)
+}
+
+func decodeSendFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
+	dec := &Decoder{p: data}
 	sendPacket := &frame.SendPacket{}
-	sendPacket.Framer = f.(frame.Framer)
+	sendPacket.Framer = framer
 
 	var err error
 	setting, err := dec.Uint8()

@@ -203,6 +203,11 @@ func (t *Table) routeHashSlot(hashSlot uint16) (Route, error) {
 	}, nil
 }
 
+// RouteAuthorityHashSlot resolves scalar authority fields for hashSlot without cloning placement peers.
+func (t *Table) RouteAuthorityHashSlot(hashSlot uint16) (AuthorityRoute, error) {
+	return t.routeAuthorityHashSlot(hashSlot)
+}
+
 func (t *Table) routeAuthorityHashSlot(hashSlot uint16) (AuthorityRoute, error) {
 	if t == nil || len(t.HashToSlot) == 0 {
 		return AuthorityRoute{}, ErrRouteNotReady

@@ -28,7 +28,15 @@ func (l *ChannelLog) loadCheckpoint(ctx context.Context) (Checkpoint, bool, erro
 	if cp, ok, handled, err := l.mqttActivationCheckpoint(ctx, source); handled {
 		return cp, ok, err
 	}
-	value, ok, err := l.db.engine.Get(encodeCheckpointKey(l.key))
+	keyScratch := borrowKeyScratch()
+	defer releaseKeyScratch(keyScratch)
+	key := l.appendKeyCache.appendSystemPrefix(keyScratch[:0], l.key, messageSystemIDCheckpoint)
+	var checkpoint Checkpoint
+	ok, err := l.db.engine.View(key, func(value []byte) error {
+		var decErr error
+		checkpoint, decErr = decodeCheckpoint(value)
+		return decErr
+	})
 	if err != nil {
 		return Checkpoint{}, false, err
 	}
@@ -37,10 +45,6 @@ func (l *ChannelLog) loadCheckpoint(ctx context.Context) (Checkpoint, bool, erro
 			return Checkpoint{}, false, dberrors.ErrCorruptState
 		}
 		return Checkpoint{}, false, nil
-	}
-	checkpoint, err := decodeCheckpoint(value)
-	if err != nil {
-		return Checkpoint{}, false, err
 	}
 	if protected && (validateCheckpoint(checkpoint) != nil || checkpoint.HW < source.CopiedThrough) {
 		return Checkpoint{}, false, dberrors.ErrCorruptState

@@ -52,6 +52,7 @@ type connState struct {
 	proxy      *proxyHandshake // owned by the event loop; absent after preface detection.
 
 	mu               sync.Mutex
+	queueInline      [4]connEvent
 	queue            []connEvent
 	pendingBytes     int
 	inboundRevision  uint64
@@ -133,7 +134,7 @@ func (s *connState) enqueueOpen() {
 		return
 	}
 	s.notifyClose = true
-	s.queue = append(s.queue, connEvent{kind: connEventOpen})
+	s.appendEventLocked(connEvent{kind: connEventOpen})
 	s.mu.Unlock()
 	s.signal()
 }
@@ -157,7 +158,7 @@ func (s *connState) enqueueDataWithOpcode(opcode byte, data []byte) bool {
 		return false
 	}
 	s.pendingBytes += len(data)
-	s.queue = append(s.queue, connEvent{kind: connEventData, data: data, op: opcode})
+	s.appendEventLocked(connEvent{kind: connEventData, data: data, op: opcode})
 	s.inboundRevision++
 	depth := len(s.queue)
 	bytes := int64(s.pendingBytes)
@@ -199,7 +200,7 @@ func (s *connState) enqueueCopiedDataWithOpcode(opcode byte, data []byte) bool {
 	}
 	payload := append([]byte(nil), data...)
 	s.pendingBytes += len(payload)
-	s.queue = append(s.queue, connEvent{kind: connEventData, data: payload, op: opcode})
+	s.appendEventLocked(connEvent{kind: connEventData, data: payload, op: opcode})
 	s.inboundRevision++
 	depth := len(s.queue)
 	bytes := int64(s.pendingBytes)
@@ -226,7 +227,7 @@ func (s *connState) enqueueClose(err error) {
 		return
 	}
 	s.closing = true
-	s.queue = append(s.queue, connEvent{kind: connEventClose, err: err})
+	s.appendEventLocked(connEvent{kind: connEventClose, err: err})
 	s.mu.Unlock()
 	s.signal()
 }
@@ -242,7 +243,7 @@ func (s *connState) fail(err error) {
 	for i := range s.queue {
 		s.queue[i] = connEvent{}
 	}
-	s.queue = append(s.queue[:0], connEvent{kind: connEventClose, err: err})
+	s.queue = append(s.queueInline[:0], connEvent{kind: connEventClose, err: err})
 	s.mu.Unlock()
 	s.signal()
 }
@@ -260,6 +261,13 @@ func (s *connState) signal() {
 	s.owner.schedule(s)
 }
 
+func (s *connState) appendEventLocked(event connEvent) {
+	if s.queue == nil {
+		s.queue = s.queueInline[:0]
+	}
+	s.queue = append(s.queue, event)
+}
+
 func (s *connState) nextEvent() (connEvent, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -268,7 +276,11 @@ func (s *connState) nextEvent() (connEvent, bool) {
 	}
 	event := s.queue[0]
 	s.queue[0] = connEvent{}
-	s.queue = s.queue[1:]
+	if len(s.queue) == 1 {
+		s.queue = s.queueInline[:0]
+	} else {
+		s.queue = s.queue[1:]
+	}
 	return event, true
 }
 
@@ -958,9 +970,20 @@ func connPressureSource(id uint64) string {
 	return "conn_" + strconv.FormatUint(id, 10)
 }
 
+var actorPressureSources = func() [128]string {
+	var sources [128]string
+	for i := range sources {
+		sources[i] = "actor_" + strconv.Itoa(i)
+	}
+	return sources
+}()
+
 func actorPressureSource(id int) string {
 	if id < 0 {
 		return "actor_unknown"
+	}
+	if id < len(actorPressureSources) {
+		return actorPressureSources[id]
 	}
 	return "actor_" + strconv.Itoa(id)
 }

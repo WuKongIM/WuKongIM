@@ -336,7 +336,7 @@ func (r *Runtime) tryInlineReadBarrier(g *slot, req *readBarrierRequest, batchTx
 	g.issueReadBarrier(req)
 	requeue := false
 	if g.rawNode.HasReady() {
-		_, requeue = g.processReady(context.Background(), batchTx)
+		_, requeue = g.processReadyWithBatch(context.Background(), r.opts.Transport, batchTx)
 	}
 	if g.shouldProcess() {
 		st := g.rawNode.BasicStatus()
@@ -387,7 +387,7 @@ func (r *Runtime) tryInlineStep(g *slot, msg raftpb.Message, batchTx *batchTrans
 	_ = g.rawNode.Step(msg)
 	requeue := false
 	if g.rawNode.HasReady() {
-		_, requeue = g.processReady(context.Background(), batchTx)
+		_, requeue = g.processReadyWithBatch(context.Background(), r.opts.Transport, batchTx)
 	}
 	if g.shouldProcess() {
 		after := g.rawNode.BasicStatus()

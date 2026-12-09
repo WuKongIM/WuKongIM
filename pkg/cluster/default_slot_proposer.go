@@ -38,10 +38,18 @@ type defaultSlotProposer struct {
 	metaCreateObserver clusterchannels.MetaCreateObserver
 }
 
+type leaderSummaryReader interface {
+	LeaderSummary(multiraft.SlotID) (multiraft.LeaderSummary, error)
+}
+
 // IsLocalLeader reports whether the local default Slot runtime leads slotID.
 func (p defaultSlotProposer) IsLocalLeader(slotID uint32) bool {
 	if p.runtime == nil {
 		return false
+	}
+	if reader, ok := p.runtime.(leaderSummaryReader); ok {
+		summary, err := reader.LeaderSummary(multiraft.SlotID(slotID))
+		return err == nil && summary.Role == multiraft.RoleLeader
 	}
 	status, err := p.runtime.Status(multiraft.SlotID(slotID))
 	return err == nil && status.Role == multiraft.RoleLeader

@@ -50,3 +50,27 @@ func (h *requestContextCapturingHandler) OnSessionClose(gatewaytypes.Context) er
 }
 
 func (h *requestContextCapturingHandler) OnSessionError(gatewaytypes.Context, error) {}
+
+func TestDispatcherContextZeroAllocs(t *testing.T) {
+	state := &sessionState{
+		listener: &listenerRuntime{
+			options: gatewaytypes.ListenerOptions{
+				Name:      "tcp",
+				Network:   "tcp",
+				Transport: "gnet",
+			},
+		},
+		requestContext: context.Background(),
+	}
+	state.closeSessionFn = state.close
+	d := newDispatcher(nil)
+	allocs := testing.AllocsPerRun(100, func() {
+		ctx := d.context(state, "reply-1", "", state.requestContext)
+		if ctx.CloseSessionFn == nil || ctx.Listener != "tcp" {
+			t.Fatalf("unexpected context %+v", ctx)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("dispatcher.context allocs = %.1f, want 0", allocs)
+	}
+}

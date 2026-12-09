@@ -89,18 +89,20 @@ func (d dispatcher) context(state *sessionState, replyToken string, reason gatew
 		return gatewaytypes.Context{CloseReason: reason, ReplyToken: replyToken, RequestContext: requestContext}
 	}
 
+	closeFn := state.closeSessionFn
+	if closeFn == nil {
+		closeFn = state.close
+	}
 	return gatewaytypes.Context{
-		Session:        state.session,
-		Listener:       state.listener.options.Name,
-		Network:        state.listener.options.Network,
-		Transport:      state.listener.options.Transport,
-		Protocol:       state.protocolName(),
-		CloseReason:    reason,
-		ReplyToken:     replyToken,
-		RequestContext: requestContext,
-		CloseSessionFn: func(closeReason gatewaytypes.CloseReason, closeErr error) {
-			state.close(closeReason, closeErr)
-		},
+		Session:         state.session,
+		Listener:        state.listener.options.Name,
+		Network:         state.listener.options.Network,
+		Transport:       state.listener.options.Transport,
+		Protocol:        state.protocolName(),
+		CloseReason:     reason,
+		ReplyToken:      replyToken,
+		RequestContext:  requestContext,
+		CloseSessionFn:  closeFn,
 		TransportCloser: state,
 	}
 }

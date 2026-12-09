@@ -844,6 +844,32 @@ func StoreAppendBatch(ctx context.Context, items []AppendBatchItem) []AppendBatc
 		}
 		return results
 	}
+	if len(items) == 1 {
+		item := &items[0]
+		if item.Store == nil || item.Store.log == nil || item.Store.log.channelEntry == nil {
+			results[0].Err = channel.ErrInvalidArgument
+			results[0].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
+			return results
+		}
+		if err := item.Store.validate(); err != nil {
+			results[0].Err = err
+			results[0].Outcome = appendOutcomeForPreCommitError(err)
+			return results
+		}
+		if err := item.Store.log.beginUse(); err != nil {
+			results[0].Err = toChannelError(err)
+			results[0].Outcome = appendOutcomeForPreCommitError(results[0].Err)
+			return results
+		}
+		defer item.Store.log.endUse()
+		if !item.Class.valid() {
+			results[0].Err = channel.ErrInvalidArgument
+			results[0].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
+			return results
+		}
+		storeAppendSingleOwner(ctx, item.Store.engine, items, 0, results, commitLaneForAppendBatchClass(item.Class))
+		return results
+	}
 	activeStores := make(map[*ChannelStore]struct{}, len(items))
 	defer func() {
 		for store := range activeStores {

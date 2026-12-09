@@ -606,6 +606,35 @@ func (r *Runtime) CaptureHashSlotSnapshot(
 	}
 }
 
+// LeaderSummary captures the scalar leadership view of one Slot without cloning
+// membership slices or replication progress maps.
+type LeaderSummary struct {
+	SlotID   SlotID
+	LeaderID NodeID
+	Term     uint64
+	Role     Role
+}
+
+// LeaderSummary returns the current scalar leadership view of slotID without
+// allocating membership or progress copies.
+func (r *Runtime) LeaderSummary(slotID SlotID) (LeaderSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if r.closed {
+		return LeaderSummary{}, ErrRuntimeClosed
+	}
+	g, ok := r.slots[slotID]
+	if !ok {
+		return LeaderSummary{}, ErrSlotNotFound
+	}
+	summary, err := g.leaderSummary()
+	if errors.Is(err, ErrSlotClosed) {
+		return LeaderSummary{}, ErrSlotNotFound
+	}
+	return summary, err
+}
+
 func (r *Runtime) Status(slotID SlotID) (Status, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

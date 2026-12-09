@@ -6,9 +6,13 @@ import (
 )
 
 func decodeSendack(f frame.Frame, data []byte, version uint8) (frame.Frame, error) {
-	dec := NewDecoder(data)
+	return decodeSendackFramer(f.(frame.Framer), data, version)
+}
+
+func decodeSendackFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
+	dec := &Decoder{p: data}
 	sendackPacket := &frame.SendackPacket{}
-	sendackPacket.Framer = f.(frame.Framer)
+	sendackPacket.Framer = framer
 	var err error
 
 	// messageID

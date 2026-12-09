@@ -35,13 +35,17 @@ func encodeConnackSize(packet *frame.ConnackPacket, version uint8) int {
 }
 
 func decodeConnack(f frame.Frame, data []byte, version uint8) (frame.Frame, error) {
-	dec := NewDecoder(data)
+	return decodeConnackFramer(f.(frame.Framer), data, version)
+}
+
+func decodeConnackFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
+	dec := &Decoder{p: data}
 	connackPacket := &frame.ConnackPacket{}
-	connackPacket.Framer = f.(frame.Framer)
+	connackPacket.Framer = framer
 
 	var err error
 
-	if f.GetHasServerVersion() {
+	if framer.GetHasServerVersion() {
 		if connackPacket.ServerVersion, err = dec.Uint8(); err != nil {
 			return nil, errors.Wrap(err, "解码version失败！")
 		}
