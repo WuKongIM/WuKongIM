@@ -16,20 +16,33 @@ import (
 )
 
 const (
-	conversationJSONPoolInitCap = 16 << 10
-	conversationJSONPoolMaxCap  = 256 << 10
-	jsonContentType             = "application/json; charset=utf-8"
+	conversationJSONSmallCap = 128 << 10
+	conversationJSONLargeCap = 2 << 20
+	jsonContentType          = "application/json; charset=utf-8"
 )
 
-var conversationJSONBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0, conversationJSONPoolInitCap)
-		return &buf
-	},
-}
+var (
+	conversationJSONSmallBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, 32<<10)
+			return &buf
+		},
+	}
+	conversationJSONLargeBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, 512<<10)
+			return &buf
+		},
+	}
+)
 
 func borrowConversationJSONBuf(hint int) *[]byte {
-	bp := conversationJSONBufPool.Get().(*[]byte)
+	var bp *[]byte
+	if hint <= conversationJSONSmallCap {
+		bp = conversationJSONSmallBufPool.Get().(*[]byte)
+	} else {
+		bp = conversationJSONLargeBufPool.Get().(*[]byte)
+	}
 	buf := (*bp)[:0]
 	if cap(buf) < hint {
 		buf = make([]byte, 0, hint)
@@ -42,11 +55,40 @@ func releaseConversationJSONBuf(bp *[]byte) {
 	if bp == nil {
 		return
 	}
-	if cap(*bp) > conversationJSONPoolMaxCap {
+	c := cap(*bp)
+	if c > conversationJSONLargeCap {
 		return
 	}
 	*bp = (*bp)[:0]
-	conversationJSONBufPool.Put(bp)
+	if c <= conversationJSONSmallCap {
+		conversationJSONSmallBufPool.Put(bp)
+		return
+	}
+	conversationJSONLargeBufPool.Put(bp)
+}
+
+func estimateConversationListJSONSize(result conversationusecase.ListResult) int {
+	size := 160 + len(result.Items)*240 + len(result.Deletes)*64
+	for i := range result.Items {
+		if m := result.Items[i].LastMessage; m != nil {
+			size += len(m.FromUID) + len(m.ClientMsgNo) + base64.StdEncoding.EncodedLen(len(m.Payload))
+		}
+	}
+	return size
+}
+
+func estimateConversationSyncLegacyJSONSize(result conversationusecase.LegacySyncResult) int {
+	size := 64 + len(result.Items)*240
+	for i := range result.Items {
+		item := &result.Items[i]
+		size += len(item.ChannelID) + len(item.LastClientMsgNo)
+		for j := range item.Recents {
+			msg := &item.Recents[j]
+			size += 320 + len(msg.ChannelID) + len(msg.FromUID) + len(msg.ClientMsgNo) + len(msg.Topic) + len(msg.Error) +
+				base64.StdEncoding.EncodedLen(len(msg.Payload)) + base64.StdEncoding.EncodedLen(len(msg.StreamData))
+		}
+	}
+	return size
 }
 
 // writeConversationJSON writes an already-encoded JSON payload synchronously so

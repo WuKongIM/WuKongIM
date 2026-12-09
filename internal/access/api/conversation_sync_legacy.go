@@ -71,7 +71,7 @@ func (s *Server) handleConversationSyncLegacy(c *gin.Context) {
 		return
 	}
 	responseStart := timer.start()
-	bp := borrowConversationJSONBuf(len(result.Items)*512 + 128)
+	bp := borrowConversationJSONBuf(estimateConversationSyncLegacyJSONSize(result))
 	encoded, encodeErr := appendConversationSyncLegacyJSON((*bp)[:0], req.UID, s.systemUID, result)
 	if encodeErr != nil {
 		releaseConversationJSONBuf(bp)

@@ -127,7 +127,7 @@ func (s *Server) handleConversationList(c *gin.Context) {
 		Done:              result.Done,
 	})
 	responseStart := timer.start()
-	bp := borrowConversationJSONBuf(len(result.Items)*280 + 128)
+	bp := borrowConversationJSONBuf(estimateConversationListJSONSize(result))
 	*bp = appendConversationListJSON((*bp)[:0], req.UID, result)
 	writeConversationJSON(c, *bp)
 	releaseConversationJSONBuf(bp)

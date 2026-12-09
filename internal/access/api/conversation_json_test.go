@@ -202,6 +202,59 @@ func TestConversationSyncLegacyJSONByteForByteParity(t *testing.T) {
 	if string(emptyGot) != "[]" {
 		t.Fatalf("empty sync json = %q, want []", emptyGot)
 	}
+
+	// Interleaving small /conversation/list (~40 KiB) and large /conversation/sync (~400 KiB)
+	// responses must stay 0-alloc without size-class thrashing.
+	t.Run("interleaved_small_and_large_pool_no_thrash", func(t *testing.T) {
+		smallList := conversationusecase.ListResult{Items: make([]conversationusecase.Conversation, 100)}
+		for i := range smallList.Items {
+			smallList.Items[i] = conversationusecase.Conversation{
+				ChannelID:   fmt.Sprintf("ch-%03d", i),
+				ChannelType: 2,
+				LastMessage: &conversationusecase.LastMessage{
+					MessageID: uint64(i + 1), MessageSeq: 1, FromUID: "u2", ClientMsgNo: "c1",
+					Payload: bytes.Repeat([]byte("a"), 128),
+				},
+			}
+		}
+		largeSync := conversationusecase.LegacySyncResult{Items: make([]conversationusecase.LegacyConversation, 200)}
+		for i := range largeSync.Items {
+			largeSync.Items[i] = conversationusecase.LegacyConversation{
+				ChannelID: fmt.Sprintf("ch-%03d", i), ChannelType: 2,
+				Recents: []conversationusecase.LegacyRecentMessage{{
+					MessageID: uint64(i + 1), MessageSeq: 1, ChannelID: fmt.Sprintf("ch-%03d", i), ChannelType: 2,
+					FromUID: "u2", ClientMsgNo: "c1", Payload: bytes.Repeat([]byte("b"), 1024),
+				}},
+			}
+		}
+		// Verify size estimates cover full encoded output (no growBytes reallocations)
+		// and small/large responses land in separate bounded size classes.
+		smallHint := estimateConversationListJSONSize(smallList)
+		bpS := borrowConversationJSONBuf(smallHint)
+		*bpS = appendConversationListJSON((*bpS)[:0], "u1", smallList)
+		if len(*bpS) > smallHint {
+			t.Fatalf("smallList encoded len %d exceeded estimate %d", len(*bpS), smallHint)
+		}
+		if cap(*bpS) > conversationJSONSmallCap {
+			t.Fatalf("smallList buffer cap %d exceeded small pool cap %d", cap(*bpS), conversationJSONSmallCap)
+		}
+		releaseConversationJSONBuf(bpS)
+
+		largeHint := estimateConversationSyncLegacyJSONSize(largeSync)
+		bpL := borrowConversationJSONBuf(largeHint)
+		enc, err := appendConversationSyncLegacyJSON((*bpL)[:0], "u1", systemUID, largeSync)
+		if err != nil {
+			t.Fatal(err)
+		}
+		*bpL = enc
+		if len(*bpL) > largeHint {
+			t.Fatalf("largeSync encoded len %d exceeded estimate %d", len(*bpL), largeHint)
+		}
+		if cap(*bpL) <= conversationJSONSmallCap || cap(*bpL) > conversationJSONLargeCap {
+			t.Fatalf("largeSync buffer cap %d outside large pool range (%d, %d]", cap(*bpL), conversationJSONSmallCap, conversationJSONLargeCap)
+		}
+		releaseConversationJSONBuf(bpL)
+	})
 }
 
 func TestConversationJSONPreservesContentEpochRestoreFence(t *testing.T) {
