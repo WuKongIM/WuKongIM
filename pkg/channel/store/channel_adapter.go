@@ -224,6 +224,101 @@ func (f *MessageDBFactory) ReadPersistedHead(ctx context.Context, req PersistedH
 	return res, true, nil
 }
 
+const (
+	persistedBatchPoolMaxItems = 256
+	persistedBatchPoolMaxKeys  = 16 << 10
+)
+
+type persistedHeadBatchScratch struct {
+	keyArena []byte
+	items    []messagedb.PersistedHeadBatchItem
+	outcomes []messagedb.PersistedHeadBatchOutcome
+}
+
+var persistedHeadBatchScratchPool = sync.Pool{
+	New: func() any { return &persistedHeadBatchScratch{} },
+}
+
+func borrowPersistedHeadBatchScratch(n, keyBytes int) *persistedHeadBatchScratch {
+	s := persistedHeadBatchScratchPool.Get().(*persistedHeadBatchScratch)
+	if cap(s.keyArena) < keyBytes {
+		s.keyArena = make([]byte, 0, keyBytes)
+	} else {
+		s.keyArena = s.keyArena[:0]
+	}
+	if cap(s.items) < n {
+		s.items = make([]messagedb.PersistedHeadBatchItem, n)
+	} else {
+		s.items = s.items[:n]
+	}
+	if cap(s.outcomes) < n {
+		s.outcomes = make([]messagedb.PersistedHeadBatchOutcome, n)
+	} else {
+		s.outcomes = s.outcomes[:n]
+	}
+	return s
+}
+
+func releasePersistedHeadBatchScratch(s *persistedHeadBatchScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.items) > persistedBatchPoolMaxItems || cap(s.outcomes) > persistedBatchPoolMaxItems || cap(s.keyArena) > persistedBatchPoolMaxKeys {
+		return
+	}
+	clear(s.items)
+	clear(s.outcomes)
+	s.keyArena = s.keyArena[:0]
+	s.items = s.items[:0]
+	s.outcomes = s.outcomes[:0]
+	persistedHeadBatchScratchPool.Put(s)
+}
+
+type persistedMessageBatchScratch struct {
+	keyArena []byte
+	items    []messagedb.PersistedMessageBatchItem
+	outcomes []messagedb.PersistedMessageBatchOutcome
+}
+
+var persistedMessageBatchScratchPool = sync.Pool{
+	New: func() any { return &persistedMessageBatchScratch{} },
+}
+
+func borrowPersistedMessageBatchScratch(n, keyBytes int) *persistedMessageBatchScratch {
+	s := persistedMessageBatchScratchPool.Get().(*persistedMessageBatchScratch)
+	if cap(s.keyArena) < keyBytes {
+		s.keyArena = make([]byte, 0, keyBytes)
+	} else {
+		s.keyArena = s.keyArena[:0]
+	}
+	if cap(s.items) < n {
+		s.items = make([]messagedb.PersistedMessageBatchItem, n)
+	} else {
+		s.items = s.items[:n]
+	}
+	if cap(s.outcomes) < n {
+		s.outcomes = make([]messagedb.PersistedMessageBatchOutcome, n)
+	} else {
+		s.outcomes = s.outcomes[:n]
+	}
+	return s
+}
+
+func releasePersistedMessageBatchScratch(s *persistedMessageBatchScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.items) > persistedBatchPoolMaxItems || cap(s.outcomes) > persistedBatchPoolMaxItems || cap(s.keyArena) > persistedBatchPoolMaxKeys {
+		return
+	}
+	clear(s.items)
+	clear(s.outcomes)
+	s.keyArena = s.keyArena[:0]
+	s.items = s.items[:0]
+	s.outcomes = s.outcomes[:0]
+	persistedMessageBatchScratchPool.Put(s)
+}
+
 // ReadPersistedHeads resolves a batch of warm or active channel persisted head
 // previews under a single MessageDB registry lookup, Pebble snapshot, and
 // reusable iterator.
@@ -251,21 +346,11 @@ func (f *MessageDBFactory) ReadPersistedHeads(
 	for i := range reqs {
 		totalKeyBytes += len(reqs[i].ID.ID) + 5
 	}
-	keyArena := make([]byte, 0, totalKeyBytes)
-
-	var (
-		itemsBuf    [64]messagedb.PersistedHeadBatchItem
-		outcomesBuf [64]messagedb.PersistedHeadBatchOutcome
-		items       []messagedb.PersistedHeadBatchItem
-		outcomes    []messagedb.PersistedHeadBatchOutcome
-	)
-	if len(reqs) <= len(itemsBuf) {
-		items = itemsBuf[:len(reqs)]
-		outcomes = outcomesBuf[:len(reqs)]
-	} else {
-		items = make([]messagedb.PersistedHeadBatchItem, len(reqs))
-		outcomes = make([]messagedb.PersistedHeadBatchOutcome, len(reqs))
-	}
+	scratch := borrowPersistedHeadBatchScratch(len(reqs), totalKeyBytes)
+	defer releasePersistedHeadBatchScratch(scratch)
+	keyArena := scratch.keyArena
+	items := scratch.items
+	outcomes := scratch.outcomes
 
 	for i := range reqs {
 		req := &reqs[i]
@@ -281,6 +366,7 @@ func (f *MessageDBFactory) ReadPersistedHeads(
 			MaxMessageBytes:   req.MaxMessageBytes,
 		}
 	}
+	scratch.keyArena = keyArena
 
 	if err := f.engine.ReadPersistedHeadsBatch(ctx, items, outcomes); err != nil {
 		return f.mapError(err)
@@ -342,21 +428,11 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 	for i := range reqs {
 		totalKeyBytes += len(reqs[i].ID.ID) + 5
 	}
-	keyArena := make([]byte, 0, totalKeyBytes)
-
-	var (
-		itemsBuf    [64]messagedb.PersistedMessageBatchItem
-		outcomesBuf [64]messagedb.PersistedMessageBatchOutcome
-		items       []messagedb.PersistedMessageBatchItem
-		outcomes    []messagedb.PersistedMessageBatchOutcome
-	)
-	if len(reqs) <= len(itemsBuf) {
-		items = itemsBuf[:len(reqs)]
-		outcomes = outcomesBuf[:len(reqs)]
-	} else {
-		items = make([]messagedb.PersistedMessageBatchItem, len(reqs))
-		outcomes = make([]messagedb.PersistedMessageBatchOutcome, len(reqs))
-	}
+	scratch := borrowPersistedMessageBatchScratch(len(reqs), totalKeyBytes)
+	defer releasePersistedMessageBatchScratch(scratch)
+	keyArena := scratch.keyArena
+	items := scratch.items
+	outcomes := scratch.outcomes
 
 	for i := range reqs {
 		req := &reqs[i]
@@ -374,6 +450,7 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 			Reverse:         req.Request.Reverse,
 		}
 	}
+	scratch.keyArena = keyArena
 
 	budgetExceeded, err := f.engine.ReadPersistedMessagesBatch(ctx, items, maxBatchBytes, outcomes, func(index int, msg channel.Message) {
 		if out[index].Messages == nil {

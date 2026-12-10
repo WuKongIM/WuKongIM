@@ -20,7 +20,7 @@ func (l *ChannelLog) GetBySeq(ctx context.Context, seq uint64) (Message, bool, e
 	if err != nil || !ok {
 		return Message{}, ok, err
 	}
-	return messageFromRow(row), true, nil
+	return ownedMessageFromRow(row), true, nil
 }
 
 // Read returns messages in ascending sequence order starting at fromSeq.
@@ -53,14 +53,29 @@ func (l *ChannelLog) ReadReverse(ctx context.Context, fromSeq uint64, opts ReadO
 		}
 		fromSeq = leo
 	}
-	rows, err := readMessageRowsReverseRaw(ctx, l.db, l.key, fromSeq, opts)
+	var rowPrefix []byte
+	if l.appendKeyCache != nil {
+		rowPrefix = l.appendKeyCache.rowPrefix
+	}
+	messages := make([]Message, 0, boundedCapacity(16, opts.Limit))
+	var (
+		strPool stringChunkPool
+	)
+	assignCMN := func(idx int, s string) {
+		messages[idx].ClientMsgNo = s
+	}
+	err := scanMessageRowsReverseRawDeferred(ctx, l.db, l.key, rowPrefix, l.id.ID, fromSeq, 0, opts, func(row messageRow, rawCMN []byte) bool {
+		idx := len(messages)
+		messages = append(messages, ownedMessageFromRow(row))
+		if len(rawCMN) > 0 {
+			strPool.add(idx, rawCMN, assignCMN)
+		}
+		return true
+	})
 	if err != nil {
 		return nil, err
 	}
-	messages := make([]Message, len(rows))
-	for i, row := range rows {
-		messages[i] = messageFromRow(row)
-	}
+	strPool.flush(assignCMN)
 	return messages, nil
 }
 
@@ -73,6 +88,76 @@ func readMessageRowsReverseRaw(ctx context.Context, db *MessageDB, channelKey Ch
 		return nil, err
 	}
 	return rows, nil
+}
+
+func scanMessageRowsReverseRawDeferred(
+	ctx context.Context,
+	db *MessageDB,
+	channelKey ChannelKey,
+	cachedRowPrefix []byte,
+	expectedChannelID string,
+	fromSeq uint64,
+	minSeq uint64,
+	opts ReadOptions,
+	emit func(messageRow, []byte) bool,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if db == nil || db.engine == nil {
+		return dberrors.ErrClosed
+	}
+	if minSeq > 0 && fromSeq < minSeq {
+		return nil
+	}
+	if opts.Limit == 1 && fromSeq > 0 && fromSeq < math.MaxUint64 {
+		row, found, err := getMessageRowBySeqWithPrefixExpected(ctx, db, channelKey, cachedRowPrefix, expectedChannelID, fromSeq)
+		if err != nil {
+			return err
+		}
+		if found {
+			emit(row, nil)
+			return nil
+		}
+	}
+	prefixScratch := borrowKeyScratch()
+	defer releaseKeyScratch(prefixScratch)
+	var prefix []byte
+	if len(cachedRowPrefix) > 0 {
+		prefix = cachedRowPrefix
+	} else {
+		prefix = appendMessageTableKey(prefixScratch[:0], channelKey, keycodec.SpaceRow)
+	}
+	endScratch := borrowKeyScratch()
+	defer releaseKeyScratch(endScratch)
+	var end []byte
+	if fromSeq < math.MaxUint64 {
+		end = append(endScratch[:0], prefix...)
+		end = keycodec.AppendUint64(end, fromSeq+1)
+		end = keycodec.AppendUint16(end, messageHeaderFamilyID)
+	} else {
+		end = appendPrefixEnd(endScratch[:0], prefix)
+	}
+	start := prefix
+	var startScratch *[keyScratchBufSize]byte
+	if minSeq > 0 {
+		startScratch = borrowKeyScratch()
+		defer releaseKeyScratch(startScratch)
+		start = append(startScratch[:0], prefix...)
+		start = keycodec.AppendUint64(start, minSeq)
+		start = keycodec.AppendUint16(start, messageHeaderFamilyID)
+	}
+	var (
+		senders   senderCache
+		byteArena readByteArena
+	)
+	var arenaPtr *readByteArena
+	if opts.Limit != 1 {
+		arenaPtr = &byteArena
+	}
+	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
+		return scanMessageRowsReverseWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, fromSeq, minSeq, opts, true, emit)
+	})
 }
 
 // scanMessageRowsReverseRaw streams reverse-ordered message rows using zero-copy
@@ -140,8 +225,18 @@ func scanMessageRowsReverseRaw(
 		start = keycodec.AppendUint64(start, minSeq)
 		start = keycodec.AppendUint16(start, messageHeaderFamilyID)
 	}
+	var (
+		senders   senderCache
+		byteArena readByteArena
+	)
+	var arenaPtr *readByteArena
+	if opts.Limit != 1 {
+		arenaPtr = &byteArena
+	}
 	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
-		return scanMessageRowsReverseWithIter(ctx, iter, prefix, expectedChannelID, nil, fromSeq, minSeq, opts, emit)
+		return scanMessageRowsReverseWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, fromSeq, minSeq, opts, false, func(row messageRow, _ []byte) bool {
+			return emit(row)
+		})
 	})
 }
 
@@ -151,13 +246,15 @@ func scanMessageRowsReverseWithSharedIter(
 	channelKey ChannelKey,
 	cachedRowPrefix []byte,
 	expectedChannelID string,
-	prevFromUID *string,
+	senders *senderCache,
+	byteArena *readByteArena,
 	fromSeq uint64,
 	minSeq uint64,
 	opts ReadOptions,
 	startBuf *[keyScratchBufSize]byte,
 	endBuf *[keyScratchBufSize]byte,
-	emit func(messageRow) bool,
+	deferCMN bool,
+	emit func(messageRow, []byte) bool,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -188,28 +285,26 @@ func scanMessageRowsReverseWithSharedIter(
 		start = keycodec.AppendUint16(start, messageHeaderFamilyID)
 	}
 	iter.SetBounds(start, end)
-	return scanMessageRowsReverseWithIter(ctx, iter, prefix, expectedChannelID, prevFromUID, fromSeq, minSeq, opts, emit)
+	return scanMessageRowsReverseWithIterArena(ctx, iter, prefix, expectedChannelID, senders, byteArena, fromSeq, minSeq, opts, deferCMN, emit)
 }
 
-func scanMessageRowsReverseWithIter(
+func scanMessageRowsReverseWithIterArena(
 	ctx context.Context,
 	iter *engine.Iter,
 	prefix []byte,
 	expectedChannelID string,
-	prevFromUID *string,
+	senders *senderCache,
+	byteArena *readByteArena,
 	fromSeq uint64,
 	minSeq uint64,
 	opts ReadOptions,
-	emit func(messageRow) bool,
+	deferCMN bool,
+	emit func(messageRow, []byte) bool,
 ) error {
 	var (
 		emitted    int
 		totalBytes int
-		localFrom  string
 	)
-	if prevFromUID != nil {
-		localFrom = *prevFromUID
-	}
 	for ok := iter.Last(); ok; ok = iter.Prev() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -227,11 +322,9 @@ func scanMessageRowsReverseWithIter(
 			return err
 		}
 		row := messageRow{MessageSeq: seq}
-		if err := decodeMessageHeaderExpected(key, value, &row, expectedChannelID, localFrom); err != nil {
+		rawCMN, err := decodeMessageHeaderFast(key, value, &row, expectedChannelID, "", senders, byteArena, deferCMN)
+		if err != nil {
 			return err
-		}
-		if row.FromUID != "" {
-			localFrom = row.FromUID
 		}
 		if err := validateMaterializedMessageRow(row); err != nil {
 			return err
@@ -241,15 +334,12 @@ func scanMessageRowsReverseWithIter(
 		}
 		emitted++
 		totalBytes += len(row.Payload) + len(row.PublicationMetadata)
-		if !emit(row) {
+		if !emit(row, rawCMN) {
 			break
 		}
 		if opts.Limit > 0 && emitted >= opts.Limit {
 			break
 		}
-	}
-	if prevFromUID != nil && localFrom != "" {
-		*prevFromUID = localFrom
 	}
 	return iter.Error()
 }
@@ -303,8 +393,18 @@ func scanMessageRowsForwardRaw(
 	} else {
 		end = appendPrefixEnd(endScratch[:0], prefix)
 	}
+	var (
+		senders   senderCache
+		byteArena readByteArena
+	)
+	var arenaPtr *readByteArena
+	if opts.Limit != 1 {
+		arenaPtr = &byteArena
+	}
 	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
-		return scanMessageRowsForwardWithIter(ctx, iter, prefix, expectedChannelID, nil, maxSeq, opts, emit)
+		return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, maxSeq, opts, false, func(row messageRow, _ []byte) bool {
+			return emit(row)
+		})
 	})
 }
 
@@ -314,13 +414,15 @@ func scanMessageRowsForwardWithSharedIter(
 	channelKey ChannelKey,
 	cachedRowPrefix []byte,
 	expectedChannelID string,
-	prevFromUID *string,
+	senders *senderCache,
+	byteArena *readByteArena,
 	fromSeq uint64,
 	maxSeq uint64,
 	opts ReadOptions,
 	startBuf *[keyScratchBufSize]byte,
 	endBuf *[keyScratchBufSize]byte,
-	emit func(messageRow) bool,
+	deferCMN bool,
+	emit func(messageRow, []byte) bool,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -352,31 +454,31 @@ func scanMessageRowsForwardWithSharedIter(
 		end = appendPrefixEnd(endBuf[:0], prefix)
 	}
 	iter.SetBounds(start, end)
-	return scanMessageRowsForwardWithIter(ctx, iter, prefix, expectedChannelID, prevFromUID, maxSeq, opts, emit)
+	return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, senders, byteArena, maxSeq, opts, deferCMN, emit)
 }
 
-func scanMessageRowsForwardWithIter(
+func scanMessageRowsForwardWithIterArena(
 	ctx context.Context,
 	iter *engine.Iter,
 	prefix []byte,
 	expectedChannelID string,
-	prevFromUID *string,
+	senders *senderCache,
+	byteArena *readByteArena,
 	maxSeq uint64,
 	opts ReadOptions,
-	emit func(messageRow) bool,
+	deferCMN bool,
+	emit func(messageRow, []byte) bool,
 ) error {
 	var (
 		emitted    int
 		totalBytes int
 		current    messageRow
+		currentCMN []byte
+		cmnScratch [128]byte
 		currentSeq uint64
 		haveRow    bool
 		haveHeader bool
-		localFrom  string
 	)
-	if prevFromUID != nil {
-		localFrom = *prevFromUID
-	}
 	flush := func() (bool, error) {
 		if !haveRow {
 			return false, nil
@@ -394,11 +496,13 @@ func scanMessageRowsForwardWithIter(
 		emitted++
 		totalBytes += payloadBytes
 		row := current
+		rawCMN := currentCMN
 		haveRow = false
 		haveHeader = false
 		current = messageRow{}
+		currentCMN = nil
 		currentSeq = 0
-		if !emit(row) {
+		if !emit(row, rawCMN) {
 			return true, nil
 		}
 		if opts.Limit > 0 && emitted >= opts.Limit {
@@ -434,17 +538,22 @@ func scanMessageRowsForwardWithIter(
 		}
 		switch familyID {
 		case messageHeaderFamilyID:
-			if err := decodeMessageHeaderExpected(storageKey, value, &current, expectedChannelID, localFrom); err != nil {
+			rawCMN, err := decodeMessageHeaderFast(storageKey, value, &current, expectedChannelID, "", senders, byteArena, deferCMN)
+			if err != nil {
 				return err
 			}
-			if current.FromUID != "" {
-				localFrom = current.FromUID
+			// Copy deferred ClientMsgNo into stack scratch because flush happens
+			// after iter advances to the next key (invalidating ValueView).
+			if len(rawCMN) > 0 {
+				if len(rawCMN) <= len(cmnScratch) {
+					currentCMN = append(cmnScratch[:0], rawCMN...)
+				} else {
+					current.ClientMsgNo = string(rawCMN)
+					currentCMN = nil
+				}
 			}
 			haveHeader = true
 		}
-	}
-	if prevFromUID != nil && localFrom != "" {
-		*prevFromUID = localFrom
 	}
 	if err := iter.Error(); err != nil {
 		return err
@@ -482,7 +591,8 @@ func (l *ChannelLog) GetLastVisibleMessage(ctx context.Context, visibleAfterSeq 
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			seq, familyID, ok := decodeMessageRowKeyWithPrefix(prefix, iter.KeyView())
+			key := iter.KeyView()
+			seq, familyID, ok := decodeMessageRowKeyWithPrefix(prefix, key)
 			if !ok {
 				continue
 			}
@@ -492,15 +602,20 @@ func (l *ChannelLog) GetLastVisibleMessage(ctx context.Context, visibleAfterSeq 
 			if familyID != messageHeaderFamilyID {
 				continue
 			}
-			row, ok, err := l.getRowBySeq(ctx, seq)
+			value, err := iter.ValueView()
 			if err != nil {
 				return err
 			}
-			if ok {
-				foundMsg = messageFromRow(row)
-				found = true
-				return nil
+			row := messageRow{MessageSeq: seq}
+			if err := decodeMessageHeaderExpected(key, value, &row, l.id.ID, ""); err != nil {
+				return err
 			}
+			if err := validateMaterializedMessageRow(row); err != nil {
+				return err
+			}
+			foundMsg = ownedMessageFromRow(row)
+			found = true
+			return nil
 		}
 		return iter.Error()
 	})
@@ -511,17 +626,77 @@ func (l *ChannelLog) GetLastVisibleMessage(ctx context.Context, visibleAfterSeq 
 }
 
 func (l *ChannelLog) readForward(ctx context.Context, fromSeq uint64, maxSeq uint64, opts ReadOptions) ([]Message, error) {
-	return readMessagesRaw(ctx, l.db, l.key, fromSeq, maxSeq, opts)
+	var rowPrefix []byte
+	if l.appendKeyCache != nil {
+		rowPrefix = l.appendKeyCache.rowPrefix
+	}
+	return readMessagesRawWithHints(ctx, l.db, l.key, rowPrefix, l.id.ID, fromSeq, maxSeq, opts)
 }
 
 func readMessagesRaw(ctx context.Context, db *MessageDB, channelKey ChannelKey, fromSeq uint64, maxSeq uint64, opts ReadOptions) ([]Message, error) {
+	return readMessagesRawWithHints(ctx, db, channelKey, nil, "", fromSeq, maxSeq, opts)
+}
+
+func readMessagesRawWithHints(ctx context.Context, db *MessageDB, channelKey ChannelKey, cachedRowPrefix []byte, expectedChannelID string, fromSeq uint64, maxSeq uint64, opts ReadOptions) ([]Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if db == nil || db.engine == nil {
+		return nil, dberrors.ErrClosed
+	}
+	if fromSeq == 0 {
+		fromSeq = 1
+	}
+	if maxSeq > 0 && fromSeq > maxSeq {
+		return []Message{}, nil
+	}
+	prefixScratch := borrowKeyScratch()
+	defer releaseKeyScratch(prefixScratch)
+	var prefix []byte
+	if len(cachedRowPrefix) > 0 {
+		prefix = cachedRowPrefix
+	} else {
+		prefix = appendMessageTableKey(prefixScratch[:0], channelKey, keycodec.SpaceRow)
+	}
+	startScratch := borrowKeyScratch()
+	defer releaseKeyScratch(startScratch)
+	start := append(startScratch[:0], prefix...)
+	start = keycodec.AppendUint64(start, fromSeq)
+	start = keycodec.AppendUint16(start, messageHeaderFamilyID)
+
+	endScratch := borrowKeyScratch()
+	defer releaseKeyScratch(endScratch)
+	var end []byte
+	if maxSeq > 0 && maxSeq < math.MaxUint64 {
+		end = append(endScratch[:0], prefix...)
+		end = keycodec.AppendUint64(end, maxSeq+1)
+		end = keycodec.AppendUint16(end, messageHeaderFamilyID)
+	} else {
+		end = appendPrefixEnd(endScratch[:0], prefix)
+	}
+
 	messages := make([]Message, 0, boundedCapacity(16, opts.Limit))
-	if err := scanMessageRowsForwardRaw(ctx, db, channelKey, nil, "", fromSeq, maxSeq, opts, func(row messageRow) bool {
-		messages = append(messages, ownedMessageFromRow(row))
-		return true
+	var (
+		senders   senderCache
+		byteArena readByteArena
+		strPool   stringChunkPool
+	)
+	assignCMN := func(idx int, s string) {
+		messages[idx].ClientMsgNo = s
+	}
+	if err := db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
+		return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, &byteArena, maxSeq, opts, true, func(row messageRow, rawCMN []byte) bool {
+			idx := len(messages)
+			messages = append(messages, ownedMessageFromRow(row))
+			if len(rawCMN) > 0 {
+				strPool.add(idx, rawCMN, assignCMN)
+			}
+			return true
+		})
 	}); err != nil {
 		return nil, err
 	}
+	strPool.flush(assignCMN)
 	return messages, nil
 }
 

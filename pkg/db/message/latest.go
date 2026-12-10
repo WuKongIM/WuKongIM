@@ -195,11 +195,14 @@ func getMessageRowBySeqWithIterExpected(
 	rowPrefix []byte,
 	expectedChannelID string,
 	expectedFromUID string,
+	senders *senderCache,
+	byteArena *readByteArena,
+	deferCMN bool,
 	seq uint64,
 	keyBuf *[keyScratchBufSize]byte,
-) (messageRow, bool, error) {
+) (messageRow, []byte, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return messageRow{}, false, err
+		return messageRow{}, nil, false, err
 	}
 	var headerKey []byte
 	if len(rowPrefix) > 0 {
@@ -210,22 +213,23 @@ func getMessageRowBySeqWithIterExpected(
 		headerKey = appendMessageRowKey(keyBuf[:0], channelKey, seq, messageHeaderFamilyID)
 	}
 	if !iter.SeekGE(headerKey) {
-		return messageRow{}, false, iter.Error()
+		return messageRow{}, nil, false, iter.Error()
 	}
 	foundKey := iter.KeyView()
 	if !bytes.Equal(foundKey, headerKey) {
-		return messageRow{}, false, nil
+		return messageRow{}, nil, false, nil
 	}
 	headerValue, err := iter.ValueView()
 	if err != nil {
-		return messageRow{}, false, err
+		return messageRow{}, nil, false, err
 	}
 	row := messageRow{MessageSeq: seq}
-	if err := decodeMessageHeaderExpected(foundKey, headerValue, &row, expectedChannelID, expectedFromUID); err != nil {
-		return messageRow{}, false, err
+	rawCMN, err := decodeMessageHeaderFast(foundKey, headerValue, &row, expectedChannelID, expectedFromUID, senders, byteArena, deferCMN)
+	if err != nil {
+		return messageRow{}, nil, false, err
 	}
 	if err := validateMaterializedMessageRow(row); err != nil {
-		return messageRow{}, false, err
+		return messageRow{}, nil, false, err
 	}
-	return row, true, nil
+	return row, rawCMN, true, nil
 }

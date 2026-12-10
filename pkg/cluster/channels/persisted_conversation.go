@@ -3,11 +3,73 @@ package channels
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	channelstore "github.com/WuKongIM/WuKongIM/pkg/channel/store"
 )
+
+type persistedHeadCallScratch struct {
+	reqs        []channelstore.PersistedHeadRequest
+	origIndexes []int
+	batchOut    []channelstore.PersistedHeadResult
+	hits        []bool
+	itemErrs    []error
+}
+
+var persistedHeadCallScratchPool = sync.Pool{
+	New: func() any { return &persistedHeadCallScratch{} },
+}
+
+func borrowPersistedHeadCallScratch(n int) *persistedHeadCallScratch {
+	s := persistedHeadCallScratchPool.Get().(*persistedHeadCallScratch)
+	if cap(s.reqs) < n {
+		s.reqs = make([]channelstore.PersistedHeadRequest, 0, n)
+	} else {
+		s.reqs = s.reqs[:0]
+	}
+	if cap(s.origIndexes) < n {
+		s.origIndexes = make([]int, 0, n)
+	} else {
+		s.origIndexes = s.origIndexes[:0]
+	}
+	if cap(s.batchOut) < n {
+		s.batchOut = make([]channelstore.PersistedHeadResult, n)
+	} else {
+		s.batchOut = s.batchOut[:n]
+	}
+	if cap(s.hits) < n {
+		s.hits = make([]bool, n)
+	} else {
+		s.hits = s.hits[:n]
+	}
+	if cap(s.itemErrs) < n {
+		s.itemErrs = make([]error, n)
+	} else {
+		s.itemErrs = s.itemErrs[:n]
+	}
+	return s
+}
+
+func releasePersistedHeadCallScratch(s *persistedHeadCallScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.reqs) > persistedConversationMaxChannels || cap(s.batchOut) > persistedConversationMaxChannels {
+		return
+	}
+	clear(s.reqs[:cap(s.reqs)])
+	clear(s.batchOut)
+	clear(s.hits)
+	clear(s.itemErrs)
+	s.reqs = s.reqs[:0]
+	s.origIndexes = s.origIndexes[:0]
+	s.batchOut = s.batchOut[:0]
+	s.hits = s.hits[:0]
+	s.itemErrs = s.itemErrs[:0]
+	persistedHeadCallScratchPool.Put(s)
+}
 
 const (
 	persistedConversationMaxChannels = 200
@@ -59,7 +121,9 @@ func (s *Service) readPersistedConversationHeadsInto(ctx context.Context, uid st
 	}
 	defer func() { s.endPersistedRead("heads", outcome, len(requests), started) }()
 	if batchReader, ok := s.store.(channelstore.PersistedHeadBatchReader); ok && uid != "" {
-		reqs := make([]channelstore.PersistedHeadRequest, len(requests))
+		scratch := borrowPersistedHeadCallScratch(len(requests))
+		defer releasePersistedHeadCallScratch(scratch)
+		reqs := scratch.reqs[:len(requests)]
 		for i, req := range requests {
 			senderUID := uid
 			if req.ChannelID.Type == channelTypeThread {
@@ -74,9 +138,9 @@ func (s *Service) readPersistedConversationHeadsInto(ctx context.Context, uid st
 				MaxMessageBytes:   1 << 20,
 			}
 		}
-		batchOut := make([]channelstore.PersistedHeadResult, len(requests))
-		hits := make([]bool, len(requests))
-		itemErrs := make([]error, len(requests))
+		batchOut := scratch.batchOut[:len(requests)]
+		hits := scratch.hits[:len(requests)]
+		itemErrs := scratch.itemErrs[:len(requests)]
 		if err := batchReader.ReadPersistedHeads(ctx, reqs, batchOut, hits, itemErrs); err != nil {
 			if ctx.Err() != nil {
 				fail(err)
@@ -190,8 +254,10 @@ func (s *Service) readLocalPersistedBatchDirect(
 	}
 	defer func() { s.endPersistedRead("heads", outcome, localCount, started) }()
 	if batchReader, ok := s.store.(channelstore.PersistedHeadBatchReader); ok && uid != "" {
-		reqs := make([]channelstore.PersistedHeadRequest, 0, localCount)
-		origIndexes := make([]int, 0, localCount)
+		scratch := borrowPersistedHeadCallScratch(localCount)
+		defer releasePersistedHeadCallScratch(scratch)
+		reqs := scratch.reqs[:0]
+		origIndexes := scratch.origIndexes[:0]
 		for index, id := range ids {
 			meta, ok := isLocalEligible(index)
 			if !ok {
@@ -215,9 +281,11 @@ func (s *Service) readLocalPersistedBatchDirect(
 			})
 			origIndexes = append(origIndexes, index)
 		}
-		batchOut := make([]channelstore.PersistedHeadResult, len(reqs))
-		hits := make([]bool, len(reqs))
-		itemErrs := make([]error, len(reqs))
+		scratch.reqs = reqs
+		scratch.origIndexes = origIndexes
+		batchOut := scratch.batchOut[:len(reqs)]
+		hits := scratch.hits[:len(reqs)]
+		itemErrs := scratch.itemErrs[:len(reqs)]
 		if err := batchReader.ReadPersistedHeads(ctx, reqs, batchOut, hits, itemErrs); err != nil {
 			if ctx.Err() == nil && errors.Is(err, ch.ErrChannelNotFound) {
 				err = ch.ErrNotReady
@@ -327,8 +395,10 @@ func (s *Service) readForwardedPersistedHeadsDirect(ctx context.Context, uid str
 	}
 	defer func() { s.endPersistedRead("heads", outcome, localCount, started) }()
 	if batchReader, ok := s.store.(channelstore.PersistedHeadBatchReader); ok && uid != "" {
-		reqs := make([]channelstore.PersistedHeadRequest, 0, localCount)
-		origIndexes := make([]int, 0, localCount)
+		scratch := borrowPersistedHeadCallScratch(localCount)
+		defer releasePersistedHeadCallScratch(scratch)
+		reqs := scratch.reqs[:0]
+		origIndexes := scratch.origIndexes[:0]
 		for i := range items {
 			if !eligible[i] {
 				continue
@@ -348,9 +418,11 @@ func (s *Service) readForwardedPersistedHeadsDirect(ctx context.Context, uid str
 			})
 			origIndexes = append(origIndexes, i)
 		}
-		batchOut := make([]channelstore.PersistedHeadResult, len(reqs))
-		hits := make([]bool, len(reqs))
-		itemErrs := make([]error, len(reqs))
+		scratch.reqs = reqs
+		scratch.origIndexes = origIndexes
+		batchOut := scratch.batchOut[:len(reqs)]
+		hits := scratch.hits[:len(reqs)]
+		itemErrs := scratch.itemErrs[:len(reqs)]
 		if err := batchReader.ReadPersistedHeads(ctx, reqs, batchOut, hits, itemErrs); err != nil {
 			if ctx.Err() == nil && errors.Is(err, ch.ErrChannelNotFound) {
 				err = ch.ErrNotReady

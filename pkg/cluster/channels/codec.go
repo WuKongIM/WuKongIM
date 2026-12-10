@@ -1479,25 +1479,21 @@ func readConversationHeadsResponseWithHints(body []byte, offset int, version uin
 		return ConversationHeadsResponse{}, offset, nil
 	}
 	response := ConversationHeadsResponse{Items: make([]ConversationHeadResult, count)}
-	var lastFromUID string
+	var arena rpcDecodeArena
 	for index := range response.Items {
-		if response.Items[index].Err, offset, err = readOptionalRPCApplicationError(body, offset); err != nil {
+		item := &response.Items[index]
+		if item.Err, offset, err = readOptionalRPCApplicationError(body, offset); err != nil {
 			return ConversationHeadsResponse{}, offset, err
 		}
 		var expectedChannelID string
 		if index < len(hints) {
 			expectedChannelID = hints[index].ChannelID.ID
 		}
-		var lastVisible LastVisibleResponse
-		if lastVisible, offset, err = readLastVisibleResponseExpected(body, offset, version, expectedChannelID, lastFromUID); err != nil {
+		if offset, err = readConversationHeadInto(&item.Head, body, offset, version, expectedChannelID, &arena); err != nil {
 			return ConversationHeadsResponse{}, offset, err
 		}
-		if lastVisible.Found && lastVisible.Message.FromUID != "" {
-			lastFromUID = lastVisible.Message.FromUID
-		}
-		response.Items[index].Head = conversationHeadFromResponse(lastVisible)
 		if version >= legacyCodecVersionV10 {
-			head := &response.Items[index].Head
+			head := &item.Head
 			if head.NonBusinessUnread, offset, err = readUvarint(body, offset); err != nil {
 				return ConversationHeadsResponse{}, offset, err
 			}
@@ -1509,7 +1505,33 @@ func readConversationHeadsResponseWithHints(body []byte, offset int, version uin
 			}
 		}
 	}
+	arena.flushStrings()
 	return response, offset, nil
+}
+
+func readConversationHeadInto(head *ConversationHead, body []byte, offset int, version uint8, expectedChannelID string, arena *rpcDecodeArena) (int, error) {
+	var err error
+	if head.Found, offset, err = readBool(body, offset, "last visible found"); err != nil {
+		return offset, err
+	}
+	if head.Found {
+		if offset, err = readMessageIntoArena(&head.Message, body, offset, version, expectedChannelID, "", arena); err != nil {
+			return offset, err
+		}
+	}
+	if version < legacyCodecVersionV7 {
+		return offset, nil
+	}
+	if head.ReadThroughSeq, offset, err = readUvarint(body, offset); err != nil {
+		return offset, err
+	}
+	if head.RetentionThroughSeq, offset, err = readUvarint(body, offset); err != nil {
+		return offset, err
+	}
+	if head.CurrentUserLastSendSeq, offset, err = readUvarint(body, offset); err != nil {
+		return offset, err
+	}
+	return offset, nil
 }
 
 func appendCommittedReadsRequest(dst []byte, req CommittedReadsRequest) []byte {
@@ -1641,6 +1663,7 @@ func readCommittedReadsResponseWithHints(body []byte, offset int, version uint8,
 		return CommittedReadsResponse{}, offset, nil
 	}
 	response := CommittedReadsResponse{Items: make([]CommittedReadResult, count)}
+	var arena rpcDecodeArena
 	for index := range response.Items {
 		item := &response.Items[index]
 		if item.Err, offset, err = readOptionalRPCApplicationError(body, offset); err != nil {
@@ -1650,13 +1673,14 @@ func readCommittedReadsResponseWithHints(body []byte, offset int, version uint8,
 		if index < len(hints) {
 			expectedChannelID = hints[index].ChannelID.ID
 		}
-		if item.Read.Messages, offset, err = readMessagesExpected(body, offset, version, expectedChannelID); err != nil {
+		if item.Read.Messages, offset, err = readMessagesArena(body, offset, version, expectedChannelID, &arena); err != nil {
 			return CommittedReadsResponse{}, offset, err
 		}
 		if item.Read.NextSeq, offset, err = readUvarint(body, offset); err != nil {
 			return CommittedReadsResponse{}, offset, err
 		}
 	}
+	arena.flushStrings()
 	return response, offset, nil
 }
 
@@ -1824,6 +1848,16 @@ func readMessages(body []byte, offset int, version uint8) ([]ch.Message, int, er
 }
 
 func readMessagesExpected(body []byte, offset int, version uint8, expectedChannelID string) ([]ch.Message, int, error) {
+	var arena rpcDecodeArena
+	messages, next, err := readMessagesArena(body, offset, version, expectedChannelID, &arena)
+	if err != nil {
+		return nil, next, err
+	}
+	arena.flushStrings()
+	return messages, next, nil
+}
+
+func readMessagesArena(body []byte, offset int, version uint8, expectedChannelID string, arena *rpcDecodeArena) ([]ch.Message, int, error) {
 	nilSlice, count, next, err := readSliceHeader(body, offset, "messages")
 	if err != nil {
 		return nil, offset, err
@@ -1832,27 +1866,198 @@ func readMessagesExpected(body []byte, offset int, version uint8, expectedChanne
 	if nilSlice {
 		return nil, offset, nil
 	}
-	messages := make([]ch.Message, count)
-	var (
-		prevChannelID  = expectedChannelID
-		prevChannelKey string
-		prevFromUID    string
-	)
+	messages := arena.allocMessages(count)
+	var prevChannelID = expectedChannelID
 	for i := range messages {
-		if messages[i], offset, err = readMessageExpected(body, offset, version, prevChannelID, prevChannelKey, prevFromUID); err != nil {
+		msg := &messages[i]
+		var rawChannelKey []byte
+		if rawChannelKey, offset, err = readMessageIntoArenaWithKey(msg, body, offset, version, prevChannelID, "", nil, arena); err != nil {
 			return nil, offset, err
 		}
-		if messages[i].ChannelID != "" {
-			prevChannelID = messages[i].ChannelID
+		if msg.ChannelID != "" {
+			prevChannelID = msg.ChannelID
 		}
-		if messages[i].ChannelKey != "" {
-			prevChannelKey = messages[i].ChannelKey
-		}
-		if messages[i].FromUID != "" {
-			prevFromUID = messages[i].FromUID
+		if len(rawChannelKey) > 0 {
+			arena.assignDedupString(&msg.ChannelKey, rawChannelKey)
 		}
 	}
 	return messages, offset, nil
+}
+
+func readMessageIntoArena(msg *ch.Message, body []byte, offset int, version uint8, expectedChannelID, expectedChannelKey string, arena *rpcDecodeArena) (int, error) {
+	rawKey, next, err := readMessageIntoArenaWithKey(msg, body, offset, version, expectedChannelID, expectedChannelKey, nil, arena)
+	if err != nil {
+		return next, err
+	}
+	if len(rawKey) > 0 {
+		arena.assignString(&msg.ChannelKey, rawKey)
+	}
+	return next, nil
+}
+
+func readMessageIntoArenaWithKey(msg *ch.Message, body []byte, offset int, version uint8, expectedChannelID, expectedChannelKey string, prevKeyBytes []byte, arena *rpcDecodeArena) ([]byte, int, error) {
+	var err error
+	if msg.MessageID, offset, err = readUvarint(body, offset); err != nil {
+		return nil, offset, err
+	}
+	if msg.MessageSeq, offset, err = readUvarint(body, offset); err != nil {
+		return nil, offset, err
+	}
+	rawChID, next, err := readBytes(body, offset, "string")
+	if err != nil {
+		return nil, offset, err
+	}
+	offset = next
+	if len(rawChID) == 0 {
+		msg.ChannelID = ""
+	} else if len(expectedChannelID) == len(rawChID) && string(rawChID) == expectedChannelID {
+		msg.ChannelID = expectedChannelID
+	} else {
+		msg.ChannelID = string(rawChID)
+	}
+	if msg.ChannelType, offset, err = readByte(body, offset, "message channel type"); err != nil {
+		return nil, offset, err
+	}
+	rawFromUID, next, err := readBytes(body, offset, "string")
+	if err != nil {
+		return nil, offset, err
+	}
+	offset = next
+	msg.FromUID = arena.matchSender(rawFromUID)
+
+	rawCMN, next, err := readBytes(body, offset, "string")
+	if err != nil {
+		return nil, offset, err
+	}
+	offset = next
+	arena.assignString(&msg.ClientMsgNo, rawCMN)
+
+	switch version {
+	case legacyCodecVersionV3:
+		rawTrace, next, err := readBytes(body, offset, "string")
+		if err != nil {
+			return nil, offset, err
+		}
+		offset = next
+		arena.assignString(&msg.TraceID, rawTrace)
+		return readMessageAfterTraceArena(msg, body, offset, expectedChannelKey, prevKeyBytes, arena)
+	case legacyCodecVersionV4:
+		if msg.ServerTimestampMS, offset, err = readInt64(body, offset, "message server timestamp ms"); err != nil {
+			return nil, offset, err
+		}
+		rawTrace, next, err := readBytes(body, offset, "string")
+		if err != nil {
+			return nil, offset, err
+		}
+		offset = next
+		arena.assignString(&msg.TraceID, rawTrace)
+		return readMessageAfterTraceArena(msg, body, offset, expectedChannelKey, prevKeyBytes, arena)
+	case legacyCodecVersionV5, legacyCodecVersionV6, legacyCodecVersionV7:
+		if msg.ServerTimestampMS, offset, err = readInt64(body, offset, "message server timestamp ms"); err != nil {
+			return nil, offset, err
+		}
+		if msg.Setting, offset, err = readByte(body, offset, "message setting"); err != nil {
+			return nil, offset, err
+		}
+		rawTrace, next, err := readBytes(body, offset, "string")
+		if err != nil {
+			return nil, offset, err
+		}
+		offset = next
+		arena.assignString(&msg.TraceID, rawTrace)
+		return readMessageAfterTraceArena(msg, body, offset, expectedChannelKey, prevKeyBytes, arena)
+	case legacyCodecVersionV8, legacyCodecVersionV9, legacyCodecVersionV10, codecVersion, appendRouteCodecVersion:
+		if msg.ServerTimestampMS, offset, err = readInt64(body, offset, "message server timestamp ms"); err != nil {
+			return nil, offset, err
+		}
+		if msg.Setting, offset, err = readByte(body, offset, "message setting"); err != nil {
+			return nil, offset, err
+		}
+		rawTrace, next, err := readBytes(body, offset, "string")
+		if err != nil {
+			return nil, offset, err
+		}
+		offset = next
+		arena.assignString(&msg.TraceID, rawTrace)
+		rawKey, nextOff, err := readMessageAfterTraceArena(msg, body, offset, expectedChannelKey, prevKeyBytes, arena)
+		if err != nil {
+			return nil, nextOff, err
+		}
+		offset = nextOff
+		if msg.RedDot, offset, err = readBool(body, offset, "red dot"); err != nil {
+			return nil, offset, err
+		}
+		if msg.SyncOnce, offset, err = readBool(body, offset, "sync once"); err != nil {
+			return nil, offset, err
+		}
+		if version >= legacyCodecVersionV9 {
+			if msg.Expire, offset, err = readExpiry(body, offset); err != nil {
+				return nil, offset, err
+			}
+		}
+		if version >= codecVersion {
+			if msg.PublicationMetadata, offset, err = readPublicationMetadataArena(body, offset, arena); err != nil {
+				return nil, offset, err
+			}
+		}
+		return rawKey, offset, nil
+	default:
+		return nil, offset, fmt.Errorf("channels: unsupported message codec version %d", version)
+	}
+}
+
+func readMessageAfterTraceArena(msg *ch.Message, body []byte, offset int, expectedChannelKey string, _ []byte, arena *rpcDecodeArena) ([]byte, int, error) {
+	rawKey, next, err := readBytes(body, offset, "string")
+	if err != nil {
+		return nil, offset, err
+	}
+	offset = next
+	var deferredKey []byte
+	if len(rawKey) == 0 {
+		msg.ChannelKey = ""
+	} else if len(expectedChannelKey) == len(rawKey) && string(rawKey) == expectedChannelKey {
+		msg.ChannelKey = expectedChannelKey
+	} else {
+		deferredKey = rawKey
+	}
+	if offset >= len(body) {
+		return nil, offset, fmt.Errorf("channels: short message payload presence")
+	}
+	present := body[offset]
+	offset++
+	switch present {
+	case 0:
+		msg.Payload = nil
+	case 1:
+		rawPayload, nextOff, err := readBytes(body, offset, "message payload")
+		if err != nil {
+			return nil, offset, err
+		}
+		offset = nextOff
+		msg.Payload = arena.copyBytes(rawPayload)
+	default:
+		return nil, offset, fmt.Errorf("channels: invalid message payload presence")
+	}
+	return deferredKey, offset, nil
+}
+
+func readPublicationMetadataArena(body []byte, offset int, arena *rpcDecodeArena) ([]byte, int, error) {
+	size, next, err := readUvarint(body, offset)
+	if err != nil {
+		return nil, offset, err
+	}
+	if size > publication.MaxEncodedBytes || size > uint64(len(body)-next) {
+		return nil, offset, errPublicationMetadata
+	}
+	if size == 0 {
+		return nil, next, nil
+	}
+	end := next + int(size)
+	value := body[next:end]
+	if _, err := publication.Decode(value); err != nil {
+		return nil, offset, errPublicationMetadata
+	}
+	return arena.copyBytes(value), end, nil
 }
 
 func appendMetaPtr(dst []byte, meta *ch.Meta, version uint8) []byte {
@@ -2399,6 +2604,9 @@ func appendUvarint(dst []byte, value uint64) []byte {
 func readUvarint(body []byte, offset int) (uint64, int, error) {
 	if offset >= len(body) {
 		return 0, offset, fmt.Errorf("channels: short uvarint")
+	}
+	if b := body[offset]; b < 0x80 {
+		return uint64(b), offset + 1, nil
 	}
 	value, n := binary.Uvarint(body[offset:])
 	if n <= 0 {
