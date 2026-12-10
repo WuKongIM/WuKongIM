@@ -384,15 +384,127 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	execution, cancel := context.WithDeadline(c.ctx, deadline)
 	defer cancel()
 	var attempts sendtrace.PermissionAttempts
-	unique := make([]PermissionMetadataRead, 0, c.inputs)
-	indexes := make(map[PermissionMetadataRead]int, c.inputs)
+	var unique []PermissionMetadataRead
 	// Reverse links cost one entry per original input (at most 4096), so
 	// publication visits only the members consuming that fact, not all calls.
 	type destination struct {
 		member *sendPermissionCohortMember
 		index  int
 	}
-	var destinations [][]destination
+	// Single-member fast path: skip map + [][]destination overhead for the
+	// common idle 1-member cohort while still deduplicating within the member.
+	if len(members) == 1 {
+		m := members[0]
+		var (
+			memberResults []PermissionMetadataReadResult
+			dupMapStack   [16]int
+			dupMap        []int
+			hasDup        bool
+		)
+		if m.ctx.Err() == nil {
+			attempts.AddContext(m.ctx)
+			memberResults = make([]PermissionMetadataReadResult, len(m.reads))
+			if len(m.reads) <= 8 {
+				unique = m.reads
+				for i := 1; i < len(m.reads); i++ {
+					for j := 0; j < i; j++ {
+						if m.reads[j] == m.reads[i] {
+							hasDup = true
+							break
+						}
+					}
+					if hasDup {
+						break
+					}
+				}
+			} else {
+				hasDup = true
+			}
+			if hasDup {
+				unique = make([]PermissionMetadataRead, 0, len(m.reads))
+				if len(m.reads) <= len(dupMapStack) {
+					dupMap = dupMapStack[:len(m.reads)]
+				} else {
+					dupMap = make([]int, len(m.reads))
+				}
+				indexes := make(map[PermissionMetadataRead]int, len(m.reads))
+				for i, r := range m.reads {
+					idx, ok := indexes[r]
+					if !ok {
+						idx = len(unique)
+						indexes[r] = idx
+						unique = append(unique, r)
+					}
+					dupMap[i] = idx
+				}
+			}
+		}
+		s.permissionCohortMu.Lock()
+		m.results = memberResults
+		m.pending = len(memberResults)
+		s.permissionCohortMu.Unlock()
+		s.permissionCount("cohorts", 1)
+		s.permissionCount("cohort_requests", 1)
+		s.permissionCount("cohort_facts", len(unique))
+		execution = attempts.WithContext(execution)
+		s.readSendPermissionMetadataProgress(execution, unique, func(index int, fact PermissionMetadataReadResult) {
+			s.permissionCohortMu.Lock()
+			defer s.permissionCohortMu.Unlock()
+			if m.returned || m.ctx.Err() != nil {
+				return
+			}
+			if !hasDup {
+				m.results[index] = fact
+				m.pending--
+			} else {
+				for origIdx, uIdx := range dupMap {
+					if uIdx == index {
+						m.results[origIdx] = fact
+						m.pending--
+					}
+				}
+			}
+			if m.pending == 0 {
+				m.published = true
+				close(m.done)
+			}
+		})
+		s.permissionCohortMu.Lock()
+		m.reads = nil
+		unique = nil
+		m.ctx = nil
+		if m.returned {
+			m.results = nil
+			s.releaseSendPermissionCohortMemberLocked(m)
+		}
+		if !m.published {
+			m.published = true
+			close(m.done)
+		}
+		c.finished = true
+		c.members = nil
+		delete(s.permissionCohorts, c)
+		s.permissionCohortOwned("cohorts", -1)
+		c.cancel()
+		close(c.done)
+		next := s.dispatchSendPermissionReadyLocked()
+		s.permissionCohortMu.Unlock()
+		if next != nil {
+			s.startSendPermissionCohort(next)
+		}
+		return
+	}
+
+	unique = make([]PermissionMetadataRead, 0, c.inputs)
+	indexes := make(map[PermissionMetadataRead]int, c.inputs)
+	// Store reverse links as a flat intrusive singly-linked list indexed by
+	// unique fact index, eliminating one slice allocation per unique fact.
+	type destNode struct {
+		dest destination
+		next int32
+	}
+	destNodes := make([]destNode, 0, c.inputs)
+	destHeads := make([]int32, 0, c.inputs)
 	results := make([][]PermissionMetadataReadResult, len(members))
 	for memberIndex, m := range members {
 		if m.ctx.Err() != nil {
@@ -406,9 +518,14 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 				index = len(unique)
 				indexes[r] = index
 				unique = append(unique, r)
-				destinations = append(destinations, nil)
+				destHeads = append(destHeads, -1)
 			}
-			destinations[index] = append(destinations[index], destination{m, i})
+			nodeIdx := int32(len(destNodes))
+			destNodes = append(destNodes, destNode{
+				dest: destination{member: m, index: i},
+				next: destHeads[index],
+			})
+			destHeads[index] = nodeIdx
 		}
 	}
 	// Selected members keep their input/context ownership until the reader
@@ -430,7 +547,8 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	s.readSendPermissionMetadataProgress(execution, unique, func(index int, fact PermissionMetadataReadResult) {
 		s.permissionCohortMu.Lock()
 		defer s.permissionCohortMu.Unlock()
-		for _, target := range destinations[index] {
+		for nodeIdx := destHeads[index]; nodeIdx >= 0; nodeIdx = destNodes[nodeIdx].next {
+			target := destNodes[nodeIdx].dest
 			m := target.member
 			if m.returned || m.ctx.Err() != nil {
 				continue
@@ -449,7 +567,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	}
 	// Early publication does not refund shared physical ownership. Drop all
 	// borrowed DTO/consumer references after the reader joins, before refunds.
-	unique, indexes, destinations = nil, nil, nil
+	unique, indexes, destNodes, destHeads = nil, nil, nil, nil
 	for _, m := range members {
 		m.ctx = nil
 		if m.returned {

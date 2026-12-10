@@ -658,8 +658,19 @@ func (f *MessageDBFactory) AppendLeaderBatch(ctx context.Context, items []Append
 		}
 		return results
 	}
-	dbItems := make([]messagedb.AppendBatchItem, 0, len(items))
-	acquired := make([]batchAcquiredStore, 0, len(items))
+	var (
+		dbItemsStack  [8]messagedb.AppendBatchItem
+		acquiredStack [8]batchAcquiredStore
+		dbItems       []messagedb.AppendBatchItem
+		acquired      []batchAcquiredStore
+	)
+	if len(items) <= len(dbItemsStack) {
+		dbItems = dbItemsStack[:0]
+		acquired = acquiredStack[:0]
+	} else {
+		dbItems = make([]messagedb.AppendBatchItem, 0, len(items))
+		acquired = make([]batchAcquiredStore, 0, len(items))
+	}
 	defer func() {
 		for _, item := range acquired {
 			if err := mapMessageDBAdapterError(item.store.Close()); err != nil && results[item.index].Err == nil {
@@ -732,9 +743,23 @@ func (f *MessageDBFactory) ApplyFollowerBatch(ctx context.Context, items []Apply
 		}
 		return results
 	}
-	dbItems := make([]messagedb.ApplyFetchBatchItem, 0, len(items))
-	acquired := make([]batchAcquiredStore, 0, len(items))
-	checkpointHWs := make([]uint64, 0, len(items))
+	var (
+		dbItemsStack       [8]messagedb.ApplyFetchBatchItem
+		acquiredStack      [8]batchAcquiredStore
+		checkpointHWsStack [8]uint64
+		dbItems            []messagedb.ApplyFetchBatchItem
+		acquired           []batchAcquiredStore
+		checkpointHWs      []uint64
+	)
+	if len(items) <= len(dbItemsStack) {
+		dbItems = dbItemsStack[:0]
+		acquired = acquiredStack[:0]
+		checkpointHWs = checkpointHWsStack[:0]
+	} else {
+		dbItems = make([]messagedb.ApplyFetchBatchItem, 0, len(items))
+		acquired = make([]batchAcquiredStore, 0, len(items))
+		checkpointHWs = make([]uint64, 0, len(items))
+	}
 	defer func() {
 		for _, item := range acquired {
 			if err := mapMessageDBAdapterError(item.store.Close()); err != nil && results[item.index].Err == nil {
@@ -1559,7 +1584,20 @@ func (a *messageDBChannelStoreAdapter) encodeRecords(records []ch.Record) ([]cha
 
 func encodeRecordsForMessageDB(id ch.ChannelID, records []ch.Record) ([]channel.Record, error) {
 	out := make([]channel.Record, len(records))
-	for i, record := range records {
+	var slab []byte
+	if len(records) > 1 {
+		total := 0
+		for i := range records {
+			if len(records[i].PublicationMetadata) == 0 {
+				total += dbCompatibleMessageEncodedSize(id.ID, &records[i])
+			}
+		}
+		if total > 0 {
+			slab = make([]byte, 0, total)
+		}
+	}
+	for i := range records {
+		record := &records[i]
 		msg := channel.Message{
 			MessageID:           record.ID,
 			MessageSeq:          record.Index,
@@ -1574,13 +1612,32 @@ func encodeRecordsForMessageDB(id ch.ChannelID, records []ch.Record) ([]channel.
 			Payload:             record.Payload,
 			PublicationMetadata: record.PublicationMetadata,
 		}
-		payload, err := encodeDBCompatibleMessage(msg)
-		if err != nil {
-			return nil, ch.ErrInvalidConfig
+		var (
+			payload []byte
+			err     error
+		)
+		if slab != nil && len(record.PublicationMetadata) == 0 {
+			start := len(slab)
+			slab = appendDBCompatibleMessage(slab, msg)
+			end := len(slab)
+			payload = slab[start:end:end]
+		} else {
+			payload, err = encodeDBCompatibleMessage(msg)
+			if err != nil {
+				return nil, ch.ErrInvalidConfig
+			}
 		}
 		out[i] = channel.Record{ID: record.ID, Index: record.Index, Epoch: record.Epoch, Payload: payload, SizeBytes: len(payload)}
 	}
 	return out, nil
+}
+
+func dbCompatibleMessageEncodedSize(channelID string, record *ch.Record) int {
+	size := durableMessageHeaderSize + 4 + 4 + len(record.ClientMsgNo) + 4 + 4 + len(channelID) + 4 + 4 + len(record.FromUID) + 4 + len(record.Payload)
+	if record.ServerTimestampMS != 0 {
+		size += durableServerTimestampSize
+	}
+	return size
 }
 
 type applyFetchStore interface {
@@ -1639,29 +1696,32 @@ func encodeDBCompatibleMessage(message channel.Message) ([]byte, error) {
 		record, err := messagedb.EncodeMessageRecord(message, 0)
 		return record.Payload, err
 	}
-	payloadHash := hashPayload(message.Payload)
 	size := durableMessageHeaderSize + 4 + len(message.MsgKey) + 4 + len(message.ClientMsgNo) + 4 + len(message.StreamNo) + 4 + len(message.ChannelID) + 4 + len(message.Topic) + 4 + len(message.FromUID) + 4 + len(message.Payload)
 	if message.ServerTimestampMS != 0 {
 		size += durableServerTimestampSize
 	}
-	payload := make([]byte, 0, size)
-	payload = append(payload, channel.DurableMessageCodecVersion)
-	payload = binary.BigEndian.AppendUint64(payload, message.MessageID)
-	payload = append(payload, encodeDBCompatibleFramerFlags(message.Framer), byte(message.Setting), byte(message.StreamFlag), message.ChannelType)
-	payload = binary.BigEndian.AppendUint32(payload, message.Expire)
-	payload = binary.BigEndian.AppendUint64(payload, message.ClientSeq)
-	payload = binary.BigEndian.AppendUint64(payload, message.StreamID)
-	payload = binary.BigEndian.AppendUint32(payload, uint32(message.Timestamp))
-	payload = binary.BigEndian.AppendUint64(payload, payloadHash)
-	payload = appendSizedString(payload, message.MsgKey)
-	payload = appendSizedString(payload, message.ClientMsgNo)
-	payload = appendSizedString(payload, message.StreamNo)
-	payload = appendSizedString(payload, message.ChannelID)
-	payload = appendSizedString(payload, message.Topic)
-	payload = appendSizedString(payload, message.FromUID)
-	payload = appendSizedBytes(payload, message.Payload)
-	payload = appendServerTimestamp(payload, message.ServerTimestampMS)
-	return payload, nil
+	return appendDBCompatibleMessage(make([]byte, 0, size), message), nil
+}
+
+func appendDBCompatibleMessage(dst []byte, message channel.Message) []byte {
+	payloadHash := hashPayload(message.Payload)
+	dst = append(dst, channel.DurableMessageCodecVersion)
+	dst = binary.BigEndian.AppendUint64(dst, message.MessageID)
+	dst = append(dst, encodeDBCompatibleFramerFlags(message.Framer), byte(message.Setting), byte(message.StreamFlag), message.ChannelType)
+	dst = binary.BigEndian.AppendUint32(dst, message.Expire)
+	dst = binary.BigEndian.AppendUint64(dst, message.ClientSeq)
+	dst = binary.BigEndian.AppendUint64(dst, message.StreamID)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(message.Timestamp))
+	dst = binary.BigEndian.AppendUint64(dst, payloadHash)
+	dst = appendSizedString(dst, message.MsgKey)
+	dst = appendSizedString(dst, message.ClientMsgNo)
+	dst = appendSizedString(dst, message.StreamNo)
+	dst = appendSizedString(dst, message.ChannelID)
+	dst = appendSizedString(dst, message.Topic)
+	dst = appendSizedString(dst, message.FromUID)
+	dst = appendSizedBytes(dst, message.Payload)
+	dst = appendServerTimestamp(dst, message.ServerTimestampMS)
+	return dst
 }
 
 func decodeDBCompatibleMessage(payload []byte) (channel.Message, error) {

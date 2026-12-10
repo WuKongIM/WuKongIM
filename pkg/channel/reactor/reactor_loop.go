@@ -225,7 +225,7 @@ func (r *Reactor) failPendingWaiters(err error) []detachedStoreHandle {
 				rc.loading.cancel = nil
 			}
 			r.due.remove(dueColdActivation, key)
-			r.completeStoreLoadFutures(rc.loading, Result{Err: err})
+			r.completeStoreLoadFutures(rc.loading, err)
 			delete(r.channels, key)
 			continue
 		}

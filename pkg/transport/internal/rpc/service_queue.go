@@ -3,11 +3,25 @@ package rpc
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 	"github.com/WuKongIM/WuKongIM/pkg/transport/internal/core"
 )
+
+var requestEntryPool = sync.Pool{
+	New: func() any { return &requestEntry{} },
+}
+
+func getRequestEntry() *requestEntry {
+	return requestEntryPool.Get().(*requestEntry)
+}
+
+func putRequestEntry(e *requestEntry) {
+	*e = requestEntry{}
+	requestEntryPool.Put(e)
+}
 
 // requestEntry belongs to the service queue until unlinkLocked transfers it to
 // an executor or expiry owner. Link and watcher fields are protected by Service.mu.
@@ -17,6 +31,10 @@ type requestEntry struct {
 	serviceTask
 	prev, next *requestEntry
 	queued     bool
+	// canRecycle is true only when no queue cancellation callback was installed
+	// or its watcher was cleanly detached before firing, guaranteeing no
+	// asynchronous OnQueueContextCanceled goroutine can touch this entry later.
+	canRecycle bool
 	enqueuedAt time.Time
 	// queueOwner detaches the zero-allocation fast-path cancellation watcher.
 	queueOwner QueueCancellationOwner
@@ -57,15 +75,19 @@ func (e *requestEntry) watchQueue(s *Service) {
 	}
 }
 
-func (e *requestEntry) stopQueueWatch() {
+// stopQueueWatch detaches any installed cancellation watcher and reports
+// whether it is guaranteed that OnQueueContextCanceled will never run.
+func (e *requestEntry) stopQueueWatch() bool {
+	detached := true
 	if e.queueOwner != nil {
-		e.queueOwner.DetachQueueWatcher()
+		detached = e.queueOwner.DetachQueueWatcher()
 		e.queueOwner = nil
 	}
 	if e.stopExpiry != nil {
-		e.stopExpiry()
+		detached = e.stopExpiry() && detached
 		e.stopExpiry = nil
 	}
+	return detached
 }
 
 func (s *Service) appendLocked(e *requestEntry) {
@@ -135,8 +157,8 @@ func (s *Service) armQueueTimerLocked() {
 }
 
 // expireQueueDeadline tolerates a callback that started before Stop or Reset.
-// The timer does not capture a request; the callback checks the current head.
-// expire arbitrates ownership if cancellation or dequeue changes that head.
+// The timer does not capture a request; the callback checks and unlinks the
+// current head under Service.mu so no recycled entry can suffer an ABA expiry.
 func (s *Service) expireQueueDeadline() {
 	s.mu.Lock()
 	e := s.head
@@ -149,8 +171,7 @@ func (s *Service) expireQueueDeadline() {
 		s.mu.Unlock()
 		return
 	}
-	s.mu.Unlock()
-	s.expire(e, core.ErrTimeout, rpctrace.DispatchPathQueueExpiry)
+	s.expireLocked(e, core.ErrTimeout, rpctrace.DispatchPathQueueExpiry)
 }
 
 // expire releases both the FIFO position and payload even while all workers are blocked.
@@ -160,19 +181,24 @@ func (s *Service) expire(e *requestEntry, err error, path rpctrace.DispatchPath)
 		s.mu.Unlock()
 		return
 	}
+	s.expireLocked(e, err, path)
+}
+
+func (s *Service) expireLocked(e *requestEntry, err error, path rpctrace.DispatchPath) {
 	s.unlinkLocked(e)
 	e.req.Dispatch.Mark(rpctrace.DispatchExpiryUnlink)
 	if s.stopped {
 		err = core.ErrStopped
 	}
-	e.stopQueueWatch()
+	e.canRecycle = e.stopQueueWatch()
+	req := e.req
 	event := s.queueEvent("expired", s.queueSnapshotLocked())
 	s.mu.Unlock()
-	e.req.Dispatch.End(path)
+	req.Dispatch.End(path)
 	s.observe(event)
-	e.req.Dispatch.Mark(rpctrace.DispatchExpiryObserversDone)
-	deliver(e.req, Response{Err: err})
-	s.releaseRequest(e.req)
+	req.Dispatch.Mark(rpctrace.DispatchExpiryObserversDone)
+	deliver(req, Response{Err: err})
+	s.releaseRequest(req)
 }
 
 func (s *Service) nextRequest() (Request, bool) {
@@ -187,20 +213,21 @@ func (s *Service) nextRequest() (Request, bool) {
 			s.unlinkLocked(e)
 			e.req.Dispatch.Mark(rpctrace.DispatchDequeue)
 			err := s.beforeExecution(e.req)
-			e.stopQueueWatch()
+			e.canRecycle = e.stopQueueWatch()
+			req := e.req
 			event := s.queueEvent("ok", s.queueSnapshotLocked())
 			s.mu.Unlock()
 			if err != nil {
-				e.req.Dispatch.End(rpctrace.DispatchPathDequeueRejected)
+				req.Dispatch.End(rpctrace.DispatchPathDequeueRejected)
 			}
 			s.observe(event)
-			e.req.Dispatch.Mark(rpctrace.DispatchDequeueObserversDone)
+			req.Dispatch.Mark(rpctrace.DispatchDequeueObserversDone)
 			if err != nil {
-				deliver(e.req, Response{Err: err})
-				s.releaseRequest(e.req)
+				deliver(req, Response{Err: err})
+				s.releaseRequest(req)
 				continue
 			}
-			return e.req, true
+			return req, true
 		}
 		s.mu.Unlock()
 		select {

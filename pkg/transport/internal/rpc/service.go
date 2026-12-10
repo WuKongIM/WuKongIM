@@ -246,7 +246,10 @@ func (s *Service) Enqueue(req Request) error {
 	if s.observer != nil || s.opts.QueueTimeout > 0 || req.Dispatch != nil {
 		enqueuedAt = time.Now()
 	}
-	entry := &requestEntry{serviceTask: serviceTask{service: s, req: req}, queued: true, enqueuedAt: enqueuedAt}
+	entry := getRequestEntry()
+	entry.serviceTask = serviceTask{service: s, req: req}
+	entry.queued = true
+	entry.enqueuedAt = enqueuedAt
 	entry.req.entry = entry
 	if req.Dispatch != nil {
 		var deadline time.Time
@@ -327,7 +330,7 @@ func (s *Service) Stop() {
 		for s.head != nil {
 			entry := s.head
 			s.unlinkLocked(entry)
-			entry.stopQueueWatch()
+			entry.canRecycle = entry.stopQueueWatch()
 			drained = append(drained, entry.req)
 		}
 		event := s.queueEvent("stopped", s.queueSnapshotLocked())
@@ -361,8 +364,9 @@ func (s *Service) pump() {
 		}
 		payloadLen := req.Payload.Len()
 		s.taskWG.Add(1)
-		// The queue owner survives execution and all terminal callbacks; no
-		// pooling or reuse can race a queued-expiry callback that already started.
+		// The queue owner survives execution and all terminal callbacks; pooling
+		// happens only in releaseRequest after the queue watcher detached cleanly
+		// so no concurrent queued-expiry callback can ever observe a recycled entry.
 		task := &req.entry.serviceTask
 		for {
 			err := s.beforeExecution(req)
@@ -494,7 +498,13 @@ func (s *Service) handle(req Request) error {
 
 // releaseRequest returns an admission only when its payload owner finishes.
 func (s *Service) releaseRequest(req Request) {
-	defer s.requestWG.Done()
+	entry := req.entry
+	defer func() {
+		if entry != nil && entry.canRecycle {
+			putRequestEntry(entry)
+		}
+		s.requestWG.Done()
+	}()
 	if req.Finisher != nil {
 		defer req.Finisher.Finish()
 	} else if req.Finish != nil {

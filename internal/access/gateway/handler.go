@@ -475,16 +475,26 @@ func (h *Handler) sendBatchOne(item message.SendBatchItem) (message.SendResult, 
 		}
 		return result, sendackSourceSingleResult, sendackErrorClassOther, nil
 	}
-	var resultItem message.SendBatchItemResult
-	emitted := 0
-	err := h.messages.SendBatchEach([]message.SendBatchItem{item}, func(index int, result message.SendBatchItemResult) error {
-		if index != 0 || emitted != 0 {
-			return ErrSendBatchResultCountMismatch
-		}
-		resultItem = result
-		emitted++
-		return nil
-	})
+	var (
+		resultItem message.SendBatchItemResult
+		emitted    int
+		err        error
+	)
+	if single, ok := h.messages.(interface {
+		SendOne(message.SendBatchItem) (message.SendBatchItemResult, error)
+	}); ok {
+		resultItem, err = single.SendOne(item)
+		emitted = 1
+	} else {
+		err = h.messages.SendBatchEach([]message.SendBatchItem{item}, func(index int, result message.SendBatchItemResult) error {
+			if index != 0 || emitted != 0 {
+				return ErrSendBatchResultCountMismatch
+			}
+			resultItem = result
+			emitted++
+			return nil
+		})
+	}
 	duration := time.Duration(0)
 	if cmd.TraceID != "" {
 		duration = sendtraceElapsedSince(startedAt)

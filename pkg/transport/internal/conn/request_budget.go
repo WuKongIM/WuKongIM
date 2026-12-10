@@ -64,13 +64,18 @@ func (c *Conn) NegotiateRequestBudgets(ctx context.Context) error {
 }
 
 type inboundRequestEntry struct {
-	owner  *inboundQueueContext
-	cancel context.CancelFunc
+	owner       *inboundQueueContext
+	budgetOwner *budgetedInboundContext
+	cancel      context.CancelFunc
 }
 
 func (e inboundRequestEntry) doCancel() {
 	if e.owner != nil {
 		e.owner.cancel()
+		return
+	}
+	if e.budgetOwner != nil {
+		e.budgetOwner.cancel()
 		return
 	}
 	if e.cancel != nil {
@@ -92,15 +97,20 @@ func (c *Conn) TrackInbound(id uint64, budget time.Duration) (context.Context, f
 // and returns a RequestFinisher without allocating an extra finish closure.
 func (c *Conn) TrackInboundRequest(id uint64, budget time.Duration) (context.Context, rpc.RequestFinisher, error) {
 	var (
-		ctx      context.Context
-		entry    inboundRequestEntry
-		finisher rpc.RequestFinisher
+		ctx         context.Context
+		entry       inboundRequestEntry
+		finisher    rpc.RequestFinisher
+		budgetOwner *budgetedInboundContext
 	)
 	if budget > 0 {
-		budgetCtx, cancel := context.WithTimeout(c.ctx, budget)
-		ctx = budgetCtx
-		entry = inboundRequestEntry{cancel: cancel}
-		finisher = &budgetedInboundFinisher{conn: c, id: id, cancel: cancel}
+		budgetOwner = &budgetedInboundContext{
+			conn:     c,
+			id:       id,
+			deadline: time.Now().Add(budget),
+		}
+		ctx = budgetOwner
+		entry = inboundRequestEntry{budgetOwner: budgetOwner}
+		finisher = budgetOwner
 	} else {
 		owner := &inboundQueueContext{conn: c, id: id}
 		ctx = owner
@@ -123,6 +133,9 @@ func (c *Conn) TrackInboundRequest(id uint64, budget time.Duration) (context.Con
 	}
 	c.inboundRequests[id] = entry
 	c.inboundMu.Unlock()
+	if budgetOwner != nil {
+		budgetOwner.startTimer(budget)
+	}
 	return ctx, finisher, nil
 }
 

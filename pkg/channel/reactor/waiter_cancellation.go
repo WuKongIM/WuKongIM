@@ -145,7 +145,7 @@ func (r *Reactor) failWaiters(rc *runtimeChannel, err error) {
 		return
 	}
 	if rc.quorumInstall != nil {
-		r.completeFutures(rc.quorumInstall.futures, Result{Err: err})
+		r.completeFutures(rc.quorumInstall.futures, err)
 		rc.quorumInstall = nil
 	}
 	for opID, future := range rc.waiters {

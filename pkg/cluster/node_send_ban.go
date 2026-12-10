@@ -2,6 +2,9 @@ package cluster
 
 import (
 	"context"
+	"fmt"
+
+	"github.com/WuKongIM/WuKongIM/pkg/cluster/routing"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
 )
@@ -10,19 +13,62 @@ import (
 // copying peer lists. Local epochs remain receiver-only; the RPC carries Slot
 // authority and the origin's diagnostic revision.
 func (n *Node) SendPermissionRoutes(keys []string) []proxy.SendPermissionRoute {
-	out := make([]proxy.SendPermissionRoute, len(keys))
-	routes, err := n.RouteAuthoritiesPartial(keys)
-	if err != nil {
+	if len(keys) == 0 {
+		return []proxy.SendPermissionRoute{}
+	}
+	return n.SendPermissionRoutesInto(make([]proxy.SendPermissionRoute, len(keys)), keys)
+}
+
+// SendPermissionRoutesInto projects owned rows directly into dst (reusing dst
+// when cap(dst) >= len(keys)) without allocating an intermediate route slice.
+func (n *Node) SendPermissionRoutesInto(dst []proxy.SendPermissionRoute, keys []string) []proxy.SendPermissionRoute {
+	var out []proxy.SendPermissionRoute
+	if cap(dst) >= len(keys) {
+		out = dst[:len(keys)]
+	} else {
+		out = make([]proxy.SendPermissionRoute, len(keys))
+	}
+	if len(keys) == 0 {
+		return out
+	}
+	if err := n.ensureForeground(); err != nil {
 		for i := range out {
-			out[i].Err = err
+			out[i] = proxy.SendPermissionRoute{Err: err}
 		}
 		return out
 	}
-	for i, r := range routes {
-		a := r.Authority
-		out[i] = proxy.SendPermissionRoute{HashSlot: a.HashSlot, LocalAuthorityEpoch: a.AuthorityEpoch, Err: r.Err, Fence: proxy.SendPermissionFence{
-			SlotID: uint64(a.SlotID), LeaderNodeID: a.LeaderNodeID, LeaderTerm: a.LeaderTerm, ConfigEpoch: a.ConfigEpoch, RouteRevision: a.RouteRevision,
-		}}
+	view := n.loadRouteAuthorityReadView()
+	if view == nil || view.table == nil {
+		err := mapRouteError(routing.ErrRouteNotReady)
+		for i := range out {
+			out[i] = proxy.SendPermissionRoute{Err: err}
+		}
+		return out
+	}
+	epochs := view.epochs
+	for i, key := range keys {
+		a, hashSlot, err := view.table.RouteAuthorityKey(key)
+		if err != nil {
+			out[i] = proxy.SendPermissionRoute{
+				Err: mapRouteError(fmt.Errorf("route authority key index=%d key=%q hashSlot=%d: %w", i, key, hashSlot, err)),
+			}
+			continue
+		}
+		var localEpoch uint64
+		if int(a.HashSlot) < len(epochs) {
+			localEpoch = epochs[a.HashSlot]
+		}
+		out[i] = proxy.SendPermissionRoute{
+			HashSlot:            a.HashSlot,
+			LocalAuthorityEpoch: localEpoch,
+			Fence: proxy.SendPermissionFence{
+				SlotID:        uint64(a.SlotID),
+				LeaderNodeID:  a.LeaderNodeID,
+				LeaderTerm:    a.LeaderTerm,
+				ConfigEpoch:   a.ConfigEpoch,
+				RouteRevision: a.RouteRevision,
+			},
+		}
 	}
 	return out
 }

@@ -10,12 +10,12 @@ import (
 var ErrInvalidPersonChannel = errors.New("runtime/channelid: invalid person channel")
 
 func crc32String(s string) uint32 {
-	var buf [64]byte
-	if len(s) <= len(buf) {
-		n := copy(buf[:], s)
-		return crc32.ChecksumIEEE(buf[:n])
+	tbl := crc32.IEEETable
+	crc := ^uint32(0)
+	for i := 0; i < len(s); i++ {
+		crc = tbl[byte(crc)^s[i]] ^ (crc >> 8)
 	}
-	return crc32.ChecksumIEEE([]byte(s))
+	return ^crc
 }
 
 func isCanonicalPersonPair(leftUID, rightUID string) bool {

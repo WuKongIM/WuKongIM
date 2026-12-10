@@ -130,14 +130,14 @@ func (e *Executor) Submit(task *serviceTask) error {
 		return core.ErrStopped
 	}
 
+	var dispatch *rpctrace.DispatchRecorder
 	if task != nil {
-		task.req.Dispatch.Mark(rpctrace.DispatchExecutorSubmit)
+		dispatch = task.req.Dispatch
+		dispatch.Mark(rpctrace.DispatchExecutorSubmit)
 	}
 	err := e.pool.Invoke(task)
 	if err == nil {
-		if task != nil {
-			task.req.Dispatch.Mark(rpctrace.DispatchExecutorAccepted)
-		}
+		dispatch.Mark(rpctrace.DispatchExecutorAccepted)
 		return nil
 	}
 	if errors.Is(err, ants.ErrPoolOverload) {
