@@ -475,13 +475,15 @@ func (r *Runtime) sendWithRetry(ctx context.Context, event string, body []byte, 
 			return
 		}
 		attemptCtx := ctx
-		cancel := func() {}
+		var cancel context.CancelFunc
 		if r.opts.RequestTimeout > 0 {
 			attemptCtx, cancel = context.WithTimeout(ctx, r.opts.RequestTimeout)
 		}
 		started := time.Now()
 		err := r.sender.Send(attemptCtx, SendRequest{Event: event, Body: body})
-		cancel()
+		if cancel != nil {
+			cancel()
+		}
 		duration := time.Since(started)
 		if err == nil {
 			r.observeSend(event, resultOK, items, attempt, duration, nil)

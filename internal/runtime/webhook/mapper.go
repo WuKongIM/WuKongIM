@@ -1,9 +1,6 @@
 package webhook
 
 import (
-	"bytes"
-	"compress/gzip"
-	"encoding/base64"
 	"encoding/json"
 	"strconv"
 	"time"
@@ -79,66 +76,19 @@ type agentLoopLimitResp struct {
 type AgentLoopLimitResp = agentLoopLimitResp
 
 func buildNotifyBody(messages []Message) ([]byte, error) {
-	out := make([]messageResp, 0, len(messages))
-	for _, msg := range messages {
-		out = append(out, messageRespFromMessage(msg))
-	}
-	return json.Marshal(out)
+	return appendNotifyBody(messages), nil
 }
 
 func buildOfflineBody(message OfflineMessage, compressThreshold int) ([]byte, error) {
-	resp := offlineResp{MessageResp: messageRespFromMessage(message.Message)}
-	if message.Message.SourceID != 0 {
-		resp.SourceID = int64(message.Message.SourceID)
-	}
-	if compressThreshold > 0 && len(message.ToUIDs) >= compressThreshold {
-		compressed, err := gzipJSONStringSlice(message.ToUIDs)
-		if err != nil {
-			return nil, err
-		}
-		resp.Compress = "gzip"
-		resp.CompressToUIDs = base64.StdEncoding.EncodeToString(compressed)
-	} else {
-		resp.ToUIDs = append([]string(nil), message.ToUIDs...)
-	}
-	return json.Marshal(resp)
+	return appendOfflineBody(message, compressThreshold)
 }
 
 func buildOnlineStatusBody(statuses []OnlineStatus) ([]byte, error) {
-	values := make([]string, 0, len(statuses))
-	for _, status := range statuses {
-		if status.Value != "" {
-			values = append(values, status.Value)
-		}
-	}
-	return json.Marshal(values)
+	return appendOnlineStatusBody(statuses), nil
 }
 
 func buildSessionStatusBody(statuses []SessionStatus) ([]byte, error) {
-	out := make([]sessionStatusResp, 0, len(statuses))
-	for _, status := range statuses {
-		if status.UID == "" {
-			continue
-		}
-		item := sessionStatusResp{
-			UID:               status.UID,
-			DeviceFlag:        status.DeviceFlag,
-			DeviceID:          status.DeviceID,
-			SessionID:         status.SessionID,
-			NodeID:            status.NodeID,
-			Online:            status.Online,
-			DeviceOnlineCount: status.DeviceOnlineCount,
-			TotalOnlineCount:  status.TotalOnlineCount,
-			TimestampMS:       status.TimestampMS,
-		}
-		if !status.Online {
-			item.CloseReason = status.CloseReason
-			item.ReasonCode = status.ReasonCode
-			item.Reason = status.Reason
-		}
-		out = append(out, item)
-	}
-	return json.Marshal(out)
+	return appendSessionStatusBody(statuses), nil
 }
 
 func buildAgentLoopLimitBody(alert AgentLoopLimit) ([]byte, error) {
@@ -181,16 +131,7 @@ func messageRespFromMessage(msg Message) messageResp {
 }
 
 func gzipJSONStringSlice(values []string) ([]byte, error) {
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	if err := json.NewEncoder(zw).Encode(values); err != nil {
-		_ = zw.Close()
-		return nil, err
-	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return gzipJSONStringSlicePooled(values)
 }
 
 func boolToUint8(v bool) uint8 {
