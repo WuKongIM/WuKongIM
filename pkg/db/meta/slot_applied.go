@@ -34,20 +34,27 @@ func (db *MetaDB) SlotAppliedIndex(_ context.Context, slotID uint64) (uint64, er
 	if slotID == 0 {
 		return 0, dberrors.ErrInvalidArgument
 	}
-	if _, pending, err := db.get(encodeSlotRestorePendingKey(slotID)); err != nil {
+	var keyBuf [17]byte
+	pending, err := db.engine.Exists(appendSlotRestorePendingKey(keyBuf[:0], slotID))
+	if err != nil {
 		return 0, err
-	} else if pending {
+	}
+	if pending {
 		return 0, ErrRestoreIncomplete
 	}
-	value, found, err := db.get(encodeSlotAppliedIndexKey(slotID))
+	var applied uint64
+	found, err := db.engine.View(appendSlotAppliedIndexKey(keyBuf[:0], slotID), func(value []byte) error {
+		if len(value) != 8 {
+			return dberrors.ErrCorruptValue
+		}
+		applied = binary.BigEndian.Uint64(value)
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
 	if !found {
 		return 0, nil
 	}
-	if len(value) != 8 {
-		return 0, dberrors.ErrCorruptValue
-	}
-	return binary.BigEndian.Uint64(value), nil
+	return applied, nil
 }

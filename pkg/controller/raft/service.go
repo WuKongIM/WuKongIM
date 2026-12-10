@@ -478,6 +478,56 @@ func (s *Service) Step(ctx context.Context, msg raftpb.Message) error {
 	}
 }
 
+// TryStep attempts a non-blocking enqueue into the Raft step queue so callers
+// can skip allocating a per-message timeout context when queue capacity is
+// immediately available. Returns (false, nil) when the queue is full.
+func (s *Service) TryStep(ctx context.Context, msg raftpb.Message) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+	}
+	if msg.To != 0 && msg.To != s.cfg.NodeID {
+		return true, nil
+	}
+	if msg.Type == raftpb.MsgReadIndex || msg.Type == raftpb.MsgReadIndexResp {
+		return true, ErrReadBarrierForwardingUnsupported
+	}
+	s.mu.Lock()
+	if !s.started {
+		s.mu.Unlock()
+		return true, ErrNotStarted
+	}
+	if s.stopping {
+		s.mu.Unlock()
+		return true, ErrStopped
+	}
+	stepCh := s.stepCh
+	stopCh := s.stopCh
+	doneCh := s.doneCh
+	s.mu.Unlock()
+
+	select {
+	case <-doneCh:
+		s.observeStepQueue(stepCh)
+		s.observeStepEnqueue("err", 0)
+		return true, s.currentError()
+	case <-stopCh:
+		s.observeStepQueue(stepCh)
+		s.observeStepEnqueue("err", 0)
+		return true, ErrStopped
+	default:
+	}
+	select {
+	case stepCh <- msg:
+		s.observeStepQueue(stepCh)
+		s.observeStepEnqueue("ok", 0)
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
 func (s *Service) observeStepQueue(stepCh chan raftpb.Message) {
 	if s == nil || s.cfg.Observer == nil || stepCh == nil {
 		return

@@ -290,6 +290,7 @@ type sendPermServeScratch struct {
 	ready          []sendPermEligibleGroup
 	slots          []multiraft.SlotID
 	flatReads      []metadb.PermissionFactRead
+	facts          []metadb.PermissionFact
 	readyKeys      []string
 }
 
@@ -304,6 +305,7 @@ var sendPermServeScratchPool = sync.Pool{
 			ready:          make([]sendPermEligibleGroup, 0, 8),
 			slots:          make([]multiraft.SlotID, 0, 8),
 			flatReads:      make([]metadb.PermissionFactRead, 0, 16),
+			facts:          make([]metadb.PermissionFact, 0, 16),
 			readyKeys:      make([]string, 0, 16),
 		}
 	},
@@ -359,6 +361,12 @@ func releaseSendPermServeScratch(sc *sendPermServeScratch) {
 	} else {
 		clear(sc.flatReads)
 		sc.flatReads = sc.flatReads[:0]
+	}
+	if cap(sc.facts) > sendPermScratchMaxCap {
+		sc.facts = nil
+	} else {
+		clear(sc.facts)
+		sc.facts = sc.facts[:0]
 	}
 	if cap(sc.readyKeys) > sendPermScratchMaxCap {
 		sc.readyKeys = nil
@@ -1088,7 +1096,10 @@ func (s *Store) serveAdmittedSendPermissionsBatched(
 
 	snapshotStarted := s.permissionStart()
 	snapshotSpan := rpctrace.Begin(ctx, rpctrace.StagePermissionSnapshot)
-	facts, err := s.db.ReadPermissionSnapshot(ctx, flatReads)
+	facts, err := s.db.ReadPermissionSnapshotInto(ctx, flatReads, sc.facts[:0])
+	if err == nil {
+		sc.facts = facts
+	}
 	snapshotSpan.End(rpctrace.ResultFor(err))
 	for range ready {
 		s.permissionStage("snapshot", sendPermissionErrorClass(err), snapshotStarted)
@@ -1212,33 +1223,9 @@ func (s *Store) readSendPermissionSlot(ctx context.Context, g sendPermissionGrou
 	}
 	// Retain the first owned route projection as the receiver-local topology
 	// guard. This token is never compared with another node's observation.
-	var baseline []SendPermissionRoute
-	validate := func(first bool) bool {
-		var routes []SendPermissionRoute
-		if first {
-			routes = routeSendPermissionsInto(router, sc.preRoutes[:0], keys)
-			sc.preRoutes = routes
-		} else {
-			routes = routeSendPermissionsInto(router, sc.postRoutes[:0], keys)
-			sc.postRoutes = routes
-		}
-		if len(routes) != len(keys) {
-			return false
-		}
-		for i, r := range routes {
-			if r.Err != nil || !sameSendPermissionAuthority(r.Fence, g.Fence) || r.HashSlot != g.Reads[i].HashSlot || !s.cluster.IsLocal(multiraft.NodeID(r.Fence.LeaderNodeID)) || r.LocalAuthorityEpoch == 0 {
-				return false
-			}
-			if baseline != nil && r.LocalAuthorityEpoch != baseline[i].LocalAuthorityEpoch {
-				return false
-			}
-		}
-		if baseline == nil {
-			baseline = routes
-		}
-		return true
-	}
-	if !validate(true) {
+	baseline := routeSendPermissionsInto(router, sc.preRoutes[:0], keys)
+	sc.preRoutes = baseline
+	if !s.validSendPermissionRoutes(g, baseline, nil) {
 		out.Status = "stale_route"
 		return out
 	}
@@ -1268,13 +1255,18 @@ func (s *Store) readSendPermissionSlot(ctx context.Context, g sendPermissionGrou
 	}
 	snapshotStarted := s.permissionStart()
 	snapshotSpan := rpctrace.Begin(ctx, rpctrace.StagePermissionSnapshot)
-	facts, err := s.db.ReadPermissionSnapshot(ctx, reads)
+	facts, err := s.db.ReadPermissionSnapshotInto(ctx, reads, sc.facts[:0])
+	if err == nil {
+		sc.facts = facts
+	}
 	snapshotSpan.End(rpctrace.ResultFor(err))
 	s.permissionStage("snapshot", sendPermissionErrorClass(err), snapshotStarted)
 	if err != nil {
 		return out
 	}
-	if !validate(false) {
+	postRoutes := routeSendPermissionsInto(router, sc.postRoutes[:0], keys)
+	sc.postRoutes = postRoutes
+	if !s.validSendPermissionRoutes(g, postRoutes, baseline) {
 		out.Status = "stale_route"
 		return out
 	}
@@ -1284,6 +1276,21 @@ func (s *Store) readSendPermissionSlot(ctx context.Context, g sendPermissionGrou
 		out.Results[i] = sendPermissionValue{Index: g.Reads[i].Index, Kind: g.Reads[i].Read.Kind, Fact: f}
 	}
 	return out
+}
+
+func (s *Store) validSendPermissionRoutes(g sendPermissionGroup, routes, baseline []SendPermissionRoute) bool {
+	if len(routes) != len(g.Reads) {
+		return false
+	}
+	for i, r := range routes {
+		if r.Err != nil || !sameSendPermissionAuthority(r.Fence, g.Fence) || r.HashSlot != g.Reads[i].HashSlot || !s.cluster.IsLocal(multiraft.NodeID(r.Fence.LeaderNodeID)) || r.LocalAuthorityEpoch == 0 {
+			return false
+		}
+		if baseline != nil && r.LocalAuthorityEpoch != baseline[i].LocalAuthorityEpoch {
+			return false
+		}
+	}
+	return true
 }
 
 func sameSendPermissionAuthority(a, b SendPermissionFence) bool {

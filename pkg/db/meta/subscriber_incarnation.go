@@ -7,15 +7,13 @@ import (
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
-	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/rowcodec"
 )
 
 // subscriberSequenceKey retains the allocation high water after any channel
 // deletion. Hash-Slot snapshots preserve this table-owned System-1 record.
 func subscriberSequenceKey(slot HashSlot) []byte {
-	var b keycodec.Builder
-	return b.Reset().Domain(keycodec.DomainMeta).Partition(keycodec.PartitionHashSlot, hashSlotPartitionID(slot)).System(TableIDSubscriber, 1).Key()
+	return appendSubscriberSequenceKey(make([]byte, 0, metaSystemPrefixLen), slot)
 }
 
 func decodeSubscriberSequence(key, value []byte, exists bool) (uint64, error) {
@@ -37,7 +35,9 @@ func decodeSubscriberSequence(key, value []byte, exists bool) (uint64, error) {
 }
 
 func stageSubscriberSequence(b *engine.Batch, key []byte, n uint64) ([]byte, error) {
-	value := rowcodec.Wrap(key, 1, rowcodec.CodecFixed, rowcodec.FlagChecksum, binary.BigEndian.AppendUint64(nil, n))
+	var raw [8]byte
+	binary.BigEndian.PutUint64(raw[:], n)
+	value := rowcodec.Wrap(key, 1, rowcodec.CodecFixed, rowcodec.FlagChecksum, raw[:])
 	return value, b.Set(key, value)
 }
 
@@ -49,14 +49,21 @@ func allocateSubscriberIncarnation(st *batchCommitState, slot HashSlot) (uint64,
 	}
 	previous, ok := st.subscriberSequences[slot]
 	if !ok {
-		key := subscriberSequenceKey(slot)
-		value, exists, err := st.db.get(key)
+		var keyBuf [metaSystemPrefixLen]byte
+		key := appendSubscriberSequenceKey(keyBuf[:0], slot)
+		var decoded uint64
+		exists, err := st.db.engine.View(key, func(value []byte) error {
+			var decErr error
+			decoded, decErr = decodeSubscriberSequence(key, value, true)
+			return decErr
+		})
 		if err != nil {
 			return 0, err
 		}
-		previous, err = decodeSubscriberSequence(key, value, exists)
-		if err != nil {
-			return 0, err
+		if !exists {
+			previous = 1
+		} else {
+			previous = decoded
 		}
 	}
 	if previous == math.MaxUint64 {

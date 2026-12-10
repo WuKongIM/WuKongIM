@@ -2,6 +2,7 @@ package meta
 
 import (
 	"context"
+	"sync"
 
 	dberrors "github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
@@ -51,9 +52,77 @@ type PermissionFact struct {
 	Value                bool
 }
 
+// permissionSnapshotScratch holds reusable key buffers and pre-bound decode
+// callbacks so ReadPermissionSnapshot avoids per-call closure and stack buffer
+// heap escapes. All request-scoped references are cleared before returning to
+// the pool.
+type permissionSnapshotScratch struct {
+	keyBuf [128]byte
+	// subBounds is allocated lazily only when a batch includes HasSubscribers.
+	subBounds *permissionSubBounds
+
+	curFact          *PermissionFact
+	curChannelID     string
+	curChannelType   int64
+	curFence         PersonDirectoryAppendFence
+	curHasWriteFence bool
+
+	decodeUserFn         func(value []byte) error
+	decodeChannelFn      func(value []byte) error
+	decodeRuntimeFenceFn func(k, value []byte) error
+}
+
+type permissionSubBounds struct {
+	startBufs [2][128]byte
+	endBufs   [2][128]byte
+}
+
+var permissionSnapshotScratchPool = sync.Pool{
+	New: func() any {
+		sc := &permissionSnapshotScratch{}
+		sc.decodeUserFn = sc.decodeUser
+		sc.decodeChannelFn = sc.decodeChannel
+		sc.decodeRuntimeFenceFn = sc.decodeRuntimeFence
+		return sc
+	},
+}
+
+func (sc *permissionSnapshotScratch) decodeUser(value []byte) error {
+	sb, ver, err := decodeUserSendPolicy(value)
+	sc.curFact.UserPolicy = SendBanResult{Status: "ok", SendBan: sb, Version: ver}
+	return err
+}
+
+func (sc *permissionSnapshotScratch) decodeChannel(value []byte) error {
+	ch, err := decodeChannelValue(sc.curChannelID, sc.curChannelType, value)
+	sc.curFact.Channel = ch
+	return err
+}
+
+func (sc *permissionSnapshotScratch) decodeRuntimeFence(k, value []byte) error {
+	fence, hasWriteFence, err := decodeChannelRuntimeMetaPersonFence(k, value)
+	sc.curFence = fence
+	sc.curHasWriteFence = hasWriteFence
+	return err
+}
+
+func (sc *permissionSnapshotScratch) reset() {
+	sc.curFact = nil
+	sc.curChannelID = ""
+	sc.curChannelType = 0
+	sc.curFence = PersonDirectoryAppendFence{}
+	sc.curHasWriteFence = false
+}
+
 // ReadPermissionSnapshot pins one database view after the distributed caller's
 // fresh Slot read/apply barrier. The view is never reused across requests.
 func (db *DB) ReadPermissionSnapshot(ctx context.Context, reads []PermissionFactRead) ([]PermissionFact, error) {
+	return db.ReadPermissionSnapshotInto(ctx, reads, nil)
+}
+
+// ReadPermissionSnapshotInto behaves identically to ReadPermissionSnapshot
+// while reusing caller-provided dst capacity when large enough.
+func (db *DB) ReadPermissionSnapshotInto(ctx context.Context, reads []PermissionFactRead, dst []PermissionFact) ([]PermissionFact, error) {
 	if db == nil || db.engine == nil {
 		return nil, dberrors.ErrClosed
 	}
@@ -69,45 +138,25 @@ func (db *DB) ReadPermissionSnapshot(ctx context.Context, reads []PermissionFact
 	}
 	defer snap.Close()
 
+	var out []PermissionFact
+	if cap(dst) >= len(reads) {
+		out = dst[:len(reads)]
+		clear(out)
+	} else {
+		out = make([]PermissionFact, len(reads))
+	}
+
+	sc := permissionSnapshotScratchPool.Get().(*permissionSnapshotScratch)
 	var (
-		hasSubIter     *engine.Iter
-		startBufs      [2][128]byte
-		endBufs        [2][128]byte
-		startSlices    [2][]byte
-		endSlices      [2][]byte
-		boundParity    int
-		keyBuf         [128]byte
-		curFact        *PermissionFact
-		curChannelID   string
-		curChannelType int64
-		curRuntime     ChannelRuntimeMeta
-		out            = make([]PermissionFact, len(reads))
-		decodeUserFn   = func(value []byte) error {
-			sb, ver, decErr := decodeUserSendPolicy(value)
-			curFact.UserPolicy = SendBanResult{Status: "ok", SendBan: sb, Version: ver}
-			return decErr
-		}
-		decodeChannelFn = func(value []byte) error {
-			ch, decErr := decodeChannelValue(curChannelID, curChannelType, value)
-			curFact.Channel = ch
-			return decErr
-		}
-		decodeRuntimeFn = func(k, value []byte) error {
-			rt, decErr := decodeChannelRuntimeMetaValue(k, value)
-			curRuntime = rt
-			return decErr
-		}
-		closeSubIter = func() error {
-			if hasSubIter == nil {
-				return nil
-			}
-			it := hasSubIter
-			hasSubIter = nil
-			return it.Close()
-		}
+		hasSubIter  *engine.Iter
+		boundParity int
 	)
 	defer func() {
-		_ = closeSubIter()
+		if hasSubIter != nil {
+			_ = hasSubIter.Close()
+		}
+		sc.reset()
+		permissionSnapshotScratchPool.Put(sc)
 	}()
 
 	for i, q := range reads {
@@ -115,33 +164,32 @@ func (db *DB) ReadPermissionSnapshot(ctx context.Context, reads []PermissionFact
 			return nil, err
 		}
 		hs := HashSlot(q.HashSlot)
-		curFact = &out[i]
+		curFact := &out[i]
+		sc.curFact = curFact
 		switch q.Kind {
 		case PermissionFactUser:
 			if err := validateKeyString(q.UID); err != nil {
 				return nil, err
 			}
-			key := appendUserRowKey(keyBuf[:0], hs, q.UID, userPrimaryFamilyID)
+			key := appendUserRowKey(sc.keyBuf[:0], hs, q.UID, userPrimaryFamilyID)
 			curFact.UserPolicy = SendBanResult{Status: "ok"}
-			curFact.Found, err = snap.View(key, decodeUserFn)
+			curFact.Found, err = snap.View(key, sc.decodeUserFn)
 		case PermissionFactChannel:
 			if err := validateKeyString(q.ChannelID); err != nil {
 				return nil, err
 			}
-			curChannelID = q.ChannelID
-			curChannelType = q.ChannelType
-			key := appendChannelRowKey(keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
-			curFact.Found, err = snap.View(key, decodeChannelFn)
+			sc.curChannelID = q.ChannelID
+			sc.curChannelType = q.ChannelType
+			key := appendChannelRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
+			curFact.Found, err = snap.View(key, sc.decodeChannelFn)
 			if err == nil && curFact.Found && q.ChannelType == 1 && curFact.Channel.DirectoryProjectionState == DirectoryProjectionReady {
-				rtKey := appendChannelRuntimeMetaRowKey(keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelRuntimeMetaPrimaryFamilyID)
-				curRuntime = ChannelRuntimeMeta{}
+				rtKey := appendChannelRuntimeMetaRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelRuntimeMetaPrimaryFamilyID)
+				sc.curFence = PersonDirectoryAppendFence{}
+				sc.curHasWriteFence = false
 				var found bool
-				found, err = snap.ViewKeyValue(rtKey, decodeRuntimeFn)
-				if err == nil && found && curRuntime.DirectoryGeneration == curFact.Channel.DirectoryProjectionGeneration && curRuntime.WriteFenceToken == "" {
-					proof := PersonDirectoryAppendFence{ChannelEpoch: curRuntime.ChannelEpoch, LeaderEpoch: curRuntime.LeaderEpoch, RouteGeneration: curRuntime.RouteGeneration, DirectoryGeneration: curRuntime.DirectoryGeneration}
-					if proof.Valid() {
-						curFact.PersonDirectoryFence = proof
-					}
+				found, err = snap.ViewKeyValue(rtKey, sc.decodeRuntimeFenceFn)
+				if err == nil && found && !sc.curHasWriteFence && sc.curFence.DirectoryGeneration == curFact.Channel.DirectoryProjectionGeneration && sc.curFence.Valid() {
+					curFact.PersonDirectoryFence = sc.curFence
 				}
 			}
 		case PermissionFactSubscriber:
@@ -151,7 +199,7 @@ func (db *DB) ReadPermissionSnapshot(ctx context.Context, reads []PermissionFact
 			if err := validateKeyString(q.UID); err != nil {
 				return nil, err
 			}
-			key := appendSubscriberRowKey(keyBuf[:0], hs, q.ChannelID, q.ChannelType, q.UID, subscriberPrimaryFamilyID)
+			key := appendSubscriberRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, q.UID, subscriberPrimaryFamilyID)
 			curFact.Value, err = snap.ViewKeyValue(key, validateSubscriberValue)
 		case PermissionFactAgentGroupMember:
 			curFact.AgentMember, curFact.Found, err = snapshotUpdateRow(snap, agentGroupMemberTable, hs, agentGroupMemberPrimaryKey(q.ChannelID, q.ChannelType, q.UID))
@@ -160,12 +208,13 @@ func (db *DB) ReadPermissionSnapshot(ctx context.Context, reads []PermissionFact
 			if err := validateKeyString(q.ChannelID); err != nil {
 				return nil, err
 			}
+			if sc.subBounds == nil {
+				sc.subBounds = &permissionSubBounds{}
+			}
 			// Ping-pong between two bound buffers so Pebble's SetBounds can safely
 			// compare the incoming bounds against the previous bounds slice.
-			start := appendSubscriberRowPrefix(startBufs[boundParity][:0], hs, q.ChannelID, q.ChannelType)
-			end := appendPrefixEnd(endBufs[boundParity][:0], start)
-			startSlices[boundParity] = start
-			endSlices[boundParity] = end
+			start := appendSubscriberRowPrefix(sc.subBounds.startBufs[boundParity][:0], hs, q.ChannelID, q.ChannelType)
+			end := appendPrefixEnd(sc.subBounds.endBufs[boundParity][:0], start)
 			boundParity ^= 1
 			if hasSubIter == nil {
 				hasSubIter, err = snap.NewBorrowedIter(start, end)
@@ -183,8 +232,12 @@ func (db *DB) ReadPermissionSnapshot(ctx context.Context, reads []PermissionFact
 			return nil, err
 		}
 	}
-	if err := closeSubIter(); err != nil {
-		return nil, err
+	if hasSubIter != nil {
+		it := hasSubIter
+		hasSubIter = nil
+		if err := it.Close(); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

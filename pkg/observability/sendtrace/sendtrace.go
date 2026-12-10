@@ -162,12 +162,33 @@ func ChannelKeyFromID(channelID string, channelType uint8) string {
 	if channelID == "" || channelType == 0 {
 		return ""
 	}
-	encodedID := base64.RawURLEncoding.EncodeToString([]byte(channelID))
-	buf := make([]byte, 0, len("channel/")+4+1+len(encodedID))
+	encLen := base64.RawURLEncoding.EncodedLen(len(channelID))
+	var (
+		srcStack [96]byte
+		src      []byte
+	)
+	if len(channelID) <= len(srcStack) {
+		n := copy(srcStack[:], channelID)
+		src = srcStack[:n]
+	} else {
+		src = []byte(channelID)
+	}
+	var (
+		outStack [144]byte
+		buf      []byte
+	)
+	needed := len("channel/") + 3 + 1 + encLen
+	if needed <= len(outStack) {
+		buf = outStack[:0]
+	} else {
+		buf = make([]byte, 0, needed)
+	}
 	buf = append(buf, "channel/"...)
 	buf = strconv.AppendUint(buf, uint64(channelType), 10)
 	buf = append(buf, '/')
-	buf = append(buf, encodedID...)
+	start := len(buf)
+	buf = buf[:start+encLen]
+	base64.RawURLEncoding.Encode(buf[start:], src)
 	return string(buf)
 }
 

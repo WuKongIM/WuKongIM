@@ -375,14 +375,25 @@ func (n *Node) ensureForeground() error {
 	return nil
 }
 
-func (n *Node) acquireWriteAdmission() (func(), error) {
+func (n *Node) enterWriteAdmission() error {
 	if n == nil {
-		return nil, ErrNotStarted
+		return ErrNotStarted
 	}
 	n.maintenanceAdmissionMu.RLock()
 	if n.maintenance.Load() {
 		n.maintenanceAdmissionMu.RUnlock()
-		return nil, ErrMaintenance
+		return ErrMaintenance
+	}
+	return nil
+}
+
+func (n *Node) leaveWriteAdmission() {
+	n.maintenanceAdmissionMu.RUnlock()
+}
+
+func (n *Node) acquireWriteAdmission() (func(), error) {
+	if err := n.enterWriteAdmission(); err != nil {
+		return nil, err
 	}
 	return n.maintenanceAdmissionMu.RUnlock, nil
 }

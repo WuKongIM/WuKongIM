@@ -272,25 +272,31 @@ func (p *BoundedPool[T]) QueueCapacity() int {
 
 func (p *BoundedPool[T]) dispatch() {
 	defer p.dispatchWG.Done()
+	var retryTimer *time.Timer
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
 	for {
 		select {
 		case task := <-p.queue:
 			p.observeDepth()
-			if !p.submitToExecutor(task) {
+			if !p.submitToExecutor(task, &retryTimer) {
 				return
 			}
 		case <-p.stop:
-			p.drainQueue()
+			p.drainQueue(&retryTimer)
 			return
 		}
 	}
 }
 
-func (p *BoundedPool[T]) drainQueue() {
+func (p *BoundedPool[T]) drainQueue(retryTimer **time.Timer) {
 	for {
 		select {
 		case task := <-p.queue:
-			if !p.submitToExecutor(task) {
+			if !p.submitToExecutor(task, retryTimer) {
 				return
 			}
 		default:
@@ -300,7 +306,7 @@ func (p *BoundedPool[T]) drainQueue() {
 	}
 }
 
-func (p *BoundedPool[T]) submitToExecutor(task boundedPoolTask[T]) bool {
+func (p *BoundedPool[T]) submitToExecutor(task boundedPoolTask[T], retryTimer **time.Timer) bool {
 	for {
 		p.taskWG.Add(1)
 		err := p.pool.Invoke(task)
@@ -321,14 +327,38 @@ func (p *BoundedPool[T]) submitToExecutor(task boundedPoolTask[T]) bool {
 			p.observeDepth()
 			return true
 		}
-		timer := time.NewTimer(executorRetryDelay)
+		timer := resetReusableTimer(retryTimer, executorRetryDelay)
 		select {
 		case <-timer.C:
 		case <-p.ctx.Done():
-			timer.Stop()
+			stopReusableTimer(timer)
 			p.releaseSlots(1)
 			p.observeDepth()
 			return false
+		}
+	}
+}
+
+func resetReusableTimer(timerPtr **time.Timer, d time.Duration) *time.Timer {
+	timer := *timerPtr
+	if timer == nil {
+		timer = time.NewTimer(d)
+		*timerPtr = timer
+		return timer
+	}
+	stopReusableTimer(timer)
+	timer.Reset(d)
+	return timer
+}
+
+func stopReusableTimer(timer *time.Timer) {
+	if timer == nil {
+		return
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
 		}
 	}
 }

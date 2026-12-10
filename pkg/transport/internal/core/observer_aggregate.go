@@ -100,8 +100,14 @@ func (d *ObserverDrain) aggregate(e Event) bool {
 	return true
 }
 
+// emptyDurationSamples is a shared immutable sentinel for aggregated duration
+// events whose fixed 1-in-32 sampling did not trigger in the current flush wave.
+var emptyDurationSamples DurationSamples
+
 func (d *ObserverDrain) drainAggregates() {
 	batch := d.aggregateBatch[:0]
+	sampledIndices := d.aggregateSampleIdx[:0]
+	sampledValues := d.aggregateSampleBuf[:0]
 	for i := range d.aggregates {
 		shard := &d.aggregates[i]
 		shard.mu.Lock()
@@ -111,20 +117,36 @@ func (d *ObserverDrain) drainAggregates() {
 			}
 			event := a.event
 			if a.duration {
-				samples := a.samples
-				event.Samples = &samples
-				a.samples = DurationSamples{}
+				if a.samples.Len == 0 {
+					event.Samples = &emptyDurationSamples
+				} else {
+					sampledIndices = append(sampledIndices, len(batch))
+					sampledValues = append(sampledValues, a.samples)
+					a.samples = DurationSamples{}
+				}
 			}
 			batch = append(batch, event)
 			a.event = Event{}
 		}
 		shard.mu.Unlock()
 	}
+	if len(sampledValues) > 0 {
+		// Allocate one fresh detached slab per flush wave so callbacks retaining
+		// earlier waves never observe mutations from later waves.
+		slab := make([]DurationSamples, len(sampledValues))
+		copy(slab, sampledValues)
+		for i, batchIdx := range sampledIndices {
+			batch[batchIdx].Samples = &slab[i]
+		}
+	}
 	for i, event := range batch {
 		d.target.ObserveTransport(event)
 		batch[i] = Event{}
 	}
 	d.aggregateBatch = batch[:0]
+	d.aggregateSampleIdx = sampledIndices[:0]
+	clear(sampledValues)
+	d.aggregateSampleBuf = sampledValues[:0]
 	if dropped := d.dropped.Swap(0); dropped > 0 {
 		d.target.ObserveTransport(Event{Name: "observer_dropped", Count: dropped})
 	}

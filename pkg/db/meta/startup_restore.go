@@ -5,8 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-
-	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 )
 
 // ErrRestoreIncomplete prevents trusting the applied watermark of a partially
@@ -37,9 +35,7 @@ func (db *MetaDB) RestoreStartupSnapshot(ctx context.Context, slotID, index uint
 }
 
 func encodeSlotRestorePendingKey(slotID uint64) []byte {
-	var builder keycodec.Builder
-	key := builder.Reset().Domain(keycodec.DomainMeta).Partition(keycodec.PartitionGlobal, nil).System(0, systemIDSlotRestorePending).Key()
-	return keycodec.AppendUint64(key, slotID)
+	return appendSlotRestorePendingKey(make([]byte, 0, 17), slotID)
 }
 func slotIndexValue(index uint64) []byte {
 	var value [8]byte

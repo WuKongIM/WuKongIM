@@ -546,6 +546,8 @@ func (n *Node) messageContentEpoch(ctx context.Context) (uint64, error) {
 	return epoch, err
 }
 
+const readSlotBarrierTimeout = 5 * time.Second
+
 // ReadSlotBarrier confirms current local Slot leadership with a quorum read
 // index and waits for durable apply without creating a metadata log entry.
 func (n *Node) ReadSlotBarrier(ctx context.Context, slot multiraft.SlotID) error {
@@ -558,13 +560,15 @@ func (n *Node) ReadSlotBarrier(ctx context.Context, slot multiraft.SlotID) error
 	if n.defaultSlotRuntime == nil {
 		return ErrNotStarted
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	release, err := n.acquireWriteAdmission()
-	if err != nil {
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > readSlotBarrierTimeout {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, readSlotBarrierTimeout)
+		defer cancel()
+	}
+	if err := n.enterWriteAdmission(); err != nil {
 		return err
 	}
-	defer release()
+	defer n.leaveWriteAdmission()
 	return n.defaultSlotRuntime.ReadBarrier(ctx, slot)
 }
 
@@ -594,12 +598,14 @@ func (n *Node) ReadSlotBarriers(ctx context.Context, slots []multiraft.SlotID) [
 	if n.defaultSlotRuntime == nil {
 		return fillErr(ErrNotStarted)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	release, err := n.acquireWriteAdmission()
-	if err != nil {
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > readSlotBarrierTimeout {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, readSlotBarrierTimeout)
+		defer cancel()
+	}
+	if err := n.enterWriteAdmission(); err != nil {
 		return fillErr(err)
 	}
-	defer release()
+	defer n.leaveWriteAdmission()
 	return n.defaultSlotRuntime.ReadBarriers(ctx, slots)
 }

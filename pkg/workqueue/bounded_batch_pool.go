@@ -307,6 +307,12 @@ func (p *BoundedBatchPool[T]) Closed() bool {
 
 func (p *BoundedBatchPool[T]) dispatch() {
 	defer p.dispatchWG.Done()
+	var waitTimer *time.Timer
+	defer func() {
+		if waitTimer != nil {
+			waitTimer.Stop()
+		}
+	}()
 	for {
 		select {
 		case task := <-p.queue:
@@ -316,7 +322,7 @@ func (p *BoundedBatchPool[T]) dispatch() {
 				p.cancelQueued()
 				return
 			}
-			batch := p.collectBatch(task)
+			batch := p.collectBatchWithTimer(task, &waitTimer)
 			if len(batch) == 0 {
 				continue
 			}
@@ -325,7 +331,7 @@ func (p *BoundedBatchPool[T]) dispatch() {
 				p.cancelQueued()
 				return
 			}
-			if !p.submitToExecutor(batch) {
+			if !p.submitToExecutor(batch, &waitTimer) {
 				return
 			}
 		case <-p.stop:
@@ -333,22 +339,22 @@ func (p *BoundedBatchPool[T]) dispatch() {
 				p.cancelQueued()
 				return
 			}
-			p.drainQueue()
+			p.drainQueue(&waitTimer)
 			return
 		}
 	}
 }
 
-func (p *BoundedBatchPool[T]) drainQueue() {
+func (p *BoundedBatchPool[T]) drainQueue(waitTimer **time.Timer) {
 	for {
 		select {
 		case task := <-p.queue:
 			p.observeDepth()
-			batch := p.collectBatch(task)
+			batch := p.collectBatchWithTimer(task, waitTimer)
 			if len(batch) == 0 {
 				continue
 			}
-			if !p.submitToExecutor(batch) {
+			if !p.submitToExecutor(batch, waitTimer) {
 				return
 			}
 		default:
@@ -359,6 +365,16 @@ func (p *BoundedBatchPool[T]) drainQueue() {
 }
 
 func (p *BoundedBatchPool[T]) collectBatch(first boundedBatchPoolTask[T]) []boundedBatchPoolTask[T] {
+	var waitTimer *time.Timer
+	defer func() {
+		if waitTimer != nil {
+			waitTimer.Stop()
+		}
+	}()
+	return p.collectBatchWithTimer(first, &waitTimer)
+}
+
+func (p *BoundedBatchPool[T]) collectBatchWithTimer(first boundedBatchPoolTask[T], waitTimer **time.Timer) []boundedBatchPoolTask[T] {
 	opts := p.cfg.Policy(first.item)
 	maxItems := opts.MaxItems
 	if maxItems <= 1 {
@@ -377,16 +393,18 @@ func (p *BoundedBatchPool[T]) collectBatch(first boundedBatchPoolTask[T]) []boun
 		return batch
 	}
 
-	timer := time.NewTimer(opts.MaxWait)
-	defer timer.Stop()
+	timer := resetReusableTimer(waitTimer, opts.MaxWait)
 	select {
 	case next := <-p.queue:
+		stopReusableTimer(timer)
 		batch = append(batch, next)
 		p.observeDepth()
 		p.drainReadyInto(&batch, maxItems)
 	case <-timer.C:
 	case <-p.stop:
+		stopReusableTimer(timer)
 	case <-p.ctx.Done():
+		stopReusableTimer(timer)
 	}
 	p.drainReadyInto(&batch, maxItems)
 	return batch
@@ -404,7 +422,7 @@ func (p *BoundedBatchPool[T]) drainReadyInto(batch *[]boundedBatchPoolTask[T], m
 	}
 }
 
-func (p *BoundedBatchPool[T]) submitToExecutor(batch []boundedBatchPoolTask[T]) bool {
+func (p *BoundedBatchPool[T]) submitToExecutor(batch []boundedBatchPoolTask[T], waitTimer **time.Timer) bool {
 	if len(batch) == 0 {
 		return true
 	}
@@ -437,7 +455,7 @@ func (p *BoundedBatchPool[T]) submitToExecutor(batch []boundedBatchPoolTask[T]) 
 			p.observeDepth()
 			return true
 		}
-		if !p.retryExecutor(batch) {
+		if !p.retryExecutor(batch, waitTimer) {
 			return false
 		}
 	}
@@ -458,17 +476,18 @@ func (p *BoundedBatchPool[T]) extendBatchReady(batch *[]boundedBatchPoolTask[T])
 	p.drainReadyInto(batch, maxItems)
 }
 
-func (p *BoundedBatchPool[T]) retryExecutor(batch []boundedBatchPoolTask[T]) bool {
-	timer := time.NewTimer(executorRetryDelay)
-	defer timer.Stop()
+func (p *BoundedBatchPool[T]) retryExecutor(batch []boundedBatchPoolTask[T], waitTimer **time.Timer) bool {
+	timer := resetReusableTimer(waitTimer, executorRetryDelay)
 	if p.cfg.CancelAcceptedOnClose {
 		select {
 		case <-timer.C:
 			return true
 		case <-p.stop:
+			stopReusableTimer(timer)
 			p.cancelTasks(batch)
 			return false
 		case <-p.ctx.Done():
+			stopReusableTimer(timer)
 			if p.shouldCancelAccepted() {
 				p.cancelTasks(batch)
 			} else {
@@ -482,6 +501,7 @@ func (p *BoundedBatchPool[T]) retryExecutor(batch []boundedBatchPoolTask[T]) boo
 	case <-timer.C:
 		return true
 	case <-p.ctx.Done():
+		stopReusableTimer(timer)
 		p.releaseSlots(len(batch))
 		p.observeDepth()
 		return false

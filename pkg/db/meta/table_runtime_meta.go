@@ -528,11 +528,27 @@ func nextChannelRouteGeneration(current uint64) uint64 {
 
 func encodeChannelRuntimeMetaValue(key []byte, meta ChannelRuntimeMeta) []byte {
 	meta = normalizeChannelRuntimeMeta(meta)
-	var w rowcodec.Writer
+	var (
+		w          rowcodec.Writer
+		repStack   [64]byte
+		isrStack   [64]byte
+		repEncoded []byte
+		isrEncoded []byte
+	)
+	if len(meta.Replicas) <= 6 {
+		repEncoded = appendUint64SliceInto(repStack[:0], meta.Replicas)
+	} else {
+		repEncoded = encodeUint64Slice(meta.Replicas)
+	}
+	if len(meta.ISR) <= 6 {
+		isrEncoded = appendUint64SliceInto(isrStack[:0], meta.ISR)
+	} else {
+		isrEncoded = encodeUint64Slice(meta.ISR)
+	}
 	_ = w.Uint64(runtimeMetaColumnChannelEpoch, meta.ChannelEpoch)
 	_ = w.Uint64(runtimeMetaColumnLeaderEpoch, meta.LeaderEpoch)
-	_ = w.RawBytes(runtimeMetaColumnReplicas, encodeUint64Slice(meta.Replicas))
-	_ = w.RawBytes(runtimeMetaColumnISR, encodeUint64Slice(meta.ISR))
+	_ = w.RawBytes(runtimeMetaColumnReplicas, repEncoded)
+	_ = w.RawBytes(runtimeMetaColumnISR, isrEncoded)
 	_ = w.Uint64(runtimeMetaColumnLeader, meta.Leader)
 	_ = w.Int64(runtimeMetaColumnMinISR, meta.MinISR)
 	_ = w.Uint8(runtimeMetaColumnStatus, meta.Status)
@@ -558,9 +574,9 @@ func decodeChannelRuntimeMetaValue(key []byte, value []byte) (ChannelRuntimeMeta
 		return ChannelRuntimeMeta{}, fmt.Errorf("%w: invalid runtime meta envelope", dberrors.ErrCorruptValue)
 	}
 	var meta ChannelRuntimeMeta
-	scanner := rowcodec.NewBorrowedScanner(env.Payload)
+	scanner := rowcodec.BorrowedScanner(env.Payload)
 	for scanner.Next() {
-		if err := decodeRuntimeMetaColumn(scanner, &meta); err != nil {
+		if err := decodeRuntimeMetaColumn(&scanner, &meta); err != nil {
 			return ChannelRuntimeMeta{}, err
 		}
 	}
@@ -568,6 +584,78 @@ func decodeChannelRuntimeMetaValue(key []byte, value []byte) (ChannelRuntimeMeta
 		return ChannelRuntimeMeta{}, err
 	}
 	return normalizeOwnedChannelRuntimeMeta(meta), nil
+}
+
+// decodeChannelRuntimeMetaPersonFence extracts only the scalar person-directory
+// append fence and write-fence presence while performing the same envelope and
+// column wire validation as decodeChannelRuntimeMetaValue, avoiding Replicas,
+// ISR, and WriteFenceToken heap allocations on permission snapshot reads.
+func decodeChannelRuntimeMetaPersonFence(key, value []byte) (PersonDirectoryAppendFence, bool, error) {
+	env, err := rowcodec.UnwrapBorrowed(key, value)
+	if err != nil {
+		return PersonDirectoryAppendFence{}, false, err
+	}
+	if env.Version != runtimeMetaValueVersion || env.Codec != rowcodec.CodecColumns {
+		return PersonDirectoryAppendFence{}, false, fmt.Errorf("%w: invalid runtime meta envelope", dberrors.ErrCorruptValue)
+	}
+	var (
+		channelEpoch        uint64
+		leaderEpoch         uint64
+		writeFenceVersion   uint64
+		routeGeneration     uint64
+		directoryGeneration uint64
+		hasWriteFence       bool
+	)
+	scanner := rowcodec.BorrowedScanner(env.Payload)
+	for scanner.Next() {
+		switch scanner.ColumnID() {
+		case runtimeMetaColumnChannelEpoch:
+			channelEpoch, err = scanner.Uint64()
+		case runtimeMetaColumnLeaderEpoch:
+			leaderEpoch, err = scanner.Uint64()
+		case runtimeMetaColumnReplicas, runtimeMetaColumnISR:
+			var raw []byte
+			raw, err = scanner.BorrowedBytes()
+			if err == nil {
+				err = validateUint64Slice(raw)
+			}
+		case runtimeMetaColumnLeader, runtimeMetaColumnFeatures, runtimeMetaColumnRetentionThroughSeq:
+			_, err = scanner.Uint64()
+		case runtimeMetaColumnMinISR, runtimeMetaColumnLeaseUntilMS, runtimeMetaColumnRetentionUpdatedAt, runtimeMetaColumnWriteFenceUntilMS:
+			_, err = scanner.Int64()
+		case runtimeMetaColumnStatus, runtimeMetaColumnWriteFenceReason:
+			_, err = scanner.Uint8()
+		case runtimeMetaColumnWriteFenceToken:
+			var token string
+			token, err = scanner.String()
+			if err == nil {
+				hasWriteFence = token != ""
+			}
+		case runtimeMetaColumnWriteFenceVersion:
+			writeFenceVersion, err = scanner.Uint64()
+		case runtimeMetaColumnRouteGeneration:
+			routeGeneration, err = scanner.Uint64()
+		case runtimeMetaColumnDirectoryGeneration:
+			directoryGeneration, err = scanner.Uint64()
+		default:
+			err = nil
+		}
+		if err != nil {
+			return PersonDirectoryAppendFence{}, false, err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return PersonDirectoryAppendFence{}, false, err
+	}
+	if routeGeneration == 0 {
+		routeGeneration = maxUint64(channelEpoch, leaderEpoch, writeFenceVersion, 1)
+	}
+	return PersonDirectoryAppendFence{
+		ChannelEpoch:        channelEpoch,
+		LeaderEpoch:         leaderEpoch,
+		RouteGeneration:     routeGeneration,
+		DirectoryGeneration: directoryGeneration,
+	}, hasWriteFence, nil
 }
 
 func decodeRuntimeMetaColumn(scanner *rowcodec.Scanner, meta *ChannelRuntimeMeta) error {
@@ -675,12 +763,36 @@ func validateChannelRuntimeMetaCursor(cursor ChannelRuntimeMetaCursor) error {
 	return validateKeyString(cursor.ChannelID)
 }
 
-func encodeUint64Slice(values []uint64) []byte {
-	out := binary.AppendUvarint(nil, uint64(len(values)))
+func appendUint64SliceInto(dst []byte, values []uint64) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(values)))
 	for _, value := range values {
-		out = binary.BigEndian.AppendUint64(out, value)
+		dst = binary.BigEndian.AppendUint64(dst, value)
+	}
+	return dst
+}
+
+func encodeUint64Slice(values []uint64) []byte {
+	var lenBuf [binary.MaxVarintLen64]byte
+	hdrLen := binary.PutUvarint(lenBuf[:], uint64(len(values)))
+	out := make([]byte, hdrLen+len(values)*8)
+	copy(out, lenBuf[:hdrLen])
+	offset := hdrLen
+	for _, value := range values {
+		binary.BigEndian.PutUint64(out[offset:], value)
+		offset += 8
 	}
 	return out
+}
+
+func validateUint64Slice(value []byte) error {
+	count, n := binary.Uvarint(value)
+	if n <= 0 {
+		return dberrors.ErrCorruptValue
+	}
+	if uint64(len(value)-n) != count*8 {
+		return dberrors.ErrCorruptValue
+	}
+	return nil
 }
 
 func decodeUint64Slice(value []byte) ([]uint64, error) {

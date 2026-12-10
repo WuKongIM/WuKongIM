@@ -113,8 +113,14 @@ type presenceControlHandler struct{ backend PresenceControl }
 // CancelRunningFor uses the same bounded request decoder as dispatch. Unknown
 // versions, fields, shapes and operations never acquire read cancellation policy.
 func (h presenceControlHandler) CancelRunningFor(payload []byte) bool {
+	if h.backend == nil {
+		return false
+	}
+	if ok, handled := classifyPresenceControlReadFast(payload); handled {
+		return ok
+	}
 	var req presenceControlRequest
-	if h.backend == nil || decodePresenceControl(payload, &req) != nil || req.Version != 1 || req.Claim != nil {
+	if decodePresenceControl(payload, &req) != nil || req.Version != 1 || req.Claim != nil {
 		return false
 	}
 	switch req.Operation {
@@ -125,6 +131,163 @@ func (h presenceControlHandler) CancelRunningFor(payload []byte) bool {
 	default:
 		return false
 	}
+}
+
+// classifyPresenceControlReadFast performs zero-allocation strict classification
+// for canonical presenceControlRequest JSON payloads without escapes or Claim
+// bodies, falling back to decodePresenceControl on any complex token.
+func classifyPresenceControlReadFast(data []byte) (result bool, handled bool) {
+	if len(data) == 0 || len(data) > presenceControlMaxBytes {
+		return false, true
+	}
+	i := skipJSONSpace(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return false, true
+	}
+	i = skipJSONSpace(data, i+1)
+	if i >= len(data) {
+		return false, true
+	}
+	var (
+		version  uint32
+		hashSlot uint16
+		op       []byte
+		hasClaim bool
+	)
+	if data[i] != '}' {
+		for {
+			key, next, ok := readPlainJSONString(data, i)
+			if !ok {
+				return false, false
+			}
+			i = skipJSONSpace(data, next)
+			if i >= len(data) || data[i] != ':' {
+				return false, true
+			}
+			i = skipJSONSpace(data, i+1)
+			if i >= len(data) {
+				return false, true
+			}
+			switch string(key) {
+			case "version":
+				v, nextPos, valid := readPlainJSONUint(data, i, 1<<32-1)
+				if !valid {
+					return false, false
+				}
+				version = uint32(v)
+				i = nextPos
+			case "hash_slot":
+				v, nextPos, valid := readPlainJSONUint(data, i, 1<<16-1)
+				if !valid {
+					return false, false
+				}
+				hashSlot = uint16(v)
+				i = nextPos
+			case "operation":
+				val, nextPos, valid := readPlainJSONString(data, i)
+				if !valid {
+					return false, false
+				}
+				op = val
+				i = nextPos
+			case "claim":
+				if i+4 <= len(data) && string(data[i:i+4]) == "null" {
+					hasClaim = false
+					i += 4
+				} else {
+					return false, false
+				}
+			default:
+				// DisallowUnknownFields rejects any unrecognized key.
+				return false, true
+			}
+			i = skipJSONSpace(data, i)
+			if i >= len(data) {
+				return false, true
+			}
+			if data[i] == ',' {
+				i = skipJSONSpace(data, i+1)
+				if i >= len(data) {
+					return false, true
+				}
+				continue
+			}
+			if data[i] == '}' {
+				break
+			}
+			return false, true
+		}
+	}
+	i = skipJSONSpace(data, i+1)
+	if i != len(data) {
+		return false, true
+	}
+	if version != 1 || hasClaim {
+		return false, true
+	}
+	switch string(op) {
+	case "capabilities":
+		return hashSlot == 0, true
+	case "get":
+		return true, true
+	default:
+		return false, true
+	}
+}
+
+func skipJSONSpace(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func readPlainJSONString(data []byte, i int) ([]byte, int, bool) {
+	if i >= len(data) || data[i] != '"' {
+		return nil, i, false
+	}
+	start := i + 1
+	for j := start; j < len(data); j++ {
+		c := data[j]
+		if c == '"' {
+			return data[start:j], j + 1, true
+		}
+		if c == '\\' || c < 0x20 || c >= 0x80 {
+			return nil, i, false
+		}
+	}
+	return nil, i, false
+}
+
+func readPlainJSONUint(data []byte, i int, maxVal uint64) (uint64, int, bool) {
+	if i >= len(data) || data[i] < '0' || data[i] > '9' {
+		return 0, i, false
+	}
+	if data[i] == '0' {
+		if i+1 < len(data) && ((data[i+1] >= '0' && data[i+1] <= '9') || data[i+1] == '.' || data[i+1] == 'e' || data[i+1] == 'E') {
+			return 0, i, false
+		}
+		return 0, i + 1, true
+	}
+	var v uint64
+	j := i
+	for j < len(data) && data[j] >= '0' && data[j] <= '9' {
+		d := uint64(data[j] - '0')
+		if v > (maxVal-d)/10 {
+			return 0, i, false
+		}
+		v = v*10 + d
+		j++
+	}
+	if j < len(data) && (data[j] == '.' || data[j] == 'e' || data[j] == 'E') {
+		return 0, i, false
+	}
+	return v, j, true
 }
 
 func (h presenceControlHandler) HandleRPC(ctx context.Context, payload []byte) ([]byte, error) {

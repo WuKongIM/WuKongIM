@@ -186,6 +186,20 @@ func (r *Runtime) Step(ctx context.Context, msg raftpb.Message) error {
 	return service.Step(ctx, msg)
 }
 
+// TryStep delivers a Raft message without blocking when step queue capacity is
+// immediately available, returning (false, nil) if the caller should fall back
+// to Step with a timeout.
+func (r *Runtime) TryStep(ctx context.Context, msg raftpb.Message) (bool, error) {
+	if r == nil {
+		return true, nil
+	}
+	service := r.raftService()
+	if service == nil {
+		return true, nil
+	}
+	return service.TryStep(ctx, msg)
+}
+
 // GetState serves Controller state sync requests from local voter state.
 func (r *Runtime) GetState(ctx context.Context, req GetStateRequest) (GetStateResponse, error) {
 	if r == nil {
