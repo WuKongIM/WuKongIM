@@ -93,6 +93,9 @@ func loadUpdateRow[R any](t Table[R], state *batchCommitState, slot HashSlot, pk
 // stageUpdateRow maintains primary and secondary indexes in the same engine
 // batch, and publishes an overlay for subsequent commands in the apply batch.
 func stageUpdateRow[R any](t Table[R], state *batchCommitState, b *engine.Batch, slot HashSlot, row R) error {
+	if state != nil && state.db != nil {
+		state.db.markMessageUpdateDirty(slot)
+	}
 	pk := t.spec.Primary.Key(row)
 	key, err := t.primaryRowKey(slot, pk)
 	if err != nil {
@@ -315,6 +318,29 @@ func snapshotUpdateRow[R any](snap *engine.Snapshot, t Table[R], slot HashSlot, 
 	return row, true, nil
 }
 
+func emptyMessageUpdatePage(q MessageUpdateRead) MessageUpdatePage {
+	next := q.After
+	if len(q.IDs) == 0 && q.Limit > 0 {
+		next = 0
+	}
+	return MessageUpdatePage{Next: next}
+}
+
+func probeMessageUpdateHeadEmpty(snap *engine.Snapshot, hs HashSlot) (bool, error) {
+	var lowerBuf [32]byte
+	var upperBuf [32]byte
+	lower := appendRowPrefix(lowerBuf[:0], hs, TableIDMessageUpdateHead)
+	upper := appendPrefixEnd(upperBuf[:0], lower)
+	empty := true
+	err := snap.ViewIter(lower, upper, func(it *engine.Iter) error {
+		if it.First() {
+			empty = false
+		}
+		return it.Error()
+	})
+	return empty, err
+}
+
 // ReadMessageUpdates reads only the requested channel prefix or exact IDs. It
 // is node-local storage; the distributed caller must establish a read barrier.
 func (s *ShardStore) ReadMessageUpdates(ctx context.Context, q MessageUpdateRead) (MessageUpdatePage, error) {
@@ -328,12 +354,46 @@ func (s *ShardStore) ReadMessageUpdates(ctx context.Context, q MessageUpdateRead
 	if err := validateMessageUpdateRead(q); err != nil {
 		return out, err
 	}
+	hs := s.shard.hashSlot
+	var (
+		probeUnknown bool
+		genBefore    uint64
+	)
+	if s.shard.readSnapshot == nil && int(hs) < fastHashSlotCount {
+		raw := s.shard.db.msgUpdateSlotState[hs].Load()
+		switch raw & msgUpdateSlotStateMask {
+		case msgUpdateSlotStateClean:
+			return emptyMessageUpdatePage(q), nil
+		case msgUpdateSlotStateUnknown:
+			probeUnknown = true
+			genBefore = raw
+		}
+	}
 	snap, err := s.shard.db.engine.NewSnapshot()
 	if err != nil {
 		return out, err
 	}
 	defer snap.Close()
-	return readMessageUpdatesSnapshot(ctx, snap, s.shard.hashSlot, q)
+	if probeUnknown {
+		empty, err := probeMessageUpdateHeadEmpty(snap, hs)
+		if err != nil {
+			return out, err
+		}
+		if empty {
+			if s.shard.db.msgUpdateImportCount.Load() == 0 {
+				s.shard.db.msgUpdateSlotState[hs].CompareAndSwap(
+					genBefore,
+					(genBefore&^msgUpdateSlotStateMask)|msgUpdateSlotStateClean,
+				)
+			}
+			return emptyMessageUpdatePage(q), nil
+		}
+		s.shard.db.msgUpdateSlotState[hs].CompareAndSwap(
+			genBefore,
+			(genBefore&^msgUpdateSlotStateMask)|msgUpdateSlotStateDirty,
+		)
+	}
+	return readMessageUpdatesSnapshot(ctx, snap, hs, q)
 }
 
 func validateMessageUpdateRead(q MessageUpdateRead) error {
@@ -348,7 +408,7 @@ func validateMessageUpdateRead(q MessageUpdateRead) error {
 
 // ReadMessageUpdatesBatch pins one view for a bounded group of logical shards.
 // Hash slots align with reads. Distributed callers must establish fresh authority
-// and apply barriers before calling; the view and any empty proof end at return.
+// and apply barriers before calling.
 func (db *DB) ReadMessageUpdatesBatch(ctx context.Context, hashSlots []uint16, reads []MessageUpdateRead) ([]MessageUpdatePage, error) {
 	if db == nil || db.meta == nil || db.engine == nil {
 		return nil, dberrors.ErrClosed
@@ -359,25 +419,116 @@ func (db *DB) ReadMessageUpdatesBatch(ctx context.Context, hashSlots []uint16, r
 	if len(hashSlots) != len(reads) || len(reads) > MaxMessageUpdatePage {
 		return nil, ErrInvalidArgument
 	}
+	pages := make([]MessageUpdatePage, len(reads))
+	if err := db.ReadMessageUpdatesBatchInto(ctx, hashSlots, reads, pages); err != nil {
+		return nil, err
+	}
+	return pages, nil
+}
+
+// ReadMessageUpdatesBatchInto populates caller-owned pages aligned with reads.
+// Hash slots that are proved empty of message-update heads bypass Pebble
+// snapshot and point-lookup overhead while preserving full validation.
+func (db *DB) ReadMessageUpdatesBatchInto(ctx context.Context, hashSlots []uint16, reads []MessageUpdateRead, pages []MessageUpdatePage) error {
+	if db == nil || db.meta == nil || db.engine == nil {
+		return dberrors.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(hashSlots) != len(reads) || len(pages) != len(reads) || len(reads) > MaxMessageUpdatePage {
+		return ErrInvalidArgument
+	}
 	targets := 0
 	for _, read := range reads {
 		if err := validateMessageUpdateRead(read); err != nil {
-			return nil, err
+			return err
 		}
 		targets += max(1, max(len(read.IDs), read.Limit))
 		if targets > MaxMessageUpdatePage {
-			return nil, ErrInvalidArgument
+			return ErrInvalidArgument
 		}
 	}
-	pages := make([]MessageUpdatePage, len(reads))
 	if len(reads) == 0 {
-		return pages, nil
+		return nil
 	}
+
+	// Fast path: check generation-fenced per-HashSlot clean state without opening a snapshot.
+	allClean := true
+	for _, hs := range hashSlots {
+		if int(hs) >= fastHashSlotCount || (db.meta.msgUpdateSlotState[hs].Load()&msgUpdateSlotStateMask) != msgUpdateSlotStateClean {
+			allClean = false
+			break
+		}
+	}
+	if allClean {
+		for i, read := range reads {
+			pages[i] = emptyMessageUpdatePage(read)
+		}
+		return nil
+	}
+
+	// Capture unknown-slot generations strictly before opening the pinned snapshot
+	// so any concurrent edit or import prevents installing a stale clean proof.
+	type slotProbe struct {
+		hs        uint16
+		genBefore uint64
+		clean     bool
+	}
+	var (
+		slotMark  [fastHashSlotCount]uint8 // 0=unseen, 1=clean, 2=dirty, 3=probing
+		probesBuf [32]slotProbe
+		probes    = probesBuf[:0]
+	)
+	for _, hs := range hashSlots {
+		if int(hs) >= fastHashSlotCount || slotMark[hs] != 0 {
+			continue
+		}
+		raw := db.meta.msgUpdateSlotState[hs].Load()
+		switch raw & msgUpdateSlotStateMask {
+		case msgUpdateSlotStateClean:
+			slotMark[hs] = 1
+		case msgUpdateSlotStateDirty:
+			slotMark[hs] = 2
+		default:
+			slotMark[hs] = 3
+			probes = append(probes, slotProbe{hs: hs, genBefore: raw})
+		}
+	}
+
 	snap, err := db.engine.NewSnapshot()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer snap.Close()
+
+	for i := range probes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p := &probes[i]
+		empty, err := probeMessageUpdateHeadEmpty(snap, HashSlot(p.hs))
+		if err != nil {
+			return err
+		}
+		if empty {
+			p.clean = true
+			slotMark[p.hs] = 1
+			if db.meta.msgUpdateImportCount.Load() == 0 {
+				db.meta.msgUpdateSlotState[p.hs].CompareAndSwap(
+					p.genBefore,
+					(p.genBefore&^msgUpdateSlotStateMask)|msgUpdateSlotStateClean,
+				)
+			}
+		} else {
+			slotMark[p.hs] = 2
+			db.meta.msgUpdateSlotState[p.hs].CompareAndSwap(
+				p.genBefore,
+				(p.genBefore&^msgUpdateSlotStateMask)|msgUpdateSlotStateDirty,
+			)
+		}
+	}
+
 	total := 0
 	var headState struct {
 		channelID   string
@@ -392,9 +543,14 @@ func (db *DB) ReadMessageUpdatesBatch(ctx context.Context, hashSlots []uint16, r
 	var headKeyBuf [128]byte
 	for i, read := range reads {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		headKey := appendRowPrefix(headKeyBuf[:0], HashSlot(hashSlots[i]), TableIDMessageUpdateHead)
+		hs := hashSlots[i]
+		if int(hs) < fastHashSlotCount && slotMark[hs] == 1 {
+			pages[i] = emptyMessageUpdatePage(read)
+			continue
+		}
+		headKey := appendRowPrefix(headKeyBuf[:0], HashSlot(hs), TableIDMessageUpdateHead)
 		headKey = keycodec.AppendString(headKey, read.ChannelID)
 		headKey = keycodec.AppendInt64Ordered(headKey, read.ChannelType)
 		headKey = keycodec.AppendUint16(headKey, 0)
@@ -403,7 +559,7 @@ func (db *DB) ReadMessageUpdatesBatch(ctx context.Context, hashSlots []uint16, r
 		headState.head = MessageUpdateHead{}
 		_, err := snap.View(headKey, headDecode)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if len(read.IDs) > 0 && headState.head.UpdateSeq == 0 {
 			pages[i] = MessageUpdatePage{
@@ -412,19 +568,19 @@ func (db *DB) ReadMessageUpdatesBatch(ctx context.Context, hashSlots []uint16, r
 			}
 			continue
 		}
-		page, err := readMessageUpdatesSnapshotWithHead(ctx, snap, HashSlot(hashSlots[i]), read, headState.head)
+		page, err := readMessageUpdatesSnapshotWithHead(ctx, snap, HashSlot(hs), read, headState.head)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, row := range page.Updates {
 			total += len(row.Payload) + len(row.ChannelID) + len(row.PendingAfterUID) + 128
 		}
 		if total > MaxMessageUpdatePageBytes {
-			return nil, ErrInvalidArgument
+			return ErrInvalidArgument
 		}
 		pages[i] = page
 	}
-	return pages, nil
+	return nil
 }
 
 // readMessageUpdatesSnapshot keeps head, index and replacement rows in the

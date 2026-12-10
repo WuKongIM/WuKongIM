@@ -391,6 +391,8 @@ func (db *MetaDB) deleteHashSlotData(ctx context.Context, hashSlot uint16, slotA
 	slot := HashSlot(hashSlot)
 	unlock := db.lockHashSlots([]HashSlot{slot})
 	defer unlock()
+	finishMsgUpdateImport := db.beginMessageUpdateImport([]HashSlot{slot})
+	defer finishMsgUpdateImport()
 
 	batch := db.engine.NewBatch()
 	defer batch.Close()
@@ -428,6 +430,8 @@ func (db *MetaDB) importHashSlotSnapshot(ctx context.Context, snap SlotSnapshot,
 	}
 	unlock := db.lockHashSlots(normalized)
 	defer unlock()
+	finishMsgUpdateImport := db.beginMessageUpdateImport(normalized)
+	defer finishMsgUpdateImport()
 
 	batch := db.engine.NewBatch()
 	defer batch.Close()

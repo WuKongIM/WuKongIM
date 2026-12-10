@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
@@ -258,6 +259,26 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 	if localCount > 0 {
 		taskCount++
 	}
+	// Single-task fast path avoids allocating tasks slice and worker closure,
+	// keeping flatIndicesBuf and allSlotsBuf on the stack for local-only calls.
+	if taskCount == 1 {
+		switch {
+		case localCount > 0:
+			s.runLocalRuntimeMetaSlots(ctx, keys, allSlots[:localCount], readOnly, results)
+		case len(remoteBuckets) == 1:
+			b := remoteBuckets[0]
+			slots := allSlots[b.offset : b.offset+b.count]
+			if len(slots) == 1 {
+				s.runSingleRemoteRuntimeMetaSlot(ctx, keys, slots[0], readOnly, results)
+			} else {
+				s.runNodeRemoteRuntimeMetaSlots(ctx, keys, b.nodeID, slots, readOnly, results)
+			}
+		default:
+			s.runSingleRemoteRuntimeMetaSlot(ctx, keys, allSlots[fallbackStart], readOnly, results)
+		}
+		return results, nil
+	}
+
 	tasks := make([]runtimeMetaNodeTask, 0, taskCount)
 	if localCount > 0 {
 		tasks = append(tasks, runtimeMetaNodeTask{local: true, slots: allSlots[:localCount]})
@@ -269,7 +290,17 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 		pos := fallbackStart + i
 		tasks = append(tasks, runtimeMetaNodeTask{fallback: true, slots: allSlots[pos : pos+1]})
 	}
+	s.executeRuntimeMetaNodeTasks(ctx, keys, tasks, readOnly, results)
+	return results, nil
+}
 
+func (s *Store) executeRuntimeMetaNodeTasks(
+	ctx context.Context,
+	keys []metadb.ChannelKey,
+	tasks []runtimeMetaNodeTask,
+	readOnly bool,
+	results []ChannelRuntimeMetaReadResult,
+) {
 	runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotRuntimeMetaBatch, len(tasks), func(taskIdx int) {
 		task := tasks[taskIdx]
 		if task.local {
@@ -282,7 +313,6 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 		}
 		s.runNodeRemoteRuntimeMetaSlots(ctx, keys, task.nodeID, task.slots, readOnly, results)
 	})
-	return results, nil
 }
 
 func (s *Store) runLocalRuntimeMetaSlots(
@@ -641,8 +671,42 @@ func decodeNodeRuntimeMetaBatchRPCRequest(body []byte) (nodeRuntimeMetaBatchRPCR
 	req := nodeRuntimeMetaBatchRPCRequest{
 		Groups: make([]nodeRuntimeMetaBatchSlotRequest, groupCount),
 	}
+	type groupRange struct {
+		start int
+		end   int
+	}
+	var (
+		rangesBuf [32]groupRange
+		ranges    []groupRange
+	)
+	if groupCount <= len(rangesBuf) {
+		ranges = rangesBuf[:groupCount]
+	} else {
+		ranges = make([]groupRange, groupCount)
+	}
+	estKeys := len(body) / 16
+	if estKeys < groupCount {
+		estKeys = groupCount
+	}
+	if estKeys > runtimeMetaBatchMaxReads {
+		estKeys = runtimeMetaBatchMaxReads
+	}
+	allKeys := make([]metadb.ChannelKey, 0, estKeys)
+	type keyStrPatch struct {
+		keyIdx int
+		start  int
+		end    int
+	}
+	var (
+		patchesBuf [256]keyStrPatch
+		patches    = patchesBuf[:0]
+		totalBytes int
+		seenSlots  map[uint64]struct{}
+	)
+	if groupCount > 16 {
+		seenSlots = make(map[uint64]struct{}, groupCount)
+	}
 	totalKeys := 0
-	seenSlots := make(map[uint64]struct{}, groupCount)
 	for g := range req.Groups {
 		slotID, next, err := runtimeMetaReadUvarint(body, offset)
 		if err != nil {
@@ -651,28 +715,81 @@ func decodeNodeRuntimeMetaBatchRPCRequest(body []byte) (nodeRuntimeMetaBatchRPCR
 		if slotID == 0 {
 			return nodeRuntimeMetaBatchRPCRequest{}, fmt.Errorf("metastore: node runtime metadata batch slot id is zero")
 		}
-		if _, dup := seenSlots[slotID]; dup {
-			return nodeRuntimeMetaBatchRPCRequest{}, fmt.Errorf("metastore: duplicate slot %d in node runtime metadata batch", slotID)
+		if seenSlots != nil {
+			if _, dup := seenSlots[slotID]; dup {
+				return nodeRuntimeMetaBatchRPCRequest{}, fmt.Errorf("metastore: duplicate slot %d in node runtime metadata batch", slotID)
+			}
+			seenSlots[slotID] = struct{}{}
+		} else {
+			for prev := 0; prev < g; prev++ {
+				if req.Groups[prev].SlotID == slotID {
+					return nodeRuntimeMetaBatchRPCRequest{}, fmt.Errorf("metastore: duplicate slot %d in node runtime metadata batch", slotID)
+				}
+			}
 		}
-		seenSlots[slotID] = struct{}{}
 		offset = next
 
-		keys, next, err := runtimeMetaReadChannelKeys(body, offset)
+		count, next, err := runtimeMetaReadUvarint(body, offset)
 		if err != nil {
 			return nodeRuntimeMetaBatchRPCRequest{}, err
 		}
 		offset = next
-		if len(keys) == 0 {
+		if count > runtimeMetaBatchMaxReads {
+			return nodeRuntimeMetaBatchRPCRequest{}, fmt.Errorf("%w: runtime metadata batch has %d reads, max %d", metadb.ErrInvalidArgument, count, runtimeMetaBatchMaxReads)
+		}
+		keysLen, err := runtimeMetaCollectionLen(count, len(body)-offset, "runtime meta keys")
+		if err != nil {
+			return nodeRuntimeMetaBatchRPCRequest{}, err
+		}
+		if keysLen == 0 {
 			return nodeRuntimeMetaBatchRPCRequest{}, fmt.Errorf("metastore: empty slot %d in node runtime metadata batch", slotID)
 		}
-		totalKeys += len(keys)
+		totalKeys += keysLen
 		if totalKeys > runtimeMetaBatchMaxReads {
 			return nodeRuntimeMetaBatchRPCRequest{}, fmt.Errorf("%w: node runtime metadata batch has %d reads, max %d", metadb.ErrInvalidArgument, totalKeys, runtimeMetaBatchMaxReads)
 		}
-		req.Groups[g] = nodeRuntimeMetaBatchSlotRequest{SlotID: slotID, Keys: keys}
+		startIdx := len(allKeys)
+		for i := 0; i < keysLen; i++ {
+			var (
+				chStart, chEnd int
+				chType         int64
+			)
+			_, chStart, chEnd, offset, err = runtimeMetaReadStringSpan(body, offset, "")
+			if err != nil {
+				return nodeRuntimeMetaBatchRPCRequest{}, err
+			}
+			if chType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+				return nodeRuntimeMetaBatchRPCRequest{}, err
+			}
+			keyIdx := len(allKeys)
+			allKeys = append(allKeys, metadb.ChannelKey{ChannelType: chType})
+			if chEnd > chStart {
+				patches = append(patches, keyStrPatch{keyIdx: keyIdx, start: chStart, end: chEnd})
+				totalBytes += chEnd - chStart
+			}
+		}
+		req.Groups[g].SlotID = slotID
+		ranges[g] = groupRange{start: startIdx, end: len(allKeys)}
 	}
 	if offset != len(body) {
 		return nodeRuntimeMetaBatchRPCRequest{}, fmt.Errorf("metastore: trailing node runtime metadata batch request bytes")
+	}
+	if len(patches) > 0 {
+		var sb strings.Builder
+		sb.Grow(totalBytes)
+		for _, p := range patches {
+			sb.Write(body[p.start:p.end])
+		}
+		packed := sb.String()
+		pos := 0
+		for _, p := range patches {
+			n := p.end - p.start
+			allKeys[p.keyIdx].ChannelID = packed[pos : pos+n]
+			pos += n
+		}
+	}
+	for g, rg := range ranges {
+		req.Groups[g].Keys = allKeys[rg.start:rg.end:rg.end]
 	}
 	return req, nil
 }

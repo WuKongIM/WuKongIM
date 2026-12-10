@@ -2,6 +2,7 @@ package meta
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/commit"
@@ -11,6 +12,14 @@ import (
 const (
 	channelCacheCapacity = 8192
 	fastHashSlotCount    = 256
+
+	// Per-HashSlot message-update emptiness tracker state bits (low 2 bits;
+	// high 62 bits hold a monotonic generation counter).
+	msgUpdateSlotStateMask    uint64 = 3
+	msgUpdateSlotStateUnknown uint64 = 0
+	msgUpdateSlotStateClean   uint64 = 1
+	msgUpdateSlotStateDirty   uint64 = 2
+	msgUpdateSlotGenStep      uint64 = 4
 )
 
 // MetaDB owns hash-slot-scoped metadata storage.
@@ -32,7 +41,12 @@ type MetaDB struct {
 
 	channelCache *channelReadCache
 	runtimeCache *runtimeReadCache
-	testLocked   []HashSlot
+	// msgUpdateSlotState tracks whether standard 0..255 HashSlots are proved
+	// empty of TableIDMessageUpdateHead rows, fenced by monotonic generations
+	// across mutations and snapshot/restore imports.
+	msgUpdateSlotState   [fastHashSlotCount]atomic.Uint64
+	msgUpdateImportCount atomic.Int32
+	testLocked           []HashSlot
 }
 
 // NewDB creates a MetaDB backed by engine.
@@ -169,4 +183,64 @@ func (db *MetaDB) channelCacheSize() int {
 		return 0
 	}
 	return db.channelCache.size()
+}
+
+// markMessageUpdateDirty atomically advances hashSlot's message-update
+// generation and marks it dirty before any message-update write commits.
+func (db *MetaDB) markMessageUpdateDirty(hashSlot HashSlot) {
+	if db == nil || int(hashSlot) >= len(db.msgUpdateSlotState) {
+		return
+	}
+	slot := &db.msgUpdateSlotState[hashSlot]
+	for {
+		old := slot.Load()
+		next := ((old &^ msgUpdateSlotStateMask) + msgUpdateSlotGenStep) | msgUpdateSlotStateDirty
+		if slot.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
+// resetMessageUpdateStates advances the generation and resets state to unknown
+// for hashSlots (or all standard slots when empty) so the next read re-probes.
+func (db *MetaDB) resetMessageUpdateStates(hashSlots []HashSlot) {
+	if db == nil {
+		return
+	}
+	resetOne := func(hs HashSlot) {
+		if int(hs) >= len(db.msgUpdateSlotState) {
+			return
+		}
+		slot := &db.msgUpdateSlotState[hs]
+		for {
+			old := slot.Load()
+			next := ((old &^ msgUpdateSlotStateMask) + msgUpdateSlotGenStep) | msgUpdateSlotStateUnknown
+			if slot.CompareAndSwap(old, next) {
+				return
+			}
+		}
+	}
+	if len(hashSlots) == 0 {
+		for i := 0; i < len(db.msgUpdateSlotState); i++ {
+			resetOne(HashSlot(i))
+		}
+		return
+	}
+	for _, hs := range hashSlots {
+		resetOne(hs)
+	}
+}
+
+// beginMessageUpdateImport fences concurrent empty-slot probes across snapshot
+// installation, restore, or hash-slot deletion, resetting state on entry and exit.
+func (db *MetaDB) beginMessageUpdateImport(hashSlots []HashSlot) func() {
+	if db == nil {
+		return func() {}
+	}
+	db.msgUpdateImportCount.Add(1)
+	db.resetMessageUpdateStates(hashSlots)
+	return func() {
+		db.resetMessageUpdateStates(hashSlots)
+		db.msgUpdateImportCount.Add(-1)
+	}
 }

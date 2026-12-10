@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
@@ -265,6 +266,26 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 	if localCount > 0 {
 		taskCount++
 	}
+	// Single-task fast path avoids allocating tasks slice and worker closure,
+	// keeping flatIndicesBuf and allSlotsBuf on the stack for local-only calls.
+	if taskCount == 1 {
+		switch {
+		case localCount > 0:
+			s.runLocalPermissionSlots(ctx, reads, allSlots[:localCount], readOnly, results)
+		case len(remoteBuckets) == 1:
+			b := remoteBuckets[0]
+			slots := allSlots[b.offset : b.offset+b.count]
+			if len(slots) == 1 {
+				s.runSingleRemotePermissionSlot(ctx, reads, slots[0], readOnly, results)
+			} else {
+				s.runNodeRemotePermissionSlots(ctx, reads, b.nodeID, slots, readOnly, results)
+			}
+		default:
+			s.runSingleRemotePermissionSlot(ctx, reads, allSlots[fallbackStart], readOnly, results)
+		}
+		return results
+	}
+
 	tasks := make([]permissionNodeTask, 0, taskCount)
 	if localCount > 0 {
 		tasks = append(tasks, permissionNodeTask{local: true, slots: allSlots[:localCount]})
@@ -276,7 +297,17 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 		pos := fallbackStart + i
 		tasks = append(tasks, permissionNodeTask{fallback: true, slots: allSlots[pos : pos+1]})
 	}
+	s.executePermissionMetadataNodeTasks(ctx, reads, tasks, readOnly, results)
+	return results
+}
 
+func (s *Store) executePermissionMetadataNodeTasks(
+	ctx context.Context,
+	reads []PermissionMetadataRead,
+	tasks []permissionNodeTask,
+	readOnly bool,
+	results []PermissionMetadataReadResult,
+) {
 	runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(tasks), func(taskIdx int) {
 		task := tasks[taskIdx]
 		if task.local {
@@ -290,7 +321,6 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 		}
 		s.runNodeRemotePermissionSlots(ctx, reads, task.nodeID, task.slots, readOnly, results)
 	})
-	return results
 }
 
 func (s *Store) runLocalPermissionSlots(
@@ -838,12 +868,45 @@ func decodeNodePermissionBatchRPCRequest(body []byte) (nodePermissionBatchRPCReq
 	req := nodePermissionBatchRPCRequest{
 		Groups: make([]nodePermissionBatchSlotRequest, groupCount),
 	}
-	totalReads := 0
-	var seenSlots map[uint64]struct{}
+	type groupRange struct {
+		start int
+		end   int
+	}
+	var (
+		rangesBuf [32]groupRange
+		ranges    []groupRange
+	)
+	if groupCount <= len(rangesBuf) {
+		ranges = rangesBuf[:groupCount]
+	} else {
+		ranges = make([]groupRange, groupCount)
+	}
+	estReads := len(body) / 16
+	if estReads < groupCount {
+		estReads = groupCount
+	}
+	if estReads > permissionBatchMaxReads {
+		estReads = permissionBatchMaxReads
+	}
+	allReads := make([]PermissionMetadataRead, 0, estReads)
+	type permStrPatch struct {
+		readIdx int
+		isUID   bool
+		start   int
+		end     int
+		sameAs  int // >=0 references an earlier patch's materialized span
+	}
+	var (
+		patchesBuf [256]permStrPatch
+		patches    = patchesBuf[:0]
+		totalBytes int
+		seenSlots  map[uint64]struct{}
+	)
 	if groupCount > 16 {
 		seenSlots = make(map[uint64]struct{}, groupCount)
 	}
-	var prevUID string
+	prevUIDStart, prevUIDEnd, prevUIDPatch := 0, 0, -1
+	totalReads := 0
 	for g := range req.Groups {
 		slotID, next, err := runtimeMetaReadUvarint(body, offset)
 		if err != nil {
@@ -882,30 +945,82 @@ func decodeNodePermissionBatchRPCRequest(body []byte) (nodePermissionBatchRPCReq
 		if totalReads > permissionBatchMaxReads {
 			return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: node permission batch has %d reads, max %d", totalReads, permissionBatchMaxReads)
 		}
-		reads := make([]PermissionMetadataRead, readCount)
-		for i := range reads {
+		startIdx := len(allReads)
+		for i := 0; i < readCount; i++ {
 			if offset >= len(body) {
 				return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: short node permission batch read kind")
 			}
-			reads[i].Kind = PermissionMetadataReadKind(body[offset])
+			var r PermissionMetadataRead
+			r.Kind = PermissionMetadataReadKind(body[offset])
 			offset++
-			if reads[i].ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+			var chStart, chEnd int
+			_, chStart, chEnd, offset, err = runtimeMetaReadStringSpan(body, offset, "")
+			if err != nil {
 				return nodePermissionBatchRPCRequest{}, err
 			}
-			if reads[i].ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+			if r.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
 				return nodePermissionBatchRPCRequest{}, err
 			}
-			if reads[i].UID, offset, err = runtimeMetaReadStringMatch(body, offset, prevUID); err != nil {
+			var uidStart, uidEnd int
+			_, uidStart, uidEnd, offset, err = runtimeMetaReadStringSpan(body, offset, "")
+			if err != nil {
 				return nodePermissionBatchRPCRequest{}, err
 			}
-			if reads[i].UID != "" {
-				prevUID = reads[i].UID
+			readIdx := len(allReads)
+			allReads = append(allReads, r)
+			if chEnd > chStart {
+				patches = append(patches, permStrPatch{readIdx: readIdx, start: chStart, end: chEnd, sameAs: -1})
+				totalBytes += chEnd - chStart
+			}
+			if uidEnd > uidStart {
+				if prevUIDPatch >= 0 && bytes.Equal(body[uidStart:uidEnd], body[prevUIDStart:prevUIDEnd]) {
+					patches = append(patches, permStrPatch{readIdx: readIdx, isUID: true, sameAs: prevUIDPatch})
+				} else {
+					prevUIDStart, prevUIDEnd, prevUIDPatch = uidStart, uidEnd, len(patches)
+					patches = append(patches, permStrPatch{readIdx: readIdx, isUID: true, start: uidStart, end: uidEnd, sameAs: -1})
+					totalBytes += uidEnd - uidStart
+				}
 			}
 		}
-		req.Groups[g] = nodePermissionBatchSlotRequest{SlotID: slotID, Reads: reads}
+		req.Groups[g].SlotID = slotID
+		ranges[g] = groupRange{start: startIdx, end: len(allReads)}
 	}
 	if offset != len(body) {
 		return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: trailing node permission batch request bytes")
+	}
+	if len(patches) > 0 {
+		var sb strings.Builder
+		sb.Grow(totalBytes)
+		var (
+			spanPosBuf [256]struct{ off, end int }
+			spanPos    []struct{ off, end int }
+		)
+		if len(patches) <= len(spanPosBuf) {
+			spanPos = spanPosBuf[:len(patches)]
+		} else {
+			spanPos = make([]struct{ off, end int }, len(patches))
+		}
+		for i, p := range patches {
+			if p.sameAs >= 0 {
+				spanPos[i] = spanPos[p.sameAs]
+				continue
+			}
+			off := sb.Len()
+			sb.Write(body[p.start:p.end])
+			spanPos[i] = struct{ off, end int }{off: off, end: sb.Len()}
+		}
+		packed := sb.String()
+		for i, p := range patches {
+			s := packed[spanPos[i].off:spanPos[i].end]
+			if p.isUID {
+				allReads[p.readIdx].UID = s
+			} else {
+				allReads[p.readIdx].ChannelID = s
+			}
+		}
+	}
+	for g, rg := range ranges {
+		req.Groups[g].Reads = allReads[rg.start:rg.end:rg.end]
 	}
 	return req, nil
 }

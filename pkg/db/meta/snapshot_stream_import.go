@@ -144,6 +144,8 @@ func (db *MetaDB) importHashSlotSnapshotReader(ctx context.Context, hashSlots []
 	}
 	unlock := db.lockHashSlots(normalized)
 	defer unlock()
+	finishMsgUpdateImport := db.beginMessageUpdateImport(normalized)
+	defer finishMsgUpdateImport()
 	deleteBatch := db.engine.NewBatch()
 	// Startup admission and the validated ownership set make these mutations
 	// Slot-scoped. Keep unrelated proofs; this Slot remains uncertified until
