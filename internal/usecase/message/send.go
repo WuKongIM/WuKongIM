@@ -65,10 +65,11 @@ type sendBatchPermissionGroup struct {
 }
 
 type sendBatchPermissionOutcome struct {
-	channelID           string
-	reason              Reason
-	err                 error
-	personDirectoryFact *PersonDirectoryChannelFact
+	channelID              string
+	reason                 Reason
+	err                    error
+	personDirectoryFactVal PersonDirectoryChannelFact
+	hasPersonDirectoryFact bool
 }
 
 type sendBatchPermissionDeadlineCohort struct {
@@ -112,6 +113,12 @@ type sendBatchEachSubmitter interface {
 	SendBatchEach([]SendBatchItem, func(int, SendBatchItemResult))
 }
 
+// singleBatchSubmitter optionally submits one item directly without requiring
+// callers to allocate a one-element batch slice or emitter closure.
+type singleBatchSubmitter interface {
+	SendOne(SendBatchItem) SendBatchItemResult
+}
+
 // Send checks send permissions and delegates one allowed command to the configured channel append submitter.
 func (a *App) Send(ctx context.Context, cmd SendCommand) (SendResult, error) {
 	if ctx == nil {
@@ -139,9 +146,9 @@ func (a *App) Send(ctx context.Context, cmd SendCommand) (SendResult, error) {
 	if reason != ReasonSuccess {
 		return SendResult{Reason: reason}, nil
 	}
-	fact := outcome.personDirectoryFact
-	if cmd.ChannelID != permissionChannelID || cmd.ChannelType != permissionChannelType {
-		fact = nil
+	var fact *PersonDirectoryChannelFact
+	if outcome.hasPersonDirectoryFact && cmd.ChannelID == permissionChannelID && cmd.ChannelType == permissionChannelType {
+		fact = &outcome.personDirectoryFactVal
 	}
 	if directoryErr, invariantErr := a.admitSinglePersonDirectory(ctx, &cmd, fact); directoryErr != nil || invariantErr != nil {
 		return SendResult{Reason: ReasonSystemError}, errors.Join(directoryErr, invariantErr)
@@ -249,7 +256,9 @@ func (a *App) sendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemR
 			prepared[i] = item
 			contexts[i] = itemCtx
 			allowedItems[i] = true
-			directoryFacts[i] = outcome.personDirectoryFact
+			if outcome.hasPersonDirectoryFact {
+				directoryFacts[i] = &permissionOutcomes[groupIndex].personDirectoryFactVal
+			}
 		}
 	}
 	permissionResult := sendBatchStageResultOK
@@ -403,10 +412,10 @@ func (a *App) sendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemR
 	return publication.finishPreparation(invariantErr)
 }
 
-// sendBatchEachOne preserves the batch permission, directory, and submitter
-// contracts without allocating the multi-session scheduling tables used by a
-// real batch.
-func (a *App) sendBatchEachOne(item SendBatchItem, emit func(int, SendBatchItemResult) error) error {
+// SendOne executes a single SendBatchItem through the same permission,
+// directory, hook, and submitter contracts as SendBatchEach without allocating
+// the multi-session scheduling tables or emitter closures used by a batch.
+func (a *App) SendOne(item SendBatchItem) (SendBatchItemResult, error) {
 	item, cancelDeadline := bindSendBatchItemDeadline(item)
 	defer cancelDeadline()
 	ctx := item.Context
@@ -424,25 +433,29 @@ func (a *App) sendBatchEachOne(item SendBatchItem, emit func(int, SendBatchItemR
 	a.observeSendBatchStage(sendBatchStagePermission, permissionResult, 1, permissionDuration)
 	recordPreparationAttempt(ctx, sendtrace.StageMessagePermissionBatch, permissionStartedAt, permissionDuration, permissionResult)
 	if outcome.err != nil || outcome.reason != ReasonSuccess {
-		return emit(0, SendBatchItemResult{
+		return SendBatchItemResult{
 			Result: SendResult{Reason: outcome.reason},
 			Err:    outcome.err,
-		})
+		}, nil
 	}
 	item.Command.ChannelID = outcome.channelID
 	if item.Command.ChannelType == channelTypeThread {
 		if rootReason, rootErr := a.validateThreadRootForSend(ctx, item.Command); rootErr != nil || rootReason != ReasonSuccess {
-			return emit(0, SendBatchItemResult{
+			return SendBatchItemResult{
 				Result: SendResult{Reason: rootReason},
 				Err:    rootErr,
-			})
+			}, nil
 		}
 	}
 
 	preAppendStartedAt := time.Now()
-	directoryErr, invariantErr := a.admitSinglePersonDirectory(ctx, &item.Command, outcome.personDirectoryFact)
+	var fact *PersonDirectoryChannelFact
+	if outcome.hasPersonDirectoryFact {
+		fact = &outcome.personDirectoryFactVal
+	}
+	directoryErr, invariantErr := a.admitSinglePersonDirectory(ctx, &item.Command, fact)
 	if directoryErr != nil {
-		return errors.Join(emit(0, SendBatchItemResult{Result: SendResult{Reason: ReasonSystemError}, Err: directoryErr}), invariantErr)
+		return SendBatchItemResult{Result: SendResult{Reason: ReasonSystemError}, Err: directoryErr}, invariantErr
 	}
 	cmd, reason, err := a.beforeSendHook(ctx, item.Command)
 	if err != nil || reason != ReasonSuccess {
@@ -453,7 +466,7 @@ func (a *App) sendBatchEachOne(item SendBatchItem, emit func(int, SendBatchItemR
 		preAppendDuration := time.Since(preAppendStartedAt)
 		a.observeSendBatchStage(sendBatchStagePreAppend, preAppendResult, 1, preAppendDuration)
 		recordPreparationAttempt(ctx, sendtrace.StageMessagePreAppend, preAppendStartedAt, preAppendDuration, preAppendResult)
-		return errors.Join(emit(0, SendBatchItemResult{Result: SendResult{Reason: reason}, Err: err}), invariantErr)
+		return SendBatchItemResult{Result: SendResult{Reason: reason}, Err: err}, invariantErr
 	}
 	item.Command = cmd
 	preAppendDuration := time.Since(preAppendStartedAt)
@@ -474,7 +487,19 @@ func (a *App) sendBatchEachOne(item SendBatchItem, emit func(int, SendBatchItemR
 		submitterResult = sendBatchStageResultErr
 	}
 	a.observeSendBatchStage(sendBatchStageSubmitter, submitterResult, 1, time.Since(submitterStartedAt))
-	return errors.Join(emit(0, result), invariantErr)
+	return result, invariantErr
+}
+
+// sendBatchEachOne preserves the batch permission, directory, and submitter
+// contracts without allocating the multi-session scheduling tables used by a
+// real batch.
+func (a *App) sendBatchEachOne(item SendBatchItem, emit func(int, SendBatchItemResult) error) error {
+	result, invariantErr := a.SendOne(item)
+	emitErr := emit(0, result)
+	if invariantErr == nil {
+		return emitErr
+	}
+	return errors.Join(emitErr, invariantErr)
 }
 
 func bindSendBatchItemDeadline(item SendBatchItem) (SendBatchItem, context.CancelFunc) {
@@ -497,7 +522,14 @@ func noopContextCancel() {}
 
 func (a *App) resolveSingleSendPermission(ctx context.Context, item SendBatchItem) sendBatchPermissionOutcome {
 	if a != nil && a.permissionBatch != nil {
-		return a.checkSendPermissionsBatch(ctx, []SendBatchItem{item}, []sendBatchPermissionGroup{{representative: 0}}, []int{0})[0]
+		var (
+			singleItem  = [1]SendBatchItem{item}
+			singleGroup = [1]sendBatchPermissionGroup{{representative: 0}}
+			singleIndex = [1]int{0}
+			singleOut   [1]sendBatchPermissionOutcome
+		)
+		a.checkSendPermissionsBatchInto(ctx, singleItem[:], singleGroup[:], singleIndex[:], singleOut[:])
+		return singleOut[0]
 	}
 	cmd, reason, err := a.checkSendPermission(ctx, item.Command)
 	return sendBatchPermissionOutcome{channelID: cmd.ChannelID, reason: reason, err: err}
@@ -553,6 +585,9 @@ func (a *App) admitSinglePersonDirectory(ctx context.Context, cmd *SendCommand, 
 func (a *App) submitSingleBatchItem(item SendBatchItem) (SendBatchItemResult, bool) {
 	if a == nil || a.submitter == nil {
 		return SendBatchItemResult{Err: ErrRouteNotReady}, false
+	}
+	if single, ok := a.submitter.(singleBatchSubmitter); ok {
+		return single.SendOne(item), false
 	}
 	items := []SendBatchItem{item}
 	if streaming, ok := a.submitter.(sendBatchEachSubmitter); ok {

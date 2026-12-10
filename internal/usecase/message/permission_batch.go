@@ -11,14 +11,29 @@ import (
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 )
 
+const permissionFactsInlineLimit = 8
+
 // permissionFacts exists for one sealed admission batch only. It evaluates the
 // same scalar policy without any network fallback or cross-request cache.
 type permissionFacts struct {
-	indexes map[PermissionRead]int
-	results []PermissionReadResult
+	inlineReads []PermissionRead
+	indexes     map[PermissionRead]int
+	results     []PermissionReadResult
 }
 
 func (f *permissionFacts) get(q PermissionRead) (PermissionReadResult, error) {
+	if f.indexes == nil {
+		for i := range f.inlineReads {
+			if f.inlineReads[i] == q {
+				if i >= len(f.results) {
+					return PermissionReadResult{}, fmt.Errorf("message: missing permission fact")
+				}
+				r := f.results[i]
+				return r, r.Err
+			}
+		}
+		return PermissionReadResult{}, fmt.Errorf("message: missing permission fact")
+	}
 	i, ok := f.indexes[q]
 	if !ok || i >= len(f.results) {
 		return PermissionReadResult{}, fmt.Errorf("message: missing permission fact")
@@ -56,20 +71,41 @@ func (f *permissionFacts) GetAgentGroupMemberAuthoritative(_ context.Context, id
 // checkSendPermissionsBatch collects user, source-Channel and auxiliary facts in
 // one plan, including mixed channel types and explicit-recipient commands.
 func (a *App) checkSendPermissionsBatch(ctx context.Context, items []SendBatchItem, groups []sendBatchPermissionGroup, indexes []int) []sendBatchPermissionOutcome {
+	out := make([]sendBatchPermissionOutcome, len(indexes))
+	a.checkSendPermissionsBatchInto(ctx, items, groups, indexes, out)
+	return out
+}
+
+func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBatchItem, groups []sendBatchPermissionGroup, indexes []int, out []sendBatchPermissionOutcome) {
 	const maxPlanGroups = 512 // at most seven facts per group (AgentGroup adds 1 member fact), below the 4096 fact cap
 	if len(indexes) > maxPlanGroups {
-		out := make([]sendBatchPermissionOutcome, 0, len(indexes))
 		for start := 0; start < len(indexes); start += maxPlanGroups {
-			out = append(out, a.checkSendPermissionsBatch(ctx, items, groups, indexes[start:min(start+maxPlanGroups, len(indexes))])...)
+			end := min(start+maxPlanGroups, len(indexes))
+			a.checkSendPermissionsBatchInto(ctx, items, groups, indexes[start:end], out[start:end])
 		}
-		return out
+		return
 	}
 	planStarted := a.permissionStart()
 	beforeCount := 0
 	reads := make([]PermissionRead, 0, len(indexes)*7)
-	facts := &permissionFacts{indexes: make(map[PermissionRead]int, len(indexes)*7)}
+	facts := &permissionFacts{}
 	add := func(q PermissionRead) {
 		beforeCount++
+		if facts.indexes == nil {
+			for i := range reads {
+				if reads[i] == q {
+					return
+				}
+			}
+			if len(reads) < permissionFactsInlineLimit {
+				reads = append(reads, q)
+				return
+			}
+			facts.indexes = make(map[PermissionRead]int, len(indexes)*7)
+			for i, existing := range reads {
+				facts.indexes[existing] = i
+			}
+		}
 		if _, ok := facts.indexes[q]; !ok {
 			facts.indexes[q] = len(reads)
 			reads = append(reads, q)
@@ -89,8 +125,15 @@ func (a *App) checkSendPermissionsBatch(ctx context.Context, items []SendBatchIt
 		add(PermissionRead{Kind: PermissionReadSubscriberHasAny, ChannelID: allow, ChannelType: int64(kind)})
 		member(allow, kind, uid)
 	}
-	out := make([]sendBatchPermissionOutcome, len(indexes))
-	sources := make([]string, len(indexes))
+	var (
+		sourceStack [permissionFactsInlineLimit]string
+		sources     []string
+	)
+	if len(indexes) <= len(sourceStack) {
+		sources = sourceStack[:len(indexes)]
+	} else {
+		sources = make([]string, len(indexes))
+	}
 	for i, index := range indexes {
 		cmd := items[groups[index].representative].Command
 		out[i].channelID = cmd.ChannelID
@@ -184,6 +227,7 @@ func (a *App) checkSendPermissionsBatch(ctx context.Context, items []SendBatchIt
 		}
 	}
 	ctx = attempts.WithContext(ctx)
+	facts.inlineReads = reads
 	facts.results = a.readPermissionFacts(ctx, reads)
 	if len(facts.results) != len(reads) {
 		err := fmt.Errorf("message: permission batch returned %d facts for %d reads", len(facts.results), len(reads))
@@ -191,7 +235,7 @@ func (a *App) checkSendPermissionsBatch(ctx context.Context, items []SendBatchIt
 			out[i].reason = ReasonSystemError
 			out[i].err = err
 		}
-		return out
+		return
 	}
 	evaluateStarted := a.permissionStart()
 	defer a.permissionStage("evaluate", "ok", evaluateStarted)
@@ -224,11 +268,11 @@ func (a *App) checkSendPermissionsBatch(ctx context.Context, items []SendBatchIt
 		if item.Command.ChannelType == channelTypePerson && sources[i] != "" {
 			r, e := facts.get(PermissionRead{Kind: PermissionReadChannel, ChannelID: sources[i], ChannelType: int64(channelTypePerson)})
 			if e == nil {
-				out[i].personDirectoryFact = &PersonDirectoryChannelFact{Found: r.Found, Channel: r.Channel, PersonDirectoryFence: r.PersonDirectoryFence}
+				out[i].personDirectoryFactVal = PersonDirectoryChannelFact{Found: r.Found, Channel: r.Channel, PersonDirectoryFence: r.PersonDirectoryFence}
+				out[i].hasPersonDirectoryFact = true
 			}
 		}
 	}
-	return out
 }
 
 // readPermissionFacts merges cache misses into the same fresh read as mandatory
@@ -238,11 +282,34 @@ func (a *App) readPermissionFacts(ctx context.Context, reads []PermissionRead) [
 	if !ok {
 		return a.permissionBatch.ReadPermissionsBatch(ctx, reads)
 	}
-	out := make([]PermissionReadResult, len(reads))
 	now := cache.now()
-	misses, indexes, generation := cache.readBatch(reads, out, now)
-	if len(misses) == 0 {
+	var (
+		indexesBuf []int
+		indexStack [permissionFactsInlineLimit]int
+	)
+	if len(reads) <= len(indexStack) {
+		indexesBuf = indexStack[:0]
+	} else {
+		indexesBuf = make([]int, 0, len(reads))
+	}
+	out, indexes, generation := cache.readBatchMissIndexes(reads, now, indexesBuf)
+	if len(indexes) == 0 {
+		if out == nil {
+			return make([]PermissionReadResult, len(reads))
+		}
 		return out
+	}
+	if len(indexes) == len(reads) {
+		fresh := a.permissionBatch.ReadPermissionsBatch(ctx, reads)
+		if len(fresh) != len(reads) {
+			return nil
+		}
+		cache.putBatch(reads, indexes, fresh, now.Add(cache.ttl), generation)
+		return fresh
+	}
+	misses := make([]PermissionRead, len(indexes))
+	for j, i := range indexes {
+		misses[j] = reads[i]
 	}
 	fresh := a.permissionBatch.ReadPermissionsBatch(ctx, misses)
 	if len(fresh) != len(misses) {

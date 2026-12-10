@@ -115,7 +115,7 @@ func (r *Reactor) startApplyMetaLoad(event Event) {
 	r.channels[key] = rc
 	if err := r.submitStoreLoad(context.Background(), meta.ID, fence); err != nil {
 		delete(r.channels, key)
-		r.completeStoreLoadFutures(rc.loading, Result{Err: err})
+		r.completeStoreLoadFutures(rc.loading, err)
 	}
 }
 
@@ -129,7 +129,7 @@ func (r *Reactor) handleApplyMetaToLoading(event Event, rc *runtimeChannel) {
 	}
 	loading := rc.loading
 	if loading == nil {
-		event.Future.Complete(Result{Err: ch.ErrChannelNotFound})
+		event.Future.CompleteErr(ch.ErrChannelNotFound)
 		return
 	}
 	if loading.kind == storeLoadColdActivation {
@@ -137,16 +137,16 @@ func (r *Reactor) handleApplyMetaToLoading(event Event, rc *runtimeChannel) {
 		return
 	}
 	if meta.Key != loading.key || meta.ID != loading.id {
-		event.Future.Complete(Result{Err: ch.ErrStaleMeta})
+		event.Future.CompleteErr(ch.ErrStaleMeta)
 		return
 	}
 	cmp := compareLoadingMetaFence(loading.meta, meta)
 	if cmp > 0 {
-		event.Future.Complete(Result{Err: ch.ErrStaleMeta})
+		event.Future.CompleteErr(ch.ErrStaleMeta)
 		return
 	}
 	if cmp < 0 {
-		r.completeStoreLoadFutures(loading, Result{Err: ch.ErrStaleMeta})
+		r.completeStoreLoadFutures(loading, ch.ErrStaleMeta)
 		loading.futures = nil
 		loading.meta = meta
 	}
@@ -156,17 +156,17 @@ func (r *Reactor) handleApplyMetaToLoading(event Event, rc *runtimeChannel) {
 // handleApplyMetaToColdActivation lets explicit authoritative metadata bypass an in-flight cold resolve without extending its deadline.
 func (r *Reactor) handleApplyMetaToColdActivation(event Event, rc *runtimeChannel, loading *storeLoadState, meta ch.Meta) {
 	if meta.Key != loading.key || meta.ID != loading.id {
-		event.Future.Complete(Result{Err: ch.ErrStaleMeta})
+		event.Future.CompleteErr(ch.ErrStaleMeta)
 		return
 	}
 	if loading.coldPhase == coldActivationStoreLoad {
 		cmp := compareLoadingMetaFence(loading.meta, meta)
 		if cmp > 0 {
-			event.Future.Complete(Result{Err: ch.ErrStaleMeta})
+			event.Future.CompleteErr(ch.ErrStaleMeta)
 			return
 		}
 		if cmp < 0 {
-			r.completeStoreLoadFutures(loading, Result{Err: ch.ErrStaleMeta})
+			r.completeStoreLoadFutures(loading, ch.ErrStaleMeta)
 			loading.meta = meta
 		}
 		loading.futures = append(loading.futures, event.Future)
@@ -215,12 +215,12 @@ func (r *Reactor) handleStoreLoadResult(result worker.Result) {
 			return
 		}
 		delete(r.channels, loading.key)
-		r.completeStoreLoadFutures(loading, Result{Err: result.Err})
+		r.completeStoreLoadFutures(loading, result.Err)
 		return
 	}
 	if result.StoreLoad == nil || result.StoreLoad.Store == nil {
 		delete(r.channels, loading.key)
-		r.completeStoreLoadFutures(loading, Result{Err: ch.ErrInvalidConfig})
+		r.completeStoreLoadFutures(loading, ch.ErrInvalidConfig)
 		return
 	}
 	switch loading.kind {
@@ -231,7 +231,7 @@ func (r *Reactor) handleStoreLoadResult(result worker.Result) {
 	default:
 		delete(r.channels, loading.key)
 		r.closeStoreAsync(loading.key, loading.generation, result.StoreLoad.Store)
-		r.completeStoreLoadFutures(loading, Result{Err: ch.ErrInvalidConfig})
+		r.completeStoreLoadFutures(loading, ch.ErrInvalidConfig)
 	}
 }
 
@@ -261,7 +261,7 @@ func (r *Reactor) completeApplyMetaStoreLoad(rc *runtimeChannel, loading *storeL
 			delete(r.channels, loading.key)
 		}
 		r.closeStoreAsync(loading.key, loading.generation, loaded.Store)
-		r.completeStoreLoadFutures(loading, Result{Err: decision.Err})
+		r.completeStoreLoadFutures(loading, decision.Err)
 		return
 	}
 	rc.state = state
@@ -279,28 +279,28 @@ func (r *Reactor) completeApplyMetaStoreLoad(rc *runtimeChannel, loading *storeL
 		futures := append([]*Future(nil), loading.futures...)
 		loading.futures = nil
 		if err := r.startQuorumInstall(rc, loading.meta, futures); err != nil {
-			r.completeFutures(futures, Result{Err: err})
+			r.completeFutures(futures, err)
 		}
 		return
 	}
-	r.completeStoreLoadFutures(loading, Result{})
+	r.completeStoreLoadFutures(loading, nil)
 }
 
-func (r *Reactor) completeFutures(futures []*Future, result Result) {
+func (r *Reactor) completeFutures(futures []*Future, err error) {
 	for _, future := range futures {
 		if future != nil {
-			future.Complete(result)
+			future.CompleteErr(err)
 		}
 	}
 }
 
-func (r *Reactor) completeStoreLoadFutures(loading *storeLoadState, result Result) {
+func (r *Reactor) completeStoreLoadFutures(loading *storeLoadState, err error) {
 	if loading == nil {
 		return
 	}
 	for _, future := range loading.futures {
 		if future != nil {
-			future.Complete(result)
+			future.CompleteErr(err)
 		}
 	}
 	loading.futures = nil
@@ -487,7 +487,7 @@ func (r *Reactor) releaseColdActivation(key ch.ChannelKey, rc *runtimeChannel, e
 		loading.cancel = nil
 	}
 	loading.context = nil
-	r.completeStoreLoadFutures(loading, Result{Err: err})
+	r.completeStoreLoadFutures(loading, err)
 	delete(r.channels, key)
 	r.observeActivationRejected(coldActivationRejectionReason(err))
 }
@@ -552,7 +552,7 @@ func (r *Reactor) clearFencedRuntimeWork(rc *runtimeChannel, err error) {
 	r.clearLookupCancelChannel(rc)
 	r.clearAppendCancelContexts(rc)
 	if rc != nil && rc.quorumInstall != nil {
-		r.completeFutures(rc.quorumInstall.futures, Result{Err: err})
+		r.completeFutures(rc.quorumInstall.futures, err)
 		rc.quorumInstall = nil
 	}
 }

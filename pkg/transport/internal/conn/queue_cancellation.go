@@ -154,21 +154,154 @@ func (r *inboundQueueContext) cancel() {
 	}
 }
 
-type budgetedInboundFinisher struct {
-	conn   *Conn
-	id     uint64
-	cancel context.CancelFunc
+const (
+	inboundBudgetActive   uint32 = 0
+	inboundBudgetCanceled uint32 = 1
+	inboundBudgetExpired  uint32 = 2
+)
+
+// budgetedInboundContext implements context.Context, rpc.QueueCancellationOwner,
+// and rpc.RequestFinisher for inbound requests with a positive caller budget.
+// It deliberately does not implement WatchQueueCancellation so deadline-aware
+// callers observe native deadline cancellation semantics while rpc.Service still
+// avoids eager Done() channels and context.AfterFunc registrations on the hot path.
+// Instances are never pooled.
+type budgetedInboundContext struct {
+	conn     *Conn
+	id       uint64
+	deadline time.Time
+
+	state atomic.Uint32
+	// mu serializes timer setup/stop, lazy stdCtx creation, and queue watcher
+	// attach/detach against cancellation or deadline expiry.
+	mu             sync.Mutex
+	timer          *time.Timer
+	stdCtx         context.Context
+	stdCancel      context.CancelFunc
+	queueWatcher   rpc.QueueCancelWatcher
+	watchInstalled bool
 }
 
-func (f *budgetedInboundFinisher) Finish() {
-	f.conn.inboundMu.Lock()
-	delete(f.conn.inboundRequests, f.id)
-	f.conn.inboundMu.Unlock()
-	f.cancel()
+func (r *budgetedInboundContext) Deadline() (time.Time, bool) { return r.deadline, true }
+
+func (r *budgetedInboundContext) Err() error {
+	switch r.state.Load() {
+	case inboundBudgetCanceled:
+		return context.Canceled
+	case inboundBudgetExpired:
+		return context.DeadlineExceeded
+	default:
+		return r.conn.ctx.Err()
+	}
+}
+
+func (r *budgetedInboundContext) Value(key any) any {
+	return r.conn.ctx.Value(key)
+}
+
+func (r *budgetedInboundContext) Done() <-chan struct{} {
+	if r.state.Load() != inboundBudgetActive || r.conn.ctx.Err() != nil {
+		return closedInboundDone
+	}
+	return r.standardContext().Done()
+}
+
+func (r *budgetedInboundContext) standardContext() context.Context {
+	r.mu.Lock()
+	if r.stdCtx == nil {
+		r.stdCtx, r.stdCancel = context.WithCancel(r.conn.ctx)
+		if r.state.Load() != inboundBudgetActive {
+			r.stdCancel()
+		}
+	}
+	ctx := r.stdCtx
+	r.mu.Unlock()
+	return ctx
+}
+
+func (r *budgetedInboundContext) startTimer(budget time.Duration) {
+	r.mu.Lock()
+	if r.state.Load() == inboundBudgetActive {
+		r.timer = time.AfterFunc(budget, r.expire)
+	}
+	r.mu.Unlock()
+}
+
+// InstallQueueWatcher installs the single queue owner's zero-allocation watcher.
+// Returns false if a watcher was already installed so callers fall back to AfterFunc.
+func (r *budgetedInboundContext) InstallQueueWatcher(w rpc.QueueCancelWatcher) bool {
+	if w == nil {
+		return false
+	}
+	r.mu.Lock()
+	if r.watchInstalled {
+		r.mu.Unlock()
+		return false
+	}
+	r.watchInstalled = true
+	if r.state.Load() != inboundBudgetActive || r.conn.ctx.Err() != nil {
+		r.mu.Unlock()
+		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskTransportRPCService, w.OnQueueContextCanceled)
+		return true
+	}
+	r.queueWatcher = w
+	r.mu.Unlock()
+	return true
+}
+
+// DetachQueueWatcher detaches the installed queue watcher if it has not fired.
+func (r *budgetedInboundContext) DetachQueueWatcher() bool {
+	r.mu.Lock()
+	pending := r.queueWatcher != nil
+	r.queueWatcher = nil
+	r.mu.Unlock()
+	return pending
+}
+
+// Finish removes this request from the connection's tracking table and cancels it.
+func (r *budgetedInboundContext) Finish() {
+	c := r.conn
+	c.inboundMu.Lock()
+	if cur, ok := c.inboundRequests[r.id]; ok && cur.budgetOwner == r {
+		delete(c.inboundRequests, r.id)
+	}
+	c.inboundMu.Unlock()
+	r.cancel()
+}
+
+func (r *budgetedInboundContext) cancel() {
+	r.terminate(inboundBudgetCanceled)
+}
+
+func (r *budgetedInboundContext) expire() {
+	r.terminate(inboundBudgetExpired)
+}
+
+func (r *budgetedInboundContext) terminate(target uint32) {
+	if !r.state.CompareAndSwap(inboundBudgetActive, target) {
+		return
+	}
+	r.mu.Lock()
+	timer := r.timer
+	r.timer = nil
+	stdCancel := r.stdCancel
+	w := r.queueWatcher
+	r.queueWatcher = nil
+	r.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+	if stdCancel != nil {
+		stdCancel()
+	}
+	if w != nil {
+		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskTransportRPCService, w.OnQueueContextCanceled)
+	}
 }
 
 var (
 	_ rpc.QueueCancellationOwner = (*inboundQueueContext)(nil)
 	_ rpc.RequestFinisher        = (*inboundQueueContext)(nil)
-	_ rpc.RequestFinisher        = (*budgetedInboundFinisher)(nil)
+	_ rpc.QueueCancellationOwner = (*budgetedInboundContext)(nil)
+	_ rpc.RequestFinisher        = (*budgetedInboundContext)(nil)
 )

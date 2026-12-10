@@ -93,13 +93,13 @@ func (r *Reactor) startQuorumInstall(rc *runtimeChannel, meta ch.Meta, futures [
 			rc.quorumInstall.futures = append(rc.quorumInstall.futures, futures...)
 			return nil
 		}
-		r.completeFutures(rc.quorumInstall.futures, Result{Err: ch.ErrStaleMeta})
+		r.completeFutures(rc.quorumInstall.futures, ch.ErrStaleMeta)
 		rc.quorumInstall = nil
 	}
 	if sameQuorumAuthority(rc.quorumAuthority, authority) {
 		rc.quorumReadReady = true
 		rc.state.CommitReady = !authority.WriteFence.Set()
-		r.completeFutures(futures, Result{})
+		r.completeFutures(futures, nil)
 		return nil
 	}
 	opID := r.nextOpID()
@@ -135,7 +135,7 @@ func (r *Reactor) handleQuorumInstallResult(result worker.Result) {
 	rc.quorumInstall = nil
 	if err != nil {
 		rc.state.CommitReady = false
-		r.completeFutures(pending.futures, Result{Err: err})
+		r.completeFutures(pending.futures, err)
 		return
 	}
 	installed := result.QuorumInstall.Installed
@@ -148,5 +148,5 @@ func (r *Reactor) handleQuorumInstallResult(result worker.Result) {
 	rc.state.CommitReady = !pending.authority.WriteFence.Set()
 	rc.lifecycle.version = max(rc.lifecycle.version, installed.LEO)
 	r.scheduleLifecycleFromState(rc, time.Now())
-	r.completeFutures(pending.futures, Result{})
+	r.completeFutures(pending.futures, nil)
 }

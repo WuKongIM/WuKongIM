@@ -139,47 +139,42 @@ func permissionCacheGet[K comparable, V any](c *permissionCache, values map[K]pe
 	return entry.value, entry.err, true, generation
 }
 
-// readBatch populates cached subscriber facts in out under a single shared RLock
-// and returns the remaining misses along with their positions and cache generation.
-func (c *permissionCache) readBatch(reads []PermissionRead, out []PermissionReadResult, now time.Time) ([]PermissionRead, []int, uint64) {
-	var (
-		misses  []PermissionRead
-		indexes []int
-	)
+// readBatchMissIndexes populates cached subscriber facts in out under a single
+// shared RLock and appends cache-miss positions to indexesBuf. The result slice
+// is allocated lazily only when at least one cache hit occurs.
+func (c *permissionCache) readBatchMissIndexes(reads []PermissionRead, now time.Time, indexesBuf []int) ([]PermissionReadResult, []int, uint64) {
+	var out []PermissionReadResult
+	indexes := indexesBuf[:0]
 	c.mu.RLock()
 	generation := c.generation
 	for i, q := range reads {
 		hit := false
+		var res PermissionReadResult
 		switch q.Kind {
 		case PermissionReadSubscriberContains:
 			entry, ok := c.contains[permissionCacheContainsKey{q.ChannelID, q.ChannelType, q.UID}]
 			if ok && now.Before(entry.expiresAt) {
-				out[i] = PermissionReadResult{Value: entry.value, Err: entry.err}
+				res = PermissionReadResult{Value: entry.value, Err: entry.err}
 				hit = true
 			}
 		case PermissionReadSubscriberHasAny:
 			entry, ok := c.hasAny[permissionCacheChannelKey{q.ChannelID, q.ChannelType}]
 			if ok && now.Before(entry.expiresAt) {
-				out[i] = PermissionReadResult{Value: entry.value, Err: entry.err}
+				res = PermissionReadResult{Value: entry.value, Err: entry.err}
 				hit = true
 			}
 		}
-		if !hit {
-			if misses == nil {
-				rem := len(reads) - i
-				capHint := rem/2 + 1
-				if capHint > rem {
-					capHint = rem
-				}
-				misses = make([]PermissionRead, 0, capHint)
-				indexes = make([]int, 0, capHint)
+		if hit {
+			if out == nil {
+				out = make([]PermissionReadResult, len(reads))
 			}
-			indexes = append(indexes, i)
-			misses = append(misses, q)
+			out[i] = res
+			continue
 		}
+		indexes = append(indexes, i)
 	}
 	c.mu.RUnlock()
-	return misses, indexes, generation
+	return out, indexes, generation
 }
 
 // putBatch writes cacheable batch misses under a single Lock, skipping the lock

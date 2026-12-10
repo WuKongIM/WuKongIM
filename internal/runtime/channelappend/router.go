@@ -176,11 +176,22 @@ func NewRouter(opts RouterOptions) *Router {
 
 // Send routes one send command through channel authority.
 func (r *Router) Send(ctx context.Context, cmd SendCommand) (SendResult, error) {
-	results := r.SendBatch([]SendBatchItem{{Context: ctx, Command: cmd}})
-	if len(results) == 0 {
-		return SendResult{}, nil
-	}
-	return results[0].Result, results[0].Err
+	result := r.SendOne(SendBatchItem{Context: ctx, Command: cmd})
+	return result.Result, result.Err
+}
+
+// SendOne routes a single send item through channel authority without
+// allocating batch scheduling slices.
+func (r *Router) SendOne(item SendBatchItem) SendBatchItemResult {
+	startedAt := time.Now()
+	result := r.sendSingle(item)
+	observeRouterGroup(r.observer, RouterObservation{
+		Path:     "batch",
+		Result:   resultClass(result),
+		Items:    1,
+		Duration: time.Since(startedAt),
+	})
+	return result
 }
 
 // SendBatch routes sends and returns item-aligned results.
@@ -197,6 +208,19 @@ func (r *Router) SendBatch(items []SendBatchItem) []SendBatchItemResult {
 // admitted group work before returning.
 func (r *Router) SendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemResult)) {
 	startedAt := time.Now()
+	if len(items) == 1 {
+		result := r.sendSingle(items[0])
+		if emit != nil {
+			emit(0, result)
+		}
+		observeRouterGroup(r.observer, RouterObservation{
+			Path:     "batch",
+			Result:   resultClass(result),
+			Items:    1,
+			Duration: time.Since(startedAt),
+		})
+		return
+	}
 	results := make([]SendBatchItemResult, len(items))
 	finalized := make([]bool, len(items))
 	submissionUnknown := make([]bool, len(items))
@@ -221,10 +245,6 @@ func (r *Router) SendBatchEach(items []SendBatchItem, emit func(int, SendBatchIt
 			Duration: time.Since(startedAt),
 		})
 	}()
-	if len(items) == 1 {
-		finalize(0, r.sendSingle(items[0]))
-		return
-	}
 	pending := make([]int, 0, len(items))
 	attempts := make([]int, len(items))
 	routeChannels := make([]ChannelID, len(items))
@@ -742,7 +762,7 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 		path = "pre_route"
 		return finish(SendBatchItemResult{Err: err})
 	}
-	ctx, cancel := routerAllItemsContext([]SendBatchItem{item})
+	ctx, cancel := routerSingleItemContext(item)
 	defer cancel()
 	admissionStarted := time.Now()
 	acquired := r.acquireGroup(ctx)
@@ -1146,11 +1166,7 @@ func routerAllItemsContext(items []SendBatchItem) (context.Context, context.Canc
 		return ctx, cancel
 	}
 	if len(items) == 1 {
-		base := routerItemContext(items[0])
-		if deadline, ok := routerItemDeadline(items[0]); ok {
-			return context.WithDeadline(base, deadline)
-		}
-		return context.WithCancel(base)
+		return routerSingleItemContext(items[0])
 	}
 	for _, item := range items {
 		if !routerItemHasTerminalSignal(item) {
@@ -1164,6 +1180,19 @@ func routerAllItemsContext(items []SendBatchItem) (context.Context, context.Canc
 		cancel()
 	}
 }
+
+func routerSingleItemContext(item SendBatchItem) (context.Context, context.CancelFunc) {
+	base := routerItemContext(item)
+	if deadline, ok := routerItemDeadline(item); ok {
+		if current, hasDeadline := base.Deadline(); hasDeadline && !deadline.Before(current) {
+			return base, noopRouterCancel
+		}
+		return context.WithDeadline(base, deadline)
+	}
+	return base, noopRouterCancel
+}
+
+func noopRouterCancel() {}
 
 func routerPendingWakeSignal(items []SendBatchItem, pending []int) (<-chan struct{}, func()) {
 	wake := make(chan struct{})

@@ -117,6 +117,17 @@ func (t *Table) RouteAuthorities(keys []string) ([]AuthorityRoute, error) {
 	return routes, nil
 }
 
+// RouteAuthorityKey routes a single key through this immutable table snapshot
+// without allocating a batch result slice.
+func (t *Table) RouteAuthorityKey(key string) (AuthorityRoute, uint16, error) {
+	if t == nil {
+		return AuthorityRoute{}, 0, ErrRouteNotReady
+	}
+	hashSlot := HashSlotForKey(key, t.HashSlotCount)
+	route, err := t.routeAuthorityHashSlot(hashSlot)
+	return route, hashSlot, err
+}
+
 // RouteAuthoritiesPartial routes keys through this immutable table snapshot
 // and keeps key-specific failures aligned with the input order.
 func (t *Table) RouteAuthoritiesPartial(keys []string) ([]AuthorityRouteResult, error) {

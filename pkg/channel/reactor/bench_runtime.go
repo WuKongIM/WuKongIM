@@ -329,7 +329,7 @@ func (r *Reactor) handleRuntimeEvict(event Event) {
 				rc.loading.cancel = nil
 			}
 			r.due.remove(dueColdActivation, key)
-			r.completeStoreLoadFutures(rc.loading, Result{Err: ch.ErrClosed})
+			r.completeStoreLoadFutures(rc.loading, ch.ErrClosed)
 			delete(r.channels, key)
 			result.Evicted++
 			continue
