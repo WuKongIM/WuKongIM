@@ -103,9 +103,6 @@ func (a *recordSlabArena) alloc(n int) []ch.Record {
 		if size < n {
 			size = n
 		}
-		if size < 16 {
-			size = 16
-		}
 		a.buf = make([]ch.Record, size)
 	}
 	out := a.buf[:n:n]
@@ -255,6 +252,7 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 		}
 		switch item.Kind {
 		case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
+			c.recArena.hint = count - index
 			if reqs == nil {
 				reqs = make([]ReplicateRequest, 0, count)
 			}
