@@ -269,6 +269,13 @@ func stepWithTimeout(ctx context.Context, stepper raftStepper, msg raftpb.Messag
 	if timeout <= 0 {
 		return stepper.Step(ctx, msg)
 	}
+	if tryStepper, ok := stepper.(interface {
+		TryStep(context.Context, raftpb.Message) (bool, error)
+	}); ok {
+		if done, err := tryStepper.TryStep(ctx, msg); done {
+			return err
+		}
+	}
 	stepCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	err := stepper.Step(stepCtx, msg)

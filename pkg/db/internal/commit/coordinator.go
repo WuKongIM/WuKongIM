@@ -5,6 +5,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
@@ -188,13 +189,24 @@ type Coordinator struct {
 	closeOnce sync.Once
 	acceptMu  sync.RWMutex
 	closed    bool
+
+	// collectBuf and flushTimer are owned exclusively by the single run() loop.
+	collectBuf []pendingRequest
+	flushTimer *time.Timer
+}
+
+// pendingRequestState consolidates per-submission synchronization state into
+// one heap allocation instead of separate sync.Once pointers and release closures.
+type pendingRequestState struct {
+	queueSlots chan struct{}
+	finalized  atomic.Bool
+	slotFreed  atomic.Bool
 }
 
 type pendingRequest struct {
 	Request
 	done             chan SubmitResult
-	finalizeOnce     *sync.Once
-	queueSlotOnce    *sync.Once
+	state            *pendingRequestState
 	releaseQueueSlot func()
 	// trace is optional fixed observation state shared by every copy of this receipt.
 	trace *requestTrace
@@ -313,7 +325,7 @@ func (c *Coordinator) submitResult(ctx context.Context, pending pendingRequest) 
 	}
 	select {
 	case c.queueSlots <- struct{}{}:
-		pending.releaseQueueSlot = func() { <-c.queueSlots }
+		pending.state.queueSlots = c.queueSlots
 	case <-ctx.Done():
 		c.acceptMu.RUnlock()
 		result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ctx.Err()}
@@ -362,41 +374,46 @@ func (c *Coordinator) submitResult(ctx context.Context, pending pendingRequest) 
 
 func newPendingRequest(req Request) pendingRequest {
 	return pendingRequest{
-		Request:       req,
-		done:          make(chan SubmitResult, 1),
-		finalizeOnce:  &sync.Once{},
-		queueSlotOnce: &sync.Once{},
+		Request: req,
+		done:    make(chan SubmitResult, 1),
+		state:   &pendingRequestState{},
 	}
 }
 
 func (r pendingRequest) complete(result SubmitResult) {
-	r.finalizeOnce.Do(func() {
-		r.trace.finish(commitTraceResult(result.Err))
-		r.releaseQueued()
-		if attempt, observed := r.trace.currentCohort(); observed {
-			if r.Finalize != nil {
-				attempt.StartFinalize(time.Now())
-				r.Finalize()
-				attempt.EndFinalize(time.Now())
-			} else {
-				attempt.EndTerminalWithoutFinalize(time.Now())
-			}
-		} else if r.Finalize != nil {
+	if r.state != nil && !r.state.finalized.CompareAndSwap(false, true) {
+		return
+	}
+	r.trace.finish(commitTraceResult(result.Err))
+	r.releaseQueued()
+	if attempt, observed := r.trace.currentCohort(); observed {
+		if r.Finalize != nil {
+			attempt.StartFinalize(time.Now())
 			r.Finalize()
+			attempt.EndFinalize(time.Now())
+		} else {
+			attempt.EndTerminalWithoutFinalize(time.Now())
 		}
-		r.done <- result
-	})
+	} else if r.Finalize != nil {
+		r.Finalize()
+	}
+	r.done <- result
 }
 
 func (r pendingRequest) releaseQueued() {
-	if r.queueSlotOnce == nil {
+	if r.state == nil {
 		return
 	}
-	r.queueSlotOnce.Do(func() {
-		if r.releaseQueueSlot != nil {
+	if r.state.queueSlots == nil && r.releaseQueueSlot == nil {
+		return
+	}
+	if r.state.slotFreed.CompareAndSwap(false, true) {
+		if r.state.queueSlots != nil {
+			<-r.state.queueSlots
+		} else if r.releaseQueueSlot != nil {
 			r.releaseQueueSlot()
 		}
-	})
+	}
 }
 
 // Close stops the coordinator and fails work that was not committed.
@@ -425,7 +442,14 @@ func (c *Coordinator) Close() {
 }
 
 func (c *Coordinator) run() {
-	defer close(c.doneCh)
+	defer func() {
+		if c.flushTimer != nil {
+			c.flushTimer.Stop()
+		}
+		clear(c.collectBuf)
+		c.collectBuf = nil
+		close(c.doneCh)
+	}()
 	for {
 		req, ok := c.nextRequest()
 		if !ok {
@@ -438,6 +462,13 @@ func (c *Coordinator) run() {
 		// cannot leave its pre-collection depth as the terminal gauge.
 		c.observeQueueDepth()
 		c.commit(batch, time.Since(collectStarted))
+		clear(batch.requests)
+		maxRetained := max(64, c.cfg.MaxRequests)
+		if cap(batch.requests) <= maxRetained {
+			c.collectBuf = batch.requests[:0]
+		} else {
+			c.collectBuf = nil
+		}
 	}
 }
 
@@ -473,7 +504,7 @@ func (c *Coordinator) nextRequest() (pendingRequest, bool) {
 }
 
 func (c *Coordinator) collect(first pendingRequest) requestBatch {
-	batch := requestBatch{requests: []pendingRequest{first}}
+	batch := requestBatch{requests: append(c.collectBuf[:0], first)}
 	if c.limitReached(batch) {
 		return batch
 	}
@@ -501,13 +532,33 @@ func (c *Coordinator) collect(first pendingRequest) requestBatch {
 		}
 	}
 
-	timer := time.NewTimer(c.cfg.FlushWindow)
-	defer timer.Stop()
+	timer := c.flushTimer
+	if timer == nil {
+		timer = time.NewTimer(c.cfg.FlushWindow)
+		c.flushTimer = timer
+	} else {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(c.cfg.FlushWindow)
+	}
+	stopFlush := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
 	for {
 		select {
 		case <-timer.C:
 			return c.collectQueuedSnapshot(batch)
 		case <-c.stopCh:
+			stopFlush()
 			batch.closed = true
 			return batch
 		default:
@@ -515,12 +566,14 @@ func (c *Coordinator) collect(first pendingRequest) requestBatch {
 		c.drainIncoming()
 		if req, ok := c.popPending(false); ok {
 			if c.wouldExceed(batch, req) {
+				stopFlush()
 				c.requeueFront(req)
 				return batch
 			}
 			req.enterBatch()
 			batch.requests = append(batch.requests, req)
 			if c.limitReached(batch) {
+				stopFlush()
 				return batch
 			}
 			continue
@@ -531,6 +584,7 @@ func (c *Coordinator) collect(first pendingRequest) requestBatch {
 		case <-timer.C:
 			return c.collectQueuedSnapshot(batch)
 		case <-c.stopCh:
+			stopFlush()
 			batch.closed = true
 			return batch
 		}
@@ -750,6 +804,7 @@ func (c *Coordinator) popPending(fair bool) (pendingRequest, bool) {
 	if preferHigh {
 		req := c.pendingHigh[0]
 		copy(c.pendingHigh, c.pendingHigh[1:])
+		c.pendingHigh[len(c.pendingHigh)-1] = pendingRequest{}
 		c.pendingHigh = c.pendingHigh[:len(c.pendingHigh)-1]
 		if fair {
 			c.consecutiveHigh++
@@ -759,6 +814,7 @@ func (c *Coordinator) popPending(fair bool) (pendingRequest, bool) {
 	if len(c.pendingNormal) > 0 {
 		req := c.pendingNormal[0]
 		copy(c.pendingNormal, c.pendingNormal[1:])
+		c.pendingNormal[len(c.pendingNormal)-1] = pendingRequest{}
 		c.pendingNormal = c.pendingNormal[:len(c.pendingNormal)-1]
 		if fair {
 			c.consecutiveHigh = 0

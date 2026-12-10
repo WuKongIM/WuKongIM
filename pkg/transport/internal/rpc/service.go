@@ -353,6 +353,12 @@ func (s *Service) Stop() {
 
 func (s *Service) pump() {
 	defer s.pumpWG.Done()
+	var retryTimer *time.Timer
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
 	for {
 		if !s.acquireToken() {
 			return
@@ -376,7 +382,7 @@ func (s *Service) pump() {
 			if err == nil {
 				break
 			}
-			if errors.Is(err, core.ErrBusy) && s.waitSubmitRetry() {
+			if errors.Is(err, core.ErrBusy) && s.waitSubmitRetry(&retryTimer) {
 				continue
 			}
 			if errors.Is(err, core.ErrBusy) {
@@ -409,11 +415,28 @@ func (s *Service) releaseToken() {
 	}
 }
 
-func (s *Service) waitSubmitRetry() bool {
-	timer := time.NewTimer(serviceSubmitRetryDelay)
-	defer timer.Stop()
+func (s *Service) waitSubmitRetry(timerPtr **time.Timer) bool {
+	timer := *timerPtr
+	if timer == nil {
+		timer = time.NewTimer(serviceSubmitRetryDelay)
+		*timerPtr = timer
+	} else {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(serviceSubmitRetryDelay)
+	}
 	select {
 	case <-s.ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
 		return false
 	case <-timer.C:
 		return true
@@ -447,23 +470,31 @@ func (s *Service) handle(req Request) error {
 	if s.opts.CancelRunningFor != nil {
 		cancelRunning = s.opts.CancelRunningFor(req.Payload.Bytes())
 	}
-	ctx := s.ctx
+	var (
+		ctx     context.Context
+		execCtx *serviceExecContext
+	)
 	if cancelRunning {
-		ctx = req.Context
-	}
-	ctx = rpctrace.Copy(ctx, req.Context)
-	cancel := func() {}
-	if s.opts.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, s.opts.Timeout)
-	} else if cancelRunning && req.Context != s.ctx {
-		ctx, cancel = context.WithCancel(ctx)
-	}
-	defer cancel()
-	// The execution context already has a cancel function. Reuse it to link
-	// service shutdown instead of adding a second cancellation context.
-	if cancelRunning && req.Context != s.ctx {
-		stopService := context.AfterFunc(s.ctx, cancel)
-		defer stopService()
+		var serviceCtx context.Context
+		if req.Context != s.ctx {
+			serviceCtx = s.ctx
+		}
+		if s.opts.Timeout > 0 || serviceCtx != nil {
+			execCtx = newServiceExecContext(req.Context, serviceCtx, s.opts.Timeout)
+			ctx = execCtx
+			defer execCtx.finish()
+		} else {
+			ctx = req.Context
+		}
+	} else {
+		parent := rpctrace.Copy(s.ctx, req.Context)
+		if s.opts.Timeout > 0 {
+			execCtx = newServiceExecContext(parent, nil, s.opts.Timeout)
+			ctx = execCtx
+			defer execCtx.finish()
+		} else {
+			ctx = parent
+		}
 	}
 
 	if req.entry != nil && s.observer != nil {

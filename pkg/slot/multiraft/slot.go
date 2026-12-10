@@ -63,10 +63,12 @@ type slot struct {
 	controlWorkBuf []controlAction
 	// activeControls borrows the owner's immutable batch until release. Under
 	// mu, terminal paths can resolve Futures across the queue/submitted handoff.
-	activeControls     []controlAction
-	submittedProposals []*future
-	submittedConfigs   []*future
-	pendingProposals   map[uint64]trackedFuture
+	activeControls         []controlAction
+	submittedProposals     []*future
+	submittedProposalsBase []*future
+	submittedConfigs       []*future
+	submittedConfigsBase   []*future
+	pendingProposals       map[uint64]trackedFuture
 	// pendingReads and readSequence are guarded by mu; only the Raft worker issues requests.
 	pendingReads map[string]*readBarrierRequest
 	readSequence uint64
@@ -862,8 +864,14 @@ func (g *slot) publishSubmittedFuture(fut *future, config bool) {
 	if err == nil {
 		if config {
 			g.submittedConfigs = append(g.submittedConfigs, fut)
+			if cap(g.submittedConfigs) > cap(g.submittedConfigsBase) && cap(g.submittedConfigs) <= 64 {
+				g.submittedConfigsBase = g.submittedConfigs[:0]
+			}
 		} else {
 			g.submittedProposals = append(g.submittedProposals, fut)
+			if cap(g.submittedProposals) > cap(g.submittedProposalsBase) && cap(g.submittedProposals) <= 64 {
+				g.submittedProposalsBase = g.submittedProposals[:0]
+			}
 		}
 	}
 	g.mu.Unlock()
@@ -2356,13 +2364,13 @@ func (g *slot) trackReadyEntries(entries []raftpb.Entry) {
 			if g.pendingProposals == nil {
 				g.pendingProposals = make(map[uint64]trackedFuture)
 			}
-			g.submittedProposals[0].trackedAt = time.Now()
+			fut := g.submittedProposals[0]
+			fut.trackedAt = time.Now()
 			g.pendingProposals[entry.Index] = trackedFuture{
-				future: g.submittedProposals[0],
+				future: fut,
 				term:   entry.Term,
 			}
-			g.submittedProposals[0] = nil
-			g.submittedProposals = g.submittedProposals[1:]
+			g.submittedProposals = popSubmittedFuture(g.submittedProposals, &g.submittedProposalsBase)
 		case raftpb.EntryConfChange, raftpb.EntryConfChangeV2:
 			if len(g.submittedConfigs) == 0 {
 				continue
@@ -2374,10 +2382,27 @@ func (g *slot) trackReadyEntries(entries []raftpb.Entry) {
 				future: g.submittedConfigs[0],
 				term:   entry.Term,
 			}
-			g.submittedConfigs[0] = nil
-			g.submittedConfigs = g.submittedConfigs[1:]
+			g.submittedConfigs = popSubmittedFuture(g.submittedConfigs, &g.submittedConfigsBase)
 		}
 	}
+}
+
+// popSubmittedFuture clears the consumed head slot immediately (preserving zero
+// retention in the backing slice) and reclaims the bounded base backing slice
+// once the queue drains so steady-state proposals avoid reallocations.
+func popSubmittedFuture(q []*future, base *[]*future) []*future {
+	if len(q) == 0 {
+		return q
+	}
+	q[0] = nil
+	if len(q) > 1 {
+		return q[1:]
+	}
+	if cap(*base) > 0 && cap(*base) <= 64 {
+		return (*base)[:0]
+	}
+	*base = nil
+	return q[:0]
 }
 
 func (g *slot) resolveProposal(index, term uint64, result Result, err error) {
@@ -2468,7 +2493,9 @@ func (g *slot) failPendingLocked(err error) []futureCompletion {
 		delete(g.pendingConfigs, index)
 	}
 	g.submittedProposals = nil
+	g.submittedProposalsBase = nil
 	g.submittedConfigs = nil
+	g.submittedConfigsBase = nil
 	return completions
 }
 
@@ -2503,7 +2530,9 @@ func (g *slot) failLeadershipDependentLocked(err error) []futureCompletion {
 		delete(g.pendingConfigs, index)
 	}
 	g.submittedProposals = nil
+	g.submittedProposalsBase = nil
 	g.submittedConfigs = nil
+	g.submittedConfigsBase = nil
 	return completions
 }
 

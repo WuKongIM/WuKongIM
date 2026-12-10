@@ -122,8 +122,7 @@ func encodeSystemPrefix(hashSlot HashSlot, systemID uint16) []byte {
 	return appendSystemPrefix(dst, hashSlot, systemID)
 }
 
-func encodeSlotAppliedIndexKey(slotID uint64) []byte {
-	dst := make([]byte, 0, 17)
+func appendSlotAppliedIndexKey(dst []byte, slotID uint64) []byte {
 	dst = append(dst,
 		byte(keycodec.DomainMeta),
 		byte(keycodec.PartitionGlobal),
@@ -133,6 +132,37 @@ func encodeSlotAppliedIndexKey(slotID uint64) []byte {
 		byte(systemIDSlotApplied),
 	)
 	return keycodec.AppendUint64(dst, slotID)
+}
+
+func encodeSlotAppliedIndexKey(slotID uint64) []byte {
+	return appendSlotAppliedIndexKey(make([]byte, 0, 17), slotID)
+}
+
+func appendSlotRestorePendingKey(dst []byte, slotID uint64) []byte {
+	dst = append(dst,
+		byte(keycodec.DomainMeta),
+		byte(keycodec.PartitionGlobal),
+		byte(keycodec.SpaceSystem),
+		0, 0, 0, 0,
+		byte(systemIDSlotRestorePending>>8),
+		byte(systemIDSlotRestorePending),
+	)
+	return keycodec.AppendUint64(dst, slotID)
+}
+
+func appendSubscriberSequenceKey(dst []byte, slot HashSlot) []byte {
+	return append(dst,
+		byte(keycodec.DomainMeta),
+		byte(keycodec.PartitionHashSlot),
+		byte(slot>>8),
+		byte(slot),
+		byte(keycodec.SpaceSystem),
+		byte(TableIDSubscriber>>24),
+		byte(TableIDSubscriber>>16),
+		byte(TableIDSubscriber>>8),
+		byte(TableIDSubscriber),
+		0, 1,
+	)
 }
 
 func appendUserRowKey(dst []byte, hashSlot HashSlot, uid string, familyID uint16) []byte {

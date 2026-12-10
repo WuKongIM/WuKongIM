@@ -539,7 +539,15 @@ func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabi
 		item.queuePhase.End(rpctrace.ResultOK)
 		observeReplicationStage(l.observer, stageQuorumLocalQueue, nil, batchStartedAt.Sub(item.submittedAt))
 	}
-	mutations := make([]Mutation, len(items))
+	var (
+		mutationsStack [8]Mutation
+		mutations      []Mutation
+	)
+	if len(items) <= len(mutationsStack) {
+		mutations = mutationsStack[:len(items)]
+	} else {
+		mutations = make([]Mutation, len(items))
+	}
 	for index, item := range items {
 		proposal := item.proposal
 		mutations[index] = Mutation{

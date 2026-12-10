@@ -1,7 +1,7 @@
 package meta
 
 import (
-	"sort"
+	"slices"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 )
@@ -34,15 +34,11 @@ func orderedHashSlots(hashSlots []HashSlot) []HashSlot {
 	if len(hashSlots) == 0 {
 		return nil
 	}
-	seen := make(map[HashSlot]struct{}, len(hashSlots))
-	ordered := make([]HashSlot, 0, len(hashSlots))
-	for _, hashSlot := range hashSlots {
-		if _, ok := seen[hashSlot]; ok {
-			continue
-		}
-		seen[hashSlot] = struct{}{}
-		ordered = append(ordered, hashSlot)
+	if len(hashSlots) == 1 {
+		return []HashSlot{hashSlots[0]}
 	}
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
-	return ordered
+	ordered := make([]HashSlot, len(hashSlots))
+	copy(ordered, hashSlots)
+	slices.Sort(ordered)
+	return slices.Compact(ordered)
 }
