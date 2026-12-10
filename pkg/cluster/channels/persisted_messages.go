@@ -83,29 +83,45 @@ func (s *Service) readSelectedMessageBatch(ctx context.Context, requests []Commi
 		return s.readLocalCommittedBatch(ctx, requests)
 	}
 	results := make([]CommittedReadResult, len(requests))
+	s.readPersistedMessageBatchInto(ctx, requests, results, nil)
+	return results
+}
+
+// readPersistedMessageBatchInto writes persisted recent-message results directly
+// into dst (indexed by indexes when non-nil) under the shared serving-node
+// admission slot without allocating an intermediate result slice.
+func (s *Service) readPersistedMessageBatchInto(ctx context.Context, requests []CommittedReadRequest, dst []CommittedReadResult, indexes []int) {
 	if len(requests) == 0 {
-		return results
+		return
 	}
 	outcome := "ok"
-	fail := func(err error) []CommittedReadResult {
-		outcome = "error"
-		for i := range results {
-			results[i] = CommittedReadResult{Err: err}
+	targetAt := func(i int) int {
+		if indexes != nil {
+			return indexes[i]
 		}
-		return results
+		return i
+	}
+	fail := func(err error) {
+		outcome = "error"
+		for i := range requests {
+			dst[targetAt(i)] = CommittedReadResult{Err: err}
+		}
 	}
 	if err := ctx.Err(); err != nil {
-		return fail(err)
+		fail(err)
+		return
 	}
 	started, admitted := s.beginPersistedRead("recents")
 	if !admitted {
-		return fail(ch.ErrBackpressured)
+		fail(ch.ErrBackpressured)
+		return
 	}
 	defer func() { s.endPersistedRead("recents", outcome, len(requests), started) }()
 	for _, req := range requests {
 		q := req.Request
 		if q.MessageID != 0 || q.ClientMsgNo != "" || q.Limit <= 0 || q.Limit > 1024 || q.MaxBytes <= 0 || q.MaxBytes > 1<<20 {
-			return fail(ch.ErrInvalidConfig)
+			fail(ch.ErrInvalidConfig)
+			return
 		}
 	}
 	if batchReader, ok := s.store.(channelstore.PersistedMessageBatchReader); ok {
@@ -127,12 +143,13 @@ func (s *Service) readSelectedMessageBatch(ctx context.Context, requests []Commi
 			if ctx.Err() == nil && errors.Is(err, ch.ErrChannelNotFound) {
 				err = ch.ErrNotReady
 			}
-			return fail(err)
+			fail(err)
+			return
 		}
 		if budgetExceeded {
-			failed := fail(ch.ErrBackpressured)
+			fail(ch.ErrBackpressured)
 			outcome = "byte_budget"
-			return failed
+			return
 		}
 		used := 0
 		for i, req := range requests {
@@ -150,7 +167,8 @@ func (s *Service) readSelectedMessageBatch(ctx context.Context, requests []Commi
 				}
 			default:
 				if err := ctx.Err(); err != nil {
-					return fail(err)
+					fail(err)
+					return
 				}
 				readRes, readErr = s.readStoredMessages(ctx, req.CommittedRead, req.RetentionThroughSeq, req.ExpectedMinISR, 0, false, true)
 			}
@@ -160,39 +178,41 @@ func (s *Service) readSelectedMessageBatch(ctx context.Context, requests []Commi
 					readErr = ch.ErrNotReady
 				}
 			}
-			results[i].Read = readRes
-			results[i].Err = readErr
-			for _, msg := range results[i].Read.Messages {
+			target := targetAt(i)
+			dst[target].Read = readRes
+			dst[target].Err = readErr
+			for _, msg := range dst[target].Read.Messages {
 				used += len(msg.Payload) + len(msg.PublicationMetadata)
 				if used > persistedMessageBatchBytes {
-					failed := fail(ch.ErrBackpressured)
+					fail(ch.ErrBackpressured)
 					outcome = "byte_budget"
-					return failed
+					return
 				}
 			}
 		}
-		return results
+		return
 	}
 	used := 0
 	for i, req := range requests {
 		if err := ctx.Err(); err != nil {
-			return fail(err)
+			fail(err)
+			return
 		}
-		results[i].Read, results[i].Err = s.readStoredMessages(ctx, req.CommittedRead, req.RetentionThroughSeq, req.ExpectedMinISR, 0, false, true)
-		if results[i].Err != nil {
+		target := targetAt(i)
+		dst[target].Read, dst[target].Err = s.readStoredMessages(ctx, req.CommittedRead, req.RetentionThroughSeq, req.ExpectedMinISR, 0, false, true)
+		if dst[target].Err != nil {
 			outcome = "error"
 		}
-		if errors.Is(results[i].Err, ch.ErrChannelNotFound) {
-			results[i].Err = ch.ErrNotReady
+		if errors.Is(dst[target].Err, ch.ErrChannelNotFound) {
+			dst[target].Err = ch.ErrNotReady
 		}
-		for _, msg := range results[i].Read.Messages {
+		for _, msg := range dst[target].Read.Messages {
 			used += len(msg.Payload) + len(msg.PublicationMetadata)
 			if used > persistedMessageBatchBytes {
-				failed := fail(ch.ErrBackpressured)
+				fail(ch.ErrBackpressured)
 				outcome = "byte_budget"
-				return failed
+				return
 			}
 		}
 	}
-	return results
 }

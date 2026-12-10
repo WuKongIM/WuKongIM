@@ -707,6 +707,31 @@ func (db *MessageDB) ReadPersistedMessagesBatch(
 	out []PersistedMessageBatchOutcome,
 	onMessage func(index int, msg channel.Message),
 ) (bool, error) {
+	return db.readPersistedMessagesBatch(ctx, items, maxBatchBytes, out, onMessage, nil)
+}
+
+// ReadPersistedMessagesBatchWithCMN matches ReadPersistedMessagesBatch while
+// deferring ClientMsgNo string materialization to onMessage(index, msg, rawCMN).
+// rawCMN is borrowed only for the duration of the callback; when empty,
+// msg.ClientMsgNo already holds any oversized or empty value.
+func (db *MessageDB) ReadPersistedMessagesBatchWithCMN(
+	ctx context.Context,
+	items []PersistedMessageBatchItem,
+	maxBatchBytes int,
+	out []PersistedMessageBatchOutcome,
+	onMessage func(index int, msg channel.Message, rawCMN []byte),
+) (bool, error) {
+	return db.readPersistedMessagesBatch(ctx, items, maxBatchBytes, out, nil, onMessage)
+}
+
+func (db *MessageDB) readPersistedMessagesBatch(
+	ctx context.Context,
+	items []PersistedMessageBatchItem,
+	maxBatchBytes int,
+	out []PersistedMessageBatchOutcome,
+	onMessage func(index int, msg channel.Message),
+	onMessageRaw func(index int, msg channel.Message, rawCMN []byte),
+) (bool, error) {
 	if len(items) == 0 {
 		return false, nil
 	}
@@ -854,6 +879,34 @@ func (db *MessageDB) ReadPersistedMessagesBatch(
 		byteArena = readByteArena{nextCap: min(messageReadByteSlabSize, max(messageReadByteSlabInitSize, len(items)*48))}
 		strPool   = stringChunkPool{initCap: min(messageReadStringChunkSize, max(256, len(items)*20))}
 	)
+	useSlab := onMessage == nil && onMessageRaw == nil
+	type itemMsgRange struct {
+		start int
+		end   int
+		valid bool
+	}
+	var (
+		msgSlab   []channel.Message
+		rangesBuf [64]itemMsgRange
+		ranges    []itemMsgRange
+	)
+	if useSlab {
+		est := min(len(items)*4, 512)
+		if est < 16 {
+			est = 16
+		}
+		msgSlab = make([]channel.Message, 0, est)
+		if len(items) <= len(rangesBuf) {
+			ranges = rangesBuf[:len(items)]
+		} else {
+			ranges = make([]itemMsgRange, len(items))
+		}
+	}
+	assignSlabCMN := func(idx int, s string) {
+		msgSlab[idx].ClientMsgNo = s
+	}
+	deferCMN := useSlab || onMessageRaw != nil
+
 	for i := range items {
 		if !resolved[i].eligible {
 			continue
@@ -910,14 +963,7 @@ func (db *MessageDB) ReadPersistedMessagesBatch(
 		if err != nil {
 			return false, err
 		}
-		var msgs []channel.Message
-		if onMessage == nil {
-			capHint := 16
-			if item.Limit > 0 && item.Limit < capHint {
-				capHint = item.Limit
-			}
-			msgs = make([]channel.Message, 0, capHint)
-		}
+		itemStart := len(msgSlab)
 		next := readFrom
 		budgetExceeded := false
 		var rowPrefix []byte
@@ -925,10 +971,6 @@ func (db *MessageDB) ReadPersistedMessagesBatch(
 			rowPrefix = resEntry.keyCache.rowPrefix
 		}
 		opts := ReadOptions{Limit: item.Limit, MaxBytes: item.MaxBytes}
-		deferCMN := onMessage == nil
-		assignCMN := func(idx int, s string) {
-			msgs[idx].ClientMsgNo = s
-		}
 		emit := func(row messageRow, rawCMN []byte) bool {
 			msg := channelMessageFromOwnedRow(row)
 			if minSeq > 0 && msg.MessageSeq < minSeq {
@@ -951,13 +993,16 @@ func (db *MessageDB) ReadPersistedMessagesBatch(
 					return false
 				}
 			}
-			if onMessage != nil {
+			switch {
+			case onMessageRaw != nil:
+				onMessageRaw(i, msg, rawCMN)
+			case onMessage != nil:
 				onMessage(i, msg)
-			} else {
-				idx := len(msgs)
-				msgs = append(msgs, msg)
+			default:
+				idx := len(msgSlab)
+				msgSlab = append(msgSlab, msg)
 				if len(rawCMN) > 0 {
-					strPool.add(idx, rawCMN, assignCMN)
+					strPool.add(idx, rawCMN, assignSlabCMN)
 				}
 			}
 			if item.Reverse {
@@ -986,9 +1031,6 @@ func (db *MessageDB) ReadPersistedMessagesBatch(
 			}
 			scanErr = scanMessageRowsForwardWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &senders, &byteArena, scanFrom, maxSeq, opts, keyBuf, endBuf, deferCMN, emit)
 		}
-		if deferCMN {
-			strPool.flush(assignCMN)
-		}
 		if budgetExceeded {
 			return true, nil
 		}
@@ -996,11 +1038,27 @@ func (db *MessageDB) ReadPersistedMessagesBatch(
 			out[i] = PersistedMessageBatchOutcome{Err: scanErr}
 			continue
 		}
+		if useSlab {
+			ranges[i] = itemMsgRange{start: itemStart, end: len(msgSlab), valid: true}
+		}
 		out[i] = PersistedMessageBatchOutcome{
-			Messages: msgs,
-			NextSeq:  next,
-			Hit:      true,
-			Scanned:  true,
+			NextSeq: next,
+			Hit:     true,
+			Scanned: true,
+		}
+	}
+	if useSlab {
+		strPool.flush(assignSlabCMN)
+		for i, r := range ranges {
+			if !r.valid {
+				continue
+			}
+			if r.start == r.end {
+				out[i].Messages = []channel.Message{}
+			} else {
+				// 3-index full-slice expression prevents appends on one channel from aliasing neighbors.
+				out[i].Messages = msgSlab[r.start:r.end:r.end]
+			}
 		}
 	}
 	return false, nil
@@ -1025,6 +1083,36 @@ func (e *Engine) ReadPersistedMessagesBatch(
 		return false, channel.ErrClosed
 	}
 	budgetExceeded, err := db.ReadPersistedMessagesBatch(ctx, items, maxBatchBytes, out, onMessage)
+	if err != nil {
+		return false, toChannelError(err)
+	}
+	for i := range out {
+		if out[i].Err != nil {
+			out[i].Err = toChannelError(out[i].Err)
+		}
+	}
+	return budgetExceeded, nil
+}
+
+// ReadPersistedMessagesBatchWithCMN exposes the deferred-ClientMsgNo batch
+// persisted scan on the compatibility Engine.
+func (e *Engine) ReadPersistedMessagesBatchWithCMN(
+	ctx context.Context,
+	items []PersistedMessageBatchItem,
+	maxBatchBytes int,
+	out []PersistedMessageBatchOutcome,
+	onMessage func(index int, msg channel.Message, rawCMN []byte),
+) (bool, error) {
+	if e == nil {
+		return false, channel.ErrClosed
+	}
+	e.mu.Lock()
+	db := e.db
+	e.mu.Unlock()
+	if db == nil {
+		return false, channel.ErrClosed
+	}
+	budgetExceeded, err := db.ReadPersistedMessagesBatchWithCMN(ctx, items, maxBatchBytes, out, onMessage)
 	if err != nil {
 		return false, toChannelError(err)
 	}

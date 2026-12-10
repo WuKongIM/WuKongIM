@@ -143,6 +143,21 @@ func (a *rpcDecodeArena) matchSender(raw []byte) string {
 	return s
 }
 
+func (a *rpcDecodeArena) prepareStrings(strCount, estBytes int) {
+	if strCount > 0 && a.strRefs == nil {
+		if strCount > 256 {
+			strCount = 256
+		}
+		a.strRefs = make([]rpcStringRef, 0, strCount)
+	}
+	if estBytes > 0 && a.sb.Len() == 0 {
+		if estBytes > rpcDecodeStringChunkSize {
+			estBytes = rpcDecodeStringChunkSize
+		}
+		a.sb.Grow(estBytes)
+	}
+}
+
 func (a *rpcDecodeArena) assignString(dst *string, raw []byte) {
 	if len(raw) == 0 {
 		*dst = ""

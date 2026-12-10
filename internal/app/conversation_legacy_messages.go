@@ -39,20 +39,33 @@ func (r conversationLegacyMessageReader) ReadLegacyMessagesBatch(ctx context.Con
 		return nil, err
 	}
 	results := make([]conversationusecase.LegacyMessageReadResult, len(batch.Items))
+	totalMsgs := 0
+	for i := range batch.Items {
+		totalMsgs += len(batch.Items[i].Result.Messages)
+	}
+	var msgSlab []conversationusecase.LegacyRecentMessage
+	if totalMsgs > 0 {
+		msgSlab = make([]conversationusecase.LegacyRecentMessage, totalMsgs)
+	}
+	slabPos := 0
 	for index, item := range batch.Items {
 		result := &results[index]
 		result.ChannelID = item.ChannelID
 		result.ChannelType = item.ChannelType
 		result.Err = item.Err
-		if len(item.Result.Messages) == 0 {
+		n := len(item.Result.Messages)
+		if n == 0 {
 			continue
 		}
-		result.Messages = make([]conversationusecase.LegacyRecentMessage, 0, len(item.Result.Messages))
+		// Pack all channel recent slices into one contiguous slab with 3-index
+		// capacity bounds so appends on one channel never alias neighbors.
+		dst := msgSlab[slabPos : slabPos+n : slabPos+n]
+		slabPos += n
 		// Message sync already detached base/stream bytes from its reader and
 		// event store. Transfer those result-owned buffers through this synchronous
 		// adapter; the conversation port keeps its own defensive response copy.
-		for _, msg := range item.Result.Messages {
-			result.Messages = append(result.Messages, conversationusecase.LegacyRecentMessage{
+		for j, msg := range item.Result.Messages {
+			dst[j] = conversationusecase.LegacyRecentMessage{
 				Flags: conversationusecase.LegacyMessageFlags{
 					NoPersist: msg.Flags.NoPersist,
 					RedDot:    msg.Flags.RedDot,
@@ -66,8 +79,9 @@ func (r conversationLegacyMessageReader) ReadLegacyMessagesBatch(ctx context.Con
 				StreamData: msg.StreamData,
 				EventMeta:  conversationLegacyEventMeta(msg.EventMeta),
 				EventHint:  conversationLegacyEventHint(msg.EventHint),
-			})
+			}
 		}
+		result.Messages = dst
 	}
 	return results, nil
 }

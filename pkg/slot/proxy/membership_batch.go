@@ -74,23 +74,5 @@ func (s *Store) readMembershipBatchLocal(ctx context.Context, uid string, keys [
 		return nil, err
 	}
 	shard := s.db.MetaDB().HashSlot(metadb.HashSlot(hashSlotForKey(s.cluster, uid)))
-	rows := make([]metadb.UserChannelMembership, 0, len(keys))
-	seen := make(map[metadb.ChannelKey]struct{}, len(keys))
-	for _, key := range keys {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		row, found, err := shard.GetUserChannelMembership(ctx, uid, key.ChannelID, key.ChannelType)
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			rows = append(rows, row)
-		}
-	}
-	return rows, nil
+	return shard.GetUserChannelMemberships(ctx, uid, keys)
 }

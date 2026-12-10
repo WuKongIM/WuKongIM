@@ -81,7 +81,7 @@ func (s *Server) handleConversationList(c *gin.Context) {
 	defer func() { timer.finish(c, "handler", handlerStart, succeeded) }()
 	start := time.Now()
 	var req conversationListRequest
-	if !bindJSON(c, &req) {
+	if !bindConversationListRequest(c, &req) {
 		s.observeConversationList(ConversationListObservation{Result: "invalid_request", Duration: time.Since(start)})
 		return
 	}

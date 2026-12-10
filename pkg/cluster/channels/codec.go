@@ -1310,21 +1310,27 @@ func appendConversationHeadsRequest(dst []byte, req ConversationHeadsRequest, ve
 func readConversationHeadsRequest(body []byte, offset int, version uint8) (ConversationHeadsRequest, int, error) {
 	var req ConversationHeadsRequest
 	var err error
-	if req.UID, offset, err = readString(body, offset); err != nil {
+	var arena rpcDecodeArena
+	rawUID, next, err := readBytes(body, offset, "string")
+	if err != nil {
 		return ConversationHeadsRequest{}, offset, err
 	}
+	offset = next
 	nilSlice, count, next, err := readSliceHeader(body, offset, "conversation head requests")
 	if err != nil {
 		return ConversationHeadsRequest{}, offset, err
 	}
 	offset = next
 	if nilSlice {
+		req.UID = string(rawUID)
 		return req, offset, nil
 	}
+	arena.prepareStrings(count+1, len(rawUID)+count*16)
+	arena.assignString(&req.UID, rawUID)
 	req.Items = make([]ConversationHeadRequest, count)
 	for index := range req.Items {
 		item := &req.Items[index]
-		if item.ChannelID, offset, err = readChannelID(body, offset); err != nil {
+		if offset, err = readChannelIDIntoArena(&item.ChannelID, body, offset, &arena); err != nil {
 			return ConversationHeadsRequest{}, offset, err
 		}
 		if item.RetentionThroughSeq, offset, err = readUvarint(body, offset); err != nil {
@@ -1366,6 +1372,7 @@ func readConversationHeadsRequest(body []byte, offset int, version uint8) (Conve
 			}
 		}
 	}
+	arena.flushStrings()
 	return req, offset, nil
 }
 
@@ -1576,9 +1583,11 @@ func readCommittedReadsRequest(body []byte, offset int) (CommittedReadsRequest, 
 		return CommittedReadsRequest{}, offset, nil
 	}
 	request := CommittedReadsRequest{Items: make([]CommittedReadRequest, count)}
+	var arena rpcDecodeArena
+	arena.prepareStrings(count, count*16)
 	for index := range request.Items {
 		item := &request.Items[index]
-		if item.ChannelID, offset, err = readChannelID(body, offset); err != nil {
+		if offset, err = readChannelIDIntoArena(&item.ChannelID, body, offset, &arena); err != nil {
 			return CommittedReadsRequest{}, offset, err
 		}
 		if item.Request.FromSeq, offset, err = readUvarint(body, offset); err != nil {
@@ -1628,14 +1637,17 @@ func readCommittedReadsRequest(body []byte, offset int) (CommittedReadsRequest, 
 			if r.MessageID, offset, err = readUvarint(body, offset); err != nil {
 				return CommittedReadsRequest{}, offset, err
 			}
-			if r.ClientMsgNo, offset, err = readString(body, offset); err != nil {
+			var rawCMN []byte
+			if rawCMN, offset, err = readBytes(body, offset, "string"); err != nil {
 				return CommittedReadsRequest{}, offset, err
 			}
-			if r.MessageID != 0 && r.ClientMsgNo != "" || len(r.ClientMsgNo) > 1024 {
+			if (r.MessageID != 0 && len(rawCMN) > 0) || len(rawCMN) > 1024 {
 				return CommittedReadsRequest{}, offset, fmt.Errorf("channels: invalid indexed-read selector")
 			}
+			arena.assignString(&r.ClientMsgNo, rawCMN)
 		}
 	}
+	arena.flushStrings()
 	return request, offset, nil
 }
 
@@ -1709,6 +1721,20 @@ func readChannelID(body []byte, offset int) (ch.ChannelID, int, error) {
 		return ch.ChannelID{}, offset, err
 	}
 	return ch.ChannelID{ID: id, Type: channelType}, next, nil
+}
+
+func readChannelIDIntoArena(dst *ch.ChannelID, body []byte, offset int, arena *rpcDecodeArena) (int, error) {
+	rawID, next, err := readBytes(body, offset, "string")
+	if err != nil {
+		return offset, err
+	}
+	channelType, next, err := readByte(body, next, "channel type")
+	if err != nil {
+		return offset, err
+	}
+	dst.Type = channelType
+	arena.assignString(&dst.ID, rawID)
+	return next, nil
 }
 
 func appendMessage(dst []byte, msg ch.Message, version uint8) []byte {

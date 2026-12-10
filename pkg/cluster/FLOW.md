@@ -46,7 +46,7 @@ summary: Composes Controller state, Slot Multi-Raft metadata, typed node RPC, ro
    Failover selects a native leader before requiring replay; dead leaders preempt unpromoted replacement through guarded abort and rescan;
    promoted (VerifyMembership) tasks never roll back but complete via the ordinary fence clear, then rescan; proof renewal never drains the dead source.
 4. Committed conversation and history reads batch Slot routes and group by exact Leader,
-   preserving alignment and item errors. Conversation codec 10 carries UID-owned
+   overlapping local reads and independent remote Leader RPCs via bounded `cluster/channel_read_fanout` burst workers (at most 8 workers; caller runs local or first remote bucket) while preserving alignment and item errors. Conversation codec 10 carries UID-owned
    badge floors, excluded internal-position counts, and optional set-unread
    boundaries. Codec 11 preserves publication metadata and rejects lossy encodings;
    read/overlay budgets include it and earlier field gates stay fixed. Cold quorum Leaders (even HW=LEO=0)
