@@ -3,7 +3,6 @@ package api
 import (
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"sync"
@@ -323,12 +322,12 @@ func appendLegacyRecentMessageJSON(dst []byte, uid, systemUID string, msg *conve
 		dst = appendJSONBase64Bytes(dst, msg.StreamData)
 	}
 	if msg.EventMeta != nil {
-		raw, err := json.Marshal(newLegacyMessageEventMeta(legacyMessageEventMetaToSynced(msg.EventMeta)))
+		dst = append(dst, `,"event_meta":`...)
+		var err error
+		dst, err = appendLegacyMessageEventMetaJSON(dst, legacyMessageEventMetaToSynced(msg.EventMeta))
 		if err != nil {
 			return nil, err
 		}
-		dst = append(dst, `,"event_meta":`...)
-		dst = append(dst, raw...)
 	}
 	if msg.EventHint != nil {
 		dst = append(dst, `,"event_sync_hint":{"client_msg_no":`...)

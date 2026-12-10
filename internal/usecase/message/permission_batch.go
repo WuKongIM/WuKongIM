@@ -239,28 +239,10 @@ func (a *App) readPermissionFacts(ctx context.Context, reads []PermissionRead) [
 		return a.permissionBatch.ReadPermissionsBatch(ctx, reads)
 	}
 	out := make([]PermissionReadResult, len(reads))
-	misses := make([]PermissionRead, 0, len(reads))
-	indexes := make([]int, 0, len(reads))
-	generations := make([]uint64, len(reads))
 	now := cache.now()
-	for i, q := range reads {
-		hit := false
-		switch q.Kind {
-		case PermissionReadSubscriberContains:
-			value, err, found, generation := permissionCacheGet(cache, cache.contains, permissionCacheContainsKey{q.ChannelID, q.ChannelType, q.UID}, now)
-			out[i] = PermissionReadResult{Value: value, Err: err}
-			hit = found
-			generations[i] = generation
-		case PermissionReadSubscriberHasAny:
-			value, err, found, generation := permissionCacheGet(cache, cache.hasAny, permissionCacheChannelKey{q.ChannelID, q.ChannelType}, now)
-			out[i] = PermissionReadResult{Value: value, Err: err}
-			hit = found
-			generations[i] = generation
-		}
-		if !hit {
-			indexes = append(indexes, i)
-			misses = append(misses, q)
-		}
+	misses, indexes, generation := cache.readBatch(reads, out, now)
+	if len(misses) == 0 {
+		return out
 	}
 	fresh := a.permissionBatch.ReadPermissionsBatch(ctx, misses)
 	if len(fresh) != len(misses) {
@@ -268,16 +250,7 @@ func (a *App) readPermissionFacts(ctx context.Context, reads []PermissionRead) [
 	}
 	for j, i := range indexes {
 		out[i] = fresh[j]
-		if out[i].Err != nil {
-			continue
-		}
-		q := reads[i]
-		switch q.Kind {
-		case PermissionReadSubscriberContains:
-			permissionCachePut(cache, cache.contains, permissionCacheContainsKey{q.ChannelID, q.ChannelType, q.UID}, out[i].Value, nil, now.Add(cache.ttl), generations[i])
-		case PermissionReadSubscriberHasAny:
-			permissionCachePut(cache, cache.hasAny, permissionCacheChannelKey{q.ChannelID, q.ChannelType}, out[i].Value, nil, now.Add(cache.ttl), generations[i])
-		}
 	}
+	cache.putBatch(reads, indexes, out, now.Add(cache.ttl), generation)
 	return out
 }

@@ -128,3 +128,29 @@ func decodeUserValue(uid string, value []byte) (User, error) {
 	}
 	return User{UID: uid, Token: token, DeviceFlag: deviceFlag, DeviceLevel: deviceLevel, SendBan: sendBan, SendBanVersion: version}, nil
 }
+
+// decodeUserSendPolicy decodes only SendBan and SendBanVersion from an encoded
+// user row without allocating a string copy for Token.
+func decodeUserSendPolicy(value []byte) (int64, uint64, error) {
+	_, rest, ok := readRawKeyString(value)
+	if !ok {
+		return 0, 0, dberrors.ErrCorruptValue
+	}
+	_, rest, err := readValueInt64(rest)
+	if err != nil {
+		return 0, 0, err
+	}
+	_, rest, err = readValueInt64(rest)
+	if err != nil {
+		return 0, 0, err
+	}
+	sendBan, rest, err := readValueInt64(rest)
+	if err != nil {
+		return 0, 0, err
+	}
+	version, rest, err := readValueUint64(rest)
+	if err != nil || len(rest) != 0 || (sendBan != 0 && sendBan != 1) {
+		return 0, 0, dberrors.ErrCorruptValue
+	}
+	return sendBan, version, nil
+}

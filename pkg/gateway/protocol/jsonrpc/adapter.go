@@ -1,14 +1,13 @@
 package jsonrpc
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"io"
 	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/protocol"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/session"
+	"github.com/WuKongIM/WuKongIM/pkg/gateway/transport"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 	pkgjsonrpc "github.com/WuKongIM/WuKongIM/pkg/protocol/jsonrpc"
 )
@@ -16,6 +15,29 @@ import (
 const Name = "jsonrpc"
 
 const replyTokenQueueSessionValue = "gateway.jsonrpc.reply_tokens"
+
+const maxPooledEncodeBufferCap = 64 << 10
+
+type pooledEncodeBuffer struct {
+	buf []byte
+}
+
+var encodeBufferPool = sync.Pool{
+	New: func() any {
+		return &pooledEncodeBuffer{}
+	},
+}
+
+func (b *pooledEncodeBuffer) ReleasePayload() {
+	if b == nil {
+		return
+	}
+	if cap(b.buf) > maxPooledEncodeBufferCap {
+		return
+	}
+	b.buf = b.buf[:0]
+	encodeBufferPool.Put(b)
+}
 
 type Adapter struct{}
 
@@ -50,49 +72,58 @@ func (a *Adapter) ConnectAuthenticationRequired(session.Session) (bool, bool) {
 }
 
 func (a *Adapter) Decode(sess session.Session, in []byte) ([]frame.Frame, int, error) {
+	return a.DecodeInto(sess, in, nil)
+}
+
+// DecodeInto decodes one JSON-RPC message from in into dst, avoiding a per-call
+// slice allocation when the caller supplies a reusable or stack-backed buffer.
+func (a *Adapter) DecodeInto(sess session.Session, in []byte, dst []frame.Frame) ([]frame.Frame, int, error) {
 	if a == nil || len(in) == 0 {
 		return nil, 0, nil
 	}
 
-	reader := bytes.NewReader(in)
-	decoder := json.NewDecoder(reader)
-	msg, _, err := pkgjsonrpc.Decode(decoder)
+	f, replyToken, consumed, err := pkgjsonrpc.DecodeFrameBytes(in)
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return nil, 0, nil
 		}
 		return nil, 0, err
 	}
-
-	f, replyToken, err := pkgjsonrpc.ToFrame(msg)
-	if err != nil {
-		if sendReq, ok := msg.(pkgjsonrpc.SendRequest); ok && sendReq.Params.AgentRouting != nil {
-			// Invalid agentRouting params must yield a correlated JSON-RPC error response
-			// rather than dropping the WebSocket session. SendParams.ToProto stamps a
-			// fail-closed metadata marker rejected at Step 1 of send admission.
-			f = sendReq.Params.ToProto()
-			replyToken = sendReq.ID
-			err = nil
-		} else {
-			return nil, 0, err
-		}
-	}
 	if replyToken != "" {
 		a.pushReplyToken(sess, replyToken)
 	}
-	return []frame.Frame{f}, int(decoder.InputOffset()), nil
+	frames := dst[:0]
+	if cap(frames) == 0 {
+		frames = make([]frame.Frame, 0, 1)
+	}
+	return append(frames, f), consumed, nil
 }
 
 func (a *Adapter) Encode(_ session.Session, f frame.Frame, meta session.OutboundMeta) ([]byte, error) {
 	if a == nil {
 		return nil, nil
 	}
+	return pkgjsonrpc.AppendEncodedFrame(
+		make([]byte, 0, pkgjsonrpc.EstimateEncodedFrameSize(f, meta.ReplyToken)),
+		meta.ReplyToken,
+		f,
+	)
+}
 
-	msg, err := pkgjsonrpc.FromFrame(meta.ReplyToken, f)
-	if err != nil {
-		return nil, err
+// EncodeOwned encodes f into a pooled buffer whose ownership transfers to an
+// OwnedWriter transport until ReleasePayload is invoked after write completion.
+func (a *Adapter) EncodeOwned(_ session.Session, f frame.Frame, meta session.OutboundMeta) ([]byte, transport.OwnedPayloadReleaser, error) {
+	if a == nil {
+		return nil, nil, nil
 	}
-	return pkgjsonrpc.Encode(msg)
+	entry := encodeBufferPool.Get().(*pooledEncodeBuffer)
+	encoded, err := pkgjsonrpc.AppendEncodedFrame(entry.buf[:0], meta.ReplyToken, f)
+	if err != nil {
+		entry.ReleasePayload()
+		return nil, nil, err
+	}
+	entry.buf = encoded
+	return encoded, entry, nil
 }
 
 func (a *Adapter) OnOpen(sess session.Session) error {

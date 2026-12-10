@@ -135,11 +135,15 @@ func encodeSlotAppliedIndexKey(slotID uint64) []byte {
 	return keycodec.AppendUint64(dst, slotID)
 }
 
+func appendUserRowKey(dst []byte, hashSlot HashSlot, uid string, familyID uint16) []byte {
+	dst = appendRowPrefix(dst, hashSlot, TableIDUser)
+	dst = keycodec.AppendString(dst, uid)
+	return keycodec.AppendUint16(dst, familyID)
+}
+
 func encodeUserRowKey(hashSlot HashSlot, uid string, familyID uint16) []byte {
 	key := make([]byte, 0, metaRowPrefixLen+2+len(uid)+2)
-	key = appendRowPrefix(key, hashSlot, TableIDUser)
-	key = keycodec.AppendString(key, uid)
-	return keycodec.AppendUint16(key, familyID)
+	return appendUserRowKey(key, hashSlot, uid, familyID)
 }
 
 func appendChannelRowKey(dst []byte, hashSlot HashSlot, channelID string, channelType int64, familyID uint16) []byte {
@@ -170,20 +174,39 @@ func encodeChannelRuntimeMetaRowKey(hashSlot HashSlot, channelID string, channel
 	return appendChannelRuntimeMetaRowKey(key, hashSlot, channelID, channelType, familyID)
 }
 
+func appendSubscriberRowPrefix(dst []byte, hashSlot HashSlot, channelID string, channelType int64) []byte {
+	dst = appendRowPrefix(dst, hashSlot, TableIDSubscriber)
+	dst = keycodec.AppendString(dst, channelID)
+	return keycodec.AppendInt64Ordered(dst, channelType)
+}
+
 func encodeSubscriberRowPrefix(hashSlot HashSlot, channelID string, channelType int64) []byte {
 	key := make([]byte, 0, metaRowPrefixLen+2+len(channelID)+8)
-	key = appendRowPrefix(key, hashSlot, TableIDSubscriber)
-	key = keycodec.AppendString(key, channelID)
-	return keycodec.AppendInt64Ordered(key, channelType)
+	return appendSubscriberRowPrefix(key, hashSlot, channelID, channelType)
+}
+
+func appendSubscriberRowKey(dst []byte, hashSlot HashSlot, channelID string, channelType int64, uid string, familyID uint16) []byte {
+	dst = appendSubscriberRowPrefix(dst, hashSlot, channelID, channelType)
+	dst = keycodec.AppendString(dst, uid)
+	return keycodec.AppendUint16(dst, familyID)
 }
 
 func encodeSubscriberRowKey(hashSlot HashSlot, channelID string, channelType int64, uid string, familyID uint16) []byte {
 	key := make([]byte, 0, metaRowPrefixLen+2+len(channelID)+8+2+len(uid)+2)
-	key = appendRowPrefix(key, hashSlot, TableIDSubscriber)
-	key = keycodec.AppendString(key, channelID)
-	key = keycodec.AppendInt64Ordered(key, channelType)
-	key = keycodec.AppendString(key, uid)
-	return keycodec.AppendUint16(key, familyID)
+	return appendSubscriberRowKey(key, hashSlot, channelID, channelType, uid, familyID)
+}
+
+// appendPrefixEnd appends the exclusive upper bound for prefix into dst, matching
+// keycodec.PrefixEnd without allocating when dst has sufficient capacity.
+func appendPrefixEnd(dst, prefix []byte) []byte {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] < 0xff {
+			dst = append(dst, prefix[:i+1]...)
+			dst[len(dst)-1]++
+			return dst
+		}
+	}
+	return nil
 }
 
 func encodePluginBindingRowPrefix(hashSlot HashSlot, uid string) []byte {

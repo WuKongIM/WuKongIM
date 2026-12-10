@@ -17,6 +17,16 @@ func LegacyReadClientMsgNo(messageID uint64, original string) string {
 	return legacyReadKeyPrefix + strconv.FormatUint(messageID, 10)
 }
 
+// AppendLegacyReadClientMsgNo appends LegacyReadClientMsgNo(messageID, original)
+// directly to dst without allocating an intermediate string.
+func AppendLegacyReadClientMsgNo(dst []byte, messageID uint64, original string) []byte {
+	if original != "" || messageID == 0 {
+		return append(dst, original...)
+	}
+	dst = append(dst, legacyReadKeyPrefix...)
+	return strconv.AppendUint(dst, messageID, 10)
+}
+
 func legacyReadMessageID(key string) (uint64, bool) {
 	if !strings.HasPrefix(key, legacyReadKeyPrefix) {
 		return 0, false

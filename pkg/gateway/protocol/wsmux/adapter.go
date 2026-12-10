@@ -8,6 +8,7 @@ import (
 	protojsonrpc "github.com/WuKongIM/WuKongIM/pkg/gateway/protocol/jsonrpc"
 	protowkproto "github.com/WuKongIM/WuKongIM/pkg/gateway/protocol/wkproto"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/session"
+	"github.com/WuKongIM/WuKongIM/pkg/gateway/transport"
 	gatewaytypes "github.com/WuKongIM/WuKongIM/pkg/gateway/types"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 )
@@ -49,7 +50,7 @@ func (a *Adapter) OwnsDecodedFrames() bool {
 
 // ConnectAuthenticationRequired delegates to the protocol selected by Decode.
 func (a *Adapter) ConnectAuthenticationRequired(sess session.Session) (bool, bool) {
-	adapter, _, err := a.resolveAdapter(sess, nil)
+	adapter, _, _, err := a.resolveAdapter(sess, nil)
 	if err != nil || adapter == nil {
 		return false, false
 	}
@@ -61,18 +62,32 @@ func (a *Adapter) ConnectAuthenticationRequired(sess session.Session) (bool, boo
 }
 
 func (a *Adapter) Decode(sess session.Session, in []byte) ([]frame.Frame, int, error) {
-	adapter, protocolName, err := a.resolveAdapter(sess, in)
+	return a.DecodeInto(sess, in, nil)
+}
+
+// DecodeInto selects the nested protocol on the first frame (persisting the selection
+// only once per session) and delegates decoding into dst to avoid per-frame slice
+// and session-value allocations.
+func (a *Adapter) DecodeInto(sess session.Session, in []byte, dst []frame.Frame) ([]frame.Frame, int, error) {
+	adapter, protocolName, alreadySelected, err := a.resolveAdapter(sess, in)
 	if err != nil || adapter == nil {
 		return nil, 0, err
 	}
-	if sess != nil && protocolName != "" {
+	if !alreadySelected && sess != nil && protocolName != "" {
 		sess.SetValue(gatewaytypes.SessionValueProtocolName, protocolName)
 	}
-	return adapter.Decode(sess, in)
+	switch protocolName {
+	case protowkproto.Name:
+		return a.wkproto.DecodeInto(sess, in, dst)
+	case protojsonrpc.Name:
+		return a.jsonrpc.DecodeInto(sess, in, dst)
+	default:
+		return adapter.Decode(sess, in)
+	}
 }
 
 func (a *Adapter) Encode(sess session.Session, f frame.Frame, meta session.OutboundMeta) ([]byte, error) {
-	adapter, _, err := a.resolveAdapter(sess, nil)
+	adapter, _, _, err := a.resolveAdapter(sess, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -82,12 +97,32 @@ func (a *Adapter) Encode(sess session.Session, f frame.Frame, meta session.Outbo
 	return adapter.Encode(sess, f, meta)
 }
 
+// EncodeOwned delegates pooled buffer encoding to the selected nested adapter.
+func (a *Adapter) EncodeOwned(sess session.Session, f frame.Frame, meta session.OutboundMeta) ([]byte, transport.OwnedPayloadReleaser, error) {
+	adapter, protocolName, _, err := a.resolveAdapter(sess, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if adapter == nil {
+		return nil, nil, fmt.Errorf("gateway/protocol/wsmux: protocol not selected")
+	}
+	switch protocolName {
+	case protowkproto.Name:
+		return a.wkproto.EncodeOwned(sess, f, meta)
+	case protojsonrpc.Name:
+		return a.jsonrpc.EncodeOwned(sess, f, meta)
+	default:
+		encoded, err := adapter.Encode(sess, f, meta)
+		return encoded, nil, err
+	}
+}
+
 func (a *Adapter) OnOpen(session.Session) error {
 	return nil
 }
 
 func (a *Adapter) OnClose(sess session.Session) error {
-	adapter, _, err := a.resolveAdapter(sess, nil)
+	adapter, _, _, err := a.resolveAdapter(sess, nil)
 	if err != nil || adapter == nil {
 		return nil
 	}
@@ -98,7 +133,7 @@ func (a *Adapter) TakeReplyTokens(sess session.Session, count int) []string {
 	if count <= 0 {
 		return nil
 	}
-	adapter, protocolName, err := a.resolveAdapter(sess, nil)
+	adapter, protocolName, _, err := a.resolveAdapter(sess, nil)
 	if err != nil || protocolName != protojsonrpc.Name {
 		return nil
 	}
@@ -109,24 +144,25 @@ func (a *Adapter) TakeReplyTokens(sess session.Session, count int) []string {
 	return tracker.TakeReplyTokens(sess, count)
 }
 
-func (a *Adapter) resolveAdapter(sess session.Session, in []byte) (protocol.Adapter, string, error) {
+func (a *Adapter) resolveAdapter(sess session.Session, in []byte) (protocol.Adapter, string, bool, error) {
 	if a == nil {
-		return nil, "", fmt.Errorf("gateway/protocol/wsmux: nil adapter")
+		return nil, "", false, fmt.Errorf("gateway/protocol/wsmux: nil adapter")
 	}
 
 	if protocolName := selectedProtocol(sess); protocolName != "" && protocolName != Name {
-		return a.adapterForProtocol(protocolName)
+		adapter, name, err := a.adapterForProtocol(protocolName)
+		return adapter, name, true, err
 	}
 
 	trimmed := bytes.TrimLeft(in, " \t\r\n")
 	if len(trimmed) == 0 {
-		return nil, "", nil
+		return nil, "", false, nil
 	}
 	switch trimmed[0] {
 	case '{', '[':
-		return a.jsonrpc, protojsonrpc.Name, nil
+		return a.jsonrpc, protojsonrpc.Name, false, nil
 	default:
-		return a.wkproto, protowkproto.Name, nil
+		return a.wkproto, protowkproto.Name, false, nil
 	}
 }
 

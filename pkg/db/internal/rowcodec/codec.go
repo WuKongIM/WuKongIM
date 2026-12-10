@@ -36,9 +36,21 @@ func (w *Writer) Reset() {
 	w.last = 0
 }
 
-// Bytes returns the encoded family payload.
+// ResetBuffer resets the writer to append into caller-supplied backing storage.
+func (w *Writer) ResetBuffer(buf []byte) {
+	w.buf = buf[:0]
+	w.last = 0
+}
+
+// Bytes returns an owned copy of the encoded family payload.
 func (w *Writer) Bytes() []byte {
 	return append([]byte(nil), w.buf...)
+}
+
+// BorrowedBytes returns the encoded family payload aliased to the writer's buffer.
+// Callers must consume it before the next mutation or Reset call.
+func (w *Writer) BorrowedBytes() []byte {
+	return w.buf
 }
 
 // String appends a string column.

@@ -68,46 +68,113 @@ func (db *DB) ReadPermissionSnapshot(ctx context.Context, reads []PermissionFact
 		return nil, err
 	}
 	defer snap.Close()
-	out := make([]PermissionFact, len(reads))
+
+	var (
+		hasSubIter     *engine.Iter
+		startBufs      [2][128]byte
+		endBufs        [2][128]byte
+		startSlices    [2][]byte
+		endSlices      [2][]byte
+		boundParity    int
+		keyBuf         [128]byte
+		curFact        *PermissionFact
+		curChannelID   string
+		curChannelType int64
+		curRuntime     ChannelRuntimeMeta
+		out            = make([]PermissionFact, len(reads))
+		decodeUserFn   = func(value []byte) error {
+			sb, ver, decErr := decodeUserSendPolicy(value)
+			curFact.UserPolicy = SendBanResult{Status: "ok", SendBan: sb, Version: ver}
+			return decErr
+		}
+		decodeChannelFn = func(value []byte) error {
+			ch, decErr := decodeChannelValue(curChannelID, curChannelType, value)
+			curFact.Channel = ch
+			return decErr
+		}
+		decodeRuntimeFn = func(k, value []byte) error {
+			rt, decErr := decodeChannelRuntimeMetaValue(k, value)
+			curRuntime = rt
+			return decErr
+		}
+		closeSubIter = func() error {
+			if hasSubIter == nil {
+				return nil
+			}
+			it := hasSubIter
+			hasSubIter = nil
+			return it.Close()
+		}
+	)
+	defer func() {
+		_ = closeSubIter()
+	}()
+
 	for i, q := range reads {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		hs := HashSlot(q.HashSlot)
+		curFact = &out[i]
 		switch q.Kind {
 		case PermissionFactUser:
-			var user User
-			user, out[i].Found, err = snapshotUpdateRow(snap, userTable, hs, KeyParts{String(q.UID)})
-			out[i].UserPolicy = SendBanResult{Status: "ok", SendBan: user.SendBan, Version: user.SendBanVersion}
+			if err := validateKeyString(q.UID); err != nil {
+				return nil, err
+			}
+			key := appendUserRowKey(keyBuf[:0], hs, q.UID, userPrimaryFamilyID)
+			curFact.UserPolicy = SendBanResult{Status: "ok"}
+			curFact.Found, err = snap.View(key, decodeUserFn)
 		case PermissionFactChannel:
-			out[i].Channel, out[i].Found, err = snapshotUpdateRow(snap, channelTable, hs, KeyParts{String(q.ChannelID), Int64Ordered(q.ChannelType)})
-			if err == nil && out[i].Found && q.ChannelType == 1 && out[i].Channel.DirectoryProjectionState == DirectoryProjectionReady {
-				var runtime ChannelRuntimeMeta
+			if err := validateKeyString(q.ChannelID); err != nil {
+				return nil, err
+			}
+			curChannelID = q.ChannelID
+			curChannelType = q.ChannelType
+			key := appendChannelRowKey(keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
+			curFact.Found, err = snap.View(key, decodeChannelFn)
+			if err == nil && curFact.Found && q.ChannelType == 1 && curFact.Channel.DirectoryProjectionState == DirectoryProjectionReady {
+				rtKey := appendChannelRuntimeMetaRowKey(keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelRuntimeMetaPrimaryFamilyID)
+				curRuntime = ChannelRuntimeMeta{}
 				var found bool
-				runtime, found, err = snapshotUpdateRow(snap, channelRuntimeMetaTable, hs, channelRuntimeMetaPrimaryKey(q.ChannelID, q.ChannelType))
-				if found && runtime.DirectoryGeneration == out[i].Channel.DirectoryProjectionGeneration && runtime.WriteFenceToken == "" {
-					proof := PersonDirectoryAppendFence{ChannelEpoch: runtime.ChannelEpoch, LeaderEpoch: runtime.LeaderEpoch, RouteGeneration: runtime.RouteGeneration, DirectoryGeneration: runtime.DirectoryGeneration}
+				found, err = snap.ViewKeyValue(rtKey, decodeRuntimeFn)
+				if err == nil && found && curRuntime.DirectoryGeneration == curFact.Channel.DirectoryProjectionGeneration && curRuntime.WriteFenceToken == "" {
+					proof := PersonDirectoryAppendFence{ChannelEpoch: curRuntime.ChannelEpoch, LeaderEpoch: curRuntime.LeaderEpoch, RouteGeneration: curRuntime.RouteGeneration, DirectoryGeneration: curRuntime.DirectoryGeneration}
 					if proof.Valid() {
-						out[i].PersonDirectoryFence = proof
+						curFact.PersonDirectoryFence = proof
 					}
 				}
 			}
 		case PermissionFactSubscriber:
-			_, out[i].Value, err = snapshotUpdateRow(snap, subscriberTable, hs, subscriberPrimaryKey(q.ChannelID, q.ChannelType, q.UID))
+			if err := validateKeyString(q.ChannelID); err != nil {
+				return nil, err
+			}
+			if err := validateKeyString(q.UID); err != nil {
+				return nil, err
+			}
+			key := appendSubscriberRowKey(keyBuf[:0], hs, q.ChannelID, q.ChannelType, q.UID, subscriberPrimaryFamilyID)
+			curFact.Value, err = snap.ViewKeyValue(key, validateSubscriberValue)
 		case PermissionFactAgentGroupMember:
-			out[i].AgentMember, out[i].Found, err = snapshotUpdateRow(snap, agentGroupMemberTable, hs, agentGroupMemberPrimaryKey(q.ChannelID, q.ChannelType, q.UID))
-			out[i].Value = out[i].Found
+			curFact.AgentMember, curFact.Found, err = snapshotUpdateRow(snap, agentGroupMemberTable, hs, agentGroupMemberPrimaryKey(q.ChannelID, q.ChannelType, q.UID))
+			curFact.Value = curFact.Found
 		case PermissionFactHasSubscribers:
-			span := prefixSpan(encodeSubscriberRowPrefix(hs, q.ChannelID, q.ChannelType))
-			var iter *engine.Iter
-			iter, err = snap.NewIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
+			if err := validateKeyString(q.ChannelID); err != nil {
+				return nil, err
+			}
+			// Ping-pong between two bound buffers so Pebble's SetBounds can safely
+			// compare the incoming bounds against the previous bounds slice.
+			start := appendSubscriberRowPrefix(startBufs[boundParity][:0], hs, q.ChannelID, q.ChannelType)
+			end := appendPrefixEnd(endBufs[boundParity][:0], start)
+			startSlices[boundParity] = start
+			endSlices[boundParity] = end
+			boundParity ^= 1
+			if hasSubIter == nil {
+				hasSubIter, err = snap.NewBorrowedIter(start, end)
+			} else {
+				hasSubIter.SetBounds(start, end)
+			}
 			if err == nil {
-				out[i].Value = iter.First()
-				err = iter.Error()
-				closeErr := iter.Close()
-				if err == nil {
-					err = closeErr
-				}
+				curFact.Value = hasSubIter.First()
+				err = hasSubIter.Error()
 			}
 		default:
 			return nil, ErrInvalidArgument
@@ -115,6 +182,9 @@ func (db *DB) ReadPermissionSnapshot(ctx context.Context, reads []PermissionFact
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := closeSubIter(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

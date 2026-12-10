@@ -1,10 +1,15 @@
 package meta
 
 import (
+	"bytes"
 	"context"
-	"sort"
+	"encoding/binary"
+	"slices"
+	"strings"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/schema"
 )
 
@@ -71,17 +76,59 @@ func (s *Shard) ContainsSubscriber(ctx context.Context, channelID string, channe
 	if err := validateKeyString(uid); err != nil {
 		return false, err
 	}
-	_, ok, err := subscriberTable.Get(ctx, s, subscriberPrimaryKey(channelID, channelType, uid))
-	return ok, err
+	var keyBuf [128]byte
+	key := appendSubscriberRowKey(keyBuf[:0], s.hashSlot, channelID, channelType, uid, subscriberPrimaryFamilyID)
+	if s.readSnapshot != nil {
+		return s.readSnapshot.ViewKeyValue(key, validateSubscriberValue)
+	}
+	return s.db.engine.ViewKeyValue(key, validateSubscriberValue)
+}
+
+func (s *Shard) viewIter(start, end []byte, fn func(*engine.Iter) error) error {
+	if s.readSnapshot != nil {
+		return s.readSnapshot.ViewIter(start, end, fn)
+	}
+	return s.db.engine.ViewIter(start, end, fn)
 }
 
 // HasSubscribers reports whether a channel has at least one subscriber.
 func (s *Shard) HasSubscribers(ctx context.Context, channelID string, channelType int64) (bool, error) {
-	list, _, _, err := s.ListSubscribersPage(ctx, channelID, channelType, "", 1)
+	if err := s.check(ctx); err != nil {
+		return false, err
+	}
+	if err := validateKeyString(channelID); err != nil {
+		return false, err
+	}
+	var prefixBuf [128]byte
+	var endBuf [128]byte
+	prefix := appendSubscriberRowPrefix(prefixBuf[:0], s.hashSlot, channelID, channelType)
+	end := appendPrefixEnd(endBuf[:0], prefix)
+	has := false
+	err := s.viewIter(prefix, end, func(iter *engine.Iter) error {
+		for ok := iter.First(); ok; ok = iter.Next() {
+			if err := contextErr(ctx); err != nil {
+				return err
+			}
+			rawKey := iter.KeyView()
+			if _, ok := parseSubscriberRowKeyUID(prefix, rawKey); !ok {
+				continue
+			}
+			val, err := iter.ValueView()
+			if err != nil {
+				return err
+			}
+			if err := validateSubscriberValue(rawKey, val); err != nil {
+				return err
+			}
+			has = true
+			return nil
+		}
+		return iter.Error()
+	})
 	if err != nil {
 		return false, err
 	}
-	return len(list) > 0, nil
+	return has, nil
 }
 
 // SnapshotSubscribers returns all subscribers in stable UID order.
@@ -112,22 +159,97 @@ func (s *Shard) ListSubscribersPage(ctx context.Context, channelID string, chann
 	if limit <= 0 {
 		return nil, "", true, nil
 	}
-	var after KeyParts
 	if cursorUID != "" {
-		after = subscriberPrimaryKey(channelID, channelType, cursorUID)
+		if err := validateKeyString(cursorUID); err != nil {
+			return nil, "", false, err
+		}
 	}
-	rows, next, done, err := subscriberTable.scanPrimaryPrefixRows(ctx, s, KeyParts{String(channelID), Int64Ordered(channelType)}, after, limit)
+
+	var (
+		prefixBuf [128]byte
+		endBuf    [128]byte
+		afterBuf  [128]byte
+		startBuf  [128]byte
+	)
+	prefix := appendSubscriberRowPrefix(prefixBuf[:0], s.hashSlot, channelID, channelType)
+	end := appendPrefixEnd(endBuf[:0], prefix)
+	start := prefix
+	if cursorUID != "" {
+		afterKey := appendSubscriberRowKey(afterBuf[:0], s.hashSlot, channelID, channelType, cursorUID, subscriberPrimaryFamilyID)
+		start = appendPrefixEnd(startBuf[:0], afterKey)
+		if len(start) == 0 || (len(end) > 0 && bytes.Compare(start, end) >= 0) {
+			return make([]string, 0), "", true, nil
+		}
+	}
+
+	var (
+		uidArena strings.Builder
+		uidLens  []uint16
+		done     = true
+	)
+	err := s.viewIter(start, end, func(iter *engine.Iter) error {
+		for ok := iter.First(); ok; ok = iter.Next() {
+			if err := contextErr(ctx); err != nil {
+				return err
+			}
+			rawKey := iter.KeyView()
+			rawUID, ok := parseSubscriberRowKeyUID(prefix, rawKey)
+			if !ok {
+				continue
+			}
+			val, err := iter.ValueView()
+			if err != nil {
+				return err
+			}
+			if err := validateSubscriberValue(rawKey, val); err != nil {
+				return err
+			}
+			if len(uidLens) == 0 {
+				growCap := limit
+				if growCap > 256 {
+					growCap = 256
+				}
+				uidLens = make([]uint16, 0, growCap)
+				uidArena.Grow(growCap * 16)
+			}
+			uidArena.Write(rawUID)
+			uidLens = append(uidLens, uint16(len(rawUID)))
+			if len(uidLens) == limit {
+				done = false
+				return nil
+			}
+		}
+		return iter.Error()
+	})
 	if err != nil {
 		return nil, "", false, err
 	}
-	uids := make([]string, 0, len(rows))
-	for _, row := range rows {
-		uids = append(uids, row.UID)
+	if len(uidLens) == 0 {
+		return make([]string, 0), "", true, nil
 	}
-	if done || len(next) < 3 {
-		return uids, "", done, nil
+	pool := uidArena.String()
+	uids := make([]string, len(uidLens))
+	pos := 0
+	for i, n := range uidLens {
+		endPos := pos + int(n)
+		uids[i] = pool[pos:endPos]
+		pos = endPos
 	}
-	return uids, next[2].S, done, nil
+	if done {
+		return uids, "", true, nil
+	}
+	return uids, uids[len(uids)-1], false, nil
+}
+
+func parseSubscriberRowKeyUID(prefix, rawKey []byte) ([]byte, bool) {
+	if !bytes.HasPrefix(rawKey, prefix) {
+		return nil, false
+	}
+	rawUID, tail, ok := readRawKeyString(rawKey[len(prefix):])
+	if !ok || len(tail) != 2 || binary.BigEndian.Uint16(tail) != subscriberPrimaryFamilyID {
+		return nil, false
+	}
+	return rawUID, true
 }
 
 func (s *Shard) mutateSubscribers(ctx context.Context, channelID string, channelType int64, uids []string, mutationVersion uint64, add bool) error {
@@ -166,12 +288,14 @@ func (s *Shard) mutateSubscribers(ctx context.Context, channelID string, channel
 	batch := s.db.engine.NewBatch()
 	defer batch.Close()
 	state := &batchCommitState{db: s.db}
+	var keyBuf [128]byte
+	var valBuf [32]byte
+	keyPrefix := appendSubscriberRowPrefix(keyBuf[:0], s.hashSlot, channelID, channelType)
+	prefixLen := len(keyPrefix)
 	for _, uid := range normalized {
-		key, err := subscriberRowKey(s.hashSlot, channelID, channelType, uid)
-		if err != nil {
-			return err
-		}
-		_, exists, err := s.db.get(key)
+		key := keycodec.AppendString(keyPrefix[:prefixLen], uid)
+		key = keycodec.AppendUint16(key, subscriberPrimaryFamilyID)
+		exists, err := s.db.engine.Exists(key)
 		if err != nil {
 			return err
 		}
@@ -181,7 +305,7 @@ func (s *Shard) mutateSubscribers(ctx context.Context, channelID string, channel
 				if err != nil {
 					return err
 				}
-				value, err := encodeSubscriberValue(key, Subscriber{Incarnation: incarnation})
+				value, err := encodeSubscriberValueInto(valBuf[:0], key, incarnation)
 				if err != nil {
 					return err
 				}
@@ -234,18 +358,19 @@ func normalizeSubscriberUIDs(uids []string) ([]string, error) {
 	if len(uids) == 0 {
 		return nil, nil
 	}
-	seen := make(map[string]struct{}, len(uids))
-	out := make([]string, 0, len(uids))
-	for _, uid := range uids {
+	if len(uids) == 1 {
+		if err := validateKeyString(uids[0]); err != nil {
+			return nil, err
+		}
+		return uids, nil
+	}
+	out := make([]string, len(uids))
+	for i, uid := range uids {
 		if err := validateKeyString(uid); err != nil {
 			return nil, err
 		}
-		if _, ok := seen[uid]; ok {
-			continue
-		}
-		seen[uid] = struct{}{}
-		out = append(out, uid)
+		out[i] = uid
 	}
-	sort.Strings(out)
-	return out, nil
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }

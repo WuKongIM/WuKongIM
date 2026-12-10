@@ -1320,6 +1320,9 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 	if channelType == channelTypeThread {
 		return nil, dberrors.ErrInvalidArgument
 	}
+	if err := validateKeyString(channelID); err != nil {
+		return nil, err
+	}
 	normalized, err := normalizeSubscriberUIDs(uids)
 	if err != nil {
 		return nil, err
@@ -1342,11 +1345,13 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 			}
 			channel.SubscriberMutationVersion = mutationVersion
 		}
+		var keyBuf [128]byte
+		var valBuf [32]byte
+		keyPrefix := appendSubscriberRowPrefix(keyBuf[:0], hs, channelID, channelType)
+		prefixLen := len(keyPrefix)
 		for _, uid := range normalized {
-			key, err := subscriberRowKey(hs, channelID, channelType, uid)
-			if err != nil {
-				return err
-			}
+			key := keycodec.AppendString(keyPrefix[:prefixLen], uid)
+			key = keycodec.AppendUint16(key, subscriberPrimaryFamilyID)
 			exists, err := state.loadSubscriberExists(key)
 			if err != nil {
 				return err
@@ -1357,7 +1362,7 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 					if err != nil {
 						return err
 					}
-					value, err := encodeSubscriberValue(key, Subscriber{Incarnation: incarnation})
+					value, err := encodeSubscriberValueInto(valBuf[:0], key, incarnation)
 					if err != nil {
 						return err
 					}
@@ -1366,19 +1371,19 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 					}
 					channel.SubscriberCount++
 					result.ChangedCount++
+					state.subscriberRows[string(key)] = true
 				}
-				state.subscriberRows[string(key)] = true
 			} else {
 				if exists && channel.SubscriberCount > 0 {
 					channel.SubscriberCount--
 				}
 				if exists {
 					result.ChangedCount++
+					state.subscriberRows[string(key)] = false
 				}
 				if err := batch.Delete(key); err != nil {
 					return err
 				}
-				state.subscriberRows[string(key)] = false
 			}
 		}
 		if add && result.ChangedCount > 0 {

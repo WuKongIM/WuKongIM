@@ -73,16 +73,16 @@ func (s *Server) handleChannelMessageSync(c *gin.Context) {
 		writeJSONError(c, err.Error())
 		return
 	}
-	resp := syncChannelMessagesResponse{
-		StartMessageSeq: req.StartMessageSeq,
-		EndMessageSeq:   req.EndMessageSeq,
-		More:            boolToInt(result.More),
-		Messages:        make([]legacyMessageResp, 0, len(result.Messages)),
+	bp := borrowConversationJSONBuf(estimateChannelMessageSyncJSONSize(result.Messages))
+	encoded, encErr := appendChannelMessageSyncJSON(*bp, req.LoginUID, req.StartMessageSeq, req.EndMessageSeq, result)
+	if encErr != nil {
+		releaseConversationJSONBuf(bp)
+		writeJSONError(c, encErr.Error())
+		return
 	}
-	for _, msg := range result.Messages {
-		resp.Messages = append(resp.Messages, newLegacyMessageResp(req.LoginUID, msg))
-	}
-	c.JSON(http.StatusOK, resp)
+	*bp = encoded
+	writeConversationJSON(c, encoded)
+	releaseConversationJSONBuf(bp)
 }
 
 func (s *Server) handleChannelMessageSyncBatch(c *gin.Context) {
@@ -116,23 +116,14 @@ func (s *Server) handleChannelMessageSyncBatch(c *gin.Context) {
 		writeJSONError(c, err.Error())
 		return
 	}
-	resp := syncChannelMessagesBatchResponse{Items: make([]syncChannelMessagesBatchItemResponse, len(result.Items))}
-	for index, item := range result.Items {
-		requestItem := req.Items[index]
-		responseItem := &resp.Items[index]
-		responseItem.ChannelID = item.ChannelID
-		responseItem.ChannelType = item.ChannelType
-		responseItem.StartMessageSeq = requestItem.StartMessageSeq
-		responseItem.EndMessageSeq = requestItem.EndMessageSeq
-		responseItem.More = boolToInt(item.Result.More)
-		responseItem.Messages = make([]legacyMessageResp, 0, len(item.Result.Messages))
-		if item.Err != nil {
-			responseItem.Error = item.Err.Error()
-			continue
-		}
-		for _, msg := range item.Result.Messages {
-			responseItem.Messages = append(responseItem.Messages, newLegacyMessageResp(req.LoginUID, msg))
-		}
+	bp := borrowConversationJSONBuf(estimateChannelMessageSyncBatchJSONSize(result))
+	encoded, encErr := appendChannelMessageSyncBatchJSON(*bp, req.LoginUID, req.Items, result)
+	if encErr != nil {
+		releaseConversationJSONBuf(bp)
+		writeJSONError(c, encErr.Error())
+		return
 	}
-	c.JSON(http.StatusOK, resp)
+	*bp = encoded
+	writeConversationJSON(c, encoded)
+	releaseConversationJSONBuf(bp)
 }

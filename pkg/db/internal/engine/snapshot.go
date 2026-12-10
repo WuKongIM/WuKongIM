@@ -36,6 +36,41 @@ func (s *Snapshot) NewIter(span Span, opts IterOptions) (*Iter, error) {
 	return &Iter{iter: iter}, nil
 }
 
+// NewBorrowedIter creates an iterator over caller-pinned bounds [start, end)
+// without cloning bound slices. Callers must keep start/end immutable until
+// SetBounds replaces them or the iterator is closed.
+func (s *Snapshot) NewBorrowedIter(start, end []byte) (*Iter, error) {
+	if s == nil || s.snapshot == nil {
+		return nil, dberrors.ErrClosed
+	}
+	opts := pebble.IterOptions{LowerBound: start, UpperBound: end}
+	iter, err := s.snapshot.NewIter(&opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Iter{iter: iter}, nil
+}
+
+// ViewIter opens an iterator over caller-pinned bounds [start, end) in the
+// pinned snapshot without cloning bound slices, closing it before return.
+func (s *Snapshot) ViewIter(start, end []byte, fn func(*Iter) error) error {
+	if s == nil || s.snapshot == nil {
+		return dberrors.ErrClosed
+	}
+	opts := pebble.IterOptions{LowerBound: start, UpperBound: end}
+	iter, err := s.snapshot.NewIter(&opts)
+	if err != nil {
+		return err
+	}
+	wrapped := Iter{iter: iter}
+	fnErr := fn(&wrapped)
+	closeErr := wrapped.Close()
+	if fnErr != nil {
+		return fnErr
+	}
+	return closeErr
+}
+
 // Get returns a copied value from the pinned view.
 func (s *Snapshot) Get(key []byte) ([]byte, bool, error) {
 	if s == nil || s.snapshot == nil {
@@ -66,6 +101,27 @@ func (s *Snapshot) View(key []byte, fn func(value []byte) error) (bool, error) {
 		return false, err
 	}
 	fnErr := fn(value)
+	closeErr := closer.Close()
+	if fnErr != nil {
+		return true, fnErr
+	}
+	return true, closeErr
+}
+
+// ViewKeyValue passes key and Pebble's borrowed value slice from the pinned
+// snapshot to fn while its closer is pinned.
+func (s *Snapshot) ViewKeyValue(key []byte, fn func(key, value []byte) error) (bool, error) {
+	if s == nil || s.snapshot == nil {
+		return false, dberrors.ErrClosed
+	}
+	value, closer, err := s.snapshot.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	fnErr := fn(key, value)
 	closeErr := closer.Close()
 	if fnErr != nil {
 		return true, fnErr
