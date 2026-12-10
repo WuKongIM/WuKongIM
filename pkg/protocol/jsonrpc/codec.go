@@ -1,6 +1,7 @@
 package jsonrpc
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,12 +67,7 @@ func decodingError(format string, args ...interface{}) error {
 
 // Encode marshals the given RPC message (request, response, or notification) into JSON bytes.
 func Encode(msg interface{}) ([]byte, error) {
-	bytes, err := json.Marshal(msg)
-	if err != nil {
-		// Use a consistent error format if desired, though encode errors are simpler
-		return nil, fmt.Errorf("jsonrpc encode: failed to marshal message: %w", err)
-	}
-	return bytes, nil
+	return AppendEncoded(make([]byte, 0, EstimateEncodedSize(msg)), msg)
 }
 
 func EncodeErrorResponse(id string, err error) []byte {
@@ -102,16 +98,20 @@ func determineMessageType(probe *Probe) (msgType int, version string, err error)
 	// Validate jsonrpc version (default to 2.0)
 	version = jsonRPCVersion
 	if probe.Jsonrpc != nil {
-		var parsedVersion string
-		if jsonErr := json.Unmarshal(probe.Jsonrpc, &parsedVersion); jsonErr != nil {
-			err = fmt.Errorf("%w: jsonrpc field: %w", ErrUnmarshalFieldFailed, jsonErr) // Wrap base error
-			return
+		if bytes.Equal(probe.Jsonrpc, []byte(`"2.0"`)) {
+			version = jsonRPCVersion
+		} else {
+			var parsedVersion string
+			if jsonErr := json.Unmarshal(probe.Jsonrpc, &parsedVersion); jsonErr != nil {
+				err = fmt.Errorf("%w: jsonrpc field: %w", ErrUnmarshalFieldFailed, jsonErr) // Wrap base error
+				return
+			}
+			if parsedVersion != jsonRPCVersion {
+				err = fmt.Errorf("%w: expected '%s', got '%s'", ErrInvalidVersion, jsonRPCVersion, parsedVersion)
+				return
+			}
+			version = parsedVersion
 		}
-		if parsedVersion != jsonRPCVersion {
-			err = fmt.Errorf("%w: expected '%s', got '%s'", ErrInvalidVersion, jsonRPCVersion, parsedVersion)
-			return
-		}
-		version = parsedVersion
 	}
 
 	// Check field presence
@@ -193,7 +193,9 @@ func Decode(decoder *json.Decoder) (interface{}, Probe, error) {
 		if probe.ID == nil || string(probe.ID) == "null" { // ID is mandatory and non-null for requests
 			return nil, probe, ErrRequestFormat
 		}
-		if err := json.Unmarshal(probe.ID, &baseReq.ID); err != nil {
+		if sb, ok := simpleJSONStringBytes(probe.ID); ok {
+			baseReq.ID = string(sb)
+		} else if err := json.Unmarshal(probe.ID, &baseReq.ID); err != nil {
 			return nil, probe, fmt.Errorf("%w: request ID: %w", ErrUnmarshalFieldFailed, err)
 		}
 
@@ -241,10 +243,10 @@ func Decode(decoder *json.Decoder) (interface{}, Probe, error) {
 		case MethodPing:
 			var req PingRequest
 			req.BaseRequest = baseReq
-			if probe.Params != nil && string(probe.Params) != "null" {
+			if probe.Params != nil && !bytes.Equal(probe.Params, []byte("null")) {
 				var p PingParams
-				if err := json.Unmarshal(probe.Params, &p); err != nil {
-					if string(probe.Params) != "{}" { // Allow empty object
+				if !isEmptyJSONObject(probe.Params) {
+					if err := json.Unmarshal(probe.Params, &p); err != nil {
 						return nil, probe, fmt.Errorf("%w: %s params: %w", ErrUnmarshalFieldFailed, MethodPing, err)
 					}
 				}

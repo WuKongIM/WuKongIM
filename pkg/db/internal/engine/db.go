@@ -176,6 +176,43 @@ func (e *DB) View(key []byte, fn func(value []byte) error) (bool, error) {
 	return true, closeErr
 }
 
+// ViewKeyValue passes key and Pebble's borrowed value slice to fn while its
+// closer is pinned, letting callers pass top-level validators without capturing
+// key in a closure.
+func (e *DB) ViewKeyValue(key []byte, fn func(key, value []byte) error) (bool, error) {
+	if e == nil || e.pdb == nil {
+		return false, dberrors.ErrClosed
+	}
+	value, closer, err := e.pdb.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	fnErr := fn(key, value)
+	closeErr := closer.Close()
+	if fnErr != nil {
+		return true, fnErr
+	}
+	return true, closeErr
+}
+
+// Exists reports whether key is present without copying its value bytes.
+func (e *DB) Exists(key []byte) (bool, error) {
+	if e == nil || e.pdb == nil {
+		return false, dberrors.ErrClosed
+	}
+	_, closer, err := e.pdb.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, closer.Close()
+}
+
 // ViewLastKey invokes fn with the largest key in [start, end) without cloning
 // caller-pinned bounds or returning a long-lived iterator wrapper.
 // Callers must not mutate start/end during the call or retain key after fn returns.

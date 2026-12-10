@@ -59,6 +59,10 @@ type Header struct {
 
 // UnmarshalJSON accepts both naming conventions used by EasySDK headers.
 func (h *Header) UnmarshalJSON(data []byte) error {
+	if fast, ok := parseHeaderFast(data); ok {
+		*h = fast
+		return nil
+	}
 	var wire struct {
 		NoPersist      *bool `json:"noPersist"`
 		NoPersistSnake *bool `json:"no_persist"`
@@ -314,6 +318,10 @@ type SendParams struct {
 // released EasySDK clients. Android uses snake_case with JSON encoded as a
 // string, while the other clients use camelCase with objects or Base64.
 func (p *SendParams) UnmarshalJSON(data []byte) error {
+	if fast, ok := parseSendParamsFast(data, false); ok {
+		*p = fast
+		return nil
+	}
 	var wire struct {
 		Header            Header              `json:"header"`
 		Setting           SettingFlags        `json:"setting"`
@@ -419,6 +427,10 @@ type RecvAckParams struct {
 // camelCase notification shape used by the other EasySDKs. A missing sequence
 // remains zero, matching the frame protocol's optional-sequence behavior.
 func (p *RecvAckParams) UnmarshalJSON(data []byte) error {
+	if fast, ok := parseRecvAckParamsFast(data); ok {
+		*p = fast
+		return nil
+	}
 	var wire struct {
 		Header          Header  `json:"header"`
 		MessageID       *string `json:"messageId"`
@@ -481,33 +493,7 @@ type ConnectResult struct {
 // MarshalJSON exposes both EasySDK response dialects. Android v1.0.3 reads
 // snake_case result fields while the other released clients read camelCase.
 func (r ConnectResult) MarshalJSON() ([]byte, error) {
-	return json.Marshal(struct {
-		Header             *Header        `json:"header,omitempty"`
-		ServerVersion      int            `json:"serverVersion"`
-		ServerVersionSnake int            `json:"server_version"`
-		ServerKey          string         `json:"serverKey"`
-		ServerKeySnake     string         `json:"server_key"`
-		Salt               string         `json:"salt"`
-		TimeDiff           int64          `json:"timeDiff"`
-		TimeDiffSnake      int64          `json:"time_diff"`
-		ReasonCode         ReasonCodeEnum `json:"reasonCode"`
-		ReasonCodeSnake    ReasonCodeEnum `json:"reason_code"`
-		NodeID             uint64         `json:"nodeId"`
-		NodeIDSnake        uint64         `json:"node_id"`
-	}{
-		Header:             r.Header,
-		ServerVersion:      r.ServerVersion,
-		ServerVersionSnake: r.ServerVersion,
-		ServerKey:          r.ServerKey,
-		ServerKeySnake:     r.ServerKey,
-		Salt:               r.Salt,
-		TimeDiff:           r.TimeDiff,
-		TimeDiffSnake:      r.TimeDiff,
-		ReasonCode:         r.ReasonCode,
-		ReasonCodeSnake:    r.ReasonCode,
-		NodeID:             r.NodeID,
-		NodeIDSnake:        r.NodeID,
-	})
+	return appendConnectResult(make([]byte, 0, 192+len(r.ServerKey)*2+len(r.Salt)), &r), nil
 }
 
 type SendResult struct {
@@ -519,23 +505,7 @@ type SendResult struct {
 
 // MarshalJSON exposes both result naming conventions used by EasySDKs.
 func (r SendResult) MarshalJSON() ([]byte, error) {
-	return json.Marshal(struct {
-		Header          *Header        `json:"header,omitempty"`
-		MessageID       string         `json:"messageId"`
-		MessageIDSnake  string         `json:"message_id"`
-		MessageSeq      uint64         `json:"messageSeq"`
-		MessageSeqSnake uint64         `json:"message_seq"`
-		ReasonCode      ReasonCodeEnum `json:"reasonCode"`
-		ReasonCodeSnake ReasonCodeEnum `json:"reason_code"`
-	}{
-		Header:          r.Header,
-		MessageID:       r.MessageID,
-		MessageIDSnake:  r.MessageID,
-		MessageSeq:      r.MessageSeq,
-		MessageSeqSnake: r.MessageSeq,
-		ReasonCode:      r.ReasonCode,
-		ReasonCodeSnake: r.ReasonCode,
-	})
+	return appendSendResult(make([]byte, 0, 128+len(r.MessageID)*2), &r), nil
 }
 
 type SubscriptionResult struct {
@@ -594,53 +564,8 @@ func (p *RecvNotificationParams) UnmarshalJSON(data []byte) error {
 // MarshalJSON emits the receive shape all released EasySDK clients can parse:
 // header is always an object, and JSON object payload bytes stay JSON objects.
 func (p RecvNotificationParams) MarshalJSON() ([]byte, error) {
-	header := Header{}
-	if p.Header != nil {
-		header = *p.Header
-	}
-	payload := any(base64.StdEncoding.EncodeToString(p.Payload))
-	trimmed := bytes.TrimSpace(p.Payload)
-	if len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed) {
-		payload = json.RawMessage(trimmed)
-	}
-
-	return json.Marshal(struct {
-		Header       Header              `json:"header"`
-		Setting      *SettingFlags       `json:"setting,omitempty"`
-		MsgKey       string              `json:"msgKey,omitempty"`
-		Expire       uint32              `json:"expire,omitempty"`
-		MessageID    string              `json:"messageId"`
-		MessageSeq   uint64              `json:"messageSeq"`
-		ClientMsgNo  string              `json:"clientMsgNo,omitempty"`
-		StreamNo     string              `json:"streamNo,omitempty"`
-		StreamID     string              `json:"streamId,omitempty"`
-		StreamFlag   StreamFlagEnum      `json:"streamFlag,omitempty"`
-		Timestamp    int32               `json:"timestamp"`
-		ChannelID    string              `json:"channelId"`
-		ChannelType  int                 `json:"channelType"`
-		Topic        string              `json:"topic,omitempty"`
-		FromUID      string              `json:"fromUid"`
-		Payload      any                 `json:"payload"`
-		AgentRouting *AgentRoutingParams `json:"agentRouting,omitempty"`
-	}{
-		Header:       header,
-		Setting:      p.Setting,
-		MsgKey:       p.MsgKey,
-		Expire:       p.Expire,
-		MessageID:    p.MessageID,
-		MessageSeq:   p.MessageSeq,
-		ClientMsgNo:  p.ClientMsgNo,
-		StreamNo:     p.StreamNo,
-		StreamID:     p.StreamID,
-		StreamFlag:   p.StreamFlag,
-		Timestamp:    p.Timestamp,
-		ChannelID:    p.ChannelID,
-		ChannelType:  p.ChannelType,
-		Topic:        p.Topic,
-		FromUID:      p.FromUID,
-		Payload:      payload,
-		AgentRouting: p.AgentRouting,
-	})
+	capHint := 224 + len(p.Payload)*4/3 + len(p.ChannelID) + len(p.FromUID) + len(p.ClientMsgNo)
+	return appendRecvNotificationParams(make([]byte, 0, capHint), &p), nil
 }
 
 // DisconnectNotificationParams are same as DisconnectParams

@@ -124,7 +124,7 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 			writeSendJSONError(c, http.StatusInternalServerError, "message identity unavailable")
 			return
 		}
-		req.ClientMsgNo = strings.ReplaceAll(id.String(), "-", "") + "0"
+		req.ClientMsgNo = formatLegacyUUIDClientMsgNo(id)
 	}
 
 	reqCtx := c.Request.Context()
@@ -232,7 +232,19 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 		resp.ThreadChannelID = runtimechannelid.ProjectThreadChannelForUser(req.FromUID, canonicalID)
 		resp.ThreadChannelType = frame.ChannelTypeThread
 	}
-	c.JSON(http.StatusOK, resp)
+	var stackBuf [256]byte
+	encoded := appendSendMessageResponseJSON(stackBuf[:0], &resp)
+	writeConversationJSON(c, encoded)
+}
+
+func formatLegacyUUIDClientMsgNo(id uuid.UUID) string {
+	var buf [33]byte
+	for i, b := range id {
+		buf[i*2] = jsonHexDigits[b>>4]
+		buf[i*2+1] = jsonHexDigits[b&0x0f]
+	}
+	buf[32] = '0'
+	return string(buf[:])
 }
 
 func writeSendJSONError(c *gin.Context, status int, message string) {

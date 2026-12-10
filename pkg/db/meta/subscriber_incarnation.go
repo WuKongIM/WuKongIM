@@ -22,7 +22,7 @@ func decodeSubscriberSequence(key, value []byte, exists bool) (uint64, error) {
 	if !exists {
 		return 1, nil
 	}
-	e, err := rowcodec.Unwrap(key, value)
+	e, err := rowcodec.UnwrapBorrowed(key, value)
 	if err != nil {
 		return 0, err
 	}
@@ -76,15 +76,54 @@ func flushSubscriberSequence(st *batchCommitState, b *engine.Batch, slot HashSlo
 }
 
 func encodeSubscriberValue(key []byte, r Subscriber) ([]byte, error) {
+	return encodeSubscriberValueInto(nil, key, r.Incarnation)
+}
+
+func encodeSubscriberValueInto(dst, key []byte, incarnation uint64) ([]byte, error) {
 	// Incarnation 1 (or an unspecified legacy import) retains the old empty value.
-	if r.Incarnation <= 1 {
+	if incarnation <= 1 {
 		return nil, nil
 	}
+	var colBuf [16]byte
 	var w rowcodec.Writer
-	if err := w.Uint64(subscriberColumnIncarnation, r.Incarnation); err != nil {
+	w.ResetBuffer(colBuf[:0])
+	if err := w.Uint64(subscriberColumnIncarnation, incarnation); err != nil {
 		return nil, err
 	}
-	return rowcodec.Wrap(key, 1, rowcodec.CodecColumns, rowcodec.FlagChecksum, w.Bytes()), nil
+	payload := w.BorrowedBytes()
+	need := rowcodec.EnvelopeLen(len(payload))
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	if err := rowcodec.WrapTo(dst, key, 1, rowcodec.CodecColumns, rowcodec.FlagChecksum, payload); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+func validateSubscriberValue(key, value []byte) error {
+	if len(value) == 0 {
+		return nil
+	}
+	e, err := rowcodec.UnwrapBorrowed(key, value)
+	if err != nil {
+		return err
+	}
+	if e.Version != 1 || e.Codec != rowcodec.CodecColumns || e.Flags != rowcodec.FlagChecksum {
+		return dberrors.ErrCorruptValue
+	}
+	scanner := rowcodec.BorrowedScanner(e.Payload)
+	for scanner.Next() {
+		if scanner.ColumnID() == subscriberColumnIncarnation {
+			inc, err := scanner.Uint64()
+			if err != nil || inc == 0 {
+				return dberrors.ErrCorruptValue
+			}
+		}
+	}
+	return scanner.Err()
 }
 
 func decodeSubscriberValue(key []byte, pk KeyParts, value []byte) (Subscriber, error) {
@@ -92,14 +131,14 @@ func decodeSubscriberValue(key []byte, pk KeyParts, value []byte) (Subscriber, e
 	if len(value) == 0 {
 		return r, nil
 	}
-	e, err := rowcodec.Unwrap(key, value)
+	e, err := rowcodec.UnwrapBorrowed(key, value)
 	if err != nil {
 		return Subscriber{}, err
 	}
 	if e.Version != 1 || e.Codec != rowcodec.CodecColumns || e.Flags != rowcodec.FlagChecksum {
 		return Subscriber{}, dberrors.ErrCorruptValue
 	}
-	scanner := rowcodec.NewBorrowedScanner(e.Payload)
+	scanner := rowcodec.BorrowedScanner(e.Payload)
 	for scanner.Next() {
 		if scanner.ColumnID() == subscriberColumnIncarnation {
 			r.Incarnation, err = scanner.Uint64()

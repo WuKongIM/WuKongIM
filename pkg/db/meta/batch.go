@@ -488,8 +488,7 @@ func (state *batchCommitState) loadSubscriberExists(key []byte) (bool, error) {
 			return false, nil
 		}
 	}
-	_, exists, err := state.db.get(key)
-	return exists, err
+	return state.db.engine.Exists(key)
 }
 
 func (state *batchCommitState) loadChannelMigrationTask(ctx context.Context, hashSlot HashSlot, key []byte, channelID string, channelType int64, taskID string) (ChannelMigrationTask, bool, error) {
