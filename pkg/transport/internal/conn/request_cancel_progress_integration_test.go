@@ -24,7 +24,7 @@ func TestInboundCancelAllowsUnrelatedTracking(t *testing.T) {
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
 	original := c.inboundRequests[1]
-	c.inboundRequests[1] = func() { close(entered); <-release; original() }
+	c.inboundRequests[1] = inboundRequestEntry{cancel: func() { close(entered); <-release; original.doCancel() }}
 	go func() { c.CancelInbound(1); close(canceled) }()
 	defer func() { unblock(); <-canceled }()
 	<-entered

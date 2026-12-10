@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"strings"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 )
@@ -101,22 +102,30 @@ func decodeIdentityRPCResponseBinary(body []byte) (identityRPCResponse, error) {
 	offset := len(identityRPCResponseMagic)
 	var resp identityRPCResponse
 	var err error
-	if resp.Status, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if resp.Status, offset, err = runtimeMetaReadStatus(body, offset); err != nil {
 		return identityRPCResponse{}, err
 	}
 	if resp.LeaderID, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
 		return identityRPCResponse{}, err
 	}
+	var expectedUID, expectedToken string
 	if resp.User, offset, err = readIdentityUserPtr(body, offset); err != nil {
 		return identityRPCResponse{}, err
 	}
-	if resp.Device, offset, err = readIdentityDevicePtr(body, offset); err != nil {
+	if resp.User != nil {
+		expectedUID = resp.User.UID
+		expectedToken = resp.User.Token
+	}
+	if resp.Device, offset, err = readIdentityDevicePtr(body, offset, expectedUID, expectedToken); err != nil {
 		return identityRPCResponse{}, err
 	}
 	if resp.Users, offset, err = readIdentityUsers(body, offset); err != nil {
 		return identityRPCResponse{}, err
 	}
-	if resp.Cursor.UID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if expectedUID == "" && len(resp.Users) > 0 {
+		expectedUID = resp.Users[len(resp.Users)-1].UID
+	}
+	if resp.Cursor.UID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedUID); err != nil {
 		return identityRPCResponse{}, err
 	}
 	if resp.Done, offset, err = runtimeMetaReadBool(body, offset); err != nil {
@@ -183,11 +192,17 @@ func readIdentityUserPtr(body []byte, offset int) (*metadb.User, int, error) {
 	if err != nil || marker == 0 {
 		return nil, next, err
 	}
-	var user metadb.User
-	if user.UID, next, err = runtimeMetaReadString(body, next); err != nil {
+	var (
+		user     metadb.User
+		uidStart int
+		uidEnd   int
+		tokStart int
+		tokEnd   int
+	)
+	if _, uidStart, uidEnd, next, err = runtimeMetaReadStringSpan(body, next, ""); err != nil {
 		return nil, offset, err
 	}
-	if user.Token, next, err = runtimeMetaReadString(body, next); err != nil {
+	if _, tokStart, tokEnd, next, err = runtimeMetaReadStringSpan(body, next, ""); err != nil {
 		return nil, offset, err
 	}
 	if user.DeviceFlag, next, err = runtimeMetaReadVarint(body, next); err != nil {
@@ -196,7 +211,29 @@ func readIdentityUserPtr(body []byte, offset int) (*metadb.User, int, error) {
 	if user.DeviceLevel, next, err = runtimeMetaReadVarint(body, next); err != nil {
 		return nil, offset, err
 	}
+	user.UID, user.Token = materializeStringPair(body, uidStart, uidEnd, tokStart, tokEnd)
 	return &user, next, nil
+}
+
+func materializeStringPair(body []byte, aStart, aEnd, bStart, bEnd int) (string, string) {
+	aLen := aEnd - aStart
+	bLen := bEnd - bStart
+	if aLen > 0 && bLen > 0 {
+		var sb strings.Builder
+		sb.Grow(aLen + bLen)
+		sb.Write(body[aStart:aEnd])
+		sb.Write(body[bStart:bEnd])
+		packed := sb.String()
+		return packed[:aLen], packed[aLen:]
+	}
+	var a, b string
+	if aLen > 0 {
+		a = string(body[aStart:aEnd])
+	}
+	if bLen > 0 {
+		b = string(body[bStart:bEnd])
+	}
+	return a, b
 }
 
 func appendIdentityDevicePtr(dst []byte, device *metadb.Device) []byte {
@@ -211,23 +248,36 @@ func appendIdentityDevicePtr(dst []byte, device *metadb.Device) []byte {
 	return dst
 }
 
-func readIdentityDevicePtr(body []byte, offset int) (*metadb.Device, int, error) {
+func readIdentityDevicePtr(body []byte, offset int, expectedUID, expectedToken string) (*metadb.Device, int, error) {
 	marker, next, err := runtimeMetaReadMarker(body, offset, "identity device")
 	if err != nil || marker == 0 {
 		return nil, next, err
 	}
-	var device metadb.Device
-	if device.UID, next, err = runtimeMetaReadString(body, next); err != nil {
+	var (
+		device   metadb.Device
+		uidStart int
+		uidEnd   int
+		tokStart int
+		tokEnd   int
+	)
+	if device.UID, uidStart, uidEnd, next, err = runtimeMetaReadStringSpan(body, next, expectedUID); err != nil {
 		return nil, offset, err
 	}
 	if device.DeviceFlag, next, err = runtimeMetaReadVarint(body, next); err != nil {
 		return nil, offset, err
 	}
-	if device.Token, next, err = runtimeMetaReadString(body, next); err != nil {
+	if device.Token, tokStart, tokEnd, next, err = runtimeMetaReadStringSpan(body, next, expectedToken); err != nil {
 		return nil, offset, err
 	}
 	if device.DeviceLevel, next, err = runtimeMetaReadVarint(body, next); err != nil {
 		return nil, offset, err
+	}
+	uid, tok := materializeStringPair(body, uidStart, uidEnd, tokStart, tokEnd)
+	if uidStart < uidEnd {
+		device.UID = uid
+	}
+	if tokStart < tokEnd {
+		device.Token = tok
 	}
 	return &device, next, nil
 }
@@ -257,11 +307,15 @@ func readIdentityUsers(body []byte, offset int) ([]metadb.User, int, error) {
 		return nil, offset, err
 	}
 	users := make([]metadb.User, usersLen)
+	var patchStack [64]wireStringPatch
+	patches := patchStack[:0]
+	totalStrBytes := 0
 	for i := range users {
-		if users[i].UID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+		var uStart, uEnd, tStart, tEnd int
+		if _, uStart, uEnd, offset, err = runtimeMetaReadStringSpan(body, offset, ""); err != nil {
 			return nil, offset, err
 		}
-		if users[i].Token, offset, err = runtimeMetaReadString(body, offset); err != nil {
+		if _, tStart, tEnd, offset, err = runtimeMetaReadStringSpan(body, offset, ""); err != nil {
 			return nil, offset, err
 		}
 		if users[i].DeviceFlag, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
@@ -270,7 +324,16 @@ func readIdentityUsers(body []byte, offset int) ([]metadb.User, int, error) {
 		if users[i].DeviceLevel, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
 			return nil, offset, err
 		}
+		if uStart < uEnd {
+			patches = append(patches, wireStringPatch{dst: &users[i].UID, start: uStart, end: uEnd})
+			totalStrBytes += uEnd - uStart
+		}
+		if tStart < tEnd {
+			patches = append(patches, wireStringPatch{dst: &users[i].Token, start: tStart, end: tEnd})
+			totalStrBytes += tEnd - tStart
+		}
 	}
+	materializeWireStringPatches(body, patches, totalStrBytes)
 	return users, offset, nil
 }
 
@@ -356,7 +419,7 @@ func decodeSubscriberRPCResponseBinary(body []byte) (subscriberRPCResponse, erro
 	offset := len(subscriberRPCResponseMagic)
 	var resp subscriberRPCResponse
 	var err error
-	if resp.Status, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if resp.Status, offset, err = runtimeMetaReadStatus(body, offset); err != nil {
 		return subscriberRPCResponse{}, err
 	}
 	if resp.LeaderID, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
@@ -365,7 +428,11 @@ func decodeSubscriberRPCResponseBinary(body []byte) (subscriberRPCResponse, erro
 	if resp.UIDs, offset, err = readProxyStrings(body, offset, "subscriber uids"); err != nil {
 		return subscriberRPCResponse{}, err
 	}
-	if resp.NextCursor, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	var expectedCursor string
+	if len(resp.UIDs) > 0 {
+		expectedCursor = resp.UIDs[len(resp.UIDs)-1]
+	}
+	if resp.NextCursor, offset, err = runtimeMetaReadStringMatch(body, offset, expectedCursor); err != nil {
 		return subscriberRPCResponse{}, err
 	}
 	if resp.Done, offset, err = runtimeMetaReadBool(body, offset); err != nil {
@@ -409,10 +476,62 @@ func readProxyStrings(body []byte, offset int, label string) ([]string, int, err
 	if err != nil {
 		return nil, offset, err
 	}
-	values := make([]string, valuesLen)
-	for i := range values {
-		if values[i], offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if valuesLen == 0 {
+		return []string{}, offset, nil
+	}
+	startOffset := offset
+	totalBytes := 0
+	var lensStack [128]int
+	useStack := valuesLen <= len(lensStack)
+	for i := 0; i < valuesLen; i++ {
+		length, nextPos, err := runtimeMetaReadUvarint(body, offset)
+		if err != nil {
 			return nil, offset, err
+		}
+		end := nextPos + int(length)
+		if end < nextPos || end > len(body) {
+			return nil, nextPos, fmt.Errorf("metastore: short string")
+		}
+		if useStack {
+			lensStack[i] = int(length)
+		}
+		totalBytes += int(length)
+		offset = end
+	}
+	values := make([]string, valuesLen)
+	if totalBytes == 0 {
+		return values, offset, nil
+	}
+	var sb strings.Builder
+	sb.Grow(totalBytes)
+	scan := startOffset
+	for i := 0; i < valuesLen; i++ {
+		length, nextPos, _ := runtimeMetaReadUvarint(body, scan)
+		end := nextPos + int(length)
+		if length > 0 {
+			sb.Write(body[nextPos:end])
+		}
+		scan = end
+	}
+	packed := sb.String()
+	pos := 0
+	if useStack {
+		for i := 0; i < valuesLen; i++ {
+			if n := lensStack[i]; n > 0 {
+				values[i] = packed[pos : pos+n]
+				pos += n
+			}
+		}
+		return values, offset, nil
+	}
+	scan = startOffset
+	for i := 0; i < valuesLen; i++ {
+		length, nextPos, _ := runtimeMetaReadUvarint(body, scan)
+		scan = nextPos + int(length)
+		if length > 0 {
+			n := int(length)
+			values[i] = packed[pos : pos+n]
+			pos += n
 		}
 	}
 	return values, offset, nil

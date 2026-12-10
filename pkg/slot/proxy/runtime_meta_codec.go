@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
+	"strings"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 )
@@ -153,7 +155,7 @@ func decodeRuntimeMetaRPCResponseFields(body []byte, pointOnly bool) (runtimeMet
 	includeRouteGeneration := responseVersion >= 3
 	var resp runtimeMetaRPCResponse
 	var err error
-	if resp.Status, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if resp.Status, offset, err = runtimeMetaReadStatus(body, offset); err != nil {
 		return runtimeMetaRPCResponse{}, err
 	}
 	if resp.LeaderID, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
@@ -178,7 +180,11 @@ func decodeRuntimeMetaRPCResponseFields(body []byte, pointOnly bool) (runtimeMet
 	}); err != nil {
 		return runtimeMetaRPCResponse{}, err
 	}
-	if resp.Cursor, offset, err = runtimeMetaReadCursor(body, offset); err != nil {
+	var expectedCursorID string
+	if len(resp.Metas) > 0 {
+		expectedCursorID = resp.Metas[len(resp.Metas)-1].ChannelID
+	}
+	if resp.Cursor, offset, err = runtimeMetaReadCursorExpected(body, offset, expectedCursorID); err != nil {
 		return runtimeMetaRPCResponse{}, err
 	}
 	if resp.Done, offset, err = runtimeMetaReadBool(body, offset); err != nil {
@@ -354,9 +360,13 @@ func runtimeMetaAppendCursor(dst []byte, cursor metadb.ChannelRuntimeMetaCursor)
 }
 
 func runtimeMetaReadCursor(body []byte, offset int) (metadb.ChannelRuntimeMetaCursor, int, error) {
+	return runtimeMetaReadCursorExpected(body, offset, "")
+}
+
+func runtimeMetaReadCursorExpected(body []byte, offset int, expectedChannelID string) (metadb.ChannelRuntimeMetaCursor, int, error) {
 	var cursor metadb.ChannelRuntimeMetaCursor
 	var err error
-	if cursor.ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+	if cursor.ChannelID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedChannelID); err != nil {
 		return metadb.ChannelRuntimeMetaCursor{}, offset, err
 	}
 	if cursor.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
@@ -423,22 +433,39 @@ func runtimeMetaReadMetas(body []byte, offset int, opts runtimeMetaEncodeOptions
 		return nil, offset, err
 	}
 	metas := make([]metadb.ChannelRuntimeMeta, metasLen)
+	if metasLen == 0 {
+		return metas, offset, nil
+	}
+	var u64Arena runtimeUint64Arena
+	u64Arena.reserve(metasLen * 6)
+	var patchStack [64]wireStringPatch
+	patches := patchStack[:0]
+	totalStrBytes := 0
 	for i := range metas {
-		if metas[i], offset, err = runtimeMetaReadMeta(body, offset, opts); err != nil {
+		var spans runtimeMetaStringSpans
+		if offset, spans, err = runtimeMetaReadMetaSpans(body, offset, opts, "", &metas[i], &u64Arena); err != nil {
 			return nil, offset, err
 		}
+		if spans.chStart < spans.chEnd {
+			patches = append(patches, wireStringPatch{dst: &metas[i].ChannelID, start: spans.chStart, end: spans.chEnd})
+			totalStrBytes += spans.chEnd - spans.chStart
+		}
+		if spans.wfStart < spans.wfEnd {
+			patches = append(patches, wireStringPatch{dst: &metas[i].WriteFenceToken, start: spans.wfStart, end: spans.wfEnd})
+			totalStrBytes += spans.wfEnd - spans.wfStart
+		}
 	}
+	materializeWireStringPatches(body, patches, totalStrBytes)
 	return metas, offset, nil
 }
 
 func runtimeMetaAppendMeta(dst []byte, meta metadb.ChannelRuntimeMeta, opts runtimeMetaEncodeOptions) []byte {
-	meta = metadb.NormalizeChannelRuntimeMeta(meta)
 	dst = runtimeMetaAppendString(dst, meta.ChannelID)
 	dst = runtimeMetaAppendVarint(dst, meta.ChannelType)
 	dst = runtimeMetaAppendUvarint(dst, meta.ChannelEpoch)
 	dst = runtimeMetaAppendUvarint(dst, meta.LeaderEpoch)
-	dst = runtimeMetaAppendUint64s(dst, meta.Replicas)
-	dst = runtimeMetaAppendUint64s(dst, meta.ISR)
+	dst = runtimeMetaAppendNormalizedUint64s(dst, meta.Replicas)
+	dst = runtimeMetaAppendNormalizedUint64s(dst, meta.ISR)
 	dst = runtimeMetaAppendUvarint(dst, meta.Leader)
 	dst = runtimeMetaAppendVarint(dst, meta.MinISR)
 	dst = append(dst, meta.Status)
@@ -446,9 +473,13 @@ func runtimeMetaAppendMeta(dst []byte, meta metadb.ChannelRuntimeMeta, opts runt
 	dst = runtimeMetaAppendVarint(dst, meta.LeaseUntilMS)
 	dst = runtimeMetaAppendUvarint(dst, meta.RetentionThroughSeq)
 	dst = runtimeMetaAppendVarint(dst, meta.RetentionUpdatedAtMS)
+	routeGen := meta.RouteGeneration
+	if routeGen == 0 {
+		routeGen = max(meta.ChannelEpoch, meta.LeaderEpoch, meta.WriteFenceVersion, 1)
+	}
 	if !opts.includeWriteFence {
 		if opts.includeRouteGeneration {
-			dst = runtimeMetaAppendUvarint(dst, meta.RouteGeneration)
+			dst = runtimeMetaAppendUvarint(dst, routeGen)
 		}
 		return dst
 	}
@@ -457,9 +488,39 @@ func runtimeMetaAppendMeta(dst []byte, meta metadb.ChannelRuntimeMeta, opts runt
 	dst = append(dst, meta.WriteFenceReason)
 	dst = runtimeMetaAppendVarint(dst, meta.WriteFenceUntilMS)
 	if opts.includeRouteGeneration {
-		dst = runtimeMetaAppendUvarint(dst, meta.RouteGeneration)
+		dst = runtimeMetaAppendUvarint(dst, routeGen)
 	}
 	return dst
+}
+
+// runtimeMetaAppendNormalizedUint64s encodes a sorted, deduplicated uint64 set
+// matching metadb.NormalizeChannelRuntimeMeta without cloning already-canonical
+// slices or mutating caller storage.
+func runtimeMetaAppendNormalizedUint64s(dst []byte, values []uint64) []byte {
+	if len(values) == 0 {
+		return append(dst, 0)
+	}
+	strictlyIncreasing := true
+	for i := 1; i < len(values); i++ {
+		if values[i] <= values[i-1] {
+			strictlyIncreasing = false
+			break
+		}
+	}
+	if strictlyIncreasing {
+		return runtimeMetaAppendUint64s(dst, values)
+	}
+	var stack [16]uint64
+	var tmp []uint64
+	if len(values) <= len(stack) {
+		tmp = stack[:len(values)]
+	} else {
+		tmp = make([]uint64, len(values))
+	}
+	copy(tmp, values)
+	slices.Sort(tmp)
+	tmp = slices.Compact(tmp)
+	return runtimeMetaAppendUint64s(dst, tmp)
 }
 
 func runtimeMetaReadMeta(body []byte, offset int, opts runtimeMetaEncodeOptions) (metadb.ChannelRuntimeMeta, int, error) {
@@ -468,73 +529,252 @@ func runtimeMetaReadMeta(body []byte, offset int, opts runtimeMetaEncodeOptions)
 
 func runtimeMetaReadMetaExpected(body []byte, offset int, opts runtimeMetaEncodeOptions, expectedChannelID string) (metadb.ChannelRuntimeMeta, int, error) {
 	var meta metadb.ChannelRuntimeMeta
+	next, spans, err := runtimeMetaReadMetaSpans(body, offset, opts, expectedChannelID, &meta, nil)
+	if err != nil {
+		return metadb.ChannelRuntimeMeta{}, next, err
+	}
+	if spans.chStart < spans.chEnd && spans.wfStart < spans.wfEnd {
+		var sb strings.Builder
+		sb.Grow((spans.chEnd - spans.chStart) + (spans.wfEnd - spans.wfStart))
+		sb.Write(body[spans.chStart:spans.chEnd])
+		sb.Write(body[spans.wfStart:spans.wfEnd])
+		packed := sb.String()
+		chLen := spans.chEnd - spans.chStart
+		meta.ChannelID = packed[:chLen]
+		meta.WriteFenceToken = packed[chLen:]
+	} else {
+		if spans.chStart < spans.chEnd {
+			meta.ChannelID = string(body[spans.chStart:spans.chEnd])
+		}
+		if spans.wfStart < spans.wfEnd {
+			meta.WriteFenceToken = string(body[spans.wfStart:spans.wfEnd])
+		}
+	}
+	return meta, next, nil
+}
+
+// runtimeUint64Arena packs decoded Replicas and ISR slices across a batch into
+// shared slabs while preserving 3-index full-slice capacity isolation (s:e:e).
+type runtimeUint64Arena struct {
+	buf []uint64
+}
+
+func (a *runtimeUint64Arena) reserve(n int) {
+	if n > len(a.buf) {
+		a.buf = make([]uint64, n)
+	}
+}
+
+func (a *runtimeUint64Arena) alloc(n int) []uint64 {
+	if n == 0 {
+		return nil
+	}
+	if len(a.buf) < n {
+		capSize := 256
+		if n > capSize {
+			capSize = n
+		}
+		a.buf = make([]uint64, capSize)
+	}
+	out := a.buf[:n:n]
+	a.buf = a.buf[n:]
+	return out
+}
+
+type wireStringPatch struct {
+	dst   *string
+	alias *string
+	start int
+	end   int
+}
+
+type runtimeMetaStringSpans struct {
+	chStart int
+	chEnd   int
+	wfStart int
+	wfEnd   int
+}
+
+// runtimeMetaReadStringSpan reads a length-prefixed string header without
+// allocating. When the bytes match expected, matched is returned with an empty
+// span; otherwise start < end identifies the raw slice inside body.
+func runtimeMetaReadStringSpan(body []byte, offset int, expected string) (matched string, start, end, next int, err error) {
+	length, pos, err := runtimeMetaReadUvarint(body, offset)
+	if err != nil {
+		return "", 0, 0, offset, err
+	}
+	endPos := pos + int(length)
+	if endPos < pos || endPos > len(body) {
+		return "", 0, 0, pos, fmt.Errorf("metastore: short string")
+	}
+	if length == 0 {
+		return "", 0, 0, endPos, nil
+	}
+	raw := body[pos:endPos]
+	if len(expected) == len(raw) && string(raw) == expected {
+		return expected, 0, 0, endPos, nil
+	}
+	return "", pos, endPos, endPos, nil
+}
+
+// materializeWireStringPatches packs all recorded spans from body into a single
+// pure-Go strings.Builder allocation without escaping caller stack patch arrays.
+func materializeWireStringPatches(body []byte, patches []wireStringPatch, totalBytes int) {
+	if len(patches) == 0 {
+		return
+	}
+	if len(patches) == 1 {
+		p := patches[0]
+		s := string(body[p.start:p.end])
+		*p.dst = s
+		if p.alias != nil {
+			*p.alias = s
+		}
+		return
+	}
+	var sb strings.Builder
+	sb.Grow(totalBytes)
+	for _, p := range patches {
+		sb.Write(body[p.start:p.end])
+	}
+	packed := sb.String()
+	pos := 0
+	for _, p := range patches {
+		n := p.end - p.start
+		s := packed[pos : pos+n]
+		*p.dst = s
+		if p.alias != nil {
+			*p.alias = s
+		}
+		pos += n
+	}
+}
+
+func runtimeMetaReadMetaSpans(
+	body []byte,
+	offset int,
+	opts runtimeMetaEncodeOptions,
+	expectedChannelID string,
+	meta *metadb.ChannelRuntimeMeta,
+	u64Arena *runtimeUint64Arena,
+) (int, runtimeMetaStringSpans, error) {
+	*meta = metadb.ChannelRuntimeMeta{}
+	var spans runtimeMetaStringSpans
 	var err error
-	if meta.ChannelID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedChannelID); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+	if meta.ChannelID, spans.chStart, spans.chEnd, offset, err = runtimeMetaReadStringSpan(body, offset, expectedChannelID); err != nil {
+		return offset, spans, err
 	}
 	if meta.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
 	if meta.ChannelEpoch, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
 	if meta.LeaderEpoch, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
-	if meta.Replicas, meta.ISR, offset, err = runtimeMetaReadUint64Pair(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+	if u64Arena != nil {
+		if meta.Replicas, meta.ISR, offset, err = runtimeMetaReadUint64PairArena(body, offset, u64Arena); err != nil {
+			return offset, spans, err
+		}
+	} else {
+		if meta.Replicas, meta.ISR, offset, err = runtimeMetaReadUint64Pair(body, offset); err != nil {
+			return offset, spans, err
+		}
 	}
 	if meta.Leader, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
 	if meta.MinISR, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
 	if offset >= len(body) {
-		return metadb.ChannelRuntimeMeta{}, offset, fmt.Errorf("metastore: short runtime meta status")
+		return offset, spans, fmt.Errorf("metastore: short runtime meta status")
 	}
 	meta.Status = body[offset]
 	offset++
 	if meta.Features, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
 	if meta.LeaseUntilMS, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
 	if meta.RetentionThroughSeq, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
 	if meta.RetentionUpdatedAtMS, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
 	if !opts.includeWriteFence {
 		if opts.includeRouteGeneration {
 			if meta.RouteGeneration, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
-				return metadb.ChannelRuntimeMeta{}, offset, err
+				return offset, spans, err
 			}
 		}
-		return metadb.NormalizeOwnedChannelRuntimeMeta(meta), offset, nil
+		*meta = metadb.NormalizeOwnedChannelRuntimeMeta(*meta)
+		return offset, spans, nil
 	}
-	if meta.WriteFenceToken, offset, err = runtimeMetaReadString(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+	if meta.WriteFenceToken, spans.wfStart, spans.wfEnd, offset, err = runtimeMetaReadStringSpan(body, offset, ""); err != nil {
+		return offset, spans, err
 	}
 	if meta.WriteFenceVersion, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
 	if offset >= len(body) {
-		return metadb.ChannelRuntimeMeta{}, offset, fmt.Errorf("metastore: short runtime meta write fence reason")
+		return offset, spans, fmt.Errorf("metastore: short runtime meta write fence reason")
 	}
 	meta.WriteFenceReason = body[offset]
 	offset++
 	if meta.WriteFenceUntilMS, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.ChannelRuntimeMeta{}, offset, err
+		return offset, spans, err
 	}
 	if opts.includeRouteGeneration {
 		if meta.RouteGeneration, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
-			return metadb.ChannelRuntimeMeta{}, offset, err
+			return offset, spans, err
 		}
 	}
-	return metadb.NormalizeOwnedChannelRuntimeMeta(meta), offset, nil
+	*meta = metadb.NormalizeOwnedChannelRuntimeMeta(*meta)
+	return offset, spans, nil
+}
+
+func runtimeMetaReadUint64PairArena(body []byte, offset int, arena *runtimeUint64Arena) ([]uint64, []uint64, int, error) {
+	rCount, next, err := runtimeMetaReadUvarint(body, offset)
+	if err != nil {
+		return nil, nil, offset, err
+	}
+	offset = next
+	rLen, err := runtimeMetaCollectionLen(rCount, len(body)-offset, "runtime meta uint64 list")
+	if err != nil {
+		return nil, nil, offset, err
+	}
+	var outR []uint64
+	if rLen > 0 {
+		outR = arena.alloc(rLen)
+		for i := range outR {
+			if outR[i], offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+				return nil, nil, offset, err
+			}
+		}
+	}
+	iCount, next, err := runtimeMetaReadUvarint(body, offset)
+	if err != nil {
+		return nil, nil, offset, err
+	}
+	offset = next
+	iLen, err := runtimeMetaCollectionLen(iCount, len(body)-offset, "runtime meta uint64 list")
+	if err != nil {
+		return nil, nil, offset, err
+	}
+	var outI []uint64
+	if iLen > 0 {
+		outI = arena.alloc(iLen)
+		for i := range outI {
+			if outI[i], offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+				return nil, nil, offset, err
+			}
+		}
+	}
+	return outR, outI, offset, nil
 }
 
 // runtimeMetaReadUint64Pair decodes adjacent Replicas and ISR lists into one
@@ -663,15 +903,21 @@ func runtimeMetaReadMarker(body []byte, offset int, label string) (byte, int, er
 }
 
 func runtimeMetaAppendUvarint(dst []byte, v uint64) []byte {
-	var buf [binary.MaxVarintLen64]byte
-	n := binary.PutUvarint(buf[:], v)
-	return append(dst, buf[:n]...)
+	if v < 0x80 {
+		return append(dst, byte(v))
+	}
+	return binary.AppendUvarint(dst, v)
 }
 
 func runtimeMetaAppendVarint(dst []byte, v int64) []byte {
-	var buf [binary.MaxVarintLen64]byte
-	n := binary.PutVarint(buf[:], v)
-	return append(dst, buf[:n]...)
+	ux := uint64(v) << 1
+	if v < 0 {
+		ux = ^ux
+	}
+	if ux < 0x80 {
+		return append(dst, byte(ux))
+	}
+	return binary.AppendVarint(dst, v)
 }
 
 func runtimeMetaAppendString(dst []byte, v string) []byte {
@@ -682,6 +928,9 @@ func runtimeMetaAppendString(dst []byte, v string) []byte {
 func runtimeMetaReadUvarint(body []byte, offset int) (uint64, int, error) {
 	if offset >= len(body) {
 		return 0, offset, fmt.Errorf("metastore: short uvarint")
+	}
+	if b := body[offset]; b < 0x80 {
+		return uint64(b), offset + 1, nil
 	}
 	v, n := binary.Uvarint(body[offset:])
 	if n <= 0 {
@@ -694,11 +943,61 @@ func runtimeMetaReadVarint(body []byte, offset int) (int64, int, error) {
 	if offset >= len(body) {
 		return 0, offset, fmt.Errorf("metastore: short varint")
 	}
+	if b := body[offset]; b < 0x80 {
+		ux := uint64(b)
+		x := int64(ux >> 1)
+		if ux&1 != 0 {
+			x = ^x
+		}
+		return x, offset + 1, nil
+	}
 	v, n := binary.Varint(body[offset:])
 	if n <= 0 {
 		return 0, offset, fmt.Errorf("metastore: invalid varint")
 	}
 	return v, offset + n, nil
+}
+
+// runtimeMetaReadStatus decodes an RPC status string without allocating for
+// known canonical status literals.
+func runtimeMetaReadStatus(body []byte, offset int) (string, int, error) {
+	length, next, err := runtimeMetaReadUvarint(body, offset)
+	if err != nil {
+		return "", offset, err
+	}
+	offset = next
+	end := offset + int(length)
+	if end < offset || end > len(body) {
+		return "", offset, fmt.Errorf("metastore: short string")
+	}
+	if length == 0 {
+		return "", end, nil
+	}
+	raw := body[offset:end]
+	switch string(raw) {
+	case rpcStatusOK:
+		return rpcStatusOK, end, nil
+	case rpcStatusNotFound:
+		return rpcStatusNotFound, end, nil
+	case rpcStatusNotLeader:
+		return rpcStatusNotLeader, end, nil
+	case rpcStatusNoLeader:
+		return rpcStatusNoLeader, end, nil
+	case rpcStatusNoSlot:
+		return rpcStatusNoSlot, end, nil
+	case rpcStatusStaleMeta:
+		return rpcStatusStaleMeta, end, nil
+	case rpcStatusStaleRoute:
+		return rpcStatusStaleRoute, end, nil
+	case rpcStatusInvalidArgument:
+		return rpcStatusInvalidArgument, end, nil
+	case rpcStatusCorruptValue:
+		return rpcStatusCorruptValue, end, nil
+	case rpcStatusError:
+		return rpcStatusError, end, nil
+	default:
+		return string(raw), end, nil
+	}
 }
 
 func runtimeMetaReadInt(body []byte, offset int, label string) (int, int, error) {
@@ -787,5 +1086,5 @@ func estimateRuntimeMetaResponseBinarySize(resp runtimeMetaRPCResponse) int {
 }
 
 func estimateRuntimeMetaBinarySize(meta metadb.ChannelRuntimeMeta) int {
-	return len(meta.ChannelID) + len(meta.WriteFenceToken) + binary.MaxVarintLen64*15 + len(meta.Replicas)*binary.MaxVarintLen64 + len(meta.ISR)*binary.MaxVarintLen64 + 2
+	return len(meta.ChannelID) + len(meta.WriteFenceToken) + 64 + len(meta.Replicas)*2 + len(meta.ISR)*2
 }

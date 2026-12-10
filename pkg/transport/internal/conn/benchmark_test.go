@@ -53,7 +53,7 @@ func BenchmarkConnWriteOutboundBatch(b *testing.B) {
 
 			c := New(newDeadlineConn(), Config{Limits: limits}, nil)
 			payload := bytes.Repeat([]byte("b"), tc.payloadSize)
-			items := make([]sched.Item, tc.frameCount)
+			items := make([]sched.TypedItem[Outbound], tc.frameCount)
 			var outbounds []Outbound
 			var frames []wire.Frame
 			var buffers net.Buffers
@@ -73,7 +73,7 @@ func BenchmarkConnWriteOutboundBatch(b *testing.B) {
 	}
 }
 
-func fillBenchmarkOutboundItems(items []sched.Item, payload []byte) {
+func fillBenchmarkOutboundItems(items []sched.TypedItem[Outbound], payload []byte) {
 	priorities := [...]core.Priority{
 		core.PriorityRaft,
 		core.PriorityControl,
@@ -81,7 +81,7 @@ func fillBenchmarkOutboundItems(items []sched.Item, payload []byte) {
 		core.PriorityBulk,
 	}
 	for i := range items {
-		items[i] = sched.Item{
+		items[i] = sched.TypedItem[Outbound]{
 			Priority: priorities[i%len(priorities)],
 			Bytes:    len(payload),
 			Value: Outbound{

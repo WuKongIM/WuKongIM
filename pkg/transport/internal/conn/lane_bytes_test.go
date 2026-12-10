@@ -27,7 +27,7 @@ func TestLaneBytesCountSuccessfulWritesOnly(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		var buffers net.Buffers
-		_, _, _ = c.writeOutboundBatch([]sched.Item{{Bytes: 3, Value: Outbound{
+		_, _, _ = c.writeOutboundBatch([]sched.TypedItem[Outbound]{{Bytes: 3, Value: Outbound{
 			Kind: core.FrameKindRPCRequest, Priority: core.PriorityRaft,
 			Payload: core.CopyOwnedBuffer([]byte("xyz")), writeCtx: ctx,
 		}}}, nil, nil, &buffers)

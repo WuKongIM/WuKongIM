@@ -18,22 +18,37 @@ type requestEntry struct {
 	prev, next *requestEntry
 	queued     bool
 	enqueuedAt time.Time
-	// stopExpiry detaches cancellation from the original request context.
+	// queueOwner detaches the zero-allocation fast-path cancellation watcher.
+	queueOwner QueueCancellationOwner
+	// stopExpiry detaches cancellation from a generic request context.
 	stopExpiry func() bool
+}
+
+// OnQueueContextCanceled runs asynchronously when an unbudgeted inbound request
+// context is canceled while queued.
+func (e *requestEntry) OnQueueContextCanceled() {
+	e.req.Dispatch.Mark(rpctrace.DispatchContextCancelCallback)
+	e.service.expire(e, requestError(e.req.Context.Err()), rpctrace.DispatchPathContextExpiry)
 }
 
 // watchQueue avoids a child context and its cancellation tree for a deadline
 // used only by the FIFO. Service.mu serializes registration, dequeue, and expiry.
 func (e *requestEntry) watchQueue(s *Service) {
 	ctx := e.req.Context
-	if ctx != s.ctx && ctx.Done() != nil {
+	if ctx == s.ctx {
+		return
+	}
+	if owner, ok := ctx.(QueueCancellationOwner); ok {
+		if owner.InstallQueueWatcher(e) {
+			e.queueOwner = owner
+			return
+		}
+	}
+	if ctx.Done() != nil {
 		// Unbudgeted inbound requests already have an explicit cancellation
 		// owner. Reuse its single queue hook instead of allocating a child
 		// cancellation tree. Generic contexts retain the standard path.
-		callback := func() {
-			e.req.Dispatch.Mark(rpctrace.DispatchContextCancelCallback)
-			e.service.expire(e, requestError(e.req.Context.Err()), rpctrace.DispatchPathContextExpiry)
-		}
+		callback := e.OnQueueContextCanceled
 		if owner, ok := ctx.(interface{ WatchQueueCancellation(func()) func() bool }); ok {
 			e.stopExpiry = owner.WatchQueueCancellation(callback)
 		} else {
@@ -43,8 +58,13 @@ func (e *requestEntry) watchQueue(s *Service) {
 }
 
 func (e *requestEntry) stopQueueWatch() {
+	if e.queueOwner != nil {
+		e.queueOwner.DetachQueueWatcher()
+		e.queueOwner = nil
+	}
 	if e.stopExpiry != nil {
 		e.stopExpiry()
+		e.stopExpiry = nil
 	}
 }
 
@@ -58,7 +78,9 @@ func (s *Service) appendLocked(e *requestEntry) {
 	s.tail = e
 	s.queuedItems++
 	s.queuedBytes += e.req.retainedBytes
-	s.queueRevision = core.NextStateRevision()
+	if s.observer != nil {
+		s.queueRevision = core.NextStateRevision()
+	}
 	if s.head == e {
 		s.armQueueTimerLocked()
 	}
@@ -81,7 +103,9 @@ func (s *Service) unlinkLocked(e *requestEntry) {
 	e.queued = false
 	s.queuedItems--
 	s.queuedBytes -= e.req.retainedBytes
-	s.queueRevision = core.NextStateRevision()
+	if s.observer != nil {
+		s.queueRevision = core.NextStateRevision()
+	}
 	if wasHead {
 		s.armQueueTimerLocked()
 	}

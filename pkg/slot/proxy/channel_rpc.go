@@ -590,34 +590,50 @@ func readChannel(body []byte, offset int) (metadb.Channel, int, error) {
 }
 
 func readChannelExpected(body []byte, offset int, expectedChannelID string) (metadb.Channel, int, error) {
-	ch, offset, err := readChannelBaseExpected(body, offset, expectedChannelID)
+	var ch metadb.Channel
+	next, chStart, chEnd, err := readChannelSpans(body, offset, expectedChannelID, &ch)
 	if err != nil {
-		return metadb.Channel{}, offset, err
+		return metadb.Channel{}, next, err
+	}
+	if chStart < chEnd {
+		ch.ChannelID = string(body[chStart:chEnd])
+	}
+	return ch, next, nil
+}
+
+func readChannelSpans(body []byte, offset int, expectedChannelID string, ch *metadb.Channel) (int, int, int, error) {
+	var (
+		chStart int
+		chEnd   int
+		err     error
+	)
+	if offset, chStart, chEnd, err = readChannelBaseSpans(body, offset, expectedChannelID, ch); err != nil {
+		return offset, 0, 0, err
 	}
 	if ch.AllowStranger, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.Channel{}, offset, err
+		return offset, 0, 0, err
 	}
 	if ch.SubscriberCount, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
-		return metadb.Channel{}, offset, err
+		return offset, 0, 0, err
 	}
 	if ch.Large, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.Channel{}, offset, err
+		return offset, 0, 0, err
 	}
 	directoryState, next, err := runtimeMetaReadVarint(body, offset)
 	if err != nil {
-		return metadb.Channel{}, offset, err
+		return offset, 0, 0, err
 	}
 	if directoryState < int64(metadb.DirectoryProjectionNone) || directoryState > int64(metadb.DirectoryProjectionReady) {
-		return metadb.Channel{}, offset, fmt.Errorf("%w: invalid directory projection state", metadb.ErrCorruptValue)
+		return offset, 0, 0, fmt.Errorf("%w: invalid directory projection state", metadb.ErrCorruptValue)
 	}
 	ch.DirectoryProjectionState = metadb.DirectoryProjectionState(directoryState)
 	if ch.DirectoryProjectionGeneration, offset, err = runtimeMetaReadUvarint(body, next); err != nil {
-		return metadb.Channel{}, offset, err
+		return offset, 0, 0, err
 	}
 	if (ch.DirectoryProjectionState == metadb.DirectoryProjectionNone) != (ch.DirectoryProjectionGeneration == 0) {
-		return metadb.Channel{}, offset, fmt.Errorf("%w: invalid directory projection generation", metadb.ErrCorruptValue)
+		return offset, 0, 0, fmt.Errorf("%w: invalid directory projection generation", metadb.ErrCorruptValue)
 	}
-	return ch, offset, nil
+	return offset, chStart, chEnd, nil
 }
 
 func readChannelPtrV3(body []byte, offset int) (*metadb.Channel, int, error) {
@@ -711,26 +727,42 @@ func readChannelBase(body []byte, offset int) (metadb.Channel, int, error) {
 
 func readChannelBaseExpected(body []byte, offset int, expectedChannelID string) (metadb.Channel, int, error) {
 	var ch metadb.Channel
-	var err error
-	if ch.ChannelID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedChannelID); err != nil {
-		return metadb.Channel{}, offset, err
+	next, chStart, chEnd, err := readChannelBaseSpans(body, offset, expectedChannelID, &ch)
+	if err != nil {
+		return metadb.Channel{}, next, err
+	}
+	if chStart < chEnd {
+		ch.ChannelID = string(body[chStart:chEnd])
+	}
+	return ch, next, nil
+}
+
+func readChannelBaseSpans(body []byte, offset int, expectedChannelID string, ch *metadb.Channel) (int, int, int, error) {
+	*ch = metadb.Channel{}
+	var (
+		chStart int
+		chEnd   int
+		err     error
+	)
+	if ch.ChannelID, chStart, chEnd, offset, err = runtimeMetaReadStringSpan(body, offset, expectedChannelID); err != nil {
+		return offset, 0, 0, err
 	}
 	if ch.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.Channel{}, offset, err
+		return offset, 0, 0, err
 	}
 	if ch.Ban, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.Channel{}, offset, err
+		return offset, 0, 0, err
 	}
 	if ch.Disband, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.Channel{}, offset, err
+		return offset, 0, 0, err
 	}
 	if ch.SendBan, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
-		return metadb.Channel{}, offset, err
+		return offset, 0, 0, err
 	}
 	if ch.SubscriberMutationVersion, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
-		return metadb.Channel{}, offset, err
+		return offset, 0, 0, err
 	}
-	return ch, offset, nil
+	return offset, chStart, chEnd, nil
 }
 
 func runtimeMetaAppendChannelCursor(dst []byte, cursor metadb.ChannelCursor) []byte {

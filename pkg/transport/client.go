@@ -24,11 +24,11 @@ type Client struct {
 	peers         *peer.Manager
 	observer      *core.ObserverDrain
 	// ownershipMu fences admission before Stop begins waiting on owned calls.
-	ownershipMu sync.Mutex
+	ownershipMu sync.RWMutex
 	stopped     bool
 	// active and retainedBytes include acquire/dial and pending-call responsibility.
-	active        int
-	retainedBytes int64
+	active        atomic.Int64
+	retainedBytes atomic.Int64
 	operations    sync.WaitGroup
 	stopOnce      sync.Once
 	// stopDone includes late dial cleanup and terminal observer delivery.
@@ -129,7 +129,7 @@ func (c *Client) Call(ctx context.Context, nodeID NodeID, shardKey uint64, pri P
 
 // CallOwned sends payload as an RPC request, transfers ownership on successful
 // admission, and waits for the response.
-func (c *Client) CallOwned(ctx context.Context, nodeID NodeID, shardKey uint64, pri Priority, serviceID uint16, payload OwnedBuffer) (_ []byte, err error) {
+func (c *Client) CallOwned(ctx context.Context, nodeID NodeID, shardKey uint64, pri Priority, serviceID uint16, payload OwnedBuffer) ([]byte, error) {
 	retained := int64(payload.RetainedBytes())
 	if !c.admitOperation(retained) {
 		payload.Release()
@@ -138,6 +138,14 @@ func (c *Client) CallOwned(ctx context.Context, nodeID NodeID, shardKey uint64, 
 	// Registered first so request observers finish before ownership is returned.
 	defer c.finishOperation(retained)
 
+	if c.cfg.Observer == nil && c.traceRecorder == nil {
+		rpctrace.TerminalCaptureFrom(ctx).RecorderDisabled()
+		return c.callOwnedCore(ctx, nodeID, shardKey, pri, serviceID, payload, nil)
+	}
+	return c.callOwnedObserved(ctx, nodeID, shardKey, pri, serviceID, payload)
+}
+
+func (c *Client) callOwnedObserved(ctx context.Context, nodeID NodeID, shardKey uint64, pri Priority, serviceID uint16, payload OwnedBuffer) (_ []byte, err error) {
 	if c.cfg.Observer != nil {
 		started := time.Now()
 		defer func() {
@@ -164,6 +172,10 @@ func (c *Client) CallOwned(ctx context.Context, nodeID NodeID, shardKey uint64, 
 		ctx = rpctrace.With(ctx, trace)
 		defer func() { core.FinishRPCTrace(c.cfg.Observer, nodeID, trace, core.RPCTraceResult(err)) }()
 	}
+	return c.callOwnedCore(ctx, nodeID, shardKey, pri, serviceID, payload, trace)
+}
+
+func (c *Client) callOwnedCore(ctx context.Context, nodeID NodeID, shardKey uint64, pri Priority, serviceID uint16, payload OwnedBuffer, trace *rpctrace.Trace) ([]byte, error) {
 	acquire := trace.Begin(rpctrace.StagePeerAcquire)
 	peerConn, err := c.peers.Acquire(ctx, nodeID, shardKey)
 	acquire.End(core.RPCTraceResult(err))
@@ -242,32 +254,34 @@ func (c *Client) StopContext(ctx context.Context) error {
 			return nil
 		default:
 		}
-		c.ownershipMu.Lock()
-		incomplete := &StopIncompleteError{cause: ctx.Err(), requests: c.active, retainedBytes: c.retainedBytes}
-		c.ownershipMu.Unlock()
-		return incomplete
+		requests := int(c.active.Load())
+		retained := c.retainedBytes.Load()
+		return &StopIncompleteError{cause: ctx.Err(), requests: requests, retainedBytes: retained}
 	}
 }
 
 // admitOperation joins ownership before a concurrent Stop may wait. The caller
 // retains its payload through acquire/dial and transfers it under existing rules.
 func (c *Client) admitOperation(bytes int64) bool {
-	c.ownershipMu.Lock()
-	defer c.ownershipMu.Unlock()
+	c.ownershipMu.RLock()
 	if c.stopped {
+		c.ownershipMu.RUnlock()
 		return false
 	}
-	c.active++
-	c.retainedBytes += bytes
+	c.active.Add(1)
+	if bytes != 0 {
+		c.retainedBytes.Add(bytes)
+	}
 	c.operations.Add(1)
+	c.ownershipMu.RUnlock()
 	return true
 }
 
 func (c *Client) finishOperation(bytes int64) {
-	c.ownershipMu.Lock()
-	c.active--
-	c.retainedBytes -= bytes
-	c.ownershipMu.Unlock()
+	if bytes != 0 {
+		c.retainedBytes.Add(-bytes)
+	}
+	c.active.Add(-1)
 	c.operations.Done()
 }
 

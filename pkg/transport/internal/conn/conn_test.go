@@ -166,7 +166,7 @@ func TestWriteOutboundBatchAggregatesTrafficAndObservesWriteShape(t *testing.T) 
 	observer := &recordingObserver{}
 	limits := testLimits()
 	c := New(newDeadlineConn(), Config{Limits: limits, Observer: observer, NodeID: 12, SourceID: 77}, nil)
-	items := []sched.Item{
+	items := []sched.TypedItem[Outbound]{
 		{Bytes: 3, Value: Outbound{Kind: core.FrameKindRPCRequest, Priority: core.PriorityRaft, Payload: core.CopyOwnedBuffer([]byte("one"))}},
 		{Bytes: 3, Value: Outbound{Kind: core.FrameKindRPCRequest, Priority: core.PriorityRPC, Payload: core.CopyOwnedBuffer([]byte("two"))}},
 		{Bytes: 5, Value: Outbound{Kind: core.FrameKindRPCResponse, Priority: core.PriorityRPC, Payload: core.CopyOwnedBuffer([]byte("three"))}},
@@ -215,8 +215,8 @@ func TestWriteOutboundBatchAggregatesTrafficAndObservesWriteShape(t *testing.T) 
 func TestCollectAvailableWriteItemsAddsImmediateSchedulerBacklog(t *testing.T) {
 	limits := testLimits()
 	c := New(newDeadlineConn(), Config{Limits: limits}, nil)
-	batch := make([]sched.Item, 1, limits.MaxBatchFrames)
-	batch[0] = sched.Item{
+	batch := make([]sched.TypedItem[Outbound], 1, limits.MaxBatchFrames)
+	batch[0] = sched.TypedItem[Outbound]{
 		Priority: core.PriorityRPC,
 		Bytes:    3,
 		Value: Outbound{
@@ -225,7 +225,7 @@ func TestCollectAvailableWriteItemsAddsImmediateSchedulerBacklog(t *testing.T) {
 			Payload:  core.CopyOwnedBuffer([]byte("one")),
 		},
 	}
-	if err := c.scheduler.Enqueue(context.Background(), sched.Item{
+	if err := c.scheduler.Enqueue(context.Background(), sched.TypedItem[Outbound]{
 		Priority: core.PriorityRPC,
 		Bytes:    3,
 		Value: Outbound{
@@ -255,7 +255,7 @@ func TestCollectAvailableWriteItemsWaitsForRPCBatch(t *testing.T) {
 	limits := testLimits()
 	limits.WriteBatchMaxWait = 100 * time.Microsecond
 	c := New(newDeadlineConn(), Config{Limits: limits}, nil)
-	batch := []sched.Item{{
+	batch := []sched.TypedItem[Outbound]{{
 		Priority: core.PriorityRPC,
 		Bytes:    3,
 		Value: Outbound{
@@ -270,7 +270,7 @@ func TestCollectAvailableWriteItemsWaitsForRPCBatch(t *testing.T) {
 		if wait != limits.WriteBatchMaxWait {
 			t.Fatalf("write batch wait = %s, want %s", wait, limits.WriteBatchMaxWait)
 		}
-		if err := c.scheduler.Enqueue(context.Background(), sched.Item{
+		if err := c.scheduler.Enqueue(context.Background(), sched.TypedItem[Outbound]{
 			Priority: core.PriorityRPC,
 			Bytes:    3,
 			Value: Outbound{
@@ -295,7 +295,7 @@ func TestCollectAvailableWriteItemsDoesNotWaitForControl(t *testing.T) {
 	limits := testLimits()
 	limits.WriteBatchMaxWait = 100 * time.Microsecond
 	c := New(newDeadlineConn(), Config{Limits: limits}, nil)
-	batch := []sched.Item{{
+	batch := []sched.TypedItem[Outbound]{{
 		Priority: core.PriorityControl,
 		Bytes:    3,
 		Value: Outbound{

@@ -32,8 +32,9 @@ type Config struct {
 	SourceID uint64
 }
 
-// Item is one schedulable transport frame.
-type Item struct {
+// TypedItem is one schedulable transport frame carrying a typed payload value
+// without interface boxing allocations.
+type TypedItem[T any] struct {
 	// Priority selects the weighted scheduler lane.
 	Priority core.Priority
 	// Bytes is the logical batch byte size; negative values are treated as zero.
@@ -41,23 +42,26 @@ type Item struct {
 	// RetainedBytes is the backing allocation cost; zero falls back to Bytes.
 	RetainedBytes int
 	// Value carries the caller-owned frame payload or metadata.
-	Value any
+	Value T
 	// enqueuedAt records when the item entered the queue for wait observations.
 	enqueuedAt time.Time
 }
 
-type lane struct {
+// Item preserves the untyped scheduler item alias for existing callers and tests.
+type Item = TypedItem[any]
+
+type lane[T any] struct {
 	priority core.Priority
 	weight   int64
 	deficit  int64
-	queue    []Item
+	queue    []TypedItem[T]
 	head     int
 	items    int
 	bytes    int64
 }
 
-// Scheduler is a byte-aware weighted priority queue.
-type Scheduler struct {
+// TypedScheduler is a byte-aware weighted priority queue with typed values.
+type TypedScheduler[T any] struct {
 	mu   sync.Mutex
 	cond *sync.Cond
 	// urgentReady interrupts optional coalescing when control or Raft work arrives.
@@ -70,7 +74,7 @@ type Scheduler struct {
 	observer       core.Observer
 	sourceID       uint64
 
-	lanes         []lane
+	lanes         []lane[T]
 	nextLane      int
 	roundOpen     bool
 	roundSeen     int
@@ -82,8 +86,16 @@ type Scheduler struct {
 	stopErr       error
 }
 
-// New creates a scheduler with configured queue limits and default batch limits.
+// Scheduler preserves the untyped scheduler alias for existing callers and tests.
+type Scheduler = TypedScheduler[any]
+
+// New creates an untyped scheduler with configured queue limits and default batch limits.
 func New(cfg Config) *Scheduler {
+	return NewTyped[any](cfg)
+}
+
+// NewTyped creates a typed scheduler that avoids boxing value payloads into any.
+func NewTyped[T any](cfg Config) *TypedScheduler[T] {
 	maxBatchFrames := cfg.MaxBatchFrames
 	if maxBatchFrames <= 0 {
 		maxBatchFrames = defaultMaxBatchFrames
@@ -93,7 +105,7 @@ func New(cfg Config) *Scheduler {
 		maxBatchBytes = defaultMaxBatchBytes
 	}
 
-	s := &Scheduler{
+	s := &TypedScheduler[T]{
 		urgentReady:    make(chan struct{}, 1),
 		maxItems:       cfg.MaxItems,
 		maxBytes:       cfg.MaxBytes,
@@ -101,7 +113,7 @@ func New(cfg Config) *Scheduler {
 		maxBatchBytes:  int64(maxBatchBytes),
 		observer:       cfg.Observer,
 		sourceID:       cfg.SourceID,
-		lanes: []lane{
+		lanes: []lane[T]{
 			{priority: core.PriorityRaft, weight: 8},
 			{priority: core.PriorityControl, weight: 6},
 			{priority: core.PriorityRPC, weight: 4},
@@ -113,64 +125,95 @@ func New(cfg Config) *Scheduler {
 }
 
 // Enqueue adds an item unless the context is canceled, the scheduler is stopped, or limits are full.
-func (s *Scheduler) Enqueue(ctx context.Context, item Item) error {
+func (s *TypedScheduler[T]) Enqueue(ctx context.Context, item TypedItem[T]) error {
 	if err := ctx.Err(); err != nil {
-		total, lane := s.snapshotQueuePair(item.Priority)
-		s.observeEnqueue("canceled", item, total, lane)
+		if s.observer != nil {
+			total, laneSnap := s.snapshotQueuePair(item.Priority)
+			s.observeEnqueue("canceled", item, total, laneSnap)
+		}
 		return err
 	}
 	if err := item.Priority.Validate(); err != nil {
-		total, lane := s.snapshotQueuePair(item.Priority)
-		s.observeEnqueue("invalid", item, total, lane)
+		if s.observer != nil {
+			total, laneSnap := s.snapshotQueuePair(item.Priority)
+			s.observeEnqueue("invalid", item, total, laneSnap)
+		}
 		return err
 	}
 	if item.Bytes < 0 {
 		item.Bytes = 0
 	}
 
+	observe := s.observer != nil
 	s.mu.Lock()
 
 	if s.stopped {
-		snapshot := s.snapshotQueueLocked()
-		laneSnapshot := s.snapshotLaneQueueLocked(item.Priority)
+		var snapshot, laneSnapshot queueSnapshot
+		if observe {
+			snapshot = s.snapshotQueueLocked()
+			laneSnapshot = s.snapshotLaneQueueLocked(item.Priority)
+		}
 		s.mu.Unlock()
-		s.observeEnqueue("stopped", item, snapshot, laneSnapshot)
+		if observe {
+			s.observeEnqueue("stopped", item, snapshot, laneSnapshot)
+		}
 		return core.ErrStopped
 	}
 	if err := ctx.Err(); err != nil {
-		snapshot := s.snapshotQueueLocked()
-		laneSnapshot := s.snapshotLaneQueueLocked(item.Priority)
+		var snapshot, laneSnapshot queueSnapshot
+		if observe {
+			snapshot = s.snapshotQueueLocked()
+			laneSnapshot = s.snapshotLaneQueueLocked(item.Priority)
+		}
 		s.mu.Unlock()
-		s.observeEnqueue("canceled", item, snapshot, laneSnapshot)
+		if observe {
+			s.observeEnqueue("canceled", item, snapshot, laneSnapshot)
+		}
 		return err
 	}
 	if s.maxItems > 0 && s.queuedItems+1 > s.maxItems {
-		snapshot := s.snapshotQueueLocked()
-		laneSnapshot := s.snapshotLaneQueueLocked(item.Priority)
+		var snapshot, laneSnapshot queueSnapshot
+		if observe {
+			snapshot = s.snapshotQueueLocked()
+			laneSnapshot = s.snapshotLaneQueueLocked(item.Priority)
+		}
 		s.mu.Unlock()
-		s.observeEnqueue("full", item, snapshot, laneSnapshot)
+		if observe {
+			s.observeEnqueue("full", item, snapshot, laneSnapshot)
+		}
 		return core.ErrQueueFull
 	}
-	if s.maxBytes > 0 && s.queuedBytes+queueBytes(item) > s.maxBytes {
-		snapshot := s.snapshotQueueLocked()
-		laneSnapshot := s.snapshotLaneQueueLocked(item.Priority)
+	itemQueueBytes := queueBytes(item)
+	if s.maxBytes > 0 && s.queuedBytes+itemQueueBytes > s.maxBytes {
+		var snapshot, laneSnapshot queueSnapshot
+		if observe {
+			snapshot = s.snapshotQueueLocked()
+			laneSnapshot = s.snapshotLaneQueueLocked(item.Priority)
+		}
 		s.mu.Unlock()
-		s.observeEnqueue("full", item, snapshot, laneSnapshot)
+		if observe {
+			s.observeEnqueue("full", item, snapshot, laneSnapshot)
+		}
 		return core.ErrQueueFull
 	}
 
 	for i := range s.lanes {
 		if s.lanes[i].priority == item.Priority {
 			s.lanes[i].compactQueueIfFull()
-			item.enqueuedAt = time.Now()
+			if observe {
+				item.enqueuedAt = time.Now()
+			}
 			s.lanes[i].queue = append(s.lanes[i].queue, item)
 			s.lanes[i].items++
-			s.lanes[i].bytes += queueBytes(item)
+			s.lanes[i].bytes += itemQueueBytes
 			s.queuedItems++
-			s.queuedBytes += queueBytes(item)
-			s.queueRevision = core.NextStateRevision()
-			snapshot := s.snapshotQueueLocked()
-			laneSnapshot := s.snapshotLaneQueueLocked(item.Priority)
+			s.queuedBytes += itemQueueBytes
+			var snapshot, laneSnapshot queueSnapshot
+			if observe {
+				s.queueRevision = core.NextStateRevision()
+				snapshot = s.snapshotQueueLocked()
+				laneSnapshot = s.snapshotLaneQueueLocked(item.Priority)
+			}
 			s.cond.Signal()
 			if item.Priority == core.PriorityControl || item.Priority == core.PriorityRaft {
 				select {
@@ -179,22 +222,29 @@ func (s *Scheduler) Enqueue(ctx context.Context, item Item) error {
 				}
 			}
 			s.mu.Unlock()
-			s.observeEnqueue("ok", item, snapshot, laneSnapshot)
+			if observe {
+				s.observeEnqueue("ok", item, snapshot, laneSnapshot)
+			}
 			return nil
 		}
 	}
-	snapshot := s.snapshotQueueLocked()
-	laneSnapshot := s.snapshotLaneQueueLocked(item.Priority)
+	var snapshot, laneSnapshot queueSnapshot
+	if observe {
+		snapshot = s.snapshotQueueLocked()
+		laneSnapshot = s.snapshotLaneQueueLocked(item.Priority)
+	}
 	s.mu.Unlock()
-	s.observeEnqueue("invalid", item, snapshot, laneSnapshot)
+	if observe {
+		s.observeEnqueue("invalid", item, snapshot, laneSnapshot)
+	}
 	return core.ErrInvalidPriority
 }
 
 // UrgentReady wakes an optional writer delay; a stale signal may only shorten it.
-func (s *Scheduler) UrgentReady() <-chan struct{} { return s.urgentReady }
+func (s *TypedScheduler[T]) UrgentReady() <-chan struct{} { return s.urgentReady }
 
 // NextBatch returns the next weighted batch without blocking.
-func (s *Scheduler) NextBatch() []Item {
+func (s *TypedScheduler[T]) NextBatch() []TypedItem[T] {
 	s.mu.Lock()
 
 	if s.queuedItems == 0 {
@@ -208,7 +258,7 @@ func (s *Scheduler) NextBatch() []Item {
 }
 
 // NextBatchInto returns the next available batch without blocking and reuses dst storage.
-func (s *Scheduler) NextBatchInto(dst []Item) []Item {
+func (s *TypedScheduler[T]) NextBatchInto(dst []TypedItem[T]) []TypedItem[T] {
 	s.mu.Lock()
 
 	if s.queuedItems == 0 {
@@ -222,7 +272,7 @@ func (s *Scheduler) NextBatchInto(dst []Item) []Item {
 }
 
 // WaitBatch blocks until a batch is available or the scheduler is stopped.
-func (s *Scheduler) WaitBatch() ([]Item, error) {
+func (s *TypedScheduler[T]) WaitBatch() ([]TypedItem[T], error) {
 	s.mu.Lock()
 
 	for s.queuedItems == 0 && !s.stopped {
@@ -242,7 +292,7 @@ func (s *Scheduler) WaitBatch() ([]Item, error) {
 //
 // It appends the returned items into dst[:0], allowing hot callers to reuse
 // batch storage across write-loop iterations.
-func (s *Scheduler) WaitBatchInto(dst []Item) ([]Item, error) {
+func (s *TypedScheduler[T]) WaitBatchInto(dst []TypedItem[T]) ([]TypedItem[T], error) {
 	s.mu.Lock()
 
 	for s.queuedItems == 0 && !s.stopped {
@@ -259,7 +309,7 @@ func (s *Scheduler) WaitBatchInto(dst []Item) ([]Item, error) {
 }
 
 // Stop marks the scheduler stopped, drains queued items back to caller ownership, and wakes all waiters.
-func (s *Scheduler) Stop(err error) []Item {
+func (s *TypedScheduler[T]) Stop(err error) []TypedItem[T] {
 	s.mu.Lock()
 
 	if s.stopped {
@@ -273,9 +323,9 @@ func (s *Scheduler) Stop(err error) []Item {
 	s.stopped = true
 	s.stopErr = err
 	drained := s.drainLocked()
-	s.queueRevision = core.NextStateRevision()
 	var events []core.Event
 	if s.observer != nil {
+		s.queueRevision = core.NextStateRevision()
 		events = s.stoppedQueueEventsLocked()
 	}
 	s.cond.Broadcast()
@@ -285,14 +335,14 @@ func (s *Scheduler) Stop(err error) []Item {
 	return drained
 }
 
-func (s *Scheduler) nextBatchLocked(dst []Item, observe bool) ([]Item, batchObservation) {
+func (s *TypedScheduler[T]) nextBatchLocked(dst []TypedItem[T], observe bool) ([]TypedItem[T], batchObservation) {
 	batch := dst[:0]
 	if batch == nil {
 		batchCap := s.maxBatchFrames
 		if s.queuedItems < batchCap {
 			batchCap = s.queuedItems
 		}
-		batch = make([]Item, 0, batchCap)
+		batch = make([]TypedItem[T], 0, batchCap)
 	}
 	observation := batchObservation{enabled: observe}
 	var batchBytes int64
@@ -338,7 +388,7 @@ func (s *Scheduler) nextBatchLocked(dst []Item, observe bool) ([]Item, batchObse
 			s.finishLaneLocked()
 		}
 	}
-	if len(batch) > 0 {
+	if observe && len(batch) > 0 {
 		s.queueRevision = core.NextStateRevision()
 	}
 
@@ -356,7 +406,7 @@ func (s *Scheduler) nextBatchLocked(dst []Item, observe bool) ([]Item, batchObse
 	return batch, observation
 }
 
-func (s *Scheduler) openRoundLocked() {
+func (s *TypedScheduler[T]) openRoundLocked() {
 	if s.roundOpen {
 		return
 	}
@@ -370,7 +420,7 @@ func (s *Scheduler) openRoundLocked() {
 	s.roundOutput = false
 }
 
-func (s *Scheduler) finishLaneLocked() {
+func (s *TypedScheduler[T]) finishLaneLocked() {
 	s.nextLane = (s.nextLane + 1) % len(s.lanes)
 	s.roundSeen++
 	if s.roundSeen < len(s.lanes) {
@@ -385,7 +435,7 @@ func (s *Scheduler) finishLaneLocked() {
 	}
 }
 
-func (s *Scheduler) fastForwardRoundLocked() {
+func (s *TypedScheduler[T]) fastForwardRoundLocked() {
 	rounds := int64(math.MaxInt64)
 	for i := range s.lanes {
 		l := &s.lanes[i]
@@ -413,12 +463,13 @@ func (s *Scheduler) fastForwardRoundLocked() {
 	s.roundOpen = true
 }
 
-func (l *lane) front() Item {
+func (l *lane[T]) front() TypedItem[T] {
 	return l.queue[l.head]
 }
 
-func (l *lane) popFront() {
-	l.queue[l.head] = Item{}
+func (l *lane[T]) popFront() {
+	var zero TypedItem[T]
+	l.queue[l.head] = zero
 	l.head++
 	if l.head == len(l.queue) {
 		l.queue = l.queue[:0]
@@ -426,7 +477,7 @@ func (l *lane) popFront() {
 	}
 }
 
-func (l *lane) compactQueueIfFull() {
+func (l *lane[T]) compactQueueIfFull() {
 	if l.items == 0 {
 		l.queue = l.queue[:0]
 		l.head = 0
@@ -436,14 +487,15 @@ func (l *lane) compactQueueIfFull() {
 		return
 	}
 	copy(l.queue, l.queue[l.head:])
+	var zero TypedItem[T]
 	for i := l.items; i < len(l.queue); i++ {
-		l.queue[i] = Item{}
+		l.queue[i] = zero
 	}
 	l.queue = l.queue[:l.items]
 	l.head = 0
 }
 
-func queueBytes(item Item) int64 {
+func queueBytes[T any](item TypedItem[T]) int64 {
 	if item.RetainedBytes > item.Bytes {
 		return int64(item.RetainedBytes)
 	}
@@ -453,7 +505,7 @@ func queueBytes(item Item) int64 {
 	return int64(item.Bytes)
 }
 
-func scheduleCost(item Item) int64 {
+func scheduleCost[T any](item TypedItem[T]) int64 {
 	if item.Bytes <= 0 {
 		return 1
 	}
@@ -478,19 +530,19 @@ type batchObservation struct {
 	laneSnapshots [schedulerLaneCount]queueSnapshot
 }
 
-func (s *Scheduler) snapshotQueue() queueSnapshot {
+func (s *TypedScheduler[T]) snapshotQueue() queueSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.snapshotQueueLocked()
 }
 
-func (s *Scheduler) snapshotQueuePair(priority core.Priority) (queueSnapshot, queueSnapshot) {
+func (s *TypedScheduler[T]) snapshotQueuePair(priority core.Priority) (queueSnapshot, queueSnapshot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.snapshotQueueLocked(), s.snapshotLaneQueueLocked(priority)
 }
 
-func (s *Scheduler) snapshotQueueLocked() queueSnapshot {
+func (s *TypedScheduler[T]) snapshotQueueLocked() queueSnapshot {
 	return queueSnapshot{
 		items:         s.queuedItems,
 		capacity:      s.maxItems,
@@ -500,7 +552,7 @@ func (s *Scheduler) snapshotQueueLocked() queueSnapshot {
 	}
 }
 
-func (s *Scheduler) snapshotLaneQueueLocked(priority core.Priority) queueSnapshot {
+func (s *TypedScheduler[T]) snapshotLaneQueueLocked(priority core.Priority) queueSnapshot {
 	snapshot := queueSnapshot{
 		capacity:      s.maxItems,
 		bytesCapacity: s.maxBytes,
@@ -517,7 +569,7 @@ func (s *Scheduler) snapshotLaneQueueLocked(priority core.Priority) queueSnapsho
 	return snapshot
 }
 
-func (s *Scheduler) observeBatch(batch []Item, observation batchObservation) {
+func (s *TypedScheduler[T]) observeBatch(batch []TypedItem[T], observation batchObservation) {
 	if s.observer == nil || !observation.enabled {
 		return
 	}
@@ -560,7 +612,7 @@ func (s *Scheduler) observeBatch(batch []Item, observation batchObservation) {
 	}
 }
 
-func (s *Scheduler) observeEnqueue(result string, item Item, snapshot queueSnapshot, laneSnapshot queueSnapshot) {
+func (s *TypedScheduler[T]) observeEnqueue(result string, item TypedItem[T], snapshot queueSnapshot, laneSnapshot queueSnapshot) {
 	if s.observer == nil {
 		return
 	}
@@ -583,17 +635,17 @@ func (s *Scheduler) observeEnqueue(result string, item Item, snapshot queueSnaps
 		Items:         laneSnapshot.items,
 		Capacity:      laneSnapshot.capacity,
 		Bytes:         int(laneSnapshot.bytes),
-		BytesCapacity: laneSnapshot.bytesCapacity,
+		BytesCapacity: snapshot.bytesCapacity,
 	})
 }
 
-func (s *Scheduler) stoppedQueueEventsLocked() []core.Event {
+func (s *TypedScheduler[T]) stoppedQueueEventsLocked() []core.Event {
 	events := make([]core.Event, 0, len(s.lanes))
-	for _, lane := range s.lanes {
+	for _, l := range s.lanes {
 		events = append(events, core.Event{
 			Name:          "scheduler_queue",
 			SourceID:      s.sourceID,
-			Priority:      lane.priority,
+			Priority:      l.priority,
 			Result:        "stopped",
 			Revision:      s.queueRevision,
 			Capacity:      s.maxItems,
@@ -603,7 +655,7 @@ func (s *Scheduler) stoppedQueueEventsLocked() []core.Event {
 	return events
 }
 
-func (s *Scheduler) observeAll(events []core.Event) {
+func (s *TypedScheduler[T]) observeAll(events []core.Event) {
 	if s.observer == nil {
 		return
 	}
@@ -612,22 +664,23 @@ func (s *Scheduler) observeAll(events []core.Event) {
 	}
 }
 
-func (s *Scheduler) drainLocked() []Item {
+func (s *TypedScheduler[T]) drainLocked() []TypedItem[T] {
 	if s.queuedItems == 0 {
 		return nil
 	}
-	drained := make([]Item, 0, s.queuedItems)
+	drained := make([]TypedItem[T], 0, s.queuedItems)
+	var zero TypedItem[T]
 	for i := range s.lanes {
-		lane := &s.lanes[i]
-		drained = append(drained, lane.queue[lane.head:]...)
-		for j := range lane.queue {
-			lane.queue[j] = Item{}
+		l := &s.lanes[i]
+		drained = append(drained, l.queue[l.head:]...)
+		for j := range l.queue {
+			l.queue[j] = zero
 		}
-		lane.queue = nil
-		lane.head = 0
-		lane.deficit = 0
-		lane.items = 0
-		lane.bytes = 0
+		l.queue = nil
+		l.head = 0
+		l.deficit = 0
+		l.items = 0
+		l.bytes = 0
 	}
 	s.queuedItems = 0
 	s.queuedBytes = 0
