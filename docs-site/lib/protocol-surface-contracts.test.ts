@@ -473,9 +473,10 @@ describe('protocol surface contracts', () => {
       successStatus: 200,
     });
 
-    const [types, mapper, sender, signature, runtime, config, offline, presence] = await Promise.all([
+    const [types, mapper, mapperFast, sender, signature, runtime, config, offline, presence] = await Promise.all([
       Promise.all([source('internal/runtime/webhook/types.go'), source('internal/infra/webhook/before_send.go')]).then((parts) => parts.join('\n')),
       source('internal/runtime/webhook/mapper.go'),
+      source('internal/runtime/webhook/mapper_fast.go'),
       source('internal/runtime/webhook/sender.go'),
       source('internal/runtime/webhook/signature.go'),
       source('internal/runtime/webhook/runtime.go'),
@@ -486,15 +487,15 @@ describe('protocol surface contracts', () => {
     expect([...types.matchAll(/Event[A-Za-z]+\s*=\s*"([^"]+)"/gu)].map((match) => match[1])).toEqual(
       webhookEventContracts.map((event) => event.name),
     );
-    expect(mapper).toContain('json.Marshal(out)');
-    expect(mapper).toContain('json.Marshal(resp)');
-    expect(mapper).toContain('json.Marshal(values)');
+    expect(mapper).toContain('return appendNotifyBody(messages), nil');
+    expect(mapper).toContain('return appendOfflineBody(message, compressThreshold)');
+    expect(mapper).toContain('return appendOnlineStatusBody(statuses), nil');
     expect(mapper).toContain('json:"payload"');
     expect(mapper).toContain('json:"message_idstr"');
     expect(mapper).toContain('json:"to_uids,omitempty"');
     expect(mapper).toContain('json:"compress_to_uids,omitempty"');
     expect(mapper).toContain('json:"close_reason,omitempty"');
-    expect(mapper).toContain('resp.Compress = "gzip"');
+    expect(mapperFast).toContain(`,"compress":"gzip","compress_to_uids":`);
     expect(sender).toContain('query.Set("event", req.Event)');
     expect(sender).toContain('query := target.Query()');
     expect(sender).toContain('httpReq.Header.Set("Content-Type", "application/json")');
@@ -523,7 +524,7 @@ describe('protocol surface contracts', () => {
       expect(config).toContain(value);
     }
     expect(runtime.replaceAll(/\s+/gu, '')).toContain('iflen(r.focus)==0{returntrue}');
-    expect(mapper).toContain('len(message.ToUIDs) >= compressThreshold');
+    expect(mapperFast).toContain('len(message.ToUIDs) >= compressThreshold');
     expect(offline).toContain('event.MessageSeq > 0 && !event.SyncOnce && len(event.MessageScopedUIDs) == 0');
     expect(presence).toContain('fmt.Sprintf("%s-%d-%d-%d-%d-%d"');
   });

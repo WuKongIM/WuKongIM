@@ -88,6 +88,13 @@ type WebSocketMessageWriter interface {
 	WriteWebSocketMessage(data []byte, messageType WebSocketMessageType) error
 }
 
+// OwnedWebSocketMessageWriter submits a caller-owned WebSocket payload with an
+// explicit message type and invokes releaser at most once after transport
+// ownership of the payload ends (or synchronously if rejected before submission).
+type OwnedWebSocketMessageWriter interface {
+	WriteWebSocketMessageOwned(data []byte, messageType WebSocketMessageType, releaser OwnedPayloadReleaser) error
+}
+
 // ErrOutboundBytesExceeded indicates that transport-owned outbound buffering exceeded its configured limit.
 var ErrOutboundBytesExceeded = errors.New("gateway/transport: outbound bytes limit exceeded")
 

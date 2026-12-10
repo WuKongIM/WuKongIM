@@ -1090,17 +1090,30 @@ func (s *Server) encodeAndWrite(state *sessionState, f frame.Frame, meta session
 	if state.listener.adapter == nil {
 		return session.ErrPacketWriteUnsupported
 	}
-	if state.conn != nil && webSocketMessageTypeForState(state) == transport.WebSocketMessageUnknown {
-		needObserved := s.transportWriteObserver() != nil && f != nil && f.GetFrameType() == frame.SENDACK
-		if !needObserved {
-			if ownedWriter, ok := state.conn.(transport.OwnedWriter); ok {
+	if state.conn != nil {
+		if messageType := webSocketMessageTypeForState(state); messageType != transport.WebSocketMessageUnknown {
+			if ownedWS, ok := state.conn.(transport.OwnedWebSocketMessageWriter); ok {
 				if ownedEncoder, ok := state.listener.adapter.(ownedFrameEncoder); ok {
 					encoded, releaser, err := ownedEncoder.EncodeOwned(state.session, f, meta)
 					if err != nil {
 						return err
 					}
 					s.observeFrameOut(state, f, len(encoded))
-					return ownedWriter.WriteOwned(encoded, releaser)
+					return ownedWS.WriteWebSocketMessageOwned(encoded, messageType, releaser)
+				}
+			}
+		} else {
+			needObserved := s.transportWriteObserver() != nil && f != nil && f.GetFrameType() == frame.SENDACK
+			if !needObserved {
+				if ownedWriter, ok := state.conn.(transport.OwnedWriter); ok {
+					if ownedEncoder, ok := state.listener.adapter.(ownedFrameEncoder); ok {
+						encoded, releaser, err := ownedEncoder.EncodeOwned(state.session, f, meta)
+						if err != nil {
+							return err
+						}
+						s.observeFrameOut(state, f, len(encoded))
+						return ownedWriter.WriteOwned(encoded, releaser)
+					}
 				}
 			}
 		}
@@ -1114,16 +1127,7 @@ func (s *Server) encodeAndWrite(state *sessionState, f frame.Frame, meta session
 }
 
 func (s *Server) writeImmediateFrame(state *sessionState, replyToken string, f frame.Frame) error {
-	if state == nil || state.listener == nil {
-		return session.ErrSessionClosed
-	}
-
-	encoded, err := state.listener.adapter.Encode(state.session, f, session.OutboundMeta{ReplyToken: replyToken})
-	if err != nil {
-		return err
-	}
-	s.observeFrameOut(state, f, len(encoded))
-	return s.writePayloadDirectObserved(state, encoded, f)
+	return s.encodeAndWrite(state, f, session.OutboundMeta{ReplyToken: replyToken})
 }
 
 func (s *Server) dispatchSessionOpen(state *sessionState) error {

@@ -584,7 +584,7 @@ func (c *stateConn) WriteOwned(data []byte, releaser transport.OwnedPayloadRelea
 		return transport.ErrConnectionClosing
 	}
 	if c.state.runtime != nil && c.state.runtime.opts.Network == "websocket" {
-		return c.writeWebSocket(data, transport.WebSocketMessageUnknown)
+		return c.writeWebSocketOwned(data, transport.WebSocketMessageUnknown, releaser)
 	}
 	if len(data) == 0 {
 		if releaser != nil {
@@ -642,14 +642,37 @@ func (c *stateConn) WriteWebSocketMessage(data []byte, messageType transport.Web
 	if len(data) < wsWritevPayloadThreshold {
 		return c.writeWebSocketCompact(data, messageType)
 	}
-	return c.writeWebSocketVector(data, messageType)
+	return c.writeWebSocketVectorOwned(data, messageType, nil)
+}
+
+// WriteWebSocketMessageOwned submits a caller-owned WebSocket payload via
+// AsyncWritev and invokes releaser once the gnet event loop finishes consuming
+// the slice (or synchronously on pre-submission rejection).
+func (c *stateConn) WriteWebSocketMessageOwned(data []byte, messageType transport.WebSocketMessageType, releaser transport.OwnedPayloadReleaser) error {
+	if c.state.closeReceipt.Load() != nil {
+		if releaser != nil {
+			releaser.ReleasePayload()
+		}
+		return transport.ErrConnectionClosing
+	}
+	if c.state.runtime == nil || c.state.runtime.opts.Network != "websocket" {
+		return c.WriteOwned(data, releaser)
+	}
+	return c.writeWebSocketOwned(data, messageType, releaser)
+}
+
+func (c *stateConn) writeWebSocketOwned(data []byte, messageType transport.WebSocketMessageType, releaser transport.OwnedPayloadReleaser) error {
+	if releaser == nil {
+		return c.writeWebSocket(data, messageType)
+	}
+	return c.writeWebSocketVectorOwned(data, messageType, releaser)
 }
 
 func (c *stateConn) writeWebSocket(data []byte, messageType transport.WebSocketMessageType) error {
 	if len(data) < wsWritevPayloadThreshold {
 		return c.writeWebSocketCompact(data, messageType)
 	}
-	return c.writeWebSocketVector(data, messageType)
+	return c.writeWebSocketVectorOwned(data, messageType, nil)
 }
 
 func (c *stateConn) writeWebSocketCompact(data []byte, messageType transport.WebSocketMessageType) error {
@@ -671,6 +694,10 @@ func (c *stateConn) writeWebSocketCompact(data []byte, messageType transport.Web
 }
 
 func (c *stateConn) writeWebSocketVector(data []byte, messageType transport.WebSocketMessageType) error {
+	return c.writeWebSocketVectorOwned(data, messageType, nil)
+}
+
+func (c *stateConn) writeWebSocketVectorOwned(data []byte, messageType transport.WebSocketMessageType, releaser transport.OwnedPayloadReleaser) error {
 	frame := wsFrame{
 		final:   true,
 		opcode:  c.webSocketWriteOpcode(messageType),
@@ -680,18 +707,27 @@ func (c *stateConn) writeWebSocketVector(data []byte, messageType transport.WebS
 	err := buildWSWritevFrame(frame, framed)
 	if err != nil {
 		c.state.releaseOutboundWriteFrame(framed)
+		if releaser != nil {
+			releaser.ReleasePayload()
+		}
 		return err
 	}
 	c.state.outboundSubmitMu.Lock()
 	defer c.state.outboundSubmitMu.Unlock()
 	if c.state.outboundSubmitErr != nil {
 		c.state.releaseOutboundWriteFrame(framed)
+		if releaser != nil {
+			releaser.ReleasePayload()
+		}
 		return c.state.outboundSubmitErr
 	}
 	size := len(framed.bufs[0]) + len(framed.bufs[1])
-	snapshot, admitted := c.state.beginOutboundWrite(size, framed, nil)
+	snapshot, admitted := c.state.beginOutboundWriteWithReleaser(size, framed, releaser, nil)
 	if !admitted {
 		c.state.releaseOutboundWriteFrame(framed)
+		if releaser != nil {
+			releaser.ReleasePayload()
+		}
 		return transport.ErrOutboundBytesExceeded
 	}
 	err = c.state.raw.AsyncWritev(framed.bufs[:], releaseOutboundWriteCallback)

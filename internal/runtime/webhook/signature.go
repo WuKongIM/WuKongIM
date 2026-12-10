@@ -4,8 +4,12 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"hash"
 	"net/http"
+	"net/textproto"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,14 +20,65 @@ const (
 	HeaderSignature = "X-WK-Signature"
 )
 
+var (
+	canonicalHeaderTimestamp = textproto.CanonicalMIMEHeaderKey(HeaderTimestamp)
+	canonicalHeaderSignature = textproto.CanonicalMIMEHeaderKey(HeaderSignature)
+)
+
+type pooledHMAC struct {
+	mac   hash.Hash
+	tsDot [64]byte
+	sum   [sha256.Size]byte
+}
+
+type cachedSecretHMACPool struct {
+	secret string
+	pool   sync.Pool
+}
+
+var cachedHMACPool atomic.Pointer[cachedSecretHMACPool]
+
+func hmacPoolForSecret(secret string) *cachedSecretHMACPool {
+	if cached := cachedHMACPool.Load(); cached != nil && cached.secret == secret {
+		return cached
+	}
+	secretBytes := []byte(secret)
+	next := &cachedSecretHMACPool{
+		secret: secret,
+		pool: sync.Pool{
+			New: func() any {
+				return &pooledHMAC{mac: hmac.New(sha256.New, secretBytes)}
+			},
+		},
+	}
+	cachedHMACPool.Store(next)
+	return next
+}
+
 // SignPayload returns the webhook HMAC-SHA256 signature header value over
 // "<timestamp>.<rawBody>" using secret.
 func SignPayload(secret, timestamp string, body []byte) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(timestamp))
-	mac.Write([]byte{'.'})
-	mac.Write(body)
-	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	entry := hmacPoolForSecret(secret)
+	h := entry.pool.Get().(*pooledHMAC)
+	h.mac.Reset()
+	if len(timestamp)+1 <= len(h.tsDot) {
+		n := copy(h.tsDot[:], timestamp)
+		h.tsDot[n] = '.'
+		h.mac.Write(h.tsDot[:n+1])
+	} else {
+		tsDot := make([]byte, len(timestamp)+1)
+		copy(tsDot, timestamp)
+		tsDot[len(timestamp)] = '.'
+		h.mac.Write(tsDot)
+	}
+	h.mac.Write(body)
+	sum := h.mac.Sum(h.sum[:0])
+
+	var sigBuf [7 + sha256.Size*2]byte
+	copy(sigBuf[:7], "sha256=")
+	hex.Encode(sigBuf[7:], sum)
+	entry.pool.Put(h)
+	return string(sigBuf[:])
 }
 
 // ApplySignatureHeaders attaches HeaderTimestamp and HeaderSignature to header
@@ -36,6 +91,6 @@ func ApplySignatureHeaders(header http.Header, secret string, body []byte, now t
 		now = time.Now()
 	}
 	timestamp := strconv.FormatInt(now.Unix(), 10)
-	header.Set(HeaderTimestamp, timestamp)
-	header.Set(HeaderSignature, SignPayload(secret, timestamp, body))
+	header[canonicalHeaderTimestamp] = []string{timestamp}
+	header[canonicalHeaderSignature] = []string{SignPayload(secret, timestamp, body)}
 }
