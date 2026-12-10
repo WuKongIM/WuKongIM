@@ -400,8 +400,10 @@ func legacyEffectiveReadSeq(item Conversation) uint64 {
 // directory index can put those persons after arbitrarily many groups, so the
 // metadata-only walk shares the request deadline rather than a raw-row limit.
 func (a *App) listLegacyConversationCandidates(ctx context.Context, uid string, target int) ([]Conversation, error) {
-	preferred := make([]metadb.UserChannelMembership, 0, maxListLimit)
-	fallback := make([]metadb.UserChannelMembership, 0, maxListLimit)
+	var (
+		preferred []metadb.UserChannelMembership
+		fallback  []metadb.UserChannelMembership
+	)
 	cursor := metadb.UserChannelMembershipCursor{}
 	for len(preferred) < legacyConversationSyncMaxCandidates {
 		if err := ctx.Err(); err != nil {
@@ -412,14 +414,22 @@ func (a *App) listLegacyConversationCandidates(ctx context.Context, uid string, 
 		if err != nil {
 			return nil, err
 		}
+		if preferred == nil && len(page) > 0 {
+			preferred = make([]metadb.UserChannelMembership, 0, len(page))
+		}
 		for _, row := range page {
 			if row.ChannelType == channelTypeThread {
 				continue
 			}
 			if row.ActivatedAt > 0 || row.ChannelType == channelTypePerson {
 				preferred = append(preferred, row)
-				fallback = fallback[:min(len(fallback), legacyConversationSyncMaxCandidates-len(preferred))]
+				if len(fallback) > 0 {
+					fallback = fallback[:min(len(fallback), legacyConversationSyncMaxCandidates-len(preferred))]
+				}
 			} else if len(preferred)+len(fallback) < legacyConversationSyncMaxCandidates {
+				if fallback == nil {
+					fallback = make([]metadb.UserChannelMembership, 0, min(maxListLimit, len(page)))
+				}
 				fallback = append(fallback, row)
 			}
 		}
@@ -431,23 +441,15 @@ func (a *App) listLegacyConversationCandidates(ctx context.Context, uid string, 
 		}
 		cursor = next
 	}
-	rows := append(preferred, fallback...)
-	sort.SliceStable(rows, func(i, j int) bool {
-		if rows[i].ActivatedAt != rows[j].ActivatedAt {
-			return rows[i].ActivatedAt > rows[j].ActivatedAt
-		}
-		if rows[i].ActivatedAt == 0 {
-			leftPerson := rows[i].ChannelType == channelTypePerson
-			rightPerson := rows[j].ChannelType == channelTypePerson
-			if leftPerson != rightPerson {
-				return leftPerson
-			}
-		}
-		if rows[i].ChannelID != rows[j].ChannelID {
-			return rows[i].ChannelID < rows[j].ChannelID
-		}
-		return rows[i].ChannelType < rows[j].ChannelType
-	})
+	rows := preferred
+	if len(fallback) > 0 {
+		rows = append(rows, fallback...)
+	}
+	if !legacyMembershipRowsSorted(rows) {
+		sort.SliceStable(rows, func(i, j int) bool {
+			return legacyMembershipRowLess(rows[i], rows[j])
+		})
+	}
 	items := make([]Conversation, 0, min(maxListLimit, target))
 	for offset := 0; offset < len(rows) && len(items) < target; {
 		limit := min(maxListLimit, len(rows)-offset, target-len(items))
@@ -462,22 +464,62 @@ func (a *App) listLegacyConversationCandidates(ctx context.Context, uid string, 
 	return items, nil
 }
 
+func legacyMembershipRowLess(left, right metadb.UserChannelMembership) bool {
+	if left.ActivatedAt != right.ActivatedAt {
+		return left.ActivatedAt > right.ActivatedAt
+	}
+	if left.ActivatedAt == 0 {
+		leftPerson := left.ChannelType == channelTypePerson
+		rightPerson := right.ChannelType == channelTypePerson
+		if leftPerson != rightPerson {
+			return leftPerson
+		}
+	}
+	if left.ChannelID != right.ChannelID {
+		return left.ChannelID < right.ChannelID
+	}
+	return left.ChannelType < right.ChannelType
+}
+
+func legacyMembershipRowsSorted(rows []metadb.UserChannelMembership) bool {
+	for i := 1; i < len(rows); i++ {
+		if legacyMembershipRowLess(rows[i], rows[i-1]) {
+			return false
+		}
+	}
+	return true
+}
+
+func legacyConversationLess(left, right *Conversation) bool {
+	if left.ActiveAt != right.ActiveAt {
+		return left.ActiveAt > right.ActiveAt
+	}
+	if left.ActiveAt == 0 {
+		leftPerson := left.ChannelType == channelTypePerson
+		rightPerson := right.ChannelType == channelTypePerson
+		if leftPerson != rightPerson {
+			return leftPerson
+		}
+	}
+	if left.ChannelID != right.ChannelID {
+		return left.ChannelID < right.ChannelID
+	}
+	return left.ChannelType < right.ChannelType
+}
+
 func sortLegacyConversations(items []Conversation) {
+	sorted := true
+	for i := 1; i < len(items); i++ {
+		if legacyConversationLess(&items[i], &items[i-1]) {
+			sorted = false
+			break
+		}
+	}
+	if sorted {
+		return
+	}
 	sort.SliceStable(items, func(left, right int) bool {
-		if items[left].ActiveAt != items[right].ActiveAt {
-			return items[left].ActiveAt > items[right].ActiveAt
-		}
-		if items[left].ActiveAt == 0 {
-			leftPerson := items[left].ChannelType == channelTypePerson
-			rightPerson := items[right].ChannelType == channelTypePerson
-			if leftPerson != rightPerson {
-				return leftPerson
-			}
-		}
-		if items[left].ChannelID != items[right].ChannelID {
-			return items[left].ChannelID < items[right].ChannelID
-		}
-		return items[left].ChannelType < items[right].ChannelType
+		return legacyConversationLess(&items[left], &items[right])
 	})
 }
 
@@ -512,6 +554,9 @@ func legacyConversationPage(items []Conversation, page, pageSize int) []Conversa
 }
 
 func legacyExcludedChannelTypes(types []uint8) map[uint8]struct{} {
+	if len(types) == 0 {
+		return nil
+	}
 	result := make(map[uint8]struct{}, len(types))
 	for _, channelType := range types {
 		result[channelType] = struct{}{}
@@ -520,6 +565,9 @@ func legacyExcludedChannelTypes(types []uint8) map[uint8]struct{} {
 }
 
 func legacyConversationCursorMap(cursors []LegacyConversationCursor) map[ConversationKey]uint64 {
+	if len(cursors) == 0 {
+		return nil
+	}
 	result := make(map[ConversationKey]uint64, len(cursors))
 	for _, cursor := range cursors {
 		channelID := strings.TrimSpace(cursor.ChannelID)

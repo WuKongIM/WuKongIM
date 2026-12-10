@@ -20,7 +20,7 @@ func BenchmarkSyncChannelMessagesEventEnrichment(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			reader, store := benchmarkSyncFixtures(tc.totalMessages, tc.streamEvery)
-			app := New(Options{Reader: reader, EventStore: store})
+			app := New(Options{Reader: reader, Memberships: liveSyncMembershipStore(), EventStore: store})
 			query := SyncChannelMessagesQuery{
 				LoginUID:         "u1",
 				ChannelID:        "g1",

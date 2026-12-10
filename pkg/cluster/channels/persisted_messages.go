@@ -3,10 +3,65 @@ package channels
 import (
 	"context"
 	"errors"
+	"sync"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	channelstore "github.com/WuKongIM/WuKongIM/pkg/channel/store"
 )
+
+type persistedMessageCallScratch struct {
+	reqs     []channelstore.PersistedMessageBatchRequest
+	batchOut []channelstore.ReadCommittedResult
+	hits     []bool
+	itemErrs []error
+}
+
+var persistedMessageCallScratchPool = sync.Pool{
+	New: func() any { return &persistedMessageCallScratch{} },
+}
+
+func borrowPersistedMessageCallScratch(n int) *persistedMessageCallScratch {
+	s := persistedMessageCallScratchPool.Get().(*persistedMessageCallScratch)
+	if cap(s.reqs) < n {
+		s.reqs = make([]channelstore.PersistedMessageBatchRequest, n)
+	} else {
+		s.reqs = s.reqs[:n]
+	}
+	if cap(s.batchOut) < n {
+		s.batchOut = make([]channelstore.ReadCommittedResult, n)
+	} else {
+		s.batchOut = s.batchOut[:n]
+	}
+	if cap(s.hits) < n {
+		s.hits = make([]bool, n)
+	} else {
+		s.hits = s.hits[:n]
+	}
+	if cap(s.itemErrs) < n {
+		s.itemErrs = make([]error, n)
+	} else {
+		s.itemErrs = s.itemErrs[:n]
+	}
+	return s
+}
+
+func releasePersistedMessageCallScratch(s *persistedMessageCallScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.reqs) > persistedConversationMaxChannels || cap(s.batchOut) > persistedConversationMaxChannels {
+		return
+	}
+	clear(s.reqs)
+	clear(s.batchOut)
+	clear(s.hits)
+	clear(s.itemErrs)
+	s.reqs = s.reqs[:0]
+	s.batchOut = s.batchOut[:0]
+	s.hits = s.hits[:0]
+	s.itemErrs = s.itemErrs[:0]
+	persistedMessageCallScratchPool.Put(s)
+}
 
 const persistedMessageBatchBytes = 8 << 20
 
@@ -54,7 +109,9 @@ func (s *Service) readSelectedMessageBatch(ctx context.Context, requests []Commi
 		}
 	}
 	if batchReader, ok := s.store.(channelstore.PersistedMessageBatchReader); ok {
-		reqs := make([]channelstore.PersistedMessageBatchRequest, len(requests))
+		scratch := borrowPersistedMessageCallScratch(len(requests))
+		defer releasePersistedMessageCallScratch(scratch)
+		reqs := scratch.reqs[:len(requests)]
 		for i, req := range requests {
 			reqs[i] = channelstore.PersistedMessageBatchRequest{
 				ID:              req.ChannelID,
@@ -62,9 +119,9 @@ func (s *Service) readSelectedMessageBatch(ctx context.Context, requests []Commi
 				Request:         req.Request,
 			}
 		}
-		batchOut := make([]channelstore.ReadCommittedResult, len(requests))
-		hits := make([]bool, len(requests))
-		itemErrs := make([]error, len(requests))
+		batchOut := scratch.batchOut[:len(requests)]
+		hits := scratch.hits[:len(requests)]
+		itemErrs := scratch.itemErrs[:len(requests)]
 		budgetExceeded, err := batchReader.ReadPersistedMessages(ctx, reqs, persistedMessageBatchBytes, batchOut, hits, itemErrs)
 		if err != nil {
 			if ctx.Err() == nil && errors.Is(err, ch.ErrChannelNotFound) {

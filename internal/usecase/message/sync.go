@@ -465,9 +465,12 @@ func (a *App) enrichSyncedMessagesWithEvents(ctx context.Context, mode string, m
 	if a == nil || a.eventStore == nil {
 		return nil
 	}
-	keys := make([]MessageEventMessageKey, 0, len(messages))
-	seen := make(map[MessageEventMessageKey]struct{}, len(messages))
-	for _, msg := range messages {
+	var (
+		keys []MessageEventMessageKey
+		seen map[MessageEventMessageKey]struct{}
+	)
+	for i := range messages {
+		msg := &messages[i]
 		if !isLegacyStreamMessage(msg.Setting) {
 			continue
 		}
@@ -475,7 +478,10 @@ func (a *App) enrichSyncedMessagesWithEvents(ctx context.Context, mode string, m
 			continue
 		}
 		key := MessageEventMessageKey{ChannelID: msg.ChannelID, ChannelType: int64(msg.ChannelType), ClientMsgNo: msg.ClientMsgNo}
-		if _, ok := seen[key]; ok {
+		if keys == nil {
+			keys = make([]MessageEventMessageKey, 0, min(len(messages), 16))
+			seen = make(map[MessageEventMessageKey]struct{}, min(len(messages), 16))
+		} else if _, ok := seen[key]; ok {
 			continue
 		}
 		seen[key] = struct{}{}
@@ -490,6 +496,9 @@ func (a *App) enrichSyncedMessagesWithEvents(ctx context.Context, mode string, m
 	}
 	full := strings.EqualFold(mode, "full")
 	for i := range messages {
+		if !isLegacyStreamMessage(messages[i].Setting) {
+			continue
+		}
 		key := MessageEventMessageKey{ChannelID: messages[i].ChannelID, ChannelType: int64(messages[i].ChannelType), ClientMsgNo: messages[i].ClientMsgNo}
 		states := stateMap[key]
 		if len(states) == 0 {
@@ -510,13 +519,33 @@ func applyMessageEventSummary(msg *SyncedMessage, states []MessageEventState, fu
 	if msg == nil || len(states) == 0 {
 		return
 	}
-	states = cloneMessageEventStates(states)
-	sort.Slice(states, func(i, j int) bool { return states[i].EventKey < states[j].EventKey })
+	// Only copy and sort the shallow state header slice when multiple keys are
+	// out of order; SnapshotPayload is never mutated in place.
+	ordered := states
+	if len(ordered) > 1 {
+		sorted := true
+		for i := 1; i < len(ordered); i++ {
+			if ordered[i].EventKey < ordered[i-1].EventKey {
+				sorted = false
+				break
+			}
+		}
+		if !sorted {
+			ordered = append([]MessageEventState(nil), states...)
+			sort.Slice(ordered, func(i, j int) bool { return ordered[i].EventKey < ordered[j].EventKey })
+		}
+	}
 	meta := &MessageEventMeta{
 		HasEvents: true,
-		Events:    make([]MessageEventKeyMeta, 0, len(states)),
+		Events:    make([]MessageEventKeyMeta, 0, len(ordered)),
 	}
-	for _, state := range states {
+	var (
+		mainState        *MessageEventState
+		mainSnapshot     any
+		haveMainSnapshot bool
+	)
+	for i := range ordered {
+		state := &ordered[i]
 		if state.EventKey == EventKeyFinish {
 			meta.Completed = true
 			if full && len(state.SnapshotPayload) > 0 {
@@ -542,6 +571,13 @@ func applyMessageEventSummary(msg *SyncedMessage, states []MessageEventState, fu
 		if full && len(state.SnapshotPayload) > 0 {
 			keyMeta.Snapshot = decodeMessageEventSnapshot(state.SnapshotPayload)
 		}
+		if state.EventKey == EventKeyDefault && mainState == nil {
+			mainState = state
+			if full && len(state.SnapshotPayload) > 0 {
+				mainSnapshot = keyMeta.Snapshot
+				haveMainSnapshot = true
+			}
+		}
 		meta.Events = append(meta.Events, keyMeta)
 	}
 	meta.EventCount = len(meta.Events)
@@ -551,12 +587,38 @@ func applyMessageEventSummary(msg *SyncedMessage, states []MessageEventState, fu
 	meta.EventVersion = meta.LastMsgEventSeq
 	msg.EventMeta = meta
 	msg.EventHint = &MessageEventSyncHint{ClientMsgNo: msg.ClientMsgNo, FromMsgEventSeq: 0}
-	if mainState := findMainEventState(states); mainState != nil {
-		msg.StreamData = toLegacyStreamData(mainState.SnapshotPayload)
+	if mainState != nil {
+		if haveMainSnapshot {
+			msg.StreamData = toLegacyStreamDataFromDecoded(mainSnapshot, mainState.SnapshotPayload)
+		} else {
+			msg.StreamData = toLegacyStreamData(mainState.SnapshotPayload)
+		}
 		msg.End = toLegacyEnd(mainState.Status)
 		msg.EndReason = mainState.EndReason
 		msg.Error = mainState.Error
 	}
+}
+
+func toLegacyStreamDataFromDecoded(decoded any, snapshotPayload []byte) []byte {
+	if len(snapshotPayload) == 0 {
+		return nil
+	}
+	raw, ok := decoded.(map[string]any)
+	if !ok {
+		return cloneBytes(snapshotPayload)
+	}
+	kind, _ := raw["kind"].(string)
+	switch kind {
+	case metadb.SnapshotKindText:
+		text, _ := raw["text"].(string)
+		return []byte(text)
+	case "binary":
+		data, _ := raw["data"].(string)
+		if data != "" {
+			return []byte(data)
+		}
+	}
+	return cloneBytes(snapshotPayload)
 }
 
 func findMainEventState(states []MessageEventState) *MessageEventState {

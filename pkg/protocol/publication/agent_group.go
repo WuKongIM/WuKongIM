@@ -82,6 +82,120 @@ func DecodeAgentRouting(b []byte) (AgentRouting, bool, error) {
 	return r, true, nil
 }
 
+// AgentRoutingView holds validated borrowed slices into a version-3
+// SourceAgentGroup publication blob without heap allocation. Its byte slices
+// alias the input slice and must not be mutated or retained past the input.
+type AgentRoutingView struct {
+	HopDepth       uint16
+	CausationMsgID uint64
+	WakeAll        bool
+	TraceID        []byte
+	WakeUIDCount   int
+	WakeUIDs       [MaxAgentRoutingWakeUIDs][]byte
+}
+
+// ParseAgentRoutingView validates and populates out with borrowed views into a
+// version-3 SourceAgentGroup publication blob with zero heap allocations. For
+// empty or valid non-AgentGroup publication metadata (such as MQTT/Will), it
+// returns (false, nil).
+func ParseAgentRoutingView(b []byte, out *AgentRoutingView) (bool, error) {
+	if out == nil {
+		return false, ErrInvalid
+	}
+	*out = AgentRoutingView{}
+	if len(b) == 0 {
+		return false, nil
+	}
+	if b[0] != agentGroupWireVersion {
+		if _, err := Decode(b); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if len(b) > MaxAgentGroupEncodedBytes {
+		return false, ErrTooLarge
+	}
+	if len(b) < agentGroupHeaderBytes {
+		return false, ErrInvalid
+	}
+	if Source(b[1]) != SourceAgentGroup {
+		return false, ErrInvalid
+	}
+	flags := b[2]
+	if flags&^agentGroupFlagWakeAll != 0 {
+		return false, ErrInvalid
+	}
+	hopDepth := binary.BigEndian.Uint16(b[3:5])
+	if hopDepth > MaxAgentRoutingHopDepth {
+		return false, ErrInvalid
+	}
+	causation := binary.BigEndian.Uint64(b[5:13])
+	traceLen := int(binary.BigEndian.Uint16(b[13:15]))
+	pos := 15
+	if pos+traceLen+1 > len(b) {
+		return false, ErrInvalid
+	}
+	traceID := b[pos : pos+traceLen]
+	pos += traceLen
+	if len(traceID) > MaxAgentRoutingTraceIDBytes {
+		return false, ErrTooLarge
+	}
+	if len(traceID) > 0 && !validTraceIDBytes(traceID) {
+		return false, ErrInvalid
+	}
+	count := int(b[pos])
+	pos++
+	if count > MaxAgentRoutingWakeUIDs {
+		return false, ErrTooLarge
+	}
+	for i := 0; i < count; i++ {
+		if pos+2 > len(b) {
+			return false, ErrInvalid
+		}
+		n := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+		pos += 2
+		if pos+n > len(b) {
+			return false, ErrInvalid
+		}
+		uid := b[pos : pos+n]
+		pos += n
+		if !validIdentityBytes(uid) {
+			return false, ErrInvalid
+		}
+		for j := 0; j < i; j++ {
+			if bytes.Equal(out.WakeUIDs[j], uid) {
+				return false, ErrInvalid
+			}
+		}
+		out.WakeUIDs[i] = uid
+	}
+	if pos != len(b) {
+		return false, ErrInvalid
+	}
+	out.HopDepth = hopDepth
+	out.CausationMsgID = causation
+	out.WakeAll = flags&agentGroupFlagWakeAll != 0
+	out.TraceID = traceID
+	out.WakeUIDCount = count
+	return true, nil
+}
+
+func validTraceIDBytes(b []byte) bool {
+	if !utf8.Valid(b) {
+		return false
+	}
+	for _, c := range b {
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func validIdentityBytes(b []byte) bool {
+	return len(b) <= MaxIdentityBytes && len(bytes.TrimSpace(b)) > 0 && utf8.Valid(b) && bytes.IndexByte(b, 0) < 0
+}
+
 // WithAgentRoutingHopDepth returns encoded SourceAgentGroup metadata carrying
 // the server-authoritative hopDepth while preserving all caller routing fields.
 // A nil or empty input encodes a default AgentRouting carrying only hopDepth.

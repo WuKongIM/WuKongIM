@@ -29,7 +29,7 @@ func (l *ChannelLog) GetByMessageID(ctx context.Context, messageID uint64) (Mess
 	if !ok || row.MessageID != messageID {
 		return Message{}, false, fmt.Errorf("%w: stale message id index", dberrors.ErrCorruptState)
 	}
-	return messageFromRow(row), true, nil
+	return ownedMessageFromRow(row), true, nil
 }
 
 // ListByClientMsgNo returns messages for one client message number newest first.
@@ -154,7 +154,7 @@ func (l *ChannelLog) listByClientMsgNoBounded(ctx context.Context, clientMsgNo s
 		if maxBytes > 0 && usedBytes > maxBytes {
 			return MessagePage{}, dberrors.ErrInvalidArgument
 		}
-		messages = append(messages, messageFromRow(row))
+		messages = append(messages, ownedMessageFromRow(row))
 	}
 	page := MessagePage{Messages: messages}
 	if len(messages) > limit {

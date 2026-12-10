@@ -3,7 +3,10 @@ package api
 import (
 	"encoding/base64"
 	"encoding/json"
+	"math"
+	"slices"
 	"strconv"
+	"unicode/utf8"
 
 	messageusecase "github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
@@ -194,50 +197,51 @@ func appendLegacySyncedMessageJSON(dst []byte, uid string, msg *messageusecase.S
 		dst = appendJSONBase64Bytes(dst, msg.Payload)
 	}
 	if len(msg.PublicationMetadata) != 0 {
-		if routing, ok, err := publication.DecodeAgentRouting(msg.PublicationMetadata); err == nil && ok {
+		var view publication.AgentRoutingView
+		if ok, err := publication.ParseAgentRoutingView(msg.PublicationMetadata, &view); err == nil && ok {
 			dst = append(dst, `,"agent_routing":`...)
-			dst = appendLegacyAgentRoutingJSON(dst, &routing)
+			dst = appendLegacyAgentRoutingBytesJSON(dst, view.HopDepth, view.CausationMsgID, view.WakeAll, view.TraceID, view.WakeUIDs[:view.WakeUIDCount])
 		}
 	}
 	dst = append(dst, '}')
 	return dst, nil
 }
 
-func appendLegacyAgentRoutingJSON(dst []byte, routing *publication.AgentRouting) []byte {
+func appendLegacyAgentRoutingBytesJSON(dst []byte, hopDepth uint16, causationMsgID uint64, wakeAll bool, traceID []byte, wakeUIDs [][]byte) []byte {
 	dst = append(dst, '{')
 	first := true
-	if len(routing.WakeUIDs) > 0 {
+	if len(wakeUIDs) > 0 {
 		dst = append(dst, `"wake_uids":[`...)
-		for i, uid := range routing.WakeUIDs {
+		for i, uid := range wakeUIDs {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			dst = appendJSONString(dst, uid)
+			dst = appendJSONBytesString(dst, uid)
 		}
 		dst = append(dst, ']')
 		first = false
 	}
-	if routing.WakeAll {
+	if wakeAll {
 		if !first {
 			dst = append(dst, ',')
 		}
 		dst = append(dst, `"wake_all":true`...)
 		first = false
 	}
-	if routing.TraceID != "" {
+	if len(traceID) > 0 {
 		if !first {
 			dst = append(dst, ',')
 		}
 		dst = append(dst, `"trace_id":`...)
-		dst = appendJSONString(dst, routing.TraceID)
+		dst = appendJSONBytesString(dst, traceID)
 		first = false
 	}
-	if routing.CausationMsgID != 0 {
+	if causationMsgID != 0 {
 		if !first {
 			dst = append(dst, ',')
 		}
 		dst = append(dst, `"causation_msg_id":"`...)
-		dst = strconv.AppendUint(dst, routing.CausationMsgID, 10)
+		dst = strconv.AppendUint(dst, causationMsgID, 10)
 		dst = append(dst, '"')
 		first = false
 	}
@@ -245,9 +249,184 @@ func appendLegacyAgentRoutingJSON(dst []byte, routing *publication.AgentRouting)
 		dst = append(dst, ',')
 	}
 	dst = append(dst, `"hop_depth":`...)
-	dst = strconv.AppendUint(dst, uint64(routing.HopDepth), 10)
+	dst = strconv.AppendUint(dst, uint64(hopDepth), 10)
 	dst = append(dst, '}')
 	return dst
+}
+
+func appendJSONBytesString(dst, s []byte) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b >= 0x20 && b != '\\' && b != '"' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '\\', '"':
+				dst = append(dst, '\\', b)
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', jsonHexDigits[b>>4], jsonHexDigits[b&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRune(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\ufffd`...)
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\u202`...)
+			dst = append(dst, jsonHexDigits[c&0x0f])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+// appendJSONAny encodes common decoded JSON snapshot values directly into dst,
+// matching encoding/json.Marshal byte-for-byte (including HTML escaping and
+// deterministic sorted map keys) and falling back to json.Marshal otherwise.
+func appendJSONAny(dst []byte, v any) ([]byte, error) {
+	switch x := v.(type) {
+	case nil:
+		return append(dst, "null"...), nil
+	case string:
+		return appendJSONString(dst, x), nil
+	case bool:
+		return strconv.AppendBool(dst, x), nil
+	case float64:
+		if math.IsInf(x, 0) || math.IsNaN(x) {
+			return nil, &json.UnsupportedValueError{Str: strconv.FormatFloat(x, 'g', -1, 64)}
+		}
+		abs := math.Abs(x)
+		fmtByte := byte('f')
+		if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+			fmtByte = 'e'
+		}
+		dst = strconv.AppendFloat(dst, x, fmtByte, -1, 64)
+		if fmtByte == 'e' {
+			n := len(dst)
+			if n >= 4 && dst[n-4] == 'e' && dst[n-3] == '-' && dst[n-2] == '0' {
+				dst[n-2] = dst[n-1]
+				dst = dst[:n-1]
+			}
+		}
+		return dst, nil
+	case int:
+		return strconv.AppendInt(dst, int64(x), 10), nil
+	case int64:
+		return strconv.AppendInt(dst, x, 10), nil
+	case uint64:
+		return strconv.AppendUint(dst, x, 10), nil
+	case []any:
+		if x == nil {
+			return append(dst, "null"...), nil
+		}
+		dst = append(dst, '[')
+		var err error
+		for i, item := range x {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst, err = appendJSONAny(dst, item)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return append(dst, ']'), nil
+	case map[string]any:
+		if x == nil {
+			return append(dst, "null"...), nil
+		}
+		if len(x) == 0 {
+			return append(dst, "{}"...), nil
+		}
+		if len(x) == 1 {
+			dst = append(dst, '{')
+			var err error
+			for k, val := range x {
+				dst = appendJSONString(dst, k)
+				dst = append(dst, ':')
+				dst, err = appendJSONAny(dst, val)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return append(dst, '}'), nil
+		}
+		var keysBuf [8]string
+		var keys []string
+		if len(x) <= len(keysBuf) {
+			keys = keysBuf[:0]
+		} else {
+			keys = make([]string, 0, len(x))
+		}
+		for k := range x {
+			keys = append(keys, k)
+		}
+		if len(keys) <= len(keysBuf) {
+			// Insertion sort avoids slices.Sort generic overhead on tiny maps.
+			for i := 1; i < len(keys); i++ {
+				cur := keys[i]
+				j := i - 1
+				for j >= 0 && keys[j] > cur {
+					keys[j+1] = keys[j]
+					j--
+				}
+				keys[j+1] = cur
+			}
+		} else {
+			slices.Sort(keys)
+		}
+		dst = append(dst, '{')
+		var err error
+		for i, k := range keys {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendJSONString(dst, k)
+			dst = append(dst, ':')
+			dst, err = appendJSONAny(dst, x[k])
+			if err != nil {
+				return nil, err
+			}
+		}
+		return append(dst, '}'), nil
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		return append(dst, raw...), nil
+	}
 }
 
 func appendLegacyMessageEventMetaJSON(dst []byte, meta *messageusecase.MessageEventMeta) ([]byte, error) {
@@ -300,12 +479,12 @@ func appendLegacyMessageEventMetaJSON(dst []byte, meta *messageusecase.MessageEv
 				dst = strconv.AppendUint(dst, ev.LastMsgEventSeq, 10)
 			}
 			if ev.Snapshot != nil {
-				raw, err := json.Marshal(ev.Snapshot)
+				dst = append(dst, `,"snapshot":`...)
+				var err error
+				dst, err = appendJSONAny(dst, ev.Snapshot)
 				if err != nil {
 					return nil, err
 				}
-				dst = append(dst, `,"snapshot":`...)
-				dst = append(dst, raw...)
 			}
 			if ev.EndReason != 0 {
 				dst = append(dst, `,"end_reason":`...)

@@ -88,7 +88,9 @@ var _ ChannelMessageBatchReader = (*PageReader)(nil)
 
 // SyncMessages uses the same bounded scan and page construction as batch reads.
 func (r *PageReader) SyncMessages(ctx context.Context, query ChannelMessageQuery) (ChannelMessagePage, error) {
-	results, err := r.SyncMessagesBatch(ctx, []ChannelMessageQuery{query})
+	var qBuf [1]ChannelMessageQuery
+	qBuf[0] = query
+	results, err := r.SyncMessagesBatch(ctx, qBuf[:])
 	if err != nil {
 		return ChannelMessagePage{}, err
 	}
@@ -104,11 +106,28 @@ func (r *PageReader) SyncMessagesBatch(ctx context.Context, queries []ChannelMes
 	if r == nil || r.scan == nil {
 		return nil, ErrMessageReaderRequired
 	}
-	ctx, cancel := context.WithTimeout(ctx, messagePageScanTimeout)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if dl, hasDL := ctx.Deadline(); !hasDL || time.Until(dl) > messagePageScanTimeout {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, messagePageScanTimeout)
+		defer cancel()
+	}
 	results := make([]ChannelMessageReadResult, len(queries))
-	states := make([]messagePageScan, len(queries))
-	pending := make([]int, len(queries))
+	var (
+		statesBuf  [1]messagePageScan
+		pendingBuf [1]int
+		states     []messagePageScan
+		pending    []int
+	)
+	if len(queries) <= len(statesBuf) {
+		states = statesBuf[:len(queries)]
+		pending = pendingBuf[:len(queries)]
+	} else {
+		states = make([]messagePageScan, len(queries))
+		pending = make([]int, len(queries))
+	}
 	for i, q := range queries {
 		states[i].plan = planMessagePage(q)
 		if r.maxScanBytes > 0 {
@@ -122,9 +141,16 @@ func (r *PageReader) SyncMessagesBatch(ctx context.Context, queries []ChannelMes
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		reads := make([]MessageScanQuery, len(pending))
-		for i, index := range pending {
-			reads[i] = states[index].next
+		var reads []MessageScanQuery
+		if len(pending) == 1 {
+			var single [1]MessageScanQuery
+			single[0] = states[pending[0]].next
+			reads = single[:]
+		} else {
+			reads = make([]MessageScanQuery, len(pending))
+			for i, index := range pending {
+				reads[i] = states[index].next
+			}
 		}
 		got, err := r.scan(ctx, reads)
 		if err != nil {
