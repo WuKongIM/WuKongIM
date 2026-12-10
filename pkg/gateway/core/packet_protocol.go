@@ -224,7 +224,7 @@ func (s *Server) dispatchPacket(state *sessionState, packet protocol.InboundPack
 	}
 	ctx := s.dispatcher.context(state, "", state.closeReason(), s.dispatcher.requestContext(state))
 	started := time.Now()
-	err := callPacketCallback(func() error { return s.options.PacketHandler.OnPacket(ctx, packet.Value) })
+	err := callPacketOnPacket(s.options.PacketHandler, ctx, packet.Value)
 	if observer := s.options.Observer; observer != nil {
 		observer.OnFrameHandled(gt.FrameHandleEvent{
 			ConnectionEvent: connectionEventForState(state),
@@ -238,9 +238,54 @@ func (s *Server) dispatchPacket(state *sessionState, packet protocol.InboundPack
 	return err
 }
 
+type ownedPacketEncoder interface {
+	EncodePacketOwned(session.Session, any, session.OutboundMeta) ([]byte, transport.OwnedPayloadReleaser, error)
+}
+
 func (s *Server) encodeAndWritePacket(state *sessionState, value any, meta session.OutboundMeta) error {
 	if state == nil || state.listener == nil || state.listener.packetAdapter == nil {
 		return session.ErrPacketWriteUnsupported
+	}
+	if state.conn != nil {
+		if ownedEncoder, ok := state.listener.packetAdapter.(ownedPacketEncoder); ok {
+			if messageType := webSocketMessageTypeForState(state); messageType != transport.WebSocketMessageUnknown {
+				if ownedWS, ok := state.conn.(transport.OwnedWebSocketMessageWriter); ok {
+					encoded, releaser, err := ownedEncoder.EncodePacketOwned(state.session, value, meta)
+					if err != nil {
+						return err
+					}
+					n := len(encoded)
+					if n > s.options.DefaultSession.MaxOutboundBytes {
+						if releaser != nil {
+							releaser.ReleasePayload()
+						}
+						return transport.ErrOutboundBytesExceeded
+					}
+					if err := ownedWS.WriteWebSocketMessageOwned(encoded, messageType, releaser); err != nil {
+						return err
+					}
+					s.observePacketOut(state, value, n)
+					return nil
+				}
+			} else if ownedWriter, ok := state.conn.(transport.OwnedWriter); ok {
+				encoded, releaser, err := ownedEncoder.EncodePacketOwned(state.session, value, meta)
+				if err != nil {
+					return err
+				}
+				n := len(encoded)
+				if n > s.options.DefaultSession.MaxOutboundBytes {
+					if releaser != nil {
+						releaser.ReleasePayload()
+					}
+					return transport.ErrOutboundBytesExceeded
+				}
+				if err := ownedWriter.WriteOwned(encoded, releaser); err != nil {
+					return err
+				}
+				s.observePacketOut(state, value, n)
+				return nil
+			}
+		}
 	}
 	encoded, err := state.listener.packetAdapter.EncodePacket(state.session, value, meta)
 	if err != nil {
@@ -252,13 +297,26 @@ func (s *Server) encodeAndWritePacket(state *sessionState, value any, meta sessi
 	if err := s.writePayloadDirect(state, encoded); err != nil {
 		return err
 	}
+	s.observePacketOut(state, value, len(encoded))
+	return nil
+}
+
+func (s *Server) observePacketOut(state *sessionState, value any, bytes int) {
 	if observer := s.options.Observer; observer != nil {
 		observer.OnFrameOut(gt.FrameEvent{
 			ConnectionEvent: connectionEventForState(state),
-			FrameType:       state.listener.packetAdapter.PacketName(value), Bytes: len(encoded),
+			FrameType:       state.listener.packetAdapter.PacketName(value), Bytes: bytes,
 		})
 	}
-	return nil
+}
+
+func callPacketOnPacket(handler gt.PacketHandler, ctx gt.Context, packet any) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errPacketCallbackPanic
+		}
+	}()
+	return handler.OnPacket(ctx, packet)
 }
 
 func (s *Server) observePacketIn(state *sessionState, packet protocol.InboundPacket) {

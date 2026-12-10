@@ -206,7 +206,7 @@ func encodeOnlineDeliveryPushRequest(push onlinedelivery.OwnerPush) ([]byte, err
 	magic := deliveryRPCRequestMagic
 	env := push.Event
 	if len(env.PublicationMetadata) != 0 {
-		if _, err := publication.Decode(env.PublicationMetadata); err != nil {
+		if err := publication.Validate(env.PublicationMetadata); err != nil {
 			return nil, err
 		}
 	}
@@ -565,7 +565,7 @@ func encodeDeliveryPushRequest(req deliveryPushRequest) ([]byte, error) {
 	magic := deliveryRPCRequestMagic
 	env := req.Command.Envelope
 	if len(env.PublicationMetadata) != 0 {
-		if _, err := publication.Decode(env.PublicationMetadata); err != nil {
+		if err := publication.Validate(env.PublicationMetadata); err != nil {
 			return nil, err
 		}
 	}

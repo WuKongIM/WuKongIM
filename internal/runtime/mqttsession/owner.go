@@ -199,18 +199,58 @@ func (m *Owners) installLease(owner contract.Owner, revision uint64, until time.
 	return nil
 }
 
+var canceledOperationContext = func() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}()
+
 // Operation covers every effect of one admitted command or delivery. Done must
 // run after all effects finish; cancellation alone never releases its ownership.
 type Operation struct {
 	owners     *Owners
 	entry      *ownerEntry
+	parentCtx  context.Context
+	ctxMu      sync.Mutex
 	ctx        context.Context
 	cancel     context.CancelCauseFunc
 	stopParent func() bool
 	done       atomic.Bool
 }
 
-func (o *Operation) Context() context.Context { return o.ctx }
+// Context lazily materializes an operation context bound to both owner fencing
+// and the request context, avoiding per-packet cancel/AfterFunc allocation for
+// synchronous paths that only need Check and Done.
+func (o *Operation) Context() context.Context {
+	if o == nil {
+		return nil
+	}
+	o.ctxMu.Lock()
+	defer o.ctxMu.Unlock()
+	if o.ctx != nil {
+		return o.ctx
+	}
+	if o.entry == nil {
+		o.ctx = canceledOperationContext
+		return o.ctx
+	}
+	opCtx, cancel := context.WithCancelCause(o.entry.ctx)
+	if o.done.Load() {
+		cancel(context.Canceled)
+		o.ctx = opCtx
+		return o.ctx
+	}
+	if o.parentCtx != nil && o.parentCtx.Done() != nil {
+		if o.parentCtx.Err() != nil {
+			cancel(context.Cause(o.parentCtx))
+		} else {
+			o.stopParent = context.AfterFunc(o.parentCtx, func() { cancel(context.Cause(o.parentCtx)) })
+		}
+	}
+	o.ctx = opCtx
+	o.cancel = cancel
+	return o.ctx
+}
 
 // UID returns the immutable authenticated principal reserved with this owner.
 // It is identity only, never proof that the operation is still allowed to act.
@@ -228,8 +268,11 @@ func (o *Operation) Check() error {
 	if o == nil || o.owners == nil || o.entry == nil || o.done.Load() {
 		return ErrOwnerFenced
 	}
-	if err := o.ctx.Err(); err != nil {
+	if err := o.entry.ctx.Err(); err != nil {
 		return err
+	}
+	if o.parentCtx != nil && o.parentCtx.Err() != nil {
+		return context.Canceled
 	}
 	m := o.owners
 	m.mu.Lock()
@@ -241,7 +284,13 @@ func (o *Operation) Check() error {
 		m.fenceLocked(o.entry)
 		return ErrOwnerFenced
 	}
-	return o.ctx.Err()
+	if err := o.entry.ctx.Err(); err != nil {
+		return err
+	}
+	if o.parentCtx != nil && o.parentCtx.Err() != nil {
+		return context.Canceled
+	}
+	return nil
 }
 
 // MarkUncertain permanently withholds quiescence proof for an unproved admitted
@@ -298,12 +347,8 @@ func (m *Owners) Begin(ctx context.Context, owner contract.Owner) (*Operation, e
 	}
 	e.operations++
 	m.counts.Operations++
-	opCtx, cancel := context.WithCancelCause(e.ctx)
-	op := &Operation{owners: m, entry: e, ctx: opCtx, cancel: cancel}
+	op := &Operation{owners: m, entry: e, parentCtx: ctx}
 	m.mu.Unlock()
-	if ctx.Done() != nil {
-		op.stopParent = context.AfterFunc(ctx, func() { cancel(context.Cause(ctx)) })
-	}
 	return op, nil
 }
 
@@ -312,10 +357,16 @@ func (o *Operation) Done() {
 	if o == nil || o.owners == nil || !o.done.CompareAndSwap(false, true) {
 		return
 	}
-	if o.stopParent != nil {
-		o.stopParent()
+	o.ctxMu.Lock()
+	stopParent, cancel := o.stopParent, o.cancel
+	o.stopParent, o.cancel = nil, nil
+	o.ctxMu.Unlock()
+	if stopParent != nil {
+		stopParent()
 	}
-	o.cancel(context.Canceled)
+	if cancel != nil {
+		cancel(context.Canceled)
+	}
 	m := o.owners
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -407,6 +458,13 @@ func (m *Owners) awaitQuiescence(ctx context.Context, e *ownerEntry, done <-chan
 }
 
 func (m *Owners) entryLocked(owner contract.Owner) (*ownerEntry, error) {
+	// Active entries were validated at Reserve time, so an exact struct match
+	// proves validity without repeating UTF-8 and whitespace scans per packet.
+	if owner.ConnectionID != 0 && owner.NodeID == m.opts.NodeID && owner.BootID == m.opts.BootID {
+		if e := m.entries[owner.ConnectionID]; e != nil && e.owner == owner {
+			return e, nil
+		}
+	}
 	if owner.Validate() != nil {
 		return nil, ErrOwnerInvalid
 	}

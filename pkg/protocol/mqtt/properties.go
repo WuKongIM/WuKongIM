@@ -1,6 +1,10 @@
 package mqtt
 
-import "unicode/utf8"
+import (
+	"bytes"
+	"strings"
+	"unicode/utf8"
+)
 
 // PropertyID is the MQTT 5 wire property identifier.
 type PropertyID byte
@@ -110,69 +114,166 @@ func propertyShape(id PropertyID, context Type) propertyKind {
 	return kind
 }
 
+type rawPropertySpan struct {
+	id       PropertyID
+	kind     propertyKind
+	num      uint32
+	textRaw  []byte
+	valueRaw []byte
+	dataRaw  []byte
+}
+
 func decodeProperties(r *reader, context Type, limits Limits) []Property {
+	_, props, _ := decodePropertiesWithTopic(r, context, limits, nil)
+	return props
+}
+
+func decodePropertiesWithTopic(r *reader, context Type, limits Limits, topicRaw []byte) (string, []Property, bool) {
 	n := r.variable()
 	if r.err != nil {
-		return nil
+		return "", nil, false
 	}
 	if n > uint32(limits.propertyBytes()) {
 		r.err = &Error{Reason: PacketTooLarge, Detail: "property byte limit exceeded"}
-		return nil
+		return "", nil, false
 	}
 	data := r.take(int(n))
 	if r.err != nil {
-		return nil
+		return "", nil, false
+	}
+	if len(data) == 0 {
+		if len(topicRaw) == 0 {
+			return "", nil, false
+		}
+		return string(topicRaw), nil, false
 	}
 	pr := reader{b: data}
-	var result []Property
+	var stack [12]rawPropertySpan
+	spans := stack[:0]
 	var seen uint64
+	maxProps := limits.properties()
+	totalTextBytes := len(topicRaw)
+	hasAlias := false
 	for len(pr.b) > 0 && pr.err == nil {
-		if len(result) >= limits.properties() {
+		if len(spans) >= maxProps {
 			pr.err = &Error{Reason: 0x97, Detail: "property count limit exceeded"}
 			break
 		}
 		id := pr.variable()
+		if pr.err != nil {
+			break
+		}
 		if id > 0x2a {
 			pr.err = malformed("unknown property")
 			break
 		}
-		p := Property{ID: PropertyID(id)}
-		kind := propertyShape(p.ID, context)
+		span := rawPropertySpan{id: PropertyID(id)}
+		kind := propertyShape(span.id, context)
 		if kind == 0 {
 			pr.err = malformed("property not allowed on packet")
 			break
 		}
-		if seen&(1<<id) != 0 && p.ID != UserProperty && !(p.ID == SubscriptionIdentifier && context == PUBLISH) {
+		span.kind = kind
+		if seen&(1<<id) != 0 && span.id != UserProperty && !(span.id == SubscriptionIdentifier && context == PUBLISH) {
 			pr.err = &Error{Reason: ProtocolError, Detail: "duplicate singleton property"}
 			break
 		}
 		seen |= 1 << id
+		if span.id == TopicAlias {
+			hasAlias = true
+		}
 		switch kind {
 		case propertyByte:
-			p.Number = uint32(pr.byte())
+			span.num = uint32(pr.byte())
 		case propertyUint16:
-			p.Number = uint32(pr.uint16())
+			span.num = uint32(pr.uint16())
 		case propertyUint32:
-			p.Number = pr.uint32()
+			span.num = pr.uint32()
 		case propertyVBI:
-			p.Number = pr.variable()
+			span.num = pr.variable()
 		case propertyText:
-			p.Text = pr.text()
+			span.textRaw = pr.textBytes()
+			totalTextBytes += len(span.textRaw)
 		case propertyBinary:
-			p.Data = pr.binary()
+			span.dataRaw = pr.binaryRaw()
 		case propertyPair:
-			p.Text, p.Value = pr.text(), pr.text()
+			span.textRaw = pr.textBytes()
+			span.valueRaw = pr.textBytes()
+			totalTextBytes += len(span.textRaw) + len(span.valueRaw)
 		}
 		if pr.err == nil {
-			pr.err = validateProperty(p, kind)
+			pr.err = validateRawProperty(span)
 		}
-		result = append(result, p)
+		spans = append(spans, span)
 	}
 	if pr.err != nil {
 		r.err = pr.err
-		return nil
+		return "", nil, false
 	}
-	return result
+
+	var arena string
+	if totalTextBytes > 0 {
+		var sb strings.Builder
+		sb.Grow(totalTextBytes)
+		if len(topicRaw) > 0 {
+			sb.Write(topicRaw)
+		}
+		for i := range spans {
+			if len(spans[i].textRaw) > 0 {
+				sb.Write(spans[i].textRaw)
+			}
+			if len(spans[i].valueRaw) > 0 {
+				sb.Write(spans[i].valueRaw)
+			}
+		}
+		arena = sb.String()
+	}
+
+	pos := 0
+	var topic string
+	if len(topicRaw) > 0 {
+		topic = arena[:len(topicRaw)]
+		pos = len(topicRaw)
+	}
+	result := make([]Property, len(spans))
+	for i := range spans {
+		s := spans[i]
+		p := Property{ID: s.id, Number: s.num}
+		if len(s.textRaw) > 0 {
+			p.Text = arena[pos : pos+len(s.textRaw)]
+			pos += len(s.textRaw)
+		}
+		if len(s.valueRaw) > 0 {
+			p.Value = arena[pos : pos+len(s.valueRaw)]
+			pos += len(s.valueRaw)
+		}
+		if len(s.dataRaw) > 0 {
+			p.Data = append([]byte(nil), s.dataRaw...)
+		}
+		result[i] = p
+	}
+	return topic, result, hasAlias
+}
+
+func validateRawProperty(span rawPropertySpan) error {
+	if span.kind == propertyByte && span.num > 1 {
+		return &Error{Reason: ProtocolError, Detail: "invalid boolean property"}
+	}
+	switch span.id {
+	case ReceiveMaximum, MaximumPacketSize, SubscriptionIdentifier, TopicAlias:
+		if span.num == 0 {
+			return &Error{Reason: ProtocolError, Detail: "zero property value"}
+		}
+	case ResponseTopic:
+		if !validTopicNameBytes(span.textRaw) {
+			return &Error{Reason: ProtocolError, Detail: "invalid response topic"}
+		}
+	}
+	return nil
+}
+
+func validTopicNameBytes(b []byte) bool {
+	return len(b) > 0 && bytes.IndexByte(b, '+') < 0 && bytes.IndexByte(b, '#') < 0
 }
 
 func validateProperty(p Property, kind propertyKind) error {
@@ -193,15 +294,7 @@ func validateProperty(p Property, kind propertyKind) error {
 }
 
 func validTopicName(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, c := range s {
-		if c == '+' || c == '#' {
-			return false
-		}
-	}
-	return true
+	return s != "" && strings.IndexByte(s, '+') < 0 && strings.IndexByte(s, '#') < 0
 }
 
 func validatePayload(payload []byte, properties []Property) error {

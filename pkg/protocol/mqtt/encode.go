@@ -1,14 +1,31 @@
 package mqtt
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"strings"
+	"unicode/utf8"
+)
 
 // Encode produces one owned server packet, subject to negotiated packet limits.
 // It refuses invalid values instead of truncating fields or serializing a packet
 // whose declared lengths differ from its content. It does not write the socket.
 func Encode(packet Packet, limits Limits) ([]byte, error) {
-	w := writer{max: limits.packetBytes()}
-	var typ Type
-	var flags byte
+	return EncodeInto(nil, packet, limits)
+}
+
+// EncodeInto appends one validated server packet onto dst, growing dst at most
+// once to the exact encoded size. It preserves any existing bytes in dst and
+// performs zero heap allocations when dst has sufficient spare capacity.
+func EncodeInto(dst []byte, packet Packet, limits Limits) ([]byte, error) {
+	maxPacket := limits.packetBytes()
+	var (
+		typ     Type
+		flags   byte
+		propLen int
+		bodyLen int
+		err     error
+	)
+
 	switch p := packet.(type) {
 	case *Connack:
 		if p == nil {
@@ -18,13 +35,11 @@ func Encode(packet Packet, limits Limits) ([]byte, error) {
 		if !validReason(typ, p.Reason) || (p.SessionPresent && p.Reason != 0) {
 			return nil, malformed("invalid CONNACK")
 		}
-		if p.SessionPresent {
-			w.byte(1)
-		} else {
-			w.byte(0)
+		propLen, err = measureProperties(p.Properties, typ, limits, maxPacket)
+		if err != nil {
+			return nil, err
 		}
-		w.byte(p.Reason)
-		w.properties(p.Properties, typ, limits)
+		bodyLen = 2 + variableIntLen(uint32(propLen)) + propLen
 	case *Publish:
 		if p == nil {
 			return nil, malformed("nil packet")
@@ -33,6 +48,12 @@ func Encode(packet Packet, limits Limits) ([]byte, error) {
 		if !validTopicName(p.Topic) || p.QoS > 2 || (p.QoS == 0 && (p.Dup || p.PacketID != 0)) {
 			return nil, malformed("invalid outbound PUBLISH")
 		}
+		if len(p.Topic) > 65535 || !validTextString(p.Topic) {
+			return nil, malformed("invalid outbound UTF-8 string")
+		}
+		if p.QoS > 0 && p.PacketID == 0 {
+			return nil, malformed("zero packet identifier")
+		}
 		flags = p.QoS << 1
 		if p.Dup {
 			flags |= 8
@@ -40,42 +61,45 @@ func Encode(packet Packet, limits Limits) ([]byte, error) {
 		if p.Retain {
 			flags |= 1
 		}
-		w.text(p.Topic)
-		if p.QoS > 0 {
-			w.packetID(p.PacketID)
+		propLen, err = measureProperties(p.Properties, typ, limits, maxPacket)
+		if err != nil {
+			return nil, err
 		}
-		w.properties(p.Properties, typ, limits)
 		if err := validatePayload(p.Payload, p.Properties); err != nil {
 			return nil, err
 		}
-		w.raw(p.Payload)
+		bodyLen = 2 + len(p.Topic) + variableIntLen(uint32(propLen)) + propLen
+		if p.QoS > 0 {
+			bodyLen += 2
+		}
+		if len(p.Payload) > maxPacket-bodyLen {
+			return nil, &Error{Reason: PacketTooLarge, Detail: "outbound byte limit exceeded"}
+		}
+		bodyLen += len(p.Payload)
 	case *Puback:
-		if p == nil {
-			return nil, malformed("nil packet")
-		}
 		typ = PUBACK
-		w.packetID(p.PacketID)
-		if !validReason(typ, p.Reason) {
-			return nil, malformed("invalid PUBACK reason")
-		}
-		if p.Reason != 0 || len(p.Properties) > 0 {
-			w.byte(p.Reason)
-		}
-		if len(p.Properties) > 0 {
-			w.properties(p.Properties, typ, limits)
+		propLen, bodyLen, err = measurePuback(p, limits, maxPacket)
+		if err != nil {
+			return nil, err
 		}
 	case *Suback:
 		if p == nil {
 			return nil, malformed("nil packet")
 		}
 		typ = SUBACK
-		w.ack(p.PacketID, p.Properties, p.Reasons, typ, limits)
+		propLen, bodyLen, err = measureAck(p.PacketID, p.Properties, p.Reasons, typ, limits, maxPacket)
+		if err != nil {
+			return nil, err
+		}
 	case *Unsuback:
 		if p == nil {
 			return nil, malformed("nil packet")
 		}
 		typ = UNSUBACK
-		w.ack(p.PacketID, p.Properties, p.Reasons, typ, limits)
+		propLen, bodyLen, err = measureAck(p.PacketID, p.Properties, p.Reasons, typ, limits, maxPacket)
+		if err != nil {
+			return nil, err
+		}
 	case *Pingresp:
 		if p == nil {
 			return nil, malformed("nil packet")
@@ -91,51 +115,253 @@ func Encode(packet Packet, limits Limits) ([]byte, error) {
 		}
 		// Include even the normal reason for clients whose decoders reject the
 		// legal zero-length DISCONNECT form (including Paho v0.23.0).
-		w.byte(p.Reason)
+		bodyLen = 1
 		if len(p.Properties) > 0 {
-			w.properties(p.Properties, typ, limits)
+			propLen, err = measureProperties(p.Properties, typ, limits, maxPacket)
+			if err != nil {
+				return nil, err
+			}
+			bodyLen += variableIntLen(uint32(propLen)) + propLen
 		}
 	default:
 		return nil, malformed("unsupported outbound packet")
 	}
-	if w.err != nil {
-		return nil, w.err
+
+	if bodyLen > 268435455 {
+		return nil, malformed("variable integer overflow")
 	}
-	header := writer{max: 5}
-	header.byte(byte(typ)<<4 | flags)
-	header.variable(uint32(len(w.b)))
-	if header.err != nil {
-		return nil, header.err
-	}
-	if len(header.b)+len(w.b) > limits.packetBytes() {
+	headerLen := 1 + variableIntLen(uint32(bodyLen))
+	if bodyLen > maxPacket || headerLen > maxPacket-bodyLen {
 		return nil, &Error{Reason: PacketTooLarge, Detail: "outbound packet limit exceeded"}
 	}
-	return append(header.b, w.b...), nil
+	totalLen := headerLen + bodyLen
+	if cap(dst)-len(dst) < totalLen {
+		grown := make([]byte, len(dst), len(dst)+totalLen)
+		copy(grown, dst)
+		dst = grown
+	}
+
+	dst = append(dst, byte(typ)<<4|flags)
+	dst = appendVariableInt(dst, uint32(bodyLen))
+
+	switch p := packet.(type) {
+	case *Connack:
+		if p.SessionPresent {
+			dst = append(dst, 1)
+		} else {
+			dst = append(dst, 0)
+		}
+		dst = append(dst, p.Reason)
+		dst = appendProperties(dst, p.Properties, typ, propLen)
+	case *Publish:
+		dst = appendText(dst, p.Topic)
+		if p.QoS > 0 {
+			dst = binary.BigEndian.AppendUint16(dst, p.PacketID)
+		}
+		dst = appendProperties(dst, p.Properties, typ, propLen)
+		dst = append(dst, p.Payload...)
+	case *Puback:
+		dst = binary.BigEndian.AppendUint16(dst, p.PacketID)
+		if p.Reason != 0 || len(p.Properties) > 0 {
+			dst = append(dst, p.Reason)
+		}
+		if len(p.Properties) > 0 {
+			dst = appendProperties(dst, p.Properties, typ, propLen)
+		}
+	case *Suback:
+		dst = binary.BigEndian.AppendUint16(dst, p.PacketID)
+		dst = appendProperties(dst, p.Properties, typ, propLen)
+		dst = append(dst, p.Reasons...)
+	case *Unsuback:
+		dst = binary.BigEndian.AppendUint16(dst, p.PacketID)
+		dst = appendProperties(dst, p.Properties, typ, propLen)
+		dst = append(dst, p.Reasons...)
+	case *Pingresp:
+		// Empty body.
+	case *Disconnect:
+		dst = append(dst, p.Reason)
+		if len(p.Properties) > 0 {
+			dst = appendProperties(dst, p.Properties, typ, propLen)
+		}
+	}
+	return dst, nil
 }
 
-type writer struct {
-	b   []byte
-	max int
-	err error
+// ValidatePuback validates a PUBACK packet against limits without encoding or
+// allocating wire bytes. Its acceptance criteria match Encode identically.
+func ValidatePuback(p *Puback, limits Limits) error {
+	maxPacket := limits.packetBytes()
+	_, bodyLen, err := measurePuback(p, limits, maxPacket)
+	if err != nil {
+		return err
+	}
+	if bodyLen > 268435455 {
+		return malformed("variable integer overflow")
+	}
+	headerLen := 1 + variableIntLen(uint32(bodyLen))
+	if bodyLen > maxPacket || headerLen > maxPacket-bodyLen {
+		return &Error{Reason: PacketTooLarge, Detail: "outbound packet limit exceeded"}
+	}
+	return nil
 }
 
-func (w *writer) raw(b []byte) {
-	if w.err != nil {
-		return
+func measurePuback(p *Puback, limits Limits, maxPacket int) (propLen int, bodyLen int, err error) {
+	if p == nil {
+		return 0, 0, malformed("nil packet")
 	}
-	if len(b) > w.max-len(w.b) {
-		w.err = &Error{Reason: PacketTooLarge, Detail: "outbound byte limit exceeded"}
-		return
+	if p.PacketID == 0 {
+		return 0, 0, malformed("zero packet identifier")
 	}
-	w.b = append(w.b, b...)
+	if !validReason(PUBACK, p.Reason) {
+		return 0, 0, malformed("invalid PUBACK reason")
+	}
+	bodyLen = 2
+	if p.Reason != 0 || len(p.Properties) > 0 {
+		bodyLen = 3
+	}
+	if len(p.Properties) > 0 {
+		propLen, err = measureProperties(p.Properties, PUBACK, limits, maxPacket)
+		if err != nil {
+			return 0, 0, err
+		}
+		bodyLen += variableIntLen(uint32(propLen)) + propLen
+	}
+	return propLen, bodyLen, nil
 }
-func (w *writer) byte(b byte)     { w.raw([]byte{b}) }
-func (w *writer) uint16(v uint16) { var b [2]byte; binary.BigEndian.PutUint16(b[:], v); w.raw(b[:]) }
-func (w *writer) uint32(v uint32) { var b [4]byte; binary.BigEndian.PutUint32(b[:], v); w.raw(b[:]) }
-func (w *writer) variable(v uint32) {
-	if v > 268435455 {
-		w.err = malformed("variable integer overflow")
-		return
+
+func measureAck(id uint16, properties []Property, reasons []byte, typ Type, limits Limits, maxPacket int) (int, int, error) {
+	if len(reasons) == 0 || len(reasons) > limits.subscriptions() {
+		return 0, 0, malformed("invalid ACK reason count")
+	}
+	for _, reason := range reasons {
+		if !validReason(typ, reason) {
+			return 0, 0, malformed("invalid ACK reason")
+		}
+	}
+	if id == 0 {
+		return 0, 0, malformed("zero packet identifier")
+	}
+	propLen, err := measureProperties(properties, typ, limits, maxPacket)
+	if err != nil {
+		return 0, 0, err
+	}
+	bodyLen := 2 + variableIntLen(uint32(propLen)) + propLen
+	if len(reasons) > maxPacket-bodyLen {
+		return 0, 0, &Error{Reason: PacketTooLarge, Detail: "outbound byte limit exceeded"}
+	}
+	return propLen, bodyLen + len(reasons), nil
+}
+
+func measureProperties(properties []Property, context Type, limits Limits, maxPacket int) (int, error) {
+	if len(properties) == 0 {
+		return 0, nil
+	}
+	if len(properties) > limits.properties() {
+		return 0, &Error{Reason: 0x97, Detail: "property count limit exceeded"}
+	}
+	maxPropBytes := min(limits.propertyBytes(), maxPacket)
+	var seen uint64
+	n := 0
+	for _, p := range properties {
+		kind := propertyShape(p.ID, context)
+		if kind == 0 {
+			return 0, malformed("property not allowed on packet")
+		}
+		if seen&(uint64(1)<<p.ID) != 0 && p.ID != UserProperty && !(p.ID == SubscriptionIdentifier && context == PUBLISH) {
+			return 0, malformed("duplicate singleton property")
+		}
+		seen |= uint64(1) << p.ID
+		if err := validateProperty(p, kind); err != nil {
+			return 0, err
+		}
+		if (kind == propertyUint16 && p.Number > 65535) || (kind == propertyVBI && p.Number > 268435455) {
+			return 0, malformed("integer property overflow")
+		}
+		var add int
+		switch kind {
+		case propertyByte:
+			add = 2
+		case propertyUint16:
+			add = 3
+		case propertyUint32:
+			add = 5
+		case propertyVBI:
+			add = 1 + variableIntLen(p.Number)
+		case propertyText:
+			if len(p.Text) > 65535 || !validTextString(p.Text) {
+				return 0, malformed("invalid outbound UTF-8 string")
+			}
+			add = 3 + len(p.Text)
+		case propertyBinary:
+			if len(p.Data) > 65535 {
+				return 0, malformed("binary field overflow")
+			}
+			add = 3 + len(p.Data)
+		case propertyPair:
+			if len(p.Text) > 65535 || !validTextString(p.Text) || len(p.Value) > 65535 || !validTextString(p.Value) {
+				return 0, malformed("invalid outbound UTF-8 string")
+			}
+			add = 5 + len(p.Text) + len(p.Value)
+		}
+		if add > maxPropBytes-n {
+			return 0, &Error{Reason: PacketTooLarge, Detail: "outbound byte limit exceeded"}
+		}
+		n += add
+	}
+	if n > 268435455 {
+		return 0, malformed("variable integer overflow")
+	}
+	return n, nil
+}
+
+func appendProperties(dst []byte, properties []Property, context Type, propLen int) []byte {
+	dst = appendVariableInt(dst, uint32(propLen))
+	for _, p := range properties {
+		kind := propertyShape(p.ID, context)
+		dst = append(dst, byte(p.ID))
+		switch kind {
+		case propertyByte:
+			dst = append(dst, byte(p.Number))
+		case propertyUint16:
+			dst = binary.BigEndian.AppendUint16(dst, uint16(p.Number))
+		case propertyUint32:
+			dst = binary.BigEndian.AppendUint32(dst, p.Number)
+		case propertyVBI:
+			dst = appendVariableInt(dst, p.Number)
+		case propertyText:
+			dst = appendText(dst, p.Text)
+		case propertyBinary:
+			dst = binary.BigEndian.AppendUint16(dst, uint16(len(p.Data)))
+			dst = append(dst, p.Data...)
+		case propertyPair:
+			dst = appendText(dst, p.Text)
+			dst = appendText(dst, p.Value)
+		}
+	}
+	return dst
+}
+
+func appendText(dst []byte, s string) []byte {
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(s)))
+	return append(dst, s...)
+}
+
+func variableIntLen(v uint32) int {
+	if v < 128 {
+		return 1
+	}
+	if v < 16384 {
+		return 2
+	}
+	if v < 2097152 {
+		return 3
+	}
+	return 4
+}
+
+func appendVariableInt(dst []byte, v uint32) []byte {
+	if v < 128 {
+		return append(dst, byte(v))
 	}
 	for {
 		b := byte(v & 127)
@@ -143,102 +369,13 @@ func (w *writer) variable(v uint32) {
 		if v != 0 {
 			b |= 128
 		}
-		w.byte(b)
+		dst = append(dst, b)
 		if v == 0 {
-			return
+			return dst
 		}
 	}
 }
-func (w *writer) text(s string) {
-	if len(s) > 65535 || !validText([]byte(s)) {
-		w.err = malformed("invalid outbound UTF-8 string")
-		return
-	}
-	w.uint16(uint16(len(s)))
-	w.raw([]byte(s))
-}
-func (w *writer) binary(b []byte) {
-	if len(b) > 65535 {
-		w.err = malformed("binary field overflow")
-		return
-	}
-	w.uint16(uint16(len(b)))
-	w.raw(b)
-}
-func (w *writer) packetID(id uint16) {
-	if id == 0 {
-		w.err = malformed("zero packet identifier")
-		return
-	}
-	w.uint16(id)
-}
-func (w *writer) ack(id uint16, properties []Property, reasons []byte, typ Type, limits Limits) {
-	if len(reasons) == 0 || len(reasons) > limits.subscriptions() {
-		w.err = malformed("invalid ACK reason count")
-		return
-	}
-	for _, reason := range reasons {
-		if !validReason(typ, reason) {
-			w.err = malformed("invalid ACK reason")
-			return
-		}
-	}
-	w.packetID(id)
-	w.properties(properties, typ, limits)
-	w.raw(reasons)
-}
-func (w *writer) properties(properties []Property, context Type, limits Limits) {
-	if w.err != nil {
-		return
-	}
-	if len(properties) > limits.properties() {
-		w.err = &Error{Reason: 0x97, Detail: "property count limit exceeded"}
-		return
-	}
-	pw := writer{max: min(limits.propertyBytes(), limits.packetBytes())}
-	var seen uint64
-	for _, p := range properties {
-		kind := propertyShape(p.ID, context)
-		if kind == 0 {
-			w.err = malformed("property not allowed on packet")
-			return
-		}
-		if seen&(uint64(1)<<p.ID) != 0 && p.ID != UserProperty && !(p.ID == SubscriptionIdentifier && context == PUBLISH) {
-			w.err = malformed("duplicate singleton property")
-			return
-		}
-		seen |= uint64(1) << p.ID
-		if err := validateProperty(p, kind); err != nil {
-			w.err = err
-			return
-		}
-		if (kind == propertyUint16 && p.Number > 65535) || (kind == propertyVBI && p.Number > 268435455) {
-			w.err = malformed("integer property overflow")
-			return
-		}
-		pw.byte(byte(p.ID))
-		switch kind {
-		case propertyByte:
-			pw.byte(byte(p.Number))
-		case propertyUint16:
-			pw.uint16(uint16(p.Number))
-		case propertyUint32:
-			pw.uint32(p.Number)
-		case propertyVBI:
-			pw.variable(p.Number)
-		case propertyText:
-			pw.text(p.Text)
-		case propertyBinary:
-			pw.binary(p.Data)
-		case propertyPair:
-			pw.text(p.Text)
-			pw.text(p.Value)
-		}
-		if pw.err != nil {
-			w.err = pw.err
-			return
-		}
-	}
-	w.variable(uint32(len(pw.b)))
-	w.raw(pw.b)
+
+func validTextString(s string) bool {
+	return utf8.ValidString(s) && strings.IndexByte(s, 0) < 0
 }

@@ -3,31 +3,36 @@ package mqtt
 import "strings"
 
 func decodePublish(r *reader, flags byte, limits Limits) (Packet, error) {
-	p := &Publish{QoS: (flags >> 1) & 3, Dup: flags&8 != 0, Retain: flags&1 != 0}
-	if p.QoS == 3 || (p.QoS == 0 && p.Dup) {
+	qos, dup, retain := (flags>>1)&3, flags&8 != 0, flags&1 != 0
+	if qos == 3 || (qos == 0 && dup) {
 		return nil, malformed("invalid PUBLISH flags")
 	}
-	p.Topic = r.text()
-	if p.QoS > 0 {
-		p.PacketID = r.packetID()
+	topicRaw := r.textBytes()
+	var packetID uint16
+	if qos > 0 {
+		packetID = r.packetID()
 	}
-	p.Properties = decodeProperties(r, PUBLISH, limits)
+	topic, props, hasAlias := decodePropertiesWithTopic(r, PUBLISH, limits, topicRaw)
 	if r.err != nil {
 		return nil, r.err
 	}
-	alias := false
-	for _, prop := range p.Properties {
-		if prop.ID == TopicAlias {
-			alias = true
-		}
-	}
-	if !validTopicName(p.Topic) && !(p.Topic == "" && alias) {
+	if !validTopicName(topic) && !(topic == "" && hasAlias) {
 		return nil, &Error{Reason: ProtocolError, Detail: "invalid PUBLISH topic"}
 	}
-	if err := validatePayload(r.b, p.Properties); err != nil {
+	if err := validatePayload(r.b, props); err != nil {
 		return nil, err
 	}
-	p.Payload = append([]byte(nil), r.b...)
+	p := &Publish{
+		Topic:      topic,
+		QoS:        qos,
+		Dup:        dup,
+		Retain:     retain,
+		PacketID:   packetID,
+		Properties: props,
+	}
+	if len(r.b) > 0 {
+		p.Payload = append([]byte(nil), r.b...)
+	}
 	r.b = nil
 	return p, nil
 }

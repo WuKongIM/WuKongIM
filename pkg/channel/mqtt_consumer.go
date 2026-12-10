@@ -73,11 +73,10 @@ func (p MQTTReplayConsumerPage) ValidFor(id ChannelID, r MQTTReplayRange) bool {
 			return false
 		}
 		if len(m.PublicationMetadata) > 0 {
-			metadata, err := publication.Decode(m.PublicationMetadata)
-			if err != nil || m.ServerTimestampMS <= 0 {
+			if m.ServerTimestampMS <= 0 {
 				return false
 			}
-			if _, _, err := metadata.ExpiryDeadlineMS(m.ServerTimestampMS); err != nil {
+			if _, _, _, err := publication.ValidateExpiry(m.PublicationMetadata, m.ServerTimestampMS); err != nil {
 				return false
 			}
 		}

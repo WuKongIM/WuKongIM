@@ -70,7 +70,7 @@ func DecodeAgentRouting(b []byte) (AgentRouting, bool, error) {
 		return AgentRouting{}, false, nil
 	}
 	if b[0] != agentGroupWireVersion {
-		if _, err := Decode(b); err != nil {
+		if err := Validate(b); err != nil {
 			return AgentRouting{}, false, err
 		}
 		return AgentRouting{}, false, nil
@@ -107,7 +107,7 @@ func ParseAgentRoutingView(b []byte, out *AgentRoutingView) (bool, error) {
 		return false, nil
 	}
 	if b[0] != agentGroupWireVersion {
-		if _, err := Decode(b); err != nil {
+		if err := Validate(b); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -224,6 +224,64 @@ func AllowsEmptyPayload(b []byte) bool {
 		return false
 	}
 	return (b[0] == 1 || b[0] == 2) && (Source(b[1]) == SourceMQTT || Source(b[1]) == SourceWill)
+}
+
+func validateAgentRoutingRaw(b []byte) error {
+	if len(b) > MaxAgentGroupEncodedBytes {
+		return ErrTooLarge
+	}
+	if len(b) < agentGroupHeaderBytes {
+		return ErrInvalid
+	}
+	if b[0] != agentGroupWireVersion {
+		return ErrUnsupported
+	}
+	if Source(b[1]) != SourceAgentGroup {
+		return ErrInvalid
+	}
+	flags := b[2]
+	if flags&^agentGroupFlagWakeAll != 0 {
+		return ErrInvalid
+	}
+	d := decoder{b: b[3:]}
+	hopDepth := uint16(d.number(2))
+	_ = d.number(8)
+	traceRaw := d.sized()
+	count := int(d.number(1))
+	if d.failed {
+		return ErrInvalid
+	}
+	if count > MaxAgentRoutingWakeUIDs {
+		return ErrTooLarge
+	}
+	var uids [MaxAgentRoutingWakeUIDs][]byte
+	for i := 0; i < count && !d.failed; i++ {
+		uids[i] = d.sized()
+	}
+	if d.failed || len(d.b) != 0 {
+		return ErrInvalid
+	}
+	if hopDepth > MaxAgentRoutingHopDepth {
+		return ErrInvalid
+	}
+	if len(traceRaw) > MaxAgentRoutingTraceIDBytes {
+		return ErrTooLarge
+	}
+	if len(traceRaw) > 0 && !validTraceIDBytes(traceRaw) {
+		return ErrInvalid
+	}
+	for i := 0; i < count; i++ {
+		uid := uids[i]
+		if !validIdentityBytes(uid) {
+			return ErrInvalid
+		}
+		for j := 0; j < i; j++ {
+			if bytes.Equal(uids[j], uid) {
+				return ErrInvalid
+			}
+		}
+	}
+	return nil
 }
 
 func decodeAgentRoutingRaw(b []byte) (AgentRouting, error) {

@@ -81,8 +81,7 @@ func messageHasFlag(msg ch.Message, field messageWireField) bool {
 		if len(msg.PublicationMetadata) == 0 {
 			return false
 		}
-		_, err := publication.Decode(msg.PublicationMetadata)
-		return err != nil
+		return publication.Validate(msg.PublicationMetadata) != nil
 	case expireWireField:
 		return msg.Expire != 0
 	default:

@@ -12,11 +12,10 @@ func validatePublicationRecords(records []ch.Record) error {
 		if len(record.PublicationMetadata) == 0 {
 			continue
 		}
-		metadata, err := publication.Decode(record.PublicationMetadata)
-		if err != nil || record.ServerTimestampMS <= 0 {
+		if record.ServerTimestampMS <= 0 {
 			return ch.ErrInvalidConfig
 		}
-		if _, _, err := metadata.ExpiryDeadlineMS(record.ServerTimestampMS); err != nil {
+		if _, _, _, err := publication.ValidateExpiry(record.PublicationMetadata, record.ServerTimestampMS); err != nil {
 			return ch.ErrInvalidConfig
 		}
 	}

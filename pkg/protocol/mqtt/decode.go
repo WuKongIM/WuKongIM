@@ -1,8 +1,14 @@
 package mqtt
 
 import (
+	"bytes"
 	"encoding/binary"
 	"unicode/utf8"
+)
+
+var (
+	sharedPingreq  = &Pingreq{}
+	sharedPingresp = &Pingresp{}
 )
 
 // Decode consumes exactly one packet. Incomplete input returns (nil, 0, nil),
@@ -52,9 +58,9 @@ func Decode(in []byte, limits Limits) (Packet, int, error) {
 	case DISCONNECT:
 		p, err = decodeDisconnect(&r, limits)
 	case PINGREQ:
-		p = &Pingreq{}
+		p = sharedPingreq
 	case PINGRESP:
-		p = &Pingresp{}
+		p = sharedPingresp
 	default:
 		err = &Error{Reason: ProtocolError, Detail: "unsupported packet type"}
 	}
@@ -129,6 +135,12 @@ func decodeConnect(r *reader, limits Limits) (Packet, error) {
 // variableInteger distinguishes an incomplete transport header from invalid
 // encoding. MQTT 5 requires the minimum number of bytes (section 1.5.5).
 func variableInteger(b []byte) (uint32, int, error) {
+	if len(b) == 0 {
+		return 0, 0, nil
+	}
+	if b[0] < 128 {
+		return uint32(b[0]), 1, nil
+	}
 	var value uint32
 	for i := 0; i < 4; i++ {
 		if i >= len(b) {
@@ -200,23 +212,28 @@ func (r *reader) variable() uint32 {
 	r.b = r.b[n:]
 	return v
 }
-func (r *reader) binary() []byte { b := r.take(int(r.uint16())); return append([]byte(nil), b...) }
-func (r *reader) text() string {
+func (r *reader) textBytes() []byte {
 	b := r.take(int(r.uint16()))
+	if r.err != nil {
+		return nil
+	}
 	if !validText(b) {
 		r.err = malformed("invalid UTF-8 string")
+		return nil
+	}
+	return b
+}
+func (r *reader) binaryRaw() []byte {
+	return r.take(int(r.uint16()))
+}
+func (r *reader) binary() []byte { b := r.take(int(r.uint16())); return append([]byte(nil), b...) }
+func (r *reader) text() string {
+	b := r.textBytes()
+	if r.err != nil {
 		return ""
 	}
 	return string(b)
 }
 func validText(b []byte) bool {
-	if !utf8.Valid(b) {
-		return false
-	}
-	for _, c := range b {
-		if c == 0 {
-			return false
-		}
-	}
-	return true
+	return utf8.Valid(b) && bytes.IndexByte(b, 0) < 0
 }

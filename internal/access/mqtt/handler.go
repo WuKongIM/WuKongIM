@@ -209,6 +209,8 @@ func (h *Handler) cleanupCandidate(c sessioncase.Connection) {
 	_ = h.options.Sessions.Disconnect(ctx, sessioncase.DisconnectCommand{Owner: c.Owner, ObservedAt: h.options.Now()})
 }
 
+var sharedPingresp = &wire.Pingresp{}
+
 func (h *Handler) state(g gt.Context) *connectionState {
 	if h == nil || g.Session == nil {
 		return nil
@@ -393,7 +395,7 @@ func (h *Handler) OnPacket(g gt.Context, packet any) (err error) {
 		if p == nil {
 			return h.terminate(g, s, wire.ProtocolError)
 		}
-		if g.WritePacket(&wire.Pingresp{}) != nil {
+		if g.WritePacket(sharedPingresp) != nil {
 			return h.terminate(g, s, 0)
 		}
 		return nil

@@ -37,5 +37,8 @@ func (ctx *Context) WritePacket(packet any) error {
 	if !ok {
 		return session.ErrPacketWriteUnsupported
 	}
+	if ctx.ReplyToken == "" {
+		return writer.WritePacket(packet)
+	}
 	return writer.WritePacket(packet, session.WithReplyToken(ctx.ReplyToken))
 }

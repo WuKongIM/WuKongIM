@@ -3,12 +3,39 @@ package mqtt
 
 import (
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/protocol"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/session"
+	"github.com/WuKongIM/WuKongIM/pkg/gateway/transport"
 	wire "github.com/WuKongIM/WuKongIM/pkg/protocol/mqtt"
 )
+
+const maxPooledEncodeBufferCap = 64 << 10
+
+var staticPingrespBytes = [...]byte{0xd0, 0x00}
+
+type pooledEncodeBuffer struct {
+	buf []byte
+}
+
+var encodeBufferPool = sync.Pool{
+	New: func() any {
+		return &pooledEncodeBuffer{}
+	},
+}
+
+func (b *pooledEncodeBuffer) ReleasePayload() {
+	if b == nil {
+		return
+	}
+	if cap(b.buf) > maxPooledEncodeBufferCap {
+		return
+	}
+	b.buf = b.buf[:0]
+	encodeBufferPool.Put(b)
+}
 
 const Name = "mqtt"
 
@@ -90,16 +117,19 @@ func (a *Adapter) DecodePackets(sess session.Session, in []byte) ([]protocol.Inb
 				sess.SetValue(disconnectObservationKey, o)
 			}
 		}
+		if out == nil {
+			if consumed+n == len(in) {
+				return []protocol.InboundPacket{packet}, consumed + n, nil
+			}
+			out = make([]protocol.InboundPacket, 0, 4)
+		}
 		out = append(out, packet)
 		consumed += n
 	}
 	return out, consumed, nil
 }
-func (a *Adapter) EncodePacket(sess session.Session, value any, _ session.OutboundMeta) ([]byte, error) {
-	p, ok := value.(wire.Packet)
-	if !ok {
-		return nil, errors.New("gateway/mqtt: unsupported outbound value")
-	}
+
+func (a *Adapter) effectiveOutboundLimits(sess session.Session) wire.Limits {
 	limits := a.outboundLimits
 	if limits.MaxPacketBytes <= 0 {
 		limits.MaxPacketBytes = wire.DefaultMaxPacketBytes
@@ -109,7 +139,43 @@ func (a *Adapter) EncodePacket(sess session.Session, value any, _ session.Outbou
 			limits.MaxPacketBytes = int(peer)
 		}
 	}
-	return wire.Encode(p, limits)
+	return limits
+}
+
+func (a *Adapter) EncodePacket(sess session.Session, value any, _ session.OutboundMeta) ([]byte, error) {
+	p, ok := value.(wire.Packet)
+	if !ok {
+		return nil, errors.New("gateway/mqtt: unsupported outbound value")
+	}
+	return wire.Encode(p, a.effectiveOutboundLimits(sess))
+}
+
+// EncodePacketOwned encodes an outbound MQTT packet into a pooled buffer whose
+// ownership transfers to an OwnedWriter or OwnedWebSocketMessageWriter until
+// ReleasePayload runs after transport completion.
+func (a *Adapter) EncodePacketOwned(sess session.Session, value any, _ session.OutboundMeta) ([]byte, transport.OwnedPayloadReleaser, error) {
+	p, ok := value.(wire.Packet)
+	if !ok {
+		return nil, nil, errors.New("gateway/mqtt: unsupported outbound value")
+	}
+	limits := a.effectiveOutboundLimits(sess)
+	if ping, ok := p.(*wire.Pingresp); ok {
+		if ping == nil {
+			return nil, nil, &wire.Error{Reason: wire.MalformedPacket, Detail: "nil packet"}
+		}
+		if limits.MaxPacketBytes < len(staticPingrespBytes) {
+			return nil, nil, &wire.Error{Reason: wire.PacketTooLarge, Detail: "outbound packet limit exceeded"}
+		}
+		return staticPingrespBytes[:], nil, nil
+	}
+	entry := encodeBufferPool.Get().(*pooledEncodeBuffer)
+	out, err := wire.EncodeInto(entry.buf[:0], p, limits)
+	if err != nil {
+		entry.ReleasePayload()
+		return nil, nil, err
+	}
+	entry.buf = out
+	return out, entry, nil
 }
 
 var _ protocol.PacketAdapter = (*Adapter)(nil)

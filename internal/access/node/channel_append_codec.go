@@ -72,7 +72,7 @@ func encodeChannelAppendRequest(req channelAppendRequest) ([]byte, error) {
 		if len(item.Command.PublicationMetadata) == 0 {
 			continue
 		}
-		if _, err := publication.Decode(item.Command.PublicationMetadata); err != nil {
+		if err := publication.Validate(item.Command.PublicationMetadata); err != nil {
 			return nil, err
 		}
 		if magic[4] < 3 {
