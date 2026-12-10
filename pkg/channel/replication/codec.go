@@ -1,9 +1,12 @@
 package replication
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
+	"strings"
+	"sync"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
@@ -25,7 +28,87 @@ const (
 	exchangeWirePromiseProbe    byte = 7
 )
 
-var errInvalidExchangeFrame = errors.New("channel replication: invalid exchange frame")
+var (
+	errInvalidExchangeFrame = errors.New("channel replication: invalid exchange frame")
+
+	// Canonical wire bytes for zero-valued replication metadata structs.
+	// ProposalManifest: 4 uvarints(0) + 32B + 4 uvarints(0) + 32B + 32B = 104 zero bytes.
+	zeroProposalManifestWire [104]byte
+	// EntryIdentity: 7 uvarints(0) + 32B + 32B + 32B = 103 zero bytes.
+	zeroEntryIdentityWire [103]byte
+	// ReplicaState: 2 uvarints(0) + ProposalManifest(104B) + EntryIdentity(103B) = 209 zero bytes.
+	zeroReplicaStateWire [209]byte
+)
+
+type codecStringPatch struct {
+	dst    *string
+	dstKey *ch.ChannelKey
+	start  int
+	end    int
+}
+
+type codecBytesPatch struct {
+	dst   *[]byte
+	start int
+	end   int
+}
+
+type exchangeDecodeScratch struct {
+	strPatches   []codecStringPatch
+	bytesPatches []codecBytesPatch
+}
+
+const maxPooledDecodePatches = 2048
+
+var exchangeDecodeScratchPool = sync.Pool{
+	New: func() any {
+		return &exchangeDecodeScratch{}
+	},
+}
+
+func acquireExchangeDecodeScratch() *exchangeDecodeScratch {
+	return exchangeDecodeScratchPool.Get().(*exchangeDecodeScratch)
+}
+
+func releaseExchangeDecodeScratch(s *exchangeDecodeScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.strPatches)
+	clear(s.bytesPatches)
+	if cap(s.strPatches) > maxPooledDecodePatches {
+		s.strPatches = nil
+	} else {
+		s.strPatches = s.strPatches[:0]
+	}
+	if cap(s.bytesPatches) > maxPooledDecodePatches {
+		s.bytesPatches = nil
+	} else {
+		s.bytesPatches = s.bytesPatches[:0]
+	}
+	exchangeDecodeScratchPool.Put(s)
+}
+
+type recordSlabArena struct {
+	buf  []ch.Record
+	hint int
+}
+
+func (a *recordSlabArena) alloc(n int) []ch.Record {
+	if n == 0 {
+		return []ch.Record{}
+	}
+	if len(a.buf) < n {
+		size := a.hint
+		if size < n {
+			size = n
+		}
+		a.buf = make([]ch.Record, size)
+	}
+	out := a.buf[:n:n]
+	a.buf = a.buf[n:]
+	return out
+}
 
 // EstimateExchangeBatchSize returns a tight initial byte capacity estimate for
 // encoding batch without extra wire reallocations.
@@ -122,7 +205,10 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 	if len(data) == 0 || len(data) > MaxExchangeBatchBytes {
 		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
 	}
-	c := exchangeCursor{data: data}
+	scratch := acquireExchangeDecodeScratch()
+	defer releaseExchangeDecodeScratch(scratch)
+
+	c := exchangeCursor{data: data, scratch: scratch}
 	version, ok := c.uvarint()
 	if !ok || version != uint64(ExchangeVersion) {
 		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
@@ -136,6 +222,7 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 	if !ok || count == 0 {
 		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
 	}
+	c.recArena.hint = count
 	var items []ExchangeItem
 	if cap(itemsDst) >= count {
 		items = itemsDst[:count]
@@ -165,20 +252,22 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 		}
 		switch item.Kind {
 		case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
-			request, valid := c.replicateRequest()
-			if kind == exchangeWireFencedReplicate {
-				var okWriter bool
-				request.Writer, okWriter = c.authorityID()
-				valid = valid && okWriter && request.Writer != (AuthorityID{})
-			}
-			if !valid || !request.Valid() {
-				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
-			}
+			c.recArena.hint = count - index
 			if reqs == nil {
 				reqs = make([]ReplicateRequest, 0, count)
 			}
-			reqs = append(reqs, request)
-			item.Replicate = &reqs[len(reqs)-1]
+			reqs = append(reqs, ReplicateRequest{})
+			req := &reqs[len(reqs)-1]
+			valid := c.decodeReplicateRequestInto(req)
+			if kind == exchangeWireFencedReplicate {
+				var okWriter bool
+				req.Writer, okWriter = c.authorityID()
+				valid = valid && okWriter && req.Writer != (AuthorityID{})
+			}
+			if !valid {
+				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+			}
+			item.Replicate = req
 			if item.Kind != ExchangeReplicate {
 				nonce, ok := c.uvarint()
 				if priority != ExchangePriorityForeground || !ok || nonce == 0 {
@@ -187,22 +276,24 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 				item.FundingNonce = nonce
 			}
 		case ExchangeProbe:
-			request, valid := c.probeRequest()
+			req := new(ProbeRequest)
+			valid := c.decodeProbeRequestInto(req)
 			if kind == exchangeWirePromiseProbe {
 				var okPromise bool
-				request.Promise, okPromise = c.authorityID()
-				valid = valid && okPromise && request.Promise != (AuthorityID{})
+				req.Promise, okPromise = c.authorityID()
+				valid = valid && okPromise && req.Promise != (AuthorityID{})
 			}
-			if priority != ExchangePriorityForeground || !valid || !request.Valid() {
+			if priority != ExchangePriorityForeground || !valid {
 				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
 			}
-			item.Probe = &request
+			item.Probe = req
 		case ExchangeFetch:
-			request, valid := c.fetchRequest()
-			if priority != ExchangePriorityForeground || !valid || !request.Valid() {
+			req := new(FetchRequest)
+			valid := c.decodeFetchRequestInto(req)
+			if priority != ExchangePriorityForeground || !valid {
 				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
 			}
-			item.Fetch = &request
+			item.Fetch = req
 		default:
 			return ExchangeBatch{}, reqs, errInvalidExchangeFrame
 		}
@@ -210,6 +301,24 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 	}
 	if c.offset != len(data) {
 		return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+	}
+	c.materialize()
+	for index := range batch.Items {
+		item := &batch.Items[index]
+		switch item.Kind {
+		case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
+			if !item.Replicate.Valid() {
+				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+			}
+		case ExchangeProbe:
+			if !item.Probe.Valid() {
+				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+			}
+		case ExchangeFetch:
+			if !item.Fetch.Valid() {
+				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+			}
+		}
 	}
 	return batch, reqs, nil
 }
@@ -259,7 +368,10 @@ func DecodeExchangeBatchResultInto(data []byte, dst []ExchangeItemResult) (Excha
 	if len(data) == 0 || len(data) > MaxExchangeBatchBytes {
 		return ExchangeBatchResult{}, errInvalidExchangeFrame
 	}
-	c := exchangeCursor{data: data}
+	scratch := acquireExchangeDecodeScratch()
+	defer releaseExchangeDecodeScratch(scratch)
+
+	c := exchangeCursor{data: data, scratch: scratch}
 	version, ok := c.uvarint()
 	if !ok || version != uint64(ExchangeVersion) {
 		return ExchangeBatchResult{}, errInvalidExchangeFrame
@@ -276,27 +388,45 @@ func DecodeExchangeBatchResultInto(data []byte, dst []ExchangeItemResult) (Excha
 		items = make([]ExchangeItemResult, count)
 	}
 	result := ExchangeBatchResult{Version: ExchangeVersion, Items: items}
+	hasFetchProposals := false
 	for index := range result.Items {
+		item := &result.Items[index]
 		requestID, valid := c.uvarint()
 		nonce, okNonce := c.uvarint()
 		prepared, okPrepared := c.boolean()
 		canceled, okCanceled := c.boolean()
 		need, okNeed := c.uvarint()
-		proof, okProof := c.replicateProof()
-		funding := StorageFundingResult{Nonce: nonce, Prepared: prepared, Canceled: canceled, NeedFrom: need, Proof: proof}
+		item.RequestID = requestID
+		item.Funding.Nonce = nonce
+		item.Funding.Prepared = prepared
+		item.Funding.Canceled = canceled
+		item.Funding.NeedFrom = need
+		okProof := c.decodeReplicateProofInto(&item.Funding.Proof)
 		if !okNonce || !okPrepared || !okCanceled || !okNeed || !okProof || prepared && canceled {
 			return ExchangeBatchResult{}, errInvalidExchangeFrame
 		}
-		replicate, validReplicate := c.replicateResult()
-		probe, validProbe := c.probeResult()
-		fetch, validFetch := c.fetchResult()
+		validReplicate := c.decodeReplicateResultInto(&item.Replicate)
+		validProbe := c.decodeProbeResultInto(&item.Probe)
+		validFetch := c.decodeFetchResultInto(&item.Fetch)
 		if !valid || requestID == 0 || !validReplicate || !validProbe || !validFetch {
 			return ExchangeBatchResult{}, errInvalidExchangeFrame
 		}
-		result.Items[index] = ExchangeItemResult{RequestID: requestID, Funding: funding, Replicate: replicate, Probe: probe, Fetch: fetch}
+		if len(item.Fetch.Proposals) > 0 {
+			hasFetchProposals = true
+		}
 	}
 	if c.offset != len(data) {
 		return ExchangeBatchResult{}, errInvalidExchangeFrame
+	}
+	c.materialize()
+	if hasFetchProposals {
+		for i := range result.Items {
+			for j := range result.Items[i].Fetch.Proposals {
+				if !validProposalRecords(result.Items[i].Fetch.Proposals[j].Records, MaxExchangeBatchBytes) {
+					return ExchangeBatchResult{}, errInvalidExchangeFrame
+				}
+			}
+		}
 	}
 	return result, nil
 }
@@ -412,6 +542,9 @@ func appendChannelIdentity(dst []byte, key ch.ChannelKey, id ch.ChannelID) []byt
 }
 
 func appendProposalManifest(dst []byte, manifest ch.ProposalManifest) []byte {
+	if manifest.Version == 0 && manifest == (ch.ProposalManifest{}) {
+		return append(dst, zeroProposalManifestWire[:]...)
+	}
 	dst = appendCodecUvarint(dst, uint64(manifest.Version))
 	dst = appendCodecUvarint(dst, manifest.ChannelEpoch)
 	dst = appendCodecUvarint(dst, manifest.LeaderTerm)
@@ -426,6 +559,9 @@ func appendProposalManifest(dst []byte, manifest ch.ProposalManifest) []byte {
 }
 
 func appendEntryIdentity(dst []byte, identity ch.EntryIdentity) []byte {
+	if identity.Version == 0 && identity == (ch.EntryIdentity{}) {
+		return append(dst, zeroEntryIdentityWire[:]...)
+	}
 	dst = appendCodecUvarint(dst, uint64(identity.Version))
 	dst = appendCodecUvarint(dst, identity.ChannelEpoch)
 	dst = appendCodecUvarint(dst, identity.LeaderTerm)
@@ -439,6 +575,9 @@ func appendEntryIdentity(dst []byte, identity ch.EntryIdentity) []byte {
 }
 
 func appendReplicaState(dst []byte, state ReplicaState) []byte {
+	if state.LEO == 0 && state.Committed == 0 && state == (ReplicaState{}) {
+		return append(dst, zeroReplicaStateWire[:]...)
+	}
 	dst = appendCodecUvarint(dst, state.LEO)
 	dst = appendCodecUvarint(dst, state.Committed)
 	dst = appendProposalManifest(dst, state.Manifest)
@@ -454,7 +593,7 @@ func appendRecords(dst []byte, records []ch.Record) []byte {
 		dst = append(dst, record.Setting)
 		dst = appendCodecString(dst, record.FromUID)
 		dst = appendCodecString(dst, record.ClientMsgNo)
-		dst = binary.AppendVarint(dst, record.ServerTimestampMS)
+		dst = appendCodecVarint(dst, record.ServerTimestampMS)
 		dst = appendCodecBool(dst, record.SyncOnce)
 		dst = appendCodecBool(dst, record.RedDot)
 		dst = appendCodecUvarint(dst, uint64(record.Expire))
@@ -465,7 +604,23 @@ func appendRecords(dst []byte, records []ch.Record) []byte {
 	return dst
 }
 
-func appendCodecUvarint(dst []byte, value uint64) []byte { return binary.AppendUvarint(dst, value) }
+func appendCodecUvarint(dst []byte, value uint64) []byte {
+	if value < 0x80 {
+		return append(dst, byte(value))
+	}
+	return binary.AppendUvarint(dst, value)
+}
+
+func appendCodecVarint(dst []byte, value int64) []byte {
+	ux := uint64(value) << 1
+	if value < 0 {
+		ux = ^ux
+	}
+	if ux < 0x80 {
+		return append(dst, byte(ux))
+	}
+	return binary.AppendVarint(dst, value)
+}
 
 func appendCodecBool(dst []byte, value bool) []byte {
 	if value {
@@ -492,13 +647,21 @@ func appendCodecSliceCount(dst []byte, count int, isNil bool) []byte {
 }
 
 type exchangeCursor struct {
-	data   []byte
-	offset int
+	data          []byte
+	offset        int
+	scratch       *exchangeDecodeScratch
+	recArena      recordSlabArena
+	totalStrBytes int
+	totalRawBytes int
 }
 
 func (c *exchangeCursor) uvarint() (uint64, bool) {
 	if c.offset >= len(c.data) {
 		return 0, false
+	}
+	if b := c.data[c.offset]; b < 0x80 {
+		c.offset++
+		return uint64(b), true
 	}
 	value, size := binary.Uvarint(c.data[c.offset:])
 	if size <= 0 {
@@ -511,6 +674,15 @@ func (c *exchangeCursor) uvarint() (uint64, bool) {
 func (c *exchangeCursor) varint() (int64, bool) {
 	if c.offset >= len(c.data) {
 		return 0, false
+	}
+	if b := c.data[c.offset]; b < 0x80 {
+		c.offset++
+		ux := uint64(b)
+		x := int64(ux >> 1)
+		if ux&1 != 0 {
+			x = ^x
+		}
+		return x, true
 	}
 	value, size := binary.Varint(c.data[c.offset:])
 	if size <= 0 {
@@ -557,32 +729,99 @@ func (c *exchangeCursor) boolean() (bool, bool) {
 	return value == 1, ok && value <= 1
 }
 
-func (c *exchangeCursor) bytes() ([]byte, bool) { return c.bytesBounded(MaxExchangeBatchBytes) }
-
-func (c *exchangeCursor) bytesBounded(maxBytes int) ([]byte, bool) {
+func (c *exchangeCursor) bytesBoundedInto(maxBytes int, dst *[]byte) bool {
 	count, ok := c.count(maxBytes)
 	if !ok || count > len(c.data)-c.offset {
-		return nil, false
+		return false
 	}
 	if count == 0 {
-		return nil, true
+		*dst = nil
+		return true
 	}
-	value := append([]byte(nil), c.data[c.offset:c.offset+count]...)
-	c.offset += count
-	return value, true
+	start := c.offset
+	end := start + count
+	c.offset = end
+	c.scratch.bytesPatches = append(c.scratch.bytesPatches, codecBytesPatch{dst: dst, start: start, end: end})
+	c.totalRawBytes += count
+	return true
 }
 
-func (c *exchangeCursor) string() (string, bool) {
+func (c *exchangeCursor) stringInto(dst *string) bool {
 	count, ok := c.count(MaxExchangeBatchBytes)
 	if !ok || count > len(c.data)-c.offset {
-		return "", false
+		return false
 	}
 	if count == 0 {
-		return "", true
+		*dst = ""
+		return true
 	}
-	value := string(c.data[c.offset : c.offset+count])
-	c.offset += count
-	return value, true
+	start := c.offset
+	end := start + count
+	c.offset = end
+	c.scratch.strPatches = append(c.scratch.strPatches, codecStringPatch{dst: dst, start: start, end: end})
+	c.totalStrBytes += count
+	return true
+}
+
+func (c *exchangeCursor) channelKeyInto(dst *ch.ChannelKey) bool {
+	count, ok := c.count(MaxExchangeBatchBytes)
+	if !ok || count > len(c.data)-c.offset {
+		return false
+	}
+	if count == 0 {
+		*dst = ""
+		return true
+	}
+	start := c.offset
+	end := start + count
+	c.offset = end
+	c.scratch.strPatches = append(c.scratch.strPatches, codecStringPatch{dstKey: dst, start: start, end: end})
+	c.totalStrBytes += count
+	return true
+}
+
+// materialize packs all deferred decoded strings into one pure-Go strings.Builder
+// allocation and all deferred byte slices into one capacity-isolated byte slab.
+func (c *exchangeCursor) materialize() {
+	if patches := c.scratch.strPatches; len(patches) > 0 {
+		if len(patches) == 1 {
+			p := patches[0]
+			s := string(c.data[p.start:p.end])
+			if p.dst != nil {
+				*p.dst = s
+			} else {
+				*p.dstKey = ch.ChannelKey(s)
+			}
+		} else {
+			var sb strings.Builder
+			sb.Grow(c.totalStrBytes)
+			for _, p := range patches {
+				sb.Write(c.data[p.start:p.end])
+			}
+			packed := sb.String()
+			pos := 0
+			for _, p := range patches {
+				n := p.end - p.start
+				s := packed[pos : pos+n]
+				if p.dst != nil {
+					*p.dst = s
+				} else {
+					*p.dstKey = ch.ChannelKey(s)
+				}
+				pos += n
+			}
+		}
+	}
+	if patches := c.scratch.bytesPatches; len(patches) > 0 {
+		buf := make([]byte, c.totalRawBytes)
+		pos := 0
+		for _, p := range patches {
+			n := p.end - p.start
+			copy(buf[pos:pos+n], c.data[p.start:p.end])
+			*p.dst = buf[pos : pos+n : pos+n]
+			pos += n
+		}
+	}
 }
 
 func (c *exchangeCursor) fixed32() ([32]byte, bool) {
@@ -595,30 +834,33 @@ func (c *exchangeCursor) fixed32() ([32]byte, bool) {
 	return value, true
 }
 
-func (c *exchangeCursor) channelIdentity() (ch.ChannelKey, ch.ChannelID, bool) {
-	key, okKey := c.string()
-	id, okID := c.string()
+func (c *exchangeCursor) decodeChannelIdentityInto(key *ch.ChannelKey, id *ch.ChannelID) bool {
+	okKey := c.channelKeyInto(key)
+	okID := c.stringInto(&id.ID)
 	typeValue, okType := c.byte()
-	return ch.ChannelKey(key), ch.ChannelID{ID: id, Type: typeValue}, okKey && okID && okType
+	id.Type = typeValue
+	return okKey && okID && okType
 }
 
-func (c *exchangeCursor) replicateRequest() (ReplicateRequest, bool) {
-	key, id, ok := c.channelIdentity()
+func (c *exchangeCursor) decodeReplicateRequestInto(req *ReplicateRequest) bool {
+	ok := c.decodeChannelIdentityInto(&req.ChannelKey, &req.ChannelID)
 	leader, okLeader := c.uvarint()
 	follower, okFollower := c.uvarint()
 	manifest, okManifest := c.proposalManifest()
-	records, okRecords := c.records()
+	records, okRecords := c.decodeRecords()
 	committed, okCommitted := c.uvarint()
 	serverAllocatedMessageIDs, okServerAllocated := c.boolean()
-	return ReplicateRequest{
-		ChannelKey: key, ChannelID: id, Leader: ch.NodeID(leader), Follower: ch.NodeID(follower),
-		Manifest: manifest, Records: records, Committed: committed,
-		ServerAllocatedMessageIDs: serverAllocatedMessageIDs,
-	}, ok && okLeader && okFollower && okManifest && okRecords && okCommitted && okServerAllocated
+	req.Leader = ch.NodeID(leader)
+	req.Follower = ch.NodeID(follower)
+	req.Manifest = manifest
+	req.Records = records
+	req.Committed = committed
+	req.ServerAllocatedMessageIDs = serverAllocatedMessageIDs
+	return ok && okLeader && okFollower && okManifest && okRecords && okCommitted && okServerAllocated
 }
 
-func (c *exchangeCursor) probeRequest() (ProbeRequest, bool) {
-	key, id, ok := c.channelIdentity()
+func (c *exchangeCursor) decodeProbeRequestInto(req *ProbeRequest) bool {
+	ok := c.decodeChannelIdentityInto(&req.ChannelKey, &req.ChannelID)
 	leader, okLeader := c.uvarint()
 	follower, okFollower := c.uvarint()
 	count, nilIndexes, okCount := c.sliceCount(maxRecoveryProbeIndexes)
@@ -631,12 +873,14 @@ func (c *exchangeCursor) probeRequest() (ProbeRequest, bool) {
 		indexes[index], valid = c.uvarint()
 		okCount = okCount && valid
 	}
-	return ProbeRequest{ChannelKey: key, ChannelID: id, Leader: ch.NodeID(leader), Follower: ch.NodeID(follower), Indexes: indexes},
-		ok && okLeader && okFollower && okCount
+	req.Leader = ch.NodeID(leader)
+	req.Follower = ch.NodeID(follower)
+	req.Indexes = indexes
+	return ok && okLeader && okFollower && okCount
 }
 
-func (c *exchangeCursor) fetchRequest() (FetchRequest, bool) {
-	key, id, ok := c.channelIdentity()
+func (c *exchangeCursor) decodeFetchRequestInto(req *FetchRequest) bool {
+	ok := c.decodeChannelIdentityInto(&req.ChannelKey, &req.ChannelID)
 	leader, okLeader := c.uvarint()
 	follower, okFollower := c.uvarint()
 	expected, okExpected := c.replicaState()
@@ -644,23 +888,29 @@ func (c *exchangeCursor) fetchRequest() (FetchRequest, bool) {
 	through, okThrough := c.uvarint()
 	previous, okPrevious := c.entryIdentity()
 	maxBytes, okMaxBytes := c.uvarint()
-	return FetchRequest{
-		ChannelKey: key, ChannelID: id, Leader: ch.NodeID(leader), Follower: ch.NodeID(follower),
-		Expected: expected, From: from, Through: through, Previous: previous, MaxBytes: int(maxBytes),
-	}, ok && okLeader && okFollower && okExpected && okFrom && okThrough && okPrevious && okMaxBytes && maxBytes <= math.MaxInt
+	req.Leader = ch.NodeID(leader)
+	req.Follower = ch.NodeID(follower)
+	req.Expected = expected
+	req.From = from
+	req.Through = through
+	req.Previous = previous
+	req.MaxBytes = int(maxBytes)
+	return ok && okLeader && okFollower && okExpected && okFrom && okThrough && okPrevious && okMaxBytes && maxBytes <= math.MaxInt
 }
 
-func (c *exchangeCursor) replicateResult() (ReplicateResult, bool) {
+func (c *exchangeCursor) decodeReplicateResultInto(res *ReplicateResult) bool {
 	status, okStatus := c.byte()
 	last, okLast := c.uvarint()
 	needFrom, okNeed := c.uvarint()
-	proof, okProof := c.replicateProof()
-	return ReplicateResult{Status: ReplicateStatus(status), LastOffset: last, NeedFrom: needFrom, Proof: proof},
-		okStatus && okLast && okNeed && okProof
+	res.Status = ReplicateStatus(status)
+	res.LastOffset = last
+	res.NeedFrom = needFrom
+	okProof := c.decodeReplicateProofInto(&res.Proof)
+	return okStatus && okLast && okNeed && okProof
 }
 
-func (c *exchangeCursor) probeResult() (ProbeResult, bool) {
-	proof, okProof := c.probeProof()
+func (c *exchangeCursor) decodeProbeResultInto(res *ProbeResult) bool {
+	okProof := c.decodeProbeProofInto(&res.Proof)
 	state, okState := c.replicaState()
 	count, nilEntries, okCount := c.sliceCount(maxRecoveryProbeIndexes)
 	var entries []EntryProbe
@@ -674,11 +924,13 @@ func (c *exchangeCursor) probeResult() (ProbeResult, bool) {
 		entries[index] = EntryProbe{Index: entryIndex, Present: present, Identity: identity}
 		okCount = okCount && okIndex && okPresent && okIdentity
 	}
-	return ProbeResult{Proof: proof, State: state, Entries: entries}, okProof && okState && okCount
+	res.State = state
+	res.Entries = entries
+	return okProof && okState && okCount
 }
 
-func (c *exchangeCursor) fetchResult() (FetchResult, bool) {
-	proof, okProof := c.fetchProof()
+func (c *exchangeCursor) decodeFetchResultInto(res *FetchResult) bool {
+	okProof := c.decodeFetchProofInto(&res.Proof)
 	state, okState := c.replicaState()
 	count, nilProposals, okCount := c.sliceCount(maxRecoveryReplacementProposals)
 	var proposals []RecoveryProposal
@@ -687,24 +939,28 @@ func (c *exchangeCursor) fetchResult() (FetchResult, bool) {
 	}
 	for index := range proposals {
 		manifest, okManifest := c.proposalManifest()
-		records, okRecords := c.records()
+		records, okRecords := c.decodeRecords()
 		proposals[index] = RecoveryProposal{Manifest: manifest, Records: records}
 		okCount = okCount && okManifest && okRecords
 	}
-	return FetchResult{Proof: proof, State: state, Proposals: proposals}, okProof && okState && okCount
+	res.State = state
+	res.Proposals = proposals
+	return okProof && okState && okCount
 }
 
-func (c *exchangeCursor) replicateProof() (ReplicateProof, bool) {
-	key, id, ok := c.channelIdentity()
+func (c *exchangeCursor) decodeReplicateProofInto(proof *ReplicateProof) bool {
+	ok := c.decodeChannelIdentityInto(&proof.ChannelKey, &proof.ChannelID)
 	leader, okLeader := c.uvarint()
 	follower, okFollower := c.uvarint()
 	manifest, okManifest := c.proposalManifest()
-	return ReplicateProof{ChannelKey: key, ChannelID: id, Leader: ch.NodeID(leader), Follower: ch.NodeID(follower), Manifest: manifest},
-		ok && okLeader && okFollower && okManifest
+	proof.Leader = ch.NodeID(leader)
+	proof.Follower = ch.NodeID(follower)
+	proof.Manifest = manifest
+	return ok && okLeader && okFollower && okManifest
 }
 
-func (c *exchangeCursor) probeProof() (ProbeProof, bool) {
-	key, id, ok := c.channelIdentity()
+func (c *exchangeCursor) decodeProbeProofInto(proof *ProbeProof) bool {
+	ok := c.decodeChannelIdentityInto(&proof.ChannelKey, &proof.ChannelID)
 	leader, okLeader := c.uvarint()
 	follower, okFollower := c.uvarint()
 	count, nilIndexes, okCount := c.sliceCount(maxRecoveryProbeIndexes)
@@ -717,12 +973,14 @@ func (c *exchangeCursor) probeProof() (ProbeProof, bool) {
 		indexes[index], valid = c.uvarint()
 		okCount = okCount && valid
 	}
-	return ProbeProof{ChannelKey: key, ChannelID: id, Leader: ch.NodeID(leader), Follower: ch.NodeID(follower), Indexes: indexes},
-		ok && okLeader && okFollower && okCount
+	proof.Leader = ch.NodeID(leader)
+	proof.Follower = ch.NodeID(follower)
+	proof.Indexes = indexes
+	return ok && okLeader && okFollower && okCount
 }
 
-func (c *exchangeCursor) fetchProof() (FetchProof, bool) {
-	key, id, ok := c.channelIdentity()
+func (c *exchangeCursor) decodeFetchProofInto(proof *FetchProof) bool {
+	ok := c.decodeChannelIdentityInto(&proof.ChannelKey, &proof.ChannelID)
 	leader, okLeader := c.uvarint()
 	follower, okFollower := c.uvarint()
 	expected, okExpected := c.replicaState()
@@ -730,13 +988,21 @@ func (c *exchangeCursor) fetchProof() (FetchProof, bool) {
 	through, okThrough := c.uvarint()
 	previous, okPrevious := c.entryIdentity()
 	maxBytes, okMaxBytes := c.uvarint()
-	return FetchProof{
-		ChannelKey: key, ChannelID: id, Leader: ch.NodeID(leader), Follower: ch.NodeID(follower), Expected: expected,
-		From: from, Through: through, Previous: previous, MaxBytes: int(maxBytes),
-	}, ok && okLeader && okFollower && okExpected && okFrom && okThrough && okPrevious && okMaxBytes && maxBytes <= math.MaxInt
+	proof.Leader = ch.NodeID(leader)
+	proof.Follower = ch.NodeID(follower)
+	proof.Expected = expected
+	proof.From = from
+	proof.Through = through
+	proof.Previous = previous
+	proof.MaxBytes = int(maxBytes)
+	return ok && okLeader && okFollower && okExpected && okFrom && okThrough && okPrevious && okMaxBytes && maxBytes <= math.MaxInt
 }
 
 func (c *exchangeCursor) proposalManifest() (ch.ProposalManifest, bool) {
+	if len(c.data)-c.offset >= len(zeroProposalManifestWire) && c.data[c.offset] == 0 && bytes.Equal(c.data[c.offset:c.offset+len(zeroProposalManifestWire)], zeroProposalManifestWire[:]) {
+		c.offset += len(zeroProposalManifestWire)
+		return ch.ProposalManifest{}, true
+	}
 	version, okVersion := c.uvarint()
 	epoch, okEpoch := c.uvarint()
 	term, okTerm := c.uvarint()
@@ -757,6 +1023,10 @@ func (c *exchangeCursor) proposalManifest() (ch.ProposalManifest, bool) {
 }
 
 func (c *exchangeCursor) entryIdentity() (ch.EntryIdentity, bool) {
+	if len(c.data)-c.offset >= len(zeroEntryIdentityWire) && c.data[c.offset] == 0 && bytes.Equal(c.data[c.offset:c.offset+len(zeroEntryIdentityWire)], zeroEntryIdentityWire[:]) {
+		c.offset += len(zeroEntryIdentityWire)
+		return ch.EntryIdentity{}, true
+	}
 	version, okVersion := c.uvarint()
 	epoch, okEpoch := c.uvarint()
 	term, okTerm := c.uvarint()
@@ -776,6 +1046,10 @@ func (c *exchangeCursor) entryIdentity() (ch.EntryIdentity, bool) {
 }
 
 func (c *exchangeCursor) replicaState() (ReplicaState, bool) {
+	if len(c.data)-c.offset >= len(zeroReplicaStateWire) && c.data[c.offset] == 0 && bytes.Equal(c.data[c.offset:c.offset+len(zeroReplicaStateWire)], zeroReplicaStateWire[:]) {
+		c.offset += len(zeroReplicaStateWire)
+		return ReplicaState{}, true
+	}
 	leo, okLEO := c.uvarint()
 	committed, okCommitted := c.uvarint()
 	manifest, okManifest := c.proposalManifest()
@@ -784,19 +1058,23 @@ func (c *exchangeCursor) replicaState() (ReplicaState, bool) {
 		okLEO && okCommitted && okManifest && okTail
 }
 
-func (c *exchangeCursor) records() ([]ch.Record, bool) {
+func (c *exchangeCursor) decodeRecords() ([]ch.Record, bool) {
 	count, nilRecords, okCount := c.sliceCount(maxRecoveryProbeIndexes)
-	var records []ch.Record
-	if !nilRecords {
-		records = make([]ch.Record, count)
+	if !okCount {
+		return nil, false
 	}
+	if nilRecords {
+		return nil, true
+	}
+	records := c.recArena.alloc(count)
 	for index := range records {
+		rec := &records[index]
 		id, okID := c.uvarint()
 		recordIndex, okIndex := c.uvarint()
 		epoch, okEpoch := c.uvarint()
 		setting, okSetting := c.byte()
-		fromUID, okFrom := c.string()
-		clientMsgNo, okClient := c.string()
+		okFrom := c.stringInto(&rec.FromUID)
+		okClient := c.stringInto(&rec.ClientMsgNo)
 		timestamp, okTimestamp := c.varint()
 		syncOnce, okSync := c.boolean()
 		redDot, okRedDot := c.boolean()
@@ -804,24 +1082,29 @@ func (c *exchangeCursor) records() ([]ch.Record, bool) {
 		if expire > math.MaxUint32 {
 			okExpire = false
 		}
-		payload, okPayload := c.bytes()
-		metadata, okMetadata := c.bytesBounded(publication.MaxEncodedBytes)
+		okPayload := c.bytesBoundedInto(MaxExchangeBatchBytes, &rec.Payload)
+		okMetadata := c.bytesBoundedInto(publication.MaxEncodedBytes, &rec.PublicationMetadata)
 		sizeBytes, okSize := c.uvarint()
 		if sizeBytes > math.MaxInt {
 			okSize = false
 		}
-		records[index] = ch.Record{
-			ID: id, Index: recordIndex, Epoch: epoch, Setting: setting, FromUID: fromUID, ClientMsgNo: clientMsgNo,
-			ServerTimestampMS: timestamp, SyncOnce: syncOnce, RedDot: redDot, Expire: uint32(expire), Payload: payload, PublicationMetadata: metadata, SizeBytes: int(sizeBytes),
-		}
+		rec.ID = id
+		rec.Index = recordIndex
+		rec.Epoch = epoch
+		rec.Setting = setting
+		rec.ServerTimestampMS = timestamp
+		rec.SyncOnce = syncOnce
+		rec.RedDot = redDot
+		rec.Expire = uint32(expire)
+		rec.SizeBytes = int(sizeBytes)
 		okCount = okCount && okID && okIndex && okEpoch && okSetting && okFrom && okClient && okTimestamp && okSync && okRedDot && okExpire && okPayload && okMetadata && okSize
 	}
-	return records, okCount && validProposalRecords(records, MaxExchangeBatchBytes)
+	return records, okCount
 }
 
 const (
-	encodedManifestEstimateBytes = 128
-	encodedEntryEstimateBytes    = 128
+	encodedManifestEstimateBytes = 108
+	encodedEntryEstimateBytes    = 106
 )
 
 func estimateRecordsSize(records []ch.Record) int {
@@ -873,7 +1156,7 @@ func estimateExchangeBatchResultSize(result ExchangeBatchResult) int {
 	for i := range result.Items {
 		item := &result.Items[i]
 		// Funding + ReplicateResult + ProbeResult + FetchResult fixed headers & manifests/states.
-		size += 96 +
+		size += 48 +
 			len(item.Funding.Proof.ChannelKey) + len(item.Funding.Proof.ChannelID.ID) + encodedManifestEstimateBytes +
 			len(item.Replicate.Proof.ChannelKey) + len(item.Replicate.Proof.ChannelID.ID) + encodedManifestEstimateBytes +
 			len(item.Probe.Proof.ChannelKey) + len(item.Probe.Proof.ChannelID.ID) + len(item.Probe.Proof.Indexes)*10 +

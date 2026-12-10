@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/transport/internal/core"
+	"github.com/WuKongIM/WuKongIM/pkg/transport/internal/rpc"
 	"github.com/WuKongIM/WuKongIM/pkg/transport/wire"
 )
 
@@ -62,46 +63,75 @@ func (c *Conn) NegotiateRequestBudgets(ctx context.Context) error {
 	}
 }
 
+type inboundRequestEntry struct {
+	owner  *inboundQueueContext
+	cancel context.CancelFunc
+}
+
+func (e inboundRequestEntry) doCancel() {
+	if e.owner != nil {
+		e.owner.cancel()
+		return
+	}
+	if e.cancel != nil {
+		e.cancel()
+	}
+}
+
 // TrackInbound binds a request budget to this exact connection generation.
 // The returned finish function removes tracking and must run on every terminal path.
 func (c *Conn) TrackInbound(id uint64, budget time.Duration) (context.Context, func(), error) {
-	var ctx context.Context
-	var cancel context.CancelFunc
+	ctx, finisher, err := c.TrackInboundRequest(id, budget)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ctx, finisher.Finish, nil
+}
+
+// TrackInboundRequest binds a request budget to this exact connection generation
+// and returns a RequestFinisher without allocating an extra finish closure.
+func (c *Conn) TrackInboundRequest(id uint64, budget time.Duration) (context.Context, rpc.RequestFinisher, error) {
+	var (
+		ctx      context.Context
+		entry    inboundRequestEntry
+		finisher rpc.RequestFinisher
+	)
 	if budget > 0 {
-		ctx, cancel = context.WithTimeout(c.ctx, budget)
+		budgetCtx, cancel := context.WithTimeout(c.ctx, budget)
+		ctx = budgetCtx
+		entry = inboundRequestEntry{cancel: cancel}
+		finisher = &budgetedInboundFinisher{conn: c, id: id, cancel: cancel}
 	} else {
-		ctx, cancel = context.WithCancel(c.ctx)
-		owner := &inboundQueueContext{Context: ctx, cancelContext: cancel}
-		ctx, cancel = owner, owner.cancel
+		owner := &inboundQueueContext{conn: c, id: id}
+		ctx = owner
+		entry = inboundRequestEntry{owner: owner}
+		finisher = owner
 	}
 	c.inboundMu.Lock()
 	if c.ctx.Err() != nil {
 		c.inboundMu.Unlock()
-		cancel()
+		entry.doCancel()
 		return nil, nil, core.ErrStopped
 	}
 	if c.inboundRequests == nil {
-		c.inboundRequests = make(map[uint64]context.CancelFunc)
+		c.inboundRequests = make(map[uint64]inboundRequestEntry)
 	}
 	if _, exists := c.inboundRequests[id]; exists {
 		c.inboundMu.Unlock()
-		cancel()
+		entry.doCancel()
 		return nil, nil, fmt.Errorf("%w: duplicate request id", core.ErrInvalidFrame)
 	}
-	c.inboundRequests[id] = cancel
+	c.inboundRequests[id] = entry
 	c.inboundMu.Unlock()
-	finish := func() { c.inboundMu.Lock(); delete(c.inboundRequests, id); c.inboundMu.Unlock(); cancel() }
-	return ctx, finish, nil
+	return ctx, finisher, nil
 }
 
 // CancelInbound affects only a currently tracked request on this connection.
 func (c *Conn) CancelInbound(id uint64) {
 	c.inboundMu.Lock()
-	cancel := c.inboundRequests[id]
+	entry := c.inboundRequests[id]
 	c.inboundMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	entry.doCancel()
 }
 
 func (c *Conn) cancelInboundRequests() {
@@ -109,7 +139,7 @@ func (c *Conn) cancelInboundRequests() {
 	requests := c.inboundRequests
 	c.inboundRequests = nil
 	c.inboundMu.Unlock()
-	for _, cancel := range requests {
-		cancel()
+	for _, entry := range requests {
+		entry.doCancel()
 	}
 }

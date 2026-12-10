@@ -111,7 +111,7 @@ type Conn struct {
 	raw       net.Conn
 	cfg       Config
 	dispatch  Dispatch
-	scheduler *sched.Scheduler
+	scheduler *sched.TypedScheduler[Outbound]
 	pending   *rpc.PendingTable
 	// capability serializes one version-1 negotiation per connection generation.
 	capability      atomic.Uint32
@@ -119,7 +119,7 @@ type Conn struct {
 	capabilityReady chan struct{}
 	// inboundMu owns cancellation handles until each admitted request finishes.
 	inboundMu       sync.Mutex
-	inboundRequests map[uint64]context.CancelFunc
+	inboundRequests map[uint64]inboundRequestEntry
 	// pendingObservationMu orders absolute pending-RPC snapshots after concurrent
 	// pending-table mutations so downstream revision-aware gauges cannot regress.
 	pendingObservationMu sync.Mutex
@@ -157,7 +157,7 @@ func New(raw net.Conn, cfg Config, dispatch Dispatch) *Conn {
 		raw:      raw,
 		cfg:      cfg,
 		dispatch: dispatch,
-		scheduler: sched.New(sched.Config{
+		scheduler: sched.NewTyped[Outbound](sched.Config{
 			MaxItems:       cfg.Limits.MaxQueuedItemsPerConn,
 			MaxBytes:       cfg.Limits.MaxQueuedBytesPerConn,
 			MaxBatchFrames: cfg.Limits.MaxBatchFrames,
@@ -208,7 +208,7 @@ func (c *Conn) Send(ctx context.Context, outbound Outbound) error {
 	}
 
 	// Admission charges backing storage while batch limits continue to count wire body bytes.
-	err := c.scheduler.Enqueue(ctx, sched.Item{
+	err := c.scheduler.Enqueue(ctx, sched.TypedItem[Outbound]{
 		Priority:      outbound.Priority,
 		Bytes:         outbound.Payload.Len(),
 		RetainedBytes: outbound.Payload.RetainedBytes(),
@@ -359,8 +359,8 @@ func (c *Conn) readLoop() {
 func (c *Conn) writeLoop() {
 	defer close(c.writeDone)
 	var (
-		batch     []sched.Item
-		available []sched.Item
+		batch     []sched.TypedItem[Outbound]
+		available []sched.TypedItem[Outbound]
 		outbounds []Outbound
 		frames    []wire.Frame
 		buffers   net.Buffers
@@ -383,7 +383,7 @@ func (c *Conn) writeLoop() {
 	}
 }
 
-func (c *Conn) collectAvailableWriteItems(batch, scratch []sched.Item) ([]sched.Item, []sched.Item) {
+func (c *Conn) collectAvailableWriteItems(batch, scratch []sched.TypedItem[Outbound]) ([]sched.TypedItem[Outbound], []sched.TypedItem[Outbound]) {
 	if len(batch) >= c.cfg.Limits.MaxBatchFrames {
 		return batch, scratch[:0]
 	}
@@ -410,7 +410,7 @@ func waitForBatch(ctx context.Context, urgent <-chan struct{}, delay time.Durati
 	}
 }
 
-func (c *Conn) shouldWaitForWriteBatch(batch []sched.Item) bool {
+func (c *Conn) shouldWaitForWriteBatch(batch []sched.TypedItem[Outbound]) bool {
 	if c == nil || c.cfg.Limits.WriteBatchMaxWait <= 0 || len(batch) != 1 {
 		return false
 	}
@@ -435,7 +435,7 @@ func (c *Conn) writeOutbound(outbound Outbound) error {
 	return nil
 }
 
-func (c *Conn) writeOutboundBatch(items []sched.Item, outbounds []Outbound, frames []wire.Frame, buffers *net.Buffers) ([]Outbound, []wire.Frame, error) {
+func (c *Conn) writeOutboundBatch(items []sched.TypedItem[Outbound], outbounds []Outbound, frames []wire.Frame, buffers *net.Buffers) ([]Outbound, []wire.Frame, error) {
 	outbounds = outbounds[:0]
 	frames = frames[:0]
 	batchBytes := 0
@@ -487,10 +487,7 @@ func (c *Conn) writeOutboundBatch(items []sched.Item, outbounds []Outbound, fram
 	}
 
 	for i, item := range items {
-		outbound, ok := item.Value.(Outbound)
-		if !ok {
-			continue
-		}
+		outbound := item.Value
 		if outbound.writeCtx != nil && outbound.writeCtx.Err() != nil {
 			outbound.Payload.Release()
 			outbound.finishTraceWrite(outbound.writeCtx.Err())
@@ -651,13 +648,10 @@ func (o Outbound) toFrame() wire.Frame {
 	}
 }
 
-func releaseSchedItems(items []sched.Item) { finishSchedItems(items, core.ErrStopped) }
-func finishSchedItems(items []sched.Item, err error) {
+func releaseSchedItems(items []sched.TypedItem[Outbound]) { finishSchedItems(items, core.ErrStopped) }
+func finishSchedItems(items []sched.TypedItem[Outbound], err error) {
 	for _, item := range items {
-		outbound, ok := item.Value.(Outbound)
-		if !ok {
-			continue
-		}
+		outbound := item.Value
 		outbound.Payload.Release()
 		outbound.finishTraceWrite(err)
 	}

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -987,12 +988,16 @@ func decodeNodePermissionBatchRPCResponseWithHints(
 	resp := nodePermissionBatchRPCResponse{
 		Groups: make([]nodePermissionBatchSlotReply, groupCount),
 	}
-	// Pre-allocate flat result and runtime pools across all slot groups when caller hints match.
+	// Pre-allocate flat result, runtime, and uint64 pools across all slot groups when caller hints match.
 	var (
-		allResults []PermissionMetadataReadResult
-		allRuntime []metadb.ChannelRuntimeMeta
-		resCursor  int
-		rtCursor   int
+		allResults    []PermissionMetadataReadResult
+		allRuntime    []metadb.ChannelRuntimeMeta
+		resCursor     int
+		rtCursor      int
+		u64Arena      runtimeUint64Arena
+		patchStack    [128]wireStringPatch
+		patches       = patchStack[:0]
+		totalStrBytes int
 	)
 	if len(hintSlots) == groupCount && len(hintReads) > 0 {
 		totalHintReads := 0
@@ -1010,6 +1015,7 @@ func decodeNodePermissionBatchRPCResponseWithHints(
 		}
 		if totalHintConv > 0 && totalHintConv <= permissionBatchMaxReads {
 			allRuntime = make([]metadb.ChannelRuntimeMeta, totalHintConv)
+			u64Arena.reserve(totalHintConv * 6)
 		}
 	}
 	totalResults := 0
@@ -1095,9 +1101,16 @@ func decodeNodePermissionBatchRPCResponseWithHints(
 					return nodePermissionBatchRPCResponse{}, err
 				}
 				offset = next
+				chPatchIdx := -1
 				if marker != 0 {
-					if results[i].Channel, offset, err = readChannelExpected(body, offset, expectedChannelID); err != nil {
+					var chStart, chEnd int
+					if offset, chStart, chEnd, err = readChannelSpans(body, offset, expectedChannelID, &results[i].Channel); err != nil {
 						return nodePermissionBatchRPCResponse{}, err
+					}
+					if chStart < chEnd {
+						chPatchIdx = len(patches)
+						patches = append(patches, wireStringPatch{dst: &results[i].Channel.ChannelID, start: chStart, end: chEnd})
+						totalStrBytes += chEnd - chStart
 					}
 					results[i].Found = true
 				}
@@ -1111,23 +1124,35 @@ func decodeNodePermissionBatchRPCResponseWithHints(
 					}
 					offset = next
 					if rMarker != 0 {
-						meta, next, err := runtimeMetaReadMetaExpected(body, offset, runtimeOpts, expectedChannelID)
-						if err != nil {
-							return nodePermissionBatchRPCResponse{}, err
-						}
-						offset = next
+						var metaDst *metadb.ChannelRuntimeMeta
 						if rtCursor < len(allRuntime) {
-							allRuntime[rtCursor] = meta
-							results[i].Runtime = &allRuntime[rtCursor]
+							metaDst = &allRuntime[rtCursor]
 							rtCursor++
 						} else {
 							if runtimePool == nil {
 								runtimePool = make([]metadb.ChannelRuntimeMeta, resultCount-i)
 							}
-							runtimePool[runtimeUsed] = meta
-							results[i].Runtime = &runtimePool[runtimeUsed]
+							metaDst = &runtimePool[runtimeUsed]
 							runtimeUsed++
 						}
+						next, spans, err := runtimeMetaReadMetaSpans(body, offset, runtimeOpts, expectedChannelID, metaDst, &u64Arena)
+						if err != nil {
+							return nodePermissionBatchRPCResponse{}, err
+						}
+						offset = next
+						if spans.chStart < spans.chEnd {
+							if chPatchIdx >= 0 && bytes.Equal(body[spans.chStart:spans.chEnd], body[patches[chPatchIdx].start:patches[chPatchIdx].end]) {
+								patches[chPatchIdx].alias = &metaDst.ChannelID
+							} else {
+								patches = append(patches, wireStringPatch{dst: &metaDst.ChannelID, start: spans.chStart, end: spans.chEnd})
+								totalStrBytes += spans.chEnd - spans.chStart
+							}
+						}
+						if spans.wfStart < spans.wfEnd {
+							patches = append(patches, wireStringPatch{dst: &metaDst.WriteFenceToken, start: spans.wfStart, end: spans.wfEnd})
+							totalStrBytes += spans.wfEnd - spans.wfStart
+						}
+						results[i].Runtime = metaDst
 					}
 				}
 			}
@@ -1137,5 +1162,6 @@ func decodeNodePermissionBatchRPCResponseWithHints(
 	if offset != len(body) {
 		return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: trailing node permission batch response bytes")
 	}
+	materializeWireStringPatches(body, patches, totalStrBytes)
 	return resp, nil
 }

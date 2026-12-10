@@ -19,6 +19,28 @@ const (
 	serviceSubmitRetryDelay = 10 * time.Microsecond
 )
 
+// RequestFinisher cleans up connection request tracking without closure allocation.
+type RequestFinisher interface {
+	Finish()
+}
+
+// BorrowedResponder delivers a borrowed response synchronously without closure allocation.
+type BorrowedResponder interface {
+	RespondBorrowed(Response)
+}
+
+// QueueCancelWatcher receives one asynchronous queue cancellation notification.
+type QueueCancelWatcher interface {
+	OnQueueContextCanceled()
+}
+
+// QueueCancellationOwner installs a single zero-allocation queue cancellation hook
+// without forcing lazy Done() channel materialization on the request context.
+type QueueCancellationOwner interface {
+	InstallQueueWatcher(QueueCancelWatcher) bool
+	DetachQueueWatcher() bool
+}
+
 // Request is one service invocation owned by the service after a successful Enqueue.
 type Request struct {
 	// TraceQueue spans admission through actual handler entry, including executor wait.
@@ -30,6 +52,8 @@ type Request struct {
 	Context context.Context
 	// Finish removes connection request tracking after an admitted request ends.
 	Finish func()
+	// Finisher is an allocation-free alternative to Finish.
+	Finisher RequestFinisher
 	// entry owns removable queue state and its admission timestamp.
 	entry *requestEntry
 	// retainedBytes is captured at admission and survives payload release.
@@ -42,6 +66,8 @@ type Request struct {
 	// It takes precedence over Reply and must copy or encode bytes before returning.
 	// It runs synchronously on the terminal owner goroutine and must not block.
 	RespondBorrowed func(Response)
+	// Responder is an allocation-free alternative to RespondBorrowed.
+	Responder BorrowedResponder
 }
 
 // Service owns a bounded queue and executor-backed pump for a registered transport service.
@@ -216,7 +242,11 @@ func (s *Service) Enqueue(req Request) error {
 		req.Dispatch.Mark(rpctrace.DispatchEnqueueObserversDone)
 		return err
 	}
-	entry := &requestEntry{serviceTask: serviceTask{service: s, req: req}, queued: true, enqueuedAt: time.Now()}
+	var enqueuedAt time.Time
+	if s.observer != nil || s.opts.QueueTimeout > 0 || req.Dispatch != nil {
+		enqueuedAt = time.Now()
+	}
+	entry := &requestEntry{serviceTask: serviceTask{service: s, req: req}, queued: true, enqueuedAt: enqueuedAt}
 	entry.req.entry = entry
 	if req.Dispatch != nil {
 		var deadline time.Time
@@ -234,12 +264,18 @@ func (s *Service) Enqueue(req Request) error {
 	s.requestWG.Add(1)
 	// Install under the queue lock so cancellation cannot race past ownership transfer.
 	entry.watchQueue(s)
-	snapshot := s.queueSnapshotLocked()
-	retained := s.retainedEventLocked()
+	var snapshot queueSnapshot
+	var retained core.Event
+	if s.observer != nil {
+		snapshot = s.queueSnapshotLocked()
+		retained = s.retainedEventLocked()
+	}
 	s.mu.Unlock()
 	req.Dispatch.Mark(rpctrace.DispatchEnqueueUnlocked)
-	s.observe(retained)
-	s.observeAdmissionAndQueue("ok", payloadLen, snapshot)
+	if s.observer != nil {
+		s.observe(retained)
+		s.observeAdmissionAndQueue("ok", payloadLen, snapshot)
+	}
 	req.Dispatch.Mark(rpctrace.DispatchEnqueueObserversDone)
 	select {
 	case s.queueReady <- struct{}{}:
@@ -426,7 +462,7 @@ func (s *Service) handle(req Request) error {
 		defer stopService()
 	}
 
-	if req.entry != nil {
+	if req.entry != nil && s.observer != nil {
 		s.observe(core.Event{Name: "service_wait", ServiceID: s.ID, ServiceAlias: s.opts.Alias, Result: "ok", Duration: nonNegativeSince(req.entry.enqueuedAt)})
 	}
 	req.TraceQueue.End(rpctrace.ResultOK)
@@ -441,12 +477,12 @@ func (s *Service) handle(req Request) error {
 	}
 	handlerResult = core.RPCTraceResult(err)
 	handlerSpan.End(handlerResult)
-	if req.Reply == nil && req.RespondBorrowed == nil {
+	if req.Reply == nil && req.RespondBorrowed == nil && req.Responder == nil {
 		return err
 	}
 
 	reply := Response{Payload: resp, Err: err}
-	if req.RespondBorrowed == nil {
+	if req.RespondBorrowed == nil && req.Responder == nil {
 		// Asynchronous receivers need a copy that outlives request payload release.
 		reply.Payload = append([]byte(nil), resp...)
 	}
@@ -459,16 +495,23 @@ func (s *Service) handle(req Request) error {
 // releaseRequest returns an admission only when its payload owner finishes.
 func (s *Service) releaseRequest(req Request) {
 	defer s.requestWG.Done()
-	if req.Finish != nil {
+	if req.Finisher != nil {
+		defer req.Finisher.Finish()
+	} else if req.Finish != nil {
 		defer req.Finish()
 	}
 	req.Payload.Release()
 	s.mu.Lock()
 	s.retainedBytes -= req.retainedBytes
 	s.retainedItems--
-	event := s.retainedEventLocked()
+	var event core.Event
+	if s.observer != nil {
+		event = s.retainedEventLocked()
+	}
 	s.mu.Unlock()
-	s.observe(event)
+	if s.observer != nil {
+		s.observe(event)
+	}
 }
 
 func (s *Service) retainedEventLocked() core.Event {
@@ -557,6 +600,10 @@ func (s *Service) observeInflight(inflight int, revision uint64) {
 }
 
 func (s *Service) changeInflight(delta int32) {
+	if s.observer == nil {
+		s.inflight.Add(delta)
+		return
+	}
 	s.inflightStateMu.Lock()
 	inflight := int(s.inflight.Add(delta))
 	revision := core.NextStateRevision()
@@ -615,6 +662,10 @@ func deliver(req Request, resp Response) {
 		req.Dispatch.Mark(rpctrace.DispatchErrorDeliver)
 	}
 	req.TraceQueue.End(core.RPCTraceResult(resp.Err))
+	if req.Responder != nil {
+		req.Responder.RespondBorrowed(resp)
+		return
+	}
 	if req.RespondBorrowed != nil {
 		req.RespondBorrowed(resp)
 		return
@@ -649,7 +700,10 @@ func (t *serviceTask) run() {
 
 	s.changeInflight(1)
 	payloadLen := t.req.Payload.Len()
-	started := time.Now()
+	var started time.Time
+	if s.observer != nil {
+		started = time.Now()
+	}
 	result := "ok"
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -658,7 +712,9 @@ func (t *serviceTask) run() {
 				Err: fmt.Errorf("transport: service handler panic: %v", recovered),
 			})
 		}
-		s.observeTask(result, payloadLen, nonNegativeSince(started))
+		if s.observer != nil {
+			s.observeTask(result, payloadLen, nonNegativeSince(started))
+		}
 		s.changeInflight(-1)
 		s.releaseToken()
 		s.taskWG.Done()

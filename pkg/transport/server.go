@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
@@ -44,6 +45,10 @@ type Server struct {
 	conns map[*conn.Conn]struct{}
 	// stopped rejects new listeners, handlers, and tracked connections.
 	stopped bool
+	// stoppedFlag mirrors stopped for lock-free hot-path service lookup checks.
+	stoppedFlag atomic.Bool
+	// fastServices caches registered services with IDs < 256 for lock-free O(1) lookup.
+	fastServices atomic.Pointer[[256]*rpc.Service]
 
 	// stopOnce starts one physical shutdown, independent of caller budgets.
 	stopOnce sync.Once
@@ -112,7 +117,16 @@ func (s *Server) Handle(serviceID uint16, handler Handler, opts ServiceOptions) 
 	if err != nil {
 		return err
 	}
-	s.services[serviceID] = rpc.NewServiceWithExecutor(serviceID, handler, opts, s.cfg.Observer, executor)
+	svc := rpc.NewServiceWithExecutor(serviceID, handler, opts, s.cfg.Observer, executor)
+	s.services[serviceID] = svc
+	if serviceID < 256 {
+		var next [256]*rpc.Service
+		if cur := s.fastServices.Load(); cur != nil {
+			next = *cur
+		}
+		next[serviceID] = svc
+		s.fastServices.Store(&next)
+	}
 	return nil
 }
 
@@ -188,6 +202,7 @@ func (s *Server) StopContext(ctx context.Context) error {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
 		s.stopped = true
+		s.stoppedFlag.Store(true)
 		s.cancel()
 		for _, service := range s.services {
 			service.CloseAdmission()
@@ -382,7 +397,7 @@ func (s *Server) dispatchRPCRequest(ctx context.Context, inbound conn.Inbound) {
 		return
 	}
 
-	requestCtx, finish, err := inbound.Conn.TrackInbound(inbound.RequestID, time.Duration(inbound.BudgetMillis)*time.Millisecond)
+	requestCtx, finisher, err := inbound.Conn.TrackInboundRequest(inbound.RequestID, time.Duration(inbound.BudgetMillis)*time.Millisecond)
 	if err != nil {
 		inbound.Payload.Release()
 		s.sendRPCError(ctx, inbound, err)
@@ -391,50 +406,109 @@ func (s *Server) dispatchRPCRequest(ctx context.Context, inbound conn.Inbound) {
 	// Header observation precedes queue ownership so cancellation without handler
 	// entry retains its declaration. Missing/dropped traces never classify bytes.
 	var dispatch *rpctrace.DispatchRecorder
-	if inbound.Trace != nil && inbound.Trace.RecordOperation(service.TraceOperationFor(inbound.Payload.Bytes())) {
-		dispatch = inbound.Trace.StartDispatch()
+	if inbound.Trace != nil {
+		if inbound.Trace.RecordOperation(service.TraceOperationFor(inbound.Payload.Bytes())) {
+			dispatch = inbound.Trace.StartDispatch()
+		}
+		requestCtx = rpctrace.With(requestCtx, inbound.Trace)
 	}
-	requestCtx = rpctrace.With(requestCtx, inbound.Trace)
 	// Encode borrowed handler bytes into an owned wire buffer before the callback returns.
-	respond := func(resp rpc.Response) {
-		select {
-		case <-requestCtx.Done():
-			core.FinishRPCTrace(s.cfg.Observer, 0, inbound.Trace, core.RPCTraceResult(requestCtx.Err()))
-			return
-		case <-inbound.Conn.Done():
-			core.FinishRPCTrace(s.cfg.Observer, 0, inbound.Trace, rpctrace.ResultStopped)
-			return
-		case <-s.ctx.Done():
-			core.FinishRPCTrace(s.cfg.Observer, 0, inbound.Trace, rpctrace.ResultStopped)
-			return
-		default:
-		}
-		status := wire.ResponseOK
-		payload := resp.Payload
-		if resp.Err != nil {
-			status = responseErrorStatus(resp.Err)
-			payload = []byte(resp.Err.Error())
-		}
-		encode := inbound.Trace.Begin(rpctrace.StageResponseEncode)
-		response := conn.EncodeRPCResponse(status, payload)
-		encode.End(rpctrace.ResultOK)
-		_ = inbound.Conn.Send(ctx, conn.Outbound{
-			Kind:      core.FrameKindRPCResponse,
-			Priority:  inbound.Priority,
-			ServiceID: inbound.ServiceID,
-			RequestID: inbound.RequestID,
-			Payload:   response, Trace: inbound.Trace, FinishTrace: true, TraceResult: core.RPCTraceResult(resp.Err),
-		})
+	responder := rpcResponderPool.Get().(*rpcResponder)
+	*responder = rpcResponder{
+		server:     s,
+		sendCtx:    ctx,
+		requestCtx: requestCtx,
+		conn:       inbound.Conn,
+		trace:      inbound.Trace,
+		finisher:   finisher,
+		requestID:  inbound.RequestID,
+		serviceID:  inbound.ServiceID,
+		priority:   inbound.Priority,
 	}
 
 	queue := inbound.Trace.Begin(rpctrace.StageServiceQueue)
-	if err := service.Enqueue(rpc.Request{Context: requestCtx, Finish: finish, TraceQueue: queue, Dispatch: dispatch, Payload: inbound.Payload, RespondBorrowed: respond}); err != nil {
+	if err := service.Enqueue(rpc.Request{Context: requestCtx, Finisher: responder, TraceQueue: queue, Dispatch: dispatch, Payload: inbound.Payload, Responder: responder}); err != nil {
 		dispatch.Mark(rpctrace.DispatchErrorDeliver)
 		queue.End(core.RPCTraceResult(err))
-		finish()
+		responder.Finish()
 		s.sendRPCError(ctx, inbound, err)
 		return
 	}
+}
+
+var rpcResponderPool = sync.Pool{
+	New: func() any {
+		return &rpcResponder{}
+	},
+}
+
+// rpcResponder combines BorrowedResponder and RequestFinisher for one inbound
+// RPC request so dispatchRPCRequest avoids per-request closure allocations.
+// It is returned to rpcResponderPool only from Finish after all delivery paths end.
+type rpcResponder struct {
+	server     *Server
+	sendCtx    context.Context
+	requestCtx context.Context
+	conn       *conn.Conn
+	trace      *rpctrace.Trace
+	finisher   rpc.RequestFinisher
+	requestID  uint64
+	serviceID  uint16
+	priority   core.Priority
+}
+
+func (r *rpcResponder) RespondBorrowed(resp rpc.Response) {
+	select {
+	case <-r.conn.Done():
+		if r.trace != nil {
+			core.FinishRPCTrace(r.server.cfg.Observer, 0, r.trace, rpctrace.ResultStopped)
+		}
+		return
+	case <-r.server.ctx.Done():
+		if r.trace != nil {
+			core.FinishRPCTrace(r.server.cfg.Observer, 0, r.trace, rpctrace.ResultStopped)
+		}
+		return
+	default:
+	}
+	if err := r.requestCtx.Err(); err != nil {
+		if r.trace != nil {
+			core.FinishRPCTrace(r.server.cfg.Observer, 0, r.trace, core.RPCTraceResult(err))
+		}
+		return
+	}
+	status := wire.ResponseOK
+	payload := resp.Payload
+	if resp.Err != nil {
+		status = responseErrorStatus(resp.Err)
+		payload = []byte(resp.Err.Error())
+	}
+	var encode rpctrace.Span
+	if r.trace != nil {
+		encode = r.trace.Begin(rpctrace.StageResponseEncode)
+	}
+	response := conn.EncodeRPCResponse(status, payload)
+	if r.trace != nil {
+		encode.End(rpctrace.ResultOK)
+	}
+	_ = r.conn.Send(r.sendCtx, conn.Outbound{
+		Kind:        core.FrameKindRPCResponse,
+		Priority:    r.priority,
+		ServiceID:   r.serviceID,
+		RequestID:   r.requestID,
+		Payload:     response,
+		Trace:       r.trace,
+		FinishTrace: r.trace != nil,
+		TraceResult: core.RPCTraceResult(resp.Err),
+	})
+}
+
+func (r *rpcResponder) Finish() {
+	if r.finisher != nil {
+		r.finisher.Finish()
+	}
+	*r = rpcResponder{}
+	rpcResponderPool.Put(r)
 }
 
 func (s *Server) sendRPCError(ctx context.Context, inbound conn.Inbound, err error) {
@@ -481,6 +555,16 @@ func (s *Server) sendRPCErrorStatus(ctx context.Context, inbound conn.Inbound, s
 }
 
 func (s *Server) service(serviceID uint16) *rpc.Service {
+	if s.stoppedFlag.Load() {
+		return nil
+	}
+	if serviceID < 256 {
+		if table := s.fastServices.Load(); table != nil {
+			if svc := table[serviceID]; svc != nil {
+				return svc
+			}
+		}
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.stopped {

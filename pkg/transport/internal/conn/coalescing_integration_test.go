@@ -23,15 +23,15 @@ func TestCoalescingInterruptedByUrgentOrShutdown(t *testing.T) {
 			close(entered)
 			waitForBatch(ctx, urgent, delay)
 		}
-		done := make(chan []sched.Item, 1)
+		done := make(chan []sched.TypedItem[Outbound], 1)
 		go func() {
-			batch, _ := c.collectAvailableWriteItems([]sched.Item{{Priority: core.PriorityRPC}}, nil)
+			batch, _ := c.collectAvailableWriteItems([]sched.TypedItem[Outbound]{{Priority: core.PriorityRPC}}, nil)
 			done <- batch
 		}()
 		<-entered
 		if stop {
 			c.shutdown(core.ErrStopped)
-		} else if err := c.scheduler.Enqueue(context.Background(), sched.Item{Priority: core.PriorityRaft}); err != nil {
+		} else if err := c.scheduler.Enqueue(context.Background(), sched.TypedItem[Outbound]{Priority: core.PriorityRaft}); err != nil {
 			t.Fatal(err)
 		}
 		select {
