@@ -140,6 +140,8 @@ func (w *RestoreSnapshotWriter) flush() error {
 	// rows throughout every attempted chunk, including failed/partial restores.
 	w.db.runtimeCache.startMutation(w.hashSlots)
 	defer w.db.runtimeCache.finishMutation(w.hashSlots)
+	finishMsgUpdateImport := w.db.beginMessageUpdateImport(w.hashSlots)
+	defer finishMsgUpdateImport()
 	if err := w.batch.Commit(true); err != nil {
 		return err
 	}

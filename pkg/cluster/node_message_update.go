@@ -161,9 +161,17 @@ func buildMessageUpdateOverlayReads(chunk []*channelruntime.Message, msgGroup []
 		}}
 	}
 
-	var countsBuf [metadb.MaxMessageUpdatePage]int
-	reads := make([]metadb.MessageUpdateRead, 0, len(chunk))
-	groups := make(map[metadb.ChannelKey]int, len(chunk))
+	var (
+		countsBuf   [metadb.MaxMessageUpdatePage]int
+		keyOrderBuf [metadb.MaxMessageUpdatePage]metadb.ChannelKey
+		seenTable   [512]uint16
+		groupsMap   map[metadb.ChannelKey]int
+	)
+	useStackTable := len(chunk) <= 256
+	if !useStackTable {
+		groupsMap = make(map[metadb.ChannelKey]int, len(chunk))
+	}
+	uniqueCount := 0
 	var prevKey metadb.ChannelKey
 	prevGroup := -1
 	for i, m := range chunk {
@@ -171,13 +179,36 @@ func buildMessageUpdateOverlayReads(chunk []*channelruntime.Message, msgGroup []
 		var g int
 		if prevGroup >= 0 && key == prevKey {
 			g = prevGroup
+		} else if useStackTable {
+			h := hashOverlayChannelKey(key) & uint64(len(seenTable)-1)
+			found := false
+			for {
+				slot := seenTable[h]
+				if slot == 0 {
+					g = uniqueCount
+					keyOrderBuf[g] = key
+					uniqueCount++
+					seenTable[h] = uint16(g + 1)
+					break
+				}
+				if keyOrderBuf[slot-1] == key {
+					g = int(slot - 1)
+					found = true
+					break
+				}
+				h = (h + 1) & uint64(len(seenTable)-1)
+			}
+			_ = found
+			prevKey = key
+			prevGroup = g
 		} else {
 			var ok bool
-			g, ok = groups[key]
+			g, ok = groupsMap[key]
 			if !ok {
-				g = len(reads)
-				groups[key] = g
-				reads = append(reads, metadb.MessageUpdateRead{ChannelID: key.ChannelID, ChannelType: key.ChannelType})
+				g = uniqueCount
+				groupsMap[key] = g
+				keyOrderBuf[g] = key
+				uniqueCount++
 			}
 			prevKey = key
 			prevGroup = g
@@ -186,12 +217,17 @@ func buildMessageUpdateOverlayReads(chunk []*channelruntime.Message, msgGroup []
 		countsBuf[g]++
 	}
 
+	reads := make([]metadb.MessageUpdateRead, uniqueCount)
 	var (
 		offsetsBuf  [metadb.MaxMessageUpdatePage]int
 		writePosBuf [metadb.MaxMessageUpdatePage]int
 	)
 	cursor := 0
-	for g := range reads {
+	for g := 0; g < uniqueCount; g++ {
+		reads[g] = metadb.MessageUpdateRead{
+			ChannelID:   keyOrderBuf[g].ChannelID,
+			ChannelType: keyOrderBuf[g].ChannelType,
+		}
 		offsetsBuf[g] = cursor
 		writePosBuf[g] = cursor
 		cursor += countsBuf[g]
@@ -208,6 +244,20 @@ func buildMessageUpdateOverlayReads(chunk []*channelruntime.Message, msgGroup []
 		reads[g].IDs = idPool[start:end:end]
 	}
 	return reads
+}
+
+func hashOverlayChannelKey(key metadb.ChannelKey) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64) ^ uint64(key.ChannelType)
+	h *= prime64
+	for i := 0; i < len(key.ChannelID); i++ {
+		h ^= uint64(key.ChannelID[i])
+		h *= prime64
+	}
+	return h
 }
 
 // applyMessageUpdatePagesByGroup joins exact replacements to detached original
@@ -356,13 +406,93 @@ func overlayMessageReadResultsBySlot(
 		return nil
 	}
 
+	var (
+		usedBuf  [256]int
+		doneBuf  [256]bool
+		chunkBuf [metadb.MaxMessageUpdatePage]*channelruntime.Message
+		used     []int
+		done     []bool
+	)
+	if len(results) <= len(usedBuf) {
+		used = usedBuf[:len(results)]
+		done = doneBuf[:len(results)]
+	} else {
+		used = make([]int, len(results))
+		done = make([]bool, len(results))
+	}
+
+	// Single-chunk fast path: up to MaxMessageUpdatePage messages fit one
+	// overlay call without allocating rowOrder, target, used, done, or chunk slices.
+	if totalTargets <= metadb.MaxMessageUpdatePage {
+		var (
+			targetRowBuf [metadb.MaxMessageUpdatePage]int
+			targetIdxBuf [metadb.MaxMessageUpdatePage]int
+			targetMsgBuf [metadb.MaxMessageUpdatePage]*channelruntime.Message
+		)
+		n := 0
+		for i := range results {
+			if results[i].Err != nil || len(results[i].Read.Messages) == 0 {
+				continue
+			}
+			msgs := results[i].Read.Messages
+			for j := range msgs {
+				targetRowBuf[n] = i
+				targetIdxBuf[n] = j
+				targetMsgBuf[n] = &msgs[j]
+				n++
+			}
+		}
+		batchLimit := metadb.MaxMessageUpdatePage
+		for start := 0; start < n; {
+			end := min(start+batchLimit, n)
+			chunk := chunkBuf[:0]
+			for k := start; k < end; k++ {
+				if !done[targetRowBuf[k]] {
+					chunk = append(chunk, targetMsgBuf[k])
+				}
+			}
+			if len(chunk) == 0 {
+				start = end
+				continue
+			}
+			err := overlay(ctx, chunk)
+			if errors.Is(err, metadb.ErrInvalidArgument) && len(chunk) > 7 {
+				batchLimit = 7
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			for k := start; k < end; k++ {
+				row := targetRowBuf[k]
+				if done[row] {
+					continue
+				}
+				budget := reads[row].Request.MaxBytes
+				if budget <= 0 || budget > metadb.MaxMessageUpdatePageBytes {
+					budget = metadb.MaxMessageUpdatePageBytes
+				}
+				msg := targetMsgBuf[k]
+				size := len(msg.Payload) + len(msg.PublicationMetadata)
+				if used[row]+size > budget {
+					truncateMessageUpdateRead(reads[row], &results[row], targetIdxBuf[k])
+					done[row] = true
+					continue
+				}
+				used[row] += size
+			}
+			start = end
+		}
+		return nil
+	}
+
 	type rowOrder struct {
 		row    int
 		leader multiraft.NodeID
 		slot   multiraft.SlotID
 	}
 	rows := make([]rowOrder, 0, len(results))
-	groupBySlot := totalTargets > metadb.MaxMessageUpdatePage && slotForKey != nil
+	groupBySlot := slotForKey != nil
 	var leaderCache map[multiraft.SlotID]multiraft.NodeID
 	if groupBySlot && leaderOf != nil {
 		leaderCache = make(map[multiraft.SlotID]multiraft.NodeID)
@@ -419,15 +549,13 @@ func overlayMessageReadResultsBySlot(
 		}
 	}
 
-	used := make([]int, len(results))
-	done := make([]bool, len(results))
 	batchLimit := metadb.MaxMessageUpdatePage
 	for start := 0; start < len(targets); {
 		end := min(start+batchLimit, len(targets))
 		if groupBySlot && batchLimit == metadb.MaxMessageUpdatePage {
 			end = alignOverlayChunkEnd(start, end, len(targets), batchLimit, targetLeaders, targetSlots)
 		}
-		chunk := make([]*channelruntime.Message, 0, end-start)
+		chunk := chunkBuf[:0]
 		for _, item := range targets[start:end] {
 			if !done[item.row] {
 				chunk = append(chunk, item.message)

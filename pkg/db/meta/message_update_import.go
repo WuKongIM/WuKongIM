@@ -92,6 +92,7 @@ func (db *MetaDB) ImportMessageUpdate(ctx context.Context, hs HashSlot, in Messa
 	}
 	switch r := row.(type) {
 	case *MessageUpdateHead:
+		db.markMessageUpdateDirty(hs)
 		return messageUpdateHeadTable.Upsert(ctx, shard, *r)
 	case *MessageUpdate:
 		if r.UpdateSeq > head.UpdateSeq {
@@ -108,6 +109,7 @@ func (db *MetaDB) ImportMessageUpdate(ctx context.Context, hs HashSlot, in Messa
 					return ErrInvalidArgument
 				}
 			}
+			db.markMessageUpdateDirty(hs)
 			return messageUpdateTable.Upsert(ctx, shard, *r)
 		}
 		latest, e := requiredMessageUpdateImportRow(messageUpdateTable, ctx, shard, append(cpk, Uint64(r.MessageID)))
@@ -117,6 +119,7 @@ func (db *MetaDB) ImportMessageUpdate(ctx context.Context, hs HashSlot, in Messa
 		if latest.MessageSeq != r.MessageSeq || latest.Version != r.Version || latest.UpdateSeq != r.UpdateSeq {
 			return ErrInvalidArgument
 		}
+		db.markMessageUpdateDirty(hs)
 		return messageUpdatePendingTable.Upsert(ctx, shard, *r)
 	case *MessageUpdateRequest:
 		latest, e := requiredMessageUpdateImportRow(messageUpdateTable, ctx, shard, append(cpk, Uint64(r.MessageID)))
@@ -126,6 +129,7 @@ func (db *MetaDB) ImportMessageUpdate(ctx context.Context, hs HashSlot, in Messa
 		if r.MessageSeq != latest.MessageSeq || r.Version > latest.Version || r.UpdateSeq > head.UpdateSeq {
 			return ErrInvalidArgument
 		}
+		db.markMessageUpdateDirty(hs)
 		return messageUpdateRequestTable.Upsert(ctx, shard, *r)
 	}
 	return ErrInvalidArgument

@@ -44,11 +44,14 @@ func releaseBatchTransport(tx *batchTransport) {
 // durable local apply. Canceled unconfirmed requests remain counted until Raft
 // answers or leadership changes, bounding Raft's own uncancelable read queue.
 type readBarrierRequest struct {
-	ctx   context.Context
-	resp  chan error
-	done  atomic.Bool
-	term  uint64
-	index uint64
+	ctx       context.Context
+	resp      chan error
+	batchResp chan int
+	batchIdx  int
+	result    error
+	done      atomic.Bool
+	term      uint64
+	index     uint64
 	// batchKeys names earlier callers admitted in the same control batch before
 	// this fresh ReadIndex was issued. mu guards confirmation and release.
 	batchKeys []string
@@ -60,6 +63,11 @@ type readBarrierRequest struct {
 func (r *readBarrierRequest) finish(err error) {
 	if r.done.CompareAndSwap(false, true) {
 		r.timing.Load().finish(err)
+		if r.batchResp != nil {
+			r.result = err
+			r.batchResp <- r.batchIdx
+			return
+		}
 		r.resp <- err
 	}
 }
@@ -165,16 +173,23 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 	}
 	r.mu.RUnlock()
 
-	type pendingBarrier struct {
-		idx    int
-		slot   *slot
-		req    *readBarrierRequest
-		timing *readBarrierTiming
+	// Share one contiguous readBarrierRequest slab and one buffered notification
+	// channel across all Slots in the batch, reducing per-call allocations from
+	// O(2*N) to O(1) while preserving exact per-Slot alignment and cancellation.
+	reqSlab := make([]readBarrierRequest, len(slotIDs))
+	batchResp := make(chan int, len(slotIDs))
+	var (
+		submittedBuf [32]int
+		submitted    []int
+		timings      []*readBarrierTiming
+	)
+	if len(slotIDs) <= len(submittedBuf) {
+		submitted = submittedBuf[:0]
+	} else {
+		submitted = make([]int, 0, len(slotIDs))
 	}
-	var pendingStack [16]pendingBarrier
-	pending := pendingStack[:0]
-	if len(slotIDs) > len(pendingStack) {
-		pending = make([]pendingBarrier, 0, len(slotIDs))
+	if tracing {
+		timings = make([]*readBarrierTiming, len(slotIDs))
 	}
 	var batchTx *batchTransport
 	if !tracing {
@@ -182,6 +197,7 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 		defer releaseBatchTransport(batchTx)
 	}
 
+	remaining := 0
 	for i, id := range slotIDs {
 		g := slots[i]
 		if g == nil {
@@ -189,7 +205,10 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 			observeReadBarrier(r.opts.Observer, ErrSlotNotFound, time.Since(started))
 			continue
 		}
-		req := &readBarrierRequest{ctx: ctx, resp: make(chan error, 1)}
+		req := &reqSlab[i]
+		req.ctx = ctx
+		req.batchResp = batchResp
+		req.batchIdx = i
 		var timing *readBarrierTiming
 		if tracing && g.readBarrierTracing {
 			t := &readBarrierTiming{}
@@ -197,18 +216,14 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 			if g.registerReadTiming(t) {
 				req.timing.Store(t)
 				timing = t
+				timings[i] = t
 			} else {
 				trace.DropBarrierGroup()
 			}
 		}
 		if !tracing && r.tryInlineReadBarrier(g, req, batchTx) {
-			select {
-			case err := <-req.resp:
-				errs[i] = err
-				observeReadBarrier(r.opts.Observer, err, time.Since(started))
-			default:
-				pending = append(pending, pendingBarrier{idx: i, slot: g, req: req})
-			}
+			submitted = append(submitted, i)
+			remaining++
 			continue
 		}
 		if err := g.enqueueControl(controlAction{kind: controlReadBarrier, readBarrier: req}); err != nil {
@@ -217,34 +232,48 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 				timing.finish(err)
 				g.unregisterReadTiming(timing)
 				timing.publish(trace)
+				timings[i] = nil
 			}
 			errs[i] = err
 			observeReadBarrier(r.opts.Observer, err, time.Since(started))
 			continue
 		}
 		r.scheduler.enqueue(id)
-		pending = append(pending, pendingBarrier{idx: i, slot: g, req: req, timing: timing})
+		submitted = append(submitted, i)
+		remaining++
 	}
 
 	if batchTx != nil && len(batchTx.envelopes) > 0 {
 		_ = r.opts.Transport.Send(context.Background(), batchTx.envelopes)
 	}
 
-	for _, item := range pending {
-		var err error
-		select {
-		case err = <-item.req.resp:
-		case <-ctx.Done():
-			item.req.finish(ctx.Err())
-			err = <-item.req.resp
+	canceled := false
+	for remaining > 0 {
+		var idx int
+		if !canceled {
+			select {
+			case idx = <-batchResp:
+			case <-ctx.Done():
+				canceled = true
+				ctxErr := ctx.Err()
+				for _, sIdx := range submitted {
+					reqSlab[sIdx].finish(ctxErr)
+				}
+				idx = <-batchResp
+			}
+		} else {
+			idx = <-batchResp
 		}
-		if item.timing != nil {
-			item.req.timing.Store(nil)
-			item.timing.finish(err)
-			item.slot.unregisterReadTiming(item.timing)
-			item.timing.publish(trace)
+		remaining--
+		err := reqSlab[idx].result
+		if timings != nil && timings[idx] != nil {
+			t := timings[idx]
+			reqSlab[idx].timing.Store(nil)
+			t.finish(err)
+			slots[idx].unregisterReadTiming(t)
+			t.publish(trace)
 		}
-		errs[item.idx] = err
+		errs[idx] = err
 		observeReadBarrier(r.opts.Observer, err, time.Since(started))
 	}
 	return errs

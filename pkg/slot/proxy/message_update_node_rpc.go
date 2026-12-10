@@ -141,22 +141,13 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 		}
 	}
 
-	type slotCheck struct {
-		groupIndex int
-		slot       multiraft.SlotID
-		leader     multiraft.NodeID
-		revision   uint64
-		barrierErr error
-		ready      bool
-	}
-
 	out := nodeMessageUpdateRPCResponse{
 		Groups: make([]nodeMessageUpdateSlotReply, len(groups)),
 	}
-	var eligibleBuf [32]slotCheck
+	var eligibleBuf [32]messageUpdateSlotCheck
 	eligible := eligibleBuf[:0]
 	if len(groups) > len(eligibleBuf) {
-		eligible = make([]slotCheck, 0, len(groups))
+		eligible = make([]messageUpdateSlotCheck, 0, len(groups))
 	}
 	for gi, g := range groups {
 		slot := multiraft.SlotID(g.SlotID)
@@ -188,7 +179,7 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 			out.Groups[gi].LeaderID = uint64(leader)
 			continue
 		}
-		eligible = append(eligible, slotCheck{
+		eligible = append(eligible, messageUpdateSlotCheck{
 			groupIndex: gi,
 			slot:       slot,
 			leader:     leader,
@@ -199,59 +190,7 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 		return out, nil
 	}
 
-	// Overlap independent Slot ReadIndex barriers while keeping worker count bounded.
-	runBarrier := func(idx int) {
-		item := &eligible[idx]
-		g := groups[item.groupIndex]
-		barrierStart := s.startMessageUpdateStage()
-		var err error
-		if reader, ok := s.cluster.(interface {
-			ReadSlotBarrier(context.Context, multiraft.SlotID) error
-		}); ok {
-			err = reader.ReadSlotBarrier(ctx, item.slot)
-		} else {
-			hs := hashSlotForKey(s.cluster, g.Reads[0].ChannelID)
-			err = proposeLocalWithHashSlot(ctx, s.cluster, item.slot, hs, metafsm.EncodeNoopCommand())
-		}
-		s.finishMessageUpdateStage("barrier", barrierStart, err)
-		item.barrierErr = err
-		item.ready = err == nil
-	}
-
-	if len(eligible) == 1 {
-		runBarrier(0)
-	} else if batchReader, ok := s.cluster.(interface {
-		ReadSlotBarriers(context.Context, []multiraft.SlotID) []error
-	}); ok {
-		// Batch all eligible local Slots in one runtime call so outbound Raft
-		// ReadIndex heartbeats coalesce into one frame per follower peer without
-		// spawning per-Slot worker goroutines.
-		var slotsBuf [32]multiraft.SlotID
-		var slots []multiraft.SlotID
-		if len(eligible) <= len(slotsBuf) {
-			slots = slotsBuf[:len(eligible)]
-		} else {
-			slots = make([]multiraft.SlotID, len(eligible))
-		}
-		for i := range eligible {
-			slots[i] = eligible[i].slot
-		}
-		barrierStart := s.startMessageUpdateStage()
-		errs := batchReader.ReadSlotBarriers(ctx, slots)
-		for i := range eligible {
-			var err error
-			if i < len(errs) {
-				err = errs[i]
-			} else {
-				err = ErrReadStaleRoute
-			}
-			s.finishMessageUpdateStage("barrier", barrierStart, err)
-			eligible[i].barrierErr = err
-			eligible[i].ready = err == nil
-		}
-	} else {
-		runMessageUpdateWorkers(len(eligible), runBarrier)
-	}
+	s.executeMessageUpdateSlotBarriers(ctx, groups, eligible)
 
 	var (
 		flatReadsBuf     [64]metadb.MessageUpdateRead
@@ -374,6 +313,114 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 	return out, nil
 }
 
+type messageUpdateSlotCheck struct {
+	groupIndex int
+	slot       multiraft.SlotID
+	leader     multiraft.NodeID
+	revision   uint64
+	barrierErr error
+	ready      bool
+}
+
+func (s *Store) runMessageUpdateSingleBarrier(ctx context.Context, item *messageUpdateSlotCheck, firstChannelID string) {
+	barrierStart := s.startMessageUpdateStage()
+	var err error
+	if reader, ok := s.cluster.(interface {
+		ReadSlotBarrier(context.Context, multiraft.SlotID) error
+	}); ok {
+		err = reader.ReadSlotBarrier(ctx, item.slot)
+	} else {
+		hs := hashSlotForKey(s.cluster, firstChannelID)
+		err = proposeLocalWithHashSlot(ctx, s.cluster, item.slot, hs, metafsm.EncodeNoopCommand())
+	}
+	s.finishMessageUpdateStage("barrier", barrierStart, err)
+	item.barrierErr = err
+	item.ready = err == nil
+}
+
+func (s *Store) executeMessageUpdateSlotBarriers(ctx context.Context, groups []nodeMessageUpdateSlotRequest, eligible []messageUpdateSlotCheck) {
+	if len(eligible) == 1 {
+		item := &eligible[0]
+		s.runMessageUpdateSingleBarrier(ctx, item, groups[item.groupIndex].Reads[0].ChannelID)
+		return
+	}
+	if batchReader, ok := s.cluster.(interface {
+		ReadSlotBarriers(context.Context, []multiraft.SlotID) []error
+	}); ok {
+		// Batch all eligible local Slots in one runtime call so outbound Raft
+		// ReadIndex heartbeats coalesce into one frame per follower peer without
+		// spawning per-Slot worker goroutines.
+		var slotsBuf [32]multiraft.SlotID
+		var slots []multiraft.SlotID
+		if len(eligible) <= len(slotsBuf) {
+			slots = slotsBuf[:len(eligible)]
+		} else {
+			slots = make([]multiraft.SlotID, len(eligible))
+		}
+		for i := range eligible {
+			slots[i] = eligible[i].slot
+		}
+		barrierStart := s.startMessageUpdateStage()
+		errs := batchReader.ReadSlotBarriers(ctx, slots)
+		for i := range eligible {
+			var err error
+			if i < len(errs) {
+				err = errs[i]
+			} else {
+				err = ErrReadStaleRoute
+			}
+			s.finishMessageUpdateStage("barrier", barrierStart, err)
+			eligible[i].barrierErr = err
+			eligible[i].ready = err == nil
+		}
+		return
+	}
+	runMessageUpdateWorkers(len(eligible), func(idx int) {
+		item := &eligible[idx]
+		s.runMessageUpdateSingleBarrier(ctx, item, groups[item.groupIndex].Reads[0].ChannelID)
+	})
+}
+
+func (s *Store) executeMessageUpdateBatchBarriers(ctx context.Context, groups []messageUpdateSlotBatch, eligible []messageUpdateSlotCheck) {
+	if len(eligible) == 1 {
+		item := &eligible[0]
+		s.runMessageUpdateSingleBarrier(ctx, item, groups[item.groupIndex].reads[0].ChannelID)
+		return
+	}
+	if batchReader, ok := s.cluster.(interface {
+		ReadSlotBarriers(context.Context, []multiraft.SlotID) []error
+	}); ok {
+		var slotsBuf [32]multiraft.SlotID
+		var slots []multiraft.SlotID
+		if len(eligible) <= len(slotsBuf) {
+			slots = slotsBuf[:len(eligible)]
+		} else {
+			slots = make([]multiraft.SlotID, len(eligible))
+		}
+		for i := range eligible {
+			slots[i] = eligible[i].slot
+		}
+		barrierStart := s.startMessageUpdateStage()
+		errs := batchReader.ReadSlotBarriers(ctx, slots)
+		for i := range eligible {
+			var err error
+			if i < len(errs) {
+				err = errs[i]
+			} else {
+				err = ErrReadStaleRoute
+			}
+			s.finishMessageUpdateStage("barrier", barrierStart, err)
+			eligible[i].barrierErr = err
+			eligible[i].ready = err == nil
+		}
+		return
+	}
+	runMessageUpdateWorkers(len(eligible), func(idx int) {
+		item := &eligible[idx]
+		s.runMessageUpdateSingleBarrier(ctx, item, groups[item.groupIndex].reads[0].ChannelID)
+	})
+}
+
 func runMessageUpdateWorkers(count int, run func(int)) {
 	workers := min(messageUpdateReadWorkers, count)
 	if workers <= 1 {
@@ -407,6 +454,23 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 	out := make([]metadb.MessageUpdatePage, len(reads))
 	if len(reads) == 0 {
 		return out, nil
+	}
+	// Single-channel fast path (all /channel/messagesync history reads): skips
+	// multi-slot bucketing, flatIndices/flatReads copies, and task grouping.
+	if len(reads) == 1 {
+		q := reads[0]
+		if max(1, max(len(q.IDs), q.Limit)) > metadb.MaxMessageUpdatePage {
+			return nil, metadb.ErrInvalidArgument
+		}
+		slot := s.cluster.SlotForKey(q.ChannelID)
+		if leader, err := s.cluster.LeaderOf(slot); err == nil && s.cluster.IsLocal(leader) {
+			idx := [1]int{0}
+			grp := [1]messageUpdateSlotBatch{{slotID: slot, indices: idx[:], reads: reads}}
+			if err := s.readMessageUpdatesLocalDirect(ctx, grp[:], out); err != nil {
+				return nil, err
+			}
+			return out, nil
+		}
 	}
 
 	// Two-pass flat grouping keeps slot bucketing on stack and packs per-Slot
@@ -590,15 +654,7 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 		remoteBuckets[j+1] = cur
 	}
 
-	var (
-		allGroupsBuf [32]messageUpdateSlotBatch
-		allGroups    []messageUpdateSlotBatch
-	)
-	if len(buckets) <= len(allGroupsBuf) {
-		allGroups = allGroupsBuf[:len(buckets)]
-	} else {
-		allGroups = make([]messageUpdateSlotBatch, len(buckets))
-	}
+	allGroups := make([]messageUpdateSlotBatch, len(buckets))
 	localCursor := 0
 	groupCursor := localCount
 	for bi := range remoteBuckets {
@@ -660,6 +716,220 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 		tasks = append(tasks, messageUpdateNodeTask{fallback: true, groups: allGroups[idx : idx+1]})
 	}
 
+	// Fast path: when all slots are locally owned (single-node or single-leader),
+	// bypass task closures, intermediate node RPC request/reply structs, and
+	// per-task synchronization while preserving full barriers, revalidation, and fallbacks.
+	if len(tasks) == 1 && tasks[0].local {
+		if err := s.readMessageUpdatesLocalDirect(ctx, tasks[0].groups, out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	return s.executeMessageUpdateNodeTasks(ctx, tasks, out)
+}
+
+// readMessageUpdatesLocalDirect executes local Slot barriers and one pinned
+// ReadMessageUpdatesBatchInto directly into caller output slots without
+// allocating intermediate RPC request/reply envelopes or task closures.
+func (s *Store) readMessageUpdatesLocalDirect(
+	ctx context.Context,
+	groups []messageUpdateSlotBatch,
+	out []metadb.MessageUpdatePage,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var (
+		eligibleBuf [32]messageUpdateSlotCheck
+		eligible    []messageUpdateSlotCheck
+		fallbackBuf [32]struct {
+			groupIdx int
+			hint     multiraft.NodeID
+		}
+		fallbacks = fallbackBuf[:0]
+	)
+	if len(groups) <= len(eligibleBuf) {
+		eligible = eligibleBuf[:0]
+	} else {
+		eligible = make([]messageUpdateSlotCheck, 0, len(groups))
+	}
+	totalReads := 0
+	for gi, g := range groups {
+		totalReads += len(g.reads)
+		for _, q := range g.reads {
+			if s.cluster.SlotForKey(q.ChannelID) != g.slotID {
+				return ErrReadStaleRoute
+			}
+		}
+		revision := s.cluster.HashSlotTableVersion()
+		leader, err := s.cluster.LeaderOf(g.slotID)
+		if err != nil {
+			fallbacks = append(fallbacks, struct {
+				groupIdx int
+				hint     multiraft.NodeID
+			}{groupIdx: gi})
+			continue
+		}
+		if !s.cluster.IsLocal(leader) {
+			fallbacks = append(fallbacks, struct {
+				groupIdx int
+				hint     multiraft.NodeID
+			}{groupIdx: gi, hint: leader})
+			continue
+		}
+		eligible = append(eligible, messageUpdateSlotCheck{
+			groupIndex: gi,
+			slot:       g.slotID,
+			leader:     leader,
+			revision:   revision,
+		})
+	}
+
+	retainedBytes := 0
+	if len(eligible) > 0 {
+		s.executeMessageUpdateBatchBarriers(ctx, groups, eligible)
+
+		var (
+			flatReadsBuf     [64]metadb.MessageUpdateRead
+			flatHashSlotsBuf [64]uint16
+			flatPagesBuf     [64]metadb.MessageUpdatePage
+			flatReads        []metadb.MessageUpdateRead
+			flatHashSlots    []uint16
+			flatPages        []metadb.MessageUpdatePage
+		)
+		if totalReads <= len(flatReadsBuf) {
+			flatReads = flatReadsBuf[:0]
+			flatHashSlots = flatHashSlotsBuf[:0]
+		} else {
+			flatReads = make([]metadb.MessageUpdateRead, 0, totalReads)
+			flatHashSlots = make([]uint16, 0, totalReads)
+		}
+		type readySlice struct {
+			checkIndex int
+			start      int
+			count      int
+		}
+		var (
+			readyBuf    [32]readySlice
+			readySlices []readySlice
+		)
+		if len(eligible) <= len(readyBuf) {
+			readySlices = readyBuf[:0]
+		} else {
+			readySlices = make([]readySlice, 0, len(eligible))
+		}
+
+		for i := range eligible {
+			item := &eligible[i]
+			gi := item.groupIndex
+			if !item.ready {
+				switch {
+				case errors.Is(item.barrierErr, multiraft.ErrSlotNotFound):
+					fallbacks = append(fallbacks, struct {
+						groupIdx int
+						hint     multiraft.NodeID
+					}{groupIdx: gi})
+				case errors.Is(item.barrierErr, multiraft.ErrNotLeader):
+					var hint multiraft.NodeID
+					if cur, lErr := s.cluster.LeaderOf(item.slot); lErr == nil && cur != 0 && !s.cluster.IsLocal(cur) {
+						hint = cur
+					}
+					fallbacks = append(fallbacks, struct {
+						groupIdx int
+						hint     multiraft.NodeID
+					}{groupIdx: gi, hint: hint})
+				case errors.Is(item.barrierErr, context.Canceled), errors.Is(item.barrierErr, context.DeadlineExceeded):
+					return item.barrierErr
+				default:
+					return item.barrierErr
+				}
+				continue
+			}
+			g := groups[gi]
+			for _, q := range g.reads {
+				if s.cluster.SlotForKey(q.ChannelID) != item.slot {
+					return ErrReadStaleRoute
+				}
+			}
+			start := len(flatReads)
+			for _, q := range g.reads {
+				flatReads = append(flatReads, q)
+				flatHashSlots = append(flatHashSlots, hashSlotForKey(s.cluster, q.ChannelID))
+			}
+			readySlices = append(readySlices, readySlice{checkIndex: i, start: start, count: len(g.reads)})
+		}
+
+		if len(readySlices) > 0 {
+			if len(flatReads) <= len(flatPagesBuf) {
+				flatPages = flatPagesBuf[:len(flatReads)]
+			} else {
+				flatPages = make([]metadb.MessageUpdatePage, len(flatReads))
+			}
+			storageStart := s.startMessageUpdateStage()
+			err := s.db.ReadMessageUpdatesBatchInto(ctx, flatHashSlots, flatReads, flatPages)
+			if err != nil {
+				s.finishMessageUpdateStage("storage", storageStart, err)
+				return err
+			}
+			for _, rs := range readySlices {
+				item := &eligible[rs.checkIndex]
+				gi := item.groupIndex
+				g := groups[gi]
+				now, lErr := s.cluster.LeaderOf(item.slot)
+				valid := lErr == nil && now == item.leader && s.cluster.IsLocal(now) && item.revision == s.cluster.HashSlotTableVersion()
+				if valid {
+					for _, q := range g.reads {
+						if s.cluster.SlotForKey(q.ChannelID) != item.slot {
+							valid = false
+							break
+						}
+					}
+				}
+				if !valid {
+					s.finishMessageUpdateStage("storage", storageStart, ErrReadStaleRoute)
+					return ErrReadStaleRoute
+				}
+				pages := flatPages[rs.start : rs.start+rs.count]
+				size := messageUpdatePagesRetainedBytes(pages)
+				if retainedBytes+size > metadb.MaxMessageUpdatePageBytes {
+					s.finishMessageUpdateStage("storage", storageStart, nil)
+					return metadb.ErrInvalidArgument
+				}
+				retainedBytes += size
+				for j, idx := range g.indices {
+					out[idx] = pages[j]
+				}
+			}
+			s.finishMessageUpdateStage("storage", storageStart, nil)
+		}
+	}
+
+	for _, fb := range fallbacks {
+		g := groups[fb.groupIdx]
+		pages, fbErr := s.readMessageUpdatesSlotFallback(ctx, g.slotID, g.reads, fb.hint, 0)
+		if fbErr != nil {
+			return fbErr
+		}
+		if len(pages) != len(g.reads) {
+			return metadb.ErrStaleMeta
+		}
+		size := messageUpdatePagesRetainedBytes(pages)
+		if retainedBytes+size > metadb.MaxMessageUpdatePageBytes {
+			return metadb.ErrInvalidArgument
+		}
+		retainedBytes += size
+		for j, idx := range g.indices {
+			out[idx] = pages[j]
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *Store) executeMessageUpdateNodeTasks(
+	ctx context.Context,
+	tasks []messageUpdateNodeTask,
+	out []metadb.MessageUpdatePage,
+) ([]metadb.MessageUpdatePage, error) {
 	concurrentTasks := len(tasks) > 1
 	cancel := func() {}
 	if concurrentTasks {
