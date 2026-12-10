@@ -16,7 +16,7 @@ func readPublicationBytes(body []byte, offset int) ([]byte, int, error) {
 	}
 	end := next + int(size)
 	value := body[next:end]
-	if _, err := publication.Decode(value); err != nil {
+	if err := publication.Validate(value); err != nil {
 		return nil, offset, err
 	}
 	return append([]byte(nil), value...), end, nil

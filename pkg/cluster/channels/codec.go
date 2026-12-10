@@ -2054,7 +2054,7 @@ func readPublicationMetadataArena(body []byte, offset int, arena *rpcDecodeArena
 	}
 	end := next + int(size)
 	value := body[next:end]
-	if _, err := publication.Decode(value); err != nil {
+	if err := publication.Validate(value); err != nil {
 		return nil, offset, errPublicationMetadata
 	}
 	return arena.copyBytes(value), end, nil
@@ -2698,7 +2698,7 @@ func readPublicationMetadata(body []byte, offset int) ([]byte, int, error) {
 	}
 	end := next + int(size)
 	value := body[next:end]
-	if _, err := publication.Decode(value); err != nil {
+	if err := publication.Validate(value); err != nil {
 		return nil, offset, errPublicationMetadata
 	}
 	return append([]byte(nil), value...), end, nil

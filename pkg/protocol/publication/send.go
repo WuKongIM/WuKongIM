@@ -7,15 +7,18 @@ func ValidateSend(value []byte) error {
 	if len(value) == 0 {
 		return nil
 	}
-	m, err := Decode(value)
+	parsed, err := parseAndValidateEncoded(value)
 	if err != nil {
 		return err
 	}
-	if m.Source == SourceWill && m.ServerWillKey == "" {
+	if parsed.source == SourceWill && len(parsed.willKeyRaw) == 0 {
 		return ErrInvalid
 	}
 	// Will receives its real expiry basis at append. One is a valid placeholder
 	// for this bounded validation; ordinary MQTT retains its ingress clock.
-	_, _, err = m.ExpiryDeadlineMS(1)
-	return err
+	if parsed.source != SourceAgentGroup && parsed.hasExpiry {
+		_, _, err = computeExpiryDeadline(parsed.source, parsed.acceptedAtMS, 1, parsed.expirySec)
+		return err
+	}
+	return nil
 }

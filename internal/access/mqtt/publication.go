@@ -76,7 +76,13 @@ func mapPublication(topic string, payload []byte, qos byte, retain bool, propert
 		return input, 0, err
 	}
 	m.OriginalTopic, m.QoS = topic, qos
-	m.Properties = make([]publication.Property, 0, len(properties))
+	var propStack [8]publication.Property
+	var props []publication.Property
+	if len(properties) <= len(propStack) {
+		props = propStack[:0]
+	} else {
+		props = make([]publication.Property, 0, len(properties))
+	}
 	var delay uint32
 	var delaySeen bool
 	for _, p := range properties {
@@ -108,7 +114,10 @@ func mapPublication(topic string, payload []byte, qos byte, retain bool, propert
 		default:
 			return input, 0, publicationError(wire.ProtocolError)
 		}
-		m.Properties = append(m.Properties, v)
+		props = append(props, v)
+	}
+	if len(props) > 0 {
+		m.Properties = props
 	}
 	encoded, err := publication.Encode(m)
 	if err == nil && m.Source == publication.SourceWill && len(encoded) > publication.MaxWillTemplateBytes {

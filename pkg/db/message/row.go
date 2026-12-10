@@ -39,14 +39,14 @@ func (r messageRow) validate() error {
 		return dberrors.ErrInvalidArgument
 	}
 	if len(r.PublicationMetadata) != 0 {
-		m, err := publication.Decode(r.PublicationMetadata)
-		if err != nil || r.ServerTimestampMS <= 0 {
+		if r.ServerTimestampMS <= 0 {
 			return dberrors.ErrInvalidArgument
 		}
-		if m.ServerWillKey != "" && (r.FromUID == "" || r.ClientMsgNo == "") {
+		_, _, hasServerWillKey, err := publication.ValidateExpiry(r.PublicationMetadata, r.ServerTimestampMS)
+		if err != nil {
 			return dberrors.ErrInvalidArgument
 		}
-		if _, _, err := m.ExpiryDeadlineMS(r.ServerTimestampMS); err != nil {
+		if hasServerWillKey && (r.FromUID == "" || r.ClientMsgNo == "") {
 			return dberrors.ErrInvalidArgument
 		}
 	}

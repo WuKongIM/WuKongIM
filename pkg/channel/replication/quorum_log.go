@@ -680,11 +680,7 @@ func validProposalRecords(records []ch.Record, maxBytes int) bool {
 			return false
 		}
 		if len(record.PublicationMetadata) != 0 {
-			metadata, err := publication.Decode(record.PublicationMetadata)
-			if err != nil {
-				return false
-			}
-			if _, _, err := metadata.ExpiryDeadlineMS(record.ServerTimestampMS); err != nil {
+			if _, _, _, err := publication.ValidateExpiry(record.PublicationMetadata, record.ServerTimestampMS); err != nil {
 				return false
 			}
 		}

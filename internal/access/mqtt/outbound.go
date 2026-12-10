@@ -130,7 +130,7 @@ func (h *Handler) acknowledge(g gt.Context, s *connectionState, p *wire.Puback) 
 	if h.options.Acknowledgements == nil {
 		return h.terminate(g, s, 0x83)
 	}
-	if _, err := wire.Encode(p, wire.Limits{}); err != nil {
+	if err := wire.ValidatePuback(p, wire.Limits{}); err != nil {
 		return h.terminate(g, s, wire.ProtocolError)
 	}
 	s.mu.Lock()
@@ -170,9 +170,8 @@ func (h *Handler) acknowledge(g gt.Context, s *connectionState, p *wire.Puback) 
 func mapOutbound(d OutboundDelivery, uid string, nowMS int64) (*wire.Publish, error) {
 	e, r := d.Exchange, d.Publication
 	m, k := r.Message, e.Key
-	sourceID := strconv.FormatUint(uint64(m.ChannelType), 10) + ":" + m.ChannelID
 	if meta.ValidateMQTTInflight(e) != nil || k.Namespace != d.Owner.Key.Namespace || k.ClientID != d.Owner.Key.ClientID || k.SessionGeneration != d.Owner.SessionGeneration ||
-		k.SourceID != sourceID || r.Internal || r.ContentVersion != 1 || r.ContentVersion != e.Publication.ContentVersion || r.ContentHash == [32]byte{} || hex.EncodeToString(r.ContentHash[:]) != e.Publication.ContentHash ||
+		!matchesSourceID(k.SourceID, m.ChannelType, m.ChannelID) || r.Internal || r.ContentVersion != 1 || r.ContentVersion != e.Publication.ContentVersion || r.ContentHash == [32]byte{} || !matchesContentHash(r.ContentHash, e.Publication.ContentHash) ||
 		m.MessageID != e.Publication.MessageID || m.MessageSeq != e.Publication.MessageSeq || m.MessageSeq != e.Publication.Position || m.Version != 0 || m.UpdatedAtMS != 0 || m.TraceID != "" || m.ChannelKey != "" ||
 		r.AccountedBytes != uint64(len(m.Payload))+uint64(len(m.PublicationMetadata)) || r.AccountedBytes != e.Publication.Bytes || len(m.Payload) > wire.DefaultMaxPacketBytes || nowMS < e.UpdatedAtMS {
 		return nil, ErrOutboundInvalid
@@ -185,6 +184,25 @@ func mapOutbound(d OutboundDelivery, uid string, nowMS int64) (*wire.Publish, er
 	return p, nil
 }
 
+func matchesSourceID(sourceID string, channelType uint8, channelID string) bool {
+	if channelType < 10 {
+		return len(sourceID) == 2+len(channelID) && sourceID[0] == '0'+channelType && sourceID[1] == ':' && sourceID[2:] == channelID
+	}
+	var prefixBuf [4]byte
+	prefix := strconv.AppendUint(prefixBuf[:0], uint64(channelType), 10)
+	prefix = append(prefix, ':')
+	return len(sourceID) == len(prefix)+len(channelID) && sourceID[:len(prefix)] == string(prefix) && sourceID[len(prefix):] == channelID
+}
+
+func matchesContentHash(hash [32]byte, wantHex string) bool {
+	if len(wantHex) != 64 {
+		return false
+	}
+	var hexBuf [64]byte
+	hex.Encode(hexBuf[:], hash[:])
+	return string(hexBuf[:]) == wantHex
+}
+
 // mapOutboundPublication preserves original metadata for either delivery QoS. Effective
 // expiry is the earlier native/publication deadline; begun QoS 1 is never dropped.
 func mapOutboundPublication(r ch.MQTTReplayPublication, topic string, subscriptionID uint32, uid string, qos byte, nowMS int64) (*wire.Publish, error) {
@@ -193,8 +211,11 @@ func mapOutboundPublication(r ch.MQTTReplayPublication, topic string, subscripti
 		r.AccountedBytes != uint64(len(m.Payload))+uint64(len(m.PublicationMetadata)) || len(m.Payload) > wire.DefaultMaxPacketBytes || subscriptionID > 268435455 || nowMS <= 0 || m.ServerTimestampMS > nowMS {
 		return nil, ErrOutboundInvalid
 	}
-	target, err := ParseTopic(topic)
-	if err != nil || target.ChannelType != m.ChannelType || (target.ChannelType == 2 && target.ChannelID != m.ChannelID) || (target.ChannelType == 1 && target.ChannelID != uid) {
+	wantTopicID := m.ChannelID
+	if m.ChannelType == 1 {
+		wantTopicID = uid
+	}
+	if !matchesTopic(topic, m.ChannelType, wantTopicID) {
 		return nil, ErrOutboundInvalid
 	}
 	var deadline int64
@@ -206,25 +227,22 @@ func mapOutboundPublication(r ch.MQTTReplayPublication, topic string, subscripti
 		}
 		deadline, expires = m.ServerTimestampMS+duration, true
 	}
-	var metadata publication.Metadata
+	var info publication.DeliveryInfo
 	if len(m.PublicationMetadata) > 0 {
-		metadata, err = publication.Decode(m.PublicationMetadata)
-		if err != nil || qos > metadata.QoS {
+		var err error
+		info, err = publication.VisitDelivery(m.PublicationMetadata, m.ServerTimestampMS, nil)
+		if err != nil || qos > info.QoS {
 			return nil, ErrOutboundInvalid
 		}
-		mdDeadline, mdExpires, e := metadata.ExpiryDeadlineMS(m.ServerTimestampMS)
-		if e != nil {
-			return nil, ErrOutboundInvalid
-		}
-		basis := metadata.AcceptedAtMS
-		if metadata.Source == publication.SourceWill {
+		basis := info.AcceptedAtMS
+		if info.Source == publication.SourceWill {
 			basis = m.ServerTimestampMS
 		}
 		if nowMS < basis {
 			return nil, ErrOutboundInvalid
 		}
-		if mdExpires && (!expires || mdDeadline < deadline) {
-			deadline, expires = mdDeadline, true
+		if info.HasExpiry && (!expires || info.ExpiryDeadlineMS < deadline) {
+			deadline, expires = info.ExpiryDeadlineMS, true
 		}
 	}
 	if qos == 0 && expires && nowMS >= deadline {
@@ -234,41 +252,66 @@ func mapOutboundPublication(r ch.MQTTReplayPublication, topic string, subscripti
 	if expires && deadline > nowMS {
 		remaining = uint32((deadline - nowMS + 999) / 1000)
 	}
-	p := &wire.Publish{Topic: topic, QoS: qos, Payload: bytes.Clone(m.Payload)}
-	hasExpiryProperty := false
-	for _, v := range metadata.Properties {
-		prop := wire.Property{Number: v.Number, Text: v.Text, Value: v.Value, Data: v.Binary}
-		switch v.Kind {
-		case publication.PayloadFormat:
-			prop.ID = wire.PayloadFormatIndicator
-		case publication.MessageExpiry:
-			prop.ID = wire.MessageExpiryInterval
-			prop.Number = remaining
-			hasExpiryProperty = true
-		case publication.ContentType:
-			prop.ID = wire.ContentType
-		case publication.ResponseTopic:
-			prop.ID = wire.ResponseTopic
-		case publication.CorrelationData:
-			prop.ID = wire.CorrelationData
-		case publication.UserProperty:
-			if strings.HasPrefix(v.Text, "wk.") {
-				return nil, ErrOutboundInvalid
-			}
-			prop.ID = wire.UserProperty
-		default:
-			return nil, ErrOutboundInvalid
-		}
-		p.Properties = append(p.Properties, prop)
-	}
-	if expires && !hasExpiryProperty {
-		p.Properties = append(p.Properties, wire.Property{ID: wire.MessageExpiryInterval, Number: remaining})
-	}
-	for _, pair := range [][2]string{{"wk.message_id", strconv.FormatUint(m.MessageID, 10)}, {"wk.message_seq", strconv.FormatUint(m.MessageSeq, 10)}, {"wk.from_uid", m.FromUID}, {"wk.channel_id", m.ChannelID}, {"wk.channel_type", strconv.FormatUint(uint64(m.ChannelType), 10)}, {clientMessageProperty, m.ClientMsgNo}} {
-		p.Properties = append(p.Properties, wire.Property{ID: wire.UserProperty, Text: pair[0], Value: pair[1]})
+	propCap := info.PropertyCount + 6
+	if expires {
+		propCap++
 	}
 	if subscriptionID > 0 {
-		p.Properties = append(p.Properties, wire.Property{ID: wire.SubscriptionIdentifier, Number: subscriptionID})
+		propCap++
 	}
-	return p, nil
+	props := make([]wire.Property, 0, propCap)
+	hasExpiryProperty := false
+	if info.PropertyCount > 0 {
+		if _, err := publication.VisitDelivery(m.PublicationMetadata, m.ServerTimestampMS, func(v publication.Property) error {
+			prop := wire.Property{Number: v.Number, Text: v.Text, Value: v.Value, Data: v.Binary}
+			switch v.Kind {
+			case publication.PayloadFormat:
+				prop.ID = wire.PayloadFormatIndicator
+			case publication.MessageExpiry:
+				prop.ID = wire.MessageExpiryInterval
+				prop.Number = remaining
+				hasExpiryProperty = true
+			case publication.ContentType:
+				prop.ID = wire.ContentType
+			case publication.ResponseTopic:
+				prop.ID = wire.ResponseTopic
+			case publication.CorrelationData:
+				prop.ID = wire.CorrelationData
+			case publication.UserProperty:
+				if strings.HasPrefix(v.Text, "wk.") {
+					return ErrOutboundInvalid
+				}
+				prop.ID = wire.UserProperty
+			default:
+				return ErrOutboundInvalid
+			}
+			props = append(props, prop)
+			return nil
+		}); err != nil {
+			return nil, ErrOutboundInvalid
+		}
+	}
+	if expires && !hasExpiryProperty {
+		props = append(props, wire.Property{ID: wire.MessageExpiryInterval, Number: remaining})
+	}
+	var numBuf [40]byte
+	idEnd := len(strconv.AppendUint(numBuf[:0], m.MessageID, 10))
+	seqEnd := len(strconv.AppendUint(numBuf[:idEnd], m.MessageSeq, 10))
+	numStr := string(numBuf[:seqEnd])
+	channelTypeStr := "2"
+	if m.ChannelType == 1 {
+		channelTypeStr = "1"
+	}
+	props = append(props,
+		wire.Property{ID: wire.UserProperty, Text: "wk.message_id", Value: numStr[:idEnd]},
+		wire.Property{ID: wire.UserProperty, Text: "wk.message_seq", Value: numStr[idEnd:]},
+		wire.Property{ID: wire.UserProperty, Text: "wk.from_uid", Value: m.FromUID},
+		wire.Property{ID: wire.UserProperty, Text: "wk.channel_id", Value: m.ChannelID},
+		wire.Property{ID: wire.UserProperty, Text: "wk.channel_type", Value: channelTypeStr},
+		wire.Property{ID: wire.UserProperty, Text: clientMessageProperty, Value: m.ClientMsgNo},
+	)
+	if subscriptionID > 0 {
+		props = append(props, wire.Property{ID: wire.SubscriptionIdentifier, Number: subscriptionID})
+	}
+	return &wire.Publish{Topic: topic, QoS: qos, Payload: bytes.Clone(m.Payload), Properties: props}, nil
 }
