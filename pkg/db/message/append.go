@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
@@ -95,7 +96,8 @@ func (l *ChannelLog) walkAppendRowsLocked(ctx context.Context, records []Record,
 	}
 	seen := newAppendValidationSeen(len(records))
 	cache := l.appendKeyCache
-	scratch := appendValidationScratch{}
+	scratch := acquireAppendValidationScratch()
+	defer releaseAppendValidationScratch(scratch)
 	lastSeq := baseSeq - 1
 	defaultServerTimestampMS := time.Now().UnixMilli()
 	for i, record := range records {
@@ -104,7 +106,7 @@ func (l *ChannelLog) walkAppendRowsLocked(ctx context.Context, records []Record,
 		}
 		seq := baseSeq + uint64(i)
 		row := normalizeMessageRow(l.recordToRow(seq, record, defaultServerTimestampMS))
-		if err := l.validateAppendRow(ctx, row, &seen, opts.Mode, cache, &scratch); err != nil {
+		if err := l.validateAppendRow(ctx, row, &seen, opts.Mode, cache, scratch); err != nil {
 			return AppendResult{}, err
 		}
 		if onRow != nil {
@@ -285,9 +287,51 @@ func (s *appendValidationSeen) rememberIdempotencyKey(key IdempotencyKey) bool {
 	return false
 }
 
+const maxPooledValidationKeyCap = 4096
+
 type appendValidationScratch struct {
 	globalMessageIDKey  []byte
 	idempotencyIndexKey []byte
+	globalIDBuf         [32]byte
+	idempBuf            [256]byte
+}
+
+var appendValidationScratchPool = sync.Pool{
+	New: func() any {
+		return &appendValidationScratch{}
+	},
+}
+
+func acquireAppendValidationScratch() *appendValidationScratch {
+	s := appendValidationScratchPool.Get().(*appendValidationScratch)
+	if s.globalMessageIDKey == nil {
+		s.globalMessageIDKey = s.globalIDBuf[:0]
+	} else {
+		s.globalMessageIDKey = s.globalMessageIDKey[:0]
+	}
+	if s.idempotencyIndexKey == nil {
+		s.idempotencyIndexKey = s.idempBuf[:0]
+	} else {
+		s.idempotencyIndexKey = s.idempotencyIndexKey[:0]
+	}
+	return s
+}
+
+func releaseAppendValidationScratch(s *appendValidationScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.globalMessageIDKey) > maxPooledValidationKeyCap {
+		s.globalMessageIDKey = s.globalIDBuf[:0]
+	} else if s.globalMessageIDKey != nil {
+		s.globalMessageIDKey = s.globalMessageIDKey[:0]
+	}
+	if cap(s.idempotencyIndexKey) > maxPooledValidationKeyCap {
+		s.idempotencyIndexKey = s.idempBuf[:0]
+	} else if s.idempotencyIndexKey != nil {
+		s.idempotencyIndexKey = s.idempotencyIndexKey[:0]
+	}
+	appendValidationScratchPool.Put(s)
 }
 
 func (l *ChannelLog) validateAppendRow(ctx context.Context, row messageRow, seen *appendValidationSeen, mode AppendMode, cache *appendKeyCache, scratch *appendValidationScratch) error {
@@ -298,6 +342,9 @@ func (l *ChannelLog) validateAppendRow(ctx context.Context, row messageRow, seen
 		return fmt.Errorf("%w: duplicate message id %d", dberrors.ErrConflict, row.MessageID)
 	}
 	if mode == AppendStrict {
+		if scratch.globalMessageIDKey == nil {
+			scratch.globalMessageIDKey = scratch.globalIDBuf[:0]
+		}
 		scratch.globalMessageIDKey = cache.globalMessageIDIndexKeyTo(scratch.globalMessageIDKey, row.MessageID)
 		channelKey, existingSeq, ok, err := l.lookupGlobalMessageIDByKey(ctx, scratch.globalMessageIDKey)
 		if err != nil {
@@ -339,6 +386,9 @@ func (l *ChannelLog) validateAppendRow(ctx context.Context, row messageRow, seen
 			return fmt.Errorf("%w: Will identity already stored at seq %d", dberrors.ErrConflict, hit.MessageSeq)
 		}
 		return nil
+	}
+	if scratch.idempotencyIndexKey == nil {
+		scratch.idempotencyIndexKey = scratch.idempBuf[:0]
 	}
 	scratch.idempotencyIndexKey = cache.idempotencyIndexKeyTo(scratch.idempotencyIndexKey, key.FromUID, key.ClientMsgNo)
 	if mode == AppendTrustedContiguous {

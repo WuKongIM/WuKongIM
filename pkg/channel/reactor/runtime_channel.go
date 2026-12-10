@@ -622,7 +622,7 @@ func resetFollowerStopLifecycle(rc *runtimeChannel) {
 
 func (r *Reactor) handleCheckState(event Event) {
 	_, err := r.lookupLoadedChannel(event.Key)
-	event.Future.Complete(Result{Err: err})
+	event.Future.CompleteErr(err)
 }
 
 func (r *Reactor) handleApplyMetaToPending(event Event, rc *runtimeChannel) {

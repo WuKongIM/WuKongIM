@@ -249,11 +249,12 @@ func (r *Reactor) failQueuedEvents(err error) []detachedStoreHandle {
 	}
 	var stores []detachedStoreHandle
 	for {
-		events := r.mailbox.Drain(defaultReactorDrain)
+		events := r.mailbox.DrainInto(r.drainBuf[:0], defaultReactorDrain)
 		if len(events) == 0 {
 			return stores
 		}
-		for _, event := range events {
+		for i := range events {
+			event := events[i]
 			if event.Kind == EventWorkerResult && event.Worker.StoreLoad != nil && event.Worker.StoreLoad.Store != nil {
 				stores = append(stores, detachedStoreHandle{
 					key:        event.Worker.Fence.ChannelKey,
@@ -262,9 +263,11 @@ func (r *Reactor) failQueuedEvents(err error) []detachedStoreHandle {
 				})
 			}
 			if event.Future != nil {
-				event.Future.Complete(Result{Err: err})
+				event.Future.CompleteErr(err)
 			}
+			events[i] = Event{}
 		}
+		r.drainBuf = events[:0]
 	}
 }
 
@@ -272,7 +275,7 @@ func (r *Reactor) handleCancelWaiter(event Event) {
 	rc, err := r.lookupLoadedChannel(event.Key)
 	if err != nil {
 		if event.Future != nil {
-			event.Future.Complete(Result{})
+			event.Future.CompleteErr(nil)
 		}
 		return
 	}
@@ -284,6 +287,6 @@ func (r *Reactor) handleCancelWaiter(event Event) {
 	r.cancelPullWaiter(rc, event.CancelOp, cancelErr)
 	r.cancelLookupWaiter(rc, event.CancelOp, cancelErr)
 	if event.Future != nil {
-		event.Future.Complete(Result{})
+		event.Future.CompleteErr(nil)
 	}
 }

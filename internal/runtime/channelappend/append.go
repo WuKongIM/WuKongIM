@@ -111,8 +111,12 @@ func (e appendEffect) run(runtimeCtx context.Context, ports appendPorts) appendC
 
 	active, inactive := activeAppendItems(e.items)
 	active, stale := activeDirectoryAppendItems(e.target, active)
-	inactive = append(inactive, stale...)
-	completion.items = append(completion.items, inactive...)
+	if len(stale) > 0 {
+		inactive = append(inactive, stale...)
+	}
+	if len(inactive) > 0 {
+		completion.items = inactive
+	}
 	if len(active) == 0 {
 		return completion
 	}
@@ -143,12 +147,22 @@ func (e appendEffect) run(runtimeCtx context.Context, ports appendPorts) appendC
 	if err != nil {
 		unique, retryDur, recovery := appendBatchErrorCompletionsOrRecoveriesAndRetry(runtimeCtx, e.target, batch.items, err, ports, phaseObserver)
 		completion.duration += retryDur
-		completion.items = append(completion.items, batch.expandCompletions(unique)...)
+		expanded := batch.expandCompletions(unique)
+		if len(completion.items) == 0 {
+			completion.items = expanded
+		} else {
+			completion.items = append(completion.items, expanded...)
+		}
 		observeIdempotencyRecovery(ports.observer, recovery)
 		effectResult = appendCompletionsResultClass(completion.items)
 		return completion
 	}
-	completion.items = append(completion.items, batch.expandCompletions(appendResultCompletions(batch.items, res))...)
+	expanded := batch.expandCompletions(appendResultCompletions(batch.items, res))
+	if len(completion.items) == 0 {
+		completion.items = expanded
+	} else {
+		completion.items = append(completion.items, expanded...)
+	}
 	effectResult = appendCompletionsResultClass(completion.items)
 	return completion
 }

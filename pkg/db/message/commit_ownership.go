@@ -6,7 +6,14 @@ import (
 	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 )
+
+type commitStorageReservation struct {
+	entry   *channelEntry
+	charges []mqttStorageCharge
+	bytes   uint64
+}
 
 // commitOwnership owns canonical locks and background pins after commit admission begins.
 type commitOwnership struct {
@@ -20,12 +27,17 @@ type commitOwnership struct {
 	singleAppendLock [1]*channelEntry
 	// singleCheckpointLock avoids a separate checkpointLocks slice allocation for single-channel commits.
 	singleCheckpointLock [1]*channelEntry
+	// singleMutation avoids a separate mutations slice allocation for single-channel commits.
+	singleMutation [1]preparedCommitMutation
 	// pins keep canonical entries alive until commit terminalization.
 	pins []*channelEntry
 	// appendLocks are transferred from preparation to the commit finalizer.
 	appendLocks []*channelEntry
 	// checkpointLocks are optional locks transferred with apply requests.
 	checkpointLocks []*channelEntry
+	// mutations and reservations stay owned until commit Build/Publish complete.
+	mutations    []preparedCommitMutation
+	reservations []commitStorageReservation
 }
 
 func newSingleCommitOwnership(registry *channelRegistry, entry *channelEntry, checkpointLocked bool) (*commitOwnership, error) {
@@ -84,6 +96,44 @@ func newCommitOwnershipWithPins(registry *channelRegistry, pinEntries, appendLoc
 	return ownership, nil
 }
 
+func (o *commitOwnership) buildRows(batch *engine.Batch) error {
+	for i := range o.mutations {
+		mutation := &o.mutations[i]
+		var checkpoint *Checkpoint
+		if mutation.hasCheckpoint {
+			checkpoint = &mutation.checkpoint
+		}
+		if err := mutation.entry.stageCommitRows(batch, mutation.rows, checkpoint, mutation.point, mutation.proposals, mutation.entries, ^uint64(0)); err != nil {
+			return err
+		}
+		if err := mutation.entry.stageMQTTStorageConsumption(batch, mutation.proposals); err != nil {
+			return err
+		}
+		if mutation.promise != nil {
+			if err := mutation.entry.stageAuthorityPromise(batch, *mutation.promise); err != nil {
+				return err
+			}
+		}
+	}
+	for _, r := range o.reservations {
+		if err := stageMQTTStorageCharges(batch, r.entry.key, r.charges); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (o *commitOwnership) publishRows() error {
+	for i := range o.mutations {
+		mutation := &o.mutations[i]
+		mutation.entry.publishCommittedRows(mutation.rows, mutation.nextLEO, mutation.proposals, mutation.entries)
+		if mutation.promise != nil {
+			mutation.entry.publishAuthorityPromiseLocked(*mutation.promise)
+		}
+	}
+	return nil
+}
+
 func (o *commitOwnership) finalize() {
 	if o == nil {
 		return
@@ -98,6 +148,9 @@ func (o *commitOwnership) finalize() {
 		for i := len(o.pins) - 1; i >= 0; i-- {
 			o.registry.releasePin(o.pins[i])
 		}
+		o.mutations = nil
+		o.reservations = nil
+		o.singleMutation[0] = preparedCommitMutation{}
 	})
 }
 
@@ -113,6 +166,42 @@ func preparedCommitEntries(prepared []preparedCommitRows) (appendEntries, checkp
 			return entries, entries, false
 		}
 		return entries, nil, false
+	}
+	// Fast path: callers like storeAppendBatchOwner already emit entries in
+	// strictly increasing key order, avoiding dedup maps and re-sorting.
+	sortedUnique := true
+	checkpointCount := 0
+	var prevKey ChannelKey
+	for i := range prepared {
+		item := &prepared[i]
+		if item.store == nil || item.store.log == nil || item.store.log.channelEntry == nil {
+			sortedUnique = false
+			break
+		}
+		entry := item.store.log.channelEntry
+		if i > 0 && entry.key <= prevKey {
+			sortedUnique = false
+			break
+		}
+		prevKey = entry.key
+		if item.checkpointLocked || item.hasCheckpoint {
+			checkpointCount++
+		}
+	}
+	if sortedUnique {
+		appendEntries = make([]*channelEntry, len(prepared))
+		if checkpointCount > 0 {
+			checkpointEntries = make([]*channelEntry, 0, checkpointCount)
+		}
+		for i := range prepared {
+			item := &prepared[i]
+			entry := item.store.log.channelEntry
+			appendEntries[i] = entry
+			if item.checkpointLocked || item.hasCheckpoint {
+				checkpointEntries = append(checkpointEntries, entry)
+			}
+		}
+		return appendEntries, checkpointEntries, false
 	}
 	if len(prepared) <= 16 {
 		appendEntries = make([]*channelEntry, 0, len(prepared))

@@ -256,7 +256,7 @@ func (r *Reactor) completeReplies(rc *runtimeChannel, replies []machine.Reply, i
 					batch.Items = []ch.AppendBatchItemResult{reply.Append}
 				}
 				r.observeAppendComplete(rc, reply.OpID, reply.Err)
-				future.Complete(Result{AppendBatch: batch, Err: reply.Err})
+				future.CompleteAppendBatch(batch, reply.Err)
 				completed++
 			}
 		}
@@ -268,5 +268,12 @@ func (r *Reactor) completeAppendFuture(rc *runtimeChannel, opID ch.OpID, future 
 	r.observeAppendComplete(rc, opID, result.Err)
 	if future != nil {
 		future.Complete(result)
+	}
+}
+
+func (r *Reactor) completeAppendErr(rc *runtimeChannel, opID ch.OpID, future *Future, err error) {
+	r.observeAppendComplete(rc, opID, err)
+	if future != nil {
+		future.CompleteErr(err)
 	}
 }

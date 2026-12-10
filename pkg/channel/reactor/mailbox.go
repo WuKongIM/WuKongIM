@@ -75,7 +75,7 @@ func (m *Mailbox) submitWithResult(priority Priority, event Event) (mailboxSubmi
 		if priority == PriorityLow {
 			// Low-priority tick work is droppable/coalesced; complete futures on drop so direct callers cannot hang.
 			if event.Future != nil {
-				event.Future.Complete(Result{})
+				event.Future.CompleteErr(nil)
 			}
 			return mailboxSubmitCoalesced, nil
 		}

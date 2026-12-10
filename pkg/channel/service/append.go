@@ -71,22 +71,22 @@ func (c *cluster) appendBatch(ctx context.Context, req ch.AppendBatchRequest, so
 	}
 	started = time.Now()
 	phase = rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelRuntimeFutureWait)
-	result, completed := awaitAppendFuture(ctx, future)
+	batchResult, resErr, completed := awaitAppendBatchFuture(ctx, future)
 	if completed {
 		if phase != nil {
-			if result.Err != nil {
-				phase.End(rpctrace.ResultFor(result.Err))
+			if resErr != nil {
+				phase.End(rpctrace.ResultFor(resErr))
 			} else {
 				// This wait includes reactor/quorum completion, not only storage;
 				// keep its per-item outcomes aligned with the original owners.
-				phase.EndItems(len(result.AppendBatch.Items), func(i int) rpctrace.Result { return rpctrace.ResultFor(result.AppendBatch.Items[i].Err) })
+				phase.EndItems(len(batchResult.Items), func(i int) rpctrace.Result { return rpctrace.ResultFor(batchResult.Items[i].Err) })
 			}
 		}
-		c.observeAppendStage("runtime_append_wait", result.Err, time.Since(started))
-		if result.Err != nil {
-			return ch.AppendBatchResult{}, result.Err
+		c.observeAppendStage("runtime_append_wait", resErr, time.Since(started))
+		if resErr != nil {
+			return ch.AppendBatchResult{}, resErr
 		}
-		return result.AppendBatch, nil
+		return batchResult, nil
 	}
 	if phase != nil {
 		phase.End(rpctrace.ResultFor(ctx.Err()))
@@ -95,6 +95,28 @@ func (c *cluster) appendBatch(ctx context.Context, req ch.AppendBatchRequest, so
 	// Cancellation after mailbox admission is cooperative; durable writes already started are not cancelled.
 	c.cancelAppendObservation(key, opID, future, ctx.Err())
 	return ch.AppendBatchResult{}, ctx.Err()
+}
+
+func awaitAppendBatchFuture(ctx context.Context, future *reactor.Future) (ch.AppendBatchResult, error, bool) {
+	select {
+	case <-future.Done():
+		res, err := future.AppendBatchResult()
+		return res, err, true
+	default:
+	}
+	select {
+	case <-future.Done():
+		res, err := future.AppendBatchResult()
+		return res, err, true
+	case <-ctx.Done():
+		select {
+		case <-future.Done():
+			res, err := future.AppendBatchResult()
+			return res, err, true
+		default:
+			return ch.AppendBatchResult{}, nil, false
+		}
+	}
 }
 
 func awaitAppendFuture(ctx context.Context, future *reactor.Future) (reactor.Result, bool) {
@@ -143,6 +165,6 @@ func (c *cluster) cancelAppendObservation(key ch.ChannelKey, opID ch.OpID, futur
 		cleanupCancel()
 	}
 	if err != nil {
-		future.Complete(reactor.Result{Err: cancelErr})
+		future.CompleteErr(cancelErr)
 	}
 }

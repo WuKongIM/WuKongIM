@@ -158,6 +158,8 @@ func (q *appendQueue) shouldFlush(now time.Time) bool {
 	return !q.flushDue.IsZero() && !now.Before(q.flushDue)
 }
 
+const maxRetainedPendingCap = 64
+
 func (q *appendQueue) popBatch(batchOpID ch.OpID, state *machine.ChannelState) appendBatch {
 	if q == nil || len(q.pending) == 0 {
 		return appendBatch{batchOpID: batchOpID, fence: appendQueueFence(batchOpID, state)}
@@ -173,7 +175,19 @@ func (q *appendQueue) popBatch(batchOpID ch.OpID, state *machine.ChannelState) a
 	for _, req := range requests {
 		batch.records = append(batch.records, req.records...)
 	}
-	q.pending = append([]appendRequest(nil), q.pending[take:]...)
+	if take == len(q.pending) {
+		clear(q.pending)
+		if cap(q.pending) <= maxRetainedPendingCap {
+			q.pending = q.pending[:0]
+		} else {
+			q.pending = nil
+		}
+	} else {
+		rem := len(q.pending) - take
+		copy(q.pending[:rem], q.pending[take:])
+		clear(q.pending[rem:])
+		q.pending = q.pending[:rem]
+	}
 	q.storeBlocked = true
 	q.recount()
 	return batch
@@ -187,8 +201,19 @@ func (q *appendQueue) popProposal(batchOpID ch.OpID, state *machine.ChannelState
 		return appendBatch{batchOpID: batchOpID, fence: appendQueueFence(batchOpID, state)}
 	}
 	request := q.pending[0]
-	q.pending[0] = appendRequest{}
-	q.pending = q.pending[1:]
+	if len(q.pending) == 1 {
+		q.pending[0] = appendRequest{}
+		if cap(q.pending) <= maxRetainedPendingCap {
+			q.pending = q.pending[:0]
+		} else {
+			q.pending = nil
+		}
+	} else {
+		copy(q.pending, q.pending[1:])
+		last := len(q.pending) - 1
+		q.pending[last] = appendRequest{}
+		q.pending = q.pending[:last]
+	}
 	q.storeBlocked = true
 	q.recount()
 	if len(q.pending) > 0 {
@@ -246,7 +271,7 @@ func (q *appendQueue) failAll(err error) {
 	}
 	for _, req := range q.pending {
 		if req.future != nil {
-			req.future.Complete(Result{Err: err})
+			req.future.CompleteErr(err)
 		}
 	}
 	q.pending = nil
