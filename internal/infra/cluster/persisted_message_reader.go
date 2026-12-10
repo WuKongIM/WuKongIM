@@ -35,18 +35,37 @@ func (r *PersistedMessageReader) ReadPersistedMessages(ctx context.Context, quer
 	}
 	_, ownedNode := r.node.(*pkgcluster.Node)
 	results := make([]message.MessageScanResult, len(batch))
+	totalMsgs := 0
+	for i := range batch {
+		if batch[i].Err == nil {
+			totalMsgs += len(batch[i].Read.Messages)
+		}
+	}
+	var msgSlab []message.SyncedMessage
+	if totalMsgs > 0 {
+		msgSlab = make([]message.SyncedMessage, totalMsgs)
+	}
+	slabPos := 0
 	for i, item := range batch {
 		results[i].Err = mapAppendError(item.Err)
 		if item.Err != nil {
 			continue
 		}
-		if ownedNode {
-			results[i].Messages = ownedMessagesFromChannel(item.Read.Messages)
+		n := len(item.Read.Messages)
+		if n == 0 {
+			results[i].Messages = []message.SyncedMessage{}
 		} else {
-			results[i].Messages = committedMessagesFromChannel(item.Read.Messages)
+			dst := msgSlab[slabPos : slabPos+n : slabPos+n]
+			slabPos += n
+			if ownedNode {
+				copyOwnedMessagesFromChannel(dst, item.Read.Messages)
+			} else {
+				copyCommittedMessagesFromChannel(dst, item.Read.Messages)
+			}
+			results[i].Messages = dst
 		}
 		// A short byte-limited scan is not proof that the requested range ended.
-		if len(item.Read.Messages) > 0 {
+		if n > 0 {
 			q := queries[i]
 			if q.Reverse {
 				results[i].HasMore = item.Read.NextSeq >= max(uint64(1), q.MinSeq)

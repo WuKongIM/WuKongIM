@@ -34,27 +34,88 @@ func (s *MessageMembershipStore) GetUserChannelMemberships(ctx context.Context, 
 		return results, nil
 	}
 	keys := make([]metadb.ChannelKey, len(ids))
-	positions := make(map[metadb.ChannelKey][]int, len(ids))
 	for i, id := range ids {
 		keys[i] = metadb.ChannelKey{ChannelID: id.ID, ChannelType: int64(id.Type)}
-		positions[keys[i]] = append(positions[keys[i]], i)
 	}
 	rows, err := batch.GetUserChannelMemberships(ctx, uid, keys)
 	if err != nil {
 		return nil, err
 	}
+	// Fast path: when every requested unique channel returned in input order
+	// (standard conversation sync), avoid allocating the key-position map.
+	if len(rows) == len(ids) && membershipBatchRowsAlignedAndUnique(uid, ids, rows) {
+		for i, row := range rows {
+			results[i] = messageusecase.SyncMembershipReadResult{Membership: row, Found: true}
+		}
+		return results, nil
+	}
+	firstPos := make(map[metadb.ChannelKey]int, len(ids))
+	var dupPos map[metadb.ChannelKey][]int
+	for i, key := range keys {
+		if _, exists := firstPos[key]; !exists {
+			firstPos[key] = i
+		} else {
+			if dupPos == nil {
+				dupPos = make(map[metadb.ChannelKey][]int, 4)
+			}
+			dupPos[key] = append(dupPos[key], i)
+		}
+	}
 	for _, row := range rows {
 		key := metadb.ChannelKey{ChannelID: row.ChannelID, ChannelType: row.ChannelType}
-		indexes, ok := positions[key]
+		first, ok := firstPos[key]
 		if !ok || row.UID != uid {
 			return nil, messageusecase.ErrSyncBatchResultMismatch
 		}
-		for _, i := range indexes {
-			results[i] = messageusecase.SyncMembershipReadResult{Membership: row, Found: true}
+		results[first] = messageusecase.SyncMembershipReadResult{Membership: row, Found: true}
+		if dupPos != nil {
+			for _, i := range dupPos[key] {
+				results[i] = messageusecase.SyncMembershipReadResult{Membership: row, Found: true}
+			}
 		}
-		delete(positions, key)
+		delete(firstPos, key)
 	}
 	return results, nil
+}
+
+func membershipBatchRowsAlignedAndUnique(uid string, ids []messageusecase.ChannelID, rows []metadb.UserChannelMembership) bool {
+	if len(ids) > 256 {
+		return false
+	}
+	var seen [512]uint16
+	for i, id := range ids {
+		row := rows[i]
+		if row.UID != uid || row.ChannelID != id.ID || row.ChannelType != int64(id.Type) {
+			return false
+		}
+		h := hashSyncChannelID(id) & uint64(len(seen)-1)
+		for {
+			slot := seen[h]
+			if slot == 0 {
+				seen[h] = uint16(i + 1)
+				break
+			}
+			if ids[slot-1] == id {
+				return false
+			}
+			h = (h + 1) & uint64(len(seen)-1)
+		}
+	}
+	return true
+}
+
+func hashSyncChannelID(id messageusecase.ChannelID) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64) ^ uint64(id.Type)
+	h *= prime64
+	for i := 0; i < len(id.ID); i++ {
+		h ^= uint64(id.ID[i])
+		h *= prime64
+	}
+	return h
 }
 
 // GetChannelsForMessagePull reuses Slot-grouped raw metadata reads, bypassing

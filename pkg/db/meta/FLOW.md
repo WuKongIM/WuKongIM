@@ -27,7 +27,9 @@ It does not own product business policy or expose engine-specific APIs.
    `user_channel_membership` by `(uid, activated_at desc, channel_id,
    channel_type)` using encoded string order (length before bytes), and
    returns the complete cursor and `done` flag. Legacy response string sorting
-   is a usecase concern, not this cursor index order.
+   is a usecase concern, not this cursor index order. Exact multi-key
+   `GetUserChannelMemberships` batches share one snapshot and prefix-bounded
+   iterator while preserving deduplicated input discovery order.
 3. Snapshot and restore cover registered row, index, and system spans; restore
    installs isolated portable metadata, replays ordered Slot FSM commands, and
    verifies canonical digests.

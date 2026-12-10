@@ -41,7 +41,7 @@ func (s *Server) handleConversationSyncLegacy(c *gin.Context) {
 	succeeded := false
 	defer func() { timer.finish(c, "handler", handlerStart, succeeded) }()
 	var req conversationSyncLegacyRequest
-	if !bindJSON(c, &req) {
+	if !bindConversationSyncLegacyRequest(c, &req) {
 		return
 	}
 	if strings.TrimSpace(req.UID) == "" {

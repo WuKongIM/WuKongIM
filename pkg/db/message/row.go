@@ -65,8 +65,20 @@ func normalizeMessageRow(row messageRow) messageRow {
 
 func hashPayload(payload []byte) uint64 {
 	hash := uint64(fnv64aOffset)
-	for _, b := range payload {
-		hash ^= uint64(b)
+	i := 0
+	for n := len(payload) - 7; i < n; i += 8 {
+		_ = payload[i+7]
+		hash = (hash ^ uint64(payload[i])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+1])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+2])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+3])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+4])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+5])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+6])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+7])) * fnv64aPrime
+	}
+	for ; i < len(payload); i++ {
+		hash ^= uint64(payload[i])
 		hash *= fnv64aPrime
 	}
 	return hash

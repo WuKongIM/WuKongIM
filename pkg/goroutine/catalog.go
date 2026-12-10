@@ -128,6 +128,7 @@ const (
 	TaskClusterMetaCreateBatch           TaskID = "cluster/meta_create_batch"
 	TaskClusterMQTTCopy                  TaskID = "cluster/mqtt_copy"
 	TaskClusterColdReadActivation        TaskID = "cluster/conversation_cold_read_activation"
+	TaskClusterChannelReadFanout         TaskID = "cluster/channel_read_fanout"
 	TaskControllerRaftRun                TaskID = "controller/raft_run"
 	TaskControllerRaftApply              TaskID = "controller/raft_apply_scheduler"
 	TaskControllerRefresh                TaskID = "controller/refresh_loop"
@@ -256,6 +257,7 @@ var defaultTaskCatalog = []TaskSpec{
 	{ID: TaskClusterMetaCreateBatch, Module: ModuleCluster, Name: "meta_create_batch", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskClusterMQTTCopy, Module: ModuleCluster, Name: "mqtt_copy", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskClusterColdReadActivation, Module: ModuleCluster, Name: "conversation_cold_read_activation", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRepanic},
+	{ID: TaskClusterChannelReadFanout, Module: ModuleCluster, Name: "channel_read_fanout", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskControllerRaftRun, Module: ModuleController, Name: "raft_run", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskControllerRaftApply, Module: ModuleController, Name: "raft_apply_scheduler", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskControllerRefresh, Module: ModuleController, Name: "refresh_loop", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},

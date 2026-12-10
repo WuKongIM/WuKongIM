@@ -91,11 +91,12 @@ bench or debug request
   post-commit effects directly.
 - `/conversation/list` exposes persisted previews with whole-page errors and
   no unresolved array. The former `/conversation/retry` route is removed.
-- Conversation-list and legacy `/conversation/sync` serialization encode usecase
-  results directly into bounded size-classed pooled JSON buffers (`<= 2 MiB`
-  retained) synchronously through the existing response writer/restore fence,
-  borrowing usecase-owned immutable payloads without intermediate DTO/payload
-  copies or retaining buffers after `Write`.
+- Conversation-list and legacy `/conversation/sync` requests decode small
+  ASCII JSON bodies via a bounded pooled parser with strict `encoding/json`
+  fallback, and serialize usecase results directly into bounded size-classed
+  pooled JSON buffers (`<= 2 MiB` retained) synchronously through the existing
+  response writer/restore fence, borrowing usecase-owned immutable payloads
+  without intermediate DTO/payload copies or retaining buffers after `Write`.
 - `/conversation/sync` preserves the old raw-array envelope and person-channel
   projection, including system-UID hiding and full stream-event fields. Its
   business pagination, filters, cursor floors, and whole-request failure policy

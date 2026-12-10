@@ -187,7 +187,11 @@ func encodeMembershipRPCRequest(req membershipRPCRequest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	dst := make([]byte, 0, len(membershipRPCRequestMagic)+len(req.UID)+len(req.ChannelID)+64)
+	est := len(membershipRPCRequestMagic) + len(req.UID) + len(req.ChannelID) + 64
+	if req.Op == membershipRPCGetBatch {
+		est += len(req.Keys) * 28
+	}
+	dst := make([]byte, 0, est)
 	dst = append(dst, membershipRPCRequestMagic[:]...)
 	dst = append(dst, op)
 	dst = runtimeMetaAppendUvarint(dst, req.SlotID)
@@ -254,14 +258,28 @@ func decodeMembershipRPCRequest(body []byte) (membershipRPCRequest, error) {
 			return membershipRPCRequest{}, fmt.Errorf("metastore: invalid membership batch count %d", count)
 		}
 		req.Keys = make([]metadb.ChannelKey, int(count))
+		var (
+			patchStack    [64]wireStringPatch
+			patches       = patchStack[:0]
+			totalStrBytes int
+		)
 		for i := range req.Keys {
-			if req.Keys[i].ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+			matched, start, end, next, err := runtimeMetaReadStringSpan(body, offset, "")
+			if err != nil {
 				return membershipRPCRequest{}, err
+			}
+			offset = next
+			if start < end {
+				patches = append(patches, wireStringPatch{dst: &req.Keys[i].ChannelID, start: start, end: end})
+				totalStrBytes += end - start
+			} else {
+				req.Keys[i].ChannelID = matched
 			}
 			if req.Keys[i].ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
 				return membershipRPCRequest{}, err
 			}
 		}
+		materializeWireStringPatches(body, patches, totalStrBytes)
 		if err = validateMembershipBatch(req.UID, req.Keys); err != nil {
 			return membershipRPCRequest{}, err
 		}
@@ -276,7 +294,8 @@ func encodeMembershipRPCResponse(resp membershipRPCResponse) ([]byte, error) {
 	if len(resp.Memberships) > membershipRPCMaxRows || len(resp.CMDMemberships) > membershipRPCMaxRows {
 		return nil, fmt.Errorf("metastore: membership response exceeds %d rows", membershipRPCMaxRows)
 	}
-	dst := make([]byte, 0, len(membershipRPCResponseMagic)+128)
+	est := len(membershipRPCResponseMagic) + 128 + len(resp.Memberships)*64 + len(resp.CMDMemberships)*48
+	dst := make([]byte, 0, est)
 	hasVisibility := resp.Membership != nil && resp.Membership.ConversationHiddenThroughSeq != 0
 	for _, row := range resp.Memberships {
 		hasVisibility = hasVisibility || row.ConversationHiddenThroughSeq != 0
@@ -479,14 +498,59 @@ func readOrdinaryMembershipsWithHint(body []byte, offset int, expectedUID string
 	rows := make([]metadb.UserChannelMembership, int(count))
 	offset = next
 	uidHint := expectedUID
+	var (
+		patchStack    [128]wireStringPatch
+		patches       = patchStack[:0]
+		totalStrBytes int
+	)
 	for index := range rows {
-		if rows[index], offset, err = readOrdinaryMembershipWithHint(body, offset, uidHint); err != nil {
+		row := &rows[index]
+		if row.UID, offset, err = runtimeMetaReadStringMatch(body, offset, uidHint); err != nil {
 			return nil, offset, err
 		}
-		if rows[index].UID != "" {
-			uidHint = rows[index].UID
+		if row.UID != "" {
+			uidHint = row.UID
+		}
+		matched, start, end, nextPos, err := runtimeMetaReadStringSpan(body, offset, "")
+		if err != nil {
+			return nil, offset, err
+		}
+		offset = nextPos
+		if start < end {
+			patches = append(patches, wireStringPatch{dst: &row.ChannelID, start: start, end: end})
+			totalStrBytes += end - start
+		} else {
+			row.ChannelID = matched
+		}
+		if row.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+			return nil, offset, err
+		}
+		if row.JoinSeq, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+			return nil, offset, err
+		}
+		if row.ReadSeq, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+			return nil, offset, err
+		}
+		if row.DeletedToSeq, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+			return nil, offset, err
+		}
+		if row.ActivatedAt, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+			return nil, offset, err
+		}
+		if row.Tombstone, offset, err = runtimeMetaReadBool(body, offset); err != nil {
+			return nil, offset, err
+		}
+		if row.TombstoneAt, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+			return nil, offset, err
+		}
+		if row.SourceVersion, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+			return nil, offset, err
+		}
+		if row.UpdatedAt, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+			return nil, offset, err
 		}
 	}
+	materializeWireStringPatches(body, patches, totalStrBytes)
 	return rows, offset, nil
 }
 

@@ -51,7 +51,9 @@ closure, dependency order, and restart policy.
 - Transport shutdown has one dynamic owner per client/server; caller deadline expiry retains request, late dial, connection, executor and observer responsibility until a later join succeeds.
 - Presence recovery uses one dynamic re-panic identity for bounded on-demand workers; the usecase closes admission and joins owners before cluster shutdown.
 - Cold conversation reads activate runtime metadata through one bounded Cluster
-  burst identity instead of untracked request-scoped workers.
+  burst identity instead of untracked request-scoped workers. Multi-leader
+  Channel head/message read fanout uses `cluster/channel_read_fanout` with at
+  most eight joined burst workers per batch.
 - MQTT shared-copy confirmation uses a Cluster burst identity, at most four joined
   workers per admitted coordinator, and separate no-queue receiver admission.
 - MQTT replay coverage confirmation uses a separate MQTT burst identity, with

@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"io"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -452,21 +453,73 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 	}
 	scratch.keyArena = keyArena
 
-	budgetExceeded, err := f.engine.ReadPersistedMessagesBatch(ctx, items, maxBatchBytes, outcomes, func(index int, msg channel.Message) {
-		if out[index].Messages == nil {
-			capHint := 16
-			if limit := reqs[index].Request.Limit; limit > 0 && limit < capHint {
-				capHint = limit
-			}
-			out[index].Messages = make([]ch.Message, 0, capHint)
+	type itemMsgRange struct {
+		start int
+		end   int
+		set   bool
+	}
+	type cmnRef struct {
+		flatIdx int
+		off     int
+		end     int
+	}
+	var (
+		rangesBuf [persistedBatchPoolMaxItems]itemMsgRange
+		ranges    []itemMsgRange
+		cmnBuf    strings.Builder
+		cmnRefs   []cmnRef
+	)
+	if len(reqs) <= len(rangesBuf) {
+		ranges = rangesBuf[:len(reqs)]
+	} else {
+		ranges = make([]itemMsgRange, len(reqs))
+	}
+	estMsgs := 0
+	for i := range reqs {
+		l := reqs[i].Request.Limit
+		if l <= 0 {
+			l = 4
+		} else if l > 8 {
+			l = 8
 		}
-		out[index].Messages = append(out[index].Messages, fromOwnedDBMessage(msg))
+		estMsgs += l
+	}
+	if estMsgs > 512 {
+		estMsgs = 512
+	}
+	if estMsgs < 16 {
+		estMsgs = 16
+	}
+	msgSlab := make([]ch.Message, 0, estMsgs)
+	cmnRefs = make([]cmnRef, 0, estMsgs)
+	cmnBuf.Grow(estMsgs * 24)
+
+	budgetExceeded, err := f.engine.ReadPersistedMessagesBatchWithCMN(ctx, items, maxBatchBytes, outcomes, func(index int, msg channel.Message, rawCMN []byte) {
+		flatIdx := len(msgSlab)
+		msgSlab = append(msgSlab, fromOwnedDBMessage(msg))
+		r := &ranges[index]
+		if !r.set {
+			r.start = flatIdx
+			r.set = true
+		}
+		r.end = flatIdx + 1
+		if len(rawCMN) > 0 {
+			off := cmnBuf.Len()
+			cmnBuf.Write(rawCMN)
+			cmnRefs = append(cmnRefs, cmnRef{flatIdx: flatIdx, off: off, end: cmnBuf.Len()})
+		}
 	})
 	if err != nil {
 		return false, f.mapError(err)
 	}
 	if budgetExceeded {
 		return true, nil
+	}
+	if len(cmnRefs) > 0 {
+		cmnPool := cmnBuf.String()
+		for _, ref := range cmnRefs {
+			msgSlab[ref.flatIdx].ClientMsgNo = cmnPool[ref.off:ref.end]
+		}
 	}
 	for i := range outcomes {
 		o := &outcomes[i]
@@ -482,7 +535,10 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 			continue
 		}
 		hits[i] = true
-		if o.Scanned && out[i].Messages == nil {
+		if r := ranges[i]; r.set && r.end > r.start {
+			// 3-index full-slice expression isolates each channel's Messages from neighbors in msgSlab.
+			out[i].Messages = msgSlab[r.start:r.end:r.end]
+		} else if o.Scanned {
 			out[i].Messages = []ch.Message{}
 		}
 		out[i].NextSeq = o.NextSeq

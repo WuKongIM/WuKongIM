@@ -223,16 +223,19 @@ func (s *Service) readLocalPersistedBatchDirect(
 		return
 	}
 	isLocalEligible := func(index int) (ch.Meta, bool) {
-		if results[index].Err != nil {
-			return ch.Meta{}, false
-		}
 		var meta ch.Meta
 		if resolvedMetas != nil {
 			meta = resolvedMetas[index]
 		} else {
 			meta = metaResults[index].Meta
 		}
-		return meta, meta.Leader == s.localNode
+		if meta.Leader != s.localNode {
+			return ch.Meta{}, false
+		}
+		if results[index].Err != nil {
+			return ch.Meta{}, false
+		}
+		return meta, true
 	}
 	outcome := "ok"
 	failAllLocal := func(err error) {

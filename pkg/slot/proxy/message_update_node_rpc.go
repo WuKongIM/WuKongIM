@@ -153,7 +153,11 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 	out := nodeMessageUpdateRPCResponse{
 		Groups: make([]nodeMessageUpdateSlotReply, len(groups)),
 	}
-	eligible := make([]slotCheck, 0, len(groups))
+	var eligibleBuf [32]slotCheck
+	eligible := eligibleBuf[:0]
+	if len(groups) > len(eligibleBuf) {
+		eligible = make([]slotCheck, 0, len(groups))
+	}
 	for gi, g := range groups {
 		slot := multiraft.SlotID(g.SlotID)
 		out.Groups[gi].SlotID = g.SlotID
@@ -222,7 +226,13 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 		// Batch all eligible local Slots in one runtime call so outbound Raft
 		// ReadIndex heartbeats coalesce into one frame per follower peer without
 		// spawning per-Slot worker goroutines.
-		slots := make([]multiraft.SlotID, len(eligible))
+		var slotsBuf [32]multiraft.SlotID
+		var slots []multiraft.SlotID
+		if len(eligible) <= len(slotsBuf) {
+			slots = slotsBuf[:len(eligible)]
+		} else {
+			slots = make([]multiraft.SlotID, len(eligible))
+		}
 		for i := range eligible {
 			slots[i] = eligible[i].slot
 		}
@@ -243,14 +253,29 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 		runMessageUpdateWorkers(len(eligible), runBarrier)
 	}
 
-	flatReads := make([]metadb.MessageUpdateRead, 0, totalReads)
-	flatHashSlots := make([]uint16, 0, totalReads)
+	var (
+		flatReadsBuf     [64]metadb.MessageUpdateRead
+		flatHashSlotsBuf [64]uint16
+		flatReads        []metadb.MessageUpdateRead
+		flatHashSlots    []uint16
+	)
+	if totalReads <= len(flatReadsBuf) {
+		flatReads = flatReadsBuf[:0]
+		flatHashSlots = flatHashSlotsBuf[:0]
+	} else {
+		flatReads = make([]metadb.MessageUpdateRead, 0, totalReads)
+		flatHashSlots = make([]uint16, 0, totalReads)
+	}
 	type readySlice struct {
 		checkIndex int
 		start      int
 		count      int
 	}
-	readySlices := make([]readySlice, 0, len(eligible))
+	var readySlicesBuf [32]readySlice
+	readySlices := readySlicesBuf[:0]
+	if len(eligible) > len(readySlicesBuf) {
+		readySlices = make([]readySlice, 0, len(eligible))
+	}
 
 	for i := range eligible {
 		item := &eligible[i]
@@ -565,7 +590,15 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 		remoteBuckets[j+1] = cur
 	}
 
-	allGroups := make([]messageUpdateSlotBatch, len(buckets))
+	var (
+		allGroupsBuf [32]messageUpdateSlotBatch
+		allGroups    []messageUpdateSlotBatch
+	)
+	if len(buckets) <= len(allGroupsBuf) {
+		allGroups = allGroupsBuf[:len(buckets)]
+	} else {
+		allGroups = make([]messageUpdateSlotBatch, len(buckets))
+	}
 	localCursor := 0
 	groupCursor := localCount
 	for bi := range remoteBuckets {
@@ -608,7 +641,11 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 	if localCount > 0 {
 		taskCount++
 	}
-	tasks := make([]messageUpdateNodeTask, 0, taskCount)
+	var tasksBuf [8]messageUpdateNodeTask
+	tasks := tasksBuf[:0]
+	if taskCount > len(tasksBuf) {
+		tasks = make([]messageUpdateNodeTask, 0, taskCount)
+	}
 	if localCount > 0 {
 		tasks = append(tasks, messageUpdateNodeTask{local: true, groups: allGroups[:localCount]})
 	}
@@ -623,18 +660,32 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 		tasks = append(tasks, messageUpdateNodeTask{fallback: true, groups: allGroups[idx : idx+1]})
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	concurrentTasks := len(tasks) > 1
+	cancel := func() {}
+	if concurrentTasks {
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+	}
 
 	var retainedMu sync.Mutex
 	retainedBytes := 0
 	budgetExceeded := false
-	errs := make([]error, len(tasks))
+	var (
+		errsBuf [8]error
+		errs    []error
+	)
+	if len(tasks) <= len(errsBuf) {
+		errs = errsBuf[:len(tasks)]
+	} else {
+		errs = make([]error, len(tasks))
+	}
 
 	applyPages := func(indices []int, pages []metadb.MessageUpdatePage) bool {
 		size := messageUpdatePagesRetainedBytes(pages)
-		retainedMu.Lock()
-		defer retainedMu.Unlock()
+		if concurrentTasks {
+			retainedMu.Lock()
+			defer retainedMu.Unlock()
+		}
 		if retainedBytes+size > metadb.MaxMessageUpdatePageBytes {
 			budgetExceeded = true
 			cancel()
@@ -648,6 +699,16 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 		}
 		return true
 	}
+	markBudgetExceeded := func() {
+		if concurrentTasks {
+			retainedMu.Lock()
+			budgetExceeded = true
+			cancel()
+			retainedMu.Unlock()
+			return
+		}
+		budgetExceeded = true
+	}
 
 	runTask := func(taskIdx int) {
 		task := tasks[taskIdx]
@@ -660,10 +721,7 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 			pages, err := s.readMessageUpdatesSlotFallback(ctx, g.slotID, g.reads, 0, 0)
 			if err != nil {
 				if errors.Is(err, metadb.ErrInvalidArgument) {
-					retainedMu.Lock()
-					budgetExceeded = true
-					cancel()
-					retainedMu.Unlock()
+					markBudgetExceeded()
 					return
 				}
 				errs[taskIdx] = err
@@ -673,7 +731,15 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 			return
 		}
 
-		reqGroups := make([]nodeMessageUpdateSlotRequest, len(task.groups))
+		var (
+			reqGroupsBuf [32]nodeMessageUpdateSlotRequest
+			reqGroups    []nodeMessageUpdateSlotRequest
+		)
+		if len(task.groups) <= len(reqGroupsBuf) {
+			reqGroups = reqGroupsBuf[:len(task.groups)]
+		} else {
+			reqGroups = make([]nodeMessageUpdateSlotRequest, len(task.groups))
+		}
 		for i, g := range task.groups {
 			reqGroups[i] = nodeMessageUpdateSlotRequest{SlotID: uint64(g.slotID), Reads: g.reads}
 		}
@@ -690,10 +756,7 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 					pages, legacyErr := s.readMessageUpdatesSlotLegacy(ctx, g.slotID, g.reads)
 					if legacyErr != nil {
 						if errors.Is(legacyErr, metadb.ErrInvalidArgument) {
-							retainedMu.Lock()
-							budgetExceeded = true
-							cancel()
-							retainedMu.Unlock()
+							markBudgetExceeded()
 							return
 						}
 						errs[taskIdx] = legacyErr
@@ -712,10 +775,7 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 					pages, fbErr := s.readMessageUpdatesSlotFallback(ctx, g.slotID, g.reads, 0, task.nodeID)
 					if fbErr != nil {
 						if errors.Is(fbErr, metadb.ErrInvalidArgument) {
-							retainedMu.Lock()
-							budgetExceeded = true
-							cancel()
-							retainedMu.Unlock()
+							markBudgetExceeded()
 							return
 						}
 						errs[taskIdx] = fbErr
@@ -734,10 +794,7 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 				return
 			}
 			if errors.Is(err, metadb.ErrInvalidArgument) {
-				retainedMu.Lock()
-				budgetExceeded = true
-				cancel()
-				retainedMu.Unlock()
+				markBudgetExceeded()
 				return
 			}
 			errs[taskIdx] = err
@@ -764,10 +821,7 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 					return
 				}
 			case rpcStatusInvalidArgument:
-				retainedMu.Lock()
-				budgetExceeded = true
-				cancel()
-				retainedMu.Unlock()
+				markBudgetExceeded()
 				return
 			case rpcStatusStaleRoute:
 				errs[taskIdx] = ErrReadStaleRoute
@@ -777,10 +831,7 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 				pages, fbErr := s.readMessageUpdatesSlotFallback(ctx, g.slotID, g.reads, hint, task.nodeID)
 				if fbErr != nil {
 					if errors.Is(fbErr, metadb.ErrInvalidArgument) {
-						retainedMu.Lock()
-						budgetExceeded = true
-						cancel()
-						retainedMu.Unlock()
+						markBudgetExceeded()
 						return
 					}
 					errs[taskIdx] = fbErr
@@ -1029,6 +1080,12 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 	if groupCount > 16 {
 		seenSlots = make(map[uint64]struct{}, groupCount)
 	}
+	var (
+		patchStack    [128]wireStringPatch
+		patches       = patchStack[:0]
+		totalStrBytes int
+		idArena       runtimeUint64Arena
+	)
 	for g := range req.Groups {
 		slotID, next, err := runtimeMetaReadUvarint(body, offset)
 		if err != nil || slotID == 0 {
@@ -1064,8 +1121,16 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 		}
 		reads := make([]metadb.MessageUpdateRead, readCount)
 		for i := range reads {
-			if reads[i].ChannelID, offset, err = runtimeMetaReadString(body, offset); err != nil {
+			matched, start, end, nextPos, err := runtimeMetaReadStringSpan(body, offset, "")
+			if err != nil {
 				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+			}
+			offset = nextPos
+			if start < end {
+				patches = append(patches, wireStringPatch{dst: &reads[i].ChannelID, start: start, end: end})
+				totalStrBytes += end - start
+			} else {
+				reads[i].ChannelID = matched
 			}
 			if reads[i].ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
 				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
@@ -1090,7 +1155,10 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 				if err != nil {
 					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 				}
-				ids := make([]uint64, idCount)
+				if totalTargets+idCount > metadb.MaxMessageUpdatePage {
+					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
+				}
+				ids := idArena.alloc(idCount)
 				for j := range ids {
 					if ids[j], offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
 						return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
@@ -1126,6 +1194,7 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 	if offset != len(body) {
 		return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 	}
+	materializeWireStringPatches(body, patches, totalStrBytes)
 	return req, nil
 }
 

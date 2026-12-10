@@ -141,7 +141,201 @@ func (s *Shard) GetUserChannelMembership(ctx context.Context, uid, channelID str
 	if err := validateUserChannelMembershipIdentity(uid, channelID, channelType); err != nil {
 		return UserChannelMembership{}, false, err
 	}
-	return userChannelMembershipTable.Get(ctx, s, userChannelMembershipPrimaryKey(uid, channelID, channelType))
+	var keyBuf [256]byte
+	key := appendRowPrefix(keyBuf[:0], s.hashSlot, TableIDUserChannelMembership)
+	key = keycodec.AppendString(key, uid)
+	key = keycodec.AppendString(key, channelID)
+	key = keycodec.AppendInt64Ordered(key, channelType)
+	key = keycodec.AppendUint16(key, userChannelMembershipPrimaryFamilyID)
+
+	var (
+		row   UserChannelMembership
+		found bool
+		err   error
+	)
+	decode := func(value []byte) error {
+		var decErr error
+		row, decErr = decodeUserChannelMembershipValue(uid, channelID, channelType, value)
+		return decErr
+	}
+	if s.readSnapshot != nil {
+		found, err = s.readSnapshot.View(key, decode)
+	} else {
+		found, err = s.db.engine.View(key, decode)
+	}
+	if err != nil || !found {
+		return UserChannelMembership{}, false, err
+	}
+	return row, true, nil
+}
+
+// GetUserChannelMemberships reads exact UID-owned channel membership rows under
+// one snapshot and reusable key buffer, deduplicating repeated input keys while
+// preserving input discovery order for found rows.
+func (s *Shard) GetUserChannelMemberships(ctx context.Context, uid string, keys []ChannelKey) ([]UserChannelMembership, error) {
+	if err := s.check(ctx); err != nil {
+		return nil, err
+	}
+	if err := validateUID(uid); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return []UserChannelMembership{}, nil
+	}
+	for _, key := range keys {
+		if key.ChannelType == channelTypeThread {
+			return nil, dberrors.ErrInvalidArgument
+		}
+		if err := validateChannelKey(key); err != nil {
+			return nil, err
+		}
+	}
+
+	snap := s.readSnapshot
+	if snap == nil {
+		var err error
+		snap, err = s.db.engine.NewSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		defer snap.Close()
+	}
+
+	var lowerBuf [256]byte
+	lower := appendRowPrefix(lowerBuf[:0], s.hashSlot, TableIDUserChannelMembership)
+	lower = keycodec.AppendString(lower, uid)
+	prefixLen := len(lower)
+
+	// Single-key lookup keeps Pebble point-get bloom filter benefits without opening an iterator.
+	if len(keys) == 1 {
+		key := keys[0]
+		fullKey := keycodec.AppendString(lower, key.ChannelID)
+		fullKey = keycodec.AppendInt64Ordered(fullKey, key.ChannelType)
+		fullKey = keycodec.AppendUint16(fullKey, userChannelMembershipPrimaryFamilyID)
+		var row UserChannelMembership
+		found, err := snap.View(fullKey, func(value []byte) error {
+			var decErr error
+			row, decErr = decodeUserChannelMembershipValue(uid, key.ChannelID, key.ChannelType, value)
+			return decErr
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return []UserChannelMembership{}, nil
+		}
+		return []UserChannelMembership{row}, nil
+	}
+
+	// All requested memberships share the exact (hashSlot, table, uid) key range.
+	// Opening one prefix-bounded iterator amortizes Pebble memtable/range-del
+	// iterator construction across the whole batch instead of per-key Snapshot.Get.
+	var upperBuf [256]byte
+	upper := appendPrefixEnd(upperBuf[:0], lower)
+	rowIter, err := snap.NewBorrowedIter(lower, upper)
+	if err != nil {
+		return nil, err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = rowIter.Close()
+		}
+	}()
+
+	var rowKeyBuf [256]byte
+	rowKey := append(rowKeyBuf[:0], lower...)
+
+	rows := make([]UserChannelMembership, 0, len(keys))
+	var (
+		seenTable [512]uint16
+		seenMap   map[ChannelKey]struct{}
+	)
+	useStackSeen := len(keys) > 8 && len(keys) <= 256
+	if len(keys) > 256 {
+		seenMap = make(map[ChannelKey]struct{}, len(keys))
+	}
+	for i, key := range keys {
+		if err := contextErr(ctx); err != nil {
+			return nil, err
+		}
+		if useStackSeen {
+			h := hashMembershipChannelKey(key) & uint64(len(seenTable)-1)
+			dup := false
+			for {
+				slot := seenTable[h]
+				if slot == 0 {
+					seenTable[h] = uint16(i + 1)
+					break
+				}
+				if keys[slot-1] == key {
+					dup = true
+					break
+				}
+				h = (h + 1) & uint64(len(seenTable)-1)
+			}
+			if dup {
+				continue
+			}
+		} else if seenMap != nil {
+			if _, dup := seenMap[key]; dup {
+				continue
+			}
+			seenMap[key] = struct{}{}
+		} else {
+			dup := false
+			for prev := 0; prev < i; prev++ {
+				if keys[prev] == key {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+		}
+		fullKey := rowKey[:prefixLen]
+		fullKey = keycodec.AppendString(fullKey, key.ChannelID)
+		fullKey = keycodec.AppendInt64Ordered(fullKey, key.ChannelType)
+		fullKey = keycodec.AppendUint16(fullKey, userChannelMembershipPrimaryFamilyID)
+		if !rowIter.SeekGE(fullKey) {
+			if err := rowIter.Error(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if !bytes.Equal(rowIter.KeyView(), fullKey) {
+			continue
+		}
+		value, err := rowIter.ValueView()
+		if err != nil {
+			return nil, err
+		}
+		row, err := decodeUserChannelMembershipValue(uid, key.ChannelID, key.ChannelType, value)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	closed = true
+	if err := rowIter.Close(); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func hashMembershipChannelKey(key ChannelKey) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64) ^ uint64(key.ChannelType)
+	h *= prime64
+	for i := 0; i < len(key.ChannelID); i++ {
+		h ^= uint64(key.ChannelID[i])
+		h *= prime64
+	}
+	return h
 }
 
 // UpsertUserChannelMembership stores one membership with monotonic join metadata.

@@ -72,15 +72,34 @@ func (r *CommittedMessageReader) ReadCommittedMessages(ctx context.Context, quer
 	}
 	_, ownedNode := r.node.(*pkgcluster.Node)
 	results := make([]message.MessageScanResult, len(readResults))
+	totalMsgs := 0
+	for i := range readResults {
+		if readResults[i].Err == nil {
+			totalMsgs += len(readResults[i].Read.Messages)
+		}
+	}
+	var msgSlab []message.SyncedMessage
+	if totalMsgs > 0 {
+		msgSlab = make([]message.SyncedMessage, totalMsgs)
+	}
+	slabPos := 0
 	for index, read := range readResults {
 		if read.Err != nil {
 			results[index].Err = mapAppendError(read.Err)
 			continue
 		}
-		if ownedNode {
-			results[index].Messages = ownedMessagesFromChannel(read.Read.Messages)
+		n := len(read.Read.Messages)
+		if n == 0 {
+			results[index].Messages = []message.SyncedMessage{}
 		} else {
-			results[index].Messages = committedMessagesFromChannel(read.Read.Messages)
+			dst := msgSlab[slabPos : slabPos+n : slabPos+n]
+			slabPos += n
+			if ownedNode {
+				copyOwnedMessagesFromChannel(dst, read.Read.Messages)
+			} else {
+				copyCommittedMessagesFromChannel(dst, read.Read.Messages)
+			}
+			results[index].Messages = dst
 		}
 		results[index].HasMore = read.ContentTruncated
 	}
@@ -89,6 +108,11 @@ func (r *CommittedMessageReader) ReadCommittedMessages(ctx context.Context, quer
 
 func committedMessagesFromChannel(in []channelruntime.Message) []message.SyncedMessage {
 	out := make([]message.SyncedMessage, len(in))
+	copyCommittedMessagesFromChannel(out, in)
+	return out
+}
+
+func copyCommittedMessagesFromChannel(out []message.SyncedMessage, in []channelruntime.Message) {
 	for index, msg := range in {
 		out[index] = message.SyncedMessage{
 			Flags:     message.MessageFlags{SyncOnce: msg.SyncOnce, RedDot: msg.RedDot},
@@ -100,7 +124,6 @@ func committedMessagesFromChannel(in []channelruntime.Message) []message.SyncedM
 			PublicationMetadata: append([]byte(nil), msg.PublicationMetadata...),
 		}
 	}
-	return out
 }
 
 // ownedMessagesFromChannel transfers freshly decoded cluster-node payloads
@@ -110,6 +133,11 @@ func ownedMessagesFromChannel(in []channelruntime.Message) []message.SyncedMessa
 		return []message.SyncedMessage{}
 	}
 	out := make([]message.SyncedMessage, len(in))
+	copyOwnedMessagesFromChannel(out, in)
+	return out
+}
+
+func copyOwnedMessagesFromChannel(out []message.SyncedMessage, in []channelruntime.Message) {
 	for index, msg := range in {
 		out[index] = message.SyncedMessage{
 			Flags:     message.MessageFlags{SyncOnce: msg.SyncOnce, RedDot: msg.RedDot},
@@ -121,7 +149,6 @@ func ownedMessagesFromChannel(in []channelruntime.Message) []message.SyncedMessa
 			PublicationMetadata: msg.PublicationMetadata,
 		}
 	}
-	return out
 }
 
 func maxUint64() uint64 {

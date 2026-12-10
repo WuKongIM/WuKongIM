@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
@@ -26,6 +27,8 @@ const forwardAppendRecoveryTimeout = 100 * time.Millisecond
 const channelMetaApplyLockCount = 256
 
 const coldReadActivationWorkers = 16
+
+const channelReadFanoutWorkers = 8
 
 const channelTypeThread uint8 = 13
 
@@ -646,13 +649,7 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 			return nil, err
 		}
 	}
-	type remoteLeaderBucket struct {
-		leader   ch.NodeID
-		count    int
-		indexes  []int
-		requests []ConversationHeadRequest
-	}
-	var bucketBuf [4]remoteLeaderBucket
+	var bucketBuf [4]conversationHeadRemoteBucket
 	remoteBuckets := bucketBuf[:0]
 	findOrAddBucket := func(leader ch.NodeID) int {
 		for i := range remoteBuckets {
@@ -660,7 +657,7 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 				return i
 			}
 		}
-		remoteBuckets = append(remoteBuckets, remoteLeaderBucket{leader: leader})
+		remoteBuckets = append(remoteBuckets, conversationHeadRemoteBucket{leader: leader})
 		return len(remoteBuckets) - 1
 	}
 	localCount := 0
@@ -721,12 +718,6 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 			cursor += c
 		}
 	}
-	// Run local persisted head reads directly into results without allocating
-	// intermediate localRequests/localIndexes slices.
-	if localCount > 0 && persisted {
-		s.readLocalPersistedBatchDirect(ctx, uid, ids, metaResults, resolvedMetas, badges, localCount, results)
-		localReads += localCount
-	}
 	if (!persisted && localCount > 0) || len(remoteBuckets) > 0 {
 		for index, id := range ids {
 			if results[index].Err != nil {
@@ -780,42 +771,114 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 			})
 		}
 	}
-	if len(localRequests) > 0 {
+	if len(remoteBuckets) == 0 {
+		if localCount > 0 {
+			if persisted {
+				s.readLocalPersistedBatchDirect(ctx, uid, ids, metaResults, resolvedMetas, badges, localCount, results)
+			} else {
+				localResults := s.readLocalConversationHeads(ctx, uid, localRequests)
+				for i, idx := range localIndexes {
+					results[idx] = localResults[i]
+				}
+			}
+			localReads += localCount
+		}
+		return results, nil
+	}
+	calls, okReads := s.executeConversationHeadFanout(ctx, uid, persisted, ids, metaResults, resolvedMetas, badges, localCount, localIndexes, localRequests, remoteBuckets, results)
+	remoteCalls = calls
+	localReads += localCount + okReads
+	return results, nil
+}
+
+type conversationHeadRemoteBucket struct {
+	leader   ch.NodeID
+	count    int
+	indexes  []int
+	requests []ConversationHeadRequest
+}
+
+// executeConversationHeadFanout isolates closure captures from the single-node
+// fast path in readConversationHeadsWithMetadata so local-only reads avoid
+// heap-escaping stack bucket buffers.
+func (s *Service) executeConversationHeadFanout(
+	ctx context.Context,
+	uid string,
+	persisted bool,
+	ids []ch.ChannelID,
+	metaResults []ChannelMetaResult,
+	resolvedMetas []ch.Meta,
+	badges []ConversationBadgeQuery,
+	localCount int,
+	localIndexes []int,
+	localRequests []ConversationHeadRequest,
+	remoteBuckets []conversationHeadRemoteBucket,
+	results []ConversationHeadResult,
+) (remoteCalls int, remoteOKReads int) {
+	runLocal := func() {
+		if localCount == 0 {
+			return
+		}
+		if persisted {
+			s.readLocalPersistedBatchDirect(ctx, uid, ids, metaResults, resolvedMetas, badges, localCount, results)
+			return
+		}
 		localResults := s.readLocalConversationHeads(ctx, uid, localRequests)
 		for i, idx := range localIndexes {
 			results[idx] = localResults[i]
 		}
-		localReads += len(localRequests)
 	}
-	for i := range remoteBuckets {
+	var (
+		okCountsBuf [8]int
+		okCounts    []int
+	)
+	if len(remoteBuckets) <= len(okCountsBuf) {
+		okCounts = okCountsBuf[:len(remoteBuckets)]
+	} else {
+		okCounts = make([]int, len(remoteBuckets))
+	}
+	runRemoteBucket := func(i int) {
 		bucket := &remoteBuckets[i]
-		if s.forward == nil {
-			for _, idx := range bucket.indexes {
-				results[idx].Err = ch.ErrNotLeader
-			}
-			continue
-		}
 		request := ConversationHeadsRequest{Persisted: persisted, UID: uid, Items: bucket.requests}
 		response, err := s.forward.ForwardConversationHeads(ctx, bucket.leader, request)
-		remoteCalls++
 		if err != nil {
 			for _, idx := range bucket.indexes {
 				results[idx].Err = err
 			}
-			continue
+			return
 		}
 		if len(response.Items) != len(bucket.indexes) {
 			for _, idx := range bucket.indexes {
 				results[idx].Err = ch.ErrInvalidConfig
 			}
-			continue
+			return
 		}
-		localReads += len(bucket.indexes)
+		okCounts[i] = len(bucket.indexes)
 		for j, idx := range bucket.indexes {
 			results[idx] = response.Items[j]
 		}
 	}
-	return results, nil
+	switch {
+	case s.forward == nil:
+		runLocal()
+		for i := range remoteBuckets {
+			for _, idx := range remoteBuckets[i].indexes {
+				results[idx].Err = ch.ErrNotLeader
+			}
+		}
+	case localCount == 0 && len(remoteBuckets) == 1:
+		runRemoteBucket(0)
+		remoteCalls = 1
+	default:
+		// Overlap local storage reads and independent remote Leader RPCs so
+		// multi-node latency tracks max(local, remote...) instead of their sum.
+		remoteCalls = len(remoteBuckets)
+		s.fanoutChannelReads(localCount > 0, len(remoteBuckets), runLocal, runRemoteBucket)
+	}
+	for _, n := range okCounts {
+		remoteOKReads += n
+	}
+	return remoteCalls, remoteOKReads
 }
 
 func (s *Service) observeConversationHydrationBatch(result string, items, remoteCalls, localReads int, duration time.Duration) {
@@ -967,13 +1030,7 @@ func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, p
 	if err != nil {
 		return nil, err
 	}
-	type remoteReadBucket struct {
-		leader   ch.NodeID
-		count    int
-		indexes  []int
-		requests []CommittedReadRequest
-	}
-	var bucketBuf [4]remoteReadBucket
+	var bucketBuf [4]messageBatchRemoteBucket
 	remoteBuckets := bucketBuf[:0]
 	findOrAddBucket := func(leader ch.NodeID) int {
 		for i := range remoteBuckets {
@@ -981,7 +1038,7 @@ func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, p
 				return i
 			}
 		}
-		remoteBuckets = append(remoteBuckets, remoteReadBucket{leader: leader})
+		remoteBuckets = append(remoteBuckets, messageBatchRemoteBucket{leader: leader})
 		return len(remoteBuckets) - 1
 	}
 	localCount := 0
@@ -1052,33 +1109,68 @@ func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, p
 		remoteBuckets[bi].indexes = append(remoteBuckets[bi].indexes, index)
 		remoteBuckets[bi].requests = append(remoteBuckets[bi].requests, req)
 	}
-	if len(localRequests) > 0 {
-		localResults := s.readSelectedMessageBatch(ctx, localRequests, persisted)
+	if len(remoteBuckets) == 0 {
+		if len(localRequests) > 0 {
+			if persisted {
+				s.readPersistedMessageBatchInto(ctx, localRequests, results, localIndexes)
+			} else {
+				localResults := s.readSelectedMessageBatch(ctx, localRequests, false)
+				for index, origIdx := range localIndexes {
+					results[origIdx] = localResults[index]
+				}
+			}
+		}
+		return results, nil
+	}
+	s.executeMessageBatchFanout(ctx, persisted, localIndexes, localRequests, remoteBuckets, results)
+	return results, nil
+}
+
+type messageBatchRemoteBucket struct {
+	leader   ch.NodeID
+	count    int
+	indexes  []int
+	requests []CommittedReadRequest
+}
+
+// executeMessageBatchFanout isolates fanout closures from the single-node fast
+// path in readMessageBatch so local-only reads avoid escaping stack buffers.
+func (s *Service) executeMessageBatchFanout(
+	ctx context.Context,
+	persisted bool,
+	localIndexes []int,
+	localRequests []CommittedReadRequest,
+	remoteBuckets []messageBatchRemoteBucket,
+	results []CommittedReadResult,
+) {
+	runLocal := func() {
+		if len(localRequests) == 0 {
+			return
+		}
+		if persisted {
+			s.readPersistedMessageBatchInto(ctx, localRequests, results, localIndexes)
+			return
+		}
+		localResults := s.readSelectedMessageBatch(ctx, localRequests, false)
 		for index, origIdx := range localIndexes {
 			results[origIdx] = localResults[index]
 		}
 	}
-	for i := range remoteBuckets {
+	runRemoteBucket := func(i int) {
 		bucket := &remoteBuckets[i]
-		if s.forward == nil {
-			for _, origIdx := range bucket.indexes {
-				results[origIdx].Err = ch.ErrNotLeader
-			}
-			continue
-		}
 		request := CommittedReadsRequest{Persisted: persisted, Items: bucket.requests}
 		response, err := s.forward.ForwardCommittedReads(ctx, bucket.leader, request)
 		if err != nil {
 			for _, origIdx := range bucket.indexes {
 				results[origIdx].Err = err
 			}
-			continue
+			return
 		}
 		if len(response.Items) != len(bucket.indexes) {
 			for _, origIdx := range bucket.indexes {
 				results[origIdx].Err = ch.ErrInvalidConfig
 			}
-			continue
+			return
 		}
 		for index, origIdx := range bucket.indexes {
 			result := response.Items[index]
@@ -1086,7 +1178,64 @@ func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, p
 			results[origIdx] = result
 		}
 	}
-	return results, nil
+	switch {
+	case s.forward == nil:
+		runLocal()
+		for i := range remoteBuckets {
+			for _, origIdx := range remoteBuckets[i].indexes {
+				results[origIdx].Err = ch.ErrNotLeader
+			}
+		}
+	case len(localRequests) == 0 && len(remoteBuckets) == 1:
+		runRemoteBucket(0)
+	default:
+		s.fanoutChannelReads(len(localRequests) > 0, len(remoteBuckets), runLocal, runRemoteBucket)
+	}
+}
+
+// fanoutChannelReads overlaps local execution and independent remote leader RPCs
+// using bounded burst workers while executing one target on the caller goroutine.
+func (s *Service) fanoutChannelReads(hasLocal bool, remoteCount int, runLocal func(), runRemote func(int)) {
+	startIdx := 0
+	if !hasLocal {
+		// Caller executes remote bucket 0; workers handle remote buckets [1..remoteCount).
+		startIdx = 1
+	}
+	remaining := remoteCount - startIdx
+	workers := min(remaining, channelReadFanoutWorkers)
+	var wg sync.WaitGroup
+	if remaining <= workers {
+		wg.Add(remaining)
+		for i := startIdx; i < remoteCount; i++ {
+			idx := i
+			goruntimeregistry.SafeGo(s.goroutines, goruntimeregistry.TaskClusterChannelReadFanout, func() {
+				defer wg.Done()
+				runRemote(idx)
+			})
+		}
+	} else {
+		var next atomic.Int64
+		next.Store(int64(startIdx))
+		wg.Add(workers)
+		for range workers {
+			goruntimeregistry.SafeGo(s.goroutines, goruntimeregistry.TaskClusterChannelReadFanout, func() {
+				defer wg.Done()
+				for {
+					idx := int(next.Add(1) - 1)
+					if idx >= remoteCount {
+						return
+					}
+					runRemote(idx)
+				}
+			})
+		}
+	}
+	if hasLocal {
+		runLocal()
+	} else {
+		runRemote(0)
+	}
+	wg.Wait()
 }
 
 func (s *Service) handleForwardCommittedReads(ctx context.Context, req CommittedReadsRequest) (CommittedReadsResponse, error) {
