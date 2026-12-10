@@ -80,9 +80,9 @@ func snapshotFromControllerState(st controller.ClusterState, leaderID uint64, no
 		snap.Maintenance = true
 	}
 	if st.Presence != nil {
-		presence := st.Presence.Clone()
-		snap.Presence = &presence
-		snap.PresenceRosterCurrent = st.PresenceRosterCurrent(presence.OwnerSet.Owners)
+		// st is already freshly cloned and owned by SnapshotFromControllerWithHealthTTL.
+		snap.Presence = st.Presence
+		snap.PresenceRosterCurrent = st.PresenceRosterCurrent(st.Presence.OwnerSet.Owners)
 	}
 	snap.ChannelAuthorityPromiseActive = st.ChannelAuthorityPromise != nil
 	healthByNode := make(map[uint64]controller.NodeHealthReport, len(st.NodeHealthReports))
@@ -101,8 +101,23 @@ func snapshotFromControllerState(st controller.ClusterState, leaderID uint64, no
 			CapacityWeight: node.CapacityWeight,
 		})
 	}
+	totalSlotPeers := 0
 	for _, slot := range st.Slots {
-		snap.Slots = append(snap.Slots, SlotAssignment{SlotID: slot.SlotID, DesiredPeers: append([]uint64(nil), slot.DesiredPeers...), ConfigEpoch: slot.ConfigEpoch, PreferredLeader: slot.PreferredLeader})
+		totalSlotPeers += len(slot.DesiredPeers)
+	}
+	var slotPeersSlab []uint64
+	if totalSlotPeers > 0 {
+		slotPeersSlab = make([]uint64, totalSlotPeers)
+	}
+	peerOff := 0
+	for _, slot := range st.Slots {
+		var peers []uint64
+		if len(slot.DesiredPeers) > 0 {
+			n := copy(slotPeersSlab[peerOff:], slot.DesiredPeers)
+			peers = slotPeersSlab[peerOff : peerOff+n : peerOff+n]
+			peerOff += n
+		}
+		snap.Slots = append(snap.Slots, SlotAssignment{SlotID: slot.SlotID, DesiredPeers: peers, ConfigEpoch: slot.ConfigEpoch, PreferredLeader: slot.PreferredLeader})
 	}
 	snap.HashSlots = HashSlotTable{Revision: st.Revision, Count: st.HashSlots.SlotCount, Ranges: make([]HashSlotRange, 0, len(st.HashSlots.Ranges))}
 	for _, r := range st.HashSlots.Ranges {

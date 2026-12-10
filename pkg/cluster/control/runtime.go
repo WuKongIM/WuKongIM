@@ -212,7 +212,7 @@ func (r *Runtime) LocalSnapshot(ctx context.Context) (Snapshot, error) {
 				return Snapshot{}, err
 			}
 			r.mu.Lock()
-			r.snapshot = snap.Clone()
+			r.snapshot = snap
 			r.mu.Unlock()
 			return snap.Clone(), nil
 		}

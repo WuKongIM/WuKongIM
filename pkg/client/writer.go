@@ -140,12 +140,93 @@ func requestPayloadBytes(req writeRequest) int {
 	return len(send.Payload)
 }
 
+// writerCancelGuard reuses one context.AfterFunc registration across
+// consecutive writes on the single writer goroutine when they share the same
+// non-deadline cancel context and net.Conn.
+type writerCancelGuard struct {
+	conn     net.Conn
+	doneCh   <-chan struct{}
+	stop     func() bool
+	doneWait chan struct{}
+
+	mu       sync.Mutex
+	writing  bool
+	canceled bool
+}
+
+func (g *writerCancelGuard) attach(ctx context.Context, conn net.Conn) {
+	doneCh := ctx.Done()
+	if g.doneCh == doneCh && g.conn == conn {
+		return
+	}
+	g.detach()
+	g.mu.Lock()
+	g.writing = false
+	g.canceled = false
+	g.mu.Unlock()
+	g.conn = conn
+	g.doneCh = doneCh
+	doneWait := deadlineCancelChanPool.Get().(chan struct{})
+	g.doneWait = doneWait
+	g.stop = context.AfterFunc(ctx, func() {
+		g.mu.Lock()
+		g.canceled = true
+		if g.writing {
+			_ = conn.SetWriteDeadline(time.Now())
+		}
+		g.mu.Unlock()
+		close(doneWait)
+	})
+}
+
+func (g *writerCancelGuard) beginWrite(conn net.Conn) {
+	g.mu.Lock()
+	if g.canceled {
+		g.mu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now())
+		return
+	}
+	g.writing = true
+	g.mu.Unlock()
+}
+
+func (g *writerCancelGuard) endWrite() bool {
+	g.mu.Lock()
+	g.writing = false
+	canceled := g.canceled
+	g.mu.Unlock()
+	return canceled
+}
+
+func (g *writerCancelGuard) detach() {
+	if g.stop == nil {
+		return
+	}
+	if g.stop() {
+		deadlineCancelChanPool.Put(g.doneWait)
+	} else {
+		<-g.doneWait
+	}
+	g.stop = nil
+	g.doneWait = nil
+	g.conn = nil
+	g.doneCh = nil
+}
+
 func (c *Client) runWriterLoop() {
 	collector := newWriteBatchCollector(batchLimits{
 		maxRecords: c.cfg.BatchMaxRecords,
 		maxBytes:   c.cfg.BatchMaxBytes,
 		maxWait:    c.cfg.BatchMaxWait,
 	})
+	var cancelGuard writerCancelGuard
+	defer cancelGuard.detach()
+	var batchTimer *time.Timer
+	defer func() {
+		if batchTimer != nil {
+			batchTimer.Stop()
+		}
+	}()
 
 	var backlog []writeRequest
 	for {
@@ -161,7 +242,7 @@ func (c *Client) runWriterLoop() {
 			}
 		}
 
-		backlog = c.collectWriterBacklog(backlog, collector)
+		backlog = c.collectWriterBacklog(backlog, collector, &batchTimer)
 		batch, rest := collector.collect(backlog)
 		if len(batch) == 0 {
 			backlog = rest
@@ -180,7 +261,7 @@ func (c *Client) runWriterLoop() {
 		started := time.Now()
 		ready := c.filterCanceledBatch(batch)
 		if len(ready) > 0 {
-			bytesWritten, err := c.writeBatch(ready)
+			bytesWritten, err := c.writeBatchWithGuard(ready, &cancelGuard)
 			c.finishWriteBatch(ready, err)
 			c.observeSendBatch(countSendRequests(ready), bytesWritten, time.Since(started), err)
 		}
@@ -192,7 +273,7 @@ func (c *Client) runWriterLoop() {
 	}
 }
 
-func (c *Client) collectWriterBacklog(backlog []writeRequest, collector *writeBatchCollector) []writeRequest {
+func (c *Client) collectWriterBacklog(backlog []writeRequest, collector *writeBatchCollector, batchTimer **time.Timer) []writeRequest {
 	if len(backlog) == 0 {
 		return backlog
 	}
@@ -218,17 +299,28 @@ func (c *Client) collectWriterBacklog(backlog []writeRequest, collector *writeBa
 		}
 	}
 
-	timer := time.NewTimer(maxWait)
+	if batch, rest := collector.collect(backlog); len(rest) > 0 || len(batch) >= effectiveMaxRecords(collector.limits.maxRecords) {
+		return backlog
+	}
+	var timer *time.Timer
+	if batchTimer != nil && *batchTimer != nil {
+		timer = *batchTimer
+		timer.Reset(maxWait)
+	} else {
+		timer = time.NewTimer(maxWait)
+		if batchTimer != nil {
+			*batchTimer = timer
+		}
+	}
 	defer timer.Stop()
 	for {
-		batch, rest := collector.collect(backlog)
-		if len(rest) > 0 || len(batch) >= effectiveMaxRecords(collector.limits.maxRecords) {
-			return backlog
-		}
-
 		select {
 		case req := <-c.writeCh:
 			backlog = append(backlog, req)
+			batch, rest := collector.collect(backlog)
+			if len(rest) > 0 || len(batch) >= effectiveMaxRecords(collector.limits.maxRecords) {
+				return backlog
+			}
 		case <-c.closeCh:
 			return backlog
 		case <-timer.C:
@@ -245,6 +337,10 @@ func effectiveMaxRecords(maxRecords int) int {
 }
 
 func (c *Client) writeBatch(batch []writeRequest) (int, error) {
+	return c.writeBatchWithGuard(batch, nil)
+}
+
+func (c *Client) writeBatchWithGuard(batch []writeRequest, cancelGuard *writerCancelGuard) (int, error) {
 	if len(batch) == 0 {
 		return 0, nil
 	}
@@ -305,19 +401,21 @@ func (c *Client) writeBatch(batch []writeRequest) (int, error) {
 	}
 	writeCtx, cancel := writeContextForBatch(batch)
 	defer cancel()
-	err := c.writeDataWithDeadline(writeCtx, conn, data)
+	err := c.writeDataWithDeadlineWithGuard(writeCtx, conn, data, cancelGuard)
 	if err != nil {
 		return bytesWritten, err
 	}
 	return bytesWritten, nil
 }
 
+func noopClientCancel() {}
+
 func writeContextForBatch(batch []writeRequest) (context.Context, context.CancelFunc) {
 	if len(batch) == 1 {
 		if batch[0].ctx == nil {
-			return context.Background(), func() {}
+			return context.Background(), noopClientCancel
 		}
-		return batch[0].ctx, func() {}
+		return batch[0].ctx, noopClientCancel
 	}
 	var earliest time.Time
 	var hasDeadline bool

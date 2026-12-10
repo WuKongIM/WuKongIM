@@ -2596,8 +2596,28 @@ func cloneMessage(msg raftpb.Message, clonePayloads bool) raftpb.Message {
 	}
 	if len(msg.Entries) > 0 {
 		cloned.Entries = make([]raftpb.Entry, len(msg.Entries))
-		for i, entry := range msg.Entries {
-			cloned.Entries[i] = cloneEntry(entry, clonePayloads)
+		if clonePayloads && len(msg.Entries) > 1 {
+			totalData := 0
+			for i := range msg.Entries {
+				totalData += len(msg.Entries[i].Data)
+			}
+			var dataSlab []byte
+			if totalData > 0 {
+				dataSlab = make([]byte, totalData)
+			}
+			off := 0
+			for i, entry := range msg.Entries {
+				cloned.Entries[i] = entry
+				if len(entry.Data) > 0 {
+					n := copy(dataSlab[off:], entry.Data)
+					cloned.Entries[i].Data = dataSlab[off : off+n : off+n]
+					off += n
+				}
+			}
+		} else {
+			for i, entry := range msg.Entries {
+				cloned.Entries[i] = cloneEntry(entry, clonePayloads)
+			}
 		}
 	}
 	if msg.Snapshot != nil {

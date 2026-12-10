@@ -322,6 +322,15 @@ func encodeSlotRaftBatchForNode(batch []multiraft.Envelope, targetNodeID uint64)
 // only envelopes addressed to targetNodeID directly into one pre-sized buffer
 // via raftpb.Message.MarshalToSizedBuffer with zero intermediate allocations.
 func encodeSlotRaftBatchFiltered(batch []multiraft.Envelope, targetNodeID uint64) ([]byte, error) {
+	var (
+		sizesStack [16]int
+		sizes      []int
+	)
+	if len(batch) <= len(sizesStack) {
+		sizes = sizesStack[:len(batch)]
+	} else {
+		sizes = make([]int, len(batch))
+	}
 	count := uint64(0)
 	bodySize := 0
 	for i := range batch {
@@ -330,6 +339,7 @@ func encodeSlotRaftBatchFiltered(batch []multiraft.Envelope, targetNodeID uint64
 		}
 		count++
 		msgSize := batch[i].Message.Size()
+		sizes[i] = msgSize
 		bodySize += slotRaftBatchUvarintLen(uint64(batch[i].SlotID)) +
 			slotRaftBatchUvarintLen(uint64(msgSize)) +
 			msgSize
@@ -342,7 +352,7 @@ func encodeSlotRaftBatchFiltered(batch []multiraft.Envelope, targetNodeID uint64
 		if targetNodeID != 0 && batch[i].Message.To != targetNodeID {
 			continue
 		}
-		msgSize := batch[i].Message.Size()
+		msgSize := sizes[i]
 		pos += binary.PutUvarint(payload[pos:], uint64(batch[i].SlotID))
 		pos += binary.PutUvarint(payload[pos:], uint64(msgSize))
 		if msgSize > 0 {

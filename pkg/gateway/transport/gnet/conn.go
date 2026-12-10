@@ -20,11 +20,65 @@ const (
 	connEventClose
 )
 
+const (
+	inboundReadBucket0Size = 64
+	inboundReadBucket1Size = 256
+	inboundReadBucket2Size = 2 << 10
+	inboundReadBucket3Size = 8 << 10
+)
+
+type (
+	inboundReadBuf64  struct{ buf [inboundReadBucket0Size]byte }
+	inboundReadBuf256 struct{ buf [inboundReadBucket1Size]byte }
+	inboundReadBuf2K  struct{ buf [inboundReadBucket2Size]byte }
+	inboundReadBuf8K  struct{ buf [inboundReadBucket3Size]byte }
+)
+
+var inboundReadBufPools = [4]sync.Pool{
+	{New: func() any { return new(inboundReadBuf64) }},
+	{New: func() any { return new(inboundReadBuf256) }},
+	{New: func() any { return new(inboundReadBuf2K) }},
+	{New: func() any { return new(inboundReadBuf8K) }},
+}
+
+func acquireInboundReadBuf(n int) (any, []byte) {
+	switch {
+	case n <= inboundReadBucket0Size:
+		p := inboundReadBufPools[0].Get().(*inboundReadBuf64)
+		return p, p.buf[:n:n]
+	case n <= inboundReadBucket1Size:
+		p := inboundReadBufPools[1].Get().(*inboundReadBuf256)
+		return p, p.buf[:n:n]
+	case n <= inboundReadBucket2Size:
+		p := inboundReadBufPools[2].Get().(*inboundReadBuf2K)
+		return p, p.buf[:n:n]
+	case n <= inboundReadBucket3Size:
+		p := inboundReadBufPools[3].Get().(*inboundReadBuf8K)
+		return p, p.buf[:n:n]
+	default:
+		return nil, nil
+	}
+}
+
+func releaseInboundReadBuf(token any) {
+	switch p := token.(type) {
+	case *inboundReadBuf64:
+		inboundReadBufPools[0].Put(p)
+	case *inboundReadBuf256:
+		inboundReadBufPools[1].Put(p)
+	case *inboundReadBuf2K:
+		inboundReadBufPools[2].Put(p)
+	case *inboundReadBuf8K:
+		inboundReadBufPools[3].Put(p)
+	}
+}
+
 type connEvent struct {
-	kind connEventKind
-	data []byte
-	err  error
-	op   byte
+	kind      connEventKind
+	data      []byte
+	pooledBuf any
+	err       error
+	op        byte
 }
 
 // ErrPendingBytesExceeded indicates that transport-owned inbound buffering exceeded its configured limit.
@@ -199,9 +253,21 @@ func (s *connState) enqueueCopiedDataWithOpcode(opcode byte, data []byte) bool {
 		s.observeTransport("inbound_pending", "inbound", depth, 0, bytes, bytesCapacity, "too_large")
 		return false
 	}
-	payload := append([]byte(nil), data...)
+	var (
+		payload   []byte
+		pooledBuf any
+	)
+	if len(data) > 0 {
+		if tok, dst := acquireInboundReadBuf(len(data)); tok != nil {
+			pooledBuf = tok
+			payload = dst
+			copy(payload, data)
+		} else {
+			payload = append([]byte(nil), data...)
+		}
+	}
 	s.pendingBytes += len(payload)
-	s.appendEventLocked(connEvent{kind: connEventData, data: payload, op: opcode})
+	s.appendEventLocked(connEvent{kind: connEventData, data: payload, pooledBuf: pooledBuf, op: opcode})
 	s.inboundRevision++
 	depth := len(s.queue)
 	bytes := int64(s.pendingBytes)
@@ -242,6 +308,9 @@ func (s *connState) fail(err error) {
 	s.closing = true
 	s.pendingBytes = 0
 	for i := range s.queue {
+		if s.queue[i].pooledBuf != nil {
+			releaseInboundReadBuf(s.queue[i].pooledBuf)
+		}
 		s.queue[i] = connEvent{}
 	}
 	s.queue = append(s.queueInline[:0], connEvent{kind: connEventClose, err: err})
@@ -286,6 +355,9 @@ func (s *connState) nextEvent() (connEvent, bool) {
 }
 
 func (s *connState) releaseEvent(event connEvent) {
+	if event.pooledBuf != nil {
+		releaseInboundReadBuf(event.pooledBuf)
+	}
 	if len(event.data) == 0 {
 		return
 	}

@@ -123,12 +123,16 @@ func (a *Adapter) DecodeInto(sess session.Session, in []byte, dst []frame.Frame)
 			break
 		}
 		if send, ok := f.(*frame.SendPacket); ok {
+			decrypted := false
 			if !send.Setting.IsSet(frame.SettingNoEncrypt) && wkprotoenc.SessionEncryptionEnabled(sess) {
 				if err := decryptSendPacketForSession(sess, send); err != nil {
 					return nil, 0, err
 				}
+				decrypted = true
 			}
-			detachSendPayload(send)
+			if !decrypted {
+				detachSendPayload(send)
+			}
 		}
 		frames = append(frames, f)
 		consumed += n

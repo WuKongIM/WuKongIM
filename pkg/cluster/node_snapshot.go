@@ -57,7 +57,9 @@ func (n *Node) applySnapshot(ctx context.Context, snapshot control.Snapshot) err
 	n.controlApplyMu.Lock()
 	defer n.controlApplyMu.Unlock()
 	n.mu.RLock()
-	previous := n.controlSnapshot.Clone()
+	// n.controlApplyMu serializes all replacements of n.controlSnapshot, and
+	// n.controlSnapshot is replaced wholesale without in-place mutation.
+	previous := n.controlSnapshot
 	// A failed initial task may leave its committed publication visible while
 	// Start rolls back runtimes. A new startup must reconcile recreated Slots
 	// and retry synchronous setup even when the Controller revision is unchanged.
