@@ -181,11 +181,21 @@ func cloneStorageMessage(m raftpb.Message) raftpb.Message {
 	}
 	if len(m.Entries) > 0 {
 		c.Entries = make([]raftpb.Entry, len(m.Entries))
+		totalData := 0
+		for i := range m.Entries {
+			totalData += len(m.Entries[i].Data)
+		}
+		var dataSlab []byte
+		if totalData > 0 {
+			dataSlab = make([]byte, totalData)
+		}
+		off := 0
 		for i, e := range m.Entries {
 			c.Entries[i] = e
 			if len(e.Data) > 0 {
-				c.Entries[i].Data = make([]byte, len(e.Data))
-				copy(c.Entries[i].Data, e.Data)
+				n := copy(dataSlab[off:], e.Data)
+				c.Entries[i].Data = dataSlab[off : off+n : off+n]
+				off += n
 			}
 		}
 	}

@@ -288,17 +288,26 @@ func (c *Client) writerLoop() {
 
 // Send sends one message and waits for its SENDACK.
 func (c *Client) Send(ctx context.Context, msg Message) (SendResult, error) {
-	results, err := c.SendBatch(ctx, []Message{msg})
+	if c == nil {
+		return SendResult{}, ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	item, err := c.prepareSend(msg)
 	if err != nil {
-		if len(results) > 0 {
-			return results[0], err
-		}
 		return SendResult{}, err
 	}
-	if len(results) == 0 {
-		return SendResult{}, nil
+	done, err := c.admitPreparedSendOne(ctx, item)
+	if err != nil {
+		return SendResult{}, err
 	}
-	return results[0], nil
+	select {
+	case out := <-done:
+		return out.result, out.err
+	case <-ctx.Done():
+		return SendResult{}, ctx.Err()
+	}
 }
 
 // SendBatch sends messages and returns SENDACK results in input order.
@@ -364,10 +373,7 @@ func (c *Client) TrySendAsync(msg Message) (*SendFuture, error) {
 
 // ReadFrame waits for the next inbound data frame exposed by this client.
 func (c *Client) ReadFrame(ctx context.Context) (frame.Frame, error) {
-	f, lease, err := c.ReadFrameWithLease(ctx)
-	if lease != nil {
-		lease.Release()
-	}
+	f, _, err := c.readFrameInternal(ctx, false)
 	return f, err
 }
 
@@ -375,6 +381,10 @@ func (c *Client) ReadFrame(ctx context.Context) (frame.Frame, error) {
 // bounded receive ownership. The caller MUST release a non-nil lease only
 // after its next processing stage has made the frame observable.
 func (c *Client) ReadFrameWithLease(ctx context.Context) (frame.Frame, FrameLease, error) {
+	return c.readFrameInternal(ctx, true)
+}
+
+func (c *Client) readFrameInternal(ctx context.Context, needLease bool) (frame.Frame, FrameLease, error) {
 	if c == nil {
 		return nil, nil, ErrClosed
 	}
@@ -401,7 +411,7 @@ func (c *Client) ReadFrameWithLease(ctx context.Context) (frame.Frame, FrameLeas
 		ownership := c.recvOwnershipLocked()
 		c.mu.Unlock()
 
-		f, lease, err := c.readFrameWithLeaseFromSnapshot(ctx, recvCh, recvNotify, ownership)
+		f, lease, err := c.readFrameFromSnapshotInternal(ctx, recvCh, recvNotify, ownership, needLease)
 		if errors.Is(err, errStaleRecvSnapshot) {
 			continue
 		}
@@ -430,28 +440,22 @@ func (c *Client) readFrameFromSnapshot(ctx context.Context, recvCh <-chan *frame
 	c.mu.Lock()
 	ownership := c.recvOwnershipLocked()
 	c.mu.Unlock()
-	f, lease, err := c.readFrameWithLeaseFromSnapshot(ctx, recvCh, recvNotify, ownership)
-	if lease != nil {
-		lease.Release()
-	}
+	f, _, err := c.readFrameFromSnapshotInternal(ctx, recvCh, recvNotify, ownership, false)
 	return f, err
 }
 
 func (c *Client) readFrameWithLeaseFromSnapshot(ctx context.Context, recvCh <-chan *frame.RecvPacket, recvNotify <-chan struct{}, ownership *inboundOwnership) (frame.Frame, FrameLease, error) {
+	return c.readFrameFromSnapshotInternal(ctx, recvCh, recvNotify, ownership, true)
+}
+
+func (c *Client) readFrameFromSnapshotInternal(ctx context.Context, recvCh <-chan *frame.RecvPacket, recvNotify <-chan struct{}, ownership *inboundOwnership, needLease bool) (frame.Frame, FrameLease, error) {
 	for {
 		select {
 		case pkt := <-recvCh:
 			if pkt == nil {
 				return nil, nil, ErrClosed
 			}
-			lease := newInboundFrameLease(ownership)
-			if !c.isCurrentRecvSnapshot(recvCh) {
-				if lease != nil {
-					lease.Release()
-				}
-				return nil, nil, c.staleRecvSnapshotError()
-			}
-			return pkt, lease, nil
+			return c.completeRecvSnapshotRead(pkt, recvCh, ownership, needLease)
 		default:
 		}
 
@@ -460,14 +464,7 @@ func (c *Client) readFrameWithLeaseFromSnapshot(ctx context.Context, recvCh <-ch
 			if pkt == nil {
 				return nil, nil, ErrClosed
 			}
-			lease := newInboundFrameLease(ownership)
-			if !c.isCurrentRecvSnapshot(recvCh) {
-				if lease != nil {
-					lease.Release()
-				}
-				return nil, nil, c.staleRecvSnapshotError()
-			}
-			return pkt, lease, nil
+			return c.completeRecvSnapshotRead(pkt, recvCh, ownership, needLease)
 		case <-recvNotify:
 			if !c.isCurrentRecvSnapshot(recvCh) {
 				return nil, nil, c.staleRecvSnapshotError()
@@ -479,6 +476,26 @@ func (c *Client) readFrameWithLeaseFromSnapshot(ctx context.Context, recvCh <-ch
 			return nil, nil, ctx.Err()
 		}
 	}
+}
+
+func (c *Client) completeRecvSnapshotRead(pkt *frame.RecvPacket, recvCh <-chan *frame.RecvPacket, ownership *inboundOwnership, needLease bool) (frame.Frame, FrameLease, error) {
+	if !needLease {
+		if ownership != nil && ownership.pending.Load() > 0 {
+			ownership.pending.Add(-1)
+		}
+		if !c.isCurrentRecvSnapshot(recvCh) {
+			return nil, nil, c.staleRecvSnapshotError()
+		}
+		return pkt, nil, nil
+	}
+	lease := newInboundFrameLease(ownership)
+	if !c.isCurrentRecvSnapshot(recvCh) {
+		if lease != nil {
+			lease.Release()
+		}
+		return nil, nil, c.staleRecvSnapshotError()
+	}
+	return pkt, lease, nil
 }
 
 func newInboundFrameLease(ownership *inboundOwnership) FrameLease {
@@ -761,7 +778,15 @@ func (c *Client) admitPreparedSends(ctx context.Context, prepared []preparedSend
 	}
 
 	futures := make([]*SendFuture, len(prepared))
-	reqs := make([]writeRequest, len(prepared))
+	var (
+		reqsStack [4]writeRequest
+		reqs      []writeRequest
+	)
+	if len(prepared) <= len(reqsStack) {
+		reqs = reqsStack[:len(prepared)]
+	} else {
+		reqs = make([]writeRequest, len(prepared))
+	}
 	for i, item := range prepared {
 		entry, err := pending.addWithFinish(item.key, c.cfg.AckTimeout, c.releaseInflight)
 		if err != nil {
@@ -882,6 +907,76 @@ func (c *Client) tryAdmitPreparedSend(item preparedSend) (*SendFuture, error) {
 	}
 }
 
+func (c *Client) admitPreparedSendOne(ctx context.Context, item preparedSend) (<-chan sendOutcome, error) {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if c.terminalFence != terminalFenceOpen {
+		c.mu.Unlock()
+		return nil, ErrTerminalFenceActive
+	}
+	conn := c.conn
+	pending := c.pending
+	session := c.session
+	if conn == nil || pending == nil {
+		c.mu.Unlock()
+		return nil, ErrNotConnected
+	}
+	c.mu.Unlock()
+
+	if len(c.writeCh)+1 > cap(c.writeCh) {
+		c.observeSendQueue("full")
+		return nil, ErrSendQueueFull
+	}
+	reserved, err := c.reserveInflight(ctx, 1)
+	if err != nil {
+		c.releaseInflightN(reserved)
+		if err == ErrSendQueueFull {
+			c.observeSendQueue("full")
+		}
+		return nil, err
+	}
+
+	entry, err := pending.addWithFinish(item.key, c.cfg.AckTimeout, c.releaseInflight)
+	if err != nil {
+		c.releaseInflight()
+		return nil, err
+	}
+	req := writeRequest{
+		kind:    writeKindSend,
+		msg:     item.msg,
+		pkt:     item.pkt,
+		entry:   entry,
+		ctx:     ctx,
+		conn:    conn,
+		pending: pending,
+		session: session,
+	}
+	if err := ctx.Err(); err != nil {
+		pending.fail(entry, err)
+		return nil, err
+	}
+	select {
+	case c.writeCh <- req:
+	case <-c.closeCh:
+		pending.fail(entry, ErrClosed)
+		return nil, ErrClosed
+	case <-ctx.Done():
+		pending.fail(entry, ctx.Err())
+		return nil, ctx.Err()
+	}
+	c.observeSendQueue("accepted")
+	return entry.done, nil
+}
+
 func (c *Client) admitPreparedBatch(ctx context.Context, prepared []preparedSend, waiter *sendBatchWaiter) error {
 	if len(prepared) == 0 {
 		return nil
@@ -924,7 +1019,15 @@ func (c *Client) admitPreparedBatch(ctx context.Context, prepared []preparedSend
 		return err
 	}
 
-	reqs := make([]writeRequest, len(prepared))
+	var (
+		reqsStack [4]writeRequest
+		reqs      []writeRequest
+	)
+	if len(prepared) <= len(reqsStack) {
+		reqs = reqsStack[:len(prepared)]
+	} else {
+		reqs = make([]writeRequest, len(prepared))
+	}
 	for i, item := range prepared {
 		entry, err := pending.addBatch(item.key, c.cfg.AckTimeout, waiter, i, c.releaseInflight)
 		if err != nil {
@@ -1123,6 +1226,10 @@ func (c *Client) withDeadline(ctx context.Context, setDeadline func(time.Time) e
 }
 
 func (c *Client) writeDataWithDeadline(ctx context.Context, conn net.Conn, data []byte) error {
+	return c.writeDataWithDeadlineWithGuard(ctx, conn, data, nil)
+}
+
+func (c *Client) writeDataWithDeadlineWithGuard(ctx context.Context, conn net.Conn, data []byte, guard *writerCancelGuard) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1132,7 +1239,11 @@ func (c *Client) writeDataWithDeadline(ctx context.Context, conn net.Conn, data 
 
 	var canceled chan struct{}
 	var stopCancellation func() bool
-	if ctx.Done() != nil {
+	useGuard := guard != nil && ctx.Done() != nil
+	if useGuard {
+		guard.attach(ctx, conn)
+		guard.beginWrite(conn)
+	} else if ctx.Done() != nil {
 		canceled = deadlineCancelChanPool.Get().(chan struct{})
 		stopCancellation = context.AfterFunc(ctx, func() {
 			_ = conn.SetWriteDeadline(time.Now())
@@ -1153,7 +1264,14 @@ func (c *Client) writeDataWithDeadline(ctx context.Context, conn net.Conn, data 
 		}
 		data = data[n:]
 	}
-	if stopCancellation != nil {
+	if useGuard {
+		guardCanceled := guard.endWrite()
+		if guardCanceled {
+			guard.detach()
+		} else if _, hasDeadline := ctx.Deadline(); hasDeadline {
+			guard.detach()
+		}
+	} else if stopCancellation != nil {
 		if stopCancellation() {
 			deadlineCancelChanPool.Put(canceled)
 		} else {

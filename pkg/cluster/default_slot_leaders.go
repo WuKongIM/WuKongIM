@@ -207,7 +207,8 @@ func (n *Node) refreshRemoteSlotLeaders(ctx context.Context) bool {
 		return false
 	}
 	n.mu.RLock()
-	snapshot := n.controlSnapshot.Clone()
+	// n.controlSnapshot is replaced wholesale on update and read-only here.
+	snapshot := n.controlSnapshot
 	n.mu.RUnlock()
 	if !n.installObservedRemoteSlotLeaders(ctx, snapshot) {
 		return false

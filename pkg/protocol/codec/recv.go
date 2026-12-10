@@ -10,7 +10,7 @@ func decodeRecv(f frame.Frame, data []byte, version uint8) (frame.Frame, error) 
 }
 
 func decodeRecvFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
-	dec := &Decoder{p: data}
+	dec := Decoder{p: data}
 	recvPacket := &frame.RecvPacket{}
 	recvPacket.Framer = framer
 	var err error
@@ -20,15 +20,18 @@ func decodeRecvFramer(framer frame.Framer, data []byte, version uint8) (frame.Fr
 	}
 	recvPacket.Setting = frame.Setting(setting)
 	// MsgKey
-	if recvPacket.MsgKey, err = dec.String(); err != nil {
+	msgKeyRaw, err := dec.Binary()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码MsgKey失败！")
 	}
 	// 发送者
-	if recvPacket.FromUID, err = dec.String(); err != nil {
+	fromUIDRaw, err := dec.Binary()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码FromUID失败！")
 	}
 	// 频道ID
-	if recvPacket.ChannelID, err = dec.String(); err != nil {
+	channelIDRaw, err := dec.Binary()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码ChannelId失败！")
 	}
 	// 频道类型
@@ -43,10 +46,12 @@ func decodeRecvFramer(framer frame.Framer, data []byte, version uint8) (frame.Fr
 		recvPacket.Expire = expire
 	}
 	// 客户端唯一标示
-	if recvPacket.ClientMsgNo, err = dec.String(); err != nil {
+	clientMsgNoRaw, err := dec.Binary()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码ClientMsgNo失败！")
 	}
 	// 流消息
+	var streamNoRaw []byte
 	if version < 5 { // 5版本后不再支持recv里不再需要streamNo和streamId
 		if version >= 2 && recvPacket.Setting.IsSet(frame.SettingStream) {
 			var streamFlag uint8
@@ -55,7 +60,7 @@ func decodeRecvFramer(framer frame.Framer, data []byte, version uint8) (frame.Fr
 			}
 			recvPacket.StreamFlag = frame.StreamFlag(streamFlag)
 
-			if recvPacket.StreamNo, err = dec.String(); err != nil {
+			if streamNoRaw, err = dec.Binary(); err != nil {
 				return nil, errors.Wrap(err, "解码StreamNo失败！")
 			}
 			if recvPacket.StreamId, err = dec.Uint64(); err != nil {
@@ -68,7 +73,7 @@ func decodeRecvFramer(framer frame.Framer, data []byte, version uint8) (frame.Fr
 		return nil, errors.Wrap(err, "解码MessageId失败！")
 	}
 	// 消息序列号 （用户唯一，有序递增）
-	if recvPacket.MessageSeq, err = decodeMessageSeq(dec, version); err != nil {
+	if recvPacket.MessageSeq, err = decodeMessageSeq(&dec, version); err != nil {
 		return nil, errors.Wrap(err, "解码MessageSeq失败！")
 	}
 	// 消息时间
@@ -76,31 +81,67 @@ func decodeRecvFramer(framer frame.Framer, data []byte, version uint8) (frame.Fr
 		return nil, errors.Wrap(err, "解码Timestamp失败！")
 	}
 
+	var topicRaw []byte
 	if recvPacket.Setting.IsSet(frame.SettingTopic) {
 		// topic
-		if recvPacket.Topic, err = dec.String(); err != nil {
+		if topicRaw, err = dec.Binary(); err != nil {
 			return nil, errors.Wrap(err, "解密topic消息失败！")
 		}
 	}
 
-	// payloadStartLen := 8 + 4 + 4 + uint32(len(recvPacket.ChannelID)+2) + 1 + uint32(len(recvPacket.FromUID)+2) // 消息ID长度 + 消息序列号长度 + 消息时间长度 +频道ID长度+字符串标示长度 + 频道类型长度 + 发送者uid长度
-	// if version > 1 {
-	// 	payloadStartLen += uint32(len(recvPacket.ClientMsgNo) + 2)
-	// }
-	// if version > 2 {
-	// 	payloadStartLen += uint32(len(recvPacket.MsgKey) + 2)
-	// }
-	// if version > 3 {
-	// 	payloadStartLen += 1 // 设置的长度
-	// }
-	// if uint32(len(data)) < payloadStartLen {
-	// 	return nil, errors.New("解码RECV消息时失败！payload开始长度位置大于整个剩余数据长度！")
-	// }
-	// recvPacket.Payload = data[payloadStartLen:]
 	if recvPacket.Payload, err = dec.BinaryAll(); err != nil {
 		return nil, errors.Wrap(err, "解码payload失败！")
 	}
-	return recvPacket, err
+
+	totalStr := len(msgKeyRaw) + len(fromUIDRaw) + len(channelIDRaw) + len(clientMsgNoRaw) + len(streamNoRaw) + len(topicRaw)
+	if totalStr > 0 {
+		var stackBuf [256]byte
+		var buf []byte
+		if totalStr <= len(stackBuf) {
+			buf = stackBuf[:totalStr]
+		} else {
+			buf = make([]byte, totalStr)
+		}
+		off := 0
+		nMsgKey := copy(buf[off:], msgKeyRaw)
+		off += nMsgKey
+		nFromUID := copy(buf[off:], fromUIDRaw)
+		off += nFromUID
+		nChannelID := copy(buf[off:], channelIDRaw)
+		off += nChannelID
+		nClientMsgNo := copy(buf[off:], clientMsgNoRaw)
+		off += nClientMsgNo
+		nStreamNo := copy(buf[off:], streamNoRaw)
+		off += nStreamNo
+		nTopic := copy(buf[off:], topicRaw)
+
+		arena := string(buf)
+		pos := 0
+		if nMsgKey > 0 {
+			recvPacket.MsgKey = arena[pos : pos+nMsgKey]
+			pos += nMsgKey
+		}
+		if nFromUID > 0 {
+			recvPacket.FromUID = arena[pos : pos+nFromUID]
+			pos += nFromUID
+		}
+		if nChannelID > 0 {
+			recvPacket.ChannelID = arena[pos : pos+nChannelID]
+			pos += nChannelID
+		}
+		if nClientMsgNo > 0 {
+			recvPacket.ClientMsgNo = arena[pos : pos+nClientMsgNo]
+			pos += nClientMsgNo
+		}
+		if nStreamNo > 0 {
+			recvPacket.StreamNo = arena[pos : pos+nStreamNo]
+			pos += nStreamNo
+		}
+		if nTopic > 0 {
+			recvPacket.Topic = arena[pos : pos+nTopic]
+		}
+	}
+	return recvPacket, nil
 }
 
 func encodeRecv(recvPacket *frame.RecvPacket, enc *Encoder, version uint8) error {

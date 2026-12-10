@@ -10,7 +10,7 @@ func decodeSend(f frame.Frame, data []byte, version uint8) (frame.Frame, error) 
 }
 
 func decodeSendFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
-	dec := &Decoder{p: data}
+	dec := Decoder{p: data}
 	sendPacket := &frame.SendPacket{}
 	sendPacket.Framer = framer
 
@@ -27,28 +27,30 @@ func decodeSendFramer(framer frame.Framer, data []byte, version uint8) (frame.Fr
 		return nil, errors.Wrap(err, "解码ClientSeq失败！")
 	}
 	sendPacket.ClientSeq = uint64(clientSeq)
-	// // 客户端唯一标示
-	if sendPacket.ClientMsgNo, err = dec.String(); err != nil {
+	// 客户端唯一标示
+	clientMsgNoRaw, err := dec.Binary()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码ClientMsgNo失败！")
 	}
 
 	// 是否开启了stream
+	var streamNoRaw []byte
 	if version < 5 { // 5版本后不再支持send里不再需要streamNo
 		if version >= 2 && sendPacket.Setting.IsSet(frame.SettingStream) {
 			// 流式编号
-			if sendPacket.StreamNo, err = dec.String(); err != nil {
+			if streamNoRaw, err = dec.Binary(); err != nil {
 				return nil, errors.Wrap(err, "解码StreamNo失败！")
 			}
 		}
 	}
 
 	// 频道ID
-	if sendPacket.ChannelID, err = dec.String(); err != nil {
+	channelIDRaw, err := dec.Binary()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码ChannelId失败！")
 	}
 	// 频道类型
 	if sendPacket.ChannelType, err = dec.Uint8(); err != nil {
-
 		return nil, errors.Wrap(err, "解码ChannelType失败！")
 	}
 	// 消息过期时间
@@ -59,19 +61,64 @@ func decodeSendFramer(framer frame.Framer, data []byte, version uint8) (frame.Fr
 	}
 
 	// msg key
-	if sendPacket.MsgKey, err = dec.String(); err != nil {
+	msgKeyRaw, err := dec.Binary()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码MsgKey失败！")
 	}
+	var topicRaw []byte
 	if sendPacket.Setting.IsSet(frame.SettingTopic) {
 		// topic
-		if sendPacket.Topic, err = dec.String(); err != nil {
+		if topicRaw, err = dec.Binary(); err != nil {
 			return nil, errors.Wrap(err, "解密topic消息失败！")
 		}
 	}
 	if sendPacket.Payload, err = dec.BinaryAll(); err != nil {
 		return nil, errors.Wrap(err, "解码payload失败！")
 	}
-	return sendPacket, err
+
+	totalStr := len(clientMsgNoRaw) + len(streamNoRaw) + len(channelIDRaw) + len(msgKeyRaw) + len(topicRaw)
+	if totalStr > 0 {
+		var stackBuf [256]byte
+		var buf []byte
+		if totalStr <= len(stackBuf) {
+			buf = stackBuf[:totalStr]
+		} else {
+			buf = make([]byte, totalStr)
+		}
+		off := 0
+		nClientMsgNo := copy(buf[off:], clientMsgNoRaw)
+		off += nClientMsgNo
+		nStreamNo := copy(buf[off:], streamNoRaw)
+		off += nStreamNo
+		nChannelID := copy(buf[off:], channelIDRaw)
+		off += nChannelID
+		nMsgKey := copy(buf[off:], msgKeyRaw)
+		off += nMsgKey
+		nTopic := copy(buf[off:], topicRaw)
+
+		arena := string(buf)
+		pos := 0
+		if nClientMsgNo > 0 {
+			sendPacket.ClientMsgNo = arena[pos : pos+nClientMsgNo]
+			pos += nClientMsgNo
+		}
+		if nStreamNo > 0 {
+			sendPacket.StreamNo = arena[pos : pos+nStreamNo]
+			pos += nStreamNo
+		}
+		if nChannelID > 0 {
+			sendPacket.ChannelID = arena[pos : pos+nChannelID]
+			pos += nChannelID
+		}
+		if nMsgKey > 0 {
+			sendPacket.MsgKey = arena[pos : pos+nMsgKey]
+			pos += nMsgKey
+		}
+		if nTopic > 0 {
+			sendPacket.Topic = arena[pos : pos+nTopic]
+		}
+	}
+	return sendPacket, nil
 }
 
 func encodeSend(sendPacket *frame.SendPacket, enc *Encoder, version uint8) error {

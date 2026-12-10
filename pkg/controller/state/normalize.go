@@ -229,21 +229,84 @@ func (s ClusterState) Clone() ClusterState {
 	out := s
 	out.Controllers = cloneSlice(s.Controllers)
 	out.Nodes = cloneSlice(s.Nodes)
-	for i := range out.Nodes {
-		out.Nodes[i].Roles = cloneSlice(s.Nodes[i].Roles)
+	if len(out.Nodes) > 0 {
+		totalRoles := 0
+		for i := range s.Nodes {
+			totalRoles += len(s.Nodes[i].Roles)
+		}
+		var rolesSlab []NodeRole
+		if totalRoles > 0 {
+			rolesSlab = make([]NodeRole, totalRoles)
+		}
+		off := 0
+		for i := range out.Nodes {
+			src := s.Nodes[i].Roles
+			if src == nil {
+				out.Nodes[i].Roles = nil
+			} else if len(src) == 0 {
+				out.Nodes[i].Roles = []NodeRole{}
+			} else {
+				n := copy(rolesSlab[off:], src)
+				out.Nodes[i].Roles = rolesSlab[off : off+n : off+n]
+				off += n
+			}
+		}
 	}
 	out.Slots = cloneSlice(s.Slots)
-	for i := range out.Slots {
-		out.Slots[i].DesiredPeers = cloneUint64s(s.Slots[i].DesiredPeers)
+	if len(out.Slots) > 0 {
+		totalPeers := 0
+		for i := range s.Slots {
+			totalPeers += len(s.Slots[i].DesiredPeers)
+		}
+		var peersSlab []uint64
+		if totalPeers > 0 {
+			peersSlab = make([]uint64, totalPeers)
+		}
+		off := 0
+		for i := range out.Slots {
+			src := s.Slots[i].DesiredPeers
+			if src == nil {
+				out.Slots[i].DesiredPeers = nil
+			} else if len(src) == 0 {
+				out.Slots[i].DesiredPeers = []uint64{}
+			} else {
+				n := copy(peersSlab[off:], src)
+				out.Slots[i].DesiredPeers = peersSlab[off : off+n : off+n]
+				off += n
+			}
+		}
 	}
 	out.NodeHealthReports = cloneNodeHealthReports(s.NodeHealthReports)
 	out.HashSlots.Ranges = cloneSlice(s.HashSlots.Ranges)
 	out.Tasks = cloneSlice(s.Tasks)
-	for i := range out.Tasks {
-		out.Tasks[i].TargetPeers = cloneUint64s(s.Tasks[i].TargetPeers)
-		out.Tasks[i].ParticipantProgress = cloneSlice(s.Tasks[i].ParticipantProgress)
-		out.Tasks[i].ObservedVoters = cloneUint64s(s.Tasks[i].ObservedVoters)
-		out.Tasks[i].ObservedLearners = cloneUint64s(s.Tasks[i].ObservedLearners)
+	if len(out.Tasks) > 0 {
+		totalTaskUint64s := 0
+		for i := range s.Tasks {
+			totalTaskUint64s += len(s.Tasks[i].TargetPeers) + len(s.Tasks[i].ObservedVoters) + len(s.Tasks[i].ObservedLearners)
+		}
+		var u64Slab []uint64
+		if totalTaskUint64s > 0 {
+			u64Slab = make([]uint64, totalTaskUint64s)
+		}
+		off := 0
+		copyU64 := func(src []uint64) []uint64 {
+			if src == nil {
+				return nil
+			}
+			if len(src) == 0 {
+				return []uint64{}
+			}
+			n := copy(u64Slab[off:], src)
+			dst := u64Slab[off : off+n : off+n]
+			off += n
+			return dst
+		}
+		for i := range out.Tasks {
+			out.Tasks[i].TargetPeers = copyU64(s.Tasks[i].TargetPeers)
+			out.Tasks[i].ParticipantProgress = cloneSlice(s.Tasks[i].ParticipantProgress)
+			out.Tasks[i].ObservedVoters = copyU64(s.Tasks[i].ObservedVoters)
+			out.Tasks[i].ObservedLearners = copyU64(s.Tasks[i].ObservedLearners)
+		}
 	}
 	if s.ScheduledBackup != nil {
 		scheduledBackup := s.ScheduledBackup.Clone()

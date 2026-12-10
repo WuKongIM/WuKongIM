@@ -4,12 +4,54 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"slices"
+	"sync"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/wkprotoenc"
 )
+
+const (
+	readerOverflowBucket0Size = 4 << 10
+	readerOverflowBucket1Size = 16 << 10
+	readerOverflowBucket2Size = 64 << 10
+)
+
+var readerOverflowBufPools = [3]sync.Pool{
+	{New: func() any { b := make([]byte, readerOverflowBucket0Size); return &b }},
+	{New: func() any { b := make([]byte, readerOverflowBucket1Size); return &b }},
+	{New: func() any { b := make([]byte, readerOverflowBucket2Size); return &b }},
+}
+
+func acquireReaderOverflowBuf(need int) *[]byte {
+	switch {
+	case need <= readerOverflowBucket0Size:
+		return readerOverflowBufPools[0].Get().(*[]byte)
+	case need <= readerOverflowBucket1Size:
+		return readerOverflowBufPools[1].Get().(*[]byte)
+	case need <= readerOverflowBucket2Size:
+		return readerOverflowBufPools[2].Get().(*[]byte)
+	default:
+		return nil
+	}
+}
+
+func releaseReaderOverflowBuf(ptr *[]byte) {
+	if ptr == nil {
+		return
+	}
+	switch cap(*ptr) {
+	case readerOverflowBucket0Size:
+		*ptr = (*ptr)[:readerOverflowBucket0Size]
+		readerOverflowBufPools[0].Put(ptr)
+	case readerOverflowBucket1Size:
+		*ptr = (*ptr)[:readerOverflowBucket1Size]
+		readerOverflowBufPools[1].Put(ptr)
+	case readerOverflowBucket2Size:
+		*ptr = (*ptr)[:readerOverflowBucket2Size]
+		readerOverflowBufPools[2].Put(ptr)
+	}
+}
 
 // readerLoop reads WKProto frames from one captured TCP stream and routes them.
 func (c *Client) readerLoop(conn net.Conn, pending *pendingTracker, session *wkprotoenc.SessionCrypto) {
@@ -20,11 +62,35 @@ func (c *Client) readerLoop(conn net.Conn, pending *pendingTracker, session *wkp
 
 	base := make([]byte, c.cfg.ReadBufferSize)
 	buf := base[:0]
+	var overflow *[]byte
+	defer func() {
+		if overflow != nil {
+			releaseReaderOverflowBuf(overflow)
+			overflow = nil
+		}
+	}()
 	for {
 		// Read into the owned tail instead of retaining a second scratch buffer.
 		// Only a full incomplete frame needs growth; decoded payloads detach below.
 		if len(buf) == cap(buf) {
-			buf = slices.Grow(buf, max(len(buf), c.cfg.ReadBufferSize))
+			need := len(buf) + max(len(buf), c.cfg.ReadBufferSize)
+			if nextPtr := acquireReaderOverflowBuf(need); nextPtr != nil {
+				next := (*nextPtr)[:len(buf)]
+				copy(next, buf)
+				if overflow != nil {
+					releaseReaderOverflowBuf(overflow)
+				}
+				overflow = nextPtr
+				buf = next
+			} else {
+				next := make([]byte, len(buf), need)
+				copy(next, buf)
+				if overflow != nil {
+					releaseReaderOverflowBuf(overflow)
+					overflow = nil
+				}
+				buf = next
+			}
 		}
 		storage := buf[:cap(buf)]
 		n, readErr := conn.Read(storage[len(buf):])
@@ -40,7 +106,7 @@ func (c *Client) readerLoop(conn net.Conn, pending *pendingTracker, session *wkp
 					break
 				}
 				observedAt := time.Now()
-				detachPayload(f)
+				detachPayloadForRoute(f, session, c.cfg.DiscardInboundRecv)
 				if err := c.routeInboundFrameWithPendingAt(f, pending, session, conn, observedAt); err != nil {
 					c.failRead(conn, pending, err)
 					return
@@ -52,6 +118,10 @@ func (c *Client) readerLoop(conn net.Conn, pending *pendingTracker, session *wkp
 			if len(buf) <= len(base) {
 				copy(base, buf)
 				buf = base[:len(buf)]
+				if overflow != nil {
+					releaseReaderOverflowBuf(overflow)
+					overflow = nil
+				}
 			}
 			if err := c.completeTerminalFenceReadBatch(conn, len(buf)); err != nil {
 				c.failRead(conn, pending, err)
@@ -70,10 +140,22 @@ func (c *Client) readerLoop(conn net.Conn, pending *pendingTracker, session *wkp
 
 // detachPayload copies payload slices that were decoded from the shared read buffer.
 func detachPayload(f frame.Frame) {
+	detachPayloadForRoute(f, nil, false)
+}
+
+func detachPayloadForRoute(f frame.Frame, session *wkprotoenc.SessionCrypto, discardRecv bool) {
 	switch pkt := f.(type) {
 	case *frame.SendPacket:
 		pkt.Payload = append([]byte(nil), pkt.Payload...)
 	case *frame.RecvPacket:
+		if discardRecv {
+			return
+		}
+		// Encrypted RECV payloads are synchronously decrypted into a newly
+		// allocated plaintext slice before buf is compacted or reused.
+		if session != nil && !pkt.Setting.IsSet(frame.SettingNoEncrypt) {
+			return
+		}
 		pkt.Payload = append([]byte(nil), pkt.Payload...)
 	case *frame.EventPacket:
 		pkt.Data = append([]byte(nil), pkt.Data...)
