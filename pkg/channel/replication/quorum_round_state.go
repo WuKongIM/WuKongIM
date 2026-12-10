@@ -3,6 +3,7 @@ package replication
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,6 +23,13 @@ type roundWrite struct {
 	mode  roundWriteMode
 }
 
+const (
+	inlineRoundVoters    = 8
+	inlineRoundFollowers = 4
+)
+
+func noopDurabilityCompletion(durabilityCompletion) {}
+
 // durableRound advances only on completion, cancellation or its single hedge
 // timer. Callers must retain bounded admission until the terminal callback returns.
 // It creates no goroutine that waits for an individual proposal's durability.
@@ -35,8 +43,14 @@ type durableRound struct {
 	proposal              durableProposal
 	dispatcher            durabilityDispatcher
 	followers             []ch.NodeID
+	followersBuf          [inlineRoundFollowers]ch.NodeID
 	nextFollower, pending int
-	// completed admits at most one proof per voter.
+	// votersBuf + completedMask admit at most one proof per voter without
+	// allocating a map for typical clusters (<= 8 voters); completed handles
+	// larger voter sets or synthetic out-of-set voter callbacks.
+	votersBuf             [inlineRoundVoters]ch.NodeID
+	voterCount            uint8
+	completedMask         uint8
 	completed             map[ch.NodeID]bool
 	result                durableRoundResult
 	conflict, localFailed bool
@@ -62,42 +76,114 @@ type durableRound struct {
 // startDurableRound returns after initial dispatch, transferring exactly one
 // terminal callback on nil error. Admission rejection invokes no callback.
 func startDurableRound(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, proofs durableProofSink, complete func(durableRoundResult, error)) error {
-	if ctx == nil || dispatcher == nil || complete == nil || local == 0 || quorum <= 0 {
+	if ctx == nil || dispatcher == nil || complete == nil || local == 0 || quorum <= 0 || len(voters) == 0 || quorum > len(voters) {
 		return ch.ErrInvalidConfig
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	seen := make(map[ch.NodeID]bool, len(voters))
-	followers := make([]ch.NodeID, 0, len(voters))
-	for _, v := range voters {
-		if v == 0 || seen[v] {
-			return ch.ErrInvalidConfig
+	var (
+		votersBuf    [inlineRoundVoters]ch.NodeID
+		voterCount   uint8
+		followersBuf [inlineRoundFollowers]ch.NodeID
+		followers    []ch.NodeID
+		completed    map[ch.NodeID]bool
+		seenLocal    bool
+	)
+	if len(voters) <= inlineRoundVoters {
+		if len(voters)-1 <= inlineRoundFollowers {
+			followers = followersBuf[:0]
+		} else {
+			followers = make([]ch.NodeID, 0, len(voters)-1)
 		}
-		seen[v] = true
-		if v != local {
-			followers = append(followers, v)
+		for i, v := range voters {
+			if v == 0 {
+				return ch.ErrInvalidConfig
+			}
+			for j := 0; j < i; j++ {
+				if votersBuf[j] == v {
+					return ch.ErrInvalidConfig
+				}
+			}
+			votersBuf[i] = v
+			if v == local {
+				seenLocal = true
+			} else {
+				followers = append(followers, v)
+			}
 		}
+		voterCount = uint8(len(voters))
+	} else {
+		seen := make(map[ch.NodeID]bool, len(voters))
+		followers = make([]ch.NodeID, 0, len(voters)-1)
+		for _, v := range voters {
+			if v == 0 || seen[v] {
+				return ch.ErrInvalidConfig
+			}
+			seen[v] = true
+			if v == local {
+				seenLocal = true
+			} else {
+				followers = append(followers, v)
+			}
+		}
+		completed = make(map[ch.NodeID]bool, len(voters))
 	}
-	if !seen[local] || quorum > len(seen) {
+	if !seenLocal {
 		return ch.ErrInvalidConfig
 	}
 	if len(followers) > 1 {
 		start := preferredFollowerIndex(proposal.channelKey, len(followers))
-		followers = append(append(make([]ch.NodeID, 0, len(followers)), followers[start:]...), followers[:start]...)
+		if start > 0 {
+			if len(followers) == 2 {
+				followers[0], followers[1] = followers[1], followers[0]
+			} else {
+				slices.Reverse(followers[:start])
+				slices.Reverse(followers[start:])
+				slices.Reverse(followers)
+			}
+		}
 	}
-	r := &durableRound{ctx: ctx, workCtx: context.WithoutCancel(ctx), local: local, quorum: quorum, proposal: proposal.freeze(), dispatcher: dispatcher, followers: followers, completed: make(map[ch.NodeID]bool, len(voters)), result: durableRoundResult{outcome: ch.AppendOutcomeDefinitelyNotWritten}, starting: true, complete: complete, proofs: proofs}
-	writes := []roundWrite{r.reserveLocked(local, roundWriteDirect)}
-	for r.nextFollower < len(followers) && r.nextFollower < quorum-1 {
-		writes = append(writes, r.reserveLocked(followers[r.nextFollower], roundWriteDirect))
+	workCtx := ctx
+	if ctx.Done() != nil {
+		workCtx = context.WithoutCancel(ctx)
+	}
+	r := &durableRound{
+		ctx:        ctx,
+		workCtx:    workCtx,
+		local:      local,
+		quorum:     quorum,
+		proposal:   proposal.freeze(),
+		dispatcher: dispatcher,
+		votersBuf:  votersBuf,
+		voterCount: voterCount,
+		completed:  completed,
+		result:     durableRoundResult{outcome: ch.AppendOutcomeDefinitelyNotWritten},
+		starting:   true,
+		complete:   complete,
+		proofs:     proofs,
+	}
+	if len(followers) <= inlineRoundFollowers {
+		copy(r.followersBuf[:], followers)
+		r.followers = r.followersBuf[:len(followers)]
+	} else {
+		r.followers = followers
+	}
+	var initialWritesBuf [4]roundWrite
+	writes := initialWritesBuf[:0]
+	writes = append(writes, r.reserveLocked(local, roundWriteDirect))
+	for r.nextFollower < len(r.followers) && r.nextFollower < quorum-1 {
+		writes = append(writes, r.reserveLocked(r.followers[r.nextFollower], roundWriteDirect))
 		r.nextFollower++
 	}
 	r.dispatch(writes)
 	r.mu.Lock()
 	var hedgeNow bool
 	if !r.terminal {
-		r.stopCancel = context.AfterFunc(ctx, r.cancel)
-		if h, ok := dispatcher.(hedgedReplicaDispatcher); ok && !r.hedgeStopped && r.nextFollower < len(followers) {
+		if ctx.Done() != nil {
+			r.stopCancel = context.AfterFunc(ctx, r.cancel)
+		}
+		if h, ok := dispatcher.(hedgedReplicaDispatcher); ok && !r.hedgeStopped && r.nextFollower < len(r.followers) {
 			if delay := h.replicaHedgeDelay(); delay > 0 {
 				r.hedge = time.AfterFunc(delay, r.onHedge)
 			} else {
@@ -106,15 +192,38 @@ func startDurableRound(ctx context.Context, local ch.NodeID, voters []ch.NodeID,
 		}
 	}
 	r.starting = false
-	finish := r.finishLocked()
+	finish, res, finishErr := r.finishLocked()
 	r.mu.Unlock()
 	if finish != nil {
-		finish()
+		finish(res, finishErr)
 	}
 	if hedgeNow {
 		r.onHedge()
 	}
 	return nil
+}
+
+func (r *durableRound) markCompletedLocked(voter ch.NodeID) bool {
+	if r.voterCount > 0 {
+		for i := uint8(0); i < r.voterCount; i++ {
+			if r.votersBuf[i] == voter {
+				bit := uint8(1) << i
+				if r.completedMask&bit != 0 {
+					return true
+				}
+				r.completedMask |= bit
+				return false
+			}
+		}
+	}
+	if r.completed == nil {
+		r.completed = make(map[ch.NodeID]bool, 1)
+	}
+	if r.completed[voter] {
+		return true
+	}
+	r.completed[voter] = true
+	return false
 }
 
 func (r *durableRound) reserveLocked(voter ch.NodeID, mode roundWriteMode) roundWrite {
@@ -128,9 +237,16 @@ func (r *durableRound) stopHedgeLocked() {
 		r.hedge.Stop()
 	}
 }
-func (r *durableRound) remainingLocked(mode roundWriteMode) []roundWrite {
+func (r *durableRound) remainingLocked(mode roundWriteMode, dst []roundWrite) []roundWrite {
 	r.stopHedgeLocked()
-	writes := make([]roundWrite, 0, len(r.followers)-r.nextFollower)
+	rem := len(r.followers) - r.nextFollower
+	if rem <= 0 {
+		return nil
+	}
+	writes := dst[:0]
+	if cap(writes) < rem {
+		writes = make([]roundWrite, 0, rem)
+	}
 	for r.nextFollower < len(r.followers) {
 		writes = append(writes, r.reserveLocked(r.followers[r.nextFollower], mode))
 		r.nextFollower++
@@ -142,6 +258,21 @@ func (r *durableRound) remainingLocked(mode roundWriteMode) []roundWrite {
 // inline completions can therefore advance the same state machine safely.
 func (r *durableRound) dispatch(writes []roundWrite) {
 	for _, write := range writes {
+		if write.mode == roundWriteDeferred {
+			if d, ok := r.dispatcher.(deferredReplicaDispatcher); ok {
+				if err := r.submitDeferred(d, write); err != nil {
+					r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
+				}
+				r.mu.Lock()
+				r.dispatching--
+				finish, res, finishErr := r.finishLocked()
+				r.mu.Unlock()
+				if finish != nil {
+					finish(res, finishErr)
+				}
+				continue
+			}
+		}
 		done := func(c durabilityCompletion) { r.onResult(write.voter, c) }
 		err := r.submit(write, done)
 		if err != nil {
@@ -149,12 +280,27 @@ func (r *durableRound) dispatch(writes []roundWrite) {
 		}
 		r.mu.Lock()
 		r.dispatching--
-		finish := r.finishLocked()
+		finish, res, finishErr := r.finishLocked()
 		r.mu.Unlock()
 		if finish != nil {
-			finish()
+			finish(res, finishErr)
 		}
 	}
+}
+
+func (r *durableRound) submitDeferred(d deferredReplicaDispatcher, write roundWrite) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = nil
+			r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errPeerOutcomeUnknown})
+		}
+	}()
+	cb := noopDurabilityCompletion
+	if r.proofs != nil {
+		voter := write.voter
+		cb = func(c durabilityCompletion) { r.reportProof(voter, c) }
+	}
+	return d.submitReplicaDeferred(r.workCtx, write.voter, r.proposal, cb)
 }
 
 // submit transfers one write to its dispatcher. A dispatcher panic leaves
@@ -172,12 +318,6 @@ func (r *durableRound) submit(write roundWrite, done func(durabilityCompletion))
 			err = r.dispatcher.submitLocal(r.workCtx, r.proposal, done)
 		case write.mode == roundWriteHedge:
 			err = r.dispatcher.(hedgedReplicaDispatcher).submitReplicaHedged(r.workCtx, write.voter, r.proposal, done)
-		case write.mode == roundWriteDeferred:
-			if d, ok := r.dispatcher.(deferredReplicaDispatcher); ok {
-				err = d.submitReplicaDeferred(r.workCtx, write.voter, r.proposal, func(c durabilityCompletion) { r.reportProof(write.voter, c) })
-			} else {
-				err = r.dispatcher.submitReplica(r.workCtx, write.voter, r.proposal, done)
-			}
 		default:
 			err = r.dispatcher.submitReplica(r.workCtx, write.voter, r.proposal, done)
 		}
@@ -192,10 +332,11 @@ func (r *durableRound) onHedge() {
 		return
 	}
 	r.stopHedgeLocked()
-	write := r.reserveLocked(r.followers[r.nextFollower], roundWriteHedge)
+	var writeBuf [1]roundWrite
+	writeBuf[0] = r.reserveLocked(r.followers[r.nextFollower], roundWriteHedge)
 	r.nextFollower++
 	r.mu.Unlock()
-	r.dispatch([]roundWrite{write})
+	r.dispatch(writeBuf[:])
 }
 func (r *durableRound) cancel() {
 	r.mu.Lock()
@@ -203,15 +344,16 @@ func (r *durableRound) cancel() {
 		r.mu.Unlock()
 		return
 	}
-	writes := r.remainingLocked(roundWriteDirect)
+	var writesBuf [4]roundWrite
+	writes := r.remainingLocked(roundWriteDirect, writesBuf[:0])
 	r.result.outcome = ch.AppendOutcomeUnknown
 	r.terminal = true
 	r.terminalErr = r.ctx.Err()
-	finish := r.finishLocked()
+	finish, res, finishErr := r.finishLocked()
 	r.mu.Unlock()
 	r.dispatch(writes)
 	if finish != nil {
-		finish()
+		finish(res, finishErr)
 	}
 }
 
@@ -220,11 +362,10 @@ func (r *durableRound) cancel() {
 func (r *durableRound) onResult(voter ch.NodeID, c durabilityCompletion) {
 	r.reportProof(voter, c)
 	r.mu.Lock()
-	if r.terminal || r.completed[voter] {
+	if r.terminal || r.markCompletedLocked(voter) {
 		r.mu.Unlock()
 		return
 	}
-	r.completed[voter] = true
 	r.pending--
 	local := voter == r.local
 	repair := c.follower != 0 || c.needFrom != 0
@@ -234,6 +375,7 @@ func (r *durableRound) onResult(voter ch.NodeID, c durabilityCompletion) {
 	} else if validRepair {
 		r.result.repairs = append(r.result.repairs, followerRepairFor(r.proposal, c.follower, c.needFrom))
 	}
+	var writesBuf [4]roundWrite
 	var writes []roundWrite
 	if local && c.outcome == ch.AppendOutcomeConflict {
 		r.result.outcome = ch.AppendOutcomeConflict
@@ -258,15 +400,16 @@ func (r *durableRound) onResult(voter ch.NodeID, c durabilityCompletion) {
 		}
 		switch {
 		case r.result.localDurable && r.result.durableVotes >= r.quorum:
-			writes = r.remainingLocked(roundWriteDeferred)
+			writes = r.remainingLocked(roundWriteDeferred, writesBuf[:0])
 			r.result.outcome = ch.AppendOutcomeDurable
 			r.terminal = true
 		case local && !c.outcome.Durable():
 			r.localFailed = true
-			writes = r.remainingLocked(roundWriteDirect)
+			writes = r.remainingLocked(roundWriteDirect, writesBuf[:0])
 		case !r.localFailed && !local && !c.outcome.Durable() && r.nextFollower < len(r.followers):
 			r.stopHedgeLocked()
-			writes = []roundWrite{r.reserveLocked(r.followers[r.nextFollower], roundWriteDirect)}
+			writesBuf[0] = r.reserveLocked(r.followers[r.nextFollower], roundWriteDirect)
+			writes = writesBuf[:1]
 			r.nextFollower++
 		}
 		if !r.terminal && r.pending == 0 {
@@ -282,11 +425,11 @@ func (r *durableRound) onResult(voter ch.NodeID, c durabilityCompletion) {
 			}
 		}
 	}
-	finish := r.finishLocked()
+	finish, res, finishErr := r.finishLocked()
 	r.mu.Unlock()
 	r.dispatch(writes)
 	if finish != nil {
-		finish()
+		finish(res, finishErr)
 	}
 }
 
@@ -301,15 +444,14 @@ func (r *durableRound) reportProof(voter ch.NodeID, c durabilityCompletion) {
 
 // finishLocked transfers terminal publication once every planned submission has
 // crossed the dispatcher boundary. Dependency completions may still arrive late.
-func (r *durableRound) finishLocked() func() {
+func (r *durableRound) finishLocked() (func(durableRoundResult, error), durableRoundResult, error) {
 	if !r.terminal || r.delivered || r.starting || r.dispatching != 0 {
-		return nil
+		return nil, durableRoundResult{}, nil
 	}
 	r.delivered = true
 	r.stopHedgeLocked()
 	if r.stopCancel != nil {
 		r.stopCancel()
 	}
-	result, err, complete := r.result, r.terminalErr, r.complete
-	return func() { complete(result, err) }
+	return r.complete, r.result, r.terminalErr
 }

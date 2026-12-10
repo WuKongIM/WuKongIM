@@ -3,9 +3,10 @@ package channelappend
 import (
 	"context"
 	"errors"
-	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"sync"
 	"time"
 
+	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 )
 
@@ -47,6 +48,7 @@ type preparePorts struct {
 }
 
 type prepareOutcome struct {
+	itemCount        int
 	results          []SendBatchItemResult
 	prepared         []preparedSend
 	realtime         []preparedSend
@@ -60,10 +62,10 @@ func (allowAllAuthorizer) AuthorizeSend(context.Context, SendCommand) (Decision,
 }
 
 func prepareBatch(runtimeCtx context.Context, items []SendBatchItem, ports preparePorts, lookupIdempotency bool) prepareOutcome {
-	results := make([]SendBatchItemResult, len(items))
+	var results []SendBatchItemResult
 	prepared := make([]preparedSend, 0, len(items))
 	var realtime []preparedSend
-	canonicalResults := make([]canonicalTerminalResult, 0, len(items))
+	var canonicalResults []canonicalTerminalResult
 
 	for i, item := range items {
 		ctx := item.Context
@@ -75,6 +77,9 @@ func prepareBatch(runtimeCtx context.Context, items []SendBatchItem, ports prepa
 		cancelEffectCtx()
 		next.setItemMetadata(i, ctx, item.Deadline)
 		if done {
+			if results == nil {
+				results = make([]SendBatchItemResult, len(items))
+			}
 			results[i] = SendBatchItemResult{Result: next.result, Err: next.err}
 			if next.canonicalResult {
 				canonicalResults = append(canonicalResults, canonicalTerminalResult{
@@ -92,6 +97,7 @@ func prepareBatch(runtimeCtx context.Context, items []SendBatchItem, ports prepa
 	}
 
 	return prepareOutcome{
+		itemCount:        len(items),
 		results:          results,
 		prepared:         prepared,
 		realtime:         realtime,
@@ -140,6 +146,116 @@ func preparedCommandMatchesTarget(target AuthorityTarget, cmd SendCommand) bool 
 		(f == (metadb.PersonDirectoryAppendFence{}) || (f.Valid() && f.ChannelEpoch == target.Epoch && f.LeaderEpoch == target.LeaderEpoch && f.RouteGeneration == target.RouteGeneration))
 }
 
+// dualCancelContext preserves itemCtx values/deadline while propagating both
+// itemCtx and runtimeCtx cancellation without allocating a Done channel or
+// context.AfterFunc callbacks unless Done() is actually observed.
+type dualCancelContext struct {
+	itemCtx    context.Context
+	runtimeCtx context.Context
+
+	mu         sync.Mutex
+	canceled   bool
+	doneClosed bool
+	done       chan struct{}
+	stopItem   func() bool
+	stopRT     func() bool
+}
+
+func (c *dualCancelContext) Deadline() (time.Time, bool) {
+	return c.itemCtx.Deadline()
+}
+
+func (c *dualCancelContext) Value(key any) any {
+	return c.itemCtx.Value(key)
+}
+
+func (c *dualCancelContext) Err() error {
+	if err := c.itemCtx.Err(); err != nil {
+		return err
+	}
+	if c.runtimeCtx.Err() != nil {
+		return context.Canceled
+	}
+	c.mu.Lock()
+	canceled := c.canceled
+	c.mu.Unlock()
+	if canceled {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (c *dualCancelContext) Done() <-chan struct{} {
+	c.mu.Lock()
+	if c.done != nil {
+		ch := c.done
+		c.mu.Unlock()
+		return ch
+	}
+	ch := make(chan struct{})
+	c.done = ch
+	if c.canceled || c.itemCtx.Err() != nil || c.runtimeCtx.Err() != nil {
+		c.doneClosed = true
+		close(ch)
+		c.mu.Unlock()
+		return ch
+	}
+	c.mu.Unlock()
+	var stopItem func() bool
+	if c.itemCtx.Done() != nil {
+		stopItem = context.AfterFunc(c.itemCtx, c.closeDone)
+	}
+	stopRT := context.AfterFunc(c.runtimeCtx, c.closeDone)
+	c.mu.Lock()
+	if c.doneClosed || c.canceled {
+		c.mu.Unlock()
+		if stopItem != nil {
+			stopItem()
+		}
+		stopRT()
+		return ch
+	}
+	c.stopItem = stopItem
+	c.stopRT = stopRT
+	c.mu.Unlock()
+	return ch
+}
+
+func (c *dualCancelContext) closeDone() {
+	c.mu.Lock()
+	if c.done != nil && !c.doneClosed {
+		c.doneClosed = true
+		close(c.done)
+	}
+	stopItem, stopRT := c.stopItem, c.stopRT
+	c.stopItem, c.stopRT = nil, nil
+	c.mu.Unlock()
+	if stopItem != nil {
+		stopItem()
+	}
+	if stopRT != nil {
+		stopRT()
+	}
+}
+
+func (c *dualCancelContext) cancel() {
+	c.mu.Lock()
+	c.canceled = true
+	if c.done != nil && !c.doneClosed {
+		c.doneClosed = true
+		close(c.done)
+	}
+	stopItem, stopRT := c.stopItem, c.stopRT
+	c.stopItem, c.stopRT = nil, nil
+	c.mu.Unlock()
+	if stopItem != nil {
+		stopItem()
+	}
+	if stopRT != nil {
+		stopRT()
+	}
+}
+
 func prepareItemContext(runtimeCtx context.Context, itemCtx context.Context) (context.Context, context.CancelFunc) {
 	if itemCtx == nil {
 		itemCtx = context.Background()
@@ -147,12 +263,14 @@ func prepareItemContext(runtimeCtx context.Context, itemCtx context.Context) (co
 	if runtimeCtx == nil || runtimeCtx.Done() == nil {
 		return itemCtx, noopCancel
 	}
-	ctx, cancel := context.WithCancel(itemCtx)
-	stopRuntimeCancel := context.AfterFunc(runtimeCtx, cancel)
-	return ctx, func() {
-		stopRuntimeCancel()
-		cancel()
+	if itemCtx == context.Background() || itemCtx == context.TODO() {
+		return runtimeCtx, noopCancel
 	}
+	dual := &dualCancelContext{
+		itemCtx:    itemCtx,
+		runtimeCtx: runtimeCtx,
+	}
+	return dual, dual.cancel
 }
 
 func noopCancel() {}

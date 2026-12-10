@@ -153,6 +153,12 @@ func (m ProposalManifest) ValidFor(expectedBase uint64, recordCount int) bool {
 // DeriveProposalEntries constructs the entry-by-entry hash chain for records.
 // recordAt must return immutable semantic records in proposal order.
 func DeriveProposalEntries(manifest ProposalManifest, recordCount int, recordAt func(int) Record) ([]EntryIdentity, bool) {
+	return DeriveProposalEntriesInto(nil, manifest, recordCount, recordAt)
+}
+
+// DeriveProposalEntriesInto constructs the entry-by-entry hash chain for records
+// into dst when dst has sufficient capacity, avoiding per-proposal slice allocations.
+func DeriveProposalEntriesInto(dst []EntryIdentity, manifest ProposalManifest, recordCount int, recordAt func(int) Record) ([]EntryIdentity, bool) {
 	if InternalProposalVersion(manifest.Version) && recordCount != 1 {
 		return nil, false
 	}
@@ -169,7 +175,12 @@ func DeriveProposalEntries(manifest ProposalManifest, recordCount int, recordAt 
 	} else if manifest.PreviousTerm == 0 || manifest.PreviousDigest == (EntryDigest{}) {
 		return nil, false
 	}
-	entries := make([]EntryIdentity, 0, recordCount)
+	var entries []EntryIdentity
+	if cap(dst) >= recordCount {
+		entries = dst[:0]
+	} else {
+		entries = make([]EntryIdentity, 0, recordCount)
+	}
 	previousTerm := manifest.PreviousTerm
 	previousIndex := manifest.PreviousIndex
 	previousDigest := manifest.PreviousDigest

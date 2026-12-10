@@ -215,16 +215,18 @@ func (w *channelWriter) advance() {
 	}
 	var appendEff appendEffect
 	var commitEff commitEffect
+	var preparedBuf [2]preparedInboxBatch
 	for {
 		w.waitForInboxCoalesce()
 		w.mu.Lock()
 		inbox := w.takeInboxLocked()
 		if len(inbox) > 0 {
 			w.mu.Unlock()
-			prepared := w.prepareInbox(inbox)
+			prepared := w.prepareInboxInto(preparedBuf[:0], inbox)
 			w.mu.Lock()
 			realtime, handoffRejected := w.admitPreparedInboxLocked(prepared)
 			w.mu.Unlock()
+			clear(prepared)
 			w.observeHandoffRejection(handoffRejected)
 			w.runRealtimeDispatches(realtime)
 			w.mu.Lock()
@@ -264,16 +266,18 @@ func (w *channelWriter) advance() {
 
 func (w *channelWriter) advanceAppendOnly() {
 	var appendEff appendEffect
+	var preparedBuf [2]preparedInboxBatch
 	for {
 		w.waitForInboxCoalesce()
 		w.mu.Lock()
 		inbox := w.takeInboxLocked()
 		if len(inbox) > 0 {
 			w.mu.Unlock()
-			prepared := w.prepareInbox(inbox)
+			prepared := w.prepareInboxInto(preparedBuf[:0], inbox)
 			w.mu.Lock()
 			realtime, handoffRejected := w.admitPreparedInboxLocked(prepared)
 			w.mu.Unlock()
+			clear(prepared)
 			w.observeHandoffRejection(handoffRejected)
 			w.runRealtimeDispatches(realtime)
 			w.mu.Lock()
@@ -305,10 +309,19 @@ func (w *channelWriter) takeInboxLocked() []submittedBatch {
 
 // prepareInbox runs CPU-side send preparation outside channelWriter.mu.
 func (w *channelWriter) prepareInbox(inbox []submittedBatch) []preparedInboxBatch {
+	return w.prepareInboxInto(nil, inbox)
+}
+
+func (w *channelWriter) prepareInboxInto(dst []preparedInboxBatch, inbox []submittedBatch) []preparedInboxBatch {
 	if len(inbox) == 0 {
 		return nil
 	}
-	prepared := make([]preparedInboxBatch, 0, len(inbox))
+	var prepared []preparedInboxBatch
+	if cap(dst) >= len(inbox) {
+		prepared = dst[:0]
+	} else {
+		prepared = make([]preparedInboxBatch, 0, len(inbox))
+	}
 	for _, batch := range inbox {
 		batch.future.rpcTrace.beginPrepare()
 		outcome := prepareBatch(w.ports.runtimeCtx, batch.items, w.ports.prepare, batch.target.WriteFenced)
@@ -336,48 +349,85 @@ func (w *channelWriter) admitPreparedInboxLocked(prepared []preparedInboxBatch) 
 // admitPreparedLocked applies prepare results: completes terminal items on the
 // future immediately and enqueues append-bound items, honoring canAdmit backpressure.
 func (w *channelWriter) admitPreparedLocked(batch submittedBatch, outcome prepareOutcome) ([]realtimeDispatch, int) {
+	itemCount := outcome.itemCount
+	if itemCount == 0 {
+		itemCount = len(outcome.results)
+	}
+	setOutcomeResult := func(index int, res SendBatchItemResult) {
+		if outcome.results == nil {
+			outcome.results = make([]SendBatchItemResult, itemCount)
+		}
+		outcome.results[index] = res
+	}
 	handoffRejected := 0
 	for _, item := range outcome.canonicalResults {
 		if !preparedCommandMatchesTarget(batch.target, item.command) {
-			outcome.results[item.index] = SendBatchItemResult{Err: ErrStaleRoute}
+			setOutcomeResult(item.index, SendBatchItemResult{Err: ErrStaleRoute})
 		}
 	}
 
-	matching := make([]preparedSend, 0, len(outcome.prepared))
-	pendingIndex := make(map[int]struct{}, len(outcome.prepared)+len(outcome.realtime))
+	var pendingStack [64]bool
+	var pendingFlags []bool
+	if itemCount <= len(pendingStack) {
+		pendingFlags = pendingStack[:itemCount]
+	} else {
+		pendingFlags = make([]bool, itemCount)
+	}
+	pendingCount := 0
+
+	matching := outcome.prepared[:0]
 	for _, item := range outcome.prepared {
 		if !preparedCommandMatchesTarget(batch.target, item.Command) {
-			outcome.results[item.Index] = SendBatchItemResult{Err: ErrStaleRoute}
+			setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrStaleRoute})
 			continue
 		}
 		item.future = batch.future
 		matching = append(matching, item)
-		pendingIndex[item.Index] = struct{}{}
+		if !pendingFlags[item.Index] {
+			pendingFlags[item.Index] = true
+			pendingCount++
+		}
 	}
-	realtimeItems := make([]preparedSend, 0, len(outcome.realtime))
+	if len(matching) < len(outcome.prepared) {
+		clear(outcome.prepared[len(matching):])
+	}
+	realtimeItems := outcome.realtime[:0]
 	for _, item := range outcome.realtime {
 		if !preparedCommandMatchesTarget(batch.target, item.Command) {
-			outcome.results[item.Index] = SendBatchItemResult{Err: ErrStaleRoute}
+			setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrStaleRoute})
 			continue
 		}
 		item.future = batch.future
 		realtimeItems = append(realtimeItems, item)
-		pendingIndex[item.Index] = struct{}{}
+		if !pendingFlags[item.Index] {
+			pendingFlags[item.Index] = true
+			pendingCount++
+		}
+	}
+	if len(realtimeItems) < len(outcome.realtime) {
+		clear(outcome.realtime[len(realtimeItems):])
 	}
 	if len(matching) > 0 {
 		w.state.refreshTargetMetadata(batch.target)
 		if w.state.canAdmit(len(matching)) {
 			admitted := matching[:0]
+			hasPostCommit := w.ports.commit.hasPostCommitWork()
 			for _, item := range matching {
-				if w.ports.commit.hasPostCommitWork() {
+				if hasPostCommit {
 					if !w.ports.handoff.tryAcquire(batch.future, item.Index) {
-						delete(pendingIndex, item.Index)
-						outcome.results[item.Index] = SendBatchItemResult{Err: ErrChannelBusy}
+						if pendingFlags[item.Index] {
+							pendingFlags[item.Index] = false
+							pendingCount--
+						}
+						setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrChannelBusy})
 						handoffRejected++
 						continue
 					}
 				}
 				admitted = append(admitted, item)
+			}
+			if len(admitted) < len(matching) {
+				clear(matching[len(admitted):])
 			}
 			w.state.enqueuePrepared(admitted)
 			if len(admitted) > 0 {
@@ -387,15 +437,26 @@ func (w *channelWriter) admitPreparedLocked(batch submittedBatch, outcome prepar
 			w.ports.metrics.observePressure()
 		} else {
 			for _, item := range matching {
-				delete(pendingIndex, item.Index)
-				outcome.results[item.Index] = SendBatchItemResult{Err: ErrChannelBusy}
+				if pendingFlags[item.Index] {
+					pendingFlags[item.Index] = false
+					pendingCount--
+				}
+				setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrChannelBusy})
 			}
 		}
 	}
-	batch.future.completeItems(outcome.results, func(index int) bool {
-		_, pending := pendingIndex[index]
-		return !pending
-	})
+	if pendingCount < itemCount && batch.future != nil {
+		for i := 0; i < itemCount; i++ {
+			if pendingFlags[i] {
+				continue
+			}
+			var res SendBatchItemResult
+			if i < len(outcome.results) {
+				res = outcome.results[i]
+			}
+			batch.future.completeItem(i, res)
+		}
+	}
 	if len(realtimeItems) == 0 {
 		return nil, handoffRejected
 	}
@@ -516,7 +577,10 @@ func (w *channelWriter) completeRealtimeScheduleError(items []preparedSend, err 
 }
 
 func (w *channelWriter) applyAppendCompletion(event appendCompletedEvent) {
-	var dispatch []appendCompletionDispatchItem
+	var eventsStack [2]appendCompletedEvent
+	events := eventsStack[:0]
+	var releases []postCommitReservation
+	hasPostCommit := w.ports.commit.hasPostCommitWork()
 	w.mu.Lock()
 	w.state.recordAppendCompletion(event)
 	for {
@@ -537,47 +601,40 @@ func (w *channelWriter) applyAppendCompletion(event appendCompletedEvent) {
 			w.state.agentGroupCache = next.agentGroupCache
 		}
 		w.ports.metrics.addAppendInflightItems(-len(next.items))
-		for _, completion := range next.items {
-			handedOff := false
-			if w.ports.commit.hasPostCommitWork() &&
-				completion.committed &&
-				completion.traceErr == nil &&
-				completion.result.Err == nil &&
-				completion.result.Result.Reason == ReasonSuccess {
-				envelope := committedEnvelopeForAppend(completion.item, completion.appended)
-				w.state.enqueueCommitted(envelope, postCommitReservation{
-					future: completion.item.future,
-					index:  completion.item.Index,
-				})
-				w.ports.metrics.addPostCommitBacklog(1)
-				handedOff = true
+		if hasPostCommit {
+			for i := range next.items {
+				completion := &next.items[i]
+				if completion.committed &&
+					completion.traceErr == nil &&
+					completion.result.Err == nil &&
+					completion.result.Result.Reason == ReasonSuccess {
+					envelope := committedEnvelopeForAppend(completion.item, completion.appended)
+					w.state.enqueueCommitted(envelope, postCommitReservation{
+						future: completion.item.future,
+						index:  completion.item.Index,
+					})
+					w.ports.metrics.addPostCommitBacklog(1)
+				} else {
+					releases = append(releases, postCommitReservation{
+						future: completion.item.future,
+						index:  completion.item.Index,
+					})
+				}
 			}
-			dispatch = append(dispatch, appendCompletionDispatchItem{
-				completion:         completion,
-				duration:           next.duration,
-				releaseReservation: w.ports.commit.hasPostCommitWork() && !handedOff,
-			})
 		}
+		events = append(events, next)
 	}
 	w.mu.Unlock()
-	for _, item := range dispatch {
-		if item.releaseReservation {
-			w.ports.handoff.release(postCommitReservation{
-				future: item.completion.item.future,
-				index:  item.completion.item.Index,
-			})
-		}
+	for _, reservation := range releases {
+		w.ports.handoff.release(reservation)
 	}
 	w.ports.metrics.observePressure()
-	for _, item := range dispatch {
-		w.dispatchAppendItemCompletion(item.completion, item.duration)
+	for i := range events {
+		ev := &events[i]
+		for j := range ev.items {
+			w.dispatchAppendItemCompletion(ev.items[j], ev.duration)
+		}
 	}
-}
-
-type appendCompletionDispatchItem struct {
-	completion         appendItemCompletion
-	duration           time.Duration
-	releaseReservation bool
 }
 
 func (w *channelWriter) dispatchAppendItemCompletion(completion appendItemCompletion, dur time.Duration) {

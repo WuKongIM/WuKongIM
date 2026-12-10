@@ -82,8 +82,9 @@ type quorumChannel struct {
 	inflight bool
 	// Committed retries need only their verified manifest. The installed
 	// generation owns the authority and the manifest already binds the range.
-	retained map[ch.CommandID]ch.ProposalManifest
-	order    []ch.CommandID
+	retained  map[ch.CommandID]ch.ProposalManifest
+	order     []ch.CommandID
+	orderHead int
 	// promised is the authority whose durable promise quorum proved the
 	// installed frontier; zero after a barrier-mode install. A promised
 	// frontier may keep an older authority's tail because no barrier is written.
@@ -229,6 +230,7 @@ func (l *quorumLog) Install(ctx context.Context, authority Authority) (installed
 	// Empty and sparse Channels pay for current receipts, not future retry headroom.
 	state.retained = nil
 	state.order = state.order[:0]
+	state.orderHead = 0
 	l.scheduleLearners(state, 1)
 	return Installed{Authority: authority.ID, LEO: state.frontier.LEO, HW: state.hw}, nil
 }
@@ -254,6 +256,7 @@ func fenceQuorumChannel(state *quorumChannel, authority Authority) {
 	state.pending = nil
 	state.retained = nil
 	state.order = state.order[:0]
+	state.orderHead = 0
 }
 
 // Release removes retry acceleration and sequencing state for one quiesced
@@ -291,6 +294,7 @@ func (l *quorumLog) Release(key ch.ChannelKey, expected AuthorityID) bool {
 	state.pending = nil
 	state.retained = nil
 	state.order = nil
+	state.orderHead = 0
 	delete(l.channels, key)
 	l.mu.Unlock()
 	state.mu.Unlock()
@@ -587,16 +591,21 @@ func (l *quorumLog) remember(state *quorumChannel, manifest ch.ProposalManifest)
 		state.retained[command] = manifest
 		return
 	}
-	if len(state.order) == l.cfg.MaxRetainedCommands {
-		delete(state.retained, state.order[0])
-		copy(state.order, state.order[1:])
-		state.order = state.order[:len(state.order)-1]
-	}
 	if state.retained == nil {
 		state.retained = make(map[ch.CommandID]ch.ProposalManifest)
 	}
+	if len(state.order) < l.cfg.MaxRetainedCommands {
+		state.retained[command] = manifest
+		state.order = append(state.order, command)
+		return
+	}
+	delete(state.retained, state.order[state.orderHead])
+	state.order[state.orderHead] = command
+	state.orderHead++
+	if state.orderHead == len(state.order) {
+		state.orderHead = 0
+	}
 	state.retained[command] = manifest
-	state.order = append(state.order, command)
 }
 
 func (l *quorumLog) channel(key ch.ChannelKey, id ch.ChannelID) (*quorumChannel, error) {

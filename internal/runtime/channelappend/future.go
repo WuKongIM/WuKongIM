@@ -24,14 +24,16 @@ type Future struct {
 	// or a guess from nil trace ownership. It stays with this original Future.
 	rpcReference *sendtrace.RPCReference
 
-	mu      sync.Mutex
-	results []SendBatchItemResult
+	mu           sync.Mutex
+	results      []SendBatchItemResult
+	inlineResult [1]SendBatchItemResult
 	// itemState keeps completion and post-commit reservation ownership aligned
 	// with the corresponding result without another per-item allocation.
-	itemState []uint8
-	remain    int
-	closed    bool
-	onDone    func()
+	itemState   []uint8
+	inlineState [1]uint8
+	remain      int
+	closed      bool
+	onDone      func()
 }
 
 func newFuture(itemCount int) *Future {
@@ -42,16 +44,21 @@ func newFuture(itemCount int) *Future {
 	// be called more than once, so returned results are snapshots rather than
 	// aliases into these buffers.
 	future := &Future{
-		done:      make(chan struct{}),
-		results:   make([]SendBatchItemResult, itemCount),
-		itemState: make([]uint8, itemCount),
-		remain:    itemCount,
+		done:   make(chan struct{}),
+		remain: itemCount,
 	}
-	if itemCount == 0 {
+	switch itemCount {
+	case 0:
 		future.once.Do(func() {
 			future.closed = true
 			close(future.done)
 		})
+	case 1:
+		future.results = future.inlineResult[:]
+		future.itemState = future.inlineState[:]
+	default:
+		future.results = make([]SendBatchItemResult, itemCount)
+		future.itemState = make([]uint8, itemCount)
 	}
 	return future
 }

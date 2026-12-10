@@ -14,17 +14,17 @@ import (
 func (r *Reactor) handleAppend(event Event) {
 	rc, err := r.lookupLoadedChannel(event.Key)
 	if err != nil {
-		event.Future.Complete(Result{Err: err})
+		event.Future.CompleteErr(err)
 		return
 	}
 	if err := r.validateAppendEvent(event.Context, rc, event); err != nil {
-		event.Future.Complete(Result{Err: err})
+		event.Future.CompleteErr(err)
 		return
 	}
 	admittedAt := time.Now()
 	req := newAppendRequest(event, admittedAt)
 	if err := r.enqueueAppendRequest(rc, req); err != nil {
-		event.Future.Complete(Result{Err: err})
+		event.Future.CompleteErr(err)
 		return
 	}
 	r.cancelLeaderEvictionForAppend(rc, admittedAt)
@@ -333,7 +333,7 @@ func (r *Reactor) finishAppendInflightBatch(rc *runtimeChannel, appendErr error,
 			if future := rc.waiters[req.opID]; future != nil {
 				delete(rc.waiters, req.opID)
 				r.unregisterAppendCancelContext(rc, req.opID)
-				r.completeAppendFuture(rc, req.opID, future, Result{Err: appendErr})
+				r.completeAppendErr(rc, req.opID, future, appendErr)
 			}
 		}
 	}

@@ -38,7 +38,7 @@ func (r *Reactor) handleLeaderPull(event Event) {
 	}
 	rc, err := r.lookupLoadedChannel(event.Key)
 	if err != nil {
-		event.Future.Complete(Result{Err: err})
+		event.Future.CompleteErr(err)
 		return
 	}
 	ctx := event.Context
@@ -46,41 +46,41 @@ func (r *Reactor) handleLeaderPull(event Event) {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		event.Future.Complete(Result{Err: err})
+		event.Future.CompleteErr(err)
 		return
 	}
 	if rc.state.Role != ch.RoleLeader {
-		event.Future.Complete(Result{Err: ch.ErrNotLeader})
+		event.Future.CompleteErr(ch.ErrNotLeader)
 		return
 	}
 	if event.Pull.ChannelKey != rc.state.Key || event.Pull.ChannelID != rc.state.ID || event.Pull.Epoch != rc.state.Epoch || event.Pull.LeaderEpoch != rc.state.LeaderEpoch {
-		event.Future.Complete(Result{Err: ch.ErrStaleMeta})
+		event.Future.CompleteErr(ch.ErrStaleMeta)
 		return
 	}
 	if invalidLeaderPullShape(event) {
-		event.Future.Complete(Result{Err: ch.ErrInvalidConfig})
+		event.Future.CompleteErr(ch.ErrInvalidConfig)
 		return
 	}
 	if !rc.state.IsReplica(event.Pull.Follower) {
-		event.Future.Complete(Result{Err: ch.ErrNotReplica})
+		event.Future.CompleteErr(ch.ErrNotReplica)
 		return
 	}
 	if event.Pull.NeedMeta && rc.state.Status != ch.StatusActive {
-		event.Future.Complete(Result{Err: ch.ErrNotReady})
+		event.Future.CompleteErr(ch.ErrNotReady)
 		return
 	}
 	if rc.pullWaiters == nil {
 		rc.pullWaiters = make(map[ch.OpID]*pullWaiter)
 	}
 	if _, ok := rc.pullWaiters[event.OpID]; ok {
-		event.Future.Complete(Result{Err: ch.ErrInvalidConfig})
+		event.Future.CompleteErr(ch.ErrInvalidConfig)
 		return
 	}
 	now := time.Now()
 	r.syncLeaderFollowers(rc)
 	ackObservation, err = r.applyLeaderPullAckOffset(rc, event.Pull, observing)
 	if err != nil {
-		event.Future.Complete(Result{Err: err})
+		event.Future.CompleteErr(err)
 		return
 	}
 	rc.lifecycle.recordFollowerPull(event.Pull.Follower, event.Pull.NextOffset, rc.state.LEO, now)
@@ -97,7 +97,7 @@ func (r *Reactor) handleLeaderPull(event Event) {
 	if err != nil {
 		delete(rc.pullWaiters, event.OpID)
 		r.unregisterPullCancelContext(rc)
-		event.Future.Complete(Result{Err: err})
+		event.Future.CompleteErr(err)
 	}
 }
 
@@ -142,29 +142,29 @@ func leaderPullReadRange(rc *runtimeChannel, nextOffset uint64) (maxOffset uint6
 func (r *Reactor) handleLeaderAck(event Event) {
 	rc, err := r.lookupLoadedChannel(event.Key)
 	if err != nil {
-		event.Future.Complete(Result{Err: err})
+		event.Future.CompleteErr(err)
 		return
 	}
 	if rc.state.Role != ch.RoleLeader || event.Ack.ChannelKey != rc.state.Key || event.Ack.Epoch != rc.state.Epoch || event.Ack.LeaderEpoch != rc.state.LeaderEpoch || !rc.state.IsReplica(event.Ack.Follower) {
-		event.Future.Complete(Result{Err: ch.ErrStaleMeta})
+		event.Future.CompleteErr(ch.ErrStaleMeta)
 		return
 	}
 	r.syncLeaderFollowers(rc)
 	if !event.Ack.Stopped {
 		if err := r.applyLeaderProgressAck(rc, event.Ack); err != nil {
-			event.Future.Complete(Result{Err: err})
+			event.Future.CompleteErr(err)
 			return
 		}
-		event.Future.Complete(Result{})
+		event.Future.CompleteErr(nil)
 		return
 	}
 	if event.Ack.ActivityVersion != rc.lifecycle.version || event.Ack.MatchOffset != rc.state.LEO {
-		event.Future.Complete(Result{Err: ch.ErrStaleMeta})
+		event.Future.CompleteErr(ch.ErrStaleMeta)
 		return
 	}
 	accepted := rc.lifecycle.markFollowerStopped(event.Ack.Follower, event.Ack.ActivityVersion, event.Ack.MatchOffset)
 	if follower := rc.lifecycle.followers[event.Ack.Follower]; follower == nil || !follower.stopped(event.Ack.ActivityVersion) {
-		event.Future.Complete(Result{Err: ch.ErrStaleMeta})
+		event.Future.CompleteErr(ch.ErrStaleMeta)
 		return
 	}
 	if accepted {
@@ -179,7 +179,7 @@ func (r *Reactor) handleLeaderAck(event Event) {
 	r.completeReplies(rc, decision.Replies, nil)
 	r.driveLifecycle(rc, lifecycleEvent{kind: lifecycleEventLeaderStoppedAck, now: now})
 	r.scheduleLifecycleFromState(rc, now)
-	event.Future.Complete(Result{})
+	event.Future.CompleteErr(nil)
 }
 
 func (r *Reactor) applyLeaderProgressAck(rc *runtimeChannel, req transport.AckRequest) error {
@@ -296,15 +296,15 @@ func (r *Reactor) handleStoreReadLogResult(result worker.Result) {
 		return
 	}
 	if result.Fence.Generation != rc.state.Generation || result.Fence.Epoch != rc.state.Epoch || result.Fence.LeaderEpoch != rc.state.LeaderEpoch || rc.state.Role != ch.RoleLeader {
-		future.Complete(Result{Err: ch.ErrStaleMeta})
+		future.CompleteErr(ch.ErrStaleMeta)
 		return
 	}
 	if result.Err != nil {
-		future.Complete(Result{Err: result.Err})
+		future.CompleteErr(result.Err)
 		return
 	}
 	if result.StoreReadLog == nil {
-		future.Complete(Result{Err: ch.ErrInvalidConfig})
+		future.CompleteErr(ch.ErrInvalidConfig)
 		return
 	}
 	records := r.mergeLeaderPullCacheSuffix(rc, waiter, result.StoreReadLog.Records)
@@ -350,7 +350,7 @@ func (r *Reactor) completeLeaderPull(rc *runtimeChannel, waiter *pullWaiter, fut
 		meta := cloneLeaderRuntimeMeta(rc)
 		resp.Meta = &meta
 	}
-	future.Complete(Result{Pull: resp})
+	future.CompletePull(resp)
 	r.scheduleLifecycleFromState(rc, now)
 }
 

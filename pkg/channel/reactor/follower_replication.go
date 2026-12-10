@@ -237,7 +237,7 @@ func (r *Reactor) handleFollowerPullHint(event Event) {
 	req := event.PullHint
 	if err := validatePendingPullHint(req, r.cfg.LocalNode); err != nil {
 		if event.Future != nil {
-			event.Future.Complete(Result{Err: err})
+			event.Future.CompleteErr(err)
 		}
 		return
 	}
@@ -249,7 +249,7 @@ func (r *Reactor) handleFollowerPullHint(event Event) {
 	if loadedPullHintNewer(rc, req) {
 		err = r.submitLoadedMetaRefresh(rc, req, time.Now())
 		if event.Future != nil {
-			event.Future.Complete(Result{Err: err})
+			event.Future.CompleteErr(err)
 		}
 		return
 	}
@@ -266,13 +266,13 @@ func (r *Reactor) handleFollowerPullHint(event Event) {
 	}
 	if err != nil {
 		if event.Future != nil {
-			event.Future.Complete(Result{Err: err})
+			event.Future.CompleteErr(err)
 		}
 		return
 	}
 	if req.ActivityVersion < rc.replication.lastActivityVersion {
 		if event.Future != nil {
-			event.Future.Complete(Result{})
+			event.Future.CompleteErr(nil)
 		}
 		return
 	}
@@ -290,7 +290,7 @@ func (r *Reactor) handleFollowerPullHint(event Event) {
 			r.observeFollowerParkedCountIfChanged(wasParked, rc)
 			r.tickFollowerReplication(rc, now)
 			if event.Future != nil {
-				event.Future.Complete(Result{})
+				event.Future.CompleteErr(nil)
 			}
 			return
 		}
@@ -298,7 +298,7 @@ func (r *Reactor) handleFollowerPullHint(event Event) {
 			rc.replication.parkWithRecovery(rc.state.Key, now, r.cfg.FollowerRecoveryProbeInterval, r.cfg.FollowerRecoveryProbeJitter)
 		}
 		if event.Future != nil {
-			event.Future.Complete(Result{})
+			event.Future.CompleteErr(nil)
 		}
 		return
 	}
@@ -311,7 +311,7 @@ func (r *Reactor) handleFollowerPullHint(event Event) {
 	r.observeFollowerParkedCountIfChanged(wasParked, rc)
 	r.tickFollowerReplication(rc, now)
 	if event.Future != nil {
-		event.Future.Complete(Result{})
+		event.Future.CompleteErr(nil)
 	}
 }
 
@@ -319,31 +319,31 @@ func (r *Reactor) handlePendingMetaPullHint(event Event) {
 	if r.shouldAsyncStoreLoad() {
 		if err := r.startColdActivation(event.PullHint); err != nil {
 			if event.Future != nil {
-				event.Future.Complete(Result{Err: err})
+				event.Future.CompleteErr(err)
 			}
 			return
 		}
 		if event.Future != nil {
-			event.Future.Complete(Result{})
+			event.Future.CompleteErr(nil)
 		}
 		return
 	}
 	rc, err := r.ensurePendingMeta(event.PullHint)
 	if err != nil {
 		if event.Future != nil {
-			event.Future.Complete(Result{Err: err})
+			event.Future.CompleteErr(err)
 		}
 		return
 	}
 	if err := r.submitPendingMetaPull(rc, time.Now()); err != nil {
 		r.releasePendingMeta(event.PullHint.ChannelKey, rc, err)
 		if event.Future != nil {
-			event.Future.Complete(Result{Err: err})
+			event.Future.CompleteErr(err)
 		}
 		return
 	}
 	if event.Future != nil {
-		event.Future.Complete(Result{})
+		event.Future.CompleteErr(nil)
 	}
 }
 
@@ -412,7 +412,7 @@ func (r *Reactor) handleLegacyFollowerNotify(event Event) {
 	rc, err := r.lookupLoadedChannel(event.Key)
 	if err != nil {
 		if event.Future != nil {
-			event.Future.Complete(Result{})
+			event.Future.CompleteErr(nil)
 		}
 		return
 	}
@@ -421,7 +421,7 @@ func (r *Reactor) handleLegacyFollowerNotify(event Event) {
 		req.Epoch != rc.state.Epoch || req.LeaderEpoch != rc.state.LeaderEpoch ||
 		req.Leader != rc.state.Leader {
 		if event.Future != nil {
-			event.Future.Complete(Result{})
+			event.Future.CompleteErr(nil)
 		}
 		return
 	}
@@ -431,7 +431,7 @@ func (r *Reactor) handleLegacyFollowerNotify(event Event) {
 	r.observeFollowerParkedCountIfChanged(wasParked, rc)
 	r.tickFollowerReplication(rc, now)
 	if event.Future != nil {
-		event.Future.Complete(Result{})
+		event.Future.CompleteErr(nil)
 	}
 }
 

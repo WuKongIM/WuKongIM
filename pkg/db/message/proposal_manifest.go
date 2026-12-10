@@ -53,6 +53,10 @@ func validateDecodedDurableProposalManifest(manifest DurableProposalManifest) er
 }
 
 func deriveDurableProposalEntries(manifest DurableProposalManifest, records []channel.Record, rows []messageRow) ([]quorumlog.EntryIdentity, bool) {
+	return deriveDurableProposalEntriesInto(nil, manifest, records, rows)
+}
+
+func deriveDurableProposalEntriesInto(dst []quorumlog.EntryIdentity, manifest DurableProposalManifest, records []channel.Record, rows []messageRow) ([]quorumlog.EntryIdentity, bool) {
 	if len(records) != len(rows) {
 		return nil, false
 	}
@@ -61,7 +65,7 @@ func deriveDurableProposalEntries(manifest DurableProposalManifest, records []ch
 			return nil, false
 		}
 	}
-	return quorumlog.DeriveProposalEntries(manifest, len(records), func(index int) quorumlog.Record {
+	return quorumlog.DeriveProposalEntriesInto(dst, manifest, len(records), func(index int) quorumlog.Record {
 		row := rows[index]
 		return quorumlog.Record{
 			ID: row.MessageID, Index: row.MessageSeq, Epoch: records[index].Epoch,
