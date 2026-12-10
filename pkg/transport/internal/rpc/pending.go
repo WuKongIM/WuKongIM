@@ -15,6 +15,10 @@ const invalidPendingOwnerPanic = "transport/rpc: pending completion owner must n
 type Response struct {
 	// Payload is the successful response body returned by the remote peer.
 	Payload []byte
+	// OwnedPayload transfers pooled response ownership when the caller opted into CallOwnedResponse.
+	OwnedPayload core.OwnedBuffer
+	// EncodedResponse carries a pre-framed pooled server response when produced by an OwnedResponseHandler.
+	EncodedResponse core.EncodedRPCResponse
 	// Err is the terminal failure reported for the pending request.
 	Err error
 	// ReceiveTiming is immutable after candidate commit. Nil means unknown;

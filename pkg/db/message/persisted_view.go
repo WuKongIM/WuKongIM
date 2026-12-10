@@ -891,7 +891,19 @@ func (db *MessageDB) readPersistedMessagesBatch(
 		ranges    []itemMsgRange
 	)
 	if useSlab {
-		est := min(len(items)*4, 512)
+		est := 0
+		for i := range items {
+			l := items[i].Limit
+			if l <= 0 {
+				l = 4
+			} else if l > 16 {
+				l = 16
+			}
+			est += l
+		}
+		if est > 2048 {
+			est = 2048
+		}
 		if est < 16 {
 			est = 16
 		}
@@ -906,6 +918,13 @@ func (db *MessageDB) readPersistedMessagesBatch(
 		msgSlab[idx].ClientMsgNo = s
 	}
 	deferCMN := useSlab || onMessageRaw != nil
+	boundsUnbounded := false
+	var revFwdScratch *reverseForwardScratch
+	defer func() {
+		if revFwdScratch != nil {
+			releaseReverseForwardScratch(revFwdScratch)
+		}
+	}()
 
 	for i := range items {
 		if !resolved[i].eligible {
@@ -1023,8 +1042,27 @@ func (db *MessageDB) readPersistedMessagesBatch(
 			if scanFrom == 0 {
 				scanFrom = committed
 			}
-			scanErr = scanMessageRowsReverseWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &senders, &byteArena, scanFrom, 0, opts, keyBuf, endBuf, deferCMN, emit)
+			handled := false
+			if len(rowPrefix) > 0 && opts.Limit > 0 && opts.Limit <= reverseForwardFastPathMaxLimit && scanFrom > 0 && scanFrom < math.MaxUint64 && (maxBatchBytes <= 0 || batchUsedBytes < maxBatchBytes) {
+				if !boundsUnbounded {
+					iter.SetBounds(nil, nil)
+					boundsUnbounded = true
+				}
+				remBatch := 0
+				if maxBatchBytes > 0 {
+					remBatch = maxBatchBytes - batchUsedBytes
+				}
+				if revFwdScratch == nil && opts.Limit > 1 {
+					revFwdScratch = borrowReverseForwardScratch(opts.Limit)
+				}
+				handled, scanErr = tryScanMessageRowsReverseForward(ctx, iter, rowPrefix, resEntry.channelID, &senders, &byteArena, scanFrom, minSeq, opts, remBatch, keyBuf, revFwdScratch, deferCMN, emit)
+			}
+			if !handled {
+				boundsUnbounded = false
+				scanErr = scanMessageRowsReverseWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &senders, &byteArena, scanFrom, 0, opts, keyBuf, endBuf, deferCMN, emit)
+			}
 		} else {
+			boundsUnbounded = false
 			scanFrom := readFrom
 			if scanFrom == 0 {
 				scanFrom = 1

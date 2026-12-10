@@ -12,6 +12,7 @@ import (
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	metafsm "github.com/WuKongIM/WuKongIM/pkg/slot/fsm"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 const nodeMessageUpdateRPCServiceID = clusternet.RPCNodeMessageUpdates
@@ -98,6 +99,18 @@ func (s *Store) handleNodeMessageUpdateReadRPC(ctx context.Context, body []byte)
 		return nil, err
 	}
 	return encodeNodeMessageUpdateRPCResponse(reply)
+}
+
+func (s *Store) handleNodeMessageUpdateReadRPCOwned(ctx context.Context, body []byte) (transport.EncodedRPCResponse, []byte, error) {
+	req, err := decodeNodeMessageUpdateRPCRequest(body)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	reply, err := s.readMessageUpdatesNodeLocal(ctx, req.Groups)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	return encodeNodeMessageUpdateRPCResponseOwned(reply)
 }
 
 func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMessageUpdateSlotRequest) (nodeMessageUpdateRPCResponse, error) {
@@ -1167,11 +1180,12 @@ func (s *Store) callNodeMessageUpdateRPC(
 	if err != nil {
 		return nodeMessageUpdateRPCResponse{}, err
 	}
-	body, err := s.cluster.RPCService(ctx, nodeID, routeSlot, nodeMessageUpdateRPCServiceID, payload)
+	respBuf, err := callSlotRPCServiceOwned(ctx, s.cluster, nodeID, routeSlot, nodeMessageUpdateRPCServiceID, payload)
 	if err != nil {
 		return nodeMessageUpdateRPCResponse{}, err
 	}
-	return decodeNodeMessageUpdateRPCResponseWithHints(body, groups)
+	defer respBuf.Release()
+	return decodeNodeMessageUpdateRPCResponseWithHints(respBuf.Bytes(), groups)
 }
 
 func (s *Store) readMessageUpdatesSlotLegacy(ctx context.Context, slot multiraft.SlotID, reads []metadb.MessageUpdateRead) ([]metadb.MessageUpdatePage, error) {
@@ -1468,20 +1482,26 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 	return req, nil
 }
 
-func encodeNodeMessageUpdateRPCResponse(resp nodeMessageUpdateRPCResponse) ([]byte, error) {
-	if len(resp.Groups) == 0 || len(resp.Groups) > metadb.MaxMessageUpdatePage {
-		return nil, metadb.ErrInvalidArgument
-	}
-	est := len(nodeMessageUpdateResponseMagic) + len(resp.Groups)*8
+func estimateNodeMessageUpdateRPCResponseSize(resp nodeMessageUpdateRPCResponse) int {
+	est := len(nodeMessageUpdateResponseMagic) + 16 + len(resp.Groups)*24
 	for _, g := range resp.Groups {
-		est += len(g.Pages) * 2
+		est += len(g.Pages) * 24
 		for _, p := range g.Pages {
+			if p.Head != (metadb.MessageUpdateHead{}) {
+				est += 48 + len(p.Head.ChannelID) + len(p.Head.Generation) + len(p.Head.ReplicaSet)
+			}
 			for _, u := range p.Updates {
-				est += len(u.Payload) + len(u.ChannelID) + len(u.PendingAfterUID) + 48
+				est += len(u.Payload) + len(u.ChannelID) + len(u.PendingAfterUID) + 80
 			}
 		}
 	}
-	dst := make([]byte, 0, est)
+	return est
+}
+
+func appendNodeMessageUpdateRPCResponse(dst []byte, resp nodeMessageUpdateRPCResponse) ([]byte, error) {
+	if len(resp.Groups) == 0 || len(resp.Groups) > metadb.MaxMessageUpdatePage {
+		return nil, metadb.ErrInvalidArgument
+	}
 	dst = append(dst, nodeMessageUpdateResponseMagic[:]...)
 	dst = runtimeMetaAppendUvarint(dst, uint64(len(resp.Groups)))
 	for _, g := range resp.Groups {
@@ -1553,6 +1573,30 @@ func encodeNodeMessageUpdateRPCResponse(resp nodeMessageUpdateRPCResponse) ([]by
 		return nil, metadb.ErrInvalidArgument
 	}
 	return dst, nil
+}
+
+func encodeNodeMessageUpdateRPCResponse(resp nodeMessageUpdateRPCResponse) ([]byte, error) {
+	if len(resp.Groups) == 0 || len(resp.Groups) > metadb.MaxMessageUpdatePage {
+		return nil, metadb.ErrInvalidArgument
+	}
+	dst := make([]byte, 0, estimateNodeMessageUpdateRPCResponseSize(resp))
+	return appendNodeMessageUpdateRPCResponse(dst, resp)
+}
+
+func encodeNodeMessageUpdateRPCResponseOwned(resp nodeMessageUpdateRPCResponse) (transport.EncodedRPCResponse, []byte, error) {
+	if len(resp.Groups) == 0 || len(resp.Groups) > metadb.MaxMessageUpdatePage {
+		return transport.EncodedRPCResponse{}, nil, metadb.ErrInvalidArgument
+	}
+	rb, dst := transport.AcquireRPCResponseBuffer(estimateNodeMessageUpdateRPCResponseSize(resp))
+	encoded, err := appendNodeMessageUpdateRPCResponse(dst, resp)
+	if err != nil {
+		rb.Release()
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	if enc, ok := rb.TryFinalize(encoded); ok {
+		return enc, nil, nil
+	}
+	return transport.EncodedRPCResponse{}, encoded, nil
 }
 
 func decodeNodeMessageUpdateRPCResponse(body []byte) (nodeMessageUpdateRPCResponse, error) {

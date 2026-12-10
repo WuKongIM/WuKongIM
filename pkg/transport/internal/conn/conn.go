@@ -223,13 +223,29 @@ func (c *Conn) Send(ctx context.Context, outbound Outbound) error {
 }
 
 // Call sends an RPC request and waits for its response or terminal cancellation.
-func (c *Conn) Call(ctx context.Context, outbound Outbound) (_ []byte, err error) {
+func (c *Conn) Call(ctx context.Context, outbound Outbound) ([]byte, error) {
+	resp, err := c.callInternal(ctx, outbound, false)
+	return resp.Payload, err
+}
+
+// CallOwnedResponse sends an RPC request and transfers pooled response
+// ownership to the caller, who must call Release on the returned OwnedBuffer.
+func (c *Conn) CallOwnedResponse(ctx context.Context, outbound Outbound) (core.OwnedBuffer, error) {
+	resp, err := c.callInternal(ctx, outbound, true)
+	if err != nil {
+		resp.OwnedPayload.Release()
+		return core.OwnedBuffer{}, err
+	}
+	return resp.OwnedPayload, nil
+}
+
+func (c *Conn) callInternal(ctx context.Context, outbound Outbound, wantOwned bool) (_ rpc.Response, err error) {
 	var requestID uint64
 	for {
 		previous := c.nextRequestID.Load()
 		if previous >= rpcTraceSampleBit-1 {
 			outbound.Payload.Release()
-			return nil, core.ErrInvalidFrame
+			return rpc.Response{}, core.ErrInvalidFrame
 		}
 		requestID = previous + 1
 		if c.nextRequestID.CompareAndSwap(previous, requestID) {
@@ -253,7 +269,12 @@ func (c *Conn) Call(ctx context.Context, outbound Outbound) (_ []byte, err error
 	outbound.RequestID = requestID
 	outbound.writeCtx = ctx
 
-	completion := rpc.NewCompletion(ctx)
+	var completion *rpc.Completion
+	if wantOwned {
+		completion = rpc.NewOwnedCompletion(ctx)
+	} else {
+		completion = rpc.NewCompletion(ctx)
+	}
 	c.pending.Store(requestID, completion)
 	c.observePendingRPC("ok")
 	if sendErr := c.Send(ctx, outbound); sendErr != nil {
@@ -263,7 +284,7 @@ func (c *Conn) Call(ctx context.Context, outbound Outbound) (_ []byte, err error
 		completion.SendResult(sendErr)
 		c.pending.DeleteOwner(requestID, completion)
 		c.observePendingRPC("ok")
-		return nil, sendErr
+		return rpc.Response{}, sendErr
 	}
 	completion.SendResult(nil)
 	for {
@@ -281,7 +302,7 @@ func (c *Conn) Call(ctx context.Context, outbound Outbound) (_ []byte, err error
 				c.observePendingRPC("ok")
 			}
 			recordResponseReceive(&outbound, &result.Response)
-			return result.Response.Payload, result.Response.Err
+			return result.Response, result.Response.Err
 		}
 		// Wakeups carry no terminal precedence: the owner decides every path.
 		select {
@@ -568,13 +589,19 @@ func (c *Conn) handleRPCResponseWithTiming(frame wire.Frame, timing *rpc.Receive
 				code = core.RemoteErrorCodeStopped
 			}
 			response.Err = core.RemoteError{Code: code, Message: string(body[1:])}
+		} else if completion.WantOwned() {
+			if len(body) > 1 {
+				response.OwnedPayload = frame.Body.TakeSlice(1, len(body))
+			}
 		} else {
 			response.Payload = append([]byte(nil), body[1:]...)
 		}
 	}
 	response.ReceiveTiming = timing
 	// Copy/decode is complete before the owner commits against its deadline.
-	completion.Publish(response)
+	if !completion.Publish(response) {
+		response.OwnedPayload.Release()
+	}
 	c.pending.DeleteOwner(frame.Header.RequestID, completion)
 }
 

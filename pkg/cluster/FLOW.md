@@ -68,7 +68,7 @@ summary: Composes Controller state, Slot Multi-Raft metadata, typed node RPC, ro
    Persisted heads/recents select the optional read-only `PersistedHeadReader` /
    LEO-only storage ports, falling back to `ChannelStore` / full Load on cold,
    SyncOnce or non-MessageDB stores. Owned local and decoded remote message
-   pages transfer without another deep copy; caller isolation remains required.
+   pages transfer without another deep copy (hot read RPCs also reuse pooled transport response buffers end-to-end without changing wire framing); caller isolation remains required.
    Read RPCs preserve typed temporary transport failures from nested authority
    reads using the existing not-ready code; unknown error text stays unknown.
    Manager observations and cold retention evaluate/GC unloaded single- or multi-replica Channels without residency when possible (strict `len(Replicas)==1` checkpoint/trim, read-only quorum probes keeping unreachable ISR voters cold/fail-closed, and direct follower/leader trim under pass budgets and `WriteFence` yield); hot tails use recovered HW, cold tails use durable checkpoint HW, rechecking authority and retention. When `ChannelRetention.MaxAge > 0`, the bounded retention loop also runs leader-only expired-prefix scans and commits monotonic Slot `RetentionThroughSeq` boundaries clamped to `HW` and `MinISRMatchOffset`, keeping physical disk deletion explicitly gated by `PhysicalGCEnabled` (emitting `pkg.cluster.channel_retention.physical_gc_disabled` on startup when disabled).

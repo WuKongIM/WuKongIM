@@ -269,20 +269,34 @@ func (a *App) SyncLegacy(ctx context.Context, req LegacySyncRequest) (LegacySync
 	cursors := legacyConversationCursorMap(req.ClientLastMessageSeqs)
 	items = legacyConversationPage(items, req.Page, req.PageSize)
 	excludedTypes := legacyExcludedChannelTypes(req.ExcludeChannelTypes)
-	selected := make([]Conversation, 0, len(items))
+	var selected []Conversation
+	unfiltered := len(excludedTypes) == 0 && !req.OnlyUnread
+	if unfiltered {
+		selected = items
+	} else {
+		selected = make([]Conversation, 0, len(items))
+	}
 	queries := make([]LegacyMessageQuery, 0, len(items))
-	for _, item := range items {
-		key := ConversationKey{ChannelID: item.ChannelID, ChannelType: item.ChannelType}
-		clientSeq, clientKnowsChannel := cursors[key]
-		if _, excluded := excludedTypes[uint8(item.ChannelType)]; excluded && !clientKnowsChannel {
-			continue
+	for i := range items {
+		item := &items[i]
+		var (
+			clientSeq          uint64
+			clientKnowsChannel bool
+		)
+		if len(cursors) > 0 {
+			clientSeq, clientKnowsChannel = cursors[ConversationKey{ChannelID: item.ChannelID, ChannelType: item.ChannelType}]
 		}
-		if req.OnlyUnread && item.Unread == 0 && !clientKnowsChannel {
-			continue
+		if !unfiltered {
+			if _, excluded := excludedTypes[uint8(item.ChannelType)]; excluded && !clientKnowsChannel {
+				continue
+			}
+			if req.OnlyUnread && item.Unread == 0 && !clientKnowsChannel {
+				continue
+			}
 		}
 		afterMessageSeq := clientSeq
 		if (!clientKnowsChannel || clientSeq == 0) && (req.OnlyUnread || req.Version > 0) {
-			afterMessageSeq = legacyEffectiveReadSeq(item)
+			afterMessageSeq = legacyEffectiveReadSeq(*item)
 		}
 		// An advanced legacy cursor does not prove that an empty-number head
 		// was stored successfully: old clients collide on that empty key.
@@ -293,7 +307,9 @@ func (a *App) SyncLegacy(ctx context.Context, req LegacySyncRequest) (LegacySync
 		if last := item.LastMessage; last != nil && last.MessageID != 0 && (last.ClientMsgNo == "" || last.Version > 0) && last.MessageSeq > 0 && afterMessageSeq >= last.MessageSeq {
 			afterMessageSeq = last.MessageSeq - 1
 		}
-		selected = append(selected, item)
+		if !unfiltered {
+			selected = append(selected, *item)
+		}
 		queries = append(queries, LegacyMessageQuery{
 			ChannelID: item.ChannelID, ChannelType: uint8(item.ChannelType),
 			AfterMessageSeq: afterMessageSeq,
@@ -403,8 +419,10 @@ func (a *App) listLegacyConversationCandidates(ctx context.Context, uid string, 
 	var (
 		preferred []metadb.UserChannelMembership
 		fallback  []metadb.UserChannelMembership
+		rows      []metadb.UserChannelMembership
 	)
 	cursor := metadb.UserChannelMembershipCursor{}
+	firstPage := true
 	for len(preferred) < legacyConversationSyncMaxCandidates {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -414,6 +432,22 @@ func (a *App) listLegacyConversationCandidates(ctx context.Context, uid string, 
 		if err != nil {
 			return nil, err
 		}
+		if firstPage && done {
+			// Single-page common case: borrow the page slice read-only without copying
+			// when every row is a preferred non-thread already in legacy sort order.
+			allPreferred := true
+			for i := range page {
+				if page[i].ChannelType == channelTypeThread || (page[i].ActivatedAt <= 0 && page[i].ChannelType != channelTypePerson) {
+					allPreferred = false
+					break
+				}
+			}
+			if allPreferred && legacyMembershipRowsSorted(page) {
+				rows = page
+				break
+			}
+		}
+		firstPage = false
 		if preferred == nil && len(page) > 0 {
 			preferred = make([]metadb.UserChannelMembership, 0, len(page))
 		}
@@ -441,21 +475,30 @@ func (a *App) listLegacyConversationCandidates(ctx context.Context, uid string, 
 		}
 		cursor = next
 	}
-	rows := preferred
-	if len(fallback) > 0 {
-		rows = append(rows, fallback...)
+	if rows == nil {
+		rows = preferred
+		if len(fallback) > 0 {
+			rows = append(rows, fallback...)
+		}
+		if !legacyMembershipRowsSorted(rows) {
+			sort.SliceStable(rows, func(i, j int) bool {
+				return legacyMembershipRowLess(rows[i], rows[j])
+			})
+		}
 	}
-	if !legacyMembershipRowsSorted(rows) {
-		sort.SliceStable(rows, func(i, j int) bool {
-			return legacyMembershipRowLess(rows[i], rows[j])
-		})
-	}
-	items := make([]Conversation, 0, min(maxListLimit, target))
+	var items []Conversation
 	for offset := 0; offset < len(rows) && len(items) < target; {
 		limit := min(maxListLimit, len(rows)-offset, target-len(items))
 		page, err := a.hydrateMembershipDirectory(ctx, uid, rows[offset:offset+limit], ListResult{})
 		if err != nil {
 			return nil, err
+		}
+		if offset == 0 && (offset+limit >= len(rows) || len(page.Items) >= target) {
+			items = page.Items
+			break
+		}
+		if items == nil {
+			items = make([]Conversation, 0, min(len(rows), target))
 		}
 		items = append(items, page.Items...)
 		offset += limit

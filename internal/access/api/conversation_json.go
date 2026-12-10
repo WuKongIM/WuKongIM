@@ -20,34 +20,45 @@ const (
 	jsonContentType          = "application/json; charset=utf-8"
 )
 
-var (
-	conversationJSONSmallBufPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, 0, 32<<10)
+// conversationJSONBufClassCaps defines exact power-of-two pooled response buffer
+// capacities up to 2 MiB so mixed page sizes (25/100/200 list and sync) never
+// thrash or poison a shared bucket.
+var conversationJSONBufClassCaps = [...]int{
+	32 << 10,
+	64 << 10,
+	128 << 10,
+	256 << 10,
+	512 << 10,
+	1 << 20,
+	2 << 20,
+}
+
+var conversationJSONBufPools [len(conversationJSONBufClassCaps)]sync.Pool
+
+func init() {
+	for i, capSize := range conversationJSONBufClassCaps {
+		size := capSize
+		conversationJSONBufPools[i].New = func() any {
+			buf := make([]byte, 0, size)
 			return &buf
-		},
+		}
 	}
-	conversationJSONLargeBufPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, 0, 512<<10)
-			return &buf
-		},
-	}
-)
+}
 
 func borrowConversationJSONBuf(hint int) *[]byte {
-	var bp *[]byte
-	if hint <= conversationJSONSmallCap {
-		bp = conversationJSONSmallBufPool.Get().(*[]byte)
-	} else {
-		bp = conversationJSONLargeBufPool.Get().(*[]byte)
+	for i, capSize := range conversationJSONBufClassCaps {
+		if hint <= capSize {
+			bp := conversationJSONBufPools[i].Get().(*[]byte)
+			buf := (*bp)[:0]
+			if cap(buf) < capSize {
+				buf = make([]byte, 0, capSize)
+			}
+			*bp = buf
+			return bp
+		}
 	}
-	buf := (*bp)[:0]
-	if cap(buf) < hint {
-		buf = make([]byte, 0, hint)
-	}
-	*bp = buf
-	return bp
+	buf := make([]byte, 0, hint)
+	return &buf
 }
 
 func releaseConversationJSONBuf(bp *[]byte) {
@@ -58,33 +69,51 @@ func releaseConversationJSONBuf(bp *[]byte) {
 	if c > conversationJSONLargeCap {
 		return
 	}
-	*bp = (*bp)[:0]
-	if c <= conversationJSONSmallCap {
-		conversationJSONSmallBufPool.Put(bp)
-		return
+	for i, capSize := range conversationJSONBufClassCaps {
+		if c == capSize {
+			*bp = (*bp)[:0]
+			conversationJSONBufPools[i].Put(bp)
+			return
+		}
 	}
-	conversationJSONLargeBufPool.Put(bp)
 }
 
 func estimateConversationListJSONSize(result conversationusecase.ListResult) int {
-	size := 160 + len(result.Items)*240 + len(result.Deletes)*64
+	size := 224 + len(result.Items)*300 + len(result.Deletes)*72
+	if result.NextCursor.ChannelID != "" {
+		size += base64.RawURLEncoding.EncodedLen(19 + len(result.NextCursor.ChannelID))
+	}
 	for i := range result.Items {
-		if m := result.Items[i].LastMessage; m != nil {
+		item := &result.Items[i]
+		size += len(item.ChannelID)
+		if m := item.LastMessage; m != nil {
 			size += len(m.FromUID) + len(m.ClientMsgNo) + base64.StdEncoding.EncodedLen(len(m.Payload))
+			if m.Version != 0 {
+				size += 36
+			}
+			if m.UpdatedAtMS != 0 {
+				size += 36
+			}
 		}
 	}
 	return size
 }
 
 func estimateConversationSyncLegacyJSONSize(result conversationusecase.LegacySyncResult) int {
-	size := 64 + len(result.Items)*240
+	size := 64 + len(result.Items)*280
 	for i := range result.Items {
 		item := &result.Items[i]
 		size += len(item.ChannelID) + len(item.LastClientMsgNo)
 		for j := range item.Recents {
 			msg := &item.Recents[j]
-			size += 320 + len(msg.ChannelID) + len(msg.FromUID) + len(msg.ClientMsgNo) + len(msg.Topic) + len(msg.Error) +
+			size += 384 + len(msg.ChannelID) + len(msg.FromUID) + len(msg.ClientMsgNo) + len(msg.Topic) + len(msg.Error) +
 				base64.StdEncoding.EncodedLen(len(msg.Payload)) + base64.StdEncoding.EncodedLen(len(msg.StreamData))
+			if msg.Version != 0 {
+				size += 36
+			}
+			if msg.UpdatedAtMS != 0 {
+				size += 36
+			}
 		}
 	}
 	return size

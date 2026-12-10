@@ -265,41 +265,44 @@ func (c *TransportClient) ForwardAppendBatch(ctx context.Context, node ch.NodeID
 
 // ForwardLastVisible sends a last-visible message read to node.
 func (c *TransportClient) ForwardLastVisible(ctx context.Context, node ch.NodeID, req LastVisibleRequest) (LastVisibleResponse, error) {
-	resp, err := c.callCurrentOnly(func(payload []byte) ([]byte, error) {
-		return c.callShard(ctx, uint64(node), clusternet.RPCChannelLastVisible, channelForwardShardKey(req.ChannelID), payload)
+	respBuf, err := c.callCurrentOnlyOwned(func(payload []byte) (wktransport.OwnedBuffer, error) {
+		return c.callShardOwnedResp(ctx, uint64(node), clusternet.RPCChannelLastVisible, channelForwardShardKey(req.ChannelID), payload)
 	}, func(version uint8) ([]byte, error) {
 		return encodeLastVisibleRequestVersion(req, version)
 	})
 	if err != nil {
 		return LastVisibleResponse{}, err
 	}
-	return decodeLastVisibleResponse(resp)
+	defer respBuf.Release()
+	return decodeLastVisibleResponse(respBuf.Bytes())
 }
 
 // ForwardConversationHeads sends one aligned same-leader head batch to node.
 func (c *TransportClient) ForwardConversationHeads(ctx context.Context, node ch.NodeID, req ConversationHeadsRequest) (ConversationHeadsResponse, error) {
-	resp, err := c.callCurrentOnly(func(payload []byte) ([]byte, error) {
-		return c.call(ctx, uint64(node), clusternet.RPCChannelConversationHeads, payload)
+	respBuf, err := c.callCurrentOnlyOwned(func(payload []byte) (wktransport.OwnedBuffer, error) {
+		return c.callOwnedResp(ctx, uint64(node), clusternet.RPCChannelConversationHeads, payload)
 	}, func(version uint8) ([]byte, error) {
 		return encodeConversationHeadsRequestVersion(req, version)
 	})
 	if err != nil {
 		return ConversationHeadsResponse{}, err
 	}
-	return decodeConversationHeadsResponseWithHints(resp, req.Items)
+	defer respBuf.Release()
+	return decodeConversationHeadsResponseWithHints(respBuf.Bytes(), req.Items)
 }
 
 // ForwardCommittedReads sends one aligned same-leader committed-message batch to node.
 func (c *TransportClient) ForwardCommittedReads(ctx context.Context, node ch.NodeID, req CommittedReadsRequest) (CommittedReadsResponse, error) {
-	resp, err := c.callCurrentOnly(func(payload []byte) ([]byte, error) {
-		return c.call(ctx, uint64(node), clusternet.RPCChannelCommittedReads, payload)
+	respBuf, err := c.callCurrentOnlyOwned(func(payload []byte) (wktransport.OwnedBuffer, error) {
+		return c.callOwnedResp(ctx, uint64(node), clusternet.RPCChannelCommittedReads, payload)
 	}, func(version uint8) ([]byte, error) {
 		return encodeCommittedReadsRequestVersion(req, version)
 	})
 	if err != nil {
 		return CommittedReadsResponse{}, err
 	}
-	return decodeCommittedReadsResponseWithHints(resp, req.Items)
+	defer respBuf.Release()
+	return decodeCommittedReadsResponseWithHints(respBuf.Bytes(), req.Items)
 }
 
 func (c *TransportClient) call(ctx context.Context, node uint64, serviceID uint8, payload []byte) ([]byte, error) {
@@ -308,6 +311,14 @@ func (c *TransportClient) call(ctx context.Context, node uint64, serviceID uint8
 
 func (c *TransportClient) callShard(ctx context.Context, node uint64, serviceID uint8, shardKey uint64, payload []byte) ([]byte, error) {
 	return clusternet.CallShardOwnedPayload(ctx, c.caller, node, serviceID, shardKey, payload)
+}
+
+func (c *TransportClient) callOwnedResp(ctx context.Context, node uint64, serviceID uint8, payload []byte) (wktransport.OwnedBuffer, error) {
+	return clusternet.CallOwnedPayloadWithOwnedResponse(ctx, c.caller, node, serviceID, payload)
+}
+
+func (c *TransportClient) callShardOwnedResp(ctx context.Context, node uint64, serviceID uint8, shardKey uint64, payload []byte) (wktransport.OwnedBuffer, error) {
+	return clusternet.CallShardOwnedPayloadWithOwnedResponse(ctx, c.caller, node, serviceID, shardKey, payload)
 }
 
 type codecRequestEncoder func(version uint8) ([]byte, error)
@@ -323,6 +334,24 @@ func (c *TransportClient) callCurrentOnly(call func([]byte) ([]byte, error), enc
 	}
 	if len(response) == 0 || response[0] != codecVersion {
 		return nil, errInvalidCodecFrame
+	}
+	return response, nil
+}
+
+func (c *TransportClient) callCurrentOnlyOwned(call func([]byte) (wktransport.OwnedBuffer, error), encode codecRequestEncoder) (wktransport.OwnedBuffer, error) {
+	payload, err := encode(codecVersion)
+	if err != nil {
+		return wktransport.OwnedBuffer{}, err
+	}
+	response, err := call(payload)
+	if err != nil {
+		response.Release()
+		return wktransport.OwnedBuffer{}, err
+	}
+	raw := response.Bytes()
+	if len(raw) == 0 || raw[0] != codecVersion {
+		response.Release()
+		return wktransport.OwnedBuffer{}, errInvalidCodecFrame
 	}
 	return response, nil
 }
@@ -635,22 +664,42 @@ func RegisterServiceHandlersOn(registrar HandlerRegistrar, service serviceRPCSer
 		resp, err := service.handleForwardLastVisible(ctx, req)
 		return encodeRPCResultVersion(responseCodecVersion(payload), kindLastVisibleResponse, resp, err)
 	}))
-	registrar.Register(clusternet.RPCChannelConversationHeads, clusternet.HandlerFunc(func(ctx context.Context, payload []byte) ([]byte, error) {
-		req, err := decodeConversationHeadsRequest(payload)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := service.handleForwardConversationHeads(ctx, req)
-		return encodeRPCResultVersion(responseCodecVersion(payload), kindConversationHeadsResponse, resp, err)
-	}))
-	registrar.Register(clusternet.RPCChannelCommittedReads, clusternet.HandlerFunc(func(ctx context.Context, payload []byte) ([]byte, error) {
-		req, err := decodeCommittedReadsRequest(payload)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := service.handleForwardCommittedReads(ctx, req)
-		return encodeRPCResultVersion(responseCodecVersion(payload), kindCommittedReadsResponse, resp, err)
-	}))
+	registrar.Register(clusternet.RPCChannelConversationHeads, clusternet.OwnedHandler{
+		Fallback: func(ctx context.Context, payload []byte) ([]byte, error) {
+			req, err := decodeConversationHeadsRequest(payload)
+			if err != nil {
+				return nil, err
+			}
+			resp, err := service.handleForwardConversationHeads(ctx, req)
+			return encodeRPCResultVersion(responseCodecVersion(payload), kindConversationHeadsResponse, resp, err)
+		},
+		Owned: func(ctx context.Context, payload []byte) (wktransport.EncodedRPCResponse, []byte, error) {
+			req, err := decodeConversationHeadsRequest(payload)
+			if err != nil {
+				return wktransport.EncodedRPCResponse{}, nil, err
+			}
+			resp, err := service.handleForwardConversationHeads(ctx, req)
+			return encodeRPCResultVersionOwned(responseCodecVersion(payload), kindConversationHeadsResponse, resp, err)
+		},
+	})
+	registrar.Register(clusternet.RPCChannelCommittedReads, clusternet.OwnedHandler{
+		Fallback: func(ctx context.Context, payload []byte) ([]byte, error) {
+			req, err := decodeCommittedReadsRequest(payload)
+			if err != nil {
+				return nil, err
+			}
+			resp, err := service.handleForwardCommittedReads(ctx, req)
+			return encodeRPCResultVersion(responseCodecVersion(payload), kindCommittedReadsResponse, resp, err)
+		},
+		Owned: func(ctx context.Context, payload []byte) (wktransport.EncodedRPCResponse, []byte, error) {
+			req, err := decodeCommittedReadsRequest(payload)
+			if err != nil {
+				return wktransport.EncodedRPCResponse{}, nil, err
+			}
+			resp, err := service.handleForwardCommittedReads(ctx, req)
+			return encodeRPCResultVersionOwned(responseCodecVersion(payload), kindCommittedReadsResponse, resp, err)
+		},
+	})
 }
 
 // RegisterServiceHandlers registers Channel replication and append-forward handlers on network.

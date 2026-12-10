@@ -447,3 +447,72 @@ func (b *OwnedBuffer) Release() {
 		state.release(data)
 	}
 }
+
+// TakeSlice transfers ownership of a capacity-bounded subslice [start:end:end]
+// to the returned OwnedBuffer and clears b so subsequent Release calls on b are
+// no-ops.
+func (b *OwnedBuffer) TakeSlice(start, end int) OwnedBuffer {
+	data := b.Bytes()
+	if start < 0 || end < start || end > len(data) {
+		panic("transport: OwnedBuffer.TakeSlice out of bounds")
+	}
+	out := OwnedBuffer{
+		state: b.state,
+		gen:   b.gen,
+		data:  data[start:end:end],
+	}
+	*b = OwnedBuffer{}
+	return out
+}
+
+// EncodedRPCResponse holds a pooled transport-framed RPC OK response whose
+// leading byte is already wire.ResponseOK. Only transport constructors produce
+// a valid value so handlers cannot forge malformed response status headers.
+type EncodedRPCResponse struct {
+	buf   OwnedBuffer
+	valid bool
+}
+
+// NewEncodedRPCResponse wraps a pre-framed response buffer produced by the
+// transport slab pool.
+func NewEncodedRPCResponse(buf OwnedBuffer) EncodedRPCResponse {
+	return EncodedRPCResponse{buf: buf, valid: true}
+}
+
+// Valid reports whether r holds an active pre-framed response buffer.
+func (r EncodedRPCResponse) Valid() bool { return r.valid }
+
+// PayloadBytes returns the application payload bytes after the leading status byte.
+func (r EncodedRPCResponse) PayloadBytes() []byte {
+	if !r.valid {
+		return nil
+	}
+	raw := r.buf.Bytes()
+	if len(raw) <= 1 {
+		return nil
+	}
+	return raw[1:]
+}
+
+// TakeBuffer transfers ownership of the underlying framed buffer and clears r.
+func (r *EncodedRPCResponse) TakeBuffer() OwnedBuffer {
+	if !r.valid {
+		return OwnedBuffer{}
+	}
+	buf := r.buf
+	*r = EncodedRPCResponse{}
+	return buf
+}
+
+// Release returns the underlying pooled slab at most once.
+func (r *EncodedRPCResponse) Release() {
+	if !r.valid {
+		return
+	}
+	r.buf.Release()
+	*r = EncodedRPCResponse{}
+}
+
+// OwnedResponseHandler processes one inbound RPC request and may return a
+// pre-framed pooled EncodedRPCResponse directly to avoid an extra copy on send.
+type OwnedResponseHandler func(ctx context.Context, payload []byte) (EncodedRPCResponse, []byte, error)

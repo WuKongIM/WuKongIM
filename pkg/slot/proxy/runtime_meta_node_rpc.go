@@ -10,6 +10,7 @@ import (
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 const nodeRuntimeMetaBatchRPCServiceID uint8 = clusternet.RPCNodeRuntimeMetadataBatch
@@ -420,7 +421,7 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 		return
 	}
 
-	body, err := s.cluster.RPCService(ctx, nodeID, slots[0].slotID, nodeRuntimeMetaBatchRPCServiceID, payload)
+	respBuf, err := callSlotRPCServiceOwned(ctx, s.cluster, nodeID, slots[0].slotID, nodeRuntimeMetaBatchRPCServiceID, payload)
 	if err != nil {
 		if ctx.Err() != nil {
 			for _, sl := range slots {
@@ -437,7 +438,8 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 		return
 	}
 
-	resp, err := decodeNodeRuntimeMetaBatchRPCResponseWithHints(body, keys, slots)
+	resp, err := decodeNodeRuntimeMetaBatchRPCResponseWithHints(respBuf.Bytes(), keys, slots)
+	respBuf.Release()
 	if err != nil || len(resp.Groups) != len(slots) {
 		if err == nil {
 			err = fmt.Errorf("metastore: node runtime metadata batch returned %d groups for %d slots", len(resp.Groups), len(slots))
@@ -550,9 +552,25 @@ func (s *Store) runRuntimeMetaSlotFallback(
 }
 
 func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) ([]byte, error) {
-	req, err := decodeNodeRuntimeMetaBatchRPCRequest(body)
+	resp, err := s.executeNodeRuntimeMetaBatchRPC(ctx, body)
 	if err != nil {
 		return nil, err
+	}
+	return encodeNodeRuntimeMetaBatchRPCResponse(resp)
+}
+
+func (s *Store) handleNodeRuntimeMetaBatchRPCOwned(ctx context.Context, body []byte) (transport.EncodedRPCResponse, []byte, error) {
+	resp, err := s.executeNodeRuntimeMetaBatchRPC(ctx, body)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	return encodeNodeRuntimeMetaBatchRPCResponseOwned(resp)
+}
+
+func (s *Store) executeNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) (nodeRuntimeMetaBatchRPCResponse, error) {
+	req, err := decodeNodeRuntimeMetaBatchRPCRequest(body)
+	if err != nil {
+		return nodeRuntimeMetaBatchRPCResponse{}, err
 	}
 	totalKeys := 0
 	for _, g := range req.Groups {
@@ -569,7 +587,7 @@ func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) 
 		metas := allMetas[metaCursor : metaCursor+len(g.Keys)]
 		metaCursor += len(g.Keys)
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nodeRuntimeMetaBatchRPCResponse{}, err
 		}
 		slotID := multiraft.SlotID(g.SlotID)
 		reply := &resp.Groups[i]
@@ -592,7 +610,7 @@ func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) 
 		var slotErr error
 		for j, key := range g.Keys {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nodeRuntimeMetaBatchRPCResponse{}, err
 			}
 			if key.ChannelID == "" {
 				slotErr = metadb.ErrInvalidArgument
@@ -624,7 +642,7 @@ func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) 
 		reply.Status = rpcStatusOK
 		reply.Metas = metas
 	}
-	return encodeNodeRuntimeMetaBatchRPCResponse(resp)
+	return resp, nil
 }
 
 func encodeNodeRuntimeMetaBatchRPCRequest(req nodeRuntimeMetaBatchRPCRequest) ([]byte, error) {
@@ -794,16 +812,26 @@ func decodeNodeRuntimeMetaBatchRPCRequest(body []byte) (nodeRuntimeMetaBatchRPCR
 	return req, nil
 }
 
-func encodeNodeRuntimeMetaBatchRPCResponse(resp nodeRuntimeMetaBatchRPCResponse) ([]byte, error) {
+func estimateNodeRuntimeMetaBatchRPCResponseSize(resp nodeRuntimeMetaBatchRPCResponse) int {
+	est := len(nodeRuntimeMetaBatchResponseMagic) + 16 + len(resp.Groups)*24
+	for _, g := range resp.Groups {
+		est += len(g.ErrorMessage)
+		for _, meta := range g.Metas {
+			if meta == nil {
+				est += 1
+				continue
+			}
+			est += 96 + len(meta.ChannelID) + len(meta.WriteFenceToken) + (len(meta.Replicas)+len(meta.ISR))*10
+		}
+	}
+	return est
+}
+
+func appendNodeRuntimeMetaBatchRPCResponse(dst []byte, resp nodeRuntimeMetaBatchRPCResponse) ([]byte, error) {
 	if len(resp.Groups) == 0 || len(resp.Groups) > runtimeMetaBatchMaxReads {
 		return nil, fmt.Errorf("metastore: node runtime metadata batch response has %d groups, max %d", len(resp.Groups), runtimeMetaBatchMaxReads)
 	}
-	est := len(nodeRuntimeMetaBatchResponseMagic) + len(resp.Groups)*8
-	for _, g := range resp.Groups {
-		est += len(g.Metas) * 48
-	}
 	opts := runtimeMetaEncodeOptions{includeWriteFence: true, includeRouteGeneration: true}
-	dst := make([]byte, 0, est)
 	dst = append(dst, nodeRuntimeMetaBatchResponseMagic[:]...)
 	dst = runtimeMetaAppendUvarint(dst, uint64(len(resp.Groups)))
 	for _, g := range resp.Groups {
@@ -826,6 +854,30 @@ func encodeNodeRuntimeMetaBatchRPCResponse(resp nodeRuntimeMetaBatchRPCResponse)
 		}
 	}
 	return dst, nil
+}
+
+func encodeNodeRuntimeMetaBatchRPCResponse(resp nodeRuntimeMetaBatchRPCResponse) ([]byte, error) {
+	if len(resp.Groups) == 0 || len(resp.Groups) > runtimeMetaBatchMaxReads {
+		return nil, fmt.Errorf("metastore: node runtime metadata batch response has %d groups, max %d", len(resp.Groups), runtimeMetaBatchMaxReads)
+	}
+	dst := make([]byte, 0, estimateNodeRuntimeMetaBatchRPCResponseSize(resp))
+	return appendNodeRuntimeMetaBatchRPCResponse(dst, resp)
+}
+
+func encodeNodeRuntimeMetaBatchRPCResponseOwned(resp nodeRuntimeMetaBatchRPCResponse) (transport.EncodedRPCResponse, []byte, error) {
+	if len(resp.Groups) == 0 || len(resp.Groups) > runtimeMetaBatchMaxReads {
+		return transport.EncodedRPCResponse{}, nil, fmt.Errorf("metastore: node runtime metadata batch response has %d groups, max %d", len(resp.Groups), runtimeMetaBatchMaxReads)
+	}
+	rb, dst := transport.AcquireRPCResponseBuffer(estimateNodeRuntimeMetaBatchRPCResponseSize(resp))
+	encoded, err := appendNodeRuntimeMetaBatchRPCResponse(dst, resp)
+	if err != nil {
+		rb.Release()
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	if enc, ok := rb.TryFinalize(encoded); ok {
+		return enc, nil, nil
+	}
+	return transport.EncodedRPCResponse{}, encoded, nil
 }
 
 func decodeNodeRuntimeMetaBatchRPCResponse(body []byte) (nodeRuntimeMetaBatchRPCResponse, error) {

@@ -13,7 +13,7 @@ import (
 )
 
 func estimateChannelMessageSyncJSONSize(messages []messageusecase.SyncedMessage) int {
-	size := 96 + len(messages)*280
+	size := 96 + len(messages)*360
 	for i := range messages {
 		msg := &messages[i]
 		size += len(msg.ChannelID) + len(msg.FromUID) + len(msg.ClientMsgNo) + len(msg.Topic) + len(msg.Error) +

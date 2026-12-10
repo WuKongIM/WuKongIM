@@ -11,6 +11,7 @@ import (
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 const nodePermissionBatchRPCServiceID uint8 = clusternet.RPCNodePermissionMetadataBatch
@@ -515,7 +516,7 @@ func (s *Store) runNodeRemotePermissionSlots(
 		return
 	}
 
-	body, err := s.cluster.RPCService(ctx, nodeID, slots[0].slotID, nodePermissionBatchRPCServiceID, payload)
+	respBuf, err := callSlotRPCServiceOwned(ctx, s.cluster, nodeID, slots[0].slotID, nodePermissionBatchRPCServiceID, payload)
 	if err != nil {
 		if isReadStaleRoute(err) {
 			for _, sl := range slots {
@@ -542,7 +543,8 @@ func (s *Store) runNodeRemotePermissionSlots(
 		return
 	}
 
-	resp, err := decodeNodePermissionBatchRPCResponseWithHints(body, reads, slots)
+	resp, err := decodeNodePermissionBatchRPCResponseWithHints(respBuf.Bytes(), reads, slots)
+	respBuf.Release()
 	if err != nil || len(resp.Groups) != len(slots) {
 		if err == nil {
 			err = fmt.Errorf("metastore: node permission batch returned %d groups for %d slots", len(resp.Groups), len(slots))
@@ -648,9 +650,25 @@ func applyPermissionSlotResults(
 }
 
 func (s *Store) handleNodePermissionBatchRPC(ctx context.Context, body []byte) ([]byte, error) {
-	req, err := decodeNodePermissionBatchRPCRequest(body)
+	resp, err := s.executeNodePermissionBatchRPC(ctx, body)
 	if err != nil {
 		return nil, err
+	}
+	return encodeNodePermissionBatchRPCResponse(resp)
+}
+
+func (s *Store) handleNodePermissionBatchRPCOwned(ctx context.Context, body []byte) (transport.EncodedRPCResponse, []byte, error) {
+	resp, err := s.executeNodePermissionBatchRPC(ctx, body)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	return encodeNodePermissionBatchRPCResponseOwned(resp)
+}
+
+func (s *Store) executeNodePermissionBatchRPC(ctx context.Context, body []byte) (nodePermissionBatchRPCResponse, error) {
+	req, err := decodeNodePermissionBatchRPCRequest(body)
+	if err != nil {
+		return nodePermissionBatchRPCResponse{}, err
 	}
 	totalReads := 0
 	totalConv := 0
@@ -675,7 +693,7 @@ func (s *Store) handleNodePermissionBatchRPC(ctx context.Context, body []byte) (
 		slotResults := allResults[resCursor : resCursor+len(g.Reads)]
 		resCursor += len(g.Reads)
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nodePermissionBatchRPCResponse{}, err
 		}
 		slotID := multiraft.SlotID(g.SlotID)
 		reply := &resp.Groups[i]
@@ -698,7 +716,7 @@ func (s *Store) handleNodePermissionBatchRPC(ctx context.Context, body []byte) (
 		readErr := s.readPermissionMetadataLocalInto(ctx, slotID, g.Reads, true, slotResults, &runtimePool)
 		if readErr != nil {
 			if ctx.Err() != nil {
-				return nil, readErr
+				return nodePermissionBatchRPCResponse{}, readErr
 			}
 			switch {
 			case isReadStaleRoute(readErr):
@@ -726,7 +744,7 @@ func (s *Store) handleNodePermissionBatchRPC(ctx context.Context, body []byte) (
 		reply.RuntimeIncluded = permissionReadsIncludeRuntime(g.Reads)
 		reply.Results = slotResults
 	}
-	return encodeNodePermissionBatchRPCResponse(resp)
+	return resp, nil
 }
 
 func (s *Store) readPermissionMetadataLocalInto(
@@ -1025,15 +1043,25 @@ func decodeNodePermissionBatchRPCRequest(body []byte) (nodePermissionBatchRPCReq
 	return req, nil
 }
 
-func encodeNodePermissionBatchRPCResponse(resp nodePermissionBatchRPCResponse) ([]byte, error) {
+func estimateNodePermissionBatchRPCResponseSize(resp nodePermissionBatchRPCResponse) int {
+	est := len(nodePermissionBatchResponseMagic) + 16 + len(resp.Groups)*24
+	for _, g := range resp.Groups {
+		est += len(g.ErrorMessage)
+		for i := range g.Results {
+			r := &g.Results[i]
+			est += 48 + len(r.Channel.ChannelID)
+			if g.RuntimeIncluded && r.Runtime != nil {
+				est += 80 + len(r.Runtime.ChannelID) + len(r.Runtime.WriteFenceToken) + (len(r.Runtime.Replicas)+len(r.Runtime.ISR))*10
+			}
+		}
+	}
+	return est
+}
+
+func appendNodePermissionBatchRPCResponse(dst []byte, resp nodePermissionBatchRPCResponse) ([]byte, error) {
 	if len(resp.Groups) == 0 || len(resp.Groups) > permissionBatchMaxReads {
 		return nil, fmt.Errorf("metastore: node permission batch response has %d groups, max %d", len(resp.Groups), permissionBatchMaxReads)
 	}
-	est := len(nodePermissionBatchResponseMagic) + len(resp.Groups)*8
-	for _, g := range resp.Groups {
-		est += len(g.Results) * 48
-	}
-	dst := make([]byte, 0, est)
 	dst = append(dst, nodePermissionBatchResponseMagic[:]...)
 	dst = runtimeMetaAppendUvarint(dst, uint64(len(resp.Groups)))
 	for _, g := range resp.Groups {
@@ -1073,6 +1101,30 @@ func encodeNodePermissionBatchRPCResponse(resp nodePermissionBatchRPCResponse) (
 		}
 	}
 	return dst, nil
+}
+
+func encodeNodePermissionBatchRPCResponse(resp nodePermissionBatchRPCResponse) ([]byte, error) {
+	if len(resp.Groups) == 0 || len(resp.Groups) > permissionBatchMaxReads {
+		return nil, fmt.Errorf("metastore: node permission batch response has %d groups, max %d", len(resp.Groups), permissionBatchMaxReads)
+	}
+	dst := make([]byte, 0, estimateNodePermissionBatchRPCResponseSize(resp))
+	return appendNodePermissionBatchRPCResponse(dst, resp)
+}
+
+func encodeNodePermissionBatchRPCResponseOwned(resp nodePermissionBatchRPCResponse) (transport.EncodedRPCResponse, []byte, error) {
+	if len(resp.Groups) == 0 || len(resp.Groups) > permissionBatchMaxReads {
+		return transport.EncodedRPCResponse{}, nil, fmt.Errorf("metastore: node permission batch response has %d groups, max %d", len(resp.Groups), permissionBatchMaxReads)
+	}
+	rb, dst := transport.AcquireRPCResponseBuffer(estimateNodePermissionBatchRPCResponseSize(resp))
+	encoded, err := appendNodePermissionBatchRPCResponse(dst, resp)
+	if err != nil {
+		rb.Release()
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	if enc, ok := rb.TryFinalize(encoded); ok {
+		return enc, nil, nil
+	}
+	return transport.EncodedRPCResponse{}, encoded, nil
 }
 
 func decodeNodePermissionBatchRPCResponse(body []byte) (nodePermissionBatchRPCResponse, error) {

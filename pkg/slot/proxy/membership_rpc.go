@@ -7,6 +7,7 @@ import (
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 const (
@@ -130,55 +131,75 @@ func (s *Store) callMembershipRPC(ctx context.Context, slotID multiraft.SlotID, 
 }
 
 func (s *Store) handleMembershipRPC(ctx context.Context, body []byte) ([]byte, error) {
-	req, err := decodeMembershipRPCRequest(body)
+	resp, err := s.executeMembershipRPC(ctx, body)
 	if err != nil {
 		return nil, err
+	}
+	return encodeMembershipRPCResponse(resp)
+}
+
+func (s *Store) handleMembershipRPCOwned(ctx context.Context, body []byte) (transport.EncodedRPCResponse, []byte, error) {
+	resp, err := s.executeMembershipRPC(ctx, body)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	return encodeMembershipRPCResponseOwned(resp)
+}
+
+func (s *Store) executeMembershipRPC(ctx context.Context, body []byte) (membershipRPCResponse, error) {
+	req, err := decodeMembershipRPCRequest(body)
+	if err != nil {
+		return membershipRPCResponse{}, err
 	}
 	slotID := multiraft.SlotID(req.SlotID)
 	uidSlotID := s.cluster.SlotForKey(req.UID)
 	if slotID != uidSlotID {
-		return nil, fmt.Errorf("metastore: uid slot mismatch: requested=%d authoritative=%d", slotID, uidSlotID)
+		return membershipRPCResponse{}, fmt.Errorf("metastore: uid slot mismatch: requested=%d authoritative=%d", slotID, uidSlotID)
 	}
-	if statusBody, handled, err := s.handleAuthoritativeRPC(slotID, func(status string, leaderID uint64) ([]byte, error) {
-		return encodeMembershipRPCResponse(membershipRPCResponse{Status: status, LeaderID: leaderID})
-	}); handled || err != nil {
-		return statusBody, err
+	var statusResp membershipRPCResponse
+	if _, handled, err := s.handleAuthoritativeRPC(slotID, func(status string, leaderID uint64) ([]byte, error) {
+		statusResp = membershipRPCResponse{Status: status, LeaderID: leaderID}
+		return nil, nil
+	}); err != nil {
+		return membershipRPCResponse{}, err
+	} else if handled {
+		return statusResp, nil
 	}
 	hashSlot := hashSlotForKey(s.cluster, req.UID)
 	switch req.Op {
 	case membershipRPCListOrdinary:
 		rows, cursor, done, err := s.db.MetaDB().HashSlot(metadb.HashSlot(hashSlot)).ListUserChannelMembershipPage(ctx, req.UID, req.OrdinaryCursor, req.Limit)
 		if err != nil {
-			return nil, err
+			return membershipRPCResponse{}, err
 		}
-		return encodeMembershipRPCResponse(membershipRPCResponse{
+		return membershipRPCResponse{
 			Status: rpcStatusOK, Memberships: rows, OrdinaryCursor: cursor, Done: done,
-		})
+		}, nil
 	case membershipRPCGetOrdinary:
 		row, ok, err := s.db.MetaDB().HashSlot(metadb.HashSlot(hashSlot)).GetUserChannelMembership(ctx, req.UID, req.ChannelID, req.ChannelType)
 		if err != nil {
-			return nil, err
+			return membershipRPCResponse{}, err
 		}
 		if !ok {
-			return encodeMembershipRPCResponse(membershipRPCResponse{Status: rpcStatusNotFound})
+			return membershipRPCResponse{Status: rpcStatusNotFound}, nil
 		}
-		return encodeMembershipRPCResponse(membershipRPCResponse{Status: rpcStatusOK, Membership: &row})
+		return membershipRPCResponse{Status: rpcStatusOK, Membership: &row}, nil
 	case membershipRPCGetBatch:
 		rows, err := s.readMembershipBatchLocal(ctx, req.UID, req.Keys)
 		if err != nil {
-			return nil, err
+			return membershipRPCResponse{}, err
 		}
-		return encodeMembershipRPCResponse(membershipRPCResponse{Status: rpcStatusOK, Memberships: rows})
+		return membershipRPCResponse{Status: rpcStatusOK, Memberships: rows}, nil
 	case membershipRPCListCMD:
 		rows, cursor, done, err := s.db.MetaDB().HashSlot(metadb.HashSlot(hashSlot)).ListUserCMDChannelMembershipPage(ctx, req.UID, req.CMDCursor, req.Limit)
 		if err != nil {
-			return nil, err
+			return membershipRPCResponse{}, err
 		}
-		return encodeMembershipRPCResponse(membershipRPCResponse{
+		return membershipRPCResponse{
 			Status: rpcStatusOK, CMDMemberships: rows, CMDCursor: cursor, Done: done,
-		})
+		}, nil
 	default:
-		return nil, fmt.Errorf("metastore: unknown membership rpc op %q", req.Op)
+		return membershipRPCResponse{}, fmt.Errorf("metastore: unknown membership rpc op %q", req.Op)
 	}
 }
 
@@ -290,12 +311,24 @@ func decodeMembershipRPCRequest(body []byte) (membershipRPCRequest, error) {
 	return req, nil
 }
 
-func encodeMembershipRPCResponse(resp membershipRPCResponse) ([]byte, error) {
+func estimateMembershipRPCResponseSize(resp membershipRPCResponse) int {
+	est := len(membershipRPCResponseMagic) + 128 + len(resp.Status) + len(resp.OrdinaryCursor.ChannelID) + len(resp.CMDCursor.CommandChannelID)
+	if resp.Membership != nil {
+		est += 96 + len(resp.Membership.UID) + len(resp.Membership.ChannelID)
+	}
+	for i := range resp.Memberships {
+		est += 96 + len(resp.Memberships[i].UID) + len(resp.Memberships[i].ChannelID)
+	}
+	for i := range resp.CMDMemberships {
+		est += 64 + len(resp.CMDMemberships[i].UID) + len(resp.CMDMemberships[i].CommandChannelID)
+	}
+	return est
+}
+
+func appendMembershipRPCResponse(dst []byte, resp membershipRPCResponse) ([]byte, error) {
 	if len(resp.Memberships) > membershipRPCMaxRows || len(resp.CMDMemberships) > membershipRPCMaxRows {
 		return nil, fmt.Errorf("metastore: membership response exceeds %d rows", membershipRPCMaxRows)
 	}
-	est := len(membershipRPCResponseMagic) + 128 + len(resp.Memberships)*64 + len(resp.CMDMemberships)*48
-	dst := make([]byte, 0, est)
 	hasVisibility := resp.Membership != nil && resp.Membership.ConversationHiddenThroughSeq != 0
 	for _, row := range resp.Memberships {
 		hasVisibility = hasVisibility || row.ConversationHiddenThroughSeq != 0
@@ -322,6 +355,30 @@ func encodeMembershipRPCResponse(resp membershipRPCResponse) ([]byte, error) {
 		}
 	}
 	return dst, nil
+}
+
+func encodeMembershipRPCResponse(resp membershipRPCResponse) ([]byte, error) {
+	if len(resp.Memberships) > membershipRPCMaxRows || len(resp.CMDMemberships) > membershipRPCMaxRows {
+		return nil, fmt.Errorf("metastore: membership response exceeds %d rows", membershipRPCMaxRows)
+	}
+	dst := make([]byte, 0, estimateMembershipRPCResponseSize(resp))
+	return appendMembershipRPCResponse(dst, resp)
+}
+
+func encodeMembershipRPCResponseOwned(resp membershipRPCResponse) (transport.EncodedRPCResponse, []byte, error) {
+	if len(resp.Memberships) > membershipRPCMaxRows || len(resp.CMDMemberships) > membershipRPCMaxRows {
+		return transport.EncodedRPCResponse{}, nil, fmt.Errorf("metastore: membership response exceeds %d rows", membershipRPCMaxRows)
+	}
+	rb, dst := transport.AcquireRPCResponseBuffer(estimateMembershipRPCResponseSize(resp))
+	encoded, err := appendMembershipRPCResponse(dst, resp)
+	if err != nil {
+		rb.Release()
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	if enc, ok := rb.TryFinalize(encoded); ok {
+		return enc, nil, nil
+	}
+	return transport.EncodedRPCResponse{}, encoded, nil
 }
 
 func decodeMembershipRPCResponse(body []byte) (membershipRPCResponse, error) {

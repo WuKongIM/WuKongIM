@@ -26,25 +26,44 @@ func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChan
 		})
 		return errs
 	}
-	type syncBatchItemState struct {
-		normalized SyncChannelMessagesQuery
+	type threadSyncState struct {
+		itemIndex  int
+		threadID   string
 		authTarget ChannelID
 		rootMsgID  uint64
-		isThread   bool
 		membership metadb.UserChannelMembership
 	}
-	itemStates := make([]syncBatchItemState, len(items))
 	keys := make([]ChannelID, 0, len(items))
 	indexes := make([]int, 0, len(items))
+	var (
+		threadStates     []threadSyncState
+		threadStateByIdx map[int]int
+	)
 	for i, item := range items {
 		item.LoginUID = uid
-		itemStates[i].normalized, errs[i] = a.normalizeSyncChannelMessages(item)
-		if errs[i] == nil {
-			itemStates[i].authTarget, itemStates[i].rootMsgID, itemStates[i].isThread, errs[i] = threadParentTarget(itemStates[i].normalized.ChannelID, item.ChannelType)
+		normalized, normErr := a.normalizeSyncChannelMessages(item)
+		if normErr != nil {
+			errs[i] = normErr
+			continue
 		}
-		if errs[i] == nil {
-			keys = append(keys, itemStates[i].authTarget)
-			indexes = append(indexes, i)
+		authTarget, rootMsgID, isThread, targetErr := threadParentTarget(normalized.ChannelID, item.ChannelType)
+		if targetErr != nil {
+			errs[i] = targetErr
+			continue
+		}
+		keys = append(keys, authTarget)
+		indexes = append(indexes, i)
+		if isThread {
+			if threadStateByIdx == nil {
+				threadStateByIdx = make(map[int]int, 4)
+			}
+			threadStateByIdx[i] = len(threadStates)
+			threadStates = append(threadStates, threadSyncState{
+				itemIndex:  i,
+				threadID:   normalized.ChannelID,
+				authTarget: authTarget,
+				rootMsgID:  rootMsgID,
+			})
 		}
 	}
 	if len(keys) == 0 {
@@ -67,18 +86,24 @@ func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChan
 			errs[i] = facts[j].Err
 			continue
 		}
-		membership, found, fbErr := a.fallbackAgentGroupReadMembership(ctx, uid, itemStates[i].authTarget, facts[j].Membership, facts[j].Found)
+		authTarget := keys[j]
+		membership, found, fbErr := a.fallbackAgentGroupReadMembership(ctx, uid, authTarget, facts[j].Membership, facts[j].Found)
 		if fbErr != nil {
 			errs[i] = fbErr
 			continue
 		}
-		authQuery := itemStates[i].normalized
-		authQuery.ChannelID = itemStates[i].authTarget.ID
-		authQuery.ChannelType = itemStates[i].authTarget.Type
+		authQuery := items[i]
+		authQuery.LoginUID = uid
+		authQuery.ChannelID = authTarget.ID
+		authQuery.ChannelType = authTarget.Type
 		prepared[i], errs[i] = prepareSyncMembership(authQuery, membership, found)
-		itemStates[i].membership = membership
+		if threadStateByIdx != nil {
+			if tPos, ok := threadStateByIdx[i]; ok {
+				threadStates[tPos].membership = membership
+			}
+		}
 		if errs[i] == nil && !prepared[i].empty {
-			channelKeys = append(channelKeys, keys[j])
+			channelKeys = append(channelKeys, authTarget)
 			channelIndexes = append(channelIndexes, i)
 		}
 	}
@@ -95,15 +120,18 @@ func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChan
 			}
 		}
 	}
+	if len(threadStates) == 0 {
+		return errs
+	}
 	var (
 		threadItemIndexes []int
 		threadRootKeys    []threadRootCacheKey
 	)
-	for _, i := range channelIndexes {
-		if errs[i] != nil || !itemStates[i].isThread || prepared[i].empty {
+	for _, st := range threadStates {
+		i := st.itemIndex
+		if errs[i] != nil || prepared[i].empty {
 			continue
 		}
-		st := itemStates[i]
 		if floor := visibilityFloorFromMembership(st.membership); floor > 0 {
 			threadItemIndexes = append(threadItemIndexes, i)
 			threadRootKeys = append(threadRootKeys, threadRootCacheKey{
@@ -113,7 +141,7 @@ func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChan
 			})
 			continue
 		}
-		prepared[i].query.ChannelID = ChannelID{ID: st.normalized.ChannelID, Type: channelTypeThread}
+		prepared[i].query.ChannelID = ChannelID{ID: st.threadID, Type: channelTypeThread}
 		prepared[i].query.MinSeq = 1
 	}
 	if len(threadRootKeys) > 0 {
@@ -123,12 +151,13 @@ func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChan
 				errs[i] = rootErrs[tIdx]
 				continue
 			}
-			floor := visibilityFloorFromMembership(itemStates[i].membership)
+			st := threadStates[threadStateByIdx[i]]
+			floor := visibilityFloorFromMembership(st.membership)
 			if !visibleList[tIdx] || seqs[tIdx] <= floor {
 				prepared[i].empty = true
 				continue
 			}
-			prepared[i].query.ChannelID = ChannelID{ID: itemStates[i].normalized.ChannelID, Type: channelTypeThread}
+			prepared[i].query.ChannelID = ChannelID{ID: st.threadID, Type: channelTypeThread}
 			prepared[i].query.MinSeq = 1
 		}
 	}

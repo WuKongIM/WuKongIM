@@ -92,11 +92,24 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 // Handle registers handler as the service implementation for serviceID.
 func (s *Server) Handle(serviceID uint16, handler Handler, opts ServiceOptions) error {
-	if serviceID == wire.CapabilityServiceID || serviceID == wire.TraceCapabilityServiceID {
-		return fmt.Errorf("%w: reserved transport capability service", ErrInvalidConfig)
-	}
 	if handler == nil {
 		return fmt.Errorf("%w: service handler is required", ErrInvalidConfig)
+	}
+	return s.registerService(serviceID, handler, nil, opts)
+}
+
+// HandleOwned registers an OwnedResponseHandler for serviceID that may return
+// pre-framed pooled response buffers directly without a second copy.
+func (s *Server) HandleOwned(serviceID uint16, handler OwnedResponseHandler, opts ServiceOptions) error {
+	if handler == nil {
+		return fmt.Errorf("%w: service handler is required", ErrInvalidConfig)
+	}
+	return s.registerService(serviceID, nil, handler, opts)
+}
+
+func (s *Server) registerService(serviceID uint16, handler Handler, ownedHandler OwnedResponseHandler, opts ServiceOptions) error {
+	if serviceID == wire.CapabilityServiceID || serviceID == wire.TraceCapabilityServiceID {
+		return fmt.Errorf("%w: reserved transport capability service", ErrInvalidConfig)
 	}
 	if opts.MaxPayload == 0 {
 		opts.MaxPayload = s.cfg.Limits.MaxFrameBodyBytes
@@ -117,7 +130,12 @@ func (s *Server) Handle(serviceID uint16, handler Handler, opts ServiceOptions) 
 	if err != nil {
 		return err
 	}
-	svc := rpc.NewServiceWithExecutor(serviceID, handler, opts, s.cfg.Observer, executor)
+	var svc *rpc.Service
+	if ownedHandler != nil {
+		svc = rpc.NewOwnedServiceWithExecutor(serviceID, ownedHandler, opts, s.cfg.Observer, executor)
+	} else {
+		svc = rpc.NewServiceWithExecutor(serviceID, handler, opts, s.cfg.Observer, executor)
+	}
 	s.services[serviceID] = svc
 	if serviceID < 256 {
 		var next [256]*rpc.Service
@@ -460,11 +478,13 @@ type rpcResponder struct {
 func (r *rpcResponder) RespondBorrowed(resp rpc.Response) {
 	select {
 	case <-r.conn.Done():
+		resp.EncodedResponse.Release()
 		if r.trace != nil {
 			core.FinishRPCTrace(r.server.cfg.Observer, 0, r.trace, rpctrace.ResultStopped)
 		}
 		return
 	case <-r.server.ctx.Done():
+		resp.EncodedResponse.Release()
 		if r.trace != nil {
 			core.FinishRPCTrace(r.server.cfg.Observer, 0, r.trace, rpctrace.ResultStopped)
 		}
@@ -472,24 +492,31 @@ func (r *rpcResponder) RespondBorrowed(resp rpc.Response) {
 	default:
 	}
 	if err := r.requestCtx.Err(); err != nil {
+		resp.EncodedResponse.Release()
 		if r.trace != nil {
 			core.FinishRPCTrace(r.server.cfg.Observer, 0, r.trace, core.RPCTraceResult(err))
 		}
 		return
 	}
-	status := wire.ResponseOK
-	payload := resp.Payload
-	if resp.Err != nil {
-		status = responseErrorStatus(resp.Err)
-		payload = []byte(resp.Err.Error())
-	}
-	var encode rpctrace.Span
-	if r.trace != nil {
-		encode = r.trace.Begin(rpctrace.StageResponseEncode)
-	}
-	response := conn.EncodeRPCResponse(status, payload)
-	if r.trace != nil {
-		encode.End(rpctrace.ResultOK)
+	var response core.OwnedBuffer
+	if resp.Err == nil && resp.EncodedResponse.Valid() {
+		response = resp.EncodedResponse.TakeBuffer()
+	} else {
+		resp.EncodedResponse.Release()
+		status := wire.ResponseOK
+		payload := resp.Payload
+		if resp.Err != nil {
+			status = responseErrorStatus(resp.Err)
+			payload = []byte(resp.Err.Error())
+		}
+		var encode rpctrace.Span
+		if r.trace != nil {
+			encode = r.trace.Begin(rpctrace.StageResponseEncode)
+		}
+		response = conn.EncodeRPCResponse(status, payload)
+		if r.trace != nil {
+			encode.End(rpctrace.ResultOK)
+		}
 	}
 	_ = r.conn.Send(r.sendCtx, conn.Outbound{
 		Kind:        core.FrameKindRPCResponse,

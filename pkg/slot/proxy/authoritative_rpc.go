@@ -92,7 +92,7 @@ func callAuthoritativeRPCWithStatuses[T authoritativeRPCResponse](
 		}
 		tried[peer] = struct{}{}
 
-		body, err := s.cluster.RPCService(ctx, peer, slotID, serviceID, payload)
+		respBuf, err := callSlotRPCServiceOwned(ctx, s.cluster, peer, slotID, serviceID, payload)
 		if err != nil {
 			if isReadStaleRoute(err) {
 				if peer == preferredLeader {
@@ -106,7 +106,8 @@ func callAuthoritativeRPCWithStatuses[T authoritativeRPCResponse](
 			continue
 		}
 
-		resp, err := decode(body)
+		resp, err := decode(respBuf.Bytes())
+		respBuf.Release()
 		if err != nil {
 			lastErr = err
 			continue
