@@ -22,6 +22,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/raftlog"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 // Option customizes Node construction.
@@ -603,6 +604,27 @@ func (n *Node) CallRPC(ctx context.Context, nodeID uint64, serviceID uint8, payl
 		return nil, ErrNotStarted
 	}
 	return client.Call(ctx, nodeID, serviceID, payload)
+}
+
+// CallRPCOwned invokes a node RPC service on a peer node transferring ownership
+// of payload (which must not be mutated after the call) and returning a pooled
+// OwnedBuffer response that the caller must Release after decoding.
+func (n *Node) CallRPCOwned(ctx context.Context, nodeID uint64, serviceID uint8, payload []byte) (transport.OwnedBuffer, error) {
+	if err := ctxErr(ctx); err != nil {
+		return transport.OwnedBuffer{}, err
+	}
+	if err := n.ensureForeground(); err != nil &&
+		!(err == ErrMaintenance &&
+			serviceID == clusternet.RPCScheduledBackupRestore) {
+		return transport.OwnedBuffer{}, err
+	}
+	n.mu.RLock()
+	client := n.transportClient
+	n.mu.RUnlock()
+	if client == nil {
+		return transport.OwnedBuffer{}, ErrNotStarted
+	}
+	return client.CallOwnedResponse(ctx, nodeID, serviceID, transport.NewOwnedBuffer(payload, nil))
 }
 
 // WatchRouteAuthorities returns a buffered stream of route authority changes.

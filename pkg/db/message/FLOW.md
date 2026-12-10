@@ -32,12 +32,12 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
    Shared wall intervals include retries/scheduling; rejected items gain no physical cohort membership.
 2. Reads scan complete primary rows or verified typed indexes, recover LEO
    lazily after reopen/reclamation, and use bounded durable verification for
-   idempotency and newest-message lookup. Newest-first primary reads iterate
-   natively in reverse and stop while scanning at `Limit` or `MaxBytes`. A
-   single-row bounded read first uses the exact durable sequence when supplied;
-   a missing row retains predecessor scanning, while corruption and I/O errors
-   fail immediately. Unresolved or maximum sequence bounds keep the range scan. Reads
-   must never materialize the complete Channel history before truncation.
+   idempotency and newest-message lookup. Newest-first primary reads stop at
+   `Limit`/`MaxBytes`; bounded dense tails (`Limit <= 64`) may scan forward with
+   reverse fallback on gaps or byte cutoffs. A single-row bounded read first uses
+   the exact durable sequence when supplied; a missing row retains predecessor
+   scanning, while corruption/I/O errors fail immediately. Unresolved/max bounds
+   keep the range scan; reads never materialize full history before truncation.
    Catalog pages follow encoded key order; skip only the exact cursor key.
    Remote client-number lookups additionally cap inspected index entries and
    payload bytes, failing explicitly rather than returning partial matches.

@@ -30,6 +30,18 @@ type OwnedShardCaller interface {
 	CallShardOwned(ctx context.Context, nodeID uint64, serviceID uint8, shardKey uint64, payload transport.OwnedBuffer) ([]byte, error)
 }
 
+// OwnedResponseCaller sends one typed RPC with caller-owned request bytes and
+// returns a pooled OwnedBuffer response that callers MUST Release after decode.
+type OwnedResponseCaller interface {
+	CallOwnedResponse(ctx context.Context, nodeID uint64, serviceID uint8, payload transport.OwnedBuffer) (transport.OwnedBuffer, error)
+}
+
+// OwnedResponseShardCaller sends one typed RPC to a selected peer shard and
+// returns a pooled OwnedBuffer response that callers MUST Release after decode.
+type OwnedResponseShardCaller interface {
+	CallShardOwnedResponse(ctx context.Context, nodeID uint64, serviceID uint8, shardKey uint64, payload transport.OwnedBuffer) (transport.OwnedBuffer, error)
+}
+
 // Sender sends one typed message to a peer node without waiting for a response.
 type Sender interface {
 	// Send enqueues payload for serviceID on nodeID.
@@ -59,6 +71,33 @@ func CallShardOwnedPayload(ctx context.Context, caller Caller, nodeID uint64, se
 		return sharded.CallShard(ctx, nodeID, serviceID, shardKey, payload)
 	}
 	return CallOwnedPayload(ctx, caller, nodeID, serviceID, payload)
+}
+
+// CallOwnedPayloadWithOwnedResponse invokes caller with owned request bytes
+// and returns a pooled OwnedBuffer response when supported, falling back to
+// wrapping the returned []byte slice without a release callback.
+func CallOwnedPayloadWithOwnedResponse(ctx context.Context, caller Caller, nodeID uint64, serviceID uint8, payload []byte) (transport.OwnedBuffer, error) {
+	if owned, ok := caller.(OwnedResponseCaller); ok {
+		return owned.CallOwnedResponse(ctx, nodeID, serviceID, transport.NewOwnedBuffer(payload, nil))
+	}
+	resp, err := CallOwnedPayload(ctx, caller, nodeID, serviceID, payload)
+	if err != nil {
+		return transport.OwnedBuffer{}, err
+	}
+	return transport.NewOwnedBuffer(resp, nil), nil
+}
+
+// CallShardOwnedPayloadWithOwnedResponse invokes caller on shardKey with owned
+// request bytes and returns a pooled OwnedBuffer response when supported.
+func CallShardOwnedPayloadWithOwnedResponse(ctx context.Context, caller Caller, nodeID uint64, serviceID uint8, shardKey uint64, payload []byte) (transport.OwnedBuffer, error) {
+	if owned, ok := caller.(OwnedResponseShardCaller); ok {
+		return owned.CallShardOwnedResponse(ctx, nodeID, serviceID, shardKey, transport.NewOwnedBuffer(payload, nil))
+	}
+	resp, err := CallShardOwnedPayload(ctx, caller, nodeID, serviceID, shardKey, payload)
+	if err != nil {
+		return transport.OwnedBuffer{}, err
+	}
+	return transport.NewOwnedBuffer(resp, nil), nil
 }
 
 // SendOwnedPayload sends payload bytes that will not be reused by the caller.

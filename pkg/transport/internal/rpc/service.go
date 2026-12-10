@@ -77,6 +77,8 @@ type Service struct {
 
 	// handler processes each dequeued request payload.
 	handler core.Handler
+	// ownedHandler optionally returns a pre-framed pooled EncodedRPCResponse.
+	ownedHandler core.OwnedResponseHandler
 	// opts stores normalized service limits used by enqueue and executor tasks.
 	opts core.ServiceOptions
 	// observer receives bounded service pressure events.
@@ -137,12 +139,17 @@ func NewService(id uint16, handler core.Handler, opts core.ServiceOptions, obser
 	if err != nil {
 		panic(fmt.Sprintf("transport: create private service executor: %v", err))
 	}
-	return newService(id, handler, opts, observer, executor, true)
+	return newService(id, handler, nil, opts, observer, executor, true)
 }
 
 // NewServiceWithExecutor starts a service that submits handler work to executor.
 func NewServiceWithExecutor(id uint16, handler core.Handler, opts core.ServiceOptions, observer core.Observer, executor *Executor) *Service {
-	return newService(id, handler, normalizeServiceOptions(opts), observer, executor, false)
+	return newService(id, handler, nil, normalizeServiceOptions(opts), observer, executor, false)
+}
+
+// NewOwnedServiceWithExecutor starts a service backed by an OwnedResponseHandler.
+func NewOwnedServiceWithExecutor(id uint16, handler core.OwnedResponseHandler, opts core.ServiceOptions, observer core.Observer, executor *Executor) *Service {
+	return newService(id, nil, handler, normalizeServiceOptions(opts), observer, executor, false)
 }
 
 func normalizeServiceOptions(opts core.ServiceOptions) core.ServiceOptions {
@@ -164,21 +171,22 @@ func normalizeServiceOptions(opts core.ServiceOptions) core.ServiceOptions {
 	return opts
 }
 
-func newService(id uint16, handler core.Handler, opts core.ServiceOptions, observer core.Observer, executor *Executor, ownExecutor bool) *Service {
+func newService(id uint16, handler core.Handler, ownedHandler core.OwnedResponseHandler, opts core.ServiceOptions, observer core.Observer, executor *Executor, ownExecutor bool) *Service {
 	opts = normalizeServiceOptions(opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{
-		ID:          id,
-		handler:     handler,
-		opts:        opts,
-		observer:    observer,
-		executor:    executor,
-		ownExecutor: ownExecutor,
-		ctx:         ctx,
-		cancel:      cancel,
-		queueReady:  make(chan struct{}, 1),
-		tokens:      make(chan struct{}, opts.Concurrency),
-		done:        make(chan struct{}),
+		ID:           id,
+		handler:      handler,
+		ownedHandler: ownedHandler,
+		opts:         opts,
+		observer:     observer,
+		executor:     executor,
+		ownExecutor:  ownExecutor,
+		ctx:          ctx,
+		cancel:       cancel,
+		queueReady:   make(chan struct{}, 1),
+		tokens:       make(chan struct{}, opts.Concurrency),
+		done:         make(chan struct{}),
 	}
 	s.pumpWG.Add(1)
 	goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskTransportRPCService, s.pump)
@@ -506,14 +514,38 @@ func (s *Service) handle(req Request) error {
 	defer func() { handlerSpan.End(handlerResult) }()
 	req.Dispatch.End(rpctrace.DispatchPathHandler)
 	req.Dispatch.Mark(rpctrace.DispatchHandlerEnter)
-	resp, err := s.handler(ctx, req.Payload.Bytes())
+	var (
+		encoded core.EncodedRPCResponse
+		resp    []byte
+		err     error
+	)
+	if s.ownedHandler != nil {
+		encoded, resp, err = s.ownedHandler(ctx, req.Payload.Bytes())
+	} else {
+		resp, err = s.handler(ctx, req.Payload.Bytes())
+	}
 	if ctx.Err() != nil {
 		err = requestError(ctx.Err())
+	}
+	if err != nil {
+		encoded.Release()
 	}
 	handlerResult = core.RPCTraceResult(err)
 	handlerSpan.End(handlerResult)
 	if req.Reply == nil && req.RespondBorrowed == nil && req.Responder == nil {
+		encoded.Release()
 		return err
+	}
+
+	if err == nil && encoded.Valid() {
+		if req.Responder != nil {
+			deliver(req, Response{EncodedResponse: encoded})
+			return nil
+		}
+		copied := append([]byte(nil), encoded.PayloadBytes()...)
+		encoded.Release()
+		deliver(req, Response{Payload: copied})
+		return nil
 	}
 
 	reply := Response{Payload: resp, Err: err}

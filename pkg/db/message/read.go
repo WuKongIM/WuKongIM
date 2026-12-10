@@ -1,14 +1,89 @@
 package message
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 )
+
+const (
+	reverseForwardFastPathSmallLimit = 8
+	reverseForwardFastPathMaxLimit   = 64
+)
+
+// reverseForwardScratch holds bounded reusable state for the contiguous forward
+// tail fast path so wide 200-channel batches avoid per-channel stack zeroing
+// and sync.Pool churn. Two size classes keep small tail scans (<= 8 rows)
+// L1-resident (~1.8 KiB) while supporting up to 64-row scans.
+type reverseForwardScratch struct {
+	rows      []messageRow
+	cmnStarts []int
+	cmnEnds   []int
+	cmnBuf    []byte
+	large     bool
+}
+
+var (
+	reverseForwardSmallScratchPool = sync.Pool{
+		New: func() any {
+			return &reverseForwardScratch{
+				rows:      make([]messageRow, reverseForwardFastPathSmallLimit),
+				cmnStarts: make([]int, reverseForwardFastPathSmallLimit),
+				cmnEnds:   make([]int, reverseForwardFastPathSmallLimit),
+				cmnBuf:    make([]byte, 0, 512),
+			}
+		},
+	}
+	reverseForwardLargeScratchPool = sync.Pool{
+		New: func() any {
+			return &reverseForwardScratch{
+				rows:      make([]messageRow, reverseForwardFastPathMaxLimit),
+				cmnStarts: make([]int, reverseForwardFastPathMaxLimit),
+				cmnEnds:   make([]int, reverseForwardFastPathMaxLimit),
+				cmnBuf:    make([]byte, 0, 2048),
+				large:     true,
+			}
+		},
+	}
+)
+
+func borrowReverseForwardScratch(spanCount int) *reverseForwardScratch {
+	var s *reverseForwardScratch
+	if spanCount <= reverseForwardFastPathSmallLimit {
+		s = reverseForwardSmallScratchPool.Get().(*reverseForwardScratch)
+	} else {
+		s = reverseForwardLargeScratchPool.Get().(*reverseForwardScratch)
+	}
+	s.cmnBuf = s.cmnBuf[:0]
+	return s
+}
+
+func releaseReverseForwardScratch(s *reverseForwardScratch) {
+	if s == nil {
+		return
+	}
+	if s.large {
+		if cap(s.cmnBuf) > 16<<10 {
+			s.cmnBuf = make([]byte, 0, 2048)
+		} else {
+			s.cmnBuf = s.cmnBuf[:0]
+		}
+		reverseForwardLargeScratchPool.Put(s)
+		return
+	}
+	if cap(s.cmnBuf) > 4<<10 {
+		s.cmnBuf = make([]byte, 0, 512)
+	} else {
+		s.cmnBuf = s.cmnBuf[:0]
+	}
+	reverseForwardSmallScratchPool.Put(s)
+}
 
 // GetBySeq returns one message by its durable channel sequence.
 func (l *ChannelLog) GetBySeq(ctx context.Context, seq uint64) (Message, bool, error) {
@@ -301,6 +376,9 @@ func scanMessageRowsReverseWithIterArena(
 	deferCMN bool,
 	emit func(messageRow, []byte) bool,
 ) error {
+	if handled, err := tryScanMessageRowsReverseForward(ctx, iter, prefix, expectedChannelID, senders, byteArena, fromSeq, minSeq, opts, 0, nil, nil, deferCMN, emit); handled {
+		return err
+	}
 	var (
 		emitted    int
 		totalBytes int
@@ -342,6 +420,206 @@ func scanMessageRowsReverseWithIterArena(
 		}
 	}
 	return iter.Error()
+}
+
+// tryScanMessageRowsReverseForward serves bounded reverse scans (Limit <= 64)
+// using forward SeekGE/Next over the contiguous tail [probeStart..fromSeq] to
+// avoid Pebble's reverse-iterator findPrevEntry/LazyValue.Clone copies. Whenever
+// a gap, byte-limit cutoff, or corruption precedence ambiguity is encountered it
+// returns (false, nil) before emitting anything so the caller falls back to
+// exact reverse iteration with identical semantics.
+func tryScanMessageRowsReverseForward(
+	ctx context.Context,
+	iter *engine.Iter,
+	prefix []byte,
+	expectedChannelID string,
+	senders *senderCache,
+	byteArena *readByteArena,
+	fromSeq uint64,
+	minSeq uint64,
+	opts ReadOptions,
+	maxBatchRemaining int,
+	seekBuf *[keyScratchBufSize]byte,
+	scratch *reverseForwardScratch,
+	deferCMN bool,
+	emit func(messageRow, []byte) bool,
+) (bool, error) {
+	if opts.Limit <= 0 || opts.Limit > reverseForwardFastPathMaxLimit || fromSeq == 0 || fromSeq == math.MaxUint64 {
+		return false, nil
+	}
+	if minSeq > 0 && fromSeq < minSeq {
+		return false, nil
+	}
+	effectiveMin := uint64(1)
+	if minSeq > effectiveMin {
+		effectiveMin = minSeq
+	}
+	probeStart := effectiveMin
+	if fromSeq >= uint64(opts.Limit) {
+		if cand := fromSeq - uint64(opts.Limit) + 1; cand > probeStart {
+			probeStart = cand
+		}
+	}
+	spanCount := int(fromSeq - probeStart + 1)
+	if spanCount <= 0 || spanCount > reverseForwardFastPathMaxLimit {
+		return false, nil
+	}
+
+	if seekBuf == nil {
+		seekBuf = borrowKeyScratch()
+		defer releaseKeyScratch(seekBuf)
+	}
+	seekKey := append(seekBuf[:0], prefix...)
+	seekKey = keycodec.AppendUint64(seekKey, probeStart)
+	seekKey = keycodec.AppendUint16(seekKey, messageHeaderFamilyID)
+
+	if spanCount == 1 {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		if !iter.SeekGE(seekKey) {
+			if err := iter.Error(); err != nil {
+				return true, err
+			}
+			if probeStart <= effectiveMin && minSeq == 0 {
+				return true, nil
+			}
+			return false, nil
+		}
+		key := iter.KeyView()
+		if !bytes.Equal(key, seekKey) {
+			if probeStart <= effectiveMin && minSeq == 0 {
+				return true, nil
+			}
+			return false, nil
+		}
+		value, err := iter.ValueView()
+		if err != nil {
+			return true, err
+		}
+		if maxBatchRemaining > 0 && len(value) > maxBatchRemaining {
+			return false, nil
+		}
+		row := messageRow{MessageSeq: fromSeq}
+		rawCMN, err := decodeMessageHeaderFast(key, value, &row, expectedChannelID, "", senders, byteArena, deferCMN)
+		if err != nil {
+			return true, err
+		}
+		if err := validateMaterializedMessageRow(row); err != nil {
+			return true, err
+		}
+		emit(row, rawCMN)
+		return true, nil
+	}
+
+	ownScratch := false
+	if scratch == nil || len(scratch.rows) < spanCount {
+		scratch = borrowReverseForwardScratch(spanCount)
+		ownScratch = true
+	}
+	var (
+		count        int
+		totalRawVal  int
+		totalPayload int
+	)
+	cmnBuf := scratch.cmnBuf[:0]
+	cleanup := func() {
+		clear(scratch.rows[:count])
+		scratch.cmnBuf = cmnBuf[:0]
+		if ownScratch {
+			releaseReverseForwardScratch(scratch)
+		}
+	}
+	for ok := iter.SeekGE(seekKey); ok; ok = iter.Next() {
+		if err := ctx.Err(); err != nil {
+			cleanup()
+			return true, err
+		}
+		key := iter.KeyView()
+		seq, familyID, matched := decodeMessageRowKeyWithPrefix(prefix, key)
+		if !matched || seq > fromSeq {
+			break
+		}
+		if familyID != messageHeaderFamilyID {
+			continue
+		}
+		if count >= spanCount {
+			cleanup()
+			return false, nil
+		}
+		value, err := iter.ValueView()
+		if err != nil {
+			cleanup()
+			return true, err
+		}
+		if (opts.MaxBytes > 0 && totalRawVal+len(value) > opts.MaxBytes) ||
+			(maxBatchRemaining > 0 && totalRawVal+len(value) > maxBatchRemaining) {
+			cleanup()
+			return false, nil
+		}
+		totalRawVal += len(value)
+		row := messageRow{MessageSeq: seq}
+		rawCMN, err := decodeMessageHeaderFast(key, value, &row, expectedChannelID, "", senders, byteArena, deferCMN)
+		if err != nil {
+			cleanup()
+			if opts.MaxBytes > 0 || maxBatchRemaining > 0 {
+				return false, nil
+			}
+			return true, err
+		}
+		if err := validateMaterializedMessageRow(row); err != nil {
+			cleanup()
+			if opts.MaxBytes > 0 || maxBatchRemaining > 0 {
+				return false, nil
+			}
+			return true, err
+		}
+		totalPayload += len(row.Payload) + len(row.PublicationMetadata)
+		if (opts.MaxBytes > 0 && count > 0 && totalPayload > opts.MaxBytes) ||
+			(maxBatchRemaining > 0 && totalPayload > maxBatchRemaining) {
+			cleanup()
+			return false, nil
+		}
+		scratch.rows[count] = row
+		if deferCMN && len(rawCMN) > 0 {
+			scratch.cmnStarts[count] = len(cmnBuf)
+			cmnBuf = append(cmnBuf, rawCMN...)
+			scratch.cmnEnds[count] = len(cmnBuf)
+		} else {
+			scratch.cmnStarts[count] = 0
+			scratch.cmnEnds[count] = 0
+		}
+		count++
+		// Reached the exact upper bound; stop immediately without an extra iter.Next().
+		if seq == fromSeq {
+			break
+		}
+	}
+	if err := iter.Error(); err != nil {
+		cleanup()
+		return true, err
+	}
+	if count == 0 && minSeq > 0 {
+		// Preserve exact NextSeq fallback when rows below minSeq exist.
+		cleanup()
+		return false, nil
+	}
+	if count != spanCount && probeStart > effectiveMin {
+		// Gap inside [probeStart..fromSeq] with possible older rows below probeStart.
+		cleanup()
+		return false, nil
+	}
+	for k := count - 1; k >= 0; k-- {
+		var cmn []byte
+		if deferCMN && scratch.cmnEnds[k] > scratch.cmnStarts[k] {
+			cmn = cmnBuf[scratch.cmnStarts[k]:scratch.cmnEnds[k]]
+		}
+		if !emit(scratch.rows[k], cmn) {
+			break
+		}
+	}
+	cleanup()
+	return true, nil
 }
 
 // scanMessageRowsForwardRaw streams ascending-ordered message rows using

@@ -275,10 +275,17 @@ func releasePersistedHeadBatchScratch(s *persistedHeadBatchScratch) {
 	persistedHeadBatchScratchPool.Put(s)
 }
 
+type persistedMessageCMNRef struct {
+	flatIdx int
+	off     int
+	end     int
+}
+
 type persistedMessageBatchScratch struct {
 	keyArena []byte
 	items    []messagedb.PersistedMessageBatchItem
 	outcomes []messagedb.PersistedMessageBatchOutcome
+	cmnRefs  []persistedMessageCMNRef
 }
 
 var persistedMessageBatchScratchPool = sync.Pool{
@@ -302,6 +309,7 @@ func borrowPersistedMessageBatchScratch(n, keyBytes int) *persistedMessageBatchS
 	} else {
 		s.outcomes = s.outcomes[:n]
 	}
+	s.cmnRefs = s.cmnRefs[:0]
 	return s
 }
 
@@ -311,6 +319,11 @@ func releasePersistedMessageBatchScratch(s *persistedMessageBatchScratch) {
 	}
 	if cap(s.items) > persistedBatchPoolMaxItems || cap(s.outcomes) > persistedBatchPoolMaxItems || cap(s.keyArena) > persistedBatchPoolMaxKeys {
 		return
+	}
+	if cap(s.cmnRefs) > 2048 {
+		s.cmnRefs = nil
+	} else {
+		s.cmnRefs = s.cmnRefs[:0]
 	}
 	clear(s.items)
 	clear(s.outcomes)
@@ -458,16 +471,11 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 		end   int
 		set   bool
 	}
-	type cmnRef struct {
-		flatIdx int
-		off     int
-		end     int
-	}
 	var (
 		rangesBuf [persistedBatchPoolMaxItems]itemMsgRange
 		ranges    []itemMsgRange
 		cmnBuf    strings.Builder
-		cmnRefs   []cmnRef
+		cmnRefs   []persistedMessageCMNRef
 	)
 	if len(reqs) <= len(rangesBuf) {
 		ranges = rangesBuf[:len(reqs)]
@@ -479,19 +487,22 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 		l := reqs[i].Request.Limit
 		if l <= 0 {
 			l = 4
-		} else if l > 8 {
-			l = 8
+		} else if l > 16 {
+			l = 16
 		}
 		estMsgs += l
 	}
-	if estMsgs > 512 {
-		estMsgs = 512
+	if estMsgs > 2048 {
+		estMsgs = 2048
 	}
 	if estMsgs < 16 {
 		estMsgs = 16
 	}
 	msgSlab := make([]ch.Message, 0, estMsgs)
-	cmnRefs = make([]cmnRef, 0, estMsgs)
+	if cap(scratch.cmnRefs) < estMsgs {
+		scratch.cmnRefs = make([]persistedMessageCMNRef, 0, estMsgs)
+	}
+	cmnRefs = scratch.cmnRefs[:0]
 	cmnBuf.Grow(estMsgs * 24)
 
 	budgetExceeded, err := f.engine.ReadPersistedMessagesBatchWithCMN(ctx, items, maxBatchBytes, outcomes, func(index int, msg channel.Message, rawCMN []byte) {
@@ -506,9 +517,10 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 		if len(rawCMN) > 0 {
 			off := cmnBuf.Len()
 			cmnBuf.Write(rawCMN)
-			cmnRefs = append(cmnRefs, cmnRef{flatIdx: flatIdx, off: off, end: cmnBuf.Len()})
+			cmnRefs = append(cmnRefs, persistedMessageCMNRef{flatIdx: flatIdx, off: off, end: cmnBuf.Len()})
 		}
 	})
+	scratch.cmnRefs = cmnRefs
 	if err != nil {
 		return false, f.mapError(err)
 	}

@@ -145,6 +145,24 @@ func (c *Client) CallOwned(ctx context.Context, nodeID NodeID, shardKey uint64, 
 	return c.callOwnedObserved(ctx, nodeID, shardKey, pri, serviceID, payload)
 }
 
+// CallOwnedResponse sends payload as an RPC request and returns a pooled
+// OwnedBuffer containing the response payload without an extra receive copy.
+// Callers MUST invoke Release on the returned OwnedBuffer once decoded.
+func (c *Client) CallOwnedResponse(ctx context.Context, nodeID NodeID, shardKey uint64, pri Priority, serviceID uint16, payload OwnedBuffer) (OwnedBuffer, error) {
+	retained := int64(payload.RetainedBytes())
+	if !c.admitOperation(retained) {
+		payload.Release()
+		return OwnedBuffer{}, ErrStopped
+	}
+	defer c.finishOperation(retained)
+
+	if c.cfg.Observer == nil && c.traceRecorder == nil {
+		rpctrace.TerminalCaptureFrom(ctx).RecorderDisabled()
+		return c.callOwnedResponseCore(ctx, nodeID, shardKey, pri, serviceID, payload, nil)
+	}
+	return c.callOwnedResponseObserved(ctx, nodeID, shardKey, pri, serviceID, payload)
+}
+
 func (c *Client) callOwnedObserved(ctx context.Context, nodeID NodeID, shardKey uint64, pri Priority, serviceID uint16, payload OwnedBuffer) (_ []byte, err error) {
 	if c.cfg.Observer != nil {
 		started := time.Now()
@@ -175,7 +193,61 @@ func (c *Client) callOwnedObserved(ctx context.Context, nodeID NodeID, shardKey 
 	return c.callOwnedCore(ctx, nodeID, shardKey, pri, serviceID, payload, trace)
 }
 
+func (c *Client) callOwnedResponseObserved(ctx context.Context, nodeID NodeID, shardKey uint64, pri Priority, serviceID uint16, payload OwnedBuffer) (_ OwnedBuffer, err error) {
+	if c.cfg.Observer != nil {
+		started := time.Now()
+		defer func() {
+			result := "ok"
+			if err != nil {
+				result = "err"
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTimeout) {
+				result = "timeout"
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, ErrCanceled) {
+				result = "canceled"
+			}
+			c.cfg.Observer.ObserveTransport(Event{Name: "client_rpc", NodeID: nodeID, ServiceID: serviceID, Result: result, Duration: time.Since(started)})
+		}()
+	}
+	var trace *rpctrace.Trace
+	capture := rpctrace.TerminalCaptureFrom(ctx)
+	if c.traceRecorder == nil {
+		capture.RecorderDisabled()
+	}
+	if c.traceRecorder != nil && (capture.RequestsSample() || rpctrace.From(ctx) != nil || (c.traceSequence.Add(1)-1)%uint64(c.cfg.RPCTraceEvery) == 0) {
+		trace = c.traceRecorder.Start(ctx, rpctrace.SideClient, serviceID)
+		ctx = rpctrace.With(ctx, trace)
+		defer func() { core.FinishRPCTrace(c.cfg.Observer, nodeID, trace, core.RPCTraceResult(err)) }()
+	}
+	return c.callOwnedResponseCore(ctx, nodeID, shardKey, pri, serviceID, payload, trace)
+}
+
 func (c *Client) callOwnedCore(ctx context.Context, nodeID NodeID, shardKey uint64, pri Priority, serviceID uint16, payload OwnedBuffer, trace *rpctrace.Trace) ([]byte, error) {
+	peerConn, err := c.acquireCallConn(ctx, nodeID, shardKey, &payload, trace)
+	if err != nil {
+		return nil, err
+	}
+	return peerConn.Call(ctx, conn.Outbound{
+		Priority:  pri,
+		ServiceID: serviceID,
+		Payload:   payload,
+	})
+}
+
+func (c *Client) callOwnedResponseCore(ctx context.Context, nodeID NodeID, shardKey uint64, pri Priority, serviceID uint16, payload OwnedBuffer, trace *rpctrace.Trace) (OwnedBuffer, error) {
+	peerConn, err := c.acquireCallConn(ctx, nodeID, shardKey, &payload, trace)
+	if err != nil {
+		return OwnedBuffer{}, err
+	}
+	return peerConn.CallOwnedResponse(ctx, conn.Outbound{
+		Priority:  pri,
+		ServiceID: serviceID,
+		Payload:   payload,
+	})
+}
+
+func (c *Client) acquireCallConn(ctx context.Context, nodeID NodeID, shardKey uint64, payload *OwnedBuffer, trace *rpctrace.Trace) (*conn.Conn, error) {
 	acquire := trace.Begin(rpctrace.StagePeerAcquire)
 	peerConn, err := c.peers.Acquire(ctx, nodeID, shardKey)
 	acquire.End(core.RPCTraceResult(err))
@@ -199,11 +271,7 @@ func (c *Client) callOwnedCore(ctx context.Context, nodeID NodeID, shardKey uint
 		}
 	}
 	capability.End(rpctrace.ResultOK)
-	return peerConn.Call(ctx, conn.Outbound{
-		Priority:  pri,
-		ServiceID: serviceID,
-		Payload:   payload,
-	})
+	return peerConn, nil
 }
 
 // ClosePeer closes all outbound connection slots for nodeID.

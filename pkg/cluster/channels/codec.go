@@ -11,6 +11,7 @@ import (
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	channeltransport "github.com/WuKongIM/WuKongIM/pkg/channel/transport"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
+	wktransport "github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 const (
@@ -515,6 +516,39 @@ func encodeRPCResultVersion(version uint8, kind uint8, payload any, err error) (
 		}
 	}
 	return dst, nil
+}
+
+// encodeRPCResultVersionOwned encodes measured batch read responses directly
+// into a pooled transport RPCResponseBuffer when error-free so the server
+// avoids both the intermediate heap allocation and the transport send copy.
+func encodeRPCResultVersionOwned(version uint8, kind uint8, payload any, err error) (wktransport.EncodedRPCResponse, []byte, error) {
+	if version != legacyCodecVersionV5 && version != legacyCodecVersionV6 && version != legacyCodecVersionV7 && version != legacyCodecVersionV8 && version != legacyCodecVersionV9 && version != legacyCodecVersionV10 && version != codecVersion {
+		return wktransport.EncodedRPCResponse{}, nil, errInvalidCodecFrame
+	}
+	if err == nil {
+		err = legacyMessageFlagError(payload, version)
+	}
+	if err != nil {
+		raw, encErr := encodeRPCResultVersion(version, kind, payload, err)
+		return wktransport.EncodedRPCResponse{}, raw, encErr
+	}
+	frameSize := readResponseFrameSize(payload, version)
+	if payload == nil || frameSize <= 3 {
+		raw, encErr := encodeRPCResultVersion(version, kind, payload, nil)
+		return wktransport.EncodedRPCResponse{}, raw, encErr
+	}
+	rb, dst := wktransport.AcquireRPCResponseBuffer(frameSize)
+	dst = append(dst, version, kind, rpcResultOK)
+	var ok bool
+	dst, ok = appendRPCPayload(dst, payload, version)
+	if !ok {
+		rb.Release()
+		return wktransport.EncodedRPCResponse{}, nil, fmt.Errorf("channels: unsupported rpc result payload %T", payload)
+	}
+	if enc, finalized := rb.TryFinalize(dst); finalized {
+		return enc, nil, nil
+	}
+	return wktransport.EncodedRPCResponse{}, dst, nil
 }
 
 // readResponseFrameSize reserves one owned frame for the measured batch read

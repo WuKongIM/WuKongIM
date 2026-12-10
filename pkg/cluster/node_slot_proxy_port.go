@@ -8,12 +8,26 @@ import (
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 type slotProxyRPCHandlerFunc func(context.Context, []byte) ([]byte, error)
 
 func (f slotProxyRPCHandlerFunc) HandleRPC(ctx context.Context, payload []byte) ([]byte, error) {
 	return f(ctx, payload)
+}
+
+type slotProxyOwnedRPCHandler struct {
+	fallback func(context.Context, []byte) ([]byte, error)
+	owned    func(context.Context, []byte) (transport.EncodedRPCResponse, []byte, error)
+}
+
+func (h slotProxyOwnedRPCHandler) HandleRPC(ctx context.Context, payload []byte) ([]byte, error) {
+	return h.fallback(ctx, payload)
+}
+
+func (h slotProxyOwnedRPCHandler) HandleOwnedRPC(ctx context.Context, payload []byte) (transport.EncodedRPCResponse, []byte, error) {
+	return h.owned(ctx, payload)
 }
 
 // SlotIDs returns the physical Slots visible in the local control snapshot.
@@ -139,6 +153,33 @@ func (n *Node) PeersForSlot(slotID multiraft.SlotID) []multiraft.NodeID {
 // RPCService invokes a node-scoped RPC service; slotID is retained for legacy proxy compatibility.
 func (n *Node) RPCService(ctx context.Context, nodeID multiraft.NodeID, _ multiraft.SlotID, serviceID uint8, payload []byte) ([]byte, error) {
 	return n.CallRPC(ctx, uint64(nodeID), serviceID, payload)
+}
+
+// slotProxyOwnedNodePort wraps *Node for its own default Slot proxy so that
+// zero-copy owned RPC registration and calls are enabled on production *Node
+// wiring without promoting owned methods onto external decorators that embed
+// *Node and override RPCService or RegisterSlotProxyRPC.
+type slotProxyOwnedNodePort struct {
+	*Node
+}
+
+// RPCServiceOwned invokes a node-scoped RPC service transferring ownership of
+// payload and returning a pooled OwnedBuffer response that callers must Release.
+func (p slotProxyOwnedNodePort) RPCServiceOwned(ctx context.Context, nodeID multiraft.NodeID, _ multiraft.SlotID, serviceID uint8, payload []byte) (transport.OwnedBuffer, error) {
+	return p.Node.CallRPCOwned(ctx, uint64(nodeID), serviceID, payload)
+}
+
+// RegisterSlotProxyOwnedRPC registers a Slot proxy handler that may encode
+// responses directly into pooled transport slabs while preserving fallback.
+func (p slotProxyOwnedNodePort) RegisterSlotProxyOwnedRPC(
+	serviceID uint8,
+	fallback func(context.Context, []byte) ([]byte, error),
+	owned func(context.Context, []byte) (transport.EncodedRPCResponse, []byte, error),
+) {
+	if fallback == nil || owned == nil {
+		return
+	}
+	p.Node.RegisterRPC(serviceID, slotProxyOwnedRPCHandler{fallback: fallback, owned: owned})
 }
 
 // ProposeWithHashSlot submits a Slot metadata command to an explicit Slot/hash-slot target.

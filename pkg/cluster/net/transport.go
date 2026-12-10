@@ -88,12 +88,22 @@ func (s *TransportServer) Register(serviceID uint8, handler Handler) {
 		// invokes it only for a selected, admitted server observation.
 		opts.TraceOperationFor = declaration.TraceOperationFor
 	}
-	err := s.server.Handle(uint16(serviceID), func(ctx context.Context, payload []byte) ([]byte, error) {
-		if s.cfg.MaxPayload > 0 && len(payload) > s.cfg.MaxPayload {
-			return nil, fmt.Errorf("%w: payload too large", ErrInvalidFrame)
-		}
-		return handler.HandleRPC(ctx, payload)
-	}, opts)
+	var err error
+	if owned, ok := handler.(OwnedResponseHandler); ok {
+		err = s.server.HandleOwned(uint16(serviceID), func(ctx context.Context, payload []byte) (transport.EncodedRPCResponse, []byte, error) {
+			if s.cfg.MaxPayload > 0 && len(payload) > s.cfg.MaxPayload {
+				return transport.EncodedRPCResponse{}, nil, fmt.Errorf("%w: payload too large", ErrInvalidFrame)
+			}
+			return owned.HandleOwnedRPC(ctx, payload)
+		}, opts)
+	} else {
+		err = s.server.Handle(uint16(serviceID), func(ctx context.Context, payload []byte) ([]byte, error) {
+			if s.cfg.MaxPayload > 0 && len(payload) > s.cfg.MaxPayload {
+				return nil, fmt.Errorf("%w: payload too large", ErrInvalidFrame)
+			}
+			return handler.HandleRPC(ctx, payload)
+		}, opts)
+	}
 	if err != nil {
 		panic(fmt.Sprintf("cluster/net: register service %d: %v", serviceID, err))
 	}
@@ -218,6 +228,19 @@ func (c *TransportClient) CallShardOwned(ctx context.Context, nodeID uint64, ser
 	// gofail: var wkClusterNetCallShardOwnedFault string
 	// if err := gofailClusterNetServiceFault(wkClusterNetCallShardOwnedFault, serviceID); err != nil { return nil, err }
 	response, err := c.client.CallOwned(ctx, transport.NodeID(nodeID), shardKey, servicePriority(serviceID), uint16(serviceID), payload)
+	return response, translateTransportCallError(nodeID, serviceID, err)
+}
+
+// CallOwnedResponse invokes serviceID on nodeID, transfers request payload
+// ownership, and returns a pooled OwnedBuffer response that callers must Release.
+func (c *TransportClient) CallOwnedResponse(ctx context.Context, nodeID uint64, serviceID uint8, payload transport.OwnedBuffer) (transport.OwnedBuffer, error) {
+	return c.CallShardOwnedResponse(ctx, nodeID, serviceID, serviceShardKey(serviceID), payload)
+}
+
+// CallShardOwnedResponse invokes serviceID on nodeID using shardKey, transfers
+// request payload ownership, and returns a pooled OwnedBuffer response.
+func (c *TransportClient) CallShardOwnedResponse(ctx context.Context, nodeID uint64, serviceID uint8, shardKey uint64, payload transport.OwnedBuffer) (transport.OwnedBuffer, error) {
+	response, err := c.client.CallOwnedResponse(ctx, transport.NodeID(nodeID), shardKey, servicePriority(serviceID), uint16(serviceID), payload)
 	return response, translateTransportCallError(nodeID, serviceID, err)
 }
 

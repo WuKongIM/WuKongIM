@@ -20,6 +20,7 @@ type Completion struct {
 	hasDeadline bool
 	// done closes exactly once when a decided result also has a known Send result.
 	done      chan struct{}
+	wantOwned bool
 	decided   bool
 	sendKnown bool
 	notified  bool
@@ -37,12 +38,25 @@ type CompletionResult struct {
 // NewCompletion captures the caller deadline on a monotonic reference. It does
 // not add a timer or goroutine; the caller's existing context provides wakeups.
 func NewCompletion(ctx context.Context) *Completion {
+	return newCompletion(ctx, false)
+}
+
+// NewOwnedCompletion creates a Completion that retains pooled response ownership
+// in Response.OwnedPayload instead of copying the inbound response frame.
+func NewOwnedCompletion(ctx context.Context) *Completion {
+	return newCompletion(ctx, true)
+}
+
+func newCompletion(ctx context.Context, wantOwned bool) *Completion {
 	deadline, hasDeadline := ctx.Deadline()
 	if hasDeadline {
 		deadline = normalizeCompletionDeadline(deadline, time.Now())
 	}
-	return &Completion{ctx: ctx, deadline: deadline, hasDeadline: hasDeadline, done: make(chan struct{})}
+	return &Completion{ctx: ctx, deadline: deadline, hasDeadline: hasDeadline, done: make(chan struct{}), wantOwned: wantOwned}
 }
+
+// WantOwned reports whether the caller owns and releases Response.OwnedPayload.
+func (c *Completion) WantOwned() bool { return c.wantOwned }
 
 func normalizeCompletionDeadline(deadline, now time.Time) time.Time {
 	return now.Add(deadline.Sub(now))
@@ -89,17 +103,21 @@ func (c *Completion) publishLocked(response Response, at time.Time, contextErr e
 // SendResult fixes the send prerequisite once. An original send error overrides
 // a provisional response or cancellation; a later duplicate cannot revise it.
 func (c *Completion) SendResult(err error) {
+	var displaced core.OwnedBuffer
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.sendKnown {
+		c.mu.Unlock()
 		return
 	}
 	c.sendKnown = true
 	if err != nil {
+		displaced = c.result.Response.OwnedPayload
 		c.result = CompletionResult{Response: Response{Err: err}}
 		c.decided = true
 	}
 	c.notifyLocked()
+	c.mu.Unlock()
+	displaced.Release()
 }
 
 // Resolve arbitrates every wakeup against the same immutable owner decision.

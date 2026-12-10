@@ -1,13 +1,18 @@
 package proxy
 
-import "context"
+import (
+	"context"
+
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
+)
 
 // RegisterRPCHandlerFunc registers one Slot proxy RPC handler.
 type RegisterRPCHandlerFunc func(serviceID uint8, handler func(context.Context, []byte) ([]byte, error))
 
 type storeRPCRegistration struct {
-	serviceID uint8
-	handler   storeRPCHandlerFunc
+	serviceID    uint8
+	handler      storeRPCHandlerFunc
+	ownedHandler func(context.Context, []byte) (transport.EncodedRPCResponse, []byte, error)
 }
 
 type storeRPCHandlerFunc func(context.Context, []byte) ([]byte, error)
@@ -50,11 +55,11 @@ func storeRPCHandlers(store *Store) []storeRPCRegistration {
 		{serviceID: sendPermissionRPCServiceID, handler: store.handleSendPermissionRPC},
 		{serviceID: channelMigrationRPCServiceID, handler: store.handleChannelMigrationRPC},
 		{serviceID: pluginBindingRPCServiceID, handler: store.handlePluginBindingRPC},
-		{serviceID: membershipRPCServiceID, handler: store.handleMembershipRPC},
+		{serviceID: membershipRPCServiceID, handler: store.handleMembershipRPC, ownedHandler: store.handleMembershipRPCOwned},
 		{serviceID: messageUpdateRPCServiceID, handler: store.handleMessageUpdateReadRPC},
-		{serviceID: nodeMessageUpdateRPCServiceID, handler: store.handleNodeMessageUpdateReadRPC},
-		{serviceID: nodePermissionBatchRPCServiceID, handler: store.handleNodePermissionBatchRPC},
-		{serviceID: nodeRuntimeMetaBatchRPCServiceID, handler: store.handleNodeRuntimeMetaBatchRPC},
+		{serviceID: nodeMessageUpdateRPCServiceID, handler: store.handleNodeMessageUpdateReadRPC, ownedHandler: store.handleNodeMessageUpdateReadRPCOwned},
+		{serviceID: nodePermissionBatchRPCServiceID, handler: store.handleNodePermissionBatchRPC, ownedHandler: store.handleNodePermissionBatchRPCOwned},
+		{serviceID: nodeRuntimeMetaBatchRPCServiceID, handler: store.handleNodeRuntimeMetaBatchRPC, ownedHandler: store.handleNodeRuntimeMetaBatchRPCOwned},
 		{serviceID: mqttReadRPCServiceID, handler: store.handleMQTTReadRPC},
 		{serviceID: agentGroupRPCServiceID, handler: store.handleAgentGroupRPC},
 	}
