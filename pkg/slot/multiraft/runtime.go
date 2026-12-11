@@ -29,11 +29,12 @@ type Runtime struct {
 	inflightObservationMu sync.Mutex
 	tickSlots             []*slot
 
-	// readBarrierMu protects the Runtime-scoped readBarrierRequest free-list.
+	// readBarrierMu protects the Runtime-scoped readBarrierRequest and batch free-lists.
 	// Keeping pooled channels scoped to this Runtime preserves testing/synctest bubbles.
-	readBarrierMu      sync.Mutex
-	readBarriersClosed bool
-	readBarrierFree    []*readBarrierRequest
+	readBarrierMu        sync.Mutex
+	readBarriersClosed   bool
+	readBarrierFree      []*readBarrierRequest
+	readBarrierBatchFree [3][]*readBarrierBatch
 }
 
 func New(opts Options) (*Runtime, error) {

@@ -858,6 +858,238 @@ func (item *AppendBatchItem) hasAmbiguousPayloads() bool {
 	return len(item.Records) > 0 && len(item.Messages) > 0
 }
 
+// AppendBatchKeyItem describes one channel append in Engine.StoreAppendBatchByKeyInto
+// without requiring callers to allocate intermediate ChannelStore/ChannelLog leases.
+type AppendBatchKeyItem struct {
+	// CommitObservation optionally binds one sampled storage owner into the shared physical commit.
+	CommitObservation rpctrace.CommitObservation
+	// ChannelKey is the canonical channel key.
+	ChannelKey channel.ChannelKey
+	// ChannelID is the durable channel identity.
+	ChannelID channel.ChannelID
+	// Records carries pre-encoded compatibility records; mutually exclusive with Messages.
+	Records []channel.Record
+	// Messages carries structured records without binary encode/decode round-trips.
+	Messages []AppendMessageRecord
+	// Class selects the commit lane.
+	Class AppendBatchClass
+	// Committed optionally advances the durable checkpoint watermark in the same commit.
+	Committed uint64
+	// ServerAllocatedMessageIDs indicates fresh unique IDs that can skip pre-existing ID reads.
+	ServerAllocatedMessageIDs bool
+	// ExactBaseOffset requires LEO to match ExpectedBaseOffset.
+	ExactBaseOffset bool
+	// ExpectedBaseOffset is the required pre-append LEO when ExactBaseOffset is true.
+	ExpectedBaseOffset uint64
+	// Proposal optionally carries exact quorum proposal metadata.
+	Proposal DurableProposalManifest
+	// WriterAuthority optionally enforces/advances the durable authority promise.
+	WriterAuthority *AuthorityPromise
+}
+
+const maxPooledByKeyAppendCap = 64
+
+type byKeyAppendScratch struct {
+	entries    []*channelEntry
+	logs       []ChannelLog
+	stores     []ChannelStore
+	batchItems []AppendBatchItem
+	itemIndex  []int
+	subResults []AppendBatchResult
+}
+
+var byKeyAppendScratchPool = sync.Pool{
+	New: func() any {
+		return &byKeyAppendScratch{
+			entries:    make([]*channelEntry, 0, 8),
+			logs:       make([]ChannelLog, 0, 8),
+			stores:     make([]ChannelStore, 0, 8),
+			batchItems: make([]AppendBatchItem, 0, 8),
+			itemIndex:  make([]int, 0, 8),
+			subResults: make([]AppendBatchResult, 0, 8),
+		}
+	},
+}
+
+func borrowByKeyAppendScratch() *byKeyAppendScratch {
+	return byKeyAppendScratchPool.Get().(*byKeyAppendScratch)
+}
+
+func releaseByKeyAppendScratch(s *byKeyAppendScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.entries)
+	if cap(s.entries) <= maxPooledByKeyAppendCap {
+		s.entries = s.entries[:0]
+	} else {
+		s.entries = make([]*channelEntry, 0, 8)
+	}
+	for i := range s.logs {
+		s.logs[i].channelEntry = nil
+		s.logs[i].registry = nil
+	}
+	if cap(s.logs) > maxPooledByKeyAppendCap {
+		s.logs = make([]ChannelLog, 0, 8)
+	}
+	clear(s.stores)
+	if cap(s.stores) <= maxPooledByKeyAppendCap {
+		s.stores = s.stores[:0]
+	} else {
+		s.stores = make([]ChannelStore, 0, 8)
+	}
+	clear(s.batchItems)
+	if cap(s.batchItems) <= maxPooledByKeyAppendCap {
+		s.batchItems = s.batchItems[:0]
+	} else {
+		s.batchItems = make([]AppendBatchItem, 0, 8)
+	}
+	if cap(s.itemIndex) <= maxPooledByKeyAppendCap {
+		s.itemIndex = s.itemIndex[:0]
+	} else {
+		s.itemIndex = make([]int, 0, 8)
+	}
+	clear(s.subResults)
+	if cap(s.subResults) <= maxPooledByKeyAppendCap {
+		s.subResults = s.subResults[:0]
+	} else {
+		s.subResults = make([]AppendBatchResult, 0, 8)
+	}
+	byKeyAppendScratchPool.Put(s)
+}
+
+// StoreAppendBatchByKeyInto appends records for one or more channels identified
+// by (ChannelKey, ChannelID), acquiring and releasing canonical registry entries
+// directly without per-item ChannelStore/ChannelLog heap allocations.
+func (e *Engine) StoreAppendBatchByKeyInto(ctx context.Context, items []AppendBatchKeyItem, resultsDst []AppendBatchResult) []AppendBatchResult {
+	var results []AppendBatchResult
+	if cap(resultsDst) >= len(items) {
+		results = resultsDst[:len(items)]
+		clear(results)
+	} else {
+		results = make([]AppendBatchResult, len(items))
+	}
+	if len(items) == 0 {
+		return results
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctxErr(ctx); err != nil {
+		for i := range results {
+			results[i].Err = err
+			results[i].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
+		}
+		return results
+	}
+	if e == nil {
+		for i := range results {
+			results[i].Err = channel.ErrClosed
+			results[i].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
+		}
+		return results
+	}
+	e.mu.Lock()
+	db := e.db
+	e.mu.Unlock()
+	if db == nil {
+		for i := range results {
+			results[i].Err = channel.ErrClosed
+			results[i].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
+		}
+		return results
+	}
+
+	scratch := borrowByKeyAppendScratch()
+	n := len(items)
+	if cap(scratch.entries) < n {
+		scratch.entries = make([]*channelEntry, 0, n)
+	}
+	if cap(scratch.logs) < n {
+		scratch.logs = make([]ChannelLog, n)
+	} else {
+		scratch.logs = scratch.logs[:n]
+	}
+	if cap(scratch.stores) < n {
+		scratch.stores = make([]ChannelStore, n)
+	} else {
+		scratch.stores = scratch.stores[:n]
+	}
+	if cap(scratch.batchItems) < n {
+		scratch.batchItems = make([]AppendBatchItem, 0, n)
+	}
+	if cap(scratch.itemIndex) < n {
+		scratch.itemIndex = make([]int, 0, n)
+	}
+	entries := scratch.entries[:0]
+	batchItems := scratch.batchItems[:0]
+	itemIndex := scratch.itemIndex[:0]
+	defer func() {
+		for _, entry := range entries {
+			db.registry.releaseLease(entry)
+		}
+		scratch.entries = entries
+		scratch.batchItems = batchItems
+		scratch.itemIndex = itemIndex
+		releaseByKeyAppendScratch(scratch)
+	}()
+
+	for i := range items {
+		item := &items[i]
+		if item.ChannelKey == "" {
+			results[i].Err = channel.ErrInvalidArgument
+			results[i].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
+			continue
+		}
+		entry, err := db.registry.acquireEntry(db, ChannelKey(item.ChannelKey), ChannelID{ID: item.ChannelID.ID, Type: item.ChannelID.Type})
+		if err != nil {
+			mapped := toChannelError(err)
+			results[i].Err = mapped
+			results[i].Outcome = appendOutcomeForPreCommitError(mapped)
+			continue
+		}
+		k := len(entries)
+		entries = append(entries, entry)
+		logHandle := &scratch.logs[k]
+		logHandle.channelEntry = entry
+		logHandle.registry = db.registry
+		logHandle.closed.Store(false)
+		logHandle.inflight.Store(0)
+		logHandle.useCond.L = &logHandle.useMu
+		storeHandle := &scratch.stores[k]
+		storeHandle.engine = e
+		storeHandle.log = logHandle
+		storeHandle.key = item.ChannelKey
+		storeHandle.id = item.ChannelID
+		batchItems = append(batchItems, AppendBatchItem{
+			CommitObservation:         item.CommitObservation,
+			Store:                     storeHandle,
+			Records:                   item.Records,
+			Messages:                  item.Messages,
+			Class:                     item.Class,
+			Committed:                 item.Committed,
+			ServerAllocatedMessageIDs: item.ServerAllocatedMessageIDs,
+			ExactBaseOffset:           item.ExactBaseOffset,
+			ExpectedBaseOffset:        item.ExpectedBaseOffset,
+			Proposal:                  item.Proposal,
+			WriterAuthority:           item.WriterAuthority,
+		})
+		itemIndex = append(itemIndex, i)
+	}
+	if len(batchItems) == 0 {
+		return results
+	}
+	if len(batchItems) == len(items) {
+		return StoreAppendBatchInto(ctx, batchItems, results)
+	}
+	subResults := StoreAppendBatchInto(ctx, batchItems, scratch.subResults[:0])
+	scratch.subResults = subResults
+	for k, origIdx := range itemIndex {
+		results[origIdx] = subResults[k]
+	}
+	return results
+}
+
 // StoreAppendBatch appends records for multiple channels in one leader_append commit request when possible.
 func StoreAppendBatch(ctx context.Context, items []AppendBatchItem) []AppendBatchResult {
 	return StoreAppendBatchInto(ctx, items, nil)

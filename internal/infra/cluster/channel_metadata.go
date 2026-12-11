@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/internal/runtime/channelappend"
@@ -278,10 +279,69 @@ func (s *ChannelMetadataStore) HasChannelSubscribers(ctx context.Context, channe
 	return hasSubscribers, mapChannelPermissionReadError(err)
 }
 
+const maxPooledPermBatchScratchCap = 64
+
+type permissionBatchScratch struct {
+	proxyReads   []slotproxy.PermissionMetadataRead
+	proxyResults []slotproxy.PermissionMetadataReadResult
+}
+
+var permissionBatchScratchPool = sync.Pool{
+	New: func() any {
+		return &permissionBatchScratch{
+			proxyReads:   make([]slotproxy.PermissionMetadataRead, 0, 8),
+			proxyResults: make([]slotproxy.PermissionMetadataReadResult, 0, 8),
+		}
+	},
+}
+
+func borrowPermissionBatchScratch() *permissionBatchScratch {
+	return permissionBatchScratchPool.Get().(*permissionBatchScratch)
+}
+
+func releasePermissionBatchScratch(s *permissionBatchScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.proxyReads)
+	if cap(s.proxyReads) <= maxPooledPermBatchScratchCap {
+		s.proxyReads = s.proxyReads[:0]
+	} else {
+		s.proxyReads = make([]slotproxy.PermissionMetadataRead, 0, 8)
+	}
+	clear(s.proxyResults)
+	if cap(s.proxyResults) <= maxPooledPermBatchScratchCap {
+		s.proxyResults = s.proxyResults[:0]
+	} else {
+		s.proxyResults = make([]slotproxy.PermissionMetadataReadResult, 0, 8)
+	}
+	permissionBatchScratchPool.Put(s)
+}
+
+type sendPermissionBatchIntoNode interface {
+	ReadSendPermissionMetadataBatchInto(context.Context, []slotproxy.PermissionMetadataRead, []slotproxy.PermissionMetadataReadResult) []slotproxy.PermissionMetadataReadResult
+}
+
+type sendPermissionBatchNode interface {
+	ReadSendPermissionMetadataBatch(context.Context, []slotproxy.PermissionMetadataRead) []slotproxy.PermissionMetadataReadResult
+}
+
 // ReadPermissionsBatch adapts one usecase-owned raw permission fact batch to
 // Slot-grouped authoritative metadata reads without moving policy into infra.
 func (s *ChannelMetadataStore) ReadPermissionsBatch(ctx context.Context, reads []messageusecase.PermissionRead) []messageusecase.PermissionReadResult {
-	results := make([]messageusecase.PermissionReadResult, len(reads))
+	return s.ReadPermissionsBatchInto(ctx, reads, nil)
+}
+
+// ReadPermissionsBatchInto is identical to ReadPermissionsBatch, reusing dst
+// when it has sufficient capacity and pooling proxy request/result scratch.
+func (s *ChannelMetadataStore) ReadPermissionsBatchInto(ctx context.Context, reads []messageusecase.PermissionRead, dst []messageusecase.PermissionReadResult) []messageusecase.PermissionReadResult {
+	var results []messageusecase.PermissionReadResult
+	if cap(dst) >= len(reads) {
+		results = dst[:len(reads)]
+		clear(results)
+	} else {
+		results = make([]messageusecase.PermissionReadResult, len(reads))
+	}
 	if len(reads) == 0 {
 		return results
 	}
@@ -292,11 +352,10 @@ func (s *ChannelMetadataStore) ReadPermissionsBatch(ctx context.Context, reads [
 	if !ok {
 		return permissionBatchErrorResults(results, clusterpkg.ErrRouteNotReady)
 	}
-	var proxyReadsStack [8]slotproxy.PermissionMetadataRead
-	var proxyReads []slotproxy.PermissionMetadataRead
-	if len(reads) <= len(proxyReadsStack) {
-		proxyReads = proxyReadsStack[:0]
-	} else {
+	scratch := borrowPermissionBatchScratch()
+	defer releasePermissionBatchScratch(scratch)
+	proxyReads := scratch.proxyReads[:0]
+	if cap(proxyReads) < len(reads) {
 		proxyReads = make([]slotproxy.PermissionMetadataRead, 0, len(reads))
 	}
 	var resultIndexes []int
@@ -319,13 +378,15 @@ func (s *ChannelMetadataStore) ReadPermissionsBatch(ctx context.Context, reads [
 			resultIndexes = append(resultIndexes, i)
 		}
 	}
+	scratch.proxyReads = proxyReads
 	if len(proxyReads) == 0 {
 		return results
 	}
 	var proxyResults []slotproxy.PermissionMetadataReadResult
-	if fresh, ok := s.node.(interface {
-		ReadSendPermissionMetadataBatch(context.Context, []slotproxy.PermissionMetadataRead) []slotproxy.PermissionMetadataReadResult
-	}); ok {
+	if freshInto, ok := s.node.(sendPermissionBatchIntoNode); ok {
+		proxyResults = freshInto.ReadSendPermissionMetadataBatchInto(ctx, proxyReads, scratch.proxyResults[:0])
+		scratch.proxyResults = proxyResults
+	} else if fresh, ok := s.node.(sendPermissionBatchNode); ok {
 		proxyResults = fresh.ReadSendPermissionMetadataBatch(ctx, proxyReads)
 	} else {
 		proxyResults = node.ReadPermissionMetadataBatchAuthoritative(ctx, proxyReads)

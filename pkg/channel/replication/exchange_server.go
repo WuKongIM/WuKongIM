@@ -14,6 +14,11 @@ const maxPooledExchangeServerCap = 64
 type exchangeServerScratch struct {
 	mutations         []Mutation
 	mutationPositions []int
+	mutationResults   []MutationResult
+}
+
+type replicaStoreSyncInto interface {
+	SyncInto(context.Context, []Mutation, []MutationResult) []MutationResult
 }
 
 var exchangeServerScratchPool = sync.Pool{
@@ -21,6 +26,7 @@ var exchangeServerScratchPool = sync.Pool{
 		return &exchangeServerScratch{
 			mutations:         make([]Mutation, 0, 8),
 			mutationPositions: make([]int, 0, 8),
+			mutationResults:   make([]MutationResult, 0, 8),
 		}
 	},
 }
@@ -43,6 +49,12 @@ func releaseExchangeServerScratch(s *exchangeServerScratch) {
 		s.mutationPositions = s.mutationPositions[:0]
 	} else {
 		s.mutationPositions = make([]int, 0, 8)
+	}
+	clear(s.mutationResults)
+	if cap(s.mutationResults) <= maxPooledExchangeServerCap {
+		s.mutationResults = s.mutationResults[:0]
+	} else {
+		s.mutationResults = make([]MutationResult, 0, 8)
 	}
 	exchangeServerScratchPool.Put(s)
 }
@@ -275,7 +287,13 @@ func (s *ExchangeServer) HandleInto(ctx context.Context, from ch.NodeID, batch E
 	}
 	if len(mutations) > 0 {
 		startedAt := time.Now()
-		results := s.cfg.Store.Sync(ctx, mutations)
+		var results []MutationResult
+		if syncInto, ok := s.cfg.Store.(replicaStoreSyncInto); ok {
+			results = syncInto.SyncInto(ctx, mutations, scratch.mutationResults[:0])
+			scratch.mutationResults = results
+		} else {
+			results = s.cfg.Store.Sync(ctx, mutations)
+		}
 		var storeErr error
 		if len(results) != len(mutations) {
 			storeErr = errInvalidExchangeResult

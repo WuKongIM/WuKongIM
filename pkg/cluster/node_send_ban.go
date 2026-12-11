@@ -86,21 +86,39 @@ func (n *Node) SetSendBanMetadata(ctx context.Context, q metadb.SendBanMutation)
 
 // ReadSendPermissionMetadataBatch uses fresh Slot barriers and node envelopes.
 func (n *Node) ReadSendPermissionMetadataBatch(ctx context.Context, q []proxy.PermissionMetadataRead) []proxy.PermissionMetadataReadResult {
+	return n.ReadSendPermissionMetadataBatchInto(ctx, q, nil)
+}
+
+// ReadSendPermissionMetadataBatchInto uses fresh Slot barriers and node envelopes,
+// reusing dst when it has sufficient capacity.
+func (n *Node) ReadSendPermissionMetadataBatchInto(ctx context.Context, q []proxy.PermissionMetadataRead, dst []proxy.PermissionMetadataReadResult) []proxy.PermissionMetadataReadResult {
 	if err := n.ensureForeground(); err != nil {
-		out := make([]proxy.PermissionMetadataReadResult, len(q))
+		var out []proxy.PermissionMetadataReadResult
+		if cap(dst) >= len(q) {
+			out = dst[:len(q)]
+			clear(out)
+		} else {
+			out = make([]proxy.PermissionMetadataReadResult, len(q))
+		}
 		for i := range out {
 			out[i].Err = err
 		}
 		return out
 	}
 	if n.defaultSlotProxy == nil {
-		out := make([]proxy.PermissionMetadataReadResult, len(q))
+		var out []proxy.PermissionMetadataReadResult
+		if cap(dst) >= len(q) {
+			out = dst[:len(q)]
+			clear(out)
+		} else {
+			out = make([]proxy.PermissionMetadataReadResult, len(q))
+		}
 		for i := range out {
 			out[i].Err = ErrNotStarted
 		}
 		return out
 	}
-	return n.defaultSlotProxy.ReadSendPermissionMetadataBatch(ctx, q)
+	return n.defaultSlotProxy.ReadSendPermissionMetadataBatchInto(ctx, q, dst)
 }
 
 // UpdateChannelInfoMetadata applies business flags without overwriting policy.

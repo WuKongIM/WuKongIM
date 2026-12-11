@@ -36,49 +36,72 @@ func (r *Reactor) tryFlushAppend(rc *runtimeChannel, now time.Time) {
 		return
 	}
 	batchOpID := r.nextBatchOpID()
-	batch := rc.appendQ.popBatch(batchOpID, rc.state)
+	batch := &rc.appendInflightBuf
 	if r.cfg.QuorumLog != nil {
 		// Durable proposal identity belongs to one caller request; physical
 		// batching is owned below this seam by local and peer durability owners.
-		rc.appendQ.restoreFront(batch)
-		batch = rc.appendQ.popProposal(batchOpID, rc.state, now)
+		rc.appendQ.popProposalInto(batch, &rc.appendInflightReq, batchOpID, rc.state, now)
+	} else {
+		*batch = rc.appendQ.popBatch(batchOpID, rc.state)
 	}
 	r.observeAppendQueuePressure(rc)
 	if len(batch.requests) == 0 {
+		rc.clearAppendInflight()
 		rc.appendQ.storeBlocked = false
 		return
 	}
 	for _, req := range batch.requests {
 		if err := r.validateAppendRouteFence(rc, req.req); err != nil {
 			rc.appendQ.storeBlocked = false
-			r.failAppendBatch(rc, batch, err)
+			r.failAppendBatch(rc, *batch, err)
+			rc.clearAppendInflight()
 			return
 		}
 	}
 	if q := batch.requests[0].mqttAnchor; q != nil {
 		if err := r.validateMQTTAnchorAdmission(batch.requests[0].ctx, rc, *q); err != nil {
 			rc.appendQ.storeBlocked = false
-			r.failAppendBatch(rc, batch, err)
+			r.failAppendBatch(rc, *batch, err)
+			rc.clearAppendInflight()
 			return
 		}
 	}
 	if q := batch.requests[0].mqttRetirement; q != nil {
 		if err := r.validateMQTTRetirementAdmission(batch.requests[0].ctx, rc, *q); err != nil {
 			rc.appendQ.storeBlocked = false
-			r.failAppendBatch(rc, batch, err)
+			r.failAppendBatch(rc, *batch, err)
+			rc.clearAppendInflight()
 			return
 		}
 	}
+	var singleWaiter [1]machine.AppendBatchWaiter
+	var waiters []machine.AppendBatchWaiter
+	if len(batch.requests) == 1 {
+		req := batch.requests[0]
+		singleWaiter[0] = machine.AppendBatchWaiter{
+			OpID:                      req.opID,
+			CommitMode:                req.commitMode,
+			OmitResultPayload:         req.req.OmitResultPayload,
+			Records:                   req.records,
+			PayloadsImmutable:         true,
+			ServerAllocatedMessageIDs: req.req.ServerAllocatedMessageIDs,
+		}
+		waiters = singleWaiter[:]
+	} else {
+		waiters = appendBatchWaiters(batch.requests)
+	}
 	decision := rc.state.ProposeAppendBatch(machine.AppendBatchCommand{
 		BatchOpID: batch.batchOpID,
-		Waiters:   appendBatchWaiters(batch.requests),
+		Waiters:   waiters,
 	})
 	if decision.Err != nil {
 		rc.appendQ.storeBlocked = false
-		r.failAppendBatch(rc, batch, decision.Err)
+		r.failAppendBatch(rc, *batch, decision.Err)
+		rc.clearAppendInflight()
 		return
 	}
 	if len(decision.Tasks) == 0 {
+		rc.clearAppendInflight()
 		rc.appendQ.storeBlocked = false
 		return
 	}
@@ -90,7 +113,7 @@ func (r *Reactor) tryFlushAppend(rc *runtimeChannel, now time.Time) {
 			batch.records[i].Epoch = rc.state.Epoch
 		}
 	}
-	batch.trace = selectAppendTraceBatch(batch)
+	batch.trace = selectAppendTraceBatch(*batch)
 	var submitErr error
 	if q := batch.requests[0].mqttAnchor; q != nil {
 		batch.authority = rc.quorumAuthority.ID
@@ -115,21 +138,23 @@ func (r *Reactor) tryFlushAppend(rc *runtimeChannel, now time.Time) {
 	if submitErr != nil {
 		rc.state.AbortAppendBatchProposal(batch.batchOpID)
 		if errors.Is(submitErr, ch.ErrBackpressured) {
-			rc.appendQ.restoreFront(batch)
+			rc.appendQ.restoreFront(*batch)
+			rc.clearAppendInflight()
 			rc.appendStoreBlocked = true
 			rc.appendRetryAt = now.Add(r.cfg.AppendStoreRetryBackoff)
 			r.observeAppendQueuePressure(rc)
 			return
 		}
 		rc.appendQ.storeBlocked = false
-		r.failAppendBatch(rc, batch, submitErr)
+		r.failAppendBatch(rc, *batch, submitErr)
+		rc.clearAppendInflight()
 		return
 	}
-	r.markAppendStoreSubmitted(rc, batch, now)
-	rc.appendInflight = &batch
+	r.markAppendStoreSubmitted(rc, *batch, now)
+	rc.appendInflight = batch
 	rc.appendStoreBlocked = false
 	rc.appendRetryAt = time.Time{}
-	r.observeAppendBatch(batch, now)
+	r.observeAppendBatch(*batch, now)
 }
 
 func (r *Reactor) appendQueueReadyToFlush(rc *runtimeChannel, now time.Time) bool {

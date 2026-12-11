@@ -2,12 +2,15 @@ package node
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/internal/contracts/channelappend"
+	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
 )
 
@@ -60,46 +63,220 @@ type channelAppendResponse struct {
 	Results []channelappend.SendBatchItemResult
 }
 
-func encodeChannelAppendRequest(req channelAppendRequest) ([]byte, error) {
+func channelAppendRequestMagicAndEstimate(req channelAppendRequest) ([5]byte, int, error) {
 	magic := channelAppendRequestMagic
-	for _, item := range req.Items {
-		if f := item.Command.PersonDirectoryFence; f != (metadb.PersonDirectoryAppendFence{}) {
+	for i := range req.Items {
+		cmd := &req.Items[i].Command
+		if f := cmd.PersonDirectoryFence; f != (metadb.PersonDirectoryAppendFence{}) {
 			if !f.Valid() {
-				return nil, fmt.Errorf("internal/access/node: incomplete person directory fence")
+				return [5]byte{}, 0, fmt.Errorf("internal/access/node: incomplete person directory fence")
 			}
 			magic = channelAppendDirectoryRequestMagic
 		}
-		if len(item.Command.PublicationMetadata) == 0 {
+		if len(cmd.PublicationMetadata) == 0 {
 			continue
 		}
-		if err := publication.Validate(item.Command.PublicationMetadata); err != nil {
-			return nil, err
+		if err := publication.Validate(cmd.PublicationMetadata); err != nil {
+			return [5]byte{}, 0, err
 		}
 		if magic[4] < 3 {
 			magic = channelAppendPublicationRequestMagic
 		}
 	}
-	dst := make([]byte, 0, 128)
+	if magic[4] >= 4 && req.Target.RouteGeneration == 0 {
+		return [5]byte{}, 0, fmt.Errorf("internal/access/node: missing prepared target route")
+	}
+	est := len(magic) +
+		binary.MaxVarintLen64*6 + len(req.Target.ChannelID.ID) + len(req.Target.ChannelKey) + 4
+	if magic[4] >= 4 {
+		est += binary.MaxVarintLen64
+	}
+	est += binary.MaxVarintLen64 // item count
+	for i := range req.Items {
+		cmd := &req.Items[i].Command
+		est += binary.MaxVarintLen64*16 + 16 +
+			len(cmd.FromUID) + len(cmd.DeviceID) + len(cmd.ClientMsgNo) +
+			len(cmd.TraceID) + len(cmd.ChannelKey) + len(cmd.ChannelID) +
+			len(cmd.Topic) + len(cmd.Payload) + len(cmd.Origin)
+		for _, uid := range cmd.MessageScopedUIDs {
+			est += binary.MaxVarintLen64 + len(uid)
+		}
+		if magic[4] >= 3 {
+			est += binary.MaxVarintLen64 + len(cmd.PublicationMetadata)
+		}
+		if magic[4] >= 4 {
+			est += binary.MaxVarintLen64 * 4
+		}
+	}
+	return magic, est, nil
+}
+
+func appendChannelAppendRequestWithMagic(dst []byte, req channelAppendRequest, magic [5]byte) []byte {
 	dst = append(dst, magic[:]...)
 	dst = appendChannelAppendTarget(dst, req.Target)
 	if magic[4] >= 4 {
-		if req.Target.RouteGeneration == 0 {
-			return nil, fmt.Errorf("internal/access/node: missing prepared target route")
-		}
 		dst = appendUvarint(dst, req.Target.RouteGeneration)
 	}
-	dst = appendChannelAppendItems(dst, req.Items, magic[4])
-	return dst, nil
+	return appendChannelAppendItems(dst, req.Items, magic[4])
+}
+
+func encodeChannelAppendRequest(req channelAppendRequest) ([]byte, error) {
+	magic, est, err := channelAppendRequestMagicAndEstimate(req)
+	if err != nil {
+		return nil, err
+	}
+	return appendChannelAppendRequestWithMagic(make([]byte, 0, est), req, magic), nil
+}
+
+const channelAppendStringArenaMaxCap = 64
+
+type channelAppendStringPatch struct {
+	dst       *string
+	dstOrigin *channelappend.SendOrigin
+	start     int
+	end       int
+}
+
+type channelAppendStringArena struct {
+	targetIDStart  int
+	targetIDEnd    int
+	targetKeyStart int
+	targetKeyEnd   int
+	patches        []channelAppendStringPatch
+	total          int
+}
+
+var channelAppendStringArenaPool = sync.Pool{
+	New: func() any {
+		return &channelAppendStringArena{
+			patches: make([]channelAppendStringPatch, 0, 24),
+		}
+	},
+}
+
+func borrowChannelAppendStringArena() *channelAppendStringArena {
+	return channelAppendStringArenaPool.Get().(*channelAppendStringArena)
+}
+
+func releaseChannelAppendStringArena(a *channelAppendStringArena) {
+	if a == nil {
+		return
+	}
+	clear(a.patches[:cap(a.patches)])
+	if cap(a.patches) > channelAppendStringArenaMaxCap {
+		a.patches = nil
+	} else {
+		a.patches = a.patches[:0]
+	}
+	a.targetIDStart, a.targetIDEnd = 0, 0
+	a.targetKeyStart, a.targetKeyEnd = 0, 0
+	a.total = 0
+	channelAppendStringArenaPool.Put(a)
+}
+
+func (a *channelAppendStringArena) readRange(body []byte, offset int) (start, end, nextOffset int, err error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return 0, 0, offset, err
+	}
+	if n > uint64(len(body)-next) {
+		return 0, 0, offset, fmt.Errorf("internal/access/node: unexpected EOF")
+	}
+	end = next + int(n)
+	if n == 0 {
+		return 0, 0, end, nil
+	}
+	a.total += int(n)
+	return next, end, end, nil
+}
+
+func (a *channelAppendStringArena) readInto(body []byte, offset int, dst *string) (int, error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return offset, err
+	}
+	if n > uint64(len(body)-next) {
+		return offset, fmt.Errorf("internal/access/node: unexpected EOF")
+	}
+	end := next + int(n)
+	if n == 0 {
+		*dst = ""
+		return end, nil
+	}
+	a.patches = append(a.patches, channelAppendStringPatch{dst: dst, start: next, end: end})
+	a.total += int(n)
+	return end, nil
+}
+
+func (a *channelAppendStringArena) readOriginInto(body []byte, offset int, dst *channelappend.SendOrigin) (int, error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return offset, err
+	}
+	if n > uint64(len(body)-next) {
+		return offset, fmt.Errorf("internal/access/node: unexpected EOF")
+	}
+	end := next + int(n)
+	if n == 0 {
+		*dst = ""
+		return end, nil
+	}
+	a.patches = append(a.patches, channelAppendStringPatch{dstOrigin: dst, start: next, end: end})
+	a.total += int(n)
+	return end, nil
+}
+
+func (a *channelAppendStringArena) materialize(body []byte, target *channelappend.AuthorityTarget) {
+	if a.total == 0 {
+		return
+	}
+	var sb strings.Builder
+	sb.Grow(a.total)
+	if a.targetIDEnd > a.targetIDStart {
+		sb.Write(body[a.targetIDStart:a.targetIDEnd])
+	}
+	if a.targetKeyEnd > a.targetKeyStart {
+		sb.Write(body[a.targetKeyStart:a.targetKeyEnd])
+	}
+	for _, p := range a.patches {
+		sb.Write(body[p.start:p.end])
+	}
+	packed := sb.String()
+	pos := 0
+	if n := a.targetIDEnd - a.targetIDStart; n > 0 {
+		target.ChannelID.ID = packed[pos : pos+n]
+		pos += n
+	}
+	if n := a.targetKeyEnd - a.targetKeyStart; n > 0 {
+		target.ChannelKey = packed[pos : pos+n]
+		pos += n
+	}
+	for _, p := range a.patches {
+		n := p.end - p.start
+		s := packed[pos : pos+n]
+		if p.dst != nil {
+			*p.dst = s
+		} else if p.dstOrigin != nil {
+			*p.dstOrigin = channelappend.SendOrigin(s)
+		}
+		pos += n
+	}
 }
 
 func decodeChannelAppendRequest(body []byte) (channelAppendRequest, error) {
+	return decodeChannelAppendRequestInto(body, nil)
+}
+
+func decodeChannelAppendRequestInto(body []byte, itemsBuf []channelAppendItem) (channelAppendRequest, error) {
 	if !hasMagic(body, channelAppendRequestMagic[:]) && !hasMagic(body, channelAppendPublicationRequestMagic[:]) && !hasMagic(body, channelAppendDirectoryRequestMagic[:]) {
 		return channelAppendRequest{}, fmt.Errorf("internal/access/node: invalid channel append request codec")
 	}
 	offset := len(channelAppendRequestMagic)
 	var req channelAppendRequest
+	arena := borrowChannelAppendStringArena()
+	defer releaseChannelAppendStringArena(arena)
 	var err error
-	if req.Target, offset, err = readChannelAppendTarget(body, offset); err != nil {
+	if offset, err = readChannelAppendTargetInto(body, offset, &req.Target, arena); err != nil {
 		return channelAppendRequest{}, err
 	}
 	if body[4] >= 4 {
@@ -110,21 +287,35 @@ func decodeChannelAppendRequest(body []byte) (channelAppendRequest, error) {
 			return channelAppendRequest{}, fmt.Errorf("internal/access/node: missing prepared target route")
 		}
 	}
-	if req.Items, offset, err = readChannelAppendItems(body, offset, body[4]); err != nil {
+	if req.Items, offset, err = readChannelAppendItemsArenaInto(body, offset, body[4], itemsBuf, arena); err != nil {
 		return channelAppendRequest{}, err
 	}
 	if offset != len(body) {
 		return channelAppendRequest{}, fmt.Errorf("internal/access/node: trailing channel append request bytes")
 	}
+	arena.materialize(body, &req.Target)
 	return req, nil
 }
 
-func encodeChannelAppendResponse(resp channelAppendResponse) ([]byte, error) {
-	dst := make([]byte, 0, 128)
+func estimateChannelAppendResponseSize(resp channelAppendResponse) int {
+	est := len(channelAppendResponseMagic) + binary.MaxVarintLen64*2 + len(resp.Status)
+	for i := range resp.Results {
+		est += binary.MaxVarintLen64*4 + 32
+		if resp.Results[i].Err != nil {
+			est += len(resp.Results[i].Err.Error())
+		}
+	}
+	return est
+}
+
+func appendChannelAppendResponse(dst []byte, resp channelAppendResponse) []byte {
 	dst = append(dst, channelAppendResponseMagic[:]...)
 	dst = appendString(dst, resp.Status)
-	dst = appendChannelAppendResults(dst, resp.Results)
-	return dst, nil
+	return appendChannelAppendResults(dst, resp.Results)
+}
+
+func encodeChannelAppendResponse(resp channelAppendResponse) ([]byte, error) {
+	return appendChannelAppendResponse(make([]byte, 0, estimateChannelAppendResponseSize(resp)), resp), nil
 }
 
 func decodeChannelAppendResponse(body []byte) (channelAppendResponse, error) {
@@ -133,9 +324,18 @@ func decodeChannelAppendResponse(body []byte) (channelAppendResponse, error) {
 	}
 	offset := len(channelAppendResponseMagic)
 	var resp channelAppendResponse
-	var err error
-	if resp.Status, offset, err = readString(body, offset); err != nil {
+	statusRaw, next, err := readBytesSlice(body, offset)
+	if err != nil {
 		return channelAppendResponse{}, err
+	}
+	offset = next
+	switch string(statusRaw) {
+	case rpcStatusOK:
+		resp.Status = rpcStatusOK
+	case rpcStatusRejected:
+		resp.Status = rpcStatusRejected
+	default:
+		resp.Status = string(statusRaw)
 	}
 	if resp.Results, offset, err = readChannelAppendResults(body, offset); err != nil {
 		return channelAppendResponse{}, err
@@ -144,6 +344,18 @@ func decodeChannelAppendResponse(body []byte) (channelAppendResponse, error) {
 		return channelAppendResponse{}, fmt.Errorf("internal/access/node: trailing channel append response bytes")
 	}
 	return resp, nil
+}
+
+func readBytesSlice(body []byte, offset int) ([]byte, int, error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return nil, offset, err
+	}
+	if n > uint64(len(body)-next) {
+		return nil, offset, fmt.Errorf("internal/access/node: unexpected EOF")
+	}
+	end := next + int(n)
+	return body[next:end], end, nil
 }
 
 func appendChannelAppendTarget(dst []byte, target channelappend.AuthorityTarget) []byte {
@@ -158,48 +370,47 @@ func appendChannelAppendTarget(dst []byte, target channelappend.AuthorityTarget)
 	return appendUvarint(dst, target.SubscriberMutationVersion)
 }
 
-func readChannelAppendTarget(body []byte, offset int) (channelappend.AuthorityTarget, int, error) {
-	var target channelappend.AuthorityTarget
+func readChannelAppendTargetInto(body []byte, offset int, target *channelappend.AuthorityTarget, arena *channelAppendStringArena) (int, error) {
 	var err error
-	if target.ChannelID.ID, offset, err = readString(body, offset); err != nil {
-		return channelappend.AuthorityTarget{}, offset, err
+	if arena.targetIDStart, arena.targetIDEnd, offset, err = arena.readRange(body, offset); err != nil {
+		return offset, err
 	}
 	if target.ChannelID.Type, offset, err = readByte(body, offset, "channel append target channel type"); err != nil {
-		return channelappend.AuthorityTarget{}, offset, err
+		return offset, err
 	}
-	if target.ChannelKey, offset, err = readString(body, offset); err != nil {
-		return channelappend.AuthorityTarget{}, offset, err
+	if arena.targetKeyStart, arena.targetKeyEnd, offset, err = arena.readRange(body, offset); err != nil {
+		return offset, err
 	}
 	if target.LeaderNodeID, offset, err = readUvarint(body, offset); err != nil {
-		return channelappend.AuthorityTarget{}, offset, err
+		return offset, err
 	}
 	if target.Epoch, offset, err = readUvarint(body, offset); err != nil {
-		return channelappend.AuthorityTarget{}, offset, err
+		return offset, err
 	}
 	if target.LeaderEpoch, offset, err = readUvarint(body, offset); err != nil {
-		return channelappend.AuthorityTarget{}, offset, err
+		return offset, err
 	}
 	if target.WriteFenced, offset, err = readChannelAppendBool(body, offset, "channel append target write fenced"); err != nil {
-		return channelappend.AuthorityTarget{}, offset, err
+		return offset, err
 	}
 	if target.Large, offset, err = readChannelAppendBool(body, offset, "channel append target large"); err != nil {
-		return channelappend.AuthorityTarget{}, offset, err
+		return offset, err
 	}
 	if target.SubscriberMutationVersion, offset, err = readUvarint(body, offset); err != nil {
-		return channelappend.AuthorityTarget{}, offset, err
+		return offset, err
 	}
-	return target, offset, nil
+	return offset, nil
 }
 
 func appendChannelAppendItems(dst []byte, items []channelAppendItem, version byte) []byte {
 	dst = appendUvarint(dst, uint64(len(items)))
-	for _, item := range items {
-		dst = appendChannelAppendItem(dst, item, version)
+	for i := range items {
+		dst = appendChannelAppendItem(dst, items[i], version)
 	}
 	return dst
 }
 
-func readChannelAppendItems(body []byte, offset int, version byte) ([]channelAppendItem, int, error) {
+func readChannelAppendItemsArenaInto(body []byte, offset int, version byte, itemsBuf []channelAppendItem, arena *channelAppendStringArena) ([]channelAppendItem, int, error) {
 	count, next, err := readUvarint(body, offset)
 	if err != nil {
 		return nil, offset, err
@@ -211,13 +422,17 @@ func readChannelAppendItems(body []byte, offset int, version byte) ([]channelApp
 	if err := validateChannelAppendCollectionLen(count, len(body)-offset, "channel append items"); err != nil {
 		return nil, offset, err
 	}
-	items := make([]channelAppendItem, 0, int(count))
-	for i := uint64(0); i < count; i++ {
-		var item channelAppendItem
-		if item, offset, err = readChannelAppendItem(body, offset, version); err != nil {
+	var items []channelAppendItem
+	if cap(itemsBuf) >= int(count) {
+		items = itemsBuf[:int(count)]
+		clear(items)
+	} else {
+		items = make([]channelAppendItem, int(count))
+	}
+	for i := range items {
+		if offset, err = readChannelAppendItemInto(body, offset, version, &items[i], arena); err != nil {
 			return nil, offset, err
 		}
-		items = append(items, item)
 	}
 	return items, offset, nil
 }
@@ -227,21 +442,20 @@ func appendChannelAppendItem(dst []byte, item channelAppendItem, version byte) [
 	return appendVarint(dst, int64(item.Timeout))
 }
 
-func readChannelAppendItem(body []byte, offset int, version byte) (channelAppendItem, int, error) {
-	var item channelAppendItem
+func readChannelAppendItemInto(body []byte, offset int, version byte, item *channelAppendItem, arena *channelAppendStringArena) (int, error) {
 	var timeout int64
 	var err error
-	if item.Command, offset, err = readChannelAppendSendCommand(body, offset, version); err != nil {
-		return channelAppendItem{}, offset, err
+	if offset, err = readChannelAppendSendCommandInto(body, offset, version, &item.Command, arena); err != nil {
+		return offset, err
 	}
 	if timeout, offset, err = readVarint(body, offset); err != nil {
-		return channelAppendItem{}, offset, err
+		return offset, err
 	}
 	if timeout < 0 {
-		return channelAppendItem{}, offset, fmt.Errorf("internal/access/node: channel append timeout is negative")
+		return offset, fmt.Errorf("internal/access/node: channel append timeout is negative")
 	}
 	item.Timeout = time.Duration(timeout)
-	return item, offset, nil
+	return offset, nil
 }
 
 func appendChannelAppendSendCommand(dst []byte, cmd channelappend.SendCommand, version byte) []byte {
@@ -283,117 +497,121 @@ func appendChannelAppendSendCommand(dst []byte, cmd channelappend.SendCommand, v
 	return dst
 }
 
-func readChannelAppendSendCommand(body []byte, offset int, version byte) (channelappend.SendCommand, int, error) {
-	var cmd channelappend.SendCommand
+func readChannelAppendSendCommandInto(body []byte, offset int, version byte, cmd *channelappend.SendCommand, arena *channelAppendStringArena) (int, error) {
 	var err error
-	if cmd.FromUID, offset, err = readString(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+	if offset, err = arena.readInto(body, offset, &cmd.FromUID); err != nil {
+		return offset, err
 	}
-	if cmd.DeviceID, offset, err = readString(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+	if offset, err = arena.readInto(body, offset, &cmd.DeviceID); err != nil {
+		return offset, err
 	}
 	if cmd.DeviceFlag, offset, err = readByte(body, offset, "channel append command device flag"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.SenderNodeID, offset, err = readUvarint(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.SenderSessionID, offset, err = readUvarint(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.ClientSeq, offset, err = readUvarint(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
-	if cmd.ClientMsgNo, offset, err = readString(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+	if offset, err = arena.readInto(body, offset, &cmd.ClientMsgNo); err != nil {
+		return offset, err
 	}
-	if cmd.TraceID, offset, err = readString(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+	if offset, err = arena.readInto(body, offset, &cmd.TraceID); err != nil {
+		return offset, err
 	}
-	if cmd.ChannelKey, offset, err = readString(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+	if offset, err = arena.readInto(body, offset, &cmd.ChannelKey); err != nil {
+		return offset, err
 	}
-	if cmd.ChannelID, offset, err = readString(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+	if offset, err = arena.readInto(body, offset, &cmd.ChannelID); err != nil {
+		return offset, err
 	}
 	if cmd.ChannelType, offset, err = readByte(body, offset, "channel append command channel type"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.Setting, offset, err = readByte(body, offset, "channel append command setting"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
-	if cmd.Topic, offset, err = readString(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+	if offset, err = arena.readInto(body, offset, &cmd.Topic); err != nil {
+		return offset, err
 	}
 	expire, next, err := readUvarint(body, offset)
 	if err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if expire > uint64(^uint32(0)) {
-		return channelappend.SendCommand{}, offset, fmt.Errorf("internal/access/node: channel append expire overflows uint32")
+		return offset, fmt.Errorf("internal/access/node: channel append expire overflows uint32")
 	}
 	cmd.Expire = uint32(expire)
 	offset = next
 	if cmd.Payload, offset, err = readBytes(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.NoPersist, offset, err = readChannelAppendBool(body, offset, "channel append no persist"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.SyncOnce, offset, err = readChannelAppendBool(body, offset, "channel append sync once"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.RedDot, offset, err = readChannelAppendBool(body, offset, "channel append red dot"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.NormalizePersonChannel, offset, err = readChannelAppendBool(body, offset, "channel append normalize person channel"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.RequestScoped, offset, err = readChannelAppendBool(body, offset, "channel append request scoped"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.MessageScopedUIDs, offset, err = readChannelAppendStringSlice(body, offset, "channel append message scoped uids"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.MessageID, offset, err = readUvarint(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if cmd.ProtocolVersion, offset, err = readByte(body, offset, "channel append protocol version"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
-	var origin string
-	if origin, offset, err = readString(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+	if offset, err = arena.readOriginInto(body, offset, &cmd.Origin); err != nil {
+		return offset, err
 	}
-	cmd.Origin = channelappend.SendOrigin(origin)
 	var hookDepth int64
 	if hookDepth, offset, err = readVarint(body, offset); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if hookDepth < 0 {
-		return channelappend.SendCommand{}, offset, fmt.Errorf("internal/access/node: channel append hook depth is negative")
+		return offset, fmt.Errorf("internal/access/node: channel append hook depth is negative")
 	}
 	cmd.HookDepth = int(hookDepth)
 	if cmd.SkipPluginHooks, offset, err = readChannelAppendBool(body, offset, "channel append skip plugin hooks"); err != nil {
-		return channelappend.SendCommand{}, offset, err
+		return offset, err
 	}
 	if version >= 3 {
 		if cmd.PublicationMetadata, offset, err = readPublicationBytes(body, offset); err != nil {
-			return channelappend.SendCommand{}, offset, err
+			return offset, err
 		}
 	}
 	if version >= 4 {
 		f := &cmd.PersonDirectoryFence
-		for _, v := range []*uint64{&f.ChannelEpoch, &f.LeaderEpoch, &f.RouteGeneration, &f.DirectoryGeneration} {
-			if *v, offset, err = readUvarint(body, offset); err != nil {
-				return channelappend.SendCommand{}, offset, err
-			}
+		if f.ChannelEpoch, offset, err = readUvarint(body, offset); err != nil {
+			return offset, err
+		}
+		if f.LeaderEpoch, offset, err = readUvarint(body, offset); err != nil {
+			return offset, err
+		}
+		if f.RouteGeneration, offset, err = readUvarint(body, offset); err != nil {
+			return offset, err
+		}
+		if f.DirectoryGeneration, offset, err = readUvarint(body, offset); err != nil {
+			return offset, err
 		}
 		if *f != (metadb.PersonDirectoryAppendFence{}) && !f.Valid() {
-			return channelappend.SendCommand{}, offset, fmt.Errorf("internal/access/node: incomplete person directory fence")
+			return offset, fmt.Errorf("internal/access/node: incomplete person directory fence")
 		}
 	}
-	return cmd, offset, nil
+	return offset, nil
 }
 
 func appendChannelAppendResults(dst []byte, results []channelappend.SendBatchItemResult) []byte {
@@ -489,17 +707,17 @@ func appendChannelAppendResultError(dst []byte, err error) []byte {
 }
 
 func readChannelAppendResultError(body []byte, offset int) (error, int, error) {
-	code, next, err := readString(body, offset)
+	codeRaw, next, err := readBytesSlice(body, offset)
 	if err != nil {
 		return nil, offset, err
 	}
 	offset = next
-	msg, next, err := readString(body, offset)
+	msgRaw, next, err := readBytesSlice(body, offset)
 	if err != nil {
 		return nil, offset, err
 	}
 	offset = next
-	switch code {
+	switch string(codeRaw) {
 	case rpcStatusOK:
 		return nil, offset, nil
 	case channelAppendErrCodeNotSubmitted:
@@ -527,12 +745,13 @@ func readChannelAppendResultError(body []byte, offset int) (error, int, error) {
 	case channelAppendErrCodeContextDeadlineExceeded:
 		return context.DeadlineExceeded, offset, nil
 	case channelAppendErrCodeRejected:
+		msg := string(msgRaw)
 		if msg == "" {
 			msg = "channel append result rejected"
 		}
 		return fmt.Errorf("internal/access/node: %s", msg), offset, nil
 	default:
-		return nil, offset, fmt.Errorf("internal/access/node: unknown channel append result error code %q", code)
+		return nil, offset, fmt.Errorf("internal/access/node: unknown channel append result error code %q", string(codeRaw))
 	}
 }
 

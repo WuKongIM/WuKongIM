@@ -3,6 +3,7 @@ package message
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
 
@@ -11,7 +12,49 @@ import (
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 )
 
-const permissionFactsInlineLimit = 8
+const (
+	permissionFactsInlineLimit   = 8
+	permissionFactsScratchMaxCap = 64
+)
+
+type permissionFactsScratch struct {
+	reads   []PermissionRead
+	results []PermissionReadResult
+	facts   permissionFacts
+}
+
+var permissionFactsScratchPool = sync.Pool{
+	New: func() any {
+		return &permissionFactsScratch{
+			reads:   make([]PermissionRead, 0, permissionFactsInlineLimit),
+			results: make([]PermissionReadResult, 0, permissionFactsInlineLimit),
+		}
+	},
+}
+
+func borrowPermissionFactsScratch() *permissionFactsScratch {
+	return permissionFactsScratchPool.Get().(*permissionFactsScratch)
+}
+
+func releasePermissionFactsScratch(s *permissionFactsScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.reads[:cap(s.reads)])
+	if cap(s.reads) > permissionFactsScratchMaxCap {
+		s.reads = nil
+	} else {
+		s.reads = s.reads[:0]
+	}
+	clear(s.results[:cap(s.results)])
+	if cap(s.results) > permissionFactsScratchMaxCap {
+		s.results = nil
+	} else {
+		s.results = s.results[:0]
+	}
+	s.facts = permissionFacts{}
+	permissionFactsScratchPool.Put(s)
+}
 
 // permissionFacts exists for one sealed admission batch only. It evaluates the
 // same scalar policy without any network fallback or cross-request cache.
@@ -87,8 +130,13 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 	}
 	planStarted := a.permissionStart()
 	beforeCount := 0
-	reads := make([]PermissionRead, 0, len(indexes)*7)
-	facts := &permissionFacts{}
+	scratch := borrowPermissionFactsScratch()
+	defer releasePermissionFactsScratch(scratch)
+	reads := scratch.reads[:0]
+	if want := len(indexes) * 7; cap(reads) < want {
+		reads = make([]PermissionRead, 0, want)
+	}
+	facts := &scratch.facts
 	add := func(q PermissionRead) {
 		beforeCount++
 		if facts.indexes == nil {
@@ -227,8 +275,16 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 		}
 	}
 	ctx = attempts.WithContext(ctx)
+	if cap(reads) <= permissionFactsScratchMaxCap {
+		scratch.reads = reads
+	} else {
+		scratch.reads = nil
+	}
 	facts.inlineReads = reads
-	facts.results = a.readPermissionFacts(ctx, reads)
+	if cap(scratch.results) < len(reads) && len(reads) <= permissionFactsScratchMaxCap {
+		scratch.results = make([]PermissionReadResult, 0, len(reads))
+	}
+	facts.results = a.readPermissionFactsInto(ctx, reads, scratch.results[:0])
 	if len(facts.results) != len(reads) {
 		err := fmt.Errorf("message: permission batch returned %d facts for %d reads", len(facts.results), len(reads))
 		for i := range out {
@@ -275,12 +331,26 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 	}
 }
 
+type permissionBatchStoreInto interface {
+	ReadPermissionsBatchInto(context.Context, []PermissionRead, []PermissionReadResult) []PermissionReadResult
+}
+
 // readPermissionFacts merges cache misses into the same fresh read as mandatory
 // user/channel policy. Only auxiliary set facts can cross request boundaries.
 func (a *App) readPermissionFacts(ctx context.Context, reads []PermissionRead) []PermissionReadResult {
+	return a.readPermissionFactsInto(ctx, reads, nil)
+}
+
+func (a *App) readPermissionFactsInto(ctx context.Context, reads []PermissionRead, dst []PermissionReadResult) []PermissionReadResult {
+	readBatch := func(batch []PermissionRead, target []PermissionReadResult) []PermissionReadResult {
+		if into, ok := a.permissionBatch.(permissionBatchStoreInto); ok {
+			return into.ReadPermissionsBatchInto(ctx, batch, target)
+		}
+		return a.permissionBatch.ReadPermissionsBatch(ctx, batch)
+	}
 	cache, ok := a.permissions.(*permissionCache)
 	if !ok {
-		return a.permissionBatch.ReadPermissionsBatch(ctx, reads)
+		return readBatch(reads, dst)
 	}
 	now := cache.now()
 	var (
@@ -295,23 +365,34 @@ func (a *App) readPermissionFacts(ctx context.Context, reads []PermissionRead) [
 	out, indexes, generation := cache.readBatchMissIndexes(reads, now, indexesBuf)
 	if len(indexes) == 0 {
 		if out == nil {
+			if cap(dst) >= len(reads) {
+				res := dst[:len(reads)]
+				clear(res)
+				return res
+			}
 			return make([]PermissionReadResult, len(reads))
 		}
 		return out
 	}
 	if len(indexes) == len(reads) {
-		fresh := a.permissionBatch.ReadPermissionsBatch(ctx, reads)
+		fresh := readBatch(reads, dst)
 		if len(fresh) != len(reads) {
 			return nil
 		}
 		cache.putBatch(reads, indexes, fresh, now.Add(cache.ttl), generation)
 		return fresh
 	}
-	misses := make([]PermissionRead, len(indexes))
+	var missStack [permissionFactsInlineLimit]PermissionRead
+	var misses []PermissionRead
+	if len(indexes) <= len(missStack) {
+		misses = missStack[:len(indexes)]
+	} else {
+		misses = make([]PermissionRead, len(indexes))
+	}
 	for j, i := range indexes {
 		misses[j] = reads[i]
 	}
-	fresh := a.permissionBatch.ReadPermissionsBatch(ctx, misses)
+	fresh := readBatch(misses, dst)
 	if len(fresh) != len(misses) {
 		return nil
 	}

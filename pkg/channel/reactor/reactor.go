@@ -175,6 +175,10 @@ type runtimeChannel struct {
 	appendQueuePressure appendQueuePressureState
 	// appendInflight is the currently submitted durable append batch.
 	appendInflight *appendBatch
+	// appendInflightBuf and appendInflightReq back single-inflight batches on the
+	// channel without per-flush heap allocations; cleared whenever appendInflight clears.
+	appendInflightBuf appendBatch
+	appendInflightReq [1]appendRequest
 	// recentRecords keeps a leader-owned suffix of durable log records for follower pulls.
 	recentRecords recentRecordCache
 	// appendStoreBlocked records store worker-pool backpressure that delays retry.

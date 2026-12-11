@@ -173,7 +173,11 @@ func (s *Store) ApplySendBan(ctx context.Context, q metadb.SendBanMutation) (met
 // into node-scoped envelopes. Successful facts are request-scoped only; each
 // serving Slot establishes a fresh quorum/apply barrier and snapshot.
 func (s *Store) readSendPermissionMetadataBatch(ctx context.Context, reads []PermissionMetadataRead) []PermissionMetadataReadResult {
-	return s.readSendPermissionMetadataProgress(ctx, reads, nil)
+	return s.readSendPermissionMetadataProgressInto(ctx, reads, nil, nil)
+}
+
+func (s *Store) readSendPermissionMetadataBatchInto(ctx context.Context, reads []PermissionMetadataRead, dst []PermissionMetadataReadResult) []PermissionMetadataReadResult {
+	return s.readSendPermissionMetadataProgressInto(ctx, reads, dst, nil)
 }
 
 // readSendPermissionMetadataProgress publishes terminal facts after full envelope
@@ -386,6 +390,10 @@ func releaseSendPermServeScratch(sc *sendPermServeScratch) {
 }
 
 func (s *Store) readSendPermissionMetadataProgress(ctx context.Context, reads []PermissionMetadataRead, completed func(int, PermissionMetadataReadResult)) []PermissionMetadataReadResult {
+	return s.readSendPermissionMetadataProgressInto(ctx, reads, nil, completed)
+}
+
+func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, reads []PermissionMetadataRead, dst []PermissionMetadataReadResult, completed func(int, PermissionMetadataReadResult)) []PermissionMetadataReadResult {
 	sc := borrowSendPermRouteScratch()
 	defer releaseSendPermRouteScratch(sc)
 	var out []PermissionMetadataReadResult
@@ -400,6 +408,9 @@ func (s *Store) readSendPermissionMetadataProgress(ctx context.Context, reads []
 			clear(sc.results)
 		}
 		out = sc.results
+	} else if cap(dst) >= len(reads) {
+		out = dst[:len(reads)]
+		clear(out)
 	} else {
 		out = make([]PermissionMetadataReadResult, len(reads))
 	}

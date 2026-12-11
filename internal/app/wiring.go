@@ -33,6 +33,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/usecase/presence"
 	userusecase "github.com/WuKongIM/WuKongIM/internal/usecase/user"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster"
+	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
@@ -909,7 +910,10 @@ func (a *App) wireChannelAppend(nodeID uint64) error {
 					ChannelAppend: channelAppendAuthorityLocal{group: group},
 					Logger:        a.logger.Named("node"),
 				})
-				registrar.RegisterRPC(accessnode.ChannelAppendRPCServiceID, nodeRPCHandlerFunc(adapter.HandleChannelAppendRPC))
+				registrar.RegisterRPC(accessnode.ChannelAppendRPCServiceID, clusternet.OwnedHandler{
+					Fallback: adapter.HandleChannelAppendRPC,
+					Owned:    adapter.HandleChannelAppendRPCOwned,
+				})
 			}
 		}
 	}

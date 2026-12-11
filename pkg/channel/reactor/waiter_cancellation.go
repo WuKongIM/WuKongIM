@@ -132,7 +132,7 @@ func (r *Reactor) failPendingAppendWaiters(rc *runtimeChannel, err error) {
 	}
 	rc.appendQ.clear()
 	r.observeAppendQueuePressure(rc)
-	rc.appendInflight = nil
+	rc.clearAppendInflight()
 	rc.appendStoreBlocked = false
 	rc.appendRetryAt = time.Time{}
 	if rc.state != nil && rc.state.InflightAppend != nil {
@@ -157,7 +157,7 @@ func (r *Reactor) failWaiters(rc *runtimeChannel, err error) {
 	}
 	rc.appendQ.clear()
 	r.observeAppendQueuePressure(rc)
-	rc.appendInflight = nil
+	rc.clearAppendInflight()
 	rc.failPendingPullWaiters(err)
 	rc.failPendingLookupWaiters(err)
 	rc.failPendingRetentionWaiters(err)

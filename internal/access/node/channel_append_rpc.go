@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"syscall"
 	"time"
 
@@ -52,17 +53,86 @@ func NewChannelAppendAdapter(opts ChannelAppendOptions) *ChannelAppendAdapter {
 
 // HandleChannelAppendRPC handles one encoded channel append RPC payload.
 func (a *ChannelAppendAdapter) HandleChannelAppendRPC(ctx context.Context, payload []byte) ([]byte, error) {
-	req, err := decodeChannelAppendRequest(payload)
+	resp, err := a.executeChannelAppendRPC(ctx, payload)
+	if err != nil {
+		return nil, err
+	}
+	return encodeChannelAppendResponse(resp)
+}
+
+// HandleChannelAppendRPCOwned handles one encoded channel append RPC payload
+// and writes the wire response directly into a pooled transport response slab.
+func (a *ChannelAppendAdapter) HandleChannelAppendRPCOwned(ctx context.Context, payload []byte) (transport.EncodedRPCResponse, []byte, error) {
+	resp, err := a.executeChannelAppendRPC(ctx, payload)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	est := estimateChannelAppendResponseSize(resp)
+	rb, dst := transport.AcquireRPCResponseBuffer(est)
+	encoded := appendChannelAppendResponse(dst, resp)
+	if finalized, ok := rb.TryFinalize(encoded); ok {
+		return finalized, nil, nil
+	}
+	rb.Release()
+	return transport.EncodedRPCResponse{}, encoded, nil
+}
+
+const channelAppendExecScratchMaxCap = 64
+
+type channelAppendExecScratch struct {
+	reqItems []channelAppendItem
+	items    []channelappend.SendBatchItem
+}
+
+var channelAppendExecScratchPool = sync.Pool{
+	New: func() any {
+		return &channelAppendExecScratch{
+			reqItems: make([]channelAppendItem, 0, 4),
+			items:    make([]channelappend.SendBatchItem, 0, 4),
+		}
+	},
+}
+
+func borrowChannelAppendExecScratch() *channelAppendExecScratch {
+	return channelAppendExecScratchPool.Get().(*channelAppendExecScratch)
+}
+
+func releaseChannelAppendExecScratch(s *channelAppendExecScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.reqItems[:cap(s.reqItems)])
+	if cap(s.reqItems) > channelAppendExecScratchMaxCap {
+		s.reqItems = nil
+	} else {
+		s.reqItems = s.reqItems[:0]
+	}
+	clear(s.items[:cap(s.items)])
+	if cap(s.items) > channelAppendExecScratchMaxCap {
+		s.items = nil
+	} else {
+		s.items = s.items[:0]
+	}
+	channelAppendExecScratchPool.Put(s)
+}
+
+func (a *ChannelAppendAdapter) executeChannelAppendRPC(ctx context.Context, payload []byte) (channelAppendResponse, error) {
+	scratch := borrowChannelAppendExecScratch()
+	defer releaseChannelAppendExecScratch(scratch)
+	req, err := decodeChannelAppendRequestInto(payload, scratch.reqItems[:0])
 	if err != nil {
 		a.channelAppendRPCLogger().Warn("channel append rpc decode failed",
 			wklog.Event("internal.access.node.channel_append_decode_failed"),
 			wklog.Int("payloadBytes", len(payload)),
 			wklog.Error(err),
 		)
-		return nil, err
+		return channelAppendResponse{}, err
+	}
+	if cap(req.Items) <= channelAppendExecScratchMaxCap {
+		scratch.reqItems = req.Items
 	}
 	if a == nil || a.channelAppend == nil {
-		return encodeChannelAppendResponse(channelAppendResponse{Status: rpcStatusRejected})
+		return channelAppendResponse{Status: rpcStatusRejected}, nil
 	}
 	if sendtrace.Enabled() {
 		ref := sendtrace.RPCReference{State: "remote_untraced"}
@@ -73,18 +143,31 @@ func (a *ChannelAppendAdapter) HandleChannelAppendRPC(ctx context.Context, paylo
 		ctx = sendtrace.WithAppendRPCReference(ctx, ref)
 	}
 	now := time.Now()
-	items := make([]channelappend.SendBatchItem, len(req.Items))
-	for i, item := range req.Items {
+	var items []channelappend.SendBatchItem
+	if cap(scratch.items) >= len(req.Items) {
+		items = scratch.items[:len(req.Items)]
+		clear(items)
+	} else {
+		items = make([]channelappend.SendBatchItem, len(req.Items))
+		if cap(items) <= channelAppendExecScratchMaxCap {
+			scratch.items = items
+		}
+	}
+	for i := range req.Items {
 		items[i] = channelappend.SendBatchItem{
 			Context: ctx,
-			Command: item.Command,
+			Command: req.Items[i].Command,
 		}
-		if item.Timeout > 0 {
-			items[i].Deadline = now.Add(item.Timeout)
+		if req.Items[i].Timeout > 0 {
+			items[i].Deadline = now.Add(req.Items[i].Timeout)
 		}
 	}
 	results := a.channelAppend.SubmitForAuthority(ctx, req.Target, items)
-	return encodeChannelAppendResponse(channelAppendResponse{Status: rpcStatusOK, Results: results})
+	return channelAppendResponse{Status: rpcStatusOK, Results: results}, nil
+}
+
+type ownedBufferRPCNode interface {
+	CallRPCOwnedBuffer(context.Context, uint64, uint8, transport.OwnedBuffer) (transport.OwnedBuffer, error)
 }
 
 func (a *ChannelAppendAdapter) channelAppendRPCLogger() wklog.Logger {
@@ -98,9 +181,19 @@ func (a *ChannelAppendAdapter) channelAppendRPCLogger() wklog.Logger {
 func (c *Client) ForwardSendBatch(ctx context.Context, target channelappend.AuthorityTarget, items []channelappend.SendBatchItem) []channelappend.SendBatchItemResult {
 	now := time.Now()
 	results := make([]channelappend.SendBatchItemResult, len(items))
-	reqItems := make([]channelAppendItem, 0, len(items))
-	activeIndexes := make([]int, 0, len(items))
-	for i, item := range items {
+	var reqItemsStack [4]channelAppendItem
+	var activeIndexesStack [4]int
+	var reqItems []channelAppendItem
+	var activeIndexes []int
+	if len(items) <= len(reqItemsStack) {
+		reqItems = reqItemsStack[:0]
+		activeIndexes = activeIndexesStack[:0]
+	} else {
+		reqItems = make([]channelAppendItem, 0, len(items))
+		activeIndexes = make([]int, 0, len(items))
+	}
+	for i := range items {
+		item := &items[i]
 		if item.Context != nil {
 			if err := item.Context.Err(); err != nil {
 				results[i].Err = err
@@ -113,8 +206,8 @@ func (c *Client) ForwardSendBatch(ctx context.Context, target channelappend.Auth
 		}
 		activeIndexes = append(activeIndexes, i)
 		reqItems = append(reqItems, channelAppendItem{
-			Command: item.Command.Clone(),
-			Timeout: channelAppendRelativeTimeout(item, now),
+			Command: item.Command,
+			Timeout: channelAppendRelativeTimeout(*item, now),
 		})
 	}
 	if len(activeIndexes) == 0 {
@@ -123,7 +216,8 @@ func (c *Client) ForwardSendBatch(ctx context.Context, target channelappend.Auth
 	if c == nil || c.node == nil {
 		return channelAppendFillActiveErrors(results, activeIndexes, fmt.Errorf("internal/access/node: channel append rpc client not configured"))
 	}
-	body, err := encodeChannelAppendRequest(channelAppendRequest{Target: target, Items: reqItems})
+	req := channelAppendRequest{Target: target, Items: reqItems}
+	magic, est, err := channelAppendRequestMagicAndEstimate(req)
 	if err != nil {
 		return channelAppendFillActiveErrors(results, activeIndexes, err)
 	}
@@ -159,11 +253,25 @@ func (c *Client) ForwardSendBatch(ctx context.Context, target channelappend.Auth
 			}
 		}()
 	}
-	respBody, err := c.node.CallRPC(ctx, target.LeaderNodeID, ChannelAppendRPCServiceID, body)
-	if err != nil {
-		return channelAppendFillActiveErrors(results, activeIndexes, channelAppendRPCError(err))
+	var resp channelAppendResponse
+	if ownedNode, ok := c.node.(ownedBufferRPCNode); ok {
+		rb, dst := transport.AcquireRPCRequestBuffer(est)
+		frame := appendChannelAppendRequestWithMagic(dst, req, magic)
+		reqBuf := rb.Finalize(frame)
+		respBuf, callErr := ownedNode.CallRPCOwnedBuffer(ctx, target.LeaderNodeID, ChannelAppendRPCServiceID, reqBuf)
+		if callErr != nil {
+			return channelAppendFillActiveErrors(results, activeIndexes, channelAppendRPCError(callErr))
+		}
+		resp, err = decodeChannelAppendResponse(respBuf.Bytes())
+		respBuf.Release()
+	} else {
+		body := appendChannelAppendRequestWithMagic(make([]byte, 0, est), req, magic)
+		respBody, callErr := c.node.CallRPC(ctx, target.LeaderNodeID, ChannelAppendRPCServiceID, body)
+		if callErr != nil {
+			return channelAppendFillActiveErrors(results, activeIndexes, channelAppendRPCError(callErr))
+		}
+		resp, err = decodeChannelAppendResponse(respBody)
 	}
-	resp, err := decodeChannelAppendResponse(respBody)
 	if err != nil {
 		return channelAppendFillActiveErrors(results, activeIndexes, err)
 	}
