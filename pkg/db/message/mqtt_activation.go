@@ -7,6 +7,7 @@ import (
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/rowcodec"
 	"github.com/WuKongIM/WuKongIM/pkg/quorumlog"
 )
@@ -60,23 +61,39 @@ type mqttActivationEvidence struct {
 // never repairs them from a checkpoint or treats a local marker as authority.
 func readMQTTActivationEvidence(view proposalReadView, key ChannelKey) (mqttActivationEvidence, error) {
 	var out mqttActivationEvidence
-	var err error
-	out.manifest, out.present, err = loadMQTTActivation(view, key)
+	keyScratch := borrowKeyScratch()
+	defer releaseKeyScratch(keyScratch)
+	sysPrefix := appendMessageTableKey(keyScratch[:0], key, keycodec.SpaceSystem)
+	prefixLen := len(sysPrefix)
+
+	k := keycodec.AppendUint16(sysPrefix[:prefixLen], messageSystemIDMQTTActivation)
+	b, ok, err := view.Get(k)
 	if err != nil {
 		return out, err
 	}
-	b, ok, err := view.Get(mqttSourceKey(key))
+	if ok {
+		out.manifest, err = decodeMQTTActivation(k, b)
+		if err != nil {
+			return out, err
+		}
+		out.present = true
+	}
+
+	k = keycodec.AppendUint16(sysPrefix[:prefixLen], messageSystemIDMQTTSource)
+	b, ok, err = view.Get(k)
 	if err != nil {
 		return out, err
 	}
 	out.sourcePresent = ok
 	if ok {
-		out.source, err = decodeMQTTSourceState(mqttSourceKey(key), b)
+		out.source, err = decodeMQTTSourceState(k, b)
 		if err != nil {
 			return out, err
 		}
 	}
-	b, ok, err = view.Get(encodeCheckpointKey(key))
+
+	k = keycodec.AppendUint16(sysPrefix[:prefixLen], messageSystemIDCheckpoint)
+	b, ok, err = view.Get(k)
 	if err != nil {
 		return out, err
 	}

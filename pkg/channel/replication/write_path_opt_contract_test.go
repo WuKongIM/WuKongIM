@@ -241,7 +241,7 @@ func BenchmarkRuntimeLocalDurabilityRunBatch4(b *testing.B) {
 	items := make([]localDurabilityItem, 4)
 	for i := range items {
 		items[i] = localDurabilityItem{
-			proposal: durableProposal{
+			proposal: &durableProposal{
 				first:      1,
 				last:       1,
 				channelKey: m.ChannelKey,

@@ -2459,6 +2459,8 @@ func (g *slot) failPendingLocked(err error) []futureCompletion {
 		}
 		if g.controls[i].readBarrier != nil {
 			g.controls[i].readBarrier.finish(err)
+			g.controls[i].readBarrier.releaseWorker()
+			g.controls[i].readBarrier = nil
 		}
 		if g.controls[i].strictTransfer != nil {
 			g.controls[i].strictTransfer.cancel(err)

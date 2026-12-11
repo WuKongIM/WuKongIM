@@ -1,9 +1,46 @@
 package channelappend
 
+import "sync"
+
 const (
-	committedCompactMinPrefix = 1024
-	commitBatchMaxEvents      = 64
+	committedCompactMinPrefix    = 1024
+	commitBatchMaxEvents         = 64
+	maxPooledPreparedSendCap     = 64
+	maxPooledAppendCompletionCap = 64
 )
+
+type appendCompletionBuf struct {
+	items []appendItemCompletion
+}
+
+var appendCompletionBufPool sync.Pool
+
+func acquireAppendCompletionBuf(minCap int) *appendCompletionBuf {
+	if minCap <= maxPooledAppendCompletionCap {
+		if raw := appendCompletionBufPool.Get(); raw != nil {
+			buf := raw.(*appendCompletionBuf)
+			if cap(buf.items) >= minCap {
+				buf.items = buf.items[:0]
+				return buf
+			}
+		}
+		c := 4
+		if minCap > c {
+			c = minCap
+		}
+		return &appendCompletionBuf{items: make([]appendItemCompletion, 0, c)}
+	}
+	return nil
+}
+
+func releaseAppendCompletionBuf(buf *appendCompletionBuf) {
+	if buf == nil || cap(buf.items) == 0 || cap(buf.items) > maxPooledAppendCompletionCap {
+		return
+	}
+	clear(buf.items[:cap(buf.items)])
+	buf.items = buf.items[:0]
+	appendCompletionBufPool.Put(buf)
+}
 
 // channelState holds in-memory state for one locally authoritative channel.
 type channelState struct {
@@ -12,6 +49,7 @@ type channelState struct {
 	pendingItemHighWatermark int
 	appendInflightLimit      int
 	pendingItems             []preparedSend
+	pendingSpare             []preparedSend
 	appendInflight           int
 	appendInflightItems      int
 	nextAppendSeq            uint64
@@ -79,7 +117,21 @@ func (s *channelState) enqueuePrepared(items []preparedSend) {
 	if len(items) == 0 {
 		return
 	}
+	if s.pendingItems == nil && s.pendingSpare != nil {
+		s.pendingItems = s.pendingSpare[:0]
+		s.pendingSpare = nil
+	}
 	s.pendingItems = append(s.pendingItems, items...)
+}
+
+func (s *channelState) recyclePending(items []preparedSend) {
+	if cap(items) == 0 || cap(items) > maxPooledPreparedSendCap {
+		return
+	}
+	clear(items[:cap(items)])
+	if cap(items) > cap(s.pendingSpare) {
+		s.pendingSpare = items[:0]
+	}
 }
 
 func (s *channelState) refreshRecipientMetadata(target AuthorityTarget) {

@@ -63,6 +63,7 @@ type appendCompletedEvent struct {
 	seq             uint64
 	duration        time.Duration
 	items           []appendItemCompletion
+	itemsBuf        *appendCompletionBuf
 	agentGuard      agentLoopGuard
 	hasAgentGuard   bool
 	agentGuardReset bool
@@ -157,11 +158,21 @@ func (e appendEffect) run(runtimeCtx context.Context, ports appendPorts) appendC
 		effectResult = appendCompletionsResultClass(completion.items)
 		return completion
 	}
-	expanded := batch.expandCompletions(appendResultCompletions(batch.items, res))
-	if len(completion.items) == 0 {
-		completion.items = expanded
+	if len(completion.items) == 0 && batch.ownerByItem == nil {
+		if buf := acquireAppendCompletionBuf(len(batch.items)); buf != nil {
+			buf.items = appendResultCompletionsInto(buf.items[:0], batch.items, res)
+			completion.items = buf.items
+			completion.itemsBuf = buf
+		} else {
+			completion.items = appendResultCompletions(batch.items, res)
+		}
 	} else {
-		completion.items = append(completion.items, expanded...)
+		expanded := batch.expandCompletions(appendResultCompletions(batch.items, res))
+		if len(completion.items) == 0 {
+			completion.items = expanded
+		} else {
+			completion.items = append(completion.items, expanded...)
+		}
 	}
 	effectResult = appendCompletionsResultClass(completion.items)
 	return completion
@@ -424,7 +435,10 @@ func appendBatchErrorCompletions(items []preparedSend, err error) []appendItemCo
 }
 
 func appendResultCompletions(items []preparedSend, res AppendBatchResult) []appendItemCompletion {
-	out := make([]appendItemCompletion, 0, len(items))
+	return appendResultCompletionsInto(make([]appendItemCompletion, 0, len(items)), items, res)
+}
+
+func appendResultCompletionsInto(out []appendItemCompletion, items []preparedSend, res AppendBatchResult) []appendItemCompletion {
 	for i, item := range items {
 		if i >= len(res.Items) {
 			out = append(out, appendItemCompletion{

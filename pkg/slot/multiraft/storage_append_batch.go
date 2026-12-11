@@ -89,11 +89,13 @@ func (g *slot) runStorageAppendBatch(ctx context.Context, works []*storageWork) 
 	if err := g.currentErr(); err != nil {
 		return err
 	}
-	release, err := g.acquireSave(ctx, nil)
+	acquired, err := g.acquireSave(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer release()
+	if acquired {
+		defer g.releaseSave()
+	}
 	if err := g.currentErr(); err != nil {
 		return err
 	}

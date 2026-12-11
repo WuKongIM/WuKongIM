@@ -114,7 +114,7 @@ func TestPhysicalCohortLocalSyncFansOutToAllSampledProposalOwners(t *testing.T) 
 		if i == 1 {
 			observation = &cohortOwnerObserver{traces: []*rpctrace.Trace{traces[2]}}
 		}
-		items[i] = localDurabilityItem{proposal: durableProposal{first: q.Manifest.BaseOffset + 1, last: q.Manifest.LastOffset, channelKey: q.ChannelKey, channelID: q.ChannelID, leader: q.Leader, manifest: q.Manifest, records: q.Records}, submittedAt: time.Now(), observation: observation, complete: func(c durabilityCompletion) { completed <- c }}
+		items[i] = localDurabilityItem{proposal: &durableProposal{first: q.Manifest.BaseOffset + 1, last: q.Manifest.LastOffset, channelKey: q.ChannelKey, channelID: q.ChannelID, leader: q.Leader, manifest: q.Manifest, records: q.Records}, submittedAt: time.Now(), observation: observation, complete: func(c durabilityCompletion) { completed <- c }}
 	}
 	if err := local.runBatch(owner, items); err != nil {
 		t.Fatal(err)

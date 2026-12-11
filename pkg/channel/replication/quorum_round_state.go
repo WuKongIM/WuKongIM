@@ -8,6 +8,7 @@ import (
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
+	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 )
 
 type roundWriteMode uint8
@@ -30,11 +31,25 @@ const (
 
 func noopDurabilityCompletion(durabilityCompletion) {}
 
+var durableRoundPool sync.Pool
+
+func acquireDurableRound() *durableRound {
+	if raw := durableRoundPool.Get(); raw != nil {
+		return raw.(*durableRound)
+	}
+	return &durableRound{}
+}
+
+func recycleDurableRound(r *durableRound) {
+	*r = durableRound{}
+	durableRoundPool.Put(r)
+}
+
 // durableRound advances only on completion, cancellation or its single hedge
 // timer. Callers must retain bounded admission until the terminal callback returns.
 // It creates no goroutine that waits for an individual proposal's durability.
 type durableRound struct {
-	// mu protects protocol progress, callback ownership and cancellation fences.
+	// mu protects protocol progress, callback ownership, refcount and cancellation fences.
 	mu sync.Mutex
 	// ctx controls the caller result; workCtx keeps admitted writes independent.
 	ctx, workCtx          context.Context
@@ -62,8 +77,19 @@ type durableRound struct {
 	dispatching                   int
 	starting, terminal, delivered bool
 	terminalErr                   error
+	// refs counts live owners of this round (startDurableRoundInternal + every
+	// dispatched write). A poolable round is recycled only once refs reaches 0
+	// after terminal delivery and clean timer/cancel disarm.
+	refs     int32
+	poolable bool
 	// complete is published outside mu after every planned dispatch returns.
 	complete func(durableRoundResult, error)
+	// commitLog, commitState, commitAuthority, commitComplete avoid allocating
+	// a per-commit closure capturing durableProposal on quorumLog.SubmitCommit.
+	commitLog       *quorumLog
+	commitState     *quorumChannel
+	commitAuthority AuthorityID
+	commitComplete  func(Receipt, error)
 	// proofs or (progress, proofAuthority), when set, receives every voter's
 	// exact durable proof, including late and trailing (deferred) writes that no
 	// longer affect the result.
@@ -81,15 +107,34 @@ type durableRound struct {
 // startDurableRound returns after initial dispatch, transferring exactly one
 // terminal callback on nil error. Admission rejection invokes no callback.
 func startDurableRound(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, proofs durableProofSink, complete func(durableRoundResult, error)) error {
-	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, proofs, nil, AuthorityID{}, complete)
+	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, proofs, nil, AuthorityID{}, complete, nil, nil, nil)
 }
 
 func startDurableRoundWithProgress(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, progress *durableProgress, authority AuthorityID, complete func(durableRoundResult, error)) error {
-	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, nil, progress, authority, complete)
+	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, nil, progress, authority, complete, nil, nil, nil)
 }
 
-func startDurableRoundInternal(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, proofs durableProofSink, progress *durableProgress, proofAuthority AuthorityID, complete func(durableRoundResult, error)) error {
-	if ctx == nil || dispatcher == nil || complete == nil || local == 0 || quorum <= 0 || len(voters) == 0 || quorum > len(voters) {
+func startDurableRoundForCommit(ctx context.Context, log *quorumLog, state *quorumChannel, authority AuthorityID, voters []ch.NodeID, quorum int, proposal durableProposal, complete func(Receipt, error)) error {
+	return startDurableRoundInternal(ctx, log.cfg.Local, voters, quorum, proposal, log.cfg.Durability, nil, &state.progress, authority, nil, log, state, complete)
+}
+
+func startDurableRoundInternal(
+	ctx context.Context,
+	local ch.NodeID,
+	voters []ch.NodeID,
+	quorum int,
+	proposal durableProposal,
+	dispatcher durabilityDispatcher,
+	proofs durableProofSink,
+	progress *durableProgress,
+	proofAuthority AuthorityID,
+	complete func(durableRoundResult, error),
+	commitLog *quorumLog,
+	commitState *quorumChannel,
+	commitComplete func(Receipt, error),
+) error {
+	hasCommitTarget := commitLog != nil && commitState != nil && commitComplete != nil
+	if ctx == nil || dispatcher == nil || (complete == nil && !hasCommitTarget) || local == 0 || quorum <= 0 || len(voters) == 0 || quorum > len(voters) {
 		return ch.ErrInvalidConfig
 	}
 	if err := ctx.Err(); err != nil {
@@ -161,23 +206,29 @@ func startDurableRoundInternal(ctx context.Context, local ch.NodeID, voters []ch
 	if ctx.Done() != nil {
 		workCtx = context.WithoutCancel(ctx)
 	}
-	r := &durableRound{
-		ctx:            ctx,
-		workCtx:        workCtx,
-		local:          local,
-		quorum:         quorum,
-		proposal:       proposal.freeze(),
-		dispatcher:     dispatcher,
-		votersBuf:      votersBuf,
-		voterCount:     voterCount,
-		completed:      completed,
-		result:         durableRoundResult{outcome: ch.AppendOutcomeDefinitelyNotWritten},
-		starting:       true,
-		complete:       complete,
-		proofs:         proofs,
-		progress:       progress,
-		proofAuthority: proofAuthority,
-	}
+	_, hasPtrDisp := dispatcher.(proposalPtrDurabilityDispatcher)
+	r := acquireDurableRound()
+	r.ctx = ctx
+	r.workCtx = workCtx
+	r.local = local
+	r.quorum = quorum
+	r.proposal = proposal.freeze()
+	r.dispatcher = dispatcher
+	r.votersBuf = votersBuf
+	r.voterCount = voterCount
+	r.completed = completed
+	r.result = durableRoundResult{outcome: ch.AppendOutcomeDefinitelyNotWritten}
+	r.starting = true
+	r.refs = 1
+	r.poolable = hasPtrDisp
+	r.complete = complete
+	r.commitLog = commitLog
+	r.commitState = commitState
+	r.commitAuthority = proofAuthority
+	r.commitComplete = commitComplete
+	r.proofs = proofs
+	r.progress = progress
+	r.proofAuthority = proofAuthority
 	if len(followers) <= inlineRoundFollowers {
 		copy(r.followersBuf[:], followers)
 		r.followers = r.followersBuf[:len(followers)]
@@ -204,6 +255,7 @@ func startDurableRoundInternal(ctx context.Context, local ch.NodeID, voters []ch
 					r.hedgeTimerPool = tp
 					r.hedgeTimer = tp.acquireHedgeTimer(delay, r)
 				} else {
+					r.poolable = false
 					r.hedge = time.AfterFunc(delay, r.onHedge)
 				}
 			} else {
@@ -212,15 +264,53 @@ func startDurableRoundInternal(ctx context.Context, local ch.NodeID, voters []ch
 		}
 	}
 	r.starting = false
-	finish, res, finishErr := r.finishLocked()
+	deliver, finish, res, finishErr := r.finishLocked()
 	r.mu.Unlock()
-	if finish != nil {
-		finish(res, finishErr)
-	}
+	r.deliverTerminal(deliver, finish, res, finishErr)
 	if hedgeNow {
 		r.onHedge()
 	}
+	r.releaseRef()
 	return nil
+}
+
+func (r *durableRound) releaseRef() {
+	r.mu.Lock()
+	r.releaseRefLocked()
+}
+
+func (r *durableRound) releaseRefLocked() {
+	r.refs--
+	recycle := r.refs == 0 && r.poolable && r.delivered
+	r.mu.Unlock()
+	if recycle {
+		recycleDurableRound(r)
+	}
+}
+
+func (r *durableRound) deliverTerminal(deliver bool, completeFn func(durableRoundResult, error), res durableRoundResult, finishErr error) {
+	if !deliver {
+		return
+	}
+	if completeFn != nil {
+		completeFn(res, finishErr)
+		return
+	}
+	if r.commitLog != nil {
+		decisionPhase := rpctrace.BeginAppendPhase(r.ctx, rpctrace.StageChannelQuorumDecision)
+		r.commitState.mu.Lock()
+		var receipt Receipt
+		err := finishErr
+		if r.commitState.authority.ID != r.commitAuthority {
+			err = ch.ErrStaleMeta
+		} else {
+			receipt, err = r.commitLog.resolveRoundLocked(r.workCtx, r.commitState, r.proposal, res, err)
+		}
+		r.commitState.inflight = false
+		r.commitState.mu.Unlock()
+		decisionPhase.End(rpctrace.ResultFor(err))
+		r.commitComplete(receipt, err)
+	}
 }
 
 func (r *durableRound) markCompletedLocked(voter ch.NodeID) bool {
@@ -249,11 +339,14 @@ func (r *durableRound) markCompletedLocked(voter ch.NodeID) bool {
 func (r *durableRound) reserveLocked(voter ch.NodeID, mode roundWriteMode) roundWrite {
 	r.pending++
 	r.dispatching++
+	r.refs++
 	return roundWrite{voter: voter, mode: mode}
 }
+
 func (r *durableRound) stopHedgeLocked() {
 	r.hedgeStopped = true
 	if r.hedge != nil {
+		r.poolable = false
 		r.hedge.Stop()
 		r.hedge = nil
 	}
@@ -262,11 +355,17 @@ func (r *durableRound) stopHedgeLocked() {
 		pool := r.hedgeTimerPool
 		r.hedgeTimer = nil
 		r.hedgeTimerPool = nil
-		if ht.disarm() && pool != nil {
-			pool.releaseHedgeTimer(ht)
+		if ht.disarm() {
+			if pool != nil {
+				pool.releaseHedgeTimer(ht)
+			}
+		} else {
+			// Hedge callback fired or is racing concurrently; never recycle this round.
+			r.poolable = false
 		}
 	}
 }
+
 func (r *durableRound) remainingLocked(mode roundWriteMode, dst []roundWrite) []roundWrite {
 	r.stopHedgeLocked()
 	rem := len(r.followers) - r.nextFollower
@@ -289,31 +388,35 @@ func (r *durableRound) remainingLocked(mode roundWriteMode, dst []roundWrite) []
 func (r *durableRound) dispatch(writes []roundWrite) {
 	ptrDisp, hasPtrDisp := r.dispatcher.(proposalPtrDurabilityDispatcher)
 	for _, write := range writes {
-		if write.voter != r.local && hasPtrDisp {
-			if err := r.submitReplicaRound(ptrDisp, write); err != nil {
-				r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
+		if hasPtrDisp {
+			if write.voter == r.local {
+				if err := r.submitLocalRound(ptrDisp); err != nil {
+					r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
+				}
+			} else if err := r.submitReplicaRound(ptrDisp, write); err != nil {
+				if write.mode == roundWriteDeferred {
+					r.onDeferredResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
+				} else {
+					r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
+				}
 			}
 			r.mu.Lock()
 			r.dispatching--
-			finish, res, finishErr := r.finishLocked()
+			deliver, finish, res, finishErr := r.finishLocked()
 			r.mu.Unlock()
-			if finish != nil {
-				finish(res, finishErr)
-			}
+			r.deliverTerminal(deliver, finish, res, finishErr)
 			continue
 		}
 		if write.mode == roundWriteDeferred {
 			if d, ok := r.dispatcher.(deferredReplicaDispatcher); ok {
 				if err := r.submitDeferred(d, write); err != nil {
-					r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
+					r.onDeferredResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
 				}
 				r.mu.Lock()
 				r.dispatching--
-				finish, res, finishErr := r.finishLocked()
+				deliver, finish, res, finishErr := r.finishLocked()
 				r.mu.Unlock()
-				if finish != nil {
-					finish(res, finishErr)
-				}
+				r.deliverTerminal(deliver, finish, res, finishErr)
 				continue
 			}
 		}
@@ -324,19 +427,31 @@ func (r *durableRound) dispatch(writes []roundWrite) {
 		}
 		r.mu.Lock()
 		r.dispatching--
-		finish, res, finishErr := r.finishLocked()
+		deliver, finish, res, finishErr := r.finishLocked()
 		r.mu.Unlock()
-		if finish != nil {
-			finish(res, finishErr)
-		}
+		r.deliverTerminal(deliver, finish, res, finishErr)
 	}
+}
+
+func (r *durableRound) submitLocalRound(d proposalPtrDurabilityDispatcher) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = nil
+			r.onResult(r.local, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errPeerOutcomeUnknown})
+		}
+	}()
+	return d.submitLocalRound(r.workCtx, &r.proposal, r)
 }
 
 func (r *durableRound) submitReplicaRound(d proposalPtrDurabilityDispatcher, write roundWrite) (err error) {
 	defer func() {
 		if recover() != nil {
 			err = nil
-			r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errPeerOutcomeUnknown})
+			if write.mode == roundWriteDeferred {
+				r.onDeferredResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errPeerOutcomeUnknown})
+			} else {
+				r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errPeerOutcomeUnknown})
+			}
 		}
 	}()
 	return d.submitReplicaRound(r.workCtx, write.voter, &r.proposal, r, write.mode)
@@ -346,13 +461,13 @@ func (r *durableRound) submitDeferred(d deferredReplicaDispatcher, write roundWr
 	defer func() {
 		if recover() != nil {
 			err = nil
-			r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errPeerOutcomeUnknown})
+			r.onDeferredResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errPeerOutcomeUnknown})
 		}
 	}()
 	cb := noopDurabilityCompletion
 	if r.progress != nil || r.proofs != nil {
 		voter := write.voter
-		cb = func(c durabilityCompletion) { r.reportProof(voter, c) }
+		cb = func(c durabilityCompletion) { r.onDeferredResult(voter, c) }
 	}
 	return d.submitReplicaDeferred(r.workCtx, write.voter, r.proposal, cb)
 }
@@ -381,6 +496,7 @@ func (r *durableRound) submit(write roundWrite, done func(durabilityCompletion))
 
 func (r *durableRound) onHedge() {
 	r.mu.Lock()
+	r.poolable = false
 	if r.terminal || r.hedgeStopped || r.nextFollower >= len(r.followers) {
 		r.mu.Unlock()
 		return
@@ -392,8 +508,10 @@ func (r *durableRound) onHedge() {
 	r.mu.Unlock()
 	r.dispatch(writeBuf[:])
 }
+
 func (r *durableRound) cancel() {
 	r.mu.Lock()
+	r.poolable = false
 	if r.terminal {
 		r.mu.Unlock()
 		return
@@ -403,12 +521,22 @@ func (r *durableRound) cancel() {
 	r.result.outcome = ch.AppendOutcomeUnknown
 	r.terminal = true
 	r.terminalErr = r.ctx.Err()
-	finish, res, finishErr := r.finishLocked()
+	deliver, finish, res, finishErr := r.finishLocked()
 	r.mu.Unlock()
 	r.dispatch(writes)
-	if finish != nil {
-		finish(res, finishErr)
+	r.deliverTerminal(deliver, finish, res, finishErr)
+}
+
+// onDeferredResult records a trailing follower's exact proof and releases its
+// write reference on the pooled durableRound.
+func (r *durableRound) onDeferredResult(voter ch.NodeID, c durabilityCompletion) {
+	r.reportProof(voter, c)
+	r.mu.Lock()
+	if r.markCompletedLocked(voter) {
+		r.mu.Unlock()
+		return
 	}
+	r.releaseRefLocked()
 }
 
 // onResult validates each distinct voter proof before advancing quorum. Late or
@@ -416,8 +544,12 @@ func (r *durableRound) cancel() {
 func (r *durableRound) onResult(voter ch.NodeID, c durabilityCompletion) {
 	r.reportProof(voter, c)
 	r.mu.Lock()
-	if r.terminal || r.markCompletedLocked(voter) {
+	if r.markCompletedLocked(voter) {
 		r.mu.Unlock()
+		return
+	}
+	if r.terminal {
+		r.releaseRefLocked()
 		return
 	}
 	r.pending--
@@ -479,12 +611,11 @@ func (r *durableRound) onResult(voter ch.NodeID, c durabilityCompletion) {
 			}
 		}
 	}
-	finish, res, finishErr := r.finishLocked()
+	deliver, finish, res, finishErr := r.finishLocked()
 	r.mu.Unlock()
 	r.dispatch(writes)
-	if finish != nil {
-		finish(res, finishErr)
-	}
+	r.deliverTerminal(deliver, finish, res, finishErr)
+	r.releaseRef()
 }
 
 // reportProof forwards only exact durable completions. Unknown, conflicting,
@@ -502,14 +633,17 @@ func (r *durableRound) reportProof(voter ch.NodeID, c durabilityCompletion) {
 
 // finishLocked transfers terminal publication once every planned submission has
 // crossed the dispatcher boundary. Dependency completions may still arrive late.
-func (r *durableRound) finishLocked() (func(durableRoundResult, error), durableRoundResult, error) {
+func (r *durableRound) finishLocked() (bool, func(durableRoundResult, error), durableRoundResult, error) {
 	if !r.terminal || r.delivered || r.starting || r.dispatching != 0 {
-		return nil, durableRoundResult{}, nil
+		return false, nil, durableRoundResult{}, nil
 	}
 	r.delivered = true
 	r.stopHedgeLocked()
 	if r.stopCancel != nil {
-		r.stopCancel()
+		if !r.stopCancel() {
+			r.poolable = false
+		}
+		r.stopCancel = nil
 	}
-	return r.complete, r.result, r.terminalErr
+	return true, r.complete, r.result, r.terminalErr
 }

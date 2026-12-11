@@ -35,7 +35,7 @@ func (n *Node) GetChannelRuntimeMetaFresh(ctx context.Context, id string, typ in
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := withBoundedTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return metadb.ChannelRuntimeMeta{}, err

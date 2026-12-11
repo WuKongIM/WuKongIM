@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"hash/fnv"
 	"io"
 	"strconv"
 	"strings"
@@ -758,9 +757,74 @@ func (f *MessageDBFactory) AppendLeaderBatch(ctx context.Context, items []Append
 	return f.AppendLeaderBatchInto(ctx, items, nil)
 }
 
+const maxPooledLeaderBatchCap = 64
+
+type appendLeaderBatchScratch struct {
+	dbItems    []messagedb.AppendBatchItem
+	acquired   []batchAcquiredStore
+	msgRecords []messagedb.AppendMessageRecord
+	dbResults  []messagedb.AppendBatchResult
+}
+
+var appendLeaderBatchScratchPool = sync.Pool{
+	New: func() any {
+		return &appendLeaderBatchScratch{
+			dbItems:    make([]messagedb.AppendBatchItem, 0, 8),
+			acquired:   make([]batchAcquiredStore, 0, 8),
+			msgRecords: make([]messagedb.AppendMessageRecord, 0, 8),
+			dbResults:  make([]messagedb.AppendBatchResult, 0, 8),
+		}
+	},
+}
+
+func borrowAppendLeaderBatchScratch() *appendLeaderBatchScratch {
+	return appendLeaderBatchScratchPool.Get().(*appendLeaderBatchScratch)
+}
+
+func releaseAppendLeaderBatchScratch(s *appendLeaderBatchScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.dbItems)
+	if cap(s.dbItems) <= maxPooledLeaderBatchCap {
+		s.dbItems = s.dbItems[:0]
+	} else {
+		s.dbItems = make([]messagedb.AppendBatchItem, 0, 8)
+	}
+	clear(s.acquired)
+	if cap(s.acquired) <= maxPooledLeaderBatchCap {
+		s.acquired = s.acquired[:0]
+	} else {
+		s.acquired = make([]batchAcquiredStore, 0, 8)
+	}
+	clear(s.msgRecords)
+	if cap(s.msgRecords) <= maxPooledLeaderBatchCap {
+		s.msgRecords = s.msgRecords[:0]
+	} else {
+		s.msgRecords = make([]messagedb.AppendMessageRecord, 0, 8)
+	}
+	clear(s.dbResults)
+	if cap(s.dbResults) <= maxPooledLeaderBatchCap {
+		s.dbResults = s.dbResults[:0]
+	} else {
+		s.dbResults = make([]messagedb.AppendBatchResult, 0, 8)
+	}
+	appendLeaderBatchScratchPool.Put(s)
+}
+
+func hasPublicationMetadata(records []ch.Record) bool {
+	for i := range records {
+		if len(records[i].PublicationMetadata) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // AppendLeaderBatchInto appends leader records for multiple channels into
-// resultsDst when it has sufficient capacity and packs multi-item message
-// encodings into contiguous immutable slabs.
+// resultsDst when it has sufficient capacity, routing native records directly
+// through structured AppendMessageRecord entries without intermediate binary
+// encode/decode round-trips.
 func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []AppendLeaderBatchItem, resultsDst []AppendLeaderBatchResult) []AppendLeaderBatchResult {
 	var results []AppendLeaderBatchResult
 	if cap(resultsDst) >= len(items) {
@@ -779,51 +843,21 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 		}
 		return results
 	}
-	var (
-		dbItemsStack  [8]messagedb.AppendBatchItem
-		acquiredStack [8]batchAcquiredStore
-		dbItems       []messagedb.AppendBatchItem
-		acquired      []batchAcquiredStore
-	)
-	if len(items) <= len(dbItemsStack) {
-		dbItems = dbItemsStack[:0]
-		acquired = acquiredStack[:0]
-	} else {
-		dbItems = make([]messagedb.AppendBatchItem, 0, len(items))
-		acquired = make([]batchAcquiredStore, 0, len(items))
-	}
+	scratch := borrowAppendLeaderBatchScratch()
+	dbItems := scratch.dbItems[:0]
+	acquired := scratch.acquired[:0]
+	msgRecords := scratch.msgRecords[:0]
 	defer func() {
 		for _, item := range acquired {
 			if err := mapMessageDBAdapterError(item.store.Close()); err != nil && results[item.index].Err == nil {
 				results[item.index].Err = err
 			}
 		}
+		scratch.dbItems = dbItems
+		scratch.acquired = acquired
+		scratch.msgRecords = msgRecords
+		releaseAppendLeaderBatchScratch(scratch)
 	}()
-	// Pack encoded record headers into a stack array when small (StoreAppendBatch
-	// never retains the Records slice past return), and pack multi-channel
-	// payloads into one contiguous immutable payload slab (never pooled, so
-	// canceled callers cannot alias async commits).
-	var (
-		recordsStack [8]channel.Record
-		recordsSlab  []channel.Record
-		payloadSlab  []byte
-		useRecSlab   bool
-	)
-	if len(items) > 1 {
-		totalRecords, totalPayload := estimateBatchMessageDBEncoding(items)
-		useRecSlab = true
-		if totalRecords <= len(recordsStack) {
-			recordsSlab = recordsStack[:0]
-		} else {
-			recordsSlab = make([]channel.Record, 0, totalRecords)
-		}
-		if totalPayload > 0 {
-			payloadSlab = make([]byte, 0, totalPayload)
-		}
-	} else if len(items[0].Request.Records) <= len(recordsStack) {
-		useRecSlab = true
-		recordsSlab = recordsStack[:0]
-	}
 	for i, item := range items {
 		if !item.Request.Class.Valid() {
 			results[i].Err = ch.ErrInvalidConfig
@@ -831,18 +865,43 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 			continue
 		}
 		var (
-			records []channel.Record
-			err     error
+			records  []channel.Record
+			messages []messagedb.AppendMessageRecord
+			err      error
 		)
-		if useRecSlab {
-			records, recordsSlab, payloadSlab, err = encodeRecordsForMessageDBIntoSlab(item.ChannelID, item.Request.Records, recordsSlab, payloadSlab)
-		} else {
-			records, err = encodeRecordsForMessageDB(item.ChannelID, item.Request.Records)
-		}
-		if err != nil {
-			results[i].Err = err
-			results[i].Outcome = AppendOutcomeDefinitelyNotWritten
-			continue
+		if len(item.Request.Records) > 0 {
+			if hasPublicationMetadata(item.Request.Records) {
+				records, err = encodeRecordsForMessageDB(item.ChannelID, item.Request.Records)
+				if err != nil {
+					results[i].Err = err
+					results[i].Outcome = AppendOutcomeDefinitelyNotWritten
+					continue
+				}
+			} else {
+				recStart := len(msgRecords)
+				for j := range item.Request.Records {
+					record := &item.Request.Records[j]
+					msgRecords = append(msgRecords, messagedb.AppendMessageRecord{
+						Message: channel.Message{
+							MessageID:         record.ID,
+							MessageSeq:        record.Index,
+							Framer:            frame.Framer{SyncOnce: record.SyncOnce, RedDot: record.RedDot},
+							Setting:           frame.Setting(record.Setting),
+							Expire:            record.Expire,
+							ChannelID:         item.ChannelID.ID,
+							ChannelType:       item.ChannelID.Type,
+							FromUID:           record.FromUID,
+							ClientMsgNo:       record.ClientMsgNo,
+							ServerTimestampMS: record.ServerTimestampMS,
+							Payload:           record.Payload,
+						},
+						Epoch:     record.Epoch,
+						SizeBytes: dbCompatibleMessageEncodedSize(item.ChannelID.ID, record),
+					})
+				}
+				recEnd := len(msgRecords)
+				messages = msgRecords[recStart:recEnd:recEnd]
+			}
 		}
 		dbStore, err := f.engine.ForChannel(channel.ChannelKey(item.ChannelKey), channel.ChannelID{ID: item.ChannelID.ID, Type: item.ChannelID.Type})
 		if err != nil {
@@ -854,6 +913,7 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 			CommitObservation:         item.Request.CommitObservation,
 			Store:                     dbStore,
 			Records:                   records,
+			Messages:                  messages,
 			Class:                     messageDBAppendBatchClass(item.Request.Class),
 			Committed:                 item.Request.Committed,
 			ServerAllocatedMessageIDs: item.Request.ServerAllocatedMessageIDs,
@@ -864,7 +924,8 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 		})
 		acquired = append(acquired, batchAcquiredStore{index: i, store: dbStore})
 	}
-	dbResults := messagedb.StoreAppendBatch(ctx, dbItems)
+	dbResults := messagedb.StoreAppendBatchInto(ctx, dbItems, scratch.dbResults[:0])
+	scratch.dbResults = dbResults
 	if len(dbResults) != len(acquired) {
 		for _, item := range acquired {
 			results[item.index].Err = ch.ErrInvalidConfig
@@ -2122,10 +2183,30 @@ func readSizedBytes(payload []byte, pos int) ([]byte, int, error) {
 	return payload[pos : pos+size], pos + size, nil
 }
 
+const (
+	fnv64aOffset uint64 = 14695981039346656037
+	fnv64aPrime  uint64 = 1099511628211
+)
+
 func hashPayload(payload []byte) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write(payload)
-	return h.Sum64()
+	hash := fnv64aOffset
+	i := 0
+	for n := len(payload) - 7; i < n; i += 8 {
+		_ = payload[i+7]
+		hash = (hash ^ uint64(payload[i])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+1])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+2])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+3])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+4])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+5])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+6])) * fnv64aPrime
+		hash = (hash ^ uint64(payload[i+7])) * fnv64aPrime
+	}
+	for ; i < len(payload); i++ {
+		hash ^= uint64(payload[i])
+		hash *= fnv64aPrime
+	}
+	return hash
 }
 
 // readIndexedCommitted preserves the caller's committed and retention bounds.

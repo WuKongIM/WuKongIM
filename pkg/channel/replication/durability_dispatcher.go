@@ -62,6 +62,10 @@ type localDurabilitySubmitter interface {
 	submitLocal(context.Context, durableProposal, func(durabilityCompletion)) error
 }
 
+type localRoundSubmitter interface {
+	submitLocalRound(context.Context, *durableProposal, *durableRound) error
+}
+
 // followerRepairSink synchronously transfers one exact gap to a lifecycle
 // owner. Implementations must coalesce by Channel/follower within fixed
 // membership bounds and must not block the peer completion owner.
@@ -149,7 +153,22 @@ func (d *batchingDurabilityDispatcher) submitReplicaDeferred(ctx context.Context
 }
 
 type proposalPtrDurabilityDispatcher interface {
+	submitLocalRound(ctx context.Context, proposal *durableProposal, round *durableRound) error
 	submitReplicaRound(ctx context.Context, follower ch.NodeID, proposal *durableProposal, round *durableRound, mode roundWriteMode) error
+}
+
+func (d *batchingDurabilityDispatcher) submitLocalRound(ctx context.Context, proposal *durableProposal, round *durableRound) error {
+	if d == nil || d.ownerContext == nil || d.local == nil || proposal == nil || round == nil {
+		return ch.ErrInvalidConfig
+	}
+	if err := d.ownerContext.Err(); err != nil {
+		return err
+	}
+	localCtx := rpctrace.Copy(d.ownerContext, ctx)
+	if lr, ok := d.local.(localRoundSubmitter); ok {
+		return lr.submitLocalRound(localCtx, proposal, round)
+	}
+	return d.local.submitLocal(localCtx, *proposal, func(c durabilityCompletion) { round.onResult(round.local, c) })
 }
 
 // replicaFinishCallback pools the ReplicateResult callback closure passed to
@@ -267,7 +286,7 @@ func (cb *replicaFinishCallback) handle(result ReplicateResult, err error) {
 	peerPhase.End(rpctrace.ResultFor(comp.err))
 	if round != nil {
 		if deferred {
-			round.reportProof(follower, comp)
+			round.onDeferredResult(follower, comp)
 		} else {
 			round.onResult(follower, comp)
 		}
