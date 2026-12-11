@@ -100,9 +100,9 @@ func (s *ClusterState) Normalize() {
 	})
 }
 
-// isNormalized reports whether s already satisfies every deterministic default
+// IsNormalized reports whether s already satisfies every deterministic default
 // and ordering applied by Normalize without allocating or mutating s.
-func (s ClusterState) isNormalized() bool {
+func (s ClusterState) IsNormalized() bool {
 	if s.UpdatedAt.Location() != time.UTC {
 		return false
 	}

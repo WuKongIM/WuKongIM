@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"sync"
 	"time"
 )
 
@@ -32,8 +33,10 @@ type checksumClusterState struct {
 
 // Encode returns normalized canonical JSON with a CRC32C checksum.
 func Encode(st ClusterState) ([]byte, error) {
-	st = st.Clone()
-	st.Normalize()
+	if !st.IsNormalized() {
+		st = st.Clone()
+		st.Normalize()
+	}
 	if err := st.Validate(); err != nil {
 		return nil, err
 	}
@@ -85,18 +88,94 @@ func Decode(data []byte) (ClusterState, error) {
 
 var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 
+const checksumHexDigits = "0123456789abcdef"
+
+// trailingNewlineCRC32Writer hashes streamed json.Encoder output while stripping
+// the single trailing newline appended by Encode so the digest matches
+// crc32.Checksum(json.Marshal(...), castagnoliTable) with zero output buffer copy.
+type trailingNewlineCRC32Writer struct {
+	sum        uint32
+	hasPending bool
+	pending    byte
+}
+
+func (w *trailingNewlineCRC32Writer) reset() {
+	w.sum = 0
+	w.hasPending = false
+	w.pending = 0
+}
+
+func (w *trailingNewlineCRC32Writer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.hasPending {
+		var b [1]byte
+		b[0] = w.pending
+		w.sum = crc32.Update(w.sum, castagnoliTable, b[:])
+	}
+	if len(p) > 1 {
+		w.sum = crc32.Update(w.sum, castagnoliTable, p[:len(p)-1])
+	}
+	w.pending = p[len(p)-1]
+	w.hasPending = true
+	return len(p), nil
+}
+
+func (w *trailingNewlineCRC32Writer) finalize() uint32 {
+	if w.hasPending && w.pending != '\n' {
+		var b [1]byte
+		b[0] = w.pending
+		w.sum = crc32.Update(w.sum, castagnoliTable, b[:])
+	}
+	return w.sum
+}
+
+type checksumEncoder struct {
+	w       trailingNewlineCRC32Writer
+	enc     *json.Encoder
+	view    checksumClusterState
+	viewAny any
+}
+
+var checksumEncoderPool = sync.Pool{
+	New: func() any {
+		ce := &checksumEncoder{}
+		ce.enc = json.NewEncoder(&ce.w)
+		ce.viewAny = &ce.view
+		return ce
+	},
+}
+
+func formatCRC32C(sum uint32) string {
+	var buf [15]byte
+	copy(buf[:7], "crc32c:")
+	for i := range 8 {
+		buf[7+i] = checksumHexDigits[(sum>>(28-4*i))&0x0f]
+	}
+	return string(buf[:])
+}
+
 // Checksum returns the CRC32C Castagnoli checksum over canonical JSON without checksum.
 func Checksum(st ClusterState) (string, error) {
-	if !st.isNormalized() {
+	if !st.IsNormalized() {
 		st = st.Clone()
 		st.Normalize()
 	}
 	st.Checksum = ""
-	payload, err := json.Marshal(checksumView(st))
+	ce := checksumEncoderPool.Get().(*checksumEncoder)
+	ce.w.reset()
+	ce.view = checksumView(st)
+	err := ce.enc.Encode(ce.viewAny)
+	sum := ce.w.finalize()
+	// Clear references before returning to pool so old states remain GC-eligible.
+	ce.view = checksumClusterState{}
 	if err != nil {
+		// Do not reuse a json.Encoder after an encode error because Encoder caches err.
 		return "", err
 	}
-	return fmt.Sprintf("crc32c:%08x", crc32.Checksum(payload, castagnoliTable)), nil
+	checksumEncoderPool.Put(ce)
+	return formatCRC32C(sum), nil
 }
 
 func checksumView(st ClusterState) checksumClusterState {

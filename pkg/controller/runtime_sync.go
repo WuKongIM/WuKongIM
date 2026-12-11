@@ -21,7 +21,7 @@ func (r *Runtime) newStateSyncServer() *cv2sync.Server {
 			if sm == nil {
 				return false
 			}
-			return sm.Snapshot(context.Background()).Revision != 0
+			return sm.Metadata().Revision != 0
 		},
 		Snapshot: func(ctx context.Context) (state.ClusterState, error) {
 			r.mu.RLock()

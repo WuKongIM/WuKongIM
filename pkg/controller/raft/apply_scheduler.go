@@ -17,6 +17,10 @@ type batchApplier interface {
 	ApplyBatch(context.Context, []fsm.AppliedCommand) (fsm.BatchApplyResult, error)
 }
 
+type batchResultsApplier interface {
+	ApplyBatchNoFinalState(context.Context, []fsm.AppliedCommand) ([]fsm.ApplyResult, error)
+}
+
 type snapshotRestorer interface {
 	Restore(context.Context, state.ClusterState) error
 }
@@ -199,14 +203,24 @@ func (s *applyScheduler) applyEntries(ctx context.Context, entries []raftpb.Entr
 		if len(batch) == 0 {
 			return nil
 		}
-		result, err := s.applier.ApplyBatch(ctx, batch)
+		var (
+			results []fsm.ApplyResult
+			err     error
+		)
+		if fast, ok := s.applier.(batchResultsApplier); ok {
+			results, err = fast.ApplyBatchNoFinalState(ctx, batch)
+		} else {
+			var batchResult fsm.BatchApplyResult
+			batchResult, err = s.applier.ApplyBatch(ctx, batch)
+			results = batchResult.Results
+		}
 		if err != nil {
 			return err
 		}
-		if len(result.Results) != len(batch) {
-			return fmt.Errorf("controller/raft: apply result count %d does not match command count %d", len(result.Results), len(batch))
+		if len(results) != len(batch) {
+			return fmt.Errorf("controller/raft: apply result count %d does not match command count %d", len(results), len(batch))
 		}
-		transitions := collectTaskTransitions(result.Results)
+		transitions := collectTaskTransitions(results)
 		last := indexes[len(indexes)-1]
 		if err := s.marker.MarkAppliedBatch(ctx, last); err != nil {
 			return err
@@ -215,7 +229,7 @@ func (s *applyScheduler) applyEntries(ctx context.Context, entries []raftpb.Entr
 			return err
 		}
 		s.notifyTaskTransitions(transitions)
-		for i, applyResult := range result.Results {
+		for i, applyResult := range results {
 			var proposalErr error
 			if applyResult.Rejected {
 				proposalErr = ProposalRejectedError{Index: indexes[i], Reason: applyResult.Reason}

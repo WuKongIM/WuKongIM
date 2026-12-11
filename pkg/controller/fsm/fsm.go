@@ -211,6 +211,31 @@ func (sm *StateMachine) Restore(ctx context.Context, st state.ClusterState) erro
 	return nil
 }
 
+// StateMetadata summarizes the latest published Controller state without
+// cloning ClusterState slices or Presence state.
+type StateMetadata struct {
+	// Revision is the latest published logical cluster-state revision.
+	Revision uint64
+	// AppliedRaftIndex is the latest published durable Raft applied index.
+	AppliedRaftIndex uint64
+	// SlotCount is the number of materialized physical slots in the state.
+	SlotCount int
+	// Checksum is the canonical CRC32C checksum of the latest published state.
+	Checksum string
+}
+
+// Metadata returns lightweight summary metadata for the latest published state.
+func (sm *StateMachine) Metadata() StateMetadata {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return StateMetadata{
+		Revision:         sm.state.Revision,
+		AppliedRaftIndex: sm.state.AppliedRaftIndex,
+		SlotCount:        len(sm.state.Slots),
+		Checksum:         sm.state.Checksum,
+	}
+}
+
 // Snapshot returns a deep copy of the latest published state.
 func (sm *StateMachine) Snapshot(ctx context.Context) state.ClusterState {
 	_ = ctx
@@ -230,28 +255,50 @@ func (sm *StateMachine) IsDegraded() bool {
 //
 // Use ApplyBatch when the caller needs task transition audit facts.
 func (sm *StateMachine) Apply(ctx context.Context, raftIndex uint64, cmd command.Command) (ApplyResult, error) {
-	result, err := sm.ApplyBatch(ctx, []AppliedCommand{{Index: raftIndex, Command: cmd}})
+	results, err := sm.ApplyBatchNoFinalState(ctx, []AppliedCommand{{Index: raftIndex, Command: cmd}})
 	if err != nil {
-		if len(result.Results) > 0 {
-			return result.Results[0], err
+		if len(results) > 0 {
+			return results[0], err
 		}
 		return ApplyResult{}, err
 	}
-	if len(result.Results) == 0 {
+	if len(results) == 0 {
 		return ApplyResult{}, nil
 	}
-	single := result.Results[0]
+	single := results[0]
 	single.TaskTransitions = nil
 	return single, nil
 }
 
 // ApplyBatch applies committed Raft commands and saves the final state once before publishing it.
 func (sm *StateMachine) ApplyBatch(ctx context.Context, entries []AppliedCommand) (BatchApplyResult, error) {
+	return sm.applyBatch(ctx, entries, true)
+}
+
+// ApplyBatchNoFinalState applies committed Raft commands identically to
+// ApplyBatch without cloning the resulting ClusterState for callers that only
+// consume per-command ApplyResult records (such as the Controller Raft apply loop).
+func (sm *StateMachine) ApplyBatchNoFinalState(ctx context.Context, entries []AppliedCommand) ([]ApplyResult, error) {
+	out, err := sm.applyBatch(ctx, entries, false)
+	return out.Results, err
+}
+
+func (sm *StateMachine) applyBatch(ctx context.Context, entries []AppliedCommand, includeFinalState bool) (BatchApplyResult, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
 	hadRevision := sm.state.Revision != 0
-	next := sm.state.Clone()
+	healthOnly := hadRevision && sm.state.IsNormalized() && isHealthOnlyBatch(entries, sm.state.AppliedRaftIndex)
+	var next state.ClusterState
+	if healthOnly {
+		// Health reports only mutate NodeHealthReports, AppliedRaftIndex, and
+		// Checksum. Copy only NodeHealthReports and keep all other slices/Presence
+		// shared read-only so Checksum/save failures leave sm.state untouched.
+		next = sm.state
+		next.NodeHealthReports = cloneNodeHealthReports(sm.state.NodeHealthReports)
+	} else {
+		next = sm.state.Clone()
+	}
 	out := BatchApplyResult{Results: make([]ApplyResult, 0, len(entries))}
 
 	for _, entry := range entries {
@@ -265,7 +312,12 @@ func (sm *StateMachine) ApplyBatch(ctx context.Context, entries []AppliedCommand
 			continue
 		}
 
-		result := sm.applyMutation(&next, entry.Index, entry.Term, entry.Command)
+		var result ApplyResult
+		if healthOnly {
+			result = sm.applyReportNodeHealthFast(&next, entry.Index, entry.Command)
+		} else {
+			result = sm.applyMutation(&next, entry.Index, entry.Term, entry.Command)
+		}
 		if next.Revision != 0 && entry.Index > next.AppliedRaftIndex {
 			next.AppliedRaftIndex = entry.Index
 		}
@@ -281,7 +333,9 @@ func (sm *StateMachine) ApplyBatch(ctx context.Context, entries []AppliedCommand
 	}
 
 	if next.Revision == 0 {
-		out.FinalState = next
+		if includeFinalState {
+			out.FinalState = next
+		}
 		return out, nil
 	}
 	checksum, err := state.Checksum(next)
@@ -298,6 +352,32 @@ func (sm *StateMachine) ApplyBatch(ctx context.Context, entries []AppliedCommand
 	}
 	sm.state = next
 	sm.degraded = false
-	out.FinalState = next.Clone()
+	if includeFinalState {
+		out.FinalState = next.Clone()
+	}
 	return out, nil
+}
+
+func isHealthOnlyBatch(entries []AppliedCommand, appliedIndex uint64) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	for i := range entries {
+		if entries[i].Index <= appliedIndex {
+			continue
+		}
+		if entries[i].Command.Kind != command.KindReportNodeHealth {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneNodeHealthReports(in []state.NodeHealthReport) []state.NodeHealthReport {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]state.NodeHealthReport, len(in))
+	copy(out, in)
+	return out
 }

@@ -1017,7 +1017,7 @@ func (g *slot) processReadyWithBatch(ctx context.Context, transport Transport, b
 	}
 	if batchTx != nil {
 		if len(network) > 0 {
-			batchTx.envelopes = appendWrappedMessagesWithPayloadMode(batchTx.envelopes, g.id, network, true)
+			batchTx.envelopes = appendWrappedMessagesWithPayloadMode(batchTx.envelopes, g.id, network, !transportOwnsReadyMessagePayloads(transport))
 		}
 	} else {
 		g.sendReadyMessages(ctx, network, transport)
@@ -2620,7 +2620,7 @@ func appendWrappedMessagesWithPayloadMode(out []Envelope, slotID SlotID, message
 
 func cloneMessage(msg raftpb.Message, clonePayloads bool) raftpb.Message {
 	cloned := msg
-	if len(msg.Context) > 0 {
+	if len(msg.Context) > 0 && (clonePayloads || (msg.Type != raftpb.MsgHeartbeat && msg.Type != raftpb.MsgHeartbeatResp)) {
 		cloned.Context = append([]byte(nil), msg.Context...)
 	}
 	if len(msg.Entries) > 0 {

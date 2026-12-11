@@ -9,7 +9,7 @@ import (
 
 // Validate checks whether the cluster state satisfies durable Controller invariants.
 func (s ClusterState) Validate() error {
-	if !s.isNormalized() {
+	if !s.IsNormalized() {
 		s = s.Clone()
 		s.Normalize()
 	}
