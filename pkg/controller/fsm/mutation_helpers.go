@@ -49,15 +49,19 @@ func upsertNodeHealthReport(st *state.ClusterState, report state.NodeHealthRepor
 }
 
 func equivalentNodeHealthReports(a, b []state.NodeHealthReport) bool {
-	left := append([]state.NodeHealthReport(nil), a...)
-	right := append([]state.NodeHealthReport(nil), b...)
-	for i := range left {
-		left[i].AppliedRaftIndex = 0
+	if len(a) != len(b) {
+		return false
 	}
-	for i := range right {
-		right[i].AppliedRaftIndex = 0
+	for i := range a {
+		left := a[i]
+		right := b[i]
+		left.AppliedRaftIndex = 0
+		right.AppliedRaftIndex = 0
+		if left != right {
+			return false
+		}
 	}
-	return reflect.DeepEqual(left, right)
+	return true
 }
 
 func equivalentInit(current state.ClusterState, initial state.ClusterState) bool {

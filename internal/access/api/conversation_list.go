@@ -9,6 +9,7 @@ import (
 	"time"
 
 	conversationusecase "github.com/WuKongIM/WuKongIM/internal/usecase/conversation"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/gin-gonic/gin"
 )
 
@@ -101,7 +102,9 @@ func (s *Server) handleConversationList(c *gin.Context) {
 		s.observeConversationList(ConversationListObservation{Result: "invalid_request", Duration: time.Since(start)})
 		return
 	}
-	result, err := s.conversations.List(c.Request.Context(), conversationusecase.ListRequest{
+	lease, reqCtx := readpool.WithContext(c.Request.Context())
+	defer lease.Release()
+	result, err := s.conversations.List(reqCtx, conversationusecase.ListRequest{
 		UID:               req.UID,
 		Cursor:            cursor.toUsecase(),
 		Limit:             req.Limit,

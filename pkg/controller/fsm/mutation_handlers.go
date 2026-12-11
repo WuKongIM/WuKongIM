@@ -435,17 +435,17 @@ func (sm *StateMachine) applyReportNodeHealth(next *state.ClusterState, raftInde
 	if next.Revision == 0 || cmd.NodeHealth == nil {
 		return reject(ReasonInvalidCommand)
 	}
-	before := next.Clone()
+	beforeReports := append([]state.NodeHealthReport(nil), next.NodeHealthReports...)
 	report := *cmd.NodeHealth
 	report.AppliedRaftIndex = raftIndex
 	upsertNodeHealthReport(next, report)
 	next.Normalize()
 	if err := next.Validate(); err != nil {
-		*next = before
+		next.NodeHealthReports = beforeReports
 		return reject(ReasonInvalidState)
 	}
-	if equivalentNodeHealthReports(before.NodeHealthReports, next.NodeHealthReports) {
-		next.NodeHealthReports = append([]state.NodeHealthReport(nil), before.NodeHealthReports...)
+	if equivalentNodeHealthReports(beforeReports, next.NodeHealthReports) {
+		next.NodeHealthReports = beforeReports
 		return noop(ReasonNoChange)
 	}
 	return ApplyResult{Updated: true}

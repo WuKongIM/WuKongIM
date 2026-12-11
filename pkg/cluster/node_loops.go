@@ -449,11 +449,40 @@ func (n *Node) preferredLeaderIntentGuard(intent tasks.PreferredLeaderIntent) (m
 
 func newPreferredLeaderIntentGeneration(snapshot control.Snapshot) *preferredLeaderIntentGeneration {
 	ctx, cancel := context.WithCancel(context.Background())
+	var slots []control.SlotAssignment
+	if len(snapshot.Slots) > 0 {
+		slots = make([]control.SlotAssignment, len(snapshot.Slots))
+		totalPeers := 0
+		for i := range snapshot.Slots {
+			totalPeers += len(snapshot.Slots[i].DesiredPeers)
+		}
+		var peersSlab []uint64
+		if totalPeers > 0 {
+			peersSlab = make([]uint64, totalPeers)
+		}
+		off := 0
+		for i, assignment := range snapshot.Slots {
+			var peers []uint64
+			if len(assignment.DesiredPeers) > 0 {
+				n := copy(peersSlab[off:], assignment.DesiredPeers)
+				peers = peersSlab[off : off+n : off+n]
+				off += n
+			}
+			slots[i] = control.SlotAssignment{
+				SlotID:          assignment.SlotID,
+				DesiredPeers:    peers,
+				ConfigEpoch:     assignment.ConfigEpoch,
+				PreferredLeader: assignment.PreferredLeader,
+			}
+		}
+	}
 	return &preferredLeaderIntentGeneration{
 		ctx:      ctx,
 		cancel:   cancel,
 		current:  true,
-		snapshot: snapshot.Clone(),
+		revision: snapshot.Revision,
+		hasTasks: len(snapshot.Tasks) != 0,
+		slots:    slots,
 	}
 }
 
@@ -488,11 +517,10 @@ func (g *preferredLeaderIntentGeneration) matches(intent tasks.PreferredLeaderIn
 	if !g.current || g.ctx == nil || g.ctx.Err() != nil {
 		return false
 	}
-	snapshot := g.snapshot
-	if snapshot.Revision != intent.Revision || len(snapshot.Tasks) != 0 {
+	if g.revision != intent.Revision || g.hasTasks {
 		return false
 	}
-	for _, assignment := range snapshot.Slots {
+	for _, assignment := range g.slots {
 		if assignment.SlotID != intent.SlotID {
 			continue
 		}

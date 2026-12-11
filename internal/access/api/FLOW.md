@@ -93,8 +93,9 @@ bench or debug request
   no unresolved array. The former `/conversation/retry` route is removed.
 - Conversation-list and legacy `/conversation/sync` requests decode small
   ASCII JSON bodies via a bounded pooled parser with strict `encoding/json`
-  fallback, and serialize conversation and `/channel/messagesync` results
-  directly into exact power-of-two pooled JSON buffers (`32 KiB`–`2 MiB`
+  fallback, attach a request-scoped `readpool.Lease` (released only after
+  synchronous write), and serialize conversation and `/channel/messagesync`
+  results directly into exact power-of-two pooled JSON buffers (`32 KiB`–`2 MiB`
   retained) synchronously through the existing response writer/restore fence,
   borrowing usecase-owned immutable payloads without intermediate DTO/payload
   copies or retaining buffers after `Write`.

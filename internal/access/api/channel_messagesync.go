@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	messageusecase "github.com/WuKongIM/WuKongIM/internal/usecase/message"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/gin-gonic/gin"
 )
 
@@ -55,7 +56,9 @@ func (s *Server) handleChannelMessageSync(c *gin.Context) {
 		writeJSONError(c, "message usecase not configured")
 		return
 	}
-	result, err := s.messages.SyncChannelMessages(c.Request.Context(), messageusecase.SyncChannelMessagesQuery{
+	lease, reqCtx := readpool.WithContext(c.Request.Context())
+	defer lease.Release()
+	result, err := s.messages.SyncChannelMessages(reqCtx, messageusecase.SyncChannelMessagesQuery{
 		LoginUID:         req.LoginUID,
 		ChannelID:        req.ChannelID,
 		ChannelType:      req.ChannelType,
@@ -111,7 +114,9 @@ func (s *Server) handleChannelMessageSyncBatch(c *gin.Context) {
 			EventSummaryMode: item.EventSummaryMode,
 		}
 	}
-	result, err := s.messages.SyncChannelMessagesBatch(c.Request.Context(), query)
+	lease, reqCtx := readpool.WithContext(c.Request.Context())
+	defer lease.Release()
+	result, err := s.messages.SyncChannelMessagesBatch(reqCtx, query)
 	if err != nil {
 		writeJSONError(c, err.Error())
 		return

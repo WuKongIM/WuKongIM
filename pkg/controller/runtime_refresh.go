@@ -95,22 +95,28 @@ func (r *Runtime) publishIfChanged(ctx context.Context, revision uint64) error {
 	if currentChecksum == st.Checksum {
 		return nil
 	}
-	return r.publishState(st)
+	return r.publishOwnedState(st)
 }
 
 func (r *Runtime) publishFromState(ctx context.Context) error {
 	st := r.sm.Snapshot(ctx)
-	return r.publishState(st)
+	return r.publishOwnedState(st)
 }
 
 func (r *Runtime) publishState(st ClusterState) error {
 	if err := st.Validate(); err != nil {
 		return err
 	}
-	clone := st.Clone()
+	return r.publishOwnedState(st.Clone())
+}
+
+func (r *Runtime) publishOwnedState(owned ClusterState) error {
+	if err := owned.Validate(); err != nil {
+		return err
+	}
 	r.mu.Lock()
-	r.state = clone.Clone()
-	publishLatestStateEvent(r.watch, clone)
+	r.state = owned
+	publishLatestStateEvent(r.watch, owned)
 	r.mu.Unlock()
 	return nil
 }

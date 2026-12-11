@@ -8,6 +8,7 @@ import (
 	messageusecase "github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/gin-gonic/gin"
 )
 
@@ -53,7 +54,9 @@ func (s *Server) handleConversationSyncLegacy(c *gin.Context) {
 		writeJSONError(c, "legacy conversation sync usecase not configured")
 		return
 	}
-	result, err := syncer.SyncLegacy(c.Request.Context(), conversationusecase.LegacySyncRequest{
+	lease, reqCtx := readpool.WithContext(c.Request.Context())
+	defer lease.Release()
+	result, err := syncer.SyncLegacy(reqCtx, conversationusecase.LegacySyncRequest{
 		UID:                   req.UID,
 		Version:               req.Version,
 		ClientLastMessageSeqs: parseLegacyConversationCursors(req.UID, req.LastMessageSeqs),

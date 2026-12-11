@@ -4,12 +4,11 @@ import (
 	"strings"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
 
 const (
 	rpcDecodeByteSlabInitSize = 512
-	rpcDecodeByteSlabSize     = 4096
-	rpcDecodeByteSlabMaxItem  = 1024
 
 	rpcDecodeStringChunkSize    = 4096
 	rpcDecodeStringChunkMaxItem = 1024
@@ -28,9 +27,7 @@ type rpcStringRef struct {
 // and 3-index full-slice expressions so caller mutations and appends stay
 // completely isolated.
 type rpcDecodeArena struct {
-	byteBuf     []byte
-	bytePos     int
-	byteNextCap int
+	bytes readpool.Arena
 
 	msgSlab []ch.Message
 	msgPos  int
@@ -96,35 +93,12 @@ func (a *rpcDecodeArena) allocMessages(count int) []ch.Message {
 	return a.msgSlab[start:end:end]
 }
 
+func (a *rpcDecodeArena) initBytes(lease *readpool.Lease) {
+	a.bytes = readpool.NewArena(lease, rpcDecodeByteSlabInitSize)
+}
+
 func (a *rpcDecodeArena) copyBytes(src []byte) []byte {
-	if len(src) == 0 {
-		return nil
-	}
-	if len(src) > rpcDecodeByteSlabMaxItem {
-		out := make([]byte, len(src))
-		copy(out, src)
-		return out
-	}
-	if len(a.byteBuf)-a.bytePos < len(src) {
-		capSize := a.byteNextCap
-		if capSize < rpcDecodeByteSlabInitSize {
-			capSize = rpcDecodeByteSlabInitSize
-		}
-		if capSize < len(src) {
-			capSize = len(src)
-		}
-		if capSize > rpcDecodeByteSlabSize {
-			capSize = rpcDecodeByteSlabSize
-		}
-		a.byteBuf = make([]byte, capSize)
-		a.bytePos = 0
-		a.byteNextCap = min(capSize*2, rpcDecodeByteSlabSize)
-	}
-	start := a.bytePos
-	end := start + len(src)
-	copy(a.byteBuf[start:end], src)
-	a.bytePos = end
-	return a.byteBuf[start:end:end]
+	return a.bytes.CopyBytes(src)
 }
 
 func (a *rpcDecodeArena) matchSender(raw []byte) string {

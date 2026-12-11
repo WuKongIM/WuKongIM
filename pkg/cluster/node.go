@@ -245,8 +245,12 @@ type preferredLeaderIntentGeneration struct {
 	cancel context.CancelFunc
 	// current reports whether guarded actions may still execute.
 	current bool
-	// snapshot is the immutable applied Controller intent for exact matching.
-	snapshot control.Snapshot
+	// revision, hasTasks, and slots hold only the immutable Controller intent
+	// fields required for exact matching without cloning unrelated Snapshot
+	// sections such as PresenceState.
+	revision uint64
+	hasTasks bool
+	slots    []control.SlotAssignment
 }
 
 // New validates cfg, records format identity for a fresh directory, and creates a node.

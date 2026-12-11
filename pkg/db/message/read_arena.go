@@ -1,18 +1,19 @@
 package message
 
 import (
+	"context"
 	"strings"
 	"sync"
+
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
 
 const (
 	// messageReadByteSlabInitSize starts small so short scans (1-10 small rows)
 	// never over-allocate while growing geometrically up to 4 KiB on wide pages.
 	messageReadByteSlabInitSize = 256
-	// messageReadByteSlabSize caps each shared payload slab so retaining one
-	// small message from a large page never pins more than 4 KiB of slack.
-	messageReadByteSlabSize    = 4096
-	messageReadByteSlabMaxItem = 1024
+	// messageReadByteSlabSize caps each shared heap payload slab when unleased.
+	messageReadByteSlabSize = 4096
 
 	// messageReadStringChunkSize caps each safe pure-Go string chunk.
 	messageReadStringChunkSize    = 4096
@@ -21,44 +22,22 @@ const (
 	persistedBatchResolvedPoolMaxCap = 256
 )
 
-// readByteArena amortizes small owned byte-slice copies across a scan or batch
-// using geometrically growing slabs capped at 4 KiB and 3-index full-slice
-// expressions so append on any returned slice never mutates adjacent messages.
+// readByteArena amortizes owned byte-slice copies across a scan or batch,
+// delegating to a request-scoped readpool.Lease when attached to ctx and
+// falling back to bounded 4 KiB heap slabs otherwise. Every returned slice
+// uses a 3-index full-slice expression so append never mutates adjacent rows.
 type readByteArena struct {
-	buf     []byte
-	pos     int
-	nextCap int
+	readpool.Arena
+}
+
+func newReadByteArena(ctx context.Context, initCap int) readByteArena {
+	return readByteArena{
+		Arena: readpool.NewArena(readpool.FromContext(ctx), initCap),
+	}
 }
 
 func (a *readByteArena) copyBytes(src []byte) []byte {
-	if len(src) == 0 {
-		return nil
-	}
-	if len(src) > messageReadByteSlabMaxItem {
-		out := make([]byte, len(src))
-		copy(out, src)
-		return out
-	}
-	if len(a.buf)-a.pos < len(src) {
-		capSize := a.nextCap
-		if capSize < messageReadByteSlabInitSize {
-			capSize = messageReadByteSlabInitSize
-		}
-		if capSize < len(src) {
-			capSize = len(src)
-		}
-		if capSize > messageReadByteSlabSize {
-			capSize = messageReadByteSlabSize
-		}
-		a.buf = make([]byte, capSize)
-		a.pos = 0
-		a.nextCap = min(capSize*2, messageReadByteSlabSize)
-	}
-	start := a.pos
-	end := start + len(src)
-	copy(a.buf[start:end], src)
-	a.pos = end
-	return a.buf[start:end:end]
+	return a.CopyBytes(src)
 }
 
 // senderCache is a stack-allocated 4-slot ring of recent FromUID values that

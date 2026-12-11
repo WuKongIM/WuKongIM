@@ -52,7 +52,15 @@ func SnapshotFromControllerWithHealthTTL(st controller.ClusterState, healthTTL t
 	if err := st.Validate(); err != nil {
 		return Snapshot{}, err
 	}
-	st = st.Clone()
+	return snapshotFromOwnedControllerStateWithHealthTTL(st.Clone(), healthTTL)
+}
+
+// snapshotFromOwnedControllerStateWithHealthTTL maps an already-cloned
+// caller-owned ClusterState without performing a second defensive Clone.
+func snapshotFromOwnedControllerStateWithHealthTTL(st controller.ClusterState, healthTTL time.Duration) (Snapshot, error) {
+	if err := st.Validate(); err != nil {
+		return Snapshot{}, err
+	}
 	st.Normalize()
 	leaderID := uint64(0)
 	if len(st.Controllers) > 0 {

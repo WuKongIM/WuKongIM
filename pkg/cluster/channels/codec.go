@@ -11,6 +11,7 @@ import (
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	channeltransport "github.com/WuKongIM/WuKongIM/pkg/channel/transport"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	wktransport "github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
@@ -373,11 +374,15 @@ func decodeConversationHeadsResponse(data []byte) (ConversationHeadsResponse, er
 }
 
 func decodeConversationHeadsResponseWithHints(data []byte, hints []ConversationHeadRequest) (ConversationHeadsResponse, error) {
+	return decodeConversationHeadsResponseWithHintsLease(data, hints, nil)
+}
+
+func decodeConversationHeadsResponseWithHintsLease(data []byte, hints []ConversationHeadRequest, lease *readpool.Lease) (ConversationHeadsResponse, error) {
 	version, body, offset, err := decodeRPCResultHeader(data, kindConversationHeadsResponse)
 	if err != nil {
 		return ConversationHeadsResponse{}, err
 	}
-	resp, next, err := readConversationHeadsResponseWithHints(body, offset, version, hints)
+	resp, next, err := readConversationHeadsResponseWithHints(body, offset, version, hints, lease)
 	if err != nil {
 		return ConversationHeadsResponse{}, err
 	}
@@ -448,11 +453,15 @@ func decodeCommittedReadsResponse(data []byte) (CommittedReadsResponse, error) {
 }
 
 func decodeCommittedReadsResponseWithHints(data []byte, hints []CommittedReadRequest) (CommittedReadsResponse, error) {
+	return decodeCommittedReadsResponseWithHintsLease(data, hints, nil)
+}
+
+func decodeCommittedReadsResponseWithHintsLease(data []byte, hints []CommittedReadRequest, lease *readpool.Lease) (CommittedReadsResponse, error) {
 	version, body, offset, err := decodeRPCResultHeader(data, kindCommittedReadsResponse)
 	if err != nil {
 		return CommittedReadsResponse{}, err
 	}
-	resp, next, err := readCommittedReadsResponseWithHints(body, offset, version, hints)
+	resp, next, err := readCommittedReadsResponseWithHints(body, offset, version, hints, lease)
 	if err != nil {
 		return CommittedReadsResponse{}, err
 	}
@@ -1507,10 +1516,10 @@ func appendConversationHeadsResponse(dst []byte, resp ConversationHeadsResponse,
 }
 
 func readConversationHeadsResponse(body []byte, offset int, version uint8) (ConversationHeadsResponse, int, error) {
-	return readConversationHeadsResponseWithHints(body, offset, version, nil)
+	return readConversationHeadsResponseWithHints(body, offset, version, nil, nil)
 }
 
-func readConversationHeadsResponseWithHints(body []byte, offset int, version uint8, hints []ConversationHeadRequest) (ConversationHeadsResponse, int, error) {
+func readConversationHeadsResponseWithHints(body []byte, offset int, version uint8, hints []ConversationHeadRequest, lease *readpool.Lease) (ConversationHeadsResponse, int, error) {
 	nilSlice, count, next, err := readSliceHeader(body, offset, "conversation head results")
 	if err != nil {
 		return ConversationHeadsResponse{}, offset, err
@@ -1521,6 +1530,7 @@ func readConversationHeadsResponseWithHints(body []byte, offset int, version uin
 	}
 	response := ConversationHeadsResponse{Items: make([]ConversationHeadResult, count)}
 	var arena rpcDecodeArena
+	arena.initBytes(lease)
 	for index := range response.Items {
 		item := &response.Items[index]
 		if item.Err, offset, err = readOptionalRPCApplicationError(body, offset); err != nil {
@@ -1696,10 +1706,10 @@ func appendCommittedReadsResponse(dst []byte, resp CommittedReadsResponse, versi
 }
 
 func readCommittedReadsResponse(body []byte, offset int, version uint8) (CommittedReadsResponse, int, error) {
-	return readCommittedReadsResponseWithHints(body, offset, version, nil)
+	return readCommittedReadsResponseWithHints(body, offset, version, nil, nil)
 }
 
-func readCommittedReadsResponseWithHints(body []byte, offset int, version uint8, hints []CommittedReadRequest) (CommittedReadsResponse, int, error) {
+func readCommittedReadsResponseWithHints(body []byte, offset int, version uint8, hints []CommittedReadRequest, lease *readpool.Lease) (CommittedReadsResponse, int, error) {
 	nilSlice, count, next, err := readSliceHeader(body, offset, "committed read results")
 	if err != nil {
 		return CommittedReadsResponse{}, offset, err
@@ -1710,6 +1720,7 @@ func readCommittedReadsResponseWithHints(body []byte, offset int, version uint8,
 	}
 	response := CommittedReadsResponse{Items: make([]CommittedReadResult, count)}
 	var arena rpcDecodeArena
+	arena.initBytes(lease)
 	for index := range response.Items {
 		item := &response.Items[index]
 		if item.Err, offset, err = readOptionalRPCApplicationError(body, offset); err != nil {
