@@ -302,7 +302,7 @@ func (e *Engine) retryMQTTStorageCancellation(ctx context.Context) error {
 			defer b.observe()
 			return b.reconcileRefund()
 		},
-		Finalize: ownership.finalize,
+		Finalize: ownership.finalizeFn,
 	}
 	return toChannelError(committer.Submit(ctx, request))
 }

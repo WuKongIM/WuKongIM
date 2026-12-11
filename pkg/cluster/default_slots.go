@@ -289,7 +289,7 @@ var slotRaftEnvelopePool = sync.Pool{
 
 func (h slotRaftBatchHandler) HandleRPC(ctx context.Context, payload []byte) ([]byte, error) {
 	bufPtr := slotRaftEnvelopePool.Get().(*[]multiraft.Envelope)
-	envelopes, err := decodeSlotRaftBatchInto(payload, (*bufPtr)[:0])
+	envelopes, err := decodeSlotRaftBatchBorrowedInto(payload, (*bufPtr)[:0])
 	defer func() {
 		clear(envelopes)
 		if cap(envelopes) <= maxPooledSlotRaftEnvelopes {
@@ -305,7 +305,7 @@ func (h slotRaftBatchHandler) HandleRPC(ctx context.Context, payload []byte) ([]
 	if h.runtime == nil || len(envelopes) == 0 {
 		return nil, nil
 	}
-	if err := h.runtime.StepBatch(ctx, envelopes); err != nil {
+	if err := h.runtime.StepBatchBorrowed(ctx, envelopes); err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -431,6 +431,14 @@ type slotRaftCtxSpan struct {
 }
 
 func decodeSlotRaftBatchInto(payload []byte, dst []multiraft.Envelope) ([]multiraft.Envelope, error) {
+	return decodeSlotRaftBatchModeInto(payload, dst, false)
+}
+
+func decodeSlotRaftBatchBorrowedInto(payload []byte, dst []multiraft.Envelope) ([]multiraft.Envelope, error) {
+	return decodeSlotRaftBatchModeInto(payload, dst, true)
+}
+
+func decodeSlotRaftBatchModeInto(payload []byte, dst []multiraft.Envelope, borrowContext bool) ([]multiraft.Envelope, error) {
 	if !bytes.HasPrefix(payload, []byte(slotRaftBatchMagic)) {
 		return nil, fmt.Errorf("cluster: invalid Slot Raft batch frame")
 	}
@@ -475,6 +483,10 @@ func decodeSlotRaftBatchInto(payload []byte, dst []multiraft.Envelope) ([]multir
 			if hasCtx {
 				if ctxEnd == ctxStart {
 					env.Message.Context = emptySlotRaftContext
+				} else if borrowContext {
+					start := messageStart + ctxStart
+					end := messageStart + ctxEnd
+					env.Message.Context = payload[start:end:end]
 				} else {
 					ctxSpans = append(ctxSpans, slotRaftCtxSpan{
 						envIdx: envIdx,

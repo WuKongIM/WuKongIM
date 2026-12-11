@@ -2288,7 +2288,7 @@ func (s *Service) applyRuntimeMetaWith(ctx context.Context, meta ch.Meta, author
 		}
 	}
 	candidate := cloneMeta(meta)
-	selected, ok := s.metaCache.selectForApply(meta.ID, candidate, readStarted)
+	selected, ok := s.metaCache.selectForApplyOwned(meta.ID, candidate, readStarted)
 	if !ok {
 		return ch.ErrStaleMeta
 	}
@@ -2299,7 +2299,7 @@ func (s *Service) applyRuntimeMetaWith(ctx context.Context, meta ch.Meta, author
 		// Keep the original authoritative candidate as provenance. A retained
 		// newer floor selected for runtime safety must not impersonate an exact
 		// refresh and reactivate an invalidated cache entry.
-		s.metaCache.installIfNewer(candidate.ID, candidate, readStarted)
+		s.metaCache.installIfNewerNoReturn(candidate.ID, candidate, readStarted)
 	}
 	return nil
 }

@@ -68,36 +68,49 @@ type peerBatcher struct {
 	callbackOwners    int
 	stopping          bool
 	progress          chan struct{}
+	// scratchMu guards instance-scoped reusable peerDrainScratch buffers so
+	// hot peer workers survive GC cycles without repeatedly reallocating large
+	// ExchangeItemResult and peerExchangeResult slices.
+	scratchMu     sync.Mutex
+	scratchFree   []*peerDrainScratch
+	scratchClosed bool
 }
 
 var (
-	peerCallbackEnvelopePool = sync.Pool{
-		New: func() any {
-			return new(peerCallbackEnvelope)
-		},
-	}
-	peerCallbackQueuePool = sync.Pool{
+	peerCallbackEnvelopePool sync.Pool
+	peerCallbackQueuePool    = sync.Pool{
 		New: func() any {
 			return new(peerCallbackQueue)
 		},
 	}
-	peerTargetQueuePool = sync.Pool{
-		New: func() any {
-			return &peerTargetQueue{
-				urgent:     make([]queuedPeerItem, 0, 8),
-				deferred:   make([]queuedPeerItem, 0, 8),
-				background: make([]queuedPeerItem, 0, 8),
-				inflight:   make(map[ch.ChannelKey]struct{}, 8),
-				callbacks:  make(map[ch.ChannelKey]*peerCallbackQueue, 8),
-			}
-		},
-	}
+	peerTargetQueuePool sync.Pool
 )
 
 const maxRetainedPeerQueueCap = 64
 
+func borrowPeerCallbackEnvelope() *peerCallbackEnvelope {
+	if raw := peerCallbackEnvelopePool.Get(); raw != nil {
+		return raw.(*peerCallbackEnvelope)
+	}
+	env := new(peerCallbackEnvelope)
+	env.runFn = env.run
+	return env
+}
+
 func borrowPeerTargetQueue() *peerTargetQueue {
-	return peerTargetQueuePool.Get().(*peerTargetQueue)
+	if raw := peerTargetQueuePool.Get(); raw != nil {
+		return raw.(*peerTargetQueue)
+	}
+	q := &peerTargetQueue{
+		urgent:     make([]queuedPeerItem, 0, 8),
+		deferred:   make([]queuedPeerItem, 0, 8),
+		background: make([]queuedPeerItem, 0, 8),
+		inflight:   make(map[ch.ChannelKey]struct{}, 8),
+		callbacks:  make(map[ch.ChannelKey]*peerCallbackQueue, 8),
+	}
+	q.drainUrgentFn = q.runDrainUrgent
+	q.drainBackgroundFn = q.runDrainBackground
+	return q
 }
 
 func (b *peerBatcher) releaseTargetLocked(node ch.NodeID, target *peerTargetQueue) {
@@ -123,10 +136,16 @@ func (b *peerBatcher) releaseTargetLocked(node ch.NodeID, target *peerTargetQueu
 		target.background = target.background[:0]
 	}
 	target.ownedBytes = 0
+	target.owner = nil
+	target.node = 0
 	peerTargetQueuePool.Put(target)
 }
 
 type peerTargetQueue struct {
+	owner             *peerBatcher
+	node              ch.NodeID
+	drainUrgentFn     func()
+	drainBackgroundFn func()
 	urgent            []queuedPeerItem
 	deferred          []queuedPeerItem
 	background        []queuedPeerItem
@@ -137,6 +156,14 @@ type peerTargetQueue struct {
 	ownedBytes        int
 	// callbacks retains each exact terminal envelope through callback return.
 	callbacks map[ch.ChannelKey]*peerCallbackQueue
+}
+
+func (q *peerTargetQueue) runDrainUrgent() {
+	q.owner.drainTarget(q.node, peerWorkUrgent)
+}
+
+func (q *peerTargetQueue) runDrainBackground() {
+	q.owner.drainTarget(q.node, peerWorkBackground)
 }
 
 type peerCallbackKey struct {
@@ -176,9 +203,16 @@ func (q *peerCallbackQueue) popHead() *peerCallbackEnvelope {
 
 // peerCallbackEnvelope owns only one returned item, never its sibling batch.
 type peerCallbackEnvelope struct {
-	item   queuedPeerItem
-	result peerExchangeResult
-	err    error
+	batcher *peerBatcher
+	key     peerCallbackKey
+	runFn   func()
+	item    queuedPeerItem
+	result  peerExchangeResult
+	err     error
+}
+
+func (e *peerCallbackEnvelope) run() {
+	e.batcher.runCallback(e.key, e)
 }
 
 type peerWorkClass uint8
@@ -333,6 +367,8 @@ func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPe
 			return ch.ErrBackpressured
 		}
 		target = borrowPeerTargetQueue()
+		target.owner = b
+		target.node = node
 		b.targets[node] = target
 	}
 	item.requestID = b.nextID.Add(1)
@@ -429,6 +465,12 @@ func (b *peerBatcher) drainAccepted() bool {
 			return false
 		}
 	}
+	if b.stopping {
+		b.scratchMu.Lock()
+		b.scratchClosed = true
+		b.scratchFree = nil
+		b.scratchMu.Unlock()
+	}
 	return true
 }
 
@@ -459,7 +501,14 @@ func (b *peerBatcher) scheduleTargetLocked(node ch.NodeID, target *peerTargetQue
 	if target == nil || target.workerCount() >= b.cfg.MaxTargetFlight {
 		return nil
 	}
-	if err := b.cfg.Executor.Submit(func() { b.drainTarget(node, class) }); err != nil {
+	drainFn := target.drainUrgentFn
+	if class == peerWorkBackground {
+		drainFn = target.drainBackgroundFn
+	}
+	if drainFn == nil {
+		drainFn = func() { b.drainTarget(node, class) }
+	}
+	if err := b.cfg.Executor.Submit(drainFn); err != nil {
 		return err
 	}
 	switch class {
@@ -536,17 +585,20 @@ type peerDrainScratch struct {
 	decodedResults  []ExchangeItemResult
 }
 
-var peerDrainScratchPool = sync.Pool{
-	New: func() any {
-		return &peerDrainScratch{}
-	},
+func (b *peerBatcher) borrowDrainScratch() *peerDrainScratch {
+	b.scratchMu.Lock()
+	if n := len(b.scratchFree); n > 0 {
+		s := b.scratchFree[n-1]
+		b.scratchFree[n-1] = nil
+		b.scratchFree = b.scratchFree[:n-1]
+		b.scratchMu.Unlock()
+		return s
+	}
+	b.scratchMu.Unlock()
+	return &peerDrainScratch{}
 }
 
-func borrowPeerDrainScratch() *peerDrainScratch {
-	return peerDrainScratchPool.Get().(*peerDrainScratch)
-}
-
-func releasePeerDrainScratch(s *peerDrainScratch) {
+func (b *peerBatcher) releaseDrainScratch(s *peerDrainScratch) {
 	if s == nil {
 		return
 	}
@@ -586,13 +638,18 @@ func releasePeerDrainScratch(s *peerDrainScratch) {
 	} else {
 		s.decodedResults = nil
 	}
-	peerDrainScratchPool.Put(s)
+	maxFree := max(8, b.cfg.MaxTargetFlight*4)
+	b.scratchMu.Lock()
+	if !b.scratchClosed && len(b.scratchFree) < maxFree {
+		b.scratchFree = append(b.scratchFree, s)
+	}
+	b.scratchMu.Unlock()
 }
 
 func (b *peerBatcher) drainTarget(node ch.NodeID, class peerWorkClass) {
 	defer b.finishTargetWorker(node, class)
-	scratch := borrowPeerDrainScratch()
-	defer releasePeerDrainScratch(scratch)
+	scratch := b.borrowDrainScratch()
+	defer b.releaseDrainScratch(scratch)
 	for {
 		items := b.takeBatchInto(scratch.items[:0], node, class)
 		if len(items) == 0 {
@@ -997,8 +1054,10 @@ func (b *peerBatcher) publishCallbacks(node ch.NodeID, items []queuedPeerItem, r
 			queue.ready = false
 			target.callbacks[key] = queue
 		}
-		envelope := peerCallbackEnvelopePool.Get().(*peerCallbackEnvelope)
-		*envelope = peerCallbackEnvelope{item: items[i], result: results[i], err: errs[i]}
+		envelope := borrowPeerCallbackEnvelope()
+		envelope.item = items[i]
+		envelope.result = results[i]
+		envelope.err = errs[i]
 		queue.push(envelope)
 		items[i] = queuedPeerItem{}
 		results[i] = peerExchangeResult{}
@@ -1036,10 +1095,14 @@ func (b *peerBatcher) scheduleCallbacksLocked() error {
 			continue
 		}
 		envelope := queue.items[queue.head]
+		envelope.batcher = b
+		envelope.key = key
 		queue.running, queue.ready = true, false
 		b.callbackOwners++
-		if err := b.cfg.CallbackExecutor.Submit(func() { b.runCallback(key, envelope) }); err != nil {
+		if err := b.cfg.CallbackExecutor.Submit(envelope.runFn); err != nil {
 			b.callbackOwners--
+			envelope.batcher = nil
+			envelope.key = peerCallbackKey{}
 			queue.running, queue.ready = false, true
 			return err
 		}
@@ -1093,7 +1156,11 @@ func (b *peerBatcher) finishCallback(key peerCallbackKey, envelope *peerCallback
 		}
 	}()
 	bytes := envelope.item.bytes
-	*envelope = peerCallbackEnvelope{}
+	envelope.batcher = nil
+	envelope.key = peerCallbackKey{}
+	envelope.item = queuedPeerItem{}
+	envelope.result = peerExchangeResult{}
+	envelope.err = nil
 	peerCallbackEnvelopePool.Put(envelope)
 	b.callbackOwners--
 	b.ownedItems--

@@ -1,6 +1,7 @@
 package multiraft
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -310,6 +311,19 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 // Missing or closed Slots are ignored so one removed Slot cannot drop Raft
 // traffic for sibling Slots in the same transport frame.
 func (r *Runtime) StepBatch(ctx context.Context, envelopes []Envelope) error {
+	return r.stepBatch(ctx, envelopes, false)
+}
+
+// StepBatchBorrowed steps envelopes whose Message.Context slices may borrow a
+// caller-owned wire buffer that is only valid until StepBatchBorrowed returns.
+// Synchronous inline heartbeat handling consumes Context before returning when
+// Transport owns Ready payloads; any queued, traced, or non-owning fallback
+// clones Message.Context before enqueueing.
+func (r *Runtime) StepBatchBorrowed(ctx context.Context, envelopes []Envelope) error {
+	return r.stepBatch(ctx, envelopes, true)
+}
+
+func (r *Runtime) stepBatch(ctx context.Context, envelopes []Envelope, borrowedContext bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -321,6 +335,9 @@ func (r *Runtime) StepBatch(ctx context.Context, envelopes []Envelope) error {
 	}
 	if r.opts.ReadBarrierTracing {
 		for _, env := range envelopes {
+			if borrowedContext && len(env.Message.Context) > 0 {
+				env.Message.Context = bytes.Clone(env.Message.Context)
+			}
 			err := r.Step(ctx, env)
 			if errors.Is(err, ErrSlotNotFound) || errors.Is(err, ErrSlotClosed) {
 				continue
@@ -349,6 +366,7 @@ func (r *Runtime) StepBatch(ctx context.Context, envelopes []Envelope) error {
 	}
 	r.mu.RUnlock()
 
+	allowBorrowedInline := !borrowedContext || transportOwnsReadyMessagePayloads(r.opts.Transport)
 	batchTx := borrowBatchTransport()
 	defer releaseBatchTransport(batchTx)
 	for i := range envelopes {
@@ -357,9 +375,13 @@ func (r *Runtime) StepBatch(ctx context.Context, envelopes []Envelope) error {
 			continue
 		}
 		env := envelopes[i]
-		if (env.Message.Type == raftpb.MsgHeartbeat || env.Message.Type == raftpb.MsgHeartbeatResp) &&
+		if allowBorrowedInline &&
+			(env.Message.Type == raftpb.MsgHeartbeat || env.Message.Type == raftpb.MsgHeartbeatResp) &&
 			r.tryInlineStep(g, env.Message, batchTx) {
 			continue
+		}
+		if borrowedContext && len(env.Message.Context) > 0 {
+			env.Message.Context = bytes.Clone(env.Message.Context)
 		}
 		if err := g.enqueueRequest(env.Message); err != nil {
 			if errors.Is(err, ErrSlotClosed) {

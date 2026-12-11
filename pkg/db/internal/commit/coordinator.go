@@ -193,14 +193,71 @@ type Coordinator struct {
 	// collectBuf and flushTimer are owned exclusively by the single run() loop.
 	collectBuf []pendingRequest
 	flushTimer *time.Timer
+
+	// pendingMu guards coordinator-scoped reusable pendingRequestState instances
+	// (including their buffered done channels). Keeping channels scoped to each
+	// Coordinator preserves testing/synctest bubbles and avoids GC pool churn.
+	pendingMu     sync.Mutex
+	pendingFree   []*pendingRequestState
+	pendingClosed bool
 }
 
-// pendingRequestState consolidates per-submission synchronization state into
-// one heap allocation instead of separate sync.Once pointers and release closures.
+const maxPooledPendingStates = 64
+
+// pendingRequestState consolidates per-submission synchronization state and the
+// buffered result channel into one coordinator-scoped reusable allocation owned
+// jointly by the submitter and the single terminal complete() transition (refs = 2).
 type pendingRequestState struct {
+	owner      *Coordinator
+	done       chan SubmitResult
 	queueSlots chan struct{}
 	finalized  atomic.Bool
 	slotFreed  atomic.Bool
+	refs       atomic.Int32
+}
+
+func (c *Coordinator) acquirePendingRequestState() *pendingRequestState {
+	var s *pendingRequestState
+	if c != nil {
+		c.pendingMu.Lock()
+		if n := len(c.pendingFree); n > 0 {
+			s = c.pendingFree[n-1]
+			c.pendingFree[n-1] = nil
+			c.pendingFree = c.pendingFree[:n-1]
+		}
+		c.pendingMu.Unlock()
+	}
+	if s == nil {
+		s = &pendingRequestState{
+			owner: c,
+			done:  make(chan SubmitResult, 1),
+		}
+	}
+	s.owner = c
+	s.queueSlots = nil
+	s.finalized.Store(false)
+	s.slotFreed.Store(false)
+	s.refs.Store(2)
+	return s
+}
+
+func releasePendingRequestState(s *pendingRequestState) {
+	if s == nil || s.owner == nil {
+		return
+	}
+	if s.refs.Add(-1) == 0 {
+		select {
+		case <-s.done:
+		default:
+		}
+		owner := s.owner
+		s.queueSlots = nil
+		owner.pendingMu.Lock()
+		if !owner.pendingClosed && len(owner.pendingFree) < maxPooledPendingStates {
+			owner.pendingFree = append(owner.pendingFree, s)
+		}
+		owner.pendingMu.Unlock()
+	}
 }
 
 type pendingRequest struct {
@@ -273,10 +330,10 @@ func (c *Coordinator) Submit(ctx context.Context, req Request) (err error) {
 // SubmitWithOutcome queues one logical mutation and preserves whether an error was
 // known before physical commit admission or became ambiguous afterward.
 func (c *Coordinator) SubmitWithOutcome(ctx context.Context, req Request) (result SubmitResult) {
-	pending := newPendingRequest(req)
-	pending.trace = newRequestTrace(ctx, req.CommitObservation)
-	defer pending.trace.finishSubmit()
 	if c == nil || c.db == nil || req.Build == nil {
+		pending := newPendingRequest(req)
+		pending.trace = newRequestTrace(ctx, req.CommitObservation)
+		defer pending.trace.finishSubmit()
 		result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: dberrors.ErrInvalidArgument}
 		pending.complete(result)
 		return result
@@ -285,6 +342,9 @@ func (c *Coordinator) SubmitWithOutcome(ctx context.Context, req Request) (resul
 		c.acceptMu.RLock()
 		if c.closed {
 			c.acceptMu.RUnlock()
+			pending := newPendingRequest(req)
+			pending.trace = newRequestTrace(ctx, req.CommitObservation)
+			defer pending.trace.finishSubmit()
 			result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ErrClosed}
 			pending.complete(result)
 			return result
@@ -292,12 +352,19 @@ func (c *Coordinator) SubmitWithOutcome(ctx context.Context, req Request) (resul
 		shard := c.shardFor(req.Partition)
 		c.acceptMu.RUnlock()
 		if shard == nil {
+			pending := newPendingRequest(req)
+			pending.trace = newRequestTrace(ctx, req.CommitObservation)
+			defer pending.trace.finishSubmit()
 			result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ErrClosed}
 			pending.complete(result)
 			return result
 		}
-		return shard.submitResult(ctx, pending)
+		return shard.SubmitWithOutcome(ctx, req)
 	}
+	pending := c.acquirePendingRequest(req)
+	defer releasePendingRequestState(pending.state)
+	pending.trace = newRequestTrace(ctx, req.CommitObservation)
+	defer pending.trace.finishSubmit()
 	return c.submitResult(ctx, pending)
 }
 
@@ -372,6 +439,15 @@ func (c *Coordinator) submitResult(ctx context.Context, pending pendingRequest) 
 	}
 }
 
+func (c *Coordinator) acquirePendingRequest(req Request) pendingRequest {
+	state := c.acquirePendingRequestState()
+	return pendingRequest{
+		Request: req,
+		done:    state.done,
+		state:   state,
+	}
+}
+
 func newPendingRequest(req Request) pendingRequest {
 	return pendingRequest{
 		Request: req,
@@ -398,6 +474,9 @@ func (r pendingRequest) complete(result SubmitResult) {
 		r.Finalize()
 	}
 	r.done <- result
+	if r.state != nil && r.state.owner != nil {
+		releasePendingRequestState(r.state)
+	}
 }
 
 func (r pendingRequest) releaseQueued() {
@@ -448,6 +527,10 @@ func (c *Coordinator) run() {
 		}
 		clear(c.collectBuf)
 		c.collectBuf = nil
+		c.pendingMu.Lock()
+		c.pendingClosed = true
+		c.pendingFree = nil
+		c.pendingMu.Unlock()
 		close(c.doneCh)
 	}()
 	for {

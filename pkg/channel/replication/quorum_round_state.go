@@ -287,7 +287,21 @@ func (r *durableRound) remainingLocked(mode roundWriteMode, dst []roundWrite) []
 // dispatch never holds the round mutex across dependency or terminal callbacks;
 // inline completions can therefore advance the same state machine safely.
 func (r *durableRound) dispatch(writes []roundWrite) {
+	ptrDisp, hasPtrDisp := r.dispatcher.(proposalPtrDurabilityDispatcher)
 	for _, write := range writes {
+		if write.voter != r.local && hasPtrDisp {
+			if err := r.submitReplicaRound(ptrDisp, write); err != nil {
+				r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
+			}
+			r.mu.Lock()
+			r.dispatching--
+			finish, res, finishErr := r.finishLocked()
+			r.mu.Unlock()
+			if finish != nil {
+				finish(res, finishErr)
+			}
+			continue
+		}
 		if write.mode == roundWriteDeferred {
 			if d, ok := r.dispatcher.(deferredReplicaDispatcher); ok {
 				if err := r.submitDeferred(d, write); err != nil {
@@ -316,6 +330,16 @@ func (r *durableRound) dispatch(writes []roundWrite) {
 			finish(res, finishErr)
 		}
 	}
+}
+
+func (r *durableRound) submitReplicaRound(d proposalPtrDurabilityDispatcher, write roundWrite) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = nil
+			r.onResult(write.voter, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errPeerOutcomeUnknown})
+		}
+	}()
+	return d.submitReplicaRound(r.workCtx, write.voter, &r.proposal, r, write.mode)
 }
 
 func (r *durableRound) submitDeferred(d deferredReplicaDispatcher, write roundWrite) (err error) {

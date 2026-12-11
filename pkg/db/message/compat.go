@@ -1180,24 +1180,28 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		}
 	}()
 
-	// Pack rows, proposals, and entry identities across all channels in this
-	// batch into shared flat slabs (3-index full-slice capacity isolated).
-	var (
-		rowSlab      []messageRow
-		proposalSlab []durableProposalRecord
-		entrySlab    []quorumlog.EntryIdentity
-	)
-	if totalBatchRecords > 0 {
-		rowSlab = make([]messageRow, 0, totalBatchRecords)
-		proposalSlab = make([]durableProposalRecord, 0, len(indexes))
-		entrySlab = make([]quorumlog.EntryIdentity, 0, totalBatchRecords)
-	}
+	// Pack rows, proposals, entry identities, and prepared rows into a pooled
+	// batch slab whose ownership transfers into commitOwnership.finalize() so
+	// canceled callers never alias an in-flight background commit.
+	batchSlab := acquireAppendBatchSlab(totalBatchRecords, len(indexes), len(spans))
+	defer func() {
+		releaseAppendBatchSlab(batchSlab)
+	}()
+	rowSlab := batchSlab.rows
+	proposalSlab := batchSlab.proposals
+	entrySlab := batchSlab.entries
 	type pendingAppendResult struct {
 		index          int
 		successOutcome quorumlog.AppendOutcome
 	}
-	preparedRows := make([]preparedCommitRows, 0, len(spans))
-	pendingResults := make([]pendingAppendResult, 0, len(indexes))
+	preparedRows := batchSlab.preparedRows
+	var pendingResultsStack [8]pendingAppendResult
+	var pendingResults []pendingAppendResult
+	if len(indexes) <= len(pendingResultsStack) {
+		pendingResults = pendingResultsStack[:0]
+	} else {
+		pendingResults = make([]pendingAppendResult, 0, len(indexes))
+	}
 	var commitObservation rpctrace.CommitObservation
 	for spanIdx := range spans {
 		span := &spans[spanIdx]
@@ -1323,7 +1327,15 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 				if item.Committed != 0 {
 					prepareErr = channel.ErrInvalidArgument
 				} else {
-					prepared, prepareErr = item.Store.prepareAppendRecordsLocked(ctx, item.Records, mode)
+					var rowsDst []messageRow
+					if len(groupPairs) == 1 && len(item.Records) > 0 && cap(rowSlab)-len(rowSlab) >= len(item.Records) {
+						s := len(rowSlab)
+						rowsDst = rowSlab[s : s : s+len(item.Records)]
+					}
+					prepared, prepareErr = item.Store.prepareAppendRecordsInto(ctx, item.Records, mode, rowsDst)
+					if prepareErr == nil && len(groupPairs) == 1 && len(prepared.rows) > 0 && cap(rowsDst) >= len(prepared.rows) && cap(rowSlab)-len(rowSlab) >= len(prepared.rows) {
+						rowSlab = rowSlab[:len(rowSlab)+len(prepared.rows)]
+					}
 				}
 			}
 			itemDetail.End()
@@ -1405,7 +1417,13 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		preparePhase.End(prepareResult)
 	}
 	if len(preparedRows) > 0 {
-		commitResult := commitPreparedRowsBatchResult(ctx, owner, preparedRows, lane, commitObservation)
+		batchSlab.rows = rowSlab
+		batchSlab.proposals = proposalSlab
+		batchSlab.entries = entrySlab
+		batchSlab.preparedRows = preparedRows
+		handoffSlab := batchSlab
+		batchSlab = nil
+		commitResult := commitPreparedRowsBatchResultWithSlabs(ctx, owner, preparedRows, lane, nil, handoffSlab, commitObservation)
 		commitOutcome := appendOutcomeForCommitResult(commitResult)
 		commitErr := toChannelError(commitResult.Err)
 		for _, pending := range pendingResults {
@@ -1458,6 +1476,10 @@ func storeAppendSingleOwner(ctx context.Context, owner *Engine, items []AppendBa
 	var prepared preparedCommitRows
 	var successOutcome quorumlog.AppendOutcome
 	var hasPending bool
+	var singleBuf *singleExactAppendBuf
+	defer func() {
+		releaseSingleExactAppendBuf(singleBuf)
+	}()
 	if err := ctxErr(ctx); err != nil {
 		results[index].Err = err
 		results[index].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
@@ -1492,11 +1514,12 @@ func storeAppendSingleOwner(ctx context.Context, owner *Engine, items []AppendBa
 				if item.ExpectedBaseOffset > physicalLEO {
 					prepareErr = &exactAppendGapError{needFrom: physicalLEO + 1}
 				} else if len(item.Records) == 1 {
-					// Pack single-record rows, proposal, and entry into one allocation.
-					buf := new(singleExactAppendBuf)
+					// Pack single-record rows, proposal, and entry into one pooled struct
+					// released only after commitOwnership.finalize() completes.
+					singleBuf = acquireSingleExactAppendBuf()
 					prepared, prepareErr = item.Store.prepareExactAppendRecordsInto(
 						ctx, item.ExpectedBaseOffset, item.Records, item.Proposal, item.Committed, mode, &seen,
-						buf.rows[:0:1], buf.proposals[:0:1], buf.entries[:0:1],
+						singleBuf.rows[:0:1], singleBuf.proposals[:0:1], singleBuf.entries[:0:1],
 					)
 				} else {
 					prepared, prepareErr = item.Store.prepareExactAppendRecordsLocked(
@@ -1506,6 +1529,9 @@ func storeAppendSingleOwner(ctx context.Context, owner *Engine, items []AppendBa
 			} else {
 				if item.Committed != 0 {
 					prepareErr = channel.ErrInvalidArgument
+				} else if len(item.Records) == 1 {
+					singleBuf = acquireSingleExactAppendBuf()
+					prepared, prepareErr = item.Store.prepareAppendRecordsInto(ctx, item.Records, mode, singleBuf.rows[:0:1])
 				} else {
 					prepared, prepareErr = item.Store.prepareAppendRecordsLocked(ctx, item.Records, mode)
 				}
@@ -1555,7 +1581,9 @@ func storeAppendSingleOwner(ctx context.Context, owner *Engine, items []AppendBa
 	}
 	var preparedBuf [1]preparedCommitRows
 	preparedBuf[0] = prepared
-	commitResult := commitPreparedRowsBatchResult(ctx, owner, preparedBuf[:], lane, item.CommitObservation)
+	handoffSingle := singleBuf
+	singleBuf = nil
+	commitResult := commitPreparedRowsBatchResultWithSlabs(ctx, owner, preparedBuf[:], lane, handoffSingle, nil, item.CommitObservation)
 	if commitResult.Outcome == commit.OutcomeCommitted {
 		results[index].Outcome = successOutcome
 		results[index].Err = nil
@@ -2569,7 +2597,7 @@ func commitPreparedCheckpointHWBatch(ctx context.Context, owner *Engine, prepare
 			}
 			return nil
 		},
-		Finalize: ownership.finalize,
+		Finalize: ownership.finalizeFn,
 	}
 	if committer != nil {
 		return toChannelError(committer.Submit(ctx, request))
@@ -2781,6 +2809,10 @@ func (p preparedCommitRows) hasWrites() bool {
 }
 
 func (s *ChannelStore) prepareAppendRecordsLocked(ctx context.Context, records []channel.Record, mode AppendMode) (preparedCommitRows, error) {
+	return s.prepareAppendRecordsInto(ctx, records, mode, nil)
+}
+
+func (s *ChannelStore) prepareAppendRecordsInto(ctx context.Context, records []channel.Record, mode AppendMode, rowsDst []messageRow) (preparedCommitRows, error) {
 	base, err := s.log.loadLEOLocked(ctx)
 	if err != nil {
 		return preparedCommitRows{}, toChannelError(err)
@@ -2789,7 +2821,7 @@ func (s *ChannelStore) prepareAppendRecordsLocked(ctx context.Context, records [
 	if len(records) == 0 {
 		return prepared, nil
 	}
-	rows, err := compatibilityRowsFromRecords(base+1, records)
+	rows, err := compatibilityRowsFromRecordsInto(rowsDst, base+1, records, "")
 	if err != nil {
 		return preparedCommitRows{}, err
 	}
@@ -3781,6 +3813,14 @@ func commitPreparedRowsBatch(ctx context.Context, owner *Engine, prepared []prep
 }
 
 func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared []preparedCommitRows, lane string, observations ...rpctrace.CommitObservation) commit.SubmitResult {
+	return commitPreparedRowsBatchResultWithSlabs(ctx, owner, prepared, lane, nil, nil, observations...)
+}
+
+func commitPreparedRowsBatchResultWithSlabs(ctx context.Context, owner *Engine, prepared []preparedCommitRows, lane string, singleBuf *singleExactAppendBuf, batchSlab *appendBatchSlab, observations ...rpctrace.CommitObservation) commit.SubmitResult {
+	defer func() {
+		releaseSingleExactAppendBuf(singleBuf)
+		releaseAppendBatchSlab(batchSlab)
+	}()
 	if len(prepared) == 0 {
 		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted}
 	}
@@ -3801,7 +3841,16 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 		singleCPLocked = item.checkpointLocked || item.hasCheckpoint
 		registry = singleEntry.db.registry
 	} else {
-		appendEntries, checkpointEntries, duplicate = preparedCommitEntries(prepared)
+		var appendDst, cpDst []*channelEntry
+		if batchSlab != nil {
+			appendDst = batchSlab.appendEntries
+			cpDst = batchSlab.checkpointEntries
+		}
+		appendEntries, checkpointEntries, duplicate = preparedCommitEntriesInto(prepared, appendDst, cpDst)
+		if batchSlab != nil {
+			batchSlab.appendEntries = appendEntries
+			batchSlab.checkpointEntries = checkpointEntries
+		}
 		if len(appendEntries) == 0 {
 			return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: channel.ErrInvalidArgument}
 		}
@@ -3865,10 +3914,17 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 		}
 		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: toChannelError(err)}
 	}
+	ownership.singleBuf = singleBuf
+	ownership.batchSlab = batchSlab
+	singleBuf = nil
+	batchSlab = nil
 	if len(prepared) == 1 {
 		ownership.mutations = ownership.singleMutation[:1]
+	} else if cap(ownership.mutationsBuf) >= len(prepared) {
+		ownership.mutations = ownership.mutationsBuf[:len(prepared)]
 	} else {
-		ownership.mutations = make([]preparedCommitMutation, len(prepared))
+		ownership.mutationsBuf = make([]preparedCommitMutation, len(prepared))
+		ownership.mutations = ownership.mutationsBuf
 	}
 	for i := range prepared {
 		item := &prepared[i]
@@ -3895,9 +3951,9 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 		Partition:         preparedRowsPartition(prepared, lane),
 		Records:           preparedRowsRecordCount(prepared),
 		Bytes:             preparedRowsBytes(prepared),
-		Build:             ownership.buildRows,
-		Publish:           ownership.publishRows,
-		Finalize:          ownership.finalize,
+		Build:             ownership.buildFn,
+		Publish:           ownership.publishFn,
+		Finalize:          ownership.finalizeFn,
 	}
 	if committer != nil {
 		result := committer.SubmitWithOutcome(ctx, request)

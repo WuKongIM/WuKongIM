@@ -4,10 +4,129 @@ import (
 	"cmp"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
+	"github.com/WuKongIM/WuKongIM/pkg/quorumlog"
 )
+
+const (
+	maxPooledCommitMutations   = 64
+	maxPooledAppendBatchSlab   = 256
+	maxPooledAppendEntrySlices = 64
+)
+
+type appendBatchSlab struct {
+	rows              []messageRow
+	proposals         []durableProposalRecord
+	entries           []quorumlog.EntryIdentity
+	preparedRows      []preparedCommitRows
+	appendEntries     []*channelEntry
+	checkpointEntries []*channelEntry
+}
+
+var (
+	commitOwnershipPool   sync.Pool
+	singleExactAppendPool sync.Pool
+	appendBatchSlabPool   sync.Pool
+)
+
+func acquireSingleExactAppendBuf() *singleExactAppendBuf {
+	if raw := singleExactAppendPool.Get(); raw != nil {
+		return raw.(*singleExactAppendBuf)
+	}
+	return new(singleExactAppendBuf)
+}
+
+func releaseSingleExactAppendBuf(buf *singleExactAppendBuf) {
+	if buf == nil {
+		return
+	}
+	*buf = singleExactAppendBuf{}
+	singleExactAppendPool.Put(buf)
+}
+
+func acquireAppendBatchSlab(totalRecords, proposalCap, spanCap int) *appendBatchSlab {
+	var slab *appendBatchSlab
+	if raw := appendBatchSlabPool.Get(); raw != nil {
+		slab = raw.(*appendBatchSlab)
+	} else {
+		slab = &appendBatchSlab{}
+	}
+	if totalRecords > 0 {
+		if cap(slab.rows) < totalRecords {
+			slab.rows = make([]messageRow, 0, totalRecords)
+		} else {
+			slab.rows = slab.rows[:0]
+		}
+		if cap(slab.proposals) < proposalCap {
+			slab.proposals = make([]durableProposalRecord, 0, proposalCap)
+		} else {
+			slab.proposals = slab.proposals[:0]
+		}
+		if cap(slab.entries) < totalRecords {
+			slab.entries = make([]quorumlog.EntryIdentity, 0, totalRecords)
+		} else {
+			slab.entries = slab.entries[:0]
+		}
+	} else {
+		slab.rows = slab.rows[:0]
+		slab.proposals = slab.proposals[:0]
+		slab.entries = slab.entries[:0]
+	}
+	if cap(slab.preparedRows) < spanCap {
+		slab.preparedRows = make([]preparedCommitRows, 0, spanCap)
+	} else {
+		slab.preparedRows = slab.preparedRows[:0]
+	}
+	slab.appendEntries = slab.appendEntries[:0]
+	slab.checkpointEntries = slab.checkpointEntries[:0]
+	return slab
+}
+
+func releaseAppendBatchSlab(slab *appendBatchSlab) {
+	if slab == nil {
+		return
+	}
+	clear(slab.rows[:cap(slab.rows)])
+	if cap(slab.rows) > maxPooledAppendBatchSlab {
+		slab.rows = nil
+	} else {
+		slab.rows = slab.rows[:0]
+	}
+	clear(slab.proposals[:cap(slab.proposals)])
+	if cap(slab.proposals) > maxPooledAppendBatchSlab {
+		slab.proposals = nil
+	} else {
+		slab.proposals = slab.proposals[:0]
+	}
+	clear(slab.entries[:cap(slab.entries)])
+	if cap(slab.entries) > maxPooledAppendBatchSlab {
+		slab.entries = nil
+	} else {
+		slab.entries = slab.entries[:0]
+	}
+	clear(slab.preparedRows[:cap(slab.preparedRows)])
+	if cap(slab.preparedRows) > maxPooledAppendBatchSlab {
+		slab.preparedRows = nil
+	} else {
+		slab.preparedRows = slab.preparedRows[:0]
+	}
+	clear(slab.appendEntries[:cap(slab.appendEntries)])
+	if cap(slab.appendEntries) > maxPooledAppendEntrySlices {
+		slab.appendEntries = nil
+	} else {
+		slab.appendEntries = slab.appendEntries[:0]
+	}
+	clear(slab.checkpointEntries[:cap(slab.checkpointEntries)])
+	if cap(slab.checkpointEntries) > maxPooledAppendEntrySlices {
+		slab.checkpointEntries = nil
+	} else {
+		slab.checkpointEntries = slab.checkpointEntries[:0]
+	}
+	appendBatchSlabPool.Put(slab)
+}
 
 type commitStorageReservation struct {
 	entry   *channelEntry
@@ -15,10 +134,16 @@ type commitStorageReservation struct {
 	bytes   uint64
 }
 
-// commitOwnership owns canonical locks and background pins after commit admission begins.
+// commitOwnership owns canonical locks, background pins, and prepared row slabs
+// after commit admission begins. Instances are pooled and recycled once their
+// single terminal finalize() runs (including after caller cancellation).
 type commitOwnership struct {
-	// once makes terminal lock and pin release idempotent.
-	once sync.Once
+	// finalized makes terminal lock, pin, and slab release strictly once-only.
+	finalized atomic.Bool
+	// Cached method closures avoid per-commit closure allocations.
+	buildFn    func(*engine.Batch) error
+	publishFn  func() error
+	finalizeFn func()
 	// registry owns every background pin in pins.
 	registry *channelRegistry
 	// singlePin avoids a separate pins slice allocation for single-channel commits.
@@ -29,6 +154,9 @@ type commitOwnership struct {
 	singleCheckpointLock [1]*channelEntry
 	// singleMutation avoids a separate mutations slice allocation for single-channel commits.
 	singleMutation [1]preparedCommitMutation
+	// pinsBuf and mutationsBuf retain bounded backing storage across pooled commits.
+	pinsBuf      []*channelEntry
+	mutationsBuf []preparedCommitMutation
 	// pins keep canonical entries alive until commit terminalization.
 	pins []*channelEntry
 	// appendLocks are transferred from preparation to the commit finalizer.
@@ -38,12 +166,27 @@ type commitOwnership struct {
 	// mutations and reservations stay owned until commit Build/Publish complete.
 	mutations    []preparedCommitMutation
 	reservations []commitStorageReservation
+	// singleBuf and batchSlab are returned to their pools only after finalize runs.
+	singleBuf *singleExactAppendBuf
+	batchSlab *appendBatchSlab
+}
+
+func acquireCommitOwnership() *commitOwnership {
+	if raw := commitOwnershipPool.Get(); raw != nil {
+		o := raw.(*commitOwnership)
+		o.finalized.Store(false)
+		return o
+	}
+	o := &commitOwnership{}
+	o.buildFn = o.buildRows
+	o.publishFn = o.publishRows
+	o.finalizeFn = o.finalize
+	return o
 }
 
 func newSingleCommitOwnership(registry *channelRegistry, entry *channelEntry, checkpointLocked bool) (*commitOwnership, error) {
-	ownership := &commitOwnership{
-		registry: registry,
-	}
+	ownership := acquireCommitOwnership()
+	ownership.registry = registry
 	ownership.singleAppendLock[0] = entry
 	ownership.appendLocks = ownership.singleAppendLock[:]
 	if checkpointLocked {
@@ -72,19 +215,21 @@ func newCheckpointCommitOwnership(registry *channelRegistry, checkpointLocks []*
 }
 
 func newCommitOwnershipWithPins(registry *channelRegistry, pinEntries, appendLocks, checkpointLocks []*channelEntry) (*commitOwnership, error) {
-	ownership := &commitOwnership{
-		registry:        registry,
-		appendLocks:     appendLocks,
-		checkpointLocks: checkpointLocks,
-	}
+	ownership := acquireCommitOwnership()
+	ownership.registry = registry
+	ownership.appendLocks = appendLocks
+	ownership.checkpointLocks = checkpointLocks
 	if registry == nil {
 		ownership.finalize()
 		return nil, dberrors.ErrClosed
 	}
 	if len(pinEntries) <= len(ownership.singlePin) {
 		ownership.pins = ownership.singlePin[:0]
+	} else if cap(ownership.pinsBuf) >= len(pinEntries) {
+		ownership.pins = ownership.pinsBuf[:0]
 	} else {
-		ownership.pins = make([]*channelEntry, 0, len(pinEntries))
+		ownership.pinsBuf = make([]*channelEntry, 0, len(pinEntries))
+		ownership.pins = ownership.pinsBuf
 	}
 	for _, entry := range pinEntries {
 		if err := registry.retainPin(entry); err != nil {
@@ -92,6 +237,9 @@ func newCommitOwnershipWithPins(registry *channelRegistry, pinEntries, appendLoc
 			return nil, err
 		}
 		ownership.pins = append(ownership.pins, entry)
+	}
+	if len(pinEntries) > len(ownership.singlePin) {
+		ownership.pinsBuf = ownership.pins
 	}
 	return ownership, nil
 }
@@ -138,30 +286,62 @@ func (o *commitOwnership) finalize() {
 	if o == nil {
 		return
 	}
-	o.once.Do(func() {
-		for i := len(o.checkpointLocks) - 1; i >= 0; i-- {
-			o.checkpointLocks[i].checkpointMu.Unlock()
-		}
-		for i := len(o.appendLocks) - 1; i >= 0; i-- {
-			o.appendLocks[i].appendMu.Unlock()
-		}
-		for i := len(o.pins) - 1; i >= 0; i-- {
-			o.registry.releasePin(o.pins[i])
-		}
-		o.mutations = nil
-		o.reservations = nil
-		o.singleMutation[0] = preparedCommitMutation{}
-	})
+	if !o.finalized.CompareAndSwap(false, true) {
+		return
+	}
+	for i := len(o.checkpointLocks) - 1; i >= 0; i-- {
+		o.checkpointLocks[i].checkpointMu.Unlock()
+	}
+	for i := len(o.appendLocks) - 1; i >= 0; i-- {
+		o.appendLocks[i].appendMu.Unlock()
+	}
+	for i := len(o.pins) - 1; i >= 0; i-- {
+		o.registry.releasePin(o.pins[i])
+	}
+	singleBuf := o.singleBuf
+	batchSlab := o.batchSlab
+	o.singleBuf = nil
+	o.batchSlab = nil
+	clear(o.mutations)
+	o.mutations = nil
+	if cap(o.mutationsBuf) > maxPooledCommitMutations {
+		o.mutationsBuf = nil
+	} else if len(o.mutationsBuf) > 0 {
+		clear(o.mutationsBuf)
+		o.mutationsBuf = o.mutationsBuf[:0]
+	}
+	if cap(o.pinsBuf) > maxPooledCommitMutations {
+		o.pinsBuf = nil
+	} else if len(o.pinsBuf) > 0 {
+		clear(o.pinsBuf)
+		o.pinsBuf = o.pinsBuf[:0]
+	}
+	o.pins = nil
+	o.appendLocks = nil
+	o.checkpointLocks = nil
+	o.reservations = nil
+	o.registry = nil
+	o.singlePin[0] = nil
+	o.singleAppendLock[0] = nil
+	o.singleCheckpointLock[0] = nil
+	o.singleMutation[0] = preparedCommitMutation{}
+	releaseSingleExactAppendBuf(singleBuf)
+	releaseAppendBatchSlab(batchSlab)
+	commitOwnershipPool.Put(o)
 }
 
 func preparedCommitEntries(prepared []preparedCommitRows) (appendEntries, checkpointEntries []*channelEntry, duplicate bool) {
+	return preparedCommitEntriesInto(prepared, nil, nil)
+}
+
+func preparedCommitEntriesInto(prepared []preparedCommitRows, appendDst, checkpointDst []*channelEntry) (appendEntries, checkpointEntries []*channelEntry, duplicate bool) {
 	if len(prepared) == 1 {
 		item := &prepared[0]
 		if item.store == nil || item.store.log == nil || item.store.log.channelEntry == nil {
 			return nil, nil, true
 		}
 		entry := item.store.log.channelEntry
-		entries := []*channelEntry{entry}
+		entries := append(appendDst[:0], entry)
 		if item.checkpointLocked || item.hasCheckpoint {
 			return entries, entries, false
 		}
@@ -189,9 +369,17 @@ func preparedCommitEntries(prepared []preparedCommitRows) (appendEntries, checkp
 		}
 	}
 	if sortedUnique {
-		appendEntries = make([]*channelEntry, len(prepared))
+		if cap(appendDst) >= len(prepared) {
+			appendEntries = appendDst[:len(prepared)]
+		} else {
+			appendEntries = make([]*channelEntry, len(prepared))
+		}
 		if checkpointCount > 0 {
-			checkpointEntries = make([]*channelEntry, 0, checkpointCount)
+			if cap(checkpointDst) >= checkpointCount {
+				checkpointEntries = checkpointDst[:0]
+			} else {
+				checkpointEntries = make([]*channelEntry, 0, checkpointCount)
+			}
 		}
 		for i := range prepared {
 			item := &prepared[i]

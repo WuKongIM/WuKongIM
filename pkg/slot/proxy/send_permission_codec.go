@@ -880,28 +880,110 @@ type spSliceSpan struct {
 	isNil bool
 }
 
+type sendPermReqDecodeScratch struct {
+	groups []sendPermissionGroup
+	reads  []sendPermissionRead
+}
+
+type sendPermReplyDecodeScratch struct {
+	groups []sendPermissionGroupReply
+	values []sendPermissionValue
+}
+
+var (
+	sendPermReqDecodeScratchPool = sync.Pool{
+		New: func() any {
+			return &sendPermReqDecodeScratch{
+				groups: make([]sendPermissionGroup, 0, 4),
+				reads:  make([]sendPermissionRead, 0, 16),
+			}
+		},
+	}
+	sendPermReplyDecodeScratchPool = sync.Pool{
+		New: func() any {
+			return &sendPermReplyDecodeScratch{
+				groups: make([]sendPermissionGroupReply, 0, 4),
+				values: make([]sendPermissionValue, 0, 16),
+			}
+		},
+	}
+)
+
+func borrowSendPermReqDecodeScratch() *sendPermReqDecodeScratch {
+	return sendPermReqDecodeScratchPool.Get().(*sendPermReqDecodeScratch)
+}
+
+func releaseSendPermReqDecodeScratch(sc *sendPermReqDecodeScratch) {
+	if sc == nil {
+		return
+	}
+	clear(sc.groups[:cap(sc.groups)])
+	if cap(sc.groups) > sendPermScratchMaxCap {
+		sc.groups = nil
+	} else {
+		sc.groups = sc.groups[:0]
+	}
+	clear(sc.reads[:cap(sc.reads)])
+	if cap(sc.reads) > sendPermScratchMaxCap {
+		sc.reads = nil
+	} else {
+		sc.reads = sc.reads[:0]
+	}
+	sendPermReqDecodeScratchPool.Put(sc)
+}
+
+func borrowSendPermReplyDecodeScratch() *sendPermReplyDecodeScratch {
+	return sendPermReplyDecodeScratchPool.Get().(*sendPermReplyDecodeScratch)
+}
+
+func releaseSendPermReplyDecodeScratch(sc *sendPermReplyDecodeScratch) {
+	if sc == nil {
+		return
+	}
+	clear(sc.groups[:cap(sc.groups)])
+	if cap(sc.groups) > sendPermScratchMaxCap {
+		sc.groups = nil
+	} else {
+		sc.groups = sc.groups[:0]
+	}
+	clear(sc.values[:cap(sc.values)])
+	if cap(sc.values) > sendPermScratchMaxCap {
+		sc.values = nil
+	} else {
+		sc.values = sc.values[:0]
+	}
+	sendPermReplyDecodeScratchPool.Put(sc)
+}
+
 func decodeSendPermissionRequestJSON(raw []byte, out *sendPermissionRequest) error {
+	_, _, err := decodeSendPermissionRequestJSONInto(raw, out, nil, nil)
+	return err
+}
+
+func decodeSendPermissionRequestJSONInto(raw []byte, out *sendPermissionRequest, groupsDst []sendPermissionGroup, readsDst []sendPermissionRead) ([]sendPermissionGroup, []sendPermissionRead, error) {
+	*out = sendPermissionRequest{}
 	if len(raw) > sendPermissionMaxBytes {
-		return metadb.ErrInvalidArgument
+		return groupsDst, readsDst, metadb.ErrInvalidArgument
 	}
 	d := borrowSPJSONDecoder(raw)
 	defer releaseSPJSONDecoder(d)
-	var (
-		allReads    []sendPermissionRead
-		groupsStart = false
-	)
+	allReads := readsDst[:0]
+	if groupsDst != nil {
+		out.Groups = groupsDst[:0]
+	}
+	groupsStart := false
 	empty, err := d.readObjectStart()
 	if err != nil {
-		return err
+		return groupsDst, allReads, err
 	}
 	if !empty {
 		for {
 			key, err := d.readKeySlice()
 			if err != nil {
-				return err
+				return groupsDst, allReads, err
 			}
 			if err := d.expectByte(':'); err != nil {
-				return err
+				return groupsDst, allReads, err
 			}
 			switch string(key) {
 			case "format":
@@ -914,15 +996,15 @@ func decodeSendPermissionRequestJSON(raw []byte, out *sendPermissionRequest) err
 				} else if strings.EqualFold(string(key), "groups") {
 					err = d.readRequestGroups(&out.Groups, &allReads, &d.groupSpans, &groupsStart)
 				} else {
-					return metadb.ErrInvalidArgument
+					return groupsDst, allReads, metadb.ErrInvalidArgument
 				}
 			}
 			if err != nil {
-				return err
+				return groupsDst, allReads, err
 			}
 			more, err := d.readObjectNext()
 			if err != nil {
-				return err
+				return groupsDst, allReads, err
 			}
 			if !more {
 				break
@@ -931,7 +1013,13 @@ func decodeSendPermissionRequestJSON(raw []byte, out *sendPermissionRequest) err
 	}
 	d.skipWS()
 	if d.pos != len(raw) {
-		return metadb.ErrInvalidArgument
+		return groupsDst, allReads, metadb.ErrInvalidArgument
+	}
+	if !groupsStart && out.Groups != nil && len(out.Groups) == 0 {
+		out.Groups = nil
+	}
+	if cap(out.Groups) > cap(groupsDst) {
+		groupsDst = out.Groups
 	}
 	// Apply single-arena string patches after all slice growth is complete.
 	if len(d.patches) > 0 {
@@ -957,7 +1045,7 @@ func decodeSendPermissionRequestJSON(raw []byte, out *sendPermissionRequest) err
 			}
 		}
 	}
-	return nil
+	return groupsDst, allReads, nil
 }
 
 func (d *spJSONDecoder) readRequestGroups(groups *[]sendPermissionGroup, allReads *[]sendPermissionRead, spans *[]spSliceSpan, hasGroups *bool) error {
@@ -977,10 +1065,12 @@ func (d *spJSONDecoder) readRequestGroups(groups *[]sendPermissionGroup, allRead
 		*groups = []sendPermissionGroup{}
 		return nil
 	}
-	if *groups == nil {
+	if cap(*groups) == 0 {
 		*groups = make([]sendPermissionGroup, 0, 4)
+	} else {
+		*groups = (*groups)[:0]
 	}
-	if *allReads == nil {
+	if cap(*allReads) == 0 {
 		est := len(d.raw) / 96
 		if est < 4 {
 			est = 4
@@ -989,6 +1079,8 @@ func (d *spJSONDecoder) readRequestGroups(groups *[]sendPermissionGroup, allRead
 			est = permissionBatchMaxReads
 		}
 		*allReads = make([]sendPermissionRead, 0, est)
+	} else {
+		*allReads = (*allReads)[:0]
 	}
 	for {
 		groupIdx := len(*groups)
@@ -1186,27 +1278,34 @@ func (d *spJSONDecoder) readMetadataRead(groupIdx, itemIdx int, m *PermissionMet
 }
 
 func decodeSendPermissionReplyJSON(raw []byte, out *sendPermissionReply) error {
+	_, _, err := decodeSendPermissionReplyJSONInto(raw, out, nil, nil)
+	return err
+}
+
+func decodeSendPermissionReplyJSONInto(raw []byte, out *sendPermissionReply, groupsDst []sendPermissionGroupReply, valuesDst []sendPermissionValue) ([]sendPermissionGroupReply, []sendPermissionValue, error) {
+	*out = sendPermissionReply{}
 	if len(raw) > sendPermissionMaxBytes {
-		return metadb.ErrInvalidArgument
+		return groupsDst, valuesDst, metadb.ErrInvalidArgument
 	}
 	d := borrowSPJSONDecoder(raw)
 	defer releaseSPJSONDecoder(d)
-	var (
-		allResults  []sendPermissionValue
-		groupsStart = false
-	)
+	allResults := valuesDst[:0]
+	if groupsDst != nil {
+		out.Groups = groupsDst[:0]
+	}
+	groupsStart := false
 	empty, err := d.readObjectStart()
 	if err != nil {
-		return err
+		return groupsDst, allResults, err
 	}
 	if !empty {
 		for {
 			key, err := d.readKeySlice()
 			if err != nil {
-				return err
+				return groupsDst, allResults, err
 			}
 			if err := d.expectByte(':'); err != nil {
-				return err
+				return groupsDst, allResults, err
 			}
 			switch string(key) {
 			case "error":
@@ -1223,15 +1322,15 @@ func decodeSendPermissionReplyJSON(raw []byte, out *sendPermissionReply) error {
 				} else if strings.EqualFold(string(key), "groups") {
 					err = d.readReplyGroups(&out.Groups, &allResults, &d.groupSpans, &groupsStart)
 				} else {
-					return metadb.ErrInvalidArgument
+					return groupsDst, allResults, metadb.ErrInvalidArgument
 				}
 			}
 			if err != nil {
-				return err
+				return groupsDst, allResults, err
 			}
 			more, err := d.readObjectNext()
 			if err != nil {
-				return err
+				return groupsDst, allResults, err
 			}
 			if !more {
 				break
@@ -1240,7 +1339,13 @@ func decodeSendPermissionReplyJSON(raw []byte, out *sendPermissionReply) error {
 	}
 	d.skipWS()
 	if d.pos != len(raw) {
-		return metadb.ErrInvalidArgument
+		return groupsDst, allResults, metadb.ErrInvalidArgument
+	}
+	if !groupsStart && out.Groups != nil && len(out.Groups) == 0 {
+		out.Groups = nil
+	}
+	if cap(out.Groups) > cap(groupsDst) {
+		groupsDst = out.Groups
 	}
 	if len(d.patches) > 0 {
 		arena := string(d.strBuf)
@@ -1273,7 +1378,7 @@ func decodeSendPermissionReplyJSON(raw []byte, out *sendPermissionReply) error {
 			}
 		}
 	}
-	return nil
+	return groupsDst, allResults, nil
 }
 
 func (d *spJSONDecoder) readReplyGroups(groups *[]sendPermissionGroupReply, allResults *[]sendPermissionValue, spans *[]spSliceSpan, hasGroups *bool) error {
@@ -1293,10 +1398,12 @@ func (d *spJSONDecoder) readReplyGroups(groups *[]sendPermissionGroupReply, allR
 		*groups = []sendPermissionGroupReply{}
 		return nil
 	}
-	if *groups == nil {
+	if cap(*groups) == 0 {
 		*groups = make([]sendPermissionGroupReply, 0, 4)
+	} else {
+		*groups = (*groups)[:0]
 	}
-	if *allResults == nil {
+	if cap(*allResults) == 0 {
 		est := len(d.raw) / 320
 		if est < 4 {
 			est = 4
@@ -1305,6 +1412,8 @@ func (d *spJSONDecoder) readReplyGroups(groups *[]sendPermissionGroupReply, allR
 			est = permissionBatchMaxReads
 		}
 		*allResults = make([]sendPermissionValue, 0, est)
+	} else {
+		*allResults = (*allResults)[:0]
 	}
 	for {
 		groupIdx := len(*groups)
