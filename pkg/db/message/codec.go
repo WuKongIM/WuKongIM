@@ -154,14 +154,22 @@ func decodeMessageHeader(key []byte, value []byte, row *messageRow) error {
 }
 
 func decodeMessageHeaderExpected(key []byte, value []byte, row *messageRow, expectedChannelID, expectedFromUID string) error {
-	_, err := decodeMessageHeaderFast(key, value, row, expectedChannelID, expectedFromUID, nil, nil, false)
+	_, err := decodeMessageHeaderFast(key, value, row, expectedChannelID, expectedFromUID, nil, nil, false, false)
 	return err
 }
 
+// deferredRowStrings holds borrowed slices into a Pebble ValueView when batch
+// callers defer ClientMsgNo and/or FromUID string materialization into a shared
+// 4 KiB stringChunkPool.
+type deferredRowStrings struct {
+	clientMsgNo []byte
+	fromUID     []byte
+}
+
 // decodeMessageHeaderFast decodes one durable message header envelope directly
-// without per-column rowcodec.Scanner overhead. When deferClientMsgNo is true
-// and PublicationMetadata is empty, ClientMsgNo is returned as a borrowed slice
-// into value so batch callers can pack ClientMsgNo strings into 4 KiB chunks.
+// without per-column rowcodec.Scanner overhead. When deferClientMsgNo or
+// deferFromUID is true and PublicationMetadata is empty, unmatched slices are
+// returned borrowed into value so batch callers can pack them into 4 KiB chunks.
 func decodeMessageHeaderFast(
 	key []byte,
 	value []byte,
@@ -171,16 +179,17 @@ func decodeMessageHeaderFast(
 	senders *senderCache,
 	byteArena *readByteArena,
 	deferClientMsgNo bool,
-) ([]byte, error) {
+	deferFromUID bool,
+) (deferredRowStrings, error) {
 	if row == nil {
-		return nil, dberrors.ErrInvalidArgument
+		return deferredRowStrings{}, dberrors.ErrInvalidArgument
 	}
 	env, err := rowcodec.UnwrapBorrowed(key, value)
 	if err != nil {
-		return nil, err
+		return deferredRowStrings{}, err
 	}
 	if env.Version != messageValueVersion || env.Codec != rowcodec.CodecColumns {
-		return nil, fmt.Errorf("%w: invalid message header envelope", dberrors.ErrCorruptValue)
+		return deferredRowStrings{}, fmt.Errorf("%w: invalid message header envelope", dberrors.ErrCorruptValue)
 	}
 
 	data := env.Payload
@@ -203,7 +212,7 @@ func decodeMessageHeaderFast(
 		if delta == 0 {
 			ext, rest, ok := fastReadUvarint(data)
 			if !ok || ext == 0 || ext > uint64(^uint16(0)) {
-				return nil, fmt.Errorf("%w: invalid extended column delta", dberrors.ErrCorruptValue)
+				return deferredRowStrings{}, fmt.Errorf("%w: invalid extended column delta", dberrors.ErrCorruptValue)
 			}
 			delta = uint16(ext)
 			data = rest
@@ -219,59 +228,59 @@ func decodeMessageHeaderFast(
 		case rowcodec.TypeString, rowcodec.TypeBytes:
 			length, rest, ok := fastReadUvarint(data)
 			if !ok {
-				return nil, fmt.Errorf("%w: invalid bytes length", dberrors.ErrCorruptValue)
+				return deferredRowStrings{}, fmt.Errorf("%w: invalid bytes length", dberrors.ErrCorruptValue)
 			}
 			if uint64(len(rest)) < length {
-				return nil, fmt.Errorf("%w: bytes payload truncated", dberrors.ErrCorruptValue)
+				return deferredRowStrings{}, fmt.Errorf("%w: bytes payload truncated", dberrors.ErrCorruptValue)
 			}
 			valBytes = rest[:length]
 			data = rest[length:]
 		case rowcodec.TypeInt64, rowcodec.TypeUint64:
 			v, rest, ok := fastReadUvarint(data)
 			if !ok {
-				return nil, fmt.Errorf("%w: invalid varint", dberrors.ErrCorruptValue)
+				return deferredRowStrings{}, fmt.Errorf("%w: invalid varint", dberrors.ErrCorruptValue)
 			}
 			valU64 = v
 			data = rest
 		case rowcodec.TypeBool:
 			if len(data) < 1 {
-				return nil, fmt.Errorf("%w: bool payload truncated", dberrors.ErrCorruptValue)
+				return deferredRowStrings{}, fmt.Errorf("%w: bool payload truncated", dberrors.ErrCorruptValue)
 			}
 			data = data[1:]
 		case rowcodec.TypeUint8:
 			if len(data) < 1 {
-				return nil, fmt.Errorf("%w: uint8 payload truncated", dberrors.ErrCorruptValue)
+				return deferredRowStrings{}, fmt.Errorf("%w: uint8 payload truncated", dberrors.ErrCorruptValue)
 			}
 			valU8 = data[0]
 			data = data[1:]
 		default:
-			return nil, fmt.Errorf("%w: unsupported value type %d", dberrors.ErrCorruptValue, typ)
+			return deferredRowStrings{}, fmt.Errorf("%w: unsupported value type %d", dberrors.ErrCorruptValue, typ)
 		}
 
 		switch colID {
 		case messageColumnIDMessageID:
 			if typ != rowcodec.TypeUint64 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
 			}
 			row.MessageID = valU64
 		case messageColumnIDFramerFlags:
 			if typ != rowcodec.TypeUint8 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint8)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint8)
 			}
 			row.FramerFlags = valU8
 		case messageColumnIDSetting:
 			if typ != rowcodec.TypeUint8 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint8)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint8)
 			}
 			row.Setting = valU8
 		case messageColumnIDStreamFlag:
 			if typ != rowcodec.TypeUint8 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint8)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint8)
 			}
 			row.StreamFlag = valU8
 		case messageColumnIDMsgKey:
 			if typ != rowcodec.TypeString {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
 			}
 			if len(valBytes) == 0 {
 				row.MsgKey = ""
@@ -282,17 +291,17 @@ func decodeMessageHeaderFast(
 			}
 		case messageColumnIDExpire:
 			if typ != rowcodec.TypeUint64 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
 			}
 			row.Expire = valU64
 		case messageColumnIDClientSeq:
 			if typ != rowcodec.TypeUint64 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
 			}
 			row.ClientSeq = valU64
 		case messageColumnIDClientMsgNo:
 			if typ != rowcodec.TypeString {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
 			}
 			if len(valBytes) == 0 {
 				row.ClientMsgNo = ""
@@ -303,7 +312,7 @@ func decodeMessageHeaderFast(
 			}
 		case messageColumnIDStreamNo:
 			if typ != rowcodec.TypeString {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
 			}
 			if len(valBytes) == 0 {
 				row.StreamNo = ""
@@ -314,17 +323,17 @@ func decodeMessageHeaderFast(
 			}
 		case messageColumnIDStreamID:
 			if typ != rowcodec.TypeUint64 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
 			}
 			row.StreamID = valU64
 		case messageColumnIDTimestamp:
 			if typ != rowcodec.TypeInt64 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeInt64)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeInt64)
 			}
 			row.Timestamp = decodeZigZagInt64(valU64)
 		case messageColumnIDChannelID:
 			if typ != rowcodec.TypeString {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
 			}
 			if len(valBytes) == 0 {
 				row.ChannelID = ""
@@ -337,12 +346,12 @@ func decodeMessageHeaderFast(
 			}
 		case messageColumnIDChannelType:
 			if typ != rowcodec.TypeUint8 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint8)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint8)
 			}
 			row.ChannelType = valU8
 		case messageColumnIDTopic:
 			if typ != rowcodec.TypeString {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
 			}
 			if len(valBytes) == 0 {
 				row.Topic = ""
@@ -353,7 +362,7 @@ func decodeMessageHeaderFast(
 			}
 		case messageColumnIDFromUID:
 			if typ != rowcodec.TypeString {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeString)
 			}
 			if len(valBytes) == 0 {
 				row.FromUID = ""
@@ -374,17 +383,17 @@ func decodeMessageHeaderFast(
 			}
 		case messageColumnIDPayloadHash:
 			if typ != rowcodec.TypeUint64 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
 			}
 			row.PayloadHash = valU64
 		case messageColumnIDPayloadSize:
 			if typ != rowcodec.TypeUint64 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeUint64)
 			}
 			row.PayloadSize = valU64
 		case messageColumnIDPayload:
 			if typ != rowcodec.TypeBytes {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeBytes)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeBytes)
 			}
 			if byteArena != nil {
 				row.Payload = byteArena.copyBytes(valBytes)
@@ -395,7 +404,7 @@ func decodeMessageHeaderFast(
 			}
 		case messageColumnIDPublicationMetadata:
 			if typ != rowcodec.TypeBytes {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeBytes)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeBytes)
 			}
 			if byteArena != nil {
 				row.PublicationMetadata = byteArena.copyBytes(valBytes)
@@ -406,18 +415,26 @@ func decodeMessageHeaderFast(
 			}
 		case messageColumnIDServerTimestampMS:
 			if typ != rowcodec.TypeInt64 {
-				return nil, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeInt64)
+				return deferredRowStrings{}, fmt.Errorf("%w: column %d type %d is not %d", dberrors.ErrCorruptValue, colID, typ, rowcodec.TypeInt64)
 			}
 			row.ServerTimestampMS = decodeZigZagInt64(valU64)
 		}
 	}
 
-	var deferredCMN []byte
-	if deferClientMsgNo && len(rawClientMsgNo) > 0 && len(row.PublicationMetadata) == 0 {
-		deferredCMN = rawClientMsgNo
-		rawBytes -= len(rawClientMsgNo)
-		rawClientMsgNo = nil
-		rawCount--
+	var deferred deferredRowStrings
+	if len(row.PublicationMetadata) == 0 {
+		if deferClientMsgNo && len(rawClientMsgNo) > 0 {
+			deferred.clientMsgNo = rawClientMsgNo
+			rawBytes -= len(rawClientMsgNo)
+			rawClientMsgNo = nil
+			rawCount--
+		}
+		if deferFromUID && len(rawFromUID) > 0 {
+			deferred.fromUID = rawFromUID
+			rawBytes -= len(rawFromUID)
+			rawFromUID = nil
+			rawCount--
+		}
 	}
 	if rawCount > 0 {
 		materializeRowStrings(row, rawMsgKey, rawClientMsgNo, rawStreamNo, rawChannelID, rawTopic, rawFromUID, rawCount, rawBytes)
@@ -426,9 +443,9 @@ func decodeMessageHeaderFast(
 		senders.add(row.FromUID)
 	}
 	if err := row.validate(); err != nil {
-		return nil, fmt.Errorf("%w: invalid message header", dberrors.ErrCorruptValue)
+		return deferredRowStrings{}, fmt.Errorf("%w: invalid message header", dberrors.ErrCorruptValue)
 	}
-	return deferredCMN, nil
+	return deferred, nil
 }
 
 func materializeRowStrings(

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -16,8 +17,11 @@ import (
 	messagedb "github.com/WuKongIM/WuKongIM/pkg/db/message"
 	channel "github.com/WuKongIM/WuKongIM/pkg/db/message/channelcompat"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/WuKongIM/WuKongIM/pkg/wklog"
 )
+
+var chMessageSlicePool = readpool.NewSlicePool[ch.Message](2048)
 
 // DefaultCommitShards keeps one group-commit stream per physical message DB.
 const DefaultCommitShards = 1
@@ -276,9 +280,10 @@ func releasePersistedHeadBatchScratch(s *persistedHeadBatchScratch) {
 }
 
 type persistedMessageCMNRef struct {
-	flatIdx int
-	off     int
-	end     int
+	flatIdx   int
+	isFromUID bool
+	off       int
+	end       int
 }
 
 type persistedMessageBatchScratch struct {
@@ -498,14 +503,21 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 	if estMsgs < 16 {
 		estMsgs = 16
 	}
-	msgSlab := make([]ch.Message, 0, estMsgs)
-	if cap(scratch.cmnRefs) < estMsgs {
-		scratch.cmnRefs = make([]persistedMessageCMNRef, 0, estMsgs)
+	msgSlab := chMessageSlicePool.MakeCap(readpool.FromContext(ctx), estMsgs)
+	if cap(scratch.cmnRefs) < estMsgs*2 {
+		scratch.cmnRefs = make([]persistedMessageCMNRef, 0, estMsgs*2)
 	}
 	cmnRefs = scratch.cmnRefs[:0]
-	cmnBuf.Grow(estMsgs * 24)
+	cmnBuf.Grow(estMsgs * 32)
+	var (
+		lastFromBuf [128]byte
+		lastFromLen int
+		lastFromOff int
+		lastFromEnd int
+		hasLastFrom bool
+	)
 
-	budgetExceeded, err := f.engine.ReadPersistedMessagesBatchWithCMN(ctx, items, maxBatchBytes, outcomes, func(index int, msg channel.Message, rawCMN []byte) {
+	budgetExceeded, err := f.engine.ReadPersistedMessagesBatchDeferred(ctx, items, maxBatchBytes, outcomes, func(index int, msg channel.Message, rawCMN []byte, rawFrom []byte) {
 		flatIdx := len(msgSlab)
 		msgSlab = append(msgSlab, fromOwnedDBMessage(msg))
 		r := &ranges[index]
@@ -519,6 +531,24 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 			cmnBuf.Write(rawCMN)
 			cmnRefs = append(cmnRefs, persistedMessageCMNRef{flatIdx: flatIdx, off: off, end: cmnBuf.Len()})
 		}
+		if len(rawFrom) > 0 {
+			if hasLastFrom && len(rawFrom) == lastFromLen && bytes.Equal(rawFrom, lastFromBuf[:lastFromLen]) {
+				cmnRefs = append(cmnRefs, persistedMessageCMNRef{flatIdx: flatIdx, isFromUID: true, off: lastFromOff, end: lastFromEnd})
+			} else {
+				off := cmnBuf.Len()
+				cmnBuf.Write(rawFrom)
+				end := cmnBuf.Len()
+				cmnRefs = append(cmnRefs, persistedMessageCMNRef{flatIdx: flatIdx, isFromUID: true, off: off, end: end})
+				if len(rawFrom) <= len(lastFromBuf) {
+					lastFromLen = copy(lastFromBuf[:], rawFrom)
+					lastFromOff = off
+					lastFromEnd = end
+					hasLastFrom = true
+				} else {
+					hasLastFrom = false
+				}
+			}
+		}
 	})
 	scratch.cmnRefs = cmnRefs
 	if err != nil {
@@ -530,7 +560,11 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 	if len(cmnRefs) > 0 {
 		cmnPool := cmnBuf.String()
 		for _, ref := range cmnRefs {
-			msgSlab[ref.flatIdx].ClientMsgNo = cmnPool[ref.off:ref.end]
+			if ref.isFromUID {
+				msgSlab[ref.flatIdx].FromUID = cmnPool[ref.off:ref.end]
+			} else {
+				msgSlab[ref.flatIdx].ClientMsgNo = cmnPool[ref.off:ref.end]
+			}
 		}
 	}
 	for i := range outcomes {
@@ -1313,17 +1347,22 @@ func (a *messageDBChannelStoreAdapter) ReadCommitted(ctx context.Context, req Re
 			capHint = 256
 		}
 	}
-	out := make([]ch.Message, 0, capHint)
+	out := chMessageSlicePool.MakeCap(readpool.FromContext(ctx), capHint)
 	next := readFrom
 	var (
 		cmnBuf       strings.Builder
 		cmnRefsStack [64]persistedMessageCMNRef
 		cmnRefs      = cmnRefsStack[:0]
+		lastFromBuf  [128]byte
+		lastFromLen  int
+		lastFromOff  int
+		lastFromEnd  int
+		hasLastFrom  bool
 	)
 	// Stream messages directly into out without intermediate []messageRow or
-	// []channel.Message slices while packing deferred ClientMsgNo strings into
-	// one immutable chunk and preserving exact NextSeq boundary semantics.
-	err := a.store.VisitMessagesBySeqWithCMN(ctx, readFrom, 0, req.MaxSeq, req.Limit, req.MaxBytes, req.Reverse, func(msg channel.Message, rawCMN []byte) bool {
+	// []channel.Message slices while packing deferred ClientMsgNo and FromUID
+	// strings into one immutable chunk and preserving exact NextSeq semantics.
+	err := a.store.VisitMessagesBySeqDeferred(ctx, readFrom, 0, req.MaxSeq, req.Limit, req.MaxBytes, req.Reverse, func(msg channel.Message, rawCMN []byte, rawFrom []byte) bool {
 		if req.MinSeq > 0 && msg.MessageSeq < req.MinSeq {
 			if req.Reverse {
 				next = req.MinSeq - 1
@@ -1341,11 +1380,32 @@ func (a *messageDBChannelStoreAdapter) ReadCommitted(ctx context.Context, req Re
 		out = append(out, fromOwnedDBMessage(msg))
 		if len(rawCMN) > 0 {
 			if cmnBuf.Len() == 0 && capHint > 1 {
-				cmnBuf.Grow(min(capHint*24, 4096))
+				cmnBuf.Grow(min(capHint*32, 4096))
 			}
 			off := cmnBuf.Len()
 			cmnBuf.Write(rawCMN)
 			cmnRefs = append(cmnRefs, persistedMessageCMNRef{flatIdx: flatIdx, off: off, end: cmnBuf.Len()})
+		}
+		if len(rawFrom) > 0 {
+			if hasLastFrom && len(rawFrom) == lastFromLen && bytes.Equal(rawFrom, lastFromBuf[:lastFromLen]) {
+				cmnRefs = append(cmnRefs, persistedMessageCMNRef{flatIdx: flatIdx, isFromUID: true, off: lastFromOff, end: lastFromEnd})
+			} else {
+				if cmnBuf.Len() == 0 && capHint > 1 {
+					cmnBuf.Grow(min(capHint*32, 4096))
+				}
+				off := cmnBuf.Len()
+				cmnBuf.Write(rawFrom)
+				end := cmnBuf.Len()
+				cmnRefs = append(cmnRefs, persistedMessageCMNRef{flatIdx: flatIdx, isFromUID: true, off: off, end: end})
+				if len(rawFrom) <= len(lastFromBuf) {
+					lastFromLen = copy(lastFromBuf[:], rawFrom)
+					lastFromOff = off
+					lastFromEnd = end
+					hasLastFrom = true
+				} else {
+					hasLastFrom = false
+				}
+			}
 		}
 		if req.Reverse {
 			if msg.MessageSeq == 0 {
@@ -1364,7 +1424,11 @@ func (a *messageDBChannelStoreAdapter) ReadCommitted(ctx context.Context, req Re
 	if len(cmnRefs) > 0 {
 		cmnPool := cmnBuf.String()
 		for _, ref := range cmnRefs {
-			out[ref.flatIdx].ClientMsgNo = cmnPool[ref.off:ref.end]
+			if ref.isFromUID {
+				out[ref.flatIdx].FromUID = cmnPool[ref.off:ref.end]
+			} else {
+				out[ref.flatIdx].ClientMsgNo = cmnPool[ref.off:ref.end]
+			}
 		}
 	}
 	return ReadCommittedResult{Messages: out, NextSeq: next}, nil

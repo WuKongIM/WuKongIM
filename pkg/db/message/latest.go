@@ -179,7 +179,7 @@ func getMessageRowBySeqWithPrefixExpected(ctx context.Context, db *MessageDB, ch
 		arenaPtr = &byteArena
 	}
 	okHeader, err := db.engine.View(headerKey, func(headerValue []byte) error {
-		_, err := decodeMessageHeaderFast(headerKey, headerValue, &row, expectedChannelID, "", nil, arenaPtr, false)
+		_, err := decodeMessageHeaderFast(headerKey, headerValue, &row, expectedChannelID, "", nil, arenaPtr, false, false)
 		return err
 	})
 	if err != nil {
@@ -207,11 +207,12 @@ func getMessageRowBySeqWithIterExpected(
 	senders *senderCache,
 	byteArena *readByteArena,
 	deferCMN bool,
+	deferFromUID bool,
 	seq uint64,
 	keyBuf *[keyScratchBufSize]byte,
-) (messageRow, []byte, bool, error) {
+) (messageRow, deferredRowStrings, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return messageRow{}, nil, false, err
+		return messageRow{}, deferredRowStrings{}, false, err
 	}
 	var headerKey []byte
 	if len(rowPrefix) > 0 {
@@ -222,23 +223,23 @@ func getMessageRowBySeqWithIterExpected(
 		headerKey = appendMessageRowKey(keyBuf[:0], channelKey, seq, messageHeaderFamilyID)
 	}
 	if !iter.SeekGE(headerKey) {
-		return messageRow{}, nil, false, iter.Error()
+		return messageRow{}, deferredRowStrings{}, false, iter.Error()
 	}
 	foundKey := iter.KeyView()
 	if !bytes.Equal(foundKey, headerKey) {
-		return messageRow{}, nil, false, nil
+		return messageRow{}, deferredRowStrings{}, false, nil
 	}
 	headerValue, err := iter.ValueView()
 	if err != nil {
-		return messageRow{}, nil, false, err
+		return messageRow{}, deferredRowStrings{}, false, err
 	}
 	row := messageRow{MessageSeq: seq}
-	rawCMN, err := decodeMessageHeaderFast(foundKey, headerValue, &row, expectedChannelID, expectedFromUID, senders, byteArena, deferCMN)
+	deferred, err := decodeMessageHeaderFast(foundKey, headerValue, &row, expectedChannelID, expectedFromUID, senders, byteArena, deferCMN, deferFromUID)
 	if err != nil {
-		return messageRow{}, nil, false, err
+		return messageRow{}, deferredRowStrings{}, false, err
 	}
 	if err := validateMaterializedMessageRow(row); err != nil {
-		return messageRow{}, nil, false, err
+		return messageRow{}, deferredRowStrings{}, false, err
 	}
-	return row, rawCMN, true, nil
+	return row, deferred, true, nil
 }

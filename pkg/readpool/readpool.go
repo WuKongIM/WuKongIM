@@ -17,7 +17,9 @@ const (
 	unleasedSlabMaxSize  = 4096
 	unleasedSlabMaxItem  = 1024
 
-	leaseInlineSlabs = 8
+	leaseInlineSlabs  = 8
+	leaseInlineExtras = 8
+	maxExtraOverflow  = 64
 )
 
 var chunkClassSizes = [...]int{
@@ -55,20 +57,41 @@ type pooledSlab struct {
 	bp       *[]byte
 }
 
-// Lease owns a bounded set of pooled read-payload byte slabs scoped to one
-// synchronous request (such as an HTTP read response or an inter-node RPC read
-// reply). Callers must invoke Release only after all synchronous serialization
-// and worker goroutines using copied byte slices have completed.
+type sliceReleaser interface {
+	releaseAny(any)
+}
+
+type pooledExtra struct {
+	releaser sliceReleaser
+	item     any
+}
+
+var extraOverflowPool = sync.Pool{
+	New: func() any {
+		s := make([]pooledExtra, 0, 32)
+		return &s
+	},
+}
+
+// Lease owns a bounded set of pooled read-payload byte slabs and request-scoped
+// result slices scoped to one synchronous request (such as an HTTP read
+// response or an inter-node RPC read reply). Callers must invoke Release only
+// after all synchronous serialization and worker goroutines using borrowed
+// slices have completed.
 //
 // Lease instances are never recycled themselves, so released stays permanently
-// true after Release; any late BorrowChunk falls back cleanly to plain heap
-// allocation without racing recycled slabs.
+// true after Release; any late BorrowChunk or SlicePool borrow falls back
+// cleanly to plain heap allocation without racing recycled slabs.
 type Lease struct {
-	mu          sync.Mutex
-	released    bool
-	inlineCount int
-	inlineSlabs [leaseInlineSlabs]pooledSlab
-	overflow    []pooledSlab
+	mu              sync.Mutex
+	released        bool
+	inlineCount     int
+	inlineSlabs     [leaseInlineSlabs]pooledSlab
+	overflow        []pooledSlab
+	extraCount      int
+	inlineExtras    [leaseInlineExtras]pooledExtra
+	extraOverflowBp *[]pooledExtra
+	extraOverflow   []pooledExtra
 }
 
 // WithContext creates a fresh request-scoped Lease and attaches it to a
@@ -124,8 +147,36 @@ func (l *Lease) BorrowChunk(minCap int) []byte {
 	return buf
 }
 
-// Release returns all slabs borrowed under this Lease to their size-class pools.
-// Release is safe to call multiple times and safe to race with BorrowChunk.
+// registerExtra attaches one pooled typed slice to this Lease until Release.
+// Returns false if the lease is nil or already released.
+func (l *Lease) registerExtra(releaser sliceReleaser, item any) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	if l.released {
+		l.mu.Unlock()
+		return false
+	}
+	entry := pooledExtra{releaser: releaser, item: item}
+	if l.extraCount < len(l.inlineExtras) {
+		l.inlineExtras[l.extraCount] = entry
+		l.extraCount++
+	} else {
+		if l.extraOverflowBp == nil {
+			bp := extraOverflowPool.Get().(*[]pooledExtra)
+			l.extraOverflowBp = bp
+			l.extraOverflow = (*bp)[:0]
+		}
+		l.extraOverflow = append(l.extraOverflow, entry)
+	}
+	l.mu.Unlock()
+	return true
+}
+
+// Release returns all slabs and typed slices borrowed under this Lease to their
+// size-class pools. Release is safe to call multiple times and safe to race
+// with concurrent borrows.
 func (l *Lease) Release() {
 	if l == nil {
 		return
@@ -139,9 +190,17 @@ func (l *Lease) Release() {
 	inlineCount := l.inlineCount
 	inline := l.inlineSlabs
 	overflow := l.overflow
+	extraCount := l.extraCount
+	inlineExtras := l.inlineExtras
+	extraOverflowBp := l.extraOverflowBp
+	extraOverflow := l.extraOverflow
 	l.inlineCount = 0
 	l.inlineSlabs = [leaseInlineSlabs]pooledSlab{}
 	l.overflow = nil
+	l.extraCount = 0
+	l.inlineExtras = [leaseInlineExtras]pooledExtra{}
+	l.extraOverflowBp = nil
+	l.extraOverflow = nil
 	l.mu.Unlock()
 
 	for i := range inlineCount {
@@ -150,6 +209,20 @@ func (l *Lease) Release() {
 	}
 	for _, entry := range overflow {
 		chunkClassPools[entry.classIdx].Put(entry.bp)
+	}
+	for i := range extraCount {
+		entry := inlineExtras[i]
+		entry.releaser.releaseAny(entry.item)
+	}
+	for _, entry := range extraOverflow {
+		entry.releaser.releaseAny(entry.item)
+	}
+	if extraOverflowBp != nil {
+		clear(extraOverflow)
+		if cap(extraOverflow) <= maxExtraOverflow {
+			*extraOverflowBp = extraOverflow[:0]
+			extraOverflowPool.Put(extraOverflowBp)
+		}
 	}
 }
 

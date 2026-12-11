@@ -9,6 +9,13 @@ import (
 	pkgcluster "github.com/WuKongIM/WuKongIM/pkg/cluster"
 	clusterchannels "github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
+)
+
+var (
+	infraCommittedReadSlicePool = readpool.NewSlicePool[clusterchannels.CommittedRead](256)
+	infraMsgScanResultSlicePool = readpool.NewSlicePool[message.MessageScanResult](256)
+	infraSyncedMsgSlicePool     = readpool.NewSlicePool[message.SyncedMessage](2048)
 )
 
 // ChannelMessageReadNode is the cluster committed message read surface used by internal.
@@ -62,7 +69,8 @@ func (r *CommittedMessageReader) ReadCommittedMessages(ctx context.Context, quer
 	if !ok {
 		return nil, message.ErrSyncBatchReaderRequired
 	}
-	reads := messageScanReads(queries)
+	lease := readpool.FromContext(ctx)
+	reads := messageScanReadsWithLease(queries, lease)
 	readResults, err := batchNode.ReadChannelCommittedBatch(ctx, reads)
 	if err != nil {
 		return nil, mapAppendError(err)
@@ -71,7 +79,7 @@ func (r *CommittedMessageReader) ReadCommittedMessages(ctx context.Context, quer
 		return nil, message.ErrSyncBatchResultMismatch
 	}
 	_, ownedNode := r.node.(*pkgcluster.Node)
-	results := make([]message.MessageScanResult, len(readResults))
+	results := infraMsgScanResultSlicePool.MakeLen(lease, len(readResults))
 	totalMsgs := 0
 	for i := range readResults {
 		if readResults[i].Err == nil {
@@ -80,7 +88,7 @@ func (r *CommittedMessageReader) ReadCommittedMessages(ctx context.Context, quer
 	}
 	var msgSlab []message.SyncedMessage
 	if totalMsgs > 0 {
-		msgSlab = make([]message.SyncedMessage, totalMsgs)
+		msgSlab = infraSyncedMsgSlicePool.MakeLen(lease, totalMsgs)
 	}
 	slabPos := 0
 	for index, read := range readResults {
@@ -160,7 +168,11 @@ func maxInt() int {
 }
 
 func messageScanReads(queries []message.MessageScanQuery) []clusterchannels.CommittedRead {
-	reads := make([]clusterchannels.CommittedRead, len(queries))
+	return messageScanReadsWithLease(queries, nil)
+}
+
+func messageScanReadsWithLease(queries []message.MessageScanQuery, lease *readpool.Lease) []clusterchannels.CommittedRead {
+	reads := infraCommittedReadSlicePool.MakeLen(lease, len(queries))
 	for index, query := range queries {
 		reads[index] = clusterchannels.CommittedRead{
 			ChannelID: channelruntime.ChannelID{ID: query.ChannelID.ID, Type: query.ChannelID.Type},

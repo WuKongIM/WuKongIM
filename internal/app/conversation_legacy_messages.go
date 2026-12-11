@@ -5,6 +5,13 @@ import (
 
 	conversationusecase "github.com/WuKongIM/WuKongIM/internal/usecase/conversation"
 	messageusecase "github.com/WuKongIM/WuKongIM/internal/usecase/message"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
+)
+
+var (
+	appSyncChannelMsgQueryPool     = readpool.NewSlicePool[messageusecase.SyncChannelMessagesQuery](256)
+	appLegacyMsgReadResultPool     = readpool.NewSlicePool[conversationusecase.LegacyMessageReadResult](256)
+	appLegacyRecentMessageSlabPool = readpool.NewSlicePool[conversationusecase.LegacyRecentMessage](2048)
 )
 
 // conversationLegacyMessageReader adapts the message use case to the narrow
@@ -22,7 +29,8 @@ func (r conversationLegacyMessageReader) ReadOwnedLegacyMessagesBatch(ctx contex
 }
 
 func (r conversationLegacyMessageReader) ReadLegacyMessagesBatch(ctx context.Context, uid string, queries []conversationusecase.LegacyMessageQuery) ([]conversationusecase.LegacyMessageReadResult, error) {
-	items := make([]messageusecase.SyncChannelMessagesQuery, len(queries))
+	lease := readpool.FromContext(ctx)
+	items := appSyncChannelMsgQueryPool.MakeLen(lease, len(queries))
 	for index, query := range queries {
 		items[index] = messageusecase.SyncChannelMessagesQuery{
 			ChannelID: query.ChannelID, ChannelType: query.ChannelType,
@@ -38,14 +46,14 @@ func (r conversationLegacyMessageReader) ReadLegacyMessagesBatch(ctx context.Con
 	if err != nil {
 		return nil, err
 	}
-	results := make([]conversationusecase.LegacyMessageReadResult, len(batch.Items))
+	results := appLegacyMsgReadResultPool.MakeLen(lease, len(batch.Items))
 	totalMsgs := 0
 	for i := range batch.Items {
 		totalMsgs += len(batch.Items[i].Result.Messages)
 	}
 	var msgSlab []conversationusecase.LegacyRecentMessage
 	if totalMsgs > 0 {
-		msgSlab = make([]conversationusecase.LegacyRecentMessage, totalMsgs)
+		msgSlab = appLegacyRecentMessageSlabPool.MakeLen(lease, totalMsgs)
 	}
 	slabPos := 0
 	for index, item := range batch.Items {

@@ -20,10 +20,30 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/dataformat"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/raftlog"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
 	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
+
+var (
+	clusterMetaSlicePool      = readpool.NewSlicePool[channelruntime.Meta](256)
+	clusterMsgPtrSlicePool    = readpool.NewSlicePool[*channelruntime.Message](256)
+	clusterPermReadSlicePool  = readpool.NewSlicePool[slotproxy.PermissionMetadataRead](256)
+	clusterUpdateReadPool     = readpool.NewSlicePool[metadb.MessageUpdateRead](256)
+	clusterUpdateIDUint64Pool = readpool.NewSlicePool[uint64](256)
+)
+
+func noopCancel() {}
+
+func withBoundedTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok && !deadline.After(time.Now().Add(timeout)) {
+			return ctx, noopCancel
+		}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
 
 // Option customizes Node construction.
 type Option func(*Node)
@@ -1283,12 +1303,13 @@ func (n *Node) readChannelConversationHeads(ctx context.Context, ids []channelru
 	})
 	// Injected services may resolve a different authoritative metadata source.
 	useResolved := persisted && n.defaultChannels && n.defaultSlotProxy != nil && hasResolvedReader
+	lease := readpool.FromContext(ctx)
 	var eligibleMetas []channelruntime.Meta
 	headCtx := ctx
 	if useResolved {
-		eligibleMetas = make([]channelruntime.Meta, 0, len(ids))
+		eligibleMetas = clusterMetaSlicePool.MakeCap(lease, len(ids))
 		var cancel context.CancelFunc
-		headCtx, cancel = context.WithTimeout(ctx, channels.PersistedConversationReadTimeout)
+		headCtx, cancel = withBoundedTimeout(ctx, channels.PersistedConversationReadTimeout)
 		defer cancel()
 	}
 	metadataResults := n.readConversationChannelMetadataBatch(headCtx, ids, useResolved)
@@ -1396,7 +1417,7 @@ func (n *Node) readChannelConversationHeads(ctx context.Context, ids []channelru
 	if len(batch) != len(queryIDs) {
 		return nil, channelruntime.ErrInvalidConfig
 	}
-	targets := make([]*channelruntime.Message, 0, len(batch))
+	targets := clusterMsgPtrSlicePool.MakeCap(lease, len(batch))
 	for i := range batch {
 		if batch[i].Err == nil && batch[i].Head.Found {
 			targets = append(targets, &batch[i].Head.Message)
@@ -1473,7 +1494,7 @@ func (n *Node) ReadChannelPersistedThreadSummaries(ctx context.Context, ids []ch
 		return nil, ErrNotStarted
 	}
 
-	headCtx, cancel := context.WithTimeout(ctx, channels.PersistedConversationReadTimeout)
+	headCtx, cancel := withBoundedTimeout(ctx, channels.PersistedConversationReadTimeout)
 	defer cancel()
 
 	eligibleIDs := ids
@@ -1579,7 +1600,7 @@ func (n *Node) ReadChannelPersistedThreadSummaries(ctx context.Context, ids []ch
 
 func (n *Node) readConversationChannelMetadataBatch(ctx context.Context, ids []channelruntime.ChannelID, includeRuntime bool) []slotproxy.PermissionMetadataReadResult {
 	if n != nil && n.defaultSlotProxy != nil {
-		reads := make([]slotproxy.PermissionMetadataRead, len(ids))
+		reads := clusterPermReadSlicePool.MakeLen(readpool.FromContext(ctx), len(ids))
 		kind := slotproxy.PermissionMetadataReadChannel
 		if includeRuntime {
 			kind = slotproxy.PermissionMetadataReadConversation

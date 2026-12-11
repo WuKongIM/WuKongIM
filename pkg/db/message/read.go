@@ -23,32 +23,38 @@ const (
 // and sync.Pool churn. Two size classes keep small tail scans (<= 8 rows)
 // L1-resident (~1.8 KiB) while supporting up to 64-row scans.
 type reverseForwardScratch struct {
-	rows      []messageRow
-	cmnStarts []int
-	cmnEnds   []int
-	cmnBuf    []byte
-	large     bool
+	rows       []messageRow
+	cmnStarts  []int
+	cmnEnds    []int
+	fromStarts []int
+	fromEnds   []int
+	strBuf     []byte
+	large      bool
 }
 
 var (
 	reverseForwardSmallScratchPool = sync.Pool{
 		New: func() any {
 			return &reverseForwardScratch{
-				rows:      make([]messageRow, reverseForwardFastPathSmallLimit),
-				cmnStarts: make([]int, reverseForwardFastPathSmallLimit),
-				cmnEnds:   make([]int, reverseForwardFastPathSmallLimit),
-				cmnBuf:    make([]byte, 0, 512),
+				rows:       make([]messageRow, reverseForwardFastPathSmallLimit),
+				cmnStarts:  make([]int, reverseForwardFastPathSmallLimit),
+				cmnEnds:    make([]int, reverseForwardFastPathSmallLimit),
+				fromStarts: make([]int, reverseForwardFastPathSmallLimit),
+				fromEnds:   make([]int, reverseForwardFastPathSmallLimit),
+				strBuf:     make([]byte, 0, 512),
 			}
 		},
 	}
 	reverseForwardLargeScratchPool = sync.Pool{
 		New: func() any {
 			return &reverseForwardScratch{
-				rows:      make([]messageRow, reverseForwardFastPathMaxLimit),
-				cmnStarts: make([]int, reverseForwardFastPathMaxLimit),
-				cmnEnds:   make([]int, reverseForwardFastPathMaxLimit),
-				cmnBuf:    make([]byte, 0, 2048),
-				large:     true,
+				rows:       make([]messageRow, reverseForwardFastPathMaxLimit),
+				cmnStarts:  make([]int, reverseForwardFastPathMaxLimit),
+				cmnEnds:    make([]int, reverseForwardFastPathMaxLimit),
+				fromStarts: make([]int, reverseForwardFastPathMaxLimit),
+				fromEnds:   make([]int, reverseForwardFastPathMaxLimit),
+				strBuf:     make([]byte, 0, 2048),
+				large:      true,
 			}
 		},
 	}
@@ -61,7 +67,7 @@ func borrowReverseForwardScratch(spanCount int) *reverseForwardScratch {
 	} else {
 		s = reverseForwardLargeScratchPool.Get().(*reverseForwardScratch)
 	}
-	s.cmnBuf = s.cmnBuf[:0]
+	s.strBuf = s.strBuf[:0]
 	return s
 }
 
@@ -70,18 +76,18 @@ func releaseReverseForwardScratch(s *reverseForwardScratch) {
 		return
 	}
 	if s.large {
-		if cap(s.cmnBuf) > 16<<10 {
-			s.cmnBuf = make([]byte, 0, 2048)
+		if cap(s.strBuf) > 16<<10 {
+			s.strBuf = make([]byte, 0, 2048)
 		} else {
-			s.cmnBuf = s.cmnBuf[:0]
+			s.strBuf = s.strBuf[:0]
 		}
 		reverseForwardLargeScratchPool.Put(s)
 		return
 	}
-	if cap(s.cmnBuf) > 4<<10 {
-		s.cmnBuf = make([]byte, 0, 512)
+	if cap(s.strBuf) > 4<<10 {
+		s.strBuf = make([]byte, 0, 512)
 	} else {
-		s.cmnBuf = s.cmnBuf[:0]
+		s.strBuf = s.strBuf[:0]
 	}
 	reverseForwardSmallScratchPool.Put(s)
 }
@@ -137,21 +143,28 @@ func (l *ChannelLog) ReadReverse(ctx context.Context, fromSeq uint64, opts ReadO
 	var (
 		strPool stringChunkPool
 	)
-	assignCMN := func(idx int, s string) {
+	assignStr := func(idx int, field uint8, s string) {
+		if field == stringChunkFieldFromUID {
+			messages[idx].FromUID = s
+			return
+		}
 		messages[idx].ClientMsgNo = s
 	}
-	err := scanMessageRowsReverseRawDeferred(ctx, l.db, l.key, rowPrefix, l.id.ID, fromSeq, 0, opts, func(row messageRow, rawCMN []byte) bool {
+	err := scanMessageRowsReverseRawDeferred(ctx, l.db, l.key, rowPrefix, l.id.ID, fromSeq, 0, opts, true, func(row messageRow, deferred deferredRowStrings) bool {
 		idx := len(messages)
 		messages = append(messages, ownedMessageFromRow(row))
-		if len(rawCMN) > 0 {
-			strPool.add(idx, rawCMN, assignCMN)
+		if len(deferred.clientMsgNo) > 0 {
+			strPool.addClientMsgNo(idx, deferred.clientMsgNo, nil, assignStr)
+		}
+		if len(deferred.fromUID) > 0 {
+			strPool.addFromUID(idx, deferred.fromUID, nil, assignStr)
 		}
 		return true
 	})
 	if err != nil {
 		return nil, err
 	}
-	strPool.flush(assignCMN)
+	strPool.flush(nil, assignStr)
 	return messages, nil
 }
 
@@ -175,7 +188,8 @@ func scanMessageRowsReverseRawDeferred(
 	fromSeq uint64,
 	minSeq uint64,
 	opts ReadOptions,
-	emit func(messageRow, []byte) bool,
+	deferFromUID bool,
+	emit func(messageRow, deferredRowStrings) bool,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -192,7 +206,7 @@ func scanMessageRowsReverseRawDeferred(
 			return err
 		}
 		if found {
-			emit(row, nil)
+			emit(row, deferredRowStrings{})
 			return nil
 		}
 	}
@@ -233,7 +247,7 @@ func scanMessageRowsReverseRawDeferred(
 		arenaPtr = &byteArena
 	}
 	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
-		return scanMessageRowsReverseWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, fromSeq, minSeq, opts, true, emit)
+		return scanMessageRowsReverseWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, fromSeq, minSeq, opts, true, deferFromUID, emit)
 	})
 }
 
@@ -312,7 +326,7 @@ func scanMessageRowsReverseRaw(
 		arenaPtr = &byteArena
 	}
 	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
-		return scanMessageRowsReverseWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, fromSeq, minSeq, opts, false, func(row messageRow, _ []byte) bool {
+		return scanMessageRowsReverseWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, fromSeq, minSeq, opts, false, false, func(row messageRow, _ deferredRowStrings) bool {
 			return emit(row)
 		})
 	})
@@ -332,7 +346,8 @@ func scanMessageRowsReverseWithSharedIter(
 	startBuf *[keyScratchBufSize]byte,
 	endBuf *[keyScratchBufSize]byte,
 	deferCMN bool,
-	emit func(messageRow, []byte) bool,
+	deferFromUID bool,
+	emit func(messageRow, deferredRowStrings) bool,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -363,7 +378,7 @@ func scanMessageRowsReverseWithSharedIter(
 		start = keycodec.AppendUint16(start, messageHeaderFamilyID)
 	}
 	iter.SetBounds(start, end)
-	return scanMessageRowsReverseWithIterArena(ctx, iter, prefix, expectedChannelID, senders, byteArena, fromSeq, minSeq, opts, deferCMN, emit)
+	return scanMessageRowsReverseWithIterArena(ctx, iter, prefix, expectedChannelID, senders, byteArena, fromSeq, minSeq, opts, deferCMN, deferFromUID, emit)
 }
 
 func scanMessageRowsReverseWithIterArena(
@@ -377,9 +392,10 @@ func scanMessageRowsReverseWithIterArena(
 	minSeq uint64,
 	opts ReadOptions,
 	deferCMN bool,
-	emit func(messageRow, []byte) bool,
+	deferFromUID bool,
+	emit func(messageRow, deferredRowStrings) bool,
 ) error {
-	if handled, err := tryScanMessageRowsReverseForward(ctx, iter, prefix, expectedChannelID, senders, byteArena, fromSeq, minSeq, opts, 0, nil, nil, deferCMN, emit); handled {
+	if handled, err := tryScanMessageRowsReverseForward(ctx, iter, prefix, expectedChannelID, senders, byteArena, fromSeq, minSeq, opts, 0, nil, nil, deferCMN, deferFromUID, emit); handled {
 		return err
 	}
 	var (
@@ -403,7 +419,7 @@ func scanMessageRowsReverseWithIterArena(
 			return err
 		}
 		row := messageRow{MessageSeq: seq}
-		rawCMN, err := decodeMessageHeaderFast(key, value, &row, expectedChannelID, "", senders, byteArena, deferCMN)
+		deferred, err := decodeMessageHeaderFast(key, value, &row, expectedChannelID, "", senders, byteArena, deferCMN, deferFromUID)
 		if err != nil {
 			return err
 		}
@@ -415,7 +431,7 @@ func scanMessageRowsReverseWithIterArena(
 		}
 		emitted++
 		totalBytes += len(row.Payload) + len(row.PublicationMetadata)
-		if !emit(row, rawCMN) {
+		if !emit(row, deferred) {
 			break
 		}
 		if opts.Limit > 0 && emitted >= opts.Limit {
@@ -445,7 +461,8 @@ func tryScanMessageRowsReverseForward(
 	seekBuf *[keyScratchBufSize]byte,
 	scratch *reverseForwardScratch,
 	deferCMN bool,
-	emit func(messageRow, []byte) bool,
+	deferFromUID bool,
+	emit func(messageRow, deferredRowStrings) bool,
 ) (bool, error) {
 	if opts.Limit <= 0 || opts.Limit > reverseForwardFastPathMaxLimit || fromSeq == 0 || fromSeq == math.MaxUint64 {
 		return false, nil
@@ -504,14 +521,14 @@ func tryScanMessageRowsReverseForward(
 			return false, nil
 		}
 		row := messageRow{MessageSeq: fromSeq}
-		rawCMN, err := decodeMessageHeaderFast(key, value, &row, expectedChannelID, "", senders, byteArena, deferCMN)
+		deferred, err := decodeMessageHeaderFast(key, value, &row, expectedChannelID, "", senders, byteArena, deferCMN, deferFromUID)
 		if err != nil {
 			return true, err
 		}
 		if err := validateMaterializedMessageRow(row); err != nil {
 			return true, err
 		}
-		emit(row, rawCMN)
+		emit(row, deferred)
 		return true, nil
 	}
 
@@ -525,10 +542,10 @@ func tryScanMessageRowsReverseForward(
 		totalRawVal  int
 		totalPayload int
 	)
-	cmnBuf := scratch.cmnBuf[:0]
+	strBuf := scratch.strBuf[:0]
 	cleanup := func() {
 		clear(scratch.rows[:count])
-		scratch.cmnBuf = cmnBuf[:0]
+		scratch.strBuf = strBuf[:0]
 		if ownScratch {
 			releaseReverseForwardScratch(scratch)
 		}
@@ -562,7 +579,7 @@ func tryScanMessageRowsReverseForward(
 		}
 		totalRawVal += len(value)
 		row := messageRow{MessageSeq: seq}
-		rawCMN, err := decodeMessageHeaderFast(key, value, &row, expectedChannelID, "", senders, byteArena, deferCMN)
+		deferred, err := decodeMessageHeaderFast(key, value, &row, expectedChannelID, "", senders, byteArena, deferCMN, deferFromUID)
 		if err != nil {
 			cleanup()
 			if opts.MaxBytes > 0 || maxBatchRemaining > 0 {
@@ -584,13 +601,21 @@ func tryScanMessageRowsReverseForward(
 			return false, nil
 		}
 		scratch.rows[count] = row
-		if deferCMN && len(rawCMN) > 0 {
-			scratch.cmnStarts[count] = len(cmnBuf)
-			cmnBuf = append(cmnBuf, rawCMN...)
-			scratch.cmnEnds[count] = len(cmnBuf)
+		if deferCMN && len(deferred.clientMsgNo) > 0 {
+			scratch.cmnStarts[count] = len(strBuf)
+			strBuf = append(strBuf, deferred.clientMsgNo...)
+			scratch.cmnEnds[count] = len(strBuf)
 		} else {
 			scratch.cmnStarts[count] = 0
 			scratch.cmnEnds[count] = 0
+		}
+		if deferFromUID && len(deferred.fromUID) > 0 {
+			scratch.fromStarts[count] = len(strBuf)
+			strBuf = append(strBuf, deferred.fromUID...)
+			scratch.fromEnds[count] = len(strBuf)
+		} else {
+			scratch.fromStarts[count] = 0
+			scratch.fromEnds[count] = 0
 		}
 		count++
 		// Reached the exact upper bound; stop immediately without an extra iter.Next().
@@ -613,11 +638,14 @@ func tryScanMessageRowsReverseForward(
 		return false, nil
 	}
 	for k := count - 1; k >= 0; k-- {
-		var cmn []byte
+		var deferred deferredRowStrings
 		if deferCMN && scratch.cmnEnds[k] > scratch.cmnStarts[k] {
-			cmn = cmnBuf[scratch.cmnStarts[k]:scratch.cmnEnds[k]]
+			deferred.clientMsgNo = strBuf[scratch.cmnStarts[k]:scratch.cmnEnds[k]]
 		}
-		if !emit(scratch.rows[k], cmn) {
+		if deferFromUID && scratch.fromEnds[k] > scratch.fromStarts[k] {
+			deferred.fromUID = strBuf[scratch.fromStarts[k]:scratch.fromEnds[k]]
+		}
+		if !emit(scratch.rows[k], deferred) {
 			break
 		}
 	}
@@ -626,8 +654,8 @@ func tryScanMessageRowsReverseForward(
 }
 
 // scanMessageRowsForwardRawDeferred streams ascending-ordered message rows and
-// returns deferred raw ClientMsgNo bytes so callers building a message slice
-// can pack ClientMsgNo strings into a single immutable string chunk.
+// returns deferred raw ClientMsgNo and optional FromUID bytes so callers
+// building a message slice can pack strings into immutable 4 KiB string chunks.
 func scanMessageRowsForwardRawDeferred(
 	ctx context.Context,
 	db *MessageDB,
@@ -637,7 +665,8 @@ func scanMessageRowsForwardRawDeferred(
 	fromSeq uint64,
 	maxSeq uint64,
 	opts ReadOptions,
-	emit func(messageRow, []byte) bool,
+	deferFromUID bool,
+	emit func(messageRow, deferredRowStrings) bool,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -685,7 +714,7 @@ func scanMessageRowsForwardRawDeferred(
 		arenaPtr = &byteArena
 	}
 	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
-		return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, maxSeq, opts, true, emit)
+		return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, maxSeq, opts, true, deferFromUID, emit)
 	})
 }
 
@@ -748,7 +777,7 @@ func scanMessageRowsForwardRaw(
 		arenaPtr = &byteArena
 	}
 	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
-		return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, maxSeq, opts, false, func(row messageRow, _ []byte) bool {
+		return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, maxSeq, opts, false, false, func(row messageRow, _ deferredRowStrings) bool {
 			return emit(row)
 		})
 	})
@@ -768,7 +797,8 @@ func scanMessageRowsForwardWithSharedIter(
 	startBuf *[keyScratchBufSize]byte,
 	endBuf *[keyScratchBufSize]byte,
 	deferCMN bool,
-	emit func(messageRow, []byte) bool,
+	deferFromUID bool,
+	emit func(messageRow, deferredRowStrings) bool,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -800,7 +830,7 @@ func scanMessageRowsForwardWithSharedIter(
 		end = appendPrefixEnd(endBuf[:0], prefix)
 	}
 	iter.SetBounds(start, end)
-	return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, senders, byteArena, maxSeq, opts, deferCMN, emit)
+	return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, senders, byteArena, maxSeq, opts, deferCMN, deferFromUID, emit)
 }
 
 func scanMessageRowsForwardWithIterArena(
@@ -813,17 +843,19 @@ func scanMessageRowsForwardWithIterArena(
 	maxSeq uint64,
 	opts ReadOptions,
 	deferCMN bool,
-	emit func(messageRow, []byte) bool,
+	deferFromUID bool,
+	emit func(messageRow, deferredRowStrings) bool,
 ) error {
 	var (
-		emitted    int
-		totalBytes int
-		current    messageRow
-		currentCMN []byte
-		cmnScratch [128]byte
-		currentSeq uint64
-		haveRow    bool
-		haveHeader bool
+		emitted     int
+		totalBytes  int
+		current     messageRow
+		currentDef  deferredRowStrings
+		cmnScratch  [128]byte
+		fromScratch [128]byte
+		currentSeq  uint64
+		haveRow     bool
+		haveHeader  bool
 	)
 	flush := func() (bool, error) {
 		if !haveRow {
@@ -842,13 +874,13 @@ func scanMessageRowsForwardWithIterArena(
 		emitted++
 		totalBytes += payloadBytes
 		row := current
-		rawCMN := currentCMN
+		def := currentDef
 		haveRow = false
 		haveHeader = false
 		current = messageRow{}
-		currentCMN = nil
+		currentDef = deferredRowStrings{}
 		currentSeq = 0
-		if !emit(row, rawCMN) {
+		if !emit(row, def) {
 			return true, nil
 		}
 		if opts.Limit > 0 && emitted >= opts.Limit {
@@ -884,18 +916,30 @@ func scanMessageRowsForwardWithIterArena(
 		}
 		switch familyID {
 		case messageHeaderFamilyID:
-			rawCMN, err := decodeMessageHeaderFast(storageKey, value, &current, expectedChannelID, "", senders, byteArena, deferCMN)
+			def, err := decodeMessageHeaderFast(storageKey, value, &current, expectedChannelID, "", senders, byteArena, deferCMN, deferFromUID)
 			if err != nil {
 				return err
 			}
-			// Copy deferred ClientMsgNo into stack scratch because flush happens
-			// after iter advances to the next key (invalidating ValueView).
-			if len(rawCMN) > 0 {
-				if len(rawCMN) <= len(cmnScratch) {
-					currentCMN = append(cmnScratch[:0], rawCMN...)
+			// Copy deferred ClientMsgNo/FromUID into stack scratch because flush
+			// happens after iter advances to the next key (invalidating ValueView).
+			if len(def.clientMsgNo) > 0 {
+				if len(def.clientMsgNo) <= len(cmnScratch) {
+					currentDef.clientMsgNo = append(cmnScratch[:0], def.clientMsgNo...)
 				} else {
-					current.ClientMsgNo = string(rawCMN)
-					currentCMN = nil
+					current.ClientMsgNo = string(def.clientMsgNo)
+					currentDef.clientMsgNo = nil
+				}
+			}
+			if len(def.fromUID) > 0 {
+				if len(def.fromUID) <= len(fromScratch) {
+					currentDef.fromUID = append(fromScratch[:0], def.fromUID...)
+				} else {
+					s := string(def.fromUID)
+					current.FromUID = s
+					if senders != nil {
+						senders.add(s)
+					}
+					currentDef.fromUID = nil
 				}
 			}
 			haveHeader = true
@@ -959,7 +1003,7 @@ func (l *ChannelLog) GetLastVisibleMessage(ctx context.Context, visibleAfterSeq 
 				return err
 			}
 			row := messageRow{MessageSeq: seq}
-			if _, err := decodeMessageHeaderFast(key, value, &row, l.id.ID, "", nil, arenaPtr, false); err != nil {
+			if _, err := decodeMessageHeaderFast(key, value, &row, l.id.ID, "", nil, arenaPtr, false, false); err != nil {
 				return err
 			}
 			if err := validateMaterializedMessageRow(row); err != nil {
@@ -1033,22 +1077,29 @@ func readMessagesRawWithHints(ctx context.Context, db *MessageDB, channelKey Cha
 		byteArena = newReadByteArena(ctx, 0)
 		strPool   stringChunkPool
 	)
-	assignCMN := func(idx int, s string) {
+	assignStr := func(idx int, field uint8, s string) {
+		if field == stringChunkFieldFromUID {
+			messages[idx].FromUID = s
+			return
+		}
 		messages[idx].ClientMsgNo = s
 	}
 	if err := db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
-		return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, &byteArena, maxSeq, opts, true, func(row messageRow, rawCMN []byte) bool {
+		return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, &byteArena, maxSeq, opts, true, true, func(row messageRow, def deferredRowStrings) bool {
 			idx := len(messages)
 			messages = append(messages, ownedMessageFromRow(row))
-			if len(rawCMN) > 0 {
-				strPool.add(idx, rawCMN, assignCMN)
+			if len(def.clientMsgNo) > 0 {
+				strPool.addClientMsgNo(idx, def.clientMsgNo, &senders, assignStr)
+			}
+			if len(def.fromUID) > 0 {
+				strPool.addFromUID(idx, def.fromUID, &senders, assignStr)
 			}
 			return true
 		})
 	}); err != nil {
 		return nil, err
 	}
-	strPool.flush(assignCMN)
+	strPool.flush(&senders, assignStr)
 	return messages, nil
 }
 

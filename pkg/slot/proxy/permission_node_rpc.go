@@ -10,6 +10,7 @@ import (
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
@@ -58,7 +59,8 @@ type permissionNodeTask struct {
 }
 
 func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, reads []PermissionMetadataRead, readOnly bool) []PermissionMetadataReadResult {
-	results := make([]PermissionMetadataReadResult, len(reads))
+	lease := readpool.FromContext(ctx)
+	results := permResultSlicePool.MakeLen(lease, len(reads))
 	if len(reads) == 0 {
 		return results
 	}
@@ -151,7 +153,7 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 		cursor += c
 	}
 	copy(writePos, offsets)
-	flatIndices := make([]int, validCount)
+	flatIndices := slotIntSlicePool.MakeLen(lease, validCount)
 	for index, slotID := range slotOf {
 		if slotID == 0 {
 			continue
@@ -222,7 +224,7 @@ func (s *Store) readPermissionMetadataBatchNodeGrouped(ctx context.Context, read
 		}
 	}
 
-	allSlots := make([]permissionSlotSlice, len(slotIDs))
+	allSlots := permSlotSlicePool.MakeLen(lease, len(slotIDs))
 	localWrite := 0
 	slotCursor := localCount
 	for bi := range remoteBuckets {
@@ -341,7 +343,7 @@ func (s *Store) runLocalPermissionSlots(
 	}
 	var runtimePool []metadb.ChannelRuntimeMeta
 	if convCount > 0 {
-		runtimePool = make([]metadb.ChannelRuntimeMeta, 0, convCount)
+		runtimePool = runtimeMetaSlicePool.MakeCap(readpool.FromContext(ctx), convCount)
 	}
 	for _, sl := range slots {
 		err := s.readPermissionMetadataLocalIndices(ctx, sl.slotID, reads, sl.indices, readOnly, results, &runtimePool)
@@ -543,7 +545,7 @@ func (s *Store) runNodeRemotePermissionSlots(
 		return
 	}
 
-	resp, err := decodeNodePermissionBatchRPCResponseWithHints(respBuf.Bytes(), reads, slots)
+	resp, err := decodeNodePermissionBatchRPCResponseWithHintsLease(respBuf.Bytes(), reads, slots, readpool.FromContext(ctx))
 	respBuf.Release()
 	if err != nil || len(resp.Groups) != len(slots) {
 		if err == nil {
@@ -650,7 +652,9 @@ func applyPermissionSlotResults(
 }
 
 func (s *Store) handleNodePermissionBatchRPC(ctx context.Context, body []byte) ([]byte, error) {
-	resp, err := s.executeNodePermissionBatchRPC(ctx, body)
+	lease, reqCtx := readpool.WithContext(ctx)
+	defer lease.Release()
+	resp, err := s.executeNodePermissionBatchRPC(reqCtx, body)
 	if err != nil {
 		return nil, err
 	}
@@ -658,7 +662,9 @@ func (s *Store) handleNodePermissionBatchRPC(ctx context.Context, body []byte) (
 }
 
 func (s *Store) handleNodePermissionBatchRPCOwned(ctx context.Context, body []byte) (transport.EncodedRPCResponse, []byte, error) {
-	resp, err := s.executeNodePermissionBatchRPC(ctx, body)
+	lease, reqCtx := readpool.WithContext(ctx)
+	defer lease.Release()
+	resp, err := s.executeNodePermissionBatchRPC(reqCtx, body)
 	if err != nil {
 		return transport.EncodedRPCResponse{}, nil, err
 	}
@@ -680,10 +686,11 @@ func (s *Store) executeNodePermissionBatchRPC(ctx context.Context, body []byte) 
 			}
 		}
 	}
-	allResults := make([]PermissionMetadataReadResult, totalReads)
+	lease := readpool.FromContext(ctx)
+	allResults := permResultSlicePool.MakeLen(lease, totalReads)
 	var runtimePool []metadb.ChannelRuntimeMeta
 	if totalConv > 0 {
-		runtimePool = make([]metadb.ChannelRuntimeMeta, 0, totalConv)
+		runtimePool = runtimeMetaSlicePool.MakeCap(lease, totalConv)
 	}
 	resCursor := 0
 	resp := nodePermissionBatchRPCResponse{
@@ -1136,6 +1143,15 @@ func decodeNodePermissionBatchRPCResponseWithHints(
 	hintReads []PermissionMetadataRead,
 	hintSlots []permissionSlotSlice,
 ) (nodePermissionBatchRPCResponse, error) {
+	return decodeNodePermissionBatchRPCResponseWithHintsLease(body, hintReads, hintSlots, nil)
+}
+
+func decodeNodePermissionBatchRPCResponseWithHintsLease(
+	body []byte,
+	hintReads []PermissionMetadataRead,
+	hintSlots []permissionSlotSlice,
+	lease *readpool.Lease,
+) (nodePermissionBatchRPCResponse, error) {
 	if !runtimeMetaHasMagic(body, nodePermissionBatchResponseMagic[:]) {
 		return nodePermissionBatchRPCResponse{}, fmt.Errorf("metastore: invalid node permission batch response codec")
 	}
@@ -1178,10 +1194,10 @@ func decodeNodePermissionBatchRPCResponseWithHints(
 			}
 		}
 		if totalHintReads > 0 && totalHintReads <= permissionBatchMaxReads {
-			allResults = make([]PermissionMetadataReadResult, totalHintReads)
+			allResults = permResultSlicePool.MakeLen(lease, totalHintReads)
 		}
 		if totalHintConv > 0 && totalHintConv <= permissionBatchMaxReads {
-			allRuntime = make([]metadb.ChannelRuntimeMeta, totalHintConv)
+			allRuntime = runtimeMetaSlicePool.MakeLen(lease, totalHintConv)
 			u64Arena.reserve(totalHintConv * 6)
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
@@ -60,7 +61,8 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 	if len(keys) > runtimeMetaBatchMaxReads {
 		return nil, fmt.Errorf("%w: runtime metadata batch has %d reads, max %d", metadb.ErrInvalidArgument, len(keys), runtimeMetaBatchMaxReads)
 	}
-	results := make([]ChannelRuntimeMetaReadResult, len(keys))
+	lease := readpool.FromContext(ctx)
+	results := runtimeMetaResultSlicePool.MakeLen(lease, len(keys))
 	if s == nil || s.cluster == nil || s.db == nil {
 		return nil, fmt.Errorf("metastore: runtime metadata batch store not ready")
 	}
@@ -147,7 +149,7 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 		cursor += c
 	}
 	copy(writePos, offsets)
-	flatIndices := make([]int, validCount)
+	flatIndices := slotIntSlicePool.MakeLen(lease, validCount)
 	for i, slotID := range slotOf {
 		if slotID == 0 {
 			continue
@@ -216,7 +218,7 @@ func (s *Store) readChannelRuntimeMetadataBatchNodeGrouped(ctx context.Context, 
 		}
 	}
 
-	allSlots := make([]runtimeMetaSlotSlice, len(slotIDs))
+	allSlots := runtimeMetaSlotSlicePool.MakeLen(lease, len(slotIDs))
 	localWrite := 0
 	slotCursor := localCount
 	for bi := range remoteBuckets {
@@ -552,7 +554,9 @@ func (s *Store) runRuntimeMetaSlotFallback(
 }
 
 func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) ([]byte, error) {
-	resp, err := s.executeNodeRuntimeMetaBatchRPC(ctx, body)
+	lease, reqCtx := readpool.WithContext(ctx)
+	defer lease.Release()
+	resp, err := s.executeNodeRuntimeMetaBatchRPC(reqCtx, body)
 	if err != nil {
 		return nil, err
 	}
@@ -560,7 +564,9 @@ func (s *Store) handleNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) 
 }
 
 func (s *Store) handleNodeRuntimeMetaBatchRPCOwned(ctx context.Context, body []byte) (transport.EncodedRPCResponse, []byte, error) {
-	resp, err := s.executeNodeRuntimeMetaBatchRPC(ctx, body)
+	lease, reqCtx := readpool.WithContext(ctx)
+	defer lease.Release()
+	resp, err := s.executeNodeRuntimeMetaBatchRPC(reqCtx, body)
 	if err != nil {
 		return transport.EncodedRPCResponse{}, nil, err
 	}
@@ -576,8 +582,9 @@ func (s *Store) executeNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte)
 	for _, g := range req.Groups {
 		totalKeys += len(g.Keys)
 	}
-	allMetas := make([]*metadb.ChannelRuntimeMeta, totalKeys)
-	allPool := make([]metadb.ChannelRuntimeMeta, totalKeys)
+	lease := readpool.FromContext(ctx)
+	allMetas := runtimeMetaPtrSlicePool.MakeLen(lease, totalKeys)
+	allPool := runtimeMetaSlicePool.MakeLen(lease, totalKeys)
 	metaCursor := 0
 	poolUsed := 0
 	resp := nodeRuntimeMetaBatchRPCResponse{

@@ -7,6 +7,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	channel "github.com/WuKongIM/WuKongIM/pkg/db/message/channelcompat"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
 
 // PersistedChannelView is a stack-allocated, read-only storage view borrowed
@@ -564,9 +565,13 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 	var (
 		senders   senderCache
 		byteArena = newReadByteArena(ctx, min(messageReadByteSlabSize, max(messageReadByteSlabInitSize, len(items)*48)))
-		strPool   = stringChunkPool{initCap: min(messageReadStringChunkSize, max(256, len(items)*20))}
+		strPool   = stringChunkPool{initCap: min(messageReadStringChunkSize, max(256, len(items)*36))}
 	)
-	assignCMN := func(idx int, s string) {
+	assignHeadStr := func(idx int, field uint8, s string) {
+		if field == stringChunkFieldFromUID {
+			out[idx].Message.FromUID = s
+			return
+		}
 		out[idx].Message.ClientMsgNo = s
 	}
 	for i := range items {
@@ -580,7 +585,7 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			strPool.flush(assignCMN)
+			strPool.flush(&senders, assignHeadStr)
 			return err
 		}
 		minSeq := retentionThrough
@@ -593,7 +598,7 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 		}
 		var (
 			row      messageRow
-			rawCMN   []byte
+			deferred deferredRowStrings
 			foundRow bool
 			readErr  error
 		)
@@ -604,14 +609,14 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 				iter.SetBounds(nil, nil)
 				boundsUnbounded = true
 			}
-			row, rawCMN, foundRow, readErr = getMessageRowBySeqWithIterExpected(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, expectedFromUID, &senders, &byteArena, true, fromSeq, keyBuf)
+			row, deferred, foundRow, readErr = getMessageRowBySeqWithIterExpected(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, expectedFromUID, &senders, &byteArena, true, true, fromSeq, keyBuf)
 			if readErr != nil {
 				out[i] = PersistedHeadBatchOutcome{Err: readErr}
 				continue
 			}
 			if foundRow && row.FramerFlags&4 != 0 {
 				foundRow = false
-				rawCMN = nil
+				deferred = deferredRowStrings{}
 				if fromSeq <= minSeq || fromSeq == 1 {
 					fromSeq = 0
 				} else {
@@ -621,7 +626,7 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 		}
 		if !foundRow && fromSeq > 0 && (minSeq == 0 || fromSeq >= minSeq) {
 			boundsUnbounded = false
-			readErr = scanMessageRowsReverseWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &senders, &byteArena, fromSeq, minSeq, ReadOptions{MaxBytes: items[i].MaxMessageBytes}, keyBuf, endBuf, false, func(candidate messageRow, _ []byte) bool {
+			readErr = scanMessageRowsReverseWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &senders, &byteArena, fromSeq, minSeq, ReadOptions{MaxBytes: items[i].MaxMessageBytes}, keyBuf, endBuf, false, false, func(candidate messageRow, _ deferredRowStrings) bool {
 				if candidate.FramerFlags&4 == 0 {
 					row = candidate
 					foundRow = true
@@ -637,12 +642,15 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 		if foundRow {
 			out[i].Message = channelMessageFromOwnedRow(row)
 			out[i].Found = true
-			if len(rawCMN) > 0 {
-				strPool.add(i, rawCMN, assignCMN)
+			if len(deferred.clientMsgNo) > 0 {
+				strPool.addClientMsgNo(i, deferred.clientMsgNo, &senders, assignHeadStr)
+			}
+			if len(deferred.fromUID) > 0 {
+				strPool.addFromUID(i, deferred.fromUID, &senders, assignHeadStr)
 			}
 		}
 	}
-	strPool.flush(assignCMN)
+	strPool.flush(&senders, assignHeadStr)
 	return nil
 }
 
@@ -707,7 +715,7 @@ func (db *MessageDB) ReadPersistedMessagesBatch(
 	out []PersistedMessageBatchOutcome,
 	onMessage func(index int, msg channel.Message),
 ) (bool, error) {
-	return db.readPersistedMessagesBatch(ctx, items, maxBatchBytes, out, onMessage, nil)
+	return db.readPersistedMessagesBatch(ctx, items, maxBatchBytes, out, onMessage, nil, nil)
 }
 
 // ReadPersistedMessagesBatchWithCMN matches ReadPersistedMessagesBatch while
@@ -721,7 +729,21 @@ func (db *MessageDB) ReadPersistedMessagesBatchWithCMN(
 	out []PersistedMessageBatchOutcome,
 	onMessage func(index int, msg channel.Message, rawCMN []byte),
 ) (bool, error) {
-	return db.readPersistedMessagesBatch(ctx, items, maxBatchBytes, out, nil, onMessage)
+	return db.readPersistedMessagesBatch(ctx, items, maxBatchBytes, out, nil, onMessage, nil)
+}
+
+// ReadPersistedMessagesBatchDeferred matches ReadPersistedMessagesBatch while
+// deferring both ClientMsgNo and unmatched FromUID string materialization to
+// onMessage(index, msg, rawCMN, rawFromUID). Both slices are borrowed only for
+// the duration of the callback.
+func (db *MessageDB) ReadPersistedMessagesBatchDeferred(
+	ctx context.Context,
+	items []PersistedMessageBatchItem,
+	maxBatchBytes int,
+	out []PersistedMessageBatchOutcome,
+	onMessage func(index int, msg channel.Message, rawCMN []byte, rawFromUID []byte),
+) (bool, error) {
+	return db.readPersistedMessagesBatch(ctx, items, maxBatchBytes, out, nil, nil, onMessage)
 }
 
 func (db *MessageDB) readPersistedMessagesBatch(
@@ -731,6 +753,7 @@ func (db *MessageDB) readPersistedMessagesBatch(
 	out []PersistedMessageBatchOutcome,
 	onMessage func(index int, msg channel.Message),
 	onMessageRaw func(index int, msg channel.Message, rawCMN []byte),
+	onMessageDeferred func(index int, msg channel.Message, rawCMN []byte, rawFromUID []byte),
 ) (bool, error) {
 	if len(items) == 0 {
 		return false, nil
@@ -877,9 +900,9 @@ func (db *MessageDB) readPersistedMessagesBatch(
 	var (
 		senders   senderCache
 		byteArena = newReadByteArena(ctx, min(messageReadByteSlabSize, max(messageReadByteSlabInitSize, len(items)*48)))
-		strPool   = stringChunkPool{initCap: min(messageReadStringChunkSize, max(256, len(items)*20))}
+		strPool   = stringChunkPool{initCap: min(messageReadStringChunkSize, max(256, len(items)*36))}
 	)
-	useSlab := onMessage == nil && onMessageRaw == nil
+	useSlab := onMessage == nil && onMessageRaw == nil && onMessageDeferred == nil
 	type itemMsgRange struct {
 		start int
 		end   int
@@ -907,17 +930,22 @@ func (db *MessageDB) readPersistedMessagesBatch(
 		if est < 16 {
 			est = 16
 		}
-		msgSlab = make([]channel.Message, 0, est)
+		msgSlab = channelMessageSlabPool.MakeCap(readpool.FromContext(ctx), est)
 		if len(items) <= len(rangesBuf) {
 			ranges = rangesBuf[:len(items)]
 		} else {
 			ranges = make([]itemMsgRange, len(items))
 		}
 	}
-	assignSlabCMN := func(idx int, s string) {
+	assignSlabStr := func(idx int, field uint8, s string) {
+		if field == stringChunkFieldFromUID {
+			msgSlab[idx].FromUID = s
+			return
+		}
 		msgSlab[idx].ClientMsgNo = s
 	}
-	deferCMN := useSlab || onMessageRaw != nil
+	deferCMN := useSlab || onMessageRaw != nil || onMessageDeferred != nil
+	deferFromUID := useSlab || onMessageDeferred != nil
 	boundsUnbounded := false
 	var revFwdScratch *reverseForwardScratch
 	defer func() {
@@ -990,7 +1018,7 @@ func (db *MessageDB) readPersistedMessagesBatch(
 			rowPrefix = resEntry.keyCache.rowPrefix
 		}
 		opts := ReadOptions{Limit: item.Limit, MaxBytes: item.MaxBytes}
-		emit := func(row messageRow, rawCMN []byte) bool {
+		emit := func(row messageRow, def deferredRowStrings) bool {
 			msg := channelMessageFromOwnedRow(row)
 			if minSeq > 0 && msg.MessageSeq < minSeq {
 				if item.Reverse {
@@ -1013,15 +1041,20 @@ func (db *MessageDB) readPersistedMessagesBatch(
 				}
 			}
 			switch {
+			case onMessageDeferred != nil:
+				onMessageDeferred(i, msg, def.clientMsgNo, def.fromUID)
 			case onMessageRaw != nil:
-				onMessageRaw(i, msg, rawCMN)
+				onMessageRaw(i, msg, def.clientMsgNo)
 			case onMessage != nil:
 				onMessage(i, msg)
 			default:
 				idx := len(msgSlab)
 				msgSlab = append(msgSlab, msg)
-				if len(rawCMN) > 0 {
-					strPool.add(idx, rawCMN, assignSlabCMN)
+				if len(def.clientMsgNo) > 0 {
+					strPool.addClientMsgNo(idx, def.clientMsgNo, &senders, assignSlabStr)
+				}
+				if len(def.fromUID) > 0 {
+					strPool.addFromUID(idx, def.fromUID, &senders, assignSlabStr)
 				}
 			}
 			if item.Reverse {
@@ -1055,11 +1088,11 @@ func (db *MessageDB) readPersistedMessagesBatch(
 				if revFwdScratch == nil && opts.Limit > 1 {
 					revFwdScratch = borrowReverseForwardScratch(opts.Limit)
 				}
-				handled, scanErr = tryScanMessageRowsReverseForward(ctx, iter, rowPrefix, resEntry.channelID, &senders, &byteArena, scanFrom, minSeq, opts, remBatch, keyBuf, revFwdScratch, deferCMN, emit)
+				handled, scanErr = tryScanMessageRowsReverseForward(ctx, iter, rowPrefix, resEntry.channelID, &senders, &byteArena, scanFrom, minSeq, opts, remBatch, keyBuf, revFwdScratch, deferCMN, deferFromUID, emit)
 			}
 			if !handled {
 				boundsUnbounded = false
-				scanErr = scanMessageRowsReverseWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &senders, &byteArena, scanFrom, 0, opts, keyBuf, endBuf, deferCMN, emit)
+				scanErr = scanMessageRowsReverseWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &senders, &byteArena, scanFrom, 0, opts, keyBuf, endBuf, deferCMN, deferFromUID, emit)
 			}
 		} else {
 			boundsUnbounded = false
@@ -1067,7 +1100,7 @@ func (db *MessageDB) readPersistedMessagesBatch(
 			if scanFrom == 0 {
 				scanFrom = 1
 			}
-			scanErr = scanMessageRowsForwardWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &senders, &byteArena, scanFrom, maxSeq, opts, keyBuf, endBuf, deferCMN, emit)
+			scanErr = scanMessageRowsForwardWithSharedIter(ctx, iter, resEntry.key, rowPrefix, resEntry.channelID, &senders, &byteArena, scanFrom, maxSeq, opts, keyBuf, endBuf, deferCMN, deferFromUID, emit)
 		}
 		if budgetExceeded {
 			return true, nil
@@ -1086,7 +1119,7 @@ func (db *MessageDB) readPersistedMessagesBatch(
 		}
 	}
 	if useSlab {
-		strPool.flush(assignSlabCMN)
+		strPool.flush(&senders, assignSlabStr)
 		for i, r := range ranges {
 			if !r.valid {
 				continue
@@ -1151,6 +1184,36 @@ func (e *Engine) ReadPersistedMessagesBatchWithCMN(
 		return false, channel.ErrClosed
 	}
 	budgetExceeded, err := db.ReadPersistedMessagesBatchWithCMN(ctx, items, maxBatchBytes, out, onMessage)
+	if err != nil {
+		return false, toChannelError(err)
+	}
+	for i := range out {
+		if out[i].Err != nil {
+			out[i].Err = toChannelError(out[i].Err)
+		}
+	}
+	return budgetExceeded, nil
+}
+
+// ReadPersistedMessagesBatchDeferred exposes the deferred-ClientMsgNo/FromUID
+// batch persisted scan on the compatibility Engine.
+func (e *Engine) ReadPersistedMessagesBatchDeferred(
+	ctx context.Context,
+	items []PersistedMessageBatchItem,
+	maxBatchBytes int,
+	out []PersistedMessageBatchOutcome,
+	onMessage func(index int, msg channel.Message, rawCMN []byte, rawFromUID []byte),
+) (bool, error) {
+	if e == nil {
+		return false, channel.ErrClosed
+	}
+	e.mu.Lock()
+	db := e.db
+	e.mu.Unlock()
+	if db == nil {
+		return false, channel.ErrClosed
+	}
+	budgetExceeded, err := db.ReadPersistedMessagesBatchDeferred(ctx, items, maxBatchBytes, out, onMessage)
 	if err != nil {
 		return false, toChannelError(err)
 	}

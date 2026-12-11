@@ -9,6 +9,7 @@ import (
 	channelruntime "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
 )
@@ -113,6 +114,7 @@ func (n *Node) overlayMessageContent(ctx context.Context, messages []*channelrun
 		}
 	}
 	// Bound retained overlay bytes independently of the original read size.
+	lease := readpool.FromContext(ctx)
 	var msgGroupBuf [metadb.MaxMessageUpdatePage]int
 	for start := 0; start < len(ordered); {
 		end := min(start+metadb.MaxMessageUpdatePage, len(ordered))
@@ -121,7 +123,7 @@ func (n *Node) overlayMessageContent(ctx context.Context, messages []*channelrun
 		}
 		chunk := ordered[start:end]
 		msgGroup := msgGroupBuf[:len(chunk)]
-		reads := buildMessageUpdateOverlayReads(chunk, msgGroup)
+		reads := buildMessageUpdateOverlayReadsWithLease(chunk, msgGroup, lease)
 		pages, err := n.ReadMessageUpdatesBatch(ctx, reads)
 		if err != nil {
 			return err
@@ -136,6 +138,10 @@ func (n *Node) overlayMessageContent(ctx context.Context, messages []*channelrun
 // packing all per-channel ID lists into one backing slice with full-slice bounds
 // and recording each message's group index in msgGroup.
 func buildMessageUpdateOverlayReads(chunk []*channelruntime.Message, msgGroup []int) []metadb.MessageUpdateRead {
+	return buildMessageUpdateOverlayReadsWithLease(chunk, msgGroup, nil)
+}
+
+func buildMessageUpdateOverlayReadsWithLease(chunk []*channelruntime.Message, msgGroup []int, lease *readpool.Lease) []metadb.MessageUpdateRead {
 	if len(chunk) == 0 {
 		return nil
 	}
@@ -148,17 +154,19 @@ func buildMessageUpdateOverlayReads(chunk []*channelruntime.Message, msgGroup []
 			break
 		}
 	}
-	idPool := make([]uint64, len(chunk))
+	idPool := clusterUpdateIDUint64Pool.MakeLen(lease, len(chunk))
 	if singleChannel {
 		for i, m := range chunk {
 			idPool[i] = m.MessageID
 			msgGroup[i] = 0
 		}
-		return []metadb.MessageUpdateRead{{
+		reads := clusterUpdateReadPool.MakeLen(lease, 1)
+		reads[0] = metadb.MessageUpdateRead{
 			ChannelID:   firstKey.ChannelID,
 			ChannelType: firstKey.ChannelType,
 			IDs:         idPool[:len(chunk):len(chunk)],
-		}}
+		}
+		return reads
 	}
 
 	var (
@@ -217,7 +225,7 @@ func buildMessageUpdateOverlayReads(chunk []*channelruntime.Message, msgGroup []
 		countsBuf[g]++
 	}
 
-	reads := make([]metadb.MessageUpdateRead, uniqueCount)
+	reads := clusterUpdateReadPool.MakeLen(lease, uniqueCount)
 	var (
 		offsetsBuf  [metadb.MaxMessageUpdatePage]int
 		writePosBuf [metadb.MaxMessageUpdatePage]int

@@ -2003,8 +2003,8 @@ func (s *ChannelStore) VisitMessagesBySeqWithCMN(
 			}
 			fromSeq = leo
 		}
-		err := scanMessageRowsReverseRawDeferred(ctx, s.log.db, s.log.key, rowPrefix, s.id.ID, fromSeq, minSeq, opts, func(row messageRow, rawCMN []byte) bool {
-			return visit(channelMessageFromOwnedRow(row), rawCMN)
+		err := scanMessageRowsReverseRawDeferred(ctx, s.log.db, s.log.key, rowPrefix, s.id.ID, fromSeq, minSeq, opts, false, func(row messageRow, def deferredRowStrings) bool {
+			return visit(channelMessageFromOwnedRow(row), def.clientMsgNo)
 		})
 		return toChannelError(err)
 	}
@@ -2014,8 +2014,57 @@ func (s *ChannelStore) VisitMessagesBySeqWithCMN(
 	if minSeq > 0 && fromSeq < minSeq {
 		fromSeq = minSeq
 	}
-	err := scanMessageRowsForwardRawDeferred(ctx, s.log.db, s.log.key, rowPrefix, s.id.ID, fromSeq, maxSeq, opts, func(row messageRow, rawCMN []byte) bool {
-		return visit(channelMessageFromOwnedRow(row), rawCMN)
+	err := scanMessageRowsForwardRawDeferred(ctx, s.log.db, s.log.key, rowPrefix, s.id.ID, fromSeq, maxSeq, opts, false, func(row messageRow, def deferredRowStrings) bool {
+		return visit(channelMessageFromOwnedRow(row), def.clientMsgNo)
+	})
+	return toChannelError(err)
+}
+
+// VisitMessagesBySeqDeferred streams persisted messages with deferred raw
+// ClientMsgNo and unmatched FromUID bytes (valid only during the callback) so
+// slice-building callers can pack both fields into one immutable string chunk.
+func (s *ChannelStore) VisitMessagesBySeqDeferred(
+	ctx context.Context,
+	fromSeq uint64,
+	minSeq uint64,
+	maxSeq uint64,
+	limit int,
+	maxBytes int,
+	reverse bool,
+	visit func(channel.Message, []byte, []byte) bool,
+) error {
+	if err := s.beginUse(); err != nil {
+		return err
+	}
+	defer s.endUse()
+	var rowPrefix []byte
+	if s.log.appendKeyCache != nil {
+		rowPrefix = s.log.appendKeyCache.rowPrefix
+	}
+	opts := ReadOptions{Limit: limit, MaxBytes: maxBytes}
+	if reverse {
+		if fromSeq == 0 {
+			s.log.appendMu.Lock()
+			leo, err := s.log.loadLEOLocked(ctx)
+			s.log.appendMu.Unlock()
+			if err != nil {
+				return toChannelError(err)
+			}
+			fromSeq = leo
+		}
+		err := scanMessageRowsReverseRawDeferred(ctx, s.log.db, s.log.key, rowPrefix, s.id.ID, fromSeq, minSeq, opts, true, func(row messageRow, def deferredRowStrings) bool {
+			return visit(channelMessageFromOwnedRow(row), def.clientMsgNo, def.fromUID)
+		})
+		return toChannelError(err)
+	}
+	if fromSeq == 0 {
+		fromSeq = 1
+	}
+	if minSeq > 0 && fromSeq < minSeq {
+		fromSeq = minSeq
+	}
+	err := scanMessageRowsForwardRawDeferred(ctx, s.log.db, s.log.key, rowPrefix, s.id.ID, fromSeq, maxSeq, opts, true, func(row messageRow, def deferredRowStrings) bool {
+		return visit(channelMessageFromOwnedRow(row), def.clientMsgNo, def.fromUID)
 	})
 	return toChannelError(err)
 }

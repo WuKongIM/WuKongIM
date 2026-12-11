@@ -6,6 +6,7 @@ import (
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
@@ -125,13 +126,16 @@ func (s *Store) callMembershipRPC(ctx context.Context, slotID multiraft.SlotID, 
 	if err != nil {
 		return membershipRPCResponse{}, err
 	}
+	lease := readpool.FromContext(ctx)
 	return callAuthoritativeRPC(ctx, s, slotID, membershipRPCServiceID, payload, func(body []byte) (membershipRPCResponse, error) {
-		return decodeMembershipRPCResponseWithHint(body, req.UID)
+		return decodeMembershipRPCResponseWithHintLease(body, req.UID, lease)
 	})
 }
 
 func (s *Store) handleMembershipRPC(ctx context.Context, body []byte) ([]byte, error) {
-	resp, err := s.executeMembershipRPC(ctx, body)
+	lease, reqCtx := readpool.WithContext(ctx)
+	defer lease.Release()
+	resp, err := s.executeMembershipRPC(reqCtx, body)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +143,9 @@ func (s *Store) handleMembershipRPC(ctx context.Context, body []byte) ([]byte, e
 }
 
 func (s *Store) handleMembershipRPCOwned(ctx context.Context, body []byte) (transport.EncodedRPCResponse, []byte, error) {
-	resp, err := s.executeMembershipRPC(ctx, body)
+	lease, reqCtx := readpool.WithContext(ctx)
+	defer lease.Release()
+	resp, err := s.executeMembershipRPC(reqCtx, body)
 	if err != nil {
 		return transport.EncodedRPCResponse{}, nil, err
 	}
@@ -386,6 +392,10 @@ func decodeMembershipRPCResponse(body []byte) (membershipRPCResponse, error) {
 }
 
 func decodeMembershipRPCResponseWithHint(body []byte, expectedUID string) (membershipRPCResponse, error) {
+	return decodeMembershipRPCResponseWithHintLease(body, expectedUID, nil)
+}
+
+func decodeMembershipRPCResponseWithHintLease(body []byte, expectedUID string, lease *readpool.Lease) (membershipRPCResponse, error) {
 	hasVisibility := runtimeMetaHasMagic(body, membershipRPCResponseVisibilityMagic[:])
 	if !hasVisibility && !runtimeMetaHasMagic(body, membershipRPCResponseMagic[:]) {
 		return membershipRPCResponse{}, fmt.Errorf("metastore: invalid membership response codec")
@@ -402,7 +412,7 @@ func decodeMembershipRPCResponseWithHint(body []byte, expectedUID string) (membe
 	if resp.Membership, offset, err = readOrdinaryMembershipPtrWithHint(body, offset, expectedUID); err != nil {
 		return membershipRPCResponse{}, err
 	}
-	if resp.Memberships, offset, err = readOrdinaryMembershipsWithHint(body, offset, expectedUID); err != nil {
+	if resp.Memberships, offset, err = readOrdinaryMembershipsWithHintLease(body, offset, expectedUID, lease); err != nil {
 		return membershipRPCResponse{}, err
 	}
 	var cursorChanHint string
@@ -545,6 +555,10 @@ func appendOrdinaryMemberships(dst []byte, rows []metadb.UserChannelMembership) 
 }
 
 func readOrdinaryMembershipsWithHint(body []byte, offset int, expectedUID string) ([]metadb.UserChannelMembership, int, error) {
+	return readOrdinaryMembershipsWithHintLease(body, offset, expectedUID, nil)
+}
+
+func readOrdinaryMembershipsWithHintLease(body []byte, offset int, expectedUID string, lease *readpool.Lease) ([]metadb.UserChannelMembership, int, error) {
 	count, next, err := runtimeMetaReadUvarint(body, offset)
 	if err != nil {
 		return nil, offset, err
@@ -552,7 +566,7 @@ func readOrdinaryMembershipsWithHint(body []byte, offset int, expectedUID string
 	if count > membershipRPCMaxRows {
 		return nil, offset, fmt.Errorf("metastore: ordinary membership count %d exceeds limit", count)
 	}
-	rows := make([]metadb.UserChannelMembership, int(count))
+	rows := membershipRowSlicePool.MakeLen(lease, int(count))
 	offset = next
 	uidHint := expectedUID
 	var (

@@ -19,8 +19,23 @@ import (
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	nodetransport "github.com/WuKongIM/WuKongIM/pkg/transport"
 )
+
+func noopCancel() {}
+
+// withBoundedTimeout returns ctx unchanged when it already carries a deadline
+// no later than now+timeout, avoiding redundant child timer allocations across
+// nested read layers while preserving exact deadline and cancellation semantics.
+func withBoundedTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok && !deadline.After(time.Now().Add(timeout)) {
+			return ctx, noopCancel
+		}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
 
 const forwardAppendRecoveryTimeout = 100 * time.Millisecond
 
@@ -423,7 +438,7 @@ func (s *Service) Append(ctx context.Context, req ch.AppendRequest) (ch.AppendRe
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancel := withBoundedTimeout(ctx, 5*time.Second)
 		defer cancel()
 		meta, err := s.resolvePreparedAppendMeta(ctx, req.ChannelID, req.ExpectedChannelEpoch, req.ExpectedLeaderEpoch, req.ExpectedRouteGeneration, req.CommitMode)
 		if err != nil {
@@ -447,7 +462,7 @@ func (s *Service) AppendBatch(ctx context.Context, req ch.AppendBatchRequest) (c
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancel := withBoundedTimeout(ctx, 5*time.Second)
 		defer cancel()
 		phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelMetaResolve)
 		meta, err := s.resolvePreparedAppendMeta(ctx, req.ChannelID, req.ExpectedChannelEpoch, req.ExpectedLeaderEpoch, req.ExpectedRouteGeneration, req.CommitMode)
@@ -600,7 +615,7 @@ func (s *Service) ReadPersistedConversationHeads(ctx context.Context, ids []ch.C
 	if len(ids) > persistedConversationMaxChannels {
 		return nil, ch.ErrInvalidConfig
 	}
-	ctx, cancel := context.WithTimeout(ctx, PersistedConversationReadTimeout)
+	ctx, cancel := withBoundedTimeout(ctx, PersistedConversationReadTimeout)
 	defer cancel()
 	return s.readConversationHeads(ctx, ids, uid, true, badges...)
 }
@@ -612,7 +627,7 @@ func (s *Service) ReadPersistedConversationHeadsResolved(ctx context.Context, id
 	if len(ids) > persistedConversationMaxChannels || len(metas) != len(ids) {
 		return nil, ch.ErrInvalidConfig
 	}
-	ctx, cancel := context.WithTimeout(ctx, PersistedConversationReadTimeout)
+	ctx, cancel := withBoundedTimeout(ctx, PersistedConversationReadTimeout)
 	defer cancel()
 	return s.readConversationHeadsWithMetadata(ctx, ids, uid, true, nil, metas, badges...)
 }
@@ -633,7 +648,8 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 		resultLabel = "error"
 		return nil, ch.ErrInvalidConfig
 	}
-	results := make([]ConversationHeadResult, len(ids))
+	lease := readpool.FromContext(ctx)
+	results := convHeadResultSlicePool.MakeLen(lease, len(ids))
 	if len(ids) == 0 {
 		return results, nil
 	}
@@ -700,16 +716,16 @@ func (s *Service) readConversationHeadsWithMetadata(ctx context.Context, ids []c
 		localRequests []ConversationHeadRequest
 	)
 	if localCount > 0 && !persisted {
-		localIndexes = make([]int, 0, localCount)
-		localRequests = make([]ConversationHeadRequest, 0, localCount)
+		localIndexes = channelIntIndexSlicePool.MakeCap(lease, localCount)
+		localRequests = convHeadRequestSlicePool.MakeCap(lease, localCount)
 	}
 	if len(remoteBuckets) > 0 {
 		remoteTotal := 0
 		for i := range remoteBuckets {
 			remoteTotal += remoteBuckets[i].count
 		}
-		allIndexes := make([]int, remoteTotal)
-		allRequests := make([]ConversationHeadRequest, remoteTotal)
+		allIndexes := channelIntIndexSlicePool.MakeLen(lease, remoteTotal)
+		allRequests := convHeadRequestSlicePool.MakeLen(lease, remoteTotal)
 		cursor := 0
 		for i := range remoteBuckets {
 			c := remoteBuckets[i].count
@@ -898,14 +914,15 @@ func (s *Service) handleForwardConversationHeads(ctx context.Context, req Conver
 	}
 	if req.Persisted {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, PersistedConversationReadTimeout)
+		ctx, cancel = withBoundedTimeout(ctx, PersistedConversationReadTimeout)
 		defer cancel()
 	}
-	response := ConversationHeadsResponse{Items: make([]ConversationHeadResult, len(req.Items))}
+	lease := readpool.FromContext(ctx)
+	response := ConversationHeadsResponse{Items: convHeadResultSlicePool.MakeLen(lease, len(req.Items))}
 	if len(req.Items) == 0 {
 		return response, nil
 	}
-	ids := make([]ch.ChannelID, len(req.Items))
+	ids := chIDSlicePool.MakeLen(lease, len(req.Items))
 	for i, item := range req.Items {
 		ids[i] = item.ChannelID
 	}
@@ -1010,11 +1027,12 @@ func (s *Service) ReadCommittedBatch(ctx context.Context, reads []CommittedRead)
 }
 
 func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, persisted bool) ([]CommittedReadResult, error) {
-	results := make([]CommittedReadResult, len(reads))
+	lease := readpool.FromContext(ctx)
+	results := committedReadResultSlicePool.MakeLen(lease, len(reads))
 	if len(reads) == 0 {
 		return results, nil
 	}
-	ids := make([]ch.ChannelID, len(reads))
+	ids := chIDSlicePool.MakeLen(lease, len(reads))
 	for i, read := range reads {
 		ids[i] = read.ChannelID
 	}
@@ -1072,12 +1090,12 @@ func (s *Service) readMessageBatch(ctx context.Context, reads []CommittedRead, p
 		localRequests []CommittedReadRequest
 	)
 	if localCount > 0 {
-		localIndexes = make([]int, 0, localCount)
-		localRequests = make([]CommittedReadRequest, 0, localCount)
+		localIndexes = channelIntIndexSlicePool.MakeCap(lease, localCount)
+		localRequests = committedReadRequestSlicePool.MakeCap(lease, localCount)
 	}
 	if remoteTotal > 0 {
-		allIndexes := make([]int, remoteTotal)
-		allRequests := make([]CommittedReadRequest, remoteTotal)
+		allIndexes := channelIntIndexSlicePool.MakeLen(lease, remoteTotal)
+		allRequests := committedReadRequestSlicePool.MakeLen(lease, remoteTotal)
 		cursor := 0
 		for i := range remoteBuckets {
 			c := remoteBuckets[i].count
@@ -1244,13 +1262,14 @@ func (s *Service) handleForwardCommittedReads(ctx context.Context, req Committed
 			return CommittedReadsResponse{}, ch.ErrInvalidConfig
 		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, PersistedConversationReadTimeout)
+		ctx, cancel = withBoundedTimeout(ctx, PersistedConversationReadTimeout)
 		defer cancel()
 	}
-	response := CommittedReadsResponse{Items: make([]CommittedReadResult, len(req.Items))}
-	localItems := make([]CommittedReadRequest, 0, len(req.Items))
-	localIndexes := make([]int, 0, len(req.Items))
-	ids := make([]ch.ChannelID, len(req.Items))
+	lease := readpool.FromContext(ctx)
+	response := CommittedReadsResponse{Items: committedReadResultSlicePool.MakeLen(lease, len(req.Items))}
+	localItems := committedReadRequestSlicePool.MakeCap(lease, len(req.Items))
+	localIndexes := channelIntIndexSlicePool.MakeCap(lease, len(req.Items))
+	ids := chIDSlicePool.MakeLen(lease, len(req.Items))
 	for i, item := range req.Items {
 		ids[i] = item.ChannelID
 	}

@@ -325,10 +325,31 @@ func encodeConversationHeadsRequest(req ConversationHeadsRequest) ([]byte, error
 }
 
 func encodeConversationHeadsRequestVersion(req ConversationHeadsRequest, version uint8) ([]byte, error) {
+	kind, est, err := validateConversationHeadsRequestEncode(req, version)
+	if err != nil {
+		return nil, err
+	}
+	dst := make([]byte, 2, est)
+	dst[0], dst[1] = version, kind
+	return appendConversationHeadsRequest(dst, req, version), nil
+}
+
+func encodeConversationHeadsRequestVersionOwned(req ConversationHeadsRequest, version uint8) (wktransport.OwnedBuffer, error) {
+	kind, est, err := validateConversationHeadsRequestEncode(req, version)
+	if err != nil {
+		return wktransport.OwnedBuffer{}, err
+	}
+	rb, dst := wktransport.AcquireRPCRequestBuffer(est)
+	dst = append(dst, version, kind)
+	dst = appendConversationHeadsRequest(dst, req, version)
+	return rb.Finalize(dst), nil
+}
+
+func validateConversationHeadsRequestEncode(req ConversationHeadsRequest, version uint8) (uint8, int, error) {
 	if version < legacyCodecVersionV10 {
 		for _, item := range req.Items {
 			if item.Badge.AfterSeq != 0 || item.Badge.KeepUnread != nil {
-				return nil, errors.New("channels: badge query requires codec version 10")
+				return 0, 0, errors.New("channels: badge query requires codec version 10")
 			}
 		}
 	}
@@ -337,15 +358,20 @@ func encodeConversationHeadsRequestVersion(req ConversationHeadsRequest, version
 		kind = kindPersistedConversationHeads
 	}
 	if !isValidRequestCodecVersion(version, kind) {
-		return nil, errInvalidCodecFrame
+		return 0, 0, errInvalidCodecFrame
 	}
-	est := 2 + 8 + len(req.UID) + len(req.Items)*48
-	dst := make([]byte, 2, est)
-	dst[0], dst[1] = version, kind
-	return appendConversationHeadsRequest(dst, req, version), nil
+	est := 2 + 12 + len(req.UID)
+	for i := range req.Items {
+		est += len(req.Items[i].ChannelID.ID) + 40
+	}
+	return kind, est, nil
 }
 
 func decodeConversationHeadsRequest(data []byte) (ConversationHeadsRequest, error) {
+	return decodeConversationHeadsRequestWithLease(data, nil)
+}
+
+func decodeConversationHeadsRequestWithLease(data []byte, lease *readpool.Lease) (ConversationHeadsRequest, error) {
 	kind := kindConversationHeads
 	if len(data) > 1 && data[1] == kindPersistedConversationHeads {
 		kind = kindPersistedConversationHeads
@@ -354,7 +380,7 @@ func decodeConversationHeadsRequest(data []byte) (ConversationHeadsRequest, erro
 	if err != nil {
 		return ConversationHeadsRequest{}, err
 	}
-	req, offset, err := readConversationHeadsRequest(payload, 0, version)
+	req, offset, err := readConversationHeadsRequestWithLease(payload, 0, version, lease)
 	req.Persisted = kind == kindPersistedConversationHeads
 	if err != nil {
 		return ConversationHeadsRequest{}, err
@@ -393,6 +419,27 @@ func decodeConversationHeadsResponseWithHintsLease(data []byte, hints []Conversa
 }
 
 func encodeCommittedReadsRequestVersion(req CommittedReadsRequest, version uint8) ([]byte, error) {
+	kind, est, err := validateCommittedReadsRequestEncode(req, version)
+	if err != nil {
+		return nil, err
+	}
+	dst := make([]byte, 2, est)
+	dst[0], dst[1] = version, kind
+	return appendCommittedReadsRequest(dst, req), nil
+}
+
+func encodeCommittedReadsRequestVersionOwned(req CommittedReadsRequest, version uint8) (wktransport.OwnedBuffer, error) {
+	kind, est, err := validateCommittedReadsRequestEncode(req, version)
+	if err != nil {
+		return wktransport.OwnedBuffer{}, err
+	}
+	rb, dst := wktransport.AcquireRPCRequestBuffer(est)
+	dst = append(dst, version, kind)
+	dst = appendCommittedReadsRequest(dst, req)
+	return rb.Finalize(dst), nil
+}
+
+func validateCommittedReadsRequestEncode(req CommittedReadsRequest, version uint8) (uint8, int, error) {
 	kind := kindCommittedReads
 	for _, item := range req.Items {
 		if item.Request.MessageID != 0 || item.Request.ClientMsgNo != "" {
@@ -402,20 +449,25 @@ func encodeCommittedReadsRequestVersion(req CommittedReadsRequest, version uint8
 	}
 	if req.Persisted {
 		if kind == kindIndexedCommittedReads {
-			return nil, ch.ErrInvalidConfig
+			return 0, 0, ch.ErrInvalidConfig
 		}
 		kind = kindPersistedMessageReads
 	}
 	if !isValidRequestCodecVersion(version, kind) {
-		return nil, errInvalidCodecFrame
+		return 0, 0, errInvalidCodecFrame
 	}
-	est := 2 + 8 + len(req.Items)*48
-	dst := make([]byte, 2, est)
-	dst[0], dst[1] = version, kind
-	return appendCommittedReadsRequest(dst, req), nil
+	est := 2 + 12
+	for i := range req.Items {
+		est += len(req.Items[i].ChannelID.ID) + len(req.Items[i].Request.ClientMsgNo) + 56
+	}
+	return kind, est, nil
 }
 
 func decodeCommittedReadsRequest(data []byte) (CommittedReadsRequest, error) {
+	return decodeCommittedReadsRequestWithLease(data, nil)
+}
+
+func decodeCommittedReadsRequestWithLease(data []byte, lease *readpool.Lease) (CommittedReadsRequest, error) {
 	payload, err := decodeFrame(data, kindCommittedReads)
 	indexed := false
 	if err != nil {
@@ -430,7 +482,7 @@ func decodeCommittedReadsRequest(data []byte) (CommittedReadsRequest, error) {
 	if err != nil {
 		return CommittedReadsRequest{}, err
 	}
-	req, offset, err := readCommittedReadsRequest(payload, 0)
+	req, offset, err := readCommittedReadsRequestWithLease(payload, 0, lease)
 	req.Persisted = persisted
 	if err != nil {
 		return CommittedReadsRequest{}, err
@@ -1351,9 +1403,14 @@ func appendConversationHeadsRequest(dst []byte, req ConversationHeadsRequest, ve
 }
 
 func readConversationHeadsRequest(body []byte, offset int, version uint8) (ConversationHeadsRequest, int, error) {
+	return readConversationHeadsRequestWithLease(body, offset, version, nil)
+}
+
+func readConversationHeadsRequestWithLease(body []byte, offset int, version uint8, lease *readpool.Lease) (ConversationHeadsRequest, int, error) {
 	var req ConversationHeadsRequest
 	var err error
 	var arena rpcDecodeArena
+	defer arena.release()
 	rawUID, next, err := readBytes(body, offset, "string")
 	if err != nil {
 		return ConversationHeadsRequest{}, offset, err
@@ -1370,7 +1427,7 @@ func readConversationHeadsRequest(body []byte, offset int, version uint8) (Conve
 	}
 	arena.prepareStrings(count+1, len(rawUID)+count*16)
 	arena.assignString(&req.UID, rawUID)
-	req.Items = make([]ConversationHeadRequest, count)
+	req.Items = convHeadRequestSlicePool.MakeLen(lease, count)
 	for index := range req.Items {
 		item := &req.Items[index]
 		if offset, err = readChannelIDIntoArena(&item.ChannelID, body, offset, &arena); err != nil {
@@ -1528,9 +1585,10 @@ func readConversationHeadsResponseWithHints(body []byte, offset int, version uin
 	if nilSlice {
 		return ConversationHeadsResponse{}, offset, nil
 	}
-	response := ConversationHeadsResponse{Items: make([]ConversationHeadResult, count)}
+	response := ConversationHeadsResponse{Items: convHeadResultSlicePool.MakeLen(lease, count)}
 	var arena rpcDecodeArena
-	arena.initBytes(lease)
+	defer arena.release()
+	arena.init(lease, count)
 	for index := range response.Items {
 		item := &response.Items[index]
 		if item.Err, offset, err = readOptionalRPCApplicationError(body, offset); err != nil {
@@ -1618,6 +1676,10 @@ func appendCommittedReadsRequest(dst []byte, req CommittedReadsRequest) []byte {
 }
 
 func readCommittedReadsRequest(body []byte, offset int) (CommittedReadsRequest, int, error) {
+	return readCommittedReadsRequestWithLease(body, offset, nil)
+}
+
+func readCommittedReadsRequestWithLease(body []byte, offset int, lease *readpool.Lease) (CommittedReadsRequest, int, error) {
 	nilSlice, count, next, err := readSliceHeader(body, offset, "committed read requests")
 	if err != nil {
 		return CommittedReadsRequest{}, offset, err
@@ -1626,8 +1688,9 @@ func readCommittedReadsRequest(body []byte, offset int) (CommittedReadsRequest, 
 	if nilSlice {
 		return CommittedReadsRequest{}, offset, nil
 	}
-	request := CommittedReadsRequest{Items: make([]CommittedReadRequest, count)}
+	request := CommittedReadsRequest{Items: committedReadRequestSlicePool.MakeLen(lease, count)}
 	var arena rpcDecodeArena
+	defer arena.release()
 	arena.prepareStrings(count, count*16)
 	for index := range request.Items {
 		item := &request.Items[index]
@@ -1718,9 +1781,10 @@ func readCommittedReadsResponseWithHints(body []byte, offset int, version uint8,
 	if nilSlice {
 		return CommittedReadsResponse{}, offset, nil
 	}
-	response := CommittedReadsResponse{Items: make([]CommittedReadResult, count)}
+	response := CommittedReadsResponse{Items: committedReadResultSlicePool.MakeLen(lease, count)}
 	var arena rpcDecodeArena
-	arena.initBytes(lease)
+	defer arena.release()
+	arena.init(lease, count)
 	for index := range response.Items {
 		item := &response.Items[index]
 		if item.Err, offset, err = readOptionalRPCApplicationError(body, offset); err != nil {
@@ -1920,6 +1984,7 @@ func readMessages(body []byte, offset int, version uint8) ([]ch.Message, int, er
 
 func readMessagesExpected(body []byte, offset int, version uint8, expectedChannelID string) ([]ch.Message, int, error) {
 	var arena rpcDecodeArena
+	defer arena.release()
 	messages, next, err := readMessagesArena(body, offset, version, expectedChannelID, &arena)
 	if err != nil {
 		return nil, next, err
@@ -1994,7 +2059,7 @@ func readMessageIntoArenaWithKey(msg *ch.Message, body []byte, offset int, versi
 		return nil, offset, err
 	}
 	offset = next
-	msg.FromUID = arena.matchSender(rawFromUID)
+	arena.assignSender(&msg.FromUID, rawFromUID)
 
 	rawCMN, next, err := readBytes(body, offset, "string")
 	if err != nil {

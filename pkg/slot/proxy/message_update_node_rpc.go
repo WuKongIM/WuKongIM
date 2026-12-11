@@ -10,6 +10,7 @@ import (
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	metafsm "github.com/WuKongIM/WuKongIM/pkg/slot/fsm"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 	"github.com/WuKongIM/WuKongIM/pkg/transport"
@@ -90,11 +91,13 @@ type messageUpdateNodeTask struct {
 }
 
 func (s *Store) handleNodeMessageUpdateReadRPC(ctx context.Context, body []byte) ([]byte, error) {
+	lease, reqCtx := readpool.WithContext(ctx)
+	defer lease.Release()
 	req, err := decodeNodeMessageUpdateRPCRequest(body)
 	if err != nil {
 		return nil, err
 	}
-	reply, err := s.readMessageUpdatesNodeLocal(ctx, req.Groups)
+	reply, err := s.readMessageUpdatesNodeLocal(reqCtx, req.Groups)
 	if err != nil {
 		return nil, err
 	}
@@ -102,11 +105,13 @@ func (s *Store) handleNodeMessageUpdateReadRPC(ctx context.Context, body []byte)
 }
 
 func (s *Store) handleNodeMessageUpdateReadRPCOwned(ctx context.Context, body []byte) (transport.EncodedRPCResponse, []byte, error) {
+	lease, reqCtx := readpool.WithContext(ctx)
+	defer lease.Release()
 	req, err := decodeNodeMessageUpdateRPCRequest(body)
 	if err != nil {
 		return transport.EncodedRPCResponse{}, nil, err
 	}
-	reply, err := s.readMessageUpdatesNodeLocal(ctx, req.Groups)
+	reply, err := s.readMessageUpdatesNodeLocal(reqCtx, req.Groups)
 	if err != nil {
 		return transport.EncodedRPCResponse{}, nil, err
 	}
@@ -284,7 +289,8 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 	// Share one pinned Pebble snapshot across all barrier-passed local Slots in
 	// this node batch, eliminating redundant per-Slot snapshot bookkeeping.
 	storageStart := s.startMessageUpdateStage()
-	flatPages, err := s.db.ReadMessageUpdatesBatch(ctx, flatHashSlots, flatReads)
+	flatPages := msgUpdatePageSlicePool.MakeLen(readpool.FromContext(ctx), len(flatReads))
+	err := s.db.ReadMessageUpdatesBatchInto(ctx, flatHashSlots, flatReads, flatPages)
 	if err != nil {
 		s.finishMessageUpdateStage("storage", storageStart, err)
 		if errors.Is(err, metadb.ErrInvalidArgument) {
@@ -464,7 +470,8 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 	if len(reads) > metadb.MaxMessageUpdatePage {
 		return nil, metadb.ErrInvalidArgument
 	}
-	out := make([]metadb.MessageUpdatePage, len(reads))
+	lease := readpool.FromContext(ctx)
+	out := msgUpdatePageSlicePool.MakeLen(lease, len(reads))
 	if len(reads) == 0 {
 		return out, nil
 	}
@@ -579,8 +586,8 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 	}
 	copy(writePos, offsets)
 
-	flatIndices := make([]int, len(reads))
-	flatReads := make([]metadb.MessageUpdateRead, len(reads))
+	flatIndices := slotIntSlicePool.MakeLen(lease, len(reads))
+	flatReads := msgUpdateReadSlicePool.MakeLen(lease, len(reads))
 	for i, slot := range slotOf {
 		var pos int
 		if slotPos != nil {
@@ -667,7 +674,7 @@ func (s *Store) readMessageUpdatesBatchNodeGrouped(ctx context.Context, reads []
 		remoteBuckets[j+1] = cur
 	}
 
-	allGroups := make([]messageUpdateSlotBatch, len(buckets))
+	allGroups := msgUpdateSlotBatchPool.MakeLen(lease, len(buckets))
 	localCursor := 0
 	groupCursor := localCount
 	for bi := range remoteBuckets {
@@ -802,19 +809,15 @@ func (s *Store) readMessageUpdatesLocalDirect(
 	if len(eligible) > 0 {
 		s.executeMessageUpdateBatchBarriers(ctx, groups, eligible)
 
+		lease := readpool.FromContext(ctx)
 		var (
-			flatReadsBuf     [64]metadb.MessageUpdateRead
 			flatHashSlotsBuf [64]uint16
-			flatPagesBuf     [64]metadb.MessageUpdatePage
-			flatReads        []metadb.MessageUpdateRead
 			flatHashSlots    []uint16
-			flatPages        []metadb.MessageUpdatePage
 		)
-		if totalReads <= len(flatReadsBuf) {
-			flatReads = flatReadsBuf[:0]
+		flatReads := msgUpdateReadSlicePool.MakeCap(lease, totalReads)
+		if totalReads <= len(flatHashSlotsBuf) {
 			flatHashSlots = flatHashSlotsBuf[:0]
 		} else {
-			flatReads = make([]metadb.MessageUpdateRead, 0, totalReads)
 			flatHashSlots = make([]uint16, 0, totalReads)
 		}
 		type readySlice struct {
@@ -873,11 +876,7 @@ func (s *Store) readMessageUpdatesLocalDirect(
 		}
 
 		if len(readySlices) > 0 {
-			if len(flatReads) <= len(flatPagesBuf) {
-				flatPages = flatPagesBuf[:len(flatReads)]
-			} else {
-				flatPages = make([]metadb.MessageUpdatePage, len(flatReads))
-			}
+			flatPages := msgUpdatePageSlicePool.MakeLen(lease, len(flatReads))
 			storageStart := s.startMessageUpdateStage()
 			err := s.db.ReadMessageUpdatesBatchInto(ctx, flatHashSlots, flatReads, flatPages)
 			if err != nil {

@@ -9,6 +9,13 @@ import (
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
+)
+
+var (
+	syncPreparedSlicePool   = readpool.NewSlicePool[preparedSyncChannelMessages](256)
+	syncChannelMsgQueryPool = readpool.NewSlicePool[ChannelMessageQuery](256)
+	syncBatchItemResultPool = readpool.NewSlicePool[SyncChannelMessagesBatchItem](256)
 )
 
 const (
@@ -230,10 +237,11 @@ func (a *App) syncChannelMessagesBatch(ctx context.Context, query SyncChannelMes
 	if batchReader == nil {
 		return SyncChannelMessagesBatchResult{}, ErrSyncBatchReaderRequired
 	}
-	prepared := make([]preparedSyncChannelMessages, len(query.Items))
-	reads := make([]ChannelMessageQuery, 0, len(query.Items))
-	readIndexes := make([]int, 0, len(query.Items))
-	result := SyncChannelMessagesBatchResult{Items: make([]SyncChannelMessagesBatchItem, len(query.Items))}
+	lease := readpool.FromContext(ctx)
+	prepared := syncPreparedSlicePool.MakeLen(lease, len(query.Items))
+	reads := syncChannelMsgQueryPool.MakeCap(lease, len(query.Items))
+	readIndexes := pageIntIndexSlicePool.MakeCap(lease, len(query.Items))
+	result := SyncChannelMessagesBatchResult{Items: syncBatchItemResultPool.MakeLen(lease, len(query.Items))}
 	preparationErrors := a.prepareSyncBatch(ctx, loginUID, query.Items, prepared)
 	// All workers have joined before inspecting results or starting a message read.
 	for index, item := range query.Items {

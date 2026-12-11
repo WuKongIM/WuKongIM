@@ -6,6 +6,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	pkgcluster "github.com/WuKongIM/WuKongIM/pkg/cluster"
 	clusterchannels "github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
 
 // PersistedMessageReadNode exposes authority-routed disk reads without runtime activation.
@@ -25,7 +26,8 @@ func (r *PersistedMessageReader) ReadPersistedMessages(ctx context.Context, quer
 	if r == nil || r.node == nil {
 		return nil, message.ErrMessageReaderRequired
 	}
-	reads := messageScanReads(queries)
+	lease := readpool.FromContext(ctx)
+	reads := messageScanReadsWithLease(queries, lease)
 	batch, err := r.node.ReadChannelPersistedBatch(ctx, reads)
 	if err != nil {
 		return nil, mapAppendError(err)
@@ -34,7 +36,7 @@ func (r *PersistedMessageReader) ReadPersistedMessages(ctx context.Context, quer
 		return nil, message.ErrSyncBatchResultMismatch
 	}
 	_, ownedNode := r.node.(*pkgcluster.Node)
-	results := make([]message.MessageScanResult, len(batch))
+	results := infraMsgScanResultSlicePool.MakeLen(lease, len(batch))
 	totalMsgs := 0
 	for i := range batch {
 		if batch[i].Err == nil {
@@ -43,7 +45,7 @@ func (r *PersistedMessageReader) ReadPersistedMessages(ctx context.Context, quer
 	}
 	var msgSlab []message.SyncedMessage
 	if totalMsgs > 0 {
-		msgSlab = make([]message.SyncedMessage, totalMsgs)
+		msgSlab = infraSyncedMsgSlicePool.MakeLen(lease, totalMsgs)
 	}
 	slabPos := 0
 	for i, item := range batch {
