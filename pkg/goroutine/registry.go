@@ -49,6 +49,9 @@ type Registry struct {
 }
 
 type taskState struct {
+	// labels caches the immutable pprof label set for this fixed catalog task.
+	labels pprof.LabelSet
+
 	active      atomic.Int64
 	started     atomic.Int64
 	stopped     atomic.Int64
@@ -328,7 +331,9 @@ func New(opts ...Option) *Registry {
 		descriptors:      newMetricDescriptors(),
 	}
 	for id, spec := range catalog {
-		registry.tasks[id] = &taskState{}
+		registry.tasks[id] = &taskState{
+			labels: pprof.Labels("module", string(spec.Module), "task", spec.Name),
+		}
 		if registry.modules[spec.Module] == nil {
 			registry.modules[spec.Module] = &moduleState{}
 		}
@@ -464,13 +469,19 @@ func (r *Registry) Go(task TaskID, fn func()) {
 	spec, state := r.mustTask(task)
 	run := r.start(state)
 	go func() {
-		labels := pprof.Labels("module", string(spec.Module), "task", spec.Name)
-		pprof.Do(context.Background(), labels, func(context.Context) {
+		pprof.Do(context.Background(), state.labels, func(context.Context) {
 			defer r.done(state, run)
 			defer r.handlePanic(spec, state)
 			fn()
 		})
 	}()
+}
+
+func (s *taskState) pprofLabels() pprof.LabelSet {
+	if s == nil {
+		return pprof.LabelSet{}
+	}
+	return s.labels
 }
 
 // GoN starts n identical managed goroutines.

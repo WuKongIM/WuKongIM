@@ -25,11 +25,11 @@ func (c *cluster) EnsureMQTTSource(ctx context.Context, req ch.MQTTSourceRequest
 		return ch.MQTTSourceSnapshot{}, err
 	}
 	key := ch.ChannelKeyForID(req.ChannelID)
-	release, err := c.group.ReserveAppend(key)
+	reservation, err := c.group.ReserveAppendHandle(key)
 	if err != nil {
 		return ch.MQTTSourceSnapshot{}, err
 	}
-	defer release()
+	defer reservation.Release()
 	source, found, err := c.confirmMQTTSource(ctx, req)
 	if err != nil || found {
 		return source, err

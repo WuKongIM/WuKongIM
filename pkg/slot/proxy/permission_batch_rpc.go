@@ -92,6 +92,39 @@ func (s *Store) ReadPermissionMetadataBatchReadOnly(ctx context.Context, reads [
 	return s.readPermissionMetadataBatchNodeGrouped(ctx, reads, true)
 }
 
+type slotMetadataBatchDispatch struct {
+	next       atomic.Uint64
+	groupCount int
+	run        func(int)
+	wg         sync.WaitGroup
+	// workerFn binds runWorker once per pooled dispatcher so SafeGo spawns
+	// allocate zero per-call worker or WaitGroup closures.
+	workerFn func()
+}
+
+var slotMetadataBatchDispatchPool = sync.Pool{
+	New: func() any {
+		d := &slotMetadataBatchDispatch{}
+		d.workerFn = d.runWorker
+		return d
+	},
+}
+
+func (d *slotMetadataBatchDispatch) runLoop() {
+	for {
+		index := int(d.next.Add(1) - 1)
+		if index >= d.groupCount {
+			return
+		}
+		d.run(index)
+	}
+}
+
+func (d *slotMetadataBatchDispatch) runWorker() {
+	defer d.wg.Done()
+	d.runLoop()
+}
+
 func runSlotMetadataBatchWorkers(task goruntimeregistry.TaskID, groupCount int, run func(int)) {
 	workers := min(groupCount, permissionBatchSlotWorkers)
 	if workers <= 1 {
@@ -100,26 +133,21 @@ func runSlotMetadataBatchWorkers(task goruntimeregistry.TaskID, groupCount int, 
 		}
 		return
 	}
-	var next atomic.Uint64
-	worker := func() {
-		for {
-			index := int(next.Add(1) - 1)
-			if index >= groupCount {
-				return
-			}
-			run(index)
-		}
-	}
-	var wait sync.WaitGroup
-	wait.Add(workers - 1)
+	d := slotMetadataBatchDispatchPool.Get().(*slotMetadataBatchDispatch)
+	d.next.Store(0)
+	d.groupCount = groupCount
+	d.run = run
+	d.wg.Add(workers - 1)
+	defer func() {
+		d.wg.Wait()
+		d.run = nil
+		d.groupCount = 0
+		slotMetadataBatchDispatchPool.Put(d)
+	}()
 	for range workers - 1 {
-		goruntimeregistry.SafeGo(nil, task, func() {
-			defer wait.Done()
-			worker()
-		})
+		goruntimeregistry.SafeGo(nil, task, d.workerFn)
 	}
-	worker()
-	wait.Wait()
+	d.runLoop()
 }
 
 func permissionMetadataErrorResults(results []PermissionMetadataReadResult, err error) []PermissionMetadataReadResult {

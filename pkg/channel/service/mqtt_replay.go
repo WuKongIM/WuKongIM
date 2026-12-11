@@ -22,11 +22,11 @@ func (c *cluster) PrepareMQTTReplay(ctx context.Context, req ch.MQTTReplayReques
 		return ch.MQTTReplayPage{}, err
 	}
 	key := ch.ChannelKeyForID(req.ChannelID)
-	release, err := c.group.ReserveAppend(key)
+	reservation, err := c.group.ReserveAppendHandle(key)
 	if err != nil {
 		return ch.MQTTReplayPage{}, err
 	}
-	defer release()
+	defer reservation.Release()
 	future, err := c.group.Submit(ctx, key, reactor.Event{Kind: reactor.EventMQTTReplay, Key: key, Context: ctx, MQTTReplay: req})
 	if err != nil {
 		return ch.MQTTReplayPage{}, err

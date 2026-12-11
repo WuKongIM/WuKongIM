@@ -279,8 +279,20 @@ func (c *channelMetaCache) storeLocked(id ch.ChannelID, meta ch.Meta, appendable
 	return true
 }
 
-// get returns one appendable, non-stale cached metadata snapshot.
+// get returns one appendable, non-stale cached metadata snapshot with cloned
+// replica/ISR slices isolated from caller mutations.
 func (c *channelMetaCache) get(id ch.ChannelID) (ch.Meta, bool) {
+	meta, ok := c.getReadOnly(id)
+	if !ok {
+		return ch.Meta{}, false
+	}
+	return cloneMeta(meta), true
+}
+
+// getReadOnly returns an appendable, non-stale cached metadata view backed by
+// the cache's immutable roster slices. Internal read-only callers must never
+// mutate Replicas or ISR.
+func (c *channelMetaCache) getReadOnly(id ch.ChannelID) (ch.Meta, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry := c.items[id]
@@ -291,7 +303,7 @@ func (c *channelMetaCache) get(id ch.ChannelID) (ch.Meta, bool) {
 		c.unlinkIdleLocked(entry)
 		c.linkNewestLocked(entry)
 	}
-	return cloneMeta(entry.floor.view(id)), true
+	return entry.floor.view(id), true
 }
 
 // installIfNewer advances the monotonic cache floor and returns the selected
@@ -381,6 +393,26 @@ func (c *channelMetaCache) selectForApply(id ch.ChannelID, candidate ch.Meta, re
 // already an isolated copy owned by the caller, avoiding a redundant clone.
 func (c *channelMetaCache) selectForApplyOwned(id ch.ChannelID, ownedCandidate ch.Meta, readStarted uint64) (ch.Meta, bool) {
 	return c.selectForApplyMode(id, ownedCandidate, readStarted, true)
+}
+
+// selectForApplyReadOnly selects the metadata to apply to the read-only local
+// runtime without cloning the cached immutable floor when the candidate is not
+// newer. When the candidate is newer, it clones the candidate once so callers
+// cannot mutate stored state.
+func (c *channelMetaCache) selectForApplyReadOnly(id ch.ChannelID, candidate ch.Meta, readStarted uint64) (ch.Meta, bool, bool) {
+	c.mu.RLock()
+	entry := c.items[id]
+	if entry != nil && !entry.allows(candidate, readStarted) {
+		c.mu.RUnlock()
+		return ch.Meta{}, false, false
+	}
+	if entry != nil && entry.known && !appendMetaNewer(entry.floor.view(id), candidate) {
+		selected := entry.floor.view(id)
+		c.mu.RUnlock()
+		return selected, true, true
+	}
+	c.mu.RUnlock()
+	return cloneMeta(candidate), false, true
 }
 
 func (c *channelMetaCache) selectForApplyMode(id ch.ChannelID, candidate ch.Meta, readStarted uint64, candidateOwned bool) (ch.Meta, bool) {
@@ -526,6 +558,21 @@ func cacheableAppendMeta(id ch.ChannelID, meta ch.Meta) bool {
 	}
 	if len(meta.Replicas) == 0 || len(meta.ISR) == 0 || meta.MinISR <= 0 || meta.MinISR > len(meta.ISR) {
 		return false
+	}
+	if len(meta.Replicas) <= 8 {
+		if !slices.Contains(meta.Replicas, meta.Leader) {
+			return false
+		}
+		leaderInISR := false
+		for _, replica := range meta.ISR {
+			if !slices.Contains(meta.Replicas, replica) {
+				return false
+			}
+			if replica == meta.Leader {
+				leaderInISR = true
+			}
+		}
+		return leaderInISR
 	}
 	replicas := make(map[ch.NodeID]struct{}, len(meta.Replicas))
 	for _, replica := range meta.Replicas {

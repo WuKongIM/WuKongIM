@@ -346,50 +346,58 @@ func (t Table[R]) scanIndexWithOptions(ctx context.Context, s *Shard, indexID ui
 		}
 		span.Start = keycodec.PrefixEnd(afterKey)
 	}
-	iter, err := s.newTableReadIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
+	basePrefix := encodeIndexPrefix(s.hashSlot, t.spec.ID, index.ID)
+	var (
+		rows   []R
+		cursor KeyParts
+		done   = true
+	)
+	err = s.viewTableReadIter(engine.Span{Start: span.Start, End: span.End}, func(iter *engine.Iter) error {
+		for ok := iter.First(); ok; ok = iter.Next() {
+			if err := contextErr(ctx); err != nil {
+				return err
+			}
+			indexParts, primaryParts, ok, err := t.decodeIndexKey(basePrefix, iter.Key(), index)
+			if err != nil && index.CorruptIndexKeyIsError {
+				return err
+			}
+			if !ok || !keyPartsHasPrefix(indexParts, prefix) {
+				continue
+			}
+			var row R
+			var exists bool
+			if s.readSnapshot != nil {
+				row, exists, err = snapshotUpdateRow(s.readSnapshot, t, s.hashSlot, primaryParts)
+			} else {
+				row, exists, err = t.getByPrimaryKey(s.db, s.hashSlot, primaryParts)
+			}
+			if err != nil {
+				return err
+			}
+			if !exists || !t.rowMatchesIndex(row, index, indexParts) {
+				continue
+			}
+			if !unlimited && len(rows) == limit {
+				done = false
+				return nil
+			}
+			if rows == nil {
+				rows = make([]R, 0, positiveLimit(limit))
+			}
+			rows = append(rows, row)
+			cursor = append(KeyParts(nil), indexParts...)
+			if stopAtLimit && !unlimited && len(rows) == limit {
+				done = false
+				return nil
+			}
+		}
+		return iter.Error()
+	})
 	if err != nil {
 		return nil, nil, false, err
 	}
-	defer iter.Close()
-
-	basePrefix := encodeIndexPrefix(s.hashSlot, t.spec.ID, index.ID)
-	rows := make([]R, 0, positiveLimit(limit))
-	var cursor KeyParts
-	for ok := iter.First(); ok; ok = iter.Next() {
-		if err := contextErr(ctx); err != nil {
-			return nil, nil, false, err
-		}
-		indexParts, primaryParts, ok, err := t.decodeIndexKey(basePrefix, iter.Key(), index)
-		if err != nil && index.CorruptIndexKeyIsError {
-			return nil, nil, false, err
-		}
-		if !ok || !keyPartsHasPrefix(indexParts, prefix) {
-			continue
-		}
-		var row R
-		var exists bool
-		if s.readSnapshot != nil {
-			row, exists, err = snapshotUpdateRow(s.readSnapshot, t, s.hashSlot, primaryParts)
-		} else {
-			row, exists, err = t.getByPrimaryKey(s.db, s.hashSlot, primaryParts)
-		}
-		if err != nil {
-			return nil, nil, false, err
-		}
-		if !exists || !t.rowMatchesIndex(row, index, indexParts) {
-			continue
-		}
-		if !unlimited && len(rows) == limit {
-			return rows, cursor, false, nil
-		}
-		rows = append(rows, row)
-		cursor = append(KeyParts(nil), indexParts...)
-		if stopAtLimit && !unlimited && len(rows) == limit {
-			return rows, cursor, false, nil
-		}
-	}
-	if err := iter.Error(); err != nil {
-		return nil, nil, false, err
+	if !done {
+		return rows, cursor, false, nil
 	}
 	return rows, nil, true, nil
 }
@@ -681,44 +689,52 @@ func (t Table[R]) scanPrimary(ctx context.Context, s *Shard, prefix KeyParts, af
 		}
 		span.Start = keycodec.PrefixEnd(afterKey)
 	}
-	iter, err := s.newTableReadIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
+	var (
+		rows   []R
+		cursor KeyParts
+		done   = true
+	)
+	err = s.viewTableReadIter(engine.Span{Start: span.Start, End: span.End}, func(iter *engine.Iter) error {
+		for ok := iter.First(); ok; ok = iter.Next() {
+			if err := contextErr(ctx); err != nil {
+				return err
+			}
+			pk, ok := t.decodePrimaryRowKey(basePrefix, iter.Key())
+			if !ok || !keyPartsHasPrefix(pk, prefix) {
+				if strictMalformed {
+					return dberrors.ErrCorruptValue
+				}
+				continue
+			}
+			value, err := iter.Value()
+			if err != nil {
+				return err
+			}
+			row, err := t.decodeValue(iter.Key(), pk, value)
+			if err != nil {
+				return err
+			}
+			if !unlimited && len(rows) == limit {
+				done = false
+				return nil
+			}
+			if rows == nil {
+				rows = make([]R, 0, positiveLimit(limit))
+			}
+			rows = append(rows, row)
+			cursor = append(KeyParts(nil), pk...)
+			if stopAtLimit && !unlimited && len(rows) == limit {
+				done = false
+				return nil
+			}
+		}
+		return iter.Error()
+	})
 	if err != nil {
 		return nil, nil, false, err
 	}
-	defer iter.Close()
-
-	rows := make([]R, 0, positiveLimit(limit))
-	var cursor KeyParts
-	for ok := iter.First(); ok; ok = iter.Next() {
-		if err := contextErr(ctx); err != nil {
-			return nil, nil, false, err
-		}
-		pk, ok := t.decodePrimaryRowKey(basePrefix, iter.Key())
-		if !ok || !keyPartsHasPrefix(pk, prefix) {
-			if strictMalformed {
-				return nil, nil, false, dberrors.ErrCorruptValue
-			}
-			continue
-		}
-		value, err := iter.Value()
-		if err != nil {
-			return nil, nil, false, err
-		}
-		row, err := t.decodeValue(iter.Key(), pk, value)
-		if err != nil {
-			return nil, nil, false, err
-		}
-		if !unlimited && len(rows) == limit {
-			return rows, cursor, false, nil
-		}
-		rows = append(rows, row)
-		cursor = append(KeyParts(nil), pk...)
-		if stopAtLimit && !unlimited && len(rows) == limit {
-			return rows, cursor, false, nil
-		}
-	}
-	if err := iter.Error(); err != nil {
-		return nil, nil, false, err
+	if !done {
+		return rows, cursor, false, nil
 	}
 	return rows, nil, true, nil
 }

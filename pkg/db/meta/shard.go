@@ -22,6 +22,13 @@ func (s *Shard) newTableReadIter(span engine.Span, opts engine.IterOptions) (*en
 	return s.db.engine.NewIter(span, opts)
 }
 
+func (s *Shard) viewTableReadIter(span engine.Span, fn func(*engine.Iter) error) error {
+	if s.readSnapshot != nil {
+		return s.readSnapshot.ViewIter(span.Start, span.End, fn)
+	}
+	return s.db.engine.ViewIter(span.Start, span.End, fn)
+}
+
 // HashSlot returns the shard hash slot.
 func (s *Shard) HashSlot() HashSlot {
 	if s == nil {

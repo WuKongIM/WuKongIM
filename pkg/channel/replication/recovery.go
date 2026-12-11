@@ -2,6 +2,7 @@ package replication
 
 import (
 	"errors"
+	"slices"
 	"sort"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
@@ -205,9 +206,16 @@ func sameRecoveryProbeIndexes(indexes []uint64, entries []EntryProbe) bool {
 }
 
 func quorumFrontier(values []uint64, quorum int) uint64 {
-	ordered := append([]uint64(nil), values...)
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i] > ordered[j] })
-	return ordered[quorum-1]
+	var stack [8]uint64
+	var ordered []uint64
+	if len(values) <= len(stack) {
+		ordered = stack[:len(values)]
+	} else {
+		ordered = make([]uint64, len(values))
+	}
+	copy(ordered, values)
+	slices.Sort(ordered)
+	return ordered[len(ordered)-quorum]
 }
 
 func quorumIdentityAt(reports []recoveryProbeReport, position int, index uint64, quorum int) (ch.EntryIdentity, bool) {

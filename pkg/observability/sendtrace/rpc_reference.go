@@ -81,12 +81,22 @@ func WithAppendRPCReference(ctx context.Context, ref RPCReference) context.Conte
 
 // AppendRPCReferenceFrom reads an explicit entry declaration; nil is unknown.
 func AppendRPCReferenceFrom(ctx context.Context) *RPCReference {
-	if ctx == nil {
-		return nil
-	}
-	ref, ok := ctx.Value(appendRPCReferenceKey{}).(RPCReference)
+	ref, ok := AppendRPCReferenceValueFrom(ctx)
 	if !ok {
 		return nil
 	}
 	return ref.CloneValid()
+}
+
+// AppendRPCReferenceValueFrom reads an explicit valid entry declaration by
+// value without allocating a heap copy.
+func AppendRPCReferenceValueFrom(ctx context.Context) (RPCReference, bool) {
+	if ctx == nil {
+		return RPCReference{}, false
+	}
+	ref, ok := ctx.Value(appendRPCReferenceKey{}).(RPCReference)
+	if !ok || !ref.Valid() {
+		return RPCReference{}, false
+	}
+	return ref, true
 }

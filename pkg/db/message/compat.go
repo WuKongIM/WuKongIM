@@ -885,6 +885,11 @@ type AppendBatchKeyItem struct {
 	Proposal DurableProposalManifest
 	// WriterAuthority optionally enforces/advances the durable authority promise.
 	WriterAuthority *AuthorityPromise
+	// WriterAuthorityValue optionally carries the same promise by value to avoid
+	// a per-item heap allocation when WriterAuthority is nil.
+	WriterAuthorityValue AuthorityPromise
+	// HasWriterAuthorityValue enables WriterAuthorityValue when WriterAuthority is nil.
+	HasWriterAuthorityValue bool
 }
 
 const maxPooledByKeyAppendCap = 64
@@ -1061,6 +1066,10 @@ func (e *Engine) StoreAppendBatchByKeyInto(ctx context.Context, items []AppendBa
 		storeHandle.log = logHandle
 		storeHandle.key = item.ChannelKey
 		storeHandle.id = item.ChannelID
+		writerAuthority := item.WriterAuthority
+		if writerAuthority == nil && item.HasWriterAuthorityValue {
+			writerAuthority = &item.WriterAuthorityValue
+		}
 		batchItems = append(batchItems, AppendBatchItem{
 			CommitObservation:         item.CommitObservation,
 			Store:                     storeHandle,
@@ -1072,7 +1081,7 @@ func (e *Engine) StoreAppendBatchByKeyInto(ctx context.Context, items []AppendBa
 			ExactBaseOffset:           item.ExactBaseOffset,
 			ExpectedBaseOffset:        item.ExpectedBaseOffset,
 			Proposal:                  item.Proposal,
-			WriterAuthority:           item.WriterAuthority,
+			WriterAuthority:           writerAuthority,
 		})
 		itemIndex = append(itemIndex, i)
 	}

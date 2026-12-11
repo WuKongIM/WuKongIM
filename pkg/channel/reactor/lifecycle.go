@@ -146,9 +146,37 @@ func (r *Reactor) clearAppendSubmitState(key ch.ChannelKey) {
 	r.submitMu.Unlock()
 }
 
-func (r *Reactor) reserveAppend(key ch.ChannelKey) func() {
+// AppendReservation is a value-type handle guarding one in-flight leader
+// eviction fence without heap-allocating a sync.Once or release closure.
+type AppendReservation struct {
+	reactor  *Reactor
+	key      ch.ChannelKey
+	released bool
+}
+
+// Release ends this reservation at most once. Calling Release on a zero value
+// or multiple times is a safe no-op.
+func (h *AppendReservation) Release() {
+	if h == nil || h.released || h.reactor == nil {
+		return
+	}
+	h.released = true
+	h.reactor.releaseAppendReservation(h.key)
+}
+
+func (r *Reactor) releaseAppendReservation(key ch.ChannelKey) {
+	r.submitMu.Lock()
+	if r.appendReservations[key] <= 1 {
+		delete(r.appendReservations, key)
+	} else {
+		r.appendReservations[key]--
+	}
+	r.submitMu.Unlock()
+}
+
+func (r *Reactor) reserveAppendHandle(key ch.ChannelKey) AppendReservation {
 	if r == nil {
-		return func() {}
+		return AppendReservation{released: true}
 	}
 	r.submitMu.Lock()
 	r.bumpAppendSubmitSeqLocked(key)
@@ -157,16 +185,18 @@ func (r *Reactor) reserveAppend(key ch.ChannelKey) func() {
 	}
 	r.appendReservations[key]++
 	r.submitMu.Unlock()
+	return AppendReservation{reactor: r, key: key}
+}
+
+func (r *Reactor) reserveAppend(key ch.ChannelKey) func() {
+	if r == nil {
+		return func() {}
+	}
+	r.reserveAppendHandle(key)
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			r.submitMu.Lock()
-			if r.appendReservations[key] <= 1 {
-				delete(r.appendReservations, key)
-			} else {
-				r.appendReservations[key]--
-			}
-			r.submitMu.Unlock()
+			r.releaseAppendReservation(key)
 		})
 	}
 }

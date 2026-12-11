@@ -897,6 +897,18 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 				messages = msgRecords[recStart:recEnd:recEnd]
 			}
 		}
+		var (
+			writerVal    messagedb.AuthorityPromise
+			hasWriterVal bool
+		)
+		if w := item.Request.WriterAuthority; w != nil {
+			writerVal = messagedb.AuthorityPromise{
+				ChannelEpoch: w.ChannelEpoch,
+				LeaderTerm:   w.LeaderTerm,
+				FenceVersion: w.FenceVersion,
+			}
+			hasWriterVal = true
+		}
 		keyItems = append(keyItems, messagedb.AppendBatchKeyItem{
 			CommitObservation:         item.Request.CommitObservation,
 			ChannelKey:                channel.ChannelKey(item.ChannelKey),
@@ -909,7 +921,8 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 			ExactBaseOffset:           item.Request.ExactBaseOffset,
 			ExpectedBaseOffset:        item.Request.ExpectedBaseOffset,
 			Proposal:                  item.Request.Proposal,
-			WriterAuthority:           messageDBWriterAuthority(item.Request.WriterAuthority),
+			WriterAuthorityValue:      writerVal,
+			HasWriterAuthorityValue:   hasWriterVal,
 		})
 		itemIndex = append(itemIndex, i)
 	}
