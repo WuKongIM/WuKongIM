@@ -3,6 +3,7 @@ package replication
 import (
 	"context"
 	"errors"
+	"sync"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	channelstore "github.com/WuKongIM/WuKongIM/pkg/channel/store"
@@ -272,8 +273,61 @@ func validProbeEntryChain(entries []EntryProbe) bool {
 	return true
 }
 
+type leaderAppendBatchInto interface {
+	AppendLeaderBatchInto(context.Context, []channelstore.AppendLeaderBatchItem, []channelstore.AppendLeaderBatchResult) []channelstore.AppendLeaderBatchResult
+}
+
+const maxPooledStoreSyncCap = 64
+
+type storeSyncScratch struct {
+	items   []channelstore.AppendLeaderBatchItem
+	results []channelstore.AppendLeaderBatchResult
+}
+
+var storeSyncScratchPool = sync.Pool{
+	New: func() any {
+		return &storeSyncScratch{
+			items:   make([]channelstore.AppendLeaderBatchItem, 0, 8),
+			results: make([]channelstore.AppendLeaderBatchResult, 0, 8),
+		}
+	},
+}
+
+func borrowStoreSyncScratch() *storeSyncScratch {
+	return storeSyncScratchPool.Get().(*storeSyncScratch)
+}
+
+func releaseStoreSyncScratch(s *storeSyncScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.items)
+	if cap(s.items) <= maxPooledStoreSyncCap {
+		s.items = s.items[:0]
+	} else {
+		s.items = nil
+	}
+	clear(s.results)
+	if cap(s.results) <= maxPooledStoreSyncCap {
+		s.results = s.results[:0]
+	} else {
+		s.results = nil
+	}
+	storeSyncScratchPool.Put(s)
+}
+
 func (a *storeAdapter) Sync(ctx context.Context, mutations []Mutation) []MutationResult {
-	results := make([]MutationResult, len(mutations))
+	return a.SyncInto(ctx, mutations, nil)
+}
+
+func (a *storeAdapter) SyncInto(ctx context.Context, mutations []Mutation, resultsDst []MutationResult) []MutationResult {
+	var results []MutationResult
+	if cap(resultsDst) >= len(mutations) {
+		results = resultsDst[:len(mutations)]
+		clear(results)
+	} else {
+		results = make([]MutationResult, len(mutations))
+	}
 	if a == nil || ctx == nil || len(mutations) == 0 || len(mutations) > a.cfg.MaxBatchItems {
 		return rejectMutations(results, ch.ErrInvalidConfig)
 	}
@@ -301,7 +355,15 @@ func (a *storeAdapter) Sync(ctx context.Context, mutations []Mutation) []Mutatio
 		return rejectMutations(results, err)
 	}
 	if batcher, ok := a.cfg.Factory.(channelstore.LeaderAppendBatcher); ok {
-		items := make([]channelstore.AppendLeaderBatchItem, len(mutations))
+		scratch := borrowStoreSyncScratch()
+		defer releaseStoreSyncScratch(scratch)
+		var items []channelstore.AppendLeaderBatchItem
+		if cap(scratch.items) >= len(mutations) {
+			items = scratch.items[:len(mutations)]
+		} else {
+			items = make([]channelstore.AppendLeaderBatchItem, len(mutations))
+		}
+		scratch.items = items
 		for index, mutation := range mutations {
 			class := channelStoreAppendClass(mutation.Class)
 			items[index] = channelstore.AppendLeaderBatchItem{
@@ -316,7 +378,13 @@ func (a *storeAdapter) Sync(ctx context.Context, mutations []Mutation) []Mutatio
 				},
 			}
 		}
-		batchResults := batcher.AppendLeaderBatch(ctx, items)
+		var batchResults []channelstore.AppendLeaderBatchResult
+		if into, ok := batcher.(leaderAppendBatchInto); ok {
+			batchResults = into.AppendLeaderBatchInto(ctx, items, scratch.results[:0])
+			scratch.results = batchResults
+		} else {
+			batchResults = batcher.AppendLeaderBatch(ctx, items)
+		}
 		if len(batchResults) != len(mutations) {
 			return rejectMutationsUnknown(results, ch.ErrInvalidConfig)
 		}
@@ -676,8 +744,7 @@ func validMutation(mutation Mutation) bool {
 		mutation.Committed > mutation.Manifest.LastOffset {
 		return false
 	}
-	_, entries, ok := ch.SealProposalManifest(mutation.Manifest, mutation.Records)
-	return ok && len(entries) == len(mutation.Records) && entries[len(entries)-1].Digest == mutation.Manifest.Digest
+	return ch.VerifyProposalManifest(mutation.Manifest, mutation.Records)
 }
 
 func estimateMutationBytes(mutation Mutation, maxBytes int) (int, bool) {

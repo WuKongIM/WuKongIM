@@ -216,7 +216,7 @@ func TestBatchCancellationReleasesEveryAcceptedSlotExactlyOnce(t *testing.T) {
 	if len(got) != 2 || got[0] != 1 || got[1] != 2 || pool.QueueDepth() != 0 || len(pool.queue) != 0 {
 		t.Fatalf("cancellation = items %v depth %d queued %d", got, pool.QueueDepth(), len(pool.queue))
 	}
-	pool.cancelTasks(nil)
+	pool.cancelItems(nil)
 	pool.releaseSlots(1)
 }
 
@@ -233,16 +233,16 @@ func TestBatchCollectionHonorsFirstItemPolicyAndQueueCapacity(t *testing.T) {
 	pool.queue <- boundedBatchPoolTask[int]{item: 2}
 	pool.queue <- boundedBatchPoolTask[int]{item: 3}
 	batch := pool.collectBatch(boundedBatchPoolTask[int]{item: 10})
-	if len(batch) != 3 || batch[0].item != 10 || batch[1].item != 2 || batch[2].item != 3 {
+	if len(batch.items) != 3 || batch.items[0] != 10 || batch.items[1] != 2 || batch.items[2] != 3 {
 		t.Fatalf("collectBatch() = %+v", batch)
 	}
 	single := pool.collectBatch(boundedBatchPoolTask[int]{item: 1})
-	if len(single) != 1 || single[0].item != 1 {
+	if len(single.items) != 1 || single.items[0] != 1 {
 		t.Fatalf("single collectBatch() = %+v", single)
 	}
-	empty := []boundedBatchPoolTask[int]{}
+	empty := []int{}
 	pool.extendBatchReady(&empty)
-	pool.extendBatchReady(&single)
+	pool.extendBatchReady(&single.items)
 }
 
 type mailboxBoundaryObserver struct {

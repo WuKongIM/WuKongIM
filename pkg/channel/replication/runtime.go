@@ -533,21 +533,64 @@ func (l *runtimeLocalDurability) submitLocal(ctx context.Context, proposal durab
 	return err
 }
 
+type syncIntoStore interface {
+	SyncInto(context.Context, []Mutation, []MutationResult) []MutationResult
+}
+
+const maxPooledLocalDurabilityCap = 64
+
+type localDurabilityScratch struct {
+	mutations []Mutation
+	results   []MutationResult
+}
+
+var localDurabilityScratchPool = sync.Pool{
+	New: func() any {
+		return &localDurabilityScratch{
+			mutations: make([]Mutation, 0, 8),
+			results:   make([]MutationResult, 0, 8),
+		}
+	},
+}
+
+func borrowLocalDurabilityScratch() *localDurabilityScratch {
+	return localDurabilityScratchPool.Get().(*localDurabilityScratch)
+}
+
+func releaseLocalDurabilityScratch(s *localDurabilityScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.mutations)
+	if cap(s.mutations) <= maxPooledLocalDurabilityCap {
+		s.mutations = s.mutations[:0]
+	} else {
+		s.mutations = nil
+	}
+	clear(s.results)
+	if cap(s.results) <= maxPooledLocalDurabilityCap {
+		s.results = s.results[:0]
+	} else {
+		s.results = nil
+	}
+	localDurabilityScratchPool.Put(s)
+}
+
 func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabilityItem) error {
 	batchStartedAt := time.Now()
 	for _, item := range items {
 		item.queuePhase.End(rpctrace.ResultOK)
 		observeReplicationStage(l.observer, stageQuorumLocalQueue, nil, batchStartedAt.Sub(item.submittedAt))
 	}
-	var (
-		mutationsStack [8]Mutation
-		mutations      []Mutation
-	)
-	if len(items) <= len(mutationsStack) {
-		mutations = mutationsStack[:len(items)]
+	scratch := borrowLocalDurabilityScratch()
+	defer releaseLocalDurabilityScratch(scratch)
+	var mutations []Mutation
+	if cap(scratch.mutations) >= len(items) {
+		mutations = scratch.mutations[:len(items)]
 	} else {
 		mutations = make([]Mutation, len(items))
 	}
+	scratch.mutations = mutations
 	for index, item := range items {
 		proposal := item.proposal
 		mutations[index] = Mutation{
@@ -565,7 +608,13 @@ func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabi
 			items[i].syncPhase = items[i].observation.BeginAppendPhase(rpctrace.StageChannelLocalSync)
 		}
 	}
-	results := l.store.Sync(ctx, mutations)
+	var results []MutationResult
+	if into, ok := l.store.(syncIntoStore); ok {
+		results = into.SyncInto(ctx, mutations, scratch.results[:0])
+		scratch.results = results
+	} else {
+		results = l.store.Sync(ctx, mutations)
+	}
 	cancel()
 	var storeErr error
 	if len(results) != len(items) {

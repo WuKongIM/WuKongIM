@@ -72,9 +72,9 @@ func prepareBatch(runtimeCtx context.Context, items []SendBatchItem, ports prepa
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		effectCtx, cancelEffectCtx := prepareItemContext(runtimeCtx, ctx)
+		effectCtx, dual := acquireItemContext(runtimeCtx, ctx)
 		next, done := prepareSend(effectCtx, item.Command, ports, lookupIdempotency)
-		cancelEffectCtx()
+		releaseItemContext(dual)
 		next.setItemMetadata(i, ctx, item.Deadline)
 		if done {
 			if results == nil {
@@ -256,21 +256,70 @@ func (c *dualCancelContext) cancel() {
 	}
 }
 
-func prepareItemContext(runtimeCtx context.Context, itemCtx context.Context) (context.Context, context.CancelFunc) {
+var dualCancelContextPool = sync.Pool{
+	New: func() any {
+		return new(dualCancelContext)
+	},
+}
+
+func acquireItemContext(runtimeCtx context.Context, itemCtx context.Context) (context.Context, *dualCancelContext) {
 	if itemCtx == nil {
 		itemCtx = context.Background()
 	}
 	if runtimeCtx == nil || runtimeCtx.Done() == nil {
-		return itemCtx, noopCancel
+		return itemCtx, nil
 	}
 	if itemCtx == context.Background() || itemCtx == context.TODO() {
-		return runtimeCtx, noopCancel
+		return runtimeCtx, nil
 	}
-	dual := &dualCancelContext{
-		itemCtx:    itemCtx,
-		runtimeCtx: runtimeCtx,
+	dual := dualCancelContextPool.Get().(*dualCancelContext)
+	dual.itemCtx = itemCtx
+	dual.runtimeCtx = runtimeCtx
+	dual.canceled = false
+	dual.doneClosed = false
+	dual.done = nil
+	dual.stopItem = nil
+	dual.stopRT = nil
+	return dual, dual
+}
+
+func releaseItemContext(dual *dualCancelContext) {
+	if dual == nil {
+		return
 	}
-	return dual, dual.cancel
+	dual.mu.Lock()
+	dual.canceled = true
+	if dual.done != nil {
+		// Done() was observed; close the channel and retire this instance so no
+		// late Done() reader can observe a pooled reset.
+		if !dual.doneClosed {
+			dual.doneClosed = true
+			close(dual.done)
+		}
+		stopItem, stopRT := dual.stopItem, dual.stopRT
+		dual.stopItem, dual.stopRT = nil, nil
+		dual.mu.Unlock()
+		if stopItem != nil {
+			stopItem()
+		}
+		if stopRT != nil {
+			stopRT()
+		}
+		return
+	}
+	dual.itemCtx = nil
+	dual.runtimeCtx = nil
+	dual.canceled = false
+	dual.mu.Unlock()
+	dualCancelContextPool.Put(dual)
+}
+
+func prepareItemContext(runtimeCtx context.Context, itemCtx context.Context) (context.Context, context.CancelFunc) {
+	ctx, dual := acquireItemContext(runtimeCtx, itemCtx)
+	if dual == nil {
+		return ctx, noopCancel
+	}
+	return ctx, dual.cancel
 }
 
 func noopCancel() {}

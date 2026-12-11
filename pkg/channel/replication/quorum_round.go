@@ -20,6 +20,7 @@ type durableProposal struct {
 	channelID                 ch.ChannelID
 	leader                    ch.NodeID
 	manifest                  ch.ProposalManifest
+	tailIdentity              ch.EntryIdentity
 	records                   []ch.Record
 	committed                 uint64
 	payloadsImmutable         bool

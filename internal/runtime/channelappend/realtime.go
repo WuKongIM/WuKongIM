@@ -44,8 +44,8 @@ func (e realtimeEffect) runItem(runtimeCtx context.Context, item preparedSend, p
 	if ports.deliveryEnqueuer == nil {
 		return realtimeItemCompletion{item: item, result: SendBatchItemResult{Err: ErrRealtimeDeliveryRequired}}
 	}
-	ctx, cancel := prepareItemContext(runtimeCtx, item.Context)
-	defer cancel()
+	ctx, dual := acquireItemContext(runtimeCtx, item.Context)
+	defer releaseItemContext(dual)
 	event := committedEnvelopeForRealtime(item)
 	if _, err := dispatchRecipientsForTarget(ctx, onlinedelivery.ModeTransient, e.target, event, subscriberCache{}, ports); err != nil {
 		return realtimeItemCompletion{item: item, result: SendBatchItemResult{Err: err}}

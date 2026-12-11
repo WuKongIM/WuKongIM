@@ -323,13 +323,25 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 	return batch, reqs, nil
 }
 
+// EstimateExchangeBatchResultSize returns a tight encoded byte-length estimate
+// for result so callers can pre-size a pooled response buffer without growth.
+func EstimateExchangeBatchResultSize(result ExchangeBatchResult) int {
+	return estimateExchangeBatchResultSize(result)
+}
+
 // EncodeExchangeBatchResult encodes one bounded position-correlated response.
 func EncodeExchangeBatchResult(result ExchangeBatchResult) ([]byte, error) {
+	return AppendExchangeBatchResult(make([]byte, 0, estimateExchangeBatchResultSize(result)), result)
+}
+
+// AppendExchangeBatchResult appends the canonical ExchangeBatchResult wire bytes
+// onto dst, preserving any caller-supplied leading prefix (such as an RPC status byte).
+func AppendExchangeBatchResult(dst []byte, result ExchangeBatchResult) ([]byte, error) {
 	if result.Version != ExchangeVersion || len(result.Items) == 0 || len(result.Items) > MaxExchangeBatchItems {
 		return nil, ch.ErrInvalidConfig
 	}
-	buf := make([]byte, 0, estimateExchangeBatchResultSize(result))
-	buf = appendCodecUvarint(buf, uint64(result.Version))
+	baseLen := len(dst)
+	buf := appendCodecUvarint(dst, uint64(result.Version))
 	buf = appendCodecUvarint(buf, uint64(len(result.Items)))
 	for _, item := range result.Items {
 		if item.RequestID == 0 || len(item.Probe.Entries) > maxRecoveryProbeIndexes ||
@@ -350,7 +362,7 @@ func EncodeExchangeBatchResult(result ExchangeBatchResult) ([]byte, error) {
 		buf = appendReplicateResult(buf, item.Replicate)
 		buf = appendProbeResult(buf, item.Probe)
 		buf = appendFetchResult(buf, item.Fetch)
-		if len(buf) > MaxExchangeBatchBytes {
+		if len(buf)-baseLen > MaxExchangeBatchBytes {
 			return nil, ch.ErrBackpressured
 		}
 	}

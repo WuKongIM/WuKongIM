@@ -276,7 +276,7 @@ func (r *Reactor) completeApplyMetaStoreLoad(rc *runtimeChannel, loading *storeL
 	r.observeChannelRuntimeLoaded(loading.key)
 	r.observeRuntimeLoad(state.Role)
 	if r.requiresQuorumInstall(state) {
-		futures := append([]*Future(nil), loading.futures...)
+		futures := loading.futures
 		loading.futures = nil
 		if err := r.startQuorumInstall(rc, loading.meta, futures); err != nil {
 			r.completeFutures(futures, err)

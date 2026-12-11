@@ -81,7 +81,50 @@ var (
 			return new(peerCallbackQueue)
 		},
 	}
+	peerTargetQueuePool = sync.Pool{
+		New: func() any {
+			return &peerTargetQueue{
+				urgent:     make([]queuedPeerItem, 0, 8),
+				deferred:   make([]queuedPeerItem, 0, 8),
+				background: make([]queuedPeerItem, 0, 8),
+				inflight:   make(map[ch.ChannelKey]struct{}, 8),
+				callbacks:  make(map[ch.ChannelKey]*peerCallbackQueue, 8),
+			}
+		},
+	}
 )
+
+const maxRetainedPeerQueueCap = 64
+
+func borrowPeerTargetQueue() *peerTargetQueue {
+	return peerTargetQueuePool.Get().(*peerTargetQueue)
+}
+
+func (b *peerBatcher) releaseTargetLocked(node ch.NodeID, target *peerTargetQueue) {
+	delete(b.targets, node)
+	if target == nil || target.ownedItems != 0 || target.workerCount() != 0 ||
+		len(target.urgent) != 0 || len(target.deferred) != 0 || len(target.background) != 0 ||
+		len(target.inflight) != 0 || len(target.callbacks) != 0 {
+		return
+	}
+	if cap(target.urgent) > maxRetainedPeerQueueCap {
+		target.urgent = nil
+	} else {
+		target.urgent = target.urgent[:0]
+	}
+	if cap(target.deferred) > maxRetainedPeerQueueCap {
+		target.deferred = nil
+	} else {
+		target.deferred = target.deferred[:0]
+	}
+	if cap(target.background) > maxRetainedPeerQueueCap {
+		target.background = nil
+	} else {
+		target.background = target.background[:0]
+	}
+	target.ownedBytes = 0
+	peerTargetQueuePool.Put(target)
+}
 
 type peerTargetQueue struct {
 	urgent            []queuedPeerItem
@@ -289,7 +332,7 @@ func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPe
 		if item.bytes > b.cfg.MaxTargetQueuedBytes {
 			return ch.ErrBackpressured
 		}
-		target = &peerTargetQueue{}
+		target = borrowPeerTargetQueue()
 		b.targets[node] = target
 	}
 	item.requestID = b.nextID.Add(1)
@@ -320,7 +363,7 @@ func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPe
 		b.ownedBytes -= item.bytes
 		b.releaseChannelItemLocked(item.channelKey())
 		if target.ownedItems == 0 {
-			delete(b.targets, node)
+			b.releaseTargetLocked(node, target)
 		}
 		return err
 	}
@@ -350,7 +393,11 @@ func (b *peerBatcher) progressPendingLocked() error {
 		if len(target.deferred) > 0 {
 			target.background = append(target.background, target.deferred...)
 			clear(target.deferred)
-			target.deferred = nil
+			if cap(target.deferred) <= maxRetainedPeerQueueCap {
+				target.deferred = target.deferred[:0]
+			} else {
+				target.deferred = nil
+			}
 		}
 		if err := b.ensureTargetWorkersLocked(node, target); err != nil {
 			flushErr = errors.Join(flushErr, err)
@@ -594,7 +641,7 @@ func (b *peerBatcher) finishTargetWorker(node ch.NodeID, class peerWorkClass) {
 	}
 	_ = b.ensureTargetWorkersLocked(node, target)
 	if target.workerCount() == 0 && target.ownedItems == 0 {
-		delete(b.targets, node)
+		b.releaseTargetLocked(node, target)
 	}
 	b.signalProgress()
 }
@@ -1066,7 +1113,7 @@ func (b *peerBatcher) finishCallback(key peerCallbackKey, envelope *peerCallback
 			}
 		}
 		if target.ownedItems == 0 && target.workerCount() == 0 {
-			delete(b.targets, key.node)
+			b.releaseTargetLocked(key.node, target)
 		}
 	}
 	_ = b.scheduleCallbacksLocked()

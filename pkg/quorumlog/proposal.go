@@ -283,6 +283,64 @@ func SealProposalManifest(manifest ProposalManifest, records []Record) (Proposal
 	return manifest, entries, true
 }
 
+// SealProposalManifestTail derives the proposal's final entry digest and tail
+// EntryIdentity without allocating an intermediate []EntryIdentity slice.
+func SealProposalManifestTail(manifest ProposalManifest, recordCount int, recordAt func(int) Record) (ProposalManifest, EntryIdentity, bool) {
+	manifest.Digest = EntryDigest{}
+	if InternalProposalVersion(manifest.Version) && recordCount != 1 {
+		return ProposalManifest{}, EntryIdentity{}, false
+	}
+	if recordAt == nil || recordCount <= 0 || uint64(recordCount) > ^uint64(0)-manifest.BaseOffset ||
+		!SupportedProposalVersion(manifest.Version) || manifest.ChannelEpoch == 0 || manifest.LeaderTerm == 0 || manifest.FenceVersion == 0 ||
+		manifest.CommandID == (CommandID{}) || manifest.LastOffset != manifest.BaseOffset+uint64(recordCount) ||
+		manifest.PreviousIndex != manifest.BaseOffset {
+		return ProposalManifest{}, EntryIdentity{}, false
+	}
+	if manifest.BaseOffset == 0 {
+		if manifest.PreviousTerm != 0 || manifest.PreviousDigest != (EntryDigest{}) {
+			return ProposalManifest{}, EntryIdentity{}, false
+		}
+	} else if manifest.PreviousTerm == 0 || manifest.PreviousDigest == (EntryDigest{}) {
+		return ProposalManifest{}, EntryIdentity{}, false
+	}
+	previousTerm := manifest.PreviousTerm
+	previousIndex := manifest.PreviousIndex
+	previousDigest := manifest.PreviousDigest
+	var last EntryIdentity
+	for offset := 0; offset < recordCount; offset++ {
+		index := manifest.BaseOffset + uint64(offset) + 1
+		record := recordAt(offset)
+		if manifest.Version == MQTTSourceProposalManifestVersion && !validMQTTSourceRecord(record) {
+			return ProposalManifest{}, EntryIdentity{}, false
+		}
+		if manifest.Version == MQTTReplayAnchorProposalManifestVersion && !validMQTTReplayAnchorRecord(record, index) {
+			return ProposalManifest{}, EntryIdentity{}, false
+		}
+		if manifest.Version == MQTTReplayRetirementProposalManifestVersion && !validMQTTReplayRetirementRecord(record, index) {
+			return ProposalManifest{}, EntryIdentity{}, false
+		}
+		if manifest.Version == RecoveryBarrierProposalManifestVersion && !validRecoveryBarrierRecord(record, manifest.ChannelEpoch, manifest.LeaderTerm, manifest.FenceVersion) {
+			return ProposalManifest{}, EntryIdentity{}, false
+		}
+		if record.ID == 0 || (record.Index != 0 && record.Index != index) || record.Epoch != manifest.ChannelEpoch || record.ServerTimestampMS <= 0 ||
+			manifest.Version < PublicationProposalManifestVersion && len(record.PublicationMetadata) != 0 {
+			return ProposalManifest{}, EntryIdentity{}, false
+		}
+		last = EntryIdentity{
+			Version: manifest.Version, ChannelEpoch: manifest.ChannelEpoch,
+			LeaderTerm: manifest.LeaderTerm, FenceVersion: manifest.FenceVersion,
+			Index: index, PreviousTerm: previousTerm, PreviousIndex: previousIndex,
+			CommandID: manifest.CommandID, PreviousDigest: previousDigest,
+		}
+		last.Digest = digestProposalEntry(last, record)
+		previousTerm = last.LeaderTerm
+		previousIndex = last.Index
+		previousDigest = last.Digest
+	}
+	manifest.Digest = last.Digest
+	return manifest, last, true
+}
+
 // VerifyEntry reports whether record is the semantic content certified by
 // entry's authority, predecessor, command, index, and digest.
 func VerifyEntry(entry EntryIdentity, record Record) bool {

@@ -35,12 +35,12 @@ func TestBoundedBatchCollectionRetainsReadyFIFO(t *testing.T) {
 			}
 
 			batch := pool.collectBatch(boundedBatchPoolTask[int]{item: 0})
-			if len(batch) != tc.wantBatch {
-				t.Fatalf("batch length = %d, want %d", len(batch), tc.wantBatch)
+			if len(batch.items) != tc.wantBatch {
+				t.Fatalf("batch length = %d, want %d", len(batch.items), tc.wantBatch)
 			}
-			for index, task := range batch {
-				if task.item != index {
-					t.Fatalf("batch[%d] = %d, want FIFO item %d", index, task.item, index)
+			for index, item := range batch.items {
+				if item != index {
+					t.Fatalf("batch[%d] = %d, want FIFO item %d", index, item, index)
 				}
 			}
 			if got := len(pool.queue); got != tc.ready-tc.wantBatch {
@@ -77,8 +77,8 @@ func TestBoundedBatchCollectionExtendsSparseBatchToLogicalLimit(t *testing.T) {
 				pool.queue <- boundedBatchPoolTask[int]{item: item}
 			}
 			batch := pool.collectBatch(boundedBatchPoolTask[int]{item: 0})
-			if len(batch) != tc.initial || len(pool.queue) != 0 {
-				t.Fatalf("initial collection = %d items, %d queued; want %d, 0", len(batch), len(pool.queue), tc.initial)
+			if len(batch.items) != tc.initial || len(pool.queue) != 0 {
+				t.Fatalf("initial collection = %d items, %d queued; want %d, 0", len(batch.items), len(pool.queue), tc.initial)
 			}
 
 			// Arrivals occur after collection, as when an executor retry extends
@@ -86,21 +86,21 @@ func TestBoundedBatchCollectionExtendsSparseBatchToLogicalLimit(t *testing.T) {
 			for item := tc.initial; item < 16; item++ {
 				pool.queue <- boundedBatchPoolTask[int]{item: item}
 			}
-			pool.extendBatchReady(&batch)
-			if len(batch) != 16 || len(pool.queue) != 0 {
-				t.Fatalf("first extension = %d items, %d queued; want 16, 0", len(batch), len(pool.queue))
+			pool.extendBatchReady(&batch.items)
+			if len(batch.items) != 16 || len(pool.queue) != 0 {
+				t.Fatalf("first extension = %d items, %d queued; want 16, 0", len(batch.items), len(pool.queue))
 			}
 			for item := 16; item <= 256; item++ {
 				pool.queue <- boundedBatchPoolTask[int]{item: item}
 			}
-			pool.extendBatchReady(&batch)
-			pool.extendBatchReady(&batch)
-			if len(batch) != 256 || len(pool.queue) != 1 {
-				t.Fatalf("full extension = %d items, %d queued; want 256, 1", len(batch), len(pool.queue))
+			pool.extendBatchReady(&batch.items)
+			pool.extendBatchReady(&batch.items)
+			if len(batch.items) != 256 || len(pool.queue) != 1 {
+				t.Fatalf("full extension = %d items, %d queued; want 256, 1", len(batch.items), len(pool.queue))
 			}
-			for index, task := range batch {
-				if task.item != index {
-					t.Fatalf("extended batch[%d] = %d, want FIFO item %d", index, task.item, index)
+			for index, item := range batch.items {
+				if item != index {
+					t.Fatalf("extended batch[%d] = %d, want FIFO item %d", index, item, index)
 				}
 			}
 			if task := <-pool.queue; task.item != 256 {
@@ -119,7 +119,7 @@ type batchAllocationItem struct {
 	references [8]*byte
 }
 
-var batchAllocationSink []boundedBatchPoolTask[batchAllocationItem]
+var batchAllocationSink []batchAllocationItem
 
 // BenchmarkBoundedBatchCollectAllocation measures the real collector with
 // MaxWait zero. Each iteration includes allocation-free channel refilling,
@@ -157,7 +157,7 @@ func BenchmarkBoundedBatchCollectAllocation(b *testing.B) {
 				for index := 1; index < tc.items; index++ {
 					pool.queue <- tasks[index]
 				}
-				batchAllocationSink = pool.collectBatch(tasks[0])
+				batchAllocationSink = pool.collectBatch(tasks[0]).items
 				if len(batchAllocationSink) != tc.items || len(pool.queue) != 0 {
 					b.Fatalf("collection = %d items, %d queued; want %d, 0", len(batchAllocationSink), len(pool.queue), tc.items)
 				}
