@@ -77,7 +77,7 @@ func TestRuntimeLocalDurabilityObservesEndToEndStage(t *testing.T) {
 	}
 	var completed durabilityCompletion
 	err := local.runBatch(context.Background(), []localDurabilityItem{{
-		proposal: durableProposal{
+		proposal: &durableProposal{
 			first: request.Manifest.BaseOffset + 1, last: request.Manifest.LastOffset,
 			channelKey: request.ChannelKey, channelID: request.ChannelID, leader: request.Leader,
 			manifest: request.Manifest, records: request.Records,

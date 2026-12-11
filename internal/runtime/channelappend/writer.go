@@ -517,14 +517,14 @@ func (w *channelWriter) runAppend(effect *appendEffect) {
 		for _, observation := range observations {
 			observation.endAppend()
 		}
-		w.applyAppendCompletion(completion)
+		w.applyAppendCompletionWithPending(completion, snapshot.items)
 		w.rescheduleIfNeeded()
 	})
 	if err != nil {
 		for _, observation := range observations {
 			observation.rejectAppend()
 		}
-		w.applyAppendCompletion(appendScheduleErrorCompletion(snapshot, err))
+		w.applyAppendCompletionWithPending(appendScheduleErrorCompletion(snapshot, err), snapshot.items)
 		w.rescheduleIfNeeded()
 	}
 }
@@ -577,11 +577,16 @@ func (w *channelWriter) completeRealtimeScheduleError(items []preparedSend, err 
 }
 
 func (w *channelWriter) applyAppendCompletion(event appendCompletedEvent) {
+	w.applyAppendCompletionWithPending(event, nil)
+}
+
+func (w *channelWriter) applyAppendCompletionWithPending(event appendCompletedEvent, completedPending []preparedSend) {
 	var eventsStack [2]appendCompletedEvent
 	events := eventsStack[:0]
 	var releases []postCommitReservation
 	hasPostCommit := w.ports.commit.hasPostCommitWork()
 	w.mu.Lock()
+	w.state.recyclePending(completedPending)
 	w.state.recordAppendCompletion(event)
 	for {
 		next, ok := w.state.popNextAppendCompletion()
@@ -634,6 +639,9 @@ func (w *channelWriter) applyAppendCompletion(event appendCompletedEvent) {
 		for j := range ev.items {
 			w.dispatchAppendItemCompletion(ev.items[j], ev.duration)
 		}
+		releaseAppendCompletionBuf(ev.itemsBuf)
+		ev.itemsBuf = nil
+		ev.items = nil
 	}
 }
 

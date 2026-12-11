@@ -110,7 +110,8 @@ type Runtime struct {
 }
 
 type localDurabilityItem struct {
-	proposal    durableProposal
+	proposal    *durableProposal
+	round       *durableRound
 	complete    func(durabilityCompletion)
 	submittedAt time.Time
 	// Observation follows only this admitted proposal, never its caller context.
@@ -282,7 +283,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		CancelAcceptedOnClose: true,
 		CancelAccepted: func(item localDurabilityItem, err error) {
 			item.queuePhase.End(rpctrace.ResultFor(err))
-			item.complete(durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
+			completeLocalDurabilityItem(item, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
 		},
 		CancelRunningOnClose: true,
 	}, local.runBatch)
@@ -523,6 +524,18 @@ func (l *runtimeLocalDurability) submitLocal(ctx context.Context, proposal durab
 	if l == nil || l.runtime == nil || l.runtime.localPool == nil || ctx == nil || complete == nil {
 		return ch.ErrInvalidConfig
 	}
+	frozen := proposal.freeze()
+	return l.submitLocalItem(ctx, &frozen, nil, complete)
+}
+
+func (l *runtimeLocalDurability) submitLocalRound(ctx context.Context, proposal *durableProposal, round *durableRound) error {
+	if l == nil || l.runtime == nil || l.runtime.localPool == nil || ctx == nil || proposal == nil || round == nil {
+		return ch.ErrInvalidConfig
+	}
+	return l.submitLocalItem(ctx, proposal, round, nil)
+}
+
+func (l *runtimeLocalDurability) submitLocalItem(ctx context.Context, proposal *durableProposal, round *durableRound, complete func(durabilityCompletion)) error {
 	if l.runtime.closed.Load() {
 		return ch.ErrClosed
 	}
@@ -531,7 +544,10 @@ func (l *runtimeLocalDurability) submitLocal(ctx context.Context, proposal durab
 	if observation != nil {
 		queuePhase = observation.BeginAppendPhase(rpctrace.StageChannelLocalQueue)
 	}
-	err := l.runtime.localPool.Submit(ctx, localDurabilityItem{proposal: proposal.freeze(), complete: complete, submittedAt: time.Now(), observation: observation, queuePhase: queuePhase})
+	err := l.runtime.localPool.Submit(ctx, localDurabilityItem{
+		proposal: proposal, round: round, complete: complete,
+		submittedAt: time.Now(), observation: observation, queuePhase: queuePhase,
+	})
 	if err != nil {
 		queuePhase.End(rpctrace.ResultFor(err))
 	}
@@ -630,7 +646,7 @@ func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabi
 				storeErr = result.Err
 				break
 			}
-			if !validLocalDurabilityResult(items[index].proposal, result) {
+			if !validLocalDurabilityResult(*items[index].proposal, result) {
 				storeErr = errInvalidExchangeResult
 				break
 			}
@@ -642,7 +658,7 @@ func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabi
 			item.syncPhase.End(rpctrace.ResultUnfinished)
 		}
 		for _, item := range items {
-			item.complete(durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errInvalidExchangeResult})
+			completeLocalDurabilityItem(item, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errInvalidExchangeResult})
 		}
 		return nil
 	}
@@ -650,16 +666,26 @@ func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabi
 	// completion can block on quorum, publication, or another downstream owner.
 	for index, item := range items {
 		if item.syncPhase != nil {
-			completion := normalizeLocalDurabilityCompletion(item.proposal, results[index])
+			completion := normalizeLocalDurabilityCompletion(*item.proposal, results[index])
 			item.syncPhase.End(rpctrace.ResultFor(completion.err))
 		}
 	}
 	for index, item := range items {
-		completion := normalizeLocalDurabilityCompletion(item.proposal, results[index])
+		completion := normalizeLocalDurabilityCompletion(*item.proposal, results[index])
 		observeReplicationStage(l.observer, stageQuorumLocalEndToEnd, completion.err, time.Since(item.submittedAt))
-		item.complete(completion)
+		completeLocalDurabilityItem(item, completion)
 	}
 	return nil
+}
+
+func completeLocalDurabilityItem(item localDurabilityItem, completion durabilityCompletion) {
+	if item.round != nil {
+		item.round.onResult(item.round.local, completion)
+		return
+	}
+	if item.complete != nil {
+		item.complete(completion)
+	}
 }
 
 // normalizeLocalDurabilityCompletion preserves the original item-aligned

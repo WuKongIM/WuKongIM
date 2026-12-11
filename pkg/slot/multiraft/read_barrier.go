@@ -14,7 +14,10 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 )
 
-const maxPendingReadBarriers = 256
+const (
+	maxPendingReadBarriers = 256
+	maxPooledReadBarriers  = 256
+)
 
 const maxPooledBatchTransportCap = 128
 
@@ -82,6 +85,91 @@ type readBarrierRequest struct {
 	// timing is observation-only; the returning caller detaches it so late Raft
 	// confirmation cannot retain or mutate a finished historical group.
 	timing atomic.Pointer[readBarrierTiming]
+	// ownerRuntime, owners, and workerReleased coordinate Runtime-scoped pooling
+	// across the caller and Raft worker without ever recycling an active channel.
+	ownerRuntime   *Runtime
+	owners         atomic.Int32
+	workerReleased atomic.Bool
+}
+
+func (r *Runtime) acquireReadBarrierRequest(ctx context.Context) *readBarrierRequest {
+	var req *readBarrierRequest
+	r.readBarrierMu.Lock()
+	if n := len(r.readBarrierFree); n > 0 {
+		req = r.readBarrierFree[n-1]
+		r.readBarrierFree[n-1] = nil
+		r.readBarrierFree = r.readBarrierFree[:n-1]
+	}
+	r.readBarrierMu.Unlock()
+	if req == nil {
+		req = &readBarrierRequest{resp: make(chan error, 1)}
+	}
+	req.ctx = ctx
+	req.ownerRuntime = r
+	req.owners.Store(2)
+	req.workerReleased.Store(false)
+	return req
+}
+
+func (r *Runtime) putReadBarrierRequest(req *readBarrierRequest) {
+	if r == nil || req == nil {
+		return
+	}
+	r.readBarrierMu.Lock()
+	if !r.readBarriersClosed && len(r.readBarrierFree) < maxPooledReadBarriers {
+		r.readBarrierFree = append(r.readBarrierFree, req)
+	}
+	r.readBarrierMu.Unlock()
+}
+
+func (r *Runtime) closeReadBarrierPool() {
+	if r == nil {
+		return
+	}
+	r.readBarrierMu.Lock()
+	r.readBarriersClosed = true
+	r.readBarrierFree = nil
+	r.readBarrierMu.Unlock()
+}
+
+func (r *readBarrierRequest) releaseCaller() {
+	if r == nil || r.ownerRuntime == nil {
+		return
+	}
+	r.dropOwner()
+}
+
+func (r *readBarrierRequest) releaseWorker() {
+	if r == nil || r.ownerRuntime == nil {
+		return
+	}
+	if !r.workerReleased.CompareAndSwap(false, true) {
+		return
+	}
+	r.dropOwner()
+}
+
+func (r *readBarrierRequest) dropOwner() {
+	if r.owners.Add(-1) != 0 {
+		return
+	}
+	rt := r.ownerRuntime
+	r.ownerRuntime = nil
+	r.ctx = nil
+	r.batchResp = nil
+	r.batchIdx = 0
+	r.result = nil
+	r.done.Store(false)
+	r.term = 0
+	r.index = 0
+	r.key = readBarrierKey{}
+	r.batchKeys = nil
+	r.timing.Store(nil)
+	select {
+	case <-r.resp:
+	default:
+	}
+	rt.putReadBarrierRequest(r)
 }
 
 func (r *readBarrierRequest) finish(err error) {
@@ -508,7 +596,10 @@ func (r *Runtime) readBarrier(ctx context.Context, slotID SlotID) (err error) {
 	if !ok {
 		return ErrSlotNotFound
 	}
-	request := &readBarrierRequest{ctx: ctx, resp: make(chan error, 1)}
+	request := r.acquireReadBarrierRequest(ctx)
+	// LIFO defer order ensures tracing detaches request.timing before releaseCaller
+	// can recycle request into r.readBarrierFree.
+	defer request.releaseCaller()
 	if g.readBarrierTracing {
 		if trace := rpctrace.From(ctx); trace != nil {
 			timing := &readBarrierTiming{}
@@ -527,6 +618,7 @@ func (r *Runtime) readBarrier(ctx context.Context, slotID SlotID) (err error) {
 		}
 	}
 	if err := g.enqueueControl(controlAction{kind: controlReadBarrier, readBarrier: request}); err != nil {
+		request.releaseWorker()
 		return err
 	}
 	r.scheduler.enqueue(slotID)
@@ -594,20 +686,27 @@ func (g *slot) admitReadBarrier(request *readBarrierRequest) (readBarrierKey, bo
 			timing.mark(1, time.Now())
 		}
 	}
-	if request == nil || request.done.Load() {
+	if request == nil {
+		return readBarrierKey{}, false
+	}
+	if request.done.Load() {
+		request.releaseWorker()
 		return readBarrierKey{}, false
 	}
 	if err := request.ctx.Err(); err != nil {
 		request.finish(err)
+		request.releaseWorker()
 		return readBarrierKey{}, false
 	}
 	if err := g.currentErr(); err != nil {
 		request.finish(err)
+		request.releaseWorker()
 		return readBarrierKey{}, false
 	}
 	st := g.rawNode.BasicStatus()
 	if st.RaftState != raft.StateLeader {
 		request.finish(ErrNotLeader)
+		request.releaseWorker()
 		return readBarrierKey{}, false
 	}
 	// etcd queues pre-current-term reads separately and does not clear that
@@ -620,17 +719,20 @@ func (g *slot) admitReadBarrier(request *readBarrierRequest) (readBarrierKey, bo
 	committedTerm, termErr := g.storageView.memory.Term(min(st.Commit, durableLast))
 	if lastErr != nil || termErr != nil || committedTerm != st.Term {
 		request.finish(ErrSlotBusy)
+		request.releaseWorker()
 		return readBarrierKey{}, false
 	}
 	g.mu.Lock()
 	if err := g.admissionErrLocked(); err != nil {
 		g.mu.Unlock()
 		request.finish(err)
+		request.releaseWorker()
 		return readBarrierKey{}, false
 	}
 	if len(g.pendingReads) >= maxPendingReadBarriers || g.readSequence == ^uint64(0) {
 		g.mu.Unlock()
 		request.finish(ErrSlotBusy)
+		request.releaseWorker()
 		return readBarrierKey{}, false
 	}
 	g.readSequence++
@@ -685,6 +787,7 @@ func (g *slot) completeReadBarriersLocked() {
 		if g.status.Role != RoleLeader || request.term != g.status.Term {
 			request.finish(ErrNotLeader)
 			delete(g.pendingReads, key)
+			request.releaseWorker()
 			continue
 		}
 		if err := request.ctx.Err(); err != nil {
@@ -693,6 +796,7 @@ func (g *slot) completeReadBarriersLocked() {
 		if request.index > 0 && (request.done.Load() || g.durableAppliedIndex >= request.index) {
 			request.finish(nil)
 			delete(g.pendingReads, key)
+			request.releaseWorker()
 		}
 	}
 }
@@ -700,6 +804,7 @@ func (g *slot) failReadBarriersLocked(err error) {
 	for key, request := range g.pendingReads {
 		request.finish(err)
 		delete(g.pendingReads, key)
+		request.releaseWorker()
 	}
 }
 
@@ -710,6 +815,7 @@ func (g *slot) failUnconfirmedReadCallersLocked(err error) {
 		request.finish(err)
 		if request.index > 0 {
 			delete(g.pendingReads, key)
+			request.releaseWorker()
 		}
 	}
 }

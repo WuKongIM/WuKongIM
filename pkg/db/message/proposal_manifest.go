@@ -76,6 +76,26 @@ func deriveDurableProposalEntriesInto(dst []quorumlog.EntryIdentity, manifest Du
 	})
 }
 
+func deriveDurableProposalEntriesForMessagesInto(dst []quorumlog.EntryIdentity, manifest DurableProposalManifest, messages []AppendMessageRecord, rows []messageRow) ([]quorumlog.EntryIdentity, bool) {
+	if len(messages) != len(rows) {
+		return nil, false
+	}
+	for _, row := range rows {
+		if row.Expire > math.MaxUint32 {
+			return nil, false
+		}
+	}
+	return quorumlog.DeriveProposalEntriesInto(dst, manifest, len(messages), func(index int) quorumlog.Record {
+		row := rows[index]
+		return quorumlog.Record{
+			ID: row.MessageID, Index: row.MessageSeq, Epoch: messages[index].Epoch,
+			Setting: row.Setting, FromUID: row.FromUID, ClientMsgNo: row.ClientMsgNo,
+			ServerTimestampMS: row.ServerTimestampMS, SyncOnce: row.FramerFlags&4 != 0, Expire: uint32(row.Expire),
+			Payload: row.Payload, PublicationMetadata: row.PublicationMetadata,
+		}
+	})
+}
+
 func encodeDurableProposalRecord(record durableProposalRecord) []byte {
 	var buf [durableProposalRecordSize]byte
 	putDurableProposalRecord(&buf, record)

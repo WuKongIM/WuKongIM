@@ -224,14 +224,32 @@ type DurableProposal struct {
 	Records  []channel.Record
 }
 
+// AppendMessageRecord carries a pre-parsed channel message directly to
+// StoreAppendBatch without an intermediate binary compatibility round-trip.
+type AppendMessageRecord struct {
+	// Message holds the structured fields to persist; Payload and
+	// PublicationMetadata must remain immutable until StoreAppendBatch completes
+	// (or through asynchronous commit publication on caller cancellation).
+	Message channel.Message
+	// Epoch is the durable channel epoch bound to this entry's proposal identity.
+	Epoch uint64
+	// SizeBytes is the persisted PayloadSize recorded on the row when positive.
+	SizeBytes int
+}
+
 // AppendBatchItem is one channel append request in a cross-channel batch.
 type AppendBatchItem struct {
 	// CommitObservation carries sampled owners only, without caller context.
 	CommitObservation rpctrace.CommitObservation `json:"-"`
-	// Store is the channel-scoped store that owns Records.
+	// Store is the channel-scoped store that owns Records or Messages.
 	Store *ChannelStore
-	// Records contains messages to append to Store.
+	// Records contains encoded compatibility records to append to Store.
+	// Mutually exclusive with Messages.
 	Records []channel.Record
+	// Messages contains pre-parsed structured messages to append to Store
+	// without intermediate compatibility binary encoding/decoding.
+	// Mutually exclusive with Records.
+	Messages []AppendMessageRecord
 	// Committed is the monotonic HW persisted atomically with an exact append.
 	Committed uint64
 	// Class controls commit selection only; every class remains synchronous.
@@ -829,9 +847,32 @@ func (s *ChannelStore) appendRecords(ctx context.Context, records []channel.Reco
 	return prepared.baseOffset, nil
 }
 
+func (item *AppendBatchItem) recordCount() int {
+	if len(item.Messages) > 0 {
+		return len(item.Messages)
+	}
+	return len(item.Records)
+}
+
+func (item *AppendBatchItem) hasAmbiguousPayloads() bool {
+	return len(item.Records) > 0 && len(item.Messages) > 0
+}
+
 // StoreAppendBatch appends records for multiple channels in one leader_append commit request when possible.
 func StoreAppendBatch(ctx context.Context, items []AppendBatchItem) []AppendBatchResult {
-	results := make([]AppendBatchResult, len(items))
+	return StoreAppendBatchInto(ctx, items, nil)
+}
+
+// StoreAppendBatchInto appends records for multiple channels, reusing resultsDst
+// when it has sufficient capacity.
+func StoreAppendBatchInto(ctx context.Context, items []AppendBatchItem, resultsDst []AppendBatchResult) []AppendBatchResult {
+	var results []AppendBatchResult
+	if cap(resultsDst) >= len(items) {
+		results = resultsDst[:len(items)]
+		clear(results)
+	} else {
+		results = make([]AppendBatchResult, len(items))
+	}
 	if len(items) == 0 {
 		return results
 	}
@@ -847,7 +888,7 @@ func StoreAppendBatch(ctx context.Context, items []AppendBatchItem) []AppendBatc
 	}
 	if len(items) == 1 {
 		item := &items[0]
-		if item.Store == nil || item.Store.log == nil || item.Store.log.channelEntry == nil {
+		if item.Store == nil || item.Store.log == nil || item.Store.log.channelEntry == nil || item.hasAmbiguousPayloads() {
 			results[0].Err = channel.ErrInvalidArgument
 			results[0].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
 			return results
@@ -889,7 +930,7 @@ func StoreAppendBatch(ctx context.Context, items []AppendBatchItem) []AppendBatc
 	hasNonExact := false
 	for i := range items {
 		item := &items[i]
-		if item.Store == nil || item.Store.log == nil || item.Store.log.channelEntry == nil {
+		if item.Store == nil || item.Store.log == nil || item.Store.log.channelEntry == nil || item.hasAmbiguousPayloads() {
 			results[i].Err = channel.ErrInvalidArgument
 			results[i].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
 			continue
@@ -1075,7 +1116,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	for pos, index := range indexes {
 		item := &items[index]
 		groupObservation = rpctrace.CombineCommitObservations(groupObservation, item.CommitObservation)
-		totalBatchRecords += len(item.Records)
+		totalBatchRecords += item.recordCount()
 		pairs[pos] = entryItemPair{
 			entry: item.Store.log.channelEntry,
 			index: index,
@@ -1293,24 +1334,32 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 					var rowsDst []messageRow
 					var propsDst []durableProposalRecord
 					var entriesDst []quorumlog.EntryIdentity
-					if len(groupPairs) == 1 && len(item.Records) > 0 {
-						if cap(rowSlab)-len(rowSlab) >= len(item.Records) {
+					itemRecCount := item.recordCount()
+					if len(groupPairs) == 1 && itemRecCount > 0 {
+						if cap(rowSlab)-len(rowSlab) >= itemRecCount {
 							s := len(rowSlab)
-							rowsDst = rowSlab[s : s : s+len(item.Records)]
+							rowsDst = rowSlab[s : s : s+itemRecCount]
 						}
 						if cap(proposalSlab)-len(proposalSlab) >= 1 {
 							s := len(proposalSlab)
 							propsDst = proposalSlab[s : s : s+1]
 						}
-						if cap(entrySlab)-len(entrySlab) >= len(item.Records) {
+						if cap(entrySlab)-len(entrySlab) >= itemRecCount {
 							s := len(entrySlab)
-							entriesDst = entrySlab[s : s : s+len(item.Records)]
+							entriesDst = entrySlab[s : s : s+itemRecCount]
 						}
 					}
-					prepared, prepareErr = item.Store.prepareExactAppendRecordsInto(
-						ctx, item.ExpectedBaseOffset, item.Records, item.Proposal, item.Committed, mode, &seen,
-						rowsDst, propsDst, entriesDst,
-					)
+					if len(item.Messages) > 0 {
+						prepared, prepareErr = item.Store.prepareExactAppendMessagesInto(
+							ctx, item.ExpectedBaseOffset, item.Messages, item.Proposal, item.Committed, mode, &seen,
+							rowsDst, propsDst, entriesDst,
+						)
+					} else {
+						prepared, prepareErr = item.Store.prepareExactAppendRecordsInto(
+							ctx, item.ExpectedBaseOffset, item.Records, item.Proposal, item.Committed, mode, &seen,
+							rowsDst, propsDst, entriesDst,
+						)
+					}
 					if prepareErr == nil && len(groupPairs) == 1 && len(prepared.rows) > 0 {
 						if cap(rowsDst) >= len(prepared.rows) && cap(rowSlab)-len(rowSlab) >= len(prepared.rows) {
 							rowSlab = rowSlab[:len(rowSlab)+len(prepared.rows)]
@@ -1328,11 +1377,16 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 					prepareErr = channel.ErrInvalidArgument
 				} else {
 					var rowsDst []messageRow
-					if len(groupPairs) == 1 && len(item.Records) > 0 && cap(rowSlab)-len(rowSlab) >= len(item.Records) {
+					itemRecCount := item.recordCount()
+					if len(groupPairs) == 1 && itemRecCount > 0 && cap(rowSlab)-len(rowSlab) >= itemRecCount {
 						s := len(rowSlab)
-						rowsDst = rowSlab[s : s : s+len(item.Records)]
+						rowsDst = rowSlab[s : s : s+itemRecCount]
 					}
-					prepared, prepareErr = item.Store.prepareAppendRecordsInto(ctx, item.Records, mode, rowsDst)
+					if len(item.Messages) > 0 {
+						prepared, prepareErr = item.Store.prepareAppendMessagesInto(ctx, item.Messages, mode, rowsDst)
+					} else {
+						prepared, prepareErr = item.Store.prepareAppendRecordsInto(ctx, item.Records, mode, rowsDst)
+					}
 					if prepareErr == nil && len(groupPairs) == 1 && len(prepared.rows) > 0 && cap(rowsDst) >= len(prepared.rows) && cap(rowSlab)-len(rowSlab) >= len(prepared.rows) {
 						rowSlab = rowSlab[:len(rowSlab)+len(prepared.rows)]
 					}
@@ -1492,7 +1546,8 @@ func storeAppendSingleOwner(ctx context.Context, owner *Engine, items []AppendBa
 			results[index].Err = err
 			results[index].Outcome = appendOutcomeForPreCommitError(err)
 		} else {
-			seen := newAppendValidationSeen(len(item.Records))
+			itemRecCount := item.recordCount()
+			seen := newAppendValidationSeen(itemRecCount)
 			var (
 				promisePresent bool
 				promiseErr     error
@@ -1513,13 +1568,25 @@ func storeAppendSingleOwner(ctx context.Context, owner *Engine, items []AppendBa
 			} else if item.ExactBaseOffset {
 				if item.ExpectedBaseOffset > physicalLEO {
 					prepareErr = &exactAppendGapError{needFrom: physicalLEO + 1}
-				} else if len(item.Records) == 1 {
+				} else if itemRecCount == 1 {
 					// Pack single-record rows, proposal, and entry into one pooled struct
 					// released only after commitOwnership.finalize() completes.
 					singleBuf = acquireSingleExactAppendBuf()
-					prepared, prepareErr = item.Store.prepareExactAppendRecordsInto(
-						ctx, item.ExpectedBaseOffset, item.Records, item.Proposal, item.Committed, mode, &seen,
-						singleBuf.rows[:0:1], singleBuf.proposals[:0:1], singleBuf.entries[:0:1],
+					if len(item.Messages) > 0 {
+						prepared, prepareErr = item.Store.prepareExactAppendMessagesInto(
+							ctx, item.ExpectedBaseOffset, item.Messages, item.Proposal, item.Committed, mode, &seen,
+							singleBuf.rows[:0:1], singleBuf.proposals[:0:1], singleBuf.entries[:0:1],
+						)
+					} else {
+						prepared, prepareErr = item.Store.prepareExactAppendRecordsInto(
+							ctx, item.ExpectedBaseOffset, item.Records, item.Proposal, item.Committed, mode, &seen,
+							singleBuf.rows[:0:1], singleBuf.proposals[:0:1], singleBuf.entries[:0:1],
+						)
+					}
+				} else if len(item.Messages) > 0 {
+					prepared, prepareErr = item.Store.prepareExactAppendMessagesInto(
+						ctx, item.ExpectedBaseOffset, item.Messages, item.Proposal, item.Committed, mode, &seen,
+						nil, nil, nil,
 					)
 				} else {
 					prepared, prepareErr = item.Store.prepareExactAppendRecordsLocked(
@@ -1529,9 +1596,15 @@ func storeAppendSingleOwner(ctx context.Context, owner *Engine, items []AppendBa
 			} else {
 				if item.Committed != 0 {
 					prepareErr = channel.ErrInvalidArgument
-				} else if len(item.Records) == 1 {
+				} else if itemRecCount == 1 {
 					singleBuf = acquireSingleExactAppendBuf()
-					prepared, prepareErr = item.Store.prepareAppendRecordsInto(ctx, item.Records, mode, singleBuf.rows[:0:1])
+					if len(item.Messages) > 0 {
+						prepared, prepareErr = item.Store.prepareAppendMessagesInto(ctx, item.Messages, mode, singleBuf.rows[:0:1])
+					} else {
+						prepared, prepareErr = item.Store.prepareAppendRecordsInto(ctx, item.Records, mode, singleBuf.rows[:0:1])
+					}
+				} else if len(item.Messages) > 0 {
+					prepared, prepareErr = item.Store.prepareAppendMessagesInto(ctx, item.Messages, mode, nil)
 				} else {
 					prepared, prepareErr = item.Store.prepareAppendRecordsLocked(ctx, item.Records, mode)
 				}
@@ -2843,6 +2916,53 @@ func (s *ChannelStore) prepareExactAppendRecordsLocked(ctx context.Context, expe
 	return s.prepareExactAppendRecordsInto(ctx, expectedBaseOffset, records, manifest, committed, mode, seen, nil, nil, nil)
 }
 
+func (s *ChannelStore) prepareAppendMessagesInto(ctx context.Context, messages []AppendMessageRecord, mode AppendMode, rowsDst []messageRow) (preparedCommitRows, error) {
+	base, err := s.log.loadLEOLocked(ctx)
+	if err != nil {
+		return preparedCommitRows{}, toChannelError(err)
+	}
+	prepared := preparedCommitRows{store: s, baseOffset: base, nextLEO: base + uint64(len(messages))}
+	if len(messages) == 0 {
+		return prepared, nil
+	}
+	rows, err := compatibilityRowsFromMessagesInto(rowsDst, base+1, messages)
+	if err != nil {
+		return preparedCommitRows{}, err
+	}
+	defaultMissingServerTimestampMS(rows, time.Now().UnixMilli())
+	if err := s.validateRowsForAppend(ctx, rows, mode); err != nil {
+		return preparedCommitRows{}, err
+	}
+	prepared.rows = rows
+	return prepared, nil
+}
+
+func (s *ChannelStore) prepareExactAppendMessagesInto(
+	ctx context.Context,
+	expectedBaseOffset uint64,
+	messages []AppendMessageRecord,
+	manifest DurableProposalManifest,
+	committed uint64,
+	mode AppendMode,
+	seen *appendValidationSeen,
+	rowsDst []messageRow,
+	proposalsDst []durableProposalRecord,
+	entriesDst []quorumlog.EntryIdentity,
+) (preparedCommitRows, error) {
+	if err := validateDurableProposalManifest(manifest, expectedBaseOffset, len(messages)); err != nil {
+		return preparedCommitRows{}, err
+	}
+	rows, err := compatibilityRowsFromMessagesInto(rowsDst, expectedBaseOffset+1, messages)
+	if err != nil {
+		return preparedCommitRows{}, err
+	}
+	entries, ok := deriveDurableProposalEntriesForMessagesInto(entriesDst, manifest, messages, rows)
+	if !ok {
+		return preparedCommitRows{}, channel.ErrInvalidArgument
+	}
+	return s.finishPrepareExactAppendLocked(ctx, expectedBaseOffset, rows, entries, manifest, committed, mode, seen, proposalsDst)
+}
+
 func (s *ChannelStore) prepareExactAppendRecordsInto(
 	ctx context.Context,
 	expectedBaseOffset uint64,
@@ -2866,6 +2986,20 @@ func (s *ChannelStore) prepareExactAppendRecordsInto(
 	if !ok {
 		return preparedCommitRows{}, channel.ErrInvalidArgument
 	}
+	return s.finishPrepareExactAppendLocked(ctx, expectedBaseOffset, rows, entries, manifest, committed, mode, seen, proposalsDst)
+}
+
+func (s *ChannelStore) finishPrepareExactAppendLocked(
+	ctx context.Context,
+	expectedBaseOffset uint64,
+	rows []messageRow,
+	entries []quorumlog.EntryIdentity,
+	manifest DurableProposalManifest,
+	committed uint64,
+	mode AppendMode,
+	seen *appendValidationSeen,
+	proposalsDst []durableProposalRecord,
+) (preparedCommitRows, error) {
 	if entries[len(entries)-1].Digest != manifest.Digest {
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
@@ -2895,13 +3029,13 @@ func (s *ChannelStore) prepareExactAppendRecordsInto(
 			return preparedCommitRows{}, toChannelError(err)
 		}
 	}
-	if len(records) == 0 {
+	if len(rows) == 0 {
 		return preparedCommitRows{}, channel.ErrInvalidArgument
 	}
-	if uint64(len(records)) > math.MaxUint64-expectedBaseOffset {
+	if uint64(len(rows)) > math.MaxUint64-expectedBaseOffset {
 		return preparedCommitRows{}, channel.ErrInvalidArgument
 	}
-	nextLEO := expectedBaseOffset + uint64(len(records))
+	nextLEO := expectedBaseOffset + uint64(len(rows))
 	prepared := preparedCommitRows{store: s, baseOffset: expectedBaseOffset, nextLEO: nextLEO}
 	if err := s.prepareExactCheckpointLocked(ctx, committed, nextLEO, max(base, nextLEO), manifest.Version == quorumlog.MQTTSourceProposalManifestVersion, &prepared); err != nil {
 		return preparedCommitRows{}, err
@@ -2964,14 +3098,28 @@ func (s *ChannelStore) prepareStagedExactReplayLocked(
 	stagedEntries map[uint64]quorumlog.EntryIdentity,
 ) (preparedCommitRows, error) {
 	manifest := item.Proposal
-	if err := validateDurableProposalManifest(manifest, item.ExpectedBaseOffset, len(item.Records)); err != nil {
+	if err := validateDurableProposalManifest(manifest, item.ExpectedBaseOffset, item.recordCount()); err != nil {
 		return preparedCommitRows{}, err
 	}
-	rows, err := compatibilityRowsFromRecords(item.ExpectedBaseOffset+1, item.Records)
-	if err != nil {
-		return preparedCommitRows{}, err
+	var (
+		rows    []messageRow
+		entries []quorumlog.EntryIdentity
+		err     error
+		ok      bool
+	)
+	if len(item.Messages) > 0 {
+		rows, err = compatibilityRowsFromMessagesInto(nil, item.ExpectedBaseOffset+1, item.Messages)
+		if err != nil {
+			return preparedCommitRows{}, err
+		}
+		entries, ok = deriveDurableProposalEntriesForMessagesInto(nil, manifest, item.Messages, rows)
+	} else {
+		rows, err = compatibilityRowsFromRecords(item.ExpectedBaseOffset+1, item.Records)
+		if err != nil {
+			return preparedCommitRows{}, err
+		}
+		entries, ok = deriveDurableProposalEntries(manifest, item.Records, rows)
 	}
-	entries, ok := deriveDurableProposalEntries(manifest, item.Records, rows)
 	if !ok || entries[len(entries)-1].Digest != manifest.Digest {
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
@@ -3007,18 +3155,32 @@ func (s *ChannelStore) prepareAdjacentExactAppendLocked(
 	stagedEntries map[uint64]quorumlog.EntryIdentity,
 ) (preparedCommitRows, error) {
 	manifest := item.Proposal
-	if err := validateDurableProposalManifest(manifest, item.ExpectedBaseOffset, len(item.Records)); err != nil {
+	if err := validateDurableProposalManifest(manifest, item.ExpectedBaseOffset, item.recordCount()); err != nil {
 		return preparedCommitRows{}, err
 	}
 	if previous.Index != item.ExpectedBaseOffset || manifest.PreviousIndex != previous.Index ||
 		manifest.PreviousTerm != previous.LeaderTerm || manifest.PreviousDigest != previous.Digest {
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
-	rows, err := compatibilityRowsFromRecords(item.ExpectedBaseOffset+1, item.Records)
-	if err != nil {
-		return preparedCommitRows{}, err
+	var (
+		rows    []messageRow
+		entries []quorumlog.EntryIdentity
+		err     error
+		ok      bool
+	)
+	if len(item.Messages) > 0 {
+		rows, err = compatibilityRowsFromMessagesInto(nil, item.ExpectedBaseOffset+1, item.Messages)
+		if err != nil {
+			return preparedCommitRows{}, err
+		}
+		entries, ok = deriveDurableProposalEntriesForMessagesInto(nil, manifest, item.Messages, rows)
+	} else {
+		rows, err = compatibilityRowsFromRecords(item.ExpectedBaseOffset+1, item.Records)
+		if err != nil {
+			return preparedCommitRows{}, err
+		}
+		entries, ok = deriveDurableProposalEntries(manifest, item.Records, rows)
 	}
-	entries, ok := deriveDurableProposalEntries(manifest, item.Records, rows)
 	if !ok || entries[len(entries)-1].Digest != manifest.Digest {
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
@@ -4182,6 +4344,72 @@ func (l *ChannelLog) readRowsReverse(ctx context.Context, fromSeq uint64, opts R
 		fromSeq = leo
 	}
 	return readMessageRowsReverseRaw(ctx, l.db, l.key, fromSeq, opts)
+}
+
+func compatibilityRowsFromMessagesInto(dst []messageRow, startSeq uint64, messages []AppendMessageRecord) ([]messageRow, error) {
+	if len(messages) == 0 {
+		return nil, nil
+	}
+	if startSeq == 0 {
+		return nil, channel.ErrInvalidArgument
+	}
+	var rows []messageRow
+	if cap(dst) >= len(messages) {
+		rows = dst[:0]
+	} else {
+		rows = make([]messageRow, 0, len(messages))
+	}
+	for i := range messages {
+		rec := &messages[i]
+		msg := &rec.Message
+		expectedSeq := startSeq + uint64(i)
+		if msg.MessageSeq != 0 && msg.MessageSeq != expectedSeq {
+			return nil, channel.ErrCorruptState
+		}
+		if msg.MessageID == 0 {
+			return nil, channel.ErrCorruptValue
+		}
+		payload := msg.Payload
+		if len(payload) > 0 {
+			payload = payload[:len(payload):len(payload)]
+		}
+		pubMeta := msg.PublicationMetadata
+		if len(pubMeta) > 0 {
+			pubMeta = pubMeta[:len(pubMeta):len(pubMeta)]
+		}
+		row := messageRow{
+			MessageSeq:          expectedSeq,
+			MessageID:           msg.MessageID,
+			FramerFlags:         messageFramerFlags(msg.Framer),
+			Setting:             byte(msg.Setting),
+			StreamFlag:          byte(msg.StreamFlag),
+			MsgKey:              msg.MsgKey,
+			Expire:              uint64(msg.Expire),
+			ClientSeq:           msg.ClientSeq,
+			ClientMsgNo:         msg.ClientMsgNo,
+			StreamNo:            msg.StreamNo,
+			StreamID:            msg.StreamID,
+			Timestamp:           int64(msg.Timestamp),
+			ServerTimestampMS:   msg.ServerTimestampMS,
+			ChannelID:           msg.ChannelID,
+			ChannelType:         msg.ChannelType,
+			Topic:               msg.Topic,
+			FromUID:             msg.FromUID,
+			Payload:             payload,
+			PayloadHash:         hashPayload(payload),
+			PublicationMetadata: pubMeta,
+		}
+		if rec.SizeBytes > 0 {
+			row.PayloadSize = uint64(rec.SizeBytes)
+		}
+		if len(pubMeta) > 0 {
+			if err := row.validate(); err != nil {
+				return nil, channel.ErrCorruptValue
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
 }
 
 func compatibilityRowsFromRecords(startSeq uint64, records []channel.Record) ([]messageRow, error) {

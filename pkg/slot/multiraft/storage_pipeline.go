@@ -146,17 +146,23 @@ func storageAppendReady(m raftpb.Message) raft.Ready {
 	return rd
 }
 
-func (g *slot) acquireSave(ctx context.Context, owner *ownerStorageToken) (func(), error) {
+func (g *slot) acquireSave(ctx context.Context, owner *ownerStorageToken) (bool, error) {
 	if g.storagePipeline == nil {
-		return func() {}, nil
+		return false, nil
 	}
 	prior := owner.setStage(ownerStagePermit)
 	defer owner.setStage(prior)
 	select {
 	case g.storagePipeline.budget.saves <- struct{}{}:
-		return func() { <-g.storagePipeline.budget.saves }, nil
+		return true, nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return false, ctx.Err()
+	}
+}
+
+func (g *slot) releaseSave() {
+	if g.storagePipeline != nil {
+		<-g.storagePipeline.budget.saves
 	}
 }
 
@@ -170,14 +176,16 @@ func (g *slot) runStorageAppend(ctx context.Context, w *storageWork, owner *owne
 		return PersistentState{}, nil
 	}
 	rd := storageAppendReady(w.append)
-	var release func()
 	var err error
 	if len(rd.Entries) > 0 || !raft.IsEmptyHardState(rd.HardState) || !raft.IsEmptySnap(rd.Snapshot) {
-		release, err = g.acquireSave(ctx, owner)
+		var acquired bool
+		acquired, err = g.acquireSave(ctx, owner)
 		if err != nil {
 			return PersistentState{}, err
 		}
-		defer release()
+		if acquired {
+			defer g.releaseSave()
+		}
 		// Close can begin while this accepted work waits for a node IO permit.
 		// Skip work that has not entered Storage; already entered calls still join.
 		if err := g.currentErr(); err != nil {

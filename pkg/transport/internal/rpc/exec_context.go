@@ -13,6 +13,10 @@ const (
 	execContextCanceled uint32 = 1
 	execContextExpired  uint32 = 2
 
+	execFlagHasDeadline uint8 = 1 << iota
+	execFlagDeadlineFromParent
+	execFlagWatchOwnerService
+
 	serviceExecShardCount   = 8
 	maxServiceExecTimerPool = 64
 	minServiceExecTimerPool = 8
@@ -27,8 +31,8 @@ var closedServiceExecDone = func() chan struct{} {
 type serviceExecShard struct {
 	mu      sync.Mutex
 	stopped bool
-	head    *serviceExecContext
-	tail    *serviceExecContext
+	head    *serviceExecArmed
+	tail    *serviceExecArmed
 }
 
 // serviceExecTimer reuses a single Service-scoped AfterFunc timer across
@@ -70,7 +74,7 @@ func (pt *serviceExecTimer) fire() {
 	}
 }
 
-func (s *Service) attachExecContext(c *serviceExecContext) bool {
+func (s *Service) attachExecContext(arm *serviceExecArmed) bool {
 	idx := uint8(s.execShardSeq.Add(1)) & (serviceExecShardCount - 1)
 	shard := &s.execCtxShards[idx]
 	shard.mu.Lock()
@@ -78,40 +82,40 @@ func (s *Service) attachExecContext(c *serviceExecContext) bool {
 		shard.mu.Unlock()
 		return false
 	}
-	c.serviceShard = idx
-	c.servicePrev = shard.tail
-	c.serviceNext = nil
+	arm.serviceShard = idx
+	arm.servicePrev = shard.tail
+	arm.serviceNext = nil
 	if shard.tail != nil {
-		shard.tail.serviceNext = c
+		shard.tail.serviceNext = arm
 	} else {
-		shard.head = c
+		shard.head = arm
 	}
-	shard.tail = c
-	c.inServiceList = true
+	shard.tail = arm
+	arm.inServiceList = true
 	shard.mu.Unlock()
 	return true
 }
 
-func (s *Service) detachExecContext(c *serviceExecContext) {
-	shard := &s.execCtxShards[c.serviceShard]
+func (s *Service) detachExecContext(arm *serviceExecArmed) {
+	shard := &s.execCtxShards[arm.serviceShard]
 	shard.mu.Lock()
-	if !c.inServiceList {
+	if !arm.inServiceList {
 		shard.mu.Unlock()
 		return
 	}
-	if c.servicePrev != nil {
-		c.servicePrev.serviceNext = c.serviceNext
+	if arm.servicePrev != nil {
+		arm.servicePrev.serviceNext = arm.serviceNext
 	} else {
-		shard.head = c.serviceNext
+		shard.head = arm.serviceNext
 	}
-	if c.serviceNext != nil {
-		c.serviceNext.servicePrev = c.servicePrev
+	if arm.serviceNext != nil {
+		arm.serviceNext.servicePrev = arm.servicePrev
 	} else {
-		shard.tail = c.servicePrev
+		shard.tail = arm.servicePrev
 	}
-	c.servicePrev = nil
-	c.serviceNext = nil
-	c.inServiceList = false
+	arm.servicePrev = nil
+	arm.serviceNext = nil
+	arm.inServiceList = false
 	shard.mu.Unlock()
 }
 
@@ -131,7 +135,7 @@ func (s *Service) cancelExecContexts() {
 		for cur := head; cur != nil; {
 			next := cur.serviceNext
 			cur.serviceNext = nil
-			cur.terminate(execContextCanceled)
+			cur.ownerCtx.terminate(execContextCanceled)
 			cur = next
 		}
 	}
@@ -186,29 +190,22 @@ func (s *Service) closeExecTimers() {
 	s.execTimerMu.Unlock()
 }
 
-// serviceExecContext implements context.Context for a single RPC handler
-// invocation with lazy Done() channel, timer, and parent cancellation hooks.
-// When handlers complete without calling Done(), zero timers, channels, or
-// shared parent mutex acquisitions occur. Instances are never pooled.
-type serviceExecContext struct {
-	parent             context.Context
-	serviceCtx         context.Context
-	owner              *Service
-	deadline           time.Time
-	hasDeadline        bool
-	deadlineFromParent bool
-
-	// state and armed use a Dekker pattern so finish() avoids mu on the common
-	// path where Done() was never invoked.
-	state atomic.Uint32
-	armed atomic.Bool
+// serviceExecArmed holds the lazily allocated cancellation, watcher, and timer
+// state for a serviceExecContext whose Done() channel was requested (or for
+// ownerless contexts carrying a custom serviceCtx).
+type serviceExecArmed struct {
+	ownerCtx *serviceExecContext
 
 	// serviceShard, inServiceList, servicePrev, and serviceNext are protected
 	// by owner.execCtxShards[serviceShard].mu.
 	serviceShard  uint8
 	inServiceList bool
-	servicePrev   *serviceExecContext
-	serviceNext   *serviceExecContext
+	servicePrev   *serviceExecArmed
+	serviceNext   *serviceExecArmed
+
+	// customServiceCtx is immutable after construction and non-nil only when
+	// serviceCtx != owner.ctx (e.g. unit tests constructing without an owner).
+	customServiceCtx context.Context
 
 	mu             sync.Mutex
 	done           chan struct{}
@@ -220,41 +217,77 @@ type serviceExecContext struct {
 	stopService    func() bool
 }
 
+// serviceExecContext implements context.Context for a single RPC handler
+// invocation with lazy Done() channel, timer, and parent cancellation hooks.
+// Armed-only fields live in serviceExecArmed so unarmed handlers allocate a
+// compact 64-byte context with zero timers, channels, or mutexes. Instances
+// are never pooled so handlers retaining ctx after return stay memory-safe.
+type serviceExecContext struct {
+	parent   context.Context
+	deadline time.Time
+	owner    *Service
+	// state and armed use a Dekker pattern so finish() avoids mu on the common
+	// path where Done() was never invoked.
+	armed atomic.Pointer[serviceExecArmed]
+	state atomic.Uint32
+	flags uint8
+}
+
 func newServiceExecContext(parent, serviceCtx context.Context, timeout time.Duration) *serviceExecContext {
 	return newServiceExecContextWithOwner(parent, serviceCtx, nil, timeout)
 }
 
 func newServiceExecContextWithOwner(parent, serviceCtx context.Context, owner *Service, timeout time.Duration) *serviceExecContext {
 	var (
-		deadline           time.Time
-		hasDeadline        bool
-		deadlineFromParent bool
+		deadline time.Time
+		flags    uint8
 	)
 	if parentDeadline, ok := parent.Deadline(); ok {
 		deadline = parentDeadline
-		hasDeadline = true
-		deadlineFromParent = true
+		flags |= execFlagHasDeadline | execFlagDeadlineFromParent
 	}
 	if timeout > 0 {
 		d := time.Now().Add(timeout)
-		if !hasDeadline || d.Before(deadline) {
+		if flags&execFlagHasDeadline == 0 || d.Before(deadline) {
 			deadline = d
-			hasDeadline = true
-			deadlineFromParent = false
+			flags = (flags | execFlagHasDeadline) &^ execFlagDeadlineFromParent
 		}
 	}
-	return &serviceExecContext{
-		parent:             parent,
-		serviceCtx:         serviceCtx,
-		owner:              owner,
-		deadline:           deadline,
-		hasDeadline:        hasDeadline,
-		deadlineFromParent: deadlineFromParent,
+	var customServiceCtx context.Context
+	if serviceCtx != nil {
+		if owner != nil && serviceCtx == owner.ctx {
+			flags |= execFlagWatchOwnerService
+		} else {
+			customServiceCtx = serviceCtx
+		}
 	}
+	c := &serviceExecContext{
+		parent:   parent,
+		deadline: deadline,
+		owner:    owner,
+		flags:    flags,
+	}
+	if customServiceCtx != nil {
+		c.armed.Store(&serviceExecArmed{
+			ownerCtx:         c,
+			customServiceCtx: customServiceCtx,
+		})
+	}
+	return c
+}
+
+func (c *serviceExecContext) serviceContext() context.Context {
+	if c.flags&execFlagWatchOwnerService != 0 && c.owner != nil {
+		return c.owner.ctx
+	}
+	if arm := c.armed.Load(); arm != nil {
+		return arm.customServiceCtx
+	}
+	return nil
 }
 
 func (c *serviceExecContext) Deadline() (time.Time, bool) {
-	return c.deadline, c.hasDeadline
+	return c.deadline, c.flags&execFlagHasDeadline != 0
 }
 
 func (c *serviceExecContext) Value(key any) any {
@@ -271,12 +304,12 @@ func (c *serviceExecContext) Err() error {
 	if err := c.parent.Err(); err != nil {
 		return err
 	}
-	if c.serviceCtx != nil {
-		if err := c.serviceCtx.Err(); err != nil {
+	if sctx := c.serviceContext(); sctx != nil {
+		if err := sctx.Err(); err != nil {
 			return err
 		}
 	}
-	if c.hasDeadline && !time.Now().Before(c.deadline) {
+	if c.flags&execFlagHasDeadline != 0 && !time.Now().Before(c.deadline) {
 		c.terminate(execContextExpired)
 		return context.DeadlineExceeded
 	}
@@ -287,80 +320,91 @@ func (c *serviceExecContext) Done() <-chan struct{} {
 	if c.Err() != nil {
 		return closedServiceExecDone
 	}
-	c.mu.Lock()
-	c.armed.Store(true)
+	arm := c.armed.Load()
+	if arm == nil {
+		cand := &serviceExecArmed{ownerCtx: c}
+		if c.armed.CompareAndSwap(nil, cand) {
+			arm = cand
+		} else {
+			arm = c.armed.Load()
+		}
+	}
+	arm.mu.Lock()
+	// Dekker check: c.armed is visible before this state load, while terminate
+	// updates state before loading c.armed.
 	if c.state.Load() != execContextActive {
-		c.mu.Unlock()
+		arm.mu.Unlock()
 		return closedServiceExecDone
 	}
 	if err := c.parent.Err(); err != nil {
-		c.mu.Unlock()
+		arm.mu.Unlock()
 		c.terminateWithError(err)
 		return closedServiceExecDone
 	}
-	if c.serviceCtx != nil {
-		if err := c.serviceCtx.Err(); err != nil {
-			c.mu.Unlock()
+	serviceCtx := c.serviceContext()
+	if serviceCtx != nil {
+		if err := serviceCtx.Err(); err != nil {
+			arm.mu.Unlock()
 			c.terminateWithError(err)
 			return closedServiceExecDone
 		}
 	}
 	var remaining time.Duration
-	if c.hasDeadline {
+	if c.flags&execFlagHasDeadline != 0 {
 		remaining = time.Until(c.deadline)
 		if remaining <= 0 {
-			c.mu.Unlock()
+			arm.mu.Unlock()
 			c.terminate(execContextExpired)
 			return closedServiceExecDone
 		}
 	}
-	if c.done == nil {
+	if arm.done == nil {
 		ownerIsParent := c.owner != nil && c.parent == c.owner.ctx
-		ownerIsService := c.owner != nil && c.serviceCtx == c.owner.ctx
+		ownerIsService := c.owner != nil && serviceCtx == c.owner.ctx
 		if ownerIsParent || ownerIsService {
-			if !c.owner.attachExecContext(c) {
-				c.mu.Unlock()
+			if !c.owner.attachExecContext(arm) {
+				arm.mu.Unlock()
 				c.terminate(execContextCanceled)
 				return closedServiceExecDone
 			}
-			c.serviceWatched = true
+			arm.serviceWatched = true
 		}
 		if !ownerIsParent && c.parent != nil {
 			if parentOwner, ok := c.parent.(ExecCancellationOwner); ok {
 				switch parentOwner.InstallExecWatcher(c) {
 				case ExecWatchInstalled:
-					c.parentOwner = parentOwner
+					arm.parentOwner = parentOwner
 				case ExecWatchAlreadyDone:
 					err := c.parent.Err()
 					if err == nil {
 						err = context.Canceled
 					}
-					c.mu.Unlock()
+					arm.mu.Unlock()
 					c.terminateWithError(err)
 					return closedServiceExecDone
 				default:
 					if c.parent.Done() != nil {
-						c.stopParent = context.AfterFunc(c.parent, c.onParentDone)
+						arm.stopParent = context.AfterFunc(c.parent, c.onParentDone)
 					}
 				}
 			} else if c.parent.Done() != nil {
-				c.stopParent = context.AfterFunc(c.parent, c.onParentDone)
+				arm.stopParent = context.AfterFunc(c.parent, c.onParentDone)
 			}
 		}
-		if c.serviceCtx != nil && c.serviceCtx != c.parent && !ownerIsService && c.serviceCtx.Done() != nil {
-			c.stopService = context.AfterFunc(c.serviceCtx, c.onServiceDone)
+		if serviceCtx != nil && serviceCtx != c.parent && !ownerIsService && serviceCtx.Done() != nil {
+			arm.stopService = context.AfterFunc(serviceCtx, c.onServiceDone)
 		}
-		if c.hasDeadline && !c.deadlineFromParent {
+		if c.flags&execFlagHasDeadline != 0 && c.flags&execFlagDeadlineFromParent == 0 {
 			if c.owner != nil {
-				c.pooledTimer = c.owner.acquireExecTimer(remaining, c)
+				arm.pooledTimer = c.owner.acquireExecTimer(remaining, c)
 			} else {
-				c.timer = time.AfterFunc(remaining, c.onExpire)
+				arm.timer = time.AfterFunc(remaining, c.onExpire)
 			}
 		}
-		c.done = make(chan struct{})
+		arm.done = make(chan struct{})
 	}
-	ch := c.done
-	c.mu.Unlock()
+	ch := arm.done
+	arm.mu.Unlock()
 	return ch
 }
 
@@ -383,7 +427,11 @@ func (c *serviceExecContext) onParentDone() {
 }
 
 func (c *serviceExecContext) onServiceDone() {
-	c.terminateWithError(c.serviceCtx.Err())
+	if sctx := c.serviceContext(); sctx != nil {
+		c.terminateWithError(sctx.Err())
+		return
+	}
+	c.terminate(execContextCanceled)
 }
 
 func (c *serviceExecContext) terminateWithError(err error) {
@@ -398,24 +446,25 @@ func (c *serviceExecContext) terminate(target uint32) {
 	if !c.state.CompareAndSwap(execContextActive, target) {
 		return
 	}
-	if !c.armed.Load() {
+	arm := c.armed.Load()
+	if arm == nil {
 		return
 	}
-	c.mu.Lock()
-	done := c.done
-	timer := c.timer
-	pooledTimer := c.pooledTimer
-	parentOwner := c.parentOwner
-	serviceWatched := c.serviceWatched
-	stopParent := c.stopParent
-	stopService := c.stopService
-	c.timer = nil
-	c.pooledTimer = nil
-	c.parentOwner = nil
-	c.serviceWatched = false
-	c.stopParent = nil
-	c.stopService = nil
-	c.mu.Unlock()
+	arm.mu.Lock()
+	done := arm.done
+	timer := arm.timer
+	pooledTimer := arm.pooledTimer
+	parentOwner := arm.parentOwner
+	serviceWatched := arm.serviceWatched
+	stopParent := arm.stopParent
+	stopService := arm.stopService
+	arm.timer = nil
+	arm.pooledTimer = nil
+	arm.parentOwner = nil
+	arm.serviceWatched = false
+	arm.stopParent = nil
+	arm.stopService = nil
+	arm.mu.Unlock()
 	if pooledTimer != nil {
 		c.owner.releaseExecTimer(pooledTimer)
 	}
@@ -429,7 +478,7 @@ func (c *serviceExecContext) terminate(target uint32) {
 		stopParent()
 	}
 	if serviceWatched {
-		c.owner.detachExecContext(c)
+		c.owner.detachExecContext(arm)
 	}
 	if stopService != nil {
 		stopService()

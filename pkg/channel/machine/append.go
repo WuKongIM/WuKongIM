@@ -102,16 +102,42 @@ func (s *ChannelState) ProposeAppendBatch(cmd AppendBatchCommand) Decision {
 		if mode == 0 {
 			mode = ch.CommitModeQuorum
 		}
-		records := recordsForAppendWaiter(waiter.Records, waiter.PayloadsImmutable)
-		s.PendingAppends[waiter.OpID] = &AppendWaiter{OpID: waiter.OpID, CommitMode: mode, OmitResultPayload: waiter.OmitResultPayload, Records: records}
+		// Pack single-waiter records (when len==1), AppendWaiter, AppendOp,
+		// StoreAppendTask, and Tasks slice into one heap object without aliasing
+		// across consecutive proposals.
+		type singleWaiterAppendAlloc struct {
+			record      [1]ch.Record
+			waiter      AppendWaiter
+			op          AppendOp
+			storeAppend StoreAppendTask
+			tasks       [1]Task
+		}
+		alloc := &singleWaiterAppendAlloc{}
+		var records []ch.Record
+		if len(waiter.Records) == 1 {
+			rec := waiter.Records[0]
+			if !waiter.PayloadsImmutable {
+				rec.Payload = cloneBytes(rec.Payload)
+				rec.PublicationMetadata = cloneBytes(rec.PublicationMetadata)
+			}
+			alloc.record[0] = rec
+			records = alloc.record[:]
+		} else {
+			records = recordsForAppendWaiter(waiter.Records, waiter.PayloadsImmutable)
+		}
+		alloc.waiter = AppendWaiter{OpID: waiter.OpID, CommitMode: mode, OmitResultPayload: waiter.OmitResultPayload, Records: records}
+		s.PendingAppends[waiter.OpID] = &alloc.waiter
 		s.appendPendingAppendOrder(waiter.OpID)
-		op := &AppendOp{OpID: cmd.BatchOpID, Records: records}
-		op.inlineWaiterOpID[0] = waiter.OpID
-		op.WaiterOpIDs = op.inlineWaiterOpID[:1]
-		op.inlineWaiterRecordCount[0] = len(records)
-		op.WaiterRecordCounts = op.inlineWaiterRecordCount[:1]
-		s.InflightAppend = op
-		return Decision{Tasks: []Task{{Kind: TaskKindStoreAppend, Fence: fence, StoreAppend: &StoreAppendTask{Records: records, ServerAllocatedMessageIDs: waiter.ServerAllocatedMessageIDs}}}}
+		alloc.op.OpID = cmd.BatchOpID
+		alloc.op.Records = records
+		alloc.op.inlineWaiterOpID[0] = waiter.OpID
+		alloc.op.WaiterOpIDs = alloc.op.inlineWaiterOpID[:1]
+		alloc.op.inlineWaiterRecordCount[0] = len(records)
+		alloc.op.WaiterRecordCounts = alloc.op.inlineWaiterRecordCount[:1]
+		s.InflightAppend = &alloc.op
+		alloc.storeAppend = StoreAppendTask{Records: records, ServerAllocatedMessageIDs: waiter.ServerAllocatedMessageIDs}
+		alloc.tasks[0] = Task{Kind: TaskKindStoreAppend, Fence: fence, StoreAppend: &alloc.storeAppend}
+		return Decision{Tasks: alloc.tasks[:]}
 	}
 	records := make([]ch.Record, 0, recordCount)
 	serverAllocatedMessageIDs := true

@@ -132,7 +132,7 @@ func (g *slot) compactLogAt(
 			ConfState: confState,
 		},
 	}
-	release, err := g.acquireSave(ctx, nil)
+	acquired, err := g.acquireSave(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -142,7 +142,9 @@ func (g *slot) compactLogAt(
 	} else {
 		persistErr = g.storage.Save(ctx, PersistentState{Snapshot: &snap})
 	}
-	release()
+	if acquired {
+		g.releaseSave()
+	}
 	if persistErr != nil {
 		return persistErr
 	}

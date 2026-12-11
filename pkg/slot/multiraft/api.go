@@ -32,6 +32,7 @@ func (r *Runtime) Close() error {
 
 	r.openWG.Wait()
 	r.wg.Wait()
+	r.closeReadBarrierPool()
 
 	for _, g := range slots {
 		var applyQueue *applyQueue

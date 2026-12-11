@@ -70,13 +70,14 @@ type quorumLog struct {
 type quorumChannel struct {
 	mu sync.Mutex
 
-	id        ch.ChannelID
-	released  bool
-	authority Authority
-	frontier  ReplicaState
-	hw        uint64
-	ready     bool
-	pending   *durableProposal
+	id         ch.ChannelID
+	released   bool
+	authority  Authority
+	frontier   ReplicaState
+	hw         uint64
+	ready      bool
+	pending    *durableProposal
+	pendingBuf durableProposal
 	// inflight marks an asynchronous round that owns this sequencer without
 	// holding mu; every other admission is backpressured until it resolves.
 	inflight bool
@@ -226,7 +227,7 @@ func (l *quorumLog) Install(ctx context.Context, authority Authority) (installed
 	state.hw = installedFrontier.LEO
 	state.promised = promise
 	state.ready = true
-	state.pending = nil
+	state.clearPendingLocked()
 	// Empty and sparse Channels pay for current receipts, not future retry headroom.
 	state.retained = nil
 	state.order = state.order[:0]
@@ -253,7 +254,7 @@ func fenceQuorumChannel(state *quorumChannel, authority Authority) {
 	state.hw = 0
 	state.promised = AuthorityID{}
 	state.ready = false
-	state.pending = nil
+	state.clearPendingLocked()
 	state.retained = nil
 	state.order = state.order[:0]
 	state.orderHead = 0
@@ -291,7 +292,7 @@ func (l *quorumLog) Release(key ch.ChannelKey, expected AuthorityID) bool {
 	state.authority = Authority{}
 	state.frontier = ReplicaState{}
 	state.hw = 0
-	state.pending = nil
+	state.clearPendingLocked()
 	state.retained = nil
 	state.order = nil
 	state.orderHead = 0
@@ -351,8 +352,14 @@ func (l *quorumLog) beginLocked(ctx context.Context, state *quorumChannel, propo
 			return Receipt{}, round, false, false, errors.Join(ch.ErrAppendNotSubmitted, err)
 		}
 	}
-	state.pending = &durable
+	state.pendingBuf = durable
+	state.pending = &state.pendingBuf
 	return Receipt{}, durable, false, true, nil
+}
+
+func (s *quorumChannel) clearPendingLocked() {
+	s.pending = nil
+	s.pendingBuf = durableProposal{}
 }
 
 // resolveRoundLocked applies one terminal durability result to the sequencer.
@@ -362,7 +369,7 @@ func (l *quorumLog) resolveRoundLocked(ctx context.Context, state *quorumChannel
 		// stale owner. Unknown local debt stays pending until a reinstall, which
 		// a newer promise also refuses.
 		if result.outcome == ch.AppendOutcomeDefinitelyNotWritten {
-			state.pending = nil
+			state.clearPendingLocked()
 		}
 		state.ready = false
 		return Receipt{}, ch.ErrStaleMeta
@@ -370,10 +377,10 @@ func (l *quorumLog) resolveRoundLocked(ctx context.Context, state *quorumChannel
 	if err != nil {
 		// Definitively unwritten rounds release pending sequencing, never unknown debt.
 		if result.outcome == ch.AppendOutcomeDefinitelyNotWritten {
-			state.pending = nil
+			state.clearPendingLocked()
 		}
 		if result.outcome == ch.AppendOutcomeConflict {
-			state.pending = nil
+			state.clearPendingLocked()
 			return l.reconcileCommandConflict(ctx, state, Proposal{
 				Key: state.authority.Key, Expected: state.authority.ID,
 				CommandID: round.manifest.CommandID, Records: round.records,
@@ -454,26 +461,13 @@ func (l *quorumLog) SubmitCommit(ctx context.Context, proposal Proposal, complet
 	writeQuorum := state.authority.WriteQuorum
 	state.inflight = true
 	state.mu.Unlock()
-	err = startDurableRoundWithProgress(ctx, l.cfg.Local, voters, writeQuorum, round, l.cfg.Durability, &state.progress, authorityID, func(result durableRoundResult, err error) {
-		decisionPhase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelQuorumDecision)
-		state.mu.Lock()
-		var receipt Receipt
-		if state.authority.ID != authorityID {
-			err = ch.ErrStaleMeta
-		} else {
-			receipt, err = l.resolveRoundLocked(context.WithoutCancel(ctx), state, round, result, err)
-		}
-		state.inflight = false
-		state.mu.Unlock()
-		decisionPhase.End(rpctrace.ResultFor(err))
-		complete(receipt, err)
-	})
+	err = startDurableRoundForCommit(ctx, l, state, authorityID, voters, writeQuorum, round, complete)
 	if err != nil {
 		state.mu.Lock()
 		state.inflight = false
 		// A rejected start dispatched nothing, so a newly sealed range is unwritten.
 		if created && state.pending != nil && state.pending.manifest.CommandID == proposal.CommandID {
-			state.pending = nil
+			state.clearPendingLocked()
 		}
 		state.mu.Unlock()
 		return err
@@ -577,7 +571,7 @@ func (l *quorumLog) finishCommit(state *quorumChannel, proposal durableProposal,
 		Manifest: proposal.manifest, TailIdentity: tail,
 	}
 	state.hw = proposal.last
-	state.pending = nil
+	state.clearPendingLocked()
 	l.remember(state, proposal.manifest)
 	l.scheduleLearners(state, proposal.first)
 	return receiptForManifest(state.authority.ID, proposal.manifest), nil

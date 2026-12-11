@@ -28,6 +28,12 @@ type Runtime struct {
 	// older worker reloads the latest physical count before it reaches the sink.
 	inflightObservationMu sync.Mutex
 	tickSlots             []*slot
+
+	// readBarrierMu protects the Runtime-scoped readBarrierRequest free-list.
+	// Keeping pooled channels scoped to this Runtime preserves testing/synctest bubbles.
+	readBarrierMu      sync.Mutex
+	readBarriersClosed bool
+	readBarrierFree    []*readBarrierRequest
 }
 
 func New(opts Options) (*Runtime, error) {
