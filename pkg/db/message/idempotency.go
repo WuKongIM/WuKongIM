@@ -94,18 +94,16 @@ func (l *ChannelLog) ensureIdempotencyMembershipLoaded(ctx context.Context) erro
 	}
 	prefix := l.appendKeyCache.idempotencyIndexPrefix
 	span := keycodec.NewPrefixSpan(prefix)
-	iter, err := l.db.engine.NewIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
-	if err != nil {
-		return err
-	}
-	defer iter.Close()
-	for ok := iter.First(); ok; ok = iter.Next() {
-		if err := ctx.Err(); err != nil {
-			return err
+	err := l.db.engine.ViewIter(span.Start, span.End, func(iter *engine.Iter) error {
+		for ok := iter.First(); ok; ok = iter.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			l.idempotencyMembership.add(iter.Key())
 		}
-		l.idempotencyMembership.add(iter.Key())
-	}
-	if err := iter.Error(); err != nil {
+		return iter.Error()
+	})
+	if err != nil {
 		return err
 	}
 	l.idempotencyMembershipLoaded = true

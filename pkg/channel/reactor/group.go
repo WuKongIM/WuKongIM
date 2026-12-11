@@ -316,6 +316,20 @@ func (g *Group) ReserveAppend(key ch.ChannelKey) (func(), error) {
 	return reactor.reserveAppend(key), nil
 }
 
+// ReserveAppendHandle is identical to ReserveAppend but returns a stack-allocated
+// value handle instead of allocating a sync.Once and release closure.
+func (g *Group) ReserveAppendHandle(key ch.ChannelKey) (AppendReservation, error) {
+	if g == nil || g.closed.Load() {
+		return AppendReservation{}, ch.ErrClosed
+	}
+	reactor := g.reactors[g.router.PickIndex(key)]
+	return reactor.reserveAppendHandle(key), nil
+}
+
+func (g *Group) shardForKey(key ch.ChannelKey) *Reactor {
+	return g.reactors[g.router.PickIndex(key)]
+}
+
 // HasChannelState reports whether the owning reactor already has runtime state for key.
 func (g *Group) HasChannelState(ctx context.Context, key ch.ChannelKey) (bool, error) {
 	future, err := g.Submit(ctx, key, Event{Kind: EventCheckState, Key: key})

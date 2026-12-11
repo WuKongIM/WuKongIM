@@ -27,11 +27,11 @@ func (c *cluster) CommitMQTTReplayRetirement(ctx context.Context, q ch.MQTTRepla
 		return ch.MQTTReplayRetirementProof{}, ch.ErrInvalidConfig
 	}
 	key := ch.ChannelKeyForID(q.Meta.ID)
-	release, err := c.group.ReserveAppend(key)
+	reservation, err := c.group.ReserveAppendHandle(key)
 	if err != nil {
 		return ch.MQTTReplayRetirementProof{}, err
 	}
-	defer release()
+	defer reservation.Release()
 	op := c.group.NextOpID()
 	request := ch.AppendBatchRequest{ChannelID: q.Meta.ID, ExpectedChannelEpoch: q.Meta.Epoch, ExpectedLeaderEpoch: q.Meta.LeaderEpoch, CommitMode: ch.CommitModeQuorum, OmitResultPayload: true, ServerAllocatedMessageIDs: true,
 		Messages: []ch.Message{{MessageID: q.MessageID, ServerTimestampMS: q.ServerTimestampMS, SyncOnce: true, Payload: body}}}

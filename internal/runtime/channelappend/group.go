@@ -340,7 +340,7 @@ func (g *Group) SubmitLocal(ctx context.Context, target AuthorityTarget, items [
 	future := newFuture(len(copiedItems))
 	future.rpcTrace = newSubmissionTrace(ctx, len(copiedItems))
 	if sendtrace.Enabled() {
-		future.rpcReference = sendtrace.AppendRPCReferenceFrom(ctx)
+		future.rpcReference, future.hasRPCReference = sendtrace.AppendRPCReferenceValueFrom(ctx)
 	}
 	future.setOnDone(shard.releaseAdmission)
 	writer := shard.getOrCreate(target)

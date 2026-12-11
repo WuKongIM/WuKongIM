@@ -74,6 +74,9 @@ type peerBatcher struct {
 	scratchMu     sync.Mutex
 	scratchFree   []*peerDrainScratch
 	scratchClosed bool
+
+	// exchangeTimers pools reusable AfterFunc timers scoped to cfg.OwnerContext.
+	exchangeTimers *ownerTimeoutPool
 }
 
 var (
@@ -282,7 +285,13 @@ func newPeerBatcher(cfg peerBatcherConfig) (*peerBatcher, error) {
 		cfg.MaxTargetQueuedBytes < cfg.MaxBatchBytes || cfg.MaxTargetQueuedBytes > cfg.MaxQueuedBytes-cfg.MaxBatchBytes {
 		return nil, ch.ErrInvalidConfig
 	}
-	return &peerBatcher{cfg: cfg, targets: make(map[ch.NodeID]*peerTargetQueue), ownedByChannel: make(map[ch.ChannelKey]int), progress: make(chan struct{}, 1)}, nil
+	return &peerBatcher{
+		cfg:            cfg,
+		targets:        make(map[ch.NodeID]*peerTargetQueue),
+		ownedByChannel: make(map[ch.ChannelKey]int),
+		progress:       make(chan struct{}, 1),
+		exchangeTimers: newOwnerTimeoutPool(cfg.OwnerContext, max(16, cfg.MaxTargetFlight*8)),
+	}, nil
 }
 
 // submit admits one immutable follower write. A nil result transfers exactly
@@ -470,8 +479,15 @@ func (b *peerBatcher) drainAccepted() bool {
 		b.scratchClosed = true
 		b.scratchFree = nil
 		b.scratchMu.Unlock()
+		b.closeTimers()
 	}
 	return true
+}
+
+func (b *peerBatcher) closeTimers() {
+	if b != nil && b.exchangeTimers != nil {
+		b.exchangeTimers.close()
+	}
 }
 
 func (b *peerBatcher) signalProgress() {
@@ -883,9 +899,20 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: ExchangeFetch, Fetch: &request}
 		}
 	}
-	ctx, cancel := context.WithTimeout(b.cfg.OwnerContext, b.cfg.ExchangeTimeout)
-	response, ownedResponse, err := callPeerExchangeInto(ctx, b.cfg.Link, node, batch, scratch.decodedResults)
-	cancel()
+	var (
+		response      ExchangeBatchResult
+		ownedResponse bool
+		err           error
+	)
+	if b.exchangeTimers != nil {
+		ownedCtx := b.exchangeTimers.acquire(b.cfg.ExchangeTimeout)
+		response, ownedResponse, err = callPeerExchangeInto(ownedCtx, b.cfg.Link, node, batch, scratch.decodedResults)
+		ownedCtx.cancel()
+	} else {
+		ctx, cancel := context.WithTimeout(b.cfg.OwnerContext, b.cfg.ExchangeTimeout)
+		response, ownedResponse, err = callPeerExchangeInto(ctx, b.cfg.Link, node, batch, scratch.decodedResults)
+		cancel()
+	}
 	if ownedResponse && cap(response.Items) > cap(scratch.decodedResults) && cap(response.Items) <= maxPooledPeerDrainCap {
 		scratch.decodedResults = response.Items
 	}

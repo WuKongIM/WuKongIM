@@ -737,8 +737,9 @@ func recordAppendDurableTrace(item preparedSend, messageSeq uint64, err error, d
 		Result:      result,
 		ErrorCode:   errorCode,
 	}
-	if item.future != nil {
-		event.RPCReference = item.future.rpcReference.CloneValid()
+	if item.future != nil && item.future.hasRPCReference {
+		ref := item.future.rpcReference
+		event.RPCReference = ref.CloneValid()
 	}
 	if err != nil {
 		event.Error = err.Error()

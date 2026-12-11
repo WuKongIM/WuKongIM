@@ -44,7 +44,7 @@ func (c *cluster) appendBatch(ctx context.Context, req ch.AppendBatchRequest, so
 	key := ch.ChannelKeyForID(req.ChannelID)
 	started := time.Now()
 	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelRuntimeReserve)
-	releaseAppend, err := c.group.ReserveAppend(key)
+	reservation, err := c.group.ReserveAppendHandle(key)
 	if phase != nil {
 		phase.End(rpctrace.ResultFor(err))
 	}
@@ -52,7 +52,7 @@ func (c *cluster) appendBatch(ctx context.Context, req ch.AppendBatchRequest, so
 	if err != nil {
 		return ch.AppendBatchResult{}, err
 	}
-	defer releaseAppend()
+	defer reservation.Release()
 	opID := c.group.NextOpID()
 	started = time.Now()
 	event := reactor.Event{Kind: reactor.EventAppend, Key: key, Append: req, Context: ctx, OpID: opID}

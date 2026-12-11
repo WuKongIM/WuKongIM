@@ -22,7 +22,8 @@ type Future struct {
 	rpcTrace *submissionTrace
 	// rpcReference is an immutable explicit entry declaration, never a context
 	// or a guess from nil trace ownership. It stays with this original Future.
-	rpcReference *sendtrace.RPCReference
+	rpcReference    sendtrace.RPCReference
+	hasRPCReference bool
 
 	mu           sync.Mutex
 	results      []SendBatchItemResult

@@ -20,11 +20,11 @@ func (c *cluster) PlanMQTTReplay(ctx context.Context, q ch.MQTTReplayPlanRequest
 		return ch.MQTTReplayPlan{}, err
 	}
 	key := ch.ChannelKeyForID(q.ChannelID)
-	release, err := c.group.ReserveAppend(key)
+	reservation, err := c.group.ReserveAppendHandle(key)
 	if err != nil {
 		return ch.MQTTReplayPlan{}, err
 	}
-	defer release()
+	defer reservation.Release()
 	future, err := c.group.Submit(ctx, key, reactor.Event{Kind: reactor.EventMQTTPlan, Key: key, Context: ctx, MQTTPlan: q})
 	if err != nil {
 		return ch.MQTTReplayPlan{}, err

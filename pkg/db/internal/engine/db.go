@@ -296,10 +296,19 @@ func (e *DB) NewIter(span Span, opts IterOptions) (*Iter, error) {
 
 func pebbleIterOptions(span Span, _ IterOptions) *pebble.IterOptions {
 	options := &pebble.IterOptions{}
-	if len(span.Start) > 0 {
+	startLen, endLen := len(span.Start), len(span.End)
+	if startLen > 0 && endLen > 0 {
+		buf := make([]byte, startLen+endLen)
+		copy(buf, span.Start)
+		copy(buf[startLen:], span.End)
+		options.LowerBound = buf[:startLen:startLen]
+		options.UpperBound = buf[startLen:]
+		return options
+	}
+	if startLen > 0 {
 		options.LowerBound = append([]byte(nil), span.Start...)
 	}
-	if len(span.End) > 0 {
+	if endLen > 0 {
 		options.UpperBound = append([]byte(nil), span.End...)
 	}
 	return options

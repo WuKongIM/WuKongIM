@@ -95,6 +95,7 @@ type Runtime struct {
 	callbackPool *workqueue.BoundedPool[func()]
 	repairs      *runtimeRepairOwner
 	peers        *peerBatcher
+	localTimers  *ownerTimeoutPool
 	// deferredFlushDone joins the one runtime-scoped trailing-follower timer.
 	deferredFlushDone chan struct{}
 
@@ -125,6 +126,7 @@ type runtimeLocalDurability struct {
 	store    ReplicaStore
 	timeout  time.Duration
 	observer StageObserver
+	timers   *ownerTimeoutPool
 }
 
 type runtimePeerExecutor struct {
@@ -267,13 +269,16 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	})
 	if err != nil {
 		cancel()
+		peers.closeTimers()
 		_ = callbackPool.Close(context.Background())
 		_ = peerPool.Close(context.Background())
 		return nil, err
 	}
 	runtime.repairs = repairs
 
-	local := &runtimeLocalDurability{runtime: runtime, store: cfg.Store, timeout: cfg.LocalTimeout, observer: stageObserver}
+	localTimers := newOwnerTimeoutPool(ctx, max(16, cfg.LocalWorkers*4))
+	runtime.localTimers = localTimers
+	local := &runtimeLocalDurability{runtime: runtime, store: cfg.Store, timeout: cfg.LocalTimeout, observer: stageObserver, timers: localTimers}
 	localPool, err := workqueue.NewBoundedBatchPool(workqueue.BoundedBatchPoolConfig[localDurabilityItem]{
 		Name: "channel_quorum_local", Goroutines: cfg.Goroutines, Task: goruntimeregistry.TaskChannelQuorumOwner,
 		Workers: cfg.LocalWorkers, QueueSize: cfg.QueueItems, ReleaseTimeout: cfg.CloseTimeout,
@@ -289,6 +294,8 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	}, local.runBatch)
 	if err != nil {
 		cancel()
+		localTimers.close()
+		peers.closeTimers()
 		_ = repairs.Close(context.Background())
 		_ = callbackPool.Close(context.Background())
 		_ = peerPool.Close(context.Background())
@@ -317,6 +324,8 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	})
 	if err != nil {
 		cancel()
+		localTimers.close()
+		peers.closeTimers()
 		_ = localPool.Close(context.Background())
 		_ = repairs.Close(context.Background())
 		_ = callbackPool.Close(context.Background())
@@ -328,6 +337,8 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	})
 	if err != nil {
 		cancel()
+		localTimers.close()
+		peers.closeTimers()
 		_ = localPool.Close(context.Background())
 		_ = repairs.Close(context.Background())
 		_ = callbackPool.Close(context.Background())
@@ -516,6 +527,9 @@ func (r *Runtime) cleanup() {
 	if err := r.localPool.Close(ctx); err != nil {
 		errs = append(errs, err)
 	}
+	if r.localTimers != nil {
+		r.localTimers.close()
+	}
 	r.closeErr = errors.Join(errs...)
 	close(r.cleanupDone)
 }
@@ -622,7 +636,6 @@ func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabi
 			Writer:                    proposal.writer,
 		}
 	}
-	ctx, cancel := context.WithTimeout(l.runtime.ctx, l.timeout)
 	storeStartedAt := time.Now()
 	for i := range items {
 		if items[i].observation != nil {
@@ -630,13 +643,25 @@ func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabi
 		}
 	}
 	var results []MutationResult
-	if into, ok := l.store.(syncIntoStore); ok {
-		results = into.SyncInto(ctx, mutations, scratch.results[:0])
-		scratch.results = results
+	if l.timers != nil {
+		ownedCtx := l.timers.acquire(l.timeout)
+		if into, ok := l.store.(syncIntoStore); ok {
+			results = into.SyncInto(ownedCtx, mutations, scratch.results[:0])
+			scratch.results = results
+		} else {
+			results = l.store.Sync(ownedCtx, mutations)
+		}
+		ownedCtx.cancel()
 	} else {
-		results = l.store.Sync(ctx, mutations)
+		ctx, cancel := context.WithTimeout(l.runtime.ctx, l.timeout)
+		if into, ok := l.store.(syncIntoStore); ok {
+			results = into.SyncInto(ctx, mutations, scratch.results[:0])
+			scratch.results = results
+		} else {
+			results = l.store.Sync(ctx, mutations)
+		}
+		cancel()
 	}
-	cancel()
 	var storeErr error
 	if len(results) != len(items) {
 		storeErr = errInvalidExchangeResult

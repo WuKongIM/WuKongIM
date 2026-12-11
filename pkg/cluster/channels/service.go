@@ -2005,7 +2005,7 @@ func metaOlderThanRequest(meta ch.Meta, req LastVisibleRequest) bool {
 
 func (s *Service) appendOnce(ctx context.Context, req ch.AppendRequest) (ch.AppendResult, error, ch.Meta, bool) {
 	started := time.Now()
-	meta, ok, usedCache, err := s.resolveAppendMetaCached(ctx, req.ChannelID)
+	meta, ok, usedCache, err := s.resolveAppendMetaCachedReadOnly(ctx, req.ChannelID)
 	s.observeAppendStage("meta_resolve", err, time.Since(started))
 	if err != nil {
 		return ch.AppendResult{}, err, meta, usedCache
@@ -2076,7 +2076,7 @@ func (s *Service) appendWithMeta(ctx context.Context, req ch.AppendRequest, meta
 func (s *Service) appendBatchOnce(ctx context.Context, req ch.AppendBatchRequest) (ch.AppendBatchResult, error, ch.Meta, bool) {
 	started := time.Now()
 	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelMetaResolve)
-	meta, ok, usedCache, err := s.resolveAppendMetaCached(ctx, req.ChannelID)
+	meta, ok, usedCache, err := s.resolveAppendMetaCachedReadOnly(ctx, req.ChannelID)
 	if phase != nil {
 		phase.End(rpctrace.ResultFor(err))
 	}
@@ -2287,8 +2287,7 @@ func (s *Service) applyRuntimeMetaWith(ctx context.Context, meta ch.Meta, author
 			return ch.ErrStaleMeta
 		}
 	}
-	candidate := cloneMeta(meta)
-	selected, ok := s.metaCache.selectForApplyOwned(meta.ID, candidate, readStarted)
+	selected, usedFloor, ok := s.metaCache.selectForApplyReadOnly(meta.ID, meta, readStarted)
 	if !ok {
 		return ch.ErrStaleMeta
 	}
@@ -2299,6 +2298,10 @@ func (s *Service) applyRuntimeMetaWith(ctx context.Context, meta ch.Meta, author
 		// Keep the original authoritative candidate as provenance. A retained
 		// newer floor selected for runtime safety must not impersonate an exact
 		// refresh and reactivate an invalidated cache entry.
+		candidate := selected
+		if usedFloor {
+			candidate = meta
+		}
 		s.metaCache.installIfNewerNoReturn(candidate.ID, candidate, readStarted)
 	}
 	return nil
@@ -2400,6 +2403,24 @@ func (s *Service) resolveAppendMetaCached(ctx context.Context, id ch.ChannelID) 
 		return ch.Meta{}, false, false, nil
 	}
 	if meta, ok := s.metaCache.get(id); ok {
+		s.observeMetaCache("hit")
+		return meta, true, true, nil
+	}
+	if s.ensurer != nil || s.metaSource != nil {
+		s.observeMetaCache("miss")
+	}
+	meta, ok, err := s.resolveAppendMetaFresh(ctx, id)
+	if err != nil {
+		return meta, ok, false, err
+	}
+	return meta, ok, ok && cacheableAppendMeta(id, meta), nil
+}
+
+func (s *Service) resolveAppendMetaCachedReadOnly(ctx context.Context, id ch.ChannelID) (ch.Meta, bool, bool, error) {
+	if s == nil {
+		return ch.Meta{}, false, false, nil
+	}
+	if meta, ok := s.metaCache.getReadOnly(id); ok {
 		s.observeMetaCache("hit")
 		return meta, true, true, nil
 	}
