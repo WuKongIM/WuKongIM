@@ -251,7 +251,10 @@ type Node struct {
 	// maintenanceAdmissionMu linearizes restore maintenance transitions with
 	// ordinary Slot proposal enqueue, including forwarded requests.
 	maintenanceAdmissionMu sync.RWMutex
-	maintenance            atomic.Bool
+	// releaseWriteAdmissionFn caches maintenanceAdmissionMu.RUnlock once per
+	// Node so hot acquireWriteAdmission callers avoid a per-call method closure.
+	releaseWriteAdmissionFn func()
+	maintenance             atomic.Bool
 }
 
 // preferredLeaderIntentGeneration linearizes snapshot invalidation against
@@ -291,6 +294,7 @@ func New(cfg Config, opts ...Option) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	node.releaseWriteAdmissionFn = node.maintenanceAdmissionMu.RUnlock
 	node.presenceBoot = boot
 	for _, opt := range opts {
 		if opt != nil {

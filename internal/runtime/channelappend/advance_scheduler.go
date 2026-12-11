@@ -94,7 +94,7 @@ func (s *writerAdvanceScheduler) run() {
 		s.mu.Unlock()
 		s.notifyStateChange()
 
-		if err := s.pool.submit(func() { writer.advance() }); err != nil {
+		if err := s.pool.submit(writer.advanceCallback()); err != nil {
 			// The pool is stopped only after the writer drain and scheduler
 			// stop. Running inline is a final fail-safe that preserves accepted
 			// work if that lifecycle invariant is ever violated.

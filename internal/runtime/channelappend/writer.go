@@ -33,6 +33,9 @@ type channelWriter struct {
 	// commitRetryTurn lets the FIFO-selected writer attempt pool admission while
 	// all newer durable commits remain queued behind the contended gate.
 	commitRetryTurn bool
+	// advanceFn caches w.advance once per writer so writerAdvanceScheduler avoids
+	// allocating a closure per scheduled writer turn.
+	advanceFn func()
 }
 
 // submittedBatch is one admitted SubmitLocal call awaiting prepare+append.
@@ -71,10 +74,19 @@ type writerPorts struct {
 }
 
 func newChannelWriter(target AuthorityTarget, limits channelStateLimits) *channelWriter {
-	return &channelWriter{
+	w := &channelWriter{
 		key:   targetKey(target),
 		state: newChannelState(target, limits),
 	}
+	w.advanceFn = w.advance
+	return w
+}
+
+func (w *channelWriter) advanceCallback() func() {
+	if w.advanceFn != nil {
+		return w.advanceFn
+	}
+	return w.advance
 }
 
 // enqueue appends a batch to the inbox and reports whether the caller should

@@ -342,7 +342,7 @@ func (g *Group) SubmitLocal(ctx context.Context, target AuthorityTarget, items [
 	if sendtrace.Enabled() {
 		future.rpcReference, future.hasRPCReference = sendtrace.AppendRPCReferenceValueFrom(ctx)
 	}
-	future.setOnDone(shard.releaseAdmission)
+	future.setOnDone(shard.releaseAdmissionCallback())
 	writer := shard.getOrCreate(target)
 	if writer.enqueue(submittedBatch{target: target, items: copiedItems, future: future}) {
 		g.schedule(writer)

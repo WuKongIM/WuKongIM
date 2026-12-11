@@ -14,12 +14,17 @@ type shard struct {
 	admissionCapacity   int64
 	admissionUsed       atomic.Int64
 	writerIdleRetention time.Duration
-	mu                  sync.RWMutex
-	writers             map[string]*channelWriter
+	// releaseAdmissionFn caches s.releaseAdmission once per shard so hot
+	// SubmitLocal calls do not allocate a method-value closure per batch.
+	releaseAdmissionFn func()
+	mu                 sync.RWMutex
+	writers            map[string]*channelWriter
 }
 
 func newShard(limits channelStateLimits, admissionCapacity int64, writerIdleRetention time.Duration) *shard {
-	return &shard{limits: limits, admissionCapacity: admissionCapacity, writerIdleRetention: writerIdleRetention, writers: make(map[string]*channelWriter)}
+	s := &shard{limits: limits, admissionCapacity: admissionCapacity, writerIdleRetention: writerIdleRetention, writers: make(map[string]*channelWriter)}
+	s.releaseAdmissionFn = s.releaseAdmission
+	return s
 }
 
 func (s *shard) tryAcquireAdmission() bool {
@@ -42,6 +47,16 @@ func (s *shard) releaseAdmission() {
 		return
 	}
 	s.admissionUsed.Add(-1)
+}
+
+func (s *shard) releaseAdmissionCallback() func() {
+	if s == nil {
+		return nil
+	}
+	if s.releaseAdmissionFn != nil {
+		return s.releaseAdmissionFn
+	}
+	return s.releaseAdmission
 }
 
 // getOrCreate returns the writer for target's channel, creating it once.

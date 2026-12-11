@@ -10,9 +10,14 @@ import (
 	"github.com/panjf2000/ants/v2"
 )
 
+type workerTask struct {
+	fn     func()
+	onDone func()
+}
+
 // workerPool runs channel append work off the caller stack.
 type workerPool struct {
-	pool        *ants.Pool
+	pool        *ants.PoolWithFuncGeneric[workerTask]
 	nonblocking bool
 	// logicalInflight reserves non-blocking task capacity until the task body
 	// has returned. It excludes idle ants workers, whose Running count is not a
@@ -42,8 +47,10 @@ func newWorkerPoolWithAdmission(size int, nonblocking bool) *workerPool {
 	} else if size > maxWorkerPoolSize {
 		size = maxWorkerPoolSize
 	}
-	pool, err := ants.NewPool(
+	p := &workerPool{nonblocking: nonblocking}
+	pool, err := ants.NewPoolWithFuncGeneric(
 		size,
+		p.runTask,
 		ants.WithNonblocking(nonblocking),
 		ants.WithDisablePurge(true),
 		ants.WithPanicHandler(func(recovered any) {
@@ -53,7 +60,7 @@ func newWorkerPoolWithAdmission(size int, nonblocking bool) *workerPool {
 	if err != nil {
 		panic("channelappend: create worker pool: " + err.Error())
 	}
-	p := &workerPool{pool: pool, nonblocking: nonblocking}
+	p.pool = pool
 	unregister, err := goruntimeregistry.Default().RegisterPool(goruntimeregistry.TaskChannelAppendWorkerPool, p.poolStats)
 	if err != nil {
 		pool.Release()
@@ -61,6 +68,29 @@ func newWorkerPoolWithAdmission(size int, nonblocking bool) *workerPool {
 	}
 	p.unregisterPool = unregister
 	return p
+}
+
+func (p *workerPool) runTask(task workerTask) {
+	p.busy.Add(1)
+	if !p.nonblocking {
+		defer p.finishBusyTask()
+		if task.onDone != nil {
+			defer task.onDone()
+		}
+		task.fn()
+		return
+	}
+	defer func() {
+		p.finishBusyTask()
+		remaining := p.logicalInflight.Add(-1)
+		if remaining < 0 {
+			panic("channelappend: worker pool logical inflight underflow")
+		}
+		if task.onDone != nil {
+			task.onDone()
+		}
+	}()
+	task.fn()
 }
 
 // submit runs fn on a pooled goroutine. It blocks briefly if all workers are busy.
@@ -73,36 +103,16 @@ func (p *workerPool) submit(fn func()) error {
 // queue, so the capacity owner retries that tiny handoff window instead of
 // reporting a false overload to the durable retry scheduler.
 func (p *workerPool) submitWithCompletion(fn func(), onDone func()) error {
+	task := workerTask{fn: fn, onDone: onDone}
 	if !p.nonblocking {
-		return p.pool.Submit(func() {
-			p.busy.Add(1)
-			defer p.finishBusyTask()
-			if onDone != nil {
-				defer onDone()
-			}
-			fn()
-		})
+		return p.pool.Invoke(task)
 	}
 	if !p.tryAcquireLogicalCapacity() {
 		p.rejected.Add(1)
 		return ants.ErrPoolOverload
 	}
-	wrapped := func() {
-		p.busy.Add(1)
-		defer func() {
-			p.finishBusyTask()
-			remaining := p.logicalInflight.Add(-1)
-			if remaining < 0 {
-				panic("channelappend: worker pool logical inflight underflow")
-			}
-			if onDone != nil {
-				onDone()
-			}
-		}()
-		fn()
-	}
 	for {
-		err := p.pool.Submit(wrapped)
+		err := p.pool.Invoke(task)
 		if err == nil {
 			return nil
 		}

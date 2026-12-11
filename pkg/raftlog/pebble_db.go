@@ -40,6 +40,13 @@ type Options struct {
 	WriteBatchMaxItems int
 }
 
+// scopeMutationLock pairs a per-scope mutex with its pre-bound Unlock method
+// value so hot lockScopeMutation calls do not allocate a closure per Save.
+type scopeMutationLock struct {
+	mu       sync.Mutex
+	unlockFn func()
+}
+
 type DB struct {
 	db *pebble.DB
 	// storageEvents owns fixed-size disk/stall aggregates for this DB lifetime.
@@ -59,7 +66,7 @@ type DB struct {
 
 	// scopeMutationLocks serialize future per-scope snapshot/metadata mutations.
 	scopeMutationLocksMu sync.Mutex
-	scopeMutationLocks   map[Scope]*sync.Mutex
+	scopeMutationLocks   map[Scope]*scopeMutationLock
 	// snapshotLifecycleMu coordinates snapshot staging/finalization with GC scans.
 	snapshotLifecycleMu sync.Mutex
 	// activeSnapshotPaths counts temporary or final snapshot paths in use.
@@ -109,7 +116,7 @@ func Open(path string, opts Options) (*DB, error) {
 		snapshotStore:       newSnapshotStore(normalized.SnapshotPath, normalized.SnapshotChunkSize),
 		writeCh:             make(chan *writeRequest, defaultWriteChSize),
 		stateCache:          make(map[Scope]scopeWriteState),
-		scopeMutationLocks:  make(map[Scope]*sync.Mutex),
+		scopeMutationLocks:  make(map[Scope]*scopeMutationLock),
 		activeSnapshotPaths: make(map[string]int),
 		gcCtx:               gcCtx,
 		gcCancel:            gcCancel,
@@ -232,17 +239,18 @@ func (db *DB) startSnapshotGC() bool {
 func (db *DB) lockScopeMutation(scope Scope) func() {
 	db.scopeMutationLocksMu.Lock()
 	if db.scopeMutationLocks == nil {
-		db.scopeMutationLocks = make(map[Scope]*sync.Mutex)
+		db.scopeMutationLocks = make(map[Scope]*scopeMutationLock)
 	}
 	lock := db.scopeMutationLocks[scope]
 	if lock == nil {
-		lock = &sync.Mutex{}
+		lock = &scopeMutationLock{}
+		lock.unlockFn = lock.mu.Unlock
 		db.scopeMutationLocks[scope] = lock
 	}
 	db.scopeMutationLocksMu.Unlock()
 
-	lock.Lock()
-	return lock.Unlock
+	lock.mu.Lock()
+	return lock.unlockFn
 }
 
 func (db *DB) registerActiveSnapshotPath(path string) func() {

@@ -19,6 +19,11 @@ type quorumSubmitter interface {
 	SubmitCommit(context.Context, replication.Proposal, func(replication.Receipt, error)) error
 }
 
+// quorumReceiverSubmitter is the zero-closure CommitReceiver commit seam.
+type quorumReceiverSubmitter interface {
+	SubmitCommitReceiver(context.Context, replication.Proposal, replication.CommitReceiver) error
+}
+
 // deferredQuorumCommit binds the once-only completion state and embedded result
 // payload for one deferred quorum commit into a single allocation instead of
 // separate sync.Once, closure, and QuorumCommitResult heap allocations.
@@ -47,6 +52,12 @@ func (c *deferredQuorumCommit) finish(receipt replication.Receipt, err error) {
 	c.pool.sink.Complete(res)
 }
 
+// CompleteCommit implements replication.CommitReceiver so deferred commits
+// avoid allocating a per-commit method-value closure on SubmitCommit.
+func (c *deferredQuorumCommit) CompleteCommit(receipt replication.Receipt, err error) {
+	c.finish(receipt, err)
+}
+
 func (c *deferredQuorumCommit) submit(submitter quorumSubmitter) (err error) {
 	defer func() {
 		if value := recover(); value != nil {
@@ -55,6 +66,9 @@ func (c *deferredQuorumCommit) submit(submitter quorumSubmitter) (err error) {
 			err = nil
 		}
 	}()
+	if receiverSub, ok := submitter.(quorumReceiverSubmitter); ok {
+		return receiverSub.SubmitCommitReceiver(c.taskCtx, c.task.QuorumCommit.Proposal, c)
+	}
 	return submitter.SubmitCommit(c.taskCtx, c.task.QuorumCommit.Proposal, c.finish)
 }
 

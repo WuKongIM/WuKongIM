@@ -395,6 +395,9 @@ func (n *Node) acquireWriteAdmission() (func(), error) {
 	if err := n.enterWriteAdmission(); err != nil {
 		return nil, err
 	}
+	if fn := n.releaseWriteAdmissionFn; fn != nil {
+		return fn, nil
+	}
 	return n.maintenanceAdmissionMu.RUnlock, nil
 }
 

@@ -37,13 +37,30 @@ func acquireDurableRound() *durableRound {
 	if raw := durableRoundPool.Get(); raw != nil {
 		return raw.(*durableRound)
 	}
-	return &durableRound{}
+	r := &durableRound{}
+	r.cancelFn = r.cancel
+	return r
 }
 
 func recycleDurableRound(r *durableRound) {
-	*r = durableRound{}
+	cancelFn := r.cancelFn
+	*r = durableRound{cancelFn: cancelFn}
 	durableRoundPool.Put(r)
 }
+
+// detachedRoundContext mirrors context.WithoutCancel using a pointer receiver
+// embedded inside durableRound so Value(key) lookups (such as rpctrace.Copy)
+// forward directly to parent without boxing a 16-byte withoutCancelCtx value on
+// every lookup. Because Done() is nil, derived child contexts never attach to
+// parent cancellation.
+type detachedRoundContext struct {
+	parent context.Context
+}
+
+func (c *detachedRoundContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *detachedRoundContext) Done() <-chan struct{}       { return nil }
+func (c *detachedRoundContext) Err() error                  { return nil }
+func (c *detachedRoundContext) Value(key any) any           { return c.parent.Value(key) }
 
 // durableRound advances only on completion, cancellation or its single hedge
 // timer. Callers must retain bounded admission until the terminal callback returns.
@@ -53,6 +70,7 @@ type durableRound struct {
 	mu sync.Mutex
 	// ctx controls the caller result; workCtx keeps admitted writes independent.
 	ctx, workCtx          context.Context
+	detachedCtx           detachedRoundContext
 	local                 ch.NodeID
 	quorum                int
 	proposal              durableProposal
@@ -84,12 +102,14 @@ type durableRound struct {
 	poolable bool
 	// complete is published outside mu after every planned dispatch returns.
 	complete func(durableRoundResult, error)
-	// commitLog, commitState, commitAuthority, commitComplete avoid allocating
-	// a per-commit closure capturing durableProposal on quorumLog.SubmitCommit.
+	// commitLog, commitState, commitAuthority, commitComplete, commitReceiver
+	// avoid allocating a per-commit closure capturing durableProposal on
+	// quorumLog.SubmitCommit / SubmitCommitReceiver.
 	commitLog       *quorumLog
 	commitState     *quorumChannel
 	commitAuthority AuthorityID
 	commitComplete  func(Receipt, error)
+	commitReceiver  CommitReceiver
 	// proofs or (progress, proofAuthority), when set, receives every voter's
 	// exact durable proof, including late and trailing (deferred) writes that no
 	// longer affect the result.
@@ -102,20 +122,24 @@ type durableRound struct {
 	hedgeTimer     *hedgeTimer
 	hedgeTimerPool hedgeTimerProvider
 	stopCancel     func() bool
+	// cancelFn is pre-bound once per pooled durableRound (to r.cancel) so
+	// context.AfterFunc never allocates a per-round method value closure.
+	// Recycling is disabled whenever !stopCancel() or cancel() runs.
+	cancelFn func()
 }
 
 // startDurableRound returns after initial dispatch, transferring exactly one
 // terminal callback on nil error. Admission rejection invokes no callback.
 func startDurableRound(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, proofs durableProofSink, complete func(durableRoundResult, error)) error {
-	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, proofs, nil, AuthorityID{}, complete, nil, nil, nil)
+	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, proofs, nil, AuthorityID{}, complete, nil, nil, nil, nil)
 }
 
 func startDurableRoundWithProgress(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, progress *durableProgress, authority AuthorityID, complete func(durableRoundResult, error)) error {
-	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, nil, progress, authority, complete, nil, nil, nil)
+	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, nil, progress, authority, complete, nil, nil, nil, nil)
 }
 
-func startDurableRoundForCommit(ctx context.Context, log *quorumLog, state *quorumChannel, authority AuthorityID, voters []ch.NodeID, quorum int, proposal durableProposal, complete func(Receipt, error)) error {
-	return startDurableRoundInternal(ctx, log.cfg.Local, voters, quorum, proposal, log.cfg.Durability, nil, &state.progress, authority, nil, log, state, complete)
+func startDurableRoundForCommit(ctx context.Context, log *quorumLog, state *quorumChannel, authority AuthorityID, voters []ch.NodeID, quorum int, proposal durableProposal, complete func(Receipt, error), receiver CommitReceiver) error {
+	return startDurableRoundInternal(ctx, log.cfg.Local, voters, quorum, proposal, log.cfg.Durability, nil, &state.progress, authority, nil, log, state, complete, receiver)
 }
 
 func startDurableRoundInternal(
@@ -132,8 +156,9 @@ func startDurableRoundInternal(
 	commitLog *quorumLog,
 	commitState *quorumChannel,
 	commitComplete func(Receipt, error),
+	commitReceiver CommitReceiver,
 ) error {
-	hasCommitTarget := commitLog != nil && commitState != nil && commitComplete != nil
+	hasCommitTarget := commitLog != nil && commitState != nil && (commitComplete != nil || commitReceiver != nil)
 	if ctx == nil || dispatcher == nil || (complete == nil && !hasCommitTarget) || local == 0 || quorum <= 0 || len(voters) == 0 || quorum > len(voters) {
 		return ch.ErrInvalidConfig
 	}
@@ -141,18 +166,18 @@ func startDurableRoundInternal(
 		return err
 	}
 	var (
-		votersBuf    [inlineRoundVoters]ch.NodeID
-		voterCount   uint8
-		followersBuf [inlineRoundFollowers]ch.NodeID
-		followers    []ch.NodeID
-		completed    map[ch.NodeID]bool
-		seenLocal    bool
+		votersBuf     [inlineRoundVoters]ch.NodeID
+		voterCount    uint8
+		followersBuf  [inlineRoundFollowers]ch.NodeID
+		followerCount int
+		heapFollowers []ch.NodeID
+		completed     map[ch.NodeID]bool
+		seenLocal     bool
 	)
 	if len(voters) <= inlineRoundVoters {
-		if len(voters)-1 <= inlineRoundFollowers {
-			followers = followersBuf[:0]
-		} else {
-			followers = make([]ch.NodeID, 0, len(voters)-1)
+		useInlineFollowers := len(voters)-1 <= inlineRoundFollowers
+		if !useInlineFollowers {
+			heapFollowers = make([]ch.NodeID, 0, len(voters)-1)
 		}
 		for i, v := range voters {
 			if v == 0 {
@@ -166,14 +191,17 @@ func startDurableRoundInternal(
 			votersBuf[i] = v
 			if v == local {
 				seenLocal = true
+			} else if useInlineFollowers {
+				followersBuf[followerCount] = v
+				followerCount++
 			} else {
-				followers = append(followers, v)
+				heapFollowers = append(heapFollowers, v)
 			}
 		}
 		voterCount = uint8(len(voters))
 	} else {
 		seen := make(map[ch.NodeID]bool, len(voters))
-		followers = make([]ch.NodeID, 0, len(voters)-1)
+		heapFollowers = make([]ch.NodeID, 0, len(voters)-1)
 		for _, v := range voters {
 			if v == 0 || seen[v] {
 				return ch.ErrInvalidConfig
@@ -182,7 +210,7 @@ func startDurableRoundInternal(
 			if v == local {
 				seenLocal = true
 			} else {
-				followers = append(followers, v)
+				heapFollowers = append(heapFollowers, v)
 			}
 		}
 		completed = make(map[ch.NodeID]bool, len(voters))
@@ -190,26 +218,41 @@ func startDurableRoundInternal(
 	if !seenLocal {
 		return ch.ErrInvalidConfig
 	}
-	if len(followers) > 1 {
-		start := preferredFollowerIndex(proposal.channelKey, len(followers))
-		if start > 0 {
-			if len(followers) == 2 {
-				followers[0], followers[1] = followers[1], followers[0]
-			} else {
-				slices.Reverse(followers[:start])
-				slices.Reverse(followers[start:])
-				slices.Reverse(followers)
+	if heapFollowers == nil {
+		if followerCount > 1 {
+			start := preferredFollowerIndex(proposal.channelKey, followerCount)
+			if start > 0 {
+				if followerCount == 2 {
+					followersBuf[0], followersBuf[1] = followersBuf[1], followersBuf[0]
+				} else {
+					s := followersBuf[:followerCount]
+					slices.Reverse(s[:start])
+					slices.Reverse(s[start:])
+					slices.Reverse(s)
+				}
 			}
 		}
-	}
-	workCtx := ctx
-	if ctx.Done() != nil {
-		workCtx = context.WithoutCancel(ctx)
+	} else if len(heapFollowers) > 1 {
+		start := preferredFollowerIndex(proposal.channelKey, len(heapFollowers))
+		if start > 0 {
+			if len(heapFollowers) == 2 {
+				heapFollowers[0], heapFollowers[1] = heapFollowers[1], heapFollowers[0]
+			} else {
+				slices.Reverse(heapFollowers[:start])
+				slices.Reverse(heapFollowers[start:])
+				slices.Reverse(heapFollowers)
+			}
+		}
 	}
 	_, hasPtrDisp := dispatcher.(proposalPtrDurabilityDispatcher)
 	r := acquireDurableRound()
 	r.ctx = ctx
-	r.workCtx = workCtx
+	if ctx.Done() != nil {
+		r.detachedCtx.parent = ctx
+		r.workCtx = &r.detachedCtx
+	} else {
+		r.workCtx = ctx
+	}
 	r.local = local
 	r.quorum = quorum
 	r.proposal = proposal.freeze()
@@ -226,14 +269,15 @@ func startDurableRoundInternal(
 	r.commitState = commitState
 	r.commitAuthority = proofAuthority
 	r.commitComplete = commitComplete
+	r.commitReceiver = commitReceiver
 	r.proofs = proofs
 	r.progress = progress
 	r.proofAuthority = proofAuthority
-	if len(followers) <= inlineRoundFollowers {
-		copy(r.followersBuf[:], followers)
-		r.followers = r.followersBuf[:len(followers)]
+	if heapFollowers == nil {
+		r.followersBuf = followersBuf
+		r.followers = r.followersBuf[:followerCount]
 	} else {
-		r.followers = followers
+		r.followers = heapFollowers
 	}
 	var initialWritesBuf [4]roundWrite
 	writes := initialWritesBuf[:0]
@@ -247,7 +291,7 @@ func startDurableRoundInternal(
 	var hedgeNow bool
 	if !r.terminal {
 		if ctx.Done() != nil {
-			r.stopCancel = context.AfterFunc(ctx, r.cancel)
+			r.stopCancel = context.AfterFunc(ctx, r.cancelFn)
 		}
 		if h, ok := dispatcher.(hedgedReplicaDispatcher); ok && !r.hedgeStopped && r.nextFollower < len(r.followers) {
 			if delay := h.replicaHedgeDelay(); delay > 0 {
@@ -309,7 +353,11 @@ func (r *durableRound) deliverTerminal(deliver bool, completeFn func(durableRoun
 		r.commitState.inflight = false
 		r.commitState.mu.Unlock()
 		decisionPhase.End(rpctrace.ResultFor(err))
-		r.commitComplete(receipt, err)
+		if r.commitReceiver != nil {
+			r.commitReceiver.CompleteCommit(receipt, err)
+		} else {
+			r.commitComplete(receipt, err)
+		}
 	}
 }
 

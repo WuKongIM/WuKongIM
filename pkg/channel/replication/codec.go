@@ -90,8 +90,19 @@ func releaseExchangeDecodeScratch(s *exchangeDecodeScratch) {
 }
 
 type recordSlabArena struct {
-	buf  []ch.Record
-	hint int
+	backing []ch.Record
+	buf     []ch.Record
+	used    int
+	hint    int
+}
+
+func (a *recordSlabArena) init(dst []ch.Record, hint int) {
+	a.hint = hint
+	if cap(dst) > 0 {
+		a.backing = dst[:cap(dst)]
+		a.buf = a.backing
+		a.used = 0
+	}
 }
 
 func (a *recordSlabArena) alloc(n int) []ch.Record {
@@ -104,10 +115,31 @@ func (a *recordSlabArena) alloc(n int) []ch.Record {
 			size = n
 		}
 		a.buf = make([]ch.Record, size)
+		if cap(a.buf) > cap(a.backing) {
+			a.backing = a.buf
+			a.used = 0
+		}
 	}
 	out := a.buf[:n:n]
 	a.buf = a.buf[n:]
+	if len(a.backing) > 0 && cap(out) > 0 {
+		// Track high-water prefix on a.backing so callers clear every written
+		// element before returning the backing slice to a scratch pool.
+		if consumed := len(a.backing) - len(a.buf); consumed > a.used && consumed <= len(a.backing) {
+			a.used = consumed
+		}
+	}
 	return out
+}
+
+func (a *recordSlabArena) usedBacking() []ch.Record {
+	if len(a.backing) == 0 {
+		return nil
+	}
+	if a.used > len(a.backing) {
+		return a.backing
+	}
+	return a.backing[:a.used]
 }
 
 // EstimateExchangeBatchSize returns a tight initial byte capacity estimate for
@@ -202,27 +234,42 @@ func DecodeExchangeBatch(data []byte) (ExchangeBatch, error) {
 // DecodeExchangeBatchInto decodes one bounded peer request batch into optional
 // caller-owned scratch slices for items and replicate requests.
 func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []ReplicateRequest) (ExchangeBatch, []ReplicateRequest, error) {
+	batch, reqs, _, err := decodeExchangeBatchInto(data, itemsDst, reqsDst, nil, false)
+	return batch, reqs, err
+}
+
+// DecodeExchangeBatchBorrowedInto decodes one bounded peer request batch into
+// caller-owned scratch slices (including recordsDst) while borrowing payload
+// and publication-metadata slices directly from data using capacity-isolated
+// three-index sub-slices (data[start:end:end]). Callers MUST ensure data and
+// recordsDst outlive synchronous consumption and that downstream handlers never
+// retain decoded payload or record slices past return.
+func DecodeExchangeBatchBorrowedInto(data []byte, itemsDst []ExchangeItem, reqsDst []ReplicateRequest, recordsDst []ch.Record) (ExchangeBatch, []ReplicateRequest, []ch.Record, error) {
+	return decodeExchangeBatchInto(data, itemsDst, reqsDst, recordsDst, true)
+}
+
+func decodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []ReplicateRequest, recordsDst []ch.Record, borrowRawBytes bool) (ExchangeBatch, []ReplicateRequest, []ch.Record, error) {
 	if len(data) == 0 || len(data) > MaxExchangeBatchBytes {
-		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
+		return ExchangeBatch{}, reqsDst, recordsDst[:0], errInvalidExchangeFrame
 	}
 	scratch := acquireExchangeDecodeScratch()
 	defer releaseExchangeDecodeScratch(scratch)
 
-	c := exchangeCursor{data: data, scratch: scratch}
+	c := exchangeCursor{data: data, scratch: scratch, borrowRawBytes: borrowRawBytes}
 	version, ok := c.uvarint()
 	if !ok || version != uint64(ExchangeVersion) {
-		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
+		return ExchangeBatch{}, reqsDst, recordsDst[:0], errInvalidExchangeFrame
 	}
 	priorityByte, ok := c.byte()
 	priority := ExchangePriority(priorityByte)
 	if !ok || !priority.Valid() {
-		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
+		return ExchangeBatch{}, reqsDst, recordsDst[:0], errInvalidExchangeFrame
 	}
 	count, ok := c.count(MaxExchangeBatchItems)
 	if !ok || count == 0 {
-		return ExchangeBatch{}, reqsDst, errInvalidExchangeFrame
+		return ExchangeBatch{}, reqsDst, recordsDst[:0], errInvalidExchangeFrame
 	}
-	c.recArena.hint = count
+	c.recArena.init(recordsDst, count)
 	var items []ExchangeItem
 	if cap(itemsDst) >= count {
 		items = itemsDst[:count]
@@ -241,7 +288,7 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 		requestID, valid := c.uvarint()
 		kind, validKind := c.byte()
 		if !valid || !validKind || requestID == 0 {
-			return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+			return ExchangeBatch{}, reqs, c.recArena.usedBacking(), errInvalidExchangeFrame
 		}
 		item := ExchangeItem{RequestID: requestID, Kind: ExchangeKind(kind)}
 		switch kind {
@@ -265,13 +312,13 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 				valid = valid && okWriter && req.Writer != (AuthorityID{})
 			}
 			if !valid {
-				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+				return ExchangeBatch{}, reqs, c.recArena.usedBacking(), errInvalidExchangeFrame
 			}
 			item.Replicate = req
 			if item.Kind != ExchangeReplicate {
 				nonce, ok := c.uvarint()
 				if priority != ExchangePriorityForeground || !ok || nonce == 0 {
-					return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+					return ExchangeBatch{}, reqs, c.recArena.usedBacking(), errInvalidExchangeFrame
 				}
 				item.FundingNonce = nonce
 			}
@@ -284,23 +331,23 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 				valid = valid && okPromise && req.Promise != (AuthorityID{})
 			}
 			if priority != ExchangePriorityForeground || !valid {
-				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+				return ExchangeBatch{}, reqs, c.recArena.usedBacking(), errInvalidExchangeFrame
 			}
 			item.Probe = req
 		case ExchangeFetch:
 			req := new(FetchRequest)
 			valid := c.decodeFetchRequestInto(req)
 			if priority != ExchangePriorityForeground || !valid {
-				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+				return ExchangeBatch{}, reqs, c.recArena.usedBacking(), errInvalidExchangeFrame
 			}
 			item.Fetch = req
 		default:
-			return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+			return ExchangeBatch{}, reqs, c.recArena.usedBacking(), errInvalidExchangeFrame
 		}
 		batch.Items[index] = item
 	}
 	if c.offset != len(data) {
-		return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+		return ExchangeBatch{}, reqs, c.recArena.usedBacking(), errInvalidExchangeFrame
 	}
 	c.materialize()
 	for index := range batch.Items {
@@ -308,19 +355,19 @@ func DecodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 		switch item.Kind {
 		case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
 			if !item.Replicate.Valid() {
-				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+				return ExchangeBatch{}, reqs, c.recArena.usedBacking(), errInvalidExchangeFrame
 			}
 		case ExchangeProbe:
 			if !item.Probe.Valid() {
-				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+				return ExchangeBatch{}, reqs, c.recArena.usedBacking(), errInvalidExchangeFrame
 			}
 		case ExchangeFetch:
 			if !item.Fetch.Valid() {
-				return ExchangeBatch{}, reqs, errInvalidExchangeFrame
+				return ExchangeBatch{}, reqs, c.recArena.usedBacking(), errInvalidExchangeFrame
 			}
 		}
 	}
-	return batch, reqs, nil
+	return batch, reqs, c.recArena.usedBacking(), nil
 }
 
 // EstimateExchangeBatchResultSize returns a tight encoded byte-length estimate
@@ -659,12 +706,13 @@ func appendCodecSliceCount(dst []byte, count int, isNil bool) []byte {
 }
 
 type exchangeCursor struct {
-	data          []byte
-	offset        int
-	scratch       *exchangeDecodeScratch
-	recArena      recordSlabArena
-	totalStrBytes int
-	totalRawBytes int
+	data           []byte
+	offset         int
+	scratch        *exchangeDecodeScratch
+	recArena       recordSlabArena
+	totalStrBytes  int
+	totalRawBytes  int
+	borrowRawBytes bool
 }
 
 func (c *exchangeCursor) uvarint() (uint64, bool) {
@@ -825,13 +873,19 @@ func (c *exchangeCursor) materialize() {
 		}
 	}
 	if patches := c.scratch.bytesPatches; len(patches) > 0 {
-		buf := make([]byte, c.totalRawBytes)
-		pos := 0
-		for _, p := range patches {
-			n := p.end - p.start
-			copy(buf[pos:pos+n], c.data[p.start:p.end])
-			*p.dst = buf[pos : pos+n : pos+n]
-			pos += n
+		if c.borrowRawBytes {
+			for _, p := range patches {
+				*p.dst = c.data[p.start:p.end:p.end]
+			}
+		} else {
+			buf := make([]byte, c.totalRawBytes)
+			pos := 0
+			for _, p := range patches {
+				n := p.end - p.start
+				copy(buf[pos:pos+n], c.data[p.start:p.end])
+				*p.dst = buf[pos : pos+n : pos+n]
+				pos += n
+			}
 		}
 	}
 }

@@ -132,7 +132,7 @@ func runDurableRoundInternal(ctx context.Context, local ch.NodeID, voters []ch.N
 		err    error
 	}
 	done := make(chan completion, 1)
-	if err := startDurableRoundInternal(ctx, local, voters, writeQuorum, proposal, dispatcher, proofs, progress, authority, func(result durableRoundResult, err error) { done <- completion{result, err} }, nil, nil, nil); err != nil {
+	if err := startDurableRoundInternal(ctx, local, voters, writeQuorum, proposal, dispatcher, proofs, progress, authority, func(result durableRoundResult, err error) { done <- completion{result, err} }, nil, nil, nil, nil); err != nil {
 		result := durableRoundResult{}
 		if ctx != nil && ctx.Err() != nil && err == ctx.Err() {
 			result.outcome = ch.AppendOutcomeDefinitelyNotWritten

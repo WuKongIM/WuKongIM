@@ -820,6 +820,14 @@ func hasPublicationMetadata(records []ch.Record) bool {
 	return false
 }
 
+// SupportsBorrowedSyncPayloads reports that MessageDBFactory synchronously
+// serializes record Payload and PublicationMetadata bytes into durable storage
+// write batches before returning from AppendLeaderBatchInto, AppendLeader, or
+// PrepareMQTTStorage and never retains caller-owned payload or record slices.
+func (f *MessageDBFactory) SupportsBorrowedSyncPayloads() bool {
+	return f != nil
+}
+
 // AppendLeaderBatchInto appends leader records for multiple channels into
 // resultsDst when it has sufficient capacity, routing native records directly
 // through structured AppendMessageRecord entries without intermediate binary

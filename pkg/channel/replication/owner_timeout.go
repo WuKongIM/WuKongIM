@@ -11,6 +11,10 @@ const (
 	ownerTimeoutActive   uint32 = 0
 	ownerTimeoutCanceled uint32 = 1
 	ownerTimeoutExpired  uint32 = 2
+
+	ownerTimeoutUnarmed uint32 = 0
+	ownerTimeoutArming  uint32 = 1
+	ownerTimeoutReady   uint32 = 2
 )
 
 var closedOwnerTimeoutDone = func() chan struct{} {
@@ -66,31 +70,29 @@ func (pt *ownerTimeoutTimer) fire() {
 	}
 }
 
-// ownerTimeoutArmed holds the lazily allocated Done() channel, timer handle,
-// and intrusive owner-cancel list pointers for an ownerTimeoutContext whose
-// Done() channel was observed.
-type ownerTimeoutArmed struct {
-	ownerCtx *ownerTimeoutContext
+// ownerTimeoutContext implements context.Context for one bounded peer-exchange
+// or local-durability batch under a shared long-lived owner context. Armed
+// synchronization, channel, timer, and intrusive list fields are embedded
+// inline because every hot peer-exchange and local-durability call observes
+// Done(), eliminating a second heap allocation per call. Instances remain
+// unpooled so retained contexts stay memory-safe after cancel.
+type ownerTimeoutContext struct {
+	pool     *ownerTimeoutPool
+	deadline time.Time
+	state    atomic.Uint32
+	// armedState pairs with state via Dekker ordering so cancel()/terminate()
+	// avoids locking mu or pool.mu when Done() was never observed.
+	armedState atomic.Uint32
 
 	// inList, prev, and next are protected by pool.mu.
 	inList bool
-	prev   *ownerTimeoutArmed
-	next   *ownerTimeoutArmed
+	prev   *ownerTimeoutContext
+	next   *ownerTimeoutContext
 
 	mu     sync.Mutex
 	done   chan struct{}
 	closed bool
 	timer  *ownerTimeoutTimer
-}
-
-// ownerTimeoutContext implements context.Context for one bounded peer-exchange
-// or local-durability batch under a shared long-lived owner context. Instances
-// are never pooled so retained contexts remain memory-safe after cancel.
-type ownerTimeoutContext struct {
-	pool     *ownerTimeoutPool
-	deadline time.Time
-	armed    atomic.Pointer[ownerTimeoutArmed]
-	state    atomic.Uint32
 }
 
 // ownerTimeoutPool amortizes timer allocations and avoids parent cancelCtx
@@ -108,8 +110,8 @@ type ownerTimeoutPool struct {
 	ownerCanceled bool
 	closed        bool
 	timers        []*ownerTimeoutTimer
-	head          *ownerTimeoutArmed
-	tail          *ownerTimeoutArmed
+	head          *ownerTimeoutContext
+	tail          *ownerTimeoutContext
 }
 
 func newOwnerTimeoutPool(ownerCtx context.Context, maxTimers int) *ownerTimeoutPool {
@@ -151,7 +153,7 @@ func (p *ownerTimeoutPool) cancelOwner() {
 	for cur := head; cur != nil; {
 		next := cur.next
 		cur.next = nil
-		cur.ownerCtx.terminate(ownerTimeoutCanceled)
+		cur.terminate(ownerTimeoutCanceled)
 		cur = next
 	}
 }
@@ -190,19 +192,19 @@ func (p *ownerTimeoutPool) acquire(timeout time.Duration) *ownerTimeoutContext {
 	return c
 }
 
-func (p *ownerTimeoutPool) attachAndPopTimerLocked(arm *ownerTimeoutArmed) (*ownerTimeoutTimer, bool) {
+func (p *ownerTimeoutPool) attachAndPopTimerLocked(c *ownerTimeoutContext) (*ownerTimeoutTimer, bool) {
 	if p.ownerCanceled {
 		return nil, false
 	}
-	arm.prev = p.tail
-	arm.next = nil
+	c.prev = p.tail
+	c.next = nil
 	if p.tail != nil {
-		p.tail.next = arm
+		p.tail.next = c
 	} else {
-		p.head = arm
+		p.head = c
 	}
-	p.tail = arm
-	arm.inList = true
+	p.tail = c
+	c.inList = true
 	var pt *ownerTimeoutTimer
 	if n := len(p.timers); n > 0 {
 		pt = p.timers[n-1]
@@ -212,23 +214,23 @@ func (p *ownerTimeoutPool) attachAndPopTimerLocked(arm *ownerTimeoutArmed) (*own
 	return pt, true
 }
 
-func (p *ownerTimeoutPool) detachLocked(arm *ownerTimeoutArmed) {
-	if !arm.inList {
+func (p *ownerTimeoutPool) detachLocked(c *ownerTimeoutContext) {
+	if !c.inList {
 		return
 	}
-	if arm.prev != nil {
-		arm.prev.next = arm.next
+	if c.prev != nil {
+		c.prev.next = c.next
 	} else {
-		p.head = arm.next
+		p.head = c.next
 	}
-	if arm.next != nil {
-		arm.next.prev = arm.prev
+	if c.next != nil {
+		c.next.prev = c.prev
 	} else {
-		p.tail = arm.prev
+		p.tail = c.prev
 	}
-	arm.prev = nil
-	arm.next = nil
-	arm.inList = false
+	c.prev = nil
+	c.next = nil
+	c.inList = false
 }
 
 func (p *ownerTimeoutPool) releaseTimer(pt *ownerTimeoutTimer) {
@@ -291,8 +293,8 @@ func (c *ownerTimeoutContext) Done() <-chan struct{} {
 	if c.state.Load() != ownerTimeoutActive {
 		return closedOwnerTimeoutDone
 	}
-	if arm := c.armed.Load(); arm != nil {
-		return arm.done
+	if c.armedState.Load() == ownerTimeoutReady {
+		return c.done
 	}
 	if c.pool.ownerCanceledAtomic.Load() || c.pool.ownerCtx.Err() != nil {
 		c.state.CompareAndSwap(ownerTimeoutActive, ownerTimeoutCanceled)
@@ -303,52 +305,44 @@ func (c *ownerTimeoutContext) Done() <-chan struct{} {
 		c.state.CompareAndSwap(ownerTimeoutActive, ownerTimeoutExpired)
 		return closedOwnerTimeoutDone
 	}
-	arm := &ownerTimeoutArmed{
-		ownerCtx: c,
-		done:     make(chan struct{}),
+	c.mu.Lock()
+	if c.done != nil {
+		ch := c.done
+		c.mu.Unlock()
+		return ch
 	}
-	if !c.armed.CompareAndSwap(nil, arm) {
-		return c.armed.Load().done
-	}
-	// Dekker check: if cancel()/terminate() ran before storing arm, close now
-	// without touching pool list or timer.
+	// Dekker check: publish arming before reading state, while terminate()
+	// updates state before reading armedState.
+	c.armedState.Store(ownerTimeoutArming)
 	if c.state.Load() != ownerTimeoutActive {
-		arm.mu.Lock()
-		if !arm.closed {
-			arm.closed = true
-			close(arm.done)
-		}
-		arm.mu.Unlock()
-		return arm.done
+		c.done = closedOwnerTimeoutDone
+		c.closed = true
+		c.armedState.Store(ownerTimeoutReady)
+		c.mu.Unlock()
+		return closedOwnerTimeoutDone
 	}
-
 	p := c.pool
-	arm.mu.Lock()
-	if arm.closed || c.state.Load() != ownerTimeoutActive {
-		if !arm.closed {
-			arm.closed = true
-			close(arm.done)
-		}
-		arm.mu.Unlock()
-		return arm.done
-	}
 	p.mu.Lock()
-	pt, ok := p.attachAndPopTimerLocked(arm)
+	pt, ok := p.attachAndPopTimerLocked(c)
 	p.mu.Unlock()
 	if !ok {
 		c.state.CompareAndSwap(ownerTimeoutActive, ownerTimeoutCanceled)
-		arm.closed = true
-		close(arm.done)
-		arm.mu.Unlock()
-		return arm.done
+		c.done = closedOwnerTimeoutDone
+		c.closed = true
+		c.armedState.Store(ownerTimeoutReady)
+		c.mu.Unlock()
+		return closedOwnerTimeoutDone
 	}
 	if pt == nil {
 		pt = &ownerTimeoutTimer{}
 	}
-	arm.timer = pt
+	done := make(chan struct{})
+	c.done = done
+	c.timer = pt
 	pt.arm(c, remaining)
-	arm.mu.Unlock()
-	return arm.done
+	c.armedState.Store(ownerTimeoutReady)
+	c.mu.Unlock()
+	return done
 }
 
 func (c *ownerTimeoutContext) cancel() {
@@ -357,22 +351,21 @@ func (c *ownerTimeoutContext) cancel() {
 
 func (c *ownerTimeoutContext) terminate(next uint32) {
 	c.state.CompareAndSwap(ownerTimeoutActive, next)
-	arm := c.armed.Load()
-	if arm == nil {
+	if c.armedState.Load() == ownerTimeoutUnarmed {
 		return
 	}
-	arm.mu.Lock()
-	pt := arm.timer
-	arm.timer = nil
-	if !arm.closed {
-		arm.closed = true
-		close(arm.done)
+	c.mu.Lock()
+	pt := c.timer
+	c.timer = nil
+	if !c.closed && c.done != nil {
+		c.closed = true
+		close(c.done)
 	}
-	arm.mu.Unlock()
+	c.mu.Unlock()
 
 	p := c.pool
 	p.mu.Lock()
-	p.detachLocked(arm)
+	p.detachLocked(c)
 	p.mu.Unlock()
 
 	if pt != nil {

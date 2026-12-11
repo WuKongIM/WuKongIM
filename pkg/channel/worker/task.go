@@ -302,12 +302,14 @@ func runQuorumCommit(ctx context.Context, deps Deps, t Task) Result {
 	return Result{Kind: t.Kind, Fence: t.Fence, Err: err, QuorumCommit: &QuorumCommitResult{Receipt: receipt}, AppendObservation: rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelReactorComplete)}
 }
 
+func noopTaskCancel() {}
+
 func taskContext(parent context.Context, task context.Context) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
 	}
 	if task == nil || task.Done() == nil {
-		return parent, func() {}
+		return parent, noopTaskCancel
 	}
 	ctx, cancel := context.WithCancelCause(parent)
 	cancelTask := func() {

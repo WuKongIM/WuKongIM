@@ -73,5 +73,17 @@ func (g *QuorumExchangeGateway) supportsBorrowedExchange() bool {
 	return ok
 }
 
+func (g *QuorumExchangeGateway) supportsBorrowedPayload() bool {
+	if g == nil {
+		return false
+	}
+	target := g.current.Load()
+	if target == nil || target.server == nil {
+		return false
+	}
+	capable, ok := target.server.(quorumExchangeBorrowedPayloadServer)
+	return ok && capable.SupportsBorrowedPayload()
+}
+
 var _ QuorumExchangeServer = (*QuorumExchangeGateway)(nil)
 var _ quorumExchangeServerInto = (*QuorumExchangeGateway)(nil)

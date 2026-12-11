@@ -427,6 +427,12 @@ func (l *quorumLog) commitLocked(ctx context.Context, state *quorumChannel, prop
 	return receipt, err
 }
 
+// CommitReceiver receives the single terminal outcome of an asynchronous
+// durable quorum commit without allocating a per-commit callback closure.
+type CommitReceiver interface {
+	CompleteCommit(Receipt, error)
+}
+
 // SubmitCommit starts the same protocol as Commit without holding the caller
 // until durability. A nil return transfers exactly one complete callback,
 // possibly inline; an error transfers none. The Channel sequencer stays owned
@@ -435,7 +441,24 @@ func (l *quorumLog) commitLocked(ctx context.Context, state *quorumChannel, prop
 // not synchronously wait for an operation requiring a subsequent peer completion
 // on that Channel; return control to its existing owner before such a wait.
 func (l *quorumLog) SubmitCommit(ctx context.Context, proposal Proposal, complete func(Receipt, error)) error {
-	if complete == nil || !l.validProposal(ctx, proposal) {
+	if complete == nil {
+		return ch.ErrInvalidConfig
+	}
+	return l.submitCommitCore(ctx, proposal, complete, nil)
+}
+
+// SubmitCommitReceiver starts one asynchronous durable quorum commit and
+// delivers its single terminal outcome to receiver.CompleteCommit, avoiding
+// method-value closure allocation on the hot write path.
+func (l *quorumLog) SubmitCommitReceiver(ctx context.Context, proposal Proposal, receiver CommitReceiver) error {
+	if receiver == nil {
+		return ch.ErrInvalidConfig
+	}
+	return l.submitCommitCore(ctx, proposal, nil, receiver)
+}
+
+func (l *quorumLog) submitCommitCore(ctx context.Context, proposal Proposal, complete func(Receipt, error), receiver CommitReceiver) error {
+	if !l.validProposal(ctx, proposal) {
 		return ch.ErrInvalidConfig
 	}
 	if err := ctx.Err(); err != nil {
@@ -453,7 +476,11 @@ func (l *quorumLog) SubmitCommit(ctx context.Context, proposal Proposal, complet
 	}
 	if done {
 		state.mu.Unlock()
-		complete(receipt, nil)
+		if receiver != nil {
+			receiver.CompleteCommit(receipt, nil)
+		} else {
+			complete(receipt, nil)
+		}
 		return nil
 	}
 	authorityID := state.authority.ID
@@ -461,7 +488,7 @@ func (l *quorumLog) SubmitCommit(ctx context.Context, proposal Proposal, complet
 	writeQuorum := state.authority.WriteQuorum
 	state.inflight = true
 	state.mu.Unlock()
-	err = startDurableRoundForCommit(ctx, l, state, authorityID, voters, writeQuorum, round, complete)
+	err = startDurableRoundForCommit(ctx, l, state, authorityID, voters, writeQuorum, round, complete, receiver)
 	if err != nil {
 		state.mu.Lock()
 		state.inflight = false
