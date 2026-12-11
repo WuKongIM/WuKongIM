@@ -197,8 +197,21 @@ func (q *appendQueue) popBatch(batchOpID ch.OpID, state *machine.ChannelState) a
 // proposal. If a prior batch threshold triggered the flush, the remaining
 // requests stay immediately due so the per-Channel sequencer can drain them.
 func (q *appendQueue) popProposal(batchOpID ch.OpID, state *machine.ChannelState, now time.Time) appendBatch {
+	var batch appendBatch
+	var single [1]appendRequest
+	if q.popProposalInto(&batch, &single, batchOpID, state, now) {
+		batch.requests = []appendRequest{single[0]}
+	}
+	return batch
+}
+
+// popProposalInto pops one caller request directly into caller-owned storage
+// (dst and reqBuf) so steady-state quorum flushes avoid heap slice allocations.
+func (q *appendQueue) popProposalInto(dst *appendBatch, reqBuf *[1]appendRequest, batchOpID ch.OpID, state *machine.ChannelState, now time.Time) bool {
+	*dst = appendBatch{batchOpID: batchOpID, fence: appendQueueFence(batchOpID, state)}
 	if q == nil || len(q.pending) == 0 {
-		return appendBatch{batchOpID: batchOpID, fence: appendQueueFence(batchOpID, state)}
+		reqBuf[0] = appendRequest{}
+		return false
 	}
 	request := q.pending[0]
 	if len(q.pending) == 1 {
@@ -219,12 +232,10 @@ func (q *appendQueue) popProposal(batchOpID ch.OpID, state *machine.ChannelState
 	if len(q.pending) > 0 {
 		q.flushDue = now
 	}
-	return appendBatch{
-		batchOpID: batchOpID,
-		fence:     appendQueueFence(batchOpID, state),
-		requests:  []appendRequest{request},
-		records:   append([]ch.Record(nil), request.records...),
-	}
+	reqBuf[0] = request
+	dst.requests = reqBuf[:1]
+	dst.records = request.records
+	return true
 }
 
 func (q *appendQueue) restoreFront(batch appendBatch) {

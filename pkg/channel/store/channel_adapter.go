@@ -760,8 +760,8 @@ func (f *MessageDBFactory) AppendLeaderBatch(ctx context.Context, items []Append
 const maxPooledLeaderBatchCap = 64
 
 type appendLeaderBatchScratch struct {
-	dbItems    []messagedb.AppendBatchItem
-	acquired   []batchAcquiredStore
+	keyItems   []messagedb.AppendBatchKeyItem
+	itemIndex  []int
 	msgRecords []messagedb.AppendMessageRecord
 	dbResults  []messagedb.AppendBatchResult
 }
@@ -769,8 +769,8 @@ type appendLeaderBatchScratch struct {
 var appendLeaderBatchScratchPool = sync.Pool{
 	New: func() any {
 		return &appendLeaderBatchScratch{
-			dbItems:    make([]messagedb.AppendBatchItem, 0, 8),
-			acquired:   make([]batchAcquiredStore, 0, 8),
+			keyItems:   make([]messagedb.AppendBatchKeyItem, 0, 8),
+			itemIndex:  make([]int, 0, 8),
 			msgRecords: make([]messagedb.AppendMessageRecord, 0, 8),
 			dbResults:  make([]messagedb.AppendBatchResult, 0, 8),
 		}
@@ -785,17 +785,16 @@ func releaseAppendLeaderBatchScratch(s *appendLeaderBatchScratch) {
 	if s == nil {
 		return
 	}
-	clear(s.dbItems)
-	if cap(s.dbItems) <= maxPooledLeaderBatchCap {
-		s.dbItems = s.dbItems[:0]
+	clear(s.keyItems)
+	if cap(s.keyItems) <= maxPooledLeaderBatchCap {
+		s.keyItems = s.keyItems[:0]
 	} else {
-		s.dbItems = make([]messagedb.AppendBatchItem, 0, 8)
+		s.keyItems = make([]messagedb.AppendBatchKeyItem, 0, 8)
 	}
-	clear(s.acquired)
-	if cap(s.acquired) <= maxPooledLeaderBatchCap {
-		s.acquired = s.acquired[:0]
+	if cap(s.itemIndex) <= maxPooledLeaderBatchCap {
+		s.itemIndex = s.itemIndex[:0]
 	} else {
-		s.acquired = make([]batchAcquiredStore, 0, 8)
+		s.itemIndex = make([]int, 0, 8)
 	}
 	clear(s.msgRecords)
 	if cap(s.msgRecords) <= maxPooledLeaderBatchCap {
@@ -844,17 +843,12 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 		return results
 	}
 	scratch := borrowAppendLeaderBatchScratch()
-	dbItems := scratch.dbItems[:0]
-	acquired := scratch.acquired[:0]
+	keyItems := scratch.keyItems[:0]
+	itemIndex := scratch.itemIndex[:0]
 	msgRecords := scratch.msgRecords[:0]
 	defer func() {
-		for _, item := range acquired {
-			if err := mapMessageDBAdapterError(item.store.Close()); err != nil && results[item.index].Err == nil {
-				results[item.index].Err = err
-			}
-		}
-		scratch.dbItems = dbItems
-		scratch.acquired = acquired
+		scratch.keyItems = keyItems
+		scratch.itemIndex = itemIndex
 		scratch.msgRecords = msgRecords
 		releaseAppendLeaderBatchScratch(scratch)
 	}()
@@ -903,15 +897,10 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 				messages = msgRecords[recStart:recEnd:recEnd]
 			}
 		}
-		dbStore, err := f.engine.ForChannel(channel.ChannelKey(item.ChannelKey), channel.ChannelID{ID: item.ChannelID.ID, Type: item.ChannelID.Type})
-		if err != nil {
-			results[i].Err = f.mapError(err)
-			results[i].Outcome = appendLeaderErrorResult(results[i].Err).Outcome
-			continue
-		}
-		dbItems = append(dbItems, messagedb.AppendBatchItem{
+		keyItems = append(keyItems, messagedb.AppendBatchKeyItem{
 			CommitObservation:         item.Request.CommitObservation,
-			Store:                     dbStore,
+			ChannelKey:                channel.ChannelKey(item.ChannelKey),
+			ChannelID:                 channel.ChannelID{ID: item.ChannelID.ID, Type: item.ChannelID.Type},
 			Records:                   records,
 			Messages:                  messages,
 			Class:                     messageDBAppendBatchClass(item.Request.Class),
@@ -922,26 +911,29 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 			Proposal:                  item.Request.Proposal,
 			WriterAuthority:           messageDBWriterAuthority(item.Request.WriterAuthority),
 		})
-		acquired = append(acquired, batchAcquiredStore{index: i, store: dbStore})
+		itemIndex = append(itemIndex, i)
 	}
-	dbResults := messagedb.StoreAppendBatchInto(ctx, dbItems, scratch.dbResults[:0])
+	if len(keyItems) == 0 {
+		return results
+	}
+	dbResults := f.engine.StoreAppendBatchByKeyInto(ctx, keyItems, scratch.dbResults[:0])
 	scratch.dbResults = dbResults
-	if len(dbResults) != len(acquired) {
-		for _, item := range acquired {
-			results[item.index].Err = ch.ErrInvalidConfig
-			results[item.index].Outcome = AppendOutcomeUnknown
+	if len(dbResults) != len(itemIndex) {
+		for _, idx := range itemIndex {
+			results[idx].Err = ch.ErrInvalidConfig
+			results[idx].Outcome = AppendOutcomeUnknown
 		}
 		return results
 	}
-	for i, acquiredItem := range acquired {
+	for i, origIdx := range itemIndex {
 		dbResult := dbResults[i]
 		err := f.mapError(dbResult.Err)
-		if len(items[acquiredItem.index].Request.Records) == 0 {
-			results[acquiredItem.index] = AppendLeaderBatchResult{BaseOffset: dbResult.BaseOffset + 1, LastOffset: dbResult.BaseOffset, Outcome: dbResult.Outcome, Err: err}
+		if len(items[origIdx].Request.Records) == 0 {
+			results[origIdx] = AppendLeaderBatchResult{BaseOffset: dbResult.BaseOffset + 1, LastOffset: dbResult.BaseOffset, Outcome: dbResult.Outcome, Err: err}
 			continue
 		}
-		results[acquiredItem.index] = AppendLeaderBatchResult{BaseOffset: dbResult.BaseOffset + 1, LastOffset: dbResult.LastOffset, Outcome: dbResult.Outcome, Err: err}
-		results[acquiredItem.index].NeedFrom = dbResult.NeedFrom
+		results[origIdx] = AppendLeaderBatchResult{BaseOffset: dbResult.BaseOffset + 1, LastOffset: dbResult.LastOffset, Outcome: dbResult.Outcome, Err: err}
+		results[origIdx].NeedFrom = dbResult.NeedFrom
 	}
 	return results
 }

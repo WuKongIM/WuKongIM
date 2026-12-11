@@ -108,11 +108,12 @@ func (f DispatchFunc) Dispatch(ctx context.Context, inbound Inbound) {
 
 // Conn is a connection actor with one reader, one writer, and an RPC pending table.
 type Conn struct {
-	raw       net.Conn
-	cfg       Config
-	dispatch  Dispatch
-	scheduler *sched.TypedScheduler[Outbound]
-	pending   *rpc.PendingTable
+	raw         net.Conn
+	cfg         Config
+	dispatch    Dispatch
+	scheduler   *sched.TypedScheduler[Outbound]
+	pending     *rpc.PendingTable
+	completions *rpc.CompletionPool
 	// capability serializes one version-1 negotiation per connection generation.
 	capability      atomic.Uint32
 	capabilityMu    sync.Mutex
@@ -168,11 +169,12 @@ func New(raw net.Conn, cfg Config, dispatch Dispatch) *Conn {
 			Observer:       cfg.Observer,
 			SourceID:       cfg.SourceID,
 		}),
-		pending:   rpc.NewPendingTable(16),
-		ctx:       ctx,
-		cancel:    cancel,
-		readDone:  make(chan struct{}),
-		writeDone: make(chan struct{}),
+		pending:     rpc.NewPendingTable(16),
+		completions: rpc.NewCompletionPool(128),
+		ctx:         ctx,
+		cancel:      cancel,
+		readDone:    make(chan struct{}),
+		writeDone:   make(chan struct{}),
 	}
 }
 
@@ -272,12 +274,8 @@ func (c *Conn) callInternal(ctx context.Context, outbound Outbound, wantOwned bo
 	outbound.RequestID = requestID
 	outbound.writeCtx = ctx
 
-	var completion *rpc.Completion
-	if wantOwned {
-		completion = rpc.NewOwnedCompletion(ctx)
-	} else {
-		completion = rpc.NewCompletion(ctx)
-	}
+	completion := c.completions.Acquire(ctx, wantOwned)
+	defer completion.Release()
 	c.pending.Store(requestID, completion)
 	c.observePendingRPC("ok")
 	if sendErr := c.Send(ctx, outbound); sendErr != nil {
@@ -555,6 +553,7 @@ func (c *Conn) shutdown(err error) {
 		drained := c.scheduler.Stop(err)
 		finishSchedItems(drained, err)
 		c.pending.FailAll(err)
+		c.completions.Close()
 		c.observePendingRPC("stopped")
 	})
 }
@@ -568,10 +567,11 @@ func (c *Conn) handleRPCResponse(frame wire.Frame) {
 func (c *Conn) handleRPCResponseWithTiming(frame wire.Frame, timing *rpc.ReceiveTiming) {
 	defer frame.Body.Release()
 
-	completion := c.pending.Load(frame.Header.RequestID)
+	completion := c.pending.Acquire(frame.Header.RequestID)
 	if completion == nil {
 		return
 	}
+	defer completion.Release()
 	defer c.observePendingRPC("ok")
 	body := frame.Body.Bytes()
 	response := rpc.Response{}

@@ -67,8 +67,22 @@ type sendPermissionCohortMember struct {
 // retains ready callers in the same owned-data budget. Seal always precedes
 // fresh barriers; late arrivals cannot consume an already executing result.
 func (s *Store) ReadSendPermissionMetadataBatch(ctx context.Context, reads []PermissionMetadataRead) []PermissionMetadataReadResult {
+	return s.ReadSendPermissionMetadataBatchInto(ctx, reads, nil)
+}
+
+// ReadSendPermissionMetadataBatchInto is identical to
+// ReadSendPermissionMetadataBatch, reusing dst when it has sufficient capacity.
+func (s *Store) ReadSendPermissionMetadataBatchInto(ctx context.Context, reads []PermissionMetadataRead, dst []PermissionMetadataReadResult) []PermissionMetadataReadResult {
+	allocOut := func() []PermissionMetadataReadResult {
+		if cap(dst) >= len(reads) {
+			out := dst[:len(reads)]
+			clear(out)
+			return out
+		}
+		return make([]PermissionMetadataReadResult, len(reads))
+	}
 	fail := func(err error) []PermissionMetadataReadResult {
-		return permissionMetadataErrorResults(make([]PermissionMetadataReadResult, len(reads)), err)
+		return permissionMetadataErrorResults(allocOut(), err)
 	}
 	if len(reads) == 0 {
 		return nil
@@ -140,7 +154,13 @@ func (s *Store) ReadSendPermissionMetadataBatch(ctx context.Context, reads []Per
 	// test collection window continues to exercise the shared-cohort path.
 	if fresh && len(s.permissionCohorts) == 0 && s.permissionCohortWindow == 0 &&
 		(len(reads) == 1 || len(reads) == 2 && reads[0] != reads[1]) {
-		execution, cancel := context.WithTimeout(ctx, sendPermissionCohortMaxExecution)
+		var execution context.Context
+		var cancel context.CancelFunc
+		if d, ok := ctx.Deadline(); ok && !d.After(time.Now().Add(sendPermissionCohortMaxExecution)) {
+			execution, cancel = context.WithCancel(ctx)
+		} else {
+			execution, cancel = context.WithTimeout(ctx, sendPermissionCohortMaxExecution)
+		}
 		c = &sendPermissionCohort{ctx: execution, cancel: cancel, sealed: true}
 		if s.permissionCohorts == nil {
 			s.permissionCohorts = make(map[*sendPermissionCohort]struct{})
@@ -172,7 +192,7 @@ func (s *Store) ReadSendPermissionMetadataBatch(ctx context.Context, reads []Per
 		s.permissionCount("cohort_facts", len(reads))
 		// Borrowed inputs remain caller-owned until this synchronous reader joins.
 		// Close cancels this sealed owner and waits on the same ownership group.
-		out := s.readSendPermissionMetadataBatch(execution, reads)
+		out := s.readSendPermissionMetadataBatchInto(execution, reads, dst)
 		if err := ctx.Err(); err != nil {
 			return fail(err)
 		}
@@ -258,6 +278,11 @@ func (s *Store) ReadSendPermissionMetadataBatch(ctx context.Context, reads []Per
 	}
 	if len(results) == 0 {
 		return fail(context.Canceled)
+	}
+	if cap(dst) >= len(results) {
+		out := dst[:len(results)]
+		copy(out, results)
+		return out
 	}
 	return results
 }
@@ -407,7 +432,6 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 		m := members[0]
 		var (
 			memberResults []PermissionMetadataReadResult
-			dupMapStack   [16]int
 			dupMap        []int
 			hasDup        bool
 		)
@@ -432,11 +456,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 			}
 			if hasDup {
 				unique = make([]PermissionMetadataRead, 0, len(m.reads))
-				if len(m.reads) <= len(dupMapStack) {
-					dupMap = dupMapStack[:len(m.reads)]
-				} else {
-					dupMap = make([]int, len(m.reads))
-				}
+				dupMap = make([]int, len(m.reads))
 				indexes := make(map[PermissionMetadataRead]int, len(m.reads))
 				for i, r := range m.reads {
 					idx, ok := indexes[r]

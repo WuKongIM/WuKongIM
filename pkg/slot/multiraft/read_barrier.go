@@ -15,9 +15,125 @@ import (
 )
 
 const (
-	maxPendingReadBarriers = 256
-	maxPooledReadBarriers  = 256
+	maxPendingReadBarriers               = 256
+	maxPooledReadBarriers                = 256
+	maxPooledReadBarrierBatchesPerBucket = 64
 )
+
+var readBarrierBatchBucketCaps = [3]int{4, 16, 64}
+
+// readBarrierBatch pools a contiguous readBarrierRequest slab and its buffered
+// completion index channel for multi-Slot ReadBarriers, scoped to one Runtime.
+type readBarrierBatch struct {
+	reqs         []readBarrierRequest
+	resp         chan int
+	ownerRuntime *Runtime
+	owners       atomic.Int32
+	bucket       int
+}
+
+func readBarrierBatchBucket(n int) (int, int, bool) {
+	for i, capSize := range readBarrierBatchBucketCaps {
+		if n <= capSize {
+			return i, capSize, true
+		}
+	}
+	return -1, 0, false
+}
+
+func (r *Runtime) acquireReadBarrierBatch(n int) *readBarrierBatch {
+	bucket, capSize, poolable := readBarrierBatchBucket(n)
+	if !poolable {
+		return &readBarrierBatch{
+			reqs: make([]readBarrierRequest, n),
+			resp: make(chan int, n),
+		}
+	}
+	var batch *readBarrierBatch
+	r.readBarrierMu.Lock()
+	if !r.readBarriersClosed {
+		free := r.readBarrierBatchFree[bucket]
+		if k := len(free); k > 0 {
+			batch = free[k-1]
+			free[k-1] = nil
+			r.readBarrierBatchFree[bucket] = free[:k-1]
+		}
+	}
+	closed := r.readBarriersClosed
+	r.readBarrierMu.Unlock()
+	if closed {
+		return &readBarrierBatch{
+			reqs: make([]readBarrierRequest, n),
+			resp: make(chan int, n),
+		}
+	}
+	if batch == nil {
+		batch = &readBarrierBatch{
+			reqs:   make([]readBarrierRequest, capSize),
+			resp:   make(chan int, capSize),
+			bucket: bucket,
+		}
+	}
+	batch.ownerRuntime = r
+	batch.owners.Store(1)
+	return batch
+}
+
+func (r *Runtime) putReadBarrierBatch(batch *readBarrierBatch) {
+	if r == nil || batch == nil {
+		return
+	}
+	r.readBarrierMu.Lock()
+	if !r.readBarriersClosed && len(r.readBarrierBatchFree[batch.bucket]) < maxPooledReadBarrierBatchesPerBucket {
+		r.readBarrierBatchFree[batch.bucket] = append(r.readBarrierBatchFree[batch.bucket], batch)
+	}
+	r.readBarrierMu.Unlock()
+}
+
+func (b *readBarrierBatch) addWorker() {
+	if b == nil || b.ownerRuntime == nil {
+		return
+	}
+	b.owners.Add(1)
+}
+
+func (b *readBarrierBatch) releaseCaller() {
+	if b == nil || b.ownerRuntime == nil {
+		return
+	}
+	b.dropOwner()
+}
+
+func (b *readBarrierBatch) dropOwner() {
+	if b.owners.Add(-1) != 0 {
+		return
+	}
+	rt := b.ownerRuntime
+	b.ownerRuntime = nil
+	for i := range b.reqs {
+		req := &b.reqs[i]
+		req.ctx = nil
+		req.batchResp = nil
+		req.batchIdx = 0
+		req.result = nil
+		req.done.Store(false)
+		req.term = 0
+		req.index = 0
+		req.key = readBarrierKey{}
+		req.batchKeys = nil
+		req.timing.Store(nil)
+		req.ownerBatch = nil
+		req.workerReleased.Store(false)
+	}
+	for {
+		select {
+		case <-b.resp:
+		default:
+			rt.putReadBarrierBatch(b)
+			return
+		}
+	}
+}
 
 const maxPooledBatchTransportCap = 128
 
@@ -85,9 +201,10 @@ type readBarrierRequest struct {
 	// timing is observation-only; the returning caller detaches it so late Raft
 	// confirmation cannot retain or mutate a finished historical group.
 	timing atomic.Pointer[readBarrierTiming]
-	// ownerRuntime, owners, and workerReleased coordinate Runtime-scoped pooling
-	// across the caller and Raft worker without ever recycling an active channel.
+	// ownerRuntime, ownerBatch, owners, and workerReleased coordinate Runtime-scoped
+	// pooling across the caller and Raft worker without ever recycling an active channel.
 	ownerRuntime   *Runtime
+	ownerBatch     *readBarrierBatch
 	owners         atomic.Int32
 	workerReleased atomic.Bool
 }
@@ -129,6 +246,9 @@ func (r *Runtime) closeReadBarrierPool() {
 	r.readBarrierMu.Lock()
 	r.readBarriersClosed = true
 	r.readBarrierFree = nil
+	for i := range r.readBarrierBatchFree {
+		r.readBarrierBatchFree[i] = nil
+	}
 	r.readBarrierMu.Unlock()
 }
 
@@ -140,10 +260,14 @@ func (r *readBarrierRequest) releaseCaller() {
 }
 
 func (r *readBarrierRequest) releaseWorker() {
-	if r == nil || r.ownerRuntime == nil {
+	if r == nil || (r.ownerRuntime == nil && r.ownerBatch == nil) {
 		return
 	}
 	if !r.workerReleased.CompareAndSwap(false, true) {
+		return
+	}
+	if r.ownerBatch != nil {
+		r.ownerBatch.dropOwner()
 		return
 	}
 	r.dropOwner()
@@ -285,11 +409,13 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 	}
 	r.mu.RUnlock()
 
-	// Share one contiguous readBarrierRequest slab and one buffered notification
-	// channel across all Slots in the batch, reducing per-call allocations from
-	// O(2*N) to O(1) while preserving exact per-Slot alignment and cancellation.
-	reqSlab := make([]readBarrierRequest, len(slotIDs))
-	batchResp := make(chan int, len(slotIDs))
+	// Reuse a Runtime-scoped readBarrierBatch (request slab + buffered channel)
+	// when len(slotIDs) <= 64, reducing per-call allocations while preserving
+	// exact per-Slot alignment, cancellation, and synctest bubble isolation.
+	batch := r.acquireReadBarrierBatch(len(slotIDs))
+	defer batch.releaseCaller()
+	reqSlab := batch.reqs[:len(slotIDs)]
+	batchResp := batch.resp
 	var (
 		submittedBuf [32]int
 		submitted    []int
@@ -321,6 +447,11 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 		req.ctx = ctx
 		req.batchResp = batchResp
 		req.batchIdx = i
+		if batch.ownerRuntime != nil {
+			req.ownerBatch = batch
+			req.workerReleased.Store(false)
+			batch.addWorker()
+		}
 		var timing *readBarrierTiming
 		if tracing && g.readBarrierTracing {
 			t := &readBarrierTiming{}
@@ -346,6 +477,7 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 				timing.publish(trace)
 				timings[i] = nil
 			}
+			req.releaseWorker()
 			errs[i] = err
 			observeReadBarrier(r.opts.Observer, err, time.Since(started))
 			continue

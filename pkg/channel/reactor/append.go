@@ -337,10 +337,19 @@ func (r *Reactor) finishAppendInflightBatch(rc *runtimeChannel, appendErr error,
 			}
 		}
 	}
-	rc.appendInflight = nil
+	rc.clearAppendInflight()
 	rc.appendQ.storeBlocked = false
 	r.observeAppendQueuePressure(rc)
 	r.tryFlushAppend(rc, now)
+}
+
+func (rc *runtimeChannel) clearAppendInflight() {
+	if rc == nil {
+		return
+	}
+	rc.appendInflight = nil
+	rc.appendInflightBuf = appendBatch{}
+	rc.appendInflightReq[0] = appendRequest{}
 }
 
 func (rc *runtimeChannel) appendInflightRecords(batchOpID ch.OpID) []ch.Record {

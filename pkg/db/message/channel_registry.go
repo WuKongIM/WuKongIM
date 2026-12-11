@@ -167,6 +167,19 @@ func newChannelRegistry() *channelRegistry {
 }
 
 func (r *channelRegistry) acquire(db *MessageDB, key ChannelKey, id ChannelID) (*ChannelLog, error) {
+	entry, err := r.acquireEntry(db, key, id)
+	if err != nil {
+		return nil, err
+	}
+	lease := &ChannelLog{channelEntry: entry, registry: r}
+	lease.useCond.L = &lease.useMu
+	return lease, nil
+}
+
+// acquireEntry acquires one counted reference to the canonical channelEntry for
+// (key, id) without allocating a standalone ChannelLog lease wrapper. Callers
+// must pair every successful call with releaseLease(entry).
+func (r *channelRegistry) acquireEntry(db *MessageDB, key ChannelKey, id ChannelID) (*channelEntry, error) {
 	if r == nil || db == nil || key == "" {
 		return nil, dberrors.ErrInvalidArgument
 	}
@@ -201,9 +214,7 @@ func (r *channelRegistry) acquire(db *MessageDB, key ChannelKey, id ChannelID) (
 	entry.refs++
 	r.outstandingLeases++
 	r.acquireTotal++
-	lease := &ChannelLog{channelEntry: entry, registry: r}
-	lease.useCond.L = &lease.useMu
-	return lease, nil
+	return entry, nil
 }
 
 func (r *channelRegistry) releaseLease(entry *channelEntry) {

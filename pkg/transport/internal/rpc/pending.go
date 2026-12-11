@@ -85,11 +85,15 @@ func (p *PendingTable) Store(id uint64, owner *Completion) {
 	if !exists {
 		p.count.Add(1)
 	}
+	if previous != owner {
+		owner.retain()
+	}
 	shard.entries[id] = owner
 	shard.mu.Unlock()
 	p.closeMu.RUnlock()
 	if previous != nil && previous != owner {
 		previous.Fail(core.ErrStopped)
+		previous.Release()
 	}
 }
 
@@ -102,15 +106,33 @@ func (p *PendingTable) Load(id uint64) *Completion {
 	return owner
 }
 
+// Acquire borrows an owner and retains a reference under the shard lock so
+// pooled completions cannot be recycled while a response reader is publishing.
+// Callers must pair a non-nil return with owner.Release().
+func (p *PendingTable) Acquire(id uint64) *Completion {
+	shard := p.shardFor(id)
+	shard.mu.Lock()
+	owner := shard.entries[id]
+	if owner != nil {
+		owner.retain()
+	}
+	shard.mu.Unlock()
+	return owner
+}
+
 // Delete removes a request canceled by the writer before it reached the wire.
 func (p *PendingTable) Delete(id uint64) {
 	shard := p.shardFor(id)
 	shard.mu.Lock()
-	if _, exists := shard.entries[id]; exists {
+	owner, exists := shard.entries[id]
+	if exists {
 		delete(shard.entries, id)
 		p.count.Add(-1)
 	}
 	shard.mu.Unlock()
+	if exists {
+		owner.Release()
+	}
 }
 
 // DeleteOwner removes only the borrowed owner, preserving a replacement's entry.
@@ -123,6 +145,9 @@ func (p *PendingTable) DeleteOwner(id uint64, owner *Completion) bool {
 		p.count.Add(-1)
 	}
 	shard.mu.Unlock()
+	if removed {
+		owner.Release()
+	}
 	return removed
 }
 
@@ -148,6 +173,7 @@ func (p *PendingTable) FailAll(err error) {
 		shard.mu.Unlock()
 		for _, owner := range entries {
 			owner.Fail(err)
+			owner.Release()
 		}
 	}
 }

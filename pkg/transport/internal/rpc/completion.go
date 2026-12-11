@@ -3,10 +3,105 @@ package rpc
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/transport/internal/core"
 )
+
+// CompletionPool caches Conn-scoped Completion owners and their buffered wakeup
+// channels so steady-state inter-node RPC calls avoid per-call struct and channel
+// allocations. Callers must call Close during connection teardown so no channels
+// outlive a connection or testing/synctest bubble.
+type CompletionPool struct {
+	mu     sync.Mutex
+	free   []*Completion
+	maxCap int
+	closed bool
+}
+
+// NewCompletionPool creates a bounded connection-scoped Completion pool.
+func NewCompletionPool(maxCap int) *CompletionPool {
+	if maxCap <= 0 {
+		maxCap = 64
+	}
+	return &CompletionPool{maxCap: maxCap}
+}
+
+// Acquire returns a Completion owned by the caller (initial refcount 1). When
+// the pool is closed, it falls back to an unpooled Completion.
+func (p *CompletionPool) Acquire(ctx context.Context, wantOwned bool) *Completion {
+	if p == nil {
+		return newCompletion(ctx, wantOwned)
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline {
+		deadline = normalizeCompletionDeadline(deadline, time.Now())
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return &Completion{ctx: ctx, deadline: deadline, hasDeadline: hasDeadline, done: make(chan struct{}), wantOwned: wantOwned}
+	}
+	var c *Completion
+	if n := len(p.free); n > 0 {
+		c = p.free[n-1]
+		p.free[n-1] = nil
+		p.free = p.free[:n-1]
+	}
+	p.mu.Unlock()
+	if c == nil {
+		c = &Completion{
+			done: make(chan struct{}, 1),
+			pool: p,
+		}
+	}
+	c.ctx = ctx
+	c.deadline = deadline
+	c.hasDeadline = hasDeadline
+	c.wantOwned = wantOwned
+	c.decided = false
+	c.sendKnown = false
+	c.notified = false
+	c.result = CompletionResult{}
+	c.refs.Store(1)
+	return c
+}
+
+// Close seals the pool and drops all cached completions and channels.
+func (p *CompletionPool) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.closed = true
+	clear(p.free)
+	p.free = nil
+	p.mu.Unlock()
+}
+
+func (p *CompletionPool) release(c *Completion) {
+	if p == nil || c == nil {
+		return
+	}
+	c.ctx = nil
+	c.deadline = time.Time{}
+	c.hasDeadline = false
+	c.wantOwned = false
+	c.decided = false
+	c.sendKnown = false
+	c.notified = false
+	c.result = CompletionResult{}
+	select {
+	case <-c.done:
+	default:
+	}
+	p.mu.Lock()
+	if !p.closed && len(p.free) < p.maxCap {
+		p.free = append(p.free, c)
+	}
+	p.mu.Unlock()
+}
 
 // Completion owns one RPC's terminal decision independently of waiter scheduling.
 // Payload copying and context methods run outside mu; locked decisions only assign
@@ -18,7 +113,7 @@ type Completion struct {
 	ctx         context.Context
 	deadline    time.Time
 	hasDeadline bool
-	// done closes exactly once when a decided result also has a known Send result.
+	// done closes once (unpooled) or receives one token (pooled) when ready.
 	done      chan struct{}
 	wantOwned bool
 	decided   bool
@@ -26,6 +121,28 @@ type Completion struct {
 	notified  bool
 	// result remains provisional until sendKnown, then immutable once decided.
 	result CompletionResult
+	// pool and refs manage multi-owner recycling for Conn-pooled completions.
+	pool *CompletionPool
+	refs atomic.Int32
+}
+
+func (c *Completion) retain() {
+	if c == nil || c.pool == nil {
+		return
+	}
+	c.refs.Add(1)
+}
+
+// Release drops one ownership reference on a pooled Completion and recycles it
+// once the caller, PendingTable entry, and any concurrent response reader have
+// all finished touching it. It is a no-op for unpooled completions.
+func (c *Completion) Release() {
+	if c == nil || c.pool == nil {
+		return
+	}
+	if c.refs.Add(-1) == 0 {
+		c.pool.release(c)
+	}
 }
 
 // CompletionResult distinguishes caller cancellation from a remote typed error.
@@ -170,6 +287,13 @@ func (c *Completion) decideContextLocked(err error) {
 func (c *Completion) notifyLocked() {
 	if c.sendKnown && c.decided && !c.notified {
 		c.notified = true
+		if c.pool != nil {
+			select {
+			case c.done <- struct{}{}:
+			default:
+			}
+			return
+		}
 		close(c.done)
 	}
 }
