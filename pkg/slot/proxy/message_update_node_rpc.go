@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
@@ -93,7 +94,7 @@ type messageUpdateNodeTask struct {
 func (s *Store) handleNodeMessageUpdateReadRPC(ctx context.Context, body []byte) ([]byte, error) {
 	lease, reqCtx := readpool.WithContext(ctx)
 	defer lease.Release()
-	req, err := decodeNodeMessageUpdateRPCRequest(body)
+	req, err := decodeNodeMessageUpdateRPCRequestWithLease(body, lease)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +108,7 @@ func (s *Store) handleNodeMessageUpdateReadRPC(ctx context.Context, body []byte)
 func (s *Store) handleNodeMessageUpdateReadRPCOwned(ctx context.Context, body []byte) (transport.EncodedRPCResponse, []byte, error) {
 	lease, reqCtx := readpool.WithContext(ctx)
 	defer lease.Release()
-	req, err := decodeNodeMessageUpdateRPCRequest(body)
+	req, err := decodeNodeMessageUpdateRPCRequestWithLease(body, lease)
 	if err != nil {
 		return transport.EncodedRPCResponse{}, nil, err
 	}
@@ -159,14 +160,11 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 		}
 	}
 
+	lease := readpool.FromContext(ctx)
 	out := nodeMessageUpdateRPCResponse{
-		Groups: make([]nodeMessageUpdateSlotReply, len(groups)),
+		Groups: msgUpdateSlotReplySlicePool.MakeLen(lease, len(groups)),
 	}
-	var eligibleBuf [32]messageUpdateSlotCheck
-	eligible := eligibleBuf[:0]
-	if len(groups) > len(eligibleBuf) {
-		eligible = make([]messageUpdateSlotCheck, 0, len(groups))
-	}
+	eligible := msgUpdateSlotCheckSlicePool.MakeCap(lease, len(groups))
 	for gi, g := range groups {
 		slot := multiraft.SlotID(g.SlotID)
 		out.Groups[gi].SlotID = g.SlotID
@@ -210,19 +208,8 @@ func (s *Store) readMessageUpdatesNodeLocal(ctx context.Context, groups []nodeMe
 
 	s.executeMessageUpdateSlotBarriers(ctx, groups, eligible)
 
-	var (
-		flatReadsBuf     [64]metadb.MessageUpdateRead
-		flatHashSlotsBuf [64]uint16
-		flatReads        []metadb.MessageUpdateRead
-		flatHashSlots    []uint16
-	)
-	if totalReads <= len(flatReadsBuf) {
-		flatReads = flatReadsBuf[:0]
-		flatHashSlots = flatHashSlotsBuf[:0]
-	} else {
-		flatReads = make([]metadb.MessageUpdateRead, 0, totalReads)
-		flatHashSlots = make([]uint16, 0, totalReads)
-	}
+	flatReads := msgUpdateReadSlicePool.MakeCap(lease, totalReads)
+	flatHashSlots := slotUint16SlicePool.MakeCap(lease, totalReads)
 	type readySlice struct {
 		checkIndex int
 		start      int
@@ -369,13 +356,7 @@ func (s *Store) executeMessageUpdateSlotBarriers(ctx context.Context, groups []n
 		// Batch all eligible local Slots in one runtime call so outbound Raft
 		// ReadIndex heartbeats coalesce into one frame per follower peer without
 		// spawning per-Slot worker goroutines.
-		var slotsBuf [32]multiraft.SlotID
-		var slots []multiraft.SlotID
-		if len(eligible) <= len(slotsBuf) {
-			slots = slotsBuf[:len(eligible)]
-		} else {
-			slots = make([]multiraft.SlotID, len(eligible))
-		}
+		slots := slotIDSlicePool.MakeLen(readpool.FromContext(ctx), len(eligible))
 		for i := range eligible {
 			slots[i] = eligible[i].slot
 		}
@@ -1013,15 +994,7 @@ func (s *Store) executeMessageUpdateNodeTasks(
 			return
 		}
 
-		var (
-			reqGroupsBuf [32]nodeMessageUpdateSlotRequest
-			reqGroups    []nodeMessageUpdateSlotRequest
-		)
-		if len(task.groups) <= len(reqGroupsBuf) {
-			reqGroups = reqGroupsBuf[:len(task.groups)]
-		} else {
-			reqGroups = make([]nodeMessageUpdateSlotRequest, len(task.groups))
-		}
+		reqGroups := msgUpdateSlotReqSlicePool.MakeLen(readpool.FromContext(ctx), len(task.groups))
 		for i, g := range task.groups {
 			reqGroups[i] = nodeMessageUpdateSlotRequest{SlotID: uint64(g.slotID), Reads: g.reads}
 		}
@@ -1175,16 +1148,16 @@ func (s *Store) callNodeMessageUpdateRPC(
 	routeSlot multiraft.SlotID,
 	groups []nodeMessageUpdateSlotRequest,
 ) (nodeMessageUpdateRPCResponse, error) {
-	payload, err := encodeNodeMessageUpdateRPCRequest(nodeMessageUpdateRPCRequest{Groups: groups})
+	reqBuf, err := encodeNodeMessageUpdateRPCRequestOwned(nodeMessageUpdateRPCRequest{Groups: groups})
 	if err != nil {
 		return nodeMessageUpdateRPCResponse{}, err
 	}
-	respBuf, err := callSlotRPCServiceOwned(ctx, s.cluster, nodeID, routeSlot, nodeMessageUpdateRPCServiceID, payload)
+	respBuf, err := callSlotRPCServiceOwnedBuffer(ctx, s.cluster, nodeID, routeSlot, nodeMessageUpdateRPCServiceID, reqBuf)
 	if err != nil {
 		return nodeMessageUpdateRPCResponse{}, err
 	}
 	defer respBuf.Release()
-	return decodeNodeMessageUpdateRPCResponseWithHints(respBuf.Bytes(), groups)
+	return decodeNodeMessageUpdateRPCResponseWithHintsLease(respBuf.Bytes(), groups, readpool.FromContext(ctx))
 }
 
 func (s *Store) readMessageUpdatesSlotLegacy(ctx context.Context, slot multiraft.SlotID, reads []metadb.MessageUpdateRead) ([]metadb.MessageUpdatePage, error) {
@@ -1264,28 +1237,31 @@ func messageUpdatePagesRetainedBytes(pages []metadb.MessageUpdatePage) int {
 	return size
 }
 
-func encodeNodeMessageUpdateRPCRequest(req nodeMessageUpdateRPCRequest) ([]byte, error) {
+func validateAndEstimateNodeMessageUpdateRPCRequest(req nodeMessageUpdateRPCRequest) (int, error) {
 	if len(req.Groups) == 0 || len(req.Groups) > metadb.MaxMessageUpdatePage {
-		return nil, metadb.ErrInvalidArgument
+		return 0, metadb.ErrInvalidArgument
 	}
 	totalReads := 0
 	totalTargets := 0
 	for _, g := range req.Groups {
 		if g.SlotID == 0 || len(g.Reads) == 0 {
-			return nil, metadb.ErrInvalidArgument
+			return 0, metadb.ErrInvalidArgument
 		}
 		totalReads += len(g.Reads)
 		if totalReads > metadb.MaxMessageUpdatePage {
-			return nil, metadb.ErrInvalidArgument
+			return 0, metadb.ErrInvalidArgument
 		}
 		for _, r := range g.Reads {
 			totalTargets += max(1, max(len(r.IDs), r.Limit))
 			if totalTargets > metadb.MaxMessageUpdatePage {
-				return nil, metadb.ErrInvalidArgument
+				return 0, metadb.ErrInvalidArgument
 			}
 		}
 	}
-	dst := make([]byte, 0, len(nodeMessageUpdateRequestMagic)+len(req.Groups)*8+totalReads*32)
+	return len(nodeMessageUpdateRequestMagic) + len(req.Groups)*8 + totalReads*32 + totalTargets*8, nil
+}
+
+func appendNodeMessageUpdateRPCRequest(dst []byte, req nodeMessageUpdateRPCRequest) ([]byte, error) {
 	dst = append(dst, nodeMessageUpdateRequestMagic[:]...)
 	dst = runtimeMetaAppendUvarint(dst, uint64(len(req.Groups)))
 	for _, g := range req.Groups {
@@ -1337,7 +1313,34 @@ func encodeNodeMessageUpdateRPCRequest(req nodeMessageUpdateRPCRequest) ([]byte,
 	return dst, nil
 }
 
+func encodeNodeMessageUpdateRPCRequest(req nodeMessageUpdateRPCRequest) ([]byte, error) {
+	est, err := validateAndEstimateNodeMessageUpdateRPCRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	dst := make([]byte, 0, est)
+	return appendNodeMessageUpdateRPCRequest(dst, req)
+}
+
+func encodeNodeMessageUpdateRPCRequestOwned(req nodeMessageUpdateRPCRequest) (transport.OwnedBuffer, error) {
+	est, err := validateAndEstimateNodeMessageUpdateRPCRequest(req)
+	if err != nil {
+		return transport.OwnedBuffer{}, err
+	}
+	rb, dst := transport.AcquireRPCRequestBuffer(est)
+	encoded, err := appendNodeMessageUpdateRPCRequest(dst, req)
+	if err != nil {
+		rb.Release()
+		return transport.OwnedBuffer{}, err
+	}
+	return rb.Finalize(encoded), nil
+}
+
 func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest, error) {
+	return decodeNodeMessageUpdateRPCRequestWithLease(body, nil)
+}
+
+func decodeNodeMessageUpdateRPCRequestWithLease(body []byte, lease *readpool.Lease) (nodeMessageUpdateRPCRequest, error) {
 	if len(body) > 256<<10 || !runtimeMetaHasMagic(body, nodeMessageUpdateRequestMagic[:]) {
 		return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 	}
@@ -1355,19 +1358,45 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 		return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 	}
 	req := nodeMessageUpdateRPCRequest{
-		Groups: make([]nodeMessageUpdateSlotRequest, groupCount),
+		Groups: msgUpdateSlotReqSlicePool.MakeLen(lease, groupCount),
 	}
+	type groupRange struct {
+		start int
+		end   int
+	}
+	var (
+		rangesBuf [32]groupRange
+		ranges    []groupRange
+	)
+	if groupCount <= len(rangesBuf) {
+		ranges = rangesBuf[:groupCount]
+	} else {
+		ranges = make([]groupRange, groupCount)
+	}
+	estReads := len(body) / 16
+	if estReads < groupCount {
+		estReads = groupCount
+	}
+	if estReads > metadb.MaxMessageUpdatePage {
+		estReads = metadb.MaxMessageUpdatePage
+	}
+	allReads := msgUpdateReadSlicePool.MakeCap(lease, estReads)
 	totalReads := 0
 	totalTargets := 0
 	var seenSlots map[uint64]struct{}
 	if groupCount > 16 {
 		seenSlots = make(map[uint64]struct{}, groupCount)
 	}
+	type readStrPatch struct {
+		readIdx int
+		start   int
+		end     int
+	}
 	var (
-		patchStack    [128]wireStringPatch
+		patchStack    [128]readStrPatch
 		patches       = patchStack[:0]
 		totalStrBytes int
-		idArena       runtimeUint64Arena
+		idArena       = runtimeUint64Arena{lease: lease}
 	)
 	for g := range req.Groups {
 		slotID, next, err := runtimeMetaReadUvarint(body, offset)
@@ -1402,20 +1431,18 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 		if totalReads > metadb.MaxMessageUpdatePage {
 			return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 		}
-		reads := make([]metadb.MessageUpdateRead, readCount)
-		for i := range reads {
+		startIdx := len(allReads)
+		for i := 0; i < readCount; i++ {
+			var r metadb.MessageUpdateRead
 			matched, start, end, nextPos, err := runtimeMetaReadStringSpan(body, offset, "")
 			if err != nil {
 				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 			}
 			offset = nextPos
-			if start < end {
-				patches = append(patches, wireStringPatch{dst: &reads[i].ChannelID, start: start, end: end})
-				totalStrBytes += end - start
-			} else {
-				reads[i].ChannelID = matched
+			if start >= end {
+				r.ChannelID = matched
 			}
-			if reads[i].ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
+			if r.ChannelType, offset, err = runtimeMetaReadVarint(body, offset); err != nil {
 				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 			}
 			if offset >= len(body) {
@@ -1427,7 +1454,7 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 			if flags&^validReadFlags != 0 {
 				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 			}
-			reads[i].IncludePending = flags&msgUpdateReadFlagPending != 0
+			r.IncludePending = flags&msgUpdateReadFlagPending != 0
 			if flags&msgUpdateReadFlagIDs != 0 {
 				idCountU64, next, err := runtimeMetaReadUvarint(body, offset)
 				if err != nil || idCountU64 == 0 || idCountU64 > metadb.MaxMessageUpdatePage {
@@ -1447,15 +1474,15 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 						return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 					}
 				}
-				reads[i].IDs = ids
+				r.IDs = ids
 			}
 			if flags&msgUpdateReadFlagAfter != 0 {
-				if reads[i].After, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+				if r.After, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
 					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 				}
 			}
 			if flags&msgUpdateReadFlagThrough != 0 {
-				if reads[i].Through, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
+				if r.Through, offset, err = runtimeMetaReadUvarint(body, offset); err != nil {
 					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 				}
 			}
@@ -1465,19 +1492,44 @@ func decodeNodeMessageUpdateRPCRequest(body []byte) (nodeMessageUpdateRPCRequest
 					return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 				}
 				offset = next
-				reads[i].Limit = int(limitU64)
+				r.Limit = int(limitU64)
 			}
-			totalTargets += max(1, max(len(reads[i].IDs), reads[i].Limit))
+			totalTargets += max(1, max(len(r.IDs), r.Limit))
 			if totalTargets > metadb.MaxMessageUpdatePage {
 				return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 			}
+			readIdx := len(allReads)
+			allReads = append(allReads, r)
+			if start < end {
+				patches = append(patches, readStrPatch{readIdx: readIdx, start: start, end: end})
+				totalStrBytes += end - start
+			}
 		}
-		req.Groups[g] = nodeMessageUpdateSlotRequest{SlotID: slotID, Reads: reads}
+		ranges[g] = groupRange{start: startIdx, end: len(allReads)}
 	}
 	if offset != len(body) {
 		return nodeMessageUpdateRPCRequest{}, metadb.ErrInvalidArgument
 	}
-	materializeWireStringPatches(body, patches, totalStrBytes)
+	if len(patches) == 1 {
+		p := patches[0]
+		allReads[p.readIdx].ChannelID = string(body[p.start:p.end])
+	} else if len(patches) > 1 {
+		var sb strings.Builder
+		sb.Grow(totalStrBytes)
+		for _, p := range patches {
+			sb.Write(body[p.start:p.end])
+		}
+		packed := sb.String()
+		pos := 0
+		for _, p := range patches {
+			n := p.end - p.start
+			allReads[p.readIdx].ChannelID = packed[pos : pos+n]
+			pos += n
+		}
+	}
+	for g, rg := range ranges {
+		req.Groups[g].Reads = allReads[rg.start:rg.end:rg.end]
+	}
 	return req, nil
 }
 
@@ -1603,6 +1655,10 @@ func decodeNodeMessageUpdateRPCResponse(body []byte) (nodeMessageUpdateRPCRespon
 }
 
 func decodeNodeMessageUpdateRPCResponseWithHints(body []byte, reqGroups []nodeMessageUpdateSlotRequest) (nodeMessageUpdateRPCResponse, error) {
+	return decodeNodeMessageUpdateRPCResponseWithHintsLease(body, reqGroups, nil)
+}
+
+func decodeNodeMessageUpdateRPCResponseWithHintsLease(body []byte, reqGroups []nodeMessageUpdateSlotRequest, lease *readpool.Lease) (nodeMessageUpdateRPCResponse, error) {
 	if len(body) > 2*metadb.MaxMessageUpdatePageBytes || !runtimeMetaHasMagic(body, nodeMessageUpdateResponseMagic[:]) {
 		return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
 	}
@@ -1617,8 +1673,22 @@ func decodeNodeMessageUpdateRPCResponseWithHints(body []byte, reqGroups []nodeMe
 		return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
 	}
 	resp := nodeMessageUpdateRPCResponse{
-		Groups: make([]nodeMessageUpdateSlotReply, groupCount),
+		Groups: msgUpdateSlotReplySlicePool.MakeLen(lease, groupCount),
 	}
+	var (
+		allPages   []metadb.MessageUpdatePage
+		pageCursor int
+	)
+	if len(reqGroups) == groupCount {
+		totalHintPages := 0
+		for _, rg := range reqGroups {
+			totalHintPages += len(rg.Reads)
+		}
+		if totalHintPages > 0 && totalHintPages <= metadb.MaxMessageUpdatePage {
+			allPages = msgUpdatePageSlicePool.MakeLen(lease, totalHintPages)
+		}
+	}
+	payloadArena := readpool.NewArena(lease, 0)
 	retainedBytes := 0
 	totalPages := 0
 	var (
@@ -1669,7 +1739,13 @@ func decodeNodeMessageUpdateRPCResponseWithHints(body []byte, reqGroups []nodeMe
 		if g < len(reqGroups) && reqGroups[g].SlotID == slotID {
 			hintReads = reqGroups[g].Reads
 		}
-		pages := make([]metadb.MessageUpdatePage, pageCount)
+		var pages []metadb.MessageUpdatePage
+		if pageCursor+pageCount <= len(allPages) {
+			pages = allPages[pageCursor : pageCursor+pageCount : pageCursor+pageCount]
+			pageCursor += pageCount
+		} else {
+			pages = msgUpdatePageSlicePool.MakeLen(lease, pageCount)
+		}
 		const validPageFlags = msgUpdatePageFlagHead | msgUpdatePageFlagUpdates | msgUpdatePageFlagNext | msgUpdatePageFlagThrough | msgUpdatePageFlagMore
 		for p := range pages {
 			if offset >= len(body) {
@@ -1722,7 +1798,7 @@ func decodeNodeMessageUpdateRPCResponseWithHints(body []byte, reqGroups []nodeMe
 				if err != nil {
 					return nodeMessageUpdateRPCResponse{}, metadb.ErrInvalidArgument
 				}
-				updates := make([]metadb.MessageUpdate, updCount)
+				updates := msgUpdateItemSlicePool.MakeLen(lease, updCount)
 				for u := range updates {
 					row := &updates[u]
 					if row.ChannelID, offset, err = runtimeMetaReadStringMatch(body, offset, expectedChannelID); err != nil {
@@ -1752,7 +1828,7 @@ func decodeNodeMessageUpdateRPCResponseWithHints(body []byte, reqGroups []nodeMe
 					}
 					offset = next
 					if payloadLenU64 > 0 {
-						row.Payload = append([]byte(nil), body[offset:offset+int(payloadLenU64)]...)
+						row.Payload = payloadArena.CopyBytes(body[offset : offset+int(payloadLenU64)])
 						offset += int(payloadLenU64)
 					}
 					if row.UpdatedAtMS, offset, err = runtimeMetaReadVarint(body, offset); err != nil {

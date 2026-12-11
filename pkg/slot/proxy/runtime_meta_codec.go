@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
 
 var (
@@ -555,13 +556,16 @@ func runtimeMetaReadMetaExpected(body []byte, offset int, opts runtimeMetaEncode
 
 // runtimeUint64Arena packs decoded Replicas and ISR slices across a batch into
 // shared slabs while preserving 3-index full-slice capacity isolation (s:e:e).
+// When lease is non-nil, slabs are borrowed from slotUint64SlicePool and zeroed
+// on lease.Release().
 type runtimeUint64Arena struct {
-	buf []uint64
+	lease *readpool.Lease
+	buf   []uint64
 }
 
 func (a *runtimeUint64Arena) reserve(n int) {
 	if n > len(a.buf) {
-		a.buf = make([]uint64, n)
+		a.buf = slotUint64SlicePool.MakeLen(a.lease, n)
 	}
 }
 
@@ -574,7 +578,7 @@ func (a *runtimeUint64Arena) alloc(n int) []uint64 {
 		if n > capSize {
 			capSize = n
 		}
-		a.buf = make([]uint64, capSize)
+		a.buf = slotUint64SlicePool.MakeLen(a.lease, capSize)
 	}
 	out := a.buf[:n:n]
 	a.buf = a.buf[n:]

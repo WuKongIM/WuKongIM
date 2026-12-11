@@ -389,6 +389,25 @@ func overlayMessageReadResults(ctx context.Context, reads []channels.CommittedRe
 	return overlayMessageReadResultsBySlot(ctx, reads, results, nil, nil, overlay)
 }
 
+type overlayRowOrder struct {
+	row    int
+	leader multiraft.NodeID
+	slot   multiraft.SlotID
+}
+
+type overlayTarget struct {
+	row, index int
+	message    *channelruntime.Message
+}
+
+var (
+	overlayMsgPtrSlicePool = readpool.NewSlicePool[*channelruntime.Message](256)
+	overlayRowOrderPool    = readpool.NewSlicePool[overlayRowOrder](256)
+	overlayTargetSlicePool = readpool.NewSlicePool[overlayTarget](1024)
+	overlayNodeIDSlicePool = readpool.NewSlicePool[multiraft.NodeID](1024)
+	overlaySlotIDSlicePool = readpool.NewSlicePool[multiraft.SlotID](1024)
+)
+
 // overlayMessageReadResultsBySlot groups multi-chunk overlay rows by
 // (leaderNodeID, slotID) before chunking at MaxMessageUpdatePage so wide
 // multi-conversation reads avoid issuing duplicate Slot ReadIndex barriers and
@@ -414,12 +433,12 @@ func overlayMessageReadResultsBySlot(
 		return nil
 	}
 
+	lease := readpool.FromContext(ctx)
 	var (
-		usedBuf  [256]int
-		doneBuf  [256]bool
-		chunkBuf [metadb.MaxMessageUpdatePage]*channelruntime.Message
-		used     []int
-		done     []bool
+		usedBuf [256]int
+		doneBuf [256]bool
+		used    []int
+		done    []bool
 	)
 	if len(results) <= len(usedBuf) {
 		used = usedBuf[:len(results)]
@@ -428,6 +447,7 @@ func overlayMessageReadResultsBySlot(
 		used = make([]int, len(results))
 		done = make([]bool, len(results))
 	}
+	chunkBuf := overlayMsgPtrSlicePool.MakeCap(lease, min(totalTargets, metadb.MaxMessageUpdatePage))
 
 	// Single-chunk fast path: up to MaxMessageUpdatePage messages fit one
 	// overlay call without allocating rowOrder, target, used, done, or chunk slices.
@@ -494,35 +514,42 @@ func overlayMessageReadResultsBySlot(
 		return nil
 	}
 
-	type rowOrder struct {
-		row    int
-		leader multiraft.NodeID
-		slot   multiraft.SlotID
-	}
-	rows := make([]rowOrder, 0, len(results))
+	rows := overlayRowOrderPool.MakeCap(lease, len(results))
 	groupBySlot := slotForKey != nil
-	var leaderCache map[multiraft.SlotID]multiraft.NodeID
-	if groupBySlot && leaderOf != nil {
-		leaderCache = make(map[multiraft.SlotID]multiraft.NodeID)
-	}
+	var (
+		fastLeader [257]multiraft.NodeID
+		fastCached [257]bool
+		leaderMap  map[multiraft.SlotID]multiraft.NodeID
+	)
 	for i := range results {
 		if results[i].Err != nil || len(results[i].Read.Messages) == 0 {
 			continue
 		}
-		entry := rowOrder{row: i}
+		entry := overlayRowOrder{row: i}
 		if groupBySlot {
 			chID := results[i].Read.Messages[0].ChannelID
 			if chID == "" {
 				chID = reads[i].ChannelID.ID
 			}
 			entry.slot = slotForKey(chID)
-			if leaderCache != nil && entry.slot != 0 {
-				l, ok := leaderCache[entry.slot]
-				if !ok {
-					l, _ = leaderOf(entry.slot)
-					leaderCache[entry.slot] = l
+			if leaderOf != nil && entry.slot != 0 {
+				if entry.slot < multiraft.SlotID(len(fastLeader)) {
+					if !fastCached[entry.slot] {
+						fastLeader[entry.slot], _ = leaderOf(entry.slot)
+						fastCached[entry.slot] = true
+					}
+					entry.leader = fastLeader[entry.slot]
+				} else {
+					if leaderMap == nil {
+						leaderMap = make(map[multiraft.SlotID]multiraft.NodeID)
+					}
+					l, ok := leaderMap[entry.slot]
+					if !ok {
+						l, _ = leaderOf(entry.slot)
+						leaderMap[entry.slot] = l
+					}
+					entry.leader = l
 				}
-				entry.leader = l
 			}
 		}
 		rows = append(rows, entry)
@@ -536,20 +563,16 @@ func overlayMessageReadResultsBySlot(
 		})
 	}
 
-	type target struct {
-		row, index int
-		message    *channelruntime.Message
-	}
-	targets := make([]target, 0, totalTargets)
+	targets := overlayTargetSlicePool.MakeCap(lease, totalTargets)
 	var targetLeaders []multiraft.NodeID
 	var targetSlots []multiraft.SlotID
 	if groupBySlot {
-		targetLeaders = make([]multiraft.NodeID, 0, totalTargets)
-		targetSlots = make([]multiraft.SlotID, 0, totalTargets)
+		targetLeaders = overlayNodeIDSlicePool.MakeCap(lease, totalTargets)
+		targetSlots = overlaySlotIDSlicePool.MakeCap(lease, totalTargets)
 	}
 	for _, r := range rows {
 		for j := range results[r.row].Read.Messages {
-			targets = append(targets, target{r.row, j, &results[r.row].Read.Messages[j]})
+			targets = append(targets, overlayTarget{r.row, j, &results[r.row].Read.Messages[j]})
 			if groupBySlot {
 				targetLeaders = append(targetLeaders, r.leader)
 				targetSlots = append(targetSlots, r.slot)

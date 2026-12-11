@@ -5,13 +5,21 @@ import (
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
+)
+
+var (
+	syncBatchErrSlicePool       = readpool.NewSlicePool[error](256)
+	syncBatchChannelIDSlicePool = readpool.NewSlicePool[ChannelID](256)
+	syncBatchIntSlicePool       = readpool.NewSlicePool[int](256)
 )
 
 // prepareSyncBatch uses request-scoped authority batches when both fact ports
 // support them. It preserves input-order failures and never starts message reads
 // until every fact read joins. Optional point-only adapters retain bounded reads.
 func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChannelMessagesQuery, prepared []preparedSyncChannelMessages) []error {
-	errs := make([]error, len(items))
+	lease := readpool.FromContext(ctx)
+	errs := syncBatchErrSlicePool.MakeLen(lease, len(items))
 	memberships, batchMemberships := a.memberships.(SyncMembershipBatchStore)
 	channels, batchChannels := a.channelState.(SyncChannelStateBatchStore)
 	if !batchMemberships || (a.channelState != nil && !batchChannels) {
@@ -33,8 +41,8 @@ func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChan
 		rootMsgID  uint64
 		membership metadb.UserChannelMembership
 	}
-	keys := make([]ChannelID, 0, len(items))
-	indexes := make([]int, 0, len(items))
+	keys := syncBatchChannelIDSlicePool.MakeCap(lease, len(items))
+	indexes := syncBatchIntSlicePool.MakeCap(lease, len(items))
 	var (
 		threadStates     []threadSyncState
 		threadStateByIdx map[int]int
@@ -79,8 +87,8 @@ func (a *App) prepareSyncBatch(ctx context.Context, uid string, items []SyncChan
 		}
 		return errs
 	}
-	channelKeys := make([]ChannelID, 0, len(keys))
-	channelIndexes := make([]int, 0, len(keys))
+	channelKeys := syncBatchChannelIDSlicePool.MakeCap(lease, len(keys))
+	channelIndexes := syncBatchIntSlicePool.MakeCap(lease, len(keys))
 	for j, i := range indexes {
 		if facts[j].Err != nil {
 			errs[i] = facts[j].Err

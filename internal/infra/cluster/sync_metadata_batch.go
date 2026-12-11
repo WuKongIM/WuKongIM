@@ -6,7 +6,15 @@ import (
 	messageusecase "github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	clusterpkg "github.com/WuKongIM/WuKongIM/pkg/cluster"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
+)
+
+var (
+	syncMembershipResultSlicePool   = readpool.NewSlicePool[messageusecase.SyncMembershipReadResult](256)
+	syncChannelStateResultSlicePool = readpool.NewSlicePool[messageusecase.SyncChannelStateReadResult](256)
+	infraChannelKeySlicePool        = readpool.NewSlicePool[metadb.ChannelKey](256)
+	infraPermReadSlicePool          = readpool.NewSlicePool[slotproxy.PermissionMetadataRead](256)
 )
 
 type messageMembershipBatchNode interface {
@@ -19,7 +27,8 @@ func (s *MessageMembershipStore) GetUserChannelMemberships(ctx context.Context, 
 	if len(ids) > slotproxy.MembershipReadBatchMaxKeys {
 		return nil, metadb.ErrInvalidArgument
 	}
-	results := make([]messageusecase.SyncMembershipReadResult, len(ids))
+	lease := readpool.FromContext(ctx)
+	results := syncMembershipResultSlicePool.MakeLen(lease, len(ids))
 	if len(ids) == 0 {
 		return results, nil
 	}
@@ -33,7 +42,7 @@ func (s *MessageMembershipStore) GetUserChannelMemberships(ctx context.Context, 
 		}
 		return results, nil
 	}
-	keys := make([]metadb.ChannelKey, len(ids))
+	keys := infraChannelKeySlicePool.MakeLen(lease, len(ids))
 	for i, id := range ids {
 		keys[i] = metadb.ChannelKey{ChannelID: id.ID, ChannelType: int64(id.Type)}
 	}
@@ -124,7 +133,8 @@ func (s *ChannelMetadataStore) GetChannelsForMessagePull(ctx context.Context, id
 	if len(ids) > slotproxy.MembershipReadBatchMaxKeys {
 		return nil, metadb.ErrInvalidArgument
 	}
-	results := make([]messageusecase.SyncChannelStateReadResult, len(ids))
+	lease := readpool.FromContext(ctx)
+	results := syncChannelStateResultSlicePool.MakeLen(lease, len(ids))
 	if len(ids) == 0 {
 		return results, nil
 	}
@@ -138,7 +148,7 @@ func (s *ChannelMetadataStore) GetChannelsForMessagePull(ctx context.Context, id
 		}
 		return results, nil
 	}
-	reads := make([]slotproxy.PermissionMetadataRead, len(ids))
+	reads := infraPermReadSlicePool.MakeLen(lease, len(ids))
 	for i, id := range ids {
 		reads[i] = slotproxy.PermissionMetadataRead{Kind: slotproxy.PermissionMetadataReadChannel, ChannelID: id.ID, ChannelType: int64(id.Type)}
 	}

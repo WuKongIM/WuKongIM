@@ -508,7 +508,13 @@ func (f *MessageDBFactory) ReadPersistedMessages(
 		scratch.cmnRefs = make([]persistedMessageCMNRef, 0, estMsgs*2)
 	}
 	cmnRefs = scratch.cmnRefs[:0]
-	cmnBuf.Grow(estMsgs * 32)
+	// Size cmnBuf conservatively to avoid over-reserving when PageReader
+	// lookahead exceeds actual persisted messages (e.g. 3 msgs vs limit 16).
+	cmnGrow := estMsgs * 12
+	if cmnGrow > 4096 {
+		cmnGrow = 4096
+	}
+	cmnBuf.Grow(cmnGrow)
 	var (
 		lastFromBuf [128]byte
 		lastFromLen int

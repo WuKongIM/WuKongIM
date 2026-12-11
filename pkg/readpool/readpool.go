@@ -17,9 +17,9 @@ const (
 	unleasedSlabMaxSize  = 4096
 	unleasedSlabMaxItem  = 1024
 
-	leaseInlineSlabs  = 8
+	leaseInlineSlabs  = 4
 	leaseInlineExtras = 8
-	maxExtraOverflow  = 64
+	maxExtraOverflow  = 256
 )
 
 var chunkClassSizes = [...]int{
@@ -68,7 +68,7 @@ type pooledExtra struct {
 
 var extraOverflowPool = sync.Pool{
 	New: func() any {
-		s := make([]pooledExtra, 0, 32)
+		s := make([]pooledExtra, 0, 64)
 		return &s
 	},
 }
@@ -94,20 +94,36 @@ type Lease struct {
 	extraOverflow   []pooledExtra
 }
 
+type leaseContext struct {
+	context.Context
+	lease Lease
+}
+
+func (c *leaseContext) Value(key any) any {
+	if key == (leaseContextKey{}) {
+		return &c.lease
+	}
+	return c.Context.Value(key)
+}
+
 // WithContext creates a fresh request-scoped Lease and attaches it to a
-// derived context. Callers must always pair WithContext with defer lease.Release().
+// derived context in a single allocation. Callers must always pair WithContext
+// with defer lease.Release().
 func WithContext(ctx context.Context) (*Lease, context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	lease := &Lease{}
-	return lease, context.WithValue(ctx, leaseContextKey{}, lease)
+	lc := &leaseContext{Context: ctx}
+	return &lc.lease, lc
 }
 
 // FromContext returns the active request-scoped Lease attached to ctx, or nil.
 func FromContext(ctx context.Context) *Lease {
 	if ctx == nil {
 		return nil
+	}
+	if lc, ok := ctx.(*leaseContext); ok {
+		return &lc.lease
 	}
 	lease, _ := ctx.Value(leaseContextKey{}).(*Lease)
 	return lease

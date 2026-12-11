@@ -169,6 +169,13 @@ func (p slotProxyOwnedNodePort) RPCServiceOwned(ctx context.Context, nodeID mult
 	return p.Node.CallRPCOwned(ctx, uint64(nodeID), serviceID, payload)
 }
 
+// RPCServiceOwnedBuffer invokes a node-scoped RPC service transferring
+// ownership of a pooled request buffer and returning a pooled OwnedBuffer
+// response that callers must Release.
+func (p slotProxyOwnedNodePort) RPCServiceOwnedBuffer(ctx context.Context, nodeID multiraft.NodeID, _ multiraft.SlotID, serviceID uint8, payload transport.OwnedBuffer) (transport.OwnedBuffer, error) {
+	return p.Node.CallRPCOwnedBuffer(ctx, uint64(nodeID), serviceID, payload)
+}
+
 // RegisterSlotProxyOwnedRPC registers a Slot proxy handler that may encode
 // responses directly into pooled transport slabs while preserving fallback.
 func (p slotProxyOwnedNodePort) RegisterSlotProxyOwnedRPC(

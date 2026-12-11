@@ -634,21 +634,31 @@ func (n *Node) CallRPC(ctx context.Context, nodeID uint64, serviceID uint8, payl
 // of payload (which must not be mutated after the call) and returning a pooled
 // OwnedBuffer response that the caller must Release after decoding.
 func (n *Node) CallRPCOwned(ctx context.Context, nodeID uint64, serviceID uint8, payload []byte) (transport.OwnedBuffer, error) {
+	return n.CallRPCOwnedBuffer(ctx, nodeID, serviceID, transport.NewOwnedBuffer(payload, nil))
+}
+
+// CallRPCOwnedBuffer invokes a node RPC service on a peer node transferring
+// ownership of a pooled request buffer (always released on every return path)
+// and returning a pooled OwnedBuffer response that callers must Release.
+func (n *Node) CallRPCOwnedBuffer(ctx context.Context, nodeID uint64, serviceID uint8, payload transport.OwnedBuffer) (transport.OwnedBuffer, error) {
 	if err := ctxErr(ctx); err != nil {
+		payload.Release()
 		return transport.OwnedBuffer{}, err
 	}
 	if err := n.ensureForeground(); err != nil &&
 		!(err == ErrMaintenance &&
 			serviceID == clusternet.RPCScheduledBackupRestore) {
+		payload.Release()
 		return transport.OwnedBuffer{}, err
 	}
 	n.mu.RLock()
 	client := n.transportClient
 	n.mu.RUnlock()
 	if client == nil {
+		payload.Release()
 		return transport.OwnedBuffer{}, ErrNotStarted
 	}
-	return client.CallOwnedResponse(ctx, nodeID, serviceID, transport.NewOwnedBuffer(payload, nil))
+	return client.CallOwnedResponse(ctx, nodeID, serviceID, payload)
 }
 
 // WatchRouteAuthorities returns a buffered stream of route authority changes.

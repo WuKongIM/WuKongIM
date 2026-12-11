@@ -493,8 +493,9 @@ func (s *Store) runNodeRemotePermissionSlots(
 	for _, sl := range slots {
 		totalSlotReads += len(sl.indices)
 	}
-	flatSlotReads := make([]PermissionMetadataRead, totalSlotReads)
-	reqGroups := make([]nodePermissionBatchSlotRequest, len(slots))
+	lease := readpool.FromContext(ctx)
+	flatSlotReads := permReadSlicePool.MakeLen(lease, totalSlotReads)
+	reqGroups := permSlotReqSlicePool.MakeLen(lease, len(slots))
 	readCursor := 0
 	for i, sl := range slots {
 		slotReads := flatSlotReads[readCursor : readCursor+len(sl.indices)]
@@ -508,7 +509,7 @@ func (s *Store) runNodeRemotePermissionSlots(
 		}
 	}
 
-	payload, err := encodeNodePermissionBatchRPCRequest(nodePermissionBatchRPCRequest{Groups: reqGroups})
+	reqBuf, err := encodeNodePermissionBatchRPCRequestOwned(nodePermissionBatchRPCRequest{Groups: reqGroups})
 	if err != nil {
 		for _, sl := range slots {
 			for _, idx := range sl.indices {
@@ -518,7 +519,7 @@ func (s *Store) runNodeRemotePermissionSlots(
 		return
 	}
 
-	respBuf, err := callSlotRPCServiceOwned(ctx, s.cluster, nodeID, slots[0].slotID, nodePermissionBatchRPCServiceID, payload)
+	respBuf, err := callSlotRPCServiceOwnedBuffer(ctx, s.cluster, nodeID, slots[0].slotID, nodePermissionBatchRPCServiceID, reqBuf)
 	if err != nil {
 		if isReadStaleRoute(err) {
 			for _, sl := range slots {
@@ -672,7 +673,8 @@ func (s *Store) handleNodePermissionBatchRPCOwned(ctx context.Context, body []by
 }
 
 func (s *Store) executeNodePermissionBatchRPC(ctx context.Context, body []byte) (nodePermissionBatchRPCResponse, error) {
-	req, err := decodeNodePermissionBatchRPCRequest(body)
+	lease := readpool.FromContext(ctx)
+	req, err := decodeNodePermissionBatchRPCRequestWithLease(body, lease)
 	if err != nil {
 		return nodePermissionBatchRPCResponse{}, err
 	}
@@ -686,7 +688,6 @@ func (s *Store) executeNodePermissionBatchRPC(ctx context.Context, body []byte) 
 			}
 		}
 	}
-	lease := readpool.FromContext(ctx)
 	allResults := permResultSlicePool.MakeLen(lease, totalReads)
 	var runtimePool []metadb.ChannelRuntimeMeta
 	if totalConv > 0 {
@@ -694,7 +695,7 @@ func (s *Store) executeNodePermissionBatchRPC(ctx context.Context, body []byte) 
 	}
 	resCursor := 0
 	resp := nodePermissionBatchRPCResponse{
-		Groups: make([]nodePermissionBatchSlotReply, len(req.Groups)),
+		Groups: permSlotReplySlicePool.MakeLen(lease, len(req.Groups)),
 	}
 	for i, g := range req.Groups {
 		slotResults := allResults[resCursor : resCursor+len(g.Reads)]
@@ -843,21 +844,24 @@ func (s *Store) readPermissionMetadataLocalInto(
 	return nil
 }
 
-func encodeNodePermissionBatchRPCRequest(req nodePermissionBatchRPCRequest) ([]byte, error) {
+func validateAndEstimateNodePermissionBatchRPCRequest(req nodePermissionBatchRPCRequest) (int, error) {
 	if len(req.Groups) == 0 || len(req.Groups) > permissionBatchMaxReads {
-		return nil, fmt.Errorf("metastore: node permission batch has %d groups, max %d", len(req.Groups), permissionBatchMaxReads)
+		return 0, fmt.Errorf("metastore: node permission batch has %d groups, max %d", len(req.Groups), permissionBatchMaxReads)
 	}
 	totalReads := 0
 	for _, g := range req.Groups {
 		if g.SlotID == 0 || len(g.Reads) == 0 {
-			return nil, fmt.Errorf("metastore: invalid node permission batch slot group")
+			return 0, fmt.Errorf("metastore: invalid node permission batch slot group")
 		}
 		totalReads += len(g.Reads)
 		if totalReads > permissionBatchMaxReads {
-			return nil, fmt.Errorf("metastore: node permission batch has %d reads, max %d", totalReads, permissionBatchMaxReads)
+			return 0, fmt.Errorf("metastore: node permission batch has %d reads, max %d", totalReads, permissionBatchMaxReads)
 		}
 	}
-	dst := make([]byte, 0, len(nodePermissionBatchRequestMagic)+len(req.Groups)*8+totalReads*32)
+	return len(nodePermissionBatchRequestMagic) + len(req.Groups)*8 + totalReads*32, nil
+}
+
+func appendNodePermissionBatchRPCRequest(dst []byte, req nodePermissionBatchRPCRequest) []byte {
 	dst = append(dst, nodePermissionBatchRequestMagic[:]...)
 	dst = runtimeMetaAppendUvarint(dst, uint64(len(req.Groups)))
 	for _, g := range req.Groups {
@@ -870,10 +874,33 @@ func encodeNodePermissionBatchRPCRequest(req nodePermissionBatchRPCRequest) ([]b
 			dst = runtimeMetaAppendString(dst, read.UID)
 		}
 	}
-	return dst, nil
+	return dst
+}
+
+func encodeNodePermissionBatchRPCRequest(req nodePermissionBatchRPCRequest) ([]byte, error) {
+	est, err := validateAndEstimateNodePermissionBatchRPCRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	dst := make([]byte, 0, est)
+	return appendNodePermissionBatchRPCRequest(dst, req), nil
+}
+
+func encodeNodePermissionBatchRPCRequestOwned(req nodePermissionBatchRPCRequest) (transport.OwnedBuffer, error) {
+	est, err := validateAndEstimateNodePermissionBatchRPCRequest(req)
+	if err != nil {
+		return transport.OwnedBuffer{}, err
+	}
+	rb, dst := transport.AcquireRPCRequestBuffer(est)
+	encoded := appendNodePermissionBatchRPCRequest(dst, req)
+	return rb.Finalize(encoded), nil
 }
 
 func decodeNodePermissionBatchRPCRequest(body []byte) (nodePermissionBatchRPCRequest, error) {
+	return decodeNodePermissionBatchRPCRequestWithLease(body, nil)
+}
+
+func decodeNodePermissionBatchRPCRequestWithLease(body []byte, lease *readpool.Lease) (nodePermissionBatchRPCRequest, error) {
 	if !runtimeMetaHasMagic(body, nodePermissionBatchRequestMagic[:]) {
 		return nodePermissionBatchRPCRequest{}, fmt.Errorf("metastore: invalid node permission batch request codec")
 	}
@@ -891,7 +918,7 @@ func decodeNodePermissionBatchRPCRequest(body []byte) (nodePermissionBatchRPCReq
 		return nodePermissionBatchRPCRequest{}, err
 	}
 	req := nodePermissionBatchRPCRequest{
-		Groups: make([]nodePermissionBatchSlotRequest, groupCount),
+		Groups: permSlotReqSlicePool.MakeLen(lease, groupCount),
 	}
 	type groupRange struct {
 		start int
@@ -913,7 +940,7 @@ func decodeNodePermissionBatchRPCRequest(body []byte) (nodePermissionBatchRPCReq
 	if estReads > permissionBatchMaxReads {
 		estReads = permissionBatchMaxReads
 	}
-	allReads := make([]PermissionMetadataRead, 0, estReads)
+	allReads := permReadSlicePool.MakeCap(lease, estReads)
 	type permStrPatch struct {
 		readIdx int
 		isUID   bool
@@ -1169,7 +1196,7 @@ func decodeNodePermissionBatchRPCResponseWithHintsLease(
 		return nodePermissionBatchRPCResponse{}, err
 	}
 	resp := nodePermissionBatchRPCResponse{
-		Groups: make([]nodePermissionBatchSlotReply, groupCount),
+		Groups: permSlotReplySlicePool.MakeLen(lease, groupCount),
 	}
 	// Pre-allocate flat result, runtime, and uint64 pools across all slot groups when caller hints match.
 	var (
@@ -1177,7 +1204,7 @@ func decodeNodePermissionBatchRPCResponseWithHintsLease(
 		allRuntime    []metadb.ChannelRuntimeMeta
 		resCursor     int
 		rtCursor      int
-		u64Arena      runtimeUint64Arena
+		u64Arena      = runtimeUint64Arena{lease: lease}
 		patchStack    [128]wireStringPatch
 		patches       = patchStack[:0]
 		totalStrBytes int

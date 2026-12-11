@@ -398,8 +398,9 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 	for _, sl := range slots {
 		totalSlotKeys += len(sl.indices)
 	}
-	flatSlotKeys := make([]metadb.ChannelKey, totalSlotKeys)
-	reqGroups := make([]nodeRuntimeMetaBatchSlotRequest, len(slots))
+	lease := readpool.FromContext(ctx)
+	flatSlotKeys := channelKeySlicePool.MakeLen(lease, totalSlotKeys)
+	reqGroups := runtimeMetaSlotReqSlicePool.MakeLen(lease, len(slots))
 	keyCursor := 0
 	for i, sl := range slots {
 		slotKeys := flatSlotKeys[keyCursor : keyCursor+len(sl.indices)]
@@ -413,7 +414,7 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 		}
 	}
 
-	payload, err := encodeNodeRuntimeMetaBatchRPCRequest(nodeRuntimeMetaBatchRPCRequest{Groups: reqGroups})
+	reqBuf, err := encodeNodeRuntimeMetaBatchRPCRequestOwned(nodeRuntimeMetaBatchRPCRequest{Groups: reqGroups})
 	if err != nil {
 		for _, sl := range slots {
 			for _, idx := range sl.indices {
@@ -423,7 +424,7 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 		return
 	}
 
-	respBuf, err := callSlotRPCServiceOwned(ctx, s.cluster, nodeID, slots[0].slotID, nodeRuntimeMetaBatchRPCServiceID, payload)
+	respBuf, err := callSlotRPCServiceOwnedBuffer(ctx, s.cluster, nodeID, slots[0].slotID, nodeRuntimeMetaBatchRPCServiceID, reqBuf)
 	if err != nil {
 		if ctx.Err() != nil {
 			for _, sl := range slots {
@@ -440,7 +441,7 @@ func (s *Store) runNodeRemoteRuntimeMetaSlots(
 		return
 	}
 
-	resp, err := decodeNodeRuntimeMetaBatchRPCResponseWithHints(respBuf.Bytes(), keys, slots)
+	resp, err := decodeNodeRuntimeMetaBatchRPCResponseWithHintsLease(respBuf.Bytes(), keys, slots, lease)
 	respBuf.Release()
 	if err != nil || len(resp.Groups) != len(slots) {
 		if err == nil {
@@ -574,7 +575,8 @@ func (s *Store) handleNodeRuntimeMetaBatchRPCOwned(ctx context.Context, body []b
 }
 
 func (s *Store) executeNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte) (nodeRuntimeMetaBatchRPCResponse, error) {
-	req, err := decodeNodeRuntimeMetaBatchRPCRequest(body)
+	lease := readpool.FromContext(ctx)
+	req, err := decodeNodeRuntimeMetaBatchRPCRequestWithLease(body, lease)
 	if err != nil {
 		return nodeRuntimeMetaBatchRPCResponse{}, err
 	}
@@ -582,13 +584,12 @@ func (s *Store) executeNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte)
 	for _, g := range req.Groups {
 		totalKeys += len(g.Keys)
 	}
-	lease := readpool.FromContext(ctx)
 	allMetas := runtimeMetaPtrSlicePool.MakeLen(lease, totalKeys)
 	allPool := runtimeMetaSlicePool.MakeLen(lease, totalKeys)
 	metaCursor := 0
 	poolUsed := 0
 	resp := nodeRuntimeMetaBatchRPCResponse{
-		Groups: make([]nodeRuntimeMetaBatchSlotReply, len(req.Groups)),
+		Groups: runtimeMetaSlotReplySlicePool.MakeLen(lease, len(req.Groups)),
 	}
 	for i, g := range req.Groups {
 		metas := allMetas[metaCursor : metaCursor+len(g.Keys)]
@@ -652,31 +653,57 @@ func (s *Store) executeNodeRuntimeMetaBatchRPC(ctx context.Context, body []byte)
 	return resp, nil
 }
 
-func encodeNodeRuntimeMetaBatchRPCRequest(req nodeRuntimeMetaBatchRPCRequest) ([]byte, error) {
+func validateAndEstimateNodeRuntimeMetaBatchRPCRequest(req nodeRuntimeMetaBatchRPCRequest) (int, error) {
 	if len(req.Groups) == 0 || len(req.Groups) > runtimeMetaBatchMaxReads {
-		return nil, fmt.Errorf("%w: node runtime metadata batch has %d groups, max %d", metadb.ErrInvalidArgument, len(req.Groups), runtimeMetaBatchMaxReads)
+		return 0, fmt.Errorf("%w: node runtime metadata batch has %d groups, max %d", metadb.ErrInvalidArgument, len(req.Groups), runtimeMetaBatchMaxReads)
 	}
 	totalKeys := 0
 	for _, g := range req.Groups {
 		if g.SlotID == 0 || len(g.Keys) == 0 {
-			return nil, fmt.Errorf("%w: invalid node runtime metadata batch slot group", metadb.ErrInvalidArgument)
+			return 0, fmt.Errorf("%w: invalid node runtime metadata batch slot group", metadb.ErrInvalidArgument)
 		}
 		totalKeys += len(g.Keys)
 		if totalKeys > runtimeMetaBatchMaxReads {
-			return nil, fmt.Errorf("%w: node runtime metadata batch has %d reads, max %d", metadb.ErrInvalidArgument, totalKeys, runtimeMetaBatchMaxReads)
+			return 0, fmt.Errorf("%w: node runtime metadata batch has %d reads, max %d", metadb.ErrInvalidArgument, totalKeys, runtimeMetaBatchMaxReads)
 		}
 	}
-	dst := make([]byte, 0, len(nodeRuntimeMetaBatchRequestMagic)+len(req.Groups)*8+totalKeys*24)
+	return len(nodeRuntimeMetaBatchRequestMagic) + len(req.Groups)*8 + totalKeys*24, nil
+}
+
+func appendNodeRuntimeMetaBatchRPCRequest(dst []byte, req nodeRuntimeMetaBatchRPCRequest) []byte {
 	dst = append(dst, nodeRuntimeMetaBatchRequestMagic[:]...)
 	dst = runtimeMetaAppendUvarint(dst, uint64(len(req.Groups)))
 	for _, g := range req.Groups {
 		dst = runtimeMetaAppendUvarint(dst, g.SlotID)
 		dst = runtimeMetaAppendChannelKeys(dst, g.Keys)
 	}
-	return dst, nil
+	return dst
+}
+
+func encodeNodeRuntimeMetaBatchRPCRequest(req nodeRuntimeMetaBatchRPCRequest) ([]byte, error) {
+	est, err := validateAndEstimateNodeRuntimeMetaBatchRPCRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	dst := make([]byte, 0, est)
+	return appendNodeRuntimeMetaBatchRPCRequest(dst, req), nil
+}
+
+func encodeNodeRuntimeMetaBatchRPCRequestOwned(req nodeRuntimeMetaBatchRPCRequest) (transport.OwnedBuffer, error) {
+	est, err := validateAndEstimateNodeRuntimeMetaBatchRPCRequest(req)
+	if err != nil {
+		return transport.OwnedBuffer{}, err
+	}
+	rb, dst := transport.AcquireRPCRequestBuffer(est)
+	encoded := appendNodeRuntimeMetaBatchRPCRequest(dst, req)
+	return rb.Finalize(encoded), nil
 }
 
 func decodeNodeRuntimeMetaBatchRPCRequest(body []byte) (nodeRuntimeMetaBatchRPCRequest, error) {
+	return decodeNodeRuntimeMetaBatchRPCRequestWithLease(body, nil)
+}
+
+func decodeNodeRuntimeMetaBatchRPCRequestWithLease(body []byte, lease *readpool.Lease) (nodeRuntimeMetaBatchRPCRequest, error) {
 	if !runtimeMetaHasMagic(body, nodeRuntimeMetaBatchRequestMagic[:]) {
 		return nodeRuntimeMetaBatchRPCRequest{}, fmt.Errorf("metastore: invalid node runtime metadata batch request codec")
 	}
@@ -694,7 +721,7 @@ func decodeNodeRuntimeMetaBatchRPCRequest(body []byte) (nodeRuntimeMetaBatchRPCR
 		return nodeRuntimeMetaBatchRPCRequest{}, err
 	}
 	req := nodeRuntimeMetaBatchRPCRequest{
-		Groups: make([]nodeRuntimeMetaBatchSlotRequest, groupCount),
+		Groups: runtimeMetaSlotReqSlicePool.MakeLen(lease, groupCount),
 	}
 	type groupRange struct {
 		start int
@@ -716,7 +743,7 @@ func decodeNodeRuntimeMetaBatchRPCRequest(body []byte) (nodeRuntimeMetaBatchRPCR
 	if estKeys > runtimeMetaBatchMaxReads {
 		estKeys = runtimeMetaBatchMaxReads
 	}
-	allKeys := make([]metadb.ChannelKey, 0, estKeys)
+	allKeys := channelKeySlicePool.MakeCap(lease, estKeys)
 	type keyStrPatch struct {
 		keyIdx int
 		start  int
@@ -896,6 +923,15 @@ func decodeNodeRuntimeMetaBatchRPCResponseWithHints(
 	hintKeys []metadb.ChannelKey,
 	hintSlots []runtimeMetaSlotSlice,
 ) (nodeRuntimeMetaBatchRPCResponse, error) {
+	return decodeNodeRuntimeMetaBatchRPCResponseWithHintsLease(body, hintKeys, hintSlots, nil)
+}
+
+func decodeNodeRuntimeMetaBatchRPCResponseWithHintsLease(
+	body []byte,
+	hintKeys []metadb.ChannelKey,
+	hintSlots []runtimeMetaSlotSlice,
+	lease *readpool.Lease,
+) (nodeRuntimeMetaBatchRPCResponse, error) {
 	if !runtimeMetaHasMagic(body, nodeRuntimeMetaBatchResponseMagic[:]) {
 		return nodeRuntimeMetaBatchRPCResponse{}, fmt.Errorf("metastore: invalid node runtime metadata batch response codec")
 	}
@@ -913,13 +949,17 @@ func decodeNodeRuntimeMetaBatchRPCResponseWithHints(
 		return nodeRuntimeMetaBatchRPCResponse{}, err
 	}
 	resp := nodeRuntimeMetaBatchRPCResponse{
-		Groups: make([]nodeRuntimeMetaBatchSlotReply, groupCount),
+		Groups: runtimeMetaSlotReplySlicePool.MakeLen(lease, groupCount),
 	}
 	var (
-		allMetas   []*metadb.ChannelRuntimeMeta
-		allPool    []metadb.ChannelRuntimeMeta
-		metaCursor int
-		poolCursor int
+		allMetas      []*metadb.ChannelRuntimeMeta
+		allPool       []metadb.ChannelRuntimeMeta
+		metaCursor    int
+		poolCursor    int
+		u64Arena      = runtimeUint64Arena{lease: lease}
+		patchStack    [128]wireStringPatch
+		patches       = patchStack[:0]
+		totalStrBytes int
 	)
 	if len(hintSlots) == groupCount && len(hintKeys) > 0 {
 		totalHint := 0
@@ -927,8 +967,9 @@ func decodeNodeRuntimeMetaBatchRPCResponseWithHints(
 			totalHint += len(sl.indices)
 		}
 		if totalHint > 0 && totalHint <= runtimeMetaBatchMaxReads {
-			allMetas = make([]*metadb.ChannelRuntimeMeta, totalHint)
-			allPool = make([]metadb.ChannelRuntimeMeta, totalHint)
+			allMetas = runtimeMetaPtrSlicePool.MakeLen(lease, totalHint)
+			allPool = runtimeMetaSlicePool.MakeLen(lease, totalHint)
+			u64Arena.reserve(totalHint * 6)
 		}
 	}
 	totalMetas := 0
@@ -985,7 +1026,7 @@ func decodeNodeRuntimeMetaBatchRPCResponseWithHints(
 				metas = allMetas[metaCursor : metaCursor+metaCount]
 				metaCursor += metaCount
 			} else {
-				metas = make([]*metadb.ChannelRuntimeMeta, metaCount)
+				metas = runtimeMetaPtrSlicePool.MakeLen(lease, metaCount)
 			}
 			var groupIndices []int
 			if g < len(hintSlots) && uint64(hintSlots[g].slotID) == slotID && len(hintSlots[g].indices) == metaCount {
@@ -1008,23 +1049,31 @@ func decodeNodeRuntimeMetaBatchRPCResponseWithHints(
 						expectedChannelID = hintKeys[idx].ChannelID
 					}
 				}
-				meta, next, err := runtimeMetaReadMetaExpected(body, offset, opts, expectedChannelID)
+				var metaDst *metadb.ChannelRuntimeMeta
+				if poolCursor < len(allPool) {
+					metaDst = &allPool[poolCursor]
+					poolCursor++
+				} else {
+					if pool == nil {
+						pool = runtimeMetaSlicePool.MakeLen(lease, metaCount-j)
+					}
+					metaDst = &pool[used]
+					used++
+				}
+				next, spans, err := runtimeMetaReadMetaSpans(body, offset, opts, expectedChannelID, metaDst, &u64Arena)
 				if err != nil {
 					return nodeRuntimeMetaBatchRPCResponse{}, err
 				}
 				offset = next
-				if poolCursor < len(allPool) {
-					allPool[poolCursor] = meta
-					metas[j] = &allPool[poolCursor]
-					poolCursor++
-				} else {
-					if pool == nil {
-						pool = make([]metadb.ChannelRuntimeMeta, metaCount-j)
-					}
-					pool[used] = meta
-					metas[j] = &pool[used]
-					used++
+				if spans.chStart < spans.chEnd {
+					patches = append(patches, wireStringPatch{dst: &metaDst.ChannelID, start: spans.chStart, end: spans.chEnd})
+					totalStrBytes += spans.chEnd - spans.chStart
 				}
+				if spans.wfStart < spans.wfEnd {
+					patches = append(patches, wireStringPatch{dst: &metaDst.WriteFenceToken, start: spans.wfStart, end: spans.wfEnd})
+					totalStrBytes += spans.wfEnd - spans.wfStart
+				}
+				metas[j] = metaDst
 			}
 			reply.Metas = metas
 		}
@@ -1032,5 +1081,6 @@ func decodeNodeRuntimeMetaBatchRPCResponseWithHints(
 	if offset != len(body) {
 		return nodeRuntimeMetaBatchRPCResponse{}, fmt.Errorf("metastore: trailing node runtime metadata batch response bytes")
 	}
+	materializeWireStringPatches(body, patches, totalStrBytes)
 	return resp, nil
 }
