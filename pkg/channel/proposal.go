@@ -51,6 +51,19 @@ func SealProposalManifest(manifest ProposalManifest, records []Record) (Proposal
 	return manifest, entries, true
 }
 
+// SealProposalManifestTail derives and assigns the Channel proposal tail digest
+// and tail EntryIdentity without allocating an intermediate []EntryIdentity slice.
+func SealProposalManifestTail(manifest ProposalManifest, records []Record) (ProposalManifest, EntryIdentity, bool) {
+	return quorumlog.SealProposalManifestTail(manifest, len(records), func(index int) quorumlog.Record {
+		record := records[index]
+		return quorumlog.Record{
+			ID: record.ID, Index: record.Index, Epoch: record.Epoch, Setting: record.Setting,
+			FromUID: record.FromUID, ClientMsgNo: record.ClientMsgNo,
+			ServerTimestampMS: record.ServerTimestampMS, SyncOnce: record.SyncOnce, Payload: record.Payload, Expire: record.Expire, PublicationMetadata: record.PublicationMetadata,
+		}
+	})
+}
+
 // VerifyProposalManifest validates manifest and records and verifies the final
 // chained entry digest without allocating an intermediate []EntryIdentity slice.
 func VerifyProposalManifest(manifest ProposalManifest, records []Record) bool {

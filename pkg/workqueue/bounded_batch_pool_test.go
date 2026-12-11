@@ -183,9 +183,9 @@ func TestBoundedBatchPoolReleasesQueueSlotBeforeHandlerStarts(t *testing.T) {
 		pool.slots <- struct{}{}
 		pool.slots <- struct{}{}
 		pool.taskWG.Add(1)
-		pool.runBatch([]boundedBatchPoolTask[int]{
-			{item: 1, enqueuedAt: time.Now()},
-			{item: 2, enqueuedAt: time.Now()},
+		pool.runBatch(boundedBatchPoolBatch[int]{
+			firstEnqueuedAt: time.Now(),
+			items:           []int{1, 2},
 		})
 		if gotDepth != 0 {
 			t.Fatalf("QueueDepth() inside runBatch handler = %d, want 0", gotDepth)

@@ -9,6 +9,7 @@ import (
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/channel/replication"
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
+	wktransport "github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 var errInvalidQuorumExchangeFrame = errors.New("channels: invalid quorum exchange frame")
@@ -88,34 +89,37 @@ func (l *QuorumPeerLink) Exchange(ctx context.Context, node ch.NodeID, batch rep
 	return l.ExchangeInto(ctx, node, batch, nil)
 }
 
-// ExchangeInto sends one bounded batch in a single framed buffer and decodes
-// its position-correlated result into dst when dst has sufficient capacity.
+// ExchangeInto sends one bounded batch in a pooled request buffer and decodes
+// its position-correlated result from a pooled OwnedBuffer response into dst.
 func (l *QuorumPeerLink) ExchangeInto(ctx context.Context, node ch.NodeID, batch replication.ExchangeBatch, dst []replication.ExchangeItemResult) (replication.ExchangeBatchResult, error) {
 	if l == nil || ctx == nil || l.local == 0 || l.caller == nil || node == 0 || node == l.local {
 		return replication.ExchangeBatchResult{}, ch.ErrInvalidConfig
 	}
 	var prefix [binary.MaxVarintLen64]byte
 	prefixLen := binary.PutUvarint(prefix[:], uint64(l.local))
-	frame := make([]byte, prefixLen, prefixLen+replication.EstimateExchangeBatchSize(batch))
-	copy(frame, prefix[:prefixLen])
-	var err error
-	frame, err = replication.AppendExchangeBatch(frame, batch)
+	rb, reqSlice := wktransport.AcquireRPCRequestBuffer(prefixLen + replication.EstimateExchangeBatchSize(batch))
+	reqSlice = append(reqSlice, prefix[:prefixLen]...)
+	frame, err := replication.AppendExchangeBatch(reqSlice, batch)
+	if err != nil {
+		rb.Release()
+		return replication.ExchangeBatchResult{}, err
+	}
+	reqBuf := rb.Finalize(frame)
+	response, err := clusternet.CallOwnedBufferWithOwnedResponse(ctx, l.caller, uint64(node), clusternet.RPCChannelQuorumExchange, reqBuf)
 	if err != nil {
 		return replication.ExchangeBatchResult{}, err
 	}
-	response, err := clusternet.CallOwnedPayload(ctx, l.caller, uint64(node), clusternet.RPCChannelQuorumExchange, frame)
-	if err != nil {
-		return replication.ExchangeBatchResult{}, err
-	}
-	return replication.DecodeExchangeBatchResultInto(response, dst)
+	defer response.Release()
+	return replication.DecodeExchangeBatchResultInto(response.Bytes(), dst)
 }
 
-// RegisterQuorumExchangeHandlerOn registers the stable quorum exchange RPC.
+// RegisterQuorumExchangeHandlerOn registers the stable quorum exchange RPC with
+// pooled zero-copy response ownership when the registrar supports OwnedHandler.
 func RegisterQuorumExchangeHandlerOn(registrar HandlerRegistrar, server QuorumExchangeServer) {
-	registrar.Register(clusternet.RPCChannelQuorumExchange, clusternet.HandlerFunc(func(ctx context.Context, payload []byte) ([]byte, error) {
+	handleQuorum := func(ctx context.Context, payload []byte, encodeOwned bool) (wktransport.EncodedRPCResponse, []byte, error) {
 		origin, size := binary.Uvarint(payload)
 		if size <= 0 || origin == 0 || size == len(payload) {
-			return nil, errInvalidQuorumExchangeFrame
+			return wktransport.EncodedRPCResponse{}, nil, errInvalidQuorumExchangeFrame
 		}
 		into, canBorrow := server.(quorumExchangeServerInto)
 		if canBorrow {
@@ -123,32 +127,57 @@ func RegisterQuorumExchangeHandlerOn(registrar HandlerRegistrar, server QuorumEx
 				canBorrow = false
 			}
 		}
+		var result replication.ExchangeBatchResult
 		if !canBorrow {
 			batch, err := replication.DecodeExchangeBatch(payload[size:])
 			if err != nil {
-				return nil, err
+				return wktransport.EncodedRPCResponse{}, nil, err
 			}
-			result, err := server.Handle(ctx, ch.NodeID(origin), batch)
+			result, err = server.Handle(ctx, ch.NodeID(origin), batch)
 			if err != nil {
-				return nil, err
+				return wktransport.EncodedRPCResponse{}, nil, err
 			}
-			return replication.EncodeExchangeBatchResult(result)
+		} else {
+			scratch := borrowQuorumExchangeHandlerScratch()
+			defer releaseQuorumExchangeHandlerScratch(scratch)
+			batch, reqs, err := replication.DecodeExchangeBatchInto(payload[size:], scratch.items, scratch.replicates)
+			scratch.items = batch.Items
+			scratch.replicates = reqs
+			if err != nil {
+				return wktransport.EncodedRPCResponse{}, nil, err
+			}
+			result, err = into.HandleInto(ctx, ch.NodeID(origin), batch, scratch.resultItems)
+			scratch.resultItems = result.Items
+			if err != nil {
+				return wktransport.EncodedRPCResponse{}, nil, err
+			}
 		}
-		scratch := borrowQuorumExchangeHandlerScratch()
-		defer releaseQuorumExchangeHandlerScratch(scratch)
-		batch, reqs, err := replication.DecodeExchangeBatchInto(payload[size:], scratch.items, scratch.replicates)
-		scratch.items = batch.Items
-		scratch.replicates = reqs
-		if err != nil {
-			return nil, err
+		if encodeOwned {
+			est := replication.EstimateExchangeBatchResultSize(result)
+			rb, dst := wktransport.AcquireRPCResponseBuffer(est)
+			encoded, err := replication.AppendExchangeBatchResult(dst, result)
+			if err != nil {
+				rb.Release()
+				return wktransport.EncodedRPCResponse{}, nil, err
+			}
+			if enc, finalized := rb.TryFinalize(encoded); finalized {
+				return enc, nil, nil
+			}
+			return wktransport.EncodedRPCResponse{}, encoded, nil
 		}
-		result, err := into.HandleInto(ctx, ch.NodeID(origin), batch, scratch.resultItems)
-		scratch.resultItems = result.Items
-		if err != nil {
-			return nil, err
-		}
-		return replication.EncodeExchangeBatchResult(result)
-	}))
+		raw, err := replication.EncodeExchangeBatchResult(result)
+		return wktransport.EncodedRPCResponse{}, raw, err
+	}
+
+	registrar.Register(clusternet.RPCChannelQuorumExchange, clusternet.OwnedHandler{
+		Fallback: func(ctx context.Context, payload []byte) ([]byte, error) {
+			_, raw, err := handleQuorum(ctx, payload, false)
+			return raw, err
+		},
+		Owned: func(ctx context.Context, payload []byte) (wktransport.EncodedRPCResponse, []byte, error) {
+			return handleQuorum(ctx, payload, true)
+		},
+	})
 }
 
 var _ replication.PeerLink = (*QuorumPeerLink)(nil)

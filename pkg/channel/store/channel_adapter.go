@@ -755,7 +755,20 @@ func (f *MessageDBFactory) ListLatestMessages(ctx context.Context, beforeMessage
 
 // AppendLeaderBatch appends leader records for multiple channels through one message DB batch request when possible.
 func (f *MessageDBFactory) AppendLeaderBatch(ctx context.Context, items []AppendLeaderBatchItem) []AppendLeaderBatchResult {
-	results := make([]AppendLeaderBatchResult, len(items))
+	return f.AppendLeaderBatchInto(ctx, items, nil)
+}
+
+// AppendLeaderBatchInto appends leader records for multiple channels into
+// resultsDst when it has sufficient capacity and packs multi-item message
+// encodings into contiguous immutable slabs.
+func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []AppendLeaderBatchItem, resultsDst []AppendLeaderBatchResult) []AppendLeaderBatchResult {
+	var results []AppendLeaderBatchResult
+	if cap(resultsDst) >= len(items) {
+		results = resultsDst[:len(items)]
+		clear(results)
+	} else {
+		results = make([]AppendLeaderBatchResult, len(items))
+	}
 	if len(items) == 0 {
 		return results
 	}
@@ -786,13 +799,37 @@ func (f *MessageDBFactory) AppendLeaderBatch(ctx context.Context, items []Append
 			}
 		}
 	}()
+	// For multi-channel batches, pack all items' encoded records and payloads
+	// into one contiguous immutable records slab and one contiguous immutable
+	// payload slab (never pooled, so canceled callers cannot alias async commits).
+	var (
+		recordsSlab []channel.Record
+		payloadSlab []byte
+	)
+	if len(items) > 1 {
+		totalRecords, totalPayload := estimateBatchMessageDBEncoding(items)
+		if totalRecords > 0 {
+			recordsSlab = make([]channel.Record, 0, totalRecords)
+		}
+		if totalPayload > 0 {
+			payloadSlab = make([]byte, 0, totalPayload)
+		}
+	}
 	for i, item := range items {
 		if !item.Request.Class.Valid() {
 			results[i].Err = ch.ErrInvalidConfig
 			results[i].Outcome = AppendOutcomeDefinitelyNotWritten
 			continue
 		}
-		records, err := encodeRecordsForMessageDB(item.ChannelID, item.Request.Records)
+		var (
+			records []channel.Record
+			err     error
+		)
+		if len(items) > 1 {
+			records, recordsSlab, payloadSlab, err = encodeRecordsForMessageDBIntoSlab(item.ChannelID, item.Request.Records, recordsSlab, payloadSlab)
+		} else {
+			records, err = encodeRecordsForMessageDB(item.ChannelID, item.Request.Records)
+		}
 		if err != nil {
 			results[i].Err = err
 			results[i].Outcome = AppendOutcomeDefinitelyNotWritten
@@ -1742,6 +1779,64 @@ func (a *messageDBChannelStoreAdapter) Close() error {
 
 func (a *messageDBChannelStoreAdapter) encodeRecords(records []ch.Record) ([]channel.Record, error) {
 	return encodeRecordsForMessageDB(a.id, records)
+}
+
+func estimateBatchMessageDBEncoding(items []AppendLeaderBatchItem) (totalRecords, totalPayload int) {
+	for i := range items {
+		if !items[i].Request.Class.Valid() {
+			continue
+		}
+		recs := items[i].Request.Records
+		totalRecords += len(recs)
+		for j := range recs {
+			if len(recs[j].PublicationMetadata) == 0 {
+				totalPayload += dbCompatibleMessageEncodedSize(items[i].ChannelID.ID, &recs[j])
+			}
+		}
+	}
+	return totalRecords, totalPayload
+}
+
+func encodeRecordsForMessageDBIntoSlab(id ch.ChannelID, records []ch.Record, recordsSlab []channel.Record, payloadSlab []byte) ([]channel.Record, []channel.Record, []byte, error) {
+	if len(records) == 0 {
+		return []channel.Record{}, recordsSlab, payloadSlab, nil
+	}
+	recStart := len(recordsSlab)
+	for i := range records {
+		record := &records[i]
+		msg := channel.Message{
+			MessageID:           record.ID,
+			MessageSeq:          record.Index,
+			Framer:              frame.Framer{SyncOnce: record.SyncOnce, RedDot: record.RedDot},
+			Setting:             frame.Setting(record.Setting),
+			Expire:              record.Expire,
+			ChannelID:           id.ID,
+			ChannelType:         id.Type,
+			FromUID:             record.FromUID,
+			ClientMsgNo:         record.ClientMsgNo,
+			ServerTimestampMS:   record.ServerTimestampMS,
+			Payload:             record.Payload,
+			PublicationMetadata: record.PublicationMetadata,
+		}
+		var (
+			payload []byte
+			err     error
+		)
+		if payloadSlab != nil && len(record.PublicationMetadata) == 0 {
+			start := len(payloadSlab)
+			payloadSlab = appendDBCompatibleMessage(payloadSlab, msg)
+			end := len(payloadSlab)
+			payload = payloadSlab[start:end:end]
+		} else {
+			payload, err = encodeDBCompatibleMessage(msg)
+			if err != nil {
+				return nil, recordsSlab[:recStart], payloadSlab, ch.ErrInvalidConfig
+			}
+		}
+		recordsSlab = append(recordsSlab, channel.Record{ID: record.ID, Index: record.Index, Epoch: record.Epoch, Payload: payload, SizeBytes: len(payload)})
+	}
+	recEnd := len(recordsSlab)
+	return recordsSlab[recStart:recEnd:recEnd], recordsSlab, payloadSlab, nil
 }
 
 func encodeRecordsForMessageDB(id ch.ChannelID, records []ch.Record) ([]channel.Record, error) {

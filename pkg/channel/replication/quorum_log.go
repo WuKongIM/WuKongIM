@@ -539,8 +539,7 @@ func (l *quorumLog) loadCommittedManifest(ctx context.Context, state *quorumChan
 		manifest.FenceVersion != state.authority.ID.FenceVersion {
 		return ch.ProposalManifest{}, false, ch.ErrLogConflict
 	}
-	sealed, entries, ok := ch.SealProposalManifest(manifest, result.Records)
-	if !ok || sealed != manifest || len(entries) == 0 {
+	if !ch.VerifyProposalManifest(manifest, result.Records) {
 		return ch.ProposalManifest{}, false, ch.ErrLogConflict
 	}
 	return manifest, true, nil
@@ -563,13 +562,17 @@ func (l *quorumLog) finishCommit(state *quorumChannel, proposal durableProposal,
 	if !result.localDurable || result.durableVotes < state.authority.WriteQuorum || !result.outcome.Durable() {
 		return Receipt{}, errDurableQuorumUnavailable
 	}
-	_, entries, ok := ch.SealProposalManifest(proposal.manifest, proposal.records)
-	if !ok || len(entries) == 0 {
-		return Receipt{}, ch.ErrLogConflict
+	tail := proposal.tailIdentity
+	if tail.Digest != proposal.manifest.Digest || tail.Index != proposal.last || tail.Index == 0 {
+		var ok bool
+		_, tail, ok = ch.SealProposalManifestTail(proposal.manifest, proposal.records)
+		if !ok {
+			return Receipt{}, ch.ErrLogConflict
+		}
 	}
 	state.frontier = ReplicaState{
 		LEO: proposal.last, Committed: proposal.committed,
-		Manifest: proposal.manifest, TailIdentity: entries[len(entries)-1],
+		Manifest: proposal.manifest, TailIdentity: tail,
 	}
 	state.hw = proposal.last
 	state.pending = nil
@@ -657,19 +660,19 @@ func sealAppendProposal(
 	if replayRetirement {
 		version = quorumlog.MQTTReplayRetirementProposalManifestVersion
 	}
-	manifest, entries, ok := ch.SealProposalManifest(ch.ProposalManifest{
+	manifest, tailIdentity, ok := ch.SealProposalManifestTail(ch.ProposalManifest{
 		Version:      version,
 		ChannelEpoch: authority.ID.ChannelEpoch, LeaderTerm: authority.ID.LeaderTerm, FenceVersion: authority.ID.FenceVersion,
 		CommandID: command, BaseOffset: frontier.LEO, LastOffset: frontier.LEO + uint64(len(frozen)),
 		PreviousTerm: frontier.TailIdentity.LeaderTerm, PreviousIndex: frontier.LEO, PreviousDigest: frontier.TailIdentity.Digest,
 	}, frozen)
-	if !ok || len(entries) != len(frozen) {
+	if !ok {
 		return durableProposal{}, ch.ErrInvalidConfig
 	}
 	return durableProposal{
 		first: frontier.LEO + 1, last: manifest.LastOffset,
 		channelKey: authority.Key, channelID: authority.ChannelID, leader: authority.Leader,
-		manifest: manifest, records: frozen, committed: hw,
+		manifest: manifest, tailIdentity: tailIdentity, records: frozen, committed: hw,
 		payloadsImmutable:         true,
 		serverAllocatedMessageIDs: serverAllocatedMessageIDs,
 	}, nil
@@ -716,8 +719,7 @@ func sameProposalContent(retained ch.ProposalManifest, records []ch.Record, acti
 		uint64(len(records)) != retained.LastOffset-retained.BaseOffset {
 		return false
 	}
-	manifest, _, ok := ch.SealProposalManifest(retained, records)
-	return ok && manifest == retained
+	return ch.VerifyProposalManifest(retained, records)
 }
 
 func cloneRecords(records []ch.Record) []ch.Record {
