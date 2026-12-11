@@ -658,10 +658,39 @@ func (c *stateConn) WriteOwned(data []byte, releaser transport.OwnedPayloadRelea
 	if c.state.runtime != nil && c.state.runtime.opts.Network == "websocket" {
 		return c.writeWebSocketOwned(data, transport.WebSocketMessageUnknown, releaser)
 	}
+	return c.writeTCPOwned(data, releaser, nil)
+}
+
+// WriteOwnedObserved submits a caller-owned TCP payload and invokes both
+// releaser and complete once the gnet eventloop finishes consuming the slice.
+// Pre-submission rejections synchronously release the payload without invoking complete.
+func (c *stateConn) WriteOwnedObserved(data []byte, _ string, releaser transport.OwnedPayloadReleaser, complete func(error)) error {
+	if c.state.closeReceipt.Load() != nil {
+		if releaser != nil {
+			releaser.ReleasePayload()
+		}
+		return transport.ErrConnectionClosing
+	}
+	if c.state.runtime != nil && c.state.runtime.opts.Network == "websocket" {
+		return c.writeWebSocketOwned(data, transport.WebSocketMessageUnknown, releaser)
+	}
+	return c.writeTCPOwned(data, releaser, complete)
+}
+
+func (c *stateConn) writeTCPOwned(data []byte, releaser transport.OwnedPayloadReleaser, complete func(error)) error {
 	if len(data) == 0 {
 		if releaser != nil {
 			releaser.ReleasePayload()
 		}
+		if complete == nil {
+			return c.state.raw.AsyncWrite(data, nil)
+		}
+		return c.state.raw.AsyncWrite(data, func(_ gnetv2.Conn, err error) error {
+			complete(err)
+			return nil
+		})
+	}
+	if releaser == nil && complete == nil && c.state.maxOutboundBytes <= 0 {
 		return c.state.raw.AsyncWrite(data, nil)
 	}
 	c.state.outboundSubmitMu.Lock()
@@ -672,7 +701,7 @@ func (c *stateConn) WriteOwned(data []byte, releaser transport.OwnedPayloadRelea
 		}
 		return c.state.outboundSubmitErr
 	}
-	snapshot, admitted := c.state.beginOutboundWriteWithReleaser(len(data), nil, releaser, nil)
+	snapshot, admitted := c.state.beginOutboundWriteWithReleaser(len(data), nil, releaser, complete)
 	if !admitted {
 		if releaser != nil {
 			releaser.ReleasePayload()
@@ -690,18 +719,7 @@ func (c *stateConn) WriteOwned(data []byte, releaser transport.OwnedPayloadRelea
 }
 
 func (c *stateConn) writeTCP(data []byte, complete func(error)) error {
-	if c.state.maxOutboundBytes <= 0 || len(data) == 0 {
-		if complete == nil {
-			return c.state.raw.AsyncWrite(data, nil)
-		}
-		return c.state.raw.AsyncWrite(data, func(_ gnetv2.Conn, err error) error {
-			complete(err)
-			return nil
-		})
-	}
-	return c.asyncWriteWithOutboundLimit(len(data), nil, complete, func(callback gnetv2.AsyncCallback) error {
-		return c.state.raw.AsyncWrite(data, callback)
-	})
+	return c.writeTCPOwned(data, nil, complete)
 }
 
 func (c *stateConn) WriteWebSocketMessage(data []byte, messageType transport.WebSocketMessageType) error {
@@ -1276,4 +1294,5 @@ func (c *stateConn) PeerAddr() string {
 
 var _ transport.PeerAddress = (*stateConn)(nil)
 var _ transport.Conn = (*stateConn)(nil)
+var _ transport.OwnedObservedWriter = (*stateConn)(nil)
 var _ transport.WebSocketMessageWriter = (*stateConn)(nil)

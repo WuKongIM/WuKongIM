@@ -16,32 +16,33 @@ const (
 )
 
 // RecvPacket 收到消息的包
+// Fields are ordered pointer-bearing first and scalar sizes descending to keep
+// GC pointer scanning short and avoid alignment padding.
 type RecvPacket struct {
-	Framer
-	Setting     Setting
 	MsgKey      string // 用于验证此消息是否合法（仿中间人篡改）
-	Expire      uint32 // 消息过期时间 0 表示永不过期
-	MessageID   int64  // 服务端的消息ID(全局唯一)
-	MessageSeq  uint64 // 消息序列号 （用户唯一，有序递增）
 	ClientMsgNo string // 客户端唯一标示
-
-	// 以下三个字段在5版本后不再支持
-	StreamNo   string     // 流式编号
-	StreamId   uint64     // 流式序列号
-	StreamFlag StreamFlag // 流式标示
-
-	Timestamp   int32  // 服务器消息时间戳(10位，到秒)
-	ChannelID   string // 频道ID
-	ChannelType uint8  // 频道类型
-	Topic       string // 话题ID
-	FromUID     string // 发送者UID
-	Payload     []byte // 消息内容
-
-	// ---------- 以下不参与编码 ------------
-	ClientSeq uint64 // 客户端提供的序列号，在客户端内唯一
+	// 以下 StreamNo/StreamId/StreamFlag 三个字段在5版本后不再支持
+	StreamNo  string // 流式编号
+	ChannelID string // 频道ID
+	Topic     string // 话题ID
+	FromUID   string // 发送者UID
+	Payload   []byte // 消息内容
 	// PublicationMetadata carries optional durable publication metadata for
 	// JSON-RPC RECV projection without altering the binary WKProto v6 wire frame.
 	PublicationMetadata []byte
+
+	Framer
+	MessageID  int64  // 服务端的消息ID(全局唯一)
+	MessageSeq uint64 // 消息序列号 （用户唯一，有序递增）
+	StreamId   uint64 // 流式序列号
+	// ---------- 以下不参与编码 ------------
+	ClientSeq uint64 // 客户端提供的序列号，在客户端内唯一
+
+	Expire      uint32 // 消息过期时间 0 表示永不过期
+	Timestamp   int32  // 服务器消息时间戳(10位，到秒)
+	Setting     Setting
+	ChannelType uint8      // 频道类型
+	StreamFlag  StreamFlag // 流式标示
 }
 
 func (r *RecvPacket) Reset() {

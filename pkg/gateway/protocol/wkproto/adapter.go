@@ -114,17 +114,27 @@ func (a *Adapter) DecodeInto(sess session.Session, in []byte, dst []frame.Frame)
 	if sessVersion, ok := sessionVersion(sess, false); ok {
 		version = sessVersion
 	}
+	encryptedSession := wkprotoenc.SessionEncryptionEnabled(sess)
 	for consumed < len(in) {
-		f, n, err := a.codec.DecodeFrame(in[consumed:], version)
+		var (
+			f   frame.Frame
+			n   int
+			err error
+		)
+		if !encryptedSession {
+			f, n, err = a.codec.DecodeFrameDetached(in[consumed:], version)
+		} else {
+			f, n, err = a.codec.DecodeFrame(in[consumed:], version)
+		}
 		if err != nil {
 			return nil, 0, err
 		}
 		if f == nil || n == 0 {
 			break
 		}
-		if send, ok := f.(*frame.SendPacket); ok {
+		if send, ok := f.(*frame.SendPacket); ok && encryptedSession {
 			decrypted := false
-			if !send.Setting.IsSet(frame.SettingNoEncrypt) && wkprotoenc.SessionEncryptionEnabled(sess) {
+			if !send.Setting.IsSet(frame.SettingNoEncrypt) {
 				if err := decryptSendPacketForSession(sess, send); err != nil {
 					return nil, 0, err
 				}

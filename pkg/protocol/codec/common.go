@@ -8,11 +8,15 @@ const (
 )
 
 func ToFixHeaderUint8(f frame.Frame) uint8 {
-	typeAndFlags := encodeBool(f.GetDUP())<<3 | encodeBool(f.GetsyncOnce())<<2 | encodeBool(f.GetRedDot())<<1 | encodeBool(f.GetNoPersist())
-	if f.GetFrameType() == frame.CONNACK {
-		typeAndFlags = encodeBool(f.GetHasServerVersion())
+	return toFixHeaderUint8FromFramer(f.GetFrameType(), f.GetDUP(), f.GetsyncOnce(), f.GetRedDot(), f.GetNoPersist(), f.GetHasServerVersion())
+}
+
+func toFixHeaderUint8FromFramer(frameType frame.FrameType, dup, syncOnce, redDot, noPersist, hasServerVersion bool) uint8 {
+	typeAndFlags := encodeBool(dup)<<3 | encodeBool(syncOnce)<<2 | encodeBool(redDot)<<1 | encodeBool(noPersist)
+	if frameType == frame.CONNACK {
+		typeAndFlags = encodeBool(hasServerVersion)
 	}
-	return byte(int(f.GetFrameType()<<4) | typeAndFlags)
+	return byte(int(frameType<<4) | typeAndFlags)
 }
 
 func FramerFromUint8(v uint8) frame.Framer {

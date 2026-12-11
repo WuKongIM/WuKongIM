@@ -145,7 +145,7 @@ func TestDecodeRecvackAllocBudget(t *testing.T) {
 			t.Fatalf("decoded = %#v", decoded)
 		}
 	})
-	assert.Equal(t, float64(1), allocs, "DecodeFrame(RECVACK) should allocate only the returned packet")
+	assert.LessOrEqual(t, allocs, float64(1), "DecodeFrame(RECVACK) should allocate at most one object per packet")
 }
 
 func BenchmarkRecvEncodeFrame(b *testing.B) {

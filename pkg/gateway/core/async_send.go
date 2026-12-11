@@ -189,6 +189,27 @@ func (e *sendExecutor) submit(state *sessionState, replyToken string, send *fram
 	// created until both global and shard admission succeed.
 	return e.enqueue(shard, asyncDispatchTask{state: state, replyToken: replyToken, frame: cloneAsyncSendFrame(send, stateOwnsDecodedFrames(state)), orderKey: key})
 }
+
+// submitOwned transfers ownership of a freshly decoded SendPacket directly when
+// the protocol guarantees decoded-frame ownership, avoiding a redundant struct
+// clone while still capping Payload capacity.
+func (e *sendExecutor) submitOwned(state *sessionState, replyToken string, send *frame.SendPacket) bool {
+	if send == nil {
+		return false
+	}
+	shard, key, ok := e.admit(state, send)
+	if !ok {
+		return false
+	}
+	var queued frame.Frame
+	if stateOwnsDecodedFrames(state) {
+		send.Payload = send.Payload[:len(send.Payload):len(send.Payload)]
+		queued = send
+	} else {
+		queued = cloneAsyncSendFrame(send, false)
+	}
+	return e.enqueue(shard, asyncDispatchTask{state: state, replyToken: replyToken, frame: queued, orderKey: key})
+}
 func (e *sendExecutor) submitPacket(state *sessionState, packet protocol.InboundPacket) bool {
 	if e == nil || e.server == nil || !e.server.reservePacketBytes(packet.Bytes) {
 		return false

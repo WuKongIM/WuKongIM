@@ -69,23 +69,46 @@ func (s *cryptoState) currentSession() *wkprotoenc.SessionCrypto {
 	return s.session
 }
 
-func buildSendPacket(msg Message, assignedSeq uint64) (*frame.SendPacket, error) {
+func validateSendMessage(msg Message, assignedSeq uint64) error {
 	if len(msg.Payload) > codec.PayloadMaxSize {
-		return nil, ErrPayloadTooLarge
+		return ErrPayloadTooLarge
 	}
 	if msg.ChannelID == "" {
-		return nil, fmt.Errorf("%w: channel id is required", ErrInvalidMessage)
+		return fmt.Errorf("%w: channel id is required", ErrInvalidMessage)
 	}
 	if msg.ChannelType == 0 {
-		return nil, fmt.Errorf("%w: channel type is required", ErrInvalidMessage)
+		return fmt.Errorf("%w: channel type is required", ErrInvalidMessage)
 	}
 	if assignedSeq == 0 {
-		return nil, fmt.Errorf("%w: client sequence is required", ErrInvalidMessage)
+		return fmt.Errorf("%w: client sequence is required", ErrInvalidMessage)
 	}
 	if assignedSeq > uint64(^uint32(0)) {
-		return nil, ErrClientSeqExhausted
+		return ErrClientSeqExhausted
 	}
+	return nil
+}
 
+func populateSendPacket(dst *frame.SendPacket, msg Message, assignedSeq uint64) error {
+	if err := validateSendMessage(msg, assignedSeq); err != nil {
+		return err
+	}
+	*dst = frame.SendPacket{
+		Setting:     msg.Setting,
+		Expire:      msg.Expire,
+		ClientSeq:   assignedSeq,
+		ClientMsgNo: msg.ClientMsgNo,
+		ChannelID:   msg.ChannelID,
+		ChannelType: msg.ChannelType,
+		Topic:       msg.Topic,
+		Payload:     msg.Payload,
+	}
+	return nil
+}
+
+func buildSendPacket(msg Message, assignedSeq uint64) (*frame.SendPacket, error) {
+	if err := validateSendMessage(msg, assignedSeq); err != nil {
+		return nil, err
+	}
 	return &frame.SendPacket{
 		Setting:     msg.Setting,
 		Expire:      msg.Expire,
@@ -125,18 +148,31 @@ func (s *cryptoState) sealSend(pkt *frame.SendPacket) (*frame.SendPacket, error)
 }
 
 func sealSendWithSession(pkt *frame.SendPacket, session *wkprotoenc.SessionCrypto) (*frame.SendPacket, error) {
+	var sealed frame.SendPacket
+	out, err := sealSendWithSessionInto(&sealed, pkt, session)
+	if err != nil {
+		return nil, err
+	}
+	if out == &sealed {
+		copied := sealed
+		return &copied, nil
+	}
+	return out, nil
+}
+
+func sealSendWithSessionInto(dst *frame.SendPacket, pkt *frame.SendPacket, session *wkprotoenc.SessionCrypto) (*frame.SendPacket, error) {
 	if pkt == nil || pkt.Setting.IsSet(frame.SettingNoEncrypt) || session == nil {
 		return pkt, nil
 	}
-	sealed := *pkt
+	*dst = *pkt
 	encrypted, err := wkprotoenc.EncryptPayloadWithCrypto(pkt.Payload, session)
 	if err != nil {
 		return nil, err
 	}
-	sealed.Payload = encrypted
-	sealed.MsgKey, err = wkprotoenc.SendMsgKeyWithCrypto(&sealed, session)
+	dst.Payload = encrypted
+	dst.MsgKey, err = wkprotoenc.SendMsgKeyWithCrypto(dst, session)
 	if err != nil {
 		return nil, err
 	}
-	return &sealed, nil
+	return dst, nil
 }
