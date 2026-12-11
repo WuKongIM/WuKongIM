@@ -13,9 +13,7 @@ import (
 
 const hexLowerDigits = "0123456789abcdef"
 
-// encodeSendPermissionRequestJSON encodes q into strict encoding/json-compatible
-// wire bytes without reflection.
-func encodeSendPermissionRequestJSON(q sendPermissionRequest) ([]byte, error) {
+func estimateSendPermissionRequestJSONBytes(q sendPermissionRequest) int {
 	est := 32 + len(q.Groups)*140
 	for i := range q.Groups {
 		for j := range q.Groups[i].Reads {
@@ -25,7 +23,19 @@ func encodeSendPermissionRequestJSON(q sendPermissionRequest) ([]byte, error) {
 	if est > sendPermissionMaxBytes+64 {
 		est = sendPermissionMaxBytes + 64
 	}
-	b := make([]byte, 0, est)
+	return est
+}
+
+// encodeSendPermissionRequestJSON encodes q into strict encoding/json-compatible
+// wire bytes without reflection.
+func encodeSendPermissionRequestJSON(q sendPermissionRequest) ([]byte, error) {
+	return appendSendPermissionRequestJSON(make([]byte, 0, estimateSendPermissionRequestJSONBytes(q)), q)
+}
+
+// appendSendPermissionRequestJSON appends the strict encoding/json-compatible
+// wire representation of q to dst without reflection.
+func appendSendPermissionRequestJSON(b []byte, q sendPermissionRequest) ([]byte, error) {
+	start := len(b)
 	b = append(b, `{"format":`...)
 	b = strconv.AppendInt(b, int64(q.Format), 10)
 	b = append(b, `,"groups":`...)
@@ -71,15 +81,13 @@ func encodeSendPermissionRequestJSON(q sendPermissionRequest) ([]byte, error) {
 		b = append(b, ']')
 	}
 	b = append(b, '}')
-	if len(b) > sendPermissionMaxBytes {
+	if len(b)-start > sendPermissionMaxBytes {
 		return nil, metadb.ErrInvalidArgument
 	}
 	return b, nil
 }
 
-// encodeSendPermissionReplyJSON encodes r into strict encoding/json-compatible
-// wire bytes without reflection.
-func encodeSendPermissionReplyJSON(r sendPermissionReply) ([]byte, error) {
+func estimateSendPermissionReplyJSONBytes(r sendPermissionReply) int {
 	est := 48 + len(r.Error) + len(r.Groups)*160
 	for i := range r.Groups {
 		g := &r.Groups[i]
@@ -101,7 +109,19 @@ func encodeSendPermissionReplyJSON(r sendPermissionReply) ([]byte, error) {
 	if est > sendPermissionMaxBytes+64 {
 		est = sendPermissionMaxBytes + 64
 	}
-	b := make([]byte, 0, est)
+	return est
+}
+
+// encodeSendPermissionReplyJSON encodes r into strict encoding/json-compatible
+// wire bytes without reflection.
+func encodeSendPermissionReplyJSON(r sendPermissionReply) ([]byte, error) {
+	return appendSendPermissionReplyJSON(make([]byte, 0, estimateSendPermissionReplyJSONBytes(r)), r)
+}
+
+// appendSendPermissionReplyJSON appends the strict encoding/json-compatible
+// wire representation of r to dst without reflection.
+func appendSendPermissionReplyJSON(b []byte, r sendPermissionReply) ([]byte, error) {
+	start := len(b)
 	b = append(b, '{')
 	if r.Error != "" {
 		b = append(b, `"error":`...)
@@ -149,7 +169,7 @@ func encodeSendPermissionReplyJSON(r sendPermissionReply) ([]byte, error) {
 		b = append(b, ']')
 	}
 	b = append(b, '}')
-	if len(b) > sendPermissionMaxBytes {
+	if len(b)-start > sendPermissionMaxBytes {
 		return nil, metadb.ErrInvalidArgument
 	}
 	return b, nil

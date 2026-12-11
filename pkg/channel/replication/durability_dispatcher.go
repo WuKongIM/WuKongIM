@@ -3,11 +3,58 @@ package replication
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 )
+
+const maxPooledHedgeTimers = 64
+
+// hedgeTimer reuses one dispatcher-scoped AfterFunc timer across durable
+// quorum rounds without allocating a timer or callback closure per round.
+// Keeping timers scoped to batchingDurabilityDispatcher preserves
+// testing/synctest bubbles.
+type hedgeTimer struct {
+	mu     sync.Mutex
+	t      *time.Timer
+	target *durableRound
+}
+
+func (ht *hedgeTimer) arm(target *durableRound, d time.Duration) {
+	ht.mu.Lock()
+	ht.target = target
+	if ht.t == nil {
+		ht.t = time.AfterFunc(d, ht.fire)
+	} else {
+		ht.t.Reset(d)
+	}
+	ht.mu.Unlock()
+}
+
+func (ht *hedgeTimer) disarm() bool {
+	ht.mu.Lock()
+	stopped := ht.t != nil && ht.t.Stop()
+	ht.target = nil
+	ht.mu.Unlock()
+	return stopped
+}
+
+func (ht *hedgeTimer) fire() {
+	ht.mu.Lock()
+	target := ht.target
+	ht.target = nil
+	ht.mu.Unlock()
+	if target != nil {
+		target.onHedge()
+	}
+}
+
+type hedgeTimerProvider interface {
+	acquireHedgeTimer(time.Duration, *durableRound) *hedgeTimer
+	releaseHedgeTimer(*hedgeTimer)
+}
 
 var errReplicaNeedsRepair = errors.New("channel replication: follower needs repair")
 
@@ -25,11 +72,51 @@ type followerRepairSink interface {
 // batchingDurabilityDispatcher keeps local durability and peer transport as
 // separate adapters while presenting one commit-round admission surface.
 type batchingDurabilityDispatcher struct {
-	ownerContext context.Context
-	local        localDurabilitySubmitter
-	peers        *peerBatcher
-	repairs      followerRepairSink
-	hedgeDelay   time.Duration
+	ownerContext      context.Context
+	local             localDurabilitySubmitter
+	peers             *peerBatcher
+	repairs           followerRepairSink
+	hedgeDelay        time.Duration
+	hedgeTimerMu      sync.Mutex
+	hedgeTimersClosed bool
+	hedgeTimers       []*hedgeTimer
+}
+
+func (d *batchingDurabilityDispatcher) acquireHedgeTimer(delay time.Duration, target *durableRound) *hedgeTimer {
+	var ht *hedgeTimer
+	d.hedgeTimerMu.Lock()
+	if n := len(d.hedgeTimers); n > 0 {
+		ht = d.hedgeTimers[n-1]
+		d.hedgeTimers[n-1] = nil
+		d.hedgeTimers = d.hedgeTimers[:n-1]
+	}
+	d.hedgeTimerMu.Unlock()
+	if ht == nil {
+		ht = &hedgeTimer{}
+	}
+	ht.arm(target, delay)
+	return ht
+}
+
+func (d *batchingDurabilityDispatcher) releaseHedgeTimer(ht *hedgeTimer) {
+	if d == nil || ht == nil {
+		return
+	}
+	d.hedgeTimerMu.Lock()
+	if !d.hedgeTimersClosed && len(d.hedgeTimers) < maxPooledHedgeTimers {
+		d.hedgeTimers = append(d.hedgeTimers, ht)
+	}
+	d.hedgeTimerMu.Unlock()
+}
+
+func (d *batchingDurabilityDispatcher) closeHedgeTimers() {
+	if d == nil {
+		return
+	}
+	d.hedgeTimerMu.Lock()
+	d.hedgeTimersClosed = true
+	d.hedgeTimers = nil
+	d.hedgeTimerMu.Unlock()
 }
 
 func (d *batchingDurabilityDispatcher) submitLocal(ctx context.Context, proposal durableProposal, complete func(durabilityCompletion)) error {

@@ -3,7 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/channel/replication"
@@ -19,6 +19,45 @@ type quorumSubmitter interface {
 	SubmitCommit(context.Context, replication.Proposal, func(replication.Receipt, error)) error
 }
 
+// deferredQuorumCommit binds the once-only completion state and embedded result
+// payload for one deferred quorum commit into a single allocation instead of
+// separate sync.Once, closure, and QuorumCommitResult heap allocations.
+type deferredQuorumCommit struct {
+	pool    *Pool
+	task    Task
+	taskCtx context.Context
+	cancel  context.CancelFunc
+	started time.Time
+	result  QuorumCommitResult
+	done    atomic.Bool
+}
+
+func (c *deferredQuorumCommit) finish(receipt replication.Receipt, err error) {
+	if !c.done.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.pool.deferredWG.Done()
+	defer c.pool.outstanding.Add(-1)
+	c.result.Receipt = receipt
+	res := normalizeContextErr(c.taskCtx, Result{Kind: c.task.Kind, Fence: c.task.Fence, Err: err, QuorumCommit: &c.result})
+	c.cancel()
+	res.Duration = nonNegativeDuration(time.Since(c.started))
+	c.pool.observeTask(res.Kind, res.Err, res.Duration)
+	res.AppendObservation = rpctrace.BeginAppendPhase(c.taskCtx, rpctrace.StageChannelReactorComplete)
+	c.pool.sink.Complete(res)
+}
+
+func (c *deferredQuorumCommit) submit(submitter quorumSubmitter) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			// Ownership is ambiguous after a panic; the log may still call back.
+			c.finish(replication.Receipt{}, errQuorumSubmitPanic)
+			err = nil
+		}
+	}()
+	return submitter.SubmitCommit(c.taskCtx, c.task.QuorumCommit.Proposal, c.finish)
+}
+
 // runDeferredQuorumCommit starts one quorum commit and returns the worker
 // immediately. The task keeps its budget, context, and a join slot until the
 // log publishes the single terminal result.
@@ -28,32 +67,15 @@ func (p *Pool) runDeferredQuorumCommit(ctx context.Context, queued queuedTask, s
 	taskCtx, cancel := taskContext(ctx, task.Context)
 	// The admitted task keeps its pool-owned cancellation and its observation.
 	taskCtx = rpctrace.Copy(taskCtx, task.Context)
-	started := time.Now()
 	p.deferredWG.Add(1)
-	var once sync.Once
-	finish := func(receipt replication.Receipt, err error) {
-		once.Do(func() {
-			defer p.deferredWG.Done()
-			defer p.outstanding.Add(-1)
-			res := normalizeContextErr(taskCtx, Result{Kind: task.Kind, Fence: task.Fence, Err: err, QuorumCommit: &QuorumCommitResult{Receipt: receipt}})
-			cancel()
-			res.Duration = nonNegativeDuration(time.Since(started))
-			p.observeTask(res.Kind, res.Err, res.Duration)
-			res.AppendObservation = rpctrace.BeginAppendPhase(taskCtx, rpctrace.StageChannelReactorComplete)
-			p.sink.Complete(res)
-		})
+	commit := &deferredQuorumCommit{
+		pool:    p,
+		task:    task,
+		taskCtx: taskCtx,
+		cancel:  cancel,
+		started: time.Now(),
 	}
-	err := func() (err error) {
-		defer func() {
-			if value := recover(); value != nil {
-				// Ownership is ambiguous after a panic; the log may still call back.
-				finish(replication.Receipt{}, errQuorumSubmitPanic)
-				err = nil
-			}
-		}()
-		return submitter.SubmitCommit(taskCtx, task.QuorumCommit.Proposal, finish)
-	}()
-	if err != nil {
-		finish(replication.Receipt{}, err)
+	if err := commit.submit(submitter); err != nil {
+		commit.finish(replication.Receipt{}, err)
 	}
 }

@@ -444,6 +444,11 @@ func (r *Runtime) Close(ctx context.Context) error {
 			_ = r.peers.flushDeferred()
 		}
 		r.cancel()
+		if r.log != nil {
+			if dispatcher, ok := r.log.cfg.Durability.(*batchingDurabilityDispatcher); ok {
+				dispatcher.closeHedgeTimers()
+			}
+		}
 		goruntimeregistry.SafeGo(r.goroutines, goruntimeregistry.TaskChannelQuorumOwner, r.cleanup)
 	})
 	select {

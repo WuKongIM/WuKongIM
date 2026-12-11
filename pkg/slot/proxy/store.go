@@ -65,7 +65,7 @@ func NewChannelMetadataStore(cluster Cluster, db *metadb.DB, observers ...Messag
 		{serviceID: subscriberRPCServiceID, handler: store.handleSubscriberRPC},
 		{serviceID: channelRPCServiceID, handler: store.handleChannelRPC},
 		{serviceID: permissionBatchRPCServiceID, handler: store.handlePermissionBatchRPC},
-		{serviceID: sendPermissionRPCServiceID, handler: store.handleSendPermissionRPC},
+		{serviceID: sendPermissionRPCServiceID, handler: store.handleSendPermissionRPC, ownedHandler: store.handleSendPermissionRPCOwned},
 		{serviceID: membershipRPCServiceID, handler: store.handleMembershipRPC, ownedHandler: store.handleMembershipRPCOwned},
 		{serviceID: messageUpdateRPCServiceID, handler: store.handleMessageUpdateReadRPC},
 		{serviceID: nodeMessageUpdateRPCServiceID, handler: store.handleNodeMessageUpdateReadRPC, ownedHandler: store.handleNodeMessageUpdateReadRPCOwned},

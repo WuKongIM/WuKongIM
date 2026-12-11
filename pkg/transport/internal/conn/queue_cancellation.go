@@ -10,29 +10,70 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/transport/internal/rpc"
 )
 
+const maxConnBudgetTimerPool = 64
+
 var closedInboundDone = func() chan struct{} {
 	ch := make(chan struct{})
 	close(ch)
 	return ch
 }()
 
+// connBudgetTimer reuses one Conn-scoped AfterFunc timer across inbound
+// budgeted requests without allocating a timer or callback closure per RPC.
+// Keeping timers scoped to Conn preserves testing/synctest bubbles.
+type connBudgetTimer struct {
+	mu     sync.Mutex
+	t      *time.Timer
+	target *budgetedInboundContext
+}
+
+func (bt *connBudgetTimer) arm(target *budgetedInboundContext, d time.Duration) {
+	bt.mu.Lock()
+	bt.target = target
+	if bt.t == nil {
+		bt.t = time.AfterFunc(d, bt.fire)
+	} else {
+		bt.t.Reset(d)
+	}
+	bt.mu.Unlock()
+}
+
+func (bt *connBudgetTimer) disarm() bool {
+	bt.mu.Lock()
+	stopped := bt.t != nil && bt.t.Stop()
+	bt.target = nil
+	bt.mu.Unlock()
+	return stopped
+}
+
+func (bt *connBudgetTimer) fire() {
+	bt.mu.Lock()
+	target := bt.target
+	bt.target = nil
+	bt.mu.Unlock()
+	if target != nil {
+		target.expire()
+	}
+}
+
 // inboundQueueContext implements context.Context directly for unbudgeted inbound
 // requests without eagerly allocating a child cancelCtx or Done channel.
-// Only requests without a caller deadline use this hook: budget timer contexts
-// retain the standard context.WithTimeout path. The owner is never pooled.
+// The owner is never pooled.
 type inboundQueueContext struct {
 	conn *Conn
 	id   uint64
 
 	canceled atomic.Bool
-	// mu arbitrates lazy stdCtx creation and detaching the queue callback against
-	// cancellation. Callbacks always run asynchronously and outside mu.
-	mu             sync.Mutex
-	stdCtx         context.Context
-	stdCancel      context.CancelFunc
-	queueCancel    func()
-	queueWatcher   rpc.QueueCancelWatcher
-	watchInstalled bool
+	// mu arbitrates lazy stdCtx creation and detaching queue/exec callbacks
+	// against cancellation. Callbacks always run outside mu.
+	mu                 sync.Mutex
+	stdCtx             context.Context
+	stdCancel          context.CancelFunc
+	queueCancel        func()
+	queueWatcher       rpc.QueueCancelWatcher
+	watchInstalled     bool
+	execWatcher        rpc.ExecCancelWatcher
+	execWatchInstalled bool
 }
 
 func (r *inboundQueueContext) Deadline() (time.Time, bool) { return time.Time{}, false }
@@ -100,6 +141,34 @@ func (r *inboundQueueContext) DetachQueueWatcher() bool {
 	return pending
 }
 
+// InstallExecWatcher installs a zero-allocation execution cancellation watcher
+// without materializing stdCtx or touching conn.ctx's cancel mutex.
+func (r *inboundQueueContext) InstallExecWatcher(w rpc.ExecCancelWatcher) rpc.ExecWatchStatus {
+	if w == nil {
+		return rpc.ExecWatchUnsupported
+	}
+	r.mu.Lock()
+	if r.execWatchInstalled {
+		r.mu.Unlock()
+		return rpc.ExecWatchUnsupported
+	}
+	if r.canceled.Load() || r.conn.ctx.Err() != nil {
+		r.mu.Unlock()
+		return rpc.ExecWatchAlreadyDone
+	}
+	r.execWatchInstalled = true
+	r.execWatcher = w
+	r.mu.Unlock()
+	return rpc.ExecWatchInstalled
+}
+
+// DetachExecWatcher detaches the execution watcher if it has not fired.
+func (r *inboundQueueContext) DetachExecWatcher() {
+	r.mu.Lock()
+	r.execWatcher = nil
+	r.mu.Unlock()
+}
+
 // WatchQueueCancellation installs the one queue owner's callback. Additional
 // registrations use the standard implementation without replacing that owner.
 // A successful stop prevents invocation; false does not wait for its completion.
@@ -140,11 +209,16 @@ func (r *inboundQueueContext) cancel() {
 	stdCancel := r.stdCancel
 	f := r.queueCancel
 	w := r.queueWatcher
+	ew := r.execWatcher
 	r.queueCancel = nil
 	r.queueWatcher = nil
+	r.execWatcher = nil
 	r.mu.Unlock()
 	if stdCancel != nil {
 		stdCancel()
+	}
+	if ew != nil {
+		ew.OnExecParentCanceled(context.Canceled)
 	}
 	if f != nil {
 		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskTransportRPCService, f)
@@ -161,10 +235,10 @@ const (
 )
 
 // budgetedInboundContext implements context.Context, rpc.QueueCancellationOwner,
-// and rpc.RequestFinisher for inbound requests with a positive caller budget.
-// It deliberately does not implement WatchQueueCancellation so deadline-aware
-// callers observe native deadline cancellation semantics while rpc.Service still
-// avoids eager Done() channels and context.AfterFunc registrations on the hot path.
+// rpc.ExecCancellationOwner, and rpc.RequestFinisher for inbound requests with a
+// positive caller budget. It deliberately does not implement WatchQueueCancellation
+// so deadline-aware callers observe native deadline cancellation semantics while
+// rpc.Service avoids eager Done() channels and context.AfterFunc registrations.
 // Instances are never pooled.
 type budgetedInboundContext struct {
 	conn     *Conn
@@ -172,14 +246,16 @@ type budgetedInboundContext struct {
 	deadline time.Time
 
 	state atomic.Uint32
-	// mu serializes timer setup/stop, lazy stdCtx creation, and queue watcher
+	// mu serializes timer setup/stop, lazy stdCtx creation, and queue/exec watcher
 	// attach/detach against cancellation or deadline expiry.
-	mu             sync.Mutex
-	timer          *time.Timer
-	stdCtx         context.Context
-	stdCancel      context.CancelFunc
-	queueWatcher   rpc.QueueCancelWatcher
-	watchInstalled bool
+	mu                 sync.Mutex
+	timer              *connBudgetTimer
+	stdCtx             context.Context
+	stdCancel          context.CancelFunc
+	queueWatcher       rpc.QueueCancelWatcher
+	watchInstalled     bool
+	execWatcher        rpc.ExecCancelWatcher
+	execWatchInstalled bool
 }
 
 func (r *budgetedInboundContext) Deadline() (time.Time, bool) { return r.deadline, true }
@@ -219,12 +295,22 @@ func (r *budgetedInboundContext) standardContext() context.Context {
 	return ctx
 }
 
-func (r *budgetedInboundContext) startTimer(budget time.Duration) {
+func (r *budgetedInboundContext) startTimer(budget time.Duration, bt *connBudgetTimer) {
+	if bt == nil {
+		bt = &connBudgetTimer{}
+	}
 	r.mu.Lock()
 	if r.state.Load() == inboundBudgetActive {
-		r.timer = time.AfterFunc(budget, r.expire)
+		bt.arm(r, budget)
+		r.timer = bt
+		r.mu.Unlock()
+		return
 	}
 	r.mu.Unlock()
+	// Already terminated before arming; recycle unused timer if it was already created.
+	if bt.t != nil {
+		r.conn.returnBudgetTimer(bt)
+	}
 }
 
 // InstallQueueWatcher installs the single queue owner's zero-allocation watcher.
@@ -258,50 +344,110 @@ func (r *budgetedInboundContext) DetachQueueWatcher() bool {
 	return pending
 }
 
-// Finish removes this request from the connection's tracking table and cancels it.
+// InstallExecWatcher installs a zero-allocation execution cancellation watcher
+// without materializing stdCtx or touching conn.ctx's cancel mutex.
+func (r *budgetedInboundContext) InstallExecWatcher(w rpc.ExecCancelWatcher) rpc.ExecWatchStatus {
+	if w == nil {
+		return rpc.ExecWatchUnsupported
+	}
+	r.mu.Lock()
+	if r.execWatchInstalled {
+		r.mu.Unlock()
+		return rpc.ExecWatchUnsupported
+	}
+	if r.state.Load() != inboundBudgetActive || r.conn.ctx.Err() != nil {
+		r.mu.Unlock()
+		return rpc.ExecWatchAlreadyDone
+	}
+	r.execWatchInstalled = true
+	r.execWatcher = w
+	r.mu.Unlock()
+	return rpc.ExecWatchInstalled
+}
+
+// DetachExecWatcher detaches the execution watcher if it has not fired.
+func (r *budgetedInboundContext) DetachExecWatcher() {
+	r.mu.Lock()
+	r.execWatcher = nil
+	r.mu.Unlock()
+}
+
+// Finish removes this request from the connection's tracking table, cancels it,
+// and returns any stopped budget timer to the connection pool under one lock.
 func (r *budgetedInboundContext) Finish() {
+	bt := r.terminateInternal(inboundBudgetCanceled)
 	c := r.conn
 	c.inboundMu.Lock()
 	if cur, ok := c.inboundRequests[r.id]; ok && cur.budgetOwner == r {
 		delete(c.inboundRequests, r.id)
 	}
+	if bt != nil && !c.budgetTimersClosed && len(c.budgetTimerPool) < maxConnBudgetTimerPool {
+		c.budgetTimerPool = append(c.budgetTimerPool, bt)
+	}
 	c.inboundMu.Unlock()
-	r.cancel()
 }
 
 func (r *budgetedInboundContext) cancel() {
-	r.terminate(inboundBudgetCanceled)
+	if bt := r.terminateInternal(inboundBudgetCanceled); bt != nil {
+		r.conn.returnBudgetTimer(bt)
+	}
 }
 
 func (r *budgetedInboundContext) expire() {
-	r.terminate(inboundBudgetExpired)
+	if bt := r.terminateInternal(inboundBudgetExpired); bt != nil {
+		r.conn.returnBudgetTimer(bt)
+	}
 }
 
-func (r *budgetedInboundContext) terminate(target uint32) {
+func (r *budgetedInboundContext) terminateInternal(target uint32) *connBudgetTimer {
 	if !r.state.CompareAndSwap(inboundBudgetActive, target) {
-		return
+		return nil
 	}
 	r.mu.Lock()
-	timer := r.timer
+	bt := r.timer
 	r.timer = nil
 	stdCancel := r.stdCancel
 	w := r.queueWatcher
+	ew := r.execWatcher
 	r.queueWatcher = nil
+	r.execWatcher = nil
 	r.mu.Unlock()
-	if timer != nil {
-		timer.Stop()
+	var reusable *connBudgetTimer
+	if bt != nil && bt.disarm() {
+		reusable = bt
 	}
 	if stdCancel != nil {
 		stdCancel()
 	}
+	if ew != nil {
+		err := context.Canceled
+		if target == inboundBudgetExpired {
+			err = context.DeadlineExceeded
+		}
+		ew.OnExecParentCanceled(err)
+	}
 	if w != nil {
 		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskTransportRPCService, w.OnQueueContextCanceled)
 	}
+	return reusable
+}
+
+func (c *Conn) returnBudgetTimer(bt *connBudgetTimer) {
+	if c == nil || bt == nil {
+		return
+	}
+	c.inboundMu.Lock()
+	if !c.budgetTimersClosed && len(c.budgetTimerPool) < maxConnBudgetTimerPool {
+		c.budgetTimerPool = append(c.budgetTimerPool, bt)
+	}
+	c.inboundMu.Unlock()
 }
 
 var (
 	_ rpc.QueueCancellationOwner = (*inboundQueueContext)(nil)
+	_ rpc.ExecCancellationOwner  = (*inboundQueueContext)(nil)
 	_ rpc.RequestFinisher        = (*inboundQueueContext)(nil)
 	_ rpc.QueueCancellationOwner = (*budgetedInboundContext)(nil)
+	_ rpc.ExecCancellationOwner  = (*budgetedInboundContext)(nil)
 	_ rpc.RequestFinisher        = (*budgetedInboundContext)(nil)
 )
