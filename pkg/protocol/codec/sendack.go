@@ -10,35 +10,41 @@ func decodeSendack(f frame.Frame, data []byte, version uint8) (frame.Frame, erro
 }
 
 func decodeSendackFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
-	dec := &Decoder{p: data}
 	sendackPacket := &frame.SendackPacket{}
-	sendackPacket.Framer = framer
+	if err := decodeSendackFramerInto(sendackPacket, framer, data, version); err != nil {
+		return nil, err
+	}
+	return sendackPacket, nil
+}
+
+func decodeSendackFramerInto(dst *frame.SendackPacket, framer frame.Framer, data []byte, version uint8) error {
+	*dst = frame.SendackPacket{Framer: framer}
+	dec := Decoder{p: data}
 	var err error
 
 	// messageID
-	if sendackPacket.MessageID, err = dec.Int64(); err != nil {
-		return nil, errors.Wrap(err, "解码MessageId失败！")
+	if dst.MessageID, err = dec.Int64(); err != nil {
+		return errors.Wrap(err, "解码MessageId失败！")
 	}
 	// clientSeq
 	var clientSeq uint32
 	if clientSeq, err = dec.Uint32(); err != nil {
-		return nil, errors.Wrap(err, "解码ClientSeq失败！")
+		return errors.Wrap(err, "解码ClientSeq失败！")
 	}
-	sendackPacket.ClientSeq = uint64(clientSeq)
+	dst.ClientSeq = uint64(clientSeq)
 
 	body, err := dec.BinaryAll()
 	if err != nil {
-		return nil, errors.Wrap(err, "读取Sendack剩余数据失败！")
+		return errors.Wrap(err, "读取Sendack剩余数据失败！")
 	}
 	clientMsgNo, messageSeq, reasonCode, err := decodeSendackBody(body, version)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	sendackPacket.ClientMsgNo = clientMsgNo
-	sendackPacket.MessageSeq = messageSeq
-	sendackPacket.ReasonCode = reasonCode
-
-	return sendackPacket, err
+	dst.ClientMsgNo = clientMsgNo
+	dst.MessageSeq = messageSeq
+	dst.ReasonCode = reasonCode
+	return nil
 }
 
 func encodeSendack(sendackPacket *frame.SendackPacket, enc *Encoder, version uint8) error {

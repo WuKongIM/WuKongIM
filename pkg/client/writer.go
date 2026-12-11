@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/codec"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/wkprotoenc"
 )
@@ -144,10 +145,11 @@ func requestPayloadBytes(req writeRequest) int {
 // consecutive writes on the single writer goroutine when they share the same
 // non-deadline cancel context and net.Conn.
 type writerCancelGuard struct {
-	conn     net.Conn
-	doneCh   <-chan struct{}
-	stop     func() bool
-	doneWait chan struct{}
+	conn       net.Conn
+	doneCh     <-chan struct{}
+	stop       func() bool
+	doneWait   chan struct{}
+	fastWriter tcpFastWriter
 
 	mu       sync.Mutex
 	writing  bool
@@ -199,6 +201,7 @@ func (g *writerCancelGuard) endWrite() bool {
 }
 
 func (g *writerCancelGuard) detach() {
+	g.fastWriter.reset()
 	if g.stop == nil {
 		return
 	}
@@ -214,8 +217,12 @@ func (g *writerCancelGuard) detach() {
 }
 
 func (c *Client) runWriterLoop() {
+	maxRecords := c.cfg.BatchMaxRecords
+	if c.cfg.MaxInflight > 0 && c.cfg.MaxInflight < maxRecords {
+		maxRecords = c.cfg.MaxInflight
+	}
 	collector := newWriteBatchCollector(batchLimits{
-		maxRecords: c.cfg.BatchMaxRecords,
+		maxRecords: maxRecords,
 		maxBytes:   c.cfg.BatchMaxBytes,
 		maxWait:    c.cfg.BatchMaxWait,
 	})
@@ -356,24 +363,44 @@ func (c *Client) writeBatchWithGuard(batch []writeRequest, cancelGuard *writerCa
 
 	buf := acquireWriteBuffer(writeBatchSizeHint(batch))
 	defer releaseWriteBuffer(buf)
+	wkProto, _ := c.proto.(*codec.WKProto)
 	for i := range batch {
 		req := &batch[i]
 		switch req.kind {
 		case writeKindSend:
-			pkt := req.pkt
-			if pkt == nil {
-				var err error
-				pkt, err = buildSendPacket(req.msg, req.msg.ClientSeq)
+			if wkProto != nil {
+				pkt := req.pkt
+				var stackPkt frame.SendPacket
+				if pkt == nil {
+					if err := populateSendPacket(&stackPkt, req.msg, req.msg.ClientSeq); err != nil {
+						return buf.Len(), err
+					}
+					pkt = &stackPkt
+				}
+				var sealedStack frame.SendPacket
+				sealed, err := sealSendWithSessionInto(&sealedStack, pkt, req.session)
 				if err != nil {
 					return buf.Len(), err
 				}
-			}
-			sealed, err := sealSendWithSession(pkt, req.session)
-			if err != nil {
-				return buf.Len(), err
-			}
-			if err := c.proto.WriteFrame(buf, sealed, frame.LatestVersion); err != nil {
-				return buf.Len(), err
+				if err := wkProto.WriteSendPacket(buf, sealed, frame.LatestVersion); err != nil {
+					return buf.Len(), err
+				}
+			} else {
+				pkt := req.pkt
+				if pkt == nil {
+					var err error
+					pkt, err = buildSendPacket(req.msg, req.msg.ClientSeq)
+					if err != nil {
+						return buf.Len(), err
+					}
+				}
+				sealed, err := sealSendWithSession(pkt, req.session)
+				if err != nil {
+					return buf.Len(), err
+				}
+				if err := c.proto.WriteFrame(buf, sealed, frame.LatestVersion); err != nil {
+					return buf.Len(), err
+				}
 			}
 		case writeKindFrame:
 			if req.frame == nil {
@@ -383,7 +410,11 @@ func (c *Client) writeBatchWithGuard(batch []writeRequest, cancelGuard *writerCa
 				return buf.Len(), err
 			}
 		case writeKindRecvack:
-			if err := c.proto.WriteFrame(buf, &req.recvack, frame.LatestVersion); err != nil {
+			if wkProto != nil {
+				if err := wkProto.WriteRecvackPacket(buf, &req.recvack, frame.LatestVersion); err != nil {
+					return buf.Len(), err
+				}
+			} else if err := c.proto.WriteFrame(buf, &req.recvack, frame.LatestVersion); err != nil {
 				return buf.Len(), err
 			}
 		case writeKindClose:
@@ -475,6 +506,9 @@ func (c *Client) finishWriteRequest(req writeRequest, err error) {
 		if req.pending != nil {
 			req.pending.fail(req.entry, err)
 		}
+	}
+	if req.entry != nil {
+		req.entry.writerDone.Store(true)
 	}
 	if req.result != nil {
 		select {

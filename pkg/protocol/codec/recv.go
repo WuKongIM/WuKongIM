@@ -5,20 +5,88 @@ import (
 	"github.com/pkg/errors"
 )
 
+type (
+	detachedRecv32 struct {
+		pkt     frame.RecvPacket
+		payload [32]byte
+	}
+	detachedRecv128 struct {
+		pkt     frame.RecvPacket
+		payload [128]byte
+	}
+	detachedRecv256 struct {
+		pkt     frame.RecvPacket
+		payload [256]byte
+	}
+	detachedRecv512 struct {
+		pkt     frame.RecvPacket
+		payload [512]byte
+	}
+	detachedRecv1024 struct {
+		pkt     frame.RecvPacket
+		payload [1024]byte
+	}
+)
+
+// allocRecvPacketWithDetachedPayload allocates a RecvPacket and copies payload
+// into a single combined allocation for common sizes up to 1 KiB, capping
+// slice capacity to len(payload) so caller appends cannot overwrite neighbors.
+func allocRecvPacketWithDetachedPayload(payload []byte) *frame.RecvPacket {
+	n := len(payload)
+	switch {
+	case n == 0:
+		return &frame.RecvPacket{}
+	case n <= 32:
+		h := &detachedRecv32{}
+		copy(h.payload[:n], payload)
+		h.pkt.Payload = h.payload[:n:n]
+		return &h.pkt
+	case n <= 128:
+		h := &detachedRecv128{}
+		copy(h.payload[:n], payload)
+		h.pkt.Payload = h.payload[:n:n]
+		return &h.pkt
+	case n <= 256:
+		h := &detachedRecv256{}
+		copy(h.payload[:n], payload)
+		h.pkt.Payload = h.payload[:n:n]
+		return &h.pkt
+	case n <= 512:
+		h := &detachedRecv512{}
+		copy(h.payload[:n], payload)
+		h.pkt.Payload = h.payload[:n:n]
+		return &h.pkt
+	case n <= 1024:
+		h := &detachedRecv1024{}
+		copy(h.payload[:n], payload)
+		h.pkt.Payload = h.payload[:n:n]
+		return &h.pkt
+	default:
+		p := make([]byte, n)
+		copy(p, payload)
+		return &frame.RecvPacket{Payload: p}
+	}
+}
+
 func decodeRecv(f frame.Frame, data []byte, version uint8) (frame.Frame, error) {
 	return decodeRecvFramer(f.(frame.Framer), data, version)
 }
 
 func decodeRecvFramer(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
+	return decodeRecvFramerWithDetach(framer, data, version, false)
+}
+
+func decodeRecvFramerDetached(framer frame.Framer, data []byte, version uint8) (frame.Frame, error) {
+	return decodeRecvFramerWithDetach(framer, data, version, true)
+}
+
+func decodeRecvFramerWithDetach(framer frame.Framer, data []byte, version uint8, detachPayload bool) (frame.Frame, error) {
 	dec := Decoder{p: data}
-	recvPacket := &frame.RecvPacket{}
-	recvPacket.Framer = framer
-	var err error
-	setting, err := dec.Uint8()
+	settingRaw, err := dec.Uint8()
 	if err != nil {
 		return nil, errors.Wrap(err, "解码消息设置失败！")
 	}
-	recvPacket.Setting = frame.Setting(setting)
+	setting := frame.Setting(settingRaw)
 	// MsgKey
 	msgKeyRaw, err := dec.Binary()
 	if err != nil {
@@ -35,15 +103,15 @@ func decodeRecvFramer(framer frame.Framer, data []byte, version uint8) (frame.Fr
 		return nil, errors.Wrap(err, "解码ChannelId失败！")
 	}
 	// 频道类型
-	if recvPacket.ChannelType, err = dec.Uint8(); err != nil {
+	channelType, err := dec.Uint8()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码ChannelType失败！")
 	}
+	var expire uint32
 	if version >= 3 {
-		var expire uint32
 		if expire, err = dec.Uint32(); err != nil {
 			return nil, errors.Wrap(err, "解码Expire失败！")
 		}
-		recvPacket.Expire = expire
 	}
 	// 客户端唯一标示
 	clientMsgNoRaw, err := dec.Binary()
@@ -51,47 +119,71 @@ func decodeRecvFramer(framer frame.Framer, data []byte, version uint8) (frame.Fr
 		return nil, errors.Wrap(err, "解码ClientMsgNo失败！")
 	}
 	// 流消息
-	var streamNoRaw []byte
+	var (
+		streamNoRaw []byte
+		streamFlag  frame.StreamFlag
+		streamID    uint64
+	)
 	if version < 5 { // 5版本后不再支持recv里不再需要streamNo和streamId
-		if version >= 2 && recvPacket.Setting.IsSet(frame.SettingStream) {
-			var streamFlag uint8
-			if streamFlag, err = dec.Uint8(); err != nil {
+		if version >= 2 && setting.IsSet(frame.SettingStream) {
+			var sf uint8
+			if sf, err = dec.Uint8(); err != nil {
 				return nil, errors.Wrap(err, "解码StreamFlag失败！")
 			}
-			recvPacket.StreamFlag = frame.StreamFlag(streamFlag)
+			streamFlag = frame.StreamFlag(sf)
 
 			if streamNoRaw, err = dec.Binary(); err != nil {
 				return nil, errors.Wrap(err, "解码StreamNo失败！")
 			}
-			if recvPacket.StreamId, err = dec.Uint64(); err != nil {
+			if streamID, err = dec.Uint64(); err != nil {
 				return nil, errors.Wrap(err, "解码StreamId失败！")
 			}
 		}
 	}
 	// 消息全局唯一ID
-	if recvPacket.MessageID, err = dec.Int64(); err != nil {
+	messageID, err := dec.Int64()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码MessageId失败！")
 	}
 	// 消息序列号 （用户唯一，有序递增）
-	if recvPacket.MessageSeq, err = decodeMessageSeq(&dec, version); err != nil {
+	messageSeq, err := decodeMessageSeq(&dec, version)
+	if err != nil {
 		return nil, errors.Wrap(err, "解码MessageSeq失败！")
 	}
 	// 消息时间
-	if recvPacket.Timestamp, err = dec.Int32(); err != nil {
+	timestamp, err := dec.Int32()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码Timestamp失败！")
 	}
 
 	var topicRaw []byte
-	if recvPacket.Setting.IsSet(frame.SettingTopic) {
+	if setting.IsSet(frame.SettingTopic) {
 		// topic
 		if topicRaw, err = dec.Binary(); err != nil {
 			return nil, errors.Wrap(err, "解密topic消息失败！")
 		}
 	}
 
-	if recvPacket.Payload, err = dec.BinaryAll(); err != nil {
+	payloadRaw, err := dec.BinaryAll()
+	if err != nil {
 		return nil, errors.Wrap(err, "解码payload失败！")
 	}
+
+	var recvPacket *frame.RecvPacket
+	if detachPayload {
+		recvPacket = allocRecvPacketWithDetachedPayload(payloadRaw)
+	} else {
+		recvPacket = &frame.RecvPacket{Payload: payloadRaw}
+	}
+	recvPacket.Framer = framer
+	recvPacket.Setting = setting
+	recvPacket.ChannelType = channelType
+	recvPacket.Expire = expire
+	recvPacket.StreamFlag = streamFlag
+	recvPacket.StreamId = streamID
+	recvPacket.MessageID = messageID
+	recvPacket.MessageSeq = messageSeq
+	recvPacket.Timestamp = timestamp
 
 	totalStr := len(msgKeyRaw) + len(fromUIDRaw) + len(channelIDRaw) + len(clientMsgNoRaw) + len(streamNoRaw) + len(topicRaw)
 	if totalStr > 0 {

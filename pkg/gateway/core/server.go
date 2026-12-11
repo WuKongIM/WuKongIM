@@ -708,7 +708,7 @@ func (s *Server) dispatchSendFrameAsync(state *sessionState, replyToken string, 
 	if runtime != nil {
 		queue = runtime.send
 	}
-	accepted := runtime != nil && runtime.submitSend(state, replyToken, send)
+	accepted := runtime != nil && runtime.submitOwnedSend(state, replyToken, send)
 	s.observeAsyncSendAdmission(queue, accepted)
 	if accepted {
 		s.observeAsyncSendQueue(queue)
@@ -1103,17 +1103,28 @@ func (s *Server) encodeAndWrite(state *sessionState, f frame.Frame, meta session
 				}
 			}
 		} else {
-			needObserved := s.transportWriteObserver() != nil && f != nil && f.GetFrameType() == frame.SENDACK
-			if !needObserved {
-				if ownedWriter, ok := state.conn.(transport.OwnedWriter); ok {
+			observer := s.transportWriteObserver()
+			needObserved := observer != nil && f != nil && f.GetFrameType() == frame.SENDACK
+			if needObserved {
+				if ownedObserved, ok := state.conn.(transport.OwnedObservedWriter); ok {
 					if ownedEncoder, ok := state.listener.adapter.(ownedFrameEncoder); ok {
 						encoded, releaser, err := ownedEncoder.EncodeOwned(state.session, f, meta)
 						if err != nil {
 							return err
 						}
 						s.observeFrameOut(state, f, len(encoded))
-						return ownedWriter.WriteOwned(encoded, releaser)
+						pw := acquireObservedWrite(observer, state, f.GetFrameType().String())
+						return ownedObserved.WriteOwnedObserved(encoded, pw.frameType, releaser, pw.cb)
 					}
+				}
+			} else if ownedWriter, ok := state.conn.(transport.OwnedWriter); ok {
+				if ownedEncoder, ok := state.listener.adapter.(ownedFrameEncoder); ok {
+					encoded, releaser, err := ownedEncoder.EncodeOwned(state.session, f, meta)
+					if err != nil {
+						return err
+					}
+					s.observeFrameOut(state, f, len(encoded))
+					return ownedWriter.WriteOwned(encoded, releaser)
 				}
 			}
 		}
@@ -1433,6 +1444,52 @@ func (s *Server) writePayloadDirect(state *sessionState, payload []byte) error {
 	return state.conn.Write(payload)
 }
 
+// pooledObservedWrite reuses one bound completion callback across observed
+// TCP writes (such as SENDACK) to avoid allocating a closure per write.
+type pooledObservedWrite struct {
+	observer  gatewaytypes.TransportWriteObserver
+	connEvent gatewaytypes.ConnectionEvent
+	frameType string
+	startedAt time.Time
+	cb        func(error)
+}
+
+var observedWritePool = sync.Pool{
+	New: func() any {
+		return &pooledObservedWrite{}
+	},
+}
+
+func acquireObservedWrite(observer gatewaytypes.TransportWriteObserver, state *sessionState, frameType string) *pooledObservedWrite {
+	p := observedWritePool.Get().(*pooledObservedWrite)
+	if p.cb == nil {
+		p.cb = p.complete
+	}
+	p.observer = observer
+	p.connEvent = connectionEventForState(state)
+	p.frameType = frameType
+	p.startedAt = time.Now()
+	return p
+}
+
+func (p *pooledObservedWrite) complete(err error) {
+	observer := p.observer
+	event := gatewaytypes.TransportWriteEvent{
+		ConnectionEvent: p.connEvent,
+		FrameType:       p.frameType,
+		Duration:        time.Since(p.startedAt),
+		Err:             err,
+	}
+	p.observer = nil
+	p.connEvent = gatewaytypes.ConnectionEvent{}
+	p.frameType = ""
+	p.startedAt = time.Time{}
+	observedWritePool.Put(p)
+	if observer != nil {
+		observer.OnTransportWrite(event)
+	}
+}
+
 func (s *Server) writePayloadDirectObserved(state *sessionState, payload []byte, f frame.Frame) error {
 	if state == nil || state.conn == nil {
 		return session.ErrSessionClosed
@@ -1442,16 +1499,8 @@ func (s *Server) writePayloadDirectObserved(state *sessionState, payload []byte,
 	if observer == nil || !observed || f == nil || f.GetFrameType() != frame.SENDACK || webSocketMessageTypeForState(state) != transport.WebSocketMessageUnknown {
 		return s.writePayloadDirect(state, payload)
 	}
-	frameType := f.GetFrameType().String()
-	startedAt := time.Now()
-	return writer.WriteObserved(payload, frameType, func(err error) {
-		observer.OnTransportWrite(gatewaytypes.TransportWriteEvent{
-			ConnectionEvent: connectionEventForState(state),
-			FrameType:       frameType,
-			Duration:        time.Since(startedAt),
-			Err:             err,
-		})
-	})
+	pw := acquireObservedWrite(observer, state, f.GetFrameType().String())
+	return writer.WriteObserved(payload, pw.frameType, pw.cb)
 }
 
 func webSocketMessageTypeForState(state *sessionState) transport.WebSocketMessageType {

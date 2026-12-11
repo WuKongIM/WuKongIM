@@ -72,6 +72,13 @@ func (r *asyncRuntime) submitSend(state *sessionState, replyToken string, sendFr
 	return r.send.submit(state, replyToken, sendFrame)
 }
 
+func (r *asyncRuntime) submitOwnedSend(state *sessionState, replyToken string, sendFrame *frame.SendPacket) bool {
+	if r == nil || r.send == nil {
+		return false
+	}
+	return r.send.submitOwned(state, replyToken, sendFrame)
+}
+
 func (r *asyncRuntime) drainSends(ctx context.Context) error {
 	if r == nil || r.send == nil {
 		return gatewaytypes.ErrGatewayClosed

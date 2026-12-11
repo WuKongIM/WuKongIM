@@ -121,6 +121,17 @@ func (l *WKProto) DecodePacketWithConn(conn io.Reader, version uint8) (frame.Fra
 
 // DecodePacket 解码包
 func (l *WKProto) DecodeFrame(data []byte, version uint8) (frame.Frame, int, error) {
+	return l.decodeFrame(data, version, false)
+}
+
+// DecodeFrameDetached decodes one WKProto frame while copying SEND/RECV/EVENT
+// payload bytes away from data so callers own immutable payload slices without
+// a separate detachment allocation pass.
+func (l *WKProto) DecodeFrameDetached(data []byte, version uint8) (frame.Frame, int, error) {
+	return l.decodeFrame(data, version, true)
+}
+
+func (l *WKProto) decodeFrame(data []byte, version uint8, detachPayload bool) (frame.Frame, int, error) {
 	framer, remainingLengthLength, err := l.decodeFramer(data)
 	if err != nil {
 		return nil, 0, nil
@@ -148,6 +159,22 @@ func (l *WKProto) DecodeFrame(data []byte, version uint8) (frame.Frame, int, err
 		return nil, 0, nil
 	}
 	body := data[1+remainingLengthLength : msgLen]
+	if detachPayload {
+		switch frameType {
+		case frame.RECV:
+			f, err := decodeRecvFramerDetached(framer, body, version)
+			if err != nil {
+				return nil, 0, errors.Wrap(err, fmt.Sprintf("解码包[%s]失败！", frameType))
+			}
+			return f, msgLen, nil
+		case frame.SEND:
+			f, err := decodeSendFramerDetached(framer, body, version)
+			if err != nil {
+				return nil, 0, errors.Wrap(err, fmt.Sprintf("解码包[%s]失败！", frameType))
+			}
+			return f, msgLen, nil
+		}
+	}
 	var decodeFunc framerDecodeFunc
 	if int(frameType) < len(packetFramerDecodeTable) {
 		decodeFunc = packetFramerDecodeTable[frameType]
@@ -160,7 +187,40 @@ func (l *WKProto) DecodeFrame(data []byte, version uint8) (frame.Frame, int, err
 	if err != nil {
 		return nil, 0, errors.Wrap(err, fmt.Sprintf("解码包[%s]失败！", frameType))
 	}
-	return f, 1 + remainingLengthLength + int(framer.RemainingLength), nil
+	if detachPayload {
+		if ev, ok := f.(*frame.EventPacket); ok && len(ev.Data) > 0 {
+			ev.Data = append([]byte(nil), ev.Data...)
+		}
+	}
+	return f, msgLen, nil
+}
+
+// DecodeSendackInto decodes a leading SENDACK frame directly into dst without
+// heap-allocating a SendackPacket. When data starts with a non-SENDACK frame,
+// it reports matched=false so the caller can dispatch to DecodeFrame.
+func (l *WKProto) DecodeSendackInto(dst *frame.SendackPacket, data []byte, version uint8) (int, bool, error) {
+	if len(data) == 0 || frame.FrameType(data[0]>>4) != frame.SENDACK {
+		return 0, false, nil
+	}
+	framer, remainingLengthLength, err := l.decodeFramer(data)
+	if err != nil {
+		return 0, true, nil
+	}
+	if framer.GetFrameType() != frame.SENDACK {
+		return 0, true, nil
+	}
+	if framer.RemainingLength > MaxRemaingLength {
+		return 0, true, fmt.Errorf("消息超出最大限制[%d]！", MaxRemaingLength)
+	}
+	msgLen := int(framer.RemainingLength) + 1 + remainingLengthLength
+	if len(data) < msgLen {
+		return 0, true, nil
+	}
+	body := data[1+remainingLengthLength : msgLen]
+	if err := decodeSendackFramerInto(dst, framer, body, version); err != nil {
+		return 0, true, errors.Wrap(err, fmt.Sprintf("解码包[%s]失败！", frame.SENDACK))
+	}
+	return msgLen, true, nil
 }
 
 // EncodeFrame encodes a WKProto frame into an exact-sized newly allocated byte slice.
@@ -313,6 +373,45 @@ func encodedVariableSize(size uint32) int {
 func (l *WKProto) WriteFrame(w Writer, packet frame.Frame, version uint8) error {
 
 	return l.encodeFrameWithWriter(w, packet, version)
+}
+
+func toFixHeaderUint8FromFramer(frameType frame.FrameType, dup, syncOnce, redDot, noPersist, hasServerVersion bool) uint8 {
+	typeAndFlags := encodeBool(dup)<<3 | encodeBool(syncOnce)<<2 | encodeBool(redDot)<<1 | encodeBool(noPersist)
+	if frameType == frame.CONNACK {
+		typeAndFlags = encodeBool(hasServerVersion)
+	}
+	return byte(int(frameType<<4) | typeAndFlags)
+}
+
+// WriteSendPacket encodes a concrete SendPacket directly into w without
+// interface boxing so callers can build temporary packets on the stack.
+func (l *WKProto) WriteSendPacket(w Writer, packet *frame.SendPacket, version uint8) error {
+	if len(packet.Payload) > PayloadMaxSize {
+		return errors.New(fmt.Sprintf("消息负载超出最大限制[%d]！", PayloadMaxSize))
+	}
+	var enc Encoder
+	enc.w = w
+	if bb, ok := w.(*bytes.Buffer); ok {
+		enc.bb = bb
+	}
+	defer enc.End()
+	_ = enc.WriteByte(toFixHeaderUint8FromFramer(frame.SEND, packet.DUP, packet.SyncOnce, packet.RedDot, packet.NoPersist, packet.HasServerVersion))
+	encodeVariable2(uint32(encodeSendSize(packet, version)), &enc)
+	return encodeSend(packet, &enc, version)
+}
+
+// WriteRecvackPacket encodes a concrete RecvackPacket directly into w without
+// interface boxing.
+func (l *WKProto) WriteRecvackPacket(w Writer, packet *frame.RecvackPacket, version uint8) error {
+	var enc Encoder
+	enc.w = w
+	if bb, ok := w.(*bytes.Buffer); ok {
+		enc.bb = bb
+	}
+	defer enc.End()
+	_ = enc.WriteByte(toFixHeaderUint8FromFramer(frame.RECVACK, packet.DUP, packet.SyncOnce, packet.RedDot, packet.NoPersist, packet.HasServerVersion))
+	encodeVariable2(uint32(encodeRecvackSize(packet, version)), &enc)
+	return encodeRecvack(packet, &enc, version)
 }
 
 func (l *WKProto) encodeFrame(f frame.Frame, enc *Encoder, remainingLength uint32) {

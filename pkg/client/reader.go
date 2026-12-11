@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/codec"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/wkprotoenc"
 )
@@ -63,6 +64,9 @@ func (c *Client) readerLoop(conn net.Conn, pending *pendingTracker, session *wkp
 	base := make([]byte, c.cfg.ReadBufferSize)
 	buf := base[:0]
 	var overflow *[]byte
+	var sendack frame.SendackPacket
+	wkProto, _ := c.proto.(*codec.WKProto)
+	detachDirectly := wkProto != nil && !c.cfg.DiscardInboundRecv && session == nil
 	defer func() {
 		if overflow != nil {
 			releaseReaderOverflowBuf(overflow)
@@ -97,7 +101,34 @@ func (c *Client) readerLoop(conn net.Conn, pending *pendingTracker, session *wkp
 		if n > 0 {
 			buf = storage[:len(buf)+n]
 			for len(buf) > 0 {
-				f, consumed, decodeErr := c.proto.DecodeFrame(buf, frame.LatestVersion)
+				if wkProto != nil {
+					if consumed, matched, decodeErr := wkProto.DecodeSendackInto(&sendack, buf, frame.LatestVersion); matched {
+						if decodeErr != nil {
+							c.failRead(conn, pending, decodeErr)
+							return
+						}
+						if consumed == 0 {
+							break
+						}
+						observedAt := time.Now()
+						if err := c.routeInboundFrameWithPendingAt(&sendack, pending, session, conn, observedAt); err != nil {
+							c.failRead(conn, pending, err)
+							return
+						}
+						buf = buf[consumed:]
+						continue
+					}
+				}
+				var (
+					f         frame.Frame
+					consumed  int
+					decodeErr error
+				)
+				if detachDirectly {
+					f, consumed, decodeErr = wkProto.DecodeFrameDetached(buf, frame.LatestVersion)
+				} else {
+					f, consumed, decodeErr = c.proto.DecodeFrame(buf, frame.LatestVersion)
+				}
 				if decodeErr != nil {
 					c.failRead(conn, pending, decodeErr)
 					return
@@ -106,7 +137,9 @@ func (c *Client) readerLoop(conn net.Conn, pending *pendingTracker, session *wkp
 					break
 				}
 				observedAt := time.Now()
-				detachPayloadForRoute(f, session, c.cfg.DiscardInboundRecv)
+				if !detachDirectly {
+					detachPayloadForRoute(f, session, c.cfg.DiscardInboundRecv)
+				}
 				if err := c.routeInboundFrameWithPendingAt(f, pending, session, conn, observedAt); err != nil {
 					c.failRead(conn, pending, err)
 					return

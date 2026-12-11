@@ -3,12 +3,16 @@ package client
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 )
 
-const maxPendingAckTimerPool = 16
+const (
+	maxPendingAckTimerPool  = 16
+	maxPendingSyncEntryPool = 16
+)
 
 type pendingKey struct {
 	// ClientSeq is the client sequence used as the primary SENDACK match key.
@@ -79,15 +83,21 @@ type pendingEntry struct {
 	// writeStartedAt records the socket-submission boundary. pendingTracker.mu
 	// orders this write against SENDACK resolution.
 	writeStartedAt time.Time
-	// once guards completion against SENDACK, timeout, and close races.
-	once sync.Once
+	// finished guards completion against SENDACK, timeout, and close races.
+	finished atomic.Bool
+	// writerDone marks that the writer goroutine will no longer touch this entry.
+	writerDone atomic.Bool
+	// syncPooled marks entries owned by synchronous Client.Send that keep done open for reuse.
+	syncPooled bool
+	// timerStopped records whether disarm proved no timer callback can still run.
+	timerStopped bool
 	// onFinish runs after the entry reaches its terminal outcome.
 	onFinish func()
 }
 
 // pendingTracker indexes SEND futures until SENDACK, timeout, or close.
 type pendingTracker struct {
-	// mu protects closed, entries, and freeTimers.
+	// mu protects closed, entries, freeTimers, and freeSyncEntries.
 	mu sync.Mutex
 	// closed prevents new pending entries after shutdown begins.
 	closed bool
@@ -95,6 +105,12 @@ type pendingTracker struct {
 	entries map[pendingKey]*pendingEntry
 	// freeTimers caches stopped tracker-local ACK timers up to maxPendingAckTimerPool.
 	freeTimers []*pendingAckTimer
+	// freeTimerInline avoids a slice allocation for low-concurrency clients (MaxInflight <= 2).
+	freeTimerInline [2]*pendingAckTimer
+	// freeSyncEntries caches completed synchronous Send entries (with their done channel).
+	freeSyncEntries []*pendingEntry
+	// freeSyncInline avoids a slice allocation for low-concurrency clients (MaxInflight <= 2).
+	freeSyncInline [2]*pendingEntry
 	// empty is allocated only by the terminal fence slow path and closes when
 	// the currently admitted entries reach zero.
 	empty chan struct{}
@@ -104,9 +120,12 @@ type pendingTracker struct {
 }
 
 func newPendingTracker() *pendingTracker {
-	return &pendingTracker{
+	t := &pendingTracker{
 		entries: make(map[pendingKey]*pendingEntry),
 	}
+	t.freeTimers = t.freeTimerInline[:0]
+	t.freeSyncEntries = t.freeSyncInline[:0]
+	return t
 }
 
 func (t *pendingTracker) add(key pendingKey, timeout time.Duration) (*pendingEntry, error) {
@@ -115,6 +134,82 @@ func (t *pendingTracker) add(key pendingKey, timeout time.Duration) (*pendingEnt
 
 func (t *pendingTracker) addWithFinish(key pendingKey, timeout time.Duration, onFinish func()) (*pendingEntry, error) {
 	return t.addWithTarget(key, timeout, make(chan sendOutcome, 1), nil, 0, onFinish)
+}
+
+// addSyncSend admits one pending entry for synchronous Client.Send, reusing a
+// tracker-scoped entry and buffered done channel when available.
+func (t *pendingTracker) addSyncSend(key pendingKey, timeout time.Duration, onFinish func()) (*pendingEntry, error) {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if _, exists := t.entries[key]; exists {
+		t.mu.Unlock()
+		return nil, ErrDuplicatePendingSend
+	}
+	var entry *pendingEntry
+	if n := len(t.freeSyncEntries); n > 0 {
+		entry = t.freeSyncEntries[n-1]
+		t.freeSyncEntries[n-1] = nil
+		t.freeSyncEntries = t.freeSyncEntries[:n-1]
+		entry.tracker = t
+		entry.key = key
+		entry.batch = nil
+		entry.batchIndex = 0
+		entry.timer = nil
+		entry.startedAt = time.Now()
+		entry.writeStartedAt = time.Time{}
+		entry.finished.Store(false)
+		entry.writerDone.Store(false)
+		entry.syncPooled = true
+		entry.timerStopped = false
+		entry.onFinish = onFinish
+	} else {
+		entry = &pendingEntry{
+			tracker:    t,
+			key:        key,
+			done:       make(chan sendOutcome, 1),
+			startedAt:  time.Now(),
+			syncPooled: true,
+			onFinish:   onFinish,
+		}
+	}
+	if timeout > 0 {
+		var pt *pendingAckTimer
+		if n := len(t.freeTimers); n > 0 {
+			pt = t.freeTimers[n-1]
+			t.freeTimers[n-1] = nil
+			t.freeTimers = t.freeTimers[:n-1]
+		} else {
+			pt = &pendingAckTimer{}
+		}
+		pt.arm(t, entry, timeout)
+		entry.timer = pt
+	}
+	t.entries[key] = entry
+	t.mu.Unlock()
+	return entry, nil
+}
+
+// releaseSyncEntry returns a fully completed synchronous pendingEntry whose
+// done channel has been drained, ACK timer stopped cleanly, and writer work
+// finished so no other goroutine retains a pointer to it.
+func (t *pendingTracker) releaseSyncEntry(entry *pendingEntry) {
+	if t == nil || entry == nil || !entry.syncPooled || !entry.timerStopped || !entry.writerDone.Load() {
+		return
+	}
+	entry.tracker = nil
+	entry.key = pendingKey{}
+	entry.onFinish = nil
+	entry.timer = nil
+	entry.startedAt = time.Time{}
+	entry.writeStartedAt = time.Time{}
+	t.mu.Lock()
+	if !t.closed && len(t.freeSyncEntries) < maxPendingSyncEntryPool {
+		t.freeSyncEntries = append(t.freeSyncEntries, entry)
+	}
+	t.mu.Unlock()
 }
 
 func (t *pendingTracker) addBatch(key pendingKey, timeout time.Duration, batch *sendBatchWaiter, index int, onFinish func()) (*pendingEntry, error) {
@@ -236,7 +331,10 @@ func (t *pendingTracker) close(err error) {
 	t.closed = true
 	entries := t.entries
 	t.entries = make(map[pendingKey]*pendingEntry)
+	clear(t.freeTimerInline[:])
+	clear(t.freeSyncInline[:])
 	t.freeTimers = nil
+	t.freeSyncEntries = nil
 	if len(entries) > 0 {
 		if t.terminalFailure == nil {
 			t.terminalFailure = err
@@ -325,22 +423,33 @@ func (t *pendingTracker) expire(entry *pendingEntry) {
 }
 
 func (e *pendingEntry) finish(out sendOutcome) {
-	e.once.Do(func() {
-		if e.timer != nil {
-			if e.timer.disarm() && e.tracker != nil {
-				e.tracker.releaseTimer(e.timer)
-			}
-			e.timer = nil
+	if !e.finished.CompareAndSwap(false, true) {
+		return
+	}
+	timerStopped := true
+	if e.timer != nil {
+		timerStopped = e.timer.disarm()
+		if timerStopped && e.tracker != nil {
+			e.tracker.releaseTimer(e.timer)
 		}
-		if e.batch != nil {
-			e.batch.complete(e.batchIndex, out)
-		}
-		if e.done != nil {
+		e.timer = nil
+	}
+	if e.batch != nil {
+		e.batch.complete(e.batchIndex, out)
+	}
+	onFinish := e.onFinish
+	if onFinish != nil {
+		onFinish()
+	}
+	if e.done != nil {
+		if e.syncPooled {
+			e.timerStopped = timerStopped
+			// Must be the final access to e so Client.Send can safely recycle e
+			// once it receives out and observes writerDone.
 			e.done <- out
-			close(e.done)
+			return
 		}
-		if e.onFinish != nil {
-			e.onFinish()
-		}
-	})
+		e.done <- out
+		close(e.done)
+	}
 }

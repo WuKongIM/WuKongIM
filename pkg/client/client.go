@@ -302,12 +302,15 @@ func (c *Client) Send(ctx context.Context, msg Message) (SendResult, error) {
 	if err != nil {
 		return SendResult{}, err
 	}
-	done, err := c.admitPreparedSendOne(ctx, item)
+	entry, pending, err := c.admitPreparedSendSync(ctx, item)
 	if err != nil {
 		return SendResult{}, err
 	}
 	select {
-	case out := <-done:
+	case out := <-entry.done:
+		if entry.timerStopped && entry.writerDone.Load() {
+			pending.releaseSyncEntry(entry)
+		}
 		return out.result, out.err
 	case <-ctx.Done():
 		return SendResult{}, ctx.Err()
@@ -715,7 +718,7 @@ func (c *Client) signalRecvUnavailableLocked(err error) {
 
 type preparedSend struct {
 	msg Message
-	pkt *frame.SendPacket
+	pkt frame.SendPacket
 	key pendingKey
 }
 
@@ -728,14 +731,20 @@ func (c *Client) prepareSend(msg Message) (preparedSend, error) {
 	if c.cfg.GenerateClientMsgNo && msg.ClientMsgNo == "" {
 		msg.ClientMsgNo = generatedClientMsgNo(assignedSeq)
 	}
-	pkt, err := buildSendPacket(msg, assignedSeq)
-	if err != nil {
+	if err := validateSendMessage(msg, assignedSeq); err != nil {
 		return preparedSend{}, err
 	}
+	if len(msg.Payload) > 0 {
+		msg.Payload = append([]byte(nil), msg.Payload...)
+	} else {
+		msg.Payload = nil
+	}
+	var pkt frame.SendPacket
+	_ = populateSendPacket(&pkt, msg, assignedSeq)
 	return preparedSend{
 		msg: msg,
 		pkt: pkt,
-		key: pendingKey{ClientSeq: pkt.ClientSeq, ClientMsgNo: pkt.ClientMsgNo},
+		key: pendingKey{ClientSeq: assignedSeq, ClientMsgNo: msg.ClientMsgNo},
 	}, nil
 }
 
@@ -804,7 +813,6 @@ func (c *Client) admitPreparedSends(ctx context.Context, prepared []preparedSend
 		reqs[i] = writeRequest{
 			kind:    writeKindSend,
 			msg:     item.msg,
-			pkt:     item.pkt,
 			entry:   entry,
 			ctx:     ctx,
 			conn:    conn,
@@ -892,7 +900,6 @@ func (c *Client) tryAdmitPreparedSend(item preparedSend) (*SendFuture, error) {
 	req := writeRequest{
 		kind:    writeKindSend,
 		msg:     item.msg,
-		pkt:     item.pkt,
 		entry:   entry,
 		conn:    conn,
 		pending: pending,
@@ -912,34 +919,34 @@ func (c *Client) tryAdmitPreparedSend(item preparedSend) (*SendFuture, error) {
 	}
 }
 
-func (c *Client) admitPreparedSendOne(ctx context.Context, item preparedSend) (<-chan sendOutcome, error) {
+func (c *Client) admitPreparedSendSync(ctx context.Context, item preparedSend) (*pendingEntry, *pendingTracker, error) {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	}
 	if c.terminalFence != terminalFenceOpen {
 		c.mu.Unlock()
-		return nil, ErrTerminalFenceActive
+		return nil, nil, ErrTerminalFenceActive
 	}
 	conn := c.conn
 	pending := c.pending
 	session := c.session
 	if conn == nil || pending == nil {
 		c.mu.Unlock()
-		return nil, ErrNotConnected
+		return nil, nil, ErrNotConnected
 	}
 	c.mu.Unlock()
 
 	if len(c.writeCh)+1 > cap(c.writeCh) {
 		c.observeSendQueue("full")
-		return nil, ErrSendQueueFull
+		return nil, nil, ErrSendQueueFull
 	}
 	reserved, err := c.reserveInflight(ctx, 1)
 	if err != nil {
@@ -947,18 +954,17 @@ func (c *Client) admitPreparedSendOne(ctx context.Context, item preparedSend) (<
 		if err == ErrSendQueueFull {
 			c.observeSendQueue("full")
 		}
-		return nil, err
+		return nil, nil, err
 	}
 
-	entry, err := pending.addWithFinish(item.key, c.cfg.AckTimeout, c.inflightReleaser())
+	entry, err := pending.addSyncSend(item.key, c.cfg.AckTimeout, c.inflightReleaser())
 	if err != nil {
 		c.releaseInflight()
-		return nil, err
+		return nil, nil, err
 	}
 	req := writeRequest{
 		kind:    writeKindSend,
 		msg:     item.msg,
-		pkt:     item.pkt,
 		entry:   entry,
 		ctx:     ctx,
 		conn:    conn,
@@ -967,18 +973,26 @@ func (c *Client) admitPreparedSendOne(ctx context.Context, item preparedSend) (<
 	}
 	if err := ctx.Err(); err != nil {
 		pending.fail(entry, err)
-		return nil, err
+		return nil, nil, err
 	}
 	select {
 	case c.writeCh <- req:
 	case <-c.closeCh:
 		pending.fail(entry, ErrClosed)
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	case <-ctx.Done():
 		pending.fail(entry, ctx.Err())
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	c.observeSendQueue("accepted")
+	return entry, pending, nil
+}
+
+func (c *Client) admitPreparedSendOne(ctx context.Context, item preparedSend) (<-chan sendOutcome, error) {
+	entry, _, err := c.admitPreparedSendSync(ctx, item)
+	if err != nil {
+		return nil, err
+	}
 	return entry.done, nil
 }
 
@@ -1046,7 +1060,6 @@ func (c *Client) admitPreparedBatch(ctx context.Context, prepared []preparedSend
 		reqs[i] = writeRequest{
 			kind:    writeKindSend,
 			msg:     item.msg,
-			pkt:     item.pkt,
 			entry:   entry,
 			ctx:     ctx,
 			conn:    conn,
@@ -1246,13 +1259,22 @@ func (c *Client) writeDataWithDeadlineWithGuard(ctx context.Context, conn net.Co
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctxDeadline, hasDeadline := ctx.Deadline()
+	if guard != nil && c.cfg.OperationTimeout > 0 && (!hasDeadline || time.Now().Before(ctxDeadline)) {
+		written, done := guard.fastWriter.tryWrite(conn, data)
+		if done {
+			return nil
+		}
+		if written > 0 {
+			data = data[written:]
+		}
+	}
 	if err := conn.SetWriteDeadline(c.operationDeadline(ctx)); err != nil {
 		return err
 	}
 
 	var canceled chan struct{}
 	var stopCancellation func() bool
-	_, hasDeadline := ctx.Deadline()
 	// Keep writerCancelGuard sticky for long-lived non-deadline contexts (such as
 	// RECVACK drain loops) so interleaved deadline-bearing SEND writes do not
 	// evict and re-register the long-lived context.AfterFunc on every SEND.
