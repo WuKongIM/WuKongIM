@@ -8,6 +8,8 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 )
 
+const maxPendingAckTimerPool = 16
+
 type pendingKey struct {
 	// ClientSeq is the client sequence used as the primary SENDACK match key.
 	ClientSeq uint64
@@ -15,8 +17,53 @@ type pendingKey struct {
 	ClientMsgNo string
 }
 
+// pendingAckTimer reuses one tracker-scoped AfterFunc timer across sequential
+// SENDs without allocating a timer or timeout closure per SEND. Keeping timers
+// scoped to pendingTracker preserves testing/synctest bubbles.
+type pendingAckTimer struct {
+	mu      sync.Mutex
+	t       *time.Timer
+	tracker *pendingTracker
+	entry   *pendingEntry
+}
+
+func (pt *pendingAckTimer) arm(tracker *pendingTracker, entry *pendingEntry, d time.Duration) {
+	pt.mu.Lock()
+	pt.tracker = tracker
+	pt.entry = entry
+	if pt.t == nil {
+		pt.t = time.AfterFunc(d, pt.fire)
+	} else {
+		pt.t.Reset(d)
+	}
+	pt.mu.Unlock()
+}
+
+func (pt *pendingAckTimer) disarm() bool {
+	pt.mu.Lock()
+	stopped := pt.t != nil && pt.t.Stop()
+	pt.tracker = nil
+	pt.entry = nil
+	pt.mu.Unlock()
+	return stopped
+}
+
+func (pt *pendingAckTimer) fire() {
+	pt.mu.Lock()
+	tracker := pt.tracker
+	entry := pt.entry
+	pt.tracker = nil
+	pt.entry = nil
+	pt.mu.Unlock()
+	if tracker != nil && entry != nil {
+		tracker.fail(entry, ErrAckTimeout)
+	}
+}
+
 // pendingEntry tracks one SEND awaiting a matching SENDACK.
 type pendingEntry struct {
+	// tracker owns this entry's timer pool so stopped timers can be recycled.
+	tracker *pendingTracker
 	// key is the map key used to remove this entry on timeout.
 	key pendingKey
 	// done receives exactly one terminal send outcome.
@@ -26,7 +73,7 @@ type pendingEntry struct {
 	// batchIndex is this entry's input index inside batch.
 	batchIndex int
 	// timer fails the entry when a SENDACK is not received before the deadline.
-	timer *time.Timer
+	timer *pendingAckTimer
 	// startedAt records when the entry was admitted to the pending tracker.
 	startedAt time.Time
 	// writeStartedAt records the socket-submission boundary. pendingTracker.mu
@@ -40,12 +87,14 @@ type pendingEntry struct {
 
 // pendingTracker indexes SEND futures until SENDACK, timeout, or close.
 type pendingTracker struct {
-	// mu protects closed and entries.
+	// mu protects closed, entries, and freeTimers.
 	mu sync.Mutex
 	// closed prevents new pending entries after shutdown begins.
 	closed bool
 	// entries stores unresolved SENDs by client sequence and optional message number.
 	entries map[pendingKey]*pendingEntry
+	// freeTimers caches stopped tracker-local ACK timers up to maxPendingAckTimerPool.
+	freeTimers []*pendingAckTimer
 	// empty is allocated only by the terminal fence slow path and closes when
 	// the currently admitted entries reach zero.
 	empty chan struct{}
@@ -83,6 +132,7 @@ func (t *pendingTracker) addWithTarget(key pendingKey, timeout time.Duration, do
 		return nil, ErrDuplicatePendingSend
 	}
 	entry := &pendingEntry{
+		tracker:    t,
 		key:        key,
 		done:       done,
 		batch:      batch,
@@ -91,14 +141,32 @@ func (t *pendingTracker) addWithTarget(key pendingKey, timeout time.Duration, do
 		onFinish:   onFinish,
 	}
 	if timeout > 0 {
-		entry.timer = time.AfterFunc(timeout, func() {
-			t.fail(entry, ErrAckTimeout)
-		})
+		var pt *pendingAckTimer
+		if n := len(t.freeTimers); n > 0 {
+			pt = t.freeTimers[n-1]
+			t.freeTimers[n-1] = nil
+			t.freeTimers = t.freeTimers[:n-1]
+		} else {
+			pt = &pendingAckTimer{}
+		}
+		pt.arm(t, entry, timeout)
+		entry.timer = pt
 	}
 	t.entries[key] = entry
 	t.mu.Unlock()
 
 	return entry, nil
+}
+
+func (t *pendingTracker) releaseTimer(pt *pendingAckTimer) {
+	if t == nil || pt == nil {
+		return
+	}
+	t.mu.Lock()
+	if !t.closed && len(t.freeTimers) < maxPendingAckTimerPool {
+		t.freeTimers = append(t.freeTimers, pt)
+	}
+	t.mu.Unlock()
 }
 
 func (t *pendingTracker) resolve(ack *frame.SendackPacket) bool {
@@ -168,6 +236,7 @@ func (t *pendingTracker) close(err error) {
 	t.closed = true
 	entries := t.entries
 	t.entries = make(map[pendingKey]*pendingEntry)
+	t.freeTimers = nil
 	if len(entries) > 0 {
 		if t.terminalFailure == nil {
 			t.terminalFailure = err
@@ -258,7 +327,10 @@ func (t *pendingTracker) expire(entry *pendingEntry) {
 func (e *pendingEntry) finish(out sendOutcome) {
 	e.once.Do(func() {
 		if e.timer != nil {
-			e.timer.Stop()
+			if e.timer.disarm() && e.tracker != nil {
+				e.tracker.releaseTimer(e.timer)
+			}
+			e.timer = nil
 		}
 		if e.batch != nil {
 			e.batch.complete(e.batchIndex, out)

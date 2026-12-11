@@ -116,7 +116,7 @@ func (n *Node) ListPersonDirectoryTaskPage(ctx context.Context, hashSlot metadb.
 	if n.defaultSlotMetaDB == nil || n.defaultSlotProposer == nil {
 		return nil, metadb.PersonDirectoryTaskCursor{}, false, ErrNotStarted
 	}
-	route, err := n.RouteHashSlot(uint16(hashSlot))
+	route, err := n.RouteAuthorityHashSlot(uint16(hashSlot))
 	if err != nil {
 		return nil, metadb.PersonDirectoryTaskCursor{}, false, err
 	}

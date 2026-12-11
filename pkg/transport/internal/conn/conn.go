@@ -117,9 +117,12 @@ type Conn struct {
 	capability      atomic.Uint32
 	capabilityMu    sync.Mutex
 	capabilityReady chan struct{}
-	// inboundMu owns cancellation handles until each admitted request finishes.
-	inboundMu       sync.Mutex
-	inboundRequests map[uint64]inboundRequestEntry
+	// inboundMu owns cancellation handles and the Conn-local budget timer pool
+	// until each admitted request finishes.
+	inboundMu          sync.Mutex
+	inboundRequests    map[uint64]inboundRequestEntry
+	budgetTimersClosed bool
+	budgetTimerPool    []*connBudgetTimer
 	// pendingObservationMu orders absolute pending-RPC snapshots after concurrent
 	// pending-table mutations so downstream revision-aware gauges cannot regress.
 	pendingObservationMu sync.Mutex

@@ -257,11 +257,11 @@ func (n *Node) CheckPresenceGeneration(claim controller.PresenceGeneration) erro
 }
 
 func (n *Node) checkPresenceFence(f controller.PresenceFence, requireLocal bool) error {
-	route, err := n.RouteHashSlot(f.HashSlot)
+	route, err := n.RouteAuthorityHashSlot(f.HashSlot)
 	if err != nil {
 		return err
 	}
-	if route.SlotID != f.SlotID || route.Leader != f.LeaderNodeID || route.LeaderTerm != f.LeaderTerm || route.ConfigEpoch != f.ConfigEpoch {
+	if route.SlotID != f.SlotID || route.LeaderNodeID != f.LeaderNodeID || route.LeaderTerm != f.LeaderTerm || route.ConfigEpoch != f.ConfigEpoch {
 		return controller.PresenceRejection(controller.PresenceRejectFenceRouteMismatch)
 	}
 	if !requireLocal {

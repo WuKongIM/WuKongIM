@@ -64,31 +64,61 @@ func (s *ChannelState) ProposeAppendBatch(cmd AppendBatchCommand) Decision {
 	if s.InflightAppend != nil {
 		return Decision{Err: ch.ErrNotReady}
 	}
-	waiters := make([]AppendBatchWaiter, 0, len(cmd.Waiters))
+	waiters := cmd.Waiters
 	recordCount := 0
-	seen := make(map[ch.OpID]struct{}, len(cmd.Waiters))
-	for _, waiter := range cmd.Waiters {
+	var seen map[ch.OpID]struct{}
+	if len(waiters) > 8 {
+		seen = make(map[ch.OpID]struct{}, len(waiters))
+	}
+	for i := range waiters {
+		waiter := &waiters[i]
 		if len(waiter.Records) == 0 {
 			return Decision{Err: ch.ErrInvalidConfig}
 		}
-		if _, ok := seen[waiter.OpID]; ok {
-			return Decision{Err: ch.ErrInvalidConfig}
+		if seen != nil {
+			if _, ok := seen[waiter.OpID]; ok {
+				return Decision{Err: ch.ErrInvalidConfig}
+			}
+			seen[waiter.OpID] = struct{}{}
+		} else {
+			for j := 0; j < i; j++ {
+				if waiters[j].OpID == waiter.OpID {
+					return Decision{Err: ch.ErrInvalidConfig}
+				}
+			}
 		}
-		seen[waiter.OpID] = struct{}{}
 		if _, ok := s.PendingAppends[waiter.OpID]; ok {
 			return Decision{Err: ch.ErrNotReady}
 		}
-		waiters = append(waiters, waiter)
 		recordCount += len(waiter.Records)
 	}
 	if recordCount == 0 {
 		return Decision{}
 	}
+	fence := ch.Fence{ChannelKey: s.Key, Generation: s.Generation, Epoch: s.Epoch, LeaderEpoch: s.LeaderEpoch, OpID: cmd.BatchOpID}
+	if len(waiters) == 1 {
+		waiter := &waiters[0]
+		mode := waiter.CommitMode
+		if mode == 0 {
+			mode = ch.CommitModeQuorum
+		}
+		records := recordsForAppendWaiter(waiter.Records, waiter.PayloadsImmutable)
+		s.PendingAppends[waiter.OpID] = &AppendWaiter{OpID: waiter.OpID, CommitMode: mode, OmitResultPayload: waiter.OmitResultPayload, Records: records}
+		s.appendPendingAppendOrder(waiter.OpID)
+		op := &AppendOp{OpID: cmd.BatchOpID, Records: records}
+		op.inlineWaiterOpID[0] = waiter.OpID
+		op.WaiterOpIDs = op.inlineWaiterOpID[:1]
+		op.inlineWaiterRecordCount[0] = len(records)
+		op.WaiterRecordCounts = op.inlineWaiterRecordCount[:1]
+		s.InflightAppend = op
+		return Decision{Tasks: []Task{{Kind: TaskKindStoreAppend, Fence: fence, StoreAppend: &StoreAppendTask{Records: records, ServerAllocatedMessageIDs: waiter.ServerAllocatedMessageIDs}}}}
+	}
 	records := make([]ch.Record, 0, recordCount)
-	serverAllocatedMessageIDs := len(waiters) > 0
+	serverAllocatedMessageIDs := true
 	waiterOpIDs := make([]ch.OpID, 0, len(waiters))
 	waiterRecordCounts := make([]int, 0, len(waiters))
-	for _, waiter := range waiters {
+	for i := range waiters {
+		waiter := &waiters[i]
 		serverAllocatedMessageIDs = serverAllocatedMessageIDs && waiter.ServerAllocatedMessageIDs
 		mode := waiter.CommitMode
 		if mode == 0 {
@@ -101,7 +131,6 @@ func (s *ChannelState) ProposeAppendBatch(cmd AppendBatchCommand) Decision {
 		s.PendingAppends[waiter.OpID] = &AppendWaiter{OpID: waiter.OpID, CommitMode: mode, OmitResultPayload: waiter.OmitResultPayload, Records: cloned}
 		s.appendPendingAppendOrder(waiter.OpID)
 	}
-	fence := ch.Fence{ChannelKey: s.Key, Generation: s.Generation, Epoch: s.Epoch, LeaderEpoch: s.LeaderEpoch, OpID: cmd.BatchOpID}
 	s.InflightAppend = &AppendOp{OpID: cmd.BatchOpID, Records: records, WaiterOpIDs: waiterOpIDs, WaiterRecordCounts: waiterRecordCounts}
 	return Decision{Tasks: []Task{{Kind: TaskKindStoreAppend, Fence: fence, StoreAppend: &StoreAppendTask{Records: records, ServerAllocatedMessageIDs: serverAllocatedMessageIDs}}}}
 }
@@ -147,9 +176,8 @@ func (s *ChannelState) ApplyAppendStored(res AppendStoredResult) Decision {
 		s.Progress[s.LocalNode] = ReplicaProgress{Match: s.LEO}
 		s.AdvanceHW()
 	}
-	replyOrder := append([]ch.OpID(nil), inflight.WaiterOpIDs...)
 	s.InflightAppend = nil
-	decision := s.completeAppendWaiters(replyOrder)
+	decision := s.completeAppendWaiters(inflight.WaiterOpIDs)
 	decision.Signals = append(decision.Signals, Signal{Kind: SignalKindReplicate})
 	return decision
 }
@@ -175,9 +203,8 @@ func (s *ChannelState) ApplyQuorumCommitted(res QuorumCommittedResult) Decision 
 	progress := s.Progress[s.LocalNode]
 	progress.Match = maxUint64(progress.Match, res.Last)
 	s.Progress[s.LocalNode] = progress
-	replyOrder := append([]ch.OpID(nil), inflight.WaiterOpIDs...)
 	s.InflightAppend = nil
-	return s.completeAppendWaiters(replyOrder)
+	return s.completeAppendWaiters(inflight.WaiterOpIDs)
 }
 
 // ApplyFollowerAck updates leader-side follower match progress.
@@ -284,7 +311,13 @@ func (s *ChannelState) completeAppendWaiters(order []ch.OpID) Decision {
 		}
 	}
 	replies := make([]Reply, 0, len(order))
-	completed := make([]ch.OpID, 0, len(order))
+	var completedStack [8]ch.OpID
+	var completed []ch.OpID
+	if len(order) <= len(completedStack) {
+		completed = completedStack[:0]
+	} else {
+		completed = make([]ch.OpID, 0, len(order))
+	}
 	for _, opID := range order {
 		waiter := s.PendingAppends[opID]
 		if waiter == nil || waiter.Target == 0 {
@@ -335,6 +368,36 @@ func (s *ChannelState) appendPendingAppendOrder(opID ch.OpID) {
 
 func (s *ChannelState) removePendingAppendOrder(opIDs []ch.OpID) {
 	if len(opIDs) == 0 || len(s.PendingAppendOrder) == 0 {
+		return
+	}
+	if len(opIDs) == 1 {
+		target := opIDs[0]
+		kept := s.PendingAppendOrder[:0]
+		for _, opID := range s.PendingAppendOrder {
+			if opID == target {
+				continue
+			}
+			kept = append(kept, opID)
+		}
+		s.PendingAppendOrder = kept
+		return
+	}
+	if len(opIDs) <= 8 {
+		kept := s.PendingAppendOrder[:0]
+		for _, opID := range s.PendingAppendOrder {
+			matched := false
+			for _, target := range opIDs {
+				if opID == target {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+			kept = append(kept, opID)
+		}
+		s.PendingAppendOrder = kept
 		return
 	}
 	remove := make(map[ch.OpID]struct{}, len(opIDs))

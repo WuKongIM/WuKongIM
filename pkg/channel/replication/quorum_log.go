@@ -3,7 +3,7 @@ package replication
 import (
 	"context"
 	"errors"
-	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -413,7 +413,7 @@ func (l *quorumLog) commitLocked(ctx context.Context, state *quorumChannel, prop
 	if err != nil || done {
 		return receipt, err
 	}
-	result, err := runDurableRoundWithProofs(ctx, l.cfg.Local, state.authority.Voters, state.authority.WriteQuorum, round, l.cfg.Durability, state.progress.sink(state.authority.ID))
+	result, err := runDurableRoundWithProgress(ctx, l.cfg.Local, state.authority.Voters, state.authority.WriteQuorum, round, l.cfg.Durability, &state.progress, state.authority.ID)
 	decisionPhase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelQuorumDecision)
 	receipt, err = l.resolveRoundLocked(ctx, state, round, result, err)
 	decisionPhase.End(rpctrace.ResultFor(err))
@@ -449,14 +449,16 @@ func (l *quorumLog) SubmitCommit(ctx context.Context, proposal Proposal, complet
 		complete(receipt, nil)
 		return nil
 	}
-	authority := cloneAuthority(state.authority)
+	authorityID := state.authority.ID
+	voters := state.authority.Voters
+	writeQuorum := state.authority.WriteQuorum
 	state.inflight = true
 	state.mu.Unlock()
-	err = startDurableRound(ctx, l.cfg.Local, authority.Voters, authority.WriteQuorum, round, l.cfg.Durability, state.progress.sink(authority.ID), func(result durableRoundResult, err error) {
+	err = startDurableRoundWithProgress(ctx, l.cfg.Local, voters, writeQuorum, round, l.cfg.Durability, &state.progress, authorityID, func(result durableRoundResult, err error) {
 		decisionPhase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelQuorumDecision)
 		state.mu.Lock()
 		var receipt Receipt
-		if state.authority.ID != authority.ID {
+		if state.authority.ID != authorityID {
 			err = ch.ErrStaleMeta
 		} else {
 			receipt, err = l.resolveRoundLocked(context.WithoutCancel(ctx), state, round, result, err)
@@ -554,7 +556,7 @@ func (l *quorumLog) retryPending(ctx context.Context, state *quorumChannel, roun
 	if state.inflight {
 		return Receipt{}, ch.ErrBackpressured
 	}
-	result, err := runDurableRoundWithProofs(ctx, l.cfg.Local, state.authority.Voters, state.authority.WriteQuorum, round, l.cfg.Durability, state.progress.sink(state.authority.ID))
+	result, err := runDurableRoundWithProgress(ctx, l.cfg.Local, state.authority.Voters, state.authority.WriteQuorum, round, l.cfg.Durability, &state.progress, state.authority.ID)
 	return l.resolveRoundLocked(ctx, state, round, result, err)
 }
 
@@ -739,7 +741,7 @@ func cloneAuthority(authority Authority) Authority {
 
 func sameAuthority(left, right Authority) bool {
 	return left.Key == right.Key && left.ChannelID == right.ChannelID && left.ID == right.ID && left.Leader == right.Leader &&
-		left.WriteQuorum == right.WriteQuorum && left.WriteFence == right.WriteFence && reflect.DeepEqual(left.Voters, right.Voters) && reflect.DeepEqual(left.Learners, right.Learners)
+		left.WriteQuorum == right.WriteQuorum && left.WriteFence == right.WriteFence && slices.Equal(left.Voters, right.Voters) && slices.Equal(left.Learners, right.Learners)
 }
 
 func compareAuthorityID(left, right AuthorityID) int {

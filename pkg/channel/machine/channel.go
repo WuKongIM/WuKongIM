@@ -138,6 +138,9 @@ type AppendOp struct {
 	WaiterOpIDs []ch.OpID
 	// WaiterRecordCounts preserves flattened record segment sizes even if a waiter is canceled while storage is in flight.
 	WaiterRecordCounts []int
+	// Inline backing arrays avoid two slice allocations on the single-waiter fast path.
+	inlineWaiterOpID        [1]ch.OpID
+	inlineWaiterRecordCount [1]int
 }
 
 // ChannelState is the single-writer aggregate for one channel.

@@ -41,6 +41,9 @@ type Client struct {
 	closeCh            chan struct{}
 	// inflight limits SENDs that have been admitted and are waiting for SENDACK.
 	inflight chan struct{}
+	// releaseInflightFn caches c.releaseInflight once per Client to avoid a
+	// method-value closure allocation on every admitted SEND.
+	releaseInflightFn func()
 	// pending tracks SEND requests waiting for SENDACK frames from the reader loop.
 	pending *pendingTracker
 	// recvCh backpressures inbound RECV frames for future public receive APIs.
@@ -123,6 +126,7 @@ func New(cfg Config) (*Client, error) {
 	}
 	c.recvNotify = closedNotify()
 	c.recvErr = ErrNotConnected
+	c.releaseInflightFn = c.releaseInflight
 	return c, nil
 }
 
@@ -787,8 +791,9 @@ func (c *Client) admitPreparedSends(ctx context.Context, prepared []preparedSend
 	} else {
 		reqs = make([]writeRequest, len(prepared))
 	}
+	onFinish := c.inflightReleaser()
 	for i, item := range prepared {
-		entry, err := pending.addWithFinish(item.key, c.cfg.AckTimeout, c.releaseInflight)
+		entry, err := pending.addWithFinish(item.key, c.cfg.AckTimeout, onFinish)
 		if err != nil {
 			for _, req := range reqs[:i] {
 				pending.fail(req.entry, err)
@@ -879,7 +884,7 @@ func (c *Client) tryAdmitPreparedSend(item preparedSend) (*SendFuture, error) {
 		return nil, ErrSendQueueFull
 	}
 
-	entry, err := pending.addWithFinish(item.key, c.cfg.AckTimeout, c.releaseInflight)
+	entry, err := pending.addWithFinish(item.key, c.cfg.AckTimeout, c.inflightReleaser())
 	if err != nil {
 		c.releaseInflight()
 		return nil, err
@@ -945,7 +950,7 @@ func (c *Client) admitPreparedSendOne(ctx context.Context, item preparedSend) (<
 		return nil, err
 	}
 
-	entry, err := pending.addWithFinish(item.key, c.cfg.AckTimeout, c.releaseInflight)
+	entry, err := pending.addWithFinish(item.key, c.cfg.AckTimeout, c.inflightReleaser())
 	if err != nil {
 		c.releaseInflight()
 		return nil, err
@@ -1028,8 +1033,9 @@ func (c *Client) admitPreparedBatch(ctx context.Context, prepared []preparedSend
 	} else {
 		reqs = make([]writeRequest, len(prepared))
 	}
+	onFinish := c.inflightReleaser()
 	for i, item := range prepared {
-		entry, err := pending.addBatch(item.key, c.cfg.AckTimeout, waiter, i, c.releaseInflight)
+		entry, err := pending.addBatch(item.key, c.cfg.AckTimeout, waiter, i, onFinish)
 		if err != nil {
 			for _, req := range reqs[:i] {
 				pending.fail(req.entry, err)
@@ -1097,6 +1103,13 @@ func (c *Client) reserveInflight(ctx context.Context, n int) (int, error) {
 		}
 	}
 	return acquired, nil
+}
+
+func (c *Client) inflightReleaser() func() {
+	if c.releaseInflightFn != nil {
+		return c.releaseInflightFn
+	}
+	return c.releaseInflight
 }
 
 func (c *Client) releaseInflight() {
@@ -1239,7 +1252,11 @@ func (c *Client) writeDataWithDeadlineWithGuard(ctx context.Context, conn net.Co
 
 	var canceled chan struct{}
 	var stopCancellation func() bool
-	useGuard := guard != nil && ctx.Done() != nil
+	_, hasDeadline := ctx.Deadline()
+	// Keep writerCancelGuard sticky for long-lived non-deadline contexts (such as
+	// RECVACK drain loops) so interleaved deadline-bearing SEND writes do not
+	// evict and re-register the long-lived context.AfterFunc on every SEND.
+	useGuard := guard != nil && !hasDeadline && ctx.Done() != nil
 	if useGuard {
 		guard.attach(ctx, conn)
 		guard.beginWrite(conn)

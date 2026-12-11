@@ -18,6 +18,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
 	metafsm "github.com/WuKongIM/WuKongIM/pkg/slot/fsm"
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 const sendPermissionRPCServiceID = clusternet.RPCNodeSendPermissions
@@ -655,12 +656,16 @@ func (s *Store) callSendPermission(ctx context.Context, q sendPermissionRequest)
 			attempts.RecordRPCEnvelope(started, duration, sendtrace.Result(rpctrace.ResultFor(err)))
 		}
 	}()
-	raw, err := encodeSendPermissionRequestJSON(q)
-	if err != nil || len(raw) > sendPermissionMaxBytes {
+	rb, dst := transport.AcquireRPCRequestBuffer(estimateSendPermissionRequestJSONBytes(q))
+	encoded, err := appendSendPermissionRequestJSON(dst, q)
+	if err != nil || len(encoded) > sendPermissionMaxBytes {
+		rb.Release()
 		return sendPermissionReply{}, metadb.ErrInvalidArgument
 	}
+	reqLen := len(encoded)
+	reqBuf := rb.Finalize(encoded)
 	s.permissionCount("node_envelopes", 1)
-	s.permissionCount("request_bytes", len(raw))
+	s.permissionCount("request_bytes", reqLen)
 	// Each physical envelope gets its own passive capture on the existing owner.
 	// Shared originals receive a detached identity only after this call returns.
 	attempts.AddContext(ctx)
@@ -674,10 +679,12 @@ func (s *Store) callSendPermission(ctx context.Context, q sendPermissionRequest)
 		}()
 	}
 	invoked = true
-	body, err := s.cluster.RPCService(ctx, multiraft.NodeID(q.Groups[0].Fence.LeaderNodeID), 0, sendPermissionRPCServiceID, raw)
+	respBuf, err := callSlotRPCServiceOwnedBuffer(ctx, s.cluster, multiraft.NodeID(q.Groups[0].Fence.LeaderNodeID), 0, sendPermissionRPCServiceID, reqBuf)
 	if err != nil {
 		return sendPermissionReply{}, err
 	}
+	defer respBuf.Release()
+	body := respBuf.Bytes()
 	s.permissionCount("response_bytes", len(body))
 	var out sendPermissionReply
 	if err = decodeSendPermissionReplyJSON(body, &out); err != nil {
@@ -705,20 +712,23 @@ func decodeSendPermissionJSON(raw []byte, out any) error {
 	}
 	return nil
 }
+
+const sendPermissionBusyReplyJSON = `{"format":1,"error":"busy","groups":[]}`
+
 func (s *Store) handleSendPermissionRPC(ctx context.Context, raw []byte) ([]byte, error) {
 	// Bound concurrent decoding as well as barrier/snapshot work. Each admitted
 	// wire envelope is limited to 1 MiB before any JSON allocation.
 	if len(raw) > sendPermissionMaxBytes {
 		return nil, metadb.ErrInvalidArgument
 	}
-	release, err := s.acquireSendPermissionEnvelope(ctx, len(raw))
+	err := s.acquireSendPermissionEnvelopePermit(ctx, len(raw))
 	if errors.Is(err, ErrPermissionBusy) {
-		return []byte(`{"format":1,"error":"busy","groups":[]}`), nil
+		return []byte(sendPermissionBusyReplyJSON), nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer s.releaseSendPermissionEnvelope()
 	var q sendPermissionRequest
 	if err := decodeSendPermissionRequestJSON(raw, &q); err != nil {
 		return nil, err
@@ -737,22 +747,78 @@ func (s *Store) handleSendPermissionRPC(ctx context.Context, raw []byte) ([]byte
 	return body, nil
 }
 
+func (s *Store) handleSendPermissionRPCOwned(ctx context.Context, raw []byte) (transport.EncodedRPCResponse, []byte, error) {
+	if len(raw) > sendPermissionMaxBytes {
+		return transport.EncodedRPCResponse{}, nil, metadb.ErrInvalidArgument
+	}
+	err := s.acquireSendPermissionEnvelopePermit(ctx, len(raw))
+	if errors.Is(err, ErrPermissionBusy) {
+		rb, dst := transport.AcquireRPCResponseBuffer(len(sendPermissionBusyReplyJSON))
+		encoded := append(dst, sendPermissionBusyReplyJSON...)
+		if enc, finalized := rb.TryFinalize(encoded); finalized {
+			return enc, nil, nil
+		}
+		return transport.EncodedRPCResponse{}, encoded, nil
+	}
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	defer s.releaseSendPermissionEnvelope()
+	var q sendPermissionRequest
+	if err := decodeSendPermissionRequestJSON(raw, &q); err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	r, err := s.serveAdmittedSendPermissions(ctx, q)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	rb, dst := transport.AcquireRPCResponseBuffer(estimateSendPermissionReplyJSONBytes(r))
+	encoded, err := appendSendPermissionReplyJSON(dst, r)
+	if err != nil {
+		rb.Release()
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	if len(encoded) > sendPermissionMaxBytes {
+		rb.Release()
+		return transport.EncodedRPCResponse{}, nil, metadb.ErrInvalidArgument
+	}
+	if enc, finalized := rb.TryFinalize(encoded); finalized {
+		return enc, nil, nil
+	}
+	return transport.EncodedRPCResponse{}, encoded, nil
+}
+
 // acquireSendPermissionEnvelope bounds decoding and execution for remote and
 // local envelopes together. Waiting is separately bounded by count, retained
 // bytes and time; queued work cannot decode or establish a read barrier until
 // it owns a permit. waitBytes is the undecoded size a remote envelope keeps
 // while queued; local callers pass zero because their request is already owned.
 func (s *Store) acquireSendPermissionEnvelope(ctx context.Context, waitBytes int) (func(), error) {
+	if err := s.acquireSendPermissionEnvelopePermit(ctx, waitBytes); err != nil {
+		return nil, err
+	}
+	return s.releaseSendPermissionEnvelope, nil
+}
+
+func (s *Store) releaseSendPermissionEnvelope() {
+	s.permissionInflight.Add(-1)
+	if s.permissionObserver != nil {
+		s.permissionObserver.ObserveSendPermissionInflight(-1)
+	}
+	s.releaseSendPermissionPermit()
+}
+
+func (s *Store) acquireSendPermissionEnvelopePermit(ctx context.Context, waitBytes int) error {
 	started := s.permissionStart()
 	admission := rpctrace.Begin(ctx, rpctrace.StagePermissionAdmission)
-	fail := func(err error) (func(), error) {
+	fail := func(err error) error {
 		result := rpctrace.ResultFor(err)
 		if errors.Is(err, ErrPermissionBusy) {
 			result = rpctrace.ResultBusy
 		}
 		admission.End(result)
 		s.permissionStage("admission", sendPermissionErrorClass(err), started)
-		return nil, err
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return fail(err)
@@ -812,13 +878,7 @@ func (s *Store) acquireSendPermissionEnvelope(ctx context.Context, waitBytes int
 	if s.permissionObserver != nil {
 		s.permissionObserver.ObserveSendPermissionInflight(1)
 	}
-	return func() {
-		s.permissionInflight.Add(-1)
-		if s.permissionObserver != nil {
-			s.permissionObserver.ObserveSendPermissionInflight(-1)
-		}
-		s.releaseSendPermissionPermit()
-	}, nil
+	return nil
 }
 
 // sendPermissionWaiter owns one bounded queue position until it is removed or
@@ -863,11 +923,10 @@ func (s *Store) releaseSendPermissionPermitLocked() {
 }
 
 func (s *Store) serveSendPermissions(ctx context.Context, q sendPermissionRequest) (sendPermissionReply, error) {
-	release, err := s.acquireSendPermissionEnvelope(ctx, 0)
-	if err != nil {
+	if err := s.acquireSendPermissionEnvelopePermit(ctx, 0); err != nil {
 		return sendPermissionReply{}, err
 	}
-	defer release()
+	defer s.releaseSendPermissionEnvelope()
 	return s.serveAdmittedSendPermissions(ctx, q)
 }
 

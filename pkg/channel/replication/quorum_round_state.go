@@ -64,18 +64,31 @@ type durableRound struct {
 	terminalErr                   error
 	// complete is published outside mu after every planned dispatch returns.
 	complete func(durableRoundResult, error)
-	// proofs, when set, receives every voter's exact durable proof, including
-	// late and trailing (deferred) writes that no longer affect the result.
-	proofs durableProofSink
+	// proofs or (progress, proofAuthority), when set, receives every voter's
+	// exact durable proof, including late and trailing (deferred) writes that no
+	// longer affect the result.
+	proofs         durableProofSink
+	progress       *durableProgress
+	proofAuthority AuthorityID
 	// Terminal publication stops both bounded asynchronous wakeup sources.
-	hedgeStopped bool
-	hedge        *time.Timer
-	stopCancel   func() bool
+	hedgeStopped   bool
+	hedge          *time.Timer
+	hedgeTimer     *hedgeTimer
+	hedgeTimerPool hedgeTimerProvider
+	stopCancel     func() bool
 }
 
 // startDurableRound returns after initial dispatch, transferring exactly one
 // terminal callback on nil error. Admission rejection invokes no callback.
 func startDurableRound(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, proofs durableProofSink, complete func(durableRoundResult, error)) error {
+	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, proofs, nil, AuthorityID{}, complete)
+}
+
+func startDurableRoundWithProgress(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, progress *durableProgress, authority AuthorityID, complete func(durableRoundResult, error)) error {
+	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, nil, progress, authority, complete)
+}
+
+func startDurableRoundInternal(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, proofs durableProofSink, progress *durableProgress, proofAuthority AuthorityID, complete func(durableRoundResult, error)) error {
 	if ctx == nil || dispatcher == nil || complete == nil || local == 0 || quorum <= 0 || len(voters) == 0 || quorum > len(voters) {
 		return ch.ErrInvalidConfig
 	}
@@ -149,19 +162,21 @@ func startDurableRound(ctx context.Context, local ch.NodeID, voters []ch.NodeID,
 		workCtx = context.WithoutCancel(ctx)
 	}
 	r := &durableRound{
-		ctx:        ctx,
-		workCtx:    workCtx,
-		local:      local,
-		quorum:     quorum,
-		proposal:   proposal.freeze(),
-		dispatcher: dispatcher,
-		votersBuf:  votersBuf,
-		voterCount: voterCount,
-		completed:  completed,
-		result:     durableRoundResult{outcome: ch.AppendOutcomeDefinitelyNotWritten},
-		starting:   true,
-		complete:   complete,
-		proofs:     proofs,
+		ctx:            ctx,
+		workCtx:        workCtx,
+		local:          local,
+		quorum:         quorum,
+		proposal:       proposal.freeze(),
+		dispatcher:     dispatcher,
+		votersBuf:      votersBuf,
+		voterCount:     voterCount,
+		completed:      completed,
+		result:         durableRoundResult{outcome: ch.AppendOutcomeDefinitelyNotWritten},
+		starting:       true,
+		complete:       complete,
+		proofs:         proofs,
+		progress:       progress,
+		proofAuthority: proofAuthority,
 	}
 	if len(followers) <= inlineRoundFollowers {
 		copy(r.followersBuf[:], followers)
@@ -185,7 +200,12 @@ func startDurableRound(ctx context.Context, local ch.NodeID, voters []ch.NodeID,
 		}
 		if h, ok := dispatcher.(hedgedReplicaDispatcher); ok && !r.hedgeStopped && r.nextFollower < len(r.followers) {
 			if delay := h.replicaHedgeDelay(); delay > 0 {
-				r.hedge = time.AfterFunc(delay, r.onHedge)
+				if tp, ok := dispatcher.(hedgeTimerProvider); ok {
+					r.hedgeTimerPool = tp
+					r.hedgeTimer = tp.acquireHedgeTimer(delay, r)
+				} else {
+					r.hedge = time.AfterFunc(delay, r.onHedge)
+				}
 			} else {
 				hedgeNow = true
 			}
@@ -235,6 +255,16 @@ func (r *durableRound) stopHedgeLocked() {
 	r.hedgeStopped = true
 	if r.hedge != nil {
 		r.hedge.Stop()
+		r.hedge = nil
+	}
+	if r.hedgeTimer != nil {
+		ht := r.hedgeTimer
+		pool := r.hedgeTimerPool
+		r.hedgeTimer = nil
+		r.hedgeTimerPool = nil
+		if ht.disarm() && pool != nil {
+			pool.releaseHedgeTimer(ht)
+		}
 	}
 }
 func (r *durableRound) remainingLocked(mode roundWriteMode, dst []roundWrite) []roundWrite {
@@ -296,7 +326,7 @@ func (r *durableRound) submitDeferred(d deferredReplicaDispatcher, write roundWr
 		}
 	}()
 	cb := noopDurabilityCompletion
-	if r.proofs != nil {
+	if r.progress != nil || r.proofs != nil {
 		voter := write.voter
 		cb = func(c durabilityCompletion) { r.reportProof(voter, c) }
 	}
@@ -436,7 +466,11 @@ func (r *durableRound) onResult(voter ch.NodeID, c durabilityCompletion) {
 // reportProof forwards only exact durable completions. Unknown, conflicting,
 // repair-needed or error-carrying results are never proofs. It runs outside mu.
 func (r *durableRound) reportProof(voter ch.NodeID, c durabilityCompletion) {
-	if r.proofs == nil || !c.outcome.Durable() || c.err != nil || c.follower != 0 || c.needFrom != 0 {
+	if (r.progress == nil && r.proofs == nil) || !c.outcome.Durable() || c.err != nil || c.follower != 0 || c.needFrom != 0 {
+		return
+	}
+	if r.progress != nil {
+		r.progress.record(r.proofAuthority, voter, r.proposal.last, r.proposal.committed)
 		return
 	}
 	r.proofs(voter, r.proposal.last, r.proposal.committed)

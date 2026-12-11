@@ -251,6 +251,16 @@ func (r *Runtime) Step(ctx context.Context, msg raftpb.Message) error {
 	return r.backend.Step(ctx, msg)
 }
 
+// TryStep delivers an inbound Controller Raft message without blocking when
+// step queue capacity is immediately available, avoiding per-message timeout
+// context allocation in NewRaftHandler.
+func (r *Runtime) TryStep(ctx context.Context, msg raftpb.Message) (bool, error) {
+	if r == nil || r.backend == nil {
+		return true, nil
+	}
+	return r.backend.TryStep(ctx, msg)
+}
+
 // GetState serves Controller state sync requests from the local voter state.
 func (r *Runtime) GetState(ctx context.Context, req controller.GetStateRequest) (controller.GetStateResponse, error) {
 	if r == nil || r.backend == nil {

@@ -41,6 +41,32 @@ type QueueCancellationOwner interface {
 	DetachQueueWatcher() bool
 }
 
+// ExecWatchStatus reports the outcome of installing an ExecCancelWatcher.
+type ExecWatchStatus uint8
+
+const (
+	// ExecWatchUnsupported means the context cannot host another direct watcher;
+	// callers should fall back to context.AfterFunc.
+	ExecWatchUnsupported ExecWatchStatus = iota
+	// ExecWatchInstalled means the watcher is active and must be detached via DetachExecWatcher.
+	ExecWatchInstalled
+	// ExecWatchAlreadyDone means the parent context is already canceled or expired.
+	ExecWatchAlreadyDone
+)
+
+// ExecCancelWatcher receives one cancellation notification when the parent
+// request context terminates while a handler is executing.
+type ExecCancelWatcher interface {
+	OnExecParentCanceled(err error)
+}
+
+// ExecCancellationOwner installs a single zero-allocation execution cancellation
+// hook without forcing lazy Done() or standard cancelCtx materialization.
+type ExecCancellationOwner interface {
+	InstallExecWatcher(ExecCancelWatcher) ExecWatchStatus
+	DetachExecWatcher()
+}
+
 // Request is one service invocation owned by the service after a successful Enqueue.
 type Request struct {
 	// TraceQueue spans admission through actual handler entry, including executor wait.
@@ -130,6 +156,16 @@ type Service struct {
 	taskWG sync.WaitGroup
 	// done closes after the pump exits and submitted tasks finish.
 	done chan struct{}
+
+	// execShardSeq distributes armed serviceExecContext registrations across shards.
+	execShardSeq atomic.Uint32
+	// execCtxShards tracks armed serviceExecContexts without locking s.ctx.
+	execCtxShards [serviceExecShardCount]serviceExecShard
+	// execTimerMu protects the bounded Service-local timeout timer free list.
+	// Keeping timers scoped to this Service preserves testing/synctest bubbles.
+	execTimerMu      sync.Mutex
+	execTimersClosed bool
+	execTimerPool    []*serviceExecTimer
 }
 
 // NewService starts a service with a private executor sized to service concurrency.
@@ -304,6 +340,7 @@ func (s *Service) CloseAdmission() {
 	s.cancel()
 	s.armQueueTimerLocked()
 	s.mu.Unlock()
+	s.cancelExecContexts()
 }
 
 // Wait joins all admitted owners. Expiry never means their resources are free.
@@ -343,6 +380,7 @@ func (s *Service) Stop() {
 		}
 		event := s.queueEvent("stopped", s.queueSnapshotLocked())
 		s.mu.Unlock()
+		s.cancelExecContexts()
 		s.observe(event)
 		for _, req := range drained {
 			req.Dispatch.End(rpctrace.DispatchPathStopped)
@@ -353,6 +391,7 @@ func (s *Service) Stop() {
 		case <-s.done:
 		case <-time.After(serviceStopGrace):
 		}
+		s.closeExecTimers()
 		if s.ownExecutor {
 			_ = s.executor.Stop()
 		}
@@ -488,7 +527,7 @@ func (s *Service) handle(req Request) error {
 			serviceCtx = s.ctx
 		}
 		if s.opts.Timeout > 0 || serviceCtx != nil {
-			execCtx = newServiceExecContext(req.Context, serviceCtx, s.opts.Timeout)
+			execCtx = newServiceExecContextWithOwner(req.Context, serviceCtx, s, s.opts.Timeout)
 			ctx = execCtx
 			defer execCtx.finish()
 		} else {
@@ -497,7 +536,7 @@ func (s *Service) handle(req Request) error {
 	} else {
 		parent := rpctrace.Copy(s.ctx, req.Context)
 		if s.opts.Timeout > 0 {
-			execCtx = newServiceExecContext(parent, nil, s.opts.Timeout)
+			execCtx = newServiceExecContextWithOwner(parent, nil, s, s.opts.Timeout)
 			ctx = execCtx
 			defer execCtx.finish()
 		} else {

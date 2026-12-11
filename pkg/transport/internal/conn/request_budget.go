@@ -132,9 +132,17 @@ func (c *Conn) TrackInboundRequest(id uint64, budget time.Duration) (context.Con
 		return nil, nil, fmt.Errorf("%w: duplicate request id", core.ErrInvalidFrame)
 	}
 	c.inboundRequests[id] = entry
+	var bt *connBudgetTimer
+	if budgetOwner != nil {
+		if n := len(c.budgetTimerPool); n > 0 {
+			bt = c.budgetTimerPool[n-1]
+			c.budgetTimerPool[n-1] = nil
+			c.budgetTimerPool = c.budgetTimerPool[:n-1]
+		}
+	}
 	c.inboundMu.Unlock()
 	if budgetOwner != nil {
-		budgetOwner.startTimer(budget)
+		budgetOwner.startTimer(budget, bt)
 	}
 	return ctx, finisher, nil
 }
@@ -151,6 +159,8 @@ func (c *Conn) cancelInboundRequests() {
 	c.inboundMu.Lock()
 	requests := c.inboundRequests
 	c.inboundRequests = nil
+	c.budgetTimersClosed = true
+	c.budgetTimerPool = nil
 	c.inboundMu.Unlock()
 	for _, entry := range requests {
 		entry.doCancel()
