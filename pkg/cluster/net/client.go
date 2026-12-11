@@ -132,3 +132,15 @@ func SendOwnedPayload(ctx context.Context, sender Sender, nodeID uint64, service
 	}
 	return sender.Send(ctx, nodeID, serviceID, payload)
 }
+
+// SendOwnedBuffer sends a pooled OwnedBuffer payload, transferring ownership on
+// every path. Plain Sender implementations that do not implement OwnedSender
+// receive a detached copy before payload is released.
+func SendOwnedBuffer(ctx context.Context, sender Sender, nodeID uint64, serviceID uint8, payload transport.OwnedBuffer) error {
+	if owned, ok := sender.(OwnedSender); ok {
+		return owned.SendOwned(ctx, nodeID, serviceID, payload)
+	}
+	detached := append([]byte(nil), payload.Bytes()...)
+	payload.Release()
+	return sender.Send(ctx, nodeID, serviceID, detached)
+}

@@ -1,7 +1,9 @@
 package fsm
 
 import (
+	"cmp"
 	"reflect"
+	"slices"
 
 	"github.com/WuKongIM/WuKongIM/pkg/controller/command"
 	"github.com/WuKongIM/WuKongIM/pkg/controller/state"
@@ -440,6 +442,32 @@ func (sm *StateMachine) applyReportNodeHealth(next *state.ClusterState, raftInde
 	report.AppliedRaftIndex = raftIndex
 	upsertNodeHealthReport(next, report)
 	next.Normalize()
+	if err := next.Validate(); err != nil {
+		next.NodeHealthReports = beforeReports
+		return reject(ReasonInvalidState)
+	}
+	if equivalentNodeHealthReports(beforeReports, next.NodeHealthReports) {
+		next.NodeHealthReports = beforeReports
+		return noop(ReasonNoChange)
+	}
+	return ApplyResult{Updated: true}
+}
+
+// applyReportNodeHealthFast applies KindReportNodeHealth onto an already
+// normalized ClusterState with an exclusively owned NodeHealthReports slice,
+// sorting only NodeHealthReports so shared slices (Nodes, Slots, Presence,
+// etc.) are never mutated.
+func (sm *StateMachine) applyReportNodeHealthFast(next *state.ClusterState, raftIndex uint64, cmd command.Command) ApplyResult {
+	if next.Revision == 0 || cmd.NodeHealth == nil {
+		return reject(ReasonInvalidCommand)
+	}
+	beforeReports := cloneNodeHealthReports(next.NodeHealthReports)
+	report := *cmd.NodeHealth
+	report.AppliedRaftIndex = raftIndex
+	upsertNodeHealthReport(next, report)
+	slices.SortFunc(next.NodeHealthReports, func(a, b state.NodeHealthReport) int {
+		return cmp.Compare(a.NodeID, b.NodeID)
+	})
 	if err := next.Validate(); err != nil {
 		next.NodeHealthReports = beforeReports
 		return reject(ReasonInvalidState)

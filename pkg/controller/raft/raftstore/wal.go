@@ -661,3 +661,42 @@ func trimEntriesAfter(entries []raftpb.Entry, index uint64) []raftpb.Entry {
 	}
 	return out
 }
+
+// trimEntriesAfterDetached removes entries at or below index without mutating
+// the backing array when shared is true (copy-on-write isolation for readers).
+func trimEntriesAfterDetached(entries []raftpb.Entry, index uint64, shared bool) ([]raftpb.Entry, bool) {
+	if len(entries) == 0 {
+		return nil, false
+	}
+	if !shared {
+		return trimEntriesAfter(entries, index), false
+	}
+	keepCount := 0
+	for _, entry := range entries {
+		if entry.Index > index {
+			keepCount++
+		}
+	}
+	if keepCount == len(entries) {
+		return entries, true
+	}
+	if keepCount == 0 {
+		return nil, false
+	}
+	out := make([]raftpb.Entry, 0, keepCount)
+	for _, entry := range entries {
+		if entry.Index > index {
+			out = append(out, entry)
+		}
+	}
+	return out, false
+}
+
+func entriesStrictlySorted(entries []raftpb.Entry) bool {
+	for i := 1; i < len(entries); i++ {
+		if entries[i-1].Index >= entries[i].Index {
+			return false
+		}
+	}
+	return true
+}

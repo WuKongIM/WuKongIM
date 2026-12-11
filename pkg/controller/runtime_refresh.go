@@ -45,8 +45,8 @@ func (r *Runtime) controlTick(ctx context.Context) error {
 	if r.sm == nil || r.server == nil {
 		return nil
 	}
-	st := r.sm.Snapshot(ctx)
-	if st.Revision == 0 {
+	meta := r.sm.Metadata()
+	if meta.Revision == 0 {
 		if r.cfg.AllowBootstrap && r.isLocalLeader() {
 			if err := r.raftService().Propose(ctx, r.initCommand()); err != nil && !errors.Is(err, controllerraft.ErrNotLeader) {
 				return err
@@ -54,7 +54,7 @@ func (r *Runtime) controlTick(ctx context.Context) error {
 		}
 		return nil
 	}
-	if len(st.Slots) < int(r.cfg.InitialSlotCount) {
+	if meta.SlotCount < int(r.cfg.InitialSlotCount) {
 		if r.isLocalLeader() {
 			if err := r.server.TickPlanner(ctx); err != nil && !errors.Is(err, controllerraft.ErrNotLeader) {
 				return err
@@ -62,7 +62,7 @@ func (r *Runtime) controlTick(ctx context.Context) error {
 		}
 		return nil
 	}
-	return r.publishIfChanged(ctx, st.Revision)
+	return r.publishIfChangedMeta(ctx, meta.Revision, meta.Checksum)
 }
 
 func (r *Runtime) syncTick(ctx context.Context) error {
@@ -84,18 +84,18 @@ func (r *Runtime) syncTick(ctx context.Context) error {
 }
 
 func (r *Runtime) publishIfChanged(ctx context.Context, revision uint64) error {
+	return r.publishIfChangedMeta(ctx, revision, r.sm.Metadata().Checksum)
+}
+
+func (r *Runtime) publishIfChangedMeta(ctx context.Context, revision uint64, checksum string) error {
 	r.mu.RLock()
 	currentRevision := r.state.Revision
 	currentChecksum := r.state.Checksum
 	r.mu.RUnlock()
-	if currentRevision != revision {
-		return r.publishFromState(ctx)
-	}
-	st := r.sm.Snapshot(ctx)
-	if currentChecksum == st.Checksum {
+	if currentRevision == revision && currentChecksum == checksum {
 		return nil
 	}
-	return r.publishOwnedState(st)
+	return r.publishFromState(ctx)
 }
 
 func (r *Runtime) publishFromState(ctx context.Context) error {

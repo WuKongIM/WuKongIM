@@ -64,7 +64,7 @@ func (r *Runtime) startVoter(ctx context.Context) error {
 	r.syncServer = syncServer
 	r.mu.Unlock()
 	if len(r.cfg.Voters) > 1 {
-		if st := sm.Snapshot(ctx); st.Revision != 0 && len(st.Slots) >= int(r.cfg.InitialSlotCount) {
+		if meta := sm.Metadata(); meta.Revision != 0 && meta.SlotCount >= int(r.cfg.InitialSlotCount) {
 			if err := r.publishFromState(ctx); err != nil {
 				_ = service.Stop()
 				return err

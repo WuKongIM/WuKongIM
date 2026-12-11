@@ -73,10 +73,10 @@ not depend on `pkg/cluster`.
 - Offline bootstrap inspection reads bounded WAL and snapshot artifacts without
   truncation or startup repair; even an incomplete newest tail fails verification.
 - Raft storage readers capture one immutable last-successful durable cut and never
-  acquire the writer's I/O lock. Entry headers and all ConfState slices are private;
-  payloads and cloned snapshots stay immutable, with detached public results.
-  Successful persistence publishes the cut; failed writes and empty/no-op paths
-  do not. Applied-only publication reuses the suffix. ReadIndex still waits for
+  acquire the writer's I/O lock. Published entry views are capacity-bounded
+  copy-on-write slices (truncation/compaction detaches before mutating) and
+  unchanged ConfState views are reused with detached public copies. Successful
+  persistence publishes the cut; failed writes and empty/no-op paths do not. ReadIndex still waits for
   fresh quorum and the successful FSM apply watermark over WAL-durable entries.
 - `Revision` versions logical cluster state; `AppliedRaftIndex` versions Raft
   materialization. Empty probes and health reports may advance applied state
