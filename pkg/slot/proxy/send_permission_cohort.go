@@ -27,26 +27,28 @@ const (
 // decisions or a reusable result. All mutable ownership fields use the Store mu.
 type sendPermissionCohort struct {
 	// Arrival cutoff is checked under admission, even if timer scheduling lags.
-	collectUntil time.Time
-	ctx          context.Context
-	cancel       context.CancelFunc
-	seal         chan struct{}
-	done         chan struct{}
-	members      []*sendPermissionCohortMember
-	inputs       int
-	live         int
-	sealed       bool
-	finished     bool
+	collectUntil  time.Time
+	ctx           context.Context
+	cancel        context.CancelFunc
+	seal          chan struct{}
+	done          chan struct{}
+	inlineMembers [4]*sendPermissionCohortMember
+	members       []*sendPermissionCohortMember
+	inputs        int
+	live          int
+	sealed        bool
+	finished      bool
 }
 
 type sendPermissionCohortMember struct {
 	// done publishes this member; cohort remains nil while it waits in FIFO.
-	done       chan struct{}
-	cohort     *sendPermissionCohort
-	prev, next *sendPermissionCohortMember
-	ctx        context.Context
-	reads      []PermissionMetadataRead
-	results    []PermissionMetadataReadResult
+	done        chan struct{}
+	cohort      *sendPermissionCohort
+	prev, next  *sendPermissionCohortMember
+	ctx         context.Context
+	inlineReads [2]PermissionMetadataRead
+	reads       []PermissionMetadataRead
+	results     []PermissionMetadataReadResult
 	// pending counts this caller's original inputs, including duplicates.
 	pending   int
 	published bool
@@ -180,13 +182,19 @@ func (s *Store) ReadSendPermissionMetadataBatch(ctx context.Context, reads []Per
 		c = s.newSendPermissionCohortLocked(time.Now().Add(window))
 		s.permissionCollecting = c
 	}
-	owned := make([]PermissionMetadataRead, len(reads))
+	m := &sendPermissionCohortMember{ctx: ctx, done: make(chan struct{}), bytes: cost, live: true, charged: true}
+	var owned []PermissionMetadataRead
+	if len(reads) <= len(m.inlineReads) {
+		owned = m.inlineReads[:len(reads)]
+	} else {
+		owned = make([]PermissionMetadataRead, len(reads))
+	}
 	for i, r := range reads {
 		r.UID = strings.Clone(r.UID)
 		r.ChannelID = strings.Clone(r.ChannelID)
 		owned[i] = r
 	}
-	m := &sendPermissionCohortMember{ctx: ctx, done: make(chan struct{}), reads: owned, bytes: cost, live: true, charged: true}
+	m.reads = owned
 	if queued {
 		m.prev = s.permissionPendingTail
 		if m.prev == nil {
@@ -259,6 +267,7 @@ func (s *Store) ReadSendPermissionMetadataBatch(ctx context.Context, reads []Per
 func (s *Store) newSendPermissionCohortLocked(cutoff time.Time) *sendPermissionCohort {
 	root, cancel := context.WithCancel(context.Background())
 	c := &sendPermissionCohort{ctx: root, cancel: cancel, seal: make(chan struct{}), done: make(chan struct{}), collectUntil: cutoff}
+	c.members = c.inlineMembers[:0]
 	if s.permissionCohorts == nil {
 		s.permissionCohorts = make(map[*sendPermissionCohort]struct{})
 	}
@@ -304,6 +313,7 @@ func (s *Store) removeSendPermissionPendingLocked(m *sendPermissionCohortMember)
 func (s *Store) dropSendPermissionPendingLocked(m *sendPermissionCohortMember) {
 	m.live = false
 	m.reads = nil
+	m.inlineReads = [2]PermissionMetadataRead{}
 	s.releaseSendPermissionCohortMemberLocked(m)
 	close(m.done)
 }
@@ -471,6 +481,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 		})
 		s.permissionCohortMu.Lock()
 		m.reads = nil
+		m.inlineReads = [2]PermissionMetadataRead{}
 		unique = nil
 		m.ctx = nil
 		if m.returned {
@@ -483,6 +494,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 		}
 		c.finished = true
 		c.members = nil
+		c.inlineMembers = [4]*sendPermissionCohortMember{}
 		delete(s.permissionCohorts, c)
 		s.permissionCohortOwned("cohorts", -1)
 		c.cancel()
@@ -564,6 +576,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	s.permissionCohortMu.Lock()
 	for _, m := range members {
 		m.reads = nil
+		m.inlineReads = [2]PermissionMetadataRead{}
 	}
 	// Early publication does not refund shared physical ownership. Drop all
 	// borrowed DTO/consumer references after the reader joins, before refunds.
@@ -581,6 +594,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	}
 	c.finished = true
 	c.members = nil
+	c.inlineMembers = [4]*sendPermissionCohortMember{}
 	delete(s.permissionCohorts, c)
 	s.permissionCohortOwned("cohorts", -1)
 	c.cancel()

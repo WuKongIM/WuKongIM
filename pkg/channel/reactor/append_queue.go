@@ -231,17 +231,27 @@ func (q *appendQueue) restoreFront(batch appendBatch) {
 	if q == nil || len(batch.requests) == 0 {
 		return
 	}
-	requests := append([]appendRequest(nil), batch.requests...)
+	n := len(batch.requests)
+	oldLen := len(q.pending)
+	total := n + oldLen
+	if cap(q.pending) >= total {
+		q.pending = q.pending[:total]
+		if oldLen > 0 {
+			copy(q.pending[n:], q.pending[:oldLen])
+		}
+		copy(q.pending[:n], batch.requests)
+	} else {
+		restored := make([]appendRequest, total)
+		copy(restored[:n], batch.requests)
+		copy(restored[n:], q.pending)
+		q.pending = restored
+	}
 	if batch.trace.evaluated {
-		for reqIdx := range requests {
-			requests[reqIdx].traceItems = traceItemsForRequest(batch.trace.items, reqIdx)
-			requests[reqIdx].traceEvaluated = true
+		for reqIdx := 0; reqIdx < n; reqIdx++ {
+			q.pending[reqIdx].traceItems = traceItemsForRequest(batch.trace.items, reqIdx)
+			q.pending[reqIdx].traceEvaluated = true
 		}
 	}
-	restored := make([]appendRequest, 0, len(batch.requests)+len(q.pending))
-	restored = append(restored, requests...)
-	restored = append(restored, q.pending...)
-	q.pending = restored
 	q.storeBlocked = false
 	q.recount()
 }

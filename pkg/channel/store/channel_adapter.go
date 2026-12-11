@@ -799,21 +799,30 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 			}
 		}
 	}()
-	// For multi-channel batches, pack all items' encoded records and payloads
-	// into one contiguous immutable records slab and one contiguous immutable
-	// payload slab (never pooled, so canceled callers cannot alias async commits).
+	// Pack encoded record headers into a stack array when small (StoreAppendBatch
+	// never retains the Records slice past return), and pack multi-channel
+	// payloads into one contiguous immutable payload slab (never pooled, so
+	// canceled callers cannot alias async commits).
 	var (
-		recordsSlab []channel.Record
-		payloadSlab []byte
+		recordsStack [8]channel.Record
+		recordsSlab  []channel.Record
+		payloadSlab  []byte
+		useRecSlab   bool
 	)
 	if len(items) > 1 {
 		totalRecords, totalPayload := estimateBatchMessageDBEncoding(items)
-		if totalRecords > 0 {
+		useRecSlab = true
+		if totalRecords <= len(recordsStack) {
+			recordsSlab = recordsStack[:0]
+		} else {
 			recordsSlab = make([]channel.Record, 0, totalRecords)
 		}
 		if totalPayload > 0 {
 			payloadSlab = make([]byte, 0, totalPayload)
 		}
+	} else if len(items[0].Request.Records) <= len(recordsStack) {
+		useRecSlab = true
+		recordsSlab = recordsStack[:0]
 	}
 	for i, item := range items {
 		if !item.Request.Class.Valid() {
@@ -825,7 +834,7 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 			records []channel.Record
 			err     error
 		)
-		if len(items) > 1 {
+		if useRecSlab {
 			records, recordsSlab, payloadSlab, err = encodeRecordsForMessageDBIntoSlab(item.ChannelID, item.Request.Records, recordsSlab, payloadSlab)
 		} else {
 			records, err = encodeRecordsForMessageDB(item.ChannelID, item.Request.Records)

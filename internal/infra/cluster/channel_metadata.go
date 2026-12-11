@@ -292,7 +292,13 @@ func (s *ChannelMetadataStore) ReadPermissionsBatch(ctx context.Context, reads [
 	if !ok {
 		return permissionBatchErrorResults(results, clusterpkg.ErrRouteNotReady)
 	}
-	proxyReads := make([]slotproxy.PermissionMetadataRead, 0, len(reads))
+	var proxyReadsStack [8]slotproxy.PermissionMetadataRead
+	var proxyReads []slotproxy.PermissionMetadataRead
+	if len(reads) <= len(proxyReadsStack) {
+		proxyReads = proxyReadsStack[:0]
+	} else {
+		proxyReads = make([]slotproxy.PermissionMetadataRead, 0, len(reads))
+	}
 	var resultIndexes []int
 	for i, read := range reads {
 		kind, ok := permissionReadKindToProxy(read.Kind)

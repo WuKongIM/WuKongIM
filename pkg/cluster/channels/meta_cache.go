@@ -303,6 +303,24 @@ func (c *channelMetaCache) installIfNewer(id ch.ChannelID, meta ch.Meta, readSta
 	return installed
 }
 
+// installIfNewerNoReturn advances the monotonic cache floor without cloning a
+// snapshot when the caller does not consume the returned value.
+func (c *channelMetaCache) installIfNewerNoReturn(id ch.ChannelID, meta ch.Meta, readStarted uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.items[id]
+	if entry != nil && !entry.allows(meta, readStarted) {
+		return
+	}
+	if entry != nil && entry.known && !appendMetaNewer(entry.floor.view(id), meta) {
+		if sameCompleteAppendMeta(entry.floor.view(id), meta) {
+			entry.floor.stale = false
+		}
+		return
+	}
+	_ = c.storeLocked(id, meta, cacheableAppendMeta(id, meta))
+}
+
 // selectResolved compares one authoritative resolve result against the
 // monotonic floor and reports whether the result is fresh enough to use.
 // Appendability is deliberately separate: known non-appendable metadata is
@@ -356,6 +374,16 @@ func (c *channelMetaCache) installIfNewerLocked(id ch.ChannelID, meta ch.Meta, r
 // selectForApply keeps a cached monotonic floor when a delayed candidate is
 // not newer, without changing the candidate's provenance.
 func (c *channelMetaCache) selectForApply(id ch.ChannelID, candidate ch.Meta, readStarted uint64) (ch.Meta, bool) {
+	return c.selectForApplyMode(id, candidate, readStarted, false)
+}
+
+// selectForApplyOwned behaves like selectForApply when ownedCandidate is
+// already an isolated copy owned by the caller, avoiding a redundant clone.
+func (c *channelMetaCache) selectForApplyOwned(id ch.ChannelID, ownedCandidate ch.Meta, readStarted uint64) (ch.Meta, bool) {
+	return c.selectForApplyMode(id, ownedCandidate, readStarted, true)
+}
+
+func (c *channelMetaCache) selectForApplyMode(id ch.ChannelID, candidate ch.Meta, readStarted uint64, candidateOwned bool) (ch.Meta, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	entry := c.items[id]
@@ -364,6 +392,9 @@ func (c *channelMetaCache) selectForApply(id ch.ChannelID, candidate ch.Meta, re
 	}
 	if entry != nil && entry.known && !appendMetaNewer(entry.floor.view(id), candidate) {
 		return cloneMeta(entry.floor.view(id)), true
+	}
+	if candidateOwned {
+		return candidate, true
 	}
 	return cloneMeta(candidate), true
 }

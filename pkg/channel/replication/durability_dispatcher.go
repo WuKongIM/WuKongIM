@@ -148,8 +148,152 @@ func (d *batchingDurabilityDispatcher) submitReplicaDeferred(ctx context.Context
 	return d.submitReplicaWithMode(ctx, follower, proposal, complete, true, true)
 }
 
+type proposalPtrDurabilityDispatcher interface {
+	submitReplicaRound(ctx context.Context, follower ch.NodeID, proposal *durableProposal, round *durableRound, mode roundWriteMode) error
+}
+
+// replicaFinishCallback pools the ReplicateResult callback closure passed to
+// peerBatcher, eliminating per-follower durableProposal value copies and closure
+// allocations on the hot quorum write path.
+type replicaFinishCallback struct {
+	d               *batchingDurabilityDispatcher
+	proposal        *durableProposal
+	follower        ch.NodeID
+	peerPhase       rpctrace.AppendPhaseEnd
+	repairOnFailure bool
+	round           *durableRound
+	deferred        bool
+	complete        func(durabilityCompletion)
+	fn              func(ReplicateResult, error)
+}
+
+var replicaFinishPool sync.Pool
+
+func acquireReplicaFinishCallback(
+	d *batchingDurabilityDispatcher,
+	proposal *durableProposal,
+	follower ch.NodeID,
+	peerPhase rpctrace.AppendPhaseEnd,
+	repairOnFailure bool,
+	round *durableRound,
+	deferred bool,
+	complete func(durabilityCompletion),
+) *replicaFinishCallback {
+	var cb *replicaFinishCallback
+	if raw := replicaFinishPool.Get(); raw != nil {
+		cb = raw.(*replicaFinishCallback)
+	} else {
+		cb = &replicaFinishCallback{}
+		cb.fn = cb.handle
+	}
+	cb.d = d
+	cb.proposal = proposal
+	cb.follower = follower
+	cb.peerPhase = peerPhase
+	cb.repairOnFailure = repairOnFailure
+	cb.round = round
+	cb.deferred = deferred
+	cb.complete = complete
+	return cb
+}
+
+func releaseReplicaFinishCallback(cb *replicaFinishCallback) {
+	if cb == nil {
+		return
+	}
+	var zeroPhase rpctrace.AppendPhaseEnd
+	cb.d = nil
+	cb.proposal = nil
+	cb.follower = 0
+	cb.peerPhase = zeroPhase
+	cb.repairOnFailure = false
+	cb.round = nil
+	cb.deferred = false
+	cb.complete = nil
+	replicaFinishPool.Put(cb)
+}
+
+func (cb *replicaFinishCallback) handle(result ReplicateResult, err error) {
+	d := cb.d
+	proposal := cb.proposal
+	follower := cb.follower
+	peerPhase := cb.peerPhase
+	repairOnFailure := cb.repairOnFailure
+	round := cb.round
+	deferred := cb.deferred
+	complete := cb.complete
+	releaseReplicaFinishCallback(cb)
+
+	var comp durabilityCompletion
+	if err != nil {
+		if repairOnFailure {
+			d.repairs.RecordFollowerRepair(followerRepairFor(*proposal, follower, proposal.first))
+		}
+		comp = durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: err}
+	} else {
+		switch result.Status {
+		case ReplicateDurable:
+			comp = durabilityCompletion{outcome: ch.AppendOutcomeDurable}
+		case ReplicateAlreadyDurable:
+			comp = durabilityCompletion{outcome: ch.AppendOutcomeAlreadyDurable}
+		case ReplicateNeedFrom:
+			d.repairs.RecordFollowerRepair(followerRepairFor(*proposal, follower, result.NeedFrom))
+			comp = durabilityCompletion{
+				outcome: ch.AppendOutcomeDefinitelyNotWritten, err: errReplicaNeedsRepair,
+				follower: follower, needFrom: result.NeedFrom,
+			}
+		case ReplicateStaleFence:
+			if repairOnFailure {
+				d.repairs.RecordFollowerRepair(followerRepairFor(*proposal, follower, proposal.first))
+			}
+			comp = durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: ch.ErrStaleMeta}
+		case ReplicateConflict:
+			if repairOnFailure {
+				d.repairs.RecordFollowerRepair(followerRepairFor(*proposal, follower, proposal.first))
+			}
+			comp = durabilityCompletion{outcome: ch.AppendOutcomeConflict, err: ch.ErrLogConflict}
+		case ReplicateBackpressured:
+			if repairOnFailure {
+				d.repairs.RecordFollowerRepair(followerRepairFor(*proposal, follower, proposal.first))
+			}
+			comp = durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: ch.ErrBackpressured}
+		default:
+			if repairOnFailure {
+				d.repairs.RecordFollowerRepair(followerRepairFor(*proposal, follower, proposal.first))
+			}
+			comp = durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errPeerOutcomeUnknown}
+		}
+	}
+	peerPhase.End(rpctrace.ResultFor(comp.err))
+	if round != nil {
+		if deferred {
+			round.reportProof(follower, comp)
+		} else {
+			round.onResult(follower, comp)
+		}
+		return
+	}
+	if complete != nil {
+		complete(comp)
+	}
+}
+
+func (d *batchingDurabilityDispatcher) submitReplicaRound(ctx context.Context, follower ch.NodeID, proposal *durableProposal, round *durableRound, mode roundWriteMode) error {
+	if proposal == nil || round == nil {
+		return ch.ErrInvalidConfig
+	}
+	return d.submitReplicaPtr(ctx, follower, proposal, round, nil, mode == roundWriteDeferred, true)
+}
+
 func (d *batchingDurabilityDispatcher) submitReplicaWithMode(ctx context.Context, follower ch.NodeID, proposal durableProposal, complete func(durabilityCompletion), deferred bool, repairOnFailure bool) error {
-	if d == nil || d.peers == nil || d.repairs == nil || complete == nil {
+	if complete == nil {
+		return ch.ErrInvalidConfig
+	}
+	return d.submitReplicaPtr(ctx, follower, &proposal, nil, complete, deferred, repairOnFailure)
+}
+
+func (d *batchingDurabilityDispatcher) submitReplicaPtr(ctx context.Context, follower ch.NodeID, proposal *durableProposal, round *durableRound, complete func(durabilityCompletion), deferred bool, repairOnFailure bool) error {
+	if d == nil || d.peers == nil || d.repairs == nil || proposal == nil || (round == nil && complete == nil) {
 		return ch.ErrInvalidConfig
 	}
 	request := ReplicateRequest{
@@ -167,58 +311,19 @@ func (d *batchingDurabilityDispatcher) submitReplicaWithMode(ctx context.Context
 	if !deferred {
 		peerPhase = rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelPeerWait)
 	}
-	finish := func(result ReplicateResult, err error) {
-		if err != nil {
-			if repairOnFailure {
-				d.repairs.RecordFollowerRepair(followerRepairFor(proposal, follower, proposal.first))
-			}
-			completeObservedPeer(peerPhase, complete, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: err})
-			return
-		}
-		switch result.Status {
-		case ReplicateDurable:
-			completeObservedPeer(peerPhase, complete, durabilityCompletion{outcome: ch.AppendOutcomeDurable})
-		case ReplicateAlreadyDurable:
-			completeObservedPeer(peerPhase, complete, durabilityCompletion{outcome: ch.AppendOutcomeAlreadyDurable})
-		case ReplicateNeedFrom:
-			d.repairs.RecordFollowerRepair(followerRepairFor(proposal, follower, result.NeedFrom))
-			completeObservedPeer(peerPhase, complete, durabilityCompletion{
-				outcome: ch.AppendOutcomeDefinitelyNotWritten, err: errReplicaNeedsRepair,
-				follower: follower, needFrom: result.NeedFrom,
-			})
-		case ReplicateStaleFence:
-			if repairOnFailure {
-				d.repairs.RecordFollowerRepair(followerRepairFor(proposal, follower, proposal.first))
-			}
-			completeObservedPeer(peerPhase, complete, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: ch.ErrStaleMeta})
-		case ReplicateConflict:
-			if repairOnFailure {
-				d.repairs.RecordFollowerRepair(followerRepairFor(proposal, follower, proposal.first))
-			}
-			completeObservedPeer(peerPhase, complete, durabilityCompletion{outcome: ch.AppendOutcomeConflict, err: ch.ErrLogConflict})
-		case ReplicateBackpressured:
-			if repairOnFailure {
-				d.repairs.RecordFollowerRepair(followerRepairFor(proposal, follower, proposal.first))
-			}
-			completeObservedPeer(peerPhase, complete, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: ch.ErrBackpressured})
-		default:
-			if repairOnFailure {
-				d.repairs.RecordFollowerRepair(followerRepairFor(proposal, follower, proposal.first))
-			}
-			completeObservedPeer(peerPhase, complete, durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errPeerOutcomeUnknown})
-		}
-	}
+	cb := acquireReplicaFinishCallback(d, proposal, follower, peerPhase, repairOnFailure, round, deferred, complete)
 	var err error
 	if deferred {
-		err = d.peers.submitDeferred(ctx, follower, request, finish)
+		err = d.peers.submitDeferred(ctx, follower, request, cb.fn)
 	} else {
-		err = d.peers.submit(ctx, follower, request, finish)
+		err = d.peers.submit(ctx, follower, request, cb.fn)
 	}
 	if err != nil {
+		releaseReplicaFinishCallback(cb)
 		peerPhase.End(rpctrace.ResultFor(err))
 	}
 	if err != nil && repairOnFailure {
-		d.repairs.RecordFollowerRepair(followerRepairFor(proposal, follower, proposal.first))
+		d.repairs.RecordFollowerRepair(followerRepairFor(*proposal, follower, proposal.first))
 	}
 	return err
 }

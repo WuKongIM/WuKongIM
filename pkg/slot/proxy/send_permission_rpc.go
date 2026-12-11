@@ -189,6 +189,7 @@ type routedSendPermissionRead struct {
 
 type sendPermRouteScratch struct {
 	published  []bool
+	results    []PermissionMetadataReadResult
 	keys       []string
 	pending    []int
 	subset     []string
@@ -223,6 +224,12 @@ func releaseSendPermRouteScratch(sc *sendPermRouteScratch) {
 	} else {
 		clear(sc.published)
 		sc.published = sc.published[:0]
+	}
+	if cap(sc.results) > sendPermScratchMaxCap {
+		sc.results = nil
+	} else {
+		clear(sc.results)
+		sc.results = sc.results[:0]
 	}
 	if cap(sc.keys) > sendPermScratchMaxCap {
 		sc.keys = nil
@@ -379,9 +386,23 @@ func releaseSendPermServeScratch(sc *sendPermServeScratch) {
 }
 
 func (s *Store) readSendPermissionMetadataProgress(ctx context.Context, reads []PermissionMetadataRead, completed func(int, PermissionMetadataReadResult)) []PermissionMetadataReadResult {
-	out := make([]PermissionMetadataReadResult, len(reads))
 	sc := borrowSendPermRouteScratch()
 	defer releaseSendPermRouteScratch(sc)
+	var out []PermissionMetadataReadResult
+	if completed != nil {
+		// Callback callers (runSendPermissionCohort) consume facts via completed
+		// and discard the returned slice; borrow scratch storage to avoid a
+		// duplicate per-cohort result slice allocation.
+		if cap(sc.results) < len(reads) {
+			sc.results = make([]PermissionMetadataReadResult, len(reads))
+		} else {
+			sc.results = sc.results[:len(reads)]
+			clear(sc.results)
+		}
+		out = sc.results
+	} else {
+		out = make([]PermissionMetadataReadResult, len(reads))
+	}
 	var published []bool
 	if completed != nil {
 		if cap(sc.published) < len(reads) {
@@ -559,7 +580,9 @@ func (s *Store) readSendPermissionMetadataProgress(ctx context.Context, reads []
 		s.permissionStage("route", "ok", routeStarted)
 		runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(envelopes), func(i int) {
 			q := envelopes[i]
-			reply, err := s.callSendPermission(ctx, q)
+			replyScratch := borrowSendPermReplyDecodeScratch()
+			defer releaseSendPermReplyDecodeScratch(replyScratch)
+			reply, err := s.callSendPermissionInto(ctx, q, replyScratch)
 			if err == nil {
 				err = validateSendPermissionReply(q, reply)
 			}
@@ -603,6 +626,9 @@ func (s *Store) readSendPermissionMetadataProgress(ctx context.Context, reads []
 		}
 		pending = retry
 	}
+	if completed != nil {
+		return nil
+	}
 	return out
 }
 
@@ -643,6 +669,10 @@ func validateSendPermissionReply(q sendPermissionRequest, r sendPermissionReply)
 }
 
 func (s *Store) callSendPermission(ctx context.Context, q sendPermissionRequest) (reply sendPermissionReply, err error) {
+	return s.callSendPermissionInto(ctx, q, nil)
+}
+
+func (s *Store) callSendPermissionInto(ctx context.Context, q sendPermissionRequest, scratch *sendPermReplyDecodeScratch) (reply sendPermissionReply, err error) {
 	if s.cluster.IsLocal(multiraft.NodeID(q.Groups[0].Fence.LeaderNodeID)) {
 		s.permissionCount("local_envelopes", 1)
 		return s.serveSendPermissions(ctx, q)
@@ -687,7 +717,12 @@ func (s *Store) callSendPermission(ctx context.Context, q sendPermissionRequest)
 	body := respBuf.Bytes()
 	s.permissionCount("response_bytes", len(body))
 	var out sendPermissionReply
-	if err = decodeSendPermissionReplyJSON(body, &out); err != nil {
+	if scratch != nil {
+		scratch.groups, scratch.values, err = decodeSendPermissionReplyJSONInto(body, &out, scratch.groups, scratch.values)
+	} else {
+		err = decodeSendPermissionReplyJSON(body, &out)
+	}
+	if err != nil {
 		return out, err
 	}
 	return out, nil
@@ -729,8 +764,11 @@ func (s *Store) handleSendPermissionRPC(ctx context.Context, raw []byte) ([]byte
 		return nil, err
 	}
 	defer s.releaseSendPermissionEnvelope()
+	reqScratch := borrowSendPermReqDecodeScratch()
+	defer releaseSendPermReqDecodeScratch(reqScratch)
 	var q sendPermissionRequest
-	if err := decodeSendPermissionRequestJSON(raw, &q); err != nil {
+	reqScratch.groups, reqScratch.reads, err = decodeSendPermissionRequestJSONInto(raw, &q, reqScratch.groups, reqScratch.reads)
+	if err != nil {
 		return nil, err
 	}
 	r, err := s.serveAdmittedSendPermissions(ctx, q)
@@ -764,8 +802,11 @@ func (s *Store) handleSendPermissionRPCOwned(ctx context.Context, raw []byte) (t
 		return transport.EncodedRPCResponse{}, nil, err
 	}
 	defer s.releaseSendPermissionEnvelope()
+	reqScratch := borrowSendPermReqDecodeScratch()
+	defer releaseSendPermReqDecodeScratch(reqScratch)
 	var q sendPermissionRequest
-	if err := decodeSendPermissionRequestJSON(raw, &q); err != nil {
+	reqScratch.groups, reqScratch.reads, err = decodeSendPermissionRequestJSONInto(raw, &q, reqScratch.groups, reqScratch.reads)
+	if err != nil {
 		return transport.EncodedRPCResponse{}, nil, err
 	}
 	r, err := s.serveAdmittedSendPermissions(ctx, q)
