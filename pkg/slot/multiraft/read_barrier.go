@@ -40,6 +40,26 @@ func releaseBatchTransport(tx *batchTransport) {
 	batchTransportPool.Put(tx)
 }
 
+// readBarrierKey is the fixed 16-byte big-endian (term, sequence) identifier
+// carried in Raft ReadIndex RequestCtx without heap string/slice allocations.
+type readBarrierKey [16]byte
+
+func encodeReadBarrierKey(term, seq uint64) readBarrierKey {
+	var key readBarrierKey
+	binary.BigEndian.PutUint64(key[:8], term)
+	binary.BigEndian.PutUint64(key[8:], seq)
+	return key
+}
+
+func decodeReadBarrierKey(raw []byte) (readBarrierKey, bool) {
+	if len(raw) != len(readBarrierKey{}) {
+		return readBarrierKey{}, false
+	}
+	var key readBarrierKey
+	copy(key[:], raw)
+	return key, true
+}
+
 // readBarrierRequest completes only after ReadIndex quorum confirmation and
 // durable local apply. Canceled unconfirmed requests remain counted until Raft
 // answers or leadership changes, bounding Raft's own uncancelable read queue.
@@ -52,9 +72,12 @@ type readBarrierRequest struct {
 	done      atomic.Bool
 	term      uint64
 	index     uint64
+	// key stores the 16-byte ReadIndex context inline in the request struct so
+	// RawNode.ReadIndex(request.key[:]) avoids per-barrier string/[]byte allocs.
+	key readBarrierKey
 	// batchKeys names earlier callers admitted in the same control batch before
 	// this fresh ReadIndex was issued. mu guards confirmation and release.
-	batchKeys []string
+	batchKeys []readBarrierKey
 	// timing is observation-only; the returning caller detaches it so late Raft
 	// confirmation cannot retain or mutate a finished historical group.
 	timing atomic.Pointer[readBarrierTiming]
@@ -496,13 +519,13 @@ func (r *Runtime) readBarrier(ctx context.Context, slotID SlotID) (err error) {
 
 // issueReadBarrier runs exclusively on the owning Raft worker.
 func (g *slot) issueReadBarrier(request *readBarrierRequest) {
-	if key := g.admitReadBarrier(request); key != "" {
+	if _, ok := g.admitReadBarrier(request); ok {
 		if g.readBarrierTracing {
 			if timing := request.timing.Load(); timing != nil {
 				timing.mark(2, time.Now())
 			}
 		}
-		g.rawNode.ReadIndex([]byte(key))
+		g.rawNode.ReadIndex(request.key[:])
 	}
 }
 
@@ -514,10 +537,10 @@ func (g *slot) issueReadBarrierBatch(controls []controlAction) {
 		g.issueReadBarrier(controls[0].readBarrier)
 		return
 	}
-	keys := make([]string, 0, min(len(controls), maxPendingReadBarriers))
+	keys := make([]readBarrierKey, 0, min(len(controls), maxPendingReadBarriers))
 	var last *readBarrierRequest
 	for _, action := range controls {
-		if key := g.admitReadBarrier(action.readBarrier); key != "" {
+		if key, ok := g.admitReadBarrier(action.readBarrier); ok {
 			keys = append(keys, key)
 			last = action.readBarrier
 		}
@@ -526,7 +549,9 @@ func (g *slot) issueReadBarrierBatch(controls []controlAction) {
 		return
 	}
 	g.mu.Lock()
-	last.batchKeys = keys[:len(keys)-1]
+	if len(keys) > 1 {
+		last.batchKeys = keys[:len(keys)-1]
+	}
 	if g.readBarrierTracing {
 		at := time.Now()
 		for _, key := range keys {
@@ -536,32 +561,32 @@ func (g *slot) issueReadBarrierBatch(controls []controlAction) {
 		}
 	}
 	g.mu.Unlock()
-	g.rawNode.ReadIndex([]byte(keys[len(keys)-1]))
+	g.rawNode.ReadIndex(last.key[:])
 }
 
 // admitReadBarrier retains one caller under the existing leadership, durable
 // current-term and pending-count fences before the worker issues a quorum round.
-func (g *slot) admitReadBarrier(request *readBarrierRequest) string {
+func (g *slot) admitReadBarrier(request *readBarrierRequest) (readBarrierKey, bool) {
 	if g.readBarrierTracing && request != nil {
 		if timing := request.timing.Load(); timing != nil {
 			timing.mark(1, time.Now())
 		}
 	}
 	if request == nil || request.done.Load() {
-		return ""
+		return readBarrierKey{}, false
 	}
 	if err := request.ctx.Err(); err != nil {
 		request.finish(err)
-		return ""
+		return readBarrierKey{}, false
 	}
 	if err := g.currentErr(); err != nil {
 		request.finish(err)
-		return ""
+		return readBarrierKey{}, false
 	}
 	st := g.rawNode.BasicStatus()
 	if st.RaftState != raft.StateLeader {
 		request.finish(ErrNotLeader)
-		return ""
+		return readBarrierKey{}, false
 	}
 	// etcd queues pre-current-term reads separately and does not clear that
 	// queue on every term reset. Admit only after a durable current-term commit,
@@ -573,31 +598,29 @@ func (g *slot) admitReadBarrier(request *readBarrierRequest) string {
 	committedTerm, termErr := g.storageView.memory.Term(min(st.Commit, durableLast))
 	if lastErr != nil || termErr != nil || committedTerm != st.Term {
 		request.finish(ErrSlotBusy)
-		return ""
+		return readBarrierKey{}, false
 	}
 	g.mu.Lock()
 	if err := g.admissionErrLocked(); err != nil {
 		g.mu.Unlock()
 		request.finish(err)
-		return ""
+		return readBarrierKey{}, false
 	}
 	if len(g.pendingReads) >= maxPendingReadBarriers || g.readSequence == ^uint64(0) {
 		g.mu.Unlock()
 		request.finish(ErrSlotBusy)
-		return ""
+		return readBarrierKey{}, false
 	}
 	g.readSequence++
-	var key [16]byte
-	binary.BigEndian.PutUint64(key[:8], st.Term)
-	binary.BigEndian.PutUint64(key[8:], g.readSequence)
+	key := encodeReadBarrierKey(st.Term, g.readSequence)
 	request.term = st.Term
+	request.key = key
 	if g.pendingReads == nil {
-		g.pendingReads = make(map[string]*readBarrierRequest)
+		g.pendingReads = make(map[readBarrierKey]*readBarrierRequest)
 	}
-	encoded := string(key[:])
-	g.pendingReads[encoded] = request
+	g.pendingReads[key] = request
 	g.mu.Unlock()
-	return encoded
+	return key, true
 }
 func (g *slot) acceptReadStates(states []raft.ReadState) {
 	g.mu.Lock()
@@ -607,7 +630,11 @@ func (g *slot) acceptReadStates(states []raft.ReadState) {
 		at = time.Now()
 	}
 	for _, state := range states {
-		if request := g.pendingReads[string(state.RequestCtx)]; request != nil {
+		key, ok := decodeReadBarrierKey(state.RequestCtx)
+		if !ok {
+			continue
+		}
+		if request := g.pendingReads[key]; request != nil {
 			if g.readBarrierTracing {
 				request.timing.Load().mark(4, at)
 				if g.durableAppliedIndex >= state.Index {

@@ -10,6 +10,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
 
 const (
@@ -222,12 +223,13 @@ func scanMessageRowsReverseRawDeferred(
 		start = keycodec.AppendUint64(start, minSeq)
 		start = keycodec.AppendUint16(start, messageHeaderFamilyID)
 	}
+	lease := readpool.FromContext(ctx)
 	var (
 		senders   senderCache
-		byteArena readByteArena
+		byteArena = readByteArena{Arena: readpool.NewArena(lease, 0)}
 	)
 	var arenaPtr *readByteArena
-	if opts.Limit != 1 {
+	if opts.Limit != 1 || lease != nil {
 		arenaPtr = &byteArena
 	}
 	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
@@ -300,12 +302,13 @@ func scanMessageRowsReverseRaw(
 		start = keycodec.AppendUint64(start, minSeq)
 		start = keycodec.AppendUint16(start, messageHeaderFamilyID)
 	}
+	lease := readpool.FromContext(ctx)
 	var (
 		senders   senderCache
-		byteArena readByteArena
+		byteArena = readByteArena{Arena: readpool.NewArena(lease, 0)}
 	)
 	var arenaPtr *readByteArena
-	if opts.Limit != 1 {
+	if opts.Limit != 1 || lease != nil {
 		arenaPtr = &byteArena
 	}
 	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
@@ -622,6 +625,70 @@ func tryScanMessageRowsReverseForward(
 	return true, nil
 }
 
+// scanMessageRowsForwardRawDeferred streams ascending-ordered message rows and
+// returns deferred raw ClientMsgNo bytes so callers building a message slice
+// can pack ClientMsgNo strings into a single immutable string chunk.
+func scanMessageRowsForwardRawDeferred(
+	ctx context.Context,
+	db *MessageDB,
+	channelKey ChannelKey,
+	cachedRowPrefix []byte,
+	expectedChannelID string,
+	fromSeq uint64,
+	maxSeq uint64,
+	opts ReadOptions,
+	emit func(messageRow, []byte) bool,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if db == nil || db.engine == nil {
+		return dberrors.ErrClosed
+	}
+	if fromSeq == 0 {
+		fromSeq = 1
+	}
+	if maxSeq > 0 && fromSeq > maxSeq {
+		return nil
+	}
+	prefixScratch := borrowKeyScratch()
+	defer releaseKeyScratch(prefixScratch)
+	var prefix []byte
+	if len(cachedRowPrefix) > 0 {
+		prefix = cachedRowPrefix
+	} else {
+		prefix = appendMessageTableKey(prefixScratch[:0], channelKey, keycodec.SpaceRow)
+	}
+	startScratch := borrowKeyScratch()
+	defer releaseKeyScratch(startScratch)
+	start := append(startScratch[:0], prefix...)
+	start = keycodec.AppendUint64(start, fromSeq)
+	start = keycodec.AppendUint16(start, messageHeaderFamilyID)
+
+	endScratch := borrowKeyScratch()
+	defer releaseKeyScratch(endScratch)
+	var end []byte
+	if maxSeq > 0 && maxSeq < math.MaxUint64 {
+		end = append(endScratch[:0], prefix...)
+		end = keycodec.AppendUint64(end, maxSeq+1)
+		end = keycodec.AppendUint16(end, messageHeaderFamilyID)
+	} else {
+		end = appendPrefixEnd(endScratch[:0], prefix)
+	}
+	lease := readpool.FromContext(ctx)
+	var (
+		senders   senderCache
+		byteArena = readByteArena{Arena: readpool.NewArena(lease, 0)}
+	)
+	var arenaPtr *readByteArena
+	if opts.Limit != 1 || lease != nil {
+		arenaPtr = &byteArena
+	}
+	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
+		return scanMessageRowsForwardWithIterArena(ctx, iter, prefix, expectedChannelID, &senders, arenaPtr, maxSeq, opts, true, emit)
+	})
+}
+
 // scanMessageRowsForwardRaw streams ascending-ordered message rows using
 // zero-copy Pebble iterator key/value views and pooled scratch bounds.
 func scanMessageRowsForwardRaw(
@@ -671,12 +738,13 @@ func scanMessageRowsForwardRaw(
 	} else {
 		end = appendPrefixEnd(endScratch[:0], prefix)
 	}
+	lease := readpool.FromContext(ctx)
 	var (
 		senders   senderCache
-		byteArena readByteArena
+		byteArena = readByteArena{Arena: readpool.NewArena(lease, 0)}
 	)
 	var arenaPtr *readByteArena
-	if opts.Limit != 1 {
+	if opts.Limit != 1 || lease != nil {
 		arenaPtr = &byteArena
 	}
 	return db.engine.ViewIter(start, end, func(iter *engine.Iter) error {
@@ -860,10 +928,16 @@ func (l *ChannelLog) GetLastVisibleMessage(ctx context.Context, visibleAfterSeq 
 	endScratch := borrowKeyScratch()
 	defer releaseKeyScratch(endScratch)
 	end := appendPrefixEnd(endScratch[:0], prefix)
+	lease := readpool.FromContext(ctx)
 	var (
-		foundMsg Message
-		found    bool
+		foundMsg  Message
+		found     bool
+		byteArena = readByteArena{Arena: readpool.NewArena(lease, 0)}
 	)
+	var arenaPtr *readByteArena
+	if lease != nil {
+		arenaPtr = &byteArena
+	}
 	err := l.db.engine.ViewIter(prefix, end, func(iter *engine.Iter) error {
 		for ok := iter.Last(); ok; ok = iter.Prev() {
 			if err := ctx.Err(); err != nil {
@@ -885,7 +959,7 @@ func (l *ChannelLog) GetLastVisibleMessage(ctx context.Context, visibleAfterSeq 
 				return err
 			}
 			row := messageRow{MessageSeq: seq}
-			if err := decodeMessageHeaderExpected(key, value, &row, l.id.ID, ""); err != nil {
+			if _, err := decodeMessageHeaderFast(key, value, &row, l.id.ID, "", nil, arenaPtr, false); err != nil {
 				return err
 			}
 			if err := validateMaterializedMessageRow(row); err != nil {
@@ -956,7 +1030,7 @@ func readMessagesRawWithHints(ctx context.Context, db *MessageDB, channelKey Cha
 	messages := make([]Message, 0, boundedCapacity(16, opts.Limit))
 	var (
 		senders   senderCache
-		byteArena readByteArena
+		byteArena = newReadByteArena(ctx, 0)
 		strPool   stringChunkPool
 	)
 	assignCMN := func(idx int, s string) {
@@ -1036,7 +1110,10 @@ func validateMaterializedMessageRow(row messageRow) error {
 }
 
 func boundedCapacity(defaultCapacity int, limit int) int {
-	if limit > 0 && limit < defaultCapacity {
+	if limit > 0 {
+		if limit > 256 {
+			return 256
+		}
 		return limit
 	}
 	return defaultCapacity

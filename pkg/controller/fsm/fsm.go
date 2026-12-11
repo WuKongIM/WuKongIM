@@ -250,12 +250,12 @@ func (sm *StateMachine) ApplyBatch(ctx context.Context, entries []AppliedCommand
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
-	current := sm.state.Clone()
-	next := current.Clone()
+	hadRevision := sm.state.Revision != 0
+	next := sm.state.Clone()
 	out := BatchApplyResult{Results: make([]ApplyResult, 0, len(entries))}
 
 	for _, entry := range entries {
-		if current.Revision != 0 && entry.Index <= next.AppliedRaftIndex {
+		if hadRevision && entry.Index <= next.AppliedRaftIndex {
 			out.Results = append(out.Results, ApplyResult{
 				Noop:             true,
 				Reason:           ReasonAlreadyApplied,
@@ -281,7 +281,7 @@ func (sm *StateMachine) ApplyBatch(ctx context.Context, entries []AppliedCommand
 	}
 
 	if next.Revision == 0 {
-		out.FinalState = next.Clone()
+		out.FinalState = next
 		return out, nil
 	}
 	checksum, err := state.Checksum(next)
@@ -296,8 +296,8 @@ func (sm *StateMachine) ApplyBatch(ctx context.Context, entries []AppliedCommand
 			return out, err
 		}
 	}
-	sm.state = next.Clone()
+	sm.state = next
 	sm.degraded = false
-	out.FinalState = sm.state.Clone()
+	out.FinalState = next.Clone()
 	return out, nil
 }

@@ -1307,14 +1307,23 @@ func (a *messageDBChannelStoreAdapter) ReadCommitted(ctx context.Context, req Re
 		return ReadCommittedResult{NextSeq: readFrom}, nil
 	}
 	capHint := 16
-	if req.Limit > 0 && req.Limit < capHint {
+	if req.Limit > 0 {
 		capHint = req.Limit
+		if capHint > 256 {
+			capHint = 256
+		}
 	}
 	out := make([]ch.Message, 0, capHint)
 	next := readFrom
+	var (
+		cmnBuf       strings.Builder
+		cmnRefsStack [64]persistedMessageCMNRef
+		cmnRefs      = cmnRefsStack[:0]
+	)
 	// Stream messages directly into out without intermediate []messageRow or
-	// []channel.Message slices while preserving exact NextSeq boundary semantics.
-	err := a.store.VisitMessagesBySeq(ctx, readFrom, 0, req.MaxSeq, req.Limit, req.MaxBytes, req.Reverse, func(msg channel.Message) bool {
+	// []channel.Message slices while packing deferred ClientMsgNo strings into
+	// one immutable chunk and preserving exact NextSeq boundary semantics.
+	err := a.store.VisitMessagesBySeqWithCMN(ctx, readFrom, 0, req.MaxSeq, req.Limit, req.MaxBytes, req.Reverse, func(msg channel.Message, rawCMN []byte) bool {
 		if req.MinSeq > 0 && msg.MessageSeq < req.MinSeq {
 			if req.Reverse {
 				next = req.MinSeq - 1
@@ -1328,7 +1337,16 @@ func (a *messageDBChannelStoreAdapter) ReadCommitted(ctx context.Context, req Re
 			}
 			return false
 		}
+		flatIdx := len(out)
 		out = append(out, fromOwnedDBMessage(msg))
+		if len(rawCMN) > 0 {
+			if cmnBuf.Len() == 0 && capHint > 1 {
+				cmnBuf.Grow(min(capHint*24, 4096))
+			}
+			off := cmnBuf.Len()
+			cmnBuf.Write(rawCMN)
+			cmnRefs = append(cmnRefs, persistedMessageCMNRef{flatIdx: flatIdx, off: off, end: cmnBuf.Len()})
+		}
 		if req.Reverse {
 			if msg.MessageSeq == 0 {
 				next = 0
@@ -1342,6 +1360,12 @@ func (a *messageDBChannelStoreAdapter) ReadCommitted(ctx context.Context, req Re
 	})
 	if err != nil {
 		return ReadCommittedResult{}, a.mapError(err)
+	}
+	if len(cmnRefs) > 0 {
+		cmnPool := cmnBuf.String()
+		for _, ref := range cmnRefs {
+			out[ref.flatIdx].ClientMsgNo = cmnPool[ref.off:ref.end]
+		}
 	}
 	return ReadCommittedResult{Messages: out, NextSeq: next}, nil
 }

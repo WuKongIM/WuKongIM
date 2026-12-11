@@ -70,7 +70,7 @@ type slot struct {
 	submittedConfigsBase   []*future
 	pendingProposals       map[uint64]trackedFuture
 	// pendingReads and readSequence are guarded by mu; only the Raft worker issues requests.
-	pendingReads map[string]*readBarrierRequest
+	pendingReads map[readBarrierKey]*readBarrierRequest
 	readSequence uint64
 	// readBarrierTracing is fixed before publication; false bypasses Ready timing work.
 	readBarrierTracing bool

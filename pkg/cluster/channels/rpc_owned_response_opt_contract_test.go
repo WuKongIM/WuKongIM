@@ -14,6 +14,7 @@ import (
 	channeltransport "github.com/WuKongIM/WuKongIM/pkg/channel/transport"
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
@@ -397,5 +398,69 @@ func BenchmarkTransportForwardCommittedReads200x3(b *testing.B) {
 		if err != nil || len(resp.Items) != 200 {
 			b.Fatalf("ForwardCommittedReads: len=%d err=%v", len(resp.Items), err)
 		}
+	}
+}
+
+func BenchmarkTransportForwardConversationHeads200Pooled(b *testing.B) {
+	headsReq, headsResp := build200ConversationHeadsFixture()
+	srv := clusternet.NewTransportServer(clusternet.TransportServerConfig{NodeID: 2})
+	defer srv.Stop()
+	RegisterServiceHandlersOn(srv, &testTransportServiceRPCAdapter{
+		headsFn: func(context.Context, ConversationHeadsRequest) (ConversationHeadsResponse, error) {
+			return headsResp, nil
+		},
+		readsFn: func(context.Context, CommittedReadsRequest) (CommittedReadsResponse, error) {
+			return CommittedReadsResponse{}, nil
+		},
+	})
+	if err := srv.Start("127.0.0.1:0"); err != nil {
+		b.Fatal(err)
+	}
+	netClient := clusternet.NewTransportClient(clusternet.TransportClientConfig{
+		NodeID: 1, Discovery: staticTransportDiscovery{addr: srv.Addr()}, PoolSize: 2,
+	})
+	defer netClient.Stop()
+	client := NewTransportClient(netClient)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		lease, reqCtx := readpool.WithContext(context.Background())
+		resp, err := client.ForwardConversationHeads(reqCtx, 2, headsReq)
+		if err != nil || len(resp.Items) != 200 {
+			lease.Release()
+			b.Fatalf("ForwardConversationHeads: len=%d err=%v", len(resp.Items), err)
+		}
+		lease.Release()
+	}
+}
+
+func BenchmarkTransportForwardCommittedReads200x3Pooled(b *testing.B) {
+	readsReq, readsResp := build200CommittedReadsFixture()
+	srv := clusternet.NewTransportServer(clusternet.TransportServerConfig{NodeID: 2})
+	defer srv.Stop()
+	RegisterServiceHandlersOn(srv, &testTransportServiceRPCAdapter{
+		headsFn: func(context.Context, ConversationHeadsRequest) (ConversationHeadsResponse, error) {
+			return ConversationHeadsResponse{}, nil
+		},
+		readsFn: func(context.Context, CommittedReadsRequest) (CommittedReadsResponse, error) { return readsResp, nil },
+	})
+	if err := srv.Start("127.0.0.1:0"); err != nil {
+		b.Fatal(err)
+	}
+	netClient := clusternet.NewTransportClient(clusternet.TransportClientConfig{
+		NodeID: 1, Discovery: staticTransportDiscovery{addr: srv.Addr()}, PoolSize: 2,
+	})
+	defer netClient.Stop()
+	client := NewTransportClient(netClient)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		lease, reqCtx := readpool.WithContext(context.Background())
+		resp, err := client.ForwardCommittedReads(reqCtx, 2, readsReq)
+		if err != nil || len(resp.Items) != 200 {
+			lease.Release()
+			b.Fatalf("ForwardCommittedReads: len=%d err=%v", len(resp.Items), err)
+		}
+		lease.Release()
 	}
 }

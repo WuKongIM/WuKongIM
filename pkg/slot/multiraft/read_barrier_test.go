@@ -10,9 +10,10 @@ import (
 )
 
 func TestReadBarrierWaitsForDurableApplyAndRejectsTermChange(t *testing.T) {
-	request := &readBarrierRequest{ctx: context.Background(), resp: make(chan error, 1), term: 3}
-	g := &slot{status: Status{Role: RoleLeader, Term: 3}, durableAppliedIndex: 8, pendingReads: map[string]*readBarrierRequest{"read": request}}
-	g.acceptReadStates([]raft.ReadState{{Index: 9, RequestCtx: []byte("read")}})
+	readKey := encodeReadBarrierKey(3, 1)
+	request := &readBarrierRequest{ctx: context.Background(), resp: make(chan error, 1), term: 3, key: readKey}
+	g := &slot{status: Status{Role: RoleLeader, Term: 3}, durableAppliedIndex: 8, pendingReads: map[readBarrierKey]*readBarrierRequest{readKey: request}}
+	g.acceptReadStates([]raft.ReadState{{Index: 9, RequestCtx: readKey[:]}})
 	select {
 	case <-request.resp:
 		t.Fatal("read completed before durable apply")
@@ -25,10 +26,11 @@ func TestReadBarrierWaitsForDurableApplyAndRejectsTermChange(t *testing.T) {
 	if len(g.pendingReads) != 0 {
 		t.Fatal("completed read retained")
 	}
-	request = &readBarrierRequest{ctx: context.Background(), resp: make(chan error, 1), term: 3}
-	g.pendingReads["old"] = request
+	oldKey := encodeReadBarrierKey(3, 2)
+	request = &readBarrierRequest{ctx: context.Background(), resp: make(chan error, 1), term: 3, key: oldKey}
+	g.pendingReads[oldKey] = request
 	g.status.Term = 4
-	g.acceptReadStates([]raft.ReadState{{Index: 9, RequestCtx: []byte("old")}})
+	g.acceptReadStates([]raft.ReadState{{Index: 9, RequestCtx: oldKey[:]}})
 	if err := <-request.resp; !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("old-term read: %v", err)
 	}
@@ -37,8 +39,9 @@ func TestReadBarrierWaitsForDurableApplyAndRejectsTermChange(t *testing.T) {
 func TestReadBarrierCanceledUnconfirmedRequestsKeepRaftBudget(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	request := &readBarrierRequest{ctx: ctx, resp: make(chan error, 1), term: 3}
-	g := &slot{status: Status{Role: RoleLeader, Term: 3}, durableAppliedIndex: 8, pendingReads: map[string]*readBarrierRequest{"read": request}}
+	readKey := encodeReadBarrierKey(3, 1)
+	request := &readBarrierRequest{ctx: ctx, resp: make(chan error, 1), term: 3, key: readKey}
+	g := &slot{status: Status{Role: RoleLeader, Term: 3}, durableAppliedIndex: 8, pendingReads: map[readBarrierKey]*readBarrierRequest{readKey: request}}
 	g.acceptReadStates(nil)
 	if err := <-request.resp; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
@@ -46,15 +49,16 @@ func TestReadBarrierCanceledUnconfirmedRequestsKeepRaftBudget(t *testing.T) {
 	if len(g.pendingReads) != 1 {
 		t.Fatal("unconfirmed canceled read escaped Raft budget")
 	}
-	g.acceptReadStates([]raft.ReadState{{Index: 9, RequestCtx: []byte("read")}})
+	g.acceptReadStates([]raft.ReadState{{Index: 9, RequestCtx: readKey[:]}})
 	if len(g.pendingReads) != 0 {
 		t.Fatal("confirmed canceled read retained")
 	}
 }
 
 func TestReadBarrierTransientFailureKeepsUnconfirmedBudget(t *testing.T) {
-	request := &readBarrierRequest{ctx: context.Background(), resp: make(chan error, 1), term: 3}
-	g := &slot{pendingReads: map[string]*readBarrierRequest{"read": request}}
+	readKey := encodeReadBarrierKey(3, 1)
+	request := &readBarrierRequest{ctx: context.Background(), resp: make(chan error, 1), term: 3, key: readKey}
+	g := &slot{pendingReads: map[readBarrierKey]*readBarrierRequest{readKey: request}}
 	failure := errors.New("transient storage failure")
 	g.failPending(failure)
 	if err := <-request.resp; !errors.Is(err, failure) {

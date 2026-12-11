@@ -280,7 +280,11 @@ func (g *slot) observeReadStatesProduced(states []raft.ReadState) {
 	defer g.mu.Unlock()
 	at := time.Now()
 	for _, state := range states {
-		if p := g.pendingReads[string(state.RequestCtx)]; p != nil {
+		key, ok := decodeReadBarrierKey(state.RequestCtx)
+		if !ok {
+			continue
+		}
+		if p := g.pendingReads[key]; p != nil {
 			p.timing.Load().mark(3, at)
 			for _, key := range p.batchKeys {
 				if sibling := g.pendingReads[key]; sibling != nil {

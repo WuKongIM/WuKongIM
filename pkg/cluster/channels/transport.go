@@ -12,6 +12,7 @@ import (
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	channeltransport "github.com/WuKongIM/WuKongIM/pkg/channel/transport"
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	wktransport "github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
@@ -288,7 +289,7 @@ func (c *TransportClient) ForwardConversationHeads(ctx context.Context, node ch.
 		return ConversationHeadsResponse{}, err
 	}
 	defer respBuf.Release()
-	return decodeConversationHeadsResponseWithHints(respBuf.Bytes(), req.Items)
+	return decodeConversationHeadsResponseWithHintsLease(respBuf.Bytes(), req.Items, readpool.FromContext(ctx))
 }
 
 // ForwardCommittedReads sends one aligned same-leader committed-message batch to node.
@@ -302,7 +303,7 @@ func (c *TransportClient) ForwardCommittedReads(ctx context.Context, node ch.Nod
 		return CommittedReadsResponse{}, err
 	}
 	defer respBuf.Release()
-	return decodeCommittedReadsResponseWithHints(respBuf.Bytes(), req.Items)
+	return decodeCommittedReadsResponseWithHintsLease(respBuf.Bytes(), req.Items, readpool.FromContext(ctx))
 }
 
 func (c *TransportClient) call(ctx context.Context, node uint64, serviceID uint8, payload []byte) ([]byte, error) {
@@ -661,7 +662,9 @@ func RegisterServiceHandlersOn(registrar HandlerRegistrar, service serviceRPCSer
 		if err != nil {
 			return nil, err
 		}
-		resp, err := service.handleForwardLastVisible(ctx, req)
+		lease, reqCtx := readpool.WithContext(ctx)
+		defer lease.Release()
+		resp, err := service.handleForwardLastVisible(reqCtx, req)
 		return encodeRPCResultVersion(responseCodecVersion(payload), kindLastVisibleResponse, resp, err)
 	}))
 	registrar.Register(clusternet.RPCChannelConversationHeads, clusternet.OwnedHandler{
@@ -670,7 +673,9 @@ func RegisterServiceHandlersOn(registrar HandlerRegistrar, service serviceRPCSer
 			if err != nil {
 				return nil, err
 			}
-			resp, err := service.handleForwardConversationHeads(ctx, req)
+			lease, reqCtx := readpool.WithContext(ctx)
+			defer lease.Release()
+			resp, err := service.handleForwardConversationHeads(reqCtx, req)
 			return encodeRPCResultVersion(responseCodecVersion(payload), kindConversationHeadsResponse, resp, err)
 		},
 		Owned: func(ctx context.Context, payload []byte) (wktransport.EncodedRPCResponse, []byte, error) {
@@ -678,7 +683,9 @@ func RegisterServiceHandlersOn(registrar HandlerRegistrar, service serviceRPCSer
 			if err != nil {
 				return wktransport.EncodedRPCResponse{}, nil, err
 			}
-			resp, err := service.handleForwardConversationHeads(ctx, req)
+			lease, reqCtx := readpool.WithContext(ctx)
+			defer lease.Release()
+			resp, err := service.handleForwardConversationHeads(reqCtx, req)
 			return encodeRPCResultVersionOwned(responseCodecVersion(payload), kindConversationHeadsResponse, resp, err)
 		},
 	})
@@ -688,7 +695,9 @@ func RegisterServiceHandlersOn(registrar HandlerRegistrar, service serviceRPCSer
 			if err != nil {
 				return nil, err
 			}
-			resp, err := service.handleForwardCommittedReads(ctx, req)
+			lease, reqCtx := readpool.WithContext(ctx)
+			defer lease.Release()
+			resp, err := service.handleForwardCommittedReads(reqCtx, req)
 			return encodeRPCResultVersion(responseCodecVersion(payload), kindCommittedReadsResponse, resp, err)
 		},
 		Owned: func(ctx context.Context, payload []byte) (wktransport.EncodedRPCResponse, []byte, error) {
@@ -696,7 +705,9 @@ func RegisterServiceHandlersOn(registrar HandlerRegistrar, service serviceRPCSer
 			if err != nil {
 				return wktransport.EncodedRPCResponse{}, nil, err
 			}
-			resp, err := service.handleForwardCommittedReads(ctx, req)
+			lease, reqCtx := readpool.WithContext(ctx)
+			defer lease.Release()
+			resp, err := service.handleForwardCommittedReads(reqCtx, req)
 			return encodeRPCResultVersionOwned(responseCodecVersion(payload), kindCommittedReadsResponse, resp, err)
 		},
 	})

@@ -207,7 +207,7 @@ func (r *Runtime) LocalSnapshot(ctx context.Context) (Snapshot, error) {
 			return Snapshot{}, err
 		}
 		if err == nil && !emptyControllerState(st) {
-			snap, err := SnapshotFromControllerWithHealthTTL(st, r.cfg.HealthReportTTL)
+			snap, err := snapshotFromOwnedControllerStateWithHealthTTL(st, r.cfg.HealthReportTTL)
 			if err != nil {
 				return Snapshot{}, err
 			}
@@ -723,7 +723,7 @@ func (r *Runtime) startWatchLoop() {
 				if !ok {
 					return
 				}
-				_ = r.publishState(event.State)
+				_ = r.publishOwnedState(event.State)
 			}
 		}
 	})
@@ -735,7 +735,19 @@ func (r *Runtime) publishState(st controller.ClusterState) error {
 		return err
 	}
 	r.mu.Lock()
-	r.snapshot = snap.Clone()
+	r.snapshot = snap
+	r.mu.Unlock()
+	r.publisher.publish(snap)
+	return nil
+}
+
+func (r *Runtime) publishOwnedState(st controller.ClusterState) error {
+	snap, err := snapshotFromOwnedControllerStateWithHealthTTL(st, r.cfg.HealthReportTTL)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.snapshot = snap
 	r.mu.Unlock()
 	r.publisher.publish(snap)
 	return nil

@@ -563,7 +563,7 @@ func (db *MessageDB) ReadPersistedHeadsBatch(ctx context.Context, items []Persis
 	boundsUnbounded := false
 	var (
 		senders   senderCache
-		byteArena = readByteArena{nextCap: min(messageReadByteSlabSize, max(messageReadByteSlabInitSize, len(items)*48))}
+		byteArena = newReadByteArena(ctx, min(messageReadByteSlabSize, max(messageReadByteSlabInitSize, len(items)*48)))
 		strPool   = stringChunkPool{initCap: min(messageReadStringChunkSize, max(256, len(items)*20))}
 	)
 	assignCMN := func(idx int, s string) {
@@ -876,7 +876,7 @@ func (db *MessageDB) readPersistedMessagesBatch(
 	batchUsedBytes := 0
 	var (
 		senders   senderCache
-		byteArena = readByteArena{nextCap: min(messageReadByteSlabSize, max(messageReadByteSlabInitSize, len(items)*48))}
+		byteArena = newReadByteArena(ctx, min(messageReadByteSlabSize, max(messageReadByteSlabInitSize, len(items)*48)))
 		strPool   = stringChunkPool{initCap: min(messageReadStringChunkSize, max(256, len(items)*20))}
 	)
 	useSlab := onMessage == nil && onMessageRaw == nil

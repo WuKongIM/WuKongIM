@@ -25,14 +25,21 @@ func (p *snapshotWatchPublisher) publish(snapshot Snapshot) {
 	}
 	p.hasLast = true
 	p.lastRevision = clone.Revision
-	publishLatestSnapshotEvent(p.ch, clone)
+	publishLatestOwnedSnapshotEvent(p.ch, clone)
 }
 
 func publishLatestSnapshotEvent(ch chan SnapshotEvent, snapshot Snapshot) {
 	if ch == nil {
 		return
 	}
-	event := SnapshotEvent{Snapshot: snapshot.Clone()}
+	publishLatestOwnedSnapshotEvent(ch, snapshot.Clone())
+}
+
+func publishLatestOwnedSnapshotEvent(ch chan SnapshotEvent, owned Snapshot) {
+	if ch == nil {
+		return
+	}
+	event := SnapshotEvent{Snapshot: owned}
 	select {
 	case ch <- event:
 		return

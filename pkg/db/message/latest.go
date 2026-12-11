@@ -8,6 +8,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
 
 const latestMessageRawScanMultiplier = 16
@@ -170,8 +171,16 @@ func getMessageRowBySeqWithPrefixExpected(ctx context.Context, db *MessageDB, ch
 		headerKey = appendMessageRowKey(keyBuf[:0], channelKey, seq, messageHeaderFamilyID)
 	}
 	row := messageRow{MessageSeq: seq}
+	lease := readpool.FromContext(ctx)
+	var byteArena readByteArena
+	var arenaPtr *readByteArena
+	if lease != nil {
+		byteArena = readByteArena{Arena: readpool.NewArena(lease, 0)}
+		arenaPtr = &byteArena
+	}
 	okHeader, err := db.engine.View(headerKey, func(headerValue []byte) error {
-		return decodeMessageHeaderExpected(headerKey, headerValue, &row, expectedChannelID, "")
+		_, err := decodeMessageHeaderFast(headerKey, headerValue, &row, expectedChannelID, "", nil, arenaPtr, false)
+		return err
 	})
 	if err != nil {
 		return messageRow{}, false, err

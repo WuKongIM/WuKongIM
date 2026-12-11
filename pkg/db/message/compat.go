@@ -1971,6 +1971,55 @@ func (s *ChannelStore) VisitMessagesBySeq(
 	return toChannelError(err)
 }
 
+// VisitMessagesBySeqWithCMN streams persisted messages with deferred raw
+// ClientMsgNo bytes (valid only during the callback) so slice-building callers
+// can pack ClientMsgNo strings into one immutable string chunk.
+func (s *ChannelStore) VisitMessagesBySeqWithCMN(
+	ctx context.Context,
+	fromSeq uint64,
+	minSeq uint64,
+	maxSeq uint64,
+	limit int,
+	maxBytes int,
+	reverse bool,
+	visit func(channel.Message, []byte) bool,
+) error {
+	if err := s.beginUse(); err != nil {
+		return err
+	}
+	defer s.endUse()
+	var rowPrefix []byte
+	if s.log.appendKeyCache != nil {
+		rowPrefix = s.log.appendKeyCache.rowPrefix
+	}
+	opts := ReadOptions{Limit: limit, MaxBytes: maxBytes}
+	if reverse {
+		if fromSeq == 0 {
+			s.log.appendMu.Lock()
+			leo, err := s.log.loadLEOLocked(ctx)
+			s.log.appendMu.Unlock()
+			if err != nil {
+				return toChannelError(err)
+			}
+			fromSeq = leo
+		}
+		err := scanMessageRowsReverseRawDeferred(ctx, s.log.db, s.log.key, rowPrefix, s.id.ID, fromSeq, minSeq, opts, func(row messageRow, rawCMN []byte) bool {
+			return visit(channelMessageFromOwnedRow(row), rawCMN)
+		})
+		return toChannelError(err)
+	}
+	if fromSeq == 0 {
+		fromSeq = 1
+	}
+	if minSeq > 0 && fromSeq < minSeq {
+		fromSeq = minSeq
+	}
+	err := scanMessageRowsForwardRawDeferred(ctx, s.log.db, s.log.key, rowPrefix, s.id.ID, fromSeq, maxSeq, opts, func(row messageRow, rawCMN []byte) bool {
+		return visit(channelMessageFromOwnedRow(row), rawCMN)
+	})
+	return toChannelError(err)
+}
+
 // ListMessagesByClientMsgNo scans one client_msg_no page in descending sequence order.
 func (s *ChannelStore) ListMessagesByClientMsgNo(clientMsgNo string, beforeSeq uint64, limit int) ([]channel.Message, uint64, bool, error) {
 	if err := s.beginUse(); err != nil {
