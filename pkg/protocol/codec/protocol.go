@@ -375,6 +375,14 @@ func (l *WKProto) WriteFrame(w Writer, packet frame.Frame, version uint8) error 
 	return l.encodeFrameWithWriter(w, packet, version)
 }
 
+func toFixHeaderUint8FromFramer(frameType frame.FrameType, dup, syncOnce, redDot, noPersist, hasServerVersion bool) uint8 {
+	typeAndFlags := encodeBool(dup)<<3 | encodeBool(syncOnce)<<2 | encodeBool(redDot)<<1 | encodeBool(noPersist)
+	if frameType == frame.CONNACK {
+		typeAndFlags = encodeBool(hasServerVersion)
+	}
+	return byte(int(frameType<<4) | typeAndFlags)
+}
+
 // WriteSendPacket encodes a concrete SendPacket directly into w without
 // interface boxing so callers can build temporary packets on the stack.
 func (l *WKProto) WriteSendPacket(w Writer, packet *frame.SendPacket, version uint8) error {
