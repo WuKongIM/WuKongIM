@@ -23,11 +23,19 @@ type quorumExchangeServerInto interface {
 	HandleInto(context.Context, ch.NodeID, replication.ExchangeBatch, []replication.ExchangeItemResult) (replication.ExchangeBatchResult, error)
 }
 
-const maxPooledQuorumExchangeCap = 64
+type quorumExchangeBorrowedPayloadServer interface {
+	SupportsBorrowedPayload() bool
+}
+
+const (
+	maxPooledQuorumExchangeCap        = 64
+	maxPooledQuorumExchangeRecordsCap = 256
+)
 
 type quorumExchangeHandlerScratch struct {
 	items       []replication.ExchangeItem
 	replicates  []replication.ReplicateRequest
+	records     []ch.Record
 	resultItems []replication.ExchangeItemResult
 }
 
@@ -36,6 +44,7 @@ var quorumExchangeHandlerScratchPool = sync.Pool{
 		return &quorumExchangeHandlerScratch{
 			items:       make([]replication.ExchangeItem, 0, 8),
 			replicates:  make([]replication.ReplicateRequest, 0, 8),
+			records:     make([]ch.Record, 0, 8),
 			resultItems: make([]replication.ExchangeItemResult, 0, 8),
 		}
 	},
@@ -60,6 +69,12 @@ func releaseQuorumExchangeHandlerScratch(s *quorumExchangeHandlerScratch) {
 		s.replicates = s.replicates[:0]
 	} else {
 		s.replicates = nil
+	}
+	clear(s.records)
+	if cap(s.records) <= maxPooledQuorumExchangeRecordsCap {
+		s.records = s.records[:0]
+	} else {
+		s.records = nil
 	}
 	clear(s.resultItems)
 	if cap(s.resultItems) <= maxPooledQuorumExchangeCap {
@@ -122,9 +137,16 @@ func RegisterQuorumExchangeHandlerOn(registrar HandlerRegistrar, server QuorumEx
 			return wktransport.EncodedRPCResponse{}, nil, errInvalidQuorumExchangeFrame
 		}
 		into, canBorrow := server.(quorumExchangeServerInto)
+		canBorrowPayload := false
 		if canBorrow {
-			if gw, ok := server.(*QuorumExchangeGateway); ok && !gw.supportsBorrowedExchange() {
-				canBorrow = false
+			if gw, ok := server.(*QuorumExchangeGateway); ok {
+				if !gw.supportsBorrowedExchange() {
+					canBorrow = false
+				} else {
+					canBorrowPayload = gw.supportsBorrowedPayload()
+				}
+			} else if bp, ok := server.(quorumExchangeBorrowedPayloadServer); ok {
+				canBorrowPayload = bp.SupportsBorrowedPayload()
 			}
 		}
 		var result replication.ExchangeBatchResult
@@ -140,7 +162,18 @@ func RegisterQuorumExchangeHandlerOn(registrar HandlerRegistrar, server QuorumEx
 		} else {
 			scratch := borrowQuorumExchangeHandlerScratch()
 			defer releaseQuorumExchangeHandlerScratch(scratch)
-			batch, reqs, err := replication.DecodeExchangeBatchInto(payload[size:], scratch.items, scratch.replicates)
+			var (
+				batch replication.ExchangeBatch
+				reqs  []replication.ReplicateRequest
+				err   error
+			)
+			if canBorrowPayload {
+				var recs []ch.Record
+				batch, reqs, recs, err = replication.DecodeExchangeBatchBorrowedInto(payload[size:], scratch.items, scratch.replicates, scratch.records)
+				scratch.records = recs
+			} else {
+				batch, reqs, err = replication.DecodeExchangeBatchInto(payload[size:], scratch.items, scratch.replicates)
+			}
 			scratch.items = batch.Items
 			scratch.replicates = reqs
 			if err != nil {

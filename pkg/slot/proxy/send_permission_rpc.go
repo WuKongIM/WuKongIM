@@ -393,6 +393,69 @@ func (s *Store) readSendPermissionMetadataProgress(ctx context.Context, reads []
 	return s.readSendPermissionMetadataProgressInto(ctx, reads, nil, completed)
 }
 
+func publishSendPermissionFact(
+	out []PermissionMetadataReadResult,
+	published []bool,
+	completed func(int, PermissionMetadataReadResult),
+	index int,
+	retry bool,
+) {
+	if completed == nil || published[index] || retry && errors.Is(out[index].Err, ErrReadStaleRoute) {
+		return
+	}
+	// Each index belongs to one worker per attempt; attempts join before
+	// retry. The final fallback below runs only after those workers join.
+	published[index] = true
+	completed(index, out[index])
+}
+
+func (s *Store) executeSendPermissionEnvelope(
+	ctx context.Context,
+	q sendPermissionRequest,
+	out []PermissionMetadataReadResult,
+	published []bool,
+	completed func(int, PermissionMetadataReadResult),
+	allowRetry bool,
+) {
+	replyScratch := borrowSendPermReplyDecodeScratch()
+	defer releaseSendPermReplyDecodeScratch(replyScratch)
+	reply, err := s.callSendPermissionInto(ctx, q, replyScratch)
+	if err == nil {
+		err = validateSendPermissionReply(q, reply)
+	}
+	if err != nil {
+		for _, g := range q.Groups {
+			for _, r := range g.Reads {
+				out[r.Index].Err = err
+				publishSendPermissionFact(out, published, completed, r.Index, allowRetry)
+			}
+		}
+		return
+	}
+	for j, g := range reply.Groups {
+		var groupErr error
+		switch g.Status {
+		case "ok":
+		case "stale_route":
+			groupErr = ErrReadStaleRoute
+		case "busy":
+			groupErr = ErrPermissionBusy
+		default:
+			groupErr = errNoLeader
+		}
+		for k, r := range q.Groups[j].Reads {
+			if groupErr != nil {
+				out[r.Index].Err = groupErr
+				publishSendPermissionFact(out, published, completed, r.Index, allowRetry)
+				continue
+			}
+			fact := g.Results[k].Fact
+			out[r.Index] = PermissionMetadataReadResult{PersonDirectoryFence: fact.PersonDirectoryFence, Channel: fact.Channel, AgentMember: fact.AgentMember, Found: fact.Found, Value: fact.Value, UserPolicy: fact.UserPolicy}
+			publishSendPermissionFact(out, published, completed, r.Index, false)
+		}
+	}
+}
+
 func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, reads []PermissionMetadataRead, dst []PermissionMetadataReadResult, completed func(int, PermissionMetadataReadResult)) []PermissionMetadataReadResult {
 	sc := borrowSendPermRouteScratch()
 	defer releaseSendPermRouteScratch(sc)
@@ -423,21 +486,12 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 			clear(sc.published)
 		}
 		published = sc.published
+		defer func() {
+			for i := range out {
+				publishSendPermissionFact(out, published, completed, i, false)
+			}
+		}()
 	}
-	publish := func(index int, retry bool) {
-		if completed == nil || published[index] || retry && errors.Is(out[index].Err, ErrReadStaleRoute) {
-			return
-		}
-		// Each index belongs to one worker per attempt; attempts join before
-		// retry. The final fallback below runs only after those workers join.
-		published[index] = true
-		completed(index, out[index])
-	}
-	defer func() {
-		for i := range out {
-			publish(i, false)
-		}
-	}()
 	if len(reads) == 0 {
 		return out
 	}
@@ -465,7 +519,7 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		keys[i] = key
 		if err != nil {
 			out[i].Err = err
-			publish(i, false)
+			publishSendPermissionFact(out, published, completed, i, false)
 		} else {
 			pending = append(pending, i)
 		}
@@ -501,17 +555,22 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 			}
 			break
 		}
-		routed := sc.routed[:0]
+		var routed []routedSendPermissionRead
+		if cap(sc.routed) >= len(pending) {
+			routed = sc.routed[:0]
+		} else {
+			routed = make([]routedSendPermissionRead, 0, len(pending))
+		}
 		for j, i := range pending {
 			r := routes[j]
 			if r.Err != nil {
 				out[i].Err = r.Err
-				publish(i, attempt == 0)
+				publishSendPermissionFact(out, published, completed, i, attempt == 0)
 				continue
 			}
 			if r.Fence.SlotID == 0 || r.Fence.LeaderNodeID == 0 {
 				out[i].Err = ErrReadStaleRoute
-				publish(i, attempt == 0)
+				publishSendPermissionFact(out, published, completed, i, attempt == 0)
 				continue
 			}
 			routed = append(routed, routedSendPermissionRead{
@@ -530,7 +589,12 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 			})
 		}
 		envelopes := sc.envelopes[:0]
-		readsSlab := sc.readsSlab[:0]
+		var readsSlab []sendPermissionRead
+		if cap(sc.readsSlab) >= len(routed) {
+			readsSlab = sc.readsSlab[:0]
+		} else {
+			readsSlab = make([]sendPermissionRead, 0, len(routed))
+		}
 		groupsSlab := sc.groupsSlab[:0]
 		var (
 			curGroupStart int
@@ -563,7 +627,7 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 				cost := 2*estimateSendPermissionReadJSONBytes(read) + 1024
 				if cost > sendPermissionMaxBytes/2 {
 					out[read.Index].Err = metadb.ErrInvalidArgument
-					publish(read.Index, false)
+					publishSendPermissionFact(out, published, completed, read.Index, false)
 					continue
 				}
 				if estimated+cost > sendPermissionMaxBytes/2 {
@@ -589,46 +653,14 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		sc.readsSlab = readsSlab
 		sc.groupsSlab = groupsSlab
 		s.permissionStage("route", "ok", routeStarted)
-		runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(envelopes), func(i int) {
-			q := envelopes[i]
-			replyScratch := borrowSendPermReplyDecodeScratch()
-			defer releaseSendPermReplyDecodeScratch(replyScratch)
-			reply, err := s.callSendPermissionInto(ctx, q, replyScratch)
-			if err == nil {
-				err = validateSendPermissionReply(q, reply)
-			}
-			if err != nil {
-				for _, g := range q.Groups {
-					for _, r := range g.Reads {
-						out[r.Index].Err = err
-						publish(r.Index, attempt == 0)
-					}
-				}
-				return
-			}
-			for j, g := range reply.Groups {
-				var groupErr error
-				switch g.Status {
-				case "ok":
-				case "stale_route":
-					groupErr = ErrReadStaleRoute
-				case "busy":
-					groupErr = ErrPermissionBusy
-				default:
-					groupErr = errNoLeader
-				}
-				for k, r := range q.Groups[j].Reads {
-					if groupErr != nil {
-						out[r.Index].Err = groupErr
-						publish(r.Index, attempt == 0)
-						continue
-					}
-					fact := g.Results[k].Fact
-					out[r.Index] = PermissionMetadataReadResult{PersonDirectoryFence: fact.PersonDirectoryFence, Channel: fact.Channel, AgentMember: fact.AgentMember, Found: fact.Found, Value: fact.Value, UserPolicy: fact.UserPolicy}
-					publish(r.Index, false)
-				}
-			}
-		})
+		if len(envelopes) == 1 {
+			s.executeSendPermissionEnvelope(ctx, envelopes[0], out, published, completed, attempt == 0)
+		} else if len(envelopes) > 1 {
+			allowRetry := attempt == 0
+			runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(envelopes), func(i int) {
+				s.executeSendPermissionEnvelope(ctx, envelopes[i], out, published, completed, allowRetry)
+			})
+		}
 		retry := pending[:0]
 		for _, i := range pending {
 			if errors.Is(out[i].Err, ErrReadStaleRoute) {
@@ -686,7 +718,7 @@ func (s *Store) callSendPermission(ctx context.Context, q sendPermissionRequest)
 func (s *Store) callSendPermissionInto(ctx context.Context, q sendPermissionRequest, scratch *sendPermReplyDecodeScratch) (reply sendPermissionReply, err error) {
 	if s.cluster.IsLocal(multiraft.NodeID(q.Groups[0].Fence.LeaderNodeID)) {
 		s.permissionCount("local_envelopes", 1)
-		return s.serveSendPermissions(ctx, q)
+		return s.serveSendPermissionsInto(ctx, q, scratch)
 	}
 	started := s.permissionStart()
 	var attempts sendtrace.PermissionAttempts
@@ -782,7 +814,9 @@ func (s *Store) handleSendPermissionRPC(ctx context.Context, raw []byte) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	r, err := s.serveAdmittedSendPermissions(ctx, q)
+	replyScratch := borrowSendPermReplyDecodeScratch()
+	defer releaseSendPermReplyDecodeScratch(replyScratch)
+	r, err := s.serveAdmittedSendPermissionsInto(ctx, q, replyScratch)
 	if err != nil {
 		return nil, err
 	}
@@ -820,7 +854,9 @@ func (s *Store) handleSendPermissionRPCOwned(ctx context.Context, raw []byte) (t
 	if err != nil {
 		return transport.EncodedRPCResponse{}, nil, err
 	}
-	r, err := s.serveAdmittedSendPermissions(ctx, q)
+	replyScratch := borrowSendPermReplyDecodeScratch()
+	defer releaseSendPermReplyDecodeScratch(replyScratch)
+	r, err := s.serveAdmittedSendPermissionsInto(ctx, q, replyScratch)
 	if err != nil {
 		return transport.EncodedRPCResponse{}, nil, err
 	}
@@ -975,14 +1011,22 @@ func (s *Store) releaseSendPermissionPermitLocked() {
 }
 
 func (s *Store) serveSendPermissions(ctx context.Context, q sendPermissionRequest) (sendPermissionReply, error) {
+	return s.serveSendPermissionsInto(ctx, q, nil)
+}
+
+func (s *Store) serveSendPermissionsInto(ctx context.Context, q sendPermissionRequest, replyScratch *sendPermReplyDecodeScratch) (sendPermissionReply, error) {
 	if err := s.acquireSendPermissionEnvelopePermit(ctx, 0); err != nil {
 		return sendPermissionReply{}, err
 	}
 	defer s.releaseSendPermissionEnvelope()
-	return s.serveAdmittedSendPermissions(ctx, q)
+	return s.serveAdmittedSendPermissionsInto(ctx, q, replyScratch)
 }
 
 func (s *Store) serveAdmittedSendPermissions(ctx context.Context, q sendPermissionRequest) (sendPermissionReply, error) {
+	return s.serveAdmittedSendPermissionsInto(ctx, q, nil)
+}
+
+func (s *Store) serveAdmittedSendPermissionsInto(ctx context.Context, q sendPermissionRequest, replyScratch *sendPermReplyDecodeScratch) (sendPermissionReply, error) {
 	authority := rpctrace.Begin(ctx, rpctrace.StagePermissionAuthority)
 	result := rpctrace.ResultError
 	defer func() {
@@ -1020,14 +1064,31 @@ func (s *Store) serveAdmittedSendPermissions(ctx context.Context, q sendPermissi
 			}
 		}
 	}
-	out.Groups = make([]sendPermissionGroupReply, len(q.Groups))
+	if replyScratch != nil && cap(replyScratch.groups) >= len(q.Groups) {
+		out.Groups = replyScratch.groups[:len(q.Groups)]
+		clear(out.Groups)
+		replyScratch.groups = out.Groups
+	} else {
+		out.Groups = make([]sendPermissionGroupReply, len(q.Groups))
+		if replyScratch != nil {
+			replyScratch.groups = out.Groups
+		}
+	}
 	s.permissionCount("slot_groups", len(q.Groups))
 	if len(q.Groups) == 1 {
-		out.Groups[0] = s.readSendPermissionSlot(ctx, q.Groups[0])
+		var valuesDst []sendPermissionValue
+		if replyScratch != nil {
+			valuesDst = replyScratch.values[:0]
+		}
+		var usedValues []sendPermissionValue
+		out.Groups[0], usedValues = s.readSendPermissionSlotInto(ctx, q.Groups[0], valuesDst)
+		if replyScratch != nil && usedValues != nil {
+			replyScratch.values = usedValues
+		}
 	} else if batchReader, ok := s.cluster.(interface {
 		ReadSlotBarriers(context.Context, []multiraft.SlotID) []error
 	}); ok {
-		s.serveAdmittedSendPermissionsBatched(ctx, q, out.Groups, total, batchReader)
+		s.serveAdmittedSendPermissionsBatchedInto(ctx, q, out.Groups, total, batchReader, replyScratch)
 	} else {
 		runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(q.Groups), func(i int) { out.Groups[i] = s.readSendPermissionSlot(ctx, q.Groups[i]) })
 	}
@@ -1043,11 +1104,11 @@ func (s *Store) serveAdmittedSendPermissions(ctx context.Context, q sendPermissi
 	return out, nil
 }
 
-// serveAdmittedSendPermissionsBatched preserves every per-Slot authority,
+// serveAdmittedSendPermissionsBatchedInto preserves every per-Slot authority,
 // fresh ReadIndex/apply barrier, local-epoch ABA fence, and failure-isolation
 // contract while coalescing multi-Slot heartbeats into one ReadSlotBarriers
 // call and sharing one Pebble snapshot across barrier-passed local Slots.
-func (s *Store) serveAdmittedSendPermissionsBatched(
+func (s *Store) serveAdmittedSendPermissionsBatchedInto(
 	ctx context.Context,
 	q sendPermissionRequest,
 	outGroups []sendPermissionGroupReply,
@@ -1055,6 +1116,7 @@ func (s *Store) serveAdmittedSendPermissionsBatched(
 	batchReader interface {
 		ReadSlotBarriers(context.Context, []multiraft.SlotID) []error
 	},
+	replyScratch *sendPermReplyDecodeScratch,
 ) {
 	for gi := range q.Groups {
 		outGroups[gi] = sendPermissionGroupReply{Fence: q.Groups[gi].Fence, Status: "unavailable"}
@@ -1227,7 +1289,12 @@ func (s *Store) serveAdmittedSendPermissionsBatched(
 		}
 		return
 	}
-	resultsSlab := make([]sendPermissionValue, 0, readyTotal)
+	var resultsSlab []sendPermissionValue
+	if replyScratch != nil && cap(replyScratch.values) >= readyTotal {
+		resultsSlab = replyScratch.values[:0]
+	} else {
+		resultsSlab = make([]sendPermissionValue, 0, readyTotal)
+	}
 	for _, item := range ready {
 		gi := item.groupIndex
 		g := q.Groups[gi]
@@ -1251,6 +1318,9 @@ func (s *Store) serveAdmittedSendPermissionsBatched(
 		end := len(resultsSlab)
 		outGroups[gi].Status = "ok"
 		outGroups[gi].Results = resultsSlab[start:end:end]
+	}
+	if replyScratch != nil {
+		replyScratch.values = resultsSlab
 	}
 }
 
@@ -1304,22 +1374,27 @@ func jsonEscapedStringLen(s string) int {
 	return n
 }
 func (s *Store) readSendPermissionSlot(ctx context.Context, g sendPermissionGroup) sendPermissionGroupReply {
+	out, _ := s.readSendPermissionSlotInto(ctx, g, nil)
+	return out
+}
+
+func (s *Store) readSendPermissionSlotInto(ctx context.Context, g sendPermissionGroup, valuesDst []sendPermissionValue) (sendPermissionGroupReply, []sendPermissionValue) {
 	out := sendPermissionGroupReply{Fence: g.Fence, Status: "unavailable"}
 	admission, ok := s.cluster.(interface {
 		AcquireSendPermissionRead(context.Context) (func(), error)
 	})
 	if !ok {
-		return out
+		return out, valuesDst
 	}
 	release, err := admission.AcquireSendPermissionRead(ctx)
 	if err != nil || release == nil {
-		return out
+		return out, valuesDst
 	}
 	defer release()
 
 	router, ok := s.cluster.(sendPermissionRouter)
 	if !ok {
-		return out
+		return out, valuesDst
 	}
 	sc := borrowSendPermServeScratch()
 	defer releaseSendPermServeScratch(sc)
@@ -1338,20 +1413,20 @@ func (s *Store) readSendPermissionSlot(ctx context.Context, g sendPermissionGrou
 	sc.preRoutes = baseline
 	if !s.validSendPermissionRoutes(g, baseline, nil) {
 		out.Status = "stale_route"
-		return out
+		return out, valuesDst
 	}
 	barrier, ok := s.cluster.(interface {
 		ReadSlotBarrier(context.Context, multiraft.SlotID) error
 	})
 	if !ok {
-		return out
+		return out, valuesDst
 	}
 	barrierStarted := s.permissionStart()
 	barrierSpan := rpctrace.Begin(ctx, rpctrace.StagePermissionBarrier)
 	if err := barrier.ReadSlotBarrier(ctx, multiraft.SlotID(g.Fence.SlotID)); err != nil {
 		barrierSpan.End(rpctrace.ResultFor(err))
 		s.permissionStage("barrier", sendPermissionErrorClass(err), barrierStarted)
-		return out
+		return out, valuesDst
 	}
 	barrierSpan.End(rpctrace.ResultOK)
 	s.permissionStage("barrier", "ok", barrierStarted)
@@ -1373,20 +1448,24 @@ func (s *Store) readSendPermissionSlot(ctx context.Context, g sendPermissionGrou
 	snapshotSpan.End(rpctrace.ResultFor(err))
 	s.permissionStage("snapshot", sendPermissionErrorClass(err), snapshotStarted)
 	if err != nil {
-		return out
+		return out, valuesDst
 	}
 	postRoutes := routeSendPermissionsInto(router, sc.postRoutes[:0], keys)
 	sc.postRoutes = postRoutes
 	if !s.validSendPermissionRoutes(g, postRoutes, baseline) {
 		out.Status = "stale_route"
-		return out
+		return out, valuesDst
 	}
 	out.Status = "ok"
-	out.Results = make([]sendPermissionValue, len(facts))
+	if cap(valuesDst) >= len(facts) {
+		out.Results = valuesDst[:len(facts)]
+	} else {
+		out.Results = make([]sendPermissionValue, len(facts))
+	}
 	for i, f := range facts {
 		out.Results[i] = sendPermissionValue{Index: g.Reads[i].Index, Kind: g.Reads[i].Read.Kind, Fact: f}
 	}
-	return out
+	return out, out.Results
 }
 
 func (s *Store) validSendPermissionRoutes(g sendPermissionGroup, routes, baseline []SendPermissionRoute) bool {

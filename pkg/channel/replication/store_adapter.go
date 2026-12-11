@@ -316,6 +316,14 @@ func releaseStoreSyncScratch(s *storeSyncScratch) {
 	storeSyncScratchPool.Put(s)
 }
 
+func (a *storeAdapter) supportsBorrowedSyncPayloads() bool {
+	if a == nil || a.cfg.Factory == nil {
+		return false
+	}
+	capable, ok := a.cfg.Factory.(interface{ SupportsBorrowedSyncPayloads() bool })
+	return ok && capable.SupportsBorrowedSyncPayloads()
+}
+
 func (a *storeAdapter) Sync(ctx context.Context, mutations []Mutation) []MutationResult {
 	return a.SyncInto(ctx, mutations, nil)
 }

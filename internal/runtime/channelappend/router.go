@@ -848,8 +848,12 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 // forwardBatch releases an unresponsive leader without canceling caller-owned
 // work. Only persistent, keyed sends can safely retry an ambiguous RPC outcome.
 func (r *Router) forwardBatch(ctx context.Context, target AuthorityTarget, items []SendBatchItem) []SendBatchItemResult {
-	attempt, cancel := context.WithTimeout(ctx, r.forwardTimeout)
-	defer cancel()
+	attempt := ctx
+	if cur, ok := ctx.Deadline(); !ok || time.Now().Add(r.forwardTimeout).Before(cur) {
+		var cancel context.CancelFunc
+		attempt, cancel = context.WithTimeout(ctx, r.forwardTimeout)
+		defer cancel()
+	}
 	results := r.remote.ForwardSendBatch(attempt, target, items)
 	if len(results) != len(items) || attempt.Err() == nil {
 		return results

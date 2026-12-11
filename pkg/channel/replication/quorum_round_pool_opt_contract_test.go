@@ -252,9 +252,9 @@ func TestQuorumRoundAndLocalDispatchPoolFailureModes(t *testing.T) {
 			MaxTargetFlight:      8,
 			MaxBatchItems:        16,
 			MaxBatchBytes:        1 << 20,
-			MaxQueuedItems:       128,
+			MaxQueuedItems:       256,
 			MaxQueuedBytes:       4 << 20,
-			MaxTargetQueuedItems: 96,
+			MaxTargetQueuedItems: 192,
 			MaxTargetQueuedBytes: 3 << 20,
 		})
 		require.NoError(t, err)

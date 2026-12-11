@@ -81,6 +81,17 @@ func NewExchangeServer(cfg ExchangeServerConfig) (*ExchangeServer, error) {
 	return &ExchangeServer{cfg: cfg}, nil
 }
 
+// SupportsBorrowedPayload reports whether this server's underlying ReplicaStore
+// synchronously consumes record payloads and record slices without retaining
+// references after HandleInto returns.
+func (s *ExchangeServer) SupportsBorrowedPayload() bool {
+	if s == nil || s.cfg.Store == nil {
+		return false
+	}
+	capable, ok := s.cfg.Store.(interface{ supportsBorrowedSyncPayloads() bool })
+	return ok && capable.supportsBorrowedSyncPayloads()
+}
+
 // Handle validates and synchronously applies one bounded data-bearing batch.
 func (s *ExchangeServer) Handle(ctx context.Context, from ch.NodeID, batch ExchangeBatch) (ExchangeBatchResult, error) {
 	return s.HandleInto(ctx, from, batch, nil)
