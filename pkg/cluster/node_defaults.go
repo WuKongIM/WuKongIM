@@ -16,8 +16,14 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/routing"
 	messagedb "github.com/WuKongIM/WuKongIM/pkg/db/message"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	metafsm "github.com/WuKongIM/WuKongIM/pkg/slot/fsm"
 	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
+)
+
+var (
+	clusterChannelKeySlicePool        = readpool.NewSlicePool[metadb.ChannelKey](256)
+	clusterRuntimeMetaResultSlicePool = readpool.NewSlicePool[channels.RuntimeMetaReadResult](256)
 )
 
 func (n *Node) ensureDefaultRuntime() (bool, error) {
@@ -448,7 +454,7 @@ func (s defaultChannelRuntimeMetaStore) BatchGetChannelRuntimeMetas(ctx context.
 	if err != nil {
 		return nil, err
 	}
-	results := make([]channels.RuntimeMetaReadResult, len(keys))
+	results := clusterRuntimeMetaResultSlicePool.MakeLen(readpool.FromContext(ctx), len(keys))
 	for i, key := range keys {
 		meta, ok := metas[key]
 		if !ok {
@@ -489,7 +495,7 @@ func (s defaultChannelRuntimeMetaStore) BatchResolveChannelReadMetas(ctx context
 	if len(out) < len(ids) {
 		return fmt.Errorf("%w: aligned runtime metadata batch", channelruntime.ErrInvalidConfig)
 	}
-	keys := make([]metadb.ChannelKey, len(ids))
+	keys := clusterChannelKeySlicePool.MakeLen(readpool.FromContext(ctx), len(ids))
 	for i, id := range ids {
 		keys[i] = metadb.ChannelKey{ChannelID: id.ID, ChannelType: int64(id.Type)}
 	}
@@ -538,7 +544,7 @@ func (s defaultChannelRuntimeMetaStore) batchReadChannelRuntimeMetas(ctx context
 	if err != nil {
 		return nil, err
 	}
-	results := make([]channels.RuntimeMetaReadResult, len(keys))
+	results := clusterRuntimeMetaResultSlicePool.MakeLen(readpool.FromContext(ctx), len(keys))
 	for i, key := range keys {
 		if reads[i].Err != nil {
 			results[i].Err = reads[i].Err

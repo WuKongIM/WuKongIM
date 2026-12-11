@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
 const (
@@ -47,12 +48,55 @@ func callAuthoritativeRPC[T authoritativeRPCResponse](
 	return callAuthoritativeRPCWithStatuses(ctx, s, slotID, serviceID, payload, decode, defaultAuthoritativeRPCStatuses)
 }
 
+func callAuthoritativeRPCOwnedBuffer[T authoritativeRPCResponse](
+	ctx context.Context,
+	s *Store,
+	slotID multiraft.SlotID,
+	serviceID uint8,
+	encode func() (transport.OwnedBuffer, error),
+	decode func([]byte) (T, error),
+) (T, error) {
+	return callAuthoritativeRPCOwnedBufferWithStatuses(ctx, s, slotID, serviceID, encode, decode, defaultAuthoritativeRPCStatuses)
+}
+
 func callAuthoritativeRPCWithStatuses[T authoritativeRPCResponse](
 	ctx context.Context,
 	s *Store,
 	slotID multiraft.SlotID,
 	serviceID uint8,
 	payload []byte,
+	decode func([]byte) (T, error),
+	acceptedStatuses map[string]struct{},
+) (T, error) {
+	return callAuthoritativeRPCDispatch(ctx, s, slotID, serviceID, func(peer multiraft.NodeID) (transport.OwnedBuffer, error) {
+		return callSlotRPCServiceOwned(ctx, s.cluster, peer, slotID, serviceID, payload)
+	}, decode, acceptedStatuses)
+}
+
+func callAuthoritativeRPCOwnedBufferWithStatuses[T authoritativeRPCResponse](
+	ctx context.Context,
+	s *Store,
+	slotID multiraft.SlotID,
+	serviceID uint8,
+	encode func() (transport.OwnedBuffer, error),
+	decode func([]byte) (T, error),
+	acceptedStatuses map[string]struct{},
+) (T, error) {
+	return callAuthoritativeRPCDispatch(ctx, s, slotID, serviceID, func(peer multiraft.NodeID) (transport.OwnedBuffer, error) {
+		reqBuf, err := encode()
+		if err != nil {
+			return transport.OwnedBuffer{}, err
+		}
+		return callSlotRPCServiceOwnedBuffer(ctx, s.cluster, peer, slotID, serviceID, reqBuf)
+	}, decode, acceptedStatuses)
+}
+
+func callAuthoritativeRPCDispatch[T authoritativeRPCResponse](
+	ctx context.Context,
+	s *Store,
+	slotID multiraft.SlotID,
+	serviceID uint8,
+	invoke func(peer multiraft.NodeID) (transport.OwnedBuffer, error),
 	decode func([]byte) (T, error),
 	acceptedStatuses map[string]struct{},
 ) (T, error) {
@@ -67,8 +111,47 @@ func callAuthoritativeRPCWithStatuses[T authoritativeRPCResponse](
 		return zero, errSlotNotFound
 	}
 
-	tried := make(map[multiraft.NodeID]struct{}, len(peers))
-	candidates := append([]multiraft.NodeID(nil), peers...)
+	var (
+		candBuf   [8]multiraft.NodeID
+		triedBuf  [8]multiraft.NodeID
+		triedList = triedBuf[:0]
+		triedMap  map[multiraft.NodeID]struct{}
+	)
+	candidates := candBuf[:0]
+	if len(peers) > len(candBuf) {
+		candidates = make([]multiraft.NodeID, 0, len(peers))
+		triedMap = make(map[multiraft.NodeID]struct{}, len(peers))
+	}
+	candidates = append(candidates, peers...)
+
+	hasTried := func(id multiraft.NodeID) bool {
+		if triedMap != nil {
+			_, ok := triedMap[id]
+			return ok
+		}
+		for _, seen := range triedList {
+			if seen == id {
+				return true
+			}
+		}
+		return false
+	}
+	markTried := func(id multiraft.NodeID) {
+		if triedMap != nil {
+			triedMap[id] = struct{}{}
+			return
+		}
+		if len(triedList) < cap(triedList) {
+			triedList = append(triedList, id)
+			return
+		}
+		triedMap = make(map[multiraft.NodeID]struct{}, len(triedList)+4)
+		for _, seen := range triedList {
+			triedMap[seen] = struct{}{}
+		}
+		triedMap[id] = struct{}{}
+	}
+
 	// Prefer the observed leader so an unavailable earlier peer cannot consume
 	// the request deadline before the authoritative node is attempted.
 	var preferredLeader multiraft.NodeID
@@ -87,12 +170,12 @@ func callAuthoritativeRPCWithStatuses[T authoritativeRPCResponse](
 	for len(candidates) > 0 {
 		peer := candidates[0]
 		candidates = candidates[1:]
-		if _, ok := tried[peer]; ok {
+		if hasTried(peer) {
 			continue
 		}
-		tried[peer] = struct{}{}
+		markTried(peer)
 
-		respBuf, err := callSlotRPCServiceOwned(ctx, s.cluster, peer, slotID, serviceID, payload)
+		respBuf, err := invoke(peer)
 		if err != nil {
 			if isReadStaleRoute(err) {
 				if peer == preferredLeader {
@@ -121,8 +204,10 @@ func callAuthoritativeRPCWithStatuses[T authoritativeRPCResponse](
 			return zero, fmt.Errorf("metastore: unexpected rpc status %q", resp.rpcStatus())
 		case rpcStatusNotLeader:
 			if leaderID := multiraft.NodeID(resp.rpcLeaderID()); leaderID != 0 {
-				if _, ok := tried[leaderID]; !ok {
-					candidates = append([]multiraft.NodeID{leaderID}, candidates...)
+				if !hasTried(leaderID) {
+					candidates = append(candidates, 0)
+					copy(candidates[1:], candidates[:len(candidates)-1])
+					candidates[0] = leaderID
 				}
 				continue
 			}

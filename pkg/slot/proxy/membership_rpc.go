@@ -122,12 +122,10 @@ func (s *Store) ListUserCMDChannelMembershipPage(ctx context.Context, uid string
 }
 
 func (s *Store) callMembershipRPC(ctx context.Context, slotID multiraft.SlotID, req membershipRPCRequest) (membershipRPCResponse, error) {
-	payload, err := encodeMembershipRPCRequest(req)
-	if err != nil {
-		return membershipRPCResponse{}, err
-	}
 	lease := readpool.FromContext(ctx)
-	return callAuthoritativeRPC(ctx, s, slotID, membershipRPCServiceID, payload, func(body []byte) (membershipRPCResponse, error) {
+	return callAuthoritativeRPCOwnedBuffer(ctx, s, slotID, membershipRPCServiceID, func() (transport.OwnedBuffer, error) {
+		return encodeMembershipRPCRequestOwned(req)
+	}, func(body []byte) (membershipRPCResponse, error) {
 		return decodeMembershipRPCResponseWithHintLease(body, req.UID, lease)
 	})
 }
@@ -153,7 +151,7 @@ func (s *Store) handleMembershipRPCOwned(ctx context.Context, body []byte) (tran
 }
 
 func (s *Store) executeMembershipRPC(ctx context.Context, body []byte) (membershipRPCResponse, error) {
-	req, err := decodeMembershipRPCRequest(body)
+	req, err := decodeMembershipRPCRequestWithLease(body, readpool.FromContext(ctx))
 	if err != nil {
 		return membershipRPCResponse{}, err
 	}
@@ -209,16 +207,19 @@ func (s *Store) executeMembershipRPC(ctx context.Context, body []byte) (membersh
 	}
 }
 
-func encodeMembershipRPCRequest(req membershipRPCRequest) ([]byte, error) {
-	op, err := membershipRPCOpID(req.Op)
-	if err != nil {
-		return nil, err
-	}
+func estimateMembershipRPCRequestSize(req membershipRPCRequest) int {
 	est := len(membershipRPCRequestMagic) + len(req.UID) + len(req.ChannelID) + 64
 	if req.Op == membershipRPCGetBatch {
 		est += len(req.Keys) * 28
 	}
-	dst := make([]byte, 0, est)
+	return est
+}
+
+func appendMembershipRPCRequest(dst []byte, req membershipRPCRequest) ([]byte, error) {
+	op, err := membershipRPCOpID(req.Op)
+	if err != nil {
+		return nil, err
+	}
 	dst = append(dst, membershipRPCRequestMagic[:]...)
 	dst = append(dst, op)
 	dst = runtimeMetaAppendUvarint(dst, req.SlotID)
@@ -241,7 +242,26 @@ func encodeMembershipRPCRequest(req membershipRPCRequest) ([]byte, error) {
 	return dst, nil
 }
 
+func encodeMembershipRPCRequest(req membershipRPCRequest) ([]byte, error) {
+	dst := make([]byte, 0, estimateMembershipRPCRequestSize(req))
+	return appendMembershipRPCRequest(dst, req)
+}
+
+func encodeMembershipRPCRequestOwned(req membershipRPCRequest) (transport.OwnedBuffer, error) {
+	rb, dst := transport.AcquireRPCRequestBuffer(estimateMembershipRPCRequestSize(req))
+	encoded, err := appendMembershipRPCRequest(dst, req)
+	if err != nil {
+		rb.Release()
+		return transport.OwnedBuffer{}, err
+	}
+	return rb.Finalize(encoded), nil
+}
+
 func decodeMembershipRPCRequest(body []byte) (membershipRPCRequest, error) {
+	return decodeMembershipRPCRequestWithLease(body, nil)
+}
+
+func decodeMembershipRPCRequestWithLease(body []byte, lease *readpool.Lease) (membershipRPCRequest, error) {
 	if !runtimeMetaHasMagic(body, membershipRPCRequestMagic[:]) {
 		return membershipRPCRequest{}, fmt.Errorf("metastore: invalid membership request codec")
 	}
@@ -284,7 +304,7 @@ func decodeMembershipRPCRequest(body []byte) (membershipRPCRequest, error) {
 		if count == 0 || count > MembershipReadBatchMaxKeys {
 			return membershipRPCRequest{}, fmt.Errorf("metastore: invalid membership batch count %d", count)
 		}
-		req.Keys = make([]metadb.ChannelKey, int(count))
+		req.Keys = channelKeySlicePool.MakeLen(lease, int(count))
 		var (
 			patchStack    [64]wireStringPatch
 			patches       = patchStack[:0]
