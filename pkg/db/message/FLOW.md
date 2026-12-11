@@ -37,7 +37,7 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
    reverse fallback on gaps or byte cutoffs. A single-row bounded read first uses
    the exact durable sequence when supplied; a missing row retains predecessor
    scanning, while corruption/I/O errors fail immediately. Unresolved/max bounds
-   keep the range scan; reads never materialize full history, and synchronous leased callers may borrow request-scoped `readpool` payload slabs.
+   keep the range scan; reads never materialize full history, batch/deferred reads pack `ClientMsgNo` and unmatched `FromUID` into bounded 4 KiB string chunks, and synchronous leased callers may borrow request-scoped `readpool` payload slabs and message slices.
    Catalog pages follow encoded key order; skip only the exact cursor key.
    Remote client-number lookups additionally cap inspected index entries and
    payload bytes, failing explicitly rather than returning partial matches.

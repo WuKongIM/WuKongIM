@@ -3,6 +3,15 @@ package message
 import (
 	"context"
 	"time"
+
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
+)
+
+var (
+	pageReadResultSlicePool = readpool.NewSlicePool[ChannelMessageReadResult](256)
+	pageScanStateSlicePool  = readpool.NewSlicePool[messagePageScan](256)
+	pageScanQuerySlicePool  = readpool.NewSlicePool[MessageScanQuery](256)
+	pageIntIndexSlicePool   = readpool.NewSlicePool[int](256)
 )
 
 const (
@@ -114,7 +123,8 @@ func (r *PageReader) SyncMessagesBatch(ctx context.Context, queries []ChannelMes
 		ctx, cancel = context.WithTimeout(ctx, messagePageScanTimeout)
 		defer cancel()
 	}
-	results := make([]ChannelMessageReadResult, len(queries))
+	lease := readpool.FromContext(ctx)
+	results := pageReadResultSlicePool.MakeLen(lease, len(queries))
 	var (
 		statesBuf  [1]messagePageScan
 		pendingBuf [1]int
@@ -125,8 +135,8 @@ func (r *PageReader) SyncMessagesBatch(ctx context.Context, queries []ChannelMes
 		states = statesBuf[:len(queries)]
 		pending = pendingBuf[:len(queries)]
 	} else {
-		states = make([]messagePageScan, len(queries))
-		pending = make([]int, len(queries))
+		states = pageScanStateSlicePool.MakeLen(lease, len(queries))
+		pending = pageIntIndexSlicePool.MakeLen(lease, len(queries))
 	}
 	for i, q := range queries {
 		states[i].plan = planMessagePage(q)
@@ -147,7 +157,7 @@ func (r *PageReader) SyncMessagesBatch(ctx context.Context, queries []ChannelMes
 			single[0] = states[pending[0]].next
 			reads = single[:]
 		} else {
-			reads = make([]MessageScanQuery, len(pending))
+			reads = pageScanQuerySlicePool.MakeLen(lease, len(pending))
 			for i, index := range pending {
 				reads[i] = states[index].next
 			}

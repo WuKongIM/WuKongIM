@@ -11,6 +11,7 @@ import (
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/routing"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
 
 const (
@@ -124,7 +125,8 @@ func (s *SlotMetaSource) ResolveChannelReadMetas(ctx context.Context, ids []ch.C
 }
 
 func (s *SlotMetaSource) resolveChannelMetasMode(ctx context.Context, ids []ch.ChannelID, readOnlyRoute bool) []ChannelMetaResult {
-	resolved := make([]ChannelMetaResult, len(ids))
+	lease := readpool.FromContext(ctx)
+	resolved := channelMetaResultSlicePool.MakeLen(lease, len(ids))
 	if len(ids) == 0 {
 		return resolved
 	}
@@ -149,7 +151,7 @@ func (s *SlotMetaSource) resolveChannelMetasMode(ctx context.Context, ids []ch.C
 		}
 		return resolved
 	}
-	keys := make([]metadb.ChannelKey, len(ids))
+	keys := metaChannelKeySlicePool.MakeLen(lease, len(ids))
 	for i, id := range ids {
 		keys[i] = metadb.ChannelKey{ChannelID: id.ID, ChannelType: int64(id.Type)}
 	}

@@ -6,7 +6,25 @@ import (
 	"time"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
+
+var (
+	conversationSlicePool       = readpool.NewSlicePool[Conversation](256)
+	legacyConversationSlicePool = readpool.NewSlicePool[LegacyConversation](256)
+	legacyMessageQuerySlicePool = readpool.NewSlicePool[LegacyMessageQuery](256)
+)
+
+func noopCancel() {}
+
+func withBoundedTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok && !deadline.After(time.Now().Add(timeout)) {
+			return ctx, noopCancel
+		}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
 
 const (
 	defaultListLimit       = 50
@@ -142,7 +160,7 @@ func (a *App) List(ctx context.Context, req ListRequest) (ListResult, error) {
 	default:
 		return ListResult{}, ErrListBusy
 	}
-	ctx, cancel := context.WithTimeout(ctx, listReadTimeout)
+	ctx, cancel := withBoundedTimeout(ctx, listReadTimeout)
 	defer cancel()
 	return a.listMembershipDirectory(ctx, req)
 }
@@ -158,7 +176,7 @@ func (a *App) listMembershipDirectory(ctx context.Context, req ListRequest) (Lis
 	}
 	result := ListResult{
 		ScannedCandidates: len(rows),
-		Items:             make([]Conversation, 0, len(rows)),
+		Items:             conversationSlicePool.MakeCap(readpool.FromContext(ctx), len(rows)),
 		Deletes:           make([]ConversationKey, 0),
 		Done:              done,
 		HasMore:           !done,

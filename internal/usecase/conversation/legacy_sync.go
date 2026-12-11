@@ -8,6 +8,7 @@ import (
 	"time"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
 
 var (
@@ -260,8 +261,9 @@ func (a *App) SyncLegacy(ctx context.Context, req LegacySyncRequest) (LegacySync
 	default:
 		return LegacySyncResult{}, ErrListBusy
 	}
-	ctx, cancel := context.WithTimeout(ctx, listReadTimeout)
+	ctx, cancel := withBoundedTimeout(ctx, listReadTimeout)
 	defer cancel()
+	lease := readpool.FromContext(ctx)
 	items, err := a.listLegacyConversationCandidates(ctx, uid, legacyConversationPrefixLimit(req.Page, req.PageSize))
 	if err != nil {
 		return LegacySyncResult{}, err
@@ -274,9 +276,9 @@ func (a *App) SyncLegacy(ctx context.Context, req LegacySyncRequest) (LegacySync
 	if unfiltered {
 		selected = items
 	} else {
-		selected = make([]Conversation, 0, len(items))
+		selected = conversationSlicePool.MakeCap(lease, len(items))
 	}
-	queries := make([]LegacyMessageQuery, 0, len(items))
+	queries := legacyMessageQuerySlicePool.MakeCap(lease, len(items))
 	for i := range items {
 		item := &items[i]
 		var (
@@ -368,7 +370,7 @@ func (a *App) SyncLegacy(ctx context.Context, req LegacySyncRequest) (LegacySync
 	if len(readResults) != len(selected) {
 		return LegacySyncResult{}, ErrLegacyMessageResultMismatch
 	}
-	result.Items = make([]LegacyConversation, 0, len(selected))
+	result.Items = legacyConversationSlicePool.MakeCap(lease, len(selected))
 	for index, item := range selected {
 		readResult := readResults[index]
 		if readResult.ChannelID != item.ChannelID || int64(readResult.ChannelType) != item.ChannelType {
@@ -486,10 +488,13 @@ func (a *App) listLegacyConversationCandidates(ctx context.Context, uid string, 
 			})
 		}
 	}
+	lease := readpool.FromContext(ctx)
 	var items []Conversation
 	for offset := 0; offset < len(rows) && len(items) < target; {
 		limit := min(maxListLimit, len(rows)-offset, target-len(items))
-		page, err := a.hydrateMembershipDirectory(ctx, uid, rows[offset:offset+limit], ListResult{})
+		page, err := a.hydrateMembershipDirectory(ctx, uid, rows[offset:offset+limit], ListResult{
+			Items: conversationSlicePool.MakeCap(lease, limit),
+		})
 		if err != nil {
 			return nil, err
 		}

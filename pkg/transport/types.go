@@ -93,3 +93,46 @@ func (b *RPCResponseBuffer) Release() {
 	b.buf.Release()
 	b.payloadCap = 0
 }
+
+// RPCRequestBuffer owns a pooled transport slab so RPC clients can encode
+// request frames directly into wire memory without an intermediate heap
+// allocation before transferring OwnedBuffer ownership to Client.CallOwned*.
+type RPCRequestBuffer struct {
+	buf        OwnedBuffer
+	payloadCap int
+}
+
+// AcquireRPCRequestBuffer borrows a pooled slab with at least payloadCap bytes
+// and returns the handle along with an empty append target slice backed by it.
+func AcquireRPCRequestBuffer(payloadCap int) (RPCRequestBuffer, []byte) {
+	if payloadCap < 0 {
+		payloadCap = 0
+	}
+	buf := buffer.DefaultSlabPool.Get(payloadCap)
+	raw := buf.Bytes()
+	return RPCRequestBuffer{buf: buf, payloadCap: len(raw)}, raw[:0:len(raw)]
+}
+
+// Finalize converts encoded into an OwnedBuffer. When encoded stayed backed by
+// the borrowed slab without reallocating, it transfers zero-copy slab ownership;
+// otherwise it releases the unused slab and wraps encoded as a plain buffer.
+func (b *RPCRequestBuffer) Finalize(encoded []byte) OwnedBuffer {
+	raw := b.buf.Bytes()
+	if len(raw) == 0 || cap(encoded) != b.payloadCap || len(encoded) > b.payloadCap {
+		b.Release()
+		return core.NewOwnedBuffer(encoded, nil)
+	}
+	if len(encoded) > 0 && &encoded[0] != &raw[0] {
+		b.Release()
+		return core.NewOwnedBuffer(encoded, nil)
+	}
+	framed := b.buf.TakeSlice(0, len(encoded))
+	b.payloadCap = 0
+	return framed
+}
+
+// Release returns the underlying pooled slab if it has not been finalized.
+func (b *RPCRequestBuffer) Release() {
+	b.buf.Release()
+	b.payloadCap = 0
+}

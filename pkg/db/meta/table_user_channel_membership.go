@@ -10,7 +10,10 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/schema"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 )
+
+var userChannelMembershipSlicePool = readpool.NewSlicePool[UserChannelMembership](1024)
 
 const (
 	channelTypeThread int64 = 13
@@ -246,7 +249,7 @@ func (s *Shard) GetUserChannelMemberships(ctx context.Context, uid string, keys 
 	var rowKeyBuf [256]byte
 	rowKey := append(rowKeyBuf[:0], lower...)
 
-	rows := make([]UserChannelMembership, 0, len(keys))
+	rows := userChannelMembershipSlicePool.MakeCap(readpool.FromContext(ctx), len(keys))
 	var (
 		seenTable [512]uint16
 		seenMap   map[ChannelKey]struct{}
@@ -566,13 +569,18 @@ func (s *Shard) ListUserChannelMembershipPage(ctx context.Context, uid string, c
 			_ = rowIter.Close()
 		}
 	}()
-	if limit <= len(idLensStack) {
-		idLens = idLensStack[:0]
-	} else {
-		idLens = make([]uint16, 0, limit)
-	}
+	idLens = idLensStack[:0]
 
-	rows := make([]UserChannelMembership, 0, limit)
+	lease := readpool.FromContext(ctx)
+	initCap := limit
+	if lease != nil {
+		if initCap > 256 {
+			initCap = 256
+		}
+	} else if initCap > 200 {
+		initCap = 200
+	}
+	rows := userChannelMembershipSlicePool.MakeCap(lease, initCap)
 	done := true
 	for ok := iter.First(); ok; ok = iter.Next() {
 		if err := contextErr(ctx); err != nil {
@@ -644,8 +652,8 @@ func (s *Shard) ListUserChannelMembershipPage(ctx context.Context, uid string, c
 		}
 		if len(rows) == 0 {
 			growCap := limit
-			if growCap > 256 {
-				growCap = 256
+			if growCap > 200 {
+				growCap = 64
 			}
 			idBuilder.Grow(growCap * 32)
 		}

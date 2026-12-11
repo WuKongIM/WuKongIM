@@ -10,7 +10,15 @@ import (
 	clusterchannels "github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	"github.com/WuKongIM/WuKongIM/pkg/readpool"
 	"github.com/WuKongIM/WuKongIM/pkg/transport"
+)
+
+var (
+	infraHydrationResultSlicePool = readpool.NewSlicePool[conversationusecase.HydrationResult](256)
+	infraLastMessageSlicePool     = readpool.NewSlicePool[conversationusecase.LastMessage](256)
+	infraChannelIDSlicePool       = readpool.NewSlicePool[channelruntime.ChannelID](256)
+	infraBadgeQuerySlicePool      = readpool.NewSlicePool[clusterchannels.ConversationBadgeQuery](256)
 )
 
 // MembershipConversationNode exposes the UID directory and Channel-leader
@@ -99,15 +107,16 @@ func (s *ConversationStore) HydrateOwnedPersistedConversationHeads(ctx context.C
 }
 
 func (s *ConversationStore) hydrateHeads(ctx context.Context, uid string, memberships []metadb.UserChannelMembership, persisted bool, keepUnread ...uint64) ([]conversationusecase.HydrationResult, error) {
-	results := make([]conversationusecase.HydrationResult, len(memberships))
+	lease := readpool.FromContext(ctx)
+	results := infraHydrationResultSlicePool.MakeLen(lease, len(memberships))
 	if len(memberships) == 0 {
 		return results, nil
 	}
 	if s == nil || s.node == nil {
 		return nil, metadb.ErrNotFound
 	}
-	ids := make([]channelruntime.ChannelID, len(memberships))
-	badges := make([]clusterchannels.ConversationBadgeQuery, len(memberships))
+	ids := infraChannelIDSlicePool.MakeLen(lease, len(memberships))
+	badges := infraBadgeQuerySlicePool.MakeLen(lease, len(memberships))
 	for index, row := range memberships {
 		results[index].Key = conversationusecase.ConversationKey{ChannelID: row.ChannelID, ChannelType: row.ChannelType}
 		if row.ChannelID == "" || row.ChannelType <= 0 || row.ChannelType > 255 {
@@ -159,7 +168,7 @@ func (s *ConversationStore) hydrateHeads(ctx context.Context, uid string, member
 		results[index].CurrentUserLastSendSeq = head.CurrentUserLastSendSeq
 		if head.Found {
 			if lastMessages == nil {
-				lastMessages = make([]conversationusecase.LastMessage, len(heads))
+				lastMessages = infraLastMessageSlicePool.MakeLen(lease, len(heads))
 			}
 			if ownedNode {
 				lastMessages[index] = ownedLastMessageFromChannel(head.Message)

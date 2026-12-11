@@ -87,6 +87,31 @@ func CallOwnedPayloadWithOwnedResponse(ctx context.Context, caller Caller, nodeI
 	return transport.NewOwnedBuffer(resp, nil), nil
 }
 
+// CallOwnedBufferWithOwnedResponse invokes caller with a pooled OwnedBuffer
+// request (transferring ownership on every path) and returns a pooled
+// OwnedBuffer response that callers MUST Release after decode. Plain Caller
+// implementations that do not declare OwnedCaller ownership receive a detached
+// copy before payload is released.
+func CallOwnedBufferWithOwnedResponse(ctx context.Context, caller Caller, nodeID uint64, serviceID uint8, payload transport.OwnedBuffer) (transport.OwnedBuffer, error) {
+	if owned, ok := caller.(OwnedResponseCaller); ok {
+		return owned.CallOwnedResponse(ctx, nodeID, serviceID, payload)
+	}
+	if owned, ok := caller.(OwnedCaller); ok {
+		resp, err := owned.CallOwned(ctx, nodeID, serviceID, payload)
+		if err != nil {
+			return transport.OwnedBuffer{}, err
+		}
+		return transport.NewOwnedBuffer(resp, nil), nil
+	}
+	detached := append([]byte(nil), payload.Bytes()...)
+	payload.Release()
+	resp, err := caller.Call(ctx, nodeID, serviceID, detached)
+	if err != nil {
+		return transport.OwnedBuffer{}, err
+	}
+	return transport.NewOwnedBuffer(resp, nil), nil
+}
+
 // CallShardOwnedPayloadWithOwnedResponse invokes caller on shardKey with owned
 // request bytes and returns a pooled OwnedBuffer response when supported.
 func CallShardOwnedPayloadWithOwnedResponse(ctx context.Context, caller Caller, nodeID uint64, serviceID uint8, shardKey uint64, payload []byte) (transport.OwnedBuffer, error) {
