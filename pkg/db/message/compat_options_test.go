@@ -15,7 +15,7 @@ func TestCommitCoordinatorUsesMeasuredBatchingDefault(t *testing.T) {
 
 func TestMessageEngineOptionsUseLargerMemTable(t *testing.T) {
 	const wantMemTable = 64 << 20
-	const wantCompactionDebtStep = 128 << 20
+	const wantCompactionDebtStep = 512 << 20
 	const wantLBaseMaxBytes = 256 << 20
 	const wantTargetFileSizeBase = 16 << 20
 	const wantFlushSplitBytes = 32 << 20

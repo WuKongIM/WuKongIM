@@ -1328,9 +1328,9 @@ capture_service_metrics() {
   for node in 1 2 3; do
     destination="$METRICS_DIR/node-$node-$phase.prom"
     if [[ "$phase" == before || "$phase" == after ]]; then
-      capture_consistent_service_metric_target "http://127.0.0.1:$(api_port "$node")/metrics" 3 "$destination" &
+      capture_consistent_service_metric_target "http://127.0.0.1:$(api_port "$node")/metrics" 10 "$destination" &
     else
-      capture_metric_target "http://127.0.0.1:$(api_port "$node")/metrics" 3 "$destination" &
+      capture_metric_target "http://127.0.0.1:$(api_port "$node")/metrics" 10 "$destination" &
     fi
     capture_pids+=("$!")
     capture_names+=("node-$node")
@@ -1381,7 +1381,7 @@ capture_product_queue_metrics() {
   observed="$(timeline_observed_at)"
   for node in 1 2 3; do
     destination="$METRICS_DIR/node-$node-$phase.prom"
-    capture_metric_target "http://127.0.0.1:$(api_port "$node")/metrics" 3 "$destination" &
+    capture_metric_target "http://127.0.0.1:$(api_port "$node")/metrics" 10 "$destination" &
     capture_pids+=("$!")
     capture_names+=("node-$node")
   done
