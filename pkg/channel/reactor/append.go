@@ -141,7 +141,7 @@ func newAppendRequest(event Event, admittedAt time.Time) appendRequest {
 		owned := event.MQTTRetirement.Clone()
 		retirement = &owned
 	}
-	return appendRequest{
+	req := appendRequest{
 		mqttAnchor:           anchor,
 		mqttRetirement:       retirement,
 		opID:                 event.OpID,
@@ -149,38 +149,48 @@ func newAppendRequest(event Event, admittedAt time.Time) appendRequest {
 		future:               event.Future,
 		ctx:                  event.Context,
 		enqueuedAt:           admittedAt,
-		records:              appendRecordsFromMessages(event.Append.Messages, admittedAt, event.Append.PayloadsImmutable),
 		commitMode:           normalizedCommitMode(event.Append.CommitMode),
 		mqttSourceActivation: event.MQTTSourceActivation,
+	}
+	if len(event.Append.Messages) == 1 && anchor == nil && retirement == nil {
+		req.inlineRecord[0] = appendRecordFromMessage(event.Append.Messages[0], admittedAt, event.Append.PayloadsImmutable)
+		req.hasInlineRecord = true
+	} else {
+		req.records = appendRecordsFromMessages(event.Append.Messages, admittedAt, event.Append.PayloadsImmutable)
+	}
+	return req
+}
+
+func appendRecordFromMessage(msg ch.Message, admittedAt time.Time, payloadsImmutable bool) ch.Record {
+	serverTimestampMS := msg.ServerTimestampMS
+	if serverTimestampMS == 0 {
+		serverTimestampMS = admittedAt.UnixMilli()
+	}
+	payload := msg.Payload
+	metadata := msg.PublicationMetadata
+	if !payloadsImmutable {
+		payload = append([]byte(nil), msg.Payload...)
+		metadata = append([]byte(nil), metadata...)
+	}
+	return ch.Record{
+		ID:                  msg.MessageID,
+		Setting:             msg.Setting,
+		FromUID:             msg.FromUID,
+		ClientMsgNo:         msg.ClientMsgNo,
+		Payload:             payload,
+		PublicationMetadata: metadata,
+		SizeBytes:           len(msg.Payload) + len(metadata),
+		ServerTimestampMS:   serverTimestampMS,
+		SyncOnce:            msg.SyncOnce,
+		RedDot:              msg.RedDot,
+		Expire:              msg.Expire,
 	}
 }
 
 func appendRecordsFromMessages(messages []ch.Message, admittedAt time.Time, payloadsImmutable bool) []ch.Record {
 	records := make([]ch.Record, len(messages))
 	for i, msg := range messages {
-		serverTimestampMS := msg.ServerTimestampMS
-		if serverTimestampMS == 0 {
-			serverTimestampMS = admittedAt.UnixMilli()
-		}
-		payload := msg.Payload
-		metadata := msg.PublicationMetadata
-		if !payloadsImmutable {
-			payload = append([]byte(nil), msg.Payload...)
-			metadata = append([]byte(nil), metadata...)
-		}
-		records[i] = ch.Record{
-			ID:                  msg.MessageID,
-			Setting:             msg.Setting,
-			FromUID:             msg.FromUID,
-			ClientMsgNo:         msg.ClientMsgNo,
-			Payload:             payload,
-			PublicationMetadata: metadata,
-			SizeBytes:           len(msg.Payload) + len(metadata),
-			ServerTimestampMS:   serverTimestampMS,
-			SyncOnce:            msg.SyncOnce,
-			RedDot:              msg.RedDot,
-			Expire:              msg.Expire,
-		}
+		records[i] = appendRecordFromMessage(msg, admittedAt, payloadsImmutable)
 	}
 	return records
 }
@@ -272,7 +282,7 @@ func (r *Reactor) handleQuorumCommitResult(result worker.Result) {
 	now := time.Now()
 	r.observeAppendStoreCompleted(rc, *batch, now, committed.First, commitErr)
 	oldHW := rc.state.HW
-	decision := rc.state.ApplyQuorumCommitted(committed)
+	decision := rc.state.ApplyQuorumCommittedInto(committed, r.replyScratch[:0])
 	if commitErr == nil {
 		r.markAppendHWAdvanced(rc, oldHW, rc.state.HW, now)
 		r.afterSuccessfulQuorumCommit(rc, now)
@@ -280,6 +290,10 @@ func (r *Reactor) handleQuorumCommitResult(result worker.Result) {
 	observation.End(rpctrace.ResultFor(commitErr))
 	observation = nil
 	r.completeReplies(rc, decision.Replies, nil)
+	clear(decision.Replies)
+	if cap(decision.Replies) <= 64 {
+		r.replyScratch = decision.Replies[:0]
+	}
 	r.finishAppendInflightBatch(rc, commitErr, now)
 }
 

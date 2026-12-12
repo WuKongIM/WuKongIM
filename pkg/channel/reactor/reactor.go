@@ -154,6 +154,8 @@ type Reactor struct {
 	storeCloses *storeCloseTracker
 	// ownsStoreCloses reports that this standalone reactor must seal and wait the tracker.
 	ownsStoreCloses bool
+	// replyScratch reuses Reply slices across hot single-owner quorum commit completions.
+	replyScratch []machine.Reply
 }
 
 type runtimeChannel struct {
@@ -185,7 +187,12 @@ type runtimeChannel struct {
 	appendStoreBlocked bool
 	// appendRetryAt is the earliest time to retry after store worker-pool backpressure.
 	appendRetryAt time.Time
-	// appendCancelContexts tracks admitted append caller contexts across queued, inflight, and post-store states.
+	// singleAppendCancel* stores the common 1-inflight cancel context inline so
+	// single-inflight channels avoid allocating the appendCancelContexts overflow map.
+	hasSingleAppendCancel  bool
+	singleAppendCancelOpID ch.OpID
+	singleAppendCancelCtx  context.Context
+	// appendCancelContexts tracks overflow admitted append caller contexts beyond the inline slot.
 	appendCancelContexts map[ch.OpID]context.Context
 	// appendCancelNudgeNextAt rate-limits cancellation-sweep follower wakeups.
 	appendCancelNudgeNextAt time.Time

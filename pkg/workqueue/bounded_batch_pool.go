@@ -52,7 +52,14 @@ type BoundedBatchPoolConfig[T any] struct {
 	CancelAccepted CancelAcceptedFunc[T]
 	// CancelRunningOnClose cancels the pool runtime context as soon as Close starts.
 	CancelRunningOnClose bool
+	// ReuseBatchSlice opts into bounded pooling of batch item slices across handler
+	// invocations. Callers enabling this must not retain the slice passed to the
+	// handler past return; the pool clears element references before reuse,
+	// including on handler panic or cancellation.
+	ReuseBatchSlice bool
 }
+
+const maxPooledBatchSliceCap = 64
 
 // BoundedBatchPool admits work into a bounded queue and executes adjacent batches on an ants pool.
 type BoundedBatchPool[T any] struct {
@@ -70,6 +77,9 @@ type BoundedBatchPool[T any] struct {
 	closed   atomic.Bool
 	running  atomic.Int64
 	rejected atomic.Int64
+
+	batchSliceMu sync.Mutex
+	batchSlices  [][]T
 
 	admissionMu    sync.RWMutex
 	closeOnce      sync.Once
@@ -257,8 +267,49 @@ func (p *BoundedBatchPool[T]) Close(ctx context.Context) error {
 			)
 		}
 		p.cancel()
+		p.batchSliceMu.Lock()
+		p.batchSlices = nil
+		p.batchSliceMu.Unlock()
 	})
 	return p.closeErr
+}
+
+func (p *BoundedBatchPool[T]) borrowBatchSlice(wantCap int) []T {
+	if !p.cfg.ReuseBatchSlice {
+		return make([]T, 0, wantCap)
+	}
+	p.batchSliceMu.Lock()
+	if n := len(p.batchSlices); n > 0 {
+		s := p.batchSlices[n-1]
+		p.batchSlices[n-1] = nil
+		p.batchSlices = p.batchSlices[:n-1]
+		p.batchSliceMu.Unlock()
+		if cap(s) >= wantCap {
+			return s[:0]
+		}
+		if cap(s) > 0 {
+			return s[:0]
+		}
+	} else {
+		p.batchSliceMu.Unlock()
+	}
+	return make([]T, 0, wantCap)
+}
+
+func (p *BoundedBatchPool[T]) releaseBatchSlice(items []T) {
+	if !p.cfg.ReuseBatchSlice || cap(items) == 0 {
+		return
+	}
+	clear(items)
+	if cap(items) > maxPooledBatchSliceCap {
+		return
+	}
+	maxFree := max(8, p.cfg.Workers*2)
+	p.batchSliceMu.Lock()
+	if !p.closed.Load() && len(p.batchSlices) < maxFree {
+		p.batchSlices = append(p.batchSlices, items[:0])
+	}
+	p.batchSliceMu.Unlock()
 }
 
 func (p *BoundedBatchPool[T]) poolStats() goruntimeregistry.PoolStats {
@@ -383,9 +434,10 @@ func (p *BoundedBatchPool[T]) collectBatchWithTimer(first boundedBatchPoolTask[T
 	opts := p.cfg.Policy(first.item)
 	maxItems := opts.MaxItems
 	if maxItems <= 1 {
+		items := append(p.borrowBatchSlice(1), first.item)
 		return boundedBatchPoolBatch[T]{
 			firstEnqueuedAt: first.enqueuedAt,
-			items:           []T{first.item},
+			items:           items,
 		}
 	}
 	if maxItems > p.cfg.QueueSize {
@@ -394,8 +446,7 @@ func (p *BoundedBatchPool[T]) collectBatchWithTimer(first boundedBatchPoolTask[T
 	// Queue depth is only an allocation hint. Later arrivals can still grow the
 	// batch to maxItems during collection or executor retry.
 	initialCapacity := min(maxItems, len(p.queue)+1)
-	items := make([]T, 0, initialCapacity)
-	items = append(items, first.item)
+	items := append(p.borrowBatchSlice(initialCapacity), first.item)
 	p.drainReadyInto(&items, maxItems)
 	if len(items) >= maxItems || opts.MaxWait <= 0 || p.closed.Load() {
 		return boundedBatchPoolBatch[T]{
@@ -443,6 +494,7 @@ func (p *BoundedBatchPool[T]) submitToExecutor(batch boundedBatchPoolBatch[T], w
 	for {
 		if p.shouldCancelAccepted() {
 			p.cancelItems(batch.items)
+			p.releaseBatchSlice(batch.items)
 			return false
 		}
 		p.extendBatchReady(&batch.items)
@@ -462,14 +514,17 @@ func (p *BoundedBatchPool[T]) submitToExecutor(batch boundedBatchPoolBatch[T], w
 				p.releaseSlots(len(batch.items))
 				p.observeDepth()
 			}
+			p.releaseBatchSlice(batch.items)
 			return false
 		}
 		if !errors.Is(err, ants.ErrPoolOverload) {
 			p.releaseSlots(len(batch.items))
 			p.observeDepth()
+			p.releaseBatchSlice(batch.items)
 			return true
 		}
 		if !p.retryExecutor(batch, waitTimer) {
+			p.releaseBatchSlice(batch.items)
 			return false
 		}
 	}
@@ -524,6 +579,7 @@ func (p *BoundedBatchPool[T]) retryExecutor(batch boundedBatchPoolBatch[T], wait
 
 func (p *BoundedBatchPool[T]) runBatch(batch boundedBatchPoolBatch[T]) {
 	defer p.taskWG.Done()
+	defer p.releaseBatchSlice(batch.items)
 	p.releaseSlots(len(batch.items))
 	p.observeDepth()
 	running := int(p.running.Add(1))

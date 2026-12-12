@@ -354,7 +354,7 @@ func (r *Reactor) markAppendStoreSubmitted(rc *runtimeChannel, batch appendBatch
 		}
 		timing.storeSubmittedAt = submittedAt
 		timing.traceItems = traceItemsForRequest(batch.trace.items, reqIdx)
-		timing.recordCount = len(req.records)
+		timing.recordCount = batch.requests[reqIdx].recordCount()
 		rc.setAppendTiming(req.opID, timing)
 	}
 }
@@ -364,9 +364,10 @@ func (r *Reactor) observeAppendStoreCompleted(rc *runtimeChannel, batch appendBa
 		return
 	}
 	nextOffset := baseOffset
-	for _, req := range batch.requests {
+	for i := range batch.requests {
+		req := &batch.requests[i]
 		timing, ok := rc.getAppendTiming(req.opID)
-		recordCount := len(req.records)
+		recordCount := req.recordCount()
 		if !ok {
 			nextOffset += uint64(recordCount)
 			continue
@@ -381,7 +382,7 @@ func (r *Reactor) observeAppendStoreCompleted(rc *runtimeChannel, batch appendBa
 			}
 			rc.setAppendTiming(req.opID, timing)
 		}
-		r.recordLeaderQueueAndLocalDurableTrace(req, timing, batch, completedAt, nextOffset, err)
+		r.recordLeaderQueueAndLocalDurableTrace(*req, timing, batch, completedAt, nextOffset, err)
 		nextOffset += uint64(recordCount)
 	}
 }

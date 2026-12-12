@@ -42,17 +42,18 @@ type slot struct {
 	// Close/fatal need not clear it; a replacement generation starts unpaused.
 	storageCountPaused bool
 	// storagePipeline owns bounded append work; only the Raft owner consumes completions.
-	storagePipeline    *storagePipeline
-	storageTasks       int
-	storageCompletions []storageCompletion
-	storageWake        chan struct{}
-	storageNotify      func()
-	compactionPending  bool
-	compactionRefresh  bool
-	closed             bool
-	fatalErr           error
-	cond               *sync.Cond
-	processing         bool
+	storagePipeline          *storagePipeline
+	storageTasks             int
+	storageCompletions       []storageCompletion
+	inlineStorageCompletions [storageSlotOwners]storageCompletion
+	storageWake              chan struct{}
+	storageNotify            func()
+	compactionPending        bool
+	compactionRefresh        bool
+	closed                   bool
+	fatalErr                 error
+	cond                     *sync.Cond
+	processing               bool
 	// applying counts async apply tasks that have been accepted for this Slot.
 	applying       int
 	rawNode        *raft.RawNode
@@ -1070,13 +1071,32 @@ func (g *slot) processReadyWithBatch(ctx context.Context, transport Transport, b
 		if work.hasApply {
 			parts |= storageApplyPart
 		}
-		if lease, ok := g.storagePipeline.budget.reserveWithReason(g, charge, parts, rejectOut); ok {
+		if lease, ok := g.storagePipeline.budget.reserveIntoWithReason(&work.inlineLease, g, charge, parts, rejectOut); ok {
 			work.lease = lease
+			var respUsed, entriesUsed bool
 			if work.hasAppend {
-				work.append = cloneStorageMessage(work.append)
+				var respBuf []raftpb.Message
+				var entryBuf []raftpb.Entry
+				if len(work.append.Responses) == 1 {
+					respBuf = work.inlineResp[:0]
+					respUsed = true
+				}
+				if len(work.append.Entries) == 1 {
+					entryBuf = work.inlineEntries[:0]
+					entriesUsed = true
+				}
+				work.append = cloneStorageMessageInto(work.append, respBuf, entryBuf)
 			}
 			if work.hasApply {
-				work.apply = cloneStorageMessage(work.apply)
+				var respBuf []raftpb.Message
+				var entryBuf []raftpb.Entry
+				if !respUsed && len(work.apply.Responses) == 1 {
+					respBuf = work.inlineResp[:0]
+				}
+				if !entriesUsed && len(work.apply.Entries) == 1 {
+					entryBuf = work.inlineEntries[:0]
+				}
+				work.apply = cloneStorageMessageInto(work.apply, respBuf, entryBuf)
 			}
 			if err := g.storagePipeline.enqueue(work); err != nil {
 				lease.retire()

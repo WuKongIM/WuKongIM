@@ -126,7 +126,7 @@ func (r *Reactor) recordLeaderQueueAndLocalDurableTrace(req appendRequest, timin
 	localDur := sendtrace.Elapsed(timing.storeSubmittedAt, completedAt)
 	recordCount := timing.recordCount
 	if recordCount == 0 {
-		recordCount = len(req.records)
+		recordCount = req.recordCount()
 	}
 	for _, item := range items {
 		var seq uint64
@@ -332,7 +332,7 @@ func normalizedAppendAttempt(attempt int) int {
 func appendRequestRecordIndex(requests []appendRequest, reqIdx int, msgIdx int) int {
 	index := msgIdx
 	for i := 0; i < reqIdx && i < len(requests); i++ {
-		index += len(requests[i].records)
+		index += requests[i].recordCount()
 	}
 	return index
 }

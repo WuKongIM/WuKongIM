@@ -226,11 +226,23 @@ func (s *pebbleStore) ensureMeta() (logMeta, bool, error) {
 }
 
 func (s *pebbleStore) setMeta(batch *pebble.Batch, meta logMeta) error {
-	data, err := meta.Marshal()
+	return s.setMetaInto(batch, meta, nil)
+}
+
+func (s *pebbleStore) setMetaInto(batch *pebble.Batch, meta logMeta, scratch *[]byte) error {
+	var buf []byte
+	if scratch != nil {
+		buf = *scratch
+	}
+	data, err := meta.marshalInto(buf)
 	if err != nil {
 		return err
 	}
-	return batch.Set(encodeGroupStateKey(s.scope), data, nil)
+	if scratch != nil && cap(data) <= maxWriteWorkerMarshalBufCap {
+		*scratch = data[:0]
+	}
+	key := encodeMetaKeyFixed(s.scope, recordTypeMeta)
+	return batch.Set(key[:], data, nil)
 }
 
 func (s *pebbleStore) persistMeta(meta logMeta) error {

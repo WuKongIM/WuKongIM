@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
@@ -14,10 +15,67 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 )
 
+type writeOpKind uint8
+
+const (
+	writeOpCustom writeOpKind = iota
+	writeOpSave
+	writeOpMarkApplied
+	writeOpMarkConfigApplied
+)
+
+const maxWriteWorkerMarshalBufCap = 256 << 10
+
 type writeRequest struct {
-	scope Scope
-	op    writeOp
-	done  chan error
+	scope           Scope
+	kind            writeOpKind
+	op              writeOp
+	save            saveOp
+	inlineHardState raftpb.HardState
+	markIndex       uint64
+	done            chan error
+	pooled          bool
+}
+
+var writeRequestPool = sync.Pool{
+	New: func() any {
+		return &writeRequest{
+			done:   make(chan error, 1),
+			pooled: true,
+		}
+	},
+}
+
+func acquireWriteRequest() *writeRequest {
+	req := writeRequestPool.Get().(*writeRequest)
+	req.scope = Scope{}
+	req.kind = writeOpCustom
+	req.op = nil
+	req.save = saveOp{}
+	req.inlineHardState = raftpb.HardState{}
+	req.markIndex = 0
+	req.pooled = true
+	return req
+}
+
+func releaseWriteRequest(req *writeRequest) {
+	if req == nil || !req.pooled {
+		return
+	}
+	req.scope = Scope{}
+	req.kind = writeOpCustom
+	req.op = nil
+	req.save = saveOp{}
+	req.inlineHardState = raftpb.HardState{}
+	req.markIndex = 0
+	writeRequestPool.Put(req)
+}
+
+type writeWorkerScratch struct {
+	reqs       []*writeRequest
+	stateCache map[Scope]*scopeWriteState
+	stateBuf   []scopeWriteState
+	marshalBuf []byte
 }
 
 var errDBClosing = errors.New("raftstorage: db closing")
@@ -77,6 +135,14 @@ type scopeWriteState struct {
 	// entries contains only the active Raft tail after the recovery snapshot.
 	entries []raftpb.Entry
 	meta    logMeta
+
+	// confStateValid, confStateSnapIndex, confStateCommit, and maxConfChangeIndex
+	// track when meta.ConfState is provably unchanged across normal tail appends
+	// so steady-state saves avoid replaying ConfChange entries from scratch.
+	confStateValid     bool
+	confStateSnapIndex uint64
+	confStateCommit    uint64
+	maxConfChangeIndex uint64
 }
 
 func (db *DB) submitWrite(req *writeRequest) error {
@@ -98,6 +164,13 @@ func (db *DB) runWriteWorker() {
 	}
 	defer timer.Stop()
 
+	scratch := writeWorkerScratch{
+		reqs:       make([]*writeRequest, 0, min(db.options.WriteBatchMaxItems, 32)),
+		stateCache: make(map[Scope]*scopeWriteState, 16),
+		stateBuf:   make([]scopeWriteState, 0, 16),
+		marshalBuf: make([]byte, 0, 4096),
+	}
+
 	for {
 		req, ok := <-db.writeCh
 		if !ok {
@@ -105,17 +178,28 @@ func (db *DB) runWriteWorker() {
 		}
 
 		timer.Reset(db.options.WriteBatchMaxWait)
-		reqs, closed, timerFired := collectWriteRequests(req, db.writeCh, db.options.WriteBatchMaxItems, timer.C)
+		reqs, closed, timerFired := collectWriteRequestsInto(scratch.reqs[:0], req, db.writeCh, db.options.WriteBatchMaxItems, timer.C)
+		scratch.reqs = reqs
 		if !timerFired && !timer.Stop() {
 			select {
 			case <-timer.C:
 			default:
 			}
 		}
-		err := db.flushWriteRequests(reqs)
-		for _, req := range reqs {
-			req.done <- err
-			close(req.done)
+		err := db.flushWriteRequestsWithScratch(reqs, &scratch)
+		for i, req := range reqs {
+			reqs[i] = nil
+			done := req.done
+			pooled := req.pooled
+			done <- err
+			if !pooled {
+				close(done)
+			}
+		}
+		if cap(scratch.reqs) > maxWriteBatchItems {
+			scratch.reqs = nil
+		} else {
+			scratch.reqs = reqs[:0]
 		}
 		if closed {
 			return
@@ -127,7 +211,11 @@ func (db *DB) runWriteWorker() {
 // starts when the first request is dequeued, so an idle database never pays the
 // batching delay and a busy database cannot grow a batch without bound.
 func collectWriteRequests(first *writeRequest, requests <-chan *writeRequest, maxItems int, deadline <-chan time.Time) (batch []*writeRequest, closed bool, timerFired bool) {
-	batch = append(batch, first)
+	return collectWriteRequestsInto(nil, first, requests, maxItems, deadline)
+}
+
+func collectWriteRequestsInto(dst []*writeRequest, first *writeRequest, requests <-chan *writeRequest, maxItems int, deadline <-chan time.Time) (batch []*writeRequest, closed bool, timerFired bool) {
+	batch = append(dst[:0], first)
 	for len(batch) < maxItems {
 		select {
 		case next, ok := <-requests:
@@ -154,24 +242,67 @@ func collectWriteRequests(first *writeRequest, requests <-chan *writeRequest, ma
 }
 
 func (db *DB) flushWriteRequests(reqs []*writeRequest) error {
+	scratch := writeWorkerScratch{
+		stateCache: make(map[Scope]*scopeWriteState, len(reqs)),
+		stateBuf:   make([]scopeWriteState, 0, len(reqs)),
+	}
+	return db.flushWriteRequestsWithScratch(reqs, &scratch)
+}
+
+func (db *DB) flushWriteRequestsWithScratch(reqs []*writeRequest, scratch *writeWorkerScratch) error {
 	batch := db.db.NewBatch()
 	defer batch.Close()
 
-	stateCache := make(map[Scope]*scopeWriteState, len(reqs))
+	if scratch.stateCache == nil {
+		scratch.stateCache = make(map[Scope]*scopeWriteState, len(reqs))
+	} else {
+		clear(scratch.stateCache)
+	}
+	if cap(scratch.stateBuf) < len(reqs) {
+		scratch.stateBuf = make([]scopeWriteState, 0, len(reqs))
+	} else {
+		scratch.stateBuf = scratch.stateBuf[:0]
+	}
+	defer func() {
+		clear(scratch.stateCache)
+		clear(scratch.stateBuf)
+		if cap(scratch.stateBuf) > maxWriteBatchItems {
+			scratch.stateBuf = nil
+		} else {
+			scratch.stateBuf = scratch.stateBuf[:0]
+		}
+	}()
+
 	committed := false
 	defer func() {
 		if !committed {
-			db.clearFailedWriteCacheTails(stateCache)
+			db.clearFailedWriteCacheTails(scratch.stateCache)
 		}
 	}()
 	for _, req := range reqs {
-		state, err := db.loadScopeWriteState(stateCache, req.scope)
+		state, err := db.loadScopeWriteStateInto(scratch, req.scope)
 		if err != nil {
 			return err
 		}
-		if req.op != nil {
-			if err := req.op.apply(batch, state, &pebbleStore{db: db, scope: req.scope}); err != nil {
+		store := pebbleStore{db: db, scope: req.scope}
+		switch req.kind {
+		case writeOpSave:
+			if err := req.save.applyWithScratch(batch, state, &store, &scratch.marshalBuf); err != nil {
 				return err
+			}
+		case writeOpMarkApplied:
+			if err := (markAppliedOp{index: req.markIndex}).applyWithScratch(batch, state, &store, &scratch.marshalBuf); err != nil {
+				return err
+			}
+		case writeOpMarkConfigApplied:
+			if err := (markConfigAppliedOp{index: req.markIndex}).apply(batch, state, &store); err != nil {
+				return err
+			}
+		default:
+			if req.op != nil {
+				if err := req.op.apply(batch, state, &store); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -184,8 +315,11 @@ func (db *DB) flushWriteRequests(reqs []*writeRequest) error {
 	if err := batch.Commit(pebble.Sync); err != nil {
 		return err
 	}
-	for scope, state := range stateCache {
-		db.stateCache[scope] = cloneScopeWriteState(*state, false)
+	for scope, state := range scratch.stateCache {
+		// Snapshot, SnapshotManifest, and meta.ConfState are copy-on-write
+		// immutable inside the single write worker, so publishing the committed
+		// state value requires no deep clone.
+		db.stateCache[scope] = *state
 	}
 	committed = true
 	return nil
@@ -204,22 +338,24 @@ func (db *DB) clearFailedWriteCacheTails(states map[Scope]*scopeWriteState) {
 	}
 }
 
-func (db *DB) loadScopeWriteState(cache map[Scope]*scopeWriteState, scope Scope) (*scopeWriteState, error) {
-	if state, ok := cache[scope]; ok {
+func (db *DB) loadScopeWriteStateInto(scratch *writeWorkerScratch, scope Scope) (*scopeWriteState, error) {
+	if state, ok := scratch.stateCache[scope]; ok {
 		return state, nil
 	}
 
 	if cached, ok := db.stateCache[scope]; ok {
 		// Tail replacements copy the visible entries before mutation, while pure
-		// appends may reuse capacity beyond the committed slice length. This keeps
-		// failed writes from changing the committed cache without deep-copying
-		// every append.
-		state := cloneScopeWriteState(cached, false)
-		cache[scope] = &state
-		return &state, nil
+		// appends may reuse capacity beyond the committed slice length. Because
+		// scratch.stateBuf is pre-sized to len(reqs) before the batch loop, this
+		// append never reallocates and pointers stay valid for the batch.
+		idx := len(scratch.stateBuf)
+		scratch.stateBuf = append(scratch.stateBuf, cached)
+		state := &scratch.stateBuf[idx]
+		scratch.stateCache[scope] = state
+		return state, nil
 	}
 
-	store := &pebbleStore{db: db, scope: scope}
+	store := pebbleStore{db: db, scope: scope}
 	view, err := store.loadSnapshotMetaView(context.Background())
 	if err != nil {
 		return nil, err
@@ -241,22 +377,40 @@ func (db *DB) loadScopeWriteState(cache map[Scope]*scopeWriteState, scope Scope)
 	}
 	compactCachedEntryPayloads(entries)
 
-	state := &scopeWriteState{
-		hardState: hardState,
-		entries:   entries,
-		meta:      meta,
+	loaded := scopeWriteState{
+		hardState:          hardState,
+		entries:            entries,
+		meta:               meta,
+		maxConfChangeIndex: maxConfChangeEntryIndex(entries),
 	}
 	if hasManifest {
-		state.snapshot = snapshotFromManifest(manifest)
-		state.snapshotManifest = cloneSnapshotManifestPtr(&manifest)
+		loaded.snapshot = snapshotFromManifest(manifest)
+		loaded.snapshotManifest = cloneSnapshotManifestPtr(&manifest)
 	}
 	if !view.hasMeta {
-		if err := updateLogMeta(&state.meta, state.snapshot, state.entries, state.hardState.Commit); err != nil {
+		if err := updateLogMeta(&loaded.meta, loaded.snapshot, loaded.entries, loaded.hardState.Commit); err != nil {
 			return nil, err
 		}
+		loaded.confStateValid = true
+		loaded.confStateSnapIndex = loaded.snapshot.Metadata.Index
+		loaded.confStateCommit = loaded.hardState.Commit
 	}
-	cache[scope] = state
+	idx := len(scratch.stateBuf)
+	scratch.stateBuf = append(scratch.stateBuf, loaded)
+	state := &scratch.stateBuf[idx]
+	scratch.stateCache[scope] = state
 	return state, nil
+}
+
+func maxConfChangeEntryIndex(entries []raftpb.Entry) uint64 {
+	var maxIndex uint64
+	for i := range entries {
+		t := entries[i].Type
+		if (t == raftpb.EntryConfChange || t == raftpb.EntryConfChangeV2) && entries[i].Index > maxIndex {
+			maxIndex = entries[i].Index
+		}
+	}
+	return maxIndex
 }
 
 func cloneScopeWriteState(state scopeWriteState, cloneEntries bool) scopeWriteState {
@@ -279,6 +433,10 @@ func cloneScopeWriteState(state scopeWriteState, cloneEntries bool) scopeWriteSt
 }
 
 func (op saveOp) apply(batch *pebble.Batch, state *scopeWriteState, store *pebbleStore) error {
+	return op.applyWithScratch(batch, state, store, nil)
+}
+
+func (op saveOp) applyWithScratch(batch *pebble.Batch, state *scopeWriteState, store *pebbleStore, marshalBuf *[]byte) error {
 	scope := store.scope
 	st := op.state
 	hs := state.hardState
@@ -309,7 +467,8 @@ func (op saveOp) apply(batch *pebble.Batch, state *scopeWriteState, store *pebbl
 		if err != nil {
 			return err
 		}
-		if err := batch.Set(encodeSnapshotKey(scope), encoded, nil); err != nil {
+		snapKey := encodeMetaKeyFixed(scope, recordTypeSnapshot)
+		if err := batch.Set(snapKey[:], encoded, nil); err != nil {
 			return err
 		}
 		deleteStart := encodeEntryPrefix(scope)
@@ -336,6 +495,8 @@ func (op saveOp) apply(batch *pebble.Batch, state *scopeWriteState, store *pebbl
 		state.snapshot = raftpb.Snapshot{Metadata: cloneSnapshotMetadata(*st.Snapshot)}
 		state.snapshotManifest = cloneSnapshotManifestPtr(st.SnapshotManifest)
 		state.entries = trimCachedEntriesAfterSnapshot(state.entries, st.Snapshot.Index)
+		state.confStateValid = false
+		state.maxConfChangeIndex = maxConfChangeEntryIndex(state.entries)
 		snapshotIndex = st.Snapshot.Index
 	}
 
@@ -345,35 +506,70 @@ func (op saveOp) apply(batch *pebble.Batch, state *scopeWriteState, store *pebbl
 	}
 	if len(entries) > 0 {
 		first := entries[0].Index
+		prevLastIndex := state.meta.LastIndex
 		if state.meta.LastIndex < state.meta.FirstIndex || first < state.meta.FirstIndex {
 			state.meta.FirstIndex = first
 		}
 		// A pure tail append cannot hide any existing entry. Avoiding a suffix
 		// tombstone here is important because many overlapping range deletions
 		// make Pebble's memtable fragmentation use quadratic transient memory.
-		if first <= state.meta.LastIndex {
-			if err := batch.DeleteRange(encodeEntryKey(scope, first), encodeEntryPrefixEnd(scope), nil); err != nil {
+		truncated := first <= prevLastIndex
+		if truncated {
+			startKey := encodeEntryKeyFixed(scope, first)
+			if err := batch.DeleteRange(startKey[:], encodeEntryPrefixEnd(scope), nil); err != nil {
 				return err
 			}
 		}
-		for _, entry := range entries {
-			data, err := entry.Marshal()
+		hasIncomingConfChange := false
+		var incomingMaxConfChange uint64
+		for i := range entries {
+			entry := &entries[i]
+			if entry.Type == raftpb.EntryConfChange || entry.Type == raftpb.EntryConfChangeV2 {
+				hasIncomingConfChange = true
+				if entry.Index > incomingMaxConfChange {
+					incomingMaxConfChange = entry.Index
+				}
+			}
+			data, err := marshalEntryInto(entry, marshalBuf)
 			if err != nil {
 				return err
 			}
-			if err := batch.Set(encodeEntryKey(scope, entry.Index), data, nil); err != nil {
+			entryKey := encodeEntryKeyFixed(scope, entry.Index)
+			if err := batch.Set(entryKey[:], data, nil); err != nil {
 				return err
 			}
 		}
 		state.entries = replaceCachedEntriesFromIndex(state.entries, first, entries)
+		if truncated {
+			state.confStateValid = false
+			state.maxConfChangeIndex = maxConfChangeEntryIndex(state.entries)
+		} else if hasIncomingConfChange {
+			state.confStateValid = false
+			if incomingMaxConfChange > state.maxConfChangeIndex {
+				state.maxConfChangeIndex = incomingMaxConfChange
+			}
+		}
 	}
 
 	if persistHardState {
-		data, err := hs.Marshal()
-		if err != nil {
-			return err
+		var hsStack [64]byte
+		hsSize := hs.Size()
+		var hsData []byte
+		if hsSize <= len(hsStack) {
+			n, err := hs.MarshalToSizedBuffer(hsStack[:hsSize])
+			if err != nil {
+				return err
+			}
+			hsData = hsStack[hsSize-n : hsSize]
+		} else {
+			var err error
+			hsData, err = hs.Marshal()
+			if err != nil {
+				return err
+			}
 		}
-		if err := batch.Set(encodeHardStateKey(scope), data, nil); err != nil {
+		hsKey := encodeMetaKeyFixed(scope, recordTypeHardState)
+		if err := batch.Set(hsKey[:], hsData, nil); err != nil {
 			return err
 		}
 	}
@@ -382,7 +578,28 @@ func (op saveOp) apply(batch *pebble.Batch, state *scopeWriteState, store *pebbl
 	if err := updateScopeWriteMeta(state); err != nil {
 		return err
 	}
-	return store.setMeta(batch, state.meta)
+	return store.setMetaInto(batch, state.meta, marshalBuf)
+}
+
+func marshalEntryInto(entry *raftpb.Entry, scratch *[]byte) ([]byte, error) {
+	size := entry.Size()
+	if scratch == nil {
+		return entry.Marshal()
+	}
+	buf := *scratch
+	if cap(buf) >= size {
+		buf = buf[:size]
+	} else {
+		buf = make([]byte, size)
+	}
+	n, err := entry.MarshalToSizedBuffer(buf)
+	if err != nil {
+		return nil, err
+	}
+	if cap(buf) <= maxWriteWorkerMarshalBufCap {
+		*scratch = buf[:0]
+	}
+	return buf[size-n : size], nil
 }
 
 func updateScopeWriteMeta(state *scopeWriteState) error {
@@ -391,13 +608,24 @@ func updateScopeWriteMeta(state *scopeWriteState) error {
 	}
 	state.meta.SnapshotIndex = state.snapshot.Metadata.Index
 	state.meta.SnapshotTerm = state.snapshot.Metadata.Term
-	confState, err := deriveConfState(
-		state.snapshot, state.entries, state.hardState.Commit,
-	)
-	if err != nil {
-		return err
+	canReuseConfState := state.confStateValid &&
+		state.confStateSnapIndex == state.snapshot.Metadata.Index &&
+		(state.hardState.Commit == state.confStateCommit ||
+			(state.hardState.Commit > state.confStateCommit && state.maxConfChangeIndex <= state.confStateCommit))
+	if canReuseConfState {
+		state.confStateCommit = state.hardState.Commit
+	} else {
+		confState, err := deriveConfState(
+			state.snapshot, state.entries, state.hardState.Commit,
+		)
+		if err != nil {
+			return err
+		}
+		state.meta.ConfState = cloneConfState(confState)
+		state.confStateValid = true
+		state.confStateSnapIndex = state.snapshot.Metadata.Index
+		state.confStateCommit = state.hardState.Commit
 	}
-	state.meta.ConfState = cloneConfState(confState)
 	last := state.snapshot.Metadata.Index
 	if len(state.entries) > 0 && state.entries[len(state.entries)-1].Index > last {
 		last = state.entries[len(state.entries)-1].Index
@@ -484,22 +712,28 @@ func trimCachedEntriesAfterSnapshot(existing []raftpb.Entry, snapshotIndex uint6
 }
 
 func (op markAppliedOp) apply(batch *pebble.Batch, state *scopeWriteState, store *pebbleStore) error {
+	return op.applyWithScratch(batch, state, store, nil)
+}
+
+func (op markAppliedOp) applyWithScratch(batch *pebble.Batch, state *scopeWriteState, store *pebbleStore, marshalBuf *[]byte) error {
 	scope := store.scope
-	value := make([]byte, appliedIndexSize)
-	binary.BigEndian.PutUint64(value, op.index)
-	if err := batch.Set(encodeAppliedIndexKey(scope), value, nil); err != nil {
+	var value [appliedIndexSize]byte
+	binary.BigEndian.PutUint64(value[:], op.index)
+	key := encodeMetaKeyFixed(scope, recordTypeAppliedIndex)
+	if err := batch.Set(key[:], value[:], nil); err != nil {
 		return err
 	}
 
 	state.meta.AppliedIndex = op.index
-	return store.setMeta(batch, state.meta)
+	return store.setMetaInto(batch, state.meta, marshalBuf)
 }
 
 func (op markConfigAppliedOp) apply(batch *pebble.Batch, state *scopeWriteState, store *pebbleStore) error {
 	_ = state
-	value := make([]byte, appliedIndexSize)
-	binary.BigEndian.PutUint64(value, op.index)
-	return batch.Set(encodeConfigAppliedIndexKey(store.scope), value, nil)
+	var value [appliedIndexSize]byte
+	binary.BigEndian.PutUint64(value[:], op.index)
+	key := encodeMetaKeyFixed(store.scope, recordTypeConfigIndex)
+	return batch.Set(key[:], value[:], nil)
 }
 
 func withoutSnapshotData(st multiraft.PersistentState) persistentWriteState {

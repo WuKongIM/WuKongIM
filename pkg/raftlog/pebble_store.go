@@ -160,33 +160,49 @@ func (s *pebbleStore) Save(ctx context.Context, st multiraft.PersistentState) er
 	unlock := s.db.lockScopeMutation(s.scope)
 	defer unlock()
 
+	if st.Snapshot == nil {
+		req := acquireWriteRequest()
+		defer releaseWriteRequest(req)
+		req.scope = s.scope
+		req.kind = writeOpSave
+		if st.HardState != nil {
+			req.inlineHardState = *st.HardState
+			req.save.state.HardState = &req.inlineHardState
+		}
+		req.save.state.Entries = st.Entries
+		return s.db.submitWrite(req)
+	}
+
 	writeState := withoutSnapshotData(st)
 	var staged *stagedSnapshot
-	if st.Snapshot != nil {
-		plan, err := s.db.planSnapshotSave(ctx, s.scope, *st.Snapshot)
+	plan, err := s.db.planSnapshotSave(ctx, s.scope, *st.Snapshot)
+	if err != nil {
+		return err
+	}
+	writeState.Snapshot = &plan.Metadata
+	if len(writeState.Entries) > 0 {
+		writeState.Entries = filterEntriesAfterSnapshot(writeState.Entries, plan.Metadata.Index)
+	}
+	if !plan.NeedsExternalWrite {
+		writeState.SnapshotManifest = cloneSnapshotManifestPtr(plan.ExistingManifest)
+	} else {
+		staged, err = s.db.prepareAndWriteSnapshot(ctx, s.scope, *st.Snapshot)
 		if err != nil {
 			return err
 		}
-		writeState.Snapshot = &plan.Metadata
-		if len(writeState.Entries) > 0 {
-			writeState.Entries = filterEntriesAfterSnapshot(writeState.Entries, plan.Metadata.Index)
-		}
-		if !plan.NeedsExternalWrite {
-			writeState.SnapshotManifest = cloneSnapshotManifestPtr(plan.ExistingManifest)
-		} else {
-			staged, err = s.db.prepareAndWriteSnapshot(ctx, s.scope, *st.Snapshot)
-			if err != nil {
-				return err
-			}
-			writeState.SnapshotManifest = cloneSnapshotManifestPtr(&staged.manifest)
-		}
+		writeState.SnapshotManifest = cloneSnapshotManifestPtr(&staged.manifest)
 	}
 
+	req := acquireWriteRequest()
+	defer releaseWriteRequest(req)
+	req.scope = s.scope
+	req.kind = writeOpSave
+	req.save.state = writeState
 	if staged == nil {
-		return s.db.submitWrite(&writeRequest{scope: s.scope, op: saveOp{state: writeState}, done: make(chan error, 1)})
+		return s.db.submitWrite(req)
 	}
 
-	err := s.db.publishSnapshotAndCommit(staged, &writeRequest{scope: s.scope, op: saveOp{state: writeState}, done: make(chan error, 1)})
+	err = s.db.publishSnapshotAndCommit(staged, req)
 	if err == nil {
 		s.db.startSnapshotGC()
 	}
@@ -254,11 +270,11 @@ func (s *pebbleStore) MarkApplied(ctx context.Context, index uint64) error {
 	unlock := s.db.lockScopeMutation(s.scope)
 	defer unlock()
 
-	req := &writeRequest{
-		scope: s.scope,
-		op:    markAppliedOp{index: index},
-		done:  make(chan error, 1),
-	}
+	req := acquireWriteRequest()
+	defer releaseWriteRequest(req)
+	req.scope = s.scope
+	req.kind = writeOpMarkApplied
+	req.markIndex = index
 	return s.db.submitWrite(req)
 }
 
@@ -268,11 +284,11 @@ func (s *pebbleStore) MarkConfigApplied(ctx context.Context, index uint64) error
 	unlock := s.db.lockScopeMutation(s.scope)
 	defer unlock()
 
-	req := &writeRequest{
-		scope: s.scope,
-		op:    markConfigAppliedOp{index: index},
-		done:  make(chan error, 1),
-	}
+	req := acquireWriteRequest()
+	defer releaseWriteRequest(req)
+	req.scope = s.scope
+	req.kind = writeOpMarkConfigApplied
+	req.markIndex = index
 	return s.db.submitWrite(req)
 }
 

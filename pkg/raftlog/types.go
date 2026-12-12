@@ -26,19 +26,37 @@ type logMeta struct {
 type groupMeta = logMeta
 
 func (m logMeta) Marshal() ([]byte, error) {
-	confState, err := m.ConfState.Marshal()
-	if err != nil {
-		return nil, err
-	}
+	return m.marshalInto(nil)
+}
 
-	data := make([]byte, 0, logMetaHeaderSize+len(confState))
-	data = binary.BigEndian.AppendUint64(data, m.FirstIndex)
-	data = binary.BigEndian.AppendUint64(data, m.LastIndex)
-	data = binary.BigEndian.AppendUint64(data, m.AppliedIndex)
-	data = binary.BigEndian.AppendUint64(data, m.SnapshotIndex)
-	data = binary.BigEndian.AppendUint64(data, m.SnapshotTerm)
-	data = binary.BigEndian.AppendUint32(data, uint32(len(confState)))
-	data = append(data, confState...)
+// marshalInto encodes logMeta into dst when dst has sufficient capacity,
+// avoiding separate ConfState and header buffer allocations on hot writes.
+func (m logMeta) marshalInto(dst []byte) ([]byte, error) {
+	confStateSize := m.ConfState.Size()
+	total := logMetaHeaderSize + confStateSize
+	var data []byte
+	if cap(dst) >= total {
+		data = dst[:total]
+	} else {
+		data = make([]byte, total)
+	}
+	binary.BigEndian.PutUint64(data[0:8], m.FirstIndex)
+	binary.BigEndian.PutUint64(data[8:16], m.LastIndex)
+	binary.BigEndian.PutUint64(data[16:24], m.AppliedIndex)
+	binary.BigEndian.PutUint64(data[24:32], m.SnapshotIndex)
+	binary.BigEndian.PutUint64(data[32:40], m.SnapshotTerm)
+	binary.BigEndian.PutUint32(data[40:44], uint32(confStateSize))
+	if confStateSize > 0 {
+		n, err := m.ConfState.MarshalToSizedBuffer(data[44:total])
+		if err != nil {
+			return nil, err
+		}
+		if n != confStateSize {
+			copy(data[44:], data[total-n:total])
+			binary.BigEndian.PutUint32(data[40:44], uint32(n))
+			data = data[:logMetaHeaderSize+n]
+		}
+	}
 	return data, nil
 }
 

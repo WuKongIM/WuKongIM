@@ -52,8 +52,11 @@ type appendRequest struct {
 	// ctx lets the owning reactor drop not-yet-started appends after caller cancellation.
 	ctx        context.Context
 	enqueuedAt time.Time
-	records    []ch.Record
-	commitMode ch.CommitMode
+	// inlineRecord backs single-message business appends without allocating a 1-element []ch.Record slice.
+	inlineRecord    [1]ch.Record
+	hasInlineRecord bool
+	records         []ch.Record
+	commitMode      ch.CommitMode
 	// mqttSourceActivation preserves explicit control intent through queue retries.
 	mqttSourceActivation bool
 	// mqttAnchor retains owned metadata and copy evidence until terminal completion.
@@ -64,6 +67,29 @@ type appendRequest struct {
 	traceItems []appendTraceItem
 	// traceEvaluated records that detail sampling already ran for this request.
 	traceEvaluated bool
+}
+
+func (r *appendRequest) recordCount() int {
+	if r.hasInlineRecord {
+		return 1
+	}
+	return len(r.records)
+}
+
+func (r *appendRequest) recordSlice(buf *[1]ch.Record) []ch.Record {
+	if r.hasInlineRecord {
+		buf[0] = r.inlineRecord[0]
+		return buf[:]
+	}
+	return r.records
+}
+
+func (r *appendRequest) recordBytes() int {
+	if r.hasInlineRecord {
+		rec := &r.inlineRecord[0]
+		return max(rec.SizeBytes, len(rec.Payload)+len(rec.PublicationMetadata))
+	}
+	return recordsBytes(r.records)
 }
 
 type appendTiming struct {
@@ -115,7 +141,7 @@ func (q *appendQueue) push(req appendRequest) error {
 	if q == nil {
 		return ch.ErrClosed
 	}
-	if len(req.records) == 0 {
+	if req.recordCount() == 0 {
 		return ch.ErrInvalidConfig
 	}
 	reqBytes := appendRequestBytes(req)
@@ -126,7 +152,7 @@ func (q *appendQueue) push(req appendRequest) error {
 		return ch.ErrBackpressured
 	}
 	q.pending = append(q.pending, req)
-	q.records += len(req.records)
+	q.records += req.recordCount()
 	q.bytes += reqBytes
 	if len(q.pending) == 1 && q.cfg.MaxWait > 0 {
 		q.flushDue = req.enqueuedAt.Add(q.effectiveMaxWait())
@@ -172,8 +198,12 @@ func (q *appendQueue) popBatch(batchOpID ch.OpID, state *machine.ChannelState) a
 		requests:  requests,
 		records:   make([]ch.Record, 0, requestsRecordCount(requests)),
 	}
-	for _, req := range requests {
-		batch.records = append(batch.records, req.records...)
+	for i := range requests {
+		if requests[i].hasInlineRecord {
+			batch.records = append(batch.records, requests[i].inlineRecord[0])
+		} else {
+			batch.records = append(batch.records, requests[i].records...)
+		}
 	}
 	if take == len(q.pending) {
 		clear(q.pending)
@@ -200,7 +230,11 @@ func (q *appendQueue) popProposal(batchOpID ch.OpID, state *machine.ChannelState
 	var batch appendBatch
 	var single [1]appendRequest
 	if q.popProposalInto(&batch, &single, batchOpID, state, now) {
-		batch.requests = []appendRequest{single[0]}
+		reqs := []appendRequest{single[0]}
+		batch.requests = reqs
+		if reqs[0].hasInlineRecord {
+			batch.records = reqs[0].inlineRecord[:1]
+		}
 	}
 	return batch
 }
@@ -234,7 +268,11 @@ func (q *appendQueue) popProposalInto(dst *appendBatch, reqBuf *[1]appendRequest
 	}
 	reqBuf[0] = request
 	dst.requests = reqBuf[:1]
-	dst.records = request.records
+	if reqBuf[0].hasInlineRecord {
+		dst.records = reqBuf[0].inlineRecord[:1]
+	} else {
+		dst.records = reqBuf[0].records
+	}
 	return true
 }
 
@@ -317,9 +355,10 @@ func (q *appendQueue) recount() {
 	q.records = 0
 	q.bytes = 0
 	q.flushDue = time.Time{}
-	for i, req := range q.pending {
-		q.records += len(req.records)
-		q.bytes += appendRequestBytes(req)
+	for i := range q.pending {
+		req := &q.pending[i]
+		q.records += req.recordCount()
+		q.bytes += appendRequestBytes(*req)
 		if i == 0 && q.cfg.MaxWait > 0 {
 			q.flushDue = req.enqueuedAt.Add(q.effectiveMaxWait())
 		}
@@ -330,9 +369,10 @@ func (q *appendQueue) batchRequestCount() int {
 	take := 0
 	records := 0
 	bytes := 0
-	for _, req := range q.pending {
-		reqRecords := len(req.records)
-		reqBytes := appendRequestBytes(req)
+	for i := range q.pending {
+		req := &q.pending[i]
+		reqRecords := req.recordCount()
+		reqBytes := appendRequestBytes(*req)
 		if take > 0 && q.cfg.MaxRecords > 0 && records+reqRecords > q.cfg.MaxRecords {
 			break
 		}
@@ -363,8 +403,8 @@ func appendQueueFence(opID ch.OpID, state *machine.ChannelState) ch.Fence {
 
 func requestsRecordCount(requests []appendRequest) int {
 	total := 0
-	for _, req := range requests {
-		total += len(req.records)
+	for i := range requests {
+		total += requests[i].recordCount()
 	}
 	return total
 }
@@ -379,7 +419,7 @@ func recordsBytes(records []ch.Record) int {
 
 // appendRequestBytes includes retained copy membership beyond control payloads.
 func appendRequestBytes(req appendRequest) int {
-	n := recordsBytes(req.records)
+	n := req.recordBytes()
 	if q := req.mqttAnchor; q != nil {
 		n += 8 * (len(q.Meta.Replicas) + len(q.Meta.ISR) + len(q.Copy.Copies))
 	}

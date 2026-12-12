@@ -23,6 +23,13 @@ type storageWork struct {
 	// acceptedTerm is the actual owner term at Ready acceptance. An append
 	// without a HardState has Term zero and cannot identify a safe batch.
 	acceptedTerm uint64
+
+	// Inline backing storage for the common single-response / single-entry Ready
+	// path; eliminates separate heap allocations per async storage work item
+	// while keeping storageWork compact.
+	inlineLease   storageLease
+	inlineResp    [1]raftpb.Message
+	inlineEntries [1]raftpb.Entry
 }
 
 type storageCompletion struct {
@@ -233,7 +240,14 @@ func (g *slot) publishStorageCompletion(c storageCompletion) {
 	g.mu.Lock()
 	retired := g.closed || g.fatalErr != nil
 	if !retired {
+		if g.storageCompletions == nil {
+			g.storageCompletions = g.inlineStorageCompletions[:0]
+		}
+		wasInlineFull := cap(g.storageCompletions) == len(g.inlineStorageCompletions) && len(g.storageCompletions) == len(g.inlineStorageCompletions)
 		g.storageCompletions = append(g.storageCompletions, c)
+		if wasInlineFull {
+			clear(g.inlineStorageCompletions[:])
+		}
 	} else {
 		c.work.lease.retire()
 	}
@@ -274,7 +288,10 @@ func (g *slot) drainStorageCompletions() bool {
 		g.storageCompletions[len(g.storageCompletions)-1] = storageCompletion{}
 		g.storageCompletions = g.storageCompletions[:len(g.storageCompletions)-1]
 		if len(g.storageCompletions) == 0 {
-			g.storageCompletions = nil
+			if cap(g.storageCompletions) > len(g.inlineStorageCompletions) {
+				clear(g.inlineStorageCompletions[:])
+			}
+			g.storageCompletions = g.inlineStorageCompletions[:0]
 		}
 		retired := g.closed || g.fatalErr != nil
 		g.mu.Unlock()
@@ -390,5 +407,8 @@ func (g *slot) retireStorageCompletionsLocked() {
 		g.storageCompletions[i] = storageCompletion{}
 		lease.retire()
 	}
-	g.storageCompletions = nil
+	if cap(g.storageCompletions) > len(g.inlineStorageCompletions) {
+		clear(g.inlineStorageCompletions[:])
+	}
+	g.storageCompletions = g.inlineStorageCompletions[:0]
 }

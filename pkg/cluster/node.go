@@ -204,10 +204,11 @@ type Node struct {
 	// routeAuthorityPublishMu serializes low-frequency Router mutations with
 	// their publication so authority-loss cleanup observes every transition and
 	// a delayed publisher cannot replace a newer complete authority read view.
-	routeAuthorityPublishMu sync.Mutex
-	taskReconcileMu         sync.Mutex
-	taskReconcileCancel     context.CancelFunc
-	taskReconcileWG         sync.WaitGroup
+	routeAuthorityPublishMu          sync.Mutex
+	routeAuthorityLastPublishedTable *routing.Table
+	taskReconcileMu                  sync.Mutex
+	taskReconcileCancel              context.CancelFunc
+	taskReconcileWG                  sync.WaitGroup
 	// taskReconcileWake coalesces notifications without retaining stale snapshots.
 	// Its channel identity is immutable after allocation under mu.
 	taskReconcileWake     chan struct{}
@@ -708,9 +709,27 @@ func (n *Node) updateRouteAuthorityTable(update func() error) error {
 	return nil
 }
 
+func (n *Node) updateRouteAuthoritySlotLeaders(statuses []routing.SlotStatus) {
+	if n == nil || n.router == nil || len(statuses) == 0 {
+		return
+	}
+	n.routeAuthorityPublishMu.Lock()
+	defer n.routeAuthorityPublishMu.Unlock()
+	before := n.router.Table()
+	n.router.UpdateSlotLeaders(statuses)
+	after := n.router.Table()
+	n.publishRouteAuthorityTransitionLocked(before, after)
+}
+
 func (n *Node) publishRouteAuthorityTransitionLocked(before, after *routing.Table) {
+	if before != nil && before == after && n.routeAuthorityLastPublishedTable == after && n.routeAuthorityRead.Load() != nil {
+		return
+	}
 	n.clearMessageEventStreamCacheForLostLocalAuthority(before, after)
 	n.dispatchRouteAuthority(n.routeAuthorityChangesForPublish(after)...)
+	if after != nil {
+		n.routeAuthorityLastPublishedTable = after
+	}
 }
 
 func (n *Node) dispatchRouteAuthority(authorities ...RouteAuthority) {

@@ -291,6 +291,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 			completeLocalDurabilityItem(item, durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
 		},
 		CancelRunningOnClose: true,
+		ReuseBatchSlice:      true,
 	}, local.runBatch)
 	if err != nil {
 		cancel()

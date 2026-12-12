@@ -840,35 +840,58 @@ func (c *exchangeCursor) channelKeyInto(dst *ch.ChannelKey) bool {
 	return true
 }
 
-// materialize packs all deferred decoded strings into one pure-Go strings.Builder
-// allocation and all deferred byte slices into one capacity-isolated byte slab.
+// materialize packs all deferred decoded strings into one pure-Go string
+// allocation (deduplicating adjacent suffixes such as ChannelID.ID inside
+// ChannelKey) and all deferred byte slices into one capacity-isolated byte slab.
 func (c *exchangeCursor) materialize() {
 	if patches := c.scratch.strPatches; len(patches) > 0 {
 		if len(patches) == 1 {
 			p := patches[0]
-			s := string(c.data[p.start:p.end])
-			if p.dst != nil {
-				*p.dst = s
-			} else {
-				*p.dstKey = ch.ChannelKey(s)
-			}
+			assignDecodedString(p, string(c.data[p.start:p.end]))
+		} else if len(patches) == 2 && bytes.HasSuffix(c.data[patches[0].start:patches[0].end], c.data[patches[1].start:patches[1].end]) {
+			s := string(c.data[patches[0].start:patches[0].end])
+			assignDecodedString(patches[0], s)
+			n1 := patches[1].end - patches[1].start
+			assignDecodedString(patches[1], s[len(s)-n1:])
 		} else {
+			var stackOffsets [32]int
+			var offsets []int
+			if len(patches) <= len(stackOffsets) {
+				offsets = stackOffsets[:len(patches)]
+			} else {
+				offsets = make([]int, len(patches))
+			}
+			// Pass 1: compute deduplicated byte length and packed offsets.
+			// Adjacent suffix matches (e.g. ChannelKey followed by ChannelID.ID)
+			// share the suffix inside the same packed string without extra bytes.
+			dedupBytes := 0
+			prevStart, prevEnd, prevPos := 0, 0, 0
+			hasPrev := false
+			for i, p := range patches {
+				raw := c.data[p.start:p.end]
+				if hasPrev && bytes.HasSuffix(c.data[prevStart:prevEnd], raw) {
+					offsets[i] = prevPos + (prevEnd - prevStart) - len(raw)
+					continue
+				}
+				offsets[i] = dedupBytes
+				prevStart, prevEnd, prevPos = p.start, p.end, dedupBytes
+				hasPrev = true
+				dedupBytes += len(raw)
+			}
 			var sb strings.Builder
-			sb.Grow(c.totalStrBytes)
-			for _, p := range patches {
-				sb.Write(c.data[p.start:p.end])
+			sb.Grow(dedupBytes)
+			written := 0
+			for i, p := range patches {
+				if offsets[i] == written {
+					sb.Write(c.data[p.start:p.end])
+					written += p.end - p.start
+				}
 			}
 			packed := sb.String()
-			pos := 0
-			for _, p := range patches {
+			for i, p := range patches {
+				off := offsets[i]
 				n := p.end - p.start
-				s := packed[pos : pos+n]
-				if p.dst != nil {
-					*p.dst = s
-				} else {
-					*p.dstKey = ch.ChannelKey(s)
-				}
-				pos += n
+				assignDecodedString(p, packed[off:off+n])
 			}
 		}
 	}
@@ -887,6 +910,14 @@ func (c *exchangeCursor) materialize() {
 				pos += n
 			}
 		}
+	}
+}
+
+func assignDecodedString(p codecStringPatch, s string) {
+	if p.dst != nil {
+		*p.dst = s
+	} else {
+		*p.dstKey = ch.ChannelKey(s)
 	}
 }
 
