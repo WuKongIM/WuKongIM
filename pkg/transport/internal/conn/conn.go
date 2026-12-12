@@ -244,6 +244,14 @@ func (c *Conn) CallOwnedResponse(ctx context.Context, outbound Outbound) (core.O
 	return resp.OwnedPayload, nil
 }
 
+// cancelNotifyContext is an optional zero-allocation wakeup hook implemented by
+// custom request/timeout contexts so callInternal can wake via a pooled
+// Completion channel instead of materializing a per-call ctx.Done() channel.
+type cancelNotifyContext interface {
+	InstallCancelNotify(notify func()) (installed bool, alreadyDone bool)
+	DetachCancelNotify()
+}
+
 func (c *Conn) callInternal(ctx context.Context, outbound Outbound, wantOwned bool) (_ rpc.Response, err error) {
 	var requestID uint64
 	for {
@@ -288,6 +296,15 @@ func (c *Conn) callInternal(ctx context.Context, outbound Outbound, wantOwned bo
 		return rpc.Response{}, sendErr
 	}
 	completion.SendResult(nil)
+	var (
+		notifyCtx       cancelNotifyContext
+		notifyInstalled bool
+	)
+	defer func() {
+		if notifyInstalled {
+			notifyCtx.DetachCancelNotify()
+		}
+	}()
 	for {
 		var connectionErr error
 		if c.ctx.Err() != nil {
@@ -305,11 +322,30 @@ func (c *Conn) callInternal(ctx context.Context, outbound Outbound, wantOwned bo
 			recordResponseReceive(&outbound, &result.Response)
 			return result.Response, result.Response.Err
 		}
+		if !notifyInstalled && notifyCtx == nil {
+			if wakeFn := completion.PoolWakeFunc(); wakeFn != nil {
+				if cn, ok := ctx.(cancelNotifyContext); ok {
+					notifyCtx = cn
+					installed, alreadyDone := cn.InstallCancelNotify(wakeFn)
+					if alreadyDone {
+						continue
+					}
+					notifyInstalled = installed
+				}
+			}
+		}
 		// Wakeups carry no terminal precedence: the owner decides every path.
-		select {
-		case <-completion.Done():
-		case <-ctx.Done():
-		case <-c.ctx.Done():
+		if notifyInstalled {
+			select {
+			case <-completion.Done():
+			case <-c.ctx.Done():
+			}
+		} else {
+			select {
+			case <-completion.Done():
+			case <-ctx.Done():
+			case <-c.ctx.Done():
+			}
 		}
 	}
 }

@@ -175,20 +175,23 @@ type ChannelState struct {
 
 	PendingAppends map[ch.OpID]*AppendWaiter
 	// PendingAppendOrder preserves proposal order for append waiters that may complete after later quorum ACKs.
-	PendingAppendOrder []ch.OpID
+	PendingAppendOrder       []ch.OpID
+	inlinePendingAppendOrder [2]ch.OpID
 	// InflightAppend is the durable append batch currently waiting for a fenced store result.
 	InflightAppend *AppendOp
 }
 
 // NewChannelState creates an empty local state owned by one reactor.
 func NewChannelState(key ch.ChannelKey, local ch.NodeID, generation uint64) *ChannelState {
-	return &ChannelState{
+	s := &ChannelState{
 		Key:            key,
 		LocalNode:      local,
 		Generation:     generation,
 		Progress:       make(map[ch.NodeID]ReplicaProgress),
 		PendingAppends: make(map[ch.OpID]*AppendWaiter),
 	}
+	s.PendingAppendOrder = s.inlinePendingAppendOrder[:0]
+	return s
 }
 
 func copyNodeIDs(in []ch.NodeID) []ch.NodeID {

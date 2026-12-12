@@ -3,10 +3,17 @@ package reactor
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/channel/transport"
 )
+
+var closedFutureDone = func() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}()
 
 // Result is the synchronous facade completion payload.
 type Result struct {
@@ -36,10 +43,18 @@ type Result struct {
 // Future lets synchronous callers wait for reactor completion.
 // Hot append, pull, and error completions store directly in compact fields so
 // creating a future does not allocate the full multi-operation Result payload.
+// Pooled single-waiter futures (from Group.AcquireFuture) reuse a buffered
+// notify channel and only materialize Done() if explicitly observed.
 type Future struct {
-	once        sync.Once
+	completed atomic.Uint32
+	// notify is a cap-1 channel owned by pooled single-waiter futures.
+	notify chan struct{}
+	mu     sync.Mutex
+	// done is closed on completion for NewFuture() or lazily materialized when
+	// Done() is called on a pooled future (which opts it out of recycling).
 	done        chan struct{}
-	mu          sync.Mutex
+	published   bool
+	doneUsed    bool
 	appendBatch ch.AppendBatchResult
 	err         error
 	pull        *transport.PullResponse
@@ -50,77 +65,84 @@ type Future struct {
 
 // NewFuture creates an incomplete future.
 func NewFuture() *Future {
-	return &Future{done: make(chan struct{})}
+	return &Future{done: make(chan struct{}), doneUsed: true}
+}
+
+func newPooledFuture() *Future {
+	return &Future{notify: make(chan struct{}, 1)}
+}
+
+func (f *Future) publishLocked() {
+	f.published = true
+	done := f.done
+	f.mu.Unlock()
+	if done != nil {
+		close(done)
+	}
+	if f.notify != nil {
+		select {
+		case f.notify <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // Complete publishes the first result and ignores later completions.
 func (f *Future) Complete(result Result) {
-	if f == nil {
+	if f == nil || !f.completed.CompareAndSwap(0, 1) {
 		return
 	}
-	f.once.Do(func() {
-		if f.beforeComplete != nil {
-			f.beforeComplete(result)
-		}
-		copied := result
-		f.mu.Lock()
-		f.other = &copied
-		f.mu.Unlock()
-		close(f.done)
-	})
+	if f.beforeComplete != nil {
+		f.beforeComplete(result)
+	}
+	copied := result
+	f.mu.Lock()
+	f.other = &copied
+	f.publishLocked()
 }
 
 // CompleteAppendBatch publishes an append-batch completion without allocating
 // the full Result struct on the heap.
 func (f *Future) CompleteAppendBatch(batch ch.AppendBatchResult, err error) {
-	if f == nil {
+	if f == nil || !f.completed.CompareAndSwap(0, 1) {
 		return
 	}
-	f.once.Do(func() {
-		if f.beforeComplete != nil {
-			f.beforeComplete(Result{AppendBatch: batch, Err: err})
-		}
-		f.mu.Lock()
-		f.appendBatch = batch
-		f.err = err
-		f.mu.Unlock()
-		close(f.done)
-	})
+	if f.beforeComplete != nil {
+		f.beforeComplete(Result{AppendBatch: batch, Err: err})
+	}
+	f.mu.Lock()
+	f.appendBatch = batch
+	f.err = err
+	f.publishLocked()
 }
 
 // CompletePull publishes a leader pull response without allocating the full
 // multi-operation Result struct on the heap.
 func (f *Future) CompletePull(resp transport.PullResponse) {
-	if f == nil {
+	if f == nil || !f.completed.CompareAndSwap(0, 1) {
 		return
 	}
-	f.once.Do(func() {
-		if f.beforeComplete != nil {
-			f.beforeComplete(Result{Pull: resp})
-		}
-		copied := resp
-		f.mu.Lock()
-		f.pull = &copied
-		f.mu.Unlock()
-		close(f.done)
-	})
+	if f.beforeComplete != nil {
+		f.beforeComplete(Result{Pull: resp})
+	}
+	copied := resp
+	f.mu.Lock()
+	f.pull = &copied
+	f.publishLocked()
 }
 
 // CompleteErr publishes an error-only (or empty nil-error) completion without
 // allocating the full Result struct on the heap.
 func (f *Future) CompleteErr(err error) {
-	if f == nil {
+	if f == nil || !f.completed.CompareAndSwap(0, 1) {
 		return
 	}
-	f.once.Do(func() {
-		if f.beforeComplete != nil {
-			f.beforeComplete(Result{Err: err})
-		}
-		f.mu.Lock()
-		f.err = err
-		f.mu.Unlock()
-		close(f.done)
-	})
+	if f.beforeComplete != nil {
+		f.beforeComplete(Result{Err: err})
+	}
+	f.mu.Lock()
+	f.err = err
+	f.publishLocked()
 }
 
 // Done is closed when the future has a result.
@@ -128,7 +150,21 @@ func (f *Future) Done() <-chan struct{} {
 	if f == nil {
 		return nil
 	}
-	return f.done
+	f.mu.Lock()
+	f.doneUsed = true
+	if f.done != nil {
+		ch := f.done
+		f.mu.Unlock()
+		return ch
+	}
+	if f.published {
+		f.mu.Unlock()
+		return closedFutureDone
+	}
+	ch := make(chan struct{})
+	f.done = ch
+	f.mu.Unlock()
+	return ch
 }
 
 // Result returns the completed result. Callers should wait for Done or Await first.
@@ -170,29 +206,112 @@ func (f *Future) AppendBatchResult() (ch.AppendBatchResult, error) {
 
 // Await waits for completion or context cancellation.
 func (f *Future) Await(ctx context.Context) (Result, error) {
+	result, err, _ := f.AwaitStatus(ctx)
+	return result, err
+}
+
+// AwaitStatus waits for completion or context cancellation, reporting whether the
+// future itself completed (safe for pooled single-waiter release) versus being
+// abandoned due to caller context cancellation.
+func (f *Future) AwaitStatus(ctx context.Context) (Result, error, bool) {
 	if f == nil {
-		return Result{}, ch.ErrClosed
+		return Result{}, ch.ErrClosed, true
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if f.notify != nil {
+		select {
+		case <-f.notify:
+			result := f.Result()
+			return result, result.Err, true
+		default:
+		}
+		select {
+		case <-f.notify:
+			result := f.Result()
+			return result, result.Err, true
+		case <-ctx.Done():
+			select {
+			case <-f.notify:
+				result := f.Result()
+				return result, result.Err, true
+			default:
+			}
+			return Result{}, ctx.Err(), false
+		}
+	}
+	done := f.Done()
 	select {
-	case <-f.done:
+	case <-done:
 		result := f.Result()
-		return result, result.Err
+		return result, result.Err, true
 	default:
 	}
 	select {
-	case <-f.done:
+	case <-done:
 		result := f.Result()
-		return result, result.Err
+		return result, result.Err, true
 	case <-ctx.Done():
 		select {
-		case <-f.done:
+		case <-done:
 			result := f.Result()
-			return result, result.Err
+			return result, result.Err, true
 		default:
 		}
-		return Result{}, ctx.Err()
+		return Result{}, ctx.Err(), false
+	}
+}
+
+// AwaitAppendBatch waits for an append-batch completion without copying the
+// full multi-operation Result struct or materializing a lazy Done() channel on
+// pooled single-waiter futures.
+func (f *Future) AwaitAppendBatch(ctx context.Context) (ch.AppendBatchResult, error, bool) {
+	if f == nil {
+		return ch.AppendBatchResult{}, ch.ErrClosed, true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if f.notify != nil {
+		select {
+		case <-f.notify:
+			res, err := f.AppendBatchResult()
+			return res, err, true
+		default:
+		}
+		select {
+		case <-f.notify:
+			res, err := f.AppendBatchResult()
+			return res, err, true
+		case <-ctx.Done():
+			select {
+			case <-f.notify:
+				res, err := f.AppendBatchResult()
+				return res, err, true
+			default:
+			}
+			return ch.AppendBatchResult{}, ctx.Err(), false
+		}
+	}
+	done := f.Done()
+	select {
+	case <-done:
+		res, err := f.AppendBatchResult()
+		return res, err, true
+	default:
+	}
+	select {
+	case <-done:
+		res, err := f.AppendBatchResult()
+		return res, err, true
+	case <-ctx.Done():
+		select {
+		case <-done:
+			res, err := f.AppendBatchResult()
+			return res, err, true
+		default:
+		}
+		return ch.AppendBatchResult{}, ctx.Err(), false
 	}
 }

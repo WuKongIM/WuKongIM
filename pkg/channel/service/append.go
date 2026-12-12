@@ -55,7 +55,8 @@ func (c *cluster) appendBatch(ctx context.Context, req ch.AppendBatchRequest, so
 	defer reservation.Release()
 	opID := c.group.NextOpID()
 	started = time.Now()
-	event := reactor.Event{Kind: reactor.EventAppend, Key: key, Append: req, Context: ctx, OpID: opID}
+	pooledFuture := c.group.AcquireFuture()
+	event := reactor.Event{Kind: reactor.EventAppend, Key: key, Append: req, Context: ctx, OpID: opID, Future: pooledFuture}
 	if source != nil {
 		event.MQTTSourceActivation = true
 		event.MQTTSource = *source
@@ -67,12 +68,14 @@ func (c *cluster) appendBatch(ctx context.Context, req ch.AppendBatchRequest, so
 	}
 	c.observeAppendStage("runtime_append_submit", err, time.Since(started))
 	if err != nil {
+		c.group.ReleaseFuture(pooledFuture)
 		return ch.AppendBatchResult{}, err
 	}
 	started = time.Now()
 	phase = rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelRuntimeFutureWait)
-	batchResult, resErr, completed := awaitAppendBatchFuture(ctx, future)
+	batchResult, resErr, completed := future.AwaitAppendBatch(ctx)
 	if completed {
+		c.group.ReleaseFuture(future)
 		if phase != nil {
 			if resErr != nil {
 				phase.End(rpctrace.ResultFor(resErr))
@@ -117,25 +120,11 @@ var smallAppendChannelTypePrefixes = [...]string{
 }
 
 func awaitAppendBatchFuture(ctx context.Context, future *reactor.Future) (ch.AppendBatchResult, error, bool) {
-	select {
-	case <-future.Done():
-		res, err := future.AppendBatchResult()
-		return res, err, true
-	default:
+	res, err, completed := future.AwaitAppendBatch(ctx)
+	if !completed {
+		return ch.AppendBatchResult{}, nil, false
 	}
-	select {
-	case <-future.Done():
-		res, err := future.AppendBatchResult()
-		return res, err, true
-	case <-ctx.Done():
-		select {
-		case <-future.Done():
-			res, err := future.AppendBatchResult()
-			return res, err, true
-		default:
-			return ch.AppendBatchResult{}, nil, false
-		}
-	}
+	return res, err, true
 }
 
 func awaitAppendFuture(ctx context.Context, future *reactor.Future) (reactor.Result, bool) {

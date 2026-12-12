@@ -414,6 +414,9 @@ func (s *ChannelState) sortedPendingAppendOpIDs() []ch.OpID {
 }
 
 func (s *ChannelState) appendPendingAppendOrder(opID ch.OpID) {
+	if s.PendingAppendOrder == nil {
+		s.PendingAppendOrder = s.inlinePendingAppendOrder[:0]
+	}
 	for _, pending := range s.PendingAppendOrder {
 		if pending == opID {
 			return

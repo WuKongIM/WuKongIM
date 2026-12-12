@@ -34,13 +34,23 @@ type VoterProgress struct {
 // durableProofSink receives one voter's exact durable and committed proofs.
 type durableProofSink func(voter ch.NodeID, durableThrough uint64, committedThrough uint64)
 
+const inlineDurableProgressVoters = 4
+
+type voterProgressEntry struct {
+	voter    ch.NodeID
+	progress VoterProgress
+}
+
 // durableProgress records the highest proven durable and committed indexes per
 // voter under one authority. It uses its own lock so retention reads never wait
-// for Install, which holds the Channel sequencer lock across recovery. Entries
-// are bounded by the authority's voters (MaxVoters) and cleared on every authority advance.
+// for Install, which holds the Channel sequencer lock across recovery. Typical
+// 1..4 voter clusters stay inline without allocating a map; larger voter sets
+// spill to through while remaining bounded by MaxVoters and cleared on reset.
 type durableProgress struct {
 	mu        sync.Mutex
 	authority AuthorityID
+	inline    [inlineDurableProgressVoters]voterProgressEntry
+	inlineLen uint8
 	through   map[ch.NodeID]VoterProgress
 }
 
@@ -50,6 +60,8 @@ func (p *durableProgress) reset(authority AuthorityID) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.authority = authority
+	p.inline = [inlineDurableProgressVoters]voterProgressEntry{}
+	p.inlineLen = 0
 	clear(p.through)
 }
 
@@ -68,7 +80,37 @@ func (p *durableProgress) record(authority AuthorityID, voter ch.NodeID, durable
 		return
 	}
 	if p.through == nil {
-		p.through = make(map[ch.NodeID]VoterProgress)
+		for i := uint8(0); i < p.inlineLen; i++ {
+			if p.inline[i].voter == voter {
+				cur := p.inline[i].progress
+				if durableThrough > cur.Durable {
+					cur.Durable = durableThrough
+				}
+				if committedThrough > cur.Committed && committedThrough <= cur.Durable {
+					cur.Committed = committedThrough
+				}
+				p.inline[i].progress = cur
+				return
+			}
+		}
+		if int(p.inlineLen) < len(p.inline) {
+			var cur VoterProgress
+			if durableThrough > 0 {
+				cur.Durable = durableThrough
+			}
+			if committedThrough > 0 && committedThrough <= cur.Durable {
+				cur.Committed = committedThrough
+			}
+			p.inline[p.inlineLen] = voterProgressEntry{voter: voter, progress: cur}
+			p.inlineLen++
+			return
+		}
+		p.through = make(map[ch.NodeID]VoterProgress, int(p.inlineLen)+1)
+		for i := uint8(0); i < p.inlineLen; i++ {
+			p.through[p.inline[i].voter] = p.inline[i].progress
+		}
+		p.inline = [inlineDurableProgressVoters]voterProgressEntry{}
+		p.inlineLen = 0
 	}
 	cur := p.through[voter]
 	if durableThrough > cur.Durable {
@@ -91,6 +133,15 @@ func (p *durableProgress) sink(authority AuthorityID) durableProofSink {
 func (p *durableProgress) snapshot() (AuthorityID, map[ch.NodeID]uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.through == nil {
+		out := make(map[ch.NodeID]uint64, int(p.inlineLen))
+		for i := uint8(0); i < p.inlineLen; i++ {
+			if p.inline[i].progress.Durable > 0 {
+				out[p.inline[i].voter] = p.inline[i].progress.Durable
+			}
+		}
+		return p.authority, out
+	}
 	out := make(map[ch.NodeID]uint64, len(p.through))
 	for voter, progress := range p.through {
 		if progress.Durable > 0 {
@@ -104,6 +155,13 @@ func (p *durableProgress) snapshot() (AuthorityID, map[ch.NodeID]uint64) {
 func (p *durableProgress) snapshotAll() (AuthorityID, map[ch.NodeID]VoterProgress) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.through == nil {
+		out := make(map[ch.NodeID]VoterProgress, int(p.inlineLen))
+		for i := uint8(0); i < p.inlineLen; i++ {
+			out[p.inline[i].voter] = p.inline[i].progress
+		}
+		return p.authority, out
+	}
 	out := make(map[ch.NodeID]VoterProgress, len(p.through))
 	for voter, progress := range p.through {
 		out[voter] = progress

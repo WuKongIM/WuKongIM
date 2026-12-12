@@ -30,6 +30,17 @@ type Store struct {
 	// permissionTimers reuses stopped collection timers bounded to
 	// sendPermissionCohortMaxActive and drained on CloseSendPermissionReads.
 	permissionTimers []*time.Timer
+	// permissionResultSlices reuses cleared cap-8 aligned result slices for
+	// callers passing a reusable dst buffer, bounded to sendPermissionCohortMaxActive.
+	permissionResultSlices [][]PermissionMetadataReadResult
+	// permissionExecTimerMu is a leaf mutex protecting permissionExecTimers and
+	// permissionExecTimersClosed. It is strictly ordered below both
+	// permissionCohortMu and cohortExecContext.mu and never acquires another lock.
+	permissionExecTimerMu      sync.Mutex
+	permissionExecTimersClosed bool
+	// permissionExecTimers reuses AfterFunc deadline timers for cohort execution
+	// contexts, bounded to sendPermissionCohortMaxActive and drained on Close.
+	permissionExecTimers []*cohortExecTimer
 	// Zero selects the fixed product window; integration tests control seal time.
 	permissionCohortWindow time.Duration
 	// permissionGateMu makes permit assignment and waiting-position release atomic.

@@ -55,6 +55,7 @@ func (p *CompletionPool) Acquire(ctx context.Context, wantOwned bool) *Completio
 			done: make(chan struct{}, 1),
 			pool: p,
 		}
+		c.wakeFn = c.Wake
 	}
 	c.ctx = ctx
 	c.deadline = deadline
@@ -121,9 +122,32 @@ type Completion struct {
 	notified  bool
 	// result remains provisional until sendKnown, then immutable once decided.
 	result CompletionResult
-	// pool and refs manage multi-owner recycling for Conn-pooled completions.
-	pool *CompletionPool
-	refs atomic.Int32
+	// pool, refs, and wakeFn manage multi-owner recycling and zero-alloc cancel
+	// wakeups for Conn-pooled completions.
+	pool   *CompletionPool
+	refs   atomic.Int32
+	wakeFn func()
+}
+
+// Wake non-blockingly signals a pooled Completion's buffered wakeup channel so
+// a caller waiting on Done() rechecks Resolve() without needing ctx.Done().
+func (c *Completion) Wake() {
+	if c == nil || c.pool == nil {
+		return
+	}
+	select {
+	case c.done <- struct{}{}:
+	default:
+	}
+}
+
+// PoolWakeFunc returns the pre-bound Wake callback for pooled completions, or
+// nil for unpooled completions.
+func (c *Completion) PoolWakeFunc() func() {
+	if c == nil || c.pool == nil {
+		return nil
+	}
+	return c.wakeFn
 }
 
 func (c *Completion) retain() {

@@ -118,6 +118,68 @@ type Group struct {
 	storeCloses *storeCloseTracker
 	nextOp      atomic.Uint64
 	closed      atomic.Bool
+
+	// futureMu guards the bounded single-waiter Future free list for hot
+	// synchronous service calls (AppendBatch / ApplyMeta).
+	futureMu     sync.Mutex
+	futureClosed bool
+	futureFree   []*Future
+}
+
+func (g *Group) futurePoolCap() int {
+	if g == nil {
+		return 32
+	}
+	return max(32, len(g.reactors)*16)
+}
+
+// AcquireFuture borrows a single-waiter Future backed by a reusable buffered
+// notify channel. Callers must call ReleaseFuture only after the future has
+// completed (or Submit failed before enqueue) and never after Done() or cancel.
+func (g *Group) AcquireFuture() *Future {
+	if g == nil || g.closed.Load() {
+		return newPooledFuture()
+	}
+	g.futureMu.Lock()
+	if n := len(g.futureFree); n > 0 {
+		f := g.futureFree[n-1]
+		g.futureFree[n-1] = nil
+		g.futureFree = g.futureFree[:n-1]
+		g.futureMu.Unlock()
+		return f
+	}
+	g.futureMu.Unlock()
+	return newPooledFuture()
+}
+
+// ReleaseFuture resets and returns a completed, unescaped single-waiter Future
+// to the group's bounded free list.
+func (g *Group) ReleaseFuture(f *Future) {
+	if g == nil || f == nil || f.notify == nil || f.beforeComplete != nil {
+		return
+	}
+	f.mu.Lock()
+	if f.doneUsed || f.done != nil {
+		f.mu.Unlock()
+		return
+	}
+	f.published = false
+	f.appendBatch = ch.AppendBatchResult{}
+	f.err = nil
+	f.pull = nil
+	f.other = nil
+	f.mu.Unlock()
+	select {
+	case <-f.notify:
+	default:
+	}
+	f.completed.Store(0)
+	limit := g.futurePoolCap()
+	g.futureMu.Lock()
+	if !g.futureClosed && len(g.futureFree) < limit {
+		g.futureFree = append(g.futureFree, f)
+	}
+	g.futureMu.Unlock()
 }
 
 // NewGroup creates and starts a reactor group.
@@ -446,6 +508,11 @@ func (g *Group) Close() error {
 	wg.Wait()
 	poolErr := g.pools.Close()
 	g.storeCloses.sealAndWait()
+	g.futureMu.Lock()
+	g.futureClosed = true
+	clear(g.futureFree)
+	g.futureFree = nil
+	g.futureMu.Unlock()
 	return poolErr
 }
 

@@ -3,6 +3,8 @@ package proxy
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
@@ -21,15 +23,238 @@ const (
 	// Background embedding callers cannot retain a worker indefinitely. Normal
 	// SEND callers carry their own deadline, which always wins when earlier.
 	sendPermissionCohortMaxExecution = 30 * time.Second
+	maxPooledPermissionResultCap     = 8
+
+	cohortExecActive   uint32 = 0
+	cohortExecCanceled uint32 = 1
+	cohortExecExpired  uint32 = 2
 )
+
+var closedCohortExecDone = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+type cohortExecTimer struct {
+	mu     sync.Mutex
+	t      *time.Timer
+	target *cohortExecContext
+}
+
+func (pt *cohortExecTimer) arm(target *cohortExecContext, d time.Duration) {
+	pt.mu.Lock()
+	pt.target = target
+	if pt.t == nil {
+		pt.t = time.AfterFunc(d, pt.fire)
+	} else {
+		pt.t.Reset(d)
+	}
+	pt.mu.Unlock()
+}
+
+func (pt *cohortExecTimer) disarm() bool {
+	pt.mu.Lock()
+	stopped := pt.t != nil && pt.t.Stop()
+	pt.target = nil
+	pt.mu.Unlock()
+	return stopped
+}
+
+func (pt *cohortExecTimer) stopForClose() {
+	pt.mu.Lock()
+	if pt.t != nil {
+		pt.t.Stop()
+	}
+	pt.target = nil
+	pt.mu.Unlock()
+}
+
+func (pt *cohortExecTimer) fire() {
+	pt.mu.Lock()
+	target := pt.target
+	pt.target = nil
+	pt.mu.Unlock()
+	if target != nil {
+		target.terminate(cohortExecExpired)
+	}
+}
+
+// cohortExecContext is embedded inside sendPermissionCohort so cohort execution
+// avoids context.WithCancel, context.WithDeadline, cancel closures, and eager
+// Done() channel allocations while preserving exact cancellation, deadline, and
+// CloseSendPermissionReads timer draining semantics.
+type cohortExecContext struct {
+	store    *Store
+	state    atomic.Uint32
+	armed    atomic.Bool
+	mu       sync.Mutex
+	deadline time.Time
+	done     chan struct{}
+	closed   bool
+	timer    *cohortExecTimer
+	notify   func()
+}
+
+func (c *cohortExecContext) setDeadline(d time.Time) {
+	c.mu.Lock()
+	c.deadline = d
+	c.mu.Unlock()
+}
+
+func (c *cohortExecContext) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	d := c.deadline
+	c.mu.Unlock()
+	return d, !d.IsZero()
+}
+
+func (c *cohortExecContext) Value(any) any {
+	return nil
+}
+
+func (c *cohortExecContext) Err() error {
+	switch c.state.Load() {
+	case cohortExecCanceled:
+		return context.Canceled
+	case cohortExecExpired:
+		return context.DeadlineExceeded
+	}
+	c.mu.Lock()
+	d := c.deadline
+	c.mu.Unlock()
+	if !d.IsZero() && !time.Now().Before(d) {
+		c.terminate(cohortExecExpired)
+		return c.errFromState()
+	}
+	return nil
+}
+
+func (c *cohortExecContext) errFromState() error {
+	switch c.state.Load() {
+	case cohortExecCanceled:
+		return context.Canceled
+	case cohortExecExpired:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *cohortExecContext) armTimerLocked() bool {
+	if c.timer != nil || c.deadline.IsZero() {
+		return true
+	}
+	remaining := time.Until(c.deadline)
+	if remaining <= 0 {
+		c.state.CompareAndSwap(cohortExecActive, cohortExecExpired)
+		return false
+	}
+	pt := c.store.acquirePermissionExecTimer()
+	c.timer = pt
+	pt.arm(c, remaining)
+	return true
+}
+
+func (c *cohortExecContext) Done() <-chan struct{} {
+	if c.state.Load() != cohortExecActive {
+		return closedCohortExecDone
+	}
+	c.mu.Lock()
+	if c.done != nil {
+		ch := c.done
+		c.mu.Unlock()
+		return ch
+	}
+	c.armed.Store(true)
+	if c.state.Load() != cohortExecActive {
+		c.done = closedCohortExecDone
+		c.closed = true
+		c.mu.Unlock()
+		return closedCohortExecDone
+	}
+	if !c.armTimerLocked() {
+		c.done = closedCohortExecDone
+		c.closed = true
+		c.mu.Unlock()
+		return closedCohortExecDone
+	}
+	done := make(chan struct{})
+	c.done = done
+	c.mu.Unlock()
+	return done
+}
+
+// InstallCancelNotify registers one non-blocking wake callback without
+// allocating a Done() channel.
+func (c *cohortExecContext) InstallCancelNotify(notify func()) (installed bool, alreadyDone bool) {
+	if notify == nil {
+		return false, false
+	}
+	if c.state.Load() != cohortExecActive {
+		return false, true
+	}
+	c.mu.Lock()
+	if c.notify != nil {
+		c.mu.Unlock()
+		return false, false
+	}
+	c.armed.Store(true)
+	if c.state.Load() != cohortExecActive {
+		c.mu.Unlock()
+		return false, true
+	}
+	if !c.armTimerLocked() {
+		c.mu.Unlock()
+		return false, true
+	}
+	c.notify = notify
+	c.mu.Unlock()
+	return true, false
+}
+
+// DetachCancelNotify unregisters the wake callback before the caller recycles
+// its completion state.
+func (c *cohortExecContext) DetachCancelNotify() {
+	c.mu.Lock()
+	c.notify = nil
+	c.mu.Unlock()
+}
+
+func (c *cohortExecContext) cancel() {
+	c.terminate(cohortExecCanceled)
+}
+
+func (c *cohortExecContext) terminate(next uint32) {
+	c.state.CompareAndSwap(cohortExecActive, next)
+	if !c.armed.Load() {
+		return
+	}
+	c.mu.Lock()
+	pt := c.timer
+	c.timer = nil
+	notify := c.notify
+	c.notify = nil
+	if notify != nil {
+		notify()
+	}
+	if !c.closed && c.done != nil {
+		c.closed = true
+		close(c.done)
+	}
+	c.mu.Unlock()
+	if pt != nil {
+		c.store.releasePermissionExecTimer(pt)
+	}
+}
 
 // sendPermissionCohort owns only a sealed batch's fresh raw facts, never policy
 // decisions or a reusable result. All mutable ownership fields use the Store mu.
 type sendPermissionCohort struct {
 	// Arrival cutoff is checked under admission, even if timer scheduling lags.
 	collectUntil  time.Time
-	ctx           context.Context
-	cancel        context.CancelFunc
+	execCtx       cohortExecContext
+	cancelFn      context.CancelFunc
 	seal          chan struct{}
 	done          chan struct{}
 	inlineMembers [4]*sendPermissionCohortMember
@@ -40,16 +265,23 @@ type sendPermissionCohort struct {
 	finished      bool
 }
 
+func (c *sendPermissionCohort) cancel() {
+	if c.cancelFn != nil {
+		c.cancelFn()
+		return
+	}
+	c.execCtx.cancel()
+}
+
 type sendPermissionCohortMember struct {
 	// done publishes this member; cohort remains nil while it waits in FIFO.
-	done          chan struct{}
-	cohort        *sendPermissionCohort
-	prev, next    *sendPermissionCohortMember
-	ctx           context.Context
-	inlineReads   [2]PermissionMetadataRead
-	reads         []PermissionMetadataRead
-	inlineResults [2]PermissionMetadataReadResult
-	results       []PermissionMetadataReadResult
+	done        chan struct{}
+	cohort      *sendPermissionCohort
+	prev, next  *sendPermissionCohortMember
+	ctx         context.Context
+	inlineReads [4]PermissionMetadataRead
+	reads       []PermissionMetadataRead
+	results     []PermissionMetadataReadResult
 	// pending counts this caller's original inputs, including duplicates.
 	pending   int
 	published bool
@@ -162,7 +394,7 @@ func (s *Store) ReadSendPermissionMetadataBatchInto(ctx context.Context, reads [
 		} else {
 			execution, cancel = context.WithTimeout(ctx, sendPermissionCohortMaxExecution)
 		}
-		c = &sendPermissionCohort{ctx: execution, cancel: cancel, sealed: true}
+		c = &sendPermissionCohort{cancelFn: cancel, sealed: true}
 		if s.permissionCohorts == nil {
 			s.permissionCohorts = make(map[*sendPermissionCohort]struct{})
 		}
@@ -263,9 +495,14 @@ func (s *Store) ReadSendPermissionMetadataBatchInto(ctx context.Context, reads [
 			s.sealSendPermissionCohortLocked(c)
 		}
 	}
-	results := m.results
+	var results []PermissionMetadataReadResult
+	ownsResults := false
+	if m.published || (c != nil && c.finished) {
+		results = m.results
+		m.results = nil
+		ownsResults = results != nil
+	}
 	if c != nil && c.finished {
-		m.results = nil // transfer to the returning caller before releasing credits
 		s.releaseSendPermissionCohortMemberLocked(m)
 	}
 	s.permissionCohortMu.Unlock()
@@ -275,14 +512,23 @@ func (s *Store) ReadSendPermissionMetadataBatchInto(ctx context.Context, reads [
 		<-c.done
 	}
 	if err := ctx.Err(); err != nil {
+		if ownsResults {
+			s.releasePermissionResultSlice(results)
+		}
 		return fail(err)
 	}
 	if len(results) == 0 {
+		if ownsResults {
+			s.releasePermissionResultSlice(results)
+		}
 		return fail(context.Canceled)
 	}
 	if cap(dst) >= len(results) {
 		out := dst[:len(results)]
 		copy(out, results)
+		if ownsResults {
+			s.releasePermissionResultSlice(results)
+		}
 		return out
 	}
 	return results
@@ -291,8 +537,12 @@ func (s *Store) ReadSendPermissionMetadataBatchInto(ctx context.Context, reads [
 // newSendPermissionCohortLocked registers ownership before any launch or Close.
 // A zero cutoff is an already-ready batch and never creates a collection timer.
 func (s *Store) newSendPermissionCohortLocked(cutoff time.Time) *sendPermissionCohort {
-	root, cancel := context.WithCancel(context.Background())
-	c := &sendPermissionCohort{ctx: root, cancel: cancel, seal: make(chan struct{}), done: make(chan struct{}), collectUntil: cutoff}
+	c := &sendPermissionCohort{
+		execCtx:      cohortExecContext{store: s},
+		seal:         make(chan struct{}),
+		done:         make(chan struct{}),
+		collectUntil: cutoff,
+	}
 	c.members = c.inlineMembers[:0]
 	if s.permissionCohorts == nil {
 		s.permissionCohorts = make(map[*sendPermissionCohort]struct{})
@@ -339,7 +589,7 @@ func (s *Store) removeSendPermissionPendingLocked(m *sendPermissionCohortMember)
 func (s *Store) dropSendPermissionPendingLocked(m *sendPermissionCohortMember) {
 	m.live = false
 	m.reads = nil
-	m.inlineReads = [2]PermissionMetadataRead{}
+	m.inlineReads = [4]PermissionMetadataRead{}
 	s.releaseSendPermissionCohortMemberLocked(m)
 	close(m.done)
 }
@@ -416,6 +666,68 @@ func (s *Store) releasePermissionTimer(t *time.Timer) {
 	s.permissionCohortMu.Unlock()
 }
 
+func (s *Store) acquirePermissionExecTimer() *cohortExecTimer {
+	s.permissionExecTimerMu.Lock()
+	if n := len(s.permissionExecTimers); n > 0 {
+		pt := s.permissionExecTimers[n-1]
+		s.permissionExecTimers[n-1] = nil
+		s.permissionExecTimers = s.permissionExecTimers[:n-1]
+		s.permissionExecTimerMu.Unlock()
+		return pt
+	}
+	s.permissionExecTimerMu.Unlock()
+	return &cohortExecTimer{}
+}
+
+func (s *Store) releasePermissionExecTimer(pt *cohortExecTimer) {
+	if pt == nil {
+		return
+	}
+	if !pt.disarm() {
+		return
+	}
+	s.permissionExecTimerMu.Lock()
+	if !s.permissionExecTimersClosed && len(s.permissionExecTimers) < sendPermissionCohortMaxActive {
+		s.permissionExecTimers = append(s.permissionExecTimers, pt)
+		s.permissionExecTimerMu.Unlock()
+		return
+	}
+	s.permissionExecTimerMu.Unlock()
+	pt.stopForClose()
+}
+
+func (s *Store) acquirePermissionResultSlice(n int) []PermissionMetadataReadResult {
+	if n <= 0 {
+		return nil
+	}
+	if n > maxPooledPermissionResultCap {
+		return make([]PermissionMetadataReadResult, n)
+	}
+	s.permissionCohortMu.Lock()
+	if k := len(s.permissionResultSlices); k > 0 {
+		sl := s.permissionResultSlices[k-1]
+		s.permissionResultSlices[k-1] = nil
+		s.permissionResultSlices = s.permissionResultSlices[:k-1]
+		s.permissionCohortMu.Unlock()
+		return sl[:n]
+	}
+	s.permissionCohortMu.Unlock()
+	return make([]PermissionMetadataReadResult, n, maxPooledPermissionResultCap)
+}
+
+func (s *Store) releasePermissionResultSlice(sl []PermissionMetadataReadResult) {
+	if cap(sl) == 0 || cap(sl) > maxPooledPermissionResultCap {
+		return
+	}
+	full := sl[:cap(sl)]
+	clear(full)
+	s.permissionCohortMu.Lock()
+	if !s.permissionCohortClosed && len(s.permissionResultSlices) < sendPermissionCohortMaxActive {
+		s.permissionResultSlices = append(s.permissionResultSlices, full[:0])
+	}
+	s.permissionCohortMu.Unlock()
+}
+
 func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	if !c.collectUntil.IsZero() {
 		if d := time.Until(c.collectUntil); d > 0 {
@@ -423,7 +735,6 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 			select {
 			case <-timer.C:
 			case <-c.seal:
-			case <-c.ctx.Done():
 			}
 			s.releasePermissionTimer(timer)
 		}
@@ -450,8 +761,9 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 		deadline = latest
 	}
 	s.permissionCohortMu.Unlock()
-	execution, cancel := context.WithDeadline(c.ctx, deadline)
-	defer cancel()
+	c.execCtx.setDeadline(deadline)
+	defer c.execCtx.cancel()
+	var execution context.Context = &c.execCtx
 	var attempts sendtrace.PermissionAttempts
 	var unique []PermissionMetadataRead
 	// Reverse links cost one entry per original input (at most 4096), so
@@ -471,11 +783,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 		)
 		if m.ctx.Err() == nil {
 			attempts.AddContext(m.ctx)
-			if len(m.reads) <= len(m.inlineResults) {
-				memberResults = m.inlineResults[:len(m.reads)]
-			} else {
-				memberResults = make([]PermissionMetadataReadResult, len(m.reads))
-			}
+			memberResults = s.acquirePermissionResultSlice(len(m.reads))
 			if len(m.reads) <= 8 {
 				unique = m.reads
 				for i := 1; i < len(m.reads); i++ {
@@ -516,18 +824,24 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 			// directly into memberResults without allocating a per-fact callback
 			// closure or locking permissionCohortMu per fact.
 			memberResults = s.readSendPermissionMetadataBatchInto(execution, unique, memberResults)
+			var abandoned []PermissionMetadataReadResult
 			s.permissionCohortMu.Lock()
 			if !m.returned && m.ctx.Err() == nil {
 				m.results = memberResults
 				m.published = true
 				close(m.done)
+			} else {
+				abandoned = memberResults
 			}
 			m.reads = nil
-			m.inlineReads = [2]PermissionMetadataRead{}
+			m.inlineReads = [4]PermissionMetadataRead{}
 			unique = nil
 			m.ctx = nil
 			if m.returned {
-				m.results = nil
+				if m.results != nil {
+					abandoned = m.results
+					m.results = nil
+				}
 				s.releaseSendPermissionCohortMemberLocked(m)
 			}
 			if !m.published {
@@ -543,6 +857,9 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 			close(c.done)
 			next := s.dispatchSendPermissionReadyLocked()
 			s.permissionCohortMu.Unlock()
+			if abandoned != nil {
+				s.releasePermissionResultSlice(abandoned)
+			}
 			if next != nil {
 				s.startSendPermissionCohort(next)
 			}
@@ -574,12 +891,14 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 				close(m.done)
 			}
 		})
+		var abandoned []PermissionMetadataReadResult
 		s.permissionCohortMu.Lock()
 		m.reads = nil
-		m.inlineReads = [2]PermissionMetadataRead{}
+		m.inlineReads = [4]PermissionMetadataRead{}
 		unique = nil
 		m.ctx = nil
 		if m.returned {
+			abandoned = m.results
 			m.results = nil
 			s.releaseSendPermissionCohortMemberLocked(m)
 		}
@@ -596,6 +915,9 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 		close(c.done)
 		next := s.dispatchSendPermissionReadyLocked()
 		s.permissionCohortMu.Unlock()
+		if abandoned != nil {
+			s.releasePermissionResultSlice(abandoned)
+		}
 		if next != nil {
 			s.startSendPermissionCohort(next)
 		}
@@ -618,11 +940,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 			continue
 		}
 		attempts.AddContext(m.ctx)
-		if len(m.reads) <= len(m.inlineResults) {
-			results[memberIndex] = m.inlineResults[:len(m.reads)]
-		} else {
-			results[memberIndex] = make([]PermissionMetadataReadResult, len(m.reads))
-		}
+		results[memberIndex] = s.acquirePermissionResultSlice(len(m.reads))
 		for i, r := range m.reads {
 			index, ok := indexes[r]
 			if !ok {
@@ -672,10 +990,11 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 			}
 		}
 	})
+	var abandoned [][]PermissionMetadataReadResult
 	s.permissionCohortMu.Lock()
 	for _, m := range members {
 		m.reads = nil
-		m.inlineReads = [2]PermissionMetadataRead{}
+		m.inlineReads = [4]PermissionMetadataRead{}
 	}
 	// Early publication does not refund shared physical ownership. Drop all
 	// borrowed DTO/consumer references after the reader joins, before refunds.
@@ -683,7 +1002,10 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	for _, m := range members {
 		m.ctx = nil
 		if m.returned {
-			m.results = nil
+			if m.results != nil {
+				abandoned = append(abandoned, m.results)
+				m.results = nil
+			}
 			s.releaseSendPermissionCohortMemberLocked(m)
 		}
 		if !m.published {
@@ -700,6 +1022,9 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	close(c.done)
 	next := s.dispatchSendPermissionReadyLocked()
 	s.permissionCohortMu.Unlock()
+	for _, sl := range abandoned {
+		s.releasePermissionResultSlice(sl)
+	}
 	s.startSendPermissionCohort(next)
 }
 
@@ -723,6 +1048,16 @@ func (s *Store) CloseSendPermissionReads() {
 	if s == nil {
 		return
 	}
+	s.permissionExecTimerMu.Lock()
+	s.permissionExecTimersClosed = true
+	execTimers := s.permissionExecTimers
+	s.permissionExecTimers = nil
+	s.permissionExecTimerMu.Unlock()
+	for _, pt := range execTimers {
+		if pt != nil {
+			pt.stopForClose()
+		}
+	}
 	s.permissionCohortMu.Lock()
 	s.permissionCohortClosed = true
 	for m := s.permissionPendingHead; m != nil; m = s.permissionPendingHead {
@@ -735,6 +1070,8 @@ func (s *Store) CloseSendPermissionReads() {
 	}
 	timers := s.permissionTimers
 	s.permissionTimers = nil
+	clear(s.permissionResultSlices)
+	s.permissionResultSlices = nil
 	s.permissionCohortMu.Unlock()
 	for _, t := range timers {
 		if t != nil {

@@ -7,8 +7,13 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/contracts/onlinedelivery"
 	runtimedelivery "github.com/WuKongIM/WuKongIM/internal/runtime/delivery"
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 	"github.com/WuKongIM/WuKongIM/pkg/wklog"
 )
+
+type ownedResponseRPCNode interface {
+	CallRPCOwned(context.Context, uint64, uint8, []byte) (transport.OwnedBuffer, error)
+}
 
 // DeliveryPushRPCServiceID is the cluster RPC service for owner-node delivery batches.
 const DeliveryPushRPCServiceID uint8 = clusternet.RPCDeliveryPush
@@ -96,11 +101,21 @@ func (c *Client) PushBatch(ctx context.Context, nodeID uint64, cmd runtimedelive
 	if err != nil {
 		return runtimedelivery.PushResult{}, err
 	}
-	respBody, err := c.node.CallRPC(ctx, nodeID, DeliveryPushRPCServiceID, body)
-	if err != nil {
-		return runtimedelivery.PushResult{}, err
+	var resp deliveryPushResponse
+	if ownedNode, ok := c.node.(ownedResponseRPCNode); ok {
+		respBuf, callErr := ownedNode.CallRPCOwned(ctx, nodeID, DeliveryPushRPCServiceID, body)
+		if callErr != nil {
+			return runtimedelivery.PushResult{}, callErr
+		}
+		resp, err = decodeDeliveryPushResponse(respBuf.Bytes())
+		respBuf.Release()
+	} else {
+		respBody, callErr := c.node.CallRPC(ctx, nodeID, DeliveryPushRPCServiceID, body)
+		if callErr != nil {
+			return runtimedelivery.PushResult{}, callErr
+		}
+		resp, err = decodeDeliveryPushResponse(respBody)
 	}
-	resp, err := decodeDeliveryPushResponse(respBody)
 	if err != nil {
 		return runtimedelivery.PushResult{}, err
 	}
@@ -124,11 +139,24 @@ func (c *Client) PushOwner(ctx context.Context, cmd onlinedelivery.OwnerPush) (o
 	if err != nil {
 		return onlinedelivery.OwnerPushResult{}, err
 	}
-	respBody, err := c.node.CallRPC(ctx, cmd.OwnerNodeID, DeliveryPushRPCServiceID, body)
-	if err != nil {
-		return onlinedelivery.OwnerPushResult{}, err
+	var (
+		status string
+		result onlinedelivery.OwnerPushResult
+	)
+	if ownedNode, ok := c.node.(ownedResponseRPCNode); ok {
+		respBuf, callErr := ownedNode.CallRPCOwned(ctx, cmd.OwnerNodeID, DeliveryPushRPCServiceID, body)
+		if callErr != nil {
+			return onlinedelivery.OwnerPushResult{}, callErr
+		}
+		status, result, err = decodeOnlineDeliveryPushResponse(respBuf.Bytes())
+		respBuf.Release()
+	} else {
+		respBody, callErr := c.node.CallRPC(ctx, cmd.OwnerNodeID, DeliveryPushRPCServiceID, body)
+		if callErr != nil {
+			return onlinedelivery.OwnerPushResult{}, callErr
+		}
+		status, result, err = decodeOnlineDeliveryPushResponse(respBody)
 	}
-	status, result, err := decodeOnlineDeliveryPushResponse(respBody)
 	if err != nil {
 		return onlinedelivery.OwnerPushResult{}, err
 	}

@@ -200,13 +200,27 @@ func (p *Pool) runTaskGroup(ctx context.Context, group []queuedTask) {
 		}
 	}
 	defer p.outstanding.Add(-int64(len(group)))
+	if len(group) == 1 {
+		p.observeWait(group[0].task.Kind, time.Since(group[0].enqueuedAt))
+		running := int(p.inflight.Add(1))
+		p.observeInflight(running)
+		started := time.Now()
+		result, _ := p.runSingleQueuedSafely(ctx, group[0])
+		result.Duration = nonNegativeDuration(time.Since(started))
+		p.observeTask(result.Kind, result.Err, result.Duration)
+		running = int(p.inflight.Add(-1))
+		p.observeInflight(running)
+		p.sink.Complete(result)
+		return
+	}
 	for _, queued := range group {
 		p.observeWait(queued.task.Kind, time.Since(queued.enqueuedAt))
 	}
 	running := int(p.inflight.Add(1))
 	p.observeInflight(running)
 	started := time.Now()
-	results, _ := p.runQueuedGroupSafely(ctx, group)
+	var inlineResults [8]Result
+	results, _ := p.runQueuedGroupSafelyInto(ctx, group, inlineResults[:0])
 	duration := nonNegativeDuration(time.Since(started))
 	for i := range results {
 		results[i].Duration = duration
@@ -219,12 +233,37 @@ func (p *Pool) runTaskGroup(ctx context.Context, group []queuedTask) {
 	}
 }
 
-func (p *Pool) runQueuedGroupSafely(ctx context.Context, group []queuedTask) (results []Result, recovered bool) {
+func (p *Pool) runSingleQueuedSafely(ctx context.Context, queued queuedTask) (result Result, recovered bool) {
 	defer func() {
 		if value := recover(); value != nil {
 			recovered = true
 			err := fmt.Errorf("channel worker panic: %v", value)
-			results = make([]Result, 0, len(group))
+			result = Result{Kind: queued.task.Kind, Fence: queued.task.Fence, Err: err}
+			if queued.task.Kind == TaskStoreAppend {
+				result.StoreAppend = &StoreAppendResult{Outcome: store.AppendOutcomeUnknown}
+			}
+		}
+	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return queued.task.Run(ctx, p.deps), false
+}
+
+func (p *Pool) runQueuedGroupSafely(ctx context.Context, group []queuedTask) (results []Result, recovered bool) {
+	return p.runQueuedGroupSafelyInto(ctx, group, nil)
+}
+
+func (p *Pool) runQueuedGroupSafelyInto(ctx context.Context, group []queuedTask, dst []Result) (results []Result, recovered bool) {
+	defer func() {
+		if value := recover(); value != nil {
+			recovered = true
+			err := fmt.Errorf("channel worker panic: %v", value)
+			if cap(dst) >= len(group) {
+				results = dst[:0]
+			} else {
+				results = make([]Result, 0, len(group))
+			}
 			for _, queued := range group {
 				result := Result{Kind: queued.task.Kind, Fence: queued.task.Fence, Err: err}
 				if queued.task.Kind == TaskStoreAppend {
@@ -234,10 +273,14 @@ func (p *Pool) runQueuedGroupSafely(ctx context.Context, group []queuedTask) (re
 			}
 		}
 	}()
-	return p.runQueuedGroup(ctx, group), false
+	return p.runQueuedGroupInto(ctx, group, dst), false
 }
 
 func (p *Pool) runQueuedGroup(ctx context.Context, group []queuedTask) []Result {
+	return p.runQueuedGroupInto(ctx, group, nil)
+}
+
+func (p *Pool) runQueuedGroupInto(ctx context.Context, group []queuedTask, dst []Result) []Result {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -268,7 +311,12 @@ func (p *Pool) runQueuedGroup(ctx context.Context, group []queuedTask) []Result 
 			}
 		}
 	}
-	results := make([]Result, 0, len(group))
+	var results []Result
+	if cap(dst) >= len(group) {
+		results = dst[:0]
+	} else {
+		results = make([]Result, 0, len(group))
+	}
 	for _, queued := range group {
 		results = append(results, queued.task.Run(ctx, p.deps))
 	}

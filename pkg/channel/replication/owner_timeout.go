@@ -93,6 +93,7 @@ type ownerTimeoutContext struct {
 	done   chan struct{}
 	closed bool
 	timer  *ownerTimeoutTimer
+	notify func()
 }
 
 // ownerTimeoutPool amortizes timer allocations and avoids parent cancelCtx
@@ -321,28 +322,92 @@ func (c *ownerTimeoutContext) Done() <-chan struct{} {
 		c.mu.Unlock()
 		return closedOwnerTimeoutDone
 	}
-	p := c.pool
-	p.mu.Lock()
-	pt, ok := p.attachAndPopTimerLocked(c)
-	p.mu.Unlock()
-	if !ok {
-		c.state.CompareAndSwap(ownerTimeoutActive, ownerTimeoutCanceled)
-		c.done = closedOwnerTimeoutDone
-		c.closed = true
-		c.armedState.Store(ownerTimeoutReady)
-		c.mu.Unlock()
-		return closedOwnerTimeoutDone
-	}
-	if pt == nil {
-		pt = &ownerTimeoutTimer{}
+	if c.timer == nil {
+		p := c.pool
+		p.mu.Lock()
+		pt, ok := p.attachAndPopTimerLocked(c)
+		p.mu.Unlock()
+		if !ok {
+			c.state.CompareAndSwap(ownerTimeoutActive, ownerTimeoutCanceled)
+			c.done = closedOwnerTimeoutDone
+			c.closed = true
+			c.armedState.Store(ownerTimeoutReady)
+			c.mu.Unlock()
+			return closedOwnerTimeoutDone
+		}
+		if pt == nil {
+			pt = &ownerTimeoutTimer{}
+		}
+		c.timer = pt
+		pt.arm(c, remaining)
 	}
 	done := make(chan struct{})
 	c.done = done
-	c.timer = pt
-	pt.arm(c, remaining)
 	c.armedState.Store(ownerTimeoutReady)
 	c.mu.Unlock()
 	return done
+}
+
+// InstallCancelNotify registers a single non-blocking wake callback for
+// termination without allocating a Done() channel. Callers must call
+// DetachCancelNotify before releasing or recycling the target wake receiver.
+func (c *ownerTimeoutContext) InstallCancelNotify(notify func()) (installed bool, alreadyDone bool) {
+	if notify == nil {
+		return false, false
+	}
+	if c.state.Load() != ownerTimeoutActive {
+		return false, true
+	}
+	if c.pool.ownerCanceledAtomic.Load() || c.pool.ownerCtx.Err() != nil {
+		c.state.CompareAndSwap(ownerTimeoutActive, ownerTimeoutCanceled)
+		return false, true
+	}
+	remaining := time.Until(c.deadline)
+	if remaining <= 0 {
+		c.state.CompareAndSwap(ownerTimeoutActive, ownerTimeoutExpired)
+		return false, true
+	}
+	c.mu.Lock()
+	if c.notify != nil {
+		c.mu.Unlock()
+		return false, false
+	}
+	// Dekker check: mark arming before rechecking state, while terminate()
+	// updates state before reading armedState.
+	if c.armedState.Load() == ownerTimeoutUnarmed {
+		c.armedState.Store(ownerTimeoutArming)
+	}
+	if c.state.Load() != ownerTimeoutActive {
+		c.mu.Unlock()
+		return false, true
+	}
+	if c.timer == nil {
+		p := c.pool
+		p.mu.Lock()
+		pt, ok := p.attachAndPopTimerLocked(c)
+		p.mu.Unlock()
+		if !ok {
+			c.state.CompareAndSwap(ownerTimeoutActive, ownerTimeoutCanceled)
+			c.mu.Unlock()
+			return false, true
+		}
+		if pt == nil {
+			pt = &ownerTimeoutTimer{}
+		}
+		c.timer = pt
+		pt.arm(c, remaining)
+	}
+	c.notify = notify
+	c.mu.Unlock()
+	return true, false
+}
+
+// DetachCancelNotify clears the installed wake callback while holding c.mu so
+// terminate() cannot invoke it after DetachCancelNotify returns.
+func (c *ownerTimeoutContext) DetachCancelNotify() {
+	c.mu.Lock()
+	c.notify = nil
+	c.mu.Unlock()
 }
 
 func (c *ownerTimeoutContext) cancel() {
@@ -357,6 +422,11 @@ func (c *ownerTimeoutContext) terminate(next uint32) {
 	c.mu.Lock()
 	pt := c.timer
 	c.timer = nil
+	notify := c.notify
+	c.notify = nil
+	if notify != nil {
+		notify()
+	}
 	if !c.closed && c.done != nil {
 		c.closed = true
 		close(c.done)

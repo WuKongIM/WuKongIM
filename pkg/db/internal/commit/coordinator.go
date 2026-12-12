@@ -204,16 +204,30 @@ type Coordinator struct {
 
 const maxPooledPendingStates = 64
 
+type cancelNotifyContext interface {
+	InstallCancelNotify(notify func()) (installed bool, alreadyDone bool)
+	DetachCancelNotify()
+}
+
 // pendingRequestState consolidates per-submission synchronization state and the
 // buffered result channel into one coordinator-scoped reusable allocation owned
 // jointly by the submitter and the single terminal complete() transition (refs = 2).
 type pendingRequestState struct {
-	owner      *Coordinator
-	done       chan SubmitResult
-	queueSlots chan struct{}
-	finalized  atomic.Bool
-	slotFreed  atomic.Bool
-	refs       atomic.Int32
+	owner        *Coordinator
+	done         chan SubmitResult
+	cancelWake   chan struct{}
+	cancelWakeFn func()
+	queueSlots   chan struct{}
+	finalized    atomic.Bool
+	slotFreed    atomic.Bool
+	refs         atomic.Int32
+}
+
+func (s *pendingRequestState) wakeCancel() {
+	select {
+	case s.cancelWake <- struct{}{}:
+	default:
+	}
 }
 
 func (c *Coordinator) acquirePendingRequestState() *pendingRequestState {
@@ -229,9 +243,15 @@ func (c *Coordinator) acquirePendingRequestState() *pendingRequestState {
 	}
 	if s == nil {
 		s = &pendingRequestState{
-			owner: c,
-			done:  make(chan SubmitResult, 1),
+			owner:      c,
+			done:       make(chan SubmitResult, 1),
+			cancelWake: make(chan struct{}, 1),
 		}
+		s.cancelWakeFn = s.wakeCancel
+	}
+	select {
+	case <-s.cancelWake:
+	default:
 	}
 	s.owner = c
 	s.queueSlots = nil
@@ -248,6 +268,10 @@ func releasePendingRequestState(s *pendingRequestState) {
 	if s.refs.Add(-1) == 0 {
 		select {
 		case <-s.done:
+		default:
+		}
+		select {
+		case <-s.cancelWake:
 		default:
 		}
 		owner := s.owner
@@ -390,19 +414,30 @@ func (c *Coordinator) submitResult(ctx context.Context, pending pendingRequest) 
 		pending.complete(result)
 		return result
 	}
+	if err := ctx.Err(); err != nil {
+		c.acceptMu.RUnlock()
+		result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: err}
+		pending.complete(result)
+		return result
+	}
 	select {
 	case c.queueSlots <- struct{}{}:
 		pending.state.queueSlots = c.queueSlots
-	case <-ctx.Done():
-		c.acceptMu.RUnlock()
-		result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ctx.Err()}
-		pending.complete(result)
-		return result
-	case <-c.stopCh:
-		c.acceptMu.RUnlock()
-		result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ErrClosed}
-		pending.complete(result)
-		return result
+	default:
+		select {
+		case c.queueSlots <- struct{}{}:
+			pending.state.queueSlots = c.queueSlots
+		case <-ctx.Done():
+			c.acceptMu.RUnlock()
+			result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ctx.Err()}
+			pending.complete(result)
+			return result
+		case <-c.stopCh:
+			c.acceptMu.RUnlock()
+			result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ErrClosed}
+			pending.complete(result)
+			return result
+		}
 	}
 	// Admission measures queue-credit acquisition; queue time includes reserved
 	// credit before intake handoff and all owner-local priority-buffer residence.
@@ -411,18 +446,64 @@ func (c *Coordinator) submitResult(ctx context.Context, pending pendingRequest) 
 	case c.requests <- pending:
 		c.acceptMu.RUnlock()
 		c.observeQueueDepth()
-	case <-ctx.Done():
-		c.acceptMu.RUnlock()
-		result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ctx.Err()}
-		pending.complete(result)
-		return result
-	case <-c.stopCh:
-		c.acceptMu.RUnlock()
-		result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ErrClosed}
-		pending.complete(result)
-		return result
+	default:
+		select {
+		case c.requests <- pending:
+			c.acceptMu.RUnlock()
+			c.observeQueueDepth()
+		case <-ctx.Done():
+			c.acceptMu.RUnlock()
+			result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ctx.Err()}
+			pending.complete(result)
+			return result
+		case <-c.stopCh:
+			c.acceptMu.RUnlock()
+			result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ErrClosed}
+			pending.complete(result)
+			return result
+		}
 	}
 
+	select {
+	case result = <-pending.done:
+		return result
+	default:
+	}
+	if pending.state != nil && pending.state.cancelWakeFn != nil {
+		if cn, ok := ctx.(cancelNotifyContext); ok {
+			installed, alreadyDone := cn.InstallCancelNotify(pending.state.cancelWakeFn)
+			if alreadyDone {
+				select {
+				case result = <-pending.done:
+					return result
+				default:
+					return SubmitResult{Outcome: OutcomeUnknown, Err: ctx.Err()}
+				}
+			}
+			if installed {
+				defer cn.DetachCancelNotify()
+				select {
+				case result = <-pending.done:
+					return result
+				case <-pending.state.cancelWake:
+					select {
+					case result = <-pending.done:
+						return result
+					default:
+						return SubmitResult{Outcome: OutcomeUnknown, Err: ctx.Err()}
+					}
+				case <-c.doneCh:
+					select {
+					case result = <-pending.done:
+						return result
+					default:
+						pending.complete(SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ErrClosed})
+						return <-pending.done
+					}
+				}
+			}
+		}
+	}
 	select {
 	case result = <-pending.done:
 		return result
