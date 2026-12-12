@@ -236,7 +236,11 @@ type App struct {
 	managerStarted         bool
 	prometheusStarted      bool
 	gatewayStarted         bool
-	deliveryErrors         atomic.Uint64
+	// gatewayReady reports whether a configured gateway runtime has completed
+	// Start and has not entered shutdown, allowing /readyz to inspect admission
+	// readiness without blocking on lifecycleMu.
+	gatewayReady   atomic.Bool
+	deliveryErrors atomic.Uint64
 }
 
 // New creates an internal App.
