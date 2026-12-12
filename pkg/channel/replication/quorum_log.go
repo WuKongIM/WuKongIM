@@ -363,20 +363,23 @@ func (s *quorumChannel) clearPendingLocked() {
 }
 
 // resolveRoundLocked applies one terminal durability result to the sequencer.
-func (l *quorumLog) resolveRoundLocked(ctx context.Context, state *quorumChannel, round durableProposal, result durableRoundResult, err error) (Receipt, error) {
+// clearOnUnwritten is true only for a newly sealed round; a retry of already
+// ambiguous pending debt must not clear pending when a later attempt fails
+// before writing.
+func (l *quorumLog) resolveRoundLocked(ctx context.Context, state *quorumChannel, round durableProposal, result durableRoundResult, err error, clearOnUnwritten bool) (Receipt, error) {
 	if err != nil && errors.Is(err, ch.ErrStaleMeta) {
 		// A replica refused this authority for a newer one: this sequencer is a
 		// stale owner. Unknown local debt stays pending until a reinstall, which
 		// a newer promise also refuses.
-		if result.outcome == ch.AppendOutcomeDefinitelyNotWritten {
+		if clearOnUnwritten && result.outcome == ch.AppendOutcomeDefinitelyNotWritten {
 			state.clearPendingLocked()
 		}
 		state.ready = false
 		return Receipt{}, ch.ErrStaleMeta
 	}
 	if err != nil {
-		// Definitively unwritten rounds release pending sequencing, never unknown debt.
-		if result.outcome == ch.AppendOutcomeDefinitelyNotWritten {
+		// Definitively unwritten fresh rounds release pending sequencing, never unknown debt.
+		if clearOnUnwritten && result.outcome == ch.AppendOutcomeDefinitelyNotWritten {
 			state.clearPendingLocked()
 		}
 		if result.outcome == ch.AppendOutcomeConflict {
@@ -416,13 +419,13 @@ func (l *quorumLog) commitLocked(ctx context.Context, state *quorumChannel, prop
 	if err := ctx.Err(); err != nil {
 		return Receipt{}, err
 	}
-	receipt, round, done, _, err := l.beginLocked(ctx, state, proposal)
+	receipt, round, done, created, err := l.beginLocked(ctx, state, proposal)
 	if err != nil || done {
 		return receipt, err
 	}
 	result, err := runDurableRoundWithProgress(ctx, l.cfg.Local, state.authority.Voters, state.authority.WriteQuorum, round, l.cfg.Durability, &state.progress, state.authority.ID)
 	decisionPhase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelQuorumDecision)
-	receipt, err = l.resolveRoundLocked(ctx, state, round, result, err)
+	receipt, err = l.resolveRoundLocked(ctx, state, round, result, err, created)
 	decisionPhase.End(rpctrace.ResultFor(err))
 	return receipt, err
 }
@@ -488,7 +491,7 @@ func (l *quorumLog) submitCommitCore(ctx context.Context, proposal Proposal, com
 	writeQuorum := state.authority.WriteQuorum
 	state.inflight = true
 	state.mu.Unlock()
-	err = startDurableRoundForCommit(ctx, l, state, authorityID, voters, writeQuorum, round, complete, receiver)
+	err = startDurableRoundForCommit(ctx, l, state, authorityID, voters, writeQuorum, round, created, complete, receiver)
 	if err != nil {
 		state.mu.Lock()
 		state.inflight = false
@@ -500,6 +503,94 @@ func (l *quorumLog) submitCommitCore(ctx context.Context, proposal Proposal, com
 		return err
 	}
 	return nil
+}
+
+// ResolvePending synchronously re-drives any ambiguous pending proposal retained
+// under expected so the sequencer can unblock newer proposals once storage or
+// quorum recovers. It returns resolved=false, err=nil when nothing is pending.
+func (l *quorumLog) ResolvePending(ctx context.Context, key ch.ChannelKey, expected AuthorityID) (Receipt, bool, error) {
+	if l == nil || ctx == nil || key == "" || expected == (AuthorityID{}) {
+		return Receipt{}, false, ch.ErrInvalidConfig
+	}
+	if err := ctx.Err(); err != nil {
+		return Receipt{}, false, err
+	}
+	state := l.existingChannel(key)
+	if state == nil {
+		return Receipt{}, false, ch.ErrNotReady
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.ready {
+		return Receipt{}, false, ch.ErrNotReady
+	}
+	if expected != state.authority.ID {
+		return Receipt{}, false, ch.ErrStaleMeta
+	}
+	if state.authority.WriteFence.Set() {
+		return Receipt{}, false, ch.ErrWriteFenced
+	}
+	if state.inflight {
+		return Receipt{}, false, ch.ErrBackpressured
+	}
+	if state.pending == nil {
+		return Receipt{}, false, nil
+	}
+	receipt, err := l.retryPending(ctx, state, *state.pending)
+	if err != nil {
+		return Receipt{}, false, err
+	}
+	return receipt, true, nil
+}
+
+// SubmitResolvePendingReceiver starts an asynchronous durability round for any
+// retained ambiguous pending proposal under expected. When nothing is pending it
+// returns (false, nil) without invoking receiver.
+func (l *quorumLog) SubmitResolvePendingReceiver(ctx context.Context, key ch.ChannelKey, expected AuthorityID, receiver CommitReceiver) (bool, error) {
+	if l == nil || ctx == nil || key == "" || expected == (AuthorityID{}) || receiver == nil {
+		return false, ch.ErrInvalidConfig
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	state := l.existingChannel(key)
+	if state == nil {
+		return false, ch.ErrNotReady
+	}
+	state.mu.Lock()
+	if !state.ready {
+		state.mu.Unlock()
+		return false, ch.ErrNotReady
+	}
+	if expected != state.authority.ID {
+		state.mu.Unlock()
+		return false, ch.ErrStaleMeta
+	}
+	if state.authority.WriteFence.Set() {
+		state.mu.Unlock()
+		return false, ch.ErrWriteFenced
+	}
+	if state.inflight {
+		state.mu.Unlock()
+		return false, ch.ErrBackpressured
+	}
+	if state.pending == nil {
+		state.mu.Unlock()
+		return false, nil
+	}
+	round := *state.pending
+	authorityID := state.authority.ID
+	voters := state.authority.Voters
+	writeQuorum := state.authority.WriteQuorum
+	state.inflight = true
+	state.mu.Unlock()
+	if err := startDurableRoundForCommit(ctx, l, state, authorityID, voters, writeQuorum, round, false, nil, receiver); err != nil {
+		state.mu.Lock()
+		state.inflight = false
+		state.mu.Unlock()
+		return false, err
+	}
+	return true, nil
 }
 
 func (l *quorumLog) reconcileCommandConflict(ctx context.Context, state *quorumChannel, proposal Proposal) (Receipt, error) {
@@ -578,7 +669,7 @@ func (l *quorumLog) retryPending(ctx context.Context, state *quorumChannel, roun
 		return Receipt{}, ch.ErrBackpressured
 	}
 	result, err := runDurableRoundWithProgress(ctx, l.cfg.Local, state.authority.Voters, state.authority.WriteQuorum, round, l.cfg.Durability, &state.progress, state.authority.ID)
-	return l.resolveRoundLocked(ctx, state, round, result, err)
+	return l.resolveRoundLocked(ctx, state, round, result, err, false)
 }
 
 func (l *quorumLog) finishCommit(state *quorumChannel, proposal durableProposal, result durableRoundResult) (Receipt, error) {

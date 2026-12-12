@@ -52,7 +52,12 @@ typed bounded workers and returns as `EventWorkerResult`.
   metadata loading for a recovered HW. A write fence still permits recovered
   reads. Each accepted append
   completes directly from its exact quorum-commit receipt, without hot-path
-  PullHint or AckOffset signals. Metadata projects ISR voters separately from
+  PullHint or AckOffset signals. When an exact quorum commit fails with an
+  ambiguous outcome, the channel marks `quorumPendingDirty` and converges any
+  retained pending proposal through bounded `TaskQuorumResolvePending` retries
+  (guarded against lifecycle eviction while inflight, with exponential backoff
+  on transient errors and metadata fencing on `ErrStaleMeta`/`ErrNotReady`)
+  before popping newer queued appends. Metadata projects ISR voters separately from
   non-voting replica learners into the native replication owner.
   Retention ISR safety uses the installed authority's quorum durable proofs; unproven voters fail closed (`0`).
   Multi-replica durable-quorum leader physical trim additionally requires all ISR voters' checkpointed `Committed >= throughSeq` (`minISRCommittedOffset`), preventing tail proposal deletion before followers persist commit checkpoints.

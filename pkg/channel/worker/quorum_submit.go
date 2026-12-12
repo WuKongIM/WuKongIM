@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/channel/replication"
 	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 )
@@ -22,6 +23,12 @@ type quorumSubmitter interface {
 // quorumReceiverSubmitter is the zero-closure CommitReceiver commit seam.
 type quorumReceiverSubmitter interface {
 	SubmitCommitReceiver(context.Context, replication.Proposal, replication.CommitReceiver) error
+}
+
+// quorumResolvePendingReceiverSubmitter asynchronously converges an ambiguous
+// pending proposal retained on a Channel sequencer.
+type quorumResolvePendingReceiverSubmitter interface {
+	SubmitResolvePendingReceiver(context.Context, ch.ChannelKey, replication.AuthorityID, replication.CommitReceiver) (bool, error)
 }
 
 // deferredQuorumCommit binds the once-only completion state and embedded result
@@ -113,5 +120,72 @@ func (p *Pool) runDeferredQuorumCommit(ctx context.Context, queued queuedTask, s
 	}
 	if err := commit.submit(submitter); err != nil {
 		commit.finish(replication.Receipt{}, err)
+	}
+}
+
+type deferredQuorumResolvePending struct {
+	pool    *Pool
+	task    Task
+	taskCtx context.Context
+	cancel  context.CancelFunc
+	started time.Time
+	result  QuorumResolvePendingResult
+	done    atomic.Bool
+}
+
+func (c *deferredQuorumResolvePending) finish(receipt replication.Receipt, resolved bool, err error) {
+	if !c.done.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.pool.deferredWG.Done()
+	defer c.pool.outstanding.Add(-1)
+	c.result.Resolved = resolved
+	c.result.Receipt = receipt
+	res := normalizeContextErr(c.taskCtx, Result{Kind: c.task.Kind, Fence: c.task.Fence, Err: err, QuorumResolvePending: &c.result})
+	c.cancel()
+	res.Duration = nonNegativeDuration(time.Since(c.started))
+	c.pool.observeTask(res.Kind, res.Err, res.Duration)
+	c.pool.sink.Complete(res)
+}
+
+// CompleteCommit implements replication.CommitReceiver for pending resolution.
+func (c *deferredQuorumResolvePending) CompleteCommit(receipt replication.Receipt, err error) {
+	c.finish(receipt, err == nil, err)
+}
+
+func (c *deferredQuorumResolvePending) submit(submitter quorumResolvePendingReceiverSubmitter) (started bool, err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			c.finish(replication.Receipt{}, false, errQuorumSubmitPanic)
+			started = true
+			err = nil
+		}
+	}()
+	return submitter.SubmitResolvePendingReceiver(c.taskCtx, c.task.Fence.ChannelKey, c.task.QuorumResolvePending.Authority, c)
+}
+
+func (p *Pool) runDeferredQuorumResolvePending(ctx context.Context, queued queuedTask, submitter quorumResolvePendingReceiverSubmitter) {
+	task := queued.task
+	p.observeWait(task.Kind, time.Since(queued.enqueuedAt))
+	taskCtx, cancel := taskContext(p.roundCancelContext(ctx), task.Context)
+	p.deferredWG.Add(1)
+	resolve := &deferredQuorumResolvePending{
+		pool:    p,
+		task:    task,
+		taskCtx: taskCtx,
+		cancel:  cancel,
+		started: time.Now(),
+	}
+	if task.Fence.ChannelKey == "" || task.QuorumResolvePending.Authority == (replication.AuthorityID{}) {
+		resolve.finish(replication.Receipt{}, false, ch.ErrInvalidConfig)
+		return
+	}
+	started, err := resolve.submit(submitter)
+	if err != nil {
+		resolve.finish(replication.Receipt{}, false, err)
+		return
+	}
+	if !started {
+		resolve.finish(replication.Receipt{}, false, nil)
 	}
 }

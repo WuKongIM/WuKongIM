@@ -105,11 +105,12 @@ type durableRound struct {
 	// commitLog, commitState, commitAuthority, commitComplete, commitReceiver
 	// avoid allocating a per-commit closure capturing durableProposal on
 	// quorumLog.SubmitCommit / SubmitCommitReceiver.
-	commitLog       *quorumLog
-	commitState     *quorumChannel
-	commitAuthority AuthorityID
-	commitComplete  func(Receipt, error)
-	commitReceiver  CommitReceiver
+	commitLog              *quorumLog
+	commitState            *quorumChannel
+	commitAuthority        AuthorityID
+	commitClearOnUnwritten bool
+	commitComplete         func(Receipt, error)
+	commitReceiver         CommitReceiver
 	// proofs or (progress, proofAuthority), when set, receives every voter's
 	// exact durable proof, including late and trailing (deferred) writes that no
 	// longer affect the result.
@@ -137,15 +138,15 @@ type durableRound struct {
 // startDurableRound returns after initial dispatch, transferring exactly one
 // terminal callback on nil error. Admission rejection invokes no callback.
 func startDurableRound(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, proofs durableProofSink, complete func(durableRoundResult, error)) error {
-	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, proofs, nil, AuthorityID{}, complete, nil, nil, nil, nil)
+	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, proofs, nil, AuthorityID{}, complete, nil, nil, false, nil, nil)
 }
 
 func startDurableRoundWithProgress(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, progress *durableProgress, authority AuthorityID, complete func(durableRoundResult, error)) error {
-	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, nil, progress, authority, complete, nil, nil, nil, nil)
+	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, nil, progress, authority, complete, nil, nil, false, nil, nil)
 }
 
-func startDurableRoundForCommit(ctx context.Context, log *quorumLog, state *quorumChannel, authority AuthorityID, voters []ch.NodeID, quorum int, proposal durableProposal, complete func(Receipt, error), receiver CommitReceiver) error {
-	return startDurableRoundInternal(ctx, log.cfg.Local, voters, quorum, proposal, log.cfg.Durability, nil, &state.progress, authority, nil, log, state, complete, receiver)
+func startDurableRoundForCommit(ctx context.Context, log *quorumLog, state *quorumChannel, authority AuthorityID, voters []ch.NodeID, quorum int, proposal durableProposal, clearOnUnwritten bool, complete func(Receipt, error), receiver CommitReceiver) error {
+	return startDurableRoundInternal(ctx, log.cfg.Local, voters, quorum, proposal, log.cfg.Durability, nil, &state.progress, authority, nil, log, state, clearOnUnwritten, complete, receiver)
 }
 
 func startDurableRoundInternal(
@@ -161,6 +162,7 @@ func startDurableRoundInternal(
 	complete func(durableRoundResult, error),
 	commitLog *quorumLog,
 	commitState *quorumChannel,
+	commitClearOnUnwritten bool,
 	commitComplete func(Receipt, error),
 	commitReceiver CommitReceiver,
 ) error {
@@ -274,6 +276,7 @@ func startDurableRoundInternal(
 	r.commitLog = commitLog
 	r.commitState = commitState
 	r.commitAuthority = proofAuthority
+	r.commitClearOnUnwritten = commitClearOnUnwritten
 	r.commitComplete = commitComplete
 	r.commitReceiver = commitReceiver
 	r.proofs = proofs
@@ -369,7 +372,7 @@ func (r *durableRound) deliverTerminal(deliver bool, completeFn func(durableRoun
 		if r.commitState.authority.ID != r.commitAuthority {
 			err = ch.ErrStaleMeta
 		} else {
-			receipt, err = r.commitLog.resolveRoundLocked(r.workCtx, r.commitState, r.proposal, res, err)
+			receipt, err = r.commitLog.resolveRoundLocked(r.workCtx, r.commitState, r.proposal, res, err, r.commitClearOnUnwritten)
 		}
 		r.commitState.inflight = false
 		r.commitState.mu.Unlock()

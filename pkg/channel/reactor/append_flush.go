@@ -26,13 +26,17 @@ func (r *Reactor) tryFlushAppend(rc *runtimeChannel, now time.Time) {
 	}
 	defer r.scheduleAppendFlushFromState(rc)
 	r.sweepAppendCancellationsForChannelAt(rc, now)
-	if rc.appendInflight != nil {
+	if rc.appendInflight != nil || rc.quorumPendingResolving != 0 {
 		return
 	}
 	if rc.appendStoreBlocked && now.Before(rc.appendRetryAt) {
 		return
 	}
 	if !r.appendQueueReadyToFlush(rc, now) {
+		return
+	}
+	if rc.quorumPendingDirty {
+		r.tryStartQuorumResolvePending(rc, now)
 		return
 	}
 	batchOpID := r.nextBatchOpID()

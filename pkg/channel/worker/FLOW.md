@@ -43,7 +43,10 @@ It does not own reactor state machines, business retries, or dependency policy.
    unsupported stores fail before checkpointing and every acquired lease closes.
    When the log offers `SubmitCommit`, a commit releases its worker after submission but keeps its
    queued+executing budget, task context, and a Close join slot until the one
-   terminal callback finishes publishing its result. Admission atomically reserves
+   terminal callback finishes publishing its result. `TaskQuorumResolvePending`
+   shares the same store-append pool (non-batched) and deferred-submission
+   budgeting via `SubmitResolvePendingReceiver` when available, returning a
+   no-op receipt when no pending proposal remains. Admission atomically reserves
    one shared outstanding slot before enqueue for every task in the pool;
    rejection, queued cancellation and completed publication release it.
 3. Close admission, resolve queued accepted tasks as closed when configured,

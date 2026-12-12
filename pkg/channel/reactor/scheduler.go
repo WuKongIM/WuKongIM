@@ -223,7 +223,7 @@ func (r *Reactor) scheduleAppendFlushFromState(rc *runtimeChannel) {
 }
 
 func (r *Reactor) nextAppendFlushDue(rc *runtimeChannel) (time.Time, bool) {
-	if rc == nil || rc.appendInflight != nil || len(rc.appendQ.pending) == 0 {
+	if rc == nil || rc.appendInflight != nil || rc.quorumPendingResolving != 0 || len(rc.appendQ.pending) == 0 {
 		return time.Time{}, false
 	}
 	if rc.appendStoreBlocked {

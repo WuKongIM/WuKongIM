@@ -103,17 +103,19 @@ type PendingWorkView struct {
 	AppendTimings        int
 	MachineAppendPending bool
 	// QuorumInstall keeps authority recovery and its ApplyMeta waiters eviction-fenced.
-	QuorumInstall       bool
-	PullInflight        bool
-	AckInflight         bool
-	PendingPull         bool
-	ApplyBlocked        bool
-	ApplyInflight       bool
-	CheckpointInflight  bool
-	CheckpointRetry     bool
-	AckRetry            bool
-	LifecycleCheckpoint bool
-	LifecycleRetry      bool
+	QuorumInstall bool
+	// QuorumResolvePending keeps an active pending-proposal convergence eviction-fenced.
+	QuorumResolvePending bool
+	PullInflight         bool
+	AckInflight          bool
+	PendingPull          bool
+	ApplyBlocked         bool
+	ApplyInflight        bool
+	CheckpointInflight   bool
+	CheckpointRetry      bool
+	AckRetry             bool
+	LifecycleCheckpoint  bool
+	LifecycleRetry       bool
 }
 
 // HasAppendWork reports whether an accepted ordinary append can still mutate
@@ -127,7 +129,8 @@ func (v PendingWorkView) HasAppendWork() bool {
 		v.AppendRetryScheduled ||
 		v.AppendCancelContexts > 0 ||
 		v.AppendTimings > 0 ||
-		v.MachineAppendPending
+		v.MachineAppendPending ||
+		v.QuorumResolvePending
 }
 
 // AppendFenceView summarizes append submission state used by final leader eviction.
@@ -195,6 +198,7 @@ func (p PendingWorkView) hasPendingWork() bool {
 		p.AppendTimings != 0 ||
 		p.MachineAppendPending ||
 		p.QuorumInstall ||
+		p.QuorumResolvePending ||
 		p.PullInflight ||
 		p.AckInflight ||
 		p.PendingPull ||

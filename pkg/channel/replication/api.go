@@ -79,3 +79,12 @@ type DurableQuorumLog interface {
 	// the installed authority. The caller must first quiesce that generation.
 	Release(ch.ChannelKey, AuthorityID) bool
 }
+
+// PendingProposalResolver optionally resolves an ambiguous pending proposal
+// retained on a Channel sequencer after an earlier durability round ended with
+// unknown outcome, without weakening Commit's exact-CommandID fencing.
+type PendingProposalResolver interface {
+	// ResolvePending re-drives the retained pending proposal under expected.
+	// It returns resolved=false, err=nil when no proposal is pending.
+	ResolvePending(context.Context, ch.ChannelKey, AuthorityID) (Receipt, bool, error)
+}

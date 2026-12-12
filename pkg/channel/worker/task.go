@@ -39,6 +39,9 @@ const (
 	TaskQuorumInstall
 	// TaskQuorumCommit executes one exact durable quorum proposal.
 	TaskQuorumCommit
+	// TaskQuorumResolvePending converges any retained ambiguous pending proposal
+	// before newer proposals submit under the same installed authority.
+	TaskQuorumResolvePending
 	// TaskStoreMQTTSource persists admitted HW and confirms source activation.
 	TaskStoreMQTTSource
 	// TaskStoreMQTTReplay prepares bounded shared content below captured HW.
@@ -90,6 +93,8 @@ type Task struct {
 	QuorumInstall *QuorumInstallTask
 	// QuorumCommit carries one immutable proposal into the durable log owner.
 	QuorumCommit *QuorumCommitTask
+	// QuorumResolvePending asks the durable log to converge any retained pending proposal.
+	QuorumResolvePending *QuorumResolvePendingTask
 
 	RunFunc func(context.Context) Result
 }
@@ -116,6 +121,12 @@ type QuorumCommitTask struct {
 	// inlineRecord detaches single-record proposals from reactor-owned scratch
 	// storage so worker goroutines never alias reactor state across aborts.
 	inlineRecord [1]ch.Record
+}
+
+// QuorumResolvePendingTask asks the durable log to resolve any ambiguous pending
+// proposal retained under Authority.
+type QuorumResolvePendingTask struct {
+	Authority replication.AuthorityID
 }
 
 // NewQuorumCommitTask wraps proposal in a QuorumCommitTask, detaching a
@@ -291,6 +302,8 @@ func (t Task) Run(ctx context.Context, deps Deps) Result {
 		res = runQuorumInstall(ctx, deps, t)
 	case TaskQuorumCommit:
 		res = runQuorumCommit(ctx, deps, t)
+	case TaskQuorumResolvePending:
+		res = runQuorumResolvePending(ctx, deps, t)
 	case TaskQuorumMQTTAnchor:
 		res = runQuorumMQTTAnchor(ctx, deps, t)
 	case TaskQuorumMQTTRetirement:
@@ -315,6 +328,23 @@ func runQuorumCommit(ctx context.Context, deps Deps, t Task) Result {
 	}
 	receipt, err := deps.QuorumLog.Commit(ctx, t.QuorumCommit.Proposal)
 	return Result{Kind: t.Kind, Fence: t.Fence, Err: err, QuorumCommit: &QuorumCommitResult{Receipt: receipt}, AppendObservation: rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelReactorComplete)}
+}
+
+func runQuorumResolvePending(ctx context.Context, deps Deps, t Task) Result {
+	if t.QuorumResolvePending == nil || deps.QuorumLog == nil || t.Fence.ChannelKey == "" || t.QuorumResolvePending.Authority == (replication.AuthorityID{}) {
+		return invalidResult(t)
+	}
+	resolver, ok := deps.QuorumLog.(replication.PendingProposalResolver)
+	if !ok {
+		return Result{Kind: t.Kind, Fence: t.Fence, QuorumResolvePending: &QuorumResolvePendingResult{}}
+	}
+	receipt, resolved, err := resolver.ResolvePending(ctx, t.Fence.ChannelKey, t.QuorumResolvePending.Authority)
+	return Result{
+		Kind:                 t.Kind,
+		Fence:                t.Fence,
+		Err:                  err,
+		QuorumResolvePending: &QuorumResolvePendingResult{Resolved: resolved, Receipt: receipt},
+	}
 }
 
 func noopTaskCancel() {}

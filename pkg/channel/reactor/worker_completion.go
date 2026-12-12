@@ -12,6 +12,8 @@ func (r *Reactor) handleWorkerResult(event Event) {
 		r.handleQuorumMQTTRetirementResult(event.Worker)
 	case worker.TaskQuorumCommit:
 		r.handleQuorumCommitResult(event.Worker)
+	case worker.TaskQuorumResolvePending:
+		r.handleQuorumResolvePendingResult(event.Worker)
 	case worker.TaskStoreAppend:
 		r.handleStoreAppendResult(event.Worker)
 	case worker.TaskStoreLoad, worker.TaskColdStoreLoad:

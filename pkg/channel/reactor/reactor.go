@@ -170,7 +170,15 @@ type runtimeChannel struct {
 	quorumReadReady bool
 	// quorumInstall owns ApplyMeta futures until recovery and the term barrier finish.
 	quorumInstall *quorumInstallState
-	waiters       map[ch.OpID]*Future
+	// quorumPendingDirty records that a quorum commit under quorumAuthority
+	// failed with an error that may have left an ambiguous pending proposal in
+	// QuorumLog. The reactor resolves it before submitting newer proposals.
+	quorumPendingDirty bool
+	// quorumPendingResolving holds the op ID of an inflight TaskQuorumResolvePending.
+	quorumPendingResolving ch.OpID
+	// quorumPendingRetryBackoff bounds retries after transient resolve failures.
+	quorumPendingRetryBackoff time.Duration
+	waiters                   map[ch.OpID]*Future
 	// appendQ holds accepted append requests before they are flushed as durable batches.
 	appendQ appendQueue
 	// appendQueuePressure is the last pressure snapshot included in the reactor aggregate.
