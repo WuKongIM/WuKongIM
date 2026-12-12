@@ -352,8 +352,13 @@ func Open(path string) (*Engine, error) {
 }
 
 const (
-	messageEngineMemTableSize       = 64 << 20
-	messageEngineCompactionDebtStep = 128 << 20
+	messageEngineMemTableSize = 64 << 20
+	// Scale compaction-debt concurrency step to 2x LBaseMaxBytes (512 MiB) so
+	// normal single-LBase compaction debt (~250-500 MiB at healthy L0 read amp)
+	// runs smoothly on the baseline slot instead of bursting 3-4 concurrent
+	// L5/L6 compactions across all replicas simultaneously, while still scaling
+	// up to 4 slots whenever L0 depth (6/12/18) or genuine debt backlog grows.
+	messageEngineCompactionDebtStep = 512 << 20
 	messageEngineLBaseMaxBytes      = 256 << 20
 	messageEngineTargetFileSizeBase = 16 << 20
 	messageEngineFlushSplitBytes    = 32 << 20

@@ -62,6 +62,8 @@ func TestChatLifecycleShakeoutScriptStaticContract(t *testing.T) {
 		"graceful-stop-status.json", "wait_child_uninterrupted",
 		"capture_service_metrics", "storage-metrics-summary.awk", "storage_metrics_summary.tsv",
 		"capture_consistent_service_metric_target", "storage-metrics-cut-consistent.awk",
+		`capture_consistent_service_metric_target "http://127.0.0.1:$(api_port "$node")/metrics" 10 "$destination"`,
+		`capture_metric_target "http://127.0.0.1:$(api_port "$node")/metrics" 10 "$destination"`,
 		"capture-local-storage-overlap.sh", "storage-overlap.tsv", "--storage-overlap",
 		"record_timeline_boundary warmup_end", "record_timeline_boundary measurement_end",
 		"capture_service_metrics warmup-before",
