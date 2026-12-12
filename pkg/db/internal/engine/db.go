@@ -21,6 +21,8 @@ const (
 	defaultL0CompactionConcurrency  = 6
 	defaultCompactionConcurrencyMax = 4
 	compactionDebtMemTableCount     = 4
+	defaultDiskSlowThreshold        = 5 * time.Second
+	maxTargetFileSize               = 128 << 20
 	// Darwin implements Pebble's range SyncTo as a full-file fsync. A wider
 	// interval avoids turning large SSTable compactions into hundreds of full
 	// syncs while retaining bounded dirty-data smoothing.
@@ -40,6 +42,15 @@ type Options struct {
 	// CompactionDebtConcurrencyBytes configures the compaction-debt bytes that
 	// permit each additional compaction. Values <= 0 derive four memtables.
 	CompactionDebtConcurrencyBytes int64
+	// LBaseMaxBytes configures Pebble's maximum base-level bytes. Values <= 0
+	// keep Pebble's default (64 MiB).
+	LBaseMaxBytes int64
+	// TargetFileSizeBase configures Pebble's L0 target SSTable size; higher
+	// levels double up to 128 MiB. Values <= 0 keep Pebble's default (2 MiB).
+	TargetFileSizeBase int64
+	// FlushSplitBytes configures Pebble's L0 flush-split target interval.
+	// Values <= 0 keep Pebble's default.
+	FlushSplitBytes int64
 	// ReadOnly opens the engine without allowing writes or background compactions.
 	ReadOnly bool
 	// Logger receives structured Pebble diagnostics; routine recovery details are debug-only.
@@ -99,9 +110,21 @@ func Open(path string, opts Options) (*DB, error) {
 		popts.FS = opts.MemFS.fs
 	case opts.DisableSync:
 		popts.FS = noSyncFS{FS: vfs.Default}
-	case opts.DiskSlowThreshold > 0:
-		// Setting FS bypasses Pebble's default 5s wrapper, so this FS is the only health checker.
-		popts.FS, diskHealth = vfs.WithDiskHealthChecks(vfs.Default, opts.DiskSlowThreshold, nil, disk.observe)
+	default:
+		threshold := opts.DiskSlowThreshold
+		if threshold <= 0 {
+			threshold = defaultDiskSlowThreshold
+		}
+		// Keep one explicit disk health wrapper so Pebble's default 5s health
+		// checks and slow-disk metrics remain active while writable .sst output
+		// coalesces above it without inflating per-4KiB health-check overhead.
+		healthFS, healthCloser := vfs.WithDiskHealthChecks(vfs.Default, threshold, nil, disk.observe)
+		diskHealth = healthCloser
+		if opts.ReadOnly {
+			popts.FS = healthFS
+		} else {
+			popts.FS = newBufferedTableFS(healthFS, platformTableWriteBufferBytes())
+		}
 	}
 	pdb, err := pebble.Open(path, popts)
 	if err != nil {
@@ -353,6 +376,21 @@ func pebbleOptions(opts Options, stalls *stallRecorder) (*pebble.Options, error)
 	popts.Experimental.L0CompactionConcurrency = defaultL0CompactionConcurrency
 	popts.Experimental.CompactionDebtConcurrency =
 		uint64(opts.CompactionDebtConcurrencyBytes)
+	if opts.LBaseMaxBytes > 0 {
+		popts.LBaseMaxBytes = opts.LBaseMaxBytes
+	}
+	if opts.TargetFileSizeBase > 0 {
+		size := opts.TargetFileSizeBase
+		for i := range popts.TargetFileSizes {
+			popts.TargetFileSizes[i] = size
+			if size < maxTargetFileSize {
+				size = min(size*2, maxTargetFileSize)
+			}
+		}
+	}
+	if opts.FlushSplitBytes > 0 {
+		popts.FlushSplitBytes = opts.FlushSplitBytes
+	}
 	if stalls != nil {
 		popts.EventListener = &pebble.EventListener{
 			WriteStallBegin: stalls.begin,
