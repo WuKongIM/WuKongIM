@@ -98,6 +98,9 @@ func TestChannelWorkerKindLabelIncludesMetaResolve(t *testing.T) {
 	if got := channelWorkerKindLabel(worker.TaskQuorumCommit); got != "quorum_commit" {
 		t.Fatalf("channelWorkerKindLabel(TaskQuorumCommit) = %q, want quorum_commit", got)
 	}
+	if got := channelWorkerKindLabel(worker.TaskQuorumResolvePending); got != "quorum_resolve_pending" {
+		t.Fatalf("channelWorkerKindLabel(TaskQuorumResolvePending) = %q, want quorum_resolve_pending", got)
+	}
 }
 
 func TestRuntimePressureAdapterMapsGatewayChannelSlotTransportAndDB(t *testing.T) {

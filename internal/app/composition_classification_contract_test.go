@@ -94,6 +94,7 @@ func TestCompositionMetricClassifiersKeepBoundedStableTaxonomy(t *testing.T) {
 		{name: "append", kind: worker.TaskStoreAppend, want: "store_append"},
 		{name: "quorum install", kind: worker.TaskQuorumInstall, want: "quorum_install"},
 		{name: "quorum commit", kind: worker.TaskQuorumCommit, want: "quorum_commit"},
+		{name: "quorum resolve pending", kind: worker.TaskQuorumResolvePending, want: "quorum_resolve_pending"},
 		{name: "apply", kind: worker.TaskStoreApply, want: "store_apply"},
 		{name: "read log", kind: worker.TaskStoreReadLog, want: "store_read_log"},
 		{name: "pull", kind: worker.TaskRPCPull, want: "rpc_pull"},

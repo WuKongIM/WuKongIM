@@ -2,6 +2,7 @@ package reactor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -284,8 +285,17 @@ func (r *Reactor) handleQuorumCommitResult(result worker.Result) {
 	oldHW := rc.state.HW
 	decision := rc.state.ApplyQuorumCommittedInto(committed, r.replyScratch[:0])
 	if commitErr == nil {
+		rc.clearQuorumPendingState()
 		r.markAppendHWAdvanced(rc, oldHW, rc.state.HW, now)
 		r.afterSuccessfulQuorumCommit(rc, now)
+	} else if r.quorumSupportsResolvePending() &&
+		!errors.Is(commitErr, ch.ErrStaleMeta) &&
+		!errors.Is(commitErr, ch.ErrNotReady) &&
+		!errors.Is(commitErr, ch.ErrWriteFenced) &&
+		!errors.Is(commitErr, ch.ErrInvalidConfig) &&
+		!errors.Is(commitErr, ch.ErrLogConflict) {
+		rc.quorumPendingDirty = true
+		rc.quorumPendingRetryBackoff = 0
 	}
 	observation.End(rpctrace.ResultFor(commitErr))
 	observation = nil

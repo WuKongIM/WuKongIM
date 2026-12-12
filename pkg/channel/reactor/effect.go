@@ -49,6 +49,16 @@ func (r *Reactor) submitQuorumCommit(ctx context.Context, fence ch.Fence, propos
 	})
 }
 
+func (r *Reactor) submitQuorumResolvePending(ctx context.Context, fence ch.Fence, authority replication.AuthorityID) error {
+	if r.cfg.Pools == nil || r.cfg.QuorumLog == nil {
+		return ch.ErrInvalidConfig
+	}
+	return r.cfg.Pools.Submit(ctx, worker.Task{
+		Kind: worker.TaskQuorumResolvePending, Fence: fence, Context: ctx,
+		QuorumResolvePending: &worker.QuorumResolvePendingTask{Authority: authority},
+	})
+}
+
 func (r *Reactor) submitStoreLoad(ctx context.Context, channelID ch.ChannelID, fence ch.Fence) error {
 	if r.cfg.Pools == nil {
 		return ch.ErrInvalidConfig

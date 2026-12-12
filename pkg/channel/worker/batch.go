@@ -199,6 +199,12 @@ func (p *Pool) runTaskGroup(ctx context.Context, group []queuedTask) {
 			return
 		}
 	}
+	if q := group[0].task; len(group) == 1 && q.Kind == TaskQuorumResolvePending && q.QuorumResolvePending != nil {
+		if submitter, ok := p.deps.QuorumLog.(quorumResolvePendingReceiverSubmitter); ok {
+			p.runDeferredQuorumResolvePending(ctx, group[0], submitter)
+			return
+		}
+	}
 	defer p.outstanding.Add(-int64(len(group)))
 	if len(group) == 1 {
 		p.observeWait(group[0].task.Kind, time.Since(group[0].enqueuedAt))

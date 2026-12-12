@@ -2584,6 +2584,8 @@ func channelWorkerKindLabel(kind worker.TaskKind) string {
 		return "quorum_install"
 	case worker.TaskQuorumCommit:
 		return "quorum_commit"
+	case worker.TaskQuorumResolvePending:
+		return "quorum_resolve_pending"
 	case worker.TaskStoreApply:
 		return "store_apply"
 	case worker.TaskStoreReadLog:

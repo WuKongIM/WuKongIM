@@ -57,6 +57,7 @@ func pendingWorkViewFromChannel(rc *runtimeChannel) PendingWorkView {
 		AppendCancelContexts: rc.appendCancelCount(),
 		AppendTimings:        rc.appendTimingCount(),
 		QuorumInstall:        rc.quorumInstall != nil,
+		QuorumResolvePending: rc.quorumPendingResolving != 0,
 		PullInflight:         replication.pullInflight,
 		AckInflight:          rc.lifecycle.stoppedAck.inflight,
 		PendingPull:          replication.pendingPull != nil,

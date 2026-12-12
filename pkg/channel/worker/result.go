@@ -40,6 +40,7 @@ type Result struct {
 	MetaResolve          *MetaResolveResult
 	QuorumInstall        *QuorumInstallResult
 	QuorumCommit         *QuorumCommitResult
+	QuorumResolvePending *QuorumResolvePendingResult
 	QuorumMQTTAnchor     *QuorumMQTTAnchorResult
 	QuorumMQTTRetirement *QuorumMQTTRetirementResult
 	Value                any
@@ -153,6 +154,13 @@ type QuorumInstallResult struct {
 // QuorumCommitResult contains the exact quorum-durable proposal receipt.
 type QuorumCommitResult struct {
 	Receipt replication.Receipt
+}
+
+// QuorumResolvePendingResult reports whether an ambiguous pending proposal was
+// converged and returns its exact quorum-durable receipt when Resolved is true.
+type QuorumResolvePendingResult struct {
+	Resolved bool
+	Receipt  replication.Receipt
 }
 
 // CompletionSink receives worker completions for routing back to reactors.
