@@ -122,6 +122,12 @@ type durableRound struct {
 	hedgeTimer     *hedgeTimer
 	hedgeTimerPool hedgeTimerProvider
 	stopCancel     func() bool
+	// cancelHub/cancelPrev/cancelNext/cancelLinked register this round on a
+	// long-lived *cancelHubContext intrusively without per-round AfterFunc allocs.
+	cancelHub    *cancelHubContext
+	cancelPrev   *durableRound
+	cancelNext   *durableRound
+	cancelLinked bool
 	// cancelFn is pre-bound once per pooled durableRound (to r.cancel) so
 	// context.AfterFunc never allocates a per-round method value closure.
 	// Recycling is disabled whenever !stopCancel() or cancel() runs.
@@ -291,19 +297,34 @@ func startDurableRoundInternal(
 	var hedgeNow bool
 	if !r.terminal {
 		if ctx.Done() != nil {
-			r.stopCancel = context.AfterFunc(ctx, r.cancelFn)
-		}
-		if h, ok := dispatcher.(hedgedReplicaDispatcher); ok && !r.hedgeStopped && r.nextFollower < len(r.followers) {
-			if delay := h.replicaHedgeDelay(); delay > 0 {
-				if tp, ok := dispatcher.(hedgeTimerProvider); ok {
-					r.hedgeTimerPool = tp
-					r.hedgeTimer = tp.acquireHedgeTimer(delay, r)
-				} else {
+			if hub, ok := ctx.(*cancelHubContext); ok {
+				if !hub.registerRound(r) {
 					r.poolable = false
-					r.hedge = time.AfterFunc(delay, r.onHedge)
+					r.result.outcome = ch.AppendOutcomeUnknown
+					r.terminal = true
+					r.terminalErr = ctx.Err()
+					if r.terminalErr == nil {
+						r.terminalErr = context.Canceled
+					}
+					r.stopHedgeLocked()
 				}
 			} else {
-				hedgeNow = true
+				r.stopCancel = context.AfterFunc(ctx, r.cancelFn)
+			}
+		}
+		if !r.terminal {
+			if h, ok := dispatcher.(hedgedReplicaDispatcher); ok && !r.hedgeStopped && r.nextFollower < len(r.followers) {
+				if delay := h.replicaHedgeDelay(); delay > 0 {
+					if tp, ok := dispatcher.(hedgeTimerProvider); ok {
+						r.hedgeTimerPool = tp
+						r.hedgeTimer = tp.acquireHedgeTimer(delay, r)
+					} else {
+						r.poolable = false
+						r.hedge = time.AfterFunc(delay, r.onHedge)
+					}
+				} else {
+					hedgeNow = true
+				}
 			}
 		}
 	}
@@ -687,6 +708,12 @@ func (r *durableRound) finishLocked() (bool, func(durableRoundResult, error), du
 	}
 	r.delivered = true
 	r.stopHedgeLocked()
+	if r.cancelHub != nil {
+		if !r.cancelHub.unregisterRound(r) {
+			r.poolable = false
+		}
+		r.cancelHub = nil
+	}
 	if r.stopCancel != nil {
 		if !r.stopCancel() {
 			r.poolable = false

@@ -45,7 +45,7 @@ func (b *Batch) deleteChannelRuntimeMeta(slot HashSlot, id string, typ int64, re
 				return err
 			}
 		}
-		state.runtimeMeta[string(key)] = runtimeMetaOverlay{exists: false}
+		state.setRuntimeMeta(key, runtimeMetaOverlay{exists: false})
 		return batch.Delete(key)
 	})
 	return nil
@@ -75,8 +75,7 @@ func retireRuntimeDirectory(ctx context.Context, state *batchCommitState, batch 
 	if err := (&Shard{db: state.db, hashSlot: slot}).stageChannel(batch, channelKey, channel); err != nil {
 		return err
 	}
-	state.channelPublishes[string(channelKey)] = channel
-	delete(state.channelDeletes, string(channelKey))
+	state.publishChannel(channelKey, channel)
 	return nil
 }
 

@@ -1,12 +1,24 @@
 package metrics
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"sync"
+	"sync/atomic"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 // DiagnosticsMetrics exposes low-cardinality counters and gauges for diagnostics events.
 type DiagnosticsMetrics struct {
 	eventsRecorded *prometheus.CounterVec
 	eventsDropped  *prometheus.CounterVec
 	bufferUsage    prometheus.Gauge
+
+	// Lazily populated hot-path series caches avoid WithLabelValues slice
+	// allocations while preserving exact zero-observation Prometheus semantics.
+	sampledOutDropped atomic.Pointer[prometheus.Counter]
+	hotMu             sync.RWMutex
+	droppedSeries     map[string]prometheus.Counter
+	recordedSeries    map[[2]string]prometheus.Counter
 }
 
 func newDiagnosticsMetrics(registry prometheus.Registerer, labels prometheus.Labels) *DiagnosticsMetrics {
@@ -37,7 +49,23 @@ func (m *DiagnosticsMetrics) RecordEvent(stage, result string) {
 	if m == nil {
 		return
 	}
-	m.eventsRecorded.WithLabelValues(stage, result).Inc()
+	key := [2]string{stage, result}
+	m.hotMu.RLock()
+	c := m.recordedSeries[key]
+	m.hotMu.RUnlock()
+	if c == nil {
+		m.hotMu.Lock()
+		if m.recordedSeries == nil {
+			m.recordedSeries = make(map[[2]string]prometheus.Counter, 8)
+		}
+		c = m.recordedSeries[key]
+		if c == nil {
+			c = m.eventsRecorded.WithLabelValues(stage, result)
+			m.recordedSeries[key] = c
+		}
+		m.hotMu.Unlock()
+	}
+	c.Inc()
 }
 
 // RecordDropped increments the diagnostics drop counter for a low-cardinality reason.
@@ -45,7 +73,43 @@ func (m *DiagnosticsMetrics) RecordDropped(reason string) {
 	if m == nil {
 		return
 	}
-	m.eventsDropped.WithLabelValues(reason).Inc()
+	if reason == "sampled_out" {
+		if ptr := m.sampledOutDropped.Load(); ptr != nil {
+			(*ptr).Inc()
+			return
+		}
+		m.hotMu.Lock()
+		if ptr := m.sampledOutDropped.Load(); ptr != nil {
+			m.hotMu.Unlock()
+			(*ptr).Inc()
+			return
+		}
+		c := m.eventsDropped.WithLabelValues(reason)
+		if m.droppedSeries == nil {
+			m.droppedSeries = make(map[string]prometheus.Counter, 4)
+		}
+		m.droppedSeries[reason] = c
+		m.sampledOutDropped.Store(&c)
+		m.hotMu.Unlock()
+		c.Inc()
+		return
+	}
+	m.hotMu.RLock()
+	c := m.droppedSeries[reason]
+	m.hotMu.RUnlock()
+	if c == nil {
+		m.hotMu.Lock()
+		if m.droppedSeries == nil {
+			m.droppedSeries = make(map[string]prometheus.Counter, 4)
+		}
+		c = m.droppedSeries[reason]
+		if c == nil {
+			c = m.eventsDropped.WithLabelValues(reason)
+			m.droppedSeries[reason] = c
+		}
+		m.hotMu.Unlock()
+	}
+	c.Inc()
 }
 
 // SetBufferUsageRatio sets the current diagnostics ring buffer usage ratio.

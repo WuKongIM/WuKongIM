@@ -189,7 +189,12 @@ type runtimeChannel struct {
 	appendCancelContexts map[ch.OpID]context.Context
 	// appendCancelNudgeNextAt rate-limits cancellation-sweep follower wakeups.
 	appendCancelNudgeNextAt time.Time
-	// appendTimings tracks accepted append requests until their futures complete.
+	// singleAppendTiming stores the common 1-inflight append timing inline so
+	// single-inflight channels avoid allocating the appendTimings overflow map.
+	hasSingleAppendTiming  bool
+	singleAppendTimingOpID ch.OpID
+	singleAppendTiming     appendTiming
+	// appendTimings tracks overflow accepted append requests beyond the inline slot.
 	appendTimings map[ch.OpID]appendTiming
 	// replication owns follower pull, apply, and ack scheduling state.
 	replication replicationState

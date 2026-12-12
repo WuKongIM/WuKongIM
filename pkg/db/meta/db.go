@@ -34,6 +34,9 @@ type MetaDB struct {
 	// fastShards pre-allocates immutable shard handles for standard 0..255 hash
 	// slots so hot point reads avoid MetaDB.mu contention and map lookups.
 	fastShards [fastHashSlotCount]Shard
+	// fastShardLocks pre-allocates per-hash-slot mutation locks for standard
+	// 0..255 hash slots so hot writes avoid MetaDB.mu contention and map lookups.
+	fastShardLocks [fastHashSlotCount]sync.Mutex
 
 	mu         sync.Mutex
 	shards     map[HashSlot]*Shard
@@ -131,6 +134,9 @@ func (db *MetaDB) lockHashSlots(hashSlots []HashSlot) func() {
 }
 
 func (db *MetaDB) lockForHashSlot(hashSlot HashSlot) *sync.Mutex {
+	if int(hashSlot) < len(db.fastShardLocks) {
+		return &db.fastShardLocks[hashSlot]
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.shardLocks == nil {

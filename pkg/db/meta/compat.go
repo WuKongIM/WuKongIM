@@ -1070,8 +1070,7 @@ func (b *WriteBatch) CreateChannelConditionally(hashSlot uint16, channel Channel
 		if err := shard.stageChannel(batch, primaryKey, channel); err != nil {
 			return err
 		}
-		state.channelPublishes[string(primaryKey)] = channel
-		delete(state.channelDeletes, string(primaryKey))
+		state.publishChannel(primaryKey, channel)
 		result.Applied = true
 		return nil
 	})
@@ -1119,8 +1118,7 @@ func (b *WriteBatch) PatchChannelBusinessFlags(hashSlot uint16, channelID string
 		if err := shard.stageChannel(batch, primaryKey, channel); err != nil {
 			return err
 		}
-		state.channelPublishes[string(primaryKey)] = channel
-		delete(state.channelDeletes, string(primaryKey))
+		state.publishChannel(primaryKey, channel)
 		result.Applied = true
 		return nil
 	})
@@ -1190,7 +1188,7 @@ func (b *WriteBatch) AdvanceChannelRetentionThroughSeq(hashSlot uint16, req Chan
 		if err := batch.Set(key, value); err != nil {
 			return err
 		}
-		state.runtimeMeta[string(key)] = runtimeMetaOverlay{meta: next, exists: true}
+		state.setRuntimeMeta(key, runtimeMetaOverlay{meta: next, exists: true})
 		return nil
 	})
 	return nil
@@ -1371,7 +1369,7 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 					}
 					channel.SubscriberCount++
 					result.ChangedCount++
-					state.subscriberRows[string(key)] = true
+					state.setSubscriberRow(key, true)
 				}
 			} else {
 				if exists && channel.SubscriberCount > 0 {
@@ -1379,7 +1377,7 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 				}
 				if exists {
 					result.ChangedCount++
-					state.subscriberRows[string(key)] = false
+					state.setSubscriberRow(key, false)
 				}
 				if err := batch.Delete(key); err != nil {
 					return err
@@ -1395,8 +1393,7 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 			if err := (&Shard{db: state.db, hashSlot: hs}).stageChannel(batch, primaryKey, channel); err != nil {
 				return err
 			}
-			state.channelPublishes[string(primaryKey)] = channel
-			delete(state.channelDeletes, string(primaryKey))
+			state.publishChannel(primaryKey, channel)
 		}
 		return nil
 	})
@@ -1549,7 +1546,7 @@ func (b *WriteBatch) CreateChannelMigrationTask(hashSlot uint16, task ChannelMig
 		if err := shard.stageUpsertChannelMigrationTask(ctx, batch, task); err != nil {
 			return err
 		}
-		st.migrationTasks[string(primaryKey)] = migrationTaskOverlay{task: task, exists: true}
+		st.setMigrationTask(primaryKey, migrationTaskOverlay{task: task, exists: true})
 		return nil
 	})
 	return nil
@@ -1668,7 +1665,7 @@ func (b *WriteBatch) stageChannelMigrationTask(hashSlot uint16, guard ChannelMig
 		if err := shard.stageUpsertChannelMigrationTask(ctx, batch, next); err != nil {
 			return err
 		}
-		st.migrationTasks[string(taskKey)] = migrationTaskOverlay{task: next, exists: true}
+		st.setMigrationTask(taskKey, migrationTaskOverlay{task: next, exists: true})
 		return nil
 	})
 	return nil
@@ -1980,8 +1977,8 @@ func (b *WriteBatch) stageChannelMigrationTaskAndMeta(hashSlot uint16, guard Cha
 		if err := batch.Set(metaKey, value); err != nil {
 			return err
 		}
-		st.migrationTasks[string(taskKey)] = migrationTaskOverlay{task: nextTask, exists: true}
-		st.runtimeMeta[string(metaKey)] = runtimeMetaOverlay{meta: nextMeta, exists: true}
+		st.setMigrationTask(taskKey, migrationTaskOverlay{task: nextTask, exists: true})
+		st.setRuntimeMeta(metaKey, runtimeMetaOverlay{meta: nextMeta, exists: true})
 		return nil
 	})
 	return nil

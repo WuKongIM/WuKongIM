@@ -41,7 +41,7 @@ func (c *cluster) appendBatch(ctx context.Context, req ch.AppendBatchRequest, so
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key := ch.ChannelKeyForID(req.ChannelID)
+	key := channelKeyForAppend(req.ChannelID, req.ChannelKey)
 	started := time.Now()
 	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelRuntimeReserve)
 	reservation, err := c.group.ReserveAppendHandle(key)
@@ -95,6 +95,25 @@ func (c *cluster) appendBatch(ctx context.Context, req ch.AppendBatchRequest, so
 	// Cancellation after mailbox admission is cooperative; durable writes already started are not cancelled.
 	c.cancelAppendObservation(key, opID, future, ctx.Err())
 	return ch.AppendBatchResult{}, ctx.Err()
+}
+
+func channelKeyForAppend(id ch.ChannelID, hint string) ch.ChannelKey {
+	if int(id.Type) < len(smallAppendChannelTypePrefixes) {
+		prefix := smallAppendChannelTypePrefixes[id.Type]
+		if len(hint) == len(prefix)+len(id.ID) &&
+			hint[:len(prefix)] == prefix &&
+			hint[len(prefix):] == id.ID {
+			return ch.ChannelKey(hint)
+		}
+	}
+	return ch.ChannelKeyForID(id)
+}
+
+var smallAppendChannelTypePrefixes = [...]string{
+	"0:", "1:", "2:", "3:", "4:", "5:", "6:", "7:",
+	"8:", "9:", "10:", "11:", "12:", "13:", "14:", "15:",
+	"16:", "17:", "18:", "19:", "20:", "21:", "22:", "23:",
+	"24:", "25:", "26:", "27:", "28:", "29:", "30:", "31:",
 }
 
 func awaitAppendBatchFuture(ctx context.Context, future *reactor.Future) (ch.AppendBatchResult, error, bool) {

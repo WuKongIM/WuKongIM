@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/commit"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
@@ -34,6 +35,7 @@ type ChannelRuntimeMetaGuard struct {
 type Batch struct {
 	db                  *MetaDB
 	ops                 []metaBatchOp
+	inlineHashSlots     [2]HashSlot
 	hashSlots           []HashSlot
 	hashSlotSeen        map[HashSlot]struct{}
 	channelOverlay      map[string]Channel
@@ -42,7 +44,9 @@ type Batch struct {
 	messageEventCursors map[string]MessageEventCursor
 	messageEventApplied map[string]MessageEventApplied
 	closed              bool
-	lastLocked          []HashSlot
+	inlineLocked        [2]HashSlot
+	lockedSlots         []HashSlot
+	commitState         batchCommitState
 	// recoveryScoped means the FSM explicitly classified this request's owner.
 	recoveryScoped bool
 }
@@ -176,8 +180,7 @@ func (b *Batch) UpsertChannel(hashSlot HashSlot, channel Channel) error {
 		if err := shard.stageChannel(batch, primaryKey, next); err != nil {
 			return err
 		}
-		state.channelPublishes[string(primaryKey)] = next
-		delete(state.channelDeletes, string(primaryKey))
+		state.publishChannel(primaryKey, next)
 		return nil
 	})
 	return nil
@@ -256,7 +259,7 @@ func (b *Batch) UpsertChannelRuntimeMeta(hashSlot HashSlot, meta ChannelRuntimeM
 		if err := batch.Set(key, value); err != nil {
 			return err
 		}
-		state.runtimeMeta[string(key)] = runtimeMetaOverlay{meta: next, exists: true}
+		state.setRuntimeMeta(key, runtimeMetaOverlay{meta: next, exists: true})
 		return nil
 	})
 	return MonotonicApplied, nil
@@ -293,7 +296,7 @@ func (b *Batch) CreateChannelRuntimeMeta(hashSlot HashSlot, meta ChannelRuntimeM
 		if err := batch.Set(key, value); err != nil {
 			return err
 		}
-		state.runtimeMeta[string(key)] = runtimeMetaOverlay{meta: next, exists: true}
+		state.setRuntimeMeta(key, runtimeMetaOverlay{meta: next, exists: true})
 		result.Created = true
 		return nil
 	})
@@ -327,7 +330,7 @@ func (b *Batch) CreateChannelMigrationTask(hashSlot HashSlot, task ChannelMigrat
 		if err != nil {
 			return err
 		}
-		state.migrationTasks[string(key)] = migrationTaskOverlay{task: task, exists: true}
+		state.setMigrationTask(key, migrationTaskOverlay{task: task, exists: true})
 		return nil
 	})
 	return nil
@@ -375,18 +378,16 @@ func (b *Batch) Commit(ctx context.Context) error {
 	if b.db == nil || b.db.engine == nil || b.db.committer == nil {
 		return dberrors.ErrClosed
 	}
-	unlock := b.db.lockHashSlots(b.hashSlots)
+	b.lockSlotsForCommit()
 	if err := ctx.Err(); err != nil {
-		unlock()
+		b.unlockSlotsAfterCommit()
 		return err
 	}
-	b.lastLocked = b.db.testLockedOrder()
 	// Once the mutation owns its hash-slot locks, it must retain its staged
 	// operations until the coordinator reports one durable terminal outcome.
 	// Callers commonly defer Batch.Close, so returning an ambiguous cancellation
 	// here would otherwise allow Close to clear operations still queued for Build.
 	commitCtx := context.WithoutCancel(ctx)
-	var state *batchCommitState
 	return b.db.committer.Submit(commitCtx, commit.Request{
 		Lane:                commit.Lane{Name: "meta"},
 		RebuildOnGroupAbort: true,
@@ -395,16 +396,11 @@ func (b *Batch) Commit(ctx context.Context) error {
 			if !b.recoveryScoped {
 				engineBatch.InvalidateRecoveryCertificates()
 			}
-			state = &batchCommitState{
-				db:               b.db,
-				tableRows:        make(map[string]tableRowOverlay),
-				tableCreates:     make(map[string]struct{}),
-				runtimeMeta:      make(map[string]runtimeMetaOverlay),
-				migrationTasks:   make(map[string]migrationTaskOverlay),
-				subscriberRows:   make(map[string]bool),
-				channelPublishes: make(map[string]Channel),
-				channelDeletes:   make(map[string]struct{}),
+			b.commitState = batchCommitState{
+				db:        b.db,
+				tableRows: make(map[string]tableRowOverlay),
 			}
+			state := &b.commitState
 			for _, op := range b.ops {
 				if err := op.apply(commitCtx, state, engineBatch); err != nil {
 					return err
@@ -413,17 +409,53 @@ func (b *Batch) Commit(ctx context.Context) error {
 			return nil
 		},
 		Publish: func() error {
-			for cacheKey, channel := range state.channelPublishes {
+			for cacheKey, channel := range b.commitState.channelPublishes {
 				b.db.rememberChannel([]byte(cacheKey), channel)
 			}
-			for cacheKey := range state.channelDeletes {
+			for cacheKey := range b.commitState.channelDeletes {
 				b.db.forgetChannel([]byte(cacheKey))
 			}
 			b.closed = true
 			return nil
 		},
-		Finalize: unlock,
+		Finalize: b.unlockSlotsAfterCommit,
 	})
+}
+
+func (b *Batch) lockSlotsForCommit() {
+	switch len(b.hashSlots) {
+	case 0:
+		b.lockedSlots = nil
+	case 1:
+		b.inlineLocked[0] = b.hashSlots[0]
+		b.lockedSlots = b.inlineLocked[:1]
+	case 2:
+		s0, s1 := b.hashSlots[0], b.hashSlots[1]
+		if s0 > s1 {
+			s0, s1 = s1, s0
+		}
+		b.inlineLocked[0] = s0
+		b.inlineLocked[1] = s1
+		b.lockedSlots = b.inlineLocked[:2]
+	default:
+		ordered := make([]HashSlot, len(b.hashSlots))
+		copy(ordered, b.hashSlots)
+		slices.Sort(ordered)
+		b.lockedSlots = ordered
+	}
+	for _, hashSlot := range b.lockedSlots {
+		b.db.lockForHashSlot(hashSlot).Lock()
+	}
+	b.db.runtimeCache.startMutation(b.lockedSlots)
+}
+
+func (b *Batch) unlockSlotsAfterCommit() {
+	// All typed mutations own these locks. Advance read generations even on
+	// errors, including uncertain durable outcomes.
+	b.db.runtimeCache.finishMutation(b.lockedSlots)
+	for i := len(b.lockedSlots) - 1; i >= 0; i-- {
+		b.db.lockForHashSlot(b.lockedSlots[i]).Unlock()
+	}
 }
 
 func (b *Batch) ensureOpen() error {
@@ -434,18 +466,83 @@ func (b *Batch) ensureOpen() error {
 }
 
 func (b *Batch) addOp(hashSlot HashSlot, apply func(context.Context, *batchCommitState, *engine.Batch) error) {
-	if b.hashSlotSeen == nil {
-		b.hashSlotSeen = make(map[HashSlot]struct{})
-	}
-	if _, ok := b.hashSlotSeen[hashSlot]; !ok {
-		b.hashSlotSeen[hashSlot] = struct{}{}
-		b.hashSlots = append(b.hashSlots, hashSlot)
+	if b.hashSlotSeen != nil {
+		if _, ok := b.hashSlotSeen[hashSlot]; !ok {
+			b.hashSlotSeen[hashSlot] = struct{}{}
+			b.hashSlots = append(b.hashSlots, hashSlot)
+		}
+	} else {
+		found := false
+		for _, existing := range b.hashSlots {
+			if existing == hashSlot {
+				found = true
+				break
+			}
+		}
+		if !found {
+			if b.hashSlots == nil {
+				b.hashSlots = b.inlineHashSlots[:0]
+			}
+			b.hashSlots = append(b.hashSlots, hashSlot)
+			if len(b.hashSlots) >= 4 {
+				b.hashSlotSeen = make(map[HashSlot]struct{}, len(b.hashSlots)*2)
+				for _, hs := range b.hashSlots {
+					b.hashSlotSeen[hs] = struct{}{}
+				}
+			}
+		}
 	}
 	b.ops = append(b.ops, metaBatchOp{hashSlot: hashSlot, apply: apply})
 }
 
 func (b *Batch) lockedOrderForTest() []HashSlot {
-	return append([]HashSlot(nil), b.lastLocked...)
+	return append([]HashSlot(nil), b.lockedSlots...)
+}
+
+func (state *batchCommitState) markTableCreate(key []byte) {
+	if state.tableCreates == nil {
+		state.tableCreates = make(map[string]struct{}, 2)
+	}
+	state.tableCreates[string(key)] = struct{}{}
+}
+
+func (state *batchCommitState) setRuntimeMeta(key []byte, overlay runtimeMetaOverlay) {
+	if state.runtimeMeta == nil {
+		state.runtimeMeta = make(map[string]runtimeMetaOverlay, 2)
+	}
+	state.runtimeMeta[string(key)] = overlay
+}
+
+func (state *batchCommitState) setMigrationTask(key []byte, overlay migrationTaskOverlay) {
+	if state.migrationTasks == nil {
+		state.migrationTasks = make(map[string]migrationTaskOverlay, 2)
+	}
+	state.migrationTasks[string(key)] = overlay
+}
+
+func (state *batchCommitState) setSubscriberRow(key []byte, exists bool) {
+	if state.subscriberRows == nil {
+		state.subscriberRows = make(map[string]bool, 4)
+	}
+	state.subscriberRows[string(key)] = exists
+}
+
+func (state *batchCommitState) publishChannel(key []byte, channel Channel) {
+	if state.channelPublishes == nil {
+		state.channelPublishes = make(map[string]Channel, 2)
+	}
+	k := string(key)
+	state.channelPublishes[k] = channel
+	delete(state.channelDeletes, k)
+}
+
+func (state *batchCommitState) deleteChannel(key []byte) {
+	if state.channelDeletes == nil {
+		state.channelDeletes = make(map[string]struct{}, 2)
+	}
+	k := string(key)
+	delete(state.channelPublishes, k)
+	state.channelDeletes[k] = struct{}{}
 }
 
 func (state *batchCommitState) loadRuntimeMeta(ctx context.Context, hashSlot HashSlot, key []byte, channelID string, channelType int64) (ChannelRuntimeMeta, bool, error) {
@@ -457,7 +554,7 @@ func (state *batchCommitState) loadRuntimeMeta(ctx context.Context, hashSlot Has
 	if err != nil {
 		return ChannelRuntimeMeta{}, false, err
 	}
-	state.runtimeMeta[string(key)] = runtimeMetaOverlay{meta: meta, exists: exists}
+	state.setRuntimeMeta(key, runtimeMetaOverlay{meta: meta, exists: exists})
 	return meta, exists, nil
 }
 
@@ -500,7 +597,7 @@ func (state *batchCommitState) loadChannelMigrationTask(ctx context.Context, has
 	if err != nil {
 		return ChannelMigrationTask{}, false, err
 	}
-	state.migrationTasks[string(key)] = migrationTaskOverlay{task: task, exists: exists}
+	state.setMigrationTask(key, migrationTaskOverlay{task: task, exists: exists})
 	return task, exists, nil
 }
 

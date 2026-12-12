@@ -133,8 +133,7 @@ func (b *WriteBatch) ApplySendBan(hashSlot uint16, q SendBanMutation) (*SendBanR
 			if err := shard.stageChannel(batch, key, channel); err != nil {
 				return err
 			}
-			state.channelPublishes[string(key)] = channel
-			delete(state.channelDeletes, string(key))
+			state.publishChannel(key, channel)
 		}
 		return nil
 	})

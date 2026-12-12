@@ -79,7 +79,7 @@ func (s *Service) run(store *raftstore.Store, startup runStartupState, stopCh <-
 	scheduler.start(context.Background())
 	defer scheduler.stop()
 
-	s.updateStatus(rawNode, nil)
+	s.updateStatusWithMembership(rawNode, nil)
 	initCh <- nil
 
 	ticker := time.NewTicker(s.cfg.TickInterval)
@@ -93,7 +93,7 @@ func (s *Service) run(store *raftstore.Store, startup runStartupState, stopCh <-
 		trackerMu.Unlock()
 	}
 	failOnLeaderLoss := func() {
-		if rawNode.Status().RaftState == etcdraft.StateLeader {
+		if rawNode.BasicStatus().RaftState == etcdraft.StateLeader {
 			return
 		}
 		// Retire reads before processReady can wait on an unrelated blocked apply.
@@ -111,7 +111,7 @@ func (s *Service) run(store *raftstore.Store, startup runStartupState, stopCh <-
 			req.resp <- proposalResponse{err: err}
 			return 0
 		}
-		if rawNode.Status().RaftState != etcdraft.StateLeader {
+		if rawNode.BasicStatus().RaftState != etcdraft.StateLeader {
 			req.resp <- proposalResponse{err: ErrNotLeader}
 			return 0
 		}
@@ -163,14 +163,18 @@ func (s *Service) run(store *raftstore.Store, startup runStartupState, stopCh <-
 		if err != nil && !errors.Is(err, etcdraft.ErrStepLocalMsg) {
 			return bytes, err
 		}
-		s.updateStatus(rawNode, nil)
+		if msg.Type == raftpb.MsgSnap {
+			s.updateStatusWithMembership(rawNode, nil)
+		} else {
+			s.updateStatus(rawNode, nil)
+		}
 		failOnLeaderLoss()
 		return bytes, nil
 	}
 	processReady := func() error {
 		for rawNode.HasReady() {
 			ready := rawNode.Ready()
-			isLeader := rawNode.Status().RaftState == etcdraft.StateLeader
+			isLeader := rawNode.BasicStatus().RaftState == etcdraft.StateLeader
 			if isLeader {
 				s.sendReadyMessages(ready.Messages)
 			}
@@ -213,7 +217,11 @@ func (s *Service) run(store *raftstore.Store, startup runStartupState, stopCh <-
 			}
 			reads.accept(ready.ReadStates)
 			rawNode.Advance(ready)
-			s.updateStatus(rawNode, nil)
+			if confCount > 0 || !etcdraft.IsEmptySnap(ready.Snapshot) {
+				s.updateStatusWithMembership(rawNode, nil)
+			} else {
+				s.updateStatus(rawNode, nil)
+			}
 			failOnLeaderLoss()
 		}
 		return nil

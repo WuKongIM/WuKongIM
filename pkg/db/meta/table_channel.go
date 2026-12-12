@@ -235,8 +235,7 @@ func (b *Batch) DeleteChannel(hashSlot HashSlot, channelID string, channelType i
 		if err := deleteChannelAgentGroupState(state, engineBatch, hashSlot, channelID, channelType); err != nil {
 			return err
 		}
-		delete(state.channelPublishes, string(primaryKey))
-		state.channelDeletes[string(primaryKey)] = struct{}{}
+		state.deleteChannel(primaryKey)
 		if len(directoryTaskKey) != 0 {
 			if err := engineBatch.Delete(directoryTaskKey); err != nil {
 				return err
@@ -261,7 +260,7 @@ func (b *Batch) DeleteChannel(hashSlot HashSlot, channelID string, channelType i
 					if err := engineBatch.Set(runtimeKey, runtimeValue); err != nil {
 						return err
 					}
-					state.runtimeMeta[string(runtimeKey)] = runtimeMetaOverlay{meta: runtimeMeta, exists: true}
+					state.setRuntimeMeta(runtimeKey, runtimeMetaOverlay{meta: runtimeMeta, exists: true})
 				}
 			}
 		}

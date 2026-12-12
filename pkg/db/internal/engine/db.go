@@ -253,13 +253,7 @@ func (e *DB) ViewIter(start, end []byte, fn func(*Iter) error) error {
 	if err != nil {
 		return err
 	}
-	wrapped := Iter{iter: iter}
-	fnErr := fn(&wrapped)
-	closeErr := wrapped.Close()
-	if fnErr != nil {
-		return fnErr
-	}
-	return closeErr
+	return runViewIter(iter, fn)
 }
 
 // NewBatch creates a write batch. The caller must close it.
@@ -287,15 +281,16 @@ func (e *DB) NewIter(span Span, opts IterOptions) (*Iter, error) {
 	if e == nil || e.pdb == nil {
 		return nil, dberrors.ErrClosed
 	}
-	iter, err := e.pdb.NewIter(pebbleIterOptions(span, opts))
+	iterOpts := pebbleIterOptions(span, opts)
+	iter, err := e.pdb.NewIter(&iterOpts)
 	if err != nil {
 		return nil, err
 	}
 	return &Iter{iter: iter}, nil
 }
 
-func pebbleIterOptions(span Span, _ IterOptions) *pebble.IterOptions {
-	options := &pebble.IterOptions{}
+func pebbleIterOptions(span Span, _ IterOptions) pebble.IterOptions {
+	var options pebble.IterOptions
 	startLen, endLen := len(span.Start), len(span.End)
 	if startLen > 0 && endLen > 0 {
 		buf := make([]byte, startLen+endLen)

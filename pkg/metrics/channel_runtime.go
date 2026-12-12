@@ -3,6 +3,7 @@ package metrics
 import (
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -81,6 +82,9 @@ type ChannelRuntimeMetrics struct {
 	workerTaskSeries       map[[2]string]prometheus.Observer
 	workerAdmissionSeries  map[[3]string]prometheus.Counter
 	workerBatchItemsSeries map[[2]string]prometheus.Observer
+	metaCacheHit           atomic.Pointer[prometheus.Counter]
+	metaCacheMiss          atomic.Pointer[prometheus.Counter]
+	metaCacheSeries        map[string]prometheus.Counter
 }
 
 func newChannelRuntimeMetrics(registry prometheus.Registerer, labels prometheus.Labels) *ChannelRuntimeMetrics {
@@ -606,7 +610,40 @@ func (m *ChannelRuntimeMetrics) ObserveMetaCache(result string) {
 	if m == nil {
 		return
 	}
-	m.metaCacheTotal.WithLabelValues(result).Inc()
+	switch result {
+	case "hit":
+		if ptr := m.metaCacheHit.Load(); ptr != nil {
+			(*ptr).Inc()
+			return
+		}
+	case "miss":
+		if ptr := m.metaCacheMiss.Load(); ptr != nil {
+			(*ptr).Inc()
+			return
+		}
+	}
+	m.hotSeriesMu.RLock()
+	c := m.metaCacheSeries[result]
+	m.hotSeriesMu.RUnlock()
+	if c == nil {
+		m.hotSeriesMu.Lock()
+		if m.metaCacheSeries == nil {
+			m.metaCacheSeries = make(map[string]prometheus.Counter, 4)
+		}
+		c = m.metaCacheSeries[result]
+		if c == nil {
+			c = m.metaCacheTotal.WithLabelValues(result)
+			m.metaCacheSeries[result] = c
+			switch result {
+			case "hit":
+				m.metaCacheHit.Store(&c)
+			case "miss":
+				m.metaCacheMiss.Store(&c)
+			}
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	c.Inc()
 }
 
 // ObserveMetaCreate records one authoritative initial metadata create outcome.

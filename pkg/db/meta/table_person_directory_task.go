@@ -202,8 +202,7 @@ func (b *Batch) EnsurePersonDirectoryTask(hashSlot HashSlot, task PersonDirector
 		if err := shard.stageChannel(batch, channelKey, channel); err != nil {
 			return err
 		}
-		state.channelPublishes[string(channelKey)] = channel
-		delete(state.channelDeletes, string(channelKey))
+		state.publishChannel(channelKey, channel)
 
 		existingTask, exists, err := personDirectoryTaskTable.loadBatchRow(state, hashSlot, pk, primaryKey)
 		if err != nil {
@@ -277,8 +276,7 @@ func (b *Batch) CompletePersonDirectoryTask(hashSlot HashSlot, location PersonDi
 		if err := shard.stageChannel(batch, channelKey, channel); err != nil {
 			return err
 		}
-		state.channelPublishes[string(channelKey)] = channel
-		delete(state.channelDeletes, string(channelKey))
+		state.publishChannel(channelKey, channel)
 		return nil
 	})
 	return nil

@@ -27,6 +27,13 @@ type channelWriter struct {
 	state *channelState
 	// inbox holds submitted batches not yet drained into the channelState pending queue.
 	inbox []submittedBatch
+	// coalesceWaiting and coalesceWake wake waitForInboxCoalesce immediately when
+	// incoming batches reach inboxCoalesceMaxItems, eliminating polling tickers.
+	coalesceWaiting bool
+	coalesceWake    chan struct{}
+	// coalesceTimer is owned exclusively by the single active advance goroutine
+	// and released whenever advance exits idle.
+	coalesceTimer *time.Timer
 	// commitRetryQueued is guarded by mu and de-duplicates this writer in the
 	// global post-commit retry FIFO.
 	commitRetryQueued bool
@@ -95,6 +102,12 @@ func (w *channelWriter) enqueue(batch submittedBatch) bool {
 	w.lastIdleUnixNano.Store(0)
 	w.mu.Lock()
 	w.inbox = append(w.inbox, batch)
+	if w.coalesceWaiting && w.coalesceWake != nil && w.inboxItemCountLocked() >= w.ports.inboxCoalesceMaxItems {
+		select {
+		case w.coalesceWake <- struct{}{}:
+		default:
+		}
+	}
 	w.mu.Unlock()
 	return w.tryActivate()
 }
@@ -116,11 +129,14 @@ func (w *channelWriter) deactivate() bool {
 
 // deactivateLocked performs the scheduled-to-idle transition while w.mu is held.
 func (w *channelWriter) deactivateLocked() bool {
-	w.scheduled.Store(false)
 	more := w.hasRunnableWorkLocked()
 	if !more {
+		// Release the writer-owned coalesce timer before publishing scheduled=false
+		// so the next activated advance goroutine never races on w.coalesceTimer.
+		w.releaseCoalesceTimer()
 		w.lastIdleUnixNano.Store(time.Now().UnixNano())
 	}
+	w.scheduled.Store(false)
 	return more
 }
 
@@ -154,50 +170,90 @@ func (w *channelWriter) waitForInboxCoalesce() {
 	}
 	w.mu.Lock()
 	shouldWait := len(w.inbox) > 0 && w.inboxItemCountLocked() < maxItems
-	w.mu.Unlock()
 	if !shouldWait {
+		w.mu.Unlock()
 		return
 	}
-
-	timer := time.NewTimer(window)
-	defer func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
+	if w.coalesceWake == nil {
+		w.coalesceWake = make(chan struct{}, 1)
+	} else {
+		select {
+		case <-w.coalesceWake:
+		default:
 		}
-	}()
+	}
+	wake := w.coalesceWake
+	w.coalesceWaiting = true
+	w.mu.Unlock()
 
-	interval := window / 4
-	if interval <= 0 {
-		interval = window
+	deadline := time.Time{}
+	const maxDirectWait = 5 * time.Millisecond
+	if window > maxDirectWait {
+		deadline = time.Now().Add(window)
 	}
-	if interval > 50*time.Microsecond {
-		interval = 50 * time.Microsecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 
 	var done <-chan struct{}
 	if w.ports.runtimeCtx != nil {
 		done = w.ports.runtimeCtx.Done()
 	}
+
 	for {
-		select {
-		case <-done:
-			return
-		case <-timer.C:
-			return
-		case <-ticker.C:
-			w.mu.Lock()
-			ready := len(w.inbox) == 0 || w.inboxItemCountLocked() >= maxItems
-			w.mu.Unlock()
-			if ready {
-				return
+		step := window
+		if !deadline.IsZero() {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				break
+			}
+			if remaining > maxDirectWait {
+				step = maxDirectWait
+			} else {
+				step = remaining
 			}
 		}
+		if w.coalesceTimer == nil {
+			w.coalesceTimer = time.NewTimer(step)
+		} else {
+			w.coalesceTimer.Reset(step)
+		}
+		timedOut := false
+		select {
+		case <-done:
+		case <-w.coalesceTimer.C:
+			timedOut = true
+		case <-wake:
+		}
+		if !w.coalesceTimer.Stop() {
+			select {
+			case <-w.coalesceTimer.C:
+			default:
+			}
+		}
+		if !timedOut || deadline.IsZero() {
+			break
+		}
+		w.mu.Lock()
+		ready := len(w.inbox) == 0 || w.inboxItemCountLocked() >= maxItems
+		w.mu.Unlock()
+		if ready {
+			break
+		}
 	}
+	w.mu.Lock()
+	w.coalesceWaiting = false
+	w.mu.Unlock()
+}
+
+func (w *channelWriter) releaseCoalesceTimer() {
+	if w.coalesceTimer == nil {
+		return
+	}
+	if !w.coalesceTimer.Stop() {
+		select {
+		case <-w.coalesceTimer.C:
+		default:
+		}
+	}
+	w.coalesceTimer = nil
 }
 
 func (w *channelWriter) idleExpired(now time.Time, idleRetention time.Duration) bool {

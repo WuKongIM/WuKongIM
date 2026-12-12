@@ -778,7 +778,7 @@ func (b *WriteBatch) stageAgentGroupMembersApply(
 			if err := batch.Delete(subKey); err != nil {
 				return false, err
 			}
-			state.subscriberRows[string(subKey)] = false
+			state.setSubscriberRow(subKey, false)
 
 			memKey, err := agentGroupMemberTable.primaryRowKey(hs, agentGroupMemberPrimaryKey(channelID, ChannelTypeAgentGroup, uid))
 			if err != nil {
@@ -870,7 +870,7 @@ func stageAgentGroupMemberUpserts(
 			if setErr := batch.Set(subKey, subVal); setErr != nil {
 				return nil, nil, 0, setErr
 			}
-			state.subscriberRows[string(subKey)] = true
+			state.setSubscriberRow(subKey, true)
 
 			m.AttrVersion = 1
 			m.UpdatedAt = updatedAt
@@ -1045,8 +1045,7 @@ func (b *WriteBatch) UpsertAgentGroupChannel(hashSlot uint16, q AgentGroupUpsert
 		if err := shard.stageChannel(batch, chKey, ch); err != nil {
 			return err
 		}
-		state.channelPublishes[string(chKey)] = ch
-		delete(state.channelDeletes, string(chKey))
+		state.publishChannel(chKey, ch)
 
 		out.SubscriberCount = ch.SubscriberCount
 		out.SubscriberMutationVersion = ch.SubscriberMutationVersion
@@ -1128,8 +1127,7 @@ func (b *WriteBatch) UpdateAgentGroupPolicy(hashSlot uint16, q AgentGroupPolicyM
 		if err := shard.stageChannel(batch, chKey, ch); err != nil {
 			return err
 		}
-		state.channelPublishes[string(chKey)] = ch
-		delete(state.channelDeletes, string(chKey))
+		state.publishChannel(chKey, ch)
 
 		out.SubscriberCount = ch.SubscriberCount
 		out.SubscriberMutationVersion = ch.SubscriberMutationVersion
@@ -1191,8 +1189,7 @@ func (b *WriteBatch) AddAgentGroupMembers(hashSlot uint16, q AgentGroupMembersMu
 		if err := shard.stageChannel(batch, chKey, ch); err != nil {
 			return err
 		}
-		state.channelPublishes[string(chKey)] = ch
-		delete(state.channelDeletes, string(chKey))
+		state.publishChannel(chKey, ch)
 		out.SubscriberCount = ch.SubscriberCount
 		out.SubscriberMutationVersion = ch.SubscriberMutationVersion
 		return nil
@@ -1247,7 +1244,7 @@ func (b *WriteBatch) RemoveAgentGroupMembers(hashSlot uint16, q AgentGroupRemove
 			if err := batch.Delete(subKey); err != nil {
 				return err
 			}
-			state.subscriberRows[string(subKey)] = false
+			state.setSubscriberRow(subKey, false)
 
 			memKey, err := agentGroupMemberTable.primaryRowKey(hs, agentGroupMemberPrimaryKey(q.ChannelID, ChannelTypeAgentGroup, uid))
 			if err != nil {
@@ -1276,8 +1273,7 @@ func (b *WriteBatch) RemoveAgentGroupMembers(hashSlot uint16, q AgentGroupRemove
 			if err := shard.stageChannel(batch, chKey, ch); err != nil {
 				return err
 			}
-			state.channelPublishes[string(chKey)] = ch
-			delete(state.channelDeletes, string(chKey))
+			state.publishChannel(chKey, ch)
 		}
 		out.ChangedCount = len(removedUIDs)
 		out.RemovedUIDs = removedUIDs
@@ -1377,8 +1373,7 @@ func (b *WriteBatch) UpdateAgentGroupMemberAttributes(hashSlot uint16, q AgentGr
 			if err := shard.stageChannel(batch, chKey, ch); err != nil {
 				return err
 			}
-			state.channelPublishes[string(chKey)] = ch
-			delete(state.channelDeletes, string(chKey))
+			state.publishChannel(chKey, ch)
 		}
 		out.ChangedCount = changed
 		out.SubscriberCount = ch.SubscriberCount

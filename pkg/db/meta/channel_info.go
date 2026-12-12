@@ -93,8 +93,7 @@ func (b *WriteBatch) ApplyChannelInfo(hashSlot uint16, q ChannelInfoMutation) (*
 		if err := shard.stageChannel(batch, key, ch); err != nil {
 			return err
 		}
-		state.channelPublishes[string(key)] = ch
-		delete(state.channelDeletes, string(key))
+		state.publishChannel(key, ch)
 		return nil
 	})
 	return out, nil

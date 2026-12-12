@@ -557,7 +557,7 @@ func (t Table[R]) stageWrite(b *Batch, hashSlot HashSlot, row R, mode tableWrite
 			if exists {
 				return dberrors.ErrAlreadyExists
 			}
-			state.tableCreates[string(primaryKey)] = struct{}{}
+			state.markTableCreate(primaryKey)
 		case tableWriteUpdate:
 			if !exists {
 				return dberrors.ErrNotFound
