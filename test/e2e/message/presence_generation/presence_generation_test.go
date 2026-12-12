@@ -157,7 +157,7 @@ func TestPresenceGenerationSurvivesAuthorityAndBootChanges(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 	stable := waitReady(t, ctx, cluster)
-	uid, slot, before := receiverPlacement(t, cluster.ManagerClient(t, 1).MustSlots(t), stable)
+	uid, slot, before := receiverPlacement(t, ctx, cluster, stable)
 	out.ReceiverHash, out.ReceiverSlot, out.AuthorityBefore = routing.HashSlotForKey(uid, 256), slot, before
 	const senderUID = "presence-generation-sender"
 	invalid, err := suite.NewWKProtoClient()
@@ -194,6 +194,11 @@ func TestPresenceGenerationSurvivesAuthorityAndBootChanges(t *testing.T) {
 	exchange(t, &out, sender, receiver, senderUID, uid)
 
 	out.Phase = "authority_transfer_same_receiver_session"
+	// Re-read stable authority right before requesting a transfer so any
+	// leadership movement during initial_connect_and_messages cannot leave
+	// before stale relative to the live Raft leader.
+	before = waitSlotLeader(t, ctx, cluster, slot)
+	out.AuthorityBefore = before
 	preferred := uint64(1)
 	if preferred == before {
 		preferred = 2
@@ -271,16 +276,56 @@ func waitReady(t *testing.T, ctx context.Context, cluster *suite.StartedCluster)
 	return stable
 }
 
-func receiverPlacement(t *testing.T, slots []suite.SlotDTO, stable suite.SlotLeaderConvergence) (string, uint32, uint64) {
+func receiverPlacement(t *testing.T, ctx context.Context, cluster *suite.StartedCluster, stable suite.SlotLeaderConvergence) (string, uint32, uint64) {
+	t.Helper()
+	slots := cluster.ManagerClient(t, 1).MustSlots(t)
+	if uid, slot, leader, ok := pickReceiverPlacement(t, slots, stable, true); ok {
+		return uid, slot, leader
+	}
+	// Prefer a remote slot whose actual Raft leader already matches its soft
+	// PreferredLeader so background preferred-leader reconciliation will not
+	// autonomously transfer it before the explicit transfer phase. PreferredLeader
+	// is never treated as authority: we still observe actual Raft leaders from
+	// WaitSlotLeadersStable and fall back to any remote actual leader if needed.
+	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	latestStable := stable
+	latestSlots := slots
+	for waitCtx.Err() == nil {
+		next, err := cluster.WaitSlotLeadersStable(waitCtx, 500*time.Millisecond)
+		if err != nil {
+			if ctx.Err() != nil {
+				require.NoError(t, err)
+			}
+			break
+		}
+		latestStable = next
+		latestSlots = cluster.ManagerClient(t, 1).MustSlots(t)
+		if uid, slot, leader, ok := pickReceiverPlacement(t, latestSlots, latestStable, true); ok {
+			return uid, slot, leader
+		}
+		select {
+		case <-waitCtx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	uid, slot, leader, ok := pickReceiverPlacement(t, latestSlots, latestStable, false)
+	require.True(t, ok, "no receiver with remote authority in public inventory")
+	return uid, slot, leader
+}
+
+func pickReceiverPlacement(t *testing.T, slots []suite.SlotDTO, stable suite.SlotLeaderConvergence, requirePreferredMatch bool) (string, uint32, uint64, bool) {
 	t.Helper()
 	leaders := make(map[uint32]uint64, 12)
 	for _, item := range stable.Leaders {
 		leaders[item.SlotID] = item.LeaderID
 	}
+	preferredLeaders := make(map[uint32]uint64, 12)
 	coverage := make(map[uint16]uint32, 256)
 	for _, item := range slots {
 		require.NotNil(t, item.HashSlots)
 		require.Len(t, item.Assignment.DesiredPeers, 3)
+		preferredLeaders[item.SlotID] = item.Assignment.PreferredLeaderID
 		for _, hash := range item.HashSlots.Items {
 			_, duplicate := coverage[hash]
 			require.False(t, duplicate)
@@ -302,12 +347,31 @@ func receiverPlacement(t *testing.T, slots []suite.SlotDTO, stable suite.SlotLea
 			continue
 		}
 		slot := coverage[hash]
-		if leader := leaders[slot]; leader != 0 && leader != 3 {
-			return uid, slot, leader
+		leader := leaders[slot]
+		if leader == 0 || leader == 3 {
+			continue
+		}
+		if requirePreferredMatch && preferredLeaders[slot] != leader {
+			continue
+		}
+		return uid, slot, leader, true
+	}
+	return "", 0, 0, false
+}
+
+func waitSlotLeader(t *testing.T, ctx context.Context, cluster *suite.StartedCluster, slot uint32) uint64 {
+	t.Helper()
+	call, end := context.WithTimeout(ctx, 30*time.Second)
+	defer end()
+	stable, err := cluster.WaitSlotLeadersStable(call, 500*time.Millisecond)
+	require.NoError(t, err)
+	for _, item := range stable.Leaders {
+		if item.SlotID == slot && item.LeaderID != 0 {
+			return item.LeaderID
 		}
 	}
-	t.Fatal("no receiver with remote authority in public inventory")
-	return "", 0, 0
+	t.Fatalf("slot %d missing from stable leader inventory", slot)
+	return 0
 }
 
 func waitMoved(t *testing.T, ctx context.Context, cluster *suite.StartedCluster, slot uint32, old uint64) uint64 {
