@@ -354,9 +354,16 @@ type Service struct {
 
 // channelMetaApplyShard retains only active Channel applications. Each closed
 // notification releases same-Channel waiters; idle identities are not retained.
+type channelMetaApplyWaiter struct {
+	done chan struct{}
+}
+
 type channelMetaApplyShard struct {
 	sync.Mutex
-	active map[ch.ChannelID]chan struct{}
+	hasSingle  bool
+	singleID   ch.ChannelID
+	singleDone chan struct{}
+	active     map[ch.ChannelID]*channelMetaApplyWaiter
 }
 
 // NewService creates a Service from cfg.
@@ -2309,6 +2316,7 @@ func (s *Service) applyRuntimeMetaWith(ctx context.Context, meta ch.Meta, author
 
 // acquire keeps shard ownership short and waits only for the requested Channel.
 // Migration calls still yield immediately; request-owned waits keep their deadline.
+// Uncontended single-Channel ownership uses inline fields with zero map/channel allocations.
 func (s *channelMetaApplyShard) acquire(ctx context.Context, id ch.ChannelID, bounded, wait bool) bool {
 	for {
 		if bounded {
@@ -2318,14 +2326,41 @@ func (s *channelMetaApplyShard) acquire(ctx context.Context, id ch.ChannelID, bo
 		} else {
 			s.Lock()
 		}
-		done := s.active[id]
-		if done == nil {
-			if s.active == nil {
-				s.active = make(map[ch.ChannelID]chan struct{})
+		var done chan struct{}
+		if s.active == nil {
+			if !s.hasSingle {
+				s.hasSingle = true
+				s.singleID = id
+				s.singleDone = nil
+				s.Unlock()
+				return true
 			}
-			s.active[id] = make(chan struct{})
-			s.Unlock()
-			return true
+			if s.singleID == id {
+				if s.singleDone == nil {
+					s.singleDone = make(chan struct{})
+				}
+				done = s.singleDone
+			} else {
+				s.active = make(map[ch.ChannelID]*channelMetaApplyWaiter, 2)
+				s.active[s.singleID] = &channelMetaApplyWaiter{done: s.singleDone}
+				s.hasSingle = false
+				s.singleID = ch.ChannelID{}
+				s.singleDone = nil
+				s.active[id] = &channelMetaApplyWaiter{}
+				s.Unlock()
+				return true
+			}
+		} else {
+			waiter := s.active[id]
+			if waiter == nil {
+				s.active[id] = &channelMetaApplyWaiter{}
+				s.Unlock()
+				return true
+			}
+			if waiter.done == nil {
+				waiter.done = make(chan struct{})
+			}
+			done = waiter.done
 		}
 		s.Unlock()
 		if !bounded {
@@ -2347,12 +2382,26 @@ func (s *channelMetaApplyShard) acquire(ctx context.Context, id ch.ChannelID, bo
 // are settled. Clearing an empty map also releases its high-water allocation.
 func (s *channelMetaApplyShard) release(id ch.ChannelID) {
 	s.Lock()
-	done := s.active[id]
-	delete(s.active, id)
-	if len(s.active) == 0 {
-		s.active = nil
+	var done chan struct{}
+	if s.active == nil {
+		if s.hasSingle && s.singleID == id {
+			done = s.singleDone
+			s.hasSingle = false
+			s.singleID = ch.ChannelID{}
+			s.singleDone = nil
+		}
+	} else {
+		if waiter := s.active[id]; waiter != nil {
+			done = waiter.done
+			delete(s.active, id)
+		}
+		if len(s.active) == 0 {
+			s.active = nil
+		}
 	}
-	close(done)
+	if done != nil {
+		close(done)
+	}
 	s.Unlock()
 }
 

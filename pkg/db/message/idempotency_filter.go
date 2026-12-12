@@ -45,6 +45,9 @@ func (f *idempotencyMembershipFilter) add(key []byte) {
 		return
 	}
 	if f.primaryAdds < idempotencyMembershipSparseKeys {
+		if f.primary == nil {
+			f.primary = make([]uint64, 0, idempotencyMembershipSparseKeys*2)
+		}
 		f.primary = append(f.primary, h1, h2)
 		f.primaryAdds++
 		return

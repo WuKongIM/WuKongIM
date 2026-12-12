@@ -756,16 +756,37 @@ func (c *Client) EndpointsByTargets(ctx context.Context, nodeID uint64, groups [
 	if err != nil {
 		return nil, err
 	}
-	responseBody, err := c.node.CallRPC(ctx, nodeID, PresenceAuthorityRPCServiceID, body)
-	if err != nil {
-		if isPresenceEndpointsByTargetsUnsupported(err) {
+	var (
+		wireResults []presenceRPCEndpointLookupResult
+		callErr     error
+	)
+	if ownedNode, ok := c.node.(ownedResponseRPCNode); ok {
+		respBuf, err := ownedNode.CallRPCOwned(ctx, nodeID, PresenceAuthorityRPCServiceID, body)
+		if err != nil {
+			callErr = err
+		} else {
+			wireResults, err = decodePresenceEndpointsByTargetsResponseBinary(respBuf.Bytes())
+			respBuf.Release()
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		responseBody, err := c.node.CallRPC(ctx, nodeID, PresenceAuthorityRPCServiceID, body)
+		if err != nil {
+			callErr = err
+		} else {
+			wireResults, err = decodePresenceEndpointsByTargetsResponseBinary(responseBody)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if callErr != nil {
+		if isPresenceEndpointsByTargetsUnsupported(callErr) {
 			return c.endpointsByTargetsLegacy(ctx, groups), nil
 		}
-		return nil, err
-	}
-	wireResults, err := decodePresenceEndpointsByTargetsResponseBinary(responseBody)
-	if err != nil {
-		return nil, err
+		return nil, callErr
 	}
 	if len(wireResults) != len(groups) {
 		return nil, fmt.Errorf("internal/access/node: presence endpoint result count %d does not match group count %d", len(wireResults), len(groups))
@@ -843,6 +864,15 @@ func (c *Client) callService(ctx context.Context, nodeID uint64, serviceID uint8
 	body, err := encodePresenceRPCRequestBinary(req)
 	if err != nil {
 		return presenceRPCResponse{}, err
+	}
+	if ownedNode, ok := c.node.(ownedResponseRPCNode); ok {
+		respBuf, err := ownedNode.CallRPCOwned(ctx, nodeID, serviceID, body)
+		if err != nil {
+			return presenceRPCResponse{}, err
+		}
+		resp, decErr := decodePresenceRPCResponse(respBuf.Bytes())
+		respBuf.Release()
+		return resp, decErr
 	}
 	respBody, err := c.node.CallRPC(ctx, nodeID, serviceID, body)
 	if err != nil {

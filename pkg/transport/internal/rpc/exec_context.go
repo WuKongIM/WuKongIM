@@ -208,7 +208,9 @@ type serviceExecArmed struct {
 	customServiceCtx context.Context
 
 	mu             sync.Mutex
+	armedWatchers  bool
 	done           chan struct{}
+	notify         func()
 	timer          *time.Timer
 	pooledTimer    *serviceExecTimer
 	parentOwner    ExecCancellationOwner
@@ -316,37 +318,39 @@ func (c *serviceExecContext) Err() error {
 	return nil
 }
 
-func (c *serviceExecContext) Done() <-chan struct{} {
-	if c.Err() != nil {
-		return closedServiceExecDone
-	}
+func (c *serviceExecContext) getOrCreateArmed() *serviceExecArmed {
 	arm := c.armed.Load()
-	if arm == nil {
-		cand := &serviceExecArmed{ownerCtx: c}
-		if c.armed.CompareAndSwap(nil, cand) {
-			arm = cand
-		} else {
-			arm = c.armed.Load()
-		}
+	if arm != nil {
+		return arm
 	}
-	arm.mu.Lock()
+	cand := &serviceExecArmed{ownerCtx: c}
+	if c.armed.CompareAndSwap(nil, cand) {
+		return cand
+	}
+	return c.armed.Load()
+}
+
+// armWatchersLocked installs parent/service cancellation hooks and the service
+// timeout timer once while arm.mu is held. Returns false if the context is
+// already terminated (unlocking arm.mu and triggering termination as needed).
+func (c *serviceExecContext) armWatchersLocked(arm *serviceExecArmed) bool {
 	// Dekker check: c.armed is visible before this state load, while terminate
 	// updates state before loading c.armed.
 	if c.state.Load() != execContextActive {
 		arm.mu.Unlock()
-		return closedServiceExecDone
+		return false
 	}
 	if err := c.parent.Err(); err != nil {
 		arm.mu.Unlock()
 		c.terminateWithError(err)
-		return closedServiceExecDone
+		return false
 	}
 	serviceCtx := c.serviceContext()
 	if serviceCtx != nil {
 		if err := serviceCtx.Err(); err != nil {
 			arm.mu.Unlock()
 			c.terminateWithError(err)
-			return closedServiceExecDone
+			return false
 		}
 	}
 	var remaining time.Duration
@@ -355,17 +359,17 @@ func (c *serviceExecContext) Done() <-chan struct{} {
 		if remaining <= 0 {
 			arm.mu.Unlock()
 			c.terminate(execContextExpired)
-			return closedServiceExecDone
+			return false
 		}
 	}
-	if arm.done == nil {
+	if !arm.armedWatchers {
 		ownerIsParent := c.owner != nil && c.parent == c.owner.ctx
 		ownerIsService := c.owner != nil && serviceCtx == c.owner.ctx
 		if ownerIsParent || ownerIsService {
 			if !c.owner.attachExecContext(arm) {
 				arm.mu.Unlock()
 				c.terminate(execContextCanceled)
-				return closedServiceExecDone
+				return false
 			}
 			arm.serviceWatched = true
 		}
@@ -381,7 +385,7 @@ func (c *serviceExecContext) Done() <-chan struct{} {
 					}
 					arm.mu.Unlock()
 					c.terminateWithError(err)
-					return closedServiceExecDone
+					return false
 				default:
 					if c.parent.Done() != nil {
 						arm.stopParent = context.AfterFunc(c.parent, c.onParentDone)
@@ -401,11 +405,62 @@ func (c *serviceExecContext) Done() <-chan struct{} {
 				arm.timer = time.AfterFunc(remaining, c.onExpire)
 			}
 		}
+		arm.armedWatchers = true
+	}
+	return true
+}
+
+func (c *serviceExecContext) Done() <-chan struct{} {
+	if c.Err() != nil {
+		return closedServiceExecDone
+	}
+	arm := c.getOrCreateArmed()
+	arm.mu.Lock()
+	if !c.armWatchersLocked(arm) {
+		return closedServiceExecDone
+	}
+	if arm.done == nil {
 		arm.done = make(chan struct{})
 	}
 	ch := arm.done
 	arm.mu.Unlock()
 	return ch
+}
+
+// InstallCancelNotify registers a single non-blocking wake callback without
+// allocating a Done() channel. Callers must invoke DetachCancelNotify before
+// recycling their wait target.
+func (c *serviceExecContext) InstallCancelNotify(notify func()) (installed bool, alreadyDone bool) {
+	if notify == nil {
+		return false, false
+	}
+	if c.Err() != nil {
+		return false, true
+	}
+	arm := c.getOrCreateArmed()
+	arm.mu.Lock()
+	if arm.notify != nil {
+		arm.mu.Unlock()
+		return false, false
+	}
+	if !c.armWatchersLocked(arm) {
+		return false, true
+	}
+	arm.notify = notify
+	arm.mu.Unlock()
+	return true, false
+}
+
+// DetachCancelNotify unregisters the wake callback under arm.mu so terminate()
+// cannot invoke it after DetachCancelNotify returns.
+func (c *serviceExecContext) DetachCancelNotify() {
+	arm := c.armed.Load()
+	if arm == nil {
+		return
+	}
+	arm.mu.Lock()
+	arm.notify = nil
+	arm.mu.Unlock()
 }
 
 // OnExecParentCanceled implements ExecCancelWatcher for zero-allocation parent
@@ -452,6 +507,11 @@ func (c *serviceExecContext) terminate(target uint32) {
 	}
 	arm.mu.Lock()
 	done := arm.done
+	notify := arm.notify
+	arm.notify = nil
+	if notify != nil {
+		notify()
+	}
 	timer := arm.timer
 	pooledTimer := arm.pooledTimer
 	parentOwner := arm.parentOwner

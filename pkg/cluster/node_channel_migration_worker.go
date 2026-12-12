@@ -28,13 +28,12 @@ func (n *Node) ListRunnableMigrationTasks(ctx context.Context, localNode uint64,
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := n.LocalControlSnapshot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	hashSlots := make([]uint16, 0, int(snapshot.HashSlots.Count))
+	n.mu.RLock()
+	hashSlotTable := n.controlSnapshot.HashSlots
+	n.mu.RUnlock()
+	hashSlots := make([]uint16, 0, int(hashSlotTable.Count))
 	for _, slotID := range slotIDs {
-		hashSlots = append(hashSlots, hashSlotsOfPhysicalSlot(snapshot.HashSlots, slotID)...)
+		hashSlots = append(hashSlots, hashSlotsOfPhysicalSlot(hashSlotTable, slotID)...)
 	}
 	slices.Sort(hashSlots)
 	return n.channelMigrationScan.page(ctx, hashSlots, limit, func(ctx context.Context, hashSlot uint16, after metadb.ChannelMigrationTaskCursor, limit int) ([]metadb.ChannelMigrationTask, metadb.ChannelMigrationTaskCursor, bool, error) {
@@ -72,13 +71,12 @@ func (n *Node) LocalLeaderHashSlots(ctx context.Context) ([]metadb.HashSlot, err
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := n.LocalControlSnapshot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]metadb.HashSlot, 0, int(snapshot.HashSlots.Count))
+	n.mu.RLock()
+	hashSlots := n.controlSnapshot.HashSlots
+	n.mu.RUnlock()
+	result := make([]metadb.HashSlot, 0, int(hashSlots.Count))
 	for _, slotID := range slotIDs {
-		for _, hashSlot := range hashSlotsOfPhysicalSlot(snapshot.HashSlots, slotID) {
+		for _, hashSlot := range hashSlotsOfPhysicalSlot(hashSlots, slotID) {
 			result = append(result, metadb.HashSlot(hashSlot))
 		}
 	}
