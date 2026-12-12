@@ -240,6 +240,7 @@ func (a *App) Start(ctx context.Context) error {
 		}
 		a.gatewayStarted = true
 		a.applyRestoreGatewayMaintenance(a.restoreMaintenance.Load())
+		a.gatewayReady.Store(true)
 	}
 	a.logStarted(startedAt)
 	return nil
@@ -388,6 +389,7 @@ func (a *App) Stop(ctx context.Context) error {
 	defer a.lifecycleMu.Unlock()
 
 	a.stopped = true
+	a.gatewayReady.Store(false)
 	a.stopRestoreAdmission()
 	if a.handler != nil {
 		a.handler.BeginPlannedShutdown()
@@ -668,6 +670,7 @@ func (a *App) syncLogger() error {
 }
 
 func (a *App) rollbackStarted(ctx context.Context) error {
+	a.gatewayReady.Store(false)
 	if err := a.mqtt.Stop(ctx); err != nil {
 		return err
 	}
@@ -891,6 +894,9 @@ func (a *App) readyzReport(ctx context.Context) (bool, any) {
 		return false, map[string]any{
 			"ready": false, "reason": "restore maintenance",
 		}
+	}
+	if a.gateway != nil && !a.gatewayReady.Load() {
+		return false, map[string]any{"ready": false, "reason": "gateway not ready"}
 	}
 	if a.seedJoinPreActivationMode(ctx) {
 		a.lifecycleMu.Lock()

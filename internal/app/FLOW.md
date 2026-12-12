@@ -117,7 +117,9 @@ Stop or startup rollback
   Bound RPCs precede finite local-authority preparation; partial coverage is not a global readiness gate. Stop/rollback joins caller and slot
   ownership before cluster close; reopening atomically replaces stable forwarding.
 - Gateway admission opens only after cluster write routing and required runtime
-  readiness. Joining nodes remain fenced until observed membership permits it.
+  readiness, and `/readyz` reports not ready while a configured gateway is
+  starting or shutting down without blocking on `lifecycleMu`. Joining nodes
+  remain fenced until observed membership permits it.
 - Backup RPC binds one target-local Controller repository resolver to all four
   export, probe and restore handlers before advertising them.
 - Restore maintenance keeps Manager reachable while product traffic is fenced;

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -69,7 +71,9 @@ func testOwnerOutage(t *testing.T, fault string) {
 	}
 	connect := func(node int, clientID string, clean bool, expiry uint32) *suite.MQTTClient {
 		client, err := suite.ConnectMQTT(ctx, addrs[node-1], "bob", "bob-fixture-token", clientID, clean, expiry, suite.MQTTConnectOptions{ManualAcknowledgements: true, ReceiveMaximum: 1})
-		require.NoError(t, err, cluster.DumpDiagnostics())
+		if err != nil {
+			require.NoError(t, err, dumpConnectFailureDiagnostics(cluster, uint64(node)))
+		}
 		t.Cleanup(func() { _ = client.Abort() })
 		return client
 	}
@@ -300,4 +304,78 @@ func awaitSurvivorQuorum(t *testing.T, ctx context.Context, cluster *suite.Start
 		}
 	}
 	t.Fatal("surviving voters did not expose agreed Slot quorum before target-refusal checks")
+}
+
+// dumpConnectFailureDiagnostics appends bounded, credential-free gateway and
+// MQTT /metrics samples from the target node so rare CI transport EOFs expose
+// the exact server-side auth or close reason.
+func dumpConnectFailureDiagnostics(cluster *suite.StartedCluster, nodeID uint64) string {
+	var b strings.Builder
+	b.WriteString(cluster.DumpDiagnostics())
+	node, ok := cluster.Node(nodeID)
+	if !ok {
+		return b.String()
+	}
+	readCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	samples, err := suite.FetchMetricSamples(readCtx, node.APIAddr())
+	if err != nil {
+		fmt.Fprintf(&b, "\nnode %d gateway/mqtt metrics unavailable: %v\n", nodeID, err)
+		return b.String()
+	}
+	lines := make([]string, 0, 32)
+	for _, sample := range samples {
+		if !isConnectDiagnosticMetric(sample.Name) {
+			continue
+		}
+		lines = append(lines, formatMetricDiagnosticLine(sample))
+	}
+	sort.Strings(lines)
+	const maxMetricLines = 64
+	fmt.Fprintf(&b, "\nnode %d gateway/mqtt metrics (%d matched):\n", nodeID, len(lines))
+	for i, line := range lines {
+		if i >= maxMetricLines {
+			fmt.Fprintf(&b, "... (%d more lines truncated)\n", len(lines)-maxMetricLines)
+			break
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func isConnectDiagnosticMetric(name string) bool {
+	switch name {
+	case "wukongim_gateway_connections_active",
+		"wukongim_gateway_connections_total",
+		"wukongim_gateway_connection_closes_total",
+		"wukongim_gateway_auth_total",
+		"wukongim_mqtt_owner_work",
+		"wukongim_mqtt_owner_sweep_total":
+		return true
+	default:
+		return false
+	}
+}
+
+func formatMetricDiagnosticLine(sample suite.MetricSample) string {
+	if len(sample.Labels) == 0 {
+		return fmt.Sprintf("%s %g", sample.Name, sample.Value)
+	}
+	keys := make([]string, 0, len(sample.Labels))
+	for k := range sample.Labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(sample.Name)
+	b.WriteByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%s=%q", k, sample.Labels[k])
+	}
+	fmt.Fprintf(&b, "} %g", sample.Value)
+	return b.String()
 }
