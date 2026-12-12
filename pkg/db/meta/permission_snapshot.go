@@ -132,6 +132,20 @@ func (db *DB) ReadPermissionSnapshotInto(ctx context.Context, reads []Permission
 	if len(reads) > 4096 {
 		return nil, ErrInvalidArgument
 	}
+	if len(reads) == 0 {
+		if cap(dst) >= 0 && dst != nil {
+			return dst[:0], nil
+		}
+		return []PermissionFact{}, nil
+	}
+	// A single-key permission fact (User, Subscriber, HasSubscribers, or non-person
+	// Channel) performs exactly one Pebble Get/Iter, which is already atomic at a
+	// single MVCC sequence number without acquiring/closing a Pebble Snapshot.
+	// Person channels (ChannelType == 1) may read a second runtime-meta row and
+	// therefore stay on the pinned multi-key Snapshot path.
+	if len(reads) == 1 && canReadSinglePermissionFactDirectly(reads[0]) {
+		return db.readSinglePermissionFactInto(ctx, reads[0], dst)
+	}
 	snap, err := db.engine.NewSnapshot()
 	if err != nil {
 		return nil, err
@@ -238,6 +252,85 @@ func (db *DB) ReadPermissionSnapshotInto(ctx context.Context, reads []Permission
 		if err := it.Close(); err != nil {
 			return nil, err
 		}
+	}
+	return out, nil
+}
+
+func canReadSinglePermissionFactDirectly(q PermissionFactRead) bool {
+	switch q.Kind {
+	case PermissionFactUser, PermissionFactSubscriber, PermissionFactHasSubscribers:
+		return true
+	case PermissionFactChannel:
+		return q.ChannelType != 1
+	default:
+		return false
+	}
+}
+
+func (db *DB) readSinglePermissionFactInto(ctx context.Context, q PermissionFactRead, dst []PermissionFact) ([]PermissionFact, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var out []PermissionFact
+	if cap(dst) >= 1 {
+		out = dst[:1]
+		out[0] = PermissionFact{}
+	} else {
+		out = make([]PermissionFact, 1)
+	}
+	sc := permissionSnapshotScratchPool.Get().(*permissionSnapshotScratch)
+	defer func() {
+		sc.reset()
+		permissionSnapshotScratchPool.Put(sc)
+	}()
+
+	hs := HashSlot(q.HashSlot)
+	curFact := &out[0]
+	sc.curFact = curFact
+	var err error
+	switch q.Kind {
+	case PermissionFactUser:
+		if err = validateKeyString(q.UID); err != nil {
+			return nil, err
+		}
+		key := appendUserRowKey(sc.keyBuf[:0], hs, q.UID, userPrimaryFamilyID)
+		curFact.UserPolicy = SendBanResult{Status: "ok"}
+		curFact.Found, err = db.engine.View(key, sc.decodeUserFn)
+	case PermissionFactChannel:
+		if err = validateKeyString(q.ChannelID); err != nil {
+			return nil, err
+		}
+		sc.curChannelID = q.ChannelID
+		sc.curChannelType = q.ChannelType
+		key := appendChannelRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
+		curFact.Found, err = db.engine.View(key, sc.decodeChannelFn)
+	case PermissionFactSubscriber:
+		if err = validateKeyString(q.ChannelID); err != nil {
+			return nil, err
+		}
+		if err = validateKeyString(q.UID); err != nil {
+			return nil, err
+		}
+		key := appendSubscriberRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, q.UID, subscriberPrimaryFamilyID)
+		curFact.Value, err = db.engine.ViewKeyValue(key, validateSubscriberValue)
+	case PermissionFactHasSubscribers:
+		if err = validateKeyString(q.ChannelID); err != nil {
+			return nil, err
+		}
+		if sc.subBounds == nil {
+			sc.subBounds = &permissionSubBounds{}
+		}
+		start := appendSubscriberRowPrefix(sc.subBounds.startBufs[0][:0], hs, q.ChannelID, q.ChannelType)
+		end := appendPrefixEnd(sc.subBounds.endBufs[0][:0], start)
+		err = db.engine.ViewIter(start, end, func(it *engine.Iter) error {
+			curFact.Value = it.First()
+			return it.Error()
+		})
+	default:
+		return nil, ErrInvalidArgument
+	}
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

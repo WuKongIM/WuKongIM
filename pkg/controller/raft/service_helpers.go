@@ -78,7 +78,30 @@ func (s *Service) recordDegraded(err error) {
 	s.statusMu.Unlock()
 }
 
+// updateStatus refreshes volatile Raft progress fields using zero-allocation
+// BasicStatus, preserving the cached Voters/Learners membership slices until
+// startup, MsgSnap, ConfChange, or snapshot application calls updateStatusWithMembership.
 func (s *Service) updateStatus(rawNode *etcdraft.RawNode, err error) {
+	status := rawNode.BasicStatus()
+	s.leaderID.Store(status.Lead)
+	s.statusMu.Lock()
+	st := s.status
+	st.NodeID = s.cfg.NodeID
+	st.Role = raftRoleName(status.RaftState)
+	st.LeaderID = status.Lead
+	st.Term = status.Term
+	st.CommitIndex = status.Commit
+	st.AppliedIndex = status.Applied
+	if err != nil {
+		st.Degraded = true
+		st.ErrorReason = err.Error()
+	}
+	s.status = st
+	s.statusMu.Unlock()
+	s.observeApplyState(status.Commit, status.Applied)
+}
+
+func (s *Service) updateStatusWithMembership(rawNode *etcdraft.RawNode, err error) {
 	status := rawNode.Status()
 	s.leaderID.Store(status.Lead)
 	s.statusMu.Lock()

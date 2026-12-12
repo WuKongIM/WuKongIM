@@ -148,6 +148,12 @@ type Pool struct {
 	outstanding atomic.Int64
 	// deferredWG joins deferred completions before Close returns.
 	deferredWG sync.WaitGroup
+	// cancelHub wraps the pool's long-lived execution context once so deferred
+	// quorum commits avoid per-commit context.AfterFunc allocations.
+	cancelHubMu     sync.Mutex
+	cancelHubParent context.Context
+	cancelHubCtx    context.Context
+	stopCancelHub   func()
 	// rpcGroupTurn rotates same-kind RPC target groups between bounded batches.
 	rpcGroupTurn atomic.Uint64
 }
@@ -296,6 +302,15 @@ func (p *Pool) Close() error {
 	// Runtime close cancels the pool context, which terminates deferred rounds.
 	err := p.runtime.Close(context.Background())
 	p.deferredWG.Wait()
+	p.cancelHubMu.Lock()
+	stopHub := p.stopCancelHub
+	p.stopCancelHub = nil
+	p.cancelHubParent = nil
+	p.cancelHubCtx = nil
+	p.cancelHubMu.Unlock()
+	if stopHub != nil {
+		stopHub()
+	}
 	return err
 }
 

@@ -42,13 +42,14 @@ type sendPermissionCohort struct {
 
 type sendPermissionCohortMember struct {
 	// done publishes this member; cohort remains nil while it waits in FIFO.
-	done        chan struct{}
-	cohort      *sendPermissionCohort
-	prev, next  *sendPermissionCohortMember
-	ctx         context.Context
-	inlineReads [2]PermissionMetadataRead
-	reads       []PermissionMetadataRead
-	results     []PermissionMetadataReadResult
+	done          chan struct{}
+	cohort        *sendPermissionCohort
+	prev, next    *sendPermissionCohortMember
+	ctx           context.Context
+	inlineReads   [2]PermissionMetadataRead
+	reads         []PermissionMetadataRead
+	inlineResults [2]PermissionMetadataReadResult
+	results       []PermissionMetadataReadResult
 	// pending counts this caller's original inputs, including duplicates.
 	pending   int
 	published bool
@@ -384,15 +385,48 @@ func (s *Store) sealSendPermissionCohortLocked(c *sendPermissionCohort) {
 	close(c.seal)
 }
 
+func (s *Store) acquirePermissionTimer(d time.Duration) *time.Timer {
+	s.permissionCohortMu.Lock()
+	if n := len(s.permissionTimers); n > 0 {
+		t := s.permissionTimers[n-1]
+		s.permissionTimers[n-1] = nil
+		s.permissionTimers = s.permissionTimers[:n-1]
+		s.permissionCohortMu.Unlock()
+		t.Reset(d)
+		return t
+	}
+	s.permissionCohortMu.Unlock()
+	return time.NewTimer(d)
+}
+
+func (s *Store) releasePermissionTimer(t *time.Timer) {
+	if t == nil {
+		return
+	}
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	s.permissionCohortMu.Lock()
+	if !s.permissionCohortClosed && len(s.permissionTimers) < sendPermissionCohortMaxActive {
+		s.permissionTimers = append(s.permissionTimers, t)
+	}
+	s.permissionCohortMu.Unlock()
+}
+
 func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	if !c.collectUntil.IsZero() {
-		timer := time.NewTimer(time.Until(c.collectUntil))
-		select {
-		case <-timer.C:
-		case <-c.seal:
-		case <-c.ctx.Done():
+		if d := time.Until(c.collectUntil); d > 0 {
+			timer := s.acquirePermissionTimer(d)
+			select {
+			case <-timer.C:
+			case <-c.seal:
+			case <-c.ctx.Done():
+			}
+			s.releasePermissionTimer(timer)
 		}
-		timer.Stop()
 	}
 	s.permissionCohortMu.Lock()
 	s.sealSendPermissionCohortLocked(c)
@@ -437,7 +471,11 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 		)
 		if m.ctx.Err() == nil {
 			attempts.AddContext(m.ctx)
-			memberResults = make([]PermissionMetadataReadResult, len(m.reads))
+			if len(m.reads) <= len(m.inlineResults) {
+				memberResults = m.inlineResults[:len(m.reads)]
+			} else {
+				memberResults = make([]PermissionMetadataReadResult, len(m.reads))
+			}
 			if len(m.reads) <= 8 {
 				unique = m.reads
 				for i := 1; i < len(m.reads); i++ {
@@ -469,14 +507,51 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 				}
 			}
 		}
-		s.permissionCohortMu.Lock()
-		m.results = memberResults
-		m.pending = len(memberResults)
-		s.permissionCohortMu.Unlock()
 		s.permissionCount("cohorts", 1)
 		s.permissionCount("cohort_requests", 1)
 		s.permissionCount("cohort_facts", len(unique))
 		execution = attempts.WithContext(execution)
+		if len(unique) > 0 && !hasDup {
+			// Single non-duplicate member owns its entire aligned slice: write
+			// directly into memberResults without allocating a per-fact callback
+			// closure or locking permissionCohortMu per fact.
+			memberResults = s.readSendPermissionMetadataBatchInto(execution, unique, memberResults)
+			s.permissionCohortMu.Lock()
+			if !m.returned && m.ctx.Err() == nil {
+				m.results = memberResults
+				m.published = true
+				close(m.done)
+			}
+			m.reads = nil
+			m.inlineReads = [2]PermissionMetadataRead{}
+			unique = nil
+			m.ctx = nil
+			if m.returned {
+				m.results = nil
+				s.releaseSendPermissionCohortMemberLocked(m)
+			}
+			if !m.published {
+				m.published = true
+				close(m.done)
+			}
+			c.finished = true
+			c.members = nil
+			c.inlineMembers = [4]*sendPermissionCohortMember{}
+			delete(s.permissionCohorts, c)
+			s.permissionCohortOwned("cohorts", -1)
+			c.cancel()
+			close(c.done)
+			next := s.dispatchSendPermissionReadyLocked()
+			s.permissionCohortMu.Unlock()
+			if next != nil {
+				s.startSendPermissionCohort(next)
+			}
+			return
+		}
+		s.permissionCohortMu.Lock()
+		m.results = memberResults
+		m.pending = len(memberResults)
+		s.permissionCohortMu.Unlock()
 		s.readSendPermissionMetadataProgress(execution, unique, func(index int, fact PermissionMetadataReadResult) {
 			s.permissionCohortMu.Lock()
 			defer s.permissionCohortMu.Unlock()
@@ -543,7 +618,11 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 			continue
 		}
 		attempts.AddContext(m.ctx)
-		results[memberIndex] = make([]PermissionMetadataReadResult, len(m.reads))
+		if len(m.reads) <= len(m.inlineResults) {
+			results[memberIndex] = m.inlineResults[:len(m.reads)]
+		} else {
+			results[memberIndex] = make([]PermissionMetadataReadResult, len(m.reads))
+		}
 		for i, r := range m.reads {
 			index, ok := indexes[r]
 			if !ok {
@@ -654,6 +733,13 @@ func (s *Store) CloseSendPermissionReads() {
 		c.cancel()
 		s.sealSendPermissionCohortLocked(c)
 	}
+	timers := s.permissionTimers
+	s.permissionTimers = nil
 	s.permissionCohortMu.Unlock()
+	for _, t := range timers {
+		if t != nil {
+			t.Stop()
+		}
+	}
 	s.permissionCohortWG.Wait()
 }

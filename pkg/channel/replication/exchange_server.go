@@ -11,10 +11,17 @@ import (
 
 const maxPooledExchangeServerCap = 64
 
+type channelOperationKey struct {
+	key ch.ChannelKey
+	id  ch.ChannelID
+}
+
 type exchangeServerScratch struct {
 	mutations         []Mutation
 	mutationPositions []int
 	mutationResults   []MutationResult
+	seen              map[uint64]struct{}
+	channelKinds      map[channelOperationKey]ExchangeKind
 }
 
 type replicaStoreSyncInto interface {
@@ -55,6 +62,16 @@ func releaseExchangeServerScratch(s *exchangeServerScratch) {
 		s.mutationResults = s.mutationResults[:0]
 	} else {
 		s.mutationResults = make([]MutationResult, 0, 8)
+	}
+	if len(s.seen) > maxPooledExchangeServerCap {
+		s.seen = nil
+	} else {
+		clear(s.seen)
+	}
+	if len(s.channelKinds) > maxPooledExchangeServerCap {
+		s.channelKinds = nil
+	} else {
+		clear(s.channelKinds)
 	}
 	exchangeServerScratchPool.Put(s)
 }
@@ -108,10 +125,6 @@ func (s *ExchangeServer) HandleInto(ctx context.Context, from ch.NodeID, batch E
 	}
 	const inlineCheckLimit = 8
 	nItems := len(batch.Items)
-	type channelOperationKey struct {
-		key ch.ChannelKey
-		id  ch.ChannelID
-	}
 	type inlineOpEntry struct {
 		reqID uint64
 		opKey channelOperationKey
@@ -119,13 +132,19 @@ func (s *ExchangeServer) HandleInto(ctx context.Context, from ch.NodeID, batch E
 	}
 	var inlineOps [inlineCheckLimit]inlineOpEntry
 	inlineCount := 0
+	scratch := borrowExchangeServerScratch()
 	var seen map[uint64]struct{}
 	var channelKinds map[channelOperationKey]ExchangeKind
 	if nItems > inlineCheckLimit {
-		seen = make(map[uint64]struct{}, nItems)
-		channelKinds = make(map[channelOperationKey]ExchangeKind, nItems)
+		if scratch.seen == nil {
+			scratch.seen = make(map[uint64]struct{}, nItems)
+		}
+		if scratch.channelKinds == nil {
+			scratch.channelKinds = make(map[channelOperationKey]ExchangeKind, nItems)
+		}
+		seen = scratch.seen
+		channelKinds = scratch.channelKinds
 	}
-	scratch := borrowExchangeServerScratch()
 	mutations := scratch.mutations[:0]
 	mutationPositions := scratch.mutationPositions[:0]
 	defer func() {

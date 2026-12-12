@@ -320,8 +320,7 @@ func (b *WriteBatch) ReplayFormat1ChannelPolicy(hashSlot uint16, ch Channel, con
 		if err := (&Shard{db: state.db, hashSlot: hs}).stageChannel(batch, key, row); err != nil {
 			return err
 		}
-		state.channelPublishes[string(key)] = row
-		delete(state.channelDeletes, string(key))
+		state.publishChannel(key, row)
 		return nil
 	})
 	return nil

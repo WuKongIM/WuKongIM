@@ -72,13 +72,35 @@ func (c *deferredQuorumCommit) submit(submitter quorumSubmitter) (err error) {
 	return submitter.SubmitCommit(c.taskCtx, c.task.QuorumCommit.Proposal, c.finish)
 }
 
+func (p *Pool) roundCancelContext(parent context.Context) context.Context {
+	if parent == nil || parent.Done() == nil {
+		return parent
+	}
+	p.cancelHubMu.Lock()
+	if p.cancelHubParent == parent && p.cancelHubCtx != nil {
+		hub := p.cancelHubCtx
+		p.cancelHubMu.Unlock()
+		return hub
+	}
+	if p.cancelHubParent == nil {
+		hub, stop := replication.NewCancelHubContext(parent)
+		p.cancelHubParent = parent
+		p.cancelHubCtx = hub
+		p.stopCancelHub = stop
+		p.cancelHubMu.Unlock()
+		return hub
+	}
+	p.cancelHubMu.Unlock()
+	return parent
+}
+
 // runDeferredQuorumCommit starts one quorum commit and returns the worker
 // immediately. The task keeps its budget, context, and a join slot until the
 // log publishes the single terminal result.
 func (p *Pool) runDeferredQuorumCommit(ctx context.Context, queued queuedTask, submitter quorumSubmitter) {
 	task := queued.task
 	p.observeWait(task.Kind, time.Since(queued.enqueuedAt))
-	taskCtx, cancel := taskContext(ctx, task.Context)
+	taskCtx, cancel := taskContext(p.roundCancelContext(ctx), task.Context)
 	// The admitted task keeps its pool-owned cancellation and its observation.
 	taskCtx = rpctrace.Copy(taskCtx, task.Context)
 	p.deferredWG.Add(1)

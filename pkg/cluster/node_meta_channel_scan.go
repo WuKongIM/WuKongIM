@@ -3,7 +3,7 @@ package cluster
 import (
 	"container/heap"
 	"context"
-	"sort"
+	"slices"
 
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/control"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
@@ -83,7 +83,14 @@ func (n *Node) loadChannelMetadataMergeItem(ctx context.Context, hashSlot uint16
 }
 
 func hashSlotsOfPhysicalSlot(table control.HashSlotTable, slotID uint32) []uint16 {
-	hashSlots := make([]uint16, 0)
+	total := 0
+	for _, item := range table.Ranges {
+		if item.SlotID != slotID || item.To < item.From {
+			continue
+		}
+		total += int(item.To) - int(item.From) + 1
+	}
+	hashSlots := make([]uint16, 0, total)
 	for _, item := range table.Ranges {
 		if item.SlotID != slotID {
 			continue
@@ -92,7 +99,7 @@ func hashSlotsOfPhysicalSlot(table control.HashSlotTable, slotID uint32) []uint1
 			hashSlots = append(hashSlots, uint16(hashSlot))
 		}
 	}
-	sort.Slice(hashSlots, func(i, j int) bool { return hashSlots[i] < hashSlots[j] })
+	slices.Sort(hashSlots)
 	return hashSlots
 }
 

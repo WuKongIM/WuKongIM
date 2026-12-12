@@ -25,11 +25,13 @@ func (s *Snapshot) NewIter(span Span, opts IterOptions) (*Iter, error) {
 	if s == nil || s.snapshot == nil {
 		return nil, dberrors.ErrClosed
 	}
-	var iterOpts *pebble.IterOptions
+	var iterOpts pebble.IterOptions
+	var iterOptsPtr *pebble.IterOptions
 	if len(span.Start) > 0 || len(span.End) > 0 {
 		iterOpts = pebbleIterOptions(span, opts)
+		iterOptsPtr = &iterOpts
 	}
-	iter, err := s.snapshot.NewIter(iterOpts)
+	iter, err := s.snapshot.NewIter(iterOptsPtr)
 	if err != nil {
 		return nil, err
 	}
@@ -62,13 +64,7 @@ func (s *Snapshot) ViewIter(start, end []byte, fn func(*Iter) error) error {
 	if err != nil {
 		return err
 	}
-	wrapped := Iter{iter: iter}
-	fnErr := fn(&wrapped)
-	closeErr := wrapped.Close()
-	if fnErr != nil {
-		return fnErr
-	}
-	return closeErr
+	return runViewIter(iter, fn)
 }
 
 // Get returns a copied value from the pinned view.

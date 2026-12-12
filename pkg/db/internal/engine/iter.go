@@ -1,6 +1,38 @@
 package engine
 
-import "github.com/cockroachdb/pebble/v2"
+import (
+	"sync"
+
+	"github.com/cockroachdb/pebble/v2"
+)
+
+var viewIterPool = sync.Pool{
+	New: func() any {
+		return &Iter{}
+	},
+}
+
+// runViewIter binds a pooled *Iter wrapper to iter for the duration of fn and
+// guarantees closing and zeroing the wrapper before returning it to the pool.
+func runViewIter(iter *pebble.Iterator, fn func(*Iter) error) error {
+	wrapped := viewIterPool.Get().(*Iter)
+	wrapped.iter = iter
+	closed := false
+	defer func() {
+		if !closed {
+			_ = wrapped.Close()
+			viewIterPool.Put(wrapped)
+		}
+	}()
+	fnErr := fn(wrapped)
+	closeErr := wrapped.Close()
+	closed = true
+	viewIterPool.Put(wrapped)
+	if fnErr != nil {
+		return fnErr
+	}
+	return closeErr
+}
 
 // Iter wraps a Pebble iterator and returns copied keys and values.
 type Iter struct {

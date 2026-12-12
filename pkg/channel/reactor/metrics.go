@@ -276,12 +276,58 @@ func defaultObserver(observer Observer) Observer {
 	return observer
 }
 
-func (r *Reactor) observeAppendComplete(rc *runtimeChannel, opID ch.OpID, err error) {
+func (rc *runtimeChannel) setAppendTiming(opID ch.OpID, timing appendTiming) {
+	if !rc.hasSingleAppendTiming || rc.singleAppendTimingOpID == opID {
+		rc.hasSingleAppendTiming = true
+		rc.singleAppendTimingOpID = opID
+		rc.singleAppendTiming = timing
+		if rc.appendTimings != nil {
+			delete(rc.appendTimings, opID)
+		}
+		return
+	}
+	if rc.appendTimings == nil {
+		rc.appendTimings = make(map[ch.OpID]appendTiming, 2)
+	}
+	rc.appendTimings[opID] = timing
+}
+
+func (rc *runtimeChannel) getAppendTiming(opID ch.OpID) (appendTiming, bool) {
+	if rc.hasSingleAppendTiming && rc.singleAppendTimingOpID == opID {
+		return rc.singleAppendTiming, true
+	}
 	timing, ok := rc.appendTimings[opID]
+	return timing, ok
+}
+
+func (rc *runtimeChannel) takeAppendTiming(opID ch.OpID) (appendTiming, bool) {
+	if rc.hasSingleAppendTiming && rc.singleAppendTimingOpID == opID {
+		timing := rc.singleAppendTiming
+		rc.hasSingleAppendTiming = false
+		rc.singleAppendTimingOpID = 0
+		rc.singleAppendTiming = appendTiming{}
+		return timing, true
+	}
+	timing, ok := rc.appendTimings[opID]
+	if ok {
+		delete(rc.appendTimings, opID)
+	}
+	return timing, ok
+}
+
+func (rc *runtimeChannel) appendTimingCount() int {
+	n := len(rc.appendTimings)
+	if rc.hasSingleAppendTiming {
+		n++
+	}
+	return n
+}
+
+func (r *Reactor) observeAppendComplete(rc *runtimeChannel, opID ch.OpID, err error) {
+	timing, ok := rc.takeAppendTiming(opID)
 	if !ok {
 		return
 	}
-	delete(rc.appendTimings, opID)
 	completedAt := time.Now()
 	r.recordLeaderQuorumTrace(timing, completedAt, err)
 	if !timing.hwAdvancedAt.IsZero() {
@@ -302,14 +348,14 @@ func (r *Reactor) markAppendStoreSubmitted(rc *runtimeChannel, batch appendBatch
 		return
 	}
 	for reqIdx, req := range batch.requests {
-		timing, ok := rc.appendTimings[req.opID]
+		timing, ok := rc.getAppendTiming(req.opID)
 		if !ok {
 			continue
 		}
 		timing.storeSubmittedAt = submittedAt
 		timing.traceItems = traceItemsForRequest(batch.trace.items, reqIdx)
 		timing.recordCount = len(req.records)
-		rc.appendTimings[req.opID] = timing
+		rc.setAppendTiming(req.opID, timing)
 	}
 }
 
@@ -319,7 +365,7 @@ func (r *Reactor) observeAppendStoreCompleted(rc *runtimeChannel, batch appendBa
 	}
 	nextOffset := baseOffset
 	for _, req := range batch.requests {
-		timing, ok := rc.appendTimings[req.opID]
+		timing, ok := rc.getAppendTiming(req.opID)
 		recordCount := len(req.records)
 		if !ok {
 			nextOffset += uint64(recordCount)
@@ -333,7 +379,7 @@ func (r *Reactor) observeAppendStoreCompleted(rc *runtimeChannel, batch appendBa
 			if nextOffset > 0 && recordCount > 0 {
 				timing.targetOffset = nextOffset + uint64(recordCount) - 1
 			}
-			rc.appendTimings[req.opID] = timing
+			rc.setAppendTiming(req.opID, timing)
 		}
 		r.recordLeaderQueueAndLocalDurableTrace(req, timing, batch, completedAt, nextOffset, err)
 		nextOffset += uint64(recordCount)
@@ -343,6 +389,14 @@ func (r *Reactor) observeAppendStoreCompleted(rc *runtimeChannel, batch appendBa
 func (r *Reactor) markAppendFollowerPullServed(rc *runtimeChannel, records []ch.Record, servedAt time.Time) {
 	if r == nil || rc == nil || len(records) == 0 {
 		return
+	}
+	if rc.hasSingleAppendTiming {
+		timing := rc.singleAppendTiming
+		if timing.tracksQuorumCommitWait() && timing.followerPullServedAt.IsZero() && recordsCoverOffset(records, timing.targetOffset) {
+			timing.followerPullServedAt = servedAt
+			rc.singleAppendTiming = timing
+			r.observeAppendWaitStage(appendWaitStageQuorumFollowerPull, timing.mode, "ok", servedAt.Sub(timing.storeCompletedAt))
+		}
 	}
 	for opID, timing := range rc.appendTimings {
 		if !timing.tracksQuorumCommitWait() || !timing.followerPullServedAt.IsZero() || !recordsCoverOffset(records, timing.targetOffset) {
@@ -358,6 +412,14 @@ func (r *Reactor) markAppendAckOffsetObserved(rc *runtimeChannel, ackOffset uint
 	if r == nil || rc == nil || ackOffset == 0 {
 		return
 	}
+	if rc.hasSingleAppendTiming {
+		timing := rc.singleAppendTiming
+		if timing.tracksQuorumCommitWait() && timing.ackOffsetObservedAt.IsZero() && ackOffset >= timing.targetOffset {
+			timing.ackOffsetObservedAt = observedAt
+			rc.singleAppendTiming = timing
+			r.observeAppendWaitStage(appendWaitStageQuorumAckOffset, timing.mode, "ok", observedAt.Sub(timing.storeCompletedAt))
+		}
+	}
 	for opID, timing := range rc.appendTimings {
 		if !timing.tracksQuorumCommitWait() || !timing.ackOffsetObservedAt.IsZero() || ackOffset < timing.targetOffset {
 			continue
@@ -371,6 +433,14 @@ func (r *Reactor) markAppendAckOffsetObserved(rc *runtimeChannel, ackOffset uint
 func (r *Reactor) markAppendHWAdvanced(rc *runtimeChannel, oldHW uint64, newHW uint64, advancedAt time.Time) {
 	if r == nil || rc == nil || newHW == 0 {
 		return
+	}
+	if rc.hasSingleAppendTiming {
+		timing := rc.singleAppendTiming
+		if timing.tracksQuorumCommitWait() && timing.hwAdvancedAt.IsZero() && oldHW < timing.targetOffset && newHW >= timing.targetOffset {
+			timing.hwAdvancedAt = advancedAt
+			rc.singleAppendTiming = timing
+			r.observeAppendWaitStage(appendWaitStageQuorumHWAdvance, timing.mode, "ok", advancedAt.Sub(timing.storeCompletedAt))
+		}
 	}
 	for opID, timing := range rc.appendTimings {
 		if !timing.tracksQuorumCommitWait() || !timing.hwAdvancedAt.IsZero() || oldHW >= timing.targetOffset || newHW < timing.targetOffset {
@@ -461,7 +531,7 @@ func (r *Reactor) appendWaitCancelSnapshot(rc *runtimeChannel, opID ch.OpID, err
 			snapshot.FollowerStates = leaderFollowerCancelSummary(rc, time.Now())
 		}
 	}
-	if timing, ok := rc.appendTimings[opID]; ok {
+	if timing, ok := rc.getAppendTiming(opID); ok {
 		if snapshot.CommitMode == 0 {
 			snapshot.CommitMode = timing.mode
 		}

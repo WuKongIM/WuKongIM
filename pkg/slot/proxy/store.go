@@ -27,6 +27,9 @@ type Store struct {
 	permissionCohortBytes    int
 	permissionCohortClosed   bool
 	permissionCohortWG       sync.WaitGroup
+	// permissionTimers reuses stopped collection timers bounded to
+	// sendPermissionCohortMaxActive and drained on CloseSendPermissionReads.
+	permissionTimers []*time.Timer
 	// Zero selects the fixed product window; integration tests control seal time.
 	permissionCohortWindow time.Duration
 	// permissionGateMu makes permit assignment and waiting-position release atomic.

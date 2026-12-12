@@ -207,10 +207,7 @@ func (r *Reactor) enqueueAppendRequest(rc *runtimeChannel, req appendRequest) er
 }
 
 func (r *Reactor) trackAppendTiming(rc *runtimeChannel, req appendRequest) {
-	if rc.appendTimings == nil {
-		rc.appendTimings = make(map[ch.OpID]appendTiming)
-	}
-	rc.appendTimings[req.opID] = appendTiming{mode: req.commitMode, enqueuedAt: req.enqueuedAt}
+	rc.setAppendTiming(req.opID, appendTiming{mode: req.commitMode, enqueuedAt: req.enqueuedAt})
 }
 
 func (r *Reactor) handleStoreAppendResult(result worker.Result) {

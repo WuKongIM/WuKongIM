@@ -155,6 +155,10 @@ func TestForwardDeadlineReuseAndShardAdmissionOptContract(t *testing.T) {
 			t.Fatalf("blocking submitWithCompletion: %v", err)
 		}
 		<-doneCh
+		deadline := time.Now().Add(time.Second)
+		for bp.running() != 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
 		if got := bp.running(); got != 0 {
 			t.Fatalf("blocking running = %d, want 0", got)
 		}
