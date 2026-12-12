@@ -56,7 +56,12 @@ It does not own product policy or expose Pebble-specific APIs to callers.
   reservations (active/recycled/pinned); these exclude flushable-batch backing.
 - Metrics must not race root shutdown or a direct message-domain close.
 - Darwin uses 16 MiB `BytesPerSync` to avoid compaction range-sync full-file
-  fsync behavior.
+  fsync behavior. Writable on-disk engines coalesce sequential `.sst` output
+  through a pooled write-buffer FS (`1 MiB` on Darwin, `256 KiB` elsewhere)
+  above Pebble's disk health checks, flushing before every sync, read, stat, or
+  close barrier while leaving WAL and `MANIFEST` writes unbuffered. The message
+  store aligns `LBaseMaxBytes` (256 MiB), `TargetFileSizeBase` (16 MiB, doubling
+  up to 128 MiB), and `FlushSplitBytes` (32 MiB) with its 64 MiB memtable.
 - The durable commit coordinator defaults to one shard and a 500-microsecond
   wait window. Expiry admits only one bounded snapshot of already-queued work;
   later arrivals cannot prolong that cohort. Request, record and byte limits,

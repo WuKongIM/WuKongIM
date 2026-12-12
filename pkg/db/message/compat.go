@@ -351,8 +351,13 @@ func Open(path string) (*Engine, error) {
 	return OpenWithLogger(path, nil)
 }
 
-const messageEngineMemTableSize = 64 << 20
-const messageEngineCompactionDebtStep = 128 << 20
+const (
+	messageEngineMemTableSize       = 64 << 20
+	messageEngineCompactionDebtStep = 128 << 20
+	messageEngineLBaseMaxBytes      = 256 << 20
+	messageEngineTargetFileSizeBase = 16 << 20
+	messageEngineFlushSplitBytes    = 32 << 20
+)
 
 // OpenOptions configures a message DB engine opened by OpenWithOptions.
 type OpenOptions struct {
@@ -365,11 +370,15 @@ type OpenOptions struct {
 
 func messageEngineOptions(logger wklog.Logger) engine.Options {
 	return engine.Options{
-		// Message appends are the sustained high-write workload. A larger
-		// memtable halves its L0 sublevel creation rate without increasing the
-		// memory reserved by metadata and other lower-write databases.
+		// Message appends are the sustained high-write workload. Align LBase,
+		// SSTable target sizes, and flush splitting with the 64 MiB memtable so
+		// flushes and compactions do not fragment into hundreds of tiny 2-8 MiB
+		// files or trigger premature L1 cascades under sustained throughput.
 		MemTableSize:                   messageEngineMemTableSize,
 		CompactionDebtConcurrencyBytes: messageEngineCompactionDebtStep,
+		LBaseMaxBytes:                  messageEngineLBaseMaxBytes,
+		TargetFileSizeBase:             messageEngineTargetFileSizeBase,
+		FlushSplitBytes:                messageEngineFlushSplitBytes,
 		Logger:                         logger,
 	}
 }

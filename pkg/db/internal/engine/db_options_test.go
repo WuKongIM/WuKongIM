@@ -70,3 +70,36 @@ func TestPebbleOptionsHonorExplicitCompactionDebtStep(t *testing.T) {
 		t.Fatalf("CompactionDebtConcurrency = %d, want explicit %d", got, want)
 	}
 }
+
+func TestPebbleOptionsHonorExplicitLSMSizingAndCapTargetFileSizes(t *testing.T) {
+	opts := mustPebbleOptions(t, Options{
+		MemTableSize:       64 << 20,
+		LBaseMaxBytes:      256 << 20,
+		TargetFileSizeBase: 16 << 20,
+		FlushSplitBytes:    32 << 20,
+	})
+	opts.EnsureDefaults()
+	if opts.LBaseMaxBytes != 256<<20 {
+		t.Fatalf("LBaseMaxBytes = %d, want %d", opts.LBaseMaxBytes, 256<<20)
+	}
+	if opts.FlushSplitBytes != 32<<20 {
+		t.Fatalf("FlushSplitBytes = %d, want %d", opts.FlushSplitBytes, 32<<20)
+	}
+	wantSizes := []int64{16 << 20, 32 << 20, 64 << 20, 128 << 20, 128 << 20, 128 << 20, 128 << 20}
+	for i, want := range wantSizes {
+		if opts.TargetFileSizes[i] != want {
+			t.Fatalf("TargetFileSizes[%d] = %d, want %d", i, opts.TargetFileSizes[i], want)
+		}
+	}
+}
+
+func TestPebbleOptionsPreserveDefaultLSMSizingWhenUnset(t *testing.T) {
+	opts := mustPebbleOptions(t, Options{})
+	opts.EnsureDefaults()
+	if opts.LBaseMaxBytes != 64<<20 {
+		t.Fatalf("default LBaseMaxBytes = %d, want %d", opts.LBaseMaxBytes, 64<<20)
+	}
+	if opts.TargetFileSizes[0] != 2<<20 {
+		t.Fatalf("default TargetFileSizes[0] = %d, want %d", opts.TargetFileSizes[0], 2<<20)
+	}
+}
