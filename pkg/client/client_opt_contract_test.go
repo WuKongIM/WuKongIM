@@ -259,11 +259,33 @@ func TestWriterCancelReuseAndBlockingFailureModes(t *testing.T) {
 	}
 
 	// After sharedCtx canceled, a fresh context on the same connection must still succeed
-	// once the peer reads again (no lingering poisoned deadline).
+	// once the peer reads again (no lingering poisoned deadline). Drain continuously so
+	// an in-flight canceled write that races with context.AfterFunc cannot consume a
+	// single server read and starve the fresh RecvAck on the unbuffered net.Pipe.
+	stopFreshDrain := make(chan struct{})
+	freshDrainDone := make(chan struct{})
 	go func() {
+		defer close(freshDrainDone)
 		buf := make([]byte, 4096)
-		_ = serverConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		_, _ = serverConn.Read(buf)
+		for {
+			select {
+			case <-stopFreshDrain:
+				return
+			default:
+			}
+			_ = serverConn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+			if _, err := serverConn.Read(buf); err != nil {
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
+					continue
+				}
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stopFreshDrain)
+		<-freshDrainDone
 	}()
 	freshCtx, freshCancel := context.WithTimeout(context.Background(), time.Second)
 	defer freshCancel()
