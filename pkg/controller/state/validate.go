@@ -76,7 +76,49 @@ func (s ClusterState) Validate() error {
 	return nil
 }
 
-func validateOpsMCP(opsMCP *OpsMCPState, nodes map[uint64]Node) error {
+const (
+	validateInlineNodeCap = 16
+	validateInlineSlotCap = 32
+	validateInlinePeerCap = 8
+)
+
+type validatedNodeIndex struct {
+	nodes []Node
+	byID  map[uint64]Node
+}
+
+func (idx validatedNodeIndex) get(id uint64) (Node, bool) {
+	if idx.byID != nil {
+		n, ok := idx.byID[id]
+		return n, ok
+	}
+	for i := range idx.nodes {
+		if idx.nodes[i].NodeID == id {
+			return idx.nodes[i], true
+		}
+	}
+	return Node{}, false
+}
+
+type validatedSlotIndex struct {
+	slots []SlotAssignment
+	byID  map[uint32]SlotAssignment
+}
+
+func (idx validatedSlotIndex) get(id uint32) (SlotAssignment, bool) {
+	if idx.byID != nil {
+		s, ok := idx.byID[id]
+		return s, ok
+	}
+	for i := range idx.slots {
+		if idx.slots[i].SlotID == id {
+			return idx.slots[i], true
+		}
+	}
+	return SlotAssignment{}, false
+}
+
+func validateOpsMCP(opsMCP *OpsMCPState, nodes validatedNodeIndex) error {
 	if opsMCP == nil {
 		return nil
 	}
@@ -93,7 +135,7 @@ func validateOpsMCP(opsMCP *OpsMCPState, nodes map[uint64]Node) error {
 		return invalid("enabled ops_mcp requires a credential")
 	}
 	if opsMCP.OwnerNodeID != 0 {
-		owner, ok := nodes[opsMCP.OwnerNodeID]
+		owner, ok := nodes.get(opsMCP.OwnerNodeID)
 		if !ok || owner.JoinState != NodeJoinStateActive {
 			return invalid("ops_mcp owner must be an active cluster node")
 		}
@@ -132,71 +174,104 @@ func validSHA256(value string) bool {
 	return err == nil && len(decoded) == 32
 }
 
-func validateNodes(nodes []Node) (map[uint64]Node, error) {
-	byID := make(map[uint64]Node, len(nodes))
-	for _, node := range nodes {
+func validateNodes(nodes []Node) (validatedNodeIndex, error) {
+	var byID map[uint64]Node
+	if len(nodes) > validateInlineNodeCap {
+		byID = make(map[uint64]Node, len(nodes))
+	}
+	for i := range nodes {
+		node := &nodes[i]
 		if node.NodeID == 0 {
-			return nil, invalid("node_id must be non-zero")
+			return validatedNodeIndex{}, invalid("node_id must be non-zero")
 		}
-		if _, exists := byID[node.NodeID]; exists {
-			return nil, invalid("duplicate node_id")
+		if byID != nil {
+			if _, exists := byID[node.NodeID]; exists {
+				return validatedNodeIndex{}, invalid("duplicate node_id")
+			}
+		} else {
+			for j := 0; j < i; j++ {
+				if nodes[j].NodeID == node.NodeID {
+					return validatedNodeIndex{}, invalid("duplicate node_id")
+				}
+			}
 		}
 		if node.Addr == "" {
-			return nil, invalid("node addr is required")
+			return validatedNodeIndex{}, invalid("node addr is required")
 		}
 		if node.JoinState == "" {
-			return nil, invalid("node join_state is required")
+			return validatedNodeIndex{}, invalid("node join_state is required")
 		}
 		if node.JoinState != NodeJoinStateActive &&
 			node.JoinState != NodeJoinStateJoining &&
 			node.JoinState != NodeJoinStateLeaving &&
 			node.JoinState != NodeJoinStateRemoved {
-			return nil, invalid("unknown node join_state")
+			return validatedNodeIndex{}, invalid("unknown node join_state")
 		}
 		if node.Status == "" {
-			return nil, invalid("node status is required")
+			return validatedNodeIndex{}, invalid("node status is required")
 		}
 		if !validNodeStatus(node.Status) {
-			return nil, invalid("unknown node status")
+			return validatedNodeIndex{}, invalid("unknown node status")
 		}
-		seenRoles := make(map[NodeRole]struct{}, len(node.Roles))
+		var seenVoter, seenData bool
 		for _, role := range node.Roles {
-			if role != NodeRoleControllerVoter && role != NodeRoleData {
-				return nil, invalid("unknown node role")
+			switch role {
+			case NodeRoleControllerVoter:
+				if seenVoter {
+					return validatedNodeIndex{}, invalid("duplicate node role")
+				}
+				seenVoter = true
+			case NodeRoleData:
+				if seenData {
+					return validatedNodeIndex{}, invalid("duplicate node role")
+				}
+				seenData = true
+			default:
+				return validatedNodeIndex{}, invalid("unknown node role")
 			}
-			if _, exists := seenRoles[role]; exists {
-				return nil, invalid("duplicate node role")
-			}
-			seenRoles[role] = struct{}{}
 		}
-		if len(seenRoles) == 0 {
-			return nil, invalid("node roles are required")
+		if !seenVoter && !seenData {
+			return validatedNodeIndex{}, invalid("node roles are required")
 		}
-		byID[node.NodeID] = node
+		if byID != nil {
+			byID[node.NodeID] = *node
+		}
 	}
-	return byID, nil
+	return validatedNodeIndex{nodes: nodes, byID: byID}, nil
 }
 
-func validateControllers(controllers []ControllerVoter, nodes map[uint64]Node) error {
+func validateControllers(controllers []ControllerVoter, nodes validatedNodeIndex) error {
 	if len(controllers) == 0 {
 		return invalid("controller voters are required")
 	}
-	seen := make(map[uint64]struct{}, len(controllers))
-	for _, controller := range controllers {
+	var seen map[uint64]struct{}
+	if len(controllers) > validateInlineNodeCap {
+		seen = make(map[uint64]struct{}, len(controllers))
+	}
+	for i := range controllers {
+		controller := &controllers[i]
 		if controller.NodeID == 0 {
 			return invalid("controller node_id must be non-zero")
 		}
-		if _, exists := seen[controller.NodeID]; exists {
-			return invalid("duplicate controller node_id")
+		if seen != nil {
+			if _, exists := seen[controller.NodeID]; exists {
+				return invalid("duplicate controller node_id")
+			}
+			seen[controller.NodeID] = struct{}{}
+		} else {
+			for j := 0; j < i; j++ {
+				if controllers[j].NodeID == controller.NodeID {
+					return invalid("duplicate controller node_id")
+				}
+			}
 		}
-		seen[controller.NodeID] = struct{}{}
 		if controller.Addr == "" {
 			return invalid("controller addr is required")
 		}
 		if controller.Role != ControllerRoleVoter {
 			return invalid("controller role must be voter")
 		}
-		node, ok := nodes[controller.NodeID]
+		node, ok := nodes.get(controller.NodeID)
 		if !ok || !node.HasRole(NodeRoleControllerVoter) || node.JoinState != NodeJoinStateActive {
 			return invalid("controller voter must reference active controller_voter node")
 		}
@@ -204,43 +279,81 @@ func validateControllers(controllers []ControllerVoter, nodes map[uint64]Node) e
 	return nil
 }
 
-func validateSlots(config ClusterConfig, slots []SlotAssignment, nodes map[uint64]Node) (map[uint32]SlotAssignment, error) {
-	byID := make(map[uint32]SlotAssignment, len(slots))
-	for _, slot := range slots {
+func validateSlots(config ClusterConfig, slots []SlotAssignment, nodes validatedNodeIndex) (validatedSlotIndex, error) {
+	var byID map[uint32]SlotAssignment
+	if len(slots) > validateInlineSlotCap {
+		byID = make(map[uint32]SlotAssignment, len(slots))
+	}
+	for i := range slots {
+		slot := &slots[i]
 		if slot.SlotID == 0 || slot.SlotID > config.SlotCount {
-			return nil, invalid("slot_id out of range")
+			return validatedSlotIndex{}, invalid("slot_id out of range")
 		}
-		if _, exists := byID[slot.SlotID]; exists {
-			return nil, invalid("duplicate slot_id")
+		if byID != nil {
+			if _, exists := byID[slot.SlotID]; exists {
+				return validatedSlotIndex{}, invalid("duplicate slot_id")
+			}
+		} else {
+			for j := 0; j < i; j++ {
+				if slots[j].SlotID == slot.SlotID {
+					return validatedSlotIndex{}, invalid("duplicate slot_id")
+				}
+			}
 		}
 		if slot.ConfigEpoch == 0 {
-			return nil, invalid("slot config_epoch is required")
+			return validatedSlotIndex{}, invalid("slot config_epoch is required")
 		}
 		if len(slot.DesiredPeers) != int(config.ReplicaCount) {
-			return nil, invalid("slot desired_peers must match replica_count")
+			return validatedSlotIndex{}, invalid("slot desired_peers must match replica_count")
 		}
-		seenPeers := make(map[uint64]struct{}, len(slot.DesiredPeers))
-		for _, peerID := range slot.DesiredPeers {
-			if peerID == 0 {
-				return nil, invalid("slot peer must be non-zero")
+		if len(slot.DesiredPeers) <= validateInlinePeerCap {
+			preferredFound := slot.PreferredLeader == 0
+			for j, peerID := range slot.DesiredPeers {
+				if peerID == 0 {
+					return validatedSlotIndex{}, invalid("slot peer must be non-zero")
+				}
+				for k := 0; k < j; k++ {
+					if slot.DesiredPeers[k] == peerID {
+						return validatedSlotIndex{}, invalid("duplicate slot peer")
+					}
+				}
+				node, ok := nodes.get(peerID)
+				if !ok || !slotDesiredPeerNodeAllowed(node) {
+					return validatedSlotIndex{}, invalid("slot peer must be an active or leaving data node")
+				}
+				if peerID == slot.PreferredLeader {
+					preferredFound = true
+				}
 			}
-			if _, exists := seenPeers[peerID]; exists {
-				return nil, invalid("duplicate slot peer")
+			if !preferredFound {
+				return validatedSlotIndex{}, invalid("preferred leader must be a desired peer")
 			}
-			seenPeers[peerID] = struct{}{}
-			node, ok := nodes[peerID]
-			if !ok || !slotDesiredPeerNodeAllowed(node) {
-				return nil, invalid("slot peer must be an active or leaving data node")
+		} else {
+			seenPeers := make(map[uint64]struct{}, len(slot.DesiredPeers))
+			for _, peerID := range slot.DesiredPeers {
+				if peerID == 0 {
+					return validatedSlotIndex{}, invalid("slot peer must be non-zero")
+				}
+				if _, exists := seenPeers[peerID]; exists {
+					return validatedSlotIndex{}, invalid("duplicate slot peer")
+				}
+				seenPeers[peerID] = struct{}{}
+				node, ok := nodes.get(peerID)
+				if !ok || !slotDesiredPeerNodeAllowed(node) {
+					return validatedSlotIndex{}, invalid("slot peer must be an active or leaving data node")
+				}
+			}
+			if slot.PreferredLeader != 0 {
+				if _, ok := seenPeers[slot.PreferredLeader]; !ok {
+					return validatedSlotIndex{}, invalid("preferred leader must be a desired peer")
+				}
 			}
 		}
-		if slot.PreferredLeader != 0 {
-			if _, ok := seenPeers[slot.PreferredLeader]; !ok {
-				return nil, invalid("preferred leader must be a desired peer")
-			}
+		if byID != nil {
+			byID[slot.SlotID] = *slot
 		}
-		byID[slot.SlotID] = slot
 	}
-	return byID, nil
+	return validatedSlotIndex{slots: slots, byID: byID}, nil
 }
 
 func slotDesiredPeerNodeAllowed(node Node) bool {
@@ -281,7 +394,10 @@ func validateHashSlots(config ClusterConfig, table HashSlotTable) error {
 	return nil
 }
 
-func validateTasks(tasks []ReconcileTask, assignments map[uint32]SlotAssignment, nodes map[uint64]Node) error {
+func validateTasks(tasks []ReconcileTask, assignments validatedSlotIndex, nodes validatedNodeIndex) error {
+	if len(tasks) == 0 {
+		return nil
+	}
 	seenTaskIDs := make(map[string]struct{}, len(tasks))
 	seenSlots := make(map[uint32]struct{}, len(tasks))
 	for _, task := range tasks {
@@ -313,7 +429,7 @@ func validateTasks(tasks []ReconcileTask, assignments map[uint32]SlotAssignment,
 			if task.Step != TaskStepCreateSlot {
 				return invalid("bootstrap task step must be create_slot")
 			}
-			assignment, ok := assignments[task.SlotID]
+			assignment, ok := assignments.get(task.SlotID)
 			if !ok {
 				return invalid("bootstrap task requires slot assignment")
 			}
@@ -330,7 +446,7 @@ func validateTasks(tasks []ReconcileTask, assignments map[uint32]SlotAssignment,
 			if task.Step != TaskStepTransferLeader {
 				return invalid("leader transfer task step must be transfer_leader")
 			}
-			assignment, ok := assignments[task.SlotID]
+			assignment, ok := assignments.get(task.SlotID)
 			if !ok {
 				return invalid("leader transfer task requires slot assignment")
 			}
@@ -369,7 +485,7 @@ func validateTasks(tasks []ReconcileTask, assignments map[uint32]SlotAssignment,
 				task.Step != TaskStepCommitAssignment {
 				return invalid("slot replica move task step is invalid")
 			}
-			assignment, ok := assignments[task.SlotID]
+			assignment, ok := assignments.get(task.SlotID)
 			if !ok {
 				return invalid("slot replica move task requires slot assignment")
 			}
@@ -388,7 +504,7 @@ func validateTasks(tasks []ReconcileTask, assignments map[uint32]SlotAssignment,
 			if containsUint64(assignment.DesiredPeers, task.TargetNode) {
 				return invalid("slot replica move target must not already be a desired peer")
 			}
-			target, ok := nodes[task.TargetNode]
+			target, ok := nodes.get(task.TargetNode)
 			if !ok || target.JoinState != NodeJoinStateActive || !target.HasRole(NodeRoleData) {
 				return invalid("slot replica move target must be an active data node")
 			}
@@ -411,17 +527,32 @@ func validateTasks(tasks []ReconcileTask, assignments map[uint32]SlotAssignment,
 	return nil
 }
 
-func validateNodeHealthReports(reports []NodeHealthReport, nodes map[uint64]Node) error {
-	seen := make(map[uint64]struct{}, len(reports))
-	for _, report := range reports {
+func validateNodeHealthReports(reports []NodeHealthReport, nodes validatedNodeIndex) error {
+	if len(reports) == 0 {
+		return nil
+	}
+	var seen map[uint64]struct{}
+	if len(reports) > validateInlineNodeCap {
+		seen = make(map[uint64]struct{}, len(reports))
+	}
+	for i := range reports {
+		report := &reports[i]
 		if report.NodeID == 0 {
 			return invalid("node health report node_id must be non-zero")
 		}
-		if _, exists := seen[report.NodeID]; exists {
-			return invalid("duplicate node health report")
+		if seen != nil {
+			if _, exists := seen[report.NodeID]; exists {
+				return invalid("duplicate node health report")
+			}
+			seen[report.NodeID] = struct{}{}
+		} else {
+			for j := 0; j < i; j++ {
+				if reports[j].NodeID == report.NodeID {
+					return invalid("duplicate node health report")
+				}
+			}
 		}
-		seen[report.NodeID] = struct{}{}
-		if _, ok := nodes[report.NodeID]; !ok {
+		if _, ok := nodes.get(report.NodeID); !ok {
 			return invalid("node health report must reference a node")
 		}
 		if !validNodeStatus(report.Status) {

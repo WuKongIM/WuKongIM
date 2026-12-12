@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 
 	"go.etcd.io/raft/v3/confchange"
 	"go.etcd.io/raft/v3/raftpb"
@@ -163,7 +164,117 @@ func checkpointBoundaryEqual(a, b RecoveryCheckpoint) bool {
 	return a.AppliedIndex == b.AppliedIndex && a.AppliedTerm == b.AppliedTerm && a.ConfigAppliedIndex == b.ConfigAppliedIndex && a.LogDigest == b.LogDigest && sameConfState(a.ConfState, b.ConfState)
 }
 
-func encodeCheckpointProof(proof RecoveryCheckpoint) ([]byte, error) { return json.Marshal(proof) }
+func isPlainJSONASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
+}
+
+func appendJSONByteArray32(dst []byte, arr [32]byte) []byte {
+	dst = append(dst, '[')
+	for i, b := range arr {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = strconv.AppendUint(dst, uint64(b), 10)
+	}
+	return append(dst, ']')
+}
+
+func appendJSONUint64Slice(dst []byte, vals []uint64) []byte {
+	dst = append(dst, '[')
+	for i, v := range vals {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = strconv.AppendUint(dst, v, 10)
+	}
+	return append(dst, ']')
+}
+
+// encodeCheckpointProof encodes proof into the exact canonical JSON byte layout
+// produced by encoding/json.Marshal without reflection overhead on the common
+// ASCII ClusterID hot path.
+func encodeCheckpointProof(proof RecoveryCheckpoint) ([]byte, error) {
+	if !isPlainJSONASCII(proof.ClusterID) {
+		return json.Marshal(proof)
+	}
+	baseEst := 624
+	if proof.SnapshotIndex != 0 {
+		baseEst = 688
+	}
+	est := baseEst + len(proof.ClusterID) + 12*(len(proof.ConfState.Voters)+len(proof.ConfState.Learners)+len(proof.ConfState.VotersOutgoing)+len(proof.ConfState.LearnersNext))
+	buf := make([]byte, 0, est)
+	buf = append(buf, `{"Version":`...)
+	buf = strconv.AppendUint(buf, uint64(proof.Version), 10)
+	buf = append(buf, `,"ClusterID":"`...)
+	buf = append(buf, proof.ClusterID...)
+	buf = append(buf, `","NodeID":`...)
+	buf = strconv.AppendUint(buf, uint64(proof.NodeID), 10)
+	buf = append(buf, `,"SlotID":`...)
+	buf = strconv.AppendUint(buf, uint64(proof.SlotID), 10)
+	buf = append(buf, `,"OwnershipDigest":`...)
+	buf = appendJSONByteArray32(buf, proof.OwnershipDigest)
+	buf = append(buf, `,"SnapshotIndex":`...)
+	buf = strconv.AppendUint(buf, proof.SnapshotIndex, 10)
+	buf = append(buf, `,"SnapshotTerm":`...)
+	buf = strconv.AppendUint(buf, proof.SnapshotTerm, 10)
+	buf = append(buf, `,"SnapshotDigest":`...)
+	buf = appendJSONByteArray32(buf, proof.SnapshotDigest)
+	buf = append(buf, `,"AppliedIndex":`...)
+	buf = strconv.AppendUint(buf, proof.AppliedIndex, 10)
+	buf = append(buf, `,"AppliedTerm":`...)
+	buf = strconv.AppendUint(buf, proof.AppliedTerm, 10)
+	buf = append(buf, `,"ConfigAppliedIndex":`...)
+	buf = strconv.AppendUint(buf, proof.ConfigAppliedIndex, 10)
+	buf = append(buf, `,"ConfState":{`...)
+	needComma := false
+	if len(proof.ConfState.Voters) > 0 {
+		buf = append(buf, `"voters":`...)
+		buf = appendJSONUint64Slice(buf, proof.ConfState.Voters)
+		needComma = true
+	}
+	if len(proof.ConfState.Learners) > 0 {
+		if needComma {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `"learners":`...)
+		buf = appendJSONUint64Slice(buf, proof.ConfState.Learners)
+		needComma = true
+	}
+	if len(proof.ConfState.VotersOutgoing) > 0 {
+		if needComma {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `"voters_outgoing":`...)
+		buf = appendJSONUint64Slice(buf, proof.ConfState.VotersOutgoing)
+		needComma = true
+	}
+	if len(proof.ConfState.LearnersNext) > 0 {
+		if needComma {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `"learners_next":`...)
+		buf = appendJSONUint64Slice(buf, proof.ConfState.LearnersNext)
+		needComma = true
+	}
+	if needComma {
+		buf = append(buf, ',')
+	}
+	if proof.ConfState.AutoLeave {
+		buf = append(buf, `"auto_leave":true`...)
+	} else {
+		buf = append(buf, `"auto_leave":false`...)
+	}
+	buf = append(buf, `},"LogDigest":`...)
+	buf = appendJSONByteArray32(buf, proof.LogDigest)
+	buf = append(buf, '}')
+	return buf, nil
+}
 
 func decodeCheckpointProof(data []byte) (RecoveryCheckpoint, bool) {
 	var proof RecoveryCheckpoint

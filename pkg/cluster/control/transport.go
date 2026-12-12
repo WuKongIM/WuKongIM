@@ -112,6 +112,58 @@ func (t *RaftTransport) Send(messages []raftpb.Message) {
 		t.observeAdmission("stopped", 0, 0)
 		return
 	}
+	if len(messages) == 0 {
+		return
+	}
+	if len(messages) == 1 {
+		if messages[0].To != 0 {
+			t.enqueueEncodedBatch(messages[0].To, messages)
+		}
+		return
+	}
+	if len(messages) <= 8 {
+		var targetIDs [8]uint64
+		var counts [8]int
+		var firstIdx [8]int
+		nTargets := 0
+		for i := range messages {
+			to := messages[i].To
+			if to == 0 {
+				continue
+			}
+			found := -1
+			for ti := 0; ti < nTargets; ti++ {
+				if targetIDs[ti] == to {
+					found = ti
+					break
+				}
+			}
+			if found < 0 {
+				targetIDs[nTargets] = to
+				counts[nTargets] = 1
+				firstIdx[nTargets] = i
+				nTargets++
+			} else {
+				counts[found]++
+			}
+		}
+		for ti := 0; ti < nTargets; ti++ {
+			nodeID := targetIDs[ti]
+			if counts[ti] == 1 {
+				idx := firstIdx[ti]
+				t.enqueueEncodedBatch(nodeID, messages[idx:idx+1])
+				continue
+			}
+			batch := make([]raftpb.Message, 0, counts[ti])
+			for i := firstIdx[ti]; i < len(messages); i++ {
+				if messages[i].To == nodeID {
+					batch = append(batch, messages[i])
+				}
+			}
+			t.enqueueEncodedBatch(nodeID, batch)
+		}
+		return
+	}
 	byNode := make(map[uint64][]raftpb.Message)
 	for _, msg := range messages {
 		if msg.To == 0 {
@@ -120,19 +172,23 @@ func (t *RaftTransport) Send(messages []raftpb.Message) {
 		byNode[msg.To] = append(byNode[msg.To], msg)
 	}
 	for nodeID, batch := range byNode {
-		payload, err := EncodeRaftBatch(batch)
-		if err != nil {
-			t.observeTask("invalid", len(batch), 0)
-			continue
-		}
-		queue := t.queues[nodeID%uint64(len(t.queues))]
-		select {
-		case queue <- raftTransportBatch{nodeID: nodeID, payload: payload, items: len(batch)}:
-			t.observeQueue("ok")
-		default:
-			depth, capacity := t.queueUsage()
-			t.observeAdmission("full", depth, capacity)
-		}
+		t.enqueueEncodedBatch(nodeID, batch)
+	}
+}
+
+func (t *RaftTransport) enqueueEncodedBatch(nodeID uint64, batch []raftpb.Message) {
+	payload, err := EncodeRaftBatch(batch)
+	if err != nil {
+		t.observeTask("invalid", len(batch), 0)
+		return
+	}
+	queue := t.queues[nodeID%uint64(len(t.queues))]
+	select {
+	case queue <- raftTransportBatch{nodeID: nodeID, payload: payload, items: len(batch)}:
+		t.observeQueue("ok")
+	default:
+		depth, capacity := t.queueUsage()
+		t.observeAdmission("full", depth, capacity)
 	}
 }
 

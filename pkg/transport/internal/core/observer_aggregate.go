@@ -100,6 +100,15 @@ func (d *ObserverDrain) aggregate(e Event) bool {
 	return true
 }
 
+type borrowedSamplesObserver interface {
+	SupportsBorrowedSamples() bool
+}
+
+func observerSupportsBorrowedSamples(target Observer) bool {
+	opt, ok := target.(borrowedSamplesObserver)
+	return ok && opt.SupportsBorrowedSamples()
+}
+
 // emptyDurationSamples is a shared immutable sentinel for aggregated duration
 // events whose fixed 1-in-32 sampling did not trigger in the current flush wave.
 var emptyDurationSamples DurationSamples
@@ -131,12 +140,21 @@ func (d *ObserverDrain) drainAggregates() {
 		shard.mu.Unlock()
 	}
 	if len(sampledValues) > 0 {
-		// Allocate one fresh detached slab per flush wave so callbacks retaining
-		// earlier waves never observe mutations from later waves.
-		slab := make([]DurationSamples, len(sampledValues))
-		copy(slab, sampledValues)
-		for i, batchIdx := range sampledIndices {
-			batch[batchIdx].Samples = &slab[i]
+		if d.borrowedSamples {
+			// Opt-in synchronous observers (such as Prometheus metric adapters)
+			// consume event.Samples strictly during ObserveTransport, so we can
+			// borrow the drain-owned sample buffer directly without allocating a slab.
+			for i, batchIdx := range sampledIndices {
+				batch[batchIdx].Samples = &sampledValues[i]
+			}
+		} else {
+			// Allocate one fresh detached slab per flush wave so callbacks retaining
+			// earlier waves never observe mutations from later waves.
+			slab := make([]DurationSamples, len(sampledValues))
+			copy(slab, sampledValues)
+			for i, batchIdx := range sampledIndices {
+				batch[batchIdx].Samples = &slab[i]
+			}
 		}
 	}
 	for i, event := range batch {

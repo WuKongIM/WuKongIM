@@ -198,6 +198,13 @@ func NewTransportClient(cfg TransportClientConfig) *TransportClient {
 // dashboard filtering. It runs behind the transport's bounded observer drain.
 type transportClientObserver struct{ next transport.Observer }
 
+// SupportsBorrowedSamples forwards borrowed-sample opt-in only when the wrapped
+// observer explicitly declares synchronous non-retaining consumption.
+func (o transportClientObserver) SupportsBorrowedSamples() bool {
+	opt, ok := o.next.(interface{ SupportsBorrowedSamples() bool })
+	return ok && opt.SupportsBorrowedSamples()
+}
+
 func (o transportClientObserver) ObserveTransport(event transport.Event) {
 	if event.Name == "client_rpc" && event.ServiceID <= 255 {
 		event.ServiceAlias = transportServiceAlias(uint8(event.ServiceID))

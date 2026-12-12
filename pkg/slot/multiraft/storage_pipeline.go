@@ -3,11 +3,17 @@ package multiraft
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 	raft "go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+)
+
+const (
+	inlineStorageRespCap    = 4
+	inlineStorageEntriesCap = 4
 )
 
 // storageWork is one accepted Ready's local messages. The append FIFO also
@@ -24,12 +30,90 @@ type storageWork struct {
 	// without a HardState has Term zero and cannot identify a safe batch.
 	acceptedTerm uint64
 
-	// Inline backing storage for the common single-response / single-entry Ready
-	// path; eliminates separate heap allocations per async storage work item
-	// while keeping storageWork compact.
+	// pool and remainingParts track deterministic async work recycling.
+	// A pooled storageWork returns to pool only on the single atomic transition
+	// of remainingParts to 0. Stored as a plain uint32 (accessed via sync/atomic)
+	// so value copies in tests do not trip go vet copylocks.
+	pool           *storagePipeline
+	remainingParts uint32
+
+	// Inline backing storage for common multi-response / multi-entry Ready
+	// paths; sliced without overlap across append and apply.
 	inlineLease   storageLease
-	inlineResp    [1]raftpb.Message
-	inlineEntries [1]raftpb.Entry
+	inlineResp    [inlineStorageRespCap]raftpb.Message
+	inlineEntries [inlineStorageEntriesCap]raftpb.Entry
+}
+
+func (w *storageWork) armParts(parts uint8) {
+	if w != nil {
+		atomic.StoreUint32(&w.remainingParts, uint32(parts))
+	}
+}
+
+func (w *storageWork) releaseParts(mask uint8) {
+	if w == nil || w.pool == nil {
+		return
+	}
+	for {
+		cur := atomic.LoadUint32(&w.remainingParts)
+		if cur == 0 {
+			return
+		}
+		next := cur &^ uint32(mask)
+		if atomic.CompareAndSwapUint32(&w.remainingParts, cur, next) {
+			if next == 0 {
+				w.pool.releaseWork(w)
+			}
+			return
+		}
+	}
+}
+
+func (w *storageWork) completePart(part uint8) {
+	if w == nil {
+		return
+	}
+	w.lease.complete(part)
+	w.releaseParts(part)
+}
+
+func (w *storageWork) retire() {
+	if w == nil {
+		return
+	}
+	w.lease.retire()
+	w.releaseParts(storageAppendPart | storageApplyPart)
+}
+
+// cloneMessagesIntoInline detaches append and apply messages into w's inline
+// response and entry arrays without aliasing across append and apply.
+func (w *storageWork) cloneMessagesIntoInline() {
+	respOff := 0
+	entryOff := 0
+	if w.hasAppend {
+		var respBuf []raftpb.Message
+		var entryBuf []raftpb.Entry
+		if n := len(w.append.Responses); n > 0 && respOff+n <= len(w.inlineResp) {
+			respBuf = w.inlineResp[respOff : respOff : respOff+n]
+			respOff += n
+		}
+		if n := len(w.append.Entries); n > 0 && entryOff+n <= len(w.inlineEntries) {
+			entryBuf = w.inlineEntries[entryOff : entryOff : entryOff+n]
+			entryOff += n
+		}
+		w.append = cloneStorageMessageInto(w.append, respBuf, entryBuf)
+	}
+	if w.hasApply {
+		var respBuf []raftpb.Message
+		var entryBuf []raftpb.Entry
+		if n := len(w.apply.Responses); n > 0 && respOff+n <= len(w.inlineResp) {
+			respBuf = w.inlineResp[respOff : respOff : respOff+n]
+		}
+		if n := len(w.apply.Entries); n > 0 && entryOff+n <= len(w.inlineEntries) {
+			entryBuf = w.inlineEntries[entryOff : entryOff : entryOff+n]
+		}
+		w.apply = cloneStorageMessageInto(w.apply, respBuf, entryBuf)
+	}
 }
 
 type storageCompletion struct {
@@ -48,6 +132,41 @@ type storagePipeline struct {
 	stop   chan struct{}
 	wg     sync.WaitGroup
 	budget *storageBudget
+
+	// workPoolMu is a leaf mutex guarding bounded storageWork reuse; drained on close().
+	workPoolMu     sync.Mutex
+	workPoolClosed bool
+	workFree       []*storageWork
+}
+
+func (p *storagePipeline) acquireWork() *storageWork {
+	if p == nil {
+		return &storageWork{}
+	}
+	p.workPoolMu.Lock()
+	if n := len(p.workFree); n > 0 {
+		w := p.workFree[n-1]
+		p.workFree[n-1] = nil
+		p.workFree = p.workFree[:n-1]
+		p.workPoolMu.Unlock()
+		w.pool = p
+		return w
+	}
+	p.workPoolMu.Unlock()
+	return &storageWork{pool: p}
+}
+
+func (p *storagePipeline) releaseWork(w *storageWork) {
+	if p == nil || w == nil {
+		return
+	}
+	*w = storageWork{}
+	maxFree := max(16, p.budget.nodeCount)
+	p.workPoolMu.Lock()
+	if !p.workPoolClosed && len(p.workFree) < maxFree {
+		p.workFree = append(p.workFree, w)
+	}
+	p.workPoolMu.Unlock()
 }
 
 func newStoragePipeline(workers int, budget *storageBudget, registry *goroutine.Registry) *storagePipeline {
@@ -142,6 +261,11 @@ func (p *storagePipeline) close() {
 	if p != nil {
 		close(p.stop)
 		p.wg.Wait()
+		p.workPoolMu.Lock()
+		p.workPoolClosed = true
+		clear(p.workFree)
+		p.workFree = nil
+		p.workPoolMu.Unlock()
 	}
 }
 
@@ -249,7 +373,7 @@ func (g *slot) publishStorageCompletion(c storageCompletion) {
 			clear(g.inlineStorageCompletions[:])
 		}
 	} else {
-		c.work.lease.retire()
+		c.work.retire()
 	}
 	if c.part == storageAppendPart {
 		g.storageTasks--
@@ -297,18 +421,18 @@ func (g *slot) drainStorageCompletions() bool {
 		g.mu.Unlock()
 		worked = true
 		if retired {
-			c.work.lease.retire()
+			c.work.retire()
 			continue
 		}
 		if c.err != nil {
 			g.fail(c.err)
-			c.work.lease.retire()
+			c.work.retire()
 			continue
 		}
 		if c.part == storageAppendPart {
 			if err := g.storageView.applyReadyToMemory(c.persist); err != nil {
 				g.fail(err)
-				c.work.lease.retire()
+				c.work.retire()
 				continue
 			}
 			if c.work.hasAppend {
@@ -318,14 +442,14 @@ func (g *slot) drainStorageCompletions() bool {
 				task := applyTask{slot: g, entries: c.work.apply.Entries, appliedBefore: g.appliedIndex(), storageWork: c.work}
 				if err := g.apply.enqueue(task); err != nil {
 					g.fail(err)
-					c.work.lease.retire()
+					c.work.retire()
 					continue
 				}
 			}
 		} else {
 			g.deliverStorageResponses(context.Background(), c.work.apply.Responses, c.work.transport)
 		}
-		c.work.lease.complete(c.part)
+		c.work.completePart(c.part)
 	}
 }
 
@@ -403,9 +527,9 @@ func (g *slot) retireStorageCompletions() {
 // until its physical call returns and publishes its own completion.
 func (g *slot) retireStorageCompletionsLocked() {
 	for i := range g.storageCompletions {
-		lease := g.storageCompletions[i].work.lease
+		work := g.storageCompletions[i].work
 		g.storageCompletions[i] = storageCompletion{}
-		lease.retire()
+		work.retire()
 	}
 	if cap(g.storageCompletions) > len(g.inlineStorageCompletions) {
 		clear(g.inlineStorageCompletions[:])

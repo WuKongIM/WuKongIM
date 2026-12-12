@@ -113,6 +113,21 @@ type QuorumInstallTask struct {
 // QuorumCommitTask asks the durable log to commit one immutable proposal.
 type QuorumCommitTask struct {
 	Proposal replication.Proposal
+	// inlineRecord detaches single-record proposals from reactor-owned scratch
+	// storage so worker goroutines never alias reactor state across aborts.
+	inlineRecord [1]ch.Record
+}
+
+// NewQuorumCommitTask wraps proposal in a QuorumCommitTask, detaching a
+// single-record slice header into task-owned inline storage without extra
+// heap allocations.
+func NewQuorumCommitTask(proposal replication.Proposal) *QuorumCommitTask {
+	task := &QuorumCommitTask{Proposal: proposal}
+	if len(proposal.Records) == 1 {
+		task.inlineRecord[0] = proposal.Records[0]
+		task.Proposal.Records = task.inlineRecord[:1]
+	}
+	return task
 }
 
 // StoreAppendTask asks a worker to durably append leader records.

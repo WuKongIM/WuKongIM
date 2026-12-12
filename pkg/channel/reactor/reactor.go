@@ -181,6 +181,9 @@ type runtimeChannel struct {
 	// channel without per-flush heap allocations; cleared whenever appendInflight clears.
 	appendInflightBuf appendBatch
 	appendInflightReq [1]appendRequest
+	// appendProposalScratch backs single-waiter quorum proposals on the reactor
+	// goroutine; worker tasks copy single records into worker-owned storage.
+	appendProposalScratch machine.SingleWaiterScratch
 	// recentRecords keeps a leader-owned suffix of durable log records for follower pulls.
 	recentRecords recentRecordCache
 	// appendStoreBlocked records store worker-pool backpressure that delays retry.

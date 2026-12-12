@@ -34,7 +34,7 @@ func (c *cluster) EnsureMQTTSource(ctx context.Context, req ch.MQTTSourceRequest
 	if err != nil || found {
 		return source, err
 	}
-	result, err := c.appendBatch(ctx, ch.AppendBatchRequest{
+	result, err := c.appendBatch(ctx, "", ch.AppendBatchRequest{
 		ChannelID: req.ChannelID, ExpectedChannelEpoch: req.ExpectedChannelEpoch, ExpectedLeaderEpoch: req.ExpectedLeaderEpoch,
 		CommitMode: ch.CommitModeQuorum, OmitResultPayload: true, ServerAllocatedMessageIDs: true,
 		Messages: []ch.Message{{MessageID: req.MessageID, ServerTimestampMS: req.ServerTimestampMS,

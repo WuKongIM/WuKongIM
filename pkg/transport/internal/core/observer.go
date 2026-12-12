@@ -40,11 +40,14 @@ type ObserverDrain struct {
 	aggregateBatch     []Event
 	aggregateSampleIdx []int
 	aggregateSampleBuf []DurationSamples
-	dropped            atomic.Uint64
-	target             Observer
-	events             chan Event
-	stateReady         chan struct{}
-	done               chan struct{}
+	// borrowedSamples is true when target explicitly opts into consuming
+	// event.Samples synchronously during ObserveTransport without retaining it.
+	borrowedSamples bool
+	dropped         atomic.Uint64
+	target          Observer
+	events          chan Event
+	stateReady      chan struct{}
+	done            chan struct{}
 
 	// stateMu protects source revisions, latest values and pending membership.
 	stateMu sync.Mutex
@@ -68,6 +71,7 @@ func NewObserverDrain(target Observer, taskID goruntimeregistry.TaskID) *Observe
 	}
 	d := &ObserverDrain{
 		target:            target,
+		borrowedSamples:   observerSupportsBorrowedSamples(target),
 		events:            make(chan Event, defaultObserverQueueSize),
 		stateReady:        make(chan struct{}, 1),
 		done:              make(chan struct{}),

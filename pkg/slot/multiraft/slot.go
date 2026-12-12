@@ -1027,16 +1027,20 @@ func (g *slot) processReadyWithBatch(ctx context.Context, transport Transport, b
 		return true, g.rawNode.HasReady()
 	}
 	accepted := g.rawNode.BasicStatus()
-	work := &storageWork{
-		slot:         g,
-		transport:    transport,
-		commitBefore: accepted.Commit,
-		acceptedTerm: accepted.Term,
-		append:       appendMsg,
-		hasAppend:    hasAppend,
-		apply:        applyMsg,
-		hasApply:     hasApply,
-	}
+	work := g.storagePipeline.acquireWork()
+	work.slot = g
+	work.transport = transport
+	work.commitBefore = accepted.Commit
+	work.acceptedTerm = accepted.Term
+	work.append = appendMsg
+	work.hasAppend = hasAppend
+	work.apply = applyMsg
+	work.hasApply = hasApply
+	defer func() {
+		if work != nil {
+			g.storagePipeline.releaseWork(work)
+		}
+	}()
 	charge := storageReadyCharge(ready)
 	synchronous := readyRequiresSynchronousApply(ready)
 	var rejectMask, otherMask uint8
@@ -1073,36 +1077,15 @@ func (g *slot) processReadyWithBatch(ctx context.Context, transport Transport, b
 		}
 		if lease, ok := g.storagePipeline.budget.reserveIntoWithReason(&work.inlineLease, g, charge, parts, rejectOut); ok {
 			work.lease = lease
-			var respUsed, entriesUsed bool
-			if work.hasAppend {
-				var respBuf []raftpb.Message
-				var entryBuf []raftpb.Entry
-				if len(work.append.Responses) == 1 {
-					respBuf = work.inlineResp[:0]
-					respUsed = true
-				}
-				if len(work.append.Entries) == 1 {
-					entryBuf = work.inlineEntries[:0]
-					entriesUsed = true
-				}
-				work.append = cloneStorageMessageInto(work.append, respBuf, entryBuf)
-			}
-			if work.hasApply {
-				var respBuf []raftpb.Message
-				var entryBuf []raftpb.Entry
-				if !respUsed && len(work.apply.Responses) == 1 {
-					respBuf = work.inlineResp[:0]
-				}
-				if !entriesUsed && len(work.apply.Entries) == 1 {
-					entryBuf = work.inlineEntries[:0]
-				}
-				work.apply = cloneStorageMessageInto(work.apply, respBuf, entryBuf)
-			}
+			work.armParts(parts)
+			work.cloneMessagesIntoInline()
 			if err := g.storagePipeline.enqueue(work); err != nil {
-				lease.retire()
+				work.retire()
+				work = nil
 				g.fail(err)
 				return true, false
 			}
+			work = nil
 			return true, g.rawNode.HasReady()
 		}
 	}

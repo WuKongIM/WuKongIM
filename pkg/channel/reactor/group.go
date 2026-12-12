@@ -173,6 +173,12 @@ func (g *Group) ReleaseFuture(f *Future) {
 	case <-f.notify:
 	default:
 	}
+	if f.cancelWake != nil {
+		select {
+		case <-f.cancelWake:
+		default:
+		}
+	}
 	f.completed.Store(0)
 	limit := g.futurePoolCap()
 	g.futureMu.Lock()

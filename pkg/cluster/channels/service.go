@@ -68,6 +68,10 @@ type runtimeMetaContextApplier interface {
 	ApplyMetaContext(context.Context, ch.Meta) error
 }
 
+type runtimeAppendBatchWithKey interface {
+	AppendBatchWithKey(context.Context, ch.ChannelKey, ch.AppendBatchRequest) (ch.AppendBatchResult, error)
+}
+
 // runtimeHWExpectation fences one local runtime HW observation to the
 // authoritative metadata used to route the read.
 type runtimeHWExpectation struct {
@@ -350,6 +354,7 @@ type Service struct {
 	observer       any
 	migration      *MigrationStore
 	goroutines     *goruntimeregistry.Registry
+	appendTimeouts appendTimeoutPool
 }
 
 // channelMetaApplyShard retains only active Channel applications. Each closed
@@ -445,8 +450,10 @@ func (s *Service) Append(ctx context.Context, req ch.AppendRequest) (ch.AppendRe
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		ctx, cancel := withBoundedTimeout(ctx, 5*time.Second)
-		defer cancel()
+		if tc := s.appendTimeouts.acquire(ctx, 5*time.Second); tc != nil {
+			defer tc.cancel()
+			ctx = tc
+		}
 		meta, err := s.resolvePreparedAppendMeta(ctx, req.ChannelID, req.ExpectedChannelEpoch, req.ExpectedLeaderEpoch, req.ExpectedRouteGeneration, req.CommitMode)
 		if err != nil {
 			return ch.AppendResult{}, err
@@ -469,8 +476,10 @@ func (s *Service) AppendBatch(ctx context.Context, req ch.AppendBatchRequest) (c
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		ctx, cancel := withBoundedTimeout(ctx, 5*time.Second)
-		defer cancel()
+		if tc := s.appendTimeouts.acquire(ctx, 5*time.Second); tc != nil {
+			defer tc.cancel()
+			ctx = tc
+		}
 		phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelMetaResolve)
 		meta, err := s.resolvePreparedAppendMeta(ctx, req.ChannelID, req.ExpectedChannelEpoch, req.ExpectedLeaderEpoch, req.ExpectedRouteGeneration, req.CommitMode)
 		if phase != nil {
@@ -528,6 +537,7 @@ func (s *Service) Close() error {
 	if s.runtime != nil {
 		errs = append(errs, s.runtime.Close())
 	}
+	s.appendTimeouts.close()
 	return errors.Join(errs...)
 }
 
@@ -2150,7 +2160,19 @@ func (s *Service) appendBatchWithMeta(ctx context.Context, req ch.AppendBatchReq
 	}
 	started := time.Now()
 	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelRuntimeAppend)
-	res, err := s.runtime.AppendBatch(ctx, req)
+	var (
+		res ch.AppendBatchResult
+		err error
+	)
+	if ok && req.ChannelKey == "" && meta.Key != "" {
+		if keyed, keyedOK := s.runtime.(runtimeAppendBatchWithKey); keyedOK {
+			res, err = keyed.AppendBatchWithKey(ctx, meta.Key, req)
+		} else {
+			res, err = s.runtime.AppendBatch(ctx, req)
+		}
+	} else {
+		res, err = s.runtime.AppendBatch(ctx, req)
+	}
 	if phase != nil {
 		if err != nil {
 			phase.End(rpctrace.ResultFor(err))
