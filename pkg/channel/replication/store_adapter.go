@@ -27,6 +27,9 @@ type StoreAdapterConfig struct {
 
 type storeAdapter struct {
 	cfg StoreAdapterConfig
+
+	syncScratchMu   sync.Mutex
+	syncScratchFree []*storeSyncScratch
 }
 
 // NewStoreAdapter adapts the Channel store factory to the exact ReplicaStore
@@ -277,27 +280,35 @@ type leaderAppendBatchInto interface {
 	AppendLeaderBatchInto(context.Context, []channelstore.AppendLeaderBatchItem, []channelstore.AppendLeaderBatchResult) []channelstore.AppendLeaderBatchResult
 }
 
-const maxPooledStoreSyncCap = 64
+const (
+	maxPooledStoreSyncCap     = 64
+	maxPooledStoreSyncFreeLen = 16
+)
 
 type storeSyncScratch struct {
 	items   []channelstore.AppendLeaderBatchItem
 	results []channelstore.AppendLeaderBatchResult
+	fences  []channelstore.AuthorityFence
 }
 
-var storeSyncScratchPool = sync.Pool{
-	New: func() any {
-		return &storeSyncScratch{
-			items:   make([]channelstore.AppendLeaderBatchItem, 0, 8),
-			results: make([]channelstore.AppendLeaderBatchResult, 0, 8),
-		}
-	},
+func (a *storeAdapter) borrowStoreSyncScratch() *storeSyncScratch {
+	a.syncScratchMu.Lock()
+	if n := len(a.syncScratchFree); n > 0 {
+		s := a.syncScratchFree[n-1]
+		a.syncScratchFree[n-1] = nil
+		a.syncScratchFree = a.syncScratchFree[:n-1]
+		a.syncScratchMu.Unlock()
+		return s
+	}
+	a.syncScratchMu.Unlock()
+	return &storeSyncScratch{
+		items:   make([]channelstore.AppendLeaderBatchItem, 0, 8),
+		results: make([]channelstore.AppendLeaderBatchResult, 0, 8),
+		fences:  make([]channelstore.AuthorityFence, 0, 8),
+	}
 }
 
-func borrowStoreSyncScratch() *storeSyncScratch {
-	return storeSyncScratchPool.Get().(*storeSyncScratch)
-}
-
-func releaseStoreSyncScratch(s *storeSyncScratch) {
+func (a *storeAdapter) releaseStoreSyncScratch(s *storeSyncScratch) {
 	if s == nil {
 		return
 	}
@@ -313,7 +324,17 @@ func releaseStoreSyncScratch(s *storeSyncScratch) {
 	} else {
 		s.results = nil
 	}
-	storeSyncScratchPool.Put(s)
+	clear(s.fences)
+	if cap(s.fences) <= maxPooledStoreSyncCap {
+		s.fences = s.fences[:0]
+	} else {
+		s.fences = nil
+	}
+	a.syncScratchMu.Lock()
+	if len(a.syncScratchFree) < maxPooledStoreSyncFreeLen {
+		a.syncScratchFree = append(a.syncScratchFree, s)
+	}
+	a.syncScratchMu.Unlock()
 }
 
 func (a *storeAdapter) supportsBorrowedSyncPayloads() bool {
@@ -363,8 +384,8 @@ func (a *storeAdapter) SyncInto(ctx context.Context, mutations []Mutation, resul
 		return rejectMutations(results, err)
 	}
 	if batcher, ok := a.cfg.Factory.(channelstore.LeaderAppendBatcher); ok {
-		scratch := borrowStoreSyncScratch()
-		defer releaseStoreSyncScratch(scratch)
+		scratch := a.borrowStoreSyncScratch()
+		defer a.releaseStoreSyncScratch(scratch)
 		var items []channelstore.AppendLeaderBatchItem
 		if cap(scratch.items) >= len(mutations) {
 			items = scratch.items[:len(mutations)]
@@ -372,8 +393,20 @@ func (a *storeAdapter) SyncInto(ctx context.Context, mutations []Mutation, resul
 			items = make([]channelstore.AppendLeaderBatchItem, len(mutations))
 		}
 		scratch.items = items
+		var fences []channelstore.AuthorityFence
+		if cap(scratch.fences) >= len(mutations) {
+			fences = scratch.fences[:len(mutations)]
+		} else {
+			fences = make([]channelstore.AuthorityFence, len(mutations))
+		}
+		scratch.fences = fences
 		for index, mutation := range mutations {
 			class := channelStoreAppendClass(mutation.Class)
+			var fencePtr *channelstore.AuthorityFence
+			if mutation.Writer != (AuthorityID{}) {
+				fences[index] = authorityFence(mutation.Writer)
+				fencePtr = &fences[index]
+			}
 			items[index] = channelstore.AppendLeaderBatchItem{
 				ChannelKey: mutation.ChannelKey,
 				ChannelID:  mutation.ChannelID,
@@ -382,7 +415,7 @@ func (a *storeAdapter) SyncInto(ctx context.Context, mutations []Mutation, resul
 					Records:           mutation.Records, Class: class, Committed: mutation.Committed, ExactBaseOffset: true,
 					ExpectedBaseOffset: mutation.Manifest.BaseOffset, Proposal: mutation.Manifest,
 					ServerAllocatedMessageIDs: mutation.ServerAllocatedMessageIDs,
-					WriterAuthority:           writerFence(mutation.Writer),
+					WriterAuthority:           fencePtr,
 				},
 			}
 		}

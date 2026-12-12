@@ -185,6 +185,7 @@ func NewPool(cfg PoolConfig, deps Deps, sink CompletionSink) (*Pool, error) {
 		CancelAcceptedOnClose: true,
 		CancelAccepted:        p.completeQueuedClosed,
 		CancelRunningOnClose:  true,
+		ReuseBatchSlice:       true,
 	}, p.runQueuedBatch)
 	if errors.Is(err, workqueue.ErrInvalidConfig) {
 		return nil, ch.ErrInvalidConfig

@@ -28,6 +28,9 @@ It does not own business retries, fencing, ordering, or protocol semantics.
 2. `BoundedBatchPool` selects collection policy from the first item, drains
    adjacent ready peers, optionally waits for one peer, extends before executor
    retry, then releases all item slots on worker entry before invoking the handler.
+   When `ReuseBatchSlice` is enabled, the handler borrows its batch slice only
+   until return and the pool clears element references before bounded reuse,
+   including on panic or cancellation.
 3. `ShardedMailbox` hashes a key, enqueues within a bounded shard, schedules
    only the false-to-true edge, and runs at most one ordered drain per shard.
 

@@ -75,14 +75,15 @@ func (r *Reactor) tryFlushAppend(rc *runtimeChannel, now time.Time) {
 		}
 	}
 	var singleWaiter [1]machine.AppendBatchWaiter
+	var singleRecordBuf [1]ch.Record
 	var waiters []machine.AppendBatchWaiter
 	if len(batch.requests) == 1 {
-		req := batch.requests[0]
+		req := &batch.requests[0]
 		singleWaiter[0] = machine.AppendBatchWaiter{
 			OpID:                      req.opID,
 			CommitMode:                req.commitMode,
 			OmitResultPayload:         req.req.OmitResultPayload,
-			Records:                   req.records,
+			Records:                   req.recordSlice(&singleRecordBuf),
 			PayloadsImmutable:         true,
 			ServerAllocatedMessageIDs: req.req.ServerAllocatedMessageIDs,
 		}
@@ -197,12 +198,17 @@ func appendProposalCommandID(key ch.ChannelKey, authority replication.AuthorityI
 
 func appendBatchWaiters(requests []appendRequest) []machine.AppendBatchWaiter {
 	waiters := make([]machine.AppendBatchWaiter, 0, len(requests))
-	for _, req := range requests {
+	for i := range requests {
+		req := &requests[i]
+		recs := req.records
+		if req.hasInlineRecord {
+			recs = req.inlineRecord[:1]
+		}
 		waiters = append(waiters, machine.AppendBatchWaiter{
 			OpID:                      req.opID,
 			CommitMode:                req.commitMode,
 			OmitResultPayload:         req.req.OmitResultPayload,
-			Records:                   req.records,
+			Records:                   recs,
 			PayloadsImmutable:         true,
 			ServerAllocatedMessageIDs: req.req.ServerAllocatedMessageIDs,
 		})
@@ -223,12 +229,12 @@ func (r *Reactor) sweepAppendCancellationsAt(now time.Time) {
 	}
 	r.appendCancelSweepNextAt = now.Add(defaultAppendCancelSweepInterval)
 	for key, rc := range r.appendCancelChannels {
-		if rc == nil || len(rc.appendCancelContexts) == 0 {
+		if rc == nil || rc.appendCancelCount() == 0 {
 			delete(r.appendCancelChannels, key)
 			continue
 		}
 		r.sweepAppendCancellationsForChannelAt(rc, now)
-		if len(rc.appendCancelContexts) == 0 {
+		if rc.appendCancelCount() == 0 {
 			delete(r.appendCancelChannels, key)
 		}
 	}
@@ -239,10 +245,20 @@ func (r *Reactor) sweepAppendCancellationsForChannel(rc *runtimeChannel) {
 }
 
 func (r *Reactor) sweepAppendCancellationsForChannelAt(rc *runtimeChannel, now time.Time) {
-	if r == nil || rc == nil || len(rc.appendCancelContexts) == 0 {
+	if r == nil || rc == nil || rc.appendCancelCount() == 0 {
 		return
 	}
 	r.nudgePendingQuorumFollowersFromCancellationSweep(rc, now)
+	if rc.hasSingleAppendCancel {
+		ctx := rc.singleAppendCancelCtx
+		opID := rc.singleAppendCancelOpID
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				r.cancelAppendWaiter(rc, opID, err)
+			}
+		}
+		return
+	}
 	for opID, ctx := range rc.appendCancelContexts {
 		if ctx == nil {
 			continue

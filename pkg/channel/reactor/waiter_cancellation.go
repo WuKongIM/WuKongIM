@@ -22,6 +22,56 @@ func (rc *runtimeChannel) addWaiter(opID ch.OpID, future *Future) error {
 	return nil
 }
 
+func (rc *runtimeChannel) appendCancelCount() int {
+	if rc == nil {
+		return 0
+	}
+	if rc.hasSingleAppendCancel {
+		return 1
+	}
+	return len(rc.appendCancelContexts)
+}
+
+func (rc *runtimeChannel) addAppendCancelContext(opID ch.OpID, ctx context.Context) {
+	if rc.appendCancelContexts != nil {
+		rc.appendCancelContexts[opID] = ctx
+		return
+	}
+	if !rc.hasSingleAppendCancel || rc.singleAppendCancelOpID == opID {
+		rc.hasSingleAppendCancel = true
+		rc.singleAppendCancelOpID = opID
+		rc.singleAppendCancelCtx = ctx
+		return
+	}
+	rc.appendCancelContexts = make(map[ch.OpID]context.Context, 2)
+	rc.appendCancelContexts[rc.singleAppendCancelOpID] = rc.singleAppendCancelCtx
+	rc.appendCancelContexts[opID] = ctx
+	rc.hasSingleAppendCancel = false
+	rc.singleAppendCancelOpID = 0
+	rc.singleAppendCancelCtx = nil
+}
+
+func (rc *runtimeChannel) removeAppendCancelContext(opID ch.OpID) {
+	if rc.hasSingleAppendCancel {
+		if rc.singleAppendCancelOpID == opID {
+			rc.hasSingleAppendCancel = false
+			rc.singleAppendCancelOpID = 0
+			rc.singleAppendCancelCtx = nil
+		}
+		return
+	}
+	if len(rc.appendCancelContexts) > 0 {
+		delete(rc.appendCancelContexts, opID)
+	}
+}
+
+func (rc *runtimeChannel) clearAppendCancelState() {
+	rc.hasSingleAppendCancel = false
+	rc.singleAppendCancelOpID = 0
+	rc.singleAppendCancelCtx = nil
+	rc.appendCancelContexts = nil
+}
+
 func (r *Reactor) registerAppendCancelContext(rc *runtimeChannel, opID ch.OpID, ctx context.Context) {
 	if r == nil || rc == nil || ctx == nil {
 		return
@@ -29,10 +79,7 @@ func (r *Reactor) registerAppendCancelContext(rc *runtimeChannel, opID ch.OpID, 
 	if ctx.Done() == nil {
 		return
 	}
-	if rc.appendCancelContexts == nil {
-		rc.appendCancelContexts = make(map[ch.OpID]context.Context)
-	}
-	rc.appendCancelContexts[opID] = ctx
+	rc.addAppendCancelContext(opID, ctx)
 	if r.appendCancelChannels == nil {
 		r.appendCancelChannels = make(map[ch.ChannelKey]*runtimeChannel)
 	}
@@ -42,11 +89,11 @@ func (r *Reactor) registerAppendCancelContext(rc *runtimeChannel, opID ch.OpID, 
 }
 
 func (r *Reactor) unregisterAppendCancelContext(rc *runtimeChannel, opID ch.OpID) {
-	if r == nil || rc == nil || len(rc.appendCancelContexts) == 0 {
+	if r == nil || rc == nil || rc.appendCancelCount() == 0 {
 		return
 	}
-	delete(rc.appendCancelContexts, opID)
-	if len(rc.appendCancelContexts) == 0 && r.appendCancelChannels != nil && rc.state != nil {
+	rc.removeAppendCancelContext(opID)
+	if rc.appendCancelCount() == 0 && r.appendCancelChannels != nil && rc.state != nil {
 		delete(r.appendCancelChannels, rc.state.Key)
 	}
 }
@@ -55,7 +102,7 @@ func (r *Reactor) clearAppendCancelContexts(rc *runtimeChannel) {
 	if r == nil || rc == nil {
 		return
 	}
-	rc.appendCancelContexts = nil
+	rc.clearAppendCancelState()
 	rc.appendCancelNudgeNextAt = time.Time{}
 	if r.appendCancelChannels != nil && rc.state != nil {
 		delete(r.appendCancelChannels, rc.state.Key)

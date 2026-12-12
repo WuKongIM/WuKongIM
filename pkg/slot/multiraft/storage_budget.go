@@ -71,6 +71,12 @@ func (b *storageBudget) reserve(g *slot, bytes int64, parts uint8) (*storageLeas
 // reserveWithReason snapshots diagnostic rejection bits under the existing
 // admission lock. A nil output performs no extra classification.
 func (b *storageBudget) reserveWithReason(g *slot, bytes int64, parts uint8, reject *uint8) (*storageLease, bool) {
+	return b.reserveIntoWithReason(nil, g, bytes, parts, reject)
+}
+
+// reserveIntoWithReason populates dst when non-nil so hot async Ready work can
+// embed its storageLease inline without a separate heap allocation.
+func (b *storageBudget) reserveIntoWithReason(dst *storageLease, g *slot, bytes int64, parts uint8, reject *uint8) (*storageLease, bool) {
 	if b == nil || g == nil || bytes <= 0 || bytes > storageSlotBytes || parts == 0 || parts & ^uint8(storageAppendPart|storageApplyPart) != 0 {
 		return nil, false
 	}
@@ -99,6 +105,10 @@ func (b *storageBudget) reserveWithReason(g *slot, bytes int64, parts uint8, rej
 	b.slots[g] = u
 	b.used.count++
 	b.used.bytes += bytes
+	if dst != nil {
+		*dst = storageLease{budget: b, slot: g, bytes: bytes, remaining: parts}
+		return dst, true
+	}
 	return &storageLease{budget: b, slot: g, bytes: bytes, remaining: parts}, true
 }
 
@@ -174,13 +184,23 @@ func storageReadyCharge(rd raft.Ready) int64 {
 // cloneStorageMessage allocates exact-length slices after credits are reserved.
 // Fallback never calls it, preserving the existing legal large-entry API.
 func cloneStorageMessage(m raftpb.Message) raftpb.Message {
+	return cloneStorageMessageInto(m, nil, nil)
+}
+
+// cloneStorageMessageInto detaches m's slices using caller-owned response and
+// entry buffers when they fit, falling back to exact-length heap allocations.
+func cloneStorageMessageInto(m raftpb.Message, respBuf []raftpb.Message, entryBuf []raftpb.Entry) raftpb.Message {
 	c := m
 	if len(m.Context) > 0 {
 		c.Context = make([]byte, len(m.Context))
 		copy(c.Context, m.Context)
 	}
 	if len(m.Entries) > 0 {
-		c.Entries = make([]raftpb.Entry, len(m.Entries))
+		if len(m.Entries) <= cap(entryBuf) {
+			c.Entries = entryBuf[:len(m.Entries)]
+		} else {
+			c.Entries = make([]raftpb.Entry, len(m.Entries))
+		}
 		totalData := 0
 		for i := range m.Entries {
 			totalData += len(m.Entries[i].Data)
@@ -200,9 +220,13 @@ func cloneStorageMessage(m raftpb.Message) raftpb.Message {
 		}
 	}
 	if len(m.Responses) > 0 {
-		c.Responses = make([]raftpb.Message, len(m.Responses))
+		if len(m.Responses) <= cap(respBuf) {
+			c.Responses = respBuf[:len(m.Responses)]
+		} else {
+			c.Responses = make([]raftpb.Message, len(m.Responses))
+		}
 		for i, r := range m.Responses {
-			c.Responses[i] = cloneStorageMessage(r)
+			c.Responses[i] = cloneStorageMessageInto(r, nil, nil)
 		}
 	}
 	return c

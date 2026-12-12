@@ -19,18 +19,36 @@ func encodeManifestKey() []byte {
 	return []byte{currentFormatVersion, globalScopeKind, recordTypeManifest}
 }
 
-func encodeScopePrefix(scope Scope) []byte {
-	key := make([]byte, 0, 1+1+8)
-	key = append(key, currentFormatVersion, byte(scope.Kind))
-	key = binary.BigEndian.AppendUint64(key, scope.ID)
+func encodeMetaKeyFixed(scope Scope, recordType byte) [11]byte {
+	var key [11]byte
+	key[0] = currentFormatVersion
+	key[1] = byte(scope.Kind)
+	binary.BigEndian.PutUint64(key[2:10], scope.ID)
+	key[10] = recordType
 	return key
 }
 
-func encodeMetaKey(scope Scope, recordType byte) []byte {
-	key := make([]byte, 0, 1+1+8+1)
-	key = append(key, encodeScopePrefix(scope)...)
-	key = append(key, recordType)
+func encodeEntryKeyFixed(scope Scope, index uint64) [19]byte {
+	var key [19]byte
+	key[0] = currentFormatVersion
+	key[1] = byte(scope.Kind)
+	binary.BigEndian.PutUint64(key[2:10], scope.ID)
+	key[10] = recordTypeEntry
+	binary.BigEndian.PutUint64(key[11:19], index)
 	return key
+}
+
+func encodeScopePrefix(scope Scope) []byte {
+	var key [10]byte
+	key[0] = currentFormatVersion
+	key[1] = byte(scope.Kind)
+	binary.BigEndian.PutUint64(key[2:10], scope.ID)
+	return key[:]
+}
+
+func encodeMetaKey(scope Scope, recordType byte) []byte {
+	key := encodeMetaKeyFixed(scope, recordType)
+	return key[:]
 }
 
 func encodeHardStateKey(scope Scope) []byte {
@@ -62,10 +80,8 @@ func encodeEntryPrefixEnd(scope Scope) []byte {
 }
 
 func encodeEntryKey(scope Scope, index uint64) []byte {
-	key := make([]byte, 0, 1+1+8+1+8)
-	key = append(key, encodeEntryPrefix(scope)...)
-	key = binary.BigEndian.AppendUint64(key, index)
-	return key
+	key := encodeEntryKeyFixed(scope, index)
+	return key[:]
 }
 
 func nextPrefix(prefix []byte) []byte {

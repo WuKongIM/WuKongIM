@@ -84,6 +84,24 @@ type preferredLeaderDiagnosticSignature struct {
 	configEpoch uint64
 }
 
+const maxTransportRetainedLabelCache = 256
+
+var (
+	transportSmallNodeLabels            [256]string
+	transportSmallServiceQueueLabels    [256]string
+	transportSmallServiceRetainedLabels [256]string
+)
+
+func init() {
+	for i := range transportSmallNodeLabels {
+		num := strconv.Itoa(i)
+		transportSmallNodeLabels[i] = num
+		q := "service_" + num
+		transportSmallServiceQueueLabels[i] = q
+		transportSmallServiceRetainedLabels[i] = q + " retained"
+	}
+}
+
 type transportMetricsObserver struct {
 	metrics *obsmetrics.Registry
 	mu      sync.Mutex
@@ -92,6 +110,8 @@ type transportMetricsObserver struct {
 	pendingRPCRevisionBySource map[uint64]uint64
 	schedulerQueueBySource     map[transportSchedulerQueueSource]obsmetrics.RuntimePressureQueueObservation
 	schedulerRevisionBySource  map[transportSchedulerQueueSource]uint64
+	// serviceRetainedLabels caches "<alias> retained" strings for bounded service aliases.
+	serviceRetainedLabels map[string]string
 }
 
 type transportSchedulerQueueSource struct {
@@ -1092,7 +1112,7 @@ func (o *transportMetricsObserver) ObserveTransport(event transport.Event) {
 		queue, revision := o.transportSchedulerQueue(priority, event)
 		o.metrics.RuntimePressure.SetQueueRevisioned(transportRuntimePressureComponent, "scheduler", "scheduler", priority, revision, queue)
 	case "service_retained":
-		o.metrics.RuntimePressure.SetQueueRevisioned(transportRuntimePressureComponent, "service", transportServiceEventLabel(event)+" retained", "none", event.Revision, transportQueueObservation(event))
+		o.metrics.RuntimePressure.SetQueueRevisioned(transportRuntimePressureComponent, "service", o.transportServiceRetainedEventLabel(event), "none", event.Revision, transportQueueObservation(event))
 	case "service_queue":
 		o.metrics.RuntimePressure.SetQueueRevisioned(transportRuntimePressureComponent, "service", transportServiceEventLabel(event), transportPriorityLabel(event.Priority), event.Revision, transportQueueObservation(event))
 	case "scheduler_admission":
@@ -1115,7 +1135,7 @@ func (o *transportMetricsObserver) ObserveTransport(event transport.Event) {
 		}
 		o.metrics.Transport.ObserveRPCBatch(queue, transportRPCResultLabel(event.Result), transportEventCount(event), durations)
 	case "client_rpc":
-		o.metrics.Transport.ObserveRPCClientBatch(strconv.FormatUint(uint64(event.NodeID), 10), transportServiceEventLabel(event), transportRPCResultLabel(event.Result), transportEventCount(event), transportEventDurations(event))
+		o.metrics.Transport.ObserveRPCClientBatch(transportNodeIDLabel(uint64(event.NodeID)), transportServiceEventLabel(event), transportRPCResultLabel(event.Result), transportEventCount(event), transportEventDurations(event))
 	case "observer_dropped":
 		o.metrics.Transport.ObserveDropped(event.Count)
 	case "service_inflight":
@@ -1743,6 +1763,36 @@ func transportQueueObservation(event transport.Event) obsmetrics.RuntimePressure
 	}
 }
 
+func transportNodeIDLabel(nodeID uint64) string {
+	if nodeID < uint64(len(transportSmallNodeLabels)) {
+		return transportSmallNodeLabels[nodeID]
+	}
+	return strconv.FormatUint(nodeID, 10)
+}
+
+func (o *transportMetricsObserver) transportServiceRetainedEventLabel(event transport.Event) string {
+	if alias := strings.TrimSpace(event.ServiceAlias); alias != "" {
+		o.mu.Lock()
+		if cached, ok := o.serviceRetainedLabels[alias]; ok {
+			o.mu.Unlock()
+			return cached
+		}
+		label := alias + " retained"
+		if len(o.serviceRetainedLabels) < maxTransportRetainedLabelCache {
+			if o.serviceRetainedLabels == nil {
+				o.serviceRetainedLabels = make(map[string]string, 16)
+			}
+			o.serviceRetainedLabels[alias] = label
+		}
+		o.mu.Unlock()
+		return label
+	}
+	if int(event.ServiceID) < len(transportSmallServiceRetainedLabels) {
+		return transportSmallServiceRetainedLabels[event.ServiceID]
+	}
+	return transportServiceQueueLabel(event.ServiceID) + " retained"
+}
+
 func transportServiceEventLabel(event transport.Event) string {
 	if alias := strings.TrimSpace(event.ServiceAlias); alias != "" {
 		return alias
@@ -1751,6 +1801,9 @@ func transportServiceEventLabel(event transport.Event) string {
 }
 
 func transportServiceQueueLabel(serviceID uint16) string {
+	if int(serviceID) < len(transportSmallServiceQueueLabels) {
+		return transportSmallServiceQueueLabels[serviceID]
+	}
 	return "service_" + strconv.Itoa(int(serviceID))
 }
 

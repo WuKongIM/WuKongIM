@@ -33,13 +33,14 @@ func (n *Node) startSlotLeaderLoop() {
 		defer n.slotLeaderWG.Done()
 		localTicker := time.NewTicker(n.slotLeaderPollInterval())
 		defer localTicker.Stop()
-		n.refreshDefaultSlotLeaders()
+		var scratch defaultSlotLeaderRefreshScratch
+		n.refreshDefaultSlotLeadersWithScratch(&scratch)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-localTicker.C:
-				n.refreshDefaultSlotLeaders()
+				n.refreshDefaultSlotLeadersWithScratch(&scratch)
 			}
 		}
 	})
@@ -69,30 +70,57 @@ func (n *Node) stopSlotLeaderLoop() {
 	n.slotLeaderCancel = nil
 }
 
+type defaultSlotLeaderRefreshScratch struct {
+	slotIDs              []uint32
+	localAssignedSlotIDs []uint32
+	statuses             []slots.Status
+	routingStatuses      []routing.SlotStatus
+}
+
 // refreshDefaultSlotLeaders maps local Multi-Raft status into routing slot leaders.
 func (n *Node) refreshDefaultSlotLeaders() {
+	var scratch defaultSlotLeaderRefreshScratch
+	n.refreshDefaultSlotLeadersWithScratch(&scratch)
+}
+
+func (n *Node) refreshDefaultSlotLeadersWithScratch(scratch *defaultSlotLeaderRefreshScratch) {
 	if n == nil || n.defaultSlotRuntime == nil || n.router == nil {
 		return
 	}
 	n.mu.RLock()
 	revision := n.controlSnapshot.Revision
-	slotIDs, localAssignedSlotIDs := defaultSlotReadinessInputs(n.controlSnapshot.Slots, n.cfg.NodeID)
+	scratch.slotIDs, scratch.localAssignedSlotIDs = defaultSlotReadinessInputsInto(
+		scratch.slotIDs[:0],
+		scratch.localAssignedSlotIDs[:0],
+		n.controlSnapshot.Slots,
+		n.cfg.NodeID,
+	)
 	n.mu.RUnlock()
-	statuses := defaultSlotStatuses(n.defaultSlotRuntime, slotIDs)
-	n.updateDefaultSlotsReady(revision, localAssignedSlotsReady(localAssignedSlotIDs, statuses))
-	if len(slotIDs) == 0 {
+	scratch.statuses = defaultSlotStatusesInto(scratch.statuses[:0], n.defaultSlotRuntime, scratch.slotIDs)
+	n.updateDefaultSlotsReady(revision, localAssignedSlotsReady(scratch.localAssignedSlotIDs, scratch.statuses))
+	if len(scratch.slotIDs) == 0 {
 		return
 	}
-	_ = n.updateRouteAuthorityTable(func() error {
-		n.router.UpdateSlotLeaders(routingSlotStatuses(statuses))
-		return nil
-	})
+	scratch.routingStatuses = routingSlotStatusesInto(scratch.routingStatuses[:0], scratch.statuses)
+	n.updateRouteAuthoritySlotLeaders(scratch.routingStatuses)
 }
 
 // defaultSlotReadinessInputs copies only the logical Slot Raft Group IDs needed by the 10ms readiness loop.
 func defaultSlotReadinessInputs(assignments []control.SlotAssignment, localNodeID uint64) ([]uint32, []uint32) {
-	slotIDs := make([]uint32, 0, len(assignments))
-	localAssignedSlotIDs := make([]uint32, 0, len(assignments))
+	return defaultSlotReadinessInputsInto(make([]uint32, 0, len(assignments)), make([]uint32, 0, len(assignments)), assignments, localNodeID)
+}
+
+func defaultSlotReadinessInputsInto(slotIDs, localAssignedSlotIDs []uint32, assignments []control.SlotAssignment, localNodeID uint64) ([]uint32, []uint32) {
+	if cap(slotIDs) < len(assignments) {
+		slotIDs = make([]uint32, 0, len(assignments))
+	} else {
+		slotIDs = slotIDs[:0]
+	}
+	if cap(localAssignedSlotIDs) < len(assignments) {
+		localAssignedSlotIDs = make([]uint32, 0, len(assignments))
+	} else {
+		localAssignedSlotIDs = localAssignedSlotIDs[:0]
+	}
 	for _, assignment := range assignments {
 		if assignment.SlotID == 0 {
 			continue
@@ -110,7 +138,15 @@ func defaultSlotReadinessInputs(assignments []control.SlotAssignment, localNodeI
 
 // defaultSlotStatuses returns the exact logical Slot Raft Groups whose local status read succeeded.
 func defaultSlotStatuses(reader slots.StatusReader, slotIDs []uint32) []slots.Status {
-	statuses := make([]slots.Status, 0, len(slotIDs))
+	return defaultSlotStatusesInto(make([]slots.Status, 0, len(slotIDs)), reader, slotIDs)
+}
+
+func defaultSlotStatusesInto(statuses []slots.Status, reader slots.StatusReader, slotIDs []uint32) []slots.Status {
+	if cap(statuses) < len(slotIDs) {
+		statuses = make([]slots.Status, 0, len(slotIDs))
+	} else {
+		statuses = statuses[:0]
+	}
 	if reader == nil {
 		return statuses
 	}
@@ -179,7 +215,15 @@ func (n *Node) updateDefaultSlotsReady(revision uint64, ready bool) {
 }
 
 func routingSlotStatuses(statuses []slots.Status) []routing.SlotStatus {
-	out := make([]routing.SlotStatus, 0, len(statuses))
+	return routingSlotStatusesInto(make([]routing.SlotStatus, 0, len(statuses)), statuses)
+}
+
+func routingSlotStatusesInto(out []routing.SlotStatus, statuses []slots.Status) []routing.SlotStatus {
+	if cap(out) < len(statuses) {
+		out = make([]routing.SlotStatus, 0, len(statuses))
+	} else {
+		out = out[:0]
+	}
 	for _, status := range statuses {
 		out = append(out, routing.SlotStatus{SlotID: status.SlotID, Leader: status.Leader, LeaderTerm: status.Term})
 	}

@@ -211,16 +211,22 @@ func (s *ChannelState) ApplyAppendStored(res AppendStoredResult) Decision {
 // ApplyQuorumCommitted publishes one exact quorum-durable range and completes
 // every covered waiter without entering the displaced Pull/AckOffset path.
 func (s *ChannelState) ApplyQuorumCommitted(res QuorumCommittedResult) Decision {
+	return s.ApplyQuorumCommittedInto(res, nil)
+}
+
+// ApplyQuorumCommittedInto behaves identically to ApplyQuorumCommitted while
+// reusing repliesDst when its capacity fits the resulting replies slice.
+func (s *ChannelState) ApplyQuorumCommittedInto(res QuorumCommittedResult, repliesDst []Reply) Decision {
 	if !s.matchesInflightFence(res.Fence) {
 		return Decision{}
 	}
 	if res.Err != nil {
-		return s.failInflightAppend(res.Err)
+		return s.failInflightAppendInto(res.Err, repliesDst)
 	}
 	inflight := s.InflightAppend
 	count := uint64(len(inflight.Records))
 	if res.First == 0 || count == 0 || res.Last < res.First || res.Last-res.First+1 != count || res.HW != res.Last {
-		return s.failInflightAppend(ch.ErrLogConflict)
+		return s.failInflightAppendInto(ch.ErrLogConflict, repliesDst)
 	}
 	s.assignStoredOffsets(inflight.Records, res.First)
 	s.assignInflightRecordsToWaiters(inflight)
@@ -230,7 +236,7 @@ func (s *ChannelState) ApplyQuorumCommitted(res QuorumCommittedResult) Decision 
 	progress.Match = maxUint64(progress.Match, res.Last)
 	s.Progress[s.LocalNode] = progress
 	s.InflightAppend = nil
-	return s.completeAppendWaiters(inflight.WaiterOpIDs)
+	return s.completeAppendWaitersInto(inflight.WaiterOpIDs, repliesDst)
 }
 
 // ApplyFollowerAck updates leader-side follower match progress.
@@ -252,11 +258,26 @@ func (s *ChannelState) matchesInflightFence(fence ch.Fence) bool {
 }
 
 func (s *ChannelState) failInflightAppend(err error) Decision {
+	return s.failInflightAppendInto(err, nil)
+}
+
+func (s *ChannelState) failInflightAppendInto(err error, repliesDst []Reply) Decision {
 	if s.InflightAppend == nil {
 		return Decision{}
 	}
-	replies := make([]Reply, 0, len(s.InflightAppend.WaiterOpIDs))
-	completed := make([]ch.OpID, 0, len(s.InflightAppend.WaiterOpIDs))
+	var replies []Reply
+	if cap(repliesDst) >= len(s.InflightAppend.WaiterOpIDs) {
+		replies = repliesDst[:0]
+	} else {
+		replies = make([]Reply, 0, len(s.InflightAppend.WaiterOpIDs))
+	}
+	var completedStack [8]ch.OpID
+	var completed []ch.OpID
+	if len(s.InflightAppend.WaiterOpIDs) <= len(completedStack) {
+		completed = completedStack[:0]
+	} else {
+		completed = make([]ch.OpID, 0, len(s.InflightAppend.WaiterOpIDs))
+	}
 	for _, opID := range s.InflightAppend.WaiterOpIDs {
 		if _, ok := s.PendingAppends[opID]; !ok {
 			continue
@@ -327,6 +348,10 @@ func assignStoredRecordMetadata(target, source []ch.Record) {
 }
 
 func (s *ChannelState) completeAppendWaiters(order []ch.OpID) Decision {
+	return s.completeAppendWaitersInto(order, nil)
+}
+
+func (s *ChannelState) completeAppendWaitersInto(order []ch.OpID, repliesDst []Reply) Decision {
 	if len(s.PendingAppends) == 0 {
 		return Decision{}
 	}
@@ -336,7 +361,12 @@ func (s *ChannelState) completeAppendWaiters(order []ch.OpID) Decision {
 			order = s.sortedPendingAppendOpIDs()
 		}
 	}
-	replies := make([]Reply, 0, len(order))
+	var replies []Reply
+	if cap(repliesDst) >= len(order) {
+		replies = repliesDst[:0]
+	} else {
+		replies = make([]Reply, 0, len(order))
+	}
 	var completedStack [8]ch.OpID
 	var completed []ch.OpID
 	if len(order) <= len(completedStack) {
