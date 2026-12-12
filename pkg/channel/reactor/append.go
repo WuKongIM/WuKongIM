@@ -361,6 +361,9 @@ func (rc *runtimeChannel) clearAppendInflight() {
 	rc.appendInflight = nil
 	rc.appendInflightBuf = appendBatch{}
 	rc.appendInflightReq[0] = appendRequest{}
+	if rc.state == nil || rc.state.InflightAppend == nil {
+		rc.appendProposalScratch.Reset()
+	}
 }
 
 func (rc *runtimeChannel) appendInflightRecords(batchOpID ch.OpID) []ch.Record {

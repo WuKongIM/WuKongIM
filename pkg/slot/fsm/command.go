@@ -1050,7 +1050,19 @@ func ValidateSubscriberCommandLimits(uids []string) error {
 	if err := validateSubscriberCommandUIDCount(len(uids)); err != nil {
 		return err
 	}
-	return validateSubscriberCommandUIDBytes(len(encodeStringSet(uids)))
+	switch len(uids) {
+	case 0:
+		return validateSubscriberCommandUIDBytes(0)
+	case 1:
+		return validateSubscriberCommandUIDBytes(len(uids[0]))
+	case 2:
+		if uids[0] == uids[1] {
+			return validateSubscriberCommandUIDBytes(len(uids[0]))
+		}
+		return validateSubscriberCommandUIDBytes(len(uids[0]) + 1 + len(uids[1]))
+	default:
+		return validateSubscriberCommandUIDBytes(len(encodeStringSet(uids)))
+	}
 }
 
 func encodeSubscribersCommand(cmdType uint8, channelID string, channelType int64, uids []string, subscriberMutationVersion ...uint64) []byte {
@@ -2185,6 +2197,22 @@ func decodeHashSlotTLVValue(value []byte, label string) (uint16, error) {
 		return 0, fmt.Errorf("%w: bad %s value %d", metadb.ErrCorruptValue, label, raw)
 	}
 	return uint16(raw), nil
+}
+
+// countTLVEntriesHint counts TLV entries up to maxItems without allocating so
+// batch decoders can size result slices tightly while preserving exact decode
+// validation and error precedence.
+func countTLVEntriesHint(data []byte, maxItems int) int {
+	count := 0
+	for off := 0; off < len(data) && count < maxItems; {
+		_, _, n, err := readTLV(data[off:])
+		if err != nil {
+			break
+		}
+		off += n
+		count++
+	}
+	return count
 }
 
 // readTLV reads one TLV entry from data and returns (tag, value, bytesConsumed, error).

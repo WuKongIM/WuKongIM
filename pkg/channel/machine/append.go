@@ -50,8 +50,34 @@ func (s *ChannelState) ProposeAppend(cmd AppendCommand) Decision {
 	})
 }
 
+// SingleWaiterScratch holds reusable single-waiter, single-record proposal
+// storage owned by one single-threaded caller (such as a channel reactor)
+// across strictly serialized quorum commits.
+type SingleWaiterScratch struct {
+	record      [1]ch.Record
+	waiter      AppendWaiter
+	op          AppendOp
+	storeAppend StoreAppendTask
+	tasks       [1]Task
+}
+
+// Reset clears all references retained by the scratch buffer.
+func (s *SingleWaiterScratch) Reset() {
+	if s == nil {
+		return
+	}
+	*s = SingleWaiterScratch{}
+}
+
 // ProposeAppendBatch validates leader state and emits one durable batch append task.
 func (s *ChannelState) ProposeAppendBatch(cmd AppendBatchCommand) Decision {
+	return s.ProposeAppendBatchInto(cmd, nil)
+}
+
+// ProposeAppendBatchInto validates leader state and emits one durable batch
+// append task, reusing scratch when the batch has one waiter with one record
+// and no prior pending append waiters remain open.
+func (s *ChannelState) ProposeAppendBatchInto(cmd AppendBatchCommand, scratch *SingleWaiterScratch) Decision {
 	if s.Status == ch.StatusDeleted || s.Status == ch.StatusDeleting {
 		return Decision{Err: ch.ErrChannelNotFound}
 	}
@@ -103,16 +129,16 @@ func (s *ChannelState) ProposeAppendBatch(cmd AppendBatchCommand) Decision {
 			mode = ch.CommitModeQuorum
 		}
 		// Pack single-waiter records (when len==1), AppendWaiter, AppendOp,
-		// StoreAppendTask, and Tasks slice into one heap object without aliasing
-		// across consecutive proposals.
-		type singleWaiterAppendAlloc struct {
-			record      [1]ch.Record
-			waiter      AppendWaiter
-			op          AppendOp
-			storeAppend StoreAppendTask
-			tasks       [1]Task
+		// StoreAppendTask, and Tasks slice into one object. Caller-owned
+		// scratch is reused only when len(Records)==1 and no prior pending
+		// waiters remain so cross-proposal aliasing is impossible.
+		var alloc *SingleWaiterScratch
+		if scratch != nil && len(waiter.Records) == 1 && len(s.PendingAppends) == 0 {
+			*scratch = SingleWaiterScratch{}
+			alloc = scratch
+		} else {
+			alloc = &SingleWaiterScratch{}
 		}
-		alloc := &singleWaiterAppendAlloc{}
 		var records []ch.Record
 		if len(waiter.Records) == 1 {
 			rec := waiter.Records[0]

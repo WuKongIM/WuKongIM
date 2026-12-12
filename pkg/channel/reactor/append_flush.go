@@ -91,10 +91,14 @@ func (r *Reactor) tryFlushAppend(rc *runtimeChannel, now time.Time) {
 	} else {
 		waiters = appendBatchWaiters(batch.requests)
 	}
-	decision := rc.state.ProposeAppendBatch(machine.AppendBatchCommand{
+	var proposalScratch *machine.SingleWaiterScratch
+	if r.cfg.QuorumLog != nil && len(batch.requests) == 1 && batch.requests[0].mqttAnchor == nil && batch.requests[0].mqttRetirement == nil {
+		proposalScratch = &rc.appendProposalScratch
+	}
+	decision := rc.state.ProposeAppendBatchInto(machine.AppendBatchCommand{
 		BatchOpID: batch.batchOpID,
 		Waiters:   waiters,
-	})
+	}, proposalScratch)
 	if decision.Err != nil {
 		rc.appendQ.storeBlocked = false
 		r.failAppendBatch(rc, *batch, decision.Err)

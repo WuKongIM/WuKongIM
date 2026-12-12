@@ -1,10 +1,14 @@
 package control
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
+	"strconv"
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	controller "github.com/WuKongIM/WuKongIM/pkg/controller"
@@ -24,11 +28,25 @@ const (
 
 // EncodeRaftBatch encodes Controller Raft messages for cluster RPC.
 func EncodeRaftBatch(messages []raftpb.Message) ([]byte, error) {
+	if messages == nil {
+		out := make([]byte, 0, 6)
+		out = clusternet.PutHeader(out, controlRPCVersion, controlKindRaftBatch)
+		return append(out, "null"...), nil
+	}
+	if len(messages) == 0 {
+		out := make([]byte, 0, 4)
+		out = clusternet.PutHeader(out, controlRPCVersion, controlKindRaftBatch)
+		return append(out, "[]"...), nil
+	}
+	if canFastEncodeScalarRaftBatch(messages) {
+		return encodeScalarRaftBatch(messages), nil
+	}
 	payload, err := json.Marshal(messages)
 	if err != nil {
 		return nil, err
 	}
-	out := clusternet.PutHeader(nil, controlRPCVersion, controlKindRaftBatch)
+	out := make([]byte, 0, 2+len(payload))
+	out = clusternet.PutHeader(out, controlRPCVersion, controlKindRaftBatch)
 	return append(out, payload...), nil
 }
 
@@ -38,11 +56,349 @@ func DecodeRaftBatch(data []byte) ([]raftpb.Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	if messages, ok := decodeScalarRaftBatchJSON(payload); ok {
+		return messages, nil
+	}
 	var messages []raftpb.Message
 	if err := json.Unmarshal(payload, &messages); err != nil {
 		return nil, err
 	}
 	return messages, nil
+}
+
+func canFastEncodeScalarRaftBatch(messages []raftpb.Message) bool {
+	for i := range messages {
+		if len(messages[i].Entries) != 0 || messages[i].Snapshot != nil || len(messages[i].Responses) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeScalarRaftBatch(messages []raftpb.Message) []byte {
+	est := 4 + len(messages)*160
+	for i := range messages {
+		if len(messages[i].Context) > 0 {
+			est += 14 + base64.StdEncoding.EncodedLen(len(messages[i].Context))
+		}
+	}
+	out := make([]byte, 0, est)
+	out = clusternet.PutHeader(out, controlRPCVersion, controlKindRaftBatch)
+	out = append(out, '[')
+	for i := range messages {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		msg := &messages[i]
+		out = append(out, `{"type":`...)
+		out = strconv.AppendInt(out, int64(msg.Type), 10)
+		out = append(out, `,"to":`...)
+		out = strconv.AppendUint(out, msg.To, 10)
+		out = append(out, `,"from":`...)
+		out = strconv.AppendUint(out, msg.From, 10)
+		out = append(out, `,"term":`...)
+		out = strconv.AppendUint(out, msg.Term, 10)
+		out = append(out, `,"logTerm":`...)
+		out = strconv.AppendUint(out, msg.LogTerm, 10)
+		out = append(out, `,"index":`...)
+		out = strconv.AppendUint(out, msg.Index, 10)
+		if msg.Entries == nil {
+			out = append(out, `,"entries":null`...)
+		} else {
+			out = append(out, `,"entries":[]`...)
+		}
+		out = append(out, `,"commit":`...)
+		out = strconv.AppendUint(out, msg.Commit, 10)
+		out = append(out, `,"vote":`...)
+		out = strconv.AppendUint(out, msg.Vote, 10)
+		if msg.Reject {
+			out = append(out, `,"reject":true`...)
+		} else {
+			out = append(out, `,"reject":false`...)
+		}
+		out = append(out, `,"rejectHint":`...)
+		out = strconv.AppendUint(out, msg.RejectHint, 10)
+		if len(msg.Context) > 0 {
+			out = append(out, `,"context":"`...)
+			out = base64.StdEncoding.AppendEncode(out, msg.Context)
+			out = append(out, '"')
+		}
+		if msg.Responses == nil {
+			out = append(out, `,"responses":null}`...)
+		} else {
+			out = append(out, `,"responses":[]}`...)
+		}
+	}
+	out = append(out, ']')
+	return out
+}
+
+func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
+	if bytes.Equal(payload, []byte("null")) {
+		return nil, true
+	}
+	if bytes.Equal(payload, []byte("[]")) {
+		return []raftpb.Message{}, true
+	}
+	if len(payload) < 4 || payload[0] != '[' || payload[len(payload)-1] != ']' {
+		return nil, false
+	}
+	count := bytes.Count(payload, []byte{'{'})
+	if count == 0 {
+		return nil, false
+	}
+	out := make([]raftpb.Message, 0, count)
+	pos := 1
+	for {
+		if pos >= len(payload) || payload[pos] != '{' {
+			return nil, false
+		}
+		pos++
+		var msg raftpb.Message
+		if pos < len(payload) && payload[pos] == '}' {
+			pos++
+		} else {
+			for {
+				if pos >= len(payload) || payload[pos] != '"' {
+					return nil, false
+				}
+				pos++
+				kStart := pos
+				for pos < len(payload) && payload[pos] != '"' {
+					if payload[pos] == '\\' {
+						return nil, false
+					}
+					pos++
+				}
+				if pos >= len(payload) {
+					return nil, false
+				}
+				key := payload[kStart:pos]
+				pos++ // skip '"'
+				if pos >= len(payload) || payload[pos] != ':' {
+					return nil, false
+				}
+				pos++ // skip ':'
+
+				switch string(key) {
+				case "type":
+					v, next, ok := parseFastJSONUint64(payload, pos)
+					if !ok || v > math.MaxInt32 {
+						return nil, false
+					}
+					if _, valid := raftpb.MessageType_name[int32(v)]; !valid {
+						return nil, false
+					}
+					msg.Type = raftpb.MessageType(v)
+					pos = next
+				case "to":
+					v, next, ok := parseFastJSONUint64(payload, pos)
+					if !ok {
+						return nil, false
+					}
+					msg.To = v
+					pos = next
+				case "from":
+					v, next, ok := parseFastJSONUint64(payload, pos)
+					if !ok {
+						return nil, false
+					}
+					msg.From = v
+					pos = next
+				case "term":
+					v, next, ok := parseFastJSONUint64(payload, pos)
+					if !ok {
+						return nil, false
+					}
+					msg.Term = v
+					pos = next
+				case "logTerm":
+					v, next, ok := parseFastJSONUint64(payload, pos)
+					if !ok {
+						return nil, false
+					}
+					msg.LogTerm = v
+					pos = next
+				case "index":
+					v, next, ok := parseFastJSONUint64(payload, pos)
+					if !ok {
+						return nil, false
+					}
+					msg.Index = v
+					pos = next
+				case "commit":
+					v, next, ok := parseFastJSONUint64(payload, pos)
+					if !ok {
+						return nil, false
+					}
+					msg.Commit = v
+					pos = next
+				case "vote":
+					v, next, ok := parseFastJSONUint64(payload, pos)
+					if !ok {
+						return nil, false
+					}
+					msg.Vote = v
+					pos = next
+				case "rejectHint":
+					v, next, ok := parseFastJSONUint64(payload, pos)
+					if !ok {
+						return nil, false
+					}
+					msg.RejectHint = v
+					pos = next
+				case "reject":
+					if hasPrefixAt(payload, pos, "false") {
+						msg.Reject = false
+						pos += 5
+					} else if hasPrefixAt(payload, pos, "true") {
+						msg.Reject = true
+						pos += 4
+					} else {
+						return nil, false
+					}
+				case "entries":
+					if hasPrefixAt(payload, pos, "null") {
+						msg.Entries = nil
+						pos += 4
+					} else if hasPrefixAt(payload, pos, "[]") {
+						msg.Entries = []raftpb.Entry{}
+						pos += 2
+					} else {
+						return nil, false
+					}
+				case "responses":
+					if hasPrefixAt(payload, pos, "null") {
+						msg.Responses = nil
+						pos += 4
+					} else if hasPrefixAt(payload, pos, "[]") {
+						msg.Responses = []raftpb.Message{}
+						pos += 2
+					} else {
+						return nil, false
+					}
+				case "snapshot":
+					if hasPrefixAt(payload, pos, "null") {
+						msg.Snapshot = nil
+						pos += 4
+					} else {
+						return nil, false
+					}
+				case "context":
+					if hasPrefixAt(payload, pos, "null") {
+						msg.Context = nil
+						pos += 4
+					} else if pos < len(payload) && payload[pos] == '"' {
+						pos++
+						vStart := pos
+						for pos < len(payload) && payload[pos] != '"' {
+							if payload[pos] == '\\' {
+								return nil, false
+							}
+							pos++
+						}
+						if pos >= len(payload) {
+							return nil, false
+						}
+						rawB64 := payload[vStart:pos]
+						pos++ // skip '"'
+						if len(rawB64) == 0 {
+							msg.Context = []byte{}
+						} else {
+							decoded := make([]byte, base64.StdEncoding.DecodedLen(len(rawB64)))
+							n, err := base64.StdEncoding.Decode(decoded, rawB64)
+							if err != nil {
+								return nil, false
+							}
+							msg.Context = decoded[:n]
+						}
+					} else {
+						return nil, false
+					}
+				default:
+					return nil, false
+				}
+
+				if pos >= len(payload) {
+					return nil, false
+				}
+				if payload[pos] == ',' {
+					pos++
+					continue
+				}
+				if payload[pos] == '}' {
+					pos++
+					break
+				}
+				return nil, false
+			}
+		}
+		out = append(out, msg)
+		if pos >= len(payload) {
+			return nil, false
+		}
+		if payload[pos] == ',' {
+			pos++
+			continue
+		}
+		if payload[pos] == ']' {
+			pos++
+			break
+		}
+		return nil, false
+	}
+	if pos != len(payload) {
+		return nil, false
+	}
+	return out, true
+}
+
+func hasPrefixAt(data []byte, pos int, literal string) bool {
+	if pos+len(literal) > len(data) {
+		return false
+	}
+	for i := 0; i < len(literal); i++ {
+		if data[pos+i] != literal[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func parseFastJSONUint64(data []byte, pos int) (uint64, int, bool) {
+	if pos >= len(data) {
+		return 0, pos, false
+	}
+	c := data[pos]
+	if c < '0' || c > '9' {
+		return 0, pos, false
+	}
+	if c == '0' {
+		pos++
+		if pos < len(data) && (data[pos] == ',' || data[pos] == '}') {
+			return 0, pos, true
+		}
+		return 0, pos, false
+	}
+	const maxDiv10 = math.MaxUint64 / 10
+	const maxMod10 = math.MaxUint64 % 10
+	var v uint64
+	for pos < len(data) {
+		ch := data[pos]
+		if ch < '0' || ch > '9' {
+			break
+		}
+		d := uint64(ch - '0')
+		if v > maxDiv10 || (v == maxDiv10 && d > maxMod10) {
+			return 0, pos, false
+		}
+		v = v*10 + d
+		pos++
+	}
+	if pos >= len(data) || (data[pos] != ',' && data[pos] != '}') {
+		return 0, pos, false
+	}
+	return v, pos, true
 }
 
 // EncodeStateSyncRequest encodes a Controller full-file sync request.

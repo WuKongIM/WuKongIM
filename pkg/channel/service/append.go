@@ -32,16 +32,26 @@ func (c *cluster) Append(ctx context.Context, req ch.AppendRequest) (ch.AppendRe
 }
 
 func (c *cluster) AppendBatch(ctx context.Context, req ch.AppendBatchRequest) (ch.AppendBatchResult, error) {
-	return c.appendBatch(ctx, req, nil)
+	return c.appendBatch(ctx, "", req, nil)
+}
+
+// AppendBatchWithKey appends messages using a caller-supplied canonical
+// ChannelKey hint without mutating req.ChannelKey.
+func (c *cluster) AppendBatchWithKey(ctx context.Context, key ch.ChannelKey, req ch.AppendBatchRequest) (ch.AppendBatchResult, error) {
+	return c.appendBatch(ctx, key, req, nil)
 }
 
 // appendBatch preserves the ordinary sequencer/cancellation path for explicit
 // source controls without exposing that intent on the generic append request.
-func (c *cluster) appendBatch(ctx context.Context, req ch.AppendBatchRequest, source *ch.MQTTSourceRequest) (ch.AppendBatchResult, error) {
+func (c *cluster) appendBatch(ctx context.Context, keyHint ch.ChannelKey, req ch.AppendBatchRequest, source *ch.MQTTSourceRequest) (ch.AppendBatchResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key := channelKeyForAppend(req.ChannelID, req.ChannelKey)
+	hint := req.ChannelKey
+	if hint == "" {
+		hint = string(keyHint)
+	}
+	key := channelKeyForAppend(req.ChannelID, hint)
 	started := time.Now()
 	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelRuntimeReserve)
 	reservation, err := c.group.ReserveAppendHandle(key)

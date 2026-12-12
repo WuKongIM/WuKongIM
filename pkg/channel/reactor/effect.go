@@ -45,7 +45,7 @@ func (r *Reactor) submitQuorumCommit(ctx context.Context, fence ch.Fence, propos
 	}
 	return r.cfg.Pools.Submit(ctx, worker.Task{
 		Kind: worker.TaskQuorumCommit, Fence: fence, Context: ctx,
-		QuorumCommit: &worker.QuorumCommitTask{Proposal: proposal},
+		QuorumCommit: worker.NewQuorumCommitTask(proposal),
 	})
 }
 

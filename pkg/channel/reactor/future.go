@@ -40,6 +40,16 @@ type Result struct {
 	Err                            error
 }
 
+type localTimerCancelNotifyContext interface {
+	InstallLocalTimerNotify(notify func()) (parentDone <-chan struct{}, installed bool, alreadyDone bool)
+	DetachLocalTimerNotify()
+}
+
+type cancelNotifyContext interface {
+	InstallCancelNotify(notify func()) (installed bool, alreadyDone bool)
+	DetachCancelNotify()
+}
+
 // Future lets synchronous callers wait for reactor completion.
 // Hot append, pull, and error completions store directly in compact fields so
 // creating a future does not allocate the full multi-operation Result payload.
@@ -49,7 +59,11 @@ type Future struct {
 	completed atomic.Uint32
 	// notify is a cap-1 channel owned by pooled single-waiter futures.
 	notify chan struct{}
-	mu     sync.Mutex
+	// cancelWake and cancelWakeFn let pooled single-waiter futures observe
+	// cancelNotify contexts without materializing a per-call ctx.Done() channel.
+	cancelWake   chan struct{}
+	cancelWakeFn func()
+	mu           sync.Mutex
 	// done is closed on completion for NewFuture() or lazily materialized when
 	// Done() is called on a pooled future (which opts it out of recycling).
 	done        chan struct{}
@@ -69,7 +83,17 @@ func NewFuture() *Future {
 }
 
 func newPooledFuture() *Future {
-	return &Future{notify: make(chan struct{}, 1)}
+	cancelWake := make(chan struct{}, 1)
+	return &Future{
+		notify:     make(chan struct{}, 1),
+		cancelWake: cancelWake,
+		cancelWakeFn: func() {
+			select {
+			case cancelWake <- struct{}{}:
+			default:
+			}
+		},
+	}
 }
 
 func (f *Future) publishLocked() {
@@ -279,6 +303,86 @@ func (f *Future) AwaitAppendBatch(ctx context.Context) (ch.AppendBatchResult, er
 			res, err := f.AppendBatchResult()
 			return res, err, true
 		default:
+		}
+		if f.cancelWake != nil && f.cancelWakeFn != nil {
+			if lcn, ok := ctx.(localTimerCancelNotifyContext); ok {
+				parentDone, installed, alreadyDone := lcn.InstallLocalTimerNotify(f.cancelWakeFn)
+				if alreadyDone {
+					select {
+					case <-f.notify:
+						res, err := f.AppendBatchResult()
+						return res, err, true
+					default:
+					}
+					return ch.AppendBatchResult{}, ctx.Err(), false
+				}
+				if installed {
+					select {
+					case <-f.notify:
+						lcn.DetachLocalTimerNotify()
+						select {
+						case <-f.cancelWake:
+						default:
+						}
+						res, err := f.AppendBatchResult()
+						return res, err, true
+					case <-f.cancelWake:
+						lcn.DetachLocalTimerNotify()
+						select {
+						case <-f.notify:
+							res, err := f.AppendBatchResult()
+							return res, err, true
+						default:
+						}
+						return ch.AppendBatchResult{}, ctx.Err(), false
+					case <-parentDone:
+						lcn.DetachLocalTimerNotify()
+						select {
+						case <-f.cancelWake:
+						default:
+						}
+						select {
+						case <-f.notify:
+							res, err := f.AppendBatchResult()
+							return res, err, true
+						default:
+						}
+						return ch.AppendBatchResult{}, ctx.Err(), false
+					}
+				}
+			} else if cn, ok := ctx.(cancelNotifyContext); ok {
+				installed, alreadyDone := cn.InstallCancelNotify(f.cancelWakeFn)
+				if alreadyDone {
+					select {
+					case <-f.notify:
+						res, err := f.AppendBatchResult()
+						return res, err, true
+					default:
+					}
+					return ch.AppendBatchResult{}, ctx.Err(), false
+				}
+				if installed {
+					select {
+					case <-f.notify:
+						cn.DetachCancelNotify()
+						select {
+						case <-f.cancelWake:
+						default:
+						}
+						res, err := f.AppendBatchResult()
+						return res, err, true
+					case <-f.cancelWake:
+						cn.DetachCancelNotify()
+						select {
+						case <-f.notify:
+							res, err := f.AppendBatchResult()
+							return res, err, true
+						default:
+						}
+						return ch.AppendBatchResult{}, ctx.Err(), false
+					}
+				}
+			}
 		}
 		select {
 		case <-f.notify:

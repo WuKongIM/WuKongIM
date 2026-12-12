@@ -2,9 +2,10 @@ package fsm
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
-	"sort"
+	"slices"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 )
@@ -114,22 +115,42 @@ func canonicalCreateChannelRuntimeMetaBatch(items []CreateChannelRuntimeMetaBatc
 		}
 		canonical[i] = item
 	}
-	sort.Slice(canonical, func(i, j int) bool {
-		if canonical[i].HashSlot != canonical[j].HashSlot {
-			return canonical[i].HashSlot < canonical[j].HashSlot
+	if len(canonical) > 1 {
+		slices.SortFunc(canonical, func(a, b CreateChannelRuntimeMetaBatchItem) int {
+			if c := cmp.Compare(a.HashSlot, b.HashSlot); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.Meta.ChannelType, b.Meta.ChannelType); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Meta.ChannelID, b.Meta.ChannelID)
+		})
+		if len(canonical) <= 8 {
+			for i := 1; i < len(canonical); i++ {
+				for j := 0; j < i; j++ {
+					if canonical[i].Meta.ChannelType == canonical[j].Meta.ChannelType &&
+						canonical[i].Meta.ChannelID == canonical[j].Meta.ChannelID {
+						return nil, metadb.ErrInvalidArgument
+					}
+				}
+			}
+		} else {
+			type channelIdentity struct {
+				channelType int64
+				channelID   string
+			}
+			seen := make(map[channelIdentity]struct{}, len(canonical))
+			for i := range canonical {
+				key := channelIdentity{
+					channelType: canonical[i].Meta.ChannelType,
+					channelID:   canonical[i].Meta.ChannelID,
+				}
+				if _, ok := seen[key]; ok {
+					return nil, metadb.ErrInvalidArgument
+				}
+				seen[key] = struct{}{}
+			}
 		}
-		if canonical[i].Meta.ChannelType != canonical[j].Meta.ChannelType {
-			return canonical[i].Meta.ChannelType < canonical[j].Meta.ChannelType
-		}
-		return canonical[i].Meta.ChannelID < canonical[j].Meta.ChannelID
-	})
-	seen := make(map[string]struct{}, len(canonical))
-	for _, item := range canonical {
-		key := fmt.Sprintf("%d\x00%s", item.Meta.ChannelType, item.Meta.ChannelID)
-		if _, ok := seen[key]; ok {
-			return nil, metadb.ErrInvalidArgument
-		}
-		seen[key] = struct{}{}
 	}
 	return canonical, nil
 }
@@ -162,7 +183,7 @@ func CreateChannelRuntimeMetaBatchCommandSize(data []byte) (int, error) {
 }
 
 func decodeCreateChannelRuntimeMeta(data []byte) (command, error) {
-	items := make([]CreateChannelRuntimeMetaBatchItem, 0, MaxCreateChannelRuntimeMetaBatchItems)
+	items := make([]CreateChannelRuntimeMetaBatchItem, 0, countTLVEntriesHint(data, MaxCreateChannelRuntimeMetaBatchItems))
 	for off := 0; off < len(data); {
 		tag, value, n, err := readTLV(data[off:])
 		if err != nil {

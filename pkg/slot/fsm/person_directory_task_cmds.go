@@ -2,9 +2,10 @@ package fsm
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
-	"sort"
+	"slices"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
@@ -230,7 +231,7 @@ func decodeAdmitPersonDirectoryTaskBatch(data []byte) (command, error) {
 	if len(data)+headerSize > maxPreparePersonDirectoryBatchBytes {
 		return nil, metadb.ErrInvalidArgument
 	}
-	items := make([]PersonDirectoryAdmissionBatchItem, 0, MaxPersonDirectoryBatchItems)
+	items := make([]PersonDirectoryAdmissionBatchItem, 0, countTLVEntriesHint(data, MaxPersonDirectoryBatchItems))
 	for off := 0; off < len(data); {
 		tag, value, n, err := readTLV(data[off:])
 		if err != nil {
@@ -292,7 +293,7 @@ func decodeCompletePersonDirectoryTaskBatch(data []byte) (command, error) {
 	if len(data)+headerSize > maxPersonDirectoryBatchBytes {
 		return nil, metadb.ErrInvalidArgument
 	}
-	items := make([]PersonDirectoryCompletionBatchItem, 0, MaxPersonDirectoryBatchItems)
+	items := make([]PersonDirectoryCompletionBatchItem, 0, countTLVEntriesHint(data, MaxPersonDirectoryBatchItems))
 	for off := 0; off < len(data); {
 		tag, value, n, err := readTLV(data[off:])
 		if err != nil {
@@ -322,7 +323,7 @@ func decodeMembershipBatchEntries(data []byte) ([]UserChannelMembershipBatchItem
 	if len(data)+headerSize > maxPersonDirectoryBatchBytes {
 		return nil, metadb.ErrInvalidArgument
 	}
-	items := make([]UserChannelMembershipBatchItem, 0, MaxPersonDirectoryBatchItems)
+	items := make([]UserChannelMembershipBatchItem, 0, countTLVEntriesHint(data, MaxPersonDirectoryBatchItems))
 	for off := 0; off < len(data); {
 		tag, value, n, err := readTLV(data[off:])
 		if err != nil {
@@ -346,30 +347,55 @@ func canonicalAdmissionBatch(items []PersonDirectoryAdmissionBatchItem) ([]Perso
 		return nil, metadb.ErrInvalidArgument
 	}
 	canonical := append([]PersonDirectoryAdmissionBatchItem(nil), items...)
-	metas := make([]CreateChannelRuntimeMetaBatchItem, len(canonical))
 	for i := range canonical {
 		item := &canonical[i]
 		item.RuntimeMeta = metadb.NormalizeChannelRuntimeMeta(item.RuntimeMeta)
-		if item.Task.ChannelID != item.RuntimeMeta.ChannelID || item.Task.ChannelType != item.RuntimeMeta.ChannelType || item.Task.CreatedAt < 0 || !canonicalPersonChannel(item.Task.ChannelID, item.Task.ChannelType) {
+		if item.RuntimeMeta.ChannelID == "" || item.RuntimeMeta.ChannelType == 0 ||
+			item.Task.ChannelID != item.RuntimeMeta.ChannelID ||
+			item.Task.ChannelType != item.RuntimeMeta.ChannelType ||
+			item.Task.CreatedAt < 0 ||
+			!canonicalPersonChannel(item.Task.ChannelID, item.Task.ChannelType) {
 			return nil, metadb.ErrInvalidArgument
 		}
-		metas[i] = CreateChannelRuntimeMetaBatchItem{HashSlot: item.HashSlot, Meta: item.RuntimeMeta}
 	}
-	if _, err := canonicalCreateChannelRuntimeMetaBatch(metas); err != nil {
-		return nil, err
+	if len(canonical) > MaxCreateChannelRuntimeMetaBatchItems {
+		return nil, metadb.ErrInvalidArgument
 	}
-	sort.Slice(canonical, func(i, j int) bool {
-		if canonical[i].HashSlot != canonical[j].HashSlot {
-			return canonical[i].HashSlot < canonical[j].HashSlot
-		}
-		if canonical[i].Task.ChannelType != canonical[j].Task.ChannelType {
-			return canonical[i].Task.ChannelType < canonical[j].Task.ChannelType
-		}
-		return canonical[i].Task.ChannelID < canonical[j].Task.ChannelID
-	})
-	for i := 1; i < len(canonical); i++ {
-		if canonical[i-1].HashSlot == canonical[i].HashSlot && canonical[i-1].Task.ChannelID == canonical[i].Task.ChannelID && canonical[i-1].Task.ChannelType == canonical[i].Task.ChannelType {
-			return nil, metadb.ErrInvalidArgument
+	if len(canonical) > 1 {
+		slices.SortFunc(canonical, func(a, b PersonDirectoryAdmissionBatchItem) int {
+			if c := cmp.Compare(a.HashSlot, b.HashSlot); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.Task.ChannelType, b.Task.ChannelType); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Task.ChannelID, b.Task.ChannelID)
+		})
+		if len(canonical) <= 8 {
+			for i := 1; i < len(canonical); i++ {
+				for j := 0; j < i; j++ {
+					if canonical[i].RuntimeMeta.ChannelType == canonical[j].RuntimeMeta.ChannelType &&
+						canonical[i].RuntimeMeta.ChannelID == canonical[j].RuntimeMeta.ChannelID {
+						return nil, metadb.ErrInvalidArgument
+					}
+				}
+			}
+		} else {
+			type channelIdentity struct {
+				channelType int64
+				channelID   string
+			}
+			seen := make(map[channelIdentity]struct{}, len(canonical))
+			for i := range canonical {
+				key := channelIdentity{
+					channelType: canonical[i].RuntimeMeta.ChannelType,
+					channelID:   canonical[i].RuntimeMeta.ChannelID,
+				}
+				if _, ok := seen[key]; ok {
+					return nil, metadb.ErrInvalidArgument
+				}
+				seen[key] = struct{}{}
+			}
 		}
 	}
 	return canonical, nil
@@ -399,18 +425,20 @@ func canonicalCompletionBatch(items []PersonDirectoryCompletionBatchItem) ([]Per
 			return nil, metadb.ErrInvalidArgument
 		}
 	}
-	sort.Slice(canonical, func(i, j int) bool {
-		if canonical[i].HashSlot != canonical[j].HashSlot {
-			return canonical[i].HashSlot < canonical[j].HashSlot
-		}
-		if canonical[i].ChannelType != canonical[j].ChannelType {
-			return canonical[i].ChannelType < canonical[j].ChannelType
-		}
-		return canonical[i].ChannelID < canonical[j].ChannelID
-	})
-	for i := 1; i < len(canonical); i++ {
-		if canonical[i-1].HashSlot == canonical[i].HashSlot && canonical[i-1].ChannelID == canonical[i].ChannelID && canonical[i-1].ChannelType == canonical[i].ChannelType {
-			return nil, metadb.ErrInvalidArgument
+	if len(canonical) > 1 {
+		slices.SortFunc(canonical, func(a, b PersonDirectoryCompletionBatchItem) int {
+			if c := cmp.Compare(a.HashSlot, b.HashSlot); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.ChannelType, b.ChannelType); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ChannelID, b.ChannelID)
+		})
+		for i := 1; i < len(canonical); i++ {
+			if canonical[i-1].HashSlot == canonical[i].HashSlot && canonical[i-1].ChannelID == canonical[i].ChannelID && canonical[i-1].ChannelType == canonical[i].ChannelType {
+				return nil, metadb.ErrInvalidArgument
+			}
 		}
 	}
 	return canonical, nil
@@ -453,26 +481,48 @@ func canonicalMembershipBatch(items []UserChannelMembershipBatchItem) ([]UserCha
 			return nil, metadb.ErrInvalidArgument
 		}
 	}
-	if err := ValidateSubscriberCommandLimits(userChannelMembershipBatchUIDs(canonical)); err != nil {
-		return nil, err
+	switch len(canonical) {
+	case 1:
+		if err := validateSubscriberCommandUIDCount(1); err != nil {
+			return nil, err
+		}
+		if err := validateSubscriberCommandUIDBytes(len(canonical[0].Membership.UID)); err != nil {
+			return nil, err
+		}
+	case 2:
+		if err := validateSubscriberCommandUIDCount(2); err != nil {
+			return nil, err
+		}
+		uidBytes := len(canonical[0].Membership.UID)
+		if canonical[0].Membership.UID != canonical[1].Membership.UID {
+			uidBytes += 1 + len(canonical[1].Membership.UID)
+		}
+		if err := validateSubscriberCommandUIDBytes(uidBytes); err != nil {
+			return nil, err
+		}
+	default:
+		if err := ValidateSubscriberCommandLimits(userChannelMembershipBatchUIDs(canonical)); err != nil {
+			return nil, err
+		}
 	}
-	sort.Slice(canonical, func(i, j int) bool {
-		left, right := canonical[i], canonical[j]
-		if left.HashSlot != right.HashSlot {
-			return left.HashSlot < right.HashSlot
-		}
-		if left.Membership.UID != right.Membership.UID {
-			return left.Membership.UID < right.Membership.UID
-		}
-		if left.Membership.ChannelType != right.Membership.ChannelType {
-			return left.Membership.ChannelType < right.Membership.ChannelType
-		}
-		return left.Membership.ChannelID < right.Membership.ChannelID
-	})
-	for i := 1; i < len(canonical); i++ {
-		left, right := canonical[i-1], canonical[i]
-		if left.HashSlot == right.HashSlot && left.Membership.UID == right.Membership.UID && left.Membership.ChannelID == right.Membership.ChannelID && left.Membership.ChannelType == right.Membership.ChannelType {
-			return nil, metadb.ErrInvalidArgument
+	if len(canonical) > 1 {
+		slices.SortFunc(canonical, func(left, right UserChannelMembershipBatchItem) int {
+			if c := cmp.Compare(left.HashSlot, right.HashSlot); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(left.Membership.UID, right.Membership.UID); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(left.Membership.ChannelType, right.Membership.ChannelType); c != 0 {
+				return c
+			}
+			return cmp.Compare(left.Membership.ChannelID, right.Membership.ChannelID)
+		})
+		for i := 1; i < len(canonical); i++ {
+			left, right := canonical[i-1], canonical[i]
+			if left.HashSlot == right.HashSlot && left.Membership.UID == right.Membership.UID && left.Membership.ChannelID == right.Membership.ChannelID && left.Membership.ChannelType == right.Membership.ChannelType {
+				return nil, metadb.ErrInvalidArgument
+			}
 		}
 	}
 	return canonical, nil

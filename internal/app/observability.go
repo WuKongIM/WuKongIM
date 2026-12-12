@@ -1085,6 +1085,11 @@ func slotApplyGap(commitIndex, appliedIndex uint64) uint64 {
 	return commitIndex - appliedIndex
 }
 
+// SupportsBorrowedSamples opts transportMetricsObserver into borrowed duration
+// sample slices from ObserverDrain because ObserveTransport consumes every
+// duration synchronously without retaining event.Samples.
+func (*transportMetricsObserver) SupportsBorrowedSamples() bool { return true }
+
 func (o *transportMetricsObserver) ObserveTransport(event transport.Event) {
 	if o.metrics == nil {
 		return
@@ -1629,6 +1634,27 @@ func combineSlotObservers(first, second multiraft.SchedulerObserver) multiraft.S
 		return first
 	}
 	return multiSlotObserver{first, second}
+}
+
+// SupportsBorrowedSamples opts multiTransportObserver into borrowed duration
+// samples only when every non-nil child explicitly supports synchronous
+// non-retaining consumption.
+func (m multiTransportObserver) SupportsBorrowedSamples() bool {
+	if len(m) == 0 {
+		return false
+	}
+	hasAny := false
+	for _, observer := range m {
+		if observer == nil {
+			continue
+		}
+		hasAny = true
+		opt, ok := observer.(interface{ SupportsBorrowedSamples() bool })
+		if !ok || !opt.SupportsBorrowedSamples() {
+			return false
+		}
+	}
+	return hasAny
 }
 
 func combineTransportObservers(first, second transport.Observer) transport.Observer {
