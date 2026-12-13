@@ -21,7 +21,9 @@ RUN set -eu; \
       "golang.org/x/net@$PROMETHEUS_X_NET_VERSION" \
       "go.opentelemetry.io/otel/exporters/otlp/otlptrace@$PROMETHEUS_OTEL_OTLPTRACE_VERSION" \
       "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@$PROMETHEUS_OTEL_OTLPTRACE_VERSION" \
-      "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@$PROMETHEUS_OTEL_OTLPTRACE_VERSION"; \
+      "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@$PROMETHEUS_OTEL_OTLPTRACE_VERSION" \
+      "github.com/klauspost/compress@$PROMETHEUS_KLAUSPOST_COMPRESS_VERSION" \
+      "github.com/go-openapi/swag/yamlutils@$PROMETHEUS_SWAG_YAMLUTILS_VERSION"; \
     GOWORK=off GOTOOLCHAIN=local go mod verify
 
 FROM prometheus-source AS prometheus
