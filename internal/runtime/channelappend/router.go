@@ -62,11 +62,23 @@ type LocalSubmitter interface {
 	SubmitLocal(context.Context, AuthorityTarget, []SendBatchItem) (*Future, error)
 }
 
+// singleLocalSubmitter is an optional fast path for single-item local
+// admission that avoids temporary []SendBatchItem slice allocations.
+type singleLocalSubmitter interface {
+	SubmitLocalOne(context.Context, AuthorityTarget, SendBatchItem) (*Future, error)
+}
+
 // RemoteForwarder forwards sends to a remote channel authority.
 // Implementations must be safe for concurrent calls from SendBatch.
 type RemoteForwarder interface {
 	// ForwardSendBatch forwards items to the resolved remote channel authority.
 	ForwardSendBatch(context.Context, AuthorityTarget, []SendBatchItem) []SendBatchItemResult
+}
+
+// singleRemoteForwarder is an optional fast path for single-item remote
+// forwarding that avoids temporary request/result slice allocations.
+type singleRemoteForwarder interface {
+	ForwardSendOne(context.Context, AuthorityTarget, SendBatchItem) SendBatchItemResult
 }
 
 // RouterOptions configures channel authority routing.
@@ -814,7 +826,15 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 		if sendtrace.Enabled() {
 			ctx = sendtrace.WithAppendRPCReference(ctx, sendtrace.RPCReference{State: "local_untraced"})
 		}
-		future, err := r.local.SubmitLocal(ctx, target, []SendBatchItem{item})
+		var (
+			future *Future
+			err    error
+		)
+		if single, ok := r.local.(singleLocalSubmitter); ok {
+			future, err = single.SubmitLocalOne(ctx, target, item)
+		} else {
+			future, err = r.local.SubmitLocal(ctx, target, []SendBatchItem{item})
+		}
 		timing.LocalSubmit += time.Since(started)
 		if err != nil {
 			return finish(SendBatchItemResult{Err: err})
@@ -823,26 +843,64 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 			return finish(SendBatchItemResult{Err: ErrAppendResultMissing})
 		}
 		started = time.Now()
-		activeResults, err := future.Wait(ctx)
+		activeResult, err := future.WaitOne(ctx)
 		timing.LocalWait += time.Since(started)
 		if err != nil {
+			if errors.Is(err, ErrAppendResultMissing) {
+				return finish(SendBatchItemResult{Err: ErrAppendResultMissing})
+			}
 			return finish(rewriteTerminalRouterError(item, SendBatchItemResult{Err: err}, time.Now()))
 		}
-		if len(activeResults) != 1 {
-			return finish(SendBatchItemResult{Err: ErrAppendResultMissing})
-		}
-		result := rewriteTerminalRouterError(item, activeResults[0], time.Now())
+		result := rewriteTerminalRouterError(item, activeResult, time.Now())
 		return finish(result)
 	}
 	started := time.Now()
 	timing.RemoteAttempts++
-	activeResults := r.forwardBatch(ctx, target, []SendBatchItem{item})
+	activeResult := r.forwardOne(ctx, target, item)
 	timing.Forward += time.Since(started)
-	if len(activeResults) != 1 {
-		return finish(SendBatchItemResult{Err: ErrAppendResultMissing})
-	}
-	result := rewriteTerminalRouterError(item, activeResults[0], time.Now())
+	result := rewriteTerminalRouterError(item, activeResult, time.Now())
 	return finish(result)
+}
+
+// forwardOne applies the same forwardTimeout and authority-invalidation
+// semantics as forwardBatch while avoiding slice allocations on single SENDs.
+func (r *Router) forwardOne(ctx context.Context, target AuthorityTarget, item SendBatchItem) SendBatchItemResult {
+	attempt := ctx
+	if cur, ok := ctx.Deadline(); !ok || time.Now().Add(r.forwardTimeout).Before(cur) {
+		var cancel context.CancelFunc
+		attempt, cancel = context.WithTimeout(ctx, r.forwardTimeout)
+		defer cancel()
+	}
+	var result SendBatchItemResult
+	if single, ok := r.remote.(singleRemoteForwarder); ok {
+		result = single.ForwardSendOne(attempt, target, item)
+	} else {
+		results := r.remote.ForwardSendBatch(attempt, target, []SendBatchItem{item})
+		if len(results) != 1 {
+			return SendBatchItemResult{Err: ErrAppendResultMissing}
+		}
+		result = results[0]
+	}
+	if attempt.Err() == nil {
+		return result
+	}
+	if ctx.Err() != nil {
+		if errors.Is(result.Err, context.DeadlineExceeded) || errors.Is(result.Err, context.Canceled) {
+			r.invalidateAppendAuthority(target.ChannelID, target)
+		}
+		return result
+	}
+	if !errors.Is(attempt.Err(), context.DeadlineExceeded) {
+		return result
+	}
+	if routerItemError(item, time.Now()) != nil || (!errors.Is(result.Err, context.DeadlineExceeded) && !errors.Is(result.Err, context.Canceled)) {
+		return result
+	}
+	result.Err = errors.Join(errRouterForwardTimeout, context.DeadlineExceeded)
+	if !item.Command.NoPersist && item.Command.ClientMsgNo != "" {
+		result.Err = errors.Join(ErrRouteNotReady, result.Err)
+	}
+	return result
 }
 
 // forwardBatch releases an unresponsive leader without canceling caller-owned
@@ -1342,16 +1400,31 @@ func (r *Router) acquireOutbound(nodeID uint64) bool {
 }
 
 func (r *Router) acquireGroup(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	// Try non-blocking acquisition first so uncontended SENDs do not trigger
+	// lazy cancelCtx.Done() channel allocations.
 	select {
 	case r.groupSlots <- struct{}{}:
-		r.groupPressureMu.Lock()
-		r.groupInflight++
-		r.observeGroupPressureLocked()
-		r.groupPressureMu.Unlock()
+		r.recordGroupAcquire()
+		return true
+	default:
+	}
+	select {
+	case r.groupSlots <- struct{}{}:
+		r.recordGroupAcquire()
 		return true
 	case <-ctx.Done():
 		return false
 	}
+}
+
+func (r *Router) recordGroupAcquire() {
+	r.groupPressureMu.Lock()
+	r.groupInflight++
+	r.observeGroupPressureLocked()
+	r.groupPressureMu.Unlock()
 }
 
 func (r *Router) releaseGroup() {

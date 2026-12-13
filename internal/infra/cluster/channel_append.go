@@ -127,6 +127,10 @@ func applyChannelAppendMetadata(target *channelappend.AuthorityTarget, metadata 
 	target.SubscriberMutationVersion = metadata.SubscriberMutationVersion
 }
 
+type singleChannelAppendRemote interface {
+	ForwardSendOne(context.Context, channelappend.AuthorityTarget, channelappend.SendBatchItem) channelappend.SendBatchItemResult
+}
+
 // ForwardSendBatch forwards items to a remote channel authority without interpreting results.
 func (c *ChannelAppendClient) ForwardSendBatch(ctx context.Context, target channelappend.AuthorityTarget, items []channelappend.SendBatchItem) []channelappend.SendBatchItemResult {
 	if err := contextError(ctx); err != nil {
@@ -136,6 +140,25 @@ func (c *ChannelAppendClient) ForwardSendBatch(ctx context.Context, target chann
 		return channelAppendClusterErrors(len(items), channelappend.ErrRouteNotReady)
 	}
 	return c.remote.ForwardSendBatch(ctx, target, items)
+}
+
+// ForwardSendOne forwards a single SEND item to a remote channel authority
+// without allocating temporary request/result slices when supported by remote.
+func (c *ChannelAppendClient) ForwardSendOne(ctx context.Context, target channelappend.AuthorityTarget, item channelappend.SendBatchItem) channelappend.SendBatchItemResult {
+	if err := contextError(ctx); err != nil {
+		return channelappend.SendBatchItemResult{Err: err}
+	}
+	if c == nil || c.remote == nil {
+		return channelappend.SendBatchItemResult{Err: channelappend.ErrRouteNotReady}
+	}
+	if single, ok := c.remote.(singleChannelAppendRemote); ok {
+		return single.ForwardSendOne(ctx, target, item)
+	}
+	results := c.remote.ForwardSendBatch(ctx, target, []channelappend.SendBatchItem{item})
+	if len(results) != 1 {
+		return channelappend.SendBatchItemResult{Err: channelappend.ErrAppendResultMissing}
+	}
+	return results[0]
 }
 
 func channelAppendTargetFromMeta(meta channelruntime.Meta) channelappend.AuthorityTarget {

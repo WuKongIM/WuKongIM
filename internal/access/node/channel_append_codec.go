@@ -319,6 +319,10 @@ func encodeChannelAppendResponse(resp channelAppendResponse) ([]byte, error) {
 }
 
 func decodeChannelAppendResponse(body []byte) (channelAppendResponse, error) {
+	return decodeChannelAppendResponseInto(body, nil)
+}
+
+func decodeChannelAppendResponseInto(body []byte, resultsBuf []channelappend.SendBatchItemResult) (channelAppendResponse, error) {
 	if !hasMagic(body, channelAppendResponseMagic[:]) {
 		return channelAppendResponse{}, fmt.Errorf("internal/access/node: invalid channel append response codec")
 	}
@@ -337,7 +341,7 @@ func decodeChannelAppendResponse(body []byte) (channelAppendResponse, error) {
 	default:
 		resp.Status = string(statusRaw)
 	}
-	if resp.Results, offset, err = readChannelAppendResults(body, offset); err != nil {
+	if resp.Results, offset, err = readChannelAppendResultsInto(body, offset, resultsBuf); err != nil {
 		return channelAppendResponse{}, err
 	}
 	if offset != len(body) {
@@ -623,6 +627,10 @@ func appendChannelAppendResults(dst []byte, results []channelappend.SendBatchIte
 }
 
 func readChannelAppendResults(body []byte, offset int) ([]channelappend.SendBatchItemResult, int, error) {
+	return readChannelAppendResultsInto(body, offset, nil)
+}
+
+func readChannelAppendResultsInto(body []byte, offset int, dst []channelappend.SendBatchItemResult) ([]channelappend.SendBatchItemResult, int, error) {
 	count, next, err := readUvarint(body, offset)
 	if err != nil {
 		return nil, offset, err
@@ -634,7 +642,12 @@ func readChannelAppendResults(body []byte, offset int) ([]channelappend.SendBatc
 	if err := validateChannelAppendCollectionLen(count, len(body)-offset, "channel append results"); err != nil {
 		return nil, offset, err
 	}
-	results := make([]channelappend.SendBatchItemResult, 0, int(count))
+	var results []channelappend.SendBatchItemResult
+	if cap(dst) >= int(count) {
+		results = dst[:0]
+	} else {
+		results = make([]channelappend.SendBatchItemResult, 0, int(count))
+	}
 	for i := uint64(0); i < count; i++ {
 		var result channelappend.SendBatchItemResult
 		if result, offset, err = readChannelAppendResult(body, offset); err != nil {

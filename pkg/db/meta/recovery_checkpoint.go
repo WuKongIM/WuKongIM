@@ -19,6 +19,14 @@ const (
 	maxRecoveryProofBytes      = 64 << 10
 )
 
+var (
+	// Precomputed immutable system keys for hot-path recovery checkpoint reads
+	// and writes, avoiding per-call keycodec.Builder and bytes.Clone overhead.
+	recoverySealKeyBytes             = buildRecoverySystemKey(systemIDRecoverySeal)
+	recoveryCheckpointKeyPrefixBytes = buildRecoverySystemKey(systemIDRecoveryCheckpoint)
+	recoveryDatabaseKeyBytes         = buildRecoverySystemKey(systemIDRecoveryDatabase)
+)
+
 // RecoveryCheckpointsEnabled reports whether exclusive startup configured the
 // engine seal. Its value is immutable after foreground admission opens.
 func (db *MetaDB) RecoveryCheckpointsEnabled() bool { return db != nil && db.recoveryEnabled }
@@ -26,13 +34,39 @@ func (db *MetaDB) RecoveryCheckpointsEnabled() bool { return db != nil && db.rec
 // RecoveryEpoch fences live FSM chains after an uncertified metadata mutation.
 func (db *MetaDB) RecoveryEpoch() uint64 { return db.engine.RecoveryEpoch() }
 
-func recoverySystemKey(id uint16) []byte {
+func buildRecoverySystemKey(id uint16) []byte {
 	var builder keycodec.Builder
 	return bytes.Clone(builder.Reset().Domain(keycodec.DomainMeta).Partition(keycodec.PartitionGlobal, nil).System(0, id).Key())
 }
 
+func recoverySystemKey(id uint16) []byte {
+	switch id {
+	case systemIDRecoverySeal:
+		return bytes.Clone(recoverySealKeyBytes)
+	case systemIDRecoveryCheckpoint:
+		return bytes.Clone(recoveryCheckpointKeyPrefixBytes)
+	case systemIDRecoveryDatabase:
+		return bytes.Clone(recoveryDatabaseKeyBytes)
+	default:
+		return buildRecoverySystemKey(id)
+	}
+}
+
+// recoveryCheckpointKeyInto formats the slot recovery checkpoint key into a
+// caller-owned stack buffer without heap allocation.
+func recoveryCheckpointKeyInto(buf *[32]byte, slotID uint64) []byte {
+	n := len(recoveryCheckpointKeyPrefixBytes)
+	copy(buf[:n], recoveryCheckpointKeyPrefixBytes)
+	binary.BigEndian.PutUint64(buf[n:n+8], slotID)
+	return buf[:n+8]
+}
+
 func recoveryCheckpointKey(slotID uint64) []byte {
-	return keycodec.AppendUint64(recoverySystemKey(systemIDRecoveryCheckpoint), slotID)
+	n := len(recoveryCheckpointKeyPrefixBytes)
+	out := make([]byte, n+8)
+	copy(out, recoveryCheckpointKeyPrefixBytes)
+	binary.BigEndian.PutUint64(out[n:], slotID)
+	return out
 }
 
 // EnableRecoveryCheckpoints is an exclusive startup operation. Offline tools
@@ -111,8 +145,9 @@ func (b *Batch) SetSlotRecoveryCheckpointAt(slotID, index uint64, proof []byte, 
 	binary.BigEndian.PutUint64(value[17:25], index)
 	copy(value[25:], proof)
 	binary.BigEndian.PutUint32(value[len(value)-4:], crc32.ChecksumIEEE(value[:len(value)-4]))
-	key := recoveryCheckpointKey(slotID)
 	b.ops = append(b.ops, metaBatchOp{apply: func(_ context.Context, _ *batchCommitState, batch *engine.Batch) error {
+		var keyBuf [32]byte
+		key := recoveryCheckpointKeyInto(&keyBuf, slotID)
 		batch.PreserveRecoveryCertificateAt(key, epoch)
 		return batch.Set(key, value)
 	}})
@@ -127,8 +162,9 @@ func (b *Batch) ClearSlotRecoveryCheckpoint(slotID, index uint64) error {
 	if err := b.SetSlotAppliedIndex(slotID, index); err != nil {
 		return err
 	}
-	key := recoveryCheckpointKey(slotID)
 	b.ops = append(b.ops, metaBatchOp{apply: func(_ context.Context, _ *batchCommitState, batch *engine.Batch) error {
+		var keyBuf [32]byte
+		key := recoveryCheckpointKeyInto(&keyBuf, slotID)
 		batch.PreserveRecoveryCertificateAt(key, 0)
 		return batch.Delete(key)
 	}})
@@ -151,7 +187,8 @@ func (db *MetaDB) SlotRecoveryCheckpoint(ctx context.Context, slotID uint64) (ui
 	if db == nil || !db.recoveryEnabled || !db.recoverySealed {
 		return 0, nil, false, nil
 	}
-	value, found, err := db.get(recoveryCheckpointKey(slotID))
+	var keyBuf [32]byte
+	value, found, err := db.get(recoveryCheckpointKeyInto(&keyBuf, slotID))
 	if err != nil || !found {
 		return 0, nil, false, err
 	}
