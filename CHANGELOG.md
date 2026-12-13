@@ -6,9 +6,15 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+## [v3.3.1] - 2026-12-13
+
 ### 🔒 Security / 安全
 
 - Upgrade `github.com/klauspost/compress` to `v1.20.5` in the root Go module (`CVE-2026-116591`) and pin `github.com/klauspost/compress@v1.20.5` (`CVE-2026-116591`) plus `github.com/go-openapi/swag/yamlutils@v0.27.3` (`CVE-2026-85280`) in the embedded Prometheus Docker build (`3.14.0-wukongim.5`), clearing all `CRITICAL` and `HIGH` Trivy findings across `wukongim`, `wkcli`, and embedded Prometheus. / 将根模块 `github.com/klauspost/compress` 升级至 `v1.20.5`（修复 `CVE-2026-116591`），并在内嵌 Prometheus Docker 构建（`3.14.0-wukongim.5`）中显式固定 `github.com/klauspost/compress@v1.20.5`（`CVE-2026-116591`）与 `github.com/go-openapi/swag/yamlutils@v0.27.3`（`CVE-2026-85280`），清零 `wukongim`、`wkcli` 与内嵌 Prometheus 二进制的全部 Trivy `CRITICAL`/`HIGH` 漏洞。
+
+### ⬆️ Upgrade Notes / 升级说明
+
+- `v3.3.1` is the first published `v3.3.x` release (`v3.3.0` was withheld before publication by the Trivy vulnerability gate) and includes every feature, performance improvement, and bug fix listed under `v3.3.0` below (Multi-Agent `ChannelTypeAgentGroup = 12`, `cmd/wkagentmcp`, AgentGroup Manager UI/SDKs/benchmark, Pebble `bufferedTableFS` & LSM compaction tuning, write/read/gateway hot-path optimizations, `/readyz` gateway readiness fix, and quorum pending-proposal livelock fix). Upgrade all cluster nodes before creating `channel_type = 12` AgentGroup channels so every 256-Hash-Slot leader recognizes metadata tables `30`/`31`, Slot FSM commands `85`–`89`, read RPC `114`, and `publication_metadata` wire version `3`; rolling back after writing `channel_type = 12` data requires restoring a pre-feature backup. / `v3.3.1` 是首个公开发布的 `v3.3.x` 正式版本（`v3.3.0` 在发布前被 Trivy 安全门禁拦截且未公开发布），包含下方 `v3.3.0` 节内的全部新功能、性能优化与问题修复（多 Agent `ChannelTypeAgentGroup = 12`、`cmd/wkagentmcp`、AgentGroup 管理台/SDK/压测、Pebble 顺序写缓冲与 LSM 压缩调优、高并发读写与网关热路径优化、`/readyz` 网关就绪修复及多数派待决提案活锁修复）。在创建 `channel_type = 12` AgentGroup 频道前，请先完成集群全部节点滚动升级，以确保各 256 Hash Slot 主节点均支持元数据表 `30`/`31`、Slot FSM 命令 `85`–`89`、读 RPC `114` 与 `publication_metadata` wire v3；写入 `channel_type = 12` 数据后如需回滚，须恢复升级前备份。
 
 ## [v3.3.0] - 2026-12-13
 
