@@ -281,8 +281,10 @@ type leaderAppendBatchInto interface {
 }
 
 const (
-	maxPooledStoreSyncCap     = 64
-	maxPooledStoreSyncFreeLen = 16
+	// Align retained sync scratch capacity with MaxExchangeBatchItems (256) and
+	// freelist bound with peak peer+local worker concurrency (64).
+	maxPooledStoreSyncCap     = MaxExchangeBatchItems
+	maxPooledStoreSyncFreeLen = 64
 )
 
 type storeSyncScratch struct {
@@ -301,11 +303,7 @@ func (a *storeAdapter) borrowStoreSyncScratch() *storeSyncScratch {
 		return s
 	}
 	a.syncScratchMu.Unlock()
-	return &storeSyncScratch{
-		items:   make([]channelstore.AppendLeaderBatchItem, 0, 8),
-		results: make([]channelstore.AppendLeaderBatchResult, 0, 8),
-		fences:  make([]channelstore.AuthorityFence, 0, 8),
-	}
+	return &storeSyncScratch{}
 }
 
 func (a *storeAdapter) releaseStoreSyncScratch(s *storeSyncScratch) {
@@ -390,14 +388,22 @@ func (a *storeAdapter) SyncInto(ctx context.Context, mutations []Mutation, resul
 		if cap(scratch.items) >= len(mutations) {
 			items = scratch.items[:len(mutations)]
 		} else {
-			items = make([]channelstore.AppendLeaderBatchItem, len(mutations))
+			allocCap := len(mutations)
+			if allocCap <= maxPooledStoreSyncCap {
+				allocCap = min(nextPooledDrainCap(allocCap), maxPooledStoreSyncCap)
+			}
+			items = make([]channelstore.AppendLeaderBatchItem, len(mutations), allocCap)
 		}
 		scratch.items = items
 		var fences []channelstore.AuthorityFence
 		if cap(scratch.fences) >= len(mutations) {
 			fences = scratch.fences[:len(mutations)]
 		} else {
-			fences = make([]channelstore.AuthorityFence, len(mutations))
+			allocCap := len(mutations)
+			if allocCap <= maxPooledStoreSyncCap {
+				allocCap = min(nextPooledDrainCap(allocCap), maxPooledStoreSyncCap)
+			}
+			fences = make([]channelstore.AuthorityFence, len(mutations), allocCap)
 		}
 		scratch.fences = fences
 		for index, mutation := range mutations {

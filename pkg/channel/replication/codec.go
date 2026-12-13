@@ -56,6 +56,7 @@ type codecBytesPatch struct {
 type exchangeDecodeScratch struct {
 	strPatches   []codecStringPatch
 	bytesPatches []codecBytesPatch
+	strOffsets   []int
 }
 
 const maxPooledDecodePatches = 2048
@@ -85,6 +86,11 @@ func releaseExchangeDecodeScratch(s *exchangeDecodeScratch) {
 		s.bytesPatches = nil
 	} else {
 		s.bytesPatches = s.bytesPatches[:0]
+	}
+	if cap(s.strOffsets) > maxPooledDecodePatches {
+		s.strOffsets = nil
+	} else {
+		s.strOffsets = s.strOffsets[:0]
 	}
 	exchangeDecodeScratchPool.Put(s)
 }
@@ -275,7 +281,11 @@ func decodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 		items = itemsDst[:count]
 		clear(items)
 	} else {
-		items = make([]ExchangeItem, count)
+		allocCap := count
+		if itemsDst != nil && count <= MaxExchangeBatchItems {
+			allocCap = min(nextPooledDrainCap(count), MaxExchangeBatchItems)
+		}
+		items = make([]ExchangeItem, count, allocCap)
 	}
 	var reqs []ReplicateRequest
 	if cap(reqsDst) >= count {
@@ -301,7 +311,11 @@ func decodeExchangeBatchInto(data []byte, itemsDst []ExchangeItem, reqsDst []Rep
 		case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
 			c.recArena.hint = count - index
 			if reqs == nil {
-				reqs = make([]ReplicateRequest, 0, count)
+				allocCap := count
+				if reqsDst != nil && count <= MaxExchangeBatchItems {
+					allocCap = min(nextPooledDrainCap(count), MaxExchangeBatchItems)
+				}
+				reqs = make([]ReplicateRequest, 0, allocCap)
 			}
 			reqs = append(reqs, ReplicateRequest{})
 			req := &reqs[len(reqs)-1]
@@ -859,7 +873,10 @@ func (c *exchangeCursor) materialize() {
 			if len(patches) <= len(stackOffsets) {
 				offsets = stackOffsets[:len(patches)]
 			} else {
-				offsets = make([]int, len(patches))
+				if cap(c.scratch.strOffsets) < len(patches) {
+					c.scratch.strOffsets = make([]int, len(patches))
+				}
+				offsets = c.scratch.strOffsets[:len(patches)]
 			}
 			// Pass 1: compute deduplicated byte length and packed offsets.
 			// Adjacent suffix matches (e.g. ChannelKey followed by ChannelID.ID)

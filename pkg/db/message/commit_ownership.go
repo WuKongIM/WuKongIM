@@ -12,9 +12,11 @@ import (
 )
 
 const (
-	maxPooledCommitMutations   = 64
+	// Align commitOwnership mutation/entry slice caps with maxPooledAppendBatchSlab
+	// (256) so coalesced 65..256-item quorum writes avoid per-commit reallocations.
+	maxPooledCommitMutations   = 256
 	maxPooledAppendBatchSlab   = 256
-	maxPooledAppendEntrySlices = 64
+	maxPooledAppendEntrySlices = 256
 )
 
 type appendBatchSlab struct {

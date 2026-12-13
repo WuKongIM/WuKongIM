@@ -9,7 +9,12 @@ import (
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 )
 
-const maxPooledExchangeServerCap = 64
+const (
+	// Align retained follower exchange scratch capacity with MaxExchangeBatchItems
+	// (256) and freelist bound with peak peer+local worker concurrency (64).
+	maxPooledExchangeServerCap  = MaxExchangeBatchItems
+	maxPooledExchangeServerFree = 64
+)
 
 type channelOperationKey struct {
 	key ch.ChannelKey
@@ -28,52 +33,60 @@ type replicaStoreSyncInto interface {
 	SyncInto(context.Context, []Mutation, []MutationResult) []MutationResult
 }
 
-var exchangeServerScratchPool = sync.Pool{
-	New: func() any {
-		return &exchangeServerScratch{
-			mutations:         make([]Mutation, 0, 8),
-			mutationPositions: make([]int, 0, 8),
-			mutationResults:   make([]MutationResult, 0, 8),
+func (s *ExchangeServer) borrowScratch() *exchangeServerScratch {
+	if s != nil {
+		s.scratchMu.Lock()
+		if n := len(s.scratchFree); n > 0 {
+			sc := s.scratchFree[n-1]
+			s.scratchFree[n-1] = nil
+			s.scratchFree = s.scratchFree[:n-1]
+			s.scratchMu.Unlock()
+			return sc
 		}
-	},
+		s.scratchMu.Unlock()
+	}
+	return &exchangeServerScratch{}
 }
 
-func borrowExchangeServerScratch() *exchangeServerScratch {
-	return exchangeServerScratchPool.Get().(*exchangeServerScratch)
-}
-
-func releaseExchangeServerScratch(s *exchangeServerScratch) {
+func (s *ExchangeServer) releaseScratch(sc *exchangeServerScratch) {
+	if sc == nil {
+		return
+	}
+	clear(sc.mutations)
+	if cap(sc.mutations) <= maxPooledExchangeServerCap {
+		sc.mutations = sc.mutations[:0]
+	} else {
+		sc.mutations = nil
+	}
+	if cap(sc.mutationPositions) <= maxPooledExchangeServerCap {
+		sc.mutationPositions = sc.mutationPositions[:0]
+	} else {
+		sc.mutationPositions = nil
+	}
+	clear(sc.mutationResults)
+	if cap(sc.mutationResults) <= maxPooledExchangeServerCap {
+		sc.mutationResults = sc.mutationResults[:0]
+	} else {
+		sc.mutationResults = nil
+	}
+	if len(sc.seen) > maxPooledExchangeServerCap {
+		sc.seen = nil
+	} else {
+		clear(sc.seen)
+	}
+	if len(sc.channelKinds) > maxPooledExchangeServerCap {
+		sc.channelKinds = nil
+	} else {
+		clear(sc.channelKinds)
+	}
 	if s == nil {
 		return
 	}
-	clear(s.mutations)
-	if cap(s.mutations) <= maxPooledExchangeServerCap {
-		s.mutations = s.mutations[:0]
-	} else {
-		s.mutations = make([]Mutation, 0, 8)
+	s.scratchMu.Lock()
+	if len(s.scratchFree) < maxPooledExchangeServerFree {
+		s.scratchFree = append(s.scratchFree, sc)
 	}
-	if cap(s.mutationPositions) <= maxPooledExchangeServerCap {
-		s.mutationPositions = s.mutationPositions[:0]
-	} else {
-		s.mutationPositions = make([]int, 0, 8)
-	}
-	clear(s.mutationResults)
-	if cap(s.mutationResults) <= maxPooledExchangeServerCap {
-		s.mutationResults = s.mutationResults[:0]
-	} else {
-		s.mutationResults = make([]MutationResult, 0, 8)
-	}
-	if len(s.seen) > maxPooledExchangeServerCap {
-		s.seen = nil
-	} else {
-		clear(s.seen)
-	}
-	if len(s.channelKinds) > maxPooledExchangeServerCap {
-		s.channelKinds = nil
-	} else {
-		clear(s.channelKinds)
-	}
-	exchangeServerScratchPool.Put(s)
+	s.scratchMu.Unlock()
 }
 
 // ExchangeServerConfig configures one bounded follower exchange endpoint.
@@ -88,6 +101,10 @@ type ExchangeServerConfig struct {
 // ExchangeServer validates data-bearing peer work before synchronous storage.
 type ExchangeServer struct {
 	cfg ExchangeServerConfig
+	// scratchMu guards instance-scoped reusable scratch buffers so hot follower
+	// RPC workers survive GC cycles without reallocating 256-item slices/maps.
+	scratchMu   sync.Mutex
+	scratchFree []*exchangeServerScratch
 }
 
 // NewExchangeServer creates one exact follower exchange endpoint.
@@ -132,7 +149,7 @@ func (s *ExchangeServer) HandleInto(ctx context.Context, from ch.NodeID, batch E
 	}
 	var inlineOps [inlineCheckLimit]inlineOpEntry
 	inlineCount := 0
-	scratch := borrowExchangeServerScratch()
+	scratch := s.borrowScratch()
 	var seen map[uint64]struct{}
 	var channelKinds map[channelOperationKey]ExchangeKind
 	if nItems > inlineCheckLimit {
@@ -147,10 +164,22 @@ func (s *ExchangeServer) HandleInto(ctx context.Context, from ch.NodeID, batch E
 	}
 	mutations := scratch.mutations[:0]
 	mutationPositions := scratch.mutationPositions[:0]
+	if batch.Items[0].Kind == ExchangeReplicate {
+		wantCap := nItems
+		if wantCap <= maxPooledExchangeServerCap {
+			wantCap = min(nextPooledDrainCap(wantCap), maxPooledExchangeServerCap)
+		}
+		if cap(mutations) < nItems {
+			mutations = make([]Mutation, 0, wantCap)
+		}
+		if cap(mutationPositions) < nItems {
+			mutationPositions = make([]int, 0, wantCap)
+		}
+	}
 	defer func() {
 		scratch.mutations = mutations
 		scratch.mutationPositions = mutationPositions
-		releaseExchangeServerScratch(scratch)
+		s.releaseScratch(scratch)
 	}()
 	var loads []LoadRequest
 	var loadPositions []int
@@ -267,7 +296,11 @@ func (s *ExchangeServer) HandleInto(ctx context.Context, from ch.NodeID, batch E
 		responseItems = dst[:nItems]
 		clear(responseItems)
 	} else {
-		responseItems = make([]ExchangeItemResult, nItems)
+		allocCap := nItems
+		if dst != nil && nItems <= maxPooledExchangeServerCap {
+			allocCap = nextPooledResultCap(nItems)
+		}
+		responseItems = make([]ExchangeItemResult, nItems, allocCap)
 	}
 	response := ExchangeBatchResult{Version: ExchangeVersion, Items: responseItems}
 	for index, item := range batch.Items {

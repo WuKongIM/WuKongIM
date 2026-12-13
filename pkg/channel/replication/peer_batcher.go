@@ -238,8 +238,8 @@ type queuedPeerItem struct {
 	completeFunding   func(StorageFundingResult, error)
 	kind              ExchangeKind
 	replicate         ReplicateRequest
-	probe             ProbeRequest
-	fetch             FetchRequest
+	probe             *ProbeRequest
+	fetch             *FetchRequest
 	bytes             int
 	completeReplicate func(ReplicateResult, error)
 	completeProbe     func(ProbeResult, error)
@@ -247,13 +247,19 @@ type queuedPeerItem struct {
 	queuedAt          time.Time
 }
 
-func (i queuedPeerItem) channelKey() ch.ChannelKey {
+func (i *queuedPeerItem) channelKey() ch.ChannelKey {
 	switch i.kind {
 	case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
 		return i.replicate.ChannelKey
 	case ExchangeProbe:
+		if i.probe == nil {
+			return ""
+		}
 		return i.probe.ChannelKey
 	case ExchangeFetch:
+		if i.fetch == nil {
+			return ""
+		}
 		return i.fetch.ChannelKey
 	default:
 		return ""
@@ -261,10 +267,10 @@ func (i queuedPeerItem) channelKey() ch.ChannelKey {
 }
 
 type peerExchangeResult struct {
-	funding   StorageFundingResult
 	replicate ReplicateResult
-	probe     ProbeResult
-	fetch     FetchResult
+	funding   *StorageFundingResult
+	probe     *ProbeResult
+	fetch     *FetchResult
 }
 
 func newPeerBatcher(cfg peerBatcherConfig) (*peerBatcher, error) {
@@ -327,8 +333,9 @@ func (b *peerBatcher) submitProbe(ctx context.Context, node ch.NodeID, request P
 		return ch.ErrInvalidConfig
 	}
 	request.Indexes = append([]uint64(nil), request.Indexes...)
+	reqCopy := request
 	return b.enqueue(ctx, node, queuedPeerItem{
-		kind: ExchangeProbe, probe: request,
+		kind: ExchangeProbe, probe: &reqCopy,
 		bytes: estimateProbeRequestBytes(request), completeProbe: complete,
 	}, false)
 }
@@ -339,8 +346,9 @@ func (b *peerBatcher) submitFetch(ctx context.Context, node ch.NodeID, request F
 	if b == nil || ctx == nil || node == 0 || complete == nil || !request.Valid() || request.Follower != node {
 		return ch.ErrInvalidConfig
 	}
+	reqCopy := request
 	return b.enqueue(ctx, node, queuedPeerItem{
-		kind: ExchangeFetch, fetch: request,
+		kind: ExchangeFetch, fetch: &reqCopy,
 		bytes: estimateFetchRequestBytes(request), completeFetch: complete,
 	}, false)
 }
@@ -580,14 +588,29 @@ type peerExchangeIntoLink interface {
 }
 
 const (
-	initialPooledPeerDrainCap = 8
-	maxPooledPeerDrainCap     = 64
+	initialPooledPeerDrainCap = 4
+	// Align retained drain scratch capacity with MaxExchangeBatchItems (256) so
+	// coalesced 65..256-item quorum batches do not churn large slices every turn.
+	maxPooledPeerDrainCap = MaxExchangeBatchItems
 )
 
 func nextPooledDrainCap(want int) int {
 	n := initialPooledPeerDrainCap
 	for n < want {
 		n *= 2
+	}
+	return n
+}
+
+// nextPooledResultCap grows large ExchangeItemResult slices starting at 2 so
+// common 1..2-item exchanges do not over-allocate 8x1.8 KiB per worker.
+func nextPooledResultCap(want int) int {
+	n := 2
+	for n < want {
+		n *= 2
+	}
+	if want <= maxPooledPeerDrainCap && n > maxPooledPeerDrainCap {
+		return maxPooledPeerDrainCap
 	}
 	return n
 }
@@ -770,7 +793,11 @@ func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class 
 	wantCap := min(len(queue), b.cfg.MaxBatchItems)
 	items := dst[:0]
 	if cap(items) < wantCap {
-		items = make([]queuedPeerItem, 0, wantCap)
+		allocCap := wantCap
+		if wantCap <= maxPooledPeerDrainCap {
+			allocCap = min(nextPooledDrainCap(wantCap), maxPooledPeerDrainCap)
+		}
+		items = make([]queuedPeerItem, 0, allocCap)
 	}
 	remaining := queue[:0]
 	batchBytes := 0
@@ -876,7 +903,7 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 		}
 	}
 	if borrowScratch && cap(scratch.decodedResults) < len(items) {
-		scratch.decodedResults = make([]ExchangeItemResult, 0, nextPooledDrainCap(len(items)))
+		scratch.decodedResults = make([]ExchangeItemResult, 0, nextPooledResultCap(len(items)))
 	}
 	for index := range items {
 		item := &items[index]
@@ -892,10 +919,10 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 			}
 			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: item.kind, FundingNonce: item.fundingNonce, Replicate: reqPtr}
 		case ExchangeProbe:
-			request := item.probe
+			request := *item.probe
 			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: ExchangeProbe, Probe: &request}
 		case ExchangeFetch:
-			request := item.fetch
+			request := *item.fetch
 			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: ExchangeFetch, Fetch: &request}
 		}
 	}
@@ -959,14 +986,15 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 				return invalidExchangeResults(items, results, errs)
 			}
 		}
-		result := response.Items[resIdx]
+		result := &response.Items[resIdx]
 		switch item.kind {
 		case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
 			if item.kind != ExchangeReplicate {
 				if result.Replicate != (ReplicateResult{}) || !zeroProbeResult(result.Probe) || !zeroFetchResult(result.Fetch) || !validStorageFundingResult(item.replicate, item.fundingNonce, result.Funding) {
 					return invalidExchangeResults(items, results, errs)
 				}
-				results[index].funding = result.Funding
+				funding := result.Funding
+				results[index].funding = &funding
 				continue
 			}
 			if result.Funding != (StorageFundingResult{}) || !zeroProbeResult(result.Probe) || !zeroFetchResult(result.Fetch) || !validReplicateResult(item.replicate, result.Replicate) {
@@ -974,19 +1002,21 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 			}
 			results[index].replicate = result.Replicate
 		case ExchangeProbe:
-			if promiseProbeStale(item.probe, result) {
+			if promiseProbeStale(*item.probe, *result) {
 				errs[index] = ch.ErrStaleMeta
 				continue
 			}
-			if result.Funding != (StorageFundingResult{}) || result.Replicate != (ReplicateResult{}) || !zeroFetchResult(result.Fetch) || !validPeerProbeResult(item.probe, result.Probe) {
+			if result.Funding != (StorageFundingResult{}) || result.Replicate != (ReplicateResult{}) || !zeroFetchResult(result.Fetch) || !validPeerProbeResult(*item.probe, result.Probe) {
 				return invalidExchangeResults(items, results, errs)
 			}
-			results[index].probe = result.Probe
+			probe := result.Probe
+			results[index].probe = &probe
 		case ExchangeFetch:
-			if result.Funding != (StorageFundingResult{}) || result.Replicate != (ReplicateResult{}) || !zeroProbeResult(result.Probe) || !validPeerFetchResult(item.fetch, result.Fetch) {
+			if result.Funding != (StorageFundingResult{}) || result.Replicate != (ReplicateResult{}) || !zeroProbeResult(result.Probe) || !validPeerFetchResult(*item.fetch, result.Fetch) {
 				return invalidExchangeResults(items, results, errs)
 			}
-			results[index].fetch = result.Fetch
+			fetch := result.Fetch
+			results[index].fetch = &fetch
 		default:
 			return invalidExchangeResults(items, results, errs)
 		}
@@ -1163,11 +1193,23 @@ func (b *peerBatcher) runCallback(key peerCallbackKey, envelope *peerCallbackEnv
 	case ExchangeReplicate:
 		envelope.item.completeReplicate(envelope.result.replicate, envelope.err)
 	case ExchangeStoragePrepare, ExchangeStorageCancel:
-		envelope.item.completeFunding(envelope.result.funding, envelope.err)
+		var funding StorageFundingResult
+		if envelope.result.funding != nil {
+			funding = *envelope.result.funding
+		}
+		envelope.item.completeFunding(funding, envelope.err)
 	case ExchangeProbe:
-		envelope.item.completeProbe(envelope.result.probe, envelope.err)
+		var probe ProbeResult
+		if envelope.result.probe != nil {
+			probe = *envelope.result.probe
+		}
+		envelope.item.completeProbe(probe, envelope.err)
 	case ExchangeFetch:
-		envelope.item.completeFetch(envelope.result.fetch, envelope.err)
+		var fetch FetchResult
+		if envelope.result.fetch != nil {
+			fetch = *envelope.result.fetch
+		}
+		envelope.item.completeFetch(fetch, envelope.err)
 	}
 }
 

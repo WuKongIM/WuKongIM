@@ -179,6 +179,11 @@ type Engine struct {
 	closeOnce sync.Once
 	// closeErr preserves the first shutdown result.
 	closeErr error
+	// byKeyScratchMu guards engine-scoped StoreAppendBatchByKeyInto scratch
+	// buffers so hot 65..256-item batches survive GC cycles without reallocating.
+	byKeyScratchMu     sync.Mutex
+	byKeyScratchFree   []*byKeyAppendScratch
+	byKeyScratchClosed bool
 }
 
 // ChannelStore adapts the new typed ChannelLog to the legacy channel store API.
@@ -455,6 +460,11 @@ func (e *Engine) Close() error {
 		}
 		e.committer = nil
 		e.mu.Unlock()
+
+		e.byKeyScratchMu.Lock()
+		e.byKeyScratchClosed = true
+		e.byKeyScratchFree = nil
+		e.byKeyScratchMu.Unlock()
 
 		if committer != nil {
 			committer.Close()
@@ -906,7 +916,23 @@ type AppendBatchKeyItem struct {
 	HasWriterAuthorityValue bool
 }
 
-const maxPooledByKeyAppendCap = 64
+const (
+	// Align retained by-key append scratch capacity with maxPooledAppendBatchSlab
+	// (256) and freelist bound with peak peer+local worker concurrency (64).
+	maxPooledByKeyAppendCap  = 256
+	maxPooledByKeyAppendFree = 64
+)
+
+func nextPooledByKeyCap(want int) int {
+	n := 2
+	for n < want {
+		n *= 2
+	}
+	if want <= maxPooledByKeyAppendCap && n > maxPooledByKeyAppendCap {
+		return maxPooledByKeyAppendCap
+	}
+	return n
+}
 
 type byKeyAppendScratch struct {
 	entries    []*channelEntry
@@ -917,24 +943,22 @@ type byKeyAppendScratch struct {
 	subResults []AppendBatchResult
 }
 
-var byKeyAppendScratchPool = sync.Pool{
-	New: func() any {
-		return &byKeyAppendScratch{
-			entries:    make([]*channelEntry, 0, 8),
-			logs:       make([]ChannelLog, 0, 8),
-			stores:     make([]ChannelStore, 0, 8),
-			batchItems: make([]AppendBatchItem, 0, 8),
-			itemIndex:  make([]int, 0, 8),
-			subResults: make([]AppendBatchResult, 0, 8),
+func (e *Engine) borrowByKeyAppendScratch() *byKeyAppendScratch {
+	if e != nil {
+		e.byKeyScratchMu.Lock()
+		if n := len(e.byKeyScratchFree); n > 0 {
+			s := e.byKeyScratchFree[n-1]
+			e.byKeyScratchFree[n-1] = nil
+			e.byKeyScratchFree = e.byKeyScratchFree[:n-1]
+			e.byKeyScratchMu.Unlock()
+			return s
 		}
-	},
+		e.byKeyScratchMu.Unlock()
+	}
+	return &byKeyAppendScratch{}
 }
 
-func borrowByKeyAppendScratch() *byKeyAppendScratch {
-	return byKeyAppendScratchPool.Get().(*byKeyAppendScratch)
-}
-
-func releaseByKeyAppendScratch(s *byKeyAppendScratch) {
+func (e *Engine) releaseByKeyAppendScratch(s *byKeyAppendScratch) {
 	if s == nil {
 		return
 	}
@@ -942,39 +966,48 @@ func releaseByKeyAppendScratch(s *byKeyAppendScratch) {
 	if cap(s.entries) <= maxPooledByKeyAppendCap {
 		s.entries = s.entries[:0]
 	} else {
-		s.entries = make([]*channelEntry, 0, 8)
+		s.entries = nil
 	}
 	for i := range s.logs {
 		s.logs[i].channelEntry = nil
 		s.logs[i].registry = nil
 	}
 	if cap(s.logs) > maxPooledByKeyAppendCap {
-		s.logs = make([]ChannelLog, 0, 8)
+		s.logs = nil
+	} else {
+		s.logs = s.logs[:0]
 	}
 	clear(s.stores)
 	if cap(s.stores) <= maxPooledByKeyAppendCap {
 		s.stores = s.stores[:0]
 	} else {
-		s.stores = make([]ChannelStore, 0, 8)
+		s.stores = nil
 	}
 	clear(s.batchItems)
 	if cap(s.batchItems) <= maxPooledByKeyAppendCap {
 		s.batchItems = s.batchItems[:0]
 	} else {
-		s.batchItems = make([]AppendBatchItem, 0, 8)
+		s.batchItems = nil
 	}
 	if cap(s.itemIndex) <= maxPooledByKeyAppendCap {
 		s.itemIndex = s.itemIndex[:0]
 	} else {
-		s.itemIndex = make([]int, 0, 8)
+		s.itemIndex = nil
 	}
 	clear(s.subResults)
 	if cap(s.subResults) <= maxPooledByKeyAppendCap {
 		s.subResults = s.subResults[:0]
 	} else {
-		s.subResults = make([]AppendBatchResult, 0, 8)
+		s.subResults = nil
 	}
-	byKeyAppendScratchPool.Put(s)
+	if e == nil {
+		return
+	}
+	e.byKeyScratchMu.Lock()
+	if !e.byKeyScratchClosed && len(e.byKeyScratchFree) < maxPooledByKeyAppendFree {
+		e.byKeyScratchFree = append(e.byKeyScratchFree, s)
+	}
+	e.byKeyScratchMu.Unlock()
 }
 
 // StoreAppendBatchByKeyInto appends records for one or more channels identified
@@ -986,7 +1019,11 @@ func (e *Engine) StoreAppendBatchByKeyInto(ctx context.Context, items []AppendBa
 		results = resultsDst[:len(items)]
 		clear(results)
 	} else {
-		results = make([]AppendBatchResult, len(items))
+		allocCap := len(items)
+		if resultsDst != nil && allocCap <= maxPooledByKeyAppendCap {
+			allocCap = nextPooledByKeyCap(allocCap)
+		}
+		results = make([]AppendBatchResult, len(items), allocCap)
 	}
 	if len(items) == 0 {
 		return results
@@ -1019,26 +1056,30 @@ func (e *Engine) StoreAppendBatchByKeyInto(ctx context.Context, items []AppendBa
 		return results
 	}
 
-	scratch := borrowByKeyAppendScratch()
+	scratch := e.borrowByKeyAppendScratch()
 	n := len(items)
+	allocCap := n
+	if n <= maxPooledByKeyAppendCap {
+		allocCap = nextPooledByKeyCap(n)
+	}
 	if cap(scratch.entries) < n {
-		scratch.entries = make([]*channelEntry, 0, n)
+		scratch.entries = make([]*channelEntry, 0, allocCap)
 	}
 	if cap(scratch.logs) < n {
-		scratch.logs = make([]ChannelLog, n)
+		scratch.logs = make([]ChannelLog, n, allocCap)
 	} else {
 		scratch.logs = scratch.logs[:n]
 	}
 	if cap(scratch.stores) < n {
-		scratch.stores = make([]ChannelStore, n)
+		scratch.stores = make([]ChannelStore, n, allocCap)
 	} else {
 		scratch.stores = scratch.stores[:n]
 	}
 	if cap(scratch.batchItems) < n {
-		scratch.batchItems = make([]AppendBatchItem, 0, n)
+		scratch.batchItems = make([]AppendBatchItem, 0, allocCap)
 	}
 	if cap(scratch.itemIndex) < n {
-		scratch.itemIndex = make([]int, 0, n)
+		scratch.itemIndex = make([]int, 0, allocCap)
 	}
 	entries := scratch.entries[:0]
 	batchItems := scratch.batchItems[:0]
@@ -1050,7 +1091,7 @@ func (e *Engine) StoreAppendBatchByKeyInto(ctx context.Context, items []AppendBa
 		scratch.entries = entries
 		scratch.batchItems = batchItems
 		scratch.itemIndex = itemIndex
-		releaseByKeyAppendScratch(scratch)
+		e.releaseByKeyAppendScratch(scratch)
 	}()
 
 	for i := range items {
@@ -1126,7 +1167,11 @@ func StoreAppendBatchInto(ctx context.Context, items []AppendBatchItem, resultsD
 		results = resultsDst[:len(items)]
 		clear(results)
 	} else {
-		results = make([]AppendBatchResult, len(items))
+		allocCap := len(items)
+		if resultsDst != nil && allocCap <= maxPooledByKeyAppendCap {
+			allocCap = nextPooledByKeyCap(allocCap)
+		}
+		results = make([]AppendBatchResult, len(items), allocCap)
 	}
 	if len(items) == 0 {
 		return results
