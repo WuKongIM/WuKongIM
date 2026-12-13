@@ -265,7 +265,7 @@ func (a *App) checkGroupSendPermission(ctx context.Context, cmd SendCommand) (Re
 
 func (a *App) checkCommonMemberPermission(ctx context.Context, key channelmembers.ChannelKey, fromUID string) (Reason, error) {
 	channelType := int64(key.ChannelType)
-	denied, err := a.permissions.ContainsChannelSubscriber(ctx, channelmembers.DenylistChannelID(key), channelType, fromUID)
+	denied, err := a.permissions.ContainsChannelSubscriber(ctx, a.denylistChannelID(key), channelType, fromUID)
 	if err != nil {
 		return ReasonSystemError, err
 	}
@@ -281,7 +281,7 @@ func (a *App) checkCommonMemberPermission(ctx context.Context, key channelmember
 		return ReasonSubscriberNotExist, nil
 	}
 
-	allowID := channelmembers.AllowlistChannelID(key)
+	allowID := a.allowlistChannelID(key)
 	hasAllowlist, err := a.permissions.HasChannelSubscribers(ctx, allowID, channelType)
 	if err != nil {
 		return ReasonSystemError, err
@@ -331,7 +331,7 @@ func (a *App) checkPersonSendPermission(ctx context.Context, cmd SendCommand) (R
 		return ReasonSuccess, nil
 	}
 	key := channelmembers.ChannelKey{ChannelID: receiver, ChannelType: channelTypePerson}
-	denied, err := a.permissions.ContainsChannelSubscriber(ctx, channelmembers.DenylistChannelID(key), int64(channelTypePerson), cmd.FromUID)
+	denied, err := a.permissions.ContainsChannelSubscriber(ctx, a.denylistChannelID(key), int64(channelTypePerson), cmd.FromUID)
 	if err != nil {
 		return ReasonSystemError, err
 	}
@@ -341,7 +341,7 @@ func (a *App) checkPersonSendPermission(ctx context.Context, cmd SendCommand) (R
 	if !a.personWhitelistEnabled {
 		return ReasonSuccess, nil
 	}
-	allowed, err := a.permissions.ContainsChannelSubscriber(ctx, channelmembers.AllowlistChannelID(key), int64(channelTypePerson), cmd.FromUID)
+	allowed, err := a.permissions.ContainsChannelSubscriber(ctx, a.allowlistChannelID(key), int64(channelTypePerson), cmd.FromUID)
 	if err != nil {
 		return ReasonSystemError, err
 	}

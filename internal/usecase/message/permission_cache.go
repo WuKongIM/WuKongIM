@@ -4,13 +4,125 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	channelmembers "github.com/WuKongIM/WuKongIM/internal/contracts/channelmembers"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 )
 
-const permissionCacheMaxEntries = 65536
+const (
+	permissionCacheMaxEntries  = 65536
+	memberListIDCacheShards    = 16
+	memberListIDCacheShardCap  = permissionCacheMaxEntries / memberListIDCacheShards
+	memberListIDCacheMaxKeyLen = 256
+)
+
+type memberListIDPair struct {
+	deny  string
+	allow string
+}
+
+type memberListIDShard struct {
+	mu      sync.RWMutex
+	entries map[channelmembers.ChannelKey]memberListIDPair
+}
+
+// memberListIDCache is a bounded sharded cache of pure deterministic
+// DenylistChannelID / AllowlistChannelID strings to avoid repeated base64
+// encoding allocations during SEND permission planning and evaluation.
+type memberListIDCache struct {
+	shards [memberListIDCacheShards]memberListIDShard
+}
+
+func newMemberListIDCache() *memberListIDCache {
+	c := &memberListIDCache{}
+	for i := range c.shards {
+		c.shards[i].entries = make(map[channelmembers.ChannelKey]memberListIDPair, 64)
+	}
+	return c
+}
+
+func (c *memberListIDCache) shardFor(key channelmembers.ChannelKey) *memberListIDShard {
+	// FNV-1a over ChannelType + ChannelID; zero allocations.
+	var h uint32 = 2166136261
+	h ^= uint32(key.ChannelType)
+	h *= 16777619
+	for i := 0; i < len(key.ChannelID); i++ {
+		h ^= uint32(key.ChannelID[i])
+		h *= 16777619
+	}
+	return &c.shards[h&(memberListIDCacheShards-1)]
+}
+
+func (c *memberListIDCache) denyID(key channelmembers.ChannelKey) string {
+	if c == nil || len(key.ChannelID) > memberListIDCacheMaxKeyLen {
+		return channelmembers.DenylistChannelID(key)
+	}
+	sh := c.shardFor(key)
+	sh.mu.RLock()
+	pair := sh.entries[key]
+	sh.mu.RUnlock()
+	if pair.deny != "" {
+		return pair.deny
+	}
+	id := channelmembers.DenylistChannelID(key)
+	sh.mu.Lock()
+	if cur := sh.entries[key]; cur.deny != "" {
+		id = cur.deny
+	} else {
+		if len(sh.entries) >= memberListIDCacheShardCap {
+			clear(sh.entries)
+		}
+		cur.deny = id
+		ownedKey := channelmembers.ChannelKey{ChannelID: strings.Clone(key.ChannelID), ChannelType: key.ChannelType}
+		sh.entries[ownedKey] = cur
+	}
+	sh.mu.Unlock()
+	return id
+}
+
+func (c *memberListIDCache) allowID(key channelmembers.ChannelKey) string {
+	if c == nil || len(key.ChannelID) > memberListIDCacheMaxKeyLen {
+		return channelmembers.AllowlistChannelID(key)
+	}
+	sh := c.shardFor(key)
+	sh.mu.RLock()
+	pair := sh.entries[key]
+	sh.mu.RUnlock()
+	if pair.allow != "" {
+		return pair.allow
+	}
+	id := channelmembers.AllowlistChannelID(key)
+	sh.mu.Lock()
+	if cur := sh.entries[key]; cur.allow != "" {
+		id = cur.allow
+	} else {
+		if len(sh.entries) >= memberListIDCacheShardCap {
+			clear(sh.entries)
+		}
+		cur.allow = id
+		ownedKey := channelmembers.ChannelKey{ChannelID: strings.Clone(key.ChannelID), ChannelType: key.ChannelType}
+		sh.entries[ownedKey] = cur
+	}
+	sh.mu.Unlock()
+	return id
+}
+
+func (a *App) denylistChannelID(key channelmembers.ChannelKey) string {
+	if a == nil || a.memberListIDs == nil {
+		return channelmembers.DenylistChannelID(key)
+	}
+	return a.memberListIDs.denyID(key)
+}
+
+func (a *App) allowlistChannelID(key channelmembers.ChannelKey) string {
+	if a == nil || a.memberListIDs == nil {
+		return channelmembers.AllowlistChannelID(key)
+	}
+	return a.memberListIDs.allowID(key)
+}
 
 type permissionCache struct {
 	next PermissionStore
@@ -143,6 +255,12 @@ func permissionCacheGet[K comparable, V any](c *permissionCache, values map[K]pe
 // shared RLock and appends cache-miss positions to indexesBuf. The result slice
 // is allocated lazily only when at least one cache hit occurs.
 func (c *permissionCache) readBatchMissIndexes(reads []PermissionRead, now time.Time, indexesBuf []int) ([]PermissionReadResult, []int, uint64) {
+	return c.readBatchMissIndexesInto(reads, now, indexesBuf, nil)
+}
+
+// readBatchMissIndexesInto reuses dst when it has sufficient capacity, avoiding
+// a per-SEND result-slice allocation on cached auxiliary permission hits.
+func (c *permissionCache) readBatchMissIndexesInto(reads []PermissionRead, now time.Time, indexesBuf []int, dst []PermissionReadResult) ([]PermissionReadResult, []int, uint64) {
 	var out []PermissionReadResult
 	indexes := indexesBuf[:0]
 	c.mu.RLock()
@@ -166,7 +284,12 @@ func (c *permissionCache) readBatchMissIndexes(reads []PermissionRead, now time.
 		}
 		if hit {
 			if out == nil {
-				out = make([]PermissionReadResult, len(reads))
+				if cap(dst) >= len(reads) {
+					out = dst[:len(reads)]
+					clear(out)
+				} else {
+					out = make([]PermissionReadResult, len(reads))
+				}
 			}
 			out[i] = res
 			continue

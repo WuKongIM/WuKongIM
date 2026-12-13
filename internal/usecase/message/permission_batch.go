@@ -18,16 +18,22 @@ const (
 )
 
 type permissionFactsScratch struct {
-	reads   []PermissionRead
-	results []PermissionReadResult
-	facts   permissionFacts
+	reads       []PermissionRead
+	results     []PermissionReadResult
+	missReads   []PermissionRead
+	missResults []PermissionReadResult
+	missIndexes []int
+	facts       permissionFacts
 }
 
 var permissionFactsScratchPool = sync.Pool{
 	New: func() any {
 		return &permissionFactsScratch{
-			reads:   make([]PermissionRead, 0, permissionFactsInlineLimit),
-			results: make([]PermissionReadResult, 0, permissionFactsInlineLimit),
+			reads:       make([]PermissionRead, 0, permissionFactsInlineLimit),
+			results:     make([]PermissionReadResult, 0, permissionFactsInlineLimit),
+			missReads:   make([]PermissionRead, 0, permissionFactsInlineLimit),
+			missResults: make([]PermissionReadResult, 0, permissionFactsInlineLimit),
+			missIndexes: make([]int, 0, permissionFactsInlineLimit),
 		}
 	},
 }
@@ -51,6 +57,23 @@ func releasePermissionFactsScratch(s *permissionFactsScratch) {
 		s.results = nil
 	} else {
 		s.results = s.results[:0]
+	}
+	clear(s.missReads[:cap(s.missReads)])
+	if cap(s.missReads) > permissionFactsScratchMaxCap {
+		s.missReads = nil
+	} else {
+		s.missReads = s.missReads[:0]
+	}
+	clear(s.missResults[:cap(s.missResults)])
+	if cap(s.missResults) > permissionFactsScratchMaxCap {
+		s.missResults = nil
+	} else {
+		s.missResults = s.missResults[:0]
+	}
+	if cap(s.missIndexes) > permissionFactsScratchMaxCap {
+		s.missIndexes = nil
+	} else {
+		s.missIndexes = s.missIndexes[:0]
 	}
 	s.facts = permissionFacts{}
 	permissionFactsScratchPool.Put(s)
@@ -167,9 +190,9 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 	}
 	common := func(id string, kind uint8, uid string) {
 		k := channelmembers.ChannelKey{ChannelID: id, ChannelType: kind}
-		member(channelmembers.DenylistChannelID(k), kind, uid)
+		member(a.denylistChannelID(k), kind, uid)
 		member(id, kind, uid)
-		allow := channelmembers.AllowlistChannelID(k)
+		allow := a.allowlistChannelID(k)
 		add(PermissionRead{Kind: PermissionReadSubscriberHasAny, ChannelID: allow, ChannelType: int64(kind)})
 		member(allow, kind, uid)
 	}
@@ -241,9 +264,9 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 				continue
 			}
 			key := channelmembers.ChannelKey{ChannelID: receiver, ChannelType: channelTypePerson}
-			member(channelmembers.DenylistChannelID(key), channelTypePerson, cmd.FromUID)
+			member(a.denylistChannelID(key), channelTypePerson, cmd.FromUID)
 			if a.personWhitelistEnabled {
-				member(channelmembers.AllowlistChannelID(key), channelTypePerson, cmd.FromUID)
+				member(a.allowlistChannelID(key), channelTypePerson, cmd.FromUID)
 				channel(receiver, channelTypePerson)
 			}
 		}
@@ -284,7 +307,16 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 	if cap(scratch.results) < len(reads) && len(reads) <= permissionFactsScratchMaxCap {
 		scratch.results = make([]PermissionReadResult, 0, len(reads))
 	}
-	facts.results = a.readPermissionFactsInto(ctx, reads, scratch.results[:0])
+	if cap(scratch.missReads) < len(reads) && len(reads) <= permissionFactsScratchMaxCap {
+		scratch.missReads = make([]PermissionRead, 0, len(reads))
+	}
+	if cap(scratch.missResults) < len(reads) && len(reads) <= permissionFactsScratchMaxCap {
+		scratch.missResults = make([]PermissionReadResult, 0, len(reads))
+	}
+	if cap(scratch.missIndexes) < len(reads) && len(reads) <= permissionFactsScratchMaxCap {
+		scratch.missIndexes = make([]int, 0, len(reads))
+	}
+	facts.results = a.readPermissionFactsWithScratch(ctx, reads, scratch.results[:0], scratch.missReads[:0], scratch.missResults[:0], scratch.missIndexes[:0])
 	if len(facts.results) != len(reads) {
 		err := fmt.Errorf("message: permission batch returned %d facts for %d reads", len(facts.results), len(reads))
 		for i := range out {
@@ -342,6 +374,10 @@ func (a *App) readPermissionFacts(ctx context.Context, reads []PermissionRead) [
 }
 
 func (a *App) readPermissionFactsInto(ctx context.Context, reads []PermissionRead, dst []PermissionReadResult) []PermissionReadResult {
+	return a.readPermissionFactsWithScratch(ctx, reads, dst, nil, nil, nil)
+}
+
+func (a *App) readPermissionFactsWithScratch(ctx context.Context, reads []PermissionRead, dst []PermissionReadResult, missReadsDst []PermissionRead, missResultsDst []PermissionReadResult, missIndexesDst []int) []PermissionReadResult {
 	readBatch := func(batch []PermissionRead, target []PermissionReadResult) []PermissionReadResult {
 		if into, ok := a.permissionBatch.(permissionBatchStoreInto); ok {
 			return into.ReadPermissionsBatchInto(ctx, batch, target)
@@ -357,12 +393,14 @@ func (a *App) readPermissionFactsInto(ctx context.Context, reads []PermissionRea
 		indexesBuf []int
 		indexStack [permissionFactsInlineLimit]int
 	)
-	if len(reads) <= len(indexStack) {
+	if cap(missIndexesDst) >= len(reads) {
+		indexesBuf = missIndexesDst[:0]
+	} else if len(reads) <= len(indexStack) {
 		indexesBuf = indexStack[:0]
 	} else {
 		indexesBuf = make([]int, 0, len(reads))
 	}
-	out, indexes, generation := cache.readBatchMissIndexes(reads, now, indexesBuf)
+	out, indexes, generation := cache.readBatchMissIndexesInto(reads, now, indexesBuf, dst)
 	if len(indexes) == 0 {
 		if out == nil {
 			if cap(dst) >= len(reads) {
@@ -382,17 +420,16 @@ func (a *App) readPermissionFactsInto(ctx context.Context, reads []PermissionRea
 		cache.putBatch(reads, indexes, fresh, now.Add(cache.ttl), generation)
 		return fresh
 	}
-	var missStack [permissionFactsInlineLimit]PermissionRead
 	var misses []PermissionRead
-	if len(indexes) <= len(missStack) {
-		misses = missStack[:len(indexes)]
+	if cap(missReadsDst) >= len(indexes) {
+		misses = missReadsDst[:len(indexes)]
 	} else {
 		misses = make([]PermissionRead, len(indexes))
 	}
 	for j, i := range indexes {
 		misses[j] = reads[i]
 	}
-	fresh := readBatch(misses, dst)
+	fresh := readBatch(misses, missResultsDst)
 	if len(fresh) != len(misses) {
 		return nil
 	}

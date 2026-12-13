@@ -33,6 +33,12 @@ type Store struct {
 	// permissionResultSlices reuses cleared cap-8 aligned result slices for
 	// callers passing a reusable dst buffer, bounded to sendPermissionCohortMaxActive.
 	permissionResultSlices [][]PermissionMetadataReadResult
+	// permissionMembers reuses cleared cohort members and their buffered wakeup
+	// channels, bounded to 2*sendPermissionCohortMaxActive and drained on Close.
+	permissionMembers []*sendPermissionCohortMember
+	// permissionCohortPool reuses cleared cohort headers and their buffered seal
+	// channels, bounded to sendPermissionCohortMaxActive and drained on Close.
+	permissionCohortPool []*sendPermissionCohort
 	// permissionExecTimerMu is a leaf mutex protecting permissionExecTimers and
 	// permissionExecTimersClosed. It is strictly ordered below both
 	// permissionCohortMu and cohortExecContext.mu and never acquires another lock.
