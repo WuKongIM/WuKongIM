@@ -109,6 +109,7 @@ type App struct {
 	eventNotificationSlots chan struct{}
 	threadSummaries        ThreadSummaryStore
 	threadRoots            *threadRootCache
+	memberListIDs          *memberListIDCache
 	permissions            PermissionStore
 	// permissionBatch performs one authoritative, batch-scoped metadata read
 	// including mandatory policies regardless of the auxiliary cache TTL.
@@ -167,6 +168,7 @@ func New(opts Options) *App {
 		eventNotificationSlots:  make(chan struct{}, 4),
 		threadSummaries:         opts.ThreadSummaries,
 		threadRoots:             newThreadRootCache(),
+		memberListIDs:           newMemberListIDCache(),
 		permissions:             permissions,
 		permissionBatch:         permissionBatch,
 		permissionAuthority:     opts.PermissionStore,
