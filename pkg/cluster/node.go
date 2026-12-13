@@ -489,17 +489,27 @@ func (n *Node) RouteKeysPartial(keys []string) ([]RouteKeyResult, error) {
 // RouteAuthoritiesPartial routes keys using one installed route snapshot and
 // preserves aligned key-specific failures without cloning placement fields.
 func (n *Node) RouteAuthoritiesPartial(keys []string) ([]RouteAuthorityResult, error) {
+	return n.RouteAuthoritiesPartialInto(keys, nil)
+}
+
+// RouteAuthoritiesPartialInto routes keys using one installed route snapshot
+// into dst when its capacity suffices, preserving aligned failures and local
+// authority epochs without cloning placement fields.
+func (n *Node) RouteAuthoritiesPartialInto(keys []string, dst []RouteAuthorityResult) ([]RouteAuthorityResult, error) {
 	if err := n.ensureForeground(); err != nil {
 		return nil, err
 	}
 	if len(keys) == 0 {
-		return nil, nil
+		if dst == nil {
+			return nil, nil
+		}
+		return dst[:0], nil
 	}
 	view := n.loadRouteAuthorityReadView()
 	if view == nil || view.table == nil {
 		return nil, mapRouteError(routing.ErrRouteNotReady)
 	}
-	results, err := view.table.RouteAuthoritiesPartial(keys)
+	results, err := view.table.RouteAuthoritiesPartialInto(keys, dst)
 	if err != nil {
 		return nil, mapRouteError(err)
 	}

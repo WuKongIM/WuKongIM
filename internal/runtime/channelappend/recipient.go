@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/WuKongIM/WuKongIM/internal/contracts/onlinedelivery"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
@@ -73,11 +74,113 @@ type recipientDispatchScratch struct {
 	authorityRecipient        []bool
 	recipientAuthorityIndexes []int
 	normalizedRecipients      []Recipient
+	authorityResults          []RecipientAuthorityResult
 	groups                    []recipientAuthorityGroup
 	deliveryOrder             []int
 	authorityGroupIndexes     []int
 	recipientGroupIndexes     []int
 	firstGroupByHashSlot      [256]uint32
+}
+
+const (
+	maxPooledRecipientDispatchScratchCap = 4096
+	linearRecipientAuthorityUIDLimit     = 16
+	linearRecipientGroupScanLimit        = 8
+)
+
+var recipientDispatchScratchPool = sync.Pool{
+	New: func() any {
+		return &recipientDispatchScratch{}
+	},
+}
+
+func acquireRecipientDispatchScratch() *recipientDispatchScratch {
+	return recipientDispatchScratchPool.Get().(*recipientDispatchScratch)
+}
+
+func releaseRecipientDispatchScratch(s *recipientDispatchScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.authorityUIDs)
+	clear(s.normalizedRecipients)
+	clear(s.authorityResults)
+	clear(s.groups)
+	if cap(s.authorityUIDs) > maxPooledRecipientDispatchScratchCap {
+		s.authorityUIDs = nil
+	} else {
+		s.authorityUIDs = s.authorityUIDs[:0]
+	}
+	if cap(s.authorityRecipient) > maxPooledRecipientDispatchScratchCap {
+		s.authorityRecipient = nil
+	} else {
+		s.authorityRecipient = s.authorityRecipient[:0]
+	}
+	if cap(s.recipientAuthorityIndexes) > maxPooledRecipientDispatchScratchCap {
+		s.recipientAuthorityIndexes = nil
+	} else {
+		s.recipientAuthorityIndexes = s.recipientAuthorityIndexes[:0]
+	}
+	if cap(s.normalizedRecipients) > maxPooledRecipientDispatchScratchCap {
+		s.normalizedRecipients = nil
+	} else {
+		s.normalizedRecipients = s.normalizedRecipients[:0]
+	}
+	if cap(s.authorityResults) > maxPooledRecipientDispatchScratchCap {
+		s.authorityResults = nil
+	} else {
+		s.authorityResults = s.authorityResults[:0]
+	}
+	if cap(s.groups) > maxPooledRecipientDispatchScratchCap {
+		s.groups = nil
+	} else {
+		s.groups = s.groups[:0]
+	}
+	if cap(s.deliveryOrder) > maxPooledRecipientDispatchScratchCap {
+		s.deliveryOrder = nil
+	} else {
+		s.deliveryOrder = s.deliveryOrder[:0]
+	}
+	if cap(s.authorityGroupIndexes) > maxPooledRecipientDispatchScratchCap {
+		s.authorityGroupIndexes = nil
+	} else {
+		s.authorityGroupIndexes = s.authorityGroupIndexes[:0]
+	}
+	if cap(s.recipientGroupIndexes) > maxPooledRecipientDispatchScratchCap {
+		s.recipientGroupIndexes = nil
+	} else {
+		s.recipientGroupIndexes = s.recipientGroupIndexes[:0]
+	}
+	if len(s.seen) > maxPooledRecipientDispatchScratchCap {
+		s.seen = nil
+	} else if s.seen != nil {
+		clear(s.seen)
+	}
+	recipientDispatchScratchPool.Put(s)
+}
+
+type smallRecipientDispatchScratch struct {
+	uids    [2]string
+	results [2]RecipientAuthorityResult
+}
+
+var smallRecipientDispatchScratchPool = sync.Pool{
+	New: func() any {
+		return &smallRecipientDispatchScratch{}
+	},
+}
+
+func acquireSmallRecipientDispatchScratch() *smallRecipientDispatchScratch {
+	return smallRecipientDispatchScratchPool.Get().(*smallRecipientDispatchScratch)
+}
+
+func releaseSmallRecipientDispatchScratch(s *smallRecipientDispatchScratch) {
+	if s == nil {
+		return
+	}
+	s.uids = [2]string{}
+	s.results = [2]RecipientAuthorityResult{}
+	smallRecipientDispatchScratchPool.Put(s)
 }
 
 type recipientAuthorityGroup struct {
@@ -130,7 +233,8 @@ func dispatchRecipientsForTarget(ctx context.Context, mode onlinedelivery.Mode, 
 		if err != nil {
 			return recipientDispatchResult{}, withPostCommitFailureDetail(err, PostCommitFailureDetail{Phase: "person_channel_decode"})
 		}
-		_, dispatchErr := dispatchRecipientSetResultForMode(ctx, mode, event, []Recipient{{UID: left}, {UID: right}}, ports)
+		personRecipients := [2]Recipient{{UID: left}, {UID: right}}
+		_, dispatchErr := dispatchSmallRecipientSetForMode(ctx, mode, event, personRecipients[:], ports)
 		return recipientDispatchResult{}, dispatchErr
 	}
 	if event.ChannelType == channelTypeThread {
@@ -143,7 +247,8 @@ func dispatchRecipientsForTarget(ctx context.Context, mode onlinedelivery.Mode, 
 			if decErr != nil {
 				return recipientDispatchResult{}, withPostCommitFailureDetail(decErr, PostCommitFailureDetail{Phase: "person_channel_decode"})
 			}
-			_, dispatchErr := dispatchRecipientSetResultForMode(ctx, mode, event, []Recipient{{UID: left}, {UID: right}}, ports)
+			personRecipients := [2]Recipient{{UID: left}, {UID: right}}
+			_, dispatchErr := dispatchSmallRecipientSetForMode(ctx, mode, event, personRecipients[:], ports)
 			return recipientDispatchResult{}, dispatchErr
 		}
 		if parsed.ParentChannelType == channelTypeAgentGroup {
@@ -177,7 +282,8 @@ func dispatchSubscriberPagesForChannel(ctx context.Context, mode onlinedelivery.
 	pageSize := boundedPositive(ports.subscriberPageSize, defaultSubscriberScanPageSize)
 	cursor := ""
 	var result recipientDispatchResult
-	var scratch recipientDispatchScratch
+	scratch := acquireRecipientDispatchScratch()
+	defer releaseRecipientDispatchScratch(scratch)
 	for {
 		previousCursor := cursor
 		if err := contextErr(ctx); err != nil {
@@ -197,7 +303,7 @@ func dispatchSubscriberPagesForChannel(ctx context.Context, mode onlinedelivery.
 				RecipientCount: len(page.Recipients),
 			})
 		}
-		_, dispatchErr := dispatchRecipientSetResultForModeWithScratch(ctx, mode, event, page.Recipients, ports, &scratch)
+		_, dispatchErr := dispatchRecipientSetResultForModeWithScratch(ctx, mode, event, page.Recipients, ports, scratch)
 		if dispatchErr != nil {
 			return result, dispatchErr
 		}
@@ -266,8 +372,164 @@ func dispatchRecipientSetResult(ctx context.Context, event CommittedEnvelope, re
 }
 
 func dispatchRecipientSetResultForMode(ctx context.Context, mode onlinedelivery.Mode, event CommittedEnvelope, recipients []Recipient, ports commitPorts) (recipientSetDispatchResult, error) {
-	var scratch recipientDispatchScratch
-	return dispatchRecipientSetResultForModeWithScratch(ctx, mode, event, recipients, ports, &scratch)
+	if len(recipients) == 0 || ports.deliveryEnqueuer == nil {
+		return recipientSetDispatchResult{}, nil
+	}
+	if len(recipients) <= 2 {
+		return dispatchSmallRecipientSetForMode(ctx, mode, event, recipients, ports)
+	}
+	scratch := acquireRecipientDispatchScratch()
+	defer releaseRecipientDispatchScratch(scratch)
+	return dispatchRecipientSetResultForModeWithScratch(ctx, mode, event, recipients, ports, scratch)
+}
+
+// dispatchSmallRecipientSetForMode handles 1- and 2-recipient dispatches (such
+// as person chats) without acquiring or clearing the 11.5 KiB multi-recipient
+// scratch table, preserving identical normalization, deduplication, validation,
+// batching, and ownership semantics.
+func dispatchSmallRecipientSetForMode(
+	ctx context.Context,
+	mode onlinedelivery.Mode,
+	event CommittedEnvelope,
+	recipients []Recipient,
+	ports commitPorts,
+) (recipientSetDispatchResult, error) {
+	enqueuer := ports.deliveryEnqueuer
+	if len(recipients) == 0 || enqueuer == nil {
+		return recipientSetDispatchResult{}, nil
+	}
+	var norm [2]Recipient
+	normCount := 0
+	for _, recipient := range recipients {
+		uid := strings.TrimSpace(recipient.UID)
+		if uid == "" {
+			continue
+		}
+		recipient.UID = uid
+		norm[normCount] = recipient
+		normCount++
+	}
+	if normCount == 0 {
+		return recipientSetDispatchResult{}, nil
+	}
+	if ports.recipientAuthorityResolver == nil {
+		return recipientSetDispatchResult{}, withPostCommitFailureDetail(
+			errors.New("channelappend: recipient authority resolver required"),
+			PostCommitFailureDetail{Phase: "recipient_route_resolve"},
+		)
+	}
+
+	scratch := acquireSmallRecipientDispatchScratch()
+	defer releaseSmallRecipientDispatchScratch(scratch)
+
+	uidCount := 1
+	scratch.uids[0] = norm[0].UID
+	secondAuthIdx := 0
+	if normCount == 2 && norm[1].UID != norm[0].UID {
+		scratch.uids[1] = norm[1].UID
+		uidCount = 2
+		secondAuthIdx = 1
+	}
+
+	results, resolveErr := resolveRecipientAuthorityTargetsInto(
+		ctx,
+		ports.recipientAuthorityResolver,
+		scratch.uids[:uidCount],
+		scratch.results[:0],
+	)
+	if resolveErr != nil {
+		return recipientSetDispatchResult{}, withPostCommitFailureDetail(resolveErr, PostCommitFailureDetail{
+			Phase:          "recipient_route_resolve",
+			UID:            norm[0].UID,
+			UIDCount:       uidCount,
+			RecipientCount: normCount,
+		})
+	}
+	if len(results) != uidCount {
+		return recipientSetDispatchResult{}, fmt.Errorf("channelappend: aligned recipient authority result count %d does not match UID count %d: %w", len(results), uidCount, ErrRouteNotReady)
+	}
+
+	for i := 0; i < normCount; i++ {
+		authIdx := 0
+		if i == 1 {
+			authIdx = secondAuthIdx
+		}
+		res := results[authIdx]
+		if res.Err != nil {
+			return recipientSetDispatchResult{}, withPostCommitFailureDetail(res.Err, PostCommitFailureDetail{
+				Phase:          "recipient_route_resolve",
+				UID:            norm[0].UID,
+				UIDCount:       uidCount,
+				RecipientCount: normCount,
+			})
+		}
+		if err := res.Target.Validate(); err != nil {
+			detail := postCommitTargetDetail(res.Target)
+			detail.Phase = "recipient_target_validate"
+			detail.UID = norm[i].UID
+			detail.UIDCount = uidCount
+			detail.RecipientCount = normCount
+			return recipientSetDispatchResult{}, withPostCommitFailureDetail(ErrRouteNotReady, detail)
+		}
+	}
+
+	batchSize := boundedPositive(ports.recipientBatchSize, defaultRecipientBatchSize)
+	recipientStorage := make([]Recipient, normCount)
+	copy(recipientStorage, norm[:normCount])
+
+	target0 := results[0].Target
+	sameTarget := normCount == 1 || secondAuthIdx == 0 || results[secondAuthIdx].Target == target0
+
+	if batchSize >= normCount {
+		var targets []onlinedelivery.RecipientTargetBatch
+		if sameTarget {
+			targets = make([]onlinedelivery.RecipientTargetBatch, 1)
+			targets[0] = onlinedelivery.RecipientTargetBatch{
+				Target:     target0,
+				Recipients: recipientStorage[:normCount:normCount],
+			}
+		} else {
+			targets = make([]onlinedelivery.RecipientTargetBatch, 2)
+			targets[0] = onlinedelivery.RecipientTargetBatch{
+				Target:     target0,
+				Recipients: recipientStorage[0:1:1],
+			}
+			targets[1] = onlinedelivery.RecipientTargetBatch{
+				Target:     results[1].Target,
+				Recipients: recipientStorage[1:2:2],
+			}
+		}
+		plan := onlinedelivery.RecipientDeliveryPlan{
+			Mode:    mode,
+			Event:   event,
+			Targets: targets,
+		}
+		if err := enqueuer.EnqueueRecipientDeliveryPlan(ctx, plan); err != nil {
+			detail := postCommitTargetDetail(target0)
+			detail.Phase = "recipient_dispatch"
+			detail.UID = norm[0].UID
+			detail.RecipientCount = normCount
+			detail.DispatchTargetCount = len(targets)
+			detail.DispatchBatchSize = normCount
+			return recipientSetDispatchResult{}, withPostCommitFailureDetail(err, detail)
+		}
+		return recipientSetDispatchResult{}, nil
+	}
+
+	var groups [2]recipientAuthorityGroup
+	var order [2]int
+	orderLen := 1
+	if sameTarget {
+		groups[0] = recipientAuthorityGroup{target: target0, recipientCount: normCount, recipients: recipientStorage, deliverySeen: true}
+		order[0] = 0
+	} else {
+		groups[0] = recipientAuthorityGroup{target: target0, recipientCount: 1, recipients: recipientStorage[0:1:1], deliverySeen: true}
+		groups[1] = recipientAuthorityGroup{target: results[1].Target, recipientCount: 1, recipients: recipientStorage[1:2:2], deliverySeen: true}
+		order[0] = 0
+		order[1] = 1
+		orderLen = 2
+	}
+	return recipientSetDispatchResult{}, dispatchRecipientPlans(ctx, mode, event, groups[:orderLen], order[:orderLen], batchSize, enqueuer)
 }
 
 func dispatchRecipientSetResultForModeWithScratch(ctx context.Context, mode onlinedelivery.Mode, event CommittedEnvelope, recipients []Recipient, ports commitPorts, scratch *recipientDispatchScratch) (recipientSetDispatchResult, error) {
@@ -287,7 +549,14 @@ func dispatchRecipientSetResultForModeWithScratch(ctx context.Context, mode onli
 		groupErr   error
 	)
 	if ports.recipientAuthorityResolver != nil {
-		results, resolveErr = resolveRecipientAuthorityTargets(ctx, ports.recipientAuthorityResolver, normalized.authorityUIDs)
+		var dst []RecipientAuthorityResult
+		if scratch != nil {
+			dst = scratch.authorityResults[:0]
+		}
+		results, resolveErr = resolveRecipientAuthorityTargetsInto(ctx, ports.recipientAuthorityResolver, normalized.authorityUIDs, dst)
+		if scratch != nil && results != nil {
+			scratch.authorityResults = results
+		}
 		if resolveErr == nil {
 			grouping, groupErr = groupRecipientAuthoritiesWithScratch(normalized, results, scratch)
 		}
@@ -318,6 +587,27 @@ func dispatchRecipientDelivery(ctx context.Context, mode onlinedelivery.Mode, ev
 	return dispatchRecipientPlans(ctx, mode, event, grouping.groups, grouping.deliveryOrder, batchSize, enqueuer)
 }
 
+func countRecipientPlanTargetBatches(groups []recipientAuthorityGroup, order []int, batchSize int) int {
+	total := 0
+	remaining := batchSize
+	for _, groupIndex := range order {
+		left := len(groups[groupIndex].recipients)
+		for left > 0 {
+			if remaining == 0 {
+				remaining = batchSize
+			}
+			n := remaining
+			if n > left {
+				n = left
+			}
+			total++
+			left -= n
+			remaining -= n
+		}
+	}
+	return total
+}
+
 func dispatchRecipientPlans(
 	ctx context.Context,
 	mode onlinedelivery.Mode,
@@ -327,12 +617,25 @@ func dispatchRecipientPlans(
 	batchSize int,
 	enqueuer OnlineDeliveryEnqueuer,
 ) error {
-	planTargetCapacity := min(batchSize, len(order))
-	plan := onlinedelivery.RecipientDeliveryPlan{Mode: mode, Event: event}
+	totalTargetBatches := countRecipientPlanTargetBatches(groups, order, batchSize)
+	if totalTargetBatches == 0 {
+		return nil
+	}
+	// Allocate one exact-sized backing slice for every plan target window and
+	// hand each enqueued plan a capacity-limited subslice so sibling plans
+	// remain isolated without over-allocating per flushed plan.
+	allTargets := make([]onlinedelivery.RecipientTargetBatch, 0, totalTargetBatches)
+	planStart := 0
 	flush := func() error {
-		if plan.RecipientCount() == 0 {
+		if len(allTargets) == planStart {
 			return nil
 		}
+		plan := onlinedelivery.RecipientDeliveryPlan{
+			Mode:    mode,
+			Event:   event,
+			Targets: allTargets[planStart:len(allTargets):len(allTargets)],
+		}
+		planStart = len(allTargets)
 		if err := enqueuer.EnqueueRecipientDeliveryPlan(ctx, plan); err != nil {
 			target := plan.Targets[0].Target
 			detail := postCommitTargetDetail(target)
@@ -343,7 +646,6 @@ func dispatchRecipientPlans(
 			detail.DispatchBatchSize = plan.RecipientCount()
 			return withPostCommitFailureDetail(err, detail)
 		}
-		plan.Targets = nil
 		return nil
 	}
 
@@ -363,10 +665,7 @@ func dispatchRecipientPlans(
 			if n > len(recipients) {
 				n = len(recipients)
 			}
-			if plan.Targets == nil {
-				plan.Targets = make([]onlinedelivery.RecipientTargetBatch, 0, planTargetCapacity)
-			}
-			plan.Targets = append(plan.Targets, onlinedelivery.RecipientTargetBatch{
+			allTargets = append(allTargets, onlinedelivery.RecipientTargetBatch{
 				Target: target,
 				// Grouping already owns this normalized recipient storage. A
 				// capacity-limited view can transfer to the async plan without
@@ -406,6 +705,7 @@ func normalizeRecipientsForAuthorityResolutionWithScratch(recipients []Recipient
 	}
 	copyRecipients := false
 	var seen map[string]int
+	useLinearUIDScan := len(recipients) <= linearRecipientAuthorityUIDLimit
 	if len(recipients) > inlineRecipientAuthorityUIDLimit {
 		if scratch.seen == nil {
 			scratch.seen = make(map[string]int, len(recipients))
@@ -413,7 +713,7 @@ func normalizeRecipientsForAuthorityResolutionWithScratch(recipients []Recipient
 			clear(scratch.seen)
 		}
 		seen = scratch.seen
-	} else {
+	} else if !useLinearUIDScan {
 		clear(scratch.inlineUIDs.positions[:])
 	}
 	for recipientIndex, recipient := range recipients {
@@ -447,6 +747,14 @@ func normalizeRecipientsForAuthorityResolutionWithScratch(recipients []Recipient
 		)
 		if seen != nil {
 			authorityIndex, ok = seen[uid]
+		} else if useLinearUIDScan {
+			for idx, existing := range set.authorityUIDs {
+				if existing == uid {
+					authorityIndex = idx
+					ok = true
+					break
+				}
+			}
 		} else {
 			authorityIndex, ok = scratch.inlineUIDs.lookupOrInsert(uid, set.authorityUIDs, len(set.authorityUIDs))
 		}
@@ -477,6 +785,20 @@ func normalizeRecipientsForAuthorityResolutionWithScratch(recipients []Recipient
 }
 
 func resolveRecipientAuthorityTargets(ctx context.Context, resolver RecipientAuthorityResolver, uids []string) ([]RecipientAuthorityResult, error) {
+	return resolveRecipientAuthorityTargetsInto(ctx, resolver, uids, nil)
+}
+
+func resolveRecipientAuthorityTargetsInto(ctx context.Context, resolver RecipientAuthorityResolver, uids []string, dst []RecipientAuthorityResult) ([]RecipientAuthorityResult, error) {
+	if intoResolver, ok := resolver.(BatchRecipientAuthorityResolverInto); ok {
+		results, err := intoResolver.ResolveRecipientAuthoritiesInto(ctx, uids, dst)
+		if err != nil {
+			return nil, err
+		}
+		if len(results) != len(uids) {
+			return nil, fmt.Errorf("channelappend: aligned recipient authority result count %d does not match UID count %d: %w", len(results), len(uids), ErrRouteNotReady)
+		}
+		return results, nil
+	}
 	if batchResolver, ok := resolver.(BatchRecipientAuthorityResolver); ok {
 		results, err := batchResolver.ResolveRecipientAuthorities(ctx, uids)
 		if err != nil {
@@ -487,14 +809,19 @@ func resolveRecipientAuthorityTargets(ctx context.Context, resolver RecipientAut
 		}
 		return results, nil
 	}
-	results := make([]RecipientAuthorityResult, len(uids))
+	var results []RecipientAuthorityResult
+	if cap(dst) >= len(uids) {
+		results = dst[:len(uids)]
+	} else {
+		results = make([]RecipientAuthorityResult, len(uids))
+	}
 	for index, uid := range uids {
 		target, err := resolver.ResolveRecipientAuthority(ctx, uid)
 		if err != nil {
-			results[index].Err = err
+			results[index] = RecipientAuthorityResult{Err: err}
 			continue
 		}
-		results[index].Target = target
+		results[index] = RecipientAuthorityResult{Target: target}
 	}
 	return results, nil
 }
@@ -523,8 +850,12 @@ func groupRecipientAuthoritiesWithScratch(set normalizedRecipientAuthoritySet, r
 	// The default physical hash-slot table is 256 entries. The fixed first-group
 	// index removes a target-keyed map from the hot path while the exact-target
 	// scan preserves semantics for custom slot counts and transition collisions.
-	clear(scratch.firstGroupByHashSlot[:])
-	firstGroupByHashSlot := &scratch.firstGroupByHashSlot
+	useLinearGroupScan := len(results) <= linearRecipientGroupScanLimit
+	var firstGroupByHashSlot *[256]uint32
+	if !useLinearGroupScan {
+		clear(scratch.firstGroupByHashSlot[:])
+		firstGroupByHashSlot = &scratch.firstGroupByHashSlot
+	}
 	if cap(scratch.authorityGroupIndexes) < len(results) {
 		scratch.authorityGroupIndexes = make([]int, len(results))
 	} else {
@@ -535,6 +866,16 @@ func groupRecipientAuthoritiesWithScratch(set normalizedRecipientAuthoritySet, r
 		authorityGroupIndexes[index] = -1
 	}
 	ensureGroup := func(target RecipientAuthorityTarget) int {
+		if useLinearGroupScan {
+			for index := range grouping.groups {
+				if grouping.groups[index].target == target {
+					return index
+				}
+			}
+			index := len(grouping.groups)
+			grouping.groups = append(grouping.groups, recipientAuthorityGroup{target: target})
+			return index
+		}
 		hashSlot := int(target.HashSlot)
 		if hashSlot < len(firstGroupByHashSlot) {
 			if position := firstGroupByHashSlot[hashSlot]; position != 0 {
@@ -623,6 +964,9 @@ func groupRecipientAuthoritiesWithScratch(set normalizedRecipientAuthoritySet, r
 }
 
 func recipientAuthorityGroupCapacity(results []RecipientAuthorityResult) int {
+	if len(results) <= linearRecipientGroupScanLimit {
+		return len(results)
+	}
 	var occupiedPhysicalSlots [256]bool
 	capacity := 0
 	for _, result := range results {

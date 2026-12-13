@@ -887,6 +887,7 @@ func (w *channelWriter) retryPostCommit() {
 }
 
 func (w *channelWriter) applyCommitCompletion(event commitCompletedEvent) {
+	defer event.release()
 	w.mu.Lock()
 	backlogBefore := w.state.commitBacklog()
 	if !w.state.matchesCommitCompletion(event.seq, event.attempt) {
@@ -922,14 +923,13 @@ func (w *channelWriter) applyCommitCompletion(event commitCompletedEvent) {
 	observeEffect(w.ports.append.observer, EffectObservation{
 		Stage: effectStagePostCommit, Result: result, Items: len(event.items), Duration: event.duration,
 	})
-	failures := append([]commitCompletedItem(nil), event.failures...)
+	for _, item := range event.failures {
+		observePostCommitFailure(w.ports.append.observer, postCommitFailureFromItem(event, item))
+	}
 	for _, item := range event.items {
 		if item.err != nil {
-			failures = append(failures, item)
+			observePostCommitFailure(w.ports.append.observer, postCommitFailureFromItem(event, item))
 		}
-	}
-	for _, item := range failures {
-		observePostCommitFailure(w.ports.append.observer, postCommitFailureFromItem(event, item))
 	}
 }
 

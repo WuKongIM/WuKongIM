@@ -3,8 +3,10 @@ package channelappend
 import (
 	"context"
 	"fmt"
-	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
+	"sync"
 	"time"
+
+	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 )
 
 type commitPorts struct {
@@ -39,18 +41,66 @@ type commitEffect struct {
 	subscriberCache subscriberCache
 }
 
+type commitCompletedItemsBuf struct {
+	items []commitCompletedItem
+}
+
+const maxPooledCommitCompletedItemsCap = 128
+
+var commitCompletedItemsPool = sync.Pool{
+	New: func() any {
+		return &commitCompletedItemsBuf{}
+	},
+}
+
+func acquireCommitCompletionBuf(needed int) *commitCompletedItemsBuf {
+	if needed <= 0 || needed > maxPooledCommitCompletedItemsCap {
+		return nil
+	}
+	buf := commitCompletedItemsPool.Get().(*commitCompletedItemsBuf)
+	if cap(buf.items) < needed {
+		buf.items = make([]commitCompletedItem, 0, needed)
+	} else {
+		buf.items = buf.items[:0]
+	}
+	return buf
+}
+
+func releaseCommitCompletionBuf(buf *commitCompletedItemsBuf) {
+	if buf == nil {
+		return
+	}
+	if cap(buf.items) > maxPooledCommitCompletedItemsCap {
+		buf.items = nil
+		return
+	}
+	clear(buf.items)
+	buf.items = buf.items[:0]
+	commitCompletedItemsPool.Put(buf)
+}
+
 type commitCompletedEvent struct {
 	key      string
 	seq      uint64
 	attempt  int
 	duration time.Duration
 	items    []commitCompletedItem
+	itemsBuf *commitCompletedItemsBuf
 	// committed aliases the immutable effect records and carries exact
 	// reservation ownership into completion validation without another copy.
 	committed []committedPostCommit
 	// failures contains observation-only side-effect failures that must not change item completion.
 	failures        []commitCompletedItem
 	subscriberCache subscriberCache
+}
+
+func (e *commitCompletedEvent) release() {
+	if e == nil || e.itemsBuf == nil {
+		return
+	}
+	releaseCommitCompletionBuf(e.itemsBuf)
+	e.itemsBuf = nil
+	e.items = nil
 }
 
 type commitCompletedItem struct {
@@ -62,13 +112,20 @@ type commitCompletedItem struct {
 }
 
 func (e commitEffect) run(runtimeCtx context.Context, ports commitPorts) commitCompletedEvent {
+	var items []commitCompletedItem
+	buf := acquireCommitCompletionBuf(len(e.events))
+	if buf != nil {
+		items = buf.items[:0]
+	} else if len(e.events) > 0 {
+		items = make([]commitCompletedItem, 0, len(e.events))
+	}
 	completion := commitCompletedEvent{
 		key:             e.key,
 		seq:             e.seq,
 		attempt:         e.attempt,
-		items:           make([]commitCompletedItem, 0, len(e.events)),
+		items:           items,
+		itemsBuf:        buf,
 		committed:       e.events,
-		failures:        make([]commitCompletedItem, 0, len(e.events)),
 		subscriberCache: e.subscriberCache,
 	}
 	cache := e.subscriberCache
@@ -94,6 +151,9 @@ func (e commitEffect) run(runtimeCtx context.Context, ports commitPorts) commitC
 		cache = dispatch.subscriberCache
 		completion.subscriberCache = cache
 		completion.items = append(completion.items, commitCompletedItem{event: event, checkpointSeq: event.MessageSeq})
+	}
+	if buf != nil {
+		buf.items = completion.items
 	}
 	return completion
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/internal/runtime/channelappend"
@@ -20,6 +21,52 @@ type recipientAuthorityBatchNode interface {
 
 type recipientAuthorityPartialBatchNode interface {
 	RouteAuthoritiesPartial([]string) ([]pkgcluster.RouteAuthorityResult, error)
+}
+
+type recipientAuthorityPartialBatchIntoNode interface {
+	RouteAuthoritiesPartialInto([]string, []pkgcluster.RouteAuthorityResult) ([]pkgcluster.RouteAuthorityResult, error)
+}
+
+const maxPooledRouteAuthorityScratchCap = 4096
+
+type routeAuthorityScratch struct {
+	items []pkgcluster.RouteAuthorityResult
+}
+
+var recipientAuthorityRouteScratchPool = sync.Pool{
+	New: func() any {
+		return &routeAuthorityScratch{}
+	},
+}
+
+func acquireRouteAuthorityScratch() *routeAuthorityScratch {
+	return recipientAuthorityRouteScratchPool.Get().(*routeAuthorityScratch)
+}
+
+func releaseRouteAuthorityScratch(s *routeAuthorityScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.items) > maxPooledRouteAuthorityScratchCap {
+		s.items = nil
+		return
+	}
+	clear(s.items)
+	s.items = s.items[:0]
+	recipientAuthorityRouteScratchPool.Put(s)
+}
+
+func resizeRecipientAuthorityResults(dst []channelappend.RecipientAuthorityResult, n int) []channelappend.RecipientAuthorityResult {
+	if n == 0 {
+		if dst == nil {
+			return nil
+		}
+		return dst[:0]
+	}
+	if cap(dst) >= n {
+		return dst[:n]
+	}
+	return make([]channelappend.RecipientAuthorityResult, n)
 }
 
 type recipientAuthorityBatchRouteNode interface {
@@ -71,6 +118,8 @@ type RecipientAuthorityResolver struct {
 }
 
 var _ channelappend.RecipientAuthorityResolver = (*RecipientAuthorityResolver)(nil)
+var _ channelappend.BatchRecipientAuthorityResolver = (*RecipientAuthorityResolver)(nil)
+var _ channelappend.BatchRecipientAuthorityResolverInto = (*RecipientAuthorityResolver)(nil)
 
 // NewRecipientAuthorityResolver returns a cluster-backed resolver when node
 // exposes the minimum single-key route capability; unsupported nodes return nil.
@@ -101,25 +150,77 @@ func (r *RecipientAuthorityResolver) ResolveRecipientAuthority(ctx context.Conte
 
 // ResolveRecipientAuthorities resolves an aligned UID batch while preferring
 // the lightest cluster capability exposed by the concrete node.
-func (r *RecipientAuthorityResolver) ResolveRecipientAuthorities(ctx context.Context, uids []string) (resolved []channelappend.RecipientAuthorityResult, resolveErr error) {
-	var started time.Time
+func (r *RecipientAuthorityResolver) ResolveRecipientAuthorities(ctx context.Context, uids []string) ([]channelappend.RecipientAuthorityResult, error) {
+	return r.ResolveRecipientAuthoritiesInto(ctx, uids, nil)
+}
+
+// ResolveRecipientAuthoritiesInto resolves an aligned UID batch into dst when
+// its capacity suffices, reusing pooled route scratch buffers on the hot path.
+func (r *RecipientAuthorityResolver) ResolveRecipientAuthoritiesInto(
+	ctx context.Context,
+	uids []string,
+	dst []channelappend.RecipientAuthorityResult,
+) ([]channelappend.RecipientAuthorityResult, error) {
 	if r != nil && r.observer != nil {
-		started = time.Now()
-		defer func() {
-			r.observer.ObserveRecipientAuthorityResolve(RecipientAuthorityResolveObservation{
-				Result:   recipientAuthorityResolveResult(resolved, resolveErr),
-				Items:    len(uids),
-				Targets:  recipientAuthorityResolveTargetCount(resolved),
-				Duration: time.Since(started),
-			})
-		}()
+		started := time.Now()
+		resolved, resolveErr := r.resolveRecipientAuthoritiesInto(ctx, uids, dst)
+		r.observer.ObserveRecipientAuthorityResolve(RecipientAuthorityResolveObservation{
+			Result:   recipientAuthorityResolveResult(resolved, resolveErr),
+			Items:    len(uids),
+			Targets:  recipientAuthorityResolveTargetCount(resolved),
+			Duration: time.Since(started),
+		})
+		return resolved, resolveErr
 	}
+	return r.resolveRecipientAuthoritiesInto(ctx, uids, dst)
+}
+
+func (r *RecipientAuthorityResolver) resolveRecipientAuthoritiesInto(
+	ctx context.Context,
+	uids []string,
+	dst []channelappend.RecipientAuthorityResult,
+) ([]channelappend.RecipientAuthorityResult, error) {
 	ctx, err := recipientAuthorityContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if r == nil || r.node == nil {
 		return nil, channelappend.ErrRouteNotReady
+	}
+	if len(uids) == 0 {
+		if dst == nil {
+			return []channelappend.RecipientAuthorityResult{}, nil
+		}
+		return dst[:0], nil
+	}
+	if authorityNode, ok := r.node.(recipientAuthorityPartialBatchIntoNode); ok {
+		scratch := acquireRouteAuthorityScratch()
+		authorities, err := authorityNode.RouteAuthoritiesPartialInto(uids, scratch.items[:0])
+		if err != nil {
+			scratch.items = authorities
+			releaseRouteAuthorityScratch(scratch)
+			return nil, fmt.Errorf("recipient route authorities partial uidCount=%d sampleUID=%q: %w", len(uids), firstRecipientUIDForRouteLog(uids), mapRecipientAuthorityRouteError(err))
+		}
+		scratch.items = authorities
+		if len(authorities) != len(uids) {
+			releaseRouteAuthorityScratch(scratch)
+			return nil, fmt.Errorf("recipient route authorities partial returned %d routes for %d uids sampleUID=%q: %w", len(authorities), len(uids), firstRecipientUIDForRouteLog(uids), channelappend.ErrRouteNotReady)
+		}
+		results := resizeRecipientAuthorityResults(dst, len(uids))
+		for i, result := range authorities {
+			if result.Err != nil {
+				results[i] = channelappend.RecipientAuthorityResult{Err: mapRecipientAuthorityRouteError(result.Err)}
+				continue
+			}
+			target, err := recipientAuthorityTargetFromAuthority(result.Authority)
+			if err != nil {
+				results[i] = channelappend.RecipientAuthorityResult{Err: err}
+				continue
+			}
+			results[i] = channelappend.RecipientAuthorityResult{Target: target}
+		}
+		releaseRouteAuthorityScratch(scratch)
+		return results, nil
 	}
 	if authorityNode, ok := r.node.(recipientAuthorityPartialBatchNode); ok {
 		authorities, err := authorityNode.RouteAuthoritiesPartial(uids)
@@ -129,18 +230,18 @@ func (r *RecipientAuthorityResolver) ResolveRecipientAuthorities(ctx context.Con
 		if len(authorities) != len(uids) {
 			return nil, fmt.Errorf("recipient route authorities partial returned %d routes for %d uids sampleUID=%q: %w", len(authorities), len(uids), firstRecipientUIDForRouteLog(uids), channelappend.ErrRouteNotReady)
 		}
-		results := make([]channelappend.RecipientAuthorityResult, len(uids))
+		results := resizeRecipientAuthorityResults(dst, len(uids))
 		for i, result := range authorities {
 			if result.Err != nil {
-				results[i].Err = mapRecipientAuthorityRouteError(result.Err)
+				results[i] = channelappend.RecipientAuthorityResult{Err: mapRecipientAuthorityRouteError(result.Err)}
 				continue
 			}
 			target, err := recipientAuthorityTargetFromAuthority(result.Authority)
 			if err != nil {
-				results[i].Err = err
+				results[i] = channelappend.RecipientAuthorityResult{Err: err}
 				continue
 			}
-			results[i].Target = target
+			results[i] = channelappend.RecipientAuthorityResult{Target: target}
 		}
 		return results, nil
 	}
@@ -152,14 +253,14 @@ func (r *RecipientAuthorityResolver) ResolveRecipientAuthorities(ctx context.Con
 		if len(authorities) != len(uids) {
 			return nil, fmt.Errorf("recipient route authorities returned %d routes for %d uids sampleUID=%q: %w", len(authorities), len(uids), firstRecipientUIDForRouteLog(uids), channelappend.ErrRouteNotReady)
 		}
-		results := make([]channelappend.RecipientAuthorityResult, len(uids))
+		results := resizeRecipientAuthorityResults(dst, len(uids))
 		for i := range uids {
 			target, err := recipientAuthorityTargetFromAuthority(authorities[i])
 			if err != nil {
-				results[i].Err = err
+				results[i] = channelappend.RecipientAuthorityResult{Err: err}
 				continue
 			}
-			results[i].Target = target
+			results[i] = channelappend.RecipientAuthorityResult{Target: target}
 		}
 		return results, nil
 	}
@@ -171,18 +272,18 @@ func (r *RecipientAuthorityResolver) ResolveRecipientAuthorities(ctx context.Con
 		if len(routes) != len(uids) {
 			return nil, fmt.Errorf("recipient route keys partial returned %d routes for %d uids sampleUID=%q: %w", len(routes), len(uids), firstRecipientUIDForRouteLog(uids), channelappend.ErrRouteNotReady)
 		}
-		results := make([]channelappend.RecipientAuthorityResult, len(uids))
+		results := resizeRecipientAuthorityResults(dst, len(uids))
 		for i, result := range routes {
 			if result.Err != nil {
-				results[i].Err = mapRecipientAuthorityRouteError(result.Err)
+				results[i] = channelappend.RecipientAuthorityResult{Err: mapRecipientAuthorityRouteError(result.Err)}
 				continue
 			}
 			target, err := recipientAuthorityTargetFromRoute(result.Route)
 			if err != nil {
-				results[i].Err = err
+				results[i] = channelappend.RecipientAuthorityResult{Err: err}
 				continue
 			}
-			results[i].Target = target
+			results[i] = channelappend.RecipientAuthorityResult{Target: target}
 		}
 		return results, nil
 	}
@@ -194,25 +295,25 @@ func (r *RecipientAuthorityResolver) ResolveRecipientAuthorities(ctx context.Con
 		if len(routes) != len(uids) {
 			return nil, fmt.Errorf("recipient route keys returned %d routes for %d uids sampleUID=%q: %w", len(routes), len(uids), firstRecipientUIDForRouteLog(uids), channelappend.ErrRouteNotReady)
 		}
-		results := make([]channelappend.RecipientAuthorityResult, len(uids))
+		results := resizeRecipientAuthorityResults(dst, len(uids))
 		for i := range uids {
 			target, err := recipientAuthorityTargetFromRoute(routes[i])
 			if err != nil {
-				results[i].Err = err
+				results[i] = channelappend.RecipientAuthorityResult{Err: err}
 				continue
 			}
-			results[i].Target = target
+			results[i] = channelappend.RecipientAuthorityResult{Target: target}
 		}
 		return results, nil
 	}
-	results := make([]channelappend.RecipientAuthorityResult, len(uids))
+	results := resizeRecipientAuthorityResults(dst, len(uids))
 	for i, uid := range uids {
 		target, err := r.ResolveRecipientAuthority(ctx, uid)
 		if err != nil {
-			results[i].Err = err
+			results[i] = channelappend.RecipientAuthorityResult{Err: err}
 			continue
 		}
-		results[i].Target = target
+		results[i] = channelappend.RecipientAuthorityResult{Target: target}
 	}
 	return results, nil
 }
