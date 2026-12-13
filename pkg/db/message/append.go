@@ -403,8 +403,7 @@ func (l *ChannelLog) validateAppendRow(ctx context.Context, row messageRow, seen
 	if err := l.ensureIdempotencyMembershipLoaded(ctx); err != nil {
 		return err
 	}
-	if !l.idempotencyMembership.mayContain(scratch.idempotencyIndexKey) {
-		l.idempotencyMembership.add(scratch.idempotencyIndexKey)
+	if !l.idempotencyMembership.checkAndAdd(scratch.idempotencyIndexKey) {
 		l.db.idempotencyNegativeFilterSkips.Add(1)
 		return nil
 	}
@@ -416,7 +415,6 @@ func (l *ChannelLog) validateAppendRow(ctx context.Context, row messageRow, seen
 	if ok && hit.MessageSeq != row.MessageSeq {
 		return fmt.Errorf("%w: idempotency key already stored at seq %d", dberrors.ErrConflict, hit.MessageSeq)
 	}
-	l.idempotencyMembership.add(scratch.idempotencyIndexKey)
 	return nil
 }
 

@@ -6,6 +6,10 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+### 🔧 Improvements / 改进
+
+- Replace the fixed 1 KiB per-channel idempotency overflow Bloom filter in `pkg/db/message` with bounded geometric scalable Bloom layers (`1 KiB..128 KiB`, capped at ~256 KiB per channel covering ~163k distinct keys at low false-positive rate) using decorrelated per-layer hashes, single-hash `checkAndAdd` on fresh appends, and a 64 MiB database-wide warm-cache filter byte budget (`channelRegistry.maxWarmFilterBytes`), eliminating Bloom saturation point reads on sustained hot channels without changing on-disk formats or durability semantics. / 将 `pkg/db/message` 中固定 1 KiB 的单频道幂等负向过滤溢出层升级为有界几何扩展 Bloom 层（`1 KiB..128 KiB`，单频道上限约 256 KiB，可覆盖约 16.3 万不重复键并保持极低误判率），采用跨层去相关哈希、新消息追加单次哈希 `checkAndAdd` 以及全库 64 MiB 暖缓存过滤内存上限（`channelRegistry.maxWarmFilterBytes`），在不改变落盘格式与持久性语义的前提下消除热点频道持续写入后的 Bloom 饱和点查退化。
+
 ## [v3.3.1] - 2026-12-13
 
 ### 🔒 Security / 安全
