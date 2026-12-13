@@ -31,6 +31,9 @@ func (a *App) PersistAfterCommitted(ctx context.Context, event pluginevents.Pers
 
 // PersistAfterPluginCandidates returns running local PersistAfter plugins in hook order.
 func (a *App) PersistAfterPluginCandidates(ctx context.Context) ([]ObservedPlugin, error) {
+	if !a.hasObservedMethod(MethodPersistAfter) {
+		return nil, nil
+	}
 	plugins, err := a.applyDesiredToPlugins(ctx, a.runtime.List())
 	if err != nil {
 		return nil, err

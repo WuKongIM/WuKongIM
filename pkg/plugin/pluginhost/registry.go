@@ -3,14 +3,23 @@ package pluginhost
 import (
 	"sort"
 	"sync"
+	"sync/atomic"
+)
+
+const (
+	observedMethodBitSend uint32 = 1 << iota
+	observedMethodBitPersistAfter
+	observedMethodBitReceive
+	observedMethodBitConfigUpdate
 )
 
 // Registry keeps a concurrency-safe node-local snapshot of observed plugins.
 // It must not be copied after first use.
 type Registry struct {
-	noCopy  noCopy
-	mu      sync.RWMutex
-	plugins map[string]ObservedPlugin
+	noCopy          noCopy
+	mu              sync.RWMutex
+	plugins         map[string]ObservedPlugin
+	observedMethods atomic.Uint32
 }
 
 // noCopy marks structs that must not be copied after first use.
@@ -33,6 +42,7 @@ func (r *Registry) Upsert(plugin ObservedPlugin) {
 	defer r.mu.Unlock()
 
 	r.plugins[plugin.No] = cloneObservedPlugin(plugin)
+	r.refreshObservedMethodsLocked()
 }
 
 // Remove deletes a plugin observation by plugin number.
@@ -41,6 +51,46 @@ func (r *Registry) Remove(no string) {
 	defer r.mu.Unlock()
 
 	delete(r.plugins, no)
+	r.refreshObservedMethodsLocked()
+}
+
+// HasObservedMethod reports whether at least one observed plugin currently
+// advertises method. Callers may invoke this lock-free on message hot paths to
+// skip unnecessary payload cloning when no plugin supports method.
+func (r *Registry) HasObservedMethod(method Method) bool {
+	if r == nil {
+		return false
+	}
+	bit := observedMethodBit(method)
+	if bit == 0 {
+		return false
+	}
+	return r.observedMethods.Load()&bit != 0
+}
+
+func (r *Registry) refreshObservedMethodsLocked() {
+	var mask uint32
+	for _, plugin := range r.plugins {
+		for _, method := range plugin.Methods {
+			mask |= observedMethodBit(method)
+		}
+	}
+	r.observedMethods.Store(mask)
+}
+
+func observedMethodBit(method Method) uint32 {
+	switch method {
+	case MethodSend:
+		return observedMethodBitSend
+	case MethodPersistAfter:
+		return observedMethodBitPersistAfter
+	case MethodReceive:
+		return observedMethodBitReceive
+	case MethodConfigUpdate:
+		return observedMethodBitConfigUpdate
+	default:
+		return 0
+	}
 }
 
 // Get returns a copy of a plugin observation.

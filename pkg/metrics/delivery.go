@@ -50,10 +50,43 @@ type DeliveryMetrics struct {
 	ackBatchRollback           *prometheus.CounterVec
 	ackBatchDuration           *prometheus.HistogramVec
 	recipientAuthoritySeries   [7]deliveryRecipientAuthoritySeries
+	recipientProcessSeries     [7]deliveryRecipientProcessSeries
 	ackBatchSeries             [3][6]deliveryAckBatchSeries
+	pushRPCSeries              cowSeriesCache[deliveryPairKey, deliveryPushRPCSeries]
+	resolveSeries              cowSeriesCache[deliveryPairKey, deliveryResolveSeries]
+	recipientAdmissionSeries   cowSeriesCache[string, deliveryRecipientAdmissionSeries]
 	mu                         sync.Mutex
 	actorInflightV             int64
 	ackBindingsV               int64
+}
+
+type deliveryPairKey struct {
+	first  string
+	second string
+}
+
+type deliveryPushRPCSeries struct {
+	total    prometheus.Counter
+	duration prometheus.Observer
+	routes   prometheus.Counter
+}
+
+type deliveryResolveSeries struct {
+	duration prometheus.Observer
+	pages    prometheus.Counter
+	routes   prometheus.Counter
+}
+
+type deliveryRecipientAdmissionSeries struct {
+	total prometheus.Counter
+	wait  prometheus.Observer
+}
+
+type deliveryRecipientProcessSeries struct {
+	once       sync.Once
+	total      prometheus.Counter
+	duration   prometheus.Observer
+	recipients prometheus.Observer
 }
 
 type deliveryRecipientAuthoritySeries struct {
@@ -297,9 +330,20 @@ func (m *DeliveryMetrics) ObserveResolve(channelType, result string, dur time.Du
 	if m == nil {
 		return
 	}
-	m.resolveDuration.WithLabelValues(channelType, result).Observe(dur.Seconds())
-	m.resolvePagesTotal.WithLabelValues(channelType, result).Add(float64(pages))
-	m.resolveRoutesTotal.WithLabelValues(channelType, result).Add(float64(routes))
+	key := deliveryPairKey{first: channelType, second: result}
+	series, ok := m.resolveSeries.get(key)
+	if !ok {
+		series = m.resolveSeries.getOrCreateSlow(key, func() *deliveryResolveSeries {
+			return &deliveryResolveSeries{
+				duration: m.resolveDuration.WithLabelValues(channelType, result),
+				pages:    m.resolvePagesTotal.WithLabelValues(channelType, result),
+				routes:   m.resolveRoutesTotal.WithLabelValues(channelType, result),
+			}
+		})
+	}
+	series.duration.Observe(dur.Seconds())
+	series.pages.Add(float64(pages))
+	series.routes.Add(float64(routes))
 }
 
 // ObservePushRPC records a delivery push RPC attempt and the number of routes sent.
@@ -307,9 +351,20 @@ func (m *DeliveryMetrics) ObservePushRPC(targetNode, result string, dur time.Dur
 	if m == nil {
 		return
 	}
-	m.pushRPCTotal.WithLabelValues(targetNode, result).Inc()
-	m.pushRPCDuration.WithLabelValues(targetNode, result).Observe(dur.Seconds())
-	m.pushRPCRoutesTotal.WithLabelValues(targetNode, result).Add(float64(routes))
+	key := deliveryPairKey{first: targetNode, second: result}
+	series, ok := m.pushRPCSeries.get(key)
+	if !ok {
+		series = m.pushRPCSeries.getOrCreateSlow(key, func() *deliveryPushRPCSeries {
+			return &deliveryPushRPCSeries{
+				total:    m.pushRPCTotal.WithLabelValues(targetNode, result),
+				duration: m.pushRPCDuration.WithLabelValues(targetNode, result),
+				routes:   m.pushRPCRoutesTotal.WithLabelValues(targetNode, result),
+			}
+		})
+	}
+	series.total.Inc()
+	series.duration.Observe(dur.Seconds())
+	series.routes.Add(float64(routes))
 }
 
 // ObserveEventQueue records a committed-event queue submit result.
@@ -403,8 +458,17 @@ func (m *DeliveryMetrics) ObserveRecipientWorkerAdmission(result string, dur tim
 	if dur < 0 {
 		dur = 0
 	}
-	m.recipientAdmissionTotal.WithLabelValues(result).Inc()
-	m.recipientAdmissionWait.WithLabelValues(result).Observe(dur.Seconds())
+	series, ok := m.recipientAdmissionSeries.get(result)
+	if !ok {
+		series = m.recipientAdmissionSeries.getOrCreateSlow(result, func() *deliveryRecipientAdmissionSeries {
+			return &deliveryRecipientAdmissionSeries{
+				total: m.recipientAdmissionTotal.WithLabelValues(result),
+				wait:  m.recipientAdmissionWait.WithLabelValues(result),
+			}
+		})
+	}
+	series.total.Inc()
+	series.wait.Observe(dur.Seconds())
 }
 
 // ObserveRecipientWorkerProcess records one recipient delivery worker processing attempt.
@@ -413,12 +477,18 @@ func (m *DeliveryMetrics) ObserveRecipientWorkerProcess(result string, recipient
 		return
 	}
 	result = normalizeDeliveryRecipientProcessResult(result)
+	series := &m.recipientProcessSeries[deliveryRecipientProcessResultIndex(result)]
+	series.once.Do(func() {
+		series.total = m.recipientProcessTotal.WithLabelValues(result)
+		series.duration = m.recipientProcessDuration.WithLabelValues(result)
+		series.recipients = m.recipientProcessRecipients.WithLabelValues(result)
+	})
 	if dur < 0 {
 		dur = 0
 	}
-	m.recipientProcessTotal.WithLabelValues(result).Inc()
-	m.recipientProcessDuration.WithLabelValues(result).Observe(dur.Seconds())
-	m.recipientProcessRecipients.WithLabelValues(result).Observe(float64(nonNegative(recipients)))
+	series.total.Inc()
+	series.duration.Observe(dur.Seconds())
+	series.recipients.Observe(float64(nonNegative(recipients)))
 }
 
 func normalizeDeliveryRecipientProcessResult(result string) string {
@@ -427,6 +497,25 @@ func normalizeDeliveryRecipientProcessResult(result string) string {
 		return result
 	default:
 		return "unknown"
+	}
+}
+
+func deliveryRecipientProcessResultIndex(result string) int {
+	switch result {
+	case "ok":
+		return 0
+	case "panic":
+		return 1
+	case "timeout":
+		return 2
+	case "canceled":
+		return 3
+	case "error":
+		return 4
+	case "retry_exhausted":
+		return 5
+	default:
+		return 6
 	}
 }
 

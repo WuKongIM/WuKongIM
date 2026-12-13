@@ -36,8 +36,38 @@ type GatewayMetrics struct {
 	asyncSendBatchWait       prometheus.Histogram
 	asyncSendPublicationMu   sync.Mutex
 	asyncSendRevision        uint64
+	messagesReceivedSeries   cowSeriesCache[string, gatewayMessageSeries]
+	messagesDeliveredSeries  cowSeriesCache[string, gatewayMessageSeries]
+	sendackSeries            cowSeriesCache[gatewaySendackKey, gatewayCounterSeries]
+	frameHandleSeries        cowSeriesCache[string, gatewayObserverSeries]
+	transportWriteSeries     cowSeriesCache[gatewayPairKey, gatewayObserverSeries]
+	asyncSendDispatchSeries  cowSeriesCache[string, gatewayObserverSeries]
 	mu                       sync.Mutex
 	activeConnectionsByProto map[string]int64
+}
+
+type gatewayMessageSeries struct {
+	total prometheus.Counter
+	bytes prometheus.Counter
+}
+
+type gatewayCounterSeries struct {
+	counter prometheus.Counter
+}
+
+type gatewayObserverSeries struct {
+	observer prometheus.Observer
+}
+
+type gatewayPairKey struct {
+	first  string
+	second string
+}
+
+type gatewaySendackKey struct {
+	reason string
+	source string
+	class  string
 }
 
 func newGatewayMetrics(registry prometheus.Registerer, labels prometheus.Labels) *GatewayMetrics {
@@ -250,16 +280,34 @@ func (m *GatewayMetrics) MessageReceived(protocol string, bytes int) {
 	if m == nil {
 		return
 	}
-	m.messagesReceivedTotal.WithLabelValues(protocol).Inc()
-	m.messagesReceivedBytes.WithLabelValues(protocol).Add(float64(bytes))
+	series, ok := m.messagesReceivedSeries.get(protocol)
+	if !ok {
+		series = m.messagesReceivedSeries.getOrCreateSlow(protocol, func() *gatewayMessageSeries {
+			return &gatewayMessageSeries{
+				total: m.messagesReceivedTotal.WithLabelValues(protocol),
+				bytes: m.messagesReceivedBytes.WithLabelValues(protocol),
+			}
+		})
+	}
+	series.total.Inc()
+	series.bytes.Add(float64(bytes))
 }
 
 func (m *GatewayMetrics) MessageDelivered(protocol string, bytes int) {
 	if m == nil {
 		return
 	}
-	m.messagesDeliveredTotal.WithLabelValues(protocol).Inc()
-	m.messagesDeliveredBytes.WithLabelValues(protocol).Add(float64(bytes))
+	series, ok := m.messagesDeliveredSeries.get(protocol)
+	if !ok {
+		series = m.messagesDeliveredSeries.getOrCreateSlow(protocol, func() *gatewayMessageSeries {
+			return &gatewayMessageSeries{
+				total: m.messagesDeliveredTotal.WithLabelValues(protocol),
+				bytes: m.messagesDeliveredBytes.WithLabelValues(protocol),
+			}
+		})
+	}
+	series.total.Inc()
+	series.bytes.Add(float64(bytes))
 }
 
 // Sendack records one SEND acknowledgement by low-cardinality reason, source, and error class.
@@ -267,7 +315,20 @@ func (m *GatewayMetrics) Sendack(reason, source string, class string) {
 	if m == nil {
 		return
 	}
-	m.sendacksTotal.WithLabelValues(normalizeGatewaySendackReason(reason), normalizeGatewaySendackSource(source), normalizeGatewaySendackClass(class)).Inc()
+	key := gatewaySendackKey{
+		reason: normalizeGatewaySendackReason(reason),
+		source: normalizeGatewaySendackSource(source),
+		class:  normalizeGatewaySendackClass(class),
+	}
+	series, ok := m.sendackSeries.get(key)
+	if !ok {
+		series = m.sendackSeries.getOrCreateSlow(key, func() *gatewayCounterSeries {
+			return &gatewayCounterSeries{
+				counter: m.sendacksTotal.WithLabelValues(key.reason, key.source, key.class),
+			}
+		})
+	}
+	series.counter.Inc()
 }
 
 func normalizeGatewaySendackReason(reason string) string {
@@ -326,7 +387,15 @@ func (m *GatewayMetrics) FrameHandled(frameType string, dur time.Duration) {
 	if m == nil {
 		return
 	}
-	m.frameHandleDuration.WithLabelValues(frameType).Observe(dur.Seconds())
+	series, ok := m.frameHandleSeries.get(frameType)
+	if !ok {
+		series = m.frameHandleSeries.getOrCreateSlow(frameType, func() *gatewayObserverSeries {
+			return &gatewayObserverSeries{
+				observer: m.frameHandleDuration.WithLabelValues(frameType),
+			}
+		})
+	}
+	series.observer.Observe(dur.Seconds())
 }
 
 // TransportWrite records the physical async-write completion boundary for one outbound frame.
@@ -338,7 +407,19 @@ func (m *GatewayMetrics) TransportWrite(frameType string, dur time.Duration, err
 	if err != nil {
 		result = "error"
 	}
-	m.transportWriteDuration.WithLabelValues(normalizeGatewayFrameType(frameType), result).Observe(dur.Seconds())
+	key := gatewayPairKey{
+		first:  normalizeGatewayFrameType(frameType),
+		second: result,
+	}
+	series, ok := m.transportWriteSeries.get(key)
+	if !ok {
+		series = m.transportWriteSeries.getOrCreateSlow(key, func() *gatewayObserverSeries {
+			return &gatewayObserverSeries{
+				observer: m.transportWriteDuration.WithLabelValues(key.first, key.second),
+			}
+		})
+	}
+	series.observer.Observe(dur.Seconds())
 }
 
 func normalizeGatewayFrameType(frameType string) string {
@@ -383,7 +464,15 @@ func (m *GatewayMetrics) ObserveAsyncSendDispatchWait(protocol string, dur time.
 	if m == nil {
 		return
 	}
-	m.asyncSendDispatchWait.WithLabelValues(protocol).Observe(dur.Seconds())
+	series, ok := m.asyncSendDispatchSeries.get(protocol)
+	if !ok {
+		series = m.asyncSendDispatchSeries.getOrCreateSlow(protocol, func() *gatewayObserverSeries {
+			return &gatewayObserverSeries{
+				observer: m.asyncSendDispatchWait.WithLabelValues(protocol),
+			}
+		})
+	}
+	series.observer.Observe(dur.Seconds())
 }
 
 func (m *GatewayMetrics) ObserveAsyncSendBatch(records, bytes int, wait time.Duration) {

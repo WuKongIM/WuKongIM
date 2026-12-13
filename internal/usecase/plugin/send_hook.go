@@ -58,6 +58,9 @@ func (a *App) BeforeSend(ctx context.Context, cmd message.SendCommand) (message.
 
 // SendPluginCandidates returns running local Send plugins in hook order.
 func (a *App) SendPluginCandidates(ctx context.Context) ([]ObservedPlugin, error) {
+	if !a.hasObservedMethod(MethodSend) {
+		return nil, nil
+	}
 	plugins, err := a.applyDesiredToPlugins(ctx, a.runtime.List())
 	if err != nil {
 		return nil, err

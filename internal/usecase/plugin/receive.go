@@ -177,6 +177,9 @@ func (a *App) receivePluginCandidates(ctx context.Context) ([]ObservedPlugin, er
 	if a == nil || a.runtime == nil {
 		return nil, ErrRuntimeRequired
 	}
+	if !a.hasObservedMethod(MethodReceive) {
+		return nil, nil
+	}
 	plugins := a.runtime.List()
 	receivePlugins := plugins[:0]
 	for _, plugin := range plugins {

@@ -13,6 +13,18 @@ type PluginMetrics struct {
 	enqueueWait    *prometheus.HistogramVec
 	invokeTotal    *prometheus.CounterVec
 	invokeDuration *prometheus.HistogramVec
+	enqueueSeries  cowSeriesCache[pluginHookKey, pluginHookSeries]
+	invokeSeries   cowSeriesCache[pluginHookKey, pluginHookSeries]
+}
+
+type pluginHookKey struct {
+	method string
+	result string
+}
+
+type pluginHookSeries struct {
+	total    prometheus.Counter
+	duration prometheus.Observer
 }
 
 func newPluginMetrics(registry prometheus.Registerer, labels prometheus.Labels) *PluginMetrics {
@@ -54,10 +66,21 @@ func (m *PluginMetrics) ObserveHookEnqueue(method, result string, wait time.Dura
 	if m == nil {
 		return
 	}
-	method = normalizePluginMetricLabel(method, "unknown")
-	result = normalizePluginMetricLabel(result, "unknown")
-	m.enqueueTotal.WithLabelValues(method, result).Inc()
-	m.enqueueWait.WithLabelValues(method, result).Observe(wait.Seconds())
+	key := pluginHookKey{
+		method: normalizePluginMetricLabel(method, "unknown"),
+		result: normalizePluginMetricLabel(result, "unknown"),
+	}
+	series, ok := m.enqueueSeries.get(key)
+	if !ok {
+		series = m.enqueueSeries.getOrCreateSlow(key, func() *pluginHookSeries {
+			return &pluginHookSeries{
+				total:    m.enqueueTotal.WithLabelValues(key.method, key.result),
+				duration: m.enqueueWait.WithLabelValues(key.method, key.result),
+			}
+		})
+	}
+	series.total.Inc()
+	series.duration.Observe(wait.Seconds())
 }
 
 // ObserveHookInvoke records one plugin hook invocation attempt.
@@ -65,10 +88,21 @@ func (m *PluginMetrics) ObserveHookInvoke(method, result string, d time.Duration
 	if m == nil {
 		return
 	}
-	method = normalizePluginMetricLabel(method, "unknown")
-	result = normalizePluginMetricLabel(result, "unknown")
-	m.invokeTotal.WithLabelValues(method, result).Inc()
-	m.invokeDuration.WithLabelValues(method, result).Observe(d.Seconds())
+	key := pluginHookKey{
+		method: normalizePluginMetricLabel(method, "unknown"),
+		result: normalizePluginMetricLabel(result, "unknown"),
+	}
+	series, ok := m.invokeSeries.get(key)
+	if !ok {
+		series = m.invokeSeries.getOrCreateSlow(key, func() *pluginHookSeries {
+			return &pluginHookSeries{
+				total:    m.invokeTotal.WithLabelValues(key.method, key.result),
+				duration: m.invokeDuration.WithLabelValues(key.method, key.result),
+			}
+		})
+	}
+	series.total.Inc()
+	series.duration.Observe(d.Seconds())
 }
 
 func normalizePluginMetricLabel(value, fallback string) string {

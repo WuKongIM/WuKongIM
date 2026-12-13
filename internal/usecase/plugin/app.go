@@ -109,6 +109,40 @@ func (a *App) ClosePlugin(ctx context.Context, pluginNo string, callerUID string
 	return a.runtime.MarkClosed(ctx, no)
 }
 
+// observedMethodPresenceReader is an optional lock-free probe implemented by
+// runtime registries that maintain an atomic summary of advertised methods.
+type observedMethodPresenceReader interface {
+	HasObservedMethod(Method) bool
+}
+
+// HasSendCandidates reports whether any observed plugin currently advertises the Send hook.
+// When the underlying runtime does not support fast method probing, it conservatively returns true.
+func (a *App) HasSendCandidates() bool {
+	return a.hasObservedMethod(MethodSend)
+}
+
+// HasPersistAfterCandidates reports whether any observed plugin currently advertises PersistAfter.
+// When the underlying runtime does not support fast method probing, it conservatively returns true.
+func (a *App) HasPersistAfterCandidates() bool {
+	return a.hasObservedMethod(MethodPersistAfter)
+}
+
+// HasReceiveCandidates reports whether any observed plugin currently advertises Receive.
+// When the underlying runtime does not support fast method probing, it conservatively returns true.
+func (a *App) HasReceiveCandidates() bool {
+	return a.hasObservedMethod(MethodReceive)
+}
+
+func (a *App) hasObservedMethod(method Method) bool {
+	if a == nil || a.runtime == nil {
+		return false
+	}
+	if reader, ok := a.runtime.(observedMethodPresenceReader); ok {
+		return reader.HasObservedMethod(method)
+	}
+	return true
+}
+
 func observedFromPluginInfo(info *pluginproto.PluginInfo) ObservedPlugin {
 	return ObservedPlugin{
 		No:               strings.TrimSpace(info.GetNo()),

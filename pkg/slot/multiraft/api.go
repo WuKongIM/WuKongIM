@@ -610,7 +610,9 @@ func (r *Runtime) CaptureHashSlotSnapshot(
 // LeaderSummary captures the scalar leadership view of one Slot without cloning
 // membership slices or replication progress maps.
 type LeaderSummary struct {
-	SlotID   SlotID
+	SlotID SlotID
+	// NodeID identifies the local Multi-Raft node owning this Slot observation.
+	NodeID   NodeID
 	LeaderID NodeID
 	Term     uint64
 	Role     Role

@@ -40,6 +40,9 @@ type pluginReceiveBatchWorker interface {
 // pluginPersistAfterEnqueuer adapts durable channelappend envelopes to plugin PersistAfter events.
 type pluginPersistAfterEnqueuer struct {
 	worker pluginPersistAfterWorker
+	// ownsClone reports whether worker clones mutable event slices before retaining them,
+	// avoiding redundant double-cloning on the hot path.
+	ownsClone bool
 }
 
 // pluginReceiveObserver adapts durable offline recipients to plugin Receive events.
@@ -135,7 +138,7 @@ func (a *App) wirePluginSubsystem(nodeID uint64) error {
 	a.pluginRuntime = runtime
 	a.plugins = plugins
 	a.pluginHook = hook
-	a.pluginPersistAfter = pluginPersistAfterEnqueuer{worker: hook}
+	a.pluginPersistAfter = pluginPersistAfterEnqueuer{worker: hook, ownsClone: true}
 	a.pluginReceive = pluginReceiveObserver{worker: hook}
 	return nil
 }
@@ -173,6 +176,18 @@ func (a pluginRuntimeAdapter) MarkClosed(_ context.Context, pluginNo string) err
 	plugin.Status = pluginhost.StatusOffline
 	a.runtime.Registry().Upsert(plugin)
 	return nil
+}
+
+func (a pluginRuntimeAdapter) HasObservedMethod(method pluginusecase.Method) bool {
+	if a.runtime == nil || a.runtime.Registry() == nil {
+		return false
+	}
+	switch method {
+	case pluginusecase.MethodSend, pluginusecase.MethodPersistAfter, pluginusecase.MethodReceive, pluginusecase.MethodConfigUpdate:
+		return a.runtime.Registry().HasObservedMethod(pluginhost.Method(method))
+	default:
+		return false
+	}
 }
 
 func (a pluginRuntimeAdapter) List() []pluginusecase.ObservedPlugin {
@@ -323,6 +338,12 @@ func (e pluginPersistAfterEnqueuer) EnqueuePersistAfter(ctx context.Context, eve
 	if e.worker == nil {
 		return
 	}
+	payload := event.Payload
+	scopedUIDs := event.MessageScopedUIDs
+	if !e.ownsClone {
+		payload = append([]byte(nil), payload...)
+		scopedUIDs = append([]string(nil), scopedUIDs...)
+	}
 	e.worker.EnqueuePersistAfter(ctx, pluginevents.PersistAfterCommitted{
 		MessageID:         event.MessageID,
 		MessageSeq:        event.MessageSeq,
@@ -333,10 +354,10 @@ func (e pluginPersistAfterEnqueuer) EnqueuePersistAfter(ctx context.Context, eve
 		SenderSessionID:   event.SenderSessionID,
 		ClientMsgNo:       event.ClientMsgNo,
 		ServerTimestampMS: event.ServerTimestampMS,
-		Payload:           append([]byte(nil), event.Payload...),
+		Payload:           payload,
 		RedDot:            event.RedDot,
 		SyncOnce:          event.SyncOnce,
-		MessageScopedUIDs: append([]string(nil), event.MessageScopedUIDs...),
+		MessageScopedUIDs: scopedUIDs,
 	})
 }
 
