@@ -70,8 +70,8 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
   row, global message-ID index, idempotency/client index, sender index, and
   catalog as one atomic unit where applicable. System 19 holds the durable authority promise outside the log: an exact append whose writer authority (or, without one, its proposal's own authority) is below it is rejected; only an explicit higher writer raises it in the same commit.
 - Admitted promises share one synchronous batch per store. Canonical locks avoid hold-and-wait; input-order comparisons, durability-before-publication and ownership through commit remain mandatory.
-- A 32,768-entry intrusive LRU warm cache (with bounded node reuse and a 16 MiB
-  key-byte bound) retains LEO, idempotency membership, immutable keys, and a
+- A 32,768-entry intrusive LRU warm cache (with bounded node reuse, 16 MiB
+  key-byte and 64 MiB filter-byte bounds) retains LEO, idempotency membership, immutable keys, and a
   pointer-transferred exact proposal/entry tail across reclamation. Reacquisition
   always creates a fresh mutable entry and lease; read-only `PersistedChannelView`
   borrows warm/active LEO, retention and atomic empty-SyncOnce proofs under
@@ -86,7 +86,7 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
   overlaps, or checkpoints above LEO are corruption.
 - Idempotency filter negatives may avoid a read; possible hits verify durable
   index and message data. Saturation can increase reads, never admit a duplicate.
-  Up to eight keys retain hash pairs; promotion copies every pair into the Bloom layer.
+  Up to eight keys retain hash pairs; promotion copies every pair into the primary Bloom layer, followed by bounded geometric overflow layers (1 KiB..128 KiB, capped at ~256 KiB per Channel) with decorrelated per-layer hashes and single-hash check-and-add on fresh appends.
 - Keyed Wills derive unique index 8 from publication metadata and UID; client
   index 3 preserves history lookup while native index 4 stays separate. Will
   uniqueness uses durable point proofs without the native negative filter. System 16 atomically retains compact Will receipts across prefix trim; still-present legacy originals can materialize them during trim, while suffix rollback removes matching receipts.

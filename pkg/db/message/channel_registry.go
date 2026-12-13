@@ -14,6 +14,9 @@ const defaultChannelWarmCacheEntries = 32 * 1024
 // Bound retained encoded bytes as well as entry count for long channel keys.
 const defaultChannelWarmKeyBytes = 16 << 20
 
+// Bound retained scalable idempotency filter backing bytes across warm channels.
+const defaultChannelWarmFilterBytes = 64 << 20
+
 // Cap idle recycled warm-list nodes so churn stays allocation-free while
 // released warm memory remains tightly bounded.
 const maxWarmFreeEntries = 256
@@ -124,6 +127,10 @@ type channelRegistry struct {
 	warmKeyBytes int
 	// maxWarmKeyBytes bounds extra key retention independently of key length.
 	maxWarmKeyBytes int
+	// warmFilterBytes counts retained idempotency filter backing arrays in the warm cache only.
+	warmFilterBytes int
+	// maxWarmFilterBytes bounds retained scalable filter memory across warm channels.
+	maxWarmFilterBytes int
 
 	// activeOps counts database operations admitted before close.
 	activeOps atomic.Int64
@@ -157,10 +164,11 @@ type channelRegistrySnapshot struct {
 
 func newChannelRegistry() *channelRegistry {
 	r := &channelRegistry{
-		entries:         make(map[ChannelKey]*channelEntry),
-		warmEntries:     make(map[ChannelKey]*channelWarmCacheEntry),
-		maxWarmEntries:  defaultChannelWarmCacheEntries,
-		maxWarmKeyBytes: defaultChannelWarmKeyBytes,
+		entries:            make(map[ChannelKey]*channelEntry),
+		warmEntries:        make(map[ChannelKey]*channelWarmCacheEntry),
+		maxWarmEntries:     defaultChannelWarmCacheEntries,
+		maxWarmKeyBytes:    defaultChannelWarmKeyBytes,
+		maxWarmFilterBytes: defaultChannelWarmFilterBytes,
 	}
 	r.cond = sync.NewCond(&r.mu)
 	return r
@@ -350,7 +358,8 @@ func (r *channelRegistry) retainWarmLocked(entry *channelEntry) {
 	r.warmOrder.pushBack(node)
 	r.warmEntries[entry.key] = node
 	r.warmKeyBytes += node.state.appendKeyCache.retainedBytes()
-	for len(r.warmEntries) > r.maxWarmEntries || r.warmKeyBytes > r.maxWarmKeyBytes {
+	r.warmFilterBytes += node.state.idempotencyMembership.retainedBytes()
+	for len(r.warmEntries) > r.maxWarmEntries || r.warmKeyBytes > r.maxWarmKeyBytes || r.warmFilterBytes > r.maxWarmFilterBytes {
 		oldest := r.warmOrder.front()
 		if oldest == nil {
 			break
@@ -363,6 +372,7 @@ func (r *channelRegistry) retainWarmLocked(entry *channelEntry) {
 // acquisition, explicit invalidation and LRU eviction under the registry lock.
 func (r *channelRegistry) removeWarmLocked(node *channelWarmCacheEntry) {
 	r.warmKeyBytes -= node.state.appendKeyCache.retainedBytes()
+	r.warmFilterBytes -= node.state.idempotencyMembership.retainedBytes()
 	delete(r.warmEntries, node.key)
 	r.warmOrder.remove(node)
 	r.freeWarmNodeLocked(node)
@@ -440,6 +450,7 @@ func (r *channelRegistry) detachEntries() {
 	r.warmFree = nil
 	r.warmFreeCount = 0
 	r.warmKeyBytes = 0
+	r.warmFilterBytes = 0
 	r.mu.Unlock()
 }
 
