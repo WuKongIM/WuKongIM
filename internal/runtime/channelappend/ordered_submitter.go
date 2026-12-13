@@ -46,6 +46,12 @@ type OrderedSubmitterOptions struct {
 	Goroutines *goruntimeregistry.Registry
 }
 
+const (
+	orderedSubmitterMaxFreeJobs         = 256
+	orderedSubmitterMaxFreeLanes        = 256
+	orderedSubmitterLinearKeyDedupLimit = 8
+)
+
 // OrderedSubmitter separates admission from completion without reordering overlapping
 // canonical Channel routing calls. Independent batches may execute concurrently. The caller must
 // authorize and prepare items in session order before Submit, and retain its own
@@ -58,6 +64,10 @@ type OrderedSubmitter struct {
 	ready    *sync.Cond
 	// lanes retain only admitted key dependencies; empty keys are removed immediately.
 	lanes map[ChannelID]*orderedSubmitLane
+	// freeJobs and freeLanes recycle job/lane headers under mu without growing unbounded.
+	freeJobs     *orderedSubmitJob
+	freeJobCount int
+	freeLanes    []*orderedSubmitLane
 	// head and tail contain dependency-ready jobs, never a scan of blocked work.
 	head, tail *orderedSubmitJob
 	// records and payloadBytes include queued, executing and callback-owned inputs.
@@ -67,7 +77,7 @@ type OrderedSubmitter struct {
 	closed                   bool
 	// paused fences maintenance admission without terminating the worker generation.
 	paused bool
-	// idle closes when the current admitted generation, including callbacks, joins.
+	// idle is lazily allocated by Pause when records > 0 and closed when records drains to 0.
 	idle chan struct{}
 	// workers counts live owners; the last one retires pressure before closing done.
 	workers        int
@@ -83,6 +93,9 @@ type orderedSubmitLink struct {
 	next *orderedSubmitLink
 }
 type orderedSubmitJob struct {
+	// inlineItem and inlineLink avoid heap slice allocations for the common 1-item submit.
+	inlineItem   [1]SendBatchItem
+	inlineLink   [1]orderedSubmitLink
 	items        []SendBatchItem
 	complete     func([]SendBatchItemResult)
 	payloadBytes int
@@ -110,8 +123,6 @@ func NewOrderedSubmitter(opts OrderedSubmitterOptions, sender BatchSender) (*Ord
 		return nil, errors.New("channelappend: invalid same-channel cohort targets")
 	}
 	s := &OrderedSubmitter{sender: sender, opts: opts, channels: runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix}, lanes: make(map[ChannelID]*orderedSubmitLane), workers: opts.Workers, done: make(chan struct{})}
-	s.idle = make(chan struct{})
-	close(s.idle)
 	s.ready = sync.NewCond(&s.mu)
 	unregister, err := opts.Goroutines.RegisterPool(goruntimeregistry.TaskChannelAppendWorkerPool, s.poolStats)
 	if err != nil {
@@ -156,24 +167,69 @@ func (s *OrderedSubmitter) Submit(items []SendBatchItem, complete func([]SendBat
 		s.rejected.Add(1)
 		return ErrBackpressured
 	}
-	job := &orderedSubmitJob{items: append([]SendBatchItem(nil), items...), complete: complete, payloadBytes: payloadBytes}
-	keys := make(map[ChannelID]struct{}, len(items))
-	for i := range job.items {
-		job.items[i].Command.MessageScopedUIDs = append([]string(nil), job.items[i].Command.MessageScopedUIDs...)
-		key, _, terminal := preRouteChannel(job.items[i].Command, s.channels)
-		if !terminal {
-			keys[key] = struct{}{}
+	job := s.acquireJobLocked()
+	job.complete = complete
+	job.payloadBytes = payloadBytes
+	if len(items) == 1 {
+		job.inlineItem[0] = items[0]
+		if len(job.inlineItem[0].Command.MessageScopedUIDs) > 0 {
+			job.inlineItem[0].Command.MessageScopedUIDs = append([]string(nil), job.inlineItem[0].Command.MessageScopedUIDs...)
 		}
-	}
-	job.links = make([]orderedSubmitLink, 0, len(keys))
-	for key := range keys {
-		job.links = append(job.links, orderedSubmitLink{key: key, job: job})
+		job.items = job.inlineItem[:1]
+		key, _, terminal := preRouteChannel(job.inlineItem[0].Command, s.channels)
+		if !terminal {
+			job.inlineLink[0] = orderedSubmitLink{key: key, job: job}
+			job.links = job.inlineLink[:1]
+		}
+	} else {
+		job.items = append([]SendBatchItem(nil), items...)
+		if len(items) <= orderedSubmitterLinearKeyDedupLimit {
+			for i := range job.items {
+				if len(job.items[i].Command.MessageScopedUIDs) > 0 {
+					job.items[i].Command.MessageScopedUIDs = append([]string(nil), job.items[i].Command.MessageScopedUIDs...)
+				}
+				key, _, terminal := preRouteChannel(job.items[i].Command, s.channels)
+				if terminal {
+					continue
+				}
+				dup := false
+				for j := range job.links {
+					if job.links[j].key == key {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					if job.links == nil {
+						job.links = make([]orderedSubmitLink, 0, len(items))
+					}
+					job.links = append(job.links, orderedSubmitLink{key: key, job: job})
+				}
+			}
+		} else {
+			keys := make(map[ChannelID]struct{}, len(items))
+			for i := range job.items {
+				if len(job.items[i].Command.MessageScopedUIDs) > 0 {
+					job.items[i].Command.MessageScopedUIDs = append([]string(nil), job.items[i].Command.MessageScopedUIDs...)
+				}
+				key, _, terminal := preRouteChannel(job.items[i].Command, s.channels)
+				if !terminal {
+					keys[key] = struct{}{}
+				}
+			}
+			if len(keys) > 0 {
+				job.links = make([]orderedSubmitLink, 0, len(keys))
+				for key := range keys {
+					job.links = append(job.links, orderedSubmitLink{key: key, job: job})
+				}
+			}
+		}
 	}
 	for i := range job.links {
 		link := &job.links[i]
 		lane := s.lanes[link.key]
 		if lane == nil {
-			lane = &orderedSubmitLane{}
+			lane = s.acquireLaneLocked()
 			s.lanes[link.key] = lane
 		}
 		if lane.tail == nil {
@@ -184,9 +240,6 @@ func (s *OrderedSubmitter) Submit(items []SendBatchItem, complete func([]SendBat
 		}
 		lane.tail = link
 	}
-	if s.records == 0 {
-		s.idle = make(chan struct{})
-	}
 	s.records += len(items)
 	s.queuedRecords += len(items)
 	s.payloadBytes += payloadBytes
@@ -196,6 +249,27 @@ func (s *OrderedSubmitter) Submit(items []SendBatchItem, complete func([]SendBat
 		s.enqueueReady(job)
 	}
 	return nil
+}
+
+func (s *OrderedSubmitter) acquireJobLocked() *orderedSubmitJob {
+	if s.freeJobs != nil {
+		job := s.freeJobs
+		s.freeJobs = job.next
+		job.next = nil
+		s.freeJobCount--
+		return job
+	}
+	return &orderedSubmitJob{}
+}
+
+func (s *OrderedSubmitter) acquireLaneLocked() *orderedSubmitLane {
+	if n := len(s.freeLanes); n > 0 {
+		lane := s.freeLanes[n-1]
+		s.freeLanes[n-1] = nil
+		s.freeLanes = s.freeLanes[:n-1]
+		return lane
+	}
+	return &orderedSubmitLane{}
 }
 
 // Close fences new admission and joins every accepted execution and callback.
@@ -375,6 +449,10 @@ func (s *OrderedSubmitter) finish(job *orderedSubmitJob, batchDone bool) {
 		lane.head = link.next
 		if lane.head == nil {
 			delete(s.lanes, link.key)
+			*lane = orderedSubmitLane{}
+			if !s.closed && len(s.freeLanes) < orderedSubmitterMaxFreeLanes {
+				s.freeLanes = append(s.freeLanes, lane)
+			}
 		} else {
 			next := lane.head.job
 			next.blocked--
@@ -390,13 +468,31 @@ func (s *OrderedSubmitter) finish(job *orderedSubmitJob, batchDone bool) {
 		s.busyTasks--
 	}
 	s.payloadBytes -= job.payloadBytes
+	clear(job.items)
+	job.inlineItem[0] = SendBatchItem{}
+	job.inlineLink[0] = orderedSubmitLink{}
 	job.items = nil
 	job.links = nil
 	job.complete = nil
-	if s.records == 0 {
+	job.payloadBytes = 0
+	job.admittedAt = time.Time{}
+	job.readyAt = time.Time{}
+	job.selected = false
+	job.blocked = 0
+	job.next = nil
+	if !s.closed && s.freeJobCount < orderedSubmitterMaxFreeJobs {
+		job.next = s.freeJobs
+		s.freeJobs = job
+		s.freeJobCount++
+	}
+	if s.records == 0 && s.idle != nil {
 		close(s.idle)
+		s.idle = nil
 	}
 	if s.closed && s.records == 0 {
+		s.freeJobs = nil
+		s.freeJobCount = 0
+		s.freeLanes = nil
 		s.ready.Broadcast()
 	}
 }
@@ -425,6 +521,13 @@ func (s *OrderedSubmitter) Pause(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	s.paused = true
+	if s.records == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.idle == nil {
+		s.idle = make(chan struct{})
+	}
 	idle := s.idle
 	s.mu.Unlock()
 	select {

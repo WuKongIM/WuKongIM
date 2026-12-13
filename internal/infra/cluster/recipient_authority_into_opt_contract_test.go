@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -155,9 +156,97 @@ func TestResolveRecipientAuthoritiesIntoZeroAllocAndStaleClear(t *testing.T) {
 	wg.Wait()
 }
 
+func TestLargeRouteAuthorityScratchFreelistSurvivesGCAndBoundsOversized(t *testing.T) {
+	baseResults := make([]pkgcluster.RouteAuthorityResult, 256)
+	for i := range baseResults {
+		hs := uint16(i)
+		baseResults[i].Authority = pkgcluster.RouteAuthority{
+			HashSlot: hs, SlotID: uint32(hs%10 + 1), LeaderNodeID: 1,
+			LeaderTerm: 3, ConfigEpoch: 2, RouteRevision: 5, AuthorityEpoch: 7,
+		}
+	}
+	uids8k := make([]string, 8192)
+	for i := range uids8k {
+		uids8k[i] = "u-" + strconv.Itoa(i)
+	}
+	node := &partialIntoRecipientAuthorityNode{results: baseResults}
+	obs := recipientAuthorityMetricsObserver{metrics: obsmetrics.New(1, "node-1")}
+	resolver := NewRecipientAuthorityResolver(node, obs)
+
+	// Failure mode 1: 8192-UID route scratch must survive GC with 0 allocs/op.
+	dst8k := make([]channelappend.RecipientAuthorityResult, 0, 8192)
+	var err error
+	dst8k, err = resolver.ResolveRecipientAuthoritiesInto(context.Background(), uids8k, dst8k[:0])
+	if err != nil || len(dst8k) != 8192 {
+		t.Fatalf("warmup 8192 err = %v len = %d", err, len(dst8k))
+	}
+	runtime.GC()
+	runtime.GC()
+	if !raceEnabled {
+		allocs := testing.AllocsPerRun(50, func() {
+			var rerr error
+			dst8k, rerr = resolver.ResolveRecipientAuthoritiesInto(context.Background(), uids8k, dst8k[:0])
+			if rerr != nil || len(dst8k) != 8192 {
+				t.Fatalf("into(8192) err = %v", rerr)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("ResolveRecipientAuthoritiesInto(8192) after GC allocs/op = %.1f, want 0", allocs)
+		}
+	}
+
+	// Failure mode 2: stale error entries must be cleared on large freelist release.
+	errNode := &partialIntoRecipientAuthorityNode{
+		results: []pkgcluster.RouteAuthorityResult{{Err: pkgcluster.ErrNoSlotLeader}},
+	}
+	errResolver := NewRecipientAuthorityResolver(errNode, nil)
+	dstErr, err := errResolver.ResolveRecipientAuthoritiesInto(context.Background(), uids8k, dst8k[:0])
+	if err != nil || len(dstErr) != 8192 || !errors.Is(dstErr[0].Err, channelappend.ErrRouteNotReady) {
+		t.Fatalf("error batch err = %v res[0] = %#v", err, dstErr[0])
+	}
+	dstClean, err := resolver.ResolveRecipientAuthoritiesInto(context.Background(), uids8k[:6000], dst8k[:0])
+	if err != nil || len(dstClean) != 6000 {
+		t.Fatalf("clean 6000 err = %v len = %d", err, len(dstClean))
+	}
+	for i, res := range dstClean {
+		if res.Err != nil || res.Target.LeaderNodeID != 1 {
+			t.Fatalf("stale error at %d: %#v", i, res)
+		}
+	}
+
+	// Failure mode 3: oversized (>16384) batch succeeds cleanly without pinning oversized backing array.
+	uidsOver := make([]string, 17000)
+	for i := range uidsOver {
+		uidsOver[i] = "o-" + strconv.Itoa(i)
+	}
+	dstOver, err := resolver.ResolveRecipientAuthoritiesInto(context.Background(), uidsOver, nil)
+	if err != nil || len(dstOver) != 17000 {
+		t.Fatalf("oversized 17000 err = %v len = %d", err, len(dstOver))
+	}
+
+	// Failure mode 4: concurrent burst exceeding freelist slot count must be race-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			localDst := make([]channelappend.RecipientAuthorityResult, 0, 5000)
+			for i := 0; i < 10; i++ {
+				var rerr error
+				localDst, rerr = resolver.ResolveRecipientAuthoritiesInto(context.Background(), uids8k[:5000], localDst[:0])
+				if rerr != nil || len(localDst) != 5000 {
+					t.Errorf("concurrent into(5000) err = %v", rerr)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func BenchmarkRecipientAuthorityResolveInto(b *testing.B) {
-	baseResults := make([]pkgcluster.RouteAuthorityResult, 512)
-	uids := make([]string, 512)
+	baseResults := make([]pkgcluster.RouteAuthorityResult, 8192)
+	uids := make([]string, 8192)
 	for i := range baseResults {
 		uids[i] = "u-" + strconv.Itoa(i)
 		hs := uint16(i % 221)
@@ -169,7 +258,7 @@ func BenchmarkRecipientAuthorityResolveInto(b *testing.B) {
 	node := &partialIntoRecipientAuthorityNode{results: baseResults}
 	resolver := NewRecipientAuthorityResolver(node, recipientAuthorityMetricsObserver{metrics: obsmetrics.New(1, "bench")})
 
-	for _, n := range []int{2, 512} {
+	for _, n := range []int{2, 512, 8192} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
 			in := uids[:n]
 			dst := make([]channelappend.RecipientAuthorityResult, 0, n)

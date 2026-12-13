@@ -68,6 +68,7 @@ type normalizedRecipientAuthoritySet struct {
 // recipientDispatchScratch owns page-local indexes that can be reused after
 // each delivery plan has taken ownership of its grouped recipient storage.
 type recipientDispatchScratch struct {
+	largeTier                 bool
 	inlineUIDs                inlineRecipientAuthorityUIDTable
 	seen                      map[string]int
 	authorityUIDs             []string
@@ -83,9 +84,16 @@ type recipientDispatchScratch struct {
 }
 
 const (
-	maxPooledRecipientDispatchScratchCap = 4096
-	linearRecipientAuthorityUIDLimit     = 16
-	linearRecipientGroupScanLimit        = 8
+	// Small/medium groups (<= 512) use the inline UID hash table and never
+	// retain a Go map or large slice backing arrays in the general sync.Pool.
+	maxSmallPooledRecipientDispatchScratchCap = inlineRecipientAuthorityUIDLimit
+	// Large non-paged groups (513..16384, such as 1k..10k GroupLarge channels)
+	// and 1024-item subscriber pages use a bounded GC-surviving freelist so
+	// periodic GC cycles do not repeatedly reallocate MB-sized scratch buffers.
+	maxLargePooledRecipientDispatchScratchCap = 16384
+	largeRecipientDispatchScratchSlots        = 8
+	linearRecipientAuthorityUIDLimit          = 16
+	linearRecipientGroupScanLimit             = 8
 )
 
 var recipientDispatchScratchPool = sync.Pool{
@@ -94,7 +102,25 @@ var recipientDispatchScratchPool = sync.Pool{
 	},
 }
 
-func acquireRecipientDispatchScratch() *recipientDispatchScratch {
+var largeRecipientDispatchScratchFreelist struct {
+	mu    sync.Mutex
+	items [largeRecipientDispatchScratchSlots]*recipientDispatchScratch
+	count int
+}
+
+func acquireRecipientDispatchScratch(recipientCount int) *recipientDispatchScratch {
+	if recipientCount > inlineRecipientAuthorityUIDLimit && recipientCount <= maxLargePooledRecipientDispatchScratchCap {
+		largeRecipientDispatchScratchFreelist.mu.Lock()
+		if largeRecipientDispatchScratchFreelist.count > 0 {
+			largeRecipientDispatchScratchFreelist.count--
+			s := largeRecipientDispatchScratchFreelist.items[largeRecipientDispatchScratchFreelist.count]
+			largeRecipientDispatchScratchFreelist.items[largeRecipientDispatchScratchFreelist.count] = nil
+			largeRecipientDispatchScratchFreelist.mu.Unlock()
+			return s
+		}
+		largeRecipientDispatchScratchFreelist.mu.Unlock()
+		return &recipientDispatchScratch{largeTier: true}
+	}
 	return recipientDispatchScratchPool.Get().(*recipientDispatchScratch)
 }
 
@@ -106,55 +132,68 @@ func releaseRecipientDispatchScratch(s *recipientDispatchScratch) {
 	clear(s.normalizedRecipients)
 	clear(s.authorityResults)
 	clear(s.groups)
-	if cap(s.authorityUIDs) > maxPooledRecipientDispatchScratchCap {
+	maxCap := maxSmallPooledRecipientDispatchScratchCap
+	if s.largeTier {
+		maxCap = maxLargePooledRecipientDispatchScratchCap
+	}
+	if cap(s.authorityUIDs) > maxCap {
 		s.authorityUIDs = nil
 	} else {
 		s.authorityUIDs = s.authorityUIDs[:0]
 	}
-	if cap(s.authorityRecipient) > maxPooledRecipientDispatchScratchCap {
+	if cap(s.authorityRecipient) > maxCap {
 		s.authorityRecipient = nil
 	} else {
 		s.authorityRecipient = s.authorityRecipient[:0]
 	}
-	if cap(s.recipientAuthorityIndexes) > maxPooledRecipientDispatchScratchCap {
+	if cap(s.recipientAuthorityIndexes) > maxCap {
 		s.recipientAuthorityIndexes = nil
 	} else {
 		s.recipientAuthorityIndexes = s.recipientAuthorityIndexes[:0]
 	}
-	if cap(s.normalizedRecipients) > maxPooledRecipientDispatchScratchCap {
+	if cap(s.normalizedRecipients) > maxCap {
 		s.normalizedRecipients = nil
 	} else {
 		s.normalizedRecipients = s.normalizedRecipients[:0]
 	}
-	if cap(s.authorityResults) > maxPooledRecipientDispatchScratchCap {
+	if cap(s.authorityResults) > maxCap {
 		s.authorityResults = nil
 	} else {
 		s.authorityResults = s.authorityResults[:0]
 	}
-	if cap(s.groups) > maxPooledRecipientDispatchScratchCap {
+	if cap(s.groups) > maxCap {
 		s.groups = nil
 	} else {
 		s.groups = s.groups[:0]
 	}
-	if cap(s.deliveryOrder) > maxPooledRecipientDispatchScratchCap {
+	if cap(s.deliveryOrder) > maxCap {
 		s.deliveryOrder = nil
 	} else {
 		s.deliveryOrder = s.deliveryOrder[:0]
 	}
-	if cap(s.authorityGroupIndexes) > maxPooledRecipientDispatchScratchCap {
+	if cap(s.authorityGroupIndexes) > maxCap {
 		s.authorityGroupIndexes = nil
 	} else {
 		s.authorityGroupIndexes = s.authorityGroupIndexes[:0]
 	}
-	if cap(s.recipientGroupIndexes) > maxPooledRecipientDispatchScratchCap {
+	if cap(s.recipientGroupIndexes) > maxCap {
 		s.recipientGroupIndexes = nil
 	} else {
 		s.recipientGroupIndexes = s.recipientGroupIndexes[:0]
 	}
-	if len(s.seen) > maxPooledRecipientDispatchScratchCap {
+	if !s.largeTier || len(s.seen) > maxCap {
 		s.seen = nil
 	} else if s.seen != nil {
 		clear(s.seen)
+	}
+	if s.largeTier {
+		largeRecipientDispatchScratchFreelist.mu.Lock()
+		if largeRecipientDispatchScratchFreelist.count < largeRecipientDispatchScratchSlots {
+			largeRecipientDispatchScratchFreelist.items[largeRecipientDispatchScratchFreelist.count] = s
+			largeRecipientDispatchScratchFreelist.count++
+		}
+		largeRecipientDispatchScratchFreelist.mu.Unlock()
+		return
 	}
 	recipientDispatchScratchPool.Put(s)
 }
@@ -282,7 +321,7 @@ func dispatchSubscriberPagesForChannel(ctx context.Context, mode onlinedelivery.
 	pageSize := boundedPositive(ports.subscriberPageSize, defaultSubscriberScanPageSize)
 	cursor := ""
 	var result recipientDispatchResult
-	scratch := acquireRecipientDispatchScratch()
+	scratch := acquireRecipientDispatchScratch(pageSize)
 	defer releaseRecipientDispatchScratch(scratch)
 	for {
 		previousCursor := cursor
@@ -378,7 +417,7 @@ func dispatchRecipientSetResultForMode(ctx context.Context, mode onlinedelivery.
 	if len(recipients) <= 2 {
 		return dispatchSmallRecipientSetForMode(ctx, mode, event, recipients, ports)
 	}
-	scratch := acquireRecipientDispatchScratch()
+	scratch := acquireRecipientDispatchScratch(len(recipients))
 	defer releaseRecipientDispatchScratch(scratch)
 	return dispatchRecipientSetResultForModeWithScratch(ctx, mode, event, recipients, ports, scratch)
 }

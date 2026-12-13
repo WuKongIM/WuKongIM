@@ -75,16 +75,18 @@ func (h *Handler) OnSendBatch(items []coregateway.SendBatchItem) error {
 		}
 		return nil
 	}
-	for i := range items {
-		if !prechecked[i] {
-			continue
-		}
-		var trace sendTraceFields
-		if traceFields != nil {
-			trace = traceFields[i]
-		}
-		if err := complete(i, gatewayBatchSendack{result: precheckResults[i], source: precheckSources[i], class: precheckClasses[i], trace: trace}); err != nil {
-			return err
+	if len(prechecked) > 0 {
+		for i := range items {
+			if !prechecked[i] {
+				continue
+			}
+			var trace sendTraceFields
+			if traceFields != nil {
+				trace = traceFields[i]
+			}
+			if err := complete(i, gatewayBatchSendack{result: precheckResults[i], source: precheckSources[i], class: precheckClasses[i], trace: trace}); err != nil {
+				return err
+			}
 		}
 	}
 
