@@ -1993,6 +1993,7 @@ func (g *slot) leaderSummary() (LeaderSummary, error) {
 	}
 	return LeaderSummary{
 		SlotID:   g.status.SlotID,
+		NodeID:   g.status.NodeID,
 		LeaderID: g.status.LeaderID,
 		Term:     g.status.Term,
 		Role:     g.status.Role,

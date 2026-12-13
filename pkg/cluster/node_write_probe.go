@@ -292,7 +292,7 @@ func (n *Node) validateWriteProbeSlotStatuses(ctx context.Context, plan writePro
 		if err := ctxErr(ctx); err != nil {
 			return err
 		}
-		status, err := plan.localStatusRuntime.Status(multiraft.SlotID(slotID))
+		status, err := readSlotLeaderSummary(plan.localStatusRuntime, multiraft.SlotID(slotID))
 		if err != nil {
 			if contextError := writeProbeContextError(ctx, err); contextError != nil {
 				return contextError

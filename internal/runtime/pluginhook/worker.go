@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pluginevents "github.com/WuKongIM/WuKongIM/internal/contracts/pluginevents"
@@ -52,6 +53,18 @@ type ReceiveUsecase interface {
 // ReceiveBatchUsecase runs one batch while applying timeout independently to each recipient.
 type ReceiveBatchUsecase interface {
 	ReceiveOfflineBatchWithTimeout(context.Context, pluginevents.ReceiveOfflineBatch, time.Duration) error
+}
+
+// persistAfterCandidateProbe is an optional lock-free check allowing the worker
+// to short-circuit payload cloning when no PersistAfter plugin is registered.
+type persistAfterCandidateProbe interface {
+	HasPersistAfterCandidates() bool
+}
+
+// receiveCandidateProbe is an optional lock-free check allowing the worker to
+// short-circuit batch cloning when no Receive plugin is registered.
+type receiveCandidateProbe interface {
+	HasReceiveCandidates() bool
 }
 
 // Observer records enqueue and invoke outcomes for plugin hook runtime metrics.
@@ -107,18 +120,21 @@ type hookEvent struct {
 
 // Worker provides fail-open bounded admission for async plugin hook side effects.
 type Worker struct {
-	usecase        PersistAfterUsecase
-	receiveUsecase ReceiveUsecase
-	receiveBatch   ReceiveBatchUsecase
-	queueSize      int
-	workers        int
-	timeout        time.Duration
-	observer       Observer
-	logger         wklog.Logger
+	usecase           PersistAfterUsecase
+	receiveUsecase    ReceiveUsecase
+	receiveBatch      ReceiveBatchUsecase
+	persistAfterProbe func() bool
+	receiveProbe      func() bool
+	queueSize         int
+	workers           int
+	timeout           time.Duration
+	observer          Observer
+	logger            wklog.Logger
 
-	mu    sync.Mutex
-	state workerState
-	run   *workerRun
+	stateAtomic atomic.Uint32
+	mu          sync.Mutex
+	state       workerState
+	run         *workerRun
 }
 
 // NewWorker constructs a bounded plugin hook worker with normalized defaults.
@@ -151,16 +167,28 @@ func NewWorker(opts Options) *Worker {
 	} else if candidate, ok := opts.Usecase.(ReceiveBatchUsecase); ok {
 		receiveBatch = candidate
 	}
+	var persistAfterProbe func() bool
+	if probe, ok := opts.Usecase.(persistAfterCandidateProbe); ok {
+		persistAfterProbe = probe.HasPersistAfterCandidates
+	}
+	var receiveProbe func() bool
+	if probe, ok := receiveUsecase.(receiveCandidateProbe); ok {
+		receiveProbe = probe.HasReceiveCandidates
+	} else if probe, ok := opts.Usecase.(receiveCandidateProbe); ok {
+		receiveProbe = probe.HasReceiveCandidates
+	}
 	return &Worker{
-		usecase:        opts.Usecase,
-		receiveUsecase: receiveUsecase,
-		receiveBatch:   receiveBatch,
-		queueSize:      queueSize,
-		workers:        workers,
-		timeout:        timeout,
-		observer:       opts.Observer,
-		logger:         logger,
-		state:          workerStateClosed,
+		usecase:           opts.Usecase,
+		receiveUsecase:    receiveUsecase,
+		receiveBatch:      receiveBatch,
+		persistAfterProbe: persistAfterProbe,
+		receiveProbe:      receiveProbe,
+		queueSize:         queueSize,
+		workers:           workers,
+		timeout:           timeout,
+		observer:          opts.Observer,
+		logger:            logger,
+		state:             workerStateClosed,
 	}
 }
 
@@ -196,6 +224,7 @@ func (w *Worker) Start(ctx context.Context) error {
 	}
 	w.run = run
 	w.state = workerStateOpen
+	w.stateAtomic.Store(uint32(workerStateOpen))
 
 	var runWG sync.WaitGroup
 	runWG.Add(w.workers)
@@ -236,17 +265,60 @@ func (w *Worker) Stop(ctx context.Context) error {
 
 // EnqueuePersistAfter clones the event and attempts bounded admission without failing the caller.
 func (w *Worker) EnqueuePersistAfter(_ context.Context, event pluginevents.PersistAfterCommitted) {
+	if w == nil {
+		return
+	}
+	if w.tryFastNoCandidates(hookEventPersistAfter, w.persistAfterProbe) {
+		return
+	}
 	w.enqueue(hookEvent{kind: hookEventPersistAfter, persistAfter: event.Clone()}, w.observePersistAfterEnqueue)
 }
 
 // EnqueueReceive clones the event and attempts bounded admission without failing the caller.
 func (w *Worker) EnqueueReceive(_ context.Context, event pluginevents.ReceiveOffline) {
+	if w == nil {
+		return
+	}
+	if w.tryFastNoCandidates(hookEventReceive, w.receiveProbe) {
+		return
+	}
 	w.enqueue(hookEvent{kind: hookEventReceive, receive: event.Clone()}, w.observeReceiveEnqueue)
 }
 
 // EnqueueReceiveBatch clones shared mutable fields once and admits the whole recipient batch.
 func (w *Worker) EnqueueReceiveBatch(_ context.Context, event pluginevents.ReceiveOfflineBatch) {
+	if w == nil {
+		return
+	}
+	if w.tryFastNoCandidates(hookEventReceiveBatch, w.receiveProbe) {
+		return
+	}
 	w.enqueue(hookEvent{kind: hookEventReceiveBatch, receiveBatch: event.Clone()}, w.observeReceiveEnqueue)
+}
+
+// tryFastNoCandidates short-circuits cloning and channel admission when no plugin
+// currently advertises the target hook, while preserving open/closed enqueue and
+// ok invoke metrics identically to an empty async invocation.
+func (w *Worker) tryFastNoCandidates(kind hookEventKind, probe func() bool) bool {
+	if probe == nil || probe() {
+		return false
+	}
+	if workerState(w.stateAtomic.Load()) != workerStateOpen {
+		w.observeEnqueueByKind(kind, enqueueResultClosed, 0)
+		return true
+	}
+	w.observeEnqueueByKind(kind, enqueueResultAccepted, 0)
+	w.observeInvoke(kind, invokeResultOK, 0)
+	return true
+}
+
+func (w *Worker) observeEnqueueByKind(kind hookEventKind, result string, wait time.Duration) {
+	switch kind {
+	case hookEventPersistAfter:
+		w.observePersistAfterEnqueue(result, wait)
+	case hookEventReceive, hookEventReceiveBatch:
+		w.observeReceiveEnqueue(result, wait)
+	}
 }
 
 func (w *Worker) enqueue(event hookEvent, observe func(string, time.Duration)) {
@@ -326,6 +398,7 @@ func (w *Worker) beginStop() (*workerRun, error) {
 	case workerStateOpen:
 		run := w.run
 		w.state = workerStateClosing
+		w.stateAtomic.Store(uint32(workerStateClosing))
 		if run != nil {
 			run.cancel()
 			close(run.acceptDone)
@@ -347,6 +420,7 @@ func (w *Worker) finalizeRun(run *workerRun) {
 	if w.run == run {
 		w.run = nil
 		w.state = workerStateClosed
+		w.stateAtomic.Store(uint32(workerStateClosed))
 	}
 	w.mu.Unlock()
 

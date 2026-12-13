@@ -20,6 +20,26 @@ type slotStatusRuntime interface {
 	Status(multiraft.SlotID) (multiraft.Status, error)
 }
 
+// readSlotLeaderSummary prefers the allocation-free LeaderSummary fast path
+// when the Slot runtime provides it, falling back to full Status snapshots for
+// narrower test doubles.
+func readSlotLeaderSummary(runtime slotStatusRuntime, slotID multiraft.SlotID) (multiraft.LeaderSummary, error) {
+	if reader, ok := runtime.(leaderSummaryReader); ok {
+		return reader.LeaderSummary(slotID)
+	}
+	status, err := runtime.Status(slotID)
+	if err != nil {
+		return multiraft.LeaderSummary{}, err
+	}
+	return multiraft.LeaderSummary{
+		SlotID:   status.SlotID,
+		NodeID:   status.NodeID,
+		LeaderID: status.LeaderID,
+		Term:     status.Term,
+		Role:     status.Role,
+	}, nil
+}
+
 type slotStatusClient struct {
 	caller clusternet.Caller
 }
@@ -59,7 +79,7 @@ func (h slotStatusHandler) HandleRPC(ctx context.Context, payload []byte) ([]byt
 		if slotID == 0 {
 			continue
 		}
-		status, err := h.runtime.Status(multiraft.SlotID(slotID))
+		status, err := readSlotLeaderSummary(h.runtime, multiraft.SlotID(slotID))
 		if err != nil || status.LeaderID == 0 {
 			continue
 		}

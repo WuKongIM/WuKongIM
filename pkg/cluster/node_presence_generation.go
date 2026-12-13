@@ -270,7 +270,7 @@ func (n *Node) checkPresenceFence(f controller.PresenceFence, requireLocal bool)
 	if f.LeaderNodeID != n.cfg.NodeID || n.slotStatusRuntime == nil {
 		return controller.PresenceRejection(controller.PresenceRejectFenceNotLocalLeader)
 	}
-	status, err := n.slotStatusRuntime.Status(multiraft.SlotID(f.SlotID))
+	status, err := readSlotLeaderSummary(n.slotStatusRuntime, multiraft.SlotID(f.SlotID))
 	if err != nil {
 		return err
 	}
