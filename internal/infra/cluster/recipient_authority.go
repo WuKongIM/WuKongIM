@@ -27,10 +27,19 @@ type recipientAuthorityPartialBatchIntoNode interface {
 	RouteAuthoritiesPartialInto([]string, []pkgcluster.RouteAuthorityResult) ([]pkgcluster.RouteAuthorityResult, error)
 }
 
-const maxPooledRouteAuthorityScratchCap = 4096
+const (
+	// Small/medium lookups (<= 512 UIDs) use the general sync.Pool without
+	// pinning multi-hundred-KB buffers across idle workers.
+	maxSmallPooledRouteAuthorityScratchCap = 512
+	// Large lookups (513..16384 UIDs, covering GroupLarge 1k..10k dispatches
+	// and 1024-item subscriber pages) reuse a bounded GC-surviving freelist.
+	maxLargePooledRouteAuthorityScratchCap = 16384
+	largeRouteAuthorityScratchSlots        = 8
+)
 
 type routeAuthorityScratch struct {
-	items []pkgcluster.RouteAuthorityResult
+	largeTier bool
+	items     []pkgcluster.RouteAuthorityResult
 }
 
 var recipientAuthorityRouteScratchPool = sync.Pool{
@@ -39,7 +48,25 @@ var recipientAuthorityRouteScratchPool = sync.Pool{
 	},
 }
 
-func acquireRouteAuthorityScratch() *routeAuthorityScratch {
+var largeRouteAuthorityScratchFreelist struct {
+	mu    sync.Mutex
+	items [largeRouteAuthorityScratchSlots]*routeAuthorityScratch
+	count int
+}
+
+func acquireRouteAuthorityScratch(uidCount int) *routeAuthorityScratch {
+	if uidCount > maxSmallPooledRouteAuthorityScratchCap && uidCount <= maxLargePooledRouteAuthorityScratchCap {
+		largeRouteAuthorityScratchFreelist.mu.Lock()
+		if largeRouteAuthorityScratchFreelist.count > 0 {
+			largeRouteAuthorityScratchFreelist.count--
+			s := largeRouteAuthorityScratchFreelist.items[largeRouteAuthorityScratchFreelist.count]
+			largeRouteAuthorityScratchFreelist.items[largeRouteAuthorityScratchFreelist.count] = nil
+			largeRouteAuthorityScratchFreelist.mu.Unlock()
+			return s
+		}
+		largeRouteAuthorityScratchFreelist.mu.Unlock()
+		return &routeAuthorityScratch{largeTier: true}
+	}
 	return recipientAuthorityRouteScratchPool.Get().(*routeAuthorityScratch)
 }
 
@@ -47,12 +74,28 @@ func releaseRouteAuthorityScratch(s *routeAuthorityScratch) {
 	if s == nil {
 		return
 	}
-	if cap(s.items) > maxPooledRouteAuthorityScratchCap {
+	clear(s.items)
+	maxCap := maxSmallPooledRouteAuthorityScratchCap
+	if s.largeTier {
+		maxCap = maxLargePooledRouteAuthorityScratchCap
+	}
+	if cap(s.items) > maxCap {
 		s.items = nil
+		if !s.largeTier {
+			recipientAuthorityRouteScratchPool.Put(s)
+		}
 		return
 	}
-	clear(s.items)
 	s.items = s.items[:0]
+	if s.largeTier {
+		largeRouteAuthorityScratchFreelist.mu.Lock()
+		if largeRouteAuthorityScratchFreelist.count < largeRouteAuthorityScratchSlots {
+			largeRouteAuthorityScratchFreelist.items[largeRouteAuthorityScratchFreelist.count] = s
+			largeRouteAuthorityScratchFreelist.count++
+		}
+		largeRouteAuthorityScratchFreelist.mu.Unlock()
+		return
+	}
 	recipientAuthorityRouteScratchPool.Put(s)
 }
 
@@ -194,7 +237,7 @@ func (r *RecipientAuthorityResolver) resolveRecipientAuthoritiesInto(
 		return dst[:0], nil
 	}
 	if authorityNode, ok := r.node.(recipientAuthorityPartialBatchIntoNode); ok {
-		scratch := acquireRouteAuthorityScratch()
+		scratch := acquireRouteAuthorityScratch(len(uids))
 		authorities, err := authorityNode.RouteAuthoritiesPartialInto(uids, scratch.items[:0])
 		if err != nil {
 			scratch.items = authorities

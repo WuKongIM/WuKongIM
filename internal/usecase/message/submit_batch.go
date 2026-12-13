@@ -1,8 +1,10 @@
 package message
 
 import (
+	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
@@ -31,8 +33,298 @@ func (a *App) SubmitBatchEach(items []SendBatchItem, emit func(int, SendBatchIte
 	if a == nil || a.batchAdmission == nil {
 		return ErrRouteNotReady
 	}
+	if len(items) == 1 {
+		a.submitBatchEachOne(items[0], emit, a.batchAdmission, complete)
+		return nil
+	}
 	_ = a.sendBatchEach(items, emit, a.batchAdmission, complete)
 	return nil
+}
+
+type singleSubmitCallback struct {
+	app                *App
+	emit               func(int, SendBatchItemResult) error
+	cancel             context.CancelFunc
+	complete           func(error)
+	invariantErr       error
+	deadline           time.Time
+	permissionDuration time.Duration
+	preAppendDuration  time.Duration
+	startedAt          time.Time
+	traceEnabled       bool
+	trace              sendBatchPublicationTrace
+	// cb caches the bound method value s.finish once per pooled object so
+	// single-item SubmitBatchEach incurs zero closure allocation on the hot path.
+	cb   func([]SendBatchItemResult)
+	done atomic.Bool
+}
+
+var singleSubmitCallbackPool sync.Pool
+
+var singleSendBatchItemBufPool = sync.Pool{
+	New: func() any {
+		return new([1]SendBatchItem)
+	},
+}
+
+func acquireSingleSubmitCallback() *singleSubmitCallback {
+	s, _ := singleSubmitCallbackPool.Get().(*singleSubmitCallback)
+	if s == nil {
+		s = &singleSubmitCallback{}
+		s.cb = s.finish
+	}
+	s.done.Store(false)
+	return s
+}
+
+func (s *singleSubmitCallback) finish(results []SendBatchItemResult) {
+	if !s.done.CompareAndSwap(false, true) {
+		return
+	}
+	var readyAt time.Time
+	if s.traceEnabled {
+		readyAt = time.Now()
+	}
+	app := s.app
+	emit := s.emit
+	cancel := s.cancel
+	complete := s.complete
+	invariantErr := s.invariantErr
+	deadline := s.deadline
+	permissionDuration := s.permissionDuration
+	preAppendDuration := s.preAppendDuration
+	startedAt := s.startedAt
+	traceEnabled := s.traceEnabled
+	trace := s.trace
+
+	s.resetAndRelease()
+
+	duration := time.Since(startedAt)
+	var result SendBatchItemResult
+	if len(results) != 1 {
+		result = SendBatchItemResult{Result: SendResult{Reason: ReasonSystemError}, Err: ErrSendBatchEmissionMismatch}
+	} else {
+		result = results[0]
+	}
+	stageResult := sendBatchStageResultOK
+	if result.Err != nil {
+		stageResult = sendBatchStageResultErr
+	}
+	result.Err = annotateSendBatchTimeout(result.Err, SendBatchFailureDiagnostics{
+		FailedStage:                sendBatchStageSubmitter,
+		Permission:                 permissionDuration,
+		PreAppend:                  preAppendDuration,
+		Submitter:                  duration,
+		DeadlineBudgetBeforeSubmit: sendBatchDeadlineBudget(deadline, startedAt),
+	})
+	app.observeSendBatchStage(sendBatchStageSubmitter, stageResult, 1, duration)
+	if traceEnabled {
+		recordSinglePublicationWait(trace, readyAt)
+	}
+	emitErr := emit(0, result)
+	cancel()
+	if invariantErr != nil {
+		emitErr = errors.Join(emitErr, invariantErr)
+	}
+	complete(emitErr)
+}
+
+func (s *singleSubmitCallback) finishRejected(rejectErr error) {
+	if !s.done.CompareAndSwap(false, true) {
+		return
+	}
+	var readyAt time.Time
+	if s.traceEnabled {
+		readyAt = time.Now()
+	}
+	app := s.app
+	emit := s.emit
+	cancel := s.cancel
+	complete := s.complete
+	invariantErr := s.invariantErr
+	deadline := s.deadline
+	permissionDuration := s.permissionDuration
+	preAppendDuration := s.preAppendDuration
+	startedAt := s.startedAt
+	traceEnabled := s.traceEnabled
+	trace := s.trace
+
+	s.resetAndRelease()
+
+	duration := time.Since(startedAt)
+	result := SendBatchItemResult{
+		Err: annotateSendBatchTimeout(rejectErr, SendBatchFailureDiagnostics{
+			FailedStage:                sendBatchStageSubmitter,
+			Permission:                 permissionDuration,
+			PreAppend:                  preAppendDuration,
+			Submitter:                  duration,
+			DeadlineBudgetBeforeSubmit: sendBatchDeadlineBudget(deadline, startedAt),
+		}),
+	}
+	app.observeSendBatchStage(sendBatchStageSubmitter, sendBatchStageResultErr, 1, duration)
+	if traceEnabled {
+		recordSinglePublicationWait(trace, readyAt)
+	}
+	emitErr := emit(0, result)
+	cancel()
+	if invariantErr != nil {
+		emitErr = errors.Join(emitErr, invariantErr)
+	}
+	complete(emitErr)
+}
+
+func (s *singleSubmitCallback) resetAndRelease() {
+	s.app = nil
+	s.emit = nil
+	s.cancel = nil
+	s.complete = nil
+	s.invariantErr = nil
+	s.deadline = time.Time{}
+	s.permissionDuration = 0
+	s.preAppendDuration = 0
+	s.startedAt = time.Time{}
+	s.traceEnabled = false
+	s.trace = sendBatchPublicationTrace{}
+	singleSubmitCallbackPool.Put(s)
+}
+
+func recordSinglePublicationWait(trace sendBatchPublicationTrace, readyAt time.Time) {
+	startedAt := time.Now()
+	if readyAt.IsZero() || startedAt.Before(readyAt) {
+		return
+	}
+	sendtrace.Record(sendtrace.Event{
+		Stage:       sendtrace.StageMessageResultPublicationWait,
+		At:          readyAt,
+		Duration:    startedAt.Sub(readyAt),
+		TraceID:     trace.traceID,
+		ClientMsgNo: trace.clientMsgNo,
+		NodeID:      trace.nodeID,
+		Result:      sendtrace.ResultOK,
+	})
+}
+
+func finishSingleBatchEmit(
+	emit func(int, SendBatchItemResult) error,
+	cancel context.CancelFunc,
+	complete func(error),
+	invariantErr error,
+	res SendBatchItemResult,
+	traceEnabled bool,
+	trace sendBatchPublicationTrace,
+) {
+	if traceEnabled {
+		recordSinglePublicationWait(trace, time.Now())
+	}
+	emitErr := emit(0, res)
+	cancel()
+	if invariantErr != nil {
+		emitErr = errors.Join(emitErr, invariantErr)
+	}
+	complete(emitErr)
+}
+
+// submitBatchEachOne executes a single-item SubmitBatchEach with identical
+// permission, thread-root, person-directory, beforeSendHook, deadline, trace,
+// and async admission contracts while bypassing multi-session scheduling tables.
+func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchItemResult) error, admission BatchAdmission, complete func(error)) {
+	item, cancelDeadline := bindSendBatchItemDeadline(item)
+	ctx := item.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	traceEnabled := sendtrace.Enabled()
+	var trace sendBatchPublicationTrace
+	if traceEnabled {
+		trace = sendBatchPublicationTrace{
+			traceID:     item.Command.TraceID,
+			clientMsgNo: item.Command.ClientMsgNo,
+			nodeID:      item.Command.SenderNodeID,
+		}
+	}
+
+	permissionStartedAt := time.Now()
+	outcome := a.resolveSingleSendPermission(ctx, item)
+	permissionResult := sendBatchStageResultOK
+	if outcome.err != nil {
+		permissionResult = sendBatchStageResultErr
+	}
+	permissionDuration := time.Since(permissionStartedAt)
+	a.observeSendBatchStage(sendBatchStagePermission, permissionResult, 1, permissionDuration)
+	recordPreparationAttempt(ctx, sendtrace.StageMessagePermissionBatch, permissionStartedAt, permissionDuration, permissionResult)
+	if outcome.err != nil || outcome.reason != ReasonSuccess {
+		finishSingleBatchEmit(emit, cancelDeadline, complete, nil, SendBatchItemResult{
+			Result: SendResult{Reason: outcome.reason},
+			Err:    outcome.err,
+		}, traceEnabled, trace)
+		return
+	}
+	item.Command.ChannelID = outcome.channelID
+	if item.Command.ChannelType == channelTypeThread {
+		if rootReason, rootErr := a.validateThreadRootForSend(ctx, item.Command); rootErr != nil || rootReason != ReasonSuccess {
+			finishSingleBatchEmit(emit, cancelDeadline, complete, nil, SendBatchItemResult{
+				Result: SendResult{Reason: rootReason},
+				Err:    rootErr,
+			}, traceEnabled, trace)
+			return
+		}
+	}
+
+	preAppendStartedAt := time.Now()
+	var fact *PersonDirectoryChannelFact
+	if outcome.hasPersonDirectoryFact {
+		fact = &outcome.personDirectoryFactVal
+	}
+	directoryErr, invariantErr := a.admitSinglePersonDirectory(ctx, &item.Command, fact)
+	if directoryErr != nil {
+		finishSingleBatchEmit(emit, cancelDeadline, complete, invariantErr, SendBatchItemResult{
+			Result: SendResult{Reason: ReasonSystemError},
+			Err:    directoryErr,
+		}, traceEnabled, trace)
+		return
+	}
+	cmd, reason, hookErr := a.beforeSendHook(ctx, item.Command)
+	preAppendResult := sendBatchStageResultOK
+	if hookErr != nil {
+		preAppendResult = sendBatchStageResultErr
+	}
+	preAppendDuration := time.Since(preAppendStartedAt)
+	a.observeSendBatchStage(sendBatchStagePreAppend, preAppendResult, 1, preAppendDuration)
+	recordPreparationAttempt(ctx, sendtrace.StageMessagePreAppend, preAppendStartedAt, preAppendDuration, preAppendResult)
+	if hookErr != nil || reason != ReasonSuccess {
+		finishSingleBatchEmit(emit, cancelDeadline, complete, invariantErr, SendBatchItemResult{
+			Result: SendResult{Reason: reason},
+			Err:    hookErr,
+		}, traceEnabled, trace)
+		return
+	}
+	item.Command = cmd
+
+	submitterStartedAt := time.Now()
+	state := acquireSingleSubmitCallback()
+	state.app = a
+	state.emit = emit
+	state.cancel = cancelDeadline
+	state.complete = complete
+	state.invariantErr = invariantErr
+	state.deadline = item.Deadline
+	state.permissionDuration = permissionDuration
+	state.preAppendDuration = preAppendDuration
+	state.startedAt = submitterStartedAt
+	state.traceEnabled = traceEnabled
+	state.trace = trace
+
+	// BatchAdmission copies descriptors synchronously before returning, so a
+	// caller-owned pooled buffer avoids heap-allocating []SendBatchItem without
+	// racing against inline or asynchronous state.cb completion.
+	itemBuf := singleSendBatchItemBufPool.Get().(*[1]SendBatchItem)
+	itemBuf[0] = item
+	err := admission.Submit(itemBuf[:1], state.cb)
+	itemBuf[0] = SendBatchItem{}
+	singleSendBatchItemBufPool.Put(itemBuf)
+	if err != nil {
+		state.finishRejected(err)
+	}
 }
 
 // sendBatchPublication owns only result publication. Preparation must never read

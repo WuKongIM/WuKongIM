@@ -118,6 +118,7 @@ type connState struct {
 	notifyClose      bool
 	pressureMu       sync.Mutex
 	pressureClosed   bool
+	pressureSource   string
 
 	mode       connMode
 	wsInbound  []byte
@@ -166,13 +167,14 @@ func newConnState(id uint64, raw gnetv2.Conn, runtime *listenerRuntime) *connSta
 	}
 
 	state := &connState{
-		raw:        raw,
-		runtime:    runtime,
-		id:         id,
-		localAddr:  localAddr,
-		remoteAddr: peerAddr,
-		peerAddr:   peerAddr,
-		mode:       mode,
+		raw:            raw,
+		runtime:        runtime,
+		id:             id,
+		localAddr:      localAddr,
+		remoteAddr:     peerAddr,
+		peerAddr:       peerAddr,
+		pressureSource: connPressureSource(id),
+		mode:           mode,
 	}
 	if runtime != nil {
 		state.maxPendingBytes = runtime.opts.MaxPendingBytes
@@ -957,7 +959,10 @@ func (s *connState) observeTransportSnapshot(snapshot transportPressureSnapshot)
 	if s.pressureClosed {
 		return
 	}
-	s.runtime.observeTransportPressure(connPressureSource(s.id), snapshot)
+	if s.pressureSource == "" {
+		s.pressureSource = connPressureSource(s.id)
+	}
+	s.runtime.observeTransportPressure(s.pressureSource, snapshot)
 }
 
 func (s *connState) observeTransport(name, queue string, depth, capacity int, bytes, bytesCapacity int64, result string) {
@@ -1110,7 +1115,10 @@ func (s *connState) closeTransportPressure() {
 		return
 	}
 	s.pressureClosed = true
-	s.runtime.clearTransportPressureSource(connPressureSource(s.id))
+	if s.pressureSource == "" {
+		s.pressureSource = connPressureSource(s.id)
+	}
+	s.runtime.clearTransportPressureSource(s.pressureSource)
 }
 
 func (r *listenerRuntime) transportPressureAggregator() *transportPressureAggregator {

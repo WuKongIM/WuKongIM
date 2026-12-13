@@ -315,8 +315,10 @@ func (a *App) sendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemR
 			a.submitSendBatchLane(prepared, contexts, allowedItems, indexes, results, permissionDuration, preAppendStartedAt, preAppendResult, admission, finalize)
 		}
 	}
-	directoryGroups := make([]sendBatchDirectoryGroup, 0, len(items))
-	directoryGroupByChannel := make(map[string]int, len(items))
+	var (
+		directoryGroups         []sendBatchDirectoryGroup
+		directoryGroupByChannel map[string]int
+	)
 	if a != nil && a.personDirectory != nil {
 		for i := range prepared {
 			prepared[i].Command.PersonDirectoryFence = metadb.PersonDirectoryAppendFence{}
@@ -326,6 +328,10 @@ func (a *App) sendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemR
 			if personDirectoryReady(prepared[i].Command, directoryFacts[i]) {
 				prepared[i].Command.PersonDirectoryFence = directoryFacts[i].PersonDirectoryFence
 				continue
+			}
+			if directoryGroupByChannel == nil {
+				directoryGroups = make([]sendBatchDirectoryGroup, 0, len(items))
+				directoryGroupByChannel = make(map[string]int, len(items))
 			}
 			channelID := prepared[i].Command.ChannelID
 			groupIndex, ok := directoryGroupByChannel[channelID]
@@ -337,17 +343,26 @@ func (a *App) sendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemR
 			directoryGroups[groupIndex].indexes = append(directoryGroups[groupIndex].indexes, i)
 		}
 	}
-	coldItems := make([]bool, len(items))
-	coldDirectoryGroups := make([]sendBatchDirectoryGroup, 0, len(directoryGroups))
-	for _, group := range directoryGroups {
-		coldDirectoryGroups = append(coldDirectoryGroups, group)
-		for _, index := range group.indexes {
-			coldItems[index] = true
+	var coldDirectoryGroups []sendBatchDirectoryGroup
+	if len(directoryGroups) == 0 {
+		for i := range items {
+			if allowedItems[i] {
+				readyForSubmit[i] = true
+			}
 		}
-	}
-	for i := range items {
-		if allowedItems[i] && !coldItems[i] {
-			readyForSubmit[i] = true
+	} else {
+		coldItems := make([]bool, len(items))
+		coldDirectoryGroups = make([]sendBatchDirectoryGroup, 0, len(directoryGroups))
+		for _, group := range directoryGroups {
+			coldDirectoryGroups = append(coldDirectoryGroups, group)
+			for _, index := range group.indexes {
+				coldItems[index] = true
+			}
+		}
+		for i := range items {
+			if allowedItems[i] && !coldItems[i] {
+				readyForSubmit[i] = true
+			}
 		}
 	}
 	drainReady(sendBatchStageResultOK)

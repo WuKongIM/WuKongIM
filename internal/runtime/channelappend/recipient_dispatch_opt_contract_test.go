@@ -3,7 +3,9 @@ package channelappend
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -242,6 +244,118 @@ func TestCommitEffectRunIntoSingleEventZeroAlloc(t *testing.T) {
 	}
 }
 
+func TestLargeRecipientScratchFreelistSurvivesGCAndBoundsOversized(t *testing.T) {
+	resolver := &intoAuthorityResolverForOptTest{
+		resolve: func(uid string) (RecipientAuthorityTarget, error) {
+			hs := uint16(hashString64(uid) % 256)
+			return RecipientAuthorityTarget{
+				HashSlot: hs, SlotID: uint32(hs%10 + 1), LeaderNodeID: uint64(hs%3 + 1),
+				LeaderTerm: 1, ConfigEpoch: 1, RouteRevision: 1,
+			}, nil
+		},
+	}
+	makeRecipients := func(prefix string, n int) []Recipient {
+		out := make([]Recipient, n)
+		for i := range out {
+			out[i].UID = prefix + strconv.Itoa(i)
+		}
+		return out
+	}
+
+	// Failure mode 1: 8192-member GroupLarge scratch must survive GC cycles
+	// without re-allocating scratch slices or seen map (only recipientStorage + allTargets).
+	recips8k := makeRecipients("g8k-", 8192)
+	event := CommittedEnvelope{MessageID: 1, MessageSeq: 1, ChannelID: "group-8k", ChannelType: 2}
+	enq := &benchmarkCountingDeliveryEnqueuer{}
+	ports := commitPorts{recipientAuthorityResolver: resolver, deliveryEnqueuer: enq, recipientBatchSize: 512}
+	if _, err := dispatchRecipientSetResultForMode(context.Background(), onlinedelivery.ModeDurable, event, recips8k, ports); err != nil {
+		t.Fatalf("warmup 8192 dispatch err = %v", err)
+	}
+	// Force two full GCs to wipe any sync.Pool entries; bounded large freelist must survive.
+	runtime.GC()
+	runtime.GC()
+	if !raceEnabled {
+		allocs := testing.AllocsPerRun(20, func() {
+			if _, err := dispatchRecipientSetResultForMode(context.Background(), onlinedelivery.ModeDurable, event, recips8k, ports); err != nil {
+				t.Fatalf("8192 dispatch err = %v", err)
+			}
+		})
+		if allocs > 2 {
+			t.Fatalf("group-8192 dispatch allocs/op after GC = %.1f, want <= 2 (large scratch evicted on release or GC)", allocs)
+		}
+	}
+
+	// Failure mode 2: stale seen/slices in large freelist must never bleed into a subsequent group.
+	recipsTrimDup := makeRecipients("dup-", 6000)
+	recipsTrimDup[0].UID = " dup-0 "
+	recipsTrimDup[1].UID = "dup-0"
+	capEnq1 := &capturingDeliveryEnqueuerForOptTest{}
+	ports1 := commitPorts{recipientAuthorityResolver: resolver, deliveryEnqueuer: capEnq1, recipientBatchSize: 512}
+	if _, err := dispatchRecipientSetResultForMode(context.Background(), onlinedelivery.ModeDurable, event, recipsTrimDup, ports1); err != nil {
+		t.Fatalf("dup-6000 dispatch err = %v", err)
+	}
+	recipsFresh := makeRecipients("fresh-", 6000)
+	capEnq2 := &capturingDeliveryEnqueuerForOptTest{}
+	ports2 := commitPorts{recipientAuthorityResolver: resolver, deliveryEnqueuer: capEnq2, recipientBatchSize: 512}
+	if _, err := dispatchRecipientSetResultForMode(context.Background(), onlinedelivery.ModeDurable, event, recipsFresh, ports2); err != nil {
+		t.Fatalf("fresh-6000 dispatch err = %v", err)
+	}
+	delivered := 0
+	for _, plan := range capEnq2.plans {
+		for _, tb := range plan.Targets {
+			for _, r := range tb.Recipients {
+				if len(r.UID) < 6 || r.UID[:6] != "fresh-" {
+					t.Fatalf("stale UID leaked across large scratch reuse: %q", r.UID)
+				}
+				delivered++
+			}
+		}
+	}
+	if delivered != 6000 {
+		t.Fatalf("fresh-6000 delivered = %d, want 6000", delivered)
+	}
+
+	// Failure mode 3: oversized (>16384) recipient set must succeed without pinning
+	// oversized slices into the large freelist.
+	recipsOversized := makeRecipients("over-", 17000)
+	capEnqOver := &capturingDeliveryEnqueuerForOptTest{}
+	portsOver := commitPorts{recipientAuthorityResolver: resolver, deliveryEnqueuer: capEnqOver, recipientBatchSize: 512}
+	if _, err := dispatchRecipientSetResultForMode(context.Background(), onlinedelivery.ModeDurable, event, recipsOversized, portsOver); err != nil {
+		t.Fatalf("oversized-17000 dispatch err = %v", err)
+	}
+	overTotal := 0
+	for _, plan := range capEnqOver.plans {
+		for _, tb := range plan.Targets {
+			overTotal += len(tb.Recipients)
+		}
+	}
+	if overTotal != 17000 {
+		t.Fatalf("oversized-17000 delivered = %d, want 17000", overTotal)
+	}
+
+	// Failure mode 4: concurrent burst exceeding freelist slot count must be race-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			localRecips := makeRecipients("c-"+strconv.Itoa(id)+"-", 5000)
+			localEnq := &benchmarkCountingDeliveryEnqueuer{}
+			localPorts := commitPorts{recipientAuthorityResolver: resolver, deliveryEnqueuer: localEnq, recipientBatchSize: 512}
+			for iter := 0; iter < 3; iter++ {
+				if _, err := dispatchRecipientSetResultForMode(context.Background(), onlinedelivery.ModeDurable, event, localRecips, localPorts); err != nil {
+					t.Errorf("concurrent 5000 dispatch err = %v", err)
+					return
+				}
+			}
+			if got, want := localEnq.recipients.Load(), uint64(15000); got != want {
+				t.Errorf("concurrent 5000 recipients = %d, want %d", got, want)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
 func BenchmarkRecipientDispatchHotPaths(b *testing.B) {
 	resolver := &intoAuthorityResolverForOptTest{
 		resolve: func(uid string) (RecipientAuthorityTarget, error) {
@@ -271,7 +385,7 @@ func BenchmarkRecipientDispatchHotPaths(b *testing.B) {
 		}
 	})
 
-	for _, count := range []int{64, 512, 1024} {
+	for _, count := range []int{64, 512, 1024, 8192} {
 		recips := make([]Recipient, count)
 		for i := range recips {
 			recips[i].UID = "u-" + strconv.Itoa(i)
