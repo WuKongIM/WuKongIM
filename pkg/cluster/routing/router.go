@@ -114,14 +114,23 @@ func (r *Router) RouteAuthorities(keys []string) ([]AuthorityRoute, error) {
 // and returns aligned lightweight authority results. The outer error reports
 // only a missing route table; key-specific failures stay in their result.
 func (r *Router) RouteAuthoritiesPartial(keys []string) ([]AuthorityRouteResult, error) {
+	return r.RouteAuthoritiesPartialInto(keys, nil)
+}
+
+// RouteAuthoritiesPartialInto routes every key through one current table
+// snapshot into dst when its capacity suffices, preserving aligned failures.
+func (r *Router) RouteAuthoritiesPartialInto(keys []string, dst []AuthorityRouteResult) ([]AuthorityRouteResult, error) {
 	if len(keys) == 0 {
-		return nil, nil
+		if dst == nil {
+			return nil, nil
+		}
+		return dst[:0], nil
 	}
 	table := r.Table()
 	if table == nil {
 		return nil, ErrRouteNotReady
 	}
-	return table.RouteAuthoritiesPartial(keys)
+	return table.RouteAuthoritiesPartialInto(keys, dst)
 }
 
 // RouteKeysPartial routes every key through one current table snapshot and preserves aligned failures.

@@ -310,6 +310,14 @@ type BatchRecipientAuthorityResolver interface {
 	ResolveRecipientAuthorities(context.Context, []string) ([]RecipientAuthorityResult, error)
 }
 
+// BatchRecipientAuthorityResolverInto is an optional allocation-reusing batch
+// extension that writes aligned authority results into dst when its capacity
+// suffices. The implementation must overwrite every slot in [0, len(uids)) and
+// must not retain the borrowed UID slice after return.
+type BatchRecipientAuthorityResolverInto interface {
+	ResolveRecipientAuthoritiesInto(context.Context, []string, []RecipientAuthorityResult) ([]RecipientAuthorityResult, error)
+}
+
 // OnlineDeliveryEnqueuer accepts one bounded exact-target plan after
 // recipient selection.
 type OnlineDeliveryEnqueuer interface {

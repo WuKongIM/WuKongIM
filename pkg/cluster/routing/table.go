@@ -131,21 +131,37 @@ func (t *Table) RouteAuthorityKey(key string) (AuthorityRoute, uint16, error) {
 // RouteAuthoritiesPartial routes keys through this immutable table snapshot
 // and keeps key-specific failures aligned with the input order.
 func (t *Table) RouteAuthoritiesPartial(keys []string) ([]AuthorityRouteResult, error) {
+	return t.RouteAuthoritiesPartialInto(keys, nil)
+}
+
+// RouteAuthoritiesPartialInto routes keys through this immutable table snapshot
+// into dst when its capacity suffices, overwriting every aligned result slot.
+func (t *Table) RouteAuthoritiesPartialInto(keys []string, dst []AuthorityRouteResult) ([]AuthorityRouteResult, error) {
 	if len(keys) == 0 {
-		return nil, nil
+		if dst == nil {
+			return nil, nil
+		}
+		return dst[:0], nil
 	}
 	if t == nil {
 		return nil, ErrRouteNotReady
 	}
-	results := make([]AuthorityRouteResult, len(keys))
+	var results []AuthorityRouteResult
+	if cap(dst) >= len(keys) {
+		results = dst[:len(keys)]
+	} else {
+		results = make([]AuthorityRouteResult, len(keys))
+	}
 	for i, key := range keys {
 		hashSlot := HashSlotForKey(key, t.HashSlotCount)
 		route, err := t.routeAuthorityHashSlot(hashSlot)
 		if err != nil {
-			results[i].Err = fmt.Errorf("route authority key index=%d key=%q hashSlot=%d: %w", i, key, hashSlot, err)
+			results[i] = AuthorityRouteResult{
+				Err: fmt.Errorf("route authority key index=%d key=%q hashSlot=%d: %w", i, key, hashSlot, err),
+			}
 			continue
 		}
-		results[i].Authority = route
+		results[i] = AuthorityRouteResult{Authority: route}
 	}
 	return results, nil
 }
