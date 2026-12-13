@@ -87,7 +87,7 @@ func TestStoreAdapterSyncIntoWriterFenceIsolationAndZeroAlloc(t *testing.T) {
 	factory := &recordingFenceBatchFactory{}
 	rawAdapter, err := NewStoreAdapter(StoreAdapterConfig{
 		Factory:       factory,
-		MaxBatchItems: 128,
+		MaxBatchItems: maxPooledStoreSyncCap + 8,
 		MaxBatchBytes: 1 << 20,
 	})
 	if err != nil {

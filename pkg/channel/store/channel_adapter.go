@@ -56,6 +56,11 @@ type MessageDBFactory struct {
 	engine *messagedb.Engine
 	// closed rejects new adapter and batch acquisitions during shutdown.
 	closed atomic.Bool
+	// leaderBatchScratchMu guards factory-scoped AppendLeaderBatchInto scratch
+	// buffers so hot 65..256-item batches survive GC cycles without reallocating.
+	leaderBatchScratchMu     sync.Mutex
+	leaderBatchScratchFree   []*appendLeaderBatchScratch
+	leaderBatchScratchClosed bool
 }
 
 // MessageDBFactoryOptions configures the message DB adapter.
@@ -757,7 +762,24 @@ func (f *MessageDBFactory) AppendLeaderBatch(ctx context.Context, items []Append
 	return f.AppendLeaderBatchInto(ctx, items, nil)
 }
 
-const maxPooledLeaderBatchCap = 64
+const (
+	// Align retained batch scratch capacity with replication's 256-item quorum
+	// batch ceiling and freelist bound with peak peer+local worker concurrency (64).
+	maxPooledLeaderBatchCap        = 256
+	maxPooledLeaderBatchRecordsCap = 1024
+	maxPooledLeaderBatchFree       = 64
+)
+
+func nextPooledLeaderBatchCap(want, maxCap int) int {
+	n := 2
+	for n < want {
+		n *= 2
+	}
+	if want <= maxCap && n > maxCap {
+		return maxCap
+	}
+	return n
+}
 
 type appendLeaderBatchScratch struct {
 	keyItems   []messagedb.AppendBatchKeyItem
@@ -766,22 +788,22 @@ type appendLeaderBatchScratch struct {
 	dbResults  []messagedb.AppendBatchResult
 }
 
-var appendLeaderBatchScratchPool = sync.Pool{
-	New: func() any {
-		return &appendLeaderBatchScratch{
-			keyItems:   make([]messagedb.AppendBatchKeyItem, 0, 8),
-			itemIndex:  make([]int, 0, 8),
-			msgRecords: make([]messagedb.AppendMessageRecord, 0, 8),
-			dbResults:  make([]messagedb.AppendBatchResult, 0, 8),
+func (f *MessageDBFactory) borrowAppendLeaderBatchScratch() *appendLeaderBatchScratch {
+	if f != nil {
+		f.leaderBatchScratchMu.Lock()
+		if n := len(f.leaderBatchScratchFree); n > 0 {
+			s := f.leaderBatchScratchFree[n-1]
+			f.leaderBatchScratchFree[n-1] = nil
+			f.leaderBatchScratchFree = f.leaderBatchScratchFree[:n-1]
+			f.leaderBatchScratchMu.Unlock()
+			return s
 		}
-	},
+		f.leaderBatchScratchMu.Unlock()
+	}
+	return &appendLeaderBatchScratch{}
 }
 
-func borrowAppendLeaderBatchScratch() *appendLeaderBatchScratch {
-	return appendLeaderBatchScratchPool.Get().(*appendLeaderBatchScratch)
-}
-
-func releaseAppendLeaderBatchScratch(s *appendLeaderBatchScratch) {
+func (f *MessageDBFactory) releaseAppendLeaderBatchScratch(s *appendLeaderBatchScratch) {
 	if s == nil {
 		return
 	}
@@ -789,26 +811,33 @@ func releaseAppendLeaderBatchScratch(s *appendLeaderBatchScratch) {
 	if cap(s.keyItems) <= maxPooledLeaderBatchCap {
 		s.keyItems = s.keyItems[:0]
 	} else {
-		s.keyItems = make([]messagedb.AppendBatchKeyItem, 0, 8)
+		s.keyItems = nil
 	}
 	if cap(s.itemIndex) <= maxPooledLeaderBatchCap {
 		s.itemIndex = s.itemIndex[:0]
 	} else {
-		s.itemIndex = make([]int, 0, 8)
+		s.itemIndex = nil
 	}
 	clear(s.msgRecords)
-	if cap(s.msgRecords) <= maxPooledLeaderBatchCap {
+	if cap(s.msgRecords) <= maxPooledLeaderBatchRecordsCap {
 		s.msgRecords = s.msgRecords[:0]
 	} else {
-		s.msgRecords = make([]messagedb.AppendMessageRecord, 0, 8)
+		s.msgRecords = nil
 	}
 	clear(s.dbResults)
 	if cap(s.dbResults) <= maxPooledLeaderBatchCap {
 		s.dbResults = s.dbResults[:0]
 	} else {
-		s.dbResults = make([]messagedb.AppendBatchResult, 0, 8)
+		s.dbResults = nil
 	}
-	appendLeaderBatchScratchPool.Put(s)
+	if f == nil {
+		return
+	}
+	f.leaderBatchScratchMu.Lock()
+	if !f.leaderBatchScratchClosed && len(f.leaderBatchScratchFree) < maxPooledLeaderBatchFree {
+		f.leaderBatchScratchFree = append(f.leaderBatchScratchFree, s)
+	}
+	f.leaderBatchScratchMu.Unlock()
 }
 
 func hasPublicationMetadata(records []ch.Record) bool {
@@ -838,7 +867,11 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 		results = resultsDst[:len(items)]
 		clear(results)
 	} else {
-		results = make([]AppendLeaderBatchResult, len(items))
+		allocCap := len(items)
+		if resultsDst != nil && allocCap <= maxPooledLeaderBatchCap {
+			allocCap = nextPooledLeaderBatchCap(allocCap, maxPooledLeaderBatchCap)
+		}
+		results = make([]AppendLeaderBatchResult, len(items), allocCap)
 	}
 	if len(items) == 0 {
 		return results
@@ -850,7 +883,33 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 		}
 		return results
 	}
-	scratch := borrowAppendLeaderBatchScratch()
+	scratch := f.borrowAppendLeaderBatchScratch()
+	nItems := len(items)
+	if cap(scratch.keyItems) < nItems {
+		allocCap := nItems
+		if allocCap <= maxPooledLeaderBatchCap {
+			allocCap = nextPooledLeaderBatchCap(allocCap, maxPooledLeaderBatchCap)
+		}
+		scratch.keyItems = make([]messagedb.AppendBatchKeyItem, 0, allocCap)
+	}
+	if cap(scratch.itemIndex) < nItems {
+		allocCap := nItems
+		if allocCap <= maxPooledLeaderBatchCap {
+			allocCap = nextPooledLeaderBatchCap(allocCap, maxPooledLeaderBatchCap)
+		}
+		scratch.itemIndex = make([]int, 0, allocCap)
+	}
+	totalRecords := 0
+	for i := range items {
+		totalRecords += len(items[i].Request.Records)
+	}
+	if cap(scratch.msgRecords) < totalRecords {
+		allocCap := totalRecords
+		if allocCap <= maxPooledLeaderBatchRecordsCap {
+			allocCap = nextPooledLeaderBatchCap(allocCap, maxPooledLeaderBatchRecordsCap)
+		}
+		scratch.msgRecords = make([]messagedb.AppendMessageRecord, 0, allocCap)
+	}
 	keyItems := scratch.keyItems[:0]
 	itemIndex := scratch.itemIndex[:0]
 	msgRecords := scratch.msgRecords[:0]
@@ -858,7 +917,7 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 		scratch.keyItems = keyItems
 		scratch.itemIndex = itemIndex
 		scratch.msgRecords = msgRecords
-		releaseAppendLeaderBatchScratch(scratch)
+		f.releaseAppendLeaderBatchScratch(scratch)
 	}()
 	for i, item := range items {
 		if !item.Request.Class.Valid() {
@@ -1120,6 +1179,10 @@ func (f *MessageDBFactory) Close() error {
 		return nil
 	}
 	f.closed.Store(true)
+	f.leaderBatchScratchMu.Lock()
+	f.leaderBatchScratchClosed = true
+	f.leaderBatchScratchFree = nil
+	f.leaderBatchScratchMu.Unlock()
 	return mapMessageDBAdapterError(f.engine.Close())
 }
 

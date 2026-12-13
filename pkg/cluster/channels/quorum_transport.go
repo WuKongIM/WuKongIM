@@ -28,8 +28,12 @@ type quorumExchangeBorrowedPayloadServer interface {
 }
 
 const (
-	maxPooledQuorumExchangeCap        = 64
-	maxPooledQuorumExchangeRecordsCap = 256
+	// Align retained follower RPC decode/response scratch capacity with
+	// replication.MaxExchangeBatchItems (256) and freelist bound with peak
+	// concurrent follower RPC handlers (64).
+	maxPooledQuorumExchangeCap        = replication.MaxExchangeBatchItems
+	maxPooledQuorumExchangeRecordsCap = 1024
+	maxPooledQuorumExchangeFree       = 64
 )
 
 type quorumExchangeHandlerScratch struct {
@@ -39,22 +43,30 @@ type quorumExchangeHandlerScratch struct {
 	resultItems []replication.ExchangeItemResult
 }
 
-var quorumExchangeHandlerScratchPool = sync.Pool{
-	New: func() any {
-		return &quorumExchangeHandlerScratch{
-			items:       make([]replication.ExchangeItem, 0, 8),
-			replicates:  make([]replication.ReplicateRequest, 0, 8),
-			records:     make([]ch.Record, 0, 8),
-			resultItems: make([]replication.ExchangeItemResult, 0, 8),
-		}
-	},
+type quorumExchangeScratchPool struct {
+	mu   sync.Mutex
+	free []*quorumExchangeHandlerScratch
 }
 
-func borrowQuorumExchangeHandlerScratch() *quorumExchangeHandlerScratch {
-	return quorumExchangeHandlerScratchPool.Get().(*quorumExchangeHandlerScratch)
+func (p *quorumExchangeScratchPool) borrow() *quorumExchangeHandlerScratch {
+	p.mu.Lock()
+	if n := len(p.free); n > 0 {
+		s := p.free[n-1]
+		p.free[n-1] = nil
+		p.free = p.free[:n-1]
+		p.mu.Unlock()
+		return s
+	}
+	p.mu.Unlock()
+	return &quorumExchangeHandlerScratch{
+		items:       make([]replication.ExchangeItem, 0, 2),
+		replicates:  make([]replication.ReplicateRequest, 0, 2),
+		records:     make([]ch.Record, 0, 2),
+		resultItems: make([]replication.ExchangeItemResult, 0, 2),
+	}
 }
 
-func releaseQuorumExchangeHandlerScratch(s *quorumExchangeHandlerScratch) {
+func (p *quorumExchangeScratchPool) release(s *quorumExchangeHandlerScratch) {
 	if s == nil {
 		return
 	}
@@ -62,27 +74,31 @@ func releaseQuorumExchangeHandlerScratch(s *quorumExchangeHandlerScratch) {
 	if cap(s.items) <= maxPooledQuorumExchangeCap {
 		s.items = s.items[:0]
 	} else {
-		s.items = nil
+		s.items = make([]replication.ExchangeItem, 0, 2)
 	}
 	clear(s.replicates)
 	if cap(s.replicates) <= maxPooledQuorumExchangeCap {
 		s.replicates = s.replicates[:0]
 	} else {
-		s.replicates = nil
+		s.replicates = make([]replication.ReplicateRequest, 0, 2)
 	}
 	clear(s.records)
 	if cap(s.records) <= maxPooledQuorumExchangeRecordsCap {
 		s.records = s.records[:0]
 	} else {
-		s.records = nil
+		s.records = make([]ch.Record, 0, 2)
 	}
 	clear(s.resultItems)
 	if cap(s.resultItems) <= maxPooledQuorumExchangeCap {
 		s.resultItems = s.resultItems[:0]
 	} else {
-		s.resultItems = nil
+		s.resultItems = make([]replication.ExchangeItemResult, 0, 2)
 	}
-	quorumExchangeHandlerScratchPool.Put(s)
+	p.mu.Lock()
+	if len(p.free) < maxPooledQuorumExchangeFree {
+		p.free = append(p.free, s)
+	}
+	p.mu.Unlock()
 }
 
 // QuorumPeerLink carries the data-bearing quorum protocol over cluster RPC.
@@ -131,6 +147,9 @@ func (l *QuorumPeerLink) ExchangeInto(ctx context.Context, node ch.NodeID, batch
 // RegisterQuorumExchangeHandlerOn registers the stable quorum exchange RPC with
 // pooled zero-copy response ownership when the registrar supports OwnedHandler.
 func RegisterQuorumExchangeHandlerOn(registrar HandlerRegistrar, server QuorumExchangeServer) {
+	// Handler-scoped bounded freelist survives GC cycles during active serving
+	// and is collected once the node's registrar releases the handler.
+	var scratchPool quorumExchangeScratchPool
 	handleQuorum := func(ctx context.Context, payload []byte, encodeOwned bool) (wktransport.EncodedRPCResponse, []byte, error) {
 		origin, size := binary.Uvarint(payload)
 		if size <= 0 || origin == 0 || size == len(payload) {
@@ -160,8 +179,8 @@ func RegisterQuorumExchangeHandlerOn(registrar HandlerRegistrar, server QuorumEx
 				return wktransport.EncodedRPCResponse{}, nil, err
 			}
 		} else {
-			scratch := borrowQuorumExchangeHandlerScratch()
-			defer releaseQuorumExchangeHandlerScratch(scratch)
+			scratch := scratchPool.borrow()
+			defer scratchPool.release(scratch)
 			var (
 				batch replication.ExchangeBatch
 				reqs  []replication.ReplicateRequest

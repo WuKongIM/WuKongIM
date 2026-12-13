@@ -116,7 +116,7 @@ func TestPeerReadinessPreservesMixedKindBarrier(t *testing.T) {
 	c := testReplicateRequest(t, "1:c", "c", 3, []byte("c"))
 	queue := []queuedPeerItem{
 		{kind: ExchangeReplicate, replicate: a},
-		{kind: ExchangeProbe, probe: ProbeRequest{ChannelKey: other.ChannelKey}},
+		{kind: ExchangeProbe, probe: &ProbeRequest{ChannelKey: other.ChannelKey}},
 		{kind: ExchangeReplicate, replicate: other},
 	}
 	target := &peerTargetQueue{urgent: queue, urgentWorkers: 1, inflight: map[ch.ChannelKey]struct{}{a.ChannelKey: {}}}
