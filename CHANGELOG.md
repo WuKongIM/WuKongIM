@@ -6,6 +6,10 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+### 🔒 Security / 安全
+
+- Upgrade `github.com/klauspost/compress` to `v1.20.5` in the root Go module (`CVE-2026-116591`) and pin `github.com/klauspost/compress@v1.20.5` (`CVE-2026-116591`) plus `github.com/go-openapi/swag/yamlutils@v0.27.3` (`CVE-2026-85280`) in the embedded Prometheus Docker build (`3.14.0-wukongim.5`), clearing all `CRITICAL` and `HIGH` Trivy findings across `wukongim`, `wkcli`, and embedded Prometheus. / 将根模块 `github.com/klauspost/compress` 升级至 `v1.20.5`（修复 `CVE-2026-116591`），并在内嵌 Prometheus Docker 构建（`3.14.0-wukongim.5`）中显式固定 `github.com/klauspost/compress@v1.20.5`（`CVE-2026-116591`）与 `github.com/go-openapi/swag/yamlutils@v0.27.3`（`CVE-2026-85280`），清零 `wukongim`、`wkcli` 与内嵌 Prometheus 二进制的全部 Trivy `CRITICAL`/`HIGH` 漏洞。
+
 ## [v3.3.0] - 2026-12-13
 
 ### 🚀 New Features / 新功能
