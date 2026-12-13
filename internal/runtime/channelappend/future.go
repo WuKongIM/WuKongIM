@@ -80,6 +80,37 @@ func (f *Future) Wait(ctx context.Context) ([]SendBatchItemResult, error) {
 	}
 }
 
+// WaitOne blocks until a single-item Future completes or ctx expires, returning
+// the single result by value without allocating a snapshot slice.
+func (f *Future) WaitOne(ctx context.Context) (SendBatchItemResult, error) {
+	if f == nil {
+		return SendBatchItemResult{}, ErrAppendResultMissing
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-f.done:
+		return f.snapshotOne()
+	default:
+	}
+	select {
+	case <-f.done:
+		return f.snapshotOne()
+	case <-ctx.Done():
+		return SendBatchItemResult{}, ctx.Err()
+	}
+}
+
+func (f *Future) snapshotOne() (SendBatchItemResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.results) != 1 {
+		return SendBatchItemResult{}, ErrAppendResultMissing
+	}
+	return f.results[0], nil
+}
+
 func (f *Future) complete(results []SendBatchItemResult) {
 	if f == nil {
 		return

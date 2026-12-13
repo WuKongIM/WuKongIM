@@ -27,6 +27,12 @@ type channelWriter struct {
 	state *channelState
 	// inbox holds submitted batches not yet drained into the channelState pending queue.
 	inbox []submittedBatch
+	// drainInbox is a bounded reusable spare slice swapped with inbox on drain
+	// so steady-state enqueue avoids per-batch slice allocations.
+	drainInbox []submittedBatch
+	// preparedScratch is owned exclusively by the single active advance goroutine
+	// and cleared after each admitPreparedInboxLocked pass.
+	preparedScratch []preparedSend
 	// coalesceWaiting and coalesceWake wake waitForInboxCoalesce immediately when
 	// incoming batches reach inboxCoalesceMaxItems, eliminating polling tickers.
 	coalesceWaiting bool
@@ -45,16 +51,35 @@ type channelWriter struct {
 	advanceFn func()
 }
 
-// submittedBatch is one admitted SubmitLocal call awaiting prepare+append.
+const maxPooledInboxCap = 64
+
+// submittedBatch is one admitted SubmitLocal or SubmitLocalOne call awaiting prepare+append.
 type submittedBatch struct {
-	target AuthorityTarget
-	items  []SendBatchItem
-	future *Future
+	target     AuthorityTarget
+	items      []SendBatchItem
+	singleItem [1]SendBatchItem
+	hasSingle  bool
+	future     *Future
 }
 
-// preparedInboxBatch pairs an accepted submitted batch with its lock-free prepare outcome.
+func (b *submittedBatch) itemCount() int {
+	if b.hasSingle {
+		return 1
+	}
+	return len(b.items)
+}
+
+func (b *submittedBatch) itemSlice() []SendBatchItem {
+	if b.hasSingle {
+		return b.singleItem[:]
+	}
+	return b.items
+}
+
+// preparedInboxBatch pairs an accepted submitted batch identity with its lock-free prepare outcome.
 type preparedInboxBatch struct {
-	batch   submittedBatch
+	target  AuthorityTarget
+	future  *Future
 	outcome prepareOutcome
 }
 
@@ -153,8 +178,8 @@ func (w *channelWriter) hasRunnableWorkLocked() bool {
 
 func (w *channelWriter) inboxItemCountLocked() int {
 	count := 0
-	for _, batch := range w.inbox {
-		count += len(batch.items)
+	for i := range w.inbox {
+		count += w.inbox[i].itemCount()
 	}
 	return count
 }
@@ -293,7 +318,9 @@ func (w *channelWriter) advance() {
 			prepared := w.prepareInboxInto(preparedBuf[:0], inbox)
 			w.mu.Lock()
 			realtime, handoffRejected := w.admitPreparedInboxLocked(prepared)
+			w.recycleInboxLocked(inbox)
 			w.mu.Unlock()
+			w.resetPreparedScratch()
 			clear(prepared)
 			w.observeHandoffRejection(handoffRejected)
 			w.runRealtimeDispatches(realtime)
@@ -344,7 +371,9 @@ func (w *channelWriter) advanceAppendOnly() {
 			prepared := w.prepareInboxInto(preparedBuf[:0], inbox)
 			w.mu.Lock()
 			realtime, handoffRejected := w.admitPreparedInboxLocked(prepared)
+			w.recycleInboxLocked(inbox)
 			w.mu.Unlock()
+			w.resetPreparedScratch()
 			clear(prepared)
 			w.observeHandoffRejection(handoffRejected)
 			w.runRealtimeDispatches(realtime)
@@ -371,8 +400,29 @@ func (w *channelWriter) takeInboxLocked() []submittedBatch {
 		return nil
 	}
 	inbox := w.inbox
-	w.inbox = nil
+	w.inbox = w.drainInbox[:0]
+	w.drainInbox = nil
 	return inbox
+}
+
+// recycleInboxLocked clears drained inbox entries and retains a bounded spare
+// slice for the next enqueue pass.
+func (w *channelWriter) recycleInboxLocked(inbox []submittedBatch) {
+	clear(inbox)
+	if cap(inbox) > 0 && cap(inbox) <= maxPooledInboxCap && cap(inbox) > cap(w.drainInbox) {
+		w.drainInbox = inbox[:0]
+	}
+}
+
+func (w *channelWriter) resetPreparedScratch() {
+	if len(w.preparedScratch) > 0 {
+		clear(w.preparedScratch)
+	}
+	if cap(w.preparedScratch) > maxPooledPreparedSendCap {
+		w.preparedScratch = nil
+	} else if w.preparedScratch != nil {
+		w.preparedScratch = w.preparedScratch[:0]
+	}
 }
 
 // prepareInbox runs CPU-side send preparation outside channelWriter.mu.
@@ -390,15 +440,27 @@ func (w *channelWriter) prepareInboxInto(dst []preparedInboxBatch, inbox []submi
 	} else {
 		prepared = make([]preparedInboxBatch, 0, len(inbox))
 	}
-	for _, batch := range inbox {
+	totalItems := 0
+	for i := range inbox {
+		totalItems += inbox[i].itemCount()
+	}
+	scratch := w.preparedScratch[:0]
+	if cap(scratch) < totalItems {
+		scratch = make([]preparedSend, 0, totalItems)
+	}
+	for i := range inbox {
+		batch := &inbox[i]
 		batch.future.rpcTrace.beginPrepare()
-		outcome := prepareBatch(w.ports.runtimeCtx, batch.items, w.ports.prepare, batch.target.WriteFenced)
+		var outcome prepareOutcome
+		outcome, scratch = prepareBatchInto(scratch, w.ports.runtimeCtx, batch.itemSlice(), w.ports.prepare, batch.target.WriteFenced)
 		batch.future.rpcTrace.endPrepare(outcome.results)
 		prepared = append(prepared, preparedInboxBatch{
-			batch:   batch,
+			target:  batch.target,
+			future:  batch.future,
 			outcome: outcome,
 		})
 	}
+	w.preparedScratch = scratch
 	return prepared
 }
 
@@ -406,8 +468,8 @@ func (w *channelWriter) prepareInboxInto(dst []preparedInboxBatch, inbox []submi
 func (w *channelWriter) admitPreparedInboxLocked(prepared []preparedInboxBatch) ([]realtimeDispatch, int) {
 	var realtime []realtimeDispatch
 	handoffRejected := 0
-	for _, item := range prepared {
-		dispatches, rejected := w.admitPreparedLocked(item.batch, item.outcome)
+	for i := range prepared {
+		dispatches, rejected := w.admitPreparedLocked(prepared[i].target, prepared[i].future, prepared[i].outcome)
 		realtime = append(realtime, dispatches...)
 		handoffRejected += rejected
 	}
@@ -416,7 +478,7 @@ func (w *channelWriter) admitPreparedInboxLocked(prepared []preparedInboxBatch) 
 
 // admitPreparedLocked applies prepare results: completes terminal items on the
 // future immediately and enqueues append-bound items, honoring canAdmit backpressure.
-func (w *channelWriter) admitPreparedLocked(batch submittedBatch, outcome prepareOutcome) ([]realtimeDispatch, int) {
+func (w *channelWriter) admitPreparedLocked(target AuthorityTarget, future *Future, outcome prepareOutcome) ([]realtimeDispatch, int) {
 	itemCount := outcome.itemCount
 	if itemCount == 0 {
 		itemCount = len(outcome.results)
@@ -429,7 +491,7 @@ func (w *channelWriter) admitPreparedLocked(batch submittedBatch, outcome prepar
 	}
 	handoffRejected := 0
 	for _, item := range outcome.canonicalResults {
-		if !preparedCommandMatchesTarget(batch.target, item.command) {
+		if !preparedCommandMatchesTarget(target, item.command) {
 			setOutcomeResult(item.index, SendBatchItemResult{Err: ErrStaleRoute})
 		}
 	}
@@ -445,11 +507,11 @@ func (w *channelWriter) admitPreparedLocked(batch submittedBatch, outcome prepar
 
 	matching := outcome.prepared[:0]
 	for _, item := range outcome.prepared {
-		if !preparedCommandMatchesTarget(batch.target, item.Command) {
+		if !preparedCommandMatchesTarget(target, item.Command) {
 			setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrStaleRoute})
 			continue
 		}
-		item.future = batch.future
+		item.future = future
 		matching = append(matching, item)
 		if !pendingFlags[item.Index] {
 			pendingFlags[item.Index] = true
@@ -461,11 +523,11 @@ func (w *channelWriter) admitPreparedLocked(batch submittedBatch, outcome prepar
 	}
 	realtimeItems := outcome.realtime[:0]
 	for _, item := range outcome.realtime {
-		if !preparedCommandMatchesTarget(batch.target, item.Command) {
+		if !preparedCommandMatchesTarget(target, item.Command) {
 			setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrStaleRoute})
 			continue
 		}
-		item.future = batch.future
+		item.future = future
 		realtimeItems = append(realtimeItems, item)
 		if !pendingFlags[item.Index] {
 			pendingFlags[item.Index] = true
@@ -476,13 +538,13 @@ func (w *channelWriter) admitPreparedLocked(batch submittedBatch, outcome prepar
 		clear(outcome.realtime[len(realtimeItems):])
 	}
 	if len(matching) > 0 {
-		w.state.refreshTargetMetadata(batch.target)
+		w.state.refreshTargetMetadata(target)
 		if w.state.canAdmit(len(matching)) {
 			admitted := matching[:0]
 			hasPostCommit := w.ports.commit.hasPostCommitWork()
 			for _, item := range matching {
 				if hasPostCommit {
-					if !w.ports.handoff.tryAcquire(batch.future, item.Index) {
+					if !w.ports.handoff.tryAcquire(future, item.Index) {
 						if pendingFlags[item.Index] {
 							pendingFlags[item.Index] = false
 							pendingCount--
@@ -499,7 +561,7 @@ func (w *channelWriter) admitPreparedLocked(batch submittedBatch, outcome prepar
 			}
 			w.state.enqueuePrepared(admitted)
 			if len(admitted) > 0 {
-				batch.future.rpcTrace.admitDurable()
+				future.rpcTrace.admitDurable()
 			}
 			w.ports.metrics.addPendingAppendItems(len(admitted))
 			w.ports.metrics.observePressure()
@@ -513,7 +575,7 @@ func (w *channelWriter) admitPreparedLocked(batch submittedBatch, outcome prepar
 			}
 		}
 	}
-	if pendingCount < itemCount && batch.future != nil {
+	if pendingCount < itemCount && future != nil {
 		for i := 0; i < itemCount; i++ {
 			if pendingFlags[i] {
 				continue
@@ -522,13 +584,13 @@ func (w *channelWriter) admitPreparedLocked(batch submittedBatch, outcome prepar
 			if i < len(outcome.results) {
 				res = outcome.results[i]
 			}
-			batch.future.completeItem(i, res)
+			future.completeItem(i, res)
 		}
 	}
 	if len(realtimeItems) == 0 {
 		return nil, handoffRejected
 	}
-	return []realtimeDispatch{{target: batch.target, items: realtimeItems}}, handoffRejected
+	return []realtimeDispatch{{target: target, items: realtimeItems}}, handoffRejected
 }
 
 func (w *channelWriter) observeHandoffRejection(items int) {

@@ -550,8 +550,29 @@ func (a *App) admitSinglePersonDirectory(ctx context.Context, cmd *SendCommand, 
 		cmd.PersonDirectoryFence = fact.PersonDirectoryFence
 		return nil, nil
 	}
-	admission := PersonDirectoryAdmission{Context: ctx, ChannelID: cmd.ChannelID, ChannelType: int64(cmd.ChannelType), ChannelFact: fact}
+	var hasFact bool
+	var factVal PersonDirectoryChannelFact
+	if fact != nil {
+		hasFact = true
+		factVal = *fact
+	}
+	fence, err, invariantErr := a.admitSinglePersonDirectoryCold(ctx, cmd.ChannelID, int64(cmd.ChannelType), hasFact, factVal)
+	cmd.PersonDirectoryFence = fence
+	return err, invariantErr
+}
+
+// admitSinglePersonDirectoryCold runs the rare cold person-directory preparation
+// path out-of-line so hot-path SendOne callers never heap-escape SendBatchItem
+// or permission outcomes through interface/closure captures.
+func (a *App) admitSinglePersonDirectoryCold(ctx context.Context, channelID string, channelType int64, hasFact bool, factVal PersonDirectoryChannelFact) (metadb.PersonDirectoryAppendFence, error, error) {
+	var fact *PersonDirectoryChannelFact
+	if hasFact {
+		factCopy := factVal
+		fact = &factCopy
+	}
+	admission := PersonDirectoryAdmission{Context: ctx, ChannelID: channelID, ChannelType: channelType, ChannelFact: fact}
 	if waves, ok := a.personDirectory.(PersonDirectoryWaveEnsurer); ok {
+		var fence metadb.PersonDirectoryAppendFence
 		var result error
 		emitted := false
 		var invariantErr error
@@ -563,23 +584,23 @@ func (a *App) admitSinglePersonDirectory(ctx context.Context, cmd *SendCommand, 
 				}
 				emitted = true
 				result = outcome.Err
-				cmd.PersonDirectoryFence = outcome.PersonDirectoryFence
+				fence = outcome.PersonDirectoryFence
 			}
 		})
 		if !emitted {
 			invariantErr = ErrSendBatchEmissionMismatch
 			result = ErrRouteNotReady
 		}
-		return result, invariantErr
+		return fence, result, invariantErr
 	}
 	if batch, ok := a.personDirectory.(PersonDirectoryBatchEnsurer); ok {
 		results := batch.AdmitPersonChannelDirectories([]PersonDirectoryAdmission{admission})
 		if len(results) != 1 {
-			return ErrRouteNotReady, nil
+			return metadb.PersonDirectoryAppendFence{}, ErrRouteNotReady, nil
 		}
-		return results[0], nil
+		return metadb.PersonDirectoryAppendFence{}, results[0], nil
 	}
-	return a.personDirectory.AdmitPersonChannelDirectory(ctx, cmd.ChannelID, int64(cmd.ChannelType)), nil
+	return metadb.PersonDirectoryAppendFence{}, a.personDirectory.AdmitPersonChannelDirectory(ctx, channelID, channelType), nil
 }
 
 func (a *App) submitSingleBatchItem(item SendBatchItem) (SendBatchItemResult, bool) {

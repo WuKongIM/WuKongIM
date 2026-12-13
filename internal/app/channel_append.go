@@ -34,6 +34,25 @@ func (l channelAppendAuthorityLocal) SubmitForAuthority(ctx context.Context, tar
 	return results
 }
 
+func (l channelAppendAuthorityLocal) SubmitOneForAuthority(ctx context.Context, target channelappend.AuthorityTarget, item channelappend.SendBatchItem) channelappend.SendBatchItemResult {
+	if l.group == nil {
+		return channelappend.SendBatchItemResult{Err: channelappend.ErrRouteNotReady}
+	}
+	submitSpan := rpctrace.Begin(ctx, rpctrace.StageChannelSubmit)
+	future, err := l.group.SubmitLocalOne(ctx, target, item)
+	submitSpan.End(rpctrace.ResultFor(err))
+	if err != nil {
+		return channelappend.SendBatchItemResult{Err: err}
+	}
+	waitSpan := rpctrace.Begin(ctx, rpctrace.StageChannelFutureWait)
+	result, err := future.WaitOne(ctx)
+	waitSpan.End(rpctrace.ResultFor(err))
+	if err != nil {
+		return channelappend.SendBatchItemResult{Err: err}
+	}
+	return result
+}
+
 // channelAppendSubscriberSource pages current Slot-leader subscribers. Versioned
 // snapshot reuse belongs to channelappend, never the benchmark setup cache.
 type channelAppendSubscriberSource struct {

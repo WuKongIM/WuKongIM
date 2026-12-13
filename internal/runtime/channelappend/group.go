@@ -351,6 +351,45 @@ func (g *Group) SubmitLocal(ctx context.Context, target AuthorityTarget, items [
 	return future, nil
 }
 
+// SubmitLocalOne admits a single item to the local channel-authority writer
+// without allocating a temporary []SendBatchItem slice.
+func (g *Group) SubmitLocalOne(ctx context.Context, target AuthorityTarget, item SendBatchItem) (*Future, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if target.LeaderNodeID != g.opts.LocalNodeID {
+		return nil, ErrNotChannelAuthority
+	}
+	if err := contextErr(ctx); err != nil {
+		return nil, err
+	}
+	g.mu.RLock()
+	if !g.started || g.paused || g.stopping || g.stopped {
+		g.mu.RUnlock()
+		return nil, ErrRouteNotReady
+	}
+	shard := g.shardForTarget(target)
+	if !shard.tryAcquireAdmission() {
+		g.mu.RUnlock()
+		observeLocalAdmission(g.opts.Observer, LocalAdmissionObservation{Result: channelAppendResultBackpressured, Items: 1})
+		return nil, ErrBackpressured
+	}
+	g.mu.RUnlock()
+
+	future := newFuture(1)
+	future.rpcTrace = newSubmissionTrace(ctx, 1)
+	if sendtrace.Enabled() {
+		future.rpcReference, future.hasRPCReference = sendtrace.AppendRPCReferenceValueFrom(ctx)
+	}
+	future.setOnDone(shard.releaseAdmissionCallback())
+	writer := shard.getOrCreate(target)
+	if writer.enqueue(submittedBatch{target: target, singleItem: [1]SendBatchItem{item}, hasSingle: true, future: future}) {
+		g.schedule(writer)
+	}
+	observeLocalAdmission(g.opts.Observer, LocalAdmissionObservation{Result: "accepted", Items: 1})
+	return future, nil
+}
+
 func (u SubscriberMutationUpdate) clone() SubscriberMutationUpdate {
 	u.AddedUIDs = append([]string(nil), u.AddedUIDs...)
 	u.RemovedUIDs = append([]string(nil), u.RemovedUIDs...)

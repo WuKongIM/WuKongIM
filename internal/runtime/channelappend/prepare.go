@@ -62,8 +62,22 @@ func (allowAllAuthorizer) AuthorizeSend(context.Context, SendCommand) (Decision,
 }
 
 func prepareBatch(runtimeCtx context.Context, items []SendBatchItem, ports preparePorts, lookupIdempotency bool) prepareOutcome {
+	outcome, _ := prepareBatchInto(nil, runtimeCtx, items, ports, lookupIdempotency)
+	return outcome
+}
+
+// prepareBatchInto appends durable prepared items into preparedDst (owned by
+// the caller's reusable scratch buffer) and returns both the prepareOutcome
+// (with outcome.prepared capped to its exact subslice) and the updated backing
+// buffer so single-writer passes avoid per-batch []preparedSend allocations.
+func prepareBatchInto(preparedDst []preparedSend, runtimeCtx context.Context, items []SendBatchItem, ports preparePorts, lookupIdempotency bool) (prepareOutcome, []preparedSend) {
 	var results []SendBatchItemResult
-	prepared := make([]preparedSend, 0, len(items))
+	start := len(preparedDst)
+	if cap(preparedDst)-start < len(items) {
+		next := make([]preparedSend, start, start+len(items))
+		copy(next, preparedDst)
+		preparedDst = next
+	}
 	var realtime []preparedSend
 	var canonicalResults []canonicalTerminalResult
 
@@ -93,16 +107,21 @@ func prepareBatch(runtimeCtx context.Context, items []SendBatchItem, ports prepa
 			realtime = append(realtime, next.item)
 			continue
 		}
-		prepared = append(prepared, next.item)
+		preparedDst = append(preparedDst, next.item)
 	}
 
+	end := len(preparedDst)
+	var prepared []preparedSend
+	if end > start {
+		prepared = preparedDst[start:end:end]
+	}
 	return prepareOutcome{
 		itemCount:        len(items),
 		results:          results,
 		prepared:         prepared,
 		realtime:         realtime,
 		canonicalResults: canonicalResults,
-	}
+	}, preparedDst
 }
 
 type canonicalTerminalResult struct {

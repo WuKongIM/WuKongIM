@@ -24,6 +24,11 @@ type reactorMailboxDepthKey struct {
 	priority  string
 }
 
+type reactorRoleKey struct {
+	reactorID int
+	role      string
+}
+
 // ChannelRuntimeMetrics keeps legacy collectors and exposes promoted names through Registry gather aliases.
 type ChannelRuntimeMetrics struct {
 	reactorMailboxDepth      *prometheus.GaugeVec
@@ -85,6 +90,12 @@ type ChannelRuntimeMetrics struct {
 	metaCacheHit           atomic.Pointer[prometheus.Counter]
 	metaCacheMiss          atomic.Pointer[prometheus.Counter]
 	metaCacheSeries        map[string]prometheus.Counter
+	runtimeLoadLeader      prometheus.Counter
+	runtimeLoadFollower    prometheus.Counter
+	runtimeLoadSeries      map[string]prometheus.Counter
+	runtimeEvictionSeries  map[[2]string]prometheus.Counter
+	activeRuntimesSeries   map[reactorRoleKey]prometheus.Gauge
+	followerParkedSeries   map[int]prometheus.Gauge
 }
 
 func newChannelRuntimeMetrics(registry prometheus.Registerer, labels prometheus.Labels) *ChannelRuntimeMetrics {
@@ -317,10 +328,12 @@ func newChannelRuntimeMetrics(registry prometheus.Registerer, labels prometheus.
 	// without recording an event. NewWithLogicalSlots extends this first group
 	// to the complete configured topology.
 	_ = m.activationRejectedTotal.WithLabelValues("max_channels")
+	m.runtimeLoadLeader = m.runtimeLoadTotal.WithLabelValues("leader")
+	m.runtimeLoadFollower = m.runtimeLoadTotal.WithLabelValues("follower")
+	m.runtimeEvictionSeries = make(map[[2]string]prometheus.Counter, 8)
 	for _, role := range []string{"leader", "follower"} {
-		_ = m.runtimeLoadTotal.WithLabelValues(role)
 		for _, reason := range []string{"idle", "bench"} {
-			_ = m.runtimeEvictionTotal.WithLabelValues(role, reason)
+			m.runtimeEvictionSeries[[2]string{role, reason}] = m.runtimeEvictionTotal.WithLabelValues(role, reason)
 		}
 	}
 	m.materializeMetaCreateSlots(1)
@@ -491,7 +504,23 @@ func (m *ChannelRuntimeMetrics) SetChannelRuntimeCount(reactorID int, role strin
 	if m == nil {
 		return
 	}
-	m.activeRuntimes.WithLabelValues(strconv.Itoa(reactorID), role).Set(float64(count))
+	key := reactorRoleKey{reactorID: reactorID, role: role}
+	m.hotSeriesMu.RLock()
+	g := m.activeRuntimesSeries[key]
+	m.hotSeriesMu.RUnlock()
+	if g == nil {
+		m.hotSeriesMu.Lock()
+		if m.activeRuntimesSeries == nil {
+			m.activeRuntimesSeries = make(map[reactorRoleKey]prometheus.Gauge, 16)
+		}
+		g = m.activeRuntimesSeries[key]
+		if g == nil {
+			g = m.activeRuntimes.WithLabelValues(strconv.Itoa(reactorID), role)
+			m.activeRuntimesSeries[key] = g
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	g.Set(float64(count))
 }
 
 // ObserveRuntimeLoad records one transition from non-resident state to a loaded runtime.
@@ -499,7 +528,34 @@ func (m *ChannelRuntimeMetrics) ObserveRuntimeLoad(role string) {
 	if m == nil {
 		return
 	}
-	m.runtimeLoadTotal.WithLabelValues(role).Inc()
+	switch role {
+	case "leader":
+		if m.runtimeLoadLeader != nil {
+			m.runtimeLoadLeader.Inc()
+			return
+		}
+	case "follower":
+		if m.runtimeLoadFollower != nil {
+			m.runtimeLoadFollower.Inc()
+			return
+		}
+	}
+	m.hotSeriesMu.RLock()
+	c := m.runtimeLoadSeries[role]
+	m.hotSeriesMu.RUnlock()
+	if c == nil {
+		m.hotSeriesMu.Lock()
+		if m.runtimeLoadSeries == nil {
+			m.runtimeLoadSeries = make(map[string]prometheus.Counter, 4)
+		}
+		c = m.runtimeLoadSeries[role]
+		if c == nil {
+			c = m.runtimeLoadTotal.WithLabelValues(role)
+			m.runtimeLoadSeries[role] = c
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	c.Inc()
 }
 
 // ObserveRuntimeEviction records one safe loaded-runtime release.
@@ -507,7 +563,23 @@ func (m *ChannelRuntimeMetrics) ObserveRuntimeEviction(role string, reason strin
 	if m == nil {
 		return
 	}
-	m.runtimeEvictionTotal.WithLabelValues(role, reason).Inc()
+	key := [2]string{role, reason}
+	m.hotSeriesMu.RLock()
+	c := m.runtimeEvictionSeries[key]
+	m.hotSeriesMu.RUnlock()
+	if c == nil {
+		m.hotSeriesMu.Lock()
+		if m.runtimeEvictionSeries == nil {
+			m.runtimeEvictionSeries = make(map[[2]string]prometheus.Counter, 8)
+		}
+		c = m.runtimeEvictionSeries[key]
+		if c == nil {
+			c = m.runtimeEvictionTotal.WithLabelValues(role, reason)
+			m.runtimeEvictionSeries[key] = c
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	c.Inc()
 }
 
 func (m *ChannelRuntimeMetrics) ObserveChannelActivationRejected(reason string) {
@@ -521,7 +593,22 @@ func (m *ChannelRuntimeMetrics) SetFollowerParkedCount(reactorID int, count int)
 	if m == nil {
 		return
 	}
-	m.followerParked.WithLabelValues(strconv.Itoa(reactorID)).Set(float64(count))
+	m.hotSeriesMu.RLock()
+	g := m.followerParkedSeries[reactorID]
+	m.hotSeriesMu.RUnlock()
+	if g == nil {
+		m.hotSeriesMu.Lock()
+		if m.followerParkedSeries == nil {
+			m.followerParkedSeries = make(map[int]prometheus.Gauge, 8)
+		}
+		g = m.followerParkedSeries[reactorID]
+		if g == nil {
+			g = m.followerParked.WithLabelValues(strconv.Itoa(reactorID))
+			m.followerParkedSeries[reactorID] = g
+		}
+		m.hotSeriesMu.Unlock()
+	}
+	g.Set(float64(count))
 }
 
 func (m *ChannelRuntimeMetrics) ObserveFollowerRecoveryProbe(result string) {
