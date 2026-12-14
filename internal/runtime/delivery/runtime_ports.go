@@ -107,6 +107,15 @@ type OfflineRecipientsObserver interface {
 	ObserveOfflineRecipients(context.Context, OfflineRecipientsEvent)
 }
 
+// NonRetainingOfflineRecipientsObserver is an optional extension of
+// OfflineRecipientsObserver reporting whether ObserveOfflineRecipients never
+// retains event.UIDs after returning (either short-circuiting or cloning
+// synchronously). Returning true lets Runtime reuse pooled offline UID buffers.
+type NonRetainingOfflineRecipientsObserver interface {
+	OfflineRecipientsObserver
+	ClonesOfflineRecipientUIDs() bool
+}
+
 // PlanAdmissionEvent describes one bounded plan admission result.
 type PlanAdmissionEvent struct {
 	// Result is a bounded observation result.

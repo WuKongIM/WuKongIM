@@ -49,6 +49,12 @@ type OutboundFencer interface {
 	FenceOutbound()
 }
 
+// OutboundFrameReuseHint optionally reports whether WriteFrame synchronously
+// encodes the supplied frame without retaining the pointer after return.
+type OutboundFrameReuseHint interface {
+	CanReuseOutboundFrame() bool
+}
+
 type WriteOption interface {
 	apply(*OutboundMeta)
 }
@@ -70,12 +76,13 @@ func WithReplyToken(token string) WriteOption {
 }
 
 type Config struct {
-	ID            uint64
-	Listener      string
-	RemoteAddr    string
-	LocalAddr     string
-	WriteFrameFn  WriteFrameFn
-	WritePacketFn WritePacketFn
+	ID                     uint64
+	Listener               string
+	RemoteAddr             string
+	LocalAddr              string
+	WriteFrameFn           WriteFrameFn
+	WritePacketFn          WritePacketFn
+	SynchronousFrameEncode bool
 }
 
 func New(cfg Config) Session {
@@ -87,6 +94,7 @@ func New(cfg Config) Session {
 		cfg.WriteFrameFn,
 	)
 	sess.writePacketFn = cfg.WritePacketFn
+	sess.synchronousFrameEncode = cfg.SynchronousFrameEncode
 	return sess
 }
 
@@ -99,12 +107,19 @@ type session struct {
 	hotValues atomic.Pointer[sessionHotValues]
 	values    sync.Map
 
-	writeMu        sync.Mutex
-	outboundSealed atomic.Bool
-	closing        atomic.Bool
-	closed         atomic.Bool
-	writeFrameFn   WriteFrameFn
-	writePacketFn  WritePacketFn
+	writeMu                sync.Mutex
+	outboundSealed         atomic.Bool
+	closing                atomic.Bool
+	closed                 atomic.Bool
+	writeFrameFn           WriteFrameFn
+	writePacketFn          WritePacketFn
+	synchronousFrameEncode bool
+}
+
+// CanReuseOutboundFrame reports whether WriteFrame synchronously encodes frames
+// without retaining their pointers after return.
+func (s *session) CanReuseOutboundFrame() bool {
+	return s != nil && s.synchronousFrameEncode
 }
 
 // These keys mirror gateway/types session value keys without importing that package.

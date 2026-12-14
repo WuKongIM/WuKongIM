@@ -89,14 +89,21 @@ func (r *RecvPacket) VerityString() string {
 }
 
 func (r *RecvPacket) VerityBytes(buf *bytebufferpool.ByteBuffer) {
-	buf.B = strconv.AppendInt(buf.B, r.MessageID, 10)
-	buf.B = strconv.AppendUint(buf.B, uint64(r.MessageSeq), 10)
-	buf.B = append(buf.B, r.ClientMsgNo...)
-	buf.B = strconv.AppendInt(buf.B, int64(r.Timestamp), 10)
-	buf.B = append(buf.B, r.FromUID...)
-	buf.B = append(buf.B, r.ChannelID...)
-	buf.B = strconv.AppendInt(buf.B, int64(r.ChannelType), 10)
-	buf.B = append(buf.B, r.Payload...)
+	buf.B = r.AppendVerityBytes(buf.B)
+}
+
+// AppendVerityBytes appends the canonical verification payload bytes for this
+// RecvPacket directly to dst without forcing a bytebufferpool allocation.
+func (r *RecvPacket) AppendVerityBytes(dst []byte) []byte {
+	dst = strconv.AppendInt(dst, r.MessageID, 10)
+	dst = strconv.AppendUint(dst, uint64(r.MessageSeq), 10)
+	dst = append(dst, r.ClientMsgNo...)
+	dst = strconv.AppendInt(dst, int64(r.Timestamp), 10)
+	dst = append(dst, r.FromUID...)
+	dst = append(dst, r.ChannelID...)
+	dst = strconv.AppendInt(dst, int64(r.ChannelType), 10)
+	dst = append(dst, r.Payload...)
+	return dst
 }
 
 func (r *RecvPacket) String() string {

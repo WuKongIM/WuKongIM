@@ -383,6 +383,13 @@ func (o pluginReceiveObserver) ObserveOfflineRecipient(ctx context.Context, even
 	})
 }
 
+// ClonesOfflineRecipientUIDs reports that pluginReceiveObserver either
+// short-circuits when no receive plugin is registered or clones the batch
+// inside EnqueueReceiveBatch before returning.
+func (o pluginReceiveObserver) ClonesOfflineRecipientUIDs() bool {
+	return true
+}
+
 // ObserveOfflineRecipients converts one committed message recipient batch into one plugin task.
 func (o pluginReceiveObserver) ObserveOfflineRecipients(ctx context.Context, event channelappend.OfflineRecipientsEvent) {
 	if o.worker == nil || len(event.UIDs) == 0 {
