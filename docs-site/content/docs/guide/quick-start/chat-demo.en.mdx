@@ -1,9 +1,11 @@
 ---
-title: Try the Four Demos
-description: Launch chat, streaming replies, customer support, and Agent together, then choose a scenario.
+title: Try All 15 Live Demos
+description: Explore all 15 interactive scenarios online or locally — covering chat, AI streaming & Swarm, whiteboard, call signaling, webhooks, governance, and trace X-Ray.
 ---
 
-## 1. Launch together
+Want to try without installing anything? Open **[demo.githubim.com](https://demo.githubim.com/)** to explore all 15 interactive scenarios running on a live WuKongIM cluster.
+
+## 1. Launch locally together
 
 Install **Go 1.26+, Node.js 22.12+ (or 20.19+), and npm**. From the current repository root, run:
 
@@ -19,16 +21,27 @@ The catalog defaults to `http://127.0.0.1:5174/demos/` and uses a free port if o
   Choose a scenario; each Demo has a home link. The catalog shown uses Chinese labels. This capture comes from local main; entries in released images depend on their version.
 </TutorialScreenshot>
 
-## 2. Choose a scenario
+## 2. All 15 scenarios
 
-| Demo | First action | Explore |
+| Demo | Live Demo | Highlights |
 | --- | --- | --- |
-| Chat (即时聊天) | [Sign in as Alice and Bob](/en/guide/quick-start/first-message) | Direct/group chat, message edits, history recovery |
-| Streaming replies (流式回复) | Create demo accounts, connect, and ask a question | Incremental replies, cancellation, failure, and recovery |
-| Customer support (在线客服) | Start the demo, request human support, and accept it as an operator | AI reception, human takeover, multiple visitors |
-| Agent | Start the demo, submit a task, and inspect tool cards | Tool calls, todo approval, pause, and cancellation |
+| 01 Direct & Group Chat | [Try live ↗](https://demo.githubim.com/demo/) | Direct/group chat, edits, multi-device sync, offline recovery ([First message](/en/guide/quick-start/first-message)) |
+| 02 AI Streaming Replies | [Try live ↗](https://demo.githubim.com/streamdemo/) | Incremental EasySDK streaming, mid-stream cancel, error bounds, durable history |
+| 03 Customer Support Desk | [Try live ↗](https://demo.githubim.com/supportdemo/) | AI first-response, seamless human takeover, isolated visitor channels |
+| 04 Agent Task Assistant | [Try live ↗](https://demo.githubim.com/agentdemo/) | Live tool-call traces, human approval cards, pause, and cancel |
+| 05 MQTT 5 Smart Store | [Try live ↗](https://demo.githubim.com/mqttdemo/) | Freezer alarms, remote commands, QoS 1 receipts, offline backlog, IM collab |
+| 06 Live Room & Barrage | [Try live ↗](https://demo.githubim.com/livedemo/) | Transient barrages, burst likes, pinned host notices, mute moderation |
+| 07 Multi-Agent Swarm | [Try live ↗](https://demo.githubim.com/swarmdemo/) | `AgentGroup (12)` selective wakeup, `stream.finish` handoff, Threads, loop guard |
+| 08 Multi-Device Sync & Kick | [Try live ↗](https://demo.githubim.com/multidevicedemo/) | Phone/PC/Web coexistence, Master kick, per-session/device revoke, offline catch-up |
+| 09 Webhook Moderation & Push | [Try live ↗](https://demo.githubim.com/webhookdemo/) | HMAC-verified `msg.before_send` rewrite/reject, `msg.offline` push, session status |
+| 10 Team Collab & Evolution | [Try live ↗](https://demo.githubim.com/collabdemo/) | Optimistic-lock edits (`409`), derived `t1/2` Threads, Event-Lane reactions/approvals |
+| 11 Group Governance & Privacy | [Try live ↗](https://demo.githubim.com/groupguarddemo/) | `JoinSeq` isolation, `DeletedToSeq` clear, announcement whitelist, mute, denylist |
+| 12 SyncOnce CMD & Silent Push | [Try live ↗](https://demo.githubim.com/cmddemo/) | System UID `sync_once=1` commands, offline ordered replay + ACK, zero chat pollution |
+| 13 Collaborative Whiteboard | [Try live ↗](https://demo.githubim.com/whiteboarddemo/) | `no_persist=1` cursors (0 persisted) + `message_seq` durable vector replay & catch-up |
+| 14 Audio/Video Call Signaling | [Try live ↗](https://demo.githubim.com/calldemo/) | `/user/onlinestatus` probe, Phone + PC ringing, `sync_once=1` stop-ring, call cards |
+| 15 Message Trace X-Ray | [Try live ↗](https://demo.githubim.com/tracedemo/) | `X-WK-Trace-ID` microsecond flame bars, Group-Commit batching, denylist proof, `/top/v1` |
 
-These four Demos come from current source. **Starting a Docker container alone does not start the support or Agent Node business backends**. Use the launcher above for the complete experience. Source and independent launch instructions: [demo/README.md](https://github.com/WuKongIM/WuKongIM/blob/main/demo/README.md).
+All 15 Demos come from current source. **Starting a standalone WuKongIM Docker container does not start the Node demo business backends**. Use `node demo/start.mjs` for the complete local experience; see [demo/README.md](https://github.com/WuKongIM/WuKongIM/blob/main/demo/README.md) for source and public deployment details.
 
 <Callout type="warn" title="Local testing only">
   The launcher binds to loopback. Chat Demo credential creation writes the test UID's token; leave it off for existing accounts and migration acceptance. A trusted business backend must own production identities and permissions.

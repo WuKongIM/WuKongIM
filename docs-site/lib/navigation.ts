@@ -633,10 +633,10 @@ export const domains: DocumentationDomain[] = [
           ),
           publishedPage(
             'chat-demo',
-            '体验四个 Demo',
-            'Try the Four Demos',
-            '一键启动聊天、流式回复、客服与 Agent，按场景体验。',
-            'Launches chat, streaming, support, and Agent Demos together.',
+            '体验 15 大 Demo',
+            'Try All 15 Live Demos',
+            '在线或一键启动全部 15 个交互式场景，覆盖聊天、AI、协同、风控、信令与诊断。',
+            'Explore all 15 live interactive scenarios online or locally with node demo/start.mjs.',
           ),
           publishedPage(
             'next-steps',

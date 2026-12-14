@@ -6,6 +6,7 @@ import { MultiDeviceManager } from './manager.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5182);
 const apiUrl = new URL(process.env.WK_DEMO_API_URL || 'http://127.0.0.1:5001');
+const internalApiUrl = (process.env.WK_DEMO_INTERNAL_API_URL || apiUrl.origin).replace(/\/+$/, '');
 const distRoot = resolve(fileURLToPath(new URL('../../internal/access/api/demoui/multidevicedist', import.meta.url)));
 
 const MAX_BODY_BYTES = 16 * 1024;
@@ -19,7 +20,7 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-const manager = new MultiDeviceManager({ apiUrl: apiUrl.origin });
+const manager = new MultiDeviceManager({ apiUrl: internalApiUrl });
 let shuttingDown = false;
 let activeRequests = 0;
 

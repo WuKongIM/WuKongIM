@@ -17,7 +17,7 @@ Route: `/{lang}/guide`
   - **环境准备 / Prerequisites** `/{lang}/guide/quick-start/prerequisites` — 准备 Docker、浏览器与本机端口；Linux 安装作为可选路径。 / Prepare Docker, a browser, and local ports, with Linux installation as an alternative.
   - **Linux 安装（可选） / Linux Installation (Optional)** `/{lang}/guide/quick-start/single-node-cluster` — 安装软件包并通过 systemd 启动单节点集群。 / Installs the package and starts a single-node cluster with systemd.
   - **发送第一条消息 / Send the First Message** `/{lang}/guide/quick-start/first-message` — 创建测试身份并完成一次最小消息收发。 / Creates test identities and completes a minimal message exchange.
-  - **体验四个 Demo / Try the Four Demos** `/{lang}/guide/quick-start/chat-demo` — 一键启动聊天、流式回复、客服与 Agent，按场景体验。 / Launches chat, streaming, support, and Agent Demos together.
+  - **体验 15 大 Demo / Try All 15 Live Demos** `/{lang}/guide/quick-start/chat-demo` — 在线或一键启动全部 15 个交互式场景，覆盖聊天、AI、协同、风控、信令与诊断。 / Explore all 15 live interactive scenarios online or locally with node demo/start.mjs.
   - **下一步 / Next Steps** `/{lang}/guide/quick-start/next-steps` — 按接入、部署、运维和参考需求引导后续阅读。 / Routes readers to integration, deployment, operations, and reference material.
 - **核心概念 / Core Concepts** `/{lang}/guide/core-concepts` — 用消息、频道、用户、设备和会话理解 WuKongIM 如何组织即时通信。 / Explains how WuKongIM organizes communication through messages, channels, users, devices, and conversations.
   - **消息 / Message** `/{lang}/guide/core-concepts/messages` — 消息是什么、如何找到接收范围，以及发送成功、送达和已读的区别。 / Explains what a message is, how it finds recipients, and why sent, delivered, and read are different outcomes.

@@ -5,8 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { CollabManager } from './manager.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5184);
-const apiUrl = (process.env.WK_DEMO_API_URL || 'http://127.0.0.1:5001').replace(/\/+$/, '');
-const homeUrl = (process.env.WK_DEMO_HOME_URL || `${apiUrl}/demos/`).trim();
+const publicApiUrl = (process.env.WK_DEMO_API_URL || 'http://127.0.0.1:5001').replace(/\/+$/, '');
+const apiUrl = (process.env.WK_DEMO_INTERNAL_API_URL || publicApiUrl).replace(/\/+$/, '');
+const publicOrigin = (() => { try { return new URL(publicApiUrl).origin; } catch { return ''; } })();
+const homeUrl = (process.env.WK_DEMO_HOME_URL || `${publicApiUrl}/demos/`).trim();
 const wsUrl = (process.env.WK_DEMO_WS_URL || '').trim();
 const distDir = fileURLToPath(new URL('../../internal/access/api/demoui/collabdist', import.meta.url));
 const maxBodyBytes = 64 * 1024;
@@ -29,6 +31,7 @@ function originAllowed(req) {
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
+    if (publicOrigin && parsed.origin === publicOrigin) return true;
     if (req.headers.host && parsed.host === req.headers.host) return true;
     return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLoopbackHost(parsed.hostname);
   } catch {

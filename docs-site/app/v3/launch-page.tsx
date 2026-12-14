@@ -201,8 +201,8 @@ const INSTALL_META: Record<
   },
   demo: {
     raw: `git clone https://github.com/WuKongIM/WuKongIM.git\ncd WuKongIM && node demo/start.mjs`,
-    noteZh: '一条命令自动拉起 256 哈希槽单节点集群与全部 6 个交互 Demo 后端，就绪后自动打开浏览器。',
-    noteEn: 'Boots a 256-slot single-node cluster and all six demo backends on loopback automatically.',
+    noteZh: '一条命令自动拉起 256 哈希槽单节点集群与全部 15 个交互 Demo 后端，就绪后自动打开浏览器。',
+    noteEn: 'Boots a 256-slot single-node cluster and all fifteen demo backends on loopback automatically.',
     docZh: 'https://docs.githubim.com/zh/guide/quick-start/chat-demo/',
     docEn: 'https://docs.githubim.com/en/guide/quick-start/chat-demo/',
   },
@@ -842,7 +842,7 @@ export function V3LaunchPage() {
                   target="_blank"
                   rel="noopener noreferrer"
                 >
-                  {isZh ? '在线玩转 6 大 Demo ↗' : 'Try 6 Live Demos ↗'}
+                  {isZh ? '在线玩转 15 大 Demo ↗' : 'Try 15 Live Demos ↗'}
                 </a>
                 <a
                   className="btn btn-secondary"
@@ -1332,8 +1332,8 @@ export function V3LaunchPage() {
               <h2>{isZh ? '复制粘贴，立即跑起你的 v3.0.0 集群' : 'Copy, paste, and launch v3.0.0 now'}</h2>
               <p>
                 {isZh
-                  ? '提供已签名 Linux 正式软件源、三仓一致多平台 Docker 镜像，以及一键体验 6 大 Demo。'
-                  : 'Signed APT/DNF stable packages, identical multi-arch Docker images across three registries, and a one-command 6-demo local launcher.'}
+                  ? '提供已签名 Linux 正式软件源、三仓一致多平台 Docker 镜像，以及一键体验 15 大 Demo。'
+                  : 'Signed APT/DNF stable packages, identical multi-arch Docker images across three registries, and a one-command 15-demo local launcher.'}
               </p>
             </div>
 
@@ -1345,7 +1345,7 @@ export function V3LaunchPage() {
                       ['apt', 'Ubuntu / Debian (APT)'],
                       ['dnf', 'Rocky / Alma / RHEL 9'],
                       ['docker', 'Docker (amd64 / arm64)'],
-                      ['demo', isZh ? '本机 6 大 Demo' : 'Local 6-Demo Launcher'],
+                      ['demo', isZh ? '本机 15 大 Demo' : 'Local 15-Demo Launcher'],
                     ] as const
                   ).map(([key, label]) => (
                     <button
@@ -1613,7 +1613,7 @@ export function V3LaunchPage() {
                   target="_blank"
                   rel="noopener noreferrer"
                 >
-                  {isZh ? '在线玩转 6 大 Demo ↗' : 'Try 6 Live Demos ↗'}
+                  {isZh ? '在线玩转 15 大 Demo ↗' : 'Try 15 Live Demos ↗'}
                 </a>
                 <a
                   className="btn btn-secondary"

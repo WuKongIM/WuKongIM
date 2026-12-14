@@ -52,7 +52,7 @@ try {
   check('compose_connects_only_configured_network',compose.name==='example-demo' && compose.networks.default.name==='example_default');
   check('services_keep_no_host_ports',Object.values(compose.services).every(s=>!s.ports));
   check('helpers_share_loopback_namespace',compose.services['demo-business'].network_mode==='service:demo-product' && compose.services['demo-proxy'].network_mode==='service:demo-product');
-  check('backend_origin_and_mqtt_are_configured',compose.services['demo-business'].environment.WK_DEMO_API_URL==='https://other.example.com:8443' && compose.services['demo-business'].environment.WK_DEMO_MQTT_WS_URL==='wss://other.example.com:8443/mqtt');
+  check('backend_origin_and_mqtt_are_configured',compose.services['demo-business'].environment.WK_DEMO_API_URL==='https://other.example.com:8443' && compose.services['demo-business'].environment.WK_DEMO_INTERNAL_API_URL==='http://127.0.0.1:5001' && compose.services['demo-business'].pids_limit>=384 && compose.services['demo-business'].environment.WK_DEMO_MQTT_WS_URL==='wss://other.example.com:8443/mqtt');
   check('product_keeps_loopback_and_256_hash_slots',toml.includes('hash_slot_count = 256') && toml.includes('listen_addr = "127.0.0.1:5001"') && toml.includes('address = "127.0.0.1:5200"'));
   check('websocket_path_is_stripped',proxy.includes('location = /ws') && proxy.includes('proxy_pass http://127.0.0.1:5200/;'));
   check('mqtt_has_independent_upgraded_transport',proxy.includes('location /mqtt') && proxy.includes('proxy_pass http://127.0.0.1:1884;') && proxy.includes('proxy_set_header Upgrade $http_upgrade;'));

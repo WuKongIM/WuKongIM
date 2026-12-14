@@ -103,8 +103,8 @@ const copy = {
         icon: Server,
       },
       {
-        title: '体验四个 Demo',
-        description: '聊天、流式回复、客服与 Agent',
+        title: '体验 15 大 Demo',
+        description: '聊天、AI / Swarm、画板、通话信令、风控与 X 光诊断',
         path: 'guide/quick-start/chat-demo',
         icon: MessageSquare,
       },
@@ -200,8 +200,8 @@ const copy = {
         icon: Server,
       },
       {
-        title: 'Try the four Demos',
-        description: 'Chat, streaming replies, support, and Agent',
+        title: 'Try all 15 Demos',
+        description: 'Chat, AI/Swarm, Whiteboard, Call Signaling, Webhooks & X-Ray',
         path: 'guide/quick-start/chat-demo',
         icon: MessageSquare,
       },

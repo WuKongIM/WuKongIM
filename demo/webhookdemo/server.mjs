@@ -6,6 +6,7 @@ import { WebhookDemoManager } from './manager.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5183);
 const apiUrl = new URL(process.env.WK_DEMO_API_URL || 'http://127.0.0.1:5001');
+const internalApiUrl = (process.env.WK_DEMO_INTERNAL_API_URL || apiUrl.origin).replace(/\/+$/, '');
 const webhookSecret = process.env.WK_DEMO_WEBHOOK_SECRET || '';
 const distRoot = resolve(fileURLToPath(new URL('../../internal/access/api/demoui/webhookdist', import.meta.url)));
 
@@ -21,7 +22,7 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-const manager = new WebhookDemoManager({ apiUrl: apiUrl.origin, webhookSecret });
+const manager = new WebhookDemoManager({ apiUrl: internalApiUrl, webhookSecret });
 let shuttingDown = false;
 let activeRequests = 0;
 
