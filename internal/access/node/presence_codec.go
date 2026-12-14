@@ -45,7 +45,9 @@ type presenceRouteStringSpans struct {
 
 type presenceLookupRequestScratch struct {
 	groups         []presence.EndpointLookupGroup
+	byteGroups     []presence.EndpointLookupByteGroup
 	uids           []string
+	uidBytes       [][]byte
 	uidSpans       []deliveryStringSpan
 	groupUIDCounts []int
 	arena          []byte
@@ -57,7 +59,9 @@ var presenceLookupRequestScratchPool = sync.Pool{
 	New: func() any {
 		return &presenceLookupRequestScratch{
 			groups:         make([]presence.EndpointLookupGroup, 0, 16),
+			byteGroups:     make([]presence.EndpointLookupByteGroup, 0, 16),
 			uids:           make([]string, 0, 32),
+			uidBytes:       make([][]byte, 0, 32),
 			uidSpans:       make([]deliveryStringSpan, 0, 32),
 			groupUIDCounts: make([]int, 0, 16),
 			arena:          make([]byte, 0, 512),
@@ -81,11 +85,23 @@ func releasePresenceLookupRequestScratch(s *presenceLookupRequestScratch) {
 	} else {
 		s.groups = s.groups[:0]
 	}
+	clear(s.byteGroups[:cap(s.byteGroups)])
+	if cap(s.byteGroups) > maxPooledPresenceGroups {
+		s.byteGroups = nil
+	} else {
+		s.byteGroups = s.byteGroups[:0]
+	}
 	clear(s.uids[:cap(s.uids)])
 	if cap(s.uids) > maxPooledPresenceUIDs {
 		s.uids = nil
 	} else {
 		s.uids = s.uids[:0]
+	}
+	clear(s.uidBytes[:cap(s.uidBytes)])
+	if cap(s.uidBytes) > maxPooledPresenceUIDs {
+		s.uidBytes = nil
+	} else {
+		s.uidBytes = s.uidBytes[:0]
 	}
 	if cap(s.uidSpans) > maxPooledPresenceUIDs {
 		s.uidSpans = nil
@@ -622,8 +638,44 @@ func readKnownPresenceListener(body []byte, offset int, arena *[]byte) (string, 
 	return "", deliveryStringSpan{start: start, end: uint32(len(*arena))}, end, nil
 }
 
+func bytesEqualString(raw []byte, s string) bool {
+	return len(raw) == len(s) && string(raw) == s
+}
+
+func matchPresenceGroupUID(raw []byte, uids []string, cursor int) (string, int, bool) {
+	n := len(uids)
+	if n == 0 {
+		return "", cursor, false
+	}
+	if cursor < n && bytesEqualString(raw, uids[cursor]) {
+		return uids[cursor], cursor, true
+	}
+	for i := cursor + 1; i < n; i++ {
+		if bytesEqualString(raw, uids[i]) {
+			return uids[i], i, true
+		}
+	}
+	if n <= 16 {
+		for i := 0; i < cursor && i < n; i++ {
+			if bytesEqualString(raw, uids[i]) {
+				return uids[i], i, true
+			}
+		}
+	}
+	return "", cursor, false
+}
+
 func decodePresenceEndpointsByTargetsResultsInto(
 	body []byte,
+	dstResults []presence.EndpointLookupResult,
+	dstRoutes []presence.Route,
+) ([]presence.EndpointLookupResult, []presence.Route, error) {
+	return decodePresenceEndpointsByTargetsResultsWithGroupsInto(body, nil, dstResults, dstRoutes)
+}
+
+func decodePresenceEndpointsByTargetsResultsWithGroupsInto(
+	body []byte,
+	groups []presence.EndpointLookupGroup,
 	dstResults []presence.EndpointLookupResult,
 	dstRoutes []presence.Route,
 ) ([]presence.EndpointLookupResult, []presence.Route, error) {
@@ -658,6 +710,9 @@ func decodePresenceEndpointsByTargetsResultsInto(
 
 	routes := dstRoutes[:0]
 	totalRoutes := 0
+	var recentDevices [4]deliveryStringSpan
+	recentDeviceCount := 0
+	recentDeviceNext := 0
 	for i := 0; i < groupCount; i++ {
 		var status string
 		if status, offset, err = readKnownPresenceStatus(body, offset); err != nil {
@@ -682,11 +737,28 @@ func decodePresenceEndpointsByTargetsResultsInto(
 			return nil, routes[:0], fmt.Errorf("internal/access/node: aggregate presence endpoint routes length exceeds limit")
 		}
 		scratch.groupRouteCounts[i] = n
+		var groupUIDs []string
+		if i < len(groups) {
+			groupUIDs = groups[i].UIDs
+		}
+		uidCursor := 0
 		for j := 0; j < n; j++ {
 			var route presence.Route
 			var spans presenceRouteStringSpans
-			if spans.uid, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+			rawUID, nextUIDOffset, err := readStringBytesView(body, offset)
+			if err != nil {
 				return nil, routes[:0], err
+			}
+			offset = nextUIDOffset
+			if len(rawUID) > 0 {
+				if matched, nextCursor, ok := matchPresenceGroupUID(rawUID, groupUIDs, uidCursor); ok {
+					route.UID = matched
+					uidCursor = nextCursor
+				} else {
+					start := uint32(len(scratch.arena))
+					scratch.arena = append(scratch.arena, rawUID...)
+					spans.uid = deliveryStringSpan{start: start, end: uint32(len(scratch.arena))}
+				}
 			}
 			if route.OwnerNodeID, offset, err = readUvarint(body, offset); err != nil {
 				return nil, routes[:0], err
@@ -700,8 +772,37 @@ func decodePresenceEndpointsByTargetsResultsInto(
 			if route.SessionID, offset, err = readUvarint(body, offset); err != nil {
 				return nil, routes[:0], err
 			}
-			if spans.device, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+			rawDevice, nextDevOffset, err := readStringBytesView(body, offset)
+			if err != nil {
 				return nil, routes[:0], err
+			}
+			offset = nextDevOffset
+			if len(rawDevice) > 0 {
+				if route.UID != "" && bytesEqualString(rawDevice, route.UID) {
+					route.DeviceID = route.UID
+				} else {
+					matchedSpan := false
+					buf := scratch.arena
+					for k := 0; k < recentDeviceCount; k++ {
+						span := recentDevices[k]
+						if bytes.Equal(rawDevice, buf[span.start:span.end]) {
+							spans.device = span
+							matchedSpan = true
+							break
+						}
+					}
+					if !matchedSpan {
+						start := uint32(len(buf))
+						scratch.arena = append(buf, rawDevice...)
+						span := deliveryStringSpan{start: start, end: uint32(len(scratch.arena))}
+						spans.device = span
+						recentDevices[recentDeviceNext] = span
+						recentDeviceNext = (recentDeviceNext + 1) & 3
+						if recentDeviceCount < len(recentDevices) {
+							recentDeviceCount++
+						}
+					}
+				}
 			}
 			if route.DeviceFlag, offset, err = readByte(body, offset, "presence device flag"); err != nil {
 				return nil, routes[:0], err
@@ -730,8 +831,12 @@ func decodePresenceEndpointsByTargetsResultsInto(
 		arena := string(scratch.arena)
 		for i := range routes {
 			spans := scratch.routeSpans[i]
-			routes[i].UID = spanString(arena, spans.uid)
-			routes[i].DeviceID = spanString(arena, spans.device)
+			if spans.uid.end > spans.uid.start {
+				routes[i].UID = spanString(arena, spans.uid)
+			}
+			if spans.device.end > spans.device.start {
+				routes[i].DeviceID = spanString(arena, spans.device)
+			}
 			if spans.listener.end > spans.listener.start {
 				routes[i].Listener = spanString(arena, spans.listener)
 			}
@@ -998,6 +1103,76 @@ func readPresenceEndpointLookupGroupsInto(
 			continue
 		}
 		groups[i].UIDs = uids[pos : pos+n : pos+n]
+		pos += n
+	}
+	return groups, offset, nil
+}
+
+// readPresenceEndpointLookupByteGroupsInto decodes endpoint lookup groups with
+// read-only UID byte slices pointing directly into body, avoiding the per-call
+// string arena allocation on steady-state proven authority lookups.
+func readPresenceEndpointLookupByteGroupsInto(
+	body []byte,
+	offset int,
+	scratch *presenceLookupRequestScratch,
+) ([]presence.EndpointLookupByteGroup, int, error) {
+	count, next, err := readUvarint(body, offset)
+	if err != nil {
+		return nil, offset, err
+	}
+	offset = next
+	if err := validateCollectionLen(count, len(body)-offset, "presence endpoint groups"); err != nil {
+		return nil, offset, err
+	}
+	groupCount := int(count)
+	if cap(scratch.byteGroups) < groupCount {
+		scratch.byteGroups = make([]presence.EndpointLookupByteGroup, groupCount)
+	} else {
+		scratch.byteGroups = scratch.byteGroups[:groupCount]
+	}
+	if cap(scratch.groupUIDCounts) < groupCount {
+		scratch.groupUIDCounts = make([]int, groupCount)
+	} else {
+		scratch.groupUIDCounts = scratch.groupUIDCounts[:groupCount]
+	}
+	groups := scratch.byteGroups
+	scratch.uidBytes = scratch.uidBytes[:0]
+	totalUIDs := 0
+	for i := 0; i < groupCount; i++ {
+		if groups[i].Target, offset, err = readPresenceRouteTarget(body, offset); err != nil {
+			return nil, offset, err
+		}
+		uidCount, nextOffset, err := readUvarint(body, offset)
+		if err != nil {
+			return nil, offset, err
+		}
+		offset = nextOffset
+		if err := validateCollectionLen(uidCount, len(body)-offset, "presence endpoint UIDs"); err != nil {
+			return nil, offset, err
+		}
+		n := int(uidCount)
+		totalUIDs += n
+		if totalUIDs > maxPresenceRPCCollectionLen {
+			return nil, offset, fmt.Errorf("internal/access/node: aggregate presence endpoint UIDs length exceeds limit")
+		}
+		scratch.groupUIDCounts[i] = n
+		for j := 0; j < n; j++ {
+			rawUID, nextSpan, err := readStringBytesView(body, offset)
+			if err != nil {
+				return nil, offset, err
+			}
+			offset = nextSpan
+			scratch.uidBytes = append(scratch.uidBytes, rawUID)
+		}
+	}
+	uidBytes := scratch.uidBytes
+	pos := 0
+	for i, n := range scratch.groupUIDCounts {
+		if n == 0 {
+			groups[i].UIDs = nil
+			continue
+		}
+		groups[i].UIDs = uidBytes[pos : pos+n : pos+n]
 		pos += n
 	}
 	return groups, offset, nil

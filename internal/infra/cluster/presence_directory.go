@@ -19,6 +19,7 @@ var _ accessnode.PresenceAuthority = (*PresenceDirectoryAuthority)(nil)
 var _ accessnode.PresenceBatchAuthority = (*PresenceDirectoryAuthority)(nil)
 var _ accessnode.PresenceTargetBatchAuthority = (*PresenceDirectoryAuthority)(nil)
 var _ accessnode.PresenceTargetBatchBufferAuthority = (*PresenceDirectoryAuthority)(nil)
+var _ accessnode.PresenceTargetBatchByteBufferAuthority = (*PresenceDirectoryAuthority)(nil)
 
 // NewPresenceDirectoryAuthority creates an authority adapter for directory.
 func NewPresenceDirectoryAuthority(directory *authoritypresence.Directory) *PresenceDirectoryAuthority {
@@ -138,6 +139,27 @@ func (a *PresenceDirectoryAuthority) EndpointsByTargetsInto(
 		return a.recovery.EndpointsByTargetsInto(ctx, groups, dstResults, dstRoutes)
 	}
 	return a.directory.EndpointsByTargetsInto(groups, dstResults, dstRoutes)
+}
+
+// EndpointsByByteTargetsInto resolves aligned target groups with read-only
+// byte-slice UIDs while reusing caller-supplied result and route buffers without
+// converting UID bytes to Go strings on steady-state proven lookups.
+func (a *PresenceDirectoryAuthority) EndpointsByByteTargetsInto(
+	ctx context.Context,
+	groups []presenceusecase.EndpointLookupByteGroup,
+	dstResults []presenceusecase.EndpointLookupResult,
+	dstRoutes []presenceusecase.Route,
+) ([]presenceusecase.EndpointLookupResult, []presenceusecase.Route) {
+	if err := contextError(ctx); err != nil {
+		return fillPresenceDirectoryErrorResults(dstResults, len(groups), err), dstRoutes[:0]
+	}
+	if a == nil || a.directory == nil {
+		return fillPresenceDirectoryErrorResults(dstResults, len(groups), authoritypresence.ErrRouteNotReady), dstRoutes[:0]
+	}
+	if a.recovery != nil {
+		return a.recovery.EndpointsByByteTargetsInto(ctx, groups, dstResults, dstRoutes)
+	}
+	return a.directory.EndpointsByByteTargetsInto(groups, dstResults, dstRoutes)
 }
 
 func fillPresenceDirectoryErrorResults(dst []presenceusecase.EndpointLookupResult, count int, err error) []presenceusecase.EndpointLookupResult {

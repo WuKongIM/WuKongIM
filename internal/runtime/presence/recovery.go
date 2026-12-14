@@ -29,6 +29,28 @@ func (s *authoritySlot) recoveryReady(uids []string) bool {
 	return true
 }
 
+func (s *authoritySlot) recoveryReadyBytes(uids [][]byte) bool {
+	if g := s.generation; g != nil {
+		if g.state != generationComplete {
+			return false
+		}
+		for _, uid := range uids {
+			if g.suspectUIDs[string(uid)] != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	for _, uid := range uids {
+		if len(uid) != 0 {
+			if _, ok := s.recovered[string(uid)]; !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // RecoveryUIDs returns only UIDs lacking an exact current-authority owner proof.
 func (d *Directory) RecoveryUIDs(target RouteTarget, uids []string) ([]string, error) {
 	shard := d.shard(target.HashSlot)

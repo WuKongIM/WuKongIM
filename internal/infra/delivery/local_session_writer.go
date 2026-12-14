@@ -72,6 +72,15 @@ type LocalSessionWriter struct {
 
 var _ runtimedelivery.LocalSessionWriter = (*LocalSessionWriter)(nil)
 var _ runtimedelivery.PreparedSessionWriter = (*LocalSessionWriter)(nil)
+var _ runtimedelivery.BorrowedPayloadSessionWriter = (*LocalSessionWriter)(nil)
+var _ runtimedelivery.ReleasablePreparedEventSessionWriter = (*preparedOnlineDeliveryWriter)(nil)
+
+// SupportsBorrowedPayload reports that LocalSessionWriter synchronously encodes
+// packets on reusable gateway sessions and clones Payload/PublicationMetadata
+// before calling any non-reusable fallback session handle.
+func (w *LocalSessionWriter) SupportsBorrowedPayload() bool {
+	return w != nil
+}
 
 // NewLocalSessionWriter creates the owner-local physical write adapter.
 func NewLocalSessionWriter(opts LocalSessionWriterOptions) *LocalSessionWriter {
@@ -87,20 +96,32 @@ type preparedOnlineDeliveryWriter struct {
 	baseChannelID string
 	buildErr      error
 	sharedPacket  bool
+	pooled        bool
 	packet        frame.RecvPacket
+}
+
+var preparedOnlineDeliveryWriterPool = sync.Pool{
+	New: func() any {
+		return &preparedOnlineDeliveryWriter{}
+	},
 }
 
 // PrepareEvent constructs immutable per-envelope state once for a batch of local
 // session writes. Channels whose client-facing ChannelID does not vary by
 // recipient share one immutable *frame.RecvPacket across every route in the batch.
 func (w *LocalSessionWriter) PrepareEvent(event channelappendcontract.CommittedEnvelope) runtimedelivery.PreparedEventSessionWriter {
-	prepared := &preparedOnlineDeliveryWriter{
-		writer: w,
-		event:  event,
-	}
 	if w == nil {
-		return prepared
+		return &preparedOnlineDeliveryWriter{
+			event: event,
+		}
 	}
+	prepared := preparedOnlineDeliveryWriterPool.Get().(*preparedOnlineDeliveryWriter)
+	prepared.writer = w
+	prepared.event = event
+	prepared.baseChannelID = ""
+	prepared.buildErr = nil
+	prepared.sharedPacket = false
+	prepared.pooled = true
 	if event.MessageID > uint64(1<<63-1) {
 		prepared.buildErr = errOnlineDeliveryMessageIDOverflow
 		return prepared
@@ -125,6 +146,16 @@ func (w *LocalSessionWriter) PrepareEvent(event channelappendcontract.CommittedE
 	}
 	prepared.sharedPacket = event.ChannelType != frame.ChannelTypePerson && event.ChannelType != frame.ChannelTypeThread
 	return prepared
+}
+
+// Release clears per-envelope references and returns a pooled prepared writer
+// to the pool. Calling Release more than once or on a non-pooled writer is safe.
+func (p *preparedOnlineDeliveryWriter) Release() {
+	if p == nil || !p.pooled {
+		return
+	}
+	*p = preparedOnlineDeliveryWriter{}
+	preparedOnlineDeliveryWriterPool.Put(p)
 }
 
 // WriteRoute performs exact-session validation and writes the prepared packet.
@@ -156,7 +187,11 @@ func (p *preparedOnlineDeliveryWriter) WriteRoute(ctx context.Context, route onl
 		return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteDropped, Err: p.buildErr}
 	}
 	if p.sharedPacket {
-		return w.writePreparedPacket(session, route, p.event.MessageID, &p.packet)
+		if typed, ok := session.Session.(recvPacketDeliveryWriter); ok && typed.CanReuseRecvPacket() {
+			return w.writeTypedRecvPacket(typed, route, p.event.MessageID, &p.packet)
+		}
+		detached := detachRecvPacket(p.packet)
+		return w.writePreparedPacket(session, route, p.event.MessageID, &detached)
 	}
 	if typed, ok := session.Session.(recvPacketDeliveryWriter); ok && typed.CanReuseRecvPacket() {
 		packet := borrowDeliveryRecvPacket()
@@ -172,7 +207,7 @@ func (p *preparedOnlineDeliveryWriter) WriteRoute(ctx context.Context, route onl
 		releaseDeliveryRecvPacket(packet)
 		return result
 	}
-	projected := p.packet
+	projected := detachRecvPacket(p.packet)
 	if p.event.ChannelType == frame.ChannelTypePerson {
 		source := p.event
 		source.ChannelID = p.baseChannelID
@@ -277,6 +312,8 @@ func (w *LocalSessionWriter) WriteSession(ctx context.Context, write runtimedeli
 		)
 		return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteDropped, Err: err}
 	}
+	packet.Payload = cloneBytesPreservingNil(packet.Payload)
+	packet.PublicationMetadata = cloneBytesPreservingNil(packet.PublicationMetadata)
 	return w.writePreparedPacket(session, write.Route, write.Event.MessageID, packet)
 }
 
@@ -344,6 +381,24 @@ func (w *LocalSessionWriter) buildOnlineDeliveryRecvPacket(event channelappendco
 		return nil, err
 	}
 	return packet, nil
+}
+
+func detachRecvPacket(src frame.RecvPacket) frame.RecvPacket {
+	src.Payload = cloneBytesPreservingNil(src.Payload)
+	src.PublicationMetadata = cloneBytesPreservingNil(src.PublicationMetadata)
+	return src
+}
+
+func cloneBytesPreservingNil(src []byte) []byte {
+	if src == nil {
+		return nil
+	}
+	if len(src) == 0 {
+		return []byte{}
+	}
+	dst := make([]byte, len(src))
+	copy(dst, src)
+	return dst
 }
 
 func onlineDeliveryPersonChannelView(event channelappendcontract.CommittedEnvelope, recipientUID string) string {

@@ -2,6 +2,7 @@ package presence
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	authority "github.com/WuKongIM/WuKongIM/internal/runtime/presence"
@@ -202,4 +203,164 @@ func (r *AuthorityRecovery) EndpointsByTargetsInto(
 		flush()
 	}
 	return results, routes
+}
+
+// EndpointsByByteTargetsInto resolves aligned target groups with read-only
+// byte-slice UIDs directly against proven builtin Directory or SlotRecovery
+// state without allocating Go string arenas. Cold/unrecovered groups,
+// multi-page requests, and custom RecoveryDirectory wrappers materialize
+// independent string copies and delegate to EndpointsByTargetsInto.
+func (r *AuthorityRecovery) EndpointsByByteTargetsInto(
+	ctx context.Context,
+	groups []EndpointLookupByteGroup,
+	dstResults []EndpointLookupResult,
+	dstRoutes []Route,
+) ([]EndpointLookupResult, []Route) {
+	if len(groups) == 0 {
+		return dstResults[:0], dstRoutes[:0]
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var results []EndpointLookupResult
+	if cap(dstResults) >= len(groups) {
+		results = dstResults[:len(groups)]
+		clear(results)
+	} else {
+		results = make([]EndpointLookupResult, len(groups))
+	}
+	if r == nil || r.directory == nil || r.owners == nil {
+		for i := range results {
+			results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryAdmission, authority.ErrRouteNotReady)
+		}
+		return results, dstRoutes[:0]
+	}
+
+	singlePage := len(groups) <= 256
+	if singlePage {
+		totalUIDs := 0
+		for _, group := range groups {
+			totalUIDs += len(group.UIDs)
+			if totalUIDs > authority.RecoveryBatchSize {
+				singlePage = false
+				break
+			}
+		}
+	}
+	builtin, isBuiltin := r.directory.(*authority.Directory)
+	slotRec, isSlotRec := r.directory.(*SlotRecovery)
+	if !singlePage || (!((isBuiltin && builtin != nil) || (isSlotRec && slotRec != nil))) {
+		return r.EndpointsByTargetsInto(ctx, materializeByteLookupGroups(groups), results, dstRoutes)
+	}
+
+	routes := dstRoutes[:0]
+	if err := ctx.Err(); err != nil {
+		r.mu.Lock()
+		closed := r.closed
+		r.mu.Unlock()
+		if closed {
+			wrapped := WrapActivationPhase(ActivationPhaseRecoveryAdmission, authority.ErrRouteNotReady)
+			for i := range results {
+				results[i].Err = wrapped
+			}
+		} else {
+			wrapped := WrapActivationPhase(ActivationPhaseRecoveryAdmission, err)
+			for i := range results {
+				results[i].Err = wrapped
+			}
+		}
+		return results, routes
+	}
+
+	needsRecovery := false
+	if isBuiltin && builtin != nil {
+		results, routes = builtin.EndpointsByByteTargetsInto(groups, results, routes)
+		for i := range results {
+			if results[i].Err == nil {
+				continue
+			}
+			if errors.Is(results[i].Err, authority.ErrRouteNotReady) {
+				needsRecovery = true
+				break
+			}
+			results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryReadback, results[i].Err)
+		}
+	} else {
+		for i, g := range groups {
+			if err := ctx.Err(); err != nil {
+				results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryAdmission, err)
+				continue
+			}
+			results[i].Routes, routes, results[i].Err = slotRec.EndpointsByUIDBytesInto(g.Target, g.UIDs, routes)
+			if results[i].Err == nil {
+				continue
+			}
+			if errors.Is(results[i].Err, authority.ErrRouteNotReady) {
+				needsRecovery = true
+				break
+			}
+			results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryReadback, results[i].Err)
+		}
+	}
+	if needsRecovery {
+		return r.recoverPageInto(ctx, materializeByteLookupGroups(groups), results[:0], routes[:0])
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		wrapped := WrapActivationPhase(ActivationPhaseRecoveryAdmission, authority.ErrRouteNotReady)
+		for i := range results {
+			results[i] = EndpointLookupResult{Err: wrapped}
+		}
+		return results, routes[:0]
+	}
+	return results, routes
+}
+
+func materializeByteLookupGroups(groups []EndpointLookupByteGroup) []EndpointLookupGroup {
+	totalUIDs := 0
+	totalBytes := 0
+	for _, g := range groups {
+		totalUIDs += len(g.UIDs)
+		for _, u := range g.UIDs {
+			totalBytes += len(u)
+		}
+	}
+	out := make([]EndpointLookupGroup, len(groups))
+	var uidBuf []string
+	var arena string
+	if totalUIDs > 0 {
+		uidBuf = make([]string, totalUIDs)
+		if totalBytes > 0 {
+			raw := make([]byte, 0, totalBytes)
+			for _, g := range groups {
+				for _, u := range g.UIDs {
+					raw = append(raw, u...)
+				}
+			}
+			arena = string(raw)
+		}
+	}
+	uidPos := 0
+	bytePos := 0
+	for i, g := range groups {
+		n := len(g.UIDs)
+		if n == 0 {
+			out[i] = EndpointLookupGroup{Target: g.Target}
+			continue
+		}
+		start := uidPos
+		for _, u := range g.UIDs {
+			if len(u) == 0 {
+				uidBuf[uidPos] = ""
+			} else {
+				uidBuf[uidPos] = arena[bytePos : bytePos+len(u)]
+				bytePos += len(u)
+			}
+			uidPos++
+		}
+		out[i] = EndpointLookupGroup{Target: g.Target, UIDs: uidBuf[start:uidPos:uidPos]}
+	}
+	return out
 }

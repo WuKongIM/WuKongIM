@@ -106,6 +106,10 @@ type RouteTargetResult struct {
 // EndpointLookupGroup binds a bounded UID set to one exact authority target.
 type EndpointLookupGroup = authority.EndpointLookupGroup
 
+// EndpointLookupByteGroup binds a bounded read-only byte-slice UID set to one
+// exact authority target for zero-copy proven lookups.
+type EndpointLookupByteGroup = authority.EndpointLookupByteGroup
+
 // EndpointLookupResult preserves the aligned outcome for one endpoint lookup group.
 type EndpointLookupResult = authority.EndpointLookupResult
 

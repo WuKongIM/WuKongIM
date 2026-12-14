@@ -49,6 +49,26 @@ type RemoteOwnerPusher interface {
 	PushOwner(context.Context, onlinedelivery.OwnerPush) (onlinedelivery.OwnerPushResult, error)
 }
 
+// OwnerPushCountResult summarizes one remote owner push without allocating
+// Accepted or Dropped route slices when the caller only needs exact counts and
+// retryable routes.
+type OwnerPushCountResult struct {
+	// Accepted is the number of routes accepted by the owner node.
+	Accepted int
+	// Retryable contains only the exact routes eligible for bounded retry.
+	Retryable []onlinedelivery.Route
+	// Dropped is the number of terminally rejected routes on the owner node.
+	Dropped int
+}
+
+// RemoteOwnerCountPusher is an optional extension of RemoteOwnerPusher that
+// returns accepted and dropped counts alongside exact retryable routes without
+// materializing unused accepted/dropped route slices.
+type RemoteOwnerCountPusher interface {
+	RemoteOwnerPusher
+	PushOwnerCounts(context.Context, onlinedelivery.OwnerPush) (OwnerPushCountResult, error)
+}
+
 // SessionWriteDisposition is the final classification of one exact local session write.
 type SessionWriteDisposition uint8
 
@@ -83,6 +103,15 @@ type LocalSessionWriter interface {
 	WriteSession(context.Context, LocalSessionWrite) SessionWriteResult
 }
 
+// BorrowedPayloadSessionWriter is an optional extension of LocalSessionWriter
+// reporting that synchronous WriteSession and PreparedSessionWriter writes never
+// retain borrowed Event.Payload or Event.PublicationMetadata byte slices after
+// returning (encoding synchronously or cloning before calling retaining handles).
+type BorrowedPayloadSessionWriter interface {
+	LocalSessionWriter
+	SupportsBorrowedPayload() bool
+}
+
 // PreparedSessionWriter is an optional extension of LocalSessionWriter that
 // prepares immutable per-envelope state once before writing multiple local routes.
 type PreparedSessionWriter interface {
@@ -92,6 +121,14 @@ type PreparedSessionWriter interface {
 // PreparedEventSessionWriter writes one prepared envelope to one exact local route.
 type PreparedEventSessionWriter interface {
 	WriteRoute(context.Context, onlinedelivery.Route) SessionWriteResult
+}
+
+// ReleasablePreparedEventSessionWriter is an optional extension of
+// PreparedEventSessionWriter allowing callers to return pooled per-batch packet
+// state when the owner-local route loop completes.
+type ReleasablePreparedEventSessionWriter interface {
+	PreparedEventSessionWriter
+	Release()
 }
 
 // OfflineRecipientsEvent reports durable recipients with no online route.

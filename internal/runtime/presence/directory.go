@@ -385,6 +385,21 @@ func (s *authoritySlot) appendEndpointsByUIDsLocked(routes []Route, uids []strin
 	return routes
 }
 
+// appendEndpointsByUIDBytesLocked mirrors appendEndpointsByUIDsLocked while
+// relying on Go's zero-allocation map[string]V lookup with string(byteSlice).
+func (s *authoritySlot) appendEndpointsByUIDBytesLocked(routes []Route, uids [][]byte) []Route {
+	for _, uid := range uids {
+		start := len(routes)
+		for key := range s.byUID[string(uid)] {
+			if route, ok := s.active[key]; ok {
+				routes = append(routes, route)
+			}
+		}
+		sortRoutes(routes[start:])
+	}
+	return routes
+}
+
 // EndpointsByTargets resolves exact-target groups while acquiring each directory shard once.
 func (d *Directory) EndpointsByTargets(groups []EndpointLookupGroup) []EndpointLookupResult {
 	results, _ := d.EndpointsByTargetsInto(groups, nil, nil)
@@ -528,6 +543,150 @@ func (d *Directory) EndpointsByTargetsInto(
 			slot := shard.slots[group.Target.HashSlot]
 			groupStart := len(allRoutes)
 			allRoutes = slot.appendEndpointsByUIDsLocked(allRoutes, group.UIDs)
+			if groupEnd := len(allRoutes); groupEnd > groupStart {
+				results[groupIndex].Routes = allRoutes[groupStart:groupEnd:groupEnd]
+			}
+		}
+		shard.mu.RUnlock()
+	}
+	return results, allRoutes
+}
+
+// EndpointsByByteTargetsInto resolves exact-target byte-slice UID groups into
+// caller-provided result and route backing slices without converting UID bytes
+// into heap-allocated Go strings. Returned Route fields come from the stored
+// immutable authority map entries and never alias input byte slices.
+func (d *Directory) EndpointsByByteTargetsInto(
+	groups []EndpointLookupByteGroup,
+	dstResults []EndpointLookupResult,
+	dstRoutes []Route,
+) ([]EndpointLookupResult, []Route) {
+	var results []EndpointLookupResult
+	if cap(dstResults) >= len(groups) {
+		results = dstResults[:len(groups)]
+		clear(results)
+	} else {
+		results = make([]EndpointLookupResult, len(groups))
+	}
+	if len(groups) == 0 {
+		return results, dstRoutes[:0]
+	}
+	if d == nil || len(d.shards) == 0 {
+		for i := range results {
+			results[i].Err = ErrNotLeader
+		}
+		return results, dstRoutes[:0]
+	}
+
+	shardCount := len(d.shards)
+	if len(groups) == 1 {
+		group := groups[0]
+		shard := &d.shards[int(group.Target.HashSlot)%shardCount]
+		shard.mu.RLock()
+		slot, err := d.validateTargetLocked(shard, group.Target)
+		if err != nil {
+			results[0].Err = err
+		} else if (d.requireRecovery || slot.generation != nil) && !slot.recoveryReadyBytes(group.UIDs) {
+			results[0].Err = ErrRouteNotReady
+		} else {
+			routeCount := 0
+			for _, uid := range group.UIDs {
+				routeCount += len(slot.byUID[string(uid)])
+			}
+			if routeCount > 0 {
+				var routes []Route
+				if cap(dstRoutes) >= routeCount {
+					routes = dstRoutes[:0]
+				} else {
+					routes = make([]Route, 0, routeCount)
+				}
+				routes = slot.appendEndpointsByUIDBytesLocked(routes, group.UIDs)
+				if len(routes) > 0 {
+					results[0].Routes = routes[:len(routes):len(routes)]
+				}
+				dstRoutes = routes
+			}
+		}
+		shard.mu.RUnlock()
+		return results, dstRoutes
+	}
+
+	const stackDirectoryShards = 64
+	const stackDirectoryGroups = 512
+	var scratchStack [stackDirectoryShards*3 + 1]int
+	var scratch []int
+	if shardCount <= stackDirectoryShards {
+		scratch = scratchStack[:shardCount*3+1]
+	} else {
+		scratch = make([]int, shardCount*3+1)
+	}
+	counts := scratch[:shardCount]
+	offsets := scratch[shardCount : shardCount*2+1]
+	next := scratch[shardCount*2+1:]
+	for _, group := range groups {
+		counts[int(group.Target.HashSlot)%shardCount]++
+	}
+	for shardIndex, count := range counts {
+		offsets[shardIndex+1] = offsets[shardIndex] + count
+	}
+	copy(next, offsets[:shardCount])
+	var orderStack [stackDirectoryGroups]int
+	var order []int
+	if len(groups) <= len(orderStack) {
+		order = orderStack[:len(groups)]
+	} else {
+		order = make([]int, len(groups))
+	}
+	for groupIndex, group := range groups {
+		shardIndex := int(group.Target.HashSlot) % shardCount
+		order[next[shardIndex]] = groupIndex
+		next[shardIndex]++
+	}
+
+	allRoutes := dstRoutes[:0]
+	for shardIndex, count := range counts {
+		if count == 0 {
+			continue
+		}
+		shard := &d.shards[shardIndex]
+		shard.mu.RLock()
+		groupIndexes := order[offsets[shardIndex]:offsets[shardIndex+1]]
+		routeCount := 0
+		for _, groupIndex := range groupIndexes {
+			group := groups[groupIndex]
+			slot, err := d.validateTargetLocked(shard, group.Target)
+			if err != nil {
+				results[groupIndex].Err = err
+				continue
+			}
+			if (d.requireRecovery || slot.generation != nil) && !slot.recoveryReadyBytes(group.UIDs) {
+				results[groupIndex].Err = ErrRouteNotReady
+				continue
+			}
+			for _, uid := range group.UIDs {
+				routeCount += len(slot.byUID[string(uid)])
+			}
+		}
+		if routeCount == 0 {
+			shard.mu.RUnlock()
+			continue
+		}
+
+		if cap(allRoutes)-len(allRoutes) < routeCount {
+			nextCap := max(routeCount, min(len(groups), 64))
+			if double := cap(allRoutes) * 2; double > nextCap {
+				nextCap = double
+			}
+			allRoutes = make([]Route, 0, nextCap)
+		}
+		for _, groupIndex := range groupIndexes {
+			if results[groupIndex].Err != nil {
+				continue
+			}
+			group := groups[groupIndex]
+			slot := shard.slots[group.Target.HashSlot]
+			groupStart := len(allRoutes)
+			allRoutes = slot.appendEndpointsByUIDBytesLocked(allRoutes, group.UIDs)
 			if groupEnd := len(allRoutes); groupEnd > groupStart {
 				results[groupIndex].Routes = allRoutes[groupStart:groupEnd:groupEnd]
 			}
