@@ -2,7 +2,7 @@ package demoui
 
 import "embed"
 
-// embeddedHomeDist contains the read-only catalog for all nine Demo scenarios.
+// embeddedHomeDist contains the read-only catalog for all twelve Demo scenarios.
 //
 //go:embed all:homedist
 var embeddedHomeDist embed.FS
@@ -51,3 +51,18 @@ var embeddedMultiDeviceDist embed.FS
 //
 //go:embed all:webhookdist
 var embeddedWebhookDist embed.FS
+
+// embeddedCollabDist contains the Team Collab & Message Evolution UI backed by its Demo process.
+//
+//go:embed all:collabdist
+var embeddedCollabDist embed.FS
+
+// embeddedGroupGuardDist contains the Group Governance & Privacy Floor UI backed by its Demo process.
+//
+//go:embed all:groupguarddist
+var embeddedGroupGuardDist embed.FS
+
+// embeddedCmdDist contains the SyncOnce CMD & Silent Push UI backed by its Demo process.
+//
+//go:embed all:cmddist
+var embeddedCmdDist embed.FS

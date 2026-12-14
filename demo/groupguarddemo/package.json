@@ -1,0 +1,15 @@
+{
+  "name": "wukongim-groupguard-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5185",
+    "build": "tsc --noEmit && vite build",
+    "start": "node server.mjs",
+    "test:integration": "node test/groupguard.integration.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.5.4",
+    "vite": "8.3.1"
+  }
+}

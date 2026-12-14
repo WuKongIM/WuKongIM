@@ -30,7 +30,7 @@ import (
 
 const versionV1 = "bench/v1"
 
-// DemoHomePath is the catalog linking the nine independent Demo scenarios.
+// DemoHomePath is the catalog linking the twelve independent Demo scenarios.
 const DemoHomePath = "/demos/"
 
 // DemoPath is the canonical route for the embedded chat Demo.
@@ -59,6 +59,15 @@ const MultiDeviceDemoPath = "/multidevicedemo/"
 
 // WebhookDemoPath serves the Webhook Moderation & Push UI backed by its Demo process.
 const WebhookDemoPath = "/webhookdemo/"
+
+// CollabDemoPath serves the Team Collab & Message Evolution UI backed by its Demo process.
+const CollabDemoPath = "/collabdemo/"
+
+// GroupGuardDemoPath serves the Group Governance & Privacy Floor UI backed by its Demo process.
+const GroupGuardDemoPath = "/groupguarddemo/"
+
+// CmdDemoPath serves the SyncOnce CMD & Silent Push UI backed by its Demo process.
+const CmdDemoPath = "/cmddemo/"
 
 // ErrListenAddrRequired reports that the HTTP API listen address is empty.
 var ErrListenAddrRequired = errors.New("internal/access/api: listen address required")
@@ -648,7 +657,7 @@ func (s *Server) registerDemoRoutes() {
 	for _, bundle := range []struct {
 		path    string
 		handler http.Handler
-	}{{DemoHomePath, demoui.HomeHandler()}, {DemoPath, demoui.Handler()}, {StreamDemoPath, demoui.StreamHandler()}, {SupportDemoPath, demoui.SupportHandler()}, {AgentDemoPath, demoui.AgentHandler()}, {MQTTDemoPath, demoui.MQTTHandler()}, {LiveDemoPath, demoui.LiveHandler()}, {SwarmDemoPath, demoui.SwarmHandler()}, {MultiDeviceDemoPath, demoui.MultiDeviceHandler()}, {WebhookDemoPath, demoui.WebhookHandler()}} {
+	}{{DemoHomePath, demoui.HomeHandler()}, {DemoPath, demoui.Handler()}, {StreamDemoPath, demoui.StreamHandler()}, {SupportDemoPath, demoui.SupportHandler()}, {AgentDemoPath, demoui.AgentHandler()}, {MQTTDemoPath, demoui.MQTTHandler()}, {LiveDemoPath, demoui.LiveHandler()}, {SwarmDemoPath, demoui.SwarmHandler()}, {MultiDeviceDemoPath, demoui.MultiDeviceHandler()}, {WebhookDemoPath, demoui.WebhookHandler()}, {CollabDemoPath, demoui.CollabHandler()}, {GroupGuardDemoPath, demoui.GroupGuardHandler()}, {CmdDemoPath, demoui.CmdHandler()}} {
 		prefix := strings.TrimSuffix(bundle.path, "/")
 		handler := http.StripPrefix(prefix, bundle.handler)
 		redirect := func(c *gin.Context) {

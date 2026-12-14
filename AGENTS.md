@@ -252,7 +252,7 @@ follow its authorization, retry, and monitoring contracts.
 | `docker/` | Development clusters, simulation, and observability configurations. |
 | `web/` | Manager React/Vite source. |
 | `demo/` | One-command loopback Demo launcher and process-level acceptance. |
-| `demo/shared/` | Shared catalog navigation and link styles for the nine Demo frontends. |
+| `demo/shared/` | Shared catalog navigation and link styles for the twelve Demo frontends. |
 | `demo/chatdemo/` | Embedded chat demo Vue/Vite source. |
 | `demo/home/` | Dependency-free Demo catalog, embedded bundle build and loopback preview. |
 | `demo/agentdemo/` | Task assistant UI, bounded tool-calling backend and process-level acceptance. |
@@ -263,4 +263,7 @@ follow its authorization, retry, and monitoring contracts.
 | `demo/swarmdemo/` | Embedded Multi-Agent Swarm UI (`ChannelTypeAgentGroup = 12`), real multi-agent JSON-RPC WebSocket orchestrator backend, and process-level acceptance. |
 | `demo/multidevicedemo/` | Embedded Multi-Device Sync & Kick UI, per-device provisioning & session-control backend, and process-level acceptance. |
 | `demo/webhookdemo/` | Embedded Webhook Moderation & Offline Push UI, HMAC-verified `msg.before_send`/`msg.notify`/`msg.offline`/`user.session.status` backend, and process-level acceptance. |
+| `demo/collabdemo/` | Embedded Team Collab & Message Evolution UI, optimistic-lock `/message/update`, derived `t1/2/...` Thread, and Event Lane backend with process-level acceptance. |
+| `demo/groupguarddemo/` | Embedded Group Governance & Privacy Floor UI, `JoinSeq`/`DeletedToSeq` visibility isolation, whitelist/blacklist/send-ban backend, and process-level acceptance. |
+| `demo/cmddemo/` | Embedded SyncOnce CMD & Silent Push UI, System UID + `/message/cmd/bind` + `/message/sync`/`/message/syncack` backend, and process-level acceptance. |
 | `resources/` | Repository resources used by product and tooling. |

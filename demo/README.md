@@ -1,6 +1,6 @@
 # WuKongIM Demo
 
-**共 9 个 Demo。** 一条命令启动并打开首页：
+**共 12 个 Demo。** 一条命令启动并打开首页：
 
 ```bash
 node demo/start.mjs
@@ -11,12 +11,12 @@ node demo/start.mjs
 
 | 启动行为 | 结果 |
 | --- | --- |
-| 自动准备 | WuKongIM 单节点集群 + 首页 + 模型代理 + 客服、Agent、MQTT、直播、Multi-Agent Swarm、多端协同与 Webhook 风控演示后端 |
+| 自动准备 | WuKongIM 单节点集群 + 首页 + 模型代理 + 客服、Agent、MQTT、直播、Multi-Agent Swarm、多端协同、Webhook 风控、团队协同、群治理与业务指令演示后端 |
 | 就绪后 | 自动打开首页；首页端口默认 5174，占用时换用空闲端口 |
 | Ctrl+C / 进程异常 | 关闭本次启动的全部进程 |
 | 数据与日志 | 每次独立目录 `demo/.runs/`；保留配置、日志、数据和 `run.json` |
 
-所有服务只监听本机，默认模拟模型无需 Key。九个 Demo 自动指向本次集群（同时自动配置本机 HMAC 签名的 Webhook 风控接收器）。
+所有服务只监听本机，默认模拟模型无需 Key。十二个 Demo 自动指向本次集群（同时自动配置本机 HMAC 签名的 Webhook 风控接收器）。
 每个 Demo 顶部都有“返回首页”，聊天登录页也可返回；动态端口和刷新后仍指向进入时的首页。
 聊天 Demo 默认勾选“创建或更新演示凭据”，填写自选测试 UID / Token 即可登录；使用已有凭据时取消勾选。
 使用现有 WuKongIM 服务时，按下表各 Demo 的说明独立启动；Product HTTP 根地址会打开内嵌首页。
@@ -32,6 +32,9 @@ node demo/start.mjs
 | Multi-Agent 群聊协作 | `AgentGroup (12)` 选择性唤醒、`stream.finish` 交接、Thread 与防循环熔断 | `/swarmdemo/` | [swarmdemo](swarmdemo/README.md) |
 | 多端协同与互踢 | 跨平台共存、Master 顶号互踢、三级精准踢人、跨端未读清零与全局禁言 | `/multidevicedemo/` | [multidevicedemo](multidevicedemo/README.md) |
 | Webhook 风控与离线推送 | `msg.before_send` 脱敏/拦截、HMAC 验签、`msg.offline` 推送恢复与会话状态 | `/webhookdemo/` | [webhookdemo](webhookdemo/README.md) |
+| 团队协同与消息演化 | 乐观锁原地编辑（409 冲突）、原生 Thread 话题串与 Event Lane 表态恢复 | `/collabdemo/` | [collabdemo](collabdemo/README.md) |
+| 群治理与隐私边界 | `JoinSeq` 入群历史隔离、`DeletedToSeq` 清空不复活、公告白名单、全群禁言与拉黑 | `/groupguarddemo/` | [groupguarddemo](groupguarddemo/README.md) |
+| 业务指令与静默同步 | `SyncOnce` CMD 队列、System UID、断网按序追平 ACK 与零会话列表污染 | `/cmddemo/` | [cmddemo](cmddemo/README.md) |
 
 MQTT Demo 的设备与店员工作台在浏览器中各自建立真实 MQTT 5 WebSocket 连接。
 演示后端只准备身份和门店群；告警、指令、执行回执与离线积压都经过 WuKongIM。
@@ -115,13 +118,13 @@ git archive "$WK_DEMO_STREAM_UI_REVISION" internal/access/api/demoui/streamdist 
 ```
 
 准备 `public-demo/source`，保留仓库目录结构，包含所选 `source_revision` 下的
-`demo/{stream,support,agent,mqtt,live,swarm,multidevice,webhook}demo` 和 `internal/access/api/demoui`。
+`demo/{stream,support,agent,mqtt,live,swarm,multidevice,webhook,collab,groupguard,cmd}demo` 和 `internal/access/api/demoui`。
 例如在此仓库使用配置中的版本导出：
 
 ```bash
 mkdir public-demo/source public-demo/data
 WK_DEMO_SOURCE_REVISION=$(node -p "require('./public-demo/deployment.json').source_revision")
-git archive "$WK_DEMO_SOURCE_REVISION" demo/streamdemo demo/supportdemo demo/agentdemo demo/mqttdemo demo/livedemo demo/swarmdemo demo/multidevicedemo demo/webhookdemo internal/access/api/demoui | tar -x -C public-demo/source
+git archive "$WK_DEMO_SOURCE_REVISION" demo/streamdemo demo/supportdemo demo/agentdemo demo/mqttdemo demo/livedemo demo/swarmdemo demo/multidevicedemo demo/webhookdemo demo/collabdemo demo/groupguarddemo demo/cmddemo internal/access/api/demoui | tar -x -C public-demo/source
 WK_DEMO_NODE_IMAGE=$(node -p "require('./public-demo/deployment.json').node_image")
 for WK_DEMO_HELPER in agent support; do
   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/public-demo/source:/workspace" -w "/workspace/demo/${WK_DEMO_HELPER}demo" "$WK_DEMO_NODE_IMAGE" npm ci --ignore-scripts --no-audit --no-fund
@@ -134,7 +137,7 @@ docker compose -f public-demo/compose.json up -d --wait
 
 已有 TLS 网关仅将该域名请求转发至生成器输出的 `upstream`，使用 HTTP/1.1，传递
 `Upgrade` / `Connection`，关闭响应缓冲并设置至少 190 秒读取超时。
-前门负责 `/demos/` 首页、当前 Product 的 `/demo/`、八个独立业务后端、WSMUX 和 MQTT（内部 `/webhookdemo/before-send` 与 `/webhookdemo/hook` 回调端点仅限 loopback，前门直接返回 403）。
+前门负责 `/demos/` 首页、当前 Product 的 `/demo/`、十一个独立业务后端、WSMUX 和 MQTT（内部 `/webhookdemo/before-send` 与 `/webhookdemo/hook` 回调端点仅限 loopback，前门直接返回 403）。
 `/ws` 转发至 WSMUX 的 `/`；MQTT 保留 `/mqtt`，不能复用 WSMUX 监听器。
 业务后端仍只监听 loopback，代理先检查页面 Origin，再按各后端的 loopback Host 契约转发。
 流式模型代理还需要 loopback Origin；实际模型密钥仍为请求级配置，默认模拟模型无需 Key。
@@ -165,6 +168,9 @@ node demo/home/server.mjs
 | `WK_DEMO_SWARM_URL` | `http://127.0.0.1:5181/swarmdemo/` |
 | `WK_DEMO_MULTIDEVICE_URL` | `http://127.0.0.1:5182/multidevicedemo/` |
 | `WK_DEMO_WEBHOOK_URL` | `http://127.0.0.1:5183/webhookdemo/` |
+| `WK_DEMO_COLLAB_URL` | `http://127.0.0.1:5184/collabdemo/` |
+| `WK_DEMO_GROUPGUARD_URL` | `http://127.0.0.1:5185/groupguarddemo/` |
+| `WK_DEMO_CMD_URL` | `http://127.0.0.1:5186/cmddemo/` |
 
 例如聊天 Demo 使用 Vite 默认端口时，设置 `WK_DEMO_CHAT_URL=http://127.0.0.1:5173/demo/`。
 `WK_DEMO_PORT` 可修改首页预览端口。

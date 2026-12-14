@@ -17,6 +17,9 @@ const destinations = new Map([
   ['/swarmdemo/', process.env.WK_DEMO_SWARM_URL || 'http://127.0.0.1:5181/swarmdemo/'],
   ['/multidevicedemo/', process.env.WK_DEMO_MULTIDEVICE_URL || 'http://127.0.0.1:5182/multidevicedemo/'],
   ['/webhookdemo/', process.env.WK_DEMO_WEBHOOK_URL || 'http://127.0.0.1:5183/webhookdemo/'],
+  ['/collabdemo/', process.env.WK_DEMO_COLLAB_URL || 'http://127.0.0.1:5184/collabdemo/'],
+  ['/groupguarddemo/', process.env.WK_DEMO_GROUPGUARD_URL || 'http://127.0.0.1:5185/groupguarddemo/'],
+  ['/cmddemo/', process.env.WK_DEMO_CMD_URL || 'http://127.0.0.1:5186/cmddemo/'],
 ]);
 for (const [path, value] of destinations) {
   const url = new URL(value);

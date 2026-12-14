@@ -20,6 +20,9 @@ var embeddedLiveHandler = newBundleHandler(embeddedLiveDist, "livedist")
 var embeddedSwarmHandler = newBundleHandler(embeddedSwarmDist, "swarmdist")
 var embeddedMultiDeviceHandler = newBundleHandler(embeddedMultiDeviceDist, "multidevicedist")
 var embeddedWebhookHandler = newBundleHandler(embeddedWebhookDist, "webhookdist")
+var embeddedCollabHandler = newBundleHandler(embeddedCollabDist, "collabdist")
+var embeddedGroupGuardHandler = newBundleHandler(embeddedGroupGuardDist, "groupguarddist")
+var embeddedCmdHandler = newBundleHandler(embeddedCmdDist, "cmddist")
 
 // HomeHandler returns the stateless catalog without starting Demo business work.
 func HomeHandler() http.Handler { return embeddedHomeHandler }
@@ -47,6 +50,15 @@ func MultiDeviceHandler() http.Handler { return embeddedMultiDeviceHandler }
 
 // WebhookHandler serves the Webhook Moderation & Push UI; callbacks stay in the Demo backend.
 func WebhookHandler() http.Handler { return embeddedWebhookHandler }
+
+// CollabHandler serves the Team Collab & Message Evolution UI; edits/events/threads stay in the Demo backend.
+func CollabHandler() http.Handler { return embeddedCollabHandler }
+
+// GroupGuardHandler serves the Group Governance & Privacy Floor UI; policy mutations stay in the Demo backend.
+func GroupGuardHandler() http.Handler { return embeddedGroupGuardHandler }
+
+// CmdHandler serves the SyncOnce CMD & Silent Push UI; system commands stay in the Demo backend.
+func CmdHandler() http.Handler { return embeddedCmdHandler }
 
 // Handler returns the read-only HTTP handler for the embedded chat Demo.
 func Handler() http.Handler {

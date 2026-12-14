@@ -1,0 +1,15 @@
+{
+  "name": "wukongim-cmd-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5186",
+    "build": "tsc --noEmit && vite build",
+    "start": "node server.mjs",
+    "test:integration": "node test/cmd.integration.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.5.4",
+    "vite": "8.3.1"
+  }
+}

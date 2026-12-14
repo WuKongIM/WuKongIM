@@ -78,17 +78,17 @@ try {
   const run = launch('success', {WK_NODE_ID:'999', WK_CLUSTER_NODES:'invalid inherited config'});
   let report;
   await until(async () => {try {report = await run.report();return report.status === 'ready';} catch {return false;}}, 'all services ready', 120000);
-  check('every_owned_service_is_ready', report.services.length === 10 && report.services.every(s => s.ready && alive(s.pid)));
+  check('every_owned_service_is_ready', report.services.length === 13 && report.services.every(s => s.ready && alive(s.pid)));
   check('occupied_default_home_port_uses_free_port', new URL(report.home).port !== '5174');
   check('real_cluster_ready', (await json(report.api+'/readyz')).ready === true);
   check('isolated_256_hash_slot_single_node_cluster', report.hashSlots === 256 && report.topology === 'single-node cluster' && (await readFile(join(run.directory,'wukongim.toml'),'utf8')).includes('id = 1'));
   const home = await fetch(report.home).then(r=>r.text());
-  check('nine_cards_on_launched_home', [...home.matchAll(/data-demo="/g)].length === 9);
+  check('twelve_cards_on_launched_home', [...home.matchAll(/data-demo="/g)].length === 12);
   check('mqtt_ws_address_is_loopback', new URL(report.mqttWs).hostname === '127.0.0.1' && new URL(report.mqttWs).pathname === '/mqtt');
   const toml = await readFile(join(run.directory,'wukongim.toml'),'utf8');
   check('mqtt_enabled_with_independent_websocket', toml.includes('[mqtt]') && toml.includes('protocol = "mqtt"') && toml.includes('path = "/mqtt"'));
   check('webhook_enabled_with_hmac_secret', toml.includes('[webhook]') && toml.includes('[webhook.before_send]') && toml.includes('user.session.status'));
-  for (const [name,path] of [['chat','/demo/'],['stream','/streamdemo/'],['support','/supportdemo/'],['agent','/agentdemo/'],['mqtt','/mqttdemo/'],['live','/livedemo/'],['swarm','/swarmdemo/'],['multidevice','/multidevicedemo/'],['webhook','/webhookdemo/']]) {
+  for (const [name,path] of [['chat','/demo/'],['stream','/streamdemo/'],['support','/supportdemo/'],['agent','/agentdemo/'],['mqtt','/mqttdemo/'],['live','/livedemo/'],['swarm','/swarmdemo/'],['multidevice','/multidevicedemo/'],['webhook','/webhookdemo/'],['collab','/collabdemo/'],['groupguard','/groupguarddemo/'],['cmd','/cmddemo/']]) {
     const response = await fetch(new URL(path,report.home), {redirect:'manual'});
     const destination = response.headers.get('location');
     const entrance = new URL(destination);
@@ -98,7 +98,7 @@ try {
     check(name+'_page_and_assets_work', page.ok && (await Promise.all([...html.matchAll(/(?:src|href)="(\/[^\"]+\/assets\/[^\"]+)"/g)].map(async ([,asset]) => (await fetch(new URL(asset,destination))).ok))).every(Boolean));
     if(name !== 'chat') check(name+'_standalone_catalog_fallback', html.includes(`name="wk-demo-home" content="${report.api}/demos/"`));
     if(name === 'stream') check('stream_has_api_and_model_proxy', html.includes(report.api) && html.includes('wk-model-proxy'));
-    if(['support','agent','mqtt','live','swarm','multidevice','webhook'].includes(name)) check(name+'_uses_same_origin_backend', html.includes(`wk-${name}-backend`));
+    if(['support','agent','mqtt','live','swarm','multidevice','webhook','collab','groupguard','cmd'].includes(name)) check(name+'_uses_same_origin_backend', html.includes(`wk-${name}-backend`));
   }
   const mqttSession = await json(new URL('/mqttdemo/api/session',report.demos.mqtt),{});
   check('mqtt_provisioning_publishes_owned_listener', mqttSession.mqttWsUrl === report.mqttWs);
@@ -165,6 +165,12 @@ try {
   check('multidevice_session_ready', mdSession.devices?.length === 5 && mdSession.wsUrl === session.wsUrl);
   const whSession = await json(new URL('/webhookdemo/api/sessions',report.demos.webhook),{});
   check('webhook_session_ready_with_hmac', whSession.hmacEnabled === true && whSession.wsUrl === session.wsUrl);
+  const clSession = await json(new URL('/collabdemo/api/sessions',report.demos.collab),{});
+  check('collab_session_ready', Boolean(clSession.channelId) && clSession.wsUrl === session.wsUrl);
+  const ggSession = await json(new URL('/groupguarddemo/api/sessions',report.demos.groupguard),{});
+  check('groupguard_session_ready', Boolean(ggSession.channelId) && ggSession.wsUrl === session.wsUrl);
+  const cmdSession = await json(new URL('/cmddemo/api/sessions',report.demos.cmd),{});
+  check('cmd_session_ready', Boolean(cmdSession.cmdChannelId) && cmdSession.wsUrl === session.wsUrl);
   for(const client of clients) client.destroy(); clients.length=0;
   run.child.kill('SIGINT');
   check('ctrl_c_exits_successfully', (await exited(run)).code === 0);

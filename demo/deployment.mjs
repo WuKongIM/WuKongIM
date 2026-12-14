@@ -159,7 +159,7 @@ server {
  location = /webhookdemo/before-send { return 403; }
  location = /webhookdemo/hook { return 403; }
 `;
-  for(const [name,port] of [['stream',5175],['support',5177],['agent',5178],['mqtt',5179],['live',5180],['swarm',5181],['multidevice',5182],['webhook',5183]]) {
+  for(const [name,port] of [['stream',5175],['support',5177],['agent',5178],['mqtt',5179],['live',5180],['swarm',5181],['multidevice',5182],['webhook',5183],['collab',5184],['groupguard',5185],['cmd',5186]]) {
     if(name==='stream' && config.stream_ui_revision) continue;
     front += ` location /${name}demo/ {
   if ($demo_origin_allowed = 0) { return 403; }

@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="体验 WuKongIM 的九个 Demo：即时聊天、流式回复、在线客服、Agent 任务助手、MQTT 智能门店、直播弹幕、Multi-Agent 群聊协作、多端协同与互踢、Webhook 风控与离线推送。">
+  <meta name="description" content="体验 WuKongIM 的十二个 Demo：即时聊天、流式回复、在线客服、Agent 任务助手、MQTT 智能门店、直播弹幕、Multi-Agent 群聊协作、多端同步与互踢、内容审核与离线推送、团队协同与消息演化、群治理与隐私边界、业务指令与静默同步。">
   <meta name="theme-color" content="#f8f9f5">
   <title>WuKongIM Demo · 从消息到任务</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23ffda70'/%3E%3Ctext x='20' y='29' text-anchor='middle' font-family='sans-serif' font-size='27' font-weight='700'%3EW%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/demos/assets/home-cadc8b43476c.css">
+  <link rel="stylesheet" href="/demos/assets/home-82ff5823b3c4.css">
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -20,6 +20,9 @@
     <symbol id="swarm-icon" viewBox="0 0 24 24"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="M10.4 7.5 6.6 15.5M13.6 7.5l3.8 8M8 18h8"/></symbol>
     <symbol id="multidevice-icon" viewBox="0 0 24 24"><rect x="2" y="4" width="13" height="10" rx="2"/><path d="M5 18h7M8.5 14v4"/><rect x="16" y="7" width="6" height="12" rx="1.5"/><path d="M18.5 16h1"/></symbol>
     <symbol id="webhook-icon" viewBox="0 0 24 24"><path d="M12 3 4 7v5c0 5 3.4 8.4 8 9.5 4.6-1.1 8-4.5 8-9.5V7l-8-4Z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="collab-icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h7"/><path d="m16 14 2 2 4-4"/></symbol>
+    <symbol id="groupguard-icon" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 19a6 6 0 0 1 12 0"/><path d="M17 11l2 2 4-4"/></symbol>
+    <symbol id="cmd-icon" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></symbol>
     <symbol id="arrow-icon" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></symbol>
     <symbol id="check-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
   </svg>
@@ -50,7 +53,7 @@
       </div>
     </section>
     <section id="demos" aria-labelledby="demos-title">
-      <div class="section-heading"><h2 id="demos-title">找到你的场景 <span>9 个 Demo</span></h2><p>连接用户、智能助手、多 Agent 协作、设备、现场与企业风控。</p></div>
+      <div class="section-heading"><h2 id="demos-title">找到你的场景 <span>12 个 Demo</span></h2><p>连接聊天协同、AI 与多 Agent、物联网设备、群治理风控与实时业务指令。</p></div>
       <div class="demo-grid">
         <a class="demo-card chat-card" data-demo="chat" href="/demo/" aria-labelledby="chat-title" aria-describedby="chat-description">
           <div class="card-preview chat-preview" aria-hidden="true">
@@ -198,9 +201,69 @@
             <div class="card-action"><span>进入审核 Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
+        <a class="demo-card collab-card" data-demo="collab" href="/collabdemo/" aria-labelledby="collab-title" aria-describedby="collab-description">
+          <div class="card-preview collab-preview" aria-hidden="true">
+            <div class="mini-card-stage">
+              <div class="mini-topline"><strong>团队主群 · 修订与话题</strong><span><i></i>v2 已同步</span></div>
+              <div class="mini-wh-rows">
+                <div class="wh-row rewrite"><b>原地修订</b><span>v1 → v2 乐观锁保护（409 防覆盖）</span></div>
+                <div class="wh-row offline"><b>分支话题</b><span>t1/2/... · 3 条讨论不刷屏主群</span></div>
+                <div class="wh-row ok"><b>事件表态</b><span>👍 2 · 🎉 1 · ✅ 已确认</span></div>
+              </div>
+            </div>
+            <span class="preview-badge"><svg><use href="#collab-icon"/></svg>编辑 × 话题 × 表态</span>
+          </div>
+          <div class="card-content">
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#collab-icon"/></svg></span><span class="card-kicker">10 / COLLABORATION</span></div>
+            <h3 id="collab-title">团队协同与消息演化</h3>
+            <p id="collab-description">体验发完消息后的持续演化：原地修订冲突保护、分支话题讨论串与不刷屏的表情表态。</p>
+            <ul class="features"><li>乐观锁编辑 (409)</li><li>原生 Thread 话题</li><li>Event Lane 表态</li></ul>
+            <div class="card-action"><span>进入协同 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+          </div>
+        </a>
+        <a class="demo-card groupguard-card" data-demo="groupguard" href="/groupguarddemo/" aria-labelledby="groupguard-title" aria-describedby="groupguard-description">
+          <div class="card-preview groupguard-preview" aria-hidden="true">
+            <div class="mini-card-stage">
+              <div class="mini-topline"><strong>企业群治理 · 隐私边界</strong><span><i></i>权限毫秒生效</span></div>
+              <div class="mini-wh-rows">
+                <div class="wh-row offline"><b>历史隔离</b><span>新人 Charlie 绝对看不到入群前机密</span></div>
+                <div class="wh-row rewrite"><b>公告白名单</b><span>仅群主发言，普通成员拒发 (13)</span></div>
+                <div class="wh-row reject"><b>黑名单 / 禁言</b><span>拉黑 (4) · 全群禁言 (25) · 清空不复活</span></div>
+              </div>
+            </div>
+            <span class="preview-badge"><svg><use href="#groupguard-icon"/></svg>权限管控 × 历史隔离</span>
+          </div>
+          <div class="card-content">
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#groupguard-icon"/></svg></span><span class="card-kicker">11 / GROUP GOVERNANCE</span></div>
+            <h3 id="groupguard-title">群治理与隐私边界</h3>
+            <p id="groupguard-description">一屏体验新成员历史可见性隔离、清空记录不复活、公告白名单、全群禁言与拉黑踢人。</p>
+            <ul class="features"><li>JoinSeq 历史隔离</li><li>公告白名单 / 拉黑</li><li>清空记录不复活</li></ul>
+            <div class="card-action"><span>进入群治理 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+          </div>
+        </a>
+        <a class="demo-card cmd-card" data-demo="cmd" href="/cmddemo/" aria-labelledby="cmd-title" aria-describedby="cmd-description">
+          <div class="card-preview cmd-preview" aria-hidden="true">
+            <div class="mini-card-stage">
+              <div class="mini-topline"><strong>业务指令通道 · SyncOnce</strong><span><i></i>会话污染 0</span></div>
+              <div class="mini-wh-rows">
+                <div class="wh-row ok"><b>订单驱动</b><span>已下单 → 已支付 → 已发货实时跳变</span></div>
+                <div class="wh-row offline"><b>断网追平</b><span>离线囤 3 条指令，上线按序回放 ACK</span></div>
+                <div class="wh-row rewrite"><b>严格隔离</b><span>不进聊天列表 · 不加未读红点</span></div>
+              </div>
+            </div>
+            <span class="preview-badge"><svg><use href="#cmd-icon"/></svg>静默指令 × 断网追平</span>
+          </div>
+          <div class="card-content">
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#cmd-icon"/></svg></span><span class="card-kicker">12 / SYNC-ONCE CMD</span></div>
+            <h3 id="cmd-title">业务指令与静默同步</h3>
+            <p id="cmd-description">演示 IM 作为可靠业务信令底座：驱动订单进度与皮肤热更新，离线不丢且 0 污染聊天列表。</p>
+            <ul class="features"><li>SyncOnce 静默指令</li><li>断网按序追平 ACK</li><li>零会话列表污染</li></ul>
+            <div class="card-action"><span>进入指令 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+          </div>
+        </a>
       </div>
     </section>
-    <section class="developer-note" aria-label="开发者提示"><div class="developer-icon">&lt;/&gt;</div><div><h2>从体验，走向你的产品。</h2><p>九个场景的接入代码，都在 <code>demo/</code> 目录中。</p></div><a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener">查看项目源码 <svg><use href="#arrow-icon"/></svg></a></section>
+    <section class="developer-note" aria-label="开发者提示"><div class="developer-icon">&lt;/&gt;</div><div><h2>从体验，走向你的产品。</h2><p>十二个场景的接入代码，都在 <code>demo/</code> 目录中。</p></div><a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener">查看项目源码 <svg><use href="#arrow-icon"/></svg></a></section>
   </main>
   <footer class="site-footer page-width"><span><span class="footer-logo">W</span>WuKongIM · 消息连接一切</span><a href="#demos">选择一个 Demo，开始体验 ↑</a></footer>
 </body>
