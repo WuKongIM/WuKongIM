@@ -39,7 +39,7 @@ func (c *cluster) EnsureMQTTSource(ctx context.Context, req ch.MQTTSourceRequest
 		CommitMode: ch.CommitModeQuorum, OmitResultPayload: true, ServerAllocatedMessageIDs: true,
 		Messages: []ch.Message{{MessageID: req.MessageID, ServerTimestampMS: req.ServerTimestampMS,
 			SyncOnce: true, Payload: []byte(quorumlog.MQTTSourceActivationPayload)}},
-	}, &req)
+	}, &req, nil)
 	if err != nil {
 		return ch.MQTTSourceSnapshot{}, err
 	}

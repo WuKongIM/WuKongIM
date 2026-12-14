@@ -69,11 +69,14 @@ type durableRound struct {
 	// mu protects protocol progress, callback ownership, refcount and cancellation fences.
 	mu sync.Mutex
 	// ctx controls the caller result; workCtx keeps admitted writes independent.
-	ctx, workCtx          context.Context
-	detachedCtx           detachedRoundContext
-	local                 ch.NodeID
-	quorum                int
-	proposal              durableProposal
+	ctx, workCtx context.Context
+	detachedCtx  detachedRoundContext
+	local        ch.NodeID
+	quorum       int
+	proposal     durableProposal
+	// inlineRecord detaches single-record proposals from sequencer scratch so
+	// trailing followers and late proofs never alias channel state.
+	inlineRecord          [1]ch.Record
 	dispatcher            durabilityDispatcher
 	followers             []ch.NodeID
 	followersBuf          [inlineRoundFollowers]ch.NodeID
@@ -138,18 +141,19 @@ type durableRound struct {
 // startDurableRound returns after initial dispatch, transferring exactly one
 // terminal callback on nil error. Admission rejection invokes no callback.
 func startDurableRound(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, proofs durableProofSink, complete func(durableRoundResult, error)) error {
-	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, proofs, nil, AuthorityID{}, complete, nil, nil, false, nil, nil)
+	return startDurableRoundInternal(nil, ctx, local, voters, quorum, proposal, dispatcher, proofs, nil, AuthorityID{}, complete, nil, nil, false, nil, nil)
 }
 
 func startDurableRoundWithProgress(ctx context.Context, local ch.NodeID, voters []ch.NodeID, quorum int, proposal durableProposal, dispatcher durabilityDispatcher, progress *durableProgress, authority AuthorityID, complete func(durableRoundResult, error)) error {
-	return startDurableRoundInternal(ctx, local, voters, quorum, proposal, dispatcher, nil, progress, authority, complete, nil, nil, false, nil, nil)
+	return startDurableRoundInternal(nil, ctx, local, voters, quorum, proposal, dispatcher, nil, progress, authority, complete, nil, nil, false, nil, nil)
 }
 
-func startDurableRoundForCommit(ctx context.Context, log *quorumLog, state *quorumChannel, authority AuthorityID, voters []ch.NodeID, quorum int, proposal durableProposal, clearOnUnwritten bool, complete func(Receipt, error), receiver CommitReceiver) error {
-	return startDurableRoundInternal(ctx, log.cfg.Local, voters, quorum, proposal, log.cfg.Durability, nil, &state.progress, authority, nil, log, state, clearOnUnwritten, complete, receiver)
+func startDurableRoundForCommit(preacquired *durableRound, ctx context.Context, log *quorumLog, state *quorumChannel, authority AuthorityID, voters []ch.NodeID, quorum int, proposal durableProposal, clearOnUnwritten bool, complete func(Receipt, error), receiver CommitReceiver) error {
+	return startDurableRoundInternal(preacquired, ctx, log.cfg.Local, voters, quorum, proposal, log.cfg.Durability, nil, &state.progress, authority, nil, log, state, clearOnUnwritten, complete, receiver)
 }
 
 func startDurableRoundInternal(
+	preacquired *durableRound,
 	ctx context.Context,
 	local ch.NodeID,
 	voters []ch.NodeID,
@@ -166,11 +170,18 @@ func startDurableRoundInternal(
 	commitComplete func(Receipt, error),
 	commitReceiver CommitReceiver,
 ) error {
+	recyclePreacquired := func() {
+		if preacquired != nil {
+			recycleDurableRound(preacquired)
+		}
+	}
 	hasCommitTarget := commitLog != nil && commitState != nil && (commitComplete != nil || commitReceiver != nil)
 	if ctx == nil || dispatcher == nil || (complete == nil && !hasCommitTarget) || local == 0 || quorum <= 0 || len(voters) == 0 || quorum > len(voters) {
+		recyclePreacquired()
 		return ch.ErrInvalidConfig
 	}
 	if err := ctx.Err(); err != nil {
+		recyclePreacquired()
 		return err
 	}
 	var (
@@ -189,10 +200,12 @@ func startDurableRoundInternal(
 		}
 		for i, v := range voters {
 			if v == 0 {
+				recyclePreacquired()
 				return ch.ErrInvalidConfig
 			}
 			for j := 0; j < i; j++ {
 				if votersBuf[j] == v {
+					recyclePreacquired()
 					return ch.ErrInvalidConfig
 				}
 			}
@@ -212,6 +225,7 @@ func startDurableRoundInternal(
 		heapFollowers = make([]ch.NodeID, 0, len(voters)-1)
 		for _, v := range voters {
 			if v == 0 || seen[v] {
+				recyclePreacquired()
 				return ch.ErrInvalidConfig
 			}
 			seen[v] = true
@@ -224,6 +238,7 @@ func startDurableRoundInternal(
 		completed = make(map[ch.NodeID]bool, len(voters))
 	}
 	if !seenLocal {
+		recyclePreacquired()
 		return ch.ErrInvalidConfig
 	}
 	if heapFollowers == nil {
@@ -252,8 +267,11 @@ func startDurableRoundInternal(
 			}
 		}
 	}
-	_, hasPtrDisp := dispatcher.(proposalPtrDurabilityDispatcher)
-	r := acquireDurableRound()
+	ptrDisp, hasPtrDisp := dispatcher.(proposalPtrDurabilityDispatcher)
+	r := preacquired
+	if r == nil {
+		r = acquireDurableRound()
+	}
 	r.ctx = ctx
 	if ctx.Done() != nil {
 		r.detachedCtx.parent = ctx
@@ -264,6 +282,10 @@ func startDurableRoundInternal(
 	r.local = local
 	r.quorum = quorum
 	r.proposal = proposal.freeze()
+	if len(r.proposal.records) == 1 && (preacquired == nil || &r.proposal.records[0] != &r.inlineRecord[0]) {
+		r.inlineRecord[0] = r.proposal.records[0]
+		r.proposal.records = r.inlineRecord[:1]
+	}
 	r.dispatcher = dispatcher
 	r.votersBuf = votersBuf
 	r.voterCount = voterCount
@@ -271,7 +293,7 @@ func startDurableRoundInternal(
 	r.result = durableRoundResult{outcome: ch.AppendOutcomeDefinitelyNotWritten}
 	r.starting = true
 	r.refs = 1
-	r.poolable = hasPtrDisp
+	r.poolable = hasPtrDisp && ptrDisp.canRecycleRound()
 	r.complete = complete
 	r.commitLog = commitLog
 	r.commitState = commitState
@@ -319,6 +341,10 @@ func startDurableRoundInternal(
 			if h, ok := dispatcher.(hedgedReplicaDispatcher); ok && !r.hedgeStopped && r.nextFollower < len(r.followers) {
 				if delay := h.replicaHedgeDelay(); delay > 0 {
 					if tp, ok := dispatcher.(hedgeTimerProvider); ok {
+						// Reserve a round reference owned by the armed hedgeTimer;
+						// released either by stopHedgeLocked (when Stop() prevents
+						// fire) or by hedgeTimer.fire().
+						r.refs++
 						r.hedgeTimerPool = tp
 						r.hedgeTimer = tp.acquireHedgeTimer(delay, r)
 					} else {
@@ -424,16 +450,13 @@ func (r *durableRound) stopHedgeLocked() {
 	}
 	if r.hedgeTimer != nil {
 		ht := r.hedgeTimer
-		pool := r.hedgeTimerPool
 		r.hedgeTimer = nil
 		r.hedgeTimerPool = nil
 		if ht.disarm() {
-			if pool != nil {
-				pool.releaseHedgeTimer(ht)
-			}
-		} else {
-			// Hedge callback fired or is racing concurrently; never recycle this round.
-			r.poolable = false
+			// Stop() prevented fire(); reclaim the hedge timer's reference.
+			// Callers holding their own ref (or non-poolable cancel) will
+			// handle final release.
+			r.refs--
 		}
 	}
 }
@@ -579,6 +602,25 @@ func (r *durableRound) onHedge() {
 	r.nextFollower++
 	r.mu.Unlock()
 	r.dispatch(writeBuf[:])
+}
+
+// onHedgeFromTimer runs on the pooled hedgeTimer callback, which owns +1 ref
+// on r. Because ref-counting fences recycling until after dispatch returns,
+// firing a hedge timer keeps r eligible for pooling.
+func (r *durableRound) onHedgeFromTimer() {
+	r.mu.Lock()
+	if r.terminal || r.hedgeStopped || r.nextFollower >= len(r.followers) {
+		r.stopHedgeLocked()
+		r.releaseRefLocked()
+		return
+	}
+	r.stopHedgeLocked()
+	var writeBuf [1]roundWrite
+	writeBuf[0] = r.reserveLocked(r.followers[r.nextFollower], roundWriteHedge)
+	r.nextFollower++
+	r.mu.Unlock()
+	r.dispatch(writeBuf[:])
+	r.releaseRef()
 }
 
 func (r *durableRound) cancel() {

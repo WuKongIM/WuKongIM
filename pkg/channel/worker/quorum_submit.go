@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,51 +32,94 @@ type quorumResolvePendingReceiverSubmitter interface {
 	SubmitResolvePendingReceiver(context.Context, ch.ChannelKey, replication.AuthorityID, replication.CommitReceiver) (bool, error)
 }
 
+var deferredQuorumCommitPool sync.Pool
+
+func acquireDeferredQuorumCommit() *deferredQuorumCommit {
+	if raw := deferredQuorumCommitPool.Get(); raw != nil {
+		return raw.(*deferredQuorumCommit)
+	}
+	return &deferredQuorumCommit{}
+}
+
 // deferredQuorumCommit binds the once-only completion state and embedded result
-// payload for one deferred quorum commit into a single allocation instead of
-// separate sync.Once, closure, and QuorumCommitResult heap allocations.
+// payload for one deferred quorum commit into a single pooled allocation instead
+// of separate sync.Once, closure, and QuorumCommitResult heap allocations.
 type deferredQuorumCommit struct {
-	pool    *Pool
-	task    Task
-	taskCtx context.Context
-	cancel  context.CancelFunc
-	started time.Time
-	result  QuorumCommitResult
-	done    atomic.Bool
+	pool           *Pool
+	task           Task
+	taskCtx        context.Context
+	cancel         context.CancelFunc
+	started        time.Time
+	result         QuorumCommitResult
+	done           atomic.Bool
+	poolable       bool
+	usedReceiver   bool
+	abandoned      atomic.Bool
+	resultReleased atomic.Bool
+	refs           atomic.Int32
+}
+
+func (c *deferredQuorumCommit) releaseRef() {
+	if c.refs.Add(-1) != 0 {
+		return
+	}
+	if !c.poolable || c.abandoned.Load() {
+		return
+	}
+	*c = deferredQuorumCommit{}
+	deferredQuorumCommitPool.Put(c)
 }
 
 func (c *deferredQuorumCommit) finish(receipt replication.Receipt, err error) {
+	c.finishWithRetire(receipt, err, false)
+}
+
+func (c *deferredQuorumCommit) finishWithRetire(receipt replication.Receipt, err error, retire bool) {
 	if !c.done.CompareAndSwap(false, true) {
 		return
 	}
 	defer c.pool.deferredWG.Done()
 	defer c.pool.outstanding.Add(-1)
+	qcTask := c.task.QuorumCommit
+	c.task.QuorumCommit = nil
+	if c.usedReceiver && !retire {
+		ReleaseQuorumCommitTask(qcTask)
+	}
 	c.result.Receipt = receipt
 	res := normalizeContextErr(c.taskCtx, Result{Kind: c.task.Kind, Fence: c.task.Fence, Err: err, QuorumCommit: &c.result})
 	c.cancel()
 	res.Duration = nonNegativeDuration(time.Since(c.started))
 	c.pool.observeTask(res.Kind, res.Err, res.Duration)
 	res.AppendObservation = rpctrace.BeginAppendPhase(c.taskCtx, rpctrace.StageChannelReactorComplete)
+	if c.poolable && !retire {
+		res.quorumCommitOwner = c
+		c.pool.sink.Complete(res)
+		return
+	}
+	c.abandoned.Store(true)
 	c.pool.sink.Complete(res)
+	c.releaseRef()
 }
 
 // CompleteCommit implements replication.CommitReceiver so deferred commits
 // avoid allocating a per-commit method-value closure on SubmitCommit.
 func (c *deferredQuorumCommit) CompleteCommit(receipt replication.Receipt, err error) {
-	c.finish(receipt, err)
+	c.finishWithRetire(receipt, err, false)
 }
 
 func (c *deferredQuorumCommit) submit(submitter quorumSubmitter) (err error) {
 	defer func() {
 		if value := recover(); value != nil {
 			// Ownership is ambiguous after a panic; the log may still call back.
-			c.finish(replication.Receipt{}, errQuorumSubmitPanic)
+			c.finishWithRetire(replication.Receipt{}, errQuorumSubmitPanic, true)
 			err = nil
 		}
 	}()
 	if receiverSub, ok := submitter.(quorumReceiverSubmitter); ok {
+		c.usedReceiver = true
 		return receiverSub.SubmitCommitReceiver(c.taskCtx, c.task.QuorumCommit.Proposal, c)
 	}
+	c.poolable = false
 	return submitter.SubmitCommit(c.taskCtx, c.task.QuorumCommit.Proposal, c.finish)
 }
 
@@ -111,16 +155,19 @@ func (p *Pool) runDeferredQuorumCommit(ctx context.Context, queued queuedTask, s
 	// The admitted task keeps its pool-owned cancellation and its observation.
 	taskCtx = rpctrace.Copy(taskCtx, task.Context)
 	p.deferredWG.Add(1)
-	commit := &deferredQuorumCommit{
-		pool:    p,
-		task:    task,
-		taskCtx: taskCtx,
-		cancel:  cancel,
-		started: time.Now(),
-	}
+	_, canRecycle := p.sink.(ReleasingCompletionSink)
+	commit := acquireDeferredQuorumCommit()
+	commit.pool = p
+	commit.task = task
+	commit.taskCtx = taskCtx
+	commit.cancel = cancel
+	commit.started = time.Now()
+	commit.poolable = canRecycle
+	commit.refs.Store(2)
 	if err := commit.submit(submitter); err != nil {
-		commit.finish(replication.Receipt{}, err)
+		commit.finishWithRetire(replication.Receipt{}, err, true)
 	}
+	commit.releaseRef()
 }
 
 type deferredQuorumResolvePending struct {

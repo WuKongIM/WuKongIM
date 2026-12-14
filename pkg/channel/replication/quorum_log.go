@@ -70,22 +70,25 @@ type quorumLog struct {
 type quorumChannel struct {
 	mu sync.Mutex
 
-	id         ch.ChannelID
-	released   bool
-	authority  Authority
-	frontier   ReplicaState
-	hw         uint64
-	ready      bool
-	pending    *durableProposal
-	pendingBuf durableProposal
+	id                  ch.ChannelID
+	released            bool
+	authority           Authority
+	frontier            ReplicaState
+	hw                  uint64
+	ready               bool
+	pending             *durableProposal
+	pendingBuf          durableProposal
+	pendingInlineRecord [1]ch.Record
 	// inflight marks an asynchronous round that owns this sequencer without
 	// holding mu; every other admission is backpressured until it resolves.
 	inflight bool
 	// Committed retries need only their verified manifest. The installed
 	// generation owns the authority and the manifest already binds the range.
-	retained  map[ch.CommandID]ch.ProposalManifest
-	order     []ch.CommandID
-	orderHead int
+	// Store 160-byte ProposalManifest values inline in retainedRing and map
+	// CommandID -> slot index so Go maps avoid per-commit indirect heap allocs.
+	retainedIndex map[ch.CommandID]int
+	retainedRing  []ch.ProposalManifest
+	retainedHead  int
 	// promised is the authority whose durable promise quorum proved the
 	// installed frontier; zero after a barrier-mode install. A promised
 	// frontier may keep an older authority's tail because no barrier is written.
@@ -229,9 +232,7 @@ func (l *quorumLog) Install(ctx context.Context, authority Authority) (installed
 	state.ready = true
 	state.clearPendingLocked()
 	// Empty and sparse Channels pay for current receipts, not future retry headroom.
-	state.retained = nil
-	state.order = state.order[:0]
-	state.orderHead = 0
+	state.resetRetainedLocked(false)
 	l.scheduleLearners(state, 1)
 	return Installed{Authority: authority.ID, LEO: state.frontier.LEO, HW: state.hw}, nil
 }
@@ -255,9 +256,7 @@ func fenceQuorumChannel(state *quorumChannel, authority Authority) {
 	state.promised = AuthorityID{}
 	state.ready = false
 	state.clearPendingLocked()
-	state.retained = nil
-	state.order = state.order[:0]
-	state.orderHead = 0
+	state.resetRetainedLocked(false)
 }
 
 // Release removes retry acceleration and sequencing state for one quiesced
@@ -293,9 +292,7 @@ func (l *quorumLog) Release(key ch.ChannelKey, expected AuthorityID) bool {
 	state.frontier = ReplicaState{}
 	state.hw = 0
 	state.clearPendingLocked()
-	state.retained = nil
-	state.order = nil
-	state.orderHead = 0
+	state.resetRetainedLocked(true)
 	delete(l.channels, key)
 	l.mu.Unlock()
 	state.mu.Unlock()
@@ -325,7 +322,7 @@ func (l *quorumLog) beginLocked(ctx context.Context, state *quorumChannel, propo
 	if state.inflight {
 		return Receipt{}, round, false, false, ch.ErrBackpressured
 	}
-	if manifest, ok := state.retained[proposal.CommandID]; ok {
+	if manifest, ok := state.lookupRetained(proposal.CommandID); ok {
 		if !sameProposalContent(manifest, proposal.Records, proposal.MQTTSourceActivation, proposal.MQTTReplayAnchor, proposal.MQTTReplayRetirement) {
 			return Receipt{}, round, false, false, ch.ErrLogConflict
 		}
@@ -341,14 +338,16 @@ func (l *quorumLog) beginLocked(ctx context.Context, state *quorumChannel, propo
 		return Receipt{}, round, false, false, ch.ErrBackpressured
 	}
 	durable, err := sealAppendProposal(
-		state.authority, state.frontier, state.hw, proposal.CommandID, proposal.Records, proposal.PayloadsImmutable, proposal.ServerAllocatedMessageIDs, proposal.MQTTSourceActivation, proposal.MQTTReplayAnchor, proposal.MQTTReplayRetirement,
+		state.authority, state.frontier, state.hw, proposal.CommandID, proposal.Records, proposal.PayloadsImmutable, proposal.ServerAllocatedMessageIDs, proposal.MQTTSourceActivation, proposal.MQTTReplayAnchor, proposal.MQTTReplayRetirement, &state.pendingInlineRecord,
 	)
 	if err != nil {
+		state.pendingInlineRecord[0] = ch.Record{}
 		return Receipt{}, round, false, false, err
 	}
 	durable.writer = l.writerFor(state.authority.ID)
 	if l.cfg.Funding != nil && !proposal.MQTTSourceActivation && !proposal.MQTTReplayAnchor && !proposal.MQTTReplayRetirement {
 		if err := l.cfg.Funding.fundStorage(ctx, state.authority, durable); err != nil {
+			state.pendingInlineRecord[0] = ch.Record{}
 			return Receipt{}, round, false, false, errors.Join(ch.ErrAppendNotSubmitted, err)
 		}
 	}
@@ -360,6 +359,35 @@ func (l *quorumLog) beginLocked(ctx context.Context, state *quorumChannel, propo
 func (s *quorumChannel) clearPendingLocked() {
 	s.pending = nil
 	s.pendingBuf = durableProposal{}
+	s.pendingInlineRecord[0] = ch.Record{}
+}
+
+func (s *quorumChannel) lookupRetained(command ch.CommandID) (ch.ProposalManifest, bool) {
+	if s == nil {
+		return ch.ProposalManifest{}, false
+	}
+	slot, ok := s.retainedIndex[command]
+	if !ok {
+		return ch.ProposalManifest{}, false
+	}
+	return s.retainedRing[slot], true
+}
+
+func (s *quorumChannel) retainedCount() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.retainedIndex)
+}
+
+func (s *quorumChannel) resetRetainedLocked(dropBacking bool) {
+	s.retainedIndex = nil
+	if dropBacking {
+		s.retainedRing = nil
+	} else {
+		s.retainedRing = s.retainedRing[:0]
+	}
+	s.retainedHead = 0
 }
 
 // resolveRoundLocked applies one terminal durability result to the sequencer.
@@ -489,9 +517,15 @@ func (l *quorumLog) submitCommitCore(ctx context.Context, proposal Proposal, com
 	authorityID := state.authority.ID
 	voters := state.authority.Voters
 	writeQuorum := state.authority.WriteQuorum
+	var preacquired *durableRound
+	if len(round.records) == 1 {
+		preacquired = acquireDurableRound()
+		preacquired.inlineRecord[0] = round.records[0]
+		round.records = preacquired.inlineRecord[:1]
+	}
 	state.inflight = true
 	state.mu.Unlock()
-	err = startDurableRoundForCommit(ctx, l, state, authorityID, voters, writeQuorum, round, created, complete, receiver)
+	err = startDurableRoundForCommit(preacquired, ctx, l, state, authorityID, voters, writeQuorum, round, created, complete, receiver)
 	if err != nil {
 		state.mu.Lock()
 		state.inflight = false
@@ -582,9 +616,15 @@ func (l *quorumLog) SubmitResolvePendingReceiver(ctx context.Context, key ch.Cha
 	authorityID := state.authority.ID
 	voters := state.authority.Voters
 	writeQuorum := state.authority.WriteQuorum
+	var preacquired *durableRound
+	if len(round.records) == 1 {
+		preacquired = acquireDurableRound()
+		preacquired.inlineRecord[0] = round.records[0]
+		round.records = preacquired.inlineRecord[:1]
+	}
 	state.inflight = true
 	state.mu.Unlock()
-	if err := startDurableRoundForCommit(ctx, l, state, authorityID, voters, writeQuorum, round, false, nil, receiver); err != nil {
+	if err := startDurableRoundForCommit(preacquired, ctx, l, state, authorityID, voters, writeQuorum, round, false, nil, receiver); err != nil {
 		state.mu.Lock()
 		state.inflight = false
 		state.mu.Unlock()
@@ -704,25 +744,27 @@ func receiptForManifest(authority AuthorityID, manifest ch.ProposalManifest) Rec
 
 func (l *quorumLog) remember(state *quorumChannel, manifest ch.ProposalManifest) {
 	command := manifest.CommandID
-	if _, exists := state.retained[command]; exists {
-		state.retained[command] = manifest
+	if slot, exists := state.retainedIndex[command]; exists {
+		state.retainedRing[slot] = manifest
 		return
 	}
-	if state.retained == nil {
-		state.retained = make(map[ch.CommandID]ch.ProposalManifest)
+	if state.retainedIndex == nil {
+		state.retainedIndex = make(map[ch.CommandID]int)
 	}
-	if len(state.order) < l.cfg.MaxRetainedCommands {
-		state.retained[command] = manifest
-		state.order = append(state.order, command)
+	if len(state.retainedRing) < l.cfg.MaxRetainedCommands {
+		slot := len(state.retainedRing)
+		state.retainedRing = append(state.retainedRing, manifest)
+		state.retainedIndex[command] = slot
 		return
 	}
-	delete(state.retained, state.order[state.orderHead])
-	state.order[state.orderHead] = command
-	state.orderHead++
-	if state.orderHead == len(state.order) {
-		state.orderHead = 0
+	slot := state.retainedHead
+	delete(state.retainedIndex, state.retainedRing[slot].CommandID)
+	state.retainedRing[slot] = manifest
+	state.retainedIndex[command] = slot
+	state.retainedHead++
+	if state.retainedHead == len(state.retainedRing) {
+		state.retainedHead = 0
 	}
-	state.retained[command] = manifest
 }
 
 func (l *quorumLog) channel(key ch.ChannelKey, id ch.ChannelID) (*quorumChannel, error) {
@@ -759,11 +801,18 @@ func sealAppendProposal(
 	sourceActivation bool,
 	replayAnchor bool,
 	replayRetirement bool,
+	singleDst *[1]ch.Record,
 ) (durableProposal, error) {
 	if frontier.LEO == ^uint64(0) || uint64(len(records)) > ^uint64(0)-frontier.LEO {
 		return durableProposal{}, ch.ErrInvalidConfig
 	}
-	frozen := immutableProposalRecords(records, payloadsImmutable)
+	var frozen []ch.Record
+	if payloadsImmutable && len(records) == 1 && singleDst != nil {
+		singleDst[0] = records[0]
+		frozen = singleDst[:1]
+	} else {
+		frozen = immutableProposalRecords(records, payloadsImmutable)
+	}
 	version := ch.ProposalVersionForRecords(frozen)
 	if sourceActivation {
 		version = quorumlog.MQTTSourceProposalManifestVersion

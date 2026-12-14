@@ -44,6 +44,25 @@ type Result struct {
 	QuorumMQTTAnchor     *QuorumMQTTAnchorResult
 	QuorumMQTTRetirement *QuorumMQTTRetirementResult
 	Value                any
+
+	// quorumCommitOwner holds the pooled deferredQuorumCommit backing
+	// QuorumCommit when delivered to a ReleasingCompletionSink.
+	quorumCommitOwner *deferredQuorumCommit
+}
+
+// Release returns any pooled resources backing r once the consumer has
+// finished reading its result pointers. Calling Release on an unpooled Result
+// or calling it multiple times is a safe no-op.
+func (r *Result) Release() {
+	if r == nil || r.quorumCommitOwner == nil {
+		return
+	}
+	owner := r.quorumCommitOwner
+	r.quorumCommitOwner = nil
+	r.QuorumCommit = nil
+	if owner.resultReleased.CompareAndSwap(false, true) {
+		owner.releaseRef()
+	}
 }
 
 // StoreLoadResult returns an opened channel store and its durable initial state.
@@ -166,4 +185,12 @@ type QuorumResolvePendingResult struct {
 // CompletionSink receives worker completions for routing back to reactors.
 type CompletionSink interface {
 	Complete(Result)
+}
+
+// ReleasingCompletionSink marks a CompletionSink that guarantees every Result
+// delivered to Complete will eventually have Result.Release() invoked once its
+// payload pointers are no longer read (including when dropped during shutdown).
+type ReleasingCompletionSink interface {
+	CompletionSink
+	ReleasesWorkerResults()
 }

@@ -169,15 +169,15 @@ func TestQuorumLogRememberEvictsOldestCommandInOrder(t *testing.T) {
 		var cmd ch.CommandID
 		cmd[0] = byte(i)
 		l.remember(state, ch.ProposalManifest{CommandID: cmd, LastOffset: uint64(i)})
-		if len(state.retained) > 4 {
-			t.Fatalf("retained map exceeded bound: %d", len(state.retained))
+		if state.retainedCount() > 4 {
+			t.Fatalf("retained map exceeded bound: %d", state.retainedCount())
 		}
 	}
 	// Only commands 7..10 must remain.
 	for i := 1; i <= 10; i++ {
 		var cmd ch.CommandID
 		cmd[0] = byte(i)
-		_, exists := state.retained[cmd]
+		_, exists := state.lookupRetained(cmd)
 		want := i >= 7
 		if exists != want {
 			t.Fatalf("command %d exists=%v want=%v", i, exists, want)

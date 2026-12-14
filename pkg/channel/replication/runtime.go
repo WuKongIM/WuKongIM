@@ -649,10 +649,11 @@ func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabi
 		if into, ok := l.store.(syncIntoStore); ok {
 			results = into.SyncInto(ownedCtx, mutations, scratch.results[:0])
 			scratch.results = results
+			ownedCtx.release()
 		} else {
 			results = l.store.Sync(ownedCtx, mutations)
+			ownedCtx.cancel()
 		}
-		ownedCtx.cancel()
 	} else {
 		ctx, cancel := context.WithTimeout(l.runtime.ctx, l.timeout)
 		if into, ok := l.store.(syncIntoStore); ok {

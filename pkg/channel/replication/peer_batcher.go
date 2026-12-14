@@ -89,7 +89,7 @@ var (
 	peerTargetQueuePool sync.Pool
 )
 
-const maxRetainedPeerQueueCap = 64
+const maxRetainedPeerQueueCap = MaxExchangeBatchItems
 
 func borrowPeerCallbackEnvelope() *peerCallbackEnvelope {
 	if raw := peerCallbackEnvelopePool.Get(); raw != nil {
@@ -934,7 +934,11 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 	if b.exchangeTimers != nil {
 		ownedCtx := b.exchangeTimers.acquire(b.cfg.ExchangeTimeout)
 		response, ownedResponse, err = callPeerExchangeInto(ownedCtx, b.cfg.Link, node, batch, scratch.decodedResults)
-		ownedCtx.cancel()
+		if borrowScratch && err == nil {
+			ownedCtx.release()
+		} else {
+			ownedCtx.cancel()
+		}
 	} else {
 		ctx, cancel := context.WithTimeout(b.cfg.OwnerContext, b.cfg.ExchangeTimeout)
 		response, ownedResponse, err = callPeerExchangeInto(ctx, b.cfg.Link, node, batch, scratch.decodedResults)

@@ -43,10 +43,15 @@ func (r *Reactor) submitQuorumCommit(ctx context.Context, fence ch.Fence, propos
 	if r.cfg.Pools == nil || r.cfg.QuorumLog == nil {
 		return ch.ErrInvalidConfig
 	}
-	return r.cfg.Pools.Submit(ctx, worker.Task{
+	qcTask := worker.AcquireQuorumCommitTask(proposal)
+	err := r.cfg.Pools.Submit(ctx, worker.Task{
 		Kind: worker.TaskQuorumCommit, Fence: fence, Context: ctx,
-		QuorumCommit: worker.NewQuorumCommitTask(proposal),
+		QuorumCommit: qcTask,
 	})
+	if err != nil {
+		worker.ReleaseQuorumCommitTask(qcTask)
+	}
+	return err
 }
 
 func (r *Reactor) submitQuorumResolvePending(ctx context.Context, fence ch.Fence, authority replication.AuthorityID) error {
@@ -261,12 +266,12 @@ func (r *Reactor) completeReplies(rc *runtimeChannel, replies []machine.Reply, i
 				r.unregisterAppendCancelContext(rc, reply.OpID)
 			}
 			if future != nil {
-				batch := ch.AppendBatchResult{Items: reply.AppendItems}
-				if len(batch.Items) == 0 && reply.Append.MessageSeq > 0 {
-					batch.Items = []ch.AppendBatchItemResult{reply.Append}
-				}
 				r.observeAppendComplete(rc, reply.OpID, reply.Err)
-				future.CompleteAppendBatch(batch, reply.Err)
+				if len(reply.AppendItems) == 0 && reply.Append.MessageSeq > 0 {
+					future.CompleteAppendItem(reply.Append, reply.Err)
+				} else {
+					future.CompleteAppendBatch(ch.AppendBatchResult{Items: reply.AppendItems}, reply.Err)
+				}
 				completed++
 			}
 		}

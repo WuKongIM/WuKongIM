@@ -121,6 +121,41 @@ type QuorumCommitTask struct {
 	// inlineRecord detaches single-record proposals from reactor-owned scratch
 	// storage so worker goroutines never alias reactor state across aborts.
 	inlineRecord [1]ch.Record
+	// pooled marks tasks allocated via AcquireQuorumCommitTask so Pool can
+	// recycle them safely without touching caller-owned struct literals.
+	pooled bool
+}
+
+var quorumCommitTaskPool sync.Pool
+
+// AcquireQuorumCommitTask borrows a pooled QuorumCommitTask initialized with
+// proposal, detaching a single-record slice into task-owned inline storage.
+// Callers transferring the task to Pool.Submit transfer release ownership on
+// nil error; on non-nil error, callers should call ReleaseQuorumCommitTask.
+func AcquireQuorumCommitTask(proposal replication.Proposal) *QuorumCommitTask {
+	var task *QuorumCommitTask
+	if raw := quorumCommitTaskPool.Get(); raw != nil {
+		task = raw.(*QuorumCommitTask)
+	} else {
+		task = &QuorumCommitTask{}
+	}
+	task.Proposal = proposal
+	if len(proposal.Records) == 1 {
+		task.inlineRecord[0] = proposal.Records[0]
+		task.Proposal.Records = task.inlineRecord[:1]
+	}
+	task.pooled = true
+	return task
+}
+
+// ReleaseQuorumCommitTask clears and returns a pooled QuorumCommitTask to the
+// pool. Non-pooled or already-released tasks are ignored safely.
+func ReleaseQuorumCommitTask(task *QuorumCommitTask) {
+	if task == nil || !task.pooled {
+		return
+	}
+	*task = QuorumCommitTask{}
+	quorumCommitTaskPool.Put(task)
 }
 
 // QuorumResolvePendingTask asks the durable log to resolve any ambiguous pending
