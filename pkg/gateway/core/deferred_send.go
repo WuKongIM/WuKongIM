@@ -209,6 +209,19 @@ func (e *sendExecutor) dispatchDeferredBatch(shard int, tasks []asyncDispatchTas
 	for _, task := range tasks {
 		e.server.recordAsyncDispatchWait(task)
 	}
+	if len(tasks) == 1 {
+		if single, ok := e.server.dispatcher.deferredHandler.(gatewaytypes.SingleDeferredSendHandler); ok {
+			item, valid := e.server.sendBatchItem(tasks[0], 0)
+			if !valid {
+				job.finish(errDeferredSendCompletion)
+				return
+			}
+			if err := single.OnSendBatchDeferredOne(item, job.publishFn, job.finishFn); err != nil {
+				job.finish(err)
+			}
+			return
+		}
+	}
 	items := e.server.sendBatchItems(tasks)
 	if len(items) != len(tasks) {
 		job.finish(errDeferredSendCompletion)

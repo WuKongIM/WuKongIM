@@ -3,6 +3,7 @@ package channelappend
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
 )
@@ -16,7 +17,18 @@ const (
 // Future represents the eventual item-aligned result of an admitted send batch.
 type Future struct {
 	done chan struct{}
-	once sync.Once
+	// wakeCh is pre-allocated once per pooled single-item Future so WaitOne
+	// avoids per-SEND chan struct{} allocations when Wait() is never called.
+	wakeCh       chan struct{}
+	finished     atomic.Bool
+	closedAtomic atomic.Bool
+	// pooled marks single-item Futures acquired from singleFuturePool.
+	// refs tracks all 3 potential owners: writer (1) + caller via Release (1) +
+	// optional postCommitReservation (1).
+	pooled         bool
+	refs           atomic.Int32
+	callerReleased atomic.Bool
+	retired        atomic.Bool
 	// rpcTrace is optional observation ownership, fixed before enqueue. It never
 	// owns cancellation, admission or post-commit reservations.
 	rpcTrace *submissionTrace
@@ -37,6 +49,87 @@ type Future struct {
 	onDone      func()
 }
 
+var singleFuturePool = sync.Pool{
+	New: func() any {
+		return &Future{
+			wakeCh: make(chan struct{}, 1),
+		}
+	},
+}
+
+func acquireSingleFuture() *Future {
+	f := singleFuturePool.Get().(*Future)
+	select {
+	case <-f.wakeCh:
+	default:
+	}
+	f.done = nil
+	f.finished.Store(false)
+	f.closedAtomic.Store(false)
+	f.pooled = true
+	f.refs.Store(2) // writer + caller (via Release)
+	f.callerReleased.Store(false)
+	f.retired.Store(false)
+	f.rpcTrace = nil
+	f.rpcReference = sendtrace.RPCReference{}
+	f.hasRPCReference = false
+	f.inlineResult[0] = SendBatchItemResult{}
+	f.inlineState[0] = 0
+	f.results = f.inlineResult[:]
+	f.itemState = f.inlineState[:]
+	f.remain = 1
+	f.closed = false
+	f.onDone = nil
+	return f
+}
+
+// Release drops the caller's ownership reference on a pooled single-item Future.
+// It is idempotent and a safe no-op for nil or unpooled Futures.
+func (f *Future) Release() {
+	if f == nil || !f.pooled {
+		return
+	}
+	if f.callerReleased.CompareAndSwap(false, true) {
+		f.releaseRef()
+	}
+}
+
+func (f *Future) releaseRef() {
+	if f == nil || !f.pooled {
+		return
+	}
+	if f.refs.Add(-1) != 0 {
+		return
+	}
+	if f.retired.Load() {
+		return
+	}
+	f.mu.Lock()
+	if f.done != nil {
+		f.mu.Unlock()
+		return
+	}
+	f.rpcTrace = nil
+	f.rpcReference = sendtrace.RPCReference{}
+	f.hasRPCReference = false
+	f.inlineResult[0] = SendBatchItemResult{}
+	f.inlineState[0] = 0
+	f.results = nil
+	f.itemState = nil
+	f.remain = 0
+	f.closed = false
+	f.onDone = nil
+	f.mu.Unlock()
+	f.closedAtomic.Store(false)
+	f.finished.Store(false)
+	f.callerReleased.Store(false)
+	select {
+	case <-f.wakeCh:
+	default:
+	}
+	singleFuturePool.Put(f)
+}
+
 func newFuture(itemCount int) *Future {
 	if itemCount < 0 {
 		itemCount = 0
@@ -50,10 +143,10 @@ func newFuture(itemCount int) *Future {
 	}
 	switch itemCount {
 	case 0:
-		future.once.Do(func() {
-			future.closed = true
-			close(future.done)
-		})
+		future.finished.Store(true)
+		future.closed = true
+		future.closedAtomic.Store(true)
+		close(future.done)
 	case 1:
 		future.results = future.inlineResult[:]
 		future.itemState = future.inlineState[:]
@@ -62,6 +155,23 @@ func newFuture(itemCount int) *Future {
 		future.itemState = make([]uint8, itemCount)
 	}
 	return future
+}
+
+func (f *Future) doneChan() <-chan struct{} {
+	if !f.pooled {
+		return f.done
+	}
+	f.retired.Store(true)
+	f.mu.Lock()
+	if f.done == nil {
+		f.done = make(chan struct{})
+		if f.closed {
+			close(f.done)
+		}
+	}
+	ch := f.done
+	f.mu.Unlock()
+	return ch
 }
 
 // Wait blocks until the batch completes or the context expires.
@@ -73,11 +183,16 @@ func (f *Future) Wait(ctx context.Context) ([]SendBatchItemResult, error) {
 		ctx = context.Background()
 	}
 	select {
-	case <-f.done:
+	case <-f.doneChan():
 		return f.snapshot(), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+type futureLocalTimerCancelNotifier interface {
+	InstallLocalTimerNotify(notify func()) (parentDone <-chan struct{}, installed bool, alreadyDone bool)
+	DetachLocalTimerNotify()
 }
 
 type futureCancelNotifier interface {
@@ -123,10 +238,21 @@ func releaseCancelNotifyWaiter(w *cancelNotifyWaiter) {
 	cancelNotifyWaiterPool.Put(w)
 }
 
+func (f *Future) finishWaitOne() (SendBatchItemResult, error) {
+	if f.pooled {
+		// Re-signal wakeCh so any concurrent WaitOne waiter also observes completion.
+		select {
+		case f.wakeCh <- struct{}{}:
+		default:
+		}
+	}
+	return f.snapshotOne()
+}
+
 // WaitOne blocks until a single-item Future completes or ctx expires, returning
 // the single result by value without allocating a snapshot slice. When ctx
-// supports zero-allocation InstallCancelNotify, WaitOne avoids materializing
-// a lazy ctx.Done() channel.
+// supports zero-allocation InstallLocalTimerNotify or InstallCancelNotify,
+// WaitOne avoids materializing a lazy ctx.Done() channel.
 func (f *Future) WaitOne(ctx context.Context) (SendBatchItemResult, error) {
 	if f == nil {
 		return SendBatchItemResult{}, ErrAppendResultMissing
@@ -134,10 +260,42 @@ func (f *Future) WaitOne(ctx context.Context) (SendBatchItemResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	select {
-	case <-f.done:
+	if f.closedAtomic.Load() {
 		return f.snapshotOne()
+	}
+	waitCh := f.done
+	if f.pooled {
+		waitCh = f.wakeCh
+	}
+	select {
+	case <-waitCh:
+		return f.finishWaitOne()
 	default:
+	}
+	if ltn, ok := ctx.(futureLocalTimerCancelNotifier); ok {
+		w := acquireCancelNotifyWaiter()
+		parentDone, installed, alreadyDone := ltn.InstallLocalTimerNotify(w.wakeFn)
+		if alreadyDone {
+			releaseCancelNotifyWaiter(w)
+			return SendBatchItemResult{}, ctx.Err()
+		}
+		if installed {
+			select {
+			case <-waitCh:
+				ltn.DetachLocalTimerNotify()
+				releaseCancelNotifyWaiter(w)
+				return f.finishWaitOne()
+			case <-w.ch:
+				ltn.DetachLocalTimerNotify()
+				releaseCancelNotifyWaiter(w)
+				return SendBatchItemResult{}, ctx.Err()
+			case <-parentDone:
+				ltn.DetachLocalTimerNotify()
+				releaseCancelNotifyWaiter(w)
+				return SendBatchItemResult{}, ctx.Err()
+			}
+		}
+		releaseCancelNotifyWaiter(w)
 	}
 	if cn, ok := ctx.(futureCancelNotifier); ok {
 		w := acquireCancelNotifyWaiter()
@@ -148,10 +306,10 @@ func (f *Future) WaitOne(ctx context.Context) (SendBatchItemResult, error) {
 		}
 		if installed {
 			select {
-			case <-f.done:
+			case <-waitCh:
 				cn.DetachCancelNotify()
 				releaseCancelNotifyWaiter(w)
-				return f.snapshotOne()
+				return f.finishWaitOne()
 			case <-w.ch:
 				cn.DetachCancelNotify()
 				releaseCancelNotifyWaiter(w)
@@ -161,8 +319,8 @@ func (f *Future) WaitOne(ctx context.Context) (SendBatchItemResult, error) {
 		releaseCancelNotifyWaiter(w)
 	}
 	select {
-	case <-f.done:
-		return f.snapshotOne()
+	case <-waitCh:
+		return f.finishWaitOne()
 	case <-ctx.Done():
 		return SendBatchItemResult{}, ctx.Err()
 	}
@@ -181,27 +339,45 @@ func (f *Future) complete(results []SendBatchItemResult) {
 	if f == nil {
 		return
 	}
-	f.once.Do(func() {
-		f.mu.Lock()
-		f.results = append([]SendBatchItemResult(nil), results...)
-		priorState := f.itemState
-		f.itemState = make([]uint8, len(f.results))
-		for i := range f.itemState {
-			f.itemState[i] = futureItemCompleted
-			if i < len(priorState) {
-				f.itemState[i] |= priorState[i] & (futurePostCommitReservationAcquired | futurePostCommitReservationReleased)
-			}
+	if !f.finished.CompareAndSwap(false, true) {
+		return
+	}
+	if f.pooled {
+		f.retired.Store(true)
+	}
+	f.mu.Lock()
+	f.results = append([]SendBatchItemResult(nil), results...)
+	priorState := f.itemState
+	f.itemState = make([]uint8, len(f.results))
+	for i := range f.itemState {
+		f.itemState[i] = futureItemCompleted
+		if i < len(priorState) {
+			f.itemState[i] |= priorState[i] & (futurePostCommitReservationAcquired | futurePostCommitReservationReleased)
 		}
-		f.remain = 0
-		f.closed = true
-		onDone := f.onDone
-		f.mu.Unlock()
-		f.finishRPCTrace()
-		close(f.done)
-		if onDone != nil {
-			onDone()
+	}
+	f.remain = 0
+	f.closed = true
+	done := f.done
+	onDone := f.onDone
+	f.onDone = nil
+	f.mu.Unlock()
+	f.closedAtomic.Store(true)
+	f.finishRPCTrace()
+	if f.pooled {
+		select {
+		case f.wakeCh <- struct{}{}:
+		default:
 		}
-	})
+	}
+	if done != nil {
+		close(done)
+	}
+	if onDone != nil {
+		onDone()
+	}
+	if f.pooled {
+		f.releaseRef()
+	}
 }
 
 func (f *Future) completeItem(index int, result SendBatchItemResult) {
@@ -232,6 +408,9 @@ func (f *Future) acquirePostCommitReservation(index int) bool {
 		return false
 	}
 	f.itemState[index] |= futurePostCommitReservationAcquired
+	if f.pooled {
+		f.refs.Add(1)
+	}
 	return true
 }
 
@@ -243,13 +422,18 @@ func (f *Future) claimPostCommitReservationRelease(index int) bool {
 		return false
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if index >= len(f.itemState) ||
 		f.itemState[index]&futurePostCommitReservationAcquired == 0 ||
 		f.itemState[index]&futurePostCommitReservationReleased != 0 {
+		f.mu.Unlock()
 		return false
 	}
 	f.itemState[index] |= futurePostCommitReservationReleased
+	pooled := f.pooled
+	f.mu.Unlock()
+	if pooled {
+		f.releaseRef()
+	}
 	return true
 }
 
@@ -270,8 +454,11 @@ func (f *Future) setOnDone(fn func()) {
 	}
 	callNow := false
 	f.mu.Lock()
-	f.onDone = fn
-	callNow = f.closed && fn != nil
+	if f.closed {
+		callNow = fn != nil
+	} else {
+		f.onDone = fn
+	}
 	f.mu.Unlock()
 	if callNow {
 		fn()
@@ -282,17 +469,32 @@ func (f *Future) finish() {
 	if f == nil {
 		return
 	}
-	f.once.Do(func() {
-		f.mu.Lock()
-		f.closed = true
-		onDone := f.onDone
-		f.mu.Unlock()
-		f.finishRPCTrace()
-		close(f.done)
-		if onDone != nil {
-			onDone()
+	if !f.finished.CompareAndSwap(false, true) {
+		return
+	}
+	f.mu.Lock()
+	f.closed = true
+	done := f.done
+	onDone := f.onDone
+	f.onDone = nil
+	f.mu.Unlock()
+	f.closedAtomic.Store(true)
+	f.finishRPCTrace()
+	if f.pooled {
+		select {
+		case f.wakeCh <- struct{}{}:
+		default:
 		}
-	})
+	}
+	if done != nil {
+		close(done)
+	}
+	if onDone != nil {
+		onDone()
+	}
+	if f.pooled {
+		f.releaseRef()
+	}
 }
 
 func (f *Future) snapshot() []SendBatchItemResult {

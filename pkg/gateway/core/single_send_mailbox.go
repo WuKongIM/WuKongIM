@@ -23,9 +23,45 @@ type singleSendMailbox struct {
 	workers  *workqueue.BoundedWorkerQueue[*singleSendLane]
 }
 
+const (
+	maxSingleSendFreeLanes        = 64
+	maxSingleSendPooledPendingCap = 16
+)
+
 type singleSendHome struct {
-	mu    sync.Mutex
-	lanes map[deferredSendLaneKey]*singleSendLane
+	mu        sync.Mutex
+	lanes     map[deferredSendLaneKey]*singleSendLane
+	freeLanes []*singleSendLane
+}
+
+func (h *singleSendHome) acquireLaneLocked(shard int, key deferredSendLaneKey, first asyncDispatchTask) *singleSendLane {
+	if n := len(h.freeLanes); n > 0 {
+		lane := h.freeLanes[n-1]
+		h.freeLanes[n-1] = nil
+		h.freeLanes = h.freeLanes[:n-1]
+		lane.shard = shard
+		lane.key = key
+		lane.first = first
+		return lane
+	}
+	return &singleSendLane{shard: shard, key: key, first: first}
+}
+
+func (h *singleSendHome) releaseLaneLocked(lane *singleSendLane) {
+	if lane == nil {
+		return
+	}
+	pending := lane.pending
+	if cap(pending) > maxSingleSendPooledPendingCap {
+		pending = nil
+	} else if pending != nil {
+		clear(pending[:cap(pending)])
+		pending = pending[:0]
+	}
+	*lane = singleSendLane{pending: pending}
+	if len(h.freeLanes) < maxSingleSendFreeLanes {
+		h.freeLanes = append(h.freeLanes, lane)
+	}
 }
 
 type singleSendLane struct {
@@ -67,8 +103,9 @@ func (m *singleSendMailbox) SubmitHash(ctx context.Context, hash uint64, task as
 	if home.lanes == nil {
 		home.lanes = make(map[deferredSendLaneKey]*singleSendLane)
 	}
-	lane := &singleSendLane{shard: shard, key: key, first: task}
+	lane := home.acquireLaneLocked(shard, key, task)
 	if err := m.workers.Submit(ctx, lane); err != nil {
+		home.releaseLaneLocked(lane)
 		return err
 	}
 	home.lanes[key] = lane
@@ -77,13 +114,17 @@ func (m *singleSendMailbox) SubmitHash(ctx context.Context, hash uint64, task as
 
 func (m *singleSendMailbox) drainLane(ctx context.Context, lane *singleSendLane) error {
 	home := &m.homes[lane.shard]
-	items := []asyncDispatchTask{lane.first}
+	var itemBuf [1]asyncDispatchTask
+	itemBuf[0] = lane.first
 	lane.first = asyncDispatchTask{}
+	items := itemBuf[:]
 	for {
 		m.dispatchOne(ctx, lane.shard, items)
+		items[0] = asyncDispatchTask{}
 		home.mu.Lock()
 		if len(lane.pending) == 0 {
 			delete(home.lanes, lane.key)
+			home.releaseLaneLocked(lane)
 			home.mu.Unlock()
 			return nil
 		}

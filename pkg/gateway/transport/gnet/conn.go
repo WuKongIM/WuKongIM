@@ -25,6 +25,7 @@ const (
 	inboundReadBucket1Size = 256
 	inboundReadBucket2Size = 2 << 10
 	inboundReadBucket3Size = 8 << 10
+	inboundReadBucket4Size = 32 << 10
 )
 
 type (
@@ -32,13 +33,15 @@ type (
 	inboundReadBuf256 struct{ buf [inboundReadBucket1Size]byte }
 	inboundReadBuf2K  struct{ buf [inboundReadBucket2Size]byte }
 	inboundReadBuf8K  struct{ buf [inboundReadBucket3Size]byte }
+	inboundReadBuf32K struct{ buf [inboundReadBucket4Size]byte }
 )
 
-var inboundReadBufPools = [4]sync.Pool{
+var inboundReadBufPools = [5]sync.Pool{
 	{New: func() any { return new(inboundReadBuf64) }},
 	{New: func() any { return new(inboundReadBuf256) }},
 	{New: func() any { return new(inboundReadBuf2K) }},
 	{New: func() any { return new(inboundReadBuf8K) }},
+	{New: func() any { return new(inboundReadBuf32K) }},
 }
 
 func acquireInboundReadBuf(n int) (any, []byte) {
@@ -55,6 +58,9 @@ func acquireInboundReadBuf(n int) (any, []byte) {
 	case n <= inboundReadBucket3Size:
 		p := inboundReadBufPools[3].Get().(*inboundReadBuf8K)
 		return p, p.buf[:n:n]
+	case n <= inboundReadBucket4Size:
+		p := inboundReadBufPools[4].Get().(*inboundReadBuf32K)
+		return p, p.buf[:n:n]
 	default:
 		return nil, nil
 	}
@@ -70,6 +76,8 @@ func releaseInboundReadBuf(token any) {
 		inboundReadBufPools[2].Put(p)
 	case *inboundReadBuf8K:
 		inboundReadBufPools[3].Put(p)
+	case *inboundReadBuf32K:
+		inboundReadBufPools[4].Put(p)
 	}
 }
 

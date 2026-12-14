@@ -22,6 +22,11 @@ const (
 
 var readBarrierBatchBucketCaps = [3]int{4, 16, 64}
 
+type barrierLocalTimerCancelNotifier interface {
+	InstallLocalTimerNotify(notify func()) (parentDone <-chan struct{}, installed bool, alreadyDone bool)
+	DetachLocalTimerNotify()
+}
+
 type barrierCancelNotifier interface {
 	InstallCancelNotify(notify func()) (installed bool, alreadyDone bool)
 	DetachCancelNotify()
@@ -529,14 +534,18 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 	}
 
 	canceled := false
-	var cancelCh <-chan struct{}
+	var (
+		cancelCh       <-chan struct{}
+		parentCancelCh <-chan struct{}
+	)
 	if remaining > 0 {
-		if cn, ok := ctx.(barrierCancelNotifier); ok && batch.cancelCh != nil {
+		notifyInstalled := false
+		if ltn, ok := ctx.(barrierLocalTimerCancelNotifier); ok && batch.cancelCh != nil {
 			select {
 			case <-batch.cancelCh:
 			default:
 			}
-			installed, alreadyDone := cn.InstallCancelNotify(batch.cancelWakeFn)
+			parentDone, installed, alreadyDone := ltn.InstallLocalTimerNotify(batch.cancelWakeFn)
 			if alreadyDone {
 				canceled = true
 				ctxErr := ctx.Err()
@@ -546,15 +555,41 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 				for _, sIdx := range submitted {
 					reqSlab[sIdx].finish(ctxErr)
 				}
+				notifyInstalled = true
 			} else if installed {
 				cancelCh = batch.cancelCh
-				// LIFO defer ensures DetachCancelNotify completes before batch.releaseCaller.
-				defer cn.DetachCancelNotify()
+				parentCancelCh = parentDone
+				// LIFO defer ensures DetachLocalTimerNotify completes before batch.releaseCaller.
+				defer ltn.DetachLocalTimerNotify()
+				notifyInstalled = true
+			}
+		}
+		if !notifyInstalled {
+			if cn, ok := ctx.(barrierCancelNotifier); ok && batch.cancelCh != nil {
+				select {
+				case <-batch.cancelCh:
+				default:
+				}
+				installed, alreadyDone := cn.InstallCancelNotify(batch.cancelWakeFn)
+				if alreadyDone {
+					canceled = true
+					ctxErr := ctx.Err()
+					if ctxErr == nil {
+						ctxErr = context.Canceled
+					}
+					for _, sIdx := range submitted {
+						reqSlab[sIdx].finish(ctxErr)
+					}
+				} else if installed {
+					cancelCh = batch.cancelCh
+					// LIFO defer ensures DetachCancelNotify completes before batch.releaseCaller.
+					defer cn.DetachCancelNotify()
+				} else {
+					cancelCh = ctx.Done()
+				}
 			} else {
 				cancelCh = ctx.Done()
 			}
-		} else {
-			cancelCh = ctx.Done()
 		}
 	}
 	for remaining > 0 {
@@ -563,6 +598,13 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 			select {
 			case idx = <-batchResp:
 			case <-cancelCh:
+				canceled = true
+				ctxErr := ctx.Err()
+				for _, sIdx := range submitted {
+					reqSlab[sIdx].finish(ctxErr)
+				}
+				idx = <-batchResp
+			case <-parentCancelCh:
 				canceled = true
 				ctxErr := ctx.Err()
 				for _, sIdx := range submitted {
@@ -823,6 +865,34 @@ func (r *Runtime) readBarrier(ctx context.Context, slotID SlotID) (err error) {
 	case err := <-request.resp:
 		return err
 	default:
+	}
+	if ltn, ok := ctx.(barrierLocalTimerCancelNotifier); ok && request.cancelCh != nil {
+		select {
+		case <-request.cancelCh:
+		default:
+		}
+		parentDone, installed, alreadyDone := ltn.InstallLocalTimerNotify(request.cancelWakeFn)
+		if alreadyDone {
+			ctxErr := ctx.Err()
+			if ctxErr == nil {
+				ctxErr = context.Canceled
+			}
+			request.finish(ctxErr)
+			return <-request.resp
+		}
+		if installed {
+			defer ltn.DetachLocalTimerNotify()
+			select {
+			case err := <-request.resp:
+				return err
+			case <-request.cancelCh:
+				request.finish(ctx.Err())
+				return <-request.resp
+			case <-parentDone:
+				request.finish(ctx.Err())
+				return <-request.resp
+			}
+		}
 	}
 	if cn, ok := ctx.(barrierCancelNotifier); ok && request.cancelCh != nil {
 		select {

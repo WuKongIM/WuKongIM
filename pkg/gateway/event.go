@@ -37,3 +37,6 @@ type AsyncSendDispatchWaitEvent = gatewaytypes.AsyncSendDispatchWaitEvent
 
 // DeferredSendBatchHandler separates preparation and ordered result publication.
 type DeferredSendBatchHandler = gatewaytypes.DeferredSendBatchHandler
+
+// SingleDeferredSendHandler avoids []SendBatchItem slice allocations on single-item deferred SENDs.
+type SingleDeferredSendHandler = gatewaytypes.SingleDeferredSendHandler

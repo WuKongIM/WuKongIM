@@ -68,6 +68,13 @@ type DeferredSendBatchHandler interface {
 	OnSendBatchDeferred(items []SendBatchItem, publish func(int, func() error) error, complete func(error)) error
 }
 
+// SingleDeferredSendHandler is an optional single-item fast path for
+// DeferredSendBatchHandler that receives a stack-allocated SendBatchItem by
+// value without allocating a temporary []SendBatchItem slice.
+type SingleDeferredSendHandler interface {
+	OnSendBatchDeferredOne(item SendBatchItem, publish func(int, func() error) error, complete func(error)) error
+}
+
 type SessionActivator interface {
 	OnSessionActivate(ctx *Context) (*frame.ConnackPacket, error)
 }

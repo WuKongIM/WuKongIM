@@ -298,15 +298,29 @@ func (c *sendPermissionCohort) cancel() {
 	c.execCtx.cancel()
 }
 
+type permissionLocalTimerCancelNotifier interface {
+	InstallLocalTimerNotify(notify func()) (parentDone <-chan struct{}, installed bool, alreadyDone bool)
+	DetachLocalTimerNotify()
+}
+
+type permissionCancelNotifier interface {
+	InstallCancelNotify(notify func()) (installed bool, alreadyDone bool)
+	DetachCancelNotify()
+}
+
 type sendPermissionCohortMember struct {
 	// done publishes this member (buffered cap 1 when pooled); cohort remains nil while it waits in FIFO.
-	done        chan struct{}
-	cohort      *sendPermissionCohort
-	prev, next  *sendPermissionCohortMember
-	ctx         context.Context
-	inlineReads [8]PermissionMetadataRead
-	reads       []PermissionMetadataRead
-	results     []PermissionMetadataReadResult
+	done chan struct{}
+	// cancelCh and cancelWakeFn are pre-allocated once per pooled member so
+	// waiting on InstallLocalTimerNotify/InstallCancelNotify never allocates.
+	cancelCh     chan struct{}
+	cancelWakeFn func()
+	cohort       *sendPermissionCohort
+	prev, next   *sendPermissionCohortMember
+	ctx          context.Context
+	inlineReads  [8]PermissionMetadataRead
+	reads        []PermissionMetadataRead
+	results      []PermissionMetadataReadResult
 	// pending counts this caller's original inputs, including duplicates.
 	pending   int
 	published bool
@@ -660,9 +674,56 @@ func (s *Store) ReadSendPermissionMetadataBatchInto(ctx context.Context, reads [
 	if fresh {
 		s.startSendPermissionCohort(c)
 	}
+	waitDone := false
 	select {
 	case <-m.done:
-	case <-ctx.Done():
+		waitDone = true
+	default:
+	}
+	if !waitDone {
+		if ltn, ok := ctx.(permissionLocalTimerCancelNotifier); ok && m.cancelCh != nil {
+			select {
+			case <-m.cancelCh:
+			default:
+			}
+			parentDone, installed, alreadyDone := ltn.InstallLocalTimerNotify(m.cancelWakeFn)
+			if alreadyDone {
+				waitDone = true
+			} else if installed {
+				select {
+				case <-m.done:
+				case <-m.cancelCh:
+				case <-parentDone:
+				}
+				ltn.DetachLocalTimerNotify()
+				waitDone = true
+			}
+		}
+	}
+	if !waitDone {
+		if cn, ok := ctx.(permissionCancelNotifier); ok && m.cancelCh != nil {
+			select {
+			case <-m.cancelCh:
+			default:
+			}
+			installed, alreadyDone := cn.InstallCancelNotify(m.cancelWakeFn)
+			if alreadyDone {
+				waitDone = true
+			} else if installed {
+				select {
+				case <-m.done:
+				case <-m.cancelCh:
+				}
+				cn.DetachCancelNotify()
+				waitDone = true
+			}
+		}
+	}
+	if !waitDone {
+		select {
+		case <-m.done:
+		case <-ctx.Done():
+		}
 	}
 	s.permissionCohortMu.Lock()
 	m.returned = true
@@ -741,7 +802,16 @@ func (s *Store) acquireSendPermissionCohortMemberLocked(ctx context.Context, cos
 		s.permissionMembers[n-1] = nil
 		s.permissionMembers = s.permissionMembers[:n-1]
 	} else {
-		m = &sendPermissionCohortMember{done: make(chan struct{}, 1)}
+		m = &sendPermissionCohortMember{
+			done:     make(chan struct{}, 1),
+			cancelCh: make(chan struct{}, 1),
+		}
+		m.cancelWakeFn = func() {
+			select {
+			case m.cancelCh <- struct{}{}:
+			default:
+			}
+		}
 	}
 	m.ctx = ctx
 	m.bytes = cost
@@ -755,11 +825,19 @@ func (s *Store) recycleSendPermissionCohortMemberLocked(m *sendPermissionCohortM
 		return
 	}
 	done := m.done
+	cancelCh := m.cancelCh
+	cancelWakeFn := m.cancelWakeFn
 	select {
 	case <-done:
 	default:
 	}
-	*m = sendPermissionCohortMember{done: done}
+	if cancelCh != nil {
+		select {
+		case <-cancelCh:
+		default:
+		}
+	}
+	*m = sendPermissionCohortMember{done: done, cancelCh: cancelCh, cancelWakeFn: cancelWakeFn}
 	if !s.permissionCohortClosed && len(s.permissionMembers) < sendPermissionCohortMaxActive*2 {
 		s.permissionMembers = append(s.permissionMembers, m)
 	}

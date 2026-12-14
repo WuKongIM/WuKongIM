@@ -68,7 +68,7 @@ func (pt *appendTimeoutTimer) fire() {
 	pt.target = nil
 	pt.mu.Unlock()
 	if target != nil {
-		target.terminate(appendTimeoutExpired)
+		target.terminate(appendTimeoutExpired, false)
 	}
 }
 
@@ -148,6 +148,13 @@ func (p *appendTimeoutPool) close() {
 	}
 }
 
+// localTimerCancelNotifyContext is the optional zero-allocation chaining hook
+// shared across internal deadline/timeout contexts.
+type localTimerCancelNotifyContext interface {
+	InstallLocalTimerNotify(notify func()) (parentDone <-chan struct{}, installed bool, alreadyDone bool)
+	DetachLocalTimerNotify()
+}
+
 // appendTimeoutContext implements context.Context with lazy Done() creation and
 // zero-allocation timer wake hooks. Instances remain unpooled so retained
 // contexts stay memory-safe after cancel.
@@ -158,12 +165,14 @@ type appendTimeoutContext struct {
 	state      atomic.Uint32
 	armedState atomic.Uint32
 
-	mu         sync.Mutex
-	done       chan struct{}
-	closed     bool
-	timer      *appendTimeoutTimer
-	stopParent func() bool
-	notify     func()
+	mu                 sync.Mutex
+	done               chan struct{}
+	closed             bool
+	timer              *appendTimeoutTimer
+	stopParent         func() bool
+	parentLCN          localTimerCancelNotifyContext
+	cancelFromParentFn func()
+	notify             func()
 }
 
 func (c *appendTimeoutContext) Deadline() (time.Time, bool) {
@@ -240,9 +249,9 @@ func (c *appendTimeoutContext) Done() <-chan struct{} {
 }
 
 // InstallLocalTimerNotify arms only the pooled timeout timer and returns
-// parent.Done() directly so single-waiter selects (such as reactor.Future)
-// observe both timer expiry and parent cancellation without allocating either
-// a child Done() channel or a context.AfterFunc watcher.
+// parent.Done() directly (or chains into parent.InstallLocalTimerNotify when
+// supported) so single-waiter selects observe both timer expiry and parent
+// cancellation without allocating a child Done() channel or context.AfterFunc.
 func (c *appendTimeoutContext) InstallLocalTimerNotify(notify func()) (parentDone <-chan struct{}, installed bool, alreadyDone bool) {
 	if notify == nil {
 		return nil, false, false
@@ -277,17 +286,55 @@ func (c *appendTimeoutContext) InstallLocalTimerNotify(notify func()) (parentDon
 		pt.arm(c, remaining)
 	}
 	c.notify = notify
+	var (
+		lcn      localTimerCancelNotifyContext
+		cancelFn func()
+	)
+	if p, ok := c.parent.(localTimerCancelNotifyContext); ok {
+		lcn = p
+		if c.cancelFromParentFn == nil {
+			c.cancelFromParentFn = c.cancelFromParent
+		}
+		cancelFn = c.cancelFromParentFn
+	}
 	c.armedState.Store(appendTimeoutReady)
 	c.mu.Unlock()
+
+	if lcn != nil {
+		gpDone, parentInstalled, parentAlreadyDone := lcn.InstallLocalTimerNotify(cancelFn)
+		if parentAlreadyDone {
+			c.terminate(appendTimeoutCanceled, true)
+			return nil, false, true
+		}
+		if parentInstalled {
+			c.mu.Lock()
+			if c.state.Load() != appendTimeoutActive || c.notify == nil {
+				wasDone := c.state.Load() != appendTimeoutActive
+				c.notify = nil
+				c.mu.Unlock()
+				lcn.DetachLocalTimerNotify()
+				return nil, false, wasDone
+			}
+			c.parentLCN = lcn
+			c.mu.Unlock()
+			return gpDone, true, false
+		}
+	}
 	return c.parent.Done(), true, false
 }
 
-// DetachLocalTimerNotify clears the wake callback under c.mu so terminate
-// cannot invoke it after DetachLocalTimerNotify returns.
+// DetachLocalTimerNotify clears the wake callback under c.mu and detaches any
+// chained parent local-timer notifier outside c.mu so terminate cannot invoke
+// notify after DetachLocalTimerNotify returns and lock order stays acyclic.
 func (c *appendTimeoutContext) DetachLocalTimerNotify() {
 	c.mu.Lock()
 	c.notify = nil
+	parentLCN := c.parentLCN
+	c.parentLCN = nil
 	c.mu.Unlock()
+	if parentLCN != nil {
+		parentLCN.DetachLocalTimerNotify()
+	}
 }
 
 // InstallCancelNotify registers a single non-blocking wake callback for both
@@ -342,14 +389,14 @@ func (c *appendTimeoutContext) DetachCancelNotify() {
 }
 
 func (c *appendTimeoutContext) cancel() {
-	c.terminate(appendTimeoutCanceled)
+	c.terminate(appendTimeoutCanceled, false)
 }
 
 func (c *appendTimeoutContext) cancelFromParent() {
-	c.terminate(appendTimeoutCanceled)
+	c.terminate(appendTimeoutCanceled, true)
 }
 
-func (c *appendTimeoutContext) terminate(next uint32) {
+func (c *appendTimeoutContext) terminate(next uint32, fromParent bool) {
 	c.state.CompareAndSwap(appendTimeoutActive, next)
 	if c.armedState.Load() == appendTimeoutUnarmed {
 		return
@@ -359,6 +406,8 @@ func (c *appendTimeoutContext) terminate(next uint32) {
 	c.timer = nil
 	stopParent := c.stopParent
 	c.stopParent = nil
+	parentLCN := c.parentLCN
+	c.parentLCN = nil
 	notify := c.notify
 	c.notify = nil
 	if notify != nil {
@@ -370,6 +419,9 @@ func (c *appendTimeoutContext) terminate(next uint32) {
 	}
 	c.mu.Unlock()
 
+	if !fromParent && parentLCN != nil {
+		parentLCN.DetachLocalTimerNotify()
+	}
 	if stopParent != nil {
 		stopParent()
 	}
