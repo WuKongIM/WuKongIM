@@ -842,6 +842,7 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 		if future == nil {
 			return finish(SendBatchItemResult{Err: ErrAppendResultMissing})
 		}
+		defer future.Release()
 		started = time.Now()
 		activeResult, err := future.WaitOne(ctx)
 		timing.LocalWait += time.Since(started)

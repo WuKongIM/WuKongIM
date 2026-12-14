@@ -376,7 +376,7 @@ func (g *Group) SubmitLocalOne(ctx context.Context, target AuthorityTarget, item
 	}
 	g.mu.RUnlock()
 
-	future := newFuture(1)
+	future := acquireSingleFuture()
 	future.rpcTrace = newSubmissionTrace(ctx, 1)
 	if sendtrace.Enabled() {
 		future.rpcReference, future.hasRPCReference = sendtrace.AppendRPCReferenceValueFrom(ctx)

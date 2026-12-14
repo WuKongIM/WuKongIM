@@ -124,6 +124,9 @@ type App struct {
 	systemDeviceID         string
 	now                    func() time.Time
 	sendBatchObserver      SendBatchObserver
+	// deadlinePool recycles deadline timers scoped to this App instance.
+	// Stored as a pointer because internal policy evaluators shallow-copy App.
+	deadlinePool *sendDeadlinePool
 }
 
 // New creates a message App.
@@ -180,6 +183,7 @@ func New(opts Options) *App {
 		systemDeviceID:          opts.SystemDeviceID,
 		now:                     opts.Now,
 		sendBatchObserver:       opts.SendBatchObserver,
+		deadlinePool:            &sendDeadlinePool{},
 	}
 }
 

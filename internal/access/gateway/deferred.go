@@ -208,6 +208,17 @@ func (s *singleDeferredGatewayState) resetAndRelease() {
 	singleDeferredGatewayStatePool.Put(s)
 }
 
+var _ coregateway.SingleDeferredSendHandler = (*deferredHandler)(nil)
+
+// OnSendBatchDeferredOne handles a single deferred SEND frame passed by value
+// so gateway core avoids allocating a temporary []SendBatchItem slice.
+func (h *deferredHandler) OnSendBatchDeferredOne(item coregateway.SendBatchItem, publish func(int, func() error) error, done func(error)) error {
+	if publish == nil || done == nil {
+		return ErrSendBatchResultCountMismatch
+	}
+	return h.onSendBatchDeferredOne(item, publish, done)
+}
+
 func (h *deferredHandler) onSendBatchDeferredOne(item coregateway.SendBatchItem, publish func(int, func() error) error, done func(error)) error {
 	ctx := item.Context
 	if item.ReplyToken != "" {

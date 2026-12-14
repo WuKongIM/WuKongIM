@@ -72,11 +72,30 @@ func (rc *runtimeChannel) clearAppendCancelState() {
 	rc.appendCancelContexts = nil
 }
 
+// isCancelableContext reports whether ctx can ever cancel or expire without
+// eagerly materializing a lazy Done() channel on custom deadline/notify
+// contexts. Reactor cancellation sweeps only poll ctx.Err().
+func isCancelableContext(ctx context.Context) bool {
+	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
+		return false
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return true
+	}
+	if _, ok := ctx.(localTimerCancelNotifyContext); ok {
+		return true
+	}
+	if _, ok := ctx.(cancelNotifyContext); ok {
+		return true
+	}
+	return ctx.Done() != nil
+}
+
 func (r *Reactor) registerAppendCancelContext(rc *runtimeChannel, opID ch.OpID, ctx context.Context) {
 	if r == nil || rc == nil || ctx == nil {
 		return
 	}
-	if ctx.Done() == nil {
+	if !isCancelableContext(ctx) {
 		return
 	}
 	rc.addAppendCancelContext(opID, ctx)
@@ -144,7 +163,7 @@ func (r *Reactor) sweepCancelableWaiters() {
 }
 
 func (r *Reactor) registerCancelChannel(index *map[ch.ChannelKey]*runtimeChannel, rc *runtimeChannel, ctx context.Context) {
-	if r == nil || index == nil || rc == nil || rc.state == nil || ctx == nil || ctx.Done() == nil {
+	if r == nil || index == nil || rc == nil || rc.state == nil || !isCancelableContext(ctx) {
 		return
 	}
 	if *index == nil {
@@ -278,7 +297,7 @@ func (rc *runtimeChannel) hasCancelablePullWaiters() bool {
 		return false
 	}
 	for _, waiter := range rc.pullWaiters {
-		if waiter != nil && waiter.ctx != nil && waiter.ctx.Done() != nil {
+		if waiter != nil && isCancelableContext(waiter.ctx) {
 			return true
 		}
 	}
@@ -290,7 +309,7 @@ func (rc *runtimeChannel) hasCancelableLookupWaiters() bool {
 		return false
 	}
 	for _, waiter := range rc.lookupWaiters {
-		if waiter != nil && waiter.ctx != nil && waiter.ctx.Done() != nil {
+		if waiter != nil && isCancelableContext(waiter.ctx) {
 			return true
 		}
 	}

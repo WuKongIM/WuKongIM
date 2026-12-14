@@ -245,6 +245,14 @@ func (c *Conn) CallOwnedResponse(ctx context.Context, outbound Outbound) (core.O
 	return resp.OwnedPayload, nil
 }
 
+// localTimerCancelNotifyContext is an optional zero-allocation wakeup hook that
+// arms only a local pooled timer and returns parentDone directly so callInternal
+// avoids both ctx.Done() and context.AfterFunc allocations.
+type localTimerCancelNotifyContext interface {
+	InstallLocalTimerNotify(notify func()) (parentDone <-chan struct{}, installed bool, alreadyDone bool)
+	DetachLocalTimerNotify()
+}
+
 // cancelNotifyContext is an optional zero-allocation wakeup hook implemented by
 // custom request/timeout contexts so callInternal can wake via a pooled
 // Completion channel instead of materializing a per-call ctx.Done() channel.
@@ -298,11 +306,17 @@ func (c *Conn) callInternal(ctx context.Context, outbound Outbound, wantOwned bo
 	}
 	completion.SendResult(nil)
 	var (
-		notifyCtx       cancelNotifyContext
-		notifyInstalled bool
+		localNotifyCtx       localTimerCancelNotifyContext
+		localNotifyInstalled bool
+		localParentDone      <-chan struct{}
+		notifyCtx            cancelNotifyContext
+		notifyInstalled      bool
+		notifyProbed         bool
 	)
 	defer func() {
-		if notifyInstalled {
+		if localNotifyInstalled {
+			localNotifyCtx.DetachLocalTimerNotify()
+		} else if notifyInstalled {
 			notifyCtx.DetachCancelNotify()
 		}
 	}()
@@ -323,20 +337,40 @@ func (c *Conn) callInternal(ctx context.Context, outbound Outbound, wantOwned bo
 			recordResponseReceive(&outbound, &result.Response)
 			return result.Response, result.Response.Err
 		}
-		if !notifyInstalled && notifyCtx == nil {
+		if !notifyProbed {
+			notifyProbed = true
 			if wakeFn := completion.PoolWakeFunc(); wakeFn != nil {
-				if cn, ok := ctx.(cancelNotifyContext); ok {
-					notifyCtx = cn
-					installed, alreadyDone := cn.InstallCancelNotify(wakeFn)
+				if ltn, ok := ctx.(localTimerCancelNotifyContext); ok {
+					parentDone, installed, alreadyDone := ltn.InstallLocalTimerNotify(wakeFn)
 					if alreadyDone {
 						continue
 					}
-					notifyInstalled = installed
+					if installed {
+						localNotifyCtx = ltn
+						localNotifyInstalled = true
+						localParentDone = parentDone
+					}
+				}
+				if !localNotifyInstalled {
+					if cn, ok := ctx.(cancelNotifyContext); ok {
+						notifyCtx = cn
+						installed, alreadyDone := cn.InstallCancelNotify(wakeFn)
+						if alreadyDone {
+							continue
+						}
+						notifyInstalled = installed
+					}
 				}
 			}
 		}
 		// Wakeups carry no terminal precedence: the owner decides every path.
-		if notifyInstalled {
+		if localNotifyInstalled {
+			select {
+			case <-completion.Done():
+			case <-localParentDone:
+			case <-c.ctx.Done():
+			}
+		} else if notifyInstalled {
 			select {
 			case <-completion.Done():
 			case <-c.ctx.Done():

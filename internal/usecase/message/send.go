@@ -188,7 +188,7 @@ func (a *App) SendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemR
 // sendBatchEach joins preparation in the caller. Only the injected admission
 // transfers append completion; preparation and publication own separate state.
 func (a *App) sendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemResult) error, admission BatchAdmission, complete func(error)) error {
-	items, cancelItemDeadlines := bindSendBatchItemDeadlines(items)
+	items, cancelItemDeadlines := a.bindSendBatchItemDeadlines(items)
 	publication := newSendBatchPublication(items, emit, cancelItemDeadlines, complete)
 	permissionStartedAt := time.Now()
 	results := make([]SendBatchItemResult, len(items))
@@ -431,8 +431,10 @@ func (a *App) sendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemR
 // directory, hook, and submitter contracts as SendBatchEach without allocating
 // the multi-session scheduling tables or emitter closures used by a batch.
 func (a *App) SendOne(item SendBatchItem) (SendBatchItemResult, error) {
-	item, cancelDeadline := bindSendBatchItemDeadline(item)
-	defer cancelDeadline()
+	item, deadlineCtx := a.bindSendBatchItemDeadlineCtx(item)
+	if deadlineCtx != nil {
+		defer deadlineCtx.cancel()
+	}
 	ctx := item.Context
 	if ctx == nil {
 		ctx = context.Background()
@@ -517,20 +519,33 @@ func (a *App) sendBatchEachOne(item SendBatchItem, emit func(int, SendBatchItemR
 	return errors.Join(emitErr, invariantErr)
 }
 
-func bindSendBatchItemDeadline(item SendBatchItem) (SendBatchItem, context.CancelFunc) {
+func (a *App) bindSendBatchItemDeadlineCtx(item SendBatchItem) (SendBatchItem, *sendDeadlineContext) {
 	if item.Deadline.IsZero() {
-		return item, noopContextCancel
+		return item, nil
 	}
 	parent := item.Context
 	if parent == nil {
 		parent = context.Background()
 	}
 	if current, ok := parent.Deadline(); ok && !item.Deadline.Before(current) {
-		return item, noopContextCancel
+		return item, nil
 	}
-	bounded, cancel := context.WithDeadline(parent, item.Deadline)
+	var pool *sendDeadlinePool
+	if a != nil {
+		pool = a.deadlinePool
+	}
+	bounded := pool.acquire(parent, item.Deadline)
 	item.Context = bounded
-	return item, cancel
+	return item, bounded
+}
+
+func bindSendBatchItemDeadline(item SendBatchItem) (SendBatchItem, context.CancelFunc) {
+	var nilApp *App
+	boundedItem, dc := nilApp.bindSendBatchItemDeadlineCtx(item)
+	if dc == nil {
+		return boundedItem, noopContextCancel
+	}
+	return boundedItem, dc.cancel
 }
 
 func noopContextCancel() {}
@@ -654,7 +669,7 @@ func (a *App) submitSingleBatchItem(item SendBatchItem) (SendBatchItemResult, bo
 // boundary, then derives only the shorter child contexts needed to bound the
 // complete message pipeline. The copied slice prevents the usecase from
 // replacing contexts in caller-owned batch storage.
-func bindSendBatchItemDeadlines(items []SendBatchItem) ([]SendBatchItem, func()) {
+func (a *App) bindSendBatchItemDeadlines(items []SendBatchItem) ([]SendBatchItem, func()) {
 	boundCount := 0
 	for i := range items {
 		deadline := items[i].Deadline
@@ -670,10 +685,14 @@ func bindSendBatchItemDeadlines(items []SendBatchItem) ([]SendBatchItem, func())
 		}
 	}
 	if boundCount == 0 {
-		return items, func() {}
+		return items, noopContextCancel
+	}
+	var pool *sendDeadlinePool
+	if a != nil {
+		pool = a.deadlinePool
 	}
 	bounded := append([]SendBatchItem(nil), items...)
-	cancels := make([]context.CancelFunc, 0, boundCount)
+	deadlines := make([]*sendDeadlineContext, 0, boundCount)
 	for i := range bounded {
 		deadline := bounded[i].Deadline
 		if deadline.IsZero() {
@@ -686,13 +705,13 @@ func bindSendBatchItemDeadlines(items []SendBatchItem) ([]SendBatchItem, func())
 		if current, ok := parent.Deadline(); ok && !deadline.Before(current) {
 			continue
 		}
-		var cancel context.CancelFunc
-		bounded[i].Context, cancel = context.WithDeadline(parent, deadline)
-		cancels = append(cancels, cancel)
+		dc := pool.acquire(parent, deadline)
+		bounded[i].Context = dc
+		deadlines = append(deadlines, dc)
 	}
 	return bounded, func() {
-		for i := len(cancels) - 1; i >= 0; i-- {
-			cancels[i]()
+		for i := len(deadlines) - 1; i >= 0; i-- {
+			deadlines[i].cancel()
 		}
 	}
 }

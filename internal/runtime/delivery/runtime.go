@@ -413,6 +413,8 @@ type Runtime struct {
 	pressureMu sync.Mutex
 	// pendingAckExpiryNext rate-limits opportunistic TTL scans.
 	pendingAckExpiryNext atomic.Int64
+	// planDeadlines recycles per-plan timeout timers scoped to this Runtime.
+	planDeadlines planDeadlinePool
 }
 
 // NewRuntime creates one Online Delivery implementation.
@@ -747,8 +749,8 @@ func (r *Runtime) runPlan(runCtx context.Context, plan onlinedelivery.RecipientD
 			Duration: positiveRuntimeDuration(time.Since(started)), Failure: failure,
 		})
 	}()
-	ctx, cancel := context.WithTimeout(runCtx, r.planTimeout)
-	defer cancel()
+	ctx := r.planDeadlines.acquire(runCtx, r.planTimeout)
+	defer ctx.cancel()
 	if err := r.processPlan(ctx, plan); err != nil {
 		result = runtimeResultForError(err)
 		failure = failureSampleFromError(err, plan)
@@ -1958,6 +1960,7 @@ func (r *Runtime) finishClosedLocked() int {
 	r.quiesceDone = nil
 	r.quiesceOnce = sync.Once{}
 	r.pendingAckExpiryNext.Store(0)
+	r.planDeadlines.drain()
 	r.ackMu.Lock()
 	removed := r.acks.PendingCount()
 	r.acks.Reset()

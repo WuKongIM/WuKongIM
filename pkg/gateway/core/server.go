@@ -1259,29 +1259,37 @@ func (s *Server) dispatchSendBatch(batch []asyncDispatchTask) bool {
 	return true
 }
 
+func (s *Server) sendBatchItem(task asyncDispatchTask, index int) (gatewaytypes.SendBatchItem, bool) {
+	send, ok := task.frame.(*frame.SendPacket)
+	if !ok || send == nil {
+		return gatewaytypes.SendBatchItem{}, false
+	}
+	var reason gatewaytypes.CloseReason
+	requestContext := context.Background()
+	if task.state != nil {
+		reason = task.state.closeReason()
+		requestContext = s.dispatcher.requestContext(task.state)
+	}
+	requestContext = sendtrace.WithGatewayAttempt(requestContext, task.attemptToken)
+	return gatewaytypes.SendBatchItem{
+		Context:    s.dispatcher.context(task.state, task.replyToken, reason, requestContext),
+		ReplyToken: task.replyToken,
+		Frame:      send,
+		Index:      index,
+		EnqueuedAt: task.enqueuedAt,
+		ByteCount:  asyncDispatchTaskByteCount(task),
+		OrderKey:   task.orderKey,
+	}, true
+}
+
 func (s *Server) sendBatchItems(batch []asyncDispatchTask) []gatewaytypes.SendBatchItem {
 	items := make([]gatewaytypes.SendBatchItem, 0, len(batch))
 	for i, task := range batch {
-		send, ok := task.frame.(*frame.SendPacket)
-		if !ok || send == nil {
+		item, ok := s.sendBatchItem(task, i)
+		if !ok {
 			return nil
 		}
-		var reason gatewaytypes.CloseReason
-		requestContext := context.Background()
-		if task.state != nil {
-			reason = task.state.closeReason()
-			requestContext = s.dispatcher.requestContext(task.state)
-		}
-		requestContext = sendtrace.WithGatewayAttempt(requestContext, task.attemptToken)
-		items = append(items, gatewaytypes.SendBatchItem{
-			Context:    s.dispatcher.context(task.state, task.replyToken, reason, requestContext),
-			ReplyToken: task.replyToken,
-			Frame:      send,
-			Index:      i,
-			EnqueuedAt: task.enqueuedAt,
-			ByteCount:  asyncDispatchTaskByteCount(task),
-			OrderKey:   task.orderKey,
-		})
+		items = append(items, item)
 	}
 	return items
 }

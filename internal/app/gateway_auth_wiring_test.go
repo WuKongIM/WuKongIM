@@ -3,6 +3,8 @@ package app
 import (
 	"testing"
 
+	gatewayaccess "github.com/WuKongIM/WuKongIM/internal/access/gateway"
+	"github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
@@ -89,5 +91,16 @@ func TestGatewayAuthenticatorAllowsMissingTokenWhenDisabled(t *testing.T) {
 	}
 	if result.Connack.ReasonCode != frame.ReasonSuccess {
 		t.Fatalf("Authenticate() reason = %v, want success", result.Connack.ReasonCode)
+	}
+}
+
+func TestGatewayHandlerImplementsSingleDeferredSendHandler(t *testing.T) {
+	app := &App{
+		handler:                 gatewayaccess.New(gatewayaccess.Options{}),
+		deferredGatewayMessages: message.New(message.Options{}),
+	}
+	h := app.gatewayHandler()
+	if _, ok := h.(gateway.SingleDeferredSendHandler); !ok {
+		t.Fatalf("app.gatewayHandler() (%T) does not implement gateway.SingleDeferredSendHandler", h)
 	}
 }

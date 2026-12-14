@@ -44,7 +44,7 @@ func (a *App) SubmitBatchEach(items []SendBatchItem, emit func(int, SendBatchIte
 type singleSubmitCallback struct {
 	app                *App
 	emit               func(int, SendBatchItemResult) error
-	cancel             context.CancelFunc
+	deadlineCtx        *sendDeadlineContext
 	complete           func(error)
 	invariantErr       error
 	deadline           time.Time
@@ -87,7 +87,7 @@ func (s *singleSubmitCallback) finish(results []SendBatchItemResult) {
 	}
 	app := s.app
 	emit := s.emit
-	cancel := s.cancel
+	deadlineCtx := s.deadlineCtx
 	complete := s.complete
 	invariantErr := s.invariantErr
 	deadline := s.deadline
@@ -122,7 +122,7 @@ func (s *singleSubmitCallback) finish(results []SendBatchItemResult) {
 		recordSinglePublicationWait(trace, readyAt)
 	}
 	emitErr := emit(0, result)
-	cancel()
+	deadlineCtx.cancel()
 	if invariantErr != nil {
 		emitErr = errors.Join(emitErr, invariantErr)
 	}
@@ -139,7 +139,7 @@ func (s *singleSubmitCallback) finishRejected(rejectErr error) {
 	}
 	app := s.app
 	emit := s.emit
-	cancel := s.cancel
+	deadlineCtx := s.deadlineCtx
 	complete := s.complete
 	invariantErr := s.invariantErr
 	deadline := s.deadline
@@ -166,7 +166,7 @@ func (s *singleSubmitCallback) finishRejected(rejectErr error) {
 		recordSinglePublicationWait(trace, readyAt)
 	}
 	emitErr := emit(0, result)
-	cancel()
+	deadlineCtx.cancel()
 	if invariantErr != nil {
 		emitErr = errors.Join(emitErr, invariantErr)
 	}
@@ -176,7 +176,7 @@ func (s *singleSubmitCallback) finishRejected(rejectErr error) {
 func (s *singleSubmitCallback) resetAndRelease() {
 	s.app = nil
 	s.emit = nil
-	s.cancel = nil
+	s.deadlineCtx = nil
 	s.complete = nil
 	s.invariantErr = nil
 	s.deadline = time.Time{}
@@ -206,7 +206,7 @@ func recordSinglePublicationWait(trace sendBatchPublicationTrace, readyAt time.T
 
 func finishSingleBatchEmit(
 	emit func(int, SendBatchItemResult) error,
-	cancel context.CancelFunc,
+	deadlineCtx *sendDeadlineContext,
 	complete func(error),
 	invariantErr error,
 	res SendBatchItemResult,
@@ -217,7 +217,7 @@ func finishSingleBatchEmit(
 		recordSinglePublicationWait(trace, time.Now())
 	}
 	emitErr := emit(0, res)
-	cancel()
+	deadlineCtx.cancel()
 	if invariantErr != nil {
 		emitErr = errors.Join(emitErr, invariantErr)
 	}
@@ -228,7 +228,7 @@ func finishSingleBatchEmit(
 // permission, thread-root, person-directory, beforeSendHook, deadline, trace,
 // and async admission contracts while bypassing multi-session scheduling tables.
 func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchItemResult) error, admission BatchAdmission, complete func(error)) {
-	item, cancelDeadline := bindSendBatchItemDeadline(item)
+	item, deadlineCtx := a.bindSendBatchItemDeadlineCtx(item)
 	ctx := item.Context
 	if ctx == nil {
 		ctx = context.Background()
@@ -253,7 +253,7 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	a.observeSendBatchStage(sendBatchStagePermission, permissionResult, 1, permissionDuration)
 	recordPreparationAttempt(ctx, sendtrace.StageMessagePermissionBatch, permissionStartedAt, permissionDuration, permissionResult)
 	if outcome.err != nil || outcome.reason != ReasonSuccess {
-		finishSingleBatchEmit(emit, cancelDeadline, complete, nil, SendBatchItemResult{
+		finishSingleBatchEmit(emit, deadlineCtx, complete, nil, SendBatchItemResult{
 			Result: SendResult{Reason: outcome.reason},
 			Err:    outcome.err,
 		}, traceEnabled, trace)
@@ -262,7 +262,7 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	item.Command.ChannelID = outcome.channelID
 	if item.Command.ChannelType == channelTypeThread {
 		if rootReason, rootErr := a.validateThreadRootForSend(ctx, item.Command); rootErr != nil || rootReason != ReasonSuccess {
-			finishSingleBatchEmit(emit, cancelDeadline, complete, nil, SendBatchItemResult{
+			finishSingleBatchEmit(emit, deadlineCtx, complete, nil, SendBatchItemResult{
 				Result: SendResult{Reason: rootReason},
 				Err:    rootErr,
 			}, traceEnabled, trace)
@@ -277,7 +277,7 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	}
 	directoryErr, invariantErr := a.admitSinglePersonDirectory(ctx, &item.Command, fact)
 	if directoryErr != nil {
-		finishSingleBatchEmit(emit, cancelDeadline, complete, invariantErr, SendBatchItemResult{
+		finishSingleBatchEmit(emit, deadlineCtx, complete, invariantErr, SendBatchItemResult{
 			Result: SendResult{Reason: ReasonSystemError},
 			Err:    directoryErr,
 		}, traceEnabled, trace)
@@ -292,7 +292,7 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	a.observeSendBatchStage(sendBatchStagePreAppend, preAppendResult, 1, preAppendDuration)
 	recordPreparationAttempt(ctx, sendtrace.StageMessagePreAppend, preAppendStartedAt, preAppendDuration, preAppendResult)
 	if hookErr != nil || reason != ReasonSuccess {
-		finishSingleBatchEmit(emit, cancelDeadline, complete, invariantErr, SendBatchItemResult{
+		finishSingleBatchEmit(emit, deadlineCtx, complete, invariantErr, SendBatchItemResult{
 			Result: SendResult{Reason: reason},
 			Err:    hookErr,
 		}, traceEnabled, trace)
@@ -304,7 +304,7 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	state := acquireSingleSubmitCallback()
 	state.app = a
 	state.emit = emit
-	state.cancel = cancelDeadline
+	state.deadlineCtx = deadlineCtx
 	state.complete = complete
 	state.invariantErr = invariantErr
 	state.deadline = item.Deadline
