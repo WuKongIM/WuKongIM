@@ -249,6 +249,7 @@ func (r *Reactor) handleStoreAppendResult(result worker.Result) {
 }
 
 func (r *Reactor) handleQuorumCommitResult(result worker.Result) {
+	defer result.Release()
 	observation := result.AppendObservation
 	defer func() { observation.End(rpctrace.ResultUnfinished) }()
 	rc, err := r.lookupLoadedChannel(result.Fence.ChannelKey)

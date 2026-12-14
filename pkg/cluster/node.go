@@ -943,6 +943,16 @@ func (n *Node) AppendChannel(ctx context.Context, req channelruntime.AppendReque
 
 // AppendChannelBatch appends a batch of messages through the hosted Channel service.
 func (n *Node) AppendChannelBatch(ctx context.Context, req channelruntime.AppendBatchRequest) (channelruntime.AppendBatchResult, error) {
+	return n.AppendChannelBatchInto(ctx, req, nil)
+}
+
+type channelServiceAppendBatchInto interface {
+	AppendBatchInto(context.Context, channelruntime.AppendBatchRequest, []channelruntime.AppendBatchItemResult) (channelruntime.AppendBatchResult, error)
+}
+
+// AppendChannelBatchInto appends a batch of messages through the hosted Channel
+// service, reusing dst for single-item results when capacity permits.
+func (n *Node) AppendChannelBatchInto(ctx context.Context, req channelruntime.AppendBatchRequest, dst []channelruntime.AppendBatchItemResult) (channelruntime.AppendBatchResult, error) {
 	if err := ctxErr(ctx); err != nil {
 		return channelruntime.AppendBatchResult{}, err
 	}
@@ -951,6 +961,9 @@ func (n *Node) AppendChannelBatch(ctx context.Context, req channelruntime.Append
 	}
 	if n.channels == nil {
 		return channelruntime.AppendBatchResult{}, ErrNotStarted
+	}
+	if into, ok := n.channels.(channelServiceAppendBatchInto); ok {
+		return into.AppendBatchInto(ctx, req, dst)
 	}
 	return n.channels.AppendBatch(ctx, req)
 }

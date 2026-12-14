@@ -31,13 +31,15 @@ const (
 var errChannelAppendResultMissing = errors.New("internal/infra/cluster: append result missing")
 
 type pooledChannelMessages struct {
-	msgs []channelruntime.Message
+	msgs     []channelruntime.Message
+	resItems []channelruntime.AppendBatchItemResult
 }
 
 var channelMessagesPool = sync.Pool{
 	New: func() any {
 		return &pooledChannelMessages{
-			msgs: make([]channelruntime.Message, 0, 4),
+			msgs:     make([]channelruntime.Message, 0, 4),
+			resItems: make([]channelruntime.AppendBatchItemResult, 0, 4),
 		}
 	},
 }
@@ -52,6 +54,11 @@ func borrowChannelMessages(n int) *pooledChannelMessages {
 	} else {
 		buf.msgs = buf.msgs[:0]
 	}
+	if cap(buf.resItems) < n {
+		buf.resItems = make([]channelruntime.AppendBatchItemResult, 0, n)
+	} else {
+		buf.resItems = buf.resItems[:0]
+	}
 	return buf
 }
 
@@ -59,13 +66,20 @@ func releaseChannelMessages(buf *pooledChannelMessages) {
 	if buf == nil {
 		return
 	}
-	if cap(buf.msgs) > maxPooledChannelMessagesCap {
+	if cap(buf.msgs) > maxPooledChannelMessagesCap || cap(buf.resItems) > maxPooledChannelMessagesCap {
 		buf.msgs = nil
+		buf.resItems = nil
 		return
 	}
 	clear(buf.msgs)
 	buf.msgs = buf.msgs[:0]
+	clear(buf.resItems)
+	buf.resItems = buf.resItems[:0]
 	channelMessagesPool.Put(buf)
+}
+
+type channelBatchAppenderInto interface {
+	AppendChannelBatchInto(context.Context, channelruntime.AppendBatchRequest, []channelruntime.AppendBatchItemResult) (channelruntime.AppendBatchResult, error)
 }
 
 // ChannelAppendNode is the cluster append surface used by internal.
@@ -126,7 +140,7 @@ func (a *ChannelAppender) AppendBatchInto(ctx context.Context, req channelappend
 	} else {
 		msgs = toChannelMessagesInto(nil, req.Messages, req.PayloadsImmutable)
 	}
-	res, err := a.node.AppendChannelBatch(ctx, channelruntime.AppendBatchRequest{
+	channelReq := channelruntime.AppendBatchRequest{
 		ChannelID:                 channelruntime.ChannelID{ID: req.ChannelID.ID, Type: req.ChannelID.Type},
 		ExpectedChannelEpoch:      req.ExpectedEpoch,
 		ExpectedLeaderEpoch:       req.ExpectedLeaderEpoch,
@@ -139,7 +153,23 @@ func (a *ChannelAppender) AppendBatchInto(ctx context.Context, req channelappend
 		CommitMode:                toChannelCommitMode(req.CommitMode),
 		OmitResultPayload:         req.OmitResultPayload,
 		ServerAllocatedMessageIDs: req.ServerAllocatedMessageIDs,
-	})
+	}
+	var (
+		res channelruntime.AppendBatchResult
+		err error
+	)
+	if pooledMsgs != nil {
+		if into, ok := a.node.(channelBatchAppenderInto); ok {
+			res, err = into.AppendChannelBatchInto(ctx, channelReq, pooledMsgs.resItems[:0])
+			if err == nil && cap(res.Items) <= maxPooledChannelMessagesCap && cap(res.Items) > cap(pooledMsgs.resItems) {
+				pooledMsgs.resItems = res.Items
+			}
+		} else {
+			res, err = a.node.AppendChannelBatch(ctx, channelReq)
+		}
+	} else {
+		res, err = a.node.AppendChannelBatch(ctx, channelReq)
+	}
 	if err != nil {
 		// Retire pooledMsgs on error (e.g. caller context canceled while an
 		// admitted reactor append op may still read req.Messages asynchronously).
@@ -156,11 +186,12 @@ func (a *ChannelAppender) AppendBatchInto(ctx context.Context, req channelappend
 		}
 		return channelappend.AppendBatchResult{}, mappedErr
 	}
-	releaseChannelMessages(pooledMsgs)
 	if traceEnabled {
 		recordChannelAppendTrace(req, res.Items, nil, sendtrace.Elapsed(startedAt, time.Now()))
 	}
-	return fromChannelAppendResultInto(dst, res), nil
+	out := fromChannelAppendResultInto(dst, res)
+	releaseChannelMessages(pooledMsgs)
+	return out, nil
 }
 
 func (a *ChannelAppender) logAppendChannelBatchError(req channelappend.AppendBatchRequest, rawErr error, mappedErr error) {

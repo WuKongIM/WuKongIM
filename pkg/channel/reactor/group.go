@@ -165,6 +165,8 @@ func (g *Group) ReleaseFuture(f *Future) {
 	}
 	f.published = false
 	f.appendBatch = ch.AppendBatchResult{}
+	f.inlineAppendItem[0] = ch.AppendBatchItemResult{}
+	f.hasInlineAppendItem = false
 	f.err = nil
 	f.pull = nil
 	f.other = nil
@@ -431,12 +433,17 @@ func (g *Group) LookupCommittedMessage(ctx context.Context, id ch.ChannelID, mes
 	return result.LookupMessage, result.LookupFound, nil
 }
 
+// ReleasesWorkerResults advertises that Group ensures every delivered or
+// dropped worker.Result has Release() invoked once its payload is consumed.
+func (g *Group) ReleasesWorkerResults() {}
+
 // Complete routes a blocking worker result back to the owning reactor.
 func (g *Group) Complete(result worker.Result) {
 	delivered := false
 	defer func() {
 		if !delivered {
 			closeWorkerLoadedStore(result)
+			result.Release()
 		}
 	}()
 	if g == nil {

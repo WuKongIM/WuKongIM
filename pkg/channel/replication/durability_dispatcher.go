@@ -10,21 +10,29 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 )
 
-const maxPooledHedgeTimers = 64
+const maxPooledHedgeTimers = 256
 
 // hedgeTimer reuses one dispatcher-scoped AfterFunc timer across durable
 // quorum rounds without allocating a timer or callback closure per round.
 // Keeping timers scoped to batchingDurabilityDispatcher preserves
-// testing/synctest bubbles.
+// testing/synctest bubbles. A two-party fired/disarmed handshake under mu
+// guarantees ht returns to its pool exactly once even when fire() races or
+// completes before disarm().
 type hedgeTimer struct {
-	mu     sync.Mutex
-	t      *time.Timer
-	target *durableRound
+	mu       sync.Mutex
+	t        *time.Timer
+	target   *durableRound
+	pool     hedgeTimerProvider
+	fired    bool
+	disarmed bool
 }
 
-func (ht *hedgeTimer) arm(target *durableRound, d time.Duration) {
+func (ht *hedgeTimer) arm(target *durableRound, d time.Duration, pool hedgeTimerProvider) {
 	ht.mu.Lock()
 	ht.target = target
+	ht.pool = pool
+	ht.fired = false
+	ht.disarmed = false
 	if ht.t == nil {
 		ht.t = time.AfterFunc(d, ht.fire)
 	} else {
@@ -33,21 +41,58 @@ func (ht *hedgeTimer) arm(target *durableRound, d time.Duration) {
 	ht.mu.Unlock()
 }
 
+// disarm returns true iff it prevented fire() from running (so the caller now
+// owns and must release the round's hedge reference). When it returns false,
+// fire() owns (or already released) that reference.
 func (ht *hedgeTimer) disarm() bool {
 	ht.mu.Lock()
-	stopped := ht.t != nil && ht.t.Stop()
-	ht.target = nil
+	ht.disarmed = true
+	if ht.fired {
+		pool := ht.pool
+		ht.pool = nil
+		ht.mu.Unlock()
+		if pool != nil {
+			pool.releaseHedgeTimer(ht)
+		}
+		return false
+	}
+	if ht.t != nil && ht.t.Stop() {
+		ht.target = nil
+		pool := ht.pool
+		ht.pool = nil
+		ht.mu.Unlock()
+		if pool != nil {
+			pool.releaseHedgeTimer(ht)
+		}
+		return true
+	}
+	// Stop() returned false and fire() has not yet acquired mu; fire() will
+	// observe disarmed==true, release ht to pool, and release target's ref.
 	ht.mu.Unlock()
-	return stopped
+	return false
 }
 
 func (ht *hedgeTimer) fire() {
 	ht.mu.Lock()
+	ht.fired = true
 	target := ht.target
 	ht.target = nil
+	disarmed := ht.disarmed
+	var pool hedgeTimerProvider
+	if disarmed {
+		pool = ht.pool
+		ht.pool = nil
+	}
 	ht.mu.Unlock()
+	if pool != nil {
+		pool.releaseHedgeTimer(ht)
+	}
 	if target != nil {
-		target.onHedge()
+		if disarmed {
+			target.releaseRef()
+		} else {
+			target.onHedgeFromTimer()
+		}
 	}
 }
 
@@ -98,7 +143,7 @@ func (d *batchingDurabilityDispatcher) acquireHedgeTimer(delay time.Duration, ta
 	if ht == nil {
 		ht = &hedgeTimer{}
 	}
-	ht.arm(target, delay)
+	ht.arm(target, delay, d)
 	return ht
 }
 
@@ -155,6 +200,18 @@ func (d *batchingDurabilityDispatcher) submitReplicaDeferred(ctx context.Context
 type proposalPtrDurabilityDispatcher interface {
 	submitLocalRound(ctx context.Context, proposal *durableProposal, round *durableRound) error
 	submitReplicaRound(ctx context.Context, follower ch.NodeID, proposal *durableProposal, round *durableRound, mode roundWriteMode) error
+	canRecycleRound() bool
+}
+
+// canRecycleRound reports whether peer exchange synchronously encodes and does
+// not retain ReplicateRequest.Records pointers after completion, making pooled
+// durableRound reuse (and its inlineRecord backing) safe.
+func (d *batchingDurabilityDispatcher) canRecycleRound() bool {
+	if d == nil || d.peers == nil {
+		return false
+	}
+	_, nonRetainingLink := d.peers.cfg.Link.(peerExchangeIntoLink)
+	return nonRetainingLink
 }
 
 func (d *batchingDurabilityDispatcher) submitLocalRound(ctx context.Context, proposal *durableProposal, round *durableRound) error {

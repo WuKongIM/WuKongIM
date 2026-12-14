@@ -107,6 +107,11 @@ type ownerTimeoutPool struct {
 
 	ownerCanceledAtomic atomic.Bool
 
+	// ctxPool recycles clean, non-observed ownerTimeoutContext structs for
+	// audited synchronous callers via release(). Recycled structs carry no
+	// live timer, channel, or list pointers so testing/synctest bubbles stay isolated.
+	ctxPool sync.Pool
+
 	mu            sync.Mutex
 	ownerCanceled bool
 	closed        bool
@@ -181,9 +186,18 @@ func (p *ownerTimeoutPool) close() {
 func (p *ownerTimeoutPool) acquire(timeout time.Duration) *ownerTimeoutContext {
 	now := time.Now()
 	deadline := now.Add(timeout)
-	c := &ownerTimeoutContext{
-		pool:     p,
-		deadline: deadline,
+	var c *ownerTimeoutContext
+	if raw := p.ctxPool.Get(); raw != nil {
+		c = raw.(*ownerTimeoutContext)
+		c.pool = p
+		c.deadline = deadline
+		c.state.Store(ownerTimeoutActive)
+		c.armedState.Store(ownerTimeoutUnarmed)
+	} else {
+		c = &ownerTimeoutContext{
+			pool:     p,
+			deadline: deadline,
+		}
 	}
 	if p.ownerCanceledAtomic.Load() || p.ownerCtx.Err() != nil {
 		c.state.Store(ownerTimeoutCanceled)
@@ -412,6 +426,80 @@ func (c *ownerTimeoutContext) DetachCancelNotify() {
 
 func (c *ownerTimeoutContext) cancel() {
 	c.terminate(ownerTimeoutCanceled)
+}
+
+// release cancels c and returns it to p.ctxPool ONLY when the caller is an
+// audited synchronous non-retaining owner and c remained cleanly active with
+// no observed Done() channel, no leaked notify callback, a cleanly disarmed
+// (or unarmed) timer, and an uncanceled open pool. Any other state retires c
+// to GC so retained contexts remain permanently memory-safe.
+func (c *ownerTimeoutContext) release() {
+	if !c.state.CompareAndSwap(ownerTimeoutActive, ownerTimeoutCanceled) {
+		// Already expired or canceled; finish standard cleanup and retire to GC.
+		c.terminate(ownerTimeoutCanceled)
+		return
+	}
+	p := c.pool
+	if c.armedState.Load() == ownerTimeoutUnarmed {
+		if !p.ownerCanceledAtomic.Load() {
+			p.mu.Lock()
+			canRecycle := !p.closed && !p.ownerCanceled
+			p.mu.Unlock()
+			if canRecycle {
+				c.deadline = time.Time{}
+				c.state.Store(ownerTimeoutActive)
+				c.armedState.Store(ownerTimeoutUnarmed)
+				p.ctxPool.Put(c)
+			}
+		}
+		return
+	}
+	c.mu.Lock()
+	pt := c.timer
+	c.timer = nil
+	doneUsed := c.done != nil
+	notifyStillSet := c.notify != nil
+	notify := c.notify
+	c.notify = nil
+	if notify != nil {
+		notify()
+	}
+	if !c.closed && c.done != nil {
+		c.closed = true
+		close(c.done)
+	}
+	c.mu.Unlock()
+
+	timerStopped := true
+	if pt != nil {
+		timerStopped = pt.disarm()
+	}
+
+	var stopDroppedTimer bool
+	p.mu.Lock()
+	inListBefore := c.inList
+	p.detachLocked(c)
+	if pt != nil && timerStopped {
+		if !p.closed && len(p.timers) < p.maxTimers {
+			p.timers = append(p.timers, pt)
+		} else {
+			stopDroppedTimer = true
+		}
+	}
+	canRecycle := !doneUsed && !notifyStillSet && timerStopped &&
+		!p.closed && !p.ownerCanceled && (pt == nil || inListBefore)
+	p.mu.Unlock()
+
+	if stopDroppedTimer {
+		pt.stopForClose()
+	}
+	if canRecycle {
+		c.deadline = time.Time{}
+		c.closed = false
+		c.state.Store(ownerTimeoutActive)
+		c.armedState.Store(ownerTimeoutUnarmed)
+		p.ctxPool.Put(c)
+	}
 }
 
 func (c *ownerTimeoutContext) terminate(next uint32) {

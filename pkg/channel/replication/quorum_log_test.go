@@ -61,7 +61,8 @@ func TestQuorumLogReleaseDropsResidentCacheAndReloadsFromDurableStore(t *testing
 		t.Fatalf("Commit() error = %v", err)
 	}
 	state := log.channels[authority.Key]
-	if state == nil || len(state.retained) != 1 || state.retained[proposal.CommandID] != state.frontier.Manifest {
+	gotRetained, hasRetained := state.lookupRetained(proposal.CommandID)
+	if state == nil || state.retainedCount() != 1 || !hasRetained || gotRetained != state.frontier.Manifest {
 		t.Fatalf("resident retry cache = %+v, want one sealed manifest", state)
 	}
 	stale := authority.ID
@@ -72,7 +73,7 @@ func TestQuorumLogReleaseDropsResidentCacheAndReloadsFromDurableStore(t *testing
 	if log.Release(authority.Key, authority.ID) != true {
 		t.Fatal("Release(current authority) = false, want true")
 	}
-	if len(log.channels) != 0 || state.ready || state.pending != nil || state.retained != nil || state.order != nil || state.authority.ID != (AuthorityID{}) {
+	if len(log.channels) != 0 || state.ready || state.pending != nil || state.retainedIndex != nil || state.retainedRing != nil || state.authority.ID != (AuthorityID{}) {
 		t.Fatalf("released state still retains resident ownership: channels=%d state=%+v", len(log.channels), state)
 	}
 

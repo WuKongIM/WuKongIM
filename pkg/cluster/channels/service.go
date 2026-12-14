@@ -72,6 +72,10 @@ type runtimeAppendBatchWithKey interface {
 	AppendBatchWithKey(context.Context, ch.ChannelKey, ch.AppendBatchRequest) (ch.AppendBatchResult, error)
 }
 
+type runtimeAppendBatchInto interface {
+	AppendBatchInto(context.Context, ch.ChannelKey, ch.AppendBatchRequest, []ch.AppendBatchItemResult) (ch.AppendBatchResult, error)
+}
+
 // runtimeHWExpectation fences one local runtime HW observation to the
 // authoritative metadata used to route the read.
 type runtimeHWExpectation struct {
@@ -472,6 +476,12 @@ func (s *Service) Append(ctx context.Context, req ch.AppendRequest) (ch.AppendRe
 
 // AppendBatch appends messages to one channel.
 func (s *Service) AppendBatch(ctx context.Context, req ch.AppendBatchRequest) (ch.AppendBatchResult, error) {
+	return s.AppendBatchInto(ctx, req, nil)
+}
+
+// AppendBatchInto appends messages to one channel, reusing dst for single-item
+// completions when the underlying runtime supports AppendBatchInto.
+func (s *Service) AppendBatchInto(ctx context.Context, req ch.AppendBatchRequest, dst []ch.AppendBatchItemResult) (ch.AppendBatchResult, error) {
 	if req.ExpectedRouteGeneration != 0 {
 		if ctx == nil {
 			ctx = context.Background()
@@ -488,16 +498,16 @@ func (s *Service) AppendBatch(ctx context.Context, req ch.AppendBatchRequest) (c
 		if err != nil {
 			return ch.AppendBatchResult{}, err
 		}
-		return s.appendBatchWithMeta(ctx, req, meta, true)
+		return s.appendBatchWithMetaInto(ctx, req, meta, true, dst)
 	}
-	res, err, usedMeta, usedCache := s.appendBatchOnce(ctx, req)
+	res, err, usedMeta, usedCache := s.appendBatchOnceInto(ctx, req, dst)
 	if err == nil || !usedCache || !retryableMetaCacheError(err) {
 		return res, err
 	}
 	if s.metaCache.invalidateUsedMeta(req.ChannelID, usedMeta) {
 		s.observeMetaCache("invalidate")
 	}
-	return s.appendBatchFresh(ctx, req)
+	return s.appendBatchFreshInto(ctx, req, dst)
 }
 
 // ResolveAppendAuthority resolves the current append authority using append metadata admission.
@@ -2091,6 +2101,10 @@ func (s *Service) appendWithMeta(ctx context.Context, req ch.AppendRequest, meta
 }
 
 func (s *Service) appendBatchOnce(ctx context.Context, req ch.AppendBatchRequest) (ch.AppendBatchResult, error, ch.Meta, bool) {
+	return s.appendBatchOnceInto(ctx, req, nil)
+}
+
+func (s *Service) appendBatchOnceInto(ctx context.Context, req ch.AppendBatchRequest, dst []ch.AppendBatchItemResult) (ch.AppendBatchResult, error, ch.Meta, bool) {
 	started := time.Now()
 	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelMetaResolve)
 	meta, ok, usedCache, err := s.resolveAppendMetaCachedReadOnly(ctx, req.ChannelID)
@@ -2101,11 +2115,15 @@ func (s *Service) appendBatchOnce(ctx context.Context, req ch.AppendBatchRequest
 	if err != nil {
 		return ch.AppendBatchResult{}, err, meta, usedCache
 	}
-	res, err := s.appendBatchWithMeta(ctx, req, meta, ok)
+	res, err := s.appendBatchWithMetaInto(ctx, req, meta, ok, dst)
 	return res, err, meta, usedCache
 }
 
 func (s *Service) appendBatchFresh(ctx context.Context, req ch.AppendBatchRequest) (ch.AppendBatchResult, error) {
+	return s.appendBatchFreshInto(ctx, req, nil)
+}
+
+func (s *Service) appendBatchFreshInto(ctx context.Context, req ch.AppendBatchRequest, dst []ch.AppendBatchItemResult) (ch.AppendBatchResult, error) {
 	started := time.Now()
 	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelMetaResolve)
 	meta, ok, err := s.resolveAppendMetaFresh(ctx, req.ChannelID)
@@ -2116,10 +2134,14 @@ func (s *Service) appendBatchFresh(ctx context.Context, req ch.AppendBatchReques
 	if err != nil {
 		return ch.AppendBatchResult{}, err
 	}
-	return s.appendBatchWithMeta(ctx, req, meta, ok)
+	return s.appendBatchWithMetaInto(ctx, req, meta, ok, dst)
 }
 
 func (s *Service) appendBatchWithMeta(ctx context.Context, req ch.AppendBatchRequest, meta ch.Meta, ok bool) (ch.AppendBatchResult, error) {
+	return s.appendBatchWithMetaInto(ctx, req, meta, ok, nil)
+}
+
+func (s *Service) appendBatchWithMetaInto(ctx context.Context, req ch.AppendBatchRequest, meta ch.Meta, ok bool, dst []ch.AppendBatchItemResult) (ch.AppendBatchResult, error) {
 	if ok {
 		appendable := cacheableAppendMeta(req.ChannelID, meta)
 		if meta.Leader != 0 && meta.Leader != s.localNode {
@@ -2164,7 +2186,13 @@ func (s *Service) appendBatchWithMeta(ctx context.Context, req ch.AppendBatchReq
 		res ch.AppendBatchResult
 		err error
 	)
-	if ok && req.ChannelKey == "" && meta.Key != "" {
+	if into, intoOK := s.runtime.(runtimeAppendBatchInto); intoOK {
+		var keyHint ch.ChannelKey
+		if ok {
+			keyHint = meta.Key
+		}
+		res, err = into.AppendBatchInto(ctx, keyHint, req, dst)
+	} else if ok && req.ChannelKey == "" && meta.Key != "" {
 		if keyed, keyedOK := s.runtime.(runtimeAppendBatchWithKey); keyedOK {
 			res, err = keyed.AppendBatchWithKey(ctx, meta.Key, req)
 		} else {
@@ -2279,19 +2307,22 @@ func (s *Service) applyRuntimeMetaWith(ctx context.Context, meta ch.Meta, author
 	if s == nil || s.runtime == nil {
 		return ch.ErrNotReady
 	}
-	apply := s.runtime.ApplyMeta
+	var applier runtimeMetaContextApplier
 	if bounded {
-		applier, ok := s.runtime.(runtimeMetaContextApplier)
+		var ok bool
+		applier, ok = s.runtime.(runtimeMetaContextApplier)
 		if !ok {
 			return ch.ErrInvalidConfig
 		}
-		apply = func(meta ch.Meta) error { return applier.ApplyMetaContext(ctx, meta) }
 	}
 	if meta.Key == "" {
 		meta.Key = ch.ChannelKeyForID(meta.ID)
 	}
 	if !validAppendMetaIdentity(meta.ID, meta) {
-		return apply(meta)
+		if bounded {
+			return applier.ApplyMetaContext(ctx, meta)
+		}
+		return s.runtime.ApplyMeta(meta)
 	}
 	shard := &s.metaApplyLocks[channelMetaApplyLockIndex(meta.ID)]
 	if !shard.acquire(ctx, meta.ID, bounded, wait) {
@@ -2320,8 +2351,14 @@ func (s *Service) applyRuntimeMetaWith(ctx context.Context, meta ch.Meta, author
 	if !ok {
 		return ch.ErrStaleMeta
 	}
-	if err := apply(selected); err != nil {
-		return err
+	var applyErr error
+	if bounded {
+		applyErr = applier.ApplyMetaContext(ctx, selected)
+	} else {
+		applyErr = s.runtime.ApplyMeta(selected)
+	}
+	if applyErr != nil {
+		return applyErr
 	}
 	if authoritative {
 		// Keep the original authoritative candidate as provenance. A retained

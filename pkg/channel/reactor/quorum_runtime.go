@@ -23,18 +23,79 @@ func (r *Reactor) quorumInstallRequired(rc *runtimeChannel) bool {
 	return rc != nil && r.requiresQuorumInstall(rc.state)
 }
 
+var smallQuorumKeyPrefixes = [...]string{
+	"0:", "1:", "2:", "3:", "4:", "5:", "6:", "7:",
+	"8:", "9:", "10:", "11:", "12:", "13:", "14:", "15:",
+	"16:", "17:", "18:", "19:", "20:", "21:", "22:", "23:",
+	"24:", "25:", "26:", "27:", "28:", "29:", "30:", "31:",
+}
+
+func channelKeyMatchesID(key ch.ChannelKey, id ch.ChannelID) bool {
+	if int(id.Type) < len(smallQuorumKeyPrefixes) {
+		prefix := smallQuorumKeyPrefixes[id.Type]
+		s := string(key)
+		return len(s) == len(prefix)+len(id.ID) && s[:len(prefix)] == prefix && s[len(prefix):] == id.ID
+	}
+	return key == ch.ChannelKeyForID(id)
+}
+
+// metaMatchesQuorumAuthority checks without heap allocation whether meta
+// derives the exact same validated authority as auth. Because auth was already
+// validated by quorumAuthorityFromMeta when installed, an exact match proves
+// meta is valid and unchanged without cloning meta.ISR or allocating a seen map.
+func metaMatchesQuorumAuthority(meta ch.Meta, auth replication.Authority) bool {
+	if auth.ID == (replication.AuthorityID{}) || auth.Key == "" || auth.ChannelID.ID == "" ||
+		auth.Leader == 0 || auth.WriteQuorum <= 0 || len(auth.Voters) == 0 {
+		return false
+	}
+	if meta.Key != "" {
+		if meta.Key != auth.Key {
+			return false
+		}
+	} else if !channelKeyMatchesID(auth.Key, meta.ID) {
+		return false
+	}
+	if meta.ID != auth.ChannelID ||
+		meta.Epoch != auth.ID.ChannelEpoch ||
+		meta.LeaderEpoch != auth.ID.LeaderTerm ||
+		meta.RouteGeneration != auth.ID.FenceVersion ||
+		meta.Leader != auth.Leader ||
+		meta.MinISR != auth.WriteQuorum ||
+		meta.WriteFence != auth.WriteFence ||
+		!slices.Equal(meta.ISR, auth.Voters) {
+		return false
+	}
+	learnerIdx := 0
+	for _, replica := range meta.Replicas {
+		if slices.Contains(meta.ISR, replica) {
+			continue
+		}
+		if learnerIdx >= len(auth.Learners) || auth.Learners[learnerIdx] != replica {
+			return false
+		}
+		learnerIdx++
+	}
+	return learnerIdx == len(auth.Learners)
+}
+
 func (r *Reactor) quorumMetaWouldFence(rc *runtimeChannel, meta ch.Meta) bool {
 	if r == nil || r.cfg.QuorumLog == nil || rc == nil || rc.state == nil || meta.Leader != r.cfg.LocalNode {
 		return false
 	}
-	authority, err := quorumAuthorityFromMeta(meta)
-	if err != nil {
+	if rc.quorumInstall != nil {
+		if metaMatchesQuorumAuthority(meta, rc.quorumInstall.authority) {
+			return false
+		}
 		return true
 	}
-	if rc.quorumInstall != nil {
-		return !sameQuorumAuthority(rc.quorumInstall.authority, authority)
+	if rc.quorumAuthority.ID != (replication.AuthorityID{}) {
+		if metaMatchesQuorumAuthority(meta, rc.quorumAuthority) {
+			return false
+		}
+		return true
 	}
-	return rc.quorumAuthority.ID != (replication.AuthorityID{}) && !sameQuorumAuthority(rc.quorumAuthority, authority)
+	_, err := quorumAuthorityFromMeta(meta)
+	return err != nil
 }
 
 func quorumAuthorityFromMeta(meta ch.Meta) (replication.Authority, error) {
@@ -85,6 +146,16 @@ func (r *Reactor) startQuorumInstall(rc *runtimeChannel, meta ch.Meta, futures [
 		return ch.ErrInvalidConfig
 	}
 	rc.quorumReadReady = false
+	if rc.quorumInstall != nil && metaMatchesQuorumAuthority(meta, rc.quorumInstall.authority) {
+		rc.quorumInstall.futures = append(rc.quorumInstall.futures, futures...)
+		return nil
+	}
+	if rc.quorumInstall == nil && metaMatchesQuorumAuthority(meta, rc.quorumAuthority) {
+		rc.quorumReadReady = true
+		rc.state.CommitReady = !rc.quorumAuthority.WriteFence.Set()
+		r.completeFutures(futures, nil)
+		return nil
+	}
 	authority, err := quorumAuthorityFromMeta(meta)
 	if err != nil {
 		return err

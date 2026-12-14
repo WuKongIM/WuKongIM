@@ -480,6 +480,9 @@ func (p *Pool) completeQueuedClosed(queued queuedTask, err error) {
 	if queued.task.Kind == TaskStoreClose && queued.task.StoreClose != nil {
 		_ = queued.task.StoreClose.finalize()
 	}
+	if queued.task.Kind == TaskQuorumCommit && queued.task.QuorumCommit != nil {
+		ReleaseQuorumCommitTask(queued.task.QuorumCommit)
+	}
 	if p.sink == nil {
 		return
 	}

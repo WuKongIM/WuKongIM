@@ -237,12 +237,18 @@ func (s *ChannelState) ApplyAppendStored(res AppendStoredResult) Decision {
 // ApplyQuorumCommitted publishes one exact quorum-durable range and completes
 // every covered waiter without entering the displaced Pull/AckOffset path.
 func (s *ChannelState) ApplyQuorumCommitted(res QuorumCommittedResult) Decision {
-	return s.ApplyQuorumCommittedInto(res, nil)
+	return s.applyQuorumCommittedInto(res, nil, false)
 }
 
 // ApplyQuorumCommittedInto behaves identically to ApplyQuorumCommitted while
-// reusing repliesDst when its capacity fits the resulting replies slice.
+// reusing repliesDst when its capacity fits the resulting replies slice and
+// carrying single-record replies inline on Reply.Append to avoid per-commit
+// single-element slice allocations.
 func (s *ChannelState) ApplyQuorumCommittedInto(res QuorumCommittedResult, repliesDst []Reply) Decision {
+	return s.applyQuorumCommittedInto(res, repliesDst, true)
+}
+
+func (s *ChannelState) applyQuorumCommittedInto(res QuorumCommittedResult, repliesDst []Reply, inlineSingle bool) Decision {
 	if !s.matchesInflightFence(res.Fence) {
 		return Decision{}
 	}
@@ -262,7 +268,7 @@ func (s *ChannelState) ApplyQuorumCommittedInto(res QuorumCommittedResult, repli
 	progress.Match = maxUint64(progress.Match, res.Last)
 	s.Progress[s.LocalNode] = progress
 	s.InflightAppend = nil
-	return s.completeAppendWaitersInto(inflight.WaiterOpIDs, repliesDst)
+	return s.completeAppendWaitersInto(inflight.WaiterOpIDs, repliesDst, inlineSingle)
 }
 
 // ApplyFollowerAck updates leader-side follower match progress.
@@ -374,10 +380,10 @@ func assignStoredRecordMetadata(target, source []ch.Record) {
 }
 
 func (s *ChannelState) completeAppendWaiters(order []ch.OpID) Decision {
-	return s.completeAppendWaitersInto(order, nil)
+	return s.completeAppendWaitersInto(order, nil, false)
 }
 
-func (s *ChannelState) completeAppendWaitersInto(order []ch.OpID, repliesDst []Reply) Decision {
+func (s *ChannelState) completeAppendWaitersInto(order []ch.OpID, repliesDst []Reply, inlineSingle bool) Decision {
 	if len(s.PendingAppends) == 0 {
 		return Decision{}
 	}
@@ -408,10 +414,19 @@ func (s *ChannelState) completeAppendWaitersInto(order []ch.OpID, repliesDst []R
 		if waiter.CommitMode == ch.CommitModeQuorum && s.HW < waiter.Target {
 			continue
 		}
-		items := appendItemsForRecords(s.ID, waiter.Records, waiter.OmitResultPayload)
-		reply := Reply{Kind: ReplyKindAppend, OpID: opID, AppendItems: items}
-		if len(items) > 0 {
-			reply.Append = items[0]
+		var reply Reply
+		if inlineSingle && len(waiter.Records) == 1 {
+			reply = Reply{
+				Kind:   ReplyKindAppend,
+				OpID:   opID,
+				Append: appendItemForRecord(s.ID, waiter.Records[0], waiter.OmitResultPayload),
+			}
+		} else {
+			items := appendItemsForRecords(s.ID, waiter.Records, waiter.OmitResultPayload)
+			reply = Reply{Kind: ReplyKindAppend, OpID: opID, AppendItems: items}
+			if len(items) > 0 {
+				reply.Append = items[0]
+			}
 		}
 		replies = append(replies, reply)
 		delete(s.PendingAppends, opID)
@@ -499,26 +514,30 @@ func (s *ChannelState) removePendingAppendOrder(opIDs []ch.OpID) {
 	s.PendingAppendOrder = kept
 }
 
+func appendItemForRecord(id ch.ChannelID, record ch.Record, omitPayload bool) ch.AppendBatchItemResult {
+	msg := ch.Message{
+		MessageID:         record.ID,
+		MessageSeq:        record.Index,
+		ChannelID:         id.ID,
+		ChannelType:       id.Type,
+		FromUID:           record.FromUID,
+		ClientMsgNo:       record.ClientMsgNo,
+		ServerTimestampMS: record.ServerTimestampMS,
+		SyncOnce:          record.SyncOnce,
+		RedDot:            record.RedDot,
+		Expire:            record.Expire,
+	}
+	if !omitPayload {
+		msg.Payload = cloneBytes(record.Payload)
+		msg.PublicationMetadata = cloneBytes(record.PublicationMetadata)
+	}
+	return ch.AppendBatchItemResult{MessageID: record.ID, MessageSeq: record.Index, Message: msg}
+}
+
 func appendItemsForRecords(id ch.ChannelID, records []ch.Record, omitPayload bool) []ch.AppendBatchItemResult {
 	items := make([]ch.AppendBatchItemResult, len(records))
 	for i, record := range records {
-		msg := ch.Message{
-			MessageID:         record.ID,
-			MessageSeq:        record.Index,
-			ChannelID:         id.ID,
-			ChannelType:       id.Type,
-			FromUID:           record.FromUID,
-			ClientMsgNo:       record.ClientMsgNo,
-			ServerTimestampMS: record.ServerTimestampMS,
-			SyncOnce:          record.SyncOnce,
-			RedDot:            record.RedDot,
-			Expire:            record.Expire,
-		}
-		if !omitPayload {
-			msg.Payload = cloneBytes(record.Payload)
-			msg.PublicationMetadata = cloneBytes(record.PublicationMetadata)
-		}
-		items[i] = ch.AppendBatchItemResult{MessageID: record.ID, MessageSeq: record.Index, Message: msg}
+		items[i] = appendItemForRecord(id, record, omitPayload)
 	}
 	return items
 }
