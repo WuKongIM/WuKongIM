@@ -211,3 +211,23 @@ h1 span::after { content: ""; position: absolute; z-index: -1; background: #ffdf
   .swarm-card { grid-template-columns: 1fr; }
   .swarm-preview { min-height: 236px; border-right: 0; border-bottom: 1px solid #e1e7dc; padding: 24px 22px; }
 }
+.multidevice-card, .webhook-card { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; }
+.multidevice-preview { height: 100%; min-height: 250px; background: #e9eef3; border-bottom: 0; border-right: 1px solid #e1e7dc; padding: 28px 32px; display: flex; align-items: center; }
+.webhook-preview { height: 100%; min-height: 250px; background: #f1ede7; border-bottom: 0; border-right: 1px solid #e1e7dc; padding: 28px 32px; display: flex; align-items: center; }
+.mini-md-stage, .mini-wh-stage { width: 100%; min-height: 186px; padding: 14px; background: #fff; border: 1px solid #d7e0e5; border-radius: 12px; box-shadow: 0 12px 28px #18332912; display: flex; flex-direction: column; justify-content: space-between; gap: 10px; }
+.mini-md-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.md-chip { padding: 7px 8px; border-radius: 8px; font-size: 8.5px; font-weight: 600; background: #f2f5f0; color: #364438; border: 1px solid #dde4da; }
+.md-chip.online { background: #e4f3ec; color: #165941; border-color: #b4dcc9; }
+.md-chip.slave { background: #eaf0fd; color: #1e4ca3; border-color: #c2d4f8; }
+.md-chip.kicked { background: #fdeceb; color: #b72f25; border-color: #f3c1bd; }
+.mini-md-footer, .mini-wh-footer { font-size: 8px; padding: 6px 8px; border-radius: 6px; background: #f4f6f1; color: #546251; font-weight: 600; }
+.mini-wh-rows { display: flex; flex-direction: column; gap: 6px; }
+.wh-row { display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 7px; font-size: 8.5px; background: #f6f7f3; border: 1px solid #e2e6dc; }
+.wh-row b { font-size: 8px; padding: 2px 5px; border-radius: 4px; flex-shrink: 0; }
+.wh-row.rewrite b { background: #fef4e5; color: #b4690e; }
+.wh-row.reject b { background: #fdeceb; color: #b72f25; }
+.wh-row.offline b { background: #eaf0fd; color: #1e4ca3; }
+@media (max-width: 680px) {
+  .multidevice-card, .webhook-card { grid-template-columns: 1fr; }
+  .multidevice-preview, .webhook-preview { min-height: 236px; border-right: 0; border-bottom: 1px solid #e1e7dc; padding: 24px 22px; }
+}

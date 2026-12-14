@@ -252,7 +252,7 @@ follow its authorization, retry, and monitoring contracts.
 | `docker/` | Development clusters, simulation, and observability configurations. |
 | `web/` | Manager React/Vite source. |
 | `demo/` | One-command loopback Demo launcher and process-level acceptance. |
-| `demo/shared/` | Shared catalog navigation and link styles for the seven Demo frontends. |
+| `demo/shared/` | Shared catalog navigation and link styles for the nine Demo frontends. |
 | `demo/chatdemo/` | Embedded chat demo Vue/Vite source. |
 | `demo/home/` | Dependency-free Demo catalog, embedded bundle build and loopback preview. |
 | `demo/agentdemo/` | Task assistant UI, bounded tool-calling backend and process-level acceptance. |
@@ -261,4 +261,6 @@ follow its authorization, retry, and monitoring contracts.
 | `demo/mqttdemo/` | Embedded smart-store UI, browser MQTT WebSocket clients, provisioning backend, and browser acceptance. |
 | `demo/livedemo/` | Embedded live-room UI, browser transient SDK interactions, loopback moderation backend, and browser acceptance. |
 | `demo/swarmdemo/` | Embedded Multi-Agent Swarm UI (`ChannelTypeAgentGroup = 12`), real multi-agent JSON-RPC WebSocket orchestrator backend, and process-level acceptance. |
+| `demo/multidevicedemo/` | Embedded Multi-Device Sync & Kick UI, per-device provisioning & session-control backend, and process-level acceptance. |
+| `demo/webhookdemo/` | Embedded Webhook Moderation & Offline Push UI, HMAC-verified `msg.before_send`/`msg.notify`/`msg.offline`/`user.session.status` backend, and process-level acceptance. |
 | `resources/` | Repository resources used by product and tooling. |

@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import {resolve, join} from 'node:path';
 
@@ -31,10 +32,11 @@ try {
   config.public_url = url.origin;
   const origin = url.origin, ws = origin.replace(/^http/,'ws');
   const product = config.service_prefix+'-product', business = config.service_prefix+'-business', proxy = config.service_prefix+'-proxy';
+  const webhookSecret = createHash('sha256').update('wk-demo-loopback-webhook:' + config.source_revision).digest('hex').slice(0, 32);
   const common = {restart:'unless-stopped',security_opt:['no-new-privileges:true'],cap_drop:['ALL'],logging:{driver:'json-file',options:{'max-size':'5m','max-file':'2'}}};
   const compose = {name:config.project_name,services:{
     [product]:{...common,image:config.product_image,cpus:2,mem_limit:'1g',pids_limit:256,environment:{GOMAXPROCS:'2'},volumes:['./wukongim.toml:/etc/wukongim/wukongim.toml:ro','./data:/var/lib/wukongim'],networks:{default:{aliases:[product]}}},
-    [business]:{...common,image:config.node_image,user:'1000:1000',cpus:1,mem_limit:'768m',pids_limit:128,read_only:true,tmpfs:['/tmp:size=64m,mode=1777'],network_mode:'service:'+product,depends_on:{[product]:{condition:'service_healthy'}},working_dir:'/workspace',volumes:['./source:/workspace:ro','./business-runner.mjs:/business-runner.mjs:ro'],command:['node','/business-runner.mjs'],environment:{WK_DEMO_API_URL:origin,WK_DEMO_MQTT_WS_URL:ws+'/mqtt'}},
+    [business]:{...common,image:config.node_image,user:'1000:1000',cpus:1,mem_limit:'1g',pids_limit:192,read_only:true,tmpfs:['/tmp:size=64m,mode=1777'],network_mode:'service:'+product,depends_on:{[product]:{condition:'service_healthy'}},working_dir:'/workspace',volumes:['./source:/workspace:ro','./business-runner.mjs:/business-runner.mjs:ro'],command:['node','/business-runner.mjs'],environment:{WK_DEMO_API_URL:origin,WK_DEMO_MQTT_WS_URL:ws+'/mqtt',WK_DEMO_WEBHOOK_SECRET:webhookSecret}},
     [proxy]:{...common,image:config.proxy_image,user:'101:101',cpus:0.25,mem_limit:'64m',pids_limit:64,read_only:true,tmpfs:['/var/cache/nginx:size=16m,mode=1777','/var/run:size=1m,mode=1777','/tmp:size=8m,mode=1777'],network_mode:'service:'+product,depends_on:{[business]:{condition:'service_started'}},volumes:['./frontdoor.conf:/etc/nginx/conf.d/default.conf:ro','./source/internal/access/api/demoui/homedist:/srv/demos:ro']},
   },networks:{default:{external:true,name:config.network}}};
   if(config.chat_ui_revision) compose.services[proxy].volumes.push('./chat-ui:/srv/demo:ro');
@@ -64,6 +66,24 @@ enable = true
 listen_addr = "127.0.0.1:1883"
 namespace = "${config.mqtt_namespace}"
 max_connections = 256
+[webhook]
+http_addr = "http://127.0.0.1:5183/webhookdemo/hook"
+secret = "${webhookSecret}"
+focus_events = ["msg.notify", "msg.offline", "user.session.status"]
+queue_size = 1024
+workers = 8
+msg_notify_batch_max_wait = "100ms"
+online_status_batch_max_wait = "150ms"
+request_timeout = "3s"
+retry_max_attempts = 2
+[webhook.before_send]
+enabled = true
+http_addr = "http://127.0.0.1:5183/webhookdemo/before-send"
+secret = "${webhookSecret}"
+timeout = "500ms"
+on_timeout = "allow"
+on_error = "allow"
+max_in_flight = 128
 [plugin]
 enable = false
 [log]
@@ -135,7 +155,11 @@ server {
   try_files $uri $uri/ =404;
  }
 `;
-  for(const [name,port] of [['stream',5175],['support',5177],['agent',5178],['mqtt',5179],['live',5180],['swarm',5181]]) {
+  front += ` # Keep internal WuKongIM webhook callback endpoints loopback-only; block external ingress.
+ location = /webhookdemo/before-send { return 403; }
+ location = /webhookdemo/hook { return 403; }
+`;
+  for(const [name,port] of [['stream',5175],['support',5177],['agent',5178],['mqtt',5179],['live',5180],['swarm',5181],['multidevice',5182],['webhook',5183]]) {
     if(name==='stream' && config.stream_ui_revision) continue;
     front += ` location /${name}demo/ {
   if ($demo_origin_allowed = 0) { return 403; }

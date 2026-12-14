@@ -15,6 +15,8 @@ const destinations = new Map([
   ['/mqttdemo/', process.env.WK_DEMO_MQTT_URL || 'http://127.0.0.1:5179/mqttdemo/'],
   ['/livedemo/', process.env.WK_DEMO_LIVE_URL || 'http://127.0.0.1:5180/livedemo/'],
   ['/swarmdemo/', process.env.WK_DEMO_SWARM_URL || 'http://127.0.0.1:5181/swarmdemo/'],
+  ['/multidevicedemo/', process.env.WK_DEMO_MULTIDEVICE_URL || 'http://127.0.0.1:5182/multidevicedemo/'],
+  ['/webhookdemo/', process.env.WK_DEMO_WEBHOOK_URL || 'http://127.0.0.1:5183/webhookdemo/'],
 ]);
 for (const [path, value] of destinations) {
   const url = new URL(value);

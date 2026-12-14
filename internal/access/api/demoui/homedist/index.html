@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="体验 WuKongIM 的七个 Demo：即时聊天、流式回复、在线客服、Agent 任务助手、MQTT 智能门店、直播弹幕与 Multi-Agent 群聊协作。">
+  <meta name="description" content="体验 WuKongIM 的九个 Demo：即时聊天、流式回复、在线客服、Agent 任务助手、MQTT 智能门店、直播弹幕、Multi-Agent 群聊协作、多端协同与互踢、Webhook 风控与离线推送。">
   <meta name="theme-color" content="#f8f9f5">
   <title>WuKongIM Demo · 从消息到任务</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23ffda70'/%3E%3Ctext x='20' y='29' text-anchor='middle' font-family='sans-serif' font-size='27' font-weight='700'%3EW%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/demos/assets/home-62c9a132da55.css">
+  <link rel="stylesheet" href="/demos/assets/home-cadc8b43476c.css">
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -18,6 +18,8 @@
     <symbol id="mqtt-icon" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M5 10h14M8 5v2M8 13v3M8 22v1M16 22v1"/></symbol>
     <symbol id="live-icon" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="3"/><path d="m10 8 5 3-5 3ZM8 22h8M12 18v4"/></symbol>
     <symbol id="swarm-icon" viewBox="0 0 24 24"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="M10.4 7.5 6.6 15.5M13.6 7.5l3.8 8M8 18h8"/></symbol>
+    <symbol id="multidevice-icon" viewBox="0 0 24 24"><rect x="2" y="4" width="13" height="10" rx="2"/><path d="M5 18h7M8.5 14v4"/><rect x="16" y="7" width="6" height="12" rx="1.5"/><path d="M18.5 16h1"/></symbol>
+    <symbol id="webhook-icon" viewBox="0 0 24 24"><path d="M12 3 4 7v5c0 5 3.4 8.4 8 9.5 4.6-1.1 8-4.5 8-9.5V7l-8-4Z"/><path d="m9 12 2 2 4-4"/></symbol>
     <symbol id="arrow-icon" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></symbol>
     <symbol id="check-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
   </svg>
@@ -48,7 +50,7 @@
       </div>
     </section>
     <section id="demos" aria-labelledby="demos-title">
-      <div class="section-heading"><h2 id="demos-title">找到你的场景 <span>7 个 Demo</span></h2><p>连接用户、智能助手、多 Agent 协作、设备与现场。</p></div>
+      <div class="section-heading"><h2 id="demos-title">找到你的场景 <span>9 个 Demo</span></h2><p>连接用户、智能助手、多 Agent 协作、设备、现场与企业风控。</p></div>
       <div class="demo-grid">
         <a class="demo-card chat-card" data-demo="chat" href="/demo/" aria-labelledby="chat-title" aria-describedby="chat-description">
           <div class="card-preview chat-preview" aria-hidden="true">
@@ -153,9 +155,52 @@
             <div class="card-action"><span>进入 Swarm Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
+        <a class="demo-card multidevice-card" data-demo="multidevice" href="/multidevicedemo/" aria-labelledby="multidevice-title" aria-describedby="multidevice-description">
+          <div class="card-preview multidevice-preview" aria-hidden="true">
+            <div class="mini-md-stage">
+              <div class="mini-topline"><strong>同一账号 · 三端同时用</strong><span><i></i>实时同步</span></div>
+              <div class="mini-md-grid">
+                <span class="md-chip kicked">旧手机 · 已被新手机挤下线</span>
+                <span class="md-chip online">新手机 · 已接管在线</span>
+                <span class="md-chip online">电脑端 · 正常收发</span>
+                <span class="md-chip slave">网页端 · 双标签共存</span>
+              </div>
+              <div class="mini-md-footer">手机顶号互踢 · 远程踢设备 · 一端已读全端清零</div>
+            </div>
+            <span class="preview-badge"><svg><use href="#multidevice-icon"/></svg>多端同步 × 顶号互踢</span>
+          </div>
+          <div class="card-content">
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#multidevice-icon"/></svg></span><span class="card-kicker">08 / MULTI-DEVICE</span></div>
+            <h3 id="multidevice-title">多端同步与互踢</h3>
+            <p id="multidevice-description">手机、电脑、网页同时登录一个账号：发消息实时同步，换新手机立刻顶掉旧手机。</p>
+            <ul class="features"><li>三端消息同步</li><li>换新手机顶号</li><li>远程踢下线 / 禁言</li></ul>
+            <div class="card-action"><span>进入多端 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+          </div>
+        </a>
+        <a class="demo-card webhook-card" data-demo="webhook" href="/webhookdemo/" aria-labelledby="webhook-title" aria-describedby="webhook-description">
+          <div class="card-preview webhook-preview" aria-hidden="true">
+            <div class="mini-wh-stage">
+              <div class="mini-topline"><strong>消息自动安检门</strong><span><i></i>实时拦截与通知</span></div>
+              <div class="mini-wh-rows">
+                <div class="wh-row rewrite"><b>自动打码</b><span>13812345678 → 138****5678</span></div>
+                <div class="wh-row reject"><b>违禁拦截</b><span>命中违禁词，当场拒发不存档</span></div>
+                <div class="wh-row offline"><b>离线推送</b><span>对方锁屏时自动弹手机通知</span></div>
+              </div>
+              <div class="mini-wh-footer">发消息 → 过安检门 → 收消息（支持自定义过滤词）</div>
+            </div>
+            <span class="preview-badge"><svg><use href="#webhook-icon"/></svg>内容审核 × 离线推送</span>
+          </div>
+          <div class="card-content">
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#webhook-icon"/></svg></span><span class="card-kicker">09 / WEBHOOK</span></div>
+            <h3 id="webhook-title">内容审核与离线推送</h3>
+            <p id="webhook-description">亲眼看到发出的消息如何过「自动安检门」：手机号自动打码、违禁词拦截、离线弹手机通知。</p>
+            <ul class="features"><li>手机号自动打码</li><li>违禁词当场拦截</li><li>离线锁屏通知</li></ul>
+            <div class="card-action"><span>进入审核 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+          </div>
+        </a>
       </div>
     </section>
-    <section class="developer-note" aria-label="开发者提示"><div class="developer-icon">&lt;/&gt;</div><div><h2>从体验，走向你的产品。</h2><p>七个场景的接入代码，都在 <code>demo/</code> 目录中。</p></div><a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener">查看项目源码 <svg><use href="#arrow-icon"/></svg></a></section>
+    <section class="developer-note" aria-label="开发者提示"><div class="developer-icon">&lt;/&gt;</div><div><h2>从体验，走向你的产品。</h2><p>九个场景的接入代码，都在 <code>demo/</code> 目录中。</p></div><a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener">查看项目源码 <svg><use href="#arrow-icon"/></svg></a></section>
   </main>
   <footer class="site-footer page-width"><span><span class="footer-logo">W</span>WuKongIM · 消息连接一切</span><a href="#demos">选择一个 Demo，开始体验 ↑</a></footer>
 </body>

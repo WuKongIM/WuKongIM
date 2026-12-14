@@ -2,7 +2,7 @@ package demoui
 
 import "embed"
 
-// embeddedHomeDist contains the read-only catalog for all seven Demo scenarios.
+// embeddedHomeDist contains the read-only catalog for all nine Demo scenarios.
 //
 //go:embed all:homedist
 var embeddedHomeDist embed.FS
@@ -41,3 +41,13 @@ var embeddedLiveDist embed.FS
 //
 //go:embed all:swarmdist
 var embeddedSwarmDist embed.FS
+
+// embeddedMultiDeviceDist contains the Multi-Device Sync & Kick UI backed by its Demo process.
+//
+//go:embed all:multidevicedist
+var embeddedMultiDeviceDist embed.FS
+
+// embeddedWebhookDist contains the Webhook Moderation & Push UI backed by its Demo process.
+//
+//go:embed all:webhookdist
+var embeddedWebhookDist embed.FS
