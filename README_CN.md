@@ -17,11 +17,11 @@
   <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="https://docs.githubim.com/zh/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 多架构镜像"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
-  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%20Demo-12%20%E5%A4%A7%E5%9C%BA%E6%99%AF-FF6B42?style=flat-square" alt="12 大在线 Demo"></a>
+  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%20Demo-15%20%E5%A4%A7%E5%9C%BA%E6%99%AF-FF6B42?style=flat-square" alt="15 大在线 Demo"></a>
 </p>
 
 <p align="center">
-  <a href="https://demo.githubim.com/"><strong>在线体验 12 大 Demo ↗</strong></a> ·
+  <a href="https://demo.githubim.com/"><strong>在线体验 15 大 Demo ↗</strong></a> ·
   <a href="#30-秒快速上手">快速上手</a> ·
   <a href="#为什么选择-wukongim">核心架构</a> ·
   <a href="https://docs.githubim.com/zh/">开发者文档</a> ·
@@ -36,7 +36,7 @@
 
 ## 真实场景实拍
 
-打开 **[demo.githubim.com](https://demo.githubim.com/)**，零安装、无需大模型 API Key，在浏览器中直接体验运行在真实 WuKongIM 集群上的 **12 大完整场景**。点击任意截图即可直达在线演示。
+打开 **[demo.githubim.com](https://demo.githubim.com/)**，零安装、无需大模型 API Key，在浏览器中直接体验运行在真实 WuKongIM 集群上的 **15 大完整场景**。点击任意截图即可直达在线演示。
 
 <table>
   <tr>
@@ -109,6 +109,25 @@
       <a href="https://demo.githubim.com/cmddemo/"><img src="./resources/readme/cmd-demo.webp" alt="业务指令与静默同步 CMD Demo 实拍" width="100%"></a><br>
       <strong>业务指令与静默同步（CMD）</strong> · <a href="https://demo.githubim.com/cmddemo/">在线体验 ↗</a> · <a href="./demo/cmddemo/README.md">源码</a><br>
       System UID <code>sync_once=1</code> 可靠业务指令、断网积压按序追平 + ACK、<code>no_persist=1</code> 瞬时对比与零聊天列表污染。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/whiteboarddemo/"><img src="./resources/readme/whiteboard-demo.webp" alt="多人实时协同画板 Demo 实拍" width="100%"></a><br>
+      <strong>多人实时协同画板</strong> · <a href="https://demo.githubim.com/whiteboarddemo/">在线体验 ↗</a> · <a href="./demo/whiteboarddemo/README.md">源码</a><br>
+      双层通道协同范式：<code>no_persist=1</code> 高频光标与虚线预览（0 落盘）+ <code>message_seq</code> 矢量笔画持久定序、断网补帧与刷新 100% 还原。
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/calldemo/"><img src="./resources/readme/call-demo.webp" alt="音视频呼叫信令台 Demo 实拍" width="100%"></a><br>
+      <strong>音视频呼叫信令台</strong> · <a href="https://demo.githubim.com/calldemo/">在线体验 ↗</a> · <a href="./demo/calldemo/README.md">源码</a><br>
+      生产级 WebRTC/VoIP 信令范式：<code>/user/onlinestatus</code> 在线探测、手机/电脑双端同振（<code>no_persist=1</code>）、一端接听他端秒止振（<code>sync_once=1</code>）与持久通话记录卡片。
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <a href="https://demo.githubim.com/tracedemo/"><img src="./resources/readme/trace-demo.webp" alt="消息全链路 X 光透视台 Demo 实拍" width="100%"></a><br>
+      <strong>消息全链路 X 光透视台</strong> · <a href="https://demo.githubim.com/tracedemo/">在线体验 ↗</a> · <a href="./demo/tracedemo/README.md">源码</a><br>
+      注入 32 位十六进制 <code>X-WK-Trace-ID</code>，直连回环 <code>/debug/diagnostics/trace</code> 可视化微秒级 Pebble WAL 落盘与 Quorum 火焰条、并发合批（Group-Commit）、黑名单前置零落盘拦截证明（<code>reason=4</code>）、<code>client_msg_no</code> 无 TraceID 反查、元数据 Raft Slot 与 <code>/top/v1/snapshot</code> 实时引擎脉搏。
     </td>
   </tr>
 </table>
@@ -223,7 +242,7 @@ docker run -d --name wukongim --restart unless-stopped \
 > Linux 宿主机挂载配置权限（非 root 用户 `10001:10001`）与 Docker Compose 配置见 [Docker 部署文档](https://docs.githubim.com/zh/server/deployment/docker/)。
 
 <details>
-<summary><strong>方式三：本机源码一键拉起全部 12 大 Demo</strong></summary>
+<summary><strong>方式三：本机源码一键拉起全部 15 大 Demo</strong></summary>
 
 需要 **Go 1.26+、Node.js 22.12+（或 20.19+）与 npm**（内置模拟模型，无需大模型 API Key）：
 
@@ -233,7 +252,7 @@ cd WuKongIM
 node demo/start.mjs
 ```
 
-自动启动本机 256 哈希槽单节点集群与全部 12 个 Demo 后端，就绪后自动打开首页。无浏览器环境可加 `--no-open`，按 `Ctrl+C` 一键停止。详情见[启动器指南](./demo/README.md)。
+自动启动本机 256 哈希槽单节点集群与全部 15 个 Demo 后端，就绪后自动打开首页。无浏览器环境可加 `--no-open`，按 `Ctrl+C` 一键停止。详情见[启动器指南](./demo/README.md)。
 
 </details>
 
@@ -328,7 +347,7 @@ GOWORK=off go build ./cmd/wukongim ./cmd/wkcli
 GOWORK=off go test ./cmd/... ./internal/... ./pkg/... ./scripts/... ./docker/... -count=1
 ```
 
-前端源码位于 [`web/`](./web/README.md)（Manager）与 [`demo/`](./demo/README.md)（12 个内嵌 Demo），变更后请重新构建并提交嵌入到 Go 二进制的静态产物。
+前端源码位于 [`web/`](./web/README.md)（Manager）与 [`demo/`](./demo/README.md)（15 个内嵌 Demo），变更后请重新构建并提交嵌入到 Go 二进制的静态产物。
 
 ## 社区与交流
 

@@ -250,6 +250,39 @@
       "bytes": 95260,
       "sha256": "7a8a1ffd37003e5843ccbfca829af357f27dd10ce69411ed03a4f984d9adc751",
       "verifiedState": "SyncOnce CMD & Silent Push Demo; System UID sync_once=1 commands driving live order/banner/theme state, offline 3-CMD replay + ACK (acked=6), transient no_persist contrast, and 0 chat inbox pollution"
+    },
+    {
+      "file": "whiteboard-demo.webp",
+      "capturedOn": "2026-12-14",
+      "sourceRevision": "b020bfbc3",
+      "serverBinarySha256": "46540d82876d247d08ae089ff652865b5b3115cbfd4d68d79529ba5dd2fab3cc",
+      "width": 1024,
+      "height": 640,
+      "bytes": 69184,
+      "sha256": "53439ece12e720dd3d7ea0f81c416902ad9b08140df0c4b6ebc3a7f500693d08",
+      "verifiedState": "Realtime Collaborative Whiteboard Demo; dual-canvas WS sync with 13 transient no_persist=1 cursor/pulse frames (0 persisted) and 3 durable message_seq vector shapes caught up after Bob offline reconnect"
+    },
+    {
+      "file": "call-demo.webp",
+      "capturedOn": "2026-12-14",
+      "sourceRevision": "b020bfbc3",
+      "serverBinarySha256": "46540d82876d247d08ae089ff652865b5b3115cbfd4d68d79529ba5dd2fab3cc",
+      "width": 1024,
+      "height": 640,
+      "bytes": 86616,
+      "sha256": "4e8e5056eac4c1dc0a9fdb02b8ecd09bec977f385a8c73fd39788721ce965587",
+      "verifiedState": "Audio/Video Call Signaling Demo; 3/3 terminals WS-online, active voice call with ICE pulses (no_persist=1), Bob Phone answered while Bob PC stopped ringing automatically via sync_once=1 CMD with 0 chat inbox pollution"
+    },
+    {
+      "file": "trace-demo.webp",
+      "capturedOn": "2026-12-14",
+      "sourceRevision": "b020bfbc3",
+      "serverBinarySha256": "46540d82876d247d08ae089ff652865b5b3115cbfd4d68d79529ba5dd2fab3cc",
+      "width": 1024,
+      "height": 640,
+      "bytes": 110452,
+      "sha256": "680a3afd43ba7ad82590ef8444b719e94593cda724621aab29309fea2373019b",
+      "verifiedState": "Message Trace X-Ray Demo; 5 real microsecond kernel stages from /debug/diagnostics/trace (record_count=2 batching), client_msg_no reverse lookup banner, 8 Metadata Raft Slots grid, and live /top/v1/snapshot metrics"
     }
   ]
 }

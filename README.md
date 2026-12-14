@@ -17,11 +17,11 @@
   <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multi-arch"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
-  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/Live%20Demo-12%20Scenarios-FF6B42?style=flat-square" alt="12 Live Demos"></a>
+  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 Live Demos"></a>
 </p>
 
 <p align="center">
-  <a href="https://demo.githubim.com/"><strong>Try 12 Live Demos ↗</strong></a> ·
+  <a href="https://demo.githubim.com/"><strong>Try 15 Live Demos ↗</strong></a> ·
   <a href="#quick-start-30-seconds">Quick Start</a> ·
   <a href="#why-wukongim">Architecture</a> ·
   <a href="https://docs.githubim.com/en/">Documentation</a> ·
@@ -36,7 +36,7 @@
 
 ## See It in Action
 
-Explore **twelve live end-to-end scenarios** running on a real WuKongIM cluster at **[demo.githubim.com](https://demo.githubim.com/)** — zero installation, zero LLM API key required. Click any preview to try it in your browser.
+Explore **fifteen live end-to-end scenarios** running on a real WuKongIM cluster at **[demo.githubim.com](https://demo.githubim.com/)** — zero installation, zero LLM API key required. Click any preview to try it in your browser.
 
 <table>
   <tr>
@@ -109,6 +109,25 @@ Explore **twelve live end-to-end scenarios** running on a real WuKongIM cluster 
       <a href="https://demo.githubim.com/cmddemo/"><img src="./resources/readme/cmd-demo.webp" alt="SyncOnce CMD and Silent Push Demo" width="100%"></a><br>
       <strong>SyncOnce CMD &amp; Silent Push</strong> · <a href="https://demo.githubim.com/cmddemo/">Live Demo ↗</a> · <a href="./demo/cmddemo/README.md">Source</a><br>
       Reliable System UID <code>sync_once=1</code> commands with offline ordered replay &amp; ACK, transient <code>no_persist=1</code> contrast, and zero chat inbox pollution.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/whiteboarddemo/"><img src="./resources/readme/whiteboard-demo.webp" alt="Realtime Collaborative Whiteboard Demo" width="100%"></a><br>
+      <strong>Realtime Collaborative Whiteboard</strong> · <a href="https://demo.githubim.com/whiteboarddemo/">Live Demo ↗</a> · <a href="./demo/whiteboarddemo/README.md">Source</a><br>
+      Dual-layer real-time collaboration: <code>no_persist=1</code> transient cursors &amp; live previews (0 persisted) plus <code>message_seq</code>-ordered durable vector replay and offline catch-up.
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/calldemo/"><img src="./resources/readme/call-demo.webp" alt="Audio and Video Call Signaling Demo" width="100%"></a><br>
+      <strong>Audio/Video Call Signaling</strong> · <a href="https://demo.githubim.com/calldemo/">Live Demo ↗</a> · <a href="./demo/calldemo/README.md">Source</a><br>
+      Production WebRTC/VoIP signaling: <code>/user/onlinestatus</code> probe, simultaneous Phone + PC ringing (<code>no_persist=1</code>), instant cross-device stop-ring (<code>sync_once=1</code>), and durable call cards.
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <a href="https://demo.githubim.com/tracedemo/"><img src="./resources/readme/trace-demo.webp" alt="Message Trace X-Ray and Diagnostics Demo" width="100%"></a><br>
+      <strong>Message Trace X-Ray &amp; Diagnostics</strong> · <a href="https://demo.githubim.com/tracedemo/">Live Demo ↗</a> · <a href="./demo/tracedemo/README.md">Source</a><br>
+      Inject 32-hex <code>X-WK-Trace-ID</code> headers to inspect real microsecond Pebble WAL &amp; quorum flame timelines (<code>/debug/diagnostics/trace</code>), Group-Commit batching, pre-storage denylist proof (<code>reason=4</code>), <code>client_msg_no</code> reverse lookup, 256-slot Raft topology, and live <code>/top/v1/snapshot</code> telemetry.
     </td>
   </tr>
 </table>
@@ -222,7 +241,7 @@ docker run -d --name wukongim --restart unless-stopped \
 > Mainland China mirror (identical digest): `registry.cn-shanghai.aliyuncs.com/wukongim/wukongim:3.0.0`. Full setup & Linux non-root (`10001:10001`) notes in the [Docker guide](https://docs.githubim.com/en/server/deployment/docker/).
 
 <details>
-<summary><strong>Option 3: Run all 12 interactive demos locally from source</strong></summary>
+<summary><strong>Option 3: Run all 15 interactive demos locally from source</strong></summary>
 
 Requires **Go 1.26+**, **Node.js 22.12+ (or 20.19+)**, and **npm** (uses a built-in simulated model — no API key needed):
 
@@ -232,7 +251,7 @@ cd WuKongIM
 node demo/start.mjs
 ```
 
-Starts a local 256-slot single-node cluster + all twelve demo backends on loopback and opens the Demo Home automatically. Pass `--no-open` for headless output; press `Ctrl+C` to stop. See the [launcher guide](./demo/README.md).
+Starts a local 256-slot single-node cluster + all fifteen demo backends on loopback and opens the Demo Home automatically. Pass `--no-open` for headless output; press `Ctrl+C` to stop. See the [launcher guide](./demo/README.md).
 
 </details>
 
@@ -327,7 +346,7 @@ GOWORK=off go build ./cmd/wukongim ./cmd/wkcli
 GOWORK=off go test ./cmd/... ./internal/... ./pkg/... ./scripts/... ./docker/... -count=1
 ```
 
-Frontend work lives in [`web/`](./web/README.md) (Manager) and [`demo/`](./demo/README.md) (12 embedded Demos); rebuild and commit embedded assets after UI changes.
+Frontend work lives in [`web/`](./web/README.md) (Manager) and [`demo/`](./demo/README.md) (15 embedded Demos); rebuild and commit embedded assets after UI changes.
 
 ## Community & Support
 
