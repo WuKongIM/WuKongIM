@@ -24,6 +24,13 @@ type RequestFinisher interface {
 	Finish()
 }
 
+// ReusableRequestFinisher is an optional internal extension of RequestFinisher
+// invoked only when the service proves the inbound request context never escaped
+// to a potentially retaining handler, allowing Conn-scoped recycling.
+type ReusableRequestFinisher interface {
+	FinishReusable()
+}
+
 // BorrowedResponder delivers a borrowed response synchronously without closure allocation.
 type BorrowedResponder interface {
 	RespondBorrowed(Response)
@@ -64,7 +71,10 @@ type ExecCancelWatcher interface {
 // hook without forcing lazy Done() or standard cancelCtx materialization.
 type ExecCancellationOwner interface {
 	InstallExecWatcher(ExecCancelWatcher) ExecWatchStatus
-	DetachExecWatcher()
+	// DetachExecWatcher unregisters the installed watcher and reports true only
+	// when it was still active (proving no concurrent parent cancellation took
+	// ownership of the watcher).
+	DetachExecWatcher() bool
 }
 
 // Request is one service invocation owned by the service after a successful Enqueue.
@@ -161,11 +171,13 @@ type Service struct {
 	execShardSeq atomic.Uint32
 	// execCtxShards tracks armed serviceExecContexts without locking s.ctx.
 	execCtxShards [serviceExecShardCount]serviceExecShard
-	// execTimerMu protects the bounded Service-local timeout timer free list.
-	// Keeping timers scoped to this Service preserves testing/synctest bubbles.
+	// execTimerMu protects the bounded Service-local timeout timer and pooled
+	// execution-context free lists. Keeping both scoped to this Service
+	// preserves testing/synctest bubbles.
 	execTimerMu      sync.Mutex
 	execTimersClosed bool
 	execTimerPool    []*serviceExecTimer
+	execCtxPool      []*pooledExecContext
 }
 
 // NewService starts a service with a private executor sized to service concurrency.
@@ -518,27 +530,40 @@ func (s *Service) handle(req Request) error {
 		cancelRunning = s.opts.CancelRunningFor(req.Payload.Bytes())
 	}
 	var (
-		ctx     context.Context
-		execCtx *serviceExecContext
+		ctx             context.Context
+		execCtx         *serviceExecContext
+		handlerPanicked bool
 	)
+	if req.entry != nil {
+		// When !cancelRunning, req.Context never enters execCtx or the handler.
+		req.entry.reqCtxRecyclable = !cancelRunning
+	}
 	if cancelRunning {
 		var serviceCtx context.Context
 		if req.Context != s.ctx {
 			serviceCtx = s.ctx
 		}
 		if s.opts.Timeout > 0 || serviceCtx != nil {
-			execCtx = newServiceExecContextWithOwner(req.Context, serviceCtx, s, s.opts.Timeout)
+			if s.opts.RecycleExecContext {
+				execCtx = s.acquireExecContext(req.Context, serviceCtx, s.opts.Timeout)
+			} else {
+				execCtx = newServiceExecContextWithOwner(req.Context, serviceCtx, s, s.opts.Timeout)
+			}
 			ctx = execCtx
-			defer execCtx.finish()
+			defer func() { execCtx.finishWithPanic(handlerPanicked) }()
 		} else {
 			ctx = req.Context
 		}
 	} else {
 		parent := rpctrace.Copy(s.ctx, req.Context)
 		if s.opts.Timeout > 0 {
-			execCtx = newServiceExecContextWithOwner(parent, nil, s, s.opts.Timeout)
+			if s.opts.RecycleExecContext {
+				execCtx = s.acquireExecContext(parent, nil, s.opts.Timeout)
+			} else {
+				execCtx = newServiceExecContextWithOwner(parent, nil, s, s.opts.Timeout)
+			}
 			ctx = execCtx
-			defer execCtx.finish()
+			defer func() { execCtx.finishWithPanic(handlerPanicked) }()
 		} else {
 			ctx = parent
 		}
@@ -558,10 +583,15 @@ func (s *Service) handle(req Request) error {
 		resp    []byte
 		err     error
 	)
+	handlerPanicked = true
 	if s.ownedHandler != nil {
 		encoded, resp, err = s.ownedHandler(ctx, req.Payload.Bytes())
 	} else {
 		resp, err = s.handler(ctx, req.Payload.Bytes())
+	}
+	handlerPanicked = false
+	if req.entry != nil && s.opts.RecycleExecContext {
+		req.entry.reqCtxRecyclable = true
 	}
 	if ctx.Err() != nil {
 		err = requestError(ctx.Err())
@@ -608,7 +638,15 @@ func (s *Service) releaseRequest(req Request) {
 		s.requestWG.Done()
 	}()
 	if req.Finisher != nil {
-		defer req.Finisher.Finish()
+		if entry != nil && entry.canRecycle && entry.reqCtxRecyclable {
+			if reusable, ok := req.Finisher.(ReusableRequestFinisher); ok {
+				defer reusable.FinishReusable()
+			} else {
+				defer req.Finisher.Finish()
+			}
+		} else {
+			defer req.Finisher.Finish()
+		}
 	} else if req.Finish != nil {
 		defer req.Finish()
 	}

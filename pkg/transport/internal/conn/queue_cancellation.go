@@ -10,7 +10,10 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/transport/internal/rpc"
 )
 
-const maxConnBudgetTimerPool = 64
+const (
+	maxConnBudgetTimerPool = 64
+	maxConnBudgetCtxPool   = 64
+)
 
 var closedInboundDone = func() chan struct{} {
 	ch := make(chan struct{})
@@ -162,11 +165,14 @@ func (r *inboundQueueContext) InstallExecWatcher(w rpc.ExecCancelWatcher) rpc.Ex
 	return rpc.ExecWatchInstalled
 }
 
-// DetachExecWatcher detaches the execution watcher if it has not fired.
-func (r *inboundQueueContext) DetachExecWatcher() {
+// DetachExecWatcher detaches the execution watcher if it has not fired and
+// reports true only when the watcher was still active before detaching.
+func (r *inboundQueueContext) DetachExecWatcher() bool {
 	r.mu.Lock()
+	pending := r.execWatcher != nil
 	r.execWatcher = nil
 	r.mu.Unlock()
+	return pending
 }
 
 // WatchQueueCancellation installs the one queue owner's callback. Additional
@@ -235,15 +241,20 @@ const (
 )
 
 // budgetedInboundContext implements context.Context, rpc.QueueCancellationOwner,
-// rpc.ExecCancellationOwner, and rpc.RequestFinisher for inbound requests with a
-// positive caller budget. It deliberately does not implement WatchQueueCancellation
-// so deadline-aware callers observe native deadline cancellation semantics while
-// rpc.Service avoids eager Done() channels and context.AfterFunc registrations.
-// Instances are never pooled.
+// rpc.ExecCancellationOwner, rpc.RequestFinisher, and rpc.ReusableRequestFinisher
+// for inbound requests with a positive caller budget. Standard Finish() never
+// recycles the context so direct callers retaining ctx stay memory-safe;
+// FinishReusable() recycles into the Conn-scoped free list only when no external
+// cancel, expiry, Done() observation, or handler escape occurred.
 type budgetedInboundContext struct {
 	conn     *Conn
 	id       uint64
 	deadline time.Time
+
+	// externalClaimed is guarded by conn.inboundMu and latched by CancelInbound
+	// before unlocking so FinishReusable never recycles a concurrently canceled
+	// context whose doCancel() may still be in flight.
+	externalClaimed bool
 
 	state atomic.Uint32
 	// mu serializes timer setup/stop, lazy stdCtx creation, and queue/exec watcher
@@ -365,17 +376,21 @@ func (r *budgetedInboundContext) InstallExecWatcher(w rpc.ExecCancelWatcher) rpc
 	return rpc.ExecWatchInstalled
 }
 
-// DetachExecWatcher detaches the execution watcher if it has not fired.
-func (r *budgetedInboundContext) DetachExecWatcher() {
+// DetachExecWatcher detaches the execution watcher if it has not fired and
+// reports true only when the watcher was still active before detaching.
+func (r *budgetedInboundContext) DetachExecWatcher() bool {
 	r.mu.Lock()
+	pending := r.execWatcher != nil
 	r.execWatcher = nil
 	r.mu.Unlock()
+	return pending
 }
 
 // Finish removes this request from the connection's tracking table, cancels it,
 // and returns any stopped budget timer to the connection pool under one lock.
+// It never recycles the context itself so callers retaining ctx stay safe.
 func (r *budgetedInboundContext) Finish() {
-	bt := r.terminateInternal(inboundBudgetCanceled)
+	bt, _ := r.terminateInternal(inboundBudgetCanceled)
 	c := r.conn
 	c.inboundMu.Lock()
 	if cur, ok := c.inboundRequests[r.id]; ok && cur.budgetOwner == r {
@@ -387,25 +402,52 @@ func (r *budgetedInboundContext) Finish() {
 	c.inboundMu.Unlock()
 }
 
+// FinishReusable removes this request from the connection's tracking table and
+// returns both the stopped budget timer and the budgetedInboundContext itself
+// to Conn-scoped pools when no external cancel, expiry, Done() observation, or
+// pending watcher raced with completion.
+func (r *budgetedInboundContext) FinishReusable() {
+	bt, safeRecycle := r.terminateInternal(inboundBudgetCanceled)
+	c := r.conn
+	c.inboundMu.Lock()
+	if cur, ok := c.inboundRequests[r.id]; ok && cur.budgetOwner == r {
+		delete(c.inboundRequests, r.id)
+	}
+	if bt != nil && !c.budgetTimersClosed && len(c.budgetTimerPool) < maxConnBudgetTimerPool {
+		c.budgetTimerPool = append(c.budgetTimerPool, bt)
+	}
+	if safeRecycle && !r.externalClaimed && !c.budgetTimersClosed && len(c.budgetCtxPool) < maxConnBudgetCtxPool {
+		r.id = 0
+		r.deadline = time.Time{}
+		r.externalClaimed = false
+		r.watchInstalled = false
+		r.execWatchInstalled = false
+		r.state.Store(inboundBudgetActive)
+		c.budgetCtxPool = append(c.budgetCtxPool, r)
+	}
+	c.inboundMu.Unlock()
+}
+
 func (r *budgetedInboundContext) cancel() {
-	if bt := r.terminateInternal(inboundBudgetCanceled); bt != nil {
+	if bt, _ := r.terminateInternal(inboundBudgetCanceled); bt != nil {
 		r.conn.returnBudgetTimer(bt)
 	}
 }
 
 func (r *budgetedInboundContext) expire() {
-	if bt := r.terminateInternal(inboundBudgetExpired); bt != nil {
+	if bt, _ := r.terminateInternal(inboundBudgetExpired); bt != nil {
 		r.conn.returnBudgetTimer(bt)
 	}
 }
 
-func (r *budgetedInboundContext) terminateInternal(target uint32) *connBudgetTimer {
+func (r *budgetedInboundContext) terminateInternal(target uint32) (*connBudgetTimer, bool) {
 	if !r.state.CompareAndSwap(inboundBudgetActive, target) {
-		return nil
+		return nil, false
 	}
 	r.mu.Lock()
 	bt := r.timer
 	r.timer = nil
+	stdCtx := r.stdCtx
 	stdCancel := r.stdCancel
 	w := r.queueWatcher
 	ew := r.execWatcher
@@ -429,7 +471,8 @@ func (r *budgetedInboundContext) terminateInternal(target uint32) *connBudgetTim
 	if w != nil {
 		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskTransportRPCService, w.OnQueueContextCanceled)
 	}
-	return reusable
+	safeRecycle := reusable != nil && stdCtx == nil && stdCancel == nil && w == nil && ew == nil
+	return reusable, safeRecycle
 }
 
 func (c *Conn) returnBudgetTimer(bt *connBudgetTimer) {
@@ -444,10 +487,11 @@ func (c *Conn) returnBudgetTimer(bt *connBudgetTimer) {
 }
 
 var (
-	_ rpc.QueueCancellationOwner = (*inboundQueueContext)(nil)
-	_ rpc.ExecCancellationOwner  = (*inboundQueueContext)(nil)
-	_ rpc.RequestFinisher        = (*inboundQueueContext)(nil)
-	_ rpc.QueueCancellationOwner = (*budgetedInboundContext)(nil)
-	_ rpc.ExecCancellationOwner  = (*budgetedInboundContext)(nil)
-	_ rpc.RequestFinisher        = (*budgetedInboundContext)(nil)
+	_ rpc.QueueCancellationOwner  = (*inboundQueueContext)(nil)
+	_ rpc.ExecCancellationOwner   = (*inboundQueueContext)(nil)
+	_ rpc.RequestFinisher         = (*inboundQueueContext)(nil)
+	_ rpc.QueueCancellationOwner  = (*budgetedInboundContext)(nil)
+	_ rpc.ExecCancellationOwner   = (*budgetedInboundContext)(nil)
+	_ rpc.RequestFinisher         = (*budgetedInboundContext)(nil)
+	_ rpc.ReusableRequestFinisher = (*budgetedInboundContext)(nil)
 )

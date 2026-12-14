@@ -35,7 +35,11 @@ type requestEntry struct {
 	// or its watcher was cleanly detached before firing, guaranteeing no
 	// asynchronous OnQueueContextCanceled goroutine can touch this entry later.
 	canRecycle bool
-	enqueuedAt time.Time
+	// reqCtxRecyclable is true only when req.Context never escaped to a
+	// potentially retaining handler (either !cancelRunning or an audited
+	// RecycleExecContext service whose handler returned without panicking).
+	reqCtxRecyclable bool
+	enqueuedAt       time.Time
 	// queueOwner detaches the zero-allocation fast-path cancellation watcher.
 	queueOwner QueueCancellationOwner
 	// stopExpiry detaches cancellation from a generic request context.

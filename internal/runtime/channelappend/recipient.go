@@ -13,8 +13,11 @@ import (
 )
 
 const (
-	maxPooledPlanRecipients = 1024
-	maxPooledPlanTargets    = 512
+	maxPooledPlanRecipients      = 1024
+	maxLargePooledPlanRecipients = 16384
+	largePlanBackingSlots        = 8
+	maxPooledPlanTargets         = 512
+	maxPooledPlanExtraTokens     = 32
 )
 
 func isReleasingDeliveryEnqueuer(enqueuer OnlineDeliveryEnqueuer) bool {
@@ -74,13 +77,17 @@ func (t *planRefToken) Release() {
 // backing slices across one group dispatch when enqueued to a releasing
 // OnlineDeliveryEnqueuer. Single-plan dispatches use b directly via an
 // idempotent CAS; multi-plan dispatches issue one idempotent planRefToken per
-// plan (inline for up to 4 plans) so out-of-order and double Releases stay safe.
+// plan (inline for up to 4 plans, then pooled extraTokens up to 32) so
+// out-of-order and double Releases stay safe without per-plan allocations.
 type recipientPlanBacking struct {
 	refs             atomic.Int32
+	largeTier        bool
 	recipients       []Recipient
 	targets          []onlinedelivery.RecipientTargetBatch
 	inlineTokens     [4]planRefToken
 	inlineTokenCount int
+	extraTokens      []planRefToken
+	extraTokenCount  int
 }
 
 var groupPlanBackingPool = sync.Pool{
@@ -89,12 +96,39 @@ var groupPlanBackingPool = sync.Pool{
 	},
 }
 
+// largePlanBackingFreelist retains a tiny bounded number of large-group
+// recipientPlanBacking buffers (1,025..16,384 recipients) across GC cycles so
+// 4,096..10,000-member group dispatches and 100k paged dispatches avoid
+// allocating fresh recipient/target backing slices per message.
+var largePlanBackingFreelist struct {
+	mu    sync.Mutex
+	items [largePlanBackingSlots]*recipientPlanBacking
+	count int
+}
+
 func acquireRecipientPlanBacking(recipientCount int) *recipientPlanBacking {
-	if recipientCount <= 0 || recipientCount > maxPooledPlanRecipients {
+	if recipientCount <= 0 || recipientCount > maxLargePooledPlanRecipients {
 		return nil
 	}
-	b := groupPlanBackingPool.Get().(*recipientPlanBacking)
+	var b *recipientPlanBacking
+	if recipientCount > maxPooledPlanRecipients {
+		largePlanBackingFreelist.mu.Lock()
+		if largePlanBackingFreelist.count > 0 {
+			largePlanBackingFreelist.count--
+			b = largePlanBackingFreelist.items[largePlanBackingFreelist.count]
+			largePlanBackingFreelist.items[largePlanBackingFreelist.count] = nil
+		}
+		largePlanBackingFreelist.mu.Unlock()
+		if b == nil {
+			b = &recipientPlanBacking{largeTier: true}
+		}
+		b.largeTier = true
+	} else {
+		b = groupPlanBackingPool.Get().(*recipientPlanBacking)
+		b.largeTier = false
+	}
 	b.inlineTokenCount = 0
+	b.extraTokenCount = 0
 	b.refs.Store(0)
 	if cap(b.recipients) < recipientCount {
 		b.recipients = make([]Recipient, recipientCount)
@@ -118,6 +152,24 @@ func (b *recipientPlanBacking) acquirePlanToken() *planRefToken {
 	if b.inlineTokenCount < len(b.inlineTokens) {
 		tok := &b.inlineTokens[b.inlineTokenCount]
 		b.inlineTokenCount++
+		tok.backing = b
+		tok.released.Store(false)
+		return tok
+	}
+	if b.extraTokenCount < maxPooledPlanExtraTokens {
+		idx := b.extraTokenCount
+		if idx >= len(b.extraTokens) {
+			if cap(b.extraTokens) < maxPooledPlanExtraTokens {
+				// Pre-size once to the bounded cap so pointers into b.extraTokens
+				// never move if a later plan in the same dispatch acquires another token.
+				grown := make([]planRefToken, maxPooledPlanExtraTokens)
+				b.extraTokens = grown
+			} else {
+				b.extraTokens = b.extraTokens[:maxPooledPlanExtraTokens]
+			}
+		}
+		b.extraTokenCount++
+		tok := &b.extraTokens[idx]
 		tok.backing = b
 		tok.released.Store(false)
 		return tok
@@ -155,7 +207,16 @@ func (b *recipientPlanBacking) recycle() {
 		b.inlineTokens[i].released.Store(false)
 	}
 	b.inlineTokenCount = 0
-	if cap(b.recipients) > maxPooledPlanRecipients {
+	for i := 0; i < b.extraTokenCount; i++ {
+		b.extraTokens[i].backing = nil
+		b.extraTokens[i].released.Store(false)
+	}
+	b.extraTokenCount = 0
+	maxRecCap := maxPooledPlanRecipients
+	if b.largeTier {
+		maxRecCap = maxLargePooledPlanRecipients
+	}
+	if cap(b.recipients) > maxRecCap {
 		b.recipients = nil
 	} else {
 		b.recipients = b.recipients[:0]
@@ -164,6 +225,18 @@ func (b *recipientPlanBacking) recycle() {
 		b.targets = nil
 	} else {
 		b.targets = b.targets[:0]
+	}
+	if !b.largeTier && cap(b.extraTokens) > maxPooledPlanExtraTokens {
+		b.extraTokens = nil
+	}
+	if b.largeTier {
+		largePlanBackingFreelist.mu.Lock()
+		if largePlanBackingFreelist.count < largePlanBackingSlots {
+			largePlanBackingFreelist.items[largePlanBackingFreelist.count] = b
+			largePlanBackingFreelist.count++
+		}
+		largePlanBackingFreelist.mu.Unlock()
+		return
 	}
 	groupPlanBackingPool.Put(b)
 }
