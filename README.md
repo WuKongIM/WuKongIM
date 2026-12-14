@@ -17,11 +17,11 @@
   <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multi-arch"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
-  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/Live%20Demo-6%20Scenarios-FF6B42?style=flat-square" alt="6 Live Demos"></a>
+  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/Live%20Demo-12%20Scenarios-FF6B42?style=flat-square" alt="12 Live Demos"></a>
 </p>
 
 <p align="center">
-  <a href="https://demo.githubim.com/"><strong>Try 6 Live Demos ↗</strong></a> ·
+  <a href="https://demo.githubim.com/"><strong>Try 12 Live Demos ↗</strong></a> ·
   <a href="#quick-start-30-seconds">Quick Start</a> ·
   <a href="#why-wukongim">Architecture</a> ·
   <a href="https://docs.githubim.com/en/">Documentation</a> ·
@@ -36,7 +36,7 @@
 
 ## See It in Action
 
-Explore **six live end-to-end scenarios** running on a real WuKongIM cluster at **[demo.githubim.com](https://demo.githubim.com/)** — zero installation, zero LLM API key required. Click any preview to try it in your browser.
+Explore **twelve live end-to-end scenarios** running on a real WuKongIM cluster at **[demo.githubim.com](https://demo.githubim.com/)** — zero installation, zero LLM API key required. Click any preview to try it in your browser.
 
 <table>
   <tr>
@@ -73,6 +73,42 @@ Explore **six live end-to-end scenarios** running on a real WuKongIM cluster at 
       <a href="https://demo.githubim.com/demo/"><img src="./resources/readme/chat-demo-en.png" alt="Direct and Group Chat Demo" width="100%"></a><br>
       <strong>Direct &amp; Group Chat</strong> · <a href="https://demo.githubim.com/demo/">Live Demo ↗</a> · <a href="./demo/chatdemo/README.md">Source</a><br>
       Ordered delivery, edits, multi-device sessions, and offline history recovery (also responsive on <a href="./resources/readme/chat-demo-mobile-cn.webp">mobile</a>).
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/swarmdemo/"><img src="./resources/readme/swarm-demo.webp" alt="Multi-Agent Swarm Coordination Demo" width="100%"></a><br>
+      <strong>Multi-Agent Swarm</strong> · <a href="https://demo.githubim.com/swarmdemo/">Live Demo ↗</a> · <a href="./demo/swarmdemo/README.md">Source</a><br>
+      Multi-agent group coordination (<code>ChannelType 12</code>) with selective wakeup, <code>stream.finish</code> handoff, derived Threads, and loop guards.
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/multidevicedemo/"><img src="./resources/readme/multidevice-demo.webp" alt="Multi-Device Sync and Kick Demo" width="100%"></a><br>
+      <strong>Multi-Device Sync &amp; Kick</strong> · <a href="https://demo.githubim.com/multidevicedemo/">Live Demo ↗</a> · <a href="./demo/multidevicedemo/README.md">Source</a><br>
+      Cross-platform sync across Phone, PC, and multi-tab Web Slaves, same-type Master kick, per-session/device revoke, and offline catch-up.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/webhookdemo/"><img src="./resources/readme/webhook-demo.webp" alt="Webhook Moderation and Offline Push Demo" width="100%"></a><br>
+      <strong>Webhook Moderation &amp; Offline Push</strong> · <a href="https://demo.githubim.com/webhookdemo/">Live Demo ↗</a> · <a href="./demo/webhookdemo/README.md">Source</a><br>
+      HMAC-verified <code>msg.before_send</code> allow, redaction rewrite, and custom rejection, plus idempotent <code>msg.offline</code> lockscreen push and session status events.
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/collabdemo/"><img src="./resources/readme/collab-demo.webp" alt="Team Collab and Message Evolution Demo" width="100%"></a><br>
+      <strong>Team Collab &amp; Message Evolution</strong> · <a href="https://demo.githubim.com/collabdemo/">Live Demo ↗</a> · <a href="./demo/collabdemo/README.md">Source</a><br>
+      In-place message edits with <code>409</code> optimistic locking, derived <code>t1/2</code> Threads, and real-time Event-Lane reactions &amp; approval cards.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/groupguarddemo/"><img src="./resources/readme/groupguard-demo.webp" alt="Group Governance and Privacy Floor Demo" width="100%"></a><br>
+      <strong>Group Governance &amp; Privacy Floor</strong> · <a href="https://demo.githubim.com/groupguarddemo/">Live Demo ↗</a> · <a href="./demo/groupguarddemo/README.md">Source</a><br>
+      <code>JoinSeq</code> pre-join history isolation, <code>DeletedToSeq</code> non-resurrecting clear, announcement whitelist, mute, denylist, and ban controls.
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/cmddemo/"><img src="./resources/readme/cmd-demo.webp" alt="SyncOnce CMD and Silent Push Demo" width="100%"></a><br>
+      <strong>SyncOnce CMD &amp; Silent Push</strong> · <a href="https://demo.githubim.com/cmddemo/">Live Demo ↗</a> · <a href="./demo/cmddemo/README.md">Source</a><br>
+      Reliable System UID <code>sync_once=1</code> commands with offline ordered replay &amp; ACK, transient <code>no_persist=1</code> contrast, and zero chat inbox pollution.
     </td>
   </tr>
 </table>
@@ -186,7 +222,7 @@ docker run -d --name wukongim --restart unless-stopped \
 > Mainland China mirror (identical digest): `registry.cn-shanghai.aliyuncs.com/wukongim/wukongim:3.0.0`. Full setup & Linux non-root (`10001:10001`) notes in the [Docker guide](https://docs.githubim.com/en/server/deployment/docker/).
 
 <details>
-<summary><strong>Option 3: Run all 6 interactive demos locally from source</strong></summary>
+<summary><strong>Option 3: Run all 12 interactive demos locally from source</strong></summary>
 
 Requires **Go 1.26+**, **Node.js 22.12+ (or 20.19+)**, and **npm** (uses a built-in simulated model — no API key needed):
 
@@ -196,7 +232,7 @@ cd WuKongIM
 node demo/start.mjs
 ```
 
-Starts a local 256-slot single-node cluster + all six demo backends on loopback and opens the Demo Home automatically. Pass `--no-open` for headless output; press `Ctrl+C` to stop. See the [launcher guide](./demo/README.md).
+Starts a local 256-slot single-node cluster + all twelve demo backends on loopback and opens the Demo Home automatically. Pass `--no-open` for headless output; press `Ctrl+C` to stop. See the [launcher guide](./demo/README.md).
 
 </details>
 
@@ -291,7 +327,7 @@ GOWORK=off go build ./cmd/wukongim ./cmd/wkcli
 GOWORK=off go test ./cmd/... ./internal/... ./pkg/... ./scripts/... ./docker/... -count=1
 ```
 
-Frontend work lives in [`web/`](./web/README.md) (Manager) and [`demo/chatdemo/`](./demo/chatdemo/README.md); rebuild and commit embedded assets after UI changes.
+Frontend work lives in [`web/`](./web/README.md) (Manager) and [`demo/`](./demo/README.md) (12 embedded Demos); rebuild and commit embedded assets after UI changes.
 
 ## Community & Support
 

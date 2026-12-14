@@ -17,11 +17,11 @@
   <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="https://docs.githubim.com/zh/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 多架构镜像"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
-  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%20Demo-6%20%E5%A4%A7%E5%9C%BA%E6%99%AF-FF6B42?style=flat-square" alt="6 大在线 Demo"></a>
+  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%20Demo-12%20%E5%A4%A7%E5%9C%BA%E6%99%AF-FF6B42?style=flat-square" alt="12 大在线 Demo"></a>
 </p>
 
 <p align="center">
-  <a href="https://demo.githubim.com/"><strong>在线体验 6 大 Demo ↗</strong></a> ·
+  <a href="https://demo.githubim.com/"><strong>在线体验 12 大 Demo ↗</strong></a> ·
   <a href="#30-秒快速上手">快速上手</a> ·
   <a href="#为什么选择-wukongim">核心架构</a> ·
   <a href="https://docs.githubim.com/zh/">开发者文档</a> ·
@@ -36,7 +36,7 @@
 
 ## 真实场景实拍
 
-打开 **[demo.githubim.com](https://demo.githubim.com/)**，零安装、无需大模型 API Key，在浏览器中直接体验运行在真实 WuKongIM 集群上的 **6 大完整场景**。点击任意截图即可直达在线演示。
+打开 **[demo.githubim.com](https://demo.githubim.com/)**，零安装、无需大模型 API Key，在浏览器中直接体验运行在真实 WuKongIM 集群上的 **12 大完整场景**。点击任意截图即可直达在线演示。
 
 <table>
   <tr>
@@ -73,6 +73,42 @@
       <a href="https://demo.githubim.com/demo/"><img src="./resources/readme/chat-demo.jpg" alt="单聊与群聊即时通信 Demo 实拍" width="100%"></a><br>
       <strong>单聊与群聊</strong> · <a href="https://demo.githubim.com/demo/">在线体验 ↗</a> · <a href="./demo/chatdemo/README.md">源码</a><br>
       频道内严格有序投递、消息编辑、多设备同步与离线历史拉取（同步适配<a href="./resources/readme/chat-demo-mobile-cn.webp">移动端布局</a>）。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/swarmdemo/"><img src="./resources/readme/swarm-demo.webp" alt="Multi-Agent 蜂群协作 Demo 实拍" width="100%"></a><br>
+      <strong>Multi-Agent 蜂群协作</strong> · <a href="https://demo.githubim.com/swarmdemo/">在线体验 ↗</a> · <a href="./demo/swarmdemo/README.md">源码</a><br>
+      多智能体群组（<code>ChannelType 12</code>）定向唤醒、<code>stream.finish</code> 终态交接、Thread 子话题隔离与反死循环熔断。
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/multidevicedemo/"><img src="./resources/readme/multidevice-demo.webp" alt="多端协同与互踢 Demo 实拍" width="100%"></a><br>
+      <strong>多端协同与互踢</strong> · <a href="https://demo.githubim.com/multidevicedemo/">在线体验 ↗</a> · <a href="./demo/multidevicedemo/README.md">源码</a><br>
+      手机 / 电脑 / 多标签 Web 跨端共存与实时同步、同端顶号互踢、按会话或设备精准吊销与重连历史补齐。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/webhookdemo/"><img src="./resources/readme/webhook-demo.webp" alt="Webhook 风控与离线推送 Demo 实拍" width="100%"></a><br>
+      <strong>Webhook 风控与离线推送</strong> · <a href="https://demo.githubim.com/webhookdemo/">在线体验 ↗</a> · <a href="./demo/webhookdemo/README.md">源码</a><br>
+      HMAC-SHA256 验签、<code>msg.before_send</code> 同步脱敏改写与拦截、<code>msg.offline</code> 幂等锁屏推送与会话状态回调。
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/collabdemo/"><img src="./resources/readme/collab-demo.webp" alt="团队协同与消息演化 Demo 实拍" width="100%"></a><br>
+      <strong>团队协同与消息演化</strong> · <a href="https://demo.githubim.com/collabdemo/">在线体验 ↗</a> · <a href="./demo/collabdemo/README.md">源码</a><br>
+      带 <code>409</code> 乐观锁保护的原地编辑与游标增量同步、原生派生话题串（<code>t1/2</code> Thread）与事件轨表态/审批状态。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/groupguarddemo/"><img src="./resources/readme/groupguard-demo.webp" alt="群治理与隐私边界 Demo 实拍" width="100%"></a><br>
+      <strong>群治理与隐私边界</strong> · <a href="https://demo.githubim.com/groupguarddemo/">在线体验 ↗</a> · <a href="./demo/groupguarddemo/README.md">源码</a><br>
+      <code>JoinSeq</code> 新成员入群历史隔离、<code>DeletedToSeq</code> 清空记录不复活、公告模式白名单、全群禁言、拉黑与群封禁。
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://demo.githubim.com/cmddemo/"><img src="./resources/readme/cmd-demo.webp" alt="业务指令与静默同步 CMD Demo 实拍" width="100%"></a><br>
+      <strong>业务指令与静默同步（CMD）</strong> · <a href="https://demo.githubim.com/cmddemo/">在线体验 ↗</a> · <a href="./demo/cmddemo/README.md">源码</a><br>
+      System UID <code>sync_once=1</code> 可靠业务指令、断网积压按序追平 + ACK、<code>no_persist=1</code> 瞬时对比与零聊天列表污染。
     </td>
   </tr>
 </table>
@@ -187,7 +223,7 @@ docker run -d --name wukongim --restart unless-stopped \
 > Linux 宿主机挂载配置权限（非 root 用户 `10001:10001`）与 Docker Compose 配置见 [Docker 部署文档](https://docs.githubim.com/zh/server/deployment/docker/)。
 
 <details>
-<summary><strong>方式三：本机源码一键拉起全部 6 大 Demo</strong></summary>
+<summary><strong>方式三：本机源码一键拉起全部 12 大 Demo</strong></summary>
 
 需要 **Go 1.26+、Node.js 22.12+（或 20.19+）与 npm**（内置模拟模型，无需大模型 API Key）：
 
@@ -197,7 +233,7 @@ cd WuKongIM
 node demo/start.mjs
 ```
 
-自动启动本机 256 哈希槽单节点集群与全部 6 个 Demo 后端，就绪后自动打开首页。无浏览器环境可加 `--no-open`，按 `Ctrl+C` 一键停止。详情见[启动器指南](./demo/README.md)。
+自动启动本机 256 哈希槽单节点集群与全部 12 个 Demo 后端，就绪后自动打开首页。无浏览器环境可加 `--no-open`，按 `Ctrl+C` 一键停止。详情见[启动器指南](./demo/README.md)。
 
 </details>
 
@@ -292,7 +328,7 @@ GOWORK=off go build ./cmd/wukongim ./cmd/wkcli
 GOWORK=off go test ./cmd/... ./internal/... ./pkg/... ./scripts/... ./docker/... -count=1
 ```
 
-前端源码位于 [`web/`](./web/README.md)（Manager）与 [`demo/chatdemo/`](./demo/chatdemo/README.md)，变更后请重新构建并提交嵌入到 Go 二进制的静态产物。
+前端源码位于 [`web/`](./web/README.md)（Manager）与 [`demo/`](./demo/README.md)（12 个内嵌 Demo），变更后请重新构建并提交嵌入到 Go 二进制的静态产物。
 
 ## 社区与交流
 

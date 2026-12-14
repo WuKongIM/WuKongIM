@@ -184,6 +184,72 @@
       "bytes": 12674,
       "sha256": "8b117f2f48d99be6a1aa7f171b69d29cc72325c7393ca7eeaaab900622457116",
       "verifiedState": "Chinese SVG architecture overview diagram (single-binary core vs external middleware stack)"
+    },
+    {
+      "file": "swarm-demo.webp",
+      "capturedOn": "2026-12-14",
+      "sourceRevision": "132b8627a",
+      "serverBinarySha256": "3d7ad2f10d3b72cd3a62276f011a2de7ac3efb12a6a7b2706ec7ab80cf6d9d6a",
+      "width": 1024,
+      "height": 640,
+      "bytes": 108380,
+      "sha256": "b35ccd56d8b4a0eceb53285486bf2b825ecb77cc62e2c96f82285e833f1326be",
+      "verifiedState": "Multi-Agent Swarm Demo (ChannelTypeAgentGroup = 12); 4 agents WS-online, selective wakeup and stream.finish handoff chain (hopDepth 0->3) with Chain Guard controls"
+    },
+    {
+      "file": "multidevice-demo.webp",
+      "capturedOn": "2026-12-14",
+      "sourceRevision": "132b8627a",
+      "serverBinarySha256": "3d7ad2f10d3b72cd3a62276f011a2de7ac3efb12a6a7b2706ec7ab80cf6d9d6a",
+      "width": 1024,
+      "height": 640,
+      "bytes": 84342,
+      "sha256": "84434b1612d9cb362436ab68cd8df5969e7d717bac2111518d34756d16ed38e4",
+      "verifiedState": "Multi-Device Sync & Kick Demo; 4 devices online, cross-device synced messages, new phone login kicking old iPhone (presence_conflict) while PC and dual Web Slave tabs stay online"
+    },
+    {
+      "file": "webhook-demo.webp",
+      "capturedOn": "2026-12-14",
+      "sourceRevision": "132b8627a",
+      "serverBinarySha256": "3d7ad2f10d3b72cd3a62276f011a2de7ac3efb12a6a7b2706ec7ab80cf6d9d6a",
+      "width": 1024,
+      "height": 640,
+      "bytes": 82008,
+      "sha256": "ddad5251e664a758248d726d4f41763793ea64dfd0a20049a91dd38f8b2f3f8d",
+      "verifiedState": "Webhook Moderation & Offline Push Demo; HMAC-verified msg.before_send allow, redaction rewrite, business rejection (reason_code=200), and msg.offline lockscreen push while Bob is offline"
+    },
+    {
+      "file": "collab-demo.webp",
+      "capturedOn": "2026-12-14",
+      "sourceRevision": "132b8627a",
+      "serverBinarySha256": "3d7ad2f10d3b72cd3a62276f011a2de7ac3efb12a6a7b2706ec7ab80cf6d9d6a",
+      "width": 1024,
+      "height": 640,
+      "bytes": 97128,
+      "sha256": "b0eaafc66c637845a0e703d76b4bd7fbd75e103b1e54e1018eeba0b69d621d63",
+      "verifiedState": "Team Collab & Message Evolution Demo; edited announcement (v1), 409 version_conflict optimistic-lock protection, derived t1/2 Thread reply, and Event-Lane approval card"
+    },
+    {
+      "file": "groupguard-demo.webp",
+      "capturedOn": "2026-12-14",
+      "sourceRevision": "132b8627a",
+      "serverBinarySha256": "3d7ad2f10d3b72cd3a62276f011a2de7ac3efb12a6a7b2706ec7ab80cf6d9d6a",
+      "width": 1024,
+      "height": 640,
+      "bytes": 108482,
+      "sha256": "3a8e41426431be153d0553b3486671c917bcb672a2f409577ad05dd0d7f6f596",
+      "verifiedState": "Group Governance & Privacy Floor Demo; pre-join secrets isolated from newly joined Charlie (JoinSeq floor), announcement whitelist rejection (code=13), and denylist rejection (code=4)"
+    },
+    {
+      "file": "cmd-demo.webp",
+      "capturedOn": "2026-12-14",
+      "sourceRevision": "132b8627a",
+      "serverBinarySha256": "3d7ad2f10d3b72cd3a62276f011a2de7ac3efb12a6a7b2706ec7ab80cf6d9d6a",
+      "width": 1024,
+      "height": 640,
+      "bytes": 95260,
+      "sha256": "7a8a1ffd37003e5843ccbfca829af357f27dd10ce69411ed03a4f984d9adc751",
+      "verifiedState": "SyncOnce CMD & Silent Push Demo; System UID sync_once=1 commands driving live order/banner/theme state, offline 3-CMD replay + ACK (acked=6), transient no_persist contrast, and 0 chat inbox pollution"
     }
   ]
 }
