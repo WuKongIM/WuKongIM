@@ -231,6 +231,13 @@ type ServiceOptions struct {
 	TraceOperationFor func([]byte) uint8 `json:"-"`
 	// MaxPayload bounds accepted payload bytes for this service; zero means use the transport frame limit.
 	MaxPayload int
+	// RecycleExecContext enables Service-scoped execution context pooling for
+	// explicitly audited synchronous handlers that never retain ctx after
+	// returning. Contexts whose Done() channel is observed, or that race with
+	// cancellation, timeout, service stop, or handler panic, are always retired
+	// to GC instead of recycled. Leave false (the default) for any handler that
+	// may pass ctx to asynchronous work outliving the handler return.
+	RecycleExecContext bool
 }
 
 // Validate rejects service settings that would create unbounded or unusable work queues.

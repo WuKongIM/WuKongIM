@@ -419,6 +419,17 @@ func (s *TransportServer) serviceOptions(serviceID uint8) transport.ServiceOptio
 	case RPCChannelLastVisible, RPCChannelConversationHeads, RPCChannelCommittedReads, RPCSlotStatus, RPCNodeSendPermissions, RPCNodeMessageUpdates, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotMQTTMetadata, RPCChannelMQTTConsumerRead, RPCChannelWillReceipt, RPCChannelMQTTOriginals:
 		opts.CancelRunning = true
 	}
+	// Audited synchronous hot-path services never retain ctx after handler return,
+	// allowing Service-scoped execution context pooling (with automatic GC
+	// retirement on any Done() observation, panic, or cancellation race).
+	switch serviceID {
+	case MsgSlotRaft, MsgSlotRaftBatch, RPCControlRaft,
+		RPCChannelQuorumExchange,
+		RPCNodeSendPermissions, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotStatus,
+		RPCPresenceAuthority, RPCDeliveryPush,
+		RPCChannelLastVisible, RPCChannelConversationHeads, RPCChannelCommittedReads:
+		opts.RecycleExecContext = true
+	}
 	return opts
 }
 

@@ -448,7 +448,7 @@ func (s *Server) dispatchRPCRequest(ctx context.Context, inbound conn.Inbound) {
 	if err := service.Enqueue(rpc.Request{Context: requestCtx, Finisher: responder, TraceQueue: queue, Dispatch: dispatch, Payload: inbound.Payload, Responder: responder}); err != nil {
 		dispatch.Mark(rpctrace.DispatchErrorDeliver)
 		queue.End(core.RPCTraceResult(err))
-		responder.Finish()
+		responder.FinishReusable()
 		s.sendRPCError(ctx, inbound, err)
 		return
 	}
@@ -533,6 +533,22 @@ func (r *rpcResponder) RespondBorrowed(resp rpc.Response) {
 func (r *rpcResponder) Finish() {
 	if r.finisher != nil {
 		r.finisher.Finish()
+	}
+	*r = rpcResponder{}
+	rpcResponderPool.Put(r)
+}
+
+func (r *rpcResponder) FinishReusable() {
+	if r.finisher != nil {
+		if r.trace == nil {
+			if reusable, ok := r.finisher.(rpc.ReusableRequestFinisher); ok {
+				reusable.FinishReusable()
+			} else {
+				r.finisher.Finish()
+			}
+		} else {
+			r.finisher.Finish()
+		}
 	}
 	*r = rpcResponder{}
 	rpcResponderPool.Put(r)

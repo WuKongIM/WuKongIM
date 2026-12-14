@@ -80,8 +80,53 @@ func (f *Future) Wait(ctx context.Context) ([]SendBatchItemResult, error) {
 	}
 }
 
+type futureCancelNotifier interface {
+	InstallCancelNotify(notify func()) (installed bool, alreadyDone bool)
+	DetachCancelNotify()
+}
+
+type cancelNotifyWaiter struct {
+	ch     chan struct{}
+	wakeFn func()
+}
+
+var cancelNotifyWaiterPool = sync.Pool{
+	New: func() any {
+		w := &cancelNotifyWaiter{ch: make(chan struct{}, 1)}
+		w.wakeFn = func() {
+			select {
+			case w.ch <- struct{}{}:
+			default:
+			}
+		}
+		return w
+	},
+}
+
+func acquireCancelNotifyWaiter() *cancelNotifyWaiter {
+	w := cancelNotifyWaiterPool.Get().(*cancelNotifyWaiter)
+	select {
+	case <-w.ch:
+	default:
+	}
+	return w
+}
+
+func releaseCancelNotifyWaiter(w *cancelNotifyWaiter) {
+	if w == nil {
+		return
+	}
+	select {
+	case <-w.ch:
+	default:
+	}
+	cancelNotifyWaiterPool.Put(w)
+}
+
 // WaitOne blocks until a single-item Future completes or ctx expires, returning
-// the single result by value without allocating a snapshot slice.
+// the single result by value without allocating a snapshot slice. When ctx
+// supports zero-allocation InstallCancelNotify, WaitOne avoids materializing
+// a lazy ctx.Done() channel.
 func (f *Future) WaitOne(ctx context.Context) (SendBatchItemResult, error) {
 	if f == nil {
 		return SendBatchItemResult{}, ErrAppendResultMissing
@@ -93,6 +138,27 @@ func (f *Future) WaitOne(ctx context.Context) (SendBatchItemResult, error) {
 	case <-f.done:
 		return f.snapshotOne()
 	default:
+	}
+	if cn, ok := ctx.(futureCancelNotifier); ok {
+		w := acquireCancelNotifyWaiter()
+		installed, alreadyDone := cn.InstallCancelNotify(w.wakeFn)
+		if alreadyDone {
+			releaseCancelNotifyWaiter(w)
+			return SendBatchItemResult{}, ctx.Err()
+		}
+		if installed {
+			select {
+			case <-f.done:
+				cn.DetachCancelNotify()
+				releaseCancelNotifyWaiter(w)
+				return f.snapshotOne()
+			case <-w.ch:
+				cn.DetachCancelNotify()
+				releaseCancelNotifyWaiter(w)
+				return SendBatchItemResult{}, ctx.Err()
+			}
+		}
+		releaseCancelNotifyWaiter(w)
 	}
 	select {
 	case <-f.done:

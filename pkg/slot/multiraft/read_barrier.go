@@ -22,14 +22,38 @@ const (
 
 var readBarrierBatchBucketCaps = [3]int{4, 16, 64}
 
-// readBarrierBatch pools a contiguous readBarrierRequest slab and its buffered
-// completion index channel for multi-Slot ReadBarriers, scoped to one Runtime.
+type barrierCancelNotifier interface {
+	InstallCancelNotify(notify func()) (installed bool, alreadyDone bool)
+	DetachCancelNotify()
+}
+
+// readBarrierBatch pools a contiguous readBarrierRequest slab, its buffered
+// completion index channel, and a reusable cancel-notify channel for multi-Slot
+// ReadBarriers, scoped to one Runtime.
 type readBarrierBatch struct {
 	reqs         []readBarrierRequest
 	resp         chan int
+	cancelCh     chan struct{}
+	cancelWakeFn func()
 	ownerRuntime *Runtime
 	owners       atomic.Int32
 	bucket       int
+}
+
+func newReadBarrierBatch(capSize, bucket int) *readBarrierBatch {
+	b := &readBarrierBatch{
+		reqs:     make([]readBarrierRequest, capSize),
+		resp:     make(chan int, capSize),
+		cancelCh: make(chan struct{}, 1),
+		bucket:   bucket,
+	}
+	b.cancelWakeFn = func() {
+		select {
+		case b.cancelCh <- struct{}{}:
+		default:
+		}
+	}
+	return b
 }
 
 func readBarrierBatchBucket(n int) (int, int, bool) {
@@ -44,10 +68,7 @@ func readBarrierBatchBucket(n int) (int, int, bool) {
 func (r *Runtime) acquireReadBarrierBatch(n int) *readBarrierBatch {
 	bucket, capSize, poolable := readBarrierBatchBucket(n)
 	if !poolable {
-		return &readBarrierBatch{
-			reqs: make([]readBarrierRequest, n),
-			resp: make(chan int, n),
-		}
+		return newReadBarrierBatch(n, -1)
 	}
 	var batch *readBarrierBatch
 	r.readBarrierMu.Lock()
@@ -62,17 +83,10 @@ func (r *Runtime) acquireReadBarrierBatch(n int) *readBarrierBatch {
 	closed := r.readBarriersClosed
 	r.readBarrierMu.Unlock()
 	if closed {
-		return &readBarrierBatch{
-			reqs: make([]readBarrierRequest, n),
-			resp: make(chan int, n),
-		}
+		return newReadBarrierBatch(n, -1)
 	}
 	if batch == nil {
-		batch = &readBarrierBatch{
-			reqs:   make([]readBarrierRequest, capSize),
-			resp:   make(chan int, capSize),
-			bucket: bucket,
-		}
+		batch = newReadBarrierBatch(capSize, bucket)
 	}
 	batch.ownerRuntime = r
 	batch.owners.Store(1)
@@ -124,6 +138,12 @@ func (b *readBarrierBatch) dropOwner() {
 		req.timing.Store(nil)
 		req.ownerBatch = nil
 		req.workerReleased.Store(false)
+	}
+	if b.cancelCh != nil {
+		select {
+		case <-b.cancelCh:
+		default:
+		}
 	}
 	for {
 		select {
@@ -184,14 +204,16 @@ func decodeReadBarrierKey(raw []byte) (readBarrierKey, bool) {
 // durable local apply. Canceled unconfirmed requests remain counted until Raft
 // answers or leadership changes, bounding Raft's own uncancelable read queue.
 type readBarrierRequest struct {
-	ctx       context.Context
-	resp      chan error
-	batchResp chan int
-	batchIdx  int
-	result    error
-	done      atomic.Bool
-	term      uint64
-	index     uint64
+	ctx          context.Context
+	resp         chan error
+	cancelCh     chan struct{}
+	cancelWakeFn func()
+	batchResp    chan int
+	batchIdx     int
+	result       error
+	done         atomic.Bool
+	term         uint64
+	index        uint64
 	// key stores the 16-byte ReadIndex context inline in the request struct so
 	// RawNode.ReadIndex(request.key[:]) avoids per-barrier string/[]byte allocs.
 	key readBarrierKey
@@ -219,7 +241,16 @@ func (r *Runtime) acquireReadBarrierRequest(ctx context.Context) *readBarrierReq
 	}
 	r.readBarrierMu.Unlock()
 	if req == nil {
-		req = &readBarrierRequest{resp: make(chan error, 1)}
+		req = &readBarrierRequest{
+			resp:     make(chan error, 1),
+			cancelCh: make(chan struct{}, 1),
+		}
+		req.cancelWakeFn = func() {
+			select {
+			case req.cancelCh <- struct{}{}:
+			default:
+			}
+		}
 	}
 	req.ctx = ctx
 	req.ownerRuntime = r
@@ -292,6 +323,12 @@ func (r *readBarrierRequest) dropOwner() {
 	select {
 	case <-r.resp:
 	default:
+	}
+	if r.cancelCh != nil {
+		select {
+		case <-r.cancelCh:
+		default:
+		}
 	}
 	rt.putReadBarrierRequest(r)
 }
@@ -492,12 +529,40 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 	}
 
 	canceled := false
+	var cancelCh <-chan struct{}
+	if remaining > 0 {
+		if cn, ok := ctx.(barrierCancelNotifier); ok && batch.cancelCh != nil {
+			select {
+			case <-batch.cancelCh:
+			default:
+			}
+			installed, alreadyDone := cn.InstallCancelNotify(batch.cancelWakeFn)
+			if alreadyDone {
+				canceled = true
+				ctxErr := ctx.Err()
+				if ctxErr == nil {
+					ctxErr = context.Canceled
+				}
+				for _, sIdx := range submitted {
+					reqSlab[sIdx].finish(ctxErr)
+				}
+			} else if installed {
+				cancelCh = batch.cancelCh
+				// LIFO defer ensures DetachCancelNotify completes before batch.releaseCaller.
+				defer cn.DetachCancelNotify()
+			} else {
+				cancelCh = ctx.Done()
+			}
+		} else {
+			cancelCh = ctx.Done()
+		}
+	}
 	for remaining > 0 {
 		var idx int
 		if !canceled {
 			select {
 			case idx = <-batchResp:
-			case <-ctx.Done():
+			case <-cancelCh:
 				canceled = true
 				ctxErr := ctx.Err()
 				for _, sIdx := range submitted {
@@ -754,6 +819,36 @@ func (r *Runtime) readBarrier(ctx context.Context, slotID SlotID) (err error) {
 		return err
 	}
 	r.scheduler.enqueue(slotID)
+	select {
+	case err := <-request.resp:
+		return err
+	default:
+	}
+	if cn, ok := ctx.(barrierCancelNotifier); ok && request.cancelCh != nil {
+		select {
+		case <-request.cancelCh:
+		default:
+		}
+		installed, alreadyDone := cn.InstallCancelNotify(request.cancelWakeFn)
+		if alreadyDone {
+			ctxErr := ctx.Err()
+			if ctxErr == nil {
+				ctxErr = context.Canceled
+			}
+			request.finish(ctxErr)
+			return <-request.resp
+		}
+		if installed {
+			defer cn.DetachCancelNotify()
+			select {
+			case err := <-request.resp:
+				return err
+			case <-request.cancelCh:
+				request.finish(ctx.Err())
+				return <-request.resp
+			}
+		}
+	}
 	select {
 	case err := <-request.resp:
 		return err

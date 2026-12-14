@@ -20,6 +20,8 @@ const (
 	serviceExecShardCount   = 8
 	maxServiceExecTimerPool = 64
 	minServiceExecTimerPool = 8
+	maxServiceExecCtxPool   = 256
+	minServiceExecCtxPool   = 16
 )
 
 var closedServiceExecDone = func() chan struct{} {
@@ -96,12 +98,12 @@ func (s *Service) attachExecContext(arm *serviceExecArmed) bool {
 	return true
 }
 
-func (s *Service) detachExecContext(arm *serviceExecArmed) {
+func (s *Service) detachExecContext(arm *serviceExecArmed) bool {
 	shard := &s.execCtxShards[arm.serviceShard]
 	shard.mu.Lock()
 	if !arm.inServiceList {
 		shard.mu.Unlock()
-		return
+		return false
 	}
 	if arm.servicePrev != nil {
 		arm.servicePrev.serviceNext = arm.serviceNext
@@ -117,6 +119,7 @@ func (s *Service) detachExecContext(arm *serviceExecArmed) {
 	arm.serviceNext = nil
 	arm.inServiceList = false
 	shard.mu.Unlock()
+	return true
 }
 
 func (s *Service) cancelExecContexts() {
@@ -168,17 +171,101 @@ func (s *Service) acquireExecTimer(d time.Duration, target *serviceExecContext) 
 	return pt
 }
 
-func (s *Service) releaseExecTimer(pt *serviceExecTimer) {
+func (s *Service) releaseExecTimer(pt *serviceExecTimer) bool {
 	if pt == nil {
-		return
+		return true
 	}
 	if !pt.disarm() {
-		return
+		return false
 	}
 	limit := s.execTimerPoolLimit()
 	s.execTimerMu.Lock()
 	if !s.execTimersClosed && len(s.execTimerPool) < limit {
 		s.execTimerPool = append(s.execTimerPool, pt)
+	}
+	s.execTimerMu.Unlock()
+	return true
+}
+
+func (s *Service) execCtxPoolLimit() int {
+	limit := s.opts.Concurrency * 2
+	if limit < minServiceExecCtxPool {
+		limit = minServiceExecCtxPool
+	}
+	if limit > maxServiceExecCtxPool {
+		limit = maxServiceExecCtxPool
+	}
+	return limit
+}
+
+// pooledExecContext pairs a serviceExecContext with its embedded inlineArmed
+// state for audited synchronous services (ServiceOptions.RecycleExecContext),
+// eliminating both context and armed-state heap allocations on the hot path.
+type pooledExecContext struct {
+	ctx         serviceExecContext
+	inlineArmed serviceExecArmed
+}
+
+func (s *Service) acquireExecContext(parent, serviceCtx context.Context, timeout time.Duration) *serviceExecContext {
+	var (
+		deadline time.Time
+		flags    uint8
+	)
+	if parentDeadline, ok := parent.Deadline(); ok {
+		deadline = parentDeadline
+		flags |= execFlagHasDeadline | execFlagDeadlineFromParent
+	}
+	if timeout > 0 {
+		d := time.Now().Add(timeout)
+		if flags&execFlagHasDeadline == 0 || d.Before(deadline) {
+			deadline = d
+			flags = (flags | execFlagHasDeadline) &^ execFlagDeadlineFromParent
+		}
+	}
+	if serviceCtx != nil {
+		if serviceCtx == s.ctx {
+			flags |= execFlagWatchOwnerService
+		} else {
+			return newServiceExecContextWithOwner(parent, serviceCtx, s, timeout)
+		}
+	}
+	var pe *pooledExecContext
+	s.execTimerMu.Lock()
+	if !s.execTimersClosed {
+		if n := len(s.execCtxPool); n > 0 {
+			pe = s.execCtxPool[n-1]
+			s.execCtxPool[n-1] = nil
+			s.execCtxPool = s.execCtxPool[:n-1]
+		}
+	}
+	closed := s.execTimersClosed
+	s.execTimerMu.Unlock()
+	if closed {
+		return newServiceExecContextWithOwner(parent, serviceCtx, s, timeout)
+	}
+	if pe == nil {
+		pe = &pooledExecContext{}
+		pe.ctx.pooled = pe
+		pe.inlineArmed.ownerCtx = &pe.ctx
+	}
+	c := &pe.ctx
+	c.parent = parent
+	c.deadline = deadline
+	c.owner = s
+	c.flags = flags
+	c.armed.Store(nil)
+	c.state.Store(execContextActive)
+	return c
+}
+
+func (s *Service) putExecContext(pe *pooledExecContext) {
+	if s == nil || pe == nil {
+		return
+	}
+	limit := s.execCtxPoolLimit()
+	s.execTimerMu.Lock()
+	if !s.execTimersClosed && len(s.execCtxPool) < limit {
+		s.execCtxPool = append(s.execCtxPool, pe)
 	}
 	s.execTimerMu.Unlock()
 }
@@ -187,6 +274,7 @@ func (s *Service) closeExecTimers() {
 	s.execTimerMu.Lock()
 	s.execTimersClosed = true
 	s.execTimerPool = nil
+	s.execCtxPool = nil
 	s.execTimerMu.Unlock()
 }
 
@@ -221,13 +309,15 @@ type serviceExecArmed struct {
 
 // serviceExecContext implements context.Context for a single RPC handler
 // invocation with lazy Done() channel, timer, and parent cancellation hooks.
-// Armed-only fields live in serviceExecArmed so unarmed handlers allocate a
-// compact 64-byte context with zero timers, channels, or mutexes. Instances
-// are never pooled so handlers retaining ctx after return stay memory-safe.
+// Armed-only fields live in serviceExecArmed so unarmed handlers stay compact.
+// Instances are pooled only when ServiceOptions.RecycleExecContext is enabled
+// (non-nil pooled back-pointer) and are retired to GC on any Done() observation,
+// panic, or concurrent cancel/expiry/stop race.
 type serviceExecContext struct {
 	parent   context.Context
 	deadline time.Time
 	owner    *Service
+	pooled   *pooledExecContext
 	// state and armed use a Dekker pattern so finish() avoids mu on the common
 	// path where Done() was never invoked.
 	armed atomic.Pointer[serviceExecArmed]
@@ -323,7 +413,12 @@ func (c *serviceExecContext) getOrCreateArmed() *serviceExecArmed {
 	if arm != nil {
 		return arm
 	}
-	cand := &serviceExecArmed{ownerCtx: c}
+	var cand *serviceExecArmed
+	if c.pooled != nil {
+		cand = &c.pooled.inlineArmed
+	} else {
+		cand = &serviceExecArmed{ownerCtx: c}
+	}
 	if c.armed.CompareAndSwap(nil, cand) {
 		return cand
 	}
@@ -470,7 +565,42 @@ func (c *serviceExecContext) OnExecParentCanceled(err error) {
 }
 
 func (c *serviceExecContext) finish() {
-	c.terminate(execContextCanceled)
+	c.finishWithPanic(false)
+}
+
+func (c *serviceExecContext) finishWithPanic(panicked bool) {
+	if !c.state.CompareAndSwap(execContextActive, execContextCanceled) {
+		return
+	}
+	canRecycle := !panicked && c.pooled != nil && c.owner != nil
+	arm := c.armed.Load()
+	if arm == nil {
+		if canRecycle {
+			owner := c.owner
+			pe := c.pooled
+			c.parent = nil
+			c.deadline = time.Time{}
+			c.owner = nil
+			c.flags = 0
+			c.state.Store(execContextActive)
+			owner.putExecContext(pe)
+		}
+		return
+	}
+	safe := c.cleanupArmed(arm, canRecycle)
+	if safe {
+		owner := c.owner
+		pe := c.pooled
+		arm.armedWatchers = false
+		arm.serviceShard = 0
+		c.armed.Store(nil)
+		c.parent = nil
+		c.deadline = time.Time{}
+		c.owner = nil
+		c.flags = 0
+		c.state.Store(execContextActive)
+		owner.putExecContext(pe)
+	}
 }
 
 func (c *serviceExecContext) onExpire() {
@@ -505,6 +635,10 @@ func (c *serviceExecContext) terminate(target uint32) {
 	if arm == nil {
 		return
 	}
+	c.cleanupArmed(arm, false)
+}
+
+func (c *serviceExecContext) cleanupArmed(arm *serviceExecArmed, checkRecyclable bool) bool {
 	arm.mu.Lock()
 	done := arm.done
 	notify := arm.notify
@@ -518,6 +652,7 @@ func (c *serviceExecContext) terminate(target uint32) {
 	serviceWatched := arm.serviceWatched
 	stopParent := arm.stopParent
 	stopService := arm.stopService
+	customServiceCtx := arm.customServiceCtx
 	arm.timer = nil
 	arm.pooledTimer = nil
 	arm.parentOwner = nil
@@ -525,27 +660,39 @@ func (c *serviceExecContext) terminate(target uint32) {
 	arm.stopParent = nil
 	arm.stopService = nil
 	arm.mu.Unlock()
+	safe := checkRecyclable && done == nil && timer == nil && customServiceCtx == nil && notify == nil
 	if pooledTimer != nil {
-		c.owner.releaseExecTimer(pooledTimer)
+		if !c.owner.releaseExecTimer(pooledTimer) {
+			safe = false
+		}
 	}
 	if timer != nil {
 		timer.Stop()
 	}
 	if parentOwner != nil {
-		parentOwner.DetachExecWatcher()
+		if !parentOwner.DetachExecWatcher() {
+			safe = false
+		}
 	}
 	if stopParent != nil {
-		stopParent()
+		if !stopParent() {
+			safe = false
+		}
 	}
 	if serviceWatched {
-		c.owner.detachExecContext(arm)
+		if !c.owner.detachExecContext(arm) {
+			safe = false
+		}
 	}
 	if stopService != nil {
-		stopService()
+		if !stopService() {
+			safe = false
+		}
 	}
 	if done != nil {
 		close(done)
 	}
+	return safe
 }
 
 var _ ExecCancelWatcher = (*serviceExecContext)(nil)

@@ -101,22 +101,56 @@ func (c *Conn) TrackInboundRequest(id uint64, budget time.Duration) (context.Con
 		entry       inboundRequestEntry
 		finisher    rpc.RequestFinisher
 		budgetOwner *budgetedInboundContext
+		bt          *connBudgetTimer
 	)
 	if budget > 0 {
-		budgetOwner = &budgetedInboundContext{
-			conn:     c,
-			id:       id,
-			deadline: time.Now().Add(budget),
+		deadline := time.Now().Add(budget)
+		c.inboundMu.Lock()
+		if c.ctx.Err() != nil {
+			c.inboundMu.Unlock()
+			return nil, nil, core.ErrStopped
+		}
+		if c.inboundRequests == nil {
+			c.inboundRequests = make(map[uint64]inboundRequestEntry)
+		}
+		if _, exists := c.inboundRequests[id]; exists {
+			c.inboundMu.Unlock()
+			return nil, nil, fmt.Errorf("%w: duplicate request id", core.ErrInvalidFrame)
+		}
+		if n := len(c.budgetCtxPool); n > 0 {
+			budgetOwner = c.budgetCtxPool[n-1]
+			c.budgetCtxPool[n-1] = nil
+			c.budgetCtxPool = c.budgetCtxPool[:n-1]
+			budgetOwner.id = id
+			budgetOwner.deadline = deadline
+			budgetOwner.externalClaimed = false
+			budgetOwner.watchInstalled = false
+			budgetOwner.execWatchInstalled = false
+			budgetOwner.state.Store(inboundBudgetActive)
+		} else {
+			budgetOwner = &budgetedInboundContext{
+				conn:     c,
+				id:       id,
+				deadline: deadline,
+			}
 		}
 		ctx = budgetOwner
 		entry = inboundRequestEntry{budgetOwner: budgetOwner}
 		finisher = budgetOwner
-	} else {
-		owner := &inboundQueueContext{conn: c, id: id}
-		ctx = owner
-		entry = inboundRequestEntry{owner: owner}
-		finisher = owner
+		c.inboundRequests[id] = entry
+		if n := len(c.budgetTimerPool); n > 0 {
+			bt = c.budgetTimerPool[n-1]
+			c.budgetTimerPool[n-1] = nil
+			c.budgetTimerPool = c.budgetTimerPool[:n-1]
+		}
+		c.inboundMu.Unlock()
+		budgetOwner.startTimer(budget, bt)
+		return ctx, finisher, nil
 	}
+	owner := &inboundQueueContext{conn: c, id: id}
+	ctx = owner
+	entry = inboundRequestEntry{owner: owner}
+	finisher = owner
 	c.inboundMu.Lock()
 	if c.ctx.Err() != nil {
 		c.inboundMu.Unlock()
@@ -132,18 +166,7 @@ func (c *Conn) TrackInboundRequest(id uint64, budget time.Duration) (context.Con
 		return nil, nil, fmt.Errorf("%w: duplicate request id", core.ErrInvalidFrame)
 	}
 	c.inboundRequests[id] = entry
-	var bt *connBudgetTimer
-	if budgetOwner != nil {
-		if n := len(c.budgetTimerPool); n > 0 {
-			bt = c.budgetTimerPool[n-1]
-			c.budgetTimerPool[n-1] = nil
-			c.budgetTimerPool = c.budgetTimerPool[:n-1]
-		}
-	}
 	c.inboundMu.Unlock()
-	if budgetOwner != nil {
-		budgetOwner.startTimer(budget, bt)
-	}
 	return ctx, finisher, nil
 }
 
@@ -151,6 +174,9 @@ func (c *Conn) TrackInboundRequest(id uint64, budget time.Duration) (context.Con
 func (c *Conn) CancelInbound(id uint64) {
 	c.inboundMu.Lock()
 	entry := c.inboundRequests[id]
+	if entry.budgetOwner != nil {
+		entry.budgetOwner.externalClaimed = true
+	}
 	c.inboundMu.Unlock()
 	entry.doCancel()
 }
@@ -161,6 +187,7 @@ func (c *Conn) cancelInboundRequests() {
 	c.inboundRequests = nil
 	c.budgetTimersClosed = true
 	c.budgetTimerPool = nil
+	c.budgetCtxPool = nil
 	c.inboundMu.Unlock()
 	for _, entry := range requests {
 		entry.doCancel()
