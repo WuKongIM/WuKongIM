@@ -82,17 +82,22 @@ func (pt *cohortExecTimer) fire() {
 // cohortExecContext is embedded inside sendPermissionCohort so cohort execution
 // avoids context.WithCancel, context.WithDeadline, cancel closures, and eager
 // Done() channel allocations while preserving exact cancellation, deadline, and
-// CloseSendPermissionReads timer draining semantics.
+// CloseSendPermissionReads timer draining semantics. Cohorts whose Done() was
+// observed or whose armed timer was not cleanly disarmed retire instead of
+// resetting in place so late context readers never observe a zeroed state.
 type cohortExecContext struct {
-	store    *Store
-	state    atomic.Uint32
-	armed    atomic.Bool
-	mu       sync.Mutex
-	deadline time.Time
-	done     chan struct{}
-	closed   bool
-	timer    *cohortExecTimer
-	notify   func()
+	store               *Store
+	state               atomic.Uint32
+	armed               atomic.Bool
+	doneObserved        atomic.Bool
+	timerArmed          atomic.Bool
+	timerStoppedCleanly atomic.Bool
+	mu                  sync.Mutex
+	deadline            time.Time
+	done                chan struct{}
+	closed              bool
+	timer               *cohortExecTimer
+	notify              func()
 }
 
 func (c *cohortExecContext) setDeadline(d time.Time) {
@@ -151,11 +156,13 @@ func (c *cohortExecContext) armTimerLocked() bool {
 	}
 	pt := c.store.acquirePermissionExecTimer()
 	c.timer = pt
+	c.timerArmed.Store(true)
 	pt.arm(c, remaining)
 	return true
 }
 
 func (c *cohortExecContext) Done() <-chan struct{} {
+	c.doneObserved.Store(true)
 	if c.state.Load() != cohortExecActive {
 		return closedCohortExecDone
 	}
@@ -230,6 +237,7 @@ func (c *cohortExecContext) terminate(next uint32) {
 		return
 	}
 	c.mu.Lock()
+	store := c.store
 	pt := c.timer
 	c.timer = nil
 	notify := c.notify
@@ -243,8 +251,26 @@ func (c *cohortExecContext) terminate(next uint32) {
 	}
 	c.mu.Unlock()
 	if pt != nil {
-		c.store.releasePermissionExecTimer(pt)
+		if store.releasePermissionExecTimer(pt) {
+			c.timerStoppedCleanly.Store(true)
+		}
 	}
+}
+
+// canRecycle reports whether this embedded context has no remaining external
+// readers (no Done() channel was observed and any armed exec timer was stopped
+// before firing) so the owning cohort can be safely reset and pooled.
+func (c *cohortExecContext) canRecycle() bool {
+	if c.doneObserved.Load() {
+		return false
+	}
+	if c.state.Load() != cohortExecCanceled {
+		return false
+	}
+	if c.timerArmed.Load() && !c.timerStoppedCleanly.Load() {
+		return false
+	}
+	return true
 }
 
 // sendPermissionCohort owns only a sealed batch's fresh raw facts, never policy
@@ -740,7 +766,10 @@ func (s *Store) recycleSendPermissionCohortMemberLocked(m *sendPermissionCohortM
 }
 
 func (s *Store) recycleSendPermissionCohortLocked(c *sendPermissionCohort) {
-	if c == nil || c.done != nil {
+	if c == nil || c.done != nil || s.permissionCohortClosed || len(s.permissionCohortPool) >= sendPermissionCohortMaxActive {
+		return
+	}
+	if !c.execCtx.canRecycle() {
 		return
 	}
 	seal := c.seal
@@ -751,9 +780,7 @@ func (s *Store) recycleSendPermissionCohortLocked(c *sendPermissionCohort) {
 		}
 	}
 	*c = sendPermissionCohort{seal: seal}
-	if !s.permissionCohortClosed && len(s.permissionCohortPool) < sendPermissionCohortMaxActive {
-		s.permissionCohortPool = append(s.permissionCohortPool, c)
-	}
+	s.permissionCohortPool = append(s.permissionCohortPool, c)
 }
 
 // newSendPermissionCohortLocked registers ownership before any launch or Close.
@@ -917,21 +944,22 @@ func (s *Store) acquirePermissionExecTimer() *cohortExecTimer {
 	return &cohortExecTimer{}
 }
 
-func (s *Store) releasePermissionExecTimer(pt *cohortExecTimer) {
+func (s *Store) releasePermissionExecTimer(pt *cohortExecTimer) bool {
 	if pt == nil {
-		return
+		return false
 	}
 	if !pt.disarm() {
-		return
+		return false
 	}
 	s.permissionExecTimerMu.Lock()
 	if !s.permissionExecTimersClosed && len(s.permissionExecTimers) < sendPermissionCohortMaxActive {
 		s.permissionExecTimers = append(s.permissionExecTimers, pt)
 		s.permissionExecTimerMu.Unlock()
-		return
+		return true
 	}
 	s.permissionExecTimerMu.Unlock()
 	pt.stopForClose()
+	return true
 }
 
 func (s *Store) acquirePermissionResultSlice(n int) []PermissionMetadataReadResult {

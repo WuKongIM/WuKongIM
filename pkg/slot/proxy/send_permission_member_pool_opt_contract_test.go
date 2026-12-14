@@ -76,6 +76,7 @@ func TestSendPermissionCohortMemberPoolAndStringPackOptContract(t *testing.T) {
 			store.permissionCohortWindow = 2 * time.Millisecond
 
 			// Run multiple concurrent multi-member rounds so both cohort and member pools populate and reuse.
+			maxPooledCohorts := 0
 			for round := 0; round < 5; round++ {
 				var wg sync.WaitGroup
 				for c := 0; c < 6; c++ {
@@ -93,11 +94,18 @@ func TestSendPermissionCohortMemberPoolAndStringPackOptContract(t *testing.T) {
 					}()
 				}
 				wg.Wait()
+				synctest.Wait()
+				store.permissionCohortMu.Lock()
+				if n := len(store.permissionCohortPool); n > maxPooledCohorts {
+					maxPooledCohorts = n
+				}
+				require.LessOrEqual(t, len(store.permissionCohortPool), sendPermissionCohortMaxActive)
+				store.permissionCohortMu.Unlock()
 			}
 
 			store.permissionCohortMu.Lock()
 			require.Greater(t, len(store.permissionMembers), 0, "expected member pool to retain recycled members")
-			require.Greater(t, len(store.permissionCohortPool), 0, "expected cohort pool to retain recycled cohorts")
+			require.Greater(t, maxPooledCohorts, 0, "expected cohort pool to retain recycled cohorts")
 			require.LessOrEqual(t, len(store.permissionMembers), sendPermissionCohortMaxActive*2)
 			require.LessOrEqual(t, len(store.permissionCohortPool), sendPermissionCohortMaxActive)
 			store.permissionCohortMu.Unlock()
