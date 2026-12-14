@@ -1,6 +1,6 @@
 # WuKongIM Demo
 
-**共 12 个 Demo。** 一条命令启动并打开首页：
+**共 15 个 Demo。** 一条命令启动并打开首页：
 
 ```bash
 node demo/start.mjs
@@ -11,12 +11,12 @@ node demo/start.mjs
 
 | 启动行为 | 结果 |
 | --- | --- |
-| 自动准备 | WuKongIM 单节点集群 + 首页 + 模型代理 + 客服、Agent、MQTT、直播、Multi-Agent Swarm、多端协同、Webhook 风控、团队协同、群治理与业务指令演示后端 |
+| 自动准备 | WuKongIM 单节点集群 + 首页 + 模型代理 + 客服、Agent、MQTT、直播、Multi-Agent Swarm、多端协同、Webhook 风控、团队协同、群治理、业务指令、实时协同画板、音视频信令与全链路 X 光演示后端 |
 | 就绪后 | 自动打开首页；首页端口默认 5174，占用时换用空闲端口 |
 | Ctrl+C / 进程异常 | 关闭本次启动的全部进程 |
 | 数据与日志 | 每次独立目录 `demo/.runs/`；保留配置、日志、数据和 `run.json` |
 
-所有服务只监听本机，默认模拟模型无需 Key。十二个 Demo 自动指向本次集群（同时自动配置本机 HMAC 签名的 Webhook 风控接收器）。
+所有服务只监听本机，默认模拟模型无需 Key。十五个 Demo 自动指向本次集群（同时自动配置本机 HMAC 签名的 Webhook 风控接收器与回环诊断接口）。
 每个 Demo 顶部都有“返回首页”，聊天登录页也可返回；动态端口和刷新后仍指向进入时的首页。
 聊天 Demo 默认勾选“创建或更新演示凭据”，填写自选测试 UID / Token 即可登录；使用已有凭据时取消勾选。
 使用现有 WuKongIM 服务时，按下表各 Demo 的说明独立启动；Product HTTP 根地址会打开内嵌首页。
@@ -35,6 +35,9 @@ node demo/start.mjs
 | 团队协同与消息演化 | 乐观锁原地编辑（409 冲突）、原生 Thread 话题串与 Event Lane 表态恢复 | `/collabdemo/` | [collabdemo](collabdemo/README.md) |
 | 群治理与隐私边界 | `JoinSeq` 入群历史隔离、`DeletedToSeq` 清空不复活、公告白名单、全群禁言与拉黑 | `/groupguarddemo/` | [groupguarddemo](groupguarddemo/README.md) |
 | 业务指令与静默同步 | `SyncOnce` CMD 队列、System UID、断网按序追平 ACK 与零会话列表污染 | `/cmddemo/` | [cmddemo](cmddemo/README.md) |
+| 多人实时协同画板 | `no_persist=1` 瞬态光标零落盘、矢量笔画持久定序、断网补帧与刷新 100% 重放 | `/whiteboarddemo/` | [whiteboarddemo](whiteboarddemo/README.md) |
+| 音视频呼叫信令台 | `/user/onlinestatus` 探测、手机/电脑双端同振、`SyncOnce` 跨端止振与通话记录卡片 | `/calldemo/` | [calldemo](calldemo/README.md) |
+| 消息全链路 X 光透视台 | `X-WK-Trace-ID` 微秒级火焰条、Raft Slot 实时递进、黑名单零落盘证明与 `/top/v1` 脉搏 | `/tracedemo/` | [tracedemo](tracedemo/README.md) |
 
 MQTT Demo 的设备与店员工作台在浏览器中各自建立真实 MQTT 5 WebSocket 连接。
 演示后端只准备身份和门店群；告警、指令、执行回执与离线积压都经过 WuKongIM。

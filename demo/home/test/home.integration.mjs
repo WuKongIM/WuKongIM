@@ -49,7 +49,7 @@ try {
   check('catalog_redirect_preserves_query', redirect.status === 308 && redirect.headers.get('location') === '/demos/?from=test');
   const response = await fetch(api + '/demos/'), html = await response.text();
   check('catalog_is_embedded', response.ok && html.includes('WuKongIM Demo'));
-  check('twelve_scenario_cards', [...html.matchAll(/data-demo="[^"]+"/g)].length === 12);
+  check('fifteen_scenario_cards', [...html.matchAll(/data-demo="[^"]+"/g)].length === 15);
   check('index_revalidates', response.headers.get('cache-control') === 'no-cache' && !!response.headers.get('etag'));
   check('conditional_index_304', (await fetch(api + '/demos/', { headers: { 'If-None-Match': response.headers.get('etag') } })).status === 304);
   const head = await fetch(api + '/demos/', { method: 'HEAD' });
@@ -60,7 +60,7 @@ try {
     const asset = await fetch(api + path);
     check('home_asset_immutable', asset.ok && asset.headers.get('cache-control')?.includes('immutable'));
   }
-  const demos = [['chat', '/demo/'], ['stream', '/streamdemo/'], ['support', '/supportdemo/'], ['agent', '/agentdemo/'], ['mqtt', '/mqttdemo/'], ['live', '/livedemo/'], ['swarm', '/swarmdemo/'], ['multidevice', '/multidevicedemo/'], ['webhook', '/webhookdemo/'], ['collab', '/collabdemo/'], ['groupguard', '/groupguarddemo/'], ['cmd', '/cmddemo/']];
+  const demos = [['chat', '/demo/'], ['stream', '/streamdemo/'], ['support', '/supportdemo/'], ['agent', '/agentdemo/'], ['mqtt', '/mqttdemo/'], ['live', '/livedemo/'], ['swarm', '/swarmdemo/'], ['multidevice', '/multidevicedemo/'], ['webhook', '/webhookdemo/'], ['collab', '/collabdemo/'], ['groupguard', '/groupguarddemo/'], ['cmd', '/cmddemo/'], ['whiteboard', '/whiteboarddemo/'], ['call', '/calldemo/'], ['trace', '/tracedemo/']];
   for (const [name, path] of demos) {
     check(name + '_card_destination', html.includes(`href="${path}"`));
     const page = await fetch(api + path), index = await page.text();
@@ -70,7 +70,7 @@ try {
   check('missing_asset_is_404', (await fetch(api + '/demos/assets/missing.css')).status === 404);
   check('catalog_has_no_mutation_endpoint', (await fetch(api + '/demos/', { method: 'POST' })).status === 405);
   start('preview', process.execPath, ['server.mjs'], {
-    ...env, WK_DEMO_PORT: String(preview), WK_DEMO_CHAT_URL: api + '/demo/', WK_DEMO_STREAM_URL: api + '/streamdemo/', WK_DEMO_SUPPORT_URL: api + '/supportdemo/', WK_DEMO_AGENT_URL: api + '/agentdemo/', WK_DEMO_MQTT_URL: api + '/mqttdemo/', WK_DEMO_LIVE_URL: api + '/livedemo/', WK_DEMO_SWARM_URL: api + '/swarmdemo/', WK_DEMO_MULTIDEVICE_URL: api + '/multidevicedemo/', WK_DEMO_WEBHOOK_URL: api + '/webhookdemo/', WK_DEMO_COLLAB_URL: api + '/collabdemo/', WK_DEMO_GROUPGUARD_URL: api + '/groupguarddemo/', WK_DEMO_CMD_URL: api + '/cmddemo/',
+    ...env, WK_DEMO_PORT: String(preview), WK_DEMO_CHAT_URL: api + '/demo/', WK_DEMO_STREAM_URL: api + '/streamdemo/', WK_DEMO_SUPPORT_URL: api + '/supportdemo/', WK_DEMO_AGENT_URL: api + '/agentdemo/', WK_DEMO_MQTT_URL: api + '/mqttdemo/', WK_DEMO_LIVE_URL: api + '/livedemo/', WK_DEMO_SWARM_URL: api + '/swarmdemo/', WK_DEMO_MULTIDEVICE_URL: api + '/multidevicedemo/', WK_DEMO_WEBHOOK_URL: api + '/webhookdemo/', WK_DEMO_COLLAB_URL: api + '/collabdemo/', WK_DEMO_GROUPGUARD_URL: api + '/groupguarddemo/', WK_DEMO_CMD_URL: api + '/cmddemo/', WK_DEMO_WHITEBOARD_URL: api + '/whiteboarddemo/', WK_DEMO_CALL_URL: api + '/calldemo/', WK_DEMO_TRACE_URL: api + '/tracedemo/',
   });
   await ready(base + '/demos/');
   check('preview_home_works', (await fetch(base + '/demos/')).ok);

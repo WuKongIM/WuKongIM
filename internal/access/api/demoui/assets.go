@@ -2,7 +2,7 @@ package demoui
 
 import "embed"
 
-// embeddedHomeDist contains the read-only catalog for all twelve Demo scenarios.
+// embeddedHomeDist contains the read-only catalog for all fifteen Demo scenarios.
 //
 //go:embed all:homedist
 var embeddedHomeDist embed.FS
@@ -66,3 +66,18 @@ var embeddedGroupGuardDist embed.FS
 //
 //go:embed all:cmddist
 var embeddedCmdDist embed.FS
+
+// embeddedWhiteboardDist contains the Realtime Collaborative Whiteboard UI backed by its Demo process.
+//
+//go:embed all:whiteboarddist
+var embeddedWhiteboardDist embed.FS
+
+// embeddedCallDist contains the Audio/Video Call Signaling UI backed by its Demo process.
+//
+//go:embed all:calldist
+var embeddedCallDist embed.FS
+
+// embeddedTraceDist contains the Message Trace X-Ray UI backed by its Demo process.
+//
+//go:embed all:tracedist
+var embeddedTraceDist embed.FS

@@ -20,6 +20,9 @@ const destinations = new Map([
   ['/collabdemo/', process.env.WK_DEMO_COLLAB_URL || 'http://127.0.0.1:5184/collabdemo/'],
   ['/groupguarddemo/', process.env.WK_DEMO_GROUPGUARD_URL || 'http://127.0.0.1:5185/groupguarddemo/'],
   ['/cmddemo/', process.env.WK_DEMO_CMD_URL || 'http://127.0.0.1:5186/cmddemo/'],
+  ['/whiteboarddemo/', process.env.WK_DEMO_WHITEBOARD_URL || 'http://127.0.0.1:5187/whiteboarddemo/'],
+  ['/calldemo/', process.env.WK_DEMO_CALL_URL || 'http://127.0.0.1:5188/calldemo/'],
+  ['/tracedemo/', process.env.WK_DEMO_TRACE_URL || 'http://127.0.0.1:5189/tracedemo/'],
 ]);
 for (const [path, value] of destinations) {
   const url = new URL(value);

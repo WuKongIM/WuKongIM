@@ -58,6 +58,17 @@ listen_addr = "127.0.0.1:5001"
 external_ws_addr = "${ws}/ws"
 [manager]
 listen_addr = "127.0.0.1:5301"
+[observability]
+metrics_enable = true
+debug_api_enable = true
+[top]
+api_enable = true
+collect_interval = "1s"
+[diagnostics]
+enable = true
+sample_rate = 1.0
+deep_sample_rate = 1.0
+error_sample_rate = 1.0
 [gateway]
 token_auth_on = true
 listeners = [{name = "ws", network = "websocket", address = "127.0.0.1:5200", transport = "gnet", protocol = "wsmux"}, {name = "mqtt-ws", network = "websocket", address = "127.0.0.1:1884", path = "/mqtt", transport = "gnet", protocol = "mqtt"}]
@@ -155,11 +166,13 @@ server {
   try_files $uri $uri/ =404;
  }
 `;
-  front += ` # Keep internal WuKongIM webhook callback endpoints loopback-only; block external ingress.
+  front += ` # Keep internal WuKongIM webhook callbacks and loopback diagnostics endpoints blocked from external ingress.
  location = /webhookdemo/before-send { return 403; }
  location = /webhookdemo/hook { return 403; }
+ location ^~ /debug/ { return 403; }
+ location ^~ /top/ { return 403; }
 `;
-  for(const [name,port] of [['stream',5175],['support',5177],['agent',5178],['mqtt',5179],['live',5180],['swarm',5181],['multidevice',5182],['webhook',5183],['collab',5184],['groupguard',5185],['cmd',5186]]) {
+  for(const [name,port] of [['stream',5175],['support',5177],['agent',5178],['mqtt',5179],['live',5180],['swarm',5181],['multidevice',5182],['webhook',5183],['collab',5184],['groupguard',5185],['cmd',5186],['whiteboard',5187],['call',5188],['trace',5189]]) {
     if(name==='stream' && config.stream_ui_revision) continue;
     front += ` location /${name}demo/ {
   if ($demo_origin_allowed = 0) { return 403; }

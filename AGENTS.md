@@ -252,7 +252,7 @@ follow its authorization, retry, and monitoring contracts.
 | `docker/` | Development clusters, simulation, and observability configurations. |
 | `web/` | Manager React/Vite source. |
 | `demo/` | One-command loopback Demo launcher and process-level acceptance. |
-| `demo/shared/` | Shared catalog navigation and link styles for the twelve Demo frontends. |
+| `demo/shared/` | Shared catalog navigation and link styles for the fifteen Demo frontends. |
 | `demo/chatdemo/` | Embedded chat demo Vue/Vite source. |
 | `demo/home/` | Dependency-free Demo catalog, embedded bundle build and loopback preview. |
 | `demo/agentdemo/` | Task assistant UI, bounded tool-calling backend and process-level acceptance. |
@@ -266,4 +266,7 @@ follow its authorization, retry, and monitoring contracts.
 | `demo/collabdemo/` | Embedded Team Collab & Message Evolution UI, optimistic-lock `/message/update`, derived `t1/2/...` Thread, and Event Lane backend with process-level acceptance. |
 | `demo/groupguarddemo/` | Embedded Group Governance & Privacy Floor UI, `JoinSeq`/`DeletedToSeq` visibility isolation, whitelist/blacklist/send-ban backend, and process-level acceptance. |
 | `demo/cmddemo/` | Embedded SyncOnce CMD & Silent Push UI, System UID + `/message/cmd/bind` + `/message/sync`/`/message/syncack` backend, and process-level acceptance. |
+| `demo/whiteboarddemo/` | Embedded Realtime Collaborative Whiteboard UI, dual-layer `no_persist=1` transient cursor + durable `message_seq` replay backend, and process-level acceptance. |
+| `demo/calldemo/` | Embedded Audio/Video Call Signaling UI, `/user/onlinestatus` probe + dual-device ringing + `SyncOnce` cross-device stop-ring CMD backend, and process-level acceptance. |
+| `demo/tracedemo/` | Embedded Message Trace X-Ray UI, `X-WK-Trace-ID` loopback diagnostics + `/debug/cluster` Raft Slot + `/top/v1/snapshot` telemetry backend, and process-level acceptance. |
 | `resources/` | Repository resources used by product and tooling. |

@@ -23,6 +23,9 @@ var embeddedWebhookHandler = newBundleHandler(embeddedWebhookDist, "webhookdist"
 var embeddedCollabHandler = newBundleHandler(embeddedCollabDist, "collabdist")
 var embeddedGroupGuardHandler = newBundleHandler(embeddedGroupGuardDist, "groupguarddist")
 var embeddedCmdHandler = newBundleHandler(embeddedCmdDist, "cmddist")
+var embeddedWhiteboardHandler = newBundleHandler(embeddedWhiteboardDist, "whiteboarddist")
+var embeddedCallHandler = newBundleHandler(embeddedCallDist, "calldist")
+var embeddedTraceHandler = newBundleHandler(embeddedTraceDist, "tracedist")
 
 // HomeHandler returns the stateless catalog without starting Demo business work.
 func HomeHandler() http.Handler { return embeddedHomeHandler }
@@ -59,6 +62,15 @@ func GroupGuardHandler() http.Handler { return embeddedGroupGuardHandler }
 
 // CmdHandler serves the SyncOnce CMD & Silent Push UI; system commands stay in the Demo backend.
 func CmdHandler() http.Handler { return embeddedCmdHandler }
+
+// WhiteboardHandler serves the Collaborative Whiteboard UI; history replay stays in the Demo backend.
+func WhiteboardHandler() http.Handler { return embeddedWhiteboardHandler }
+
+// CallHandler serves the Call Signaling UI; presence probes and stop-ring CMDs stay in the Demo backend.
+func CallHandler() http.Handler { return embeddedCallHandler }
+
+// TraceHandler serves the Message Trace X-Ray UI; loopback diagnostics queries stay in the Demo backend.
+func TraceHandler() http.Handler { return embeddedTraceHandler }
 
 // Handler returns the read-only HTTP handler for the embedded chat Demo.
 func Handler() http.Handler {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="体验 WuKongIM 的十二个 Demo：即时聊天、流式回复、在线客服、Agent 任务助手、MQTT 智能门店、直播弹幕、Multi-Agent 群聊协作、多端同步与互踢、内容审核与离线推送、团队协同与消息演化、群治理与隐私边界、业务指令与静默同步。">
+  <meta name="description" content="体验 WuKongIM 的十五个 Demo：即时聊天、流式回复、在线客服、Agent 任务助手、MQTT 智能门店、直播弹幕、Multi-Agent 群聊协作、多端同步与互踢、内容审核与离线推送、团队协同与消息演化、群治理与隐私边界、业务指令与静默同步、多人实时协同画板、音视频呼叫信令台与消息全链路 X 光透视台。">
   <meta name="theme-color" content="#f8f9f5">
   <title>WuKongIM Demo · 从消息到任务</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23ffda70'/%3E%3Ctext x='20' y='29' text-anchor='middle' font-family='sans-serif' font-size='27' font-weight='700'%3EW%3C/text%3E%3C/svg%3E">
@@ -23,6 +23,9 @@
     <symbol id="collab-icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h7"/><path d="m16 14 2 2 4-4"/></symbol>
     <symbol id="groupguard-icon" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 19a6 6 0 0 1 12 0"/><path d="M17 11l2 2 4-4"/></symbol>
     <symbol id="cmd-icon" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></symbol>
+    <symbol id="whiteboard-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 13c2-4 4-4 5 0s3 2 5-3M8 21l2-3M16 21l-2-3"/></symbol>
+    <symbol id="call-icon" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.8 19.8 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92Z"/></symbol>
+    <symbol id="trace-icon" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
     <symbol id="arrow-icon" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></symbol>
     <symbol id="check-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
   </svg>
@@ -53,7 +56,7 @@
       </div>
     </section>
     <section id="demos" aria-labelledby="demos-title">
-      <div class="section-heading"><h2 id="demos-title">找到你的场景 <span>12 个 Demo</span></h2><p>连接聊天协同、AI 与多 Agent、物联网设备、群治理风控与实时业务指令。</p></div>
+      <div class="section-heading"><h2 id="demos-title">找到你的场景 <span>15 个 Demo</span></h2><p>连接聊天协同、AI 与多 Agent、实时画板、音视频信令、物联网与内核诊断。</p></div>
       <div class="demo-grid">
         <a class="demo-card chat-card" data-demo="chat" href="/demo/" aria-labelledby="chat-title" aria-describedby="chat-description">
           <div class="card-preview chat-preview" aria-hidden="true">
@@ -261,9 +264,70 @@
             <div class="card-action"><span>进入指令 Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
+        <a class="demo-card whiteboard-card" data-demo="whiteboard" href="/whiteboarddemo/" aria-labelledby="whiteboard-title" aria-describedby="whiteboard-description">
+          <div class="card-preview whiteboard-preview" aria-hidden="true">
+            <div class="mini-card-stage">
+              <div class="mini-topline"><strong>双层协同画板 · Alice × Bob</strong><span><i></i>实时同步</span></div>
+              <div class="mini-wh-rows">
+                <div class="wh-row rewrite"><b>no_persist</b><span>高频光标移动 + 虚线预览 · 0 落盘</span></div>
+                <div class="wh-row ok"><b>durable seq</b><span>矢量笔画/图形严格定序 · 刷新 100% 还原</span></div>
+                <div class="wh-row offline"><b>断网补帧</b><span>离线作画排队，重连 /channel/messagesync 秒补</span></div>
+              </div>
+            </div>
+            <span class="preview-badge"><svg><use href="#whiteboard-icon"/></svg>瞬态光标 × 持久重放</span>
+          </div>
+          <div class="card-content">
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#whiteboard-icon"/></svg></span><span class="card-kicker">13 / WHITEBOARD</span></div>
+            <h3 id="whiteboard-title">多人实时协同画板</h3>
+            <p id="whiteboard-description">打破 IM 只能聊天的印象：高频光标走瞬态通道零落盘，落笔矢量有序持久化、断网重连秒补帧。</p>
+            <ul class="features"><li>瞬态光标零落盘</li><li>断网重连增量补帧</li><li>刷新 100% 重放</li></ul>
+            <div class="card-action"><span>进入画板 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+          </div>
+        </a>
+        <a class="demo-card call-card" data-demo="call" href="/calldemo/" aria-labelledby="call-title" aria-describedby="call-description">
+          <div class="card-preview call-preview" aria-hidden="true">
+            <div class="mini-card-stage">
+              <div class="mini-topline"><strong>1 对 1 呼叫信令 · 双端同振</strong><span><i></i>手机 + 电脑</span></div>
+              <div class="mini-wh-rows">
+                <div class="wh-row rewrite"><b>no_persist</b><span>call.invite 双端同振 + ICE 实时协商</span></div>
+                <div class="wh-row offline"><b>sync_once</b><span>手机点击接听 → 电脑瞬间自动止振</span></div>
+                <div class="wh-row ok"><b>持久卡片</b><span>挂断/离线未接落盘单聊记录，0 污染列表</span></div>
+              </div>
+            </div>
+            <span class="preview-badge"><svg><use href="#call-icon"/></svg>双端同振 × 跨端止振</span>
+          </div>
+          <div class="card-content">
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#call-icon"/></svg></span><span class="card-kicker">14 / CALL SIGNALING</span></div>
+            <h3 id="call-title">音视频呼叫信令台</h3>
+            <p id="call-description">生产级 WebRTC/VoIP 信令范式：在线探测、手机电脑同振、一端接听他端秒止振与未接通话卡片。</p>
+            <ul class="features"><li>手机 / 电脑双端同振</li><li>SyncOnce 跨端止振</li><li>离线探测与通话卡片</li></ul>
+            <div class="card-action"><span>进入信令 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+          </div>
+        </a>
+        <a class="demo-card trace-card" data-demo="trace" href="/tracedemo/" aria-labelledby="trace-title" aria-describedby="trace-description">
+          <div class="card-preview trace-preview" aria-hidden="true">
+            <div class="mini-trace-stage">
+              <div class="mini-topline"><strong>X-WK-Trace-ID · 内核 X 光透视台</strong><span><i></i>256 Hash Slots</span></div>
+              <div class="mini-trace-bars">
+                <div class="trace-bar-row"><span>replica.leader.local_durable</span><b>4.47 ms</b><i style="width:84%"></i></div>
+                <div class="trace-bar-row"><span>replica.leader.quorum_wait</span><b>34.7 µs</b><i style="width:14%"></i></div>
+                <div class="trace-bar-row"><span>channel.append.local</span><b>5.35 ms</b><i style="width:96%"></i></div>
+              </div>
+              <div class="mini-trace-foot">实时高亮递进 commit_index 的 Raft Slot · 零落盘拦截证明 · /top/v1 脉搏</div>
+            </div>
+            <span class="preview-badge"><svg><use href="#trace-icon"/></svg>全链路诊断 × 256 槽</span>
+          </div>
+          <div class="card-content">
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#trace-icon"/></svg></span><span class="card-kicker">15 / TRACE X-RAY · DIAGNOSTICS</span></div>
+            <h3 id="trace-title">消息全链路 X 光透视台</h3>
+            <p id="trace-description">发送带 X-WK-Trace-ID 的真实消息，微秒级火焰条透视 Pebble 落盘、Raft Slot 递进、黑名单零落盘拦截与实时引擎脉搏。</p>
+            <ul class="features"><li>微秒级内核火焰条</li><li>Raft Slot 实时高亮</li><li>ClientMsgNo 精确反查</li></ul>
+            <div class="card-action"><span>进入 X 光 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+          </div>
+        </a>
       </div>
     </section>
-    <section class="developer-note" aria-label="开发者提示"><div class="developer-icon">&lt;/&gt;</div><div><h2>从体验，走向你的产品。</h2><p>十二个场景的接入代码，都在 <code>demo/</code> 目录中。</p></div><a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener">查看项目源码 <svg><use href="#arrow-icon"/></svg></a></section>
+    <section class="developer-note" aria-label="开发者提示"><div class="developer-icon">&lt;/&gt;</div><div><h2>从体验，走向你的产品。</h2><p>十五个场景的接入代码，都在 <code>demo/</code> 目录中。</p></div><a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener">查看项目源码 <svg><use href="#arrow-icon"/></svg></a></section>
   </main>
   <footer class="site-footer page-width"><span><span class="footer-logo">W</span>WuKongIM · 消息连接一切</span><a href="#demos">选择一个 Demo，开始体验 ↑</a></footer>
 </body>
