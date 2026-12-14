@@ -5,6 +5,7 @@ import (
 	clusterinfra "github.com/WuKongIM/WuKongIM/internal/infra/cluster"
 	deliveryinfra "github.com/WuKongIM/WuKongIM/internal/infra/delivery"
 	runtimedelivery "github.com/WuKongIM/WuKongIM/internal/runtime/delivery"
+	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 )
 
 func (a *App) wireDelivery() {
@@ -55,6 +56,9 @@ func (a *App) wireDelivery() {
 			Delivery: accessnode.AdaptOnlineDeliveryOwnerPush(runtime),
 			Logger:   a.logger.Named("node"),
 		})
-		presenceNode.RegisterRPC(accessnode.DeliveryPushRPCServiceID, nodeRPCHandlerFunc(adapter.HandleDeliveryPushRPC))
+		presenceNode.RegisterRPC(accessnode.DeliveryPushRPCServiceID, clusternet.OwnedHandler{
+			Fallback: adapter.HandleDeliveryPushRPC,
+			Owned:    adapter.HandleDeliveryPushRPCOwned,
+		})
 	}
 }

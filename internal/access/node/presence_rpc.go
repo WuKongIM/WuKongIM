@@ -72,6 +72,14 @@ type PresenceTargetBatchAuthority interface {
 	EndpointsByTargets(context.Context, []presence.EndpointLookupGroup) []presence.EndpointLookupResult
 }
 
+// PresenceTargetBatchBufferAuthority optionally resolves multiple exact target
+// groups while reusing caller-provided result and route backing buffers.
+// Implementations must preserve input cardinality and result order and must not
+// retain input groups or their UID slices after return.
+type PresenceTargetBatchBufferAuthority interface {
+	EndpointsByTargetsInto(context.Context, []presence.EndpointLookupGroup, []presence.EndpointLookupResult, []presence.Route) ([]presence.EndpointLookupResult, []presence.Route)
+}
+
 // PresenceOwner applies authority-requested actions to owner-local sessions.
 type PresenceOwner interface {
 	ApplyRouteAction(context.Context, presence.RouteAction) error
@@ -423,6 +431,10 @@ func (a *Adapter) HandlePresenceAuthorityRPC(ctx context.Context, payload []byte
 	if isGenerationFrame(payload) {
 		return a.handlePresenceGeneration(ctx, payload, false)
 	}
+	if isPresenceEndpointsByTargetsRequest(payload) {
+		_, fallback, err := a.handlePresenceEndpointsByTargetsPayload(ctx, payload, false)
+		return fallback, err
+	}
 	req, err := decodePresenceRPCRequest(payload)
 	if err != nil {
 		a.rpcLogger().Warn("presence authority rpc decode failed",
@@ -433,13 +445,6 @@ func (a *Adapter) HandlePresenceAuthorityRPC(ctx context.Context, payload []byte
 		return nil, err
 	}
 	if a == nil || a.authority == nil {
-		if req.Op == presenceOpEndpointsByTargets {
-			results := make([]presenceRPCEndpointLookupResult, len(req.EndpointGroups))
-			for i := range results {
-				results[i].Status = rpcStatusRejected
-			}
-			return encodePresenceEndpointsByTargetsResponseBinary(results)
-		}
 		return encodePresenceRPCResponseBinary(presenceRPCResponse{Status: rpcStatusRejected})
 	}
 
@@ -475,8 +480,6 @@ func (a *Adapter) HandlePresenceAuthorityRPC(ctx context.Context, payload []byte
 			return encodePresenceRPCResponseBinary(presenceRPCResponse{Status: status})
 		}
 		return encodePresenceRPCResponseBinary(presenceRPCResponse{Status: rpcStatusOK, Endpoints: routes})
-	case presenceOpEndpointsByTargets:
-		return a.handlePresenceEndpointsByTargets(ctx, req.EndpointGroups)
 	case presenceOpTouchRoutes:
 		err := a.authority.TouchRoutes(ctx, req.Target, req.Routes)
 		status := presenceRPCStatusForError(err)
@@ -493,37 +496,129 @@ func (a *Adapter) HandlePresenceAuthorityRPC(ctx context.Context, payload []byte
 	}
 }
 
-func (a *Adapter) handlePresenceEndpointsByTargets(ctx context.Context, groups []presence.EndpointLookupGroup) ([]byte, error) {
-	results := make([]presenceRPCEndpointLookupResult, len(groups))
-	if targetBatchAuthority, ok := a.authority.(PresenceTargetBatchAuthority); ok {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			for i := range results {
-				results[i].Status = presenceRPCStatusForError(ctxErr)
-			}
-			return encodePresenceEndpointsByTargetsResponseBinary(results)
+// HandlePresenceAuthorityRPCOwned handles one encoded presence authority RPC
+// payload, writing hot EndpointsByTargets responses directly into a pooled
+// transport response slab to eliminate server-side encode allocations.
+func (a *Adapter) HandlePresenceAuthorityRPCOwned(ctx context.Context, payload []byte) (transport.EncodedRPCResponse, []byte, error) {
+	if isPresenceEndpointsByTargetsRequest(payload) {
+		return a.handlePresenceEndpointsByTargetsPayload(ctx, payload, true)
+	}
+	resp, err := a.HandlePresenceAuthorityRPC(ctx, payload)
+	return transport.EncodedRPCResponse{}, resp, err
+}
+
+func encodePresenceEndpointsByTargetsUniformOutcome(count int, status string, owned bool) (transport.EncodedRPCResponse, []byte, error) {
+	size, err := presenceEndpointsByTargetsUniformStatusResponseSize(count, status)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	if owned {
+		rb, dst := transport.AcquireRPCResponseBuffer(size)
+		encoded := appendPresenceEndpointsByTargetsUniformStatusResponse(dst, count, status)
+		if finalized, ok := rb.TryFinalize(encoded); ok {
+			return finalized, nil, nil
 		}
-		batchResults := targetBatchAuthority.EndpointsByTargets(ctx, groups)
+		rb.Release()
+		return transport.EncodedRPCResponse{}, encoded, nil
+	}
+	return transport.EncodedRPCResponse{}, appendPresenceEndpointsByTargetsUniformStatusResponse(make([]byte, 0, size), count, status), nil
+}
+
+func encodePresenceEndpointsByTargetsLookupOutcome(results []presence.EndpointLookupResult, owned bool) (transport.EncodedRPCResponse, []byte, error) {
+	size, err := presenceEndpointsByTargetsResponseSizeFromLookup(results)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	if owned {
+		rb, dst := transport.AcquireRPCResponseBuffer(size)
+		encoded := appendPresenceEndpointsByTargetsResponseFromLookup(dst, results)
+		if finalized, ok := rb.TryFinalize(encoded); ok {
+			return finalized, nil, nil
+		}
+		rb.Release()
+		return transport.EncodedRPCResponse{}, encoded, nil
+	}
+	return transport.EncodedRPCResponse{}, appendPresenceEndpointsByTargetsResponseFromLookup(make([]byte, 0, size), results), nil
+}
+
+func (a *Adapter) handlePresenceEndpointsByTargetsPayload(ctx context.Context, payload []byte, owned bool) (transport.EncodedRPCResponse, []byte, error) {
+	offset := len(presenceRPCRequestMagic) + 1
+	var (
+		buffered    PresenceTargetBatchBufferAuthority
+		hasBuffered bool
+	)
+	if a != nil && a.authority != nil {
+		buffered, hasBuffered = a.authority.(PresenceTargetBatchBufferAuthority)
+	}
+	if a == nil || a.authority == nil || hasBuffered {
+		scratch := borrowPresenceLookupRequestScratch()
+		defer releasePresenceLookupRequestScratch(scratch)
+		groups, endOffset, err := readPresenceEndpointLookupGroupsInto(payload, offset, scratch)
+		if err == nil && endOffset != len(payload) {
+			err = fmt.Errorf("internal/access/node: trailing presence request bytes")
+		}
+		if err != nil {
+			a.rpcLogger().Warn("presence authority rpc decode failed",
+				wklog.Event("internal.access.node.presence_authority_decode_failed"),
+				wklog.Int("payloadBytes", len(payload)),
+				wklog.Error(err),
+			)
+			return transport.EncodedRPCResponse{}, nil, err
+		}
+		if a == nil || a.authority == nil {
+			return encodePresenceEndpointsByTargetsUniformOutcome(len(groups), rpcStatusRejected, owned)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return encodePresenceEndpointsByTargetsUniformOutcome(len(groups), presenceRPCStatusForError(ctxErr), owned)
+		}
+		batchResults, batchRoutes := buffered.EndpointsByTargetsInto(ctx, groups, scratch.results[:0], scratch.routes[:0])
+		scratch.results = batchResults
+		scratch.routes = batchRoutes
 		if len(batchResults) != len(groups) {
 			err := fmt.Errorf("internal/access/node: presence target-batch result count %d does not match group count %d", len(batchResults), len(groups))
-			for i := range results {
-				results[i].Status = presenceRPCStatusForError(authoritypresence.ErrRouteNotReady)
-			}
 			a.rpcLogger().Warn("presence authority target batch result is not aligned",
 				wklog.Event("internal.access.node.presence_authority_target_batch_misaligned"),
 				wklog.Int("groupCount", len(groups)),
 				wklog.Int("resultCount", len(batchResults)),
 				wklog.Error(err),
 			)
-			return encodePresenceEndpointsByTargetsResponseBinary(results)
+			return encodePresenceEndpointsByTargetsUniformOutcome(len(groups), presenceRPCStatusForError(authoritypresence.ErrRouteNotReady), owned)
 		}
-		for i, result := range batchResults {
-			results[i].Status = presenceRPCStatusForError(result.Err)
-			if result.Err == nil {
-				results[i].Routes = result.Routes
-			}
-		}
-		return encodePresenceEndpointsByTargetsResponseBinary(results)
+		return encodePresenceEndpointsByTargetsLookupOutcome(batchResults, owned)
 	}
+
+	// Non-buffered authorities may retain input groups; allocate independent
+	// group/UID slices while still packing UID strings into a single arena.
+	groups, endOffset, err := readPresenceEndpointLookupGroups(payload, offset)
+	if err == nil && endOffset != len(payload) {
+		err = fmt.Errorf("internal/access/node: trailing presence request bytes")
+	}
+	if err != nil {
+		a.rpcLogger().Warn("presence authority rpc decode failed",
+			wklog.Event("internal.access.node.presence_authority_decode_failed"),
+			wklog.Int("payloadBytes", len(payload)),
+			wklog.Error(err),
+		)
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	if targetBatchAuthority, ok := a.authority.(PresenceTargetBatchAuthority); ok {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return encodePresenceEndpointsByTargetsUniformOutcome(len(groups), presenceRPCStatusForError(ctxErr), owned)
+		}
+		batchResults := targetBatchAuthority.EndpointsByTargets(ctx, groups)
+		if len(batchResults) != len(groups) {
+			err := fmt.Errorf("internal/access/node: presence target-batch result count %d does not match group count %d", len(batchResults), len(groups))
+			a.rpcLogger().Warn("presence authority target batch result is not aligned",
+				wklog.Event("internal/access/node.presence_authority_target_batch_misaligned"),
+				wklog.Int("groupCount", len(groups)),
+				wklog.Int("resultCount", len(batchResults)),
+				wklog.Error(err),
+			)
+			return encodePresenceEndpointsByTargetsUniformOutcome(len(groups), presenceRPCStatusForError(authoritypresence.ErrRouteNotReady), owned)
+		}
+		return encodePresenceEndpointsByTargetsLookupOutcome(batchResults, owned)
+	}
+	results := make([]presence.EndpointLookupResult, len(groups))
 	batchAuthority, hasBatchAuthority := a.authority.(PresenceBatchAuthority)
 	for i, group := range groups {
 		var routes []presence.Route
@@ -542,12 +637,9 @@ func (a *Adapter) handlePresenceEndpointsByTargets(ctx context.Context, groups [
 				routes = append(routes, uidRoutes...)
 			}
 		}
-		results[i].Status = presenceRPCStatusForError(err)
-		if err == nil {
-			results[i].Routes = routes
-		}
+		results[i] = presence.EndpointLookupResult{Routes: routes, Err: err}
 	}
-	return encodePresenceEndpointsByTargetsResponseBinary(results)
+	return encodePresenceEndpointsByTargetsLookupOutcome(results, owned)
 }
 
 // HandlePresenceOwnerRPC handles one encoded presence owner-action RPC payload.
@@ -738,67 +830,91 @@ func (c *Client) EndpointsByTargets(ctx context.Context, nodeID uint64, groups [
 	if len(groups) == 0 {
 		return nil, nil
 	}
+	results, _, err := c.EndpointsByTargetsInto(ctx, nodeID, groups, nil, nil)
+	return results, err
+}
+
+// EndpointsByTargetsInto resolves exact-target UID groups on one destination
+// node while reusing caller-provided result and route backing buffers and
+// pooled transport request/response slabs when supported by the node.
+func (c *Client) EndpointsByTargetsInto(
+	ctx context.Context,
+	nodeID uint64,
+	groups []presence.EndpointLookupGroup,
+	dstResults []presence.EndpointLookupResult,
+	dstRoutes []presence.Route,
+) ([]presence.EndpointLookupResult, []presence.Route, error) {
+	if len(groups) == 0 {
+		return dstResults[:0], dstRoutes[:0], nil
+	}
 	if nodeID == 0 {
-		return nil, fmt.Errorf("internal/access/node: presence endpoint destination node is zero")
+		return nil, dstRoutes[:0], fmt.Errorf("internal/access/node: presence endpoint destination node is zero")
 	}
 	for i, group := range groups {
 		if group.Target.LeaderNodeID != nodeID {
-			return nil, fmt.Errorf("internal/access/node: presence endpoint group %d leader %d does not match destination %d", i, group.Target.LeaderNodeID, nodeID)
+			return nil, dstRoutes[:0], fmt.Errorf("internal/access/node: presence endpoint group %d leader %d does not match destination %d", i, group.Target.LeaderNodeID, nodeID)
 		}
 	}
 	if c == nil || c.node == nil {
-		return nil, fmt.Errorf("internal/access/node: presence rpc client not configured")
+		return nil, dstRoutes[:0], fmt.Errorf("internal/access/node: presence rpc client not configured")
 	}
-	body, err := encodePresenceRPCRequestBinary(presenceRPCRequest{
-		Op:             presenceOpEndpointsByTargets,
-		EndpointGroups: groups,
-	})
+	size, err := presenceEndpointLookupGroupsRequestSize(groups)
 	if err != nil {
-		return nil, err
+		return nil, dstRoutes[:0], err
 	}
 	var (
-		wireResults []presenceRPCEndpointLookupResult
-		callErr     error
+		results []presence.EndpointLookupResult
+		routes  []presence.Route
+		callErr error
 	)
-	if ownedNode, ok := c.node.(ownedResponseRPCNode); ok {
+	if ownedBufNode, ok := c.node.(ownedBufferRPCNode); ok {
+		rb, dst := transport.AcquireRPCRequestBuffer(size)
+		frame := appendPresenceEndpointLookupGroupsRequest(dst, presenceOpEndpointsByTargetsID, groups)
+		reqBuf := rb.Finalize(frame)
+		respBuf, err := ownedBufNode.CallRPCOwnedBuffer(ctx, nodeID, PresenceAuthorityRPCServiceID, reqBuf)
+		if err != nil {
+			callErr = err
+		} else {
+			results, routes, err = decodePresenceEndpointsByTargetsResultsInto(respBuf.Bytes(), dstResults, dstRoutes)
+			respBuf.Release()
+			if err != nil {
+				return nil, routes[:0], err
+			}
+		}
+	} else if ownedNode, ok := c.node.(ownedResponseRPCNode); ok {
+		body := appendPresenceEndpointLookupGroupsRequest(make([]byte, 0, size), presenceOpEndpointsByTargetsID, groups)
 		respBuf, err := ownedNode.CallRPCOwned(ctx, nodeID, PresenceAuthorityRPCServiceID, body)
 		if err != nil {
 			callErr = err
 		} else {
-			wireResults, err = decodePresenceEndpointsByTargetsResponseBinary(respBuf.Bytes())
+			results, routes, err = decodePresenceEndpointsByTargetsResultsInto(respBuf.Bytes(), dstResults, dstRoutes)
 			respBuf.Release()
 			if err != nil {
-				return nil, err
+				return nil, routes[:0], err
 			}
 		}
 	} else {
+		body := appendPresenceEndpointLookupGroupsRequest(make([]byte, 0, size), presenceOpEndpointsByTargetsID, groups)
 		responseBody, err := c.node.CallRPC(ctx, nodeID, PresenceAuthorityRPCServiceID, body)
 		if err != nil {
 			callErr = err
 		} else {
-			wireResults, err = decodePresenceEndpointsByTargetsResponseBinary(responseBody)
+			results, routes, err = decodePresenceEndpointsByTargetsResultsInto(responseBody, dstResults, dstRoutes)
 			if err != nil {
-				return nil, err
+				return nil, routes[:0], err
 			}
 		}
 	}
 	if callErr != nil {
 		if isPresenceEndpointsByTargetsUnsupported(callErr) {
-			return c.endpointsByTargetsLegacy(ctx, groups), nil
+			return c.endpointsByTargetsLegacy(ctx, groups), dstRoutes[:0], nil
 		}
-		return nil, callErr
+		return nil, dstRoutes[:0], callErr
 	}
-	if len(wireResults) != len(groups) {
-		return nil, fmt.Errorf("internal/access/node: presence endpoint result count %d does not match group count %d", len(wireResults), len(groups))
+	if len(results) != len(groups) {
+		return nil, routes[:0], fmt.Errorf("internal/access/node: presence endpoint result count %d does not match group count %d", len(results), len(groups))
 	}
-	results := make([]presence.EndpointLookupResult, len(wireResults))
-	for i, result := range wireResults {
-		results[i] = presence.EndpointLookupResult{
-			Routes: result.Routes,
-			Err:    presenceRPCErrorForStatus(result.Status),
-		}
-	}
-	return results, nil
+	return results, routes, nil
 }
 
 func (c *Client) endpointsByTargetsLegacy(ctx context.Context, groups []presence.EndpointLookupGroup) []presence.EndpointLookupResult {

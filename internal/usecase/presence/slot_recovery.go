@@ -275,6 +275,16 @@ func (r *SlotRecovery) EndpointsByUIDs(target RouteTarget, uids []string) ([]Rou
 	}
 	return r.directory.EndpointsByGeneration(claim, uids)
 }
+
+// EndpointsByUIDsInto resolves one exact target's UIDs into caller-provided
+// route backing without allocating a per-group route slice on steady-state reads.
+func (r *SlotRecovery) EndpointsByUIDsInto(target RouteTarget, uids []string, dst []Route) ([]Route, []Route, error) {
+	claim, err := r.current(target)
+	if err != nil {
+		return nil, dst, err
+	}
+	return r.directory.EndpointsByGenerationInto(claim, uids, dst)
+}
 func (r *SlotRecovery) RecoveryUIDs(target RouteTarget, uids []string) ([]string, error) {
 	if len(uids) > authority.RecoveryBatchSize {
 		return nil, authority.ErrRouteNotReady

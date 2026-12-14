@@ -75,6 +75,48 @@ func (a *Adapter) HandleDeliveryPushRPC(ctx context.Context, payload []byte) ([]
 	return encodeDeliveryPushResponse(deliveryPushResponse{Status: rpcStatusOK, Result: result})
 }
 
+// HandleDeliveryPushRPCOwned handles one encoded delivery push RPC payload and
+// writes canonical owner-push responses directly into a pooled transport slab.
+func (a *Adapter) HandleDeliveryPushRPCOwned(ctx context.Context, payload []byte) (transport.EncodedRPCResponse, []byte, error) {
+	if canonical := canonicalDeliveryOwnerPush(a); canonical != nil {
+		push, err := decodeOnlineDeliveryPushRequest(payload)
+		if err != nil {
+			a.rpcLogger().Warn("delivery push rpc decode failed",
+				wklog.Event("internal.access.node.delivery_push_decode_failed"),
+				wklog.Int("payloadBytes", len(payload)),
+				wklog.Error(err),
+			)
+			return transport.EncodedRPCResponse{}, nil, err
+		}
+		result, err := canonical.PushOwner(ctx, push)
+		status := rpcStatusOK
+		if err != nil {
+			a.rpcLogger().Warn("delivery push rpc rejected",
+				wklog.Event("internal.access.node.delivery_push_rejected"),
+				wklog.Uint64("ownerNodeID", push.OwnerNodeID),
+				wklog.ChannelID(push.Event.ChannelID),
+				wklog.ChannelType(int64(push.Event.ChannelType)),
+				wklog.Uint64("messageID", push.Event.MessageID),
+				wklog.MessageSeq(push.Event.MessageSeq),
+				wklog.Int("routes", len(push.Routes)),
+				wklog.Error(err),
+			)
+			status = rpcStatusRejected
+			result = onlinedelivery.OwnerPushResult{}
+		}
+		size := onlineDeliveryPushResponseSize(status, result)
+		rb, dst := transport.AcquireRPCResponseBuffer(size)
+		encoded := appendOnlineDeliveryPushResponse(dst, status, result)
+		if finalized, ok := rb.TryFinalize(encoded); ok {
+			return finalized, nil, nil
+		}
+		rb.Release()
+		return transport.EncodedRPCResponse{}, encoded, nil
+	}
+	resp, err := a.HandleDeliveryPushRPC(ctx, payload)
+	return transport.EncodedRPCResponse{}, resp, err
+}
+
 type canonicalDeliveryOwnerPushProvider interface {
 	onlineDeliveryOwnerPush() OnlineDeliveryOwnerPush
 }
@@ -135,7 +177,7 @@ func (c *Client) PushOwner(ctx context.Context, cmd onlinedelivery.OwnerPush) (o
 	if c == nil || c.node == nil {
 		return onlinedelivery.OwnerPushResult{}, fmt.Errorf("internal/access/node: delivery rpc client not configured")
 	}
-	body, err := encodeOnlineDeliveryPushRequest(cmd)
+	magic, size, err := onlineDeliveryPushRequestMagicAndSize(cmd)
 	if err != nil {
 		return onlinedelivery.OwnerPushResult{}, err
 	}
@@ -143,7 +185,18 @@ func (c *Client) PushOwner(ctx context.Context, cmd onlinedelivery.OwnerPush) (o
 		status string
 		result onlinedelivery.OwnerPushResult
 	)
-	if ownedNode, ok := c.node.(ownedResponseRPCNode); ok {
+	if ownedBufNode, ok := c.node.(ownedBufferRPCNode); ok {
+		rb, dst := transport.AcquireRPCRequestBuffer(size)
+		frame := appendOnlineDeliveryPushRequest(dst, cmd, magic)
+		reqBuf := rb.Finalize(frame)
+		respBuf, callErr := ownedBufNode.CallRPCOwnedBuffer(ctx, cmd.OwnerNodeID, DeliveryPushRPCServiceID, reqBuf)
+		if callErr != nil {
+			return onlinedelivery.OwnerPushResult{}, callErr
+		}
+		status, result, err = decodeOnlineDeliveryPushResponse(respBuf.Bytes())
+		respBuf.Release()
+	} else if ownedNode, ok := c.node.(ownedResponseRPCNode); ok {
+		body := appendOnlineDeliveryPushRequest(make([]byte, 0, size), cmd, magic)
 		respBuf, callErr := ownedNode.CallRPCOwned(ctx, cmd.OwnerNodeID, DeliveryPushRPCServiceID, body)
 		if callErr != nil {
 			return onlinedelivery.OwnerPushResult{}, callErr
@@ -151,6 +204,7 @@ func (c *Client) PushOwner(ctx context.Context, cmd onlinedelivery.OwnerPush) (o
 		status, result, err = decodeOnlineDeliveryPushResponse(respBuf.Bytes())
 		respBuf.Release()
 	} else {
+		body := appendOnlineDeliveryPushRequest(make([]byte, 0, size), cmd, magic)
 		respBody, callErr := c.node.CallRPC(ctx, cmd.OwnerNodeID, DeliveryPushRPCServiceID, body)
 		if callErr != nil {
 			return onlinedelivery.OwnerPushResult{}, callErr

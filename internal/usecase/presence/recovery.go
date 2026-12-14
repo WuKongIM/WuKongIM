@@ -116,12 +116,54 @@ func (r *AuthorityRecovery) Endpoints(ctx context.Context, target RouteTarget, u
 // Newly owned proofs share one bounded owner round; matching UIDs coalesce.
 // Proven lookups stay outside recovery admission; failed groups remain aligned.
 func (r *AuthorityRecovery) EndpointsByTargets(ctx context.Context, groups []EndpointLookupGroup) []EndpointLookupResult {
-	results := make([]EndpointLookupResult, len(groups))
+	results, _ := r.EndpointsByTargetsInto(ctx, groups, nil, nil)
+	return results
+}
+
+// EndpointsByTargetsInto resolves aligned target groups while reusing
+// caller-provided result and route backing buffers on steady-state proven lookups.
+func (r *AuthorityRecovery) EndpointsByTargetsInto(
+	ctx context.Context,
+	groups []EndpointLookupGroup,
+	dstResults []EndpointLookupResult,
+	dstRoutes []Route,
+) ([]EndpointLookupResult, []Route) {
+	if len(groups) == 0 {
+		return dstResults[:0], dstRoutes[:0]
+	}
+	// Common case: the entire lookup fits inside one bounded owner round
+	// (<= 256 targets and <= 512 total UIDs), avoiding page/index buffers.
+	if len(groups) <= 256 {
+		totalUIDs := 0
+		singlePage := true
+		for _, group := range groups {
+			totalUIDs += len(group.UIDs)
+			if totalUIDs > authority.RecoveryBatchSize {
+				singlePage = false
+				break
+			}
+		}
+		if singlePage {
+			return r.recoverPageInto(ctx, groups, dstResults, dstRoutes)
+		}
+	}
+
+	var results []EndpointLookupResult
+	if cap(dstResults) >= len(groups) {
+		results = dstResults[:len(groups)]
+		clear(results)
+	} else {
+		results = make([]EndpointLookupResult, len(groups))
+	}
 	page := make([]EndpointLookupGroup, 0, min(len(groups), 256))
 	indexes := make([]int, 0, cap(page))
+	var pageResults []EndpointLookupResult
+	routes := dstRoutes[:0]
 	count := 0
 	flush := func() {
-		got := r.recoverPage(ctx, page)
+		var got []EndpointLookupResult
+		got, routes = r.recoverPageInto(ctx, page, pageResults[:0], routes)
+		pageResults = got
 		for j, result := range got {
 			i := indexes[j]
 			if results[i].Err != nil {
@@ -129,8 +171,12 @@ func (r *AuthorityRecovery) EndpointsByTargets(ctx context.Context, groups []End
 			}
 			if result.Err != nil {
 				results[i] = result
-			} else {
-				results[i].Routes = append(results[i].Routes, result.Routes...)
+			} else if len(result.Routes) > 0 {
+				if len(results[i].Routes) == 0 {
+					results[i].Routes = result.Routes
+				} else {
+					results[i].Routes = append(results[i].Routes, result.Routes...)
+				}
 			}
 		}
 		page = page[:0]
@@ -155,5 +201,5 @@ func (r *AuthorityRecovery) EndpointsByTargets(ctx context.Context, groups []End
 	if len(page) != 0 {
 		flush()
 	}
-	return results
+	return results, routes
 }

@@ -18,6 +18,7 @@ type PresenceDirectoryAuthority struct {
 var _ accessnode.PresenceAuthority = (*PresenceDirectoryAuthority)(nil)
 var _ accessnode.PresenceBatchAuthority = (*PresenceDirectoryAuthority)(nil)
 var _ accessnode.PresenceTargetBatchAuthority = (*PresenceDirectoryAuthority)(nil)
+var _ accessnode.PresenceTargetBatchBufferAuthority = (*PresenceDirectoryAuthority)(nil)
 
 // NewPresenceDirectoryAuthority creates an authority adapter for directory.
 func NewPresenceDirectoryAuthority(directory *authoritypresence.Directory) *PresenceDirectoryAuthority {
@@ -120,7 +121,7 @@ func (a *PresenceDirectoryAuthority) EndpointsByTargets(ctx context.Context, gro
 }
 
 // EndpointsByTargetsInto resolves aligned target groups while reusing caller-supplied
-// result and route buffers when no recovery wrapper is active.
+// result and route buffers across both direct and recovery-backed directories.
 func (a *PresenceDirectoryAuthority) EndpointsByTargetsInto(
 	ctx context.Context,
 	groups []presenceusecase.EndpointLookupGroup,
@@ -134,7 +135,7 @@ func (a *PresenceDirectoryAuthority) EndpointsByTargetsInto(
 		return fillPresenceDirectoryErrorResults(dstResults, len(groups), authoritypresence.ErrRouteNotReady), dstRoutes[:0]
 	}
 	if a.recovery != nil {
-		return a.recovery.EndpointsByTargets(ctx, groups), dstRoutes
+		return a.recovery.EndpointsByTargetsInto(ctx, groups, dstResults, dstRoutes)
 	}
 	return a.directory.EndpointsByTargetsInto(groups, dstResults, dstRoutes)
 }
