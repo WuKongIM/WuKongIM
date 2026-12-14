@@ -51,8 +51,10 @@ func TestChannelAppendRPCHandlerSubmitsToLocalAuthority(t *testing.T) {
 	if len(local.items) != 1 {
 		t.Fatalf("items len = %d, want 1", len(local.items))
 	}
-	if !reflect.DeepEqual(local.items[0].Command, cmd) {
-		t.Fatalf("command = %#v, want %#v", local.items[0].Command, cmd)
+	wantCmd := cmd
+	wantCmd.PayloadOwned = true
+	if !reflect.DeepEqual(local.items[0].Command, wantCmd) {
+		t.Fatalf("command = %#v, want %#v", local.items[0].Command, wantCmd)
 	}
 	if local.items[0].Context == nil {
 		t.Fatal("item context = nil, want handler context")

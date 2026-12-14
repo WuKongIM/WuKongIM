@@ -153,9 +153,14 @@ func (a *ChannelAppendAdapter) executeChannelAppendRPCInto(ctx context.Context, 
 	now := time.Now()
 	if len(req.Items) == 1 && singleResultBuf != nil {
 		if single, ok := a.channelAppend.(singleAuthorityChannelAppend); ok {
+			cmd := req.Items[0].Command
+			// Inbound RPC decoding allocated fresh detached Payload and
+			// PublicationMetadata slices; mark ownership so local append/post-commit
+			// transfers them without another defensive clone.
+			cmd.PayloadOwned = true
 			item := channelappend.SendBatchItem{
 				Context: ctx,
-				Command: req.Items[0].Command,
+				Command: cmd,
 			}
 			if req.Items[0].Timeout > 0 {
 				item.Deadline = now.Add(req.Items[0].Timeout)
@@ -175,9 +180,11 @@ func (a *ChannelAppendAdapter) executeChannelAppendRPCInto(ctx context.Context, 
 		}
 	}
 	for i := range req.Items {
+		cmd := req.Items[i].Command
+		cmd.PayloadOwned = true
 		items[i] = channelappend.SendBatchItem{
 			Context: ctx,
-			Command: req.Items[i].Command,
+			Command: cmd,
 		}
 		if req.Items[i].Timeout > 0 {
 			items[i].Deadline = now.Add(req.Items[i].Timeout)

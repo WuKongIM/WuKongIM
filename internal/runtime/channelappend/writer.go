@@ -307,7 +307,6 @@ func (w *channelWriter) advance() {
 		return
 	}
 	var appendEff appendEffect
-	var commitEff commitEffect
 	var preparedBuf [2]preparedInboxBatch
 	for {
 		w.waitForInboxCoalesce()
@@ -328,19 +327,19 @@ func (w *channelWriter) advance() {
 		}
 		retryTurn := w.commitRetryTurn
 		hasAppend := false
-		hasCommit := false
+		var commitT *commitTask
 		if retryTurn {
 			// The FIFO-selected writer admits only its old durable commit in this
 			// pass. A later ordinary pass resumes append-first processing.
-			hasCommit = w.nextCommitLocked(&commitEff)
-			if !hasCommit {
+			commitT = w.nextCommitTaskLocked()
+			if commitT == nil {
 				hasAppend = w.nextAppendLocked(&appendEff)
 			}
 		} else if !w.commitRetryQueued {
 			hasAppend = w.nextAppendLocked(&appendEff)
-			hasCommit = w.nextCommitLocked(&commitEff)
+			commitT = w.nextCommitTaskLocked()
 		}
-		if !hasAppend && !hasCommit {
+		if !hasAppend && commitT == nil {
 			more := w.deactivateLocked()
 			w.mu.Unlock()
 			if more && w.tryActivate() {
@@ -353,8 +352,8 @@ func (w *channelWriter) advance() {
 		if hasAppend {
 			w.runAppend(&appendEff)
 		}
-		if hasCommit {
-			w.runCommit(&commitEff)
+		if commitT != nil {
+			w.runCommitTask(commitT)
 		}
 	}
 }
@@ -621,36 +620,85 @@ func (w *channelWriter) nextAppendLocked(out *appendEffect) bool {
 	return true
 }
 
-func (w *channelWriter) runAppend(effect *appendEffect) {
-	snapshot := *effect
-	observations := selectAppendTraces(snapshot.seq, snapshot.items)
-	err := w.ports.appendPool.submit(func() {
-		for _, observation := range observations {
-			observation.beginAppend()
+// appendTask binds one in-flight appendEffect to a pooled workerTask callback
+// so channelWriter.runAppend avoids allocating a closure per append batch.
+type appendTask struct {
+	writer       *channelWriter
+	effect       appendEffect
+	observations []*submissionTrace
+	scratch      appendBatchScratch
+	// runFn caches task.run once per pooled task for zero-allocation workerPool submission.
+	runFn func()
+}
+
+var appendTaskPool sync.Pool
+
+func acquireAppendTask(w *channelWriter, effect *appendEffect, observations []*submissionTrace) *appendTask {
+	var task *appendTask
+	if raw := appendTaskPool.Get(); raw != nil {
+		task = raw.(*appendTask)
+	} else {
+		task = &appendTask{}
+		task.runFn = task.run
+	}
+	task.writer = w
+	task.effect = *effect
+	task.observations = observations
+	return task
+}
+
+func releaseAppendTask(task *appendTask) {
+	if task == nil {
+		return
+	}
+	task.scratch.reset()
+	task.writer = nil
+	task.effect = appendEffect{}
+	task.observations = nil
+	appendTaskPool.Put(task)
+}
+
+func executeAppendEffect(snapshot *appendEffect, scratch *appendBatchScratch, ctx context.Context, ports appendPorts) (completion appendCompletedEvent) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			scratch.detach()
+			completion = appendPanicCompletion(*snapshot, recovered)
 		}
-		completion := func() (completion appendCompletedEvent) {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					completion = appendPanicCompletion(snapshot, recovered)
-				}
-			}()
-			return snapshot.run(w.ports.runtimeCtx, w.ports.append)
-		}()
-		if len(observations) > 0 {
-			for i := range completion.items {
-				item := &completion.items[i]
-				if item.item.future != nil {
-					item.item.future.rpcTrace.recordAppendResult(snapshot.seq, item.result, item.traceErr)
-				}
+	}()
+	return snapshot.runWithScratch(ctx, ports, scratch)
+}
+
+func (t *appendTask) run() {
+	w := t.writer
+	observations := t.observations
+	for _, observation := range observations {
+		observation.beginAppend()
+	}
+	completion := executeAppendEffect(&t.effect, &t.scratch, w.ports.runtimeCtx, w.ports.append)
+	if len(observations) > 0 {
+		for i := range completion.items {
+			item := &completion.items[i]
+			if item.item.future != nil {
+				item.item.future.rpcTrace.recordAppendResult(t.effect.seq, item.result, item.traceErr)
 			}
 		}
-		for _, observation := range observations {
-			observation.endAppend()
-		}
-		w.applyAppendCompletionWithPending(completion, snapshot.items)
-		w.rescheduleIfNeeded()
-	})
+	}
+	for _, observation := range observations {
+		observation.endAppend()
+	}
+	pendingItems := t.effect.items
+	releaseAppendTask(t)
+	w.applyAppendCompletionWithPending(completion, pendingItems)
+	w.rescheduleIfNeeded()
+}
+
+func (w *channelWriter) runAppend(effect *appendEffect) {
+	observations := selectAppendTraces(effect.seq, effect.items)
+	task := acquireAppendTask(w, effect, observations)
+	err := w.ports.appendPool.submit(task.runFn)
 	if err != nil {
+		snapshot := task.effect
+		releaseAppendTask(task)
 		for _, observation := range observations {
 			observation.rejectAppend()
 		}
@@ -692,7 +740,7 @@ func (w *channelWriter) runRealtimeDispatch(dispatch realtimeDispatch) {
 		for _, completion := range completions {
 			completion.item.future.completeItem(completion.item.Index, completion.result)
 		}
-	}, w.ports.commitRetries.notifyCapacity)
+	}, w.ports.commitRetries.notifyCapacityCallback())
 	w.ports.commitRetries.unlockAdmission()
 	if err != nil {
 		w.completeRealtimeScheduleError(dispatch.items, err)
@@ -781,40 +829,101 @@ func (w *channelWriter) dispatchAppendItemCompletion(completion appendItemComple
 	completion.item.future.completeItem(completion.item.Index, completion.result)
 }
 
-func (w *channelWriter) nextCommitLocked(out *commitEffect) bool {
-	if w.commitRetryQueued {
-		return false
-	}
-	return w.state.nextCommitEffect(w.key, out)
+const maxPooledCommitEventsCap = commitBatchMaxEvents
+
+// commitTask binds one in-flight commitEffect and its reusable events backing
+// slice to a pooled workerTask callback so post-commit dispatch avoids per-batch
+// closure and slice allocations.
+type commitTask struct {
+	writer *channelWriter
+	effect commitEffect
+	// runFn caches task.run once per pooled task for zero-allocation workerPool submission.
+	runFn func()
 }
 
-func (w *channelWriter) runCommit(effect *commitEffect) {
-	snapshot := *effect
+var commitTaskPool sync.Pool
+
+func acquireCommitTask(w *channelWriter) *commitTask {
+	var task *commitTask
+	if raw := commitTaskPool.Get(); raw != nil {
+		task = raw.(*commitTask)
+	} else {
+		task = &commitTask{}
+		task.runFn = task.run
+	}
+	task.writer = w
+	return task
+}
+
+func releaseCommitTask(task *commitTask) {
+	if task == nil {
+		return
+	}
+	events := task.effect.events
+	if len(events) > 0 {
+		clear(events)
+	}
+	if cap(events) > maxPooledCommitEventsCap {
+		events = nil
+	} else if events != nil {
+		events = events[:0]
+	}
+	task.writer = nil
+	task.effect = commitEffect{events: events}
+	commitTaskPool.Put(task)
+}
+
+func executeCommitEffect(snapshot *commitEffect, ctx context.Context, ports commitPorts) (completion commitCompletedEvent) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			completion = commitPanicCompletion(*snapshot, recovered)
+		}
+	}()
+	return snapshot.run(ctx, ports)
+}
+
+func (t *commitTask) run() {
+	w := t.writer
+	startedAt := time.Now()
+	completion := executeCommitEffect(&t.effect, w.ports.runtimeCtx, w.ports.commit)
+	completion.duration = elapsedSince(startedAt)
+	w.applyCommitCompletion(completion)
+	// Recycle only after applyCommitCompletion has consumed completion.committed,
+	// which aliases t.effect.events.
+	releaseCommitTask(t)
+	w.rescheduleIfNeeded()
+}
+
+func (w *channelWriter) nextCommitTaskLocked() *commitTask {
+	if w.commitRetryQueued {
+		return nil
+	}
+	if w.state.commitInflight || w.state.commitBacklog() == 0 {
+		return nil
+	}
+	task := acquireCommitTask(w)
+	if !w.state.nextCommitEffect(w.key, &task.effect) {
+		releaseCommitTask(task)
+		return nil
+	}
+	return task
+}
+
+func (w *channelWriter) runCommitTask(task *commitTask) {
 	w.ports.commitRetries.lockAdmission()
 	w.mu.Lock()
 	retryTurn := w.commitRetryTurn
 	contended := w.ports.commitRetries.isContended()
 	w.mu.Unlock()
 	if contended && !retryTurn {
+		releaseCommitTask(task)
 		w.deferPostCommitRetry()
 		w.ports.commitRetries.unlockAdmission()
 		return
 	}
-	err := w.ports.postCommitPool.submitWithCompletion(func() {
-		startedAt := time.Now()
-		completion := func() (completion commitCompletedEvent) {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					completion = commitPanicCompletion(snapshot, recovered)
-				}
-			}()
-			return snapshot.run(w.ports.runtimeCtx, w.ports.commit)
-		}()
-		completion.duration = elapsedSince(startedAt)
-		w.applyCommitCompletion(completion)
-		w.rescheduleIfNeeded()
-	}, w.ports.commitRetries.notifyCapacity)
+	err := w.ports.postCommitPool.submitWithCompletion(task.runFn, w.ports.commitRetries.notifyCapacityCallback())
 	if err != nil {
+		releaseCommitTask(task)
 		w.deferPostCommitRetry()
 	} else if retryTurn {
 		w.mu.Lock()

@@ -3,6 +3,7 @@ package gateway
 import (
 	"github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	coregateway "github.com/WuKongIM/WuKongIM/pkg/gateway"
+	"github.com/WuKongIM/WuKongIM/pkg/gateway/session"
 	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 )
@@ -50,6 +51,11 @@ func mapSendCommandWithPayload(ctx *coregateway.Context, pkt *frame.SendPacket, 
 	cmd.NormalizePersonChannel = pkt.ChannelType == frame.ChannelTypePerson || pkt.ChannelType == frame.ChannelTypeThread
 	cmd.Payload = pkt.Payload
 	cmd.PublicationMetadata = pkt.PublicationMetadata
+	if hint, ok := ctx.Session.(session.OutboundFrameReuseHint); ok && hint.CanReuseOutboundFrame() {
+		// Real pkg/gateway/core sessions decode via WKProto (which detaches or
+		// freshly decrypts SendPacket.Payload) and never mutate pkt after dispatch.
+		cmd.PayloadOwned = true
+	}
 	cmd.EntryTrust = message.EntryTrustClient
 	cmd.NoPersist = pkt.Framer.NoPersist
 	cmd.SyncOnce = pkt.Framer.SyncOnce

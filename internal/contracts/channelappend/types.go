@@ -167,6 +167,10 @@ type SendCommand struct {
 	SkipPluginHooks bool
 	// EntryTrust records whether this command arrived via a client gateway or trusted HTTP API.
 	EntryTrust SendEntryTrust
+	// PayloadOwned declares that Payload and PublicationMetadata are freshly
+	// allocated, immutable buffers whose ownership has been transferred to the
+	// append pipeline. Default false preserves defensive cloning at every boundary.
+	PayloadOwned bool
 }
 
 // Clone returns an independent copy of the send command.
@@ -174,6 +178,7 @@ func (c SendCommand) Clone() SendCommand {
 	c.Payload = cloneBytes(c.Payload)
 	c.PublicationMetadata = cloneBytes(c.PublicationMetadata)
 	c.MessageScopedUIDs = append([]string(nil), c.MessageScopedUIDs...)
+	c.PayloadOwned = false
 	return c
 }
 
@@ -324,11 +329,16 @@ type AppendBatchRequest struct {
 	// ServerAllocatedMessageIDs proves every message ID in this request was issued by the node-scoped allocator.
 	// Storage may skip only its existing-message-ID lookup; idempotency-key validation remains strict.
 	ServerAllocatedMessageIDs bool
+	// PayloadsImmutable promises that Messages payload and publication metadata
+	// slices are owned immutable buffers that callers will not mutate after
+	// AppendBatch is invoked. Default false preserves defensive cloning.
+	PayloadsImmutable bool
 }
 
 // Clone returns an independent copy of the append request.
 func (r AppendBatchRequest) Clone() AppendBatchRequest {
 	r.Messages = cloneMessages(r.Messages)
+	r.PayloadsImmutable = false
 	return r
 }
 

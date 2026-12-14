@@ -6,10 +6,167 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/WuKongIM/WuKongIM/internal/contracts/onlinedelivery"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 )
+
+const (
+	maxPooledPlanRecipients = 1024
+	maxPooledPlanTargets    = 512
+)
+
+func isReleasingDeliveryEnqueuer(enqueuer OnlineDeliveryEnqueuer) bool {
+	rel, ok := enqueuer.(ReleasingDeliveryEnqueuer)
+	return ok && rel.ReleasesDeliveryPlans()
+}
+
+// smallRecipientPlanBacking pools the 1-2 recipient and 1-2 target backing
+// arrays for person-chat RecipientDeliveryPlans consumed by a releasing
+// OnlineDeliveryEnqueuer.
+type smallRecipientPlanBacking struct {
+	refs       atomic.Int32
+	recipients [2]Recipient
+	targets    [2]onlinedelivery.RecipientTargetBatch
+}
+
+var smallPlanBackingPool = sync.Pool{
+	New: func() any {
+		return &smallRecipientPlanBacking{}
+	},
+}
+
+func acquireSmallPlanBacking() *smallRecipientPlanBacking {
+	b := smallPlanBackingPool.Get().(*smallRecipientPlanBacking)
+	b.refs.Store(1)
+	return b
+}
+
+func (b *smallRecipientPlanBacking) Release() {
+	if b == nil {
+		return
+	}
+	if b.refs.CompareAndSwap(1, 0) {
+		b.recipients = [2]Recipient{}
+		b.targets = [2]onlinedelivery.RecipientTargetBatch{}
+		smallPlanBackingPool.Put(b)
+	}
+}
+
+type planRefToken struct {
+	backing  *recipientPlanBacking
+	released atomic.Bool
+}
+
+func (t *planRefToken) Release() {
+	if t == nil {
+		return
+	}
+	if t.released.CompareAndSwap(false, true) {
+		b := t.backing
+		t.backing = nil
+		b.releaseOne()
+	}
+}
+
+// recipientPlanBacking pools the grouped Recipient and RecipientTargetBatch
+// backing slices across one group dispatch when enqueued to a releasing
+// OnlineDeliveryEnqueuer. Single-plan dispatches use b directly via an
+// idempotent CAS; multi-plan dispatches issue one idempotent planRefToken per
+// plan (inline for up to 4 plans) so out-of-order and double Releases stay safe.
+type recipientPlanBacking struct {
+	refs             atomic.Int32
+	recipients       []Recipient
+	targets          []onlinedelivery.RecipientTargetBatch
+	inlineTokens     [4]planRefToken
+	inlineTokenCount int
+}
+
+var groupPlanBackingPool = sync.Pool{
+	New: func() any {
+		return &recipientPlanBacking{}
+	},
+}
+
+func acquireRecipientPlanBacking(recipientCount int) *recipientPlanBacking {
+	if recipientCount <= 0 || recipientCount > maxPooledPlanRecipients {
+		return nil
+	}
+	b := groupPlanBackingPool.Get().(*recipientPlanBacking)
+	b.inlineTokenCount = 0
+	b.refs.Store(0)
+	if cap(b.recipients) < recipientCount {
+		b.recipients = make([]Recipient, recipientCount)
+	} else {
+		b.recipients = b.recipients[:recipientCount]
+	}
+	return b
+}
+
+func (b *recipientPlanBacking) ensureTargetsCap(targetCount int) []onlinedelivery.RecipientTargetBatch {
+	if cap(b.targets) < targetCount {
+		b.targets = make([]onlinedelivery.RecipientTargetBatch, 0, targetCount)
+	} else {
+		b.targets = b.targets[:0]
+	}
+	return b.targets
+}
+
+func (b *recipientPlanBacking) acquirePlanToken() *planRefToken {
+	b.refs.Add(1)
+	if b.inlineTokenCount < len(b.inlineTokens) {
+		tok := &b.inlineTokens[b.inlineTokenCount]
+		b.inlineTokenCount++
+		tok.backing = b
+		tok.released.Store(false)
+		return tok
+	}
+	return &planRefToken{backing: b}
+}
+
+// Release implements onlinedelivery.PlanReleaser for the single-plan fast path.
+func (b *recipientPlanBacking) Release() {
+	if b == nil {
+		return
+	}
+	if b.refs.CompareAndSwap(1, 0) {
+		b.recycle()
+	}
+}
+
+func (b *recipientPlanBacking) releaseOne() {
+	if b == nil {
+		return
+	}
+	if b.refs.Add(-1) == 0 {
+		b.recycle()
+	}
+}
+
+func (b *recipientPlanBacking) recycle() {
+	if b == nil {
+		return
+	}
+	clear(b.recipients)
+	clear(b.targets)
+	for i := 0; i < b.inlineTokenCount; i++ {
+		b.inlineTokens[i].backing = nil
+		b.inlineTokens[i].released.Store(false)
+	}
+	b.inlineTokenCount = 0
+	if cap(b.recipients) > maxPooledPlanRecipients {
+		b.recipients = nil
+	} else {
+		b.recipients = b.recipients[:0]
+	}
+	if cap(b.targets) > maxPooledPlanTargets {
+		b.targets = nil
+	} else {
+		b.targets = b.targets[:0]
+	}
+	groupPlanBackingPool.Put(b)
+}
 
 // Bound each snapshot read before the Slot store allocates its row page.
 const subscriberSnapshotLoadLimit = 1024
@@ -513,37 +670,66 @@ func dispatchSmallRecipientSetForMode(
 	}
 
 	batchSize := boundedPositive(ports.recipientBatchSize, defaultRecipientBatchSize)
-	recipientStorage := make([]Recipient, normCount)
-	copy(recipientStorage, norm[:normCount])
-
 	target0 := results[0].Target
 	sameTarget := normCount == 1 || secondAuthIdx == 0 || results[secondAuthIdx].Target == target0
 
 	if batchSize >= normCount {
-		var targets []onlinedelivery.RecipientTargetBatch
-		if sameTarget {
-			targets = make([]onlinedelivery.RecipientTargetBatch, 1)
-			targets[0] = onlinedelivery.RecipientTargetBatch{
-				Target:     target0,
-				Recipients: recipientStorage[:normCount:normCount],
+		var (
+			recipientStorage []Recipient
+			targets          []onlinedelivery.RecipientTargetBatch
+			releaser         onlinedelivery.PlanReleaser
+		)
+		if isReleasingDeliveryEnqueuer(enqueuer) {
+			backing := acquireSmallPlanBacking()
+			recipientStorage = backing.recipients[:normCount:normCount]
+			copy(recipientStorage, norm[:normCount])
+			if sameTarget {
+				targets = backing.targets[:1:1]
+				targets[0] = onlinedelivery.RecipientTargetBatch{
+					Target:     target0,
+					Recipients: recipientStorage[:normCount:normCount],
+				}
+			} else {
+				targets = backing.targets[:2:2]
+				targets[0] = onlinedelivery.RecipientTargetBatch{
+					Target:     target0,
+					Recipients: recipientStorage[0:1:1],
+				}
+				targets[1] = onlinedelivery.RecipientTargetBatch{
+					Target:     results[1].Target,
+					Recipients: recipientStorage[1:2:2],
+				}
 			}
+			releaser = backing
 		} else {
-			targets = make([]onlinedelivery.RecipientTargetBatch, 2)
-			targets[0] = onlinedelivery.RecipientTargetBatch{
-				Target:     target0,
-				Recipients: recipientStorage[0:1:1],
-			}
-			targets[1] = onlinedelivery.RecipientTargetBatch{
-				Target:     results[1].Target,
-				Recipients: recipientStorage[1:2:2],
+			recipientStorage = make([]Recipient, normCount)
+			copy(recipientStorage, norm[:normCount])
+			if sameTarget {
+				targets = make([]onlinedelivery.RecipientTargetBatch, 1)
+				targets[0] = onlinedelivery.RecipientTargetBatch{
+					Target:     target0,
+					Recipients: recipientStorage[:normCount:normCount],
+				}
+			} else {
+				targets = make([]onlinedelivery.RecipientTargetBatch, 2)
+				targets[0] = onlinedelivery.RecipientTargetBatch{
+					Target:     target0,
+					Recipients: recipientStorage[0:1:1],
+				}
+				targets[1] = onlinedelivery.RecipientTargetBatch{
+					Target:     results[1].Target,
+					Recipients: recipientStorage[1:2:2],
+				}
 			}
 		}
 		plan := onlinedelivery.RecipientDeliveryPlan{
-			Mode:    mode,
-			Event:   event,
-			Targets: targets,
+			Mode:     mode,
+			Event:    event,
+			Targets:  targets,
+			Releaser: releaser,
 		}
 		if err := enqueuer.EnqueueRecipientDeliveryPlan(ctx, plan); err != nil {
+			plan.Release()
 			detail := postCommitTargetDetail(target0)
 			detail.Phase = "recipient_dispatch"
 			detail.UID = norm[0].UID
@@ -555,6 +741,8 @@ func dispatchSmallRecipientSetForMode(
 		return recipientSetDispatchResult{}, nil
 	}
 
+	recipientStorage := make([]Recipient, normCount)
+	copy(recipientStorage, norm[:normCount])
 	var groups [2]recipientAuthorityGroup
 	var order [2]int
 	orderLen := 1
@@ -586,6 +774,7 @@ func dispatchRecipientSetResultForModeWithScratch(ctx context.Context, mode onli
 		resolveErr error
 		grouping   recipientAuthorityGrouping
 		groupErr   error
+		backing    *recipientPlanBacking
 	)
 	if ports.recipientAuthorityResolver != nil {
 		var dst []RecipientAuthorityResult
@@ -597,7 +786,14 @@ func dispatchRecipientSetResultForModeWithScratch(ctx context.Context, mode onli
 			scratch.authorityResults = results
 		}
 		if resolveErr == nil {
-			grouping, groupErr = groupRecipientAuthoritiesWithScratch(normalized, results, scratch)
+			if isReleasingDeliveryEnqueuer(enqueuer) {
+				backing = acquireRecipientPlanBacking(len(normalized.recipients))
+			}
+			grouping, groupErr = groupRecipientAuthoritiesWithBacking(normalized, results, scratch, backing)
+			if groupErr != nil && backing != nil {
+				backing.recycle()
+				backing = nil
+			}
 		}
 	}
 
@@ -611,19 +807,30 @@ func dispatchRecipientSetResultForModeWithScratch(ctx context.Context, mode onli
 		case groupErr != nil:
 			deliveryErr = groupErr
 		default:
-			deliveryErr = dispatchRecipientDelivery(ctx, mode, event, grouping, ports, enqueuer)
+			deliveryErr = dispatchRecipientDeliveryWithBacking(ctx, mode, event, grouping, ports, enqueuer, backing)
+			backing = nil
 		}
+	}
+	if backing != nil {
+		backing.recycle()
 	}
 
 	return recipientSetDispatchResult{}, deliveryErr
 }
 
 func dispatchRecipientDelivery(ctx context.Context, mode onlinedelivery.Mode, event CommittedEnvelope, grouping recipientAuthorityGrouping, ports commitPorts, enqueuer OnlineDeliveryEnqueuer) error {
+	return dispatchRecipientDeliveryWithBacking(ctx, mode, event, grouping, ports, enqueuer, nil)
+}
+
+func dispatchRecipientDeliveryWithBacking(ctx context.Context, mode onlinedelivery.Mode, event CommittedEnvelope, grouping recipientAuthorityGrouping, ports commitPorts, enqueuer OnlineDeliveryEnqueuer, backing *recipientPlanBacking) error {
 	if enqueuer == nil {
+		if backing != nil {
+			backing.recycle()
+		}
 		return nil
 	}
 	batchSize := boundedPositive(ports.recipientBatchSize, defaultRecipientBatchSize)
-	return dispatchRecipientPlans(ctx, mode, event, grouping.groups, grouping.deliveryOrder, batchSize, enqueuer)
+	return dispatchRecipientPlansWithBacking(ctx, mode, event, grouping.groups, grouping.deliveryOrder, batchSize, enqueuer, backing)
 }
 
 func countRecipientPlanTargetBatches(groups []recipientAuthorityGroup, order []int, batchSize int) int {
@@ -656,26 +863,69 @@ func dispatchRecipientPlans(
 	batchSize int,
 	enqueuer OnlineDeliveryEnqueuer,
 ) error {
+	return dispatchRecipientPlansWithBacking(ctx, mode, event, groups, order, batchSize, enqueuer, nil)
+}
+
+func dispatchRecipientPlansWithBacking(
+	ctx context.Context,
+	mode onlinedelivery.Mode,
+	event CommittedEnvelope,
+	groups []recipientAuthorityGroup,
+	order []int,
+	batchSize int,
+	enqueuer OnlineDeliveryEnqueuer,
+	backing *recipientPlanBacking,
+) error {
 	totalTargetBatches := countRecipientPlanTargetBatches(groups, order, batchSize)
 	if totalTargetBatches == 0 {
+		if backing != nil {
+			backing.recycle()
+		}
 		return nil
+	}
+	totalRecipients := 0
+	for _, groupIndex := range order {
+		totalRecipients += len(groups[groupIndex].recipients)
 	}
 	// Allocate one exact-sized backing slice for every plan target window and
 	// hand each enqueued plan a capacity-limited subslice so sibling plans
 	// remain isolated without over-allocating per flushed plan.
-	allTargets := make([]onlinedelivery.RecipientTargetBatch, 0, totalTargetBatches)
+	var allTargets []onlinedelivery.RecipientTargetBatch
+	singlePlan := false
+	if backing != nil {
+		allTargets = backing.ensureTargetsCap(totalTargetBatches)
+		singlePlan = totalRecipients <= batchSize
+		if singlePlan {
+			backing.refs.Store(1)
+		} else {
+			backing.refs.Store(1)
+			defer backing.releaseOne()
+		}
+	} else {
+		allTargets = make([]onlinedelivery.RecipientTargetBatch, 0, totalTargetBatches)
+	}
 	planStart := 0
 	flush := func() error {
 		if len(allTargets) == planStart {
 			return nil
 		}
+		var releaser onlinedelivery.PlanReleaser
+		if backing != nil {
+			if singlePlan {
+				releaser = backing
+			} else {
+				releaser = backing.acquirePlanToken()
+			}
+		}
 		plan := onlinedelivery.RecipientDeliveryPlan{
-			Mode:    mode,
-			Event:   event,
-			Targets: allTargets[planStart:len(allTargets):len(allTargets)],
+			Mode:     mode,
+			Event:    event,
+			Targets:  allTargets[planStart:len(allTargets):len(allTargets)],
+			Releaser: releaser,
 		}
 		planStart = len(allTargets)
 		if err := enqueuer.EnqueueRecipientDeliveryPlan(ctx, plan); err != nil {
+			plan.Release()
 			target := plan.Targets[0].Target
 			detail := postCommitTargetDetail(target)
 			detail.Phase = "recipient_dispatch"
@@ -714,6 +964,9 @@ func dispatchRecipientPlans(
 			recipients = recipients[n:]
 			remaining -= n
 		}
+	}
+	if backing != nil {
+		backing.targets = allTargets
 	}
 	return flush()
 }
@@ -866,6 +1119,10 @@ func resolveRecipientAuthorityTargetsInto(ctx context.Context, resolver Recipien
 }
 
 func groupRecipientAuthoritiesWithScratch(set normalizedRecipientAuthoritySet, results []RecipientAuthorityResult, scratch *recipientDispatchScratch) (recipientAuthorityGrouping, error) {
+	return groupRecipientAuthoritiesWithBacking(set, results, scratch, nil)
+}
+
+func groupRecipientAuthoritiesWithBacking(set normalizedRecipientAuthoritySet, results []RecipientAuthorityResult, scratch *recipientDispatchScratch, backing *recipientPlanBacking) (recipientAuthorityGrouping, error) {
 	if scratch == nil {
 		scratch = &recipientDispatchScratch{}
 	}
@@ -980,7 +1237,12 @@ func groupRecipientAuthoritiesWithScratch(set normalizedRecipientAuthoritySet, r
 		group.recipientCount++
 	}
 
-	recipientStorage := make([]Recipient, len(set.recipients))
+	var recipientStorage []Recipient
+	if backing != nil && len(backing.recipients) >= len(set.recipients) {
+		recipientStorage = backing.recipients[:len(set.recipients)]
+	} else {
+		recipientStorage = make([]Recipient, len(set.recipients))
+	}
 	recipientOffset := 0
 	for index := range grouping.groups {
 		count := grouping.groups[index].recipientCount
