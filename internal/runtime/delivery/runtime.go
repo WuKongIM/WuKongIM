@@ -636,6 +636,12 @@ func waitRuntimeDone(ctx context.Context, done <-chan struct{}) error {
 	}
 }
 
+// ReleasesDeliveryPlans reports that Runtime invokes plan.Release() once every
+// accepted RecipientDeliveryPlan finishes processing and queue completion.
+func (r *Runtime) ReleasesDeliveryPlans() bool {
+	return r != nil
+}
+
 // EnqueueRecipientDeliveryPlan transfers ownership of one valid bounded plan.
 func (r *Runtime) EnqueueRecipientDeliveryPlan(ctx context.Context, plan onlinedelivery.RecipientDeliveryPlan) error {
 	started := time.Now()
@@ -716,6 +722,7 @@ func (r *Runtime) runWorker(runCtx context.Context, stopReady <-chan struct{}) {
 		}
 		r.runPlan(runCtx, plan)
 		r.queue.complete(plan)
+		plan.Release()
 	}
 }
 

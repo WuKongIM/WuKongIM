@@ -124,6 +124,13 @@ type OfflineRecipientObserver interface {
 	ObserveOfflineRecipient(context.Context, OfflineRecipientEvent)
 }
 
+// ReleasingDeliveryEnqueuer is an optional narrow interface implemented by
+// OnlineDeliveryEnqueuer consumers (such as delivery.Runtime) that guarantee
+// calling plan.Release() after every accepted RecipientDeliveryPlan completes.
+type ReleasingDeliveryEnqueuer interface {
+	ReleasesDeliveryPlans() bool
+}
+
 // SubscriberPageRequest describes one channel subscriber page scan.
 type SubscriberPageRequest = contract.SubscriberPageRequest
 

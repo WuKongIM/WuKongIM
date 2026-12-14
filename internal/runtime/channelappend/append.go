@@ -35,6 +35,10 @@ const (
 	sendTraceErrorCodeOther               = "other"
 )
 
+type batchAppenderInto interface {
+	AppendBatchInto(context.Context, AppendBatchRequest, []AppendBatchItemResult) (AppendBatchResult, error)
+}
+
 type appendPorts struct {
 	commandChannels   runtimechannelid.CommandCodec
 	appender          Appender
@@ -91,7 +95,52 @@ type idempotentAppendBatch struct {
 	ownerByItem []int
 }
 
+const maxPooledAppendBatchScratchCap = 64
+
+// appendBatchScratch holds reusable per-task Message and AppendBatchItemResult
+// slices for batchAppenderInto calls. Because these slices cross an interface
+// boundary, pooling them on appendTask avoids per-batch heap escapes without
+// risking reuse after an error or panic.
+type appendBatchScratch struct {
+	reqMsgs  []Message
+	resItems []AppendBatchItemResult
+}
+
+func (s *appendBatchScratch) reset() {
+	if s == nil {
+		return
+	}
+	if len(s.reqMsgs) > 0 {
+		clear(s.reqMsgs)
+	}
+	if cap(s.reqMsgs) > maxPooledAppendBatchScratchCap {
+		s.reqMsgs = nil
+	} else if s.reqMsgs != nil {
+		s.reqMsgs = s.reqMsgs[:0]
+	}
+	if len(s.resItems) > 0 {
+		clear(s.resItems)
+	}
+	if cap(s.resItems) > maxPooledAppendBatchScratchCap {
+		s.resItems = nil
+	} else if s.resItems != nil {
+		s.resItems = s.resItems[:0]
+	}
+}
+
+func (s *appendBatchScratch) detach() {
+	if s == nil {
+		return
+	}
+	s.reqMsgs = nil
+	s.resItems = nil
+}
+
 func (e appendEffect) run(runtimeCtx context.Context, ports appendPorts) appendCompletedEvent {
+	return e.runWithScratch(runtimeCtx, ports, nil)
+}
+
+func (e appendEffect) runWithScratch(runtimeCtx context.Context, ports appendPorts, scratch *appendBatchScratch) appendCompletedEvent {
 	effectStartedAt := time.Now()
 	effectResult := channelAppendResultOK
 	completion := appendCompletedEvent{
@@ -128,7 +177,13 @@ func (e appendEffect) run(runtimeCtx context.Context, ports appendPorts) appendC
 		return completion
 	}
 	phaseObserver := newAppendPhaseObserver(e.seq, batch)
-	req := appendRequest(e.target, batch.items, appendInitialAttempt)
+	into, hasInto := ports.appender.(batchAppenderInto)
+	var req AppendBatchRequest
+	if hasInto && scratch != nil {
+		req = appendRequestInto(scratch.reqMsgs[:0], e.target, batch.items, appendInitialAttempt)
+	} else {
+		req = appendRequest(e.target, batch.items, appendInitialAttempt)
+	}
 	// gofail: var wkMQTTWillAcceptedAppendDelay int
 	// if wkMQTTWillAcceptedAppendDelay > 0 {
 	//     for _, item := range batch.items {
@@ -141,11 +196,28 @@ func (e appendEffect) run(runtimeCtx context.Context, ports appendPorts) appendC
 	// }
 	ctx, cancel := appendBatchContext(phaseObserver.withContext(runtimeCtx))
 	startedAt := time.Now()
-	res, err := ports.appender.AppendBatch(ctx, req)
+	var (
+		res AppendBatchResult
+		err error
+	)
+	if hasInto {
+		var resDst []AppendBatchItemResult
+		if scratch != nil {
+			resDst = scratch.resItems[:0]
+		}
+		res, err = into.AppendBatchInto(ctx, req, resDst)
+	} else {
+		res, err = ports.appender.AppendBatch(ctx, req)
+	}
 	appendDur := sendtrace.Elapsed(startedAt, time.Now())
 	cancel()
 	completion.duration = appendDur
 	if err != nil {
+		if hasInto {
+			// Retire scratch slices on error so a canceled in-flight appender
+			// cannot race with pooled slice reuse.
+			scratch.detach()
+		}
 		unique, retryDur, recovery := appendBatchErrorCompletionsOrRecoveriesAndRetry(runtimeCtx, e.target, batch.items, err, ports, phaseObserver)
 		completion.duration += retryDur
 		expanded := batch.expandCompletions(unique)
@@ -157,6 +229,18 @@ func (e appendEffect) run(runtimeCtx context.Context, ports appendPorts) appendC
 		observeIdempotencyRecovery(ports.observer, recovery)
 		effectResult = appendCompletionsResultClass(completion.items)
 		return completion
+	}
+	if hasInto && scratch != nil {
+		if cap(req.Messages) <= maxPooledAppendBatchScratchCap {
+			scratch.reqMsgs = req.Messages
+		} else {
+			scratch.reqMsgs = nil
+		}
+		if cap(res.Items) <= maxPooledAppendBatchScratchCap {
+			scratch.resItems = res.Items
+		} else {
+			scratch.resItems = nil
+		}
 	}
 	if len(completion.items) == 0 && batch.ownerByItem == nil {
 		if buf := acquireAppendCompletionBuf(len(batch.items)); buf != nil {
@@ -339,14 +423,25 @@ func appendErrorCompletion(effect appendEffect, err error) appendCompletedEvent 
 }
 
 func appendRequest(target AuthorityTarget, active []preparedSend, attempt int) AppendBatchRequest {
+	return appendRequestInto(nil, target, active, attempt)
+}
+
+func appendRequestInto(dst []Message, target AuthorityTarget, active []preparedSend, attempt int) AppendBatchRequest {
 	if attempt <= 0 {
 		attempt = appendInitialAttempt
 	}
+	var messages []Message
+	if cap(dst) >= len(active) {
+		messages = dst[:0]
+	} else {
+		messages = make([]Message, 0, len(active))
+	}
+	allPayloadOwned := len(active) > 0
 	req := AppendBatchRequest{
 		ChannelID:                 target.ChannelID,
 		ExpectedEpoch:             target.Epoch,
 		ExpectedLeaderEpoch:       target.LeaderEpoch,
-		Messages:                  make([]Message, 0, len(active)),
+		Messages:                  messages,
 		Attempt:                   attempt,
 		CommitMode:                CommitModeQuorum,
 		OmitResultPayload:         true,
@@ -355,6 +450,7 @@ func appendRequest(target AuthorityTarget, active []preparedSend, attempt int) A
 	for _, item := range active {
 		req.ServerAllocatedMessageIDs = req.ServerAllocatedMessageIDs && item.serverAllocatedMessageID
 		cmd := item.Command
+		allPayloadOwned = allPayloadOwned && cmd.PayloadOwned
 		if cmd.PersonDirectoryFence.Valid() {
 			req.ExpectedRouteGeneration = cmd.PersonDirectoryFence.RouteGeneration
 		}
@@ -386,6 +482,7 @@ func appendRequest(target AuthorityTarget, active []preparedSend, attempt int) A
 			ServerTimestampMS:   serverTimestampMS,
 		})
 	}
+	req.PayloadsImmutable = allPayloadOwned
 	return req
 }
 
@@ -677,12 +774,22 @@ func committedEnvelopeForAppend(item preparedSend, appended AppendBatchItemResul
 		serverTimestampMS = appended.Message.ServerTimestampMS
 	}
 	metadata := appended.Message.PublicationMetadata
+	metadataOwned := false
 	if len(metadata) == 0 {
 		metadata = cmd.PublicationMetadata
+		metadataOwned = cmd.PayloadOwned
 	}
 	payload := appended.Message.Payload
+	payloadOwned := false
 	if len(payload) == 0 {
 		payload = cmd.Payload
+		payloadOwned = cmd.PayloadOwned
+	}
+	if !payloadOwned {
+		payload = cloneBytes(payload)
+	}
+	if !metadataOwned {
+		metadata = cloneBytes(metadata)
 	}
 	return CommittedEnvelope{
 		MessageID:           appended.MessageID,
@@ -697,8 +804,8 @@ func committedEnvelopeForAppend(item preparedSend, appended AppendBatchItemResul
 		Expire:              cmd.Expire,
 		ClientMsgNo:         cmd.ClientMsgNo,
 		ServerTimestampMS:   serverTimestampMS,
-		Payload:             cloneBytes(payload),
-		PublicationMetadata: cloneBytes(metadata),
+		Payload:             payload,
+		PublicationMetadata: metadata,
 		RedDot:              cmd.RedDot,
 		SyncOnce:            cmd.SyncOnce,
 		MessageScopedUIDs:   append([]string(nil), cmd.MessageScopedUIDs...),

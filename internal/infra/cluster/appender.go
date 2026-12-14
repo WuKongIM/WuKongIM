@@ -3,16 +3,19 @@ package cluster
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/internal/contracts/channelappend"
 	channelruntime "github.com/WuKongIM/WuKongIM/pkg/channel"
+	pkgcluster "github.com/WuKongIM/WuKongIM/pkg/cluster"
 	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
 	"github.com/WuKongIM/WuKongIM/pkg/wklog"
 )
 
 const (
 	channelAppendDefaultAttempt = 1
+	maxPooledChannelMessagesCap = 64
 
 	channelAppendTraceErrorCodeRouteNotReady   = "route_not_ready"
 	channelAppendTraceErrorCodeStaleRoute      = "stale_route"
@@ -27,6 +30,44 @@ const (
 
 var errChannelAppendResultMissing = errors.New("internal/infra/cluster: append result missing")
 
+type pooledChannelMessages struct {
+	msgs []channelruntime.Message
+}
+
+var channelMessagesPool = sync.Pool{
+	New: func() any {
+		return &pooledChannelMessages{
+			msgs: make([]channelruntime.Message, 0, 4),
+		}
+	},
+}
+
+func borrowChannelMessages(n int) *pooledChannelMessages {
+	if n > maxPooledChannelMessagesCap {
+		return nil
+	}
+	buf := channelMessagesPool.Get().(*pooledChannelMessages)
+	if cap(buf.msgs) < n {
+		buf.msgs = make([]channelruntime.Message, 0, n)
+	} else {
+		buf.msgs = buf.msgs[:0]
+	}
+	return buf
+}
+
+func releaseChannelMessages(buf *pooledChannelMessages) {
+	if buf == nil {
+		return
+	}
+	if cap(buf.msgs) > maxPooledChannelMessagesCap {
+		buf.msgs = nil
+		return
+	}
+	clear(buf.msgs)
+	buf.msgs = buf.msgs[:0]
+	channelMessagesPool.Put(buf)
+}
+
 // ChannelAppendNode is the cluster append surface used by internal.
 type ChannelAppendNode interface {
 	AppendChannelBatch(context.Context, channelruntime.AppendBatchRequest) (channelruntime.AppendBatchResult, error)
@@ -34,13 +75,18 @@ type ChannelAppendNode interface {
 
 // ChannelAppender adapts cluster channel append to the channelappend append port.
 type ChannelAppender struct {
-	node   ChannelAppendNode
-	logger wklog.Logger
+	node             ChannelAppendNode
+	logger           wklog.Logger
+	nonRetainingNode bool
 }
 
 // NewChannelAppender creates a ChannelAppender.
 func NewChannelAppender(node ChannelAppendNode, logger ...wklog.Logger) *ChannelAppender {
-	appender := &ChannelAppender{node: node}
+	_, isConcreteNode := node.(*pkgcluster.Node)
+	appender := &ChannelAppender{
+		node:             node,
+		nonRetainingNode: isConcreteNode,
+	}
 	if len(logger) > 0 {
 		appender.logger = logger[0]
 	}
@@ -49,6 +95,12 @@ func NewChannelAppender(node ChannelAppendNode, logger ...wklog.Logger) *Channel
 
 // AppendBatch appends a channelappend message batch through cluster.
 func (a *ChannelAppender) AppendBatch(ctx context.Context, req channelappend.AppendBatchRequest) (channelappend.AppendBatchResult, error) {
+	return a.AppendBatchInto(ctx, req, nil)
+}
+
+// AppendBatchInto appends a channelappend message batch through cluster,
+// reusing dst for returned item results when capacity permits.
+func (a *ChannelAppender) AppendBatchInto(ctx context.Context, req channelappend.AppendBatchRequest, dst []channelappend.AppendBatchItemResult) (channelappend.AppendBatchResult, error) {
 	if a == nil || a.node == nil {
 		return channelappend.AppendBatchResult{}, channelappend.ErrAppenderRequired
 	}
@@ -61,12 +113,25 @@ func (a *ChannelAppender) AppendBatch(ctx context.Context, req channelappend.App
 	if attempt <= 0 {
 		attempt = channelAppendDefaultAttempt
 	}
+	var (
+		pooledMsgs *pooledChannelMessages
+		msgs       []channelruntime.Message
+	)
+	if a.nonRetainingNode {
+		pooledMsgs = borrowChannelMessages(len(req.Messages))
+	}
+	if pooledMsgs != nil {
+		msgs = toChannelMessagesInto(pooledMsgs.msgs[:0], req.Messages, req.PayloadsImmutable)
+		pooledMsgs.msgs = msgs
+	} else {
+		msgs = toChannelMessagesInto(nil, req.Messages, req.PayloadsImmutable)
+	}
 	res, err := a.node.AppendChannelBatch(ctx, channelruntime.AppendBatchRequest{
 		ChannelID:                 channelruntime.ChannelID{ID: req.ChannelID.ID, Type: req.ChannelID.Type},
 		ExpectedChannelEpoch:      req.ExpectedEpoch,
 		ExpectedLeaderEpoch:       req.ExpectedLeaderEpoch,
 		ExpectedRouteGeneration:   req.ExpectedRouteGeneration,
-		Messages:                  toChannelMessages(req.Messages),
+		Messages:                  msgs,
 		PayloadsImmutable:         true,
 		TraceID:                   req.TraceID,
 		ChannelKey:                req.ChannelKey,
@@ -76,6 +141,8 @@ func (a *ChannelAppender) AppendBatch(ctx context.Context, req channelappend.App
 		ServerAllocatedMessageIDs: req.ServerAllocatedMessageIDs,
 	})
 	if err != nil {
+		// Retire pooledMsgs on error (e.g. caller context canceled while an
+		// admitted reactor append op may still read req.Messages asynchronously).
 		mappedErr := mapAppendError(err)
 		// A generic append failure can still be recovered by the channelappend
 		// runtime through a durable idempotency lookup. That runtime owns the
@@ -89,10 +156,11 @@ func (a *ChannelAppender) AppendBatch(ctx context.Context, req channelappend.App
 		}
 		return channelappend.AppendBatchResult{}, mappedErr
 	}
+	releaseChannelMessages(pooledMsgs)
 	if traceEnabled {
 		recordChannelAppendTrace(req, res.Items, nil, sendtrace.Elapsed(startedAt, time.Now()))
 	}
-	return fromChannelAppendResult(res), nil
+	return fromChannelAppendResultInto(dst, res), nil
 }
 
 func (a *ChannelAppender) logAppendChannelBatchError(req channelappend.AppendBatchRequest, rawErr error, mappedErr error) {
@@ -130,8 +198,23 @@ func normalizedChannelAppendAttempt(attempt int) int {
 }
 
 func toChannelMessages(in []channelappend.Message) []channelruntime.Message {
-	out := make([]channelruntime.Message, 0, len(in))
+	return toChannelMessagesInto(nil, in, false)
+}
+
+func toChannelMessagesInto(dst []channelruntime.Message, in []channelappend.Message, payloadsImmutable bool) []channelruntime.Message {
+	var out []channelruntime.Message
+	if cap(dst) >= len(in) {
+		out = dst[:0]
+	} else {
+		out = make([]channelruntime.Message, 0, len(in))
+	}
 	for _, msg := range in {
+		payload := msg.Payload
+		meta := msg.PublicationMetadata
+		if !payloadsImmutable {
+			payload = append([]byte(nil), payload...)
+			meta = append([]byte(nil), meta...)
+		}
 		out = append(out, channelruntime.Message{
 			MessageID:           msg.MessageID,
 			MessageSeq:          msg.MessageSeq,
@@ -142,8 +225,8 @@ func toChannelMessages(in []channelappend.Message) []channelruntime.Message {
 			ClientMsgNo:         msg.ClientMsgNo,
 			TraceID:             msg.TraceID,
 			ChannelKey:          msg.ChannelKey,
-			Payload:             append([]byte(nil), msg.Payload...),
-			PublicationMetadata: append([]byte(nil), msg.PublicationMetadata...),
+			Payload:             payload,
+			PublicationMetadata: meta,
 			SyncOnce:            msg.SyncOnce,
 			RedDot:              msg.RedDot,
 			Expire:              msg.Expire,
@@ -161,7 +244,16 @@ func toChannelCommitMode(mode channelappend.CommitMode) channelruntime.CommitMod
 }
 
 func fromChannelAppendResult(res channelruntime.AppendBatchResult) channelappend.AppendBatchResult {
-	items := make([]channelappend.AppendBatchItemResult, 0, len(res.Items))
+	return fromChannelAppendResultInto(nil, res)
+}
+
+func fromChannelAppendResultInto(dst []channelappend.AppendBatchItemResult, res channelruntime.AppendBatchResult) channelappend.AppendBatchResult {
+	var items []channelappend.AppendBatchItemResult
+	if cap(dst) >= len(res.Items) {
+		items = dst[:0]
+	} else {
+		items = make([]channelappend.AppendBatchItemResult, 0, len(res.Items))
+	}
 	for _, item := range res.Items {
 		items = append(items, channelappend.AppendBatchItemResult{
 			MessageID:  item.MessageID,

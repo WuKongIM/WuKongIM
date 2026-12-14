@@ -5,6 +5,7 @@ import "sync"
 const (
 	committedCompactMinPrefix    = 1024
 	commitBatchMaxEvents         = 64
+	maxRetainedCommittedCap      = 8
 	maxPooledPreparedSendCap     = 64
 	maxPooledAppendCompletionCap = 64
 )
@@ -418,7 +419,11 @@ func (s *channelState) pruneCommittedPrefixIfNeeded() {
 		return
 	}
 	if s.commitCursor >= len(s.committed) {
-		s.committed = nil
+		if cap(s.committed) <= maxRetainedCommittedCap {
+			s.committed = s.committed[:0]
+		} else {
+			s.committed = nil
+		}
 		s.commitCursor = 0
 		return
 	}

@@ -36,6 +36,12 @@ func (b RecipientTargetBatch) Clone() RecipientTargetBatch {
 	return b
 }
 
+// PlanReleaser optionally returns pooled Targets/Recipients backing storage
+// after an accepted RecipientDeliveryPlan finishes processing.
+type PlanReleaser interface {
+	Release()
+}
+
 // RecipientDeliveryPlan carries one message and a bounded set of exact-target
 // recipient groups into Online Delivery.
 type RecipientDeliveryPlan struct {
@@ -45,6 +51,17 @@ type RecipientDeliveryPlan struct {
 	Event channelappendcontract.CommittedEnvelope
 	// Targets preserve the exact authority fences resolved for the recipients.
 	Targets []RecipientTargetBatch
+	// Releaser, when non-nil, returns pooled Targets and Recipients backing
+	// buffers once the plan consumer has finished with this plan.
+	Releaser PlanReleaser
+}
+
+// Release invokes Releaser when set. Calling Release on a plan without a
+// Releaser is a no-op.
+func (p RecipientDeliveryPlan) Release() {
+	if p.Releaser != nil {
+		p.Releaser.Release()
+	}
 }
 
 // Clone returns an independent delivery plan for adapters that retain input.
@@ -54,6 +71,7 @@ func (p RecipientDeliveryPlan) Clone() RecipientDeliveryPlan {
 	for i := range p.Targets {
 		p.Targets[i] = p.Targets[i].Clone()
 	}
+	p.Releaser = nil
 	return p
 }
 

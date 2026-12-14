@@ -120,6 +120,9 @@ type postCommitRetryScheduler struct {
 	// installs it before Start so an early worker-completion hint cannot consume
 	// the FIFO turn while the bounded pool is still full.
 	capacityAvailable func() bool
+	// notifyCapacityFn caches the s.notifyCapacity method value once so hot
+	// runCommit submissions do not allocate a method-value closure per batch.
+	notifyCapacityFn func()
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -138,7 +141,7 @@ func (s *postCommitRetryScheduler) unlockAdmission() {
 }
 
 func newPostCommitRetryScheduler() *postCommitRetryScheduler {
-	return &postCommitRetryScheduler{
+	s := &postCommitRetryScheduler{
 		wake:          make(chan struct{}, 1),
 		capacity:      make(chan struct{}, 1),
 		retryDone:     make(chan postCommitRetryTurnResult, 1),
@@ -146,6 +149,8 @@ func newPostCommitRetryScheduler() *postCommitRetryScheduler {
 		done:          make(chan struct{}),
 		retryInterval: postCommitRetryInterval,
 	}
+	s.notifyCapacityFn = s.notifyCapacity
+	return s
 }
 
 func (s *postCommitRetryScheduler) start() {
@@ -205,6 +210,16 @@ func (s *postCommitRetryScheduler) finishRetryTurn(result postCommitRetryTurnRes
 	case s.retryDone <- result:
 	default:
 	}
+}
+
+func (s *postCommitRetryScheduler) notifyCapacityCallback() func() {
+	if s == nil {
+		return nil
+	}
+	if s.notifyCapacityFn != nil {
+		return s.notifyCapacityFn
+	}
+	return s.notifyCapacity
 }
 
 func (s *postCommitRetryScheduler) notifyCapacity() {
