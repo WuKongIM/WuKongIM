@@ -118,6 +118,12 @@ func (e webhookNotifyEnqueuer) EnqueuePersistAfter(ctx context.Context, event ch
 	e.runtime.Notify(ctx, webhookMessageFromCommitted(event))
 }
 
+// ClonesOfflineRecipientUIDs reports that webhookOfflineObserver copies each
+// ToUIDs sub-batch before enqueueing to the webhook runtime.
+func (o webhookOfflineObserver) ClonesOfflineRecipientUIDs() bool {
+	return true
+}
+
 func (o webhookOfflineObserver) ObserveOfflineRecipients(ctx context.Context, event channelappend.OfflineRecipientsEvent) {
 	if o.runtime == nil || len(event.UIDs) == 0 {
 		return
@@ -207,10 +213,27 @@ func composeOfflineRecipientObservers(
 	}
 }
 
+func (o singleOfflineRecipientsObserver) ClonesOfflineRecipientUIDs() bool {
+	return true
+}
+
 func (o singleOfflineRecipientsObserver) ObserveOfflineRecipients(ctx context.Context, event channelappend.OfflineRecipientsEvent) {
 	for _, uid := range event.UIDs {
 		o.next.ObserveOfflineRecipient(ctx, channelappend.OfflineRecipientEvent{Event: event.Event, UID: uid})
 	}
+}
+
+func (o composedOfflineRecipientsObserver) ClonesOfflineRecipientUIDs() bool {
+	webhookNR, ok := o.webhookBatch.(nonRetainingOfflineRecipientUIDs)
+	if !ok || !webhookNR.ClonesOfflineRecipientUIDs() {
+		return false
+	}
+	if o.pluginBatch != nil {
+		pluginNR, ok := o.pluginBatch.(nonRetainingOfflineRecipientUIDs)
+		return ok && pluginNR.ClonesOfflineRecipientUIDs()
+	}
+	// Per-UID loop passes scalar strings only and never retains event.UIDs.
+	return true
 }
 
 func (o composedOfflineRecipientsObserver) ObserveOfflineRecipients(ctx context.Context, event channelappend.OfflineRecipientsEvent) {

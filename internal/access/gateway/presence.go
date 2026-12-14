@@ -141,6 +141,29 @@ func (s gatewayPresenceSession) WriteDelivery(payload any) error {
 	return s.ctx.Session.WriteFrame(f)
 }
 
+// CanReuseRecvPacket reports whether the underlying gateway session encodes
+// RECV frames synchronously without retaining the packet pointer after return.
+func (s gatewayPresenceSession) CanReuseRecvPacket() bool {
+	if s.ctx == nil || s.ctx.Session == nil {
+		return false
+	}
+	hint, ok := s.ctx.Session.(session.OutboundFrameReuseHint)
+	return ok && hint.CanReuseOutboundFrame()
+}
+
+// WriteRecvPacket synchronously encodes and writes a server-push RECV packet
+// to the concrete gateway session without retaining the packet pointer after
+// return, allowing callers to reuse pooled *frame.RecvPacket instances.
+func (s gatewayPresenceSession) WriteRecvPacket(packet *frame.RecvPacket) error {
+	if packet == nil {
+		return errors.New("internal/access/gateway: delivery payload must be a frame")
+	}
+	if s.ctx == nil || s.ctx.Session == nil {
+		return session.ErrSessionClosed
+	}
+	return s.ctx.Session.WriteFrame(packet)
+}
+
 // KickSession seals outbound writes with a DISCONNECT frame before closing the concrete session.
 func (s gatewayPresenceSession) KickSession(reasonCode uint8, reason string) error {
 	if s.ctx == nil {

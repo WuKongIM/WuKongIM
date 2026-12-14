@@ -3,6 +3,7 @@ package delivery
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	channelappendcontract "github.com/WuKongIM/WuKongIM/internal/contracts/channelappend"
@@ -17,6 +18,32 @@ import (
 )
 
 var errOnlineDeliveryMessageIDOverflow = errors.New("internal/infra/delivery: delivery message id overflows recv packet")
+
+// recvPacketDeliveryWriter is an optional typed fast path implemented by
+// synchronous gateway sessions that encode *frame.RecvPacket immediately
+// without retaining the pointer after return.
+type recvPacketDeliveryWriter interface {
+	WriteRecvPacket(*frame.RecvPacket) error
+	CanReuseRecvPacket() bool
+}
+
+var deliveryRecvPacketPool = sync.Pool{
+	New: func() any {
+		return &frame.RecvPacket{}
+	},
+}
+
+func borrowDeliveryRecvPacket() *frame.RecvPacket {
+	return deliveryRecvPacketPool.Get().(*frame.RecvPacket)
+}
+
+func releaseDeliveryRecvPacket(packet *frame.RecvPacket) {
+	if packet == nil {
+		return
+	}
+	packet.Reset()
+	deliveryRecvPacketPool.Put(packet)
+}
 
 // LocalSessionWriterOptions configures the narrow owner-local session adapter.
 type LocalSessionWriterOptions struct {
@@ -128,21 +155,56 @@ func (p *preparedOnlineDeliveryWriter) WriteRoute(ctx context.Context, route onl
 		)
 		return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteDropped, Err: p.buildErr}
 	}
-	var packet *frame.RecvPacket
 	if p.sharedPacket {
-		packet = &p.packet
-	} else {
-		projected := p.packet
+		return w.writePreparedPacket(session, route, p.event.MessageID, &p.packet)
+	}
+	if typed, ok := session.Session.(recvPacketDeliveryWriter); ok && typed.CanReuseRecvPacket() {
+		packet := borrowDeliveryRecvPacket()
+		*packet = p.packet
 		if p.event.ChannelType == frame.ChannelTypePerson {
 			source := p.event
 			source.ChannelID = p.baseChannelID
-			projected.ChannelID = onlineDeliveryPersonChannelView(source, route.UID)
+			packet.ChannelID = onlineDeliveryPersonChannelView(source, route.UID)
 		} else if p.event.ChannelType == frame.ChannelTypeThread {
-			projected.ChannelID = runtimechannelid.ProjectThreadChannelForUser(route.UID, p.baseChannelID)
+			packet.ChannelID = runtimechannelid.ProjectThreadChannelForUser(route.UID, p.baseChannelID)
 		}
-		packet = &projected
+		result := w.writeTypedRecvPacket(typed, route, p.event.MessageID, packet)
+		releaseDeliveryRecvPacket(packet)
+		return result
 	}
-	return w.writePreparedPacket(session, route, p.event.MessageID, packet)
+	projected := p.packet
+	if p.event.ChannelType == frame.ChannelTypePerson {
+		source := p.event
+		source.ChannelID = p.baseChannelID
+		projected.ChannelID = onlineDeliveryPersonChannelView(source, route.UID)
+	} else if p.event.ChannelType == frame.ChannelTypeThread {
+		projected.ChannelID = runtimechannelid.ProjectThreadChannelForUser(route.UID, p.baseChannelID)
+	}
+	return w.writePreparedPacket(session, route, p.event.MessageID, &projected)
+}
+
+func (w *LocalSessionWriter) writeTypedRecvPacket(
+	typed recvPacketDeliveryWriter,
+	route onlinedelivery.Route,
+	messageID uint64,
+	packet *frame.RecvPacket,
+) runtimedelivery.SessionWriteResult {
+	if err := typed.WriteRecvPacket(packet); err != nil {
+		disposition := runtimedelivery.SessionWriteRetryable
+		if terminalOnlineDeliveryWriteError(err) {
+			disposition = runtimedelivery.SessionWriteDropped
+		}
+		w.loggerOrNop().Warn("delivery write failed",
+			wklog.Event("internal.infra.delivery.write_failed"),
+			wklog.UID(route.UID),
+			wklog.SessionID(route.SessionID),
+			wklog.Uint64("messageID", messageID),
+			wklog.Bool("terminal", disposition == runtimedelivery.SessionWriteDropped),
+			wklog.Error(err),
+		)
+		return runtimedelivery.SessionWriteResult{Disposition: disposition, Err: err}
+	}
+	return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteAccepted}
 }
 
 func (w *LocalSessionWriter) writePreparedPacket(
@@ -186,7 +248,25 @@ func (w *LocalSessionWriter) WriteSession(ctx context.Context, write runtimedeli
 	if !ok {
 		return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteDropped}
 	}
-	packet, err := w.buildOnlineDeliveryRecvPacket(write.Event, write.Route.UID, int32(w.nowTime().Unix()))
+	timestamp := int32(w.nowTime().Unix())
+	if typed, ok := session.Session.(recvPacketDeliveryWriter); ok && typed.CanReuseRecvPacket() {
+		packet := borrowDeliveryRecvPacket()
+		if err := w.fillOnlineDeliveryRecvPacket(packet, write.Event, write.Route.UID, timestamp); err != nil {
+			releaseDeliveryRecvPacket(packet)
+			w.loggerOrNop().Warn("delivery recv packet build failed",
+				wklog.Event("internal.infra.delivery.recv_packet_build_failed"),
+				wklog.UID(write.Route.UID),
+				wklog.SessionID(write.Route.SessionID),
+				wklog.Uint64("messageID", write.Event.MessageID),
+				wklog.Error(err),
+			)
+			return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteDropped, Err: err}
+		}
+		result := w.writeTypedRecvPacket(typed, write.Route, write.Event.MessageID, packet)
+		releaseDeliveryRecvPacket(packet)
+		return result
+	}
+	packet, err := w.buildOnlineDeliveryRecvPacket(write.Event, write.Route.UID, timestamp)
 	if err != nil {
 		w.loggerOrNop().Warn("delivery recv packet build failed",
 			wklog.Event("internal.infra.delivery.recv_packet_build_failed"),
@@ -227,9 +307,9 @@ func terminalOnlineDeliveryWriteError(err error) bool {
 		errors.Is(err, gatewaytransport.ErrOutboundBytesExceeded)
 }
 
-func (w *LocalSessionWriter) buildOnlineDeliveryRecvPacket(event channelappendcontract.CommittedEnvelope, uid string, timestamp int32) (*frame.RecvPacket, error) {
+func (w *LocalSessionWriter) fillOnlineDeliveryRecvPacket(dst *frame.RecvPacket, event channelappendcontract.CommittedEnvelope, uid string, timestamp int32) error {
 	if event.MessageID > uint64(1<<63-1) {
-		return nil, errOnlineDeliveryMessageIDOverflow
+		return errOnlineDeliveryMessageIDOverflow
 	}
 	channelID, _ := w.commandChannels.FromCommandChannel(event.ChannelID)
 	if event.ChannelType == frame.ChannelTypePerson {
@@ -239,7 +319,7 @@ func (w *LocalSessionWriter) buildOnlineDeliveryRecvPacket(event channelappendco
 	} else if event.ChannelType == frame.ChannelTypeThread {
 		channelID = runtimechannelid.ProjectThreadChannelForUser(uid, channelID)
 	}
-	return &frame.RecvPacket{
+	*dst = frame.RecvPacket{
 		// Transient envelopes have no durable Channel sequence.
 		Framer:              frame.Framer{NoPersist: event.MessageSeq == 0, RedDot: event.RedDot, SyncOnce: event.SyncOnce},
 		Setting:             frame.Setting(event.Setting),
@@ -254,7 +334,16 @@ func (w *LocalSessionWriter) buildOnlineDeliveryRecvPacket(event channelappendco
 		FromUID:             event.FromUID,
 		Payload:             event.Payload,
 		PublicationMetadata: event.PublicationMetadata,
-	}, nil
+	}
+	return nil
+}
+
+func (w *LocalSessionWriter) buildOnlineDeliveryRecvPacket(event channelappendcontract.CommittedEnvelope, uid string, timestamp int32) (*frame.RecvPacket, error) {
+	packet := &frame.RecvPacket{}
+	if err := w.fillOnlineDeliveryRecvPacket(packet, event, uid, timestamp); err != nil {
+		return nil, err
+	}
+	return packet, nil
 }
 
 func onlineDeliveryPersonChannelView(event channelappendcontract.CommittedEnvelope, recipientUID string) string {

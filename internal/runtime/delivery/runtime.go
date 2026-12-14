@@ -46,6 +46,7 @@ type planProcessScratch struct {
 	results        []TargetPresenceResult
 	presenceRoutes []onlinedelivery.Route
 	ownerRoutes    []onlinedelivery.Route
+	offlineUIDs    []string
 }
 
 var planProcessScratchPool = sync.Pool{
@@ -75,6 +76,12 @@ func putPlanProcessScratch(s *planProcessScratch) {
 	} else {
 		clear(s.ownerRoutes[:cap(s.ownerRoutes)])
 		s.ownerRoutes = s.ownerRoutes[:0]
+	}
+	if cap(s.offlineUIDs) > maxPooledPlanResults {
+		s.offlineUIDs = nil
+	} else {
+		clear(s.offlineUIDs[:cap(s.offlineUIDs)])
+		s.offlineUIDs = s.offlineUIDs[:0]
 	}
 	planProcessScratchPool.Put(s)
 }
@@ -768,10 +775,17 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	var offline []string
 	var offlineDedup *offlineDedupScratch
 	var offlineSelfSuppressUID string
+	reuseOfflineScratch := false
 	if plan.Mode == onlinedelivery.ModeDurable && r.offlineRecipientsObserver != nil {
 		offlineDedup = offlineDedupPool.Get().(*offlineDedupScratch)
 		offlineSelfSuppressUID = agentGroupOfflineSelfSuppressUID(plan)
 		defer putOfflineDedupScratch(offlineDedup)
+		if nonRetaining, ok := r.offlineRecipientsObserver.(NonRetainingOfflineRecipientsObserver); ok && nonRetaining.ClonesOfflineRecipientUIDs() {
+			reuseOfflineScratch = true
+			if planScratch.offlineUIDs != nil {
+				offline = planScratch.offlineUIDs[:0]
+			}
+		}
 	}
 	for i, target := range plan.Targets {
 		if i >= len(resolved) {
@@ -828,6 +842,9 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 				ownerOverflow[overflowOwners[idx].nodeID] = idx
 			}
 		}
+	}
+	if reuseOfflineScratch && offline != nil {
+		planScratch.offlineUIDs = offline
 	}
 	r.notifyOfflineSafely(ctx, plan, offline)
 	if totalRoutes == 0 {
@@ -1630,6 +1647,7 @@ func agentGroupOfflineSelfSuppressUID(plan onlinedelivery.RecipientDeliveryPlan)
 }
 
 func appendOfflineUIDs(out []string, seen *offlineDedupScratch, target onlinedelivery.RecipientTargetBatch, routes []onlinedelivery.Route, maxOffline int, suppressFromUID string) []string {
+	allocCap := min(maxOffline, 64)
 	if len(routes) == 0 {
 		for _, recipient := range target.Recipients {
 			if suppressFromUID != "" && recipient.UID == suppressFromUID {
@@ -1637,7 +1655,7 @@ func appendOfflineUIDs(out []string, seen *offlineDedupScratch, target onlinedel
 			}
 			if seen.add(recipient.UID, out) {
 				if out == nil {
-					out = make([]string, 0, maxOffline)
+					out = make([]string, 0, allocCap)
 				}
 				out = append(out, recipient.UID)
 			}
@@ -1661,7 +1679,7 @@ func appendOfflineUIDs(out []string, seen *offlineDedupScratch, target onlinedel
 			}
 			if seen.add(recipient.UID, out) {
 				if out == nil {
-					out = make([]string, 0, maxOffline)
+					out = make([]string, 0, allocCap)
 				}
 				out = append(out, recipient.UID)
 			}
@@ -1681,7 +1699,7 @@ func appendOfflineUIDs(out []string, seen *offlineDedupScratch, target onlinedel
 		}
 		if seen.add(recipient.UID, out) {
 			if out == nil {
-				out = make([]string, 0, maxOffline)
+				out = make([]string, 0, allocCap)
 			}
 			out = append(out, recipient.UID)
 		}

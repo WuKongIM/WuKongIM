@@ -13,7 +13,6 @@ import (
 	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
-	"github.com/valyala/bytebufferpool"
 	"golang.org/x/crypto/curve25519"
 )
 
@@ -218,7 +217,18 @@ func DecryptPayloadWithCrypto(payload []byte, sessionCrypto *SessionCrypto) ([]b
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte(nil), plain...), nil
+	if len(plain) == 0 {
+		return nil, nil
+	}
+	// Standard base64 + PKCS7 produces at most 18 trailing pad bytes beyond plain.
+	// Return a capacity-capped view directly instead of allocating a duplicate copy,
+	// cloning only if unusual whitespace inflated decoded beyond a tight bound.
+	if cap(decoded)-len(plain) <= 64 {
+		return plain[:len(plain):len(plain)], nil
+	}
+	out := make([]byte, len(plain))
+	copy(out, plain)
+	return out, nil
 }
 
 // SendMsgKey calculates the send packet verification key.
@@ -265,11 +275,32 @@ func ValidateSendPacket(packet *frame.SendPacket, keys SessionKeys) error {
 
 // ValidateSendPacketWithCrypto validates a send packet verification key using cached session crypto.
 func ValidateSendPacketWithCrypto(packet *frame.SendPacket, sessionCrypto *SessionCrypto) error {
-	expected, err := SendMsgKeyWithCrypto(packet, sessionCrypto)
+	if packet == nil {
+		return ErrMsgKeyMismatch
+	}
+	if sessionCrypto == nil || sessionCrypto.block == nil {
+		return ErrMissingSessionKey
+	}
+	if len(packet.MsgKey) != md5.Size*2 {
+		return ErrMsgKeyMismatch
+	}
+	signCap := len(packet.ClientMsgNo) + len(packet.ChannelID) + len(packet.Payload) + 32
+	entry, scratch := getMsgKeyScratch(signCap)
+	buf := scratch[:0]
+	buf = strconv.AppendUint(buf, packet.ClientSeq, 10)
+	buf = append(buf, packet.ClientMsgNo...)
+	buf = append(buf, packet.ChannelID...)
+	buf = strconv.AppendInt(buf, int64(packet.ChannelType), 10)
+	buf = append(buf, packet.Payload...)
+	if entry != nil {
+		entry.buf = buf
+	}
+	expectedHex, err := msgKeyHexWithCrypto(buf, sessionCrypto)
+	putMsgKeyScratch(entry, len(buf))
 	if err != nil {
 		return err
 	}
-	if packet.MsgKey != expected {
+	if packet.MsgKey != string(expectedHex[:]) {
 		return ErrMsgKeyMismatch
 	}
 	return nil
@@ -368,8 +399,16 @@ func aesBlockAndIV(keys SessionKeys) (cipher.Block, [aes.BlockSize]byte, error) 
 }
 
 func msgKeyWithCrypto(sign []byte, sessionCrypto *SessionCrypto) (string, error) {
+	hex, err := msgKeyHexWithCrypto(sign, sessionCrypto)
+	if err != nil {
+		return "", err
+	}
+	return string(hex[:]), nil
+}
+
+func msgKeyHexWithCrypto(sign []byte, sessionCrypto *SessionCrypto) ([md5.Size * 2]byte, error) {
 	if sessionCrypto == nil || sessionCrypto.block == nil {
-		return "", ErrMissingSessionKey
+		return [md5.Size * 2]byte{}, ErrMissingSessionKey
 	}
 	padding := pkcs7PaddingSize(len(sign), aes.BlockSize)
 	encryptedLen := len(sign) + padding
@@ -386,19 +425,22 @@ func msgKeyWithCrypto(sign []byte, sessionCrypto *SessionCrypto) (string, error)
 	defer putMsgKeyScratch(b64Entry, encodedLen)
 	base64.StdEncoding.Encode(encoded, encrypted)
 
-	sum := md5.Sum(encoded)
-	return hexMD5String(sum), nil
+	return hexMD5Bytes(md5.Sum(encoded)), nil
 }
 
 func recvMsgKeyWithCrypto(packet *frame.RecvPacket, sessionCrypto *SessionCrypto) (string, error) {
 	if packet == nil {
 		return "", ErrMsgKeyMismatch
 	}
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
-	buf.Reset()
-	packet.VerityBytes(buf)
-	return msgKeyWithCrypto(buf.Bytes(), sessionCrypto)
+	signCap := len(packet.ClientMsgNo) + len(packet.FromUID) + len(packet.ChannelID) + len(packet.Payload) + 64
+	entry, scratch := getMsgKeyScratch(signCap)
+	buf := packet.AppendVerityBytes(scratch[:0])
+	if entry != nil {
+		entry.buf = buf
+	}
+	key, err := msgKeyWithCrypto(buf, sessionCrypto)
+	putMsgKeyScratch(entry, len(buf))
+	return key, err
 }
 
 func encryptCBCBlocks(block cipher.Block, iv [aes.BlockSize]byte, data []byte) {
@@ -484,12 +526,12 @@ func putMsgKeyScratch(entry *pooledMsgKeyScratch, used int) {
 	msgKeyScratchPool.Put(entry)
 }
 
-func hexMD5String(sum [md5.Size]byte) string {
+func hexMD5Bytes(sum [md5.Size]byte) [md5.Size * 2]byte {
 	const digits = "0123456789abcdef"
 	var out [md5.Size * 2]byte
 	for i, b := range sum {
 		out[i*2] = digits[b>>4]
 		out[i*2+1] = digits[b&0x0f]
 	}
-	return string(out[:])
+	return out
 }

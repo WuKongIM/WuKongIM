@@ -492,7 +492,8 @@ func (s *Server) onOpen(listener *listenerRuntime, conn transport.Conn) error {
 		WriteFrameFn: func(f frame.Frame, meta session.OutboundMeta) error {
 			return s.encodeAndWrite(state, f, meta)
 		},
-		WritePacketFn: func(p any, meta session.OutboundMeta) error { return s.encodeAndWritePacket(state, p, meta) },
+		WritePacketFn:          func(p any, meta session.OutboundMeta) error { return s.encodeAndWritePacket(state, p, meta) },
+		SynchronousFrameEncode: true,
 	})
 
 	if peer, ok := conn.(transport.PeerAddress); ok {
