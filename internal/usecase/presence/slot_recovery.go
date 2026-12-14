@@ -285,6 +285,16 @@ func (r *SlotRecovery) EndpointsByUIDsInto(target RouteTarget, uids []string, ds
 	}
 	return r.directory.EndpointsByGenerationInto(claim, uids, dst)
 }
+
+// EndpointsByUIDBytesInto resolves one exact target's read-only byte-slice UIDs
+// into caller-provided route backing without heap-allocating temporary UID strings.
+func (r *SlotRecovery) EndpointsByUIDBytesInto(target RouteTarget, uids [][]byte, dst []Route) ([]Route, []Route, error) {
+	claim, err := r.current(target)
+	if err != nil {
+		return nil, dst, err
+	}
+	return r.directory.EndpointsByGenerationBytesInto(claim, uids, dst)
+}
 func (r *SlotRecovery) RecoveryUIDs(target RouteTarget, uids []string) ([]string, error) {
 	if len(uids) > authority.RecoveryBatchSize {
 		return nil, authority.ErrRouteNotReady

@@ -296,6 +296,46 @@ func (d *Directory) EndpointsByGenerationInto(claim GenerationClaim, uids []stri
 	return dst[start:end:end], dst, nil
 }
 
+// EndpointsByGenerationBytesInto resolves active routes for one exact generation
+// claim using read-only byte-slice UIDs into caller-provided backing dst without
+// allocating temporary Go strings for the lookup keys.
+func (d *Directory) EndpointsByGenerationBytesInto(claim GenerationClaim, uids [][]byte, dst []Route) ([]Route, []Route, error) {
+	shard := d.shard(claim.Target.HashSlot)
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	slot, _, err := d.generationLocked(shard, claim)
+	if err != nil {
+		return nil, dst, err
+	}
+	if !slot.recoveryReadyBytes(uids) {
+		return nil, dst, ErrRouteNotReady
+	}
+	if len(uids) > RecoveryBatchSize {
+		return nil, dst, ErrRouteNotReady
+	}
+	count := 0
+	for _, uid := range uids {
+		count += len(slot.byUID[string(uid)])
+		if count > 4096 {
+			return nil, dst, ErrRouteNotReady
+		}
+	}
+	if count == 0 {
+		return nil, dst, nil
+	}
+	if cap(dst)-len(dst) < count {
+		nextCap := count
+		if double := cap(dst) * 2; double > nextCap {
+			nextCap = double
+		}
+		dst = make([]Route, 0, nextCap)
+	}
+	start := len(dst)
+	dst = slot.appendEndpointsByUIDBytesLocked(dst, uids)
+	end := len(dst)
+	return dst[start:end:end], dst, nil
+}
+
 // CountGenerationRoutes checks one completed provider group's result size under
 // the same proof lock, without allocating a route snapshot or charging a final
 // caller-owned lookup to decoded provider credits. The usecase retains its

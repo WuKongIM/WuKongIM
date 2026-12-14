@@ -37,6 +37,8 @@ type deliveryRouteStringSpans struct {
 type deliveryDecodeScratch struct {
 	arena      []byte
 	routeSpans []deliveryRouteStringSpans
+	routes     []onlinedelivery.Route
+	result     onlinedelivery.OwnerPushResult
 }
 
 var deliveryDecodeScratchPool = sync.Pool{
@@ -44,6 +46,10 @@ var deliveryDecodeScratchPool = sync.Pool{
 		return &deliveryDecodeScratch{
 			arena:      make([]byte, 0, 1024),
 			routeSpans: make([]deliveryRouteStringSpans, 0, 64),
+			routes:     make([]onlinedelivery.Route, 0, 64),
+			result: onlinedelivery.OwnerPushResult{
+				Accepted: make([]onlinedelivery.Route, 0, 64),
+			},
 		}
 	},
 }
@@ -61,6 +67,30 @@ func putDeliveryDecodeScratch(s *deliveryDecodeScratch) {
 		s.routeSpans = nil
 	} else {
 		s.routeSpans = s.routeSpans[:0]
+	}
+	clear(s.routes[:cap(s.routes)])
+	if cap(s.routes) > maxPooledDeliveryRouteSpans {
+		s.routes = nil
+	} else {
+		s.routes = s.routes[:0]
+	}
+	clear(s.result.Accepted[:cap(s.result.Accepted)])
+	if cap(s.result.Accepted) > maxPooledDeliveryRouteSpans {
+		s.result.Accepted = nil
+	} else {
+		s.result.Accepted = s.result.Accepted[:0]
+	}
+	clear(s.result.Retryable[:cap(s.result.Retryable)])
+	if cap(s.result.Retryable) > maxPooledDeliveryRouteSpans {
+		s.result.Retryable = nil
+	} else {
+		s.result.Retryable = s.result.Retryable[:0]
+	}
+	clear(s.result.Dropped[:cap(s.result.Dropped)])
+	if cap(s.result.Dropped) > maxPooledDeliveryRouteSpans {
+		s.result.Dropped = nil
+	} else {
+		s.result.Dropped = s.result.Dropped[:0]
 	}
 	deliveryDecodeScratchPool.Put(s)
 }
@@ -256,21 +286,107 @@ func encodeOnlineDeliveryPushRequest(push onlinedelivery.OwnerPush) ([]byte, err
 	return appendOnlineDeliveryPushRequest(make([]byte, 0, size), push, magic), nil
 }
 
-func readStringIntoArena(body []byte, offset int, arena *[]byte) (deliveryStringSpan, int, error) {
+func readStringBytesView(body []byte, offset int) ([]byte, int, error) {
 	n, next, err := readUvarint(body, offset)
 	if err != nil {
-		return deliveryStringSpan{}, offset, err
+		return nil, offset, err
 	}
 	offset = next
 	if n > uint64(len(body)-offset) {
-		return deliveryStringSpan{}, offset, fmt.Errorf("internal/access/node: short string")
+		return nil, offset, fmt.Errorf("internal/access/node: short string")
 	}
 	if n == 0 {
-		return deliveryStringSpan{}, offset, nil
+		return nil, offset, nil
+	}
+	end := offset + int(n)
+	return body[offset:end:end], end, nil
+}
+
+func readStringIntoArena(body []byte, offset int, arena *[]byte) (deliveryStringSpan, int, error) {
+	raw, end, err := readStringBytesView(body, offset)
+	if err != nil || len(raw) == 0 {
+		return deliveryStringSpan{}, end, err
 	}
 	start := uint32(len(*arena))
-	*arena = append(*arena, body[offset:offset+int(n)]...)
-	return deliveryStringSpan{start: start, end: uint32(len(*arena))}, offset + int(n), nil
+	*arena = append(*arena, raw...)
+	return deliveryStringSpan{start: start, end: uint32(len(*arena))}, end, nil
+}
+
+func readStringIntoArenaDedup(
+	body []byte,
+	offset int,
+	arena *[]byte,
+	recent *[4]deliveryStringSpan,
+	recentCount *int,
+	recentNext *int,
+) (deliveryStringSpan, int, error) {
+	raw, end, err := readStringBytesView(body, offset)
+	if err != nil || len(raw) == 0 {
+		return deliveryStringSpan{}, end, err
+	}
+	buf := *arena
+	for i := 0; i < *recentCount; i++ {
+		span := recent[i]
+		if bytes.Equal(raw, buf[span.start:span.end]) {
+			return span, end, nil
+		}
+	}
+	start := uint32(len(buf))
+	*arena = append(buf, raw...)
+	span := deliveryStringSpan{start: start, end: uint32(len(*arena))}
+	recent[*recentNext] = span
+	*recentNext = (*recentNext + 1) & 3
+	if *recentCount < len(recent) {
+		*recentCount++
+	}
+	return span, end, nil
+}
+
+func readBytesBorrowed(body []byte, offset int) ([]byte, int, error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return nil, offset, err
+	}
+	offset = next
+	if n > uint64(len(body)-offset) {
+		return nil, offset, fmt.Errorf("internal/access/node: short bytes")
+	}
+	if n == 0 {
+		return nil, offset, nil
+	}
+	end := offset + int(n)
+	return body[offset:end:end], end, nil
+}
+
+func readPublicationBytesBorrowed(body []byte, offset int) ([]byte, int, error) {
+	size, next, err := readUvarint(body, offset)
+	if err != nil {
+		return nil, offset, err
+	}
+	if size > publication.MaxEncodedBytes || size > uint64(len(body)-next) {
+		return nil, offset, publication.ErrTooLarge
+	}
+	if size == 0 {
+		return nil, next, nil
+	}
+	end := next + int(size)
+	value := body[next:end:end]
+	if err := publication.Validate(value); err != nil {
+		return nil, offset, err
+	}
+	return value, end, nil
+}
+
+func skipString(body []byte, offset int) (int, error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return offset, err
+	}
+	offset = next
+	if n > uint64(len(body)-offset) {
+		return offset, fmt.Errorf("internal/access/node: short string")
+	}
+	return offset + int(n), nil
 }
 
 func spanString(arena string, span deliveryStringSpan) string {
@@ -301,6 +417,17 @@ func readKnownDeliveryStatus(body []byte, offset int) (string, int, error) {
 }
 
 func decodeOnlineDeliveryPushRequest(body []byte) (onlinedelivery.OwnerPush, error) {
+	scratch := deliveryDecodeScratchPool.Get().(*deliveryDecodeScratch)
+	defer putDeliveryDecodeScratch(scratch)
+	return decodeOnlineDeliveryPushRequestInto(body, scratch, false, false)
+}
+
+func decodeOnlineDeliveryPushRequestInto(
+	body []byte,
+	scratch *deliveryDecodeScratch,
+	reuseRoutes bool,
+	borrowPayload bool,
+) (onlinedelivery.OwnerPush, error) {
 	if !hasMagic(body, deliveryRPCRequestMagic[:]) && !hasMagic(body, deliveryRPCContentRequestMagic[:]) {
 		return onlinedelivery.OwnerPush{}, fmt.Errorf("internal/access/node: invalid delivery request codec")
 	}
@@ -328,9 +455,6 @@ func decodeOnlineDeliveryPushRequest(body []byte) (onlinedelivery.OwnerPush, err
 		return onlinedelivery.OwnerPush{}, err
 	}
 
-	scratch := deliveryDecodeScratchPool.Get().(*deliveryDecodeScratch)
-	defer putDeliveryDecodeScratch(scratch)
-
 	var fromSpan, clientMsgNoSpan, topicSpan deliveryStringSpan
 	if fromSpan, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
 		return onlinedelivery.OwnerPush{}, err
@@ -355,8 +479,14 @@ func decodeOnlineDeliveryPushRequest(body []byte) (onlinedelivery.OwnerPush, err
 	default:
 		return onlinedelivery.OwnerPush{}, fmt.Errorf("internal/access/node: invalid delivery red dot flag")
 	}
-	if env.Payload, offset, err = readBytes(body, offset); err != nil {
-		return onlinedelivery.OwnerPush{}, err
+	if borrowPayload {
+		if env.Payload, offset, err = readBytesBorrowed(body, offset); err != nil {
+			return onlinedelivery.OwnerPush{}, err
+		}
+	} else {
+		if env.Payload, offset, err = readBytes(body, offset); err != nil {
+			return onlinedelivery.OwnerPush{}, err
+		}
 	}
 	if env.MessageScopedUIDs, offset, err = readStringSlice(body, offset, "delivery message scoped uids"); err != nil {
 		return onlinedelivery.OwnerPush{}, err
@@ -382,8 +512,14 @@ func decodeOnlineDeliveryPushRequest(body []byte) (onlinedelivery.OwnerPush, err
 		if env.SyncOnce, offset, err = readBoolByte(body, offset, "delivery sync once"); err != nil {
 			return onlinedelivery.OwnerPush{}, err
 		}
-		if env.PublicationMetadata, offset, err = readPublicationBytes(body, offset); err != nil {
-			return onlinedelivery.OwnerPush{}, err
+		if borrowPayload {
+			if env.PublicationMetadata, offset, err = readPublicationBytesBorrowed(body, offset); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
+		} else {
+			if env.PublicationMetadata, offset, err = readPublicationBytes(body, offset); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
 		}
 	}
 
@@ -397,12 +533,25 @@ func decodeOnlineDeliveryPushRequest(body []byte) (onlinedelivery.OwnerPush, err
 			return onlinedelivery.OwnerPush{}, err
 		}
 		n := int(routeCount)
-		routes := make([]onlinedelivery.Route, n)
+		var routes []onlinedelivery.Route
+		if reuseRoutes {
+			if cap(scratch.routes) < n {
+				scratch.routes = make([]onlinedelivery.Route, n)
+			} else {
+				scratch.routes = scratch.routes[:n]
+			}
+			routes = scratch.routes
+		} else {
+			routes = make([]onlinedelivery.Route, n)
+		}
 		if cap(scratch.routeSpans) < n {
 			scratch.routeSpans = make([]deliveryRouteStringSpans, n)
 		} else {
 			scratch.routeSpans = scratch.routeSpans[:n]
 		}
+		var recentDevices [4]deliveryStringSpan
+		recentDeviceCount := 0
+		recentDeviceNext := 0
 		for i := 0; i < n; i++ {
 			var route onlinedelivery.Route
 			if route.UID, offset, err = readString(body, offset); err != nil {
@@ -420,7 +569,9 @@ func decodeOnlineDeliveryPushRequest(body []byte) (onlinedelivery.OwnerPush, err
 			if route.SessionID, offset, err = readUvarint(body, offset); err != nil {
 				return onlinedelivery.OwnerPush{}, err
 			}
-			if scratch.routeSpans[i].device, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+			if scratch.routeSpans[i].device, offset, err = readStringIntoArenaDedup(
+				body, offset, &scratch.arena, &recentDevices, &recentDeviceCount, &recentDeviceNext,
+			); err != nil {
 				return onlinedelivery.OwnerPush{}, err
 			}
 			if route.DeviceFlag, offset, err = readByte(body, offset, "delivery device flag"); err != nil {
@@ -561,6 +712,98 @@ func decodeOnlineDeliveryPushResponse(body []byte) (string, onlinedelivery.Owner
 		}
 	}
 	return status, result, nil
+}
+
+func skipOnlineDeliveryRoutes(body []byte, offset int) (int, int, error) {
+	count, next, err := readUvarint(body, offset)
+	if err != nil {
+		return 0, offset, err
+	}
+	offset = next
+	if count == 0 {
+		return 0, offset, nil
+	}
+	if err := validateDeliveryCollectionLen(count, len(body)-offset, "delivery routes"); err != nil {
+		return 0, offset, err
+	}
+	n := int(count)
+	for i := 0; i < n; i++ {
+		if offset, err = skipString(body, offset); err != nil {
+			return 0, offset, err
+		}
+		if _, offset, err = readUvarint(body, offset); err != nil {
+			return 0, offset, err
+		}
+		if _, offset, err = readUvarint(body, offset); err != nil {
+			return 0, offset, err
+		}
+		if _, offset, err = readUvarint(body, offset); err != nil {
+			return 0, offset, err
+		}
+		if _, offset, err = readUvarint(body, offset); err != nil {
+			return 0, offset, err
+		}
+		if offset, err = skipString(body, offset); err != nil {
+			return 0, offset, err
+		}
+		if _, offset, err = readByte(body, offset, "delivery device flag"); err != nil {
+			return 0, offset, err
+		}
+		if _, offset, err = readByte(body, offset, "delivery device level"); err != nil {
+			return 0, offset, err
+		}
+	}
+	return n, offset, nil
+}
+
+// decodeOnlineDeliveryPushResponseCounts validates the entire wire response
+// while avoiding slice and string arena allocations for Accepted and Dropped
+// routes, materializing only Retryable routes when non-empty.
+func decodeOnlineDeliveryPushResponseCounts(body []byte) (string, int, []onlinedelivery.Route, int, error) {
+	if !hasMagic(body, deliveryRPCResponseMagic[:]) {
+		return "", 0, nil, 0, fmt.Errorf("internal/access/node: invalid delivery response codec")
+	}
+	offset := len(deliveryRPCResponseMagic)
+	status, offset, err := readKnownDeliveryStatus(body, offset)
+	if err != nil {
+		return "", 0, nil, 0, err
+	}
+	acceptedCount, offset, err := skipOnlineDeliveryRoutes(body, offset)
+	if err != nil {
+		return "", 0, nil, 0, err
+	}
+	retryableCount, next, err := readUvarint(body, offset)
+	if err != nil {
+		return "", 0, nil, 0, err
+	}
+	var retryable []onlinedelivery.Route
+	if retryableCount == 0 {
+		offset = next
+	} else {
+		scratch := deliveryDecodeScratchPool.Get().(*deliveryDecodeScratch)
+		defer putDeliveryDecodeScratch(scratch)
+		var retryableSpanStart int
+		retryable, offset, retryableSpanStart, err = readOnlineDeliveryRoutesIntoArena(body, offset, scratch)
+		if err != nil {
+			return "", 0, nil, 0, err
+		}
+		if len(scratch.arena) > 0 {
+			arena := string(scratch.arena)
+			for i := range retryable {
+				spans := scratch.routeSpans[retryableSpanStart+i]
+				retryable[i].UID = spanString(arena, spans.uid)
+				retryable[i].DeviceID = spanString(arena, spans.device)
+			}
+		}
+	}
+	droppedCount, offset, err := skipOnlineDeliveryRoutes(body, offset)
+	if err != nil {
+		return "", 0, nil, 0, err
+	}
+	if offset != len(body) {
+		return "", 0, nil, 0, fmt.Errorf("internal/access/node: trailing delivery response bytes")
+	}
+	return status, acceptedCount, retryable, droppedCount, nil
 }
 
 // deliveryPushRequest is the deterministic binary DTO for owner-node delivery push calls.

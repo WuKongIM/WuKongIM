@@ -1163,20 +1163,49 @@ func (r *Runtime) routeOwnerPush(ctx context.Context, push onlinedelivery.OwnerP
 func (r *Runtime) pushOwnerRemote(ctx context.Context, push onlinedelivery.OwnerPush) (result onlinedelivery.OwnerPushResult, err error) {
 	started := time.Now()
 	var failure OwnerPushFailureSample
+	acceptedCount := 0
+	droppedCount := 0
 	defer func() {
 		if recover() != nil {
 			result = onlinedelivery.OwnerPushResult{Retryable: append([]onlinedelivery.Route(nil), push.Routes...)}
 			err = ErrOwnerPushPanic
+			acceptedCount = 0
+			droppedCount = 0
 		}
 		if err != nil && len(push.Routes) > 0 {
 			failure = OwnerPushFailureSample{Err: err, Route: push.Routes[0]}
 		}
-		r.observeOwnerPushCounts(push, len(result.Accepted), len(result.Retryable), len(result.Dropped), err, failure, started)
+		r.observeOwnerPushCounts(push, acceptedCount, len(result.Retryable), droppedCount, err, failure, started)
 	}()
 	if r.remoteOwnerPusher == nil {
 		return onlinedelivery.OwnerPushResult{Retryable: append([]onlinedelivery.Route(nil), push.Routes...)}, nil
 	}
-	return r.remoteOwnerPusher.PushOwner(ctx, push)
+	if counter, ok := r.remoteOwnerPusher.(RemoteOwnerCountPusher); ok {
+		counts, pushErr := counter.PushOwnerCounts(ctx, push)
+		if pushErr != nil {
+			return onlinedelivery.OwnerPushResult{}, pushErr
+		}
+		acceptedCount = counts.Accepted
+		droppedCount = counts.Dropped
+		return onlinedelivery.OwnerPushResult{Retryable: counts.Retryable}, nil
+	}
+	result, err = r.remoteOwnerPusher.PushOwner(ctx, push)
+	if err == nil {
+		acceptedCount = len(result.Accepted)
+		droppedCount = len(result.Dropped)
+	}
+	return result, err
+}
+
+// SupportsBorrowedPayload reports whether PushOwnerInto can safely consume
+// borrowed Event.Payload and Event.PublicationMetadata byte slices without
+// retaining them after returning.
+func (r *Runtime) SupportsBorrowedPayload() bool {
+	if r == nil || r.sessionWriter == nil {
+		return false
+	}
+	bw, ok := r.sessionWriter.(BorrowedPayloadSessionWriter)
+	return ok && bw.SupportsBorrowedPayload()
 }
 
 // PushOwner enters the same owner-local execution used by local plan processing.
@@ -1195,19 +1224,60 @@ func (r *Runtime) PushOwner(ctx context.Context, push onlinedelivery.OwnerPush) 
 	r.ownerPushes.Add(1)
 	r.mu.Unlock()
 	defer r.ownerPushes.Done()
-	return r.pushOwnerLocal(ctx, push, true)
+	return r.pushOwnerLocalInto(ctx, push, true, nil)
+}
+
+// PushOwnerInto executes one owner-local push while reusing caller-provided
+// result slices in dst when non-nil. Runtime never retains push.Routes after
+// returning, and never retains Event.Payload/PublicationMetadata when
+// SupportsBorrowedPayload returns true.
+func (r *Runtime) PushOwnerInto(ctx context.Context, push onlinedelivery.OwnerPush, dst *onlinedelivery.OwnerPushResult) error {
+	if dst != nil {
+		dst.Accepted = dst.Accepted[:0]
+		dst.Retryable = dst.Retryable[:0]
+		dst.Dropped = dst.Dropped[:0]
+	}
+	if r == nil {
+		return ErrRuntimeClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.Lock()
+	if r.state != runtimeOpen {
+		r.mu.Unlock()
+		return ErrRuntimeClosed
+	}
+	r.ownerPushes.Add(1)
+	r.mu.Unlock()
+	defer r.ownerPushes.Done()
+	res, err := r.pushOwnerLocalInto(ctx, push, true, dst)
+	if dst != nil {
+		*dst = res
+	}
+	return err
 }
 
 // pushOwnerLocal owns the complete reserve-write-finish-or-rollback ACK
 // transaction and never exposes reservation tokens to the session adapter.
 // When collectOutcomeRoutes is false (internal local plan execution), accepted
 // and dropped route slices are omitted while exact counts remain observed.
-func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerPush, collectOutcomeRoutes bool) (result onlinedelivery.OwnerPushResult, err error) {
+func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerPush, collectOutcomeRoutes bool) (onlinedelivery.OwnerPushResult, error) {
+	return r.pushOwnerLocalInto(ctx, push, collectOutcomeRoutes, nil)
+}
+
+func (r *Runtime) pushOwnerLocalInto(ctx context.Context, push onlinedelivery.OwnerPush, collectOutcomeRoutes bool, dst *onlinedelivery.OwnerPushResult) (result onlinedelivery.OwnerPushResult, err error) {
 	started := time.Now()
+	if dst != nil {
+		result.Accepted = dst.Accepted[:0]
+		result.Retryable = dst.Retryable[:0]
+		result.Dropped = dst.Dropped[:0]
+	}
 	var recoveryPending []PendingRecvAck
 	var recoveryTokens []AckBindToken
 	var failure OwnerPushFailureSample
 	var scratch *ownerPushScratch
+	var preparedWriter PreparedEventSessionWriter
 	acceptedCount := 0
 	droppedCount := 0
 	defer func() {
@@ -1217,7 +1287,9 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 					r.rollbackPendingAck(recoveryPending[i], recoveryTokens[i])
 				}
 			}
-			result = onlinedelivery.OwnerPushResult{Retryable: append([]onlinedelivery.Route(nil), push.Routes...)}
+			result.Accepted = result.Accepted[:0]
+			result.Dropped = result.Dropped[:0]
+			result.Retryable = append(result.Retryable[:0], push.Routes...)
 			err = ErrOwnerPushPanic
 			acceptedCount = 0
 			droppedCount = 0
@@ -1225,11 +1297,12 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 				failure = OwnerPushFailureSample{Err: err, Route: push.Routes[0]}
 			}
 		}
+		releasePreparedEventSafely(preparedWriter)
 		putOwnerPushScratch(scratch)
 		r.observeOwnerPushCounts(push, acceptedCount, len(result.Retryable), droppedCount, err, failure, started)
 	}()
 	if r.localNodeID == 0 || push.OwnerNodeID == 0 || push.OwnerNodeID != r.localNodeID {
-		return onlinedelivery.OwnerPushResult{}, ErrOwnerPushNotLocal
+		return result, ErrOwnerPushNotLocal
 	}
 	r.expirePendingAcksIfDue()
 	routeCount := len(push.Routes)
@@ -1265,9 +1338,12 @@ func (r *Runtime) pushOwnerLocal(ctx context.Context, push onlinedelivery.OwnerP
 	recoveryTokens = bind.Tokens
 	acceptedIndexes := scratch.acceptedIndexes
 	if collectOutcomeRoutes && bind.Bound > 0 {
-		result.Accepted = make([]onlinedelivery.Route, 0, bind.Bound)
+		if cap(result.Accepted) < bind.Bound {
+			result.Accepted = make([]onlinedelivery.Route, 0, bind.Bound)
+		} else {
+			result.Accepted = result.Accepted[:0]
+		}
 	}
-	var preparedWriter PreparedEventSessionWriter
 	if r.sessionWriter != nil && routeCount > 1 && bind.Bound > 0 {
 		if preparer, ok := r.sessionWriter.(PreparedSessionWriter); ok {
 			preparedWriter = prepareEventSafely(preparer, push.Event)
@@ -1412,6 +1488,20 @@ func writePreparedSessionSafely(ctx context.Context, writer PreparedEventSession
 		}
 	}()
 	return writer.WriteRoute(ctx, route)
+}
+
+func releasePreparedEventSafely(writer PreparedEventSessionWriter) {
+	if writer == nil {
+		return
+	}
+	releasable, ok := writer.(ReleasablePreparedEventSessionWriter)
+	if !ok {
+		return
+	}
+	defer func() {
+		_ = recover()
+	}()
+	releasable.Release()
 }
 
 // Recvack clears one exact pending identity and ignores unknown feedback.

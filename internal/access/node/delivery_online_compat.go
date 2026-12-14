@@ -14,6 +14,17 @@ type OnlineDeliveryOwnerPush interface {
 	PushOwner(context.Context, onlinedelivery.OwnerPush) (onlinedelivery.OwnerPushResult, error)
 }
 
+// OnlineDeliveryOwnerPushInto is an optional extension of
+// OnlineDeliveryOwnerPush that reuses caller-provided result slices and never
+// retains push.Routes after returning. When SupportsBorrowedPayload returns
+// true, Event.Payload and Event.PublicationMetadata may borrow read-only slices
+// from the inbound RPC payload for the duration of the synchronous call.
+type OnlineDeliveryOwnerPushInto interface {
+	OnlineDeliveryOwnerPush
+	PushOwnerInto(context.Context, onlinedelivery.OwnerPush, *onlinedelivery.OwnerPushResult) error
+	SupportsBorrowedPayload() bool
+}
+
 type onlineDeliveryOwnerPushAdapter struct {
 	push OnlineDeliveryOwnerPush
 }

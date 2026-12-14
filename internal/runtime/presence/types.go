@@ -37,6 +37,17 @@ type EndpointLookupGroup struct {
 	UIDs []string
 }
 
+// EndpointLookupByteGroup binds one ordered read-only byte-slice UID collection
+// to an exact authority target. Callers keep the backing byte slices valid for
+// the duration of the synchronous call; implementations must not retain them
+// after return.
+type EndpointLookupByteGroup struct {
+	// Target is the complete authority fence observed for every UID in this group.
+	Target RouteTarget
+	// UIDs preserves the caller's lookup order within this authority target.
+	UIDs [][]byte
+}
+
 // EndpointLookupResult preserves one group-aligned authority lookup outcome.
 type EndpointLookupResult struct {
 	// Routes contains an immutable call-owned snapshot in group UID order and deterministic
