@@ -41,6 +41,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/gateway"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	obsmetrics "github.com/WuKongIM/WuKongIM/pkg/metrics"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 	"github.com/WuKongIM/WuKongIM/pkg/wklog"
 	"github.com/bwmarrin/snowflake"
 )
@@ -887,6 +888,21 @@ func (h classifiedNodeRPCHandler) TraceOperationFor(payload []byte) uint8 {
 		return 0
 	}
 	return h.traceOperation(payload)
+}
+
+// classifiedOwnedNodeRPCHandler preserves trusted opcode policy while opting
+// into pooled transport response slabs for hot-path RPC replies.
+type classifiedOwnedNodeRPCHandler struct {
+	classifiedNodeRPCHandler
+	owned func(context.Context, []byte) (transport.EncodedRPCResponse, []byte, error)
+}
+
+func (h classifiedOwnedNodeRPCHandler) HandleOwnedRPC(ctx context.Context, payload []byte) (transport.EncodedRPCResponse, []byte, error) {
+	if h.owned != nil {
+		return h.owned(ctx, payload)
+	}
+	resp, err := h.handle(ctx, payload)
+	return transport.EncodedRPCResponse{}, resp, err
 }
 
 type nodeRPCRegistrar interface {

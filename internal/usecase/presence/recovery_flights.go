@@ -142,17 +142,28 @@ func (r *AuthorityRecovery) Close(ctx context.Context) error {
 	}
 }
 
-func (r *AuthorityRecovery) recoverPage(ctx context.Context, groups []EndpointLookupGroup) []EndpointLookupResult {
-	results := make([]EndpointLookupResult, len(groups))
+func (r *AuthorityRecovery) recoverPageInto(
+	ctx context.Context,
+	groups []EndpointLookupGroup,
+	dstResults []EndpointLookupResult,
+	dstRoutes []Route,
+) ([]EndpointLookupResult, []Route) {
+	var results []EndpointLookupResult
+	if cap(dstResults) >= len(groups) {
+		results = dstResults[:len(groups)]
+		clear(results)
+	} else {
+		results = make([]EndpointLookupResult, len(groups))
+	}
 	if r == nil || r.directory == nil || r.owners == nil {
 		for i := range results {
 			results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryAdmission, authority.ErrRouteNotReady)
 		}
-		return results
+		return results, dstRoutes[:0]
 	}
-	results, m, waits, readbacks := r.admitRecoveryPage(ctx, groups)
+	results, routes, m, waits, readbacks := r.admitRecoveryPageInto(ctx, groups, results, dstRoutes)
 	if m == nil {
-		return results
+		return results, routes
 	}
 	defer r.returnMember(m)
 	if m.work != nil {
@@ -186,7 +197,7 @@ func (r *AuthorityRecovery) recoverPage(ctx context.Context, groups []EndpointLo
 					results[i] = EndpointLookupResult{Err: WrapActivationPhase(ActivationPhaseRecoveryAdmission, err)}
 				}
 			}
-			return results
+			return results, routes
 		}
 	}
 	for i, g := range groups {
@@ -243,71 +254,122 @@ func (r *AuthorityRecovery) recoverPage(ctx context.Context, groups []EndpointLo
 		}
 		results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryReadback, results[i].Err)
 	}
-	return results
+	return results, routes
 }
 
 // Admission owns a bounded caller and its indices even when it only follows an
 // existing flight. All dimensions are checked before cloning or publishing.
-func (r *AuthorityRecovery) admitRecoveryPage(ctx context.Context, groups []EndpointLookupGroup) ([]EndpointLookupResult, *recoveryMember, [][]*recoveryUIDFlight, []recoveryReadback) {
-	results := make([]EndpointLookupResult, len(groups))
-	waits := make([][]*recoveryUIDFlight, len(groups))
-	var readbacks []recoveryReadback
-	// Only the exact built-in Directory has this proof contract. An embedding
-	// wrapper can override reads and must retain the original three-method port.
+func (r *AuthorityRecovery) admitRecoveryPageInto(
+	ctx context.Context,
+	groups []EndpointLookupGroup,
+	results []EndpointLookupResult,
+	dstRoutes []Route,
+) ([]EndpointLookupResult, []Route, *recoveryMember, [][]*recoveryUIDFlight, []recoveryReadback) {
+	var (
+		readbacks []recoveryReadback
+		missing   []EndpointLookupGroup
+		indexes   []int
+		refs      int
+	)
+	routes := dstRoutes[:0]
+	// Only the exact built-in Directory and SlotRecovery have concrete buffered
+	// proof contracts. An embedding wrapper can override reads and must retain
+	// the original three-method port.
 	builtin, scoped := r.directory.(*authority.Directory)
-	missing := make([]EndpointLookupGroup, 0, len(groups))
-	indexes := make([]int, 0, len(groups))
-	refs := 0
-	for i, g := range groups {
+	slotRec, isSlotRec := r.directory.(*SlotRecovery)
+
+	if scoped && builtin != nil {
 		if err := ctx.Err(); err != nil {
-			results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryAdmission, err)
-			continue
-		}
-		results[i].Routes, results[i].Err = r.directory.EndpointsByUIDs(g.Target, g.UIDs)
-		if !errors.Is(results[i].Err, authority.ErrRouteNotReady) {
-			results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryReadback, results[i].Err)
-			continue
-		}
-		var uids []string
-		var err error
-		if scoped && builtin != nil {
-			var read recoveryReadback
-			uids, read, err = builtin.RecoveryUIDsWithReadback(g.Target, g.UIDs)
-			if read != nil {
-				if readbacks == nil {
-					readbacks = make([]recoveryReadback, len(groups))
-				}
-				readbacks[i] = read
+			wrapped := WrapActivationPhase(ActivationPhaseRecoveryAdmission, err)
+			for i := range results {
+				results[i].Err = wrapped
 			}
 		} else {
-			uids, err = r.directory.RecoveryUIDs(g.Target, g.UIDs)
+			results, routes = builtin.EndpointsByTargetsInto(groups, results, routes)
+			for i, g := range groups {
+				if results[i].Err == nil {
+					continue
+				}
+				if !errors.Is(results[i].Err, authority.ErrRouteNotReady) {
+					results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryReadback, results[i].Err)
+					continue
+				}
+				uids, read, err := builtin.RecoveryUIDsWithReadback(g.Target, g.UIDs)
+				if read != nil {
+					if readbacks == nil {
+						readbacks = make([]recoveryReadback, len(groups))
+					}
+					readbacks[i] = read
+				}
+				if err != nil {
+					results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryValidation, err)
+					continue
+				}
+				if len(uids) == 0 {
+					// Another caller may publish proof between the two Directory reads.
+					// An empty missing set is not a route result: reread the same fence.
+					if err := ctx.Err(); err != nil {
+						results[i] = EndpointLookupResult{Err: WrapActivationPhase(ActivationPhaseRecoveryAdmission, err)}
+						continue
+					}
+					if readbacks != nil && readbacks[i] != nil {
+						results[i].Routes, results[i].Err = readbacks[i]()
+						readbacks[i] = nil
+					} else {
+						results[i].Routes, results[i].Err = r.directory.EndpointsByUIDs(g.Target, g.UIDs)
+					}
+					results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryReadback, results[i].Err)
+					if err := ctx.Err(); err != nil {
+						results[i] = EndpointLookupResult{Err: WrapActivationPhase(ActivationPhaseRecoveryReadback, err)}
+					}
+					continue
+				}
+				missing = append(missing, EndpointLookupGroup{Target: g.Target, UIDs: uids})
+				indexes = append(indexes, i)
+				refs += len(uids)
+			}
 		}
-		if err != nil {
-			results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryValidation, err)
-			continue
-		}
-		if len(uids) == 0 {
-			// Another caller may publish proof between the two Directory reads.
-			// An empty missing set is not a route result: reread the same fence.
+	} else {
+		for i, g := range groups {
 			if err := ctx.Err(); err != nil {
-				results[i] = EndpointLookupResult{Err: WrapActivationPhase(ActivationPhaseRecoveryAdmission, err)}
+				results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryAdmission, err)
 				continue
 			}
-			if readbacks != nil && readbacks[i] != nil {
-				results[i].Routes, results[i].Err = readbacks[i]()
-				readbacks[i] = nil
+			if isSlotRec && slotRec != nil {
+				results[i].Routes, routes, results[i].Err = slotRec.EndpointsByUIDsInto(g.Target, g.UIDs, routes)
 			} else {
 				results[i].Routes, results[i].Err = r.directory.EndpointsByUIDs(g.Target, g.UIDs)
 			}
-			results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryReadback, results[i].Err)
-			if err := ctx.Err(); err != nil {
-				results[i] = EndpointLookupResult{Err: WrapActivationPhase(ActivationPhaseRecoveryReadback, err)}
+			if results[i].Err == nil {
+				continue
 			}
-			continue
+			if !errors.Is(results[i].Err, authority.ErrRouteNotReady) {
+				results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryReadback, results[i].Err)
+				continue
+			}
+			uids, err := r.directory.RecoveryUIDs(g.Target, g.UIDs)
+			if err != nil {
+				results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryValidation, err)
+				continue
+			}
+			if len(uids) == 0 {
+				// Another caller may publish proof between the two Directory reads.
+				// An empty missing set is not a route result: reread the same fence.
+				if err := ctx.Err(); err != nil {
+					results[i] = EndpointLookupResult{Err: WrapActivationPhase(ActivationPhaseRecoveryAdmission, err)}
+					continue
+				}
+				results[i].Routes, results[i].Err = r.directory.EndpointsByUIDs(g.Target, g.UIDs)
+				results[i].Err = WrapActivationPhase(ActivationPhaseRecoveryReadback, results[i].Err)
+				if err := ctx.Err(); err != nil {
+					results[i] = EndpointLookupResult{Err: WrapActivationPhase(ActivationPhaseRecoveryReadback, err)}
+				}
+				continue
+			}
+			missing = append(missing, EndpointLookupGroup{Target: g.Target, UIDs: uids})
+			indexes = append(indexes, i)
+			refs += len(uids)
 		}
-		missing = append(missing, EndpointLookupGroup{Target: g.Target, UIDs: uids})
-		indexes = append(indexes, i)
-		refs += len(uids)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -315,10 +377,10 @@ func (r *AuthorityRecovery) admitRecoveryPage(ctx context.Context, groups []Endp
 		for i := range results {
 			results[i] = EndpointLookupResult{Err: WrapActivationPhase(ActivationPhaseRecoveryAdmission, authority.ErrRouteNotReady)}
 		}
-		return results, nil, waits, readbacks
+		return results, routes, nil, nil, readbacks
 	}
 	if len(missing) == 0 {
-		return results, nil, waits, readbacks
+		return results, routes, nil, nil, readbacks
 	}
 	newKeys := make(map[recoveryUIDKey]recoveryUIDKey)
 	cloneBytes := 0
@@ -333,7 +395,7 @@ func (r *AuthorityRecovery) admitRecoveryPage(ctx context.Context, groups []Endp
 			}
 			if len(uid) > recoveryPageUIDBytes-cloneBytes {
 				markRecoveryAdmissionFailures(results, indexes)
-				return results, nil, waits, readbacks
+				return results, routes, nil, nil, readbacks
 			}
 			cloneBytes += len(uid)
 			newKeys[k] = k
@@ -361,8 +423,9 @@ func (r *AuthorityRecovery) admitRecoveryPage(ctx context.Context, groups []Endp
 	}
 	if len(r.members) >= recoveryMaxMembers || len(newKeys) > recoveryMaxKeys-len(r.inFlight)-r.preparationKeys || memberBytes+workBytes > recoveryMaxUIDBytes-r.ownedUIDBytes {
 		markRecoveryAdmissionFailures(results, indexes)
-		return results, nil, waits, readbacks
+		return results, routes, nil, nil, readbacks
 	}
+	waits := make([][]*recoveryUIDFlight, len(groups))
 	m := &recoveryMember{ctx: ctx, stop: make(chan struct{}), bytes: memberBytes}
 	r.members[m] = struct{}{}
 	r.ownedUIDBytes += memberBytes
@@ -417,7 +480,7 @@ func (r *AuthorityRecovery) admitRecoveryPage(ctx context.Context, groups []Endp
 		r.queue = append(r.queue, m.work)
 	}
 	r.kickLocked()
-	return results, m, waits, readbacks
+	return results, routes, m, waits, readbacks
 }
 
 // markRecoveryAdmissionFailures annotates only rejected missing groups. Proven

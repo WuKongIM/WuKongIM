@@ -1,8 +1,10 @@
 package node
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	"github.com/WuKongIM/WuKongIM/internal/usecase/presence"
 )
@@ -27,7 +29,135 @@ const (
 	presenceOpApplyRouteActionWithCodeID
 )
 
-const maxPresenceRPCCollectionLen = 4096
+const (
+	maxPresenceRPCCollectionLen = 4096
+	maxPooledPresenceArenaBytes = 64 << 10
+	maxPooledPresenceGroups     = 512
+	maxPooledPresenceUIDs       = 1024
+	maxPooledPresenceRoutes     = 1024
+)
+
+type presenceRouteStringSpans struct {
+	uid      deliveryStringSpan
+	device   deliveryStringSpan
+	listener deliveryStringSpan
+}
+
+type presenceLookupRequestScratch struct {
+	groups         []presence.EndpointLookupGroup
+	uids           []string
+	uidSpans       []deliveryStringSpan
+	groupUIDCounts []int
+	arena          []byte
+	results        []presence.EndpointLookupResult
+	routes         []presence.Route
+}
+
+var presenceLookupRequestScratchPool = sync.Pool{
+	New: func() any {
+		return &presenceLookupRequestScratch{
+			groups:         make([]presence.EndpointLookupGroup, 0, 16),
+			uids:           make([]string, 0, 32),
+			uidSpans:       make([]deliveryStringSpan, 0, 32),
+			groupUIDCounts: make([]int, 0, 16),
+			arena:          make([]byte, 0, 512),
+			results:        make([]presence.EndpointLookupResult, 0, 16),
+			routes:         make([]presence.Route, 0, 32),
+		}
+	},
+}
+
+func borrowPresenceLookupRequestScratch() *presenceLookupRequestScratch {
+	return presenceLookupRequestScratchPool.Get().(*presenceLookupRequestScratch)
+}
+
+func releasePresenceLookupRequestScratch(s *presenceLookupRequestScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.groups[:cap(s.groups)])
+	if cap(s.groups) > maxPooledPresenceGroups {
+		s.groups = nil
+	} else {
+		s.groups = s.groups[:0]
+	}
+	clear(s.uids[:cap(s.uids)])
+	if cap(s.uids) > maxPooledPresenceUIDs {
+		s.uids = nil
+	} else {
+		s.uids = s.uids[:0]
+	}
+	if cap(s.uidSpans) > maxPooledPresenceUIDs {
+		s.uidSpans = nil
+	} else {
+		s.uidSpans = s.uidSpans[:0]
+	}
+	if cap(s.groupUIDCounts) > maxPooledPresenceGroups {
+		s.groupUIDCounts = nil
+	} else {
+		s.groupUIDCounts = s.groupUIDCounts[:0]
+	}
+	if cap(s.arena) > maxPooledPresenceArenaBytes {
+		s.arena = nil
+	} else {
+		s.arena = s.arena[:0]
+	}
+	clear(s.results[:cap(s.results)])
+	if cap(s.results) > maxPooledPresenceGroups {
+		s.results = nil
+	} else {
+		s.results = s.results[:0]
+	}
+	clear(s.routes[:cap(s.routes)])
+	if cap(s.routes) > maxPooledPresenceRoutes {
+		s.routes = nil
+	} else {
+		s.routes = s.routes[:0]
+	}
+	presenceLookupRequestScratchPool.Put(s)
+}
+
+type presenceLookupResponseScratch struct {
+	arena            []byte
+	routeSpans       []presenceRouteStringSpans
+	groupRouteCounts []int
+}
+
+var presenceLookupResponseScratchPool = sync.Pool{
+	New: func() any {
+		return &presenceLookupResponseScratch{
+			arena:            make([]byte, 0, 1024),
+			routeSpans:       make([]presenceRouteStringSpans, 0, 32),
+			groupRouteCounts: make([]int, 0, 16),
+		}
+	},
+}
+
+func borrowPresenceLookupResponseScratch() *presenceLookupResponseScratch {
+	return presenceLookupResponseScratchPool.Get().(*presenceLookupResponseScratch)
+}
+
+func releasePresenceLookupResponseScratch(s *presenceLookupResponseScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.arena) > maxPooledPresenceArenaBytes {
+		s.arena = nil
+	} else {
+		s.arena = s.arena[:0]
+	}
+	if cap(s.routeSpans) > maxPooledPresenceRoutes {
+		s.routeSpans = nil
+	} else {
+		s.routeSpans = s.routeSpans[:0]
+	}
+	if cap(s.groupRouteCounts) > maxPooledPresenceGroups {
+		s.groupRouteCounts = nil
+	} else {
+		s.groupRouteCounts = s.groupRouteCounts[:0]
+	}
+	presenceLookupResponseScratchPool.Put(s)
+}
 
 // presenceRPCRequest is the deterministic binary DTO for authority calls.
 type presenceRPCRequest struct {
@@ -295,26 +425,29 @@ func presenceActionsWireSize(actions []presence.RouteAction) int {
 	return size
 }
 
-func encodePresenceEndpointLookupGroupsRequest(opID byte, groups []presence.EndpointLookupGroup) ([]byte, error) {
+func presenceEndpointLookupGroupsRequestSize(groups []presence.EndpointLookupGroup) (int, error) {
 	if len(groups) > maxPresenceRPCCollectionLen {
-		return nil, fmt.Errorf("internal/access/node: presence endpoint groups length exceeds limit")
+		return 0, fmt.Errorf("internal/access/node: presence endpoint groups length exceeds limit")
 	}
 	totalUIDs := 0
 	size := len(presenceRPCRequestMagic) + 1 + uvarintLen(uint64(len(groups)))
 	for _, group := range groups {
 		if len(group.UIDs) > maxPresenceRPCCollectionLen {
-			return nil, fmt.Errorf("internal/access/node: presence endpoint UIDs length exceeds limit")
+			return 0, fmt.Errorf("internal/access/node: presence endpoint UIDs length exceeds limit")
 		}
 		totalUIDs += len(group.UIDs)
 		if totalUIDs > maxPresenceRPCCollectionLen {
-			return nil, fmt.Errorf("internal/access/node: aggregate presence endpoint UIDs length exceeds limit")
+			return 0, fmt.Errorf("internal/access/node: aggregate presence endpoint UIDs length exceeds limit")
 		}
 		size += presenceRouteTargetWireSize(group.Target) + uvarintLen(uint64(len(group.UIDs)))
 		for _, uid := range group.UIDs {
 			size += stringFieldLen(uid)
 		}
 	}
-	dst := make([]byte, 0, size)
+	return size, nil
+}
+
+func appendPresenceEndpointLookupGroupsRequest(dst []byte, opID byte, groups []presence.EndpointLookupGroup) []byte {
 	dst = append(dst, presenceRPCRequestMagic[:]...)
 	dst = append(dst, opID)
 	dst = appendUvarint(dst, uint64(len(groups)))
@@ -325,7 +458,293 @@ func encodePresenceEndpointLookupGroupsRequest(opID byte, groups []presence.Endp
 			dst = appendString(dst, uid)
 		}
 	}
-	return dst, nil
+	return dst
+}
+
+func encodePresenceEndpointLookupGroupsRequest(opID byte, groups []presence.EndpointLookupGroup) ([]byte, error) {
+	size, err := presenceEndpointLookupGroupsRequestSize(groups)
+	if err != nil {
+		return nil, err
+	}
+	return appendPresenceEndpointLookupGroupsRequest(make([]byte, 0, size), opID, groups), nil
+}
+
+func presenceEndpointsByTargetsResponseSizeFromLookup(results []presence.EndpointLookupResult) (int, error) {
+	if len(results) > maxPresenceRPCCollectionLen {
+		return 0, fmt.Errorf("internal/access/node: presence endpoint results length exceeds limit")
+	}
+	size := len(presenceRPCResponseMagic) + uvarintLen(uint64(len(results)))
+	totalRoutes := 0
+	for _, result := range results {
+		status := presenceRPCStatusForError(result.Err)
+		var routes []presence.Route
+		if result.Err == nil {
+			routes = result.Routes
+		}
+		if len(routes) > maxPresenceRPCCollectionLen || totalRoutes+len(routes) > maxPresenceRPCCollectionLen {
+			status = rpcStatusRejected
+			routes = nil
+		} else {
+			totalRoutes += len(routes)
+		}
+		size += stringFieldLen(status) + uvarintLen(uint64(len(routes)))
+		for _, route := range routes {
+			size += presenceRouteWireSize(route)
+		}
+	}
+	return size, nil
+}
+
+func appendPresenceEndpointsByTargetsResponseFromLookup(dst []byte, results []presence.EndpointLookupResult) []byte {
+	dst = append(dst, presenceRPCResponseMagic[:]...)
+	dst = appendUvarint(dst, uint64(len(results)))
+	totalRoutes := 0
+	for _, result := range results {
+		status := presenceRPCStatusForError(result.Err)
+		var routes []presence.Route
+		if result.Err == nil {
+			routes = result.Routes
+		}
+		if len(routes) > maxPresenceRPCCollectionLen || totalRoutes+len(routes) > maxPresenceRPCCollectionLen {
+			status = rpcStatusRejected
+			routes = nil
+		} else {
+			totalRoutes += len(routes)
+		}
+		dst = appendString(dst, status)
+		dst = appendPresenceRoutes(dst, routes)
+	}
+	return dst
+}
+
+func presenceEndpointsByTargetsUniformStatusResponseSize(count int, status string) (int, error) {
+	if count > maxPresenceRPCCollectionLen {
+		return 0, fmt.Errorf("internal/access/node: presence endpoint results length exceeds limit")
+	}
+	// Each entry encodes status string plus 1-byte uvarint(0) empty route list.
+	return len(presenceRPCResponseMagic) + uvarintLen(uint64(count)) + count*(stringFieldLen(status)+1), nil
+}
+
+func appendPresenceEndpointsByTargetsUniformStatusResponse(dst []byte, count int, status string) []byte {
+	dst = append(dst, presenceRPCResponseMagic[:]...)
+	dst = appendUvarint(dst, uint64(count))
+	for i := 0; i < count; i++ {
+		dst = appendString(dst, status)
+		dst = append(dst, 0)
+	}
+	return dst
+}
+
+func readKnownPresenceStatus(body []byte, offset int) (string, int, error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return "", offset, err
+	}
+	offset = next
+	if n > uint64(len(body)-offset) {
+		return "", offset, fmt.Errorf("internal/access/node: short string")
+	}
+	raw := body[offset : offset+int(n)]
+	end := offset + int(n)
+	switch len(raw) {
+	case len(rpcStatusOK):
+		if bytes.Equal(raw, []byte(rpcStatusOK)) {
+			return rpcStatusOK, end, nil
+		}
+	case len(rpcStatusRejected):
+		if bytes.Equal(raw, []byte(rpcStatusRejected)) {
+			return rpcStatusRejected, end, nil
+		}
+	case len(rpcStatusNotFound):
+		if bytes.Equal(raw, []byte(rpcStatusNotFound)) {
+			return rpcStatusNotFound, end, nil
+		}
+	case len(rpcStatusNotLeader):
+		if bytes.Equal(raw, []byte(rpcStatusNotLeader)) {
+			return rpcStatusNotLeader, end, nil
+		}
+	case len(rpcStatusStaleRoute):
+		if bytes.Equal(raw, []byte(rpcStatusStaleRoute)) {
+			return rpcStatusStaleRoute, end, nil
+		}
+	case len(rpcStatusBackpressured):
+		if bytes.Equal(raw, []byte(rpcStatusBackpressured)) {
+			return rpcStatusBackpressured, end, nil
+		}
+	case len(rpcStatusRouteNotReady):
+		if bytes.Equal(raw, []byte(rpcStatusRouteNotReady)) {
+			return rpcStatusRouteNotReady, end, nil
+		}
+	case len(rpcStatusContextCanceled):
+		if bytes.Equal(raw, []byte(rpcStatusContextCanceled)) {
+			return rpcStatusContextCanceled, end, nil
+		}
+		if bytes.Equal(raw, []byte(rpcStatusInvalidArgument)) {
+			return rpcStatusInvalidArgument, end, nil
+		}
+	case len(rpcStatusContextDeadlineExceeded):
+		if bytes.Equal(raw, []byte(rpcStatusContextDeadlineExceeded)) {
+			return rpcStatusContextDeadlineExceeded, end, nil
+		}
+	}
+	return string(raw), end, nil
+}
+
+func readKnownPresenceListener(body []byte, offset int, arena *[]byte) (string, deliveryStringSpan, int, error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return "", deliveryStringSpan{}, offset, err
+	}
+	offset = next
+	if n > uint64(len(body)-offset) {
+		return "", deliveryStringSpan{}, offset, fmt.Errorf("internal/access/node: short string")
+	}
+	if n == 0 {
+		return "", deliveryStringSpan{}, offset, nil
+	}
+	raw := body[offset : offset+int(n)]
+	end := offset + int(n)
+	switch len(raw) {
+	case 2:
+		if raw[0] == 'w' && raw[1] == 's' {
+			return "ws", deliveryStringSpan{}, end, nil
+		}
+	case 3:
+		if raw[0] == 't' && raw[1] == 'c' && raw[2] == 'p' {
+			return "tcp", deliveryStringSpan{}, end, nil
+		}
+		if raw[0] == 'w' && raw[1] == 's' && raw[2] == 's' {
+			return "wss", deliveryStringSpan{}, end, nil
+		}
+	}
+	start := uint32(len(*arena))
+	*arena = append(*arena, raw...)
+	return "", deliveryStringSpan{start: start, end: uint32(len(*arena))}, end, nil
+}
+
+func decodePresenceEndpointsByTargetsResultsInto(
+	body []byte,
+	dstResults []presence.EndpointLookupResult,
+	dstRoutes []presence.Route,
+) ([]presence.EndpointLookupResult, []presence.Route, error) {
+	if !isPresenceRPCResponseBinary(body) {
+		return nil, dstRoutes[:0], fmt.Errorf("internal/access/node: invalid presence response codec")
+	}
+	offset := len(presenceRPCResponseMagic)
+	count, next, err := readUvarint(body, offset)
+	if err != nil {
+		return nil, dstRoutes[:0], err
+	}
+	offset = next
+	if err := validateCollectionLen(count, len(body)-offset, "presence endpoint results"); err != nil {
+		return nil, dstRoutes[:0], err
+	}
+	groupCount := int(count)
+	var results []presence.EndpointLookupResult
+	if cap(dstResults) >= groupCount {
+		results = dstResults[:groupCount]
+		clear(results)
+	} else {
+		results = make([]presence.EndpointLookupResult, groupCount)
+	}
+
+	scratch := borrowPresenceLookupResponseScratch()
+	defer releasePresenceLookupResponseScratch(scratch)
+	if cap(scratch.groupRouteCounts) < groupCount {
+		scratch.groupRouteCounts = make([]int, groupCount)
+	} else {
+		scratch.groupRouteCounts = scratch.groupRouteCounts[:groupCount]
+	}
+
+	routes := dstRoutes[:0]
+	totalRoutes := 0
+	for i := 0; i < groupCount; i++ {
+		var status string
+		if status, offset, err = readKnownPresenceStatus(body, offset); err != nil {
+			return nil, routes[:0], err
+		}
+		results[i].Err = presenceRPCErrorForStatus(status)
+		routeCount, nextOffset, err := readUvarint(body, offset)
+		if err != nil {
+			return nil, routes[:0], err
+		}
+		offset = nextOffset
+		if routeCount == 0 {
+			scratch.groupRouteCounts[i] = 0
+			continue
+		}
+		if err := validateCollectionLen(routeCount, len(body)-offset, "presence routes"); err != nil {
+			return nil, routes[:0], err
+		}
+		n := int(routeCount)
+		totalRoutes += n
+		if totalRoutes > maxPresenceRPCCollectionLen {
+			return nil, routes[:0], fmt.Errorf("internal/access/node: aggregate presence endpoint routes length exceeds limit")
+		}
+		scratch.groupRouteCounts[i] = n
+		for j := 0; j < n; j++ {
+			var route presence.Route
+			var spans presenceRouteStringSpans
+			if spans.uid, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+				return nil, routes[:0], err
+			}
+			if route.OwnerNodeID, offset, err = readUvarint(body, offset); err != nil {
+				return nil, routes[:0], err
+			}
+			if route.OwnerBootID, offset, err = readUvarint(body, offset); err != nil {
+				return nil, routes[:0], err
+			}
+			if route.OwnerSeq, offset, err = readUvarint(body, offset); err != nil {
+				return nil, routes[:0], err
+			}
+			if route.SessionID, offset, err = readUvarint(body, offset); err != nil {
+				return nil, routes[:0], err
+			}
+			if spans.device, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+				return nil, routes[:0], err
+			}
+			if route.DeviceFlag, offset, err = readByte(body, offset, "presence device flag"); err != nil {
+				return nil, routes[:0], err
+			}
+			if route.DeviceLevel, offset, err = readByte(body, offset, "presence device level"); err != nil {
+				return nil, routes[:0], err
+			}
+			if route.Listener, spans.listener, offset, err = readKnownPresenceListener(body, offset, &scratch.arena); err != nil {
+				return nil, routes[:0], err
+			}
+			if route.ConnectedUnix, offset, err = readVarint(body, offset); err != nil {
+				return nil, routes[:0], err
+			}
+			if route.LastSeenUnix, offset, err = readVarint(body, offset); err != nil {
+				return nil, routes[:0], err
+			}
+			routes = append(routes, route)
+			scratch.routeSpans = append(scratch.routeSpans, spans)
+		}
+	}
+	if offset != len(body) {
+		return nil, routes[:0], fmt.Errorf("internal/access/node: trailing presence response bytes")
+	}
+
+	if len(scratch.arena) > 0 {
+		arena := string(scratch.arena)
+		for i := range routes {
+			spans := scratch.routeSpans[i]
+			routes[i].UID = spanString(arena, spans.uid)
+			routes[i].DeviceID = spanString(arena, spans.device)
+			if spans.listener.end > spans.listener.start {
+				routes[i].Listener = spanString(arena, spans.listener)
+			}
+		}
+	}
+	pos := 0
+	for i, n := range scratch.groupRouteCounts {
+		if n > 0 {
+			results[i].Routes = routes[pos : pos+n : pos+n]
+			pos += n
+		}
+	}
+	return results, routes, nil
 }
 
 func encodePresenceEndpointsByTargetsResponseBinary(results []presenceRPCEndpointLookupResult) ([]byte, error) {
@@ -497,6 +916,93 @@ func appendPresenceEndpointLookupGroups(dst []byte, groups []presence.EndpointLo
 	return dst, nil
 }
 
+func isPresenceEndpointsByTargetsRequest(body []byte) bool {
+	return len(body) > len(presenceRPCRequestMagic) &&
+		isPresenceRPCRequestBinary(body) &&
+		body[len(presenceRPCRequestMagic)] == presenceOpEndpointsByTargetsID
+}
+
+func readPresenceEndpointLookupGroupsInto(
+	body []byte,
+	offset int,
+	scratch *presenceLookupRequestScratch,
+) ([]presence.EndpointLookupGroup, int, error) {
+	count, next, err := readUvarint(body, offset)
+	if err != nil {
+		return nil, offset, err
+	}
+	offset = next
+	if err := validateCollectionLen(count, len(body)-offset, "presence endpoint groups"); err != nil {
+		return nil, offset, err
+	}
+	groupCount := int(count)
+	if cap(scratch.groups) < groupCount {
+		scratch.groups = make([]presence.EndpointLookupGroup, groupCount)
+	} else {
+		scratch.groups = scratch.groups[:groupCount]
+	}
+	if cap(scratch.groupUIDCounts) < groupCount {
+		scratch.groupUIDCounts = make([]int, groupCount)
+	} else {
+		scratch.groupUIDCounts = scratch.groupUIDCounts[:groupCount]
+	}
+	groups := scratch.groups
+	totalUIDs := 0
+	for i := 0; i < groupCount; i++ {
+		if groups[i].Target, offset, err = readPresenceRouteTarget(body, offset); err != nil {
+			return nil, offset, err
+		}
+		uidCount, nextOffset, err := readUvarint(body, offset)
+		if err != nil {
+			return nil, offset, err
+		}
+		offset = nextOffset
+		if err := validateCollectionLen(uidCount, len(body)-offset, "presence endpoint UIDs"); err != nil {
+			return nil, offset, err
+		}
+		n := int(uidCount)
+		totalUIDs += n
+		if totalUIDs > maxPresenceRPCCollectionLen {
+			return nil, offset, fmt.Errorf("internal/access/node: aggregate presence endpoint UIDs length exceeds limit")
+		}
+		scratch.groupUIDCounts[i] = n
+		for j := 0; j < n; j++ {
+			span, nextSpan, err := readStringIntoArena(body, offset, &scratch.arena)
+			if err != nil {
+				return nil, offset, err
+			}
+			offset = nextSpan
+			scratch.uidSpans = append(scratch.uidSpans, span)
+		}
+	}
+	var uids []string
+	if totalUIDs > 0 {
+		if cap(scratch.uids) < totalUIDs {
+			scratch.uids = make([]string, totalUIDs)
+		} else {
+			scratch.uids = scratch.uids[:totalUIDs]
+		}
+		uids = scratch.uids
+		var arena string
+		if len(scratch.arena) > 0 {
+			arena = string(scratch.arena)
+		}
+		for i, span := range scratch.uidSpans {
+			uids[i] = spanString(arena, span)
+		}
+	}
+	pos := 0
+	for i, n := range scratch.groupUIDCounts {
+		if n == 0 {
+			groups[i].UIDs = []string{}
+			continue
+		}
+		groups[i].UIDs = uids[pos : pos+n : pos+n]
+		pos += n
+	}
+	return groups, offset, nil
+}
+
 func readPresenceEndpointLookupGroups(body []byte, offset int) ([]presence.EndpointLookupGroup, int, error) {
 	count, next, err := readUvarint(body, offset)
 	if err != nil {
@@ -506,35 +1012,62 @@ func readPresenceEndpointLookupGroups(body []byte, offset int) ([]presence.Endpo
 	if err := validateCollectionLen(count, len(body)-offset, "presence endpoint groups"); err != nil {
 		return nil, offset, err
 	}
-	groups := make([]presence.EndpointLookupGroup, 0, int(count))
+	groupCount := int(count)
+	groups := make([]presence.EndpointLookupGroup, groupCount)
+	scratch := borrowPresenceLookupRequestScratch()
+	defer releasePresenceLookupRequestScratch(scratch)
+	if cap(scratch.groupUIDCounts) < groupCount {
+		scratch.groupUIDCounts = make([]int, groupCount)
+	} else {
+		scratch.groupUIDCounts = scratch.groupUIDCounts[:groupCount]
+	}
 	totalUIDs := 0
-	for i := uint64(0); i < count; i++ {
-		var group presence.EndpointLookupGroup
-		if group.Target, offset, err = readPresenceRouteTarget(body, offset); err != nil {
+	for i := 0; i < groupCount; i++ {
+		if groups[i].Target, offset, err = readPresenceRouteTarget(body, offset); err != nil {
 			return nil, offset, err
 		}
-		uidCount, next, err := readUvarint(body, offset)
+		uidCount, nextOffset, err := readUvarint(body, offset)
 		if err != nil {
 			return nil, offset, err
 		}
-		offset = next
+		offset = nextOffset
 		if err := validateCollectionLen(uidCount, len(body)-offset, "presence endpoint UIDs"); err != nil {
 			return nil, offset, err
 		}
-		totalUIDs += int(uidCount)
+		n := int(uidCount)
+		totalUIDs += n
 		if totalUIDs > maxPresenceRPCCollectionLen {
 			return nil, offset, fmt.Errorf("internal/access/node: aggregate presence endpoint UIDs length exceeds limit")
 		}
-		group.UIDs = make([]string, 0, int(uidCount))
-		for j := uint64(0); j < uidCount; j++ {
-			uid, next, err := readString(body, offset)
+		scratch.groupUIDCounts[i] = n
+		for j := 0; j < n; j++ {
+			span, nextSpan, err := readStringIntoArena(body, offset, &scratch.arena)
 			if err != nil {
 				return nil, offset, err
 			}
-			offset = next
-			group.UIDs = append(group.UIDs, uid)
+			offset = nextSpan
+			scratch.uidSpans = append(scratch.uidSpans, span)
 		}
-		groups = append(groups, group)
+	}
+	var uids []string
+	if totalUIDs > 0 {
+		uids = make([]string, totalUIDs)
+		var arena string
+		if len(scratch.arena) > 0 {
+			arena = string(scratch.arena)
+		}
+		for i, span := range scratch.uidSpans {
+			uids[i] = spanString(arena, span)
+		}
+	}
+	pos := 0
+	for i, n := range scratch.groupUIDCounts {
+		if n == 0 {
+			groups[i].UIDs = []string{}
+			continue
+		}
+		groups[i].UIDs = uids[pos : pos+n : pos+n]
+		pos += n
 	}
 	return groups, offset, nil
 }

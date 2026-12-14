@@ -202,19 +202,23 @@ func appendOnlineDeliveryRoutes(dst []byte, routes []onlinedelivery.Route) []byt
 	return dst
 }
 
-func encodeOnlineDeliveryPushRequest(push onlinedelivery.OwnerPush) ([]byte, error) {
+func onlineDeliveryPushRequestMagicAndSize(push onlinedelivery.OwnerPush) ([5]byte, int, error) {
 	magic := deliveryRPCRequestMagic
 	env := push.Event
 	if len(env.PublicationMetadata) != 0 {
 		if err := publication.Validate(env.PublicationMetadata); err != nil {
-			return nil, err
+			return [5]byte{}, 0, err
 		}
 	}
 	if env.Setting != 0 || env.Topic != "" || env.Expire != 0 || env.ServerTimestampMS != 0 || env.SyncOnce || len(env.PublicationMetadata) != 0 {
 		magic = deliveryRPCContentRequestMagic
 	}
+	return magic, onlineDeliveryPushRequestSize(push, magic[4]), nil
+}
+
+func appendOnlineDeliveryPushRequest(dst []byte, push onlinedelivery.OwnerPush, magic [5]byte) []byte {
+	env := push.Event
 	version := magic[4]
-	dst := make([]byte, 0, onlineDeliveryPushRequestSize(push, version))
 	dst = append(dst, magic[:]...)
 	dst = appendUvarint(dst, push.OwnerNodeID)
 	dst = appendUvarint(dst, env.MessageID)
@@ -241,7 +245,15 @@ func encodeOnlineDeliveryPushRequest(push onlinedelivery.OwnerPush) ([]byte, err
 		dst = appendBytes(dst, env.PublicationMetadata)
 	}
 	dst = appendOnlineDeliveryRoutes(dst, push.Routes)
-	return dst, nil
+	return dst
+}
+
+func encodeOnlineDeliveryPushRequest(push onlinedelivery.OwnerPush) ([]byte, error) {
+	magic, size, err := onlineDeliveryPushRequestMagicAndSize(push)
+	if err != nil {
+		return nil, err
+	}
+	return appendOnlineDeliveryPushRequest(make([]byte, 0, size), push, magic), nil
 }
 
 func readStringIntoArena(body []byte, offset int, arena *[]byte) (deliveryStringSpan, int, error) {
@@ -438,14 +450,18 @@ func decodeOnlineDeliveryPushRequest(body []byte) (onlinedelivery.OwnerPush, err
 	return push, nil
 }
 
-func encodeOnlineDeliveryPushResponse(status string, result onlinedelivery.OwnerPushResult) ([]byte, error) {
-	dst := make([]byte, 0, onlineDeliveryPushResponseSize(status, result))
+func appendOnlineDeliveryPushResponse(dst []byte, status string, result onlinedelivery.OwnerPushResult) []byte {
 	dst = append(dst, deliveryRPCResponseMagic[:]...)
 	dst = appendString(dst, status)
 	dst = appendOnlineDeliveryRoutes(dst, result.Accepted)
 	dst = appendOnlineDeliveryRoutes(dst, result.Retryable)
 	dst = appendOnlineDeliveryRoutes(dst, result.Dropped)
-	return dst, nil
+	return dst
+}
+
+func encodeOnlineDeliveryPushResponse(status string, result onlinedelivery.OwnerPushResult) ([]byte, error) {
+	dst := make([]byte, 0, onlineDeliveryPushResponseSize(status, result))
+	return appendOnlineDeliveryPushResponse(dst, status, result), nil
 }
 
 func readOnlineDeliveryRoutesIntoArena(

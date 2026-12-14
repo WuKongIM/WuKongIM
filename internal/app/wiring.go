@@ -484,7 +484,10 @@ func (a *App) wirePresence() error {
 			nodeOptions.GenerationOwner = fullOwner
 		}
 		adapter := accessnode.New(nodeOptions)
-		presenceNode.RegisterRPC(accessnode.PresenceAuthorityRPCServiceID, classifiedNodeRPCHandler{handle: adapter.HandlePresenceAuthorityRPC, readOnly: accessnode.PresenceAuthorityReadOnly})
+		presenceNode.RegisterRPC(accessnode.PresenceAuthorityRPCServiceID, classifiedOwnedNodeRPCHandler{
+			classifiedNodeRPCHandler: classifiedNodeRPCHandler{handle: adapter.HandlePresenceAuthorityRPC, readOnly: accessnode.PresenceAuthorityReadOnly},
+			owned:                    adapter.HandlePresenceAuthorityRPCOwned,
+		})
 		presenceNode.RegisterRPC(accessnode.PresenceOwnerRPCServiceID, classifiedNodeRPCHandler{handle: adapter.HandlePresenceOwnerRPC, readOnly: accessnode.PresenceOwnerReadOnly, traceOperation: accessnode.PresenceOwnerTraceOperation})
 		if canFull {
 			if err := generationNode.EnablePresenceProtocol(1); err != nil {
