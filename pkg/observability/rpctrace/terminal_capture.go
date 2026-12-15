@@ -116,6 +116,46 @@ func WithTerminalCapture(ctx context.Context) (context.Context, *TerminalCapture
 	return wrapped, &wrapped.capture
 }
 
+var terminalCaptureContextPool = sync.Pool{
+	New: func() any {
+		return new(terminalCaptureContext)
+	},
+}
+
+// TerminalCaptureScope owns a pooled terminalCaptureContext for one synchronous
+// client RPC call. Callers MUST invoke Release only after the call completes
+// cleanly and no concurrent goroutine can still access the context or capture.
+type TerminalCaptureScope struct {
+	ctx *terminalCaptureContext
+}
+
+// AcquireTerminalCapture borrows a pooled terminalCaptureContext without heap
+// allocations in steady state. Callers MUST call Release only on clean
+// synchronous completion when no background goroutine retains ctx or capture.
+func AcquireTerminalCapture(ctx context.Context) (context.Context, *TerminalCapture, TerminalCaptureScope) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wrapped := terminalCaptureContextPool.Get().(*terminalCaptureContext)
+	wrapped.Context = ctx
+	wrapped.capture.passive = false
+	wrapped.capture.active = nil
+	wrapped.capture.identity = TerminalIdentity{}
+	return wrapped, &wrapped.capture, TerminalCaptureScope{ctx: wrapped}
+}
+
+// Release clears and returns the borrowed terminalCaptureContext to the pool.
+func (s TerminalCaptureScope) Release() {
+	if s.ctx == nil {
+		return
+	}
+	s.ctx.Context = nil
+	s.ctx.capture.passive = false
+	s.ctx.capture.active = nil
+	s.ctx.capture.identity = TerminalIdentity{}
+	terminalCaptureContextPool.Put(s.ctx)
+}
+
 // WithPassiveTerminalCapture observes only the existing RPC sampling decision.
 // A recorder is never constructed or forced; an unsampled call stays unknown.
 // It preserves any explicit active request, while retaining a fresh exact-call

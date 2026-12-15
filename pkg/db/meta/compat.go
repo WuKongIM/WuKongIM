@@ -1336,7 +1336,7 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 	}
 	result := &SubscriberMutationResult{RequestedCount: len(normalized)}
 	hs := HashSlot(hashSlot)
-	b.batch.addOp(hs, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
+	b.batch.addSubscriberReadOp(hs, channelID, channelType, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		result.ChangedCount = 0 // Commit group rebuilds start from fresh durable state.
 		primaryKey := encodeChannelRowKey(hs, channelID, channelType, channelPrimaryFamilyID)
 		channel, channelExists, err := state.loadChannel(ctx, primaryKey, channelID, channelType)
@@ -1356,7 +1356,7 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 		var valBuf [32]byte
 		keyPrefix := appendSubscriberRowPrefix(keyBuf[:0], hs, channelID, channelType)
 		prefixLen := len(keyPrefix)
-		trackOverlay := !state.isLastOp
+		trackOverlay := state.hasLaterSubscriberReaderFor(hs, channelID, channelType)
 		if trackOverlay && len(normalized) > 4 {
 			state.ensureSubscriberRowsCap(len(normalized))
 		}

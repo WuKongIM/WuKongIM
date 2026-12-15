@@ -92,12 +92,11 @@ func encodeSubscriberValueInto(dst, key []byte, incarnation uint64) ([]byte, err
 		return nil, nil
 	}
 	var colBuf [16]byte
-	var w rowcodec.Writer
-	w.ResetBuffer(colBuf[:0])
-	if err := w.Uint64(subscriberColumnIncarnation, incarnation); err != nil {
+	n, err := rowcodec.PutSingleUint64Column(colBuf[:], subscriberColumnIncarnation, incarnation)
+	if err != nil {
 		return nil, err
 	}
-	payload := w.BorrowedBytes()
+	payload := colBuf[:n]
 	need := rowcodec.EnvelopeLen(len(payload))
 	if cap(dst) < need {
 		dst = make([]byte, need)

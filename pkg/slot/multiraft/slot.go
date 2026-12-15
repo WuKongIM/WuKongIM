@@ -74,6 +74,7 @@ type slot struct {
 	// guarded by mu; only the Raft worker or exclusive inline pass issues requests.
 	pendingReads           map[readBarrierKey]*readBarrierRequest
 	nextReadWave           []*readBarrierRequest
+	nextReadWaveScratch    []*readBarrierRequest
 	nextReadWaveTerm       uint64
 	unconfirmedReadRounds  int
 	unconfirmedRoundLeader *readBarrierRequest

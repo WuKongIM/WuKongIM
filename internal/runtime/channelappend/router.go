@@ -737,10 +737,13 @@ func (r *Router) submitGroup(group routerBatchGroup) []SendBatchItemResult {
 	}
 	submitted = true
 	if local {
+		submitCtx := ctx
+		var refScope sendtrace.AppendRPCReferenceScope
 		if sendtrace.Enabled() {
-			ctx = sendtrace.WithAppendRPCReference(ctx, sendtrace.RPCReference{State: "local_untraced"})
+			submitCtx, refScope = sendtrace.AcquireAppendRPCReference(ctx, sendtrace.RPCReference{State: "local_untraced"})
 		}
-		future, err := r.local.SubmitLocal(ctx, group.target, activeItems)
+		future, err := r.local.SubmitLocal(submitCtx, group.target, activeItems)
+		refScope.Release()
 		if err != nil {
 			return finishActive(routerErrorResults(len(activeItems), err))
 		}
@@ -823,18 +826,21 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 	if local {
 		started := time.Now()
 		timing.LocalAttempts++
+		submitCtx := ctx
+		var refScope sendtrace.AppendRPCReferenceScope
 		if sendtrace.Enabled() {
-			ctx = sendtrace.WithAppendRPCReference(ctx, sendtrace.RPCReference{State: "local_untraced"})
+			submitCtx, refScope = sendtrace.AcquireAppendRPCReference(ctx, sendtrace.RPCReference{State: "local_untraced"})
 		}
 		var (
 			future *Future
 			err    error
 		)
 		if single, ok := r.local.(singleLocalSubmitter); ok {
-			future, err = single.SubmitLocalOne(ctx, target, item)
+			future, err = single.SubmitLocalOne(submitCtx, target, item)
 		} else {
-			future, err = r.local.SubmitLocal(ctx, target, []SendBatchItem{item})
+			future, err = r.local.SubmitLocal(submitCtx, target, []SendBatchItem{item})
 		}
+		refScope.Release()
 		timing.LocalSubmit += time.Since(started)
 		if err != nil {
 			return finish(SendBatchItemResult{Err: err})

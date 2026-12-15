@@ -110,7 +110,7 @@ func (e *DB) MetricsSnapshot() MetricsSnapshot {
 		CompactionInProgressBytes:    metrics.Compact.InProgressBytes,
 		CompactionsInProgress:        metrics.Compact.NumInProgress,
 		WriteStalls:                  e.stalls.snapshot(),
-		WALFsync:                     walFsyncSummary(metrics.LogWriter.FsyncLatency),
+		WALFsync:                     e.walFsyncSnapshot(metrics),
 		DiskSlow:                     e.disk.snapshot(),
 	}
 }

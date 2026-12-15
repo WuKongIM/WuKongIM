@@ -18,6 +18,8 @@ const (
 	maxPendingReadBarriers               = 256
 	maxPooledReadBarriers                = 256
 	maxPooledReadBarrierBatchesPerBucket = 64
+	maxRetainedReadWaveCap               = 64
+	inlineReadBarrierBatchKeys           = 8
 )
 
 var readBarrierBatchBucketCaps = [3]int{4, 16, 64}
@@ -225,7 +227,8 @@ type readBarrierRequest struct {
 	key readBarrierKey
 	// batchKeys names earlier callers admitted in the same control batch before
 	// this fresh ReadIndex was issued. mu guards confirmation and release.
-	batchKeys []readBarrierKey
+	batchKeys       []readBarrierKey
+	inlineBatchKeys [inlineReadBarrierBatchKeys]readBarrierKey
 	// isRoundLeader marks the single request whose key was submitted to
 	// RawNode.ReadIndex for an unconfirmed quorum round. Guarded by slot.mu.
 	isRoundLeader bool
@@ -408,22 +411,48 @@ func (b *batchTransport) Send(_ context.Context, batch []Envelope) error {
 	return nil
 }
 
+func (r *readBarrierRequest) setBatchKeys(keys []readBarrierKey) {
+	if len(keys) == 0 {
+		r.batchKeys = nil
+		return
+	}
+	if len(keys) <= len(r.inlineBatchKeys) {
+		copy(r.inlineBatchKeys[:len(keys)], keys)
+		r.batchKeys = r.inlineBatchKeys[:len(keys)]
+		return
+	}
+	r.batchKeys = append([]readBarrierKey(nil), keys...)
+}
+
 // ReadBarriers obtains a fresh quorum read index for every Slot in slotIDs and
 // waits for durable application on each Slot independently. When multiple idle
 // local Slots are queried without per-request tracing, their outbound ReadIndex
 // heartbeats are collected and flushed through Transport.Send in one batch so
 // peer frames coalesce deterministically without artificial delay.
 func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
+	return r.ReadBarriersInto(ctx, slotIDs, nil)
+}
+
+// ReadBarriersInto behaves identically to ReadBarriers while reusing caller dst
+// capacity when large enough to avoid per-call []error slice allocations.
+func (r *Runtime) ReadBarriersInto(ctx context.Context, slotIDs []SlotID, dst []error) []error {
 	if len(slotIDs) == 0 {
 		return nil
 	}
+	var errs []error
+	if cap(dst) >= len(slotIDs) {
+		errs = dst[:len(slotIDs)]
+		clear(errs)
+	} else {
+		errs = make([]error, len(slotIDs))
+	}
 	if len(slotIDs) == 1 {
-		return []error{r.ReadBarrier(ctx, slotIDs[0])}
+		errs[0] = r.ReadBarrier(ctx, slotIDs[0])
+		return errs
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	errs := make([]error, len(slotIDs))
 	started := time.Now()
 	if err := ctx.Err(); err != nil {
 		for i := range errs {
@@ -979,6 +1008,35 @@ func (g *slot) tryParkReadBarrierNextWave(request *readBarrierRequest) bool {
 	return true
 }
 
+// takeNextReadWaveLocked swaps out the parked next-wave slice under g.mu while
+// rotating in the retained scratch slice so steady-state parking avoids
+// reallocating a fresh slice after every wave flush.
+func (g *slot) takeNextReadWaveLocked() []*readBarrierRequest {
+	wave := g.nextReadWave
+	if g.nextReadWaveScratch != nil {
+		g.nextReadWave = g.nextReadWaveScratch[:0]
+		g.nextReadWaveScratch = nil
+	} else {
+		g.nextReadWave = nil
+	}
+	return wave
+}
+
+func (g *slot) returnNextReadWave(wave []*readBarrierRequest) {
+	if wave == nil {
+		return
+	}
+	clear(wave)
+	if cap(wave) > maxRetainedReadWaveCap {
+		return
+	}
+	g.mu.Lock()
+	if g.nextReadWaveScratch == nil {
+		g.nextReadWaveScratch = wave[:0]
+	}
+	g.mu.Unlock()
+}
+
 // flushNextReadWaveIfIdle pops and issues all parked next-wave callers as one
 // fresh ReadIndex round once no prior quorum round remains unconfirmed.
 func (g *slot) flushNextReadWaveIfIdle() bool {
@@ -987,10 +1045,10 @@ func (g *slot) flushNextReadWaveIfIdle() bool {
 		g.mu.Unlock()
 		return false
 	}
-	wave := g.nextReadWave
-	g.nextReadWave = nil
+	wave := g.takeNextReadWaveLocked()
 	g.mu.Unlock()
 	g.issueReadBarrierWave(wave)
+	g.returnNextReadWave(wave)
 	return true
 }
 
@@ -1003,10 +1061,10 @@ func (g *slot) flushNextReadWave() bool {
 		g.mu.Unlock()
 		return false
 	}
-	wave := g.nextReadWave
-	g.nextReadWave = nil
+	wave := g.takeNextReadWaveLocked()
 	g.mu.Unlock()
 	g.issueReadBarrierWave(wave)
+	g.returnNextReadWave(wave)
 	return true
 }
 
@@ -1037,8 +1095,7 @@ func (g *slot) issueReadBarrierWave(wave []*readBarrierRequest) {
 	}
 	g.mu.Lock()
 	if len(keys) > 1 {
-		// Copy out of stack backing if keys used keyStack.
-		last.batchKeys = append([]readBarrierKey(nil), keys[:len(keys)-1]...)
+		last.setBatchKeys(keys[:len(keys)-1])
 	}
 	last.isRoundLeader = true
 	g.unconfirmedReadRounds++
@@ -1062,13 +1119,13 @@ func (g *slot) issueReadBarrier(request *readBarrierRequest) {
 	g.mu.Lock()
 	var wave []*readBarrierRequest
 	if len(g.nextReadWave) > 0 {
-		wave = g.nextReadWave
-		g.nextReadWave = nil
+		wave = g.takeNextReadWaveLocked()
 	}
 	g.mu.Unlock()
 	if len(wave) > 0 {
 		wave = append(wave, request)
 		g.issueReadBarrierWave(wave)
+		g.returnNextReadWave(wave)
 		return
 	}
 	if _, ok := g.admitReadBarrier(request); ok {
@@ -1098,12 +1155,18 @@ func (g *slot) issueReadBarrierBatch(controls []controlAction) {
 	g.mu.Lock()
 	var wave []*readBarrierRequest
 	if len(g.nextReadWave) > 0 {
-		wave = g.nextReadWave
-		g.nextReadWave = nil
+		wave = g.takeNextReadWaveLocked()
 	}
 	g.mu.Unlock()
+	defer g.returnNextReadWave(wave)
 	total := len(wave) + len(controls)
-	keys := make([]readBarrierKey, 0, min(total, maxPendingReadBarriers))
+	var keyStack [16]readBarrierKey
+	var keys []readBarrierKey
+	if total <= len(keyStack) {
+		keys = keyStack[:0]
+	} else {
+		keys = make([]readBarrierKey, 0, min(total, maxPendingReadBarriers))
+	}
 	var last *readBarrierRequest
 	for _, req := range wave {
 		if key, ok := g.admitReadBarrier(req); ok {
@@ -1122,7 +1185,7 @@ func (g *slot) issueReadBarrierBatch(controls []controlAction) {
 	}
 	g.mu.Lock()
 	if len(keys) > 1 {
-		last.batchKeys = keys[:len(keys)-1]
+		last.setBatchKeys(keys[:len(keys)-1])
 	}
 	last.isRoundLeader = true
 	g.unconfirmedReadRounds++
@@ -1287,13 +1350,18 @@ func (g *slot) failNextReadWaveLocked(err error) {
 		return
 	}
 	wave := g.nextReadWave
-	g.nextReadWave = nil
 	for _, request := range wave {
 		if request == nil {
 			continue
 		}
 		request.finish(err)
 		request.releaseWorker()
+	}
+	clear(wave)
+	if cap(wave) <= maxRetainedReadWaveCap {
+		g.nextReadWave = wave[:0]
+	} else {
+		g.nextReadWave = nil
 	}
 }
 func (g *slot) failReadBarriersLocked(err error) {

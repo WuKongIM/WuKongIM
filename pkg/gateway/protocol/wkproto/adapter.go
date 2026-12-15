@@ -26,11 +26,13 @@ var encodeBufferPool = sync.Pool{
 	},
 }
 
-// pooledSealedRecv holds a temporary encrypted RecvPacket header and base64
-// ciphertext buffer for the duration of one synchronous Encode/EncodeOwned call.
+// pooledSealedRecv holds a temporary encrypted RecvPacket header, 32-byte ASCII
+// hex MsgKey, and base64 ciphertext buffer for the duration of one synchronous
+// Encode/EncodeOwned call.
 type pooledSealedRecv struct {
 	packet  frame.RecvPacket
 	payload []byte
+	msgKey  [32]byte
 }
 
 var sealedRecvPool = sync.Pool{
@@ -45,6 +47,7 @@ func (s *pooledSealedRecv) release() {
 	}
 	clear(s.payload)
 	s.packet = frame.RecvPacket{}
+	s.msgKey = [32]byte{}
 	if cap(s.payload) > maxPooledEncodeBufferCap {
 		s.payload = nil
 		return
@@ -166,12 +169,13 @@ func (a *Adapter) Encode(sess session.Session, f frame.Frame, _ session.Outbound
 	if recv, ok := f.(*frame.RecvPacket); ok && !recv.Setting.IsSet(frame.SettingNoEncrypt) && wkprotoenc.SessionEncryptionEnabled(sess) {
 		if sessionCrypto, hasCrypto := wkprotoenc.SessionCryptoFromSession(sess); hasCrypto {
 			sealedEntry = sealedRecvPool.Get().(*pooledSealedRecv)
-			encrypted, err := wkprotoenc.SealRecvPacketWithCryptoInto(&sealedEntry.packet, recv, sessionCrypto, sealedEntry.payload[:0])
+			encrypted, msgKeyHex, err := wkprotoenc.SealRecvPacketWithCryptoHexInto(&sealedEntry.packet, recv, sessionCrypto, sealedEntry.payload[:0])
 			if err != nil {
 				sealedEntry.release()
 				return nil, err
 			}
 			sealedEntry.payload = encrypted
+			sealedEntry.msgKey = msgKeyHex
 			f = &sealedEntry.packet
 		} else {
 			sealed, err := sealRecvPacketForSession(sess, recv)
@@ -185,9 +189,15 @@ func (a *Adapter) Encode(sess session.Session, f frame.Frame, _ session.Outbound
 	if !ok {
 		version = uint8(frame.LegacyMessageSeqVersion)
 	}
-	encoded, err := a.codec.EncodeFrame(f, version)
+	var (
+		encoded []byte
+		err     error
+	)
 	if sealedEntry != nil {
+		encoded, err = a.codec.EncodeRecvWithMsgKeyInto(nil, &sealedEntry.packet, sealedEntry.msgKey[:], version)
 		sealedEntry.release()
+	} else {
+		encoded, err = a.codec.EncodeFrame(f, version)
 	}
 	return encoded, err
 }
@@ -202,12 +212,13 @@ func (a *Adapter) EncodeOwned(sess session.Session, f frame.Frame, _ session.Out
 	if recv, ok := f.(*frame.RecvPacket); ok && !recv.Setting.IsSet(frame.SettingNoEncrypt) && wkprotoenc.SessionEncryptionEnabled(sess) {
 		if sessionCrypto, hasCrypto := wkprotoenc.SessionCryptoFromSession(sess); hasCrypto {
 			sealedEntry = sealedRecvPool.Get().(*pooledSealedRecv)
-			encrypted, err := wkprotoenc.SealRecvPacketWithCryptoInto(&sealedEntry.packet, recv, sessionCrypto, sealedEntry.payload[:0])
+			encrypted, msgKeyHex, err := wkprotoenc.SealRecvPacketWithCryptoHexInto(&sealedEntry.packet, recv, sessionCrypto, sealedEntry.payload[:0])
 			if err != nil {
 				sealedEntry.release()
 				return nil, nil, err
 			}
 			sealedEntry.payload = encrypted
+			sealedEntry.msgKey = msgKeyHex
 			f = &sealedEntry.packet
 		} else {
 			sealedPkt, err := sealRecvPacketForSession(sess, recv)
@@ -222,9 +233,15 @@ func (a *Adapter) EncodeOwned(sess session.Session, f frame.Frame, _ session.Out
 		version = uint8(frame.LegacyMessageSeqVersion)
 	}
 	entry := encodeBufferPool.Get().(*pooledEncodeBuffer)
-	encoded, err := a.codec.EncodeFrameInto(entry.buf, f, version)
+	var (
+		encoded []byte
+		err     error
+	)
 	if sealedEntry != nil {
+		encoded, err = a.codec.EncodeRecvWithMsgKeyInto(entry.buf, &sealedEntry.packet, sealedEntry.msgKey[:], version)
 		sealedEntry.release()
+	} else {
+		encoded, err = a.codec.EncodeFrameInto(entry.buf, f, version)
 	}
 	if err != nil {
 		entry.ReleasePayload()

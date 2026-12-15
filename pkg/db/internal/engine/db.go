@@ -5,6 +5,7 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
@@ -78,6 +79,11 @@ type DB struct {
 	stalls *stallRecorder
 	// disk aggregates Pebble slow-disk reports for MetricsSnapshot.
 	disk *diskSlowRecorder
+	// syncEpoch advances on every synced commit to fence walFsyncCache reuse.
+	syncEpoch atomic.Uint64
+	// walFsyncCache avoids allocating Prometheus histogram bucket DTOs when
+	// MetricsSnapshot polls an idle or unchanged database shard.
+	walFsyncCache walFsyncSnapshotCache
 	// diskHealth stops the owned health-check FS when a custom threshold is set.
 	diskHealth io.Closer
 }

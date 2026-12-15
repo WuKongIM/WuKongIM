@@ -237,10 +237,18 @@ func decodeRecvFramerWithDetach(framer frame.Framer, data []byte, version uint8,
 }
 
 func encodeRecv(recvPacket *frame.RecvPacket, enc *Encoder, version uint8) error {
+	return encodeRecvWithMsgKey(recvPacket, nil, false, enc, version)
+}
+
+func encodeRecvWithMsgKey(recvPacket *frame.RecvPacket, msgKey []byte, overrideMsgKey bool, enc *Encoder, version uint8) error {
 	// setting
 	_ = enc.WriteByte(recvPacket.Setting.Uint8())
 	// MsgKey
-	enc.WriteString(recvPacket.MsgKey)
+	if overrideMsgKey {
+		enc.WriteBinary(msgKey)
+	} else {
+		enc.WriteString(recvPacket.MsgKey)
+	}
 	// 发送者
 	enc.WriteString(recvPacket.FromUID)
 	// 频道ID
@@ -279,9 +287,13 @@ func encodeRecv(recvPacket *frame.RecvPacket, enc *Encoder, version uint8) error
 }
 
 func encodeRecvSize(packet *frame.RecvPacket, version uint8) int {
+	return encodeRecvSizeWithMsgKeyLen(packet, len(packet.MsgKey), version)
+}
+
+func encodeRecvSizeWithMsgKeyLen(packet *frame.RecvPacket, msgKeyLen int, version uint8) int {
 	size := 0
 	size += frame.SettingByteSize
-	size += len(packet.MsgKey) + frame.StringFixLenByteSize
+	size += msgKeyLen + frame.StringFixLenByteSize
 	size += len(packet.FromUID) + frame.StringFixLenByteSize
 	size += len(packet.ChannelID) + frame.StringFixLenByteSize
 	size += frame.ChannelTypeByteSize

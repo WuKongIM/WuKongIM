@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 )
@@ -105,6 +106,45 @@ func WithAppendRPCReference(ctx context.Context, ref RPCReference) context.Conte
 		notifyForwardingContext: notifyForwardingContext{Context: ctx},
 		ref:                     ref,
 	}
+}
+
+var appendRPCReferenceContextPool = sync.Pool{
+	New: func() any {
+		return new(appendRPCReferenceContext)
+	},
+}
+
+// AppendRPCReferenceScope owns a pooled appendRPCReferenceContext for one
+// synchronous call whose consumers do not retain the wrapped context past
+// Release.
+type AppendRPCReferenceScope struct {
+	ctx *appendRPCReferenceContext
+}
+
+// AcquireAppendRPCReference attaches ref to ctx using a pooled context wrapper
+// to avoid per-call heap allocations on hot synchronous append paths. Callers
+// MUST call Release only after every consumer of the returned context finishes.
+func AcquireAppendRPCReference(ctx context.Context, ref RPCReference) (context.Context, AppendRPCReferenceScope) {
+	if !ref.Valid() {
+		return ctx, AppendRPCReferenceScope{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wrapped := appendRPCReferenceContextPool.Get().(*appendRPCReferenceContext)
+	wrapped.Context = ctx
+	wrapped.ref = ref
+	return wrapped, AppendRPCReferenceScope{ctx: wrapped}
+}
+
+// Release clears and returns the borrowed context wrapper to the pool.
+func (s AppendRPCReferenceScope) Release() {
+	if s.ctx == nil {
+		return
+	}
+	s.ctx.Context = nil
+	s.ctx.ref = RPCReference{}
+	appendRPCReferenceContextPool.Put(s.ctx)
 }
 
 // AppendRPCReferenceFrom reads an explicit entry declaration; nil is unknown.

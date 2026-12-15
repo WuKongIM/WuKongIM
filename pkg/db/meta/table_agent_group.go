@@ -778,7 +778,9 @@ func (b *WriteBatch) stageAgentGroupMembersApply(
 			if err := batch.Delete(subKey); err != nil {
 				return false, err
 			}
-			state.setSubscriberRow(subKey, false)
+			if state.hasLaterSubscriberReaderFor(hs, channelID, ChannelTypeAgentGroup) {
+				state.setSubscriberRow(subKey, false)
+			}
 
 			memKey, err := agentGroupMemberTable.primaryRowKey(hs, agentGroupMemberPrimaryKey(channelID, ChannelTypeAgentGroup, uid))
 			if err != nil {
@@ -870,7 +872,9 @@ func stageAgentGroupMemberUpserts(
 			if setErr := batch.Set(subKey, subVal); setErr != nil {
 				return nil, nil, 0, setErr
 			}
-			state.setSubscriberRow(subKey, true)
+			if state.hasLaterSubscriberReaderFor(hs, channelID, ChannelTypeAgentGroup) {
+				state.setSubscriberRow(subKey, true)
+			}
 
 			m.AttrVersion = 1
 			m.UpdatedAt = updatedAt
@@ -1244,7 +1248,9 @@ func (b *WriteBatch) RemoveAgentGroupMembers(hashSlot uint16, q AgentGroupRemove
 			if err := batch.Delete(subKey); err != nil {
 				return err
 			}
-			state.setSubscriberRow(subKey, false)
+			if state.hasLaterSubscriberReaderFor(hs, q.ChannelID, ChannelTypeAgentGroup) {
+				state.setSubscriberRow(subKey, false)
+			}
 
 			memKey, err := agentGroupMemberTable.primaryRowKey(hs, agentGroupMemberPrimaryKey(q.ChannelID, ChannelTypeAgentGroup, uid))
 			if err != nil {
