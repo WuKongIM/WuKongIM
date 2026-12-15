@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -105,7 +106,7 @@ func (r *Runtime) publishFromState(ctx context.Context) error {
 	prevPresence := r.state.Presence
 	r.mu.RUnlock()
 
-	st, smSeq, reused := r.sm.SnapshotForRuntime(ctx, lastSMSeq)
+	st, smSeq, smHSSeq, reused := r.sm.SnapshotForRuntimeSeqs(ctx, lastSMSeq)
 	if reused {
 		// r.state.Presence is exclusively owned by Runtime and never mutated in place.
 		st.Presence = prevPresence
@@ -114,6 +115,10 @@ func (r *Runtime) publishFromState(ctx context.Context) error {
 		}
 		r.mu.Lock()
 		if r.smPresenceSeq == smSeq && r.presenceSeq == prevRTSeq {
+			if r.smHashSlotsSeq == 0 || smHSSeq != r.smHashSlotsSeq {
+				r.hashSlotsSeq++
+				r.smHashSlotsSeq = smHSSeq
+			}
 			r.state = st
 			r.signalWatchWake()
 			if r.shouldPublishStateEvents() {
@@ -124,7 +129,7 @@ func (r *Runtime) publishFromState(ctx context.Context) error {
 		}
 		r.mu.Unlock()
 		// A concurrent non-health publication raced; fall back to a full snapshot.
-		st, smSeq, _ = r.sm.SnapshotForRuntime(ctx, 0)
+		st, smSeq, smHSSeq, _ = r.sm.SnapshotForRuntimeSeqs(ctx, 0)
 	}
 	if err := st.Validate(); err != nil {
 		return err
@@ -132,6 +137,10 @@ func (r *Runtime) publishFromState(ctx context.Context) error {
 	r.mu.Lock()
 	r.presenceSeq++
 	r.smPresenceSeq = smSeq
+	if r.smHashSlotsSeq == 0 || smHSSeq != r.smHashSlotsSeq {
+		r.hashSlotsSeq++
+		r.smHashSlotsSeq = smHSSeq
+	}
 	r.state = st
 	r.signalWatchWake()
 	if r.shouldPublishStateEvents() {
@@ -155,6 +164,10 @@ func (r *Runtime) publishOwnedState(owned ClusterState) error {
 	r.mu.Lock()
 	r.presenceSeq++
 	r.smPresenceSeq = 0
+	if r.hashSlotsSeq == 0 || !equalHashSlotTable(r.state.HashSlots, owned.HashSlots) {
+		r.hashSlotsSeq++
+	}
+	r.smHashSlotsSeq = 0
 	r.state = owned
 	r.signalWatchWake()
 	if r.shouldPublishStateEvents() {
@@ -162,6 +175,12 @@ func (r *Runtime) publishOwnedState(owned ClusterState) error {
 	}
 	r.mu.Unlock()
 	return nil
+}
+
+func equalHashSlotTable(a, b HashSlotTable) bool {
+	return a.Version == b.Version &&
+		a.SlotCount == b.SlotCount &&
+		slices.Equal(a.Ranges, b.Ranges)
 }
 
 func (r *Runtime) shouldPublishStateEvents() bool {

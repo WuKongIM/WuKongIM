@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,6 +94,14 @@ type Runtime struct {
 	mu                  sync.RWMutex
 	snapshot            Snapshot
 	snapshotPresenceSeq uint64
+	// hashSlotsRevision tracks the last revision at which the hash-slot mapping
+	// table itself changed so unrelated Controller revisions do not falsely
+	// invalidate in-flight Slot reads with ErrReadStaleRoute.
+	hashSlotsRevision uint64
+	// hashSlotsSeq records the highest controller hash-slot sequence observed.
+	hashSlotsSeq    uint64
+	hashSlotsCount  uint16
+	hashSlotsRanges []HashSlotRange
 	watch               chan SnapshotEvent
 	watchWake           chan struct{}
 	backendWake         <-chan struct{}
@@ -155,13 +164,13 @@ func (r *Runtime) Start(ctx context.Context) error {
 	if err := r.backend.Start(ctx); err != nil {
 		return err
 	}
-	st, err := r.backend.LocalState(ctx)
+	st, _, hashSlotsSeq, _, err := r.backend.LocalStateWithSeqs(ctx, 0)
 	if err != nil {
 		_ = r.backend.Stop(context.Background())
 		return err
 	}
 	if !emptyControllerState(st) {
-		if err := r.publishState(st); err != nil {
+		if err := r.publishOwnedStateWithHashSlotsSeq(st, hashSlotsSeq); err != nil {
 			_ = r.backend.Stop(context.Background())
 			return err
 		}
@@ -221,12 +230,19 @@ func (r *Runtime) LocalSnapshotWithoutPresence(ctx context.Context) (Snapshot, e
 		return Snapshot{}, controller.ErrNotStarted
 	}
 	if r.backend != nil {
-		st, err := r.backend.LocalStateWithoutPresence(ctx)
+		st, hashSlotsSeq, err := r.backend.LocalStateWithoutPresenceWithHashSlotsSeq(ctx)
 		if err != nil && !errors.Is(err, controller.ErrNotStarted) {
 			return Snapshot{}, err
 		}
 		if err == nil && !emptyControllerState(st) {
-			return snapshotFromOwnedControllerStateWithHealthTTL(st, r.cfg.HealthReportTTL)
+			snap, err := snapshotFromOwnedControllerStateWithHealthTTL(st, r.cfg.HealthReportTTL)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			r.mu.Lock()
+			r.stabilizeHashSlotRevisionLocked(&snap, hashSlotsSeq)
+			r.mu.Unlock()
+			return snap, nil
 		}
 	}
 	r.mu.RLock()
@@ -248,7 +264,7 @@ func (r *Runtime) LocalSnapshotIfPresenceUnchanged(ctx context.Context, lastPres
 		return Snapshot{}, 0, false, controller.ErrNotStarted
 	}
 	if r.backend != nil {
-		st, seq, reused, err := r.backend.LocalStateIfPresenceUnchanged(ctx, lastPresenceSeq)
+		st, seq, hashSlotsSeq, reused, err := r.backend.LocalStateWithSeqs(ctx, lastPresenceSeq)
 		if err != nil && !errors.Is(err, controller.ErrNotStarted) {
 			return Snapshot{}, 0, false, err
 		}
@@ -258,6 +274,7 @@ func (r *Runtime) LocalSnapshotIfPresenceUnchanged(ctx context.Context, lastPres
 				return Snapshot{}, 0, false, err
 			}
 			r.mu.Lock()
+			r.stabilizeHashSlotRevisionLocked(&snap, hashSlotsSeq)
 			if !reused {
 				if !snapshotLocalCacheMatches(r.snapshot, snap) {
 					r.snapshot = snap.Clone()
@@ -328,6 +345,7 @@ func snapshotLocalCacheMatchesIgnoringPresence(cached, next Snapshot) bool {
 		cached.ClusterID != next.ClusterID ||
 		cached.Maintenance != next.Maintenance ||
 		cached.ChannelAuthorityPromiseActive != next.ChannelAuthorityPromiseActive ||
+		cached.HashSlots.Revision != next.HashSlots.Revision ||
 		cached.HashSlots.Count != next.HashSlots.Count ||
 		len(cached.HashSlots.Ranges) != len(next.HashSlots.Ranges) ||
 		len(cached.Nodes) != len(next.Nodes) ||
@@ -882,11 +900,11 @@ func (r *Runtime) startWatchLoop() {
 					r.signalWatchWake()
 					continue
 				}
-				st, err := r.backend.LocalState(ctx)
+				st, _, hashSlotsSeq, _, err := r.backend.LocalStateWithSeqs(ctx, 0)
 				if err != nil || emptyControllerState(st) {
 					continue
 				}
-				_ = r.publishOwnedState(st)
+				_ = r.publishOwnedStateWithHashSlotsSeq(st, hashSlotsSeq)
 			}
 		}
 	})
@@ -896,7 +914,7 @@ func (r *Runtime) refreshCachedSnapshotBeforeStop(ctx context.Context) {
 	if r == nil || r.backend == nil {
 		return
 	}
-	st, seq, _, err := r.backend.LocalStateIfPresenceUnchanged(ctx, 0)
+	st, seq, hashSlotsSeq, _, err := r.backend.LocalStateWithSeqs(ctx, 0)
 	if err != nil || emptyControllerState(st) {
 		return
 	}
@@ -905,6 +923,7 @@ func (r *Runtime) refreshCachedSnapshotBeforeStop(ctx context.Context) {
 		return
 	}
 	r.mu.Lock()
+	r.stabilizeHashSlotRevisionLocked(&snap, hashSlotsSeq)
 	r.snapshot = snap
 	r.snapshotPresenceSeq = seq
 	r.mu.Unlock()
@@ -916,6 +935,7 @@ func (r *Runtime) publishState(st controller.ClusterState) error {
 		return err
 	}
 	r.mu.Lock()
+	r.stabilizeHashSlotRevisionLocked(&snap, 0)
 	r.snapshot = snap
 	r.snapshotPresenceSeq = 0
 	r.mu.Unlock()
@@ -927,11 +947,16 @@ func (r *Runtime) publishState(st controller.ClusterState) error {
 }
 
 func (r *Runtime) publishOwnedState(st controller.ClusterState) error {
+	return r.publishOwnedStateWithHashSlotsSeq(st, 0)
+}
+
+func (r *Runtime) publishOwnedStateWithHashSlotsSeq(st controller.ClusterState, hashSlotsSeq uint64) error {
 	snap, err := snapshotFromOwnedControllerStateWithHealthTTL(st, r.cfg.HealthReportTTL)
 	if err != nil {
 		return err
 	}
 	r.mu.Lock()
+	r.stabilizeHashSlotRevisionLocked(&snap, hashSlotsSeq)
 	r.snapshot = snap
 	r.snapshotPresenceSeq = 0
 	r.mu.Unlock()
@@ -940,6 +965,59 @@ func (r *Runtime) publishOwnedState(st controller.ClusterState) error {
 		r.publisher.publish(snap)
 	}
 	return nil
+}
+
+// stabilizeHashSlotRevisionLocked ensures snap.HashSlots.Revision advances only
+// when the hash-slot mapping table actually changes (or its monotonic sequence
+// advances across A -> B -> A transitions), preventing unrelated Controller
+// revisions from falsely invalidating in-flight Slot reads.
+func (r *Runtime) stabilizeHashSlotRevisionLocked(snap *Snapshot, hashSlotsSeq uint64) {
+	if snap == nil || (snap.HashSlots.Count == 0 && len(snap.HashSlots.Ranges) == 0) {
+		return
+	}
+	if r.hashSlotsRevision == 0 {
+		rev := snap.HashSlots.Revision
+		if rev == 0 {
+			rev = snap.Revision
+		}
+		if rev == 0 {
+			rev = 1
+		}
+		r.hashSlotsRevision = rev
+		r.hashSlotsSeq = hashSlotsSeq
+		r.hashSlotsCount = snap.HashSlots.Count
+		r.hashSlotsRanges = slices.Clone(snap.HashSlots.Ranges)
+		snap.HashSlots.Revision = r.hashSlotsRevision
+		return
+	}
+	if hashSlotsSeq != 0 && r.hashSlotsSeq != 0 && hashSlotsSeq < r.hashSlotsSeq {
+		// Stale concurrent read behind a newer hash-slot transition: keep its
+		// revision distinct from the newer cached revision without regressing state.
+		if snap.HashSlots.Revision >= r.hashSlotsRevision && r.hashSlotsRevision > 1 {
+			snap.HashSlots.Revision = r.hashSlotsRevision - 1
+		}
+		return
+	}
+	seqAdvanced := hashSlotsSeq != 0 && r.hashSlotsSeq != 0 && hashSlotsSeq > r.hashSlotsSeq
+	tableChanged := snap.HashSlots.Count != r.hashSlotsCount || !slices.Equal(snap.HashSlots.Ranges, r.hashSlotsRanges)
+	if seqAdvanced || tableChanged {
+		nextRev := snap.Revision
+		if nextRev <= r.hashSlotsRevision {
+			nextRev = r.hashSlotsRevision + 1
+		}
+		r.hashSlotsRevision = nextRev
+		if hashSlotsSeq > r.hashSlotsSeq {
+			r.hashSlotsSeq = hashSlotsSeq
+		}
+		r.hashSlotsCount = snap.HashSlots.Count
+		r.hashSlotsRanges = slices.Clone(snap.HashSlots.Ranges)
+		snap.HashSlots.Revision = r.hashSlotsRevision
+		return
+	}
+	if r.hashSlotsSeq == 0 && hashSlotsSeq != 0 {
+		r.hashSlotsSeq = hashSlotsSeq
+	}
+	snap.HashSlots.Revision = r.hashSlotsRevision
 }
 
 func (r *Runtime) shouldPublishSnapshotEvents() bool {

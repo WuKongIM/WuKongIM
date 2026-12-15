@@ -10,6 +10,7 @@ import (
 	channelruntime "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/propose"
+	slotproxy "github.com/WuKongIM/WuKongIM/pkg/slot/proxy"
 	"github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
@@ -29,15 +30,15 @@ func mapAppendFailure(err error) error {
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return err
-	case appendErrorMatches(err, channelruntime.ErrNotLeader), appendErrorMatches(err, propose.ErrNotLeader), errors.Is(err, cluster.ErrNotLeader):
+	case appendErrorMatches(err, channelruntime.ErrNotLeader), appendErrorMatches(err, propose.ErrNotLeader), errors.Is(err, cluster.ErrNotLeader), errors.Is(err, slotproxy.ErrNotLeader):
 		return fmt.Errorf("%w: %w", channelappend.ErrNotLeader, err)
-	case appendErrorMatches(err, channelruntime.ErrStaleMeta), appendErrorMatches(err, channelruntime.ErrNotReplica):
+	case appendErrorMatches(err, channelruntime.ErrStaleMeta), appendErrorMatches(err, channelruntime.ErrNotReplica), errors.Is(err, slotproxy.ErrReadStaleRoute):
 		return fmt.Errorf("%w: %w", channelappend.ErrStaleRoute, err)
 	case appendErrorMatches(err, channelruntime.ErrChannelNotFound):
 		return fmt.Errorf("%w: %w", channelappend.ErrChannelNotFound, err)
 	case appendErrorMatches(err, channelruntime.ErrBackpressured), errors.Is(err, cluster.ErrBackpressured):
 		return fmt.Errorf("%w: %w", channelappend.ErrBackpressured, err)
-	case errors.Is(err, transport.ErrDialFailed), errors.Is(err, transport.ErrStopped), errors.Is(err, transport.ErrNodeNotFound), errors.Is(err, cluster.ErrRouteNotReady), errors.Is(err, cluster.ErrNoSlotLeader), appendErrorMatches(err, channelruntime.ErrNotReady), appendErrorMatches(err, channelruntime.ErrWriteFenced), appendErrorIsChannelPlacementUnavailable(err):
+	case errors.Is(err, transport.ErrDialFailed), errors.Is(err, transport.ErrStopped), errors.Is(err, transport.ErrNodeNotFound), errors.Is(err, cluster.ErrRouteNotReady), errors.Is(err, cluster.ErrNoSlotLeader), errors.Is(err, slotproxy.ErrNoLeader), appendErrorMatches(err, channelruntime.ErrNotReady), appendErrorMatches(err, channelruntime.ErrWriteFenced), appendErrorIsChannelPlacementUnavailable(err):
 		return fmt.Errorf("%w: %w", channelappend.ErrRouteNotReady, err)
 	default:
 		return fmt.Errorf("%w: %w", channelappend.ErrAppendFailed, err)

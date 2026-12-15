@@ -96,7 +96,7 @@ summary: Composes Controller state, Slot Multi-Raft metadata, typed node RPC, ro
 - Routed observations carry `(HashSlot, SlotID, LeaderNodeID, LeaderTerm,
   ConfigEpoch)` plus diagnostic revision. Receiver-local `AuthorityEpoch` guards
   observed topology ABA during one fresh SEND read; revision-only updates retain
-  it. Route and epoch share one publication; local epochs never replace committed G.
+  it. Route and epoch share one publication; local epochs never replace committed G. Control `HashSlots.Revision` (`HashSlotTableVersion`) advances only on actual hash-slot table changes (including voter A→B→A transitions via Controller FSM sequence), never on unrelated Controller revisions.
 - Scalar Slot mapping reads the current foreground table without copying
   placement peers or looking up an unused diagnostic epoch; lifecycle,
   missing-mapping and observed-Leader checks remain the same as full routing.

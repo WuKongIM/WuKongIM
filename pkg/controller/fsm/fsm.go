@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -70,6 +71,11 @@ type StateMachine struct {
 	// fast path, allowing controller.Runtime to reuse its detached Presence
 	// across health heartbeats without cloning PresenceState.Generations.
 	presenceSeq uint64
+	// hashSlotsSeq advances only when sm.state.HashSlots changes (or on
+	// Load/Restore/Reset), allowing cluster control snapshots to keep
+	// HashSlots.Revision stable across unrelated Controller revisions while
+	// still detecting A -> B -> A hash-slot transitions.
+	hashSlotsSeq uint64
 
 	// checkpointEntries and checkpointInterval enable checkpoint mode when
 	// non-zero: the state file is then a bounded-lag checkpoint of state the
@@ -165,6 +171,7 @@ func (sm *StateMachine) Load(ctx context.Context) error {
 			sm.state = state.ClusterState{}
 			sm.degraded = false
 			sm.presenceSeq++
+			sm.hashSlotsSeq++
 			sm.mu.Unlock()
 			return nil
 		}
@@ -177,6 +184,7 @@ func (sm *StateMachine) Load(ctx context.Context) error {
 	sm.state = st.Clone()
 	sm.degraded = false
 	sm.presenceSeq++
+	sm.hashSlotsSeq++
 	sm.savedIndex, sm.savedAt = st.AppliedRaftIndex, sm.now()
 	sm.mu.Unlock()
 	return nil
@@ -191,6 +199,7 @@ func (sm *StateMachine) Reset() {
 	sm.state = state.ClusterState{}
 	sm.degraded = false
 	sm.presenceSeq++
+	sm.hashSlotsSeq++
 }
 
 // Restore saves and publishes a recovered Controller state snapshot.
@@ -216,6 +225,7 @@ func (sm *StateMachine) Restore(ctx context.Context, st state.ClusterState) erro
 	sm.state = next.Clone()
 	sm.degraded = false
 	sm.presenceSeq++
+	sm.hashSlotsSeq++
 	return nil
 }
 
@@ -315,13 +325,20 @@ func (sm *StateMachine) Snapshot(ctx context.Context) state.ClusterState {
 // omitted and presenceReused is true so the caller can carry forward its own
 // detached Presence without cloning PresenceState.Generations.
 func (sm *StateMachine) SnapshotForRuntime(ctx context.Context, lastPresenceSeq uint64) (state.ClusterState, uint64, bool) {
+	st, presenceSeq, _, reused := sm.SnapshotForRuntimeSeqs(ctx, lastPresenceSeq)
+	return st, presenceSeq, reused
+}
+
+// SnapshotForRuntimeSeqs returns a deep copy of the latest published state
+// alongside its monotonic presence and hash-slot table sequences.
+func (sm *StateMachine) SnapshotForRuntimeSeqs(ctx context.Context, lastPresenceSeq uint64) (state.ClusterState, uint64, uint64, bool) {
 	_ = ctx
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if lastPresenceSeq != 0 && sm.presenceSeq == lastPresenceSeq {
-		return sm.state.CloneWithoutPresence(), sm.presenceSeq, true
+		return sm.state.CloneWithoutPresence(), sm.presenceSeq, sm.hashSlotsSeq, true
 	}
-	return sm.state.Clone(), sm.presenceSeq, false
+	return sm.state.Clone(), sm.presenceSeq, sm.hashSlotsSeq, false
 }
 
 // IsDegraded reports whether the last local durable operation failed.
@@ -380,6 +397,7 @@ func (sm *StateMachine) applyBatch(ctx context.Context, entries []AppliedCommand
 		next = sm.state.Clone()
 	}
 	out := BatchApplyResult{Results: make([]ApplyResult, 0, len(entries))}
+	hashSlotsMutated := false
 
 	for _, entry := range entries {
 		if hadRevision && entry.Index <= next.AppliedRaftIndex {
@@ -397,6 +415,9 @@ func (sm *StateMachine) applyBatch(ctx context.Context, entries []AppliedCommand
 			result = sm.applyReportNodeHealthFast(&next, entry.Index, entry.Command)
 		} else {
 			result = sm.applyMutation(&next, entry.Index, entry.Term, entry.Command)
+			if result.Changed && (entry.Command.Kind == command.KindInitClusterState || entry.Command.Kind == command.KindReplaceHashSlotTable) {
+				hashSlotsMutated = true
+			}
 		}
 		if next.Revision != 0 && entry.Index > next.AppliedRaftIndex {
 			next.AppliedRaftIndex = entry.Index
@@ -430,15 +451,25 @@ func (sm *StateMachine) applyBatch(ctx context.Context, entries []AppliedCommand
 			return out, err
 		}
 	}
+	hashSlotsChanged := hashSlotsMutated || (!healthOnly && !equalHashSlotTable(sm.state.HashSlots, next.HashSlots))
 	sm.state = next
 	sm.degraded = false
 	if !healthOnly {
 		sm.presenceSeq++
 	}
+	if hashSlotsChanged {
+		sm.hashSlotsSeq++
+	}
 	if includeFinalState {
 		out.FinalState = next.Clone()
 	}
 	return out, nil
+}
+
+func equalHashSlotTable(a, b state.HashSlotTable) bool {
+	return a.Version == b.Version &&
+		a.SlotCount == b.SlotCount &&
+		slices.Equal(a.Ranges, b.Ranges)
 }
 
 func isHealthOnlyBatch(entries []AppliedCommand, appliedIndex uint64) bool {
