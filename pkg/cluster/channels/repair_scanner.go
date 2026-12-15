@@ -132,7 +132,17 @@ func (s *RepairScanner) RunOnce(ctx context.Context) (RepairScannerResult, error
 	if s.source == nil || s.store == nil {
 		return result, fmt.Errorf("%w: repair scanner is not fully configured", ch.ErrInvalidConfig)
 	}
-	snapshot, err := s.source.ControlSnapshot(ctx)
+	var (
+		snapshot control.Snapshot
+		err      error
+	)
+	if fast, ok := s.source.(interface {
+		ControlSnapshotWithoutPresence(context.Context) (control.Snapshot, error)
+	}); ok {
+		snapshot, err = fast.ControlSnapshotWithoutPresence(ctx)
+	} else {
+		snapshot, err = s.source.ControlSnapshot(ctx)
+	}
 	if err != nil {
 		return result, err
 	}

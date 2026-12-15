@@ -197,7 +197,7 @@ func (s *Store) handleRuntimeMetaRPC(ctx context.Context, body []byte) ([]byte, 
 		return nil, err
 	}
 	if req.Op == runtimeMetaRPCGetFresh {
-		meta, err := s.readRuntimeMetaFreshLocal(ctx, req)
+		meta, err := s.readRuntimeMetaFreshLocalWithMode(ctx, req, true)
 		if errors.Is(err, metadb.ErrNotFound) {
 			return encodeRuntimeMetaRPCResponseForRequest(req, runtimeMetaRPCResponse{Status: rpcStatusNotFound})
 		}

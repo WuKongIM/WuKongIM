@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/controller/fsm"
@@ -23,7 +24,16 @@ type Runtime struct {
 	// mu protects visible state and resource publication to startup ingress.
 	mu    sync.RWMutex
 	state ClusterState
-	watch chan StateEvent
+	// presenceSeq advances whenever r.state.Presence changes (never on health-only refreshes).
+	presenceSeq uint64
+	// smPresenceSeq records the fsm.StateMachine presence sequence matching r.state.Presence.
+	smPresenceSeq uint64
+	watch         chan StateEvent
+	watchWake     chan struct{}
+	// watchObserved tracks whether any caller subscribed to full StateEvent delivery via Watch().
+	watchObserved atomic.Bool
+	// wakeWatchObserved tracks whether a lightweight wake-only consumer subscribed via WatchWake().
+	wakeWatchObserved atomic.Bool
 
 	store *statefile.Store
 	sm    *fsm.StateMachine
@@ -53,7 +63,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	if cfg.NodeID == 0 || cfg.StateDir == "" || cfg.ClusterID == "" || len(cfg.Voters) == 0 {
 		return nil, fmt.Errorf("controller: invalid runtime config")
 	}
-	return &Runtime{cfg: cfg, watch: make(chan StateEvent, 16)}, nil
+	return &Runtime{cfg: cfg, watch: make(chan StateEvent, 16), watchWake: make(chan struct{}, 1)}, nil
 }
 
 // Start starts the local Controller runtime.
@@ -98,6 +108,48 @@ func (r *Runtime) LocalState(ctx context.Context) (ClusterState, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.state.Clone(), nil
+}
+
+// LocalStateWithoutPresence returns a deep copy of the latest locally visible
+// cluster state with Presence omitted.
+func (r *Runtime) LocalStateWithoutPresence(ctx context.Context) (ClusterState, error) {
+	if err := ctxErr(ctx); err != nil {
+		return ClusterState{}, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.state.CloneWithoutPresence(), nil
+}
+
+// LocalStateIfPresenceUnchanged returns a deep copy of the latest locally
+// visible cluster state along with its presence sequence. When lastPresenceSeq
+// is non-zero and matches the current presence sequence, Presence is omitted
+// and presenceReused is true so callers retaining an already-detached Presence
+// for that sequence avoid cloning PresenceState.Generations.
+func (r *Runtime) LocalStateIfPresenceUnchanged(ctx context.Context, lastPresenceSeq uint64) (ClusterState, uint64, bool, error) {
+	if err := ctxErr(ctx); err != nil {
+		return ClusterState{}, 0, false, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if lastPresenceSeq != 0 && r.presenceSeq == lastPresenceSeq {
+		return r.state.CloneWithoutPresence(), r.presenceSeq, true, nil
+	}
+	return r.state.Clone(), r.presenceSeq, false, nil
+}
+
+// HasLocalTasks reports whether the latest locally visible state has any
+// active reconcile tasks and whether a non-empty state has been materialized,
+// without cloning ClusterState.
+func (r *Runtime) HasLocalTasks(ctx context.Context) (hasTasks bool, ready bool, err error) {
+	if err := ctxErr(ctx); err != nil {
+		return false, false, err
+	}
+	r.mu.RLock()
+	ready = r.state.Revision != 0 || r.state.SchemaVersion != 0 || len(r.state.Nodes) > 0 || len(r.state.Slots) > 0 || len(r.state.Tasks) > 0
+	hasTasks = len(r.state.Tasks) > 0
+	r.mu.RUnlock()
+	return hasTasks, ready, nil
 }
 
 // LocalBackupSessionEpoch returns the latest locally visible Controller
@@ -233,7 +285,18 @@ func (r *Runtime) GetState(ctx context.Context, req GetStateRequest) (GetStateRe
 }
 
 // Watch returns state update events.
-func (r *Runtime) Watch() <-chan StateEvent { return r.watch }
+func (r *Runtime) Watch() <-chan StateEvent {
+	r.watchObserved.Store(true)
+	return r.watch
+}
+
+// WatchWake returns a coalesced wakeup channel signaled whenever local state
+// is published. When only WatchWake() is observed (and Watch() is never called),
+// state publications skip cloning StateEvent payloads into the Watch channel.
+func (r *Runtime) WatchWake() <-chan struct{} {
+	r.wakeWatchObserved.Store(true)
+	return r.watchWake
+}
 
 func (r *Runtime) stopRefreshLoop() {
 	if r.refreshCancel == nil {

@@ -264,6 +264,21 @@ func (e *DB) ViewLastKey(start, end []byte, fn func(key []byte) error) (bool, er
 	return true, closeErr
 }
 
+// AcquireViewIter opens an iterator over caller-pinned bounds [start, end)
+// using a pooled *Iter wrapper without requiring a closure callback. Callers
+// must keep start/end immutable until ReleaseViewIter(iter) returns.
+func (e *DB) AcquireViewIter(start, end []byte) (*Iter, error) {
+	if e == nil || e.pdb == nil {
+		return nil, dberrors.ErrClosed
+	}
+	opts := pebble.IterOptions{LowerBound: start, UpperBound: end}
+	iter, err := e.pdb.NewIter(&opts)
+	if err != nil {
+		return nil, err
+	}
+	return acquireViewIter(iter), nil
+}
+
 // ViewIter opens an iterator over caller-pinned bounds [start, end) without
 // cloning bound slices or allocating heap IterOptions, closing it before return.
 // Callers must not mutate start/end or retain the iterator after fn returns.

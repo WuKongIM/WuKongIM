@@ -66,6 +66,10 @@ type StateMachine struct {
 	store    Store
 	state    state.ClusterState
 	degraded bool
+	// presenceSeq advances whenever sm.state changes outside the health-only
+	// fast path, allowing controller.Runtime to reuse its detached Presence
+	// across health heartbeats without cloning PresenceState.Generations.
+	presenceSeq uint64
 
 	// checkpointEntries and checkpointInterval enable checkpoint mode when
 	// non-zero: the state file is then a bounded-lag checkpoint of state the
@@ -160,6 +164,7 @@ func (sm *StateMachine) Load(ctx context.Context) error {
 			sm.mu.Lock()
 			sm.state = state.ClusterState{}
 			sm.degraded = false
+			sm.presenceSeq++
 			sm.mu.Unlock()
 			return nil
 		}
@@ -171,6 +176,7 @@ func (sm *StateMachine) Load(ctx context.Context) error {
 	sm.mu.Lock()
 	sm.state = st.Clone()
 	sm.degraded = false
+	sm.presenceSeq++
 	sm.savedIndex, sm.savedAt = st.AppliedRaftIndex, sm.now()
 	sm.mu.Unlock()
 	return nil
@@ -184,6 +190,7 @@ func (sm *StateMachine) Reset() {
 	defer sm.mu.Unlock()
 	sm.state = state.ClusterState{}
 	sm.degraded = false
+	sm.presenceSeq++
 }
 
 // Restore saves and publishes a recovered Controller state snapshot.
@@ -208,6 +215,7 @@ func (sm *StateMachine) Restore(ctx context.Context, st state.ClusterState) erro
 	}
 	sm.state = next.Clone()
 	sm.degraded = false
+	sm.presenceSeq++
 	return nil
 }
 
@@ -299,6 +307,21 @@ func (sm *StateMachine) Snapshot(ctx context.Context) state.ClusterState {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	return sm.state.Clone()
+}
+
+// SnapshotForRuntime returns a deep copy of the latest published state along
+// with its monotonic presence sequence. When lastPresenceSeq != 0 and matches
+// the current sequence (for example after health-only heartbeats), Presence is
+// omitted and presenceReused is true so the caller can carry forward its own
+// detached Presence without cloning PresenceState.Generations.
+func (sm *StateMachine) SnapshotForRuntime(ctx context.Context, lastPresenceSeq uint64) (state.ClusterState, uint64, bool) {
+	_ = ctx
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if lastPresenceSeq != 0 && sm.presenceSeq == lastPresenceSeq {
+		return sm.state.CloneWithoutPresence(), sm.presenceSeq, true
+	}
+	return sm.state.Clone(), sm.presenceSeq, false
 }
 
 // IsDegraded reports whether the last local durable operation failed.
@@ -409,6 +432,9 @@ func (sm *StateMachine) applyBatch(ctx context.Context, entries []AppliedCommand
 	}
 	sm.state = next
 	sm.degraded = false
+	if !healthOnly {
+		sm.presenceSeq++
+	}
 	if includeFinalState {
 		out.FinalState = next.Clone()
 	}

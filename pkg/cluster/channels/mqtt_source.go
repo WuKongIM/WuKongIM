@@ -24,6 +24,13 @@ type RuntimeMetaFreshReader interface {
 	GetChannelRuntimeMetaFresh(context.Context, string, int64) (metadb.ChannelRuntimeMeta, error)
 }
 
+// RuntimeMetaFreshReadOnlyReader is an optional zero-clone fast path for
+// callers like SlotMetaSource that immediately project Replicas/ISR into new
+// slices without mutating the returned metadata.
+type RuntimeMetaFreshReadOnlyReader interface {
+	GetChannelRuntimeMetaFreshReadOnly(context.Context, string, int64) (metadb.ChannelRuntimeMeta, error)
+}
+
 // ResolveChannelMetaFresh preserves exact identity without create-if-missing.
 func (s *SlotMetaSource) ResolveChannelMetaFresh(ctx context.Context, id ch.ChannelID) (ch.Meta, error) {
 	if err := ctxErr(ctx); err != nil {
@@ -32,11 +39,17 @@ func (s *SlotMetaSource) ResolveChannelMetaFresh(ctx context.Context, id ch.Chan
 	if s == nil {
 		return ch.Meta{}, ch.ErrInvalidConfig
 	}
-	reader, ok := s.reader.(RuntimeMetaFreshReader)
-	if !ok {
+	var (
+		meta metadb.ChannelRuntimeMeta
+		err  error
+	)
+	if ro, ok := s.reader.(RuntimeMetaFreshReadOnlyReader); ok {
+		meta, err = ro.GetChannelRuntimeMetaFreshReadOnly(ctx, id.ID, int64(id.Type))
+	} else if reader, ok := s.reader.(RuntimeMetaFreshReader); ok {
+		meta, err = reader.GetChannelRuntimeMetaFresh(ctx, id.ID, int64(id.Type))
+	} else {
 		return ch.Meta{}, ch.ErrInvalidConfig
 	}
-	meta, err := reader.GetChannelRuntimeMetaFresh(ctx, id.ID, int64(id.Type))
 	if errors.Is(err, metadb.ErrNotFound) {
 		return ch.Meta{}, ch.ErrChannelNotFound
 	}

@@ -197,6 +197,10 @@ type Node struct {
 	mu              sync.RWMutex
 	snapshot        Snapshot
 	controlSnapshot control.Snapshot
+	// controlPresenceSeq records the control.Runtime presence sequence matching
+	// controlSnapshot.Presence (zero when controlSnapshot did not come from a
+	// sequence-tracked control source).
+	controlPresenceSeq uint64
 	// mqttStorageMemberIDs changes only with the durable storage roster.
 	mqttStorageMemberIDs []uint64
 	// controlApplyMu serializes control snapshot application from startup, watches, and probes.

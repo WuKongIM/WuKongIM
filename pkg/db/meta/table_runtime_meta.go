@@ -526,8 +526,30 @@ func nextChannelRouteGeneration(current uint64) uint64 {
 	return current + 1
 }
 
+// isCanonicalUint64Set reports whether values is already strictly ascending
+// with all non-zero elements, matching normalizeOwnedUint64Set's output.
+func isCanonicalUint64Set(values []uint64) bool {
+	var prev uint64
+	for _, v := range values {
+		if v == 0 || v <= prev {
+			return false
+		}
+		prev = v
+	}
+	return true
+}
+
 func encodeChannelRuntimeMetaValue(key []byte, meta ChannelRuntimeMeta) []byte {
-	meta = normalizeChannelRuntimeMeta(meta)
+	if isCanonicalUint64Set(meta.Replicas) && isCanonicalUint64Set(meta.ISR) {
+		if meta.RouteGeneration == 0 {
+			meta.RouteGeneration = maxUint64(meta.ChannelEpoch, meta.LeaderEpoch, meta.WriteFenceVersion, 1)
+		}
+		if meta.ChannelType == 1 && meta.DirectoryGeneration == 0 {
+			meta.DirectoryGeneration = 1
+		}
+	} else {
+		meta = normalizeChannelRuntimeMeta(meta)
+	}
 	var (
 		w          rowcodec.Writer
 		repStack   [64]byte

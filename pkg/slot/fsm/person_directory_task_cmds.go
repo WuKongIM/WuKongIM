@@ -501,8 +501,22 @@ func canonicalMembershipBatch(items []UserChannelMembershipBatchItem) ([]UserCha
 			return nil, err
 		}
 	default:
-		if err := ValidateSubscriberCommandLimits(userChannelMembershipBatchUIDs(canonical)); err != nil {
+		if err := validateSubscriberCommandUIDCount(len(canonical)); err != nil {
 			return nil, err
+		}
+		rawBytes := len(canonical) - 1
+		withinBound := true
+		for _, item := range canonical {
+			if len(item.Membership.UID) > MaxSubscriberCommandUIDBytes-rawBytes {
+				withinBound = false
+				break
+			}
+			rawBytes += len(item.Membership.UID)
+		}
+		if !withinBound {
+			if err := ValidateSubscriberCommandLimits(userChannelMembershipBatchUIDs(canonical)); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if len(canonical) > 1 {

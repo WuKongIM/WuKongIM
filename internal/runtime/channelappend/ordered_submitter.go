@@ -19,6 +19,10 @@ type BatchSender interface {
 	SendBatch([]SendBatchItem) []SendBatchItemResult
 }
 
+type singleBatchSender interface {
+	SendOne(SendBatchItem) SendBatchItemResult
+}
+
 // OrderedSubmitterOptions bounds asynchronous ownership independently of caller waits.
 type OrderedSubmitterOptions struct {
 	// Workers is the maximum number of batches executing or publishing completion.
@@ -98,6 +102,7 @@ type orderedSubmitJob struct {
 	inlineLink   [1]orderedSubmitLink
 	items        []SendBatchItem
 	complete     func([]SendBatchItemResult)
+	completeOne  func(SendBatchItemResult)
 	payloadBytes int
 	// admittedAt starts this original job's queue interval after reservation.
 	admittedAt time.Time
@@ -135,6 +140,71 @@ func NewOrderedSubmitter(opts OrderedSubmitterOptions, sender BatchSender) (*Ord
 	return s, nil
 }
 
+// SubmitOne atomically admits one send item or returns an error without
+// invoking complete. When paired with a SendOne-capable sender (such as Router),
+// single-item submissions bypass []SendBatchItemResult slice allocations.
+func (s *OrderedSubmitter) SubmitOne(item SendBatchItem, complete func(SendBatchItemResult)) error {
+	if s == nil {
+		return ErrRouteNotReady
+	}
+	if complete == nil {
+		return errors.New("channelappend: invalid ordered submission")
+	}
+	if 1 > s.opts.Capacity {
+		s.rejected.Add(1)
+		return ErrBackpressured
+	}
+	payloadBytes := len(item.Command.Payload)
+	if payloadBytes > s.opts.PayloadCapacity {
+		s.rejected.Add(1)
+		return ErrBackpressured
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.paused {
+		return ErrRouteNotReady
+	}
+	if 1 > s.opts.Capacity-s.records || payloadBytes > s.opts.PayloadCapacity-s.payloadBytes {
+		s.rejected.Add(1)
+		return ErrBackpressured
+	}
+	job := s.acquireJobLocked()
+	job.complete = nil
+	job.completeOne = complete
+	job.payloadBytes = payloadBytes
+	job.inlineItem[0] = item
+	if len(job.inlineItem[0].Command.MessageScopedUIDs) > 0 {
+		job.inlineItem[0].Command.MessageScopedUIDs = append([]string(nil), job.inlineItem[0].Command.MessageScopedUIDs...)
+	}
+	job.items = job.inlineItem[:1]
+	key, _, terminal := preRouteChannel(job.inlineItem[0].Command, s.channels)
+	if !terminal {
+		job.inlineLink[0] = orderedSubmitLink{key: key, job: job}
+		job.links = job.inlineLink[:1]
+		lane := s.lanes[key]
+		if lane == nil {
+			lane = s.acquireLaneLocked()
+			s.lanes[key] = lane
+		}
+		if lane.tail == nil {
+			lane.head = &job.links[0]
+		} else {
+			lane.tail.next = &job.links[0]
+			job.blocked++
+		}
+		lane.tail = &job.links[0]
+	}
+	s.records++
+	s.queuedRecords++
+	s.payloadBytes += payloadBytes
+	job.admittedAt = time.Now()
+	if job.blocked == 0 {
+		job.readyAt = job.admittedAt
+		s.enqueueReady(job)
+	}
+	return nil
+}
+
 // Submit atomically admits a batch or returns an error without invoking complete.
 // Nil error transfers exactly one completion to this owner; it may run before
 // Submit returns. Descriptors and recipient slices are copied, payload bytes must
@@ -169,6 +239,7 @@ func (s *OrderedSubmitter) Submit(items []SendBatchItem, complete func([]SendBat
 	}
 	job := s.acquireJobLocked()
 	job.complete = complete
+	job.completeOne = nil
 	job.payloadBytes = payloadBytes
 	if len(items) == 1 {
 		job.inlineItem[0] = items[0]
@@ -368,6 +439,26 @@ func (s *OrderedSubmitter) run() {
 			}
 		}
 		s.mu.Unlock()
+		if first == last && first.completeOne != nil {
+			if singleSender, ok := s.sender.(singleBatchSender); ok {
+				routeStartedAt := time.Now()
+				res := singleSender.SendOne(first.items[0])
+				routeReturnedAt := time.Now()
+				if errors.Is(res.Err, context.DeadlineExceeded) {
+					diagnostics := contract.SubmissionFailureDiagnostics{
+						Queue: selectedAt.Sub(first.admittedAt), Route: routeReturnedAt.Sub(routeStartedAt),
+						Dependency: first.readyAt.Sub(first.admittedAt), Ready: selectedAt.Sub(first.readyAt),
+						PreCallback: time.Since(routeReturnedAt),
+					}
+					res.Err = &orderedSubmissionFailureError{cause: res.Err, diagnostics: diagnostics}
+				}
+				first.completeOne(res)
+				first.items[0] = SendBatchItem{}
+				first.next = nil
+				s.finish(first, true)
+				continue
+			}
+		}
 		items := first.items
 		if first != last {
 			items = make([]SendBatchItem, 0, records)
@@ -396,7 +487,11 @@ func (s *OrderedSubmitter) run() {
 					results[i].Err = &orderedSubmissionFailureError{cause: results[i].Err, diagnostics: diagnostics}
 				}
 			}
-			job.complete(results[offset : offset+count : offset+count])
+			if job.completeOne != nil {
+				job.completeOne(results[offset])
+			} else {
+				job.complete(results[offset : offset+count : offset+count])
+			}
 			// Release borrowed payload references before returning this job's budget,
 			// even if a later callback in the merged execution blocks.
 			clear(items[offset : offset+count])
@@ -474,6 +569,7 @@ func (s *OrderedSubmitter) finish(job *orderedSubmitJob, batchDone bool) {
 	job.items = nil
 	job.links = nil
 	job.complete = nil
+	job.completeOne = nil
 	job.payloadBytes = 0
 	job.admittedAt = time.Time{}
 	job.readyAt = time.Time{}

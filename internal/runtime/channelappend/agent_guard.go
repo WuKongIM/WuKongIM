@@ -369,9 +369,12 @@ func (e appendEffect) runAgentGroupAppend(
 	isThread bool,
 	completion *appendCompletedEvent,
 ) string {
-	ctx, cancel := appendBatchContext(runtimeCtx)
-	state, nextCache, err := e.loadAgentGroupStateForAppend(ctx, parentID, isThread, ports)
-	cancel()
+	loadCtx := ports.cancelPool.acquire(runtimeCtx)
+	state, nextCache, err := e.loadAgentGroupStateForAppend(loadCtx, parentID, isThread, ports)
+	if err == nil {
+		loadCtx.markClean()
+	}
+	loadCtx.releaseIfClean()
 	if err != nil {
 		completion.agentGuardReset = true
 		unique := appendBatchErrorCompletions(batch.items, err)
@@ -401,9 +404,12 @@ func (e appendEffect) runAgentGroupAppend(
 			break
 		}
 		if needsRebuild {
-			rCtx, rCancel := appendBatchContext(runtimeCtx)
-			rebuilt, rebuildErr := rebuildAgentLoopGuardFromTail(rCtx, e.target.ChannelID, policy, actorByUID, guard, ports)
-			rCancel()
+			rebuildCtx := ports.cancelPool.acquire(runtimeCtx)
+			rebuilt, rebuildErr := rebuildAgentLoopGuardFromTail(rebuildCtx, e.target.ChannelID, policy, actorByUID, guard, ports)
+			if rebuildErr == nil {
+				rebuildCtx.markClean()
+			}
+			rebuildCtx.releaseIfClean()
 			if rebuildErr != nil {
 				completion.agentGuardReset = true
 				unique := appendBatchErrorCompletions(batch.items, rebuildErr)
@@ -515,11 +521,14 @@ func (e appendEffect) runAgentGroupAppend(
 	admittedBatch := idempotentAppendBatch{items: admitted}
 	phaseObserver := newAppendPhaseObserver(e.seq, admittedBatch)
 	req := appendRequest(e.target, admitted, appendInitialAttempt)
-	appendCtx, appendCancel := appendBatchContext(phaseObserver.withContext(runtimeCtx))
+	appendCancelCtx := ports.cancelPool.acquire(phaseObserver.withContext(runtimeCtx))
 	startedAt := time.Now()
-	res, appendErr := ports.appender.AppendBatch(appendCtx, req)
+	res, appendErr := ports.appender.AppendBatch(appendCancelCtx, req)
 	appendDur := time.Since(startedAt)
-	appendCancel()
+	if appendErr == nil {
+		appendCancelCtx.markClean()
+	}
+	appendCancelCtx.releaseIfClean()
 	completion.duration = appendDur
 
 	if appendErr != nil {

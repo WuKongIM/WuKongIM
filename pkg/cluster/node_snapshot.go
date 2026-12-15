@@ -25,6 +25,29 @@ func (n *Node) initialControlSnapshot(ctx context.Context) (control.Snapshot, er
 		return control.Snapshot{}, err
 	}
 
+	if wakeSource, ok := n.control.(controlWatchWakeSource); ok {
+		wake := wakeSource.WatchWake()
+		for {
+			select {
+			case <-ctx.Done():
+				return control.Snapshot{}, ctx.Err()
+			case _, ok := <-wake:
+				if !ok {
+					return control.Snapshot{}, ErrNotStarted
+				}
+				next, err := n.control.LocalSnapshot(ctx)
+				if err != nil {
+					return control.Snapshot{}, err
+				}
+				if err := next.Validate(); err == nil {
+					return next, nil
+				} else if !emptyControlSnapshot(next) {
+					return control.Snapshot{}, err
+				}
+			}
+		}
+	}
+
 	watch := n.control.Watch()
 	for {
 		select {
@@ -58,16 +81,47 @@ type readOnlyControlSnapshotObserver interface {
 }
 
 func (n *Node) applySnapshot(ctx context.Context, snapshot control.Snapshot) error {
-	return n.applySnapshotWithOwnership(ctx, snapshot, false)
+	return n.applySnapshotWithOwnership(ctx, snapshot, false, 0)
 }
 
 func (n *Node) applyOwnedSnapshot(ctx context.Context, snapshot control.Snapshot) error {
-	return n.applySnapshotWithOwnership(ctx, snapshot, true)
+	return n.applySnapshotWithOwnership(ctx, snapshot, true, 0)
 }
 
-func (n *Node) applySnapshotWithOwnership(ctx context.Context, snapshot control.Snapshot, owned bool) error {
+func (n *Node) applyOwnedSnapshotWithPresenceSeq(ctx context.Context, snapshot control.Snapshot, presenceSeq uint64) error {
+	return n.applySnapshotWithOwnership(ctx, snapshot, true, presenceSeq)
+}
+
+// applyOwnedSnapshotReusingPresence attaches the Node's already-owned detached
+// Presence and PresenceRosterCurrent when controlPresenceSeq still matches seq
+// under controlApplyMu. It returns (false, nil) if controlPresenceSeq changed
+// concurrently so the caller can fall back to a full LocalSnapshot.
+func (n *Node) applyOwnedSnapshotReusingPresence(ctx context.Context, snapshot control.Snapshot, seq uint64) (bool, error) {
 	n.controlApplyMu.Lock()
 	defer n.controlApplyMu.Unlock()
+	n.mu.RLock()
+	matched := seq != 0 && n.controlPresenceSeq == seq
+	prevPresence := n.controlSnapshot.Presence
+	prevRosterCurrent := n.controlSnapshot.PresenceRosterCurrent
+	n.mu.RUnlock()
+	if !matched {
+		return false, nil
+	}
+	snapshot.Presence = prevPresence
+	snapshot.PresenceRosterCurrent = prevRosterCurrent
+	if err := snapshot.Validate(); err != nil {
+		return true, err
+	}
+	return true, n.applySnapshotLocked(ctx, snapshot, true, seq)
+}
+
+func (n *Node) applySnapshotWithOwnership(ctx context.Context, snapshot control.Snapshot, owned bool, presenceSeq uint64) error {
+	n.controlApplyMu.Lock()
+	defer n.controlApplyMu.Unlock()
+	return n.applySnapshotLocked(ctx, snapshot, owned, presenceSeq)
+}
+
+func (n *Node) applySnapshotLocked(ctx context.Context, snapshot control.Snapshot, owned bool, presenceSeq uint64) error {
 	n.mu.RLock()
 	// n.controlApplyMu serializes all replacements of n.controlSnapshot, and
 	// n.controlSnapshot is replaced wholesale without in-place mutation.
@@ -129,8 +183,10 @@ func (n *Node) applySnapshotWithOwnership(ctx context.Context, snapshot control.
 	ready := !n.stopping.Load()
 	if owned {
 		n.controlSnapshot = snapshot
+		n.controlPresenceSeq = presenceSeq
 	} else {
 		n.controlSnapshot = snapshot.Clone()
+		n.controlPresenceSeq = 0
 	}
 	storedSnapshot := n.controlSnapshot
 	n.observeChannelPromiseActivation(snapshot.ChannelAuthorityPromiseActive)
@@ -189,6 +245,30 @@ func (n *Node) applySnapshotWithOwnership(ctx context.Context, snapshot control.
 func (n *Node) refreshControlSnapshot(ctx context.Context) error {
 	if n == nil || n.control == nil {
 		return nil
+	}
+	if fast, ok := n.control.(controlSnapshotPresenceReuseSource); ok {
+		n.mu.RLock()
+		lastSeq := n.controlPresenceSeq
+		n.mu.RUnlock()
+		snapshot, seq, reused, err := fast.LocalSnapshotIfPresenceUnchanged(ctx, lastSeq)
+		if err != nil {
+			return err
+		}
+		if emptyControlSnapshot(snapshot) {
+			return nil
+		}
+		if reused {
+			matched, err := n.applyOwnedSnapshotReusingPresence(ctx, snapshot, seq)
+			if matched {
+				return err
+			}
+			// controlPresenceSeq changed concurrently; fall through to a full LocalSnapshot.
+		} else {
+			if err := snapshot.Validate(); err != nil {
+				return err
+			}
+			return n.applyOwnedSnapshotWithPresenceSeq(ctx, snapshot, seq)
+		}
 	}
 	snapshot, err := n.control.LocalSnapshot(ctx)
 	if err != nil {

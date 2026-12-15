@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
@@ -663,6 +664,31 @@ func (t Table[R]) loadBatchRow(state *batchCommitState, hashSlot HashSlot, pk Ke
 	return t.getByPrimaryKey(state.db, hashSlot, pk)
 }
 
+type scanPrimaryScratch struct {
+	basePrefixBuf [metaRowPrefixLen]byte
+	scanPrefixBuf [64]byte
+	spanEndBuf    [64]byte
+	afterKeyBuf   [64]byte
+	spanStartBuf  [64]byte
+	pkCurBuf      [4]KeyPart
+	pkLastBuf     [4]KeyPart
+}
+
+var scanPrimaryScratchPool = sync.Pool{
+	New: func() any {
+		return &scanPrimaryScratch{}
+	},
+}
+
+func putScanPrimaryScratch(sc *scanPrimaryScratch) {
+	if sc == nil {
+		return
+	}
+	clear(sc.pkCurBuf[:])
+	clear(sc.pkLastBuf[:])
+	scanPrimaryScratchPool.Put(sc)
+}
+
 func (t Table[R]) scanPrimary(ctx context.Context, s *Shard, prefix KeyParts, after KeyParts, limit int, unlimited bool, strictMalformed bool, stopAtLimit bool) ([]R, KeyParts, bool, error) {
 	if err := s.check(ctx); err != nil {
 		return nil, nil, false, err
@@ -676,89 +702,97 @@ func (t Table[R]) scanPrimary(ctx context.Context, s *Shard, prefix KeyParts, af
 		}
 	}
 
-	var (
-		basePrefixBuf [metaRowPrefixLen]byte
-		scanPrefixBuf [64]byte
-		spanEndBuf    [64]byte
-		afterKeyBuf   [64]byte
-		spanStartBuf  [64]byte
-	)
-	basePrefix := appendRowPrefix(basePrefixBuf[:0], s.hashSlot, t.spec.ID)
-	scanPrefix := append(scanPrefixBuf[:0], basePrefix...)
+	sc := scanPrimaryScratchPool.Get().(*scanPrimaryScratch)
+	defer putScanPrimaryScratch(sc)
+
+	basePrefix := appendRowPrefix(sc.basePrefixBuf[:0], s.hashSlot, t.spec.ID)
+	scanPrefix := append(sc.scanPrefixBuf[:0], basePrefix...)
 	scanPrefix, err := encodeKeyParts(scanPrefix, prefix)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	spanStart := scanPrefix
-	spanEnd := keycodec.AppendPrefixEnd(spanEndBuf[:0], scanPrefix)
+	spanEnd := keycodec.AppendPrefixEnd(sc.spanEndBuf[:0], scanPrefix)
 	if len(after) > 0 {
-		afterKey, err := appendTablePrimaryRowKey(afterKeyBuf[:0], s.hashSlot, t.spec.ID, after, t.spec.Primary.FamilyID, t.spec.Primary.OmitFamilySuffix)
+		afterKey, err := appendTablePrimaryRowKey(sc.afterKeyBuf[:0], s.hashSlot, t.spec.ID, after, t.spec.Primary.FamilyID, t.spec.Primary.OmitFamilySuffix)
 		if err != nil {
 			return nil, nil, false, err
 		}
-		spanStart = keycodec.AppendPrefixEnd(spanStartBuf[:0], afterKey)
+		spanStart = keycodec.AppendPrefixEnd(sc.spanStartBuf[:0], afterKey)
 	}
 	const maxScanPrimaryInitialRowCap = 16
 	var (
 		rows       []R
-		pkCurBuf   [4]KeyPart
-		pkLastBuf  [4]KeyPart
 		lastPK     KeyParts
 		done       = true
 		useCurNext = true
 	)
-	err = s.viewTableReadIter(engine.Span{Start: spanStart, End: spanEnd}, func(iter *engine.Iter) error {
-		for ok := iter.First(); ok; ok = iter.Next() {
-			if err := contextErr(ctx); err != nil {
-				return err
-			}
-			keyView := iter.KeyView()
-			var pkDst KeyParts
-			if useCurNext {
-				pkDst = pkCurBuf[:0]
-			} else {
-				pkDst = pkLastBuf[:0]
-			}
-			pk, ok := t.decodePrimaryRowKeyInto(basePrefix, keyView, pkDst)
-			if !ok || !keyPartsHasPrefix(pk, prefix) {
-				if strictMalformed {
-					return dberrors.ErrCorruptValue
-				}
-				continue
-			}
-			value, err := iter.ValueView()
-			if err != nil {
-				return err
-			}
-			row, err := t.decodeValue(keyView, pk, value)
-			if err != nil {
-				return err
-			}
-			if !unlimited && len(rows) == limit {
-				done = false
-				return nil
-			}
-			if rows == nil {
-				initCap := positiveLimit(limit)
-				if initCap > maxScanPrimaryInitialRowCap {
-					initCap = maxScanPrimaryInitialRowCap
-				}
-				rows = make([]R, 0, initCap)
-			}
-			rows = append(rows, row)
-			lastPK = pk
-			useCurNext = !useCurNext
-			if stopAtLimit && !unlimited && len(rows) == limit {
-				done = false
-				return nil
-			}
-		}
-		return iter.Error()
-	})
+	iter, err := s.acquireTableReadIter(spanStart, spanEnd)
 	if err != nil {
 		return nil, nil, false, err
 	}
+	var scanErr error
+	for ok := iter.First(); ok; ok = iter.Next() {
+		if err := contextErr(ctx); err != nil {
+			scanErr = err
+			break
+		}
+		keyView := iter.KeyView()
+		var pkDst KeyParts
+		if useCurNext {
+			pkDst = sc.pkCurBuf[:0]
+		} else {
+			pkDst = sc.pkLastBuf[:0]
+		}
+		pk, ok := t.decodePrimaryRowKeyInto(basePrefix, keyView, pkDst)
+		if !ok || !keyPartsHasPrefix(pk, prefix) {
+			if strictMalformed {
+				scanErr = dberrors.ErrCorruptValue
+				break
+			}
+			continue
+		}
+		value, err := iter.ValueView()
+		if err != nil {
+			scanErr = err
+			break
+		}
+		row, err := t.decodeValue(keyView, pk, value)
+		if err != nil {
+			scanErr = err
+			break
+		}
+		if !unlimited && len(rows) == limit {
+			done = false
+			break
+		}
+		if rows == nil {
+			initCap := positiveLimit(limit)
+			if initCap > maxScanPrimaryInitialRowCap {
+				initCap = maxScanPrimaryInitialRowCap
+			}
+			rows = make([]R, 0, initCap)
+		}
+		rows = append(rows, row)
+		lastPK = pk
+		useCurNext = !useCurNext
+		if stopAtLimit && !unlimited && len(rows) == limit {
+			done = false
+			break
+		}
+	}
+	if scanErr == nil {
+		scanErr = iter.Error()
+	}
+	closeErr := engine.ReleaseViewIter(iter)
+	if scanErr == nil {
+		scanErr = closeErr
+	}
+	if scanErr != nil {
+		return nil, nil, false, scanErr
+	}
 	if !done {
+		// Copy lastPK before defer putScanPrimaryScratch clears sc.pkCurBuf/pkLastBuf.
 		return rows, append(KeyParts(nil), lastPK...), false, nil
 	}
 	return rows, nil, true, nil

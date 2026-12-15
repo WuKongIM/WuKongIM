@@ -296,6 +296,25 @@ func (n *Node) ControlSnapshot(ctx context.Context) (control.Snapshot, error) {
 	return n.LocalControllerSnapshot(ctx)
 }
 
+// ControlSnapshotWithoutPresence returns the latest Controller-visible snapshot
+// with Presence omitted for repair scanning, which only inspects node health
+// and placement eligibility.
+func (n *Node) ControlSnapshotWithoutPresence(ctx context.Context) (control.Snapshot, error) {
+	if err := ctxErr(ctx); err != nil {
+		return control.Snapshot{}, err
+	}
+	if err := n.ensureForeground(); err != nil {
+		return control.Snapshot{}, err
+	}
+	if n.control == nil {
+		return control.Snapshot{}, ErrNotStarted
+	}
+	if fast, ok := n.control.(controlSnapshotWithoutPresenceSource); ok {
+		return fast.LocalSnapshotWithoutPresence(ctx)
+	}
+	return n.control.LocalSnapshot(ctx)
+}
+
 // ProbeChannel reads one local or remote Channel runtime proof.
 func (n *Node) ProbeChannel(ctx context.Context, nodeID uint64, channelID string, channelType uint8) (ch.RuntimeProbeChannel, error) {
 	if err := ctxErr(ctx); err != nil {

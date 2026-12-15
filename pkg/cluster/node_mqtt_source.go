@@ -32,6 +32,18 @@ func (n *Node) EnsureChannelMQTTSource(ctx context.Context, req ch.MQTTSourceReq
 // GetChannelRuntimeMetaFresh returns one bounded, freshly confirmed Slot read.
 // A discarded stale-route result permits one fresh read within the same context.
 func (n *Node) GetChannelRuntimeMetaFresh(ctx context.Context, id string, typ int64) (metadb.ChannelRuntimeMeta, error) {
+	return n.getChannelRuntimeMetaFresh(ctx, id, typ, false)
+}
+
+// GetChannelRuntimeMetaFreshReadOnly performs the same bounded, freshly
+// confirmed Slot read while allowing local leader cache hits to borrow
+// immutable Replicas/ISR slices without cloning. Callers must not mutate the
+// returned slices.
+func (n *Node) GetChannelRuntimeMetaFreshReadOnly(ctx context.Context, id string, typ int64) (metadb.ChannelRuntimeMeta, error) {
+	return n.getChannelRuntimeMetaFresh(ctx, id, typ, true)
+}
+
+func (n *Node) getChannelRuntimeMetaFresh(ctx context.Context, id string, typ int64, readOnly bool) (metadb.ChannelRuntimeMeta, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -44,7 +56,12 @@ func (n *Node) GetChannelRuntimeMetaFresh(ctx context.Context, id string, typ in
 	if err != nil {
 		return metadb.ChannelRuntimeMeta{}, err
 	}
-	meta, err := s.GetChannelRuntimeMetaFresh(ctx, id, typ)
+	var meta metadb.ChannelRuntimeMeta
+	if readOnly {
+		meta, err = s.GetChannelRuntimeMetaFreshReadOnly(ctx, id, typ)
+	} else {
+		meta, err = s.GetChannelRuntimeMetaFresh(ctx, id, typ)
+	}
 	if !errors.Is(err, slotproxy.ErrReadStaleRoute) {
 		return meta, err
 	}
@@ -55,6 +72,9 @@ func (n *Node) GetChannelRuntimeMetaFresh(ctx context.Context, id string, typ in
 	if err != nil {
 		return metadb.ChannelRuntimeMeta{}, err
 	}
+	if readOnly {
+		return s.GetChannelRuntimeMetaFreshReadOnly(ctx, id, typ)
+	}
 	return s.GetChannelRuntimeMetaFresh(ctx, id, typ)
 }
 
@@ -63,4 +83,11 @@ func (s defaultChannelRuntimeMetaStore) GetChannelRuntimeMetaFresh(ctx context.C
 		return metadb.ChannelRuntimeMeta{}, ErrNotStarted
 	}
 	return s.node.GetChannelRuntimeMetaFresh(ctx, id, typ)
+}
+
+func (s defaultChannelRuntimeMetaStore) GetChannelRuntimeMetaFreshReadOnly(ctx context.Context, id string, typ int64) (metadb.ChannelRuntimeMeta, error) {
+	if s.node == nil {
+		return metadb.ChannelRuntimeMeta{}, ErrNotStarted
+	}
+	return s.node.GetChannelRuntimeMetaFreshReadOnly(ctx, id, typ)
 }

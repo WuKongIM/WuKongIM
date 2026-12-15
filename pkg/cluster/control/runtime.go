@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	controller "github.com/WuKongIM/WuKongIM/pkg/controller"
@@ -89,10 +90,15 @@ type Runtime struct {
 	taskClient  *TaskClient
 	writeClient *ControlWriteClient
 
-	mu        sync.RWMutex
-	snapshot  Snapshot
-	watch     chan SnapshotEvent
-	publisher *snapshotWatchPublisher
+	mu                  sync.RWMutex
+	snapshot            Snapshot
+	snapshotPresenceSeq uint64
+	watch               chan SnapshotEvent
+	watchWake           chan struct{}
+	backendWake         <-chan struct{}
+	wakeWatchActive     atomic.Bool
+	snapshotWatchActive atomic.Bool
+	publisher           *snapshotWatchPublisher
 
 	watchCancel context.CancelFunc
 	watchWG     sync.WaitGroup
@@ -132,6 +138,8 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		taskClient:  cfg.TaskClient,
 		writeClient: cfg.ControlWriteClient,
 		watch:       watch,
+		watchWake:   make(chan struct{}, 1),
+		backendWake: backend.WatchWake(),
 		publisher:   newSnapshotWatchPublisher(watch),
 	}, nil
 }
@@ -176,6 +184,9 @@ func (r *Runtime) Stop(ctx context.Context) error {
 		r.watchCancel = nil
 	}
 	if r.backend != nil {
+		if r.wakeWatchActive.Load() {
+			r.refreshCachedSnapshotBeforeStop(ctx)
+		}
 		if err := r.backend.Stop(ctx); err != nil {
 			return err
 		}
@@ -195,6 +206,14 @@ func (r *Runtime) stopRaftTransport() {
 
 // LocalSnapshot returns the latest adapted Controller control snapshot.
 func (r *Runtime) LocalSnapshot(ctx context.Context) (Snapshot, error) {
+	snap, _, _, err := r.LocalSnapshotIfPresenceUnchanged(ctx, 0)
+	return snap, err
+}
+
+// LocalSnapshotWithoutPresence returns the latest adapted Controller control
+// snapshot with Presence omitted, avoiding cloning PresenceState.Generations
+// for callers that only inspect nodes, slots, or tasks.
+func (r *Runtime) LocalSnapshotWithoutPresence(ctx context.Context) (Snapshot, error) {
 	if err := ctxErr(ctx); err != nil {
 		return Snapshot{}, err
 	}
@@ -202,45 +221,94 @@ func (r *Runtime) LocalSnapshot(ctx context.Context) (Snapshot, error) {
 		return Snapshot{}, controller.ErrNotStarted
 	}
 	if r.backend != nil {
-		st, err := r.backend.LocalState(ctx)
+		st, err := r.backend.LocalStateWithoutPresence(ctx)
 		if err != nil && !errors.Is(err, controller.ErrNotStarted) {
 			return Snapshot{}, err
 		}
 		if err == nil && !emptyControllerState(st) {
-			snap, err := snapshotFromOwnedControllerStateWithHealthTTL(st, r.cfg.HealthReportTTL)
-			if err != nil {
-				return Snapshot{}, err
-			}
-			r.mu.Lock()
-			if !snapshotLocalCacheMatches(r.snapshot, snap) {
-				r.snapshot = snap.Clone()
-			}
-			r.mu.Unlock()
-			return snap, nil
+			return snapshotFromOwnedControllerStateWithHealthTTL(st, r.cfg.HealthReportTTL)
 		}
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.snapshot.Clone(), nil
+	return r.snapshot.CloneWithoutPresence(), nil
+}
+
+// LocalSnapshotIfPresenceUnchanged returns the latest adapted Controller
+// control snapshot along with its monotonic presence sequence. When
+// lastPresenceSeq is non-zero and matches the current presence sequence, the
+// returned Snapshot omits Presence (Presence == nil) and presenceReused is
+// true so callers retaining an already-detached Presence for that sequence can
+// carry it forward without cloning PresenceState.Generations.
+func (r *Runtime) LocalSnapshotIfPresenceUnchanged(ctx context.Context, lastPresenceSeq uint64) (Snapshot, uint64, bool, error) {
+	if err := ctxErr(ctx); err != nil {
+		return Snapshot{}, 0, false, err
+	}
+	if r == nil {
+		return Snapshot{}, 0, false, controller.ErrNotStarted
+	}
+	if r.backend != nil {
+		st, seq, reused, err := r.backend.LocalStateIfPresenceUnchanged(ctx, lastPresenceSeq)
+		if err != nil && !errors.Is(err, controller.ErrNotStarted) {
+			return Snapshot{}, 0, false, err
+		}
+		if err == nil && !emptyControllerState(st) {
+			snap, err := snapshotFromOwnedControllerStateWithHealthTTL(st, r.cfg.HealthReportTTL)
+			if err != nil {
+				return Snapshot{}, 0, false, err
+			}
+			r.mu.Lock()
+			if !reused {
+				if !snapshotLocalCacheMatches(r.snapshot, snap) {
+					r.snapshot = snap.Clone()
+				}
+				r.snapshotPresenceSeq = seq
+			} else if r.snapshotPresenceSeq == seq {
+				if !snapshotLocalCacheMatchesIgnoringPresence(r.snapshot, snap) {
+					cached := snap.CloneWithoutPresence()
+					cached.Presence = r.snapshot.Presence
+					cached.PresenceRosterCurrent = r.snapshot.PresenceRosterCurrent
+					r.snapshot = cached
+				}
+			}
+			r.mu.Unlock()
+			return snap, seq, reused, nil
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.snapshot.Clone(), 0, false, nil
+}
+
+// HasLocalTasks reports whether the latest locally visible Controller state
+// has any active reconcile tasks without cloning ClusterState or Snapshot.
+func (r *Runtime) HasLocalTasks(ctx context.Context) (bool, error) {
+	if err := ctxErr(ctx); err != nil {
+		return false, err
+	}
+	if r == nil {
+		return false, controller.ErrNotStarted
+	}
+	if r.backend != nil {
+		hasTasks, ready, err := r.backend.HasLocalTasks(ctx)
+		if err != nil && !errors.Is(err, controller.ErrNotStarted) {
+			return false, err
+		}
+		if err == nil && ready {
+			return hasTasks, nil
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.snapshot.Tasks) > 0, nil
 }
 
 // snapshotLocalCacheMatches reports whether cached already holds an equivalent
 // detached snapshot for fallback reads (ignoring ephemeral ReportAge drift),
 // allowing steady-state LocalSnapshot calls to avoid a second deep Clone.
 func snapshotLocalCacheMatches(cached, next Snapshot) bool {
-	if cached.Revision != next.Revision ||
-		cached.ControllerID != next.ControllerID ||
-		cached.ClusterID != next.ClusterID ||
-		cached.Maintenance != next.Maintenance ||
-		cached.PresenceRosterCurrent != next.PresenceRosterCurrent ||
-		cached.ChannelAuthorityPromiseActive != next.ChannelAuthorityPromiseActive ||
-		cached.HashSlots.Count != next.HashSlots.Count ||
-		len(cached.HashSlots.Ranges) != len(next.HashSlots.Ranges) ||
-		len(cached.Nodes) != len(next.Nodes) ||
-		len(cached.Slots) != len(next.Slots) ||
-		len(cached.Tasks) != len(next.Tasks) ||
-		(cached.Presence != nil) != (next.Presence != nil) ||
-		(cached.OpsMCP != nil) != (next.OpsMCP != nil) {
+	if cached.PresenceRosterCurrent != next.PresenceRosterCurrent ||
+		(cached.Presence != nil) != (next.Presence != nil) {
 		return false
 	}
 	if cached.Presence != nil {
@@ -250,6 +318,23 @@ func snapshotLocalCacheMatches(cached, next Snapshot) bool {
 			len(cached.Presence.Generations) != len(next.Presence.Generations) {
 			return false
 		}
+	}
+	return snapshotLocalCacheMatchesIgnoringPresence(cached, next)
+}
+
+func snapshotLocalCacheMatchesIgnoringPresence(cached, next Snapshot) bool {
+	if cached.Revision != next.Revision ||
+		cached.ControllerID != next.ControllerID ||
+		cached.ClusterID != next.ClusterID ||
+		cached.Maintenance != next.Maintenance ||
+		cached.ChannelAuthorityPromiseActive != next.ChannelAuthorityPromiseActive ||
+		cached.HashSlots.Count != next.HashSlots.Count ||
+		len(cached.HashSlots.Ranges) != len(next.HashSlots.Ranges) ||
+		len(cached.Nodes) != len(next.Nodes) ||
+		len(cached.Slots) != len(next.Slots) ||
+		len(cached.Tasks) != len(next.Tasks) ||
+		(cached.OpsMCP != nil) != (next.OpsMCP != nil) {
+		return false
 	}
 	for i := range cached.Nodes {
 		a, b := cached.Nodes[i], next.Nodes[i]
@@ -316,7 +401,18 @@ func (r *Runtime) GetState(ctx context.Context, req controller.GetStateRequest) 
 }
 
 // Watch returns snapshot update events.
-func (r *Runtime) Watch() <-chan SnapshotEvent { return r.watch }
+func (r *Runtime) Watch() <-chan SnapshotEvent {
+	r.snapshotWatchActive.Store(true)
+	return r.watch
+}
+
+// WatchWake returns a coalesced wakeup channel signaled whenever the hosted
+// Controller state updates. When WatchWake is used and Watch() is never
+// called, steady-state watch forwarding avoids cloning SnapshotEvents.
+func (r *Runtime) WatchWake() <-chan struct{} {
+	r.wakeWatchActive.Store(true)
+	return r.watchWake
+}
 
 // ReportNode submits a bounded low-frequency node health report.
 func (r *Runtime) ReportNode(ctx context.Context, report NodeReport) error {
@@ -770,19 +866,48 @@ func (r *Runtime) startWatchLoop() {
 	r.watchWG.Add(1)
 	goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskClusterRuntimeControlWatch, func() {
 		defer r.watchWG.Done()
-		watch := r.backend.Watch()
+		wake := r.backendWake
+		if wake == nil {
+			wake = r.backend.WatchWake()
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case event, ok := <-watch:
+			case _, ok := <-wake:
 				if !ok {
 					return
 				}
-				_ = r.publishOwnedState(event.State)
+				if r.wakeWatchActive.Load() && !r.snapshotWatchActive.Load() {
+					r.signalWatchWake()
+					continue
+				}
+				st, err := r.backend.LocalState(ctx)
+				if err != nil || emptyControllerState(st) {
+					continue
+				}
+				_ = r.publishOwnedState(st)
 			}
 		}
 	})
+}
+
+func (r *Runtime) refreshCachedSnapshotBeforeStop(ctx context.Context) {
+	if r == nil || r.backend == nil {
+		return
+	}
+	st, seq, _, err := r.backend.LocalStateIfPresenceUnchanged(ctx, 0)
+	if err != nil || emptyControllerState(st) {
+		return
+	}
+	snap, err := snapshotFromOwnedControllerStateWithHealthTTL(st, r.cfg.HealthReportTTL)
+	if err != nil {
+		return
+	}
+	r.mu.Lock()
+	r.snapshot = snap
+	r.snapshotPresenceSeq = seq
+	r.mu.Unlock()
 }
 
 func (r *Runtime) publishState(st controller.ClusterState) error {
@@ -792,8 +917,12 @@ func (r *Runtime) publishState(st controller.ClusterState) error {
 	}
 	r.mu.Lock()
 	r.snapshot = snap
+	r.snapshotPresenceSeq = 0
 	r.mu.Unlock()
-	r.publisher.publish(snap)
+	r.signalWatchWake()
+	if r.shouldPublishSnapshotEvents() {
+		r.publisher.publish(snap)
+	}
 	return nil
 }
 
@@ -804,9 +933,27 @@ func (r *Runtime) publishOwnedState(st controller.ClusterState) error {
 	}
 	r.mu.Lock()
 	r.snapshot = snap
+	r.snapshotPresenceSeq = 0
 	r.mu.Unlock()
-	r.publisher.publish(snap)
+	r.signalWatchWake()
+	if r.shouldPublishSnapshotEvents() {
+		r.publisher.publish(snap)
+	}
 	return nil
+}
+
+func (r *Runtime) shouldPublishSnapshotEvents() bool {
+	return !r.wakeWatchActive.Load() || r.snapshotWatchActive.Load()
+}
+
+func (r *Runtime) signalWatchWake() {
+	if r.watchWake == nil {
+		return
+	}
+	select {
+	case r.watchWake <- struct{}{}:
+	default:
+	}
 }
 
 func runtimeFacadeVoters(voters []RuntimeVoter) []controller.Voter {

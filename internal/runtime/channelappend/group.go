@@ -28,11 +28,13 @@ type Group struct {
 	// postCommitRetries fairly retries writers rejected by the non-blocking effect pool.
 	postCommitRetries *postCommitRetryScheduler
 
-	runtimeCtx    context.Context
-	runtimeCancel context.CancelFunc
-	metrics       groupMetrics
-	stopOnce      sync.Once
-	stopDone      chan struct{}
+	runtimeCtx     context.Context
+	runtimeCancel  context.CancelFunc
+	coalesceTimers coalesceTimerPool
+	appendCancels  appendCancelPool
+	metrics        groupMetrics
+	stopOnce       sync.Once
+	stopDone       chan struct{}
 
 	mu       sync.RWMutex
 	started  bool
@@ -90,9 +92,11 @@ func New(opts Options) *Group {
 		postCommitPool.onStateChange = metrics.observePressure
 	}
 	advanceScheduler.onStateChange = group.metrics.observePressure
+	appendP := appendPortsFromOptions(opts)
+	appendP.cancelPool = &group.appendCancels
 	ports := writerPorts{
 		prepare:        preparePortsFromOptions(opts),
-		append:         appendPortsFromOptions(opts),
+		append:         appendP,
 		commit:         commitPortsFromOptions(opts),
 		appendPool:     appendPool,
 		postCommitPool: postCommitPool,
@@ -100,6 +104,7 @@ func New(opts Options) *Group {
 		commitRetries:  postCommitRetries,
 		schedule:       group.schedule,
 		runtimeCtx:     runtimeCtx,
+		coalesceTimers: &group.coalesceTimers,
 		metrics:        metrics,
 
 		inboxCoalesceWindow:   opts.InboxCoalesceWindow,
@@ -230,6 +235,8 @@ func (g *Group) finishStop() {
 	_ = g.postCommitPool.stop(background)
 
 	g.runtimeCancel()
+	g.coalesceTimers.drain()
+	g.appendCancels.drain()
 	g.mu.Lock()
 	g.stopped = true
 	g.mu.Unlock()
