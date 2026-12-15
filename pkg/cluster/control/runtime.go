@@ -99,9 +99,9 @@ type Runtime struct {
 	// invalidate in-flight Slot reads with ErrReadStaleRoute.
 	hashSlotsRevision uint64
 	// hashSlotsSeq records the highest controller hash-slot sequence observed.
-	hashSlotsSeq    uint64
-	hashSlotsCount  uint16
-	hashSlotsRanges []HashSlotRange
+	hashSlotsSeq        uint64
+	hashSlotsCount      uint16
+	hashSlotsRanges     []HashSlotRange
 	watch               chan SnapshotEvent
 	watchWake           chan struct{}
 	backendWake         <-chan struct{}

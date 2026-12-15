@@ -32,8 +32,8 @@ type Runtime struct {
 	hashSlotsSeq uint64
 	// smHashSlotsSeq records the fsm.StateMachine hash-slot sequence matching r.state.HashSlots.
 	smHashSlotsSeq uint64
-	watch         chan StateEvent
-	watchWake     chan struct{}
+	watch          chan StateEvent
+	watchWake      chan struct{}
 	// watchObserved tracks whether any caller subscribed to full StateEvent delivery via Watch().
 	watchObserved atomic.Bool
 	// wakeWatchObserved tracks whether a lightweight wake-only consumer subscribed via WatchWake().
