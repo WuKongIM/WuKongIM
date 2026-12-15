@@ -34,11 +34,26 @@ func (end AppendPhaseEnd) EndItems(count int, resultAt func(int) Result) {
 
 type appendPhaseContextKey struct{}
 
+type appendPhaseContext struct {
+	notifyForwardingContext
+	observer AppendPhaseObserver
+}
+
+func (c *appendPhaseContext) Value(key any) any {
+	if key == (appendPhaseContextKey{}) {
+		return c.observer
+	}
+	return c.Context.Value(key)
+}
+
 // AppendPhaseObserverFrom returns observation ownership without retaining the
 // source context's cancellation, deadline, or unrelated values.
 func AppendPhaseObserverFrom(ctx context.Context) AppendPhaseObserver {
 	if ctx == nil {
 		return nil
+	}
+	if wrapped, ok := ctx.(*appendPhaseContext); ok {
+		return wrapped.observer
 	}
 	observer, _ := ctx.Value(appendPhaseContextKey{}).(AppendPhaseObserver)
 	return observer
@@ -53,7 +68,10 @@ func WithAppendPhaseObserver(ctx context.Context, observer AppendPhaseObserver) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, appendPhaseContextKey{}, observer)
+	return &appendPhaseContext{
+		notifyForwardingContext: notifyForwardingContext{Context: ctx},
+		observer:                observer,
+	}
 }
 
 // BeginAppendPhase starts one of the fixed shared-append phases only when an

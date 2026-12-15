@@ -47,9 +47,13 @@ type MetaDB struct {
 	// msgUpdateSlotState tracks whether standard 0..255 HashSlots are proved
 	// empty of TableIDMessageUpdateHead rows, fenced by monotonic generations
 	// across mutations and snapshot/restore imports.
-	msgUpdateSlotState   [fastHashSlotCount]atomic.Uint64
-	msgUpdateImportCount atomic.Int32
-	testLocked           []HashSlot
+	msgUpdateSlotState [fastHashSlotCount]atomic.Uint64
+	// slotSnapshotSizeHints caches the last encoded entry byte count per standard
+	// 0..255 HashSlot so repeated ExportHashSlotSnapshot calls pre-size their
+	// payload buffer without slice-doubling reallocations.
+	slotSnapshotSizeHints [fastHashSlotCount]atomic.Int64
+	msgUpdateImportCount  atomic.Int32
+	testLocked            []HashSlot
 }
 
 // NewDB creates a MetaDB backed by engine.

@@ -58,6 +58,18 @@ func (s PermissionAttempts) Enabled() bool {
 
 type permissionAttemptsKey struct{}
 
+type permissionAttemptsContext struct {
+	notifyForwardingContext
+	attempts PermissionAttempts
+}
+
+func (c *permissionAttemptsContext) Value(key any) any {
+	if key == (permissionAttemptsKey{}) {
+		return c.attempts
+	}
+	return c.Context.Value(key)
+}
+
 // WithContext publishes an immutable token copy on the chosen execution owner.
 // Its deadline, cancellation and other values continue to belong to that owner.
 func (s PermissionAttempts) WithContext(ctx context.Context) context.Context {
@@ -67,7 +79,10 @@ func (s PermissionAttempts) WithContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, permissionAttemptsKey{}, s)
+	return &permissionAttemptsContext{
+		notifyForwardingContext: notifyForwardingContext{Context: ctx},
+		attempts:                s,
+	}
 }
 
 // RecordRPC copies one actual physical call's terminal fact to each original.

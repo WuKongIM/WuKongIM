@@ -714,9 +714,24 @@ func (t *Trace) Finish(result Result) *Sample {
 
 type contextKey struct{}
 
+type traceContext struct {
+	notifyForwardingContext
+	trace *Trace
+}
+
+func (c *traceContext) Value(key any) any {
+	if key == (contextKey{}) {
+		return c.trace
+	}
+	return c.Context.Value(key)
+}
+
 func From(ctx context.Context) *Trace {
 	if ctx == nil {
 		return nil
+	}
+	if wrapped, ok := ctx.(*traceContext); ok {
+		return wrapped.trace
 	}
 	t, _ := ctx.Value(contextKey{}).(*Trace)
 	return t
@@ -725,7 +740,13 @@ func With(ctx context.Context, t *Trace) context.Context {
 	if t == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, contextKey{}, t)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return &traceContext{
+		notifyForwardingContext: notifyForwardingContext{Context: ctx},
+		trace:                   t,
+	}
 }
 
 // Copy propagates observation ownership without inheriting source cancellation,

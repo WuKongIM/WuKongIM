@@ -37,11 +37,33 @@ func NewScheduledControllerStateStore(
 	return &ScheduledControllerStateStore{controller: runtime}, nil
 }
 
+type scheduledBackupStateController interface {
+	LocalScheduledBackupState(context.Context) (uint64, *controller.ScheduledBackupState, error)
+}
+
 // Load returns a detached usecase state using the Controller cluster revision
 // as its compare-and-swap revision.
 func (s *ScheduledControllerStateStore) Load(
 	ctx context.Context,
 ) (backupcontract.SystemState, error) {
+	if reader, ok := s.controller.(scheduledBackupStateController); ok {
+		revision, scheduled, err := reader.LocalScheduledBackupState(ctx)
+		if err != nil {
+			return backupcontract.SystemState{}, err
+		}
+		if minRev := s.minimumRevision.Load(); revision < minRev {
+			revision, scheduled, err = s.waitForVisibleScheduledBackupState(ctx, reader, minRev)
+			if err != nil {
+				return backupcontract.SystemState{}, err
+			}
+		}
+		if scheduled == nil {
+			return backupcontract.SystemState{Revision: revision}, nil
+		}
+		result := scheduledStateFromController(*scheduled)
+		result.Revision = revision
+		return result, nil
+	}
 	clusterState, err := s.controller.LocalState(ctx)
 	if err != nil {
 		return backupcontract.SystemState{}, err
@@ -58,6 +80,31 @@ func (s *ScheduledControllerStateStore) Load(
 	result := scheduledStateFromController(*clusterState.ScheduledBackup)
 	result.Revision = clusterState.Revision
 	return result, nil
+}
+
+func (s *ScheduledControllerStateStore) waitForVisibleScheduledBackupState(
+	ctx context.Context,
+	reader scheduledBackupStateController,
+	minRev uint64,
+) (uint64, *controller.ScheduledBackupState, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return 0, nil, ctx.Err()
+		case <-ticker.C:
+		}
+		revision, scheduled, err := reader.LocalScheduledBackupState(ctx)
+		if err != nil {
+			return 0, nil, err
+		}
+		if revision >= minRev {
+			return revision, scheduled, nil
+		}
+	}
 }
 
 type backupSessionEpochController interface {

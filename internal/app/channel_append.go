@@ -44,6 +44,7 @@ func (l channelAppendAuthorityLocal) SubmitOneForAuthority(ctx context.Context, 
 	if err != nil {
 		return channelappend.SendBatchItemResult{Err: err}
 	}
+	defer future.Release()
 	waitSpan := rpctrace.Begin(ctx, rpctrace.StageChannelFutureWait)
 	result, err := future.WaitOne(ctx)
 	waitSpan.End(rpctrace.ResultFor(err))

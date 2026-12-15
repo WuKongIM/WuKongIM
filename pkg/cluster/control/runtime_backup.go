@@ -29,6 +29,18 @@ func (r *Runtime) LocalBackupSessionEpoch(ctx context.Context) (uint64, uint64, 
 	return r.backend.LocalBackupSessionEpoch(ctx)
 }
 
+// LocalScheduledBackupState returns the latest locally visible Controller
+// revision and a detached copy of ScheduledBackup without cloning full state.
+func (r *Runtime) LocalScheduledBackupState(ctx context.Context) (uint64, *controller.ScheduledBackupState, error) {
+	if err := ctxErr(ctx); err != nil {
+		return 0, nil, err
+	}
+	if r == nil || r.backend == nil {
+		return 0, nil, controller.ErrNotStarted
+	}
+	return r.backend.LocalScheduledBackupState(ctx)
+}
+
 // ReplaceScheduledBackupState proposes one revision-fenced simplified backup
 // state replacement and transparently forwards from non-leader nodes.
 func (r *Runtime) ReplaceScheduledBackupState(

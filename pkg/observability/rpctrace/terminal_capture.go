@@ -93,13 +93,27 @@ func (c *TerminalCapture) RequestsSample() bool {
 
 type terminalCaptureKey struct{}
 
+type terminalCaptureContext struct {
+	notifyForwardingContext
+	capture TerminalCapture
+}
+
+func (c *terminalCaptureContext) Value(key any) any {
+	if key == (terminalCaptureKey{}) {
+		return &c.capture
+	}
+	return c.Context.Value(key)
+}
+
 // WithTerminalCapture requests fixed terminal metadata without creating a recorder.
 func WithTerminalCapture(ctx context.Context) (context.Context, *TerminalCapture) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	c := &TerminalCapture{}
-	return context.WithValue(ctx, terminalCaptureKey{}, c), c
+	wrapped := &terminalCaptureContext{
+		notifyForwardingContext: notifyForwardingContext{Context: ctx},
+	}
+	return wrapped, &wrapped.capture
 }
 
 // WithPassiveTerminalCapture observes only the existing RPC sampling decision.
@@ -114,14 +128,20 @@ func WithPassiveTerminalCapture(ctx context.Context) (context.Context, *Terminal
 	if active != nil && active.passive {
 		active = active.active
 	}
-	c := &TerminalCapture{passive: true, active: active}
-	return context.WithValue(ctx, terminalCaptureKey{}, c), c
+	wrapped := &terminalCaptureContext{
+		notifyForwardingContext: notifyForwardingContext{Context: ctx},
+		capture:                 TerminalCapture{passive: true, active: active},
+	}
+	return wrapped, &wrapped.capture
 }
 
 // TerminalCaptureFrom returns the exact caller-owned terminal observation.
 func TerminalCaptureFrom(ctx context.Context) *TerminalCapture {
 	if ctx == nil {
 		return nil
+	}
+	if wrapped, ok := ctx.(*terminalCaptureContext); ok {
+		return &wrapped.capture
 	}
 	c, _ := ctx.Value(terminalCaptureKey{}).(*TerminalCapture)
 	return c
