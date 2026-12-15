@@ -41,7 +41,7 @@ painted, replaced, or generated.
 | `manager-cluster-en.webp`, `manager-cluster-cn.webp` | Three-node loopback Raft cluster (`256` hash slots, `12` logical Slots, `3` replicas) viewed in English and Chinese Manager with read-only permissions (2026-12-02 capture at `1680 × 945`) |
 | `manager-slots-en.webp`, `manager-slots-cn.webp` | Three-node Manager Slots view showing 256 hash-slot distribution, quorum status, leaders, and Raft log heights (2026-12-02 capture at `1680 × 945`) |
 | `architecture-en.svg`, `architecture-cn.svg` | Vector architecture diagrams summarizing WuKongIM v3's single-binary core and zero external middleware design |
-| `wukongim-hero.webp` | New 3:1 banner illustration generated with the built-in `image_gen` tool |
+| `wukongim-hero.webp` | Precision Core 3:1 hero banner (`2400 × 800` WebP with transparent rounded corners, obsidian single-binary monolith, 5-node `W` topology, 256-slot Raft dial, and 4 protocol conduits) |
 
 The asset hashes, dimensions, source identities, and verified states are recorded
 in [capture-manifest.json](./capture-manifest.json). These captures do not qualify
@@ -64,16 +64,10 @@ a later release or imply that simulated models are live external services.
 6. Update the manifest and both READMEs together, inspect desktop/mobile layout
    and full-size links, then stop only the test processes created for capture.
 
-## Banner generation prompt
+## Banner specification
 
-Mode: built-in `image_gen`, opaque background. The generated original is retained
-in the tool's image library; the repository asset is a WebP export at quality 88.
+The current `wukongim-hero.webp` (`2400 × 800`, 3:1 aspect ratio, WebP `-q 94 -alpha_q 100 -m 6 -sharp_yuv` with transparent rounded corners) uses the **Precision Core** visual direction aligned with the v3 launch palette (`#090808` obsidian base, `#E8532A` / `#FF7E52` ember coral, `#FFBE78` amber gold, `#60A5FA` sky, `#36D399` emerald):
 
-```text
-Use case: ads-marketing.
-Asset type: a newly designed GitHub README banner for the open-source WuKongIM real-time messaging server.
-Create a premium, restrained landscape banner, approximately 3:1 aspect ratio, with an elegant dark ink background and the project's existing warm coral-orange accent, soft warm white typography. Make this feel like a carefully art-directed developer-product cover, clear even at README width.
-Subject: real-time conversations flowing through self-hosted infrastructure. Use a few crisp, sculptural rounded speech bubbles and slim translucent message cards, connected by very fine coral paths. The cards can suggest chat, notifications and streaming AI through abstract marks, with one subtle layered core shape. Keep the composition airy and balanced with ample margin, thoughtful hierarchy, refined soft lighting and tactile matte/glass surfaces. No visual clutter.
-Text verbatim: "WuKongIM" as the large typographic anchor, spelled exactly W u K o n g I M with this capitalization. Under it, the smaller line "Real-time messaging." and then the small line "Chat · Notifications · AI". Use clean, confident sans-serif typography. Place lettering in clear negative space and the sculptural messaging illustration in the remaining visual field, maintaining broad horizontal balance.
-Constraints: illustration only, not a fabricated app screenshot. No server racks, cables, orange cubes, device inventory, circuit-board wallpaper, performance numbers, extra text, new logo, watermark, UI controls, glossy rainbow gradients, or busy star fields. Do not recreate the previous three-server cluster illustration. This banner will sit below an existing README heading and needs a compact editorial silhouette. Opaque background.
-```
+- **Left typographic anchor**: `SELF-HOSTED · ZERO EXTERNAL DEPS` eyebrow, `WuKongIM` wordmark (`WuKong` warm ivory + `IM` coral gradient), `Single-Binary Real-Time Engine.` subtitle, and capability legend (`Chat`, `AI Agents`, `Live`, `IoT`).
+- **Right precision schematic**: exact 256-slot radial Raft dial (`000` / `064` / `128` / `192` cardinal markers and 3 balanced quorum leader arcs), four protocol conduits (`WKProto · TCP/WS`, `AI Stream · Swarm`, `Fanout · 100k`, `MQTT 5 · QoS 1`), and a central machined obsidian `ONE BINARY` core housing the illuminated 5-node `W` brand routing topology.
+- **Rendering pipeline**: deterministic HTML/SVG rendered in headless Chrome at 2× sRGB (`2400 × 800`) and encoded via `cwebp` for crisp subpixel geometry on both GitHub Light and Dark themes.

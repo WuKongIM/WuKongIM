@@ -95,11 +95,12 @@
     },
     {
       "file": "wukongim-hero.webp",
-      "width": 2172,
-      "height": 724,
-      "bytes": 62166,
-      "sha256": "a726e3b4a4f15a50d78f6844a4aca02cfaa8692b77dd0c453f9bd362aae7dcab",
-      "verifiedState": "New generated banner illustration"
+      "capturedOn": "2026-12-15",
+      "width": 2400,
+      "height": 800,
+      "bytes": 129358,
+      "sha256": "939dfd5d7a826974e0e9a8091adc2e1c2068b93e143817d6bbd152ee3d9ba634",
+      "verifiedState": "Precision Core 3:1 hero banner (obsidian single-binary monolith with 5-node W topology, 256-slot Raft dial, and 4 protocol conduits)"
     },
     {
       "file": "mqtt-demo.webp",
