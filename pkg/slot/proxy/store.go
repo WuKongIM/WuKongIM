@@ -47,6 +47,12 @@ type Store struct {
 	// permissionExecTimers reuses AfterFunc deadline timers for cohort execution
 	// contexts, bounded to sendPermissionCohortMaxActive and drained on Close.
 	permissionExecTimers []*cohortExecTimer
+	// permissionCohortWorkers, permissionBatchWorkers, and runtimeMetaBatchWorkers
+	// reuse bounded pre-labeled helper goroutines across steady-state batches
+	// and drain cleanly on CloseSendPermissionReads (or idle TTL).
+	permissionCohortWorkers cohortWorkerPool
+	permissionBatchWorkers  slotBatchWorkerPool
+	runtimeMetaBatchWorkers slotBatchWorkerPool
 	// Zero selects the fixed product window; integration tests control seal time.
 	permissionCohortWindow time.Duration
 	// permissionGateMu makes permit assignment and waiting-position release atomic.

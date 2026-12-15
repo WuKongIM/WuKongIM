@@ -92,6 +92,18 @@ const maxSlotSnapshotPreallocBytes = 64 << 20
 
 // ExportHashSlotSnapshot exports all row, index, and system data for hashSlots.
 func (db *MetaDB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16) (SlotSnapshot, error) {
+	return db.ExportHashSlotSnapshotWithPrefix(ctx, hashSlots, 0)
+}
+
+// ExportHashSlotSnapshotWithPrefix exports all row, index, and system data for
+// hashSlots with prefixLen leading zero bytes reserved in Data[0:prefixLen].
+// The portable WKDB payload and its CRC32 cover strictly Data[prefixLen:], and
+// Stats.Bytes reports len(Data)-prefixLen so callers can stamp an outer header
+// in-place without copying the full snapshot payload a second time.
+func (db *MetaDB) ExportHashSlotSnapshotWithPrefix(ctx context.Context, hashSlots []uint16, prefixLen int) (SlotSnapshot, error) {
+	if prefixLen < 0 {
+		return SlotSnapshot{}, dberrors.ErrInvalidArgument
+	}
 	normalized, err := normalizeSnapshotHashSlots(hashSlots)
 	if err != nil {
 		return SlotSnapshot{}, err
@@ -102,8 +114,8 @@ func (db *MetaDB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16
 	unlock := db.lockHashSlots(normalized)
 	defer unlock()
 
-	prealloc := db.estimateSlotSnapshotPayloadCap(normalized)
-	data, countPos := beginSlotSnapshotPayloadWithCap(normalized, prealloc)
+	prealloc := db.estimateSlotSnapshotPayloadCap(normalized) + prefixLen
+	data, countPos := beginSlotSnapshotPayloadWithPrefixAndCap(normalized, prefixLen, prealloc)
 	entryCount := 0
 	for _, hashSlot := range normalized {
 		slotStart := len(data)
@@ -141,7 +153,7 @@ func (db *MetaDB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16
 			db.recordSlotSnapshotAvgBytes(slotBytes)
 		}
 	}
-	data, stats := finishSlotSnapshotPayload(data, countPos, entryCount)
+	data, stats := finishSlotSnapshotPayloadWithPrefix(data, prefixLen, countPos, entryCount)
 	return SlotSnapshot{HashSlots: uint16HashSlots(normalized), Data: data, Stats: stats}, nil
 }
 
@@ -191,9 +203,9 @@ func (db *MetaDB) estimateSlotSnapshotPayloadCap(hashSlots []HashSlot) int {
 	if hinted <= 0 {
 		return max(32, headerAndTrailer)
 	}
-	// Add 12.5% headroom (+64 B) so modest row growth between snapshots still
-	// avoids slice doubling while staying strictly capped.
-	total := int64(headerAndTrailer) + hinted + (hinted >> 3) + 64
+	// Add 25% headroom (+64 B) so growing metadata Slots avoid multi-MiB slice
+	// doublings between compactions while staying strictly capped.
+	total := int64(headerAndTrailer) + hinted + (hinted >> 2) + 64
 	if total > maxSlotSnapshotPreallocBytes {
 		return maxSlotSnapshotPreallocBytes
 	}
@@ -668,11 +680,15 @@ func beginSlotSnapshotPayload(hashSlots []HashSlot) ([]byte, int) {
 }
 
 func beginSlotSnapshotPayloadWithCap(hashSlots []HashSlot, prealloc int) ([]byte, int) {
-	minCap := 4 + 2 + 2 + len(hashSlots)*2 + 8 + 4
+	return beginSlotSnapshotPayloadWithPrefixAndCap(hashSlots, 0, prealloc)
+}
+
+func beginSlotSnapshotPayloadWithPrefixAndCap(hashSlots []HashSlot, prefixLen int, prealloc int) ([]byte, int) {
+	minCap := prefixLen + 4 + 2 + 2 + len(hashSlots)*2 + 8 + 4
 	if prealloc < minCap {
 		prealloc = minCap
 	}
-	data := make([]byte, 0, prealloc)
+	data := make([]byte, prefixLen, prealloc)
 	data = append(data, slotSnapshotMagic[:]...)
 	data = binary.BigEndian.AppendUint16(data, slotSnapshotVersion)
 	data = binary.BigEndian.AppendUint16(data, uint16(len(hashSlots)))
@@ -692,10 +708,14 @@ func appendSlotSnapshotEntry(data []byte, key, value []byte) []byte {
 }
 
 func finishSlotSnapshotPayload(data []byte, countPos int, entryCount int) ([]byte, SnapshotStats) {
+	return finishSlotSnapshotPayloadWithPrefix(data, 0, countPos, entryCount)
+}
+
+func finishSlotSnapshotPayloadWithPrefix(data []byte, prefixLen int, countPos int, entryCount int) ([]byte, SnapshotStats) {
 	binary.BigEndian.PutUint64(data[countPos:countPos+8], uint64(entryCount))
-	sum := crc32.ChecksumIEEE(data)
+	sum := crc32.ChecksumIEEE(data[prefixLen:])
 	data = binary.BigEndian.AppendUint32(data, sum)
-	return data, SnapshotStats{EntryCount: entryCount, Bytes: len(data)}
+	return data, SnapshotStats{EntryCount: entryCount, Bytes: len(data) - prefixLen}
 }
 
 func decodeSlotSnapshotPayload(data []byte) (decodedSlotSnapshot, error) {

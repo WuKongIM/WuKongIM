@@ -35,6 +35,12 @@ type channelEntry struct {
 	// authorityPromise caches the durable authority promise (system ID 19)
 	// under appendMu, fenced by the database mutation generation.
 	authorityPromise authorityPromiseCache
+	// mqttActivationAbsentGen records retentionGeneration+1 when system ID 13
+	// (MQTT activation) was proved absent, or 0 when unknown/present.
+	mqttActivationAbsentGen atomic.Uint64
+	// mqttSourceAbsentGen records retentionGeneration+1 when system ID 12
+	// (MQTT source) was proved absent, or 0 when unknown/present.
+	mqttSourceAbsentGen atomic.Uint64
 	// ordinaryIndexProofEpoch stores the ordinaryIndexEpoch at which the
 	// durable SyncOnce sparse index was proven empty, or 0 when unproven/non-empty.
 	// Writers clear it to 0 before staging SyncOnce rows so concurrent readers

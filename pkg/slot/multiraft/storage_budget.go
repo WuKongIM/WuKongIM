@@ -184,12 +184,26 @@ func storageReadyCharge(rd raft.Ready) int64 {
 // cloneStorageMessage allocates exact-length slices after credits are reserved.
 // Fallback never calls it, preserving the existing legal large-entry API.
 func cloneStorageMessage(m raftpb.Message) raftpb.Message {
-	return cloneStorageMessageInto(m, nil, nil)
+	return cloneStorageMessageWithSlab(m, nil, nil, nil)
 }
 
-// cloneStorageMessageInto detaches m's slices using caller-owned response and
-// entry buffers when they fit, falling back to exact-length heap allocations.
 func cloneStorageMessageInto(m raftpb.Message, respBuf []raftpb.Message, entryBuf []raftpb.Entry) raftpb.Message {
+	return cloneStorageMessageWithSlab(m, respBuf, entryBuf, nil)
+}
+
+func entriesAllNormal(entries []raftpb.Entry) bool {
+	for i := range entries {
+		if entries[i].Type != raftpb.EntryNormal {
+			return false
+		}
+	}
+	return true
+}
+
+// cloneStorageMessageWithSlab detaches m's slices using caller-owned response,
+// entry, and optional pooled apply-data buffers when they fit, falling back to
+// exact-length heap allocations.
+func cloneStorageMessageWithSlab(m raftpb.Message, respBuf []raftpb.Message, entryBuf []raftpb.Entry, dataSlabPtr *[]byte) raftpb.Message {
 	c := m
 	if len(m.Context) > 0 {
 		c.Context = make([]byte, len(m.Context))
@@ -207,7 +221,16 @@ func cloneStorageMessageInto(m raftpb.Message, respBuf []raftpb.Message, entryBu
 		}
 		var dataSlab []byte
 		if totalData > 0 {
-			dataSlab = make([]byte, totalData)
+			if dataSlabPtr != nil {
+				if cap(*dataSlabPtr) >= totalData {
+					dataSlab = (*dataSlabPtr)[:totalData]
+				} else {
+					dataSlab = make([]byte, totalData)
+				}
+				*dataSlabPtr = dataSlab
+			} else {
+				dataSlab = make([]byte, totalData)
+			}
 		}
 		off := 0
 		for i, e := range m.Entries {
@@ -226,7 +249,7 @@ func cloneStorageMessageInto(m raftpb.Message, respBuf []raftpb.Message, entryBu
 			c.Responses = make([]raftpb.Message, len(m.Responses))
 		}
 		for i, r := range m.Responses {
-			c.Responses[i] = cloneStorageMessageInto(r, nil, nil)
+			c.Responses[i] = cloneStorageMessageWithSlab(r, nil, nil, nil)
 		}
 	}
 	return c

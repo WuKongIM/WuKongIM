@@ -77,6 +77,9 @@ func (l *ChannelLog) ReleaseMQTTSourceAtAnchor(ctx context.Context, generation s
 	source.Revision++
 	source.CopiedThrough = proof.Anchor.Through
 	source.ReceiptDigest = proof.Manifest.Digest
+	finishMutation := l.db.beginRetentionMutation()
+	defer finishMutation()
+	l.channelEntry.mqttSourceAbsentGen.Store(0)
 	key := mqttSourceKey(l.key)
 	batch := l.db.engine.NewBatch()
 	defer batch.Close()

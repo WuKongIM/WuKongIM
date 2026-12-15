@@ -76,8 +76,12 @@ func (l *ChannelLog) storeCheckpointLocked(ctx context.Context, checkpoint Check
 	}
 	batch := l.db.engine.NewBatch()
 	defer batch.Close()
-	if err := l.channelEntry.stageMQTTActivation(batch, &checkpoint, nil, ^uint64(0)); err != nil {
+	finishMQTT, err := l.channelEntry.stageMQTTActivation(batch, &checkpoint, nil, ^uint64(0))
+	if err != nil {
 		return err
+	}
+	if finishMQTT != nil {
+		defer finishMQTT()
 	}
 	if err := batch.Set(encodeCheckpointKey(l.key), encodeCheckpoint(checkpoint)); err != nil {
 		return err

@@ -851,14 +851,18 @@ func recordAppendDurableTrace(item preparedSend, messageSeq uint64, err error, d
 		Result:      result,
 		ErrorCode:   errorCode,
 	}
+	var (
+		ref    sendtrace.RPCReference
+		hasRef bool
+	)
 	if item.future != nil && item.future.hasRPCReference {
-		ref := item.future.rpcReference
-		event.RPCReference = ref.CloneValid()
+		ref = item.future.rpcReference
+		hasRef = true
 	}
 	if err != nil {
 		event.Error = err.Error()
 	}
-	sendtrace.Record(event)
+	sendtrace.RecordWithRPCReference(event, ref, hasRef)
 }
 
 func sendTraceResultForError(err error) (sendtrace.Result, string) {

@@ -311,7 +311,7 @@ func (s *Store) executePermissionMetadataNodeTasks(
 	readOnly bool,
 	results []PermissionMetadataReadResult,
 ) {
-	runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(tasks), func(taskIdx int) {
+	s.runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(tasks), func(taskIdx int) {
 		task := tasks[taskIdx]
 		if task.local {
 			s.runLocalPermissionSlots(ctx, reads, task.slots, readOnly, results)

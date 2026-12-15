@@ -266,10 +266,14 @@ func (s *ChannelStore) ReplaceRecoverySuffix(ctx context.Context, req ReplaceRec
 		return recoveryReplaceError(err), err
 	}
 	defer storageChange.cancel()
-	if err := s.log.channelEntry.stageCommitRows(
+	finishMQTT, err := s.log.channelEntry.stageCommitRows(
 		batch, prepared.rows, &checkpoint, nil, prepared.proposals, prepared.entries, req.KeepThrough,
-	); err != nil {
+	)
+	if err != nil {
 		return recoveryReplaceError(err), err
+	}
+	if finishMQTT != nil {
+		defer finishMQTT()
 	}
 	if writeRetention {
 		if err := batch.Set(encodeRetentionStateKey(s.log.key), encodeRetentionState(nextRetention)); err != nil {

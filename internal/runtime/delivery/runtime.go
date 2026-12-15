@@ -415,6 +415,9 @@ type Runtime struct {
 	pendingAckExpiryNext atomic.Int64
 	// planDeadlines recycles per-plan timeout timers scoped to this Runtime.
 	planDeadlines planDeadlinePool
+	// ownerPushHelpers reuses bounded pre-labeled helper goroutines for multi-
+	// owner plan fanout within the current Start/Stop generation.
+	ownerPushHelpers atomic.Pointer[ownerPushWorkerPool]
 }
 
 // NewRuntime creates one Online Delivery implementation.
@@ -501,6 +504,9 @@ func (r *Runtime) Start(context.Context) error {
 	stopReady := make(chan struct{})
 	runCtx, runCancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	maxHelpers := max(1, min(r.workers*max(1, r.ownerConcurrency-1), maxOwnerPushPoolWorkers))
+	ownerHelpers := newOwnerPushWorkerPool(r.goroutines, maxHelpers)
+	r.ownerPushHelpers.Store(ownerHelpers)
 	var workers sync.WaitGroup
 	workers.Add(r.workers)
 	for i := 0; i < r.workers; i++ {
@@ -511,6 +517,7 @@ func (r *Runtime) Start(context.Context) error {
 	}
 	goruntimeregistry.SafeGo(r.goroutines, goruntimeregistry.TaskOnlineDeliveryLifecycle, func() {
 		workers.Wait()
+		ownerHelpers.close()
 		close(done)
 	})
 	r.acceptDone = acceptDone
@@ -956,7 +963,13 @@ func (r *Runtime) runMultiOwnerBatches(
 	routeBacking []onlinedelivery.Route,
 	firstErr error,
 ) error {
-	ownerFailures := make([]PlanFailureSample, len(owners))
+	var failureStack [inlineOwnerBuckets]PlanFailureSample
+	var ownerFailures []PlanFailureSample
+	if len(owners) <= len(failureStack) {
+		ownerFailures = failureStack[:len(owners)]
+	} else {
+		ownerFailures = make([]PlanFailureSample, len(owners))
+	}
 	runOwner := func(index int) {
 		bucket := owners[index]
 		routes := routeBacking[bucket.offset : bucket.offset+bucket.count]
@@ -964,7 +977,7 @@ func (r *Runtime) runMultiOwnerBatches(
 			ownerFailures[index] = sample
 		}
 	}
-	runBoundedRuntime(r.goroutines, len(owners), r.ownerConcurrency, runOwner)
+	r.runBoundedOwnerPushes(len(owners), r.ownerConcurrency, runOwner)
 	for _, sample := range ownerFailures {
 		if sample.Err != nil && firstErr == nil {
 			firstErr = &planFailureError{sample: sample}
@@ -1815,6 +1828,41 @@ func suppressSenderRoute(plan onlinedelivery.RecipientDeliveryPlan, route online
 		route.UID == plan.Event.FromUID &&
 		route.OwnerNodeID == plan.Event.SenderNodeID &&
 		route.SessionID == plan.Event.SenderSessionID
+}
+
+func (r *Runtime) runBoundedOwnerPushes(count, concurrency int, run func(int)) {
+	if count == 0 {
+		return
+	}
+	if concurrency <= 1 || count == 1 {
+		for i := 0; i < count; i++ {
+			run(i)
+		}
+		return
+	}
+	pool := r.ownerPushHelpers.Load()
+	if pool == nil {
+		runBoundedRuntime(r.goroutines, count, concurrency, run)
+		return
+	}
+	if concurrency > count {
+		concurrency = count
+	}
+	d := boundedRunDispatchPool.Get().(*boundedRunDispatch)
+	d.next.Store(0)
+	d.count = count
+	d.run = run
+	d.wg.Add(concurrency - 1)
+	defer func() {
+		d.wg.Wait()
+		d.run = nil
+		d.count = 0
+		boundedRunDispatchPool.Put(d)
+	}()
+	for i := 1; i < concurrency; i++ {
+		pool.dispatch(d)
+	}
+	d.runLoop()
 }
 
 // runBoundedRuntime executes fixed indexed work with a caller-owned worker and

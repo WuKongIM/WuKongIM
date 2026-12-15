@@ -80,6 +80,9 @@ type slot struct {
 	readSequence           uint64
 	// readBarrierTracing is fixed before publication; false bypasses Ready timing work.
 	readBarrierTracing bool
+	// supportsBorrowedApplyData caches BorrowedApplyCommandStateMachine support
+	// at slot open so storageWork can reuse its bounded applyDataSlab safely.
+	supportsBorrowedApplyData bool
 	// readTimings is a fixed observation-only registry, guarded by mu. Active
 	// Ready windows let a newly queued caller observe a preceding blocked Save.
 	readTimings                      [maxObservedReadBarriers]*readBarrierTiming
@@ -428,12 +431,13 @@ func newSlot(ctx context.Context, nodeID NodeID, logger wklog.Logger, raftOpts R
 	}
 
 	g := &slot{
-		clusterID:    opts.ClusterID,
-		checkpoint:   checkpoint,
-		id:           opts.ID,
-		storage:      opts.Storage,
-		stateMachine: opts.StateMachine,
-		observer:     observer,
+		clusterID:                 opts.ClusterID,
+		checkpoint:                checkpoint,
+		id:                        opts.ID,
+		storage:                   opts.Storage,
+		stateMachine:              opts.StateMachine,
+		supportsBorrowedApplyData: supportsBorrowedApplyCommandData(opts.StateMachine),
+		observer:                  observer,
 		status: Status{
 			SlotID:       opts.ID,
 			NodeID:       nodeID,
@@ -1811,6 +1815,27 @@ func encodeSlotSnapshotData(payload []byte, configAppliedIndex uint64) []byte {
 	out = binary.BigEndian.AppendUint64(out, configAppliedIndex)
 	out = append(out, payload...)
 	return out
+}
+
+// stampSlotSnapshotDataHeader writes the slot snapshot envelope header into
+// prefixed[:slotSnapshotDataHeaderSize] in place without copying the payload.
+// If prefixed is shorter than slotSnapshotDataHeaderSize it falls back to
+// encodeSlotSnapshotData.
+func stampSlotSnapshotDataHeader(prefixed []byte, configAppliedIndex uint64) []byte {
+	if len(prefixed) < slotSnapshotDataHeaderSize {
+		return encodeSlotSnapshotData(prefixed, configAppliedIndex)
+	}
+	copy(prefixed[:len(slotSnapshotDataMagic)], slotSnapshotDataMagic)
+	prefixed[len(slotSnapshotDataMagic)] = slotSnapshotDataVersion
+	binary.BigEndian.PutUint64(prefixed[len(slotSnapshotDataMagic)+1:slotSnapshotDataHeaderSize], configAppliedIndex)
+	return prefixed
+}
+
+func supportsBorrowedApplyCommandData(sm StateMachine) bool {
+	if bsm, ok := sm.(BorrowedApplyCommandStateMachine); ok {
+		return bsm.SupportsBorrowedApplyCommandData()
+	}
+	return false
 }
 
 func decodeSlotSnapshotData(data []byte) ([]byte, uint64, error) {

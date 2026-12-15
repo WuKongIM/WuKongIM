@@ -58,8 +58,12 @@ func (l *ChannelLog) ApplyFetch(ctx context.Context, req ApplyFetchRequest) (App
 		return AppendResult{}, err
 	}
 	if req.Checkpoint != nil {
-		if err := l.channelEntry.stageMQTTActivation(batch, req.Checkpoint, nil, ^uint64(0)); err != nil {
+		finishMQTT, err := l.channelEntry.stageMQTTActivation(batch, req.Checkpoint, nil, ^uint64(0))
+		if err != nil {
 			return AppendResult{}, err
+		}
+		if finishMQTT != nil {
+			defer finishMQTT()
 		}
 		if err := batch.Set(encodeCheckpointKey(l.key), encodeCheckpoint(*req.Checkpoint)); err != nil {
 			return AppendResult{}, err

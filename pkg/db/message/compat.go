@@ -2964,9 +2964,11 @@ func commitPreparedCheckpointHWBatch(ctx context.Context, owner *Engine, prepare
 		Build: func(batch *engine.Batch) error {
 			for _, item := range prepared {
 				checkpoint := item.checkpoint
-				if err := item.store.log.channelEntry.stageCommitRows(batch, nil, &checkpoint, nil, nil, nil, ^uint64(0)); err != nil {
+				finishMQTT, err := item.store.log.channelEntry.stageCommitRows(batch, nil, &checkpoint, nil, nil, nil, ^uint64(0))
+				if err != nil {
 					return err
 				}
+				ownership.addMQTTMutationFinish(finishMQTT)
 			}
 			return nil
 		},
@@ -4485,18 +4487,25 @@ func commitRowsPriority(lane string) commit.Priority {
 	}
 }
 
-func (e *channelEntry) stageCommitRows(batch *engine.Batch, rows []messageRow, checkpoint *Checkpoint, point *EpochPoint, proposals []durableProposalRecord, entries []quorumlog.EntryIdentity, keepThrough uint64) error {
-	if err := e.stageMQTTActivation(batch, checkpoint, proposals, keepThrough); err != nil {
-		return toChannelError(err)
+func (e *channelEntry) stageCommitRows(batch *engine.Batch, rows []messageRow, checkpoint *Checkpoint, point *EpochPoint, proposals []durableProposalRecord, entries []quorumlog.EntryIdentity, keepThrough uint64) (func(), error) {
+	finishMQTT, err := e.stageMQTTActivation(batch, checkpoint, proposals, keepThrough)
+	if err != nil {
+		return nil, toChannelError(err)
 	}
+	succeeded := false
+	defer func() {
+		if !succeeded && finishMQTT != nil {
+			finishMQTT()
+		}
+	}()
 	if err := e.stageMQTTReplayAnchors(batch, rows, checkpoint, proposals, keepThrough); err != nil {
-		return toChannelError(err)
+		return nil, toChannelError(err)
 	}
 	if err := e.stageMQTTReplayRetirements(batch, rows, checkpoint, proposals, keepThrough); err != nil {
-		return toChannelError(err)
+		return nil, toChannelError(err)
 	}
 	if err := e.stageMessageRows(context.Background(), batch, rows); err != nil {
-		return toChannelError(err)
+		return nil, toChannelError(err)
 	}
 	var keyScratch *[keyScratchBufSize]byte
 	if checkpoint != nil || len(proposals) > 0 || len(entries) > 0 {
@@ -4507,12 +4516,12 @@ func (e *channelEntry) stageCommitRows(batch *engine.Batch, rows []messageRow, c
 		cpKey := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDCheckpoint)
 		var cpVal [24]byte
 		if err := batch.Set(cpKey, putCheckpoint(&cpVal, *checkpoint)); err != nil {
-			return toChannelError(err)
+			return nil, toChannelError(err)
 		}
 	}
 	if point != nil {
 		if err := e.writeHistoryPoint(batch, *point); err != nil {
-			return toChannelError(err)
+			return nil, toChannelError(err)
 		}
 	}
 	for _, proposal := range proposals {
@@ -4521,38 +4530,39 @@ func (e *channelEntry) stageCommitRows(batch *engine.Batch, rows []messageRow, c
 		lastKey := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDProposalByLast)
 		lastKey = keycodec.AppendUint64(lastKey, proposal.manifest.LastOffset)
 		if err := batch.Set(lastKey, value); err != nil {
-			return toChannelError(err)
+			return nil, toChannelError(err)
 		}
 		cmdKey := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDProposalByCommand)
 		cmdKey = append(cmdKey, proposal.manifest.CommandID[:]...)
 		if err := batch.Set(cmdKey, value); err != nil {
-			return toChannelError(err)
+			return nil, toChannelError(err)
 		}
 	}
 	if len(entries) > 0 {
 		if len(entries) != len(rows) {
-			return channel.ErrCorruptState
+			return nil, channel.ErrCorruptState
 		}
 		var entryVal [durableEntryIdentitySize]byte
 		for index, entry := range entries {
 			if entry.Index != rows[index].MessageSeq {
-				return channel.ErrCorruptState
+				return nil, channel.ErrCorruptState
 			}
 			entryKey := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDEntryIdentity)
 			entryKey = keycodec.AppendUint64(entryKey, entry.Index)
 			if err := batch.Set(entryKey, putDurableEntryIdentity(&entryVal, entry)); err != nil {
-				return toChannelError(err)
+				return nil, toChannelError(err)
 			}
 		}
 	}
 	if len(rows) > 0 {
 		if err := e.stageCatalogForAppend(batch, rows[0].MessageSeq); err != nil {
-			return toChannelError(err)
+			return nil, toChannelError(err)
 		}
 	} else if err := e.stageCatalog(batch); err != nil {
-		return toChannelError(err)
+		return nil, toChannelError(err)
 	}
-	return nil
+	succeeded = true
+	return finishMQTT, nil
 }
 
 func (e *channelEntry) publishCommittedRows(rows []messageRow, nextLEO uint64, proposals []durableProposalRecord, entries []quorumlog.EntryIdentity) {

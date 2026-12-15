@@ -140,6 +140,13 @@ func NewOrderedSubmitter(opts OrderedSubmitterOptions, sender BatchSender) (*Ord
 	return s, nil
 }
 
+// ReleasesItemContextsBeforeCallback reports that OrderedSubmitter joins every
+// routed SendOne/SendBatch call and clears its admitted SendBatchItem.Context
+// references before invoking completion callbacks.
+func (s *OrderedSubmitter) ReleasesItemContextsBeforeCallback() bool {
+	return s != nil
+}
+
 // SubmitOne atomically admits one send item or returns an error without
 // invoking complete. When paired with a SendOne-capable sender (such as Router),
 // single-item submissions bypass []SendBatchItemResult slice allocations.
@@ -452,6 +459,7 @@ func (s *OrderedSubmitter) run() {
 					}
 					res.Err = &orderedSubmissionFailureError{cause: res.Err, diagnostics: diagnostics}
 				}
+				first.items[0].Context = nil
 				first.completeOne(res)
 				first.items[0] = SendBatchItem{}
 				first.next = nil
@@ -486,6 +494,12 @@ func (s *OrderedSubmitter) run() {
 				if errors.Is(results[i].Err, context.DeadlineExceeded) {
 					results[i].Err = &orderedSubmissionFailureError{cause: results[i].Err, diagnostics: diagnostics}
 				}
+			}
+			for i := offset; i < offset+count; i++ {
+				items[i].Context = nil
+			}
+			for i := range job.items {
+				job.items[i].Context = nil
 			}
 			if job.completeOne != nil {
 				job.completeOne(results[offset])

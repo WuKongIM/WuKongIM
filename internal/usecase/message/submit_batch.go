@@ -52,6 +52,7 @@ type singleSubmitCallback struct {
 	preAppendDuration  time.Duration
 	startedAt          time.Time
 	traceEnabled       bool
+	recycleDeadline    bool
 	trace              sendBatchPublicationTrace
 	// cb and cbOne cache the bound method values once per pooled object so
 	// single-item SubmitBatchEach incurs zero closure allocation on the hot path.
@@ -62,6 +63,13 @@ type singleSubmitCallback struct {
 
 type singleBatchAdmission interface {
 	SubmitOne(SendBatchItem, func(SendBatchItemResult)) error
+}
+
+// ephemeralContextBatchAdmission optionally signals that a BatchAdmission
+// implementation joins all routing/storage uses of admitted item contexts and
+// drops its item.Context references before invoking the completion callback.
+type ephemeralContextBatchAdmission interface {
+	ReleasesItemContextsBeforeCallback() bool
 }
 
 var singleSubmitCallbackPool sync.Pool
@@ -111,6 +119,7 @@ func (s *singleSubmitCallback) finishOne(result SendBatchItemResult) {
 	preAppendDuration := s.preAppendDuration
 	startedAt := s.startedAt
 	traceEnabled := s.traceEnabled
+	recycleDeadline := s.recycleDeadline
 	trace := s.trace
 
 	s.resetAndRelease()
@@ -132,7 +141,11 @@ func (s *singleSubmitCallback) finishOne(result SendBatchItemResult) {
 		recordSinglePublicationWait(trace, readyAt)
 	}
 	emitErr := emit(0, result)
-	deadlineCtx.cancel()
+	if recycleDeadline && result.Err == nil && emitErr == nil && invariantErr == nil {
+		deadlineCtx.release()
+	} else {
+		deadlineCtx.cancel()
+	}
 	if invariantErr != nil {
 		emitErr = errors.Join(emitErr, invariantErr)
 	}
@@ -194,6 +207,7 @@ func (s *singleSubmitCallback) resetAndRelease() {
 	s.preAppendDuration = 0
 	s.startedAt = time.Time{}
 	s.traceEnabled = false
+	s.recycleDeadline = false
 	s.trace = sendBatchPublicationTrace{}
 	singleSubmitCallbackPool.Put(s)
 }
@@ -322,6 +336,7 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	state.preAppendDuration = preAppendDuration
 	state.startedAt = submitterStartedAt
 	state.traceEnabled = traceEnabled
+	state.recycleDeadline = a != nil && a.batchAdmissionReleasesContexts
 	state.trace = trace
 
 	var err error

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
-	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
 )
 
@@ -888,10 +887,7 @@ func (s *Store) startSendPermissionCohort(c *sendPermissionCohort) {
 	if c == nil {
 		return
 	}
-	goruntimeregistry.SafeGo(goruntimeregistry.Default(), goruntimeregistry.TaskSlotPermissionBatch, func() {
-		defer s.permissionCohortWG.Done()
-		s.runSendPermissionCohort(c)
-	})
+	s.permissionCohortWorkers.dispatch(s, c)
 }
 
 func (s *Store) assignSendPermissionMemberLocked(c *sendPermissionCohort, m *sendPermissionCohortMember) {
@@ -1448,4 +1444,7 @@ func (s *Store) CloseSendPermissionReads() {
 		}
 	}
 	s.permissionCohortWG.Wait()
+	s.permissionCohortWorkers.close()
+	s.permissionBatchWorkers.close()
+	s.runtimeMetaBatchWorkers.close()
 }

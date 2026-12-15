@@ -92,6 +92,10 @@ func (e *channelEntry) loadMQTTSourceState(ctx context.Context) (MQTTSourceState
 	if err := ctx.Err(); err != nil {
 		return MQTTSourceState{}, false, err
 	}
+	generation, stable := e.db.retentionReadGeneration()
+	if stable && e.mqttSourceAbsentGen.Load() == generation+1 {
+		return MQTTSourceState{}, false, nil
+	}
 	keyScratch := borrowKeyScratch()
 	defer releaseKeyScratch(keyScratch)
 	key := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDMQTTSource)
@@ -101,7 +105,15 @@ func (e *channelEntry) loadMQTTSourceState(ctx context.Context) (MQTTSourceState
 		s, decErr = decodeMQTTSourceState(key, value)
 		return decErr
 	})
-	return s, ok && err == nil, err
+	if err != nil {
+		return MQTTSourceState{}, false, err
+	}
+	if !ok && stable {
+		if current, idle := e.db.retentionReadGeneration(); idle && current == generation {
+			e.mqttSourceAbsentGen.Store(generation + 1)
+		}
+	}
+	return s, ok, nil
 }
 
 // ApplyMQTTSourceState materializes one externally replicated CAS decision.
@@ -166,6 +178,10 @@ func (l *ChannelLog) ApplyMQTTSourceState(ctx context.Context, expectedRevision 
 	if exactRetry {
 		return nil
 	}
+	finishMutation := l.db.beginRetentionMutation()
+	defer finishMutation()
+	l.channelEntry.mqttSourceAbsentGen.Store(0)
+	l.channelEntry.mqttActivationAbsentGen.Store(0)
 	key := mqttSourceKey(l.key)
 	batch := l.db.engine.NewBatch()
 	defer batch.Close()

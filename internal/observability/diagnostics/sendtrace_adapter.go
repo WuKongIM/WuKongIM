@@ -58,12 +58,34 @@ func (s *SendTraceSink) SendTraceDetailLimits() sendtrace.DetailLimits {
 	return sendtrace.DetailLimits{SlowThreshold: slow, MaxItemsPerBatch: maxItems}
 }
 
+var _ sendtrace.RPCReferenceValueSink = (*SendTraceSink)(nil)
+
 // RecordSendTrace maps a sendtrace event into diagnostics and records it when sampled.
 func (s *SendTraceSink) RecordSendTrace(event sendtrace.Event) {
+	if event.RPCReference != nil {
+		s.recordSendTrace(event, *event.RPCReference, true)
+		return
+	}
+	s.recordSendTrace(event, sendtrace.RPCReference{}, false)
+}
+
+// RecordSendTraceWithRPCReference maps a sendtrace event with a value-passed
+// RPCReference, avoiding heap cloning when the event is sampled out.
+func (s *SendTraceSink) RecordSendTraceWithRPCReference(event sendtrace.Event, ref sendtrace.RPCReference, hasRef bool) {
+	if event.RPCReference != nil {
+		s.recordSendTrace(event, *event.RPCReference, true)
+		return
+	}
+	s.recordSendTrace(event, ref, hasRef)
+}
+
+func (s *SendTraceSink) recordSendTrace(event sendtrace.Event, ref sendtrace.RPCReference, hasRef bool) {
 	if s != nil && s.attempts != nil {
 		switch event.Stage {
 		case sendtrace.StageChannelAppendForward:
-			s.attempts.RecordTraceRPC(event.TraceID, event.RPCReference)
+			if hasRef {
+				s.attempts.RecordTraceRPCValue(event.TraceID, ref)
+			}
 		case sendtrace.StageMessageSendDurable:
 			s.attempts.RecordTraceDurable(event.TraceID, event.Duration, event.Result)
 		}
@@ -72,7 +94,6 @@ func (s *SendTraceSink) RecordSendTrace(event sendtrace.Event) {
 		return
 	}
 	diagEvent := Event{
-		RPCReference: event.RPCReference,
 		TraceID:      event.TraceID,
 		Stage:        Stage(event.Stage),
 		At:           event.At,
@@ -108,11 +129,22 @@ func (s *SendTraceSink) RecordSendTrace(event sendtrace.Event) {
 		}
 		diagEvent.SampleReason = reason
 	}
+	if hasRef {
+		diagEvent.RPCReference = cloneValidDiagRPCReference(ref)
+	}
 	s.store.Record(diagEvent)
 	if s.metrics != nil {
 		s.metrics.RecordEvent(string(diagEvent.Stage), string(diagEvent.Result))
 		s.metrics.SetBufferUsageRatio(s.store.UsageRatio())
 	}
+}
+
+func cloneValidDiagRPCReference(ref sendtrace.RPCReference) *sendtrace.RPCReference {
+	if !ref.Valid() {
+		return nil
+	}
+	cloned := ref
+	return &cloned
 }
 
 // WithAttemptStore attaches the independently enabled fixed summary capability.

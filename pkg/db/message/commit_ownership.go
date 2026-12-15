@@ -171,6 +171,16 @@ type commitOwnership struct {
 	// singleBuf and batchSlab are returned to their pools only after finalize runs.
 	singleBuf *singleExactAppendBuf
 	batchSlab *appendBatchSlab
+	// mqttMutationFinishes releases any database-wide MQTT absence fences
+	// acquired during buildRows once the physical commit completes or aborts.
+	mqttMutationFinishes []func()
+}
+
+func (o *commitOwnership) addMQTTMutationFinish(finish func()) {
+	if o == nil || finish == nil {
+		return
+	}
+	o.mqttMutationFinishes = append(o.mqttMutationFinishes, finish)
 }
 
 func acquireCommitOwnership() *commitOwnership {
@@ -253,9 +263,11 @@ func (o *commitOwnership) buildRows(batch *engine.Batch) error {
 		if mutation.hasCheckpoint {
 			checkpoint = &mutation.checkpoint
 		}
-		if err := mutation.entry.stageCommitRows(batch, mutation.rows, checkpoint, mutation.point, mutation.proposals, mutation.entries, ^uint64(0)); err != nil {
+		finishMQTT, err := mutation.entry.stageCommitRows(batch, mutation.rows, checkpoint, mutation.point, mutation.proposals, mutation.entries, ^uint64(0))
+		if err != nil {
 			return err
 		}
+		o.addMQTTMutationFinish(finishMQTT)
 		if err := mutation.entry.stageMQTTStorageConsumption(batch, mutation.proposals); err != nil {
 			return err
 		}
@@ -291,6 +303,13 @@ func (o *commitOwnership) finalize() {
 	if !o.finalized.CompareAndSwap(false, true) {
 		return
 	}
+	for i := len(o.mqttMutationFinishes) - 1; i >= 0; i-- {
+		if o.mqttMutationFinishes[i] != nil {
+			o.mqttMutationFinishes[i]()
+		}
+	}
+	clear(o.mqttMutationFinishes)
+	o.mqttMutationFinishes = nil
 	for i := len(o.checkpointLocks) - 1; i >= 0; i-- {
 		o.checkpointLocks[i].checkpointMu.Unlock()
 	}

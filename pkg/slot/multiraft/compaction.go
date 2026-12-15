@@ -114,7 +114,17 @@ func (g *slot) compactLogAt(
 		}
 		checkpointState = append(checkpointState, state)
 	}
-	stateSnap, err := g.stateMachine.Snapshot(ctx)
+	var (
+		stateSnap Snapshot
+		prefixed  bool
+		err       error
+	)
+	if psm, ok := g.stateMachine.(PrefixSnapshotStateMachine); ok {
+		stateSnap, err = psm.SnapshotWithPrefix(ctx, slotSnapshotDataHeaderSize)
+		prefixed = true
+	} else {
+		stateSnap, err = g.stateMachine.Snapshot(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -123,7 +133,12 @@ func (g *slot) compactLogAt(
 		return err
 	}
 	confState := cloneConfState(g.storageView.memory.confState)
-	snapshotData := encodeSlotSnapshotData(stateSnap.Data, g.configAppliedIndexForSnapshot(applied))
+	var snapshotData []byte
+	if prefixed {
+		snapshotData = stampSlotSnapshotDataHeader(stateSnap.Data, g.configAppliedIndexForSnapshot(applied))
+	} else {
+		snapshotData = encodeSlotSnapshotData(stateSnap.Data, g.configAppliedIndexForSnapshot(applied))
+	}
 	snap := raftpb.Snapshot{
 		Data: snapshotData,
 		Metadata: raftpb.SnapshotMetadata{
