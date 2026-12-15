@@ -17,6 +17,7 @@ const (
 	planDeadlineReady   uint32 = 2
 
 	maxPlanDeadlineTimers = 64
+	maxPlanDeadlineCtxs   = 64
 )
 
 var closedPlanDeadlineDone = func() chan struct{} {
@@ -84,6 +85,7 @@ func (pt *planDeadlineTimer) fire() {
 type planDeadlinePool struct {
 	mu     sync.Mutex
 	timers []*planDeadlineTimer
+	ctxs   []*planDeadlineContext
 }
 
 func (p *planDeadlinePool) acquire(parent context.Context, timeout time.Duration) *planDeadlineContext {
@@ -94,15 +96,32 @@ func (p *planDeadlinePool) acquire(parent context.Context, timeout time.Duration
 	if parentDeadline, ok := parent.Deadline(); ok && parentDeadline.Before(deadline) {
 		deadline = parentDeadline
 	}
-	dc := &planDeadlineContext{
-		pool:     p,
-		parent:   parent,
-		deadline: deadline,
+	var dc *planDeadlineContext
+	if p != nil {
+		p.mu.Lock()
+		if n := len(p.ctxs); n > 0 {
+			dc = p.ctxs[n-1]
+			p.ctxs[n-1] = nil
+			p.ctxs = p.ctxs[:n-1]
+		}
+		p.mu.Unlock()
 	}
+	if dc == nil {
+		dc = &planDeadlineContext{}
+		dc.cancelFromParentFn = dc.cancelFromParent
+	}
+	dc.pool = p
+	dc.parent = parent
+	dc.deadline = deadline
+	dc.clean = false
+	dc.armedState.Store(planDeadlineUnarmed)
+	dc.doneObserved.Store(false)
 	if parent.Err() != nil {
 		dc.state.Store(planDeadlineCanceled)
 	} else if !time.Now().Before(deadline) {
 		dc.state.Store(planDeadlineExpired)
+	} else {
+		dc.state.Store(planDeadlineActive)
 	}
 	return dc
 }
@@ -124,20 +143,40 @@ func (p *planDeadlinePool) getTimer() *planDeadlineTimer {
 }
 
 func (p *planDeadlinePool) releaseTimer(pt *planDeadlineTimer) {
+	_ = p.releaseTimerAndReport(pt)
+}
+
+func (p *planDeadlinePool) releaseTimerAndReport(pt *planDeadlineTimer) bool {
 	if pt == nil {
-		return
+		return true
 	}
-	if !pt.disarm() || p == nil {
-		return
+	if !pt.disarm() {
+		return false
+	}
+	if p == nil {
+		pt.stopForClose()
+		return true
 	}
 	p.mu.Lock()
 	if len(p.timers) < maxPlanDeadlineTimers {
 		p.timers = append(p.timers, pt)
 		p.mu.Unlock()
-		return
+		return true
 	}
 	p.mu.Unlock()
 	pt.stopForClose()
+	return true
+}
+
+func (p *planDeadlinePool) putContext(dc *planDeadlineContext) {
+	if p == nil || dc == nil {
+		return
+	}
+	p.mu.Lock()
+	if len(p.ctxs) < maxPlanDeadlineCtxs {
+		p.ctxs = append(p.ctxs, dc)
+	}
+	p.mu.Unlock()
 }
 
 func (p *planDeadlinePool) drain() {
@@ -147,6 +186,8 @@ func (p *planDeadlinePool) drain() {
 	p.mu.Lock()
 	timers := p.timers
 	p.timers = nil
+	clear(p.ctxs)
+	p.ctxs = nil
 	p.mu.Unlock()
 	for _, pt := range timers {
 		pt.stopForClose()
@@ -162,11 +203,13 @@ const (
 // InstallCancelNotify wake hooks. Instances remain unpooled so retained
 // contexts stay memory-safe after cancel.
 type planDeadlineContext struct {
-	pool       *planDeadlinePool
-	parent     context.Context
-	deadline   time.Time
-	state      atomic.Uint32
-	armedState atomic.Uint32
+	pool         *planDeadlinePool
+	parent       context.Context
+	deadline     time.Time
+	clean        bool
+	state        atomic.Uint32
+	armedState   atomic.Uint32
+	doneObserved atomic.Bool
 
 	mu                 sync.Mutex
 	done               chan struct{}
@@ -215,6 +258,7 @@ func (c *planDeadlineContext) Err() error {
 }
 
 func (c *planDeadlineContext) Done() <-chan struct{} {
+	c.doneObserved.Store(true)
 	if c.state.Load() != planDeadlineActive {
 		return closedPlanDeadlineDone
 	}
@@ -502,6 +546,114 @@ func (c *planDeadlineContext) cancel() {
 		return
 	}
 	c.terminate(planDeadlineCanceled, false)
+}
+
+func (c *planDeadlineContext) markClean() {
+	if c != nil {
+		c.clean = true
+	}
+}
+
+func (c *planDeadlineContext) releaseIfClean() {
+	if c == nil {
+		return
+	}
+	if !c.clean {
+		c.cancel()
+		return
+	}
+	c.release()
+}
+
+// release cancels c and recycles it into its planDeadlinePool ONLY when c
+// completed cleanly with no Done() observation, live non-canceled parent before
+// deadline, no concurrent expiry/cancel, no remaining active notify
+// tokens/parent hooks, and clean timer disarming.
+func (c *planDeadlineContext) release() {
+	if c == nil {
+		return
+	}
+	if c.pool == nil || c.doneObserved.Load() || c.parent.Err() != nil || !time.Now().Before(c.deadline) {
+		c.terminate(planDeadlineCanceled, false)
+		return
+	}
+	if !c.state.CompareAndSwap(planDeadlineActive, planDeadlineCanceled) {
+		c.terminate(planDeadlineCanceled, false)
+		return
+	}
+	if c.armedState.Load() == planDeadlineUnarmed {
+		if c.doneObserved.Load() || c.parent.Err() != nil {
+			return
+		}
+		pool := c.pool
+		c.pool = nil
+		c.parent = nil
+		c.deadline = time.Time{}
+		c.clean = false
+		c.state.Store(planDeadlineActive)
+		pool.putContext(c)
+		return
+	}
+	c.mu.Lock()
+	pt := c.timer
+	c.timer = nil
+	stopParent := c.stopParent
+	c.stopParent = nil
+	var parentLCN planDeadlineLocalTimerNotifier
+	hadParentHook := c.parentLCNChained || c.parentLCNInFlight
+	if c.parentLCNChained {
+		parentLCN = c.parentLCN
+		c.parentLCN = nil
+		c.parentLCNDone = nil
+		c.parentLCNChained = false
+	}
+	var notifies [planDeadlineMaxNotifies]func()
+	hasNotifies := c.activeNotifies > 0
+	if hasNotifies {
+		notifies = c.notifies
+		c.notifies = [planDeadlineMaxNotifies]func(){}
+		c.activeNotifies = 0
+	}
+	c.singleToken = 0
+	c.cancelToken = 0
+	canRecycle := !c.doneObserved.Load() &&
+		c.done == nil &&
+		!c.closed &&
+		stopParent == nil &&
+		!hadParentHook &&
+		!hasNotifies &&
+		c.parent.Err() == nil &&
+		time.Now().Before(c.deadline)
+	for _, fn := range notifies {
+		if fn != nil {
+			fn()
+		}
+	}
+	if !c.closed && c.done != nil {
+		c.closed = true
+		close(c.done)
+	}
+	c.mu.Unlock()
+
+	if parentLCN != nil {
+		parentLCN.DetachLocalTimerNotify()
+	}
+	if stopParent != nil {
+		stopParent()
+	}
+	timerClean := c.pool.releaseTimerAndReport(pt)
+	if canRecycle && timerClean && !c.doneObserved.Load() && c.parent.Err() == nil {
+		pool := c.pool
+		c.pool = nil
+		c.parent = nil
+		c.deadline = time.Time{}
+		c.clean = false
+		c.parentLCN = nil
+		c.parentLCNDone = nil
+		c.armedState.Store(planDeadlineUnarmed)
+		c.state.Store(planDeadlineActive)
+		pool.putContext(c)
+	}
 }
 
 func (c *planDeadlineContext) cancelFromParent() {

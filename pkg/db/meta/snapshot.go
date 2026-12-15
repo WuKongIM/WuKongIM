@@ -133,22 +133,59 @@ func (db *MetaDB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16
 				return SlotSnapshot{}, err
 			}
 		}
+		slotBytes := int64(len(data) - slotStart)
 		if int(hashSlot) < len(db.slotSnapshotSizeHints) {
-			db.slotSnapshotSizeHints[hashSlot].Store(int64(len(data) - slotStart))
+			db.slotSnapshotSizeHints[hashSlot].Store(slotBytes)
+		}
+		if slotBytes > 0 {
+			db.recordSlotSnapshotAvgBytes(slotBytes)
 		}
 	}
 	data, stats := finishSlotSnapshotPayload(data, countPos, entryCount)
 	return SlotSnapshot{HashSlots: uint16HashSlots(normalized), Data: data, Stats: stats}, nil
 }
 
+const coldHashSlotSnapshotInitialBytes int64 = 4096
+
+func (db *MetaDB) recordSlotSnapshotAvgBytes(slotBytes int64) {
+	if db == nil || slotBytes <= 0 {
+		return
+	}
+	for {
+		prev := db.slotSnapshotAvgBytes.Load()
+		var next int64
+		if prev <= 0 {
+			next = slotBytes
+		} else {
+			next = (prev*3 + slotBytes) / 4
+			if next <= 0 {
+				next = slotBytes
+			}
+		}
+		if db.slotSnapshotAvgBytes.CompareAndSwap(prev, next) {
+			return
+		}
+	}
+}
+
 func (db *MetaDB) estimateSlotSnapshotPayloadCap(hashSlots []HashSlot) int {
 	headerAndTrailer := 4 + 2 + 2 + len(hashSlots)*2 + 8 + 4
+	fallbackAvg := db.slotSnapshotAvgBytes.Load()
+	if fallbackAvg <= 0 {
+		fallbackAvg = coldHashSlotSnapshotInitialBytes
+	}
 	var hinted int64
 	for _, hashSlot := range hashSlots {
+		var n int64
 		if int(hashSlot) < len(db.slotSnapshotSizeHints) {
-			if n := db.slotSnapshotSizeHints[hashSlot].Load(); n > 0 {
-				hinted += n
-			}
+			n = db.slotSnapshotSizeHints[hashSlot].Load()
+		}
+		if n <= 0 {
+			n = fallbackAvg
+		}
+		hinted += n
+		if hinted >= maxSlotSnapshotPreallocBytes {
+			return maxSlotSnapshotPreallocBytes
 		}
 	}
 	if hinted <= 0 {

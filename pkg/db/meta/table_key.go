@@ -87,7 +87,16 @@ func encodeKeyParts(dst []byte, parts KeyParts) ([]byte, error) {
 }
 
 func decodeKeyParts(src []byte, layout KeyLayout) (KeyParts, []byte, error) {
-	parts := make(KeyParts, 0, len(layout))
+	return decodeKeyPartsInto(src, layout, nil)
+}
+
+func decodeKeyPartsInto(src []byte, layout KeyLayout, dst KeyParts) (KeyParts, []byte, error) {
+	var parts KeyParts
+	if cap(dst) >= len(layout) {
+		parts = dst[:0]
+	} else {
+		parts = make(KeyParts, 0, len(layout))
+	}
 	rest := src
 	for _, kind := range layout {
 		switch kind {

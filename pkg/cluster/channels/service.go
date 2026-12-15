@@ -454,15 +454,20 @@ func (s *Service) Append(ctx context.Context, req ch.AppendRequest) (ch.AppendRe
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		if tc := s.appendTimeouts.acquire(ctx, 5*time.Second); tc != nil {
-			defer tc.cancel()
+		var tc *appendTimeoutContext
+		if tc = s.appendTimeouts.acquire(ctx, 5*time.Second); tc != nil {
+			defer tc.releaseIfClean()
 			ctx = tc
 		}
 		meta, err := s.resolvePreparedAppendMeta(ctx, req.ChannelID, req.ExpectedChannelEpoch, req.ExpectedLeaderEpoch, req.ExpectedRouteGeneration, req.CommitMode)
 		if err != nil {
 			return ch.AppendResult{}, err
 		}
-		return s.appendWithMeta(ctx, req, meta, true)
+		res, err := s.appendWithMeta(ctx, req, meta, true)
+		if err == nil {
+			tc.markClean()
+		}
+		return res, err
 	}
 	res, err, usedMeta, usedCache := s.appendOnce(ctx, req)
 	if err == nil || !usedCache || !retryableMetaCacheError(err) {
@@ -486,8 +491,9 @@ func (s *Service) AppendBatchInto(ctx context.Context, req ch.AppendBatchRequest
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		if tc := s.appendTimeouts.acquire(ctx, 5*time.Second); tc != nil {
-			defer tc.cancel()
+		var tc *appendTimeoutContext
+		if tc = s.appendTimeouts.acquire(ctx, 5*time.Second); tc != nil {
+			defer tc.releaseIfClean()
 			ctx = tc
 		}
 		phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelMetaResolve)
@@ -498,7 +504,11 @@ func (s *Service) AppendBatchInto(ctx context.Context, req ch.AppendBatchRequest
 		if err != nil {
 			return ch.AppendBatchResult{}, err
 		}
-		return s.appendBatchWithMetaInto(ctx, req, meta, true, dst)
+		res, err := s.appendBatchWithMetaInto(ctx, req, meta, true, dst)
+		if err == nil {
+			tc.markClean()
+		}
+		return res, err
 	}
 	res, err, usedMeta, usedCache := s.appendBatchOnceInto(ctx, req, dst)
 	if err == nil || !usedCache || !retryableMetaCacheError(err) {

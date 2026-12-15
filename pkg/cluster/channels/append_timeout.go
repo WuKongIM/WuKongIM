@@ -17,6 +17,7 @@ const (
 	appendTimeoutReady   uint32 = 2
 
 	maxAppendTimeoutTimers = 32
+	maxAppendTimeoutCtxs   = 64
 )
 
 var closedAppendTimeoutDone = func() chan struct{} {
@@ -79,6 +80,7 @@ type appendTimeoutPool struct {
 	mu     sync.Mutex
 	closed bool
 	timers []*appendTimeoutTimer
+	ctxs   []*appendTimeoutContext
 }
 
 // acquire returns an appendTimeoutContext bounding parent to timeout, or nil
@@ -94,11 +96,30 @@ func (p *appendTimeoutPool) acquire(parent context.Context, timeout time.Duratio
 	if parentDeadline, ok := parent.Deadline(); ok && !parentDeadline.After(deadline) {
 		return nil
 	}
-	return &appendTimeoutContext{
-		pool:     p,
-		parent:   parent,
-		deadline: deadline,
+	var tc *appendTimeoutContext
+	if p != nil {
+		p.mu.Lock()
+		if !p.closed {
+			if n := len(p.ctxs); n > 0 {
+				tc = p.ctxs[n-1]
+				p.ctxs[n-1] = nil
+				p.ctxs = p.ctxs[:n-1]
+			}
+		}
+		p.mu.Unlock()
 	}
+	if tc == nil {
+		tc = &appendTimeoutContext{}
+		tc.cancelFromParentFn = tc.cancelFromParent
+	}
+	tc.pool = p
+	tc.parent = parent
+	tc.deadline = deadline
+	tc.clean = false
+	tc.state.Store(appendTimeoutActive)
+	tc.armedState.Store(appendTimeoutUnarmed)
+	tc.doneObserved.Store(false)
+	return tc
 }
 
 func (p *appendTimeoutPool) getTimer() *appendTimeoutTimer {
@@ -118,20 +139,40 @@ func (p *appendTimeoutPool) getTimer() *appendTimeoutTimer {
 }
 
 func (p *appendTimeoutPool) releaseTimer(pt *appendTimeoutTimer) {
+	_ = p.releaseTimerAndReport(pt)
+}
+
+func (p *appendTimeoutPool) releaseTimerAndReport(pt *appendTimeoutTimer) bool {
 	if pt == nil {
-		return
+		return true
 	}
-	if !pt.disarm() || p == nil {
-		return
+	if !pt.disarm() {
+		return false
+	}
+	if p == nil {
+		pt.stopForClose()
+		return true
 	}
 	p.mu.Lock()
 	if !p.closed && len(p.timers) < maxAppendTimeoutTimers {
 		p.timers = append(p.timers, pt)
 		p.mu.Unlock()
-		return
+		return true
 	}
 	p.mu.Unlock()
 	pt.stopForClose()
+	return true
+}
+
+func (p *appendTimeoutPool) putContext(tc *appendTimeoutContext) {
+	if p == nil || tc == nil {
+		return
+	}
+	p.mu.Lock()
+	if !p.closed && len(p.ctxs) < maxAppendTimeoutCtxs {
+		p.ctxs = append(p.ctxs, tc)
+	}
+	p.mu.Unlock()
 }
 
 func (p *appendTimeoutPool) close() {
@@ -142,6 +183,8 @@ func (p *appendTimeoutPool) close() {
 	p.closed = true
 	timers := p.timers
 	p.timers = nil
+	clear(p.ctxs)
+	p.ctxs = nil
 	p.mu.Unlock()
 	for _, pt := range timers {
 		pt.stopForClose()
@@ -155,15 +198,25 @@ type localTimerCancelNotifyContext interface {
 	DetachLocalTimerNotify()
 }
 
+// cancelNotifyContext is the optional single-waiter cancel notification hook
+// implemented by serviceExecContext and sibling timeout/deadline contexts.
+type cancelNotifyContext interface {
+	InstallCancelNotify(notify func()) (installed bool, alreadyDone bool)
+	DetachCancelNotify()
+}
+
 // appendTimeoutContext implements context.Context with lazy Done() creation and
-// zero-allocation timer wake hooks. Instances remain unpooled so retained
-// contexts stay memory-safe after cancel.
+// zero-allocation timer wake hooks. Clean synchronous callers may recycle it via
+// release(); any Done() observation, direct cancel(), expiry/cancel race, or
+// uncleared notify hook retires the instance to GC.
 type appendTimeoutContext struct {
-	pool       *appendTimeoutPool
-	parent     context.Context
-	deadline   time.Time
-	state      atomic.Uint32
-	armedState atomic.Uint32
+	pool         *appendTimeoutPool
+	parent       context.Context
+	deadline     time.Time
+	clean        bool
+	state        atomic.Uint32
+	armedState   atomic.Uint32
+	doneObserved atomic.Bool
 
 	mu                 sync.Mutex
 	done               chan struct{}
@@ -171,6 +224,7 @@ type appendTimeoutContext struct {
 	timer              *appendTimeoutTimer
 	stopParent         func() bool
 	parentLCN          localTimerCancelNotifyContext
+	parentCN           cancelNotifyContext
 	cancelFromParentFn func()
 	notify             func()
 }
@@ -205,6 +259,7 @@ func (c *appendTimeoutContext) Err() error {
 }
 
 func (c *appendTimeoutContext) Done() <-chan struct{} {
+	c.doneObserved.Store(true)
 	if c.state.Load() != appendTimeoutActive {
 		return closedAppendTimeoutDone
 	}
@@ -288,10 +343,17 @@ func (c *appendTimeoutContext) InstallLocalTimerNotify(notify func()) (parentDon
 	c.notify = notify
 	var (
 		lcn      localTimerCancelNotifyContext
+		cn       cancelNotifyContext
 		cancelFn func()
 	)
 	if p, ok := c.parent.(localTimerCancelNotifyContext); ok {
 		lcn = p
+		if c.cancelFromParentFn == nil {
+			c.cancelFromParentFn = c.cancelFromParent
+		}
+		cancelFn = c.cancelFromParentFn
+	} else if p, ok := c.parent.(cancelNotifyContext); ok {
+		cn = p
 		if c.cancelFromParentFn == nil {
 			c.cancelFromParentFn = c.cancelFromParent
 		}
@@ -320,20 +382,45 @@ func (c *appendTimeoutContext) InstallLocalTimerNotify(notify func()) (parentDon
 			return gpDone, true, false
 		}
 	}
+	if cn != nil {
+		parentInstalled, parentAlreadyDone := cn.InstallCancelNotify(cancelFn)
+		if parentAlreadyDone {
+			c.terminate(appendTimeoutCanceled, true)
+			return nil, false, true
+		}
+		if parentInstalled {
+			c.mu.Lock()
+			if c.state.Load() != appendTimeoutActive || c.notify == nil {
+				wasDone := c.state.Load() != appendTimeoutActive
+				c.notify = nil
+				c.mu.Unlock()
+				cn.DetachCancelNotify()
+				return nil, false, wasDone
+			}
+			c.parentCN = cn
+			c.mu.Unlock()
+			return nil, true, false
+		}
+	}
 	return c.parent.Done(), true, false
 }
 
 // DetachLocalTimerNotify clears the wake callback under c.mu and detaches any
-// chained parent local-timer notifier outside c.mu so terminate cannot invoke
-// notify after DetachLocalTimerNotify returns and lock order stays acyclic.
+// chained parent notifier outside c.mu so terminate cannot invoke notify after
+// DetachLocalTimerNotify returns and lock order stays acyclic.
 func (c *appendTimeoutContext) DetachLocalTimerNotify() {
 	c.mu.Lock()
 	c.notify = nil
 	parentLCN := c.parentLCN
 	c.parentLCN = nil
+	parentCN := c.parentCN
+	c.parentCN = nil
 	c.mu.Unlock()
 	if parentLCN != nil {
 		parentLCN.DetachLocalTimerNotify()
+	}
+	if parentCN != nil {
+		parentCN.DetachCancelNotify()
 	}
 }
 
@@ -389,7 +476,107 @@ func (c *appendTimeoutContext) DetachCancelNotify() {
 }
 
 func (c *appendTimeoutContext) cancel() {
+	if c == nil {
+		return
+	}
 	c.terminate(appendTimeoutCanceled, false)
+}
+
+func (c *appendTimeoutContext) markClean() {
+	if c != nil {
+		c.clean = true
+	}
+}
+
+func (c *appendTimeoutContext) releaseIfClean() {
+	if c == nil {
+		return
+	}
+	if !c.clean {
+		c.cancel()
+		return
+	}
+	c.release()
+}
+
+// release cancels c and recycles it into its appendTimeoutPool ONLY when c
+// completed cleanly with no Done() observation, live non-canceled parent before
+// deadline, no concurrent expiry/cancel, no armed AfterFunc/notify hooks
+// remaining, and clean timer disarming.
+func (c *appendTimeoutContext) release() {
+	if c == nil {
+		return
+	}
+	if c.pool == nil || c.doneObserved.Load() || c.parent.Err() != nil || !time.Now().Before(c.deadline) {
+		c.terminate(appendTimeoutCanceled, false)
+		return
+	}
+	if !c.state.CompareAndSwap(appendTimeoutActive, appendTimeoutCanceled) {
+		c.terminate(appendTimeoutCanceled, false)
+		return
+	}
+	if c.armedState.Load() == appendTimeoutUnarmed {
+		if c.doneObserved.Load() || c.parent.Err() != nil {
+			return
+		}
+		pool := c.pool
+		c.pool = nil
+		c.parent = nil
+		c.deadline = time.Time{}
+		c.clean = false
+		c.state.Store(appendTimeoutActive)
+		pool.putContext(c)
+		return
+	}
+	c.mu.Lock()
+	pt := c.timer
+	c.timer = nil
+	stopParent := c.stopParent
+	c.stopParent = nil
+	parentLCN := c.parentLCN
+	c.parentLCN = nil
+	parentCN := c.parentCN
+	c.parentCN = nil
+	notify := c.notify
+	c.notify = nil
+	canRecycle := !c.doneObserved.Load() &&
+		c.done == nil &&
+		!c.closed &&
+		stopParent == nil &&
+		parentLCN == nil &&
+		parentCN == nil &&
+		notify == nil &&
+		c.parent.Err() == nil &&
+		time.Now().Before(c.deadline)
+	if notify != nil {
+		notify()
+	}
+	if !c.closed && c.done != nil {
+		c.closed = true
+		close(c.done)
+	}
+	c.mu.Unlock()
+
+	if parentLCN != nil {
+		parentLCN.DetachLocalTimerNotify()
+	}
+	if parentCN != nil {
+		parentCN.DetachCancelNotify()
+	}
+	if stopParent != nil {
+		stopParent()
+	}
+	timerClean := c.pool.releaseTimerAndReport(pt)
+	if canRecycle && timerClean && !c.doneObserved.Load() && c.parent.Err() == nil {
+		pool := c.pool
+		c.pool = nil
+		c.parent = nil
+		c.deadline = time.Time{}
+		c.clean = false
+		c.armedState.Store(appendTimeoutUnarmed)
+		c.state.Store(appendTimeoutActive)
+		pool.putContext(c)
+	}
 }
 
 func (c *appendTimeoutContext) cancelFromParent() {
@@ -408,6 +595,8 @@ func (c *appendTimeoutContext) terminate(next uint32, fromParent bool) {
 	c.stopParent = nil
 	parentLCN := c.parentLCN
 	c.parentLCN = nil
+	parentCN := c.parentCN
+	c.parentCN = nil
 	notify := c.notify
 	c.notify = nil
 	if notify != nil {
@@ -421,6 +610,9 @@ func (c *appendTimeoutContext) terminate(next uint32, fromParent bool) {
 
 	if !fromParent && parentLCN != nil {
 		parentLCN.DetachLocalTimerNotify()
+	}
+	if !fromParent && parentCN != nil {
+		parentCN.DetachCancelNotify()
 	}
 	if stopParent != nil {
 		stopParent()

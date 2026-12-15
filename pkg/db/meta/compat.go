@@ -1347,6 +1347,10 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 		var valBuf [32]byte
 		keyPrefix := appendSubscriberRowPrefix(keyBuf[:0], hs, channelID, channelType)
 		prefixLen := len(keyPrefix)
+		trackOverlay := !state.isLastOp
+		if trackOverlay && len(normalized) > 4 {
+			state.ensureSubscriberRowsCap(len(normalized))
+		}
 		for _, uid := range normalized {
 			key := keycodec.AppendString(keyPrefix[:prefixLen], uid)
 			key = keycodec.AppendUint16(key, subscriberPrimaryFamilyID)
@@ -1369,7 +1373,9 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 					}
 					channel.SubscriberCount++
 					result.ChangedCount++
-					state.setSubscriberRow(key, true)
+					if trackOverlay {
+						state.setSubscriberRow(key, true)
+					}
 				}
 			} else {
 				if exists && channel.SubscriberCount > 0 {
@@ -1377,7 +1383,9 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 				}
 				if exists {
 					result.ChangedCount++
-					state.setSubscriberRow(key, false)
+					if trackOverlay {
+						state.setSubscriberRow(key, false)
+					}
 				}
 				if err := batch.Delete(key); err != nil {
 					return err

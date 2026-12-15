@@ -139,27 +139,37 @@ func (r *Runtime) ClaimPresenceGeneration(ctx context.Context, req ClaimPresence
 func (r *Runtime) GetPresenceGeneration(ctx context.Context, hashSlot uint16) (PresenceGenerationSnapshot, error) {
 	ctx, cancel := presenceOperationContext(ctx)
 	defer cancel()
-	st, err := r.presenceCommittedState(ctx)
-	if err != nil {
+	service := r.raftService()
+	if service == nil {
+		return PresenceGenerationSnapshot{}, ErrNotStarted
+	}
+	if _, err := service.ReadBarrier(ctx); err != nil {
 		return PresenceGenerationSnapshot{}, err
 	}
+	r.mu.RLock()
+	sm := r.sm
+	r.mu.RUnlock()
+	if sm == nil {
+		return PresenceGenerationSnapshot{}, ErrNotStarted
+	}
+	read, status := sm.ReadPresenceGeneration(hashSlot)
 	// Each not-ready cause is named so remote owners can report it (#1097).
-	switch {
-	case st.Presence == nil:
+	switch status {
+	case fsm.PresenceReadRejectStateEmpty:
+		return PresenceGenerationSnapshot{}, PresenceRejection(PresenceRejectControllerStateEmpty)
+	case fsm.PresenceReadRejectNoPresence:
 		return PresenceGenerationSnapshot{}, PresenceRejection(PresenceRejectNoPresenceState)
-	case hashSlot >= st.Config.HashSlotCount:
+	case fsm.PresenceReadRejectHashSlotOutOfRange:
 		return PresenceGenerationSnapshot{}, PresenceRejection(PresenceRejectHashSlotOutOfRange)
-	case !st.PresenceRosterCurrent(st.Presence.OwnerSet.Owners):
+	case fsm.PresenceReadRejectRosterNotCurrent:
 		return PresenceGenerationSnapshot{}, PresenceRejection(PresenceRejectRosterNotCurrent)
 	}
-	out := PresenceGenerationSnapshot{RosterRevision: st.Presence.RosterRevision, Revision: st.Revision, OwnerSet: st.Presence.OwnerSet.Clone()}
-	for _, generation := range st.Presence.Generations {
-		if generation.Fence.HashSlot == hashSlot {
-			out.Generation = generation
-			break
-		}
-	}
-	return out, nil
+	return PresenceGenerationSnapshot{
+		RosterRevision: read.RosterRevision,
+		Revision:       read.Revision,
+		OwnerSet:       read.OwnerSet,
+		Generation:     read.Generation,
+	}, nil
 }
 
 // A quorum ReadIndex plus successful durable apply supplies a fresh committed

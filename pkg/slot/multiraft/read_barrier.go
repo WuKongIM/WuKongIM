@@ -140,6 +140,7 @@ func (b *readBarrierBatch) dropOwner() {
 		req.index = 0
 		req.key = readBarrierKey{}
 		req.batchKeys = nil
+		req.isRoundLeader = false
 		req.timing.Store(nil)
 		req.ownerBatch = nil
 		req.workerReleased.Store(false)
@@ -225,6 +226,9 @@ type readBarrierRequest struct {
 	// batchKeys names earlier callers admitted in the same control batch before
 	// this fresh ReadIndex was issued. mu guards confirmation and release.
 	batchKeys []readBarrierKey
+	// isRoundLeader marks the single request whose key was submitted to
+	// RawNode.ReadIndex for an unconfirmed quorum round. Guarded by slot.mu.
+	isRoundLeader bool
 	// timing is observation-only; the returning caller detaches it so late Raft
 	// confirmation cannot retain or mutate a finished historical group.
 	timing atomic.Pointer[readBarrierTiming]
@@ -324,6 +328,7 @@ func (r *readBarrierRequest) dropOwner() {
 	r.index = 0
 	r.key = readBarrierKey{}
 	r.batchKeys = nil
+	r.isRoundLeader = false
 	r.timing.Store(nil)
 	select {
 	case <-r.resp:
@@ -505,6 +510,11 @@ func (r *Runtime) ReadBarriers(ctx context.Context, slotIDs []SlotID) []error {
 			} else {
 				trace.DropBarrierGroup()
 			}
+		}
+		if !tracing && g.tryParkReadBarrierNextWave(req) {
+			submitted = append(submitted, i)
+			remaining++
+			continue
 		}
 		if !tracing && r.tryInlineReadBarrier(g, req, batchTx) {
 			submitted = append(submitted, i)
@@ -804,8 +814,11 @@ func (r *Runtime) tryInlineStep(g *slot, msg raftpb.Message, batchTx *batchTrans
 	g.statusRefreshedInPass = false
 	_ = g.rawNode.Step(msg)
 	requeue := false
-	if g.rawNode.HasReady() {
+	for pass := 0; pass < 2 && g.rawNode.HasReady(); pass++ {
 		_, requeue = g.processReadyWithBatch(context.Background(), r.opts.Transport, batchTx)
+		if !requeue || g.storageCountPaused {
+			break
+		}
 	}
 	if g.shouldProcess() {
 		after := g.rawNode.BasicStatus()
@@ -856,11 +869,16 @@ func (r *Runtime) readBarrier(ctx context.Context, slotID SlotID) (err error) {
 			}
 		}
 	}
-	if err := g.enqueueControl(controlAction{kind: controlReadBarrier, readBarrier: request}); err != nil {
-		request.releaseWorker()
-		return err
+	if !g.readBarrierTracing && g.tryParkReadBarrierNextWave(request) {
+		// Parked into the active next-wave queue; the in-flight ReadIndex round's
+		// completion (or next tick) flushes this wave without an extra wakeup.
+	} else {
+		if err := g.enqueueControl(controlAction{kind: controlReadBarrier, readBarrier: request}); err != nil {
+			request.releaseWorker()
+			return err
+		}
+		r.scheduler.enqueue(slotID)
 	}
-	r.scheduler.enqueue(slotID)
 	select {
 	case err := <-request.resp:
 		return err
@@ -928,9 +946,137 @@ func (r *Runtime) readBarrier(ctx context.Context, slotID SlotID) (err error) {
 	}
 }
 
+// tryParkReadBarrierNextWave parks a non-traced ReadBarrier caller onto the
+// Slot's next-wave batch while an earlier ReadIndex quorum round is already in
+// flight on the wire, preventing MsgHeartbeat amplification while preserving
+// strict linearizability (the parked wave receives a fresh ReadIndex round
+// started strictly after all parked callers arrived).
+func (g *slot) tryParkReadBarrierNextWave(request *readBarrierRequest) bool {
+	if g == nil || request == nil || g.readBarrierTracing {
+		return false
+	}
+	if request.done.Load() || request.ctx.Err() != nil {
+		return false
+	}
+	g.mu.Lock()
+	if g.admissionErrLocked() != nil || g.status.Role != RoleLeader ||
+		g.unconfirmedReadRounds <= 0 || g.unconfirmedRoundLeader == nil || g.unconfirmedRoundLeader.done.Load() {
+		g.mu.Unlock()
+		return false
+	}
+	if len(g.pendingReads)+len(g.nextReadWave) >= maxPendingReadBarriers {
+		g.mu.Unlock()
+		return false
+	}
+	if len(g.nextReadWave) == 0 {
+		g.nextReadWaveTerm = g.status.Term
+	} else if g.nextReadWaveTerm != g.status.Term {
+		g.mu.Unlock()
+		return false
+	}
+	g.nextReadWave = append(g.nextReadWave, request)
+	g.mu.Unlock()
+	return true
+}
+
+// flushNextReadWaveIfIdle pops and issues all parked next-wave callers as one
+// fresh ReadIndex round once no prior quorum round remains unconfirmed.
+func (g *slot) flushNextReadWaveIfIdle() bool {
+	g.mu.Lock()
+	if g.unconfirmedReadRounds > 0 || len(g.nextReadWave) == 0 {
+		g.mu.Unlock()
+		return false
+	}
+	wave := g.nextReadWave
+	g.nextReadWave = nil
+	g.mu.Unlock()
+	g.issueReadBarrierWave(wave)
+	return true
+}
+
+// flushNextReadWave unconditionally pops and issues any parked next-wave
+// callers as one fresh ReadIndex round (used on Tick fallback so a dropped
+// earlier heartbeat cannot stall parked callers).
+func (g *slot) flushNextReadWave() bool {
+	g.mu.Lock()
+	if len(g.nextReadWave) == 0 {
+		g.mu.Unlock()
+		return false
+	}
+	wave := g.nextReadWave
+	g.nextReadWave = nil
+	g.mu.Unlock()
+	g.issueReadBarrierWave(wave)
+	return true
+}
+
+func (g *slot) issueReadBarrierWave(wave []*readBarrierRequest) {
+	if len(wave) == 0 {
+		return
+	}
+	if len(wave) == 1 {
+		g.issueReadBarrier(wave[0])
+		return
+	}
+	var keyStack [16]readBarrierKey
+	var keys []readBarrierKey
+	if len(wave) <= len(keyStack) {
+		keys = keyStack[:0]
+	} else {
+		keys = make([]readBarrierKey, 0, min(len(wave), maxPendingReadBarriers))
+	}
+	var last *readBarrierRequest
+	for _, req := range wave {
+		if key, ok := g.admitReadBarrier(req); ok {
+			keys = append(keys, key)
+			last = req
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	g.mu.Lock()
+	if len(keys) > 1 {
+		// Copy out of stack backing if keys used keyStack.
+		last.batchKeys = append([]readBarrierKey(nil), keys[:len(keys)-1]...)
+	}
+	last.isRoundLeader = true
+	g.unconfirmedReadRounds++
+	g.unconfirmedRoundLeader = last
+	if g.readBarrierTracing {
+		at := time.Now()
+		for _, key := range keys {
+			if request := g.pendingReads[key]; request != nil {
+				request.timing.Load().mark(2, at)
+			}
+		}
+	}
+	g.mu.Unlock()
+	g.rawNode.ReadIndex(last.key[:])
+}
+
 // issueReadBarrier runs exclusively on the owning Raft worker.
 func (g *slot) issueReadBarrier(request *readBarrierRequest) {
+	// If any callers were parked in nextReadWave (e.g., behind an earlier round
+	// whose leader later canceled), fold them into this fresh quorum round.
+	g.mu.Lock()
+	var wave []*readBarrierRequest
+	if len(g.nextReadWave) > 0 {
+		wave = g.nextReadWave
+		g.nextReadWave = nil
+	}
+	g.mu.Unlock()
+	if len(wave) > 0 {
+		wave = append(wave, request)
+		g.issueReadBarrierWave(wave)
+		return
+	}
 	if _, ok := g.admitReadBarrier(request); ok {
+		g.mu.Lock()
+		request.isRoundLeader = true
+		g.unconfirmedReadRounds++
+		g.unconfirmedRoundLeader = request
+		g.mu.Unlock()
 		if g.readBarrierTracing {
 			if timing := request.timing.Load(); timing != nil {
 				timing.mark(2, time.Now())
@@ -941,15 +1087,30 @@ func (g *slot) issueReadBarrier(request *readBarrierRequest) {
 }
 
 // issueReadBarrierBatch shares one new quorum round only among contiguous
-// controls already taken by this worker. Later arrivals require a new ReadIndex;
-// every caller still owns its cancellation and one of the 256 pending positions.
+// controls already taken by this worker (plus any parked nextReadWave callers).
+// Later arrivals require a new ReadIndex; every caller still owns its
+// cancellation and one of the 256 pending positions.
 func (g *slot) issueReadBarrierBatch(controls []controlAction) {
 	if len(controls) == 1 {
 		g.issueReadBarrier(controls[0].readBarrier)
 		return
 	}
-	keys := make([]readBarrierKey, 0, min(len(controls), maxPendingReadBarriers))
+	g.mu.Lock()
+	var wave []*readBarrierRequest
+	if len(g.nextReadWave) > 0 {
+		wave = g.nextReadWave
+		g.nextReadWave = nil
+	}
+	g.mu.Unlock()
+	total := len(wave) + len(controls)
+	keys := make([]readBarrierKey, 0, min(total, maxPendingReadBarriers))
 	var last *readBarrierRequest
+	for _, req := range wave {
+		if key, ok := g.admitReadBarrier(req); ok {
+			keys = append(keys, key)
+			last = req
+		}
+	}
 	for _, action := range controls {
 		if key, ok := g.admitReadBarrier(action.readBarrier); ok {
 			keys = append(keys, key)
@@ -963,6 +1124,9 @@ func (g *slot) issueReadBarrierBatch(controls []controlAction) {
 	if len(keys) > 1 {
 		last.batchKeys = keys[:len(keys)-1]
 	}
+	last.isRoundLeader = true
+	g.unconfirmedReadRounds++
+	g.unconfirmedRoundLeader = last
 	if g.readBarrierTracing {
 		at := time.Now()
 		for _, key := range keys {
@@ -1026,7 +1190,7 @@ func (g *slot) admitReadBarrier(request *readBarrierRequest) (readBarrierKey, bo
 		request.releaseWorker()
 		return readBarrierKey{}, false
 	}
-	if len(g.pendingReads) >= maxPendingReadBarriers || g.readSequence == ^uint64(0) {
+	if len(g.pendingReads)+len(g.nextReadWave) >= maxPendingReadBarriers || g.readSequence == ^uint64(0) {
 		g.mu.Unlock()
 		request.finish(ErrSlotBusy)
 		request.releaseWorker()
@@ -1062,6 +1226,15 @@ func (g *slot) acceptReadStates(states []raft.ReadState) {
 					request.timing.Load().mark(5, at)
 				}
 			}
+			if request.isRoundLeader {
+				request.isRoundLeader = false
+				if g.unconfirmedReadRounds > 0 {
+					g.unconfirmedReadRounds--
+				}
+				if g.unconfirmedRoundLeader == request {
+					g.unconfirmedRoundLeader = nil
+				}
+			}
 			request.index = state.Index
 			for _, key := range request.batchKeys {
 				if sibling := g.pendingReads[key]; sibling != nil {
@@ -1082,6 +1255,15 @@ func (g *slot) acceptReadStates(states []raft.ReadState) {
 func (g *slot) completeReadBarriersLocked() {
 	for key, request := range g.pendingReads {
 		if g.status.Role != RoleLeader || request.term != g.status.Term {
+			if request.isRoundLeader {
+				request.isRoundLeader = false
+				if g.unconfirmedReadRounds > 0 {
+					g.unconfirmedReadRounds--
+				}
+				if g.unconfirmedRoundLeader == request {
+					g.unconfirmedRoundLeader = nil
+				}
+			}
 			request.finish(ErrNotLeader)
 			delete(g.pendingReads, key)
 			request.releaseWorker()
@@ -1096,13 +1278,34 @@ func (g *slot) completeReadBarriersLocked() {
 			request.releaseWorker()
 		}
 	}
+	if len(g.nextReadWave) > 0 && (g.status.Role != RoleLeader || g.status.Term != g.nextReadWaveTerm) {
+		g.failNextReadWaveLocked(ErrNotLeader)
+	}
+}
+func (g *slot) failNextReadWaveLocked(err error) {
+	if len(g.nextReadWave) == 0 {
+		return
+	}
+	wave := g.nextReadWave
+	g.nextReadWave = nil
+	for _, request := range wave {
+		if request == nil {
+			continue
+		}
+		request.finish(err)
+		request.releaseWorker()
+	}
 }
 func (g *slot) failReadBarriersLocked(err error) {
+	g.unconfirmedReadRounds = 0
+	g.unconfirmedRoundLeader = nil
 	for key, request := range g.pendingReads {
+		request.isRoundLeader = false
 		request.finish(err)
 		delete(g.pendingReads, key)
 		request.releaseWorker()
 	}
+	g.failNextReadWaveLocked(err)
 }
 
 // failUnconfirmedReadCallersLocked releases callers after a transient Ready
@@ -1115,4 +1318,5 @@ func (g *slot) failUnconfirmedReadCallersLocked(err error) {
 			request.releaseWorker()
 		}
 	}
+	g.failNextReadWaveLocked(err)
 }

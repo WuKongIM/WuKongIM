@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"math"
 	"strconv"
 	"strings"
@@ -355,7 +356,13 @@ const (
 	spDecoderPoolMaxStrBuf  = 64 << 10
 	spDecoderPoolMaxPatches = 256
 	spDecoderPoolMaxSpans   = 64
+	spDecoderMaxDedup       = 16
 )
+
+type spDedupSpan struct {
+	start int
+	end   int
+}
 
 type spJSONDecoder struct {
 	raw        []byte
@@ -363,6 +370,8 @@ type spJSONDecoder struct {
 	strBuf     []byte
 	patches    []spStringPatch
 	groupSpans []spSliceSpan
+	dedup      [spDecoderMaxDedup]spDedupSpan
+	dedupLen   int
 	keyScratch [64]byte
 }
 
@@ -383,6 +392,7 @@ func borrowSPJSONDecoder(raw []byte) *spJSONDecoder {
 	d.strBuf = d.strBuf[:0]
 	d.patches = d.patches[:0]
 	d.groupSpans = d.groupSpans[:0]
+	d.dedupLen = 0
 	return d
 }
 
@@ -463,6 +473,23 @@ func (d *spJSONDecoder) readKeySlice() ([]byte, error) {
 	return nil, metadb.ErrInvalidArgument
 }
 
+func (d *spJSONDecoder) internArenaBytes(val []byte) (int, int) {
+	for i := 0; i < d.dedupLen; i++ {
+		sp := d.dedup[i]
+		if sp.end-sp.start == len(val) && bytes.Equal(d.strBuf[sp.start:sp.end], val) {
+			return sp.start, sp.end
+		}
+	}
+	off := len(d.strBuf)
+	d.strBuf = append(d.strBuf, val...)
+	end := len(d.strBuf)
+	if d.dedupLen < len(d.dedup) {
+		d.dedup[d.dedupLen] = spDedupSpan{start: off, end: end}
+		d.dedupLen++
+	}
+	return off, end
+}
+
 // readArenaString decodes a JSON string into d.strBuf and records a patch,
 // or assigns an interned constant directly when matched.
 func (d *spJSONDecoder) readArenaString(groupIdx, itemIdx int, field spStringField, interned *string) error {
@@ -489,14 +516,13 @@ func (d *spJSONDecoder) readArenaString(groupIdx, itemIdx int, field spStringFie
 					return nil
 				}
 			}
-			off := len(d.strBuf)
-			d.strBuf = append(d.strBuf, val...)
+			off, end := d.internArenaBytes(val)
 			d.patches = append(d.patches, spStringPatch{
 				groupIdx: groupIdx,
 				itemIdx:  itemIdx,
 				field:    field,
 				start:    off,
-				end:      len(d.strBuf),
+				end:      end,
 			})
 			return nil
 		}
@@ -508,12 +534,32 @@ func (d *spJSONDecoder) readArenaString(groupIdx, itemIdx int, field spStringFie
 			}
 			d.strBuf = buf
 			if len(d.strBuf) > off {
+				val := d.strBuf[off:]
+				matched := false
+				var mStart, mEnd int
+				for i := 0; i < d.dedupLen; i++ {
+					sp := d.dedup[i]
+					if sp.end-sp.start == len(val) && bytes.Equal(d.strBuf[sp.start:sp.end], val) {
+						matched = true
+						mStart, mEnd = sp.start, sp.end
+						break
+					}
+				}
+				if matched {
+					d.strBuf = d.strBuf[:off]
+				} else {
+					mStart, mEnd = off, len(d.strBuf)
+					if d.dedupLen < len(d.dedup) {
+						d.dedup[d.dedupLen] = spDedupSpan{start: mStart, end: mEnd}
+						d.dedupLen++
+					}
+				}
 				d.patches = append(d.patches, spStringPatch{
 					groupIdx: groupIdx,
 					itemIdx:  itemIdx,
 					field:    field,
-					start:    off,
-					end:      len(d.strBuf),
+					start:    mStart,
+					end:      mEnd,
 				})
 			}
 			return nil
@@ -961,12 +1007,20 @@ func decodeSendPermissionRequestJSON(raw []byte, out *sendPermissionRequest) err
 }
 
 func decodeSendPermissionRequestJSONInto(raw []byte, out *sendPermissionRequest, groupsDst []sendPermissionGroup, readsDst []sendPermissionRead) ([]sendPermissionGroup, []sendPermissionRead, error) {
-	*out = sendPermissionRequest{}
 	if len(raw) > sendPermissionMaxBytes {
+		*out = sendPermissionRequest{}
 		return groupsDst, readsDst, metadb.ErrInvalidArgument
 	}
 	d := borrowSPJSONDecoder(raw)
 	defer releaseSPJSONDecoder(d)
+	return decodeSendPermissionRequestJSONIntoWithDecoder(d, raw, out, groupsDst, readsDst)
+}
+
+func decodeSendPermissionRequestJSONIntoWithDecoder(d *spJSONDecoder, raw []byte, out *sendPermissionRequest, groupsDst []sendPermissionGroup, readsDst []sendPermissionRead) ([]sendPermissionGroup, []sendPermissionRead, error) {
+	*out = sendPermissionRequest{}
+	if len(raw) > sendPermissionMaxBytes {
+		return groupsDst, readsDst, metadb.ErrInvalidArgument
+	}
 	allReads := readsDst[:0]
 	if groupsDst != nil {
 		out.Groups = groupsDst[:0]

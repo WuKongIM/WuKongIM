@@ -1282,6 +1282,10 @@ func controllerApplyGap(commitIndex, appliedIndex uint64) uint64 {
 	return commitIndex - appliedIndex
 }
 
+func (o controlSnapshotMetricsObserver) ReadOnlyControlSnapshotObserver() bool {
+	return true
+}
+
 func (o controlSnapshotMetricsObserver) ObserveControlSnapshot(snapshot control.Snapshot) {
 	if o.metrics == nil {
 		return
@@ -2422,6 +2426,19 @@ func (o multiControllerRaftObserver) SetApplyState(commitIndex, appliedIndex uin
 			applyObserver.SetApplyState(commitIndex, appliedIndex)
 		}
 	}
+}
+
+func (o multiControlSnapshotObserver) ReadOnlyControlSnapshotObserver() bool {
+	for _, observer := range o {
+		if observer == nil {
+			continue
+		}
+		ro, ok := observer.(interface{ ReadOnlyControlSnapshotObserver() bool })
+		if !ok || !ro.ReadOnlyControlSnapshotObserver() {
+			return false
+		}
+	}
+	return true
 }
 
 func (o multiControlSnapshotObserver) ObserveControlSnapshot(snapshot control.Snapshot) {
