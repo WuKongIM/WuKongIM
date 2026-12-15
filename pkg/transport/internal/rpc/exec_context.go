@@ -16,6 +16,7 @@ const (
 	execFlagHasDeadline uint8 = 1 << iota
 	execFlagDeadlineFromParent
 	execFlagWatchOwnerService
+	execFlagRecyclable
 
 	serviceExecShardCount   = 8
 	maxServiceExecTimerPool = 64
@@ -252,7 +253,7 @@ func (s *Service) acquireExecContext(parent, serviceCtx context.Context, timeout
 	c.parent = parent
 	c.deadline = deadline
 	c.owner = s
-	c.flags = flags
+	c.flags = flags | execFlagRecyclable
 	c.armed.Store(nil)
 	c.state.Store(execContextActive)
 	return c
@@ -353,17 +354,20 @@ func newServiceExecContextWithOwner(parent, serviceCtx context.Context, owner *S
 			customServiceCtx = serviceCtx
 		}
 	}
-	c := &serviceExecContext{
-		parent:   parent,
-		deadline: deadline,
-		owner:    owner,
-		flags:    flags,
+	pe := &pooledExecContext{
+		ctx: serviceExecContext{
+			parent:   parent,
+			deadline: deadline,
+			owner:    owner,
+			flags:    flags,
+		},
 	}
+	c := &pe.ctx
+	c.pooled = pe
+	pe.inlineArmed.ownerCtx = c
 	if customServiceCtx != nil {
-		c.armed.Store(&serviceExecArmed{
-			ownerCtx:         c,
-			customServiceCtx: customServiceCtx,
-		})
+		pe.inlineArmed.customServiceCtx = customServiceCtx
+		c.armed.Store(&pe.inlineArmed)
 	}
 	return c
 }
@@ -572,7 +576,7 @@ func (c *serviceExecContext) finishWithPanic(panicked bool) {
 	if !c.state.CompareAndSwap(execContextActive, execContextCanceled) {
 		return
 	}
-	canRecycle := !panicked && c.pooled != nil && c.owner != nil
+	canRecycle := !panicked && c.flags&execFlagRecyclable != 0 && c.pooled != nil && c.owner != nil
 	arm := c.armed.Load()
 	if arm == nil {
 		if canRecycle {

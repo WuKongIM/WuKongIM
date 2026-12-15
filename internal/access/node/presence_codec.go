@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/WuKongIM/WuKongIM/internal/usecase/presence"
 )
@@ -780,6 +781,8 @@ func decodePresenceEndpointsByTargetsResultsWithGroupsInto(
 			if len(rawDevice) > 0 {
 				if route.UID != "" && bytesEqualString(rawDevice, route.UID) {
 					route.DeviceID = route.UID
+				} else if interned, ok := internPresenceDeviceID(rawDevice); ok {
+					route.DeviceID = interned
 				} else {
 					matchedSpan := false
 					buf := scratch.arena
@@ -850,6 +853,33 @@ func decodePresenceEndpointsByTargetsResultsWithGroupsInto(
 		}
 	}
 	return results, routes, nil
+}
+
+const (
+	presenceDeviceInternSlots    = 4096
+	presenceDeviceInternMaxBytes = 64
+)
+
+// presenceDeviceInternTable is a bounded, lock-free, direct-mapped cache of
+// immutable DeviceID strings decoded from presence endpoint lookup replies.
+var presenceDeviceInternTable [presenceDeviceInternSlots]atomic.Pointer[string]
+
+func internPresenceDeviceID(raw []byte) (string, bool) {
+	if len(raw) == 0 || len(raw) > presenceDeviceInternMaxBytes {
+		return "", false
+	}
+	var h uint64 = 14695981039346656037
+	for _, b := range raw {
+		h ^= uint64(b)
+		h *= 1099511628211
+	}
+	slot := &presenceDeviceInternTable[h&(presenceDeviceInternSlots-1)]
+	if p := slot.Load(); p != nil && bytesEqualString(raw, *p) {
+		return *p, true
+	}
+	s := string(raw)
+	slot.Store(&s)
+	return s, true
 }
 
 func encodePresenceEndpointsByTargetsResponseBinary(results []presenceRPCEndpointLookupResult) ([]byte, error) {

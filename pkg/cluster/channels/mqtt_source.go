@@ -19,6 +19,14 @@ type FreshChannelMetaSource interface {
 	ResolveChannelMetaFresh(context.Context, ch.ChannelID) (ch.Meta, error)
 }
 
+// RawFreshRuntimeMetaSource is an optional read-only extension implemented by
+// SlotMetaSource so prepared append resolution can still run the full fresh
+// Slot quorum/apply barrier while reusing immutable projected ChannelKey and
+// Replicas/ISR slices when every field matches the warm append cache.
+type RawFreshRuntimeMetaSource interface {
+	ReadRuntimeMetaFreshReadOnly(context.Context, ch.ChannelID) (metadb.ChannelRuntimeMeta, error)
+}
+
 // RuntimeMetaFreshReader supplies the stronger Slot point-read contract.
 type RuntimeMetaFreshReader interface {
 	GetChannelRuntimeMetaFresh(context.Context, string, int64) (metadb.ChannelRuntimeMeta, error)
@@ -31,13 +39,15 @@ type RuntimeMetaFreshReadOnlyReader interface {
 	GetChannelRuntimeMetaFreshReadOnly(context.Context, string, int64) (metadb.ChannelRuntimeMeta, error)
 }
 
-// ResolveChannelMetaFresh preserves exact identity without create-if-missing.
-func (s *SlotMetaSource) ResolveChannelMetaFresh(ctx context.Context, id ch.ChannelID) (ch.Meta, error) {
+// ReadRuntimeMetaFreshReadOnly performs the same fresh Slot quorum/apply read
+// and identity validation as ResolveChannelMetaFresh, returning the raw
+// metadata with read-only borrowed Replicas/ISR slices before projection.
+func (s *SlotMetaSource) ReadRuntimeMetaFreshReadOnly(ctx context.Context, id ch.ChannelID) (metadb.ChannelRuntimeMeta, error) {
 	if err := ctxErr(ctx); err != nil {
-		return ch.Meta{}, err
+		return metadb.ChannelRuntimeMeta{}, err
 	}
 	if s == nil {
-		return ch.Meta{}, ch.ErrInvalidConfig
+		return metadb.ChannelRuntimeMeta{}, ch.ErrInvalidConfig
 	}
 	var (
 		meta metadb.ChannelRuntimeMeta
@@ -48,16 +58,25 @@ func (s *SlotMetaSource) ResolveChannelMetaFresh(ctx context.Context, id ch.Chan
 	} else if reader, ok := s.reader.(RuntimeMetaFreshReader); ok {
 		meta, err = reader.GetChannelRuntimeMetaFresh(ctx, id.ID, int64(id.Type))
 	} else {
-		return ch.Meta{}, ch.ErrInvalidConfig
+		return metadb.ChannelRuntimeMeta{}, ch.ErrInvalidConfig
 	}
 	if errors.Is(err, metadb.ErrNotFound) {
-		return ch.Meta{}, ch.ErrChannelNotFound
+		return metadb.ChannelRuntimeMeta{}, ch.ErrChannelNotFound
 	}
 	if err != nil {
-		return ch.Meta{}, err
+		return metadb.ChannelRuntimeMeta{}, err
 	}
 	if meta.ChannelID != id.ID || meta.ChannelType != int64(id.Type) {
-		return ch.Meta{}, ch.ErrStaleMeta
+		return metadb.ChannelRuntimeMeta{}, ch.ErrStaleMeta
+	}
+	return meta, nil
+}
+
+// ResolveChannelMetaFresh preserves exact identity without create-if-missing.
+func (s *SlotMetaSource) ResolveChannelMetaFresh(ctx context.Context, id ch.ChannelID) (ch.Meta, error) {
+	meta, err := s.ReadRuntimeMetaFreshReadOnly(ctx, id)
+	if err != nil {
+		return ch.Meta{}, err
 	}
 	return projectRuntimeMeta(meta), nil
 }

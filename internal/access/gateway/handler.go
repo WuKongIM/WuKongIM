@@ -175,14 +175,50 @@ func (h *Handler) IsPlannedShutdown() bool {
 	return h != nil && h.plannedShutdown.Load()
 }
 
-// defaultTraceIDGenerator returns a random trace id with a monotonic time fallback.
-func defaultTraceIDGenerator() string {
-	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err == nil {
-		return hex.EncodeToString(buf[:])
+const (
+	traceIDRawBytes      = 16
+	traceIDHexBytes      = traceIDRawBytes * 2
+	traceIDBatchCount    = 16
+	traceIDBatchRawBytes = traceIDRawBytes * traceIDBatchCount
+	traceIDBatchHexBytes = traceIDHexBytes * traceIDBatchCount
+)
+
+var (
+	traceIDRandRead    = rand.Read
+	defaultTraceIDPool = sync.Pool{New: func() any { return &traceIDBatchGenerator{} }}
+)
+
+// traceIDBatchGenerator amortizes crypto/rand syscalls and 32-byte hex string
+// allocations across a 16-ID (512-byte) immutable string slab.
+type traceIDBatchGenerator struct {
+	slab string
+	pos  int
+}
+
+func (g *traceIDBatchGenerator) next() string {
+	if g.pos+traceIDHexBytes <= len(g.slab) {
+		id := g.slab[g.pos : g.pos+traceIDHexBytes]
+		g.pos += traceIDHexBytes
+		return id
+	}
+	var raw [traceIDBatchRawBytes]byte
+	if _, err := traceIDRandRead(raw[:]); err == nil {
+		var hexBuf [traceIDBatchHexBytes]byte
+		hex.Encode(hexBuf[:], raw[:])
+		g.slab = string(hexBuf[:])
+		g.pos = traceIDHexBytes
+		return g.slab[:traceIDHexBytes]
 	}
 	next := atomic.AddUint64(&fallbackTraceIDCounter, 1)
 	return strconv.FormatInt(time.Now().UnixNano(), 36) + "-" + strconv.FormatUint(next, 36)
+}
+
+// defaultTraceIDGenerator returns a random trace id with a monotonic time fallback.
+func defaultTraceIDGenerator() string {
+	g := defaultTraceIDPool.Get().(*traceIDBatchGenerator)
+	id := g.next()
+	defaultTraceIDPool.Put(g)
+	return id
 }
 
 func (h *Handler) OnListenerError(listener string, err error) {

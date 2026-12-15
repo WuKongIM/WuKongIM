@@ -986,6 +986,27 @@ func (n *Node) ResolveChannelAppendAuthority(ctx context.Context, id channelrunt
 	return n.channels.ResolveAppendAuthority(ctx, id)
 }
 
+// ResolveChannelAppendAuthorityReadOnly resolves the Channel append authority
+// while allowing warm cache hits to borrow immutable Replicas/ISR slices
+// without cloning. Callers must treat returned slices as strictly read-only.
+func (n *Node) ResolveChannelAppendAuthorityReadOnly(ctx context.Context, id channelruntime.ChannelID) (channelruntime.Meta, error) {
+	if err := ctxErr(ctx); err != nil {
+		return channelruntime.Meta{}, err
+	}
+	if err := n.ensureForeground(); err != nil {
+		return channelruntime.Meta{}, err
+	}
+	if n.channels == nil {
+		return channelruntime.Meta{}, ErrNotStarted
+	}
+	if ro, ok := n.channels.(interface {
+		ResolveAppendAuthorityReadOnly(context.Context, channelruntime.ChannelID) (channelruntime.Meta, error)
+	}); ok {
+		return ro.ResolveAppendAuthorityReadOnly(ctx, id)
+	}
+	return n.channels.ResolveAppendAuthority(ctx, id)
+}
+
 // InvalidateChannelAppendAuthority conditionally removes one failed cached
 // authority version so the next bounded router attempt resolves fresh metadata.
 func (n *Node) InvalidateChannelAppendAuthority(id channelruntime.ChannelID, leader uint64, epoch uint64, leaderEpoch uint64, routeGeneration uint64) {

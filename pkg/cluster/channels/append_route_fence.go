@@ -17,13 +17,29 @@ func (s *Service) resolvePreparedAppendMeta(ctx context.Context, id ch.ChannelID
 		(mode != 0 && mode != ch.CommitModeQuorum) {
 		return ch.Meta{}, ch.ErrInvalidConfig
 	}
-	reader, ok := s.metaSource.(FreshChannelMetaSource)
-	if !ok {
-		return ch.Meta{}, ch.ErrInvalidConfig
-	}
-	meta, err := reader.ResolveChannelMetaFresh(ctx, id)
-	if err != nil {
-		return ch.Meta{}, err
+	var (
+		meta ch.Meta
+		err  error
+	)
+	if rawReader, ok := s.metaSource.(RawFreshRuntimeMetaSource); ok {
+		raw, rawErr := rawReader.ReadRuntimeMetaFreshReadOnly(ctx, id)
+		if rawErr != nil {
+			return ch.Meta{}, rawErr
+		}
+		if cached, hit := s.metaCache.getReadOnly(id); hit && cachedMetaMatchesRuntimeMeta(cached, raw) {
+			meta = cached
+		} else {
+			meta = projectRuntimeMeta(raw)
+		}
+	} else {
+		reader, ok := s.metaSource.(FreshChannelMetaSource)
+		if !ok {
+			return ch.Meta{}, ch.ErrInvalidConfig
+		}
+		meta, err = reader.ResolveChannelMetaFresh(ctx, id)
+		if err != nil {
+			return ch.Meta{}, err
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return ch.Meta{}, err

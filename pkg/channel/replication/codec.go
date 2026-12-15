@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
@@ -948,12 +949,90 @@ func (c *exchangeCursor) fixed32() ([32]byte, bool) {
 	return value, true
 }
 
+const (
+	exchangeChannelKeyInternSlots    = 4096
+	exchangeChannelKeyInternMaxBytes = 128
+)
+
+// exchangeChannelKeyInternTable is a bounded, lock-free, direct-mapped cache of
+// immutable ChannelKey strings decoded from quorum exchange requests/replies.
+var exchangeChannelKeyInternTable [exchangeChannelKeyInternSlots]atomic.Pointer[ch.ChannelKey]
+
+func internExchangeChannelKey(raw []byte) (ch.ChannelKey, bool) {
+	if len(raw) == 0 || len(raw) > exchangeChannelKeyInternMaxBytes {
+		return "", false
+	}
+	var h uint64 = 14695981039346656037
+	for _, b := range raw {
+		h ^= uint64(b)
+		h *= 1099511628211
+	}
+	slot := &exchangeChannelKeyInternTable[h&(exchangeChannelKeyInternSlots-1)]
+	if p := slot.Load(); p != nil && bytesEqualString(raw, string(*p)) {
+		return *p, true
+	}
+	k := ch.ChannelKey(raw)
+	slot.Store(&k)
+	return k, true
+}
+
+func bytesEqualString(b []byte, s string) bool {
+	if len(b) != len(s) {
+		return false
+	}
+	for i := range b {
+		if b[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *exchangeCursor) decodeChannelIdentityInto(key *ch.ChannelKey, id *ch.ChannelID) bool {
-	okKey := c.channelKeyInto(key)
-	okID := c.stringInto(&id.ID)
+	keyStart, keyEnd, okKey := c.bytesViewSpan()
+	idStart, idEnd, okID := c.bytesViewSpan()
 	typeValue, okType := c.byte()
+	if !okKey || !okID || !okType {
+		return false
+	}
 	id.Type = typeValue
-	return okKey && okID && okType
+	rawKey := c.data[keyStart:keyEnd]
+	rawID := c.data[idStart:idEnd]
+	if len(rawKey) == 0 {
+		*key = ""
+	} else if interned, ok := internExchangeChannelKey(rawKey); ok {
+		*key = interned
+		if len(rawID) == 0 {
+			id.ID = ""
+		} else if len(rawID) <= len(interned) && bytesEqualString(rawID, string(interned[len(interned)-len(rawID):])) {
+			id.ID = string(interned[len(interned)-len(rawID):])
+		} else {
+			c.scratch.strPatches = append(c.scratch.strPatches, codecStringPatch{dst: &id.ID, start: idStart, end: idEnd})
+			c.totalStrBytes += len(rawID)
+		}
+		return true
+	} else {
+		c.scratch.strPatches = append(c.scratch.strPatches, codecStringPatch{dstKey: key, start: keyStart, end: keyEnd})
+		c.totalStrBytes += len(rawKey)
+	}
+	if len(rawID) == 0 {
+		id.ID = ""
+	} else {
+		c.scratch.strPatches = append(c.scratch.strPatches, codecStringPatch{dst: &id.ID, start: idStart, end: idEnd})
+		c.totalStrBytes += len(rawID)
+	}
+	return true
+}
+
+func (c *exchangeCursor) bytesViewSpan() (int, int, bool) {
+	count, ok := c.count(MaxExchangeBatchBytes)
+	if !ok || count > len(c.data)-c.offset {
+		return 0, 0, false
+	}
+	start := c.offset
+	end := start + count
+	c.offset = end
+	return start, end, true
 }
 
 func (c *exchangeCursor) decodeReplicateRequestInto(req *ReplicateRequest) bool {

@@ -366,66 +366,84 @@ func (c *Client) ForwardSendOne(ctx context.Context, target channelappend.Author
 		capture      *rpctrace.TerminalCapture
 		captureScope rpctrace.TerminalCaptureScope
 		traceStarted time.Time
-		callClean    bool
+		tracing      = sendtrace.Enabled() && item.Command.TraceID != ""
 	)
-	if sendtrace.Enabled() && item.Command.TraceID != "" {
+	if tracing {
 		ctx, capture, captureScope = rpctrace.AcquireTerminalCapture(ctx)
 		traceStarted = time.Now()
-		defer func() {
-			identity := capture.Snapshot()
-			if callClean {
-				captureScope.Release()
-			}
-			cmd := item.Command
-			ref, hasRef := sendtrace.RPCReferenceValueForTerminal(identity)
-			result := sendtrace.ResultOK
-			switch err := out.Err; {
-			case errors.Is(err, context.Canceled):
-				result = sendtrace.ResultCanceled
-			case errors.Is(err, context.DeadlineExceeded):
-				result = sendtrace.ResultTimeout
-			case err != nil:
-				result = sendtrace.ResultError
-			case out.Result.Reason != channelappend.ReasonSuccess:
-				result = sendtrace.ResultError
-			}
-			sendtrace.RecordWithRPCReference(sendtrace.Event{Stage: sendtrace.StageChannelAppendForward,
-				TraceID: cmd.TraceID, ClientMsgNo: cmd.ClientMsgNo, NodeID: cmd.SenderNodeID,
-				PeerNodeID: target.LeaderNodeID, Duration: time.Since(traceStarted), Result: result}, ref, hasRef)
-		}()
 	}
-	var resp channelAppendResponse
-	var respResultsBuf [1]channelappend.SendBatchItemResult
+	res, callClean := c.forwardSendOneCall(ctx, target.LeaderNodeID, req, magic, est)
+	if tracing {
+		identity := capture.Snapshot()
+		if callClean {
+			captureScope.Release()
+		}
+		recordForwardSendOneTrace(item.Command, target.LeaderNodeID, traceStarted, identity, res)
+	}
+	return res
+}
+
+func (c *Client) forwardSendOneCall(ctx context.Context, leaderNodeID uint64, req channelAppendRequest, magic [5]byte, est int) (channelappend.SendBatchItemResult, bool) {
+	var (
+		resp           channelAppendResponse
+		respResultsBuf [1]channelappend.SendBatchItemResult
+		err            error
+		callClean      bool
+	)
 	if ownedNode, ok := c.node.(ownedBufferRPCNode); ok {
 		rb, dst := transport.AcquireRPCRequestBuffer(est)
 		frame := appendChannelAppendRequestWithMagic(dst, req, magic)
 		reqBuf := rb.Finalize(frame)
-		respBuf, callErr := ownedNode.CallRPCOwnedBuffer(ctx, target.LeaderNodeID, ChannelAppendRPCServiceID, reqBuf)
+		respBuf, callErr := ownedNode.CallRPCOwnedBuffer(ctx, leaderNodeID, ChannelAppendRPCServiceID, reqBuf)
 		if callErr != nil {
-			return channelappend.SendBatchItemResult{Err: channelAppendRPCError(callErr)}
+			return channelappend.SendBatchItemResult{Err: channelAppendRPCError(callErr)}, false
 		}
 		callClean = true
 		resp, err = decodeChannelAppendResponseInto(respBuf.Bytes(), respResultsBuf[:0])
 		respBuf.Release()
 	} else {
 		body := appendChannelAppendRequestWithMagic(make([]byte, 0, est), req, magic)
-		respBody, callErr := c.node.CallRPC(ctx, target.LeaderNodeID, ChannelAppendRPCServiceID, body)
+		respBody, callErr := c.node.CallRPC(ctx, leaderNodeID, ChannelAppendRPCServiceID, body)
 		if callErr != nil {
-			return channelappend.SendBatchItemResult{Err: channelAppendRPCError(callErr)}
+			return channelappend.SendBatchItemResult{Err: channelAppendRPCError(callErr)}, false
 		}
 		callClean = true
 		resp, err = decodeChannelAppendResponseInto(respBody, respResultsBuf[:0])
 	}
 	if err != nil {
-		return channelappend.SendBatchItemResult{Err: err}
+		return channelappend.SendBatchItemResult{Err: err}, callClean
 	}
 	if err := channelAppendErrorForStatus(resp.Status); err != nil {
-		return channelappend.SendBatchItemResult{Err: err}
+		return channelappend.SendBatchItemResult{Err: err}, callClean
 	}
 	if len(resp.Results) != 1 {
-		return channelappend.SendBatchItemResult{Err: channelappend.ErrAppendResultMissing}
+		return channelappend.SendBatchItemResult{Err: channelappend.ErrAppendResultMissing}, callClean
 	}
-	return resp.Results[0]
+	return resp.Results[0], callClean
+}
+
+func recordForwardSendOneTrace(cmd channelappend.SendCommand, peerNodeID uint64, traceStarted time.Time, identity rpctrace.TerminalIdentity, out channelappend.SendBatchItemResult) {
+	ref, hasRef := sendtrace.RPCReferenceValueForTerminal(identity)
+	result := sendtrace.ResultOK
+	switch err := out.Err; {
+	case errors.Is(err, context.Canceled):
+		result = sendtrace.ResultCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		result = sendtrace.ResultTimeout
+	case err != nil:
+		result = sendtrace.ResultError
+	case out.Result.Reason != channelappend.ReasonSuccess:
+		result = sendtrace.ResultError
+	}
+	sendtrace.RecordWithRPCReference(sendtrace.Event{
+		Stage:       sendtrace.StageChannelAppendForward,
+		TraceID:     cmd.TraceID,
+		ClientMsgNo: cmd.ClientMsgNo,
+		NodeID:      cmd.SenderNodeID,
+		PeerNodeID:  peerNodeID,
+		Duration:    time.Since(traceStarted),
+		Result:      result,
+	}, ref, hasRef)
 }
 
 func channelAppendRPCError(err error) error {
