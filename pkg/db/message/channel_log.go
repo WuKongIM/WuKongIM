@@ -52,6 +52,11 @@ type channelEntry struct {
 	detached atomic.Bool
 	// refs counts caller leases and background commit pins under registry.mu.
 	refs uint64
+	// exposedToLog marks entries attached to any *ChannelLog handle; such
+	// entries remain detached forever on reclaim and are never recycled.
+	exposedToLog bool
+	// freeNext links idle non-log-exposed entries on channelRegistry.entryFree under registry.mu.
+	freeNext *channelEntry
 }
 
 // ChannelLog is one idempotently closable lease over a canonical channel entry.

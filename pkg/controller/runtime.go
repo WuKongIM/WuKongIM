@@ -115,6 +115,24 @@ func (r *Runtime) LocalBackupSessionEpoch(ctx context.Context) (revision uint64,
 	return revision, epoch, nil
 }
 
+// LocalScheduledBackupState returns the latest locally visible Controller
+// revision and a detached copy of ScheduledBackup without cloning the rest of
+// ClusterState (including PresenceState.Generations).
+func (r *Runtime) LocalScheduledBackupState(ctx context.Context) (uint64, *ScheduledBackupState, error) {
+	if err := ctxErr(ctx); err != nil {
+		return 0, nil, err
+	}
+	r.mu.RLock()
+	revision := r.state.Revision
+	var stateCopy *ScheduledBackupState
+	if r.state.ScheduledBackup != nil {
+		cloned := r.state.ScheduledBackup.Clone()
+		stateCopy = &cloned
+	}
+	r.mu.RUnlock()
+	return revision, stateCopy, nil
+}
+
 // LeaderID returns the best-known Controller leader ID.
 func (r *Runtime) LeaderID() uint64 {
 	r.mu.RLock()

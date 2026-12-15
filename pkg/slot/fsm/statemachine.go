@@ -821,8 +821,9 @@ func (m *stateMachine) Snapshot(ctx context.Context) (multiraft.Snapshot, error)
 	if err != nil {
 		return multiraft.Snapshot{}, err
 	}
+	// ExportHashSlotSnapshot allocates a fresh caller-owned slice.
 	return multiraft.Snapshot{
-		Data: append([]byte(nil), snap.Data...),
+		Data: snap.Data,
 	}, nil
 }
 

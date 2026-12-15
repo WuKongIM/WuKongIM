@@ -145,8 +145,8 @@ func (a *ChannelAppendAdapter) executeChannelAppendRPCInto(ctx context.Context, 
 	if sendtrace.Enabled() {
 		ref := sendtrace.RPCReference{State: "remote_untraced"}
 		identity := rpctrace.From(ctx).IdentityFor(rpctrace.SideServer, uint16(ChannelAppendRPCServiceID))
-		if observed := sendtrace.RPCReferenceForTerminal(identity); observed != nil {
-			ref = *observed
+		if observed, ok := sendtrace.RPCReferenceValueForTerminal(identity); ok {
+			ref = observed
 		}
 		ctx = sendtrace.WithAppendRPCReference(ctx, ref)
 	}
@@ -272,12 +272,16 @@ func (c *Client) ForwardSendBatch(ctx context.Context, target channelappend.Auth
 				case results[index].Result.Reason != channelappend.ReasonSuccess:
 					result = sendtrace.ResultError
 				}
+				itemRef := ref
+				if len(activeIndexes) > 1 {
+					itemRef = ref.CloneValid()
+				}
 				// This is the joined forwarding call, including response decoding;
 				// it does not imply receiver admission, durability or pure wire time.
 				sendtrace.Record(sendtrace.Event{Stage: sendtrace.StageChannelAppendForward,
 					TraceID: cmd.TraceID, ClientMsgNo: cmd.ClientMsgNo, NodeID: cmd.SenderNodeID,
 					PeerNodeID: target.LeaderNodeID, Duration: duration, Result: result,
-					RPCReference: ref.CloneValid()})
+					RPCReference: itemRef})
 			}
 		}()
 	}
@@ -364,7 +368,7 @@ func (c *Client) ForwardSendOne(ctx context.Context, target channelappend.Author
 			sendtrace.Record(sendtrace.Event{Stage: sendtrace.StageChannelAppendForward,
 				TraceID: cmd.TraceID, ClientMsgNo: cmd.ClientMsgNo, NodeID: cmd.SenderNodeID,
 				PeerNodeID: target.LeaderNodeID, Duration: time.Since(started), Result: result,
-				RPCReference: ref.CloneValid()})
+				RPCReference: ref})
 		}()
 	}
 	var resp channelAppendResponse

@@ -197,13 +197,17 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 		member(allow, kind, uid)
 	}
 	var (
-		sourceStack [permissionFactsInlineLimit]string
-		sources     []string
+		sourceStack           [permissionFactsInlineLimit]string
+		sources               []string
+		sourceNormalizedStack [permissionFactsInlineLimit]bool
+		sourceNormalized      []bool
 	)
 	if len(indexes) <= len(sourceStack) {
 		sources = sourceStack[:len(indexes)]
+		sourceNormalized = sourceNormalizedStack[:len(indexes)]
 	} else {
 		sources = make([]string, len(indexes))
+		sourceNormalized = make([]bool, len(indexes))
 	}
 	for i, index := range indexes {
 		cmd := items[groups[index].representative].Command
@@ -224,7 +228,8 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 			if cmd.RequestScoped || (len(cmd.MessageScopedUIDs) > 0 && cmd.ChannelID == "") {
 				continue
 			}
-			id, _ = a.commandChannels.FromCommandChannel(cmd.ChannelID)
+			var isCommand bool
+			id, isCommand = a.commandChannels.FromCommandChannel(cmd.ChannelID)
 			channelType = cmd.ChannelType
 			if channelType == channelTypePerson && cmd.NormalizePersonChannel {
 				var err error
@@ -232,6 +237,11 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 				if err != nil {
 					out[i].err = err
 					continue
+				}
+				if !isCommand {
+					if _, looksLikeCommand := a.commandChannels.FromCommandChannel(id); !looksLikeCommand {
+						sourceNormalized[i] = true
+					}
 				}
 			}
 			sources[i] = id
@@ -343,7 +353,12 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 			out[i].err = item.Context.Err()
 			continue
 		}
-		cmd, reason, err := evaluator.checkSendPermission(ctx, item.Command)
+		evalCmd := item.Command
+		if sourceNormalized[i] {
+			evalCmd.ChannelID = sources[i]
+			evalCmd.NormalizePersonChannel = false
+		}
+		cmd, reason, err := evaluator.checkSendPermission(ctx, evalCmd)
 		out[i].channelID, out[i].reason, out[i].err = cmd.ChannelID, reason, err
 		if err == nil && reason == ReasonSendBan {
 			scope := "channel"

@@ -212,14 +212,60 @@ func (r *Runtime) LocalSnapshot(ctx context.Context) (Snapshot, error) {
 				return Snapshot{}, err
 			}
 			r.mu.Lock()
-			r.snapshot = snap
+			if !snapshotLocalCacheMatches(r.snapshot, snap) {
+				r.snapshot = snap.Clone()
+			}
 			r.mu.Unlock()
-			return snap.Clone(), nil
+			return snap, nil
 		}
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.snapshot.Clone(), nil
+}
+
+// snapshotLocalCacheMatches reports whether cached already holds an equivalent
+// detached snapshot for fallback reads (ignoring ephemeral ReportAge drift),
+// allowing steady-state LocalSnapshot calls to avoid a second deep Clone.
+func snapshotLocalCacheMatches(cached, next Snapshot) bool {
+	if cached.Revision != next.Revision ||
+		cached.ControllerID != next.ControllerID ||
+		cached.ClusterID != next.ClusterID ||
+		cached.Maintenance != next.Maintenance ||
+		cached.PresenceRosterCurrent != next.PresenceRosterCurrent ||
+		cached.ChannelAuthorityPromiseActive != next.ChannelAuthorityPromiseActive ||
+		cached.HashSlots.Count != next.HashSlots.Count ||
+		len(cached.HashSlots.Ranges) != len(next.HashSlots.Ranges) ||
+		len(cached.Nodes) != len(next.Nodes) ||
+		len(cached.Slots) != len(next.Slots) ||
+		len(cached.Tasks) != len(next.Tasks) ||
+		(cached.Presence != nil) != (next.Presence != nil) ||
+		(cached.OpsMCP != nil) != (next.OpsMCP != nil) {
+		return false
+	}
+	if cached.Presence != nil {
+		if cached.Presence.RosterRevision != next.Presence.RosterRevision ||
+			cached.Presence.OwnerSet.Epoch != next.Presence.OwnerSet.Epoch ||
+			len(cached.Presence.OwnerSet.Owners) != len(next.Presence.OwnerSet.Owners) ||
+			len(cached.Presence.Generations) != len(next.Presence.Generations) {
+			return false
+		}
+	}
+	for i := range cached.Nodes {
+		a, b := cached.Nodes[i], next.Nodes[i]
+		if a.NodeID != b.NodeID ||
+			a.Addr != b.Addr ||
+			a.Status != b.Status ||
+			a.JoinState != b.JoinState ||
+			a.CapacityWeight != b.CapacityWeight ||
+			a.Health.Status != b.Health.Status ||
+			a.Health.Freshness != b.Health.Freshness ||
+			a.Health.RuntimeReady != b.Health.RuntimeReady ||
+			a.Health.ReportSeq != b.Health.ReportSeq {
+			return false
+		}
+	}
+	return true
 }
 
 // LeaderID returns the best-known Controller leader ID.

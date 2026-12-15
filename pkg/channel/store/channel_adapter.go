@@ -2501,6 +2501,16 @@ func (a *messageDBChannelStoreAdapter) PlanMQTTReplayRepair(ctx context.Context,
 func (f *MessageDBFactory) MQTTStorageEnabled() bool {
 	return f != nil && f.engine.MQTTStorageEnabled()
 }
+
+// MQTTStorageProtection reads exact local MQTT storage protection evidence
+// directly by channel key without opening/closing a ChannelStore handle.
+func (f *MessageDBFactory) MQTTStorageProtection(ctx context.Context, key ch.ChannelKey, _ ch.ChannelID) (bool, error) {
+	if err := f.availabilityError(); err != nil {
+		return false, err
+	}
+	found, err := f.engine.MQTTStorageProtectionByKey(ctx, channel.ChannelKey(key))
+	return found, f.mapError(err)
+}
 func (a *messageDBChannelStoreAdapter) PrepareMQTTStorage(ctx context.Context, manifest ch.ProposalManifest, records []ch.Record, committed, nonce uint64, cancel bool) (MQTTStoragePreparation, error) {
 	if err := a.ensureOpen(); err != nil {
 		return MQTTStoragePreparation{}, err

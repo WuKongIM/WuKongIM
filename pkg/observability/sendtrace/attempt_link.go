@@ -203,6 +203,18 @@ func BindGatewayAttemptTrace(token AttemptToken, trace string) {
 
 type gatewayAttemptContextKey struct{}
 
+type gatewayAttemptContext struct {
+	notifyForwardingContext
+	token AttemptToken
+}
+
+func (c *gatewayAttemptContext) Value(key any) any {
+	if key == (gatewayAttemptContextKey{}) {
+		return c.token
+	}
+	return c.Context.Value(key)
+}
+
 // WithGatewayAttempt carries only an observation token across one Gateway item.
 func WithGatewayAttempt(ctx context.Context, token AttemptToken) context.Context {
 	if !token.Valid() {
@@ -211,13 +223,19 @@ func WithGatewayAttempt(ctx context.Context, token AttemptToken) context.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, gatewayAttemptContextKey{}, token)
+	return &gatewayAttemptContext{
+		notifyForwardingContext: notifyForwardingContext{Context: ctx},
+		token:                   token,
+	}
 }
 
 // GatewayAttemptFromContext returns the original item token or an invalid zero value.
 func GatewayAttemptFromContext(ctx context.Context) AttemptToken {
 	if ctx == nil {
 		return AttemptToken{}
+	}
+	if wrapped, ok := ctx.(*gatewayAttemptContext); ok {
+		return wrapped.token
 	}
 	token, _ := ctx.Value(gatewayAttemptContextKey{}).(AttemptToken)
 	return token

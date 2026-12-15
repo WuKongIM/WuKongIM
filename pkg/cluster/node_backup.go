@@ -97,6 +97,10 @@ type backupSessionEpochReader interface {
 	LocalBackupSessionEpoch(context.Context) (uint64, uint64, error)
 }
 
+type scheduledBackupStateReader interface {
+	LocalScheduledBackupState(context.Context) (uint64, *controller.ScheduledBackupState, error)
+}
+
 // LocalBackupSessionEpoch returns the latest locally visible Controller
 // revision and ScheduledBackup.ManagerSessionEpoch without cloning cluster state.
 func (n *Node) LocalBackupSessionEpoch(ctx context.Context) (uint64, uint64, error) {
@@ -115,6 +119,22 @@ func (n *Node) LocalBackupSessionEpoch(ctx context.Context) (uint64, uint64, err
 		epoch = state.ScheduledBackup.ManagerSessionEpoch
 	}
 	return state.Revision, epoch, nil
+}
+
+// LocalScheduledBackupState returns the latest locally visible Controller
+// revision and detached ScheduledBackup state without cloning full cluster state.
+func (n *Node) LocalScheduledBackupState(ctx context.Context) (uint64, *controller.ScheduledBackupState, error) {
+	if n == nil || n.control == nil {
+		return 0, nil, ErrNotStarted
+	}
+	if reader, ok := n.control.(scheduledBackupStateReader); ok {
+		return reader.LocalScheduledBackupState(ctx)
+	}
+	state, err := n.LocalState(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	return state.Revision, state.ScheduledBackup, nil
 }
 
 // ReplaceScheduledBackupState commits one complete revision-fenced backup

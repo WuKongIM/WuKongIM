@@ -9,6 +9,7 @@ import (
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/rowcodec"
 	channel "github.com/WuKongIM/WuKongIM/pkg/db/message/channelcompat"
 )
@@ -353,6 +354,67 @@ func (e *channelEntry) stageMQTTStorageConsumption(batch *engine.Batch, proposal
 	return nil
 }
 
+// MQTTStorageProtectionByKey reads exact local activation evidence without
+// acquiring a ChannelLog/ChannelStore lease or opening a Pebble Snapshot when
+// neither MQTT activation nor MQTT source metadata exists for key.
+func (e *Engine) MQTTStorageProtectionByKey(ctx context.Context, key channel.ChannelKey) (bool, error) {
+	if e == nil || e.db == nil {
+		return false, channel.ErrClosed
+	}
+	found, err := e.db.MQTTStorageProtectionByKey(ctx, ChannelKey(key))
+	return found, toChannelError(err)
+}
+
+// MQTTStorageProtectionByKey reads exact local activation evidence for key.
+func (db *MessageDB) MQTTStorageProtectionByKey(ctx context.Context, key ChannelKey) (bool, error) {
+	if db == nil || key == "" {
+		return false, dberrors.ErrInvalidArgument
+	}
+	if err := db.beginUse(); err != nil {
+		return false, err
+	}
+	defer db.endUse()
+	return db.mqttStorageProtection(ctx, key)
+}
+
+func (db *MessageDB) mqttStorageProtection(ctx context.Context, key ChannelKey) (bool, error) {
+	if err := ctxErr(ctx); err != nil {
+		return false, err
+	}
+	keyScratch := borrowKeyScratch()
+	sysPrefix := appendMessageTableKey(keyScratch[:0], key, keycodec.SpaceSystem)
+	prefixLen := len(sysPrefix)
+	actKey := keycodec.AppendUint16(sysPrefix[:prefixLen], messageSystemIDMQTTActivation)
+	hasActivation, err := db.engine.Exists(actKey)
+	if err != nil {
+		releaseKeyScratch(keyScratch)
+		return false, err
+	}
+	if !hasActivation {
+		srcKey := keycodec.AppendUint16(sysPrefix[:prefixLen], messageSystemIDMQTTSource)
+		hasSource, err := db.engine.Exists(srcKey)
+		releaseKeyScratch(keyScratch)
+		if err != nil {
+			return false, err
+		}
+		if !hasSource {
+			return false, nil
+		}
+	} else {
+		releaseKeyScratch(keyScratch)
+	}
+	view, err := db.engine.NewSnapshot()
+	if err != nil {
+		return false, err
+	}
+	defer view.Close()
+	evidence, err := readMQTTActivationEvidence(view, key)
+	if err != nil {
+		return false, err
+	}
+	return evidence.present || evidence.sourcePresent, nil
+}
+
 // MQTTStorageProtection reads exact local activation evidence, including a
 // pending control. It supplies capacity classification, never publication HW.
 func (s *ChannelStore) MQTTStorageProtection(ctx context.Context) (bool, error) {
@@ -360,19 +422,8 @@ func (s *ChannelStore) MQTTStorageProtection(ctx context.Context) (bool, error) 
 		return false, err
 	}
 	defer s.endUse()
-	if err := ctxErr(ctx); err != nil {
-		return false, err
-	}
-	view, err := s.log.db.engine.NewSnapshot()
-	if err != nil {
-		return false, toChannelError(err)
-	}
-	defer view.Close()
-	evidence, err := readMQTTActivationEvidence(view, s.log.key)
-	if err != nil {
-		return false, toChannelError(err)
-	}
-	return evidence.present || evidence.sourcePresent, nil
+	found, err := s.log.db.mqttStorageProtection(ctx, s.log.key)
+	return found, toChannelError(err)
 }
 
 // compareMQTTStorageAuthority orders nonce domains by the complete write fence.

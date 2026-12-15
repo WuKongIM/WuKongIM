@@ -21,6 +21,9 @@ const defaultChannelWarmFilterBytes = 64 << 20
 // released warm memory remains tightly bounded.
 const maxWarmFreeEntries = 256
 
+// Cap idle recycled non-log-exposed channelEntry structs under registry.mu.
+const maxEntryFree = 256
+
 // channelWarmState is the bounded, lease-independent append state retained
 // after a canonical entry reaches zero references. It never retains a usable
 // ChannelLog or a database operation admission.
@@ -121,6 +124,10 @@ type channelRegistry struct {
 	// warmFree recycles detached warm cache nodes under mu to avoid heap churn.
 	warmFree      *channelWarmCacheEntry
 	warmFreeCount int
+	// entryFree recycles non-log-exposed channelEntry structs under mu so
+	// StoreAppendBatchByKeyInto warm-hit acquisitions avoid per-call allocations.
+	entryFree      *channelEntry
+	entryFreeCount int
 	// maxWarmEntries bounds retained state independently from channel count.
 	maxWarmEntries int
 	// warmKeyBytes counts encoded key backing arrays in the warm cache only.
@@ -175,7 +182,7 @@ func newChannelRegistry() *channelRegistry {
 }
 
 func (r *channelRegistry) acquire(db *MessageDB, key ChannelKey, id ChannelID) (*ChannelLog, error) {
-	entry, err := r.acquireEntry(db, key, id)
+	entry, err := r.acquireEntryWithMode(db, key, id, true)
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +195,10 @@ func (r *channelRegistry) acquire(db *MessageDB, key ChannelKey, id ChannelID) (
 // (key, id) without allocating a standalone ChannelLog lease wrapper. Callers
 // must pair every successful call with releaseLease(entry).
 func (r *channelRegistry) acquireEntry(db *MessageDB, key ChannelKey, id ChannelID) (*channelEntry, error) {
+	return r.acquireEntryWithMode(db, key, id, false)
+}
+
+func (r *channelRegistry) acquireEntryWithMode(db *MessageDB, key ChannelKey, id ChannelID, exposeToLog bool) (*channelEntry, error) {
 	if r == nil || db == nil || key == "" {
 		return nil, dberrors.ErrInvalidArgument
 	}
@@ -201,9 +212,12 @@ func (r *channelRegistry) acquireEntry(db *MessageDB, key ChannelKey, id Channel
 		if entry.id != id {
 			return nil, dberrors.ErrConflict
 		}
+		if exposeToLog {
+			entry.exposedToLog = true
+		}
 	} else {
 		warm, ok := r.takeWarmStateLocked(key, id)
-		entry = &channelEntry{db: db, key: key, id: id}
+		entry = r.allocEntryLocked(db, key, id, exposeToLog)
 		if ok {
 			entry.appendKeyCache = warm.appendKeyCache
 			entry.leo.Store(warm.leo)
@@ -223,6 +237,45 @@ func (r *channelRegistry) acquireEntry(db *MessageDB, key ChannelKey, id Channel
 	r.outstandingLeases++
 	r.acquireTotal++
 	return entry, nil
+}
+
+func (r *channelRegistry) allocEntryLocked(db *MessageDB, key ChannelKey, id ChannelID, exposeToLog bool) *channelEntry {
+	if !exposeToLog && r.entryFree != nil {
+		entry := r.entryFree
+		r.entryFree = entry.freeNext
+		r.entryFreeCount--
+		entry.freeNext = nil
+		entry.db = db
+		entry.key = key
+		entry.id = id
+		entry.exposedToLog = false
+		return entry
+	}
+	return &channelEntry{db: db, key: key, id: id, exposedToLog: exposeToLog}
+}
+
+func (r *channelRegistry) freeEntryLocked(entry *channelEntry) {
+	if entry == nil || entry.exposedToLog || r.closed || r.closing.Load() || r.entryFreeCount >= maxEntryFree {
+		return
+	}
+	entry.db = nil
+	entry.key = ""
+	entry.id = ChannelID{}
+	entry.appendKeyCache = nil
+	entry.idempotencyMembership = idempotencyMembershipFilter{}
+	entry.idempotencyMembershipLoaded = false
+	entry.durableProposalTail = nil
+	entry.authorityPromise = authorityPromiseCache{}
+	entry.ordinaryIndexProofEpoch.Store(0)
+	entry.retentionRead.Store(nil)
+	entry.leo.Store(0)
+	entry.loaded.Store(false)
+	entry.detached.Store(false)
+	entry.refs = 0
+	entry.exposedToLog = false
+	entry.freeNext = r.entryFree
+	r.entryFree = entry
+	r.entryFreeCount++
 }
 
 func (r *channelRegistry) releaseLease(entry *channelEntry) {
@@ -278,9 +331,13 @@ func (r *channelRegistry) reclaimLocked(entry *channelEntry) {
 		return
 	}
 	delete(r.entries, entry.key)
-	entry.detached.Store(true)
 	r.retainWarmLocked(entry)
 	r.reclaimTotal++
+	if !entry.exposedToLog && !r.closed && !r.closing.Load() && r.entryFreeCount < maxEntryFree {
+		r.freeEntryLocked(entry)
+		return
+	}
+	entry.detached.Store(true)
 }
 
 func (r *channelRegistry) takeWarmLocked(key ChannelKey, id ChannelID) (*channelWarmState, error) {
@@ -449,6 +506,8 @@ func (r *channelRegistry) detachEntries() {
 	r.warmOrder.init()
 	r.warmFree = nil
 	r.warmFreeCount = 0
+	r.entryFree = nil
+	r.entryFreeCount = 0
 	r.warmKeyBytes = 0
 	r.warmFilterBytes = 0
 	r.mu.Unlock()

@@ -245,6 +245,15 @@ func (c *Conn) CallOwnedResponse(ctx context.Context, outbound Outbound) (core.O
 	return resp.OwnedPayload, nil
 }
 
+// localTimerTokenNotifyContext is an optional multi-waiter zero-allocation
+// wakeup hook that allows concurrent RPCs sharing one deadline context (such as
+// parallel presence or delivery pushes under a plan deadline) to share its
+// pooled local timer without materializing Done() or context.AfterFunc.
+type localTimerTokenNotifyContext interface {
+	InstallLocalTimerNotifyToken(notify func()) (parentDone <-chan struct{}, token uint64, installed bool, alreadyDone bool)
+	DetachLocalTimerNotifyToken(token uint64)
+}
+
 // localTimerCancelNotifyContext is an optional zero-allocation wakeup hook that
 // arms only a local pooled timer and returns parentDone directly so callInternal
 // avoids both ctx.Done() and context.AfterFunc allocations.
@@ -306,6 +315,8 @@ func (c *Conn) callInternal(ctx context.Context, outbound Outbound, wantOwned bo
 	}
 	completion.SendResult(nil)
 	var (
+		localTokenNotifyCtx  localTimerTokenNotifyContext
+		localToken           uint64
 		localNotifyCtx       localTimerCancelNotifyContext
 		localNotifyInstalled bool
 		localParentDone      <-chan struct{}
@@ -314,7 +325,9 @@ func (c *Conn) callInternal(ctx context.Context, outbound Outbound, wantOwned bo
 		notifyProbed         bool
 	)
 	defer func() {
-		if localNotifyInstalled {
+		if localTokenNotifyCtx != nil {
+			localTokenNotifyCtx.DetachLocalTimerNotifyToken(localToken)
+		} else if localNotifyInstalled {
 			localNotifyCtx.DetachLocalTimerNotify()
 		} else if notifyInstalled {
 			notifyCtx.DetachCancelNotify()
@@ -340,15 +353,29 @@ func (c *Conn) callInternal(ctx context.Context, outbound Outbound, wantOwned bo
 		if !notifyProbed {
 			notifyProbed = true
 			if wakeFn := completion.PoolWakeFunc(); wakeFn != nil {
-				if ltn, ok := ctx.(localTimerCancelNotifyContext); ok {
-					parentDone, installed, alreadyDone := ltn.InstallLocalTimerNotify(wakeFn)
+				if lttn, ok := ctx.(localTimerTokenNotifyContext); ok {
+					parentDone, token, installed, alreadyDone := lttn.InstallLocalTimerNotifyToken(wakeFn)
 					if alreadyDone {
 						continue
 					}
 					if installed {
-						localNotifyCtx = ltn
+						localTokenNotifyCtx = lttn
+						localToken = token
 						localNotifyInstalled = true
 						localParentDone = parentDone
+					}
+				}
+				if !localNotifyInstalled {
+					if ltn, ok := ctx.(localTimerCancelNotifyContext); ok {
+						parentDone, installed, alreadyDone := ltn.InstallLocalTimerNotify(wakeFn)
+						if alreadyDone {
+							continue
+						}
+						if installed {
+							localNotifyCtx = ltn
+							localNotifyInstalled = true
+							localParentDone = parentDone
+						}
 					}
 				}
 				if !localNotifyInstalled {

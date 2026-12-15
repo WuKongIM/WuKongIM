@@ -153,9 +153,14 @@ func (p *planDeadlinePool) drain() {
 	}
 }
 
+const (
+	planDeadlineMaxNotifies = 4
+)
+
 // planDeadlineContext implements context.Context with lazy Done() creation and
-// zero-allocation InstallLocalTimerNotify / InstallCancelNotify wake hooks.
-// Instances remain unpooled so retained contexts stay memory-safe after cancel.
+// zero-allocation InstallLocalTimerNotifyToken / InstallLocalTimerNotify /
+// InstallCancelNotify wake hooks. Instances remain unpooled so retained
+// contexts stay memory-safe after cancel.
 type planDeadlineContext struct {
 	pool       *planDeadlinePool
 	parent     context.Context
@@ -169,8 +174,15 @@ type planDeadlineContext struct {
 	timer              *planDeadlineTimer
 	stopParent         func() bool
 	parentLCN          planDeadlineLocalTimerNotifier
+	parentLCNDone      <-chan struct{}
+	parentLCNChained   bool
+	parentLCNInFlight  bool
 	cancelFromParentFn func()
-	notify             func()
+	notifies           [planDeadlineMaxNotifies]func()
+	notifyGens         [planDeadlineMaxNotifies]uint32
+	activeNotifies     int
+	singleToken        uint64
+	cancelToken        uint64
 }
 
 func (c *planDeadlineContext) Deadline() (time.Time, bool) {
@@ -246,53 +258,73 @@ func (c *planDeadlineContext) Done() <-chan struct{} {
 	return done
 }
 
-// InstallLocalTimerNotify arms only the pooled plan timer and returns
-// parent.Done() directly (or chains into parent.InstallLocalTimerNotify when
-// supported) so downstream RPC calls avoid Done() and context.AfterFunc allocs.
-func (c *planDeadlineContext) InstallLocalTimerNotify(notify func()) (parentDone <-chan struct{}, installed bool, alreadyDone bool) {
+// InstallLocalTimerNotifyToken registers one concurrent non-blocking wake
+// callback in an inline slot (up to 4 concurrent waiters per plan context) so
+// parallel leader/owner RPCs sharing one planDeadlineContext avoid Done() and
+// context.AfterFunc allocations.
+func (c *planDeadlineContext) InstallLocalTimerNotifyToken(notify func()) (parentDone <-chan struct{}, token uint64, installed bool, alreadyDone bool) {
 	if notify == nil {
-		return nil, false, false
+		return nil, 0, false, false
 	}
 	if c.state.Load() != planDeadlineActive {
-		return nil, false, true
+		return nil, 0, false, true
 	}
 	if c.parent.Err() != nil {
 		c.state.CompareAndSwap(planDeadlineActive, planDeadlineCanceled)
-		return nil, false, true
+		return nil, 0, false, true
 	}
 	remaining := time.Until(c.deadline)
 	if remaining <= 0 {
 		c.state.CompareAndSwap(planDeadlineActive, planDeadlineExpired)
-		return nil, false, true
+		return nil, 0, false, true
 	}
 	c.mu.Lock()
-	if c.notify != nil {
-		c.mu.Unlock()
-		return nil, false, false
-	}
 	if c.armedState.Load() == planDeadlineUnarmed {
 		c.armedState.Store(planDeadlineArming)
 	}
 	if c.state.Load() != planDeadlineActive {
 		c.mu.Unlock()
-		return nil, false, true
+		return nil, 0, false, true
+	}
+	slot := -1
+	for i := range c.notifies {
+		if c.notifies[i] == nil {
+			slot = i
+			break
+		}
+	}
+	if slot < 0 {
+		c.mu.Unlock()
+		return nil, 0, false, false
 	}
 	if c.timer == nil {
 		pt := c.pool.getTimer()
 		c.timer = pt
 		pt.arm(c, remaining)
 	}
-	c.notify = notify
+	c.notifies[slot] = notify
+	c.notifyGens[slot]++
+	token = (uint64(c.notifyGens[slot]) << 8) | uint64(slot+1)
+	c.activeNotifies++
+	if c.parentLCNChained {
+		gpDone := c.parentLCNDone
+		c.armedState.Store(planDeadlineReady)
+		c.mu.Unlock()
+		return gpDone, token, true, false
+	}
 	var (
 		lcn      planDeadlineLocalTimerNotifier
 		cancelFn func()
 	)
-	if p, ok := c.parent.(planDeadlineLocalTimerNotifier); ok {
-		lcn = p
-		if c.cancelFromParentFn == nil {
-			c.cancelFromParentFn = c.cancelFromParent
+	if !c.parentLCNInFlight {
+		if p, ok := c.parent.(planDeadlineLocalTimerNotifier); ok {
+			c.parentLCNInFlight = true
+			lcn = p
+			if c.cancelFromParentFn == nil {
+				c.cancelFromParentFn = c.cancelFromParent
+			}
+			cancelFn = c.cancelFromParentFn
 		}
-		cancelFn = c.cancelFromParentFn
 	}
 	c.armedState.Store(planDeadlineReady)
 	c.mu.Unlock()
@@ -300,37 +332,102 @@ func (c *planDeadlineContext) InstallLocalTimerNotify(notify func()) (parentDone
 	if lcn != nil {
 		gpDone, parentInstalled, parentAlreadyDone := lcn.InstallLocalTimerNotify(cancelFn)
 		if parentAlreadyDone {
+			c.mu.Lock()
+			c.parentLCNInFlight = false
+			c.mu.Unlock()
 			c.terminate(planDeadlineCanceled, true)
-			return nil, false, true
+			return nil, 0, false, true
 		}
 		if parentInstalled {
 			c.mu.Lock()
-			if c.state.Load() != planDeadlineActive || c.notify == nil {
+			c.parentLCNInFlight = false
+			if c.state.Load() != planDeadlineActive || c.activeNotifies == 0 {
 				wasDone := c.state.Load() != planDeadlineActive
-				c.notify = nil
 				c.mu.Unlock()
 				lcn.DetachLocalTimerNotify()
-				return nil, false, wasDone
+				if wasDone {
+					return nil, 0, false, true
+				}
+				return nil, 0, false, false
 			}
 			c.parentLCN = lcn
+			c.parentLCNDone = gpDone
+			c.parentLCNChained = true
 			c.mu.Unlock()
-			return gpDone, true, false
+			return gpDone, token, true, false
 		}
+		c.mu.Lock()
+		c.parentLCNInFlight = false
+		c.mu.Unlock()
 	}
-	return c.parent.Done(), true, false
+	return c.parent.Done(), token, true, false
 }
 
-// DetachLocalTimerNotify clears the wake callback under c.mu and detaches any
-// chained parent local-timer notifier outside c.mu.
-func (c *planDeadlineContext) DetachLocalTimerNotify() {
+// DetachLocalTimerNotifyToken clears the exact token-matched wake callback
+// under c.mu and detaches any chained parent notifier once the last waiter leaves.
+func (c *planDeadlineContext) DetachLocalTimerNotifyToken(token uint64) {
+	if token == 0 {
+		return
+	}
+	slot := int(token&0xff) - 1
+	gen := uint32(token >> 8)
+	if slot < 0 || slot >= planDeadlineMaxNotifies {
+		return
+	}
 	c.mu.Lock()
-	c.notify = nil
-	parentLCN := c.parentLCN
-	c.parentLCN = nil
+	var parentLCN planDeadlineLocalTimerNotifier
+	if c.notifyGens[slot] == gen && c.notifies[slot] != nil {
+		c.notifies[slot] = nil
+		if c.activeNotifies > 0 {
+			c.activeNotifies--
+		}
+		if c.activeNotifies == 0 && c.parentLCN != nil {
+			parentLCN = c.parentLCN
+			c.parentLCN = nil
+			c.parentLCNDone = nil
+			c.parentLCNChained = false
+		}
+	}
 	c.mu.Unlock()
 	if parentLCN != nil {
 		parentLCN.DetachLocalTimerNotify()
 	}
+}
+
+// InstallLocalTimerNotify arms only the pooled plan timer and returns
+// parent.Done() directly (or chains into parent.InstallLocalTimerNotify when
+// supported) so downstream RPC calls avoid Done() and context.AfterFunc allocs.
+func (c *planDeadlineContext) InstallLocalTimerNotify(notify func()) (parentDone <-chan struct{}, installed bool, alreadyDone bool) {
+	c.mu.Lock()
+	if c.singleToken != 0 {
+		c.mu.Unlock()
+		return nil, false, false
+	}
+	c.mu.Unlock()
+	parentDone, tok, ok, done := c.InstallLocalTimerNotifyToken(notify)
+	if !ok {
+		return nil, false, done
+	}
+	c.mu.Lock()
+	if c.singleToken != 0 || c.state.Load() != planDeadlineActive {
+		wasDone := c.state.Load() != planDeadlineActive
+		c.mu.Unlock()
+		c.DetachLocalTimerNotifyToken(tok)
+		return nil, false, wasDone
+	}
+	c.singleToken = tok
+	c.mu.Unlock()
+	return parentDone, true, false
+}
+
+// DetachLocalTimerNotify clears the single-waiter wake callback under c.mu and
+// detaches any chained parent local-timer notifier when no waiters remain.
+func (c *planDeadlineContext) DetachLocalTimerNotify() {
+	c.mu.Lock()
+	tok := c.singleToken
+	c.singleToken = 0
+	c.mu.Unlock()
+	c.DetachLocalTimerNotifyToken(tok)
 }
 
 // InstallCancelNotify registers one non-blocking wake callback for both
@@ -352,7 +449,7 @@ func (c *planDeadlineContext) InstallCancelNotify(notify func()) (installed bool
 		return false, true
 	}
 	c.mu.Lock()
-	if c.notify != nil {
+	if c.cancelToken != 0 {
 		c.mu.Unlock()
 		return false, false
 	}
@@ -363,6 +460,17 @@ func (c *planDeadlineContext) InstallCancelNotify(notify func()) (installed bool
 		c.mu.Unlock()
 		return false, true
 	}
+	slot := -1
+	for i := range c.notifies {
+		if c.notifies[i] == nil {
+			slot = i
+			break
+		}
+	}
+	if slot < 0 {
+		c.mu.Unlock()
+		return false, false
+	}
 	if c.timer == nil {
 		pt := c.pool.getTimer()
 		c.timer = pt
@@ -371,17 +479,22 @@ func (c *planDeadlineContext) InstallCancelNotify(notify func()) (installed bool
 	if c.stopParent == nil && c.parent.Done() != nil {
 		c.stopParent = context.AfterFunc(c.parent, c.cancelFromParent)
 	}
-	c.notify = notify
+	c.notifies[slot] = notify
+	c.notifyGens[slot]++
+	c.cancelToken = (uint64(c.notifyGens[slot]) << 8) | uint64(slot+1)
+	c.activeNotifies++
 	c.armedState.Store(planDeadlineReady)
 	c.mu.Unlock()
 	return true, false
 }
 
-// DetachCancelNotify clears the installed wake callback under c.mu.
+// DetachCancelNotify clears the installed cancel-notify wake callback under c.mu.
 func (c *planDeadlineContext) DetachCancelNotify() {
 	c.mu.Lock()
-	c.notify = nil
+	tok := c.cancelToken
+	c.cancelToken = 0
 	c.mu.Unlock()
+	c.DetachLocalTimerNotifyToken(tok)
 }
 
 func (c *planDeadlineContext) cancel() {
@@ -407,16 +520,25 @@ func (c *planDeadlineContext) terminate(next uint32, fromParent bool) {
 	c.stopParent = nil
 	parentLCN := c.parentLCN
 	c.parentLCN = nil
-	notify := c.notify
-	c.notify = nil
-	if notify != nil {
-		notify()
-	}
+	c.parentLCNDone = nil
+	c.parentLCNChained = false
+	var notifies [planDeadlineMaxNotifies]func()
+	copy(notifies[:], c.notifies[:])
+	c.notifies = [planDeadlineMaxNotifies]func(){}
+	c.activeNotifies = 0
+	c.singleToken = 0
+	c.cancelToken = 0
 	if !c.closed && c.done != nil {
 		c.closed = true
 		close(c.done)
 	}
 	c.mu.Unlock()
+
+	for _, fn := range notifies {
+		if fn != nil {
+			fn()
+		}
+	}
 
 	if !fromParent && parentLCN != nil {
 		parentLCN.DetachLocalTimerNotify()

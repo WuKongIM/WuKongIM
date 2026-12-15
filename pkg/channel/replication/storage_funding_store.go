@@ -18,6 +18,11 @@ func (a *storeAdapter) storageProtected(ctx context.Context, q LoadRequest, thro
 	if !ok || !capability.MQTTStorageEnabled() {
 		return false, nil
 	}
+	if direct, ok := a.cfg.Factory.(interface {
+		MQTTStorageProtection(context.Context, ch.ChannelKey, ch.ChannelID) (bool, error)
+	}); ok {
+		return direct.MQTTStorageProtection(ctx, q.ChannelKey, q.ChannelID)
+	}
 	store, err := a.cfg.Factory.ChannelStore(q.ChannelKey, q.ChannelID)
 	if err != nil {
 		return false, err

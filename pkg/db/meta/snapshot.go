@@ -88,6 +88,8 @@ type slotSnapshotMeta struct {
 	Stats     SnapshotStats
 }
 
+const maxSlotSnapshotPreallocBytes = 64 << 20
+
 // ExportHashSlotSnapshot exports all row, index, and system data for hashSlots.
 func (db *MetaDB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16) (SlotSnapshot, error) {
 	normalized, err := normalizeSnapshotHashSlots(hashSlots)
@@ -100,9 +102,11 @@ func (db *MetaDB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16
 	unlock := db.lockHashSlots(normalized)
 	defer unlock()
 
-	data, countPos := beginSlotSnapshotPayload(normalized)
+	prealloc := db.estimateSlotSnapshotPayloadCap(normalized)
+	data, countPos := beginSlotSnapshotPayloadWithCap(normalized, prealloc)
 	entryCount := 0
 	for _, hashSlot := range normalized {
+		slotStart := len(data)
 		for _, span := range hashSlotAllDataSpans(hashSlot) {
 			iter, err := db.engine.NewIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
 			if err != nil {
@@ -113,12 +117,12 @@ func (db *MetaDB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16
 					_ = iter.Close()
 					return SlotSnapshot{}, err
 				}
-				value, err := iter.Value()
+				value, err := iter.ValueView()
 				if err != nil {
 					_ = iter.Close()
 					return SlotSnapshot{}, err
 				}
-				data = appendSlotSnapshotEntry(data, iter.Key(), value)
+				data = appendSlotSnapshotEntry(data, iter.KeyView(), value)
 				entryCount++
 			}
 			if err := iter.Error(); err != nil {
@@ -129,9 +133,34 @@ func (db *MetaDB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16
 				return SlotSnapshot{}, err
 			}
 		}
+		if int(hashSlot) < len(db.slotSnapshotSizeHints) {
+			db.slotSnapshotSizeHints[hashSlot].Store(int64(len(data) - slotStart))
+		}
 	}
 	data, stats := finishSlotSnapshotPayload(data, countPos, entryCount)
 	return SlotSnapshot{HashSlots: uint16HashSlots(normalized), Data: data, Stats: stats}, nil
+}
+
+func (db *MetaDB) estimateSlotSnapshotPayloadCap(hashSlots []HashSlot) int {
+	headerAndTrailer := 4 + 2 + 2 + len(hashSlots)*2 + 8 + 4
+	var hinted int64
+	for _, hashSlot := range hashSlots {
+		if int(hashSlot) < len(db.slotSnapshotSizeHints) {
+			if n := db.slotSnapshotSizeHints[hashSlot].Load(); n > 0 {
+				hinted += n
+			}
+		}
+	}
+	if hinted <= 0 {
+		return max(32, headerAndTrailer)
+	}
+	// Add 12.5% headroom (+64 B) so modest row growth between snapshots still
+	// avoids slice doubling while staying strictly capped.
+	total := int64(headerAndTrailer) + hinted + (hinted >> 3) + 64
+	if total > maxSlotSnapshotPreallocBytes {
+		return maxSlotSnapshotPreallocBytes
+	}
+	return int(total)
 }
 
 // OpenHashSlotSnapshot opens the existing portable snapshot format from a pinned, streaming read view.
@@ -598,7 +627,15 @@ func bytesCompare(a, b []byte) int {
 }
 
 func beginSlotSnapshotPayload(hashSlots []HashSlot) ([]byte, int) {
-	data := make([]byte, 0, 32)
+	return beginSlotSnapshotPayloadWithCap(hashSlots, 32)
+}
+
+func beginSlotSnapshotPayloadWithCap(hashSlots []HashSlot, prealloc int) ([]byte, int) {
+	minCap := 4 + 2 + 2 + len(hashSlots)*2 + 8 + 4
+	if prealloc < minCap {
+		prealloc = minCap
+	}
+	data := make([]byte, 0, prealloc)
 	data = append(data, slotSnapshotMagic[:]...)
 	data = binary.BigEndian.AppendUint16(data, slotSnapshotVersion)
 	data = binary.BigEndian.AppendUint16(data, uint16(len(hashSlots)))

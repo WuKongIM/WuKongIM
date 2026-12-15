@@ -640,12 +640,43 @@ func dispatchRecipientSetResult(ctx context.Context, event CommittedEnvelope, re
 	return dispatchRecipientSetResultForMode(ctx, onlinedelivery.ModeDurable, event, recipients, ports)
 }
 
+const ultraLargeRecipientChunkTarget = 8192
+
 func dispatchRecipientSetResultForMode(ctx context.Context, mode onlinedelivery.Mode, event CommittedEnvelope, recipients []Recipient, ports commitPorts) (recipientSetDispatchResult, error) {
 	if len(recipients) == 0 || ports.deliveryEnqueuer == nil {
 		return recipientSetDispatchResult{}, nil
 	}
 	if len(recipients) <= 2 {
 		return dispatchSmallRecipientSetForMode(ctx, mode, event, recipients, ports)
+	}
+	batchSize := boundedPositive(ports.recipientBatchSize, defaultRecipientBatchSize)
+	if len(recipients) > maxLargePooledRecipientDispatchScratchCap && batchSize <= maxLargePooledRecipientDispatchScratchCap {
+		// Chunk ultra-large non-paged snapshots (such as 100k-member groups) into
+		// batchSize-aligned windows inside the pooled large-tier scratch/route/plan
+		// ceiling so each send reuses bounded buffers instead of allocating ~20 MiB.
+		chunkSize := ultraLargeRecipientChunkTarget
+		if batchSize > chunkSize {
+			chunkSize = maxLargePooledRecipientDispatchScratchCap
+		}
+		chunkSize -= chunkSize % batchSize
+		if chunkSize <= 0 {
+			chunkSize = batchSize
+		}
+		scratch := acquireRecipientDispatchScratch(chunkSize)
+		defer releaseRecipientDispatchScratch(scratch)
+		for start := 0; start < len(recipients); start += chunkSize {
+			if err := contextErr(ctx); err != nil {
+				return recipientSetDispatchResult{}, withPostCommitFailureDetail(err, PostCommitFailureDetail{Phase: "context"})
+			}
+			end := start + chunkSize
+			if end > len(recipients) {
+				end = len(recipients)
+			}
+			if _, err := dispatchRecipientSetResultForModeWithScratch(ctx, mode, event, recipients[start:end], ports, scratch); err != nil {
+				return recipientSetDispatchResult{}, err
+			}
+		}
+		return recipientSetDispatchResult{}, nil
 	}
 	scratch := acquireRecipientDispatchScratch(len(recipients))
 	defer releaseRecipientDispatchScratch(scratch)

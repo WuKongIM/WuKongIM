@@ -56,16 +56,41 @@ func (r *RPCReference) CloneValid() *RPCReference {
 	return &copy
 }
 
+// RPCReferenceValueForTerminal preserves one exact Call's authoritative
+// terminal state by value without heap allocation.
+func RPCReferenceValueForTerminal(identity rpctrace.TerminalIdentity) (RPCReference, bool) {
+	if !identity.Valid() {
+		return RPCReference{}, false
+	}
+	ref := RPCReference{State: identity.State.String(), TraceID: identity.TraceID}
+	if !ref.Valid() {
+		return RPCReference{}, false
+	}
+	return ref, true
+}
+
 // RPCReferenceForTerminal preserves one exact Call's authoritative terminal state.
 func RPCReferenceForTerminal(identity rpctrace.TerminalIdentity) *RPCReference {
-	if !identity.Valid() {
+	ref, ok := RPCReferenceValueForTerminal(identity)
+	if !ok {
 		return nil
 	}
-	ref := &RPCReference{State: identity.State.String(), TraceID: identity.TraceID}
-	return ref.CloneValid()
+	return &ref
 }
 
 type appendRPCReferenceKey struct{}
+
+type appendRPCReferenceContext struct {
+	notifyForwardingContext
+	ref RPCReference
+}
+
+func (c *appendRPCReferenceContext) Value(key any) any {
+	if key == (appendRPCReferenceKey{}) {
+		return c.ref
+	}
+	return c.Context.Value(key)
+}
 
 // WithAppendRPCReference declares a trusted local/remote entry without changing
 // its cancellation or deadline. Futures extract only the detached fixed value.
@@ -76,7 +101,10 @@ func WithAppendRPCReference(ctx context.Context, ref RPCReference) context.Conte
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, appendRPCReferenceKey{}, ref)
+	return &appendRPCReferenceContext{
+		notifyForwardingContext: notifyForwardingContext{Context: ctx},
+		ref:                     ref,
+	}
 }
 
 // AppendRPCReferenceFrom reads an explicit entry declaration; nil is unknown.
@@ -93,6 +121,12 @@ func AppendRPCReferenceFrom(ctx context.Context) *RPCReference {
 func AppendRPCReferenceValueFrom(ctx context.Context) (RPCReference, bool) {
 	if ctx == nil {
 		return RPCReference{}, false
+	}
+	if wrapped, ok := ctx.(*appendRPCReferenceContext); ok {
+		if !wrapped.ref.Valid() {
+			return RPCReference{}, false
+		}
+		return wrapped.ref, true
 	}
 	ref, ok := ctx.Value(appendRPCReferenceKey{}).(RPCReference)
 	if !ok || !ref.Valid() {

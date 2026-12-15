@@ -47,11 +47,9 @@ func (n *Node) scanChannelRuntimeMetaSlotPage(ctx context.Context, slotID uint32
 	if limit <= 0 {
 		return nil, metadb.ChannelRuntimeMetaCursor{}, false, metadb.ErrInvalidArgument
 	}
-	snapshot, err := n.LocalControlSnapshot(ctx)
-	if err != nil {
-		return nil, metadb.ChannelRuntimeMetaCursor{}, false, err
-	}
-	hashSlots := hashSlotsOfPhysicalSlot(snapshot.HashSlots, slotID)
+	n.mu.RLock()
+	hashSlots := hashSlotsOfPhysicalSlot(n.controlSnapshot.HashSlots, slotID)
+	n.mu.RUnlock()
 	if len(hashSlots) == 0 {
 		return nil, metadb.ChannelRuntimeMetaCursor{}, false, ErrSlotNotFound
 	}
