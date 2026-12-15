@@ -254,7 +254,7 @@ func (c *Client) ForwardSendBatch(ctx context.Context, target channelappend.Auth
 		ctx, capture = rpctrace.WithTerminalCapture(ctx)
 		started := time.Now()
 		defer func() {
-			ref := sendtrace.RPCReferenceForTerminal(capture.Snapshot())
+			ref, hasRef := sendtrace.RPCReferenceValueForTerminal(capture.Snapshot())
 			duration := time.Since(started)
 			for _, index := range activeIndexes {
 				cmd := items[index].Command
@@ -272,16 +272,11 @@ func (c *Client) ForwardSendBatch(ctx context.Context, target channelappend.Auth
 				case results[index].Result.Reason != channelappend.ReasonSuccess:
 					result = sendtrace.ResultError
 				}
-				itemRef := ref
-				if len(activeIndexes) > 1 {
-					itemRef = ref.CloneValid()
-				}
 				// This is the joined forwarding call, including response decoding;
 				// it does not imply receiver admission, durability or pure wire time.
-				sendtrace.Record(sendtrace.Event{Stage: sendtrace.StageChannelAppendForward,
+				sendtrace.RecordWithRPCReference(sendtrace.Event{Stage: sendtrace.StageChannelAppendForward,
 					TraceID: cmd.TraceID, ClientMsgNo: cmd.ClientMsgNo, NodeID: cmd.SenderNodeID,
-					PeerNodeID: target.LeaderNodeID, Duration: duration, Result: result,
-					RPCReference: itemRef})
+					PeerNodeID: target.LeaderNodeID, Duration: duration, Result: result}, ref, hasRef)
 			}
 		}()
 	}
@@ -353,7 +348,7 @@ func (c *Client) ForwardSendOne(ctx context.Context, target channelappend.Author
 			if cmd.TraceID == "" {
 				return
 			}
-			ref := sendtrace.RPCReferenceForTerminal(capture.Snapshot())
+			ref, hasRef := sendtrace.RPCReferenceValueForTerminal(capture.Snapshot())
 			result := sendtrace.ResultOK
 			switch err := out.Err; {
 			case errors.Is(err, context.Canceled):
@@ -365,10 +360,9 @@ func (c *Client) ForwardSendOne(ctx context.Context, target channelappend.Author
 			case out.Result.Reason != channelappend.ReasonSuccess:
 				result = sendtrace.ResultError
 			}
-			sendtrace.Record(sendtrace.Event{Stage: sendtrace.StageChannelAppendForward,
+			sendtrace.RecordWithRPCReference(sendtrace.Event{Stage: sendtrace.StageChannelAppendForward,
 				TraceID: cmd.TraceID, ClientMsgNo: cmd.ClientMsgNo, NodeID: cmd.SenderNodeID,
-				PeerNodeID: target.LeaderNodeID, Duration: time.Since(started), Result: result,
-				RPCReference: ref})
+				PeerNodeID: target.LeaderNodeID, Duration: time.Since(started), Result: result}, ref, hasRef)
 		}()
 	}
 	var resp channelAppendResponse

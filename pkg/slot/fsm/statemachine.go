@@ -813,18 +813,37 @@ func (m *stateMachine) Restore(ctx context.Context, snap multiraft.Snapshot) err
 }
 
 func (m *stateMachine) Snapshot(ctx context.Context) (multiraft.Snapshot, error) {
+	return m.SnapshotWithPrefix(ctx, 0)
+}
+
+// SnapshotWithPrefix exports the owned hash-slot snapshot with prefixLen
+// leading zero bytes reserved so Multi-Raft can stamp its envelope header in
+// place without copying the full snapshot payload.
+func (m *stateMachine) SnapshotWithPrefix(ctx context.Context, prefixLen int) (multiraft.Snapshot, error) {
 	m.ownershipMu.RLock()
 	hashSlots := m.runtimeSnapshotHashSlotsLocked()
 	m.ownershipMu.RUnlock()
 
-	snap, err := m.db.ExportHashSlotSnapshot(ctx, hashSlots)
+	snap, err := m.db.ExportHashSlotSnapshotWithPrefix(ctx, hashSlots, prefixLen)
 	if err != nil {
 		return multiraft.Snapshot{}, err
 	}
-	// ExportHashSlotSnapshot allocates a fresh caller-owned slice.
+	// ExportHashSlotSnapshotWithPrefix allocates a fresh caller-owned slice.
 	return multiraft.Snapshot{
 		Data: snap.Data,
 	}, nil
+}
+
+var (
+	_ multiraft.PrefixSnapshotStateMachine       = (*stateMachine)(nil)
+	_ multiraft.BorrowedApplyCommandStateMachine = (*stateMachine)(nil)
+)
+
+// SupportsBorrowedApplyCommandData reports that Apply and ApplyBatch decode and
+// commit Command.Data synchronously and defensively copy any forwarded deltas,
+// so Multi-Raft may back applied normal entries with a pooled storageWork slab.
+func (m *stateMachine) SupportsBorrowedApplyCommandData() bool {
+	return true
 }
 
 func (m *stateMachine) ExportHashSlotSnapshot(ctx context.Context, hashSlot uint16) (metadb.SlotSnapshot, error) {

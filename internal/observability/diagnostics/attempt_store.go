@@ -450,11 +450,20 @@ func (s *AttemptStore) RecordTraceRPC(trace string, reference *sendtrace.RPCRefe
 	if s == nil || reference == nil {
 		return
 	}
+	s.RecordTraceRPCValue(trace, *reference)
+}
+
+// RecordTraceRPCValue projects an already emitted original forward reference by
+// value without requiring callers to heap-allocate *sendtrace.RPCReference.
+func (s *AttemptStore) RecordTraceRPCValue(trace string, reference sendtrace.RPCReference) {
+	if s == nil {
+		return
+	}
 	key, ok := sendtrace.DecodeFingerprint(trace)
 	if !ok {
 		return
 	}
-	ref, ok := compactAttemptRPC(*reference)
+	ref, ok := compactAttemptRPC(reference)
 	if !ok {
 		return
 	}

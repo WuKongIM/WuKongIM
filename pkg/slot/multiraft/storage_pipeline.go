@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	inlineStorageRespCap    = 8
-	inlineStorageEntriesCap = 4
+	inlineStorageRespCap          = 8
+	inlineStorageEntriesCap       = 4
+	maxPooledStorageWorkApplyData = 64 << 10
 )
 
 // storageWork is one accepted Ready's local messages. The append FIFO also
@@ -42,6 +43,9 @@ type storageWork struct {
 	inlineLease   storageLease
 	inlineResp    [inlineStorageRespCap]raftpb.Message
 	inlineEntries [inlineStorageEntriesCap]raftpb.Entry
+	// applyDataSlab reuses a bounded backing slice for borrowed normal
+	// w.apply.Entries payloads across recycled storageWork lifetimes.
+	applyDataSlab []byte
 }
 
 func (w *storageWork) armParts(parts uint8) {
@@ -101,7 +105,7 @@ func (w *storageWork) cloneMessagesIntoInline() {
 			entryBuf = w.inlineEntries[entryOff : entryOff : entryOff+n]
 			entryOff += n
 		}
-		w.append = cloneStorageMessageInto(w.append, respBuf, entryBuf)
+		w.append = cloneStorageMessageWithSlab(w.append, respBuf, entryBuf, nil)
 	}
 	if w.hasApply {
 		var respBuf []raftpb.Message
@@ -112,7 +116,11 @@ func (w *storageWork) cloneMessagesIntoInline() {
 		if n := len(w.apply.Entries); n > 0 && entryOff+n <= len(w.inlineEntries) {
 			entryBuf = w.inlineEntries[entryOff : entryOff : entryOff+n]
 		}
-		w.apply = cloneStorageMessageInto(w.apply, respBuf, entryBuf)
+		var applySlab *[]byte
+		if w.slot != nil && w.slot.supportsBorrowedApplyData && w.apply.Snapshot == nil && entriesAllNormal(w.apply.Entries) {
+			applySlab = &w.applyDataSlab
+		}
+		w.apply = cloneStorageMessageWithSlab(w.apply, respBuf, entryBuf, applySlab)
 	}
 }
 
@@ -160,7 +168,13 @@ func (p *storagePipeline) releaseWork(w *storageWork) {
 	if p == nil || w == nil {
 		return
 	}
-	*w = storageWork{}
+	slab := w.applyDataSlab
+	if cap(slab) > maxPooledStorageWorkApplyData {
+		slab = nil
+	} else {
+		slab = slab[:0]
+	}
+	*w = storageWork{applyDataSlab: slab}
 	maxFree := max(16, p.budget.nodeCount)
 	p.workPoolMu.Lock()
 	if !p.workPoolClosed && len(p.workFree) < maxFree {

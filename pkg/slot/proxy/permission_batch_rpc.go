@@ -125,6 +125,39 @@ func (d *slotMetadataBatchDispatch) runWorker() {
 	d.runLoop()
 }
 
+func (s *Store) runSlotMetadataBatchWorkers(task goruntimeregistry.TaskID, groupCount int, run func(int)) {
+	if s == nil {
+		runSlotMetadataBatchWorkers(task, groupCount, run)
+		return
+	}
+	workers := min(groupCount, permissionBatchSlotWorkers)
+	if workers <= 1 {
+		for i := 0; i < groupCount; i++ {
+			run(i)
+		}
+		return
+	}
+	pool := &s.permissionBatchWorkers
+	if task == goruntimeregistry.TaskSlotRuntimeMetaBatch {
+		pool = &s.runtimeMetaBatchWorkers
+	}
+	d := slotMetadataBatchDispatchPool.Get().(*slotMetadataBatchDispatch)
+	d.next.Store(0)
+	d.groupCount = groupCount
+	d.run = run
+	d.wg.Add(workers - 1)
+	defer func() {
+		d.wg.Wait()
+		d.run = nil
+		d.groupCount = 0
+		slotMetadataBatchDispatchPool.Put(d)
+	}()
+	for range workers - 1 {
+		pool.dispatch(task, d)
+	}
+	d.runLoop()
+}
+
 func runSlotMetadataBatchWorkers(task goruntimeregistry.TaskID, groupCount int, run func(int)) {
 	workers := min(groupCount, permissionBatchSlotWorkers)
 	if workers <= 1 {

@@ -16,7 +16,8 @@ const (
 	sendDeadlineArming  uint32 = 1
 	sendDeadlineReady   uint32 = 2
 
-	maxSendDeadlineTimers = 64
+	maxSendDeadlineTimers   = 64
+	maxSendDeadlineContexts = 128
 )
 
 var closedSendDeadlineDone = func() chan struct{} {
@@ -85,23 +86,53 @@ type sendDeadlinePool struct {
 	mu     sync.Mutex
 	closed bool
 	timers []*sendDeadlineTimer
+	ctxs   []*sendDeadlineContext
 }
 
 func (p *sendDeadlinePool) acquire(parent context.Context, deadline time.Time) *sendDeadlineContext {
 	if parent == nil {
 		parent = context.Background()
 	}
-	dc := &sendDeadlineContext{
-		pool:     p,
-		parent:   parent,
-		deadline: deadline,
+	var dc *sendDeadlineContext
+	if p != nil {
+		p.mu.Lock()
+		if !p.closed {
+			if n := len(p.ctxs); n > 0 {
+				dc = p.ctxs[n-1]
+				p.ctxs[n-1] = nil
+				p.ctxs = p.ctxs[:n-1]
+			}
+		}
+		p.mu.Unlock()
 	}
+	if dc == nil {
+		dc = &sendDeadlineContext{}
+		dc.cancelFromParentFn = dc.cancelFromParent
+	}
+	dc.pool = p
+	dc.parent = parent
+	dc.deadline = deadline
+	dc.armedState.Store(sendDeadlineUnarmed)
+	dc.doneObserved.Store(false)
 	if parent.Err() != nil {
 		dc.state.Store(sendDeadlineCanceled)
 	} else if !time.Now().Before(deadline) {
 		dc.state.Store(sendDeadlineExpired)
+	} else {
+		dc.state.Store(sendDeadlineActive)
 	}
 	return dc
+}
+
+func (p *sendDeadlinePool) putContext(c *sendDeadlineContext) {
+	if p == nil || c == nil {
+		return
+	}
+	p.mu.Lock()
+	if !p.closed && len(p.ctxs) < maxSendDeadlineContexts {
+		p.ctxs = append(p.ctxs, c)
+	}
+	p.mu.Unlock()
 }
 
 func (p *sendDeadlinePool) getTimer() *sendDeadlineTimer {
@@ -121,20 +152,28 @@ func (p *sendDeadlinePool) getTimer() *sendDeadlineTimer {
 }
 
 func (p *sendDeadlinePool) releaseTimer(pt *sendDeadlineTimer) {
+	_ = p.releaseTimerAndReport(pt)
+}
+
+func (p *sendDeadlinePool) releaseTimerAndReport(pt *sendDeadlineTimer) bool {
 	if pt == nil {
-		return
+		return true
 	}
-	if !pt.disarm() || p == nil {
-		return
+	if !pt.disarm() {
+		return false
+	}
+	if p == nil {
+		return true
 	}
 	p.mu.Lock()
 	if !p.closed && len(p.timers) < maxSendDeadlineTimers {
 		p.timers = append(p.timers, pt)
 		p.mu.Unlock()
-		return
+		return true
 	}
 	p.mu.Unlock()
 	pt.stopForClose()
+	return true
 }
 
 func (p *sendDeadlinePool) close() {
@@ -145,6 +184,7 @@ func (p *sendDeadlinePool) close() {
 	p.closed = true
 	timers := p.timers
 	p.timers = nil
+	p.ctxs = nil
 	p.mu.Unlock()
 	for _, pt := range timers {
 		pt.stopForClose()
@@ -153,13 +193,15 @@ func (p *sendDeadlinePool) close() {
 
 // sendDeadlineContext implements context.Context with lazy Done() allocation
 // and zero-allocation InstallLocalTimerNotify / InstallCancelNotify wake hooks.
-// Instances remain unpooled so retained contexts stay memory-safe after cancel.
+// Instances are recycled only through release() when completed cleanly with no
+// Done() observation, live parent before deadline, and clean timer disarming.
 type sendDeadlineContext struct {
-	pool       *sendDeadlinePool
-	parent     context.Context
-	deadline   time.Time
-	state      atomic.Uint32
-	armedState atomic.Uint32
+	pool         *sendDeadlinePool
+	parent       context.Context
+	deadline     time.Time
+	state        atomic.Uint32
+	armedState   atomic.Uint32
+	doneObserved atomic.Bool
 
 	mu                 sync.Mutex
 	done               chan struct{}
@@ -201,6 +243,7 @@ func (c *sendDeadlineContext) Err() error {
 }
 
 func (c *sendDeadlineContext) Done() <-chan struct{} {
+	c.doneObserved.Store(true)
 	if c.state.Load() != sendDeadlineActive {
 		return closedSendDeadlineDone
 	}
@@ -388,6 +431,79 @@ func (c *sendDeadlineContext) cancel() {
 		return
 	}
 	c.terminate(sendDeadlineCanceled, false)
+}
+
+// release cancels c and recycles it into its sendDeadlinePool ONLY when c
+// completed cleanly with no Done() observation, a live non-canceled parent
+// before deadline, no concurrent expiry/cancel, no armed AfterFunc/notify hooks
+// remaining, and clean timer disarming. Any other state retires c permanently
+// so late context readers continue observing a valid terminal Context.
+func (c *sendDeadlineContext) release() {
+	if c == nil {
+		return
+	}
+	if c.pool == nil || c.doneObserved.Load() || c.parent.Err() != nil || !time.Now().Before(c.deadline) {
+		c.terminate(sendDeadlineCanceled, false)
+		return
+	}
+	if !c.state.CompareAndSwap(sendDeadlineActive, sendDeadlineCanceled) {
+		c.terminate(sendDeadlineCanceled, false)
+		return
+	}
+	if c.armedState.Load() == sendDeadlineUnarmed {
+		if c.doneObserved.Load() || c.parent.Err() != nil || !time.Now().Before(c.deadline) {
+			return
+		}
+		pool := c.pool
+		c.pool = nil
+		c.parent = nil
+		c.deadline = time.Time{}
+		c.state.Store(sendDeadlineActive)
+		pool.putContext(c)
+		return
+	}
+	c.mu.Lock()
+	pt := c.timer
+	c.timer = nil
+	stopParent := c.stopParent
+	c.stopParent = nil
+	parentLCN := c.parentLCN
+	c.parentLCN = nil
+	notify := c.notify
+	c.notify = nil
+	canRecycle := !c.doneObserved.Load() &&
+		c.done == nil &&
+		!c.closed &&
+		stopParent == nil &&
+		parentLCN == nil &&
+		notify == nil &&
+		c.parent.Err() == nil &&
+		time.Now().Before(c.deadline)
+	if notify != nil {
+		notify()
+	}
+	if !c.closed && c.done != nil {
+		c.closed = true
+		close(c.done)
+	}
+	c.mu.Unlock()
+
+	if parentLCN != nil {
+		parentLCN.DetachLocalTimerNotify()
+	}
+	if stopParent != nil {
+		stopParent()
+	}
+	timerClean := c.pool.releaseTimerAndReport(pt)
+	if canRecycle && timerClean && !c.doneObserved.Load() && c.parent.Err() == nil {
+		pool := c.pool
+		c.pool = nil
+		c.parent = nil
+		c.deadline = time.Time{}
+		c.armedState.Store(sendDeadlineUnarmed)
+		c.state.Store(sendDeadlineActive)
+		pool.putContext(c)
+	}
 }
 
 func (c *sendDeadlineContext) cancelFromParent() {

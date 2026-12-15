@@ -304,7 +304,7 @@ func (s *Store) executeRuntimeMetaNodeTasks(
 	readOnly bool,
 	results []ChannelRuntimeMetaReadResult,
 ) {
-	runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotRuntimeMetaBatch, len(tasks), func(taskIdx int) {
+	s.runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotRuntimeMetaBatch, len(tasks), func(taskIdx int) {
 		task := tasks[taskIdx]
 		if task.local {
 			s.runLocalRuntimeMetaSlots(ctx, keys, task.slots, readOnly, results)

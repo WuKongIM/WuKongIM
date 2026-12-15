@@ -545,8 +545,12 @@ func (e *channelEntry) stageTruncateDurableProposals(ctx context.Context, batch 
 	if err := e.validateMQTTSourceTruncation(ctx, to); err != nil {
 		return err
 	}
-	if err := e.stageMQTTActivation(batch, nil, nil, to); err != nil {
+	finishMQTT, err := e.stageMQTTActivation(batch, nil, nil, to)
+	if err != nil {
 		return err
+	}
+	if finishMQTT != nil {
+		defer finishMQTT()
 	}
 	if err := e.validateDurableProposalCommandIndex(ctx); err != nil {
 		return err

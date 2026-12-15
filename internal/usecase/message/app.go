@@ -89,22 +89,23 @@ type App struct {
 	updateSubscribers  UpdateSubscribers
 	updateCommitted    func(metadb.MessageUpdate)
 	// commandChannels applies the deployment suffix without process-global state.
-	commandChannels         runtimechannelid.CommandCodec
-	submitter               Submitter
-	batchAdmission          BatchAdmission
-	reader                  ChannelMessageReader
-	persistedReader         ChannelMessageBatchReader
-	lookupReader            CommittedMessageReader
-	memberships             SyncMembershipStore
-	channelState            SyncChannelStateStore
-	eventStore              MessageEventStore
-	eventNotifications      EventNotificationSender
-	eventSubscribers        UpdateSubscribers
-	eventNotificationResult func(error)
-	agentGroupReader        AgentGroupReader
-	agentGroupMemberReader  agentGroupMemberReader
-	streamFinishOffline     StreamFinishOfflineDispatcher
-	streamFinishObserver    func(outcome string, count int)
+	commandChannels                runtimechannelid.CommandCodec
+	submitter                      Submitter
+	batchAdmission                 BatchAdmission
+	batchAdmissionReleasesContexts bool
+	reader                         ChannelMessageReader
+	persistedReader                ChannelMessageBatchReader
+	lookupReader                   CommittedMessageReader
+	memberships                    SyncMembershipStore
+	channelState                   SyncChannelStateStore
+	eventStore                     MessageEventStore
+	eventNotifications             EventNotificationSender
+	eventSubscribers               UpdateSubscribers
+	eventNotificationResult        func(error)
+	agentGroupReader               AgentGroupReader
+	agentGroupMemberReader         agentGroupMemberReader
+	streamFinishOffline            StreamFinishOfflineDispatcher
+	streamFinishObserver           func(outcome string, count int)
 	// eventNotificationSlots caps active request-owned fanouts; there is no waiting queue.
 	eventNotificationSlots chan struct{}
 	threadSummaries        ThreadSummaryStore
@@ -146,44 +147,49 @@ func New(opts Options) *App {
 	if agReader != nil {
 		agMemberReader = agReader
 	}
+	batchAdmissionReleasesContexts := false
+	if ephemeral, ok := opts.BatchAdmission.(ephemeralContextBatchAdmission); ok && ephemeral.ReleasesItemContextsBeforeCallback() {
+		batchAdmissionReleasesContexts = true
+	}
 	return &App{
 		permissionObserver: opts.PermissionObserver,
 		updates:            opts.Updates,
 		contentEpoch:       opts.ContentEpoch,
 		updateHints:        opts.UpdateHints, updateSubscribers: opts.UpdateSubscribers,
-		updateCommitted:         opts.UpdateCommitted,
-		commandChannels:         runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix},
-		submitter:               opts.Submitter,
-		batchAdmission:          opts.BatchAdmission,
-		reader:                  opts.Reader,
-		persistedReader:         opts.PersistedReader,
-		lookupReader:            opts.LookupReader,
-		memberships:             opts.Memberships,
-		channelState:            opts.ChannelState,
-		eventStore:              opts.EventStore,
-		eventNotifications:      opts.EventNotifications,
-		eventSubscribers:        opts.EventSubscribers,
-		eventNotificationResult: opts.EventNotificationResult,
-		agentGroupReader:        agReader,
-		agentGroupMemberReader:  agMemberReader,
-		streamFinishOffline:     opts.StreamFinishOffline,
-		streamFinishObserver:    opts.AgentGroupStreamFinishObserver,
-		eventNotificationSlots:  make(chan struct{}, 4),
-		threadSummaries:         opts.ThreadSummaries,
-		threadRoots:             newThreadRootCache(),
-		memberListIDs:           newMemberListIDCache(),
-		permissions:             permissions,
-		permissionBatch:         permissionBatch,
-		permissionAuthority:     opts.PermissionStore,
-		personDirectory:         opts.PersonDirectory,
-		sendHook:                opts.SendHook,
-		beforeSendWebhook:       opts.BeforeSendWebhook,
-		systemUIDs:              opts.SystemUIDs,
-		personWhitelistEnabled:  opts.PersonWhitelistEnabled,
-		systemDeviceID:          opts.SystemDeviceID,
-		now:                     opts.Now,
-		sendBatchObserver:       opts.SendBatchObserver,
-		deadlinePool:            &sendDeadlinePool{},
+		updateCommitted:                opts.UpdateCommitted,
+		commandChannels:                runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix},
+		submitter:                      opts.Submitter,
+		batchAdmission:                 opts.BatchAdmission,
+		batchAdmissionReleasesContexts: batchAdmissionReleasesContexts,
+		reader:                         opts.Reader,
+		persistedReader:                opts.PersistedReader,
+		lookupReader:                   opts.LookupReader,
+		memberships:                    opts.Memberships,
+		channelState:                   opts.ChannelState,
+		eventStore:                     opts.EventStore,
+		eventNotifications:             opts.EventNotifications,
+		eventSubscribers:               opts.EventSubscribers,
+		eventNotificationResult:        opts.EventNotificationResult,
+		agentGroupReader:               agReader,
+		agentGroupMemberReader:         agMemberReader,
+		streamFinishOffline:            opts.StreamFinishOffline,
+		streamFinishObserver:           opts.AgentGroupStreamFinishObserver,
+		eventNotificationSlots:         make(chan struct{}, 4),
+		threadSummaries:                opts.ThreadSummaries,
+		threadRoots:                    newThreadRootCache(),
+		memberListIDs:                  newMemberListIDCache(),
+		permissions:                    permissions,
+		permissionBatch:                permissionBatch,
+		permissionAuthority:            opts.PermissionStore,
+		personDirectory:                opts.PersonDirectory,
+		sendHook:                       opts.SendHook,
+		beforeSendWebhook:              opts.BeforeSendWebhook,
+		systemUIDs:                     opts.SystemUIDs,
+		personWhitelistEnabled:         opts.PersonWhitelistEnabled,
+		systemDeviceID:                 opts.SystemDeviceID,
+		now:                            opts.Now,
+		sendBatchObserver:              opts.SendBatchObserver,
+		deadlinePool:                   &sendDeadlinePool{},
 	}
 }
 

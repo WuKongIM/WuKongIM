@@ -129,7 +129,14 @@ func readMQTTActivationEvidence(view proposalReadView, key ChannelKey) (mqttActi
 // stageMQTTActivation projects exact controls and HW in their owning physical
 // batch. keepThrough is MaxUint64 unless replacing/truncating an uncommitted
 // suffix. The caller owns checkpointMu; new controls also own appendMu.
+// When an MQTT activation or source key is staged, it returns a non-nil finish
+// callback that the caller must invoke after the physical commit completes or
+// aborts so database-wide MQTT absence witnesses remain fenced across commits.
 func (e *channelEntry) loadMQTTActivationCached() (DurableProposalManifest, bool, error) {
+	generation, stable := e.db.retentionReadGeneration()
+	if stable && e.mqttActivationAbsentGen.Load() == generation+1 {
+		return DurableProposalManifest{}, false, nil
+	}
 	keyScratch := borrowKeyScratch()
 	defer releaseKeyScratch(keyScratch)
 	key := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDMQTTActivation)
@@ -139,36 +146,59 @@ func (e *channelEntry) loadMQTTActivationCached() (DurableProposalManifest, bool
 		manifest, decErr = decodeMQTTActivation(key, value)
 		return decErr
 	})
-	return manifest, ok && err == nil, err
+	if err != nil {
+		return DurableProposalManifest{}, false, err
+	}
+	if !ok && stable {
+		if current, idle := e.db.retentionReadGeneration(); idle && current == generation {
+			e.mqttActivationAbsentGen.Store(generation + 1)
+		}
+	}
+	return manifest, ok, nil
 }
 
-func (e *channelEntry) stageMQTTActivation(batch *engine.Batch, checkpoint *Checkpoint, proposals []durableProposalRecord, keepThrough uint64) error {
+func (e *channelEntry) stageMQTTActivation(batch *engine.Batch, checkpoint *Checkpoint, proposals []durableProposalRecord, keepThrough uint64) (func(), error) {
 	hasControl := false
 	for _, p := range proposals {
 		hasControl = hasControl || p.manifest.Version == quorumlog.MQTTSourceProposalManifestVersion
 	}
 	if checkpoint == nil && !hasControl && keepThrough == math.MaxUint64 {
-		return nil
+		return nil, nil
 	}
 	_, exists, err := e.loadMQTTActivationCached()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !exists && !hasControl {
-		return nil
+		return nil, nil
+	}
+	var finish func()
+	succeeded := false
+	defer func() {
+		if !succeeded && finish != nil {
+			finish()
+		}
+	}()
+	beginMutation := func() {
+		if finish == nil {
+			finish = e.db.beginRetentionMutation()
+		}
+		e.mqttActivationAbsentGen.Store(0)
+		e.mqttSourceAbsentGen.Store(0)
 	}
 	current, err := readMQTTActivationEvidence(e.db.engine, e.key)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	candidate, present := current.manifest, current.present
 	if present && candidate.LastOffset > keepThrough {
 		if current.sourcePresent || current.checkpoint.HW >= candidate.LastOffset {
-			return dberrors.ErrConflict
+			return nil, dberrors.ErrConflict
 		}
 		present = false
+		beginMutation()
 		if err := batch.Delete(mqttActivationKey(e.key)); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for _, p := range proposals {
@@ -177,52 +207,56 @@ func (e *channelEntry) stageMQTTActivation(batch *engine.Batch, checkpoint *Chec
 		}
 		if !present {
 			if current.sourcePresent {
-				return dberrors.ErrConflict
+				return nil, dberrors.ErrConflict
 			}
 			candidate, present = p.manifest, true
+			beginMutation()
 			key := mqttActivationKey(e.key)
 			value := rowcodec.Wrap(key, 1, rowcodec.CodecFixed, rowcodec.FlagChecksum, encodeDurableProposalRecord(p))
 			if err := batch.Set(key, value); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 	if !present {
-		return nil
+		succeeded = true
+		return finish, nil
 	}
 	next := current.checkpoint
 	if checkpoint != nil {
 		next = *checkpoint
 	}
 	if !current.checkpointPresent && checkpoint == nil {
-		return dberrors.ErrCorruptState
+		return nil, dberrors.ErrCorruptState
 	}
 	if next.HW < current.checkpoint.HW || validateCheckpoint(next) != nil {
-		return dberrors.ErrConflict
+		return nil, dberrors.ErrConflict
 	}
 	limit := candidate.BaseOffset
 	if current.sourcePresent {
 		limit = current.source.CopiedThrough
 	}
 	if b, ok, err := e.db.engine.Get(encodeRetentionStateKey(e.key)); err != nil {
-		return err
+		return nil, err
 	} else if ok {
 		r, err := decodeRetentionState(b)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if r.PhysicalRetentionThroughSeq > limit {
-			return dberrors.ErrCorruptState
+			return nil, dberrors.ErrCorruptState
 		}
 	}
 	if next.HW >= candidate.LastOffset && !current.sourcePresent {
+		beginMutation()
 		source := MQTTSourceState{Generation: quorumlog.MQTTSourceGeneration(candidate.CommandID), Revision: 1, StartAfter: candidate.BaseOffset, CopiedThrough: candidate.BaseOffset}
 		key := mqttSourceKey(e.key)
 		if err := batch.Set(key, encodeMQTTSourceState(key, source)); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	succeeded = true
+	return finish, nil
 }
 
 // mqttActivationCheckpoint pins only activated/pending logs. Native checkpoints

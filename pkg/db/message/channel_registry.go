@@ -37,6 +37,9 @@ type channelWarmState struct {
 	idempotencyMembership       idempotencyMembershipFilter
 	idempotencyMembershipLoaded bool
 	durableProposalTail         *durableProposalTail
+	authorityPromise            authorityPromiseCache
+	mqttActivationAbsentGen     uint64
+	mqttSourceAbsentGen         uint64
 	ordinaryIndexProofEpoch     uint64
 	retentionRead               *retentionReadState
 }
@@ -225,6 +228,9 @@ func (r *channelRegistry) acquireEntryWithMode(db *MessageDB, key ChannelKey, id
 			entry.idempotencyMembership = warm.idempotencyMembership
 			entry.idempotencyMembershipLoaded = warm.idempotencyMembershipLoaded
 			entry.durableProposalTail = warm.durableProposalTail
+			entry.authorityPromise = warm.authorityPromise
+			entry.mqttActivationAbsentGen.Store(warm.mqttActivationAbsentGen)
+			entry.mqttSourceAbsentGen.Store(warm.mqttSourceAbsentGen)
 			entry.ordinaryIndexProofEpoch.Store(warm.ordinaryIndexProofEpoch)
 			entry.retentionRead.Store(warm.retentionRead)
 		}
@@ -266,6 +272,8 @@ func (r *channelRegistry) freeEntryLocked(entry *channelEntry) {
 	entry.idempotencyMembershipLoaded = false
 	entry.durableProposalTail = nil
 	entry.authorityPromise = authorityPromiseCache{}
+	entry.mqttActivationAbsentGen.Store(0)
+	entry.mqttSourceAbsentGen.Store(0)
 	entry.ordinaryIndexProofEpoch.Store(0)
 	entry.retentionRead.Store(nil)
 	entry.leo.Store(0)
@@ -406,6 +414,9 @@ func (r *channelRegistry) retainWarmLocked(entry *channelEntry) {
 		idempotencyMembership:       entry.idempotencyMembership,
 		idempotencyMembershipLoaded: entry.idempotencyMembershipLoaded,
 		durableProposalTail:         entry.durableProposalTail,
+		authorityPromise:            entry.authorityPromise,
+		mqttActivationAbsentGen:     entry.mqttActivationAbsentGen.Load(),
+		mqttSourceAbsentGen:         entry.mqttSourceAbsentGen.Load(),
 		ordinaryIndexProofEpoch:     entry.ordinaryIndexProofEpoch.Load(),
 		retentionRead:               entry.retentionRead.Load(),
 	}

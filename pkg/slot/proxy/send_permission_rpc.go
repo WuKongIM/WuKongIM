@@ -657,7 +657,7 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 			s.executeSendPermissionEnvelope(ctx, envelopes[0], out, published, completed, attempt == 0)
 		} else if len(envelopes) > 1 {
 			allowRetry := attempt == 0
-			runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(envelopes), func(i int) {
+			s.runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(envelopes), func(i int) {
 				s.executeSendPermissionEnvelope(ctx, envelopes[i], out, published, completed, allowRetry)
 			})
 		}
@@ -746,8 +746,8 @@ func (s *Store) callSendPermissionInto(ctx context.Context, q sendPermissionRequ
 		var capture *rpctrace.TerminalCapture
 		ctx, capture = rpctrace.WithPassiveTerminalCapture(ctx)
 		defer func() {
-			if ref := sendtrace.RPCReferenceForTerminal(capture.Snapshot()); ref != nil {
-				attempts.RecordRPC(*ref)
+			if ref, ok := sendtrace.RPCReferenceValueForTerminal(capture.Snapshot()); ok {
+				attempts.RecordRPC(ref)
 			}
 		}()
 	}
@@ -1090,7 +1090,7 @@ func (s *Store) serveAdmittedSendPermissionsInto(ctx context.Context, q sendPerm
 	}); ok {
 		s.serveAdmittedSendPermissionsBatchedInto(ctx, q, out.Groups, total, batchReader, replyScratch)
 	} else {
-		runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(q.Groups), func(i int) { out.Groups[i] = s.readSendPermissionSlot(ctx, q.Groups[i]) })
+		s.runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(q.Groups), func(i int) { out.Groups[i] = s.readSendPermissionSlot(ctx, q.Groups[i]) })
 	}
 	result = rpctrace.ResultOK
 	if rpctrace.From(ctx) != nil {

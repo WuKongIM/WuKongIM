@@ -325,6 +325,22 @@ type DurableAppliedStateMachine interface {
 	DurableAppliedIndex(ctx context.Context) (uint64, error)
 }
 
+// PrefixSnapshotStateMachine optionally reserves prefixLen leading zero bytes
+// at the start of Snapshot.Data so Multi-Raft can stamp its outer snapshot
+// envelope header in place without allocating and copying the full payload.
+type PrefixSnapshotStateMachine interface {
+	StateMachine
+	SnapshotWithPrefix(ctx context.Context, prefixLen int) (Snapshot, error)
+}
+
+// BorrowedApplyCommandStateMachine optionally advertises that Apply and
+// ApplyBatch decode or persist Command.Data synchronously and never retain raw
+// Command.Data slices after returning, allowing pooled storageWork apply slabs.
+type BorrowedApplyCommandStateMachine interface {
+	StateMachine
+	SupportsBorrowedApplyCommandData() bool
+}
+
 type Command struct {
 	SlotID   SlotID
 	HashSlot uint16

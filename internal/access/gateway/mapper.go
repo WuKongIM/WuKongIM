@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"sync"
+
 	"github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	coregateway "github.com/WuKongIM/WuKongIM/pkg/gateway"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/session"
@@ -80,6 +82,15 @@ func applySendTraceMetadata(cmd *message.SendCommand, pkt *frame.SendPacket, tra
 	cmd.ChannelKey = sendtrace.ChannelKeyFromID(pkt.ChannelID, pkt.ChannelType)
 }
 
+// sendackPacketPool recycles *frame.SendackPacket instances strictly on
+// sessions whose OutboundFrameReuseHint guarantees synchronous frame encoding
+// before WriteFrame returns.
+var sendackPacketPool = sync.Pool{
+	New: func() any {
+		return new(frame.SendackPacket)
+	},
+}
+
 func writeSendack(ctx *coregateway.Context, pkt *frame.SendPacket, result message.SendResult) error {
 	if ctx == nil || ctx.Session == nil {
 		return ErrUnauthenticatedSession
@@ -89,6 +100,20 @@ func writeSendack(ctx *coregateway.Context, pkt *frame.SendPacket, result messag
 	if pkt != nil {
 		clientSeq = pkt.ClientSeq
 		clientMsgNo = pkt.ClientMsgNo
+	}
+	if hint, ok := ctx.Session.(session.OutboundFrameReuseHint); ok && hint.CanReuseOutboundFrame() {
+		ack := sendackPacketPool.Get().(*frame.SendackPacket)
+		*ack = frame.SendackPacket{
+			MessageID:   int64(result.MessageID),
+			MessageSeq:  result.MessageSeq,
+			ClientSeq:   clientSeq,
+			ClientMsgNo: clientMsgNo,
+			ReasonCode:  mapReason(result.Reason),
+		}
+		err := ctx.WriteFrame(ack)
+		*ack = frame.SendackPacket{}
+		sendackPacketPool.Put(ack)
+		return err
 	}
 	return ctx.WriteFrame(&frame.SendackPacket{
 		MessageID:   int64(result.MessageID),

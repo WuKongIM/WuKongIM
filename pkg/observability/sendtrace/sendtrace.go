@@ -197,6 +197,12 @@ type Sink interface {
 	RecordSendTrace(Event)
 }
 
+// RPCReferenceValueSink is optionally implemented by sinks that inspect or
+// sample an event before cloning a value-passed RPCReference onto the heap.
+type RPCReferenceValueSink interface {
+	RecordSendTraceWithRPCReference(Event, RPCReference, bool)
+}
+
 type sinkHolder struct {
 	sink Sink
 }
@@ -266,4 +272,33 @@ func Record(event Event) {
 		event.At = time.Now()
 	}
 	holder.sink.RecordSendTrace(event)
+}
+
+// RecordWithRPCReference emits event with an optional value-passed RPCReference.
+// Sinks implementing RPCReferenceValueSink avoid heap-cloning the reference on
+// sampled-out events; plain Sink implementations receive a validated clone.
+func RecordWithRPCReference(event Event, ref RPCReference, hasRef bool) {
+	holder := activeSink.Load()
+	if holder == nil || holder.sink == nil {
+		return
+	}
+	if event.At.IsZero() {
+		event.At = time.Now()
+	}
+	if valueSink, ok := holder.sink.(RPCReferenceValueSink); ok {
+		valueSink.RecordSendTraceWithRPCReference(event, ref, hasRef)
+		return
+	}
+	if hasRef && event.RPCReference == nil {
+		event.RPCReference = cloneValidRPCReferenceValue(ref)
+	}
+	holder.sink.RecordSendTrace(event)
+}
+
+func cloneValidRPCReferenceValue(ref RPCReference) *RPCReference {
+	if !ref.Valid() {
+		return nil
+	}
+	cloned := ref
+	return &cloned
 }
