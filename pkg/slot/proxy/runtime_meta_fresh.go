@@ -26,6 +26,18 @@ func validRuntimeMetaFreshRequest(req runtimeMetaRPCRequest) bool {
 // GetChannelRuntimeMetaFresh performs a fresh Slot quorum/apply point read.
 // It never creates metadata, uses a replica read or downgrades to a legacy codec.
 func (s *Store) GetChannelRuntimeMetaFresh(ctx context.Context, id string, typ int64) (metadb.ChannelRuntimeMeta, error) {
+	return s.getChannelRuntimeMetaFreshWithMode(ctx, id, typ, false)
+}
+
+// GetChannelRuntimeMetaFreshReadOnly performs the same fresh Slot quorum/apply
+// point read as GetChannelRuntimeMetaFresh, but on a local leader cache hit may
+// borrow cached read-only Replicas/ISR slices without cloning. Callers must
+// treat returned slices as strictly read-only.
+func (s *Store) GetChannelRuntimeMetaFreshReadOnly(ctx context.Context, id string, typ int64) (metadb.ChannelRuntimeMeta, error) {
+	return s.getChannelRuntimeMetaFreshWithMode(ctx, id, typ, true)
+}
+
+func (s *Store) getChannelRuntimeMetaFreshWithMode(ctx context.Context, id string, typ int64, readOnly bool) (metadb.ChannelRuntimeMeta, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -44,7 +56,7 @@ func (s *Store) GetChannelRuntimeMetaFresh(ctx context.Context, id string, typ i
 	var meta metadb.ChannelRuntimeMeta
 	var err error
 	if s.shouldServeSlotLocally(slot) {
-		meta, err = s.readRuntimeMetaFreshLocal(ctx, req)
+		meta, err = s.readRuntimeMetaFreshLocalWithMode(ctx, req, readOnly)
 	} else {
 		var body []byte
 		body, err = encodeRuntimeMetaRPCRequestBinary(req)
@@ -87,6 +99,10 @@ func (s *Store) GetChannelRuntimeMetaFresh(ctx context.Context, id string, typ i
 // readRuntimeMetaFreshLocal fences both found and absent rows with fresh local
 // leadership and applied progress. A barrier cannot be replaced by forwarding.
 func (s *Store) readRuntimeMetaFreshLocal(ctx context.Context, req runtimeMetaRPCRequest) (metadb.ChannelRuntimeMeta, error) {
+	return s.readRuntimeMetaFreshLocalWithMode(ctx, req, false)
+}
+
+func (s *Store) readRuntimeMetaFreshLocalWithMode(ctx context.Context, req runtimeMetaRPCRequest, readOnly bool) (metadb.ChannelRuntimeMeta, error) {
 	if !validRuntimeMetaFreshRequest(req) || req.CodecVersion != 3 {
 		return metadb.ChannelRuntimeMeta{}, metadb.ErrInvalidArgument
 	}
@@ -118,7 +134,15 @@ func (s *Store) readRuntimeMetaFreshLocal(ctx context.Context, req runtimeMetaRP
 	if err != nil {
 		return metadb.ChannelRuntimeMeta{}, err
 	}
-	meta, readErr := s.db.ForHashSlot(hashSlot).GetChannelRuntimeMeta(ctx, req.ChannelID, req.ChannelType)
+	var (
+		meta    metadb.ChannelRuntimeMeta
+		readErr error
+	)
+	if readOnly {
+		meta, readErr = s.db.ForHashSlot(hashSlot).GetChannelRuntimeMetaReadOnly(ctx, req.ChannelID, req.ChannelType)
+	} else {
+		meta, readErr = s.db.ForHashSlot(hashSlot).GetChannelRuntimeMeta(ctx, req.ChannelID, req.ChannelType)
+	}
 	if readErr != nil && !errors.Is(readErr, metadb.ErrNotFound) {
 		return metadb.ChannelRuntimeMeta{}, readErr
 	}

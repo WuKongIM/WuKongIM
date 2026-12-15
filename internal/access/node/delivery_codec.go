@@ -446,9 +446,13 @@ func decodeOnlineDeliveryPushRequestInto(
 	if env.MessageSeq, offset, err = readUvarint(body, offset); err != nil {
 		return onlinedelivery.OwnerPush{}, err
 	}
-	// ChannelID and route UIDs remain individually copied so AckTracker entries
-	// never pin a batch-wide string arena across unrelated sessions.
-	if env.ChannelID, offset, err = readString(body, offset); err != nil {
+	// Borrow ChannelID bytes from body until routeCount is known: for single-route
+	// pushes (routeCount == 1) there are no unrelated sessions to pin, so ChannelID
+	// and routes[0].UID pack cleanly into scratch.arena (1 allocation total). For
+	// multi-route fanouts, ChannelID and per-route UIDs remain individually copied
+	// so AckTracker entries never pin a batch-wide string arena across sessions.
+	var channelIDRaw []byte
+	if channelIDRaw, offset, err = readBytesBorrowed(body, offset); err != nil {
 		return onlinedelivery.OwnerPush{}, err
 	}
 	if env.ChannelType, offset, err = readByte(body, offset, "delivery channel type"); err != nil {
@@ -528,6 +532,20 @@ func decodeOnlineDeliveryPushRequestInto(
 		return onlinedelivery.OwnerPush{}, err
 	}
 	offset = next
+	var (
+		channelIDSpan      deliveryStringSpan
+		singleRouteUIDSpan deliveryStringSpan
+		packSingleRoute    = routeCount == 1
+	)
+	if packSingleRoute {
+		if len(channelIDRaw) > 0 {
+			start := len(scratch.arena)
+			scratch.arena = append(scratch.arena, channelIDRaw...)
+			channelIDSpan = deliveryStringSpan{start: uint32(start), end: uint32(len(scratch.arena))}
+		}
+	} else if len(channelIDRaw) > 0 {
+		env.ChannelID = string(channelIDRaw)
+	}
 	if routeCount > 0 {
 		if err := validateDeliveryCollectionLen(routeCount, len(body)-offset, "delivery routes"); err != nil {
 			return onlinedelivery.OwnerPush{}, err
@@ -554,8 +572,14 @@ func decodeOnlineDeliveryPushRequestInto(
 		recentDeviceNext := 0
 		for i := 0; i < n; i++ {
 			var route onlinedelivery.Route
-			if route.UID, offset, err = readString(body, offset); err != nil {
-				return onlinedelivery.OwnerPush{}, err
+			if packSingleRoute {
+				if singleRouteUIDSpan, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+					return onlinedelivery.OwnerPush{}, err
+				}
+			} else {
+				if route.UID, offset, err = readString(body, offset); err != nil {
+					return onlinedelivery.OwnerPush{}, err
+				}
 			}
 			if route.OwnerNodeID, offset, err = readUvarint(body, offset); err != nil {
 				return onlinedelivery.OwnerPush{}, err
@@ -590,6 +614,12 @@ func decodeOnlineDeliveryPushRequestInto(
 
 	if len(scratch.arena) > 0 {
 		arena := string(scratch.arena)
+		if packSingleRoute {
+			env.ChannelID = spanString(arena, channelIDSpan)
+			if len(push.Routes) == 1 {
+				push.Routes[0].UID = spanString(arena, singleRouteUIDSpan)
+			}
+		}
 		env.FromUID = spanString(arena, fromSpan)
 		env.ClientMsgNo = spanString(arena, clientMsgNoSpan)
 		env.Topic = spanString(arena, topicSpan)

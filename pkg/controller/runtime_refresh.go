@@ -99,8 +99,46 @@ func (r *Runtime) publishIfChangedMeta(ctx context.Context, revision uint64, che
 }
 
 func (r *Runtime) publishFromState(ctx context.Context) error {
-	st := r.sm.Snapshot(ctx)
-	return r.publishOwnedState(st)
+	r.mu.RLock()
+	lastSMSeq := r.smPresenceSeq
+	prevRTSeq := r.presenceSeq
+	prevPresence := r.state.Presence
+	r.mu.RUnlock()
+
+	st, smSeq, reused := r.sm.SnapshotForRuntime(ctx, lastSMSeq)
+	if reused {
+		// r.state.Presence is exclusively owned by Runtime and never mutated in place.
+		st.Presence = prevPresence
+		if err := st.Validate(); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		if r.smPresenceSeq == smSeq && r.presenceSeq == prevRTSeq {
+			r.state = st
+			r.signalWatchWake()
+			if r.shouldPublishStateEvents() {
+				publishLatestStateEvent(r.watch, st)
+			}
+			r.mu.Unlock()
+			return nil
+		}
+		r.mu.Unlock()
+		// A concurrent non-health publication raced; fall back to a full snapshot.
+		st, smSeq, _ = r.sm.SnapshotForRuntime(ctx, 0)
+	}
+	if err := st.Validate(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.presenceSeq++
+	r.smPresenceSeq = smSeq
+	r.state = st
+	r.signalWatchWake()
+	if r.shouldPublishStateEvents() {
+		publishLatestStateEvent(r.watch, st)
+	}
+	r.mu.Unlock()
+	return nil
 }
 
 func (r *Runtime) publishState(st ClusterState) error {
@@ -115,10 +153,29 @@ func (r *Runtime) publishOwnedState(owned ClusterState) error {
 		return err
 	}
 	r.mu.Lock()
+	r.presenceSeq++
+	r.smPresenceSeq = 0
 	r.state = owned
-	publishLatestStateEvent(r.watch, owned)
+	r.signalWatchWake()
+	if r.shouldPublishStateEvents() {
+		publishLatestStateEvent(r.watch, owned)
+	}
 	r.mu.Unlock()
 	return nil
+}
+
+func (r *Runtime) shouldPublishStateEvents() bool {
+	return !r.wakeWatchObserved.Load() || r.watchObserved.Load()
+}
+
+func (r *Runtime) signalWatchWake() {
+	if r.watchWake == nil {
+		return
+	}
+	select {
+	case r.watchWake <- struct{}{}:
+	default:
+	}
 }
 
 func publishLatestStateEvent(ch chan StateEvent, st ClusterState) {

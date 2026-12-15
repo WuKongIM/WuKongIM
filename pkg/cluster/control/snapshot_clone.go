@@ -2,6 +2,17 @@ package control
 
 // Clone returns a deep copy that callers may mutate independently.
 func (s Snapshot) Clone() Snapshot {
+	return s.clone(true)
+}
+
+// CloneWithoutPresence returns a deep copy with Presence omitted, avoiding
+// cloning PresenceState.Generations for callers that do not read presence
+// state or carry forward an existing detached Presence snapshot.
+func (s Snapshot) CloneWithoutPresence() Snapshot {
+	return s.clone(false)
+}
+
+func (s Snapshot) clone(includePresence bool) Snapshot {
 	out := s
 	out.Nodes = append([]Node(nil), s.Nodes...)
 	if len(out.Nodes) > 0 {
@@ -80,9 +91,12 @@ func (s Snapshot) Clone() Snapshot {
 		opsMCP.Credentials = append([]OpsMCPCredential(nil), s.OpsMCP.Credentials...)
 		out.OpsMCP = &opsMCP
 	}
-	if s.Presence != nil {
+	if includePresence && s.Presence != nil {
 		presence := s.Presence.Clone()
 		out.Presence = &presence
+	} else {
+		out.Presence = nil
+		out.PresenceRosterCurrent = false
 	}
 	return out
 }

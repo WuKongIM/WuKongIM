@@ -53,6 +53,21 @@ func (s *Snapshot) NewBorrowedIter(start, end []byte) (*Iter, error) {
 	return &Iter{iter: iter}, nil
 }
 
+// AcquireViewIter opens an iterator over caller-pinned bounds [start, end) in
+// the pinned snapshot using a pooled *Iter wrapper without a closure callback.
+// Callers must keep start/end immutable until ReleaseViewIter(iter) returns.
+func (s *Snapshot) AcquireViewIter(start, end []byte) (*Iter, error) {
+	if s == nil || s.snapshot == nil {
+		return nil, dberrors.ErrClosed
+	}
+	opts := pebble.IterOptions{LowerBound: start, UpperBound: end}
+	iter, err := s.snapshot.NewIter(&opts)
+	if err != nil {
+		return nil, err
+	}
+	return acquireViewIter(iter), nil
+}
+
 // ViewIter opens an iterator over caller-pinned bounds [start, end) in the
 // pinned snapshot without cloning bound slices, closing it before return.
 func (s *Snapshot) ViewIter(start, end []byte, fn func(*Iter) error) error {

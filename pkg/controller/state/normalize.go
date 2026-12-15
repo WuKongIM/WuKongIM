@@ -226,6 +226,17 @@ func taskProgressIsNormalized(task *ReconcileTask) bool {
 
 // Clone returns a deep copy of the cluster state.
 func (s ClusterState) Clone() ClusterState {
+	return s.clone(true)
+}
+
+// CloneWithoutPresence returns a deep copy of the cluster state with Presence
+// cleared, avoiding cloning PresenceState.Generations for callers that do not
+// read presence state or carry forward an existing detached Presence snapshot.
+func (s ClusterState) CloneWithoutPresence() ClusterState {
+	return s.clone(false)
+}
+
+func (s ClusterState) clone(includePresence bool) ClusterState {
 	out := s
 	out.Controllers = cloneSlice(s.Controllers)
 	out.Nodes = cloneSlice(s.Nodes)
@@ -316,9 +327,11 @@ func (s ClusterState) Clone() ClusterState {
 		opsMCP := s.OpsMCP.Clone()
 		out.OpsMCP = &opsMCP
 	}
-	if s.Presence != nil {
+	if includePresence && s.Presence != nil {
 		presence := s.Presence.Clone()
 		out.Presence = &presence
+	} else {
+		out.Presence = nil
 	}
 	if s.ChannelAuthorityPromise != nil {
 		promise := *s.ChannelAuthorityPromise

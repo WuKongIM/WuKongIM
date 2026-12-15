@@ -53,10 +53,15 @@ type singleSubmitCallback struct {
 	startedAt          time.Time
 	traceEnabled       bool
 	trace              sendBatchPublicationTrace
-	// cb caches the bound method value s.finish once per pooled object so
+	// cb and cbOne cache the bound method values once per pooled object so
 	// single-item SubmitBatchEach incurs zero closure allocation on the hot path.
-	cb   func([]SendBatchItemResult)
-	done atomic.Bool
+	cb    func([]SendBatchItemResult)
+	cbOne func(SendBatchItemResult)
+	done  atomic.Bool
+}
+
+type singleBatchAdmission interface {
+	SubmitOne(SendBatchItem, func(SendBatchItemResult)) error
 }
 
 var singleSubmitCallbackPool sync.Pool
@@ -72,12 +77,23 @@ func acquireSingleSubmitCallback() *singleSubmitCallback {
 	if s == nil {
 		s = &singleSubmitCallback{}
 		s.cb = s.finish
+		s.cbOne = s.finishOne
 	}
 	s.done.Store(false)
 	return s
 }
 
 func (s *singleSubmitCallback) finish(results []SendBatchItemResult) {
+	var result SendBatchItemResult
+	if len(results) != 1 {
+		result = SendBatchItemResult{Result: SendResult{Reason: ReasonSystemError}, Err: ErrSendBatchEmissionMismatch}
+	} else {
+		result = results[0]
+	}
+	s.finishOne(result)
+}
+
+func (s *singleSubmitCallback) finishOne(result SendBatchItemResult) {
 	if !s.done.CompareAndSwap(false, true) {
 		return
 	}
@@ -100,12 +116,6 @@ func (s *singleSubmitCallback) finish(results []SendBatchItemResult) {
 	s.resetAndRelease()
 
 	duration := time.Since(startedAt)
-	var result SendBatchItemResult
-	if len(results) != 1 {
-		result = SendBatchItemResult{Result: SendResult{Reason: ReasonSystemError}, Err: ErrSendBatchEmissionMismatch}
-	} else {
-		result = results[0]
-	}
 	stageResult := sendBatchStageResultOK
 	if result.Err != nil {
 		stageResult = sendBatchStageResultErr
@@ -314,14 +324,19 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	state.traceEnabled = traceEnabled
 	state.trace = trace
 
-	// BatchAdmission copies descriptors synchronously before returning, so a
-	// caller-owned pooled buffer avoids heap-allocating []SendBatchItem without
-	// racing against inline or asynchronous state.cb completion.
-	itemBuf := singleSendBatchItemBufPool.Get().(*[1]SendBatchItem)
-	itemBuf[0] = item
-	err := admission.Submit(itemBuf[:1], state.cb)
-	itemBuf[0] = SendBatchItem{}
-	singleSendBatchItemBufPool.Put(itemBuf)
+	var err error
+	if oneAdm, ok := admission.(singleBatchAdmission); ok {
+		err = oneAdm.SubmitOne(item, state.cbOne)
+	} else {
+		// BatchAdmission copies descriptors synchronously before returning, so a
+		// caller-owned pooled buffer avoids heap-allocating []SendBatchItem without
+		// racing against inline or asynchronous state.cb completion.
+		itemBuf := singleSendBatchItemBufPool.Get().(*[1]SendBatchItem)
+		itemBuf[0] = item
+		err = admission.Submit(itemBuf[:1], state.cb)
+		itemBuf[0] = SendBatchItem{}
+		singleSendBatchItemBufPool.Put(itemBuf)
+	}
 	if err != nil {
 		state.finishRejected(err)
 	}

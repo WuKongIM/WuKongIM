@@ -23,12 +23,47 @@ const (
 	healthReportRenewalAttempts = 3
 )
 
+type controlWatchWakeSource interface {
+	WatchWake() <-chan struct{}
+}
+
+type controlLocalTasksChecker interface {
+	HasLocalTasks(context.Context) (bool, error)
+}
+
+type controlSnapshotWithoutPresenceSource interface {
+	LocalSnapshotWithoutPresence(context.Context) (control.Snapshot, error)
+}
+
+type controlSnapshotPresenceReuseSource interface {
+	LocalSnapshotIfPresenceUnchanged(context.Context, uint64) (control.Snapshot, uint64, bool, error)
+}
+
 func (n *Node) startWatchLoop() {
 	if n == nil || n.control == nil || n.watchCancel != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n.watchCancel = cancel
+	if wakeSource, ok := n.control.(controlWatchWakeSource); ok {
+		wake := wakeSource.WatchWake()
+		n.watchWG.Add(1)
+		goruntimeregistry.SafeGo(n.cfg.Goroutines, goruntimeregistry.TaskClusterNodeControlWatch, func() {
+			defer n.watchWG.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case _, ok := <-wake:
+					if !ok {
+						return
+					}
+					_ = n.refreshControlSnapshot(ctx)
+				}
+			}
+		})
+		return
+	}
 	watch := n.control.Watch()
 	n.watchWG.Add(1)
 	goruntimeregistry.SafeGo(n.cfg.Goroutines, goruntimeregistry.TaskClusterNodeControlWatch, func() {
@@ -270,6 +305,22 @@ func (n *Node) startTaskReconcileLoop() {
 			}
 			timer.Stop()
 			nextInterval := idleInterval
+			if checker, ok := n.control.(controlLocalTasksChecker); ok {
+				hasTasks, err := checker.HasLocalTasks(ctx)
+				if err != nil {
+					n.recordTaskReconcileError("snapshot", err)
+					if n.hasCachedControlTasks() {
+						nextInterval = fastInterval
+					}
+					timer.Reset(nextInterval)
+					continue
+				}
+				if !hasTasks {
+					n.clearTaskReconcileError()
+					timer.Reset(nextInterval)
+					continue
+				}
+			}
 			snapshot, err := n.control.LocalSnapshot(ctx)
 			if err != nil {
 				n.recordTaskReconcileError("snapshot", err)
@@ -375,7 +426,19 @@ func (n *Node) startPreferredLeaderReconcileLoop() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				snapshot, err := n.control.LocalSnapshot(ctx)
+				var (
+					snapshot control.Snapshot
+					err      error
+				)
+				if n.defaultPreferredLeaderReconciler {
+					if fast, ok := n.control.(controlSnapshotWithoutPresenceSource); ok {
+						snapshot, err = fast.LocalSnapshotWithoutPresence(ctx)
+					} else {
+						snapshot, err = n.control.LocalSnapshot(ctx)
+					}
+				} else {
+					snapshot, err = n.control.LocalSnapshot(ctx)
+				}
 				if err != nil {
 					continue
 				}

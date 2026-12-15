@@ -99,6 +99,7 @@ type writerPorts struct {
 	commitRetries  *postCommitRetryScheduler
 	schedule       func(*channelWriter)
 	runtimeCtx     context.Context
+	coalesceTimers *coalesceTimerPool
 	metrics        *groupMetrics
 
 	inboxCoalesceWindow   time.Duration
@@ -222,6 +223,15 @@ func (w *channelWriter) waitForInboxCoalesce() {
 		done = w.ports.runtimeCtx.Done()
 	}
 
+	var pooledTimer *time.Timer
+	if w.ports.coalesceTimers != nil {
+		defer func() {
+			if pooledTimer != nil {
+				w.ports.coalesceTimers.release(pooledTimer)
+			}
+		}()
+	}
+
 	for {
 		step := window
 		if !deadline.IsZero() {
@@ -235,21 +245,32 @@ func (w *channelWriter) waitForInboxCoalesce() {
 				step = remaining
 			}
 		}
-		if w.coalesceTimer == nil {
-			w.coalesceTimer = time.NewTimer(step)
+		var timer *time.Timer
+		if w.ports.coalesceTimers != nil {
+			if pooledTimer == nil {
+				pooledTimer = w.ports.coalesceTimers.acquire(step)
+			} else {
+				pooledTimer.Reset(step)
+			}
+			timer = pooledTimer
 		} else {
-			w.coalesceTimer.Reset(step)
+			if w.coalesceTimer == nil {
+				w.coalesceTimer = time.NewTimer(step)
+			} else {
+				w.coalesceTimer.Reset(step)
+			}
+			timer = w.coalesceTimer
 		}
 		timedOut := false
 		select {
 		case <-done:
-		case <-w.coalesceTimer.C:
+		case <-timer.C:
 			timedOut = true
 		case <-wake:
 		}
-		if !w.coalesceTimer.Stop() {
+		if !timer.Stop() {
 			select {
-			case <-w.coalesceTimer.C:
+			case <-timer.C:
 			default:
 			}
 		}

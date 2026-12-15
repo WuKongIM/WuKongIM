@@ -51,6 +51,7 @@ type appendPorts struct {
 	systemDeviceID    string
 	agentLoopAlerts   AgentLoopAlertObserver
 	agentGroupMetrics AgentGroupMetricsObserver
+	cancelPool        *appendCancelPool
 }
 
 type appendEffect struct {
@@ -194,7 +195,7 @@ func (e appendEffect) runWithScratch(runtimeCtx context.Context, ports appendPor
 	//         }
 	//     }
 	// }
-	ctx, cancel := appendBatchContext(phaseObserver.withContext(runtimeCtx))
+	cancelCtx := ports.cancelPool.acquire(phaseObserver.withContext(runtimeCtx))
 	startedAt := time.Now()
 	var (
 		res AppendBatchResult
@@ -205,12 +206,15 @@ func (e appendEffect) runWithScratch(runtimeCtx context.Context, ports appendPor
 		if scratch != nil {
 			resDst = scratch.resItems[:0]
 		}
-		res, err = into.AppendBatchInto(ctx, req, resDst)
+		res, err = into.AppendBatchInto(cancelCtx, req, resDst)
 	} else {
-		res, err = ports.appender.AppendBatch(ctx, req)
+		res, err = ports.appender.AppendBatch(cancelCtx, req)
 	}
 	appendDur := sendtrace.Elapsed(startedAt, time.Now())
-	cancel()
+	if err == nil {
+		cancelCtx.markClean()
+	}
+	cancelCtx.releaseIfClean()
 	completion.duration = appendDur
 	if err != nil {
 		if hasInto {
@@ -686,11 +690,14 @@ func appendBatchErrorCompletionsOrRecoveriesAndRetry(
 	}
 
 	req := appendRequest(target, retryItems, appendIdempotencyRecoveryAttempt)
-	retryCtx, cancel := appendBatchContext(phaseObserver.project(retryIndexes).withContext(ctx))
+	retryCancelCtx := ports.cancelPool.acquire(phaseObserver.project(retryIndexes).withContext(ctx))
 	startedAt := time.Now()
-	res, retryErr := ports.appender.AppendBatch(retryCtx, req)
+	res, retryErr := ports.appender.AppendBatch(retryCancelCtx, req)
 	retryDur := sendtrace.Elapsed(startedAt, time.Now())
-	cancel()
+	if retryErr == nil {
+		retryCancelCtx.markClean()
+	}
+	retryCancelCtx.releaseIfClean()
 
 	var retryCompletions []appendItemCompletion
 	if retryErr != nil {

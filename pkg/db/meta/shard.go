@@ -22,6 +22,13 @@ func (s *Shard) newTableReadIter(span engine.Span, opts engine.IterOptions) (*en
 	return s.db.engine.NewIter(span, opts)
 }
 
+func (s *Shard) acquireTableReadIter(start, end []byte) (*engine.Iter, error) {
+	if s.readSnapshot != nil {
+		return s.readSnapshot.AcquireViewIter(start, end)
+	}
+	return s.db.engine.AcquireViewIter(start, end)
+}
+
 func (s *Shard) viewTableReadIter(span engine.Span, fn func(*engine.Iter) error) error {
 	if s.readSnapshot != nil {
 		return s.readSnapshot.ViewIter(span.Start, span.End, fn)

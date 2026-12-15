@@ -1061,6 +1061,22 @@ func ValidateSubscriberCommandLimits(uids []string) error {
 		}
 		return validateSubscriberCommandUIDBytes(len(uids[0]) + 1 + len(uids[1]))
 	default:
+		// Fast path: len(encodeStringSet(uids)) deduplicates and joins with 1-byte
+		// separators, so its length is bounded above by the raw sum of all UIDs
+		// plus separators. When that upper bound already fits within
+		// MaxSubscriberCommandUIDBytes, avoid allocating a sorted/joined copy.
+		rawBytes := len(uids) - 1
+		withinBound := true
+		for _, uid := range uids {
+			if len(uid) > MaxSubscriberCommandUIDBytes-rawBytes {
+				withinBound = false
+				break
+			}
+			rawBytes += len(uid)
+		}
+		if withinBound {
+			return nil
+		}
 		return validateSubscriberCommandUIDBytes(len(encodeStringSet(uids)))
 	}
 }

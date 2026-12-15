@@ -12,22 +12,38 @@ var viewIterPool = sync.Pool{
 	},
 }
 
+// acquireViewIter wraps iter in a pooled *Iter. Callers must release it via
+// ReleaseViewIter when finished.
+func acquireViewIter(iter *pebble.Iterator) *Iter {
+	wrapped := viewIterPool.Get().(*Iter)
+	wrapped.iter = iter
+	return wrapped
+}
+
+// ReleaseViewIter closes an *Iter acquired via AcquireViewIter and returns the
+// wrapper to viewIterPool. Callers must not use it after ReleaseViewIter.
+func ReleaseViewIter(it *Iter) error {
+	if it == nil {
+		return nil
+	}
+	err := it.Close()
+	viewIterPool.Put(it)
+	return err
+}
+
 // runViewIter binds a pooled *Iter wrapper to iter for the duration of fn and
 // guarantees closing and zeroing the wrapper before returning it to the pool.
 func runViewIter(iter *pebble.Iterator, fn func(*Iter) error) error {
-	wrapped := viewIterPool.Get().(*Iter)
-	wrapped.iter = iter
+	wrapped := acquireViewIter(iter)
 	closed := false
 	defer func() {
 		if !closed {
-			_ = wrapped.Close()
-			viewIterPool.Put(wrapped)
+			_ = ReleaseViewIter(wrapped)
 		}
 	}()
 	fnErr := fn(wrapped)
-	closeErr := wrapped.Close()
+	closeErr := ReleaseViewIter(wrapped)
 	closed = true
-	viewIterPool.Put(wrapped)
 	if fnErr != nil {
 		return fnErr
 	}
