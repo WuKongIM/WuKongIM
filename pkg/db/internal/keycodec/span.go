@@ -15,13 +15,20 @@ func NewPrefixSpan(prefix []byte) Span {
 
 // PrefixEnd returns the smallest key that sorts after all keys with prefix.
 func PrefixEnd(prefix []byte) []byte {
-	end := append([]byte(nil), prefix...)
-	for i := len(end) - 1; i >= 0; i-- {
-		if end[i] == 0xff {
+	return AppendPrefixEnd(nil, prefix)
+}
+
+// AppendPrefixEnd appends the smallest key that sorts after all keys with
+// prefix into dst, avoiding heap allocations when dst has sufficient capacity.
+func AppendPrefixEnd(dst, prefix []byte) []byte {
+	start := len(dst)
+	dst = append(dst, prefix...)
+	for i := len(dst) - 1; i >= start; i-- {
+		if dst[i] == 0xff {
 			continue
 		}
-		end[i]++
-		return end[:i+1]
+		dst[i]++
+		return dst[:i+1]
 	}
-	return []byte{0xff}
+	return append(dst[:start], 0xff)
 }

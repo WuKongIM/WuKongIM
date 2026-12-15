@@ -593,6 +593,9 @@ func (a *App) Stop(ctx context.Context) error {
 	if stopErr := a.closePresenceRecovery(ctx); stopErr != nil {
 		return errors.Join(err, stopErr)
 	}
+	if a.presenceAuthorityClient != nil {
+		a.presenceAuthorityClient.Close()
+	}
 	if a.clusterStarted && a.cluster != nil {
 		if stopErr := a.cluster.Stop(ctx); stopErr != nil {
 			a.logLifecycleWarn("cluster", "stop", stopErr)
@@ -806,6 +809,9 @@ func (a *App) rollbackStarted(ctx context.Context) error {
 	}
 	if stopErr := a.closePresenceRecovery(ctx); stopErr != nil {
 		return errors.Join(err, stopErr)
+	}
+	if a.presenceAuthorityClient != nil {
+		a.presenceAuthorityClient.Close()
 	}
 	if a.clusterStarted && a.cluster != nil {
 		if stopErr := a.cluster.Stop(ctx); stopErr != nil {

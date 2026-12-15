@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	inlineStorageRespCap    = 4
+	inlineStorageRespCap    = 8
 	inlineStorageEntriesCap = 4
 )
 

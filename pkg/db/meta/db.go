@@ -50,8 +50,10 @@ type MetaDB struct {
 	msgUpdateSlotState [fastHashSlotCount]atomic.Uint64
 	// slotSnapshotSizeHints caches the last encoded entry byte count per standard
 	// 0..255 HashSlot so repeated ExportHashSlotSnapshot calls pre-size their
-	// payload buffer without slice-doubling reallocations.
+	// payload buffer without slice-doubling reallocations. slotSnapshotAvgBytes
+	// tracks a rolling per-HashSlot average for cold first-time slot exports.
 	slotSnapshotSizeHints [fastHashSlotCount]atomic.Int64
+	slotSnapshotAvgBytes  atomic.Int64
 	msgUpdateImportCount  atomic.Int32
 	testLocked            []HashSlot
 }

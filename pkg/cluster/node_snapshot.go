@@ -53,7 +53,19 @@ func emptyControlSnapshot(snapshot control.Snapshot) bool {
 		len(snapshot.Tasks) == 0
 }
 
+type readOnlyControlSnapshotObserver interface {
+	ReadOnlyControlSnapshotObserver() bool
+}
+
 func (n *Node) applySnapshot(ctx context.Context, snapshot control.Snapshot) error {
+	return n.applySnapshotWithOwnership(ctx, snapshot, false)
+}
+
+func (n *Node) applyOwnedSnapshot(ctx context.Context, snapshot control.Snapshot) error {
+	return n.applySnapshotWithOwnership(ctx, snapshot, true)
+}
+
+func (n *Node) applySnapshotWithOwnership(ctx context.Context, snapshot control.Snapshot, owned bool) error {
 	n.controlApplyMu.Lock()
 	defer n.controlApplyMu.Unlock()
 	n.mu.RLock()
@@ -115,7 +127,12 @@ func (n *Node) applySnapshot(ctx context.Context, snapshot control.Snapshot) err
 	}
 	n.mu.Lock()
 	ready := !n.stopping.Load()
-	n.controlSnapshot = snapshot.Clone()
+	if owned {
+		n.controlSnapshot = snapshot
+	} else {
+		n.controlSnapshot = snapshot.Clone()
+	}
+	storedSnapshot := n.controlSnapshot
 	n.observeChannelPromiseActivation(snapshot.ChannelAuthorityPromiseActive)
 	if firstSnapshot || changes.nodes {
 		members := make([]uint64, 0, len(snapshot.Nodes))
@@ -146,7 +163,11 @@ func (n *Node) applySnapshot(ctx context.Context, snapshot control.Snapshot) err
 	n.mu.Unlock()
 	n.publishPreferredLeaderIntent(snapshot)
 	if observer := n.cfg.Control.SnapshotObserver; observer != nil {
-		observer.ObserveControlSnapshot(snapshot.Clone())
+		if ro, ok := observer.(readOnlyControlSnapshotObserver); ok && ro.ReadOnlyControlSnapshotObserver() {
+			observer.ObserveControlSnapshot(storedSnapshot)
+		} else {
+			observer.ObserveControlSnapshot(storedSnapshot.Clone())
+		}
 	}
 	// Task progress writes can wait on Controller Raft or another reconciliation.
 	// Publish reconciled routes, Slot readiness and committed health first so
@@ -179,7 +200,7 @@ func (n *Node) refreshControlSnapshot(ctx context.Context) error {
 	if err := snapshot.Validate(); err != nil {
 		return err
 	}
-	return n.applySnapshot(ctx, snapshot)
+	return n.applyOwnedSnapshot(ctx, snapshot)
 }
 
 func (n *Node) reconcileTasks(ctx context.Context, snapshot control.Snapshot) error {

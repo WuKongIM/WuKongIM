@@ -180,7 +180,10 @@ func (r *Runtime) processSlot(slotID SlotID) bool {
 	if !g.shouldProcess() {
 		return false
 	}
-	worked = g.processTick() || worked
+	if g.processTick() {
+		worked = true
+		g.flushNextReadWave()
+	}
 	if !g.shouldProcess() {
 		return false
 	}

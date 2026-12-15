@@ -138,11 +138,19 @@ func (s *Server) refreshFromStateSource(ctx context.Context) state.ClusterState 
 	if s.stateSource == nil {
 		return s.localStateSnapshot(ctx)
 	}
-	st := s.stateSource.Snapshot(ctx).Clone()
+	raw := s.stateSource.Snapshot(ctx)
+	// Clone once for the caller return and reuse the existing cached localState
+	// when Revision/AppliedRaftIndex/Checksum match so repeated LocalState reads
+	// do not triple-clone PresenceState.Generations.
+	out := raw.Clone()
 	s.mu.Lock()
-	s.localState = st.Clone()
+	if s.localState.Revision != out.Revision ||
+		s.localState.AppliedRaftIndex != out.AppliedRaftIndex ||
+		s.localState.Checksum != out.Checksum {
+		s.localState = out.Clone()
+	}
 	s.mu.Unlock()
-	return st
+	return out
 }
 
 // SyncOnce delegates to the configured sync client and publishes the returned state locally.

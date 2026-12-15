@@ -750,10 +750,12 @@ func (r *Runtime) runPlan(runCtx context.Context, plan onlinedelivery.RecipientD
 		})
 	}()
 	ctx := r.planDeadlines.acquire(runCtx, r.planTimeout)
-	defer ctx.cancel()
+	defer ctx.releaseIfClean()
 	if err := r.processPlan(ctx, plan); err != nil {
 		result = runtimeResultForError(err)
 		failure = failureSampleFromError(err, plan)
+	} else {
+		ctx.markClean()
 	}
 }
 

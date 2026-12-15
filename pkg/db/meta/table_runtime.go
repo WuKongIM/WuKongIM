@@ -676,41 +676,61 @@ func (t Table[R]) scanPrimary(ctx context.Context, s *Shard, prefix KeyParts, af
 		}
 	}
 
-	basePrefix := encodeRowPrefix(s.hashSlot, t.spec.ID)
-	scanPrefix, err := encodeKeyParts(basePrefix, prefix)
+	var (
+		basePrefixBuf [metaRowPrefixLen]byte
+		scanPrefixBuf [64]byte
+		spanEndBuf    [64]byte
+		afterKeyBuf   [64]byte
+		spanStartBuf  [64]byte
+	)
+	basePrefix := appendRowPrefix(basePrefixBuf[:0], s.hashSlot, t.spec.ID)
+	scanPrefix := append(scanPrefixBuf[:0], basePrefix...)
+	scanPrefix, err := encodeKeyParts(scanPrefix, prefix)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	span := keycodec.NewPrefixSpan(scanPrefix)
+	spanStart := scanPrefix
+	spanEnd := keycodec.AppendPrefixEnd(spanEndBuf[:0], scanPrefix)
 	if len(after) > 0 {
-		afterKey, err := t.primaryRowKey(s.hashSlot, after)
+		afterKey, err := appendTablePrimaryRowKey(afterKeyBuf[:0], s.hashSlot, t.spec.ID, after, t.spec.Primary.FamilyID, t.spec.Primary.OmitFamilySuffix)
 		if err != nil {
 			return nil, nil, false, err
 		}
-		span.Start = keycodec.PrefixEnd(afterKey)
+		spanStart = keycodec.AppendPrefixEnd(spanStartBuf[:0], afterKey)
 	}
+	const maxScanPrimaryInitialRowCap = 16
 	var (
-		rows   []R
-		cursor KeyParts
-		done   = true
+		rows       []R
+		pkCurBuf   [4]KeyPart
+		pkLastBuf  [4]KeyPart
+		lastPK     KeyParts
+		done       = true
+		useCurNext = true
 	)
-	err = s.viewTableReadIter(engine.Span{Start: span.Start, End: span.End}, func(iter *engine.Iter) error {
+	err = s.viewTableReadIter(engine.Span{Start: spanStart, End: spanEnd}, func(iter *engine.Iter) error {
 		for ok := iter.First(); ok; ok = iter.Next() {
 			if err := contextErr(ctx); err != nil {
 				return err
 			}
-			pk, ok := t.decodePrimaryRowKey(basePrefix, iter.Key())
+			keyView := iter.KeyView()
+			var pkDst KeyParts
+			if useCurNext {
+				pkDst = pkCurBuf[:0]
+			} else {
+				pkDst = pkLastBuf[:0]
+			}
+			pk, ok := t.decodePrimaryRowKeyInto(basePrefix, keyView, pkDst)
 			if !ok || !keyPartsHasPrefix(pk, prefix) {
 				if strictMalformed {
 					return dberrors.ErrCorruptValue
 				}
 				continue
 			}
-			value, err := iter.Value()
+			value, err := iter.ValueView()
 			if err != nil {
 				return err
 			}
-			row, err := t.decodeValue(iter.Key(), pk, value)
+			row, err := t.decodeValue(keyView, pk, value)
 			if err != nil {
 				return err
 			}
@@ -719,10 +739,15 @@ func (t Table[R]) scanPrimary(ctx context.Context, s *Shard, prefix KeyParts, af
 				return nil
 			}
 			if rows == nil {
-				rows = make([]R, 0, positiveLimit(limit))
+				initCap := positiveLimit(limit)
+				if initCap > maxScanPrimaryInitialRowCap {
+					initCap = maxScanPrimaryInitialRowCap
+				}
+				rows = make([]R, 0, initCap)
 			}
 			rows = append(rows, row)
-			cursor = append(KeyParts(nil), pk...)
+			lastPK = pk
+			useCurNext = !useCurNext
 			if stopAtLimit && !unlimited && len(rows) == limit {
 				done = false
 				return nil
@@ -734,7 +759,7 @@ func (t Table[R]) scanPrimary(ctx context.Context, s *Shard, prefix KeyParts, af
 		return nil, nil, false, err
 	}
 	if !done {
-		return rows, cursor, false, nil
+		return rows, append(KeyParts(nil), lastPK...), false, nil
 	}
 	return rows, nil, true, nil
 }
@@ -1011,10 +1036,14 @@ func (t Table[R]) primaryRowKey(hashSlot HashSlot, pk KeyParts) ([]byte, error) 
 }
 
 func (t Table[R]) decodePrimaryRowKey(prefix []byte, key []byte) (KeyParts, bool) {
+	return t.decodePrimaryRowKeyInto(prefix, key, nil)
+}
+
+func (t Table[R]) decodePrimaryRowKeyInto(prefix []byte, key []byte, dst KeyParts) (KeyParts, bool) {
 	if !bytes.HasPrefix(key, prefix) {
 		return nil, false
 	}
-	parts, rest, err := decodeKeyParts(key[len(prefix):], t.spec.Primary.Layout)
+	parts, rest, err := decodeKeyPartsInto(key[len(prefix):], t.spec.Primary.Layout, dst)
 	if err != nil {
 		return nil, false
 	}

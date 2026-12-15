@@ -46,6 +46,17 @@ type PresenceAuthorityClient struct {
 	routeRetryBackoff time.Duration
 	routeRetrySleep   func(context.Context, time.Duration) error
 	endpointObserver  PresenceEndpointLookupObserver
+
+	// Bounded warm worker pool for multi-remote-leader presence fan-out,
+	// avoiding per-SEND goroutine/pprof-label allocations while expiring idle
+	// workers cleanly after presenceBucketWorkerIdleTTL or Close().
+	bucketPoolMu       sync.Mutex
+	bucketPoolClosed   bool
+	bucketStopCh       chan struct{}
+	bucketTaskCh       chan presenceBucketTask
+	bucketWorkerActive atomic.Int32
+	bucketWorkerSpawns atomic.Int64
+	bucketWorkerWG     sync.WaitGroup
 }
 
 const (
@@ -55,7 +66,19 @@ const (
 	defaultPresenceEndpointRetryAttempts     = 50
 	defaultPresenceEndpointRetryMaxBackoff   = 100 * time.Millisecond
 	defaultPresenceEndpointLeaderConcurrency = 4
+	maxPresenceBucketPoolWorkers             = 16
+	presenceBucketWorkerIdleTTL              = 2 * time.Second
 )
+
+type presenceBucketTask struct {
+	ctx         context.Context
+	scratch     *presenceLeaderBatchScratch
+	remoteIdxs  *[defaultPresenceEndpointLeaderConcurrency]int
+	remoteSlice []int
+	remoteCount int
+	singleIdx   int
+	staleRetry  bool
+}
 
 var errPresenceEndpointLookupPanic = errors.New("internal/infra/cluster: presence endpoint lookup panicked")
 
@@ -674,6 +697,133 @@ func (c *PresenceAuthorityClient) endpointsByTargetsOnceInto(
 	return results, routes
 }
 
+// Close stops any warm presence fan-out workers and waits for them to exit.
+// Callers that do not invoke Close still remain leak-free because idle workers
+// self-expire after presenceBucketWorkerIdleTTL.
+func (c *PresenceAuthorityClient) Close() {
+	if c == nil {
+		return
+	}
+	c.bucketPoolMu.Lock()
+	if c.bucketPoolClosed {
+		c.bucketPoolMu.Unlock()
+		c.bucketWorkerWG.Wait()
+		return
+	}
+	c.bucketPoolClosed = true
+	stopCh := c.bucketStopCh
+	c.bucketPoolMu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
+	c.bucketWorkerWG.Wait()
+}
+
+func (c *PresenceAuthorityClient) executeBucketTask(task presenceBucketTask) {
+	defer task.scratch.wg.Done()
+	if task.singleIdx >= 0 {
+		b := task.scratch.bucketAt(task.singleIdx)
+		c.processPresenceLeaderBucket(task.ctx, b, task.scratch.groups[b.offset:b.offset+b.groupCount], task.staleRetry)
+		return
+	}
+	for {
+		pos := int(task.scratch.nextBucket.Add(1) - 1)
+		if pos >= task.remoteCount {
+			return
+		}
+		var idx int
+		if task.remoteIdxs != nil {
+			idx = task.remoteIdxs[pos]
+		} else {
+			idx = task.remoteSlice[pos]
+		}
+		b := task.scratch.bucketAt(idx)
+		c.processPresenceLeaderBucket(task.ctx, b, task.scratch.groups[b.offset:b.offset+b.groupCount], task.staleRetry)
+	}
+}
+
+func (c *PresenceAuthorityClient) runPresenceBucketWorker(taskCh <-chan presenceBucketTask, stopCh <-chan struct{}, first presenceBucketTask) {
+	defer func() {
+		c.bucketWorkerActive.Add(-1)
+		c.bucketWorkerWG.Done()
+	}()
+	c.executeBucketTask(first)
+	timer := time.NewTimer(presenceBucketWorkerIdleTTL)
+	defer timer.Stop()
+	for {
+		select {
+		case task := <-taskCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			c.executeBucketTask(task)
+			timer.Reset(presenceBucketWorkerIdleTTL)
+		case <-stopCh:
+			return
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+func (c *PresenceAuthorityClient) dispatchPresenceBucketTask(task presenceBucketTask) {
+	c.bucketPoolMu.Lock()
+	if c.bucketPoolClosed {
+		c.bucketPoolMu.Unlock()
+		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskPresenceBatchResolve, func() {
+			c.executeBucketTask(task)
+		})
+		return
+	}
+	if c.bucketTaskCh == nil {
+		c.bucketTaskCh = make(chan presenceBucketTask)
+		c.bucketStopCh = make(chan struct{})
+	}
+	taskCh := c.bucketTaskCh
+	stopCh := c.bucketStopCh
+	c.bucketPoolMu.Unlock()
+
+	// Hand off immediately to an already-idle warm worker if available.
+	select {
+	case taskCh <- task:
+		return
+	default:
+	}
+
+	// Otherwise grow the warm pool up to maxPresenceBucketPoolWorkers.
+	for {
+		cur := c.bucketWorkerActive.Load()
+		if cur >= maxPresenceBucketPoolWorkers {
+			break
+		}
+		if c.bucketWorkerActive.CompareAndSwap(cur, cur+1) {
+			c.bucketPoolMu.Lock()
+			closed := c.bucketPoolClosed
+			if !closed {
+				c.bucketWorkerWG.Add(1)
+			}
+			c.bucketPoolMu.Unlock()
+			if closed {
+				c.bucketWorkerActive.Add(-1)
+				break
+			}
+			c.bucketWorkerSpawns.Add(1)
+			goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskPresenceBatchResolve, func() {
+				c.runPresenceBucketWorker(taskCh, stopCh, task)
+			})
+			return
+		}
+	}
+
+	// Pool saturated: preserve bounded-call parallelism via one-off SafeGo.
+	goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskPresenceBatchResolve, func() {
+		c.executeBucketTask(task)
+	})
+}
+
 func (c *PresenceAuthorityClient) runBoundedPresenceLeaderBuckets(
 	ctx context.Context,
 	scratch *presenceLeaderBatchScratch,
@@ -687,26 +837,106 @@ func (c *PresenceAuthorityClient) runBoundedPresenceLeaderBuckets(
 		}
 		return
 	}
-	concurrency := min(defaultPresenceEndpointLeaderConcurrency, leaderCount)
-	scratch.nextBucket.Store(0)
-	worker := func() {
-		for {
-			idx := int(scratch.nextBucket.Add(1) - 1)
-			if idx >= leaderCount {
-				return
+	localNodeID := c.node.NodeID()
+	var (
+		localIdx    = -1
+		remoteStack [defaultPresenceEndpointLeaderConcurrency]int
+		remoteSlice []int
+		remoteCount int
+	)
+	for k := 0; k < leaderCount; k++ {
+		if scratch.bucketAt(k).leaderNodeID == localNodeID && localIdx < 0 {
+			localIdx = k
+			continue
+		}
+		if remoteSlice == nil {
+			if remoteCount < len(remoteStack) {
+				remoteStack[remoteCount] = k
+				remoteCount++
+				continue
+			}
+			remoteSlice = make([]int, remoteCount, leaderCount)
+			copy(remoteSlice, remoteStack[:remoteCount])
+		}
+		remoteSlice = append(remoteSlice, k)
+		remoteCount++
+	}
+	// Local lookup is a pure in-memory map read (~us); when at most one remote
+	// leader is involved, execute local then remote inline with zero goroutines.
+	if remoteCount <= 1 {
+		if localIdx >= 0 {
+			b := scratch.bucketAt(localIdx)
+			c.processPresenceLeaderBucket(ctx, b, scratch.groups[b.offset:b.offset+b.groupCount], staleRetry)
+		}
+		if remoteCount == 1 {
+			idx := remoteStack[0]
+			if remoteSlice != nil {
+				idx = remoteSlice[0]
 			}
 			b := scratch.bucketAt(idx)
 			c.processPresenceLeaderBucket(ctx, b, scratch.groups[b.offset:b.offset+b.groupCount], staleRetry)
 		}
+		return
+	}
+
+	// Multiple remote leaders: dispatch extra remote buckets to warm pooled
+	// workers first so remote RPCs start immediately while the caller handles
+	// any local bucket and its own remote bucket(s) in parallel.
+	if remoteCount <= defaultPresenceEndpointLeaderConcurrency {
+		scratch.wg.Add(remoteCount - 1)
+		for i := 1; i < remoteCount; i++ {
+			idx := remoteStack[i]
+			if remoteSlice != nil {
+				idx = remoteSlice[i]
+			}
+			c.dispatchPresenceBucketTask(presenceBucketTask{
+				ctx:        ctx,
+				scratch:    scratch,
+				singleIdx:  idx,
+				staleRetry: staleRetry,
+			})
+		}
+		if localIdx >= 0 {
+			b := scratch.bucketAt(localIdx)
+			c.processPresenceLeaderBucket(ctx, b, scratch.groups[b.offset:b.offset+b.groupCount], staleRetry)
+		}
+		firstRemote := remoteStack[0]
+		if remoteSlice != nil {
+			firstRemote = remoteSlice[0]
+		}
+		b := scratch.bucketAt(firstRemote)
+		c.processPresenceLeaderBucket(ctx, b, scratch.groups[b.offset:b.offset+b.groupCount], staleRetry)
+		scratch.wg.Wait()
+		return
+	}
+
+	concurrency := defaultPresenceEndpointLeaderConcurrency
+	scratch.nextBucket.Store(0)
+	task := presenceBucketTask{
+		ctx:         ctx,
+		scratch:     scratch,
+		remoteSlice: remoteSlice,
+		remoteCount: remoteCount,
+		singleIdx:   -1,
+		staleRetry:  staleRetry,
 	}
 	scratch.wg.Add(concurrency - 1)
 	for i := 1; i < concurrency; i++ {
-		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskPresenceBatchResolve, func() {
-			defer scratch.wg.Done()
-			worker()
-		})
+		c.dispatchPresenceBucketTask(task)
 	}
-	worker()
+	if localIdx >= 0 {
+		b := scratch.bucketAt(localIdx)
+		c.processPresenceLeaderBucket(ctx, b, scratch.groups[b.offset:b.offset+b.groupCount], staleRetry)
+	}
+	for {
+		pos := int(scratch.nextBucket.Add(1) - 1)
+		if pos >= remoteCount {
+			break
+		}
+		idx := remoteSlice[pos]
+		b := scratch.bucketAt(idx)
+		c.processPresenceLeaderBucket(ctx, b, scratch.groups[b.offset:b.offset+b.groupCount], staleRetry)
+	}
 	scratch.wg.Wait()
 }
 

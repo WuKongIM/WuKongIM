@@ -65,6 +65,10 @@ type batchCommitState struct {
 	runtimeMeta    map[string]runtimeMetaOverlay
 	migrationTasks map[string]migrationTaskOverlay
 	subscriberRows map[string]bool
+	// isLastOp is true while executing the final staged operation of a Batch so
+	// deduplicated operations can omit write-only overlay entries that no later
+	// operation in the same Batch can observe.
+	isLastOp bool
 	// subscriberDeletes bounds range tombstones to channels touched by this batch.
 	subscriberDeletes      [][]byte
 	subscriberSequences    map[HashSlot]uint64
@@ -401,7 +405,9 @@ func (b *Batch) Commit(ctx context.Context) error {
 				tableRows: make(map[string]tableRowOverlay),
 			}
 			state := &b.commitState
-			for _, op := range b.ops {
+			lastIdx := len(b.ops) - 1
+			for i, op := range b.ops {
+				state.isLastOp = (i == lastIdx)
 				if err := op.apply(commitCtx, state, engineBatch); err != nil {
 					return err
 				}
@@ -518,6 +524,12 @@ func (state *batchCommitState) setMigrationTask(key []byte, overlay migrationTas
 		state.migrationTasks = make(map[string]migrationTaskOverlay, 2)
 	}
 	state.migrationTasks[string(key)] = overlay
+}
+
+func (state *batchCommitState) ensureSubscriberRowsCap(n int) {
+	if state.subscriberRows == nil && n > 0 {
+		state.subscriberRows = make(map[string]bool, max(4, n))
+	}
 }
 
 func (state *batchCommitState) setSubscriberRow(key []byte, exists bool) {

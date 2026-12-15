@@ -70,9 +70,14 @@ type slot struct {
 	submittedConfigs       []*future
 	submittedConfigsBase   []*future
 	pendingProposals       map[uint64]trackedFuture
-	// pendingReads and readSequence are guarded by mu; only the Raft worker issues requests.
-	pendingReads map[readBarrierKey]*readBarrierRequest
-	readSequence uint64
+	// pendingReads, nextReadWave, unconfirmedReadRounds, and readSequence are
+	// guarded by mu; only the Raft worker or exclusive inline pass issues requests.
+	pendingReads           map[readBarrierKey]*readBarrierRequest
+	nextReadWave           []*readBarrierRequest
+	nextReadWaveTerm       uint64
+	unconfirmedReadRounds  int
+	unconfirmedRoundLeader *readBarrierRequest
+	readSequence           uint64
 	// readBarrierTracing is fixed before publication; false bypasses Ready timing work.
 	readBarrierTracing bool
 	// readTimings is a fixed observation-only registry, guarded by mu. Active
@@ -1000,6 +1005,7 @@ func (g *slot) processReadyWithBatch(ctx context.Context, transport Transport, b
 	if len(ready.ReadStates) > 0 {
 		g.refreshStatus()
 		g.acceptReadStates(ready.ReadStates)
+		g.flushNextReadWaveIfIdle()
 	}
 	var appendMsg, applyMsg raftpb.Message
 	var hasAppend, hasApply bool

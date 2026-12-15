@@ -236,6 +236,63 @@ func (sm *StateMachine) Metadata() StateMetadata {
 	}
 }
 
+// PresenceReadStatus classifies a targeted StateMachine.ReadPresenceGeneration lookup.
+type PresenceReadStatus uint8
+
+const (
+	// PresenceReadOK indicates PresenceGenerationRead contains a current committed cut.
+	PresenceReadOK PresenceReadStatus = iota
+	// PresenceReadRejectStateEmpty indicates Controller state Revision is zero.
+	PresenceReadRejectStateEmpty
+	// PresenceReadRejectNoPresence indicates Presence state is absent.
+	PresenceReadRejectNoPresence
+	// PresenceReadRejectHashSlotOutOfRange indicates the requested HashSlot >= HashSlotCount.
+	PresenceReadRejectHashSlotOutOfRange
+	// PresenceReadRejectRosterNotCurrent indicates Presence owner obligations are stale.
+	PresenceReadRejectRosterNotCurrent
+)
+
+// PresenceGenerationRead holds a detached single-HashSlot presence read without
+// cloning the full ClusterState or all 256 PresenceState.Generations.
+type PresenceGenerationRead struct {
+	Revision       uint64
+	RosterRevision uint64
+	OwnerSet       state.PresenceOwnerSet
+	Generation     state.PresenceGeneration
+}
+
+// ReadPresenceGeneration reads one HashSlot's PresenceGeneration and detached
+// OwnerSet directly under sm.mu without cloning full ClusterState or all 256
+// PresenceState.Generations.
+func (sm *StateMachine) ReadPresenceGeneration(hashSlot uint16) (PresenceGenerationRead, PresenceReadStatus) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.state.Revision == 0 {
+		return PresenceGenerationRead{}, PresenceReadRejectStateEmpty
+	}
+	if sm.state.Presence == nil {
+		return PresenceGenerationRead{}, PresenceReadRejectNoPresence
+	}
+	if hashSlot >= sm.state.Config.HashSlotCount {
+		return PresenceGenerationRead{}, PresenceReadRejectHashSlotOutOfRange
+	}
+	if !sm.state.PresenceRosterCurrent(sm.state.Presence.OwnerSet.Owners) {
+		return PresenceGenerationRead{}, PresenceReadRejectRosterNotCurrent
+	}
+	out := PresenceGenerationRead{
+		Revision:       sm.state.Revision,
+		RosterRevision: sm.state.Presence.RosterRevision,
+		OwnerSet:       sm.state.Presence.OwnerSet.Clone(),
+	}
+	for _, generation := range sm.state.Presence.Generations {
+		if generation.Fence.HashSlot == hashSlot {
+			out.Generation = generation
+			break
+		}
+	}
+	return out, PresenceReadOK
+}
+
 // Snapshot returns a deep copy of the latest published state.
 func (sm *StateMachine) Snapshot(ctx context.Context) state.ClusterState {
 	_ = ctx
