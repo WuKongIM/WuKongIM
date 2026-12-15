@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -210,6 +211,11 @@ func (a *ControllerAdapter) Refresh(ctx context.Context) error {
 		return err
 	}
 	a.mu.Lock()
+	if a.snapshot.HashSlots.Revision != 0 &&
+		a.snapshot.HashSlots.Count == snap.HashSlots.Count &&
+		slices.Equal(a.snapshot.HashSlots.Ranges, snap.HashSlots.Ranges) {
+		snap.HashSlots.Revision = a.snapshot.HashSlots.Revision
+	}
 	a.snapshot = snap.Clone()
 	a.mu.Unlock()
 	a.publisher.publish(snap)

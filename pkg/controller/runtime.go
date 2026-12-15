@@ -28,8 +28,12 @@ type Runtime struct {
 	presenceSeq uint64
 	// smPresenceSeq records the fsm.StateMachine presence sequence matching r.state.Presence.
 	smPresenceSeq uint64
-	watch         chan StateEvent
-	watchWake     chan struct{}
+	// hashSlotsSeq advances only when r.state.HashSlots changes (including voter A -> B -> A transitions).
+	hashSlotsSeq uint64
+	// smHashSlotsSeq records the fsm.StateMachine hash-slot sequence matching r.state.HashSlots.
+	smHashSlotsSeq uint64
+	watch          chan StateEvent
+	watchWake      chan struct{}
 	// watchObserved tracks whether any caller subscribed to full StateEvent delivery via Watch().
 	watchObserved atomic.Bool
 	// wakeWatchObserved tracks whether a lightweight wake-only consumer subscribed via WatchWake().
@@ -113,12 +117,20 @@ func (r *Runtime) LocalState(ctx context.Context) (ClusterState, error) {
 // LocalStateWithoutPresence returns a deep copy of the latest locally visible
 // cluster state with Presence omitted.
 func (r *Runtime) LocalStateWithoutPresence(ctx context.Context) (ClusterState, error) {
+	st, _, err := r.LocalStateWithoutPresenceWithHashSlotsSeq(ctx)
+	return st, err
+}
+
+// LocalStateWithoutPresenceWithHashSlotsSeq returns a deep copy of the latest
+// locally visible cluster state with Presence omitted alongside its monotonic
+// hash-slot table sequence.
+func (r *Runtime) LocalStateWithoutPresenceWithHashSlotsSeq(ctx context.Context) (ClusterState, uint64, error) {
 	if err := ctxErr(ctx); err != nil {
-		return ClusterState{}, err
+		return ClusterState{}, 0, err
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.state.CloneWithoutPresence(), nil
+	return r.state.CloneWithoutPresence(), r.hashSlotsSeq, nil
 }
 
 // LocalStateIfPresenceUnchanged returns a deep copy of the latest locally
@@ -127,15 +139,22 @@ func (r *Runtime) LocalStateWithoutPresence(ctx context.Context) (ClusterState, 
 // and presenceReused is true so callers retaining an already-detached Presence
 // for that sequence avoid cloning PresenceState.Generations.
 func (r *Runtime) LocalStateIfPresenceUnchanged(ctx context.Context, lastPresenceSeq uint64) (ClusterState, uint64, bool, error) {
+	st, presenceSeq, _, reused, err := r.LocalStateWithSeqs(ctx, lastPresenceSeq)
+	return st, presenceSeq, reused, err
+}
+
+// LocalStateWithSeqs returns a deep copy of the latest locally visible cluster
+// state along with its monotonic presence and hash-slot table sequences.
+func (r *Runtime) LocalStateWithSeqs(ctx context.Context, lastPresenceSeq uint64) (ClusterState, uint64, uint64, bool, error) {
 	if err := ctxErr(ctx); err != nil {
-		return ClusterState{}, 0, false, err
+		return ClusterState{}, 0, 0, false, err
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if lastPresenceSeq != 0 && r.presenceSeq == lastPresenceSeq {
-		return r.state.CloneWithoutPresence(), r.presenceSeq, true, nil
+		return r.state.CloneWithoutPresence(), r.presenceSeq, r.hashSlotsSeq, true, nil
 	}
-	return r.state.Clone(), r.presenceSeq, false, nil
+	return r.state.Clone(), r.presenceSeq, r.hashSlotsSeq, false, nil
 }
 
 // HasLocalTasks reports whether the latest locally visible state has any
