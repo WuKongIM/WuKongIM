@@ -2,9 +2,11 @@ package metrics
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 )
 
 var runtimePressureDurationBuckets = []float64{0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
@@ -36,9 +38,12 @@ type RuntimePressureMetrics struct {
 
 	// seriesMu protects cached Prometheus children after their normalized label sets are bound.
 	// The caches mirror MetricVec children and do not introduce additional label combinations.
-	seriesMu        sync.RWMutex
-	poolSeries      map[runtimePressurePoolKey]runtimePressurePoolSeries
-	queueSeries     map[runtimePressureQueueKey]runtimePressureQueueSeries
+	seriesMu    sync.RWMutex
+	poolSeries  map[runtimePressurePoolKey]runtimePressurePoolSeries
+	queueSeries map[runtimePressureQueueKey]runtimePressureQueueSeries
+	// queueEntries holds an immutable copy-on-write snapshot of registered
+	// queue series so scrape-time Collect iterates lock-free without allocating.
+	queueEntries    atomic.Pointer[[]runtimePressureQueueEntry]
 	admissionSeries map[runtimePressureResultKey]prometheus.Counter
 	waitSeries      map[runtimePressureResultKey]prometheus.Observer
 	taskSeries      map[runtimePressureTaskKey]prometheus.Observer
@@ -80,17 +85,27 @@ type runtimePressurePoolPublication struct {
 }
 
 type runtimePressureQueueSeries struct {
-	depth         prometheus.Gauge
-	capacity      prometheus.Gauge
-	bytes         prometheus.Gauge
-	bytesCapacity prometheus.Gauge
-	publication   *runtimePressureQueuePublication
+	depth             prometheus.Gauge
+	capacity          prometheus.Gauge
+	bytes             prometheus.Gauge
+	bytesCapacity     prometheus.Gauge
+	depthDesc         *prometheus.Desc
+	capacityDesc      *prometheus.Desc
+	bytesDesc         *prometheus.Desc
+	bytesCapacityDesc *prometheus.Desc
+	// promLabels caches the immutable sorted Prometheus label pairs for Collect.
+	promLabels  []*dto.LabelPair
+	publication *runtimePressureQueuePublication
 }
 
 type runtimePressureQueuePublication struct {
 	// mu joins every setter with construction of immutable scrape metrics.
-	mu       sync.Mutex
-	revision uint64
+	mu            sync.Mutex
+	revision      uint64
+	depth         float64
+	capacity      float64
+	bytes         float64
+	bytesCapacity float64
 }
 
 func newRuntimePressureMetrics(registry prometheus.Registerer, labels prometheus.Labels) *RuntimePressureMetrics {
@@ -204,16 +219,24 @@ func (m *RuntimePressureMetrics) SetQueue(component, pool, queue, priority strin
 	series.publication.mu.Lock()
 	defer series.publication.mu.Unlock()
 	if series.depth != nil {
-		series.depth.Set(float64(clampRuntimePressureInt(obs.Depth)))
+		v := float64(clampRuntimePressureInt(obs.Depth))
+		series.publication.depth = v
+		series.depth.Set(v)
 	}
 	if series.capacity != nil {
-		series.capacity.Set(float64(clampRuntimePressureInt(obs.Capacity)))
+		v := float64(clampRuntimePressureInt(obs.Capacity))
+		series.publication.capacity = v
+		series.capacity.Set(v)
 	}
 	if series.bytes != nil {
-		series.bytes.Set(float64(clampRuntimePressureInt64(obs.Bytes)))
+		v := float64(clampRuntimePressureInt64(obs.Bytes))
+		series.publication.bytes = v
+		series.bytes.Set(v)
 	}
 	if series.bytesCapacity != nil {
-		series.bytesCapacity.Set(float64(clampRuntimePressureInt64(obs.BytesCapacity)))
+		v := float64(clampRuntimePressureInt64(obs.BytesCapacity))
+		series.publication.bytesCapacity = v
+		series.bytesCapacity.Set(v)
 	}
 }
 
@@ -238,16 +261,24 @@ func (m *RuntimePressureMetrics) SetQueueRevisioned(component, pool, queue, prio
 		return
 	}
 	if series.depth != nil {
-		series.depth.Set(float64(clampRuntimePressureInt(obs.Depth)))
+		v := float64(clampRuntimePressureInt(obs.Depth))
+		series.publication.depth = v
+		series.depth.Set(v)
 	}
 	if series.capacity != nil {
-		series.capacity.Set(float64(clampRuntimePressureInt(obs.Capacity)))
+		v := float64(clampRuntimePressureInt(obs.Capacity))
+		series.publication.capacity = v
+		series.capacity.Set(v)
 	}
 	if series.bytes != nil {
-		series.bytes.Set(float64(clampRuntimePressureInt64(obs.Bytes)))
+		v := float64(clampRuntimePressureInt64(obs.Bytes))
+		series.publication.bytes = v
+		series.bytes.Set(v)
 	}
 	if series.bytesCapacity != nil {
-		series.bytesCapacity.Set(float64(clampRuntimePressureInt64(obs.BytesCapacity)))
+		v := float64(clampRuntimePressureInt64(obs.BytesCapacity))
+		series.publication.bytesCapacity = v
+		series.bytesCapacity.Set(v)
 	}
 	series.publication.revision = revision
 }
@@ -259,7 +290,9 @@ func (m *RuntimePressureMetrics) SetQueueDepth(component, pool, queue, priority 
 	series := m.boundQueueSeries(component, pool, queue, priority)
 	series.publication.mu.Lock()
 	defer series.publication.mu.Unlock()
-	series.depth.Set(float64(clampRuntimePressureInt(depth)))
+	v := float64(clampRuntimePressureInt(depth))
+	series.publication.depth = v
+	series.depth.Set(v)
 }
 
 func (m *RuntimePressureMetrics) SetQueueCapacity(component, pool, queue, priority string, capacity int) {
@@ -269,7 +302,9 @@ func (m *RuntimePressureMetrics) SetQueueCapacity(component, pool, queue, priori
 	series := m.boundQueueSeries(component, pool, queue, priority)
 	series.publication.mu.Lock()
 	defer series.publication.mu.Unlock()
-	series.capacity.Set(float64(clampRuntimePressureInt(capacity)))
+	v := float64(clampRuntimePressureInt(capacity))
+	series.publication.capacity = v
+	series.capacity.Set(v)
 }
 
 func (m *RuntimePressureMetrics) SetQueueBytes(component, pool, queue, priority string, bytes int64) {
@@ -279,7 +314,9 @@ func (m *RuntimePressureMetrics) SetQueueBytes(component, pool, queue, priority 
 	series := m.boundQueueSeries(component, pool, queue, priority)
 	series.publication.mu.Lock()
 	defer series.publication.mu.Unlock()
-	series.bytes.Set(float64(clampRuntimePressureInt64(bytes)))
+	v := float64(clampRuntimePressureInt64(bytes))
+	series.publication.bytes = v
+	series.bytes.Set(v)
 }
 
 func (m *RuntimePressureMetrics) SetQueueBytesCapacity(component, pool, queue, priority string, capacity int64) {
@@ -289,7 +326,9 @@ func (m *RuntimePressureMetrics) SetQueueBytesCapacity(component, pool, queue, p
 	series := m.boundQueueSeries(component, pool, queue, priority)
 	series.publication.mu.Lock()
 	defer series.publication.mu.Unlock()
-	series.bytesCapacity.Set(float64(clampRuntimePressureInt64(capacity)))
+	v := float64(clampRuntimePressureInt64(capacity))
+	series.publication.bytesCapacity = v
+	series.bytesCapacity.Set(v)
 }
 
 // ObserveAdmissions publishes an exact batch of admission outcomes.
@@ -371,23 +410,46 @@ func (m *RuntimePressureMetrics) boundQueueSeries(component, pool, queue, priori
 	if series, ok = m.queueSeries[key]; ok {
 		return series
 	}
+	var sampleDesc *prometheus.Desc
 	if m.queueDepth != nil {
 		series.depth = m.queueDepth.WithLabelValues(key.component, key.pool, key.queue, key.priority)
+		series.depthDesc = series.depth.Desc()
+		sampleDesc = series.depthDesc
 	}
 	if m.queueCapacity != nil {
 		series.capacity = m.queueCapacity.WithLabelValues(key.component, key.pool, key.queue, key.priority)
+		series.capacityDesc = series.capacity.Desc()
+		if sampleDesc == nil {
+			sampleDesc = series.capacityDesc
+		}
 	}
 	if m.queueBytes != nil {
 		series.bytes = m.queueBytes.WithLabelValues(key.component, key.pool, key.queue, key.priority)
+		series.bytesDesc = series.bytes.Desc()
+		if sampleDesc == nil {
+			sampleDesc = series.bytesDesc
+		}
 	}
 	if m.queueBytesCapacity != nil {
 		series.bytesCapacity = m.queueBytesCapacity.WithLabelValues(key.component, key.pool, key.queue, key.priority)
+		series.bytesCapacityDesc = series.bytesCapacity.Desc()
+		if sampleDesc == nil {
+			sampleDesc = series.bytesCapacityDesc
+		}
+	}
+	if sampleDesc != nil {
+		series.promLabels = prometheus.MakeLabelPairs(sampleDesc, []string{key.component, key.pool, key.queue, key.priority})
 	}
 	series.publication = &runtimePressureQueuePublication{}
 	if m.queueSeries == nil {
 		m.queueSeries = make(map[runtimePressureQueueKey]runtimePressureQueueSeries)
 	}
 	m.queueSeries[key] = series
+	entries := make([]runtimePressureQueueEntry, 0, len(m.queueSeries))
+	for k, s := range m.queueSeries {
+		entries = append(entries, runtimePressureQueueEntry{key: k, series: s})
+	}
+	m.queueEntries.Store(&entries)
 	return series
 }
 

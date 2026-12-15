@@ -425,7 +425,7 @@ func (s *TransportServer) serviceOptions(serviceID uint8) transport.ServiceOptio
 	switch serviceID {
 	case MsgSlotRaft, MsgSlotRaftBatch, RPCControlRaft,
 		RPCChannelQuorumExchange,
-		RPCNodeSendPermissions, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotStatus,
+		RPCNodeSendPermissions, RPCNodeMessageUpdates, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotRuntimeMetadata, RPCSlotStatus,
 		RPCPresenceAuthority, RPCDeliveryPush,
 		RPCChannelLastVisible, RPCChannelConversationHeads, RPCChannelCommittedReads:
 		opts.RecycleExecContext = true

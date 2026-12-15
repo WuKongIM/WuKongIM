@@ -534,6 +534,22 @@ func (s *Service) ResolveAppendAuthority(ctx context.Context, id ch.ChannelID) (
 	return meta, nil
 }
 
+// ResolveAppendAuthorityReadOnly resolves the current append authority while
+// allowing warm cache hits to borrow immutable cached Replicas/ISR slices
+// without cloning. Callers must treat returned slices as strictly read-only.
+func (s *Service) ResolveAppendAuthorityReadOnly(ctx context.Context, id ch.ChannelID) (ch.Meta, error) {
+	started := time.Now()
+	meta, ok, _, err := s.resolveAppendMetaCachedReadOnly(ctx, id)
+	s.observeAppendStage("meta_resolve", err, time.Since(started))
+	if err != nil {
+		return ch.Meta{}, err
+	}
+	if !ok || !cacheableAppendMeta(id, meta) {
+		return ch.Meta{}, unavailableAppendMetaError(meta)
+	}
+	return meta, nil
+}
+
 // InvalidateAppendAuthority removes the cached authority only when it still
 // matches the failed route version observed by the caller.
 func (s *Service) InvalidateAppendAuthority(id ch.ChannelID, leader ch.NodeID, epoch uint64, leaderEpoch uint64, routeGeneration uint64) {

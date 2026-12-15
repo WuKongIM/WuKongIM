@@ -355,55 +355,59 @@ func New(opts ...Option) *Registry {
 }
 
 func newMetricDescriptors() metricDescriptors {
+	return newMetricDescriptorsWithConstLabels(nil)
+}
+
+func newMetricDescriptorsWithConstLabels(constLabels prometheus.Labels) metricDescriptors {
 	labels := []string{"module", "task", "kind"}
 	return metricDescriptors{
 		active: prometheus.NewDesc(
 			"wukongim_goroutines_active",
 			"Current live first-party goroutines by fixed module and task.",
 			labels,
-			nil,
+			constLabels,
 		),
 		started: prometheus.NewDesc(
 			"wukongim_goroutines_started_total",
 			"Total first-party goroutines started by fixed module and task.",
 			labels,
-			nil,
+			constLabels,
 		),
 		panics: prometheus.NewDesc(
 			"wukongim_goroutines_panics_total",
 			"Total recovered first-party goroutine panics by fixed module and task.",
 			labels,
-			nil,
+			constLabels,
 		),
 		poolBusy: prometheus.NewDesc(
 			"wukongim_goroutine_pool_busy_tasks",
 			"Current logical busy tasks in owned goroutine pools.",
 			labels,
-			nil,
+			constLabels,
 		),
 		poolCapacity: prometheus.NewDesc(
 			"wukongim_goroutine_pool_capacity",
 			"Configured concurrent task capacity of owned goroutine pools.",
 			labels,
-			nil,
+			constLabels,
 		),
 		poolQueueCap: prometheus.NewDesc(
 			"wukongim_goroutine_pool_queue_capacity",
 			"Configured accepted queue capacity of owned goroutine pools when bounded.",
 			labels,
-			nil,
+			constLabels,
 		),
 		poolQueue: prometheus.NewDesc(
 			"wukongim_goroutine_pool_queue_depth",
 			"Current accepted queue depth of owned goroutine pools.",
 			labels,
-			nil,
+			constLabels,
 		),
 		poolRejected: prometheus.NewDesc(
 			"wukongim_goroutine_pool_rejected_total",
 			"Total saturated admissions rejected by owned goroutine pools.",
 			labels,
-			nil,
+			constLabels,
 		),
 	}
 }
@@ -1081,29 +1085,88 @@ func (m goroutineConstMetric) Write(out *dto.Metric) error {
 
 // Collect implements prometheus.Collector using one scrape-time snapshot.
 func (r *Registry) Collect(ch chan<- prometheus.Metric) {
+	r.collectWithDescriptors(ch, r.descriptors, nil)
+}
+
+func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metricDescriptors, taskLabels map[TaskID][]*dto.LabelPair) {
 	snapshot := r.Snapshot()
 	for _, module := range snapshot.Modules {
 		for _, task := range module.Tasks {
-			state := r.tasks[task.Task]
 			var labels []*dto.LabelPair
-			if state != nil {
+			if taskLabels != nil {
+				labels = taskLabels[task.Task]
+			} else if state := r.tasks[task.Task]; state != nil {
 				labels = state.promLabels
-			} else {
-				labels = prometheus.MakeLabelPairs(r.descriptors.active, []string{string(module.Module), task.Name, string(task.Kind)})
 			}
-			ch <- goroutineConstMetric{desc: r.descriptors.active, labels: labels, valType: prometheus.GaugeValue, value: float64(task.Active)}
-			ch <- goroutineConstMetric{desc: r.descriptors.started, labels: labels, valType: prometheus.CounterValue, value: float64(task.TotalStarted)}
-			ch <- goroutineConstMetric{desc: r.descriptors.panics, labels: labels, valType: prometheus.CounterValue, value: float64(task.PanicCount)}
+			if labels == nil {
+				labels = prometheus.MakeLabelPairs(desc.active, []string{string(module.Module), task.Name, string(task.Kind)})
+			}
+			ch <- goroutineConstMetric{desc: desc.active, labels: labels, valType: prometheus.GaugeValue, value: float64(task.Active)}
+			ch <- goroutineConstMetric{desc: desc.started, labels: labels, valType: prometheus.CounterValue, value: float64(task.TotalStarted)}
+			ch <- goroutineConstMetric{desc: desc.panics, labels: labels, valType: prometheus.CounterValue, value: float64(task.PanicCount)}
 			if task.Kind != TaskKindPool {
 				continue
 			}
-			ch <- goroutineConstMetric{desc: r.descriptors.poolBusy, labels: labels, valType: prometheus.GaugeValue, value: float64(task.BusyTasks)}
-			ch <- goroutineConstMetric{desc: r.descriptors.poolCapacity, labels: labels, valType: prometheus.GaugeValue, value: float64(task.PoolCapacity)}
-			ch <- goroutineConstMetric{desc: r.descriptors.poolQueueCap, labels: labels, valType: prometheus.GaugeValue, value: float64(task.QueueCapacity)}
-			ch <- goroutineConstMetric{desc: r.descriptors.poolQueue, labels: labels, valType: prometheus.GaugeValue, value: float64(task.QueueDepth)}
-			ch <- goroutineConstMetric{desc: r.descriptors.poolRejected, labels: labels, valType: prometheus.CounterValue, value: float64(task.RejectedTotal)}
+			ch <- goroutineConstMetric{desc: desc.poolBusy, labels: labels, valType: prometheus.GaugeValue, value: float64(task.BusyTasks)}
+			ch <- goroutineConstMetric{desc: desc.poolCapacity, labels: labels, valType: prometheus.GaugeValue, value: float64(task.PoolCapacity)}
+			ch <- goroutineConstMetric{desc: desc.poolQueueCap, labels: labels, valType: prometheus.GaugeValue, value: float64(task.QueueCapacity)}
+			ch <- goroutineConstMetric{desc: desc.poolQueue, labels: labels, valType: prometheus.GaugeValue, value: float64(task.QueueDepth)}
+			ch <- goroutineConstMetric{desc: desc.poolRejected, labels: labels, valType: prometheus.CounterValue, value: float64(task.RejectedTotal)}
 		}
 	}
+}
+
+// constLabelsCollector exposes a Registry with fixed Prometheus const labels
+// pre-baked into descriptors and sorted label pairs, avoiding per-scrape
+// prometheus.WrapRegistererWith wrapDesc / wrappingMetric allocations.
+type constLabelsCollector struct {
+	registry    *Registry
+	descriptors metricDescriptors
+	taskLabels  map[TaskID][]*dto.LabelPair
+}
+
+// CollectorWithConstLabels returns a prometheus.Collector that emits all
+// Registry metrics with constLabels baked into pre-built descriptors and
+// immutable sorted label pairs.
+func (r *Registry) CollectorWithConstLabels(constLabels prometheus.Labels) prometheus.Collector {
+	if r == nil {
+		r = fallbackRegistry
+	}
+	if len(constLabels) == 0 {
+		return r
+	}
+	cloned := make(prometheus.Labels, len(constLabels))
+	for k, v := range constLabels {
+		cloned[k] = v
+	}
+	desc := newMetricDescriptorsWithConstLabels(cloned)
+	taskLabels := make(map[TaskID][]*dto.LabelPair, len(r.catalog))
+	for id, spec := range r.catalog {
+		taskLabels[id] = prometheus.MakeLabelPairs(
+			desc.active,
+			[]string{string(spec.Module), spec.Name, string(spec.Kind)},
+		)
+	}
+	return &constLabelsCollector{
+		registry:    r,
+		descriptors: desc,
+		taskLabels:  taskLabels,
+	}
+}
+
+func (c *constLabelsCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.descriptors.active
+	ch <- c.descriptors.started
+	ch <- c.descriptors.panics
+	ch <- c.descriptors.poolBusy
+	ch <- c.descriptors.poolCapacity
+	ch <- c.descriptors.poolQueueCap
+	ch <- c.descriptors.poolQueue
+	ch <- c.descriptors.poolRejected
+}
+
+func (c *constLabelsCollector) Collect(ch chan<- prometheus.Metric) {
+	c.registry.collectWithDescriptors(ch, c.descriptors, c.taskLabels)
 }
 
 var fallbackRegistry = New()

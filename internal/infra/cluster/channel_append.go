@@ -60,7 +60,17 @@ func (c *ChannelAppendClient) ResolveAppendAuthority(ctx context.Context, id cha
 	if c == nil || c.node == nil {
 		return channelappend.AuthorityTarget{}, channelappend.ErrRouteNotReady
 	}
-	meta, err := c.node.ResolveChannelAppendAuthority(ctx, channelruntime.ChannelID{ID: id.ID, Type: id.Type})
+	var (
+		meta channelruntime.Meta
+		err  error
+	)
+	if ro, ok := c.node.(interface {
+		ResolveChannelAppendAuthorityReadOnly(context.Context, channelruntime.ChannelID) (channelruntime.Meta, error)
+	}); ok {
+		meta, err = ro.ResolveChannelAppendAuthorityReadOnly(ctx, channelruntime.ChannelID{ID: id.ID, Type: id.Type})
+	} else {
+		meta, err = c.node.ResolveChannelAppendAuthority(ctx, channelruntime.ChannelID{ID: id.ID, Type: id.Type})
+	}
 	if err != nil {
 		return channelappend.AuthorityTarget{}, mapChannelAppendRouteError(err)
 	}

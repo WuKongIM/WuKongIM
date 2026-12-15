@@ -424,17 +424,43 @@ type sendPermCohortRunScratch struct {
 	destNodes []cohortDestNode
 	destHeads []int32
 	results   [][]PermissionMetadataReadResult
+	// store and publishFn bind the cohort progress callback once per pooled
+	// scratch instance, eliminating per-cohort closure and slice-header escapes.
+	store     *Store
+	publishFn func(int, PermissionMetadataReadResult)
+}
+
+func (sc *sendPermCohortRunScratch) publishProgress(index int, fact PermissionMetadataReadResult) {
+	s := sc.store
+	s.permissionCohortMu.Lock()
+	defer s.permissionCohortMu.Unlock()
+	destNodes := sc.destNodes
+	for nodeIdx := sc.destHeads[index]; nodeIdx >= 0; nodeIdx = destNodes[nodeIdx].next {
+		target := destNodes[nodeIdx].dest
+		m := target.member
+		if m.returned || m.ctx.Err() != nil {
+			continue
+		}
+		m.results[target.index] = fact
+		m.pending--
+		if m.pending == 0 {
+			m.published = true
+			m.signalDone()
+		}
+	}
 }
 
 var sendPermCohortRunScratchPool = sync.Pool{
 	New: func() any {
-		return &sendPermCohortRunScratch{
+		sc := &sendPermCohortRunScratch{
 			unique:    make([]PermissionMetadataRead, 0, 32),
 			indexes:   make(map[PermissionMetadataRead]int, 32),
 			destNodes: make([]cohortDestNode, 0, 32),
 			destHeads: make([]int32, 0, 32),
 			results:   make([][]PermissionMetadataReadResult, 0, 16),
 		}
+		sc.publishFn = sc.publishProgress
+		return sc
 	},
 }
 
@@ -471,6 +497,7 @@ func releaseSendPermCohortRunScratch(sc *sendPermCohortRunScratch) {
 	if sc == nil {
 		return
 	}
+	sc.store = nil
 	if cap(sc.unique) > sendPermScratchMaxCap {
 		sc.unique = nil
 	} else {
@@ -1327,23 +1354,8 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	// This existing reader retains per-Slot routing, independent failures and
 	// the one stale-group retry. No cache or additional RPC retry is introduced.
 	execution = attempts.WithContext(execution)
-	s.readSendPermissionMetadataProgress(execution, unique, func(index int, fact PermissionMetadataReadResult) {
-		s.permissionCohortMu.Lock()
-		defer s.permissionCohortMu.Unlock()
-		for nodeIdx := destHeads[index]; nodeIdx >= 0; nodeIdx = destNodes[nodeIdx].next {
-			target := destNodes[nodeIdx].dest
-			m := target.member
-			if m.returned || m.ctx.Err() != nil {
-				continue
-			}
-			m.results[target.index] = fact
-			m.pending--
-			if m.pending == 0 {
-				m.published = true
-				m.signalDone()
-			}
-		}
-	})
+	sc.store = s
+	s.readSendPermissionMetadataProgress(execution, unique, sc.publishFn)
 	var abandoned [][]PermissionMetadataReadResult
 	// Early publication does not refund shared physical ownership. Drop all
 	// borrowed DTO/consumer references after the reader joins, before refunds.

@@ -75,6 +75,67 @@ func projectRuntimeMeta(meta metadb.ChannelRuntimeMeta) ch.Meta {
 	return ProjectRuntimeMeta(meta)
 }
 
+// cachedMetaMatchesRuntimeMeta reports whether an immutable cached ch.Meta is
+// field-for-field identical to ProjectRuntimeMeta(meta), allowing hot prepared
+// appends to reuse cached ChannelKey and Replicas/ISR slices after a fresh Slot
+// barrier read without allocating.
+func cachedMetaMatchesRuntimeMeta(cached ch.Meta, meta metadb.ChannelRuntimeMeta) bool {
+	if cached.Key == "" || cached.ID.ID != meta.ChannelID || int64(cached.ID.Type) != meta.ChannelType {
+		return false
+	}
+	routeGeneration := meta.RouteGeneration
+	if routeGeneration == 0 {
+		routeGeneration = max(meta.ChannelEpoch, meta.LeaderEpoch, meta.WriteFenceVersion, 1)
+	}
+	if cached.Epoch != meta.ChannelEpoch ||
+		cached.LeaderEpoch != meta.LeaderEpoch ||
+		cached.RouteGeneration != routeGeneration ||
+		cached.Leader != ch.NodeID(meta.Leader) ||
+		cached.MinISR != int(meta.MinISR) ||
+		cached.RetentionThroughSeq != meta.RetentionThroughSeq ||
+		cached.Status != ch.Status(meta.Status) {
+		return false
+	}
+	var leaseUntil time.Time
+	if meta.LeaseUntilMS > 0 {
+		leaseUntil = time.UnixMilli(meta.LeaseUntilMS).UTC()
+	}
+	if !cached.LeaseUntil.Equal(leaseUntil) {
+		return false
+	}
+	var writeFence ch.WriteFence
+	if meta.WriteFenceToken != "" || meta.WriteFenceVersion != 0 || meta.WriteFenceReason != 0 || meta.WriteFenceUntilMS != 0 {
+		writeFence = ch.WriteFence{
+			Token:   meta.WriteFenceToken,
+			Version: meta.WriteFenceVersion,
+			Reason:  ch.WriteFenceReason(meta.WriteFenceReason),
+		}
+		if meta.WriteFenceUntilMS > 0 {
+			writeFence.Until = time.UnixMilli(meta.WriteFenceUntilMS).UTC()
+		}
+	}
+	if cached.WriteFence.Token != writeFence.Token ||
+		cached.WriteFence.Version != writeFence.Version ||
+		cached.WriteFence.Reason != writeFence.Reason ||
+		!cached.WriteFence.Until.Equal(writeFence.Until) {
+		return false
+	}
+	return rawNodeIDsMatchCanonical(meta.Replicas, cached.Replicas) &&
+		rawNodeIDsMatchCanonical(meta.ISR, cached.ISR)
+}
+
+func rawNodeIDsMatchCanonical(raw []uint64, canonical []ch.NodeID) bool {
+	if len(raw) != len(canonical) {
+		return false
+	}
+	for i, id := range raw {
+		if ch.NodeID(id) != canonical[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // ProjectPersistedReadMeta projects only the scalar routing and retention
 // fields required by persisted read paths, avoiding ChannelKey string and
 // Replicas/ISR slice allocations when roster membership is not consumed.

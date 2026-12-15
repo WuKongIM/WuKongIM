@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/golang/protobuf/proto"
 	"github.com/prometheus/client_golang/prometheus"
@@ -52,22 +53,33 @@ func (s *storageCommitBatchSnapshot) Collect(ch chan<- prometheus.Metric) {
 		}
 	}
 	for _, family := range families {
+		desc := s.descriptors[family.GetName()]
 		for _, metric := range family.Metric {
-			ch <- storageCommitBatchMetric{descriptor: s.descriptors[family.GetName()], snapshot: metric}
+			ch <- newStorageCommitBatchMetric(desc, metric)
 		}
 	}
 }
 
-// storageCommitBatchMetric owns an immutable DTO and returns detached copies so
-// a downstream Gather caller cannot mutate another snapshot consumer's data.
+// storageCommitBatchMetric wraps a freshly gathered per-scrape DTO. The first
+// Write transfers the single-use DTO directly without reflection proto.Clone;
+// any repeat Write on the same instance clones defensively.
 type storageCommitBatchMetric struct {
 	descriptor *prometheus.Desc
 	snapshot   *dto.Metric
+	consumed   atomic.Bool
 }
 
-func (m storageCommitBatchMetric) Desc() *prometheus.Desc { return m.descriptor }
+func newStorageCommitBatchMetric(descriptor *prometheus.Desc, snapshot *dto.Metric) *storageCommitBatchMetric {
+	return &storageCommitBatchMetric{descriptor: descriptor, snapshot: snapshot}
+}
 
-func (m storageCommitBatchMetric) Write(out *dto.Metric) error {
+func (m *storageCommitBatchMetric) Desc() *prometheus.Desc { return m.descriptor }
+
+func (m *storageCommitBatchMetric) Write(out *dto.Metric) error {
+	if m.consumed.CompareAndSwap(false, true) {
+		*out = *m.snapshot
+		return nil
+	}
 	*out = *proto.Clone(m.snapshot).(*dto.Metric)
 	return nil
 }

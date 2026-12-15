@@ -207,10 +207,10 @@ func (a *App) configureObservability(clusterCfg *cluster.Config) {
 		a.goroutines = goruntimeregistry.Default()
 	}
 	if a.metrics != nil {
-		prometheus.WrapRegistererWith(prometheus.Labels{
+		a.metrics.PrometheusRegistry().MustRegister(a.goroutines.CollectorWithConstLabels(prometheus.Labels{
 			"node_id":   fmt.Sprintf("%d", clusterCfg.NodeID),
 			"node_name": fmt.Sprintf("node-%d", clusterCfg.NodeID),
-		}, a.metrics.PrometheusRegistry()).MustRegister(a.goroutines)
+		}))
 	}
 	clusterCfg.Goroutines = a.goroutines
 	clusterCfg.Transport.RPCTraceEvery = 0
