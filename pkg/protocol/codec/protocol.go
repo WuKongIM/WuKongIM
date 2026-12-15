@@ -244,6 +244,29 @@ func (l *WKProto) EncodeFrameInto(dst []byte, f frame.Frame, version uint8) ([]b
 	return enc.buf, nil
 }
 
+// EncodeRecvWithMsgKeyInto encodes recvPacket into dst using msgKey as the
+// wire MsgKey field instead of recvPacket.MsgKey, avoiding a string conversion
+// when the caller holds the MsgKey bytes on the stack.
+func (l *WKProto) EncodeRecvWithMsgKeyInto(dst []byte, recvPacket *frame.RecvPacket, msgKey []byte, version uint8) ([]byte, error) {
+	if recvPacket == nil {
+		return nil, errors.New("RecvPacket不能为空！")
+	}
+	bodySize := encodeRecvSizeWithMsgKeyLen(recvPacket, len(msgKey), version)
+	size := 1 + encodedVariableSize(uint32(bodySize)) + bodySize
+	var enc Encoder
+	if cap(dst) >= size {
+		enc.buf = dst[:0]
+	} else {
+		enc.buf = make([]byte, 0, size)
+	}
+	l.encodeFrame(recvPacket, &enc, uint32(bodySize))
+	if err := encodeRecvWithMsgKey(recvPacket, msgKey, true, &enc, version); err != nil {
+		return nil, err
+	}
+	enc.End()
+	return enc.buf, nil
+}
+
 // encodeFrameWithWriter encodes a WKProto frame directly into w without
 // allocating an intermediate bytes.Buffer or per-field byte slices.
 func (l *WKProto) encodeFrameWithWriter(w Writer, f frame.Frame, version uint8) error {

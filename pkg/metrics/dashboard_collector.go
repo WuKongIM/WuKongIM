@@ -7,6 +7,7 @@ import (
 	"time"
 
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 )
 
@@ -69,24 +70,42 @@ type QueryResult struct {
 
 // DashboardCollector samples metrics every second into a ring buffer.
 type DashboardCollector struct {
-	mu       sync.RWMutex
-	ring     []RawSample
-	head     int
-	count    int
-	capacity int
-	registry *Registry
-	stop     chan struct{}
-	done     chan struct{}
+	mu           sync.RWMutex
+	ring         []RawSample
+	head         int
+	count        int
+	capacity     int
+	registry     *Registry
+	dashboardReg *prometheus.Registry
+	stop         chan struct{}
+	done         chan struct{}
 }
 
 // NewDashboardCollector creates a collector with a 1-hour ring buffer.
 func NewDashboardCollector(registry *Registry) *DashboardCollector {
+	dashboardReg := prometheus.NewRegistry()
+	if registry != nil {
+		if registry.Gateway != nil {
+			_ = dashboardReg.Register(registry.Gateway.messagesReceivedTotal)
+			_ = dashboardReg.Register(registry.Gateway.messagesDeliveredTotal)
+		}
+		if registry.Message != nil {
+			_ = dashboardReg.Register(registry.Message.appendTotal)
+			_ = dashboardReg.Register(registry.Message.appendDuration)
+		}
+		if registry.Delivery != nil {
+			_ = dashboardReg.Register(registry.Delivery.pushRPCTotal)
+			_ = dashboardReg.Register(registry.Delivery.pushRPCDuration)
+			_ = dashboardReg.Register(registry.Delivery.resolveRoutesTotal)
+		}
+	}
 	return &DashboardCollector{
-		ring:     make([]RawSample, dashboardCollectorCapacity),
-		capacity: dashboardCollectorCapacity,
-		registry: registry,
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
+		ring:         make([]RawSample, dashboardCollectorCapacity),
+		capacity:     dashboardCollectorCapacity,
+		registry:     registry,
+		dashboardReg: dashboardReg,
+		stop:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 }
 
@@ -138,7 +157,10 @@ func (c *DashboardCollector) sample() RawSample {
 		retryDepth += v
 	}
 
-	families, _ := c.registry.Gather()
+	var families []*dto.MetricFamily
+	if c.dashboardReg != nil {
+		families, _ = c.dashboardReg.Gather()
+	}
 
 	return RawSample{
 		At:                 now,

@@ -330,20 +330,34 @@ func SealRecvPacketWithCrypto(packet *frame.RecvPacket, sessionCrypto *SessionCr
 // SealRecvPacketWithCryptoInto seals src into caller-owned dst using payloadDst
 // to avoid allocating a temporary RecvPacket and encrypted payload slice on hot encode paths.
 func SealRecvPacketWithCryptoInto(dst *frame.RecvPacket, src *frame.RecvPacket, sessionCrypto *SessionCrypto, payloadDst []byte) ([]byte, error) {
+	encrypted, keyHex, err := SealRecvPacketWithCryptoHexInto(dst, src, sessionCrypto, payloadDst)
+	if err != nil {
+		return nil, err
+	}
+	dst.MsgKey = string(keyHex[:])
+	return encrypted, nil
+}
+
+// SealRecvPacketWithCryptoHexInto seals src into caller-owned dst using
+// payloadDst and returns the encrypted payload alongside the 32-byte ASCII hex
+// MsgKey without allocating a MsgKey string. Callers that immediately encode
+// dst with codec.WKProto.EncodeRecvWithMsgKeyInto eliminate the per-packet
+// MsgKey string allocation.
+func SealRecvPacketWithCryptoHexInto(dst *frame.RecvPacket, src *frame.RecvPacket, sessionCrypto *SessionCrypto, payloadDst []byte) ([]byte, [md5.Size * 2]byte, error) {
 	if dst == nil || src == nil {
-		return nil, ErrMsgKeyMismatch
+		return nil, [md5.Size * 2]byte{}, ErrMsgKeyMismatch
 	}
 	*dst = *src
 	encrypted, err := EncryptPayloadWithCryptoInto(payloadDst, src.Payload, sessionCrypto)
 	if err != nil {
-		return nil, err
+		return nil, [md5.Size * 2]byte{}, err
 	}
 	dst.Payload = encrypted
-	dst.MsgKey, err = recvMsgKeyWithCrypto(dst, sessionCrypto)
+	keyHex, err := recvMsgKeyHexWithCrypto(dst, sessionCrypto)
 	if err != nil {
-		return nil, err
+		return nil, [md5.Size * 2]byte{}, err
 	}
-	return encrypted, nil
+	return encrypted, keyHex, nil
 }
 
 func sharedSecret(private, public [32]byte) ([]byte, error) {
@@ -429,8 +443,16 @@ func msgKeyHexWithCrypto(sign []byte, sessionCrypto *SessionCrypto) ([md5.Size *
 }
 
 func recvMsgKeyWithCrypto(packet *frame.RecvPacket, sessionCrypto *SessionCrypto) (string, error) {
+	hex, err := recvMsgKeyHexWithCrypto(packet, sessionCrypto)
+	if err != nil {
+		return "", err
+	}
+	return string(hex[:]), nil
+}
+
+func recvMsgKeyHexWithCrypto(packet *frame.RecvPacket, sessionCrypto *SessionCrypto) ([md5.Size * 2]byte, error) {
 	if packet == nil {
-		return "", ErrMsgKeyMismatch
+		return [md5.Size * 2]byte{}, ErrMsgKeyMismatch
 	}
 	signCap := len(packet.ClientMsgNo) + len(packet.FromUID) + len(packet.ChannelID) + len(packet.Payload) + 64
 	entry, scratch := getMsgKeyScratch(signCap)
@@ -438,9 +460,9 @@ func recvMsgKeyWithCrypto(packet *frame.RecvPacket, sessionCrypto *SessionCrypto
 	if entry != nil {
 		entry.buf = buf
 	}
-	key, err := msgKeyWithCrypto(buf, sessionCrypto)
+	keyHex, err := msgKeyHexWithCrypto(buf, sessionCrypto)
 	putMsgKeyScratch(entry, len(buf))
-	return key, err
+	return keyHex, err
 }
 
 func encryptCBCBlocks(block cipher.Block, iv [aes.BlockSize]byte, data []byte) {

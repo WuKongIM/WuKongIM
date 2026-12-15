@@ -3,6 +3,7 @@ package sendtrace
 import (
 	"encoding/base64"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -157,10 +158,47 @@ func Elapsed(start, end time.Time) time.Duration {
 	return end.Sub(start)
 }
 
+const (
+	channelKeyCacheSize     = 8192
+	channelKeyCacheMaxIDLen = 128
+)
+
+type channelKeyCacheEntry struct {
+	channelID   string
+	channelType uint8
+	key         string
+}
+
+// channelKeyCache is a fixed-size, lock-free direct-mapped cache that avoids
+// repeated base64+string allocations when hot sessions emit sendtrace events.
+var channelKeyCache [channelKeyCacheSize]atomic.Pointer[channelKeyCacheEntry]
+
+func hashChannelKey(channelID string, channelType uint8) uint32 {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32) ^ uint32(channelType)
+	h *= prime32
+	for i := 0; i < len(channelID); i++ {
+		h ^= uint32(channelID[i])
+		h *= prime32
+	}
+	return h
+}
+
 // ChannelKeyFromID returns the diagnostics-safe channel key for a channel id and type.
 func ChannelKeyFromID(channelID string, channelType uint8) string {
 	if channelID == "" || channelType == 0 {
 		return ""
+	}
+	cacheable := len(channelID) <= channelKeyCacheMaxIDLen
+	var cacheIdx uint32
+	if cacheable {
+		cacheIdx = hashChannelKey(channelID, channelType) & (channelKeyCacheSize - 1)
+		if entry := channelKeyCache[cacheIdx].Load(); entry != nil && entry.channelType == channelType && entry.channelID == channelID {
+			return entry.key
+		}
 	}
 	encLen := base64.RawURLEncoding.EncodedLen(len(channelID))
 	var (
@@ -189,7 +227,15 @@ func ChannelKeyFromID(channelID string, channelType uint8) string {
 	start := len(buf)
 	buf = buf[:start+encLen]
 	base64.RawURLEncoding.Encode(buf[start:], src)
-	return string(buf)
+	key := string(buf)
+	if cacheable {
+		channelKeyCache[cacheIdx].Store(&channelKeyCacheEntry{
+			channelID:   strings.Clone(channelID),
+			channelType: channelType,
+			key:         key,
+		})
+	}
+	return key
 }
 
 // Sink receives send trace events from hot-path instrumentation.

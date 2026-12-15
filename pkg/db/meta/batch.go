@@ -47,13 +47,19 @@ type Batch struct {
 	inlineLocked        [2]HashSlot
 	lockedSlots         []HashSlot
 	commitState         batchCommitState
+	// lastSubscriberReadOp1 is the 1-based index of the final staged operation
+	// that reads batchCommitState.subscriberRows (0 when no operation does).
+	lastSubscriberReadOp1 int
 	// recoveryScoped means the FSM explicitly classified this request's owner.
 	recoveryScoped bool
 }
 
 type metaBatchOp struct {
-	hashSlot HashSlot
-	apply    func(context.Context, *batchCommitState, *engine.Batch) error
+	hashSlot              HashSlot
+	subscriberReadChannel string
+	subscriberReadType    int64
+	readsSubscriberRows   bool
+	apply                 func(context.Context, *batchCommitState, *engine.Batch) error
 }
 
 type batchCommitState struct {
@@ -65,10 +71,12 @@ type batchCommitState struct {
 	runtimeMeta    map[string]runtimeMetaOverlay
 	migrationTasks map[string]migrationTaskOverlay
 	subscriberRows map[string]bool
-	// isLastOp is true while executing the final staged operation of a Batch so
-	// deduplicated operations can omit write-only overlay entries that no later
-	// operation in the same Batch can observe.
-	isLastOp bool
+	// ops, currentOpIdx, and lastSubscriberReadOp1 allow subscriber mutations
+	// to skip populating subscriberRows when no later staged operation in the
+	// same Batch reads subscriber overlays for the same channel.
+	ops                   []metaBatchOp
+	currentOpIdx          int
+	lastSubscriberReadOp1 int
 	// subscriberDeletes bounds range tombstones to channels touched by this batch.
 	subscriberDeletes      [][]byte
 	subscriberSequences    map[HashSlot]uint64
@@ -104,6 +112,8 @@ func (b *Batch) Close() error {
 	}
 	b.closed = true
 	b.ops = nil
+	b.lastSubscriberReadOp1 = 0
+	b.commitState.ops = nil
 	b.hashSlots = nil
 	b.hashSlotSeen = nil
 	b.channelOverlay = nil
@@ -401,13 +411,14 @@ func (b *Batch) Commit(ctx context.Context) error {
 				engineBatch.InvalidateRecoveryCertificates()
 			}
 			b.commitState = batchCommitState{
-				db:        b.db,
-				tableRows: make(map[string]tableRowOverlay),
+				db:                    b.db,
+				tableRows:             make(map[string]tableRowOverlay),
+				ops:                   b.ops,
+				lastSubscriberReadOp1: b.lastSubscriberReadOp1,
 			}
 			state := &b.commitState
-			lastIdx := len(b.ops) - 1
 			for i, op := range b.ops {
-				state.isLastOp = (i == lastIdx)
+				state.currentOpIdx = i
 				if err := op.apply(commitCtx, state, engineBatch); err != nil {
 					return err
 				}
@@ -499,6 +510,35 @@ func (b *Batch) addOp(hashSlot HashSlot, apply func(context.Context, *batchCommi
 		}
 	}
 	b.ops = append(b.ops, metaBatchOp{hashSlot: hashSlot, apply: apply})
+}
+
+func (b *Batch) addSubscriberReadOp(hashSlot HashSlot, channelID string, channelType int64, apply func(context.Context, *batchCommitState, *engine.Batch) error) {
+	b.addOp(hashSlot, apply)
+	idx := len(b.ops) - 1
+	b.ops[idx].subscriberReadChannel = channelID
+	b.ops[idx].subscriberReadType = channelType
+	b.ops[idx].readsSubscriberRows = true
+	b.lastSubscriberReadOp1 = idx + 1
+}
+
+// hasLaterSubscriberReaderFor reports whether any subsequent operation in the
+// current Batch reads subscriberRows for (hashSlot, channelID, channelType).
+func (state *batchCommitState) hasLaterSubscriberReaderFor(hashSlot HashSlot, channelID string, channelType int64) bool {
+	next := state.currentOpIdx + 1
+	if next >= state.lastSubscriberReadOp1 {
+		return false
+	}
+	limit := state.lastSubscriberReadOp1
+	if limit > len(state.ops) {
+		limit = len(state.ops)
+	}
+	for j := next; j < limit; j++ {
+		op := &state.ops[j]
+		if op.readsSubscriberRows && op.hashSlot == hashSlot && op.subscriberReadType == channelType && op.subscriberReadChannel == channelID {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Batch) lockedOrderForTest() []HashSlot {

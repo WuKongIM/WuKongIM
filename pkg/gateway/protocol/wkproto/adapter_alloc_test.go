@@ -97,7 +97,7 @@ func TestAdapterEncodeOwnedAllocationBudgets(t *testing.T) {
 		}
 		rel.ReleasePayload()
 	})
-	if encRecvAllocs > 1 {
-		t.Fatalf("encrypted RecvPacket EncodeOwned allocs = %.1f/op, want <= 1", encRecvAllocs)
+	if encRecvAllocs != 0 {
+		t.Fatalf("encrypted RecvPacket EncodeOwned allocs = %.1f/op, want 0", encRecvAllocs)
 	}
 }

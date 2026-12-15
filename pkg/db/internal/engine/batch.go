@@ -72,10 +72,16 @@ func (b *Batch) Commit(sync bool) error {
 	if sync && (b.db == nil || !b.db.disableSync) {
 		opts = pebble.Sync
 	}
+	var err error
 	if b.db != nil && b.db.seal != nil {
-		return b.commitSealed(opts)
+		err = b.commitSealed(opts)
+	} else {
+		err = b.commitNative(opts)
 	}
-	return b.commitNative(opts)
+	if opts == pebble.Sync && b.db != nil {
+		b.db.syncEpoch.Add(1)
+	}
+	return err
 }
 
 // Close releases batch resources.

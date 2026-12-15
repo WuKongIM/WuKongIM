@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/golang/protobuf/proto"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -158,11 +157,15 @@ func appendChannelRuntimePromotedFamilies(families []*dto.MetricFamily) []*dto.M
 		if _, exists := names[promotedName]; exists {
 			continue
 		}
-		alias, ok := proto.Clone(family).(*dto.MetricFamily)
-		if !ok || alias == nil {
-			continue
+		// Shallow-copy the freshly gathered top-level MetricFamily with the
+		// promoted name instead of deep-cloning every Metric/Bucket DTO via proto.Clone.
+		aliasName := promotedName
+		alias := &dto.MetricFamily{
+			Name:   &aliasName,
+			Help:   family.Help,
+			Type:   family.Type,
+			Metric: family.Metric,
 		}
-		alias.Name = proto.String(promotedName)
 		out = append(out, alias)
 		names[promotedName] = struct{}{}
 	}

@@ -4,10 +4,26 @@ import (
 	"errors"
 	"hash/crc32"
 	"strings"
+	"sync/atomic"
 )
 
 // ErrInvalidPersonChannel reports malformed person channel input.
 var ErrInvalidPersonChannel = errors.New("runtime/channelid: invalid person channel")
+
+const (
+	personChannelCacheSize      = 16384
+	personChannelCacheMaxUIDLen = 128
+)
+
+type personChannelCacheEntry struct {
+	left    string
+	right   string
+	encoded string
+}
+
+// personChannelCache is a fixed-size, lock-free direct-mapped cache that avoids
+// repeated "left@right" allocations for hot person channels.
+var personChannelCache [personChannelCacheSize]atomic.Pointer[personChannelCacheEntry]
 
 func crc32String(s string) uint32 {
 	tbl := crc32.IEEETable
@@ -24,12 +40,31 @@ func isCanonicalPersonPair(leftUID, rightUID string) bool {
 	return leftHash > rightHash || (leftHash == rightHash && leftUID > rightUID)
 }
 
+func encodeOrderedPersonChannel(first, second string, firstHash, secondHash uint32) string {
+	if len(first) <= personChannelCacheMaxUIDLen && len(second) <= personChannelCacheMaxUIDLen {
+		idx := (firstHash*2654435761 ^ secondHash) & (personChannelCacheSize - 1)
+		if entry := personChannelCache[idx].Load(); entry != nil && entry.left == first && entry.right == second {
+			return entry.encoded
+		}
+		encoded := first + "@" + second
+		personChannelCache[idx].Store(&personChannelCacheEntry{
+			left:    encoded[:len(first)],
+			right:   encoded[len(first)+1:],
+			encoded: encoded,
+		})
+		return encoded
+	}
+	return first + "@" + second
+}
+
 // EncodePersonChannel returns the deterministic channel ID for two person UIDs.
 func EncodePersonChannel(leftUID, rightUID string) string {
-	if isCanonicalPersonPair(leftUID, rightUID) {
-		return leftUID + "@" + rightUID
+	leftHash := crc32String(leftUID)
+	rightHash := crc32String(rightUID)
+	if leftHash > rightHash || (leftHash == rightHash && leftUID > rightUID) {
+		return encodeOrderedPersonChannel(leftUID, rightUID, leftHash, rightHash)
 	}
-	return rightUID + "@" + leftUID
+	return encodeOrderedPersonChannel(rightUID, leftUID, rightHash, leftHash)
 }
 
 // DecodePersonChannel splits a person channel ID into its two UID parts.
@@ -56,10 +91,12 @@ func NormalizePersonChannel(senderUID, channelID string) (string, error) {
 	if left != senderUID && right != senderUID {
 		return "", ErrInvalidPersonChannel
 	}
-	if isCanonicalPersonPair(left, right) {
+	leftHash := crc32String(left)
+	rightHash := crc32String(right)
+	if leftHash > rightHash || (leftHash == rightHash && left > right) {
 		return channelID, nil
 	}
-	return right + "@" + left, nil
+	return encodeOrderedPersonChannel(right, left, rightHash, leftHash), nil
 }
 
 // PersonChannelPeer resolves the other UID without constructing a Channel ID.

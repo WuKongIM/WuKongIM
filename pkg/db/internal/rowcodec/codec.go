@@ -1,6 +1,7 @@
 package rowcodec
 
 import (
+	"encoding/binary"
 	"fmt"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
@@ -89,6 +90,34 @@ func (w *Writer) Uint64(columnID uint16, value uint64) error {
 	}
 	w.buf = appendUvarint(w.buf, value)
 	return nil
+}
+
+// PutSingleUint64Column encodes a single uint64 column family payload directly
+// into dst without heap allocations. Callers must provide at least 11 bytes
+// for columnID <= 15 or 14 bytes for columnID > 15.
+func PutSingleUint64Column(dst []byte, columnID uint16, value uint64) (int, error) {
+	if columnID == 0 {
+		return 0, fmt.Errorf("%w: column ids must be ascending", dberrors.ErrInvalidArgument)
+	}
+	var n int
+	if columnID <= 15 {
+		if len(dst) < 1+binary.MaxVarintLen64 {
+			return 0, fmt.Errorf("%w: column buffer too short", dberrors.ErrInvalidArgument)
+		}
+		dst[0] = byte(columnID<<4) | byte(TypeUint64)
+		n = 1
+	} else {
+		if len(dst) < 4 {
+			return 0, fmt.Errorf("%w: column buffer too short", dberrors.ErrInvalidArgument)
+		}
+		dst[0] = byte(TypeUint64)
+		n = 1 + binary.PutUvarint(dst[1:], uint64(columnID))
+		if len(dst)-n < binary.MaxVarintLen64 {
+			return 0, fmt.Errorf("%w: column buffer too short", dberrors.ErrInvalidArgument)
+		}
+	}
+	n += binary.PutUvarint(dst[n:], value)
+	return n, nil
 }
 
 // Bool appends a bool column.

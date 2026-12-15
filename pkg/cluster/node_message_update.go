@@ -735,17 +735,35 @@ func (n *Node) ReadSlotBarrier(ctx context.Context, slot multiraft.SlotID) error
 // slots with quorum read indexes and waits for durable apply on each Slot
 // without creating metadata log entries, coalescing outbound heartbeats per peer.
 func (n *Node) ReadSlotBarriers(ctx context.Context, slots []multiraft.SlotID) []error {
+	return n.ReadSlotBarriersInto(ctx, slots, nil)
+}
+
+// ReadSlotBarriersInto behaves identically to ReadSlotBarriers while reusing
+// caller-provided dst capacity when large enough to avoid per-call []error allocs.
+func (n *Node) ReadSlotBarriersInto(ctx context.Context, slots []multiraft.SlotID, dst []error) []error {
 	if len(slots) == 0 {
 		return nil
 	}
 	if len(slots) == 1 {
-		return []error{n.ReadSlotBarrier(ctx, slots[0])}
+		var errs []error
+		if cap(dst) >= 1 {
+			errs = dst[:1]
+		} else {
+			errs = make([]error, 1)
+		}
+		errs[0] = n.ReadSlotBarrier(ctx, slots[0])
+		return errs
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	fillErr := func(err error) []error {
-		errs := make([]error, len(slots))
+		var errs []error
+		if cap(dst) >= len(slots) {
+			errs = dst[:len(slots)]
+		} else {
+			errs = make([]error, len(slots))
+		}
 		for i := range errs {
 			errs[i] = err
 		}
@@ -766,5 +784,5 @@ func (n *Node) ReadSlotBarriers(ctx context.Context, slots []multiraft.SlotID) [
 		return fillErr(err)
 	}
 	defer n.leaveWriteAdmission()
-	return n.defaultSlotRuntime.ReadBarriers(ctx, slots)
+	return n.defaultSlotRuntime.ReadBarriersInto(ctx, slots, dst)
 }

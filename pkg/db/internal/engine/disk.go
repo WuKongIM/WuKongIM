@@ -3,8 +3,10 @@ package engine
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -68,6 +70,62 @@ func (r *diskSlowRecorder) snapshot() DiskSlowSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.stats
+}
+
+type walFsyncSnapshotCache struct {
+	mu           sync.Mutex
+	valid        bool
+	syncEpoch    uint64
+	bytesIn      uint64
+	bytesWritten uint64
+	physicalSize uint64
+	files        int64
+	flushes      int64
+	snap         WALFsyncSnapshot
+	refreshes    atomic.Int64
+}
+
+func (e *DB) walFsyncSnapshot(metrics *pebble.Metrics) WALFsyncSnapshot {
+	if metrics == nil || metrics.LogWriter.FsyncLatency == nil {
+		return WALFsyncSnapshot{}
+	}
+	epoch := e.syncEpoch.Load()
+	bytesIn := metrics.WAL.BytesIn
+	bytesWritten := metrics.WAL.BytesWritten
+	physicalSize := metrics.WAL.PhysicalSize
+	files := metrics.WAL.Files
+	flushes := metrics.Flush.Count
+
+	e.walFsyncCache.mu.Lock()
+	if e.walFsyncCache.valid &&
+		e.walFsyncCache.syncEpoch == epoch &&
+		e.walFsyncCache.bytesIn == bytesIn &&
+		e.walFsyncCache.bytesWritten == bytesWritten &&
+		e.walFsyncCache.physicalSize == physicalSize &&
+		e.walFsyncCache.files == files &&
+		e.walFsyncCache.flushes == flushes {
+		snap := e.walFsyncCache.snap
+		e.walFsyncCache.mu.Unlock()
+		return snap
+	}
+	e.walFsyncCache.mu.Unlock()
+
+	snap := walFsyncSummary(metrics.LogWriter.FsyncLatency)
+	e.walFsyncCache.refreshes.Add(1)
+
+	e.walFsyncCache.mu.Lock()
+	if e.syncEpoch.Load() == epoch {
+		e.walFsyncCache.valid = true
+		e.walFsyncCache.syncEpoch = epoch
+		e.walFsyncCache.bytesIn = bytesIn
+		e.walFsyncCache.bytesWritten = bytesWritten
+		e.walFsyncCache.physicalSize = physicalSize
+		e.walFsyncCache.files = files
+		e.walFsyncCache.flushes = flushes
+		e.walFsyncCache.snap = snap
+	}
+	e.walFsyncCache.mu.Unlock()
+	return snap
 }
 
 // walFsyncSummary reads Pebble's nanosecond fsync histogram without retaining

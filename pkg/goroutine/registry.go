@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 )
 
 const (
@@ -51,6 +52,8 @@ type Registry struct {
 type taskState struct {
 	// labels caches the immutable pprof label set for this fixed catalog task.
 	labels pprof.LabelSet
+	// promLabels caches the immutable sorted Prometheus label pairs for Collect.
+	promLabels []*dto.LabelPair
 
 	active      atomic.Int64
 	started     atomic.Int64
@@ -333,6 +336,10 @@ func New(opts ...Option) *Registry {
 	for id, spec := range catalog {
 		registry.tasks[id] = &taskState{
 			labels: pprof.Labels("module", string(spec.Module), "task", spec.Name),
+			promLabels: prometheus.MakeLabelPairs(
+				registry.descriptors.active,
+				[]string{string(spec.Module), spec.Name, string(spec.Kind)},
+			),
 		}
 		if registry.modules[spec.Module] == nil {
 			registry.modules[spec.Module] = &moduleState{}
@@ -1048,23 +1055,53 @@ func (r *Registry) Describe(ch chan<- *prometheus.Desc) {
 	ch <- r.descriptors.poolRejected
 }
 
+// goroutineConstMetric implements prometheus.Metric using pre-built immutable
+// label pairs so scrape-time Collect avoids per-metric MakeLabelPairs and
+// label-slice allocations across the fixed task catalog.
+type goroutineConstMetric struct {
+	desc    *prometheus.Desc
+	labels  []*dto.LabelPair
+	valType prometheus.ValueType
+	value   float64
+}
+
+func (m goroutineConstMetric) Desc() *prometheus.Desc { return m.desc }
+
+func (m goroutineConstMetric) Write(out *dto.Metric) error {
+	out.Label = m.labels
+	v := m.value
+	switch m.valType {
+	case prometheus.CounterValue:
+		out.Counter = &dto.Counter{Value: &v}
+	case prometheus.GaugeValue:
+		out.Gauge = &dto.Gauge{Value: &v}
+	}
+	return nil
+}
+
 // Collect implements prometheus.Collector using one scrape-time snapshot.
 func (r *Registry) Collect(ch chan<- prometheus.Metric) {
 	snapshot := r.Snapshot()
 	for _, module := range snapshot.Modules {
 		for _, task := range module.Tasks {
-			labels := []string{string(module.Module), task.Name, string(task.Kind)}
-			ch <- prometheus.MustNewConstMetric(r.descriptors.active, prometheus.GaugeValue, float64(task.Active), labels...)
-			ch <- prometheus.MustNewConstMetric(r.descriptors.started, prometheus.CounterValue, float64(task.TotalStarted), labels...)
-			ch <- prometheus.MustNewConstMetric(r.descriptors.panics, prometheus.CounterValue, float64(task.PanicCount), labels...)
+			state := r.tasks[task.Task]
+			var labels []*dto.LabelPair
+			if state != nil {
+				labels = state.promLabels
+			} else {
+				labels = prometheus.MakeLabelPairs(r.descriptors.active, []string{string(module.Module), task.Name, string(task.Kind)})
+			}
+			ch <- goroutineConstMetric{desc: r.descriptors.active, labels: labels, valType: prometheus.GaugeValue, value: float64(task.Active)}
+			ch <- goroutineConstMetric{desc: r.descriptors.started, labels: labels, valType: prometheus.CounterValue, value: float64(task.TotalStarted)}
+			ch <- goroutineConstMetric{desc: r.descriptors.panics, labels: labels, valType: prometheus.CounterValue, value: float64(task.PanicCount)}
 			if task.Kind != TaskKindPool {
 				continue
 			}
-			ch <- prometheus.MustNewConstMetric(r.descriptors.poolBusy, prometheus.GaugeValue, float64(task.BusyTasks), labels...)
-			ch <- prometheus.MustNewConstMetric(r.descriptors.poolCapacity, prometheus.GaugeValue, float64(task.PoolCapacity), labels...)
-			ch <- prometheus.MustNewConstMetric(r.descriptors.poolQueueCap, prometheus.GaugeValue, float64(task.QueueCapacity), labels...)
-			ch <- prometheus.MustNewConstMetric(r.descriptors.poolQueue, prometheus.GaugeValue, float64(task.QueueDepth), labels...)
-			ch <- prometheus.MustNewConstMetric(r.descriptors.poolRejected, prometheus.CounterValue, float64(task.RejectedTotal), labels...)
+			ch <- goroutineConstMetric{desc: r.descriptors.poolBusy, labels: labels, valType: prometheus.GaugeValue, value: float64(task.BusyTasks)}
+			ch <- goroutineConstMetric{desc: r.descriptors.poolCapacity, labels: labels, valType: prometheus.GaugeValue, value: float64(task.PoolCapacity)}
+			ch <- goroutineConstMetric{desc: r.descriptors.poolQueueCap, labels: labels, valType: prometheus.GaugeValue, value: float64(task.QueueCapacity)}
+			ch <- goroutineConstMetric{desc: r.descriptors.poolQueue, labels: labels, valType: prometheus.GaugeValue, value: float64(task.QueueDepth)}
+			ch <- goroutineConstMetric{desc: r.descriptors.poolRejected, labels: labels, valType: prometheus.CounterValue, value: float64(task.RejectedTotal)}
 		}
 	}
 }

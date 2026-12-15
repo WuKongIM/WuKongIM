@@ -301,6 +301,7 @@ type sendPermServeScratch struct {
 	eligible       []sendPermEligibleGroup
 	ready          []sendPermEligibleGroup
 	slots          []multiraft.SlotID
+	barrierErrs    []error
 	flatReads      []metadb.PermissionFactRead
 	facts          []metadb.PermissionFact
 	readyKeys      []string
@@ -316,6 +317,7 @@ var sendPermServeScratchPool = sync.Pool{
 			eligible:       make([]sendPermEligibleGroup, 0, 8),
 			ready:          make([]sendPermEligibleGroup, 0, 8),
 			slots:          make([]multiraft.SlotID, 0, 8),
+			barrierErrs:    make([]error, 0, 8),
 			flatReads:      make([]metadb.PermissionFactRead, 0, 16),
 			facts:          make([]metadb.PermissionFact, 0, 16),
 			readyKeys:      make([]string, 0, 16),
@@ -367,6 +369,12 @@ func releaseSendPermServeScratch(sc *sendPermServeScratch) {
 		sc.slots = nil
 	} else {
 		sc.slots = sc.slots[:0]
+	}
+	if cap(sc.barrierErrs) > sendPermScratchMaxCap {
+		sc.barrierErrs = nil
+	} else {
+		clear(sc.barrierErrs)
+		sc.barrierErrs = sc.barrierErrs[:0]
 	}
 	if cap(sc.flatReads) > sendPermScratchMaxCap {
 		sc.flatReads = nil
@@ -1204,7 +1212,15 @@ func (s *Store) serveAdmittedSendPermissionsBatchedInto(
 	}
 	barrierStarted := s.permissionStart()
 	barrierSpan := rpctrace.Begin(ctx, rpctrace.StagePermissionBarrier)
-	barrierErrs := batchReader.ReadSlotBarriers(ctx, slots)
+	var barrierErrs []error
+	if batchReaderInto, ok := s.cluster.(interface {
+		ReadSlotBarriersInto(context.Context, []multiraft.SlotID, []error) []error
+	}); ok {
+		barrierErrs = batchReaderInto.ReadSlotBarriersInto(ctx, slots, sc.barrierErrs[:0])
+		sc.barrierErrs = barrierErrs
+	} else {
+		barrierErrs = batchReader.ReadSlotBarriers(ctx, slots)
+	}
 
 	ready := sc.ready[:0]
 	readyTotal := 0

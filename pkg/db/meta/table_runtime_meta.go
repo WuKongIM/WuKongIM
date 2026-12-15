@@ -584,7 +584,7 @@ func encodeChannelRuntimeMetaValue(key []byte, meta ChannelRuntimeMeta) []byte {
 	_ = w.Int64(runtimeMetaColumnWriteFenceUntilMS, meta.WriteFenceUntilMS)
 	_ = w.Uint64(runtimeMetaColumnRouteGeneration, meta.RouteGeneration)
 	_ = w.Uint64(runtimeMetaColumnDirectoryGeneration, meta.DirectoryGeneration)
-	return rowcodec.Wrap(key, runtimeMetaValueVersion, rowcodec.CodecColumns, rowcodec.FlagChecksum, w.Bytes())
+	return rowcodec.Wrap(key, runtimeMetaValueVersion, rowcodec.CodecColumns, rowcodec.FlagChecksum, w.BorrowedBytes())
 }
 
 func decodeChannelRuntimeMetaValue(key []byte, value []byte) (ChannelRuntimeMeta, error) {
@@ -595,15 +595,55 @@ func decodeChannelRuntimeMetaValue(key []byte, value []byte) (ChannelRuntimeMeta
 	if env.Version != runtimeMetaValueVersion || env.Codec != rowcodec.CodecColumns {
 		return ChannelRuntimeMeta{}, fmt.Errorf("%w: invalid runtime meta envelope", dberrors.ErrCorruptValue)
 	}
-	var meta ChannelRuntimeMeta
+	var (
+		meta          ChannelRuntimeMeta
+		replicasBody  []byte
+		replicasCount int
+		isrBody       []byte
+		isrCount      int
+	)
 	scanner := rowcodec.BorrowedScanner(env.Payload)
 	for scanner.Next() {
-		if err := decodeRuntimeMetaColumn(&scanner, &meta); err != nil {
-			return ChannelRuntimeMeta{}, err
+		switch scanner.ColumnID() {
+		case runtimeMetaColumnReplicas:
+			raw, err := scanner.BorrowedBytes()
+			if err != nil {
+				return ChannelRuntimeMeta{}, err
+			}
+			replicasBody, replicasCount, err = parseUint64SlicePayload(raw)
+			if err != nil {
+				return ChannelRuntimeMeta{}, err
+			}
+		case runtimeMetaColumnISR:
+			raw, err := scanner.BorrowedBytes()
+			if err != nil {
+				return ChannelRuntimeMeta{}, err
+			}
+			isrBody, isrCount, err = parseUint64SlicePayload(raw)
+			if err != nil {
+				return ChannelRuntimeMeta{}, err
+			}
+		default:
+			if err := decodeRuntimeMetaColumn(&scanner, &meta); err != nil {
+				return ChannelRuntimeMeta{}, err
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return ChannelRuntimeMeta{}, err
+	}
+	// Pack Replicas and ISR into one shared backing slice using full-slice
+	// expressions so callers appending to Replicas cannot overwrite ISR.
+	if total := replicasCount + isrCount; total > 0 {
+		backing := make([]uint64, total)
+		if replicasCount > 0 {
+			meta.Replicas = backing[:replicasCount:replicasCount]
+			fillUint64Slice(meta.Replicas, replicasBody)
+		}
+		if isrCount > 0 {
+			meta.ISR = backing[replicasCount:total:total]
+			fillUint64Slice(meta.ISR, isrBody)
+		}
 	}
 	return normalizeOwnedChannelRuntimeMeta(meta), nil
 }
@@ -817,20 +857,32 @@ func validateUint64Slice(value []byte) error {
 	return nil
 }
 
-func decodeUint64Slice(value []byte) ([]uint64, error) {
+func parseUint64SlicePayload(value []byte) ([]byte, int, error) {
 	count, n := binary.Uvarint(value)
 	if n <= 0 {
-		return nil, dberrors.ErrCorruptValue
+		return nil, 0, dberrors.ErrCorruptValue
 	}
-	value = value[n:]
-	if uint64(len(value)) != count*8 {
-		return nil, dberrors.ErrCorruptValue
+	body := value[n:]
+	if uint64(len(body)) != count*8 {
+		return nil, 0, dberrors.ErrCorruptValue
 	}
-	out := make([]uint64, 0, count)
-	for len(value) > 0 {
-		out = append(out, binary.BigEndian.Uint64(value[:8]))
-		value = value[8:]
+	return body, int(count), nil
+}
+
+func fillUint64Slice(dst []uint64, body []byte) {
+	for i := range dst {
+		dst[i] = binary.BigEndian.Uint64(body[:8])
+		body = body[8:]
 	}
+}
+
+func decodeUint64Slice(value []byte) ([]uint64, error) {
+	body, count, err := parseUint64SlicePayload(value)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]uint64, count)
+	fillUint64Slice(out, body)
 	return out, nil
 }
 

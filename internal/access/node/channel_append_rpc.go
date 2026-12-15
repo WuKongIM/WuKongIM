@@ -142,13 +142,16 @@ func (a *ChannelAppendAdapter) executeChannelAppendRPCInto(ctx context.Context, 
 	if a == nil || a.channelAppend == nil {
 		return channelAppendResponse{Status: rpcStatusRejected}, nil
 	}
+	baseCtx := ctx
+	var refScope sendtrace.AppendRPCReferenceScope
 	if sendtrace.Enabled() {
 		ref := sendtrace.RPCReference{State: "remote_untraced"}
-		identity := rpctrace.From(ctx).IdentityFor(rpctrace.SideServer, uint16(ChannelAppendRPCServiceID))
+		identity := rpctrace.From(baseCtx).IdentityFor(rpctrace.SideServer, uint16(ChannelAppendRPCServiceID))
 		if observed, ok := sendtrace.RPCReferenceValueForTerminal(identity); ok {
 			ref = observed
 		}
-		ctx = sendtrace.WithAppendRPCReference(ctx, ref)
+		ctx, refScope = sendtrace.AcquireAppendRPCReference(baseCtx, ref)
+		defer refScope.Release()
 	}
 	now := time.Now()
 	if len(req.Items) == 1 && singleResultBuf != nil {
@@ -159,7 +162,7 @@ func (a *ChannelAppendAdapter) executeChannelAppendRPCInto(ctx context.Context, 
 			// transfers them without another defensive clone.
 			cmd.PayloadOwned = true
 			item := channelappend.SendBatchItem{
-				Context: ctx,
+				Context: baseCtx,
 				Command: cmd,
 			}
 			if req.Items[0].Timeout > 0 {
@@ -183,7 +186,7 @@ func (a *ChannelAppendAdapter) executeChannelAppendRPCInto(ctx context.Context, 
 		cmd := req.Items[i].Command
 		cmd.PayloadOwned = true
 		items[i] = channelappend.SendBatchItem{
-			Context: ctx,
+			Context: baseCtx,
 			Command: cmd,
 		}
 		if req.Items[i].Timeout > 0 {
@@ -249,36 +252,54 @@ func (c *Client) ForwardSendBatch(ctx context.Context, target channelappend.Auth
 	if err != nil {
 		return channelAppendFillActiveErrors(results, activeIndexes, err)
 	}
+	var (
+		batchCapture      *rpctrace.TerminalCapture
+		batchCaptureScope rpctrace.TerminalCaptureScope
+		batchTraceStarted time.Time
+		batchCallClean    bool
+	)
 	if sendtrace.Enabled() {
-		var capture *rpctrace.TerminalCapture
-		ctx, capture = rpctrace.WithTerminalCapture(ctx)
-		started := time.Now()
-		defer func() {
-			ref, hasRef := sendtrace.RPCReferenceValueForTerminal(capture.Snapshot())
-			duration := time.Since(started)
-			for _, index := range activeIndexes {
-				cmd := items[index].Command
-				if cmd.TraceID == "" {
-					continue
-				}
-				result := sendtrace.ResultOK
-				switch err := results[index].Err; {
-				case errors.Is(err, context.Canceled):
-					result = sendtrace.ResultCanceled
-				case errors.Is(err, context.DeadlineExceeded):
-					result = sendtrace.ResultTimeout
-				case err != nil:
-					result = sendtrace.ResultError
-				case results[index].Result.Reason != channelappend.ReasonSuccess:
-					result = sendtrace.ResultError
-				}
-				// This is the joined forwarding call, including response decoding;
-				// it does not imply receiver admission, durability or pure wire time.
-				sendtrace.RecordWithRPCReference(sendtrace.Event{Stage: sendtrace.StageChannelAppendForward,
-					TraceID: cmd.TraceID, ClientMsgNo: cmd.ClientMsgNo, NodeID: cmd.SenderNodeID,
-					PeerNodeID: target.LeaderNodeID, Duration: duration, Result: result}, ref, hasRef)
+		hasTraced := false
+		for _, index := range activeIndexes {
+			if items[index].Command.TraceID != "" {
+				hasTraced = true
+				break
 			}
-		}()
+		}
+		if hasTraced {
+			ctx, batchCapture, batchCaptureScope = rpctrace.AcquireTerminalCapture(ctx)
+			batchTraceStarted = time.Now()
+			defer func() {
+				identity := batchCapture.Snapshot()
+				if batchCallClean {
+					batchCaptureScope.Release()
+				}
+				ref, hasRef := sendtrace.RPCReferenceValueForTerminal(identity)
+				duration := time.Since(batchTraceStarted)
+				for _, index := range activeIndexes {
+					cmd := items[index].Command
+					if cmd.TraceID == "" {
+						continue
+					}
+					result := sendtrace.ResultOK
+					switch err := results[index].Err; {
+					case errors.Is(err, context.Canceled):
+						result = sendtrace.ResultCanceled
+					case errors.Is(err, context.DeadlineExceeded):
+						result = sendtrace.ResultTimeout
+					case err != nil:
+						result = sendtrace.ResultError
+					case results[index].Result.Reason != channelappend.ReasonSuccess:
+						result = sendtrace.ResultError
+					}
+					// This is the joined forwarding call, including response decoding;
+					// it does not imply receiver admission, durability or pure wire time.
+					sendtrace.RecordWithRPCReference(sendtrace.Event{Stage: sendtrace.StageChannelAppendForward,
+						TraceID: cmd.TraceID, ClientMsgNo: cmd.ClientMsgNo, NodeID: cmd.SenderNodeID,
+						PeerNodeID: target.LeaderNodeID, Duration: duration, Result: result}, ref, hasRef)
+				}
+			}()
+		}
 	}
 	var resp channelAppendResponse
 	if ownedNode, ok := c.node.(ownedBufferRPCNode); ok {
@@ -289,6 +310,7 @@ func (c *Client) ForwardSendBatch(ctx context.Context, target channelappend.Auth
 		if callErr != nil {
 			return channelAppendFillActiveErrors(results, activeIndexes, channelAppendRPCError(callErr))
 		}
+		batchCallClean = true
 		resp, err = decodeChannelAppendResponse(respBuf.Bytes())
 		respBuf.Release()
 	} else {
@@ -297,6 +319,7 @@ func (c *Client) ForwardSendBatch(ctx context.Context, target channelappend.Auth
 		if callErr != nil {
 			return channelAppendFillActiveErrors(results, activeIndexes, channelAppendRPCError(callErr))
 		}
+		batchCallClean = true
 		resp, err = decodeChannelAppendResponse(respBody)
 	}
 	if err != nil {
@@ -339,16 +362,22 @@ func (c *Client) ForwardSendOne(ctx context.Context, target channelappend.Author
 	if err != nil {
 		return channelappend.SendBatchItemResult{Err: err}
 	}
-	if sendtrace.Enabled() {
-		var capture *rpctrace.TerminalCapture
-		ctx, capture = rpctrace.WithTerminalCapture(ctx)
-		started := time.Now()
+	var (
+		capture      *rpctrace.TerminalCapture
+		captureScope rpctrace.TerminalCaptureScope
+		traceStarted time.Time
+		callClean    bool
+	)
+	if sendtrace.Enabled() && item.Command.TraceID != "" {
+		ctx, capture, captureScope = rpctrace.AcquireTerminalCapture(ctx)
+		traceStarted = time.Now()
 		defer func() {
-			cmd := item.Command
-			if cmd.TraceID == "" {
-				return
+			identity := capture.Snapshot()
+			if callClean {
+				captureScope.Release()
 			}
-			ref, hasRef := sendtrace.RPCReferenceValueForTerminal(capture.Snapshot())
+			cmd := item.Command
+			ref, hasRef := sendtrace.RPCReferenceValueForTerminal(identity)
 			result := sendtrace.ResultOK
 			switch err := out.Err; {
 			case errors.Is(err, context.Canceled):
@@ -362,7 +391,7 @@ func (c *Client) ForwardSendOne(ctx context.Context, target channelappend.Author
 			}
 			sendtrace.RecordWithRPCReference(sendtrace.Event{Stage: sendtrace.StageChannelAppendForward,
 				TraceID: cmd.TraceID, ClientMsgNo: cmd.ClientMsgNo, NodeID: cmd.SenderNodeID,
-				PeerNodeID: target.LeaderNodeID, Duration: time.Since(started), Result: result}, ref, hasRef)
+				PeerNodeID: target.LeaderNodeID, Duration: time.Since(traceStarted), Result: result}, ref, hasRef)
 		}()
 	}
 	var resp channelAppendResponse
@@ -375,6 +404,7 @@ func (c *Client) ForwardSendOne(ctx context.Context, target channelappend.Author
 		if callErr != nil {
 			return channelappend.SendBatchItemResult{Err: channelAppendRPCError(callErr)}
 		}
+		callClean = true
 		resp, err = decodeChannelAppendResponseInto(respBuf.Bytes(), respResultsBuf[:0])
 		respBuf.Release()
 	} else {
@@ -383,6 +413,7 @@ func (c *Client) ForwardSendOne(ctx context.Context, target channelappend.Author
 		if callErr != nil {
 			return channelappend.SendBatchItemResult{Err: channelAppendRPCError(callErr)}
 		}
+		callClean = true
 		resp, err = decodeChannelAppendResponseInto(respBody, respResultsBuf[:0])
 	}
 	if err != nil {

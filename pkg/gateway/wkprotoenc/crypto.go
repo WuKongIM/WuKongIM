@@ -87,6 +87,10 @@ func SealRecvPacketWithCryptoInto(dst *frame.RecvPacket, src *frame.RecvPacket, 
 	return protocolenc.SealRecvPacketWithCryptoInto(dst, src, sessionCrypto, payloadDst)
 }
 
+func SealRecvPacketWithCryptoHexInto(dst *frame.RecvPacket, src *frame.RecvPacket, sessionCrypto *SessionCrypto, payloadDst []byte) ([]byte, [32]byte, error) {
+	return protocolenc.SealRecvPacketWithCryptoHexInto(dst, src, sessionCrypto, payloadDst)
+}
+
 func SessionEncryptionEnabled(reader ValueReader) bool {
 	if reader == nil {
 		return false
