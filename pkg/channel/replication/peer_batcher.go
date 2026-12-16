@@ -145,6 +145,10 @@ func (b *peerBatcher) releaseTargetLocked(node ch.NodeID, target *peerTargetQueu
 		clear(target.blockedScratch)
 	}
 	target.blockedScratch = nil
+	if len(target.trailingCount) > 0 {
+		clear(target.trailingCount)
+	}
+	target.trailingCount = nil
 	peerTargetQueuePool.Put(target)
 }
 
@@ -164,8 +168,11 @@ type peerTargetQueue struct {
 	// blockedScratch reuses the temporary per-scan blocked-channel set under
 	// peerBatcher.mu across ensureTargetWorkersLocked and takeBatchInto.
 	blockedScratch map[ch.ChannelKey]struct{}
-	ownedItems     int
-	ownedBytes     int
+	// trailingCount tracks how many items for each Channel currently sit in
+	// deferred+background so urgent writes check trailing presence in O(1).
+	trailingCount map[ch.ChannelKey]int
+	ownedItems    int
+	ownedBytes    int
 	// callbacks retains each exact terminal envelope through callback return.
 	callbacks map[ch.ChannelKey]*peerCallbackQueue
 }
@@ -241,6 +248,12 @@ func (q *peerTargetQueue) workerCount() int {
 	return q.urgentWorkers + q.backgroundWorkers
 }
 
+// replicateBatchReceiver receives per-item terminal outcomes for a batched
+// ExchangeReplicate submission without per-item channel or closure allocations.
+type replicateBatchReceiver interface {
+	CompleteReplicate(index int, result ReplicateResult, err error)
+}
+
 type queuedPeerItem struct {
 	requestID         uint64
 	fundingNonce      uint64
@@ -251,6 +264,8 @@ type queuedPeerItem struct {
 	fetch             *FetchRequest
 	bytes             int
 	completeReplicate func(ReplicateResult, error)
+	replicateReceiver replicateBatchReceiver
+	callbackIndex     int
 	completeProbe     func(ProbeResult, error)
 	completeFetch     func(FetchResult, error)
 	queuedAt          time.Time
@@ -362,6 +377,172 @@ func (b *peerBatcher) submitFetch(ctx context.Context, node ch.NodeID, request F
 	}, false)
 }
 
+// submitReplicateBatch atomically admits one bounded sequence of immutable
+// follower writes for urgent delivery so consecutive same-Channel repair
+// proposals travel in a single ExchangeBatch RPC and commit in one follower sync.
+func (b *peerBatcher) submitReplicateBatch(ctx context.Context, node ch.NodeID, requests []ReplicateRequest, receiver replicateBatchReceiver) error {
+	if b == nil || ctx == nil || node == 0 || receiver == nil || len(requests) == 0 {
+		return ch.ErrInvalidConfig
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b.cfg.OwnerContext.Err() != nil {
+		return ch.ErrClosed
+	}
+	n := len(requests)
+	if n > b.cfg.MaxBatchItems || n > b.cfg.MaxQueuedItems || n > b.cfg.MaxTargetQueuedItems {
+		return ch.ErrBackpressured
+	}
+	var bytesStack [16]int
+	itemBytes := bytesStack[:0]
+	if n > len(bytesStack) {
+		itemBytes = make([]int, 0, n)
+	}
+	totalBytes := 0
+	for i := range requests {
+		req := requests[i]
+		if !req.Valid() || req.Follower != node {
+			return ch.ErrInvalidConfig
+		}
+		sz := estimateReplicateRequestBytes(req)
+		if sz > b.cfg.MaxBatchBytes || totalBytes > b.cfg.MaxBatchBytes-sz || totalBytes > b.cfg.MaxQueuedBytes-sz {
+			return ch.ErrBackpressured
+		}
+		itemBytes = append(itemBytes, sz)
+		totalBytes += sz
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b.cfg.OwnerContext.Err() != nil || b.stopping {
+		return ch.ErrClosed
+	}
+	if b.ownedItems > b.cfg.MaxQueuedItems-n || b.ownedBytes > b.cfg.MaxQueuedBytes-totalBytes {
+		return ch.ErrBackpressured
+	}
+	target := b.targets[node]
+	if target != nil && (target.ownedItems > b.cfg.MaxTargetQueuedItems-n || target.ownedBytes > b.cfg.MaxTargetQueuedBytes-totalBytes) {
+		return ch.ErrBackpressured
+	}
+	if target == nil {
+		if totalBytes > b.cfg.MaxTargetQueuedBytes {
+			return ch.ErrBackpressured
+		}
+		target = borrowPeerTargetQueue()
+		target.owner = b
+		target.node = node
+		b.targets[node] = target
+	}
+	baseID := b.nextID.Add(uint64(n)) - uint64(n)
+	now := time.Now()
+	startIdx := len(target.urgent)
+	for i := range requests {
+		req := requests[i]
+		target.urgent = append(target.urgent, queuedPeerItem{
+			requestID:         baseID + uint64(i) + 1,
+			kind:              ExchangeReplicate,
+			replicate:         req,
+			bytes:             itemBytes[i],
+			replicateReceiver: receiver,
+			callbackIndex:     i,
+			queuedAt:          now,
+		})
+		b.ownedByChannel[req.ChannelKey]++
+	}
+	target.ownedItems += n
+	target.ownedBytes += totalBytes
+	b.ownedItems += n
+	b.ownedBytes += totalBytes
+	if err := b.ensureTargetWorkersLocked(node, target); err != nil {
+		if target.urgentWorkers > 0 {
+			return nil
+		}
+		clear(target.urgent[startIdx:])
+		target.urgent = target.urgent[:startIdx]
+		target.ownedItems -= n
+		target.ownedBytes -= totalBytes
+		b.ownedItems -= n
+		b.ownedBytes -= totalBytes
+		for i := range requests {
+			b.releaseChannelItemLocked(requests[i].ChannelKey)
+		}
+		if target.ownedItems == 0 {
+			b.releaseTargetLocked(node, target)
+		}
+		return err
+	}
+	return nil
+}
+
+func (q *peerTargetQueue) incTrailingCountLocked(key ch.ChannelKey, n int) {
+	if n <= 0 {
+		return
+	}
+	if q.trailingCount == nil {
+		q.trailingCount = make(map[ch.ChannelKey]int, 8)
+	}
+	q.trailingCount[key] += n
+}
+
+func (q *peerTargetQueue) decTrailingCountLocked(key ch.ChannelKey, n int) {
+	if n <= 0 || q.trailingCount == nil {
+		return
+	}
+	if rem := q.trailingCount[key] - n; rem <= 0 {
+		delete(q.trailingCount, key)
+	} else {
+		q.trailingCount[key] = rem
+	}
+}
+
+func sameReplicateAuthority(earlier, incoming ReplicateRequest) bool {
+	return earlier.Writer == incoming.Writer &&
+		earlier.Manifest.ChannelEpoch == incoming.Manifest.ChannelEpoch &&
+		earlier.Manifest.LeaderTerm == incoming.Manifest.LeaderTerm &&
+		earlier.Manifest.FenceVersion == incoming.Manifest.FenceVersion
+}
+
+// promoteTrailingForChannelLocked moves earlier contiguous same-authority
+// trailing writes for key from background then deferred onto target.urgent so
+// an urgent hedge does not overtake queued trailing proposals and trigger a
+// follower NeedFrom gap. Ownership counts remain unchanged.
+func (q *peerTargetQueue) promoteTrailingForChannelLocked(key ch.ChannelKey, incoming ReplicateRequest) int {
+	if q.trailingCount == nil || q.trailingCount[key] == 0 {
+		return 0
+	}
+	promoted := 0
+	extract := func(src []queuedPeerItem) []queuedPeerItem {
+		if len(src) == 0 {
+			return src
+		}
+		kept := src[:0]
+		for i := range src {
+			candidate := src[i]
+			if candidate.kind == ExchangeReplicate &&
+				candidate.channelKey() == key &&
+				sameReplicateAuthority(candidate.replicate, incoming) &&
+				candidate.replicate.Manifest.LastOffset <= incoming.Manifest.BaseOffset {
+				q.urgent = append(q.urgent, candidate)
+				promoted++
+				continue
+			}
+			kept = append(kept, candidate)
+		}
+		clear(src[len(kept):])
+		return kept
+	}
+	q.background = extract(q.background)
+	q.deferred = extract(q.deferred)
+	if promoted > 0 {
+		q.decTrailingCountLocked(key, promoted)
+	}
+	return promoted
+}
+
 func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPeerItem, deferred bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -399,16 +580,22 @@ func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPe
 	}
 	item.requestID = b.nextID.Add(1)
 	item.queuedAt = time.Now()
+	key := item.channelKey()
+	promotedCount := 0
 	if deferred {
 		target.deferred = append(target.deferred, item)
+		target.incTrailingCountLocked(key, 1)
 	} else {
+		if item.kind == ExchangeReplicate {
+			promotedCount = target.promoteTrailingForChannelLocked(key, item.replicate)
+		}
 		target.urgent = append(target.urgent, item)
 	}
 	target.ownedItems++
 	target.ownedBytes += item.bytes
 	b.ownedItems++
 	b.ownedBytes += item.bytes
-	b.ownedByChannel[item.channelKey()]++
+	b.ownedByChannel[key]++
 	if deferred {
 		return nil
 	}
@@ -419,11 +606,23 @@ func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPe
 		last := len(target.urgent) - 1
 		target.urgent[last] = queuedPeerItem{}
 		target.urgent = target.urgent[:last]
+		if promotedCount > 0 {
+			// Restore promoted trailing writes ahead of any later background items
+			// for the same Channel so rollback preserves exact FIFO order.
+			promotedStart := len(target.urgent) - promotedCount
+			restored := make([]queuedPeerItem, promotedCount+len(target.background))
+			copy(restored, target.urgent[promotedStart:])
+			copy(restored[promotedCount:], target.background)
+			clear(target.urgent[promotedStart:])
+			target.urgent = target.urgent[:promotedStart]
+			target.background = restored
+			target.incTrailingCountLocked(key, promotedCount)
+		}
 		target.ownedItems--
 		target.ownedBytes -= item.bytes
 		b.ownedItems--
 		b.ownedBytes -= item.bytes
-		b.releaseChannelItemLocked(item.channelKey())
+		b.releaseChannelItemLocked(key)
 		if target.ownedItems == 0 {
 			b.releaseTargetLocked(node, target)
 		}
@@ -808,6 +1007,19 @@ func (b *peerBatcher) takeBatch(node ch.NodeID, class peerWorkClass) []queuedPee
 	return b.takeBatchInto(nil, node, class)
 }
 
+func blockPeerChannel(scratch *map[ch.ChannelKey]struct{}, blocked map[ch.ChannelKey]struct{}, key ch.ChannelKey) map[ch.ChannelKey]struct{} {
+	if blocked == nil {
+		if *scratch == nil {
+			*scratch = make(map[ch.ChannelKey]struct{}, 8)
+		} else if len(*scratch) > 0 {
+			clear(*scratch)
+		}
+		blocked = *scratch
+	}
+	blocked[key] = struct{}{}
+	return blocked
+}
+
 func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class peerWorkClass) []queuedPeerItem {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -847,15 +1059,7 @@ func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class 
 			continue
 		}
 		if item.kind != kind {
-			if blockedChannels == nil {
-				if target.blockedScratch == nil {
-					target.blockedScratch = make(map[ch.ChannelKey]struct{}, 8)
-				} else if len(target.blockedScratch) > 0 {
-					clear(target.blockedScratch)
-				}
-				blockedChannels = target.blockedScratch
-			}
-			blockedChannels[channelKey] = struct{}{}
+			blockedChannels = blockPeerChannel(&target.blockedScratch, blockedChannels, channelKey)
 			remaining = append(remaining, item)
 			continue
 		}
@@ -864,24 +1068,31 @@ func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class 
 			continue
 		}
 		if len(items) > 0 && batchBytes+item.bytes > b.cfg.MaxBatchBytes {
-			if blockedChannels == nil {
-				if target.blockedScratch == nil {
-					target.blockedScratch = make(map[ch.ChannelKey]struct{}, 8)
-				} else if len(target.blockedScratch) > 0 {
-					clear(target.blockedScratch)
-				}
-				blockedChannels = target.blockedScratch
-			}
-			blockedChannels[channelKey] = struct{}{}
+			blockedChannels = blockPeerChannel(&target.blockedScratch, blockedChannels, channelKey)
 			remaining = append(remaining, item)
 			continue
 		}
 		batchBytes += item.bytes
 		items = append(items, item)
-		if target.inflight == nil {
-			target.inflight = make(map[ch.ChannelKey]struct{})
+		// Consecutive ExchangeReplicate items for the same Channel safely
+		// coalesce in FIFO order into one ExchangeBatch (and one atomic
+		// follower sync), while target.inflight still serializes concurrent
+		// flights. Non-replicate operations remain one-per-Channel per batch.
+		if item.kind != ExchangeReplicate {
+			blockedChannels = blockPeerChannel(&target.blockedScratch, blockedChannels, channelKey)
 		}
-		target.inflight[channelKey] = struct{}{}
+	}
+	if len(items) > 0 {
+		if target.inflight == nil {
+			target.inflight = make(map[ch.ChannelKey]struct{}, len(items))
+		}
+		for index := range items {
+			key := items[index].channelKey()
+			target.inflight[key] = struct{}{}
+			if class == peerWorkBackground {
+				target.decTrailingCountLocked(key, 1)
+			}
+		}
 	}
 	if blockedChannels != nil {
 		if len(blockedChannels) > maxRetainedPeerBlockedCap {
@@ -1245,7 +1456,11 @@ func (b *peerBatcher) runCallback(key peerCallbackKey, envelope *peerCallbackEnv
 	defer b.finishCallback(key, envelope)
 	switch envelope.item.kind {
 	case ExchangeReplicate:
-		envelope.item.completeReplicate(envelope.result.replicate, envelope.err)
+		if envelope.item.replicateReceiver != nil {
+			envelope.item.replicateReceiver.CompleteReplicate(envelope.item.callbackIndex, envelope.result.replicate, envelope.err)
+		} else {
+			envelope.item.completeReplicate(envelope.result.replicate, envelope.err)
+		}
 	case ExchangeStoragePrepare, ExchangeStorageCancel:
 		var funding StorageFundingResult
 		if envelope.result.funding != nil {
