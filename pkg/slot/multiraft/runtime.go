@@ -35,6 +35,23 @@ type Runtime struct {
 	readBarriersClosed   bool
 	readBarrierFree      []*readBarrierRequest
 	readBarrierBatchFree [3][]*readBarrierBatch
+
+	// readWaveWindow bounds adaptive runtime-wide cross-Slot ReadBarrier wave
+	// coalescing under sustained concurrency. Idle and sequential single-caller
+	// traffic bypasses this window with 0ms delay.
+	readWaveWindow         time.Duration
+	readWaveMu             sync.Mutex
+	readWaveClosed         bool
+	readWaveArmed          bool
+	readWaveFlushEarly     bool
+	readWaveDeadline       time.Time
+	readWaveLastFlushAt    time.Time
+	readWaveNextEligibleAt time.Time
+	readWaveLastCoalesced  bool
+	readWaveSlots          []*slot
+	readWaveWake           chan struct{}
+	readWaveFlushCh        chan struct{}
+	readWaveFlushMu        sync.Mutex
 }
 
 func New(opts Options) (*Runtime, error) {
@@ -58,12 +75,15 @@ func New(opts Options) (*Runtime, error) {
 	}
 
 	rt := &Runtime{
-		opts:      opts,
-		slots:     make(map[SlotID]*slot),
-		opening:   make(map[SlotID]struct{}),
-		scheduler: newScheduler(opts.Observer),
-		apply:     newApplyPipeline(opts.Workers, opts.Goroutines, opts.Observer),
-		stopCh:    make(chan struct{}),
+		opts:            opts,
+		slots:           make(map[SlotID]*slot),
+		opening:         make(map[SlotID]struct{}),
+		scheduler:       newScheduler(opts.Observer),
+		apply:           newApplyPipeline(opts.Workers, opts.Goroutines, opts.Observer),
+		stopCh:          make(chan struct{}),
+		readWaveWindow:  defaultReadBarrierWaveWindow,
+		readWaveWake:    make(chan struct{}, 1),
+		readWaveFlushCh: make(chan struct{}, 1),
 	}
 	rt.storage = newStoragePipeline(opts.Workers, budget, opts.Goroutines)
 	if opts.Observer != nil {
@@ -94,6 +114,8 @@ func (r *Runtime) runWorker() {
 		select {
 		case <-r.stopCh:
 			return
+		case <-r.readWaveFlushCh:
+			r.flushScheduledReadWaves()
 		case slotID := <-r.scheduler.ch:
 			r.scheduler.begin(slotID)
 			r.inflight.Add(1)
@@ -112,12 +134,61 @@ func (r *Runtime) runTicker() {
 	ticker := time.NewTicker(r.opts.TickInterval)
 	defer ticker.Stop()
 
+	var (
+		waveTimer  *time.Timer
+		waveTimerC <-chan time.Time
+	)
+	stopWaveTimer := func() {
+		if waveTimer != nil {
+			if !waveTimer.Stop() {
+				select {
+				case <-waveTimer.C:
+				default:
+				}
+			}
+		}
+		waveTimerC = nil
+	}
+	defer stopWaveTimer()
+
 	for {
 		select {
 		case <-r.stopCh:
 			return
 		case <-ticker.C:
 			r.enqueueTickForOpenSlots()
+		case <-r.readWaveWake:
+			armed, flushEarly, deadline := r.readWaveTimerState()
+			if !armed {
+				stopWaveTimer()
+				continue
+			}
+			if flushEarly {
+				stopWaveTimer()
+				r.signalReadWaveFlush()
+				continue
+			}
+			d := time.Until(deadline)
+			if d <= 0 {
+				stopWaveTimer()
+				r.signalReadWaveFlush()
+				continue
+			}
+			if waveTimer == nil {
+				waveTimer = time.NewTimer(d)
+			} else {
+				if !waveTimer.Stop() {
+					select {
+					case <-waveTimer.C:
+					default:
+					}
+				}
+				waveTimer.Reset(d)
+			}
+			waveTimerC = waveTimer.C
+		case <-waveTimerC:
+			waveTimerC = nil
+			r.signalReadWaveFlush()
 		}
 	}
 }
@@ -197,6 +268,12 @@ func (r *Runtime) processSlot(slotID SlotID) bool {
 		return false
 	}
 	worked = g.processControls(context.Background()) || worked
+	if !g.shouldProcess() {
+		return false
+	}
+	if g.flushNextReadWaveIfIdle() {
+		worked = true
+	}
 	if !g.shouldProcess() {
 		return false
 	}

@@ -16,8 +16,8 @@ const (
 	appendTimeoutArming  uint32 = 1
 	appendTimeoutReady   uint32 = 2
 
-	maxAppendTimeoutTimers = 32
-	maxAppendTimeoutCtxs   = 64
+	maxAppendTimeoutTimers = 256
+	maxAppendTimeoutCtxs   = 256
 )
 
 var closedAppendTimeoutDone = func() chan struct{} {

@@ -21,6 +21,7 @@ func TestTransportServerRecycleExecContextPolicyContract(t *testing.T) {
 		RPCNodeMessageUpdates,
 		RPCNodePermissionMetadataBatch,
 		RPCNodeRuntimeMetadataBatch,
+		RPCSlotChannelMetadata,
 		RPCSlotRuntimeMetadata,
 		RPCSlotStatus,
 		RPCPresenceAuthority,

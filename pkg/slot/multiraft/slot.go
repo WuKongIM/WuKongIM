@@ -76,9 +76,13 @@ type slot struct {
 	nextReadWave           []*readBarrierRequest
 	nextReadWaveScratch    []*readBarrierRequest
 	nextReadWaveTerm       uint64
+	nextReadWaveSince      time.Time
 	unconfirmedReadRounds  int
 	unconfirmedRoundLeader *readBarrierRequest
 	readSequence           uint64
+	// runtime references the owning Runtime for cross-Slot read-wave pacing;
+	// nil in direct single-slot unit fixtures.
+	runtime *Runtime
 	// readBarrierTracing is fixed before publication; false bypasses Ready timing work.
 	readBarrierTracing bool
 	// supportsBorrowedApplyData caches BorrowedApplyCommandStateMachine support
