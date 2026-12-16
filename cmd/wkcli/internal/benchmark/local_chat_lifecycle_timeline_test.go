@@ -1120,3 +1120,94 @@ func TestLocalHotLatencyDeltaBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalTimelineSupportsMultiHourSoakBounds(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 9, 20, 0, 0, 0, 0, time.UTC)
+
+	// 12 hours at 5s cadence = 8,640 worker status cuts (exceeds the legacy 4,096 cap).
+	const cutCount = 8645
+	workerLogPath := filepath.Join(dir, "worker-cuts.log")
+	var cutsBuf bytes.Buffer
+	cutsBuf.Grow(cutCount * 512)
+	for i := 0; i < cutCount; i++ {
+		at := base.Add(time.Duration(i*5) * time.Second).Format(time.RFC3339Nano)
+		kind := "periodic"
+		if i == 0 {
+			kind = "qualification"
+		}
+		cutsBuf.WriteString(workerStatusCutTestLine("long-soak", at, kind, uint64(i+1)*10000, 0, 0, 0, 0))
+		cutsBuf.WriteByte('\n')
+	}
+	if err := os.WriteFile(workerLogPath, cutsBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cuts, _, partial, err := readLocalTimelineWorkerCuts(workerLogPath, "long-soak", 0)
+	if err != nil || partial || len(cuts) != cutCount {
+		t.Fatalf("readLocalTimelineWorkerCuts(12h): len=%d partial=%v err=%v", len(cuts), partial, err)
+	}
+
+	// 12 hours at 30s cadence * 7 boundary rows/sample = 10,080 rows (exceeds legacy 4,096 cap).
+	const boundaryCount = 10100
+	boundaryPath := filepath.Join(dir, "timeline.tsv")
+	var boundBuf bytes.Buffer
+	boundBuf.Grow(boundaryCount * 80)
+	boundBuf.WriteString("observed_at_utc\tphase\tnode\tstatus\n")
+	for i := 0; i < boundaryCount; i++ {
+		at := base.Add(time.Duration(i/7*30) * time.Second).Format(time.RFC3339Nano)
+		fmt.Fprintf(&boundBuf, "%s\tsample-%d\tnode-%d\tcomplete\n", at, i/7+1, i%3+1)
+	}
+	if err := os.WriteFile(boundaryPath, boundBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	boundaries, err := readLocalTimelineBoundaries(boundaryPath)
+	if err != nil || len(boundaries) != boundaryCount {
+		t.Fatalf("readLocalTimelineBoundaries(12h): len=%d err=%v", len(boundaries), err)
+	}
+
+	// 12 hours at 30s cadence * 3 nodes = 4,320 storage-overlap rows (exceeds legacy 4,096 cap).
+	const overlapCount = 4401
+	overlapPath := filepath.Join(dir, "storage-overlap.tsv")
+	invDir := filepath.Join(dir, "snapshot-inventory")
+	if err := os.MkdirAll(invDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	emptySHA := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	var overlapBuf bytes.Buffer
+	overlapBuf.Grow(overlapCount * 160)
+	overlapBuf.WriteString(strings.Join(localStorageOverlapHeader, "\t"))
+	overlapBuf.WriteByte('\n')
+	for i := 0; i < overlapCount; i++ {
+		sample := fmt.Sprintf("sample-%d", i/3+1)
+		node := fmt.Sprintf("node-%d", i%3+1)
+		invRel := filepath.ToSlash(filepath.Join("snapshot-inventory", sample+"-"+node+".tsv"))
+		if err := os.WriteFile(filepath.Join(dir, invRel), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at := base.Add(time.Duration(i/3*30) * time.Second).Format(time.RFC3339Nano)
+		fmt.Fprintf(&overlapBuf, "%s\tlong-soak\t%s\t%s\tcomplete\t0\t0\t0\t0\t%s\t%s\n", at, sample, node, emptySHA, invRel)
+	}
+	if err := os.WriteFile(overlapPath, overlapBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	overlaps, complete, err := readLocalTimelineStorageOverlap(overlapPath, "long-soak")
+	if err != nil || !complete || len(overlaps) != overlapCount {
+		t.Fatalf("readLocalTimelineStorageOverlap(12h): len=%d complete=%v err=%v", len(overlaps), complete, err)
+	}
+
+	// Verify upper bounds remain fail-closed when exceeded.
+	var excessCuts bytes.Buffer
+	excessCuts.Grow((maxLocalTimelineCuts + 1) * 512)
+	for i := 0; i <= maxLocalTimelineCuts; i++ {
+		at := base.Add(time.Duration(i*5) * time.Second).Format(time.RFC3339Nano)
+		excessCuts.WriteString(workerStatusCutTestLine("long-soak", at, "periodic", uint64(i+1), 0, 0, 0, 0))
+		excessCuts.WriteByte('\n')
+	}
+	excessLogPath := filepath.Join(dir, "excess-cuts.log")
+	if err := os.WriteFile(excessLogPath, excessCuts.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := readLocalTimelineWorkerCuts(excessLogPath, "long-soak", 0); err == nil {
+		t.Fatalf("expected error when worker status cuts exceed maxLocalTimelineCuts (%d)", maxLocalTimelineCuts)
+	}
+}

@@ -24,9 +24,11 @@ const (
 	localChatLifecycleCutQuerySchemaV1        = "wukongim/chat-lifecycle-worker-cut-query/v1"
 	localChatLifecycleWorkerCutEvent          = "wkbench.chat_lifecycle.worker_status_cut"
 	maxLocalTimelineLineBytes                 = 1 << 20
-	maxLocalTimelineCuts                      = 4096
-	maxLocalTimelineBoundaries                = 4096
-	maxLocalBoundaryTimelineBytes             = 2 << 20
+	// Bound local timeline aggregation to cover 24h+ runs (17,280 5s cuts and
+	// 20,160 30s 7-row boundary samples per 24h) while failing closed on runaway files.
+	maxLocalTimelineCuts          = 20000
+	maxLocalTimelineBoundaries    = 32768
+	maxLocalBoundaryTimelineBytes = 8 << 20
 )
 
 var localBoundaryTimelineHeader = []string{"observed_at_utc", "phase", "node", "status"}
