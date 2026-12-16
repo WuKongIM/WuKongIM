@@ -180,3 +180,56 @@ func TestExchangeChannelKeyInternOptContract(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestInternExchangeChannelKeyTwoHitAdmissionOptContract verifies that
+// internExchangeChannelKey uses 2-hit admission:
+//  1. Cold one-shot keys incur at most 1 heap allocation (no &k pointer box)
+//     and do not evict an already-promoted warm key sharing the same slot.
+//  2. Repeated keys promote on the second observation and hit at 0 allocs/op.
+func TestInternExchangeChannelKeyTwoHitAdmissionOptContract(t *testing.T) {
+	hotRaw := []byte("1:twohit-hot-a@twohit-hot-b")
+	// Promote hotRaw via two observations.
+	k1, ok1 := internExchangeChannelKey(hotRaw)
+	k2, ok2 := internExchangeChannelKey(hotRaw)
+	if !ok1 || !ok2 || string(k1) != string(hotRaw) || string(k2) != string(hotRaw) {
+		t.Fatalf("promote hotRaw failed: (%q,%v) (%q,%v)", k1, ok1, k2, ok2)
+	}
+
+	// Collect 12 distinct one-shot cold keys that all collide with hotSlot.
+	hotSlot := exchangeChannelKeyHash(hotRaw) & (exchangeChannelKeyInternSlots - 1)
+	var collidingCold [][]byte
+	for i := 0; i < 200000 && len(collidingCold) < 12; i++ {
+		cand := []byte("1:cold-oneshot-x@" + string(rune('a'+i%26)) + string(rune('a'+(i/26)%26)) + string(rune('a'+(i/676)%26)) + string(rune('0'+(i/17576)%10)))
+		if exchangeChannelKeyHash(cand)&(exchangeChannelKeyInternSlots-1) == hotSlot && string(cand) != string(hotRaw) {
+			collidingCold = append(collidingCold, cand)
+		}
+	}
+	if len(collidingCold) < 12 {
+		t.Fatalf("failed to construct colliding keys: got %d", len(collidingCold))
+	}
+
+	// Each first-sight cold miss must incur <= 1 alloc (no &k box) and MUST NOT evict hotRaw.
+	cursor := 0
+	coldAllocs := testing.AllocsPerRun(10, func() {
+		raw := collidingCold[cursor]
+		cursor++
+		ck, cok := internExchangeChannelKey(raw)
+		if !cok || string(ck) != string(raw) {
+			t.Fatalf("cold miss mismatch: (%q, %v)", ck, cok)
+		}
+	})
+	if coldAllocs > 1 {
+		t.Fatalf("first-sight cold miss allocs=%.1f, want <= 1 (no pointer boxing)", coldAllocs)
+	}
+
+	// hotRaw must still reside in the slot and hit at 0 allocs/op.
+	hotAllocs := testing.AllocsPerRun(200, func() {
+		hk, hok := internExchangeChannelKey(hotRaw)
+		if !hok || string(hk) != string(hotRaw) {
+			t.Fatalf("hot hit mismatch: (%q, %v)", hk, hok)
+		}
+	})
+	if hotAllocs != 0 {
+		t.Fatalf("hot key evicted by one-shot cold key: allocs=%.1f, want 0", hotAllocs)
+	}
+}

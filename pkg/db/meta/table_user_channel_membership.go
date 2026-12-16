@@ -995,7 +995,12 @@ func validateUserChannelMembershipCursor(cursor UserChannelMembershipCursor) err
 }
 
 func encodeUserChannelMembershipValue(membership UserChannelMembership) []byte {
-	value := appendValueUint64(nil, membership.JoinSeq)
+	size := 57
+	if membership.ConversationHiddenThroughSeq != 0 {
+		size = 65
+	}
+	value := make([]byte, 0, size)
+	value = appendValueUint64(value, membership.JoinSeq)
 	value = appendValueUint64(value, membership.ReadSeq)
 	value = appendValueUint64(value, membership.DeletedToSeq)
 	value = appendValueInt64(value, membership.ActivatedAt)

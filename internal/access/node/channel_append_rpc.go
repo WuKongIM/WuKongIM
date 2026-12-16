@@ -385,10 +385,11 @@ func (c *Client) ForwardSendOne(ctx context.Context, target channelappend.Author
 
 func (c *Client) forwardSendOneCall(ctx context.Context, leaderNodeID uint64, req channelAppendRequest, magic [5]byte, est int) (channelappend.SendBatchItemResult, bool) {
 	var (
-		resp           channelAppendResponse
-		respResultsBuf [1]channelappend.SendBatchItemResult
-		err            error
-		callClean      bool
+		status    string
+		first     channelappend.SendBatchItemResult
+		count     int
+		err       error
+		callClean bool
 	)
 	if ownedNode, ok := c.node.(ownedBufferRPCNode); ok {
 		rb, dst := transport.AcquireRPCRequestBuffer(est)
@@ -399,7 +400,7 @@ func (c *Client) forwardSendOneCall(ctx context.Context, leaderNodeID uint64, re
 			return channelappend.SendBatchItemResult{Err: channelAppendRPCError(callErr)}, false
 		}
 		callClean = true
-		resp, err = decodeChannelAppendResponseInto(respBuf.Bytes(), respResultsBuf[:0])
+		status, first, count, err = decodeChannelAppendResponseOne(respBuf.Bytes())
 		respBuf.Release()
 	} else {
 		body := appendChannelAppendRequestWithMagic(make([]byte, 0, est), req, magic)
@@ -408,18 +409,18 @@ func (c *Client) forwardSendOneCall(ctx context.Context, leaderNodeID uint64, re
 			return channelappend.SendBatchItemResult{Err: channelAppendRPCError(callErr)}, false
 		}
 		callClean = true
-		resp, err = decodeChannelAppendResponseInto(respBody, respResultsBuf[:0])
+		status, first, count, err = decodeChannelAppendResponseOne(respBody)
 	}
 	if err != nil {
 		return channelappend.SendBatchItemResult{Err: err}, callClean
 	}
-	if err := channelAppendErrorForStatus(resp.Status); err != nil {
+	if err := channelAppendErrorForStatus(status); err != nil {
 		return channelappend.SendBatchItemResult{Err: err}, callClean
 	}
-	if len(resp.Results) != 1 {
+	if count != 1 {
 		return channelappend.SendBatchItemResult{Err: channelappend.ErrAppendResultMissing}, callClean
 	}
-	return resp.Results[0], callClean
+	return first, callClean
 }
 
 func recordForwardSendOneTrace(cmd channelappend.SendCommand, peerNodeID uint64, traceStarted time.Time, identity rpctrace.TerminalIdentity, out channelappend.SendBatchItemResult) {

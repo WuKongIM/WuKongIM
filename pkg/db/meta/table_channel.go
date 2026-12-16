@@ -380,7 +380,8 @@ func validateChannel(channel Channel) error {
 }
 
 func encodeChannelValue(channel Channel) []byte {
-	value := appendValueInt64(nil, channel.Ban)
+	value := make([]byte, 0, 80)
+	value = appendValueInt64(value, channel.Ban)
 	value = appendValueInt64(value, channel.Disband)
 	value = appendValueInt64(value, channel.SendBan)
 	value = appendValueInt64(value, channel.AllowStranger)
