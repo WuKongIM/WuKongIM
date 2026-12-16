@@ -486,24 +486,37 @@ func (s *sessionScheduler) planLogin(
 		if candidateWorker != s.workerID {
 			continue
 		}
-		if candidate.ActualBucket == HistoryOlder {
-			_, older := returningCandidateRanges(frontier, uint64(schedule.newUsersPerDay))
-			member, memberOK, memberErr := s.nextGroupReturningMember(catalog, older.min, older.max)
-			if memberErr != nil {
-				return SessionLogin{}, kind, ReturningCandidate{}, false, memberErr
+		// Replenish paired worker-local fixed-group members on every older-preferred
+		// returning slot. While frontier <= new_users_per_day (the first 24 hours of
+		// a fresh soak), HistoryOlder is empty; falling back to the HistoryRecent
+		// range preserves exact bucket accounting while preventing small groups from
+		// starving once initial 6-hour bootstrap sessions expire.
+		if candidate.PreferredBucket == HistoryOlder {
+			recent, older := returningCandidateRanges(frontier, uint64(schedule.newUsersPerDay))
+			targetRange := older
+			wantBucket := HistoryOlder
+			if !targetRange.available {
+				targetRange = recent
+				wantBucket = HistoryRecent
 			}
-			if memberOK {
-				rosterCandidate, rosterErr := graph.returningCandidateAt(
-					schedule, frontier, candidateOrdinal, uint64(schedule.newUsersPerDay), member.UserIndex,
-				)
-				if rosterErr != nil {
-					return SessionLogin{}, kind, ReturningCandidate{}, false, rosterErr
+			if targetRange.available {
+				member, memberOK, memberErr := s.nextGroupReturningMember(catalog, targetRange.min, targetRange.max)
+				if memberErr != nil {
+					return SessionLogin{}, kind, ReturningCandidate{}, false, memberErr
 				}
-				rosterWorker, _ := graph.identity.Owner(rosterCandidate.UserIndex)
-				if rosterCandidate.Available && rosterWorker == s.workerID && rosterCandidate.ActualBucket == HistoryOlder && !sessions.isOwned(rosterCandidate.UserUID) {
-					return SessionLogin{
-						UID: rosterCandidate.UserUID, UserIndex: rosterCandidate.UserIndex, LoginOrdinal: loginOrdinal,
-					}, LoginReturning, rosterCandidate, true, nil
+				if memberOK {
+					rosterCandidate, rosterErr := graph.returningCandidateAt(
+						schedule, frontier, candidateOrdinal, uint64(schedule.newUsersPerDay), member.UserIndex,
+					)
+					if rosterErr != nil {
+						return SessionLogin{}, kind, ReturningCandidate{}, false, rosterErr
+					}
+					rosterWorker, _ := graph.identity.Owner(rosterCandidate.UserIndex)
+					if rosterCandidate.Available && rosterWorker == s.workerID && rosterCandidate.ActualBucket == wantBucket && !sessions.isOwned(rosterCandidate.UserUID) {
+						return SessionLogin{
+							UID: rosterCandidate.UserUID, UserIndex: rosterCandidate.UserIndex, LoginOrdinal: loginOrdinal,
+						}, LoginReturning, rosterCandidate, true, nil
+					}
 				}
 			}
 		}
@@ -517,34 +530,56 @@ func (s *sessionScheduler) planLogin(
 	return SessionLogin{}, kind, ReturningCandidate{}, false, nil
 }
 
+// groupReturningCategorySchedule distributes the exact 80/15/4/1 fixed-group
+// returning shares across a 100-slot cycle while keeping every Small, Medium,
+// and Large replenishment aligned to consecutive pairs (2k, 2k+1). Interleaving
+// avoids long 80-slot droughts where Medium/Large pairs expire before the next
+// replenishment in 2,500-user local soaks.
+var groupReturningCategorySchedule = [100]int{
+	0, 0, 1, 1, 0, 0, 2, 2, 0, 0,
+	0, 0, 0, 0, 0, 0, 1, 1, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 1, 1, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 2, 2, 0, 0,
+	1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 1, 1, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+	0, 0, 0, 0, 0, 0, 0, 0, 1, 3,
+}
+
 func (s *sessionScheduler) nextGroupReturningMember(catalog GroupCatalog, minimum, maximum uint64) (GroupReturningMember, bool, error) {
 	if s.groupReturningOrdinal == math.MaxUint64 {
 		return GroupReturningMember{}, false, errEngineConfig
 	}
-	position := s.groupReturningOrdinal % 100
+	position := s.groupReturningOrdinal % uint64(len(groupReturningCategorySchedule))
 	s.groupReturningOrdinal++
-	categoryIndex := 3
-	switch {
-	case position < 80:
-		categoryIndex = 0
-	case position < 95:
-		categoryIndex = 1
-	case position < 99:
-		categoryIndex = 2
-	}
+	categoryIndex := groupReturningCategorySchedule[position]
+	hasAnyCategory := false
 	for probe := 0; probe < len(catalog.counts); probe++ {
 		candidate := (categoryIndex + probe) % len(catalog.counts)
 		if catalog.counts[candidate] == 0 {
 			continue
 		}
+		hasAnyCategory = true
 		ordinal := s.groupReturningCategoryOrdinal[candidate]
 		if ordinal == math.MaxUint64 {
 			return GroupReturningMember{}, false, errEngineConfig
 		}
+		member, ok, err := catalog.ReturningMemberForWorker(GroupCategory(candidate+1), ordinal, minimum, maximum, s.workerID)
+		if err != nil {
+			return GroupReturningMember{}, false, err
+		}
+		if !ok {
+			continue
+		}
 		s.groupReturningCategoryOrdinal[candidate]++
-		return catalog.ReturningMemberForWorker(GroupCategory(candidate+1), ordinal, minimum, maximum, s.workerID)
+		return member, true, nil
 	}
-	return GroupReturningMember{}, false, errEngineConfig
+	if !hasAnyCategory {
+		return GroupReturningMember{}, false, errEngineConfig
+	}
+	return GroupReturningMember{}, false, nil
 }
 
 type engineWorkKind uint8
