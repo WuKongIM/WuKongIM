@@ -61,6 +61,7 @@ type PresenceAuthorityClient struct {
 	// Per-peer adaptive remote micro-coalescing state.
 	remotePeersMu            sync.Mutex
 	remotePeers              map[uint64]*presenceRemotePeerCoalescer
+	remoteBatchCtxFree       []*presenceRemoteBatchContext
 	remoteCoalesceClosed     bool
 	remoteCoalesceWindow     time.Duration
 	remoteCoalesceMaxGroups  int
