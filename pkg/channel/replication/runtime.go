@@ -27,6 +27,7 @@ const (
 	defaultRuntimeTrailingFlush    = 100 * time.Millisecond
 	defaultRuntimeRepairWorkers    = 8
 	defaultRuntimeRepairRetry      = 10 * time.Millisecond
+	maxRuntimeRepairRetryDelay     = 250 * time.Millisecond
 	defaultRuntimeMaxChannels      = 100_000
 	defaultRuntimeMaxVoters        = 3
 	defaultRuntimeRetainedCommands = 64
@@ -168,11 +169,12 @@ type runtimeRepairEntry struct {
 	repair  followerRepair
 	version uint64
 	// gapVersion fences page progress after a repeated or earlier gap; tail growth keeps it valid.
-	gapVersion uint64
-	queued     bool
-	running    bool
-	ctx        context.Context
-	cancel     context.CancelFunc
+	gapVersion          uint64
+	consecutiveFailures uint8
+	queued              bool
+	running             bool
+	ctx                 context.Context
+	cancel              context.CancelFunc
 }
 
 type runtimeRepairAuthority struct {
@@ -799,6 +801,7 @@ func (o *runtimeRepairOwner) RecordFollowerRepair(repair followerRepair) {
 		invalidatesProgress := repair.needFrom <= entry.repair.needFrom
 		entry.repair = merged
 		entry.version++
+		entry.consecutiveFailures = 0
 		if invalidatesProgress {
 			entry.gapVersion = entry.version
 		}
@@ -959,7 +962,28 @@ func (o *runtimeRepairOwner) signal() {
 	}
 }
 
+func repairRetryBackoff(base time.Duration, consecutiveFailures uint8) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	capDelay := max(base, maxRuntimeRepairRetryDelay)
+	delay := base
+	for i := uint8(1); i < consecutiveFailures && delay < capDelay; i++ {
+		if delay > capDelay/2 {
+			return capDelay
+		}
+		delay *= 2
+	}
+	return min(delay, capDelay)
+}
+
 func (o *runtimeRepairOwner) runWorker() {
+	var retryTimer *time.Timer
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
 	for {
 		key, repair, entry, version, ok := o.take()
 		if !ok {
@@ -971,15 +995,32 @@ func (o *runtimeRepairOwner) runWorker() {
 			}
 		}
 		next, succeeded := o.repair(entry.ctx, repair)
-		o.retainProgress(key, entry, version, next)
-		if !succeeded {
-			timer := time.NewTimer(o.retryDelay)
+		failures := o.retainProgressAndCountFailures(key, entry, version, next, succeeded)
+		if !succeeded && entry.ctx.Err() == nil {
+			delay := repairRetryBackoff(o.retryDelay, failures)
+			if retryTimer == nil {
+				retryTimer = time.NewTimer(delay)
+			} else {
+				retryTimer.Reset(delay)
+			}
 			select {
 			case <-o.ctx.Done():
-				timer.Stop()
+				if !retryTimer.Stop() {
+					select {
+					case <-retryTimer.C:
+					default:
+					}
+				}
 				o.finish(key, entry, version, false)
 				return
-			case <-timer.C:
+			case <-entry.ctx.Done():
+				if !retryTimer.Stop() {
+					select {
+					case <-retryTimer.C:
+					default:
+					}
+				}
+			case <-retryTimer.C:
 			}
 		}
 		o.finish(key, entry, version, succeeded)
@@ -1008,13 +1049,30 @@ func (o *runtimeRepairOwner) take() (runtimeRepairKey, followerRepair, *runtimeR
 // generation that proved it. Tail growth preserves progress; new gap evidence
 // or authority replacement wins. Completion still requires the full version.
 func (o *runtimeRepairOwner) retainProgress(key runtimeRepairKey, completed *runtimeRepairEntry, version uint64, next uint64) {
+	o.retainProgressAndCountFailures(key, completed, version, next, false)
+}
+
+func (o *runtimeRepairOwner) retainProgressAndCountFailures(key runtimeRepairKey, completed *runtimeRepairEntry, version uint64, next uint64, succeeded bool) uint8 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	entry := o.pending[key]
-	if entry == completed && entry != nil && entry.gapVersion <= version &&
+	if entry != completed || entry == nil {
+		return 1
+	}
+	progressed := false
+	if entry.gapVersion <= version &&
 		next > entry.repair.needFrom && next <= entry.repair.manifest.LastOffset {
 		entry.repair.needFrom = next
+		progressed = true
 	}
+	if succeeded || progressed {
+		entry.consecutiveFailures = 0
+		return 0
+	}
+	if entry.consecutiveFailures < 16 {
+		entry.consecutiveFailures++
+	}
+	return entry.consecutiveFailures
 }
 
 func (o *runtimeRepairOwner) finish(key runtimeRepairKey, completed *runtimeRepairEntry, version uint64, succeeded bool) {
@@ -1078,20 +1136,26 @@ func (o *runtimeRepairOwner) waitForRepairFrontier(ctx context.Context, repair f
 	if repair.needFrom > 1 {
 		indexes = []uint64{repair.needFrom - 1}
 	}
+	batch := LoadBatch{Items: []LoadRequest{{
+		ChannelKey: repair.channelKey, ChannelID: repair.channelID, ProbeIndexes: indexes,
+	}}}
+	loaded, err := o.store.Load(ctx, batch)
+	if err == nil && len(loaded.Items) == 1 && loaded.Items[0].Err == nil &&
+		loaded.Items[0].State.LEO >= repair.manifest.LastOffset && loaded.Items[0].State.LEO >= repair.needFrom {
+		return loaded.Items[0], true
+	}
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
-		loaded, err := o.store.Load(ctx, LoadBatch{Items: []LoadRequest{{
-			ChannelKey: repair.channelKey, ChannelID: repair.channelID, ProbeIndexes: indexes,
-		}}})
-		if err == nil && len(loaded.Items) == 1 && loaded.Items[0].Err == nil &&
-			loaded.Items[0].State.LEO >= repair.manifest.LastOffset && loaded.Items[0].State.LEO >= repair.needFrom {
-			return loaded.Items[0], true
-		}
 		select {
 		case <-ctx.Done():
 			return LoadResult{}, false
 		case <-ticker.C:
+		}
+		loaded, err = o.store.Load(ctx, batch)
+		if err == nil && len(loaded.Items) == 1 && loaded.Items[0].Err == nil &&
+			loaded.Items[0].State.LEO >= repair.manifest.LastOffset && loaded.Items[0].State.LEO >= repair.needFrom {
+			return loaded.Items[0], true
 		}
 	}
 }
@@ -1107,19 +1171,42 @@ func (o *runtimeRepairOwner) repairFromFrontier(ctx context.Context, repair foll
 		previous = loaded.Entries[0].Identity
 	}
 	through := repair.manifest.LastOffset
+	localFetcher, hasLocalFetcher := o.store.(localRepairFetcher)
+	maxAuthority := repairAuthorityID(repair)
 	for from <= through {
 		pageThrough := through
 		if pageThrough-from >= maxRecoveryProbeIndexes {
 			pageThrough = from + maxRecoveryProbeIndexes - 1
 		}
-		pages := o.store.Fetch(ctx, []FetchRange{{
+		fetchReq := FetchRange{
 			ChannelKey: repair.channelKey, ChannelID: repair.channelID, Expected: state,
 			From: from, Through: pageThrough, Previous: previous, MaxBytes: o.maxPageBytes,
-		}})
-		if len(pages) != 1 || pages[0].Err != nil || len(pages[0].Proposals) == 0 {
+		}
+		var page FetchRangeResult
+		var hasPage bool
+		if hasLocalFetcher {
+			page = localFetcher.FetchForLocalRepair(ctx, fetchReq, maxAuthority)
+			hasPage = true
+		} else {
+			pages := o.store.Fetch(ctx, []FetchRange{fetchReq})
+			if len(pages) == 1 {
+				page = pages[0]
+				hasPage = true
+			}
+		}
+		if !hasPage || page.Err != nil || len(page.Proposals) == 0 {
+			// ErrStaleMeta proves expected is already behind the live store frontier;
+			// resumeRepairAtVerifiedTail checks local.State != expected and would
+			// only waste a network Probe RPC before failing. Retry with a fresh Load.
+			if hasPage && errors.Is(page.Err, ch.ErrStaleMeta) {
+				return from, false
+			}
 			return o.resumeRepairAtVerifiedTail(ctx, repair, state)
 		}
-		for _, proposal := range pages[0].Proposals {
+		if page.State.LEO >= state.LEO && page.State.Committed >= state.Committed {
+			state = page.State
+		}
+		for _, proposal := range page.Proposals {
 			request := ReplicateRequest{
 				ChannelKey: repair.channelKey, ChannelID: repair.channelID,
 				Leader: repair.leader, Follower: repair.follower,
