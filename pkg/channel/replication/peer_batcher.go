@@ -48,7 +48,19 @@ type peerBatcherConfig struct {
 	// entire global ownership budget.
 	MaxTargetQueuedItems int
 	MaxTargetQueuedBytes int
+
+	// UrgentCoalesceWindow bounds adaptive per-peer micro-coalescing for
+	// urgent ExchangeReplicate items while another RPC to that peer is already
+	// in flight. Zero disables pacing (preserving synchronous unit-test stepping).
+	UrgentCoalesceWindow     time.Duration
+	UrgentCoalesceFlushItems int
+	UrgentCoalesceFlushBytes int
 }
+
+const (
+	defaultUrgentCoalesceFlushItems = 24
+	defaultUrgentCoalesceFlushBytes = 256 << 10
+)
 
 type peerBatcher struct {
 	cfg peerBatcherConfig
@@ -77,6 +89,10 @@ type peerBatcher struct {
 
 	// exchangeTimers pools reusable AfterFunc timers scoped to cfg.OwnerContext.
 	exchangeTimers *ownerTimeoutPool
+
+	// paceTimers holds one instance-scoped reusable timer per peer target for
+	// adaptive urgent ExchangeReplicate micro-coalescing (never pooled globally).
+	paceTimers map[ch.NodeID]*time.Timer
 }
 
 var (
@@ -139,6 +155,10 @@ func (b *peerBatcher) releaseTargetLocked(node ch.NodeID, target *peerTargetQueu
 		target.background = target.background[:0]
 	}
 	target.ownedBytes = 0
+	target.urgentBytes = 0
+	target.urgentPendingWorkers = 0
+	target.nextUrgentDispatchAt = time.Time{}
+	b.stopUrgentPaceLocked(node, target)
 	target.owner = nil
 	target.node = 0
 	if len(target.blockedScratch) > 0 {
@@ -155,16 +175,20 @@ func (b *peerBatcher) releaseTargetLocked(node ch.NodeID, target *peerTargetQueu
 const maxRetainedPeerBlockedCap = 256
 
 type peerTargetQueue struct {
-	owner             *peerBatcher
-	node              ch.NodeID
-	drainUrgentFn     func()
-	drainBackgroundFn func()
-	urgent            []queuedPeerItem
-	deferred          []queuedPeerItem
-	background        []queuedPeerItem
-	urgentWorkers     int
-	backgroundWorkers int
-	inflight          map[ch.ChannelKey]struct{}
+	owner                *peerBatcher
+	node                 ch.NodeID
+	drainUrgentFn        func()
+	drainBackgroundFn    func()
+	urgent               []queuedPeerItem
+	urgentBytes          int
+	deferred             []queuedPeerItem
+	background           []queuedPeerItem
+	urgentWorkers        int
+	urgentPendingWorkers int
+	backgroundWorkers    int
+	nextUrgentDispatchAt time.Time
+	urgentPaceArmed      bool
+	inflight             map[ch.ChannelKey]struct{}
 	// blockedScratch reuses the temporary per-scan blocked-channel set under
 	// peerBatcher.mu across ensureTargetWorkersLocked and takeBatchInto.
 	blockedScratch map[ch.ChannelKey]struct{}
@@ -453,6 +477,7 @@ func (b *peerBatcher) submitReplicateBatch(ctx context.Context, node ch.NodeID, 
 		})
 		b.ownedByChannel[req.ChannelKey]++
 	}
+	target.urgentBytes += totalBytes
 	target.ownedItems += n
 	target.ownedBytes += totalBytes
 	b.ownedItems += n
@@ -463,6 +488,10 @@ func (b *peerBatcher) submitReplicateBatch(ctx context.Context, node ch.NodeID, 
 		}
 		clear(target.urgent[startIdx:])
 		target.urgent = target.urgent[:startIdx]
+		target.urgentBytes -= totalBytes
+		if target.urgentBytes < 0 {
+			target.urgentBytes = 0
+		}
 		target.ownedItems -= n
 		target.ownedBytes -= totalBytes
 		b.ownedItems -= n
@@ -510,11 +539,12 @@ func sameReplicateAuthority(earlier, incoming ReplicateRequest) bool {
 // trailing writes for key from background then deferred onto target.urgent so
 // an urgent hedge does not overtake queued trailing proposals and trigger a
 // follower NeedFrom gap. Ownership counts remain unchanged.
-func (q *peerTargetQueue) promoteTrailingForChannelLocked(key ch.ChannelKey, incoming ReplicateRequest) int {
+func (q *peerTargetQueue) promoteTrailingForChannelLocked(key ch.ChannelKey, incoming ReplicateRequest) (int, int) {
 	if q.trailingCount == nil || q.trailingCount[key] == 0 {
-		return 0
+		return 0, 0
 	}
 	promoted := 0
+	promotedBytes := 0
 	extract := func(src []queuedPeerItem) []queuedPeerItem {
 		if len(src) == 0 {
 			return src
@@ -528,6 +558,7 @@ func (q *peerTargetQueue) promoteTrailingForChannelLocked(key ch.ChannelKey, inc
 				candidate.replicate.Manifest.LastOffset <= incoming.Manifest.BaseOffset {
 				q.urgent = append(q.urgent, candidate)
 				promoted++
+				promotedBytes += candidate.bytes
 				continue
 			}
 			kept = append(kept, candidate)
@@ -538,9 +569,10 @@ func (q *peerTargetQueue) promoteTrailingForChannelLocked(key ch.ChannelKey, inc
 	q.background = extract(q.background)
 	q.deferred = extract(q.deferred)
 	if promoted > 0 {
+		q.urgentBytes += promotedBytes
 		q.decTrailingCountLocked(key, promoted)
 	}
-	return promoted
+	return promoted, promotedBytes
 }
 
 func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPeerItem, deferred bool) error {
@@ -582,14 +614,16 @@ func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPe
 	item.queuedAt = time.Now()
 	key := item.channelKey()
 	promotedCount := 0
+	promotedBytes := 0
 	if deferred {
 		target.deferred = append(target.deferred, item)
 		target.incTrailingCountLocked(key, 1)
 	} else {
 		if item.kind == ExchangeReplicate {
-			promotedCount = target.promoteTrailingForChannelLocked(key, item.replicate)
+			promotedCount, promotedBytes = target.promoteTrailingForChannelLocked(key, item.replicate)
 		}
 		target.urgent = append(target.urgent, item)
+		target.urgentBytes += item.bytes
 	}
 	target.ownedItems++
 	target.ownedBytes += item.bytes
@@ -606,6 +640,7 @@ func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPe
 		last := len(target.urgent) - 1
 		target.urgent[last] = queuedPeerItem{}
 		target.urgent = target.urgent[:last]
+		target.urgentBytes -= item.bytes
 		if promotedCount > 0 {
 			// Restore promoted trailing writes ahead of any later background items
 			// for the same Channel so rollback preserves exact FIFO order.
@@ -616,7 +651,11 @@ func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPe
 			clear(target.urgent[promotedStart:])
 			target.urgent = target.urgent[:promotedStart]
 			target.background = restored
+			target.urgentBytes -= promotedBytes
 			target.incTrailingCountLocked(key, promotedCount)
+		}
+		if target.urgentBytes < 0 {
+			target.urgentBytes = 0
 		}
 		target.ownedItems--
 		target.ownedBytes -= item.bytes
@@ -673,6 +712,10 @@ func (b *peerBatcher) progressPendingLocked() error {
 func (b *peerBatcher) stopAdmission() {
 	b.mu.Lock()
 	b.stopping = true
+	for node, target := range b.targets {
+		b.stopUrgentPaceLocked(node, target)
+	}
+	_ = b.progressPendingLocked()
 	b.mu.Unlock()
 }
 
@@ -695,15 +738,129 @@ func (b *peerBatcher) drainAccepted() bool {
 		b.scratchClosed = true
 		b.scratchFree = nil
 		b.scratchMu.Unlock()
-		b.closeTimers()
+		b.closePaceTimersLocked()
+		if b.exchangeTimers != nil {
+			b.exchangeTimers.close()
+		}
 	}
 	return true
 }
 
+func (b *peerBatcher) closePaceTimersLocked() {
+	for node, timer := range b.paceTimers {
+		if timer != nil {
+			timer.Stop()
+		}
+		if target := b.targets[node]; target != nil {
+			target.urgentPaceArmed = false
+		}
+	}
+	b.paceTimers = nil
+}
+
 func (b *peerBatcher) closeTimers() {
-	if b != nil && b.exchangeTimers != nil {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.closePaceTimersLocked()
+	b.mu.Unlock()
+	if b.exchangeTimers != nil {
 		b.exchangeTimers.close()
 	}
+}
+
+func (b *peerBatcher) urgentFlushItems() int {
+	if b.cfg.UrgentCoalesceFlushItems > 0 {
+		return b.cfg.UrgentCoalesceFlushItems
+	}
+	return defaultUrgentCoalesceFlushItems
+}
+
+func (b *peerBatcher) urgentFlushBytes() int {
+	if b.cfg.UrgentCoalesceFlushBytes > 0 {
+		return b.cfg.UrgentCoalesceFlushBytes
+	}
+	return defaultUrgentCoalesceFlushBytes
+}
+
+// canDispatchUrgentNowLocked reports whether an urgent batch for target may
+// launch immediately or should coalesce behind an active in-flight exchange.
+func (b *peerBatcher) canDispatchUrgentNowLocked(target *peerTargetQueue, now time.Time) bool {
+	if b.cfg.UrgentCoalesceWindow <= 0 || b.stopping || len(target.inflight) == 0 {
+		return true
+	}
+	if len(target.urgent) == 0 {
+		return false
+	}
+	if target.urgent[0].kind != ExchangeReplicate {
+		return true
+	}
+	if len(target.urgent) >= b.urgentFlushItems() || target.urgentBytes >= b.urgentFlushBytes() {
+		return true
+	}
+	return !now.Before(target.nextUrgentDispatchAt)
+}
+
+func (b *peerBatcher) armUrgentPaceLocked(node ch.NodeID, target *peerTargetQueue, now time.Time) {
+	if target == nil || target.urgentPaceArmed || b.cfg.UrgentCoalesceWindow <= 0 || b.stopping {
+		return
+	}
+	delay := target.nextUrgentDispatchAt.Sub(now)
+	if delay <= 0 {
+		delay = time.Nanosecond
+	}
+	target.urgentPaceArmed = true
+	if b.paceTimers == nil {
+		b.paceTimers = make(map[ch.NodeID]*time.Timer, 4)
+	}
+	if timer := b.paceTimers[node]; timer != nil {
+		timer.Reset(delay)
+		return
+	}
+	peerNode := node
+	b.paceTimers[node] = time.AfterFunc(delay, func() {
+		b.onUrgentPaceTimer(peerNode)
+	})
+}
+
+func (b *peerBatcher) stopUrgentPaceLocked(node ch.NodeID, target *peerTargetQueue) {
+	if target != nil {
+		target.urgentPaceArmed = false
+	}
+	if b.paceTimers != nil {
+		if timer := b.paceTimers[node]; timer != nil {
+			timer.Stop()
+		}
+	}
+}
+
+func (b *peerBatcher) onUrgentPaceTimer(node ch.NodeID) {
+	b.mu.Lock()
+	if b.cfg.OwnerContext.Err() != nil {
+		b.mu.Unlock()
+		return
+	}
+	target := b.targets[node]
+	if target == nil || !target.urgentPaceArmed {
+		b.mu.Unlock()
+		return
+	}
+	if !b.stopping && len(target.inflight) > 0 && len(target.urgent) > 0 && target.urgent[0].kind == ExchangeReplicate {
+		now := time.Now()
+		if rem := target.nextUrgentDispatchAt.Sub(now); rem > 0 &&
+			len(target.urgent) < b.urgentFlushItems() &&
+			target.urgentBytes < b.urgentFlushBytes() {
+			if timer := b.paceTimers[node]; timer != nil {
+				timer.Reset(rem)
+			}
+			b.mu.Unlock()
+			return
+		}
+	}
+	target.urgentPaceArmed = false
+	_ = b.ensureTargetWorkersLocked(node, target)
+	b.mu.Unlock()
 }
 
 func (b *peerBatcher) signalProgress() {
@@ -746,6 +903,7 @@ func (b *peerBatcher) scheduleTargetLocked(node ch.NodeID, target *peerTargetQue
 	switch class {
 	case peerWorkUrgent:
 		target.urgentWorkers++
+		target.urgentPendingWorkers++
 	case peerWorkBackground:
 		target.backgroundWorkers++
 	}
@@ -762,6 +920,22 @@ func (b *peerBatcher) ensureTargetWorkersLocked(node ch.NodeID, target *peerTarg
 	var scheduleErr error
 	urgentWasScheduled := target.urgentWorkers > 0
 	urgentReady := len(target.urgent) > 0 && peerQueueHasReadyItemWithScratch(target.urgent, target.inflight, &target.blockedScratch)
+	if urgentReady && b.cfg.UrgentCoalesceWindow > 0 {
+		// If an urgent worker was already scheduled and has not yet drained its
+		// first batch, let it scoop up newly arrived items instead of spawning
+		// redundant workers during the scheduling gap.
+		if target.urgentPendingWorkers > 0 && len(target.urgent) <= target.urgentPendingWorkers*b.cfg.MaxBatchItems {
+			urgentReady = false
+		} else {
+			now := time.Now()
+			if !b.canDispatchUrgentNowLocked(target, now) {
+				b.armUrgentPaceLocked(node, target, now)
+				urgentReady = false
+			} else {
+				b.stopUrgentPaceLocked(node, target)
+			}
+		}
+	}
 	backgroundReady := len(target.background) > 0 && target.backgroundWorkers == 0 && peerQueueHasReadyItemWithScratch(target.background, target.inflight, &target.blockedScratch)
 	if urgentReady && target.urgentWorkers == 0 && target.workerCount() < b.cfg.MaxTargetFlight {
 		if err := b.scheduleTargetLocked(node, target, peerWorkUrgent); err != nil {
@@ -897,8 +1071,10 @@ func (b *peerBatcher) drainTarget(node ch.NodeID, class peerWorkClass) {
 	defer b.finishTargetWorker(node, class)
 	scratch := b.borrowDrainScratch()
 	defer b.releaseDrainScratch(scratch)
+	firstTurn := true
 	for {
-		items := b.takeBatchInto(scratch.items[:0], node, class)
+		items := b.takeBatchIntoTurn(scratch.items[:0], node, class, firstTurn)
+		firstTurn = false
 		if len(items) == 0 {
 			return
 		}
@@ -937,6 +1113,9 @@ func (b *peerBatcher) finishTargetWorker(node ch.NodeID, class peerWorkClass) {
 	case peerWorkUrgent:
 		if target.urgentWorkers > 0 {
 			target.urgentWorkers--
+		}
+		if target.urgentWorkers == 0 {
+			target.urgentPendingWorkers = 0
 		}
 	case peerWorkBackground:
 		if target.backgroundWorkers > 0 {
@@ -1021,11 +1200,18 @@ func blockPeerChannel(scratch *map[ch.ChannelKey]struct{}, blocked map[ch.Channe
 }
 
 func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class peerWorkClass) []queuedPeerItem {
+	return b.takeBatchIntoTurn(dst, node, class, false)
+}
+
+func (b *peerBatcher) takeBatchIntoTurn(dst []queuedPeerItem, node ch.NodeID, class peerWorkClass, firstTurn bool) []queuedPeerItem {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	target := b.targets[node]
 	if target == nil {
 		return nil
+	}
+	if firstTurn && class == peerWorkUrgent && target.urgentPendingWorkers > 0 {
+		target.urgentPendingWorkers--
 	}
 	queue := target.urgent
 	if class == peerWorkBackground {
@@ -1033,6 +1219,15 @@ func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class 
 	}
 	if !peerQueueHasReadyItemWithScratch(queue, target.inflight, &target.blockedScratch) {
 		return nil
+	}
+	var takeNow time.Time
+	if class == peerWorkUrgent && b.cfg.UrgentCoalesceWindow > 0 {
+		takeNow = time.Now()
+		if !b.canDispatchUrgentNowLocked(target, takeNow) {
+			b.armUrgentPaceLocked(node, target, takeNow)
+			return nil
+		}
+		b.stopUrgentPaceLocked(node, target)
 	}
 	kind := queue[0].kind
 	wantCap := min(len(queue), b.cfg.MaxBatchItems)
@@ -1107,6 +1302,16 @@ func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class 
 	} else {
 		clear(queue[len(remaining):])
 		target.urgent = remaining
+		target.urgentBytes -= batchBytes
+		if target.urgentBytes < 0 || len(remaining) == 0 {
+			target.urgentBytes = 0
+		}
+		if len(items) > 0 && b.cfg.UrgentCoalesceWindow > 0 && kind == ExchangeReplicate {
+			target.nextUrgentDispatchAt = takeNow.Add(b.cfg.UrgentCoalesceWindow)
+		}
+		if b.cfg.UrgentCoalesceWindow > 0 && len(target.urgent) > 0 {
+			_ = b.ensureTargetWorkersLocked(node, target)
+		}
 	}
 	return items
 }

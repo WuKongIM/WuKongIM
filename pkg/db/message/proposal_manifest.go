@@ -231,11 +231,11 @@ func inspectDurableProposal(view proposalReadView, channelKey ChannelKey, propos
 	if !manifest.StructurallyValid() || uint64(len(entries)) != manifest.LastOffset-manifest.BaseOffset {
 		return 0, dberrors.ErrCorruptState
 	}
-	byCommand, commandPresent, err := loadDurableProposalFrom(view, encodeProposalByCommandKey(channelKey, proposal.manifest.CommandID))
+	byCommand, commandPresent, err := loadDurableProposalByCommandFrom(view, channelKey, proposal.manifest.CommandID)
 	if err != nil {
 		return 0, err
 	}
-	byLast, lastPresent, err := loadDurableProposalFrom(view, encodeProposalByLastKey(channelKey, proposal.manifest.LastOffset))
+	byLast, lastPresent, err := loadDurableProposalByLastFrom(view, channelKey, proposal.manifest.LastOffset)
 	if err != nil {
 		return 0, err
 	}
@@ -264,20 +264,55 @@ func inspectDurableProposal(view proposalReadView, channelKey ChannelKey, propos
 }
 
 func loadDurableProposalFrom(view proposalReadView, key []byte) (durableProposalRecord, bool, error) {
-	value, ok, err := view.Get(key)
-	if err != nil || !ok {
-		return durableProposalRecord{}, ok, err
+	switch v := view.(type) {
+	case *engine.DB:
+		var valBuf [durableProposalRecordSize]byte
+		value, found, err := v.GetInto(key, valBuf[:0])
+		if err != nil || !found {
+			return durableProposalRecord{}, found, err
+		}
+		record, err := decodeDurableProposalRecord(value)
+		return record, err == nil, err
+	case *engine.Snapshot:
+		var valBuf [durableProposalRecordSize]byte
+		value, found, err := v.GetInto(key, valBuf[:0])
+		if err != nil || !found {
+			return durableProposalRecord{}, found, err
+		}
+		record, err := decodeDurableProposalRecord(value)
+		return record, err == nil, err
+	default:
+		// Copy key only on test-fake fallback so stack-backed keys stay non-escaping
+		// on the concrete *engine.DB and *engine.Snapshot paths.
+		value, ok, err := view.Get(append([]byte(nil), key...))
+		if err != nil || !ok {
+			return durableProposalRecord{}, ok, err
+		}
+		record, err := decodeDurableProposalRecord(value)
+		return record, err == nil, err
 	}
-	record, err := decodeDurableProposalRecord(value)
-	return record, err == nil, err
+}
+
+func loadDurableProposalByLastFrom(view proposalReadView, channelKey ChannelKey, lastOffset uint64) (durableProposalRecord, bool, error) {
+	keyScratch := borrowKeyScratch()
+	defer releaseKeyScratch(keyScratch)
+	key := appendProposalByLastKey(keyScratch[:0], channelKey, lastOffset)
+	return loadDurableProposalFrom(view, key)
+}
+
+func loadDurableProposalByCommandFrom(view proposalReadView, channelKey ChannelKey, commandID [32]byte) (durableProposalRecord, bool, error) {
+	keyScratch := borrowKeyScratch()
+	defer releaseKeyScratch(keyScratch)
+	key := appendProposalByCommandKey(keyScratch[:0], channelKey, commandID)
+	return loadDurableProposalFrom(view, key)
 }
 
 func loadDurableProposalPairByLast(view proposalReadView, channelKey ChannelKey, lastOffset uint64) (durableProposalRecord, bool, error) {
-	byLast, ok, err := loadDurableProposalFrom(view, encodeProposalByLastKey(channelKey, lastOffset))
+	byLast, ok, err := loadDurableProposalByLastFrom(view, channelKey, lastOffset)
 	if err != nil || !ok {
 		return durableProposalRecord{}, ok, err
 	}
-	byCommand, commandPresent, err := loadDurableProposalFrom(view, encodeProposalByCommandKey(channelKey, byLast.manifest.CommandID))
+	byCommand, commandPresent, err := loadDurableProposalByCommandFrom(view, channelKey, byLast.manifest.CommandID)
 	if err != nil {
 		return durableProposalRecord{}, false, err
 	}
@@ -291,13 +326,43 @@ func (s *ChannelStore) loadDurableProposal(key []byte) (durableProposalRecord, b
 	return loadDurableProposalFrom(s.log.db.engine, key)
 }
 
+func (s *ChannelStore) loadDurableProposalByCommand(commandID [32]byte) (durableProposalRecord, bool, error) {
+	return loadDurableProposalByCommandFrom(s.log.db.engine, s.log.key, commandID)
+}
+
+func (s *ChannelStore) loadDurableProposalByLast(lastOffset uint64) (durableProposalRecord, bool, error) {
+	return loadDurableProposalByLastFrom(s.log.db.engine, s.log.key, lastOffset)
+}
+
 func loadDurableEntryIdentityFrom(view proposalReadView, channelKey ChannelKey, index uint64) (quorumlog.EntryIdentity, bool, error) {
-	value, ok, err := view.Get(encodeEntryIdentityKey(channelKey, index))
-	if err != nil || !ok {
-		return quorumlog.EntryIdentity{}, ok, err
+	keyScratch := borrowKeyScratch()
+	defer releaseKeyScratch(keyScratch)
+	key := appendEntryIdentityKey(keyScratch[:0], channelKey, index)
+	switch v := view.(type) {
+	case *engine.DB:
+		var valBuf [durableEntryIdentitySize]byte
+		value, found, err := v.GetInto(key, valBuf[:0])
+		if err != nil || !found {
+			return quorumlog.EntryIdentity{}, found, err
+		}
+		entry, err := decodeDurableEntryIdentity(value)
+		return entry, err == nil, err
+	case *engine.Snapshot:
+		var valBuf [durableEntryIdentitySize]byte
+		value, found, err := v.GetInto(key, valBuf[:0])
+		if err != nil || !found {
+			return quorumlog.EntryIdentity{}, found, err
+		}
+		entry, err := decodeDurableEntryIdentity(value)
+		return entry, err == nil, err
+	default:
+		value, ok, err := view.Get(append([]byte(nil), key...))
+		if err != nil || !ok {
+			return quorumlog.EntryIdentity{}, ok, err
+		}
+		entry, err := decodeDurableEntryIdentity(value)
+		return entry, err == nil, err
 	}
-	entry, err := decodeDurableEntryIdentity(value)
-	return entry, err == nil, err
 }
 
 // validateDurableProposalPredecessor proves that the exact previous range and
@@ -528,7 +593,7 @@ func (e *channelEntry) validateDurableProposalCommandIndex(ctx context.Context) 
 		if err != nil || record.manifest.CommandID != commandID {
 			return dberrors.ErrCorruptState
 		}
-		paired, present, err := loadDurableProposalFrom(e.db.engine, encodeProposalByLastKey(e.key, record.manifest.LastOffset))
+		paired, present, err := loadDurableProposalByLastFrom(e.db.engine, e.key, record.manifest.LastOffset)
 		if err != nil {
 			return err
 		}
@@ -578,7 +643,7 @@ func (e *channelEntry) stageTruncateDurableProposals(ctx context.Context, batch 
 		if err != nil || record.manifest.LastOffset != lastOffset {
 			return dberrors.ErrCorruptState
 		}
-		paired, present, err := loadDurableProposalFrom(e.db.engine, encodeProposalByCommandKey(e.key, record.manifest.CommandID))
+		paired, present, err := loadDurableProposalByCommandFrom(e.db.engine, e.key, record.manifest.CommandID)
 		if err != nil {
 			return err
 		}

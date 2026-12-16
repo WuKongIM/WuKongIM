@@ -288,6 +288,26 @@ func encodeSnapshotKey(channelKey ChannelKey) []byte {
 	return encodeMessageSystemPrefix(channelKey, messageSystemIDSnapshot)
 }
 
+func appendMessageSystemPrefix(dst []byte, channelKey ChannelKey, systemID uint16) []byte {
+	dst = appendMessageTableKey(dst, channelKey, keycodec.SpaceSystem)
+	return keycodec.AppendUint16(dst, systemID)
+}
+
+func appendProposalByLastKey(dst []byte, channelKey ChannelKey, lastOffset uint64) []byte {
+	dst = appendMessageSystemPrefix(dst, channelKey, messageSystemIDProposalByLast)
+	return keycodec.AppendUint64(dst, lastOffset)
+}
+
+func appendProposalByCommandKey(dst []byte, channelKey ChannelKey, commandID [32]byte) []byte {
+	dst = appendMessageSystemPrefix(dst, channelKey, messageSystemIDProposalByCommand)
+	return append(dst, commandID[:]...)
+}
+
+func appendEntryIdentityKey(dst []byte, channelKey ChannelKey, index uint64) []byte {
+	dst = appendMessageSystemPrefix(dst, channelKey, messageSystemIDEntryIdentity)
+	return keycodec.AppendUint64(dst, index)
+}
+
 func encodeProposalByLastKey(channelKey ChannelKey, lastOffset uint64) []byte {
 	key := encodeMessageSystemPrefixWithCap(channelKey, messageSystemIDProposalByLast, 8)
 	return keycodec.AppendUint64(key, lastOffset)

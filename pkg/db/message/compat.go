@@ -2536,7 +2536,7 @@ func (s *ChannelStore) LoadDurableProposal(ctx context.Context, commandID quorum
 	}
 	s.log.appendMu.Lock()
 	defer s.log.appendMu.Unlock()
-	proposal, present, err := s.loadDurableProposal(encodeProposalByCommandKey(s.log.key, commandID))
+	proposal, present, err := s.loadDurableProposalByCommand(commandID)
 	if err != nil || !present {
 		return DurableProposal{}, present, toChannelError(err)
 	}
@@ -3492,13 +3492,13 @@ func (s *ChannelStore) prepareAdjacentExactAppendLocked(
 	if _, exists := stagedLast[manifest.LastOffset]; exists {
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
-	if _, present, err := s.loadDurableProposal(encodeProposalByCommandKey(s.log.key, manifest.CommandID)); err != nil || present {
+	if _, present, err := s.loadDurableProposalByCommand(manifest.CommandID); err != nil || present {
 		if err != nil {
 			return preparedCommitRows{}, toChannelError(err)
 		}
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
-	if _, present, err := s.loadDurableProposal(encodeProposalByLastKey(s.log.key, manifest.LastOffset)); err != nil || present {
+	if _, present, err := s.loadDurableProposalByLast(manifest.LastOffset); err != nil || present {
 		if err != nil {
 			return preparedCommitRows{}, toChannelError(err)
 		}
