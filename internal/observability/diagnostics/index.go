@@ -257,6 +257,7 @@ type boundedIndex struct {
 	maxKeys   int
 	values    map[string][]uint64
 	order     []string
+	orderHead int
 }
 
 func newBoundedIndex(maxEvents, maxKeys int) *boundedIndex {
@@ -264,18 +265,24 @@ func newBoundedIndex(maxEvents, maxKeys int) *boundedIndex {
 }
 
 func (b *boundedIndex) Add(key string, id uint64) {
-	if key == "" {
+	if key == "" || b.maxKeys <= 0 {
 		return
 	}
-	if _, ok := b.values[key]; !ok {
-		b.order = append(b.order, key)
+	ids, ok := b.values[key]
+	if !ok {
+		b.recordKey(key)
 	}
-	ids := append(b.values[key], id)
-	if len(ids) > b.maxEvents {
-		ids = ids[len(ids)-b.maxEvents:]
+	if b.maxEvents <= 0 {
+		b.values[key] = nil
+		return
+	}
+	if len(ids) < b.maxEvents {
+		ids = append(ids, id)
+	} else {
+		copy(ids, ids[1:])
+		ids[len(ids)-1] = id
 	}
 	b.values[key] = ids
-	b.evictKeys()
 }
 
 func (b *boundedIndex) Get(key string) []uint64 {
@@ -288,14 +295,19 @@ func (b *boundedIndex) Get(key string) []uint64 {
 
 func (b *boundedIndex) Len() int { return len(b.values) }
 
-func (b *boundedIndex) evictKeys() {
-	for len(b.values) > b.maxKeys && len(b.order) > 0 {
-		key := b.order[0]
-		// The remaining slice can keep the same backing array alive.
-		b.order[0] = ""
-		b.order = b.order[1:]
-		delete(b.values, key)
+func (b *boundedIndex) recordKey(key string) {
+	if len(b.order) < b.maxKeys {
+		b.order = append(b.order, key)
+		return
 	}
+	evict := b.order[b.orderHead]
+	// Overwriting the slot releases any backing string referenced by evict.
+	b.order[b.orderHead] = key
+	b.orderHead++
+	if b.orderHead == len(b.order) {
+		b.orderHead = 0
+	}
+	delete(b.values, evict)
 }
 
 type boundedRangeIndex struct {
@@ -303,6 +315,7 @@ type boundedRangeIndex struct {
 	maxKeys   int
 	values    map[string][]rangeEntry
 	order     []string
+	orderHead int
 }
 
 func newBoundedRangeIndex(maxEvents, maxKeys int) *boundedRangeIndex {
@@ -310,18 +323,24 @@ func newBoundedRangeIndex(maxEvents, maxKeys int) *boundedRangeIndex {
 }
 
 func (b *boundedRangeIndex) Add(key string, entry rangeEntry) {
-	if key == "" {
+	if key == "" || b.maxKeys <= 0 {
 		return
 	}
-	if _, ok := b.values[key]; !ok {
-		b.order = append(b.order, key)
+	entries, ok := b.values[key]
+	if !ok {
+		b.recordKey(key)
 	}
-	entries := append(b.values[key], entry)
-	if len(entries) > b.maxEvents {
-		entries = entries[len(entries)-b.maxEvents:]
+	if b.maxEvents <= 0 {
+		b.values[key] = nil
+		return
+	}
+	if len(entries) < b.maxEvents {
+		entries = append(entries, entry)
+	} else {
+		copy(entries, entries[1:])
+		entries[len(entries)-1] = entry
 	}
 	b.values[key] = entries
-	b.evictKeys()
 }
 
 func (b *boundedRangeIndex) Get(key string, seq uint64) []uint64 {
@@ -338,13 +357,18 @@ func (b *boundedRangeIndex) Get(key string, seq uint64) []uint64 {
 	return ids
 }
 
-func (b *boundedRangeIndex) evictKeys() {
-	for len(b.values) > b.maxKeys && len(b.order) > 0 {
-		key := b.order[0]
-		b.order[0] = ""
-		b.order = b.order[1:]
-		delete(b.values, key)
+func (b *boundedRangeIndex) recordKey(key string) {
+	if len(b.order) < b.maxKeys {
+		b.order = append(b.order, key)
+		return
 	}
+	evict := b.order[b.orderHead]
+	b.order[b.orderHead] = key
+	b.orderHead++
+	if b.orderHead == len(b.order) {
+		b.orderHead = 0
+	}
+	delete(b.values, evict)
 }
 
 func channelSeqKey(channelKey string, seq uint64) string {

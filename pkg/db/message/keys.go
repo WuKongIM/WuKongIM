@@ -244,7 +244,11 @@ func encodeGlobalLatestIndexProgressKey() []byte {
 }
 
 func encodeMessageSystemPrefix(channelKey ChannelKey, systemID uint16) []byte {
-	key := messageTableKey(channelKey, keycodec.SpaceSystem, 2)
+	return encodeMessageSystemPrefixWithCap(channelKey, systemID, 0)
+}
+
+func encodeMessageSystemPrefixWithCap(channelKey ChannelKey, systemID uint16, extraSuffixBytes int) []byte {
+	key := messageTableKey(channelKey, keycodec.SpaceSystem, 2+extraSuffixBytes)
 	return keycodec.AppendUint16(key, systemID)
 }
 
@@ -253,7 +257,7 @@ func encodeRetentionStateKey(channelKey ChannelKey) []byte {
 }
 
 func encodeCommittedCursorKey(channelKey ChannelKey, name string) []byte {
-	key := encodeMessageSystemPrefix(channelKey, messageSystemIDCursor)
+	key := encodeMessageSystemPrefixWithCap(channelKey, messageSystemIDCursor, 4+len(name))
 	return keycodec.AppendString(key, name)
 }
 
@@ -270,12 +274,13 @@ func encodeHistoryPrefix(channelKey ChannelKey) []byte {
 }
 
 func encodeHistoryOffsetKey(channelKey ChannelKey, startOffset uint64) []byte {
-	key := encodeHistoryPrefix(channelKey)
+	key := encodeMessageSystemPrefixWithCap(channelKey, messageSystemIDHistory, 8)
 	return keycodec.AppendUint64(key, startOffset)
 }
 
 func encodeHistoryPointKey(channelKey ChannelKey, point EpochPoint) []byte {
-	key := encodeHistoryOffsetKey(channelKey, point.StartOffset)
+	key := encodeMessageSystemPrefixWithCap(channelKey, messageSystemIDHistory, 16)
+	key = keycodec.AppendUint64(key, point.StartOffset)
 	return keycodec.AppendUint64(key, point.Epoch)
 }
 
@@ -284,7 +289,8 @@ func encodeSnapshotKey(channelKey ChannelKey) []byte {
 }
 
 func encodeProposalByLastKey(channelKey ChannelKey, lastOffset uint64) []byte {
-	return keycodec.AppendUint64(encodeProposalByLastPrefix(channelKey), lastOffset)
+	key := encodeMessageSystemPrefixWithCap(channelKey, messageSystemIDProposalByLast, 8)
+	return keycodec.AppendUint64(key, lastOffset)
 }
 
 func encodeProposalByLastPrefix(channelKey ChannelKey) []byte {
@@ -300,7 +306,8 @@ func decodeProposalByLastKey(channelKey ChannelKey, key []byte) (uint64, bool) {
 }
 
 func encodeProposalByCommandKey(channelKey ChannelKey, commandID [32]byte) []byte {
-	return append(encodeProposalByCommandPrefix(channelKey), commandID[:]...)
+	key := encodeMessageSystemPrefixWithCap(channelKey, messageSystemIDProposalByCommand, len(commandID))
+	return append(key, commandID[:]...)
 }
 
 func encodeProposalByCommandPrefix(channelKey ChannelKey) []byte {
@@ -322,7 +329,8 @@ func encodeEntryIdentityPrefix(channelKey ChannelKey) []byte {
 }
 
 func encodeEntryIdentityKey(channelKey ChannelKey, index uint64) []byte {
-	return keycodec.AppendUint64(encodeEntryIdentityPrefix(channelKey), index)
+	key := encodeMessageSystemPrefixWithCap(channelKey, messageSystemIDEntryIdentity, 8)
+	return keycodec.AppendUint64(key, index)
 }
 
 func decodeEntryIdentityKey(channelKey ChannelKey, key []byte) (uint64, bool) {

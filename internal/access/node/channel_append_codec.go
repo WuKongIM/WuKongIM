@@ -350,6 +350,55 @@ func decodeChannelAppendResponseInto(body []byte, resultsBuf []channelappend.Sen
 	return resp, nil
 }
 
+// decodeChannelAppendResponseOne decodes a channel append RPC response for a
+// single-item caller without allocating or escaping a result slice. It applies
+// the exact same wire, status, collection-length, item, and trailing-byte
+// validation as decodeChannelAppendResponseInto.
+func decodeChannelAppendResponseOne(body []byte) (string, channelappend.SendBatchItemResult, int, error) {
+	if !hasMagic(body, channelAppendResponseMagic[:]) {
+		return "", channelappend.SendBatchItemResult{}, 0, fmt.Errorf("internal/access/node: invalid channel append response codec")
+	}
+	offset := len(channelAppendResponseMagic)
+	statusRaw, next, err := readBytesSlice(body, offset)
+	if err != nil {
+		return "", channelappend.SendBatchItemResult{}, 0, err
+	}
+	offset = next
+	var status string
+	switch string(statusRaw) {
+	case rpcStatusOK:
+		status = rpcStatusOK
+	case rpcStatusRejected:
+		status = rpcStatusRejected
+	default:
+		status = string(statusRaw)
+	}
+	count, next, err := readUvarint(body, offset)
+	if err != nil {
+		return "", channelappend.SendBatchItemResult{}, 0, err
+	}
+	offset = next
+	var first channelappend.SendBatchItemResult
+	if count > 0 {
+		if err := validateChannelAppendCollectionLen(count, len(body)-offset, "channel append results"); err != nil {
+			return "", channelappend.SendBatchItemResult{}, 0, err
+		}
+		for i := uint64(0); i < count; i++ {
+			var result channelappend.SendBatchItemResult
+			if result, offset, err = readChannelAppendResult(body, offset); err != nil {
+				return "", channelappend.SendBatchItemResult{}, 0, err
+			}
+			if i == 0 {
+				first = result
+			}
+		}
+	}
+	if offset != len(body) {
+		return "", channelappend.SendBatchItemResult{}, 0, fmt.Errorf("internal/access/node: trailing channel append response bytes")
+	}
+	return status, first, int(count), nil
+}
+
 func readBytesSlice(body []byte, offset int) ([]byte, int, error) {
 	n, next, err := readUvarint(body, offset)
 	if err != nil {

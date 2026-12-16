@@ -1,6 +1,7 @@
 package diagnostics
 
 import (
+	"strings"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
@@ -220,6 +221,11 @@ func redactEvent(event Event) Event {
 
 // cloneEvent detaches mutable timing evidence at store and query ownership transfers.
 func cloneEvent(event Event) Event {
+	// Detach TraceID from any pooled multi-ID batch slab before retaining in the
+	// diagnostics ring buffer so 32-byte trace IDs cannot pin larger slabs.
+	if event.TraceID != "" {
+		event.TraceID = strings.Clone(event.TraceID)
+	}
 	event.RPCReference = event.RPCReference.CloneValid()
 	if event.RPC != nil {
 		sample := event.RPC.Clone()

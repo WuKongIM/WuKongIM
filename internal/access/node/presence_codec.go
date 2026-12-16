@@ -607,6 +607,40 @@ func readKnownPresenceStatus(body []byte, offset int) (string, int, error) {
 	return string(raw), end, nil
 }
 
+const (
+	presenceListenerInternSlots    = 64
+	presenceListenerInternMaxBytes = 64
+)
+
+// presenceListenerInternTable caches repeated custom listener names using
+// 2-hit admission so warm presence lookups never allocate scratch.arena.
+var (
+	presenceListenerInternTable [presenceListenerInternSlots]atomic.Pointer[string]
+	presenceListenerLastHash    [presenceListenerInternSlots]atomic.Uint64
+)
+
+func internPresenceListener(raw []byte) (string, bool) {
+	if len(raw) == 0 || len(raw) > presenceListenerInternMaxBytes {
+		return "", false
+	}
+	var h uint64 = 14695981039346656037
+	for _, b := range raw {
+		h ^= uint64(b)
+		h *= 1099511628211
+	}
+	idx := h & (presenceListenerInternSlots - 1)
+	slot := &presenceListenerInternTable[idx]
+	if p := slot.Load(); p != nil && bytesEqualString(raw, *p) {
+		return *p, true
+	}
+	if presenceListenerLastHash[idx].Swap(h) != h {
+		return "", false
+	}
+	s := string(raw)
+	slot.Store(&s)
+	return s, true
+}
+
 func readKnownPresenceListener(body []byte, offset int, arena *[]byte) (string, deliveryStringSpan, int, error) {
 	n, next, err := readUvarint(body, offset)
 	if err != nil {
@@ -633,6 +667,25 @@ func readKnownPresenceListener(body []byte, offset int, arena *[]byte) (string, 
 		if raw[0] == 'w' && raw[1] == 's' && raw[2] == 's' {
 			return "wss", deliveryStringSpan{}, end, nil
 		}
+	case 7:
+		if string(raw) == "ws-mqtt" {
+			return "ws-mqtt", deliveryStringSpan{}, end, nil
+		}
+	case 8:
+		if string(raw) == "tcp-mqtt" {
+			return "tcp-mqtt", deliveryStringSpan{}, end, nil
+		}
+	case 10:
+		if string(raw) == "ws-gateway" {
+			return "ws-gateway", deliveryStringSpan{}, end, nil
+		}
+	case 11:
+		if string(raw) == "tcp-wkproto" {
+			return "tcp-wkproto", deliveryStringSpan{}, end, nil
+		}
+	}
+	if interned, ok := internPresenceListener(raw); ok {
+		return interned, deliveryStringSpan{}, end, nil
 	}
 	start := uint32(len(*arena))
 	*arena = append(*arena, raw...)

@@ -956,20 +956,34 @@ const (
 
 // exchangeChannelKeyInternTable is a bounded, lock-free, direct-mapped cache of
 // immutable ChannelKey strings decoded from quorum exchange requests/replies.
-var exchangeChannelKeyInternTable [exchangeChannelKeyInternSlots]atomic.Pointer[ch.ChannelKey]
+// exchangeChannelKeyLastHash provides 2-hit admission so one-shot channels do
+// not allocate pointer boxes or evict hot channels under high churn.
+var (
+	exchangeChannelKeyInternTable [exchangeChannelKeyInternSlots]atomic.Pointer[ch.ChannelKey]
+	exchangeChannelKeyLastHash    [exchangeChannelKeyInternSlots]atomic.Uint64
+)
 
-func internExchangeChannelKey(raw []byte) (ch.ChannelKey, bool) {
-	if len(raw) == 0 || len(raw) > exchangeChannelKeyInternMaxBytes {
-		return "", false
-	}
+func exchangeChannelKeyHash(raw []byte) uint64 {
 	var h uint64 = 14695981039346656037
 	for _, b := range raw {
 		h ^= uint64(b)
 		h *= 1099511628211
 	}
-	slot := &exchangeChannelKeyInternTable[h&(exchangeChannelKeyInternSlots-1)]
+	return h
+}
+
+func internExchangeChannelKey(raw []byte) (ch.ChannelKey, bool) {
+	if len(raw) == 0 || len(raw) > exchangeChannelKeyInternMaxBytes {
+		return "", false
+	}
+	h := exchangeChannelKeyHash(raw)
+	idx := h & (exchangeChannelKeyInternSlots - 1)
+	slot := &exchangeChannelKeyInternTable[idx]
 	if p := slot.Load(); p != nil && bytesEqualString(raw, string(*p)) {
 		return *p, true
+	}
+	if exchangeChannelKeyLastHash[idx].Swap(h) != h {
+		return ch.ChannelKey(raw), true
 	}
 	k := ch.ChannelKey(raw)
 	slot.Store(&k)

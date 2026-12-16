@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -342,8 +343,45 @@ func (m *sendPermissionCohortMember) signalDone() {
 }
 
 // clonePermissionReadsInto copies reads into dst while detaching all non-empty
-// UID and ChannelID strings into one contiguous owned string, deduplicating
-// repeated identities within the member to minimize per-SEND heap allocations.
+const (
+	sendPermStringInternSlots    = 8192
+	sendPermStringInternMaxBytes = 96
+)
+
+// sendPermStringInternTable caches detached immutable UID/ChannelID strings
+// for shared send-permission cohorts using 2-hit admission so warm SEND
+// lookups avoid per-call arena copies while never pinning oversized caller
+// buffers or letting one-shot identities evict hot entries.
+var (
+	sendPermStringInternTable [sendPermStringInternSlots]atomic.Pointer[string]
+	sendPermStringLastHash    [sendPermStringInternSlots]atomic.Uint64
+)
+
+func internPermissionReadString(s string) (string, bool) {
+	if len(s) == 0 || len(s) > sendPermStringInternMaxBytes {
+		return "", false
+	}
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	idx := h & (sendPermStringInternSlots - 1)
+	slot := &sendPermStringInternTable[idx]
+	if p := slot.Load(); p != nil && *p == s {
+		return *p, true
+	}
+	if sendPermStringLastHash[idx].Swap(h) != h {
+		return "", false
+	}
+	detached := strings.Clone(s)
+	slot.Store(&detached)
+	return detached, true
+}
+
+// clonePermissionReadsInto detaches UID and ChannelID strings from caller
+// backing buffers. Warm repeated identities reuse bounded detached strings at
+// 0 allocs/op; cold or oversized strings pack into one contiguous owned string.
 func clonePermissionReadsInto(dst, reads []PermissionMetadataRead) {
 	if len(reads) == 0 {
 		return
@@ -383,28 +421,36 @@ func clonePermissionReadsInto(dst, reads []PermissionMetadataRead) {
 		return off, len(s)
 	}
 	for i, r := range reads {
-		uOff, uLen := pack(r.UID)
-		cOff, cLen := pack(r.ChannelID)
+		var uOff, uLen, cOff, cLen int
+		if len(r.UID) > 0 {
+			if interned, ok := internPermissionReadString(r.UID); ok {
+				r.UID = interned
+			} else {
+				uOff, uLen = pack(r.UID)
+			}
+		}
+		if len(r.ChannelID) > 0 {
+			if interned, ok := internPermissionReadString(r.ChannelID); ok {
+				r.ChannelID = interned
+			} else {
+				cOff, cLen = pack(r.ChannelID)
+			}
+		}
+		dst[i] = r
 		spans[i] = [4]int{uOff, uLen, cOff, cLen}
 	}
 	if len(buf) == 0 {
-		copy(dst, reads)
 		return
 	}
 	packed := string(buf)
-	for i, r := range reads {
+	for i := range reads {
 		sp := spans[i]
 		if sp[1] > 0 {
-			r.UID = packed[sp[0] : sp[0]+sp[1]]
-		} else {
-			r.UID = ""
+			dst[i].UID = packed[sp[0] : sp[0]+sp[1]]
 		}
 		if sp[3] > 0 {
-			r.ChannelID = packed[sp[2] : sp[2]+sp[3]]
-		} else {
-			r.ChannelID = ""
+			dst[i].ChannelID = packed[sp[2] : sp[2]+sp[3]]
 		}
-		dst[i] = r
 	}
 }
 

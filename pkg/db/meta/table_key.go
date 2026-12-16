@@ -64,12 +64,30 @@ func (parts KeyParts) Equal(other KeyParts) bool {
 }
 
 func encodeKeyParts(dst []byte, parts KeyParts) ([]byte, error) {
+	needed := 0
 	for _, part := range parts {
 		switch part.Kind {
 		case KeyString:
 			if len(part.S) > maxKeyStringLen {
 				return nil, dberrors.ErrInvalidArgument
 			}
+			needed += 2 + len(part.S)
+		case KeyInt64Ordered, KeyInt64Desc, KeyUint64:
+			needed += 8
+		case KeyUint8:
+			needed++
+		default:
+			return nil, fmt.Errorf("%w: unknown key part kind %d", dberrors.ErrInvalidArgument, part.Kind)
+		}
+	}
+	if cap(dst)-len(dst) < needed {
+		grown := make([]byte, len(dst), len(dst)+needed)
+		copy(grown, dst)
+		dst = grown
+	}
+	for _, part := range parts {
+		switch part.Kind {
+		case KeyString:
 			dst = keycodec.AppendString(dst, part.S)
 		case KeyInt64Ordered:
 			dst = keycodec.AppendInt64Ordered(dst, part.I64)
@@ -79,8 +97,6 @@ func encodeKeyParts(dst []byte, parts KeyParts) ([]byte, error) {
 			dst = keycodec.AppendUint64(dst, part.U64)
 		case KeyUint8:
 			dst = append(dst, part.U8)
-		default:
-			return nil, fmt.Errorf("%w: unknown key part kind %d", dberrors.ErrInvalidArgument, part.Kind)
 		}
 	}
 	return dst, nil
