@@ -29,7 +29,389 @@ const (
 	maxPooledRemoteBatchGroups = 256
 	maxPooledRemoteBatchUIDs   = 512
 	maxPooledRemoteBatchRoutes = 1024
+	maxPresenceBatchCtxFree    = 64
 )
+
+type presenceLocalTimerTokenNotifier interface {
+	InstallLocalTimerNotifyToken(notify func()) (parentDone <-chan struct{}, token uint64, installed bool, alreadyDone bool)
+	DetachLocalTimerNotifyToken(token uint64)
+}
+
+type presenceLocalTimerNotifier interface {
+	InstallLocalTimerNotify(notify func()) (parentDone <-chan struct{}, installed bool, alreadyDone bool)
+	DetachLocalTimerNotify()
+}
+
+type presenceCancelNotifier interface {
+	InstallCancelNotify(notify func()) (installed bool, alreadyDone bool)
+	DetachCancelNotify()
+}
+
+type presenceCancelWaiter struct {
+	ch     chan struct{}
+	wakeFn func()
+}
+
+var presenceCancelWaiterPool = sync.Pool{
+	New: func() any {
+		w := &presenceCancelWaiter{ch: make(chan struct{}, 1)}
+		w.wakeFn = func() {
+			select {
+			case w.ch <- struct{}{}:
+			default:
+			}
+		}
+		return w
+	},
+}
+
+func acquirePresenceCancelWaiter() *presenceCancelWaiter {
+	w := presenceCancelWaiterPool.Get().(*presenceCancelWaiter)
+	select {
+	case <-w.ch:
+	default:
+	}
+	return w
+}
+
+func releasePresenceCancelWaiter(w *presenceCancelWaiter) {
+	if w == nil {
+		return
+	}
+	select {
+	case <-w.ch:
+	default:
+	}
+	presenceCancelWaiterPool.Put(w)
+}
+
+// waitRemoteCoalesceDone blocks until done closes or ctx expires/cancels.
+// When ctx supports zero-allocation local-timer or cancel notification hooks
+// (such as delivery's planDeadlineContext), it avoids calling ctx.Done() so
+// caller contexts remain unmaterialized and recyclable.
+func waitRemoteCoalesceDone(ctx context.Context, done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	if lttn, ok := ctx.(presenceLocalTimerTokenNotifier); ok {
+		w := acquirePresenceCancelWaiter()
+		parentDone, tok, installed, alreadyDone := lttn.InstallLocalTimerNotifyToken(w.wakeFn)
+		if alreadyDone {
+			releasePresenceCancelWaiter(w)
+			return false
+		}
+		if installed {
+			select {
+			case <-done:
+				lttn.DetachLocalTimerNotifyToken(tok)
+				releasePresenceCancelWaiter(w)
+				return true
+			case <-w.ch:
+				lttn.DetachLocalTimerNotifyToken(tok)
+				releasePresenceCancelWaiter(w)
+				return false
+			case <-parentDone:
+				lttn.DetachLocalTimerNotifyToken(tok)
+				releasePresenceCancelWaiter(w)
+				return false
+			}
+		}
+		releasePresenceCancelWaiter(w)
+	}
+	if ltn, ok := ctx.(presenceLocalTimerNotifier); ok {
+		w := acquirePresenceCancelWaiter()
+		parentDone, installed, alreadyDone := ltn.InstallLocalTimerNotify(w.wakeFn)
+		if alreadyDone {
+			releasePresenceCancelWaiter(w)
+			return false
+		}
+		if installed {
+			select {
+			case <-done:
+				ltn.DetachLocalTimerNotify()
+				releasePresenceCancelWaiter(w)
+				return true
+			case <-w.ch:
+				ltn.DetachLocalTimerNotify()
+				releasePresenceCancelWaiter(w)
+				return false
+			case <-parentDone:
+				ltn.DetachLocalTimerNotify()
+				releasePresenceCancelWaiter(w)
+				return false
+			}
+		}
+		releasePresenceCancelWaiter(w)
+	}
+	if cn, ok := ctx.(presenceCancelNotifier); ok {
+		w := acquirePresenceCancelWaiter()
+		installed, alreadyDone := cn.InstallCancelNotify(w.wakeFn)
+		if alreadyDone {
+			releasePresenceCancelWaiter(w)
+			return false
+		}
+		if installed {
+			select {
+			case <-done:
+				cn.DetachCancelNotify()
+				releasePresenceCancelWaiter(w)
+				return true
+			case <-w.ch:
+				cn.DetachCancelNotify()
+				releasePresenceCancelWaiter(w)
+				return false
+			}
+		}
+		releasePresenceCancelWaiter(w)
+	}
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// presenceRemoteBatchContext is a lightweight, instance-pooled context for
+// coalesced remote presence RPCs. It supports zero-allocation
+// InstallLocalTimerNotifyToken (consumed by pkg/transport Conn.callInternal)
+// with lazy Done() materialization and a single reusable deadline timer that
+// stays instance-scoped to PresenceAuthorityClient for testing/synctest safety.
+type presenceRemoteBatchContext struct {
+	mu           sync.Mutex
+	deadline     time.Time
+	hasDeadline  bool
+	err          error
+	done         chan struct{}
+	doneObserved bool
+	timer        *time.Timer
+	timerArmed   bool
+	nextTok      uint64
+	slots        [2]struct {
+		tok uint64
+		fn  func()
+	}
+}
+
+func (c *presenceRemoteBatchContext) Deadline() (time.Time, bool) {
+	if !c.hasDeadline {
+		return time.Time{}, false
+	}
+	return c.deadline, true
+}
+
+func (c *presenceRemoteBatchContext) Done() <-chan struct{} {
+	c.mu.Lock()
+	c.doneObserved = true
+	if c.done == nil {
+		c.done = make(chan struct{})
+		if c.err != nil {
+			close(c.done)
+		} else if c.hasDeadline {
+			c.ensureTimerLocked()
+		}
+	}
+	ch := c.done
+	c.mu.Unlock()
+	return ch
+}
+
+func (c *presenceRemoteBatchContext) Err() error {
+	c.mu.Lock()
+	if c.err != nil {
+		err := c.err
+		c.mu.Unlock()
+		return err
+	}
+	if c.hasDeadline && !time.Now().Before(c.deadline) {
+		fns, n := c.finishLocked(context.DeadlineExceeded)
+		c.mu.Unlock()
+		for i := 0; i < n; i++ {
+			fns[i]()
+		}
+		return context.DeadlineExceeded
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *presenceRemoteBatchContext) Value(any) any { return nil }
+
+func (c *presenceRemoteBatchContext) InstallLocalTimerNotifyToken(notify func()) (<-chan struct{}, uint64, bool, bool) {
+	c.mu.Lock()
+	if c.err != nil {
+		c.mu.Unlock()
+		return nil, 0, false, true
+	}
+	if c.hasDeadline && !time.Now().Before(c.deadline) {
+		fns, n := c.finishLocked(context.DeadlineExceeded)
+		c.mu.Unlock()
+		for i := 0; i < n; i++ {
+			fns[i]()
+		}
+		return nil, 0, false, true
+	}
+	for i := range c.slots {
+		if c.slots[i].tok == 0 {
+			c.nextTok++
+			tok := c.nextTok
+			c.slots[i].tok = tok
+			c.slots[i].fn = notify
+			if c.hasDeadline {
+				c.ensureTimerLocked()
+			}
+			// ensureTimerLocked may have synchronously expired if deadline <= now.
+			if c.err != nil {
+				c.slots[i].tok = 0
+				c.slots[i].fn = nil
+				c.mu.Unlock()
+				return nil, 0, false, true
+			}
+			c.mu.Unlock()
+			return nil, tok, true, false
+		}
+	}
+	c.mu.Unlock()
+	return nil, 0, false, false
+}
+
+func (c *presenceRemoteBatchContext) DetachLocalTimerNotifyToken(tok uint64) {
+	if tok == 0 {
+		return
+	}
+	c.mu.Lock()
+	for i := range c.slots {
+		if c.slots[i].tok == tok {
+			c.slots[i].tok = 0
+			c.slots[i].fn = nil
+			break
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *presenceRemoteBatchContext) ensureTimerLocked() {
+	if c.timerArmed || !c.hasDeadline || c.err != nil {
+		return
+	}
+	rem := time.Until(c.deadline)
+	if rem <= 0 {
+		c.finishLocked(context.DeadlineExceeded)
+		return
+	}
+	c.timerArmed = true
+	if c.timer == nil {
+		c.timer = time.AfterFunc(rem, c.onTimer)
+	} else {
+		c.timer.Reset(rem)
+	}
+}
+
+func (c *presenceRemoteBatchContext) onTimer() {
+	c.mu.Lock()
+	if c.err != nil || !c.timerArmed || !c.hasDeadline {
+		c.mu.Unlock()
+		return
+	}
+	if rem := time.Until(c.deadline); rem > 0 {
+		c.timer.Reset(rem)
+		c.mu.Unlock()
+		return
+	}
+	c.timerArmed = false
+	fns, n := c.finishLocked(context.DeadlineExceeded)
+	c.mu.Unlock()
+	for i := 0; i < n; i++ {
+		fns[i]()
+	}
+}
+
+func (c *presenceRemoteBatchContext) finishLocked(err error) ([2]func(), int) {
+	var fns [2]func()
+	if c.err != nil {
+		return fns, 0
+	}
+	c.err = err
+	if c.timerArmed && c.timer != nil {
+		c.timer.Stop()
+		c.timerArmed = false
+	}
+	n := 0
+	for i := range c.slots {
+		if c.slots[i].fn != nil {
+			fns[n] = c.slots[i].fn
+			n++
+			c.slots[i].fn = nil
+			c.slots[i].tok = 0
+		}
+	}
+	if c.done != nil {
+		close(c.done)
+	}
+	return fns, n
+}
+
+func (c *presenceRemoteBatchContext) cancel(err error) {
+	c.mu.Lock()
+	fns, n := c.finishLocked(err)
+	c.mu.Unlock()
+	for i := 0; i < n; i++ {
+		fns[i]()
+	}
+}
+
+func (c *PresenceAuthorityClient) acquireRemoteBatchCtx(hasDeadline bool, deadline time.Time) *presenceRemoteBatchContext {
+	var bc *presenceRemoteBatchContext
+	c.remotePeersMu.Lock()
+	if n := len(c.remoteBatchCtxFree); n > 0 {
+		bc = c.remoteBatchCtxFree[n-1]
+		c.remoteBatchCtxFree[n-1] = nil
+		c.remoteBatchCtxFree = c.remoteBatchCtxFree[:n-1]
+	}
+	c.remotePeersMu.Unlock()
+	if bc == nil {
+		bc = &presenceRemoteBatchContext{}
+	}
+	bc.hasDeadline = hasDeadline
+	bc.deadline = deadline
+	bc.err = nil
+	bc.doneObserved = false
+	bc.timerArmed = false
+	return bc
+}
+
+func (c *PresenceAuthorityClient) releaseRemoteBatchCtx(bc *presenceRemoteBatchContext, retired bool) {
+	if bc == nil {
+		return
+	}
+	bc.mu.Lock()
+	timerStoppedCleanly := true
+	if bc.timerArmed && bc.timer != nil {
+		timerStoppedCleanly = bc.timer.Stop()
+		bc.timerArmed = false
+	}
+	recyclable := !retired &&
+		timerStoppedCleanly &&
+		!bc.doneObserved &&
+		bc.err == nil &&
+		bc.slots[0].tok == 0 &&
+		bc.slots[1].tok == 0
+	if recyclable {
+		bc.hasDeadline = false
+		bc.deadline = time.Time{}
+	}
+	bc.mu.Unlock()
+	if !recyclable {
+		return
+	}
+	c.remotePeersMu.Lock()
+	if !c.remoteCoalesceClosed && len(c.remoteBatchCtxFree) < maxPresenceBatchCtxFree {
+		c.remoteBatchCtxFree = append(c.remoteBatchCtxFree, bc)
+	}
+	c.remotePeersMu.Unlock()
+}
 
 type presenceRemotePeerCoalescer struct {
 	leaderNodeID uint64
@@ -40,6 +422,9 @@ type presenceRemotePeerCoalescer struct {
 	lastBatchCoalesced bool
 	nextEligibleAt     time.Time
 	collecting         *presenceRemoteCoalesceBatch
+	flushTimer         *time.Timer
+	flushTimerArmed    bool
+	collectDeadline    time.Time
 }
 
 type presenceRemoteCoalesceMember struct {
@@ -110,35 +495,56 @@ type presenceRemoteCoalesceBatch struct {
 	done         chan struct{}
 
 	// Guarded by peer.mu.
-	members     []*presenceRemoteCoalesceMember
-	liveMembers int
-	totalGroups int
-	totalUIDs   int
-	sealed      bool
-	finished    bool
-	timer       *time.Timer
+	membersInline    [presenceRemoteBatchMaxWaiters]presenceRemoteCoalesceMember
+	membersPtrInline [presenceRemoteBatchMaxWaiters]*presenceRemoteCoalesceMember
+	members          []*presenceRemoteCoalesceMember
+	liveMembers      int
+	totalGroups      int
+	totalUIDs        int
+	sealed           bool
+	finished         bool
+	allCanceled      bool
 
 	// Written strictly before close(done) / dispatch; read-only afterward.
 	inlineOwner *presenceRemoteCoalesceMember
-	batchCtx    context.Context
-	cancelBatch context.CancelFunc
+	batchCtx    *presenceRemoteBatchContext
 	scratch     *presenceRemoteBatchScratch
 	batchGroups []presence.EndpointLookupGroup
 	results     []presence.EndpointLookupResult
 	err         error
 	panicked    bool
 
-	// Reference count across the worker and live members for scratch return.
+	// Reference count across the worker and live members for scratch & batch return.
 	refs atomic.Int32
 }
 
-func newPresenceRemoteCoalesceBatch(peer *presenceRemotePeerCoalescer, leaderNodeID uint64) *presenceRemoteCoalesceBatch {
-	return &presenceRemoteCoalesceBatch{
-		peer:         peer,
-		leaderNodeID: leaderNodeID,
-		done:         make(chan struct{}),
-		members:      make([]*presenceRemoteCoalesceMember, 0, 8),
-	}
+var presenceRemoteBatchPool = sync.Pool{
+	New: func() any {
+		return &presenceRemoteCoalesceBatch{}
+	},
+}
+
+func acquirePresenceRemoteCoalesceBatch(peer *presenceRemotePeerCoalescer, leaderNodeID uint64) *presenceRemoteCoalesceBatch {
+	b := presenceRemoteBatchPool.Get().(*presenceRemoteCoalesceBatch)
+	b.peer = peer
+	b.leaderNodeID = leaderNodeID
+	b.done = make(chan struct{})
+	b.members = b.membersPtrInline[:0]
+	b.liveMembers = 0
+	b.totalGroups = 0
+	b.totalUIDs = 0
+	b.sealed = false
+	b.finished = false
+	b.allCanceled = false
+	b.inlineOwner = nil
+	b.batchCtx = nil
+	b.scratch = nil
+	b.batchGroups = nil
+	b.results = nil
+	b.err = nil
+	b.panicked = false
+	b.refs.Store(0)
+	return b
 }
 
 func (b *presenceRemoteCoalesceBatch) releaseRef() {
@@ -146,6 +552,18 @@ func (b *presenceRemoteCoalesceBatch) releaseRef() {
 		s := b.scratch
 		b.scratch = nil
 		putPresenceRemoteBatchScratch(s)
+		clear(b.membersInline[:])
+		clear(b.membersPtrInline[:])
+		b.members = nil
+		b.peer = nil
+		b.done = nil
+		b.inlineOwner = nil
+		b.batchCtx = nil
+		b.batchGroups = nil
+		b.results = nil
+		b.err = nil
+		b.panicked = false
+		presenceRemoteBatchPool.Put(b)
 	}
 }
 
@@ -203,22 +621,36 @@ func (c *PresenceAuthorityClient) closeRemoteCoalescers() {
 	for _, peer := range c.remotePeers {
 		peers = append(peers, peer)
 	}
+	freeCtxs := c.remoteBatchCtxFree
+	c.remoteBatchCtxFree = nil
 	c.remotePeersMu.Unlock()
+
+	for _, bc := range freeCtxs {
+		if bc == nil {
+			continue
+		}
+		bc.mu.Lock()
+		if bc.timer != nil {
+			bc.timer.Stop()
+			bc.timerArmed = false
+		}
+		bc.mu.Unlock()
+	}
 
 	now := time.Now()
 	for _, peer := range peers {
 		peer.mu.Lock()
 		peer.closed = true
+		if peer.flushTimer != nil {
+			peer.flushTimer.Stop()
+			peer.flushTimerArmed = false
+		}
 		b := peer.collecting
 		var dispatch *presenceRemoteCoalesceBatch
-		var stopTimer *time.Timer
 		if b != nil && !b.sealed {
-			dispatch, stopTimer = c.sealRemoteCoalesceBatchLocked(peer, b, now, 0)
+			dispatch = c.sealRemoteCoalesceBatchLocked(peer, b, now, 0)
 		}
 		peer.mu.Unlock()
-		if stopTimer != nil {
-			stopTimer.Stop()
-		}
 		if dispatch != nil {
 			c.dispatchRemoteCoalesceBatch(dispatch)
 		}
@@ -236,24 +668,65 @@ func (c *PresenceAuthorityClient) finishRemotePeerInflight(peer *presenceRemoteP
 	peer.mu.Unlock()
 }
 
+func (c *PresenceAuthorityClient) armPeerFlushTimerLocked(peer *presenceRemotePeerCoalescer, now time.Time, delay time.Duration) {
+	if delay <= 0 {
+		delay = time.Nanosecond
+	}
+	peer.collectDeadline = now.Add(delay)
+	peer.flushTimerArmed = true
+	if peer.flushTimer == nil {
+		peer.flushTimer = time.AfterFunc(delay, func() {
+			c.onPeerFlushTimer(peer)
+		})
+	} else {
+		peer.flushTimer.Reset(delay)
+	}
+}
+
+func (c *PresenceAuthorityClient) stopPeerFlushTimerLocked(peer *presenceRemotePeerCoalescer) {
+	if peer.flushTimerArmed && peer.flushTimer != nil {
+		peer.flushTimer.Stop()
+		peer.flushTimerArmed = false
+	}
+}
+
+func (c *PresenceAuthorityClient) onPeerFlushTimer(peer *presenceRemotePeerCoalescer) {
+	window := c.effectiveRemoteCoalesceWindow()
+	peer.mu.Lock()
+	if peer.closed || !peer.flushTimerArmed || peer.collecting == nil || peer.collecting.sealed {
+		peer.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if rem := peer.collectDeadline.Sub(now); rem > 0 {
+		peer.flushTimer.Reset(rem)
+		peer.mu.Unlock()
+		return
+	}
+	peer.flushTimerArmed = false
+	dispatch := c.sealRemoteCoalesceBatchLocked(peer, peer.collecting, now, window)
+	peer.mu.Unlock()
+	if dispatch != nil {
+		c.dispatchRemoteCoalesceBatch(dispatch)
+	}
+}
+
 // sealRemoteCoalesceBatchLocked seals b under peer.mu.
-// Caller must stop the returned timer (if non-nil) and dispatch the returned
-// batch (if non-nil) after releasing peer.mu.
+// Caller must dispatch the returned batch (if non-nil) after releasing peer.mu.
 func (c *PresenceAuthorityClient) sealRemoteCoalesceBatchLocked(
 	peer *presenceRemotePeerCoalescer,
 	b *presenceRemoteCoalesceBatch,
 	now time.Time,
 	window time.Duration,
-) (*presenceRemoteCoalesceBatch, *time.Timer) {
+) *presenceRemoteCoalesceBatch {
 	if b.sealed {
-		return nil, nil
+		return nil
 	}
 	b.sealed = true
 	if peer.collecting == b {
 		peer.collecting = nil
+		c.stopPeerFlushTimerLocked(peer)
 	}
-	timer := b.timer
-	b.timer = nil
 
 	liveCount := 0
 	var soleLive *presenceRemoteCoalesceMember
@@ -273,14 +746,14 @@ func (c *PresenceAuthorityClient) sealRemoteCoalesceBatchLocked(
 	if liveCount == 0 {
 		b.finished = true
 		close(b.done)
-		return nil, timer
+		return nil
 	}
 	if liveCount == 1 {
 		b.inlineOwner = soleLive
 		peer.inflight++
 		peer.lastBatchCoalesced = false
 		close(b.done)
-		return nil, timer
+		return nil
 	}
 
 	// Build a detached scratch copy of all live groups and UID slices while
@@ -329,20 +802,13 @@ func (c *PresenceAuthorityClient) sealRemoteCoalesceBatchLocked(
 		}
 	}
 
-	var (
-		batchCtx    context.Context
-		cancelBatch context.CancelFunc
-	)
-	if !noDeadline && hasDeadline {
-		batchCtx, cancelBatch = context.WithDeadline(context.Background(), maxDeadline)
-	} else {
-		batchCtx, cancelBatch = context.WithCancel(context.Background())
+	batchHasDeadline := !noDeadline && hasDeadline
+	if !batchHasDeadline {
+		maxDeadline = time.Time{}
 	}
-
+	b.batchCtx = c.acquireRemoteBatchCtx(batchHasDeadline, maxDeadline)
 	b.scratch = scratch
 	b.batchGroups = scratch.groups
-	b.batchCtx = batchCtx
-	b.cancelBatch = cancelBatch
 	b.refs.Store(int32(liveCount + 1))
 
 	peer.inflight++
@@ -350,24 +816,7 @@ func (c *PresenceAuthorityClient) sealRemoteCoalesceBatchLocked(
 	if window > 0 {
 		peer.nextEligibleAt = now.Add(window)
 	}
-	return b, timer
-}
-
-func (c *PresenceAuthorityClient) flushRemoteCoalesceBatch(peer *presenceRemotePeerCoalescer, b *presenceRemoteCoalesceBatch) {
-	window := c.effectiveRemoteCoalesceWindow()
-	peer.mu.Lock()
-	if peer.collecting != b || b.sealed {
-		peer.mu.Unlock()
-		return
-	}
-	dispatch, timer := c.sealRemoteCoalesceBatchLocked(peer, b, time.Now(), window)
-	peer.mu.Unlock()
-	if timer != nil {
-		timer.Stop()
-	}
-	if dispatch != nil {
-		c.dispatchRemoteCoalesceBatch(dispatch)
-	}
+	return b
 }
 
 func (c *PresenceAuthorityClient) dispatchRemoteCoalesceBatch(b *presenceRemoteCoalesceBatch) {
@@ -435,15 +884,16 @@ func (c *PresenceAuthorityClient) executeRemoteCoalesceBatch(b *presenceRemoteCo
 			b.panicked = true
 			b.err = errPresenceEndpointLookupPanic
 		}
-		if b.cancelBatch != nil {
-			b.cancelBatch()
-		}
 		b.peer.mu.Lock()
 		b.finished = true
+		retired := b.allCanceled
+		bc := b.batchCtx
+		b.batchCtx = nil
 		if b.peer.inflight > 0 {
 			b.peer.inflight--
 		}
 		b.peer.mu.Unlock()
+		c.releaseRemoteBatchCtx(bc, retired)
 		close(b.done)
 		b.releaseRef()
 	}()
@@ -476,10 +926,12 @@ func (c *PresenceAuthorityClient) cancelRemoteCoalesceMember(
 	dstRoutes []presence.Route,
 	ctxErr error,
 ) ([]presence.EndpointLookupResult, []presence.Route, error) {
+	if ctxErr == nil {
+		ctxErr = context.Canceled
+	}
 	var (
-		stopTimer   *time.Timer
-		cancelBatch context.CancelFunc
-		releaseRef  bool
+		cancelBatchCtx *presenceRemoteBatchContext
+		releaseRef     bool
 	)
 	peer.mu.Lock()
 	if !b.sealed {
@@ -489,10 +941,9 @@ func (c *PresenceAuthorityClient) cancelRemoteCoalesceMember(
 		b.totalUIDs -= member.items
 		if b.liveMembers == 0 && peer.collecting == b {
 			peer.collecting = nil
+			c.stopPeerFlushTimerLocked(peer)
 			b.sealed = true
 			b.finished = true
-			stopTimer = b.timer
-			b.timer = nil
 			close(b.done)
 		}
 	} else if b.inlineOwner == member {
@@ -504,17 +955,15 @@ func (c *PresenceAuthorityClient) cancelRemoteCoalesceMember(
 		member.canceled = true
 		b.liveMembers--
 		if b.liveMembers == 0 && !b.finished {
-			cancelBatch = b.cancelBatch
+			b.allCanceled = true
+			cancelBatchCtx = b.batchCtx
 		}
 		releaseRef = true
 	}
 	peer.mu.Unlock()
 
-	if stopTimer != nil {
-		stopTimer.Stop()
-	}
-	if cancelBatch != nil {
-		cancelBatch()
+	if cancelBatchCtx != nil {
+		cancelBatchCtx.cancel(context.Canceled)
 	}
 	if releaseRef {
 		b.releaseRef()
@@ -561,9 +1010,7 @@ func (c *PresenceAuthorityClient) callRemoteEndpointsByTargetsInto(
 	now := time.Now()
 	var (
 		dispatchExisting *presenceRemoteCoalesceBatch
-		stopExisting     *time.Timer
 		dispatchCurrent  *presenceRemoteCoalesceBatch
-		stopCurrent      *time.Timer
 	)
 
 	peer.mu.Lock()
@@ -581,17 +1028,29 @@ func (c *PresenceAuthorityClient) callRemoteEndpointsByTargetsInto(
 
 	b := peer.collecting
 	if b != nil && (b.totalGroups+len(groups) > maxGroups || b.totalUIDs+items > maxUIDs || len(b.members)+1 > maxWaiters) {
-		dispatchExisting, stopExisting = c.sealRemoteCoalesceBatchLocked(peer, b, now, window)
+		dispatchExisting = c.sealRemoteCoalesceBatchLocked(peer, b, now, window)
 		b = nil
 	}
+	openedNew := false
 	if b == nil {
-		b = newPresenceRemoteCoalesceBatch(peer, leaderNodeID)
+		b = acquirePresenceRemoteCoalesceBatch(peer, leaderNodeID)
 		peer.collecting = b
+		openedNew = true
 	}
-	member := &presenceRemoteCoalesceMember{
-		ctx:    ctx,
-		groups: groups,
-		items:  items,
+	var member *presenceRemoteCoalesceMember
+	if idx := len(b.members); idx < len(b.membersInline) {
+		member = &b.membersInline[idx]
+		*member = presenceRemoteCoalesceMember{
+			ctx:    ctx,
+			groups: groups,
+			items:  items,
+		}
+	} else {
+		member = &presenceRemoteCoalesceMember{
+			ctx:    ctx,
+			groups: groups,
+			items:  items,
+		}
 	}
 	b.members = append(b.members, member)
 	b.liveMembers++
@@ -599,40 +1058,27 @@ func (c *PresenceAuthorityClient) callRemoteEndpointsByTargetsInto(
 	b.totalUIDs += items
 
 	if len(b.members) >= maxWaiters || b.totalGroups >= maxGroups || b.totalUIDs >= maxUIDs {
-		dispatchCurrent, stopCurrent = c.sealRemoteCoalesceBatchLocked(peer, b, now, window)
-	} else if b.timer == nil {
+		dispatchCurrent = c.sealRemoteCoalesceBatchLocked(peer, b, now, window)
+	} else if openedNew || !peer.flushTimerArmed {
 		delay := window
 		if peer.lastBatchCoalesced && now.Before(peer.nextEligibleAt) {
 			if rem := peer.nextEligibleAt.Sub(now); rem < delay {
 				delay = rem
 			}
 		}
-		if delay <= 0 {
-			delay = time.Nanosecond
-		}
-		batch := b
-		b.timer = time.AfterFunc(delay, func() {
-			c.flushRemoteCoalesceBatch(peer, batch)
-		})
+		c.armPeerFlushTimerLocked(peer, now, delay)
 	}
+	doneCh := b.done
 	peer.mu.Unlock()
 
-	if stopExisting != nil {
-		stopExisting.Stop()
-	}
 	if dispatchExisting != nil {
 		c.dispatchRemoteCoalesceBatch(dispatchExisting)
-	}
-	if stopCurrent != nil {
-		stopCurrent.Stop()
 	}
 	if dispatchCurrent != nil {
 		c.dispatchRemoteCoalesceBatch(dispatchCurrent)
 	}
 
-	select {
-	case <-b.done:
-	case <-ctx.Done():
+	if !waitRemoteCoalesceDone(ctx, doneCh) {
 		return c.cancelRemoteCoalesceMember(peer, b, member, dstRoutes, ctx.Err())
 	}
 
