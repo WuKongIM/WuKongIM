@@ -51,7 +51,7 @@ management, plugins, diagnostics, and bounded operations observations.
    exact fences, original-call caps and explicit-unsupported compatibility.
    Decoded/page ownership excludes wire, Directory, allocator overhead and RSS.
 3. Presence and recipient adapters resolve exact fenced targets, group work by
-   owner, and choose the local authority or one typed RPC envelope per owner.
+   owner, and choose the local authority or typed RPC envelopes per owner. Concurrent remote `EndpointsByTargetsInto` calls to one peer adaptively micro-coalesce across a `4 ms` wave (capped at 128 groups / 256 UIDs / 32 waiters, 64 warm workers, immediate cancel/all-cancel abort, `0 ms` idle/sequential fast path, zero stale caching).
    UID-list endpoint lookup resolves at most 256 inputs per page, groups by the
    full fenced target, and reuses the target-batch path with at most four remote
    leaders in flight. Duplicate UID multiplicity is retained; failed or foreign

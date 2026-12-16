@@ -57,6 +57,15 @@ type PresenceAuthorityClient struct {
 	bucketWorkerActive atomic.Int32
 	bucketWorkerSpawns atomic.Int64
 	bucketWorkerWG     sync.WaitGroup
+
+	// Per-peer adaptive remote micro-coalescing state.
+	remotePeersMu            sync.Mutex
+	remotePeers              map[uint64]*presenceRemotePeerCoalescer
+	remoteCoalesceClosed     bool
+	remoteCoalesceWindow     time.Duration
+	remoteCoalesceMaxGroups  int
+	remoteCoalesceMaxUIDs    int
+	remoteCoalesceMaxWaiters int
 }
 
 const (
@@ -66,7 +75,7 @@ const (
 	defaultPresenceEndpointRetryAttempts     = 50
 	defaultPresenceEndpointRetryMaxBackoff   = 100 * time.Millisecond
 	defaultPresenceEndpointLeaderConcurrency = 4
-	maxPresenceBucketPoolWorkers             = 16
+	maxPresenceBucketPoolWorkers             = 64
 	presenceBucketWorkerIdleTTL              = 2 * time.Second
 )
 
@@ -78,6 +87,7 @@ type presenceBucketTask struct {
 	remoteCount int
 	singleIdx   int
 	staleRetry  bool
+	remoteBatch *presenceRemoteCoalesceBatch
 }
 
 var errPresenceEndpointLookupPanic = errors.New("internal/infra/cluster: presence endpoint lookup panicked")
@@ -697,13 +707,14 @@ func (c *PresenceAuthorityClient) endpointsByTargetsOnceInto(
 	return results, routes
 }
 
-// Close stops any warm presence fan-out workers and waits for them to exit.
-// Callers that do not invoke Close still remain leak-free because idle workers
-// self-expire after presenceBucketWorkerIdleTTL.
+// Close stops any warm presence fan-out workers and active remote coalescing
+// timers and waits for them to exit. Callers that do not invoke Close still
+// remain leak-free because idle workers self-expire after presenceBucketWorkerIdleTTL.
 func (c *PresenceAuthorityClient) Close() {
 	if c == nil {
 		return
 	}
+	c.closeRemoteCoalescers()
 	c.bucketPoolMu.Lock()
 	if c.bucketPoolClosed {
 		c.bucketPoolMu.Unlock()
@@ -720,6 +731,10 @@ func (c *PresenceAuthorityClient) Close() {
 }
 
 func (c *PresenceAuthorityClient) executeBucketTask(task presenceBucketTask) {
+	if task.remoteBatch != nil {
+		c.executeRemoteCoalesceBatch(task.remoteBatch)
+		return
+	}
 	defer task.scratch.wg.Done()
 	if task.singleIdx >= 0 {
 		b := task.scratch.bucketAt(task.singleIdx)
@@ -1016,7 +1031,7 @@ func (c *PresenceAuthorityClient) processSinglePresenceEndpointLeaderInto(
 		results = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(dstResults, len(groups)), nil, authoritypresence.ErrRouteNotReady)
 		return results, routes
 	}
-	remoteResults, remoteRoutes, err := c.remote.EndpointsByTargetsInto(ctx, leaderNodeID, groups, dstResults, dstRoutes)
+	remoteResults, remoteRoutes, err := c.callRemoteEndpointsByTargetsInto(ctx, leaderNodeID, groups, items, dstResults, dstRoutes)
 	if err != nil {
 		results = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(dstResults, len(groups)), nil, err)
 		return results, routes
@@ -1103,7 +1118,7 @@ func (c *PresenceAuthorityClient) processPresenceLeaderBucket(
 		b.tmpResults = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(b.tmpResults, len(batchGroups)), nil, authoritypresence.ErrRouteNotReady)
 		return
 	}
-	remoteResults, remoteRoutes, err := c.remote.EndpointsByTargetsInto(ctx, b.leaderNodeID, batchGroups, b.tmpResults[:0], b.tmpRoutes[:0])
+	remoteResults, remoteRoutes, err := c.callRemoteEndpointsByTargetsInto(ctx, b.leaderNodeID, batchGroups, b.items, b.tmpResults[:0], b.tmpRoutes[:0])
 	b.tmpRoutes = remoteRoutes
 	if err != nil {
 		b.tmpResults = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(b.tmpResults, len(batchGroups)), nil, err)
