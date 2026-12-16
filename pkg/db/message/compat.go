@@ -3676,6 +3676,38 @@ func (s *ChannelStore) StoreCheckpointHWMonotonic(ctx context.Context, hw uint64
 		return nil
 	}
 	current.HW = hw
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	if err := validateCheckpoint(current); err != nil {
+		return toChannelError(err)
+	}
+	if err := s.log.channelEntry.validateMQTTSourceTruncation(ctx, current.HW); err != nil {
+		return toChannelError(err)
+	}
+	_, committer, err := resolveCommitTargets(s.engine, s.log.db)
+	if err != nil {
+		return toChannelError(err)
+	}
+	if committer != nil {
+		var finishMQTT func()
+		request := commit.Request{
+			Lane:      commit.Lane{Name: commitRowsLaneName(commitLaneFollowerApply), Priority: commit.PriorityNormal},
+			Partition: string(s.key) + ":checkpoint_hw",
+			Build: func(batch *engine.Batch) error {
+				var buildErr error
+				finishMQTT, buildErr = s.log.channelEntry.stageCommitRows(batch, nil, &current, nil, nil, nil, ^uint64(0))
+				return buildErr
+			},
+			Finalize: func() {
+				if finishMQTT != nil {
+					finishMQTT()
+					finishMQTT = nil
+				}
+			},
+		}
+		return toChannelError(committer.Submit(context.WithoutCancel(ctx), request))
+	}
 	return toChannelError(s.log.storeCheckpointLocked(ctx, current))
 }
 

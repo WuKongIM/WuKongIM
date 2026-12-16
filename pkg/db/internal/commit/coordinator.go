@@ -18,9 +18,10 @@ const (
 	// A 500-microsecond collection window is the measured local optimum for the
 	// durable single-shard coordinator; 1 millisecond and wider windows add more
 	// request wait than batching benefit.
-	defaultFlushWindow = 500 * time.Microsecond
-	defaultQueueSize   = 1024
-	maxConsecutiveHigh = 8
+	defaultFlushWindow             = 500 * time.Microsecond
+	defaultAdaptiveBurstIdleWindow = 25 * time.Millisecond
+	defaultQueueSize               = 1024
+	maxConsecutiveHigh             = 8
 )
 
 // ErrClosed reports submissions after the coordinator stops accepting work.
@@ -104,6 +105,15 @@ type Config struct {
 	// FlushWindow bounds waiting for additional arrivals. After it expires, one
 	// bounded snapshot of already queued requests may join the batch without waiting.
 	FlushWindow time.Duration
+	// AdaptiveBurstFlushWindow optionally widens FlushWindow during sustained
+	// multi-request bursts (when a new arrival follows the previous commit within
+	// AdaptiveBurstIdleWindow) while keeping cold/idle writes at FlushWindow.
+	// Zero disables burst widening.
+	AdaptiveBurstFlushWindow time.Duration
+	// AdaptiveBurstIdleWindow bounds how long after a physical commit completes
+	// the next arrival still counts as part of an active burst when
+	// AdaptiveBurstFlushWindow is enabled. Zero defaults to 25 ms.
+	AdaptiveBurstIdleWindow time.Duration
 	// QueueSize bounds waiting requests.
 	QueueSize int
 	// Shards routes logical requests across independent coordinators by partition. One keeps serial behavior.
@@ -190,9 +200,10 @@ type Coordinator struct {
 	acceptMu  sync.RWMutex
 	closed    bool
 
-	// collectBuf and flushTimer are owned exclusively by the single run() loop.
-	collectBuf []pendingRequest
-	flushTimer *time.Timer
+	// collectBuf, flushTimer, and lastCommitFinishedAt are owned exclusively by the single run() loop.
+	collectBuf           []pendingRequest
+	flushTimer           *time.Timer
+	lastCommitFinishedAt time.Time
 
 	// pendingMu guards coordinator-scoped reusable pendingRequestState instances
 	// (including their buffered done channels). Keeping channels scoped to each
@@ -302,6 +313,7 @@ func NewCoordinator(db *engine.DB, cfg Config) *Coordinator {
 	cfg = effectiveConfig(cfg)
 	if db != nil && db.TestNoSync() && cfg.FlushWindow == defaultFlushWindow {
 		cfg.FlushWindow = -1
+		cfg.AdaptiveBurstFlushWindow = 0
 	}
 	if cfg.Shards > 1 {
 		c := &Coordinator{db: db, cfg: cfg}
@@ -620,12 +632,15 @@ func (c *Coordinator) run() {
 			return
 		}
 		collectStarted := time.Now()
-		batch := c.collect(req)
+		batch := c.collectAt(req, collectStarted)
 		// collect may drain additional requests directly from the channel. Publish
 		// the remaining physical queue after that drain so the last grouped batch
 		// cannot leave its pre-collection depth as the terminal gauge.
 		c.observeQueueDepth()
 		c.commit(batch, time.Since(collectStarted))
+		if c.cfg.AdaptiveBurstFlushWindow > c.cfg.FlushWindow {
+			c.lastCommitFinishedAt = time.Now()
+		}
 		clear(batch.requests)
 		maxRetained := max(64, c.cfg.MaxRequests)
 		if cap(batch.requests) <= maxRetained {
@@ -667,13 +682,27 @@ func (c *Coordinator) nextRequest() (pendingRequest, bool) {
 	}
 }
 
+func (c *Coordinator) flushWindowFor(now time.Time) time.Duration {
+	if c.cfg.AdaptiveBurstFlushWindow > c.cfg.FlushWindow &&
+		!c.lastCommitFinishedAt.IsZero() &&
+		now.Sub(c.lastCommitFinishedAt) <= c.cfg.AdaptiveBurstIdleWindow {
+		return c.cfg.AdaptiveBurstFlushWindow
+	}
+	return c.cfg.FlushWindow
+}
+
 func (c *Coordinator) collect(first pendingRequest) requestBatch {
+	return c.collectAt(first, time.Now())
+}
+
+func (c *Coordinator) collectAt(first pendingRequest, now time.Time) requestBatch {
 	batch := requestBatch{requests: append(c.collectBuf[:0], first)}
 	if c.limitReached(batch) {
 		return batch
 	}
 
-	if c.cfg.FlushWindow <= 0 {
+	window := c.flushWindowFor(now)
+	if window <= 0 {
 		for {
 			if c.stopped() {
 				batch.closed = true
@@ -698,7 +727,7 @@ func (c *Coordinator) collect(first pendingRequest) requestBatch {
 
 	timer := c.flushTimer
 	if timer == nil {
-		timer = time.NewTimer(c.cfg.FlushWindow)
+		timer = time.NewTimer(window)
 		c.flushTimer = timer
 	} else {
 		if !timer.Stop() {
@@ -707,7 +736,7 @@ func (c *Coordinator) collect(first pendingRequest) requestBatch {
 			default:
 			}
 		}
-		timer.Reset(c.cfg.FlushWindow)
+		timer.Reset(window)
 	}
 	stopFlush := func() {
 		if !timer.Stop() {
@@ -1062,6 +1091,9 @@ func (c *Coordinator) limitReached(batch requestBatch) bool {
 func effectiveConfig(cfg Config) Config {
 	if cfg.FlushWindow == 0 {
 		cfg.FlushWindow = defaultFlushWindow
+	}
+	if cfg.AdaptiveBurstFlushWindow > 0 && cfg.AdaptiveBurstIdleWindow <= 0 {
+		cfg.AdaptiveBurstIdleWindow = defaultAdaptiveBurstIdleWindow
 	}
 	if cfg.QueueSize <= 0 {
 		cfg.QueueSize = defaultQueueSize
