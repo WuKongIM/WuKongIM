@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	maxLocalStorageOverlapBytes = 2 << 20
-	maxLocalStorageOverlapRows  = 4096
+	// Cover 24h+ local runs (2,880 30s samples * 3 nodes = 8,640 rows per 24h)
+	// while keeping bounded fail-closed decoding.
+	maxLocalStorageOverlapBytes = 8 << 20
+	maxLocalStorageOverlapRows  = 16384
 )
 
 var localStorageOverlapHeader = []string{
