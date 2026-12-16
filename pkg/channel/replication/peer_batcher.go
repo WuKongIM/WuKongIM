@@ -141,8 +141,14 @@ func (b *peerBatcher) releaseTargetLocked(node ch.NodeID, target *peerTargetQueu
 	target.ownedBytes = 0
 	target.owner = nil
 	target.node = 0
+	if len(target.blockedScratch) > 0 {
+		clear(target.blockedScratch)
+	}
+	target.blockedScratch = nil
 	peerTargetQueuePool.Put(target)
 }
+
+const maxRetainedPeerBlockedCap = 256
 
 type peerTargetQueue struct {
 	owner             *peerBatcher
@@ -155,8 +161,11 @@ type peerTargetQueue struct {
 	urgentWorkers     int
 	backgroundWorkers int
 	inflight          map[ch.ChannelKey]struct{}
-	ownedItems        int
-	ownedBytes        int
+	// blockedScratch reuses the temporary per-scan blocked-channel set under
+	// peerBatcher.mu across ensureTargetWorkersLocked and takeBatchInto.
+	blockedScratch map[ch.ChannelKey]struct{}
+	ownedItems     int
+	ownedBytes     int
 	// callbacks retains each exact terminal envelope through callback return.
 	callbacks map[ch.ChannelKey]*peerCallbackQueue
 }
@@ -548,13 +557,13 @@ func (b *peerBatcher) scheduleTargetLocked(node ch.NodeID, target *peerTargetQue
 // replicas while keeping every remaining flight available to quorum, probe,
 // and recovery traffic. It must be called with b.mu held.
 func (b *peerBatcher) ensureTargetWorkersLocked(node ch.NodeID, target *peerTargetQueue) error {
-	if target == nil {
+	if target == nil || target.workerCount() >= b.cfg.MaxTargetFlight {
 		return nil
 	}
 	var scheduleErr error
 	urgentWasScheduled := target.urgentWorkers > 0
-	urgentReady := peerQueueHasReadyItem(target.urgent, target.inflight)
-	backgroundReady := peerQueueHasReadyItem(target.background, target.inflight)
+	urgentReady := len(target.urgent) > 0 && peerQueueHasReadyItemWithScratch(target.urgent, target.inflight, &target.blockedScratch)
+	backgroundReady := len(target.background) > 0 && target.backgroundWorkers == 0 && peerQueueHasReadyItemWithScratch(target.background, target.inflight, &target.blockedScratch)
 	if urgentReady && target.urgentWorkers == 0 && target.workerCount() < b.cfg.MaxTargetFlight {
 		if err := b.scheduleTargetLocked(node, target, peerWorkUrgent); err != nil {
 			scheduleErr = errors.Join(scheduleErr, err)
@@ -747,11 +756,25 @@ func (b *peerBatcher) finishTargetWorker(node ch.NodeID, class peerWorkClass) {
 // during the scan. A same-kind queue blocked only by in-flight work allocates
 // nothing and must await release instead of continuously rescheduling owners.
 func peerQueueHasReadyItem(queue []queuedPeerItem, inflight map[ch.ChannelKey]struct{}) bool {
+	return peerQueueHasReadyItemWithScratch(queue, inflight, nil)
+}
+
+func peerQueueHasReadyItemWithScratch(queue []queuedPeerItem, inflight map[ch.ChannelKey]struct{}, scratch *map[ch.ChannelKey]struct{}) bool {
 	if len(queue) == 0 {
 		return false
 	}
 	kind := queue[0].kind
 	var blocked map[ch.ChannelKey]struct{}
+	usedScratch := false
+	defer func() {
+		if usedScratch && scratch != nil && *scratch != nil {
+			if len(*scratch) > maxRetainedPeerBlockedCap {
+				*scratch = nil
+			} else {
+				clear(*scratch)
+			}
+		}
+	}()
 	for _, item := range queue {
 		key := item.channelKey()
 		if _, busy := inflight[key]; busy {
@@ -759,7 +782,17 @@ func peerQueueHasReadyItem(queue []queuedPeerItem, inflight map[ch.ChannelKey]st
 		}
 		if item.kind != kind {
 			if blocked == nil {
-				blocked = make(map[ch.ChannelKey]struct{})
+				if scratch != nil {
+					if *scratch == nil {
+						*scratch = make(map[ch.ChannelKey]struct{}, 8)
+					} else if len(*scratch) > 0 {
+						clear(*scratch)
+					}
+					blocked = *scratch
+					usedScratch = true
+				} else {
+					blocked = make(map[ch.ChannelKey]struct{})
+				}
 			}
 			blocked[key] = struct{}{}
 			continue
@@ -786,7 +819,7 @@ func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class 
 	if class == peerWorkBackground {
 		queue = target.background
 	}
-	if !peerQueueHasReadyItem(queue, target.inflight) {
+	if !peerQueueHasReadyItemWithScratch(queue, target.inflight, &target.blockedScratch) {
 		return nil
 	}
 	kind := queue[0].kind
@@ -815,7 +848,12 @@ func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class 
 		}
 		if item.kind != kind {
 			if blockedChannels == nil {
-				blockedChannels = make(map[ch.ChannelKey]struct{})
+				if target.blockedScratch == nil {
+					target.blockedScratch = make(map[ch.ChannelKey]struct{}, 8)
+				} else if len(target.blockedScratch) > 0 {
+					clear(target.blockedScratch)
+				}
+				blockedChannels = target.blockedScratch
 			}
 			blockedChannels[channelKey] = struct{}{}
 			remaining = append(remaining, item)
@@ -827,7 +865,12 @@ func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class 
 		}
 		if len(items) > 0 && batchBytes+item.bytes > b.cfg.MaxBatchBytes {
 			if blockedChannels == nil {
-				blockedChannels = make(map[ch.ChannelKey]struct{})
+				if target.blockedScratch == nil {
+					target.blockedScratch = make(map[ch.ChannelKey]struct{}, 8)
+				} else if len(target.blockedScratch) > 0 {
+					clear(target.blockedScratch)
+				}
+				blockedChannels = target.blockedScratch
 			}
 			blockedChannels[channelKey] = struct{}{}
 			remaining = append(remaining, item)
@@ -839,6 +882,13 @@ func (b *peerBatcher) takeBatchInto(dst []queuedPeerItem, node ch.NodeID, class 
 			target.inflight = make(map[ch.ChannelKey]struct{})
 		}
 		target.inflight[channelKey] = struct{}{}
+	}
+	if blockedChannels != nil {
+		if len(blockedChannels) > maxRetainedPeerBlockedCap {
+			target.blockedScratch = nil
+		} else {
+			clear(blockedChannels)
+		}
 	}
 	if class == peerWorkBackground {
 		clear(queue[len(remaining):])

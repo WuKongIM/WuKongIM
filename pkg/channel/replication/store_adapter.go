@@ -561,6 +561,13 @@ func (a *storeAdapter) Replace(ctx context.Context, replacements []RecoveryRepla
 	return results
 }
 
+// localRepairFetcher serves append-only local leader follower-repair reads
+// without rejecting concurrent monotonic tail/HW growth under the same or
+// bounded writer authority. External donor Fetch remains strict.
+type localRepairFetcher interface {
+	FetchForLocalRepair(ctx context.Context, request FetchRange, maxAuthority AuthorityID) FetchRangeResult
+}
+
 func (a *storeAdapter) Fetch(ctx context.Context, ranges []FetchRange) []FetchRangeResult {
 	results := make([]FetchRangeResult, len(ranges))
 	if a == nil || ctx == nil || len(ranges) == 0 || len(ranges) > a.cfg.MaxBatchItems {
@@ -568,25 +575,11 @@ func (a *storeAdapter) Fetch(ctx context.Context, ranges []FetchRange) []FetchRa
 	}
 	totalBytes := 0
 	for _, request := range ranges {
-		if request.ChannelKey == "" || request.ChannelID.ID == "" || request.From == 0 || request.Through < request.From ||
-			request.Through-request.From >= maxRecoveryProbeIndexes || request.MaxBytes <= 0 || request.MaxBytes > a.cfg.MaxBatchBytes {
-			return rejectFetchRanges(results, ch.ErrInvalidConfig)
+		itemBytes, err := a.validateFetchRange(request)
+		if err != nil {
+			return rejectFetchRanges(results, err)
 		}
-		expected := channelstore.ExactState{
-			InitialState: channelstore.InitialState{
-				LEO: request.Expected.LEO, HW: request.Expected.Committed, CheckpointHW: request.Expected.Committed,
-			},
-			Manifest: request.Expected.Manifest, TailIdentity: request.Expected.TailIdentity,
-		}
-		if validateExactState(expected) != nil || request.Through > request.Expected.LEO {
-			return rejectFetchRanges(results, ch.ErrInvalidConfig)
-		}
-		if request.From == 1 && request.Previous != (ch.EntryIdentity{}) ||
-			request.From > 1 && (!validEntryIdentity(request.Previous) || request.Previous.Index != request.From-1) {
-			return rejectFetchRanges(results, ch.ErrInvalidConfig)
-		}
-		itemBytes, ok := boundedByteSize(a.cfg.MaxBatchBytes, 192, len(request.ChannelKey), len(request.ChannelID.ID), request.MaxBytes)
-		if !ok || totalBytes > a.cfg.MaxBatchBytes-itemBytes {
+		if totalBytes > a.cfg.MaxBatchBytes-itemBytes {
 			return rejectFetchRanges(results, ch.ErrBackpressured)
 		}
 		totalBytes += itemBytes
@@ -595,43 +588,118 @@ func (a *storeAdapter) Fetch(ctx context.Context, ranges []FetchRange) []FetchRa
 		return rejectFetchRanges(results, err)
 	}
 	for index, request := range ranges {
-		store, err := a.cfg.Factory.ChannelStore(request.ChannelKey, request.ChannelID)
-		if err != nil {
-			results[index].Err = err
-			continue
-		}
-		reader, ok := store.(channelstore.ExactRecoveryPageReader)
-		if !ok {
-			_ = store.Close()
-			results[index].Err = ch.ErrInvalidConfig
-			continue
-		}
-		page, readErr := reader.ReadExactRecoveryPage(ctx, channelstore.ExactRecoveryPageRequest{
-			From: request.From, Through: request.Through, MaxBytes: request.MaxBytes,
-		})
-		closeErr := store.Close()
-		if readErr == nil && closeErr != nil {
-			readErr = closeErr
-		}
-		if readErr != nil {
-			results[index].Err = readErr
-			continue
-		}
-		state := ReplicaState{
-			LEO: page.LEO, Committed: page.HW, Manifest: page.Manifest, TailIdentity: page.TailIdentity,
-		}
-		if state != request.Expected {
-			results[index].Err = ch.ErrStaleMeta
-			continue
-		}
-		proposals, validationErr := recoveryProposalsFromPage(request, page)
-		if validationErr != nil {
-			results[index].Err = validationErr
-			continue
-		}
-		results[index] = FetchRangeResult{State: state, Proposals: proposals}
+		results[index] = a.fetchOne(ctx, request, false, AuthorityID{})
 	}
 	return results
+}
+
+// FetchForLocalRepair reads one exact repair page from the active leader's
+// local store. Unlike external donor Fetch, monotonic append-only LEO/HW
+// growth under the same or bounded active writer authority stays valid because
+// ReadExactRecoveryPage captures one atomic channel snapshot and
+// recoveryProposalsFromPage still cryptographically verifies the Previous
+// digest linkage and every sealed proposal manifest.
+func (a *storeAdapter) FetchForLocalRepair(ctx context.Context, request FetchRange, maxAuthority AuthorityID) FetchRangeResult {
+	if a == nil || ctx == nil {
+		return FetchRangeResult{Err: ch.ErrInvalidConfig}
+	}
+	if _, err := a.validateFetchRange(request); err != nil {
+		return FetchRangeResult{Err: err}
+	}
+	if err := ctx.Err(); err != nil {
+		return FetchRangeResult{Err: err}
+	}
+	return a.fetchOne(ctx, request, true, maxAuthority)
+}
+
+func (a *storeAdapter) validateFetchRange(request FetchRange) (int, error) {
+	if request.ChannelKey == "" || request.ChannelID.ID == "" || request.From == 0 || request.Through < request.From ||
+		request.Through-request.From >= maxRecoveryProbeIndexes || request.MaxBytes <= 0 || request.MaxBytes > a.cfg.MaxBatchBytes {
+		return 0, ch.ErrInvalidConfig
+	}
+	expected := channelstore.ExactState{
+		InitialState: channelstore.InitialState{
+			LEO: request.Expected.LEO, HW: request.Expected.Committed, CheckpointHW: request.Expected.Committed,
+		},
+		Manifest: request.Expected.Manifest, TailIdentity: request.Expected.TailIdentity,
+	}
+	if validateExactState(expected) != nil || request.Through > request.Expected.LEO {
+		return 0, ch.ErrInvalidConfig
+	}
+	if request.From == 1 && request.Previous != (ch.EntryIdentity{}) ||
+		request.From > 1 && (!validEntryIdentity(request.Previous) || request.Previous.Index != request.From-1) {
+		return 0, ch.ErrInvalidConfig
+	}
+	itemBytes, ok := boundedByteSize(a.cfg.MaxBatchBytes, 192, len(request.ChannelKey), len(request.ChannelID.ID), request.MaxBytes)
+	if !ok {
+		return 0, ch.ErrBackpressured
+	}
+	return itemBytes, nil
+}
+
+func (a *storeAdapter) fetchOne(ctx context.Context, request FetchRange, allowAppendOnlyGrowth bool, maxAuthority AuthorityID) FetchRangeResult {
+	store, err := a.cfg.Factory.ChannelStore(request.ChannelKey, request.ChannelID)
+	if err != nil {
+		return FetchRangeResult{Err: err}
+	}
+	reader, ok := store.(channelstore.ExactRecoveryPageReader)
+	if !ok {
+		_ = store.Close()
+		return FetchRangeResult{Err: ch.ErrInvalidConfig}
+	}
+	page, readErr := reader.ReadExactRecoveryPage(ctx, channelstore.ExactRecoveryPageRequest{
+		From: request.From, Through: request.Through, MaxBytes: request.MaxBytes,
+	})
+	closeErr := store.Close()
+	if readErr == nil && closeErr != nil {
+		readErr = closeErr
+	}
+	if readErr != nil {
+		return FetchRangeResult{Err: readErr}
+	}
+	state := ReplicaState{
+		LEO: page.LEO, Committed: page.HW, Manifest: page.Manifest, TailIdentity: page.TailIdentity,
+	}
+	if allowAppendOnlyGrowth {
+		if !localRepairStateCompatible(request.Expected, state, maxAuthority) {
+			return FetchRangeResult{Err: ch.ErrStaleMeta}
+		}
+	} else if state != request.Expected {
+		return FetchRangeResult{Err: ch.ErrStaleMeta}
+	}
+	proposals, validationErr := recoveryProposalsFromPage(request, page)
+	if validationErr != nil {
+		return FetchRangeResult{Err: validationErr}
+	}
+	return FetchRangeResult{State: state, Proposals: proposals}
+}
+
+// localRepairStateCompatible reports whether actual is a monotonic append-only
+// continuation of expected under an authority bounded by maxAuthority.
+func localRepairStateCompatible(expected, actual ReplicaState, maxAuthority AuthorityID) bool {
+	if actual.LEO < expected.LEO || actual.Committed < expected.Committed {
+		return false
+	}
+	if actual.LEO == expected.LEO {
+		return actual.Manifest == expected.Manifest && actual.TailIdentity == expected.TailIdentity
+	}
+	expectedAuth := AuthorityID{
+		ChannelEpoch: expected.Manifest.ChannelEpoch,
+		LeaderTerm:   expected.Manifest.LeaderTerm,
+		FenceVersion: expected.Manifest.FenceVersion,
+	}
+	actualAuth := AuthorityID{
+		ChannelEpoch: actual.Manifest.ChannelEpoch,
+		LeaderTerm:   actual.Manifest.LeaderTerm,
+		FenceVersion: actual.Manifest.FenceVersion,
+	}
+	if compareAuthorityID(actualAuth, expectedAuth) < 0 {
+		return false
+	}
+	if maxAuthority != (AuthorityID{}) && compareAuthorityID(actualAuth, maxAuthority) > 0 {
+		return false
+	}
+	return true
 }
 
 func recoveryProposalsFromPage(request FetchRange, page channelstore.ExactRecoveryPage) ([]RecoveryProposal, error) {
