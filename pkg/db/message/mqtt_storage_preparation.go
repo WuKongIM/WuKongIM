@@ -132,7 +132,7 @@ func (s *ChannelStore) PrepareMQTTStorage(ctx context.Context, manifest DurableP
 			return out, toChannelError(err)
 		}
 		if leo > old.Manifest.BaseOffset {
-			original, present, err := loadDurableProposalFrom(s.log.db.engine, encodeProposalByCommandKey(s.log.key, old.Manifest.CommandID))
+			original, present, err := loadDurableProposalByCommandFrom(s.log.db.engine, s.log.key, old.Manifest.CommandID)
 			if err != nil {
 				return out, toChannelError(err)
 			}
@@ -296,7 +296,7 @@ func (s *ChannelStore) planMQTTStorageCancellationLocked(manifest DurableProposa
 	}
 	// Absence of the original is pinned under the canonical append lock. A later
 	// original must find an active exact ticket, so the canceled nonce cannot vote.
-	existing, present, err := loadDurableProposalFrom(s.log.db.engine, encodeProposalByCommandKey(s.log.key, manifest.CommandID))
+	existing, present, err := loadDurableProposalByCommandFrom(s.log.db.engine, s.log.key, manifest.CommandID)
 	if err != nil {
 		return out, nil, toChannelError(err)
 	}

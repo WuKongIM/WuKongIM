@@ -14,23 +14,24 @@ import (
 )
 
 const (
-	defaultRuntimeBatchItems       = MaxExchangeBatchItems
-	defaultRuntimeBatchBytes       = 4 << 20
-	defaultRuntimeQueueItems       = 8192
-	defaultRuntimeQueueBytes       = 256 << 20
-	defaultRuntimeTargetQueueItems = 2048
-	defaultRuntimeTargetQueueBytes = 64 << 20
-	defaultRuntimeLocalWorkers     = 32
-	defaultRuntimePeerWorkers      = 32
-	defaultRuntimePeerTargetFlight = 16
-	defaultRuntimeReplicaHedge     = 25 * time.Millisecond
-	defaultRuntimeTrailingFlush    = 100 * time.Millisecond
-	defaultRuntimeRepairWorkers    = 8
-	defaultRuntimeRepairRetry      = 10 * time.Millisecond
-	maxRuntimeRepairRetryDelay     = 250 * time.Millisecond
-	defaultRuntimeMaxChannels      = 100_000
-	defaultRuntimeMaxVoters        = 3
-	defaultRuntimeRetainedCommands = 64
+	defaultRuntimeBatchItems           = MaxExchangeBatchItems
+	defaultRuntimeBatchBytes           = 4 << 20
+	defaultRuntimeQueueItems           = 8192
+	defaultRuntimeQueueBytes           = 256 << 20
+	defaultRuntimeTargetQueueItems     = 2048
+	defaultRuntimeTargetQueueBytes     = 64 << 20
+	defaultRuntimeLocalWorkers         = 32
+	defaultRuntimePeerWorkers          = 32
+	defaultRuntimePeerTargetFlight     = 16
+	defaultRuntimeReplicaHedge         = 25 * time.Millisecond
+	defaultRuntimeTrailingFlush        = 100 * time.Millisecond
+	defaultRuntimeUrgentCoalesceWindow = 4 * time.Millisecond
+	defaultRuntimeRepairWorkers        = 8
+	defaultRuntimeRepairRetry          = 10 * time.Millisecond
+	maxRuntimeRepairRetryDelay         = 250 * time.Millisecond
+	defaultRuntimeMaxChannels          = 100_000
+	defaultRuntimeMaxVoters            = 3
+	defaultRuntimeRetainedCommands     = 64
 )
 
 // RuntimeConfig provides the node-local store and peer exchange seam. Numeric
@@ -55,7 +56,11 @@ type RuntimeConfig struct {
 	// TrailingFlushInterval bounds how long a non-quorum follower write waits
 	// for cross-channel batching before transport admission.
 	TrailingFlushInterval time.Duration
-	RepairWorkers         int
+	// UrgentCoalesceWindow bounds adaptive per-peer micro-coalescing for urgent
+	// follower writes while an exchange to that peer is already in flight.
+	// Zero uses the default (4 ms); negative values disable pacing.
+	UrgentCoalesceWindow time.Duration
+	RepairWorkers        int
 	// MaxVoters bounds one installed Channel authority and therefore the
 	// runtime-owned follower-repair ledger. One additional replica slot permits
 	// a replacement learner while the original voter membership is retained.
@@ -250,6 +255,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		MaxBatchBytes:   cfg.BatchBytes,
 		MaxQueuedItems:  cfg.QueueItems, MaxQueuedBytes: cfg.QueueBytes,
 		MaxTargetQueuedItems: cfg.TargetItems, MaxTargetQueuedBytes: cfg.TargetBytes,
+		UrgentCoalesceWindow: cfg.UrgentCoalesceWindow,
 	})
 	if err != nil {
 		cancel()
@@ -378,6 +384,11 @@ func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
 	}
 	if cfg.TrailingFlushInterval == 0 {
 		cfg.TrailingFlushInterval = defaultRuntimeTrailingFlush
+	}
+	if cfg.UrgentCoalesceWindow == 0 {
+		cfg.UrgentCoalesceWindow = defaultRuntimeUrgentCoalesceWindow
+	} else if cfg.UrgentCoalesceWindow < 0 {
+		cfg.UrgentCoalesceWindow = 0
 	}
 	if cfg.RepairWorkers == 0 {
 		cfg.RepairWorkers = defaultRuntimeRepairWorkers

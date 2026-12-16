@@ -184,6 +184,26 @@ func (e *DB) Get(key []byte) ([]byte, bool, error) {
 	return append([]byte(nil), value...), true, nil
 }
 
+// GetInto reads key into dst[:0], growing dst only when its capacity is
+// smaller than the stored value, and releases Pebble's closer before returning.
+func (e *DB) GetInto(key, dst []byte) ([]byte, bool, error) {
+	if e == nil || e.pdb == nil {
+		return dst[:0], false, dberrors.ErrClosed
+	}
+	value, closer, err := e.pdb.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return dst[:0], false, nil
+		}
+		return dst[:0], false, err
+	}
+	out := append(dst[:0], value...)
+	if err := closer.Close(); err != nil {
+		return dst[:0], false, err
+	}
+	return out, true, nil
+}
+
 // View passes Pebble's borrowed value slice to fn while its closer is pinned.
 // Callers must copy any bytes retained after fn returns.
 func (e *DB) View(key []byte, fn func(value []byte) error) (bool, error) {
