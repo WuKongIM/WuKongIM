@@ -951,16 +951,20 @@ func (c *exchangeCursor) fixed32() ([32]byte, bool) {
 
 const (
 	exchangeChannelKeyInternSlots    = 4096
+	exchangeChannelKeyInternWays     = 4
 	exchangeChannelKeyInternMaxBytes = 128
 )
 
-// exchangeChannelKeyInternTable is a bounded, lock-free, direct-mapped cache of
-// immutable ChannelKey strings decoded from quorum exchange requests/replies.
-// exchangeChannelKeyLastHash provides 2-hit admission so one-shot channels do
-// not allocate pointer boxes or evict hot channels under high churn.
+// exchangeChannelKeyInternTable is a bounded, lock-free, 4-way set-associative
+// cache of immutable ChannelKey strings decoded from quorum exchange
+// requests/replies. exchangeChannelKeyLastHash provides 2-hit admission so
+// one-shot channels do not allocate pointer boxes or evict hot channels under
+// high churn, while 4 ways per set prevent birthday-paradox conflict thrashing
+// across thousands of concurrently active channels.
 var (
-	exchangeChannelKeyInternTable [exchangeChannelKeyInternSlots]atomic.Pointer[ch.ChannelKey]
-	exchangeChannelKeyLastHash    [exchangeChannelKeyInternSlots]atomic.Uint64
+	exchangeChannelKeyInternTable  [exchangeChannelKeyInternSlots][exchangeChannelKeyInternWays]atomic.Pointer[ch.ChannelKey]
+	exchangeChannelKeyLastHash     [exchangeChannelKeyInternSlots]atomic.Uint64
+	exchangeChannelKeyVictimCursor [exchangeChannelKeyInternSlots]atomic.Uint32
 )
 
 func exchangeChannelKeyHash(raw []byte) uint64 {
@@ -978,15 +982,26 @@ func internExchangeChannelKey(raw []byte) (ch.ChannelKey, bool) {
 	}
 	h := exchangeChannelKeyHash(raw)
 	idx := h & (exchangeChannelKeyInternSlots - 1)
-	slot := &exchangeChannelKeyInternTable[idx]
-	if p := slot.Load(); p != nil && bytesEqualString(raw, string(*p)) {
-		return *p, true
+	set := &exchangeChannelKeyInternTable[idx]
+	emptyWay := -1
+	for way := 0; way < exchangeChannelKeyInternWays; way++ {
+		if p := set[way].Load(); p != nil {
+			if bytesEqualString(raw, string(*p)) {
+				return *p, true
+			}
+		} else if emptyWay < 0 {
+			emptyWay = way
+		}
 	}
 	if exchangeChannelKeyLastHash[idx].Swap(h) != h {
 		return ch.ChannelKey(raw), true
 	}
 	k := ch.ChannelKey(raw)
-	slot.Store(&k)
+	way := emptyWay
+	if way < 0 {
+		way = int(exchangeChannelKeyVictimCursor[idx].Add(1)-1) & (exchangeChannelKeyInternWays - 1)
+	}
+	set[way].Store(&k)
 	return k, true
 }
 
