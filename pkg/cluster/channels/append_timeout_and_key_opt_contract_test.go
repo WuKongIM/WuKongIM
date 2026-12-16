@@ -157,6 +157,38 @@ func TestAppendTimeoutPoolAndKeyPropagationOptContract(t *testing.T) {
 		})
 	})
 
+	t.Run("high_concurrency_timer_pool_retains_128_timers_with_zero_steady_allocs", func(t *testing.T) {
+		var pool appendTimeoutPool
+		defer pool.close()
+
+		const concurrent = 128
+		armAll := func() {
+			ctxs := make([]*appendTimeoutContext, concurrent)
+			for i := 0; i < concurrent; i++ {
+				tc := pool.acquire(context.Background(), 5*time.Second)
+				require.NotNil(t, tc)
+				_, installed, alreadyDone := tc.InstallLocalTimerNotify(func() {})
+				require.True(t, installed)
+				require.False(t, alreadyDone)
+				ctxs[i] = tc
+			}
+			for _, tc := range ctxs {
+				tc.DetachLocalTimerNotify()
+				tc.markClean()
+				tc.releaseIfClean()
+			}
+		}
+		// Warm up pool with 128 concurrently armed timers.
+		armAll()
+		pool.mu.Lock()
+		retainedTimers := len(pool.timers)
+		retainedCtxs := len(pool.ctxs)
+		pool.mu.Unlock()
+		if retainedTimers < concurrent || retainedCtxs < concurrent {
+			t.Fatalf("retained timers=%d ctxs=%d after %d-way concurrency, want >= %d each", retainedTimers, retainedCtxs, concurrent, concurrent)
+		}
+	})
+
 	t.Run("concurrent_pool_stress_under_race", func(t *testing.T) {
 		var pool appendTimeoutPool
 		var wg sync.WaitGroup

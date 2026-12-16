@@ -32,6 +32,7 @@ func (r *Runtime) Close() error {
 
 	r.openWG.Wait()
 	r.wg.Wait()
+	r.closeReadWaves()
 	r.closeReadBarrierPool()
 
 	for _, g := range slots {
@@ -73,6 +74,7 @@ func (r *Runtime) OpenSlot(ctx context.Context, opts SlotOptions) error {
 	if err != nil {
 		return err
 	}
+	g.runtime = r
 	g.readBarrierTracing = r.opts.ReadBarrierTracing
 	r.attachStorage(g)
 
@@ -105,6 +107,7 @@ func (r *Runtime) BootstrapSlot(ctx context.Context, req BootstrapSlotRequest) e
 	if err != nil {
 		return err
 	}
+	g.runtime = r
 	g.readBarrierTracing = r.opts.ReadBarrierTracing
 	r.attachStorage(g)
 
@@ -243,6 +246,7 @@ func (r *Runtime) ReloadSlot(ctx context.Context, slotID SlotID) error {
 	if err != nil {
 		return err
 	}
+	replacement.runtime = r
 	replacement.readBarrierTracing = r.opts.ReadBarrierTracing
 	r.attachStorage(replacement)
 	r.mu.Lock()
