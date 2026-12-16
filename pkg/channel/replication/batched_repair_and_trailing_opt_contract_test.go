@@ -722,7 +722,7 @@ func TestRuntimeRepairBatchesMultiProposalPageAndHandlesFailureModes(t *testing.
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		batcher, err := newPeerBatcher(peerBatcherConfig{
-			Link: exchangeServerCountingLink{from: 1, server: server},
+			Link:     exchangeServerCountingLink{from: 1, server: server},
 			Executor: inlinePeerExecutor{}, CallbackExecutor: inlinePeerExecutor{},
 			OwnerContext: ctx, ExchangeTimeout: 5 * time.Second,
 			MaxBatchItems: 16, MaxBatchBytes: 256 << 10,
@@ -815,7 +815,7 @@ func TestRuntimeRepairBatchesMultiProposalPageAndHandlesFailureModes(t *testing.
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		batcher, err := newPeerBatcher(peerBatcherConfig{
-			Link: exchangeServerCountingLink{from: 1, server: server},
+			Link:     exchangeServerCountingLink{from: 1, server: server},
 			Executor: inlinePeerExecutor{}, CallbackExecutor: inlinePeerExecutor{},
 			OwnerContext: ctx, ExchangeTimeout: 5 * time.Second,
 			MaxBatchItems: 256, MaxBatchBytes: 4 << 20,
@@ -893,7 +893,7 @@ func TestRuntimeRepairBatchesMultiProposalPageAndHandlesFailureModes(t *testing.
 			t.Fatalf("leader Sync(10) failed")
 		}
 		batcher, err := newPeerBatcher(peerBatcherConfig{
-			Link: exchangeServerCountingLink{from: 1, server: server},
+			Link:     exchangeServerCountingLink{from: 1, server: server},
 			Executor: inlinePeerExecutor{}, CallbackExecutor: inlinePeerExecutor{},
 			OwnerContext: context.Background(), ExchangeTimeout: 5 * time.Second,
 			MaxBatchItems: 16, MaxBatchBytes: 256 << 10,
