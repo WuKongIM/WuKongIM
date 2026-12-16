@@ -994,9 +994,9 @@ func (o *runtimeRepairOwner) runWorker() {
 				continue
 			}
 		}
-		next, succeeded := o.repair(entry.ctx, repair)
-		failures := o.retainProgressAndCountFailures(key, entry, version, next, succeeded)
-		if !succeeded && entry.ctx.Err() == nil {
+		outcome := o.repairOutcome(entry.ctx, repair)
+		failures := o.retainOutcomeAndCountFailures(key, entry, version, outcome)
+		if !outcome.succeeded && failures > 0 && entry.ctx.Err() == nil {
 			delay := repairRetryBackoff(o.retryDelay, failures)
 			if retryTimer == nil {
 				retryTimer = time.NewTimer(delay)
@@ -1023,7 +1023,7 @@ func (o *runtimeRepairOwner) runWorker() {
 			case <-retryTimer.C:
 			}
 		}
-		o.finish(key, entry, version, succeeded)
+		o.finish(key, entry, version, outcome.succeeded)
 	}
 }
 
@@ -1045,14 +1045,47 @@ func (o *runtimeRepairOwner) take() (runtimeRepairKey, followerRepair, *runtimeR
 	return runtimeRepairKey{}, followerRepair{}, nil, 0, false
 }
 
+type repairAttemptOutcome struct {
+	next      uint64
+	rewindTo  uint64
+	succeeded bool
+}
+
+// repairBatchCollector aggregates per-item ExchangeReplicate outcomes for one
+// batched repair chunk without allocating per-proposal channels or closures.
+type repairBatchCollector struct {
+	results   []ReplicateResult
+	errs      []error
+	remaining atomic.Int32
+	done      chan struct{}
+}
+
+func newRepairBatchCollector(n int) *repairBatchCollector {
+	c := &repairBatchCollector{
+		results: make([]ReplicateResult, n),
+		errs:    make([]error, n),
+		done:    make(chan struct{}),
+	}
+	c.remaining.Store(int32(n))
+	return c
+}
+
+func (c *repairBatchCollector) CompleteReplicate(index int, result ReplicateResult, err error) {
+	c.results[index] = result
+	c.errs[index] = err
+	if c.remaining.Add(-1) == 0 {
+		close(c.done)
+	}
+}
+
 // retainProgress resumes a bounded repair page only within the exact work
 // generation that proved it. Tail growth preserves progress; new gap evidence
 // or authority replacement wins. Completion still requires the full version.
 func (o *runtimeRepairOwner) retainProgress(key runtimeRepairKey, completed *runtimeRepairEntry, version uint64, next uint64) {
-	o.retainProgressAndCountFailures(key, completed, version, next, false)
+	o.retainOutcomeAndCountFailures(key, completed, version, repairAttemptOutcome{next: next})
 }
 
-func (o *runtimeRepairOwner) retainProgressAndCountFailures(key runtimeRepairKey, completed *runtimeRepairEntry, version uint64, next uint64, succeeded bool) uint8 {
+func (o *runtimeRepairOwner) retainOutcomeAndCountFailures(key runtimeRepairKey, completed *runtimeRepairEntry, version uint64, outcome repairAttemptOutcome) uint8 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	entry := o.pending[key]
@@ -1060,12 +1093,15 @@ func (o *runtimeRepairOwner) retainProgressAndCountFailures(key runtimeRepairKey
 		return 1
 	}
 	progressed := false
-	if entry.gapVersion <= version &&
-		next > entry.repair.needFrom && next <= entry.repair.manifest.LastOffset {
-		entry.repair.needFrom = next
+	if outcome.rewindTo > 0 && outcome.rewindTo < entry.repair.needFrom {
+		entry.repair.needFrom = outcome.rewindTo
+		progressed = true
+	} else if entry.gapVersion <= version &&
+		outcome.next > entry.repair.needFrom && outcome.next <= entry.repair.manifest.LastOffset {
+		entry.repair.needFrom = outcome.next
 		progressed = true
 	}
-	if succeeded || progressed {
+	if outcome.succeeded || progressed {
 		entry.consecutiveFailures = 0
 		return 0
 	}
@@ -1122,13 +1158,18 @@ func (o *runtimeRepairOwner) Close(ctx context.Context) error {
 }
 
 func (o *runtimeRepairOwner) repair(parent context.Context, repair followerRepair) (uint64, bool) {
+	out := o.repairOutcome(parent, repair)
+	return out.next, out.succeeded
+}
+
+func (o *runtimeRepairOwner) repairOutcome(parent context.Context, repair followerRepair) repairAttemptOutcome {
 	ctx, cancel := context.WithTimeout(parent, o.timeout)
 	defer cancel()
 	loaded, ok := o.waitForRepairFrontier(ctx, repair)
 	if !ok {
-		return repair.needFrom, false
+		return repairAttemptOutcome{next: repair.needFrom}
 	}
-	return o.repairFromFrontier(ctx, repair, loaded)
+	return o.repairFromFrontierOutcome(ctx, repair, loaded)
 }
 
 func (o *runtimeRepairOwner) waitForRepairFrontier(ctx context.Context, repair followerRepair) (LoadResult, bool) {
@@ -1161,12 +1202,17 @@ func (o *runtimeRepairOwner) waitForRepairFrontier(ctx context.Context, repair f
 }
 
 func (o *runtimeRepairOwner) repairFromFrontier(ctx context.Context, repair followerRepair, loaded LoadResult) (uint64, bool) {
+	out := o.repairFromFrontierOutcome(ctx, repair, loaded)
+	return out.next, out.succeeded
+}
+
+func (o *runtimeRepairOwner) repairFromFrontierOutcome(ctx context.Context, repair followerRepair, loaded LoadResult) repairAttemptOutcome {
 	from := repair.needFrom
 	state := loaded.State
 	previous := ch.EntryIdentity{}
 	if repair.needFrom > 1 {
 		if len(loaded.Entries) != 1 || !loaded.Entries[0].Present {
-			return from, false
+			return repairAttemptOutcome{next: from}
 		}
 		previous = loaded.Entries[0].Identity
 	}
@@ -1199,53 +1245,97 @@ func (o *runtimeRepairOwner) repairFromFrontier(ctx context.Context, repair foll
 			// resumeRepairAtVerifiedTail checks local.State != expected and would
 			// only waste a network Probe RPC before failing. Retry with a fresh Load.
 			if hasPage && errors.Is(page.Err, ch.ErrStaleMeta) {
-				return from, false
+				return repairAttemptOutcome{next: from}
 			}
-			return o.resumeRepairAtVerifiedTail(ctx, repair, state)
+			next, ok := o.resumeRepairAtVerifiedTail(ctx, repair, state)
+			return repairAttemptOutcome{next: next, succeeded: ok}
 		}
 		if page.State.LEO >= state.LEO && page.State.Committed >= state.Committed {
 			state = page.State
 		}
-		for _, proposal := range page.Proposals {
-			request := ReplicateRequest{
-				ChannelKey: repair.channelKey, ChannelID: repair.channelID,
-				Leader: repair.leader, Follower: repair.follower,
-				Manifest: proposal.Manifest, Records: proposal.Records,
-				Committed: minUint64(max(state.Committed, repair.committed), proposal.Manifest.LastOffset),
-				Writer:    repair.writer,
-			}
-			resultCh := make(chan ReplicateResult, 1)
-			errCh := make(chan error, 1)
-			if err := o.peers.submit(ctx, repair.follower, request, func(result ReplicateResult, err error) {
-				if err != nil {
-					errCh <- err
-					return
+		maxChunkItems := min(o.peers.cfg.MaxBatchItems, o.peers.cfg.MaxTargetQueuedItems)
+		if sa, ok := o.store.(*storeAdapter); ok && sa.cfg.MaxBatchItems > 0 && sa.cfg.MaxBatchItems < maxChunkItems {
+			maxChunkItems = sa.cfg.MaxBatchItems
+		}
+		if maxChunkItems < 1 {
+			maxChunkItems = 1
+		}
+		maxChunkBytes := min(o.peers.cfg.MaxBatchBytes, o.peers.cfg.MaxTargetQueuedBytes)
+		if sa, ok := o.store.(*storeAdapter); ok && sa.cfg.MaxBatchBytes > 0 && sa.cfg.MaxBatchBytes < maxChunkBytes {
+			maxChunkBytes = sa.cfg.MaxBatchBytes
+		}
+		committedCeiling := max(state.Committed, repair.committed)
+		requests := make([]ReplicateRequest, 0, min(len(page.Proposals), maxChunkItems))
+		for idx := 0; idx < len(page.Proposals); {
+			requests = requests[:0]
+			chunkBytes := 0
+			for j := idx; j < len(page.Proposals) && len(requests) < maxChunkItems; j++ {
+				proposal := page.Proposals[j]
+				req := ReplicateRequest{
+					ChannelKey: repair.channelKey, ChannelID: repair.channelID,
+					Leader: repair.leader, Follower: repair.follower,
+					Manifest: proposal.Manifest, Records: proposal.Records,
+					Committed: minUint64(committedCeiling, proposal.Manifest.LastOffset),
+					Writer:    repair.writer,
 				}
-				resultCh <- result
-			}); err != nil {
-				return from, false
+				reqBytes := estimateReplicateRequestBytes(req)
+				if len(requests) > 0 && chunkBytes+reqBytes > maxChunkBytes {
+					break
+				}
+				requests = append(requests, req)
+				chunkBytes += reqBytes
+			}
+			var collector *repairBatchCollector
+			submitted := false
+			for len(requests) > 0 {
+				collector = newRepairBatchCollector(len(requests))
+				err := o.peers.submitReplicateBatch(ctx, repair.follower, requests, collector)
+				if err == nil {
+					submitted = true
+					break
+				}
+				if errors.Is(err, ch.ErrBackpressured) && len(requests) > 1 {
+					requests = requests[:max(1, len(requests)/2)]
+					continue
+				}
+				return repairAttemptOutcome{next: from}
+			}
+			if !submitted {
+				return repairAttemptOutcome{next: from}
 			}
 			select {
 			case <-ctx.Done():
-				return from, false
-			case <-errCh:
-				return from, false
-			case result := <-resultCh:
-				if !result.Status.Durable() {
-					return from, false
+				return repairAttemptOutcome{next: from}
+			case <-collector.done:
+			}
+			if len(requests) > 1 && ctx.Err() == nil &&
+				(collector.errs[0] != nil || collector.results[0].Status == ReplicateOutcomeUnknown || collector.results[0].Status == ReplicateBackpressured) {
+				// A remote follower or store may enforce a tighter MaxBatchItems
+				// or MaxBatchBytes limit than this leader; halve the chunk size
+				// and retry in-place so heterogeneous limits still converge.
+				maxChunkItems = max(1, len(requests)/2)
+				continue
+			}
+			for i := range requests {
+				if collector.errs[i] != nil {
+					return repairAttemptOutcome{next: from}
 				}
+				result := collector.results[i]
+				if !result.Status.Durable() {
+					if i == 0 && result.Status == ReplicateNeedFrom && result.NeedFrom > 0 && result.NeedFrom < from {
+						return repairAttemptOutcome{next: from, rewindTo: result.NeedFrom}
+					}
+					return repairAttemptOutcome{next: from}
+				}
+				proposal := page.Proposals[idx+i]
+				o.recordProof(repair.channelKey, repairAuthorityID(repair), repair.follower, proposal.Manifest.LastOffset, requests[i].Committed)
+				from = proposal.Manifest.LastOffset + 1
 			}
-			o.recordProof(repair.channelKey, repairAuthorityID(repair), repair.follower, proposal.Manifest.LastOffset, request.Committed)
-			_, entries, ok := ch.SealProposalManifest(proposal.Manifest, proposal.Records)
-			if !ok || len(entries) == 0 {
-				return from, false
-			}
-			previous = entries[len(entries)-1]
-			from = proposal.Manifest.LastOffset + 1
+			idx += len(requests)
 		}
-		return from, from > through
+		return repairAttemptOutcome{next: from, succeeded: from > through}
 	}
-	return from, true
+	return repairAttemptOutcome{next: from, succeeded: true}
 }
 
 // resumeRepairAtVerifiedTail handles an unavailable original prefix without
