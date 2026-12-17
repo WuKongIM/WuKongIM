@@ -163,6 +163,9 @@ func (e *channelEntry) commitMQTTStorageCancellation(ctx context.Context, batch 
 	if err = ctxErr(ctx); err != nil {
 		return false, err
 	}
+	finishRetention := e.db.beginRetentionMutation()
+	defer finishRetention()
+	e.mqttStoragePrepAbsentGen.Store(0)
 	pending := &mqttStoragePendingRefund{db: e.db, key: e.key, id: e.id, manifest: manifest, nonce: nonce, bytes: n}
 	if err = batch.Commit(true); err != nil {
 		b.pendingRefund = pending
@@ -196,6 +199,9 @@ func (e *channelEntry) commitMQTTStoragePreparation(ctx context.Context, batch *
 	if err = ctxErr(ctx); err != nil {
 		return false, err
 	}
+	finishRetention := e.db.beginRetentionMutation()
+	defer finishRetention()
+	e.mqttStoragePrepAbsentGen.Store(0)
 	pending := &mqttStoragePendingRefund{db: e.db, key: e.key, id: e.id, manifest: manifest, nonce: nonce, bytes: n, preparation: true}
 	if n > 0 {
 		// gofail: var wkMQTTStoragePrepareBeforeCommit bool
@@ -289,6 +295,8 @@ func (e *Engine) retryMQTTStorageCancellation(ctx context.Context) error {
 	if err != nil {
 		return toChannelError(err)
 	}
+	finishRetention := entry.db.beginRetentionMutation()
+	entry.mqttStoragePrepAbsentGen.Store(0)
 	request := commit.Request{
 		Lane:      commit.Lane{Name: commitLaneFollowerApply, Priority: commit.PriorityNormal},
 		Partition: string(p.key) + ":mqtt_storage_cancel", Records: len(charges) + 1,
@@ -302,7 +310,10 @@ func (e *Engine) retryMQTTStorageCancellation(ctx context.Context) error {
 			defer b.observe()
 			return b.reconcileRefund()
 		},
-		Finalize: ownership.finalizeFn,
+		Finalize: func() {
+			finishRetention()
+			ownership.finalize()
+		},
 	}
 	return toChannelError(committer.Submit(ctx, request))
 }

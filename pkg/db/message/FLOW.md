@@ -129,7 +129,7 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
   A database-wide generation disables hits/fills during overlapping retention
   mutations, truncation, recovery replacement, discard and either backup import
   path, and invalidates before and after every attempted mutation. Ordinary
-  append does not invalidate unchanged retention state; cancellation, close and
+  append does not invalidate unchanged retention state; active/warm entries also retain generation-fenced MQTT activation/source/storage-prep absence witnesses (peeked without acquiring leases by `MQTTStorageProtectionByKey`, invalidated before any MQTT mutation); cancellation, close and
   durable decoding errors remain visible.
 - Close drains admitted operations/pins and closes the engine once; one lease cannot close another. Offline `HasMQTTState` skips ordinary keyspaces and detects replay/source/funding/Will evidence even without a catalog or Session.
 - Backup count and content come from one pinned view; restore is exact-retry

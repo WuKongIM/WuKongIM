@@ -21,10 +21,51 @@ func (s *ShardStore) ListMessageUpdateRetentionCandidates(ctx context.Context, a
 	if err := s.validate(); err != nil {
 		return nil, after, false, err
 	}
+	if err := s.shard.check(ctx); err != nil {
+		return nil, after, false, err
+	}
 	if limit < 1 || limit > 64 {
 		return nil, after, false, ErrInvalidArgument
 	}
 	hs := s.shard.hashSlot
+	var (
+		probeUnknown bool
+		genBefore    uint64
+	)
+	if s.shard.readSnapshot == nil && int(hs) < fastHashSlotCount {
+		raw := s.shard.db.msgUpdateSlotState[hs].Load()
+		switch raw & msgUpdateSlotStateMask {
+		case msgUpdateSlotStateClean:
+			return []MessageUpdate{}, after, true, nil
+		case msgUpdateSlotStateUnknown:
+			probeUnknown = true
+			genBefore = raw
+		}
+	}
+	snap, err := s.shard.db.engine.NewSnapshot()
+	if err != nil {
+		return nil, after, false, err
+	}
+	defer snap.Close()
+	if probeUnknown {
+		empty, probeErr := probeMessageUpdateHeadEmpty(snap, hs)
+		if probeErr != nil {
+			return nil, after, false, probeErr
+		}
+		if empty {
+			if s.shard.db.msgUpdateImportCount.Load() == 0 {
+				s.shard.db.msgUpdateSlotState[hs].CompareAndSwap(
+					genBefore,
+					(genBefore&^msgUpdateSlotStateMask)|msgUpdateSlotStateClean,
+				)
+			}
+			return []MessageUpdate{}, after, true, nil
+		}
+		s.shard.db.msgUpdateSlotState[hs].CompareAndSwap(
+			genBefore,
+			(genBefore&^msgUpdateSlotStateMask)|msgUpdateSlotStateDirty,
+		)
+	}
 	base := encodeIndexPrefix(hs, TableIDMessageUpdate, 4)
 	span := keycodec.NewPrefixSpan(base)
 	start := span.Start
@@ -37,11 +78,6 @@ func (s *ShardStore) ListMessageUpdateRetentionCandidates(ctx context.Context, a
 		}
 		start = append(key, 0)
 	}
-	snap, err := s.shard.db.engine.NewSnapshot()
-	if err != nil {
-		return nil, after, false, err
-	}
-	defer snap.Close()
 	iter, err := snap.NewIter(engine.Span{Start: start, End: span.End}, engine.IterOptions{})
 	if err != nil {
 		return nil, after, false, err

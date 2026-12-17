@@ -332,6 +332,10 @@ func (e *channelEntry) stageMQTTStorageConsumption(batch *engine.Batch, proposal
 	if e.db.mqttStorage == nil || len(proposals) == 0 {
 		return nil
 	}
+	generation, stable := e.db.retentionReadGeneration()
+	if stable && e.mqttStoragePrepAbsentGen.Load() == generation+1 {
+		return nil
+	}
 	keyScratch := borrowKeyScratch()
 	defer releaseKeyScratch(keyScratch)
 	key := e.appendKeyCache.appendSystemPrefix(keyScratch[:0], e.key, messageSystemIDMQTTStoragePreparation)
@@ -341,8 +345,16 @@ func (e *channelEntry) stageMQTTStorageConsumption(batch *engine.Batch, proposal
 		ticket, decErr = decodeMQTTStorageTicket(key, v)
 		return decErr
 	})
-	if err != nil || !found {
+	if err != nil {
 		return err
+	}
+	if !found {
+		if stable {
+			if current, idle := e.db.retentionReadGeneration(); idle && current == generation {
+				e.mqttStoragePrepAbsentGen.Store(generation + 1)
+			}
+		}
+		return nil
 	}
 	for _, p := range proposals {
 		if ticket.Phase == mqttStoragePrepared && ticket.Manifest == p.manifest {
@@ -381,6 +393,10 @@ func (db *MessageDB) mqttStorageProtection(ctx context.Context, key ChannelKey) 
 	if err := ctxErr(ctx); err != nil {
 		return false, err
 	}
+	generation, stable := db.retentionReadGeneration()
+	if stable && db.registry.isMQTTProtectionAbsent(key, generation) {
+		return false, nil
+	}
 	keyScratch := borrowKeyScratch()
 	sysPrefix := appendMessageTableKey(keyScratch[:0], key, keycodec.SpaceSystem)
 	prefixLen := len(sysPrefix)
@@ -398,6 +414,11 @@ func (db *MessageDB) mqttStorageProtection(ctx context.Context, key ChannelKey) 
 			return false, err
 		}
 		if !hasSource {
+			if stable {
+				if current, idle := db.retentionReadGeneration(); idle && current == generation {
+					db.registry.markMQTTProtectionAbsentIfTracked(key, generation)
+				}
+			}
 			return false, nil
 		}
 	} else {
@@ -422,6 +443,15 @@ func (s *ChannelStore) MQTTStorageProtection(ctx context.Context) (bool, error) 
 		return false, err
 	}
 	defer s.endUse()
+	if err := ctxErr(ctx); err != nil {
+		return false, toChannelError(err)
+	}
+	if generation, stable := s.log.db.retentionReadGeneration(); stable {
+		want := generation + 1
+		if s.log.channelEntry.mqttActivationAbsentGen.Load() == want && s.log.channelEntry.mqttSourceAbsentGen.Load() == want {
+			return false, nil
+		}
+	}
 	found, err := s.log.db.mqttStorageProtection(ctx, s.log.key)
 	return found, toChannelError(err)
 }

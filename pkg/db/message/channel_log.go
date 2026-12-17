@@ -41,6 +41,9 @@ type channelEntry struct {
 	// mqttSourceAbsentGen records retentionGeneration+1 when system ID 12
 	// (MQTT source) was proved absent, or 0 when unknown/present.
 	mqttSourceAbsentGen atomic.Uint64
+	// mqttStoragePrepAbsentGen records retentionGeneration+1 when system ID 18
+	// (MQTT storage preparation ticket) was proved absent, or 0 when unknown/present.
+	mqttStoragePrepAbsentGen atomic.Uint64
 	// ordinaryIndexProofEpoch stores the ordinaryIndexEpoch at which the
 	// durable SyncOnce sparse index was proven empty, or 0 when unproven/non-empty.
 	// Writers clear it to 0 before staging SyncOnce rows so concurrent readers

@@ -81,6 +81,11 @@ type DB struct {
 	disk *diskSlowRecorder
 	// syncEpoch advances on every synced commit to fence walFsyncCache reuse.
 	syncEpoch atomic.Uint64
+	// writeActive counts physical Batch.Commit executions currently in flight.
+	writeActive atomic.Int64
+	// writeEpoch advances before and after every physical Batch.Commit so
+	// quiescent multi-key readers can verify no write overlapped their read.
+	writeEpoch atomic.Uint64
 	// walFsyncCache avoids allocating Prometheus histogram bucket DTOs when
 	// MetricsSnapshot polls an idle or unchanged database shard.
 	walFsyncCache walFsyncSnapshotCache
@@ -166,6 +171,23 @@ func (e *DB) Close() error {
 // other engine methods, its caller owns the surrounding lifecycle fence.
 func (e *DB) IsClosed() bool {
 	return e == nil || e.pdb == nil
+}
+
+// QuiescentWriteEpoch returns the current physical write epoch when no
+// Batch.Commit is currently executing. Two matching quiescent samples prove
+// no physical write overlapped the interval between them.
+func (e *DB) QuiescentWriteEpoch() (uint64, bool) {
+	if e == nil || e.pdb == nil {
+		return 0, false
+	}
+	if e.writeActive.Load() != 0 {
+		return 0, false
+	}
+	epoch := e.writeEpoch.Load()
+	if e.writeActive.Load() != 0 {
+		return 0, false
+	}
+	return epoch, true
 }
 
 // Get returns a copied value for key.

@@ -40,6 +40,7 @@ type channelWarmState struct {
 	authorityPromise            authorityPromiseCache
 	mqttActivationAbsentGen     uint64
 	mqttSourceAbsentGen         uint64
+	mqttStoragePrepAbsentGen    uint64
 	ordinaryIndexProofEpoch     uint64
 	retentionRead               *retentionReadState
 }
@@ -231,6 +232,7 @@ func (r *channelRegistry) acquireEntryWithMode(db *MessageDB, key ChannelKey, id
 			entry.authorityPromise = warm.authorityPromise
 			entry.mqttActivationAbsentGen.Store(warm.mqttActivationAbsentGen)
 			entry.mqttSourceAbsentGen.Store(warm.mqttSourceAbsentGen)
+			entry.mqttStoragePrepAbsentGen.Store(warm.mqttStoragePrepAbsentGen)
 			entry.ordinaryIndexProofEpoch.Store(warm.ordinaryIndexProofEpoch)
 			entry.retentionRead.Store(warm.retentionRead)
 		}
@@ -274,6 +276,7 @@ func (r *channelRegistry) freeEntryLocked(entry *channelEntry) {
 	entry.authorityPromise = authorityPromiseCache{}
 	entry.mqttActivationAbsentGen.Store(0)
 	entry.mqttSourceAbsentGen.Store(0)
+	entry.mqttStoragePrepAbsentGen.Store(0)
 	entry.ordinaryIndexProofEpoch.Store(0)
 	entry.retentionRead.Store(nil)
 	entry.leo.Store(0)
@@ -417,6 +420,7 @@ func (r *channelRegistry) retainWarmLocked(entry *channelEntry) {
 		authorityPromise:            entry.authorityPromise,
 		mqttActivationAbsentGen:     entry.mqttActivationAbsentGen.Load(),
 		mqttSourceAbsentGen:         entry.mqttSourceAbsentGen.Load(),
+		mqttStoragePrepAbsentGen:    entry.mqttStoragePrepAbsentGen.Load(),
 		ordinaryIndexProofEpoch:     entry.ordinaryIndexProofEpoch.Load(),
 		retentionRead:               entry.retentionRead.Load(),
 	}
@@ -457,6 +461,48 @@ func (r *channelRegistry) invalidateWarm(key ChannelKey) {
 		return
 	}
 	r.removeWarmLocked(node)
+}
+
+// isMQTTProtectionAbsent reports whether key is currently tracked in the active
+// or warm registry with both MQTT activation (system ID 13) and MQTT source
+// (system ID 12) proved absent at generation without acquiring a lease.
+func (r *channelRegistry) isMQTTProtectionAbsent(key ChannelKey, generation uint64) bool {
+	if r == nil || key == "" {
+		return false
+	}
+	want := generation + 1
+	r.mu.Lock()
+	if entry := r.entries[key]; entry != nil {
+		absent := entry.mqttActivationAbsentGen.Load() == want && entry.mqttSourceAbsentGen.Load() == want
+		r.mu.Unlock()
+		return absent
+	}
+	if node := r.warmEntries[key]; node != nil {
+		absent := node.state.mqttActivationAbsentGen == want && node.state.mqttSourceAbsentGen == want
+		r.mu.Unlock()
+		return absent
+	}
+	r.mu.Unlock()
+	return false
+}
+
+// markMQTTProtectionAbsentIfTracked records activation and source absence for
+// an already-tracked active or warm channel without creating a new entry or
+// acquiring a lease.
+func (r *channelRegistry) markMQTTProtectionAbsentIfTracked(key ChannelKey, generation uint64) {
+	if r == nil || key == "" {
+		return
+	}
+	want := generation + 1
+	r.mu.Lock()
+	if entry := r.entries[key]; entry != nil {
+		entry.mqttActivationAbsentGen.Store(want)
+		entry.mqttSourceAbsentGen.Store(want)
+	} else if node := r.warmEntries[key]; node != nil {
+		node.state.mqttActivationAbsentGen = want
+		node.state.mqttSourceAbsentGen = want
+	}
+	r.mu.Unlock()
 }
 
 func (r *channelRegistry) beginClose() {
