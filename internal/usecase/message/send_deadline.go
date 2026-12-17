@@ -16,8 +16,8 @@ const (
 	sendDeadlineArming  uint32 = 1
 	sendDeadlineReady   uint32 = 2
 
-	maxSendDeadlineTimers   = 64
-	maxSendDeadlineContexts = 128
+	maxSendDeadlineTimers   = 512
+	maxSendDeadlineContexts = 1024
 )
 
 var closedSendDeadlineDone = func() chan struct{} {
@@ -219,6 +219,13 @@ func (c *sendDeadlineContext) Deadline() (time.Time, bool) {
 
 func (c *sendDeadlineContext) Value(key any) any {
 	return c.parent.Value(key)
+}
+
+// LocalTimerParent returns the parent context so composite multi-item router
+// contexts can deduplicate parent cancellation watches without materializing
+// Done() or preventing sendDeadlineContext recycling.
+func (c *sendDeadlineContext) LocalTimerParent() context.Context {
+	return c.parent
 }
 
 func (c *sendDeadlineContext) Err() error {

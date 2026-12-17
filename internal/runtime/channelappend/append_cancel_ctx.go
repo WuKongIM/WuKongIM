@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	maxCoalesceTimers    = 64
-	maxAppendCancelCtxs  = 64
+	maxCoalesceTimers    = 512
+	maxAppendCancelCtxs  = 512
 	appendCancelActive   = uint32(0)
 	appendCancelCanceled = uint32(1)
 	appendCancelUnarmed  = uint32(0)

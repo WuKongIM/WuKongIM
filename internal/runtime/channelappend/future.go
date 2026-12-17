@@ -174,7 +174,9 @@ func (f *Future) doneChan() <-chan struct{} {
 	return ch
 }
 
-// Wait blocks until the batch completes or the context expires.
+// Wait blocks until the batch completes or the context expires. When ctx
+// supports zero-allocation InstallLocalTimerNotify or InstallCancelNotify,
+// Wait avoids materializing a lazy ctx.Done() channel.
 func (f *Future) Wait(ctx context.Context) ([]SendBatchItemResult, error) {
 	if f == nil {
 		return nil, nil
@@ -182,8 +184,63 @@ func (f *Future) Wait(ctx context.Context) ([]SendBatchItemResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if f.closedAtomic.Load() {
+		return f.snapshot(), nil
+	}
+	waitCh := f.doneChan()
 	select {
-	case <-f.doneChan():
+	case <-waitCh:
+		return f.snapshot(), nil
+	default:
+	}
+	if ltn, ok := ctx.(futureLocalTimerCancelNotifier); ok {
+		w := acquireCancelNotifyWaiter()
+		parentDone, installed, alreadyDone := ltn.InstallLocalTimerNotify(w.wakeFn)
+		if alreadyDone {
+			releaseCancelNotifyWaiter(w)
+			return nil, ctx.Err()
+		}
+		if installed {
+			select {
+			case <-waitCh:
+				ltn.DetachLocalTimerNotify()
+				releaseCancelNotifyWaiter(w)
+				return f.snapshot(), nil
+			case <-w.ch:
+				ltn.DetachLocalTimerNotify()
+				releaseCancelNotifyWaiter(w)
+				return nil, ctx.Err()
+			case <-parentDone:
+				ltn.DetachLocalTimerNotify()
+				releaseCancelNotifyWaiter(w)
+				return nil, ctx.Err()
+			}
+		}
+		releaseCancelNotifyWaiter(w)
+	}
+	if cn, ok := ctx.(futureCancelNotifier); ok {
+		w := acquireCancelNotifyWaiter()
+		installed, alreadyDone := cn.InstallCancelNotify(w.wakeFn)
+		if alreadyDone {
+			releaseCancelNotifyWaiter(w)
+			return nil, ctx.Err()
+		}
+		if installed {
+			select {
+			case <-waitCh:
+				cn.DetachCancelNotify()
+				releaseCancelNotifyWaiter(w)
+				return f.snapshot(), nil
+			case <-w.ch:
+				cn.DetachCancelNotify()
+				releaseCancelNotifyWaiter(w)
+				return nil, ctx.Err()
+			}
+		}
+		releaseCancelNotifyWaiter(w)
+	}
+	select {
+	case <-waitCh:
 		return f.snapshot(), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()

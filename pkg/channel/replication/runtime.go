@@ -95,8 +95,9 @@ type Runtime struct {
 	log    *quorumLog
 	server *ExchangeServer
 
-	localPool *workqueue.BoundedBatchPool[localDurabilityItem]
-	peerPool  *workqueue.BoundedPool[func()]
+	localPool      *workqueue.BoundedBatchPool[localDurabilityItem]
+	localProbePool *workqueue.BoundedBatchPool[localRecoveryProbeItem]
+	peerPool       *workqueue.BoundedPool[func()]
 	// callbackPool owns terminal execution independently from peer network I/O.
 	callbackPool *workqueue.BoundedPool[func()]
 	repairs      *runtimeRepairOwner
@@ -318,7 +319,36 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	recovery := &batchingRecoveryProbeDispatcher{
 		local: cfg.LocalNode, ownerContext: ctx, localTimeout: cfg.LocalTimeout,
 		store: cfg.Store, peers: peers, executor: executor,
+		maxBatchBytes: cfg.BatchBytes, timers: localTimers,
 	}
+	localProbeWorkers := min(4, cfg.LocalWorkers)
+	localProbePool, err := workqueue.NewBoundedBatchPool(workqueue.BoundedBatchPoolConfig[localRecoveryProbeItem]{
+		Name: "channel_quorum_local_probe", Goroutines: cfg.Goroutines, Task: goruntimeregistry.TaskChannelQuorumOwner,
+		Workers: localProbeWorkers, QueueSize: cfg.QueueItems, ReleaseTimeout: cfg.CloseTimeout,
+		Policy: func(localRecoveryProbeItem) workqueue.BatchOptions {
+			return workqueue.BatchOptions{MaxItems: cfg.BatchItems, MaxWait: 50 * time.Microsecond}
+		},
+		CancelAcceptedOnClose: true,
+		CancelAccepted: func(item localRecoveryProbeItem, err error) {
+			if item.complete != nil {
+				item.complete(ProbeResult{}, err)
+			}
+		},
+		CancelRunningOnClose: true,
+		ReuseBatchSlice:      true,
+	}, recovery.runLocalRecoveryProbeBatch)
+	if err != nil {
+		cancel()
+		localTimers.close()
+		peers.closeTimers()
+		_ = localPool.Close(context.Background())
+		_ = repairs.Close(context.Background())
+		_ = callbackPool.Close(context.Background())
+		_ = peerPool.Close(context.Background())
+		return nil, err
+	}
+	recovery.localProbes = localProbePool
+	runtime.localProbePool = localProbePool
 	var funding storageFundingDispatcher
 	if port, ok := cfg.Store.(storageFundingStore); ok {
 		funding = &runtimeStorageFunding{store: port, peers: peers, timeout: cfg.RecoveryTimeout, repairs: repairs}
@@ -333,9 +363,10 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	})
 	if err != nil {
 		cancel()
+		_ = localProbePool.Close(context.Background())
+		_ = localPool.Close(context.Background())
 		localTimers.close()
 		peers.closeTimers()
-		_ = localPool.Close(context.Background())
 		_ = repairs.Close(context.Background())
 		_ = callbackPool.Close(context.Background())
 		_ = peerPool.Close(context.Background())
@@ -346,9 +377,10 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	})
 	if err != nil {
 		cancel()
+		_ = localProbePool.Close(context.Background())
+		_ = localPool.Close(context.Background())
 		localTimers.close()
 		peers.closeTimers()
-		_ = localPool.Close(context.Background())
 		_ = repairs.Close(context.Background())
 		_ = callbackPool.Close(context.Background())
 		_ = peerPool.Close(context.Background())
@@ -536,6 +568,9 @@ func (r *Runtime) cleanup() {
 		errs = append(errs, err)
 	}
 	if err := r.callbackPool.Close(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	if err := r.localProbePool.Close(ctx); err != nil {
 		errs = append(errs, err)
 	}
 	if err := r.localPool.Close(ctx); err != nil {

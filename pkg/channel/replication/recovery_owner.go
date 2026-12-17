@@ -6,6 +6,7 @@ import (
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
+	"github.com/WuKongIM/WuKongIM/pkg/workqueue"
 )
 
 // maxRecoveryProbeVoters is a defensive topology bound checked before any
@@ -90,19 +91,28 @@ type recoveryFetchQuery struct {
 	MaxBytes   int
 }
 
-// batchingRecoveryProbeDispatcher routes local reads through one bounded
-// executor and remote reads through the shared per-target peer owner.
+type localRecoveryProbeItem struct {
+	query    recoveryProbeQuery
+	complete func(ProbeResult, error)
+}
+
+// batchingRecoveryProbeDispatcher routes local recovery probes through a
+// dedicated bounded batch pool (falling back to executor when absent in unit
+// tests) and remote reads through the shared per-target peer owner.
 type batchingRecoveryProbeDispatcher struct {
-	local        ch.NodeID
-	ownerContext context.Context
-	localTimeout time.Duration
-	store        ReplicaStore
-	peers        *peerBatcher
-	executor     peerExecutor
+	local         ch.NodeID
+	ownerContext  context.Context
+	localTimeout  time.Duration
+	store         ReplicaStore
+	peers         *peerBatcher
+	executor      peerExecutor
+	localProbes   *workqueue.BoundedBatchPool[localRecoveryProbeItem]
+	maxBatchBytes int
+	timers        *ownerTimeoutPool
 }
 
 func (d *batchingRecoveryProbeDispatcher) submitRecoveryProbe(ctx context.Context, query recoveryProbeQuery, complete func(ProbeResult, error)) error {
-	if d == nil || ctx == nil || d.local == 0 || d.ownerContext == nil || d.localTimeout <= 0 || d.store == nil || d.executor == nil ||
+	if d == nil || ctx == nil || d.local == 0 || d.ownerContext == nil || d.localTimeout <= 0 || d.store == nil || (d.localProbes == nil && d.executor == nil) ||
 		complete == nil || query.ChannelKey == "" || query.ChannelID.ID == "" || query.Leader != d.local || query.Voter == 0 ||
 		len(query.Indexes) > maxRecoveryProbeIndexes || !validProbeIndexes(query.Indexes) {
 		return ch.ErrInvalidConfig
@@ -123,6 +133,12 @@ func (d *batchingRecoveryProbeDispatcher) submitRecoveryProbe(ctx context.Contex
 			Leader: query.Leader, Follower: query.Voter, Indexes: query.Indexes, Promise: query.Promise,
 		}
 		return d.peers.submitProbe(ctx, query.Voter, request, complete)
+	}
+	if d.localProbes != nil {
+		return d.localProbes.Submit(ctx, localRecoveryProbeItem{
+			query:    query,
+			complete: complete,
+		})
 	}
 	return d.executor.Submit(func() {
 		d.runLocalRecoveryProbe(query, complete)
@@ -158,6 +174,95 @@ func (d *batchingRecoveryProbeDispatcher) submitRecoveryFetch(ctx context.Contex
 	return d.executor.Submit(func() {
 		d.runLocalRecoveryFetch(request, complete)
 	})
+}
+
+func (d *batchingRecoveryProbeDispatcher) runLocalRecoveryProbeBatch(_ context.Context, items []localRecoveryProbeItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if d.maxBatchBytes <= 0 || len(items) == 1 {
+		d.executeLocalRecoveryProbeSubBatch(items)
+		return nil
+	}
+	start := 0
+	for start < len(items) {
+		end := start
+		batchBytes := 0
+		for end < len(items) {
+			itemBytes := estimateLocalLoadRequestBytes(items[end].query)
+			if end > start && (itemBytes > d.maxBatchBytes || batchBytes > d.maxBatchBytes-itemBytes) {
+				break
+			}
+			batchBytes += itemBytes
+			end++
+		}
+		d.executeLocalRecoveryProbeSubBatch(items[start:end])
+		start = end
+	}
+	return nil
+}
+
+func estimateLocalLoadRequestBytes(query recoveryProbeQuery) int {
+	return 64 + len(query.ChannelKey) + len(query.ChannelID.ID) + len(query.Indexes)*192
+}
+
+func (d *batchingRecoveryProbeDispatcher) executeLocalRecoveryProbeSubBatch(items []localRecoveryProbeItem) {
+	loaded, err := d.loadLocalRecoveryProbeBatch(items)
+	if err != nil || len(loaded.Items) != len(items) {
+		if err == nil {
+			err = errInvalidExchangeResult
+		}
+		for _, item := range items {
+			if item.complete != nil {
+				item.complete(ProbeResult{}, err)
+			}
+		}
+		return
+	}
+	for index, item := range items {
+		if item.complete == nil {
+			continue
+		}
+		if loaded.Items[index].Err != nil {
+			item.complete(ProbeResult{}, loaded.Items[index].Err)
+			continue
+		}
+		request := ProbeRequest{
+			ChannelKey: item.query.ChannelKey, ChannelID: item.query.ChannelID,
+			Leader: item.query.Leader, Follower: item.query.Voter, Indexes: item.query.Indexes,
+		}
+		result, ok := mapProbeResult(request, loaded.Items[index])
+		if !ok {
+			item.complete(ProbeResult{}, errInvalidExchangeResult)
+			continue
+		}
+		item.complete(result, nil)
+	}
+}
+
+func (d *batchingRecoveryProbeDispatcher) loadLocalRecoveryProbeBatch(items []localRecoveryProbeItem) (loaded LoadBatchResult, err error) {
+	defer func() {
+		if recover() != nil {
+			loaded = LoadBatchResult{}
+			err = errPeerExchangePanic
+		}
+	}()
+	requests := make([]LoadRequest, len(items))
+	for index, item := range items {
+		requests[index] = LoadRequest{
+			ChannelKey: item.query.ChannelKey, ChannelID: item.query.ChannelID,
+			ProbeIndexes: item.query.Indexes, Promise: item.query.Promise,
+		}
+	}
+	if d.timers != nil {
+		ownedCtx := d.timers.acquire(d.localTimeout)
+		loaded, err = d.store.Load(ownedCtx, LoadBatch{Items: requests})
+		ownedCtx.cancel()
+		return loaded, err
+	}
+	loadContext, cancel := context.WithTimeout(d.ownerContext, d.localTimeout)
+	defer cancel()
+	return d.store.Load(loadContext, LoadBatch{Items: requests})
 }
 
 func (d *batchingRecoveryProbeDispatcher) runLocalRecoveryProbe(query recoveryProbeQuery, complete func(ProbeResult, error)) {

@@ -82,7 +82,8 @@ func TestReadBarrierSynchronizedWaveOptContract(t *testing.T) {
 			wg           sync.WaitGroup
 			totalOps     atomic.Int64
 			errCh        = make(chan error, 32)
-			stopAt       = time.Now().Add(90 * time.Millisecond)
+			loopStarted  = time.Now()
+			stopAt       = loopStarted.Add(90 * time.Millisecond)
 			workerCounts = 12
 		)
 		for w := 0; w < workerCounts; w++ {
@@ -118,6 +119,7 @@ func TestReadBarrierSynchronizedWaveOptContract(t *testing.T) {
 			}(w)
 		}
 		wg.Wait()
+		elapsed := time.Since(loopStarted)
 		close(errCh)
 		for err := range errCh {
 			t.Fatalf("concurrent ReadBarrier(s) failed: %v", err)
@@ -144,11 +146,12 @@ func TestReadBarrierSynchronizedWaveOptContract(t *testing.T) {
 				multiSlotBatches++
 			}
 		}
-		// With a 6ms synchronized wave window over ~90ms, leader Transport.Send
-		// calls must remain bounded (~15-35 waves, not hundreds of 1-slot frames),
-		// and multi-slot batches must carry sibling slots together.
-		if len(recs) > 45 {
-			t.Fatalf("leader Transport.Send calls = %d for %d barrier ops (hbRounds=%d), expected synchronized cross-slot wave pacing <= 45", len(recs), ops, hbRounds)
+		// With a 6ms synchronized wave window (scaling with actual elapsed wall
+		// time on loaded CI runners), leader Transport.Send calls must remain
+		// bounded far below total barrier ops and carry sibling slots together.
+		maxSends := max(45, int(elapsed/(6*time.Millisecond))*2+25)
+		if len(recs) > maxSends || int64(len(recs))*3 >= ops {
+			t.Fatalf("leader Transport.Send calls = %d for %d barrier ops in %s (hbRounds=%d), expected synchronized cross-slot wave pacing <= %d and < ops/3", len(recs), ops, elapsed, hbRounds, maxSends)
 		}
 		if multiSlotBatches == 0 {
 			t.Fatalf("multiSlotBatches = 0 out of %d sends for %d ops, expected cross-slot heartbeat batching", len(recs), ops)
