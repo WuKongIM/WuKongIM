@@ -143,7 +143,7 @@ func commitSingleAuthorityPromise(ctx context.Context, owner *Engine, entry *cha
 	}
 	if committer != nil {
 		request := commit.Request{
-			Lane:      commit.Lane{Name: "authority_promise", Priority: commit.PriorityHigh},
+			Lane:      commit.Lane{Name: commitLaneReplicaForeground, Priority: commit.PriorityHigh},
 			Partition: string(entry.key) + ":authority_promise",
 			Records:   1,
 			Build: func(batch *engine.Batch) error {
@@ -192,7 +192,7 @@ func commitAuthorityPromises(ctx context.Context, owner *Engine, db *MessageDB, 
 	}
 	if committer != nil {
 		request := commit.Request{
-			Lane:      commit.Lane{Name: "authority_promise", Priority: commit.PriorityHigh},
+			Lane:      commit.Lane{Name: commitLaneReplicaForeground, Priority: commit.PriorityHigh},
 			Partition: string(entries[0].key) + ":authority_promise",
 			Records:   len(entries),
 			Build: func(batch *engine.Batch) error {

@@ -17,6 +17,7 @@ import (
 type promiseCheckpointCommitObserver struct {
 	mu       sync.Mutex
 	batches  []CommitCoordinatorBatchEvent
+	lanes    map[string]int
 	requests atomic.Int64
 }
 
@@ -27,6 +28,28 @@ func (o *promiseCheckpointCommitObserver) ObserveCommitCoordinatorBatch(event Co
 	o.batches = append(o.batches, event)
 	o.mu.Unlock()
 	o.requests.Add(int64(event.Requests))
+}
+
+func (o *promiseCheckpointCommitObserver) ObserveCommitCoordinatorRequest(event CommitCoordinatorRequestEvent) {
+	o.mu.Lock()
+	if o.lanes == nil {
+		o.lanes = make(map[string]int)
+	}
+	o.lanes[event.Lane]++
+	o.mu.Unlock()
+}
+
+func (o *promiseCheckpointCommitObserver) assertClosedLanes(t *testing.T) {
+	t.Helper()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for lane := range o.lanes {
+		switch lane {
+		case commitLaneLeaderAppend, commitLaneReplicaForeground, commitLaneReplicaTrailing, commitLaneFollowerApply, commitLaneMessageAppend:
+		default:
+			t.Fatalf("unexpected non-canonical commit lane %q (breaks storage-metrics-summary.awk closed lane accounting)", lane)
+		}
+	}
 }
 
 func (o *promiseCheckpointCommitObserver) snapshot() []CommitCoordinatorBatchEvent {
@@ -40,6 +63,7 @@ func (o *promiseCheckpointCommitObserver) snapshot() []CommitCoordinatorBatchEve
 func (o *promiseCheckpointCommitObserver) reset() {
 	o.mu.Lock()
 	o.batches = nil
+	clear(o.lanes)
 	o.mu.Unlock()
 	o.requests.Store(0)
 }
@@ -102,6 +126,7 @@ func TestPromiseAndCheckpointCommitterCoalescingOptContract(t *testing.T) {
 		}
 
 		batches := obs.snapshot()
+		obs.assertClosedLanes(t)
 		require.NotEmpty(t, batches, "PromiseAuthority must route through Engine.committer")
 		require.Equal(t, int64(n), obs.requests.Load(), "every fresh PromiseAuthority must be observed by Engine.committer")
 		require.LessOrEqual(t, len(batches), 4, "concurrent PromiseAuthority calls must coalesce in Engine.committer (got %d batches)", len(batches))
@@ -185,6 +210,7 @@ func TestPromiseAndCheckpointCommitterCoalescingOptContract(t *testing.T) {
 		require.NoError(t, errs[2])
 
 		batches := obs.snapshot()
+		obs.assertClosedLanes(t)
 		require.Len(t, batches, 1, "PromiseAuthorityBatch must route through Engine.committer as one logical request")
 		require.Equal(t, int64(1), obs.requests.Load())
 
@@ -246,6 +272,7 @@ func TestPromiseAndCheckpointCommitterCoalescingOptContract(t *testing.T) {
 		}
 
 		batches := obs.snapshot()
+		obs.assertClosedLanes(t)
 		require.NotEmpty(t, batches, "StoreCheckpointHWMonotonic must route through Engine.committer")
 		require.Equal(t, int64(n), obs.requests.Load())
 		require.LessOrEqual(t, len(batches), 4, "concurrent StoreCheckpointHWMonotonic calls must coalesce (got %d batches)", len(batches))
