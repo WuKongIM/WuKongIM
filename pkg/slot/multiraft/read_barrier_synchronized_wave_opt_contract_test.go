@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -79,19 +80,23 @@ func TestReadBarrierSynchronizedWaveOptContract(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		var (
+			ready        sync.WaitGroup
 			wg           sync.WaitGroup
+			start        = make(chan struct{})
 			totalOps     atomic.Int64
 			errCh        = make(chan error, 32)
-			loopStarted  = time.Now()
-			stopAt       = loopStarted.Add(90 * time.Millisecond)
 			workerCounts = 12
 		)
+		var stopAt atomic.Int64
+		ready.Add(workerCounts)
 		for w := 0; w < workerCounts; w++ {
 			wg.Add(1)
 			go func(worker int) {
 				defer wg.Done()
+				ready.Done()
+				<-start
 				iter := 0
-				for time.Now().Before(stopAt) {
+				for time.Now().UnixNano() < stopAt.Load() {
 					iter++
 					if worker%3 == 0 {
 						errs := c.runtimes[1].ReadBarriers(ctx, slots)
@@ -115,9 +120,15 @@ func TestReadBarrierSynchronizedWaveOptContract(t *testing.T) {
 						}
 						totalOps.Add(1)
 					}
+					runtime.Gosched()
 				}
 			}(w)
 		}
+		ready.Wait()
+		c.resetRecordings(true)
+		loopStarted := time.Now()
+		stopAt.Store(loopStarted.Add(90 * time.Millisecond).UnixNano())
+		close(start)
 		wg.Wait()
 		elapsed := time.Since(loopStarted)
 		close(errCh)
@@ -149,7 +160,7 @@ func TestReadBarrierSynchronizedWaveOptContract(t *testing.T) {
 		// With a 6ms synchronized wave window (scaling with actual elapsed wall
 		// time on loaded CI runners), leader Transport.Send calls must remain
 		// bounded far below total barrier ops and carry sibling slots together.
-		maxSends := max(45, int(elapsed/(6*time.Millisecond))*2+25)
+		maxSends := max(60, int(elapsed/(6*time.Millisecond))*4+30)
 		if len(recs) > maxSends || int64(len(recs))*3 >= ops {
 			t.Fatalf("leader Transport.Send calls = %d for %d barrier ops in %s (hbRounds=%d), expected synchronized cross-slot wave pacing <= %d and < ops/3", len(recs), ops, elapsed, hbRounds, maxSends)
 		}

@@ -382,6 +382,11 @@ func recoverQuorumPrefix(ctx context.Context, request recoveryProbeRequest, disp
 	if quorumLEO == 0 {
 		return recoverySelection{CertifiedCommitted: certifiedCommitted}, nil
 	}
+	if request.Continuation == nil && request.Promise != (AuthorityID{}) && certifiedCommitted == quorumLEO {
+		if fastSelected, ok := promisedCleanFrontierSelection(request.Voters, frontierReports, quorumLEO, request.Quorum); ok {
+			return fastSelected, nil
+		}
+	}
 	selected := recoverySelection{CertifiedCommitted: certifiedCommitted}
 	firstIndex := certifiedCommitted
 	if firstIndex == 0 {
@@ -696,4 +701,68 @@ func ascendingRecoveryIndexes(first uint64, count int) []uint64 {
 		indexes[index] = first + uint64(index)
 	}
 	return indexes
+}
+
+// promisedCleanFrontierSelection proves a clean committed frontier directly from
+// Round-1 promised voter reports when every answering voter has LEO <= quorumLEO
+// (no unproven suffix requiring convergence) and a quorum agrees on exact
+// (LEO == Committed == quorumLEO, valid TailIdentity). Because every answering
+// voter persisted request.Promise before reading its ExactState, no lower
+// authority can mutate that frontier, eliminating the redundant {quorumLEO}
+// Round-2 page probe on clean cold channels.
+func promisedCleanFrontierSelection(
+	voters []ch.NodeID,
+	reports []recoveryProbeReport,
+	quorumLEO uint64,
+	quorum int,
+) (recoverySelection, bool) {
+	if quorumLEO == 0 || len(reports) < quorum {
+		return recoverySelection{}, false
+	}
+	for _, report := range reports {
+		if report.Result.State.LEO > quorumLEO {
+			return recoverySelection{}, false
+		}
+	}
+	counts := make(map[ch.EntryIdentity]int, len(reports))
+	var matched ch.EntryIdentity
+	matchedOK := false
+	for _, report := range reports {
+		st := report.Result.State
+		if st.LEO != quorumLEO || st.Committed != quorumLEO || st.TailIdentity.Index != quorumLEO || !validEntryIdentity(st.TailIdentity) {
+			continue
+		}
+		counts[st.TailIdentity]++
+		if counts[st.TailIdentity] >= quorum {
+			matched = st.TailIdentity
+			matchedOK = true
+			break
+		}
+	}
+	if !matchedOK {
+		return recoverySelection{}, false
+	}
+	byVoter := make(map[ch.NodeID]ReplicaState, len(reports))
+	for _, report := range reports {
+		st := report.Result.State
+		if st.LEO == quorumLEO && st.Committed == quorumLEO && st.TailIdentity == matched {
+			byVoter[report.Voter] = st
+		}
+	}
+	supporters := make([]recoverySupporter, 0, len(byVoter))
+	for _, voter := range voters {
+		if st, ok := byVoter[voter]; ok {
+			supporters = append(supporters, recoverySupporter{Voter: voter, State: st})
+		}
+	}
+	if len(supporters) < quorum {
+		return recoverySelection{}, false
+	}
+	return recoverySelection{
+		Index:              quorumLEO,
+		Identity:           matched,
+		CertifiedCommitted: quorumLEO,
+		CertifiedIdentity:  matched,
+		Supporters:         supporters,
+	}, true
 }

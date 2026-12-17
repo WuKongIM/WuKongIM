@@ -204,4 +204,40 @@ func TestAdapterDecodeEncryptedSendAllocationBudgets(t *testing.T) {
 	if badKeyAllocs != 0 {
 		t.Fatalf("invalid MsgKey rejection DecodeInto allocs = %.1f/op, want 0", badKeyAllocs)
 	}
+
+	// Verify 4 KiB and 8 KiB encrypted SEND payloads also hit fused slabs (<= 2 allocs/op).
+	for _, sz := range []int{300, 1100, 4096, 8192} {
+		plainLarge := bytes.Repeat([]byte("L"), sz)
+		encLarge, err := wkprotoenc.EncryptPayloadWithCrypto(plainLarge, sessionCrypto)
+		if err != nil {
+			t.Fatalf("EncryptPayloadWithCrypto(%d) error = %v", sz, err)
+		}
+		largePkt := &frame.SendPacket{
+			ClientSeq:   uint64(20 + sz),
+			ClientMsgNo: "cmn-alloc-large",
+			ChannelID:   "g-alloc-0001",
+			ChannelType: frame.ChannelTypeGroup,
+			Payload:     encLarge,
+		}
+		largePkt.MsgKey, err = wkprotoenc.SendMsgKeyWithCrypto(largePkt, sessionCrypto)
+		if err != nil {
+			t.Fatalf("SendMsgKeyWithCrypto(%d) error = %v", sz, err)
+		}
+		largeWire, err := wireCodec.EncodeFrame(largePkt, uint8(frame.LatestVersion))
+		if err != nil {
+			t.Fatalf("EncodeFrame(%d) error = %v", sz, err)
+		}
+		if _, _, err := adapter.DecodeInto(encSess, largeWire, dst[:0]); err != nil {
+			t.Fatalf("warmup DecodeInto(%d) error = %v", sz, err)
+		}
+		largeAllocs := testing.AllocsPerRun(200, func() {
+			frames, consumed, err := adapter.DecodeInto(encSess, largeWire, dst[:0])
+			if err != nil || consumed != len(largeWire) || len(frames) != 1 {
+				t.Fatalf("unexpected DecodeInto(%d): frames=%d consumed=%d err=%v", sz, len(frames), consumed, err)
+			}
+		})
+		if largeAllocs > 2 {
+			t.Fatalf("encrypted %dB SEND DecodeInto allocs = %.1f/op, want <= 2", sz, largeAllocs)
+		}
+	}
 }
