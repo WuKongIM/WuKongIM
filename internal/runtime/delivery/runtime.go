@@ -46,6 +46,7 @@ type planProcessScratch struct {
 	results        []TargetPresenceResult
 	presenceRoutes []onlinedelivery.Route
 	ownerRoutes    []onlinedelivery.Route
+	owners         []ownerRouteBucket
 	offlineUIDs    []string
 }
 
@@ -76,6 +77,12 @@ func putPlanProcessScratch(s *planProcessScratch) {
 	} else {
 		clear(s.ownerRoutes[:cap(s.ownerRoutes)])
 		s.ownerRoutes = s.ownerRoutes[:0]
+	}
+	if cap(s.owners) > maxPooledPlanResults {
+		s.owners = nil
+	} else {
+		clear(s.owners[:cap(s.owners)])
+		s.owners = s.owners[:0]
 	}
 	if cap(s.offlineUIDs) > maxPooledPlanResults {
 		s.offlineUIDs = nil
@@ -903,7 +910,12 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	if ownerOverflow != nil {
 		multiOwners = overflowOwners
 	} else {
-		multiOwners = make([]ownerRouteBucket, inlineOwnerCount)
+		if cap(planScratch.owners) >= inlineOwnerCount {
+			multiOwners = planScratch.owners[:inlineOwnerCount]
+		} else {
+			multiOwners = make([]ownerRouteBucket, inlineOwnerCount)
+			planScratch.owners = multiOwners
+		}
 		copy(multiOwners, inlineOwners[:inlineOwnerCount])
 	}
 	var routeBacking []onlinedelivery.Route
@@ -963,26 +975,67 @@ func (r *Runtime) runMultiOwnerBatches(
 	routeBacking []onlinedelivery.Route,
 	firstErr error,
 ) error {
-	var failureStack [inlineOwnerBuckets]PlanFailureSample
-	var ownerFailures []PlanFailureSample
-	if len(owners) <= len(failureStack) {
-		ownerFailures = failureStack[:len(owners)]
-	} else {
-		ownerFailures = make([]PlanFailureSample, len(owners))
+	count := len(owners)
+	if count == 0 {
+		return firstErr
 	}
-	runOwner := func(index int) {
-		bucket := owners[index]
-		routes := routeBacking[bucket.offset : bucket.offset+bucket.count]
-		if sample := r.runOwnerBatches(ctx, plan, resolved, bucket.nodeID, routes); sample.Err != nil {
-			ownerFailures[index] = sample
+	if r.ownerConcurrency <= 1 || count == 1 {
+		for index := range owners {
+			bucket := owners[index]
+			routes := routeBacking[bucket.offset : bucket.offset+bucket.count]
+			if sample := r.runOwnerBatches(ctx, plan, resolved, bucket.nodeID, routes); sample.Err != nil && firstErr == nil {
+				firstErr = &planFailureError{sample: sample}
+			}
+		}
+		return firstErr
+	}
+	d := boundedRunDispatchPool.Get().(*boundedRunDispatch)
+	d.next.Store(0)
+	d.count = count
+	d.run = nil
+	d.rt = r
+	d.ctx = ctx
+	d.plan = plan
+	d.resolved = resolved
+	d.owners = owners
+	d.routeBacking = routeBacking
+	if count <= len(d.failureStack) {
+		clear(d.failureStack[:count])
+		d.ownerFailures = d.failureStack[:count]
+	} else {
+		d.ownerFailures = make([]PlanFailureSample, count)
+	}
+	concurrency := r.ownerConcurrency
+	if concurrency > count {
+		concurrency = count
+	}
+	panicked := true
+	d.wg.Add(concurrency - 1)
+	defer func() {
+		d.wg.Wait()
+		if !panicked {
+			d.clearMultiOwnerState()
+			boundedRunDispatchPool.Put(d)
+		}
+	}()
+	if pool := r.ownerPushHelpers.Load(); pool != nil {
+		for i := 1; i < concurrency; i++ {
+			pool.dispatch(d)
+		}
+	} else {
+		for i := 1; i < concurrency; i++ {
+			goruntimeregistry.SafeGo(r.goroutines, goruntimeregistry.TaskOnlineDeliveryOwnerPush, d.workerFn)
 		}
 	}
-	r.runBoundedOwnerPushes(len(owners), r.ownerConcurrency, runOwner)
-	for _, sample := range ownerFailures {
+	d.runLoop()
+	d.wg.Wait()
+	for _, sample := range d.ownerFailures {
 		if sample.Err != nil && firstErr == nil {
 			firstErr = &planFailureError{sample: sample}
+			break
 		}
 	}
+	panicked = false
 	return firstErr
 }
 

@@ -1081,35 +1081,46 @@ func (r *Runtime) registerReadWaveSlot(g *slot, now time.Time, waveLen int) {
 }
 
 // shouldHoldReadWave reports whether g's parked nextReadWave should wait for
-// the Runtime's open synchronized cross-Slot wave deadline instead of emitting
-// an isolated single-Slot ReadIndex round immediately upon prior round confirm.
+// the Runtime's open or phase-locked synchronized cross-Slot wave deadline
+// instead of emitting an isolated single-Slot ReadIndex round immediately.
 func (r *Runtime) shouldHoldReadWave(g *slot, waveLen int, parkedSince time.Time) bool {
 	if r == nil || g == nil || waveLen >= readBarrierWaveFlushThreshold {
 		return false
 	}
 	now := time.Now()
+	wake := false
+	held := false
 	r.readWaveMu.Lock()
-	defer r.readWaveMu.Unlock()
-	if r.readWaveWindow <= 0 || r.readWaveClosed || !r.readWaveArmed || r.readWaveFlushEarly {
-		return false
-	}
-	if !now.Before(r.readWaveDeadline) {
-		return false
-	}
-	if !parkedSince.IsZero() && now.Sub(parkedSince) >= r.readWaveWindow {
-		return false
-	}
-	found := false
-	for _, existing := range r.readWaveSlots {
-		if existing == g {
-			found = true
-			break
+	if r.readWaveWindow > 0 && !r.readWaveClosed &&
+		(parkedSince.IsZero() || now.Sub(parkedSince) < r.readWaveWindow) {
+		if r.readWaveArmed {
+			if !r.readWaveFlushEarly && now.Before(r.readWaveDeadline) {
+				held = true
+			}
+		} else if r.readWaveLastCoalesced && now.Before(r.readWaveNextEligibleAt) {
+			r.readWaveArmed = true
+			r.readWaveDeadline = r.readWaveNextEligibleAt
+			wake = true
+			held = true
+		}
+		if held {
+			found := false
+			for _, existing := range r.readWaveSlots {
+				if existing == g {
+					found = true
+					break
+				}
+			}
+			if !found {
+				r.readWaveSlots = append(r.readWaveSlots, g)
+			}
 		}
 	}
-	if !found {
-		r.readWaveSlots = append(r.readWaveSlots, g)
+	r.readWaveMu.Unlock()
+	if wake {
+		r.signalReadWaveWake()
 	}
-	return true
+	return held
 }
 
 func (r *Runtime) readWaveTimerState() (armed, flushEarly bool, deadline time.Time) {
@@ -1421,6 +1432,26 @@ func (g *slot) flushNextReadWaveIfIdle() bool {
 	g.issueReadBarrierWave(wave)
 	g.returnNextReadWave(wave)
 	return true
+}
+
+// flushNextReadWaveForTick rescues parked next-wave callers on periodic ticks
+// when a prior heartbeat may have dropped or no synchronized cross-Slot wave
+// holds them, without shattering an active, non-stalled synchronized wave.
+func (g *slot) flushNextReadWaveForTick() bool {
+	g.mu.Lock()
+	if len(g.nextReadWave) == 0 {
+		g.mu.Unlock()
+		return false
+	}
+	waveLen := len(g.nextReadWave)
+	parkedSince := g.nextReadWaveSince
+	unconfirmed := g.unconfirmedReadRounds
+	g.mu.Unlock()
+	if g.runtime != nil && (unconfirmed == 0 || !parkedSince.IsZero()) &&
+		g.runtime.shouldHoldReadWave(g, waveLen, parkedSince) {
+		return false
+	}
+	return g.flushNextReadWave()
 }
 
 // flushNextReadWave unconditionally pops and issues any parked next-wave

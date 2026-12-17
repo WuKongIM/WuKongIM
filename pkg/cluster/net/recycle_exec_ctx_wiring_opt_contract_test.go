@@ -16,6 +16,7 @@ func TestTransportServerRecycleExecContextPolicyContract(t *testing.T) {
 		MsgSlotRaft,
 		MsgSlotRaftBatch,
 		RPCControlRaft,
+		RPCChannelAuthoritySend,
 		RPCChannelQuorumExchange,
 		RPCNodeSendPermissions,
 		RPCNodeMessageUpdates,
@@ -38,7 +39,6 @@ func TestTransportServerRecycleExecContextPolicyContract(t *testing.T) {
 	}
 
 	conservative := []uint8{
-		RPCChannelAuthoritySend,
 		RPCChannelAppend,
 		RPCChannelAppendBatch,
 		RPCSlotForwardPropose,

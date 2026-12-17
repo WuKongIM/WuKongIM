@@ -1,10 +1,12 @@
 package delivery
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/WuKongIM/WuKongIM/internal/contracts/onlinedelivery"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 )
 
@@ -19,6 +21,17 @@ type boundedRunDispatch struct {
 	run      func(int)
 	wg       sync.WaitGroup
 	workerFn func()
+
+	// Optional zero-closure multi-owner batch state used by Runtime.runMultiOwnerBatches
+	// when run == nil and rt != nil. All fields are cleared before returning to the pool.
+	rt            *Runtime
+	ctx           context.Context
+	plan          onlinedelivery.RecipientDeliveryPlan
+	resolved      []TargetPresenceResult
+	owners        []ownerRouteBucket
+	routeBacking  []onlinedelivery.Route
+	failureStack  [inlineOwnerBuckets]PlanFailureSample
+	ownerFailures []PlanFailureSample
 }
 
 var boundedRunDispatchPool = sync.Pool{
@@ -30,13 +43,46 @@ var boundedRunDispatchPool = sync.Pool{
 }
 
 func (d *boundedRunDispatch) runLoop() {
+	if d.run != nil {
+		for {
+			index := int(d.next.Add(1) - 1)
+			if index >= d.count {
+				return
+			}
+			d.run(index)
+		}
+	}
+	rt := d.rt
+	ctx := d.ctx
+	plan := d.plan
+	resolved := d.resolved
+	owners := d.owners
+	routeBacking := d.routeBacking
+	ownerFailures := d.ownerFailures
 	for {
 		index := int(d.next.Add(1) - 1)
 		if index >= d.count {
 			return
 		}
-		d.run(index)
+		bucket := owners[index]
+		routes := routeBacking[bucket.offset : bucket.offset+bucket.count]
+		if sample := rt.runOwnerBatches(ctx, plan, resolved, bucket.nodeID, routes); sample.Err != nil {
+			ownerFailures[index] = sample
+		}
 	}
+}
+
+func (d *boundedRunDispatch) clearMultiOwnerState() {
+	clear(d.failureStack[:])
+	d.ownerFailures = nil
+	d.rt = nil
+	d.ctx = nil
+	d.plan = onlinedelivery.RecipientDeliveryPlan{}
+	d.resolved = nil
+	d.owners = nil
+	d.routeBacking = nil
+	d.run = nil
+	d.count = 0
 }
 
 func (d *boundedRunDispatch) runWorker() {
