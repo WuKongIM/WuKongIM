@@ -293,8 +293,8 @@ export function WorkqueuesPage() {
           className="rounded-lg border border-border bg-card p-3"
           data-testid="workqueues-query-toolbar"
         >
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-            <div className="self-end">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(14rem,1.45fr)_minmax(6rem,0.65fr)_minmax(10rem,1fr)_auto_auto]">
+            <div className="min-w-0 self-end">
               <MonitorNodeSelector
                 allNodesLabelId="workqueues.controls.allNodes"
                 labelId="workqueues.controls.node"

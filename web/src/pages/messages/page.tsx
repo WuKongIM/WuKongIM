@@ -450,7 +450,7 @@ export function MessagesPage() {
           className="grid gap-3 md:grid-cols-2 xl:grid-cols-[minmax(0,1.2fr)_10rem_10rem_minmax(0,1fr)_auto] xl:items-end"
           data-testid="messages-query-toolbar"
         >
-          <label className="relative grid gap-2 text-sm text-foreground">
+          <label className="relative grid min-w-0 gap-2 text-sm text-foreground">
             <span>{intl.formatMessage({ id: "messages.form.channelId" })}</span>
             <input
               aria-autocomplete="list"
@@ -458,7 +458,7 @@ export function MessagesPage() {
               aria-expanded={channelSuggestionsOpen && query.channelId.trim() !== ""}
               aria-label={intl.formatMessage({ id: "messages.form.channelId" })}
               autoComplete="off"
-              className="min-h-10 rounded-md border border-input bg-background px-3 py-2 text-sm"
+              className="min-h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm"
               onChange={(event) => {
                 setQuery((current) => ({ ...current, channelId: event.target.value }))
               }}
@@ -526,11 +526,11 @@ export function MessagesPage() {
               </div>
             ) : null}
           </label>
-          <label className="grid gap-2 text-sm text-foreground">
+          <label className="grid min-w-0 gap-2 text-sm text-foreground">
             <span>{intl.formatMessage({ id: "messages.form.channelType" })}</span>
             <input
               aria-label={intl.formatMessage({ id: "messages.form.channelType" })}
-              className="min-h-10 rounded-md border border-input bg-background px-3 py-2 text-sm"
+              className="min-h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm"
               onChange={(event) => {
                 setQuery((current) => ({ ...current, channelType: event.target.value }))
               }}
@@ -538,11 +538,11 @@ export function MessagesPage() {
               value={query.channelType}
             />
           </label>
-          <label className="grid gap-2 text-sm text-foreground">
+          <label className="grid min-w-0 gap-2 text-sm text-foreground">
             <span>{intl.formatMessage({ id: "messages.form.messageId" })}</span>
             <input
               aria-label={intl.formatMessage({ id: "messages.form.messageId" })}
-              className="min-h-10 rounded-md border border-input bg-background px-3 py-2 text-sm"
+              className="min-h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm"
               onChange={(event) => {
                 setQuery((current) => ({ ...current, messageId: event.target.value }))
               }}
@@ -552,11 +552,11 @@ export function MessagesPage() {
               value={query.messageId}
             />
           </label>
-          <label className="grid gap-2 text-sm text-foreground">
+          <label className="grid min-w-0 gap-2 text-sm text-foreground">
             <span>{intl.formatMessage({ id: "messages.form.clientMsgNo" })}</span>
             <input
               aria-label={intl.formatMessage({ id: "messages.form.clientMsgNo" })}
-              className="min-h-10 rounded-md border border-input bg-background px-3 py-2 text-sm"
+              className="min-h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm"
               onChange={(event) => {
                 setQuery((current) => ({ ...current, clientMsgNo: event.target.value }))
               }}

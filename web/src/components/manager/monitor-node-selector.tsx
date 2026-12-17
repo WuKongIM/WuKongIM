@@ -30,11 +30,11 @@ export function MonitorNodeSelector({ nodes, selectedNodeId, labelId, allNodesLa
   const label = intl.formatMessage({ id: labelId })
 
   return (
-    <label className="flex h-8 items-center gap-2 rounded-lg border border-border bg-background px-2 text-xs font-medium text-muted-foreground">
-      <span>{label}</span>
+    <label className="flex h-8 min-w-0 items-center gap-2 rounded-lg border border-border bg-background px-2 text-xs font-medium text-muted-foreground">
+      <span className="shrink-0">{label}</span>
       <select
         aria-label={label}
-        className="h-6 min-w-32 bg-transparent text-xs font-medium text-foreground outline-none"
+        className="h-6 min-w-0 flex-1 bg-transparent text-xs font-medium text-foreground outline-none"
         onChange={(event) => {
           const nextNodeId = Number(event.currentTarget.value)
           onNodeChange(Number.isInteger(nextNodeId) && nextNodeId > 0 ? nextNodeId : null)

@@ -1,18 +1,38 @@
 import { DEFAULT_LOCALE, LOCALE_STORAGE_KEY } from "@/i18n/constants"
 import type { AppLocale } from "@/i18n/types"
 
-export function normalizeLocale(input: string | null | undefined): AppLocale {
-  const value = (input ?? "").toLowerCase()
+const VALID_TAG_RE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/
 
-  if (value.startsWith("zh")) {
+export function matchSupportedLocale(input: string | null | undefined): AppLocale | null {
+  const cleaned = (input ?? "").trim().toLowerCase().replace(/_/g, "-")
+  if (!cleaned || !VALID_TAG_RE.test(cleaned)) {
+    return null
+  }
+  const parts = cleaned.split("-")
+  const primary = parts[0]
+
+  if (primary === "zh") {
+    if (
+      parts.includes("hant") ||
+      parts.includes("tw") ||
+      parts.includes("hk") ||
+      parts.includes("mo")
+    ) {
+      return "zh-TW"
+    }
     return "zh-CN"
   }
+  if (primary === "en") return "en"
+  if (primary === "ja") return "ja"
+  if (primary === "ko") return "ko"
+  if (primary === "es") return "es"
+  if (primary === "pt") return "pt-BR"
+  if (primary === "ru") return "ru"
+  return null
+}
 
-  if (value.startsWith("en")) {
-    return "en"
-  }
-
-  return DEFAULT_LOCALE
+export function normalizeLocale(input: string | null | undefined): AppLocale {
+  return matchSupportedLocale(input) ?? DEFAULT_LOCALE
 }
 
 export function detectInitialLocale(): AppLocale {
@@ -20,10 +40,32 @@ export function detectInitialLocale(): AppLocale {
     return DEFAULT_LOCALE
   }
 
+  const urlLang = new URLSearchParams(window.location.search).get("lang")
+  const matchedUrl = matchSupportedLocale(urlLang)
+  if (matchedUrl) {
+    try {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, matchedUrl)
+    } catch {
+      // Ignore restricted storage environments.
+    }
+    return matchedUrl
+  }
+
   const storedLocale = window.localStorage.getItem(LOCALE_STORAGE_KEY)
   if (storedLocale) {
     return normalizeLocale(storedLocale)
   }
 
-  return normalizeLocale(window.navigator.language)
+  const browserLanguages = [
+    ...(window.navigator.languages ?? []),
+    window.navigator.language ?? "",
+  ]
+  for (const tag of browserLanguages) {
+    const matched = matchSupportedLocale(tag)
+    if (matched) {
+      return matched
+    }
+  }
+
+  return DEFAULT_LOCALE
 }

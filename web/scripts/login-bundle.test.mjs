@@ -103,13 +103,21 @@ test("keeps authenticated route modules out of the login entry bundle", async ()
   expect(initialGzipBytes).toBeLessThanOrEqual(initialGzipBudgetBytes)
 })
 
-// Both message catalogs once shipped in the login bundle, so every new page's
-// text grew it. Each catalog must stay a lazy chunk loaded per active locale.
-test("loads locale message catalogs lazily instead of in the login entry bundle", () => {
+// Message catalogs once shipped in the login bundle, so every new page's text
+// grew it. Each of the 8 locale catalogs must stay a separate static JSON asset
+// fetched lazily per active locale, never inlined into the login entry bundle.
+test("loads locale message catalogs lazily instead of in the login entry bundle", async () => {
   const entryId = Object.entries(manifest).find(([, candidate]) => candidate.isEntry)?.[0]
   const initialFiles = collectStaticFiles(manifest, entryId)
-  for (const catalog of ["src/i18n/messages/en.ts", "src/i18n/messages/zh-CN.ts"]) {
-    expect(manifest[catalog]?.isDynamicEntry, catalog).toBe(true)
+  const expectedLocales = ["en", "zh-CN", "zh-TW", "ja", "ko", "es", "pt-BR", "ru"]
+  for (const locale of expectedLocales) {
+    const catalog = `src/i18n/messages/${locale}.json`
+    expect(manifest[catalog]?.file, catalog).toMatch(/^assets\/.*\.json$/)
     expect(initialFiles.has(manifest[catalog].file), catalog).toBe(false)
   }
+  let initialText = ""
+  for (const file of initialFiles) {
+    initialText += await readFile(path.join(outputDir, file), "utf8")
+  }
+  expect(initialText).not.toContain("nodeConfig.group.webhookBeforeSend")
 })

@@ -47,7 +47,7 @@ export function NotFoundPage() {
           {intl.formatMessage({ id: "route.notFound.description" })}
         </p>
         <Button asChild className="mt-6">
-          <Link to={defaultAppPath}>{intl.formatMessage({ id: "route.notFound.return" })}</Link>
+          <Link className="text-primary-foreground!" to={defaultAppPath}>{intl.formatMessage({ id: "route.notFound.return" })}</Link>
         </Button>
       </div>
     </PageContainer>

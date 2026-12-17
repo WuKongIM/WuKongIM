@@ -170,7 +170,7 @@ test("switches the login page copy without navigating away", async () => {
 
   expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument()
 
-  await user.click(screen.getByRole("button", { name: "中文" }))
+  await user.selectOptions(screen.getByRole("combobox", { name: "Language switcher" }), "zh-CN")
 
   expect(screen.getByRole("heading", { name: "登录" })).toBeInTheDocument()
   expect(localStorage.getItem("wukongim_manager_locale")).toBe("zh-CN")
@@ -229,7 +229,7 @@ test("shows configured guest credentials and translates the hint", async () => {
   expect(within(hint).getByText("custom<&>password")).toBeInTheDocument()
   expect(screen.getByLabelText("Username")).toHaveValue("")
   expect(screen.getByLabelText("Password")).toHaveValue("")
-  await user.click(screen.getByRole("button", { name: "中文" }))
+  await user.selectOptions(screen.getByRole("combobox", { name: "Language switcher" }), "zh-CN")
   expect(screen.getByRole("complementary", { name: "访客账号" })).toBeInTheDocument()
 })
 

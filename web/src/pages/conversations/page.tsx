@@ -188,36 +188,36 @@ export function ConversationsPage() {
           data-testid="conversations-query-toolbar"
           onSubmit={submitSearch}
         >
-          <label className="grid gap-2 text-sm text-foreground">
+          <label className="grid min-w-0 gap-2 text-sm text-foreground">
             <span>{intl.formatMessage({ id: "conversations.form.uid" })}</span>
             <input
-              className="h-9 rounded-md border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring"
+              className="h-9 w-full min-w-0 rounded-md border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring"
               onChange={(event) => setQuery((current) => ({ ...current, uid: event.target.value }))}
               placeholder={intl.formatMessage({ id: "conversations.form.uidPlaceholder" })}
               value={query.uid}
             />
           </label>
-          <label className="grid gap-2 text-sm text-foreground">
+          <label className="grid min-w-0 gap-2 text-sm text-foreground">
             <span>{intl.formatMessage({ id: "conversations.form.limit" })}</span>
             <input
               aria-label={intl.formatMessage({ id: "conversations.form.limit" })}
-              className="h-9 rounded-md border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring"
+              className="h-9 w-full min-w-0 rounded-md border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring"
               onChange={(event) => setQuery((current) => ({ ...current, limit: event.target.value }))}
               type="number"
               value={query.limit}
             />
           </label>
-          <label className="grid gap-2 text-sm text-foreground">
+          <label className="grid min-w-0 gap-2 text-sm text-foreground">
             <span>{intl.formatMessage({ id: "conversations.form.msgCount" })}</span>
             <input
               aria-label={intl.formatMessage({ id: "conversations.form.msgCount" })}
-              className="h-9 rounded-md border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring"
+              className="h-9 w-full min-w-0 rounded-md border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring"
               onChange={(event) => setQuery((current) => ({ ...current, msgCount: event.target.value }))}
               type="number"
               value={query.msgCount}
             />
           </label>
-          <label className="flex h-9 items-center gap-2 text-sm text-foreground md:mb-0">
+          <label className="flex h-9 items-center gap-2 whitespace-nowrap text-sm text-foreground md:mb-0">
             <input
               checked={query.onlyUnread}
               onChange={(event) => setQuery((current) => ({ ...current, onlyUnread: event.target.checked }))}

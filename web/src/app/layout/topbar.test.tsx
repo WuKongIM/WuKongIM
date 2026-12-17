@@ -125,7 +125,7 @@ test("switches topbar actions and sections to Chinese", async () => {
   )
 
   const banner = await screen.findByRole("banner")
-  await user.click(await within(banner).findByRole("button", { name: "中文" }))
+  await user.selectOptions(await within(banner).findByRole("combobox", { name: "Language switcher" }), "zh-CN")
 
   expect(within(banner).getByRole("link", { name: "集群运维" })).toHaveAttribute("aria-current", "page")
   expect(within(banner).getByRole("group", { name: "主题切换" })).toBeInTheDocument()

@@ -29,6 +29,12 @@ export function I18nProvider({ children }: PropsWithChildren) {
   const current = getLoadedMessages(locale)
   const shown = current ? { locale, messages: current } : fallback
 
+  const activeLocale = shown?.locale ?? locale
+
+  useEffect(() => {
+    document.documentElement.lang = activeLocale
+  }, [activeLocale])
+
   useEffect(() => {
     if (getLoadedMessages(locale)) {
       return
