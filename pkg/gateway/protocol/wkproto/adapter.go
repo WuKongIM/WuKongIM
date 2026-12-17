@@ -1,6 +1,7 @@
 package wkproto
 
 import (
+	"encoding/base64"
 	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/protocol"
@@ -126,25 +127,44 @@ func (a *Adapter) DecodeInto(sess session.Session, in []byte, dst []frame.Frame)
 		)
 		if !encryptedSession {
 			f, n, err = a.codec.DecodeFrameDetached(in[consumed:], version)
+			if err != nil {
+				return nil, 0, err
+			}
+			if f == nil || n == 0 {
+				break
+			}
+		} else if raw, rawLen, matched, rawErr := a.codec.DecodeSendRaw(in[consumed:], version); matched {
+			if rawErr != nil {
+				return nil, 0, rawErr
+			}
+			if rawLen == 0 {
+				break
+			}
+			send, decErr := decodeEncryptedRawSendForSession(sess, &raw)
+			if decErr != nil {
+				return nil, 0, decErr
+			}
+			f = send
+			n = rawLen
 		} else {
 			f, n, err = a.codec.DecodeFrame(in[consumed:], version)
-		}
-		if err != nil {
-			return nil, 0, err
-		}
-		if f == nil || n == 0 {
-			break
-		}
-		if send, ok := f.(*frame.SendPacket); ok && encryptedSession {
-			decrypted := false
-			if !send.Setting.IsSet(frame.SettingNoEncrypt) {
-				if err := decryptSendPacketForSession(sess, send); err != nil {
-					return nil, 0, err
-				}
-				decrypted = true
+			if err != nil {
+				return nil, 0, err
 			}
-			if !decrypted {
-				detachSendPayload(send)
+			if f == nil || n == 0 {
+				break
+			}
+			if send, ok := f.(*frame.SendPacket); ok {
+				decrypted := false
+				if !send.Setting.IsSet(frame.SettingNoEncrypt) {
+					if err := decryptSendPacketForSession(sess, send); err != nil {
+						return nil, 0, err
+					}
+					decrypted = true
+				}
+				if !decrypted {
+					detachSendPayload(send)
+				}
 			}
 		}
 		frames = append(frames, f)
@@ -260,6 +280,42 @@ func sealRecvPacketForSession(sess session.Session, recv *frame.RecvPacket) (*fr
 		return nil, wkprotoenc.ErrMissingSessionKey
 	}
 	return wkprotoenc.SealRecvPacket(recv, keys)
+}
+
+func decodeEncryptedRawSendForSession(sess session.Session, raw *codec.RawSendFrame) (*frame.SendPacket, error) {
+	if raw.Setting.IsSet(frame.SettingNoEncrypt) {
+		return raw.MaterializeDetached(), nil
+	}
+	sessionCrypto, ok := wkprotoenc.SessionCryptoFromSession(sess)
+	if !ok {
+		keys, hasKeys := wkprotoenc.SessionKeysFromSession(sess)
+		if !hasKeys {
+			return nil, wkprotoenc.ErrMissingSessionKey
+		}
+		var err error
+		sessionCrypto, err = wkprotoenc.NewSessionCrypto(keys)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := wkprotoenc.ValidateRawSendWithCrypto(
+		raw.ClientSeq,
+		raw.ClientMsgNoRaw,
+		raw.ChannelIDRaw,
+		raw.ChannelType,
+		raw.PayloadRaw,
+		raw.MsgKeyRaw,
+		sessionCrypto,
+	); err != nil {
+		return nil, err
+	}
+	pkt, slabBuf := codec.AllocSendPacketSlab(base64.StdEncoding.DecodedLen(len(raw.PayloadRaw)))
+	plain, err := wkprotoenc.DecryptPayloadWithCryptoInto(slabBuf, raw.PayloadRaw, sessionCrypto)
+	if err != nil {
+		return nil, err
+	}
+	raw.PopulateSendPacket(pkt, plain)
+	return pkt, nil
 }
 
 func decryptSendPacketForSession(sess session.Session, send *frame.SendPacket) error {

@@ -2,6 +2,7 @@
 package wkprotoenc
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -200,10 +201,24 @@ func DecryptPayload(payload []byte, keys SessionKeys) ([]byte, error) {
 
 // DecryptPayloadWithCrypto decrypts a payload using cached session AES state.
 func DecryptPayloadWithCrypto(payload []byte, sessionCrypto *SessionCrypto) ([]byte, error) {
+	return DecryptPayloadWithCryptoInto(nil, payload, sessionCrypto)
+}
+
+// DecryptPayloadWithCryptoInto base64-decodes and AES-CBC decrypts payload into
+// dst when cap(dst) fits base64.StdEncoding.DecodedLen(len(payload)), avoiding
+// a separate allocation when callers supply a sized slab.
+func DecryptPayloadWithCryptoInto(dst []byte, payload []byte, sessionCrypto *SessionCrypto) ([]byte, error) {
 	if sessionCrypto == nil || sessionCrypto.block == nil {
 		return nil, ErrMissingSessionKey
 	}
-	decoded := make([]byte, base64.StdEncoding.DecodedLen(len(payload)))
+	maxDecoded := base64.StdEncoding.DecodedLen(len(payload))
+	var decoded []byte
+	callerOwned := cap(dst) >= maxDecoded && maxDecoded > 0
+	if callerOwned {
+		decoded = dst[:maxDecoded]
+	} else {
+		decoded = make([]byte, maxDecoded)
+	}
 	n, err := base64.StdEncoding.Decode(decoded, payload)
 	if err != nil {
 		return nil, err
@@ -220,10 +235,10 @@ func DecryptPayloadWithCrypto(payload []byte, sessionCrypto *SessionCrypto) ([]b
 	if len(plain) == 0 {
 		return nil, nil
 	}
-	// Standard base64 + PKCS7 produces at most 18 trailing pad bytes beyond plain.
-	// Return a capacity-capped view directly instead of allocating a duplicate copy,
-	// cloning only if unusual whitespace inflated decoded beyond a tight bound.
-	if cap(decoded)-len(plain) <= 64 {
+	// When caller supplied dst, return a capacity-capped view directly inside dst.
+	// Standard base64 + PKCS7 produces at most 18 trailing pad bytes beyond plain;
+	// clone internal allocations only if unusual whitespace inflated decoded.
+	if callerOwned || cap(decoded)-len(plain) <= 64 {
 		return plain[:len(plain):len(plain)], nil
 	}
 	out := make([]byte, len(plain))
@@ -301,6 +316,38 @@ func ValidateSendPacketWithCrypto(packet *frame.SendPacket, sessionCrypto *Sessi
 		return err
 	}
 	if packet.MsgKey != string(expectedHex[:]) {
+		return ErrMsgKeyMismatch
+	}
+	return nil
+}
+
+// ValidateRawSendWithCrypto validates a SEND packet verification key directly
+// against raw wire byte slices using cached session crypto without allocating
+// intermediate strings or a SendPacket struct.
+func ValidateRawSendWithCrypto(clientSeq uint64, clientMsgNo, channelID []byte, channelType uint8, payload, msgKey []byte, sessionCrypto *SessionCrypto) error {
+	if sessionCrypto == nil || sessionCrypto.block == nil {
+		return ErrMissingSessionKey
+	}
+	if len(msgKey) != md5.Size*2 {
+		return ErrMsgKeyMismatch
+	}
+	signCap := len(clientMsgNo) + len(channelID) + len(payload) + 32
+	entry, scratch := getMsgKeyScratch(signCap)
+	buf := scratch[:0]
+	buf = strconv.AppendUint(buf, clientSeq, 10)
+	buf = append(buf, clientMsgNo...)
+	buf = append(buf, channelID...)
+	buf = strconv.AppendInt(buf, int64(channelType), 10)
+	buf = append(buf, payload...)
+	if entry != nil {
+		entry.buf = buf
+	}
+	expectedHex, err := msgKeyHexWithCrypto(buf, sessionCrypto)
+	putMsgKeyScratch(entry, len(buf))
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(msgKey, expectedHex[:]) {
 		return ErrMsgKeyMismatch
 	}
 	return nil

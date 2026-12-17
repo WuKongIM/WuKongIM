@@ -3,12 +3,14 @@
 package wkproto_test
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/WuKongIM/WuKongIM/pkg/gateway"
 	adapterpkg "github.com/WuKongIM/WuKongIM/pkg/gateway/protocol/wkproto"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/session"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/testkit"
+	"github.com/WuKongIM/WuKongIM/pkg/protocol/codec"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/wkprotoenc"
 )
@@ -99,5 +101,107 @@ func TestAdapterEncodeOwnedAllocationBudgets(t *testing.T) {
 	})
 	if encRecvAllocs != 0 {
 		t.Fatalf("encrypted RecvPacket EncodeOwned allocs = %.1f/op, want 0", encRecvAllocs)
+	}
+}
+
+func TestAdapterDecodeEncryptedSendAllocationBudgets(t *testing.T) {
+	adapter := adapterpkg.New()
+	wireCodec := codec.New()
+
+	keys := wkprotoenc.SessionKeys{
+		AESKey: []byte("1234567890abcdef"),
+		AESIV:  []byte("abcdef1234567890"),
+	}
+	sessionCrypto, err := wkprotoenc.NewSessionCrypto(keys)
+	if err != nil {
+		t.Fatalf("NewSessionCrypto() error = %v", err)
+	}
+	encSess := testkit.NewProtocolSession()
+	encSess.SetValue(gateway.SessionValueProtocolVersion, uint8(frame.LatestVersion))
+	encSess.SetValue(gateway.SessionValueEncryptionEnabled, true)
+	encSess.SetValue(gateway.SessionValueAESKey, keys.AESKey)
+	encSess.SetValue(gateway.SessionValueAESIV, keys.AESIV)
+	encSess.SetValue(gateway.SessionValueCrypto, sessionCrypto)
+
+	plain600 := bytes.Repeat([]byte("a"), 600)
+	encPayload, err := wkprotoenc.EncryptPayloadWithCrypto(plain600, sessionCrypto)
+	if err != nil {
+		t.Fatalf("EncryptPayloadWithCrypto() error = %v", err)
+	}
+	sendPkt := &frame.SendPacket{
+		ClientSeq:   11,
+		ClientMsgNo: "cmn-alloc-0001",
+		ChannelID:   "g-alloc-0001",
+		ChannelType: frame.ChannelTypeGroup,
+		Payload:     encPayload,
+	}
+	msgKey, err := wkprotoenc.SendMsgKeyWithCrypto(sendPkt, sessionCrypto)
+	if err != nil {
+		t.Fatalf("SendMsgKeyWithCrypto() error = %v", err)
+	}
+	sendPkt.MsgKey = msgKey
+	encSendWire, err := wireCodec.EncodeFrame(sendPkt, uint8(frame.LatestVersion))
+	if err != nil {
+		t.Fatalf("EncodeFrame(enc SEND) error = %v", err)
+	}
+
+	noEncPkt := &frame.SendPacket{
+		Setting:     frame.SettingNoEncrypt,
+		ClientSeq:   12,
+		ClientMsgNo: "cmn-alloc-0002",
+		ChannelID:   "g-alloc-0001",
+		ChannelType: frame.ChannelTypeGroup,
+		Payload:     plain600,
+	}
+	noEncWire, err := wireCodec.EncodeFrame(noEncPkt, uint8(frame.LatestVersion))
+	if err != nil {
+		t.Fatalf("EncodeFrame(no-enc SEND) error = %v", err)
+	}
+
+	badKeyPkt := *sendPkt
+	badKeyPkt.MsgKey = "00000000000000000000000000000000"
+	badKeyWire, err := wireCodec.EncodeFrame(&badKeyPkt, uint8(frame.LatestVersion))
+	if err != nil {
+		t.Fatalf("EncodeFrame(bad MsgKey) error = %v", err)
+	}
+
+	dst := make([]frame.Frame, 0, 4)
+
+	// Warm up scratch pools.
+	if _, _, err := adapter.DecodeInto(encSess, encSendWire, dst[:0]); err != nil {
+		t.Fatalf("warmup DecodeInto(enc SEND) error = %v", err)
+	}
+	if _, _, err := adapter.DecodeInto(encSess, noEncWire, dst[:0]); err != nil {
+		t.Fatalf("warmup DecodeInto(no-enc SEND) error = %v", err)
+	}
+
+	encSendAllocs := testing.AllocsPerRun(200, func() {
+		frames, consumed, err := adapter.DecodeInto(encSess, encSendWire, dst[:0])
+		if err != nil || consumed != len(encSendWire) || len(frames) != 1 {
+			t.Fatalf("unexpected DecodeInto(enc SEND): frames=%d consumed=%d err=%v", len(frames), consumed, err)
+		}
+	})
+	if encSendAllocs > 2 {
+		t.Fatalf("encrypted SEND DecodeInto allocs = %.1f/op, want <= 2 (fused SendPacket+Payload + packed strings)", encSendAllocs)
+	}
+
+	noEncAllocs := testing.AllocsPerRun(200, func() {
+		frames, consumed, err := adapter.DecodeInto(encSess, noEncWire, dst[:0])
+		if err != nil || consumed != len(noEncWire) || len(frames) != 1 {
+			t.Fatalf("unexpected DecodeInto(no-enc SEND): frames=%d consumed=%d err=%v", len(frames), consumed, err)
+		}
+	})
+	if noEncAllocs > 2 {
+		t.Fatalf("SettingNoEncrypt SEND DecodeInto allocs = %.1f/op, want <= 2", noEncAllocs)
+	}
+
+	badKeyAllocs := testing.AllocsPerRun(200, func() {
+		_, _, err := adapter.DecodeInto(encSess, badKeyWire, dst[:0])
+		if err == nil {
+			t.Fatal("expected MsgKey mismatch error")
+		}
+	})
+	if badKeyAllocs != 0 {
+		t.Fatalf("invalid MsgKey rejection DecodeInto allocs = %.1f/op, want 0", badKeyAllocs)
 	}
 }

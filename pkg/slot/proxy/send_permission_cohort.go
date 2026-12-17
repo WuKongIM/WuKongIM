@@ -23,6 +23,7 @@ const (
 	// SEND callers carry their own deadline, which always wins when earlier.
 	sendPermissionCohortMaxExecution = 30 * time.Second
 	maxPooledPermissionResultCap     = 8
+	maxPooledPermissionResultSlices  = 512
 
 	cohortExecActive   uint32 = 0
 	cohortExecCanceled uint32 = 1
@@ -344,18 +345,24 @@ func (m *sendPermissionCohortMember) signalDone() {
 
 // clonePermissionReadsInto copies reads into dst while detaching all non-empty
 const (
-	sendPermStringInternSlots    = 8192
+	sendPermStringInternSets     = 16384
+	sendPermStringInternWays     = 4
 	sendPermStringInternMaxBytes = 96
 )
 
+type sendPermInternSet struct {
+	ways   [sendPermStringInternWays]atomic.Pointer[string]
+	seen   [sendPermStringInternWays]atomic.Uint64
+	victim atomic.Uint32
+}
+
 // sendPermStringInternTable caches detached immutable UID/ChannelID strings
-// for shared send-permission cohorts using 2-hit admission so warm SEND
-// lookups avoid per-call arena copies while never pinning oversized caller
-// buffers or letting one-shot identities evict hot entries.
-var (
-	sendPermStringInternTable [sendPermStringInternSlots]atomic.Pointer[string]
-	sendPermStringLastHash    [sendPermStringInternSlots]atomic.Uint64
-)
+// for shared send-permission cohorts using 4-way set-associative 2-hit
+// admission (65,536 bounded slots across 16,384 sets) so high-cardinality warm
+// SEND lookups avoid per-call arena copies and hash-bucket ping-pong while
+// never pinning oversized caller buffers or letting one-shot identities evict
+// hot entries.
+var sendPermStringInternTable [sendPermStringInternSets]sendPermInternSet
 
 func internPermissionReadString(s string) (string, bool) {
 	if len(s) == 0 || len(s) > sendPermStringInternMaxBytes {
@@ -366,16 +373,53 @@ func internPermissionReadString(s string) (string, bool) {
 		h ^= uint64(s[i])
 		h *= 1099511628211
 	}
-	idx := h & (sendPermStringInternSlots - 1)
-	slot := &sendPermStringInternTable[idx]
-	if p := slot.Load(); p != nil && *p == s {
-		return *p, true
+	// Avalanche low bits so sequential ASCII suffixes distribute evenly across sets.
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	if h == 0 {
+		h = 1
 	}
-	if sendPermStringLastHash[idx].Swap(h) != h {
+	set := &sendPermStringInternTable[h&(sendPermStringInternSets-1)]
+	emptyWay := -1
+	for i := 0; i < sendPermStringInternWays; i++ {
+		p := set.ways[i].Load()
+		if p == nil {
+			if emptyWay < 0 {
+				emptyWay = i
+			}
+			continue
+		}
+		if *p == s {
+			return *p, true
+		}
+	}
+	seenHit := false
+	emptySeen := -1
+	for i := 0; i < sendPermStringInternWays; i++ {
+		v := set.seen[i].Load()
+		if v == h {
+			seenHit = true
+			break
+		}
+		if v == 0 && emptySeen < 0 {
+			emptySeen = i
+		}
+	}
+	if !seenHit {
+		slot := emptySeen
+		if slot < 0 {
+			slot = int(set.victim.Add(1) & (sendPermStringInternWays - 1))
+		}
+		set.seen[slot].Store(h)
 		return "", false
 	}
 	detached := strings.Clone(s)
-	slot.Store(&detached)
+	way := emptyWay
+	if way < 0 {
+		way = int(set.victim.Add(1) & (sendPermStringInternWays - 1))
+	}
+	set.ways[way].Store(&detached)
 	return detached, true
 }
 
@@ -1135,7 +1179,7 @@ func (s *Store) releasePermissionResultSlice(sl []PermissionMetadataReadResult) 
 	full := sl[:cap(sl)]
 	clear(full)
 	s.permissionCohortMu.Lock()
-	if !s.permissionCohortClosed && len(s.permissionResultSlices) < sendPermissionCohortMaxActive {
+	if !s.permissionCohortClosed && len(s.permissionResultSlices) < maxPooledPermissionResultSlices {
 		s.permissionResultSlices = append(s.permissionResultSlices, full[:0])
 	}
 	s.permissionCohortMu.Unlock()

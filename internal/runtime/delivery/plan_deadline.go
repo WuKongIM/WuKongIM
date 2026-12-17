@@ -16,8 +16,8 @@ const (
 	planDeadlineArming  uint32 = 1
 	planDeadlineReady   uint32 = 2
 
-	maxPlanDeadlineTimers = 64
-	maxPlanDeadlineCtxs   = 64
+	maxPlanDeadlineTimers = 512
+	maxPlanDeadlineCtxs   = 512
 )
 
 var closedPlanDeadlineDone = func() chan struct{} {

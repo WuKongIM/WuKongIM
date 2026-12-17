@@ -223,6 +223,37 @@ func (l *WKProto) DecodeSendackInto(dst *frame.SendackPacket, data []byte, versi
 	return msgLen, true, nil
 }
 
+// DecodeSendRaw decodes a leading SEND frame into a stack-allocated RawSendFrame
+// borrowing byte slices directly from data with zero heap allocations. Callers
+// can validate MsgKey before allocating and materialize a fused SendPacket plus
+// decrypted/detached payload in one combined slab. When data does not start with
+// a SEND frame, matched=false is returned.
+func (l *WKProto) DecodeSendRaw(data []byte, version uint8) (RawSendFrame, int, bool, error) {
+	if len(data) == 0 || frame.FrameType(data[0]>>4) != frame.SEND {
+		return RawSendFrame{}, 0, false, nil
+	}
+	framer, remainingLengthLength, err := l.decodeFramer(data)
+	if err != nil {
+		return RawSendFrame{}, 0, true, nil
+	}
+	if framer.GetFrameType() != frame.SEND {
+		return RawSendFrame{}, 0, true, nil
+	}
+	if framer.RemainingLength > MaxRemaingLength {
+		return RawSendFrame{}, 0, true, fmt.Errorf("消息超出最大限制[%d]！", MaxRemaingLength)
+	}
+	msgLen := int(framer.RemainingLength) + 1 + remainingLengthLength
+	if len(data) < msgLen {
+		return RawSendFrame{}, 0, true, nil
+	}
+	body := data[1+remainingLengthLength : msgLen]
+	raw, err := parseRawSendFramer(framer, body, version)
+	if err != nil {
+		return RawSendFrame{}, 0, true, errors.Wrap(err, fmt.Sprintf("解码包[%s]失败！", frame.SEND))
+	}
+	return raw, msgLen, true, nil
+}
+
 // EncodeFrame encodes a WKProto frame into an exact-sized newly allocated byte slice.
 func (l *WKProto) EncodeFrame(f frame.Frame, version uint8) ([]byte, error) {
 	return l.EncodeFrameInto(nil, f, version)

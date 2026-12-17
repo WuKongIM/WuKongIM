@@ -22,49 +22,158 @@ type (
 		pkt     frame.SendPacket
 		payload [512]byte
 	}
+	detachedSend768 struct {
+		pkt     frame.SendPacket
+		payload [768]byte
+	}
 	detachedSend1024 struct {
 		pkt     frame.SendPacket
 		payload [1024]byte
 	}
+	detachedSend1536 struct {
+		pkt     frame.SendPacket
+		payload [1536]byte
+	}
+	detachedSend2048 struct {
+		pkt     frame.SendPacket
+		payload [2048]byte
+	}
 )
 
+// RawSendFrame holds parsed SEND wire fields borrowing byte slices directly
+// from the inbound frame buffer without heap allocations.
+type RawSendFrame struct {
+	Framer         frame.Framer
+	Setting        frame.Setting
+	ClientSeq      uint64
+	ChannelType    uint8
+	Expire         uint32
+	ClientMsgNoRaw []byte
+	StreamNoRaw    []byte
+	ChannelIDRaw   []byte
+	MsgKeyRaw      []byte
+	TopicRaw       []byte
+	PayloadRaw     []byte
+}
+
+// AllocSendPacketSlab allocates a SendPacket paired with a contiguous payload
+// backing slice up to 2 KiB in a single heap allocation so callers (such as
+// encrypted SEND decoding) can decrypt or copy payload bytes directly into the
+// returned buffer without a second allocation. When payloadCap == 0 or exceeds
+// 2 KiB, it returns a standalone SendPacket and nil backing buffer.
+func AllocSendPacketSlab(payloadCap int) (*frame.SendPacket, []byte) {
+	switch {
+	case payloadCap <= 0:
+		return &frame.SendPacket{}, nil
+	case payloadCap <= 32:
+		h := &detachedSend32{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 128:
+		h := &detachedSend128{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 256:
+		h := &detachedSend256{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 512:
+		h := &detachedSend512{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 768:
+		h := &detachedSend768{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 1024:
+		h := &detachedSend1024{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 1536:
+		h := &detachedSend1536{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 2048:
+		h := &detachedSend2048{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	default:
+		return &frame.SendPacket{}, nil
+	}
+}
+
 // allocSendPacketWithDetachedPayload allocates a SendPacket and copies payload
-// into a single combined allocation for common sizes up to 1 KiB, capping
+// into a single combined allocation for common sizes up to 2 KiB, capping
 // slice capacity to len(payload).
 func allocSendPacketWithDetachedPayload(payload []byte) *frame.SendPacket {
 	n := len(payload)
-	switch {
-	case n == 0:
+	if n == 0 {
 		return &frame.SendPacket{}
-	case n <= 32:
-		h := &detachedSend32{}
-		copy(h.payload[:n], payload)
-		h.pkt.Payload = h.payload[:n:n]
-		return &h.pkt
-	case n <= 128:
-		h := &detachedSend128{}
-		copy(h.payload[:n], payload)
-		h.pkt.Payload = h.payload[:n:n]
-		return &h.pkt
-	case n <= 256:
-		h := &detachedSend256{}
-		copy(h.payload[:n], payload)
-		h.pkt.Payload = h.payload[:n:n]
-		return &h.pkt
-	case n <= 512:
-		h := &detachedSend512{}
-		copy(h.payload[:n], payload)
-		h.pkt.Payload = h.payload[:n:n]
-		return &h.pkt
-	case n <= 1024:
-		h := &detachedSend1024{}
-		copy(h.payload[:n], payload)
-		h.pkt.Payload = h.payload[:n:n]
-		return &h.pkt
-	default:
-		p := make([]byte, n)
-		copy(p, payload)
-		return &frame.SendPacket{Payload: p}
+	}
+	pkt, dst := AllocSendPacketSlab(n)
+	if dst != nil {
+		copy(dst, payload)
+		pkt.Payload = dst[:n:n]
+		return pkt
+	}
+	p := make([]byte, n)
+	copy(p, payload)
+	pkt.Payload = p
+	return pkt
+}
+
+// MaterializeDetached allocates a SendPacket with a detached copy of PayloadRaw
+// and populates all header and string fields.
+func (r *RawSendFrame) MaterializeDetached() *frame.SendPacket {
+	pkt := allocSendPacketWithDetachedPayload(r.PayloadRaw)
+	r.PopulateSendPacket(pkt, pkt.Payload)
+	return pkt
+}
+
+// PopulateSendPacket copies all header fields, payload, and packed string fields
+// from r into dst using at most one string arena allocation.
+func (r *RawSendFrame) PopulateSendPacket(dst *frame.SendPacket, payload []byte) {
+	dst.Framer = r.Framer
+	dst.Setting = r.Setting
+	dst.ClientSeq = r.ClientSeq
+	dst.ChannelType = r.ChannelType
+	dst.Expire = r.Expire
+	dst.Payload = payload
+
+	totalStr := len(r.ClientMsgNoRaw) + len(r.StreamNoRaw) + len(r.ChannelIDRaw) + len(r.MsgKeyRaw) + len(r.TopicRaw)
+	if totalStr == 0 {
+		return
+	}
+	var stackBuf [256]byte
+	var buf []byte
+	if totalStr <= len(stackBuf) {
+		buf = stackBuf[:totalStr]
+	} else {
+		buf = make([]byte, totalStr)
+	}
+	off := 0
+	nClientMsgNo := copy(buf[off:], r.ClientMsgNoRaw)
+	off += nClientMsgNo
+	nStreamNo := copy(buf[off:], r.StreamNoRaw)
+	off += nStreamNo
+	nChannelID := copy(buf[off:], r.ChannelIDRaw)
+	off += nChannelID
+	nMsgKey := copy(buf[off:], r.MsgKeyRaw)
+	off += nMsgKey
+	nTopic := copy(buf[off:], r.TopicRaw)
+
+	arena := string(buf)
+	pos := 0
+	if nClientMsgNo > 0 {
+		dst.ClientMsgNo = arena[pos : pos+nClientMsgNo]
+		pos += nClientMsgNo
+	}
+	if nStreamNo > 0 {
+		dst.StreamNo = arena[pos : pos+nStreamNo]
+		pos += nStreamNo
+	}
+	if nChannelID > 0 {
+		dst.ChannelID = arena[pos : pos+nChannelID]
+		pos += nChannelID
+	}
+	if nMsgKey > 0 {
+		dst.MsgKey = arena[pos : pos+nMsgKey]
+		pos += nMsgKey
+	}
+	if nTopic > 0 {
+		dst.Topic = arena[pos : pos+nTopic]
 	}
 }
 
@@ -80,24 +189,24 @@ func decodeSendFramerDetached(framer frame.Framer, data []byte, version uint8) (
 	return decodeSendFramerWithDetach(framer, data, version, true)
 }
 
-func decodeSendFramerWithDetach(framer frame.Framer, data []byte, version uint8, detachPayload bool) (frame.Frame, error) {
+func parseRawSendFramer(framer frame.Framer, data []byte, version uint8) (RawSendFrame, error) {
 	dec := Decoder{p: data}
 
 	settingRaw, err := dec.Uint8()
 	if err != nil {
-		return nil, errors.Wrap(err, "解码消息设置失败！")
+		return RawSendFrame{}, errors.Wrap(err, "解码消息设置失败！")
 	}
 	setting := frame.Setting(settingRaw)
 
 	// 消息序列号(客户端维护)
 	clientSeq, err := dec.Uint32()
 	if err != nil {
-		return nil, errors.Wrap(err, "解码ClientSeq失败！")
+		return RawSendFrame{}, errors.Wrap(err, "解码ClientSeq失败！")
 	}
 	// 客户端唯一标示
 	clientMsgNoRaw, err := dec.Binary()
 	if err != nil {
-		return nil, errors.Wrap(err, "解码ClientMsgNo失败！")
+		return RawSendFrame{}, errors.Wrap(err, "解码ClientMsgNo失败！")
 	}
 
 	// 是否开启了stream
@@ -106,7 +215,7 @@ func decodeSendFramerWithDetach(framer frame.Framer, data []byte, version uint8,
 		if version >= 2 && setting.IsSet(frame.SettingStream) {
 			// 流式编号
 			if streamNoRaw, err = dec.Binary(); err != nil {
-				return nil, errors.Wrap(err, "解码StreamNo失败！")
+				return RawSendFrame{}, errors.Wrap(err, "解码StreamNo失败！")
 			}
 		}
 	}
@@ -114,92 +223,63 @@ func decodeSendFramerWithDetach(framer frame.Framer, data []byte, version uint8,
 	// 频道ID
 	channelIDRaw, err := dec.Binary()
 	if err != nil {
-		return nil, errors.Wrap(err, "解码ChannelId失败！")
+		return RawSendFrame{}, errors.Wrap(err, "解码ChannelId失败！")
 	}
 	// 频道类型
 	channelType, err := dec.Uint8()
 	if err != nil {
-		return nil, errors.Wrap(err, "解码ChannelType失败！")
+		return RawSendFrame{}, errors.Wrap(err, "解码ChannelType失败！")
 	}
 	// 消息过期时间
 	var expire uint32
 	if version >= 3 {
 		if expire, err = dec.Uint32(); err != nil {
-			return nil, errors.Wrap(err, "解码Expire失败！")
+			return RawSendFrame{}, errors.Wrap(err, "解码Expire失败！")
 		}
 	}
 
 	// msg key
 	msgKeyRaw, err := dec.Binary()
 	if err != nil {
-		return nil, errors.Wrap(err, "解码MsgKey失败！")
+		return RawSendFrame{}, errors.Wrap(err, "解码MsgKey失败！")
 	}
 	var topicRaw []byte
 	if setting.IsSet(frame.SettingTopic) {
 		// topic
 		if topicRaw, err = dec.Binary(); err != nil {
-			return nil, errors.Wrap(err, "解密topic消息失败！")
+			return RawSendFrame{}, errors.Wrap(err, "解密topic消息失败！")
 		}
 	}
 	payloadRaw, err := dec.BinaryAll()
 	if err != nil {
-		return nil, errors.Wrap(err, "解码payload失败！")
+		return RawSendFrame{}, errors.Wrap(err, "解码payload失败！")
 	}
 
-	var sendPacket *frame.SendPacket
+	return RawSendFrame{
+		Framer:         framer,
+		Setting:        setting,
+		ClientSeq:      uint64(clientSeq),
+		ChannelType:    channelType,
+		Expire:         expire,
+		ClientMsgNoRaw: clientMsgNoRaw,
+		StreamNoRaw:    streamNoRaw,
+		ChannelIDRaw:   channelIDRaw,
+		MsgKeyRaw:      msgKeyRaw,
+		TopicRaw:       topicRaw,
+		PayloadRaw:     payloadRaw,
+	}, nil
+}
+
+func decodeSendFramerWithDetach(framer frame.Framer, data []byte, version uint8, detachPayload bool) (frame.Frame, error) {
+	raw, err := parseRawSendFramer(framer, data, version)
+	if err != nil {
+		return nil, err
+	}
 	if detachPayload {
-		sendPacket = allocSendPacketWithDetachedPayload(payloadRaw)
-	} else {
-		sendPacket = &frame.SendPacket{Payload: payloadRaw}
+		return raw.MaterializeDetached(), nil
 	}
-	sendPacket.Framer = framer
-	sendPacket.Setting = setting
-	sendPacket.ClientSeq = uint64(clientSeq)
-	sendPacket.ChannelType = channelType
-	sendPacket.Expire = expire
-
-	totalStr := len(clientMsgNoRaw) + len(streamNoRaw) + len(channelIDRaw) + len(msgKeyRaw) + len(topicRaw)
-	if totalStr > 0 {
-		var stackBuf [256]byte
-		var buf []byte
-		if totalStr <= len(stackBuf) {
-			buf = stackBuf[:totalStr]
-		} else {
-			buf = make([]byte, totalStr)
-		}
-		off := 0
-		nClientMsgNo := copy(buf[off:], clientMsgNoRaw)
-		off += nClientMsgNo
-		nStreamNo := copy(buf[off:], streamNoRaw)
-		off += nStreamNo
-		nChannelID := copy(buf[off:], channelIDRaw)
-		off += nChannelID
-		nMsgKey := copy(buf[off:], msgKeyRaw)
-		off += nMsgKey
-		nTopic := copy(buf[off:], topicRaw)
-
-		arena := string(buf)
-		pos := 0
-		if nClientMsgNo > 0 {
-			sendPacket.ClientMsgNo = arena[pos : pos+nClientMsgNo]
-			pos += nClientMsgNo
-		}
-		if nStreamNo > 0 {
-			sendPacket.StreamNo = arena[pos : pos+nStreamNo]
-			pos += nStreamNo
-		}
-		if nChannelID > 0 {
-			sendPacket.ChannelID = arena[pos : pos+nChannelID]
-			pos += nChannelID
-		}
-		if nMsgKey > 0 {
-			sendPacket.MsgKey = arena[pos : pos+nMsgKey]
-			pos += nMsgKey
-		}
-		if nTopic > 0 {
-			sendPacket.Topic = arena[pos : pos+nTopic]
-		}
-	}
+	sendPacket := &frame.SendPacket{}
+	raw.PopulateSendPacket(sendPacket, raw.PayloadRaw)
 	return sendPacket, nil
 }
 
