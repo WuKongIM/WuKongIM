@@ -423,6 +423,68 @@ func internPermissionReadString(s string) (string, bool) {
 	return detached, true
 }
 
+// internPermissionReadBytes looks up or admits a detached immutable string for
+// raw byte input using sendPermStringInternTable. Warm hits perform zero
+// allocations; one-shot cold keys return ("", false) without evicting warm ways.
+func internPermissionReadBytes(b []byte) (string, bool) {
+	if len(b) == 0 || len(b) > sendPermStringInternMaxBytes {
+		return "", false
+	}
+	var h uint64 = 14695981039346656037
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	// Avalanche low bits so sequential ASCII suffixes distribute evenly across sets.
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	if h == 0 {
+		h = 1
+	}
+	set := &sendPermStringInternTable[h&(sendPermStringInternSets-1)]
+	emptyWay := -1
+	for i := 0; i < sendPermStringInternWays; i++ {
+		p := set.ways[i].Load()
+		if p == nil {
+			if emptyWay < 0 {
+				emptyWay = i
+			}
+			continue
+		}
+		if *p == string(b) {
+			return *p, true
+		}
+	}
+	seenHit := false
+	emptySeen := -1
+	for i := 0; i < sendPermStringInternWays; i++ {
+		v := set.seen[i].Load()
+		if v == h {
+			seenHit = true
+			break
+		}
+		if v == 0 && emptySeen < 0 {
+			emptySeen = i
+		}
+	}
+	if !seenHit {
+		slot := emptySeen
+		if slot < 0 {
+			slot = int(set.victim.Add(1) & (sendPermStringInternWays - 1))
+		}
+		set.seen[slot].Store(h)
+		return "", false
+	}
+	detached := string(b)
+	way := emptyWay
+	if way < 0 {
+		way = int(set.victim.Add(1) & (sendPermStringInternWays - 1))
+	}
+	set.ways[way].Store(&detached)
+	return detached, true
+}
+
 // clonePermissionReadsInto detaches UID and ChannelID strings from caller
 // backing buffers. Warm repeated identities reuse bounded detached strings at
 // 0 allocs/op; cold or oversized strings pack into one contiguous owned string.

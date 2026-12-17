@@ -493,6 +493,17 @@ func (d *spJSONDecoder) internArenaBytes(val []byte) (int, int) {
 // readArenaString decodes a JSON string into d.strBuf and records a patch,
 // or assigns an interned constant directly when matched.
 func (d *spJSONDecoder) readArenaString(groupIdx, itemIdx int, field spStringField, interned *string) error {
+	return d.readArenaStringWithIntern(groupIdx, itemIdx, field, interned, false)
+}
+
+// readInternedReadString decodes a ChannelID/UID JSON string by consulting the
+// bounded sendPermStringInternTable before falling back to d.strBuf/d.patches,
+// avoiding per-request string arena allocation on warm repeated identities.
+func (d *spJSONDecoder) readInternedReadString(groupIdx, itemIdx int, field spStringField, dst *string) error {
+	return d.readArenaStringWithIntern(groupIdx, itemIdx, field, dst, true)
+}
+
+func (d *spJSONDecoder) readArenaStringWithIntern(groupIdx, itemIdx int, field spStringField, interned *string, useReadIntern bool) error {
 	d.skipWS()
 	if d.consumeNull() {
 		return nil
@@ -511,7 +522,12 @@ func (d *spJSONDecoder) readArenaString(groupIdx, itemIdx int, field spStringFie
 				return nil
 			}
 			if interned != nil {
-				if s, ok := internSendPermissionString(val); ok {
+				if useReadIntern {
+					if s, ok := internPermissionReadBytes(val); ok {
+						*interned = s
+						return nil
+					}
+				} else if s, ok := internSendPermissionString(val); ok {
 					*interned = s
 					return nil
 				}
@@ -535,6 +551,13 @@ func (d *spJSONDecoder) readArenaString(groupIdx, itemIdx int, field spStringFie
 			d.strBuf = buf
 			if len(d.strBuf) > off {
 				val := d.strBuf[off:]
+				if interned != nil && useReadIntern {
+					if s, ok := internPermissionReadBytes(val); ok {
+						d.strBuf = d.strBuf[:off]
+						*interned = s
+						return nil
+					}
+				}
 				matched := false
 				var mStart, mEnd int
 				for i := 0; i < d.dedupLen; i++ {
@@ -1298,11 +1321,11 @@ func (d *spJSONDecoder) readMetadataRead(groupIdx, itemIdx int, m *PermissionMet
 				m.Kind = PermissionMetadataReadKind(v)
 			}
 		case "ChannelID":
-			err = d.readArenaString(groupIdx, itemIdx, spFieldReqChannelID, nil)
+			err = d.readInternedReadString(groupIdx, itemIdx, spFieldReqChannelID, &m.ChannelID)
 		case "ChannelType":
 			err = d.readInt64(&m.ChannelType)
 		case "UID":
-			err = d.readArenaString(groupIdx, itemIdx, spFieldReqUID, nil)
+			err = d.readInternedReadString(groupIdx, itemIdx, spFieldReqUID, &m.UID)
 		default:
 			switch {
 			case strings.EqualFold(string(key), "Kind"):
@@ -1312,11 +1335,11 @@ func (d *spJSONDecoder) readMetadataRead(groupIdx, itemIdx int, m *PermissionMet
 					m.Kind = PermissionMetadataReadKind(v)
 				}
 			case strings.EqualFold(string(key), "ChannelID"):
-				err = d.readArenaString(groupIdx, itemIdx, spFieldReqChannelID, nil)
+				err = d.readInternedReadString(groupIdx, itemIdx, spFieldReqChannelID, &m.ChannelID)
 			case strings.EqualFold(string(key), "ChannelType"):
 				err = d.readInt64(&m.ChannelType)
 			case strings.EqualFold(string(key), "UID"):
-				err = d.readArenaString(groupIdx, itemIdx, spFieldReqUID, nil)
+				err = d.readInternedReadString(groupIdx, itemIdx, spFieldReqUID, &m.UID)
 			default:
 				return metadb.ErrInvalidArgument
 			}

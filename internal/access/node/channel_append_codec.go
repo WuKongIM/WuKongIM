@@ -1,11 +1,11 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -174,7 +174,7 @@ func releaseChannelAppendStringArena(a *channelAppendStringArena) {
 	channelAppendStringArenaPool.Put(a)
 }
 
-func (a *channelAppendStringArena) readRange(body []byte, offset int) (start, end, nextOffset int, err error) {
+func (a *channelAppendStringArena) readInternedTargetField(body []byte, offset int, dst *string) (start, end, nextOffset int, err error) {
 	n, next, err := readUvarint(body, offset)
 	if err != nil {
 		return 0, 0, offset, err
@@ -184,10 +184,37 @@ func (a *channelAppendStringArena) readRange(body []byte, offset int) (start, en
 	}
 	end = next + int(n)
 	if n == 0 {
+		*dst = ""
+		return 0, 0, end, nil
+	}
+	if s, ok := internNodeRPCBytes(body[next:end]); ok {
+		*dst = s
 		return 0, 0, end, nil
 	}
 	a.total += int(n)
 	return next, end, end, nil
+}
+
+func (a *channelAppendStringArena) readInternedInto(body []byte, offset int, dst *string) (int, error) {
+	n, next, err := readUvarint(body, offset)
+	if err != nil {
+		return offset, err
+	}
+	if n > uint64(len(body)-next) {
+		return offset, fmt.Errorf("internal/access/node: unexpected EOF")
+	}
+	end := next + int(n)
+	if n == 0 {
+		*dst = ""
+		return end, nil
+	}
+	if s, ok := internNodeRPCBytes(body[next:end]); ok {
+		*dst = s
+		return end, nil
+	}
+	a.patches = append(a.patches, channelAppendStringPatch{dst: dst, start: next, end: end})
+	a.total += int(n)
+	return end, nil
 }
 
 func (a *channelAppendStringArena) readInto(body []byte, offset int, dst *string) (int, error) {
@@ -221,6 +248,15 @@ func (a *channelAppendStringArena) readOriginInto(body []byte, offset int, dst *
 		*dst = ""
 		return end, nil
 	}
+	raw := body[next:end]
+	switch string(raw) {
+	case string(channelappend.SendOriginClient):
+		*dst = channelappend.SendOriginClient
+		return end, nil
+	case string(channelappend.SendOriginPlugin):
+		*dst = channelappend.SendOriginPlugin
+		return end, nil
+	}
 	a.patches = append(a.patches, channelAppendStringPatch{dstOrigin: dst, start: next, end: end})
 	a.total += int(n)
 	return end, nil
@@ -230,28 +266,68 @@ func (a *channelAppendStringArena) materialize(body []byte, target *channelappen
 	if a.total == 0 {
 		return
 	}
-	var sb strings.Builder
-	sb.Grow(a.total)
-	if a.targetIDEnd > a.targetIDStart {
-		sb.Write(body[a.targetIDStart:a.targetIDEnd])
+	hasTargetID := a.targetIDEnd > a.targetIDStart
+	hasTargetKey := a.targetKeyEnd > a.targetKeyStart
+	// Fast path: warm requests almost always have only 1 uninterned string
+	// (cmd.ClientMsgNo), avoiding any scratch copy or Builder allocation.
+	if !hasTargetID && !hasTargetKey && len(a.patches) == 1 {
+		p := a.patches[0]
+		s := string(body[p.start:p.end])
+		if p.dst != nil {
+			*p.dst = s
+		} else if p.dstOrigin != nil {
+			*p.dstOrigin = channelappend.SendOrigin(s)
+		}
+		return
 	}
-	if a.targetKeyEnd > a.targetKeyStart {
-		sb.Write(body[a.targetKeyStart:a.targetKeyEnd])
+	var stackBuf [256]byte
+	var buf []byte
+	if a.total <= len(stackBuf) {
+		buf = stackBuf[:0]
+	} else {
+		buf = make([]byte, 0, a.total)
 	}
-	for _, p := range a.patches {
-		sb.Write(body[p.start:p.end])
+	var targetIDPos, targetIDLen int
+	if hasTargetID {
+		targetIDPos = len(buf)
+		targetIDLen = a.targetIDEnd - a.targetIDStart
+		buf = append(buf, body[a.targetIDStart:a.targetIDEnd]...)
 	}
-	packed := sb.String()
-	pos := 0
-	if n := a.targetIDEnd - a.targetIDStart; n > 0 {
-		target.ChannelID.ID = packed[pos : pos+n]
-		pos += n
+	var targetKeyPos, targetKeyLen int
+	if hasTargetKey {
+		targetKeyPos = len(buf)
+		targetKeyLen = a.targetKeyEnd - a.targetKeyStart
+		buf = append(buf, body[a.targetKeyStart:a.targetKeyEnd]...)
 	}
-	if n := a.targetKeyEnd - a.targetKeyStart; n > 0 {
-		target.ChannelKey = packed[pos : pos+n]
-		pos += n
+	var stackOffsets [24]int
+	var offsets []int
+	if len(a.patches) <= len(stackOffsets) {
+		offsets = stackOffsets[:len(a.patches)]
+	} else {
+		offsets = make([]int, len(a.patches))
 	}
-	for _, p := range a.patches {
+	for i, p := range a.patches {
+		raw := body[p.start:p.end]
+		if hasTargetKey && len(raw) == targetKeyLen && bytes.Equal(raw, buf[targetKeyPos:targetKeyPos+targetKeyLen]) {
+			offsets[i] = targetKeyPos
+			continue
+		}
+		if hasTargetID && len(raw) == targetIDLen && bytes.Equal(raw, buf[targetIDPos:targetIDPos+targetIDLen]) {
+			offsets[i] = targetIDPos
+			continue
+		}
+		offsets[i] = len(buf)
+		buf = append(buf, raw...)
+	}
+	packed := string(buf)
+	if hasTargetID {
+		target.ChannelID.ID = packed[targetIDPos : targetIDPos+targetIDLen]
+	}
+	if hasTargetKey {
+		target.ChannelKey = packed[targetKeyPos : targetKeyPos+targetKeyLen]
+	}
+	for i, p := range a.patches {
+		pos := offsets[i]
 		n := p.end - p.start
 		s := packed[pos : pos+n]
 		if p.dst != nil {
@@ -259,7 +335,6 @@ func (a *channelAppendStringArena) materialize(body []byte, target *channelappen
 		} else if p.dstOrigin != nil {
 			*p.dstOrigin = channelappend.SendOrigin(s)
 		}
-		pos += n
 	}
 }
 
@@ -425,13 +500,13 @@ func appendChannelAppendTarget(dst []byte, target channelappend.AuthorityTarget)
 
 func readChannelAppendTargetInto(body []byte, offset int, target *channelappend.AuthorityTarget, arena *channelAppendStringArena) (int, error) {
 	var err error
-	if arena.targetIDStart, arena.targetIDEnd, offset, err = arena.readRange(body, offset); err != nil {
+	if arena.targetIDStart, arena.targetIDEnd, offset, err = arena.readInternedTargetField(body, offset, &target.ChannelID.ID); err != nil {
 		return offset, err
 	}
 	if target.ChannelID.Type, offset, err = readByte(body, offset, "channel append target channel type"); err != nil {
 		return offset, err
 	}
-	if arena.targetKeyStart, arena.targetKeyEnd, offset, err = arena.readRange(body, offset); err != nil {
+	if arena.targetKeyStart, arena.targetKeyEnd, offset, err = arena.readInternedTargetField(body, offset, &target.ChannelKey); err != nil {
 		return offset, err
 	}
 	if target.LeaderNodeID, offset, err = readUvarint(body, offset); err != nil {
@@ -552,10 +627,10 @@ func appendChannelAppendSendCommand(dst []byte, cmd channelappend.SendCommand, v
 
 func readChannelAppendSendCommandInto(body []byte, offset int, version byte, cmd *channelappend.SendCommand, arena *channelAppendStringArena) (int, error) {
 	var err error
-	if offset, err = arena.readInto(body, offset, &cmd.FromUID); err != nil {
+	if offset, err = arena.readInternedInto(body, offset, &cmd.FromUID); err != nil {
 		return offset, err
 	}
-	if offset, err = arena.readInto(body, offset, &cmd.DeviceID); err != nil {
+	if offset, err = arena.readInternedInto(body, offset, &cmd.DeviceID); err != nil {
 		return offset, err
 	}
 	if cmd.DeviceFlag, offset, err = readByte(body, offset, "channel append command device flag"); err != nil {
@@ -576,10 +651,10 @@ func readChannelAppendSendCommandInto(body []byte, offset int, version byte, cmd
 	if offset, err = arena.readInto(body, offset, &cmd.TraceID); err != nil {
 		return offset, err
 	}
-	if offset, err = arena.readInto(body, offset, &cmd.ChannelKey); err != nil {
+	if offset, err = arena.readInternedInto(body, offset, &cmd.ChannelKey); err != nil {
 		return offset, err
 	}
-	if offset, err = arena.readInto(body, offset, &cmd.ChannelID); err != nil {
+	if offset, err = arena.readInternedInto(body, offset, &cmd.ChannelID); err != nil {
 		return offset, err
 	}
 	if cmd.ChannelType, offset, err = readByte(body, offset, "channel append command channel type"); err != nil {
@@ -588,7 +663,7 @@ func readChannelAppendSendCommandInto(body []byte, offset int, version byte, cmd
 	if cmd.Setting, offset, err = readByte(body, offset, "channel append command setting"); err != nil {
 		return offset, err
 	}
-	if offset, err = arena.readInto(body, offset, &cmd.Topic); err != nil {
+	if offset, err = arena.readInternedInto(body, offset, &cmd.Topic); err != nil {
 		return offset, err
 	}
 	expire, next, err := readUvarint(body, offset)

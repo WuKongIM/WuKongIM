@@ -205,8 +205,23 @@ func TestAdapterDecodeEncryptedSendAllocationBudgets(t *testing.T) {
 		t.Fatalf("invalid MsgKey rejection DecodeInto allocs = %.1f/op, want 0", badKeyAllocs)
 	}
 
-	// Verify 4 KiB and 8 KiB encrypted SEND payloads also hit fused slabs (<= 2 allocs/op).
-	for _, sz := range []int{300, 1100, 4096, 8192} {
+	// Verify 256B, 300B, 1100B, 4 KiB, 8 KiB, and 16 KiB encrypted SEND payloads
+	// all hit size-class-aligned fused slabs (<= 2 allocs/op) without excessive
+	// rounding waste on the primary 256B and 4 KiB workload tiers.
+	type slabCase struct {
+		size       int
+		maxBytesOp int64
+	}
+	for _, tc := range []slabCase{
+		{size: 256, maxBytesOp: 576},     // 273B decoded + 168B pkt -> 448B class (+ <=64B string arena; rejects 512B/576B)
+		{size: 300, maxBytesOp: 672},     // 321B decoded + 168B pkt -> 512B class (+ <=64B string arena)
+		{size: 1024, maxBytesOp: 1440},   // 1041B decoded + 168B pkt + 8B hdr -> 1280B class (+ <=64B string arena; rejects 1408B)
+		{size: 1100, maxBytesOp: 1568},   // 1113B decoded + 168B pkt + 8B hdr -> 1408B class (+ <=64B string arena)
+		{size: 4096, maxBytesOp: 5120},   // 4113B decoded + 168B pkt + 8B hdr -> 4864B class (+ <=64B string arena; rejects 5376B)
+		{size: 8192, maxBytesOp: 9700},   // 8209B decoded + 168B pkt + 8B hdr -> 9472B class (+ <=64B string arena; rejects 9728B)
+		{size: 16384, maxBytesOp: 18752}, // 16401B decoded + 168B pkt + 8B hdr -> 18432B class (+ <=64B string arena; rejects 19072B)
+	} {
+		sz := tc.size
 		plainLarge := bytes.Repeat([]byte("L"), sz)
 		encLarge, err := wkprotoenc.EncryptPayloadWithCrypto(plainLarge, sessionCrypto)
 		if err != nil {
@@ -238,6 +253,18 @@ func TestAdapterDecodeEncryptedSendAllocationBudgets(t *testing.T) {
 		})
 		if largeAllocs > 2 {
 			t.Fatalf("encrypted %dB SEND DecodeInto allocs = %.1f/op, want <= 2", sz, largeAllocs)
+		}
+		benchRes := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				frames, consumed, err := adapter.DecodeInto(encSess, largeWire, dst[:0])
+				if err != nil || consumed != len(largeWire) || len(frames) != 1 {
+					b.Fatalf("unexpected DecodeInto(%d): frames=%d consumed=%d err=%v", sz, len(frames), consumed, err)
+				}
+			}
+		})
+		if benchRes.AllocedBytesPerOp() > tc.maxBytesOp {
+			t.Fatalf("encrypted %dB SEND DecodeInto bytes = %d B/op, want <= %d B/op", sz, benchRes.AllocedBytesPerOp(), tc.maxBytesOp)
 		}
 	}
 }

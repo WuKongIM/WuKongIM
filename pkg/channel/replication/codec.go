@@ -950,21 +950,28 @@ func (c *exchangeCursor) fixed32() ([32]byte, bool) {
 }
 
 const (
-	exchangeChannelKeyInternSlots    = 4096
+	exchangeChannelKeyInternSlots    = 8192
 	exchangeChannelKeyInternWays     = 4
 	exchangeChannelKeyInternMaxBytes = 128
+
+	exchangeFromUIDInternSlots    = 4096
+	exchangeFromUIDInternWays     = 4
+	exchangeFromUIDInternMaxBytes = 96
 )
 
 // exchangeChannelKeyInternTable is a bounded, lock-free, 4-way set-associative
 // cache of immutable ChannelKey strings decoded from quorum exchange
-// requests/replies. exchangeChannelKeyLastHash provides 2-hit admission so
-// one-shot channels do not allocate pointer boxes or evict hot channels under
-// high churn, while 4 ways per set prevent birthday-paradox conflict thrashing
-// across thousands of concurrently active channels.
+// requests/replies. exchangeChannelKeySeen provides 4-slot 2-hit admission per
+// set so interleaved warm channels admit without last-hash ping-pong while
+// one-shot cold keys still never allocate pointer boxes or evict hot channels.
 var (
 	exchangeChannelKeyInternTable  [exchangeChannelKeyInternSlots][exchangeChannelKeyInternWays]atomic.Pointer[ch.ChannelKey]
-	exchangeChannelKeyLastHash     [exchangeChannelKeyInternSlots]atomic.Uint64
+	exchangeChannelKeySeen         [exchangeChannelKeyInternSlots][exchangeChannelKeyInternWays]atomic.Uint64
 	exchangeChannelKeyVictimCursor [exchangeChannelKeyInternSlots]atomic.Uint32
+
+	exchangeFromUIDInternTable  [exchangeFromUIDInternSlots][exchangeFromUIDInternWays]atomic.Pointer[string]
+	exchangeFromUIDSeen         [exchangeFromUIDInternSlots][exchangeFromUIDInternWays]atomic.Uint64
+	exchangeFromUIDVictimCursor [exchangeFromUIDInternSlots]atomic.Uint32
 )
 
 func exchangeChannelKeyHash(raw []byte) uint64 {
@@ -972,6 +979,13 @@ func exchangeChannelKeyHash(raw []byte) uint64 {
 	for _, b := range raw {
 		h ^= uint64(b)
 		h *= 1099511628211
+	}
+	// Murmur3 64-bit finalizer avalanches sequential ASCII channel suffixes across sets.
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	if h == 0 {
+		h = 1
 	}
 	return h
 }
@@ -993,7 +1007,25 @@ func internExchangeChannelKey(raw []byte) (ch.ChannelKey, bool) {
 			emptyWay = way
 		}
 	}
-	if exchangeChannelKeyLastHash[idx].Swap(h) != h {
+	seenSet := &exchangeChannelKeySeen[idx]
+	seenHit := false
+	emptySeen := -1
+	for way := 0; way < exchangeChannelKeyInternWays; way++ {
+		v := seenSet[way].Load()
+		if v == h {
+			seenHit = true
+			break
+		}
+		if v == 0 && emptySeen < 0 {
+			emptySeen = way
+		}
+	}
+	if !seenHit {
+		slot := emptySeen
+		if slot < 0 {
+			slot = int(exchangeChannelKeyVictimCursor[idx].Add(1)-1) & (exchangeChannelKeyInternWays - 1)
+		}
+		seenSet[slot].Store(h)
 		return ch.ChannelKey(raw), true
 	}
 	k := ch.ChannelKey(raw)
@@ -1003,6 +1035,74 @@ func internExchangeChannelKey(raw []byte) (ch.ChannelKey, bool) {
 	}
 	set[way].Store(&k)
 	return k, true
+}
+
+func internExchangeFromUID(raw []byte) (string, bool) {
+	if len(raw) == 0 || len(raw) > exchangeFromUIDInternMaxBytes {
+		return "", false
+	}
+	h := exchangeChannelKeyHash(raw)
+	idx := h & (exchangeFromUIDInternSlots - 1)
+	set := &exchangeFromUIDInternTable[idx]
+	emptyWay := -1
+	for way := 0; way < exchangeFromUIDInternWays; way++ {
+		if p := set[way].Load(); p != nil {
+			if bytesEqualString(raw, *p) {
+				return *p, true
+			}
+		} else if emptyWay < 0 {
+			emptyWay = way
+		}
+	}
+	seenSet := &exchangeFromUIDSeen[idx]
+	seenHit := false
+	emptySeen := -1
+	for way := 0; way < exchangeFromUIDInternWays; way++ {
+		v := seenSet[way].Load()
+		if v == h {
+			seenHit = true
+			break
+		}
+		if v == 0 && emptySeen < 0 {
+			emptySeen = way
+		}
+	}
+	if !seenHit {
+		slot := emptySeen
+		if slot < 0 {
+			slot = int(exchangeFromUIDVictimCursor[idx].Add(1)-1) & (exchangeFromUIDInternWays - 1)
+		}
+		seenSet[slot].Store(h)
+		return "", false
+	}
+	s := string(raw)
+	way := emptyWay
+	if way < 0 {
+		way = int(exchangeFromUIDVictimCursor[idx].Add(1)-1) & (exchangeFromUIDInternWays - 1)
+	}
+	set[way].Store(&s)
+	return s, true
+}
+
+func (c *exchangeCursor) fromUIDInto(dst *string) bool {
+	count, ok := c.count(MaxExchangeBatchBytes)
+	if !ok || count > len(c.data)-c.offset {
+		return false
+	}
+	if count == 0 {
+		*dst = ""
+		return true
+	}
+	start := c.offset
+	end := start + count
+	c.offset = end
+	if s, ok := internExchangeFromUID(c.data[start:end]); ok {
+		*dst = s
+		return true
+	}
+	c.scratch.strPatches = append(c.scratch.strPatches, codecStringPatch{dst: dst, start: start, end: end})
+	c.totalStrBytes += count
+	return true
 }
 
 func bytesEqualString(b []byte, s string) bool {
@@ -1295,7 +1395,7 @@ func (c *exchangeCursor) decodeRecords() ([]ch.Record, bool) {
 		recordIndex, okIndex := c.uvarint()
 		epoch, okEpoch := c.uvarint()
 		setting, okSetting := c.byte()
-		okFrom := c.stringInto(&rec.FromUID)
+		okFrom := c.fromUIDInto(&rec.FromUID)
 		okClient := c.stringInto(&rec.ClientMsgNo)
 		timestamp, okTimestamp := c.varint()
 		syncOnce, okSync := c.boolean()
