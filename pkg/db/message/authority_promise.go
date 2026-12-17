@@ -177,17 +177,8 @@ func (s *ChannelStore) PromiseAuthority(ctx context.Context, promise AuthorityPr
 			return nil
 		}
 	}
-	batch := s.log.db.engine.NewBatch()
-	defer batch.Close()
-	if err := s.log.stageAuthorityPromise(batch, promise); err != nil {
+	if err := commitSingleAuthorityPromise(ctx, s.engine, s.log.channelEntry, promise); err != nil {
 		return toChannelError(err)
 	}
-	if err := s.log.stageCatalog(batch); err != nil {
-		return toChannelError(err)
-	}
-	if err := batch.Commit(true); err != nil {
-		return toChannelError(err)
-	}
-	s.log.publishAuthorityPromiseLocked(promise)
 	return nil
 }

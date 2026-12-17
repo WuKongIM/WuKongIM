@@ -4,6 +4,9 @@ import (
 	"context"
 	"sort"
 
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/commit"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	channel "github.com/WuKongIM/WuKongIM/pkg/db/message/channelcompat"
 )
 
@@ -111,23 +114,111 @@ func promiseAuthorityBatchOwner(ctx context.Context, db *MessageDB, items []Auth
 	if len(changes) == 0 {
 		return
 	}
-	if err := commitAuthorityPromises(ctx, db, changes); err != nil {
+	changedEntries := make([]*channelEntry, 0, len(changes))
+	changedPromises := make([]AuthorityPromise, 0, len(changes))
+	for _, entry := range entries {
+		if promise, ok := changes[entry]; ok {
+			changedEntries = append(changedEntries, entry)
+			changedPromises = append(changedPromises, promise)
+		}
+	}
+	var owner *Engine
+	if len(indexes) > 0 {
+		owner = items[indexes[0]].Store.engine
+	}
+	if err := commitAuthorityPromises(ctx, owner, db, changedEntries, changedPromises); err != nil {
 		for _, index := range dependent {
 			results[index] = toChannelError(err)
 		}
 	}
 }
 
-// commitAuthorityPromises publishes no cache state until all staged rows are
-// durable. Its caller holds every affected append lock and database operation.
-func commitAuthorityPromises(ctx context.Context, db *MessageDB, changes map[*channelEntry]AuthorityPromise) error {
+func commitSingleAuthorityPromise(ctx context.Context, owner *Engine, entry *channelEntry, promise AuthorityPromise) error {
 	if err := ctxErr(ctx); err != nil {
 		return err
 	}
-	batch := db.engine.NewBatch()
+	physical, committer, err := resolveCommitTargets(owner, entry.db)
+	if err != nil {
+		return err
+	}
+	if committer != nil {
+		request := commit.Request{
+			Lane:      commit.Lane{Name: commitLaneReplicaForeground, Priority: commit.PriorityHigh},
+			Partition: string(entry.key) + ":authority_promise",
+			Records:   1,
+			Build: func(batch *engine.Batch) error {
+				if err := entry.stageAuthorityPromise(batch, promise); err != nil {
+					return err
+				}
+				return entry.stageCatalog(batch)
+			},
+			Publish: func() error {
+				entry.publishAuthorityPromiseLocked(promise)
+				return nil
+			},
+		}
+		return committer.Submit(context.WithoutCancel(ctx), request)
+	}
+	batch := physical.NewBatch()
 	defer batch.Close()
-	for entry, promise := range changes {
-		if err := entry.stageAuthorityPromise(batch, promise); err != nil {
+	if err := entry.stageAuthorityPromise(batch, promise); err != nil {
+		return err
+	}
+	if err := entry.stageCatalog(batch); err != nil {
+		return err
+	}
+	if err := batch.Commit(true); err != nil {
+		return err
+	}
+	entry.publishAuthorityPromiseLocked(promise)
+	return nil
+}
+
+// commitAuthorityPromises publishes no cache state until all staged rows are
+// durable. Its caller holds every affected append lock and database operation.
+// When an Engine commit coordinator is active, admitted promises share physical
+// WAL syncs with concurrent message appends instead of contending directly on
+// Pebble's commit pipeline.
+func commitAuthorityPromises(ctx context.Context, owner *Engine, db *MessageDB, entries []*channelEntry, promises []AuthorityPromise) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	physical, committer, err := resolveCommitTargets(owner, db)
+	if err != nil {
+		return err
+	}
+	if committer != nil {
+		request := commit.Request{
+			Lane:      commit.Lane{Name: commitLaneReplicaForeground, Priority: commit.PriorityHigh},
+			Partition: string(entries[0].key) + ":authority_promise",
+			Records:   len(entries),
+			Build: func(batch *engine.Batch) error {
+				for i, entry := range entries {
+					if err := entry.stageAuthorityPromise(batch, promises[i]); err != nil {
+						return err
+					}
+					if err := entry.stageCatalog(batch); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+			Publish: func() error {
+				for i, entry := range entries {
+					entry.publishAuthorityPromiseLocked(promises[i])
+				}
+				return nil
+			},
+		}
+		return committer.Submit(context.WithoutCancel(ctx), request)
+	}
+	batch := physical.NewBatch()
+	defer batch.Close()
+	for i, entry := range entries {
+		if err := entry.stageAuthorityPromise(batch, promises[i]); err != nil {
 			return err
 		}
 		if err := entry.stageCatalog(batch); err != nil {
@@ -137,8 +228,26 @@ func commitAuthorityPromises(ctx context.Context, db *MessageDB, changes map[*ch
 	if err := batch.Commit(true); err != nil {
 		return err
 	}
-	for entry, promise := range changes {
-		entry.publishAuthorityPromiseLocked(promise)
+	for i, entry := range entries {
+		entry.publishAuthorityPromiseLocked(promises[i])
 	}
 	return nil
+}
+
+func resolveCommitTargets(owner *Engine, db *MessageDB) (*engine.DB, *commit.Coordinator, error) {
+	if owner != nil {
+		owner.mu.Lock()
+		closing := owner.closing
+		physical := owner.engine
+		committer := owner.committer
+		owner.mu.Unlock()
+		if closing || physical == nil {
+			return nil, nil, dberrors.ErrClosed
+		}
+		return physical, committer, nil
+	}
+	if db == nil || db.engine == nil {
+		return nil, nil, dberrors.ErrClosed
+	}
+	return db.engine, nil, nil
 }

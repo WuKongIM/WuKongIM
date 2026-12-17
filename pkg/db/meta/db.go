@@ -72,9 +72,11 @@ func NewDB(engine *engine.DB) *MetaDB {
 	}
 	if engine != nil {
 		db.committer = commit.NewCoordinator(engine, commit.Config{
-			FlushWindow: 500 * time.Microsecond,
-			QueueSize:   1024,
-			MaxRequests: 128,
+			FlushWindow:              500 * time.Microsecond,
+			AdaptiveBurstFlushWindow: 4 * time.Millisecond,
+			AdaptiveBurstIdleWindow:  25 * time.Millisecond,
+			QueueSize:                1024,
+			MaxRequests:              128,
 		})
 	}
 	return db
