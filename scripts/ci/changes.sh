@@ -30,7 +30,7 @@ else
     # Documentation contracts compare the site with server routes and DTOs, so
     # every Go change also runs them (this gap broke main for six days).
     case "$path" in
-      docs-site/*|CHANGELOG.md|README.md|README_CN.md) sel_docs=true ;;
+      docs-site/*|docs/i18n/*|CHANGELOG.md|README.md|README_CN.md) sel_docs=true ;;
     esac
     # The documentation golden path drives a real single-node cluster through
     # the published JavaScript Web quickstart.

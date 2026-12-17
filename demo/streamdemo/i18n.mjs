@@ -74,7 +74,7 @@ export function resolveLocale(req, body) {
   return 'en';
 }
 
-const MESSAGES = {
+export const MESSAGES = {
   en: {
     proxySameOriginOnly: 'Model proxy allows local same-origin requests only.',
     proxyPostOnly: 'Only POST requests are supported.',

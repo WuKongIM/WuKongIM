@@ -91,7 +91,7 @@ export function resolveLocale(req, body) {
   return 'en';
 }
 
-const MESSAGES = {
+export const MESSAGES = {
   en: {
     errServiceUnavailable: 'The demo service could not provision accounts. Check your WuKongIM configuration and try again.',
     errLoopbackOnly: 'Only loopback requests are allowed.',
