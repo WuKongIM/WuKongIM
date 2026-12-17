@@ -447,12 +447,8 @@ func (r *Router) resolvePending(items []SendBatchItem, routeChannels []ChannelID
 		ctx := routerItemContext(items[indexes[0]])
 		if len(indexes) > 1 {
 			// Shared authority lookup survives until every grouped item ends.
-			resolveItems := make([]SendBatchItem, len(indexes))
-			for position, index := range indexes {
-				resolveItems[position] = items[index]
-			}
 			var cancel context.CancelFunc
-			ctx, cancel = routerAllItemsContext(resolveItems)
+			ctx, cancel = routerAllItemsContextForIndexes(items, indexes)
 			defer cancel()
 		}
 		target, err := r.resolver.ResolveAppendAuthority(ctx, channelID)
@@ -1230,24 +1226,22 @@ func mergeActiveRouterResults(activePositions []int, activeResults []SendBatchIt
 
 func routerAllItemsContext(items []SendBatchItem) (context.Context, context.CancelFunc) {
 	if len(items) == 0 {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		return ctx, cancel
+		return preCanceledRouterAllCtx, noopRouterCancel
 	}
 	if len(items) == 1 {
 		return routerSingleItemContext(items[0])
 	}
-	for _, item := range items {
-		if !routerItemHasTerminalSignal(item) {
-			return context.WithCancel(context.Background())
-		}
+	return acquireRouterAllItemsCtx(items)
+}
+
+func routerAllItemsContextForIndexes(items []SendBatchItem, indexes []int) (context.Context, context.CancelFunc) {
+	if len(indexes) == 0 {
+		return preCanceledRouterAllCtx, noopRouterCancel
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cleanup := watchRouterItemTerminals(items, cancel, true)
-	return ctx, func() {
-		cleanup()
-		cancel()
+	if len(indexes) == 1 {
+		return routerSingleItemContext(items[indexes[0]])
 	}
+	return acquireRouterAllItemsCtxForIndexes(items, indexes)
 }
 
 func routerSingleItemContext(item SendBatchItem) (context.Context, context.CancelFunc) {
