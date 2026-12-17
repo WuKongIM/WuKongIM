@@ -312,36 +312,6 @@ func readStringIntoArena(body []byte, offset int, arena *[]byte) (deliveryString
 	return deliveryStringSpan{start: start, end: uint32(len(*arena))}, end, nil
 }
 
-func readStringIntoArenaDedup(
-	body []byte,
-	offset int,
-	arena *[]byte,
-	recent *[4]deliveryStringSpan,
-	recentCount *int,
-	recentNext *int,
-) (deliveryStringSpan, int, error) {
-	raw, end, err := readStringBytesView(body, offset)
-	if err != nil || len(raw) == 0 {
-		return deliveryStringSpan{}, end, err
-	}
-	buf := *arena
-	for i := 0; i < *recentCount; i++ {
-		span := recent[i]
-		if bytes.Equal(raw, buf[span.start:span.end]) {
-			return span, end, nil
-		}
-	}
-	start := uint32(len(buf))
-	*arena = append(buf, raw...)
-	span := deliveryStringSpan{start: start, end: uint32(len(*arena))}
-	recent[*recentNext] = span
-	*recentNext = (*recentNext + 1) & 3
-	if *recentCount < len(recent) {
-		*recentCount++
-	}
-	return span, end, nil
-}
-
 func readBytesBorrowed(body []byte, offset int) ([]byte, int, error) {
 	n, next, err := readUvarint(body, offset)
 	if err != nil {
@@ -460,8 +430,18 @@ func decodeOnlineDeliveryPushRequestInto(
 	}
 
 	var fromSpan, clientMsgNoSpan, topicSpan deliveryStringSpan
-	if fromSpan, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+	var fromRaw []byte
+	if fromRaw, offset, err = readStringBytesView(body, offset); err != nil {
 		return onlinedelivery.OwnerPush{}, err
+	}
+	if len(fromRaw) > 0 {
+		if s, ok := internNodeRPCBytes(fromRaw); ok {
+			env.FromUID = s
+		} else {
+			start := uint32(len(scratch.arena))
+			scratch.arena = append(scratch.arena, fromRaw...)
+			fromSpan = deliveryStringSpan{start: start, end: uint32(len(scratch.arena))}
+		}
 	}
 	if env.SenderNodeID, offset, err = readUvarint(body, offset); err != nil {
 		return onlinedelivery.OwnerPush{}, err
@@ -499,8 +479,18 @@ func decodeOnlineDeliveryPushRequestInto(
 		if env.Setting, offset, err = readByte(body, offset, "delivery setting"); err != nil {
 			return onlinedelivery.OwnerPush{}, err
 		}
-		if topicSpan, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+		var topicRaw []byte
+		if topicRaw, offset, err = readStringBytesView(body, offset); err != nil {
 			return onlinedelivery.OwnerPush{}, err
+		}
+		if len(topicRaw) > 0 {
+			if s, ok := internNodeRPCBytes(topicRaw); ok {
+				env.Topic = s
+			} else {
+				start := uint32(len(scratch.arena))
+				scratch.arena = append(scratch.arena, topicRaw...)
+				topicSpan = deliveryStringSpan{start: start, end: uint32(len(scratch.arena))}
+			}
 		}
 		expire, next, err := readUvarint(body, offset)
 		if err != nil {
@@ -537,14 +527,16 @@ func decodeOnlineDeliveryPushRequestInto(
 		singleRouteUIDSpan deliveryStringSpan
 		packSingleRoute    = routeCount == 1
 	)
-	if packSingleRoute {
-		if len(channelIDRaw) > 0 {
+	if len(channelIDRaw) > 0 {
+		if s, ok := internNodeRPCBytes(channelIDRaw); ok {
+			env.ChannelID = s
+		} else if packSingleRoute {
 			start := len(scratch.arena)
 			scratch.arena = append(scratch.arena, channelIDRaw...)
 			channelIDSpan = deliveryStringSpan{start: uint32(start), end: uint32(len(scratch.arena))}
+		} else {
+			env.ChannelID = string(channelIDRaw)
 		}
-	} else if len(channelIDRaw) > 0 {
-		env.ChannelID = string(channelIDRaw)
 	}
 	if routeCount > 0 {
 		if err := validateDeliveryCollectionLen(routeCount, len(body)-offset, "delivery routes"); err != nil {
@@ -572,13 +564,19 @@ func decodeOnlineDeliveryPushRequestInto(
 		recentDeviceNext := 0
 		for i := 0; i < n; i++ {
 			var route onlinedelivery.Route
-			if packSingleRoute {
-				if singleRouteUIDSpan, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
-					return onlinedelivery.OwnerPush{}, err
-				}
-			} else {
-				if route.UID, offset, err = readString(body, offset); err != nil {
-					return onlinedelivery.OwnerPush{}, err
+			var uidRaw []byte
+			if uidRaw, offset, err = readStringBytesView(body, offset); err != nil {
+				return onlinedelivery.OwnerPush{}, err
+			}
+			if len(uidRaw) > 0 {
+				if s, ok := internNodeRPCBytes(uidRaw); ok {
+					route.UID = s
+				} else if packSingleRoute {
+					start := len(scratch.arena)
+					scratch.arena = append(scratch.arena, uidRaw...)
+					singleRouteUIDSpan = deliveryStringSpan{start: uint32(start), end: uint32(len(scratch.arena))}
+				} else {
+					route.UID = string(uidRaw)
 				}
 			}
 			if route.OwnerNodeID, offset, err = readUvarint(body, offset); err != nil {
@@ -593,10 +591,37 @@ func decodeOnlineDeliveryPushRequestInto(
 			if route.SessionID, offset, err = readUvarint(body, offset); err != nil {
 				return onlinedelivery.OwnerPush{}, err
 			}
-			if scratch.routeSpans[i].device, offset, err = readStringIntoArenaDedup(
-				body, offset, &scratch.arena, &recentDevices, &recentDeviceCount, &recentDeviceNext,
-			); err != nil {
+			var devRaw []byte
+			if devRaw, offset, err = readStringBytesView(body, offset); err != nil {
 				return onlinedelivery.OwnerPush{}, err
+			}
+			scratch.routeSpans[i].device = deliveryStringSpan{}
+			if len(devRaw) > 0 {
+				if s, ok := internNodeRPCBytes(devRaw); ok {
+					route.DeviceID = s
+				} else {
+					buf := scratch.arena
+					matched := false
+					for j := 0; j < recentDeviceCount; j++ {
+						span := recentDevices[j]
+						if bytes.Equal(devRaw, buf[span.start:span.end]) {
+							scratch.routeSpans[i].device = span
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						start := uint32(len(buf))
+						scratch.arena = append(buf, devRaw...)
+						span := deliveryStringSpan{start: start, end: uint32(len(scratch.arena))}
+						scratch.routeSpans[i].device = span
+						recentDevices[recentDeviceNext] = span
+						recentDeviceNext = (recentDeviceNext + 1) & 3
+						if recentDeviceCount < len(recentDevices) {
+							recentDeviceCount++
+						}
+					}
+				}
 			}
 			if route.DeviceFlag, offset, err = readByte(body, offset, "delivery device flag"); err != nil {
 				return onlinedelivery.OwnerPush{}, err
@@ -614,17 +639,25 @@ func decodeOnlineDeliveryPushRequestInto(
 
 	if len(scratch.arena) > 0 {
 		arena := string(scratch.arena)
-		if packSingleRoute {
+		if channelIDSpan.end > channelIDSpan.start {
 			env.ChannelID = spanString(arena, channelIDSpan)
-			if len(push.Routes) == 1 {
-				push.Routes[0].UID = spanString(arena, singleRouteUIDSpan)
-			}
 		}
-		env.FromUID = spanString(arena, fromSpan)
-		env.ClientMsgNo = spanString(arena, clientMsgNoSpan)
-		env.Topic = spanString(arena, topicSpan)
+		if singleRouteUIDSpan.end > singleRouteUIDSpan.start && len(push.Routes) == 1 {
+			push.Routes[0].UID = spanString(arena, singleRouteUIDSpan)
+		}
+		if fromSpan.end > fromSpan.start {
+			env.FromUID = spanString(arena, fromSpan)
+		}
+		if clientMsgNoSpan.end > clientMsgNoSpan.start {
+			env.ClientMsgNo = spanString(arena, clientMsgNoSpan)
+		}
+		if topicSpan.end > topicSpan.start {
+			env.Topic = spanString(arena, topicSpan)
+		}
 		for i := range push.Routes {
-			push.Routes[i].DeviceID = spanString(arena, scratch.routeSpans[i].device)
+			if span := scratch.routeSpans[i].device; span.end > span.start {
+				push.Routes[i].DeviceID = spanString(arena, span)
+			}
 		}
 	}
 	push.Event = env
@@ -667,8 +700,18 @@ func readOnlineDeliveryRoutesIntoArena(
 	for i := 0; i < n; i++ {
 		var route onlinedelivery.Route
 		var spans deliveryRouteStringSpans
-		if spans.uid, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+		var uidRaw []byte
+		if uidRaw, offset, err = readStringBytesView(body, offset); err != nil {
 			return nil, offset, 0, err
+		}
+		if len(uidRaw) > 0 {
+			if s, ok := internNodeRPCBytes(uidRaw); ok {
+				route.UID = s
+			} else {
+				start := uint32(len(scratch.arena))
+				scratch.arena = append(scratch.arena, uidRaw...)
+				spans.uid = deliveryStringSpan{start: start, end: uint32(len(scratch.arena))}
+			}
 		}
 		if route.OwnerNodeID, offset, err = readUvarint(body, offset); err != nil {
 			return nil, offset, 0, err
@@ -682,8 +725,18 @@ func readOnlineDeliveryRoutesIntoArena(
 		if route.SessionID, offset, err = readUvarint(body, offset); err != nil {
 			return nil, offset, 0, err
 		}
-		if spans.device, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+		var devRaw []byte
+		if devRaw, offset, err = readStringBytesView(body, offset); err != nil {
 			return nil, offset, 0, err
+		}
+		if len(devRaw) > 0 {
+			if s, ok := internNodeRPCBytes(devRaw); ok {
+				route.DeviceID = s
+			} else {
+				start := uint32(len(scratch.arena))
+				scratch.arena = append(scratch.arena, devRaw...)
+				spans.device = deliveryStringSpan{start: start, end: uint32(len(scratch.arena))}
+			}
 		}
 		if route.DeviceFlag, offset, err = readByte(body, offset, "delivery device flag"); err != nil {
 			return nil, offset, 0, err
@@ -727,18 +780,30 @@ func decodeOnlineDeliveryPushResponse(body []byte) (string, onlinedelivery.Owner
 		arena := string(scratch.arena)
 		for i := range result.Accepted {
 			spans := scratch.routeSpans[acceptedSpanStart+i]
-			result.Accepted[i].UID = spanString(arena, spans.uid)
-			result.Accepted[i].DeviceID = spanString(arena, spans.device)
+			if spans.uid.end > spans.uid.start {
+				result.Accepted[i].UID = spanString(arena, spans.uid)
+			}
+			if spans.device.end > spans.device.start {
+				result.Accepted[i].DeviceID = spanString(arena, spans.device)
+			}
 		}
 		for i := range result.Retryable {
 			spans := scratch.routeSpans[retryableSpanStart+i]
-			result.Retryable[i].UID = spanString(arena, spans.uid)
-			result.Retryable[i].DeviceID = spanString(arena, spans.device)
+			if spans.uid.end > spans.uid.start {
+				result.Retryable[i].UID = spanString(arena, spans.uid)
+			}
+			if spans.device.end > spans.device.start {
+				result.Retryable[i].DeviceID = spanString(arena, spans.device)
+			}
 		}
 		for i := range result.Dropped {
 			spans := scratch.routeSpans[droppedSpanStart+i]
-			result.Dropped[i].UID = spanString(arena, spans.uid)
-			result.Dropped[i].DeviceID = spanString(arena, spans.device)
+			if spans.uid.end > spans.uid.start {
+				result.Dropped[i].UID = spanString(arena, spans.uid)
+			}
+			if spans.device.end > spans.device.start {
+				result.Dropped[i].DeviceID = spanString(arena, spans.device)
+			}
 		}
 	}
 	return status, result, nil
@@ -821,8 +886,12 @@ func decodeOnlineDeliveryPushResponseCounts(body []byte) (string, int, []onlined
 			arena := string(scratch.arena)
 			for i := range retryable {
 				spans := scratch.routeSpans[retryableSpanStart+i]
-				retryable[i].UID = spanString(arena, spans.uid)
-				retryable[i].DeviceID = spanString(arena, spans.device)
+				if spans.uid.end > spans.uid.start {
+					retryable[i].UID = spanString(arena, spans.uid)
+				}
+				if spans.device.end > spans.device.start {
+					retryable[i].DeviceID = spanString(arena, spans.device)
+				}
 			}
 		}
 	}

@@ -1228,8 +1228,8 @@ func TestManagerMonitorFrontendCatalogCoversBackendDefinitions(t *testing.T) {
 	}
 	typesSource := read("../../web/src/pages/cluster-monitor/types.ts")
 	configSource := read("../../web/src/pages/cluster-monitor/metric-config.ts")
-	englishSource := read("../../web/src/i18n/messages/en.ts")
-	chineseSource := read("../../web/src/i18n/messages/zh-CN.ts")
+	englishSource := read("../../web/src/i18n/messages/en.json")
+	chineseSource := read("../../web/src/i18n/messages/zh-CN.json")
 
 	allKeys := make([]string, 0)
 	for _, def := range managerMonitorMetricDefinitions() {

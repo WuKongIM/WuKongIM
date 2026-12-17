@@ -746,10 +746,13 @@ func (c *PresenceAuthorityClient) sealRemoteCoalesceBatchLocked(
 	if liveCount == 0 {
 		b.finished = true
 		close(b.done)
+		b.refs.Store(1)
+		b.releaseRef()
 		return nil
 	}
 	if liveCount == 1 {
 		b.inlineOwner = soleLive
+		b.refs.Store(1)
 		peer.inflight++
 		peer.lastBatchCoalesced = false
 		close(b.done)
@@ -945,12 +948,15 @@ func (c *PresenceAuthorityClient) cancelRemoteCoalesceMember(
 			b.sealed = true
 			b.finished = true
 			close(b.done)
+			b.refs.Store(1)
+			releaseRef = true
 		}
 	} else if b.inlineOwner == member {
 		member.canceled = true
 		if peer.inflight > 0 {
 			peer.inflight--
 		}
+		releaseRef = true
 	} else {
 		member.canceled = true
 		b.liveMembers--
@@ -1083,6 +1089,7 @@ func (c *PresenceAuthorityClient) callRemoteEndpointsByTargetsInto(
 	}
 
 	if b.inlineOwner == member {
+		b.releaseRef()
 		defer c.finishRemotePeerInflight(peer)
 		if err := ctx.Err(); err != nil {
 			return nil, dstRoutes[:0], err

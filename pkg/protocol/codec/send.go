@@ -6,78 +6,100 @@ import (
 )
 
 // Size-classed combined SendPacket + payload slabs aligned to Go's 64-bit
-// mallocgc size classes (sizeof(frame.SendPacket) == 160B -> total slab sizes
-// 192, 288, 416, 512, 576, 704, 896, 1024, 1280, 1408, 1792, 2304, 3072, 4096,
-// 6144, 8192, 9216 bytes) so small, medium, and 8 KiB payloads avoid both
-// rounding waste and secondary payload allocations.
+// mallocgc size classes (sizeof(frame.SendPacket) == 168B, plus Go's 8B malloc
+// header for pointer-bearing objects > 512B -> exact span slots 208, 288, 416,
+// 448, 512, 576, 704, 896, 1024, 1280, 1408, 1792, 2304, 3072, 4096, 4864,
+// 6144, 8192, 9472, 12288, 16384, 18432 bytes) so 256B, 1 KiB, 4 KiB, 8 KiB,
+// and 16 KiB encrypted payloads avoid both rounding waste and secondary
+// payload allocations.
 type (
-	detachedSend32 struct {
+	detachedSend40 struct {
 		pkt     frame.SendPacket
-		payload [32]byte
+		payload [40]byte
 	}
-	detachedSend128 struct {
+	detachedSend120 struct {
 		pkt     frame.SendPacket
-		payload [128]byte
+		payload [120]byte
 	}
-	detachedSend256 struct {
+	detachedSend248 struct {
 		pkt     frame.SendPacket
-		payload [256]byte
+		payload [248]byte
 	}
-	detachedSend352 struct {
+	detachedSend280 struct {
 		pkt     frame.SendPacket
-		payload [352]byte
+		payload [280]byte
 	}
-	detachedSend416 struct {
+	detachedSend344 struct {
 		pkt     frame.SendPacket
-		payload [416]byte
+		payload [344]byte
 	}
-	detachedSend544 struct {
+	detachedSend400 struct {
 		pkt     frame.SendPacket
-		payload [544]byte
+		payload [400]byte
 	}
-	detachedSend736 struct {
+	detachedSend528 struct {
 		pkt     frame.SendPacket
-		payload [736]byte
+		payload [528]byte
 	}
-	detachedSend864 struct {
+	detachedSend720 struct {
 		pkt     frame.SendPacket
-		payload [864]byte
+		payload [720]byte
 	}
-	detachedSend1120 struct {
+	detachedSend848 struct {
 		pkt     frame.SendPacket
-		payload [1120]byte
+		payload [848]byte
 	}
-	detachedSend1248 struct {
+	detachedSend1104 struct {
 		pkt     frame.SendPacket
-		payload [1248]byte
+		payload [1104]byte
 	}
-	detachedSend1632 struct {
+	detachedSend1232 struct {
 		pkt     frame.SendPacket
-		payload [1632]byte
+		payload [1232]byte
 	}
-	detachedSend2144 struct {
+	detachedSend1616 struct {
 		pkt     frame.SendPacket
-		payload [2144]byte
+		payload [1616]byte
 	}
-	detachedSend2912 struct {
+	detachedSend2128 struct {
 		pkt     frame.SendPacket
-		payload [2912]byte
+		payload [2128]byte
 	}
-	detachedSend3936 struct {
+	detachedSend2896 struct {
 		pkt     frame.SendPacket
-		payload [3936]byte
+		payload [2896]byte
 	}
-	detachedSend5984 struct {
+	detachedSend3920 struct {
 		pkt     frame.SendPacket
-		payload [5984]byte
+		payload [3920]byte
 	}
-	detachedSend8032 struct {
+	detachedSend4688 struct {
 		pkt     frame.SendPacket
-		payload [8032]byte
+		payload [4688]byte
 	}
-	detachedSend9056 struct {
+	detachedSend5968 struct {
 		pkt     frame.SendPacket
-		payload [9056]byte
+		payload [5968]byte
+	}
+	detachedSend8016 struct {
+		pkt     frame.SendPacket
+		payload [8016]byte
+	}
+	detachedSend9296 struct {
+		pkt     frame.SendPacket
+		payload [9296]byte
+	}
+	detachedSend12112 struct {
+		pkt     frame.SendPacket
+		payload [12112]byte
+	}
+	detachedSend16208 struct {
+		pkt     frame.SendPacket
+		payload [16208]byte
+	}
+	detachedSend18256 struct {
+		pkt     frame.SendPacket
+		payload [18256]byte
 	}
 )
 
@@ -98,65 +120,80 @@ type RawSendFrame struct {
 }
 
 // AllocSendPacketSlab allocates a SendPacket paired with a contiguous payload
-// backing slice up to 9,056 bytes (covering 8 KiB encrypted payloads plus base64
-// and PKCS7 headroom) in a single size-class-aligned heap allocation so callers
-// can decrypt or copy payload bytes directly into the returned buffer without a
-// second allocation. When payloadCap == 0 or exceeds 9,056 bytes, it returns a
-// standalone SendPacket and nil backing buffer.
+// backing slice up to 18,256 bytes (covering 16 KiB encrypted payloads plus
+// base64 and PKCS7 headroom) in a single size-class-aligned heap allocation so
+// callers can decrypt or copy payload bytes directly into the returned buffer
+// without a second allocation. When payloadCap == 0 or exceeds 18,256 bytes, it
+// returns a standalone SendPacket and nil backing buffer.
 func AllocSendPacketSlab(payloadCap int) (*frame.SendPacket, []byte) {
 	switch {
 	case payloadCap <= 0:
 		return &frame.SendPacket{}, nil
-	case payloadCap <= 32:
-		h := &detachedSend32{}
+	case payloadCap <= 40:
+		h := &detachedSend40{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 128:
-		h := &detachedSend128{}
+	case payloadCap <= 120:
+		h := &detachedSend120{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 256:
-		h := &detachedSend256{}
+	case payloadCap <= 248:
+		h := &detachedSend248{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 352:
-		h := &detachedSend352{}
+	case payloadCap <= 280:
+		h := &detachedSend280{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 416:
-		h := &detachedSend416{}
+	case payloadCap <= 344:
+		h := &detachedSend344{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 544:
-		h := &detachedSend544{}
+	case payloadCap <= 400:
+		h := &detachedSend400{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 736:
-		h := &detachedSend736{}
+	case payloadCap <= 528:
+		h := &detachedSend528{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 864:
-		h := &detachedSend864{}
+	case payloadCap <= 720:
+		h := &detachedSend720{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 1120:
-		h := &detachedSend1120{}
+	case payloadCap <= 848:
+		h := &detachedSend848{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 1248:
-		h := &detachedSend1248{}
+	case payloadCap <= 1104:
+		h := &detachedSend1104{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 1632:
-		h := &detachedSend1632{}
+	case payloadCap <= 1232:
+		h := &detachedSend1232{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 2144:
-		h := &detachedSend2144{}
+	case payloadCap <= 1616:
+		h := &detachedSend1616{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 2912:
-		h := &detachedSend2912{}
+	case payloadCap <= 2128:
+		h := &detachedSend2128{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 3936:
-		h := &detachedSend3936{}
+	case payloadCap <= 2896:
+		h := &detachedSend2896{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 5984:
-		h := &detachedSend5984{}
+	case payloadCap <= 3920:
+		h := &detachedSend3920{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 8032:
-		h := &detachedSend8032{}
+	case payloadCap <= 4688:
+		h := &detachedSend4688{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
-	case payloadCap <= 9056:
-		h := &detachedSend9056{}
+	case payloadCap <= 5968:
+		h := &detachedSend5968{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 8016:
+		h := &detachedSend8016{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 9296:
+		h := &detachedSend9296{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 12112:
+		h := &detachedSend12112{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 16208:
+		h := &detachedSend16208{}
+		return &h.pkt, h.payload[:payloadCap:payloadCap]
+	case payloadCap <= 18256:
+		h := &detachedSend18256{}
 		return &h.pkt, h.payload[:payloadCap:payloadCap]
 	default:
 		return &frame.SendPacket{}, nil
@@ -164,7 +201,7 @@ func AllocSendPacketSlab(payloadCap int) (*frame.SendPacket, []byte) {
 }
 
 // allocSendPacketWithDetachedPayload allocates a SendPacket and copies payload
-// into a single combined allocation for common sizes up to 9,056 bytes, capping
+// into a single combined allocation for common sizes up to 18,256 bytes, capping
 // slice capacity to len(payload).
 func allocSendPacketWithDetachedPayload(payload []byte) *frame.SendPacket {
 	n := len(payload)
