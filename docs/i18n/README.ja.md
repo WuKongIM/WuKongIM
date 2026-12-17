@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://demo.githubim.com/">
+  <a href="https://demo.githubim.com/?lang=ja">
     <img src="../../resources/readme/wukongim-hero.webp" alt="WuKongIM — たった一つのバイナリで、リアルタイムメッセージング基盤のすべてを。" width="100%">
   </a>
 </p>
@@ -17,11 +17,11 @@
   <a href="../../go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker マルチアーキテクチャ"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
-  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 のライブデモ"></a>
+  <a href="https://demo.githubim.com/?lang=ja"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 のライブデモ"></a>
 </p>
 
 <p align="center">
-  <a href="https://demo.githubim.com/"><strong>15 のライブデモを体験 ↗</strong></a> ·
+  <a href="https://demo.githubim.com/?lang=ja"><strong>15 のライブデモを体験 ↗</strong></a> ·
   <a href="#30-秒クイックスタート">クイックスタート</a> ·
   <a href="#なぜ-wukongim-なのか">アーキテクチャ</a> ·
   <a href="https://docs.githubim.com/en/">ドキュメント</a> ·
@@ -46,97 +46,97 @@
 
 ## ライブデモで体験する
 
-実稼働中の WuKongIM クラスター上で動く **15 のエンドツーエンドシナリオ** を **[demo.githubim.com](https://demo.githubim.com/)** で公開しています。インストールも LLM API キーも不要で、任意のプレビューをクリックするだけでブラウザからすぐに試せます。
+実稼働中の WuKongIM クラスター上で動く **15 のエンドツーエンドシナリオ** を **[demo.githubim.com](https://demo.githubim.com/?lang=ja)** で公開しています。インストールも LLM API キーも不要で、任意のプレビューをクリックするだけでブラウザからすぐに試せます。
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/streamdemo/"><img src="../../resources/readme/stream-demo.webp" alt="AI ストリーミング応答デモ" width="100%"></a><br>
-      <strong>AI ストリーミング応答</strong> · <a href="https://demo.githubim.com/streamdemo/">ライブデモ ↗</a> · <a href="../../demo/streamdemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/streamdemo/?lang=ja"><img src="../../resources/readme/stream-demo.webp" alt="AI ストリーミング応答デモ" width="100%"></a><br>
+      <strong>AI ストリーミング応答</strong> · <a href="https://demo.githubim.com/streamdemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/streamdemo/README.md">ソースコード</a><br>
       永続チャネル上で LLM の逐次出力を配信。生成途中のキャンセル、エラー境界処理、再接続時の履歴復旧に対応します。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/agentdemo/"><img src="../../resources/readme/agent-demo.webp" alt="Agent ツール呼び出し＆承認デモ" width="100%"></a><br>
-      <strong>Agent タスクアシスタント</strong> · <a href="https://demo.githubim.com/agentdemo/">ライブデモ ↗</a> · <a href="../../demo/agentdemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/agentdemo/?lang=ja"><img src="../../resources/readme/agent-demo.webp" alt="Agent ツール呼び出し＆承認デモ" width="100%"></a><br>
+      <strong>Agent タスクアシスタント</strong> · <a href="https://demo.githubim.com/agentdemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/agentdemo/README.md">ソースコード</a><br>
       リアルタイムのツール呼び出しトレース、Human-in-the-Loop 承認カード、一時停止・キャンセルをマルチデバイス同期かつ永続監査付きで実現します。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/supportdemo/"><img src="../../resources/readme/support-demo.webp" alt="カスタマーサポート AI＆有人引き継ぎデモ" width="100%"></a><br>
-      <strong>カスタマーサポートデスク</strong> · <a href="https://demo.githubim.com/supportdemo/">ライブデモ ↗</a> · <a href="../../demo/supportdemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/supportdemo/?lang=ja"><img src="../../resources/readme/support-demo.webp" alt="カスタマーサポート AI＆有人引き継ぎデモ" width="100%"></a><br>
+      <strong>カスタマーサポートデスク</strong> · <a href="https://demo.githubim.com/supportdemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/supportdemo/README.md">ソースコード</a><br>
       AI による一次対応から有人オペレーターへのシームレスな引き継ぎ。分離されたチャネルで訪問者の会話コンテキストを完全に保持します。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/livedemo/"><img src="../../resources/readme/live-demo.webp" alt="ライブルーム＆弾幕コメントデモ" width="100%"></a><br>
-      <strong>ライブルーム＆弾幕コメント</strong> · <a href="https://demo.githubim.com/livedemo/">ライブデモ ↗</a> · <a href="../../demo/livedemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/livedemo/?lang=ja"><img src="../../resources/readme/live-demo.webp" alt="ライブルーム＆弾幕コメントデモ" width="100%"></a><br>
+      <strong>ライブルーム＆弾幕コメント</strong> · <a href="https://demo.githubim.com/livedemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/livedemo/README.md">ソースコード</a><br>
       一時的なリアルタイム弾幕、バーストいいね、配信者の固定アナウンス、ルーム単位のミュート管理、再接続スナップショット復旧を実装。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/mqttdemo/"><img src="../../resources/readme/mqtt-demo.webp" alt="MQTT 5 スマートストア IoT×IM デモ" width="100%"></a><br>
-      <strong>MQTT 5 スマートストア（IoT × IM）</strong> · <a href="https://demo.githubim.com/mqttdemo/">ライブデモ ↗</a> · <a href="../../demo/mqttdemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/mqttdemo/?lang=ja"><img src="../../resources/readme/mqtt-demo.webp" alt="MQTT 5 スマートストア IoT×IM デモ" width="100%"></a><br>
+      <strong>MQTT 5 スマートストア（IoT × IM）</strong> · <a href="https://demo.githubim.com/mqttdemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/mqttdemo/README.md">ソースコード</a><br>
       冷凍庫アラーム、リモート制御コマンド、QoS 1 受信確認、オフラインセッション滞留復旧、そして店舗スタッフ間の直接 IM 連携を単一クラスターで統合。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/demo/"><img src="../../resources/readme/chat-demo-en.png" alt="1対1＆グループチャットデモ" width="100%"></a><br>
-      <strong>1 対 1＆グループチャット</strong> · <a href="https://demo.githubim.com/demo/">ライブデモ ↗</a> · <a href="../../demo/chatdemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/demo/?lang=ja"><img src="../../resources/readme/chat-demo-en.png" alt="1対1＆グループチャットデモ" width="100%"></a><br>
+      <strong>1 対 1＆グループチャット</strong> · <a href="https://demo.githubim.com/demo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/chatdemo/README.md">ソースコード</a><br>
       順序保証配信、メッセージ編集、マルチデバイスセッション、オフライン履歴復旧に対応（<a href="../../resources/readme/chat-demo-mobile-cn.webp">モバイルレイアウト</a>にも対応）。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/swarmdemo/"><img src="../../resources/readme/swarm-demo.webp" alt="Multi-Agent Swarm 協調デモ" width="100%"></a><br>
-      <strong>Multi-Agent Swarm</strong> · <a href="https://demo.githubim.com/swarmdemo/">ライブデモ ↗</a> · <a href="../../demo/swarmdemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/swarmdemo/?lang=ja"><img src="../../resources/readme/swarm-demo.webp" alt="Multi-Agent Swarm 協調デモ" width="100%"></a><br>
+      <strong>Multi-Agent Swarm</strong> · <a href="https://demo.githubim.com/swarmdemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/swarmdemo/README.md">ソースコード</a><br>
       マルチエージェントグループ協調（<code>ChannelType 12</code>）。選択的ウェイクアップ、<code>stream.finish</code> 引き継ぎ、派生 Thread、ループ防止ガードを搭載。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/multidevicedemo/"><img src="../../resources/readme/multidevice-demo.webp" alt="マルチデバイス同期＆キックアウトデモ" width="100%"></a><br>
-      <strong>マルチデバイス同期＆強制ログアウト</strong> · <a href="https://demo.githubim.com/multidevicedemo/">ライブデモ ↗</a> · <a href="../../demo/multidevicedemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/multidevicedemo/?lang=ja"><img src="../../resources/readme/multidevice-demo.webp" alt="マルチデバイス同期＆キックアウトデモ" width="100%"></a><br>
+      <strong>マルチデバイス同期＆強制ログアウト</strong> · <a href="https://demo.githubim.com/multidevicedemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/multidevicedemo/README.md">ソースコード</a><br>
       スマホ・PC・マルチタブ Web Slave 間のクロスプラットフォーム同期、同種 Master の排他キック、セッション／デバイス単位の失効、オフライン追従同期。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/webhookdemo/"><img src="../../resources/readme/webhook-demo.webp" alt="Webhook モデレーション＆オフラインプッシュデモ" width="100%"></a><br>
-      <strong>Webhook モデレーション＆オフラインプッシュ</strong> · <a href="https://demo.githubim.com/webhookdemo/">ライブデモ ↗</a> · <a href="../../demo/webhookdemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/webhookdemo/?lang=ja"><img src="../../resources/readme/webhook-demo.webp" alt="Webhook モデレーション＆オフラインプッシュデモ" width="100%"></a><br>
+      <strong>Webhook モデレーション＆オフラインプッシュ</strong> · <a href="https://demo.githubim.com/webhookdemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/webhookdemo/README.md">ソースコード</a><br>
       HMAC 署名検証付き <code>msg.before_send</code> の許可・マスキング書き換え・カスタム拒否に加え、冪等な <code>msg.offline</code> プッシュ通知とセッション状態イベントを実演。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/collabdemo/"><img src="../../resources/readme/collab-demo.webp" alt="チームコラボ＆メッセージ進化デモ" width="100%"></a><br>
-      <strong>チームコラボ＆メッセージ進化</strong> · <a href="https://demo.githubim.com/collabdemo/">ライブデモ ↗</a> · <a href="../../demo/collabdemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/collabdemo/?lang=ja"><img src="../../resources/readme/collab-demo.webp" alt="チームコラボ＆メッセージ進化デモ" width="100%"></a><br>
+      <strong>チームコラボ＆メッセージ進化</strong> · <a href="https://demo.githubim.com/collabdemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/collabdemo/README.md">ソースコード</a><br>
       <code>409</code> 楽観的ロックによるインプレース編集、派生 <code>t1/2</code> スレッド、Event Lane を用いたリアルタイムリアクション＆承認カード。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/groupguarddemo/"><img src="../../resources/readme/groupguard-demo.webp" alt="グループガバナンス＆プライバシー境界デモ" width="100%"></a><br>
-      <strong>グループガバナンス＆プライバシー境界</strong> · <a href="https://demo.githubim.com/groupguarddemo/">ライブデモ ↗</a> · <a href="../../demo/groupguarddemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/groupguarddemo/?lang=ja"><img src="../../resources/readme/groupguard-demo.webp" alt="グループガバナンス＆プライバシー境界デモ" width="100%"></a><br>
+      <strong>グループガバナンス＆プライバシー境界</strong> · <a href="https://demo.githubim.com/groupguarddemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/groupguarddemo/README.md">ソースコード</a><br>
       <code>JoinSeq</code> による参加前履歴の隔離、<code>DeletedToSeq</code> による再出現しない履歴消去、アナウンス用ホワイトリスト、ミュート、拒否リスト、BAN 制御。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/cmddemo/"><img src="../../resources/readme/cmd-demo.webp" alt="SyncOnce CMD＆サイレントプッシュデモ" width="100%"></a><br>
-      <strong>SyncOnce CMD＆サイレントプッシュ</strong> · <a href="https://demo.githubim.com/cmddemo/">ライブデモ ↗</a> · <a href="../../demo/cmddemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/cmddemo/?lang=ja"><img src="../../resources/readme/cmd-demo.webp" alt="SyncOnce CMD＆サイレントプッシュデモ" width="100%"></a><br>
+      <strong>SyncOnce CMD＆サイレントプッシュ</strong> · <a href="https://demo.githubim.com/cmddemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/cmddemo/README.md">ソースコード</a><br>
       System UID の <code>sync_once=1</code> による高信頼コマンド配信（オフライン順序リプレイ＆ACK）、<code>no_persist=1</code> 一時信号との対比、チャット一覧の汚染ゼロ。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/whiteboarddemo/"><img src="../../resources/readme/whiteboard-demo.webp" alt="リアルタイム共同ホワイトボードデモ" width="100%"></a><br>
-      <strong>リアルタイム共同ホワイトボード</strong> · <a href="https://demo.githubim.com/whiteboarddemo/">ライブデモ ↗</a> · <a href="../../demo/whiteboarddemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/whiteboarddemo/?lang=ja"><img src="../../resources/readme/whiteboard-demo.webp" alt="リアルタイム共同ホワイトボードデモ" width="100%"></a><br>
+      <strong>リアルタイム共同ホワイトボード</strong> · <a href="https://demo.githubim.com/whiteboarddemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/whiteboarddemo/README.md">ソースコード</a><br>
       二層リアルタイム協調：<code>no_persist=1</code> による一時カーソル＆描画プレビュー（永続化ゼロ）と、<code>message_seq</code> 順序保証の永続ベクターリプレイ＆オフライン追従。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/calldemo/"><img src="../../resources/readme/call-demo.webp" alt="音声・ビデオ通話シグナリングデモ" width="100%"></a><br>
-      <strong>音声／ビデオ通話シグナリング</strong> · <a href="https://demo.githubim.com/calldemo/">ライブデモ ↗</a> · <a href="../../demo/calldemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/calldemo/?lang=ja"><img src="../../resources/readme/call-demo.webp" alt="音声・ビデオ通話シグナリングデモ" width="100%"></a><br>
+      <strong>音声／ビデオ通話シグナリング</strong> · <a href="https://demo.githubim.com/calldemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/calldemo/README.md">ソースコード</a><br>
       本番向け WebRTC/VoIP シグナリング：<code>/user/onlinestatus</code> オンライン検知、スマホ＋PC 同時着信（<code>no_persist=1</code>）、他端末の即時着信停止（<code>sync_once=1</code>）、永続通話ログカード。
     </td>
   </tr>
   <tr>
     <td colspan="2" valign="top">
-      <a href="https://demo.githubim.com/tracedemo/"><img src="../../resources/readme/trace-demo.webp" alt="メッセージトレース X-Ray＆診断デモ" width="100%"></a><br>
-      <strong>メッセージトレース X-Ray＆診断</strong> · <a href="https://demo.githubim.com/tracedemo/">ライブデモ ↗</a> · <a href="../../demo/tracedemo/README.md">ソースコード</a><br>
+      <a href="https://demo.githubim.com/tracedemo/?lang=ja"><img src="../../resources/readme/trace-demo.webp" alt="メッセージトレース X-Ray＆診断デモ" width="100%"></a><br>
+      <strong>メッセージトレース X-Ray＆診断</strong> · <a href="https://demo.githubim.com/tracedemo/?lang=ja">ライブデモ ↗</a> · <a href="../../demo/tracedemo/README.md">ソースコード</a><br>
       32 桁の 16 進数 <code>X-WK-Trace-ID</code> ヘッダーを注入し、<code>/debug/diagnostics/trace</code> からマイクロ秒単位の Pebble WAL＆Quorum フレームタイムライン、Group-Commit バッチ化、ストレージ前段の拒否リスト遮断証明（<code>reason=4</code>）、<code>client_msg_no</code> 逆引き、256 スロット Raft トポロジ、ライブ <code>/top/v1/snapshot</code> テレメトリを可視化します。
     </td>
   </tr>
@@ -385,7 +385,7 @@ WuKongIM は素晴らしいオープンソースプロジェクトの恩恵を�
 <p align="center">
   <a href="https://githubim.com">公式サイト</a> ·
   <a href="https://docs.githubim.com/en/">ドキュメント</a> ·
-  <a href="https://demo.githubim.com/">ライブデモ</a><br>
+  <a href="https://demo.githubim.com/?lang=ja">ライブデモ</a><br>
   <a href="../../README.md">English</a> ·
   <a href="../../README_CN.md">简体中文</a> ·
   <a href="./README.zh-TW.md">繁體中文</a> ·

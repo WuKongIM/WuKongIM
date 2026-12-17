@@ -264,6 +264,7 @@
   "nodeConfig.copied": "Скопировано",
   "nodeConfig.groups": "Группы параметров",
   "nodeConfig.group.all": "Все",
+  "nodeConfig.group.mqtt": "MQTT",
   "nodeConfig.group.node": "Узел",
   "nodeConfig.group.cluster": "Кластер",
   "nodeConfig.group.api": "API",

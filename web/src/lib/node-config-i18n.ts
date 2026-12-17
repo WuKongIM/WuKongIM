@@ -3,6 +3,7 @@ import type { IntlShape } from "react-intl"
 import type { ManagerNodeConfigGroup, ManagerNodeConfigItem } from "@/lib/manager-api.types"
 
 const groupMessageIds: Record<string, string> = {
+  mqtt: "nodeConfig.group.mqtt",
   node: "nodeConfig.group.node",
   cluster: "nodeConfig.group.cluster",
   api: "nodeConfig.group.api",

@@ -264,6 +264,7 @@
   "nodeConfig.copied": "コピー済み",
   "nodeConfig.groups": "設定グループ",
   "nodeConfig.group.all": "すべて",
+  "nodeConfig.group.mqtt": "MQTT",
   "nodeConfig.group.node": "ノード",
   "nodeConfig.group.cluster": "クラスター",
   "nodeConfig.group.api": "API",

@@ -264,6 +264,7 @@
   "nodeConfig.copied": "Copiado",
   "nodeConfig.groups": "Grupos de configuración",
   "nodeConfig.group.all": "Todos",
+  "nodeConfig.group.mqtt": "MQTT",
   "nodeConfig.group.node": "Nodo",
   "nodeConfig.group.cluster": "Clúster",
   "nodeConfig.group.api": "API",

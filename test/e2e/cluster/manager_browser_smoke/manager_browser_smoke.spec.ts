@@ -38,7 +38,7 @@ test("operator can inspect the production route and copy matrix", async ({ page 
     await openRoute(page, path, heading, successSelector, successText)
   }
 
-  await page.getByRole("button", { name: "中文", exact: true }).click()
+  await page.getByTestId("locale-switcher-select").selectOption("zh-CN")
   await expect(page.getByRole("heading", { name: "权限管理", exact: true, level: 1 })).toBeVisible()
   await openRoute(page, "/release-readiness-missing-route", "页面不存在")
 

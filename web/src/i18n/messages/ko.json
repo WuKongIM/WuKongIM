@@ -264,6 +264,7 @@
   "nodeConfig.copied": "복사됨",
   "nodeConfig.groups": "구성 그룹",
   "nodeConfig.group.all": "전체",
+  "nodeConfig.group.mqtt": "MQTT",
   "nodeConfig.group.node": "노드",
   "nodeConfig.group.cluster": "클러스터",
   "nodeConfig.group.api": "API",

@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://demo.githubim.com/">
+  <a href="https://demo.githubim.com/?lang=ru">
     <img src="../../resources/readme/wukongim-hero.webp" alt="WuKongIM — Один бинарный файл. Всё ядро обмена сообщениями в реальном времени." width="100%">
   </a>
 </p>
@@ -17,11 +17,11 @@
   <a href="../../go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multi-arch"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
-  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 живых демо"></a>
+  <a href="https://demo.githubim.com/?lang=ru"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 живых демо"></a>
 </p>
 
 <p align="center">
-  <a href="https://demo.githubim.com/"><strong>Попробовать 15 живых демо ↗</strong></a> ·
+  <a href="https://demo.githubim.com/?lang=ru"><strong>Попробовать 15 живых демо ↗</strong></a> ·
   <a href="#быстрый-старт-за-30-секунд">Быстрый старт</a> ·
   <a href="#почему-wukongim">Архитектура</a> ·
   <a href="https://docs.githubim.com/en/">Документация</a> ·
@@ -46,97 +46,97 @@
 
 ## Посмотрите в действии
 
-Испытайте **пятнадцать полноценных сквозных сценариев**, работающих на реальном кластере WuKongIM по адресу **[demo.githubim.com](https://demo.githubim.com/)** — без установки и без API-ключей LLM. Нажмите на любое превью, чтобы открыть демо прямо в браузере.
+Испытайте **пятнадцать полноценных сквозных сценариев**, работающих на реальном кластере WuKongIM по адресу **[demo.githubim.com](https://demo.githubim.com/?lang=ru)** — без установки и без API-ключей LLM. Нажмите на любое превью, чтобы открыть демо прямо в браузере.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/streamdemo/"><img src="../../resources/readme/stream-demo.webp" alt="Демо потоковых ответов ИИ" width="100%"></a><br>
-      <strong>Потоковые ответы ИИ</strong> · <a href="https://demo.githubim.com/streamdemo/">Живое демо ↗</a> · <a href="../../demo/streamdemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/streamdemo/?lang=ru"><img src="../../resources/readme/stream-demo.webp" alt="Демо потоковых ответов ИИ" width="100%"></a><br>
+      <strong>Потоковые ответы ИИ</strong> · <a href="https://demo.githubim.com/streamdemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/streamdemo/README.md">Исходный код</a><br>
       Инкрементальный вывод LLM через надёжные каналы с отменой в процессе генерации, обработкой ошибок и восстановлением после переподключения.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/agentdemo/"><img src="../../resources/readme/agent-demo.webp" alt="Демо агентного ассистента с вызовом инструментов и подтверждением" width="100%"></a><br>
-      <strong>Агентный ассистент задач</strong> · <a href="https://demo.githubim.com/agentdemo/">Живое демо ↗</a> · <a href="../../demo/agentdemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/agentdemo/?lang=ru"><img src="../../resources/readme/agent-demo.webp" alt="Демо агентного ассистента с вызовом инструментов и подтверждением" width="100%"></a><br>
+      <strong>Агентный ассистент задач</strong> · <a href="https://demo.githubim.com/agentdemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/agentdemo/README.md">Исходный код</a><br>
       Трассировка вызовов инструментов в реальном времени, карточки подтверждения human-in-the-loop, пауза и отмена — с синхронизацией между устройствами и надёжным аудитом.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/supportdemo/"><img src="../../resources/readme/support-demo.webp" alt="Демо службы поддержки с ИИ и передачей оператору" width="100%"></a><br>
-      <strong>Служба поддержки клиентов</strong> · <a href="https://demo.githubim.com/supportdemo/">Живое демо ↗</a> · <a href="../../demo/supportdemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/supportdemo/?lang=ru"><img src="../../resources/readme/support-demo.webp" alt="Демо службы поддержки с ИИ и передачей оператору" width="100%"></a><br>
+      <strong>Служба поддержки клиентов</strong> · <a href="https://demo.githubim.com/supportdemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/supportdemo/README.md">Исходный код</a><br>
       Первичные ответы ИИ с бесшовной передачей живому оператору и полным сохранением контекста посетителя в изолированных каналах.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/livedemo/"><img src="../../resources/readme/live-demo.webp" alt="Демо прямого эфира и потоковых комментариев" width="100%"></a><br>
-      <strong>Прямой эфир и поток комментариев</strong> · <a href="https://demo.githubim.com/livedemo/">Живое демо ↗</a> · <a href="../../demo/livedemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/livedemo/?lang=ru"><img src="../../resources/readme/live-demo.webp" alt="Демо прямого эфира и потоковых комментариев" width="100%"></a><br>
+      <strong>Прямой эфир и поток комментариев</strong> · <a href="https://demo.githubim.com/livedemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/livedemo/README.md">Исходный код</a><br>
       Эфемерные комментарии в реальном времени, всплески лайков, закреплённые объявления ведущего, модерация (мут по комнате) и восстановление снимка при переподключении.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/mqttdemo/"><img src="../../resources/readme/mqtt-demo.webp" alt="Демо умного магазина MQTT 5 IoT и IM" width="100%"></a><br>
-      <strong>Умный магазин MQTT 5 (IoT × IM)</strong> · <a href="https://demo.githubim.com/mqttdemo/">Живое демо ↗</a> · <a href="../../demo/mqttdemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/mqttdemo/?lang=ru"><img src="../../resources/readme/mqtt-demo.webp" alt="Демо умного магазина MQTT 5 IoT и IM" width="100%"></a><br>
+      <strong>Умный магазин MQTT 5 (IoT × IM)</strong> · <a href="https://demo.githubim.com/mqttdemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/mqttdemo/README.md">Исходный код</a><br>
       Оповещения холодильников, удалённые команды, подтверждения QoS 1, очередь офлайн-сессий и прямой IM-чат между сотрудниками в одном кластере.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/demo/"><img src="../../resources/readme/chat-demo-en.png" alt="Демо личных и групповых чатов" width="100%"></a><br>
-      <strong>Личные и групповые чаты</strong> · <a href="https://demo.githubim.com/demo/">Живое демо ↗</a> · <a href="../../demo/chatdemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/demo/?lang=ru"><img src="../../resources/readme/chat-demo-en.png" alt="Демо личных и групповых чатов" width="100%"></a><br>
+      <strong>Личные и групповые чаты</strong> · <a href="https://demo.githubim.com/demo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/chatdemo/README.md">Исходный код</a><br>
       Упорядоченная доставка, редактирование сообщений, мультиустройственные сессии и загрузка офлайн-истории (также адаптировано под <a href="../../resources/readme/chat-demo-mobile-cn.webp">мобильные устройства</a>).
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/swarmdemo/"><img src="../../resources/readme/swarm-demo.webp" alt="Демо координации Multi-Agent Swarm" width="100%"></a><br>
-      <strong>Multi-Agent Swarm</strong> · <a href="https://demo.githubim.com/swarmdemo/">Живое демо ↗</a> · <a href="../../demo/swarmdemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/swarmdemo/?lang=ru"><img src="../../resources/readme/swarm-demo.webp" alt="Демо координации Multi-Agent Swarm" width="100%"></a><br>
+      <strong>Multi-Agent Swarm</strong> · <a href="https://demo.githubim.com/swarmdemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/swarmdemo/README.md">Исходный код</a><br>
       Групповая координация нескольких агентов (<code>ChannelType 12</code>) с избирательным пробуждением, передачей по <code>stream.finish</code>, производными ветками (Threads) и защитой от зацикливания.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/multidevicedemo/"><img src="../../resources/readme/multidevice-demo.webp" alt="Демо синхронизации устройств и принудительного отключения" width="100%"></a><br>
-      <strong>Синхронизация устройств и кик</strong> · <a href="https://demo.githubim.com/multidevicedemo/">Живое демо ↗</a> · <a href="../../demo/multidevicedemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/multidevicedemo/?lang=ru"><img src="../../resources/readme/multidevice-demo.webp" alt="Демо синхронизации устройств и принудительного отключения" width="100%"></a><br>
+      <strong>Синхронизация устройств и кик</strong> · <a href="https://demo.githubim.com/multidevicedemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/multidevicedemo/README.md">Исходный код</a><br>
       Кроссплатформенная синхронизация между телефоном, ПК и несколькими вкладками Web Slave, вытеснение однотипного Master, отзыв по сессии/устройству и догрузка в офлайне.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/webhookdemo/"><img src="../../resources/readme/webhook-demo.webp" alt="Демо модерации через Webhook и офлайн-пушей" width="100%"></a><br>
-      <strong>Модерация Webhook и офлайн-пуши</strong> · <a href="https://demo.githubim.com/webhookdemo/">Живое демо ↗</a> · <a href="../../demo/webhookdemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/webhookdemo/?lang=ru"><img src="../../resources/readme/webhook-demo.webp" alt="Демо модерации через Webhook и офлайн-пушей" width="100%"></a><br>
+      <strong>Модерация Webhook и офлайн-пуши</strong> · <a href="https://demo.githubim.com/webhookdemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/webhookdemo/README.md">Исходный код</a><br>
       Проверка подписи HMAC для <code>msg.before_send</code> (пропуск, маскировка и кастомное отклонение), идемпотентные офлайн-уведомления <code>msg.offline</code> и события статуса сессии.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/collabdemo/"><img src="../../resources/readme/collab-demo.webp" alt="Демо командной работы и эволюции сообщений" width="100%"></a><br>
-      <strong>Командная работа и эволюция сообщений</strong> · <a href="https://demo.githubim.com/collabdemo/">Живое демо ↗</a> · <a href="../../demo/collabdemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/collabdemo/?lang=ru"><img src="../../resources/readme/collab-demo.webp" alt="Демо командной работы и эволюции сообщений" width="100%"></a><br>
+      <strong>Командная работа и эволюция сообщений</strong> · <a href="https://demo.githubim.com/collabdemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/collabdemo/README.md">Исходный код</a><br>
       Редактирование сообщений на месте с оптимистичной блокировкой <code>409</code>, производные ветки <code>t1/2</code> (Threads), а также реакции и карточки согласования в реальном времени через Event Lane.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/groupguarddemo/"><img src="../../resources/readme/groupguard-demo.webp" alt="Демо управления группами и границ приватности" width="100%"></a><br>
-      <strong>Управление группами и приватность</strong> · <a href="https://demo.githubim.com/groupguarddemo/">Живое демо ↗</a> · <a href="../../demo/groupguarddemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/groupguarddemo/?lang=ru"><img src="../../resources/readme/groupguard-demo.webp" alt="Демо управления группами и границ приватности" width="100%"></a><br>
+      <strong>Управление группами и приватность</strong> · <a href="https://demo.githubim.com/groupguarddemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/groupguarddemo/README.md">Исходный код</a><br>
       Изоляция истории до вступления (<code>JoinSeq</code>), необратимая очистка (<code>DeletedToSeq</code>), белый список для объявлений, мут, чёрный список и блокировка группы.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/cmddemo/"><img src="../../resources/readme/cmd-demo.webp" alt="Демо команд SyncOnce CMD и тихих пушей" width="100%"></a><br>
-      <strong>SyncOnce CMD и тихие пуши</strong> · <a href="https://demo.githubim.com/cmddemo/">Живое демо ↗</a> · <a href="../../demo/cmddemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/cmddemo/?lang=ru"><img src="../../resources/readme/cmd-demo.webp" alt="Демо команд SyncOnce CMD и тихих пушей" width="100%"></a><br>
+      <strong>SyncOnce CMD и тихие пуши</strong> · <a href="https://demo.githubim.com/cmddemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/cmddemo/README.md">Исходный код</a><br>
       Надёжные команды <code>sync_once=1</code> от System UID с упорядоченной офлайн-доставкой и ACK, контраст с эфемерными <code>no_persist=1</code> и нулевое засорение списка чатов.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/whiteboarddemo/"><img src="../../resources/readme/whiteboard-demo.webp" alt="Демо совместной интерактивной доски в реальном времени" width="100%"></a><br>
-      <strong>Совместная доска в реальном времени</strong> · <a href="https://demo.githubim.com/whiteboarddemo/">Живое демо ↗</a> · <a href="../../demo/whiteboarddemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/whiteboarddemo/?lang=ru"><img src="../../resources/readme/whiteboard-demo.webp" alt="Демо совместной интерактивной доски в реальном времени" width="100%"></a><br>
+      <strong>Совместная доска в реальном времени</strong> · <a href="https://demo.githubim.com/whiteboarddemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/whiteboarddemo/README.md">Исходный код</a><br>
       Двухуровневая совместная работа: эфемерные курсоры и предпросмотр через <code>no_persist=1</code> (0 записей на диск) плюс долговечные векторные штрихи по порядку <code>message_seq</code> и догрузка после переподключения.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/calldemo/"><img src="../../resources/readme/call-demo.webp" alt="Демо сигнализации аудио- и видеозвонков" width="100%"></a><br>
-      <strong>Сигнализация аудио/видеозвонков</strong> · <a href="https://demo.githubim.com/calldemo/">Живое демо ↗</a> · <a href="../../demo/calldemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/calldemo/?lang=ru"><img src="../../resources/readme/call-demo.webp" alt="Демо сигнализации аудио- и видеозвонков" width="100%"></a><br>
+      <strong>Сигнализация аудио/видеозвонков</strong> · <a href="https://demo.githubim.com/calldemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/calldemo/README.md">Исходный код</a><br>
       Продакшен-сигнализация WebRTC/VoIP: проверка присутствия <code>/user/onlinestatus</code>, одновременный вызов на телефон и ПК (<code>no_persist=1</code>), мгновенная остановка звонка на других устройствах (<code>sync_once=1</code>) и сохранённые карточки звонков.
     </td>
   </tr>
   <tr>
     <td colspan="2" valign="top">
-      <a href="https://demo.githubim.com/tracedemo/"><img src="../../resources/readme/trace-demo.webp" alt="Демо рентгена трассировки сообщений и диагностики" width="100%"></a><br>
-      <strong>Рентген трассировки сообщений и диагностика</strong> · <a href="https://demo.githubim.com/tracedemo/">Живое демо ↗</a> · <a href="../../demo/tracedemo/README.md">Исходный код</a><br>
+      <a href="https://demo.githubim.com/tracedemo/?lang=ru"><img src="../../resources/readme/trace-demo.webp" alt="Демо рентгена трассировки сообщений и диагностики" width="100%"></a><br>
+      <strong>Рентген трассировки сообщений и диагностика</strong> · <a href="https://demo.githubim.com/tracedemo/?lang=ru">Живое демо ↗</a> · <a href="../../demo/tracedemo/README.md">Исходный код</a><br>
       Передавайте 32-символьный hex-заголовок <code>X-WK-Trace-ID</code>, чтобы изучать микросекундные временные шкалы Pebble WAL и кворума (<code>/debug/diagnostics/trace</code>), пакетную запись Group-Commit, доказательство отклонения по чёрному списку до записи в хранилище (<code>reason=4</code>), обратный поиск по <code>client_msg_no</code>, топологию Raft из 256 слотов и живую телеметрию <code>/top/v1/snapshot</code>.
     </td>
   </tr>
@@ -385,7 +385,7 @@ WuKongIM опирается на выдающиеся проекты с откр
 <p align="center">
   <a href="https://githubim.com">Веб-сайт</a> ·
   <a href="https://docs.githubim.com/en/">Документация</a> ·
-  <a href="https://demo.githubim.com/">Живые демо</a><br>
+  <a href="https://demo.githubim.com/?lang=ru">Живые демо</a><br>
   <a href="../../README.md">English</a> ·
   <a href="../../README_CN.md">简体中文</a> ·
   <a href="./README.zh-TW.md">繁體中文</a> ·

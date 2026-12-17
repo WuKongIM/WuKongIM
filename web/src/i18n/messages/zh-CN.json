@@ -264,6 +264,7 @@
   "nodeConfig.copied": "已复制",
   "nodeConfig.groups": "配置分组",
   "nodeConfig.group.all": "全部",
+  "nodeConfig.group.mqtt": "MQTT",
   "nodeConfig.group.node": "节点",
   "nodeConfig.group.cluster": "集群",
   "nodeConfig.group.api": "API",

@@ -31,6 +31,7 @@ var canonicalReadmeLocales = []readmeLocaleSpec{
 var (
 	htmlHrefAttrRe = regexp.MustCompile(`href="([^"]+)"`)
 	htmlSrcAttrRe  = regexp.MustCompile(`src="([^"]+)"`)
+	demoLinkRe     = regexp.MustCompile(`https://demo\.githubim\.com/[^\s")<>]*`)
 )
 
 func TestDocsI18nREADMEParityAndLinks(t *testing.T) {
@@ -119,6 +120,20 @@ func TestDocsI18nREADMEParityAndLinks(t *testing.T) {
 		}
 		checkRelativeAttrs(htmlHrefAttrRe, "href")
 		checkRelativeAttrs(htmlSrcAttrRe, "src")
+
+		// Verify every demo.githubim.com link in non-English READMEs carries ?lang=<code>.
+		if current.code != "en" {
+			demoLinks := demoLinkRe.FindAllString(body, -1)
+			if len(demoLinks) == 0 {
+				t.Errorf("%s expected demo.githubim.com links", current.path)
+			}
+			wantSuffix := "?lang=" + current.code
+			for _, link := range demoLinks {
+				if !strings.HasSuffix(link, wantSuffix) {
+					t.Errorf("%s demo link %q must end with %q", current.path, link, wantSuffix)
+				}
+			}
+		}
 	}
 }
 

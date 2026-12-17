@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://demo.githubim.com/">
+  <a href="https://demo.githubim.com/?lang=zh-TW">
     <img src="../../resources/readme/wukongim-hero.webp" alt="WuKongIM — 單一二進位檔，撐起完整的即時通訊核心" width="100%">
   </a>
 </p>
@@ -17,11 +17,11 @@
   <a href="../../go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="https://docs.githubim.com/zh/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 多架構映像"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
-  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/%E7%B7%9A%E4%B8%8A%20Demo-15%20%E5%A4%A7%E5%A0%B4%E6%99%AF-FF6B42?style=flat-square" alt="15 大線上 Demo"></a>
+  <a href="https://demo.githubim.com/?lang=zh-TW"><img src="https://img.shields.io/badge/%E7%B7%9A%E4%B8%8A%20Demo-15%20%E5%A4%A7%E5%A0%B4%E6%99%AF-FF6B42?style=flat-square" alt="15 大線上 Demo"></a>
 </p>
 
 <p align="center">
-  <a href="https://demo.githubim.com/"><strong>線上體驗 15 大 Demo ↗</strong></a> ·
+  <a href="https://demo.githubim.com/?lang=zh-TW"><strong>線上體驗 15 大 Demo ↗</strong></a> ·
   <a href="#30-秒快速上手">快速上手</a> ·
   <a href="#為什麼選擇-wukongim">核心架構</a> ·
   <a href="https://docs.githubim.com/zh/">開發者文件</a> ·
@@ -46,97 +46,97 @@
 
 ## 真實場景實測
 
-開啟 **[demo.githubim.com](https://demo.githubim.com/)**，免安裝、無需大型語言模型 API Key，直接在瀏覽器中體驗運行於真實 WuKongIM 叢集上的 **15 大端對端情境**。點擊任意預覽圖即可立即試用。
+開啟 **[demo.githubim.com](https://demo.githubim.com/?lang=zh-TW)**，免安裝、無需大型語言模型 API Key，直接在瀏覽器中體驗運行於真實 WuKongIM 叢集上的 **15 大端對端情境**。點擊任意預覽圖即可立即試用。
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/streamdemo/"><img src="../../resources/readme/stream-demo.webp" alt="AI 串流回覆 Demo" width="100%"></a><br>
-      <strong>AI 串流回覆</strong> · <a href="https://demo.githubim.com/streamdemo/">線上體驗 ↗</a> · <a href="../../demo/streamdemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/streamdemo/?lang=zh-TW"><img src="../../resources/readme/stream-demo.webp" alt="AI 串流回覆 Demo" width="100%"></a><br>
+      <strong>AI 串流回覆</strong> · <a href="https://demo.githubim.com/streamdemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/streamdemo/README.md">原始碼</a><br>
       透過持久化可靠頻道逐段推送 LLM 輸出，原生支援生成中斷取消、異常邊界與斷線重連恢復。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/agentdemo/"><img src="../../resources/readme/agent-demo.webp" alt="Agent 工具呼叫與人工確認 Demo" width="100%"></a><br>
-      <strong>Agent 任務助理</strong> · <a href="https://demo.githubim.com/agentdemo/">線上體驗 ↗</a> · <a href="../../demo/agentdemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/agentdemo/?lang=zh-TW"><img src="../../resources/readme/agent-demo.webp" alt="Agent 工具呼叫與人工確認 Demo" width="100%"></a><br>
+      <strong>Agent 任務助理</strong> · <a href="https://demo.githubim.com/agentdemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/agentdemo/README.md">原始碼</a><br>
       即時工具呼叫軌跡、高風險操作人工核准卡片、暫停與取消——跨裝置即時同步且全鏈路持久化稽核。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/supportdemo/"><img src="../../resources/readme/support-demo.webp" alt="線上客服 AI 接待與人工接手 Demo" width="100%"></a><br>
-      <strong>線上客服工作台</strong> · <a href="https://demo.githubim.com/supportdemo/">線上體驗 ↗</a> · <a href="../../demo/supportdemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/supportdemo/?lang=zh-TW"><img src="../../resources/readme/support-demo.webp" alt="線上客服 AI 接待與人工接手 Demo" width="100%"></a><br>
+      <strong>線上客服工作台</strong> · <a href="https://demo.githubim.com/supportdemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/supportdemo/README.md">原始碼</a><br>
       AI 第一線自動回覆並無縫轉接真人客服，在獨立隔離頻道中完整保留訪客對話脈絡。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/livedemo/"><img src="../../resources/readme/live-demo.webp" alt="直播互動與彈幕 Demo" width="100%"></a><br>
-      <strong>直播間與即時彈幕</strong> · <a href="https://demo.githubim.com/livedemo/">線上體驗 ↗</a> · <a href="../../demo/livedemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/livedemo/?lang=zh-TW"><img src="../../resources/readme/live-demo.webp" alt="直播互動與彈幕 Demo" width="100%"></a><br>
+      <strong>直播間與即時彈幕</strong> · <a href="https://demo.githubim.com/livedemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/livedemo/README.md">原始碼</a><br>
       高並行瞬時彈幕、爆量按讚、主持人置頂公告、單房間禁言管理與斷線快照恢復。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/mqttdemo/"><img src="../../resources/readme/mqtt-demo.webp" alt="MQTT 5 智慧門市 IoT 與 IM 整合 Demo" width="100%"></a><br>
-      <strong>MQTT 5 智慧門市（IoT × IM）</strong> · <a href="https://demo.githubim.com/mqttdemo/">線上體驗 ↗</a> · <a href="../../demo/mqttdemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/mqttdemo/?lang=zh-TW"><img src="../../resources/readme/mqtt-demo.webp" alt="MQTT 5 智慧門市 IoT 與 IM 整合 Demo" width="100%"></a><br>
+      <strong>MQTT 5 智慧門市（IoT × IM）</strong> · <a href="https://demo.githubim.com/mqttdemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/mqttdemo/README.md">原始碼</a><br>
       冷凍櫃告警、遠端控制指令、QoS 1 回執、離線工作階段積壓補發，並在同一個叢集內與門市同事即時 IM 協作。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/demo/"><img src="../../resources/readme/chat-demo-en.png" alt="一對一與群組聊天 Demo" width="100%"></a><br>
-      <strong>一對一與群組聊天</strong> · <a href="https://demo.githubim.com/demo/">線上體驗 ↗</a> · <a href="../../demo/chatdemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/demo/?lang=zh-TW"><img src="../../resources/readme/chat-demo-en.png" alt="一對一與群組聊天 Demo" width="100%"></a><br>
+      <strong>一對一與群組聊天</strong> · <a href="https://demo.githubim.com/demo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/chatdemo/README.md">原始碼</a><br>
       頻道內嚴格有序投遞、訊息編輯、多裝置工作階段與離線歷史紀錄拉取（亦支援<a href="../../resources/readme/chat-demo-mobile-cn.webp">行動端響應式介面</a>）。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/swarmdemo/"><img src="../../resources/readme/swarm-demo.webp" alt="Multi-Agent 蜂群協作 Demo" width="100%"></a><br>
-      <strong>Multi-Agent 蜂群協作</strong> · <a href="https://demo.githubim.com/swarmdemo/">線上體驗 ↗</a> · <a href="../../demo/swarmdemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/swarmdemo/?lang=zh-TW"><img src="../../resources/readme/swarm-demo.webp" alt="Multi-Agent 蜂群協作 Demo" width="100%"></a><br>
+      <strong>Multi-Agent 蜂群協作</strong> · <a href="https://demo.githubim.com/swarmdemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/swarmdemo/README.md">原始碼</a><br>
       多代理人群組協作（<code>ChannelType 12</code>），支援選擇性喚醒、<code>stream.finish</code> 終態交接、派生討論串（Thread）與防無窮迴圈熔斷。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/multidevicedemo/"><img src="../../resources/readme/multidevice-demo.webp" alt="多裝置同步與互踢 Demo" width="100%"></a><br>
-      <strong>多裝置同步與互踢</strong> · <a href="https://demo.githubim.com/multidevicedemo/">線上體驗 ↗</a> · <a href="../../demo/multidevicedemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/multidevicedemo/?lang=zh-TW"><img src="../../resources/readme/multidevice-demo.webp" alt="多裝置同步與互踢 Demo" width="100%"></a><br>
+      <strong>多裝置同步與互踢</strong> · <a href="https://demo.githubim.com/multidevicedemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/multidevicedemo/README.md">原始碼</a><br>
       手機、電腦與多頁籤 Web Slave 跨平台同步、同類型 Master 登入互踢、單一工作階段/裝置精準撤銷與離線補齊。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/webhookdemo/"><img src="../../resources/readme/webhook-demo.webp" alt="Webhook 內容審核與離線推播 Demo" width="100%"></a><br>
-      <strong>Webhook 審核與離線推播</strong> · <a href="https://demo.githubim.com/webhookdemo/">線上體驗 ↗</a> · <a href="../../demo/webhookdemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/webhookdemo/?lang=zh-TW"><img src="../../resources/readme/webhook-demo.webp" alt="Webhook 內容審核與離線推播 Demo" width="100%"></a><br>
+      <strong>Webhook 審核與離線推播</strong> · <a href="https://demo.githubim.com/webhookdemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/webhookdemo/README.md">原始碼</a><br>
       HMAC 簽章驗證之 <code>msg.before_send</code> 放行、遮罩改寫與自訂拒收，搭配冪等 <code>msg.offline</code> 鎖定畫面推播與連線狀態回呼事件。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/collabdemo/"><img src="../../resources/readme/collab-demo.webp" alt="團隊協作與訊息演進 Demo" width="100%"></a><br>
-      <strong>團隊協作與訊息演進</strong> · <a href="https://demo.githubim.com/collabdemo/">線上體驗 ↗</a> · <a href="../../demo/collabdemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/collabdemo/?lang=zh-TW"><img src="../../resources/readme/collab-demo.webp" alt="團隊協作與訊息演進 Demo" width="100%"></a><br>
+      <strong>團隊協作與訊息演進</strong> · <a href="https://demo.githubim.com/collabdemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/collabdemo/README.md">原始碼</a><br>
       具備 <code>409</code> 樂觀鎖保護的原地訊息編輯、原生派生 <code>t1/2</code> 討論串（Thread），以及即時 Event Lane 表情表態與簽核卡片。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/groupguarddemo/"><img src="../../resources/readme/groupguard-demo.webp" alt="群組治理與隱私邊界 Demo" width="100%"></a><br>
-      <strong>群組治理與隱私邊界</strong> · <a href="https://demo.githubim.com/groupguarddemo/">線上體驗 ↗</a> · <a href="../../demo/groupguarddemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/groupguarddemo/?lang=zh-TW"><img src="../../resources/readme/groupguard-demo.webp" alt="群組治理與隱私邊界 Demo" width="100%"></a><br>
+      <strong>群組治理與隱私邊界</strong> · <a href="https://demo.githubim.com/groupguarddemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/groupguarddemo/README.md">原始碼</a><br>
       <code>JoinSeq</code> 入群前歷史隔離、<code>DeletedToSeq</code> 清空紀錄永不重現、公告模式白名單、禁言、黑名單與群組封鎖控制。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/cmddemo/"><img src="../../resources/readme/cmd-demo.webp" alt="SyncOnce 業務指令與靜默推播 Demo" width="100%"></a><br>
-      <strong>SyncOnce 指令與靜默推播（CMD）</strong> · <a href="https://demo.githubim.com/cmddemo/">線上體驗 ↗</a> · <a href="../../demo/cmddemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/cmddemo/?lang=zh-TW"><img src="../../resources/readme/cmd-demo.webp" alt="SyncOnce 業務指令與靜默推播 Demo" width="100%"></a><br>
+      <strong>SyncOnce 指令與靜默推播（CMD）</strong> · <a href="https://demo.githubim.com/cmddemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/cmddemo/README.md">原始碼</a><br>
       System UID <code>sync_once=1</code> 可靠業務指令，支援離線有序重播與 ACK，對照 <code>no_persist=1</code> 瞬時訊號，且完全不污染聊天收件匣。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/whiteboarddemo/"><img src="../../resources/readme/whiteboard-demo.webp" alt="多人即時協作白板 Demo" width="100%"></a><br>
-      <strong>多人即時協作白板</strong> · <a href="https://demo.githubim.com/whiteboarddemo/">線上體驗 ↗</a> · <a href="../../demo/whiteboarddemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/whiteboarddemo/?lang=zh-TW"><img src="../../resources/readme/whiteboard-demo.webp" alt="多人即時協作白板 Demo" width="100%"></a><br>
+      <strong>多人即時協作白板</strong> · <a href="https://demo.githubim.com/whiteboarddemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/whiteboarddemo/README.md">原始碼</a><br>
       雙層即時協作模式：<code>no_persist=1</code> 瞬時游標與即時預覽（不寫入磁碟），結合 <code>message_seq</code> 有序持久化向量筆畫重播與離線補幀。
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/calldemo/"><img src="../../resources/readme/call-demo.webp" alt="語音與視訊通話信令 Demo" width="100%"></a><br>
-      <strong>語音／視訊通話信令</strong> · <a href="https://demo.githubim.com/calldemo/">線上體驗 ↗</a> · <a href="../../demo/calldemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/calldemo/?lang=zh-TW"><img src="../../resources/readme/call-demo.webp" alt="語音與視訊通話信令 Demo" width="100%"></a><br>
+      <strong>語音／視訊通話信令</strong> · <a href="https://demo.githubim.com/calldemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/calldemo/README.md">原始碼</a><br>
       生產級 WebRTC／VoIP 信令範式：<code>/user/onlinestatus</code> 線上探測、手機與電腦雙端同振（<code>no_persist=1</code>）、跨裝置秒停振鈴（<code>sync_once=1</code>）與持久化通話卡片。
     </td>
   </tr>
   <tr>
     <td colspan="2" valign="top">
-      <a href="https://demo.githubim.com/tracedemo/"><img src="../../resources/readme/trace-demo.webp" alt="訊息全鏈路 X 光透視與診斷 Demo" width="100%"></a><br>
-      <strong>訊息全鏈路 X 光透視與診斷</strong> · <a href="https://demo.githubim.com/tracedemo/">線上體驗 ↗</a> · <a href="../../demo/tracedemo/README.md">原始碼</a><br>
+      <a href="https://demo.githubim.com/tracedemo/?lang=zh-TW"><img src="../../resources/readme/trace-demo.webp" alt="訊息全鏈路 X 光透視與診斷 Demo" width="100%"></a><br>
+      <strong>訊息全鏈路 X 光透視與診斷</strong> · <a href="https://demo.githubim.com/tracedemo/?lang=zh-TW">線上體驗 ↗</a> · <a href="../../demo/tracedemo/README.md">原始碼</a><br>
       注入 32 位十六進位 <code>X-WK-Trace-ID</code> 標頭，透過 <code>/debug/diagnostics/trace</code> 即時檢視微秒級 Pebble WAL 與 Quorum 火焰時間軸、Group-Commit 批次合併、儲存前置黑名單攔截實證（<code>reason=4</code>）、<code>client_msg_no</code> 反向查詢、256 雜湊槽 Raft 拓撲，以及 <code>/top/v1/snapshot</code> 即時遙測數據。
     </td>
   </tr>
@@ -385,7 +385,7 @@ WuKongIM 站在眾多優秀開源專案的肩膀上，特別感謝以下專案�
 <p align="center">
   <a href="https://githubim.com">官方網站</a> ·
   <a href="https://docs.githubim.com/zh/">開發者文件</a> ·
-  <a href="https://demo.githubim.com/">線上 Demo</a><br>
+  <a href="https://demo.githubim.com/?lang=zh-TW">線上 Demo</a><br>
   <a href="../../README.md">English</a> ·
   <a href="../../README_CN.md">简体中文</a> ·
   <strong>繁體中文</strong> ·

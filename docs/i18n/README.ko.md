@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://demo.githubim.com/">
+  <a href="https://demo.githubim.com/?lang=ko">
     <img src="../../resources/readme/wukongim-hero.webp" alt="WuKongIM — 하나의 바이너리로 완성하는 실시간 메시징 코어." width="100%">
   </a>
 </p>
@@ -17,11 +17,11 @@
   <a href="../../go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 멀티 아키텍처"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
-  <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15개 라이브 데모"></a>
+  <a href="https://demo.githubim.com/?lang=ko"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15개 라이브 데모"></a>
 </p>
 
 <p align="center">
-  <a href="https://demo.githubim.com/"><strong>15개 라이브 데모 체험 ↗</strong></a> ·
+  <a href="https://demo.githubim.com/?lang=ko"><strong>15개 라이브 데모 체험 ↗</strong></a> ·
   <a href="#30초-빠른-시작">빠른 시작</a> ·
   <a href="#왜-wukongim인가요">아키텍처</a> ·
   <a href="https://docs.githubim.com/en/">문서</a> ·
@@ -46,97 +46,97 @@
 
 ## 직접 체험해 보기
 
-실제 WuKongIM 클러스터에서 구동되는 **15가지 엔드투엔드 시나리오**를 **[demo.githubim.com](https://demo.githubim.com/)**에서 설치 없이, LLM API 키 없이 바로 체험할 수 있습니다. 원하는 미리보기를 클릭해 브라우저에서 즉시 실행해 보세요.
+실제 WuKongIM 클러스터에서 구동되는 **15가지 엔드투엔드 시나리오**를 **[demo.githubim.com](https://demo.githubim.com/?lang=ko)**에서 설치 없이, LLM API 키 없이 바로 체험할 수 있습니다. 원하는 미리보기를 클릭해 브라우저에서 즉시 실행해 보세요.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/streamdemo/"><img src="../../resources/readme/stream-demo.webp" alt="AI 스트리밍 응답 데모" width="100%"></a><br>
-      <strong>AI 스트리밍 응답</strong> · <a href="https://demo.githubim.com/streamdemo/">라이브 데모 ↗</a> · <a href="../../demo/streamdemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/streamdemo/?lang=ko"><img src="../../resources/readme/stream-demo.webp" alt="AI 스트리밍 응답 데모" width="100%"></a><br>
+      <strong>AI 스트리밍 응답</strong> · <a href="https://demo.githubim.com/streamdemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/streamdemo/README.md">소스 코드</a><br>
       영속 채널을 통한 LLM 증분 스트리밍 출력. 스트림 도중 취소, 오류 경계 처리, 재연결 복구를 지원합니다.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/agentdemo/"><img src="../../resources/readme/agent-demo.webp" alt="Agent 도구 호출 및 승인 데모" width="100%"></a><br>
-      <strong>Agent 작업 어시스턴트</strong> · <a href="https://demo.githubim.com/agentdemo/">라이브 데모 ↗</a> · <a href="../../demo/agentdemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/agentdemo/?lang=ko"><img src="../../resources/readme/agent-demo.webp" alt="Agent 도구 호출 및 승인 데모" width="100%"></a><br>
+      <strong>Agent 작업 어시스턴트</strong> · <a href="https://demo.githubim.com/agentdemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/agentdemo/README.md">소스 코드</a><br>
       실시간 도구 호출 트레이스, Human-in-the-Loop 승인 카드, 일시 중지 및 취소 — 멀티 디바이스 동기화와 영구 감사 로그를 제공합니다.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/supportdemo/"><img src="../../resources/readme/support-demo.webp" alt="고객 상담 AI 및 상담원 인계 데모" width="100%"></a><br>
-      <strong>고객 상담 데스크</strong> · <a href="https://demo.githubim.com/supportdemo/">라이브 데모 ↗</a> · <a href="../../demo/supportdemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/supportdemo/?lang=ko"><img src="../../resources/readme/support-demo.webp" alt="고객 상담 AI 및 상담원 인계 데모" width="100%"></a><br>
+      <strong>고객 상담 데스크</strong> · <a href="https://demo.githubim.com/supportdemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/supportdemo/README.md">소스 코드</a><br>
       AI 1차 응대에서 전문 상담원으로의 매끄러운 인계. 격리된 채널 전반에서 방문자 대화 맥락을 온전히 유지합니다.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/livedemo/"><img src="../../resources/readme/live-demo.webp" alt="라이브 룸 및 실시간 탄막 데모" width="100%"></a><br>
-      <strong>라이브 룸 및 실시간 탄막</strong> · <a href="https://demo.githubim.com/livedemo/">라이브 데모 ↗</a> · <a href="../../demo/livedemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/livedemo/?lang=ko"><img src="../../resources/readme/live-demo.webp" alt="라이브 룸 및 실시간 탄막 데모" width="100%"></a><br>
+      <strong>라이브 룸 및 실시간 탄막</strong> · <a href="https://demo.githubim.com/livedemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/livedemo/README.md">소스 코드</a><br>
       비영속 실시간 탄막, 대량 좋아요 버스트, 호스트 고정 공지, 룸별 음소거 관리 및 재연결 스냅샷 복구.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/mqttdemo/"><img src="../../resources/readme/mqtt-demo.webp" alt="MQTT 5 스마트 스토어 IoT 및 IM 데모" width="100%"></a><br>
-      <strong>MQTT 5 스마트 스토어 (IoT × IM)</strong> · <a href="https://demo.githubim.com/mqttdemo/">라이브 데모 ↗</a> · <a href="../../demo/mqttdemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/mqttdemo/?lang=ko"><img src="../../resources/readme/mqtt-demo.webp" alt="MQTT 5 스마트 스토어 IoT 및 IM 데모" width="100%"></a><br>
+      <strong>MQTT 5 스마트 스토어 (IoT × IM)</strong> · <a href="https://demo.githubim.com/mqttdemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/mqttdemo/README.md">소스 코드</a><br>
       냉동고 경보, 원격 제어 명령, QoS 1 수신 확인, 오프라인 세션 적체 복구 및 매장 직원 간 IM 협업을 단일 클러스터에서 처리합니다.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/demo/"><img src="../../resources/readme/chat-demo-en.png" alt="1:1 및 그룹 채팅 데모" width="100%"></a><br>
-      <strong>1:1 및 그룹 채팅</strong> · <a href="https://demo.githubim.com/demo/">라이브 데모 ↗</a> · <a href="../../demo/chatdemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/demo/?lang=ko"><img src="../../resources/readme/chat-demo-en.png" alt="1:1 및 그룹 채팅 데모" width="100%"></a><br>
+      <strong>1:1 및 그룹 채팅</strong> · <a href="https://demo.githubim.com/demo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/chatdemo/README.md">소스 코드</a><br>
       순서 보장 전달, 메시지 수정, 멀티 디바이스 세션 및 오프라인 히스토리 복구(<a href="../../resources/readme/chat-demo-mobile-cn.webp">모바일 반응형 UI</a> 지원).
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/swarmdemo/"><img src="../../resources/readme/swarm-demo.webp" alt="Multi-Agent Swarm 협업 데모" width="100%"></a><br>
-      <strong>Multi-Agent Swarm</strong> · <a href="https://demo.githubim.com/swarmdemo/">라이브 데모 ↗</a> · <a href="../../demo/swarmdemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/swarmdemo/?lang=ko"><img src="../../resources/readme/swarm-demo.webp" alt="Multi-Agent Swarm 협업 데모" width="100%"></a><br>
+      <strong>Multi-Agent Swarm</strong> · <a href="https://demo.githubim.com/swarmdemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/swarmdemo/README.md">소스 코드</a><br>
       다중 에이전트 그룹 협업(<code>ChannelType 12</code>): 선택적 호출(Wakeup), <code>stream.finish</code> 핸드오프, 파생 스레드(Thread) 및 무한 루프 가드.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/multidevicedemo/"><img src="../../resources/readme/multidevice-demo.webp" alt="멀티 디바이스 동기화 및 강제 로그아웃 데모" width="100%"></a><br>
-      <strong>멀티 디바이스 동기화 및 강제 로그아웃</strong> · <a href="https://demo.githubim.com/multidevicedemo/">라이브 데모 ↗</a> · <a href="../../demo/multidevicedemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/multidevicedemo/?lang=ko"><img src="../../resources/readme/multidevice-demo.webp" alt="멀티 디바이스 동기화 및 강제 로그아웃 데모" width="100%"></a><br>
+      <strong>멀티 디바이스 동기화 및 강제 로그아웃</strong> · <a href="https://demo.githubim.com/multidevicedemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/multidevicedemo/README.md">소스 코드</a><br>
       모바일, PC, 멀티탭 Web Slave 간 크로스 플랫폼 동기화, 동일 유형 Master 중복 로그인 차단, 세션/디바이스 단위 해지 및 오프라인 따라잡기.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/webhookdemo/"><img src="../../resources/readme/webhook-demo.webp" alt="Webhook 모더레이션 및 오프라인 푸시 데모" width="100%"></a><br>
-      <strong>Webhook 모더레이션 및 오프라인 푸시</strong> · <a href="https://demo.githubim.com/webhookdemo/">라이브 데모 ↗</a> · <a href="../../demo/webhookdemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/webhookdemo/?lang=ko"><img src="../../resources/readme/webhook-demo.webp" alt="Webhook 모더레이션 및 오프라인 푸시 데모" width="100%"></a><br>
+      <strong>Webhook 모더레이션 및 오프라인 푸시</strong> · <a href="https://demo.githubim.com/webhookdemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/webhookdemo/README.md">소스 코드</a><br>
       HMAC 서명 검증 기반 <code>msg.before_send</code> 허용·마스킹 치환·사용자 정의 차단, 멱등 <code>msg.offline</code> 잠금화면 푸시 및 세션 상태 이벤트.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/collabdemo/"><img src="../../resources/readme/collab-demo.webp" alt="팀 협업 및 메시지 진화 데모" width="100%"></a><br>
-      <strong>팀 협업 및 메시지 진화</strong> · <a href="https://demo.githubim.com/collabdemo/">라이브 데모 ↗</a> · <a href="../../demo/collabdemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/collabdemo/?lang=ko"><img src="../../resources/readme/collab-demo.webp" alt="팀 협업 및 메시지 진화 데모" width="100%"></a><br>
+      <strong>팀 협업 및 메시지 진화</strong> · <a href="https://demo.githubim.com/collabdemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/collabdemo/README.md">소스 코드</a><br>
       <code>409</code> 낙관적 잠금 기반 인플레이스 메시지 수정, 파생 <code>t1/2</code> 스레드, 실시간 Event Lane 리액션 및 승인 카드.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/groupguarddemo/"><img src="../../resources/readme/groupguard-demo.webp" alt="그룹 거버넌스 및 프라이버시 경계 데모" width="100%"></a><br>
-      <strong>그룹 거버넌스 및 프라이버시 경계</strong> · <a href="https://demo.githubim.com/groupguarddemo/">라이브 데모 ↗</a> · <a href="../../demo/groupguarddemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/groupguarddemo/?lang=ko"><img src="../../resources/readme/groupguard-demo.webp" alt="그룹 거버넌스 및 프라이버시 경계 데모" width="100%"></a><br>
+      <strong>그룹 거버넌스 및 프라이버시 경계</strong> · <a href="https://demo.githubim.com/groupguarddemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/groupguarddemo/README.md">소스 코드</a><br>
       <code>JoinSeq</code> 가입 전 대화 내역 격리, <code>DeletedToSeq</code> 삭제 후 재노출 방지, 공지 화이트리스트, 음소거, 차단 목록 및 밴 제어.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/cmddemo/"><img src="../../resources/readme/cmd-demo.webp" alt="SyncOnce CMD 및 사일런트 푸시 데모" width="100%"></a><br>
-      <strong>SyncOnce CMD 및 사일런트 푸시</strong> · <a href="https://demo.githubim.com/cmddemo/">라이브 데모 ↗</a> · <a href="../../demo/cmddemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/cmddemo/?lang=ko"><img src="../../resources/readme/cmd-demo.webp" alt="SyncOnce CMD 및 사일런트 푸시 데모" width="100%"></a><br>
+      <strong>SyncOnce CMD 및 사일런트 푸시</strong> · <a href="https://demo.githubim.com/cmddemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/cmddemo/README.md">소스 코드</a><br>
       System UID <code>sync_once=1</code> 신뢰성 명령(오프라인 순서 재전송 및 ACK), <code>no_persist=1</code> 일시 신호 비교, 채팅 목록 오염 제로.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/whiteboarddemo/"><img src="../../resources/readme/whiteboard-demo.webp" alt="실시간 협업 화이트보드 데모" width="100%"></a><br>
-      <strong>실시간 협업 화이트보드</strong> · <a href="https://demo.githubim.com/whiteboarddemo/">라이브 데모 ↗</a> · <a href="../../demo/whiteboarddemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/whiteboarddemo/?lang=ko"><img src="../../resources/readme/whiteboard-demo.webp" alt="실시간 협업 화이트보드 데모" width="100%"></a><br>
+      <strong>실시간 협업 화이트보드</strong> · <a href="https://demo.githubim.com/whiteboarddemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/whiteboarddemo/README.md">소스 코드</a><br>
       이중 레이어 실시간 협업: <code>no_persist=1</code> 일시 커서 및 드로잉 미리보기(저장 0건) + <code>message_seq</code> 순서 보장 영구 벡터 리플레이 및 오프라인 복구.
     </td>
     <td width="50%" valign="top">
-      <a href="https://demo.githubim.com/calldemo/"><img src="../../resources/readme/call-demo.webp" alt="음성 및 영상 통화 시그널링 데모" width="100%"></a><br>
-      <strong>음성/영상 통화 시그널링</strong> · <a href="https://demo.githubim.com/calldemo/">라이브 데모 ↗</a> · <a href="../../demo/calldemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/calldemo/?lang=ko"><img src="../../resources/readme/call-demo.webp" alt="음성 및 영상 통화 시그널링 데모" width="100%"></a><br>
+      <strong>음성/영상 통화 시그널링</strong> · <a href="https://demo.githubim.com/calldemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/calldemo/README.md">소스 코드</a><br>
       프로덕션 WebRTC/VoIP 시그널링: <code>/user/onlinestatus</code> 온라인 확인, 모바일+PC 동시 벨 울림(<code>no_persist=1</code>), 타 기기 즉시 울림 중지(<code>sync_once=1</code>), 영구 통화 기록 카드.
     </td>
   </tr>
   <tr>
     <td colspan="2" valign="top">
-      <a href="https://demo.githubim.com/tracedemo/"><img src="../../resources/readme/trace-demo.webp" alt="메시지 트레이스 X-Ray 및 진단 데모" width="100%"></a><br>
-      <strong>메시지 트레이스 X-Ray 및 진단</strong> · <a href="https://demo.githubim.com/tracedemo/">라이브 데모 ↗</a> · <a href="../../demo/tracedemo/README.md">소스 코드</a><br>
+      <a href="https://demo.githubim.com/tracedemo/?lang=ko"><img src="../../resources/readme/trace-demo.webp" alt="메시지 트레이스 X-Ray 및 진단 데모" width="100%"></a><br>
+      <strong>메시지 트레이스 X-Ray 및 진단</strong> · <a href="https://demo.githubim.com/tracedemo/?lang=ko">라이브 데모 ↗</a> · <a href="../../demo/tracedemo/README.md">소스 코드</a><br>
       32자리 16진수 <code>X-WK-Trace-ID</code> 헤더를 주입해 <code>/debug/diagnostics/trace</code>에서 마이크로초 단위 Pebble WAL 및 Quorum 플레임 타임라인, Group-Commit 배칭, 저장 전 차단 목록 거절 증명(<code>reason=4</code>), <code>client_msg_no</code> 역추적, 256-슬롯 Raft 토폴로지, 실시간 <code>/top/v1/snapshot</code> 텔레메트리를 확인하세요.
     </td>
   </tr>
@@ -385,7 +385,7 @@ WuKongIM은 뛰어난 오픈소스 프로젝트들의 기반 위에 세워졌습
 <p align="center">
   <a href="https://githubim.com">웹사이트</a> ·
   <a href="https://docs.githubim.com/en/">문서</a> ·
-  <a href="https://demo.githubim.com/">라이브 데모</a><br>
+  <a href="https://demo.githubim.com/?lang=ko">라이브 데모</a><br>
   <a href="../../README.md">English</a> ·
   <a href="../../README_CN.md">简体中文</a> ·
   <a href="./README.zh-TW.md">繁體中文</a> ·
