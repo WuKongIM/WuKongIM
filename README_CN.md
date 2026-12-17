@@ -25,8 +25,18 @@
   <a href="#30-秒快速上手">快速上手</a> ·
   <a href="#为什么选择-wukongim">核心架构</a> ·
   <a href="https://docs.githubim.com/zh/">开发者文档</a> ·
-  <a href="https://docs.githubim.com/v3">v3.0.0 发布页</a> ·
-  <a href="./README.md">English</a>
+  <a href="https://docs.githubim.com/v3">v3.0.0 发布页</a>
+</p>
+
+<p align="center">
+  <a href="./README.md">English</a> ·
+  <strong>简体中文</strong> ·
+  <a href="./docs/i18n/README.zh-TW.md">繁體中文</a> ·
+  <a href="./docs/i18n/README.ja.md">日本語</a> ·
+  <a href="./docs/i18n/README.ko.md">한국어</a> ·
+  <a href="./docs/i18n/README.es.md">Español</a> ·
+  <a href="./docs/i18n/README.pt-BR.md">Português</a> ·
+  <a href="./docs/i18n/README.ru.md">Русский</a>
 </p>
 
 > [!TIP]
@@ -376,7 +386,14 @@ WuKongIM 的构建离不开众多优秀开源项目的支持，特别感谢以�
 <p align="center">
   <a href="https://githubim.com">官网</a> ·
   <a href="https://docs.githubim.com/zh/">文档</a> ·
-  <a href="https://demo.githubim.com/">在线 Demo</a> ·
-  <a href="./README.md">English</a><br>
+  <a href="https://demo.githubim.com/">在线 Demo</a><br>
+  <a href="./README.md">English</a> ·
+  <strong>简体中文</strong> ·
+  <a href="./docs/i18n/README.zh-TW.md">繁體中文</a> ·
+  <a href="./docs/i18n/README.ja.md">日本語</a> ·
+  <a href="./docs/i18n/README.ko.md">한국어</a> ·
+  <a href="./docs/i18n/README.es.md">Español</a> ·
+  <a href="./docs/i18n/README.pt-BR.md">Português</a> ·
+  <a href="./docs/i18n/README.ru.md">Русский</a><br>
   采用 <a href="./LICENSE">Apache License 2.0</a> 开源许可证。
 </p>

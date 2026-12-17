@@ -25,8 +25,18 @@
   <a href="#quick-start-30-seconds">Quick Start</a> ·
   <a href="#why-wukongim">Architecture</a> ·
   <a href="https://docs.githubim.com/en/">Documentation</a> ·
-  <a href="https://docs.githubim.com/v3">v3.0.0 Launch</a> ·
-  <a href="./README_CN.md">简体中文</a>
+  <a href="https://docs.githubim.com/v3">v3.0.0 Launch</a>
+</p>
+
+<p align="center">
+  <strong>English</strong> ·
+  <a href="./README_CN.md">简体中文</a> ·
+  <a href="./docs/i18n/README.zh-TW.md">繁體中文</a> ·
+  <a href="./docs/i18n/README.ja.md">日本語</a> ·
+  <a href="./docs/i18n/README.ko.md">한국어</a> ·
+  <a href="./docs/i18n/README.es.md">Español</a> ·
+  <a href="./docs/i18n/README.pt-BR.md">Português</a> ·
+  <a href="./docs/i18n/README.ru.md">Русский</a>
 </p>
 
 > [!TIP]
@@ -375,7 +385,14 @@ And thanks to every contributor and community member who reports issues, benchma
 <p align="center">
   <a href="https://githubim.com">Website</a> ·
   <a href="https://docs.githubim.com/en/">Documentation</a> ·
-  <a href="https://demo.githubim.com/">Live Demos</a> ·
-  <a href="./README_CN.md">简体中文</a><br>
+  <a href="https://demo.githubim.com/">Live Demos</a><br>
+  <strong>English</strong> ·
+  <a href="./README_CN.md">简体中文</a> ·
+  <a href="./docs/i18n/README.zh-TW.md">繁體中文</a> ·
+  <a href="./docs/i18n/README.ja.md">日本語</a> ·
+  <a href="./docs/i18n/README.ko.md">한국어</a> ·
+  <a href="./docs/i18n/README.es.md">Español</a> ·
+  <a href="./docs/i18n/README.pt-BR.md">Português</a> ·
+  <a href="./docs/i18n/README.ru.md">Русский</a><br>
   Licensed under the <a href="./LICENSE">Apache License 2.0</a>.
 </p>
