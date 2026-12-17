@@ -424,7 +424,7 @@ func (s *TransportServer) serviceOptions(serviceID uint8) transport.ServiceOptio
 	// retirement on any Done() observation, panic, or cancellation race).
 	switch serviceID {
 	case MsgSlotRaft, MsgSlotRaftBatch, RPCControlRaft,
-		RPCChannelQuorumExchange,
+		RPCChannelAuthoritySend, RPCChannelQuorumExchange,
 		RPCNodeSendPermissions, RPCNodeMessageUpdates, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotChannelMetadata, RPCSlotRuntimeMetadata, RPCSlotStatus,
 		RPCPresenceAuthority, RPCDeliveryPush,
 		RPCChannelLastVisible, RPCChannelConversationHeads, RPCChannelCommittedReads:

@@ -28,6 +28,7 @@ type Runtime struct {
 	// older worker reloads the latest physical count before it reaches the sink.
 	inflightObservationMu sync.Mutex
 	tickSlots             []*slot
+	tickFlushMu           sync.Mutex
 
 	// readBarrierMu protects the Runtime-scoped readBarrierRequest and batch free-lists.
 	// Keeping pooled channels scoped to this Runtime preserves testing/synctest bubbles.
@@ -156,7 +157,7 @@ func (r *Runtime) runTicker() {
 		case <-r.stopCh:
 			return
 		case <-ticker.C:
-			r.enqueueTickForOpenSlots()
+			r.runBatchedTickPass()
 		case <-r.readWaveWake:
 			armed, flushEarly, deadline := r.readWaveTimerState()
 			if !armed {
@@ -193,6 +194,55 @@ func (r *Runtime) runTicker() {
 	}
 }
 
+// runBatchedTickPass executes one periodic tick pass across all open Slots:
+// idle multi-voter leader Slots tick inline under exclusive scheduler ownership
+// so their periodic MsgHeartbeat frames pack into one shared Transport.Send
+// batch, while followers, single-voter Slots, tracing Slots, and busy Slots
+// fall back to markTickPending + scheduler enqueue without holding r.mu.
+func (r *Runtime) runBatchedTickPass() {
+	r.tickFlushMu.Lock()
+	defer r.tickFlushMu.Unlock()
+	r.runBatchedTickPassLocked()
+}
+
+func (r *Runtime) runBatchedTickPassLocked() {
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return
+	}
+	slots := r.tickSlots[:0]
+	for _, g := range r.slots {
+		slots = append(slots, g)
+	}
+	r.mu.RUnlock()
+	if len(slots) == 0 {
+		r.tickSlots = slots[:0]
+		return
+	}
+
+	batchTx := borrowBatchTransport()
+	defer releaseBatchTransport(batchTx)
+	for _, g := range slots {
+		select {
+		case <-r.stopCh:
+			clear(slots)
+			r.tickSlots = slots[:0]
+			return
+		default:
+		}
+		if !r.tryInlineTick(g, batchTx) {
+			g.markTickPending()
+			r.scheduler.enqueue(g.id)
+		}
+	}
+	clear(slots)
+	r.tickSlots = slots[:0]
+	if len(batchTx.envelopes) > 0 {
+		_ = r.opts.Transport.Send(context.Background(), batchTx.envelopes)
+	}
+}
+
 func (r *Runtime) enqueueTickForOpenSlots() {
 	slots := r.tickSlots[:0]
 	r.mu.RLock()
@@ -206,6 +256,49 @@ func (r *Runtime) enqueueTickForOpenSlots() {
 	}
 	clear(slots)
 	r.tickSlots = slots[:0]
+}
+
+// tryInlineTick executes one periodic Raft tick inline on an idle multi-voter
+// leader Slot using exclusive scheduler ownership, appending outbound
+// heartbeats to batchTx instead of issuing per-Slot Transport.Send calls.
+func (r *Runtime) tryInlineTick(g *slot, batchTx *batchTransport) bool {
+	if g == nil {
+		return true
+	}
+	if g.rawNode == nil || g.readBarrierTracing || !g.isMultiVoterLeader() {
+		return false
+	}
+	if !r.scheduler.tryBegin(g.id) {
+		return false
+	}
+	if !g.beginProcessing() {
+		r.scheduler.finish(g.id, false)
+		return false
+	}
+	if g.storageCountPaused || g.hasPendingInlineBlocker() || g.rawNode.HasReady() {
+		g.finishProcessing()
+		r.scheduler.finish(g.id, false)
+		return false
+	}
+	g.statusRefreshedInPass = false
+	g.mu.Lock()
+	g.tickCount++
+	g.rawNode.Tick()
+	g.mu.Unlock()
+	g.flushNextReadWaveForTick()
+	requeue := false
+	if g.rawNode.HasReady() {
+		_, requeue = g.processReadyWithBatch(context.Background(), r.opts.Transport, batchTx)
+	}
+	if g.shouldProcess() {
+		st := g.rawNode.BasicStatus()
+		if st != g.lastRefreshedBasic || g.needsFullStatusRefresh() {
+			g.refreshStatus()
+		}
+	}
+	g.finishProcessing()
+	r.scheduler.finish(g.id, requeue)
+	return true
 }
 
 func (r *Runtime) processSlot(slotID SlotID) bool {
@@ -253,7 +346,7 @@ func (r *Runtime) processSlot(slotID SlotID) bool {
 	}
 	if g.processTick() {
 		worked = true
-		g.flushNextReadWave()
+		g.flushNextReadWaveForTick()
 	}
 	if !g.shouldProcess() {
 		return false
