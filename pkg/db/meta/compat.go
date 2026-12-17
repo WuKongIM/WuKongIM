@@ -1435,14 +1435,26 @@ func (b *WriteBatch) UpsertHashSlotMigrationState(state HashSlotMigrationState) 
 	if err := b.ensure(); err != nil {
 		return err
 	}
-	return hashSlotMigrationTable.StageUpsert(b.batch, state.HashSlot, state)
+	hs := state.HashSlot
+	b.batch.db.markHashSlotMigrationDirty(hs)
+	b.batch.addOp(hs, func(_ context.Context, st *batchCommitState, _ *engine.Batch) error {
+		st.db.markHashSlotMigrationDirty(hs)
+		return nil
+	})
+	return hashSlotMigrationTable.StageUpsert(b.batch, hs, state)
 }
 
 func (b *WriteBatch) DeleteHashSlotMigrationState(hashSlot uint16) error {
 	if err := b.ensure(); err != nil {
 		return err
 	}
-	return hashSlotMigrationTable.StageDelete(b.batch, HashSlot(hashSlot), hashSlotMigrationStatePrimaryKey())
+	hs := HashSlot(hashSlot)
+	b.batch.db.markHashSlotMigrationDirty(hs)
+	b.batch.addOp(hs, func(_ context.Context, st *batchCommitState, _ *engine.Batch) error {
+		st.db.markHashSlotMigrationDirty(hs)
+		return nil
+	})
+	return hashSlotMigrationTable.StageDelete(b.batch, hs, hashSlotMigrationStatePrimaryKey())
 }
 
 func (b *WriteBatch) MarkAppliedHashSlotDelta(delta AppliedHashSlotDelta) error {

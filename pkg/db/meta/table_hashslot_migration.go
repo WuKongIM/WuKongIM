@@ -113,6 +113,7 @@ func (s *Shard) UpsertHashSlotMigrationState(ctx context.Context, state HashSlot
 	if err := s.validateHashSlotMigrationState(state); err != nil {
 		return err
 	}
+	s.db.markHashSlotMigrationDirty(s.hashSlot)
 	return hashSlotMigrationTable.Upsert(ctx, s, state)
 }
 
@@ -121,7 +122,40 @@ func (s *Shard) LoadHashSlotMigrationState(ctx context.Context) (HashSlotMigrati
 	if err := s.check(ctx); err != nil {
 		return HashSlotMigrationState{}, false, err
 	}
-	return hashSlotMigrationTable.Get(ctx, s, hashSlotMigrationStatePrimaryKey())
+	var (
+		probeUnknown bool
+		genBefore    uint64
+	)
+	if s.readSnapshot == nil && int(s.hashSlot) < fastHashSlotCount {
+		raw := s.db.hashSlotMigrationSlotState[s.hashSlot].Load()
+		switch raw & msgUpdateSlotStateMask {
+		case msgUpdateSlotStateClean:
+			return HashSlotMigrationState{}, false, nil
+		case msgUpdateSlotStateUnknown:
+			probeUnknown = true
+			genBefore = raw
+		}
+	}
+	state, ok, err := hashSlotMigrationTable.Get(ctx, s, hashSlotMigrationStatePrimaryKey())
+	if err != nil {
+		return HashSlotMigrationState{}, false, err
+	}
+	if probeUnknown {
+		if !ok {
+			if s.db.msgUpdateImportCount.Load() == 0 {
+				s.db.hashSlotMigrationSlotState[s.hashSlot].CompareAndSwap(
+					genBefore,
+					(genBefore&^msgUpdateSlotStateMask)|msgUpdateSlotStateClean,
+				)
+			}
+		} else {
+			s.db.hashSlotMigrationSlotState[s.hashSlot].CompareAndSwap(
+				genBefore,
+				(genBefore&^msgUpdateSlotStateMask)|msgUpdateSlotStateDirty,
+			)
+		}
+	}
+	return state, ok, nil
 }
 
 // DeleteHashSlotMigrationState removes migration progress for this shard.
@@ -129,6 +163,7 @@ func (s *Shard) DeleteHashSlotMigrationState(ctx context.Context) error {
 	if err := s.check(ctx); err != nil {
 		return err
 	}
+	s.db.markHashSlotMigrationDirty(s.hashSlot)
 	return hashSlotMigrationTable.Delete(ctx, s, hashSlotMigrationStatePrimaryKey())
 }
 

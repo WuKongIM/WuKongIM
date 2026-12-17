@@ -326,19 +326,49 @@ func emptyMessageUpdatePage(q MessageUpdateRead) MessageUpdatePage {
 	return MessageUpdatePage{Next: next}
 }
 
+// probeMessageUpdateHeadEmpty verifies that hashSlot contains no message-update
+// head, pending notification index, or retention index rows so Clean state can
+// safely short-circuit ReadMessageUpdates, ListPendingMessageUpdates, and
+// ListMessageUpdateRetentionCandidates.
 func probeMessageUpdateHeadEmpty(snap *engine.Snapshot, hs HashSlot) (bool, error) {
-	var lowerBuf [32]byte
-	var upperBuf [32]byte
-	lower := appendRowPrefix(lowerBuf[:0], hs, TableIDMessageUpdateHead)
-	upper := appendPrefixEnd(upperBuf[:0], lower)
-	empty := true
-	err := snap.ViewIter(lower, upper, func(it *engine.Iter) error {
-		if it.First() {
-			empty = false
-		}
-		return it.Error()
-	})
-	return empty, err
+	var (
+		lowerBufs [2][32]byte
+		upperBufs [2][32]byte
+	)
+	lower := appendRowPrefix(lowerBufs[0][:0], hs, TableIDMessageUpdateHead)
+	upper := appendPrefixEnd(upperBufs[0][:0], lower)
+	it, err := snap.NewBorrowedIter(lower, upper)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = it.Close() }()
+	if it.First() {
+		return false, it.Error()
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+
+	lower = appendIndexPrefix(lowerBufs[1][:0], hs, TableIDMessageUpdatePending, 3)
+	upper = appendPrefixEnd(upperBufs[1][:0], lower)
+	it.SetBounds(lower, upper)
+	if it.First() {
+		return false, it.Error()
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+
+	lower = appendIndexPrefix(lowerBufs[0][:0], hs, TableIDMessageUpdate, 4)
+	upper = appendPrefixEnd(upperBufs[0][:0], lower)
+	it.SetBounds(lower, upper)
+	if it.First() {
+		return false, it.Error()
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ReadMessageUpdates reads only the requested channel prefix or exact IDs. It
@@ -775,10 +805,51 @@ func (s *ShardStore) ListPendingMessageUpdates(ctx context.Context, after Messag
 	if err := s.validate(); err != nil {
 		return nil, after, false, err
 	}
+	if err := s.shard.check(ctx); err != nil {
+		return nil, after, false, err
+	}
 	if limit < 1 || limit > 64 {
 		return nil, after, false, ErrInvalidArgument
 	}
 	hs := s.shard.hashSlot
+	var (
+		probeUnknown bool
+		genBefore    uint64
+	)
+	if s.shard.readSnapshot == nil && int(hs) < fastHashSlotCount {
+		raw := s.shard.db.msgUpdateSlotState[hs].Load()
+		switch raw & msgUpdateSlotStateMask {
+		case msgUpdateSlotStateClean:
+			return []MessageUpdate{}, after, true, nil
+		case msgUpdateSlotStateUnknown:
+			probeUnknown = true
+			genBefore = raw
+		}
+	}
+	snap, err := s.shard.db.engine.NewSnapshot()
+	if err != nil {
+		return nil, after, false, err
+	}
+	defer snap.Close()
+	if probeUnknown {
+		empty, probeErr := probeMessageUpdateHeadEmpty(snap, hs)
+		if probeErr != nil {
+			return nil, after, false, probeErr
+		}
+		if empty {
+			if s.shard.db.msgUpdateImportCount.Load() == 0 {
+				s.shard.db.msgUpdateSlotState[hs].CompareAndSwap(
+					genBefore,
+					(genBefore&^msgUpdateSlotStateMask)|msgUpdateSlotStateClean,
+				)
+			}
+			return []MessageUpdate{}, after, true, nil
+		}
+		s.shard.db.msgUpdateSlotState[hs].CompareAndSwap(
+			genBefore,
+			(genBefore&^msgUpdateSlotStateMask)|msgUpdateSlotStateDirty,
+		)
+	}
 	base := encodeIndexPrefix(hs, TableIDMessageUpdatePending, 3)
 	span := keycodec.NewPrefixSpan(base)
 	start := span.Start
@@ -790,11 +861,6 @@ func (s *ShardStore) ListPendingMessageUpdates(ctx context.Context, after Messag
 		}
 		start = append(key, 0)
 	}
-	snap, err := s.shard.db.engine.NewSnapshot()
-	if err != nil {
-		return nil, after, false, err
-	}
-	defer snap.Close()
 	iter, err := snap.NewIter(engine.Span{Start: start, End: span.End}, engine.IterOptions{})
 	if err != nil {
 		return nil, after, false, err

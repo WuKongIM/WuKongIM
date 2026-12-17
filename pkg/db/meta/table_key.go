@@ -117,12 +117,17 @@ func decodeKeyPartsInto(src []byte, layout KeyLayout, dst KeyParts) (KeyParts, [
 	for _, kind := range layout {
 		switch kind {
 		case KeyString:
-			value, next, err := keycodec.ReadString(rest)
-			if err != nil {
+			if len(rest) < 2 {
 				return nil, nil, dberrors.ErrCorruptValue
 			}
+			n := int(binary.BigEndian.Uint16(rest[:2]))
+			rest = rest[2:]
+			if len(rest) < n {
+				return nil, nil, dberrors.ErrCorruptValue
+			}
+			value := metaKeyStringInterner.intern(rest[:n])
 			parts = append(parts, String(value))
-			rest = next
+			rest = rest[n:]
 		case KeyInt64Ordered:
 			if len(rest) < 8 {
 				return nil, nil, dberrors.ErrCorruptValue

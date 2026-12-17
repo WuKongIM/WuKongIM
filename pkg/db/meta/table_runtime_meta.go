@@ -359,25 +359,38 @@ func validateChannelRuntimeMeta(meta ChannelRuntimeMeta) error {
 	if err := validateKeyString(meta.ChannelID); err != nil {
 		return err
 	}
-	meta = normalizeChannelRuntimeMeta(meta)
 	if len(meta.Replicas) == 0 {
 		return dberrors.ErrInvalidArgument
 	}
-	if meta.MinISR <= 0 || meta.MinISR > int64(len(meta.Replicas)) {
+	uniqueReplicas := countUniqueUint64(meta.Replicas)
+	if meta.MinISR <= 0 || meta.MinISR > int64(uniqueReplicas) {
 		return dberrors.ErrInvalidArgument
 	}
-	replicas := make(map[uint64]struct{}, len(meta.Replicas))
-	for _, replica := range meta.Replicas {
-		replicas[replica] = struct{}{}
-	}
-	for _, member := range meta.ISR {
-		if _, ok := replicas[member]; !ok {
-			return dberrors.ErrInvalidArgument
+	if len(meta.Replicas) <= 16 {
+		for _, member := range meta.ISR {
+			if !containsUint64(meta.Replicas, member) {
+				return dberrors.ErrInvalidArgument
+			}
 		}
-	}
-	if meta.Leader != 0 {
-		if _, ok := replicas[meta.Leader]; !ok || !containsUint64(meta.ISR, meta.Leader) {
-			return dberrors.ErrInvalidArgument
+		if meta.Leader != 0 {
+			if !containsUint64(meta.Replicas, meta.Leader) || !containsUint64(meta.ISR, meta.Leader) {
+				return dberrors.ErrInvalidArgument
+			}
+		}
+	} else {
+		replicas := make(map[uint64]struct{}, uniqueReplicas)
+		for _, replica := range meta.Replicas {
+			replicas[replica] = struct{}{}
+		}
+		for _, member := range meta.ISR {
+			if _, ok := replicas[member]; !ok {
+				return dberrors.ErrInvalidArgument
+			}
+		}
+		if meta.Leader != 0 {
+			if _, ok := replicas[meta.Leader]; !ok || !containsUint64(meta.ISR, meta.Leader) {
+				return dberrors.ErrInvalidArgument
+			}
 		}
 	}
 	if meta.WriteFenceToken == "" {
@@ -388,6 +401,31 @@ func validateChannelRuntimeMeta(meta ChannelRuntimeMeta) error {
 		return dberrors.ErrInvalidArgument
 	}
 	return nil
+}
+
+// countUniqueUint64 returns the number of distinct elements in values without
+// heap allocations for strictly increasing inputs or slices up to 16 elements.
+func countUniqueUint64(values []uint64) int {
+	n := len(values)
+	if n <= 1 || isStrictlyIncreasingUint64(values) {
+		return n
+	}
+	if n <= 16 {
+		var unique [16]uint64
+		count := 0
+		for _, v := range values {
+			if !containsUint64(unique[:count], v) {
+				unique[count] = v
+				count++
+			}
+		}
+		return count
+	}
+	seen := make(map[uint64]struct{}, n)
+	for _, v := range values {
+		seen[v] = struct{}{}
+	}
+	return len(seen)
 }
 
 func normalizeChannelRuntimeMeta(meta ChannelRuntimeMeta) ChannelRuntimeMeta {

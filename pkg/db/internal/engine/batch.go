@@ -72,6 +72,14 @@ func (b *Batch) Commit(sync bool) error {
 	if sync && (b.db == nil || !b.db.disableSync) {
 		opts = pebble.Sync
 	}
+	if b.db != nil {
+		b.db.writeActive.Add(1)
+		b.db.writeEpoch.Add(1)
+		defer func() {
+			b.db.writeEpoch.Add(1)
+			b.db.writeActive.Add(-1)
+		}()
+	}
 	var err error
 	if b.db != nil && b.db.seal != nil {
 		err = b.commitSealed(opts)

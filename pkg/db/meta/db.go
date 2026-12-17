@@ -45,9 +45,13 @@ type MetaDB struct {
 	channelCache *channelReadCache
 	runtimeCache *runtimeReadCache
 	// msgUpdateSlotState tracks whether standard 0..255 HashSlots are proved
-	// empty of TableIDMessageUpdateHead rows, fenced by monotonic generations
-	// across mutations and snapshot/restore imports.
+	// empty of message-update rows (head/pending/retention), fenced by
+	// monotonic generations across mutations and snapshot/restore imports.
 	msgUpdateSlotState [fastHashSlotCount]atomic.Uint64
+	// hashSlotMigrationSlotState tracks whether standard 0..255 HashSlots are
+	// proved empty of TableIDHashSlotMigration state rows, fenced by monotonic
+	// generations across mutations and snapshot/restore imports.
+	hashSlotMigrationSlotState [fastHashSlotCount]atomic.Uint64
 	// slotSnapshotSizeHints caches the last encoded entry byte count per standard
 	// 0..255 HashSlot so repeated ExportHashSlotSnapshot calls pre-size their
 	// payload buffer without slice-doubling reallocations. slotSnapshotAvgBytes
@@ -253,8 +257,56 @@ func (db *MetaDB) beginMessageUpdateImport(hashSlots []HashSlot) func() {
 	}
 	db.msgUpdateImportCount.Add(1)
 	db.resetMessageUpdateStates(hashSlots)
+	db.resetHashSlotMigrationStates(hashSlots)
 	return func() {
 		db.resetMessageUpdateStates(hashSlots)
+		db.resetHashSlotMigrationStates(hashSlots)
 		db.msgUpdateImportCount.Add(-1)
+	}
+}
+
+// markHashSlotMigrationDirty atomically advances hashSlot's migration-state
+// generation and marks it dirty before any migration-state write commits.
+func (db *MetaDB) markHashSlotMigrationDirty(hashSlot HashSlot) {
+	if db == nil || int(hashSlot) >= len(db.hashSlotMigrationSlotState) {
+		return
+	}
+	slot := &db.hashSlotMigrationSlotState[hashSlot]
+	for {
+		old := slot.Load()
+		next := ((old &^ msgUpdateSlotStateMask) + msgUpdateSlotGenStep) | msgUpdateSlotStateDirty
+		if slot.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
+// resetHashSlotMigrationStates advances the generation and resets migration
+// absence state to unknown for hashSlots (or all standard slots when empty).
+func (db *MetaDB) resetHashSlotMigrationStates(hashSlots []HashSlot) {
+	if db == nil {
+		return
+	}
+	resetOne := func(hs HashSlot) {
+		if int(hs) >= len(db.hashSlotMigrationSlotState) {
+			return
+		}
+		slot := &db.hashSlotMigrationSlotState[hs]
+		for {
+			old := slot.Load()
+			next := ((old &^ msgUpdateSlotStateMask) + msgUpdateSlotGenStep) | msgUpdateSlotStateUnknown
+			if slot.CompareAndSwap(old, next) {
+				return
+			}
+		}
+	}
+	if len(hashSlots) == 0 {
+		for i := 0; i < len(db.hashSlotMigrationSlotState); i++ {
+			resetOne(HashSlot(i))
+		}
+		return
+	}
+	for _, hs := range hashSlots {
+		resetOne(hs)
 	}
 }

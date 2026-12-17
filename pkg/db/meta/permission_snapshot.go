@@ -2,6 +2,7 @@ package meta
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	dberrors "github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
@@ -146,11 +147,6 @@ func (db *DB) ReadPermissionSnapshotInto(ctx context.Context, reads []Permission
 	if len(reads) == 1 && canReadSinglePermissionFactDirectly(reads[0]) {
 		return db.readSinglePermissionFactInto(ctx, reads[0], dst)
 	}
-	snap, err := db.engine.NewSnapshot()
-	if err != nil {
-		return nil, err
-	}
-	defer snap.Close()
 
 	var out []PermissionFact
 	if cap(dst) >= len(reads) {
@@ -161,6 +157,43 @@ func (db *DB) ReadPermissionSnapshotInto(ctx context.Context, reads []Permission
 	}
 
 	sc := permissionSnapshotScratchPool.Get().(*permissionSnapshotScratch)
+	defer func() {
+		sc.reset()
+		permissionSnapshotScratchPool.Put(sc)
+	}()
+
+	// Quiescent direct-read fast path: when no physical MetaDB write is in
+	// flight before or during the batch, matching QuiescentWriteEpoch samples
+	// prove every direct point/iter read observed the exact same immutable
+	// MVCC state without creating/closing a Pebble Snapshot (avoiding DB.mu
+	// snapshot-list contention and Snapshot.Close compaction-picker scans).
+	// Any overlapping physical write falls back seamlessly to a pinned Snapshot.
+	if startEpoch, quiescent := db.engine.QuiescentWriteEpoch(); quiescent {
+		directErr := db.readPermissionFactsDirectInto(ctx, reads, out, sc)
+		endEpoch, stillQuiescent := db.engine.QuiescentWriteEpoch()
+		if directErr == nil {
+			if stillQuiescent && endEpoch == startEpoch {
+				return out, nil
+			}
+		} else {
+			if errors.Is(directErr, context.Canceled) ||
+				errors.Is(directErr, context.DeadlineExceeded) ||
+				errors.Is(directErr, ErrInvalidArgument) ||
+				errors.Is(directErr, dberrors.ErrClosed) ||
+				(stillQuiescent && endEpoch == startEpoch) {
+				return nil, directErr
+			}
+		}
+		clear(out)
+		sc.reset()
+	}
+
+	snap, err := db.engine.NewSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer snap.Close()
+
 	var (
 		hasSubIter  *engine.Iter
 		boundParity int
@@ -169,8 +202,6 @@ func (db *DB) ReadPermissionSnapshotInto(ctx context.Context, reads []Permission
 		if hasSubIter != nil {
 			_ = hasSubIter.Close()
 		}
-		sc.reset()
-		permissionSnapshotScratchPool.Put(sc)
 	}()
 
 	for i, q := range reads {
@@ -254,6 +285,121 @@ func (db *DB) ReadPermissionSnapshotInto(ctx context.Context, reads []Permission
 		}
 	}
 	return out, nil
+}
+
+func (db *DB) readPermissionFactsDirectInto(ctx context.Context, reads []PermissionFactRead, out []PermissionFact, sc *permissionSnapshotScratch) error {
+	var (
+		hasSubIter  *engine.Iter
+		boundParity int
+	)
+	defer func() {
+		if hasSubIter != nil {
+			_ = engine.ReleaseViewIter(hasSubIter)
+		}
+	}()
+
+	for i, q := range reads {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hs := HashSlot(q.HashSlot)
+		curFact := &out[i]
+		sc.curFact = curFact
+		var err error
+		switch q.Kind {
+		case PermissionFactUser:
+			if err = validateKeyString(q.UID); err != nil {
+				return err
+			}
+			key := appendUserRowKey(sc.keyBuf[:0], hs, q.UID, userPrimaryFamilyID)
+			curFact.UserPolicy = SendBanResult{Status: "ok"}
+			curFact.Found, err = db.engine.View(key, sc.decodeUserFn)
+		case PermissionFactChannel:
+			if err = validateKeyString(q.ChannelID); err != nil {
+				return err
+			}
+			sc.curChannelID = q.ChannelID
+			sc.curChannelType = q.ChannelType
+			key := appendChannelRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
+			curFact.Found, err = db.engine.View(key, sc.decodeChannelFn)
+			if err == nil && curFact.Found && q.ChannelType == 1 && curFact.Channel.DirectoryProjectionState == DirectoryProjectionReady {
+				rtKey := appendChannelRuntimeMetaRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelRuntimeMetaPrimaryFamilyID)
+				sc.curFence = PersonDirectoryAppendFence{}
+				sc.curHasWriteFence = false
+				var found bool
+				found, err = db.engine.ViewKeyValue(rtKey, sc.decodeRuntimeFenceFn)
+				if err == nil && found && !sc.curHasWriteFence && sc.curFence.DirectoryGeneration == curFact.Channel.DirectoryProjectionGeneration && sc.curFence.Valid() {
+					curFact.PersonDirectoryFence = sc.curFence
+				}
+			}
+		case PermissionFactSubscriber:
+			if err = validateKeyString(q.ChannelID); err != nil {
+				return err
+			}
+			if err = validateKeyString(q.UID); err != nil {
+				return err
+			}
+			key := appendSubscriberRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, q.UID, subscriberPrimaryFamilyID)
+			curFact.Value, err = db.engine.ViewKeyValue(key, validateSubscriberValue)
+		case PermissionFactAgentGroupMember:
+			curFact.AgentMember, curFact.Found, err = directUpdateRow(db.engine, agentGroupMemberTable, hs, agentGroupMemberPrimaryKey(q.ChannelID, q.ChannelType, q.UID))
+			curFact.Value = curFact.Found
+		case PermissionFactHasSubscribers:
+			if err = validateKeyString(q.ChannelID); err != nil {
+				return err
+			}
+			if sc.subBounds == nil {
+				sc.subBounds = &permissionSubBounds{}
+			}
+			start := appendSubscriberRowPrefix(sc.subBounds.startBufs[boundParity][:0], hs, q.ChannelID, q.ChannelType)
+			end := appendPrefixEnd(sc.subBounds.endBufs[boundParity][:0], start)
+			boundParity ^= 1
+			if hasSubIter == nil {
+				hasSubIter, err = db.engine.AcquireViewIter(start, end)
+			} else {
+				hasSubIter.SetBounds(start, end)
+			}
+			if err == nil {
+				curFact.Value = hasSubIter.First()
+				err = hasSubIter.Error()
+			}
+		default:
+			return ErrInvalidArgument
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if hasSubIter != nil {
+		it := hasSubIter
+		hasSubIter = nil
+		if err := engine.ReleaseViewIter(it); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func directUpdateRow[R any](eng *engine.DB, t Table[R], slot HashSlot, pk KeyParts) (R, bool, error) {
+	var zero R
+	if err := t.validatePrimaryKey(pk); err != nil {
+		return zero, false, err
+	}
+	var keyBuf [128]byte
+	key, err := appendTablePrimaryRowKey(keyBuf[:0], slot, t.spec.ID, pk, t.spec.Primary.FamilyID, t.spec.Primary.OmitFamilySuffix)
+	if err != nil {
+		return zero, false, err
+	}
+	var row R
+	exists, err := eng.View(key, func(value []byte) error {
+		var decErr error
+		row, decErr = t.decodeValue(key, pk, value)
+		return decErr
+	})
+	if err != nil || !exists {
+		return zero, false, err
+	}
+	return row, true, nil
 }
 
 func canReadSinglePermissionFactDirectly(q PermissionFactRead) bool {

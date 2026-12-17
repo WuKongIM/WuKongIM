@@ -671,6 +671,9 @@ func (l *ChannelLog) rebuildMQTTStorage(ctx context.Context) (uint64, error) {
 				ticket.Phase = mqttStorageCanceled
 			}
 			ticket.Charges = nil
+			finishRetention := l.db.beginRetentionMutation()
+			defer finishRetention()
+			l.channelEntry.mqttStoragePrepAbsentGen.Store(0)
 			if err = stageMQTTStorageTicket(batch, l.key, ticket); err != nil {
 				return 0, err
 			}

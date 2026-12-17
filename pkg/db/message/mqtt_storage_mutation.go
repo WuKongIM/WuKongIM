@@ -143,6 +143,7 @@ func (e *channelEntry) stageMQTTStorageReplacement(ctx context.Context, batch *e
 				ticket.Phase = mqttStorageConsumed
 			}
 		}
+		e.mqttStoragePrepAbsentGen.Store(0)
 		if err = stageMQTTStorageTicket(batch, e.key, ticket); err != nil {
 			return change, err
 		}

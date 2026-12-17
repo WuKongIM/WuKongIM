@@ -229,7 +229,8 @@ func (r *RawSendFrame) MaterializeDetached() *frame.SendPacket {
 }
 
 // PopulateSendPacket copies all header fields, payload, and packed string fields
-// from r into dst using at most one string arena allocation.
+// from r into dst, interning repeated ChannelID and Topic values and packing any
+// remaining dynamic strings into at most one string arena allocation.
 func (r *RawSendFrame) PopulateSendPacket(dst *frame.SendPacket, payload []byte) {
 	dst.Framer = r.Framer
 	dst.Setting = r.Setting
@@ -237,8 +238,27 @@ func (r *RawSendFrame) PopulateSendPacket(dst *frame.SendPacket, payload []byte)
 	dst.ChannelType = r.ChannelType
 	dst.Expire = r.Expire
 	dst.Payload = payload
+	dst.ClientMsgNo = ""
+	dst.StreamNo = ""
+	dst.ChannelID = ""
+	dst.MsgKey = ""
+	dst.Topic = ""
 
-	totalStr := len(r.ClientMsgNoRaw) + len(r.StreamNoRaw) + len(r.ChannelIDRaw) + len(r.MsgKeyRaw) + len(r.TopicRaw)
+	var chInterned, topicInterned bool
+	if len(r.ChannelIDRaw) > 0 {
+		dst.ChannelID, chInterned = sendPacketStringInterner.lookupOrAdmit(r.ChannelIDRaw)
+	}
+	if len(r.TopicRaw) > 0 {
+		dst.Topic, topicInterned = sendPacketStringInterner.lookupOrAdmit(r.TopicRaw)
+	}
+
+	totalStr := len(r.ClientMsgNoRaw) + len(r.StreamNoRaw) + len(r.MsgKeyRaw)
+	if !chInterned {
+		totalStr += len(r.ChannelIDRaw)
+	}
+	if !topicInterned {
+		totalStr += len(r.TopicRaw)
+	}
 	if totalStr == 0 {
 		return
 	}
@@ -254,11 +274,17 @@ func (r *RawSendFrame) PopulateSendPacket(dst *frame.SendPacket, payload []byte)
 	off += nClientMsgNo
 	nStreamNo := copy(buf[off:], r.StreamNoRaw)
 	off += nStreamNo
-	nChannelID := copy(buf[off:], r.ChannelIDRaw)
-	off += nChannelID
+	nChannelID := 0
+	if !chInterned {
+		nChannelID = copy(buf[off:], r.ChannelIDRaw)
+		off += nChannelID
+	}
 	nMsgKey := copy(buf[off:], r.MsgKeyRaw)
 	off += nMsgKey
-	nTopic := copy(buf[off:], r.TopicRaw)
+	nTopic := 0
+	if !topicInterned {
+		nTopic = copy(buf[off:], r.TopicRaw)
+	}
 
 	arena := string(buf)
 	pos := 0
