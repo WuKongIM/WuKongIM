@@ -154,7 +154,7 @@ async function enter(p) {
 async function screenshot(p, name) { await p.screenshot({ path: join(evidence, name + '.png'), fullPage: true }); }
 async function metadata() {
   const digests = {};
-  for (const path of ['AGENTS.md', 'test/e2e/AGENTS.md', 'internal/access/api/FLOW.md', 'demo/livedemo/test/failure-inventory.md', 'demo/livedemo/test/live.integration.mjs', 'demo/livedemo/server.mjs', 'demo/livedemo/src/main.ts', 'demo/livedemo/src/style.css', 'demo/livedemo/src/contracts.ts', 'demo/livedemo/src/stage.ts', 'demo/livedemo/package.json', 'demo/livedemo/package-lock.json', 'internal/access/api/demoui/livedist/index.html']) {
+  for (const path of ['AGENTS.md', 'test/e2e/AGENTS.md', 'internal/access/api/FLOW.md', 'demo/livedemo/test/failure-inventory.md', 'demo/livedemo/test/live.integration.mjs', 'demo/livedemo/server.mjs', 'demo/livedemo/i18n.mjs', 'demo/livedemo/src/main.ts', 'demo/livedemo/src/i18n.ts', 'demo/livedemo/src/style.css', 'demo/livedemo/src/contracts.ts', 'demo/livedemo/src/stage.ts', 'demo/livedemo/package.json', 'demo/livedemo/package-lock.json', 'internal/access/api/demoui/livedist/index.html']) {
     try { digests[path] = sha256(await readFile(join(root, path))); } catch { digests[path] = null; }
   }
   try {
@@ -219,7 +219,7 @@ try {
   let pageNumber = 0;
   context.on('page', p => observe(p, 'viewer-' + (++pageNumber)));
   page = await context.newPage();
-  await page.goto(base + '/livedemo/?home=' + encodeURIComponent(api + '/demos/'));
+  await page.goto(base + '/livedemo/?lang=zh-CN&home=' + encodeURIComponent(api + '/demos/'));
   await testid(page, 'start').click();
   await until(() => bootstraps.has(page), 'creator bootstrap');
   await until(() => testid(page, 'send').isEnabled(), 'creator SDK and snapshot ready');
@@ -468,12 +468,12 @@ try {
   check('navigation_back_reestablishes_real_message_path', incoming.some(item => item.label === 'viewer-1' && item.content === afterNavigation && item.fromUid === secondSession.viewer.uid));
   const authPage = await context.newPage();
   await authPage.route('**/livedemo/api/rooms', async route => { const response = await route.fetch(), bootstrap = await response.json(); bootstrap.viewer.token = 'invalid-fixture-token'; await route.fulfill({ response, json: bootstrap }); });
-  await authPage.goto(base + '/livedemo/'); await testid(authPage, 'start').click();
+  await authPage.goto(base + '/livedemo/?lang=zh-CN'); await testid(authPage, 'start').click();
   await until(async () => /失败|拒绝|错误/.test(await authPage.locator('body').textContent()), 'real invalid credential error');
   check('invalid_gateway_credentials_keep_input_disabled', await testid(authPage, 'send').isDisabled());
   await screenshot(authPage, '07-invalid-real-gateway-auth'); await authPage.close();
   const unavailable = await context.newPage();
-  await unavailable.goto(base + '/livedemo/'); await unavailable.getByRole('button', { name: /演示设置/ }).click();
+  await unavailable.goto(base + '/livedemo/?lang=zh-CN'); await unavailable.getByRole('button', { name: /演示设置/ }).click();
   const unavailablePort = await reservePort();
   await testid(unavailable, 'settings-backend').fill('http://127.0.0.1:' + unavailablePort); await testid(unavailable, 'backend-save').click();
   await testid(unavailable, 'start').click();

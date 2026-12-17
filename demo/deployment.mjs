@@ -110,8 +110,8 @@ server {
  client_max_body_size 128k;
  access_log off;
  add_header X-Content-Type-Options nosniff always;
- location = / { return 302 /demos/; }
- location = /demos { return 302 /demos/; }
+ location = / { return 302 /demos/$is_args$args; }
+ location = /demos { return 302 /demos/$is_args$args; }
  location /demos/ {
   root /srv;
   add_header Cache-Control "no-cache";
@@ -147,7 +147,7 @@ server {
  }
 `;
   if(config.chat_ui_revision) front += ` # Optional separately pinned chat UI; API and WS still use Product.
- location = /demo { return 302 /demo/; }
+ location = /demo { return 302 /demo/$is_args$args; }
  location /demo/ {
   root /srv;
   add_header Cache-Control "no-cache";
@@ -155,7 +155,7 @@ server {
   try_files $uri $uri/ =404;
  }
 `;
-  if(config.stream_ui_revision) front += ` location = /streamdemo { return 302 /streamdemo/; }
+  if(config.stream_ui_revision) front += ` location = /streamdemo { return 302 /streamdemo/$is_args$args; }
  location /streamdemo/ {
   root /srv;
   add_header Cache-Control "no-cache";

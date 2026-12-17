@@ -1,3 +1,5 @@
+import { t } from './i18n';
+
 export interface RecvFrame {
   messageId: string;
   messageSeq: number;
@@ -75,7 +77,7 @@ export class CollabWSClient {
       this.ws = ws;
       const timer = window.setTimeout(() => {
         ws.close();
-        reject(new Error('WebSocket 连接超时'));
+        reject(new Error(t('wsConnectTimeout')));
       }, 6000);
       ws.onopen = () => {
         window.clearTimeout(timer);
@@ -83,12 +85,12 @@ export class CollabWSClient {
       };
       ws.onerror = () => {
         window.clearTimeout(timer);
-        reject(new Error('WebSocket 连接失败'));
+        reject(new Error(t('wsConnectFailed')));
       };
       ws.onmessage = (ev) => this.handleMessage(String(ev.data));
       ws.onclose = () => {
         this.opts.onStatus('disconnected');
-        this.failPending(new Error('WebSocket 已断开'));
+        this.failPending(new Error(t('wsDisconnected')));
         if (this.pingTimer !== null) {
           window.clearInterval(this.pingTimer);
           this.pingTimer = null;
@@ -105,7 +107,7 @@ export class CollabWSClient {
     });
     if (rep.error) {
       const err = rep.error as { code?: number; message?: string };
-      throw new Error(`鉴权失败 (${err.code}): ${err.message || 'unknown'}`);
+      throw new Error(t('wsAuthFailed', { code: err.code ?? 0, message: err.message || 'unknown' }));
     }
 
     this.opts.onStatus('connected');
@@ -166,7 +168,7 @@ export class CollabWSClient {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
-    this.failPending(new Error('主动关闭连接'));
+    this.failPending(new Error(t('wsClosedManually')));
     if (this.ws) {
       try { this.ws.close(); } catch {}
       this.ws = null;
@@ -175,13 +177,13 @@ export class CollabWSClient {
 
   private call(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error('WebSocket 未连接'));
+      return Promise.reject(new Error(t('wsNotConnected')));
     }
     const id = `c-${++this.seq}`;
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`${method} 超时`));
+        reject(new Error(t('wsMethodTimeout', { method })));
       }, 10000);
       this.pending.set(id, {
         resolve: (v) => { window.clearTimeout(timer); resolve(v); },

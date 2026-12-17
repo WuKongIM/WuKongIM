@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TraceXRayManager } from './manager.mjs';
+import { explicitLocale, resolveLocale, t } from './i18n.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5189);
 const publicApiUrl = (process.env.WK_DEMO_API_URL || 'http://127.0.0.1:5001').replace(/\/+$/, '');
@@ -39,6 +40,15 @@ function originAllowed(req) {
   }
 }
 
+function applyCors(req, res) {
+  const origin = req.headers.origin;
+  if (!origin) return;
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-WK-Demo-Token, X-WK-Demo-Lang, Accept-Language');
+}
+
 function writeJSON(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -47,14 +57,14 @@ function writeJSON(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function readJSON(req) {
+function readJSON(req, lang = 'en') {
   return new Promise((resolveBody, rejectBody) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > maxBodyBytes) {
-        const err = new Error('request_too_large');
+        const err = new Error(t(lang, 'errRequestTooLarge'));
         err.status = 413;
         rejectBody(err);
         req.destroy();
@@ -68,7 +78,7 @@ function readJSON(req) {
       try {
         resolveBody(JSON.parse(raw));
       } catch {
-        const err = new Error('invalid_json');
+        const err = new Error(t(lang, 'errInvalidJson'));
         err.status = 400;
         rejectBody(err);
       }
@@ -128,14 +138,21 @@ const server = createServer(async (req, res) => {
   const pathname = url.pathname;
 
   if (pathname === '/' || pathname === '/tracedemo') {
-    res.writeHead(302, { Location: '/tracedemo/' });
+    res.writeHead(302, { Location: `/tracedemo/${url.search || ''}` });
     res.end();
     return;
   }
 
   if (pathname.startsWith('/tracedemo/api/')) {
+    const reqLang = resolveLocale(req, url);
     if (!originAllowed(req)) {
-      writeJSON(res, 403, { error: 'origin_not_allowed' });
+      writeJSON(res, 403, { error: t(reqLang, 'errOriginNotAllowed') });
+      return;
+    }
+    applyCors(req, res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
       return;
     }
     try {
@@ -146,18 +163,24 @@ const server = createServer(async (req, res) => {
       }
 
       if (req.method === 'POST' && pathname === '/tracedemo/api/session') {
-        writeJSON(res, 200, await manager.createSession());
+        const body = await readJSON(req, reqLang);
+        const lang = resolveLocale(req, url, body);
+        writeJSON(res, 200, await manager.createSession(lang));
         return;
       }
 
       const token = String(req.headers['x-wk-demo-token'] || '');
-      const body = req.method === 'POST' ? await readJSON(req) : {};
+      const body = req.method === 'POST' ? await readJSON(req, reqLang) : {};
+      const lang = resolveLocale(req, url, body);
+      const explicitLang = explicitLocale(req, url, body);
       const sessionId = String(body.sessionId || '');
 
       if (req.method === 'POST' && pathname === '/tracedemo/api/trace/send') {
         writeJSON(res, 200, await manager.sendTracedMessage(sessionId, token, {
           content: body.content,
           mode: body.mode === 'denylist' ? 'denylist' : 'normal',
+          lang,
+          explicitLang,
         }));
         return;
       }
@@ -165,6 +188,8 @@ const server = createServer(async (req, res) => {
         writeJSON(res, 200, await manager.sendBurstTraced(sessionId, token, {
           count: body.count,
           prefix: body.prefix,
+          lang,
+          explicitLang,
         }));
         return;
       }
@@ -173,17 +198,19 @@ const server = createServer(async (req, res) => {
           clientMsgNo: body.clientMsgNo,
           channelKey: body.channelKey,
           messageSeq: body.messageSeq,
+          lang,
+          explicitLang,
         }));
         return;
       }
       if (req.method === 'POST' && pathname === '/tracedemo/api/telemetry') {
-        writeJSON(res, 200, await manager.telemetry(sessionId, token));
+        writeJSON(res, 200, await manager.telemetry(sessionId, token, { lang, explicitLang }));
         return;
       }
 
-      writeJSON(res, 404, { error: 'not_found' });
+      writeJSON(res, 404, { error: t(reqLang, 'errNotFound') });
     } catch (err) {
-      writeJSON(res, err?.status || 500, { error: err?.message || 'internal_error' });
+      writeJSON(res, err?.status || 500, { error: err?.message || t(reqLang, 'errInternal') });
     }
     return;
   }

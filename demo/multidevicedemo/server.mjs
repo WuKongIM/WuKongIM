@@ -3,6 +3,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MultiDeviceManager } from './manager.mjs';
+import { explicitLocale, resolveLocale, t } from './i18n.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5182);
 const apiUrl = new URL(process.env.WK_DEMO_API_URL || 'http://127.0.0.1:5001');
@@ -42,18 +43,18 @@ function isLoopbackHost(hostHeader) {
   return parsed;
 }
 
-function applyOriginGuard(req, res, hostUrl) {
+function applyOriginGuard(req, res, hostUrl, lang) {
   const allowedOrigins = new Set([hostUrl.origin, `https://${hostUrl.host}`, apiUrl.origin]);
   const origin = req.headers.origin;
   if (origin) {
     if (!allowedOrigins.has(origin)) {
-      sendJSON(res, 403, { error: 'origin_not_allowed' });
+      sendJSON(res, 403, { error: t(lang, 'errOriginNotAllowed') });
       return false;
     }
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
   } else if (req.headers['sec-fetch-site'] === 'cross-site') {
-    sendJSON(res, 403, { error: 'cross_site_blocked' });
+    sendJSON(res, 403, { error: t(lang, 'errCrossSiteBlocked') });
     return false;
   }
   return true;
@@ -69,10 +70,10 @@ function sendJSON(res, status, payload) {
   res.end(body);
 }
 
-async function readJSONBody(req) {
+async function readJSONBody(req, lang = 'en') {
   const ct = String(req.headers['content-type'] || '');
   if (!/^application\/json(?:\s*;|$)/i.test(ct)) {
-    const err = new Error('content_type_must_be_json');
+    const err = new Error(t(lang, 'errContentTypeJson'));
     err.status = 415;
     throw err;
   }
@@ -81,7 +82,7 @@ async function readJSONBody(req) {
   for await (const chunk of req) {
     total += chunk.length;
     if (total > MAX_BODY_BYTES) {
-      const err = new Error('body_too_large');
+      const err = new Error(t(lang, 'errBodyTooLarge'));
       err.status = 413;
       throw err;
     }
@@ -92,7 +93,7 @@ async function readJSONBody(req) {
   try {
     return JSON.parse(text);
   } catch {
-    const err = new Error('invalid_json');
+    const err = new Error(t(lang, 'errInvalidJson'));
     err.status = 400;
     throw err;
   }
@@ -156,13 +157,14 @@ async function serveStatic(req, res, pathname) {
 }
 
 async function handleRequest(req, res) {
+  let reqLang = resolveLocale(req);
   if (shuttingDown) {
-    sendJSON(res, 503, { error: 'shutting_down' });
+    sendJSON(res, 503, { error: t(reqLang, 'errShuttingDown') });
     return;
   }
   const hostUrl = isLoopbackHost(req.headers.host);
   if (!hostUrl) {
-    sendJSON(res, 403, { error: 'host_not_allowed' });
+    sendJSON(res, 403, { error: t(reqLang, 'errHostNotAllowed') });
     return;
   }
 
@@ -170,15 +172,16 @@ async function handleRequest(req, res) {
   try {
     url = new URL(req.url || '/', hostUrl.origin);
   } catch {
-    sendJSON(res, 400, { error: 'invalid_url' });
+    sendJSON(res, 400, { error: t(reqLang, 'errInvalidUrl') });
     return;
   }
+  reqLang = resolveLocale(req, url);
   const pathname = url.pathname;
 
   if (req.method === 'OPTIONS') {
-    if (!applyOriginGuard(req, res, hostUrl)) return;
+    if (!applyOriginGuard(req, res, hostUrl, reqLang)) return;
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-WK-Demo-Lang, Accept-Language');
     res.writeHead(204);
     res.end();
     return;
@@ -196,66 +199,73 @@ async function handleRequest(req, res) {
   }
 
   if (pathname.startsWith('/multidevicedemo/api/')) {
-    if (!applyOriginGuard(req, res, hostUrl)) return;
+    if (!applyOriginGuard(req, res, hostUrl, reqLang)) return;
     if (activeRequests >= 24) {
-      sendJSON(res, 429, { error: 'too_many_requests' });
+      sendJSON(res, 429, { error: t(reqLang, 'errTooManyRequests') });
       return;
     }
     activeRequests += 1;
     try {
       if (pathname === '/multidevicedemo/api/sessions' && req.method === 'POST') {
-        await readJSONBody(req);
-        const created = await manager.createSession();
+        const body = await readJSONBody(req, reqLang);
+        const lang = resolveLocale(req, url, body);
+        const created = await manager.createSession(lang);
         sendJSON(res, 201, created);
         return;
       }
 
       const m = pathname.match(/^\/multidevicedemo\/api\/sessions\/([^/]+)(?:\/(status|history|clear-unread|kick|reissue|send-ban))?$/);
       if (!m) {
-        sendJSON(res, 404, { error: 'not_found' });
+        sendJSON(res, 404, { error: t(reqLang, 'errNotFound') });
         return;
       }
       const sid = decodeURIComponent(m[1]);
       const action = m[2] || '';
 
       if (action === '' && req.method === 'DELETE') {
-        sendJSON(res, 200, manager.deleteSession(sid, req.headers.authorization));
+        sendJSON(res, 200, manager.deleteSession(sid, req.headers.authorization, reqLang));
         return;
       }
-      const session = manager.getAuthorizedSession(sid, req.headers.authorization);
+      const session = manager.getAuthorizedSession(sid, req.headers.authorization, reqLang);
 
       if (action === 'status' && req.method === 'GET') {
-        sendJSON(res, 200, await manager.getStatus(session));
+        const explicit = explicitLocale(req, url);
+        sendJSON(res, 200, await manager.getStatus(session, explicit));
         return;
       }
       if (action === 'history' && req.method === 'GET') {
-        sendJSON(res, 200, await manager.getHistory(session));
+        const explicit = explicitLocale(req, url);
+        sendJSON(res, 200, await manager.getHistory(session, explicit));
         return;
       }
       if (action === 'clear-unread' && req.method === 'POST') {
-        await readJSONBody(req);
-        sendJSON(res, 200, await manager.clearUnread(session));
+        const body = await readJSONBody(req, explicitLocale(req, url) || session.lang || reqLang);
+        const explicit = explicitLocale(req, url, body);
+        sendJSON(res, 200, await manager.clearUnread(session, explicit));
         return;
       }
       if (action === 'kick' && req.method === 'POST') {
-        const body = await readJSONBody(req);
-        sendJSON(res, 200, await manager.kick(session, body));
+        const body = await readJSONBody(req, explicitLocale(req, url) || session.lang || reqLang);
+        const explicit = explicitLocale(req, url, body);
+        sendJSON(res, 200, await manager.kick(session, body, explicit));
         return;
       }
       if (action === 'reissue' && req.method === 'POST') {
-        const body = await readJSONBody(req);
-        sendJSON(res, 200, await manager.reissue(session, body));
+        const body = await readJSONBody(req, explicitLocale(req, url) || session.lang || reqLang);
+        const explicit = explicitLocale(req, url, body);
+        sendJSON(res, 200, await manager.reissue(session, body, explicit));
         return;
       }
       if (action === 'send-ban' && req.method === 'POST') {
-        const body = await readJSONBody(req);
-        sendJSON(res, 200, await manager.setSendBan(session, body));
+        const body = await readJSONBody(req, explicitLocale(req, url) || session.lang || reqLang);
+        const explicit = explicitLocale(req, url, body);
+        sendJSON(res, 200, await manager.setSendBan(session, body, explicit));
         return;
       }
-      sendJSON(res, 405, { error: 'method_not_allowed' });
+      sendJSON(res, 405, { error: t(explicitLocale(req, url) || session.lang || reqLang, 'errMethodNotAllowed') });
       return;
     } catch (err) {
-      sendJSON(res, err.status || 500, { error: err.message || 'internal_error' });
+      sendJSON(res, err.status || 500, { error: err.message || t(reqLang, 'errInternal') });
       return;
     } finally {
       activeRequests -= 1;
@@ -267,12 +277,13 @@ async function handleRequest(req, res) {
     return;
   }
 
-  sendJSON(res, 404, { error: 'not_found' });
+  sendJSON(res, 404, { error: t(reqLang, 'errNotFound') });
 }
 
 const server = http.createServer((req, res) => {
   void handleRequest(req, res).catch((err) => {
-    if (!res.headersSent) sendJSON(res, 500, { error: err.message || 'internal_error' });
+    const lang = resolveLocale(req);
+    if (!res.headersSent) sendJSON(res, 500, { error: err.message || t(lang, 'errInternal') });
   });
 });
 

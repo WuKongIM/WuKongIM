@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { normalizeLocale, t } from './i18n.mjs';
 
 const IDLE_TTL_MS = 30 * 60 * 1000;
 const REAP_INTERVAL_MS = 60 * 1000;
@@ -78,11 +79,11 @@ export class CollabManager {
     }
   }
 
-  async discoverWsUrl(uid) {
+  async discoverWsUrl(uid, lang = 'en') {
     if (this.wsUrl) return this.wsUrl;
     const route = await this.apiJSON(`/route?uid=${encodeURIComponent(uid)}`);
     const raw = String(route.ws_addr || '');
-    if (!raw) throw new Error('WuKongIM /route 未返回 ws_addr');
+    if (!raw) throw new Error(t(lang, 'err_route_missing_ws'));
     return raw.startsWith('ws://') || raw.startsWith('wss://') ? raw : `ws://${raw}`;
   }
 
@@ -99,19 +100,20 @@ export class CollabManager {
     });
   }
 
-  async createSession() {
+  async createSession(lang = 'en') {
     this.reapExpired();
     if (this.sessions.size >= MAX_SESSIONS) {
       const oldest = [...this.sessions.values()].sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
       if (oldest) this.sessions.delete(oldest.id);
     }
 
+    const sessionLang = normalizeLocale(lang) || 'en';
     const id = randomId(5);
     const sessionToken = randomId(16);
     const channelId = `cldemo-${id}`;
     const alice = {
       uid: `cldemo-alice-${id}`,
-      label: 'Alice（产品负责人）',
+      label: t(sessionLang, 'actor_alice_label'),
       shortLabel: 'Alice',
       deviceId: `cl-alice-${id}`,
       deviceFlag: 1,
@@ -119,7 +121,7 @@ export class CollabManager {
     };
     const bob = {
       uid: `cldemo-bob-${id}`,
-      label: 'Bob（研发同学）',
+      label: t(sessionLang, 'actor_bob_label'),
       shortLabel: 'Bob',
       deviceId: `cl-bob-${id}`,
       deviceFlag: 1,
@@ -138,13 +140,14 @@ export class CollabManager {
       },
     });
 
-    const wsUrl = await this.discoverWsUrl(alice.uid);
+    const wsUrl = await this.discoverWsUrl(alice.uid, sessionLang);
     const session = {
       id,
       sessionToken,
       channelId,
       channelType: 2,
       wsUrl,
+      lang: sessionLang,
       alice,
       bob,
       contentEpoch: '0',
@@ -163,23 +166,34 @@ export class CollabManager {
       channelId,
       channelType: 2,
       wsUrl,
+      lang: sessionLang,
       alice,
       bob,
     };
   }
 
-  getAuthorizedSession(sessionId, authHeader) {
+  setSessionLang(session, lang) {
+    const normalized = normalizeLocale(lang);
+    if (!session || !normalized) return;
+    session.lang = normalized;
+    session.alice.label = t(normalized, 'actor_alice_label');
+    session.bob.label = t(normalized, 'actor_bob_label');
+  }
+
+  getAuthorizedSession(sessionId, authHeader, lang = 'en') {
     const session = this.sessions.get(sessionId);
     if (!session) {
-      const err = new Error('session_not_found');
+      const err = new Error(t(lang, 'err_session_not_found'));
       err.status = 404;
+      err.code = 'session_not_found';
       throw err;
     }
     const raw = String(authHeader || '');
     const token = raw.startsWith('Bearer ') ? raw.slice(7).trim() : raw.trim();
     if (!safeEqual(token, session.sessionToken)) {
-      const err = new Error('unauthorized');
+      const err = new Error(t(lang, 'err_unauthorized'));
       err.status = 401;
+      err.code = 'unauthorized';
       throw err;
     }
     session.lastUsedAt = Date.now();
@@ -245,17 +259,18 @@ export class CollabManager {
     };
   }
 
-  async updateMessage(session, input) {
+  async updateMessage(session, input, lang) {
+    const effLang = normalizeLocale(lang) || session.lang || 'en';
     const actor = this.resolveActor(session, input?.actor || 'alice');
     const messageId = String(input?.messageId || '').trim();
     const content = String(input?.content || '').trim();
     if (!/^\d+$/.test(messageId) || messageId === '0') {
-      const err = new Error('需要有效的 messageId');
+      const err = new Error(t(effLang, 'err_invalid_message_id'));
       err.status = 400;
       throw err;
     }
     if (!content) {
-      const err = new Error('修改内容不能为空');
+      const err = new Error(t(effLang, 'err_empty_edit_content'));
       err.status = 400;
       throw err;
     }
@@ -283,7 +298,7 @@ export class CollabManager {
         status: 409,
         code: String(data.code || 'version_conflict'),
         expectedVersion,
-        message: '版本冲突（409 version_conflict）：该消息已被其他人修改到更新版本，内核乐观锁已阻止覆盖！',
+        message: t(effLang, 'err_version_conflict'),
       };
     }
     if (!res.ok) {
@@ -341,9 +356,10 @@ export class CollabManager {
     };
   }
 
-  async sendEventCard(session, input) {
+  async sendEventCard(session, input, lang) {
+    const effLang = normalizeLocale(lang) || session.lang || 'en';
     const actor = this.resolveActor(session, input?.actor || 'alice');
-    const content = String(input?.content || '【发布审批卡】v3.4 灰度上线确认（点击下方表情或审批按钮实时同步）').trim();
+    const content = String(input?.content || t(effLang, 'default_event_card_content')).trim();
     const clientMsgNo = `evcard-${randomId(6)}`;
     const payloadBase64 = Buffer.from(JSON.stringify({ type: 1, content, cardKind: 'event_lane' }), 'utf8').toString('base64');
     // setting=2 (legacySettingStream) enables real-time /message/event Event Lanes on this message.
@@ -380,12 +396,13 @@ export class CollabManager {
     };
   }
 
-  async toggleReaction(session, input) {
+  async toggleReaction(session, input, lang) {
+    const effLang = normalizeLocale(lang) || session.lang || 'en';
     const actor = this.resolveActor(session, input?.actor || 'bob');
     const clientMsgNo = String(input?.clientMsgNo || '').trim();
     const emoji = String(input?.emoji || '👍').trim();
     if (!clientMsgNo) {
-      const err = new Error('需要 clientMsgNo');
+      const err = new Error(t(effLang, 'err_missing_client_msg_no'));
       err.status = 400;
       throw err;
     }
@@ -420,12 +437,13 @@ export class CollabManager {
     return { ok: true, event: res.data || {}, snapshot };
   }
 
-  async setApproval(session, input) {
+  async setApproval(session, input, lang) {
+    const effLang = normalizeLocale(lang) || session.lang || 'en';
     const actor = this.resolveActor(session, input?.actor || 'bob');
     const clientMsgNo = String(input?.clientMsgNo || '').trim();
     const status = String(input?.status || 'approved').trim();
     if (!clientMsgNo) {
-      const err = new Error('需要 clientMsgNo');
+      const err = new Error(t(effLang, 'err_missing_client_msg_no'));
       err.status = 400;
       throw err;
     }
@@ -455,17 +473,18 @@ export class CollabManager {
     return { ok: true, event: res.data || {}, snapshot };
   }
 
-  async sendThreadReply(session, input) {
+  async sendThreadReply(session, input, lang) {
+    const effLang = normalizeLocale(lang) || session.lang || 'en';
     const actor = this.resolveActor(session, input?.actor || 'bob');
     const rootMessageId = String(input?.rootMessageId || '').trim();
     const content = String(input?.content || '').trim();
     if (!/^\d+$/.test(rootMessageId) || rootMessageId === '0') {
-      const err = new Error('需要有效的 rootMessageId');
+      const err = new Error(t(effLang, 'err_invalid_root_message_id'));
       err.status = 400;
       throw err;
     }
     if (!content) {
-      const err = new Error('话题回复不能为空');
+      const err = new Error(t(effLang, 'err_empty_thread_reply'));
       err.status = 400;
       throw err;
     }
@@ -530,11 +549,12 @@ export class CollabManager {
     return { summaries };
   }
 
-  async getThreadHistory(session, { actor: actorKey = 'alice', threadChannelId }) {
+  async getThreadHistory(session, { actor: actorKey = 'alice', threadChannelId }, lang) {
+    const effLang = normalizeLocale(lang) || session.lang || 'en';
     const actor = this.resolveActor(session, actorKey);
     const tid = String(threadChannelId || '').trim();
     if (!tid.startsWith('t1/2/')) {
-      const err = new Error('无效的 threadChannelId');
+      const err = new Error(t(effLang, 'err_invalid_thread_channel_id'));
       err.status = 400;
       throw err;
     }
@@ -560,8 +580,8 @@ export class CollabManager {
     return { threadChannelId: tid, count: messages.length, messages };
   }
 
-  deleteSession(sessionId, authHeader) {
-    const session = this.getAuthorizedSession(sessionId, authHeader);
+  deleteSession(sessionId, authHeader, lang = 'en') {
+    const session = this.getAuthorizedSession(sessionId, authHeader, lang);
     this.sessions.delete(session.id);
     return { ok: true };
   }

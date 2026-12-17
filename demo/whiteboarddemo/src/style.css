@@ -23,35 +23,41 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--ink);
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Noto Sans TC", "Hiragino Sans", "Malgun Gothic", sans-serif;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
 
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 
 .page {
+  width: 100%;
   max-width: 1340px;
   margin: 0 auto;
   padding: 14px 20px 28px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 
 .topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 12px;
   flex-wrap: wrap;
+  min-height: 40px;
+  min-width: 0;
 }
 
 .topbar-left, .topbar-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .brand-pill {
@@ -60,6 +66,10 @@ button, input { font: inherit; }
   gap: 8px;
   font-weight: 700;
   font-size: 16px;
+  line-height: 1.3;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
 }
 
 .brand-badge {
@@ -72,6 +82,7 @@ button, input { font: inherit; }
   place-items: center;
   font-weight: 800;
   font-size: 14px;
+  flex-shrink: 0;
 }
 
 .chip {
@@ -82,8 +93,11 @@ button, input { font: inherit; }
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.35;
   background: var(--surface-soft);
   color: var(--muted);
+  max-width: 100%;
+  overflow-wrap: break-word;
 }
 
 .chip.ok { background: var(--accent-soft); color: var(--accent); }
@@ -99,7 +113,10 @@ button, input { font: inherit; }
   border-radius: 9px;
   font-size: 13px;
   font-weight: 600;
+  line-height: 1.35;
   cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: break-word;
   transition: background 0.15s, border-color 0.15s;
 }
 
@@ -120,18 +137,21 @@ button, input { font: inherit; }
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .guide-tip {
   font-size: 13px;
   color: var(--ink);
   font-weight: 500;
+  overflow-wrap: break-word;
 }
 
 .guide-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .guide-btn {
@@ -139,9 +159,14 @@ button, input { font: inherit; }
   background: #f2f9f5;
   color: var(--accent);
   padding: 6px 13px;
-  border-radius: 999px;
+  border-radius: 18px;
   font-size: 12.5px;
   font-weight: 600;
+  line-height: 1.35;
+  text-align: left;
+  white-space: normal;
+  max-width: 100%;
+  overflow-wrap: break-word;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
 }
@@ -155,6 +180,7 @@ button, input { font: inherit; }
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
+  min-width: 0;
 }
 
 .metric-card {
@@ -167,11 +193,18 @@ button, input { font: inherit; }
   justify-content: space-between;
   gap: 10px;
   box-shadow: var(--shadow);
+  min-width: 0;
 }
 
-.metric-label { font-size: 12px; color: var(--muted); font-weight: 600; }
-.metric-sub { font-size: 11px; color: var(--muted); }
-.metric-val { font-size: 20px; font-weight: 800; color: var(--ink); font-variant-numeric: tabular-nums; }
+.metric-meta {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: break-word;
+}
+
+.metric-label { font-size: 12px; color: var(--muted); font-weight: 600; line-height: 1.35; }
+.metric-sub { font-size: 11px; color: var(--muted); line-height: 1.35; }
+.metric-val { font-size: 20px; font-weight: 800; color: var(--ink); font-variant-numeric: tabular-nums; flex-shrink: 0; white-space: nowrap; }
 .metric-val.accent { color: var(--accent); }
 .metric-val.blue { color: var(--blue); }
 .metric-val.warn { color: var(--warn); }
@@ -181,6 +214,7 @@ button, input { font: inherit; }
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   align-items: stretch;
+  min-width: 0;
 }
 
 .board-card {
@@ -204,6 +238,16 @@ button, input { font: inherit; }
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.board-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .board-title {
@@ -212,6 +256,9 @@ button, input { font: inherit; }
   gap: 8px;
   font-weight: 700;
   font-size: 15px;
+  line-height: 1.3;
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .avatar-dot {
@@ -219,24 +266,28 @@ button, input { font: inherit; }
   height: 10px;
   border-radius: 50%;
   display: inline-block;
+  flex-shrink: 0;
 }
 
 .toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   flex-wrap: wrap;
   background: var(--surface-soft);
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 6px 10px;
+  min-width: 0;
 }
 
 .tool-group {
   display: flex;
   align-items: center;
   gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .swatch {
@@ -246,6 +297,7 @@ button, input { font: inherit; }
   border: 2px solid transparent;
   cursor: pointer;
   padding: 0;
+  flex-shrink: 0;
 }
 
 .swatch.active {
@@ -261,6 +313,7 @@ button, input { font: inherit; }
   border-radius: 7px;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -293,28 +346,36 @@ button, input { font: inherit; }
 .canvas-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(255, 251, 235, 0.72);
+  background: rgba(255, 251, 235, 0.82);
   backdrop-filter: blur(1px);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 16px;
+  padding: 14px 16px;
   text-align: center;
+  overflow-y: auto;
 }
 
 .canvas-overlay.hidden { display: none; }
-.overlay-title { font-weight: 700; font-size: 14px; color: var(--warn); }
-.overlay-desc { font-size: 12.5px; color: #78350f; max-width: 340px; }
+.overlay-title { font-weight: 700; font-size: 14px; color: var(--warn); overflow-wrap: break-word; max-width: 100%; }
+.overlay-desc { font-size: 12.5px; color: #78350f; max-width: 360px; overflow-wrap: break-word; line-height: 1.4; }
 
 .board-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   font-size: 12px;
   color: var(--muted);
-  gap: 8px;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.board-foot > span {
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .dev-drawer {
@@ -323,6 +384,7 @@ button, input { font: inherit; }
   border-radius: var(--radius);
   padding: 10px 14px;
   box-shadow: var(--shadow);
+  min-width: 0;
 }
 
 .dev-drawer summary {
@@ -333,10 +395,24 @@ button, input { font: inherit; }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
   list-style: none;
+  min-width: 0;
 }
 
 .dev-drawer summary::-webkit-details-marker { display: none; }
+
+.dev-summary-title {
+  min-width: 0;
+  flex: 1 1 220px;
+  overflow-wrap: break-word;
+  line-height: 1.4;
+}
+
+.dev-drawer summary .chip {
+  flex-shrink: 0;
+}
 
 .log-list {
   margin-top: 10px;
@@ -347,6 +423,7 @@ button, input { font: inherit; }
   gap: 6px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11.5px;
+  min-width: 0;
 }
 
 .log-row {
@@ -356,7 +433,20 @@ button, input { font: inherit; }
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.log-msg {
+  min-width: 0;
+  flex: 1 1 220px;
+  overflow-wrap: anywhere;
+}
+
+.log-time {
+  color: var(--muted);
+  flex-shrink: 0;
 }
 
 .log-tag {
@@ -375,4 +465,13 @@ button, input { font: inherit; }
 @media (max-width: 960px) {
   .boards-grid { grid-template-columns: 1fr; }
   .metrics-strip { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 600px) {
+  .page { padding: 10px 12px 24px; }
+  .brand-pill { font-size: 14.5px; }
+  .board-card { padding: 10px 12px; }
+  .canvas-overlay { padding: 10px 12px; gap: 6px; }
+  .overlay-title { font-size: 13px; }
+  .overlay-desc { font-size: 11.5px; line-height: 1.35; }
 }

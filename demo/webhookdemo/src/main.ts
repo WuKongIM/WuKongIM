@@ -1,8 +1,18 @@
-/// <reference types="vite/client" />
 import '../../shared/home.css';
 import './style.css';
 import { demoHomeURL } from '../../shared/home';
+import {
+  bindLanguageSwitcher,
+  demoLangHeaders,
+  getDemoLocale,
+  initDemoLocale,
+  onDemoLocaleChange,
+  renderLanguageSwitcherHTML,
+} from '../../shared/i18n';
+import { t, type I18nKey } from './i18n';
 import { WebhookWSClient, decodeMessageText, type RecvFrame } from './wsClient';
+
+initDemoLocale();
 
 interface RulesState {
   redactPhones: boolean;
@@ -74,6 +84,18 @@ interface BobMsg {
   source: 'live' | 'recovered';
 }
 
+type NarratorTone = '' | 'ok' | 'warn' | 'err' | 'blue';
+interface NarratorState {
+  tone: NarratorTone;
+  key: I18nKey;
+  params?: Record<string, string | number>;
+}
+
+type ErrorState =
+  | { kind: 'none' }
+  | { kind: 'key'; key: I18nKey; params?: Record<string, string | number> }
+  | { kind: 'raw'; message: string };
+
 const app = document.getElementById('app')!;
 const backendMeta = document.querySelector<HTMLMetaElement>('meta[name="wk-webhook-backend"]')?.content;
 const backendBase = backendMeta === 'same-origin' ? '' : (new URLSearchParams(location.search).get('backend') || '').replace(/\/+$/, '');
@@ -93,8 +115,8 @@ let showHistory = false;
 
 let rules: RulesState = {
   redactPhones: true,
-  redactWords: ['密码', 'wx_secret', '银行卡'],
-  rejectWords: ['免费刷单', '赌博链接', '私下转账'],
+  redactWords: [],
+  rejectWords: [],
   rejectCode: 200,
   simulateDelayMs: 0,
 };
@@ -105,6 +127,10 @@ let devFilter: 'all' | 'msg.before_send' | 'msg.notify' | 'msg.offline' | 'user.
 let busy = false;
 const done = { allow: false, rewrite: false, reject: false, offline: false };
 
+let narratorState: NarratorState = { tone: '', key: 'narratorBooting' };
+let errorState: ErrorState = { kind: 'none' };
+let lastVerdictEvent: WebhookEventRecord | null = null;
+
 function esc(value: unknown): string {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -114,32 +140,33 @@ function esc(value: unknown): string {
 }
 
 function fmtTime(ms: number): string {
-  return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
+  return new Date(ms).toLocaleTimeString(getDemoLocale(), { hour12: false });
 }
 
-// Mount static shell & all <input> elements ONCE so live SSE callbacks NEVER clobber typing or IME.
+// Mount static shell & all <input> elements ONCE so live SSE callbacks or locale switches NEVER clobber typing or IME.
 app.innerHTML = `
   <div class="page">
     <header class="topbar">
       <div class="topbar-left">
-        <a class="demo-home-link" href="${esc(homeHref)}"><span aria-hidden="true">←</span>返回首页</a>
-        <div class="brand-pill"><span class="brand-badge">W</span>内容审核与离线推送</div>
-        <span class="chip" id="top-status">连接中…</span>
+        <a class="demo-home-link" data-demo-home href="${esc(homeHref)}"><span aria-hidden="true">←</span><span id="home-label"></span></a>
+        ${renderLanguageSwitcherHTML('demo-lang-select')}
+        <div class="brand-pill"><span class="brand-badge">W</span><span id="brand-title"></span></div>
+        <span class="chip" id="top-status"></span>
       </div>
       <div class="topbar-right">
-        <button class="btn" id="btn-restart">重新开始</button>
+        <button class="btn" id="btn-restart"></button>
       </div>
     </header>
 
     <div class="error-bar hidden" id="error-bar" role="alert"></div>
 
     <section class="narrator" aria-live="polite">
-      <p class="narrator-text" id="narrator-text">正在准备发件人、自动安检门与收件人手机…</p>
+      <p class="narrator-text" id="narrator-text"></p>
       <div class="quick-row">
-        <button type="button" class="quick-btn" id="q-allow">① 发正常消息（安检放行）</button>
-        <button type="button" class="quick-btn" id="q-rewrite">② 发手机号（看自动打码）</button>
-        <button type="button" class="quick-btn" id="q-reject">③ 发违禁词（看直接拦截）</button>
-        <button type="button" class="quick-btn" id="q-offline">④ 对方离线（看手机通知）</button>
+        <button type="button" class="quick-btn" id="q-allow"></button>
+        <button type="button" class="quick-btn" id="q-rewrite"></button>
+        <button type="button" class="quick-btn" id="q-reject"></button>
+        <button type="button" class="quick-btn" id="q-offline"></button>
       </div>
     </section>
 
@@ -147,16 +174,14 @@ app.innerHTML = `
       <!-- Column 1: Sender Alice -->
       <article class="stage-card">
         <div class="card-head">
-          <span class="card-title">✍️ 发消息（Alice）</span>
-          <span class="chip" id="alice-status">连接中…</span>
+          <span class="card-title" id="alice-title"></span>
+          <span class="chip" id="alice-status"></span>
         </div>
-        <div class="card-sub">每一条消息发出后，都会先经过中间的自动安检门</div>
-        <div class="feed" id="alice-feed">
-          <div class="empty-hint">点上方按钮，或在下方输入框打字试试</div>
-        </div>
+        <div class="card-sub" id="alice-sub"></div>
+        <div class="feed" id="alice-feed"></div>
         <form class="compose" id="alice-form">
-          <input class="text-input" id="alice-input" value="" placeholder="试试发普通话、手机号，或“免费刷单”…">
-          <button class="btn btn-primary btn-sm" id="alice-send" type="submit">发送</button>
+          <input class="text-input" id="alice-input" value="" placeholder="">
+          <button class="btn btn-primary btn-sm" id="alice-send" type="submit"></button>
         </form>
       </article>
 
@@ -165,39 +190,38 @@ app.innerHTML = `
       <!-- Column 2: Automatic Moderation Gate -->
       <article class="stage-card gate">
         <div class="card-head">
-          <span class="card-title">🛡️ 消息安检门（Webhook）</span>
-          <span class="chip ok" id="gate-badge">防伪验签 ✓</span>
+          <span class="card-title" id="gate-title"></span>
+          <span class="chip ok" id="gate-badge"></span>
         </div>
         <div class="verdict-box" id="verdict-box">
-          <div class="verdict-title" id="verdict-title">等待消息通过安检…</div>
-          <div class="verdict-desc" id="verdict-desc">正常消息自动放行；手机号自动打码；违禁词直接拦截；对方离线时自动触发手机推送。</div>
+          <div class="verdict-title" id="verdict-title"></div>
+          <div class="verdict-desc" id="verdict-desc"></div>
         </div>
-        <div class="gate-log" id="gate-log">
-          <div class="empty-hint">这里会实时显示每次安检的结果</div>
-        </div>
+        <div class="gate-log" id="gate-log"></div>
         <details class="rules-mini">
           <summary>
-            <span>⚙️ 修改过滤词与拦截规则</span>
-            <span class="chip" id="rules-summary">手机号打码 · 3 个违禁词</span>
+            <span id="rules-summary-label"></span>
+            <span class="chip" id="rules-summary"></span>
           </summary>
           <div class="rules-mini-body">
             <label class="field">
-              <span>自动打码词（用逗号分隔 → 变成 ***）</span>
-              <input class="text-input" id="input-redact-words" value="密码, wx_secret, 银行卡">
+              <span id="label-redact-words"></span>
+              <input class="text-input" id="input-redact-words" value="">
             </label>
             <label class="field">
-              <span>直接拦截词（用逗号分隔 → 拒绝发送）</span>
-              <input class="text-input" id="input-reject-words" value="免费刷单, 赌博链接, 私下转账">
+              <span id="label-reject-words"></span>
+              <input class="text-input" id="input-reject-words" value="">
             </label>
             <div class="field-row">
-              <label style="display:flex;align-items:center;gap:5px;font-size:12px">
-                <input type="checkbox" id="input-redact-phones" checked> 手机号自动打码
+              <label class="field-inline">
+                <input type="checkbox" id="input-redact-phones" checked>
+                <span id="label-redact-phones"></span>
               </label>
-              <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)">
-                拒绝码
-                <input class="text-input" style="width:68px;flex:none;padding:4px 7px" type="number" min="128" max="255" id="input-reject-code" value="200">
+              <label class="field-inline muted">
+                <span id="label-reject-code"></span>
+                <input class="text-input reject-code-input" type="number" min="128" max="255" id="input-reject-code" value="200">
               </label>
-              <button type="button" class="btn btn-primary btn-sm" id="btn-save-rules">保存</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-save-rules"></button>
             </div>
           </div>
         </details>
@@ -208,52 +232,48 @@ app.innerHTML = `
       <!-- Column 3: Receiver Bob -->
       <article class="stage-card">
         <div class="card-head">
-          <span class="card-title">📥 收消息（Bob）</span>
-          <div style="display:flex;align-items:center;gap:6px">
-            <span class="chip" id="bob-status">连接中…</span>
-            <button type="button" class="btn btn-sm btn-warn hidden" id="btn-bob-offline">锁屏离线</button>
-            <button type="button" class="btn btn-sm btn-primary hidden" id="btn-bob-online">解锁上线</button>
+          <span class="card-title" id="bob-title"></span>
+          <div class="card-head-actions">
+            <span class="chip" id="bob-status"></span>
+            <button type="button" class="btn btn-sm btn-warn hidden" id="btn-bob-offline"></button>
+            <button type="button" class="btn btn-sm btn-primary hidden" id="btn-bob-online"></button>
           </div>
         </div>
 
         <div class="lockscreen-card hidden" id="lockscreen-card">
-          <div><strong>🔔 手机锁屏收到一条新推送</strong></div>
+          <div><strong id="lockscreen-title"></strong></div>
           <small id="lockscreen-preview"></small>
           <div>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-open-push">点开通知 → 回到 App 查看原文</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-open-push"></button>
           </div>
         </div>
 
-        <div class="feed" id="bob-feed">
-          <div class="empty-hint">这里只会出现通过安检的消息</div>
-        </div>
+        <div class="feed" id="bob-feed"></div>
 
         <div class="history-strip hidden" id="history-strip"></div>
 
         <div class="card-foot">
-          <span id="history-hint">被拦下的消息不会存进服务器</span>
-          <button type="button" class="btn btn-sm" id="btn-check-history">查看服务器存档</button>
+          <span id="history-hint"></span>
+          <button type="button" class="btn btn-sm" id="btn-check-history"></button>
         </div>
       </article>
     </section>
 
     <details class="drawer">
       <summary>
-        <span>🛠️ 开发者视角 · 完整 Webhook 回调、HMAC-SHA256 签名与离线 Outbox 队列（点击展开）</span>
-        <span class="chip" id="dev-count">0 条回调</span>
+        <span id="dev-summary-label"></span>
+        <span class="chip" id="dev-count"></span>
       </summary>
       <div class="drawer-body">
         <div class="filter-tabs" id="dev-filters">
-          <button type="button" class="filter-tab active" data-filter="all">全部</button>
+          <button type="button" class="filter-tab active" data-filter="all" id="dev-tab-all"></button>
           <button type="button" class="filter-tab" data-filter="msg.before_send">msg.before_send</button>
           <button type="button" class="filter-tab" data-filter="msg.notify">msg.notify</button>
           <button type="button" class="filter-tab" data-filter="msg.offline">msg.offline</button>
           <button type="button" class="filter-tab" data-filter="user.session.status">user.session.status</button>
-          <button type="button" class="filter-tab" data-filter="outbox" id="dev-tab-outbox">Outbox (0)</button>
+          <button type="button" class="filter-tab" data-filter="outbox" id="dev-tab-outbox"></button>
         </div>
-        <div class="dev-events" id="dev-events">
-          <div class="empty-hint">暂无回调记录</div>
-        </div>
+        <div class="dev-events" id="dev-events"></div>
       </div>
     </details>
   </div>
@@ -261,20 +281,85 @@ app.innerHTML = `
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
-function setNarrator(tone: '' | 'ok' | 'warn' | 'err' | 'blue', text: string): void {
+function applyStaticTranslations(): void {
+  document.title = t('pageTitle');
+  $('home-label').textContent = t('backToHome');
+  $('brand-title').textContent = t('brandTitle');
+  $('btn-restart').textContent = t('btnRestart');
+
+  $('q-allow').textContent = t('quickAllow');
+  $('q-rewrite').textContent = t('quickRewrite');
+  $('q-reject').textContent = t('quickReject');
+  $('q-offline').textContent = t('quickOffline');
+
+  $('alice-title').textContent = t('aliceTitle');
+  $('alice-sub').textContent = t('aliceSub');
+  ($<HTMLInputElement>('alice-input')).placeholder = t('alicePlaceholder');
+  $('alice-send').textContent = t('aliceSend');
+
+  $('gate-title').textContent = t('gateTitle');
+  $('rules-summary-label').textContent = t('rulesSummaryToggle');
+  $('label-redact-words').textContent = t('rulesRedactWordsLabel');
+  $('label-reject-words').textContent = t('rulesRejectWordsLabel');
+  $('label-redact-phones').textContent = t('rulesRedactPhonesLabel');
+  $('label-reject-code').textContent = t('rulesRejectCodeLabel');
+  $('btn-save-rules').textContent = t('rulesSaveBtn');
+
+  $('bob-title').textContent = t('bobTitle');
+  $('btn-bob-offline').textContent = t('btnBobOffline');
+  $('btn-bob-online').textContent = t('btnBobOnline');
+  $('lockscreen-title').textContent = t('lockscreenTitle');
+  $('btn-open-push').textContent = t('btnOpenPush');
+  $('history-hint').textContent = t('historyHint');
+  $('btn-check-history').textContent = t('btnCheckHistory');
+
+  $('dev-summary-label').textContent = t('devDrawerSummary');
+  $('dev-tab-all').textContent = t('devTabAll');
+}
+
+function renderNarrator(): void {
   const el = $('narrator-text');
-  el.className = `narrator-text ${tone}`;
-  el.textContent = text;
+  el.className = `narrator-text ${narratorState.tone}`;
+  el.textContent = t(narratorState.key, narratorState.params);
+}
+
+function setNarrator(tone: NarratorTone, key: I18nKey, params?: Record<string, string | number>): void {
+  narratorState = { tone, key, params };
+  renderNarrator();
+}
+
+function renderError(): void {
+  const el = $('error-bar');
+  if (errorState.kind === 'none') {
+    el.classList.add('hidden');
+    el.textContent = '';
+    return;
+  }
+  el.classList.remove('hidden');
+  el.textContent = errorState.kind === 'key'
+    ? t(errorState.key, errorState.params)
+    : errorState.message;
+}
+
+function clearError(): void {
+  errorState = { kind: 'none' };
+  renderError();
 }
 
 function setError(msg: string): void {
-  const el = $('error-bar');
-  el.classList.toggle('hidden', !msg);
-  el.textContent = msg;
+  errorState = msg ? { kind: 'raw', message: msg } : { kind: 'none' };
+  renderError();
+}
+
+function setErrorKey(key: I18nKey, params?: Record<string, string | number>): void {
+  errorState = { kind: 'key', key, params };
+  renderError();
 }
 
 async function apiFetch<T>(path: string, opts: { method?: string; body?: unknown; auth?: boolean } = {}): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    ...demoLangHeaders(),
+  };
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (opts.auth && session) headers.Authorization = `Bearer ${session.sessionToken}`;
   const res = await fetch(`${backendBase}${path}`, {
@@ -287,6 +372,14 @@ async function apiFetch<T>(path: string, opts: { method?: string; body?: unknown
   return data as T;
 }
 
+function isEditingRuleInputs(): boolean {
+  const id = document.activeElement?.id;
+  return id === 'input-redact-words'
+    || id === 'input-reject-words'
+    || id === 'input-reject-code'
+    || id === 'input-redact-phones';
+}
+
 function syncRuleInputs(): void {
   ($<HTMLInputElement>('input-redact-words')).value = rules.redactWords.join(', ');
   ($<HTMLInputElement>('input-reject-words')).value = rules.rejectWords.join(', ');
@@ -294,47 +387,160 @@ function syncRuleInputs(): void {
   ($<HTMLInputElement>('input-redact-phones')).checked = rules.redactPhones;
 }
 
-function updateVerdictCard(ev: WebhookEventRecord): void {
+function formatDevEventSummary(e: WebhookEventRecord): string {
+  const d = e.detail || {};
+  if (e.event === 'msg.before_send') {
+    if (e.decision === 'ALLOW' && typeof d.original_text === 'string') {
+      return t('devSummaryAllow', { text: d.original_text.slice(0, 48) });
+    }
+    if (e.decision === 'REWRITE' && typeof d.original_text === 'string' && typeof d.rewritten_text === 'string') {
+      const reasons: string[] = [];
+      if (d.hit_phone) reasons.push(t('redactPhoneTag'));
+      if (Array.isArray(d.hit_words)) {
+        for (const w of d.hit_words) {
+          if (typeof w === 'string' && w) reasons.push(t('redactKeywordTag', { word: w }));
+        }
+      }
+      if (reasons.length > 0) {
+        return t('devSummaryRewrite', {
+          reasons: reasons.join(t('listSeparator')),
+          original: d.original_text,
+          rewritten: d.rewritten_text,
+        });
+      }
+      return t('gatePlainRewrite', { original: d.original_text, rewritten: d.rewritten_text });
+    }
+    if (e.decision.startsWith('REJECT') && typeof d.matched_rule === 'string') {
+      const resp = d.response as { reason_code?: number } | undefined;
+      const code = resp?.reason_code ?? rules.rejectCode;
+      return t('devSummaryReject', { word: d.matched_rule, code });
+    }
+  } else if (e.event === 'msg.notify') {
+    if (typeof d.content === 'string' && d.from_uid !== undefined && d.message_seq !== undefined) {
+      return t('devSummaryNotify', {
+        seq: String(d.message_seq),
+        fromUid: String(d.from_uid),
+        text: d.content.slice(0, 48),
+      });
+    }
+  } else if (e.event === 'msg.offline') {
+    const newly = Array.isArray(d.newly_queued) ? d.newly_queued.map(String) : [];
+    const dedup = Array.isArray(d.deduplicated) ? d.deduplicated.map(String) : [];
+    if (newly.length > 0 && typeof d.content === 'string') {
+      return t('devSummaryOfflineQueued', { uids: newly.join(', '), text: d.content.slice(0, 36) });
+    }
+    if (dedup.length > 0) {
+      return t('devSummaryOfflineDeduped', { uids: dedup.join(', ') });
+    }
+  } else if (e.event === 'user.session.status') {
+    if (typeof d.uid === 'string') {
+      const online = Boolean(d.online);
+      return online
+        ? t('devSummarySessionOnline', {
+            uid: d.uid,
+            deviceId: String(d.device_id ?? ''),
+            total: String(d.total_online_count ?? ''),
+          })
+        : t('devSummarySessionOffline', {
+            uid: d.uid,
+            reason: String(d.close_reason || 'closed'),
+            total: String(d.total_online_count ?? ''),
+          });
+    }
+  }
+  return e.summary;
+}
+
+function formatGatePlainText(e: WebhookEventRecord): string {
+  const d = e.detail || {};
+  if (e.event === 'msg.offline') {
+    return t('gatePlainOffline');
+  }
+  if (e.decision === 'ALLOW') {
+    return t('gatePlainAllow');
+  }
+  if (e.decision === 'REWRITE') {
+    if (typeof d.original_text === 'string' && typeof d.rewritten_text === 'string') {
+      return t('gatePlainRewrite', { original: d.original_text, rewritten: d.rewritten_text });
+    }
+    return formatDevEventSummary(e);
+  }
+  if (typeof d.matched_rule === 'string') {
+    return t('gatePlainReject', { word: d.matched_rule });
+  }
+  return formatDevEventSummary(e);
+}
+
+function formatOutboxStatus(status: string): string {
+  if (status === 'opened_and_recovered') return t('outboxStatusRecovered');
+  if (status === 'dispatched_mock_push') return t('outboxStatusDispatched');
+  return status;
+}
+
+function renderVerdictBox(): void {
   const box = $('verdict-box');
   const title = $('verdict-title');
   const desc = $('verdict-desc');
+  const ev = lastVerdictEvent;
+  if (!ev) {
+    box.className = 'verdict-box';
+    title.textContent = t('verdictWaitingTitle');
+    desc.textContent = t('verdictWaitingDesc');
+    return;
+  }
   if (ev.event === 'msg.before_send') {
     if (ev.decision === 'ALLOW') {
       box.className = 'verdict-box ok';
-      title.textContent = '✅ 安检通过 · 允许发送';
-      desc.textContent = `内容正常，已放行给 Bob（防伪签名核验通过，用时 ${ev.latencyMs}ms）`;
-      done.allow = true;
-      setNarrator('ok', '✅ 安检通过！消息正常送到 Bob 的手机上，同时记入聊天存档。');
+      title.textContent = t('verdictAllowTitle');
+      desc.textContent = t('verdictAllowDesc', { ms: ev.latencyMs });
     } else if (ev.decision === 'REWRITE') {
       box.className = 'verdict-box warn';
-      title.textContent = '✨ 发现敏感信息 · 已自动打码';
-      desc.textContent = ev.summary;
-      done.rewrite = true;
-      setNarrator('warn', '✨ 自动打码生效！请看右侧 Bob 的手机：收到的已经是打码后的安全内容，连服务器存档里也没有原号码。');
+      title.textContent = t('verdictRewriteTitle');
+      desc.textContent = formatDevEventSummary(ev);
     } else if (ev.decision.startsWith('REJECT')) {
       box.className = 'verdict-box danger';
-      title.textContent = `🚫 命中违禁词 · 已直接拦截`;
-      desc.textContent = ev.summary;
-      done.reject = true;
-      setNarrator('err', '🚫 违禁消息已被安检门当场拦截！Bob 完全收不到，点击右下角「查看服务器存档」也能确认没有存库。');
+      title.textContent = t('verdictRejectTitle');
+      desc.textContent = formatDevEventSummary(ev);
     }
   } else if (ev.event === 'msg.offline' && ev.decision === 'OUTBOX') {
     box.className = 'verdict-box blue';
-    title.textContent = '📱 检测到 Bob 离线 · 已发手机通知';
-    desc.textContent = 'Bob 的手机当前不在前台，系统已自动发出锁屏推送提醒。';
+    title.textContent = t('verdictOfflineTitle');
+    desc.textContent = t('verdictOfflineDesc');
+  }
+}
+
+function updateVerdictCard(ev: WebhookEventRecord): void {
+  if (ev.event === 'msg.before_send') {
+    if (ev.decision === 'ALLOW') {
+      lastVerdictEvent = ev;
+      done.allow = true;
+      setNarrator('ok', 'narratorAllow');
+    } else if (ev.decision === 'REWRITE') {
+      lastVerdictEvent = ev;
+      done.rewrite = true;
+      setNarrator('warn', 'narratorRewrite');
+    } else if (ev.decision.startsWith('REJECT')) {
+      lastVerdictEvent = ev;
+      done.reject = true;
+      setNarrator('err', 'narratorReject');
+    }
+    renderVerdictBox();
+  } else if (ev.event === 'msg.offline' && ev.decision === 'OUTBOX') {
+    lastVerdictEvent = ev;
     done.offline = true;
-    setNarrator('blue', '📱 Bob 离线收不到实时消息，系统已自动弹出右侧「手机锁屏通知」！点一下通知按钮就能回到 App 看消息。');
+    setNarrator('blue', 'narratorOfflinePush');
+    renderVerdictBox();
   }
 }
 
 function renderLists(): void {
   const aliceFeed = $('alice-feed');
   if (aliceSent.length === 0) {
-    aliceFeed.innerHTML = '<div class="empty-hint">点上方按钮，或在下方输入框打字试试</div>';
+    aliceFeed.innerHTML = `<div class="empty-hint">${esc(t('aliceEmpty'))}</div>`;
   } else {
     aliceFeed.innerHTML = aliceSent.map((m) => `
       <div class="bubble ${m.accepted ? 'ok' : 'reject'}">
-        <div class="bubble-meta">${m.accepted ? '✓ 已通过安检' : `✕ 被安检拦截（拒绝码 ${m.reasonCode}）`}</div>
+        <div class="bubble-meta">${esc(m.accepted ? t('bubblePassed') : t('bubbleBlocked', { code: m.reasonCode }))}</div>
         <div>${esc(m.text)}</div>
       </div>
     `).join('');
@@ -343,39 +549,33 @@ function renderLists(): void {
 
   const bobFeed = $('bob-feed');
   if (bobMessages.length === 0) {
-    bobFeed.innerHTML = '<div class="empty-hint">这里只会出现通过安检的消息</div>';
+    bobFeed.innerHTML = `<div class="empty-hint">${esc(t('bobEmpty'))}</div>`;
   } else {
     bobFeed.innerHTML = bobMessages.map((m) => `
       <div class="bubble recv">
-        <div class="bubble-meta">${m.source === 'recovered' ? '上线后自动补回' : '实时收到'}</div>
+        <div class="bubble-meta">${esc(m.source === 'recovered' ? t('bubbleRecovered') : t('bubbleLive'))}</div>
         <div>${esc(m.content)}</div>
       </div>
     `).join('');
     bobFeed.scrollTop = bobFeed.scrollHeight;
   }
 
-  // Simple plain-Chinese gate log (only moderation & offline push highlights, hide noisy internal events).
+  // Plain-language gate log (moderation & offline push highlights only).
   const keyEvents = events.filter((e) => e.event === 'msg.before_send' || e.event === 'msg.offline').slice(0, 12);
   const gateLog = $('gate-log');
   if (keyEvents.length === 0) {
-    gateLog.innerHTML = '<div class="empty-hint">这里会实时显示每次安检的结果</div>';
+    gateLog.innerHTML = `<div class="empty-hint">${esc(t('gateLogEmpty'))}</div>`;
   } else {
     gateLog.innerHTML = keyEvents.map((e) => {
       const label = e.event === 'msg.offline'
-        ? '手机推送'
+        ? t('gateTagPush')
         : e.decision === 'ALLOW'
-          ? '放行'
+          ? t('gateTagAllow')
           : e.decision === 'REWRITE'
-            ? '打码改写'
-            : '拦截';
-      const plainText = e.event === 'msg.offline'
-        ? `Bob 当前离线，已发送手机锁屏推送`
-        : e.decision === 'ALLOW'
-          ? `内容正常，已放行`
-          : e.decision === 'REWRITE'
-            ? e.summary.replace(/^触发改写（[^）]+）：/, '已自动打码：')
-            : e.summary.replace(/，同步拦截并返回 reason_code=\d+/, '，已当场拦截');
-      return `<div class="gate-item ${e.tone}"><strong>[${label}]</strong> ${esc(plainText)}</div>`;
+            ? t('gateTagRewrite')
+            : t('gateTagReject');
+      const plainText = formatGatePlainText(e);
+      return `<div class="gate-item ${e.tone}"><strong>[${esc(label)}]</strong> ${esc(plainText)}</div>`;
     }).join('');
   }
 
@@ -384,9 +584,9 @@ function renderLists(): void {
   if (showHistory) {
     histEl.classList.remove('hidden');
     if (serverHistory.length === 0) {
-      histEl.innerHTML = '<div style="color:var(--muted)">服务器存档目前为空</div>';
+      histEl.innerHTML = `<div style="color:var(--muted)">${esc(t('historyEmpty'))}</div>`;
     } else {
-      histEl.innerHTML = `<strong style="font-size:11.5px;color:var(--ink)">服务器真实存档（共 ${serverHistory.length} 条）：</strong>` +
+      histEl.innerHTML = `<strong style="font-size:11.5px;color:var(--ink)">${esc(t('historyHeader', { count: serverHistory.length }))}</strong>` +
         serverHistory.map((h) => `<div>#${h.messageSeq} · ${esc(h.content)}</div>`).join('');
     }
   } else {
@@ -394,33 +594,37 @@ function renderLists(): void {
   }
 
   // Developer drawer
-  $('dev-count').textContent = `${events.length} 条回调`;
-  $('dev-tab-outbox').textContent = `Outbox (${outbox.length})`;
+  $('dev-count').textContent = t('devCallbackCount', { count: events.length });
+  $('dev-tab-outbox').textContent = t('devTabOutbox', { count: outbox.length });
   const devEl = $('dev-events');
   if (devFilter === 'outbox') {
     devEl.innerHTML = outbox.length === 0
-      ? '<div class="empty-hint">暂无离线推送 Outbox 记录</div>'
+      ? `<div class="empty-hint">${esc(t('devOutboxEmpty'))}</div>`
       : outbox.map((o) => `
         <div class="dev-card">
-          <div><span class="pill blue">${esc(o.uid)}</span><span class="pill ${o.status === 'opened_and_recovered' ? 'ok' : 'warn'}">${esc(o.status)}</span><span class="mono" style="color:var(--muted)">${fmtTime(o.createdAt)}</span></div>
-          <div style="margin-top:4px">摘要：「${esc(o.preview)}」 · <span class="mono">${esc(o.idempotencyKey)}</span></div>
+          <div class="dev-pill-row">
+            <span class="pill blue">${esc(o.uid)}</span>
+            <span class="pill ${o.status === 'opened_and_recovered' ? 'ok' : 'warn'}" title="${esc(o.status)}">${esc(formatOutboxStatus(o.status))}</span>
+            <span class="mono dev-meta-time">${fmtTime(o.createdAt)}</span>
+          </div>
+          <div class="dev-summary">${esc(t('devOutboxPreview', { preview: o.preview }))} · <span class="mono">${esc(o.idempotencyKey)}</span></div>
         </div>
       `).join('');
   } else {
     const filtered = devFilter === 'all' ? events : events.filter((e) => e.event === devFilter);
     devEl.innerHTML = filtered.length === 0
-      ? '<div class="empty-hint">暂无回调记录</div>'
+      ? `<div class="empty-hint">${esc(t('devEmpty'))}</div>`
       : filtered.map((e) => `
         <div class="dev-card">
-          <div>
+          <div class="dev-pill-row">
             <span class="pill mono">${esc(e.event)}</span>
             <span class="pill ${e.tone}">${esc(e.decision)}</span>
-            <span class="pill ${e.signatureValid ? 'ok' : 'danger'}">${e.signatureValid ? '✓ HMAC' : '✗ 验签失败'}</span>
-            <span class="mono" style="color:var(--muted)">${fmtTime(e.receivedAt)} · ${e.latencyMs}ms</span>
+            <span class="pill ${e.signatureValid ? 'ok' : 'danger'}">${esc(e.signatureValid ? t('devHmacOk') : t('devHmacFail'))}</span>
+            <span class="mono dev-meta-time">${fmtTime(e.receivedAt)} · ${e.latencyMs}ms</span>
           </div>
-          <div style="margin-top:4px">${esc(e.summary)}</div>
-          <details style="margin-top:4px">
-            <summary style="cursor:pointer;color:var(--muted);font-size:11px">JSON 详情 (${esc(e.signaturePreview)})</summary>
+          <div class="dev-summary">${esc(formatDevEventSummary(e))}</div>
+          <details class="dev-json">
+            <summary>${esc(t('devJsonDetails', { sig: e.signaturePreview }))}</summary>
             <pre>${esc(JSON.stringify({ timestamp: e.timestamp, signature: e.signaturePreview, ...e.detail }, null, 2))}</pre>
           </details>
         </div>
@@ -431,20 +635,37 @@ function renderLists(): void {
 function syncUI(): void {
   ($<HTMLButtonElement>('btn-restart')).disabled = busy;
   $('top-status').className = aliceStatus === 'connected' ? 'chip ok' : 'chip';
-  $('top-status').textContent = busy ? '准备中…' : aliceStatus === 'connected' ? '已就绪 ●' : '未连接';
+  $('top-status').textContent = busy
+    ? t('statusPreparing')
+    : aliceStatus === 'connected'
+      ? t('statusReady')
+      : aliceStatus === 'connecting'
+        ? t('statusConnecting')
+        : t('statusDisconnected');
+
   $('gate-badge').className = session?.hmacEnabled ? 'chip ok' : 'chip warn';
-  $('gate-badge').textContent = session?.hmacEnabled ? '防伪验签 ✓' : '未启用签名';
+  $('gate-badge').textContent = session?.hmacEnabled ? t('gateHmacVerified') : t('gateHmacDisabled');
 
   $('alice-status').className = aliceStatus === 'connected' ? 'chip ok' : 'chip';
-  $('alice-status').textContent = aliceStatus === 'connected' ? '在线 ●' : '离线';
+  $('alice-status').textContent = aliceStatus === 'connected'
+    ? t('aliceOnline')
+    : aliceStatus === 'connecting'
+      ? t('statusConnecting')
+      : t('aliceOffline');
   ($<HTMLButtonElement>('alice-send')).disabled = aliceStatus !== 'connected';
 
   $('bob-status').className = bobStatus === 'connected' ? 'chip ok' : 'chip warn';
-  $('bob-status').textContent = bobStatus === 'connected' ? '在线 ●' : '锁屏离线';
+  $('bob-status').textContent = bobStatus === 'connected'
+    ? t('bobOnline')
+    : bobStatus === 'connecting'
+      ? t('statusConnecting')
+      : t('bobOffline');
   $('btn-bob-offline').classList.toggle('hidden', bobStatus !== 'connected');
   $('btn-bob-online').classList.toggle('hidden', bobStatus === 'connected');
 
-  $('rules-summary').textContent = `${rules.redactPhones ? '手机号打码 · ' : ''}${rules.rejectWords.length} 个违禁词`;
+  $('rules-summary').textContent = rules.redactPhones
+    ? t('rulesSummaryWithPhones', { count: rules.rejectWords.length })
+    : t('rulesSummaryNoPhones', { count: rules.rejectWords.length });
 
   const pendingPush = bobStatus !== 'connected'
     ? outbox.find((o) => o.status !== 'opened_and_recovered')
@@ -455,8 +676,8 @@ function syncUI(): void {
     lockCard.dataset.outboxId = pendingPush.id;
     const pendingCount = outbox.filter((o) => o.status !== 'opened_and_recovered').length;
     $('lockscreen-preview').textContent = pendingCount > 1
-      ? `收到 ${pendingCount} 条离线提醒，最新：「${pendingPush.preview}」`
-      : `Alice 发来消息：「${pendingPush.preview}」`;
+      ? t('lockscreenPreviewMulti', { count: pendingCount, preview: pendingPush.preview })
+      : t('lockscreenPreviewSingle', { preview: pendingPush.preview });
   } else {
     lockCard.classList.add('hidden');
   }
@@ -521,14 +742,16 @@ async function connectBob(syncMissed = false): Promise<number> {
       try {
         const res = await apiFetch<{ outbox: OutboxRecord[] }>(
           `/webhookdemo/api/sessions/${session.sessionId}/outbox-ack`,
-          { method: 'POST', auth: true, body: { outboxId: 'all' } },
+          { method: 'POST', auth: true, body: { outboxId: 'all', lang: getDemoLocale() } },
         );
         outbox = res.outbox || outbox;
       } catch {}
     }
-    setNarrator('ok', added > 0
-      ? `✅ Bob 重新上线，已自动从服务器拉取并补齐 ${added} 条离线期间错过的消息！`
-      : '✅ Bob 已重新上线并完成历史消息同步。');
+    if (added > 0) {
+      setNarrator('ok', 'narratorBobReconnectedCount', { count: added });
+    } else {
+      setNarrator('ok', 'narratorBobReconnectedSynced');
+    }
     syncUI();
   }
   return added;
@@ -538,7 +761,7 @@ function disconnectBob(): void {
   bobClient?.close();
   bobClient = null;
   bobStatus = 'disconnected';
-  setNarrator('warn', '🌙 Bob 的手机已锁屏离线。现在让 Alice 发条消息，之后点「解锁上线」或「点开通知」，都会自动拉取离线历史消息！');
+  setNarrator('warn', 'narratorBobOffline');
   syncUI();
 }
 
@@ -548,7 +771,7 @@ async function sendAsAlice(overrideText?: string): Promise<void> {
   const text = (overrideText ?? input.value).trim();
   if (!text) return;
   if (overrideText === undefined) input.value = '';
-  setError('');
+  clearError();
   try {
     const ack = await aliceClient.send(session.channelId, 2, text);
     aliceSent.push({
@@ -605,13 +828,15 @@ async function openPushAndRecover(): Promise<void> {
       added = await fetchServerHistory(true);
       const res = await apiFetch<{ outbox: OutboxRecord[] }>(
         `/webhookdemo/api/sessions/${session.sessionId}/outbox-ack`,
-        { method: 'POST', auth: true, body: { outboxId: 'all' } },
+        { method: 'POST', auth: true, body: { outboxId: 'all', lang: getDemoLocale() } },
       );
       outbox = res.outbox || outbox;
     }
-    setNarrator('ok', added > 0
-      ? `✅ Bob 点开锁屏通知回到 App，已从服务器自动拉取并补齐 ${added} 条离线消息！`
-      : '✅ Bob 点开锁屏通知回到 App，历史消息已同步到最新。');
+    if (added > 0) {
+      setNarrator('ok', 'narratorPushOpenedCount', { count: added });
+    } else {
+      setNarrator('ok', 'narratorPushOpenedSynced');
+    }
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err));
   }
@@ -620,7 +845,7 @@ async function openPushAndRecover(): Promise<void> {
 
 async function saveRules(): Promise<void> {
   if (!session) return;
-  setError('');
+  clearError();
   try {
     const res = await apiFetch<{ rules: RulesState }>(
       `/webhookdemo/api/sessions/${session.sessionId}/rules`,
@@ -628,6 +853,7 @@ async function saveRules(): Promise<void> {
         method: 'POST',
         auth: true,
         body: {
+          lang: getDemoLocale(),
           redactPhones: ($<HTMLInputElement>('input-redact-phones')).checked,
           redactWords: ($<HTMLInputElement>('input-redact-words')).value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
           rejectWords: ($<HTMLInputElement>('input-reject-words')).value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
@@ -637,7 +863,7 @@ async function saveRules(): Promise<void> {
     );
     rules = res.rules;
     syncRuleInputs();
-    setNarrator('ok', '⚙️ 过滤规则已更新并实时生效！现在在左侧发送包含你刚加的词的消息试试看。');
+    setNarrator('ok', 'narratorRulesUpdated');
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err));
   }
@@ -647,7 +873,7 @@ async function saveRules(): Promise<void> {
 function connectSSE(): void {
   if (!session) return;
   eventSource?.close();
-  const url = `${backendBase}/webhookdemo/api/sessions/${session.sessionId}/stream?token=${encodeURIComponent(session.sessionToken)}`;
+  const url = `${backendBase}/webhookdemo/api/sessions/${session.sessionId}/stream?token=${encodeURIComponent(session.sessionToken)}&lang=${encodeURIComponent(getDemoLocale())}`;
   eventSource = new EventSource(url);
   eventSource.addEventListener('snapshot', (ev) => {
     try {
@@ -656,7 +882,7 @@ function connectSSE(): void {
       outbox = snap.outbox || [];
       if (snap.rules) {
         rules = snap.rules;
-        syncRuleInputs();
+        if (!isEditingRuleInputs()) syncRuleInputs();
       }
       syncUI();
     } catch {}
@@ -681,6 +907,7 @@ function connectSSE(): void {
   eventSource.addEventListener('rules', (ev) => {
     try {
       rules = JSON.parse(ev.data) as RulesState;
+      if (!isEditingRuleInputs()) syncRuleInputs();
       syncUI();
     } catch {}
   });
@@ -699,7 +926,7 @@ function teardown(): void {
 
 async function startDemo(): Promise<void> {
   busy = true;
-  setError('');
+  clearError();
   teardown();
   if (session) {
     void apiFetch(`/webhookdemo/api/sessions/${session.sessionId}`, { method: 'DELETE', auth: true }).catch(() => {});
@@ -715,14 +942,16 @@ async function startDemo(): Promise<void> {
   done.rewrite = false;
   done.reject = false;
   done.offline = false;
-  $('verdict-box').className = 'verdict-box';
-  $('verdict-title').textContent = '等待消息通过安检…';
-  $('verdict-desc').textContent = '正常消息自动放行；手机号自动打码；违禁词直接拦截；对方离线时自动触发手机推送。';
-  setNarrator('', '正在准备发件人、自动安检门与收件人手机…');
+  lastVerdictEvent = null;
+  renderVerdictBox();
+  setNarrator('', 'narratorBooting');
   syncUI();
 
   try {
-    session = await apiFetch<SessionBootstrap>('/webhookdemo/api/sessions', { method: 'POST', body: {} });
+    session = await apiFetch<SessionBootstrap>('/webhookdemo/api/sessions', {
+      method: 'POST',
+      body: { lang: getDemoLocale() },
+    });
     rules = session.rules;
     syncRuleInputs();
     connectSSE();
@@ -738,15 +967,43 @@ async function startDemo(): Promise<void> {
     });
     await aliceClient.connect();
     await connectBob();
-    setNarrator('', '👇 从左到右看：Alice 发消息 → 自动过「消息安检门」→ Bob 收到消息。点下面按钮，或在左下角直接打字体验：');
+    setNarrator('', 'narratorReady');
   } catch (err) {
-    setError(`启动失败：${err instanceof Error ? err.message : String(err)}`);
-    setNarrator('err', '连接演示服务失败，请点击右上角「重新开始」重试。');
+    setErrorKey('errStartFailed', { reason: err instanceof Error ? err.message : String(err) });
+    setNarrator('err', 'narratorStartFailed');
   } finally {
     busy = false;
     syncUI();
   }
 }
+
+// Initial static text + language switcher wiring.
+applyStaticTranslations();
+bindLanguageSwitcher(app);
+renderNarrator();
+renderVerdictBox();
+
+// Reactive in-place locale switching without dropping active WebSockets or resetting session.
+onDemoLocaleChange(() => {
+  applyStaticTranslations();
+  bindLanguageSwitcher(app);
+  renderNarrator();
+  renderError();
+  renderVerdictBox();
+  syncUI();
+  if (session) {
+    void apiFetch<{ rules?: RulesState }>(
+      `/webhookdemo/api/sessions/${session.sessionId}/state`,
+      { auth: true },
+    ).then((st) => {
+      if (st.rules) {
+        rules = st.rules;
+        if (!isEditingRuleInputs()) syncRuleInputs();
+        syncUI();
+      }
+    }).catch(() => {});
+  }
+});
 
 // Bind static DOM listeners ONCE.
 $('btn-restart').onclick = () => void startDemo();
@@ -757,15 +1014,15 @@ $('btn-open-push').onclick = () => void openPushAndRecover();
 $('btn-save-rules').onclick = () => void saveRules();
 $('btn-check-history').onclick = () => void fetchServerHistory(false);
 
-$('q-allow').onclick = () => void sendAsAlice('下午三点在会议室评审新方案');
-$('q-rewrite').onclick = () => void sendAsAlice('请联系我 13812345678，微信 wx_secret');
-$('q-reject').onclick = () => void sendAsAlice('测试违禁内容：免费刷单返现');
+$('q-allow').onclick = () => void sendAsAlice(t('presetAllowMsg'));
+$('q-rewrite').onclick = () => void sendAsAlice(t('presetRewriteMsg'));
+$('q-reject').onclick = () => void sendAsAlice(t('presetRejectMsg'));
 $('q-offline').onclick = async () => {
   if (bobStatus === 'connected') {
     disconnectBob();
     await new Promise((r) => setTimeout(r, 450));
   }
-  await sendAsAlice('紧急提醒：请尽快确认今晚发布的工单');
+  await sendAsAlice(t('presetOfflineMsg'));
 };
 
 $('dev-filters').querySelectorAll<HTMLElement>('.filter-tab').forEach((btn) => {
@@ -775,5 +1032,5 @@ $('dev-filters').querySelectorAll<HTMLElement>('.filter-tab').forEach((btn) => {
   };
 });
 
-// Auto-start immediately so beginners land straight in the live 3-column flow.
+// Auto-start immediately so users land straight in the live 3-column flow.
 void startDemo();

@@ -2,23 +2,70 @@ import { WKIM, WKIMEvent } from 'easyjssdk';
 import './style.css';
 import { demoHomeURL } from '../../shared/home';
 import '../../shared/home.css';
+import {
+  bindLanguageSwitcher,
+  demoLangHeaders,
+  getDemoLocale,
+  initDemoLocale,
+  LANGUAGE_SWITCHER_ARIA,
+  onDemoLocaleChange,
+  renderLanguageSwitcherHTML,
+} from '../../shared/i18n';
+import { INITIAL_PREVIEW_STRINGS, t, type SupportMessageKey } from './i18n';
+
+initDemoLocale();
 
 type Room = {id: string; channelId: string; visitorId: string; visitorName: string; status: string; revision: number; generating: boolean; unconfirmed: boolean; error: string; preview: string; updatedAt: number};
 type Identity = {id: string; uid: string; token: string; name: string};
 type Config = {mode: string; url: string; model: string; keyConfigured: boolean; text: string; interval: number};
 type Workspace = {id: string; token?: string; wsUrl: string; agent: {uid: string; token: string}; visitors: Identity[]; rooms: Room[]; config: Config; logs: {time: string; kind: string; roomId?: string; detail: string}[]};
-type Row = {key: string; sequence: string; author: string; text: string; status: string; stream: boolean; terminal: boolean; notice: boolean; seen: Set<string>};
+type StreamStatus = '' | 'generating' | 'gap' | 'done' | 'cancelled' | 'error';
+type Row = {key: string; sequence: string; author: string; text: string; status: StreamStatus; stream: boolean; terminal: boolean; notice: boolean; noticeStatus?: string; seen: Set<string>};
 type Role = 'customer' | 'agent';
+type ErrorState = {key: SupportMessageKey} | {raw: string} | null;
+type LiveLogEntry = {time: Date; kindKey?: SupportMessageKey; kindRaw?: string; room?: Room; detail: string};
+
+class I18nError extends Error {
+  constructor(readonly key: SupportMessageKey) { super(t(key)); }
+}
+
 const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
-const labels: Record<string, string> = {ai: 'AI 接待', handoff: '正在转接', waiting: '待接入', human: '人工接待', closed: '已结束'};
+const STATUS_KEYS: Record<string, SupportMessageKey> = {
+  ai: 'statusAi',
+  handoff: 'statusHandoff',
+  waiting: 'statusWaiting',
+  human: 'statusHuman',
+  closed: 'statusClosed',
+};
+const NOTICE_KEYS: Record<string, SupportMessageKey> = {
+  ai: 'noticeAi',
+  handoff: 'noticeHandoff',
+  waiting: 'noticeWaiting',
+  human: 'noticeHuman',
+  closed: 'noticeClosed',
+};
+const STREAM_STATUS_KEYS: Record<Exclude<StreamStatus, ''>, SupportMessageKey> = {
+  generating: 'streamGenerating',
+  gap: 'streamGap',
+  done: 'streamDone',
+  cancelled: 'streamCancelled',
+  error: 'streamError',
+};
+
+const roomStatusLabel = (status: string) => STATUS_KEYS[status] ? t(STATUS_KEYS[status]) : status;
+const roomNoticeLabel = (status: string) => NOTICE_KEYS[status] ? t(NOTICE_KEYS[status]) : roomStatusLabel(status);
+const streamStatusLabel = (status: StreamStatus) => status ? t(STREAM_STATUS_KEYS[status]) : '';
+
 const storage = 'wk-supportdemo-session';
 const messages = new Map<string, Map<string, Row>>();
 const drafts = new Map<string, {text: string; retryId?: string}>();
-const liveLogs: string[] = [];
+const liveLogs: LiveLogEntry[] = [];
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 let work: Workspace | undefined, capability = '', visitorId = '', customerRoomId = '', agentRoomId = '';
 let backend = document.querySelector('meta[name="wk-support-backend"]') ? location.origin : 'http://127.0.0.1:5177';
 let starting = false, busy = false, filter = 'all';
+let errorState: ErrorState = null;
+let configSavedVisible = false;
 let customer: WKIM | undefined, agent: WKIM | undefined;
 let customerOnline = false, agentOnline = false;
 let customerGeneration = 0, agentGeneration = 0;
@@ -26,52 +73,148 @@ const restoring: Record<Role, boolean> = {customer: false, agent: false};
 const buffered: Record<Role, (() => void)[]> = {customer: [], agent: []};
 const sendIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 7-7 7 7M12 5v15"/></svg>';
 const bot = '<svg viewBox="0 0 60 60" aria-hidden="true"><path d="M29 4C39 4 44 17 51 31C61 47 47 54 30 53C12 54 3 45 10 32C16 19 22 5 29 4Z" fill="#ffdc74"/><g fill="none" stroke="#292d2a" stroke-width="1.8"><ellipse cx="20" cy="26" rx="7" ry="9"/><ellipse cx="40" cy="26" rx="7" ry="9"/><path d="M27 26h6M17 26l5 1m16-1 4 1M25 40q5 5 10 0"/></g><path d="m29 47-9-4v9l10-4 9 4v-9l-10 4" fill="#292d2a"/></svg>';
+
+function customerWelcomeHTML() {
+  return `<div class="welcome"><span class="welcome-bot">${bot}</span><h3 data-i18n="customerWelcomeTitle"></h3><p><span data-i18n="customerWelcomeLine1"></span><br><span data-i18n="customerWelcomeLine2"></span></p></div>`;
+}
+function agentWelcomeHTML() {
+  return `<div class="agent-welcome"><div class="support-illustration"><span>✦</span><i></i><b>↗</b></div><h3 data-i18n="agentWelcomeTitle"></h3><p><span data-i18n="agentWelcomeLine1"></span><br><span data-i18n="agentWelcomeLine2"></span></p></div>`;
+}
+function roomListPlaceholderHTML() {
+  return `<div class="list-placeholder"><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M10 9h28v25H25l-9 6v-6h-6Z"/></svg><p data-i18n="roomListPlaceholder"></p></div>`;
+}
+
 $('#app').innerHTML = `
 <div class="demo-app">
-  <header class="app-header"><div class="wordmark"><span class="brand-icon">W</span> WuKongIM <span class="brand-divider"></span><span class="product-name">在线客服</span></div><div class="header-actions"><a class="demo-home-link" data-demo-home><span aria-hidden="true">←</span>返回首页</a><span class="chain"><i></i>真实消息链路</span><button id="settings-button" class="plain">演示设置 <span aria-hidden="true">⚙</span></button></div></header>
-  <section class="intro"><div><span class="eyebrow">CUSTOMER SUPPORT DEMO</span><h1>从第一句问候，到问题解决。</h1><p>AI 先接待，人工随时接手。完整对话，一直都在。</p></div><div class="lifecycle" aria-label="接待流程"><span>AI 接待</span><i>→</i><span>转人工</span><i>→</i><span>问题解决</span></div></section>
+  <header class="app-header"><div class="wordmark"><span class="brand-icon">W</span> WuKongIM <span class="brand-divider"></span><span class="product-name" data-i18n="productName"></span></div><div class="header-actions"><a class="demo-home-link" data-demo-home><span aria-hidden="true">←</span><span data-i18n="backHome"></span></a>${renderLanguageSwitcherHTML()}<span class="chain"><i></i><span data-i18n="realChain"></span></span><button id="settings-button" class="plain"><span data-i18n="demoSettings"></span> <span aria-hidden="true">⚙</span></button></div></header>
+  <section class="intro"><div><span class="eyebrow" data-i18n="introEyebrow"></span><h1 data-i18n="introTitle"></h1><p data-i18n="introSubtitle"></p></div><div class="lifecycle" data-i18n-aria="lifecycleAria"><span data-i18n="lifecycleAi"></span><i>→</i><span data-i18n="lifecycleHandoff"></span><i>→</i><span data-i18n="lifecycleResolved"></span></div></section>
   <div id="error" role="alert"></div>
-  <div id="start-card"><div><strong>一起体验两侧的对话</strong><p>两个访客、一名客服，从这里开始。</p></div><button id="start" class="primary">开始演示 <span aria-hidden="true">↗</span></button></div>
-  <nav class="mobile-tabs" aria-label="演示端切换"><button data-view="customer" class="active">访客端</button><button data-view="agent">客服工作台</button></nav>
+  <div id="start-card"><div><strong data-i18n="startCardTitle"></strong><p data-i18n="startCardSubtitle"></p></div><button id="start" class="primary"><span id="start-label"></span> <span id="start-arrow" aria-hidden="true">↗</span></button></div>
+  <nav class="mobile-tabs" data-i18n-aria="mobileTabsAria"><button data-view="customer" class="active" data-i18n="visitorSide"></button><button data-view="agent" data-i18n="agentDesk"></button></nav>
   <main class="workspace" data-view="customer">
-    <section class="visitor-panel" aria-label="访客端"><div class="panel-label"><span><i class="small-dot"></i>访客端</span><button id="customer-disconnect" class="subtle" disabled>断开访客端</button></div>
-      <div class="phone"><div class="phone-camera"></div><div class="visitor-selector"><span class="person-avatar" id="visitor-avatar">林</span><div><label for="visitor-select">当前访客</label><select id="visitor-select" aria-label="切换访客" disabled><option>林同学</option><option>陈同学</option></select></div><span class="connection" id="customer-connection">未连接</span></div>
-        <div class="customer-chat-header"><span class="bot-avatar">${bot}</span><div><h2 id="customer-title">小悟 AI 助手</h2><p id="customer-status">随时准备为你解答</p></div><button id="handoff" class="handoff" disabled>转人工</button></div>
-        <div class="customer-history"><select id="customer-history" aria-label="访客会话历史" disabled><option>本次咨询</option></select></div>
-        <div id="customer-messages" class="chat-messages" role="log" aria-label="访客聊天记录"><div class="welcome"><span class="welcome-bot">${bot}</span><h3>很高兴见到你</h3><p>物流、退换货、订单问题，<br>我们都可以聊聊。</p></div></div>
-        <div id="customer-hint" class="chat-hint">开始演示后，即可发起咨询。</div><div class="question-chips"><button data-question="帮我查一下订单物流" disabled>查物流</button><button data-question="如何申请退换货？" disabled>退换货</button></div>
-        <form id="customer-composer" class="composer"><textarea id="customer-question" aria-label="访客消息" rows="1" maxlength="1000" placeholder="说说你遇到的问题…" disabled></textarea><button id="customer-send" aria-label="发送访客消息" disabled>${sendIcon}</button></form><button id="new" class="new-consultation" hidden>重新咨询</button>
+    <section class="visitor-panel" data-i18n-aria="visitorSide"><div class="panel-label"><span><i class="small-dot"></i><span data-i18n="visitorSide"></span></span><button id="customer-disconnect" class="subtle" disabled></button></div>
+      <div class="phone"><div class="phone-camera"></div><div class="visitor-selector"><span class="person-avatar" id="visitor-avatar"></span><div><label for="visitor-select" data-i18n="currentVisitor"></label><select id="visitor-select" data-i18n-aria="switchVisitorAria" disabled></select></div><span class="connection" id="customer-connection"></span></div>
+        <div class="customer-chat-header"><span class="bot-avatar">${bot}</span><div><h2 id="customer-title"></h2><p id="customer-status"></p></div><button id="handoff" class="handoff" data-i18n="handoffButton" data-i18n-aria="handoffAria" disabled></button></div>
+        <div class="customer-history"><select id="customer-history" data-i18n-aria="customerHistoryAria" disabled></select></div>
+        <div id="customer-messages" class="chat-messages" role="log" data-i18n-aria="customerMessagesAria">${customerWelcomeHTML()}</div>
+        <div id="customer-hint" class="chat-hint"></div><div class="question-chips"><button data-question="" data-question-chip="shipping" disabled></button><button data-question="" data-question-chip="return" disabled></button></div>
+        <form id="customer-composer" class="composer"><textarea id="customer-question" data-i18n-aria="customerInputAria" rows="1" maxlength="1000" data-i18n-placeholder="customerInputPlaceholder" disabled></textarea><button id="customer-send" data-i18n-aria="customerSendAria" disabled>${sendIcon}</button></form><button id="new" class="new-consultation" data-i18n="newConsultation" hidden></button>
         <div class="phone-home"></div>
       </div>
     </section>
-    <section class="agent-panel" aria-label="客服工作台"><div class="panel-label"><span><i class="small-dot agent-dot"></i>客服工作台</span><div><span class="agent-name">小悟客服</span><span id="agent-connection" class="connection">未连接</span><button id="agent-disconnect" class="subtle" disabled>断开客服端</button></div></div>
-      <div class="workbench"><aside class="inbox"><div class="inbox-heading"><h2>会话</h2><span id="room-count">0</span></div><nav class="inbox-tabs" aria-label="会话筛选"><button data-filter="all" class="active">全部</button><button data-filter="waiting">待接入 <b id="waiting-count">0</b></button><button data-filter="human">接待中</button></nav><div id="room-list" role="list" aria-label="会话列表"><div class="list-placeholder"><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M10 9h28v25H25l-9 6v-6h-6Z"/></svg><p>新咨询会出现在这里</p></div></div><div class="inbox-footer"><i></i>消息与记录实时同步</div></aside>
-        <section class="agent-conversation"><header class="agent-chat-header"><span class="person-avatar" id="agent-visitor-avatar">林</span><div><h2 id="agent-title">选择一个会话</h2><p id="agent-room-status">AI 与你协作接待每位访客</p></div><div class="agent-controls"><button id="accept" class="primary" hidden>接入会话</button><button id="end" class="secondary" hidden>结束会话</button></div></header><div id="agent-messages" class="chat-messages" role="log" aria-label="客服聊天记录"><div class="agent-welcome"><div class="support-illustration"><span>✦</span><i></i><b>↗</b></div><h3>每一次咨询，都值得被认真回应。</h3><p>查看 AI 接待的对话，<br>在需要时接手，继续帮助访客。</p></div></div><div id="agent-hint" class="chat-hint">接入会话后，你可以在这里回复。</div><div class="quick-replies"><span>快捷回复</span><button data-reply="您好，我已了解前面的情况，接下来由我为您处理。" disabled>接待问候</button><button data-reply="您的问题已记录，我会为您进一步核实，请稍等。" disabled>处理中</button></div><form id="agent-composer" class="composer"><textarea id="agent-question" aria-label="客服消息" rows="2" maxlength="1000" placeholder="输入回复，Enter 发送…" disabled></textarea><button id="agent-send" class="primary" disabled>发送 ${sendIcon}</button></form></section>
+    <section class="agent-panel" data-i18n-aria="agentDesk"><div class="panel-label"><span><i class="small-dot agent-dot"></i><span data-i18n="agentDesk"></span></span><div><span class="agent-name" data-i18n="agentName"></span><span id="agent-connection" class="connection"></span><button id="agent-disconnect" class="subtle" disabled></button></div></div>
+      <div class="workbench"><aside class="inbox"><div class="inbox-heading"><h2 data-i18n="inboxHeading"></h2><span id="room-count">0</span></div><nav class="inbox-tabs" data-i18n-aria="inboxTabsAria"><button data-filter="all" class="active" data-i18n="filterAll"></button><button data-filter="waiting"><span data-i18n="filterWaiting"></span> <b id="waiting-count">0</b></button><button data-filter="human" data-i18n="filterHuman"></button></nav><div id="room-list" role="list" data-i18n-aria="roomListAria">${roomListPlaceholderHTML()}</div><div class="inbox-footer"><i></i><span data-i18n="inboxFooter"></span></div></aside>
+        <section class="agent-conversation"><header class="agent-chat-header"><span class="person-avatar" id="agent-visitor-avatar"></span><div><h2 id="agent-title"></h2><p id="agent-room-status"></p></div><div class="agent-controls"><button id="accept" class="primary" data-i18n="acceptButton" hidden></button><button id="end" class="secondary" data-i18n="endButton" hidden></button></div></header><div id="agent-messages" class="chat-messages" role="log" data-i18n-aria="agentMessagesAria">${agentWelcomeHTML()}</div><div id="agent-hint" class="chat-hint"></div><div class="quick-replies"><span data-i18n="quickRepliesLabel"></span><button data-reply="" data-reply-chip="greeting" disabled></button><button data-reply="" data-reply-chip="progress" disabled></button></div><form id="agent-composer" class="composer"><textarea id="agent-question" data-i18n-aria="agentInputAria" rows="2" maxlength="1000" data-i18n-placeholder="agentInputPlaceholder" disabled></textarea><button id="agent-send" class="primary" disabled><span data-i18n="sendButton"></span> ${sendIcon}</button></form></section>
       </div>
     </section>
-  </main><footer class="app-footer"><span>Powered by WuKongIM · EasySDK</span><span>访客和客服看到的是同一段真实对话</span></footer>
+  </main><footer class="app-footer"><span>Powered by WuKongIM · EasySDK</span><span data-i18n="footerTagline"></span></footer>
 </div>
-<dialog id="settings"><form id="config-form"><header><div><span class="eyebrow">DEMO SETTINGS</span><h2>连接与 AI 接待</h2></div><button id="settings-close" type="button" class="plain" aria-label="关闭演示设置">×</button></header><label>客服业务服务 URL<input id="backend-url" aria-label="客服业务服务 URL" type="url" spellcheck="false"></label><p class="hint">独立业务服务管理接管与模型调用。内嵌页面可连接本机的客服 Demo 服务。</p><label>回复来源<select id="mode" aria-label="回复来源"><option value="simulation">模拟回复</option><option value="model">真实模型</option></select></label><div id="model-options" hidden><label>模型 URL<input id="model-url" aria-label="模型 URL" type="url" placeholder="https://your-provider.example/v1" spellcheck="false"></label><label>API Key<input id="model-key" aria-label="API Key" type="password" autocomplete="off" placeholder="仅保留在本次演示业务进程内存"></label><label>模型名称 <span class="hint">可选</span><input id="model-name" aria-label="模型名称" placeholder="留空自动获取聊天模型" spellcheck="false"></label></div><div id="simulation-options"><label>模拟回复 <span class="hint">可选</span><textarea id="simulation-text" aria-label="模拟回复" rows="3" maxlength="4096" placeholder="留空时，根据物流、退换货等问题回复。"></textarea></label><label>发送间隔（毫秒）<input id="interval" aria-label="发送间隔（毫秒）" type="number" min="40" max="1000" value="90"></label></div><button id="save-config" class="primary" type="submit" disabled>保存设置</button><p id="config-result" role="status"></p><details id="trace"><summary>请求与事件日志</summary><button id="resync" class="subtle" type="button" disabled>重新同步</button><pre id="logs"></pre></details></form></dialog>`;
+<dialog id="settings"><form id="config-form"><header><div><span class="eyebrow" data-i18n="settingsEyebrow"></span><h2 data-i18n="settingsTitle"></h2></div><button id="settings-close" type="button" class="plain" data-i18n-aria="settingsCloseAria">×</button></header><label><span data-i18n="backendUrlLabel"></span><input id="backend-url" data-i18n-aria="backendUrlLabel" type="url" spellcheck="false"></label><p class="hint" data-i18n="backendUrlHint"></p><label><span data-i18n="replySourceLabel"></span><select id="mode" data-i18n-aria="replySourceLabel"><option value="simulation" data-i18n="modeSimulation"></option><option value="model" data-i18n="modeModel"></option></select></label><div id="model-options" hidden><label><span data-i18n="modelUrlLabel"></span><input id="model-url" data-i18n-aria="modelUrlLabel" type="url" placeholder="https://your-provider.example/v1" spellcheck="false"></label><label><span data-i18n="apiKeyLabel"></span><input id="model-key" data-i18n-aria="apiKeyLabel" type="password" autocomplete="off"></label><label><span data-i18n="modelNameLabel"></span> <span class="hint" data-i18n="optionalTag"></span><input id="model-name" data-i18n-aria="modelNameLabel" data-i18n-placeholder="modelNamePlaceholder" spellcheck="false"></label></div><div id="simulation-options"><label><span data-i18n="simTextLabel"></span> <span class="hint" data-i18n="optionalTag"></span><textarea id="simulation-text" data-i18n-aria="simTextLabel" rows="3" maxlength="4096" data-i18n-placeholder="simTextPlaceholder"></textarea></label><label><span data-i18n="intervalLabel"></span><input id="interval" data-i18n-aria="intervalLabel" type="number" min="40" max="1000" value="90"></label></div><button id="save-config" class="primary" type="submit" data-i18n="saveConfig" disabled></button><p id="config-result" role="status"></p><details id="trace"><summary data-i18n="traceSummary"></summary><button id="resync" class="subtle" type="button" data-i18n="resyncButton" disabled></button><pre id="logs"></pre></details></form></dialog>`;
 
 $<HTMLAnchorElement>('[data-demo-home]').href = demoHomeURL();
+bindLanguageSwitcher();
 
 const selected = (role: Role) => work?.rooms.find(r => r.id === (role === 'customer' ? customerRoomId : agentRoomId));
 const actorOnline = (role: Role) => role === 'customer' ? customerOnline : agentOnline;
-function log(kind: string, room?: Room, detail = '') {
-  liveLogs.push(`${new Date().toLocaleTimeString('zh-CN')}  ${kind}  ${room?.visitorName || ''}  ${detail}`);
-  if (liveLogs.length > 160) liveLogs.shift();
-  $('#logs').textContent = [...(work?.logs || []).slice(-40).map(l => `${l.time.slice(11, 19)}  后端 ${l.kind}  ${l.detail}`), ...liveLogs].join('\n');
+
+function displayVisitorName(visitorIdOrUid: string, fallbackName = ''): string {
+  const visitor = work?.visitors.find(v => v.id === visitorIdOrUid || v.uid === visitorIdOrUid);
+  const uid = visitor?.uid || visitorIdOrUid;
+  if (uid.endsWith('-lin')) return t('visitorLin');
+  if (uid.endsWith('-chen')) return t('visitorChen');
+  return fallbackName || visitor?.name || t('visitorLin');
 }
-function showError(error: unknown) { $('#error').textContent = error instanceof Error ? error.message : '操作失败，请稍后重试。'; }
+
+function avatarInitial(name: string): string {
+  return Array.from(name.trim())[0] || 'A';
+}
+
+function displayPreview(preview: string): string {
+  return !preview || INITIAL_PREVIEW_STRINGS.has(preview) ? t('previewNewConsultation') : preview;
+}
+
+function applyStaticI18n() {
+  const locale = getDemoLocale();
+  document.title = t('pageTitle');
+  document.querySelectorAll<HTMLElement>('[data-i18n]').forEach(el => {
+    const key = el.dataset.i18n as SupportMessageKey;
+    el.textContent = t(key);
+  });
+  document.querySelectorAll<HTMLElement>('[data-i18n-aria]').forEach(el => {
+    const key = el.dataset.i18nAria as SupportMessageKey;
+    el.setAttribute('aria-label', t(key));
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-i18n-placeholder]').forEach(el => {
+    const key = el.dataset.i18nPlaceholder as SupportMessageKey;
+    el.placeholder = t(key);
+  });
+  document.querySelectorAll<HTMLSelectElement>('select[data-demo-lang-select]').forEach(select => {
+    select.value = locale;
+    select.setAttribute('aria-label', LANGUAGE_SWITCHER_ARIA[locale]);
+  });
+  const shippingChip = $<HTMLButtonElement>('[data-question-chip="shipping"]');
+  shippingChip.textContent = t('quickQuestionShippingLabel');
+  shippingChip.dataset.question = t('quickQuestionShippingText');
+  const returnChip = $<HTMLButtonElement>('[data-question-chip="return"]');
+  returnChip.textContent = t('quickQuestionReturnLabel');
+  returnChip.dataset.question = t('quickQuestionReturnText');
+  const greetingChip = $<HTMLButtonElement>('[data-reply-chip="greeting"]');
+  greetingChip.textContent = t('quickReplyGreetingLabel');
+  greetingChip.dataset.reply = t('quickReplyGreetingText');
+  const progressChip = $<HTMLButtonElement>('[data-reply-chip="progress"]');
+  progressChip.textContent = t('quickReplyProgressLabel');
+  progressChip.dataset.reply = t('quickReplyProgressText');
+  $<HTMLInputElement>('#model-key').placeholder = work?.config.keyConfigured
+    ? t('apiKeyConfiguredPlaceholder')
+    : t('apiKeyPlaceholder');
+  $('#config-result').textContent = configSavedVisible ? t('configSaved') : '';
+  renderError();
+  renderLogs();
+}
+
+function renderError() {
+  if (!errorState) { $('#error').textContent = ''; return; }
+  $('#error').textContent = 'key' in errorState ? t(errorState.key) : errorState.raw;
+}
+
+function renderLogs() {
+  const locale = getDemoLocale();
+  const prefix = t('logBackendPrefix');
+  const backendLines = (work?.logs || []).slice(-40).map(l => `${l.time.slice(11, 19)}  ${prefix} ${l.kind}  ${l.detail}`);
+  const frontendLines = liveLogs.map(entry => {
+    const kind = entry.kindKey ? t(entry.kindKey) : (entry.kindRaw || '');
+    const name = entry.room ? displayVisitorName(entry.room.visitorId, entry.room.visitorName) : '';
+    return `${entry.time.toLocaleTimeString(locale)}  ${kind}  ${name}  ${entry.detail}`;
+  });
+  $('#logs').textContent = [...backendLines, ...frontendLines].join('\n');
+}
+
+function log(kind: string, room?: Room, detail = '', kindKey?: SupportMessageKey) {
+  liveLogs.push({time: new Date(), kindKey, kindRaw: kindKey ? undefined : kind, room, detail});
+  if (liveLogs.length > 160) liveLogs.shift();
+  renderLogs();
+}
+
+function showError(error: unknown) {
+  if (error instanceof I18nError) errorState = {key: error.key};
+  else if (error instanceof Error && error.message) errorState = {raw: error.message};
+  else errorState = {key: 'errGeneric'};
+  renderError();
+}
+
 async function api(route: string, body?: unknown): Promise<any> {
-  const headers: Record<string, string> = {'content-type': 'application/json'};
+  const headers: Record<string, string> = {'content-type': 'application/json', ...demoLangHeaders()};
   if (capability) headers.Authorization = `Bearer ${capability}`;
   let response: Response;
   try { response = await fetch(backend + '/supportdemo/api' + route, {method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(30000)}); }
-  catch { throw Error('客服业务服务未连接。请在演示设置中检查服务 URL，并运行 supportdemo 的 npm start。'); }
+  catch { throw new I18nError('errBackendUnreachable'); }
   let result: any;
-  try { result = await response.json(); } catch { throw Error('请先运行客服业务服务，再开始演示。'); }
-  if (!response.ok) { if (response.status === 401 && capability) resetSession(); throw Error(result.error || '操作失败，请重新同步。'); }
+  try { result = await response.json(); } catch { throw new I18nError('errBackendNotRunning'); }
+  if (!response.ok) {
+    if (response.status === 401 && capability) resetSession();
+    if (typeof result.error === 'string' && result.error) throw Error(result.error);
+    throw new I18nError('errResyncRequired');
+  }
   if (route !== '/config') log(`HTTP ${route}`);
   return result;
 }
@@ -93,17 +236,19 @@ function resetSession() {
   customerGeneration++; agentGeneration++; customer?.destroy(); agent?.destroy();
   customer = agent = undefined; customerOnline = agentOnline = false;
   work = undefined; capability = visitorId = customerRoomId = agentRoomId = '';
+  configSavedVisible = false;
   messages.clear(); drafts.clear(); liveLogs.length = 0;
   buffered.customer.length = buffered.agent.length = 0;
   sessionStorage.removeItem(storage);
-  $('#room-list').replaceChildren(); $('#room-count').textContent = $('#waiting-count').textContent = '0';
-  $<HTMLSelectElement>('#visitor-select').replaceChildren(new Option('林同学'));
-  $<HTMLSelectElement>('#customer-history').replaceChildren(new Option('本次咨询'));
-  $<HTMLInputElement>('#model-key').value = ''; $('#logs').textContent = '';
+  $('#room-list').innerHTML = roomListPlaceholderHTML();
+  $('#room-count').textContent = $('#waiting-count').textContent = '0';
+  $<HTMLInputElement>('#model-key').value = '';
+  $('#customer-messages').innerHTML = customerWelcomeHTML();
+  $('#agent-messages').innerHTML = agentWelcomeHTML();
   for (const role of ['customer', 'agent'] as const) {
     const input = $<HTMLTextAreaElement>(`#${role}-question`); input.value = ''; delete input.dataset.retryId;
-    $(`#${role}-messages`).replaceChildren();
   }
+  applyStaticI18n();
   render();
 }
 // Each role keeps drafts and retry identity with the selected conversation.
@@ -119,12 +264,23 @@ function switchRoom(role: Role, roomId: string) {
 function render() {
   const c = selected('customer'), a = selected('agent');
   $('#start-card').hidden = !!work;
-  $('#start').toggleAttribute('disabled', starting); $('#start').textContent = starting ? '正在连接…' : '开始演示 ↗';
-  $('#customer-connection').textContent = customerOnline ? '在线' : work ? '离线' : '未连接';
-  $('#agent-connection').textContent = agentOnline ? '在线' : work ? '离线' : '未连接';
+  $('#start').toggleAttribute('disabled', starting);
+  $('#start-label').textContent = starting ? t('connecting') : t('startDemo');
+  $('#start-arrow').hidden = starting;
+  $('#customer-connection').textContent = customerOnline ? t('connOnline') : work ? t('connOffline') : t('connDisconnected');
+  $('#agent-connection').textContent = agentOnline ? t('connOnline') : work ? t('connOffline') : t('connDisconnected');
   for (const role of ['customer', 'agent'] as const) {
-    const el = $(`#${role}-disconnect`); el.toggleAttribute('disabled', !work || busy); el.textContent = actorOnline(role) ? `断开${role === 'customer' ? '访客' : '客服'}端` : `重连${role === 'customer' ? '访客' : '客服'}端`;
-    $(`#${role}-connection`).classList.toggle('online', actorOnline(role));
+    const el = $(`#${role}-disconnect`);
+    const online = actorOnline(role);
+    const showReconnect = !!work && !online;
+    el.toggleAttribute('disabled', !work || busy);
+    el.textContent = role === 'customer'
+      ? t(showReconnect ? 'reconnectVisitor' : 'disconnectVisitor')
+      : t(showReconnect ? 'reconnectAgent' : 'disconnectAgent');
+    el.setAttribute('aria-label', role === 'customer'
+      ? t(showReconnect ? 'reconnectVisitorAria' : 'disconnectVisitorAria')
+      : t(showReconnect ? 'reconnectAgentAria' : 'disconnectAgentAria'));
+    $(`#${role}-connection`).classList.toggle('online', online);
   }
   $('#visitor-select').toggleAttribute('disabled', !work || busy);
   $('#customer-history').toggleAttribute('disabled', !work || busy);
@@ -140,48 +296,86 @@ function render() {
   document.querySelectorAll<HTMLButtonElement>('[data-reply]').forEach(e => { e.disabled = !agentCanSend; });
   $('#accept').hidden = a?.status !== 'waiting'; $('#end').hidden = a?.status !== 'human';
   for (const id of ['accept', 'end']) $(`#${id}`).toggleAttribute('disabled', busy || !agentOnline);
-  $('#customer-title').textContent = c?.status === 'human' ? '小悟客服' : '小悟 AI 助手';
-  $('#customer-status').textContent = c ? labels[c.status] : '随时准备为你解答';
-  $('#customer-hint').textContent = c?.error || (!customerOnline && work ? '访客端已断开，重连后可恢复消息。' : c?.status === 'closed' ? '本次咨询已结束，历史记录仍然保留。' : c?.status === 'waiting' ? '正在等待客服接入，你可以补充问题。' : c?.status === 'handoff' ? 'AI 已停止，正在为你转接…' : c?.generating ? '小悟正在回复，随时可以转人工。' : c?.status === 'human' ? '人工客服正在为你服务。' : 'AI 接待中 · 支持随时转人工');
-  $('#agent-title').textContent = a?.visitorName || '选择一个会话';
-  $('#agent-room-status').textContent = a ? labels[a.status] : 'AI 与你协作接待每位访客';
-  $('#agent-hint').textContent = a?.error || (!agentOnline && work ? '客服端已断开，重连后可恢复消息。' : a?.status === 'human' ? '你已接入，AI 将保持停止。' : a?.status === 'waiting' ? '访客正在等待，点击“接入会话”开始回复。' : a?.status === 'closed' ? '会话已结束，聊天记录只读。' : 'AI 正在接待；访客转人工后，你可以接入。');
-  const v = work?.visitors.find(v => v.id === visitorId);
-  $('#visitor-avatar').textContent = v?.name.slice(0, 1) || '林'; $('#agent-visitor-avatar').textContent = a?.visitorName.slice(0, 1) || '林';
+  $('#customer-title').textContent = c?.status === 'human' ? t('agentName') : t('aiAssistantTitle');
+  $('#customer-status').textContent = c ? roomStatusLabel(c.status) : t('customerStatusIdle');
+  $('#customer-hint').textContent = !work
+    ? t('customerHintBeforeStart')
+    : c?.error || (!customerOnline
+      ? t('customerHintOffline')
+      : c?.status === 'closed'
+        ? t('customerHintClosed')
+        : c?.status === 'waiting'
+          ? t('customerHintWaiting')
+          : c?.status === 'handoff'
+            ? t('customerHintHandoff')
+            : c?.generating
+              ? t('customerHintGenerating')
+              : c?.status === 'human'
+                ? t('customerHintHuman')
+                : t('customerHintAi'));
+  const agentVisitorName = a ? displayVisitorName(a.visitorId, a.visitorName) : '';
+  $('#agent-title').textContent = agentVisitorName || t('agentTitleIdle');
+  $('#agent-room-status').textContent = a ? roomStatusLabel(a.status) : t('agentStatusIdle');
+  $('#agent-hint').textContent = !work
+    ? t('agentHintBeforeStart')
+    : a?.error || (!agentOnline
+      ? t('agentHintOffline')
+      : a?.status === 'human'
+        ? t('agentHintHuman')
+        : a?.status === 'waiting'
+          ? t('agentHintWaiting')
+          : a?.status === 'closed'
+            ? t('agentHintClosed')
+            : t('agentHintAi'));
+  const v = work?.visitors.find(item => item.id === visitorId);
+  const visitorDisplayName = v ? displayVisitorName(v.id, v.name) : t('visitorLin');
+  $('#visitor-avatar').textContent = avatarInitial(visitorDisplayName);
+  $('#agent-visitor-avatar').textContent = avatarInitial(agentVisitorName || t('visitorLin'));
+  const visitorSelect = $<HTMLSelectElement>('#visitor-select');
+  const history = $<HTMLSelectElement>('#customer-history');
   if (work) {
-    const visitorSelect = $<HTMLSelectElement>('#visitor-select');
     if (visitorSelect.options.length !== work.visitors.length || visitorSelect.options[0]?.value !== work.visitors[0].id) {
-      visitorSelect.replaceChildren(...work.visitors.map(v => new Option(v.name, v.id)));
+      visitorSelect.replaceChildren(...work.visitors.map(item => new Option(displayVisitorName(item.id, item.name), item.id)));
+    } else {
+      work.visitors.forEach((item, index) => {
+        const label = displayVisitorName(item.id, item.name);
+        if (visitorSelect.options[index].textContent !== label) visitorSelect.options[index].textContent = label;
+      });
     }
     visitorSelect.value = visitorId;
-    const history = $<HTMLSelectElement>('#customer-history');
     const historyRooms = work.rooms.filter(r => r.visitorId === visitorId);
-    history.replaceChildren(...historyRooms.map((r, index) => new Option(`咨询 ${index + 1} · ${labels[r.status]}`, r.id)));
+    history.replaceChildren(...historyRooms.map((r, index) => new Option(t('consultationOption', {index: index + 1, status: roomStatusLabel(r.status)}), r.id)));
     history.value = customerRoomId;
     $('#room-count').textContent = String(work.rooms.length);
     $('#waiting-count').textContent = String(work.rooms.filter(r => r.status === 'waiting').length);
     renderRoomList(); renderChat('customer'); renderChat('agent');
+  } else {
+    visitorSelect.replaceChildren(new Option(t('visitorLin')), new Option(t('visitorChen')));
+    history.replaceChildren(new Option(t('currentConsultation')));
   }
   $('#backend-url').toggleAttribute('disabled', !!work || starting);
   $('#save-config').toggleAttribute('disabled', !work || busy || work.rooms.some(r => r.generating));
   $('#resync').toggleAttribute('disabled', !work || busy);
+  renderLogs();
 }
 function renderRoomList() {
   if (!work) return;
+  const locale = getDemoLocale();
   const list = $('#room-list'); list.replaceChildren();
   for (const room of [...work.rooms].sort((a, b) => b.updatedAt - a.updatedAt)) {
     if (filter !== 'all' && room.status !== filter) continue;
+    const name = displayVisitorName(room.visitorId, room.visitorName);
     const button = document.createElement('button'); button.className = `room-item${room.id === agentRoomId ? ' selected' : ''}`; button.dataset.roomId = room.id; button.setAttribute('role', 'listitem');
     button.innerHTML = '<span class="person-avatar"></span><span class="room-copy"><span class="room-top"><strong></strong><small></small></span><span class="room-preview"></span><span class="room-badge"></span></span>';
-    button.querySelector('.person-avatar')!.textContent = room.visitorName.slice(0, 1);
-    button.querySelector('strong')!.textContent = room.visitorName;
-    button.querySelector('small')!.textContent = new Date(room.updatedAt).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit'});
-    button.querySelector('.room-preview')!.textContent = room.preview;
-    const badge = button.querySelector<HTMLElement>('.room-badge')!; badge.textContent = labels[room.status]; badge.dataset.status = room.status;
+    button.querySelector('.person-avatar')!.textContent = avatarInitial(name);
+    button.querySelector('strong')!.textContent = name;
+    button.querySelector('small')!.textContent = new Date(room.updatedAt).toLocaleTimeString(locale, {hour: '2-digit', minute: '2-digit'});
+    button.querySelector('.room-preview')!.textContent = displayPreview(room.preview);
+    const badge = button.querySelector<HTMLElement>('.room-badge')!; badge.textContent = roomStatusLabel(room.status); badge.dataset.status = room.status;
     button.onclick = () => void action(async () => { if (busy) return; switchRoom('agent', room.id); await recover('agent', room); });
     list.append(button);
   }
-  if (!list.childNodes.length) { const empty = document.createElement('p'); empty.className = 'empty-list'; empty.textContent = '暂时没有会话'; list.append(empty); }
+  if (!list.childNodes.length) { const empty = document.createElement('p'); empty.className = 'empty-list'; empty.textContent = t('roomListEmpty'); list.append(empty); }
 }
 function rows(role: Role, room: Room) { const cacheKey = `${role}:${room.id}`; let value = messages.get(cacheKey); if (!value) { value = new Map(); messages.set(cacheKey, value); } return value; }
 function row(role: Role, room: Room, key: string): Row {
@@ -204,15 +398,16 @@ function ordinary(role: Role, message: any, historical = false) {
   if (body.type === 2001 && body.support?.id === room.id) {
     const next = body.support as Room;
     if (next.revision >= room.revision) Object.assign(room, next);
-    value.notice = true; value.text = labels[next.status]; value.status = ''; value.terminal = true;
+    value.notice = true; value.noticeStatus = next.status; value.text = typeof body.notice === 'string' ? body.notice : ''; value.status = ''; value.terminal = true;
   } else {
     value.stream = typeof message.setting === 'number' ? !!(message.setting & 2) : !!message.setting?.stream;
     if (!value.stream) value.text = typeof body.content === 'string' ? body.content : '';
-    else { if (!value.status) value.status = '生成中'; if (!historical) room.generating = !value.terminal; }
+    else { if (!value.status) value.status = 'generating'; if (!historical) room.generating = !value.terminal; }
     if (!historical && !value.stream && value.text) { room.preview = value.text; room.updatedAt = Date.now(); }
     const projection = message.event_meta?.events?.find((e: any) => e.event_key === 'main');
     if (projection && (!value.terminal || ['closed', 'cancelled', 'error'].includes(projection.status))) {
-      value.stream = true; value.text = projection.snapshot?.text || value.text; value.status = {closed: '完成', cancelled: '已取消', error: '失败'}[projection.status as 'closed' | 'cancelled' | 'error'] || '生成中';
+      value.stream = true; value.text = projection.snapshot?.text || value.text;
+      value.status = ({closed: 'done', cancelled: 'cancelled', error: 'error'} as Record<string, StreamStatus>)[projection.status] || 'generating';
       value.terminal = !!message.event_meta.completed || ['closed', 'cancelled', 'error'].includes(projection.status); if (!historical) room.generating = !value.terminal;
     }
   }
@@ -230,17 +425,17 @@ function event(role: Role, value: any) {
   const p = data.payload || {};
   if (value.type === 'stream.delta' && !item.terminal) {
     const bytes = encoder.encode(item.text), delta = encoder.encode(p.delta || ''); const offset = data.text_offset ?? bytes.length;
-    if (offset > bytes.length) item.status = '等待终态快照';
+    if (offset > bytes.length) item.status = 'gap';
     else if (offset + delta.length > bytes.length) item.text += decoder.decode(delta.slice(bytes.length - offset));
     room.generating = true;
   }
   if (value.type === 'stream.cancel' || value.type === 'stream.error' || value.type === 'stream.finish') {
     if (typeof p.snapshot?.text === 'string') item.text = p.snapshot.text;
-    if (value.type === 'stream.cancel') item.status = '已取消';
-    else if (value.type === 'stream.error') item.status = '失败';
-    else if (!['已取消', '失败'].includes(item.status)) item.status = '完成';
+    if (value.type === 'stream.cancel') item.status = 'cancelled';
+    else if (value.type === 'stream.error') item.status = 'error';
+    else if (!['cancelled', 'error'].includes(item.status)) item.status = 'done';
     item.terminal = true; room.generating = false;
-  } else if (!item.status) item.status = '生成中';
+  } else if (!item.status) item.status = 'generating';
   log(`SDK ${value.type}`, room); render();
 }
 function renderChat(role: Role) {
@@ -250,17 +445,21 @@ function renderChat(role: Role) {
   const oldScroll = container.scrollTop;
   const values = [...rows(role, room).values()].sort((a, b) => Number(BigInt(a.sequence) - BigInt(b.sequence)));
   container.replaceChildren();
+  const roomVisitor = work!.visitors.find(v => v.id === room.visitorId);
+  const roomVisitorName = displayVisitorName(room.visitorId, room.visitorName);
   for (const item of values) {
     const el = document.createElement('div'); el.dataset.messageKey = item.key; el.dataset.status = item.status;
-    if (item.notice) { el.className = 'system-notice'; el.textContent = item.text; }
-    else {
-      const own = role === 'customer' ? item.author === room.visitorId || item.author === work!.visitors.find(v => v.id === room.visitorId)?.uid : item.author === work!.agent.uid;
+    if (item.notice) {
+      el.className = 'system-notice';
+      el.textContent = item.noticeStatus ? roomNoticeLabel(item.noticeStatus) : item.text;
+    } else {
+      const own = role === 'customer' ? item.author === room.visitorId || item.author === roomVisitor?.uid : item.author === work!.agent.uid;
       el.className = `message${own ? ' own' : ''}${item.stream ? ' stream-message' : ''}`;
       el.innerHTML = '<span class="message-author"></span><div class="bubble"></div><small class="message-status"></small>';
-      el.querySelector('.message-author')!.textContent = item.author === work!.agent.uid ? '小悟客服' : item.author === work!.visitors.find(v => v.id === room.visitorId)?.uid ? room.visitorName : '小悟 AI';
+      el.querySelector('.message-author')!.textContent = item.author === work!.agent.uid ? t('agentName') : item.author === roomVisitor?.uid ? roomVisitorName : t('botName');
       const text = el.querySelector<HTMLElement>('.bubble')!; text.textContent = item.text;
       if (!item.text && item.stream && !item.terminal) { text.classList.add('typing'); text.textContent = '···'; }
-      el.querySelector('.message-status')!.textContent = item.status;
+      el.querySelector('.message-status')!.textContent = streamStatusLabel(item.status);
     }
     container.append(el);
   }
@@ -290,7 +489,7 @@ async function connect(role: Role) {
     if (!current()) return;
     if (!restoring[role]) { apply(); return; }
     if (buffered[role].length < 512) buffered[role].push(() => { if (current()) apply(); });
-    else { client.disconnect(); buffered[role].length = 0; showError(Error('历史恢复期间消息过多，已断开此端。请重连后恢复。')); }
+    else { client.disconnect(); buffered[role].length = 0; showError(new I18nError('errHistoryOverflow')); }
   };
   client.on(WKIMEvent.Message, message => receive(() => { ordinary(role, message); render(); }));
   client.on(WKIMEvent.CustomEvent, value => receive(() => event(role, value)));
@@ -300,11 +499,11 @@ async function connect(role: Role) {
     void action(async () => { update(await api('/state')); await recover(role); });
   });
   client.on(WKIMEvent.Disconnect, () => { if (!current()) return; if (role === 'customer') customerOnline = false; else agentOnline = false; render(); });
-  client.on(WKIMEvent.Error, () => { if (current()) log('SDK 连接异常'); });
+  client.on(WKIMEvent.Error, () => { if (current()) log('', undefined, '', 'logSdkError'); });
   await client.connect(); render();
 }
 async function action(fn: () => Promise<void>) {
-  $('#error').textContent = '';
+  errorState = null; renderError();
   try { await fn(); } catch (error) { showError(error); } finally { render(); }
 }
 async function control(route: string, role: Role, extra = {}) {
@@ -356,7 +555,7 @@ function settings() {
   $<HTMLInputElement>('#backend-url').value = backend;
   if (cfg) {
     $<HTMLSelectElement>('#mode').value = cfg.mode; $<HTMLInputElement>('#model-url').value = cfg.url; $<HTMLInputElement>('#model-name').value = cfg.model;
-    $<HTMLInputElement>('#model-key').placeholder = cfg.keyConfigured ? '已配置；留空保留，刷新也不会写入浏览器存储' : '仅保留在演示业务进程内存';
+    $<HTMLInputElement>('#model-key').placeholder = cfg.keyConfigured ? t('apiKeyConfiguredPlaceholder') : t('apiKeyPlaceholder');
     $<HTMLTextAreaElement>('#simulation-text').value = cfg.text; $<HTMLInputElement>('#interval').value = String(cfg.interval);
   }
   mode(); $<HTMLDialogElement>('#settings').showModal();
@@ -366,14 +565,23 @@ $('#settings-button').onclick = settings;
 $('#settings').onclose = () => { $<HTMLInputElement>('#model-key').value = ''; };
 $('#settings-close').onclick = () => { $<HTMLInputElement>('#model-key').value = ''; $<HTMLDialogElement>('#settings').close(); };
 $<HTMLSelectElement>('#mode').onchange = mode;
-$('#backend-url').onchange = () => { if (work) return; try { const url = new URL($<HTMLInputElement>('#backend-url').value); if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw Error(); backend = url.origin; } catch { showError(Error('业务服务 URL 无效。')); } };
+$('#backend-url').onchange = () => { if (work) return; try { const url = new URL($<HTMLInputElement>('#backend-url').value); if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw Error(); backend = url.origin; } catch { showError(new I18nError('errInvalidBackendUrl')); } };
 $('#config-form').onsubmit = e => { e.preventDefault(); void action(async () => {
   const apiKey = $<HTMLInputElement>('#model-key').value;
   update(await api('/config', {mode: $<HTMLSelectElement>('#mode').value, url: $<HTMLInputElement>('#model-url').value, model: $<HTMLInputElement>('#model-name').value, ...(apiKey ? {apiKey} : {}), text: $<HTMLTextAreaElement>('#simulation-text').value, interval: Number($<HTMLInputElement>('#interval').value)}));
-  $<HTMLInputElement>('#model-key').value = ''; $('#config-result').textContent = '已保存，下一次 AI 回复使用新配置。';
+  $<HTMLInputElement>('#model-key').value = '';
+  configSavedVisible = true;
+  $('#config-result').textContent = t('configSaved');
 }); };
 $('#resync').onclick = () => void action(async () => { update(await api('/state')); await Promise.all([recover('customer'), recover('agent')]); });
 window.addEventListener('pagehide', () => { customer?.disconnect(); agent?.disconnect(); $<HTMLInputElement>('#model-key').value = ''; });
+
+onDemoLocaleChange(() => {
+  applyStaticI18n();
+  render();
+});
+
+applyStaticI18n();
 render();
 try {
   const stored = sessionStorage.getItem(storage);

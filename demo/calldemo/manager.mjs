@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { normalizeLocale, t } from './i18n.mjs';
 
 const IDLE_TTL_MS = 30 * 60 * 1000;
 const REAP_INTERVAL_MS = 60 * 1000;
@@ -66,11 +67,11 @@ export class CallSignalingManager {
     }
   }
 
-  async discoverWsUrl(uid) {
+  async discoverWsUrl(uid, lang = 'en') {
     if (this.wsUrl) return this.wsUrl;
     const route = await this.apiJSON(`/route?uid=${encodeURIComponent(uid)}`);
     const raw = String(route.ws_addr || '');
-    if (!raw) throw new Error('WuKongIM /route 未返回 ws_addr');
+    if (!raw) throw new Error(t(lang, 'errRouteMissingWsAddr'));
     return raw.startsWith('ws://') || raw.startsWith('wss://') ? raw : `ws://${raw}`;
   }
 
@@ -87,20 +88,21 @@ export class CallSignalingManager {
     });
   }
 
-  async createSession() {
+  async createSession(lang = 'en') {
     this.reapExpired();
     if (this.sessions.size >= MAX_SESSIONS) {
       const oldest = [...this.sessions.values()].sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
       if (oldest) this.sessions.delete(oldest.id);
     }
 
+    const locale = normalizeLocale(lang) || 'en';
     const id = randomId(5);
     const sessionToken = randomId(16);
     const sysUid = `calldemo-sys-${id}`;
     const cmdChannelId = `calldemo-cmd-${id}`;
     const alice = {
       uid: `calldemo-alice-${id}`,
-      label: '主叫 Alice',
+      label: t(locale, 'aliceLabel'),
       deviceId: `call-alice-app-${id}`,
       deviceFlag: 0,
       token: `tok-call-alice-${randomId(10)}`,
@@ -108,14 +110,14 @@ export class CallSignalingManager {
     const bobUid = `calldemo-bob-${id}`;
     const bobPhone = {
       uid: bobUid,
-      label: 'Bob 手机端',
+      label: t(locale, 'bobPhoneLabel'),
       deviceId: `call-bob-phone-${id}`,
       deviceFlag: 0,
       token: `tok-call-bob-phone-${randomId(10)}`,
     };
     const bobPc = {
       uid: bobUid,
-      label: 'Bob 电脑端',
+      label: t(locale, 'bobPcLabel'),
       deviceId: `call-bob-pc-${id}`,
       deviceFlag: 2,
       token: `tok-call-bob-pc-${randomId(10)}`,
@@ -148,10 +150,11 @@ export class CallSignalingManager {
       },
     });
 
-    const wsUrl = await this.discoverWsUrl(alice.uid);
+    const wsUrl = await this.discoverWsUrl(alice.uid, locale);
     const session = {
       id,
       sessionToken,
+      lang: locale,
       sysUid,
       cmdChannelId,
       wsUrl,
@@ -178,18 +181,31 @@ export class CallSignalingManager {
     };
   }
 
-  getAuthorizedSession(sessionId, sessionToken) {
+  applySessionLocale(s, explicitLang) {
+    const next = normalizeLocale(explicitLang);
+    if (next && next !== s.lang) {
+      s.lang = next;
+      s.alice.label = t(next, 'aliceLabel');
+      s.bobPhone.label = t(next, 'bobPhoneLabel');
+      s.bobPc.label = t(next, 'bobPcLabel');
+    }
+    return s.lang || 'en';
+  }
+
+  getAuthorizedSession(sessionId, sessionToken, lang = 'en', explicitLang = null) {
+    const errLang = normalizeLocale(explicitLang || lang) || 'en';
     const s = this.sessions.get(sessionId);
     if (!s) {
-      const err = new Error('演示会话不存在或已过期，请点击「重置演示」重新开始');
+      const err = new Error(t(errLang, 'errSessionNotFound'));
       err.status = 404;
       throw err;
     }
     if (!safeEqual(s.sessionToken, sessionToken)) {
-      const err = new Error('会话凭据无效');
+      const err = new Error(t(errLang, 'errInvalidToken'));
       err.status = 401;
       throw err;
     }
+    this.applySessionLocale(s, explicitLang);
     s.lastUsedAt = Date.now();
     return s;
   }
@@ -260,19 +276,20 @@ export class CallSignalingManager {
     return { ...res, payload };
   }
 
-  async invite(sessionId, token, { mode = 'voice' } = {}) {
-    const s = this.getAuthorizedSession(sessionId, token);
+  async invite(sessionId, token, { mode = 'voice', lang, explicitLang } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, lang, explicitLang);
+    const locale = s.lang || 'en';
     const callMode = mode === 'video' ? 'video' : 'voice';
     const callId = `call-${randomId(4)}`;
     const presence = await this.checkBobOnline(s);
 
     if (!presence.online) {
-      const modeLabel = callMode === 'video' ? '视频通话' : '语音通话';
+      const modeLabel = t(locale, callMode === 'video' ? 'modeVideoCall' : 'modeVoiceCall');
       const record = await this.writeCallRecord(s, {
         callId,
         mode: callMode,
         outcome: 'missed_offline',
-        summary: `📵 未接${modeLabel}（对方所有终端离线）`,
+        summary: t(locale, 'recordMissedOffline', { mode: modeLabel }),
       });
       s.activeCall = null;
       return {
@@ -318,10 +335,11 @@ export class CallSignalingManager {
     };
   }
 
-  async answer(sessionId, token, { callId, device = 'phone' } = {}) {
-    const s = this.getAuthorizedSession(sessionId, token);
+  async answer(sessionId, token, { callId, device = 'phone', lang, explicitLang } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, lang, explicitLang);
+    const locale = s.lang || 'en';
     const dev = device === 'pc' ? 'pc' : 'phone';
-    const devLabel = dev === 'pc' ? '电脑端' : '手机端';
+    const devLabel = t(locale, dev === 'pc' ? 'devicePc' : 'devicePhone');
     const cid = String(callId || s.activeCall?.callId || `call-${randomId(4)}`);
     const mode = s.activeCall?.mode || 'voice';
 
@@ -375,13 +393,14 @@ export class CallSignalingManager {
     };
   }
 
-  async reject(sessionId, token, { callId, device = 'phone' } = {}) {
-    const s = this.getAuthorizedSession(sessionId, token);
+  async reject(sessionId, token, { callId, device = 'phone', lang, explicitLang } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, lang, explicitLang);
+    const locale = s.lang || 'en';
     const dev = device === 'pc' ? 'pc' : 'phone';
-    const devLabel = dev === 'pc' ? '电脑端' : '手机端';
+    const devLabel = t(locale, dev === 'pc' ? 'devicePc' : 'devicePhone');
     const cid = String(callId || s.activeCall?.callId || `call-${randomId(4)}`);
     const mode = s.activeCall?.mode || 'voice';
-    const modeLabel = mode === 'video' ? '视频通话' : '语音通话';
+    const modeLabel = t(locale, mode === 'video' ? 'modeVideoCall' : 'modeVoiceCall');
 
     const rejectSignal = await this.sendMessage({
       fromUid: s.bobUid,
@@ -419,15 +438,15 @@ export class CallSignalingManager {
       mode,
       outcome: 'rejected',
       handledLabel: devLabel,
-      summary: `🚫 ${modeLabel}已被对方在${devLabel}拒接`,
+      summary: t(locale, 'recordRejected', { mode: modeLabel, device: devLabel }),
     });
 
     s.activeCall = null;
     return { callId: cid, device: dev, rejectSignal, stopRingCmd, record };
   }
 
-  async pulseIce(sessionId, token, { callId, actor = 'alice', candidate = 'srflx 192.0.2.10:54321 udp' } = {}) {
-    const s = this.getAuthorizedSession(sessionId, token);
+  async pulseIce(sessionId, token, { callId, actor = 'alice', candidate = 'srflx 192.0.2.10:54321 udp', lang, explicitLang } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, lang, explicitLang);
     const cid = String(callId || s.activeCall?.callId || '');
     const fromUid = actor === 'bob' ? s.bobUid : s.alice.uid;
     const targetChannel = actor === 'bob' ? s.alice.uid : s.bobUid;
@@ -447,11 +466,12 @@ export class CallSignalingManager {
     return { callId: cid, actor, signal };
   }
 
-  async hangup(sessionId, token, { callId, actor = 'alice', durationSec } = {}) {
-    const s = this.getAuthorizedSession(sessionId, token);
+  async hangup(sessionId, token, { callId, actor = 'alice', durationSec, lang, explicitLang } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, lang, explicitLang);
+    const locale = s.lang || 'en';
     const cid = String(callId || s.activeCall?.callId || `call-${randomId(4)}`);
     const mode = s.activeCall?.mode || 'voice';
-    const modeLabel = mode === 'video' ? '视频通话' : '语音通话';
+    const modeLabel = t(locale, mode === 'video' ? 'modeVideoCall' : 'modeVoiceCall');
     const wasConnected = s.activeCall?.state === 'connected';
     const computedSec = durationSec !== undefined
       ? Math.max(0, Math.round(Number(durationSec)))
@@ -485,7 +505,7 @@ export class CallSignalingManager {
         callId: cid,
         action: wasConnected ? 'ended' : 'cancelled',
         handledBy: actor,
-        handledLabel: actor === 'alice' ? '主叫 Alice' : 'Bob',
+        handledLabel: actor === 'alice' ? t(locale, 'aliceLabel') : 'Bob',
         ts: Date.now(),
       },
       syncOnce: true,
@@ -494,8 +514,8 @@ export class CallSignalingManager {
     const mm = String(Math.floor(computedSec / 60)).padStart(2, '0');
     const ss = String(computedSec % 60).padStart(2, '0');
     const summary = wasConnected
-      ? `✅ ${modeLabel}已结束 · 时长 ${mm}:${ss}`
-      : `↩️ ${modeLabel}已取消（未接通）`;
+      ? t(locale, 'recordCompleted', { mode: modeLabel, duration: `${mm}:${ss}` })
+      : t(locale, 'recordCancelled', { mode: modeLabel });
     const record = await this.writeCallRecord(s, {
       callId: cid,
       mode,
@@ -508,8 +528,8 @@ export class CallSignalingManager {
     return { callId: cid, wasConnected, durationSec: computedSec, hangupSignal, stopRingCmd, record };
   }
 
-  async syncHistory(sessionId, token, { role = 'bob' } = {}) {
-    const s = this.getAuthorizedSession(sessionId, token);
+  async syncHistory(sessionId, token, { role = 'bob', lang, explicitLang } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, lang, explicitLang);
     const loginUid = role === 'alice' ? s.alice.uid : s.bobUid;
     const peerChannel = role === 'alice' ? s.bobUid : s.alice.uid;
     const raw = await this.apiJSON('/channel/messagesync', {
@@ -535,8 +555,8 @@ export class CallSignalingManager {
     return { loginUid, peerChannel, count: records.length, records };
   }
 
-  async drainCmdAndCheckConversations(sessionId, token) {
-    const s = this.getAuthorizedSession(sessionId, token);
+  async drainCmdAndCheckConversations(sessionId, token, { lang, explicitLang } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, lang, explicitLang);
     const syncRaw = await this.apiJSON('/message/sync', {
       method: 'POST',
       body: {

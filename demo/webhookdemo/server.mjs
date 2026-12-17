@@ -3,6 +3,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebhookDemoManager } from './manager.mjs';
+import { explicitLocale, resolveLocale, t } from './i18n.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5183);
 const apiUrl = new URL(process.env.WK_DEMO_API_URL || 'http://127.0.0.1:5001');
@@ -44,18 +45,18 @@ function isLoopbackHost(hostHeader) {
   return parsed;
 }
 
-function applyOriginGuard(req, res, hostUrl) {
+function applyOriginGuard(req, res, hostUrl, locale = 'en') {
   const allowedOrigins = new Set([hostUrl.origin, `https://${hostUrl.host}`, apiUrl.origin]);
   const origin = req.headers.origin;
   if (origin) {
     if (!allowedOrigins.has(origin)) {
-      sendJSON(res, 403, { error: 'origin_not_allowed' });
+      sendJSON(res, 403, { error: t(locale, 'errOriginNotAllowed') });
       return false;
     }
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
   } else if (req.headers['sec-fetch-site'] === 'cross-site') {
-    sendJSON(res, 403, { error: 'cross_site_blocked' });
+    sendJSON(res, 403, { error: t(locale, 'errCrossSiteBlocked') });
     return false;
   }
   return true;
@@ -71,13 +72,13 @@ function sendJSON(res, status, payload) {
   res.end(body);
 }
 
-async function readRawBody(req, maxBytes) {
+async function readRawBody(req, maxBytes, locale = 'en') {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
     if (total > maxBytes) {
-      const err = new Error('body_too_large');
+      const err = new Error(t(locale, 'errBodyTooLarge'));
       err.status = 413;
       throw err;
     }
@@ -86,20 +87,20 @@ async function readRawBody(req, maxBytes) {
   return Buffer.concat(chunks);
 }
 
-async function readJSONBody(req) {
+async function readJSONBody(req, locale = 'en') {
   const ct = String(req.headers['content-type'] || '');
   if (!/^application\/json(?:\s*;|$)/i.test(ct)) {
-    const err = new Error('content_type_must_be_json');
+    const err = new Error(t(locale, 'errContentTypeJson'));
     err.status = 415;
     throw err;
   }
-  const raw = await readRawBody(req, MAX_API_BODY_BYTES);
+  const raw = await readRawBody(req, MAX_API_BODY_BYTES, locale);
   const text = raw.toString('utf8');
   if (!text.trim()) return {};
   try {
     return JSON.parse(text);
   } catch {
-    const err = new Error('invalid_json');
+    const err = new Error(t(locale, 'errInvalidJson'));
     err.status = 400;
     throw err;
   }
@@ -163,13 +164,14 @@ async function serveStatic(req, res, pathname) {
 }
 
 async function handleRequest(req, res) {
+  const headerLocale = resolveLocale(req, null);
   if (shuttingDown) {
-    sendJSON(res, 503, { error: 'shutting_down' });
+    sendJSON(res, 503, { error: t(headerLocale, 'errShuttingDown') });
     return;
   }
   const hostUrl = isLoopbackHost(req.headers.host);
   if (!hostUrl) {
-    sendJSON(res, 403, { error: 'host_not_allowed' });
+    sendJSON(res, 403, { error: t(headerLocale, 'errHostNotAllowed') });
     return;
   }
 
@@ -177,15 +179,16 @@ async function handleRequest(req, res) {
   try {
     url = new URL(req.url || '/', hostUrl.origin);
   } catch {
-    sendJSON(res, 400, { error: 'invalid_url' });
+    sendJSON(res, 400, { error: t(headerLocale, 'errInvalidUrl') });
     return;
   }
   const pathname = url.pathname;
+  const reqLocale = resolveLocale(req, null, url);
 
   // Internal loopback Webhook callback endpoints called directly by WuKongIM cluster.
   if (pathname === '/webhookdemo/before-send' && req.method === 'POST') {
     try {
-      const raw = await readRawBody(req, MAX_HOOK_BODY_BYTES);
+      const raw = await readRawBody(req, MAX_HOOK_BODY_BYTES, reqLocale);
       const decision = await manager.handleBeforeSend(raw, req.headers);
       sendJSON(res, 200, decision);
     } catch (err) {
@@ -197,7 +200,7 @@ async function handleRequest(req, res) {
   if (pathname === '/webhookdemo/hook' && req.method === 'POST') {
     try {
       const eventName = url.searchParams.get('event') || '';
-      const raw = await readRawBody(req, MAX_HOOK_BODY_BYTES);
+      const raw = await readRawBody(req, MAX_HOOK_BODY_BYTES, reqLocale);
       const out = manager.handleAsyncWebhook(eventName, raw, req.headers);
       sendJSON(res, 200, out);
     } catch (err) {
@@ -207,9 +210,9 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === 'OPTIONS') {
-    if (!applyOriginGuard(req, res, hostUrl)) return;
+    if (!applyOriginGuard(req, res, hostUrl, reqLocale)) return;
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-WK-Demo-Lang, Accept-Language');
     res.writeHead(204);
     res.end();
     return;
@@ -227,48 +230,54 @@ async function handleRequest(req, res) {
   }
 
   if (pathname.startsWith('/webhookdemo/api/')) {
-    if (!applyOriginGuard(req, res, hostUrl)) return;
+    if (!applyOriginGuard(req, res, hostUrl, reqLocale)) return;
 
     const streamMatch = pathname.match(/^\/webhookdemo\/api\/sessions\/([^/]+)\/stream$/);
     if (streamMatch && req.method === 'GET') {
       try {
         const sid = decodeURIComponent(streamMatch[1]);
         const token = req.headers.authorization || url.searchParams.get('token') || '';
-        const session = manager.getAuthorizedSession(sid, token);
+        const session = manager.getAuthorizedSession(sid, token, reqLocale);
+        const explicit = explicitLocale(req, null, url);
+        if (explicit) manager.setSessionLocale(session, explicit);
         manager.subscribeSSE(session, res);
       } catch (err) {
-        sendJSON(res, err.status || 401, { error: err.message || 'unauthorized' });
+        sendJSON(res, err.status || 401, { error: err.message || t(reqLocale, 'errUnauthorized') });
       }
       return;
     }
 
     if (activeRequests >= 24) {
-      sendJSON(res, 429, { error: 'too_many_requests' });
+      sendJSON(res, 429, { error: t(reqLocale, 'errTooManyRequests') });
       return;
     }
     activeRequests += 1;
     try {
       if (pathname === '/webhookdemo/api/sessions' && req.method === 'POST') {
-        await readJSONBody(req);
-        const created = await manager.createSession();
+        const body = await readJSONBody(req, reqLocale);
+        const locale = resolveLocale(req, body, url);
+        const created = await manager.createSession(locale);
         sendJSON(res, 201, created);
         return;
       }
 
       const m = pathname.match(/^\/webhookdemo\/api\/sessions\/([^/]+)(?:\/(state|rules|history|outbox-ack))?$/);
       if (!m) {
-        sendJSON(res, 404, { error: 'not_found' });
+        sendJSON(res, 404, { error: t(reqLocale, 'errNotFound') });
         return;
       }
       const sid = decodeURIComponent(m[1]);
       const action = m[2] || '';
 
       if (action === '' && req.method === 'DELETE') {
-        sendJSON(res, 200, manager.deleteSession(sid, req.headers.authorization));
+        sendJSON(res, 200, manager.deleteSession(sid, req.headers.authorization, reqLocale));
         return;
       }
 
-      const session = manager.getAuthorizedSession(sid, req.headers.authorization);
+      const session = manager.getAuthorizedSession(sid, req.headers.authorization, reqLocale);
+      const reqExplicit = explicitLocale(req, null, url);
+      if (reqExplicit) manager.setSessionLocale(session, reqExplicit);
+
       if (action === 'state' && req.method === 'GET') {
         sendJSON(res, 200, manager.getState(session));
         return;
@@ -278,19 +287,24 @@ async function handleRequest(req, res) {
         return;
       }
       if (action === 'rules' && req.method === 'POST') {
-        const body = await readJSONBody(req);
-        sendJSON(res, 200, manager.updateRules(session, body));
+        const body = await readJSONBody(req, reqLocale);
+        const bodyExplicit = explicitLocale(req, body, url);
+        if (bodyExplicit) manager.setSessionLocale(session, bodyExplicit);
+        const locale = resolveLocale(req, body, url);
+        sendJSON(res, 200, manager.updateRules(session, body, locale));
         return;
       }
       if (action === 'outbox-ack' && req.method === 'POST') {
-        const body = await readJSONBody(req);
+        const body = await readJSONBody(req, reqLocale);
+        const bodyExplicit = explicitLocale(req, body, url);
+        if (bodyExplicit) manager.setSessionLocale(session, bodyExplicit);
         sendJSON(res, 200, manager.ackOutbox(session, String(body?.outboxId || '')));
         return;
       }
-      sendJSON(res, 405, { error: 'method_not_allowed' });
+      sendJSON(res, 405, { error: t(reqLocale, 'errMethodNotAllowed') });
       return;
     } catch (err) {
-      sendJSON(res, err.status || 500, { error: err.message || 'internal_error' });
+      sendJSON(res, err.status || 500, { error: err.message || t(reqLocale, 'errInternal') });
       return;
     } finally {
       activeRequests -= 1;
@@ -302,12 +316,12 @@ async function handleRequest(req, res) {
     return;
   }
 
-  sendJSON(res, 404, { error: 'not_found' });
+  sendJSON(res, 404, { error: t(reqLocale, 'errNotFound') });
 }
 
 const server = http.createServer((req, res) => {
   void handleRequest(req, res).catch((err) => {
-    if (!res.headersSent) sendJSON(res, 500, { error: err.message || 'internal_error' });
+    if (!res.headersSent) sendJSON(res, 500, { error: err.message || t(resolveLocale(req, null), 'errInternal') });
   });
 });
 

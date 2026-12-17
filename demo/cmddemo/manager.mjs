@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { normalizeLocale, t } from './i18n.mjs';
 
 const IDLE_TTL_MS = 30 * 60 * 1000;
 const REAP_INTERVAL_MS = 60 * 1000;
@@ -51,7 +52,8 @@ export class CmdSyncManager {
       }
     }
     if (!res.ok) {
-      const err = new Error(`WuKongIM ${path} HTTP ${res.status}: ${data.msg || data.code || data.raw || res.statusText}`);
+      const detail = String(data.msg || data.code || data.raw || res.statusText || '');
+      const err = new Error(t(opts.lang || 'en', 'errUpstreamHttp', { path, status: res.status, detail }));
       err.status = res.status;
       throw err;
     }
@@ -67,17 +69,18 @@ export class CmdSyncManager {
     }
   }
 
-  async discoverWsUrl(uid) {
+  async discoverWsUrl(uid, lang = 'en') {
     if (this.wsUrl) return this.wsUrl;
-    const route = await this.apiJSON(`/route?uid=${encodeURIComponent(uid)}`);
+    const route = await this.apiJSON(`/route?uid=${encodeURIComponent(uid)}`, { lang });
     const raw = String(route.ws_addr || '');
-    if (!raw) throw new Error('WuKongIM /route 未返回 ws_addr');
+    if (!raw) throw new Error(t(lang, 'errRouteMissingWsAddr'));
     return raw.startsWith('ws://') || raw.startsWith('wss://') ? raw : `ws://${raw}`;
   }
 
-  async registerToken({ uid, token, deviceFlag, deviceId }) {
+  async registerToken({ uid, token, deviceFlag, deviceId }, lang = 'en') {
     await this.apiJSON('/user/token', {
       method: 'POST',
+      lang,
       body: {
         uid,
         token,
@@ -88,7 +91,18 @@ export class CmdSyncManager {
     });
   }
 
-  async createSession() {
+  setSessionLang(session, lang) {
+    const normalized = normalizeLocale(lang);
+    if (normalized) {
+      session.lang = normalized;
+      session.user.label = t(normalized, 'userLabel');
+      session.friend.label = t(normalized, 'friendLabel');
+    }
+    return session.lang;
+  }
+
+  async createSession(lang = 'en') {
+    const resolvedLang = normalizeLocale(lang) || 'en';
     this.reapExpired();
     if (this.sessions.size >= MAX_SESSIONS) {
       const oldest = [...this.sessions.values()].sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
@@ -101,14 +115,14 @@ export class CmdSyncManager {
     const cmdChannelId = `cmddemo-cmd-${id}`;
     const user = {
       uid: `cmddemo-user-${id}`,
-      label: '用户 App',
+      label: t(resolvedLang, 'userLabel'),
       deviceId: `cmd-user-${id}`,
       deviceFlag: 0,
       token: `tok-cmd-user-${randomId(10)}`,
     };
     const friend = {
       uid: `cmddemo-friend-${id}`,
-      label: '好友小王',
+      label: t(resolvedLang, 'friendLabel'),
       deviceId: `cmd-friend-${id}`,
       deviceFlag: 1,
       token: `tok-cmd-friend-${randomId(10)}`,
@@ -117,14 +131,16 @@ export class CmdSyncManager {
     // Register System UID, user tokens, command group channel, and explicit CMD binding.
     await this.apiJSON('/user/systemuids_add', {
       method: 'POST',
+      lang: resolvedLang,
       body: { uids: [sysUid] },
     });
     await Promise.all([
-      this.registerToken(user),
-      this.registerToken(friend),
+      this.registerToken(user, resolvedLang),
+      this.registerToken(friend, resolvedLang),
     ]);
     await this.apiJSON('/channel', {
       method: 'POST',
+      lang: resolvedLang,
       body: {
         channel_id: cmdChannelId,
         channel_type: 2,
@@ -134,6 +150,7 @@ export class CmdSyncManager {
     });
     await this.apiJSON('/message/cmd/bind', {
       method: 'POST',
+      lang: resolvedLang,
       body: {
         uid: user.uid,
         channel_id: cmdChannelId,
@@ -141,9 +158,10 @@ export class CmdSyncManager {
       },
     });
 
-    const wsUrl = await this.discoverWsUrl(user.uid);
+    const wsUrl = await this.discoverWsUrl(user.uid, resolvedLang);
     const session = {
       id,
+      lang: resolvedLang,
       sessionToken,
       sysUid,
       cmdChannelId,
@@ -170,17 +188,17 @@ export class CmdSyncManager {
     };
   }
 
-  getAuthorizedSession(sessionId, authHeader) {
+  getAuthorizedSession(sessionId, authHeader, lang = 'en') {
     const session = this.sessions.get(sessionId);
     if (!session) {
-      const err = new Error('session_not_found');
+      const err = new Error(t(lang, 'errSessionNotFound'));
       err.status = 404;
       throw err;
     }
     const raw = String(authHeader || '');
     const token = raw.startsWith('Bearer ') ? raw.slice(7).trim() : raw.trim();
     if (!safeEqual(token, session.sessionToken)) {
-      const err = new Error('unauthorized');
+      const err = new Error(t(lang, 'errUnauthorized'));
       err.status = 401;
       throw err;
     }
@@ -188,7 +206,8 @@ export class CmdSyncManager {
     return session;
   }
 
-  async pushCmd(session, input) {
+  async pushCmd(session, input, explicitLang) {
+    if (explicitLang) this.setSessionLang(session, explicitLang);
     const cmdType = String(input?.cmdType || 'order_progress').trim();
     const title = String(input?.title || '').trim();
     const detail = String(input?.detail || '').trim();
@@ -198,7 +217,7 @@ export class CmdSyncManager {
     const payloadObj = {
       kind: 'cmd',
       cmdType,
-      title: title || '业务指令',
+      title: title || t(session.lang, 'defaultCmdTitle'),
       detail,
       ...(step !== undefined ? { step } : {}),
       ...(theme !== undefined ? { theme } : {}),
@@ -207,6 +226,7 @@ export class CmdSyncManager {
     const clientMsgNo = `cmd-${randomId(6)}`;
     const res = await this.apiJSON('/message/send', {
       method: 'POST',
+      lang: session.lang,
       body: {
         from_uid: session.sysUid,
         channel_id: session.cmdChannelId,
@@ -228,8 +248,9 @@ export class CmdSyncManager {
     };
   }
 
-  async pushTransient(session, input) {
-    const text = String(input?.text || '限时秒杀热度脉冲（仅在线可见）').trim();
+  async pushTransient(session, input, explicitLang) {
+    if (explicitLang) this.setSessionLang(session, explicitLang);
+    const text = String(input?.text || t(session.lang, 'defaultTransientText')).trim();
     const payloadObj = {
       kind: 'transient_pulse',
       text,
@@ -238,6 +259,7 @@ export class CmdSyncManager {
     const clientMsgNo = `np-${randomId(6)}`;
     const res = await this.apiJSON('/message/send', {
       method: 'POST',
+      lang: session.lang,
       body: {
         from_uid: session.sysUid,
         channel_id: session.cmdChannelId,
@@ -257,11 +279,13 @@ export class CmdSyncManager {
     };
   }
 
-  async pushChat(session, input) {
-    const text = String(input?.text || '午饭一起去吃牛肉面吗？').trim();
+  async pushChat(session, input, explicitLang) {
+    if (explicitLang) this.setSessionLang(session, explicitLang);
+    const text = String(input?.text || t(session.lang, 'defaultChatText')).trim();
     const clientMsgNo = `chat-${randomId(6)}`;
     const res = await this.apiJSON('/message/send', {
       method: 'POST',
+      lang: session.lang,
       body: {
         from_uid: session.friend.uid,
         channel_id: session.user.uid,
@@ -282,9 +306,11 @@ export class CmdSyncManager {
     };
   }
 
-  async syncCmd(session) {
+  async syncCmd(session, explicitLang) {
+    if (explicitLang) this.setSessionLang(session, explicitLang);
     const raw = await this.apiJSON('/message/sync', {
       method: 'POST',
+      lang: session.lang,
       body: {
         uid: session.user.uid,
         message_seq: 0,
@@ -306,15 +332,17 @@ export class CmdSyncManager {
     return { count: commands.length, maxSeq, commands };
   }
 
-  async ackCmd(session, input) {
+  async ackCmd(session, input, explicitLang) {
+    if (explicitLang) this.setSessionLang(session, explicitLang);
     const lastMessageSeq = Number(input?.lastMessageSeq || 0);
     if (!Number.isInteger(lastMessageSeq) || lastMessageSeq <= 0) {
-      const err = new Error('lastMessageSeq 必须为正整数');
+      const err = new Error(t(session.lang, 'errInvalidLastMessageSeq'));
       err.status = 400;
       throw err;
     }
     await this.apiJSON('/message/syncack', {
       method: 'POST',
+      lang: session.lang,
       body: {
         uid: session.user.uid,
         last_message_seq: lastMessageSeq,
@@ -324,9 +352,11 @@ export class CmdSyncManager {
     return { ok: true, ackedSeq: session.ackedSeq };
   }
 
-  async clearChatUnread(session) {
+  async clearChatUnread(session, explicitLang) {
+    if (explicitLang) this.setSessionLang(session, explicitLang);
     await this.apiJSON('/conversations/clearUnread', {
       method: 'POST',
+      lang: session.lang,
       body: {
         uid: session.user.uid,
         channel_id: session.friend.uid,
@@ -336,15 +366,18 @@ export class CmdSyncManager {
     return { ok: true };
   }
 
-  async inspect(session) {
+  async inspect(session, explicitLang) {
+    if (explicitLang) this.setSessionLang(session, explicitLang);
     const [convRaw, cmdSync, chatHistRaw] = await Promise.all([
       this.apiJSON('/conversation/list', {
         method: 'POST',
+        lang: session.lang,
         body: { uid: session.user.uid, limit: 20 },
       }).catch(() => ({ conversations: [] })),
       this.syncCmd(session).catch(() => ({ count: 0, maxSeq: 0, commands: [] })),
       this.apiJSON('/channel/messagesync', {
         method: 'POST',
+        lang: session.lang,
         body: {
           login_uid: session.user.uid,
           channel_id: session.friend.uid,
@@ -396,8 +429,8 @@ export class CmdSyncManager {
     };
   }
 
-  deleteSession(sessionId, authHeader) {
-    const session = this.getAuthorizedSession(sessionId, authHeader);
+  deleteSession(sessionId, authHeader, lang = 'en') {
+    const session = this.getAuthorizedSession(sessionId, authHeader, lang);
     this.sessions.delete(session.id);
     return { ok: true };
   }

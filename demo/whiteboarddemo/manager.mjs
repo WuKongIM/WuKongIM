@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { normalizeLocale, t } from './i18n.mjs';
 
 const IDLE_TTL_MS = 30 * 60 * 1000;
 const REAP_INTERVAL_MS = 60 * 1000;
@@ -66,11 +67,11 @@ export class WhiteboardManager {
     }
   }
 
-  async discoverWsUrl(uid) {
+  async discoverWsUrl(uid, lang = 'en') {
     if (this.wsUrl) return this.wsUrl;
     const route = await this.apiJSON(`/route?uid=${encodeURIComponent(uid)}`);
     const raw = String(route.ws_addr || '');
-    if (!raw) throw new Error('WuKongIM /route 未返回 ws_addr');
+    if (!raw) throw new Error(t(lang, 'errRouteMissingWsAddr'));
     return raw.startsWith('ws://') || raw.startsWith('wss://') ? raw : `ws://${raw}`;
   }
 
@@ -87,7 +88,17 @@ export class WhiteboardManager {
     });
   }
 
-  async createSession() {
+  setSessionLang(session, lang) {
+    const normalized = normalizeLocale(lang);
+    if (!session || !normalized) return session?.lang || 'en';
+    session.lang = normalized;
+    session.alice.label = t(normalized, 'aliceLabel');
+    session.bob.label = t(normalized, 'bobLabel');
+    return normalized;
+  }
+
+  async createSession(lang = 'en') {
+    const sessionLang = normalizeLocale(lang) || 'en';
     this.reapExpired();
     if (this.sessions.size >= MAX_SESSIONS) {
       const oldest = [...this.sessions.values()].sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
@@ -99,7 +110,7 @@ export class WhiteboardManager {
     const channelId = `wb-room-${id}`;
     const alice = {
       uid: `wb-alice-${id}`,
-      label: '设计师 Alice',
+      label: t(sessionLang, 'aliceLabel'),
       color: '#14533c',
       deviceId: `wb-dev-alice-${id}`,
       deviceFlag: 1,
@@ -107,7 +118,7 @@ export class WhiteboardManager {
     };
     const bob = {
       uid: `wb-bob-${id}`,
-      label: '同事 Bob',
+      label: t(sessionLang, 'bobLabel'),
       color: '#1d4ed8',
       deviceId: `wb-dev-bob-${id}`,
       deviceFlag: 1,
@@ -128,9 +139,10 @@ export class WhiteboardManager {
       },
     });
 
-    const wsUrl = await this.discoverWsUrl(alice.uid);
+    const wsUrl = await this.discoverWsUrl(alice.uid, sessionLang);
     const session = {
       id,
+      lang: sessionLang,
       sessionToken,
       wsUrl,
       channelId,
@@ -152,24 +164,29 @@ export class WhiteboardManager {
     };
   }
 
-  getAuthorizedSession(sessionId, sessionToken) {
+  getAuthorizedSession(sessionId, sessionToken, { lang = 'en', explicitLang = null } = {}) {
+    const requestedLang = normalizeLocale(explicitLang);
+    const fallbackLang = requestedLang || normalizeLocale(lang) || 'en';
     const s = this.sessions.get(sessionId);
     if (!s) {
-      const err = new Error('演示会话不存在或已过期，请点击「新建画板」重新开始');
+      const err = new Error(t(fallbackLang, 'errSessionNotFound'));
       err.status = 404;
       throw err;
     }
     if (!safeEqual(s.sessionToken, sessionToken)) {
-      const err = new Error('会话凭据无效');
+      const err = new Error(t(requestedLang || s.lang || fallbackLang, 'errUnauthorized'));
       err.status = 401;
       throw err;
+    }
+    if (requestedLang) {
+      this.setSessionLang(s, requestedLang);
     }
     s.lastUsedAt = Date.now();
     return s;
   }
 
-  async syncOps(sessionId, sessionToken, { loginRole = 'bob', startSeq = 0, limit = 200 } = {}) {
-    const s = this.getAuthorizedSession(sessionId, sessionToken);
+  async syncOps(sessionId, sessionToken, { loginRole = 'bob', startSeq = 0, limit = 200, lang = 'en', explicitLang = null } = {}) {
+    const s = this.getAuthorizedSession(sessionId, sessionToken, { lang, explicitLang });
     const loginUid = loginRole === 'alice' ? s.alice.uid : s.bob.uid;
     const boundedLimit = Math.min(200, Math.max(1, Number(limit || 200)));
     const raw = await this.apiJSON('/channel/messagesync', {
@@ -203,10 +220,10 @@ export class WhiteboardManager {
     };
   }
 
-  async sendOp(sessionId, sessionToken, { actor = 'alice', noPersist = false, payload }) {
-    const s = this.getAuthorizedSession(sessionId, sessionToken);
+  async sendOp(sessionId, sessionToken, { actor = 'alice', noPersist = false, payload, lang = 'en', explicitLang = null } = {}) {
+    const s = this.getAuthorizedSession(sessionId, sessionToken, { lang, explicitLang });
     if (!payload || typeof payload !== 'object') {
-      const err = new Error('payload 必须为对象');
+      const err = new Error(t(s.lang, 'errPayloadMustBeObject'));
       err.status = 400;
       throw err;
     }

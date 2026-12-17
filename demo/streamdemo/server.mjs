@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve, extname, sep } from 'node:path';
 import { createModelProxy } from './model-proxy.mjs';
+import { resolveLocale, tr } from './i18n.mjs';
 
 // WK_DEMO_PORT controls only this loopback-bound demo/relay process.
 const port = Number(process.env.WK_DEMO_PORT || 5175);
@@ -14,11 +15,15 @@ const root = resolve(fileURLToPath(new URL('../../internal/access/api/demoui/str
 const proxy = createModelProxy();
 const escape = value => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
 const server = createServer(async (req, res) => {
+  let parsedUrl;
   let pathname;
-  try { pathname = decodeURIComponent(new URL(req.url, `http://127.0.0.1:${port}`).pathname); } catch { res.writeHead(400); res.end(); return; }
+  try {
+    parsedUrl = new URL(req.url, `http://127.0.0.1:${port}`);
+    pathname = decodeURIComponent(parsedUrl.pathname);
+  } catch { res.writeHead(400); res.end(); return; }
   if (pathname === '/streamdemo/api/chat') return proxy(req, res);
   if (!['GET', 'HEAD'].includes(req.method)) { res.writeHead(405); res.end(); return; }
-  if (pathname === '/' || pathname === '/streamdemo') { res.writeHead(302, { Location: '/streamdemo/' }); res.end(); return; }
+  if (pathname === '/' || pathname === '/streamdemo') { res.writeHead(302, { Location: `/streamdemo/${parsedUrl.search}` }); res.end(); return; }
   const file = pathname === '/streamdemo/' ? 'index.html' : pathname.startsWith('/streamdemo/assets/') ? pathname.slice('/streamdemo/'.length) : '';
   const filename = resolve(root, file);
   if (!file || !filename.startsWith(root + sep)) { res.writeHead(404); res.end(); return; }
@@ -28,7 +33,11 @@ const server = createServer(async (req, res) => {
     const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' }[extname(file)] || 'application/octet-stream';
     res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': file === 'index.html' ? 'no-store' : 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff', 'Content-Length': body.length });
     res.end(req.method === 'HEAD' ? undefined : body);
-  } catch { res.writeHead(404); res.end('Build the demo with npm run build first.'); }
+  } catch {
+    const lang = resolveLocale(req);
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end(tr(lang, 'serverBuildFirst'));
+  }
 });
 server.listen(port, '127.0.0.1', () => console.log(`Stream demo: http://127.0.0.1:${port}/streamdemo/`));
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { proxy.abortAll(); server.close(); server.closeAllConnections(); });

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { resolveLocale, t } from './i18n.mjs';
 
 // This loopback helper only provisions identities/membership. All messages are
 // sent by real browser MQTT or IM clients, never by this process.
@@ -22,36 +23,38 @@ async function product(path, body) {
 const server = createServer((req, res) => { void serve(req, res).catch(() => {
   if (res.destroyed) return;
   if (res.headersSent) { res.destroy(); return; }
-  res.writeHead(503, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-  res.end(JSON.stringify({ error: '演示服务无法准备账号，请检查 WuKongIM 配置后重试。' }));
+  const locale = resolveLocale(req);
+  res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify({ error: t(locale, 'errServiceUnavailable') }));
 }); });
 async function serve(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  const locale = resolveLocale(req);
   const json = (status, body) => { if (!res.destroyed) { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); } };
   const url = new URL(req.url, `http://127.0.0.1:${port}`);
   if (url.pathname.startsWith('/mqttdemo/api/')) {
     let host;
-    try { host = new URL('http://' + req.headers.host); } catch { return json(403, { error: '仅允许本机请求。' }); }
-    if (!['127.0.0.1', 'localhost', '[::1]'].includes(host.hostname)) return json(403, { error: '仅允许本机请求。' });
+    try { host = new URL('http://' + req.headers.host); } catch { return json(403, { error: t(locale, 'errLoopbackOnly') }); }
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(host.hostname)) return json(403, { error: t(locale, 'errLoopbackOnly') });
     const origins = new Set([`http://${req.headers.host}`, `https://${req.headers.host}`, api.origin]);
-    if (req.headers.origin ? !origins.has(req.headers.origin) : req.headers['sec-fetch-site'] === 'cross-site') return json(403, { error: '仅允许演示页面访问。' });
+    if (req.headers.origin ? !origins.has(req.headers.origin) : req.headers['sec-fetch-site'] === 'cross-site') return json(403, { error: t(locale, 'errDemoOriginOnly') });
     if (req.headers.origin) { res.setHeader('Access-Control-Allow-Origin', req.headers.origin); res.setHeader('Vary', 'Origin'); }
-    if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Headers': 'content-type', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' }); res.end(); return; }
+    if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Headers': 'Content-Type, X-WK-Demo-Lang, Accept-Language', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' }); res.end(); return; }
     if (url.pathname === '/mqttdemo/api/health' && req.method === 'GET') return json(200, { ready: true });
-    if (url.pathname !== '/mqttdemo/api/session') return json(404, { error: '演示接口不存在。' });
-    if (req.method !== 'POST') return json(405, { error: '创建演示需使用 POST。' });
-    if (!req.headers['content-type']?.startsWith('application/json')) return json(415, { error: '需要 JSON 请求。' });
-    if (active >= 8) return json(429, { error: '演示请求过多，请稍后重试。' });
+    if (url.pathname !== '/mqttdemo/api/session') return json(404, { error: t(locale, 'errNotFound') });
+    if (req.method !== 'POST') return json(405, { error: t(locale, 'errMethodNotAllowed') });
+    if (!req.headers['content-type']?.startsWith('application/json')) return json(415, { error: t(locale, 'errJsonRequired') });
+    if (active >= 8) return json(429, { error: t(locale, 'errTooManyRequests') });
     active++;
-    const timer = setTimeout(() => { json(408, { error: '请求正文读取超时。' }); req.destroy(); }, 10000);
+    const timer = setTimeout(() => { json(408, { error: t(locale, 'errBodyTimeout') }); req.destroy(); }, 10000);
     try {
       let bytes = 0; const chunks = [];
-      for await (const chunk of req) { bytes += chunk.length; if (bytes > 4096) return json(413, { error: '请求不能超过 4 KiB。' }); chunks.push(chunk); }
+      for await (const chunk of req) { bytes += chunk.length; if (bytes > 4096) return json(413, { error: t(locale, 'errBodyTooLarge') }); chunks.push(chunk); }
       clearTimeout(timer);
       let input;
-      try { input = JSON.parse(Buffer.concat(chunks).toString() || '{}'); if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) throw Error(); } catch { return json(400, { error: '创建演示仅接受空 JSON 对象。' }); }
+      try { input = JSON.parse(Buffer.concat(chunks).toString() || '{}'); if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) throw Error(); } catch { return json(400, { error: t(locale, 'errEmptyObjectOnly') }); }
       for (const [id, time] of provisions) if (Date.now() - time > 3600000) provisions.delete(id);
-      if (creating || provisions.size >= 8) return json(429, { error: '最多同时准备 8 个演示，请稍后重试。' });
+      if (creating || provisions.size >= 8) return json(429, { error: t(locale, 'errMaxDemos') });
       creating = true;
       try {
         const id = randomUUID();

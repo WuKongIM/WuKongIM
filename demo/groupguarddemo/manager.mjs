@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { normalizeLocale, t } from './i18n.mjs';
 
 const IDLE_TTL_MS = 30 * 60 * 1000;
 const REAP_INTERVAL_MS = 60 * 1000;
@@ -58,9 +59,11 @@ export class GroupGuardManager {
   }
 
   async apiJSON(path, opts = {}) {
+    const lang = normalizeLocale(opts.lang) || 'en';
     const { res, data } = await this.apiFetchRaw(path, opts);
     if (!res.ok) {
-      const err = new Error(`WuKongIM ${path} HTTP ${res.status}: ${data.msg || data.code || data.raw || res.statusText}`);
+      const detail = String(data.msg || data.code || data.raw || res.statusText || '');
+      const err = new Error(t(lang, 'err_upstream_http', { path, status: res.status, detail }));
       err.status = res.status;
       err.code = data.code || '';
       throw err;
@@ -77,17 +80,18 @@ export class GroupGuardManager {
     }
   }
 
-  async discoverWsUrl(uid) {
+  async discoverWsUrl(uid, lang = 'en') {
     if (this.wsUrl) return this.wsUrl;
-    const route = await this.apiJSON(`/route?uid=${encodeURIComponent(uid)}`);
+    const route = await this.apiJSON(`/route?uid=${encodeURIComponent(uid)}`, { lang });
     const raw = String(route.ws_addr || '');
-    if (!raw) throw new Error('WuKongIM /route 未返回 ws_addr');
+    if (!raw) throw new Error(t(lang, 'err_route_missing_ws'));
     return raw.startsWith('ws://') || raw.startsWith('wss://') ? raw : `ws://${raw}`;
   }
 
-  async registerToken({ uid, token, deviceFlag, deviceId }) {
+  async registerToken({ uid, token, deviceFlag, deviceId }, lang = 'en') {
     await this.apiJSON('/user/token', {
       method: 'POST',
+      lang,
       body: {
         uid,
         token,
@@ -98,7 +102,18 @@ export class GroupGuardManager {
     });
   }
 
-  async createSession() {
+  setSessionLang(session, nextLang) {
+    const normalized = normalizeLocale(nextLang);
+    if (!normalized) return session.lang;
+    session.lang = normalized;
+    session.actors.alice.label = t(normalized, 'actor_alice');
+    session.actors.bob.label = t(normalized, 'actor_bob');
+    session.actors.charlie.label = t(normalized, 'actor_charlie');
+    return normalized;
+  }
+
+  async createSession(rawLang = 'en') {
+    const lang = normalizeLocale(rawLang) || 'en';
     this.reapExpired();
     if (this.sessions.size >= MAX_SESSIONS) {
       const oldest = [...this.sessions.values()].sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
@@ -112,7 +127,7 @@ export class GroupGuardManager {
     const alice = {
       key: 'alice',
       uid: `ggdemo-alice-${id}`,
-      label: 'Alice（群主）',
+      label: t(lang, 'actor_alice'),
       deviceId: `gg-alice-${id}`,
       deviceFlag: 1,
       token: `tok-gg-alice-${randomId(10)}`,
@@ -120,7 +135,7 @@ export class GroupGuardManager {
     const bob = {
       key: 'bob',
       uid: `ggdemo-bob-${id}`,
-      label: 'Bob（老成员）',
+      label: t(lang, 'actor_bob'),
       deviceId: `gg-bob-${id}`,
       deviceFlag: 1,
       token: `tok-gg-bob-${randomId(10)}`,
@@ -128,21 +143,22 @@ export class GroupGuardManager {
     const charlie = {
       key: 'charlie',
       uid: `ggdemo-charlie-${id}`,
-      label: 'Charlie（新成员）',
+      label: t(lang, 'actor_charlie'),
       deviceId: `gg-charlie-${id}`,
       deviceFlag: 1,
       token: `tok-gg-charlie-${randomId(10)}`,
     };
 
     await Promise.all([
-      this.registerToken(alice),
-      this.registerToken(bob),
-      this.registerToken(charlie),
+      this.registerToken(alice, lang),
+      this.registerToken(bob, lang),
+      this.registerToken(charlie, lang),
     ]);
 
     // Initially create group with ONLY Alice + Bob so Charlie demonstrates real JoinSeq visibility floor upon joining!
     await this.apiJSON('/channel', {
       method: 'POST',
+      lang,
       body: {
         channel_id: channelId,
         channel_type: 2,
@@ -151,9 +167,10 @@ export class GroupGuardManager {
       },
     });
 
-    const wsUrl = await this.discoverWsUrl(alice.uid);
+    const wsUrl = await this.discoverWsUrl(alice.uid, lang);
     const session = {
       id,
+      lang,
       sessionToken,
       channelId,
       channelType: 2,
@@ -180,18 +197,21 @@ export class GroupGuardManager {
     };
   }
 
-  getAuthorizedSession(sessionId, authHeader) {
+  getAuthorizedSession(sessionId, authHeader, rawLang = 'en') {
+    const reqLang = normalizeLocale(rawLang) || 'en';
     const session = this.sessions.get(sessionId);
     if (!session) {
-      const err = new Error('session_not_found');
+      const err = new Error(t(reqLang, 'err_session_not_found'));
       err.status = 404;
+      err.code = 'session_not_found';
       throw err;
     }
     const raw = String(authHeader || '');
     const token = raw.startsWith('Bearer ') ? raw.slice(7).trim() : raw.trim();
     if (!safeEqual(token, session.sessionToken)) {
-      const err = new Error('unauthorized');
+      const err = new Error(t(reqLang, 'err_unauthorized'));
       err.status = 401;
+      err.code = 'unauthorized';
       throw err;
     }
     session.lastUsedAt = Date.now();
@@ -230,7 +250,8 @@ export class GroupGuardManager {
     };
   }
 
-  async getHistory(session, actorKey) {
+  async getHistory(session, actorKey, rawLang) {
+    const lang = normalizeLocale(rawLang) || session.lang || 'en';
     const actor = this.resolveActor(session, actorKey);
     const { res, data } = await this.apiFetchRaw('/channel/messagesync', {
       method: 'POST',
@@ -249,7 +270,7 @@ export class GroupGuardManager {
         uid: actor.uid,
         blocked: true,
         status: res.status,
-        reason: String(data.msg || data.code || res.statusText),
+        reason: String(data.msg || data.code || res.statusText || t(lang, 'err_no_permission')),
         count: 0,
         messages: [],
       };
@@ -272,12 +293,14 @@ export class GroupGuardManager {
     };
   }
 
-  async mutateMember(session, input) {
+  async mutateMember(session, input, rawLang) {
+    const lang = normalizeLocale(rawLang) || session.lang || 'en';
     const actor = this.resolveActor(session, input?.actor || 'charlie');
     const action = String(input?.action || '');
     if (action === 'add') {
       await this.apiJSON('/channel/subscriber_add', {
         method: 'POST',
+        lang,
         body: {
           channel_id: session.channelId,
           channel_type: 2,
@@ -288,6 +311,7 @@ export class GroupGuardManager {
     } else if (action === 'remove') {
       await this.apiJSON('/channel/subscriber_remove', {
         method: 'POST',
+        lang,
         body: {
           channel_id: session.channelId,
           channel_type: 2,
@@ -296,18 +320,26 @@ export class GroupGuardManager {
       });
       session.members.delete(actor.uid);
     } else {
-      const err = new Error('action 必须为 add 或 remove');
+      const err = new Error(t(lang, 'err_invalid_member_action'));
       err.status = 400;
       throw err;
     }
-    return { ok: true, actor: actor.key, action, status: await this.getStatus(session) };
+    return {
+      ok: true,
+      actor: actor.key,
+      action,
+      audit: t(lang, action === 'add' ? 'audit_member_added' : 'audit_member_removed', { actor: actor.label }),
+      status: await this.getStatus(session),
+    };
   }
 
-  async setAnnouncementMode(session, input) {
+  async setAnnouncementMode(session, input, rawLang) {
+    const lang = normalizeLocale(rawLang) || session.lang || 'en';
     const enabled = Boolean(input?.enabled);
     if (enabled) {
       await this.apiJSON('/channel/whitelist_add', {
         method: 'POST',
+        lang,
         body: {
           channel_id: session.channelId,
           channel_type: 2,
@@ -317,39 +349,56 @@ export class GroupGuardManager {
     } else {
       await this.apiJSON('/channel/whitelist_remove_all', {
         method: 'POST',
+        lang,
         body: {
           channel_id: session.channelId,
           channel_type: 2,
         },
       });
     }
-    return { ok: true, enabled, status: await this.getStatus(session) };
+    return {
+      ok: true,
+      enabled,
+      audit: enabled
+        ? t(lang, 'audit_announcement_on', { actor: session.actors.alice.label })
+        : t(lang, 'audit_announcement_off'),
+      status: await this.getStatus(session),
+    };
   }
 
-  async setSendBan(session, input) {
+  async setSendBan(session, input, rawLang) {
+    const lang = normalizeLocale(rawLang) || session.lang || 'en';
     const sendBan = Number(input?.sendBan);
     if (sendBan !== 0 && sendBan !== 1) {
-      const err = new Error('sendBan 必须为 0 或 1');
+      const err = new Error(t(lang, 'err_invalid_send_ban'));
       err.status = 400;
       throw err;
     }
     await this.apiJSON('/channel/send_ban', {
       method: 'POST',
+      lang,
       body: {
         channel_id: session.channelId,
         channel_type: 2,
         send_ban: sendBan,
       },
     });
-    return { ok: true, sendBan, status: await this.getStatus(session) };
+    return {
+      ok: true,
+      sendBan,
+      audit: t(lang, sendBan === 1 ? 'audit_send_ban_on' : 'audit_send_ban_off'),
+      status: await this.getStatus(session),
+    };
   }
 
-  async setBlacklist(session, input) {
+  async setBlacklist(session, input, rawLang) {
+    const lang = normalizeLocale(rawLang) || session.lang || 'en';
     const actor = this.resolveActor(session, input?.actor || 'bob');
     const blocked = Boolean(input?.blocked);
     if (blocked) {
       await this.apiJSON('/channel/blacklist_add', {
         method: 'POST',
+        lang,
         body: {
           channel_id: session.channelId,
           channel_type: 2,
@@ -360,6 +409,7 @@ export class GroupGuardManager {
     } else {
       await this.apiJSON('/channel/blacklist_remove', {
         method: 'POST',
+        lang,
         body: {
           channel_id: session.channelId,
           channel_type: 2,
@@ -368,27 +418,41 @@ export class GroupGuardManager {
       });
       session.blacklist.delete(actor.uid);
     }
-    return { ok: true, actor: actor.key, blocked, status: await this.getStatus(session) };
+    return {
+      ok: true,
+      actor: actor.key,
+      blocked,
+      audit: t(lang, blocked ? 'audit_blacklist_added' : 'audit_blacklist_removed', { actor: actor.label }),
+      status: await this.getStatus(session),
+    };
   }
 
-  async clearMemberHistory(session, input) {
+  async clearMemberHistory(session, input, rawLang) {
+    const lang = normalizeLocale(rawLang) || session.lang || 'en';
     const actor = this.resolveActor(session, input?.actor || 'bob');
     await this.apiJSON('/conversations/delete', {
       method: 'POST',
+      lang,
       body: {
         uid: actor.uid,
         channel_id: session.channelId,
         channel_type: 2,
       },
     });
-    return { ok: true, actor: actor.key };
+    return {
+      ok: true,
+      actor: actor.key,
+      audit: t(lang, 'audit_history_cleared', { actor: actor.label }),
+    };
   }
 
-  async setChannelState(session, input) {
+  async setChannelState(session, input, rawLang) {
+    const lang = normalizeLocale(rawLang) || session.lang || 'en';
     const nextBan = input?.ban !== undefined ? (Number(input.ban) ? 1 : 0) : session.channelBan;
     const nextDisband = input?.disband !== undefined ? (Number(input.disband) ? 1 : 0) : session.disbanded;
     await this.apiJSON('/channel/info', {
       method: 'POST',
+      lang,
       body: {
         channel_id: session.channelId,
         channel_type: 2,
@@ -398,11 +462,15 @@ export class GroupGuardManager {
     });
     session.channelBan = nextBan;
     session.disbanded = nextDisband;
-    return { ok: true, status: await this.getStatus(session) };
+    return {
+      ok: true,
+      audit: t(lang, 'audit_channel_state_updated', { ban: nextBan, disband: nextDisband }),
+      status: await this.getStatus(session),
+    };
   }
 
-  deleteSession(sessionId, authHeader) {
-    const session = this.getAuthorizedSession(sessionId, authHeader);
+  deleteSession(sessionId, authHeader, rawLang = 'en') {
+    const session = this.getAuthorizedSession(sessionId, authHeader, rawLang);
     this.sessions.delete(session.id);
     return { ok: true };
   }

@@ -93,7 +93,7 @@ dir = "${evidence}/logs"
     browser=await chromium.launch({headless:true});
     const page=await browser.newPage({viewport:{width:1440,height:1000}});page.setDefaultTimeout(30000);page.on('pageerror',error=>errors.push(error.message));
     let syncCount=0;page.on('request',req=>{if(req.url().includes('/channel/messagesync'))syncCount++});
-    await page.goto(base+'/streamdemo/?apiurl='+encodeURIComponent(apiBase));
+    await page.goto(base+'/streamdemo/?lang=zh-CN&apiurl='+encodeURIComponent(apiBase));
     await page.getByRole('button',{name:'创建演示账号并连接',exact:true}).click();
     await page.getByTestId('connection').getByText('在线',{exact:true}).waitFor();
     await page.locator('#settings > summary').click();

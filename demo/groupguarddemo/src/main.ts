@@ -1,11 +1,22 @@
-/// <reference types="vite/client" />
 import '../../shared/home.css';
 import './style.css';
 import { demoHomeURL } from '../../shared/home';
-import { GuardWSClient, decodeMessageText, type RecvFrame } from './wsClient';
+import {
+  bindLanguageSwitcher,
+  demoLangHeaders,
+  getDemoLocale,
+  initDemoLocale,
+  LANGUAGE_SWITCHER_ARIA,
+  onDemoLocaleChange,
+  renderLanguageSwitcherHTML,
+} from '../../shared/i18n';
+import { t, type GroupGuardI18nKey } from './i18n';
+import { GuardWSClient, decodeMessageText, formatReason, type RecvFrame } from './wsClient';
+
+type ActorKey = 'alice' | 'bob' | 'charlie';
 
 interface ActorInfo {
-  key: 'alice' | 'bob' | 'charlie';
+  key: ActorKey;
   uid: string;
   label: string;
   deviceId: string;
@@ -44,16 +55,43 @@ interface FeedMsg {
   clientMsgNo?: string;
   messageSeq: number;
   kind: 'own' | 'peer' | 'failed';
-  sender: string;
+  fromUid?: string;
+  isSelf?: boolean;
+  metaKind: 'syncVerify' | 'syncOnline' | 'liveRecv' | 'sent' | 'failed';
+  reasonCode?: number;
   content: string;
-  meta: string;
 }
 
-interface LogEntry {
-  time: string;
-  tone: 'ok' | 'warn' | 'err' | 'info';
-  text: string;
+interface NoticeState {
+  tone: '' | 'err' | 'blue';
+  key?: GroupGuardI18nKey;
+  params?: Record<string, string | number>;
+  reasonCode?: number;
 }
+
+interface NarratorState {
+  tone: '' | 'ok' | 'warn' | 'err' | 'blue';
+  key: GroupGuardI18nKey;
+  params?: Record<string, string | number>;
+  actor?: ActorKey;
+  reasonCode?: number;
+}
+
+type ErrorState =
+  | { key: GroupGuardI18nKey; params?: Record<string, string | number> }
+  | { raw: string }
+  | null;
+
+interface LogEntry {
+  timestamp: number;
+  tone: 'ok' | 'warn' | 'err' | 'info';
+  key: GroupGuardI18nKey;
+  params?: Record<string, string | number>;
+  reasonCode?: number;
+  fallbackReason?: boolean;
+}
+
+initDemoLocale();
 
 const app = document.getElementById('app')!;
 const backendMeta = document.querySelector<HTMLMetaElement>('meta[name="wk-groupguard-backend"]')?.content;
@@ -75,19 +113,21 @@ let policy: PolicyStatus = {
   charlieJoined: false,
 };
 
-const clients: Record<'alice' | 'bob' | 'charlie', GuardWSClient | null> = { alice: null, bob: null, charlie: null };
-const statuses: Record<'alice' | 'bob' | 'charlie', 'disconnected' | 'connecting' | 'connected'> = {
+const clients: Record<ActorKey, GuardWSClient | null> = { alice: null, bob: null, charlie: null };
+const statuses: Record<ActorKey, 'disconnected' | 'connecting' | 'connected'> = {
   alice: 'disconnected',
   bob: 'disconnected',
   charlie: 'disconnected',
 };
-const feeds: Record<'alice' | 'bob' | 'charlie', FeedMsg[]> = { alice: [], bob: [], charlie: [] };
-const notices: Record<'alice' | 'bob' | 'charlie', { tone: '' | 'err' | 'blue'; text: string }> = {
-  alice: { tone: '', text: '' },
-  bob: { tone: '', text: '' },
-  charlie: { tone: 'blue', text: 'Charlie 目前尚未入群。先让左边两人聊几句，再拉 Charlie 入群，验证他绝对看不到入群前的历史！' },
+const feeds: Record<ActorKey, FeedMsg[]> = { alice: [], bob: [], charlie: [] };
+const notices: Record<ActorKey, NoticeState> = {
+  alice: { tone: '' },
+  bob: { tone: '' },
+  charlie: { tone: 'blue', key: 'noticeCharliePending' },
 };
 
+let narratorState: NarratorState = { tone: '', key: 'narratorInit' };
+let errorState: ErrorState = null;
 let logs: LogEntry[] = [];
 let busy = false;
 const done = { secret: false, join: false, announce: false, blacklist: false };
@@ -100,8 +140,14 @@ function esc(value: unknown): string {
     .replace(/"/g, '&quot;');
 }
 
-function nowTime(): string {
-  return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+function formatTime(timestamp: number): string {
+  return new Date(timestamp).toLocaleTimeString(getDemoLocale(), { hour12: false });
+}
+
+function actorLabel(actor: ActorKey): string {
+  if (actor === 'alice') return t('actorAlice');
+  if (actor === 'bob') return t('actorBob');
+  return t('actorCharlie');
 }
 
 // Mount static shell & all <input> elements ONCE so updates NEVER interrupt typing or IME.
@@ -109,40 +155,41 @@ app.innerHTML = `
   <div class="page">
     <header class="topbar">
       <div class="topbar-left">
-        <a class="demo-home-link" href="${esc(homeHref)}"><span aria-hidden="true">←</span>返回首页</a>
-        <div class="brand-pill"><span class="brand-badge">W</span>群治理与隐私边界</div>
-        <span class="chip" id="top-status">连接中…</span>
-        <span class="chip warn hidden" id="top-announce">公告模式（仅白名单发言）</span>
-        <span class="chip err hidden" id="top-sendban">全群已禁言</span>
-        <span class="chip err hidden" id="top-ban">群已封禁</span>
+        <a class="demo-home-link" data-demo-home href="${esc(homeHref)}"><span aria-hidden="true">←</span><span data-i18n="backHome"></span></a>
+        ${renderLanguageSwitcherHTML('groupguard-lang-select')}
+        <div class="brand-pill"><span class="brand-badge">W</span><span data-i18n="brandTitle"></span></div>
+        <span class="chip" id="top-status"></span>
+        <span class="chip warn hidden" id="top-announce" data-i18n="topAnnounceChip"></span>
+        <span class="chip err hidden" id="top-sendban" data-i18n="topSendBanChip"></span>
+        <span class="chip err hidden" id="top-ban" data-i18n="topChannelBanChip"></span>
       </div>
       <div class="topbar-right">
-        <button class="btn" id="btn-restart">重新开始</button>
+        <button class="btn" id="btn-restart" data-i18n="btnRestart"></button>
       </div>
     </header>
 
     <div class="error-bar hidden" id="error-bar" role="alert"></div>
 
     <section class="narrator" aria-live="polite">
-      <p class="narrator-text" id="narrator-text">正在创建演示群聊并接入群主 Alice 与老成员 Bob…</p>
+      <p class="narrator-text" id="narrator-text"></p>
       <div class="quick-row">
-        <button type="button" class="quick-btn" id="q-secret">① 老成员先聊 2 条入群前机密</button>
-        <button type="button" class="quick-btn" id="q-join">② 拉新人 Charlie 入群（看历史隔离）</button>
-        <button type="button" class="quick-btn" id="q-announce">③ 开启公告模式（仅群主白名单可发）</button>
-        <button type="button" class="quick-btn" id="q-blacklist">④ 拉黑老成员 Bob（看即时拦截）</button>
+        <button type="button" class="quick-btn" id="q-secret" data-i18n="qSecret"></button>
+        <button type="button" class="quick-btn" id="q-join" data-i18n="qJoin"></button>
+        <button type="button" class="quick-btn" id="q-announce" data-i18n="qAnnounce"></button>
+        <button type="button" class="quick-btn" id="q-blacklist" data-i18n="qBlacklist"></button>
       </div>
     </section>
 
     <section class="policy-bar">
       <div class="policy-group">
-        <strong style="font-size:13px">🛡️ 群主快捷管控：</strong>
-        <button type="button" class="btn btn-sm btn-warn" id="btn-toggle-announce">开启公告模式（白名单）</button>
-        <button type="button" class="btn btn-sm btn-danger" id="btn-toggle-sendban">全群禁言（SendBan）</button>
-        <button type="button" class="btn btn-sm" id="btn-toggle-ban">临时封禁本群</button>
+        <strong class="policy-label" data-i18n="policyBarLabel"></strong>
+        <button type="button" class="btn btn-sm btn-warn" id="btn-toggle-announce"></button>
+        <button type="button" class="btn btn-sm btn-danger" id="btn-toggle-sendban"></button>
+        <button type="button" class="btn btn-sm" id="btn-toggle-ban"></button>
       </div>
       <div class="policy-group">
-        <span class="chip" id="policy-members">群成员 2 人</span>
-        <span class="chip" id="policy-blacklist">黑名单 0 人</span>
+        <span class="chip" id="policy-members"></span>
+        <span class="chip" id="policy-blacklist"></span>
       </div>
     </section>
 
@@ -150,74 +197,74 @@ app.innerHTML = `
       <!-- Column 1: Owner Alice -->
       <article class="member-card" id="card-alice">
         <div class="card-head">
-          <span class="card-title">👑 群主 · Alice</span>
-          <span class="chip" id="status-alice">连接中…</span>
+          <span class="card-title" data-i18n="cardAliceTitle"></span>
+          <span class="chip" id="status-alice"></span>
         </div>
-        <div class="card-sub">群主在公告模式下加入白名单，可正常发公告；全群禁言/封禁时全员受限</div>
+        <div class="card-sub" data-i18n="cardAliceSub"></div>
         <div class="notice-box hidden" id="notice-alice"></div>
-        <div class="feed" id="feed-alice"><div class="empty-hint">点上方 ① 先发两条入群前机密消息试试</div></div>
+        <div class="feed" id="feed-alice"></div>
         <form class="compose" id="form-alice">
-          <input class="text-input" id="input-alice" placeholder="以群主身份发群消息…">
-          <button class="btn btn-sm btn-primary" id="send-alice" type="submit">发送</button>
+          <input class="text-input" id="input-alice" data-i18n-placeholder="inputAlicePlaceholder">
+          <button class="btn btn-sm btn-primary" id="send-alice" type="submit" data-i18n="btnSend"></button>
         </form>
         <div class="card-foot">
-          <button type="button" class="btn btn-xs" id="btn-alice-sync">刷新服务器历史</button>
-          <span class="chip ok" id="alice-role-chip">群主 · 永远在群</span>
+          <button type="button" class="btn btn-xs" id="btn-alice-sync" data-i18n="btnAliceSync"></button>
+          <span class="chip ok" id="alice-role-chip" data-i18n="aliceRoleChip"></span>
         </div>
       </article>
 
       <!-- Column 2: Old Member Bob -->
       <article class="member-card" id="card-bob">
         <div class="card-head">
-          <span class="card-title">💬 老成员 · Bob</span>
-          <div style="display:flex;align-items:center;gap:5px">
-            <span class="chip" id="status-bob">连接中…</span>
-            <button type="button" class="btn btn-xs hidden" id="btn-bob-offline">模拟离线</button>
-            <button type="button" class="btn btn-xs btn-primary hidden" id="btn-bob-online">上线同步</button>
+          <span class="card-title" data-i18n="cardBobTitle"></span>
+          <div class="card-head-actions">
+            <span class="chip" id="status-bob"></span>
+            <button type="button" class="btn btn-xs hidden" id="btn-bob-offline" data-i18n="btnOffline"></button>
+            <button type="button" class="btn btn-xs btn-primary hidden" id="btn-bob-online" data-i18n="btnOnlineSync"></button>
           </div>
         </div>
-        <div class="card-sub">建群时即在群内；可测试被拉黑、被公告模式拦截，以及清空记录不复活</div>
+        <div class="card-sub" data-i18n="cardBobSub"></div>
         <div class="notice-box hidden" id="notice-bob"></div>
-        <div class="feed" id="feed-bob"><div class="empty-hint">等待群消息…</div></div>
+        <div class="feed" id="feed-bob"></div>
         <form class="compose" id="form-bob">
-          <input class="text-input" id="input-bob" placeholder="以老成员 Bob 身份尝试发言…">
-          <button class="btn btn-sm btn-primary" id="send-bob" type="submit">发送</button>
+          <input class="text-input" id="input-bob" data-i18n-placeholder="inputBobPlaceholder">
+          <button class="btn btn-sm btn-primary" id="send-bob" type="submit" data-i18n="btnSend"></button>
         </form>
         <div class="card-foot">
-          <button type="button" class="btn btn-xs btn-danger" id="btn-bob-blacklist">拉黑 Bob</button>
-          <button type="button" class="btn btn-xs btn-warn" id="btn-bob-clear">清空我的记录（不复活）</button>
+          <button type="button" class="btn btn-xs btn-danger" id="btn-bob-blacklist"></button>
+          <button type="button" class="btn btn-xs btn-warn" id="btn-bob-clear" data-i18n="btnBobClear"></button>
         </div>
       </article>
 
       <!-- Column 3: New Member Charlie -->
       <article class="member-card pending" id="card-charlie">
         <div class="card-head">
-          <span class="card-title">🆕 新成员 · Charlie</span>
-          <div style="display:flex;align-items:center;gap:5px">
-            <span class="chip" id="status-charlie">未入群</span>
-            <button type="button" class="btn btn-xs hidden" id="btn-charlie-offline">模拟离线</button>
-            <button type="button" class="btn btn-xs btn-primary hidden" id="btn-charlie-online">上线同步</button>
+          <span class="card-title" data-i18n="cardCharlieTitle"></span>
+          <div class="card-head-actions">
+            <span class="chip" id="status-charlie"></span>
+            <button type="button" class="btn btn-xs hidden" id="btn-charlie-offline" data-i18n="btnOffline"></button>
+            <button type="button" class="btn btn-xs btn-primary hidden" id="btn-charlie-online" data-i18n="btnOnlineSync"></button>
           </div>
         </div>
-        <div class="card-sub">入群后由内核写入 JoinSeq 可见性水位：严格只能看到入群后的新消息</div>
-        <div class="notice-box blue" id="notice-charlie">Charlie 目前尚未入群。先让左边两人聊几句，再拉 Charlie 入群，验证他绝对看不到入群前的历史！</div>
-        <div class="feed" id="feed-charlie"><div class="empty-hint">尚未入群 · 点击下方按钮拉 Charlie 入群并拉取服务器历史</div></div>
+        <div class="card-sub" data-i18n="cardCharlieSub"></div>
+        <div class="notice-box blue" id="notice-charlie"></div>
+        <div class="feed" id="feed-charlie"></div>
         <form class="compose" id="form-charlie">
-          <input class="text-input" id="input-charlie" placeholder="Charlie 入群后可在此发言…">
-          <button class="btn btn-sm btn-primary" id="send-charlie" type="submit">发送</button>
+          <input class="text-input" id="input-charlie" data-i18n-placeholder="inputCharliePlaceholder">
+          <button class="btn btn-sm btn-primary" id="send-charlie" type="submit" data-i18n="btnSend"></button>
         </form>
         <div class="card-foot">
-          <button type="button" class="btn btn-xs btn-primary" id="btn-charlie-join">拉 Charlie 入群（验证隔离）</button>
-          <button type="button" class="btn btn-xs btn-danger hidden" id="btn-charlie-kick">移出群聊</button>
-          <button type="button" class="btn btn-xs hidden" id="btn-charlie-sync">重拉历史核验</button>
+          <button type="button" class="btn btn-xs btn-primary" id="btn-charlie-join" data-i18n="btnCharlieJoin"></button>
+          <button type="button" class="btn btn-xs btn-danger hidden" id="btn-charlie-kick" data-i18n="btnCharlieKick"></button>
+          <button type="button" class="btn btn-xs hidden" id="btn-charlie-sync" data-i18n="btnCharlieSync"></button>
         </div>
       </article>
     </section>
 
     <details class="drawer">
       <summary>
-        <span>🛠️ 开发者视角 · 策略版本、白/黑名单状态与内核原因码审计（点击展开）</span>
-        <span class="chip" id="dev-log-count">0 条记录</span>
+        <span data-i18n="drawerSummary"></span>
+        <span class="chip" id="dev-log-count"></span>
       </summary>
       <div class="drawer-body">
         <div class="dev-row">
@@ -226,9 +273,7 @@ app.innerHTML = `
           <span class="chip mono" id="dev-whitelist">whitelist: []</span>
           <span class="chip mono" id="dev-blacklist">blacklist: []</span>
         </div>
-        <div class="log-list" id="log-list">
-          <div class="empty-hint">暂无审计记录</div>
-        </div>
+        <div class="log-list" id="log-list"></div>
       </div>
     </details>
   </div>
@@ -236,42 +281,106 @@ app.innerHTML = `
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
-function setNarrator(tone: '' | 'ok' | 'warn' | 'err' | 'blue', text: string): void {
+bindLanguageSwitcher(app);
+
+function applyStaticTranslations(): void {
+  const currentLocale = getDemoLocale();
+  document.title = t('pageTitle');
+  const langSelect = app.querySelector<HTMLSelectElement>('select[data-demo-lang-select]');
+  if (langSelect) {
+    langSelect.value = currentLocale;
+    langSelect.setAttribute('aria-label', LANGUAGE_SWITCHER_ARIA[currentLocale]);
+  }
+  app.querySelectorAll<HTMLElement>('[data-i18n]').forEach((el) => {
+    const key = el.dataset.i18n as GroupGuardI18nKey | undefined;
+    if (key) el.textContent = t(key);
+  });
+  app.querySelectorAll<HTMLInputElement>('[data-i18n-placeholder]').forEach((el) => {
+    const key = el.dataset.i18nPlaceholder as GroupGuardI18nKey | undefined;
+    if (key) el.placeholder = t(key);
+  });
+}
+
+function renderNarrator(): void {
   const el = $('narrator-text');
-  el.className = `narrator-text ${tone}`;
-  el.textContent = text;
+  el.className = `narrator-text ${narratorState.tone}`;
+  const params: Record<string, string | number> = { ...(narratorState.params || {}) };
+  if (narratorState.actor) params.actor = actorLabel(narratorState.actor);
+  if (narratorState.reasonCode !== undefined) {
+    params.reason = formatReason(narratorState.reasonCode);
+    params.code = narratorState.reasonCode;
+  }
+  el.textContent = t(narratorState.key, params);
 }
 
-function setError(msg: string): void {
+function setNarrator(
+  tone: NarratorState['tone'],
+  key: GroupGuardI18nKey,
+  opts?: { params?: Record<string, string | number>; actor?: ActorKey; reasonCode?: number },
+): void {
+  narratorState = { tone, key, ...opts };
+  renderNarrator();
+}
+
+function renderError(): void {
   const el = $('error-bar');
-  el.classList.toggle('hidden', !msg);
-  el.textContent = msg;
+  if (!errorState) {
+    el.classList.add('hidden');
+    el.textContent = '';
+    return;
+  }
+  el.classList.remove('hidden');
+  el.textContent = 'raw' in errorState ? errorState.raw : t(errorState.key, errorState.params);
 }
 
-function addLog(tone: LogEntry['tone'], text: string): void {
-  logs.unshift({ time: nowTime(), tone, text });
+function setError(next: ErrorState): void {
+  errorState = next;
+  renderError();
+}
+
+function addLog(
+  tone: LogEntry['tone'],
+  key: GroupGuardI18nKey,
+  opts?: { params?: Record<string, string | number>; reasonCode?: number; fallbackReason?: boolean },
+): void {
+  logs.unshift({ timestamp: Date.now(), tone, key, ...opts });
   if (logs.length > 60) logs.length = 60;
   renderLogs();
 }
 
 function renderLogs(): void {
-  $('dev-log-count').textContent = `${logs.length} 条记录`;
+  $('dev-log-count').textContent = t('devLogCount', { count: logs.length });
   const el = $('log-list');
   if (logs.length === 0) {
-    el.innerHTML = '<div class="empty-hint">暂无审计记录</div>';
+    el.innerHTML = `<div class="empty-hint">${esc(t('devLogEmpty'))}</div>`;
     return;
   }
-  el.innerHTML = logs.map((l) => `<div class="log-row ${l.tone}"><span class="mono" style="color:var(--muted);margin-right:6px">${esc(l.time)}</span>${esc(l.text)}</div>`).join('');
+  el.innerHTML = logs.map((l) => {
+    const params: Record<string, string | number> = { ...(l.params || {}) };
+    if (l.reasonCode !== undefined) {
+      params.code = l.reasonCode;
+      params.reason = formatReason(l.reasonCode);
+    } else if (l.fallbackReason) {
+      params.reason = t('logHistoryBlockedFallback');
+    }
+    const text = t(l.key, params);
+    return `<div class="log-row ${l.tone}"><span class="mono log-time">${esc(formatTime(l.timestamp))}</span>${esc(text)}</div>`;
+  }).join('');
 }
 
 async function apiFetch<T>(path: string, opts: { method?: string; body?: unknown; auth?: boolean } = {}): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    ...demoLangHeaders(),
+  };
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (opts.auth && session) headers.Authorization = `Bearer ${session.sessionToken}`;
+  const payload = opts.body && typeof opts.body === 'object' && !Array.isArray(opts.body)
+    ? { ...(opts.body as Record<string, unknown>), lang: getDemoLocale() }
+    : opts.body;
   const res = await fetch(`${backendBase}${path}`, {
     method: opts.method || 'GET',
     headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    body: payload !== undefined ? JSON.stringify(payload) : undefined,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -280,13 +389,23 @@ async function apiFetch<T>(path: string, opts: { method?: string; body?: unknown
 
 function senderLabel(uid: string): string {
   if (!session) return uid;
-  if (uid === session.alice.uid) return '群主 Alice';
-  if (uid === session.bob.uid) return '老成员 Bob';
-  if (uid === session.charlie.uid) return '新成员 Charlie';
+  if (uid === session.alice.uid) return t('senderAlice');
+  if (uid === session.bob.uid) return t('senderBob');
+  if (uid === session.charlie.uid) return t('senderCharlie');
   return uid;
 }
 
-function pushFeed(actor: 'alice' | 'bob' | 'charlie', msg: FeedMsg): boolean {
+function noticeText(state: NoticeState): string {
+  if (!state.key) return '';
+  const params: Record<string, string | number> = { ...(state.params || {}) };
+  if (state.reasonCode !== undefined) {
+    params.reason = formatReason(state.reasonCode);
+    params.code = state.reasonCode;
+  }
+  return t(state.key, params);
+}
+
+function pushFeed(actor: ActorKey, msg: FeedMsg): boolean {
   const list = feeds[actor];
   const dup = list.some((m) =>
     m.id === msg.id
@@ -304,11 +423,27 @@ function pushFeed(actor: 'alice' | 'bob' | 'charlie', msg: FeedMsg): boolean {
   return true;
 }
 
+function renderBubbleSender(m: FeedMsg): string {
+  if (m.kind === 'failed') {
+    return t('bubbleBlocked', { code: m.reasonCode ?? 0 });
+  }
+  const base = senderLabel(m.fromUid || '');
+  return m.isSelf ? t('senderSelf', { name: base }) : base;
+}
+
+function renderBubbleMeta(m: FeedMsg): string {
+  if (m.metaKind === 'failed') return formatReason(m.reasonCode ?? 0);
+  if (m.metaKind === 'syncVerify') return t('metaHistoryVerify', { seq: m.messageSeq });
+  if (m.metaKind === 'syncOnline') return t('metaOnlineSync', { seq: m.messageSeq });
+  if (m.metaKind === 'liveRecv') return t('metaLiveRecv', { seq: m.messageSeq });
+  return t('metaSent', { seq: m.messageSeq });
+}
+
 function renderFeedHTML(list: FeedMsg[], emptyText: string): string {
-  if (list.length === 0) return `<div class="empty-hint">${emptyText}</div>`;
+  if (list.length === 0) return `<div class="empty-hint">${esc(emptyText)}</div>`;
   return list.map((m) => `
     <div class="bubble ${m.kind}">
-      <div class="bubble-meta">${esc(m.sender)} · ${esc(m.meta)}</div>
+      <div class="bubble-meta">${esc(renderBubbleSender(m))} · ${esc(renderBubbleMeta(m))}</div>
       <div>${esc(m.content)}</div>
     </div>
   `).join('');
@@ -321,17 +456,23 @@ function syncUI(): void {
   const charlieOnline = statuses.charlie === 'connected';
 
   $('top-status').className = aliceOnline ? 'chip ok' : 'chip';
-  $('top-status').textContent = busy ? '准备中…' : aliceOnline ? '演示群已就绪 ●' : '未连接';
+  $('top-status').textContent = busy
+    ? t('topStatusPreparing')
+    : aliceOnline
+      ? t('topStatusReady')
+      : statuses.alice === 'connecting'
+        ? t('topStatusConnecting')
+        : t('topStatusDisconnected');
   $('top-announce').classList.toggle('hidden', !policy.announcementMode);
   $('top-sendban').classList.toggle('hidden', policy.sendBan !== 1);
   $('top-ban').classList.toggle('hidden', policy.channelBan !== 1);
   ($<HTMLButtonElement>('btn-restart')).disabled = busy;
 
-  $('btn-toggle-announce').textContent = policy.announcementMode ? '关闭公告模式（全员可发）' : '开启公告模式（仅群主白名单）';
-  $('btn-toggle-sendban').textContent = policy.sendBan === 1 ? '解除全群禁言' : '全群禁言（SendBan）';
-  $('btn-toggle-ban').textContent = policy.channelBan === 1 ? '解封本群' : '临时封禁本群';
-  $('policy-members').textContent = `群成员 ${policy.members.length} 人`;
-  $('policy-blacklist').textContent = `黑名单 ${policy.blacklist.length} 人`;
+  $('btn-toggle-announce').textContent = policy.announcementMode ? t('btnAnnounceDisable') : t('btnAnnounceEnable');
+  $('btn-toggle-sendban').textContent = policy.sendBan === 1 ? t('btnSendBanDisable') : t('btnSendBanEnable');
+  $('btn-toggle-ban').textContent = policy.channelBan === 1 ? t('btnChannelBanDisable') : t('btnChannelBanEnable');
+  $('policy-members').textContent = t('policyMembers', { count: policy.members.length });
+  $('policy-blacklist').textContent = t('policyBlacklist', { count: policy.blacklist.length });
   $('policy-blacklist').className = policy.blacklist.length > 0 ? 'chip err' : 'chip';
 
   $('q-secret').classList.toggle('done', done.secret);
@@ -342,12 +483,17 @@ function syncUI(): void {
   // Alice card
   $('card-alice').className = `member-card ${policy.channelBan === 1 || policy.sendBan === 1 ? 'blocked' : aliceOnline ? 'online' : ''}`;
   $('status-alice').className = aliceOnline ? 'chip ok' : 'chip';
-  $('status-alice').textContent = aliceOnline ? '在线 ●' : '离线';
+  $('status-alice').textContent = aliceOnline
+    ? t('statusOnline')
+    : statuses.alice === 'connecting'
+      ? t('statusConnecting')
+      : t('statusOffline');
   const na = $('notice-alice');
-  na.className = notices.alice.text ? `notice-box ${notices.alice.tone}` : 'notice-box hidden';
-  na.textContent = notices.alice.text;
+  const naText = noticeText(notices.alice);
+  na.className = naText ? `notice-box ${notices.alice.tone}` : 'notice-box hidden';
+  na.textContent = naText;
   const fa = $('feed-alice');
-  fa.innerHTML = renderFeedHTML(feeds.alice, '点上方 ① 先发两条入群前机密消息试试');
+  fa.innerHTML = renderFeedHTML(feeds.alice, t('feedAliceEmpty'));
   fa.scrollTop = fa.scrollHeight;
   ($<HTMLInputElement>('input-alice')).disabled = !aliceOnline;
   ($<HTMLButtonElement>('send-alice')).disabled = !aliceOnline;
@@ -355,16 +501,23 @@ function syncUI(): void {
   // Bob card
   $('card-bob').className = `member-card ${bobBlacklisted || policy.sendBan === 1 || policy.channelBan === 1 ? 'blocked' : bobOnline ? 'online' : ''}`;
   $('status-bob').className = bobBlacklisted ? 'chip err' : bobOnline ? 'chip ok' : 'chip warn';
-  $('status-bob').textContent = bobBlacklisted ? '已被拉黑' : bobOnline ? '在线 ●' : '已离线';
+  $('status-bob').textContent = bobBlacklisted
+    ? t('statusBlacklisted')
+    : bobOnline
+      ? t('statusOnline')
+      : statuses.bob === 'connecting'
+        ? t('statusConnecting')
+        : t('statusOffline');
   $('btn-bob-offline').classList.toggle('hidden', !bobOnline);
   $('btn-bob-online').classList.toggle('hidden', bobOnline);
-  $('btn-bob-blacklist').textContent = bobBlacklisted ? '解除 Bob 拉黑' : '拉黑 Bob';
+  $('btn-bob-blacklist').textContent = bobBlacklisted ? t('btnBobUnblacklist') : t('btnBobBlacklist');
   $('btn-bob-blacklist').className = bobBlacklisted ? 'btn btn-xs btn-primary' : 'btn btn-xs btn-danger';
   const nb = $('notice-bob');
-  nb.className = notices.bob.text ? `notice-box ${notices.bob.tone}` : 'notice-box hidden';
-  nb.textContent = notices.bob.text;
+  const nbText = noticeText(notices.bob);
+  nb.className = nbText ? `notice-box ${notices.bob.tone}` : 'notice-box hidden';
+  nb.textContent = nbText;
   const fb = $('feed-bob');
-  fb.innerHTML = renderFeedHTML(feeds.bob, '当前视角暂无可见消息');
+  fb.innerHTML = renderFeedHTML(feeds.bob, t('feedBobEmpty'));
   fb.scrollTop = fb.scrollHeight;
   ($<HTMLInputElement>('input-bob')).disabled = !bobOnline;
   ($<HTMLButtonElement>('send-bob')).disabled = !bobOnline;
@@ -372,35 +525,53 @@ function syncUI(): void {
   // Charlie card
   $('card-charlie').className = `member-card ${!policy.charlieJoined ? 'pending' : charlieOnline ? 'online' : ''}`;
   $('status-charlie').className = !policy.charlieJoined ? 'chip blue' : charlieOnline ? 'chip ok' : 'chip warn';
-  $('status-charlie').textContent = !policy.charlieJoined ? '未入群' : charlieOnline ? '已入群 ●' : '已离线';
+  $('status-charlie').textContent = !policy.charlieJoined
+    ? t('statusNotJoined')
+    : charlieOnline
+      ? t('statusJoinedOnline')
+      : statuses.charlie === 'connecting'
+        ? t('statusConnecting')
+        : t('statusOffline');
   $('btn-charlie-offline').classList.toggle('hidden', !policy.charlieJoined || !charlieOnline);
   $('btn-charlie-online').classList.toggle('hidden', !policy.charlieJoined || charlieOnline);
   $('btn-charlie-join').classList.toggle('hidden', policy.charlieJoined);
   $('btn-charlie-kick').classList.toggle('hidden', !policy.charlieJoined);
   $('btn-charlie-sync').classList.toggle('hidden', !policy.charlieJoined);
   const nc = $('notice-charlie');
-  nc.className = notices.charlie.text ? `notice-box ${notices.charlie.tone}` : 'notice-box hidden';
-  nc.textContent = notices.charlie.text;
+  const ncText = noticeText(notices.charlie);
+  nc.className = ncText ? `notice-box ${notices.charlie.tone}` : 'notice-box hidden';
+  nc.textContent = ncText;
   const fc = $('feed-charlie');
   fc.innerHTML = renderFeedHTML(
     feeds.charlie,
-    policy.charlieJoined
-      ? '已入群！服务器返回 0 条历史（入群前机密已被 JoinSeq 水位完全隔离）'
-      : '尚未入群 · 点击下方按钮拉 Charlie 入群并拉取服务器历史',
+    policy.charlieJoined ? t('feedCharlieEmptyJoined') : t('feedCharlieEmptyPending'),
   );
   fc.scrollTop = fc.scrollHeight;
   ($<HTMLInputElement>('input-charlie')).disabled = !charlieOnline;
   ($<HTMLButtonElement>('send-charlie')).disabled = !charlieOnline;
 
   if (session) {
-    $('dev-channel').textContent = `Channel: ${session.channelId}`;
-    $('dev-sendban-ver').textContent = `send_ban_version: ${policy.sendBanVersion}`;
-    $('dev-whitelist').textContent = `whitelist: [${policy.whitelist.map(senderLabel).join(', ')}]`;
-    $('dev-blacklist').textContent = `blacklist: [${policy.blacklist.map(senderLabel).join(', ')}]`;
+    $('dev-channel').textContent = t('devChannel', { channelId: session.channelId });
+    $('dev-sendban-ver').textContent = t('devSendBanVer', { version: policy.sendBanVersion });
+    $('dev-whitelist').textContent = t('devWhitelist', { list: policy.whitelist.map(senderLabel).join(', ') });
+    $('dev-blacklist').textContent = t('devBlacklist', { list: policy.blacklist.map(senderLabel).join(', ') });
+  } else {
+    $('dev-channel').textContent = t('devChannel', { channelId: '-' });
+    $('dev-sendban-ver').textContent = t('devSendBanVer', { version: policy.sendBanVersion });
+    $('dev-whitelist').textContent = t('devWhitelist', { list: '' });
+    $('dev-blacklist').textContent = t('devBlacklist', { list: '' });
   }
 }
 
-async function syncMemberHistory(actor: 'alice' | 'bob' | 'charlie', replace = false): Promise<{ count: number; added: number; blocked: boolean }> {
+function renderAll(): void {
+  applyStaticTranslations();
+  renderNarrator();
+  renderError();
+  renderLogs();
+  syncUI();
+}
+
+async function syncMemberHistory(actor: ActorKey, replace = false): Promise<{ count: number; added: number; blocked: boolean }> {
   if (!session) return { count: 0, added: 0, blocked: false };
   const res = await apiFetch<{
     blocked: boolean;
@@ -409,7 +580,11 @@ async function syncMemberHistory(actor: 'alice' | 'bob' | 'charlie', replace = f
     messages: Array<{ messageId: string; messageSeq: number; clientMsgNo: string; fromUid: string; content: string }>;
   }>(`/groupguarddemo/api/sessions/${session.sessionId}/history?actor=${actor}`, { auth: true });
   if (res.blocked) {
-    addLog('warn', `[${actor}] /channel/messagesync 被拒：${res.reason || '无权限'}`);
+    if (res.reason) {
+      addLog('warn', 'logHistoryBlocked', { params: { actor, reason: res.reason } });
+    } else {
+      addLog('warn', 'logHistoryBlocked', { params: { actor }, fallbackReason: true });
+    }
     return { count: 0, added: 0, blocked: true };
   }
   const actorUid = session[actor].uid;
@@ -424,18 +599,19 @@ async function syncMemberHistory(actor: 'alice' | 'bob' | 'charlie', replace = f
       clientMsgNo: m.clientMsgNo,
       messageSeq: m.messageSeq,
       kind: m.fromUid === actorUid ? 'own' : 'peer',
-      sender: senderLabel(m.fromUid),
+      fromUid: m.fromUid,
+      isSelf: false,
+      metaKind: replace ? 'syncVerify' : 'syncOnline',
       content: m.content,
-      meta: replace ? `历史核验 #${m.messageSeq}` : `上线补齐 #${m.messageSeq}`,
     });
     if (inserted) added += 1;
   }
-  addLog('ok', `[${actor}] /channel/messagesync 返回 ${res.count} 条可见消息`);
+  addLog('ok', 'logHistorySynced', { params: { actor, count: res.count } });
   syncUI();
   return { count: res.count, added, blocked: false };
 }
 
-async function connectActor(actor: 'alice' | 'bob' | 'charlie', syncAfter = false): Promise<void> {
+async function connectActor(actor: ActorKey, syncAfter = false): Promise<void> {
   if (!session) return;
   const info = session[actor];
   clients[actor]?.close();
@@ -458,9 +634,10 @@ async function connectActor(actor: 'alice' | 'bob' | 'charlie', syncAfter = fals
         clientMsgNo: frame.clientMsgNo,
         messageSeq: frame.messageSeq,
         kind: frame.fromUid === info.uid ? 'own' : 'peer',
-        sender: senderLabel(frame.fromUid),
+        fromUid: frame.fromUid,
+        isSelf: false,
+        metaKind: 'liveRecv',
         content: text,
-        meta: `实时收到 #${frame.messageSeq}`,
       });
       syncUI();
     },
@@ -469,7 +646,10 @@ async function connectActor(actor: 'alice' | 'bob' | 'charlie', syncAfter = fals
   await client.connect();
   if (syncAfter) {
     const res = await syncMemberHistory(actor, false);
-    setNarrator('ok', `✅ ${info.label} 重新上线，已按个人可见性水位自动同步 ${res.added} 条离线消息（可见总数 ${res.count} 条）。`);
+    setNarrator('ok', 'narratorOnlineSynced', {
+      actor,
+      params: { added: res.added, count: res.count },
+    });
   }
 }
 
@@ -477,12 +657,12 @@ function disconnectActor(actor: 'bob' | 'charlie'): void {
   clients[actor]?.close();
   clients[actor] = null;
   statuses[actor] = 'disconnected';
-  notices[actor] = { tone: '', text: '已模拟断网离线。发消息或清空记录后点「上线同步」验证历史补齐与水位隔离！' };
-  setNarrator('warn', `🌙 ${actor === 'bob' ? 'Bob' : 'Charlie'} 已离线，点击卡片右上角「上线同步」可自动补齐离线消息。`);
+  notices[actor] = { tone: '', key: 'noticeOffline' };
+  setNarrator('warn', 'narratorOffline', { actor });
   syncUI();
 }
 
-async function sendAs(actor: 'alice' | 'bob' | 'charlie', overrideText?: string): Promise<boolean> {
+async function sendAs(actor: ActorKey, overrideText?: string): Promise<boolean> {
   if (!session) return false;
   const client = clients[actor];
   if (!client || statuses[actor] !== 'connected') return false;
@@ -490,7 +670,7 @@ async function sendAs(actor: 'alice' | 'bob' | 'charlie', overrideText?: string)
   const text = (overrideText ?? input.value).trim();
   if (!text) return false;
   if (overrideText === undefined) input.value = '';
-  setError('');
+  setError(null);
 
   const ack = await client.send(session.channelId, 2, text);
   if (ack.accepted) {
@@ -500,12 +680,13 @@ async function sendAs(actor: 'alice' | 'bob' | 'charlie', overrideText?: string)
       clientMsgNo: ack.clientMsgNo,
       messageSeq: ack.messageSeq,
       kind: 'own',
-      sender: `${senderLabel(session[actor].uid)}（我）`,
+      fromUid: session[actor].uid,
+      isSelf: true,
+      metaKind: 'sent',
       content: text,
-      meta: `已发送 #${ack.messageSeq}`,
     });
-    notices[actor] = { tone: '', text: '' };
-    addLog('ok', `[${actor}] SEND 成功 #${ack.messageSeq}`);
+    notices[actor] = { tone: '' };
+    addLog('ok', 'logSendOk', { params: { actor, seq: ack.messageSeq } });
     syncUI();
     return true;
   }
@@ -515,13 +696,13 @@ async function sendAs(actor: 'alice' | 'bob' | 'charlie', overrideText?: string)
     clientMsgNo: ack.clientMsgNo,
     messageSeq: Number.MAX_SAFE_INTEGER,
     kind: 'failed',
-    sender: `发送被拦截 · code=${ack.reasonCode}`,
+    metaKind: 'failed',
+    reasonCode: ack.reasonCode,
     content: text,
-    meta: ack.reasonName,
   });
-  notices[actor] = { tone: 'err', text: `🚫 内核已拒绝发送：${ack.reasonName}（code=${ack.reasonCode}）` };
-  addLog('err', `[${actor}] SEND 被拒绝：code=${ack.reasonCode} (${ack.reasonName})`);
-  setNarrator('err', `🚫 ${session[actor].label} 发言被 WuKongIM 内核实时拦截：${ack.reasonName}（code=${ack.reasonCode}）！`);
+  notices[actor] = { tone: 'err', key: 'noticeSendRejected', reasonCode: ack.reasonCode };
+  addLog('err', 'logSendRejected', { params: { actor }, reasonCode: ack.reasonCode });
+  setNarrator('err', 'narratorSendRejected', { actor, reasonCode: ack.reasonCode });
   syncUI();
   return false;
 }
@@ -537,12 +718,14 @@ async function joinCharlie(): Promise<void> {
   await connectActor('charlie', false);
   const hist = await syncMemberHistory('charlie', true);
   done.join = true;
+  const secretCount = feeds.alice.length;
   notices.charlie = {
     tone: 'blue',
-    text: `🔒 JoinSeq 隔离生效！Charlie 刚入群并拉取服务器历史，返回 ${hist.count} 条（入群前老成员聊的 ${feeds.alice.length} 条机密完全不可见）！`,
+    key: 'noticeCharlieJoined',
+    params: { histCount: hist.count, secretCount },
   };
-  addLog('ok', `POST /channel/subscriber_add (charlie) -> JoinSeq 水位生效，历史返回 ${hist.count} 条`);
-  setNarrator('blue', `🎉 Charlie 已入群！虽然群里之前有 ${feeds.alice.length} 条消息，但内核 JoinSeq 水位严格保护了隐私：Charlie 看到 0 条旧记录，从现在起的新消息才会收到！`);
+  addLog('ok', 'logMemberAdd', { params: { count: hist.count } });
+  setNarrator('blue', 'narratorCharlieJoined', { params: { secretCount } });
   syncUI();
 }
 
@@ -554,9 +737,9 @@ async function kickCharlie(): Promise<void> {
     body: { actor: 'charlie', action: 'remove' },
   });
   policy = res.status;
-  notices.charlie = { tone: 'err', text: 'Charlie 已被移出群聊！现在尝试发消息会被拦截（ReasonSubscriberNotExist=3）。' };
-  addLog('warn', 'POST /channel/subscriber_remove (charlie)');
-  setNarrator('warn', '🚪 Charlie 已被移出群聊，不再接收后续新消息且无法发言。');
+  notices.charlie = { tone: 'err', key: 'noticeCharlieKicked' };
+  addLog('warn', 'logMemberRemove');
+  setNarrator('warn', 'narratorCharlieKicked');
   syncUI();
 }
 
@@ -570,13 +753,8 @@ async function toggleAnnouncement(): Promise<void> {
   });
   policy = res.status;
   done.announce = true;
-  addLog(next ? 'warn' : 'ok', next ? 'POST /channel/whitelist_add (alice) -> 开启公告模式' : 'POST /channel/whitelist_remove_all -> 关闭公告模式');
-  setNarrator(
-    next ? 'warn' : 'ok',
-    next
-      ? '📢 已开启公告模式（仅群主 Alice 在白名单中）！现在让 Bob 发消息会被拦截（code=13），但群主 Alice 依然可以发公告！'
-      : '🔊 已关闭公告模式，所有正常群成员恢复自由发言。',
-  );
+  addLog(next ? 'warn' : 'ok', next ? 'logAnnounceOn' : 'logAnnounceOff');
+  setNarrator(next ? 'warn' : 'ok', next ? 'narratorAnnounceOn' : 'narratorAnnounceOff');
   syncUI();
 }
 
@@ -589,13 +767,8 @@ async function toggleSendBan(): Promise<void> {
     body: { sendBan: next },
   });
   policy = res.status;
-  addLog(next === 1 ? 'err' : 'ok', `POST /channel/send_ban -> send_ban=${next} (v=${policy.sendBanVersion})`);
-  setNarrator(
-    next === 1 ? 'err' : 'ok',
-    next === 1
-      ? '🔇 已开启全群禁言（Channel Send Ban）！现在连群主 Alice 在内全员发言都会返回 code=25（ReasonSendBan）。'
-      : '🔊 已解除全群禁言！',
-  );
+  addLog(next === 1 ? 'err' : 'ok', 'logSendBan', { params: { sendBan: next, version: policy.sendBanVersion } });
+  setNarrator(next === 1 ? 'err' : 'ok', next === 1 ? 'narratorSendBanOn' : 'narratorSendBanOff');
   syncUI();
 }
 
@@ -608,13 +781,8 @@ async function toggleChannelBan(): Promise<void> {
     body: { ban: next },
   });
   policy = res.status;
-  addLog(next === 1 ? 'err' : 'ok', `POST /channel/info -> ban=${next}`);
-  setNarrator(
-    next === 1 ? 'err' : 'ok',
-    next === 1
-      ? '⛔ 本群已被临时封禁（ban=1）！所有人发言立即返回 code=19（ReasonBan）。'
-      : '✅ 已解封本群，恢复正常通信。',
-  );
+  addLog(next === 1 ? 'err' : 'ok', 'logChannelBan', { params: { ban: next } });
+  setNarrator(next === 1 ? 'err' : 'ok', next === 1 ? 'narratorChannelBanOn' : 'narratorChannelBanOff');
   syncUI();
 }
 
@@ -629,16 +797,9 @@ async function toggleBobBlacklist(): Promise<void> {
   });
   policy = res.status;
   done.blacklist = true;
-  notices.bob = next
-    ? { tone: 'err', text: '🚫 Bob 已被加入本群黑名单！现在尝试发言会立即被拒（ReasonInBlacklist=4）。' }
-    : { tone: '', text: '' };
-  addLog(next ? 'err' : 'ok', next ? 'POST /channel/blacklist_add (bob)' : 'POST /channel/blacklist_remove (bob)');
-  setNarrator(
-    next ? 'err' : 'ok',
-    next
-      ? '🚫 已将 Bob 加入群黑名单！Bob 发消息会被立即拒绝（code=4），其他成员不受影响。'
-      : '✅ 已将 Bob 移出群黑名单，Bob 立即恢复正常发言。',
-  );
+  notices.bob = next ? { tone: 'err', key: 'noticeBobBlacklisted' } : { tone: '' };
+  addLog(next ? 'err' : 'ok', next ? 'logBlacklistAdd' : 'logBlacklistRemove');
+  setNarrator(next ? 'err' : 'ok', next ? 'narratorBobBlacklisted' : 'narratorBobUnblacklisted');
   syncUI();
 }
 
@@ -650,12 +811,9 @@ async function clearBobHistory(): Promise<void> {
     body: { actor: 'bob' },
   });
   const hist = await syncMemberHistory('bob', true);
-  notices.bob = {
-    tone: 'blue',
-    text: `🧹 已调用 /conversations/delete 推进 DeletedToSeq 水位！重新向服务器拉取历史仅返回 ${hist.count} 条，旧消息绝不会幽灵复活（Alice 仍保留完整记录）。`,
-  };
-  addLog('ok', `POST /conversations/delete (bob) -> DeletedToSeq 推进，重拉历史返回 ${hist.count} 条`);
-  setNarrator('blue', '🧹 Bob 已清空本群会话记录！刷新/重连后服务器严格按 DeletedToSeq 水位过滤，已删消息不会复活，且不影响 Alice 的历史！');
+  notices.bob = { tone: 'blue', key: 'noticeBobCleared', params: { count: hist.count } };
+  addLog('ok', 'logClearHistory', { params: { count: hist.count } });
+  setNarrator('blue', 'narratorBobCleared');
   syncUI();
 }
 
@@ -669,7 +827,7 @@ function teardown(): void {
 
 async function startDemo(): Promise<void> {
   busy = true;
-  setError('');
+  setError(null);
   teardown();
   if (session) {
     void apiFetch(`/groupguarddemo/api/sessions/${session.sessionId}`, { method: 'DELETE', auth: true }).catch(() => {});
@@ -678,15 +836,16 @@ async function startDemo(): Promise<void> {
   feeds.alice = [];
   feeds.bob = [];
   feeds.charlie = [];
-  notices.alice = { tone: '', text: '' };
-  notices.bob = { tone: '', text: '' };
-  notices.charlie = { tone: 'blue', text: 'Charlie 目前尚未入群。先让左边两人聊几句，再拉 Charlie 入群，验证他绝对看不到入群前的历史！' };
+  notices.alice = { tone: '' };
+  notices.bob = { tone: '' };
+  notices.charlie = { tone: 'blue', key: 'noticeCharliePending' };
   logs = [];
   done.secret = false;
   done.join = false;
   done.announce = false;
   done.blacklist = false;
-  setNarrator('', '正在创建演示群聊并接入群主 Alice 与老成员 Bob…');
+  setNarrator('', 'narratorInit');
+  renderLogs();
   syncUI();
 
   try {
@@ -694,15 +853,28 @@ async function startDemo(): Promise<void> {
     policy = await apiFetch<PolicyStatus>(`/groupguarddemo/api/sessions/${session.sessionId}/status`, { auth: true });
     await connectActor('alice');
     await connectActor('bob');
-    setNarrator('', '👇 群主 Alice 与老成员 Bob 已在群内，新人 Charlie 尚未入群。依次点 ①→②→③→④ 体验历史隔离、公告白名单与拉黑管控：');
+    setNarrator('', 'narratorReady');
   } catch (err) {
-    setError(`启动失败：${err instanceof Error ? err.message : String(err)}`);
-    setNarrator('err', '连接演示服务失败，请点击右上角「重新开始」重试。');
+    setError({ key: 'errStartFailed', params: { detail: err instanceof Error ? err.message : String(err) } });
+    setNarrator('err', 'narratorStartError');
   } finally {
     busy = false;
     syncUI();
   }
 }
+
+onDemoLocaleChange(() => {
+  renderAll();
+  if (session) {
+    // Sync session.lang on the backend without dropping active WebSockets or resetting session state.
+    void apiFetch<PolicyStatus>(`/groupguarddemo/api/sessions/${session.sessionId}/status`, { auth: true })
+      .then((nextPolicy) => {
+        policy = nextPolicy;
+        syncUI();
+      })
+      .catch(() => {});
+  }
+});
 
 // Bind static DOM listeners ONCE.
 $('btn-restart').onclick = () => void startDemo();
@@ -727,30 +899,31 @@ $('btn-charlie-offline').onclick = () => disconnectActor('charlie');
 $('btn-charlie-online').onclick = () => void connectActor('charlie', true);
 
 $('q-secret').onclick = async () => {
-  await sendAs('alice', '【入群前机密 #1】本季度核心架构与薪资评审方案');
-  await sendAs('bob', '【入群前机密 #2】收到，新人入群前我们先把预算定下来');
+  await sendAs('alice', t('sampleSecret1'));
+  await sendAs('bob', t('sampleSecret2'));
   done.secret = true;
-  setNarrator('ok', '🔒 老成员已发送 2 条入群前机密！现在点 ② 拉新人 Charlie 入群，看看他能不能看到这两条！');
+  setNarrator('ok', 'narratorSecretDone');
   syncUI();
 };
 $('q-join').onclick = async () => {
   if (!policy.charlieJoined) {
     await joinCharlie();
-    await sendAs('alice', '欢迎新同学 Charlie 入群！（这条入群后的消息 Charlie 可以看到）');
+    await sendAs('alice', t('sampleWelcomeCharlie'));
   } else {
-    await sendAs('alice', `入群后的新通知 (${nowTime()})`);
+    await sendAs('alice', t('samplePostJoinNotice', { time: formatTime(Date.now()) }));
   }
 };
 $('q-announce').onclick = async () => {
   if (!policy.announcementMode) await toggleAnnouncement();
-  await sendAs('bob', '测试普通成员在公告模式下发言');
-  await sendAs('alice', '【群主公告】只有白名单里的群主可以发言！');
+  await sendAs('bob', t('sampleBobAnnounceTest'));
+  await sendAs('alice', t('sampleAliceAnnouncement'));
 };
 $('q-blacklist').onclick = async () => {
   if (session && !policy.blacklist.includes(session.bob.uid)) {
     await toggleBobBlacklist();
   }
-  await sendAs('bob', '已被拉黑，尝试发一条消息验证拦截');
+  await sendAs('bob', t('sampleBobBlacklistTest'));
 };
 
+renderAll();
 void startDemo();

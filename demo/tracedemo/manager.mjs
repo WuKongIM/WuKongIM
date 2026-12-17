@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { normalizeLocale, t } from './i18n.mjs';
 
 const IDLE_TTL_MS = 30 * 60 * 1000;
 const REAP_INTERVAL_MS = 60 * 1000;
@@ -81,11 +82,11 @@ export class TraceXRayManager {
     }
   }
 
-  async discoverWsUrl(uid) {
+  async discoverWsUrl(uid, lang = 'en') {
     if (this.wsUrl) return this.wsUrl;
     const route = await this.apiJSON(`/route?uid=${encodeURIComponent(uid)}`);
     const raw = String(route.ws_addr || '');
-    if (!raw) throw new Error('WuKongIM /route 未返回 ws_addr');
+    if (!raw) throw new Error(t(lang, 'errRouteMissingWsAddr'));
     return raw.startsWith('ws://') || raw.startsWith('wss://') ? raw : `ws://${raw}`;
   }
 
@@ -102,25 +103,25 @@ export class TraceXRayManager {
     });
   }
 
-  async fetchClusterSafe() {
+  async fetchClusterSafe(lang = 'en') {
     try {
       const data = await this.apiJSON('/debug/cluster', { timeoutMs: 3000 });
       return { available: true, ...data };
     } catch (err) {
-      return { available: false, error: err?.message || 'debug_cluster_unavailable', slots: [] };
+      return { available: false, error: err?.message || t(lang, 'errClusterUnavailable'), slots: [] };
     }
   }
 
-  async fetchTopSafe() {
+  async fetchTopSafe(lang = 'en') {
     try {
       const data = await this.apiJSON('/top/v1/snapshot?view=all&window=2s', { timeoutMs: 3000 });
       return { available: true, ...data };
     } catch (err) {
-      return { available: false, warmingUp: err?.status === 503, error: err?.message || 'top_unavailable' };
+      return { available: false, warmingUp: err?.status === 503, error: err?.message || t(lang, 'errTopUnavailable') };
     }
   }
 
-  async fetchTraceWithRetry(traceId, expectEvents = true) {
+  async fetchTraceWithRetry(traceId, expectEvents = true, lang = 'en') {
     let latest = null;
     const attempts = expectEvents ? 6 : 2;
     for (let i = 0; i < attempts; i++) {
@@ -131,35 +132,36 @@ export class TraceXRayManager {
         }
       } catch (err) {
         if (err?.status === 404) {
-          return { available: false, status: 'unavailable', events: [], error: 'WuKongIM 未开启 observability.debug_api_enable' };
+          return { available: false, status: 'unavailable', events: [], error: t(lang, 'errDebugApiDisabled') };
         }
-        latest = { available: false, status: 'error', events: [], error: err?.message || 'trace_query_failed' };
+        latest = { available: false, status: 'error', events: [], error: err?.message || t(lang, 'errTraceQueryFailed') };
       }
       await pause(60);
     }
     return { available: true, ...(latest || { status: 'not_found', events: [] }) };
   }
 
-  async createSession() {
+  async createSession(lang = 'en') {
     this.reapExpired();
     if (this.sessions.size >= MAX_SESSIONS) {
       const oldest = [...this.sessions.values()].sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
       if (oldest) this.sessions.delete(oldest.id);
     }
 
+    const sessionLang = normalizeLocale(lang) || 'en';
     const id = randomId(5);
     const sessionToken = randomId(16);
     const channelId = `trace-grp-${id}`;
     const alice = {
       uid: `trace-alice-${id}`,
-      label: '发送方 Alice',
+      label: t(sessionLang, 'aliceLabel'),
       deviceId: `trace-dev-alice-${id}`,
       deviceFlag: 1,
       token: `tok-trace-alice-${randomId(10)}`,
     };
     const bob = {
       uid: `trace-bob-${id}`,
-      label: '接收方 Bob',
+      label: t(sessionLang, 'bobLabel'),
       deviceId: `trace-dev-bob-${id}`,
       deviceFlag: 1,
       token: `tok-trace-bob-${randomId(10)}`,
@@ -176,15 +178,16 @@ export class TraceXRayManager {
     });
 
     const [wsUrl, routeBatch, cluster, top] = await Promise.all([
-      this.discoverWsUrl(bob.uid),
+      this.discoverWsUrl(bob.uid, sessionLang),
       this.apiJSON('/route/batch', { method: 'POST', body: [alice.uid, bob.uid] }),
-      this.fetchClusterSafe(),
-      this.fetchTopSafe(),
+      this.fetchClusterSafe(sessionLang),
+      this.fetchTopSafe(sessionLang),
     ]);
 
     const session = {
       id,
       sessionToken,
+      lang: sessionLang,
       wsUrl,
       channelId,
       channelType: 2,
@@ -212,17 +215,23 @@ export class TraceXRayManager {
     };
   }
 
-  getAuthorizedSession(sessionId, sessionToken) {
+  getAuthorizedSession(sessionId, sessionToken, { lang = 'en', explicitLang = null } = {}) {
+    const reqLang = explicitLang || normalizeLocale(lang) || 'en';
     const s = this.sessions.get(sessionId);
     if (!s) {
-      const err = new Error('演示会话不存在或已过期，请点击「新建会话」重新开始');
+      const err = new Error(t(reqLang, 'errSessionNotFound'));
       err.status = 404;
       throw err;
     }
     if (!safeEqual(s.sessionToken, sessionToken)) {
-      const err = new Error('会话凭据无效');
+      const err = new Error(t(explicitLang || normalizeLocale(lang) || s.lang || 'en', 'errInvalidToken'));
       err.status = 401;
       throw err;
+    }
+    if (explicitLang) {
+      s.lang = explicitLang;
+      s.alice.label = t(s.lang, 'aliceLabel');
+      s.bob.label = t(s.lang, 'bobLabel');
     }
     s.lastUsedAt = Date.now();
     return s;
@@ -245,15 +254,16 @@ export class TraceXRayManager {
     return changed;
   }
 
-  async sendTracedMessage(sessionId, token, { content = 'Hello WuKongIM X-Ray', mode = 'normal' } = {}) {
-    const s = this.getAuthorizedSession(sessionId, token);
-    const cleanText = String(content || 'Hello WuKongIM X-Ray').slice(0, 240);
+  async sendTracedMessage(sessionId, token, { content, mode = 'normal', lang = 'en', explicitLang = null } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, { lang, explicitLang });
+    const activeLang = s.lang || normalizeLocale(lang) || 'en';
+    const cleanText = String(content || t(activeLang, 'defaultSampleMessage')).slice(0, 240);
     const traceId = generateTraceId();
     const clientMsgNo = `xray-${randomId(6)}`;
     s.allowedTraceIds.add(traceId);
     s.allowedClientMsgNos.add(clientMsgNo);
 
-    const beforeCluster = await this.fetchClusterSafe();
+    const beforeCluster = await this.fetchClusterSafe(activeLang);
     let blockedSetup = false;
 
     try {
@@ -283,9 +293,9 @@ export class TraceXRayManager {
       const accepted = reason === 1;
 
       const [trace, afterCluster, top] = await Promise.all([
-        this.fetchTraceWithRetry(traceId, accepted),
-        this.fetchClusterSafe(),
-        this.fetchTopSafe(),
+        this.fetchTraceWithRetry(traceId, accepted, activeLang),
+        this.fetchClusterSafe(activeLang),
+        this.fetchTopSafe(activeLang),
       ]);
 
       if (trace.channel_key) {
@@ -318,17 +328,19 @@ export class TraceXRayManager {
     }
   }
 
-  async sendBurstTraced(sessionId, token, { count = 5, prefix = '批量 Group-Commit 压测消息' } = {}) {
-    const s = this.getAuthorizedSession(sessionId, token);
+  async sendBurstTraced(sessionId, token, { count = 5, prefix, lang = 'en', explicitLang = null } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, { lang, explicitLang });
+    const activeLang = s.lang || normalizeLocale(lang) || 'en';
+    const effectivePrefix = String(prefix || t(activeLang, 'defaultBurstPrefix'));
     const n = Math.min(8, Math.max(2, Number(count || 5)));
-    const beforeCluster = await this.fetchClusterSafe();
+    const beforeCluster = await this.fetchClusterSafe(activeLang);
 
     const items = Array.from({ length: n }, (_, idx) => {
       const traceId = generateTraceId();
       const clientMsgNo = `xray-burst-${randomId(5)}-${idx + 1}`;
       s.allowedTraceIds.add(traceId);
       s.allowedClientMsgNos.add(clientMsgNo);
-      return { idx: idx + 1, traceId, clientMsgNo, text: `${prefix} #${idx + 1}` };
+      return { idx: idx + 1, traceId, clientMsgNo, text: `${effectivePrefix} #${idx + 1}` };
     });
 
     const t0 = performance.now();
@@ -358,8 +370,8 @@ export class TraceXRayManager {
     );
     const totalMs = Math.round((performance.now() - t0) * 100) / 100;
 
-    const traces = await Promise.all(sendResults.map((r) => this.fetchTraceWithRetry(r.traceId, r.reason === 1)));
-    const [afterCluster, top] = await Promise.all([this.fetchClusterSafe(), this.fetchTopSafe()]);
+    const traces = await Promise.all(sendResults.map((r) => this.fetchTraceWithRetry(r.traceId, r.reason === 1, activeLang)));
+    const [afterCluster, top] = await Promise.all([this.fetchClusterSafe(activeLang), this.fetchTopSafe(activeLang)]);
 
     const combined = sendResults.map((r, i) => {
       if (traces[i]?.channel_key) s.knownChannelKey = String(traces[i].channel_key);
@@ -394,15 +406,16 @@ export class TraceXRayManager {
     };
   }
 
-  async lookupMessage(sessionId, token, { clientMsgNo = '', channelKey = '', messageSeq = 0 } = {}) {
-    const s = this.getAuthorizedSession(sessionId, token);
+  async lookupMessage(sessionId, token, { clientMsgNo = '', channelKey = '', messageSeq = 0, lang = 'en', explicitLang = null } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, { lang, explicitLang });
+    const activeLang = s.lang || normalizeLocale(lang) || 'en';
     const cmn = String(clientMsgNo || '').trim();
     const ck = String(channelKey || '').trim();
     const seq = Number(messageSeq || 0);
 
     if (cmn) {
       if (!s.allowedClientMsgNos.has(cmn)) {
-        const err = new Error('仅支持反查当前演示会话发出的 client_msg_no');
+        const err = new Error(t(activeLang, 'errLookupForeignClientMsgNo'));
         err.status = 403;
         throw err;
       }
@@ -412,7 +425,7 @@ export class TraceXRayManager {
 
     if (ck && seq > 0) {
       if (!s.knownChannelKey || ck !== s.knownChannelKey) {
-        const err = new Error('仅支持反查当前演示会话的 channel_key');
+        const err = new Error(t(activeLang, 'errLookupForeignChannelKey'));
         err.status = 403;
         throw err;
       }
@@ -420,17 +433,18 @@ export class TraceXRayManager {
       return { selector: `channel_key=${ck}&message_seq=${seq}`, result: res };
     }
 
-    const err = new Error('请提供 client_msg_no 或 (channel_key + message_seq)');
+    const err = new Error(t(activeLang, 'errLookupMissingSelector'));
     err.status = 400;
     throw err;
   }
 
-  async telemetry(sessionId, token) {
-    const s = this.getAuthorizedSession(sessionId, token);
+  async telemetry(sessionId, token, { lang = 'en', explicitLang = null } = {}) {
+    const s = this.getAuthorizedSession(sessionId, token, { lang, explicitLang });
+    const activeLang = s.lang || normalizeLocale(lang) || 'en';
     const [routeBatch, cluster, top] = await Promise.all([
       this.apiJSON('/route/batch', { method: 'POST', body: [s.alice.uid, s.bob.uid] }),
-      this.fetchClusterSafe(),
-      this.fetchTopSafe(),
+      this.fetchClusterSafe(activeLang),
+      this.fetchTopSafe(activeLang),
     ]);
     return { routeBatch, cluster, top };
   }

@@ -39,6 +39,10 @@ async function serve(req, res) {
     // The catalog's own loopback address survives cross-port navigation/reloads.
     const destination = new URL(destinations.get(url.pathname));
     destination.searchParams.set('home', `http://127.0.0.1:${port}/demos/`);
+    const lang = url.searchParams.get('lang');
+    if (lang && /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(lang)) {
+      destination.searchParams.set('lang', lang);
+    }
     res.writeHead(302, { Location: destination.href }); res.end(); return;
   }
   let file;
@@ -48,7 +52,9 @@ async function serve(req, res) {
   if (!file || !filename.startsWith(root + sep)) { res.writeHead(404); res.end(); return; }
   try {
     const body = await readFile(filename);
-    res.writeHead(200, { 'Content-Type': extname(file) === '.css' ? 'text/css; charset=utf-8' : 'text/html; charset=utf-8', 'Cache-Control': file === 'index.html' ? 'no-store' : 'public, max-age=31536000, immutable', 'Content-Length': body.length });
+    const ext = extname(file);
+    const contentType = ext === '.css' ? 'text/css; charset=utf-8' : ext === '.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8';
+    res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': file === 'index.html' ? 'no-store' : 'public, max-age=31536000, immutable', 'Content-Length': body.length });
     res.end(req.method === 'HEAD' ? undefined : body);
   } catch { res.writeHead(404); res.end('Build the catalog with node build.mjs first.'); }
 }

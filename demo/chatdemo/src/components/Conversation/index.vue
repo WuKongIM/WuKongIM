@@ -108,7 +108,7 @@ onUnmounted(() => {
 time { font-size: 10px; color: var(--muted); flex-shrink: 0; }
 .last-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
 .reddot { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 10px; background: var(--accent); color: white; text-align: center; line-height: 18px; font-size: 10px; }
-.directory-notice { text-align: center; margin: 30px 12px; color: var(--muted); font-size: 13px; }
+.directory-notice { text-align: center; margin: 30px 12px; color: var(--muted); font-size: 13px; overflow-wrap: break-word; }
 .directory-notice small { font-size: 12px; }
 @media (max-width: 700px) { .conversations { padding-top: 14px; } }
 </style>

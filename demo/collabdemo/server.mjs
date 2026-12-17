@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { explicitLocale, resolveLocale, t } from './i18n.mjs';
 import { CollabManager } from './manager.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5184);
@@ -39,6 +40,15 @@ function originAllowed(req) {
   }
 }
 
+function applyCORS(req, res) {
+  const origin = req.headers.origin;
+  if (!origin) return;
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-WK-Demo-Lang, Accept-Language');
+}
+
 function writeJSON(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -47,15 +57,16 @@ function writeJSON(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function readJSON(req) {
+function readJSON(req, lang = 'en') {
   return new Promise((resolveBody, rejectBody) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > maxBodyBytes) {
-        const err = new Error('request_too_large');
+        const err = new Error(t(lang, 'err_request_too_large'));
         err.status = 413;
+        err.code = 'request_too_large';
         rejectBody(err);
         req.destroy();
         return;
@@ -68,8 +79,9 @@ function readJSON(req) {
       try {
         resolveBody(JSON.parse(raw));
       } catch {
-        const err = new Error('invalid_json');
+        const err = new Error(t(lang, 'err_invalid_json'));
         err.status = 400;
+        err.code = 'invalid_json';
         rejectBody(err);
       }
     });
@@ -128,87 +140,120 @@ const server = createServer(async (req, res) => {
   const { pathname } = url;
 
   if (pathname === '/collabdemo/api/health') {
+    if (originAllowed(req)) applyCORS(req, res);
+    if (req.method === 'OPTIONS') {
+      if (!originAllowed(req)) {
+        writeJSON(res, 403, { code: 'cross_origin_forbidden', error: t(resolveLocale(req, url), 'err_cross_origin_forbidden') });
+        return;
+      }
+      res.writeHead(204, { 'Access-Control-Max-Age': '600' });
+      res.end();
+      return;
+    }
     const ready = await manager.checkReady();
     writeJSON(res, ready ? 200 : 503, { ready, demo: 'collabdemo' });
     return;
   }
 
   if (pathname.startsWith('/collabdemo/api/')) {
+    const reqLang = resolveLocale(req, url);
     if (!originAllowed(req)) {
-      writeJSON(res, 403, { error: 'cross_origin_forbidden' });
+      writeJSON(res, 403, { code: 'cross_origin_forbidden', error: t(reqLang, 'err_cross_origin_forbidden') });
+      return;
+    }
+    applyCORS(req, res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { 'Access-Control-Max-Age': '600' });
+      res.end();
       return;
     }
     try {
       if (req.method === 'POST' && pathname === '/collabdemo/api/sessions') {
-        const created = await manager.createSession();
+        const body = await readJSON(req, reqLang);
+        const sessionLang = resolveLocale(req, url, body);
+        const created = await manager.createSession(sessionLang);
         writeJSON(res, 201, created);
         return;
       }
 
       const m = pathname.match(/^\/collabdemo\/api\/sessions\/([a-f0-9]+)(?:\/([a-z-]+))?$/);
       if (!m) {
-        writeJSON(res, 404, { error: 'not_found' });
+        writeJSON(res, 404, { code: 'not_found', error: t(reqLang, 'err_not_found') });
         return;
       }
       const [, sid, action] = m;
       const auth = req.headers.authorization || '';
 
       if (req.method === 'DELETE' && !action) {
-        writeJSON(res, 200, manager.deleteSession(sid, auth));
+        writeJSON(res, 200, manager.deleteSession(sid, auth, reqLang));
         return;
       }
 
-      const session = manager.getAuthorizedSession(sid, auth);
+      const session = manager.getAuthorizedSession(sid, auth, reqLang);
+      const syncLang = (body = undefined) => {
+        const explicit = explicitLocale(req, url, body);
+        if (explicit) manager.setSessionLang(session, explicit);
+        return explicit || session.lang || resolveLocale(req, url, body);
+      };
 
       if (req.method === 'GET' && action === 'history') {
+        syncLang();
         const actor = url.searchParams.get('actor') || 'alice';
         writeJSON(res, 200, await manager.getHistory(session, actor));
         return;
       }
       if (req.method === 'POST' && action === 'update') {
-        const body = await readJSON(req);
-        const result = await manager.updateMessage(session, body);
+        const body = await readJSON(req, reqLang);
+        const lang = syncLang(body);
+        const result = await manager.updateMessage(session, body, lang);
         writeJSON(res, result.status === 409 ? 409 : 200, result);
         return;
       }
       if (req.method === 'POST' && action === 'updates') {
-        const body = await readJSON(req);
+        const body = await readJSON(req, reqLang);
+        syncLang(body);
         writeJSON(res, 200, await manager.listUpdates(session, body));
         return;
       }
       if (req.method === 'POST' && action === 'event-card') {
-        const body = await readJSON(req);
-        writeJSON(res, 200, await manager.sendEventCard(session, body));
+        const body = await readJSON(req, reqLang);
+        const lang = syncLang(body);
+        writeJSON(res, 200, await manager.sendEventCard(session, body, lang));
         return;
       }
       if (req.method === 'POST' && action === 'reaction') {
-        const body = await readJSON(req);
-        writeJSON(res, 200, await manager.toggleReaction(session, body));
+        const body = await readJSON(req, reqLang);
+        const lang = syncLang(body);
+        writeJSON(res, 200, await manager.toggleReaction(session, body, lang));
         return;
       }
       if (req.method === 'POST' && action === 'approval') {
-        const body = await readJSON(req);
-        writeJSON(res, 200, await manager.setApproval(session, body));
+        const body = await readJSON(req, reqLang);
+        const lang = syncLang(body);
+        writeJSON(res, 200, await manager.setApproval(session, body, lang));
         return;
       }
       if (req.method === 'POST' && action === 'thread-send') {
-        const body = await readJSON(req);
-        writeJSON(res, 200, await manager.sendThreadReply(session, body));
+        const body = await readJSON(req, reqLang);
+        const lang = syncLang(body);
+        writeJSON(res, 200, await manager.sendThreadReply(session, body, lang));
         return;
       }
       if (req.method === 'POST' && action === 'thread-summaries') {
-        const body = await readJSON(req);
+        const body = await readJSON(req, reqLang);
+        syncLang(body);
         writeJSON(res, 200, await manager.listThreadSummaries(session, body));
         return;
       }
       if (req.method === 'GET' && action === 'thread-history') {
+        const lang = syncLang();
         const actor = url.searchParams.get('actor') || 'alice';
         const threadChannelId = url.searchParams.get('threadChannelId') || '';
-        writeJSON(res, 200, await manager.getThreadHistory(session, { actor, threadChannelId }));
+        writeJSON(res, 200, await manager.getThreadHistory(session, { actor, threadChannelId }, lang));
         return;
       }
 
-      writeJSON(res, 405, { error: 'method_not_allowed' });
+      writeJSON(res, 405, { code: 'method_not_allowed', error: t(syncLang(), 'err_method_not_allowed') });
     } catch (err) {
       writeJSON(res, Number(err?.status) || 500, {
         error: err instanceof Error ? err.message : String(err),
@@ -219,7 +264,7 @@ const server = createServer(async (req, res) => {
   }
 
   if (pathname === '/' || pathname === '/collabdemo') {
-    res.writeHead(302, { Location: '/collabdemo/' });
+    res.writeHead(302, { Location: `/collabdemo/${url.search}` });
     res.end();
     return;
   }

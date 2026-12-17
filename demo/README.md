@@ -121,13 +121,13 @@ git archive "$WK_DEMO_STREAM_UI_REVISION" internal/access/api/demoui/streamdist 
 ```
 
 准备 `public-demo/source`，保留仓库目录结构，包含所选 `source_revision` 下的
-`demo/{stream,support,agent,mqtt,live,swarm,multidevice,webhook,collab,groupguard,cmd}demo` 和 `internal/access/api/demoui`。
+`demo/{stream,support,agent,mqtt,live,swarm,multidevice,webhook,collab,groupguard,cmd,whiteboard,call,trace}demo` 和 `internal/access/api/demoui`。
 例如在此仓库使用配置中的版本导出：
 
 ```bash
 mkdir public-demo/source public-demo/data
 WK_DEMO_SOURCE_REVISION=$(node -p "require('./public-demo/deployment.json').source_revision")
-git archive "$WK_DEMO_SOURCE_REVISION" demo/streamdemo demo/supportdemo demo/agentdemo demo/mqttdemo demo/livedemo demo/swarmdemo demo/multidevicedemo demo/webhookdemo demo/collabdemo demo/groupguarddemo demo/cmddemo internal/access/api/demoui | tar -x -C public-demo/source
+git archive "$WK_DEMO_SOURCE_REVISION" demo/streamdemo demo/supportdemo demo/agentdemo demo/mqttdemo demo/livedemo demo/swarmdemo demo/multidevicedemo demo/webhookdemo demo/collabdemo demo/groupguarddemo demo/cmddemo demo/whiteboarddemo demo/calldemo demo/tracedemo internal/access/api/demoui | tar -x -C public-demo/source
 WK_DEMO_NODE_IMAGE=$(node -p "require('./public-demo/deployment.json').node_image")
 for WK_DEMO_HELPER in agent support; do
   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/public-demo/source:/workspace" -w "/workspace/demo/${WK_DEMO_HELPER}demo" "$WK_DEMO_NODE_IMAGE" npm ci --ignore-scripts --no-audit --no-fund
@@ -140,7 +140,7 @@ docker compose -f public-demo/compose.json up -d --wait
 
 已有 TLS 网关仅将该域名请求转发至生成器输出的 `upstream`，使用 HTTP/1.1，传递
 `Upgrade` / `Connection`，关闭响应缓冲并设置至少 190 秒读取超时。
-前门负责 `/demos/` 首页、当前 Product 的 `/demo/`、十一个独立业务后端、WSMUX 和 MQTT（内部 `/webhookdemo/before-send` 与 `/webhookdemo/hook` 回调端点仅限 loopback，前门直接返回 403）。
+前门负责 `/demos/` 首页、当前 Product 的 `/demo/`、十四个独立业务后端、WSMUX 和 MQTT（内部 `/webhookdemo/before-send` 与 `/webhookdemo/hook` 回调端点仅限 loopback，前门直接返回 403）。
 `/ws` 转发至 WSMUX 的 `/`；MQTT 保留 `/mqtt`，不能复用 WSMUX 监听器。
 业务后端仍只监听 loopback，代理先检查页面 Origin，再按各后端的 loopback Host 契约转发。
 流式模型代理还需要 loopback Origin；实际模型密钥仍为请求级配置，默认模拟模型无需 Key。

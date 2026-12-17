@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WhiteboardManager } from './manager.mjs';
+import { explicitLocale, resolveLocale, t } from './i18n.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5187);
 const publicApiUrl = (process.env.WK_DEMO_API_URL || 'http://127.0.0.1:5001').replace(/\/+$/, '');
@@ -39,6 +40,15 @@ function originAllowed(req) {
   }
 }
 
+function applyCors(req, res) {
+  const origin = req.headers.origin;
+  if (!origin) return;
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-WK-Demo-Token, X-WK-Demo-Lang, Accept-Language');
+}
+
 function writeJSON(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -47,14 +57,14 @@ function writeJSON(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function readJSON(req) {
+function readJSON(req, lang = 'en') {
   return new Promise((resolveBody, rejectBody) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > maxBodyBytes) {
-        const err = new Error('request_too_large');
+        const err = new Error(t(lang, 'errRequestTooLarge'));
         err.status = 413;
         rejectBody(err);
         req.destroy();
@@ -68,7 +78,7 @@ function readJSON(req) {
       try {
         resolveBody(JSON.parse(raw));
       } catch {
-        const err = new Error('invalid_json');
+        const err = new Error(t(lang, 'errInvalidJson'));
         err.status = 400;
         rejectBody(err);
       }
@@ -134,8 +144,15 @@ const server = createServer(async (req, res) => {
   }
 
   if (pathname.startsWith('/whiteboarddemo/api/')) {
+    const reqLang = resolveLocale(req, url);
     if (!originAllowed(req)) {
-      writeJSON(res, 403, { error: 'origin_not_allowed' });
+      writeJSON(res, 403, { error: t(reqLang, 'errOriginNotAllowed') });
+      return;
+    }
+    applyCors(req, res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
       return;
     }
     try {
@@ -146,13 +163,17 @@ const server = createServer(async (req, res) => {
       }
 
       if (req.method === 'POST' && pathname === '/whiteboarddemo/api/session') {
-        const data = await manager.createSession();
+        const body = await readJSON(req, reqLang);
+        const lang = resolveLocale(req, url, body);
+        const data = await manager.createSession(lang);
         writeJSON(res, 200, data);
         return;
       }
 
       const token = String(req.headers['x-wk-demo-token'] || '');
-      const body = req.method === 'POST' ? await readJSON(req) : {};
+      const body = req.method === 'POST' ? await readJSON(req, reqLang) : {};
+      const lang = resolveLocale(req, url, body);
+      const explicitLang = explicitLocale(req, url, body);
       const sessionId = String(body.sessionId || '');
 
       if (req.method === 'POST' && pathname === '/whiteboarddemo/api/session/sync') {
@@ -160,6 +181,8 @@ const server = createServer(async (req, res) => {
           loginRole: body.loginRole === 'alice' ? 'alice' : 'bob',
           startSeq: Number(body.startSeq || 0),
           limit: Number(body.limit || 200),
+          lang,
+          explicitLang,
         });
         writeJSON(res, 200, data);
         return;
@@ -170,14 +193,16 @@ const server = createServer(async (req, res) => {
           actor: body.actor === 'bob' ? 'bob' : 'alice',
           noPersist: Boolean(body.noPersist),
           payload: body.payload,
+          lang,
+          explicitLang,
         });
         writeJSON(res, 200, data);
         return;
       }
 
-      writeJSON(res, 404, { error: 'not_found' });
+      writeJSON(res, 404, { error: t(reqLang, 'errNotFound') });
     } catch (err) {
-      writeJSON(res, err?.status || 500, { error: err?.message || 'internal_error' });
+      writeJSON(res, err?.status || 500, { error: err?.message || t(reqLang, 'errInternal') });
     }
     return;
   }

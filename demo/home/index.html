@@ -1,13 +1,14 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="体验 WuKongIM 的十五个 Demo：即时聊天、流式回复、在线客服、Agent 任务助手、MQTT 智能门店、直播弹幕、Multi-Agent 群聊协作、多端同步与互踢、内容审核与离线推送、团队协同与消息演化、群治理与隐私边界、业务指令与静默同步、多人实时协同画板、音视频呼叫信令台与消息全链路 X 光透视台。">
+  <meta name="description" content="Explore 15 interactive WuKongIM demos: instant chat, streaming replies, online support, Agent task assistant, MQTT smart store, live barrage, Multi-Agent Swarm, multi-device sync &amp; kick, webhook moderation &amp; offline push, team collaboration, group governance, SyncOnce CMD, realtime whiteboard, call signaling, and Message Trace X-Ray.">
   <meta name="theme-color" content="#f8f9f5">
-  <title>WuKongIM Demo · 从消息到任务</title>
+  <title>WuKongIM Demo · From Messages to Actions</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23ffda70'/%3E%3Ctext x='20' y='29' text-anchor='middle' font-family='sans-serif' font-size='27' font-weight='700'%3EW%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/demos/assets/home.css">
+  <script type="module" src="/demos/assets/home.js"></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -29,21 +30,31 @@
     <symbol id="arrow-icon" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></symbol>
     <symbol id="check-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
   </svg>
-  <a class="skip-link" href="#demos">跳转到 Demo 列表</a>
+  <a class="skip-link" href="#demos" data-i18n="skip.demos">Skip to demo catalog</a>
   <header class="site-header page-width">
-    <a class="brand" href="/demos/" aria-label="WuKongIM Demo 首页"><span class="brand-mark">W</span>WuKongIM<span class="brand-divider"></span><span class="brand-label">Demo</span></a>
-    <nav aria-label="首页导航">
-      <a class="nav-demos" href="#demos">探索 Demo</a>
+    <a class="brand" href="/demos/" data-i18n-aria="brand.aria" aria-label="WuKongIM Demo Home"><span class="brand-mark">W</span>WuKongIM<span class="brand-divider"></span><span class="brand-label">Demo</span></a>
+    <nav data-i18n-aria="nav.aria" aria-label="Home navigation">
+      <a class="nav-demos" href="#demos" data-i18n="nav.explore">Explore Demos</a>
       <a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener">GitHub <svg><use href="#arrow-icon"/></svg></a>
+      <select id="demo-lang-select" class="demo-lang-select" data-demo-lang-select data-i18n-aria="lang.aria" aria-label="Language">
+        <option value="en">English</option>
+        <option value="zh-CN">简体中文</option>
+        <option value="zh-TW">繁體中文</option>
+        <option value="ja">日本語</option>
+        <option value="ko">한국어</option>
+        <option value="es">Español</option>
+        <option value="pt-BR">Português</option>
+        <option value="ru">Русский</option>
+      </select>
     </nav>
   </header>
   <main class="page-width">
     <section class="hero" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <div class="eyebrow"><i></i> WUKONGIM PLAYGROUND</div>
-        <h1 id="hero-title">从<span>一条消息</span>，<br>到一个任务。</h1>
-        <p>选一个场景，亲手体验实时通信的更多可能。</p>
-        <div class="hero-note"><span class="live-dot"></span>真实消息链路 · 电脑和手机都能体验</div>
+        <div class="eyebrow"><i></i><span data-i18n="hero.eyebrow">WUKONGIM PLAYGROUND</span></div>
+        <h1 id="hero-title" data-i18n-html="hero.title">From <span>a message</span>,<br>to an action.</h1>
+        <p data-i18n="hero.subtitle">Pick a scenario and experience real-time messaging in action.</p>
+        <div class="hero-note"><span class="live-dot"></span><span data-i18n="hero.note">Real messaging pipeline · Works on desktop and mobile</span></div>
       </div>
       <div class="hero-art" aria-hidden="true">
         <div class="orbit orbit-one"></div><div class="orbit orbit-two"></div>
@@ -52,283 +63,286 @@
         <div class="orbit-node node-stream"><svg><use href="#stream-icon"/></svg></div>
         <div class="orbit-node node-support"><svg><use href="#support-icon"/></svg></div>
         <div class="orbit-node node-agent"><svg><use href="#agent-icon"/></svg></div>
-        <span class="orbit-caption">连接消息，也连接可能</span>
+        <span class="orbit-caption" data-i18n="hero.orbitCaption">Connecting messages and possibilities</span>
       </div>
     </section>
     <section id="demos" aria-labelledby="demos-title">
-      <div class="section-heading"><h2 id="demos-title">找到你的场景 <span>15 个 Demo</span></h2><p>连接聊天协同、AI 与多 Agent、实时画板、音视频信令、物联网与内核诊断。</p></div>
+      <div class="section-heading">
+        <h2 id="demos-title"><span data-i18n="demos.heading">Find Your Scenario</span><span class="demos-count-pill" data-i18n="demos.count">15 Demos</span></h2>
+        <p data-i18n="demos.subtitle">Chat, AI &amp; Multi-Agent, realtime whiteboard, call signaling, IoT, and kernel diagnostics.</p>
+      </div>
       <div class="demo-grid">
         <a class="demo-card chat-card" data-demo="chat" href="/demo/" aria-labelledby="chat-title" aria-describedby="chat-description">
           <div class="card-preview chat-preview" aria-hidden="true">
             <div class="mini-window">
-              <div class="mini-sidebar"><span class="mini-logo">W</span><span class="mini-contact active">林</span><span class="mini-contact">陈</span><span class="mini-contact">周</span></div>
-              <div class="mini-chat"><div class="mini-topline"><strong>林同学</strong><span><i></i>在线</span></div><div class="mini-bubble">下午一起讨论下新项目？</div><div class="mini-bubble mini-own">好呀，消息已经收到 ✓</div><div class="mini-compose"><span>发送一条消息…</span><b>↑</b></div></div>
+              <div class="mini-sidebar"><span class="mini-logo">W</span><span class="mini-contact active" data-i18n="chat.preview.avatar1">L</span><span class="mini-contact" data-i18n="chat.preview.avatar2">C</span><span class="mini-contact" data-i18n="chat.preview.avatar3">Z</span></div>
+              <div class="mini-chat"><div class="mini-topline"><strong data-i18n="chat.preview.contact">Lin</strong><span><i></i><span data-i18n="chat.preview.online">Online</span></span></div><div class="mini-bubble" data-i18n="chat.preview.msg1">Sync on the new project today?</div><div class="mini-bubble mini-own" data-i18n="chat.preview.msg2">Sure, got your message ✓</div><div class="mini-compose"><span data-i18n="chat.preview.compose">Send a message…</span><b>↑</b></div></div>
             </div>
-            <span class="preview-badge"><svg><use href="#check-icon"/></svg>实时送达</span>
+            <span class="preview-badge"><svg><use href="#check-icon"/></svg><span data-i18n="chat.badge">Instant Delivery</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#chat-icon"/></svg></span><span class="card-kicker">01 / MESSAGING</span></div>
-            <h3 id="chat-title">即时聊天</h3>
-            <p id="chat-description">从收发第一条消息开始，体验完整的聊天流程。</p>
-            <ul class="features"><li>单聊 / 群聊</li><li>消息编辑</li><li>历史恢复</li></ul>
-            <div class="card-action"><span>进入聊天 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#chat-icon"/></svg></span><span class="card-kicker" data-i18n="chat.kicker">01 / MESSAGING</span></div>
+            <h3 id="chat-title" data-i18n="chat.title">Instant Chat</h3>
+            <p id="chat-description" data-i18n="chat.desc">Start with your first message and experience the complete messaging flow.</p>
+            <ul class="features"><li data-i18n="chat.f1">DM / Group Chat</li><li data-i18n="chat.f2">Message Edit</li><li data-i18n="chat.f3">History Sync</li></ul>
+            <div class="card-action"><span data-i18n="chat.action">Open Chat Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card stream-card" data-demo="stream" href="/streamdemo/" aria-labelledby="stream-title" aria-describedby="stream-description">
           <div class="card-preview stream-preview" aria-hidden="true">
-            <div class="mini-window stream-window"><div class="mini-topline"><strong><span class="mini-spark">✦</span>流式聊天</strong><span><i></i>正在回复</span></div><div class="mini-bubble mini-own">给我介绍一下 WuKongIM</div><div class="stream-answer"><span>WuKongIM 是一个高性能的</span><br><span>实时消息系统，让消息即时送达</span><i class="typing-cursor"></i></div><div class="stream-footer"><span class="mini-dot"></span>逐段生成<span class="stop-pill">停止生成</span></div></div>
-            <span class="preview-badge"><svg><use href="#stream-icon"/></svg>边生成，边送达</span>
+            <div class="mini-window stream-window"><div class="mini-topline"><strong><span class="mini-spark">✦</span><span data-i18n="stream.preview.title">Stream Chat</span></strong><span><i></i><span data-i18n="stream.preview.status">Streaming</span></span></div><div class="mini-bubble mini-own" data-i18n="stream.preview.prompt">Tell me about WuKongIM</div><div class="stream-answer"><span data-i18n="stream.preview.line1">WuKongIM is a high-performance</span><br><span data-i18n="stream.preview.line2">real-time messaging engine</span><i class="typing-cursor"></i></div><div class="stream-footer"><span class="mini-dot"></span><span data-i18n="stream.preview.streaming">Streaming chunks</span><span class="stop-pill" data-i18n="stream.preview.stop">Stop</span></div></div>
+            <span class="preview-badge"><svg><use href="#stream-icon"/></svg><span data-i18n="stream.badge">Stream as It Generates</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#stream-icon"/></svg></span><span class="card-kicker">02 / STREAMING</span></div>
-            <h3 id="stream-title">流式回复</h3>
-            <p id="stream-description">看回复逐段出现，连接你自己的大模型。</p>
-            <ul class="features"><li>实时增量</li><li>真实模型</li><li>取消 / 失败</li></ul>
-            <div class="card-action"><span>进入流式 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#stream-icon"/></svg></span><span class="card-kicker" data-i18n="stream.kicker">02 / STREAMING</span></div>
+            <h3 id="stream-title" data-i18n="stream.title">Streaming Replies</h3>
+            <p id="stream-description" data-i18n="stream.desc">Watch replies stream chunk by chunk, or connect your own LLM.</p>
+            <ul class="features"><li data-i18n="stream.f1">Live Deltas</li><li data-i18n="stream.f2">Bring Your LLM</li><li data-i18n="stream.f3">Cancel / Error</li></ul>
+            <div class="card-action"><span data-i18n="stream.action">Open Stream Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card support-card" data-demo="support" href="/supportdemo/" aria-labelledby="support-title" aria-describedby="support-description">
           <div class="card-preview support-preview" aria-hidden="true">
-            <div class="mini-window support-window"><div class="visitor-pane"><div class="mini-topline"><strong>访客端</strong><span class="mini-spark">✦</span></div><div class="mini-bubble">我的订单什么时候发货？</div><div class="mini-bubble mini-own">正在为你查询，请稍等。</div><span class="handoff-pill">转人工 →</span></div><div class="agent-pane"><div class="mini-topline"><strong>客服工作台</strong></div><div class="mini-ticket"><span class="ticket-avatar">林</span><div><strong>林同学</strong><small>等待接入</small></div><span class="accept-pill">接入</span></div><div class="mini-ticket muted"><span class="ticket-avatar">陈</span><div><strong>陈同学</strong><small>正在接待</small></div><i class="mini-dot"></i></div></div></div>
-            <span class="preview-badge"><svg><use href="#support-icon"/></svg>AI 与人工协作</span>
+            <div class="mini-window support-window"><div class="visitor-pane"><div class="mini-topline"><strong data-i18n="support.preview.visitorPane">Visitor</strong><span class="mini-spark">✦</span></div><div class="mini-bubble" data-i18n="support.preview.q">When will my order ship?</div><div class="mini-bubble mini-own" data-i18n="support.preview.a">Checking for you now…</div><span class="handoff-pill" data-i18n="support.preview.handoff">Human →</span></div><div class="agent-pane"><div class="mini-topline"><strong data-i18n="support.preview.agentPane">Agent Desk</strong></div><div class="mini-ticket"><span class="ticket-avatar" data-i18n="support.preview.avatar1">L</span><div><strong data-i18n="support.preview.user1">Lin</strong><small data-i18n="support.preview.wait">Waiting</small></div><span class="accept-pill" data-i18n="support.preview.accept">Accept</span></div><div class="mini-ticket muted"><span class="ticket-avatar" data-i18n="support.preview.avatar2">C</span><div><strong data-i18n="support.preview.user2">Chen</strong><small data-i18n="support.preview.active">Active</small></div><i class="mini-dot"></i></div></div></div>
+            <span class="preview-badge"><svg><use href="#support-icon"/></svg><span data-i18n="support.badge">AI × Human Handoff</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#support-icon"/></svg></span><span class="card-kicker">03 / CUSTOMER SUPPORT</span></div>
-            <h3 id="support-title">在线客服</h3>
-            <p id="support-description">从 AI 接待到人工接管，一屏体验服务两端。</p>
-            <ul class="features"><li>AI 接待</li><li>人工接管</li><li>多访客会话</li></ul>
-            <div class="card-action"><span>进入客服 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#support-icon"/></svg></span><span class="card-kicker" data-i18n="support.kicker">03 / CUSTOMER SUPPORT</span></div>
+            <h3 id="support-title" data-i18n="support.title">Online Support</h3>
+            <p id="support-description" data-i18n="support.desc">From AI triage to human takeover — experience both sides on one screen.</p>
+            <ul class="features"><li data-i18n="support.f1">AI Reception</li><li data-i18n="support.f2">Human Takeover</li><li data-i18n="support.f3">Multi-Visitor Queue</li></ul>
+            <div class="card-action"><span data-i18n="support.action">Open Support Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card agent-card" data-demo="agent" href="/agentdemo/" aria-labelledby="agent-title" aria-describedby="agent-description">
           <div class="card-preview agent-preview" aria-hidden="true">
-            <div class="mini-window agent-window"><div class="mini-topline"><strong><span class="mini-spark">✦</span>小悟任务助手</strong><span><i></i>执行中</span></div><div class="mini-task">帮我检索接入资料，并创建待办</div><div class="mini-tool"><span>⌘</span><strong>检索资料</strong><span class="tool-complete">已完成 ✓</span></div><div class="mini-tool approval-tool"><span>⌘</span><strong>创建待办</strong><span class="approval-pill">等待确认</span></div><div class="mini-approval"><span>把执行过程交给工具，把决定留给你。</span><b>确认创建</b></div></div>
-            <span class="preview-badge"><svg><use href="#agent-icon"/></svg>从对话到行动</span>
+            <div class="mini-window agent-window"><div class="mini-topline"><strong><span class="mini-spark">✦</span><span data-i18n="agent.preview.title">Xiaowu Assistant</span></strong><span><i></i><span data-i18n="agent.preview.status">Running</span></span></div><div class="mini-task" data-i18n="agent.preview.task">Search integration docs and create a to-do</div><div class="mini-tool"><span>⌘</span><strong data-i18n="agent.preview.tool1">Search Docs</strong><span class="tool-complete" data-i18n="agent.preview.done">Done ✓</span></div><div class="mini-tool approval-tool"><span>⌘</span><strong data-i18n="agent.preview.tool2">Create To-Do</strong><span class="approval-pill" data-i18n="agent.preview.pending">Approve</span></div><div class="mini-approval"><span data-i18n="agent.preview.hint">Tools handle execution; you stay in control.</span><b data-i18n="agent.preview.confirm">Confirm</b></div></div>
+            <span class="preview-badge"><svg><use href="#agent-icon"/></svg><span data-i18n="agent.badge">Chat to Action</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#agent-icon"/></svg></span><span class="card-kicker">04 / AGENT</span></div>
-            <h3 id="agent-title">Agent 任务助手</h3>
-            <p id="agent-description">给它一个目标，观察工具调用，再确认执行。</p>
-            <ul class="features"><li>工具调用</li><li>执行确认</li><li>暂停 / 取消</li></ul>
-            <div class="card-action"><span>进入 Agent Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#agent-icon"/></svg></span><span class="card-kicker" data-i18n="agent.kicker">04 / AGENT</span></div>
+            <h3 id="agent-title" data-i18n="agent.title">Agent Task Assistant</h3>
+            <p id="agent-description" data-i18n="agent.desc">Set a goal, watch tool calls unfold, and approve before execution.</p>
+            <ul class="features"><li data-i18n="agent.f1">Tool Calling</li><li data-i18n="agent.f2">Approval Gate</li><li data-i18n="agent.f3">Pause / Cancel</li></ul>
+            <div class="card-action"><span data-i18n="agent.action">Open Agent Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card mqtt-card" data-demo="mqtt" href="/mqttdemo/" aria-labelledby="mqtt-title" aria-describedby="mqtt-description">
           <div class="card-preview mqtt-preview" aria-hidden="true">
-            <div class="mini-window mqtt-window"><div class="mini-freezer"><svg><use href="#mqtt-icon"/></svg><strong>冷柜 01</strong><span class="mini-temperature">−6<small>°C</small></span><span class="mqtt-alert">温度异常</span></div><div class="mini-store"><div class="mini-topline"><strong>店员工作台</strong><span><i></i>在线</span></div><div class="mini-store-alert"><strong>收到冷柜温度告警</strong><small>高于目标 −18°C，请及时处置</small></div><span class="mini-cooling">开启强制制冷 →</span><div class="mini-receipt"><svg><use href="#check-icon"/></svg>设备已执行 · 温度恢复中</div></div></div>
-            <span class="preview-badge"><svg><use href="#mqtt-icon"/></svg>MQTT × IM</span>
+            <div class="mini-window mqtt-window"><div class="mini-freezer"><svg><use href="#mqtt-icon"/></svg><strong data-i18n="mqtt.preview.freezer">Freezer 01</strong><span class="mini-temperature">−6<small>°C</small></span><span class="mqtt-alert" data-i18n="mqtt.preview.alertTag">Temp Alert</span></div><div class="mini-store"><div class="mini-topline"><strong data-i18n="mqtt.preview.desk">Store Desk</strong><span><i></i><span data-i18n="mqtt.preview.online">Online</span></span></div><div class="mini-store-alert"><strong data-i18n="mqtt.preview.alertTitle">Freezer Temperature Alert</strong><small data-i18n="mqtt.preview.alertSub">Above −18°C target — action needed</small></div><span class="mini-cooling" data-i18n="mqtt.preview.cooling">Start Boost Cooling →</span><div class="mini-receipt"><svg><use href="#check-icon"/></svg><span data-i18n="mqtt.preview.receipt">Executed · Recovering temp</span></div></div></div>
+            <span class="preview-badge"><svg><use href="#mqtt-icon"/></svg><span data-i18n="mqtt.badge">MQTT × IM</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#mqtt-icon"/></svg></span><span class="card-kicker">05 / MQTT · SMART STORE</span></div>
-            <h3 id="mqtt-title">智能门店</h3>
-            <p id="mqtt-description">从设备告警到远程处置，亲手完成一次门店协作。</p>
-            <ul class="features"><li>设备告警 / 回执</li><li>离线恢复</li><li>IM 协作</li></ul>
-            <div class="card-action"><span>进入 MQTT Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#mqtt-icon"/></svg></span><span class="card-kicker" data-i18n="mqtt.kicker">05 / MQTT · SMART STORE</span></div>
+            <h3 id="mqtt-title" data-i18n="mqtt.title">Smart Store</h3>
+            <p id="mqtt-description" data-i18n="mqtt.desc">From device alerts to remote commands — run a full store collaboration loop.</p>
+            <ul class="features"><li data-i18n="mqtt.f1">Alerts / Receipts</li><li data-i18n="mqtt.f2">Offline Recovery</li><li data-i18n="mqtt.f3">IM Collaboration</li></ul>
+            <div class="card-action"><span data-i18n="mqtt.action">Open MQTT Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card live-card" data-demo="live" href="/livedemo/" aria-labelledby="live-title" aria-describedby="live-description">
           <div class="card-preview live-preview" aria-hidden="true">
-            <div class="mini-live-stage"><div class="mini-live-heading"><span>小悟新品发布会</span><small>演示画面</small></div><div class="mini-product"><svg><use href="#live-icon"/></svg><strong>灵感，即刻发生。</strong></div><span class="mini-barrage barrage-one">小林：期待实机演示</span><span class="mini-barrage barrage-two">小陈：这个设计很棒！</span><div class="mini-live-notice">主播公告 · 演示结束后开放提问</div></div>
-            <span class="preview-badge"><svg><use href="#live-icon"/></svg>每条弹幕，都在现场</span>
+            <div class="mini-live-stage"><div class="mini-live-heading"><span data-i18n="live.preview.title">Xiaowu Launch Event</span><small data-i18n="live.preview.stageTag">Live Stage</small></div><div class="mini-product"><svg><use href="#live-icon"/></svg><strong data-i18n="live.preview.slogan">Ideas, Live Now.</strong></div><span class="mini-barrage barrage-one" data-i18n="live.preview.barrage1">Lin: Excited for the live demo!</span><span class="mini-barrage barrage-two" data-i18n="live.preview.barrage2">Chen: Love this design!</span><div class="mini-live-notice" data-i18n="live.preview.notice">Host Notice · Q&amp;A opens after demo</div></div>
+            <span class="preview-badge"><svg><use href="#live-icon"/></svg><span data-i18n="live.badge">Every Comment Live</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#live-icon"/></svg></span><span class="card-kicker">06 / LIVE · BARRAGE</span></div>
-            <h3 id="live-title">直播弹幕</h3>
-            <p id="live-description">走进新品发布会，与另一位观众互动，体验主播管理。</p>
-            <ul class="features"><li>实时弹幕 / 点赞</li><li>主播公告</li><li>房间禁言 / 恢复</li></ul>
-            <div class="card-action"><span>进入直播 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#live-icon"/></svg></span><span class="card-kicker" data-i18n="live.kicker">06 / LIVE · BARRAGE</span></div>
+            <h3 id="live-title" data-i18n="live.title">Live Barrage</h3>
+            <p id="live-description" data-i18n="live.desc">Join a product launch, interact with another viewer, and test host controls.</p>
+            <ul class="features"><li data-i18n="live.f1">Live Barrage / Likes</li><li data-i18n="live.f2">Host Notice</li><li data-i18n="live.f3">Mute / Unmute</li></ul>
+            <div class="card-action"><span data-i18n="live.action">Open Live Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card swarm-card" data-demo="swarm" href="/swarmdemo/" aria-labelledby="swarm-title" aria-describedby="swarm-description">
           <div class="card-preview swarm-preview" aria-hidden="true">
             <div class="mini-swarm-stage">
-              <div class="mini-topline"><strong>AgentGroup · type=12</strong><span><i></i>4 Agents 在线</span></div>
+              <div class="mini-topline"><strong data-i18n="swarm.preview.title">AgentGroup · type=12</strong><span><i></i><span data-i18n="swarm.preview.status">4 Agents Online</span></span></div>
               <div class="mini-swarm-nodes">
-                <span class="swarm-node active">调度官 · always</span>
-                <span class="swarm-node wake">Coder · stream.finish →</span>
-                <span class="swarm-node wake">Reviewer · targeted</span>
-                <span class="swarm-node muted">Auditor · read_only</span>
+                <span class="swarm-node active" data-i18n="swarm.preview.node1">Dispatcher · always</span>
+                <span class="swarm-node wake" data-i18n="swarm.preview.node2">Coder · stream.finish →</span>
+                <span class="swarm-node wake" data-i18n="swarm.preview.node3">Reviewer · targeted</span>
+                <span class="swarm-node muted" data-i18n="swarm.preview.node4">Auditor · read_only</span>
               </div>
-              <div class="mini-swarm-guard">Chain Guard · hopDepth 1→4 · 越界熔断 (31)</div>
+              <div class="mini-swarm-guard" data-i18n="swarm.preview.guard">Chain Guard · hopDepth 1→4 · Loop Break (31)</div>
             </div>
-            <span class="preview-badge"><svg><use href="#swarm-icon"/></svg>选择性唤醒 × 防循环</span>
+            <span class="preview-badge"><svg><use href="#swarm-icon"/></svg><span data-i18n="swarm.badge">Selective Wake × Anti-Loop</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#swarm-icon"/></svg></span><span class="card-kicker">07 / MULTI-AGENT SWARM</span></div>
-            <h3 id="swarm-title">Multi-Agent 群聊协作</h3>
-            <p id="swarm-description">体验 AgentGroup (12) 选择性唤醒、流式终态交接、Thread 隔离与防死循环熔断。</p>
-            <ul class="features"><li>选择性唤醒 / 静默</li><li>stream.finish 交接</li><li>Thread 与反循环守卫</li></ul>
-            <div class="card-action"><span>进入 Swarm Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#swarm-icon"/></svg></span><span class="card-kicker" data-i18n="swarm.kicker">07 / MULTI-AGENT SWARM</span></div>
+            <h3 id="swarm-title" data-i18n="swarm.title">Multi-Agent Swarm</h3>
+            <p id="swarm-description" data-i18n="swarm.desc">Try AgentGroup (12) selective wakeup, stream.finish handoff, Thread isolation, and anti-loop guard.</p>
+            <ul class="features"><li data-i18n="swarm.f1">Selective Wake / Quiet</li><li data-i18n="swarm.f2">stream.finish Handoff</li><li data-i18n="swarm.f3">Thread &amp; Loop Guard</li></ul>
+            <div class="card-action"><span data-i18n="swarm.action">Open Swarm Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card multidevice-card" data-demo="multidevice" href="/multidevicedemo/" aria-labelledby="multidevice-title" aria-describedby="multidevice-description">
           <div class="card-preview multidevice-preview" aria-hidden="true">
             <div class="mini-md-stage">
-              <div class="mini-topline"><strong>同一账号 · 三端同时用</strong><span><i></i>实时同步</span></div>
+              <div class="mini-topline"><strong data-i18n="multidevice.preview.title">One Account · 3 Devices</strong><span><i></i><span data-i18n="multidevice.preview.status">Live Sync</span></span></div>
               <div class="mini-md-grid">
-                <span class="md-chip kicked">旧手机 · 已被新手机挤下线</span>
-                <span class="md-chip online">新手机 · 已接管在线</span>
-                <span class="md-chip online">电脑端 · 正常收发</span>
-                <span class="md-chip slave">网页端 · 双标签共存</span>
+                <span class="md-chip kicked" data-i18n="multidevice.preview.c1">Old Phone · Kicked by new phone</span>
+                <span class="md-chip online" data-i18n="multidevice.preview.c2">New Phone · Active</span>
+                <span class="md-chip online" data-i18n="multidevice.preview.c3">Desktop · Syncing</span>
+                <span class="md-chip slave" data-i18n="multidevice.preview.c4">Web · Dual-tab Coexist</span>
               </div>
-              <div class="mini-md-footer">手机顶号互踢 · 远程踢设备 · 一端已读全端清零</div>
+              <div class="mini-md-footer" data-i18n="multidevice.preview.footer">Phone Takeover · Remote Kick · Cross-Device Read Sync</div>
             </div>
-            <span class="preview-badge"><svg><use href="#multidevice-icon"/></svg>多端同步 × 顶号互踢</span>
+            <span class="preview-badge"><svg><use href="#multidevice-icon"/></svg><span data-i18n="multidevice.badge">Multi-Device × Takeover</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#multidevice-icon"/></svg></span><span class="card-kicker">08 / MULTI-DEVICE</span></div>
-            <h3 id="multidevice-title">多端同步与互踢</h3>
-            <p id="multidevice-description">手机、电脑、网页同时登录一个账号：发消息实时同步，换新手机立刻顶掉旧手机。</p>
-            <ul class="features"><li>三端消息同步</li><li>换新手机顶号</li><li>远程踢下线 / 禁言</li></ul>
-            <div class="card-action"><span>进入多端 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#multidevice-icon"/></svg></span><span class="card-kicker" data-i18n="multidevice.kicker">08 / MULTI-DEVICE</span></div>
+            <h3 id="multidevice-title" data-i18n="multidevice.title">Multi-Device Sync &amp; Kick</h3>
+            <p id="multidevice-description" data-i18n="multidevice.desc">Sign in on phone, desktop, and web at once: sync messages live and kick the old phone on takeover.</p>
+            <ul class="features"><li data-i18n="multidevice.f1">3-Device Sync</li><li data-i18n="multidevice.f2">New Phone Kick</li><li data-i18n="multidevice.f3">Remote Kick / Ban</li></ul>
+            <div class="card-action"><span data-i18n="multidevice.action">Open Multi-Device Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card webhook-card" data-demo="webhook" href="/webhookdemo/" aria-labelledby="webhook-title" aria-describedby="webhook-description">
           <div class="card-preview webhook-preview" aria-hidden="true">
             <div class="mini-wh-stage">
-              <div class="mini-topline"><strong>消息自动安检门</strong><span><i></i>实时拦截与通知</span></div>
+              <div class="mini-topline"><strong data-i18n="webhook.preview.title">Auto Message Checkpoint</strong><span><i></i><span data-i18n="webhook.preview.status">Filter &amp; Push</span></span></div>
               <div class="mini-wh-rows">
-                <div class="wh-row rewrite"><b>自动打码</b><span>13812345678 → 138****5678</span></div>
-                <div class="wh-row reject"><b>违禁拦截</b><span>命中违禁词，当场拒发不存档</span></div>
-                <div class="wh-row offline"><b>离线推送</b><span>对方锁屏时自动弹手机通知</span></div>
+                <div class="wh-row rewrite"><b data-i18n="webhook.preview.r1Tag">Auto Mask</b><span data-i18n="webhook.preview.r1Text">13812345678 → 138****5678</span></div>
+                <div class="wh-row reject"><b data-i18n="webhook.preview.r2Tag">Blocked</b><span data-i18n="webhook.preview.r2Text">Banned word rejected before storage</span></div>
+                <div class="wh-row offline"><b data-i18n="webhook.preview.r3Tag">Offline Push</b><span data-i18n="webhook.preview.r3Text">Lock-screen push when offline</span></div>
               </div>
-              <div class="mini-wh-footer">发消息 → 过安检门 → 收消息（支持自定义过滤词）</div>
+              <div class="mini-wh-footer" data-i18n="webhook.preview.footer">Send → Checkpoint → Deliver (custom rules)</div>
             </div>
-            <span class="preview-badge"><svg><use href="#webhook-icon"/></svg>内容审核 × 离线推送</span>
+            <span class="preview-badge"><svg><use href="#webhook-icon"/></svg><span data-i18n="webhook.badge">Moderation × Offline Push</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#webhook-icon"/></svg></span><span class="card-kicker">09 / WEBHOOK</span></div>
-            <h3 id="webhook-title">内容审核与离线推送</h3>
-            <p id="webhook-description">亲眼看到发出的消息如何过「自动安检门」：手机号自动打码、违禁词拦截、离线弹手机通知。</p>
-            <ul class="features"><li>手机号自动打码</li><li>违禁词当场拦截</li><li>离线锁屏通知</li></ul>
-            <div class="card-action"><span>进入审核 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#webhook-icon"/></svg></span><span class="card-kicker" data-i18n="webhook.kicker">09 / WEBHOOK</span></div>
+            <h3 id="webhook-title" data-i18n="webhook.title">Moderation &amp; Offline Push</h3>
+            <p id="webhook-description" data-i18n="webhook.desc">Watch messages pass through a live checkpoint: phone masking, keyword blocking, and offline push alerts.</p>
+            <ul class="features"><li data-i18n="webhook.f1">Auto Phone Masking</li><li data-i18n="webhook.f2">Instant Word Block</li><li data-i18n="webhook.f3">Lock-Screen Push</li></ul>
+            <div class="card-action"><span data-i18n="webhook.action">Open Webhook Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card collab-card" data-demo="collab" href="/collabdemo/" aria-labelledby="collab-title" aria-describedby="collab-description">
           <div class="card-preview collab-preview" aria-hidden="true">
             <div class="mini-card-stage">
-              <div class="mini-topline"><strong>团队主群 · 修订与话题</strong><span><i></i>v2 已同步</span></div>
+              <div class="mini-topline"><strong data-i18n="collab.preview.title">Team Channel · Edits &amp; Threads</strong><span><i></i><span data-i18n="collab.preview.status">v2 Synced</span></span></div>
               <div class="mini-wh-rows">
-                <div class="wh-row rewrite"><b>原地修订</b><span>v1 → v2 乐观锁保护（409 防覆盖）</span></div>
-                <div class="wh-row offline"><b>分支话题</b><span>t1/2/... · 3 条讨论不刷屏主群</span></div>
-                <div class="wh-row ok"><b>事件表态</b><span>👍 2 · 🎉 1 · ✅ 已确认</span></div>
+                <div class="wh-row rewrite"><b data-i18n="collab.preview.r1Tag">In-Place Edit</b><span data-i18n="collab.preview.r1Text">v1 → v2 optimistic lock (409 guard)</span></div>
+                <div class="wh-row offline"><b data-i18n="collab.preview.r2Tag">Thread</b><span data-i18n="collab.preview.r2Text">t1/2/... · 3 replies off main feed</span></div>
+                <div class="wh-row ok"><b data-i18n="collab.preview.r3Tag">Reactions</b><span data-i18n="collab.preview.r3Text">👍 2 · 🎉 1 · ✅ Approved</span></div>
               </div>
             </div>
-            <span class="preview-badge"><svg><use href="#collab-icon"/></svg>编辑 × 话题 × 表态</span>
+            <span class="preview-badge"><svg><use href="#collab-icon"/></svg><span data-i18n="collab.badge">Edit × Thread × React</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#collab-icon"/></svg></span><span class="card-kicker">10 / COLLABORATION</span></div>
-            <h3 id="collab-title">团队协同与消息演化</h3>
-            <p id="collab-description">体验发完消息后的持续演化：原地修订冲突保护、分支话题讨论串与不刷屏的表情表态。</p>
-            <ul class="features"><li>乐观锁编辑 (409)</li><li>原生 Thread 话题</li><li>Event Lane 表态</li></ul>
-            <div class="card-action"><span>进入协同 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#collab-icon"/></svg></span><span class="card-kicker" data-i18n="collab.kicker">10 / COLLABORATION</span></div>
+            <h3 id="collab-title" data-i18n="collab.title">Team Collab &amp; Evolution</h3>
+            <p id="collab-description" data-i18n="collab.desc">See messages evolve after sending: optimistic-lock edits, derived Threads, and quiet emoji reactions.</p>
+            <ul class="features"><li data-i18n="collab.f1">Optimistic Edit (409)</li><li data-i18n="collab.f2">Native Threads</li><li data-i18n="collab.f3">Event Lane Reactions</li></ul>
+            <div class="card-action"><span data-i18n="collab.action">Open Collab Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card groupguard-card" data-demo="groupguard" href="/groupguarddemo/" aria-labelledby="groupguard-title" aria-describedby="groupguard-description">
           <div class="card-preview groupguard-preview" aria-hidden="true">
             <div class="mini-card-stage">
-              <div class="mini-topline"><strong>企业群治理 · 隐私边界</strong><span><i></i>权限毫秒生效</span></div>
+              <div class="mini-topline"><strong data-i18n="groupguard.preview.title">Group Policy · Privacy Floor</strong><span><i></i><span data-i18n="groupguard.preview.status">Instant Policy</span></span></div>
               <div class="mini-wh-rows">
-                <div class="wh-row offline"><b>历史隔离</b><span>新人 Charlie 绝对看不到入群前机密</span></div>
-                <div class="wh-row rewrite"><b>公告白名单</b><span>仅群主发言，普通成员拒发 (13)</span></div>
-                <div class="wh-row reject"><b>黑名单 / 禁言</b><span>拉黑 (4) · 全群禁言 (25) · 清空不复活</span></div>
+                <div class="wh-row offline"><b data-i18n="groupguard.preview.r1Tag">History Floor</b><span data-i18n="groupguard.preview.r1Text">Charlie cannot see pre-join secrets</span></div>
+                <div class="wh-row rewrite"><b data-i18n="groupguard.preview.r2Tag">Allowlist</b><span data-i18n="groupguard.preview.r2Text">Owner only; members blocked (13)</span></div>
+                <div class="wh-row reject"><b data-i18n="groupguard.preview.r3Tag">Deny / Mute</b><span data-i18n="groupguard.preview.r3Text">Block (4) · Mute (25) · Clean Clear</span></div>
               </div>
             </div>
-            <span class="preview-badge"><svg><use href="#groupguard-icon"/></svg>权限管控 × 历史隔离</span>
+            <span class="preview-badge"><svg><use href="#groupguard-icon"/></svg><span data-i18n="groupguard.badge">Policy × History Floor</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#groupguard-icon"/></svg></span><span class="card-kicker">11 / GROUP GOVERNANCE</span></div>
-            <h3 id="groupguard-title">群治理与隐私边界</h3>
-            <p id="groupguard-description">一屏体验新成员历史可见性隔离、清空记录不复活、公告白名单、全群禁言与拉黑踢人。</p>
-            <ul class="features"><li>JoinSeq 历史隔离</li><li>公告白名单 / 拉黑</li><li>清空记录不复活</li></ul>
-            <div class="card-action"><span>进入群治理 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#groupguard-icon"/></svg></span><span class="card-kicker" data-i18n="groupguard.kicker">11 / GROUP GOVERNANCE</span></div>
+            <h3 id="groupguard-title" data-i18n="groupguard.title">Group Governance &amp; Privacy</h3>
+            <p id="groupguard-description" data-i18n="groupguard.desc">Test pre-join history isolation, non-resurrecting clear, announcement allowlists, group mute, and denylists.</p>
+            <ul class="features"><li data-i18n="groupguard.f1">JoinSeq Isolation</li><li data-i18n="groupguard.f2">Allowlist / Denylist</li><li data-i18n="groupguard.f3">Permanent Clear</li></ul>
+            <div class="card-action"><span data-i18n="groupguard.action">Open Governance Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card cmd-card" data-demo="cmd" href="/cmddemo/" aria-labelledby="cmd-title" aria-describedby="cmd-description">
           <div class="card-preview cmd-preview" aria-hidden="true">
             <div class="mini-card-stage">
-              <div class="mini-topline"><strong>业务指令通道 · SyncOnce</strong><span><i></i>会话污染 0</span></div>
+              <div class="mini-topline"><strong data-i18n="cmd.preview.title">Business CMD · SyncOnce</strong><span><i></i><span data-i18n="cmd.preview.status">0 Inbox Noise</span></span></div>
               <div class="mini-wh-rows">
-                <div class="wh-row ok"><b>订单驱动</b><span>已下单 → 已支付 → 已发货实时跳变</span></div>
-                <div class="wh-row offline"><b>断网追平</b><span>离线囤 3 条指令，上线按序回放 ACK</span></div>
-                <div class="wh-row rewrite"><b>严格隔离</b><span>不进聊天列表 · 不加未读红点</span></div>
+                <div class="wh-row ok"><b data-i18n="cmd.preview.r1Tag">Order Flow</b><span data-i18n="cmd.preview.r1Text">Placed → Paid → Shipped in real time</span></div>
+                <div class="wh-row offline"><b data-i18n="cmd.preview.r2Tag">Offline Sync</b><span data-i18n="cmd.preview.r2Text">3 queued CMDs replayed in order + ACK</span></div>
+                <div class="wh-row rewrite"><b data-i18n="cmd.preview.r3Tag">Zero Noise</b><span data-i18n="cmd.preview.r3Text">No chat list entry · No unread badge</span></div>
               </div>
             </div>
-            <span class="preview-badge"><svg><use href="#cmd-icon"/></svg>静默指令 × 断网追平</span>
+            <span class="preview-badge"><svg><use href="#cmd-icon"/></svg><span data-i18n="cmd.badge">Silent CMD × Offline Sync</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#cmd-icon"/></svg></span><span class="card-kicker">12 / SYNC-ONCE CMD</span></div>
-            <h3 id="cmd-title">业务指令与静默同步</h3>
-            <p id="cmd-description">演示 IM 作为可靠业务信令底座：驱动订单进度与皮肤热更新，离线不丢且 0 污染聊天列表。</p>
-            <ul class="features"><li>SyncOnce 静默指令</li><li>断网按序追平 ACK</li><li>零会话列表污染</li></ul>
-            <div class="card-action"><span>进入指令 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#cmd-icon"/></svg></span><span class="card-kicker" data-i18n="cmd.kicker">12 / SYNC-ONCE CMD</span></div>
+            <h3 id="cmd-title" data-i18n="cmd.title">Business CMD &amp; Silent Sync</h3>
+            <p id="cmd-description" data-i18n="cmd.desc">Use IM as a reliable signaling bus: drive order state and live theme updates with zero inbox pollution.</p>
+            <ul class="features"><li data-i18n="cmd.f1">SyncOnce Silent CMD</li><li data-i18n="cmd.f2">Ordered Offline ACK</li><li data-i18n="cmd.f3">Zero Inbox Pollution</li></ul>
+            <div class="card-action"><span data-i18n="cmd.action">Open CMD Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card whiteboard-card" data-demo="whiteboard" href="/whiteboarddemo/" aria-labelledby="whiteboard-title" aria-describedby="whiteboard-description">
           <div class="card-preview whiteboard-preview" aria-hidden="true">
             <div class="mini-card-stage">
-              <div class="mini-topline"><strong>双层协同画板 · Alice × Bob</strong><span><i></i>实时同步</span></div>
+              <div class="mini-topline"><strong data-i18n="whiteboard.preview.title">Dual-Layer Board · Alice × Bob</strong><span><i></i><span data-i18n="whiteboard.preview.status">Live Sync</span></span></div>
               <div class="mini-wh-rows">
-                <div class="wh-row rewrite"><b>no_persist</b><span>高频光标移动 + 虚线预览 · 0 落盘</span></div>
-                <div class="wh-row ok"><b>durable seq</b><span>矢量笔画/图形严格定序 · 刷新 100% 还原</span></div>
-                <div class="wh-row offline"><b>断网补帧</b><span>离线作画排队，重连 /channel/messagesync 秒补</span></div>
+                <div class="wh-row rewrite"><b data-i18n="whiteboard.preview.r1Tag">no_persist</b><span data-i18n="whiteboard.preview.r1Text">Live cursor &amp; preview · 0 disk writes</span></div>
+                <div class="wh-row ok"><b data-i18n="whiteboard.preview.r2Tag">durable seq</b><span data-i18n="whiteboard.preview.r2Text">Ordered strokes · 100% reload replay</span></div>
+                <div class="wh-row offline"><b data-i18n="whiteboard.preview.r3Tag">Catch-Up</b><span data-i18n="whiteboard.preview.r3Text">Offline queue synced on reconnect</span></div>
               </div>
             </div>
-            <span class="preview-badge"><svg><use href="#whiteboard-icon"/></svg>瞬态光标 × 持久重放</span>
+            <span class="preview-badge"><svg><use href="#whiteboard-icon"/></svg><span data-i18n="whiteboard.badge">Transient × Durable Replay</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#whiteboard-icon"/></svg></span><span class="card-kicker">13 / WHITEBOARD</span></div>
-            <h3 id="whiteboard-title">多人实时协同画板</h3>
-            <p id="whiteboard-description">打破 IM 只能聊天的印象：高频光标走瞬态通道零落盘，落笔矢量有序持久化、断网重连秒补帧。</p>
-            <ul class="features"><li>瞬态光标零落盘</li><li>断网重连增量补帧</li><li>刷新 100% 重放</li></ul>
-            <div class="card-action"><span>进入画板 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#whiteboard-icon"/></svg></span><span class="card-kicker" data-i18n="whiteboard.kicker">13 / WHITEBOARD</span></div>
+            <h3 id="whiteboard-title" data-i18n="whiteboard.title">Realtime Collaborative Board</h3>
+            <p id="whiteboard-description" data-i18n="whiteboard.desc">Beyond chat: transient zero-disk cursors paired with ordered durable strokes and instant reconnect catch-up.</p>
+            <ul class="features"><li data-i18n="whiteboard.f1">Zero-Disk Cursors</li><li data-i18n="whiteboard.f2">Reconnect Catch-Up</li><li data-i18n="whiteboard.f3">100% Reload Replay</li></ul>
+            <div class="card-action"><span data-i18n="whiteboard.action">Open Whiteboard Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card call-card" data-demo="call" href="/calldemo/" aria-labelledby="call-title" aria-describedby="call-description">
           <div class="card-preview call-preview" aria-hidden="true">
             <div class="mini-card-stage">
-              <div class="mini-topline"><strong>1 对 1 呼叫信令 · 双端同振</strong><span><i></i>手机 + 电脑</span></div>
+              <div class="mini-topline"><strong data-i18n="call.preview.title">1-on-1 Call · Dual Ringing</strong><span><i></i><span data-i18n="call.preview.status">Phone + PC</span></span></div>
               <div class="mini-wh-rows">
-                <div class="wh-row rewrite"><b>no_persist</b><span>call.invite 双端同振 + ICE 实时协商</span></div>
-                <div class="wh-row offline"><b>sync_once</b><span>手机点击接听 → 电脑瞬间自动止振</span></div>
-                <div class="wh-row ok"><b>持久卡片</b><span>挂断/离线未接落盘单聊记录，0 污染列表</span></div>
+                <div class="wh-row rewrite"><b data-i18n="call.preview.r1Tag">no_persist</b><span data-i18n="call.preview.r1Text">call.invite dual ring + ICE exchange</span></div>
+                <div class="wh-row offline"><b data-i18n="call.preview.r2Tag">sync_once</b><span data-i18n="call.preview.r2Text">Answer on phone → PC stops ringing</span></div>
+                <div class="wh-row ok"><b data-i18n="call.preview.r3Tag">Call Card</b><span data-i18n="call.preview.r3Text">Missed/ended call logged cleanly</span></div>
               </div>
             </div>
-            <span class="preview-badge"><svg><use href="#call-icon"/></svg>双端同振 × 跨端止振</span>
+            <span class="preview-badge"><svg><use href="#call-icon"/></svg><span data-i18n="call.badge">Dual Ring × Stop-Ring CMD</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#call-icon"/></svg></span><span class="card-kicker">14 / CALL SIGNALING</span></div>
-            <h3 id="call-title">音视频呼叫信令台</h3>
-            <p id="call-description">生产级 WebRTC/VoIP 信令范式：在线探测、手机电脑同振、一端接听他端秒止振与未接通话卡片。</p>
-            <ul class="features"><li>手机 / 电脑双端同振</li><li>SyncOnce 跨端止振</li><li>离线探测与通话卡片</li></ul>
-            <div class="card-action"><span>进入信令 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#call-icon"/></svg></span><span class="card-kicker" data-i18n="call.kicker">14 / CALL SIGNALING</span></div>
+            <h3 id="call-title" data-i18n="call.title">Audio/Video Call Signaling</h3>
+            <p id="call-description" data-i18n="call.desc">Production WebRTC/VoIP signaling: presence probing, phone + PC ringing, instant cross-device stop-ring, and call cards.</p>
+            <ul class="features"><li data-i18n="call.f1">Phone + PC Ringing</li><li data-i18n="call.f2">SyncOnce Stop-Ring</li><li data-i18n="call.f3">Presence &amp; Call Cards</li></ul>
+            <div class="card-action"><span data-i18n="call.action">Open Signaling Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
         <a class="demo-card trace-card" data-demo="trace" href="/tracedemo/" aria-labelledby="trace-title" aria-describedby="trace-description">
           <div class="card-preview trace-preview" aria-hidden="true">
             <div class="mini-trace-stage">
-              <div class="mini-topline"><strong>X-WK-Trace-ID · 内核 X 光透视台</strong><span><i></i>256 Hash Slots</span></div>
+              <div class="mini-topline"><strong data-i18n="trace.preview.title">X-WK-Trace-ID · Kernel X-Ray</strong><span><i></i><span data-i18n="trace.preview.status">256 Hash Slots</span></span></div>
               <div class="mini-trace-bars">
                 <div class="trace-bar-row"><span>replica.leader.local_durable</span><b>4.47 ms</b><i style="width:84%"></i></div>
                 <div class="trace-bar-row"><span>replica.leader.quorum_wait</span><b>34.7 µs</b><i style="width:14%"></i></div>
                 <div class="trace-bar-row"><span>channel.append.local</span><b>5.35 ms</b><i style="width:96%"></i></div>
               </div>
-              <div class="mini-trace-foot">实时高亮递进 commit_index 的 Raft Slot · 零落盘拦截证明 · /top/v1 脉搏</div>
+              <div class="mini-trace-foot" data-i18n="trace.preview.foot">Live Raft Slot commit_index · Pre-storage block proof · /top/v1 pulse</div>
             </div>
-            <span class="preview-badge"><svg><use href="#trace-icon"/></svg>全链路诊断 × 256 槽</span>
+            <span class="preview-badge"><svg><use href="#trace-icon"/></svg><span data-i18n="trace.badge">Full Trace × 256 Slots</span></span>
           </div>
           <div class="card-content">
-            <div class="card-heading"><span class="scenario-icon"><svg><use href="#trace-icon"/></svg></span><span class="card-kicker">15 / TRACE X-RAY · DIAGNOSTICS</span></div>
-            <h3 id="trace-title">消息全链路 X 光透视台</h3>
-            <p id="trace-description">发送带 X-WK-Trace-ID 的真实消息，微秒级火焰条透视 Pebble 落盘、Raft Slot 递进、黑名单零落盘拦截与实时引擎脉搏。</p>
-            <ul class="features"><li>微秒级内核火焰条</li><li>Raft Slot 实时高亮</li><li>ClientMsgNo 精确反查</li></ul>
-            <div class="card-action"><span>进入 X 光 Demo</span><svg><use href="#arrow-icon"/></svg></div>
+            <div class="card-heading"><span class="scenario-icon"><svg><use href="#trace-icon"/></svg></span><span class="card-kicker" data-i18n="trace.kicker">15 / TRACE X-RAY · DIAGNOSTICS</span></div>
+            <h3 id="trace-title" data-i18n="trace.title">Message Trace X-Ray</h3>
+            <p id="trace-description" data-i18n="trace.desc">Send real X-WK-Trace-ID messages and inspect microsecond Pebble writes, Raft Slot commits, pre-storage blocks, and engine pulse.</p>
+            <ul class="features"><li data-i18n="trace.f1">Microsecond Flame Bars</li><li data-i18n="trace.f2">Live Raft Slot Highlight</li><li data-i18n="trace.f3">ClientMsgNo Lookup</li></ul>
+            <div class="card-action"><span data-i18n="trace.action">Open X-Ray Demo</span><svg><use href="#arrow-icon"/></svg></div>
           </div>
         </a>
       </div>
     </section>
-    <section class="developer-note" aria-label="开发者提示"><div class="developer-icon">&lt;/&gt;</div><div><h2>从体验，走向你的产品。</h2><p>十五个场景的接入代码，都在 <code>demo/</code> 目录中。</p></div><a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener">查看项目源码 <svg><use href="#arrow-icon"/></svg></a></section>
+    <section class="developer-note" data-i18n-aria="devNote.aria" aria-label="Developer note"><div class="developer-icon">&lt;/&gt;</div><div><h2 data-i18n="devNote.title">From demo to your product.</h2><p data-i18n-html="devNote.desc">Integration code for all 15 scenarios lives in <code>demo/</code>.</p></div><a href="https://github.com/WuKongIM/WuKongIM" target="_blank" rel="noopener"><span data-i18n="devNote.cta">View Source Code</span> <svg><use href="#arrow-icon"/></svg></a></section>
   </main>
-  <footer class="site-footer page-width"><span><span class="footer-logo">W</span>WuKongIM · 消息连接一切</span><a href="#demos">选择一个 Demo，开始体验 ↑</a></footer>
+  <footer class="site-footer page-width"><span><span class="footer-logo">W</span><span data-i18n="footer.tagline">WuKongIM · Messaging Connects Everything</span></span><a href="#demos" data-i18n="footer.backToTop">Pick a demo to get started ↑</a></footer>
 </body>
 </html>

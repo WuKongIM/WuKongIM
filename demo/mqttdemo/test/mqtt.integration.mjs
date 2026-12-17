@@ -104,7 +104,7 @@ try {
       if (text.includes('"mqtt_demo"')) receivedFrames.push({ time: new Date().toISOString(), receiver: staff ? 'staff' : 'device', bytes: bytes.length });
     });
   });
-  await page.goto(base + '/mqttdemo/?home=' + encodeURIComponent(api + '/demos/'));
+  await page.goto(base + '/mqttdemo/?lang=zh-CN&home=' + encodeURIComponent(api + '/demos/'));
   check('home_link_preserves_catalog', await page.locator('[data-demo-home]').getAttribute('href') === api + '/demos/');
   const provisioned = page.waitForResponse(response => response.url() === base + '/mqttdemo/api/session' && response.request().method() === 'POST');
   await page.locator('#start').click();
@@ -188,14 +188,14 @@ try {
   const observations = await page.locator('#staff-events [data-message-id]').evaluateAll(items => items.map(item => ({ kind: item.getAttribute('data-kind'), message_id: item.getAttribute('data-message-id'), text: item.textContent })));
   await writeFile(join(evidence, 'messages.json'), JSON.stringify(observations, null, 2));
   const mobile = await browser.newPage({ viewport: { width: 390, height: 844 } });
-  await mobile.goto(base + '/mqttdemo/');
+  await mobile.goto(base + '/mqttdemo/?lang=zh-CN');
   await mobile.locator('[data-view="staff"]').click();
   check('mobile_staff_tab_works', await mobile.locator('#staff-panel').isVisible());
   check('mobile_has_no_horizontal_overflow', await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await mobile.screenshot({ path: join(evidence, '07-mobile.png'), fullPage: true }); await mobile.close();
 
   const failure = await browser.newPage();
-  await failure.goto(api + '/mqttdemo/');
+  await failure.goto(api + '/mqttdemo/?lang=zh-CN');
   await failure.locator('#settings-toggle').click();
   await failure.locator('#backend-url').fill('http://127.0.0.1:1');
   await failure.locator('#settings-save').click();
@@ -208,7 +208,7 @@ try {
     const response = await route.fetch(), session = await response.json(); session.staff.token = 'invalid-fixture-token';
     await route.fulfill({ response, json: session });
   });
-  await authFailure.goto(base + '/mqttdemo/'); await authFailure.locator('#start').click();
+  await authFailure.goto(base + '/mqttdemo/?lang=zh-CN'); await authFailure.locator('#start').click();
   await authFailure.locator('#error').filter({ hasText: 'MQTT 连接失败' }).waitFor();
   check('real_broker_rejects_invalid_staff_credentials', await authFailure.locator('#staff-status').textContent() === '离线');
   await authFailure.screenshot({ path: join(evidence, '09-mqtt-auth-failure.png'), fullPage: true }); await authFailure.close();

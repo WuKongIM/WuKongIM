@@ -2,6 +2,7 @@ import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { explicitLocale, resolveLocale, t } from './i18n.mjs';
 import { SwarmManager } from './swarm.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5181);
@@ -41,18 +42,18 @@ function isLoopbackHost(hostHeader) {
   return parsed;
 }
 
-function applyOriginGuard(req, res, hostUrl) {
+function applyOriginGuard(req, res, hostUrl, lang) {
   const allowedOrigins = new Set([hostUrl.origin, `https://${hostUrl.host}`, apiUrl.origin]);
   const origin = req.headers.origin;
   if (origin) {
     if (!allowedOrigins.has(origin)) {
-      sendJSON(res, 403, { error: 'origin_not_allowed' });
+      sendJSON(res, 403, { code: 'origin_not_allowed', error: t(lang, 'err_origin_not_allowed') });
       return false;
     }
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
   } else if (req.headers['sec-fetch-site'] === 'cross-site') {
-    sendJSON(res, 403, { error: 'cross_site_blocked' });
+    sendJSON(res, 403, { code: 'cross_site_blocked', error: t(lang, 'err_cross_site_blocked') });
     return false;
   }
   return true;
@@ -68,10 +69,10 @@ function sendJSON(res, status, payload) {
   res.end(body);
 }
 
-async function readJSONBody(req) {
+async function readJSONBody(req, lang) {
   const ct = String(req.headers['content-type'] || '');
   if (!/^application\/json(?:\s*;|$)/i.test(ct)) {
-    const err = new Error('content_type_must_be_json');
+    const err = new Error(t(lang, 'err_content_type_json'));
     err.status = 415;
     throw err;
   }
@@ -80,7 +81,7 @@ async function readJSONBody(req) {
   for await (const chunk of req) {
     total += chunk.length;
     if (total > MAX_BODY_BYTES) {
-      const err = new Error('body_too_large');
+      const err = new Error(t(lang, 'err_body_too_large'));
       err.status = 413;
       throw err;
     }
@@ -91,13 +92,21 @@ async function readJSONBody(req) {
   try {
     return JSON.parse(text);
   } catch {
-    const err = new Error('invalid_json');
+    const err = new Error(t(lang, 'err_invalid_json'));
     err.status = 400;
     throw err;
   }
 }
 
-async function serveStatic(req, res, pathname) {
+async function readOptionalJSONBody(req, lang) {
+  const ct = String(req.headers['content-type'] || '');
+  if (/^application\/json(?:\s*;|$)/i.test(ct)) {
+    return readJSONBody(req, lang);
+  }
+  return {};
+}
+
+async function serveStatic(req, res, pathname, lang) {
   let rel = pathname.slice('/swarmdemo/'.length);
   if (rel === '') {
     const html = await readFile(join(distRoot, 'index.html'), 'utf8');
@@ -119,23 +128,23 @@ async function serveStatic(req, res, pathname) {
   try {
     decoded = decodeURIComponent(rel);
   } catch {
-    sendJSON(res, 400, { error: 'malformed_path' });
+    sendJSON(res, 400, { code: 'malformed_path', error: t(lang, 'err_malformed_path') });
     return;
   }
   const filename = resolve(distRoot, decoded);
   if (!filename.startsWith(distRoot + sep)) {
-    sendJSON(res, 403, { error: 'path_forbidden' });
+    sendJSON(res, 403, { code: 'path_forbidden', error: t(lang, 'err_path_forbidden') });
     return;
   }
   let info;
   try {
     info = await stat(filename);
   } catch {
-    sendJSON(res, 404, { error: 'not_found' });
+    sendJSON(res, 404, { code: 'not_found', error: t(lang, 'err_not_found') });
     return;
   }
   if (!info.isFile()) {
-    sendJSON(res, 404, { error: 'not_found' });
+    sendJSON(res, 404, { code: 'not_found', error: t(lang, 'err_not_found') });
     return;
   }
   const data = await readFile(filename);
@@ -150,7 +159,8 @@ async function serveStatic(req, res, pathname) {
   else res.end(data);
 }
 
-async function handleAPI(req, res, pathname) {
+async function handleAPI(req, res, reqUrl, lang) {
+  const { pathname } = reqUrl;
   if (pathname === '/swarmdemo/api/health' && req.method === 'GET') {
     if (shuttingDown) {
       sendJSON(res, 503, { ready: false });
@@ -161,14 +171,16 @@ async function handleAPI(req, res, pathname) {
   }
 
   if (pathname === '/swarmdemo/api/sessions' && req.method === 'POST') {
-    const out = await manager.createSession();
+    const body = await readOptionalJSONBody(req, lang);
+    const reqLang = resolveLocale(req, reqUrl, body);
+    const out = await manager.createSession({ lang: reqLang });
     sendJSON(res, 200, out);
     return;
   }
 
   const m = pathname.match(/^\/swarmdemo\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/([a-z-]+))?$/);
   if (!m) {
-    sendJSON(res, 404, { error: 'not_found' });
+    sendJSON(res, 404, { code: 'not_found', error: t(lang, 'err_not_found') });
     return;
   }
   const [, sessionId, action = ''] = m;
@@ -179,60 +191,79 @@ async function handleAPI(req, res, pathname) {
     return;
   }
   if (action === 'telemetry' && req.method === 'GET') {
-    manager.attachTelemetrySSE(sessionId, res);
+    const explicit = explicitLocale(req, reqUrl);
+    if (explicit) manager.setSessionLang(sessionId, explicit);
+    manager.attachTelemetrySSE(sessionId, res, lang);
     return;
   }
   if (action === 'state' && req.method === 'GET') {
-    const state = await manager.getState(sessionId);
+    const explicit = explicitLocale(req, reqUrl);
+    if (explicit) manager.setSessionLang(sessionId, explicit);
+    const state = await manager.getState(sessionId, lang);
     sendJSON(res, 200, state);
     return;
   }
   if (action === 'member-attributes' && req.method === 'POST') {
-    const body = await readJSONBody(req);
-    const out = await manager.updateMemberAttributes(sessionId, body.updates || []);
+    const body = await readJSONBody(req, lang);
+    const reqLang = resolveLocale(req, reqUrl, body);
+    const explicit = explicitLocale(req, reqUrl, body);
+    if (explicit) manager.setSessionLang(sessionId, explicit);
+    const out = await manager.updateMemberAttributes(sessionId, body.updates || [], reqLang);
     sendJSON(res, 200, out || { ok: true });
     return;
   }
   if (action === 'policy' && req.method === 'POST') {
-    const body = await readJSONBody(req);
-    const out = await manager.updatePolicy(sessionId, body.agent_group_policy || body);
+    const body = await readJSONBody(req, lang);
+    const reqLang = resolveLocale(req, reqUrl, body);
+    const explicit = explicitLocale(req, reqUrl, body);
+    if (explicit) manager.setSessionLang(sessionId, explicit);
+    const out = await manager.updatePolicy(sessionId, body.agent_group_policy || body, reqLang);
     sendJSON(res, 200, out || { ok: true });
     return;
   }
   if (action === 'sync' && req.method === 'POST') {
-    const body = await readJSONBody(req);
+    const body = await readJSONBody(req, lang);
+    const reqLang = resolveLocale(req, reqUrl, body);
+    const explicit = explicitLocale(req, reqUrl, body);
+    if (explicit) manager.setSessionLang(sessionId, explicit);
     const out = await manager.syncMessages(sessionId, {
       channelId: body.channel_id,
       channelType: body.channel_type,
       limit: body.limit,
-    });
+    }, reqLang);
     sendJSON(res, 200, out || { messages: [] });
     return;
   }
   if (action === 'test-readonly' && req.method === 'POST') {
-    const out = await manager.testReadOnlySend(sessionId);
+    const body = await readOptionalJSONBody(req, lang);
+    const reqLang = resolveLocale(req, reqUrl, body);
+    const explicit = explicitLocale(req, reqUrl, body);
+    if (explicit) manager.setSessionLang(sessionId, explicit);
+    const out = await manager.testReadOnlySend(sessionId, reqLang);
     sendJSON(res, 200, out);
     return;
   }
 
-  sendJSON(res, 405, { error: 'method_not_allowed' });
+  sendJSON(res, 405, { code: 'method_not_allowed', error: t(lang, 'err_method_not_allowed') });
 }
 
 const server = http.createServer(async (req, res) => {
+  const initialLang = resolveLocale(req);
   const hostUrl = isLoopbackHost(req.headers.host);
   if (!hostUrl) {
-    sendJSON(res, 403, { error: 'loopback_only' });
+    sendJSON(res, 403, { code: 'loopback_only', error: t(initialLang, 'err_loopback_only') });
     return;
   }
 
   const reqUrl = new URL(req.url || '/', hostUrl);
   const { pathname, search } = reqUrl;
+  const lang = resolveLocale(req, reqUrl);
 
   if (req.method === 'OPTIONS') {
-    if (!applyOriginGuard(req, res, hostUrl)) return;
+    if (!applyOriginGuard(req, res, hostUrl, lang)) return;
     res.writeHead(204, {
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Allow-Headers': 'Content-Type, X-WK-Demo-Lang, Accept-Language',
       'Access-Control-Max-Age': '600',
     });
     res.end();
@@ -246,20 +277,20 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname.startsWith('/swarmdemo/api/')) {
-    if (!applyOriginGuard(req, res, hostUrl)) return;
+    if (!applyOriginGuard(req, res, hostUrl, lang)) return;
     if (pathname !== '/swarmdemo/api/health' && !pathname.endsWith('/telemetry')) {
       if (activeRequests >= 16) {
-        sendJSON(res, 429, { error: 'busy' });
+        sendJSON(res, 429, { code: 'busy', error: t(lang, 'err_busy') });
         return;
       }
       activeRequests++;
     }
     try {
-      await handleAPI(req, res, pathname);
+      await handleAPI(req, res, reqUrl, lang);
     } catch (err) {
       const status = Number(err?.status) || 500;
       if (!res.headersSent) {
-        sendJSON(res, status, { error: err?.message || 'internal_error', ...(err?.payload ? { detail: err.payload } : {}) });
+        sendJSON(res, status, { error: err?.message || t(lang, 'err_internal'), ...(err?.payload ? { detail: err.payload } : {}) });
       }
     } finally {
       if (pathname !== '/swarmdemo/api/health' && !pathname.endsWith('/telemetry')) {
@@ -271,14 +302,14 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname.startsWith('/swarmdemo/') && (req.method === 'GET' || req.method === 'HEAD')) {
     try {
-      await serveStatic(req, res, pathname);
+      await serveStatic(req, res, pathname, lang);
     } catch (err) {
-      if (!res.headersSent) sendJSON(res, 500, { error: err?.message || 'static_error' });
+      if (!res.headersSent) sendJSON(res, 500, { error: err?.message || t(lang, 'err_static') });
     }
     return;
   }
 
-  sendJSON(res, 404, { error: 'not_found' });
+  sendJSON(res, 404, { code: 'not_found', error: t(lang, 'err_not_found') });
 });
 
 server.requestTimeout = 15000;

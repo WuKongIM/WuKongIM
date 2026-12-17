@@ -1,8 +1,18 @@
-/// <reference types="vite/client" />
 import '../../shared/home.css';
 import './style.css';
 import { demoHomeURL } from '../../shared/home';
+import {
+  bindLanguageSwitcher,
+  demoLangHeaders,
+  getDemoLocale,
+  initDemoLocale,
+  onDemoLocaleChange,
+  renderLanguageSwitcherHTML,
+} from '../../shared/i18n';
+import { t, type CmdI18nKey } from './i18n';
 import { CmdWSClient, decodePayloadJSON, headerFlag, type RecvFrame } from './wsClient';
+
+initDemoLocale();
 
 interface SessionBootstrap {
   sessionId: string;
@@ -38,18 +48,38 @@ interface InspectState {
 
 interface ActivityItem {
   kind: 'cmd' | 'transient' | 'chat';
-  time: string;
-  badge: string;
-  text: string;
+  ts: number;
+  badgeKey: CmdI18nKey;
+  badgeParams?: Record<string, string | number>;
+  textKey: CmdI18nKey;
+  textParams?: Record<string, string | number>;
+  stepIndex?: number;
+  themeValue?: 'dark' | 'light';
+  pulseTs?: number;
 }
 
 interface LogEntry {
-  time: string;
+  ts: number;
   tone: 'ok' | 'warn' | 'blue' | 'info';
-  text: string;
+  key: CmdI18nKey;
+  params?: Record<string, string | number>;
+  source?: 'live' | 'sync';
 }
 
-const ORDER_STEPS = ['已下单', '已支付', '已发货', '已签收'];
+interface NarratorState {
+  tone: '' | 'ok' | 'warn' | 'err' | 'blue';
+  key: CmdI18nKey;
+  params?: Record<string, string | number>;
+  stepIndex?: number;
+}
+
+type ErrorState =
+  | null
+  | { key: CmdI18nKey; params?: Record<string, string | number> }
+  | { raw: string };
+
+const ORDER_STEP_KEYS: readonly CmdI18nKey[] = ['orderStep0', 'orderStep1', 'orderStep2', 'orderStep3'];
+const PRESET_BANNER_KEYS: readonly CmdI18nKey[] = ['inputBannerDefault', 'presetBannerQuick', 'presetOffline3Detail'];
 
 const app = document.getElementById('app')!;
 const backendMeta = document.querySelector<HTMLMetaElement>('meta[name="wk-cmd-backend"]')?.content;
@@ -64,11 +94,18 @@ let busy = false;
 let orderStep = 0;
 let appDarkTheme = false;
 let promoBanner = '';
+let promoBannerPresetKey: CmdI18nKey | null = null;
 let lastPulseText = '';
+let lastPulsePresetTs: number | null = null;
 let executedCmdIds = new Set<string>();
 let chatMessages: Array<{ id: string; messageSeq: number; content: string; source: 'live' | 'recovered' }> = [];
 let activity: ActivityItem[] = [];
 let logs: LogEntry[] = [];
+let narratorState: NarratorState = { tone: '', key: 'narratorInit' };
+let errorState: ErrorState = null;
+
+let lastDefaultBanner = t('inputBannerDefault');
+let lastDefaultChat = t('inputChatDefault');
 
 let inspectData: InspectState = {
   sysUid: '',
@@ -93,33 +130,46 @@ function esc(value: unknown): string {
     .replace(/"/g, '&quot;');
 }
 
-function nowTime(): string {
-  return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+function formatTime(ts: number): string {
+  return new Date(ts).toLocaleTimeString(getDemoLocale(), { hour12: false });
 }
 
-// Mount static shell & all <input> elements ONCE so live WS updates NEVER clobber typing or IME.
+function orderStepLabel(index: number): string {
+  const safeIdx = Math.max(0, Math.min(ORDER_STEP_KEYS.length - 1, index));
+  return t(ORDER_STEP_KEYS[safeIdx]);
+}
+
+function detectBannerPresetKey(text: string): CmdI18nKey | null {
+  for (const key of PRESET_BANNER_KEYS) {
+    if (text === t(key)) return key;
+  }
+  return null;
+}
+
+// Mount static shell & all <input> elements ONCE so live WS updates & locale switches NEVER clobber typing or IME.
 app.innerHTML = `
   <div class="page">
     <header class="topbar">
       <div class="topbar-left">
-        <a class="demo-home-link" href="${esc(homeHref)}"><span aria-hidden="true">←</span>返回首页</a>
-        <div class="brand-pill"><span class="brand-badge">W</span>业务指令与静默同步</div>
-        <span class="chip" id="top-status">连接中…</span>
+        <a class="demo-home-link" data-demo-home href="${esc(homeHref)}"><span aria-hidden="true">←</span><span data-i18n="backHome"></span></a>
+        ${renderLanguageSwitcherHTML('cmd-lang-select')}
+        <div class="brand-pill"><span class="brand-badge">W</span><span data-i18n="brandTitle"></span></div>
+        <span class="chip" id="top-status"></span>
       </div>
       <div class="topbar-right">
-        <button class="btn" id="btn-restart">重新开始</button>
+        <button class="btn" id="btn-restart" data-i18n="btnRestart"></button>
       </div>
     </header>
 
     <div class="error-bar hidden" id="error-bar" role="alert"></div>
 
     <section class="narrator" aria-live="polite">
-      <p class="narrator-text" id="narrator-text">正在注册 System UID、绑定 CMD 指令通道并接入用户 App…</p>
+      <p class="narrator-text" id="narrator-text"></p>
       <div class="quick-row">
-        <button type="button" class="quick-btn" id="q-order">① 推订单状态（看卡片跳变且不污染聊天）</button>
-        <button type="button" class="quick-btn" id="q-theme">② 远程换肤 &amp; 发横幅（配置热更新）</button>
-        <button type="button" class="quick-btn" id="q-offline">③ 断网囤 3 条指令再上线追平</button>
-        <button type="button" class="quick-btn" id="q-chat">④ 对比发一条普通聊天消息（红点 +1）</button>
+        <button type="button" class="quick-btn" id="q-order" data-i18n="quickOrder"></button>
+        <button type="button" class="quick-btn" id="q-theme" data-i18n="quickTheme"></button>
+        <button type="button" class="quick-btn" id="q-offline" data-i18n="quickOffline"></button>
+        <button type="button" class="quick-btn" id="q-chat" data-i18n="quickChat"></button>
       </div>
     </section>
 
@@ -127,45 +177,45 @@ app.innerHTML = `
       <!-- Column 1: Business Backend -->
       <article class="stage-card">
         <div class="card-head">
-          <span class="card-title">🏢 业务后台（发指令）</span>
-          <span class="chip blue">System UID</span>
+          <span class="card-title" data-i18n="colBackendTitle"></span>
+          <span class="chip blue" data-i18n="colBackendBadge"></span>
         </div>
-        <div class="card-sub">对比发送 3 种消息：可靠静默指令、仅在线瞬时脉冲、普通持久聊天</div>
+        <div class="card-sub" data-i18n="colBackendSub"></div>
 
         <div class="action-stack">
           <div class="action-card">
             <div class="action-card-title">
-              <span>⚡ 可靠业务指令（sync_once = 1）</span>
-              <span class="chip blue">离线不丢 · 不进聊天</span>
+              <span data-i18n="cardCmdTitle"></span>
+              <span class="chip blue" data-i18n="cardCmdBadge"></span>
             </div>
             <div class="action-btn-row">
-              <button type="button" class="btn btn-sm btn-primary" id="btn-cmd-order">推进订单状态</button>
-              <button type="button" class="btn btn-sm btn-blue" id="btn-cmd-theme">远程切换夜间皮肤</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-cmd-order" data-i18n="btnCmdOrder"></button>
+              <button type="button" class="btn btn-sm btn-blue" id="btn-cmd-theme" data-i18n="btnCmdTheme"></button>
             </div>
             <form class="compose" id="form-banner">
-              <input class="text-input" id="input-banner" value="🎉 限时满 200 减 50 优惠券已到账！" placeholder="输入要推送给 App 的横幅指令…">
-              <button class="btn btn-sm" id="btn-cmd-banner" type="submit">推横幅</button>
+              <input class="text-input" id="input-banner" data-i18n-placeholder="inputBannerPlaceholder">
+              <button class="btn btn-sm" id="btn-cmd-banner" type="submit" data-i18n="btnCmdBanner"></button>
             </form>
           </div>
 
           <div class="action-card">
             <div class="action-card-title">
-              <span>💨 仅在线瞬时脉冲（no_persist = 1）</span>
-              <span class="chip warn">离线不回放</span>
+              <span data-i18n="cardPulseTitle"></span>
+              <span class="chip warn" data-i18n="cardPulseBadge"></span>
             </div>
             <div class="action-btn-row">
-              <button type="button" class="btn btn-sm btn-warn" id="btn-transient-pulse">发瞬时热度脉冲（不入库）</button>
+              <button type="button" class="btn btn-sm btn-warn" id="btn-transient-pulse" data-i18n="btnTransientPulse"></button>
             </div>
           </div>
 
           <div class="action-card">
             <div class="action-card-title">
-              <span>💬 普通聊天消息（对照参考）</span>
-              <span class="chip ok">进会话列表 · 红点 +1</span>
+              <span data-i18n="cardChatTitle"></span>
+              <span class="chip ok" data-i18n="cardChatBadge"></span>
             </div>
             <form class="compose" id="form-chat">
-              <input class="text-input" id="input-chat" value="好友小王：中午一起吃饭吗？" placeholder="以好友身份发一条普通聊天消息…">
-              <button class="btn btn-sm" id="btn-send-chat" type="submit">发聊天</button>
+              <input class="text-input" id="input-chat" data-i18n-placeholder="inputChatPlaceholder">
+              <button class="btn btn-sm" id="btn-send-chat" type="submit" data-i18n="btnSendChat"></button>
             </form>
           </div>
         </div>
@@ -176,26 +226,26 @@ app.innerHTML = `
       <!-- Column 2: WuKongIM CMD Channel -->
       <article class="stage-card channel">
         <div class="card-head">
-          <span class="card-title">⚙️ CMD 指令通道</span>
-          <span class="chip ok" id="isolation-chip">会话列表污染: 0 ✓</span>
+          <span class="card-title" data-i18n="colChannelTitle"></span>
+          <span class="chip ok" id="isolation-chip"></span>
         </div>
         <div class="gauge-grid">
           <div class="gauge">
             <div class="gauge-val blue" id="g-pending">0</div>
-            <div class="gauge-lbl">待消费指令</div>
+            <div class="gauge-lbl" data-i18n="gaugePending"></div>
           </div>
           <div class="gauge">
             <div class="gauge-val ok" id="g-acked">0</div>
-            <div class="gauge-lbl">已 ACK 游标</div>
+            <div class="gauge-lbl" data-i18n="gaugeAcked"></div>
           </div>
           <div class="gauge">
             <div class="gauge-val warn" id="g-unread">0</div>
-            <div class="gauge-lbl">聊天未读红点</div>
+            <div class="gauge-lbl" data-i18n="gaugeUnread"></div>
           </div>
         </div>
-        <div class="card-sub">下方实时展示后端发出的指令/脉冲/聊天流向与队列状态：</div>
+        <div class="card-sub" data-i18n="colChannelSub"></div>
         <div class="queue-feed" id="queue-feed">
-          <div class="empty-hint">点左侧按钮或上方快捷体验，观察三种消息通道的区别</div>
+          <div class="empty-hint" data-i18n="queueEmptyHint"></div>
         </div>
       </article>
 
@@ -204,37 +254,37 @@ app.innerHTML = `
       <!-- Column 3: User App UI -->
       <article class="stage-card app-online" id="card-app">
         <div class="card-head">
-          <span class="card-title">📱 用户 App 界面</span>
-          <div style="display:flex;align-items:center;gap:6px">
-            <span class="chip ok" id="app-status">在线 ●</span>
-            <button type="button" class="btn btn-xs btn-warn" id="btn-app-offline">模拟断网</button>
-            <button type="button" class="btn btn-xs btn-primary hidden" id="btn-app-online">恢复上线同步</button>
+          <span class="card-title" data-i18n="colAppTitle"></span>
+          <div class="card-head-actions">
+            <span class="chip ok" id="app-status"></span>
+            <button type="button" class="btn btn-xs btn-warn" id="btn-app-offline" data-i18n="btnAppOffline"></button>
+            <button type="button" class="btn btn-xs btn-primary hidden" id="btn-app-online" data-i18n="btnAppOnline"></button>
           </div>
         </div>
 
         <div class="app-preview" id="app-preview">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
-            <strong style="font-size:13px">🛍️ 我的订单 #WK-2026</strong>
-            <span class="chip" id="theme-chip">明亮皮肤</span>
+          <div class="preview-head">
+            <strong class="preview-title" data-i18n="orderTitle"></strong>
+            <span class="chip" id="theme-chip"></span>
           </div>
           <div class="promo-banner hidden" id="promo-banner"></div>
           <div class="pulse-toast hidden" id="pulse-toast"></div>
           <div class="order-card">
-            <div style="font-size:12px" class="stepper-label">订单状态由 SyncOnce 指令静默驱动：</div>
+            <div class="stepper-label" data-i18n="stepperLabel"></div>
             <div class="stepper" id="order-stepper"></div>
           </div>
         </div>
 
         <div class="chat-inbox">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
-            <strong style="font-size:12.5px">💬 普通聊天收件箱（不含 CMD 指令）</strong>
-            <div style="display:flex;align-items:center;gap:6px">
-              <span class="chip" id="chat-unread-chip">未读 0</span>
-              <button type="button" class="btn btn-xs" id="btn-clear-unread" disabled>已读</button>
+          <div class="inbox-head">
+            <strong class="inbox-title" data-i18n="chatInboxTitle"></strong>
+            <div class="inbox-head-actions">
+              <span class="chip" id="chat-unread-chip"></span>
+              <button type="button" class="btn btn-xs" id="btn-clear-unread" disabled data-i18n="btnClearUnread"></button>
             </div>
           </div>
           <div class="chat-list" id="chat-list">
-            <div class="empty-hint" style="padding:8px">聊天列表干净无污染（发再多业务指令也不会出现在这里）</div>
+            <div class="empty-hint compact" data-i18n="chatEmptyHint"></div>
           </div>
         </div>
       </article>
@@ -242,17 +292,17 @@ app.innerHTML = `
 
     <details class="drawer">
       <summary>
-        <span>🛠️ 开发者视角 · /message/cmd/bind、/message/sync、/message/syncack 与 /conversation/list 核验实录（点击展开）</span>
-        <span class="chip" id="dev-log-count">0 条记录</span>
+        <span class="drawer-summary-text" data-i18n="drawerSummary"></span>
+        <span class="chip" id="dev-log-count"></span>
       </summary>
       <div class="drawer-body">
         <div class="dev-row">
-          <span class="chip mono" id="dev-sysuid">System UID: -</span>
-          <span class="chip mono" id="dev-cmd-ch">CMD Channel: -</span>
-          <span class="chip mono" id="dev-convs">/conversation/list: []</span>
+          <span class="chip mono" id="dev-sysuid"></span>
+          <span class="chip mono" id="dev-cmd-ch"></span>
+          <span class="chip mono" id="dev-convs"></span>
         </div>
         <div class="log-list" id="log-list">
-          <div class="empty-hint">暂无协议记录</div>
+          <div class="empty-hint" data-i18n="logEmptyHint"></div>
         </div>
       </div>
     </details>
@@ -261,47 +311,122 @@ app.innerHTML = `
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
-function setNarrator(tone: '' | 'ok' | 'warn' | 'err' | 'blue', text: string): void {
+// Initialize pre-filled inputs once on mount.
+($<HTMLInputElement>('input-banner')).value = lastDefaultBanner;
+($<HTMLInputElement>('input-chat')).value = lastDefaultChat;
+
+function renderNarrator(): void {
   const el = $('narrator-text');
-  el.className = `narrator-text ${tone}`;
-  el.textContent = text;
+  el.className = `narrator-text ${narratorState.tone}`;
+  const params: Record<string, string | number> = { ...(narratorState.params || {}) };
+  if (narratorState.stepIndex !== undefined) {
+    params.step = orderStepLabel(narratorState.stepIndex);
+  }
+  el.textContent = t(narratorState.key, params);
 }
 
-function setError(msg: string): void {
+function setNarrator(
+  tone: NarratorState['tone'],
+  key: CmdI18nKey,
+  params?: Record<string, string | number>,
+  stepIndex?: number,
+): void {
+  narratorState = { tone, key, params, stepIndex };
+  renderNarrator();
+}
+
+function renderError(): void {
   const el = $('error-bar');
-  el.classList.toggle('hidden', !msg);
-  el.textContent = msg;
+  if (!errorState) {
+    el.classList.add('hidden');
+    el.textContent = '';
+    return;
+  }
+  el.classList.remove('hidden');
+  el.textContent = 'key' in errorState ? t(errorState.key, errorState.params) : errorState.raw;
 }
 
-function addLog(tone: LogEntry['tone'], text: string): void {
-  logs.unshift({ time: nowTime(), tone, text });
+function setError(next: ErrorState): void {
+  errorState = next;
+  renderError();
+}
+
+function addLog(
+  tone: LogEntry['tone'],
+  key: CmdI18nKey,
+  params?: Record<string, string | number>,
+  source?: 'live' | 'sync',
+): void {
+  logs.unshift({ ts: Date.now(), tone, key, params, source });
   if (logs.length > 60) logs.length = 60;
   renderLogs();
 }
 
-function addActivity(kind: ActivityItem['kind'], badge: string, text: string): void {
-  activity.unshift({ kind, time: nowTime(), badge, text });
+function addActivity(item: Omit<ActivityItem, 'ts'>): void {
+  activity.unshift({ ...item, ts: Date.now() });
   if (activity.length > 30) activity.length = 30;
 }
 
 function renderLogs(): void {
-  $('dev-log-count').textContent = `${logs.length} 条记录`;
+  $('dev-log-count').textContent = t('devLogCount', { count: logs.length });
   const el = $('log-list');
   if (logs.length === 0) {
-    el.innerHTML = '<div class="empty-hint">暂无协议记录</div>';
+    el.innerHTML = `<div class="empty-hint">${esc(t('logEmptyHint'))}</div>`;
     return;
   }
-  el.innerHTML = logs.map((l) => `<div class="log-row ${l.tone}"><span class="mono" style="color:var(--muted);margin-right:6px">${esc(l.time)}</span>${esc(l.text)}</div>`).join('');
+  el.innerHTML = logs.map((l) => {
+    const params: Record<string, string | number> = { ...(l.params || {}) };
+    if (l.source) {
+      params.source = l.source === 'sync' ? t('logSourceSync') : t('logSourceLive');
+    }
+    const text = t(l.key, params);
+    return `<div class="log-row ${l.tone}"><span class="mono log-time">${esc(formatTime(l.ts))}</span>${esc(text)}</div>`;
+  }).join('');
+}
+
+function applyStaticTranslations(): void {
+  document.title = t('pageTitle');
+  bindLanguageSwitcher(app);
+
+  app.querySelectorAll<HTMLElement>('[data-i18n]').forEach((el) => {
+    const key = el.dataset.i18n as CmdI18nKey | undefined;
+    if (key) el.textContent = t(key);
+  });
+
+  app.querySelectorAll<HTMLInputElement>('[data-i18n-placeholder]').forEach((el) => {
+    const key = el.dataset.i18nPlaceholder as CmdI18nKey | undefined;
+    if (key) el.placeholder = t(key);
+  });
+
+  const bannerInput = $<HTMLInputElement>('input-banner');
+  const nextBannerDefault = t('inputBannerDefault');
+  if (bannerInput.value === lastDefaultBanner) {
+    bannerInput.value = nextBannerDefault;
+  }
+  lastDefaultBanner = nextBannerDefault;
+
+  const chatInput = $<HTMLInputElement>('input-chat');
+  const nextChatDefault = t('inputChatDefault');
+  if (chatInput.value === lastDefaultChat) {
+    chatInput.value = nextChatDefault;
+  }
+  lastDefaultChat = nextChatDefault;
 }
 
 async function apiFetch<T>(path: string, opts: { method?: string; body?: unknown; auth?: boolean } = {}): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    ...demoLangHeaders(),
+  };
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (opts.auth && session) headers.Authorization = `Bearer ${session.sessionToken}`;
+  const payloadBody =
+    opts.body !== undefined && typeof opts.body === 'object' && opts.body !== null && !Array.isArray(opts.body)
+      ? { lang: getDemoLocale(), ...(opts.body as Record<string, unknown>) }
+      : opts.body;
   const res = await fetch(`${backendBase}${path}`, {
     method: opts.method || 'GET',
     headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    body: payloadBody !== undefined ? JSON.stringify(payloadBody) : undefined,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -314,16 +439,23 @@ function applyCommandPayload(cmdKey: string, payload: Record<string, unknown>, s
 
   const cmdType = String(payload.cmdType || '');
   if (cmdType === 'order_progress') {
-    const nextStep = payload.step !== undefined ? Number(payload.step) : Math.min(orderStep + 1, ORDER_STEPS.length - 1);
-    orderStep = Math.max(0, Math.min(ORDER_STEPS.length - 1, nextStep));
+    const nextStep = payload.step !== undefined ? Number(payload.step) : Math.min(orderStep + 1, ORDER_STEP_KEYS.length - 1);
+    orderStep = Math.max(0, Math.min(ORDER_STEP_KEYS.length - 1, nextStep));
   } else if (cmdType === 'toggle_theme') {
     if (payload.theme === 'dark') appDarkTheme = true;
     else if (payload.theme === 'light') appDarkTheme = false;
     else appDarkTheme = !appDarkTheme;
   } else if (cmdType === 'flash_banner') {
-    promoBanner = String(payload.detail || payload.title || '');
+    const bannerText = String(payload.detail || payload.title || '');
+    promoBanner = bannerText;
+    promoBannerPresetKey = detectBannerPresetKey(bannerText);
   }
-  addLog(source === 'sync' ? 'blue' : 'ok', `[App 执行指令 · ${source === 'sync' ? '离线追平' : '在线实时'}] ${cmdType}: ${String(payload.title || payload.detail || '')}`);
+  addLog(
+    source === 'sync' ? 'blue' : 'ok',
+    'logExecCmd',
+    { cmdType, detail: String(payload.title || payload.detail || '') },
+    source,
+  );
   return true;
 }
 
@@ -337,7 +469,13 @@ function pushChatMsg(id: string, messageSeq: number, content: string, source: 'l
 function syncUI(): void {
   const online = userStatus === 'connected';
   $('top-status').className = online ? 'chip ok' : 'chip warn';
-  $('top-status').textContent = busy ? '准备中…' : online ? 'App 在线监听中 ●' : 'App 已断网（指令积压中）';
+  $('top-status').textContent = busy
+    ? t('statusPreparing')
+    : userStatus === 'connecting'
+      ? t('statusConnecting')
+      : online
+        ? t('statusOnline')
+        : t('statusOffline');
   ($<HTMLButtonElement>('btn-restart')).disabled = busy;
 
   $('q-order').classList.toggle('done', done.order);
@@ -350,65 +488,88 @@ function syncUI(): void {
   $('g-acked').textContent = String(inspectData.ackedSeq);
   $('g-unread').textContent = String(inspectData.chatUnreadCount);
   $('isolation-chip').className = inspectData.cmdPollutedCount === 0 ? 'chip ok' : 'chip err';
-  $('isolation-chip').textContent = `会话列表污染: ${inspectData.cmdPollutedCount} ✓`;
+  $('isolation-chip').textContent = t(
+    inspectData.cmdPollutedCount === 0 ? 'isolationChip' : 'isolationChipWarn',
+    { count: inspectData.cmdPollutedCount },
+  );
 
   // Queue feed
   const qf = $('queue-feed');
   if (activity.length === 0) {
-    qf.innerHTML = '<div class="empty-hint">点左侧按钮或上方快捷体验，观察三种消息通道的区别</div>';
+    qf.innerHTML = `<div class="empty-hint">${esc(t('queueEmptyHint'))}</div>`;
   } else {
-    qf.innerHTML = activity.map((a) => `
-      <div class="queue-item ${a.kind}">
-        <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:2px">
-          <strong>${esc(a.badge)}</strong>
-          <span class="mono" style="color:var(--muted)">${esc(a.time)}</span>
+    qf.innerHTML = activity.map((a) => {
+      const badge = t(a.badgeKey, a.badgeParams);
+      const textParams: Record<string, string | number> = { ...(a.textParams || {}) };
+      if (a.stepIndex !== undefined) textParams.step = orderStepLabel(a.stepIndex);
+      if (a.themeValue !== undefined) textParams.theme = a.themeValue === 'dark' ? t('themeFullDark') : t('themeFullLight');
+      if (a.pulseTs !== undefined) textParams.text = t('presetTransientText', { time: formatTime(a.pulseTs) });
+      const text = t(a.textKey, textParams);
+      return `
+        <div class="queue-item ${a.kind}">
+          <div class="queue-item-head">
+            <strong>${esc(badge)}</strong>
+            <span class="mono queue-item-time">${esc(formatTime(a.ts))}</span>
+          </div>
+          <div class="queue-item-body">${esc(text)}</div>
         </div>
-        <div>${esc(a.text)}</div>
-      </div>
-    `).join('');
+      `;
+    }).join('');
   }
 
   // App card
   $('card-app').className = `stage-card ${online ? 'app-online' : 'app-offline'}`;
   $('app-status').className = online ? 'chip ok' : 'chip warn';
-  $('app-status').textContent = online ? '在线 ●' : '已断网';
+  $('app-status').textContent = online ? t('appStatusOnline') : t('appStatusOffline');
   $('btn-app-offline').classList.toggle('hidden', !online);
   $('btn-app-online').classList.toggle('hidden', online);
 
   $('app-preview').className = `app-preview ${appDarkTheme ? 'dark' : ''}`;
-  $('theme-chip').textContent = appDarkTheme ? '🌙 夜间皮肤' : '☀️ 明亮皮肤';
-  const pb = $('promo-banner');
-  pb.classList.toggle('hidden', !promoBanner);
-  pb.textContent = promoBanner;
-  const pt = $('pulse-toast');
-  pt.classList.toggle('hidden', !lastPulseText);
-  pt.textContent = lastPulseText ? `💨 瞬时脉冲（不落库）：${lastPulseText}` : '';
+  $('theme-chip').textContent = appDarkTheme ? t('themeDark') : t('themeLight');
 
-  $('order-stepper').innerHTML = ORDER_STEPS.map((label, idx) => {
+  const pb = $('promo-banner');
+  const activeBannerText = promoBannerPresetKey ? t(promoBannerPresetKey) : promoBanner;
+  pb.classList.toggle('hidden', !activeBannerText);
+  pb.textContent = activeBannerText;
+
+  const pt = $('pulse-toast');
+  const activePulseText = lastPulsePresetTs !== null
+    ? t('presetTransientText', { time: formatTime(lastPulsePresetTs) })
+    : lastPulseText;
+  pt.classList.toggle('hidden', !activePulseText);
+  pt.textContent = activePulseText ? t('pulseToastPrefix', { text: activePulseText }) : '';
+
+  $('order-stepper').innerHTML = ORDER_STEP_KEYS.map((key, idx) => {
     const cls = idx < orderStep ? 'done' : idx === orderStep ? 'active' : '';
-    return `<div class="step-node ${cls}">${esc(label)}</div>`;
+    return `<div class="step-node ${cls}">${esc(t(key))}</div>`;
   }).join('');
 
-  $('chat-unread-chip').textContent = `未读 ${inspectData.chatUnreadCount}`;
+  $('chat-unread-chip').textContent = t('chatUnreadChip', { count: inspectData.chatUnreadCount });
   $('chat-unread-chip').className = inspectData.chatUnreadCount > 0 ? 'chip warn' : 'chip';
   ($<HTMLButtonElement>('btn-clear-unread')).disabled = inspectData.chatUnreadCount === 0;
   const cl = $('chat-list');
   if (chatMessages.length === 0) {
-    cl.innerHTML = '<div class="empty-hint" style="padding:8px">聊天列表干净无污染（发再多业务指令也不会出现在这里）</div>';
+    cl.innerHTML = `<div class="empty-hint compact">${esc(t('chatEmptyHint'))}</div>`;
   } else {
     cl.innerHTML = chatMessages.map((m) => `
       <div class="chat-row">
-        <span style="font-size:11px;color:var(--muted);margin-right:6px">${m.source === 'recovered' ? '[离线补齐]' : '[实时]'}</span>${esc(m.content)}
+        <span class="chat-tag">${esc(m.source === 'recovered' ? t('chatTagRecovered') : t('chatTagLive'))}</span>${esc(m.content)}
       </div>
     `).join('');
     cl.scrollTop = cl.scrollHeight;
   }
 
-  if (session) {
-    $('dev-sysuid').textContent = `System UID: ${session.sysUid}`;
-    $('dev-cmd-ch').textContent = `CMD Channel: ${session.cmdChannelId}`;
-    $('dev-convs').textContent = `/conversation/list: ${JSON.stringify(inspectData.conversations)}`;
-  }
+  $('dev-sysuid').textContent = t('devSysUid', { value: session ? session.sysUid : '-' });
+  $('dev-cmd-ch').textContent = t('devCmdChannel', { value: session ? session.cmdChannelId : '-' });
+  $('dev-convs').textContent = t('devConvs', { value: JSON.stringify(inspectData.conversations) });
+}
+
+function renderAllTranslations(): void {
+  applyStaticTranslations();
+  renderNarrator();
+  renderError();
+  renderLogs();
+  syncUI();
 }
 
 async function refreshInspect(): Promise<InspectState | null> {
@@ -438,7 +599,7 @@ async function syncAndAckPendingCmds(source: 'live' | 'sync'): Promise<number> {
       `/cmddemo/api/sessions/${session.sessionId}/ack-cmd`,
       { method: 'POST', auth: true, body: { lastMessageSeq: synced.maxSeq } },
     );
-    addLog('ok', `POST /message/syncack (last_message_seq=${synced.maxSeq}) -> 已清空 CMD 队列 (acked=${ack.ackedSeq})`);
+    addLog('ok', 'logSyncAck', { seq: synced.maxSeq, acked: ack.ackedSeq });
   }
   await refreshInspect();
   return applied;
@@ -471,8 +632,12 @@ async function connectUserApp(replayOnConnect = false): Promise<void> {
         return;
       }
       if (isNoPersist || payload.kind === 'transient_pulse') {
-        lastPulseText = String(payload.text || '瞬时脉冲');
-        addLog('warn', `[App 收到瞬时信号 no_persist=1] ${lastPulseText}`);
+        const receivedText = String(payload.text || t('pulseFallback'));
+        lastPulseText = receivedText;
+        if (lastPulsePresetTs !== null && receivedText !== t('presetTransientText', { time: formatTime(lastPulsePresetTs) })) {
+          lastPulsePresetTs = null;
+        }
+        addLog('warn', 'logTransientRecv', { text: receivedText });
         syncUI();
         return;
       }
@@ -489,12 +654,11 @@ async function connectUserApp(replayOnConnect = false): Promise<void> {
     for (const m of st?.chatHistory || []) {
       pushChatMsg(`${m.messageId}-${m.clientMsgNo}`, m.messageSeq, m.content, 'recovered');
     }
-    setNarrator(
-      'ok',
-      replayed > 0
-        ? `✅ App 恢复上线！自动从 /message/sync 按序追平并执行了 ${replayed} 条离线积压指令，随后调用 /message/syncack 清空队列（且 0 污染聊天列表）！`
-        : '✅ App 已恢复上线，当前指令队列已是最新。',
-    );
+    if (replayed > 0) {
+      setNarrator('ok', 'narratorReplayed', { count: replayed });
+    } else {
+      setNarrator('ok', 'narratorReconnectedUpToDate');
+    }
     syncUI();
   }
 }
@@ -504,42 +668,70 @@ function disconnectUserApp(): void {
   userClient = null;
   userStatus = 'disconnected';
   lastPulseText = '';
-  setNarrator('warn', '🌙 用户 App 已断网离线。现在从左侧发几条业务指令，可以看到中间「待消费指令」积压计数 +1；恢复上线后立即按序追平！');
-  addLog('warn', '[App] 主动断网（模拟离线）');
+  lastPulsePresetTs = null;
+  setNarrator('warn', 'narratorOffline');
+  addLog('warn', 'logAppDisconnect');
   syncUI();
+}
+
+async function runAction(fn: () => Promise<void>): Promise<void> {
+  try {
+    setError(null);
+    await fn();
+  } catch (err) {
+    setError({ key: 'errActionFailed', params: { message: err instanceof Error ? err.message : String(err) } });
+  }
 }
 
 async function sendOrderCmd(): Promise<void> {
   if (!session) return;
-  const nextStep = (orderStep + 1) % ORDER_STEPS.length;
-  const label = ORDER_STEPS[nextStep];
+  const nextStep = (orderStep + 1) % ORDER_STEP_KEYS.length;
+  const label = orderStepLabel(nextStep);
   const res = await apiFetch<{ messageSeq: number }>(`/cmddemo/api/sessions/${session.sessionId}/push-cmd`, {
     method: 'POST',
     auth: true,
-    body: { cmdType: 'order_progress', step: nextStep, title: `订单状态更新 -> ${label}` },
+    body: { cmdType: 'order_progress', step: nextStep, title: t('cmdTitleOrder', { step: label }) },
   });
-  addActivity('cmd', `SyncOnce 指令 #${res.messageSeq}`, `订单状态推进至「${label}」（不入聊天列表）`);
+  addActivity({
+    kind: 'cmd',
+    badgeKey: 'actCmdBadge',
+    badgeParams: { seq: res.messageSeq },
+    textKey: 'actOrderText',
+    stepIndex: nextStep,
+  });
   done.order = true;
   if (userStatus === 'connected') {
-    setNarrator('ok', `⚡ 已发送 SyncOnce 订单指令！右侧订单进度条立即跳到「${label}」，而聊天收件箱和红点完全不受影响。`);
+    setNarrator('ok', 'narratorOrderOnline', undefined, nextStep);
   } else {
-    setNarrator('blue', `📦 App 离线中：订单指令 #${res.messageSeq}（「${label}」）已可靠存入 CMD 队列，等待上线追平。`);
+    setNarrator('blue', 'narratorOrderOffline', { seq: res.messageSeq }, nextStep);
   }
   await refreshInspect();
 }
 
 async function sendThemeCmd(): Promise<void> {
   if (!session) return;
-  const targetTheme = appDarkTheme ? 'light' : 'dark';
+  const targetTheme: 'dark' | 'light' = appDarkTheme ? 'light' : 'dark';
   const res = await apiFetch<{ messageSeq: number }>(`/cmddemo/api/sessions/${session.sessionId}/push-cmd`, {
     method: 'POST',
     auth: true,
-    body: { cmdType: 'toggle_theme', theme: targetTheme, title: `切换皮肤 -> ${targetTheme === 'dark' ? '夜间' : '明亮'}` },
+    body: {
+      cmdType: 'toggle_theme',
+      theme: targetTheme,
+      title: t('cmdTitleTheme', { theme: targetTheme === 'dark' ? t('themeNameDark') : t('themeNameLight') }),
+    },
   });
-  addActivity('cmd', `SyncOnce 指令 #${res.messageSeq}`, `远程配置热更新：切换为${targetTheme === 'dark' ? '夜间皮肤' : '明亮皮肤'}`);
+  addActivity({
+    kind: 'cmd',
+    badgeKey: 'actCmdBadge',
+    badgeParams: { seq: res.messageSeq },
+    textKey: 'actThemeText',
+    themeValue: targetTheme,
+  });
   done.theme = true;
   if (userStatus === 'connected') {
-    setNarrator('ok', '🎨 远程换肤指令已生效！用 WuKongIM CMD 通道可以毫秒级下发配置热更新，不产生任何聊天噪音。');
+    setNarrator('ok', 'narratorThemeOnline');
+  } else {
+    setNarrator('blue', 'narratorThemeOffline', { seq: res.messageSeq });
   }
   await refreshInspect();
 }
@@ -552,26 +744,40 @@ async function sendBannerCmd(overrideText?: string): Promise<void> {
   const res = await apiFetch<{ messageSeq: number }>(`/cmddemo/api/sessions/${session.sessionId}/push-cmd`, {
     method: 'POST',
     auth: true,
-    body: { cmdType: 'flash_banner', title: '横幅推送', detail: text },
+    body: { cmdType: 'flash_banner', title: t('cmdTitleBanner'), detail: text },
   });
-  addActivity('cmd', `SyncOnce 指令 #${res.messageSeq}`, `下发应用内横幅：「${text}」`);
+  addActivity({
+    kind: 'cmd',
+    badgeKey: 'actCmdBadge',
+    badgeParams: { seq: res.messageSeq },
+    textKey: 'actBannerText',
+    textParams: { text },
+  });
   done.theme = true;
   await refreshInspect();
 }
 
 async function sendTransientPulse(): Promise<void> {
   if (!session) return;
-  const text = `当前 1,280 人正在抢购 (${nowTime()})`;
+  const ts = Date.now();
+  const text = t('presetTransientText', { time: formatTime(ts) });
+  lastPulsePresetTs = ts;
   await apiFetch(`/cmddemo/api/sessions/${session.sessionId}/push-transient`, {
     method: 'POST',
     auth: true,
     body: { text },
   });
-  addActivity('transient', '瞬时脉冲 no_persist=1', `${text}（不落盘、离线不补发）`);
+  addActivity({
+    kind: 'transient',
+    badgeKey: 'actTransientBadge',
+    textKey: 'actTransientText',
+    pulseTs: ts,
+  });
   if (userStatus !== 'connected') {
-    setNarrator('warn', '💨 已发送瞬时脉冲（no_persist=1）：因为 App 离线且不落库，它不会进入 CMD 队列，上线后也不会回放！');
+    lastPulsePresetTs = null;
+    setNarrator('warn', 'narratorPulseOffline');
   } else {
-    setNarrator('warn', '💨 瞬时脉冲已即时到达在线 App，但不会落盘也不会占用 CMD 队列。');
+    setNarrator('warn', 'narratorPulseOnline');
   }
   await refreshInspect();
 }
@@ -587,9 +793,15 @@ async function sendNormalChat(overrideText?: string): Promise<void> {
     auth: true,
     body: { text },
   });
-  addActivity('chat', `普通持久消息 #${res.messageSeq}`, `好友发来：「${text}」（进入会话列表 + 未读红点 +1）`);
+  addActivity({
+    kind: 'chat',
+    badgeKey: 'actChatBadge',
+    badgeParams: { seq: res.messageSeq },
+    textKey: 'actChatText',
+    textParams: { text },
+  });
   done.chat = true;
-  setNarrator('ok', '💬 对比看右侧：普通聊天消息会进入「普通聊天收件箱」并让未读红点 +1，而刚才的业务指令完全与会话列表隔离！');
+  setNarrator('ok', 'narratorChatSent');
   window.setTimeout(() => void refreshInspect(), 250);
 }
 
@@ -607,7 +819,7 @@ function teardown(): void {
 
 async function startDemo(): Promise<void> {
   busy = true;
-  setError('');
+  setError(null);
   teardown();
   if (session) {
     void apiFetch(`/cmddemo/api/sessions/${session.sessionId}`, { method: 'DELETE', auth: true }).catch(() => {});
@@ -616,7 +828,9 @@ async function startDemo(): Promise<void> {
   orderStep = 0;
   appDarkTheme = false;
   promoBanner = '';
+  promoBannerPresetKey = null;
   lastPulseText = '';
+  lastPulsePresetTs = null;
   executedCmdIds.clear();
   chatMessages = [];
   activity = [];
@@ -625,66 +839,83 @@ async function startDemo(): Promise<void> {
   done.theme = false;
   done.offline = false;
   done.chat = false;
-  setNarrator('', '正在注册 System UID、绑定 CMD 指令通道并接入用户 App…');
+  setNarrator('', 'narratorInit');
+  renderLogs();
   syncUI();
 
   try {
     session = await apiFetch<SessionBootstrap>('/cmddemo/api/sessions', { method: 'POST', body: {} });
-    addLog('ok', `POST /user/systemuids_add (${session.sysUid}) + POST /message/cmd/bind (${session.cmdChannelId})`);
+    addLog('ok', 'logSessionReady', { sysUid: session.sysUid, cmdChannelId: session.cmdChannelId });
     await connectUserApp(false);
     await refreshInspect();
-    setNarrator('', '👇 从左到右看：业务后台发指令 → 经 SyncOnce 静默通道 → 实时驱动右侧 App 界面且 0 污染聊天列表。点 ①→②→③→④ 试试看：');
+    setNarrator('', 'narratorReady');
   } catch (err) {
-    setError(`启动失败：${err instanceof Error ? err.message : String(err)}`);
-    setNarrator('err', '连接演示服务失败，请点击右上角「重新开始」重试。');
+    setError({ key: 'errStartFailed', params: { message: err instanceof Error ? err.message : String(err) } });
+    setNarrator('err', 'narratorStartFailed');
   } finally {
     busy = false;
     syncUI();
   }
 }
 
+// Reactive locale switching without dropping WebSocket connections or resetting the session.
+onDemoLocaleChange(() => {
+  renderAllTranslations();
+  if (session) {
+    void refreshInspect();
+  }
+});
+
+// Apply initial translations & bind language switcher once.
+renderAllTranslations();
+
 // Bind static DOM listeners ONCE.
 $('btn-restart').onclick = () => void startDemo();
-$('btn-cmd-order').onclick = () => void sendOrderCmd();
-$('btn-cmd-theme').onclick = () => void sendThemeCmd();
-$('form-banner').onsubmit = (ev) => { ev.preventDefault(); void sendBannerCmd(); };
-$('btn-transient-pulse').onclick = () => void sendTransientPulse();
-$('form-chat').onsubmit = (ev) => { ev.preventDefault(); void sendNormalChat(); };
+$('btn-cmd-order').onclick = () => void runAction(sendOrderCmd);
+$('btn-cmd-theme').onclick = () => void runAction(sendThemeCmd);
+$('form-banner').onsubmit = (ev) => { ev.preventDefault(); void runAction(() => sendBannerCmd()); };
+$('btn-transient-pulse').onclick = () => void runAction(sendTransientPulse);
+$('form-chat').onsubmit = (ev) => { ev.preventDefault(); void runAction(() => sendNormalChat()); };
 $('btn-app-offline').onclick = () => disconnectUserApp();
-$('btn-app-online').onclick = () => void connectUserApp(true);
-$('btn-clear-unread').onclick = () => void clearChatUnread();
+$('btn-app-online').onclick = () => void runAction(() => connectUserApp(true));
+$('btn-clear-unread').onclick = () => void runAction(clearChatUnread);
 
-$('q-order').onclick = () => void sendOrderCmd();
-$('q-theme').onclick = async () => {
+$('q-order').onclick = () => void runAction(sendOrderCmd);
+$('q-theme').onclick = () => void runAction(async () => {
   await sendThemeCmd();
-  await sendBannerCmd('🎉 双十二专属 8 折券已静默下发到账户！');
-};
-$('q-offline').onclick = async () => {
+  await sendBannerCmd(t('presetBannerQuick'));
+});
+$('q-offline').onclick = () => void runAction(async () => {
+  if (!session) return;
   if (userStatus === 'connected') {
     disconnectUserApp();
     await new Promise((r) => setTimeout(r, 350));
   }
-  await apiFetch(`/cmddemo/api/sessions/${session!.sessionId}/push-cmd`, {
+  await apiFetch(`/cmddemo/api/sessions/${session.sessionId}/push-cmd`, {
     method: 'POST',
     auth: true,
-    body: { cmdType: 'order_progress', step: 1, title: '离线指令 #1：订单已支付' },
+    body: { cmdType: 'order_progress', step: 1, title: t('presetOffline1Title') },
   });
-  await apiFetch(`/cmddemo/api/sessions/${session!.sessionId}/push-cmd`, {
+  await apiFetch(`/cmddemo/api/sessions/${session.sessionId}/push-cmd`, {
     method: 'POST',
     auth: true,
-    body: { cmdType: 'order_progress', step: 2, title: '离线指令 #2：顺丰已揽件发货' },
+    body: { cmdType: 'order_progress', step: 2, title: t('presetOffline2Title') },
   });
-  await apiFetch(`/cmddemo/api/sessions/${session!.sessionId}/push-cmd`, {
+  await apiFetch(`/cmddemo/api/sessions/${session.sessionId}/push-cmd`, {
     method: 'POST',
     auth: true,
-    body: { cmdType: 'flash_banner', title: '离线指令 #3：物流横幅', detail: '📦 离线期间囤积的 3 条指令已全部按序追平！' },
+    body: { cmdType: 'flash_banner', title: t('presetOffline3Title'), detail: t('presetOffline3Detail') },
   });
   await sendTransientPulse();
-  addActivity('cmd', '离线囤积 3 条 SyncOnce', '支付 -> 发货 -> 物流横幅（+1 条不入库的瞬时脉冲）');
+  addActivity({
+    kind: 'cmd',
+    badgeKey: 'actOfflineBatchBadge',
+    textKey: 'actOfflineBatchText',
+  });
   done.offline = true;
   await refreshInspect();
-  setNarrator('blue', '📦 App 离线期间后台连续发了 3 条可靠指令（+1 条不落库瞬时脉冲）。请看中间待消费计数，现在点右侧「恢复上线同步」验证按序追平与 ACK 清空！');
-};
-$('q-chat').onclick = () => void sendNormalChat(`好友小王：今晚七点老地方聚餐别忘了 (${nowTime()})`);
+  setNarrator('blue', 'narratorQuickOffline');
+});
+$('q-chat').onclick = () => void runAction(() => sendNormalChat(t('presetQuickChat', { time: formatTime(Date.now()) })));
 
 void startDemo();

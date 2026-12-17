@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CmdSyncManager } from './manager.mjs';
+import { explicitLocale, resolveLocale, t } from './i18n.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5186);
 const publicApiUrl = (process.env.WK_DEMO_API_URL || 'http://127.0.0.1:5001').replace(/\/+$/, '');
@@ -39,6 +40,15 @@ function originAllowed(req) {
   }
 }
 
+function applyCors(req, res) {
+  const origin = req.headers.origin;
+  if (!origin) return;
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-WK-Demo-Lang, Accept-Language');
+}
+
 function writeJSON(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -47,14 +57,14 @@ function writeJSON(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function readJSON(req) {
+function readJSON(req, lang = 'en') {
   return new Promise((resolveBody, rejectBody) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > maxBodyBytes) {
-        const err = new Error('request_too_large');
+        const err = new Error(t(lang, 'errRequestTooLarge'));
         err.status = 413;
         rejectBody(err);
         req.destroy();
@@ -68,7 +78,7 @@ function readJSON(req) {
       try {
         resolveBody(JSON.parse(raw));
       } catch {
-        const err = new Error('invalid_json');
+        const err = new Error(t(lang, 'errInvalidJson'));
         err.status = 400;
         rejectBody(err);
       }
@@ -126,8 +136,10 @@ async function serveStatic(res, pathname) {
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
   const { pathname } = url;
+  const reqLang = resolveLocale(req, url);
 
   if (pathname === '/cmddemo/api/health') {
+    if (originAllowed(req)) applyCors(req, res);
     const ready = await manager.checkReady();
     writeJSON(res, ready ? 200 : 503, { ready, demo: 'cmddemo' });
     return;
@@ -135,65 +147,82 @@ const server = createServer(async (req, res) => {
 
   if (pathname.startsWith('/cmddemo/api/')) {
     if (!originAllowed(req)) {
-      writeJSON(res, 403, { error: 'cross_origin_forbidden' });
+      writeJSON(res, 403, { error: t(reqLang, 'errCrossOriginForbidden') });
+      return;
+    }
+    applyCors(req, res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
       return;
     }
     try {
       if (req.method === 'POST' && pathname === '/cmddemo/api/sessions') {
-        const created = await manager.createSession();
+        const body = await readJSON(req, reqLang);
+        const lang = resolveLocale(req, url, body);
+        const created = await manager.createSession(lang);
         writeJSON(res, 201, created);
         return;
       }
 
       const m = pathname.match(/^\/cmddemo\/api\/sessions\/([a-f0-9]+)(?:\/([a-z-]+))?$/);
       if (!m) {
-        writeJSON(res, 404, { error: 'not_found' });
+        writeJSON(res, 404, { error: t(reqLang, 'errNotFound') });
         return;
       }
       const [, sid, action] = m;
       const auth = req.headers.authorization || '';
 
       if (req.method === 'DELETE' && !action) {
-        writeJSON(res, 200, manager.deleteSession(sid, auth));
+        writeJSON(res, 200, manager.deleteSession(sid, auth, reqLang));
         return;
       }
 
-      const session = manager.getAuthorizedSession(sid, auth);
+      const session = manager.getAuthorizedSession(sid, auth, reqLang);
+      const urlExplicit = explicitLocale(req, url);
 
       if (req.method === 'GET' && action === 'inspect') {
-        writeJSON(res, 200, await manager.inspect(session));
+        writeJSON(res, 200, await manager.inspect(session, urlExplicit));
         return;
       }
       if (req.method === 'POST' && action === 'push-cmd') {
-        const body = await readJSON(req);
-        writeJSON(res, 200, await manager.pushCmd(session, body));
+        const body = await readJSON(req, urlExplicit || session.lang || reqLang);
+        const explicit = explicitLocale(req, url, body);
+        writeJSON(res, 200, await manager.pushCmd(session, body, explicit));
         return;
       }
       if (req.method === 'POST' && action === 'push-transient') {
-        const body = await readJSON(req);
-        writeJSON(res, 200, await manager.pushTransient(session, body));
+        const body = await readJSON(req, urlExplicit || session.lang || reqLang);
+        const explicit = explicitLocale(req, url, body);
+        writeJSON(res, 200, await manager.pushTransient(session, body, explicit));
         return;
       }
       if (req.method === 'POST' && action === 'push-chat') {
-        const body = await readJSON(req);
-        writeJSON(res, 200, await manager.pushChat(session, body));
+        const body = await readJSON(req, urlExplicit || session.lang || reqLang);
+        const explicit = explicitLocale(req, url, body);
+        writeJSON(res, 200, await manager.pushChat(session, body, explicit));
         return;
       }
       if (req.method === 'POST' && action === 'sync-cmd') {
-        writeJSON(res, 200, await manager.syncCmd(session));
+        const body = await readJSON(req, urlExplicit || session.lang || reqLang);
+        const explicit = explicitLocale(req, url, body);
+        writeJSON(res, 200, await manager.syncCmd(session, explicit));
         return;
       }
       if (req.method === 'POST' && action === 'ack-cmd') {
-        const body = await readJSON(req);
-        writeJSON(res, 200, await manager.ackCmd(session, body));
+        const body = await readJSON(req, urlExplicit || session.lang || reqLang);
+        const explicit = explicitLocale(req, url, body);
+        writeJSON(res, 200, await manager.ackCmd(session, body, explicit));
         return;
       }
       if (req.method === 'POST' && action === 'clear-unread') {
-        writeJSON(res, 200, await manager.clearChatUnread(session));
+        const body = await readJSON(req, urlExplicit || session.lang || reqLang);
+        const explicit = explicitLocale(req, url, body);
+        writeJSON(res, 200, await manager.clearChatUnread(session, explicit));
         return;
       }
 
-      writeJSON(res, 405, { error: 'method_not_allowed' });
+      writeJSON(res, 405, { error: t(urlExplicit || session.lang || reqLang, 'errMethodNotAllowed') });
     } catch (err) {
       writeJSON(res, Number(err?.status) || 500, {
         error: err instanceof Error ? err.message : String(err),
@@ -203,7 +232,7 @@ const server = createServer(async (req, res) => {
   }
 
   if (pathname === '/' || pathname === '/cmddemo') {
-    res.writeHead(302, { Location: '/cmddemo/' });
+    res.writeHead(302, { Location: `/cmddemo/${url.search}` });
     res.end();
     return;
   }

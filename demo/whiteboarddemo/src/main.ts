@@ -1,7 +1,25 @@
 import '../../shared/home.css';
 import { demoHomeURL } from '../../shared/home';
+import {
+  bindLanguageSwitcher,
+  demoLangHeaders,
+  getDemoLocale,
+  initDemoLocale,
+  LANGUAGE_SWITCHER_ARIA,
+  onDemoLocaleChange,
+  renderLanguageSwitcherHTML,
+} from '../../shared/i18n';
+import { t, type WhiteboardMessageKey } from './i18n';
 import './style.css';
-import { decodePayloadJSON, headerFlag, WhiteboardWSClient, type RecvFrame } from './wsClient';
+import {
+  decodePayloadJSON,
+  headerFlag,
+  LocalizedWsError,
+  WhiteboardWSClient,
+  type RecvFrame,
+} from './wsClient';
+
+initDemoLocale();
 
 type Role = 'alice' | 'bob';
 type ToolMode = 'pen' | 'rect' | 'arrow';
@@ -49,20 +67,39 @@ interface SessionData {
   bob: { uid: string; label: string; color: string; deviceId: string; deviceFlag: number; token: string };
 }
 
+type GuideTipState =
+  | { key: Exclude<WhiteboardMessageKey, 'guideTipInitFailed'>; params?: Record<string, string | number> }
+  | {
+      key: 'guideTipInitFailed';
+      error: string;
+      errorKey?: WhiteboardMessageKey;
+      errorParams?: Record<string, string | number>;
+    };
+
 interface LogEntry {
   time: string;
   kind: 'transient' | 'durable' | 'sync';
-  text: string;
+  key: WhiteboardMessageKey;
+  params?: Record<string, string | number>;
+  opKind?: StrokeOp['kind'];
 }
 
 const LOGICAL_W = 600;
 const LOGICAL_H = 340;
 const PALETTE = ['#14533c', '#1d4ed8', '#e11d48', '#d97706', '#1a1f1c'];
 
+const OP_KIND_KEYS: Record<StrokeOp['kind'], WhiteboardMessageKey> = {
+  stroke: 'opKindStroke',
+  rect: 'opKindRect',
+  arrow: 'opKindArrow',
+  undo: 'opKindUndo',
+  clear: 'opKindClear',
+};
+
 const state = {
   session: null as SessionData | null,
   busy: false,
-  guideTip: '直接在任意画布拖动鼠标即可实时协同绘制，或点击下方一键演练观察「瞬态光标 (no_persist=1) + 持久笔画 (message_seq)」双层协同！',
+  guideTip: { key: 'guideTipInitial' } as GuideTipState,
   aliceWs: null as WhiteboardWSClient | null,
   bobWs: null as WhiteboardWSClient | null,
   aliceStatus: 'disconnected' as 'connecting' | 'connected' | 'disconnected',
@@ -101,8 +138,29 @@ function nowTime(): string {
   return new Date().toTimeString().slice(0, 8);
 }
 
-function addLog(kind: LogEntry['kind'], text: string): void {
-  state.logs.unshift({ time: nowTime(), kind, text });
+function roleLabel(role: Role): string {
+  return role === 'alice' ? 'Alice' : 'Bob';
+}
+
+function setGuideTip(next: GuideTipState): void {
+  state.guideTip = next;
+}
+
+function formatGuideTip(tip: GuideTipState): string {
+  if (tip.key === 'guideTipInitFailed') {
+    const errText = tip.errorKey ? t(tip.errorKey, tip.errorParams) : tip.error;
+    return t('guideTipInitFailed', { error: errText });
+  }
+  return t(tip.key, tip.params);
+}
+
+function addLog(
+  kind: LogEntry['kind'],
+  key: WhiteboardMessageKey,
+  params?: Record<string, string | number>,
+  opKind?: StrokeOp['kind'],
+): void {
+  state.logs.unshift({ time: nowTime(), kind, key, params, opKind });
   if (state.logs.length > 60) state.logs.length = 60;
   renderLogs();
 }
@@ -223,7 +281,7 @@ function renderCanvas(role: Role): void {
     ctx.stroke();
 
     const tag = remote.label;
-    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif';
     const textW = ctx.measureText(tag).width;
     const bx = Math.min(LOGICAL_W - textW - 18, Math.max(6, remote.x + 10));
     const by = Math.max(18, remote.y - 10);
@@ -278,7 +336,7 @@ function animationLoop(): void {
 }
 
 function updateStatsUI(): void {
-  if (dom.guideTip) dom.guideTip.textContent = state.guideTip;
+  if (dom.guideTip) dom.guideTip.textContent = formatGuideTip(state.guideTip);
   if (dom.metricTransient) dom.metricTransient.textContent = String(state.transientCount);
   const maxSeq = Math.max(state.maxSeq.alice, state.maxSeq.bob);
   if (dom.metricDurable) dom.metricDurable.textContent = `#${maxSeq}`;
@@ -288,26 +346,45 @@ function updateStatsUI(): void {
 
   if (dom.aliceStatus) {
     dom.aliceStatus.className = `chip ${state.aliceStatus === 'connected' ? 'ok' : 'warn'}`;
-    dom.aliceStatus.textContent = state.aliceStatus === 'connected' ? 'WS 在线 ●' : state.aliceStatus === 'connecting' ? '连接中…' : '已断开';
+    dom.aliceStatus.textContent =
+      state.aliceStatus === 'connected'
+        ? t('wsStatusConnected')
+        : state.aliceStatus === 'connecting'
+          ? t('wsStatusConnecting')
+          : t('wsStatusDisconnected');
   }
   if (dom.bobStatus) {
     dom.bobStatus.className = `chip ${state.bobStatus === 'connected' ? 'ok' : 'warn'}`;
-    dom.bobStatus.textContent = state.bobStatus === 'connected' ? 'WS 在线 ●' : state.bobOfflineSimulated ? '模拟断网中' : '已断开';
+    dom.bobStatus.textContent =
+      state.bobStatus === 'connected'
+        ? t('wsStatusConnected')
+        : state.bobOfflineSimulated
+          ? t('wsStatusOfflineSimulated')
+          : state.bobStatus === 'connecting'
+            ? t('wsStatusConnecting')
+            : t('wsStatusDisconnected');
   }
   if (dom.topStatus) {
     const both = state.aliceStatus === 'connected' && state.bobStatus === 'connected';
     dom.topStatus.className = `chip ${both ? 'ok' : 'warn'}`;
-    dom.topStatus.textContent = both ? '双端 WS 实时同步中 ●' : state.bobOfflineSimulated ? 'Bob 离线 · Alice 笔画持久排队中' : '正在建联…';
+    dom.topStatus.textContent = both
+      ? t('topStatusBothConnected')
+      : state.bobOfflineSimulated
+        ? t('topStatusBobOffline')
+        : t('topStatusConnecting');
   }
-  if (dom.aliceSeqFoot) dom.aliceSeqFoot.textContent = `已同步 seq #${state.maxSeq.alice} · 画布 ${aliceShapes} 个元素`;
+  if (dom.aliceSeqFoot) {
+    dom.aliceSeqFoot.textContent = t('seqFootSynced', { seq: state.maxSeq.alice, count: aliceShapes });
+  }
   if (dom.bobSeqFoot) {
     const lag = Math.max(0, state.maxSeq.alice - state.maxSeq.bob);
-    dom.bobSeqFoot.textContent = lag > 0
-      ? `已同步 seq #${state.maxSeq.bob}（落后 ${lag} 条，重连自动补齐）`
-      : `已同步 seq #${state.maxSeq.bob} · 画布 ${bobShapes} 个元素`;
+    dom.bobSeqFoot.textContent =
+      lag > 0
+        ? t('seqFootLag', { seq: state.maxSeq.bob, lag })
+        : t('seqFootSynced', { seq: state.maxSeq.bob, count: bobShapes });
   }
   if (dom.bobToggleBtn) {
-    dom.bobToggleBtn.textContent = state.bobOfflineSimulated ? '重连并补帧' : '模拟断网';
+    dom.bobToggleBtn.textContent = state.bobOfflineSimulated ? t('btnReconnectCatchup') : t('btnSimulateOffline');
     dom.bobToggleBtn.className = `btn sm ${state.bobOfflineSimulated ? 'primary' : 'warn'}`;
   }
   if (dom.bobOverlay) {
@@ -319,14 +396,41 @@ function updateStatsUI(): void {
 }
 
 function renderLogs(): void {
-  if (dom.logCount) dom.logCount.textContent = `${state.logs.length} 条记录`;
+  if (dom.logCount) dom.logCount.textContent = t('logCount', { count: state.logs.length });
   if (!dom.logList) return;
   dom.logList.innerHTML = state.logs
     .map((entry) => {
       const badge = entry.kind === 'transient' ? 'no_persist=1' : entry.kind === 'durable' ? 'durable seq' : 'messagesync';
-      return `<div class="log-row"><div><span class="log-tag ${entry.kind}">${badge}</span>${escapeHtml(entry.text)}</div><span style="color:var(--muted);flex-shrink:0">${entry.time}</span></div>`;
+      const params = entry.opKind
+        ? { ...(entry.params || {}), opKind: t(OP_KIND_KEYS[entry.opKind]) }
+        : entry.params;
+      const text = t(entry.key, params);
+      return `<div class="log-row"><div class="log-msg"><span class="log-tag ${entry.kind}">${badge}</span>${escapeHtml(text)}</div><span class="log-time">${entry.time}</span></div>`;
     })
     .join('');
+}
+
+function applyLocale(): void {
+  document.title = t('pageTitle');
+  const current = getDemoLocale();
+  for (const el of document.querySelectorAll<HTMLElement>('[data-i18n]')) {
+    const key = el.dataset.i18n as WhiteboardMessageKey | undefined;
+    if (key) el.textContent = t(key);
+  }
+  const swatchLabel = t('colorSwatchTitle');
+  for (const el of document.querySelectorAll<HTMLButtonElement>('.swatch[data-color]')) {
+    const hex = el.dataset.color || '';
+    el.title = swatchLabel;
+    el.setAttribute('aria-label', hex ? `${swatchLabel} ${hex}` : swatchLabel);
+  }
+  for (const select of document.querySelectorAll<HTMLSelectElement>('select[data-demo-lang-select]')) {
+    select.value = current;
+    select.setAttribute('aria-label', LANGUAGE_SWITCHER_ARIA[current]);
+  }
+  updateStatsUI();
+  renderLogs();
+  renderCanvas('alice');
+  renderCanvas('bob');
 }
 
 function escapeHtml(s: string): string {
@@ -355,11 +459,17 @@ function handleIncomingFrame(receiver: Role, frame: RecvFrame): void {
     const color = String(payload.color || (senderRole === 'alice' ? '#14533c' : '#1d4ed8'));
     if (payload.op === 'sparkle') {
       state.sparkles[receiver].push({ x, y, color, bornAt: Date.now() });
-      addLog('transient', `${senderRole} -> ${receiver} 瞬态脉冲 (${Math.round(x)},${Math.round(y)}) · messageSeq=${frame.messageSeq || 0}（不落盘）`);
+      addLog('transient', 'logTransientPulse', {
+        from: roleLabel(senderRole),
+        to: roleLabel(receiver),
+        x: Math.round(x),
+        y: Math.round(y),
+        seq: frame.messageSeq || 0,
+      });
     } else if (payload.op === 'cursor') {
       state.remoteCursor[receiver] = {
         actor: senderRole,
-        label: senderRole === 'alice' ? 'Alice' : 'Bob',
+        label: roleLabel(senderRole),
         color,
         x,
         y,
@@ -391,19 +501,31 @@ function handleIncomingFrame(receiver: Role, frame: RecvFrame): void {
   }
   applyDurableOp(receiver, Number(frame.messageSeq || 0), op);
   if (receiver === 'bob' || senderRole === receiver) {
-    addLog('durable', `[${receiver} 收到] ${op.actor} ${op.kind} · seq #${frame.messageSeq}（已落盘定序）`);
+    addLog(
+      'durable',
+      'logDurableRecv',
+      {
+        receiver: roleLabel(receiver),
+        actor: roleLabel(op.actor),
+        seq: frame.messageSeq,
+      },
+      op.kind,
+    );
   }
 }
 
 async function apiPost(path: string, body: Record<string, unknown>, includeToken = true): Promise<Record<string, unknown>> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...demoLangHeaders(),
+  };
   if (includeToken && state.session) {
     headers['X-WK-Demo-Token'] = state.session.sessionToken;
   }
   const res = await fetch(path, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, lang: getDemoLocale() }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(String(data.error || `HTTP ${res.status}`));
@@ -464,7 +586,12 @@ async function syncBoard(role: Role, startSeq: number): Promise<number> {
     });
     applied += 1;
   }
-  addLog('sync', `/channel/messagesync (${role}, startSeq=${startSeq}) 返回 ${applied} 条持久操作 · 最新 seq #${state.maxSeq[role]}`);
+  addLog('sync', 'logSyncResult', {
+    role: roleLabel(role),
+    startSeq,
+    count: applied,
+    maxSeq: state.maxSeq[role],
+  });
   return applied;
 }
 
@@ -477,13 +604,13 @@ async function toggleBobOffline(forceOffline?: boolean): Promise<void> {
     state.bobStatus = 'disconnected';
     state.remoteCursor.bob = null;
     renderCanvas('bob');
-    addLog('sync', 'Bob 主动断开 WebSocket 连接（离线期间不收瞬态光标，但持久笔画将留在内核队列）');
+    addLog('sync', 'logBobDisconnected');
     updateStatsUI();
   } else {
     state.bobOfflineSimulated = false;
     await connectClient('bob');
     const missing = await syncBoard('bob', state.maxSeq.bob > 0 ? state.maxSeq.bob + 1 : 0);
-    state.guideTip = `Bob 已重连并通过 /channel/messagesync 增量补齐了离线期间的 ${missing} 笔持久操作（当前 seq #${state.maxSeq.bob}）！`;
+    setGuideTip({ key: 'guideTipBobReconnected', params: { count: missing, seq: state.maxSeq.bob } });
     updateStatsUI();
   }
 }
@@ -527,7 +654,7 @@ async function initSession(): Promise<void> {
   state.durableCount = 0;
   state.bobOfflineSimulated = false;
   state.logs = [];
-  state.guideTip = '正在创建实时协同画板频道并连接双端 WebSocket…';
+  setGuideTip({ key: 'guideTipInitializing' });
   renderCanvas('alice');
   renderCanvas('bob');
   updateStatsUI();
@@ -537,10 +664,22 @@ async function initSession(): Promise<void> {
     const data = (await apiPost('/whiteboarddemo/api/session', {}, false)) as unknown as SessionData;
     state.session = data;
     await Promise.all([connectClient('alice'), connectClient('bob')]);
-    addLog('sync', `已创建群频道 ${data.channelId}（channel_type=2），Alice 与 Bob 双端 WS 就绪`);
-    state.guideTip = '双端画布已连通！直接用鼠标在任一画布绘画，或点击上方 ①–④ 一键体验双层协同。';
+    addLog('sync', 'logChannelCreated', { channelId: data.channelId });
+    setGuideTip({ key: 'guideTipReady' });
   } catch (err) {
-    state.guideTip = `初始化失败：${err instanceof Error ? err.message : String(err)}`;
+    if (err instanceof LocalizedWsError) {
+      setGuideTip({
+        key: 'guideTipInitFailed',
+        error: err.message,
+        errorKey: err.key,
+        errorParams: err.params,
+      });
+    } else {
+      setGuideTip({
+        key: 'guideTipInitFailed',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   } finally {
     state.busy = false;
     updateStatsUI();
@@ -551,7 +690,7 @@ async function runGuideCurve(): Promise<void> {
   if (state.busy || !state.session) return;
   state.busy = true;
   if (state.bobOfflineSimulated) await toggleBobOffline(false);
-  state.guideTip = '演练 ①：Alice 正在画一条协同曲线——先发 no_persist=1 实时光标与虚线预览，抬笔后落盘持久 seq…';
+  setGuideTip({ key: 'guideTipCurveRunning' });
   updateStatsUI();
   try {
     const pts: Point[] = [];
@@ -577,7 +716,7 @@ async function runGuideCurve(): Promise<void> {
       points: pts,
     });
     renderCanvas('alice');
-    state.guideTip = `演练 ① 完成：拖动过程发出了高频瞬态预览（不落盘），落笔确认持久化为 seq #${seq} 并同步到 Bob 画布！`;
+    setGuideTip({ key: 'guideTipCurveDone', params: { seq } });
   } finally {
     state.busy = false;
     updateStatsUI();
@@ -589,7 +728,7 @@ async function runGuideSparkles(): Promise<void> {
   state.busy = true;
   if (state.bobOfflineSimulated) await toggleBobOffline(false);
   const seqBefore = state.maxSeq.alice;
-  state.guideTip = '演练 ②：连续发射 5 次 no_persist=1 瞬态光标脉冲，注意看 Bob 画布出现涟漪动画，但持久 seq 完全不变！';
+  setGuideTip({ key: 'guideTipSparklesRunning' });
   updateStatsUI();
   try {
     const spots = [
@@ -605,7 +744,7 @@ async function runGuideSparkles(): Promise<void> {
       await sendTransient('alice', { op: 'sparkle', ...spot }, true);
       await sleep(160);
     }
-    state.guideTip = `演练 ② 完成：已实时广播 5 次瞬态脉冲，持久 seq 仍停留在 #${seqBefore}（0 条写入 Pebble 存储）！`;
+    setGuideTip({ key: 'guideTipSparklesDone', params: { seq: seqBefore } });
   } finally {
     state.busy = false;
     updateStatsUI();
@@ -615,7 +754,7 @@ async function runGuideSparkles(): Promise<void> {
 async function runGuideOfflineCatchup(): Promise<void> {
   if (state.busy || !state.session) return;
   state.busy = true;
-  state.guideTip = '演练 ③：先让 Bob 断网离线，Alice 在离线期间画一个标注框 + 箭头，随后 Bob 重连自动增量补帧…';
+  setGuideTip({ key: 'guideTipOfflineRunning' });
   updateStatsUI();
   try {
     if (!state.bobOfflineSimulated) {
@@ -643,7 +782,7 @@ async function runGuideOfflineCatchup(): Promise<void> {
     await commitDurableOp('alice', arrowOp);
     await sleep(450);
     await toggleBobOffline(false);
-    state.guideTip = `演练 ③ 完成：Bob 离线期间落下的 2 笔图形已通过 /channel/messagesync 按序追平，双端 seq 均为 #${state.maxSeq.bob}！`;
+    setGuideTip({ key: 'guideTipOfflineDone', params: { seq: state.maxSeq.bob } });
   } finally {
     state.busy = false;
     updateStatsUI();
@@ -658,7 +797,7 @@ async function runGuideReloadReplay(): Promise<void> {
     await runGuideCurve();
     state.busy = true;
   }
-  state.guideTip = '演练 ④：已清空前端内存画布，正在仅凭 WuKongIM /channel/messagesync 持久日志 100% 还原矢量画布…';
+  setGuideTip({ key: 'guideTipReloadRunning' });
   state.boards.alice.clear();
   state.boards.bob.clear();
   state.maxSeq.alice = 0;
@@ -669,7 +808,14 @@ async function runGuideReloadReplay(): Promise<void> {
   try {
     await sleep(320);
     const [aCount, bCount] = await Promise.all([syncBoard('alice', 0), syncBoard('bob', 0)]);
-    state.guideTip = `演练 ④ 完成：从内核重放 ${aCount} 条持久操作（Bob ${bCount} 条），画布 100% 还原，之前发出的 ${state.transientCount} 次瞬态帧完全未污染存储！`;
+    setGuideTip({
+      key: 'guideTipReloadDone',
+      params: {
+        aliceCount: aCount,
+        bobCount: bCount,
+        transientCount: state.transientCount,
+      },
+    });
   } finally {
     state.busy = false;
     updateStatsUI();
@@ -764,19 +910,20 @@ function bindCanvasPointer(role: Role, canvas: HTMLCanvasElement): void {
 
 function buildToolbar(role: Role): string {
   const swatches = PALETTE.map(
-    (hex) => `<button class="swatch ${state.color[role] === hex ? 'active' : ''}" data-role="${role}" data-color="${hex}" style="background:${hex}" title="画笔颜色"></button>`,
+    (hex) =>
+      `<button class="swatch ${state.color[role] === hex ? 'active' : ''}" data-role="${role}" data-color="${hex}" style="background:${hex}" title="${escapeHtml(t('colorSwatchTitle'))}" aria-label="${escapeHtml(`${t('colorSwatchTitle')} ${hex}`)}"></button>`,
   ).join('');
   return `
     <div class="toolbar" data-toolbar="${role}">
       <div class="tool-group">${swatches}</div>
       <div class="tool-group">
-        <button class="tool-btn active" data-role="${role}" data-tool="pen">画笔</button>
-        <button class="tool-btn" data-role="${role}" data-tool="rect">矩形</button>
-        <button class="tool-btn" data-role="${role}" data-tool="arrow">箭头</button>
+        <button class="tool-btn active" data-role="${role}" data-tool="pen" data-i18n="toolPen"></button>
+        <button class="tool-btn" data-role="${role}" data-tool="rect" data-i18n="toolRect"></button>
+        <button class="tool-btn" data-role="${role}" data-tool="arrow" data-i18n="toolArrow"></button>
       </div>
       <div class="tool-group">
-        <button class="tool-btn" data-role="${role}" data-action="undo">撤回</button>
-        <button class="tool-btn" data-role="${role}" data-action="clear">清屏</button>
+        <button class="tool-btn" data-role="${role}" data-action="undo" data-i18n="actionUndo"></button>
+        <button class="tool-btn" data-role="${role}" data-action="clear" data-i18n="actionClear"></button>
       </div>
     </div>
   `;
@@ -790,47 +937,48 @@ function mount(): void {
     <div class="page">
       <header class="topbar">
         <div class="topbar-left">
-          <a class="demo-home-link" href="${demoHomeURL()}"><span>←</span>返回首页</a>
+          <a class="demo-home-link" data-demo-home href="${demoHomeURL()}"><span aria-hidden="true">←</span><span data-i18n="backHome"></span></a>
+          ${renderLanguageSwitcherHTML('demo-lang-select')}
           <div class="brand-pill">
             <span class="brand-badge">W</span>
-            <span>多人实时协同画板</span>
+            <span data-i18n="brandTitle"></span>
           </div>
-          <span class="chip" id="top-status">正在建联…</span>
+          <span class="chip" id="top-status"></span>
         </div>
         <div class="topbar-right">
-          <button class="btn" id="btn-reset">新建画板</button>
+          <button class="btn" id="btn-reset" data-i18n="btnNewBoard"></button>
         </div>
       </header>
 
       <section class="guide-bar">
-        <div class="guide-tip" id="guide-tip">${escapeHtml(state.guideTip)}</div>
+        <div class="guide-tip" id="guide-tip"></div>
         <div class="guide-actions">
-          <button class="guide-btn" data-guide="curve">① 自动画协同曲线（瞬态预览 + 持久落盘）</button>
-          <button class="guide-btn alt" data-guide="sparkles">② 发射 5 次光标脉冲（no_persist=1 零落盘）</button>
-          <button class="guide-btn warn" data-guide="offline">③ Bob 断网期间 Alice 作画 → 重连补帧</button>
-          <button class="guide-btn" data-guide="reload">④ 模拟刷新页面（从内核 100% 还原）</button>
+          <button class="guide-btn" data-guide="curve" data-i18n="guideBtnCurve"></button>
+          <button class="guide-btn alt" data-guide="sparkles" data-i18n="guideBtnSparkles"></button>
+          <button class="guide-btn warn" data-guide="offline" data-i18n="guideBtnOffline"></button>
+          <button class="guide-btn" data-guide="reload" data-i18n="guideBtnReload"></button>
         </div>
       </section>
 
       <section class="metrics-strip">
         <div class="metric-card">
-          <div>
-            <div class="metric-label">瞬态帧接收（no_persist=1）</div>
-            <div class="metric-sub">光标移动 / 实时预览 / 脉冲 · 0 条落盘</div>
+          <div class="metric-meta">
+            <div class="metric-label" data-i18n="metricTransientLabel"></div>
+            <div class="metric-sub" data-i18n="metricTransientSub"></div>
           </div>
           <div class="metric-val warn" id="metric-transient">0</div>
         </div>
         <div class="metric-card">
-          <div>
-            <div class="metric-label">持久笔画定序（message_seq）</div>
-            <div class="metric-sub">落笔 / 图形 / 撤回 / 清屏 · 严格递增</div>
+          <div class="metric-meta">
+            <div class="metric-label" data-i18n="metricDurableLabel"></div>
+            <div class="metric-sub" data-i18n="metricDurableSub"></div>
           </div>
           <div class="metric-val accent" id="metric-durable">#0</div>
         </div>
         <div class="metric-card">
-          <div>
-            <div class="metric-label">双端画布元素（Alice / Bob）</div>
-            <div class="metric-sub">由持久日志确定性重放生成</div>
+          <div class="metric-meta">
+            <div class="metric-label" data-i18n="metricShapesLabel"></div>
+            <div class="metric-sub" data-i18n="metricShapesSub"></div>
           </div>
           <div class="metric-val blue" id="metric-shapes">0 / 0</div>
         </div>
@@ -841,17 +989,17 @@ function mount(): void {
           <div class="board-head">
             <div class="board-title">
               <span class="avatar-dot" style="background:#14533c"></span>
-              <span>设计师 Alice（主画布）</span>
+              <span data-i18n="aliceBoardTitle"></span>
             </div>
-            <span class="chip" id="alice-status">连接中…</span>
+            <span class="chip" id="alice-status"></span>
           </div>
           ${buildToolbar('alice')}
           <div class="canvas-wrap">
             <canvas id="canvas-alice" width="${LOGICAL_W}" height="${LOGICAL_H}"></canvas>
           </div>
           <div class="board-foot">
-            <span id="alice-seq-foot">已同步 seq #0 · 画布 0 个元素</span>
-            <span>拖动鼠标即可实时同步给右侧 Bob</span>
+            <span id="alice-seq-foot"></span>
+            <span data-i18n="aliceFooterHint"></span>
           </div>
         </section>
 
@@ -859,33 +1007,33 @@ function mount(): void {
           <div class="board-head">
             <div class="board-title">
               <span class="avatar-dot" style="background:#1d4ed8"></span>
-              <span>同事 Bob（协同画布）</span>
+              <span data-i18n="bobBoardTitle"></span>
             </div>
-            <div style="display:flex;align-items:center;gap:8px">
-              <span class="chip" id="bob-status">连接中…</span>
-              <button class="btn sm warn" id="btn-bob-toggle">模拟断网</button>
+            <div class="board-head-actions">
+              <span class="chip" id="bob-status"></span>
+              <button class="btn sm warn" id="btn-bob-toggle"></button>
             </div>
           </div>
           ${buildToolbar('bob')}
           <div class="canvas-wrap">
             <canvas id="canvas-bob" width="${LOGICAL_W}" height="${LOGICAL_H}"></canvas>
             <div class="canvas-overlay hidden" id="bob-overlay">
-              <div class="overlay-title">📵 Bob 当前处于断网离线状态</div>
-              <div class="overlay-desc">现在可以在左侧 Alice 画布继续作画，新笔画会可靠留在 WuKongIM 频道日志中；点击下方按钮立即重连并按序补帧。</div>
-              <button class="btn primary sm" id="btn-bob-reconnect-overlay">立即重连并补帧</button>
+              <div class="overlay-title" data-i18n="bobOverlayTitle"></div>
+              <div class="overlay-desc" data-i18n="bobOverlayDesc"></div>
+              <button class="btn primary sm" id="btn-bob-reconnect-overlay" data-i18n="btnOverlayReconnect"></button>
             </div>
           </div>
           <div class="board-foot">
-            <span id="bob-seq-foot">已同步 seq #0 · 画布 0 个元素</span>
-            <span>反向绘画同样实时同步给 Alice</span>
+            <span id="bob-seq-foot"></span>
+            <span data-i18n="bobFooterHint"></span>
           </div>
         </section>
       </main>
 
       <details class="dev-drawer">
         <summary>
-          <span>🛠️ 开发者视角 · 双层通道（no_persist=1 瞬态帧 / 持久 message_seq / /channel/messagesync）实录（点击展开）</span>
-          <span class="chip" id="log-count">0 条记录</span>
+          <span class="dev-summary-title" data-i18n="devDrawerSummary"></span>
+          <span class="chip" id="log-count"></span>
         </summary>
         <div class="log-list" id="log-list"></div>
       </details>
@@ -910,6 +1058,10 @@ function mount(): void {
   canvases.bob = document.getElementById('canvas-bob') as HTMLCanvasElement | null;
   if (canvases.alice) bindCanvasPointer('alice', canvases.alice);
   if (canvases.bob) bindCanvasPointer('bob', canvases.bob);
+
+  bindLanguageSwitcher(app);
+  onDemoLocaleChange(() => applyLocale());
+  applyLocale();
 
   document.getElementById('btn-reset')?.addEventListener('click', () => void initSession());
   dom.bobToggleBtn?.addEventListener('click', () => void toggleBobOffline());

@@ -1,7 +1,16 @@
-/// <reference types="vite/client" />
 import '../../shared/home.css';
 import './style.css';
 import { demoHomeURL } from '../../shared/home';
+import {
+  bindLanguageSwitcher,
+  demoLangHeaders,
+  getDemoLocale,
+  initDemoLocale,
+  LANGUAGE_SWITCHER_ARIA,
+  onDemoLocaleChange,
+  renderLanguageSwitcherHTML,
+} from '../../shared/i18n';
+import { t, type CollabI18nKey } from './i18n';
 import { CollabWSClient, decodeMessageText, type EventFrame, type RecvFrame } from './wsClient';
 
 interface ActorInfo {
@@ -19,6 +28,7 @@ interface SessionBootstrap {
   channelId: string;
   channelType: number;
   wsUrl: string;
+  lang?: string;
   alice: ActorInfo;
   bob: ActorInfo;
 }
@@ -48,10 +58,25 @@ interface ThreadReply {
 }
 
 interface LogEntry {
-  time: string;
+  ts: number;
   tone: 'ok' | 'warn' | 'err' | 'blue' | 'info';
-  text: string;
+  key: CollabI18nKey;
+  params?: Record<string, string | number>;
 }
+
+type NarratorTone = '' | 'ok' | 'warn' | 'err' | 'blue';
+interface NarratorState {
+  tone: NarratorTone;
+  key: CollabI18nKey;
+  params?: Record<string, string | number>;
+}
+
+type MessageState =
+  | { key: CollabI18nKey; params?: Record<string, string | number> }
+  | { raw: string }
+  | null;
+
+initDemoLocale();
 
 const app = document.getElementById('app')!;
 const backendMeta = document.querySelector<HTMLMetaElement>('meta[name="wk-collab-backend"]')?.content;
@@ -71,7 +96,9 @@ let aliceMessages: CollabMessage[] = [];
 let bobMessages: CollabMessage[] = [];
 let selectedMessageId = '';
 let threadRepliesByRoot = new Map<string, ThreadReply[]>();
-let conflictBanner = '';
+let narratorState: NarratorState = { tone: '', key: 'narratorStarting' };
+let errorState: MessageState = null;
+let conflictState: MessageState = null;
 let logs: LogEntry[] = [];
 let busy = false;
 const done = { post: false, edit: false, thread: false, react: false };
@@ -84,33 +111,44 @@ function esc(value: unknown): string {
     .replace(/"/g, '&quot;');
 }
 
-function nowTime(): string {
-  return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+function formatTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleTimeString(getDemoLocale(), { hour12: false });
+  } catch {
+    return new Date(ts).toLocaleTimeString('en', { hour12: false });
+  }
 }
 
-// Mount static shell & all <input> elements ONCE so WS events NEVER interrupt typing or IME.
+function resolveMessageState(state: MessageState): string {
+  if (!state) return '';
+  if ('raw' in state) return state.raw;
+  return t(state.key, state.params);
+}
+
+// Mount static shell & all <input> elements ONCE so WS events & locale switches NEVER interrupt typing or IME.
 app.innerHTML = `
   <div class="page">
     <header class="topbar">
       <div class="topbar-left">
-        <a class="demo-home-link" href="${esc(homeHref)}"><span aria-hidden="true">←</span>返回首页</a>
-        <div class="brand-pill"><span class="brand-badge">W</span>团队协同与消息演化</div>
-        <span class="chip" id="top-status">连接中…</span>
+        <a class="demo-home-link" data-demo-home href="${esc(homeHref)}"><span aria-hidden="true">←</span><span id="txt-back-home"></span></a>
+        ${renderLanguageSwitcherHTML('collab-lang-select')}
+        <div class="brand-pill"><span class="brand-badge">W</span><span id="txt-brand-title"></span></div>
+        <span class="chip" id="top-status"></span>
       </div>
       <div class="topbar-right">
-        <button class="btn" id="btn-restart">重新开始</button>
+        <button class="btn" id="btn-restart"></button>
       </div>
     </header>
 
     <div class="error-bar hidden" id="error-bar" role="alert"></div>
 
     <section class="narrator" aria-live="polite">
-      <p class="narrator-text" id="narrator-text">正在为 Alice 与 Bob 建立团队协作群并开启消息修订实时推送…</p>
+      <p class="narrator-text" id="narrator-text"></p>
       <div class="quick-row">
-        <button type="button" class="quick-btn" id="q-post">① 发需求公告</button>
-        <button type="button" class="quick-btn" id="q-edit">② 原地修改公告（版本升级 &amp; 冲突保护）</button>
-        <button type="button" class="quick-btn" id="q-thread">③ 开分支话题讨论（Thread）</button>
-        <button type="button" class="quick-btn" id="q-react">④ 发实时审批卡（Event Lane 表情与确认）</button>
+        <button type="button" class="quick-btn" id="q-post"></button>
+        <button type="button" class="quick-btn" id="q-edit"></button>
+        <button type="button" class="quick-btn" id="q-thread"></button>
+        <button type="button" class="quick-btn" id="q-react"></button>
       </div>
     </section>
 
@@ -118,73 +156,71 @@ app.innerHTML = `
       <!-- Column 1: Alice Main Group -->
       <article class="stage-card" id="card-alice">
         <div class="card-head">
-          <span class="card-title">💬 主群 · Alice（产品）</span>
-          <span class="chip" id="status-alice">连接中…</span>
+          <span class="card-title" id="title-alice"></span>
+          <span class="chip" id="status-alice"></span>
         </div>
-        <div class="card-sub">点击任意消息可在右侧原地编辑或展开分支话题；点表情实时同步不刷屏</div>
-        <div class="feed" id="feed-alice"><div class="empty-hint">点上方 ① 发需求公告，或在下方直接打字</div></div>
+        <div class="card-sub" id="sub-alice"></div>
+        <div class="feed" id="feed-alice"></div>
         <form class="compose" id="form-alice">
-          <input class="text-input" id="input-alice" placeholder="以 Alice 身份发消息到主群…">
-          <button class="btn btn-sm btn-primary" id="send-alice" type="submit">发送</button>
+          <input class="text-input" id="input-alice">
+          <button class="btn btn-sm btn-primary" id="send-alice" type="submit"></button>
         </form>
       </article>
 
       <!-- Column 2: Bob Main Group (with offline/reconnect recovery) -->
       <article class="stage-card" id="card-bob">
         <div class="card-head">
-          <span class="card-title">💬 主群 · Bob（研发）</span>
-          <div style="display:flex;align-items:center;gap:6px">
-            <span class="chip" id="status-bob">连接中…</span>
-            <button type="button" class="btn btn-xs btn-warn hidden" id="btn-bob-offline">模拟离线</button>
-            <button type="button" class="btn btn-xs btn-primary hidden" id="btn-bob-online">重新上线同步</button>
+          <span class="card-title" id="title-bob"></span>
+          <div class="card-head-actions">
+            <span class="chip" id="status-bob"></span>
+            <button type="button" class="btn btn-xs btn-warn hidden" id="btn-bob-offline"></button>
+            <button type="button" class="btn btn-xs btn-primary hidden" id="btn-bob-online"></button>
           </div>
         </div>
-        <div class="card-sub">实时接收修订推送与表态事件；离线期间的修改与表态，上线后自动补齐</div>
-        <div class="feed" id="feed-bob"><div class="empty-hint">等待消息…</div></div>
+        <div class="card-sub" id="sub-bob"></div>
+        <div class="feed" id="feed-bob"></div>
         <form class="compose" id="form-bob">
-          <input class="text-input" id="input-bob" placeholder="以 Bob 身份发消息到主群…">
-          <button class="btn btn-sm btn-primary" id="send-bob" type="submit">发送</button>
+          <input class="text-input" id="input-bob">
+          <button class="btn btn-sm btn-primary" id="send-bob" type="submit"></button>
         </form>
       </article>
 
       <!-- Column 3: Inspector (Edit + Optimistic Lock Conflict + Derived Thread) -->
       <article class="stage-card inspector">
         <div class="card-head">
-          <span class="card-title">🧵 话题讨论 &amp; 修订面板</span>
-          <span class="chip blue" id="selected-badge">未选中消息</span>
+          <span class="card-title" id="title-inspector"></span>
+          <span class="chip blue" id="selected-badge"></span>
         </div>
 
         <div class="edit-box">
           <div class="edit-box-title">
-            <span>✏️ 原地修改选中消息（乐观锁防覆盖）</span>
-            <span class="chip warn" id="edit-version-chip">v0</span>
+            <span id="title-edit-box"></span>
+            <span class="chip warn" id="edit-version-chip"></span>
           </div>
           <form class="compose" id="form-edit">
-            <input class="text-input" id="input-edit" placeholder="选中一条消息后，在此修改内容…">
-            <button class="btn btn-sm btn-primary" id="btn-apply-edit" type="submit">保存修改</button>
+            <input class="text-input" id="input-edit">
+            <button class="btn btn-sm btn-primary" id="btn-apply-edit" type="submit"></button>
           </form>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="btn btn-xs btn-danger" id="btn-stale-conflict" disabled>⚡ 模拟旧版本并发冲突（409）</button>
-            <button type="button" class="btn btn-xs btn-blue" id="btn-toggle-approve" disabled>✅ 标记为已确认</button>
+          <div class="edit-actions">
+            <button type="button" class="btn btn-xs btn-danger" id="btn-stale-conflict" disabled></button>
+            <button type="button" class="btn btn-xs btn-blue" id="btn-toggle-approve" disabled></button>
           </div>
           <div class="conflict-banner hidden" id="conflict-banner"></div>
         </div>
 
         <div class="thread-box">
           <div class="edit-box-title">
-            <span>💬 分支话题讨论（不刷屏主群）</span>
-            <span class="chip blue mono" id="thread-id-chip">等待开启</span>
+            <span id="title-thread-box"></span>
+            <span class="chip blue mono" id="thread-id-chip"></span>
           </div>
-          <div class="thread-feed" id="thread-feed">
-            <div class="empty-hint">选中主群消息后，在下方回复即可自动派生 Thread 话题串</div>
-          </div>
+          <div class="thread-feed" id="thread-feed"></div>
           <form class="compose" id="form-thread">
-            <select class="text-input" id="thread-actor" style="flex:none;width:82px;padding:6px">
+            <select class="text-input actor-select" id="thread-actor">
               <option value="bob">Bob</option>
               <option value="alice">Alice</option>
             </select>
-            <input class="text-input" id="input-thread" placeholder="在分支话题里讨论细节…">
-            <button class="btn btn-sm btn-primary" id="btn-thread-send" type="submit">回复</button>
+            <input class="text-input" id="input-thread">
+            <button class="btn btn-sm btn-primary" id="btn-thread-send" type="submit"></button>
           </form>
         </div>
       </article>
@@ -192,18 +228,16 @@ app.innerHTML = `
 
     <details class="drawer">
       <summary>
-        <span>🛠️ 开发者视角 · /message/update、/channel/messageupdates、/message/event 与 Thread API 实录（点击展开）</span>
-        <span class="chip" id="dev-log-count">0 条记录</span>
+        <span id="title-dev-drawer"></span>
+        <span class="chip" id="dev-log-count"></span>
       </summary>
       <div class="drawer-body">
         <div class="dev-row">
-          <span class="chip mono" id="dev-channel">Channel: -</span>
-          <span class="chip mono" id="dev-epoch">X-WK-Content-Epoch: 0</span>
-          <span class="chip mono" id="dev-cursor">Bob cursor: -</span>
+          <span class="chip mono" id="dev-channel"></span>
+          <span class="chip mono" id="dev-epoch"></span>
+          <span class="chip mono" id="dev-cursor"></span>
         </div>
-        <div class="log-list" id="log-list">
-          <div class="empty-hint">暂无协议记录</div>
-        </div>
+        <div class="log-list" id="log-list"></div>
       </div>
     </details>
   </div>
@@ -211,36 +245,102 @@ app.innerHTML = `
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
-function setNarrator(tone: '' | 'ok' | 'warn' | 'err' | 'blue', text: string): void {
-  const el = $('narrator-text');
-  el.className = `narrator-text ${tone}`;
-  el.textContent = text;
+bindLanguageSwitcher(app);
+
+function applyStaticTexts(): void {
+  document.title = t('pageTitle');
+  const langSelect = document.querySelector<HTMLSelectElement>('select[data-demo-lang-select]');
+  if (langSelect) {
+    const active = getDemoLocale();
+    langSelect.value = active;
+    langSelect.setAttribute('aria-label', LANGUAGE_SWITCHER_ARIA[active]);
+  }
+
+  $('txt-back-home').textContent = t('backToHome');
+  $('txt-brand-title').textContent = t('brandTitle');
+  $('btn-restart').textContent = t('btnRestart');
+
+  $('q-post').textContent = t('quickPost');
+  $('q-edit').textContent = t('quickEdit');
+  $('q-thread').textContent = t('quickThread');
+  $('q-react').textContent = t('quickReact');
+
+  $('title-alice').textContent = t('cardTitleAlice');
+  $('sub-alice').textContent = t('cardSubAlice');
+  ($<HTMLInputElement>('input-alice')).placeholder = t('placeholderAlice');
+  ($<HTMLInputElement>('input-alice')).setAttribute('aria-label', t('ariaAliceInput'));
+  $('send-alice').textContent = t('btnSend');
+
+  $('title-bob').textContent = t('cardTitleBob');
+  $('sub-bob').textContent = t('cardSubBob');
+  $('btn-bob-offline').textContent = t('btnBobOffline');
+  $('btn-bob-online').textContent = t('btnBobOnline');
+  ($<HTMLInputElement>('input-bob')).placeholder = t('placeholderBob');
+  ($<HTMLInputElement>('input-bob')).setAttribute('aria-label', t('ariaBobInput'));
+  $('send-bob').textContent = t('btnSend');
+
+  $('title-inspector').textContent = t('cardTitleInspector');
+  $('title-edit-box').textContent = t('editBoxTitle');
+  ($<HTMLInputElement>('input-edit')).setAttribute('aria-label', t('ariaEditInput'));
+  $('btn-apply-edit').textContent = t('btnSaveEdit');
+  $('btn-stale-conflict').textContent = t('btnStaleConflict');
+
+  $('title-thread-box').textContent = t('threadBoxTitle');
+  ($<HTMLSelectElement>('thread-actor')).setAttribute('aria-label', t('ariaThreadActor'));
+  ($<HTMLInputElement>('input-thread')).placeholder = t('placeholderThread');
+  ($<HTMLInputElement>('input-thread')).setAttribute('aria-label', t('ariaThreadInput'));
+  $('btn-thread-send').textContent = t('btnReply');
+
+  $('title-dev-drawer').textContent = t('devDrawerTitle');
 }
 
-function setError(msg: string): void {
+function renderNarrator(): void {
+  const el = $('narrator-text');
+  el.className = `narrator-text ${narratorState.tone}`;
+  el.textContent = t(narratorState.key, narratorState.params);
+}
+
+function setNarrator(tone: NarratorTone, key: CollabI18nKey, params?: Record<string, string | number>): void {
+  narratorState = { tone, key, params };
+  renderNarrator();
+}
+
+function renderError(): void {
   const el = $('error-bar');
+  const msg = resolveMessageState(errorState);
   el.classList.toggle('hidden', !msg);
   el.textContent = msg;
 }
 
-function addLog(tone: LogEntry['tone'], text: string): void {
-  logs.unshift({ time: nowTime(), tone, text });
+function setError(next: MessageState | string): void {
+  if (!next) errorState = null;
+  else if (typeof next === 'string') errorState = { raw: next };
+  else errorState = next;
+  renderError();
+}
+
+function addLog(tone: LogEntry['tone'], key: CollabI18nKey, params?: Record<string, string | number>): void {
+  logs.unshift({ ts: Date.now(), tone, key, params });
   if (logs.length > 60) logs.length = 60;
   renderLogs();
 }
 
 function renderLogs(): void {
-  $('dev-log-count').textContent = `${logs.length} 条记录`;
+  $('dev-log-count').textContent = t('devLogCount', { count: logs.length });
   const el = $('log-list');
   if (logs.length === 0) {
-    el.innerHTML = '<div class="empty-hint">暂无协议记录</div>';
+    el.innerHTML = `<div class="empty-hint">${esc(t('devLogsEmpty'))}</div>`;
     return;
   }
-  el.innerHTML = logs.map((l) => `<div class="log-row ${l.tone}"><span class="mono" style="color:var(--muted);margin-right:6px">${esc(l.time)}</span>${esc(l.text)}</div>`).join('');
+  el.innerHTML = logs.map((l) => (
+    `<div class="log-row ${l.tone}"><span class="mono" style="color:var(--muted);margin-right:6px">${esc(formatTime(l.ts))}</span>${esc(t(l.key, l.params))}</div>`
+  )).join('');
 }
 
 async function apiFetch<T>(path: string, opts: { method?: string; body?: unknown; auth?: boolean; allow409?: boolean } = {}): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    ...demoLangHeaders(),
+  };
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (opts.auth && session) headers.Authorization = `Bearer ${session.sessionToken}`;
   const res = await fetch(`${backendBase}${path}`, {
@@ -300,32 +400,33 @@ function applySnapshotToList(list: CollabMessage[], clientMsgNo: string, eventKe
 function renderMessageList(containerId: string, list: CollabMessage[], actorKey: 'alice' | 'bob'): void {
   const el = $(containerId);
   if (list.length === 0) {
-    el.innerHTML = `<div class="empty-hint">${actorKey === 'alice' ? '点上方 ① 发需求公告，或在下方直接打字' : '等待消息…'}</div>`;
+    el.innerHTML = `<div class="empty-hint">${esc(actorKey === 'alice' ? t('emptyAlice') : t('emptyBob'))}</div>`;
     return;
   }
   const myUid = actorKey === 'alice' ? session?.alice.uid : session?.bob.uid;
   const myShort = actorKey === 'alice' ? 'Alice' : 'Bob';
   el.innerHTML = list.map((m) => {
     const isOwn = m.fromUid === myUid;
-    const sender = m.fromUid === session?.alice.uid ? 'Alice（产品）' : 'Bob（研发）';
+    const sender = m.fromUid === session?.alice.uid ? t('actorAlice') : t('actorBob');
     const isSelected = m.messageId === selectedMessageId;
     const myReactions = m.reactionsByUser[myShort] || [];
     const thumbs = m.reactions['👍'] || 0;
     const party = m.reactions['🎉'] || 0;
+    const threadLabel = m.replyCount > 0 ? t('badgeThreadReplies', { count: m.replyCount }) : t('badgeOpenThread');
     return `
       <div class="msg-card ${isOwn ? 'own' : ''} ${isSelected ? 'selected' : ''}" data-select-msg="${esc(m.messageId)}">
         <div class="msg-head">
-          <span><strong>${esc(sender)}</strong> · #${m.messageSeq}${m.recovered ? ' · 上线补齐' : ''}</span>
-          ${m.isEventCard ? '<span class="mini-pill thread">⚡ 实时事件卡</span>' : m.version > 0 ? `<span class="mini-pill edited">已编辑 v${m.version}</span>` : ''}
+          <span><strong>${esc(sender)}</strong> · #${m.messageSeq}${m.recovered ? ` · ${esc(t('msgRecovered'))}` : ''}</span>
+          ${m.isEventCard ? `<span class="mini-pill thread">${esc(t('badgeEventCard'))}</span>` : m.version > 0 ? `<span class="mini-pill edited">${esc(t('badgeEdited', { version: m.version }))}</span>` : ''}
         </div>
         <div class="msg-body">${esc(m.content)}</div>
         <div class="badge-row">
           ${m.isEventCard ? `
             <button type="button" class="mini-pill ${myReactions.includes('👍') ? 'active' : ''}" data-react-msg="${esc(m.clientMsgNo)}" data-react-actor="${actorKey}" data-react-emoji="👍">👍${thumbs > 0 ? ` ${thumbs}` : ''}</button>
             <button type="button" class="mini-pill ${myReactions.includes('🎉') ? 'active' : ''}" data-react-msg="${esc(m.clientMsgNo)}" data-react-actor="${actorKey}" data-react-emoji="🎉">🎉${party > 0 ? ` ${party}` : ''}</button>
-            ${m.approval?.status === 'approved' ? `<span class="mini-pill approved">✅ ${esc(m.approval.by)} 已确认</span>` : '<span class="mini-pill">⏳ 待确认</span>'}
+            ${m.approval?.status === 'approved' ? `<span class="mini-pill approved">${esc(t('badgeApproved', { by: m.approval.by }))}</span>` : `<span class="mini-pill">${esc(t('badgePending'))}</span>`}
           ` : ''}
-          <button type="button" class="mini-pill thread" data-open-thread="${esc(m.messageId)}">💬 ${m.replyCount > 0 ? `${m.replyCount} 条讨论` : '开话题'}</button>
+          <button type="button" class="mini-pill thread" data-open-thread="${esc(m.messageId)}">💬 ${esc(threadLabel)}</button>
         </div>
       </div>
     `;
@@ -364,7 +465,7 @@ function getSelectedMessage(): CollabMessage | undefined {
 
 function selectMessage(messageId: string, syncInput = true): void {
   selectedMessageId = messageId;
-  conflictBanner = '';
+  conflictState = null;
   const msg = getSelectedMessage();
   if (msg && syncInput) {
     ($<HTMLInputElement>('input-edit')).value = msg.content;
@@ -380,37 +481,45 @@ function syncInspector(): void {
   const hasMsg = Boolean(msg);
   const canEdit = Boolean(msg && !msg.isEventCard);
   const isEventCard = Boolean(msg && msg.isEventCard);
-  $('selected-badge').textContent = msg ? (msg.isEventCard ? `事件卡 #${msg.messageSeq}` : `已选 #${msg.messageSeq}`) : '未选中消息';
-  $('edit-version-chip').textContent = msg ? (msg.isEventCard ? 'Event Lane 轨道' : `当前版本 v${msg.version}`) : 'v0';
+  $('selected-badge').textContent = msg
+    ? (msg.isEventCard ? t('selectedEventCard', { seq: msg.messageSeq }) : t('selectedMessage', { seq: msg.messageSeq }))
+    : t('selectedNone');
+  $('edit-version-chip').textContent = msg
+    ? (msg.isEventCard ? t('versionEventLane') : t('versionCurrent', { version: msg.version }))
+    : t('versionDefault');
   ($<HTMLInputElement>('input-edit')).disabled = !canEdit;
-  ($<HTMLInputElement>('input-edit')).placeholder = isEventCard ? '实时事件卡通过下方表情/确认按钮更新 Event Lane…' : '选中普通消息后，在此原地修改内容…';
+  ($<HTMLInputElement>('input-edit')).placeholder = isEventCard ? t('placeholderEditEventCard') : t('placeholderEdit');
   ($<HTMLButtonElement>('btn-apply-edit')).disabled = !canEdit;
   ($<HTMLButtonElement>('btn-stale-conflict')).disabled = !canEdit;
   ($<HTMLButtonElement>('btn-toggle-approve')).disabled = !isEventCard;
-  ($<HTMLButtonElement>('btn-toggle-approve')).textContent = msg?.approval?.status === 'approved' ? '↩️ 撤销已确认' : '✅ 标记审批已确认';
+  ($<HTMLButtonElement>('btn-toggle-approve')).textContent = msg?.approval?.status === 'approved' ? t('btnApproveRevoke') : t('btnApproveMark');
 
   const cb = $('conflict-banner');
-  cb.classList.toggle('hidden', !conflictBanner);
-  cb.textContent = conflictBanner;
+  const conflictText = resolveMessageState(conflictState);
+  cb.classList.toggle('hidden', !conflictText);
+  cb.textContent = conflictText;
 
   const tid = msg?.threadChannelId || (msg && session ? `t1/2/${session.channelId}/${msg.messageId}` : '');
-  $('thread-id-chip').textContent = msg ? `${msg.replyCount} 条回复` : '等待开启';
+  $('thread-id-chip').textContent = msg ? t('threadReplyCount', { count: msg.replyCount }) : t('threadWaiting');
   ($<HTMLInputElement>('input-thread')).disabled = !hasMsg;
   ($<HTMLButtonElement>('btn-thread-send')).disabled = !hasMsg;
 
   const tFeed = $('thread-feed');
   if (!msg) {
-    tFeed.innerHTML = '<div class="empty-hint">选中主群消息后，在下方回复即可自动派生 Thread 话题串</div>';
+    tFeed.innerHTML = `<div class="empty-hint">${esc(t('threadEmptyNoSelection'))}</div>`;
   } else {
     const replies = threadRepliesByRoot.get(msg.messageId) || [];
     if (replies.length === 0) {
-      tFeed.innerHTML = `<div class="empty-hint">消息 #${msg.messageSeq} 还没有分支讨论，直接在下方发第一条回复（派生物理频道 <span class="mono">${esc(tid)}</span>）</div>`;
+      const marker = '__WK_THREAD_CHANNEL__';
+      const hintHtml = esc(t('threadEmptyForMsg', { seq: msg.messageSeq, channel: marker }))
+        .replace(marker, `<span class="mono">${esc(tid)}</span>`);
+      tFeed.innerHTML = `<div class="empty-hint">${hintHtml}</div>`;
     } else {
       tFeed.innerHTML = replies.map((r) => {
         const isAlice = r.fromUid === session?.alice.uid;
         return `
           <div class="thread-item ${isAlice ? 'alice' : 'bob'}">
-            <div class="thread-meta"><strong>${isAlice ? 'Alice（产品）' : 'Bob（研发）'}</strong> · Thread #${r.messageSeq}</div>
+            <div class="thread-meta"><strong>${esc(isAlice ? t('actorAlice') : t('actorBob'))}</strong> · Thread #${r.messageSeq}</div>
             <div>${esc(r.content)}</div>
           </div>
         `;
@@ -423,19 +532,31 @@ function syncInspector(): void {
 function syncUI(): void {
   const ready = aliceStatus === 'connected';
   $('top-status').className = ready ? 'chip ok' : 'chip';
-  $('top-status').textContent = busy ? '准备中…' : ready ? (bobStatus === 'connected' ? '双人实时在线 ●' : 'Bob 离线模拟中') : '未连接';
+  $('top-status').textContent = busy
+    ? t('statusPreparing')
+    : ready
+      ? (bobStatus === 'connected' ? t('statusBothOnline') : t('statusBobOfflineSim'))
+      : t('statusDisconnected');
   ($<HTMLButtonElement>('btn-restart')).disabled = busy;
 
   $('card-alice').className = `stage-card ${aliceStatus === 'connected' ? 'online' : ''}`;
   $('status-alice').className = aliceStatus === 'connected' ? 'chip ok' : 'chip';
-  $('status-alice').textContent = aliceStatus === 'connected' ? '在线 ●' : '离线';
+  $('status-alice').textContent = aliceStatus === 'connected'
+    ? t('statusOnline')
+    : aliceStatus === 'connecting'
+      ? t('statusConnecting')
+      : t('statusOffline');
   ($<HTMLInputElement>('input-alice')).disabled = aliceStatus !== 'connected';
   ($<HTMLButtonElement>('send-alice')).disabled = aliceStatus !== 'connected';
 
   const bobOnline = bobStatus === 'connected';
   $('card-bob').className = `stage-card ${bobOnline ? 'online' : 'offline'}`;
   $('status-bob').className = bobOnline ? 'chip ok' : 'chip warn';
-  $('status-bob').textContent = bobOnline ? '在线 ●' : '已离线';
+  $('status-bob').textContent = bobOnline
+    ? t('statusOnline')
+    : bobStatus === 'connecting'
+      ? t('statusConnecting')
+      : t('statusWentOffline');
   $('btn-bob-offline').classList.toggle('hidden', !bobOnline);
   $('btn-bob-online').classList.toggle('hidden', bobOnline);
   ($<HTMLInputElement>('input-bob')).disabled = !bobOnline;
@@ -446,11 +567,11 @@ function syncUI(): void {
   $('q-thread').classList.toggle('done', done.thread);
   $('q-react').classList.toggle('done', done.react);
 
-  if (session) {
-    $('dev-channel').textContent = `Channel: ${session.channelId}`;
-    $('dev-epoch').textContent = `X-WK-Content-Epoch: ${contentEpoch}`;
-    $('dev-cursor').textContent = `Bob cursor: ${bobUpdateCursor ? bobUpdateCursor.slice(0, 14) + '…' : '未初始化'}`;
-  }
+  $('dev-channel').textContent = t('devChannel', { channel: session ? session.channelId : '-' });
+  $('dev-epoch').textContent = `X-WK-Content-Epoch: ${contentEpoch}`;
+  $('dev-cursor').textContent = t('devCursor', {
+    cursor: bobUpdateCursor ? `${bobUpdateCursor.slice(0, 14)}…` : t('devCursorUninit'),
+  });
 
   renderMessageList('feed-alice', aliceMessages, 'alice');
   renderMessageList('feed-bob', bobMessages, 'bob');
@@ -486,7 +607,7 @@ async function pullUpdatesFor(actor: 'alice' | 'bob'): Promise<number> {
       }
     }
     if (applied > 0) {
-      addLog('blue', `[${actor === 'alice' ? 'Alice' : 'Bob'}] POST /channel/messageupdates 增量同步 ${applied} 条修订`);
+      addLog('blue', 'logPullUpdates', { actor: actor === 'alice' ? 'Alice' : 'Bob', count: applied });
     }
     syncUI();
     return applied;
@@ -636,11 +757,15 @@ function handleWSRecv(actor: 'alice' | 'bob', frame: RecvFrame): void {
 function handleWSEvent(actor: 'alice' | 'bob', frame: EventFrame): void {
   const label = actor === 'alice' ? 'Alice' : 'Bob';
   if (frame.type === 'message_updates.ready') {
-    addLog('ok', `[${label}] WS 握手完成：message_updates.ready (已开启实时修订提示)`);
+    addLog('ok', 'logWsReady', { actor: label });
     return;
   }
   if (frame.type === 'message_updated') {
-    addLog('blue', `[${label}] 收到 WS 事件 message_updated (msg=${frame.data?.message_id}, v=${frame.data?.version})`);
+    addLog('blue', 'logWsMessageUpdated', {
+      actor: label,
+      msgId: String(frame.data?.message_id ?? ''),
+      version: String(frame.data?.version ?? ''),
+    });
     void pullUpdatesFor(actor);
     return;
   }
@@ -650,7 +775,7 @@ function handleWSEvent(actor: 'alice' | 'bob', frame: EventFrame): void {
     const payload = (frame.data.payload || {}) as Record<string, unknown>;
     if (cmn && key) {
       applySnapshotToList(actor === 'alice' ? aliceMessages : bobMessages, cmn, key, payload);
-      addLog('ok', `[${label}] 收到 WS 事件 stream.snapshot (lane=${key})`);
+      addLog('ok', 'logWsStreamSnapshot', { actor: label, lane: key });
       syncUI();
     }
   }
@@ -685,7 +810,7 @@ async function connectActor(actor: 'alice' | 'bob', syncAfter = false): Promise<
   await client.connect();
   if (actor === 'bob' && syncAfter) {
     const { msgsAdded, editsSynced } = await syncBobFullState();
-    setNarrator('ok', `✅ Bob 重新上线完成！自动从服务器补齐 ${msgsAdded} 条离线消息，并同步最新修订版本（${editsSynced} 处）与全部表态/话题数。`);
+    setNarrator('ok', 'narratorBobRecovered', { msgsAdded, editsSynced });
   }
 }
 
@@ -693,8 +818,8 @@ function disconnectBob(): void {
   bobClient?.close();
   bobClient = null;
   bobStatus = 'disconnected';
-  setNarrator('warn', '🌙 Bob 已离线。现在让 Alice 修改消息、点表情或发话题回复，再点 Bob 右上角「重新上线同步」验证离线恢复！');
-  addLog('warn', '[Bob] 主动断网（模拟离线）');
+  setNarrator('warn', 'narratorBobOffline');
+  addLog('warn', 'logBobDisconnect');
   syncUI();
 }
 
@@ -707,7 +832,7 @@ async function sendMain(actor: 'alice' | 'bob', overrideText?: string): Promise<
   const text = (overrideText ?? input.value).trim();
   if (!text) return null;
   if (overrideText === undefined) input.value = '';
-  setError('');
+  setError(null);
   const ack = await client.send(session.channelId, 2, text);
   if (ack.accepted) {
     const msg: CollabMessage = {
@@ -728,8 +853,12 @@ async function sendMain(actor: 'alice' | 'bob', overrideText?: string): Promise<
     selectedMessageId = ack.messageId;
     ($<HTMLInputElement>('input-edit')).value = text;
     done.post = true;
-    addLog('ok', `[${actor === 'alice' ? 'Alice' : 'Bob'}] 发送主群消息 #${ack.messageSeq} (id=${ack.messageId})`);
-    setNarrator('ok', '📨 公告已发到主群！现在点 ② 原地修改公告，或直接在右侧修改内容并体验 409 并发冲突保护。');
+    addLog('ok', 'logSendMain', {
+      actor: actor === 'alice' ? 'Alice' : 'Bob',
+      seq: ack.messageSeq,
+      msgId: ack.messageId,
+    });
+    setNarrator('ok', 'narratorPostSent');
     syncUI();
     return msg;
   }
@@ -743,8 +872,8 @@ async function editSelected(overrideText?: string, forceStaleVersion?: number): 
   const input = $<HTMLInputElement>('input-edit');
   const newText = (overrideText ?? input.value).trim();
   if (!newText) return;
-  setError('');
-  conflictBanner = '';
+  setError(null);
+  conflictState = null;
 
   const expectedVersion = forceStaleVersion !== undefined ? String(forceStaleVersion) : String(msg.version);
   const res = await apiFetch<{
@@ -767,9 +896,14 @@ async function editSelected(overrideText?: string, forceStaleVersion?: number): 
   });
 
   if (res.status === 409 || !res.ok) {
-    conflictBanner = res.message || `409 ${res.code || 'version_conflict'}：旧版本提交被内核拒绝！`;
-    addLog('err', `POST /message/update (expected_version=${expectedVersion}) -> HTTP 409 ${res.code || 'version_conflict'}`);
-    setNarrator('err', '🛡️ 并发冲突拦截成功！因为携带了过期的 expected_version，WuKongIM 返回 409 version_conflict，保护了最新内容不被误覆盖。');
+    const code = res.code || 'version_conflict';
+    conflictState = code === 'version_conflict'
+      ? { key: 'conflictVersionBanner', params: { code } }
+      : res.message
+        ? { raw: res.message }
+        : { key: 'conflictGenericBanner', params: { code } };
+    addLog('err', 'logEditConflict', { expectedVersion, code });
+    setNarrator('err', 'narratorConflictBlocked');
     syncUI();
     return;
   }
@@ -779,13 +913,13 @@ async function editSelected(overrideText?: string, forceStaleVersion?: number): 
   msg.version = nextVer;
   input.value = newText;
   done.edit = true;
-  addLog('ok', `POST /message/update (id=${msg.messageId}, v${expectedVersion} -> v${nextVer}) -> 200 OK`);
+  addLog('ok', 'logEditOk', { msgId: msg.messageId, fromVersion: expectedVersion, toVersion: nextVer });
   await pullUpdatesFor('alice');
   if (bobStatus === 'connected') {
     await pullUpdatesFor('bob');
-    setNarrator('blue', `✏️ 消息 #${msg.messageSeq} 已原地升级为 v${nextVer}！Bob 已通过 /channel/messageupdates 增量游标同步最新内容，试试点「模拟旧版本并发冲突」体验 409 乐观锁。`);
+    setNarrator('blue', 'narratorEditOnline', { seq: msg.messageSeq, version: nextVer });
   } else {
-    setNarrator('blue', `✏️ 消息 #${msg.messageSeq} 已原地升级为 v${nextVer}！Bob 当前离线，稍后点 Bob 的「重新上线同步」即可拉取最新修订版本。`);
+    setNarrator('blue', 'narratorEditOffline', { seq: msg.messageSeq, version: nextVer });
   }
   syncUI();
 }
@@ -802,8 +936,8 @@ async function toggleReaction(clientMsgNo: string, actor: 'alice' | 'bob', emoji
       applySnapshotToList(bobMessages, clientMsgNo, 'reactions', res.snapshot);
     }
     done.react = true;
-    addLog('ok', `POST /message/event (lane=reactions, stream.snapshot) -> ${actor} 切换 ${emoji}`);
-    setNarrator('ok', `✨ ${actor === 'alice' ? 'Alice' : 'Bob'} 用事件轨追加了 ${emoji} 表态！直接挂在原消息下，完全不刷屏主群。`);
+    addLog('ok', 'logReaction', { actor, emoji });
+    setNarrator('ok', 'narratorReaction', { actor: actor === 'alice' ? 'Alice' : 'Bob', emoji });
     syncUI();
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err));
@@ -825,8 +959,8 @@ async function toggleApproval(): Promise<void> {
       applySnapshotToList(bobMessages, msg.clientMsgNo, 'approval', res.snapshot);
     }
     done.react = true;
-    addLog('ok', `POST /message/event (lane=approval, stream.snapshot) -> status=${nextStatus}`);
-    setNarrator('ok', nextStatus === 'approved' ? '✅ Bob 已通过事件轨把该公告标记为「已确认」（离线重连可完整恢复）。' : '↩️ 已撤销该消息的确认状态。');
+    addLog('ok', 'logApproval', { status: nextStatus });
+    setNarrator('ok', nextStatus === 'approved' ? 'narratorApproved' : 'narratorApprovalRevoked');
     syncUI();
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err));
@@ -868,9 +1002,13 @@ async function sendThreadReply(overrideActor?: 'alice' | 'bob', overrideText?: s
       threadRepliesByRoot.set(msg.messageId, replies);
     }
     done.thread = true;
-    addLog('blue', `POST /message/send (thread_root=${msg.messageId}) -> ${res.threadChannelId} #${res.messageSeq}`);
+    addLog('blue', 'logThreadSend', {
+      rootId: msg.messageId,
+      threadChannelId: res.threadChannelId,
+      seq: res.messageSeq,
+    });
     await refreshThreadSummaries('alice');
-    setNarrator('blue', `🧵 已在分支话题 ${res.threadChannelId} 回复！主群保持清爽，仅原消息下的「讨论数」自动 +1。`);
+    setNarrator('blue', 'narratorThreadReplied', { threadChannelId: res.threadChannelId });
     syncUI();
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err));
@@ -888,7 +1026,7 @@ function teardown(): void {
 
 async function startDemo(): Promise<void> {
   busy = true;
-  setError('');
+  setError(null);
   teardown();
   if (session) {
     void apiFetch(`/collabdemo/api/sessions/${session.sessionId}`, { method: 'DELETE', auth: true }).catch(() => {});
@@ -898,7 +1036,7 @@ async function startDemo(): Promise<void> {
   bobMessages = [];
   selectedMessageId = '';
   threadRepliesByRoot.clear();
-  conflictBanner = '';
+  conflictState = null;
   contentEpoch = '0';
   aliceUpdateCursor = '';
   bobUpdateCursor = '';
@@ -908,11 +1046,15 @@ async function startDemo(): Promise<void> {
   done.thread = false;
   done.react = false;
   ($<HTMLInputElement>('input-edit')).value = '';
-  setNarrator('', '正在为 Alice 与 Bob 建立团队协作群并开启消息修订实时推送…');
+  setNarrator('', 'narratorStarting');
+  renderLogs();
   syncUI();
 
   try {
-    session = await apiFetch<SessionBootstrap>('/collabdemo/api/sessions', { method: 'POST', body: {} });
+    session = await apiFetch<SessionBootstrap>('/collabdemo/api/sessions', {
+      method: 'POST',
+      body: { lang: getDemoLocale() },
+    });
     await connectActor('alice');
     await connectActor('bob');
     // Initialize baseline content epoch and update cursors cleanly.
@@ -920,15 +1062,30 @@ async function startDemo(): Promise<void> {
     if (hist.contentEpoch) contentEpoch = hist.contentEpoch;
     await pullUpdatesFor('alice');
     await pullUpdatesFor('bob');
-    setNarrator('', '👇 团队协作群已就绪！按 ①→②→③→④ 依次点击体验：发公告、乐观锁编辑、开话题讨论、表情表态与离线恢复：');
+    setNarrator('', 'narratorReady');
   } catch (err) {
-    setError(`启动失败：${err instanceof Error ? err.message : String(err)}`);
-    setNarrator('err', '连接演示服务失败，请点击右上角「重新开始」重试。');
+    setError({ key: 'errStartFailed', params: { reason: err instanceof Error ? err.message : String(err) } });
+    setNarrator('err', 'narratorStartFailed');
   } finally {
     busy = false;
     syncUI();
   }
 }
+
+// Reactively re-render the ENTIRE UI in place when language changes WITHOUT dropping WS connections or resetting session.
+onDemoLocaleChange(() => {
+  applyStaticTexts();
+  renderNarrator();
+  renderError();
+  renderLogs();
+  syncUI();
+});
+
+// Apply initial static texts before binding & starting.
+applyStaticTexts();
+renderNarrator();
+renderError();
+renderLogs();
 
 // Bind static DOM listeners ONCE.
 $('btn-restart').onclick = () => void startDemo();
@@ -942,7 +1099,7 @@ $('btn-stale-conflict').onclick = () => {
   const msg = getSelectedMessage();
   if (!msg) return;
   const stale = msg.version > 0 ? msg.version - 1 : 99;
-  void editSelected(`【过期草稿】试图用旧版本 v${stale} 覆盖当前内容`, stale);
+  void editSelected(t('sampleStaleDraft', { version: stale }), stale);
 };
 $('btn-toggle-approve').onclick = () => void toggleApproval();
 $('form-thread').onsubmit = (ev) => { ev.preventDefault(); void sendThreadReply(); };
@@ -979,38 +1136,38 @@ async function sendEventCard(content?: string): Promise<CollabMessage | null> {
   upsertMessage(aliceMessages, card);
   if (bobStatus === 'connected') upsertMessage(bobMessages, { ...card });
   selectedMessageId = res.messageId;
-  addLog('blue', `POST /message/send (setting=2 Event Lane Card) -> #${res.messageSeq} (${res.clientMsgNo})`);
+  addLog('blue', 'logEventCard', { seq: res.messageSeq, clientMsgNo: res.clientMsgNo });
   syncUI();
   return card;
 }
 
-$('q-post').onclick = () => void sendMain('alice', '【发布公告】v3.4 计划本周五 18:00 上线，请研发确认灰度清单');
+$('q-post').onclick = () => void sendMain('alice', t('sampleAnnouncement'));
 $('q-edit').onclick = async () => {
   let msg = aliceMessages.find((m) => !m.isEventCard);
   if (!msg) {
-    msg = (await sendMain('alice', '【发布公告】v3.4 计划本周五 18:00 上线，请研发确认灰度清单')) || undefined;
+    msg = (await sendMain('alice', t('sampleAnnouncement'))) || undefined;
   }
   if (!msg) return;
   selectMessage(msg.messageId);
   if (msg.version === 0) {
-    await editSelected('【发布公告 · 已修订】v3.4 调整为周四 20:00 灰度发布（已同步 QA）');
+    await editSelected(t('sampleAnnouncementEdited'));
   } else {
     // Demonstrate real 409 optimistic-lock conflict on second click!
-    await editSelected('【旧草稿覆盖尝试】试图用 v0 覆盖已升级的公告', 0);
+    await editSelected(t('sampleStaleOverwrite'), 0);
   }
 };
 $('q-thread').onclick = async () => {
   let msg: CollabMessage | undefined = aliceMessages.find((m) => !m.isEventCard) || aliceMessages[0];
   if (!msg) {
-    msg = (await sendMain('alice', '【发布公告】v3.4 计划本周五 18:00 上线，请研发确认灰度清单')) || undefined;
+    msg = (await sendMain('alice', t('sampleAnnouncement'))) || undefined;
   }
   if (!msg) return;
   selectMessage(msg.messageId);
   const existing = threadRepliesByRoot.get(msg.messageId) || [];
   if (existing.length === 0) {
-    await sendThreadReply('bob', '收到！我先跑一轮灰度回滚预案，15 分钟后贴结果');
+    await sendThreadReply('bob', t('sampleThreadReply1'));
   } else {
-    await sendThreadReply('alice', '辛苦！验证完直接去实时审批卡点一下「确认」即可');
+    await sendThreadReply('alice', t('sampleThreadReply2'));
   }
 };
 $('q-react').onclick = async () => {

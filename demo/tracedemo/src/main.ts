@@ -1,7 +1,19 @@
 import '../../shared/home.css';
 import { demoHomeURL } from '../../shared/home';
+import {
+  bindLanguageSwitcher,
+  demoLangHeaders,
+  getDemoLocale,
+  initDemoLocale,
+  onDemoLocaleChange,
+  renderLanguageSwitcherHTML,
+} from '../../shared/i18n';
+import { t, type TraceI18nKey } from './i18n';
 import './style.css';
 import { TraceWSClient } from './wsClient';
+
+initDemoLocale();
+document.title = t('pageTitle');
 
 interface DiagEvent {
   stage: string;
@@ -93,36 +105,64 @@ interface SessionData {
   top: TopSnapshot;
 }
 
-const STAGE_LABELS: Record<string, string> = {
-  'replica.leader.queue_wait': '副本 Leader 队列等待',
-  'replica.leader.local_durable': 'Pebble WAL 本地落盘持久化',
-  'replica.leader.quorum_wait': 'Raft 法定人数复制确认',
-  'channel.append.local': '频道顺序日志提交定序',
-  'message.send_durable': '持久发送全链路总耗时',
-  'rpc.client': '跨节点 RPC 客户端调用',
-  'rpc.server': '跨节点 RPC 服务端处理',
+interface LocalizedMessage {
+  key: TraceI18nKey;
+  params?: Record<string, string | number>;
+}
+
+const STAGE_LABEL_KEYS: Record<string, TraceI18nKey> = {
+  'replica.leader.queue_wait': 'stageReplicaQueueWait',
+  'replica.leader.local_durable': 'stageReplicaLocalDurable',
+  'replica.leader.durable_mutex_wait': 'stageReplicaDurableMuWait',
+  'replica.leader.durable_append_store': 'stageReplicaDurableAppend',
+  'replica.leader.quorum_wait': 'stageReplicaQuorumWait',
+  'channel.append.local': 'stageChannelAppendLocal',
+  'channel.append.forward': 'stageChannelAppendForward',
+  'message.send_durable': 'stageMessageSendDurable',
+  'rpc.client': 'stageRpcClient',
+  'rpc.server': 'stageRpcServer',
 };
+
+let lastDefaultDraft = t('defaultDraftText');
 
 const state = {
   session: null as SessionData | null,
   busy: false,
-  draftText: '订单 #2026-XRAY 支付成功通知',
+  draftText: lastDefaultDraft,
   draftMode: 'normal' as 'normal' | 'denylist',
-  guideTip: '点击上方 ①–④ 一键发起带 X-WK-Trace-ID 的真实消息，直接透视 WuKongIM 内核微秒级阶段耗时与 Raft Slot 提交进度！',
+  guideTip: { key: 'guideTipInitial' } as LocalizedMessage,
   bobWs: null as TraceWSClient | null,
   bobStatus: 'disconnected' as 'connecting' | 'connected' | 'disconnected',
   bobReceivedCount: 0,
   traces: [] as TraceRecord[],
   selectedIndex: 0,
   changedSlotMap: new Map<number, number>(),
-  lookupNotice: '',
+  lookupNotice: null as LocalizedMessage | null,
   cluster: null as ClusterSnapshot | null,
   top: null as TopSnapshot | null,
   routeBatch: [] as { tcp_addr?: string; ws_addr?: string; uids?: string[] }[],
 };
 
 function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderCodeTemplate(key: TraceI18nKey, codeSlots: Record<string, string>): string {
+  let html = escapeHtml(t(key));
+  for (const [slot, codeText] of Object.entries(codeSlots)) {
+    html = html.replaceAll(`{${slot}}`, `<code>${escapeHtml(codeText)}</code>`);
+  }
+  return html;
+}
+
+function stageLabel(stage: string): string {
+  const key = STAGE_LABEL_KEYS[stage];
+  return key ? t(key) : stage;
 }
 
 function formatNs(ns?: number): string {
@@ -139,14 +179,17 @@ function formatMB(bytes?: number): string {
 }
 
 async function apiPost(path: string, body: Record<string, unknown>, includeToken = true): Promise<Record<string, unknown>> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...demoLangHeaders(),
+  };
   if (includeToken && state.session) {
     headers['X-WK-Demo-Token'] = state.session.sessionToken;
   }
   const res = await fetch(path, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, lang: getDemoLocale() }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(String(data.error || `HTTP ${res.status}`));
@@ -181,10 +224,10 @@ async function connectBob(): Promise<void> {
 async function sendSingle(mode: 'normal' | 'denylist', customText?: string): Promise<void> {
   if (state.busy || !state.session) return;
   state.busy = true;
-  state.lookupNotice = '';
+  state.lookupNotice = null;
   render();
   try {
-    const content = (customText ?? state.draftText).trim() || 'Hello WuKongIM X-Ray';
+    const content = (customText ?? state.draftText).trim() || t('defaultSampleText');
     const res = (await apiPost('/tracedemo/api/trace/send', {
       sessionId: state.session.sessionId,
       content,
@@ -199,13 +242,27 @@ async function sendSingle(mode: 'normal' | 'denylist', customText?: string): Pro
 
     if (res.accepted) {
       const evCount = res.trace?.events?.length || 0;
-      const slotHint = res.changedSlots?.length ? ` · 命中 Slot #${res.changedSlots.map((c) => c.slotId).join(',')}` : '';
-      state.guideTip = `已追踪 TraceID=${res.traceId.slice(0, 12)}…：采集到 ${evCount} 个真实内核阶段（seq #${res.messageSeq}，端到端 ${res.rttMs} ms${slotHint}）！`;
+      const slots = (res.changedSlots || []).map((c) => c.slotId).join(',');
+      state.guideTip = slots
+        ? {
+            key: 'guideTipTracedWithSlots',
+            params: { traceId: res.traceId.slice(0, 12), count: evCount, seq: res.messageSeq, rttMs: res.rttMs, slots },
+          }
+        : {
+            key: 'guideTipTraced',
+            params: { traceId: res.traceId.slice(0, 12), count: evCount, seq: res.messageSeq, rttMs: res.rttMs },
+          };
     } else {
-      state.guideTip = `黑名单前置拦截已验证：返回 ${res.reasonName} (reason=${res.reason})，Trace 诊断事件数为 0——证明消息在进入 Raft/Pebble 存储前即被快速拒收！`;
+      state.guideTip = {
+        key: 'guideTipBlocked',
+        params: { reasonName: res.reasonName, reason: res.reason },
+      };
     }
   } catch (err) {
-    state.guideTip = `发送失败：${err instanceof Error ? err.message : String(err)}`;
+    state.guideTip = {
+      key: 'guideTipSendFailed',
+      params: { error: err instanceof Error ? err.message : String(err) },
+    };
   } finally {
     state.busy = false;
     render();
@@ -215,13 +272,13 @@ async function sendSingle(mode: 'normal' | 'denylist', customText?: string): Pro
 async function sendBurst(): Promise<void> {
   if (state.busy || !state.session) return;
   state.busy = true;
-  state.lookupNotice = '';
+  state.lookupNotice = null;
   render();
   try {
     const res = (await apiPost('/tracedemo/api/trace/burst', {
       sessionId: state.session.sessionId,
       count: 5,
-      prefix: '并发 Group-Commit 追踪消息',
+      prefix: t('burstPrefix'),
     })) as unknown as {
       count: number;
       totalMs: number;
@@ -239,9 +296,15 @@ async function sendBurst(): Promise<void> {
     state.cluster = res.cluster;
     state.top = res.top;
     applySlotHighlights(res.changedSlots);
-    state.guideTip = `并发连发 ${res.count} 条总耗时 ${res.totalMs} ms（单批最大合批 record_count=${res.maxRecordCount}）！点击下方 Trace 切换标签可逐条比对微秒级火焰条。`;
+    state.guideTip = {
+      key: 'guideTipBurst',
+      params: { count: res.count, totalMs: res.totalMs, maxRecordCount: res.maxRecordCount },
+    };
   } catch (err) {
-    state.guideTip = `并发发送失败：${err instanceof Error ? err.message : String(err)}`;
+    state.guideTip = {
+      key: 'guideTipBurstFailed',
+      params: { error: err instanceof Error ? err.message : String(err) },
+    };
   } finally {
     state.busy = false;
     render();
@@ -252,7 +315,7 @@ async function lookupCurrentByClientMsgNo(): Promise<void> {
   if (state.busy || !state.session) return;
   const current = state.traces[state.selectedIndex];
   if (!current || !current.accepted) {
-    await sendSingle('normal', '用于 ClientMsgNo 精确反查的测试消息');
+    await sendSingle('normal', t('lookupSampleText'));
   }
   const target = state.traces[state.selectedIndex];
   if (!target || !state.session) return;
@@ -264,10 +327,27 @@ async function lookupCurrentByClientMsgNo(): Promise<void> {
       clientMsgNo: target.clientMsgNo,
     })) as { selector?: string; result?: TracePayload };
     const count = res.result?.events?.length || 0;
-    state.lookupNotice = `✓ GET /debug/diagnostics/message?${res.selector} -> status=${res.result?.status || 'ok'} · 命中 ${count} 个内核阶段（无需 TraceID 即可精准反查！）`;
-    state.guideTip = `按 client_msg_no 反查成功：定位到 channel_key=${res.result?.channel_key || '—'} · seq #${res.result?.message_seq || target.messageSeq} 的全部 ${count} 个内核阶段。`;
+    state.lookupNotice = {
+      key: 'lookupBannerOk',
+      params: {
+        selector: res.selector || '',
+        status: res.result?.status || 'ok',
+        count,
+      },
+    };
+    state.guideTip = {
+      key: 'guideTipLookupOk',
+      params: {
+        channelKey: res.result?.channel_key || '—',
+        seq: res.result?.message_seq || target.messageSeq,
+        count,
+      },
+    };
   } catch (err) {
-    state.lookupNotice = `反查失败：${err instanceof Error ? err.message : String(err)}`;
+    state.lookupNotice = {
+      key: 'lookupBannerErr',
+      params: { error: err instanceof Error ? err.message : String(err) },
+    };
   } finally {
     state.busy = false;
     render();
@@ -295,9 +375,9 @@ async function initSession(): Promise<void> {
   state.traces = [];
   state.selectedIndex = 0;
   state.bobReceivedCount = 0;
-  state.lookupNotice = '';
+  state.lookupNotice = null;
   state.changedSlotMap.clear();
-  state.guideTip = '正在创建 X 光诊断演示频道、拉取 256 哈希槽拓扑并发送首条预热追踪消息…';
+  state.guideTip = { key: 'guideTipInitializing' };
   render();
 
   try {
@@ -308,9 +388,12 @@ async function initSession(): Promise<void> {
     state.top = data.top;
     await connectBob();
     state.busy = false;
-    await sendSingle('normal', '首条消息全链路 X 光采样（Hello WuKongIM v3）');
+    await sendSingle('normal', t('warmupSampleText'));
   } catch (err) {
-    state.guideTip = `初始化失败：${err instanceof Error ? err.message : String(err)}`;
+    state.guideTip = {
+      key: 'guideTipInitFailed',
+      params: { error: err instanceof Error ? err.message : String(err) },
+    };
     state.busy = false;
     render();
   }
@@ -318,45 +401,58 @@ async function initSession(): Promise<void> {
 
 function renderTimeline(current: TraceRecord | undefined): string {
   if (!current) {
-    return `<div style="font-size:13px;color:var(--muted)">点击上方按钮发送消息后，此处将呈现真实内核微秒级时间轴。</div>`;
+    return `<div style="font-size:13px;color:var(--muted)">${escapeHtml(t('timelineEmpty'))}</div>`;
   }
   const events = current.trace?.events || [];
   const maxDur = Math.max(1, ...events.map((e) => Number(e.duration || 0)));
+
+  const statusText = current.accepted
+    ? t('traceStatusAccepted')
+    : t('traceStatusBlocked', { reasonName: current.reasonName, reason: current.reason });
 
   const summaryHtml = `
     <div class="trace-summary ${current.accepted ? '' : 'blocked'}">
       <div class="trace-id-row">
         <span>X-WK-Trace-ID: <strong>${escapeHtml(current.traceId)}</strong></span>
-        <span>${current.accepted ? '✅ 持久落盘并投递' : `🚫 ${escapeHtml(current.reasonName)} (reason=${current.reason})`}</span>
+        <span>${escapeHtml(statusText)}</span>
       </div>
       <div class="trace-meta-grid">
         <div class="trace-meta-item">
-          <div class="trace-meta-lbl">端到端 RTT</div>
+          <div class="trace-meta-lbl">${escapeHtml(t('metaRttLabel'))}</div>
           <div class="trace-meta-val ${current.accepted ? 'good' : 'bad'}">${current.rttMs} ms</div>
         </div>
         <div class="trace-meta-item">
-          <div class="trace-meta-lbl">MessageSeq</div>
-          <div class="trace-meta-val">${current.messageSeq > 0 ? `#${current.messageSeq}` : '0（未落盘）'}</div>
+          <div class="trace-meta-lbl">${escapeHtml(t('metaSeqLabel'))}</div>
+          <div class="trace-meta-val">${current.messageSeq > 0 ? `#${current.messageSeq}` : escapeHtml(t('metaSeqNotPersisted'))}</div>
         </div>
         <div class="trace-meta-item">
-          <div class="trace-meta-lbl">采集内核阶段</div>
-          <div class="trace-meta-val">${events.length} 步</div>
+          <div class="trace-meta-lbl">${escapeHtml(t('metaStagesLabel'))}</div>
+          <div class="trace-meta-val">${escapeHtml(t('metaStagesCount', { count: events.length }))}</div>
         </div>
         <div class="trace-meta-item">
-          <div class="trace-meta-lbl">最慢阶段</div>
-          <div class="trace-meta-val">${current.trace?.summary?.slowest_stage ? escapeHtml(current.trace.summary.slowest_stage.split('.').slice(-1)[0]) : '前置拦截'}</div>
+          <div class="trace-meta-lbl">${escapeHtml(t('metaSlowestLabel'))}</div>
+          <div class="trace-meta-val">${current.trace?.summary?.slowest_stage ? escapeHtml(current.trace.summary.slowest_stage.split('.').slice(-1)[0]) : escapeHtml(t('metaPreBlocked'))}</div>
         </div>
       </div>
     </div>
   `;
 
   if (!current.accepted) {
+    const step1 = renderCodeTemplate('blockedExplainStep1', {
+      reasonCode: `reason=${current.reason} (${current.reasonName})`,
+      seqCode: 'message_seq=0',
+    });
+    const step2 = renderCodeTemplate('blockedExplainStep2', {
+      traceEndpoint: `GET /debug/diagnostics/trace/${current.traceId}`,
+      statusCode: `status="${current.trace?.status || 'not_found'}"`,
+      eventsCode: 'events: []',
+    });
     return `
       ${summaryHtml}
       <div class="blocked-explain">
-        <strong>🛡️ 前置权限闸门快速拦截（零存储开销证明）</strong>
-        <span>1. 内核在权限校验阶段直接拒绝了该发送请求，返回 <code>reason=${current.reason} (${escapeHtml(current.reasonName)})</code>，<code>message_seq=0</code>。</span>
-        <span>2. 反查 <code>GET /debug/diagnostics/trace/${escapeHtml(current.traceId)}</code> 返回 <code>status="${escapeHtml(current.trace?.status || 'not_found')}"</code>、<code>events: []</code>，直接证明被拦截消息未进入 Raft 队列、0 字节写入 Pebble 磁盘。</span>
+        <strong>${escapeHtml(t('blockedExplainTitle'))}</strong>
+        <span>${step1}</span>
+        <span>${step2}</span>
       </div>
     `;
   }
@@ -365,8 +461,8 @@ function renderTimeline(current: TraceRecord | undefined): string {
     return `
       ${summaryHtml}
       <div class="blocked-explain">
-        <strong>⚠️ 未开启本地 Debug 诊断接口</strong>
-        <span>${escapeHtml(current.trace?.error || '请在 wukongim.toml 开启 observability.debug_api_enable = true 与 diagnostics.enable = true')}</span>
+        <strong>${escapeHtml(t('debugDisabledTitle'))}</strong>
+        <span>${escapeHtml(current.trace?.error || t('debugDisabledFallback'))}</span>
       </div>
     `;
   }
@@ -375,13 +471,13 @@ function renderTimeline(current: TraceRecord | undefined): string {
     .map((ev) => {
       const dur = Number(ev.duration || 0);
       const pct = Math.max(4, Math.min(100, Math.round((dur / maxDur) * 100)));
-      const label = STAGE_LABELS[ev.stage] || ev.stage;
+      const label = stageLabel(ev.stage);
       const isSlowest = current.trace?.summary?.slowest_stage === ev.stage && dur > 0;
       const barCls = ev.result !== 'ok' ? 'err' : isSlowest ? 'slow' : '';
       return `
         <div class="stage-row">
           <div class="stage-top">
-            <div>
+            <div class="stage-label-group">
               <span class="stage-name">${escapeHtml(label)}</span>
               <span class="stage-code">${escapeHtml(ev.stage)}</span>
             </div>
@@ -410,70 +506,85 @@ function render(): void {
   const activeInput = document.activeElement as HTMLInputElement | null;
   const restoreFocus = activeInput?.id === 'trace-input';
   const selStart = restoreFocus ? activeInput.selectionStart : null;
+  const devDrawerOpen = Boolean(document.querySelector<HTMLDetailsElement>('.dev-drawer')?.open);
 
   const current = state.traces[state.selectedIndex];
   const slots = state.cluster?.slots || [];
   const top = state.top;
-  const verdict = top?.available ? String(top.verdict?.level || 'ok').toUpperCase() : top?.warmingUp ? 'WARMING' : 'READY';
+  const verdict = top?.available
+    ? String(top.verdict?.level || 'ok').toUpperCase()
+    : top?.warmingUp
+      ? t('verdictWarming')
+      : t('verdictReady');
   const hashSlots = top?.node?.hash_slot_count || 256;
   const route0 = state.routeBatch[0];
+  const bobChipText =
+    state.bobStatus === 'connected'
+      ? t('chipBobOnline', { count: state.bobReceivedCount })
+      : state.bobStatus === 'connecting'
+        ? t('chipBobConnecting')
+        : t('chipBobOffline');
+  const guideTipText = t(state.guideTip.key, state.guideTip.params);
+  const lookupNoticeText = state.lookupNotice ? t(state.lookupNotice.key, state.lookupNotice.params) : '';
+  const homeHref = demoHomeURL(import.meta.env.DEV);
 
   app.innerHTML = `
     <div class="page">
       <header class="topbar">
         <div class="topbar-left">
-          <a class="demo-home-link" href="${demoHomeURL()}"><span>←</span>返回首页</a>
+          <a class="demo-home-link" data-demo-home href="${escapeHtml(homeHref)}"><span aria-hidden="true">←</span>${escapeHtml(t('backHome'))}</a>
+          ${renderLanguageSwitcherHTML('trace-lang-select')}
           <div class="brand-pill">
             <span class="brand-badge">W</span>
-            <span>消息全链路 X 光透视台</span>
+            <span>${escapeHtml(t('brandTitle'))}</span>
           </div>
-          <span class="chip ok">节点 #${state.cluster?.node_id || 1} · ${hashSlots} Hash Slots · ${escapeHtml(verdict)}</span>
-          <span class="chip ${state.bobStatus === 'connected' ? 'ok' : 'warn'}">接收端 Bob: ${state.bobStatus === 'connected' ? `WS 在线（收 ${state.bobReceivedCount} 条）` : '已离线'}</span>
+          <span class="chip ok">${escapeHtml(t('chipNodeSlots', { nodeId: state.cluster?.node_id || 1, hashSlots, verdict }))}</span>
+          <span class="chip ${state.bobStatus === 'connected' ? 'ok' : 'warn'}">${escapeHtml(bobChipText)}</span>
         </div>
         <div class="topbar-right">
-          <button class="btn sm" id="btn-toggle-bob">${state.bobStatus === 'connected' ? '断开 Bob' : '重连 Bob'}</button>
-          <button class="btn" id="btn-reset">新建会话</button>
+          <button class="btn sm" id="btn-toggle-bob">${escapeHtml(state.bobStatus === 'connected' ? t('btnDisconnectBob') : t('btnReconnectBob'))}</button>
+          <button class="btn" id="btn-reset">${escapeHtml(t('btnNewSession'))}</button>
         </div>
       </header>
 
       <section class="guide-bar">
-        <div class="guide-tip">${escapeHtml(state.guideTip)}</div>
+        <div class="guide-tip">${escapeHtml(guideTipText)}</div>
         <div class="guide-actions">
-          <button class="guide-btn" data-guide="normal" ${state.busy ? 'disabled' : ''}>① 单条消息全链路 X 光</button>
-          <button class="guide-btn blue" data-guide="burst" ${state.busy ? 'disabled' : ''}>② 并发连发 5 条（观察批处理落盘）</button>
-          <button class="guide-btn danger" data-guide="denylist" ${state.busy ? 'disabled' : ''}>③ 黑名单前置拦截（零落盘证明）</button>
-          <button class="guide-btn warn" data-guide="lookup" ${state.busy ? 'disabled' : ''}>④ 按 ClientMsgNo 精确反查（无需 TraceID）</button>
+          <button class="guide-btn" data-guide="normal" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('guideBtnNormal'))}</button>
+          <button class="guide-btn blue" data-guide="burst" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('guideBtnBurst'))}</button>
+          <button class="guide-btn danger" data-guide="denylist" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('guideBtnDenylist'))}</button>
+          <button class="guide-btn warn" data-guide="lookup" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('guideBtnLookup'))}</button>
         </div>
       </section>
 
       <main class="main-grid">
         <section class="panel xray">
           <div class="panel-head">
-            <div class="panel-title">🔬 消息内核阶段火焰时间轴</div>
+            <div class="panel-title">${escapeHtml(t('panelXrayTitle'))}</div>
             <span class="chip blue">/debug/diagnostics/trace</span>
           </div>
 
           <form class="compose-row" id="trace-form">
-            <input id="trace-input" type="text" value="${escapeHtml(state.draftText)}" placeholder="输入任意消息内容，自动注入 32 位十六进制 X-WK-Trace-ID…" />
-            <select id="trace-mode">
-              <option value="normal" ${state.draftMode === 'normal' ? 'selected' : ''}>正常持久投递</option>
-              <option value="denylist" ${state.draftMode === 'denylist' ? 'selected' : ''}>黑名单拦截 (reason=4)</option>
+            <input id="trace-input" type="text" value="${escapeHtml(state.draftText)}" placeholder="${escapeHtml(t('inputPlaceholder'))}" aria-label="${escapeHtml(t('inputAriaLabel'))}" />
+            <select id="trace-mode" aria-label="${escapeHtml(t('modeAriaLabel'))}">
+              <option value="normal" ${state.draftMode === 'normal' ? 'selected' : ''}>${escapeHtml(t('modeNormal'))}</option>
+              <option value="denylist" ${state.draftMode === 'denylist' ? 'selected' : ''}>${escapeHtml(t('modeDenylist'))}</option>
             </select>
-            <button class="btn primary" type="submit" ${state.busy ? 'disabled' : ''}>发送并透视</button>
+            <button class="btn primary" type="submit" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('btnSendTrace'))}</button>
           </form>
 
-          ${state.lookupNotice ? `<div class="lookup-banner">${escapeHtml(state.lookupNotice)}</div>` : ''}
+          ${lookupNoticeText ? `<div class="lookup-banner">${escapeHtml(lookupNoticeText)}</div>` : ''}
           ${renderTimeline(current)}
 
           ${
             state.traces.length > 0
               ? `<div class="history-strip">
-                  <div style="font-size:12px;font-weight:700;color:var(--muted)">本会话追踪记录（点击切换对比）</div>
+                  <div style="font-size:12px;font-weight:700;color:var(--muted)">${escapeHtml(t('historyTitle'))}</div>
                   <div class="history-pills">
                     ${state.traces
                       .map(
                         (tr, idx) =>
-                          `<button class="trace-pill ${idx === state.selectedIndex ? 'active' : ''} ${tr.accepted ? '' : 'denied'}" data-select-trace="${idx}">${tr.accepted ? `#${tr.messageSeq}` : '拦截 r=4'} · ${tr.rttMs}ms · ${tr.traceId.slice(0, 6)}</button>`,
+                          `<button class="trace-pill ${idx === state.selectedIndex ? 'active' : ''} ${tr.accepted ? '' : 'denied'}" data-select-trace="${idx}">${escapeHtml(tr.accepted ? `#${tr.messageSeq}` : t('pillDenied', { reason: tr.reason }))} · ${tr.rttMs}ms · ${escapeHtml(tr.traceId.slice(0, 6))}</button>`,
                       )
                       .join('')}
                   </div>
@@ -484,25 +595,25 @@ function render(): void {
 
         <section class="panel telemetry">
           <div class="panel-head">
-            <div class="panel-title">🧭 256 哈希槽 · 逻辑 Raft Slot 与引擎脉搏</div>
-            <button class="btn sm" id="btn-refresh-tel">刷新快照</button>
+            <div class="panel-title">${escapeHtml(t('panelTelemetryTitle'))}</div>
+            <button class="btn sm" id="btn-refresh-tel">${escapeHtml(t('btnRefreshSnapshot'))}</button>
           </div>
 
           <div>
-            <div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:6px">
-              元数据 Raft Slots（/debug/cluster · revision=${state.cluster?.state_revision || 0}；会话激活/黑名单变更时高亮 +N）
+            <div class="section-sub">
+              ${escapeHtml(t('slotsSubtitle', { revision: state.cluster?.state_revision || 0 }))}
             </div>
             <div class="slots-grid">
               ${
                 slots.length === 0
-                  ? `<div style="grid-column:1/-1;font-size:12px;color:var(--muted)">暂无 Slot 快照</div>`
+                  ? `<div style="grid-column:1/-1;font-size:12px;color:var(--muted)">${escapeHtml(t('slotsEmpty'))}</div>`
                   : slots
                       .map((sl) => {
                         const delta = state.changedSlotMap.get(sl.slot_id) || 0;
                         return `
                           <div class="slot-tile ${delta > 0 ? 'hit' : ''}">
                             <div class="slot-id">
-                              <span>Slot #${sl.slot_id}</span>
+                              <span>${escapeHtml(t('slotTileTitle', { id: sl.slot_id }))}</span>
                               ${delta > 0 ? `<span class="slot-delta">+${delta}</span>` : `<span style="color:var(--muted);font-size:10.5px">T${sl.term}</span>`}
                             </div>
                             <div class="slot-meta">commit=${sl.commit_index} · L=${sl.leader_id}</div>
@@ -515,37 +626,37 @@ function render(): void {
           </div>
 
           <div>
-            <div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:6px">引擎实时指标（/top/v1/snapshot）</div>
+            <div class="section-sub">${escapeHtml(t('kpiSectionTitle'))}</div>
             <div class="kpi-grid">
               <div class="kpi-box">
-                <div class="kpi-lbl">写入 P99</div>
+                <div class="kpi-lbl">${escapeHtml(t('kpiAppendP99'))}</div>
                 <div class="kpi-val accent">${top?.traffic?.append_p99_ms ? `${top.traffic.append_p99_ms.toFixed(2)} ms` : '—'}</div>
               </div>
               <div class="kpi-box">
-                <div class="kpi-lbl">在线 WS 连接</div>
+                <div class="kpi-lbl">${escapeHtml(t('kpiOnlineWs'))}</div>
                 <div class="kpi-val blue">${top?.clients?.connections ?? '—'}</div>
               </div>
               <div class="kpi-box">
-                <div class="kpi-lbl">写入速率</div>
+                <div class="kpi-lbl">${escapeHtml(t('kpiAppendRate'))}</div>
                 <div class="kpi-val">${top?.traffic?.append_per_sec !== undefined ? `${top.traffic.append_per_sec.toFixed(1)}/s` : '—'}</div>
               </div>
               <div class="kpi-box">
-                <div class="kpi-lbl">进程内存 RSS</div>
+                <div class="kpi-lbl">${escapeHtml(t('kpiMemoryRss'))}</div>
                 <div class="kpi-val">${formatMB(top?.resources?.memory_rss_bytes)}</div>
               </div>
               <div class="kpi-box">
-                <div class="kpi-lbl">CPU 占用</div>
+                <div class="kpi-lbl">${escapeHtml(t('kpiCpuUsage'))}</div>
                 <div class="kpi-val">${top?.resources?.cpu_percent !== undefined ? `${top.resources.cpu_percent.toFixed(1)}%` : '—'}</div>
               </div>
               <div class="kpi-box">
-                <div class="kpi-lbl">Goroutines</div>
+                <div class="kpi-lbl">${escapeHtml(t('kpiGoroutines'))}</div>
                 <div class="kpi-val">${top?.resources?.goroutines ?? '—'}</div>
               </div>
             </div>
           </div>
 
           <div class="route-box">
-            <div style="font-weight:700;color:var(--ink)">网关路由发现（POST /route/batch）</div>
+            <div style="font-weight:700;color:var(--ink)">${escapeHtml(t('routeBoxTitle'))}</div>
             <div>channel_id = ${escapeHtml(state.session?.channelId || '—')} (type=2)</div>
             <div>ws_addr = ${escapeHtml(route0?.ws_addr || state.session?.wsUrl || '—')}</div>
             <div>uids = ${escapeHtml((route0?.uids || []).join(', ') || '—')}</div>
@@ -553,15 +664,17 @@ function render(): void {
         </section>
       </main>
 
-      <details class="dev-drawer">
+      <details class="dev-drawer"${devDrawerOpen ? ' open' : ''}>
         <summary>
-          <span>🛠️ 开发者视角 · 当前选中 Trace 原始 /debug/diagnostics/trace JSON（点击展开）</span>
-          <span class="chip">${current ? escapeHtml(current.traceId.slice(0, 12) + '…') : '无'}</span>
+          <span class="dev-drawer-title">${escapeHtml(t('devDrawerSummary'))}</span>
+          <span class="chip">${current ? escapeHtml(current.traceId.slice(0, 12) + '…') : escapeHtml(t('devDrawerNone'))}</span>
         </summary>
         <pre class="json-pre">${escapeHtml(JSON.stringify(current?.trace || {}, null, 2))}</pre>
       </details>
     </div>
   `;
+
+  bindLanguageSwitcher(app);
 
   const input = document.getElementById('trace-input') as HTMLInputElement | null;
   input?.addEventListener('input', () => { state.draftText = input.value; });
@@ -588,9 +701,9 @@ function render(): void {
     }
   });
 
-  document.querySelector('[data-guide="normal"]')?.addEventListener('click', () => void sendSingle('normal', '单条全链路 X 光诊断采样消息'));
+  document.querySelector('[data-guide="normal"]')?.addEventListener('click', () => void sendSingle('normal', t('guideNormalSampleText')));
   document.querySelector('[data-guide="burst"]')?.addEventListener('click', () => void sendBurst());
-  document.querySelector('[data-guide="denylist"]')?.addEventListener('click', () => void sendSingle('denylist', '触发黑名单拦截的前置校验测试消息'));
+  document.querySelector('[data-guide="denylist"]')?.addEventListener('click', () => void sendSingle('denylist', t('guideDenylistSampleText')));
   document.querySelector('[data-guide="lookup"]')?.addEventListener('click', () => void lookupCurrentByClientMsgNo());
 
   for (const el of document.querySelectorAll<HTMLButtonElement>('[data-select-trace]')) {
@@ -601,5 +714,15 @@ function render(): void {
     });
   }
 }
+
+onDemoLocaleChange(() => {
+  document.title = t('pageTitle');
+  const nextDefault = t('defaultDraftText');
+  if (state.draftText === lastDefaultDraft) {
+    state.draftText = nextDefault;
+  }
+  lastDefaultDraft = nextDefault;
+  render();
+});
 
 void initSession();

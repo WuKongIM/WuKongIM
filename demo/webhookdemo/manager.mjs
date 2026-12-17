@@ -1,5 +1,12 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
+import {
+  ALL_DEFAULT_REDACT_WORDS,
+  ALL_DEFAULT_REJECT_WORDS,
+  defaultRulesForLocale,
+  normalizeLocale,
+  t,
+} from './i18n.mjs';
 
 const MAX_SESSIONS = 16;
 const IDLE_TTL_MS = 60 * 60 * 1000;
@@ -7,6 +14,28 @@ const MAX_EVENTS = 120;
 const MAX_OUTBOX = 60;
 const MAX_TIMESTAMP_SKEW_SEC = 300;
 const PHONE_REGEX = /(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g;
+const INTL_PHONE_REGEX = /(?<!\d)((?:\+\d{1,3}[-\s])?\d{2,4}[-\s])\d{3,5}([-\s]\d{3,4})(?!\d)/g;
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function mergeWords(primary, fallback) {
+  const seen = new Set();
+  const out = [];
+  for (const list of [primary, fallback]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const w = String(item || '').trim();
+      if (!w) continue;
+      const key = w.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(w);
+    }
+  }
+  return out;
+}
 
 function freshToken(prefix) {
   return `${prefix}-${randomBytes(12).toString('hex')}`;
@@ -88,10 +117,10 @@ export class WebhookDemoManager {
     return parsed;
   }
 
-  async resolveWsUrl(uid) {
+  async resolveWsUrl(uid, locale = 'en') {
     const route = await this.apiJSON(`/route?uid=${encodeURIComponent(uid)}`, { method: 'GET' });
     const wsUrl = route?.wss_addr || route?.ws_addr || '';
-    if (!wsUrl) throw new Error('WuKongIM /route 未返回可用的 ws_addr 或 wss_addr');
+    if (!wsUrl) throw new Error(t(locale, 'errRouteMissing'));
     return wsUrl;
   }
 
@@ -130,13 +159,14 @@ export class WebhookDemoManager {
     };
   }
 
-  async createSession() {
+  async createSession(locale = 'en') {
     this.reapExpired();
     if (this.sessions.size >= MAX_SESSIONS) {
       const oldest = [...this.sessions.values()].sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
       if (oldest) this.removeSession(oldest.id);
     }
 
+    const lang = normalizeLocale(locale) || 'en';
     const short = randomUUID().slice(0, 8);
     const id = `wh-${short}`;
     const sessionToken = freshToken('whs');
@@ -144,20 +174,20 @@ export class WebhookDemoManager {
 
     const alice = {
       uid: `wh-alice-${short}`,
-      label: '发件人 Alice',
+      label: t(lang, 'aliceLabel'),
       deviceId: `wh-alice-web-${short}`,
       deviceFlag: 1,
       token: freshToken('wha'),
     };
     const bob = {
       uid: `wh-bob-${short}`,
-      label: '收件人 Bob',
+      label: t(lang, 'bobLabel'),
       deviceId: `wh-bob-web-${short}`,
       deviceFlag: 1,
       token: freshToken('whb'),
     };
 
-    const wsUrl = await this.resolveWsUrl(alice.uid);
+    const wsUrl = await this.resolveWsUrl(alice.uid, lang);
 
     for (const user of [alice, bob]) {
       await this.apiJSON('/user/token', {
@@ -182,8 +212,11 @@ export class WebhookDemoManager {
       },
     });
 
+    const defaults = defaultRulesForLocale(lang);
     const session = {
       id,
+      lang,
+      rulesCustomized: false,
       sessionToken,
       channelId,
       wsUrl,
@@ -191,8 +224,8 @@ export class WebhookDemoManager {
       bob,
       rules: {
         redactPhones: true,
-        redactWords: ['密码', 'wx_secret', '银行卡'],
-        rejectWords: ['免费刷单', '赌博链接', '私下转账'],
+        redactWords: defaults.redactWords,
+        rejectWords: defaults.rejectWords,
         rejectCode: 200,
         simulateDelayMs: 0,
       },
@@ -212,6 +245,24 @@ export class WebhookDemoManager {
     return this.publicBootstrap(session);
   }
 
+  setSessionLocale(session, locale) {
+    const lang = normalizeLocale(locale);
+    if (!lang || session.lang === lang) return false;
+    session.lang = lang;
+    session.alice.label = t(lang, 'aliceLabel');
+    session.bob.label = t(lang, 'bobLabel');
+    if (!session.rulesCustomized) {
+      const defaults = defaultRulesForLocale(lang);
+      session.rules = {
+        ...session.rules,
+        redactWords: defaults.redactWords,
+        rejectWords: defaults.rejectWords,
+      };
+      this.broadcast(session, 'rules', session.rules);
+    }
+    return true;
+  }
+
   publicBootstrap(session) {
     return {
       sessionId: session.id,
@@ -220,23 +271,25 @@ export class WebhookDemoManager {
       channelType: 2,
       wsUrl: session.wsUrl,
       hmacEnabled: Boolean(this.webhookSecret),
+      lang: session.lang,
       alice: { ...session.alice },
       bob: { ...session.bob },
       rules: { ...session.rules },
     };
   }
 
-  getAuthorizedSession(sessionId, tokenCandidate) {
+  getAuthorizedSession(sessionId, tokenCandidate, locale = 'en') {
+    const lang = normalizeLocale(locale) || 'en';
     const session = this.sessions.get(sessionId);
     if (!session) {
-      const err = new Error('session_not_found');
+      const err = new Error(t(lang, 'errSessionNotFound'));
       err.status = 404;
       throw err;
     }
     const raw = String(tokenCandidate || '');
     const token = raw.startsWith('Bearer ') ? raw.slice(7).trim() : raw.trim();
     if (!safeEqual(token, session.sessionToken)) {
-      const err = new Error('unauthorized');
+      const err = new Error(t(lang, 'errUnauthorized'));
       err.status = 401;
       throw err;
     }
@@ -249,21 +302,30 @@ export class WebhookDemoManager {
       sessionId: session.id,
       channelId: session.channelId,
       hmacEnabled: Boolean(this.webhookSecret),
+      lang: session.lang,
       rules: { ...session.rules },
       events: session.events,
       outbox: session.outbox,
     };
   }
 
-  updateRules(session, input) {
+  updateRules(session, input, locale) {
+    const lang = normalizeLocale(locale) || session.lang || 'en';
     const next = { ...session.rules };
+    let customizedWords = false;
     if (typeof input?.redactPhones === 'boolean') next.redactPhones = input.redactPhones;
-    if (Array.isArray(input?.redactWords)) next.redactWords = cleanWordList(input.redactWords);
-    if (Array.isArray(input?.rejectWords)) next.rejectWords = cleanWordList(input.rejectWords);
+    if (Array.isArray(input?.redactWords)) {
+      next.redactWords = cleanWordList(input.redactWords);
+      customizedWords = true;
+    }
+    if (Array.isArray(input?.rejectWords)) {
+      next.rejectWords = cleanWordList(input.rejectWords);
+      customizedWords = true;
+    }
     if (input?.rejectCode !== undefined) {
       const code = Number(input.rejectCode);
       if (!Number.isInteger(code) || code < 128 || code > 255) {
-        const err = new Error('业务拒绝码 rejectCode 必须在 128 到 255 之间');
+        const err = new Error(t(lang, 'errRejectCodeRange'));
         err.status = 400;
         throw err;
       }
@@ -272,12 +334,13 @@ export class WebhookDemoManager {
     if (input?.simulateDelayMs !== undefined) {
       const delay = Number(input.simulateDelayMs);
       if (!Number.isFinite(delay) || delay < 0 || delay > 800) {
-        const err = new Error('simulateDelayMs 必须在 0 到 800 之间');
+        const err = new Error(t(lang, 'errSimulateDelayRange'));
         err.status = 400;
         throw err;
       }
       next.simulateDelayMs = Math.round(delay);
     }
+    if (customizedWords) session.rulesCustomized = true;
     session.rules = next;
     this.broadcast(session, 'rules', next);
     return { ok: true, rules: next };
@@ -405,9 +468,14 @@ export class WebhookDemoManager {
 
     const decoded = decodeBase64Payload(reqBody.payload);
     const originalText = decoded.text;
+    const originalLower = originalText.toLowerCase();
+    const lang = session.lang || 'en';
 
-    // 1. Check reject rules
-    const matchedReject = session.rules.rejectWords.find((w) => w && originalText.includes(w));
+    // 1. Check reject rules (include all built-in locale defaults until user customizes rules)
+    const rejectPool = session.rulesCustomized
+      ? session.rules.rejectWords
+      : mergeWords(session.rules.rejectWords, ALL_DEFAULT_REJECT_WORDS);
+    const matchedReject = rejectPool.find((w) => w && originalLower.includes(w.toLowerCase()));
     if (matchedReject) {
       const decision = { allow: false, reason_code: session.rules.rejectCode };
       const latencyMs = Math.round((performance.now() - start) * 10) / 10;
@@ -419,7 +487,7 @@ export class WebhookDemoManager {
         signaturePreview: sig.signaturePreview,
         timestamp: sig.timestamp,
         latencyMs,
-        summary: `命中违禁词「${matchedReject}」，同步拦截并返回 reason_code=${session.rules.rejectCode}`,
+        summary: t(lang, 'summaryReject', { word: matchedReject, code: session.rules.rejectCode }),
         detail: {
           from_uid: reqBody.from_uid,
           channel_id: channelId,
@@ -435,15 +503,30 @@ export class WebhookDemoManager {
     // 2. Check redact/rewrite rules
     let rewritten = originalText;
     const hitRedactions = [];
-    if (session.rules.redactPhones && PHONE_REGEX.test(rewritten)) {
+    let hitPhone = false;
+    const hitWords = [];
+    if (session.rules.redactPhones) {
+      const beforePhone = rewritten;
       PHONE_REGEX.lastIndex = 0;
       rewritten = rewritten.replace(PHONE_REGEX, '$1****$2');
-      hitRedactions.push('手机号脱敏');
+      INTL_PHONE_REGEX.lastIndex = 0;
+      rewritten = rewritten.replace(INTL_PHONE_REGEX, '$1****$2');
+      if (rewritten !== beforePhone) {
+        hitPhone = true;
+        hitRedactions.push(t(lang, 'redactPhoneTag'));
+      }
     }
-    for (const w of session.rules.redactWords) {
-      if (w && rewritten.includes(w)) {
-        rewritten = rewritten.split(w).join('***');
-        hitRedactions.push(`关键词「${w}」`);
+    const redactPool = session.rulesCustomized
+      ? session.rules.redactWords
+      : mergeWords(session.rules.redactWords, ALL_DEFAULT_REDACT_WORDS);
+    for (const w of redactPool) {
+      if (!w) continue;
+      const re = new RegExp(escapeRegExp(w), 'gi');
+      if (re.test(rewritten)) {
+        re.lastIndex = 0;
+        rewritten = rewritten.replace(re, '***');
+        hitWords.push(w);
+        hitRedactions.push(t(lang, 'redactKeywordTag', { word: w }));
       }
     }
 
@@ -459,13 +542,19 @@ export class WebhookDemoManager {
         signaturePreview: sig.signaturePreview,
         timestamp: sig.timestamp,
         latencyMs,
-        summary: `触发改写（${hitRedactions.join('、')}）：「${originalText}」→「${rewritten}」`,
+        summary: t(lang, 'summaryRewrite', {
+          reasons: hitRedactions.join(t(lang, 'listSeparator')),
+          original: originalText,
+          rewritten,
+        }),
         detail: {
           from_uid: reqBody.from_uid,
           channel_id: channelId,
           client_msg_no: reqBody.client_msg_no,
           original_text: originalText,
           rewritten_text: rewritten,
+          hit_phone: hitPhone,
+          hit_words: hitWords,
           response: { allow: true, payload: `<base64 ${updatedPayload.length} chars>` },
         },
       });
@@ -483,7 +572,7 @@ export class WebhookDemoManager {
       signaturePreview: sig.signaturePreview,
       timestamp: sig.timestamp,
       latencyMs,
-      summary: `审核放行：「${originalText.slice(0, 48)}」`,
+      summary: t(lang, 'summaryAllow', { text: originalText.slice(0, 48) }),
       detail: {
         from_uid: reqBody.from_uid,
         channel_id: channelId,
@@ -527,7 +616,11 @@ export class WebhookDemoManager {
           signaturePreview: sig.signaturePreview,
           timestamp: sig.timestamp,
           latencyMs,
-          summary: `已持久提交 seq=${msg.message_seq} · ${msg.from_uid}：「${decoded.text.slice(0, 48)}」`,
+          summary: t(session.lang, 'summaryNotify', {
+            seq: msg.message_seq,
+            fromUid: msg.from_uid,
+            text: decoded.text.slice(0, 48),
+          }),
           detail: {
             message_id: String(msg.message_idstr || msg.message_id || ''),
             message_seq: Number(msg.message_seq || 0),
@@ -597,8 +690,13 @@ export class WebhookDemoManager {
         timestamp: sig.timestamp,
         latencyMs,
         summary: newlyQueued.length > 0
-          ? `离线候选 [${newlyQueued.join(', ')}] → 幂等写入 Outbox 并派发模拟推送：「${decoded.text.slice(0, 36)}」`
-          : `重复离线回调已按幂等键去重 (${deduplicated.join(', ')})`,
+          ? t(session.lang, 'summaryOfflineQueued', {
+              uids: newlyQueued.join(', '),
+              text: decoded.text.slice(0, 36),
+            })
+          : t(session.lang, 'summaryOfflineDeduped', {
+              uids: deduplicated.join(', '),
+            }),
         detail: {
           message_id: msgId,
           message_seq: Number(payload.message_seq || 0),
@@ -627,8 +725,16 @@ export class WebhookDemoManager {
           timestamp: sig.timestamp,
           latencyMs,
           summary: online
-            ? `${uid} 上线 (device=${st.device_id}, total=${st.total_online_count})`
-            : `${uid} 下线 (close_reason=${st.close_reason || 'closed'}, total=${st.total_online_count})`,
+            ? t(session.lang, 'summarySessionOnline', {
+                uid,
+                deviceId: st.device_id,
+                total: st.total_online_count,
+              })
+            : t(session.lang, 'summarySessionOffline', {
+                uid,
+                reason: st.close_reason || 'closed',
+                total: st.total_online_count,
+              }),
           detail: st,
         });
       }
@@ -638,8 +744,8 @@ export class WebhookDemoManager {
     return { ok: true };
   }
 
-  deleteSession(sessionId, authHeader) {
-    const session = this.getAuthorizedSession(sessionId, authHeader);
+  deleteSession(sessionId, authHeader, locale = 'en') {
+    const session = this.getAuthorizedSession(sessionId, authHeader, locale);
     this.removeSession(session.id);
     return { ok: true };
   }

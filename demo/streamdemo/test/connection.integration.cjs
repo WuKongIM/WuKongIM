@@ -33,7 +33,7 @@ async function main() {
     try {
         await until(async()=>{try{return (await fetch(base+'/readyz')).ok}catch{return false}},'single-node cluster readiness');
         browser=await chromium.launch({headless:true});page=await browser.newPage();page.setDefaultTimeout(12000);
-        await page.goto(base+'/streamdemo/');
+        await page.goto(base+'/streamdemo/?lang=zh-CN');
         await page.getByRole('button',{name:'创建演示账号并连接',exact:true}).click();
         await page.getByTestId('connection').getByText('在线',{exact:true}).waitFor();
         await until(()=>page.getByRole('button',{name:'发送消息',exact:true}).isEnabled(),'both SDK peers ready');

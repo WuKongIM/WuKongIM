@@ -56,6 +56,7 @@ try {
   check('product_keeps_loopback_and_256_hash_slots',toml.includes('hash_slot_count = 256') && toml.includes('listen_addr = "127.0.0.1:5001"') && toml.includes('address = "127.0.0.1:5200"'));
   check('websocket_path_is_stripped',proxy.includes('location = /ws') && proxy.includes('proxy_pass http://127.0.0.1:5200/;'));
   check('mqtt_has_independent_upgraded_transport',proxy.includes('location /mqtt') && proxy.includes('proxy_pass http://127.0.0.1:1884;') && proxy.includes('proxy_set_header Upgrade $http_upgrade;'));
+  check('root_and_catalog_redirects_preserve_query',proxy.includes('location = / { return 302 /demos/$is_args$args; }') && proxy.includes('location = /demos { return 302 /demos/$is_args$args; }'));
   check('fourteen_backend_routes_exist',['stream','support','agent','mqtt','live','swarm','multidevice','webhook','collab','groupguard','cmd','whiteboard','call','trace'].every(name=>proxy.includes('location /'+name+'demo/')));
   check('webhook_endpoints_loopback_only',toml.includes('[webhook.before_send]') && toml.includes('http://127.0.0.1:5183/webhookdemo/before-send') && !!compose.services['demo-business'].environment.WK_DEMO_WEBHOOK_SECRET && proxy.includes('location = /webhookdemo/before-send { return 403; }') && proxy.includes('location = /webhookdemo/hook { return 403; }'));
   check('debug_and_top_endpoints_loopback_only',toml.includes('debug_api_enable = true') && toml.includes('[diagnostics]') && proxy.includes('location ^~ /debug/ { return 403; }') && proxy.includes('location ^~ /top/ { return 403; }'));
@@ -68,14 +69,14 @@ try {
   const chatCompose = JSON.parse(await readFile(join(chat.output,'compose.json'),'utf8'));
   const chatProxy = await readFile(join(chat.output,'frontdoor.conf'),'utf8');
   check('chat_ui_environment_override_keeps_product_revision',chatConfig.chat_ui_revision==='5'.repeat(40) && chatConfig.source_revision===config.source_revision && chatCompose.services['demo-product'].image===config.product_image);
-  check('chat_ui_override_is_read_only_and_scoped',chatCompose.services['demo-proxy'].volumes.includes('./chat-ui:/srv/demo:ro') && chatProxy.includes('location = /demo { return 302 /demo/; }') && chatProxy.includes('location /demo/') && chatProxy.includes('try_files $uri $uri/ =404;') && chatProxy.includes('proxy_pass http://127.0.0.1:5001;'));
+  check('chat_ui_override_is_read_only_and_scoped',chatCompose.services['demo-proxy'].volumes.includes('./chat-ui:/srv/demo:ro') && chatProxy.includes('location = /demo { return 302 /demo/$is_args$args; }') && chatProxy.includes('location /demo/') && chatProxy.includes('try_files $uri $uri/ =404;') && chatProxy.includes('proxy_pass http://127.0.0.1:5001;'));
   const stream = await run('stream_ui',{stream_ui_revision:'6'.repeat(40)}, {WK_DEMO_STREAM_UI_REVISION:'7'.repeat(40)});
   check('stream_ui_configuration_renders',stream.status===0);
   const streamConfig = JSON.parse(await readFile(join(stream.output,'deployment.json'),'utf8'));
   const streamCompose = JSON.parse(await readFile(join(stream.output,'compose.json'),'utf8'));
   const streamProxy = await readFile(join(stream.output,'frontdoor.conf'),'utf8');
   check('stream_ui_override_keeps_product_and_business',streamConfig.stream_ui_revision==='7'.repeat(40) && streamCompose.services['demo-product'].image===config.product_image && JSON.stringify(streamCompose.services['demo-business'])===JSON.stringify(compose.services['demo-business']).replaceAll('https://other.example.com:8443','https://demo.example.com').replaceAll('wss://other.example.com:8443','wss://demo.example.com'));
-  check('stream_ui_override_keeps_guarded_model_proxy',streamCompose.services['demo-proxy'].volumes.includes('./stream-ui:/srv/streamdemo:ro') && streamProxy.includes('wk-model-proxy') && streamProxy.includes('location = /streamdemo/api/chat') && streamProxy.includes('proxy_set_header Origin "http://127.0.0.1:5175";'));
+  check('stream_ui_override_keeps_guarded_model_proxy',streamCompose.services['demo-proxy'].volumes.includes('./stream-ui:/srv/streamdemo:ro') && streamProxy.includes('location = /streamdemo { return 302 /streamdemo/$is_args$args; }') && streamProxy.includes('wk-model-proxy') && streamProxy.includes('location = /streamdemo/api/chat') && streamProxy.includes('proxy_set_header Origin "http://127.0.0.1:5175";'));
   const again=spawnSync(process.execPath,[join(root,'demo/deployment.mjs'),'--config',generated.file,'--output',generated.output],{env:clean,encoding:'utf8'});
   check('existing_output_is_preserved',again.status!==0 && (await readFile(join(generated.output,'wukongim.toml'),'utf8'))===toml);
   const loopback = await run('loopback',{public_url:'http://127.0.0.1:8080'});

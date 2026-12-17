@@ -38,7 +38,9 @@ const loading = ref(false)
 const pulldowning = ref(false)
 const pulldownFinished = ref(false)
 const submitting = ref(false)
-const syncError = ref('')
+type ThreadSyncErrorKey = '' | 'threadSyncFailed' | 'sendFailedDraft'
+const syncErrorKey = ref<ThreadSyncErrorKey>('')
+const syncError = computed(() => syncErrorKey.value ? t(syncErrorKey.value) : '')
 const nearBottom = ref(true)
 const listRef = ref<HTMLElement | null>(null)
 const composerRef = ref<HTMLTextAreaElement>()
@@ -139,7 +141,7 @@ const loadLatest = async (preserveScroll = false) => {
     const generation = ++loadGeneration
     const channel = toRaw(threadChannel.value)
     loading.value = !preserveScroll
-    syncError.value = ''
+    syncErrorKey.value = ''
     try {
         const synced = await WKSDK.shared().chatManager.syncMessages(channel, {
             limit: PAGE_SIZE,
@@ -153,7 +155,7 @@ const loadLatest = async (preserveScroll = false) => {
         if (!preserveScroll || nearBottom.value) scrollToBottom()
     } catch (error: any) {
         if (disposed || generation !== loadGeneration) return
-        if (error?.code !== 'cancelled') syncError.value = t('threadSyncFailed')
+        if (error?.code !== 'cancelled') syncErrorKey.value = 'threadSyncFailed'
     } finally {
         if (!disposed && generation === loadGeneration) loading.value = false
     }
@@ -192,7 +194,7 @@ const loadEarlier = async () => {
         }
     } catch (error: any) {
         if (!disposed && generation === loadGeneration && error?.code !== 'cancelled') {
-            syncError.value = t('threadSyncFailed')
+            syncErrorKey.value = 'threadSyncFailed'
         }
     } finally {
         if (!disposed && generation === loadGeneration) pulldowning.value = false
@@ -243,12 +245,12 @@ const saveEdit = async () => {
 const sendContent = async (content: MessageContent): Promise<boolean> => {
     if (submitting.value || !props.connected) return false
     submitting.value = true
-    syncError.value = ''
+    syncErrorKey.value = ''
     try {
         await WKSDK.shared().chatManager.send(content, toRaw(threadChannel.value), Setting.fromUint8(0))
         return true
     } catch {
-        syncError.value = t('sendFailedDraft')
+        syncErrorKey.value = 'sendFailedDraft'
         return false
     } finally {
         submitting.value = false
@@ -353,7 +355,7 @@ watch(
     () => {
         replies.value = []
         pulldownFinished.value = false
-        syncError.value = ''
+        syncErrorKey.value = ''
         retryPackets.clear()
         draftText.value = ''
         threadEditor.target = undefined
@@ -482,20 +484,21 @@ defineExpose({
 
 <style scoped>
 .thread-panel { width: 380px; flex-shrink: 0; border-left: 1px solid var(--line); display: flex; flex-direction: column; background: var(--surface); min-height: 0; }
-.thread-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.thread-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
 .thread-heading { min-width: 0; }
-.thread-heading h2 { margin: 0; font-size: 16px; }
+.thread-heading h2 { margin: 0; font-size: 16px; overflow-wrap: break-word; }
 .thread-heading small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
-.thread-close { width: 32px; height: 32px; border: 0; background: transparent; font-size: 24px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; padding: 0; }
+.thread-close { width: 32px; height: 32px; flex-shrink: 0; border: 0; background: transparent; font-size: 24px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; padding: 0; }
 .thread-root-card { display: flex; align-items: flex-start; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--line); background: var(--sidebar); flex-shrink: 0; max-height: 180px; overflow-y: auto; }
 .thread-root-body { min-width: 0; flex: 1; }
 .thread-root-bubble { padding: 8px 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); }
-.thread-notice { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; font-size: 12px; background: var(--notice); color: var(--notice-text); flex-shrink: 0; }
-.thread-notice button { border: 0; background: transparent; color: var(--accent); font-size: 12px; padding: 2px 4px; }
+.thread-notice { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; padding: 10px 16px; font-size: 12px; background: var(--notice); color: var(--notice-text); flex-shrink: 0; }
+.thread-notice span { min-width: 0; flex: 1; overflow-wrap: break-word; }
+.thread-notice button { border: 0; background: transparent; color: var(--accent); font-size: 12px; padding: 2px 4px; flex-shrink: 0; }
 .thread-message-list { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 20px; background: var(--chat-background); overscroll-behavior: contain; overflow-anchor: none; }
 .thread-history-control { text-align: center; padding: 2px 0 14px; font-size: 12px; color: var(--muted); }
 .thread-history-control button { border: 0; background: transparent; color: var(--muted); font-size: 12px; }
-.thread-empty { text-align: center; color: var(--muted); font-size: 13px; margin: 24px 8px; }
+.thread-empty { text-align: center; color: var(--muted); font-size: 13px; margin: 24px 8px; overflow-wrap: break-word; }
 .thread-message { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 16px; }
 .thread-message.right { flex-direction: row-reverse; }
 .thread-avatar { width: 28px; height: 28px; border-radius: 9px; flex-shrink: 0; margin-top: 2px; }
@@ -503,16 +506,16 @@ defineExpose({
 .thread-sender { display: block; margin: 0 0 4px 2px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .thread-bubble { padding: 10px 13px; border-radius: 4px 14px 14px; background: var(--surface); border: 1px solid var(--line); }
 .thread-bubble.right { background: var(--sent); border-color: transparent; border-radius: 14px 4px 14px 14px; }
-.thread-message-meta { display: flex; justify-content: flex-end; align-items: center; gap: 8px; min-height: 22px; font-size: 11px; color: var(--muted); }
+.thread-message-meta { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px 8px; min-height: 22px; font-size: 11px; color: var(--muted); }
 .thread-message-meta button { background: transparent; border: 0; padding: 2px; color: var(--muted); font-size: 11px; }
 .thread-message-meta button:hover { color: var(--accent); }
 .thread-failed { color: var(--danger); }
-.thread-edit-banner { padding: 10px 16px; font-size: 12px; background: var(--notice); color: var(--notice-text); display: flex; flex-wrap: wrap; gap: 6px 12px; flex-shrink: 0; }
+.thread-edit-banner { padding: 10px 16px; font-size: 12px; background: var(--notice); color: var(--notice-text); display: flex; flex-wrap: wrap; gap: 6px 12px; flex-shrink: 0; overflow-wrap: break-word; }
 .thread-footer { padding: 10px 14px max(14px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--surface); flex-shrink: 0; }
 .thread-composer { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); padding: 10px 12px 8px; }
 .thread-composer:focus-within { border-color: var(--accent); }
 .thread-composer textarea { display: block; width: 100%; resize: none; border: 0; padding: 0; min-height: 44px; max-height: 150px; background: transparent; color: var(--text); font-size: 14px; line-height: 1.5; outline: none; }
-.thread-composer-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.thread-composer-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 @media (max-width: 900px) {
     .thread-panel { position: absolute; inset: 0; width: 100%; z-index: 15; border-left: 0; }
     .thread-composer textarea { font-size: 16px; }

@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, reactive, toRaw } from 'vue';
 import APIClient from '../services/APIClient'
 import { clearSession, loadSession } from '../services/session'
-import { t } from '../i18n'
+import { LOCALE_LABELS, SUPPORTED_LOCALES, getLocale, normalizeLocale, setLocale, t } from '../i18n'
 import { demoHomeURL } from '../../../shared/home'
 import '../../../shared/home.css'
 import { useRouter } from "vue-router";
@@ -32,9 +32,17 @@ import type { MessageUpdateListener, WKEvent, WKEventListener } from 'wukongimjs
 
 const router = useRouter();
 const home = demoHomeURL(import.meta.env.DEV)
+const currentLocale = computed(() => getLocale())
+const onLocaleSelect = (event: Event) => {
+    const next = normalizeLocale((event.target as HTMLSelectElement).value)
+    if (next) setLocale(next)
+}
 const chatRef = ref<HTMLElement | null>(null)
 const showSettingPanel = ref(false)
-const title = ref("")
+type ConnectionTitleState =
+    | { kind: 'notConnected' | 'connected' | 'disconnected' | 'authenticationFailed' | 'connectionFailed' }
+    | { kind: 'connectedNode', node: number }
+const connectionTitleState = ref<ConnectionTitleState>({ kind: 'notConnected' })
 const connectionState = ref('connecting')
 const showTools = ref(false)
 const toolsRef = ref<HTMLElement>()
@@ -45,7 +53,8 @@ const nearBottom = ref(true)
 const unreadBelow = ref(0)
 const submittingMessage = ref(false)
 const openingChannel = ref(false)
-const settingError = ref('')
+const settingErrorKey = ref<'' | 'openChatFailed'>('')
+const settingError = computed(() => settingErrorKey.value ? t(settingErrorKey.value) : '')
 // Keep the original SDK packet for rejected sends: retries must reuse clientMsgNo.
 const retryPackets = new Map<number, SendPacket>()
 const connected = computed(() => connectionState.value === 'connected')
@@ -75,7 +84,9 @@ const editor = reactive(new MessageEditor())
 const inputText = computed({ get: () => editor.target ? editor.draft : text.value,
     set: value => { if (editor.target) editor.draft = value; else text.value = value } })
 const inputRef = ref<HTMLTextAreaElement>()
-const syncError = ref('')
+type SyncErrorKey = '' | 'connectionFailed' | 'messageSyncFailed' | 'sendFailedDraft'
+const syncErrorKey = ref<SyncErrorKey>('')
+const syncError = computed(() => syncErrorKey.value ? t(syncErrorKey.value) : '')
 let disableEditing: (() => void) | undefined
 let viewGeneration = 0
 let disposed = false
@@ -139,7 +150,7 @@ const placeholder = computed(() => t(p2p.value ? 'recipientPlaceholder' : 'group
 const pulldowning = ref(false) // 下拉中
 const pulldownFinished = ref(false) // 下拉完成
 
-const msgInputPlaceholder = t('messagePlaceholder')
+const msgInputPlaceholder = computed(() => t('messagePlaceholder'))
 
 const messages = shallowRef<Message[]>(new Array<Message>())
 
@@ -196,7 +207,17 @@ const messageAvatarURL = (message: MessageAvatarSource): string => {
     return url
 }
 
-title.value = t('notConnected', { uid: uid || '' })
+const title = computed(() => {
+    const state = connectionTitleState.value
+    switch (state.kind) {
+        case 'connectedNode': return t('connectedNode', { uid: uid || '', node: state.node })
+        case 'connected': return t('connected', { uid: uid || '' })
+        case 'disconnected': return t('disconnected', { uid: uid || '' })
+        case 'authenticationFailed': return t('authenticationFailed')
+        case 'connectionFailed': return t('connectionFailed')
+        default: return t('notConnected', { uid: uid || '' })
+    }
+})
 
 let connectStatusListener!: ConnectStatusListener
 let messageListener!: MessageListener
@@ -245,8 +266,8 @@ onMounted(() => {
 
     }).catch((err) => {
         connectionState.value = 'disconnected'
-        title.value = t('connectionFailed')
-        syncError.value = t('connectionFailed')
+        connectionTitleState.value = { kind: 'connectionFailed' }
+        syncErrorKey.value = 'connectionFailed'
     })
 })
 
@@ -265,7 +286,7 @@ const connectIM = (addr: string) => {
     config.sendCountOfEach = 100000
     WKSDK.shared().config = config
     disableEditing = enableMessageEditing(error => {
-        if ((error as any).code !== 'cancelled') syncError.value = t('messageSyncFailed')
+        if ((error as any).code !== 'cancelled') syncErrorKey.value = 'messageSyncFailed'
     })
     WKSDK.shared().chatManager.addMessageUpdateListener(messageUpdateListener)
 
@@ -277,9 +298,9 @@ const connectIM = (addr: string) => {
         if (status == ConnectStatus.Connected) {
             authenticationRejected = false
             if (connectionInfo) {
-                title.value = t('connectedNode', { uid: uid || '', node: connectionInfo.nodeId })
+                connectionTitleState.value = { kind: 'connectedNode', node: connectionInfo.nodeId }
             } else {
-                title.value = t('connected', { uid: uid || '' })
+                connectionTitleState.value = { kind: 'connected' }
             }
             if (to.value.channelID && messages.value.length) {
                 void loadThreadSummaries(messages.value.map(m => m.messageID))
@@ -291,9 +312,9 @@ const connectIM = (addr: string) => {
         } else if (status === ConnectStatus.ConnectFail && reasonCode === 2) {
             authenticationRejected = true
             connectionState.value = 'rejected'
-            title.value = t('authenticationFailed')
+            connectionTitleState.value = { kind: 'authenticationFailed' }
         } else if (!authenticationRejected) {
-            title.value = t('disconnected', { uid: uid || '' })
+            connectionTitleState.value = { kind: 'disconnected' }
         } else { connectionState.value = 'rejected' }
     }
     WKSDK.shared().connectManager.addConnectStatusListener(connectStatusListener)
@@ -462,7 +483,7 @@ const pullDown = async () => {
 
 const settingClick = () => {
     showTools.value = false
-    settingError.value = ''
+    settingErrorKey.value = ''
     showSettingPanel.value = true
     nextTick(() => channelInputRef.value?.focus())
 }
@@ -486,24 +507,24 @@ const activateChannel = (channel: Channel) => {
     threadSummaries.value = {}
     activeThreadRootID.value = ''
     activeThreadRootFallback.value = undefined
-    syncError.value = ''
+    syncErrorKey.value = ''
     const generation = viewGeneration
     pullLast().catch(error => {
         if (generation === viewGeneration) {
             pulldowning.value = false
-            if (error?.code !== 'cancelled') syncError.value = t('messageSyncFailed')
+            if (error?.code !== 'cancelled') syncErrorKey.value = 'messageSyncFailed'
         }
     })
 }
 const settingOKClick = async () => {
     if (openingChannel.value || !channelID.value.trim() || !leaveAllEdits()) return
     openingChannel.value = true
-    settingError.value = ''
+    settingErrorKey.value = ''
     const channel = new Channel(channelID.value.trim(), p2p.value ? ChannelTypePerson : ChannelTypeGroup)
     try {
         if (!p2p.value) await APIClient.shared.joinChannel(channel.channelID, channel.channelType, uid || '')
         if (!disposed) activateChannel(channel)
-    } catch { settingError.value = t('openChatFailed') }
+    } catch { settingErrorKey.value = 'openChatFailed' }
     finally { openingChannel.value = false }
 }
 
@@ -521,7 +542,7 @@ const sendContent = async (content: MessageContent) => {
         await WKSDK.shared().chatManager.send(content, toRaw(to.value), Setting.fromUint8(0))
         return true
     } catch {
-        syncError.value = t('sendFailedDraft')
+        syncErrorKey.value = 'sendFailedDraft'
         return false
     } finally { submittingMessage.value = false }
 }
@@ -574,7 +595,7 @@ const loadEarlier = () => {
     }).catch(error => {
         if (generation === viewGeneration) {
             pulldowning.value = false
-            if (error?.code !== 'cancelled') syncError.value = t('messageSyncFailed')
+            if (error?.code !== 'cancelled') syncErrorKey.value = 'messageSyncFailed'
         }
     })
 }
@@ -614,6 +635,15 @@ const onKeydown = (e: any) => {
             </div>
             <div class="header-actions">
                 <a class="demo-home-link" :href="home" data-demo-home><span aria-hidden="true">←</span>{{ t('backToHome') }}</a>
+                <select
+                    class="demo-lang-select"
+                    data-demo-lang-select
+                    :aria-label="t('language')"
+                    :value="currentLocale"
+                    @change="onLocaleSelect"
+                >
+                    <option v-for="code in SUPPORTED_LOCALES" :key="code" :value="code">{{ LOCALE_LABELS[code] }}</option>
+                </select>
                 <span class="connection-status" data-testid="connection-status" :data-state="connectionState" :title="title" role="status"><i></i>{{ t(connected ? 'online' : connectionState === 'rejected' ? 'authRejected' : connectionState === 'connecting' ? 'connecting' : 'offline') }}</span>
                 <button v-if="!showChat" class="icon-button new-chat-mobile" :aria-label="t('chooseChat')" @click="settingClick">＋</button>
                 <div class="tools" ref="toolsRef">
@@ -714,27 +744,27 @@ const onKeydown = (e: any) => {
 
 <style scoped>
 .chat { height: 100%; display: flex; flex-direction: column; background: var(--surface); }
-.header { display: flex; align-items: center; flex-shrink: 0; min-height: 76px; border-bottom: 1px solid var(--line); padding: env(safe-area-inset-top) 24px 0; gap: 24px; }
-.brand { width: 256px; flex-shrink: 0; display: flex; align-items: center; gap: 12px; }
-.brand img { width: 38px; height: 38px; border-radius: 12px; }
+.header { display: flex; align-items: center; flex-wrap: wrap; flex-shrink: 0; min-height: 76px; border-bottom: 1px solid var(--line); padding: max(10px, env(safe-area-inset-top)) 24px 10px; gap: 10px 24px; }
+.brand { width: 256px; flex-shrink: 0; display: flex; align-items: center; gap: 12px; min-width: 0; }
+.brand img { width: 38px; height: 38px; border-radius: 12px; flex-shrink: 0; }
 .brand strong { font-size: 17px; letter-spacing: -.4px; }
 .brand small, .chat-title small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
 .chat-heading { display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px; }
 .chat-title { min-width: 0; }
 .chat-title strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; }
-.header-actions { display: flex; align-items: center; gap: 16px; flex-shrink: 0; }
+.header-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px 12px; flex-shrink: 0; max-width: 100%; min-width: 0; }
 .connection-status { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
-.connection-status i { width: 7px; height: 7px; background: var(--muted); border-radius: 50%; }
+.connection-status i { width: 7px; height: 7px; background: var(--muted); border-radius: 50%; flex-shrink: 0; }
 .connection-status[data-state="connected"] i { background: #27a77b; }
 .connection-status[data-state="rejected"] i { background: var(--danger); }
-.icon-button { width: 36px; height: 36px; padding: 0; font-size: 25px; background: transparent; border: 0; display: inline-flex; align-items: center; justify-content: center; }
+.icon-button { width: 36px; height: 36px; padding: 0; font-size: 25px; background: transparent; border: 0; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .new-chat-mobile { display: none; }
 .back-button { display: none; font-size: 34px; }
 .tools { position: relative; }
 .tools-button { font-size: 28px; letter-spacing: 2px; }
-.tools-menu { position: absolute; top: 44px; right: 0; width: 228px; padding: 6px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); z-index: 20; }
-.tools-menu button, .tools-menu a { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 11px 12px; border: 0; border-radius: 8px; font-size: 14px; color: var(--text); background: transparent; }
-.tools-menu span { width: 18px; color: var(--muted); text-align: center; font-size: 18px; }
+.tools-menu { position: absolute; top: 44px; right: 0; width: max-content; min-width: 228px; max-width: min(280px, calc(100vw - 24px)); padding: 6px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); z-index: 20; }
+.tools-menu button, .tools-menu a { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 11px 12px; border: 0; border-radius: 8px; font-size: 14px; line-height: 1.35; color: var(--text); background: transparent; white-space: normal; }
+.tools-menu span { width: 18px; flex-shrink: 0; color: var(--muted); text-align: center; font-size: 18px; }
 .tools-menu .logout-button { border-top: 1px solid var(--line); margin-top: 4px; border-radius: 0 0 8px 8px; }
 .content { position: relative; display: flex; flex: 1; min-height: 0; }
 .conversation-box { width: 304px; flex-shrink: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--sidebar); }
@@ -746,7 +776,7 @@ h1 { font-size: 18px; margin: 0; }
 .account strong { font-size: 13px; display: block; overflow: hidden; text-overflow: ellipsis; }
 .account small { display: block; font-size: 11px; color: var(--muted); }
 .message-box { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--chat-background); }
-.empty-chat { margin: auto; padding: 32px; text-align: center; }
+.empty-chat { margin: auto; max-width: 100%; padding: 32px; text-align: center; overflow-wrap: break-word; }
 .empty-icon { margin: 0 auto 22px; width: 76px; height: 76px; display: grid; place-items: center; background: var(--accent-soft); border-radius: 24px; }
 .empty-icon svg { width: 34px; fill: none; stroke: var(--accent); stroke-width: 1.6; }
 .empty-chat h2 { font-size: 22px; letter-spacing: -.5px; margin: 0 0 8px; }
@@ -768,37 +798,44 @@ h1 { font-size: 18px; margin: 0; }
 .thread-summary-count { color: var(--accent); font-weight: 600; flex-shrink: 0; }
 .thread-summary-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .sender-name { display: block; margin: 0 0 5px 2px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-.message-meta { display: flex; justify-content: flex-end; align-items: center; gap: 8px; font-size: 11px; min-height: 24px; color: var(--muted); }
+.message-meta { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px 8px; font-size: 11px; min-height: 24px; color: var(--muted); }
 .message-meta.left { justify-content: flex-start; }
 .message-meta button { background: transparent; border: 0; padding: 3px 2px; color: var(--muted); font-size: 11px; }
 .message-meta button:hover { color: var(--accent); }
 .failed { color: var(--danger); }
-.jump-latest { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); border: 1px solid var(--line); border-radius: 24px; background: var(--surface); box-shadow: var(--shadow); color: var(--accent); padding: 9px 16px; font-size: 13px; white-space: nowrap; }
+.jump-latest { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); max-width: calc(100% - 24px); overflow: hidden; text-overflow: ellipsis; border: 1px solid var(--line); border-radius: 24px; background: var(--surface); box-shadow: var(--shadow); color: var(--accent); padding: 9px 16px; font-size: 13px; white-space: nowrap; }
 .footer { padding: 0 28px max(22px, env(safe-area-inset-bottom)); flex-shrink: 0; }
 .composer { border: 1px solid var(--line); border-radius: 16px; background: var(--surface); padding: 14px 16px 10px; box-shadow: 0 3px 16px #00000003; }
 .composer:focus-within { border-color: var(--accent); }
 textarea { display: block; width: 100%; resize: none; border: 0; padding: 0; min-height: 48px; max-height: 180px; background: transparent; color: var(--text); font-size: 15px; line-height: 1.6; outline: none; }
-.composer-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.composer-actions small { font-size: 11px; color: var(--muted); }
-.composer-actions > div { display: flex; gap: 8px; margin-left: auto; }
+.composer-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 10px; }
+.composer-actions small { font-size: 11px; color: var(--muted); min-width: 0; overflow-wrap: break-word; }
+.composer-actions > div { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 .primary span { margin-left: 10px; font-size: 16px; }
-.edit-banner, .sync-error { flex-shrink: 0; padding: 12px 24px; font-size: 13px; background: var(--notice); color: var(--notice-text); }
+.edit-banner, .sync-error { flex-shrink: 0; padding: 12px 24px; font-size: 13px; background: var(--notice); color: var(--notice-text); overflow-wrap: break-word; }
 .edit-banner { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 12px; }
 .setting { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; padding: 20px; background: #131b2b55; backdrop-filter: blur(3px); }
 .setting-content { width: min(100%, 400px); padding: 24px; border-radius: 20px; background: var(--surface); box-shadow: var(--shadow); }
-.dialog-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
-.dialog-heading h2 { margin: 0; font-size: 19px; }
-.switch { display: flex; gap: 20px; margin-bottom: 22px; }
+.dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
+.dialog-heading h2 { margin: 0; font-size: 19px; min-width: 0; overflow-wrap: break-word; }
+.switch { display: flex; flex-wrap: wrap; gap: 12px 20px; margin-bottom: 22px; }
 .switch label { display: flex; align-items: center; gap: 6px; font-size: 14px; }
 .switch input { accent-color: var(--accent); }
 .setting-content > label { display: block; font-size: 13px; margin-bottom: 8px; }
 .setting-content > input { width: 100%; margin-bottom: 20px; }
 .setting-content > .primary { width: 100%; }
+@media (max-width: 1080px) {
+    .header { padding-left: 16px; padding-right: 16px; gap: 8px 14px; }
+    .brand { width: auto; }
+    .header-actions { gap: 8px 10px; }
+}
 @media (max-width: 700px) {
-    .header { min-height: 68px; padding-left: 14px; padding-right: 14px; gap: 8px; }
+    .header { min-height: 60px; padding: max(8px, env(safe-area-inset-top)) 12px 8px; gap: 6px 8px; }
     .brand { display: none; }
+    .chat-heading { flex: 1 1 auto; }
     .back-button, .new-chat-mobile { display: inline-flex; }
-    .header-actions { gap: 8px; }
+    .header-actions { gap: 6px; flex: 1 1 auto; flex-shrink: 1; }
+    .header-actions .demo-lang-select { min-width: 0; max-width: 118px; }
     .chat-title strong { font-size: 16px; }
     .connection-status { font-size: 11px; }
     .conversation-box { width: 100%; border-right: 0; }

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CallSignalingManager } from './manager.mjs';
+import { explicitLocale, resolveLocale, t } from './i18n.mjs';
 
 const port = Number(process.env.WK_DEMO_PORT || 5188);
 const publicApiUrl = (process.env.WK_DEMO_API_URL || 'http://127.0.0.1:5001').replace(/\/+$/, '');
@@ -39,6 +40,15 @@ function originAllowed(req) {
   }
 }
 
+function applyCors(req, res) {
+  const origin = req.headers.origin;
+  if (!origin) return;
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-WK-Demo-Token, X-WK-Demo-Lang, Accept-Language');
+}
+
 function writeJSON(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -47,14 +57,14 @@ function writeJSON(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function readJSON(req) {
+function readJSON(req, lang = 'en') {
   return new Promise((resolveBody, rejectBody) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > maxBodyBytes) {
-        const err = new Error('request_too_large');
+        const err = new Error(t(lang, 'errRequestTooLarge'));
         err.status = 413;
         rejectBody(err);
         req.destroy();
@@ -68,7 +78,7 @@ function readJSON(req) {
       try {
         resolveBody(JSON.parse(raw));
       } catch {
-        const err = new Error('invalid_json');
+        const err = new Error(t(lang, 'errInvalidJson'));
         err.status = 400;
         rejectBody(err);
       }
@@ -126,16 +136,23 @@ async function serveStatic(res, pathname) {
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
   const pathname = url.pathname;
+  const reqLang = resolveLocale(req, url);
 
   if (pathname === '/' || pathname === '/calldemo') {
-    res.writeHead(302, { Location: '/calldemo/' });
+    res.writeHead(302, { Location: `/calldemo/${url.search}` });
     res.end();
     return;
   }
 
   if (pathname.startsWith('/calldemo/api/')) {
     if (!originAllowed(req)) {
-      writeJSON(res, 403, { error: 'origin_not_allowed' });
+      writeJSON(res, 403, { error: t(reqLang, 'errOriginNotAllowed') });
+      return;
+    }
+    applyCors(req, res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
       return;
     }
     try {
@@ -146,46 +163,50 @@ const server = createServer(async (req, res) => {
       }
 
       if (req.method === 'POST' && pathname === '/calldemo/api/session') {
-        writeJSON(res, 200, await manager.createSession());
+        const body = await readJSON(req, reqLang);
+        const lang = resolveLocale(req, url, body);
+        writeJSON(res, 200, await manager.createSession(lang));
         return;
       }
 
       const token = String(req.headers['x-wk-demo-token'] || '');
-      const body = req.method === 'POST' ? await readJSON(req) : {};
+      const body = req.method === 'POST' ? await readJSON(req, reqLang) : {};
       const sessionId = String(body.sessionId || '');
+      const explicitLang = explicitLocale(req, url, body);
+      const lang = resolveLocale(req, url, body);
 
       if (req.method === 'POST' && pathname === '/calldemo/api/call/invite') {
-        writeJSON(res, 200, await manager.invite(sessionId, token, { mode: body.mode }));
+        writeJSON(res, 200, await manager.invite(sessionId, token, { mode: body.mode, lang, explicitLang }));
         return;
       }
       if (req.method === 'POST' && pathname === '/calldemo/api/call/answer') {
-        writeJSON(res, 200, await manager.answer(sessionId, token, { callId: body.callId, device: body.device }));
+        writeJSON(res, 200, await manager.answer(sessionId, token, { callId: body.callId, device: body.device, lang, explicitLang }));
         return;
       }
       if (req.method === 'POST' && pathname === '/calldemo/api/call/reject') {
-        writeJSON(res, 200, await manager.reject(sessionId, token, { callId: body.callId, device: body.device }));
+        writeJSON(res, 200, await manager.reject(sessionId, token, { callId: body.callId, device: body.device, lang, explicitLang }));
         return;
       }
       if (req.method === 'POST' && pathname === '/calldemo/api/call/ice') {
-        writeJSON(res, 200, await manager.pulseIce(sessionId, token, { callId: body.callId, actor: body.actor, candidate: body.candidate }));
+        writeJSON(res, 200, await manager.pulseIce(sessionId, token, { callId: body.callId, actor: body.actor, candidate: body.candidate, lang, explicitLang }));
         return;
       }
       if (req.method === 'POST' && pathname === '/calldemo/api/call/hangup') {
-        writeJSON(res, 200, await manager.hangup(sessionId, token, { callId: body.callId, actor: body.actor, durationSec: body.durationSec }));
+        writeJSON(res, 200, await manager.hangup(sessionId, token, { callId: body.callId, actor: body.actor, durationSec: body.durationSec, lang, explicitLang }));
         return;
       }
       if (req.method === 'POST' && pathname === '/calldemo/api/call/history') {
-        writeJSON(res, 200, await manager.syncHistory(sessionId, token, { role: body.role }));
+        writeJSON(res, 200, await manager.syncHistory(sessionId, token, { role: body.role, lang, explicitLang }));
         return;
       }
       if (req.method === 'POST' && pathname === '/calldemo/api/call/cmd-drain') {
-        writeJSON(res, 200, await manager.drainCmdAndCheckConversations(sessionId, token));
+        writeJSON(res, 200, await manager.drainCmdAndCheckConversations(sessionId, token, { lang, explicitLang }));
         return;
       }
 
-      writeJSON(res, 404, { error: 'not_found' });
+      writeJSON(res, 404, { error: t(lang, 'errNotFound') });
     } catch (err) {
-      writeJSON(res, err?.status || 500, { error: err?.message || 'internal_error' });
+      writeJSON(res, err?.status || 500, { error: err?.message || t(reqLang, 'errInternal') });
     }
     return;
   }

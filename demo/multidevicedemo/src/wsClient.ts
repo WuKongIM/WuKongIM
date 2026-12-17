@@ -1,3 +1,5 @@
+import { t } from './i18n';
+
 export interface RecvFrame {
   messageId: string;
   messageSeq: number;
@@ -89,7 +91,7 @@ export class DeviceWSClient {
         this.ws = ws;
         const timer = window.setTimeout(() => {
           ws.close();
-          reject(new Error('WebSocket 连接超时'));
+          reject(new Error(t('wsTimeout')));
         }, 6000);
         ws.onopen = () => {
           window.clearTimeout(timer);
@@ -97,7 +99,7 @@ export class DeviceWSClient {
         };
         ws.onerror = () => {
           window.clearTimeout(timer);
-          reject(new Error('WebSocket 连接失败'));
+          reject(new Error(t('wsConnectFailed')));
         };
         ws.onmessage = (ev) => {
           if (this.handleMessage(String(ev.data))) {
@@ -105,7 +107,7 @@ export class DeviceWSClient {
           }
         };
         ws.onclose = () => {
-          this.failPending(new Error('WebSocket 已断开'));
+          this.failPending(new Error(t('wsDisconnected')));
           if (this.pingTimer !== null) {
             window.clearInterval(this.pingTimer);
             this.pingTimer = null;
@@ -183,7 +185,7 @@ export class DeviceWSClient {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
-    this.failPending(new Error('主动断开连接'));
+    this.failPending(new Error(t('wsManualClose')));
     if (this.ws) {
       try { this.ws.close(); } catch {}
       this.ws = null;
@@ -193,14 +195,14 @@ export class DeviceWSClient {
 
   private call(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error('WebSocket 未连接'));
+      return Promise.reject(new Error(t('wsNotConnected')));
     }
     const id = `d-${++this.seq}`;
     const raw = JSON.stringify({ jsonrpc: '2.0', id, method, params });
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`${method} 请求超时`));
+        reject(new Error(t('wsRpcTimeout', { method })));
       }, 10000);
       this.pending.set(id, {
         resolve: (v) => { window.clearTimeout(timer); resolve(v); },

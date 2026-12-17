@@ -1,10 +1,23 @@
 import '../../shared/home.css';
 import { demoHomeURL } from '../../shared/home';
+import {
+  bindLanguageSwitcher,
+  DEMO_LOCALES,
+  demoLangHeaders,
+  getDemoLocale,
+  initDemoLocale,
+  onDemoLocaleChange,
+  renderLanguageSwitcherHTML,
+} from '../../shared/i18n';
+import { CALL_MESSAGES, t, type CallI18nKey } from './i18n';
 import './style.css';
 import { CallWSClient, decodePayloadJSON, headerFlag, type RecvFrame } from './wsClient';
 
+initDemoLocale();
+
 type DeviceKey = 'phone' | 'pc';
 type DeviceCallState = 'idle' | 'ringing' | 'connected' | 'stopped_other';
+type CallMode = 'voice' | 'video';
 
 interface SessionData {
   sessionId: string;
@@ -18,23 +31,49 @@ interface SessionData {
   bobPc: { uid: string; label: string; deviceId: string; deviceFlag: number; token: string };
 }
 
+interface GuideTipState {
+  key: CallI18nKey;
+  params?: Record<string, string | number>;
+  device?: DeviceKey;
+  otherDevice?: DeviceKey;
+}
+
+interface DeviceBannerState {
+  key: CallI18nKey;
+  mode?: CallMode;
+  device?: DeviceKey | '';
+  deviceFallback?: string;
+}
+
 interface SignalEntry {
   time: string;
   lane: 'nopersist' | 'synconce' | 'persist';
-  title: string;
-  detail: string;
+  titleKey: CallI18nKey;
+  titleDevice?: DeviceKey;
+  titleMode?: CallMode;
+  detailKey: CallI18nKey;
+  detailParams?: Record<string, string | number>;
+  detailDevice?: DeviceKey | '';
+  detailDeviceFallback?: string;
+  detailOtherDevice?: DeviceKey | '';
+  detailOtherFallback?: string;
 }
 
 interface CallRecord {
   seq: number;
   summary: string;
   outcome: string;
+  mode?: CallMode;
+  durationSec?: number;
+  handledDevice?: DeviceKey | '';
+  handledLabel?: string;
 }
 
 const state = {
   session: null as SessionData | null,
   busy: false,
-  guideTip: '点击下方 ①–④ 一键演练，或直接点击左侧「发起语音通话」，观察 Bob 手机与电脑双端同振、一端接听另一端瞬间止振！',
+  devDrawerOpen: false,
+  guideTip: { key: 'guideWelcome' } as GuideTipState,
   aliceWs: null as CallWSClient | null,
   bobPhoneWs: null as CallWSClient | null,
   bobPcWs: null as CallWSClient | null,
@@ -45,8 +84,9 @@ const state = {
   },
   offlineSim: { phone: false, pc: false },
   callId: '',
-  callMode: 'voice' as 'voice' | 'video',
+  callMode: 'voice' as CallMode,
   aliceCallState: 'idle' as 'idle' | 'calling' | 'connected',
+  answeredByDevice: '' as DeviceKey | '',
   answeredByLabel: '',
   callSeconds: 0,
   deviceState: {
@@ -54,8 +94,8 @@ const state = {
     pc: 'idle' as DeviceCallState,
   },
   deviceBanner: {
-    phone: '待机监听来电信令',
-    pc: '待机监听来电信令',
+    phone: { key: 'bannerStandby' } as DeviceBannerState,
+    pc: { key: 'bannerStandby' } as DeviceBannerState,
   },
   stats: {
     transientSignals: 0,
@@ -66,7 +106,7 @@ const state = {
   aliceRecords: [] as CallRecord[],
   bobRecords: [] as CallRecord[],
   signals: [] as SignalEntry[],
-  devLogs: [] as { time: string; text: string }[],
+  devLogs: [] as SignalEntry[],
 };
 
 let callTimerId: number | null = null;
@@ -76,7 +116,11 @@ function nowTime(): string {
 }
 
 function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 function formatTimer(sec: number): string {
@@ -89,10 +133,98 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => window.setTimeout(r, ms));
 }
 
-function pushSignal(lane: SignalEntry['lane'], title: string, detail: string): void {
-  state.signals.unshift({ time: nowTime(), lane, title, detail });
+function parseDeviceKey(raw: unknown): DeviceKey | '' {
+  if (raw === 'phone' || raw === 'pc') return raw;
+  return '';
+}
+
+function inferDeviceFromLabel(raw: string): DeviceKey | '' {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  for (const loc of DEMO_LOCALES) {
+    const table = CALL_MESSAGES[loc];
+    if (table.devicePhone === trimmed || table.bobPhoneName === trimmed) return 'phone';
+    if (table.devicePc === trimmed || table.bobPcName === trimmed) return 'pc';
+  }
+  return '';
+}
+
+function deviceShortLabel(dev: DeviceKey | '', fallback?: string): string {
+  if (dev === 'phone') return t('devicePhone');
+  if (dev === 'pc') return t('devicePc');
+  return fallback || t('deviceTerminal');
+}
+
+function bobDeviceFullName(dev: DeviceKey): string {
+  return dev === 'phone' ? t('bobPhoneName') : t('bobPcName');
+}
+
+function modeShortLabel(mode: CallMode): string {
+  return mode === 'video' ? t('modeVideoShort') : t('modeVoiceShort');
+}
+
+function modeCallLabel(mode?: CallMode): string {
+  return mode === 'video' ? t('modeVideoCall') : t('modeVoiceCall');
+}
+
+function formatGuideTip(tip: GuideTipState): string {
+  const params: Record<string, string | number> = { ...(tip.params || {}) };
+  if (tip.device) params.device = deviceShortLabel(tip.device);
+  if (tip.otherDevice) params.otherDevice = deviceShortLabel(tip.otherDevice);
+  return t(tip.key, params);
+}
+
+function formatDeviceBanner(banner: DeviceBannerState): string {
+  const params: Record<string, string | number> = {};
+  if (banner.mode) params.mode = modeShortLabel(banner.mode);
+  if (banner.device !== undefined || banner.deviceFallback !== undefined) {
+    params.device = deviceShortLabel(banner.device || '', banner.deviceFallback);
+  }
+  return t(banner.key, params);
+}
+
+function formatSignal(entry: SignalEntry): { title: string; detail: string } {
+  const titleParams: Record<string, string | number> = {};
+  if (entry.titleDevice) titleParams.device = bobDeviceFullName(entry.titleDevice);
+  if (entry.titleMode) titleParams.mode = modeShortLabel(entry.titleMode);
+
+  const detailParams: Record<string, string | number> = { ...(entry.detailParams || {}) };
+  if (entry.detailDevice !== undefined || entry.detailDeviceFallback !== undefined) {
+    detailParams.device = deviceShortLabel(entry.detailDevice || '', entry.detailDeviceFallback);
+  }
+  if (entry.detailOtherDevice !== undefined || entry.detailOtherFallback !== undefined) {
+    detailParams.otherDevice = deviceShortLabel(entry.detailOtherDevice || '', entry.detailOtherFallback);
+  }
+
+  return {
+    title: t(entry.titleKey, titleParams),
+    detail: t(entry.detailKey, detailParams),
+  };
+}
+
+function formatCallRecord(record: CallRecord): string {
+  const mode = modeCallLabel(record.mode);
+  if (record.outcome === 'missed_offline') {
+    return t('recordMissedOffline', { mode });
+  }
+  if (record.outcome === 'rejected') {
+    const device = deviceShortLabel(record.handledDevice || '', record.handledLabel || t('devicePeer'));
+    return t('recordRejected', { mode, device });
+  }
+  if (record.outcome === 'completed') {
+    return t('recordCompleted', { mode, duration: formatTimer(record.durationSec ?? 0) });
+  }
+  if (record.outcome === 'cancelled') {
+    return t('recordCancelled', { mode });
+  }
+  return record.summary || t('recordFallback');
+}
+
+function pushSignal(entry: Omit<SignalEntry, 'time'>): void {
+  const full: SignalEntry = { time: nowTime(), ...entry };
+  state.signals.unshift(full);
   if (state.signals.length > 30) state.signals.length = 30;
-  state.devLogs.unshift({ time: nowTime(), text: `[${lane}] ${title} — ${detail}` });
+  state.devLogs.unshift(full);
   if (state.devLogs.length > 60) state.devLogs.length = 60;
 }
 
@@ -113,23 +245,39 @@ function startCallTimer(): void {
 }
 
 async function apiPost(path: string, body: Record<string, unknown>, includeToken = true): Promise<Record<string, unknown>> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...demoLangHeaders(),
+  };
   if (includeToken && state.session) {
     headers['X-WK-Demo-Token'] = state.session.sessionToken;
   }
   const res = await fetch(path, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, lang: getDemoLocale() }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(String(data.error || `HTTP ${res.status}`));
   return data;
 }
 
-function upsertRecord(list: CallRecord[], seq: number, summary: string, outcome: string): void {
-  if (seq > 0 && list.some((r) => r.seq === seq)) return;
-  list.unshift({ seq, summary, outcome });
+function buildCallRecord(seq: number, p: Record<string, unknown>): CallRecord {
+  const handledLabel = String(p.handledLabel || '');
+  return {
+    seq,
+    summary: String(p.content || ''),
+    outcome: String(p.outcome || ''),
+    mode: p.mode === 'video' ? 'video' : p.mode === 'voice' ? 'voice' : undefined,
+    durationSec: typeof p.durationSec === 'number' ? p.durationSec : Number(p.durationSec || 0),
+    handledDevice: parseDeviceKey(p.handledBy) || inferDeviceFromLabel(handledLabel),
+    handledLabel,
+  };
+}
+
+function upsertRecord(list: CallRecord[], record: CallRecord): void {
+  if (record.seq > 0 && list.some((r) => r.seq === record.seq)) return;
+  list.unshift(record);
   if (list.length > 10) list.length = 10;
 }
 
@@ -139,28 +287,54 @@ function handleAliceRecv(frame: RecvFrame): void {
   if (kind === 'call.accept') {
     state.stats.transientSignals += 1;
     state.aliceCallState = 'connected';
-    state.answeredByLabel = String(p.answeredLabel || '对方');
+    const answeredLabel = String(p.answeredLabel || '');
+    const answeredDevice = parseDeviceKey(p.answeredBy) || inferDeviceFromLabel(answeredLabel);
+    state.answeredByDevice = answeredDevice;
+    state.answeredByLabel = answeredLabel;
     startCallTimer();
-    pushSignal('nopersist', `Alice 收到 call.accept`, `对方已在${state.answeredByLabel}接听（no_persist=1）`);
+    pushSignal({
+      lane: 'nopersist',
+      titleKey: 'sigAliceAcceptTitle',
+      detailKey: 'sigAliceAcceptDetail',
+      detailDevice: answeredDevice,
+      detailDeviceFallback: answeredLabel || t('devicePeer'),
+    });
     render();
   } else if (kind === 'call.reject') {
     state.stats.transientSignals += 1;
     state.aliceCallState = 'idle';
     stopCallTimer();
-    pushSignal('nopersist', `Alice 收到 call.reject`, `对方在${String(p.rejectedLabel || '终端')}拒接`);
+    const rejectedLabel = String(p.rejectedLabel || '');
+    const rejectedDevice = parseDeviceKey(p.rejectedBy) || inferDeviceFromLabel(rejectedLabel);
+    pushSignal({
+      lane: 'nopersist',
+      titleKey: 'sigAliceRejectTitle',
+      detailKey: 'sigAliceRejectDetail',
+      detailDevice: rejectedDevice,
+      detailDeviceFallback: rejectedLabel || t('deviceTerminal'),
+    });
     render();
   } else if (kind === 'call.hangup') {
     state.stats.transientSignals += 1;
     state.aliceCallState = 'idle';
     stopCallTimer();
-    pushSignal('nopersist', `Alice 收到 call.hangup`, `通话结束信号（no_persist=1）`);
+    pushSignal({
+      lane: 'nopersist',
+      titleKey: 'sigAliceHangupTitle',
+      detailKey: 'sigAliceHangupDetail',
+    });
     render();
   } else if (kind === 'call.ice') {
     state.stats.transientSignals += 1;
-    pushSignal('nopersist', `Alice 收到 call.ice`, `ICE Candidate: ${String(p.candidate || '')}`);
+    pushSignal({
+      lane: 'nopersist',
+      titleKey: 'sigAliceIceTitle',
+      detailKey: 'sigAliceIceDetail',
+      detailParams: { candidate: String(p.candidate || '') },
+    });
     render();
   } else if (kind === 'call.record') {
-    upsertRecord(state.aliceRecords, Number(frame.messageSeq || 0), String(p.content || '通话记录'), String(p.outcome || ''));
+    upsertRecord(state.aliceRecords, buildCallRecord(Number(frame.messageSeq || 0), p));
     state.stats.persistedRecords = Math.max(state.stats.persistedRecords, state.aliceRecords.length);
     render();
   }
@@ -170,16 +344,20 @@ function handleBobDeviceRecv(dev: DeviceKey, frame: RecvFrame): void {
   const p = decodePayloadJSON(frame.payload);
   const kind = String(p.kind || '');
   const isSyncOnce = headerFlag(frame.header, 'syncOnce', 'sync_once');
-  const devName = dev === 'phone' ? 'Bob 手机端' : 'Bob 电脑端';
 
   if (kind === 'call.invite') {
     state.stats.transientSignals += 1;
     state.callId = String(p.callId || state.callId);
     state.callMode = p.mode === 'video' ? 'video' : 'voice';
     state.deviceState[dev] = 'ringing';
-    state.deviceBanner[dev] = `🔔 Alice 发起${state.callMode === 'video' ? '视频' : '语音'}来电，正在振铃…`;
+    state.deviceBanner[dev] = { key: 'bannerRinging', mode: state.callMode };
     if (dev === 'phone') {
-      pushSignal('nopersist', `双端收到 call.invite`, `callId=${state.callId} · 手机端 & 电脑端同步振铃（no_persist=1）`);
+      pushSignal({
+        lane: 'nopersist',
+        titleKey: 'sigDualInviteTitle',
+        detailKey: 'sigDualInviteDetail',
+        detailParams: { callId: state.callId },
+      });
     }
     render();
     return;
@@ -189,26 +367,51 @@ function handleBobDeviceRecv(dev: DeviceKey, frame: RecvFrame): void {
     const action = String(p.action || '');
     const handledBy = String(p.handledBy || '');
     const handledLabel = String(p.handledLabel || '');
+    const handledDevice = parseDeviceKey(handledBy) || inferDeviceFromLabel(handledLabel);
     if (dev === 'phone') state.stats.stopRingCmds += 1;
 
     if (action === 'answered') {
       if (handledBy === dev) {
         state.deviceState[dev] = 'connected';
-        state.deviceBanner[dev] = `🟢 本端已接听，正在与 Alice 通话中`;
+        state.deviceBanner[dev] = { key: 'bannerConnected' };
       } else {
         state.deviceState[dev] = 'stopped_other';
-        state.deviceBanner[dev] = `✓ 已在${handledLabel}接听，本端自动止振（sync_once=1）`;
-        pushSignal('synconce', `${devName}收到止振指令`, `call.stop_ring (sync_once=1) -> 已在${handledLabel}接听，立即停响`);
+        state.deviceBanner[dev] = {
+          key: 'bannerStoppedAnswered',
+          device: handledDevice,
+          deviceFallback: handledLabel,
+        };
+        pushSignal({
+          lane: 'synconce',
+          titleKey: 'sigStopRingTitle',
+          titleDevice: dev,
+          detailKey: 'sigStopRingAnsweredDetail',
+          detailOtherDevice: handledDevice,
+          detailOtherFallback: handledLabel,
+        });
       }
     } else if (action === 'rejected') {
       state.deviceState[dev] = handledBy === dev ? 'idle' : 'stopped_other';
-      state.deviceBanner[dev] = handledBy === dev ? '已拒接来电' : `✓ 已在${handledLabel}拒接，本端自动止振`;
+      state.deviceBanner[dev] = handledBy === dev
+        ? { key: 'bannerRejectedLocal' }
+        : {
+            key: 'bannerStoppedRejected',
+            device: handledDevice,
+            deviceFallback: handledLabel,
+          };
       if (handledBy !== dev) {
-        pushSignal('synconce', `${devName}收到止振指令`, `call.stop_ring (sync_once=1) -> 已在${handledLabel}拒接`);
+        pushSignal({
+          lane: 'synconce',
+          titleKey: 'sigStopRingTitle',
+          titleDevice: dev,
+          detailKey: 'sigStopRingRejectedDetail',
+          detailOtherDevice: handledDevice,
+          detailOtherFallback: handledLabel,
+        });
       }
     } else {
       state.deviceState[dev] = 'idle';
-      state.deviceBanner[dev] = action === 'cancelled' ? '主叫已取消呼叫' : '通话已结束，待机中';
+      state.deviceBanner[dev] = { key: action === 'cancelled' ? 'bannerCancelled' : 'bannerEnded' };
     }
     void drainCmdQuietly();
     render();
@@ -217,7 +420,7 @@ function handleBobDeviceRecv(dev: DeviceKey, frame: RecvFrame): void {
 
   if (kind === 'call.hangup') {
     state.deviceState[dev] = 'idle';
-    state.deviceBanner[dev] = '通话已挂断，待机中';
+    state.deviceBanner[dev] = { key: 'bannerHungUp' };
     render();
     return;
   }
@@ -225,14 +428,18 @@ function handleBobDeviceRecv(dev: DeviceKey, frame: RecvFrame): void {
   if (kind === 'call.ice') {
     if (dev === 'phone') {
       state.stats.transientSignals += 1;
-      pushSignal('nopersist', `Bob 收到 call.ice`, `实时媒体协商脉冲（0 落盘）`);
+      pushSignal({
+        lane: 'nopersist',
+        titleKey: 'sigBobIceTitle',
+        detailKey: 'sigBobIceDetail',
+      });
     }
     render();
     return;
   }
 
   if (kind === 'call.record') {
-    upsertRecord(state.bobRecords, Number(frame.messageSeq || 0), String(p.content || '通话记录'), String(p.outcome || ''));
+    upsertRecord(state.bobRecords, buildCallRecord(Number(frame.messageSeq || 0), p));
     state.stats.persistedRecords = Math.max(state.stats.persistedRecords, state.bobRecords.length);
     render();
   }
@@ -255,11 +462,7 @@ async function syncRecordsFor(role: 'alice' | 'bob'): Promise<number> {
   for (const item of records) {
     const p = (item.payload || {}) as Record<string, unknown>;
     if (p.kind === 'call.record') {
-      target.unshift({
-        seq: Number(item.messageSeq || 0),
-        summary: String(p.content || '通话记录'),
-        outcome: String(p.outcome || ''),
-      });
+      target.unshift(buildCallRecord(Number(item.messageSeq || 0), p));
     }
   }
   state.stats.persistedRecords = Math.max(state.aliceRecords.length, state.bobRecords.length);
@@ -303,19 +506,20 @@ async function toggleBobDevice(dev: DeviceKey, forceOffline?: boolean): Promise<
     else state.bobPcWs?.close();
     state.wsStatus[dev] = 'disconnected';
     state.deviceState[dev] = 'idle';
-    state.deviceBanner[dev] = '当前已模拟离线（收不到振铃）';
+    state.deviceBanner[dev] = { key: 'bannerOfflineSim' };
     render();
   } else {
     await connectTerminal(dev);
-    state.deviceBanner[dev] = '已重新上线，自动拉取未接通话记录…';
+    state.deviceBanner[dev] = { key: 'bannerReconnectingSync' };
+    render();
     await syncRecordsFor('bob');
     await drainCmdQuietly();
-    state.deviceBanner[dev] = '在线待机监听来电信令';
+    state.deviceBanner[dev] = { key: 'bannerOnlineStandby' };
     render();
   }
 }
 
-async function initiateCall(mode: 'voice' | 'video'): Promise<void> {
+async function initiateCall(mode: CallMode): Promise<void> {
   if (!state.session) return;
   state.callMode = mode;
   const res = await apiPost('/calldemo/api/call/invite', { sessionId: state.session.sessionId, mode });
@@ -323,29 +527,38 @@ async function initiateCall(mode: 'voice' | 'video'): Promise<void> {
   if (!res.online) {
     state.aliceCallState = 'idle';
     stopCallTimer();
-    pushSignal('persist', `/user/onlinestatus 检测到 Bob 离线`, `立即返回未接来电并写入持久通话记录`);
+    pushSignal({
+      lane: 'persist',
+      titleKey: 'sigOfflineProbeTitle',
+      detailKey: 'sigOfflineProbeDetail',
+    });
     await syncRecordsFor('alice');
-    state.guideTip = 'Bob 当前所有终端均离线：内核 /user/onlinestatus 立即探测到离线状态并写入「未接来电」持久记录！';
+    state.guideTip = { key: 'guideBobAllOffline' };
     render();
     return;
   }
   state.aliceCallState = 'calling';
+  state.answeredByDevice = '';
   state.answeredByLabel = '';
-  pushSignal('nopersist', `Alice 发起${mode === 'video' ? '视频' : '语音'}呼叫`, `/user/onlinestatus=1（在线）-> 发送 call.invite (no_persist=1)`);
-  state.guideTip = '正在呼叫 Bob：请看右侧📱手机端与💻电脑端同时振铃！点击任意一端「接听」，观察另一端瞬间止振。';
+  pushSignal({
+    lane: 'nopersist',
+    titleKey: 'sigAliceInviteTitle',
+    titleMode: mode,
+    detailKey: 'sigAliceInviteDetail',
+  });
+  state.guideTip = { key: 'guideCallingBob' };
   render();
 }
 
 async function answerOn(dev: DeviceKey): Promise<void> {
   if (!state.session) return;
-  const res = await apiPost('/calldemo/api/call/answer', {
+  await apiPost('/calldemo/api/call/answer', {
     sessionId: state.session.sessionId,
     callId: state.callId,
     device: dev,
   });
-  const devLabel = String(res.deviceLabel || (dev === 'phone' ? '手机端' : '电脑端'));
-  const otherLabel = dev === 'phone' ? '电脑端' : '手机端';
-  state.guideTip = `Bob 已在${devLabel}接听！内核同步推送 sync_once=1 止振指令，${otherLabel}瞬间停响，双方进入通话！`;
+  const otherDev: DeviceKey = dev === 'phone' ? 'pc' : 'phone';
+  state.guideTip = { key: 'guideAnswered', device: dev, otherDevice: otherDev };
   render();
   // Fire a real no_persist=1 ICE candidate exchange right after answer
   await sleep(250);
@@ -369,7 +582,7 @@ async function rejectOn(dev: DeviceKey): Promise<void> {
   state.aliceCallState = 'idle';
   stopCallTimer();
   await Promise.all([syncRecordsFor('alice'), syncRecordsFor('bob')]);
-  state.guideTip = `Bob 在${dev === 'phone' ? '手机端' : '电脑端'}拒接了来电：另一端同步止振，并写入持久拒接记录。`;
+  state.guideTip = { key: 'guideRejected', device: dev };
   render();
 }
 
@@ -385,11 +598,16 @@ async function hangupCall(actor: 'alice' | 'bob'): Promise<void> {
   stopCallTimer();
   state.deviceState.phone = 'idle';
   state.deviceState.pc = 'idle';
-  state.deviceBanner.phone = '通话已结束，待机中';
-  state.deviceBanner.pc = '通话已结束，待机中';
-  pushSignal('persist', `写入持久通话记录卡片`, `channel_type=1 · message_seq=#${String((res.record as Record<string, unknown>)?.messageSeq || '')}`);
+  state.deviceBanner.phone = { key: 'bannerEnded' };
+  state.deviceBanner.pc = { key: 'bannerEnded' };
+  pushSignal({
+    lane: 'persist',
+    titleKey: 'sigRecordPersistedTitle',
+    detailKey: 'sigRecordPersistedDetail',
+    detailParams: { seq: String((res.record as Record<string, unknown>)?.messageSeq || '') },
+  });
   await Promise.all([syncRecordsFor('alice'), syncRecordsFor('bob'), drainCmdQuietly()]);
-  state.guideTip = '通话已挂断：瞬态呼叫信令零污染历史，最终通话时长卡片已持久化到双方单聊记录！';
+  state.guideTip = { key: 'guideHungUp' };
   render();
 }
 
@@ -401,26 +619,36 @@ async function initSession(): Promise<void> {
   state.bobPcWs?.close();
   state.callId = '';
   state.aliceCallState = 'idle';
+  state.answeredByDevice = '';
+  state.answeredByLabel = '';
   state.callSeconds = 0;
   state.offlineSim = { phone: false, pc: false };
   state.deviceState = { phone: 'idle', pc: 'idle' };
-  state.deviceBanner = { phone: '待机监听来电信令', pc: '待机监听来电信令' };
+  state.deviceBanner = { phone: { key: 'bannerStandby' }, pc: { key: 'bannerStandby' } };
   state.stats = { transientSignals: 0, stopRingCmds: 0, persistedRecords: 0, cmdPolluted: false };
   state.aliceRecords = [];
   state.bobRecords = [];
   state.signals = [];
   state.devLogs = [];
-  state.guideTip = '正在初始化主叫 Alice 与被叫 Bob 双端（手机 + 电脑）WebSocket 及 CMD 止振通道…';
+  state.guideTip = { key: 'guideInitializing' };
   render();
 
   try {
     const data = (await apiPost('/calldemo/api/session', {}, false)) as unknown as SessionData;
     state.session = data;
     await Promise.all([connectTerminal('alice'), connectTerminal('phone'), connectTerminal('pc')]);
-    pushSignal('synconce', '已绑定跨端止振通道', `System UID + /message/cmd/bind (${data.cmdChannelId})`);
-    state.guideTip = '3 个真实终端已在线待机！点击上方 ① 发起通话，体验手机与电脑双端同振与跨端瞬间止振。';
+    pushSignal({
+      lane: 'synconce',
+      titleKey: 'sigCmdBoundTitle',
+      detailKey: 'sigCmdBoundDetail',
+      detailParams: { channelId: data.cmdChannelId },
+    });
+    state.guideTip = { key: 'guideReady' };
   } catch (err) {
-    state.guideTip = `初始化失败：${err instanceof Error ? err.message : String(err)}`;
+    state.guideTip = {
+      key: 'guideInitFailed',
+      params: { error: err instanceof Error ? err.message : String(err) },
+    };
   } finally {
     state.busy = false;
     render();
@@ -437,6 +665,11 @@ async function runGuide1(): Promise<void> {
     if (state.aliceCallState !== 'idle') await hangupCall('alice');
     await sleep(150);
     await initiateCall('voice');
+  } catch (err) {
+    state.guideTip = {
+      key: 'guideInitFailed',
+      params: { error: err instanceof Error ? err.message : String(err) },
+    };
   } finally {
     state.busy = false;
     render();
@@ -455,6 +688,11 @@ async function runGuide2(): Promise<void> {
       await sleep(350);
     }
     await answerOn('phone');
+  } catch (err) {
+    state.guideTip = {
+      key: 'guideInitFailed',
+      params: { error: err instanceof Error ? err.message : String(err) },
+    };
   } finally {
     state.busy = false;
     render();
@@ -475,6 +713,11 @@ async function runGuide3(): Promise<void> {
       await sleep(1100);
     }
     await hangupCall('alice');
+  } catch (err) {
+    state.guideTip = {
+      key: 'guideInitFailed',
+      params: { error: err instanceof Error ? err.message : String(err) },
+    };
   } finally {
     state.busy = false;
     render();
@@ -493,7 +736,12 @@ async function runGuide4(): Promise<void> {
     await initiateCall('video');
     await sleep(450);
     await toggleBobDevice('phone', false);
-    state.guideTip = '演练 ④ 完成：Bob 全端离线时 /user/onlinestatus 立即拦截并落盘「未接视频通话」，手机重新上线后自动通过 /channel/messagesync 拉取到未接卡片！';
+    state.guideTip = { key: 'guideStep4Done' };
+  } catch (err) {
+    state.guideTip = {
+      key: 'guideInitFailed',
+      params: { error: err instanceof Error ? err.message : String(err) },
+    };
   } finally {
     state.busy = false;
     render();
@@ -502,7 +750,7 @@ async function runGuide4(): Promise<void> {
 
 function renderDeviceCard(dev: DeviceKey): string {
   const isPhone = dev === 'phone';
-  const title = isPhone ? '📱 Bob 手机端' : '💻 Bob 电脑端';
+  const title = isPhone ? t('bobPhoneTitle') : t('bobPcTitle');
   const flagMeta = isPhone ? 'flag=0 · APP Master' : 'flag=2 · PC Master';
   const wsOnline = state.wsStatus[dev] === 'connected';
   const dState = state.deviceState[dev];
@@ -512,14 +760,14 @@ function renderDeviceCard(dev: DeviceKey): string {
   if (wsOnline && dState === 'ringing') {
     actions = `
       <div class="btn-row">
-        <button class="btn primary sm" data-answer="${dev}">✓ ${isPhone ? '手机' : '电脑'}接听</button>
-        <button class="btn danger sm" data-reject="${dev}">✕ 拒接</button>
+        <button class="btn primary sm" data-answer="${dev}">${escapeHtml(isPhone ? t('btnAnswerPhone') : t('btnAnswerPc'))}</button>
+        <button class="btn danger sm" data-reject="${dev}">${escapeHtml(t('btnReject'))}</button>
       </div>
     `;
   } else if (wsOnline && dState === 'connected') {
     actions = `
       <div class="btn-row">
-        <button class="btn danger sm" data-hangup="bob">挂断通话</button>
+        <button class="btn danger sm" data-hangup="bob">${escapeHtml(t('btnHangup'))}</button>
       </div>
     `;
   }
@@ -527,142 +775,159 @@ function renderDeviceCard(dev: DeviceKey): string {
   return `
     <div class="device-card ${cardCls}">
       <div class="device-head">
-        <div>
-          <div class="device-name">${title}</div>
+        <div class="device-head-info">
+          <div class="device-name">${escapeHtml(title)}</div>
           <div class="device-meta">${flagMeta}</div>
         </div>
-        <div style="display:flex;align-items:center;gap:6px">
-          <span class="chip ${wsOnline ? 'ok' : 'warn'}">${wsOnline ? 'WS 在线 ●' : '离线'}</span>
-          <button class="btn sm ${wsOnline ? 'warn' : 'primary'}" data-toggle-dev="${dev}">${wsOnline ? '模拟离线' : '上线'}</button>
+        <div class="device-head-controls">
+          <span class="chip ${wsOnline ? 'ok' : 'warn'}">${escapeHtml(wsOnline ? t('wsOnline') : t('wsOffline'))}</span>
+          <button class="btn sm ${wsOnline ? 'warn' : 'primary'}" data-toggle-dev="${dev}">${escapeHtml(wsOnline ? t('btnSimOffline') : t('btnGoOnline'))}</button>
         </div>
       </div>
-      <div class="device-status-box">${escapeHtml(state.deviceBanner[dev])}</div>
+      <div class="device-status-box">${escapeHtml(formatDeviceBanner(state.deviceBanner[dev]))}</div>
       ${actions}
     </div>
   `;
 }
 
 function render(): void {
+  document.title = t('pageTitle');
   const app = document.getElementById('app');
   if (!app) return;
 
+  const existingDrawer = app.querySelector<HTMLDetailsElement>('.dev-drawer');
+  if (existingDrawer) state.devDrawerOpen = existingDrawer.open;
+  const signalFeedScroll = app.querySelector<HTMLElement>('.signal-feed')?.scrollTop ?? 0;
+  const devLogsScroll = app.querySelector<HTMLElement>('.dev-logs')?.scrollTop ?? 0;
+
   const onlineCount = [state.wsStatus.alice, state.wsStatus.phone, state.wsStatus.pc].filter((s) => s === 'connected').length;
   const aliceScreenCls = state.aliceCallState === 'calling' ? 'ringing' : state.aliceCallState === 'connected' ? 'connected' : '';
+  const aliceWsLabel = state.wsStatus.alice === 'connected'
+    ? t('wsOnline')
+    : state.wsStatus.alice === 'connecting'
+      ? t('wsConnecting')
+      : t('wsOffline');
+  const answeredDeviceText = deviceShortLabel(
+    state.answeredByDevice,
+    state.answeredByLabel || t('devicePhone'),
+  );
 
   app.innerHTML = `
     <div class="page">
       <header class="topbar">
         <div class="topbar-left">
-          <a class="demo-home-link" href="${demoHomeURL()}"><span>←</span>返回首页</a>
+          <a class="demo-home-link" data-demo-home href="${escapeHtml(demoHomeURL())}"><span aria-hidden="true">←</span>${escapeHtml(t('backHome'))}</a>
+          ${renderLanguageSwitcherHTML('call-lang-select')}
           <div class="brand-pill">
             <span class="brand-badge">W</span>
-            <span>音视频呼叫信令台</span>
+            <span>${escapeHtml(t('brandTitle'))}</span>
           </div>
-          <span class="chip ${onlineCount === 3 ? 'ok' : 'warn'}">${onlineCount}/3 终端 WS 在线</span>
-          <span class="chip ${state.stats.cmdPolluted ? 'danger' : 'ok'}">会话列表 CMD 污染: ${state.stats.cmdPolluted ? '有' : '0 ✓'}</span>
+          <span class="chip ${onlineCount === 3 ? 'ok' : 'warn'}">${escapeHtml(t('chipWsOnline', { count: onlineCount }))}</span>
+          <span class="chip ${state.stats.cmdPolluted ? 'danger' : 'ok'}">${escapeHtml(state.stats.cmdPolluted ? t('chipCmdPollutionYes') : t('chipCmdPollutionClean'))}</span>
         </div>
         <div class="topbar-right">
-          <button class="btn" id="btn-reset">重置演示</button>
+          <button class="btn" id="btn-reset">${escapeHtml(t('btnReset'))}</button>
         </div>
       </header>
 
       <section class="guide-bar">
-        <div class="guide-tip">${escapeHtml(state.guideTip)}</div>
+        <div class="guide-tip">${escapeHtml(formatGuideTip(state.guideTip))}</div>
         <div class="guide-actions">
-          <button class="guide-btn" data-guide="1" ${state.busy ? 'disabled' : ''}>① 发起语音呼叫（看双端同振）</button>
-          <button class="guide-btn blue" data-guide="2" ${state.busy ? 'disabled' : ''}>② 手机接听（看电脑瞬间止振！）</button>
-          <button class="guide-btn danger" data-guide="3" ${state.busy ? 'disabled' : ''}>③ 挂断并写入持久通话记录</button>
-          <button class="guide-btn warn" data-guide="4" ${state.busy ? 'disabled' : ''}>④ 模拟 Bob 全端离线 → 未接来电 + 重连补齐</button>
+          <button class="guide-btn" data-guide="1" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('guideBtn1'))}</button>
+          <button class="guide-btn blue" data-guide="2" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('guideBtn2'))}</button>
+          <button class="guide-btn danger" data-guide="3" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('guideBtn3'))}</button>
+          <button class="guide-btn warn" data-guide="4" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('guideBtn4'))}</button>
         </div>
       </section>
 
       <main class="stage-grid">
         <section class="panel caller">
           <div class="panel-head">
-            <div class="panel-title">📞 主叫方 Alice</div>
-            <span class="chip ${state.wsStatus.alice === 'connected' ? 'ok' : 'warn'}">${state.wsStatus.alice === 'connected' ? 'WS 在线 ●' : '连接中'}</span>
+            <div class="panel-title">${escapeHtml(t('callerTitle'))}</div>
+            <span class="chip ${state.wsStatus.alice === 'connected' ? 'ok' : 'warn'}">${escapeHtml(aliceWsLabel)}</span>
           </div>
 
           <div class="call-screen ${aliceScreenCls}">
             <div class="avatar-circle ${state.aliceCallState === 'calling' ? 'pulse' : ''}">B</div>
-            <div class="call-name">呼叫对象：Bob</div>
+            <div class="call-name">${escapeHtml(t('callTargetBob'))}</div>
             ${
               state.aliceCallState === 'idle'
-                ? `<div class="call-sub">选择语音或视频通话，自动经 /user/onlinestatus 探测后振铃</div>
+                ? `<div class="call-sub">${escapeHtml(t('callerIdleSub'))}</div>
                    <div class="btn-row">
-                     <button class="btn primary" id="btn-call-voice" ${state.busy ? 'disabled' : ''}>📞 语音通话</button>
-                     <button class="btn blue" id="btn-call-video" ${state.busy ? 'disabled' : ''}>🎥 视频通话</button>
+                     <button class="btn primary" id="btn-call-voice" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('btnVoiceCall'))}</button>
+                     <button class="btn blue" id="btn-call-video" ${state.busy ? 'disabled' : ''}>${escapeHtml(t('btnVideoCall'))}</button>
                    </div>`
                 : state.aliceCallState === 'calling'
-                  ? `<div class="call-sub">正在等待 Bob 接听（${state.callMode === 'video' ? '视频' : '语音'}呼叫中…）</div>
+                  ? `<div class="call-sub">${escapeHtml(t('callerCallingSub', { mode: modeShortLabel(state.callMode) }))}</div>
                      <div class="btn-row">
-                       <button class="btn danger" data-hangup="alice">取消呼叫</button>
+                       <button class="btn danger" data-hangup="alice">${escapeHtml(t('btnCancelCall'))}</button>
                      </div>`
-                  : `<div class="call-sub">已接通（对方设备：${escapeHtml(state.answeredByLabel || '手机端')}）</div>
+                  : `<div class="call-sub">${escapeHtml(t('callerConnectedSub', { device: answeredDeviceText }))}</div>
                      <div class="call-timer">${formatTimer(state.callSeconds)}</div>
                      <div class="wave-bars"><span></span><span></span><span></span><span></span><span></span></div>
                      <div class="btn-row">
-                       <button class="btn blue sm" id="btn-send-ice">发送 ICE 信令脉冲</button>
-                       <button class="btn danger" data-hangup="alice">🔴 挂断通话</button>
+                       <button class="btn blue sm" id="btn-send-ice">${escapeHtml(t('btnSendIce'))}</button>
+                       <button class="btn danger" data-hangup="alice">${escapeHtml(t('btnHangupEmoji'))}</button>
                      </div>`
             }
           </div>
 
           <div class="records-box">
             <div class="records-title">
-              <span>持久通话记录（ChannelType=1）</span>
-              <span>${state.aliceRecords.length} 条</span>
+              <span>${escapeHtml(t('aliceRecordsTitle'))}</span>
+              <span>${escapeHtml(t('recordCount', { count: state.aliceRecords.length }))}</span>
             </div>
             ${
               state.aliceRecords.length === 0
-                ? `<div class="device-meta">挂断或对方离线后自动写入持久通话卡片</div>`
-                : state.aliceRecords.map((r) => `<div class="record-item"><span>${escapeHtml(r.summary)}</span><span class="device-meta">seq #${r.seq}</span></div>`).join('')
+                ? `<div class="device-meta">${escapeHtml(t('aliceRecordsEmpty'))}</div>`
+                : state.aliceRecords.map((r) => `<div class="record-item"><span class="record-summary">${escapeHtml(formatCallRecord(r))}</span><span class="device-meta record-seq">seq #${r.seq}</span></div>`).join('')
             }
           </div>
         </section>
 
         <section class="panel bus">
           <div class="panel-head">
-            <div class="panel-title">⚡ WuKongIM 三轨呼叫信令总线</div>
-            <span class="chip blue">真实内核</span>
+            <div class="panel-title">${escapeHtml(t('busTitle'))}</div>
+            <span class="chip blue">${escapeHtml(t('busBadge'))}</span>
           </div>
 
           <div class="bus-metrics">
             <div class="bus-kpi">
               <div class="bus-kpi-val warn">${state.stats.transientSignals}</div>
-              <div class="bus-kpi-lbl">瞬态信令</div>
+              <div class="bus-kpi-lbl">${escapeHtml(t('kpiTransient'))}</div>
             </div>
             <div class="bus-kpi">
               <div class="bus-kpi-val blue">${state.stats.stopRingCmds}</div>
-              <div class="bus-kpi-lbl">止振 CMD</div>
+              <div class="bus-kpi-lbl">${escapeHtml(t('kpiStopRing'))}</div>
             </div>
             <div class="bus-kpi">
               <div class="bus-kpi-val accent">${state.stats.persistedRecords}</div>
-              <div class="bus-kpi-lbl">持久记录</div>
+              <div class="bus-kpi-lbl">${escapeHtml(t('kpiPersisted'))}</div>
             </div>
           </div>
 
           <div class="lane-legend">
-            <div class="lane-item"><span class="tag nopersist">no_persist=1</span><span>振铃 / 接听 / ICE / 挂断，零落盘毫秒推送</span></div>
-            <div class="lane-item"><span class="tag synconce">sync_once=1</span><span>跨端止振 CMD，不进聊天列表与未读红点</span></div>
-            <div class="lane-item"><span class="tag persist">ChannelType=1</span><span>挂断/未接通话记录卡片持久化，支持离线补齐</span></div>
+            <div class="lane-item"><span class="tag nopersist">no_persist=1</span><span class="lane-text">${escapeHtml(t('laneNoPersistDesc'))}</span></div>
+            <div class="lane-item"><span class="tag synconce">sync_once=1</span><span class="lane-text">${escapeHtml(t('laneSyncOnceDesc'))}</span></div>
+            <div class="lane-item"><span class="tag persist">ChannelType=1</span><span class="lane-text">${escapeHtml(t('lanePersistDesc'))}</span></div>
           </div>
 
           <div class="signal-feed">
             ${
               state.signals.length === 0
-                ? `<div class="device-meta">等待发起呼叫，实时展示每一帧信令流向…</div>`
+                ? `<div class="device-meta">${escapeHtml(t('signalFeedEmpty'))}</div>`
                 : state.signals
-                    .map(
-                      (s) => `
+                    .map((s) => {
+                      const text = formatSignal(s);
+                      return `
                   <div class="signal-item">
                     <div class="signal-top">
-                      <span><span class="tag ${s.lane}">${s.lane === 'nopersist' ? 'no_persist' : s.lane === 'synconce' ? 'sync_once' : 'persist'}</span> <strong>${escapeHtml(s.title)}</strong></span>
-                      <span class="device-meta">${s.time}</span>
+                      <span class="signal-title"><span class="tag ${s.lane}">${s.lane === 'nopersist' ? 'no_persist' : s.lane === 'synconce' ? 'sync_once' : 'persist'}</span> <strong>${escapeHtml(text.title)}</strong></span>
+                      <span class="device-meta signal-time">${s.time}</span>
                     </div>
-                    <div class="signal-desc">${escapeHtml(s.detail)}</div>
-                  </div>`,
-                    )
+                    <div class="signal-desc">${escapeHtml(text.detail)}</div>
+                  </div>`;
+                    })
                     .join('')
             }
           </div>
@@ -670,8 +935,8 @@ function render(): void {
 
         <section class="panel callee">
           <div class="panel-head">
-            <div class="panel-title">📲 被叫方 Bob（双端同振对比）</div>
-            <span class="chip ok">跨平台共存</span>
+            <div class="panel-title">${escapeHtml(t('calleeTitle'))}</div>
+            <span class="chip ok">${escapeHtml(t('calleeBadge'))}</span>
           </div>
 
           ${renderDeviceCard('phone')}
@@ -679,29 +944,44 @@ function render(): void {
 
           <div class="records-box">
             <div class="records-title">
-              <span>Bob 持久通话记录（含离线重连补齐）</span>
-              <span>${state.bobRecords.length} 条</span>
+              <span>${escapeHtml(t('bobRecordsTitle'))}</span>
+              <span>${escapeHtml(t('recordCount', { count: state.bobRecords.length }))}</span>
             </div>
             ${
               state.bobRecords.length === 0
-                ? `<div class="device-meta">离线未接或通话结束后将在此同步</div>`
-                : state.bobRecords.map((r) => `<div class="record-item"><span>${escapeHtml(r.summary)}</span><span class="device-meta">seq #${r.seq}</span></div>`).join('')
+                ? `<div class="device-meta">${escapeHtml(t('bobRecordsEmpty'))}</div>`
+                : state.bobRecords.map((r) => `<div class="record-item"><span class="record-summary">${escapeHtml(formatCallRecord(r))}</span><span class="device-meta record-seq">seq #${r.seq}</span></div>`).join('')
             }
           </div>
         </section>
       </main>
 
-      <details class="dev-drawer">
+      <details class="dev-drawer"${state.devDrawerOpen ? ' open' : ''}>
         <summary>
-          <span>🛠️ 开发者视角 · /user/onlinestatus、no_persist=1 呼叫信令与 sync_once=1 跨端止振实录（点击展开）</span>
-          <span class="chip">${state.devLogs.length} 条记录</span>
+          <span class="dev-summary-text">${escapeHtml(t('devDrawerSummary'))}</span>
+          <span class="chip">${escapeHtml(t('devLogCount', { count: state.devLogs.length }))}</span>
         </summary>
         <div class="dev-logs">
-          ${state.devLogs.map((l) => `<div class="dev-row"><span>${escapeHtml(l.text)}</span><span style="color:var(--muted);flex-shrink:0">${l.time}</span></div>`).join('')}
+          ${state.devLogs
+            .map((l) => {
+              const text = formatSignal(l);
+              return `<div class="dev-row"><span class="dev-row-text">[${l.lane}] ${escapeHtml(text.title)} — ${escapeHtml(text.detail)}</span><span class="dev-row-time">${l.time}</span></div>`;
+            })
+            .join('')}
         </div>
       </details>
     </div>
   `;
+
+  bindLanguageSwitcher(app);
+
+  const nextSignalFeed = app.querySelector<HTMLElement>('.signal-feed');
+  if (nextSignalFeed) nextSignalFeed.scrollTop = signalFeedScroll;
+  const nextDevLogs = app.querySelector<HTMLElement>('.dev-logs');
+  if (nextDevLogs) nextDevLogs.scrollTop = devLogsScroll;
+  app.querySelector<HTMLDetailsElement>('.dev-drawer')?.addEventListener('toggle', (ev) => {
+    state.devDrawerOpen = (ev.currentTarget as HTMLDetailsElement).open;
+  });
 
   document.getElementById('btn-reset')?.addEventListener('click', () => void initSession());
   document.getElementById('btn-call-voice')?.addEventListener('click', () => void initiateCall('voice'));
@@ -734,5 +1014,9 @@ function render(): void {
     el.addEventListener('click', () => void toggleBobDevice(el.getAttribute('data-toggle-dev') as DeviceKey));
   }
 }
+
+onDemoLocaleChange(() => {
+  render();
+});
 
 void initSession();

@@ -1,8 +1,19 @@
-/// <reference types="vite/client" />
 import '../../shared/home.css';
 import './style.css';
 import { demoHomeURL } from '../../shared/home';
+import {
+  bindLanguageSwitcher,
+  demoLangHeaders,
+  getDemoLocale,
+  initDemoLocale,
+  LANGUAGE_SWITCHER_ARIA,
+  onDemoLocaleChange,
+  renderLanguageSwitcherHTML,
+} from '../../shared/i18n';
+import { isDefaultPeerMessage, isDefaultReasonText, t } from './i18n';
 import { DeviceWSClient, decodeMessageText, reasonName, type DisconnectFrame, type RecvFrame } from './wsClient';
+
+initDemoLocale();
 
 interface DeviceInfo {
   key: string;
@@ -41,15 +52,20 @@ interface SessionBootstrap {
   devices: DeviceInfo[];
 }
 
+type FeedSenderKind = 'self_history' | 'peer' | 'self_echo' | 'self_own' | 'failed_banned' | 'failed_other';
+type FeedMetaKind = 'history_sync' | 'self_echo' | 'realtime' | 'own_synced' | 'error_code';
+
 interface FeedMessage {
   id: string;
   messageId?: string;
   clientMsgNo?: string;
   messageSeq: number;
   kind: 'peer' | 'own' | 'echo' | 'failed';
-  sender: string;
+  senderKind: FeedSenderKind;
+  metaKind: FeedMetaKind;
   content: string;
-  meta: string;
+  reasonCode?: number;
+  reasonText?: string;
 }
 
 interface HistoryRow {
@@ -61,15 +77,20 @@ interface HistoryRow {
 }
 
 interface LogEntry {
-  time: string;
+  timestamp: Date;
   tone: 'ok' | 'kick' | 'warn' | 'info';
-  text: string;
+  render: () => string;
 }
+
+type BannerState =
+  | null
+  | { kind: 'offline' | 'conflict' | 'revoked' | 'kicked_session' | 'auth_rejected' }
+  | { kind: 'raw'; text: string };
 
 interface TerminalState {
   info: DeviceInfo;
   status: 'disconnected' | 'connecting' | 'connected' | 'kicked' | 'auth_failed';
-  banner: string;
+  banner: BannerState;
   client: DeviceWSClient | null;
   messages: FeedMessage[];
 }
@@ -92,7 +113,11 @@ let sendBanVersion = '0';
 let logs: LogEntry[] = [];
 let busy = false;
 let statusTimer: number | null = null;
-let narrator = { tone: '', text: '正在为你的体验账号连接手机、电脑与网页端…' };
+let narrator: { tone: '' | 'ok' | 'warn' | 'err'; render: () => string } = {
+  tone: '',
+  render: () => t('narratorBooting'),
+};
+let errorState: { render: () => string } | null = null;
 const done = { sync: false, kickPhone: false, revokePc: false, ban: false };
 
 function esc(value: unknown): string {
@@ -103,15 +128,64 @@ function esc(value: unknown): string {
     .replace(/"/g, '&quot;');
 }
 
-function nowTime(): string {
-  return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+function formatClock(date: Date = new Date()): string {
+  return date.toLocaleTimeString(getDemoLocale(), {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
 }
 
 function flagLabel(flag: number): string {
-  if (flag === 0) return '手机 APP';
-  if (flag === 1) return '网页 WEB';
-  if (flag === 2) return '电脑 PC';
-  return `FLAG(${flag})`;
+  if (flag === 0) return t('flagApp');
+  if (flag === 1) return t('flagWeb');
+  if (flag === 2) return t('flagPc');
+  return t('flagOther', { flag });
+}
+
+function deviceLabel(key: string, fallback?: string): string {
+  switch (key) {
+    case 'app1': return t('devApp1');
+    case 'app2': return t('devApp2');
+    case 'pc1': return t('devPc1');
+    case 'web1': return t('devWeb1');
+    case 'web2': return t('devWeb2');
+    default: return fallback || key;
+  }
+}
+
+function renderBannerText(banner: BannerState): string {
+  if (!banner) return '';
+  switch (banner.kind) {
+    case 'offline': return t('bannerOffline');
+    case 'conflict': return t('bannerConflict');
+    case 'revoked': return t('bannerRevoked');
+    case 'kicked_session': return t('bannerKickedSession');
+    case 'auth_rejected': return t('bannerAuthRejected');
+    case 'raw': return banner.text;
+  }
+}
+
+function renderFeedSender(msg: FeedMessage): string {
+  switch (msg.senderKind) {
+    case 'self_history': return t('senderSelfHistory');
+    case 'peer': return t('peerName');
+    case 'self_echo': return t('senderSelfEcho');
+    case 'self_own': return t('senderSelfOwn');
+    case 'failed_banned': return t('senderFailedBanned');
+    case 'failed_other': return t('senderFailedOther', { reason: msg.reasonText || '' });
+  }
+}
+
+function renderFeedMeta(msg: FeedMessage): string {
+  switch (msg.metaKind) {
+    case 'history_sync': return t('metaHistorySync');
+    case 'self_echo': return t('metaSelfEcho');
+    case 'realtime': return t('metaRealtime');
+    case 'own_synced': return t('metaOwnSynced');
+    case 'error_code': return t('metaErrorCode', { code: msg.reasonCode ?? 0 });
+  }
 }
 
 // Mount static shell & all <input> elements ONCE so polling/WS updates NEVER interrupt typing or IME.
@@ -119,37 +193,38 @@ app.innerHTML = `
   <div class="page">
     <header class="topbar">
       <div class="topbar-left">
-        <a class="demo-home-link" href="${esc(homeHref)}"><span aria-hidden="true">←</span>返回首页</a>
-        <div class="brand-pill"><span class="brand-badge">W</span>多端同步与互踢</div>
-        <span class="chip" id="top-online">连接中…</span>
-        <span class="chip err hidden" id="top-ban">账号已禁言</span>
+        <a class="demo-home-link" data-demo-home href="${esc(homeHref)}"><span aria-hidden="true">←</span><span id="home-link-label"></span></a>
+        ${renderLanguageSwitcherHTML()}
+        <div class="brand-pill"><span class="brand-badge">W</span><span id="brand-title"></span></div>
+        <span class="chip" id="top-online"></span>
+        <span class="chip err hidden" id="top-ban"></span>
       </div>
       <div class="topbar-right">
-        <button class="btn" id="btn-restart">重新开始</button>
+        <button class="btn" id="btn-restart"></button>
       </div>
     </header>
 
     <div class="error-bar hidden" id="error-bar" role="alert"></div>
 
     <section class="narrator" aria-live="polite">
-      <p class="narrator-text" id="narrator-text">正在为你的体验账号连接手机、电脑与网页端…</p>
+      <p class="narrator-text" id="narrator-text"></p>
       <div class="quick-row">
-        <button type="button" class="quick-btn" id="q-sync">① 好友发消息（看三端同步）</button>
-        <button type="button" class="quick-btn" id="q-phone-kick">② 换新手机登录（看旧手机被顶下线）</button>
-        <button type="button" class="quick-btn" id="q-revoke-pc">③ 远程踢掉电脑（模拟设备丢失）</button>
-        <button type="button" class="quick-btn" id="q-ban">④ 临时禁言我（禁发但能收）</button>
+        <button type="button" class="quick-btn" id="q-sync"></button>
+        <button type="button" class="quick-btn" id="q-phone-kick"></button>
+        <button type="button" class="quick-btn" id="q-revoke-pc"></button>
+        <button type="button" class="quick-btn" id="q-ban"></button>
       </div>
     </section>
 
     <section class="peer-bar">
       <div class="peer-left">
-        <strong>👤 好友 Bob</strong>
-        <span class="unread-pill" id="unread-badge">未读 0</span>
-        <button type="button" class="btn btn-sm" id="btn-clear-unread" disabled>标为已读（全端同步清零）</button>
+        <strong>👤 <span id="peer-name-label"></span></strong>
+        <span class="unread-pill" id="unread-badge"></span>
+        <button type="button" class="btn btn-sm" id="btn-clear-unread" disabled></button>
       </div>
       <form class="peer-form" id="peer-form">
-        <input class="text-input" id="peer-input" value="下午三点一起评审新版本方案" placeholder="输入好友发来的消息…">
-        <button class="btn btn-primary" id="btn-peer-send" type="submit">发给我所有设备</button>
+        <input class="text-input" id="peer-input" value="${esc(t('peerDefaultMsg'))}" placeholder="${esc(t('peerInputPlaceholder'))}">
+        <button class="btn btn-primary" id="btn-peer-send" type="submit"></button>
       </form>
     </section>
 
@@ -158,26 +233,26 @@ app.innerHTML = `
       <article class="device-card" id="card-phone">
         <div class="device-head">
           <div class="device-row">
-            <span class="device-title">📱 手机端</span>
-            <span class="chip" id="status-phone">连接中…</span>
+            <span class="device-title" id="title-phone"></span>
+            <span class="chip" id="status-phone"></span>
           </div>
-          <div class="device-rule">同一账号只允许 1 台手机在线，换新手机会立刻挤掉旧手机</div>
+          <div class="device-rule" id="rule-phone"></div>
         </div>
         <div class="tab-strip">
-          <button type="button" class="tab-btn active" id="tab-app1">旧手机 · iPhone <span id="dot-app1">○</span></button>
-          <button type="button" class="tab-btn" id="tab-app2">新手机 · Pixel <span id="dot-app2">○</span></button>
+          <button type="button" class="tab-btn active" id="tab-app1"><span id="label-tab-app1"></span> <span id="dot-app1">○</span></button>
+          <button type="button" class="tab-btn" id="tab-app2"><span id="label-tab-app2"></span> <span id="dot-app2">○</span></button>
         </div>
         <div class="alert-box hidden" id="banner-phone"></div>
-        <div class="feed" id="feed-phone"><div class="empty-hint">等待消息… 可以在下方直接打字回复好友</div></div>
+        <div class="feed" id="feed-phone"></div>
         <form class="compose" id="form-phone">
-          <input class="text-input" id="input-phone" placeholder="用手机回复 Bob（电脑和网页会同步看到）…">
-          <button class="btn btn-sm btn-primary" id="send-phone" type="submit">发送</button>
+          <input class="text-input" id="input-phone">
+          <button class="btn btn-sm btn-primary" id="send-phone" type="submit"></button>
         </form>
         <div class="card-foot">
-          <button type="button" class="btn btn-sm btn-primary hidden" id="btn-phone-connect">重新上线（同步历史）</button>
-          <button type="button" class="btn btn-sm hidden" id="btn-phone-offline">模拟离线</button>
-          <button type="button" class="btn btn-sm btn-warn" id="btn-phone-switch">换新手机顶号</button>
-          <button type="button" class="btn btn-sm hidden" id="btn-phone-reissue">恢复授权</button>
+          <button type="button" class="btn btn-sm btn-primary hidden" id="btn-phone-connect"></button>
+          <button type="button" class="btn btn-sm hidden" id="btn-phone-offline"></button>
+          <button type="button" class="btn btn-sm btn-warn" id="btn-phone-switch"></button>
+          <button type="button" class="btn btn-sm hidden" id="btn-phone-reissue"></button>
         </div>
       </article>
 
@@ -185,22 +260,22 @@ app.innerHTML = `
       <article class="device-card" id="card-pc">
         <div class="device-head">
           <div class="device-row">
-            <span class="device-title">💻 电脑端</span>
-            <span class="chip" id="status-pc">连接中…</span>
+            <span class="device-title" id="title-pc"></span>
+            <span class="chip" id="status-pc"></span>
           </div>
-          <div class="device-rule">和手机、网页互不冲突，可随时远程取消这台电脑的登录授权</div>
+          <div class="device-rule" id="rule-pc"></div>
         </div>
         <div class="alert-box hidden" id="banner-pc"></div>
-        <div class="feed" id="feed-pc"><div class="empty-hint">等待消息… 可以在下方直接打字回复好友</div></div>
+        <div class="feed" id="feed-pc"></div>
         <form class="compose" id="form-pc">
-          <input class="text-input" id="input-pc" placeholder="用电脑回复 Bob（手机和网页会同步看到）…">
-          <button class="btn btn-sm btn-primary" id="send-pc" type="submit">发送</button>
+          <input class="text-input" id="input-pc">
+          <button class="btn btn-sm btn-primary" id="send-pc" type="submit"></button>
         </form>
         <div class="card-foot">
-          <button type="button" class="btn btn-sm btn-primary hidden" id="btn-pc-connect">重新上线（同步历史）</button>
-          <button type="button" class="btn btn-sm hidden" id="btn-pc-offline">模拟离线</button>
-          <button type="button" class="btn btn-sm btn-danger" id="btn-pc-revoke">取消授权并踢出</button>
-          <button type="button" class="btn btn-sm hidden" id="btn-pc-reissue">重新授权</button>
+          <button type="button" class="btn btn-sm btn-primary hidden" id="btn-pc-connect"></button>
+          <button type="button" class="btn btn-sm hidden" id="btn-pc-offline"></button>
+          <button type="button" class="btn btn-sm btn-danger" id="btn-pc-revoke"></button>
+          <button type="button" class="btn btn-sm hidden" id="btn-pc-reissue"></button>
         </div>
       </article>
 
@@ -208,47 +283,47 @@ app.innerHTML = `
       <article class="device-card" id="card-web">
         <div class="device-head">
           <div class="device-row">
-            <span class="device-title">🌐 网页端（多标签）</span>
-            <span class="chip" id="status-web">连接中…</span>
+            <span class="device-title" id="title-web"></span>
+            <span class="chip" id="status-web"></span>
           </div>
-          <div class="device-rule">网页支持同时开多个标签页互不顶号，也可只断开其中一个</div>
+          <div class="device-rule" id="rule-web"></div>
         </div>
         <div class="tab-strip">
-          <button type="button" class="tab-btn active" id="tab-web1">网页标签 1 <span id="dot-web1">○</span></button>
-          <button type="button" class="tab-btn" id="tab-web2">网页标签 2 <span id="dot-web2">○</span></button>
+          <button type="button" class="tab-btn active" id="tab-web1"><span id="label-tab-web1"></span> <span id="dot-web1">○</span></button>
+          <button type="button" class="tab-btn" id="tab-web2"><span id="label-tab-web2"></span> <span id="dot-web2">○</span></button>
         </div>
         <div class="alert-box hidden" id="banner-web"></div>
-        <div class="feed" id="feed-web"><div class="empty-hint">等待消息… 可以在下方直接打字回复好友</div></div>
+        <div class="feed" id="feed-web"></div>
         <form class="compose" id="form-web">
-          <input class="text-input" id="input-web" placeholder="用网页回复 Bob（手机和电脑会同步看到）…">
-          <button class="btn btn-sm btn-primary" id="send-web" type="submit">发送</button>
+          <input class="text-input" id="input-web">
+          <button class="btn btn-sm btn-primary" id="send-web" type="submit"></button>
         </form>
         <div class="card-foot">
-          <button type="button" class="btn btn-sm btn-primary hidden" id="btn-web-connect">重新上线（同步历史）</button>
-          <button type="button" class="btn btn-sm hidden" id="btn-web-offline">模拟离线</button>
-          <button type="button" class="btn btn-sm btn-warn hidden" id="btn-web-kick-session">仅踢此标签</button>
-          <button type="button" class="btn btn-sm hidden" id="btn-web-reissue">恢复授权</button>
+          <button type="button" class="btn btn-sm btn-primary hidden" id="btn-web-connect"></button>
+          <button type="button" class="btn btn-sm hidden" id="btn-web-offline"></button>
+          <button type="button" class="btn btn-sm btn-warn hidden" id="btn-web-kick-session"></button>
+          <button type="button" class="btn btn-sm hidden" id="btn-web-reissue"></button>
         </div>
       </article>
     </section>
 
     <details class="drawer">
       <summary>
-        <span>🛠️ 开发者视角 · 底层协议、在线路由与高级安全操作（点击展开）</span>
-        <span class="chip" id="dev-route-summary">0 条在线路由</span>
+        <span id="dev-drawer-title"></span>
+        <span class="chip" id="dev-route-summary"></span>
       </summary>
       <div class="drawer-body">
         <div class="dev-row">
           <span class="chip mono" id="dev-uid">UID: -</span>
           <span class="chip mono" id="dev-ban-ver">send_ban_version: 0</span>
-          <button type="button" class="btn btn-sm btn-danger" id="btn-kick-all">修改密码式全端强退 (device_flag = -1)</button>
-          <button type="button" class="btn btn-sm" id="btn-reissue-all">一键恢复全部设备授权</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btn-kick-all"></button>
+          <button type="button" class="btn btn-sm" id="btn-reissue-all"></button>
         </div>
         <div class="dev-row">
-          <label style="font-size:12px;color:var(--muted)">自定义踢出码 (0–255)</label>
-          <input class="text-input" style="max-width:84px;flex:none" type="number" min="0" max="255" id="input-reason-code" value="130">
-          <input class="text-input" id="input-reason-text" value="安全中心检测到异常登录" placeholder="自定义 DISCONNECT 原因文本">
-          <button type="button" class="btn btn-sm" id="btn-refresh-routes">刷新在线路由</button>
+          <label class="dev-label" for="input-reason-code" id="label-reason-code"></label>
+          <input class="text-input reason-code-input" type="number" min="0" max="255" id="input-reason-code" value="130">
+          <input class="text-input reason-text-input" id="input-reason-text" value="${esc(t('defaultReasonText'))}" placeholder="${esc(t('placeholderReasonText'))}">
+          <button type="button" class="btn btn-sm" id="btn-refresh-routes"></button>
         </div>
         <div class="route-grid" id="route-grid"></div>
         <div class="log-list" id="log-list"></div>
@@ -259,48 +334,131 @@ app.innerHTML = `
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
-function setNarrator(tone: '' | 'ok' | 'warn' | 'err', text: string): void {
-  narrator = { tone, text };
+bindLanguageSwitcher(app);
+
+function renderNarrator(): void {
   const el = $('narrator-text');
-  el.className = `narrator-text ${tone}`;
+  el.className = `narrator-text ${narrator.tone}`;
+  el.textContent = narrator.render();
+}
+
+function setNarrator(tone: '' | 'ok' | 'warn' | 'err', render: () => string): void {
+  narrator = { tone, render };
+  renderNarrator();
+}
+
+function renderError(): void {
+  const el = $('error-bar');
+  const text = errorState ? errorState.render() : '';
+  el.classList.toggle('hidden', !text);
   el.textContent = text;
 }
 
-function setError(msg: string): void {
-  const el = $('error-bar');
-  el.classList.toggle('hidden', !msg);
-  el.textContent = msg;
+function setError(render: (() => string) | string): void {
+  if (!render) {
+    errorState = null;
+  } else if (typeof render === 'string') {
+    errorState = { render: () => render };
+  } else {
+    errorState = { render };
+  }
+  renderError();
 }
 
-function addLog(tone: LogEntry['tone'], text: string): void {
-  logs.unshift({ time: nowTime(), tone, text });
+function addLog(tone: LogEntry['tone'], render: () => string): void {
+  logs.unshift({ timestamp: new Date(), tone, render });
   if (logs.length > 60) logs.length = 60;
   renderLogs();
+}
+
+function applyStaticTranslations(): void {
+  const current = getDemoLocale();
+  document.title = t('pageTitle');
+
+  const langSelect = app.querySelector<HTMLSelectElement>('select[data-demo-lang-select]');
+  if (langSelect) {
+    langSelect.value = current;
+    langSelect.setAttribute('aria-label', LANGUAGE_SWITCHER_ARIA[current]);
+  }
+
+  $('home-link-label').textContent = t('backHome');
+  $('brand-title').textContent = t('brandTitle');
+  $('top-ban').textContent = t('badgeAccountBanned');
+  $('btn-restart').textContent = t('btnRestart');
+
+  $('q-sync').textContent = t('qSync');
+  $('q-phone-kick').textContent = t('qPhoneKick');
+  $('q-revoke-pc').textContent = t('qRevokePc');
+
+  $('peer-name-label').textContent = t('peerName');
+  $('btn-clear-unread').textContent = t('btnClearUnread');
+  const peerInput = $<HTMLInputElement>('peer-input');
+  peerInput.placeholder = t('peerInputPlaceholder');
+  if (isDefaultPeerMessage(peerInput.value)) {
+    peerInput.value = t('peerDefaultMsg');
+  }
+  $('btn-peer-send').textContent = t('btnPeerSend');
+
+  $('title-phone').textContent = t('cardPhoneTitle');
+  $('rule-phone').textContent = t('cardPhoneRule');
+  $('label-tab-app1').textContent = t('tabApp1');
+  $('label-tab-app2').textContent = t('tabApp2');
+  $('send-phone').textContent = t('btnSend');
+  $('btn-phone-offline').textContent = t('btnSimulateOffline');
+  $('btn-phone-reissue').textContent = t('btnRestoreAuth');
+
+  $('title-pc').textContent = t('cardPcTitle');
+  $('rule-pc').textContent = t('cardPcRule');
+  $('send-pc').textContent = t('btnSend');
+  $('btn-pc-offline').textContent = t('btnSimulateOffline');
+  $('btn-pc-revoke').textContent = t('btnPcRevoke');
+  $('btn-pc-reissue').textContent = t('btnReissue');
+
+  $('title-web').textContent = t('cardWebTitle');
+  $('rule-web').textContent = t('cardWebRule');
+  $('label-tab-web1').textContent = t('tabWeb1');
+  $('label-tab-web2').textContent = t('tabWeb2');
+  $('send-web').textContent = t('btnSend');
+  $('btn-web-connect').textContent = t('btnReconnectSync');
+  $('btn-web-offline').textContent = t('btnSimulateOffline');
+  $('btn-web-kick-session').textContent = t('btnWebKickSession');
+  $('btn-web-reissue').textContent = t('btnRestoreAuth');
+
+  $('dev-drawer-title').textContent = t('devDrawerTitle');
+  $('btn-kick-all').textContent = t('btnKickAll');
+  $('btn-reissue-all').textContent = t('btnReissueAll');
+  $('label-reason-code').textContent = t('labelReasonCode');
+  const reasonInput = $<HTMLInputElement>('input-reason-text');
+  reasonInput.placeholder = t('placeholderReasonText');
+  if (isDefaultReasonText(reasonInput.value)) {
+    reasonInput.value = t('defaultReasonText');
+  }
+  $('btn-refresh-routes').textContent = t('btnRefreshRoutes');
 }
 
 function renderLogs(): void {
   const el = $('log-list');
   if (logs.length === 0) {
-    el.innerHTML = '<div class="empty-hint">暂无协议日志</div>';
+    el.innerHTML = `<div class="empty-hint">${esc(t('emptyLogs'))}</div>`;
     return;
   }
-  el.innerHTML = logs.map((l) => `<div class="log-row ${l.tone}"><span class="mono" style="color:var(--muted);margin-right:6px">${esc(l.time)}</span>${esc(l.text)}</div>`).join('');
+  el.innerHTML = logs.map((l) => `<div class="log-row ${l.tone}"><span class="mono log-time">${esc(formatClock(l.timestamp))}</span>${esc(l.render())}</div>`).join('');
 }
 
 function renderRoutes(): void {
-  $('dev-route-summary').textContent = `${onlineRoutes.length} 条在线路由`;
+  $('dev-route-summary').textContent = t('devRouteSummary', { count: onlineRoutes.length });
   const grid = $('route-grid');
   if (onlineRoutes.length === 0) {
-    grid.innerHTML = '<div class="empty-hint">当前无在线路由</div>';
+    grid.innerHTML = `<div class="empty-hint">${esc(t('emptyRoutes'))}</div>`;
     return;
   }
   grid.innerHTML = onlineRoutes.map((r) => `
     <div class="route-card">
-      <div>
-        <div><strong>${flagLabel(r.device_flag)}</strong> · <span class="mono">${esc(r.device_id)}</span></div>
-        <div class="mono" style="font-size:11px;color:var(--muted)">session_id = ${esc(r.session_id)}</div>
+      <div class="route-meta">
+        <div><strong>${esc(flagLabel(r.device_flag))}</strong> · <span class="mono">${esc(r.device_id)}</span></div>
+        <div class="mono route-session-id">session_id = ${esc(r.session_id)}</div>
       </div>
-      <button type="button" class="btn btn-sm btn-warn" data-route-kick="${esc(r.session_id)}" data-route-label="${esc(r.device_id)}">踢会话</button>
+      <button type="button" class="btn btn-sm btn-warn" data-route-kick="${esc(r.session_id)}" data-route-label="${esc(r.device_id)}">${esc(t('btnKickSession'))}</button>
     </div>
   `).join('');
   grid.querySelectorAll<HTMLElement>('[data-route-kick]').forEach((btn) => {
@@ -311,11 +469,11 @@ function renderRoutes(): void {
 }
 
 function renderFeedHTML(messages: FeedMessage[], emptyText: string): string {
-  if (messages.length === 0) return `<div class="empty-hint">${emptyText}</div>`;
+  if (messages.length === 0) return `<div class="empty-hint">${esc(emptyText)}</div>`;
   return messages.map((m) => `
     <div class="bubble ${m.kind}">
-      <div class="bubble-meta">${esc(m.sender)} · ${esc(m.meta)}</div>
-      <div>${esc(m.content)}</div>
+      <div class="bubble-meta">${esc(renderFeedSender(m))} · ${esc(renderFeedMeta(m))}</div>
+      <div class="bubble-body">${esc(m.content)}</div>
     </div>
   `).join('');
 }
@@ -324,64 +482,81 @@ function syncPhoneCard(): void {
   const a1 = terminals.get('app1');
   const a2 = terminals.get('app2');
   const active = terminals.get(activePhoneKey);
-  if (!a1 || !a2 || !active) return;
+  if (!a1 || !a2 || !active) {
+    $('status-phone').textContent = t('statusConnecting');
+    $('feed-phone').innerHTML = `<div class="empty-hint">${esc(t('phoneEmptyOnline'))}</div>`;
+    $<HTMLInputElement>('input-phone').placeholder = t('phoneInputOnline');
+    $('btn-phone-switch').textContent = t('btnPhoneSwitchNew');
+    return;
+  }
 
   $('tab-app1').className = `tab-btn ${activePhoneKey === 'app1' ? 'active' : ''} ${a1.status === 'kicked' ? 'kicked' : ''}`;
   $('tab-app2').className = `tab-btn ${activePhoneKey === 'app2' ? 'active' : ''} ${a2.status === 'kicked' ? 'kicked' : ''}`;
-  $('dot-app1').textContent = a1.status === 'connected' ? '●' : a1.status === 'kicked' ? '已被顶' : '○';
-  $('dot-app2').textContent = a2.status === 'connected' ? '●' : a2.status === 'kicked' ? '已被顶' : '○';
+  $('dot-app1').textContent = a1.status === 'connected' ? '●' : a1.status === 'kicked' ? t('dotKicked') : '○';
+  $('dot-app2').textContent = a2.status === 'connected' ? '●' : a2.status === 'kicked' ? t('dotKicked') : '○';
 
   const online = active.status === 'connected';
   $('card-phone').className = `device-card ${online ? 'online' : active.status === 'kicked' ? 'kicked' : active.status === 'auth_failed' ? 'warn' : ''}`;
   const st = $('status-phone');
   st.className = online ? 'chip ok' : active.status === 'kicked' ? 'chip err' : 'chip';
-  st.textContent = online ? `${activePhoneKey === 'app1' ? '旧手机' : '新手机'}在线 ●` : active.status === 'kicked' ? '已被挤下线' : '未登录';
+  st.textContent = online
+    ? (activePhoneKey === 'app1' ? t('phoneStatusOldOnline') : t('phoneStatusNewOnline'))
+    : active.status === 'kicked'
+      ? t('phoneStatusKicked')
+      : t('phoneStatusSignedOut');
 
   const banner = $('banner-phone');
-  banner.className = active.banner ? `alert-box ${active.status === 'auth_failed' ? 'warn' : ''}` : 'alert-box hidden';
-  banner.textContent = active.banner;
+  const bannerText = renderBannerText(active.banner);
+  banner.className = bannerText ? `alert-box ${active.status === 'auth_failed' ? 'warn' : ''}` : 'alert-box hidden';
+  banner.textContent = bannerText;
 
   const feed = $('feed-phone');
-  feed.innerHTML = renderFeedHTML(active.messages, online ? '等待消息… 可以在下方直接打字回复好友' : '当前手机未登录，点击下方按钮登录');
+  feed.innerHTML = renderFeedHTML(active.messages, online ? t('phoneEmptyOnline') : t('phoneEmptyOffline'));
   feed.scrollTop = feed.scrollHeight;
 
   const input = $<HTMLInputElement>('input-phone');
   input.disabled = !online;
-  input.placeholder = online ? '用手机回复 Bob（电脑和网页会同步看到）…' : '当前手机未登录';
+  input.placeholder = online ? t('phoneInputOnline') : t('phoneInputOffline');
   ($<HTMLButtonElement>('send-phone')).disabled = !online;
 
   const otherKey = activePhoneKey === 'app1' ? 'app2' : 'app1';
   $('btn-phone-connect').classList.toggle('hidden', online);
-  $('btn-phone-connect').textContent = active.status === 'kicked' ? '重新上线（顶掉另一台）' : '上线（同步历史）';
+  $('btn-phone-connect').textContent = active.status === 'kicked' ? t('btnPhoneReconnectKick') : t('btnPhoneConnect');
   $('btn-phone-offline').classList.toggle('hidden', !online);
-  $('btn-phone-switch').textContent = otherKey === 'app2' ? '换新手机顶号' : '换旧手机反踢';
+  $('btn-phone-switch').textContent = otherKey === 'app2' ? t('btnPhoneSwitchNew') : t('btnPhoneSwitchOld');
   $('btn-phone-reissue').classList.toggle('hidden', !active.info.revoked);
 }
 
 function syncPcCard(): void {
   const pc = terminals.get('pc1');
-  if (!pc) return;
+  if (!pc) {
+    $('status-pc').textContent = t('statusConnecting');
+    $('feed-pc').innerHTML = `<div class="empty-hint">${esc(t('pcEmptyOnline'))}</div>`;
+    $<HTMLInputElement>('input-pc').placeholder = t('pcInputOnline');
+    return;
+  }
   const online = pc.status === 'connected';
   $('card-pc').className = `device-card ${online ? 'online' : pc.status === 'kicked' ? 'kicked' : pc.status === 'auth_failed' ? 'warn' : ''}`;
   const st = $('status-pc');
   st.className = online ? 'chip ok' : pc.info.revoked ? 'chip err' : 'chip';
-  st.textContent = online ? '在线 ●' : pc.info.revoked ? '已取消授权' : '离线';
+  st.textContent = online ? t('pcStatusOnline') : pc.info.revoked ? t('pcStatusRevoked') : t('pcStatusOffline');
 
   const banner = $('banner-pc');
-  banner.className = pc.banner ? `alert-box ${pc.status === 'auth_failed' ? 'warn' : ''}` : 'alert-box hidden';
-  banner.textContent = pc.banner;
+  const bannerText = renderBannerText(pc.banner);
+  banner.className = bannerText ? `alert-box ${pc.status === 'auth_failed' ? 'warn' : ''}` : 'alert-box hidden';
+  banner.textContent = bannerText;
 
   const feed = $('feed-pc');
-  feed.innerHTML = renderFeedHTML(pc.messages, online ? '等待消息… 可以在下方直接打字回复好友' : '电脑端已离线');
+  feed.innerHTML = renderFeedHTML(pc.messages, online ? t('pcEmptyOnline') : t('pcEmptyOffline'));
   feed.scrollTop = feed.scrollHeight;
 
   const input = $<HTMLInputElement>('input-pc');
   input.disabled = !online;
-  input.placeholder = online ? '用电脑回复 Bob（手机和网页会同步看到）…' : '电脑端离线，点击下方按钮重新上线';
+  input.placeholder = online ? t('pcInputOnline') : t('pcInputOffline');
   ($<HTMLButtonElement>('send-pc')).disabled = !online;
 
   $('btn-pc-connect').classList.toggle('hidden', online);
-  $('btn-pc-connect').textContent = pc.info.revoked ? '试试直接重连（会被拒）' : '重新上线（同步历史）';
+  $('btn-pc-connect').textContent = pc.info.revoked ? t('btnPcTryReconnect') : t('btnReconnectSync');
   $('btn-pc-offline').classList.toggle('hidden', !online);
   $('btn-pc-revoke').classList.toggle('hidden', !online);
   $('btn-pc-reissue').classList.toggle('hidden', !pc.info.revoked);
@@ -391,9 +566,14 @@ function syncWebCard(): void {
   const w1 = terminals.get('web1');
   const w2 = terminals.get('web2');
   const active = terminals.get(activeWebKey);
-  if (!w1 || !w2 || !active) return;
+  if (!w1 || !w2 || !active) {
+    $('status-web').textContent = t('statusConnecting');
+    $('feed-web').innerHTML = `<div class="empty-hint">${esc(t('webEmptyOnline'))}</div>`;
+    $<HTMLInputElement>('input-web').placeholder = t('webInputOnline', { num: activeWebKey === 'web1' ? '1' : '2' });
+    return;
+  }
 
-  const onlineCount = [w1, w2].filter((t) => t.status === 'connected').length;
+  const onlineCount = [w1, w2].filter((term) => term.status === 'connected').length;
   $('tab-web1').className = `tab-btn ${activeWebKey === 'web1' ? 'active' : ''}`;
   $('tab-web2').className = `tab-btn ${activeWebKey === 'web2' ? 'active' : ''}`;
   $('dot-web1').textContent = w1.status === 'connected' ? '●' : '○';
@@ -404,19 +584,26 @@ function syncWebCard(): void {
   $('card-web').className = `device-card ${online ? 'online' : active.status === 'kicked' ? 'kicked' : active.status === 'auth_failed' ? 'warn' : ''}`;
   const st = $('status-web');
   st.className = onlineCount > 0 ? 'chip blue' : 'chip';
-  st.textContent = onlineCount > 0 ? `${onlineCount} 个标签同时在线` : '全部离线';
+  st.textContent = onlineCount === 1
+    ? t('webStatusOneOnline')
+    : onlineCount > 1
+      ? t('webStatusMultiOnline', { count: onlineCount })
+      : t('statusAllOffline');
 
   const banner = $('banner-web');
-  banner.className = active.banner ? `alert-box ${active.status === 'auth_failed' ? 'warn' : ''}` : 'alert-box hidden';
-  banner.textContent = active.banner;
+  const bannerText = renderBannerText(active.banner);
+  banner.className = bannerText ? `alert-box ${active.status === 'auth_failed' ? 'warn' : ''}` : 'alert-box hidden';
+  banner.textContent = bannerText;
 
   const feed = $('feed-web');
-  feed.innerHTML = renderFeedHTML(active.messages, online ? '等待消息… 两个标签页都会同步收到' : '当前标签已断开，可直接点「重新上线」');
+  feed.innerHTML = renderFeedHTML(active.messages, online ? t('webEmptyOnline') : t('webEmptyOffline'));
   feed.scrollTop = feed.scrollHeight;
 
   const input = $<HTMLInputElement>('input-web');
   input.disabled = !online;
-  input.placeholder = online ? `用网页标签 ${activeWebKey === 'web1' ? '1' : '2'} 回复 Bob…` : '当前标签离线，点击「重新上线」自动补齐历史';
+  input.placeholder = online
+    ? t('webInputOnline', { num: activeWebKey === 'web1' ? '1' : '2' })
+    : t('webInputOffline');
   ($<HTMLButtonElement>('send-web')).disabled = !online;
 
   $('btn-web-connect').classList.toggle('hidden', online);
@@ -426,13 +613,19 @@ function syncWebCard(): void {
 }
 
 function syncUI(): void {
-  const connected = [...terminals.values()].filter((t) => t.status === 'connected').length;
+  const connected = [...terminals.values()].filter((term) => term.status === 'connected').length;
   $('top-online').className = connected > 0 ? 'chip ok' : 'chip';
-  $('top-online').textContent = busy ? '准备中…' : connected > 0 ? `${connected} 台设备在线` : '全部离线';
+  $('top-online').textContent = busy
+    ? t('statusPreparing')
+    : connected === 1
+      ? t('statusOnlineOne')
+      : connected > 1
+        ? t('statusOnlineMany', { count: connected })
+        : t('statusAllOffline');
   $('top-ban').classList.toggle('hidden', sendBan !== 1);
   ($<HTMLButtonElement>('btn-restart')).disabled = busy;
 
-  $('unread-badge').textContent = `未读 ${unreadCount}`;
+  $('unread-badge').textContent = t('unreadBadge', { count: unreadCount });
   $('unread-badge').classList.toggle('has', unreadCount > 0);
   ($<HTMLButtonElement>('btn-clear-unread')).disabled = unreadCount === 0;
   ($<HTMLButtonElement>('btn-peer-send')).disabled = peerStatus !== 'connected';
@@ -441,13 +634,15 @@ function syncUI(): void {
   $('q-phone-kick').classList.toggle('done', done.kickPhone);
   $('q-revoke-pc').classList.toggle('done', done.revokePc);
   $('q-ban').classList.toggle('done', done.ban);
-  $('q-ban').textContent = sendBan === 1 ? '④ 解除禁言（恢复发言）' : '④ 临时禁言我（禁发但能收）';
+  $('q-ban').textContent = sendBan === 1 ? t('qBanDisable') : t('qBanEnable');
 
   if (session) {
     $('dev-uid').textContent = `UID: ${session.aliceUid}`;
     $('dev-ban-ver').textContent = `send_ban_version: ${sendBanVersion}`;
   }
 
+  renderNarrator();
+  renderError();
   syncPhoneCard();
   syncPcCard();
   syncWebCard();
@@ -456,13 +651,21 @@ function syncUI(): void {
 }
 
 async function apiFetch<T>(path: string, opts: { method?: string; body?: unknown; auth?: boolean } = {}): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+  const headers: Record<string, string> = {
+    ...demoLangHeaders(),
+  };
+  let payload = opts.body;
+  if (payload !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      payload = { ...(payload as Record<string, unknown>), lang: getDemoLocale() };
+    }
+  }
   if (opts.auth && session) headers.Authorization = `Bearer ${session.sessionToken}`;
   const res = await fetch(`${backendBase}${path}`, {
     method: opts.method || 'GET',
     headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    body: payload !== undefined ? JSON.stringify(payload) : undefined,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -477,7 +680,7 @@ async function refreshServerStatus(): Promise<void> {
       unreadCount: number;
       sendBan: number;
       sendBanVersion: string;
-      devices: Array<{ key: string; revoked: boolean }>;
+      devices: Array<{ key: string; label?: string; revoked: boolean }>;
     }>(`/multidevicedemo/api/sessions/${session.sessionId}/status`, { auth: true });
     onlineRoutes = st.online || [];
     unreadCount = st.unreadCount || 0;
@@ -485,7 +688,10 @@ async function refreshServerStatus(): Promise<void> {
     sendBanVersion = st.sendBanVersion || '0';
     for (const d of st.devices || []) {
       const term = terminals.get(d.key);
-      if (term) term.info.revoked = d.revoked;
+      if (term) {
+        term.info.revoked = d.revoked;
+        if (d.label) term.info.label = d.label;
+      }
     }
     syncUI();
   } catch {}
@@ -518,9 +724,9 @@ function disconnectTerminal(key: string): void {
     term.client = null;
   }
   term.status = 'disconnected';
-  term.banner = '已模拟断网离线。现在让好友或其他设备发条消息，再点「重新上线」就能看到自动补齐离线历史消息。';
-  setNarrator('warn', `🌙 「${term.info.label}」已离线。趁它离线让好友或其他设备发几条消息，再点它下方的「重新上线（同步历史）」试试看！`);
-  addLog('info', `[${term.info.label}] 主动断开连接（模拟离线）`);
+  term.banner = { kind: 'offline' };
+  setNarrator('warn', () => t('narratorOffline', { device: deviceLabel(term.info.key, term.info.label) }));
+  addLog('info', () => t('logManualOffline', { device: deviceLabel(term.info.key, term.info.label) }));
   window.setTimeout(() => void refreshServerStatus(), 250);
   syncUI();
 }
@@ -541,14 +747,14 @@ async function syncTerminalHistory(term: TerminalState): Promise<number> {
         clientMsgNo: m.clientMsgNo,
         messageSeq: m.messageSeq,
         kind: isSelf ? 'echo' : 'peer',
-        sender: isSelf ? '我（历史记录）' : '好友 Bob',
+        senderKind: isSelf ? 'self_history' : 'peer',
         content: m.content,
-        meta: '上线自动补齐',
+        metaKind: 'history_sync',
       });
       if (inserted) added += 1;
     }
     if (added > 0) {
-      addLog('ok', `[${term.info.label}] 上线同步 /channel/messagesync，自动补齐 ${added} 条历史消息`);
+      addLog('ok', () => t('logHistorySynced', { device: deviceLabel(term.info.key, term.info.label), count: added }));
     }
     return added;
   } catch {
@@ -564,7 +770,7 @@ async function connectTerminal(key: string): Promise<void> {
     term.client.close();
     term.client = null;
   }
-  term.banner = '';
+  term.banner = null;
   const client = new DeviceWSClient({
     wsUrl: session.wsUrl,
     uid: session.aliceUid,
@@ -573,7 +779,7 @@ async function connectTerminal(key: string): Promise<void> {
     deviceFlag: term.info.deviceFlag,
     onStatus: (status, detail) => {
       term.status = status;
-      if (detail && !term.banner) term.banner = detail;
+      if (detail && !term.banner) term.banner = { kind: 'raw', text: detail };
       syncUI();
     },
     onRecv: (frame: RecvFrame) => {
@@ -585,27 +791,33 @@ async function connectTerminal(key: string): Promise<void> {
         clientMsgNo: frame.clientMsgNo,
         messageSeq: frame.messageSeq,
         kind: isSelfEcho ? 'echo' : 'peer',
-        sender: isSelfEcho ? '我（其他设备发送）' : '好友 Bob',
+        senderKind: isSelfEcho ? 'self_echo' : 'peer',
         content: text,
-        meta: isSelfEcho ? '已多端同步' : '实时收到',
+        metaKind: isSelfEcho ? 'self_echo' : 'realtime',
       });
       done.sync = true;
-      addLog('info', `[${term.info.label}] 收到${isSelfEcho ? '他端回显' : ' Bob 消息'} (seq=${frame.messageSeq})`);
+      addLog('info', () => (
+        isSelfEcho
+          ? t('logRecvEcho', { device: deviceLabel(term.info.key, term.info.label), seq: frame.messageSeq })
+          : t('logRecvPeer', { device: deviceLabel(term.info.key, term.info.label), seq: frame.messageSeq })
+      ));
       void refreshServerStatus();
       syncUI();
     },
     onDisconnect: (frame: DisconnectFrame) => {
       const isConflict = frame.reasonCode === 12 && frame.reason === 'presence_conflict';
       if (isConflict) {
-        term.banner = '你的账号刚刚在另一台手机登录，这台手机已被自动挤下线。';
+        term.banner = { kind: 'conflict' };
         done.kickPhone = true;
-        setNarrator('warn', '⚡ 手机顶号成功！因为同一账号只允许登录一台手机，旧手机已被立刻挤下线；电脑和网页端完全不受影响。');
+        setNarrator('warn', () => t('narratorPhoneKick'));
       } else {
-        term.banner = term.info.revoked
-          ? '这台设备的授权已被远程取消并强制下线。直接点重连会被拒绝，必须先「重新授权」。'
-          : '这台设备已被临时踢下线，但登录凭证仍然有效——直接点「重新连接」即可恢复。';
+        term.banner = term.info.revoked ? { kind: 'revoked' } : { kind: 'kicked_session' };
       }
-      addLog('kick', `[${term.info.label}] 收到 DISCONNECT (code=${frame.reasonCode}, reason="${frame.reason || '-'}")`);
+      addLog('kick', () => t('logDisconnect', {
+        device: deviceLabel(term.info.key, term.info.label),
+        code: frame.reasonCode,
+        reason: frame.reason || '-',
+      }));
       window.setTimeout(() => void refreshServerStatus(), 300);
       syncUI();
     },
@@ -616,26 +828,32 @@ async function connectTerminal(key: string): Promise<void> {
   const willKickOtherPhone = Boolean(otherPhoneKey && terminals.get(otherPhoneKey)?.status === 'connected');
   const res = await client.connect();
   if (res.ok) {
-    addLog('ok', `[${term.info.label}] 连接成功 (${flagLabel(term.info.deviceFlag)})`);
+    addLog('ok', () => t('logConnected', {
+      device: deviceLabel(term.info.key, term.info.label),
+      flag: flagLabel(term.info.deviceFlag),
+    }));
     const caughtUp = await syncTerminalHistory(term);
     if (!busy) {
       if (willKickOtherPhone) {
         setNarrator(
           'warn',
           caughtUp > 0
-            ? `⚡ 手机顶号成功！旧手机已被挤下线，${term.info.label} 已自动拉取并补齐 ${caughtUp} 条历史消息；电脑和网页端不受影响。`
-            : '⚡ 手机顶号成功！因为同一账号只允许登录一台手机，旧手机已被立刻挤下线；电脑和网页端完全不受影响。',
+            ? () => t('narratorPhoneKickCaughtUp', { device: deviceLabel(term.info.key, term.info.label), count: caughtUp })
+            : () => t('narratorPhoneKick'),
         );
       } else if (caughtUp > 0) {
-        setNarrator('ok', `✅ ${term.info.label} 上线成功！已自动从服务器拉取并补齐 ${caughtUp} 条离线历史消息。`);
+        setNarrator('ok', () => t('narratorReconnectCaughtUp', { device: deviceLabel(term.info.key, term.info.label), count: caughtUp }));
       } else {
-        setNarrator('ok', `✅ ${term.info.label} 已重新上线，当前消息已是最新。`);
+        setNarrator('ok', () => t('narratorReconnectUpToDate', { device: deviceLabel(term.info.key, term.info.label) }));
       }
     }
   } else {
-    term.banner = '登录被服务器拒绝（授权已取消）！请点击下方「重新授权」后再登录。';
-    setNarrator('err', `🔒 ${term.info.label} 尝试重连被服务器拒绝！这说明旧设备的登录凭证已彻底失效，点击「重新授权」即可恢复。`);
-    addLog('warn', `[${term.info.label}] CONNECT 鉴权被拒：${res.errorMessage || 'ReasonAuthFail'}`);
+    term.banner = { kind: 'auth_rejected' };
+    setNarrator('err', () => t('narratorAuthRejected', { device: deviceLabel(term.info.key, term.info.label) }));
+    addLog('warn', () => t('logConnectRejected', {
+      device: deviceLabel(term.info.key, term.info.label),
+      detail: res.errorMessage || 'ReasonAuthFail',
+    }));
   }
   window.setTimeout(() => void refreshServerStatus(), 250);
   syncUI();
@@ -657,27 +875,33 @@ async function sendFromTerminal(key: string, inputEl: HTMLInputElement): Promise
         clientMsgNo: ack.clientMsgNo,
         messageSeq: ack.messageSeq || 0,
         kind: 'own',
-        sender: '我（本机发送）',
+        senderKind: 'self_own',
         content: text,
-        meta: '已同步到其他设备',
+        metaKind: 'own_synced',
       });
       done.sync = true;
-      setNarrator('ok', `✅ 你在「${term.info.label}」发了一条消息，好友收到的同时，你其他在线的设备也已实时同步显示。`);
-      addLog('ok', `[${term.info.label}] 发送成功 (seq=${ack.messageSeq})`);
+      setNarrator('ok', () => t('narratorSentOwn', { device: deviceLabel(term.info.key, term.info.label) }));
+      addLog('ok', () => t('logSendOk', { device: deviceLabel(term.info.key, term.info.label), seq: ack.messageSeq || 0 }));
     } else {
       pushMessage(term, {
         id: `fail-${ack.clientMsgNo}`,
         clientMsgNo: ack.clientMsgNo,
         messageSeq: Number.MAX_SAFE_INTEGER,
         kind: 'failed',
-        sender: ack.reasonCode === 25 ? '发送失败 · 账号已被禁言' : `发送失败 (${ack.reasonText})`,
+        senderKind: ack.reasonCode === 25 ? 'failed_banned' : 'failed_other',
         content: text,
-        meta: `错误码 ${ack.reasonCode}`,
+        metaKind: 'error_code',
+        reasonCode: ack.reasonCode,
+        reasonText: ack.reasonText,
       });
       if (ack.reasonCode === 25) {
-        setNarrator('err', '🔇 发送被拦截：当前账号处于全局禁言状态，但你依然可以正常接收好友发来的消息。');
+        setNarrator('err', () => t('narratorSendBanned'));
       }
-      addLog('kick', `[${term.info.label}] 发送被拒：code=${ack.reasonCode} (${reasonName(ack.reasonCode)})`);
+      addLog('kick', () => t('logSendRejected', {
+        device: deviceLabel(term.info.key, term.info.label),
+        code: ack.reasonCode,
+        reason: reasonName(ack.reasonCode),
+      }));
     }
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err));
@@ -696,8 +920,8 @@ async function sendFromPeer(overrideText?: string): Promise<void> {
     const ack = await peerClient.send(session.aliceUid, 1, text);
     if (ack.accepted) {
       done.sync = true;
-      setNarrator('ok', '💬 好友发来了消息！请看下方：你在线的手机、电脑、网页双标签全部同时收到，且上方红点自动 +1（点「标为已读」即可全端清零）。');
-      addLog('ok', `[好友 Bob] 发送消息 (seq=${ack.messageSeq})`);
+      setNarrator('ok', () => t('narratorPeerSent'));
+      addLog('ok', () => t('logPeerSent', { peer: t('peerName'), seq: ack.messageSeq || 0 }));
       window.setTimeout(() => void refreshServerStatus(), 250);
     }
   } catch (err) {
@@ -710,8 +934,8 @@ async function clearUnread(): Promise<void> {
   if (!session) return;
   try {
     await apiFetch(`/multidevicedemo/api/sessions/${session.sessionId}/clear-unread`, { method: 'POST', body: {}, auth: true });
-    setNarrator('ok', '✅ 已标为已读！服务端未读计数已清零，所有设备同步消除红点。');
-    addLog('ok', 'POST /conversations/clearUnread -> 未读已清零');
+    setNarrator('ok', () => t('narratorClearedUnread'));
+    addLog('ok', () => t('logClearUnread'));
     await refreshServerStatus();
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err));
@@ -722,11 +946,11 @@ function getCustomReason(): { reasonCode: number; reason: string } {
   const code = Number(($<HTMLInputElement>('input-reason-code')).value);
   return {
     reasonCode: Number.isInteger(code) && code >= 0 && code <= 255 ? code : 130,
-    reason: ($<HTMLInputElement>('input-reason-text')).value.trim() || '安全中心检测到异常登录',
+    reason: ($<HTMLInputElement>('input-reason-text')).value.trim() || t('defaultReasonText'),
   };
 }
 
-async function kickSession(sessionId: string, label: string): Promise<void> {
+async function kickSession(sessionId: string, labelOrKey: string, deviceKey?: string): Promise<void> {
   if (!session) return;
   const { reasonCode, reason } = getCustomReason();
   try {
@@ -735,8 +959,10 @@ async function kickSession(sessionId: string, label: string): Promise<void> {
       auth: true,
       body: { mode: 'session', sessionId, reasonCode, reason },
     });
-    setNarrator('warn', `⏳ 已下发单会话踢出指令给「${label}」（约 2 秒断开）。因为保留了登录凭证，断开后直接点「重新连接」即可恢复。`);
-    addLog('kick', `POST /user/device_quit (session_id=${sessionId}, code=${reasonCode})`);
+    setNarrator('warn', () => t('narratorKickSession', {
+      label: deviceKey ? deviceLabel(deviceKey, labelOrKey) : labelOrKey,
+    }));
+    addLog('kick', () => t('logKickSession', { sessionId, code: reasonCode }));
     window.setTimeout(() => void refreshServerStatus(), 2500);
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err));
@@ -755,8 +981,8 @@ async function revokeDevice(deviceKey: string): Promise<void> {
     });
     if (term) term.info.revoked = true;
     if (deviceKey === 'pc1') done.revokePc = true;
-    setNarrator('err', `🔒 已远程取消「${term?.info.label}」的授权（约 2 秒踢下线）。断开后点「试试直接重连」会被拒绝，必须先「重新授权」！`);
-    addLog('kick', `POST /user/device_quit (device_id=${term?.info.deviceId}, code=${reasonCode})`);
+    setNarrator('err', () => t('narratorRevokeDevice', { device: deviceLabel(deviceKey, term?.info.label) }));
+    addLog('kick', () => t('logRevokeDevice', { deviceId: term?.info.deviceId || deviceKey, code: reasonCode }));
     window.setTimeout(() => void refreshServerStatus(), 2500);
     syncUI();
   } catch (err) {
@@ -774,8 +1000,8 @@ async function kickAllDevices(): Promise<void> {
       body: { mode: 'all', reasonCode, reason },
     });
     for (const term of terminals.values()) term.info.revoked = true;
-    setNarrator('err', '🚨 已模拟修改密码全端强退：手机、电脑、网页全部设备的授权都已清空（约 2 秒全部断开）。');
-    addLog('kick', 'POST /user/device_quit (device_flag=-1)');
+    setNarrator('err', () => t('narratorKickAll'));
+    addLog('kick', () => t('logKickAll'));
     window.setTimeout(() => void refreshServerStatus(), 2500);
     syncUI();
   } catch (err) {
@@ -795,18 +1021,22 @@ async function reissueDevice(deviceKey: string): Promise<void> {
         const term = terminals.get(updated.key);
         if (term) {
           term.info.token = updated.token;
+          term.info.label = updated.label;
           term.info.revoked = false;
-          term.banner = '';
+          term.banner = null;
         }
       }
-      setNarrator('ok', '✅ 已恢复全部设备的登录授权，现在可以重新登录任意设备。');
+      setNarrator('ok', () => t('narratorReissueAll'));
     } else if (res.device) {
       const term = terminals.get(res.device.key);
       if (term) {
         term.info.token = res.device.token;
+        term.info.label = res.device.label;
         term.info.revoked = false;
-        term.banner = '';
-        setNarrator('ok', `✅ 已为「${term.info.label}」重新授权，现在点击「重新登录」即可恢复正常。`);
+        term.banner = null;
+        const key = term.info.key;
+        const fallback = term.info.label;
+        setNarrator('ok', () => t('narratorReissueOne', { device: deviceLabel(key, fallback) }));
       }
     }
     await refreshServerStatus();
@@ -828,11 +1058,11 @@ async function toggleSendBan(): Promise<void> {
     done.ban = true;
     setNarrator(
       next === 1 ? 'err' : 'ok',
-      next === 1
-        ? '🔇 已开启全局禁言！现在你在手机、电脑或网页任意一端发消息都会被拦截，但好友发给你的消息依然能正常收到。'
-        : '🔊 已解除全局禁言！你的所有设备现在可以正常发消息了。',
+      () => (next === 1 ? t('narratorBanOn') : t('narratorBanOff')),
     );
-    addLog(next === 1 ? 'kick' : 'ok', `POST /user/send_ban -> send_ban=${sendBan} (v=${sendBanVersion})`);
+    const banSnapshot = sendBan;
+    const verSnapshot = sendBanVersion;
+    addLog(next === 1 ? 'kick' : 'ok', () => t('logSendBan', { ban: banSnapshot, ver: verSnapshot }));
     syncUI();
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err));
@@ -873,13 +1103,13 @@ async function startDemo(): Promise<void> {
   done.kickPhone = false;
   done.revokePc = false;
   done.ban = false;
-  setNarrator('', '正在为你的体验账号连接手机、电脑与网页端…');
+  setNarrator('', () => t('narratorBooting'));
   syncUI();
 
   try {
     session = await apiFetch<SessionBootstrap>('/multidevicedemo/api/sessions', { method: 'POST', body: {} });
     for (const info of session.devices) {
-      terminals.set(info.key, { info: { ...info }, status: 'disconnected', banner: '', client: null, messages: [] });
+      terminals.set(info.key, { info: { ...info }, status: 'disconnected', banner: null, client: null, messages: [] });
     }
 
     peerClient = new DeviceWSClient({
@@ -903,23 +1133,37 @@ async function startDemo(): Promise<void> {
       }
     }
     await refreshServerStatus();
-    setNarrator('', '👇 你的账号已在「手机」「电脑」「网页双标签」同时在线！点下面任意一个按钮，或在任意设备输入框直接聊天试试：');
+    setNarrator('', () => t('narratorReady'));
     statusTimer = window.setInterval(() => void refreshServerStatus(), 3000);
   } catch (err) {
-    setError(`启动失败：${err instanceof Error ? err.message : String(err)}`);
-    setNarrator('err', '连接演示服务失败，请点击右上角「重新开始」重试。');
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    setError(() => t('errorStartFailed', { message: rawMsg }));
+    setNarrator('err', () => t('narratorStartFailed'));
   } finally {
     busy = false;
     syncUI();
   }
 }
 
+// Re-render entire UI reactively on locale change without dropping WS connections or resetting session.
+onDemoLocaleChange(() => {
+  applyStaticTranslations();
+  syncUI();
+  if (session) {
+    void refreshServerStatus();
+  }
+});
+
+// Apply initial translations before starting.
+applyStaticTranslations();
+syncUI();
+
 // Bind static DOM listeners ONCE.
 $('btn-restart').onclick = () => void startDemo();
 $('peer-form').onsubmit = (ev) => { ev.preventDefault(); void sendFromPeer(); };
 $('btn-clear-unread').onclick = () => void clearUnread();
 
-$('q-sync').onclick = () => void sendFromPeer(`大家好，这是多端同步测试消息 (${nowTime()})`);
+$('q-sync').onclick = () => void sendFromPeer(t('quickSyncMsg', { time: formatClock() }));
 $('q-phone-kick').onclick = async () => {
   const nextPhone: 'app1' | 'app2' = terminals.get('app1')?.status === 'connected' ? 'app2' : 'app1';
   await connectTerminal(nextPhone);
@@ -956,7 +1200,7 @@ $('btn-web-offline').onclick = () => disconnectTerminal(activeWebKey);
 $('btn-web-kick-session').onclick = () => {
   const term = terminals.get(activeWebKey);
   const route = onlineRoutes.find((r) => r.device_id === term?.info.deviceId);
-  if (route) void kickSession(route.session_id, term?.info.label || activeWebKey);
+  if (route) void kickSession(route.session_id, term?.info.label || activeWebKey, activeWebKey);
 };
 $('btn-web-reissue').onclick = () => void reissueDevice(activeWebKey);
 

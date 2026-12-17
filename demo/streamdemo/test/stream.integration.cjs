@@ -59,7 +59,7 @@ dir = "${evidence}/logs"
         page.setDefaultTimeout(30000); page.on('pageerror', error => errors.push(error.message));
         let syncCount=0, onlineSync=0;
         page.on('request',request=>{if(request.url().includes('/channel/messagesync'))syncCount++});
-        await page.goto(base + '/streamdemo/');
+        await page.goto(base + '/streamdemo/?lang=zh-CN');
         await page.getByRole('button',{name:'创建演示账号并连接',exact:true}).click();
         await page.getByTestId('connection').getByText('在线', {exact:true}).waitFor();
         await page.locator('#settings > summary').click();

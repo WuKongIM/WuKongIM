@@ -1,7 +1,15 @@
-/// <reference types="vite/client" />
 import '../../shared/home.css';
 import './style.css';
 import { demoHomeURL } from '../../shared/home';
+import {
+  bindLanguageSwitcher,
+  demoLangHeaders,
+  getDemoLocale,
+  initDemoLocale,
+  onDemoLocaleChange,
+  renderLanguageSwitcherHTML,
+} from '../../shared/i18n';
+import { t, type SwarmI18nKey } from './i18n';
 import {
   AgentRoutingWire,
   BrowserSwarmWS,
@@ -72,13 +80,18 @@ function defaultBackendOrigin(): string {
   return 'http://127.0.0.1:5181';
 }
 
+type ErrorBannerState =
+  | { key: SwarmI18nKey; params?: Record<string, string | number> }
+  | { raw: string }
+  | null;
+
 const appEl = document.getElementById('app')!;
 let backendOrigin = defaultBackendOrigin();
 let session: SessionInfo | null = null;
 let wsClient: BrowserSwarmWS | null = null;
 let sse: EventSource | null = null;
 let wsStatus: 'idle' | 'connecting' | 'connected' | 'disconnected' = 'idle';
-let errorBanner = '';
+let errorBanner: ErrorBannerState = null;
 
 let policy = { max_consecutive_agent_turns: 4, max_hop_depth: 6 };
 let members: MemberRow[] = [];
@@ -98,9 +111,38 @@ function esc(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+function errorBannerText(): string {
+  if (!errorBanner) return '';
+  if ('raw' in errorBanner) return errorBanner.raw;
+  return t(errorBanner.key, errorBanner.params);
+}
+
+function memberDisplayLabel(key: string, fallback: string): string {
+  switch (key) {
+    case 'human': return t('memberHuman');
+    case 'coord': return t('memberCoord');
+    case 'coder': return t('memberCoder');
+    case 'reviewer': return t('memberReviewer');
+    case 'audit': return t('memberAudit');
+    default: return fallback;
+  }
+}
+
+function memberRoleDesc(key: string): string {
+  switch (key) {
+    case 'human': return t('roleDescHuman');
+    case 'coord': return t('roleDescCoord');
+    case 'coder': return t('roleDescCoder');
+    case 'reviewer': return t('roleDescReviewer');
+    case 'audit': return t('roleDescAudit');
+    default: return '';
+  }
+}
+
 function senderLabel(uid: string): string {
   if (!session) return uid;
-  return session.labels[uid] || uid;
+  const key = shortKey(uid);
+  return memberDisplayLabel(key, session.labels[uid] || uid);
 }
 
 function shortKey(uid: string): string {
@@ -112,13 +154,17 @@ function shortKey(uid: string): string {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(backendOrigin + path, init);
+  const headers = new Headers(init?.headers);
+  for (const [k, v] of Object.entries(demoLangHeaders())) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
+  const res = await fetch(backendOrigin + path, { ...init, headers });
   const text = await res.text();
   let json: unknown = null;
   try { json = text ? JSON.parse(text) : null; } catch {}
   if (!res.ok) {
     const errObj = json as { error?: string } | null;
-    throw new Error(errObj?.error || `HTTP ${res.status}`);
+    throw new Error(errObj?.error || t('errHttpStatus', { status: res.status }));
   }
   return json as T;
 }
@@ -140,19 +186,19 @@ async function refreshState(): Promise<void> {
     threadSummaries = new Map((state.thread_summaries || []).map((s) => [s.root_message_id, s]));
     render();
   } catch (err) {
-    errorBanner = err instanceof Error ? err.message : String(err);
+    errorBanner = { raw: err instanceof Error ? err.message : String(err) };
     render();
   }
 }
 
 async function startDemo(): Promise<void> {
-  errorBanner = '';
+  errorBanner = null;
   stopSession();
   try {
     const info = await apiFetch<SessionInfo>('/swarmdemo/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify({ lang: getDemoLocale() }),
     });
     session = info;
     mainMessages = [];
@@ -174,7 +220,9 @@ async function startDemo(): Promise<void> {
     });
     await wsClient.connect();
 
-    sse = new EventSource(`${backendOrigin}/swarmdemo/api/sessions/${encodeURIComponent(info.session_id)}/telemetry`);
+    sse = new EventSource(
+      `${backendOrigin}/swarmdemo/api/sessions/${encodeURIComponent(info.session_id)}/telemetry?lang=${encodeURIComponent(getDemoLocale())}`,
+    );
     sse.addEventListener('snapshot', (ev) => {
       try {
         const snap = JSON.parse((ev as MessageEvent).data);
@@ -193,7 +241,10 @@ async function startDemo(): Promise<void> {
 
     await refreshState();
   } catch (err) {
-    errorBanner = `启动 Swarm 演示失败：${err instanceof Error ? err.message : String(err)}`;
+    errorBanner = {
+      key: 'errStartFailed',
+      params: { detail: err instanceof Error ? err.message : String(err) },
+    };
     render();
   }
 }
@@ -203,7 +254,10 @@ function stopSession(): void {
   if (wsClient) { wsClient.close(); wsClient = null; }
   if (session) {
     const sid = session.session_id;
-    void fetch(`${backendOrigin}/swarmdemo/api/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' }).catch(() => {});
+    void fetch(`${backendOrigin}/swarmdemo/api/sessions/${encodeURIComponent(sid)}`, {
+      method: 'DELETE',
+      headers: demoLangHeaders(),
+    }).catch(() => {});
   }
   session = null;
   wsStatus = 'idle';
@@ -303,7 +357,7 @@ async function sendMainMessage(overrideText?: string, overrideRouting?: AgentRou
   if (!session || !wsClient) return;
   const text = (overrideText ?? draftMain).trim();
   if (!text) return;
-  errorBanner = '';
+  errorBanner = null;
 
   let routing = overrideRouting;
   if (!routing && (selectedTargets.size > 0 || wakeAllFlag)) {
@@ -322,7 +376,10 @@ async function sendMainMessage(overrideText?: string, overrideRouting?: AgentRou
       agentRouting: routing,
     });
     if (!ack.accepted) {
-      errorBanner = `发送被拒绝：reasonCode=${ack.reasonCode} (${ack.reasonText})`;
+      errorBanner = {
+        key: 'errSendRejected',
+        params: { code: ack.reasonCode, reason: ack.reasonText },
+      };
     } else {
       if (overrideText === undefined) draftMain = '';
       upsertTimeline(mainMessages, {
@@ -340,7 +397,7 @@ async function sendMainMessage(overrideText?: string, overrideRouting?: AgentRou
     }
     render();
   } catch (err) {
-    errorBanner = err instanceof Error ? err.message : String(err);
+    errorBanner = { raw: err instanceof Error ? err.message : String(err) };
     render();
   }
 }
@@ -435,7 +492,7 @@ async function sendThreadMessage(overrideText?: string): Promise<void> {
     threadMessages.set(threadId, list);
     void refreshState();
   } else {
-    errorBanner = `Thread 发送被拒绝：reasonCode=${ack.reasonCode}`;
+    errorBanner = { key: 'errThreadSendRejected', params: { code: ack.reasonCode } };
   }
   render();
 }
@@ -456,7 +513,7 @@ async function toggleMemberAttr(m: MemberRow, field: 'wake_mode' | 'read_only'):
     });
     await refreshState();
   } catch (err) {
-    errorBanner = err instanceof Error ? err.message : String(err);
+    errorBanner = { raw: err instanceof Error ? err.message : String(err) };
     render();
   }
 }
@@ -476,7 +533,7 @@ async function savePolicy(maxTurns: number, maxHop: number): Promise<void> {
     });
     await refreshState();
   } catch (err) {
-    errorBanner = err instanceof Error ? err.message : String(err);
+    errorBanner = { raw: err instanceof Error ? err.message : String(err) };
     render();
   }
 }
@@ -487,11 +544,11 @@ async function testReadOnly(): Promise<void> {
     await apiFetch(`/swarmdemo/api/sessions/${encodeURIComponent(session.session_id)}/test-readonly`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify({ lang: getDemoLocale() }),
     });
     await refreshState();
   } catch (err) {
-    errorBanner = err instanceof Error ? err.message : String(err);
+    errorBanner = { raw: err instanceof Error ? err.message : String(err) };
     render();
   }
 }
@@ -507,9 +564,9 @@ function renderMessageCard(m: TimelineMsg, allowThreadButton: boolean): string {
         <span class="msg-sender">${esc(senderLabel(m.fromUid))}</span>
         <span class="msg-seq">#${m.messageSeq || '…'}</span>
       </div>
-      <div class="msg-body">${esc(m.text || (m.streaming ? '正在流式生成…' : ''))}</div>
+      <div class="msg-body">${esc(m.text || (m.streaming ? t('msgStreamingPlaceholder') : ''))}</div>
       <div class="routing-row">
-        ${m.streaming ? '<span class="pill stream">stream.delta 生成中</span>' : ''}
+        ${m.streaming ? `<span class="pill stream">${esc(t('pillStreaming'))}</span>` : ''}
         ${wakeNames ? `<span class="pill wake">wake_uids: ${esc(wakeNames)}</span>` : ''}
         ${ar?.wakeAll ? '<span class="pill wake">wake_all: true</span>' : ''}
         ${typeof ar?.hopDepth === 'number' ? `<span class="pill hop">hopDepth: ${ar.hopDepth}</span>` : ''}
@@ -518,7 +575,7 @@ function renderMessageCard(m: TimelineMsg, allowThreadButton: boolean): string {
       ${allowThreadButton && m.messageId ? `
         <div class="msg-footer">
           <button class="btn" data-open-thread="${esc(m.messageId)}">
-            🧵 Thread${sum ? ` (${sum.reply_count} 条回复)` : ' 子话题深挖'}
+            🧵 ${esc(sum ? t('threadReplies', { count: sum.reply_count }) : t('threadOpen'))}
           </button>
         </div>
       ` : ''}
@@ -526,73 +583,88 @@ function renderMessageCard(m: TimelineMsg, allowThreadButton: boolean): string {
   `;
 }
 
+function statusText(): string {
+  if (wsStatus === 'connected') return `● ${t('statusConnected', { channelId: session?.channel_id || '' })}`;
+  if (wsStatus === 'connecting') return `○ ${t('statusConnecting')}`;
+  if (wsStatus === 'disconnected') return `○ ${t('statusDisconnected')}`;
+  return `○ ${t('statusIdle')}`;
+}
+
 function render(): void {
   const homeHref = demoHomeURL(import.meta.env.DEV);
   const activeThreadId = session && activeThreadRootId ? encodeThreadChannelId(session.channel_id, activeThreadRootId) : null;
   const activeThreadMsgs = activeThreadId ? (threadMessages.get(activeThreadId) || []) : [];
+  const errMsg = errorBannerText();
 
   appEl.innerHTML = `
     <div class="swarm-shell">
       <header class="topbar">
         <div class="topbar-left">
-          <a class="demo-home-link" data-demo-home href="${esc(homeHref)}">← 返回首页</a>
-          <span class="brand-pill"><span class="brand-badge">W</span>Multi-Agent Swarm · channel_type=12</span>
+          <a class="demo-home-link" data-demo-home href="${esc(homeHref)}">← ${esc(t('backToHome'))}</a>
+          ${renderLanguageSwitcherHTML('swarm-lang-select')}
+          <span class="brand-pill"><span class="brand-badge">W</span>${esc(t('brandTitle'))}</span>
           <span class="status-chip ${wsStatus === 'connected' ? 'ok' : wsStatus === 'disconnected' ? 'err' : ''}">
-            ${wsStatus === 'connected' ? `● 已连接 ${esc(session?.channel_id || '')}` : wsStatus === 'connecting' ? '○ 正在建立真实 WS…' : '○ 未启动演示'}
+            ${esc(statusText())}
           </span>
         </div>
         <div class="topbar-right">
           <div class="backend-bar">
-            <span>后端</span>
-            <input id="backend-input" value="${esc(backendOrigin)}" aria-label="Swarm 后端地址" />
+            <span>${esc(t('backendLabel'))}</span>
+            <input id="backend-input" value="${esc(backendOrigin)}" aria-label="${esc(t('backendAria'))}" />
           </div>
-          <button class="btn btn-primary" id="btn-start">${session ? '新建演示群' : '开始演示'}</button>
+          <button class="btn btn-primary" id="btn-start">${esc(session ? t('btnNewGroup') : t('btnStartDemo'))}</button>
         </div>
       </header>
 
       <div class="workspace ${activeThreadRootId ? 'with-thread' : ''}">
         <section class="main-stage">
           <div class="scenario-bar">
-            <span class="scenario-label">一键演练：</span>
-            <button class="btn" id="sc-handoff" ${!session ? 'disabled' : ''}>🚀 选择性唤醒 + 流式终态交接</button>
-            <button class="btn" id="sc-direct-rev" ${!session ? 'disabled' : ''}>🎯 仅唤醒 Reviewer（Coder 静默）</button>
-            <button class="btn btn-danger" id="sc-loop" ${!session ? 'disabled' : ''}>🔥 反死循环熔断 (reason=31)</button>
-            <button class="btn" id="sc-readonly" ${!session ? 'disabled' : ''}>🛡️ 测试 Auditor 只读拦截</button>
+            <span class="scenario-label">${esc(t('scenarioLabel'))}</span>
+            <button class="btn" id="sc-handoff" ${!session ? 'disabled' : ''}>🚀 ${esc(t('scHandoff'))}</button>
+            <button class="btn" id="sc-direct-rev" ${!session ? 'disabled' : ''}>🎯 ${esc(t('scDirectRev'))}</button>
+            <button class="btn btn-danger" id="sc-loop" ${!session ? 'disabled' : ''}>🔥 ${esc(t('scLoop'))}</button>
+            <button class="btn" id="sc-readonly" ${!session ? 'disabled' : ''}>🛡️ ${esc(t('scReadonly'))}</button>
           </div>
 
-          ${errorBanner ? `<div class="loop-banner"><span>${esc(errorBanner)}</span><button class="btn" id="btn-clear-err">关闭</button></div>` : ''}
+          ${errMsg ? `<div class="loop-banner"><span>${esc(errMsg)}</span><button class="btn" id="btn-clear-err">${esc(t('btnClose'))}</button></div>` : ''}
           ${loopFrozen ? `
             <div class="loop-banner">
-              <span>⛔ <strong>Chain Guard 已熔断（reasonCode=31）</strong>：${esc(loopFrozen.rejectedBy)} 发送被内核同步拦截，所有 Agent 续聊已冻结。</span>
-              <button class="btn btn-primary" id="btn-human-reset">人类发言一键重置循环</button>
+              <span>⛔ <strong>${esc(t('loopFrozenTitle'))}</strong>${esc(t('loopFrozenDesc', { agent: loopFrozen.rejectedBy }))}</span>
+              <button class="btn btn-primary" id="btn-human-reset">${esc(t('btnHumanReset'))}</button>
             </div>
           ` : ''}
 
           <div class="timeline" id="main-timeline">
             ${!session ? `
               <div class="empty-state">
-                <h2>Multi-Agent 群聊协作基础设施</h2>
-                <p>点击「开始演示」，后端将自动在 WuKongIM 中创建 <code>channel_type=12</code>（AgentGroup），通过 4 条真实 JSON-RPC WebSocket 连接调度官、工程师、安全评审与只读审计官。</p>
-                <button class="btn btn-primary" id="btn-start-hero">开始 Multi-Agent 演示</button>
+                <h2>${esc(t('heroTitle'))}</h2>
+                <p>${esc(t('heroDescPrefix'))}<code>channel_type=12</code>${esc(t('heroDescSuffix'))}</p>
+                <div class="guide-badges">
+                  <span class="pill wake">${esc(t('guideCoordBadge'))}</span>
+                  <span class="pill stream">${esc(t('guideCoderBadge'))}</span>
+                  <span class="pill hop">${esc(t('guideReviewerBadge'))}</span>
+                  <span class="pill ro">${esc(t('guideAuditBadge'))}</span>
+                </div>
+                <button class="btn btn-primary" id="btn-start-hero">${esc(t('btnStartHero'))}</button>
               </div>
             ` : mainMessages.length === 0 ? `
               <div class="empty-state">
-                <h2>群组 <code>${esc(session.channel_id)}</code> 已就绪</h2>
-                <p>试试上方「一键演练」，或直接输入任务发送消息。右侧面板可实时观察每个 Agent 的真实 WS 唤醒计数与正交属性。</p>
+                <h2>${esc(t('readyTitlePrefix'))}<code>${esc(session.channel_id)}</code>${esc(t('readyTitleSuffix'))}</h2>
+                <p>${esc(t('readyDesc'))}</p>
               </div>
             ` : mainMessages.map((m) => renderMessageCard(m, true)).join('')}
           </div>
 
           <form class="composer" id="main-composer">
             <div class="target-row">
-              <span>显式 agentRouting：</span>
+              <span>${esc(t('explicitRoutingLabel'))}</span>
               <button type="button" class="chip-toggle ${session && selectedTargets.has(session.uids.coder) ? 'active' : ''}" data-target="coder">@coder</button>
               <button type="button" class="chip-toggle ${session && selectedTargets.has(session.uids.reviewer) ? 'active' : ''}" data-target="reviewer">@reviewer</button>
               <button type="button" class="chip-toggle ${wakeAllFlag ? 'active' : ''}" id="toggle-wake-all">wake_all</button>
             </div>
             <div class="composer-row">
-              <input id="main-input" placeholder="输入任务，例如：排查订单接口 503 并给出修复方案…" value="${esc(draftMain)}" ${!session ? 'disabled' : ''} />
-              <button class="btn btn-primary" type="submit" ${!session ? 'disabled' : ''}>发送</button>
+              <input id="main-input" placeholder="${esc(t('mainInputPlaceholder'))}" aria-label="${esc(t('mainInputAria'))}" value="${esc(draftMain)}" ${!session ? 'disabled' : ''} />
+              <button class="btn btn-primary" type="submit" ${!session ? 'disabled' : ''}>${esc(t('btnSend'))}</button>
             </div>
           </form>
         </section>
@@ -601,17 +673,17 @@ function render(): void {
           <aside class="thread-pane">
             <div class="thread-header">
               <span>🧵 Thread t1/12/${esc(activeThreadRootId)}</span>
-              <button class="btn" id="btn-close-thread">关闭</button>
+              <button class="btn" id="btn-close-thread">${esc(t('btnClose'))}</button>
             </div>
             <div class="timeline" id="thread-timeline">
               ${activeThreadMsgs.length === 0
-                ? '<div class="empty-state"><p>在该子话题中发言将定向唤醒 Coder → Reviewer，主群 Coordinator 保持静默且反循环计数独立隔离。</p></div>'
+                ? `<div class="empty-state"><p>${esc(t('threadEmptyDesc'))}</p></div>`
                 : activeThreadMsgs.map((m) => renderMessageCard(m, false)).join('')}
             </div>
             <form class="composer" id="thread-composer">
               <div class="composer-row">
-                <input id="thread-input" placeholder="在 Thread 中深挖细节（自动唤醒 Coder）…" value="${esc(draftThread)}" />
-                <button class="btn btn-primary" type="submit">回复</button>
+                <input id="thread-input" placeholder="${esc(t('threadInputPlaceholder'))}" aria-label="${esc(t('threadInputAria'))}" value="${esc(draftThread)}" />
+                <button class="btn btn-primary" type="submit">${esc(t('btnReply'))}</button>
               </div>
             </form>
           </aside>
@@ -619,34 +691,40 @@ function render(): void {
 
         <aside class="inspector-pane">
           <div class="panel-card">
-            <h3>成员正交属性与真实唤醒计数 <span>${members.length}/1024</span></h3>
-            ${members.length === 0 ? '<p style="font-size:12px;color:var(--muted);margin:0;">启动演示后显示实时成员快照。</p>' : members.map((m) => `
+            <h3><span>${esc(t('panelMembersTitle'))}</span><span>${members.length}/1024</span></h3>
+            ${members.length === 0 ? `<p class="panel-empty">${esc(t('panelMembersEmpty'))}</p>` : members.map((m) => {
+              const roleDesc = memberRoleDesc(m.key);
+              return `
               <div class="roster-item">
                 <div class="roster-top">
-                  <span>${esc(m.label)}</span>
-                  <span class="pill ${m.telemetry?.connected ? 'wake' : ''}">${m.telemetry?.connected ? 'WS 在线' : '离线'}</span>
+                  <span>${esc(memberDisplayLabel(m.key, m.label))}</span>
+                  <span class="pill ${m.telemetry?.connected ? 'wake' : ''}">${esc(m.telemetry?.connected ? t('wsOnline') : t('wsOffline'))}</span>
                 </div>
+                ${roleDesc ? `<div class="roster-role-desc">${esc(roleDesc)}</div>` : ''}
                 <div class="roster-meta">
                   <span class="pill">actor:${esc(m.actor_kind)}</span>
                   <span class="pill wake">wake:${esc(m.wake_mode)}</span>
-                  ${m.read_only ? '<span class="pill ro">read_only</span>' : '<span class="pill">writable</span>'}
+                  ${m.read_only
+                    ? `<span class="pill ro">${esc(t('attrReadOnly'))}</span>`
+                    : `<span class="pill">${esc(t('attrWritable'))}</span>`}
                   <span class="pill">v${m.attr_version}</span>
                 </div>
                 <div class="roster-actions">
-                  <span>WS 唤醒: <strong>${m.telemetry?.recvCount ?? 0}</strong> · 流事件: <strong>${m.telemetry?.streamEventCount ?? 0}</strong></span>
+                  <span>${esc(t('metricWsWake'))}: <strong>${m.telemetry?.recvCount ?? 0}</strong> · ${esc(t('metricStreamEvents'))}: <strong>${m.telemetry?.streamEventCount ?? 0}</strong></span>
                   ${m.key !== 'human' ? `
-                    <span>
-                      <button class="btn" style="padding:2px 6px;font-size:11px;" data-toggle-wake="${esc(m.uid)}">切 wake</button>
-                      <button class="btn" style="padding:2px 6px;font-size:11px;" data-toggle-ro="${esc(m.uid)}">切只读</button>
+                    <span class="roster-btn-group">
+                      <button class="btn btn-compact" data-toggle-wake="${esc(m.uid)}">${esc(t('btnToggleWake'))}</button>
+                      <button class="btn btn-compact" data-toggle-ro="${esc(m.uid)}">${esc(t('btnToggleRo'))}</button>
                     </span>
                   ` : ''}
                 </div>
               </div>
-            `).join('')}
+            `;
+            }).join('')}
           </div>
 
           <div class="panel-card">
-            <h3>反死循环策略 (Chain Guard)</h3>
+            <h3><span>${esc(t('panelPolicyTitle'))}</span></h3>
             <div class="policy-row">
               <label>max_consecutive_agent_turns
                 <input id="pol-turns" type="number" min="1" max="64" value="${policy.max_consecutive_agent_turns}" ${!session ? 'disabled' : ''} />
@@ -655,15 +733,15 @@ function render(): void {
                 <input id="pol-hop" type="number" min="1" max="64" value="${policy.max_hop_depth}" ${!session ? 'disabled' : ''} />
               </label>
             </div>
-            <button class="btn" id="btn-save-policy" ${!session ? 'disabled' : ''}>保存策略（立即生效）</button>
+            <button class="btn" id="btn-save-policy" ${!session ? 'disabled' : ''}>${esc(t('btnSavePolicy'))}</button>
           </div>
 
           <div class="panel-card">
-            <h3>Auditor 实时审计 & 拦截记录 <span>${auditLog.length}</span></h3>
+            <h3><span>${esc(t('panelAuditTitle'))}</span><span>${auditLog.length}</span></h3>
             <div class="audit-list">
               ${auditLog.slice().reverse().map((a) => `
                 <div class="audit-row ${esc(a.kind)}">${esc(a.text)}</div>
-              `).join('') || '<div class="audit-row">尚无事件</div>'}
+              `).join('') || `<div class="audit-row">${esc(t('auditEmpty'))}</div>`}
             </div>
           </div>
         </aside>
@@ -675,6 +753,8 @@ function render(): void {
 }
 
 function bindEvents(): void {
+  bindLanguageSwitcher(appEl);
+
   const backendInput = document.getElementById('backend-input') as HTMLInputElement | null;
   backendInput?.addEventListener('change', () => {
     backendOrigin = backendInput.value.trim().replace(/\/+$/, '') || defaultBackendOrigin();
@@ -682,19 +762,19 @@ function bindEvents(): void {
 
   document.getElementById('btn-start')?.addEventListener('click', () => { void startDemo(); });
   document.getElementById('btn-start-hero')?.addEventListener('click', () => { void startDemo(); });
-  document.getElementById('btn-clear-err')?.addEventListener('click', () => { errorBanner = ''; render(); });
+  document.getElementById('btn-clear-err')?.addEventListener('click', () => { errorBanner = null; render(); });
   document.getElementById('btn-human-reset')?.addEventListener('click', () => {
-    void sendMainMessage('收到，停止互评，按当前修复方案执行并关闭循环。');
+    void sendMainMessage(t('promptHumanReset'));
   });
 
   document.getElementById('sc-handoff')?.addEventListener('click', () => {
-    void sendMainMessage('排查订单接口偶发 503 并给出修复方案，完成后请安全评审。');
+    void sendMainMessage(t('promptHandoff'));
   });
   document.getElementById('sc-direct-rev')?.addEventListener('click', () => {
-    void sendMainMessage('@reviewer 请单独检查最新鉴权中间件，不需要唤醒工程师。');
+    void sendMainMessage(t('promptDirectRev'));
   });
   document.getElementById('sc-loop')?.addEventListener('click', () => {
-    void sendMainMessage('#loop 启动反循环熔断演练');
+    void sendMainMessage(t('promptLoop'));
   });
   document.getElementById('sc-readonly')?.addEventListener('click', () => {
     void testReadOnly();
@@ -759,6 +839,14 @@ function bindEvents(): void {
     void savePolicy(turns, hop);
   });
 }
+
+initDemoLocale();
+document.title = t('pageTitle');
+onDemoLocaleChange(() => {
+  document.title = t('pageTitle');
+  render();
+  if (session) void refreshState();
+});
 
 window.addEventListener('beforeunload', () => stopSession());
 render();

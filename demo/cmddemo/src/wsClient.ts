@@ -1,3 +1,5 @@
+import { t } from './i18n';
+
 export interface RecvFrame {
   messageId: string;
   messageSeq: number;
@@ -67,7 +69,7 @@ export class CmdWSClient {
       this.ws = ws;
       const timer = window.setTimeout(() => {
         ws.close();
-        reject(new Error('WebSocket 连接超时'));
+        reject(new Error(t('wsErrTimeout')));
       }, 6000);
       ws.onopen = () => {
         window.clearTimeout(timer);
@@ -75,12 +77,12 @@ export class CmdWSClient {
       };
       ws.onerror = () => {
         window.clearTimeout(timer);
-        reject(new Error('WebSocket 连接失败'));
+        reject(new Error(t('wsErrFailed')));
       };
       ws.onmessage = (ev) => this.handleMessage(String(ev.data));
       ws.onclose = () => {
         this.opts.onStatus('disconnected');
-        this.failPending(new Error('WebSocket 已断开'));
+        this.failPending(new Error(t('wsErrDisconnected')));
         if (this.pingTimer !== null) {
           window.clearInterval(this.pingTimer);
           this.pingTimer = null;
@@ -97,7 +99,7 @@ export class CmdWSClient {
     });
     if (rep.error) {
       const err = rep.error as { code?: number; message?: string };
-      throw new Error(`鉴权失败 (${err.code}): ${err.message || 'unknown'}`);
+      throw new Error(t('wsErrAuth', { code: err.code ?? '', message: err.message || 'unknown' }));
     }
     this.opts.onStatus('connected');
     this.pingTimer = window.setInterval(() => {
@@ -113,7 +115,7 @@ export class CmdWSClient {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
-    this.failPending(new Error('连接关闭'));
+    this.failPending(new Error(t('wsErrClosed')));
     if (this.ws) {
       try { this.ws.close(); } catch {}
       this.ws = null;
@@ -122,13 +124,13 @@ export class CmdWSClient {
 
   private call(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error('WebSocket 未连接'));
+      return Promise.reject(new Error(t('wsErrNotConnected')));
     }
     const id = `cmd-${++this.seq}`;
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`${method} 请求超时`));
+        reject(new Error(t('wsErrMethodTimeout', { method })));
       }, 10000);
       this.pending.set(id, {
         resolve: (v) => { window.clearTimeout(timer); resolve(v); },

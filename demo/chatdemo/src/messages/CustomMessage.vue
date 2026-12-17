@@ -34,10 +34,19 @@ const order = computed(() => props.message.content)
 </template>
 
 <style scoped>
+.order {
+    min-width: 0;
+    max-width: 100%;
+}
 
 .orderNo {
-   display: flex;
-   font-size: 12px;
+    display: flex;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+.orderImg {
+    flex-shrink: 0;
 }
 
 .orderImg img{
@@ -54,17 +63,21 @@ const order = computed(() => props.message.content)
 }
 
 .orderMiddleRight {
-    margin-left: 4px;
+    min-width: 0;
+    flex: 1;
+    margin-left: 8px;
 }
 
 .orderPriceBox {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
-    gap: 12px;
+    gap: 4px 12px;
 }
 
 .orderTitle {
     font-size: 14px;
+    overflow-wrap: break-word;
 }
 
 .orderPrice {

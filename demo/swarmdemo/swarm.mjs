@@ -1,4 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import {
+  memberLabelsForLocale,
+  normalizeLocale,
+  renderAuditEntryText,
+  t,
+} from './i18n.mjs';
 
 const MAX_SESSIONS = 8;
 const IDLE_TTL_MS = 60 * 60 * 1000;
@@ -279,7 +285,7 @@ export class SwarmManager {
     return json;
   }
 
-  async createSession() {
+  async createSession({ lang: rawLang } = {}) {
     this.#gcIdle();
     if (this.sessions.size >= MAX_SESSIONS) {
       const oldest = [...this.sessions.values()].sort((a, b) => a.lastActiveAt - b.lastActiveAt)[0];
@@ -289,21 +295,23 @@ export class SwarmManager {
       }
     }
 
+    const lang = normalizeLocale(rawLang) || 'en';
+    const roleLabels = memberLabelsForLocale(lang);
     const short = randomUUID().replace(/-/g, '').slice(0, 8);
     const sessionId = `sw-${short}`;
     const channelId = `swarm-${short}`;
     const prefix = `sw_${short}`;
     const members = [
-      { key: 'human', uid: `${prefix}_human`, label: '人类负责人 (You)', role: 'human', actor_kind: 'human', wake_mode: 'always', read_only: false },
-      { key: 'coord', uid: `${prefix}_coord`, label: 'Coordinator (调度官)', role: 'coordinator', actor_kind: 'agent', wake_mode: 'always', read_only: false },
-      { key: 'coder', uid: `${prefix}_coder`, label: 'Coder (诊断工程师)', role: 'agent', actor_kind: 'agent', wake_mode: 'targeted', read_only: false },
-      { key: 'reviewer', uid: `${prefix}_reviewer`, label: 'Reviewer (安全评审)', role: 'agent', actor_kind: 'agent', wake_mode: 'targeted', read_only: false },
-      { key: 'audit', uid: `${prefix}_audit`, label: 'Auditor (只读合规)', role: '', actor_kind: 'agent', wake_mode: 'always', read_only: true },
+      { key: 'human', uid: `${prefix}_human`, label: roleLabels.human, role: 'human', actor_kind: 'human', wake_mode: 'always', read_only: false },
+      { key: 'coord', uid: `${prefix}_coord`, label: roleLabels.coord, role: 'coordinator', actor_kind: 'agent', wake_mode: 'always', read_only: false },
+      { key: 'coder', uid: `${prefix}_coder`, label: roleLabels.coder, role: 'agent', actor_kind: 'agent', wake_mode: 'targeted', read_only: false },
+      { key: 'reviewer', uid: `${prefix}_reviewer`, label: roleLabels.reviewer, role: 'agent', actor_kind: 'agent', wake_mode: 'targeted', read_only: false },
+      { key: 'audit', uid: `${prefix}_audit`, label: roleLabels.audit, role: '', actor_kind: 'agent', wake_mode: 'always', read_only: true },
     ];
 
     const route = await this.#api('GET', `/route?uid=${encodeURIComponent(members[0].uid)}`);
     const wsUrl = this.#normalizeWSUrl(route?.ws_addr || route?.wss_addr);
-    if (!wsUrl) throw new Error('WuKongIM /route returned no ws_addr');
+    if (!wsUrl) throw new Error(t(lang, 'err_route_no_ws'));
 
     const tokens = {};
     for (const m of members) {
@@ -334,6 +342,7 @@ export class SwarmManager {
 
     const session = {
       id: sessionId,
+      lang,
       channelId,
       channelType: CHANNEL_TYPE_AGENT_GROUP,
       wsUrl,
@@ -389,7 +398,7 @@ export class SwarmManager {
     }
 
     this.sessions.set(sessionId, session);
-    this.#pushAudit(session, 'system', `已创建 AgentGroup (${channelId})，4 个 Agent 已通过真实 JSON-RPC WebSocket 上线`);
+    this.#pushAudit(session, 'system', 'audit_session_created', { channelId });
     return {
       session_id: session.id,
       channel_id: session.channelId,
@@ -402,10 +411,31 @@ export class SwarmManager {
     };
   }
 
-  getSession(sessionId) {
+  setSessionLang(sessionId, rawLang) {
+    const next = normalizeLocale(rawLang);
+    if (!next) return false;
+    const s = this.sessions.get(sessionId);
+    if (!s || s.closed || s.lang === next) return false;
+    s.lang = next;
+    const roleLabels = memberLabelsForLocale(next);
+    for (const [key, uid] of Object.entries(s.uids)) {
+      const nextLabel = roleLabels[key] || s.labels[uid];
+      s.labels[uid] = nextLabel;
+      if (s.telemetry[uid]) s.telemetry[uid].label = nextLabel;
+    }
+    for (const entry of s.auditLog) {
+      if (entry.i18nKey) {
+        entry.text = renderAuditEntryText(next, entry.i18nKey, entry.i18nParams);
+      }
+    }
+    this.#broadcastTelemetry(s);
+    return true;
+  }
+
+  getSession(sessionId, lang = 'en') {
     const s = this.sessions.get(sessionId);
     if (!s || s.closed) {
-      const err = new Error('session not found');
+      const err = new Error(t(lang, 'err_session_not_found'));
       err.status = 404;
       throw err;
     }
@@ -421,11 +451,11 @@ export class SwarmManager {
     return true;
   }
 
-  attachTelemetrySSE(sessionId, res) {
-    const s = this.getSession(sessionId);
+  attachTelemetrySSE(sessionId, res, lang = 'en') {
+    const s = this.getSession(sessionId, lang);
     if (s.sseClients.size >= 16) {
       res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'too many telemetry streams for this session' }));
+      res.end(JSON.stringify({ error: t(s.lang, 'err_too_many_streams') }));
       return;
     }
     res.writeHead(200, {
@@ -445,8 +475,8 @@ export class SwarmManager {
     });
   }
 
-  async getState(sessionId) {
-    const s = this.getSession(sessionId);
+  async getState(sessionId, lang = 'en') {
+    const s = this.getSession(sessionId, lang);
     const membersResp = await this.#api(
       'GET',
       `/channel/members?channel_id=${encodeURIComponent(s.channelId)}&channel_type=${CHANNEL_TYPE_AGENT_GROUP}&limit=64`,
@@ -476,37 +506,41 @@ export class SwarmManager {
         telemetry: s.telemetry[m.uid] || null,
       })),
       loop_frozen: s.loopFrozen,
-      audit_log: s.auditLog.slice(-40),
+      audit_log: this.#serializeAuditLog(s),
       thread_summaries: summaries,
     };
   }
 
-  async updateMemberAttributes(sessionId, updates) {
-    const s = this.getSession(sessionId);
+  async updateMemberAttributes(sessionId, updates, lang = 'en') {
+    const s = this.getSession(sessionId, lang);
     const res = await this.#api('POST', '/channel/member_attributes', {
       channel_id: s.channelId,
       channel_type: CHANNEL_TYPE_AGENT_GROUP,
       updates,
     });
-    this.#pushAudit(s, 'policy', `原地更新成员属性：${updates.map((u) => `${s.keysByUid[u.uid] || u.uid}`).join(', ')}`);
+    const membersText = updates.map((u) => `${s.keysByUid[u.uid] || u.uid}`).join(', ');
+    this.#pushAudit(s, 'policy', 'audit_member_attrs_updated', { members: membersText });
     this.#broadcastTelemetry(s);
     return res;
   }
 
-  async updatePolicy(sessionId, policy) {
-    const s = this.getSession(sessionId);
+  async updatePolicy(sessionId, policy, lang = 'en') {
+    const s = this.getSession(sessionId, lang);
     const res = await this.#api('POST', '/channel/info', {
       channel_id: s.channelId,
       channel_type: CHANNEL_TYPE_AGENT_GROUP,
       agent_group_policy: policy,
     });
-    this.#pushAudit(s, 'policy', `更新反循环策略：max_turns=${policy.max_consecutive_agent_turns}, max_hop=${policy.max_hop_depth}`);
+    this.#pushAudit(s, 'policy', 'audit_policy_updated', {
+      maxTurns: policy.max_consecutive_agent_turns,
+      maxHop: policy.max_hop_depth,
+    });
     this.#broadcastTelemetry(s);
     return res;
   }
 
-  async syncMessages(sessionId, { channelId, channelType, limit = 50 }) {
-    const s = this.getSession(sessionId);
+  async syncMessages(sessionId, { channelId, channelType, limit = 50 }, lang = 'en') {
+    const s = this.getSession(sessionId, lang);
     const targetId = channelId ? String(channelId).trim() : s.channelId;
     const targetType = Number(channelType || CHANNEL_TYPE_AGENT_GROUP);
     const expectedEncodedParent = Buffer.from(s.channelId, 'utf8').toString('base64url');
@@ -516,7 +550,7 @@ export class SwarmManager {
       targetId.startsWith('t1/12/') &&
       targetId.endsWith(`/${expectedEncodedParent}`);
     if (!isMainRoom && !isOwnThread) {
-      const err = new Error('sync channel must match this session AgentGroup or one of its derived threads');
+      const err = new Error(t(s.lang, 'err_sync_channel_mismatch'));
       err.status = 400;
       throw err;
     }
@@ -531,19 +565,24 @@ export class SwarmManager {
     });
   }
 
-  async testReadOnlySend(sessionId) {
-    const s = this.getSession(sessionId);
+  async testReadOnlySend(sessionId, lang = 'en') {
+    const s = this.getSession(sessionId, lang);
     const auditClient = s.agents.get('audit');
-    if (!auditClient) throw new Error('audit agent not connected');
+    if (!auditClient) throw new Error(t(s.lang, 'err_audit_not_connected'));
     const ack = await auditClient.send({
       channelId: s.channelId,
       channelType: CHANNEL_TYPE_AGENT_GROUP,
-      payload: { type: 1, content: '尝试以只读身份发信（应被内核拦截）' },
+      payload: { type: 1, content: t(s.lang, 'msg_readonly_probe') },
     });
     this.#pushAudit(
       s,
       ack.accepted ? 'warn' : 'guard',
-      `Auditor(read_only=true) 尝试发信 → reasonCode=${ack.reasonCode} (${ack.reasonCode === REASON_NOT_ALLOW_SEND ? '内核已拦截 NotAllowSend' : ack.reasonText})`,
+      'audit_readonly_test',
+      {
+        reasonCode: ack.reasonCode,
+        detail: ack.reasonText,
+        useReasonNotAllowSend: ack.reasonCode === REASON_NOT_ALLOW_SEND,
+      },
     );
     this.#broadcastTelemetry(s);
     return ack;
@@ -556,11 +595,21 @@ export class SwarmManager {
     return `ws://${trimmed}`;
   }
 
+  #serializeAuditLog(s) {
+    return s.auditLog.slice(-40).map((entry) => ({
+      id: entry.id,
+      ts: entry.ts,
+      kind: entry.kind,
+      text: entry.text,
+      ...(entry.meta ? { meta: entry.meta } : {}),
+    }));
+  }
+
   #telemetrySnapshot(s) {
     return {
       telemetry: Object.values(s.telemetry),
       loop_frozen: s.loopFrozen,
-      audit_log: s.auditLog.slice(-40),
+      audit_log: this.#serializeAuditLog(s),
       thread_roots: [...s.threadRoots],
     };
   }
@@ -579,12 +628,15 @@ export class SwarmManager {
     } catch {}
   }
 
-  #pushAudit(s, kind, text, meta = null) {
+  #pushAudit(s, kind, i18nKey, i18nParams = null, meta = null) {
+    const text = renderAuditEntryText(s.lang, i18nKey, i18nParams);
     s.auditLog.push({
       id: randomUUID().slice(0, 8),
       ts: Date.now(),
       kind,
       text,
+      i18nKey,
+      i18nParams,
       ...(meta ? { meta } : {}),
     });
     if (s.auditLog.length > 80) {
@@ -627,18 +679,32 @@ export class SwarmManager {
     // Main-room human durable message clears loopFrozen indicator (Threads have independent Chain Guards).
     if (!isThread && p.fromUid === session.humanUid && session.loopFrozen) {
       session.loopFrozen = null;
-      this.#pushAudit(session, 'reset', `人类消息到达 (seq=${p.messageSeq})，内核反循环计数已归零，群组恢复协作`);
+      this.#pushAudit(session, 'reset', 'audit_human_reset', { seq: p.messageSeq });
     }
+
+    const scopeKey = isThread ? 'scope_thread' : 'scope_main';
 
     if (key === 'audit') {
       const hop = p.agentRouting && typeof p.agentRouting.hopDepth === 'number' ? p.agentRouting.hopDepth : 0;
-      const wake = p.agentRouting?.wakeUids?.map((u) => session.keysByUid[u] || u).join(', ') || (p.agentRouting?.wakeAll ? 'ALL' : '默认');
-      this.#pushAudit(session, 'audit', `Auditor 观察到 ${fromKey} 在 ${isThread ? 'Thread' : '主群'} 发言 (hop=${hop}, wake=[${wake}])`);
+      const wakeList = p.agentRouting?.wakeUids?.map((u) => session.keysByUid[u] || u).join(', ');
+      const wakeExplicit = wakeList || (p.agentRouting?.wakeAll ? 'ALL' : '');
+      this.#pushAudit(session, 'audit', 'audit_observed_msg', {
+        fromKey,
+        scopeKey,
+        hop,
+        wake: wakeExplicit,
+        useWakeDefault: !wakeExplicit,
+      });
       this.#broadcastTelemetry(session);
       return;
     }
 
-    this.#pushAudit(session, 'wake', `${key} 收到真实 WS 唤醒 (from=${fromKey}, ${isThread ? 'Thread' : '主群'}, hop=${t.lastHopDepth})`);
+    this.#pushAudit(session, 'wake', 'audit_agent_woken', {
+      agentKey: key,
+      fromKey,
+      scopeKey,
+      hop: t.lastHopDepth,
+    });
     this.#broadcastTelemetry(session);
 
     // Ignore self-sent messages or empty stream base messages.
@@ -647,7 +713,10 @@ export class SwarmManager {
     const runTurn = (label, promise) => {
       void promise.catch((err) => {
         if (!session.closed) {
-          this.#pushAudit(session, 'warn', `${label} 异步处理失败：${err?.message || err}`);
+          this.#pushAudit(session, 'warn', 'audit_turn_failed', {
+            agentKey: label,
+            detail: err?.message || String(err),
+          });
           this.#broadcastTelemetry(session);
         }
       });
@@ -683,17 +752,21 @@ export class SwarmManager {
     if (data?.agent_routing?.trace_id) t.lastTraceId = data.agent_routing.trace_id;
 
     if (key === 'audit' && eventType === 'stream.finish') {
-      this.#pushAudit(session, 'audit', `Auditor 观察到流式终态 stream.finish (clientMsgNo=${data?.client_msg_no || ''})`);
+      this.#pushAudit(session, 'audit', 'audit_observed_stream_finish', {
+        clientMsgNo: data?.client_msg_no || '',
+      });
     }
     if (key !== 'audit' && eventType === 'stream.finish') {
-      this.#pushAudit(session, 'handoff', `${key} 收到延迟流式交接 stream.finish（此前 stream.delta 全程静默）`);
+      this.#pushAudit(session, 'handoff', 'audit_stream_handoff', { agentKey: key });
     }
     this.#broadcastTelemetry(session);
 
     if (key === 'reviewer' && eventType === 'stream.finish' && data?.from_uid !== uid) {
       void this.#handleReviewerAfterStreamFinish(session, data).catch((err) => {
         if (!session.closed) {
-          this.#pushAudit(session, 'warn', `reviewer stream.finish 异步处理失败：${err?.message || err}`);
+          this.#pushAudit(session, 'warn', 'audit_reviewer_stream_failed', {
+            detail: err?.message || String(err),
+          });
           this.#broadcastTelemetry(session);
         }
       });
@@ -713,11 +786,18 @@ export class SwarmManager {
     const causationMsgId = String(p.messageId || '');
 
     // Scenario 3: Anti-loop drill.
-    if (text.includes('#loop') || text.includes('反循环') || text.includes('死循环')) {
+    if (
+      text.includes('#loop') ||
+      text.includes('反循环') ||
+      text.includes('死循环') ||
+      text.includes('反迴圈') ||
+      text.includes('防迴圈') ||
+      text.includes('無窮迴圈')
+    ) {
       const ack = await coord.send({
         channelId: session.channelId,
         channelType: CHANNEL_TYPE_AGENT_GROUP,
-        payload: { type: 1, content: '[调度官] 启动反循环压力演练：委派 Coder 与 Reviewer 交替互评，直至触发内核 Chain Guard 熔断。' },
+        payload: { type: 1, content: t(session.lang, 'msg_coord_loop') },
         agentRouting: {
           wakeUids: [session.uids.coder],
           traceId: `tr-loop-${randomUUID().slice(0, 6)}`,
@@ -733,7 +813,7 @@ export class SwarmManager {
       const ack = await coord.send({
         channelId: session.channelId,
         channelType: CHANNEL_TYPE_AGENT_GROUP,
-        payload: { type: 1, content: '[调度官] 收到安全评审请求，仅定向唤醒 Reviewer（Coder 保持静默不消耗上下文）。' },
+        payload: { type: 1, content: t(session.lang, 'msg_coord_direct_reviewer') },
         agentRouting: {
           wakeUids: [session.uids.reviewer],
           traceId,
@@ -750,7 +830,7 @@ export class SwarmManager {
       channelType: CHANNEL_TYPE_AGENT_GROUP,
       payload: {
         type: 1,
-        content: `[调度官] 已拆解任务「${text.slice(0, 40)}」→ 定向唤醒 Coder 流式分析并生成补丁，完成后通过 stream.finish 交接给 Reviewer。`,
+        content: t(session.lang, 'msg_coord_handoff', { task: text.slice(0, 40) }),
       },
       agentRouting: {
         wakeUids: [session.uids.coder],
@@ -778,7 +858,7 @@ export class SwarmManager {
         channelType: CHANNEL_TYPE_THREAD,
         payload: {
           type: 1,
-          content: `[Coder·Thread] 已在子话题定位细节：针对「${text.slice(0, 36)}」，建议在 Slot 写批次中先校验版本号再提交。请 Reviewer 复核。`,
+          content: t(session.lang, 'msg_coder_thread', { task: text.slice(0, 36) }),
         },
         agentRouting: {
           wakeUids: [session.uids.reviewer],
@@ -791,12 +871,18 @@ export class SwarmManager {
     }
 
     // Anti-loop drill ping-pong.
-    if (traceId.startsWith('tr-loop') || text.includes('反循环') || text.includes('#loop')) {
+    if (
+      traceId.startsWith('tr-loop') ||
+      text.includes('#loop') ||
+      text.includes('反循环') ||
+      text.includes('反迴圈') ||
+      text.includes('防迴圈')
+    ) {
       const hop = (p.agentRouting?.hopDepth || 0) + 1;
       const ack = await coder.send({
         channelId: session.channelId,
         channelType: CHANNEL_TYPE_AGENT_GROUP,
-        payload: { type: 1, content: `[Coder·循环演练 #${hop}] 已调整方案，请 Reviewer 再次复审…` },
+        payload: { type: 1, content: t(session.lang, 'msg_coder_loop', { hop }) },
         agentRouting: {
           wakeUids: [session.uids.reviewer],
           traceId,
@@ -807,7 +893,7 @@ export class SwarmManager {
       return;
     }
 
-    // Stream handoff: send stream base (setting=2) -> 4x stream.delta (reviewer silent!) -> stream.finish(wake_uids=[reviewer]).
+    // Stream handoff: send stream base (setting=2) -> 3x stream.delta (reviewer silent!) -> stream.finish(wake_uids=[reviewer]).
     const clientMsgNo = `sw-stream-${randomUUID().slice(0, 10)}`;
     const baseResp = await this.#api('POST', '/message/send', {
       from_uid: session.uids.coder,
@@ -831,9 +917,9 @@ export class SwarmManager {
     }
 
     const chunks = [
-      '[Coder·流式诊断] 1/3 根因定位：缓存键未绑定最新策略版本号，并发更新时读取到旧快照。\n',
-      '2/3 修复补丁：在 Slot FSM 原子批次中强制递增 SubscriberMutationVersion，确保远端 Writer 立即失效缓存。\n',
-      '3/3 回归验证：已覆盖单节点与三节点 256-Hash-Slot 切换场景。正在通过 stream.finish 交接给 Reviewer 终审…',
+      t(session.lang, 'msg_coder_stream_1'),
+      t(session.lang, 'msg_coder_stream_2'),
+      t(session.lang, 'msg_coder_stream_3'),
     ];
     for (let i = 0; i < chunks.length; i++) {
       if (session.closed) return;
@@ -880,7 +966,7 @@ export class SwarmManager {
         channelType: CHANNEL_TYPE_THREAD,
         payload: {
           type: 1,
-          content: '[Reviewer·Thread] 复核通过 ✓ 原子批次校验与回滚边界清晰，无需再唤醒调度官，结论已留存本 Thread。',
+          content: t(session.lang, 'msg_reviewer_thread'),
         },
         agentRouting: {
           traceId,
@@ -891,12 +977,17 @@ export class SwarmManager {
       return;
     }
 
-    if (traceId.startsWith('tr-loop') || text.includes('循环演练') || text.includes('#loop')) {
+    if (
+      traceId.startsWith('tr-loop') ||
+      text.includes('#loop') ||
+      text.includes('循环演练') ||
+      text.includes('迴圈演練')
+    ) {
       const hop = (p.agentRouting?.hopDepth || 0) + 1;
       const ack = await reviewer.send({
         channelId: session.channelId,
         channelType: CHANNEL_TYPE_AGENT_GROUP,
-        payload: { type: 1, content: `[Reviewer·循环演练 #${hop}] 仍有边界待确认，退回 Coder 继续修改…` },
+        payload: { type: 1, content: t(session.lang, 'msg_reviewer_loop', { hop }) },
         agentRouting: {
           wakeUids: [session.uids.coder],
           traceId,
@@ -912,7 +1003,7 @@ export class SwarmManager {
       channelType: CHANNEL_TYPE_AGENT_GROUP,
       payload: {
         type: 1,
-        content: `[Reviewer] 定向安全评审完成 ✓（本次调用未唤醒 Coder）：针对「${text.slice(0, 36)}」未发现权限越界或高基数标签风险。`,
+        content: t(session.lang, 'msg_reviewer_direct', { task: text.slice(0, 36) }),
       },
       agentRouting: {
         traceId,
@@ -936,7 +1027,7 @@ export class SwarmManager {
       channelType: Number(data?.channel_type || CHANNEL_TYPE_AGENT_GROUP),
       payload: {
         type: 1,
-        content: '[Reviewer·流式交接评审] 已收到 Coder 的完整 stream.finish 快照（流式生成期间本节点全程静默）。补丁审查通过 ✓ 建议合入。',
+        content: t(session.lang, 'msg_reviewer_stream_finish'),
       },
       agentRouting: {
         traceId,
@@ -958,13 +1049,18 @@ export class SwarmManager {
       this.#pushAudit(
         session,
         'guard',
-        `⛔ 内核 Chain Guard 触发熔断！${agentKey} 发送被同步拒绝 (reasonCode=31 ReasonAgentLoopLimitExceeded)，等待人类发言重置`,
+        'audit_chain_guard_frozen',
+        { agentKey },
         session.loopFrozen,
       );
       this.#broadcastTelemetry(session);
       return;
     }
-    this.#pushAudit(session, 'warn', `${agentKey} 发送被拒绝：reasonCode=${ack.reasonCode} (${ack.reasonText})`);
+    this.#pushAudit(session, 'warn', 'audit_send_rejected', {
+      agentKey,
+      reasonCode: ack.reasonCode,
+      reasonText: ack.reasonText,
+    });
     this.#broadcastTelemetry(session);
   }
 }
