@@ -59,6 +59,10 @@ func DecryptPayloadWithCrypto(payload []byte, sessionCrypto *SessionCrypto) ([]b
 	return protocolenc.DecryptPayloadWithCrypto(payload, sessionCrypto)
 }
 
+func DecryptPayloadWithCryptoInto(dst []byte, payload []byte, sessionCrypto *SessionCrypto) ([]byte, error) {
+	return protocolenc.DecryptPayloadWithCryptoInto(dst, payload, sessionCrypto)
+}
+
 func SendMsgKey(packet *frame.SendPacket, keys SessionKeys) (string, error) {
 	return protocolenc.SendMsgKey(packet, keys)
 }
@@ -73,6 +77,10 @@ func ValidateSendPacket(packet *frame.SendPacket, keys SessionKeys) error {
 
 func ValidateSendPacketWithCrypto(packet *frame.SendPacket, sessionCrypto *SessionCrypto) error {
 	return protocolenc.ValidateSendPacketWithCrypto(packet, sessionCrypto)
+}
+
+func ValidateRawSendWithCrypto(clientSeq uint64, clientMsgNo, channelID []byte, channelType uint8, payload, msgKey []byte, sessionCrypto *SessionCrypto) error {
+	return protocolenc.ValidateRawSendWithCrypto(clientSeq, clientMsgNo, channelID, channelType, payload, msgKey, sessionCrypto)
 }
 
 func SealRecvPacket(packet *frame.RecvPacket, keys SessionKeys) (*frame.RecvPacket, error) {

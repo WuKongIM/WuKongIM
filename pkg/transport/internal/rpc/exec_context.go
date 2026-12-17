@@ -19,9 +19,9 @@ const (
 	execFlagRecyclable
 
 	serviceExecShardCount   = 8
-	maxServiceExecTimerPool = 64
+	maxServiceExecTimerPool = 512
 	minServiceExecTimerPool = 8
-	maxServiceExecCtxPool   = 256
+	maxServiceExecCtxPool   = 512
 	minServiceExecCtxPool   = 16
 )
 
