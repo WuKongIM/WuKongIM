@@ -31,7 +31,7 @@ const (
 	personDirectoryBatchTargetItems      = 32
 	personDirectoryBatchMaxActive        = 8
 	personDirectoryBatchCollectWait      = time.Millisecond
-	personDirectoryBatchBurstCollectWait = 20 * time.Millisecond
+	personDirectoryBatchBurstCollectWait = 5 * time.Millisecond
 	personDirectoryBatchTimeout          = 4 * time.Second
 )
 

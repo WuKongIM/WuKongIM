@@ -242,6 +242,7 @@ func (n *Node) CompletePersonDirectoryTasks(ctx context.Context, tasks []metadb.
 		}
 		proposals = append(proposals, personDirectoryProposal{
 			slotID: slotID, hashSlot: items[0].HashSlot, command: command, indices: indices,
+			kind: personDirCoalesceComplete, completions: items,
 		})
 	}
 	// Source Slots are independent. Reuse the membership wave's bounded owners
