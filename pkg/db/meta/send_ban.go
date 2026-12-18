@@ -81,6 +81,9 @@ func (b *WriteBatch) ApplySendBan(hashSlot uint16, q SendBanMutation) (*SendBanR
 	}
 	result := &SendBanResult{}
 	hs := HashSlot(hashSlot)
+	if q.UID == "" {
+		b.batch.markSlotDirty(hs, dirtyMaskChannel)
+	}
 	b.batch.addOp(hs, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		var key []byte
 		var user User

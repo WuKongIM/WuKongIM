@@ -86,6 +86,10 @@ type DB struct {
 	// writeEpoch advances before and after every physical Batch.Commit so
 	// quiescent multi-key readers can verify no write overlapped their read.
 	writeEpoch atomic.Uint64
+	// untrackedWriteGen advances before and after every Batch.Commit whose
+	// caller did not call MarkTracked(), fencing domain-level read caches and
+	// slot witnesses against direct/raw engine writes (fail-closed by default).
+	untrackedWriteGen atomic.Uint64
 	// walFsyncCache avoids allocating Prometheus histogram bucket DTOs when
 	// MetricsSnapshot polls an idle or unchanged database shard.
 	walFsyncCache walFsyncSnapshotCache
@@ -188,6 +192,15 @@ func (e *DB) QuiescentWriteEpoch() (uint64, bool) {
 		return 0, false
 	}
 	return epoch, true
+}
+
+// UntrackedWriteGen returns the monotonic generation advanced before and after
+// every physical Batch.Commit that did not call MarkTracked().
+func (e *DB) UntrackedWriteGen() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.untrackedWriteGen.Load()
 }
 
 // Get returns a copied value for key.

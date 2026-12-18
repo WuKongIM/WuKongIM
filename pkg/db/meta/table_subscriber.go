@@ -268,6 +268,10 @@ func (s *Shard) mutateSubscribers(ctx context.Context, channelID string, channel
 	}
 	unlock := s.lock()
 	defer unlock()
+	s.db.subscriberWitness.beginWrite(s.hashSlot)
+	defer s.db.subscriberWitness.endWrite(s.hashSlot)
+	s.db.channelWitness.beginWrite(s.hashSlot)
+	defer s.db.channelWitness.endWrite(s.hashSlot)
 
 	primaryKey := encodeChannelRowKey(s.hashSlot, channelID, channelType, channelPrimaryFamilyID)
 	value, ok, err := s.db.get(primaryKey)
@@ -329,7 +333,7 @@ func (s *Shard) mutateSubscribers(ctx context.Context, channelID string, channel
 	if err := s.stageChannel(batch, primaryKey, channel); err != nil {
 		return err
 	}
-	if err := batch.Commit(true); err != nil {
+	if err := s.db.commitTrackedBatch(batch, true); err != nil {
 		return err
 	}
 	s.db.forgetChannel(primaryKey)

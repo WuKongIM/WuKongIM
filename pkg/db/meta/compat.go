@@ -1067,6 +1067,7 @@ func (b *WriteBatch) CreateChannelConditionally(hashSlot uint16, channel Channel
 	hs := HashSlot(hashSlot)
 	primaryKey := encodeChannelRowKey(hs, channel.ChannelID, channel.ChannelType, channelPrimaryFamilyID)
 	result := &ChannelConditionalMutationResult{}
+	b.batch.markSlotDirty(hs, dirtyMaskChannel)
 	b.batch.addOp(hs, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		_, exists, err := state.loadChannel(ctx, primaryKey, channel.ChannelID, channel.ChannelType)
 		if err != nil {
@@ -1097,6 +1098,7 @@ func (b *WriteBatch) PatchChannelBusinessFlags(hashSlot uint16, channelID string
 	hs := HashSlot(hashSlot)
 	primaryKey := encodeChannelRowKey(hs, channelID, channelType, channelPrimaryFamilyID)
 	result := &ChannelConditionalMutationResult{}
+	b.batch.markSlotDirty(hs, dirtyMaskChannel)
 	b.batch.addOp(hs, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		channel, exists, err := state.loadChannel(ctx, primaryKey, channelID, channelType)
 		if err != nil {
@@ -1336,6 +1338,7 @@ func (b *WriteBatch) stageSubscribers(hashSlot uint16, channelID string, channel
 	}
 	result := &SubscriberMutationResult{RequestedCount: len(normalized)}
 	hs := HashSlot(hashSlot)
+	b.batch.markSlotDirty(hs, dirtyMaskSubscriber|dirtyMaskChannel)
 	b.batch.addSubscriberReadOp(hs, channelID, channelType, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		result.ChangedCount = 0 // Commit group rebuilds start from fresh durable state.
 		primaryKey := encodeChannelRowKey(hs, channelID, channelType, channelPrimaryFamilyID)
@@ -1560,6 +1563,7 @@ func (b *WriteBatch) CreateChannelMigrationTask(hashSlot uint16, task ChannelMig
 		b.batch.migrationActive[string(activeKey)] = struct{}{}
 	}
 	b.migrationCreates[string(primaryKey)] = task
+	b.batch.markSlotDirty(hs, dirtyMaskChannelMigration)
 	b.batch.addOp(hs, func(ctx context.Context, st *batchCommitState, batch *engine.Batch) error {
 		shard := &Shard{db: st.db, hashSlot: hs}
 		existing, exists, err := st.loadChannelMigrationTask(ctx, hs, primaryKey, task.ChannelID, task.ChannelType, task.TaskID)
@@ -1671,6 +1675,7 @@ func (b *WriteBatch) stageChannelMigrationTask(hashSlot uint16, guard ChannelMig
 		return err
 	}
 	hs := HashSlot(hashSlot)
+	b.batch.markSlotDirty(hs, dirtyMaskChannelMigration)
 	b.batch.addOp(hs, func(ctx context.Context, st *batchCommitState, batch *engine.Batch) error {
 		shard := &Shard{db: st.db, hashSlot: hs}
 		taskKey, err := channelMigrationTaskRowKey(hs, guard.ChannelID, guard.ChannelType, guard.TaskID)
@@ -1947,6 +1952,7 @@ func (b *WriteBatch) stageChannelMigrationTaskAndMeta(hashSlot uint16, guard Cha
 		return err
 	}
 	hs := HashSlot(hashSlot)
+	b.batch.markSlotDirty(hs, dirtyMaskChannelMigration)
 	b.batch.addOp(hs, func(ctx context.Context, st *batchCommitState, batch *engine.Batch) error {
 		shard := &Shard{db: st.db, hashSlot: hs}
 		taskKey, err := channelMigrationTaskRowKey(hs, guard.ChannelID, guard.ChannelType, guard.TaskID)
@@ -2044,6 +2050,7 @@ func (b *WriteBatch) DeleteTerminalChannelMigrationTasksBefore(hashSlot uint16, 
 	if err != nil {
 		return 0, err
 	}
+	b.batch.markSlotDirty(hs, dirtyMaskChannelMigration)
 	b.batch.addOp(hs, func(ctx context.Context, st *batchCommitState, batch *engine.Batch) error {
 		shard := &Shard{db: st.db, hashSlot: hs}
 		tasks, err := shard.ListChannelMigrationTasks(ctx)

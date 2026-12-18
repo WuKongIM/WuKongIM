@@ -188,7 +188,7 @@ func (s *Shard) UpsertChannelRuntimeMeta(ctx context.Context, meta ChannelRuntim
 	if err := batch.Set(key, value); err != nil {
 		return 0, err
 	}
-	if err := batch.Commit(true); err != nil {
+	if err := s.db.commitTrackedBatch(batch, true); err != nil {
 		return 0, err
 	}
 	return MonotonicApplied, nil
@@ -232,7 +232,11 @@ func (s *Shard) getChannelRuntimeMeta(ctx context.Context, channelID string, cha
 	}
 	m, found, err := channelRuntimeMetaTable.Get(ctx, s, channelRuntimeMetaPrimaryKey(channelID, channelType))
 	if err == nil && found {
-		s.db.runtimeCache.put(key, m, generation)
+		if borrowed {
+			s.db.runtimeCache.putOwned(key, m, generation)
+		} else {
+			s.db.runtimeCache.put(key, m, generation)
+		}
 	}
 	return m, found, err
 }
@@ -324,7 +328,7 @@ func (s *Shard) AdvanceChannelRetentionThroughSeq(ctx context.Context, req Chann
 	if err := batch.Set(key, value); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 func (s *Shard) getChannelRuntimeMetaByKey(ctx context.Context, key []byte, channelID string, channelType int64) (ChannelRuntimeMeta, bool, error) {
@@ -477,6 +481,23 @@ func NormalizeChannelRuntimeMeta(meta ChannelRuntimeMeta) ChannelRuntimeMeta {
 // after RPC decoding), avoiding redundant slice clones.
 func NormalizeOwnedChannelRuntimeMeta(meta ChannelRuntimeMeta) ChannelRuntimeMeta {
 	return normalizeOwnedChannelRuntimeMeta(meta)
+}
+
+// NormalizeReadOnlyChannelRuntimeMeta returns the canonical representation of
+// runtime metadata without cloning Replicas or ISR when both slices are already
+// strictly ascending and non-zero. Callers must treat returned slices as
+// strictly read-only.
+func NormalizeReadOnlyChannelRuntimeMeta(meta ChannelRuntimeMeta) ChannelRuntimeMeta {
+	if isCanonicalUint64Set(meta.Replicas) && isCanonicalUint64Set(meta.ISR) {
+		if meta.RouteGeneration == 0 {
+			meta.RouteGeneration = maxUint64(meta.ChannelEpoch, meta.LeaderEpoch, meta.WriteFenceVersion, 1)
+		}
+		if meta.ChannelType == 1 && meta.DirectoryGeneration == 0 {
+			meta.DirectoryGeneration = 1
+		}
+		return meta
+	}
+	return normalizeChannelRuntimeMeta(meta)
 }
 
 func resolveMonotonicChannelRuntimeMeta(existing ChannelRuntimeMeta, exists bool, candidate ChannelRuntimeMeta) (ChannelRuntimeMeta, MonotonicResult) {

@@ -54,6 +54,7 @@ func (b *WriteBatch) ApplyChannelInfo(hashSlot uint16, q ChannelInfoMutation) (*
 	out := &SendBanResult{}
 	hs := HashSlot(hashSlot)
 	key := encodeChannelRowKey(hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
+	b.batch.markSlotDirty(hs, dirtyMaskChannel)
 	b.batch.addOp(hs, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		ch, exists, err := state.loadChannel(ctx, key, q.ChannelID, q.ChannelType)
 		if err != nil {

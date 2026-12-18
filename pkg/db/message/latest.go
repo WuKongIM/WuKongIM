@@ -125,6 +125,7 @@ func (db *MessageDB) deleteLatestMessageIndexes(messageIDs []uint64) error {
 			return err
 		}
 	}
+	batch.MarkTracked()
 	return batch.Commit(false)
 }
 

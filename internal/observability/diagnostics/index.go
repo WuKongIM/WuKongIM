@@ -1,21 +1,25 @@
 package diagnostics
 
 import (
-	"fmt"
 	"time"
 )
 
 const recallForwardStage Stage = "channel.append.forward"
+
+type channelSeqIndexKey struct {
+	channelKey string
+	seq        uint64
+}
 
 type indexes struct {
 	trace       *boundedIndex
 	client      *boundedIndex
 	channel     *boundedIndex
 	uid         *boundedIndex
-	channelSeq  *boundedIndex
-	node        *boundedIndex
-	peerNode    *boundedIndex
-	slot        *boundedIndex
+	channelSeq  *boundedKeyIndex[channelSeqIndexKey]
+	node        *boundedKeyIndex[uint64]
+	peerNode    *boundedKeyIndex[uint64]
+	slot        *boundedKeyIndex[uint64]
 	stage       *boundedIndex
 	channelSpan *boundedRangeIndex
 	// RPC recall shares the existing per-stage ID budget without retaining payloads.
@@ -36,10 +40,10 @@ func newIndexes(maxEventsPerKey, maxKeys int) *indexes {
 		client:      newBoundedIndex(maxEventsPerKey, maxKeys),
 		channel:     newBoundedIndex(maxEventsPerKey, maxKeys),
 		uid:         newBoundedIndex(maxEventsPerKey, maxKeys),
-		channelSeq:  newBoundedIndex(maxEventsPerKey, maxKeys),
-		node:        newBoundedIndex(maxEventsPerKey, maxKeys),
-		peerNode:    newBoundedIndex(maxEventsPerKey, maxKeys),
-		slot:        newBoundedIndex(maxEventsPerKey, maxKeys),
+		channelSeq:  newBoundedKeyIndex[channelSeqIndexKey](maxEventsPerKey, maxKeys),
+		node:        newBoundedKeyIndex[uint64](maxEventsPerKey, maxKeys),
+		peerNode:    newBoundedKeyIndex[uint64](maxEventsPerKey, maxKeys),
+		slot:        newBoundedKeyIndex[uint64](maxEventsPerKey, maxKeys),
 		stage:       newBoundedIndex(maxEventsPerKey, maxKeys),
 		channelSpan: newBoundedRangeIndex(maxEventsPerKey, maxKeys),
 	}
@@ -55,20 +59,20 @@ func (i *indexes) add(id uint64, event Event) {
 	if event.ChannelKey != "" {
 		i.channel.Add(event.ChannelKey, id)
 		if event.MessageSeq > 0 {
-			i.channelSeq.Add(channelSeqKey(event.ChannelKey, event.MessageSeq), id)
+			i.channelSeq.Add(channelSeqIndexKey{channelKey: event.ChannelKey, seq: event.MessageSeq}, id)
 		}
 	}
 	if event.FromUID != "" {
 		i.uid.Add(event.FromUID, id)
 	}
 	if event.NodeID > 0 {
-		i.node.Add(fmt.Sprint(event.NodeID), id)
+		i.node.Add(event.NodeID, id)
 	}
 	if event.PeerNodeID > 0 {
-		i.peerNode.Add(fmt.Sprint(event.PeerNodeID), id)
+		i.peerNode.Add(event.PeerNodeID, id)
 	}
 	if event.SlotID > 0 {
-		i.slot.Add(fmt.Sprint(event.SlotID), id)
+		i.slot.Add(uint64(event.SlotID), id)
 	}
 	if event.Stage != "" {
 		i.addStage(id, event)
@@ -88,7 +92,7 @@ func (i *indexes) lookup(q Query) []uint64 {
 	}
 	if q.ChannelKey != "" {
 		if q.MessageSeq > 0 {
-			ids = append(ids, i.channelSeq.Get(channelSeqKey(q.ChannelKey, q.MessageSeq))...)
+			ids = append(ids, i.channelSeq.Get(channelSeqIndexKey{channelKey: q.ChannelKey, seq: q.MessageSeq})...)
 			ids = append(ids, i.channelSpan.Get(q.ChannelKey, q.MessageSeq)...)
 		} else {
 			ids = append(ids, i.channel.Get(q.ChannelKey)...)
@@ -98,7 +102,7 @@ func (i *indexes) lookup(q Query) []uint64 {
 		ids = append(ids, i.uid.Get(q.UID)...)
 	}
 	if q.SlotID > 0 {
-		ids = append(ids, i.slot.Get(fmt.Sprint(q.SlotID))...)
+		ids = append(ids, i.slot.Get(uint64(q.SlotID))...)
 	}
 	if q.Stage != "" {
 		ids = append(ids, i.stageIDs(q.Stage)...)
@@ -252,99 +256,140 @@ func removeRecallID(ids []uint64, id uint64) []uint64 {
 	return ids
 }
 
-type boundedIndex struct {
+// boundedKeyIndex maintains a FIFO-bounded set of keys, each storing up to
+// maxEvents recent event IDs. Once maxKeys is reached, evicted slots recycle
+// their backing []uint64 slice directly so rotating unique keys incur zero
+// slice allocations in steady state while still releasing evicted key strings.
+type boundedKeyIndex[K comparable] struct {
 	maxEvents int
 	maxKeys   int
-	values    map[string][]uint64
-	order     []string
+	values    map[K]int
+	slots     [][]uint64
+	order     []K
 	orderHead int
 }
 
-func newBoundedIndex(maxEvents, maxKeys int) *boundedIndex {
-	return &boundedIndex{maxEvents: maxEvents, maxKeys: maxKeys, values: make(map[string][]uint64)}
+type boundedIndex = boundedKeyIndex[string]
+
+func newBoundedKeyIndex[K comparable](maxEvents, maxKeys int) *boundedKeyIndex[K] {
+	return &boundedKeyIndex[K]{
+		maxEvents: maxEvents,
+		maxKeys:   maxKeys,
+		values:    make(map[K]int),
+	}
 }
 
-func (b *boundedIndex) Add(key string, id uint64) {
-	if key == "" || b.maxKeys <= 0 {
+func newBoundedIndex(maxEvents, maxKeys int) *boundedIndex {
+	return newBoundedKeyIndex[string](maxEvents, maxKeys)
+}
+
+func (b *boundedKeyIndex[K]) Add(key K, id uint64) {
+	var zero K
+	if key == zero || b.maxKeys <= 0 {
 		return
 	}
-	ids, ok := b.values[key]
+	slotIdx, ok := b.values[key]
 	if !ok {
-		b.recordKey(key)
+		slotIdx = b.allocateSlot(key)
 	}
 	if b.maxEvents <= 0 {
-		b.values[key] = nil
+		b.slots[slotIdx] = nil
 		return
 	}
+	ids := b.slots[slotIdx]
 	if len(ids) < b.maxEvents {
+		if ids == nil {
+			initCap := b.maxEvents
+			if initCap > 8 {
+				initCap = 8
+			}
+			ids = make([]uint64, 0, initCap)
+		}
 		ids = append(ids, id)
 	} else {
 		copy(ids, ids[1:])
 		ids[len(ids)-1] = id
 	}
-	b.values[key] = ids
+	b.slots[slotIdx] = ids
 }
 
-func (b *boundedIndex) Get(key string) []uint64 {
-	ids := b.values[key]
+func (b *boundedKeyIndex[K]) Get(key K) []uint64 {
+	slotIdx, ok := b.values[key]
+	if !ok {
+		return nil
+	}
+	ids := b.slots[slotIdx]
 	if len(ids) == 0 {
 		return nil
 	}
 	return append([]uint64(nil), ids...)
 }
 
-func (b *boundedIndex) Len() int { return len(b.values) }
+func (b *boundedKeyIndex[K]) Len() int { return len(b.values) }
 
-func (b *boundedIndex) recordKey(key string) {
+func (b *boundedKeyIndex[K]) allocateSlot(key K) int {
 	if len(b.order) < b.maxKeys {
+		slotIdx := len(b.order)
 		b.order = append(b.order, key)
-		return
+		b.slots = append(b.slots, nil)
+		b.values[key] = slotIdx
+		return slotIdx
 	}
 	evict := b.order[b.orderHead]
+	slotIdx := b.values[evict]
+	delete(b.values, evict)
 	// Overwriting the slot releases any backing string referenced by evict.
 	b.order[b.orderHead] = key
 	b.orderHead++
 	if b.orderHead == len(b.order) {
 		b.orderHead = 0
 	}
-	delete(b.values, evict)
+	b.slots[slotIdx] = b.slots[slotIdx][:0]
+	b.values[key] = slotIdx
+	return slotIdx
 }
 
 type boundedRangeIndex struct {
 	maxEvents int
 	maxKeys   int
-	values    map[string][]rangeEntry
+	values    map[string]int
+	slots     [][]rangeEntry
 	order     []string
 	orderHead int
 }
 
 func newBoundedRangeIndex(maxEvents, maxKeys int) *boundedRangeIndex {
-	return &boundedRangeIndex{maxEvents: maxEvents, maxKeys: maxKeys, values: make(map[string][]rangeEntry)}
+	return &boundedRangeIndex{maxEvents: maxEvents, maxKeys: maxKeys, values: make(map[string]int)}
 }
 
 func (b *boundedRangeIndex) Add(key string, entry rangeEntry) {
 	if key == "" || b.maxKeys <= 0 {
 		return
 	}
-	entries, ok := b.values[key]
+	slotIdx, ok := b.values[key]
 	if !ok {
-		b.recordKey(key)
+		slotIdx = b.allocateSlot(key)
 	}
 	if b.maxEvents <= 0 {
-		b.values[key] = nil
+		b.slots[slotIdx] = nil
 		return
 	}
+	entries := b.slots[slotIdx]
 	if len(entries) < b.maxEvents {
 		entries = append(entries, entry)
 	} else {
 		copy(entries, entries[1:])
 		entries[len(entries)-1] = entry
 	}
-	b.values[key] = entries
+	b.slots[slotIdx] = entries
 }
 
 func (b *boundedRangeIndex) Get(key string, seq uint64) []uint64 {
-	entries := b.values[key]
+	slotIdx, ok := b.values[key]
+	if !ok {
+		return nil
+	}
+	entries := b.slots[slotIdx]
 	if len(entries) == 0 {
 		return nil
 	}
@@ -357,22 +402,25 @@ func (b *boundedRangeIndex) Get(key string, seq uint64) []uint64 {
 	return ids
 }
 
-func (b *boundedRangeIndex) recordKey(key string) {
+func (b *boundedRangeIndex) allocateSlot(key string) int {
 	if len(b.order) < b.maxKeys {
+		slotIdx := len(b.order)
 		b.order = append(b.order, key)
-		return
+		b.slots = append(b.slots, nil)
+		b.values[key] = slotIdx
+		return slotIdx
 	}
 	evict := b.order[b.orderHead]
+	slotIdx := b.values[evict]
+	delete(b.values, evict)
 	b.order[b.orderHead] = key
 	b.orderHead++
 	if b.orderHead == len(b.order) {
 		b.orderHead = 0
 	}
-	delete(b.values, evict)
-}
-
-func channelSeqKey(channelKey string, seq uint64) string {
-	return fmt.Sprintf("%s#%d", channelKey, seq)
+	b.slots[slotIdx] = b.slots[slotIdx][:0]
+	b.values[key] = slotIdx
+	return slotIdx
 }
 
 func uniqueIDs(ids []uint64) []uint64 {

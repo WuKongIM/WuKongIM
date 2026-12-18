@@ -167,6 +167,7 @@ func commitSingleAuthorityPromise(ctx context.Context, owner *Engine, entry *cha
 	if err := entry.stageCatalog(batch); err != nil {
 		return err
 	}
+	batch.MarkTracked()
 	if err := batch.Commit(true); err != nil {
 		return err
 	}
@@ -225,6 +226,7 @@ func commitAuthorityPromises(ctx context.Context, owner *Engine, db *MessageDB, 
 			return err
 		}
 	}
+	batch.MarkTracked()
 	if err := batch.Commit(true); err != nil {
 		return err
 	}

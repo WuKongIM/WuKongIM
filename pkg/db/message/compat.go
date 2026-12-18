@@ -1212,20 +1212,28 @@ func StoreAppendBatchInto(ctx context.Context, items []AppendBatchItem, resultsD
 		storeAppendSingleOwner(ctx, item.Store.engine, items, 0, results, commitLaneForAppendBatchClass(item.Class))
 		return results
 	}
+	scratch := acquireAppendBatchScratch()
 	var (
 		activeStoreList []*ChannelStore
 		activeStoreSet  map[*ChannelStore]struct{}
 	)
-	if len(items) <= 16 {
-		activeStoreList = make([]*ChannelStore, 0, len(items))
+	if cap(scratch.activeStoreList) >= len(items) {
+		activeStoreList = scratch.activeStoreList[:0]
 	} else {
-		activeStoreSet = make(map[*ChannelStore]struct{}, len(items))
 		activeStoreList = make([]*ChannelStore, 0, len(items))
+	}
+	if len(items) > 16 {
+		if scratch.activeStoreSet == nil {
+			scratch.activeStoreSet = make(map[*ChannelStore]struct{}, len(items))
+		}
+		activeStoreSet = scratch.activeStoreSet
 	}
 	defer func() {
 		for _, store := range activeStoreList {
 			store.log.endUse()
 		}
+		scratch.activeStoreList = activeStoreList
+		releaseAppendBatchScratch(scratch)
 	}()
 	hasNonExact := false
 	for i := range items {
@@ -1322,10 +1330,9 @@ func StoreAppendBatchInto(ctx context.Context, items []AppendBatchItem, resultsD
 			}
 			return results
 		}
-		var stackIdx [32]int
 		var groupIndexes []int
-		if validCount <= len(stackIdx) {
-			groupIndexes = stackIdx[:0]
+		if cap(scratch.groupIndexes) >= validCount {
+			groupIndexes = scratch.groupIndexes[:0]
 		} else {
 			groupIndexes = make([]int, 0, validCount)
 		}
@@ -1334,7 +1341,8 @@ func StoreAppendBatchInto(ctx context.Context, items []AppendBatchItem, resultsD
 				groupIndexes = append(groupIndexes, i)
 			}
 		}
-		storeAppendBatchOwner(ctx, firstOwner, items, groupIndexes, results, commitLaneForAppendBatchClass(firstClass))
+		scratch.groupIndexes = groupIndexes
+		storeAppendBatchOwner(ctx, firstOwner, items, groupIndexes, results, commitLaneForAppendBatchClass(firstClass), scratch)
 		return results
 	}
 	type batchOwnerClass struct {
@@ -1367,7 +1375,7 @@ func StoreAppendBatchInto(ctx context.Context, items []AppendBatchItem, resultsD
 			continue
 		}
 		lane := commitLaneForAppendBatchClass(group.class)
-		storeAppendBatchOwner(ctx, group.owner, items, group.indexes, results, lane)
+		storeAppendBatchOwner(ctx, group.owner, items, group.indexes, results, lane, scratch)
 	}
 	return results
 }
@@ -1383,7 +1391,7 @@ func commitLaneForAppendBatchClass(class AppendBatchClass) string {
 	}
 }
 
-func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBatchItem, indexes []int, results []AppendBatchResult, lane string) {
+func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBatchItem, indexes []int, results []AppendBatchResult, lane string, scratch *appendBatchScratch) {
 	if err := ctxErr(ctx); err != nil {
 		for _, index := range indexes {
 			results[index].Err = err
@@ -1395,20 +1403,19 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		storeAppendSingleOwner(ctx, owner, items, indexes[0], results, lane)
 		return
 	}
-	// Group items by canonical entry in sorted key order using a flat slice
-	// instead of per-entry maps and slices.
-	type entryItemPair struct {
-		entry *channelEntry
-		index int
-		pos   int
+	if scratch == nil {
+		scratch = acquireAppendBatchScratch()
+		defer releaseAppendBatchScratch(scratch)
 	}
-	var pairsStack [32]entryItemPair
-	var pairs []entryItemPair
-	if len(indexes) <= len(pairsStack) {
-		pairs = pairsStack[:len(indexes)]
+	// Group items by canonical entry in sorted key order using pooled scratch
+	// slices instead of per-batch heap allocations.
+	var pairs []appendBatchEntryPair
+	if cap(scratch.pairs) >= len(indexes) {
+		pairs = scratch.pairs[:len(indexes)]
 	} else {
-		pairs = make([]entryItemPair, len(indexes))
+		pairs = make([]appendBatchEntryPair, len(indexes))
 	}
+	scratch.pairs = pairs
 	// Preparation ownership includes all admitted group items. Actual cohort
 	// ownership below still selects only prepared writers/dependent replays.
 	var groupObservation rpctrace.CommitObservation
@@ -1417,30 +1424,23 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		item := &items[index]
 		groupObservation = rpctrace.CombineCommitObservations(groupObservation, item.CommitObservation)
 		totalBatchRecords += item.recordCount()
-		pairs[pos] = entryItemPair{
+		pairs[pos] = appendBatchEntryPair{
 			entry: item.Store.log.channelEntry,
 			index: index,
 			pos:   pos,
 		}
 	}
-	slices.SortFunc(pairs, func(a, b entryItemPair) int {
+	slices.SortFunc(pairs, func(a, b appendBatchEntryPair) int {
 		if c := cmp.Compare(a.entry.key, b.entry.key); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.pos, b.pos)
 	})
-	type entrySpan struct {
-		entry          *channelEntry
-		start          int
-		end            int
-		needCheckpoint bool
-	}
-	var spansStack [32]entrySpan
-	var spans []entrySpan
-	if len(pairs) <= len(spansStack) {
-		spans = spansStack[:0]
+	var spans []appendBatchEntrySpan
+	if cap(scratch.spans) >= len(pairs) {
+		spans = scratch.spans[:0]
 	} else {
-		spans = make([]entrySpan, 0, len(pairs))
+		spans = make([]appendBatchEntrySpan, 0, len(pairs))
 	}
 	checkpointCount := 0
 	for i := 0; i < len(pairs); {
@@ -1457,20 +1457,20 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		if needCP {
 			checkpointCount++
 		}
-		spans = append(spans, entrySpan{entry: e, start: start, end: i, needCheckpoint: needCP})
+		spans = append(spans, appendBatchEntrySpan{entry: e, start: start, end: i, needCheckpoint: needCP})
 	}
-	var entriesStack [32]*channelEntry
+	scratch.spans = spans
 	var entries []*channelEntry
-	if len(spans) <= len(entriesStack) {
-		entries = entriesStack[:len(spans)]
+	if cap(scratch.entries) >= len(spans) {
+		entries = scratch.entries[:len(spans)]
 	} else {
 		entries = make([]*channelEntry, len(spans))
 	}
-	var cpEntriesStack [32]*channelEntry
+	scratch.entries = entries
 	var checkpointEntries []*channelEntry
 	if checkpointCount > 0 {
-		if checkpointCount <= len(cpEntriesStack) {
-			checkpointEntries = cpEntriesStack[:0]
+		if cap(scratch.checkpointEntries) >= checkpointCount {
+			checkpointEntries = scratch.checkpointEntries[:0]
 		} else {
 			checkpointEntries = make([]*channelEntry, 0, checkpointCount)
 		}
@@ -1480,6 +1480,9 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		if spans[i].needCheckpoint {
 			checkpointEntries = append(checkpointEntries, spans[i].entry)
 		}
+	}
+	if checkpointCount > 0 {
+		scratch.checkpointEntries = checkpointEntries
 	}
 	// This wall interval includes lock retries and scheduling, not just blocking.
 	locksPhase := groupObservation.BeginStage(rpctrace.StageStoreAppendLocks, nil)
@@ -1495,17 +1498,20 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	locksPhase.End(rpctrace.ResultOK)
 	preparePhase := groupObservation.BeginStage(rpctrace.StageStoreAppendPrepare, nil)
 	prepareDetail := preparePhase.StorePrepareDetail()
-	var lockedStack [32]bool
-	var lockedCPStack [32]bool
 	var lockedFlags []bool
 	var lockedCPFlags []bool
-	if len(spans) <= len(lockedStack) {
-		lockedFlags = lockedStack[:len(spans)]
-		lockedCPFlags = lockedCPStack[:len(spans)]
+	if cap(scratch.lockedFlags) >= len(spans) {
+		lockedFlags = scratch.lockedFlags[:len(spans)]
 	} else {
 		lockedFlags = make([]bool, len(spans))
+	}
+	if cap(scratch.lockedCPFlags) >= len(spans) {
+		lockedCPFlags = scratch.lockedCPFlags[:len(spans)]
+	} else {
 		lockedCPFlags = make([]bool, len(spans))
 	}
+	scratch.lockedFlags = lockedFlags
+	scratch.lockedCPFlags = lockedCPFlags
 	for i := range spans {
 		lockedFlags[i] = true
 		lockedCPFlags[i] = spans[i].needCheckpoint
@@ -1531,17 +1537,12 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	rowSlab := batchSlab.rows
 	proposalSlab := batchSlab.proposals
 	entrySlab := batchSlab.entries
-	type pendingAppendResult struct {
-		index          int
-		successOutcome quorumlog.AppendOutcome
-	}
 	preparedRows := batchSlab.preparedRows
-	var pendingResultsStack [8]pendingAppendResult
-	var pendingResults []pendingAppendResult
-	if len(indexes) <= len(pendingResultsStack) {
-		pendingResults = pendingResultsStack[:0]
+	var pendingResults []appendBatchPendingResult
+	if cap(scratch.pendingResults) >= len(indexes) {
+		pendingResults = scratch.pendingResults[:0]
 	} else {
-		pendingResults = make([]pendingAppendResult, 0, len(indexes))
+		pendingResults = make([]appendBatchPendingResult, 0, len(indexes))
 	}
 	var commitObservation rpctrace.CommitObservation
 	for spanIdx := range spans {
@@ -1581,17 +1582,38 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		virtualLEO := physicalLEO
 		totalRecords := 0
 		for _, p := range groupPairs {
-			totalRecords += len(items[p.index].Records)
+			totalRecords += items[p.index].recordCount()
 		}
 		seen := newAppendValidationSeen(totalRecords)
 		var stagedCommands map[quorumlog.CommandID]durableProposalRecord
 		var stagedLast map[uint64]durableProposalRecord
 		var stagedEntries map[uint64]quorumlog.EntryIdentity
 		if len(groupPairs) > 1 {
-			stagedCommands = make(map[quorumlog.CommandID]durableProposalRecord, len(groupPairs))
-			stagedLast = make(map[uint64]durableProposalRecord, len(groupPairs))
-			stagedEntries = make(map[uint64]quorumlog.EntryIdentity, totalRecords)
+			if scratch.stagedCommands == nil {
+				scratch.stagedCommands = make(map[quorumlog.CommandID]durableProposalRecord, max(len(groupPairs), 4))
+			} else {
+				clear(scratch.stagedCommands)
+			}
+			if scratch.stagedLast == nil {
+				scratch.stagedLast = make(map[uint64]durableProposalRecord, max(len(groupPairs), 4))
+			} else {
+				clear(scratch.stagedLast)
+			}
+			if scratch.stagedEntries == nil {
+				scratch.stagedEntries = make(map[uint64]quorumlog.EntryIdentity, max(totalRecords, 4))
+			} else {
+				clear(scratch.stagedEntries)
+			}
+			stagedCommands = scratch.stagedCommands
+			stagedLast = scratch.stagedLast
+			stagedEntries = scratch.stagedEntries
 		}
+		spanRowStart := len(rowSlab)
+		spanPropStart := len(proposalSlab)
+		spanEntryStart := len(entrySlab)
+		spanUsesRowSlab := totalRecords > 0 && cap(rowSlab)-spanRowStart >= totalRecords
+		spanUsesPropSlab := cap(proposalSlab)-spanPropStart >= len(groupPairs)
+		spanUsesEntrySlab := totalRecords > 0 && cap(entrySlab)-spanEntryStart >= totalRecords
 		var previousStaged quorumlog.EntryIdentity
 		var combined preparedCommitRows
 		var (
@@ -1614,6 +1636,24 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 			}
 			var prepared preparedCommitRows
 			var prepareErr error
+			var rowsDst []messageRow
+			var propsDst []durableProposalRecord
+			var entriesDst []quorumlog.EntryIdentity
+			itemRecCount := item.recordCount()
+			if itemRecCount > 0 {
+				if spanUsesRowSlab && cap(rowSlab)-len(rowSlab) >= itemRecCount {
+					s := len(rowSlab)
+					rowsDst = rowSlab[s : s : s+itemRecCount]
+				}
+				if spanUsesPropSlab && cap(proposalSlab)-len(proposalSlab) >= 1 {
+					s := len(proposalSlab)
+					propsDst = proposalSlab[s : s : s+1]
+				}
+				if spanUsesEntrySlab && cap(entrySlab)-len(entrySlab) >= itemRecCount {
+					s := len(entrySlab)
+					entriesDst = entrySlab[s : s : s+itemRecCount]
+				}
+			}
 			itemDetail := prepareDetail.BeginItemPrepare()
 			writerFence := authorityWriterFence(item, promise, promisePresent, promiseErr)
 			if writerFence != nil {
@@ -1629,26 +1669,9 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 				case item.ExpectedBaseOffset > physicalLEO:
 					prepared, prepareErr = item.Store.prepareAdjacentExactAppendLocked(
 						ctx, item, previousStaged, mode, &seen, stagedCommands, stagedLast, stagedEntries,
+						rowsDst, propsDst, entriesDst,
 					)
 				default:
-					var rowsDst []messageRow
-					var propsDst []durableProposalRecord
-					var entriesDst []quorumlog.EntryIdentity
-					itemRecCount := item.recordCount()
-					if len(groupPairs) == 1 && itemRecCount > 0 {
-						if cap(rowSlab)-len(rowSlab) >= itemRecCount {
-							s := len(rowSlab)
-							rowsDst = rowSlab[s : s : s+itemRecCount]
-						}
-						if cap(proposalSlab)-len(proposalSlab) >= 1 {
-							s := len(proposalSlab)
-							propsDst = proposalSlab[s : s : s+1]
-						}
-						if cap(entrySlab)-len(entrySlab) >= itemRecCount {
-							s := len(entrySlab)
-							entriesDst = entrySlab[s : s : s+itemRecCount]
-						}
-					}
 					if len(item.Messages) > 0 {
 						prepared, prepareErr = item.Store.prepareExactAppendMessagesInto(
 							ctx, item.ExpectedBaseOffset, item.Messages, item.Proposal, item.Committed, mode, &seen,
@@ -1660,35 +1683,15 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 							rowsDst, propsDst, entriesDst,
 						)
 					}
-					if prepareErr == nil && len(groupPairs) == 1 && len(prepared.rows) > 0 {
-						if cap(rowsDst) >= len(prepared.rows) && cap(rowSlab)-len(rowSlab) >= len(prepared.rows) {
-							rowSlab = rowSlab[:len(rowSlab)+len(prepared.rows)]
-						}
-						if cap(propsDst) >= len(prepared.proposals) && cap(proposalSlab)-len(proposalSlab) >= len(prepared.proposals) {
-							proposalSlab = proposalSlab[:len(proposalSlab)+len(prepared.proposals)]
-						}
-						if cap(entriesDst) >= len(prepared.entries) && cap(entrySlab)-len(entrySlab) >= len(prepared.entries) {
-							entrySlab = entrySlab[:len(entrySlab)+len(prepared.entries)]
-						}
-					}
 				}
 			} else {
 				if item.Committed != 0 {
 					prepareErr = channel.ErrInvalidArgument
 				} else {
-					var rowsDst []messageRow
-					itemRecCount := item.recordCount()
-					if len(groupPairs) == 1 && itemRecCount > 0 && cap(rowSlab)-len(rowSlab) >= itemRecCount {
-						s := len(rowSlab)
-						rowsDst = rowSlab[s : s : s+itemRecCount]
-					}
 					if len(item.Messages) > 0 {
 						prepared, prepareErr = item.Store.prepareAppendMessagesInto(ctx, item.Messages, mode, rowsDst)
 					} else {
 						prepared, prepareErr = item.Store.prepareAppendRecordsInto(ctx, item.Records, mode, rowsDst)
-					}
-					if prepareErr == nil && len(groupPairs) == 1 && len(prepared.rows) > 0 && cap(rowsDst) >= len(prepared.rows) && cap(rowSlab)-len(rowSlab) >= len(prepared.rows) {
-						rowSlab = rowSlab[:len(rowSlab)+len(prepared.rows)]
 					}
 				}
 			}
@@ -1702,6 +1705,26 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 				}
 				continue
 			}
+			rowAdv := false
+			propAdv := false
+			entryAdv := false
+			if len(prepared.rows) > 0 {
+				if spanUsesRowSlab && cap(rowsDst) >= len(prepared.rows) && cap(rowSlab)-len(rowSlab) >= len(prepared.rows) &&
+					&prepared.rows[0] == &rowSlab[len(rowSlab) : len(rowSlab)+1][0] {
+					rowSlab = rowSlab[:len(rowSlab)+len(prepared.rows)]
+					rowAdv = true
+				}
+				if spanUsesPropSlab && len(prepared.proposals) > 0 && cap(propsDst) >= len(prepared.proposals) && cap(proposalSlab)-len(proposalSlab) >= len(prepared.proposals) &&
+					&prepared.proposals[0] == &proposalSlab[len(proposalSlab) : len(proposalSlab)+1][0] {
+					proposalSlab = proposalSlab[:len(proposalSlab)+len(prepared.proposals)]
+					propAdv = true
+				}
+				if spanUsesEntrySlab && len(prepared.entries) > 0 && cap(entriesDst) >= len(prepared.entries) && cap(entrySlab)-len(entrySlab) >= len(prepared.entries) &&
+					&prepared.entries[0] == &entrySlab[len(entrySlab) : len(entrySlab)+1][0] {
+					entrySlab = entrySlab[:len(entrySlab)+len(prepared.entries)]
+					entryAdv = true
+				}
+			}
 			prepared.index = index
 			results[index].BaseOffset = prepared.baseOffset
 			results[index].LastOffset = prepared.nextLEO
@@ -1714,6 +1737,19 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 				continue
 			}
 			if prepared.hasWrites() {
+				if rowAdv && len(combined.rows) > 0 && &combined.rows[0] == &rowSlab[spanRowStart : spanRowStart+1][0] {
+					// Contiguous in rowSlab: extend in O(1) without copying.
+					combined.rows = rowSlab[spanRowStart:len(rowSlab):len(rowSlab)]
+					prepared.rows = nil
+				}
+				if propAdv && len(combined.proposals) > 0 && &combined.proposals[0] == &proposalSlab[spanPropStart : spanPropStart+1][0] {
+					combined.proposals = proposalSlab[spanPropStart:len(proposalSlab):len(proposalSlab)]
+					prepared.proposals = nil
+				}
+				if entryAdv && len(combined.entries) > 0 && &combined.entries[0] == &entrySlab[spanEntryStart : spanEntryStart+1][0] {
+					combined.entries = entrySlab[spanEntryStart:len(entrySlab):len(entrySlab)]
+					prepared.entries = nil
+				}
 				if err := mergePreparedCommitRows(&combined, prepared); err != nil {
 					results[index] = AppendBatchResult{Outcome: quorumlog.AppendOutcomeDefinitelyNotWritten, Err: err}
 					continue
@@ -1723,23 +1759,31 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 					promise, promisePresent, stagedPromise = raised, true, &raised
 				}
 			}
-			pendingResults = append(pendingResults, pendingAppendResult{index: index, successOutcome: successOutcome})
+			pendingResults = append(pendingResults, appendBatchPendingResult{index: index, successOutcome: successOutcome})
 			commitObservation = rpctrace.CombineCommitObservations(commitObservation, item.CommitObservation)
-			if len(prepared.rows) > 0 {
+			if itemRecCount > 0 && !prepared.alreadyDurable {
 				virtualLEO = prepared.nextLEO
 				if pos+1 < len(groupPairs) {
-					for _, proposal := range prepared.proposals {
-						stagedCommands[proposal.manifest.CommandID] = proposal
-						stagedLast[proposal.manifest.LastOffset] = proposal
+					// Register newly staged proposals & entries from combined's tail.
+					if len(combined.proposals) > 0 {
+						lastProp := combined.proposals[len(combined.proposals)-1]
+						stagedCommands[lastProp.manifest.CommandID] = lastProp
+						stagedLast[lastProp.manifest.LastOffset] = lastProp
 					}
-					for _, stagedEntry := range prepared.entries {
-						stagedEntries[stagedEntry.Index] = stagedEntry
-					}
-					if len(prepared.entries) > 0 {
-						previousStaged = prepared.entries[len(prepared.entries)-1]
+					if len(combined.entries) >= itemRecCount {
+						tailEntries := combined.entries[len(combined.entries)-itemRecCount:]
+						for _, stagedEntry := range tailEntries {
+							stagedEntries[stagedEntry.Index] = stagedEntry
+						}
+						previousStaged = tailEntries[len(tailEntries)-1]
 					}
 				}
 			}
+		}
+		if len(groupPairs) > 1 {
+			clear(stagedCommands)
+			clear(stagedLast)
+			clear(stagedEntries)
 		}
 		if combined.hasWrites() {
 			combined.promise = stagedPromise
@@ -1770,6 +1814,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		}
 		preparePhase.End(prepareResult)
 	}
+	scratch.pendingResults = pendingResults
 	if len(preparedRows) > 0 {
 		batchSlab.rows = rowSlab
 		batchSlab.proposals = proposalSlab
@@ -2963,12 +3008,19 @@ func commitPreparedCheckpointHWBatch(ctx context.Context, owner *Engine, prepare
 		Partition: string(prepared[0].store.key) + ":checkpoint_hw",
 		Build: func(batch *engine.Batch) error {
 			for _, item := range prepared {
+				item.store.log.channelEntry.invalidateCheckpointLocked()
 				checkpoint := item.checkpoint
 				finishMQTT, err := item.store.log.channelEntry.stageCommitRows(batch, nil, &checkpoint, nil, nil, nil, ^uint64(0))
 				if err != nil {
 					return err
 				}
 				ownership.addMQTTMutationFinish(finishMQTT)
+			}
+			return nil
+		},
+		Publish: func() error {
+			for _, item := range prepared {
+				item.store.log.channelEntry.publishCheckpointLocked(item.checkpoint)
 			}
 			return nil
 		},
@@ -2979,11 +3031,15 @@ func commitPreparedCheckpointHWBatch(ctx context.Context, owner *Engine, prepare
 	}
 	defer ownership.finalize()
 	batch := physical.NewBatch()
+	batch.MarkTracked()
 	defer batch.Close()
 	if err := request.Build(batch); err != nil {
 		return err
 	}
-	return toChannelError(batch.Commit(true))
+	if err := batch.Commit(true); err != nil {
+		return toChannelError(err)
+	}
+	return toChannelError(request.Publish())
 }
 
 func unlockCheckpointEntries(entries []*channelEntry) {
@@ -3373,7 +3429,7 @@ func (s *ChannelStore) prepareExactCheckpointLocked(ctx context.Context, committ
 		return nil
 	}
 	prepared.checkpointLocked = true
-	checkpoint, present, err := s.log.loadCheckpoint(ctx)
+	checkpoint, present, err := s.log.loadCheckpointLocked(ctx)
 	if err != nil {
 		return toChannelError(err)
 	}
@@ -3455,6 +3511,9 @@ func (s *ChannelStore) prepareAdjacentExactAppendLocked(
 	stagedCommands map[quorumlog.CommandID]durableProposalRecord,
 	stagedLast map[uint64]durableProposalRecord,
 	stagedEntries map[uint64]quorumlog.EntryIdentity,
+	rowsDst []messageRow,
+	proposalsDst []durableProposalRecord,
+	entriesDst []quorumlog.EntryIdentity,
 ) (preparedCommitRows, error) {
 	manifest := item.Proposal
 	if err := validateDurableProposalManifest(manifest, item.ExpectedBaseOffset, item.recordCount()); err != nil {
@@ -3471,17 +3530,17 @@ func (s *ChannelStore) prepareAdjacentExactAppendLocked(
 		ok      bool
 	)
 	if len(item.Messages) > 0 {
-		rows, err = compatibilityRowsFromMessagesInto(nil, item.ExpectedBaseOffset+1, item.Messages)
+		rows, err = compatibilityRowsFromMessagesInto(rowsDst, item.ExpectedBaseOffset+1, item.Messages)
 		if err != nil {
 			return preparedCommitRows{}, err
 		}
-		entries, ok = deriveDurableProposalEntriesForMessagesInto(nil, manifest, item.Messages, rows)
+		entries, ok = deriveDurableProposalEntriesForMessagesInto(entriesDst, manifest, item.Messages, rows)
 	} else {
-		rows, err = compatibilityRowsFromRecords(item.ExpectedBaseOffset+1, item.Records)
+		rows, err = compatibilityRowsFromRecordsInto(rowsDst, item.ExpectedBaseOffset+1, item.Records, "")
 		if err != nil {
 			return preparedCommitRows{}, err
 		}
-		entries, ok = deriveDurableProposalEntries(manifest, item.Records, rows)
+		entries, ok = deriveDurableProposalEntriesInto(entriesDst, manifest, item.Records, rows)
 	}
 	if !ok || entries[len(entries)-1].Digest != manifest.Digest {
 		return preparedCommitRows{}, channel.ErrCorruptState
@@ -3518,14 +3577,14 @@ func (s *ChannelStore) prepareAdjacentExactAppendLocked(
 	if err := s.validateRowsForAppendSeen(ctx, rows, mode, seen); err != nil {
 		return preparedCommitRows{}, err
 	}
+	proposal := durableProposalRecord{manifest: manifest}
 	prepared := preparedCommitRows{
 		store: s, baseOffset: item.ExpectedBaseOffset, nextLEO: manifest.LastOffset,
-		rows: rows, proposals: []durableProposalRecord{{manifest: manifest}}, entries: entries,
+		rows: rows, proposals: append(proposalsDst, proposal), entries: entries,
 	}
 	if err := s.prepareExactCheckpointLocked(ctx, item.Committed, manifest.LastOffset, manifest.LastOffset, manifest.Version == quorumlog.MQTTSourceProposalManifestVersion, &prepared); err != nil {
 		return preparedCommitRows{}, err
 	}
-	proposal := durableProposalRecord{manifest: manifest}
 	stagedCommands[manifest.CommandID] = proposal
 	stagedLast[manifest.LastOffset] = proposal
 	for _, entry := range entries {
@@ -4463,6 +4522,7 @@ func commitPreparedRowsBatchResultWithSlabs(ctx context.Context, owner *Engine, 
 	}
 	defer ownership.finalize()
 	batch := physical.NewBatch()
+	batch.MarkTracked()
 	defer batch.Close()
 	if err := request.Build(batch); err != nil {
 		for _, r := range reservations {

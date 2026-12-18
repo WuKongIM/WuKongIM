@@ -118,6 +118,9 @@ func (s *Shard) GetPersonDirectoryTask(ctx context.Context, channelID string, ch
 	if err := validatePersonDirectoryKey(ChannelKey{ChannelID: channelID, ChannelType: channelType}); err != nil {
 		return PersonDirectoryTask{}, false, err
 	}
+	if s.readSnapshot == nil && s.db.personDirectoryTaskWitness.isClean(s.hashSlot, &s.db.msgUpdateImportCount, s.db.engine.UntrackedWriteGen()) {
+		return PersonDirectoryTask{}, false, nil
+	}
 	return personDirectoryTaskTable.Get(ctx, s, personDirectoryTaskPrimaryKey(channelID, channelType))
 }
 
@@ -132,6 +135,17 @@ func (s *Shard) ListPersonDirectoryTaskPage(ctx context.Context, after PersonDir
 	if err := validatePageLimit(limit); err != nil {
 		return nil, PersonDirectoryTaskCursor{}, false, err
 	}
+	untracked0 := s.db.engine.UntrackedWriteGen()
+	var (
+		probeState uint64
+		canProve   bool
+	)
+	if after == (PersonDirectoryTaskCursor{}) && s.readSnapshot == nil {
+		if s.db.personDirectoryTaskWitness.isClean(s.hashSlot, &s.db.msgUpdateImportCount, untracked0) {
+			return nil, after, true, nil
+		}
+		probeState, canProve = s.db.personDirectoryTaskWitness.captureProbe(s.hashSlot, &s.db.msgUpdateImportCount, untracked0)
+	}
 	var cursor KeyParts
 	if after != (PersonDirectoryTaskCursor{}) {
 		cursor = personDirectoryTaskPrimaryKey(after.ChannelID, after.ChannelType)
@@ -139,6 +153,9 @@ func (s *Shard) ListPersonDirectoryTaskPage(ctx context.Context, after PersonDir
 	rows, next, done, err := personDirectoryTaskTable.ScanPrimary(ctx, s, cursor, limit)
 	if err != nil {
 		return nil, PersonDirectoryTaskCursor{}, false, err
+	}
+	if canProve && len(rows) == 0 && done {
+		s.db.personDirectoryTaskWitness.proveEmpty(s.hashSlot, probeState, &s.db.msgUpdateImportCount, untracked0, s.db.engine.UntrackedWriteGen())
 	}
 	nextCursor := after
 	if len(next) >= 2 {
@@ -169,6 +186,7 @@ func (b *Batch) EnsurePersonDirectoryTask(hashSlot HashSlot, task PersonDirector
 		return err
 	}
 	channelKey := encodeChannelRowKey(hashSlot, key.ChannelID, key.ChannelType, channelPrimaryFamilyID)
+	b.markSlotDirty(hashSlot, dirtyMaskChannel|dirtyMaskPersonDirectoryTask)
 	b.addOp(hashSlot, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		channel, channelExists, err := state.loadChannel(ctx, channelKey, key.ChannelID, key.ChannelType)
 		if err != nil {
@@ -246,6 +264,7 @@ func (b *Batch) CompletePersonDirectoryTask(hashSlot HashSlot, location PersonDi
 		return err
 	}
 	channelKey := encodeChannelRowKey(hashSlot, key.ChannelID, key.ChannelType, channelPrimaryFamilyID)
+	b.markSlotDirty(hashSlot, dirtyMaskChannel|dirtyMaskPersonDirectoryTask)
 	b.addOp(hashSlot, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		channel, exists, err := state.loadChannel(ctx, channelKey, key.ChannelID, key.ChannelType)
 		if err != nil {

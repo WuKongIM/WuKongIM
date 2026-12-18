@@ -308,6 +308,16 @@ func encodeChannelMigrationTaskRowKey(hashSlot HashSlot, channelID string, chann
 	return keycodec.AppendUint16(key, familyID)
 }
 
+func appendChannelMigrationActiveIndexPrefix(dst []byte, hashSlot HashSlot) []byte {
+	return appendIndexPrefix(dst, hashSlot, TableIDChannelMigration, channelMigrationActiveIndexID)
+}
+
+func appendChannelMigrationActiveIndexKey(dst []byte, hashSlot HashSlot, channelID string, channelType int64) []byte {
+	dst = appendChannelMigrationActiveIndexPrefix(dst, hashSlot)
+	dst = keycodec.AppendString(dst, channelID)
+	return keycodec.AppendInt64Ordered(dst, int64(channelType))
+}
+
 func encodeChannelMigrationActiveIndexKey(hashSlot HashSlot, channelID string, channelType int64) []byte {
 	key := encodeChannelMigrationActiveIndexPrefix(hashSlot)
 	key = keycodec.AppendString(key, channelID)

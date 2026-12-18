@@ -38,6 +38,7 @@ type channelWarmState struct {
 	idempotencyMembershipLoaded bool
 	durableProposalTail         *durableProposalTail
 	authorityPromise            authorityPromiseCache
+	checkpointCache             checkpointCache
 	mqttActivationAbsentGen     uint64
 	mqttSourceAbsentGen         uint64
 	mqttStoragePrepAbsentGen    uint64
@@ -230,6 +231,7 @@ func (r *channelRegistry) acquireEntryWithMode(db *MessageDB, key ChannelKey, id
 			entry.idempotencyMembershipLoaded = warm.idempotencyMembershipLoaded
 			entry.durableProposalTail = warm.durableProposalTail
 			entry.authorityPromise = warm.authorityPromise
+			entry.checkpointCache = warm.checkpointCache
 			entry.mqttActivationAbsentGen.Store(warm.mqttActivationAbsentGen)
 			entry.mqttSourceAbsentGen.Store(warm.mqttSourceAbsentGen)
 			entry.mqttStoragePrepAbsentGen.Store(warm.mqttStoragePrepAbsentGen)
@@ -274,6 +276,7 @@ func (r *channelRegistry) freeEntryLocked(entry *channelEntry) {
 	entry.idempotencyMembershipLoaded = false
 	entry.durableProposalTail = nil
 	entry.authorityPromise = authorityPromiseCache{}
+	entry.checkpointCache = checkpointCache{}
 	entry.mqttActivationAbsentGen.Store(0)
 	entry.mqttSourceAbsentGen.Store(0)
 	entry.mqttStoragePrepAbsentGen.Store(0)
@@ -418,6 +421,7 @@ func (r *channelRegistry) retainWarmLocked(entry *channelEntry) {
 		idempotencyMembershipLoaded: entry.idempotencyMembershipLoaded,
 		durableProposalTail:         entry.durableProposalTail,
 		authorityPromise:            entry.authorityPromise,
+		checkpointCache:             entry.checkpointCache,
 		mqttActivationAbsentGen:     entry.mqttActivationAbsentGen.Load(),
 		mqttSourceAbsentGen:         entry.mqttSourceAbsentGen.Load(),
 		mqttStoragePrepAbsentGen:    entry.mqttStoragePrepAbsentGen.Load(),

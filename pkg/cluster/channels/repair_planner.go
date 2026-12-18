@@ -52,17 +52,33 @@ func NewReplicaRepairPlanner() ReplicaRepairPlanner {
 
 // Plan chooses one unhealthy replica and one health-schedulable replacement.
 func (p ReplicaRepairPlanner) Plan(input ReplicaRepairPlanInput) ReplicaRepairDecision {
-	meta := metadb.NormalizeChannelRuntimeMeta(input.Meta)
+	meta := metadb.NormalizeReadOnlyChannelRuntimeMeta(input.Meta)
 	if meta.ChannelID == "" || meta.ChannelType < 0 || meta.Status != uint8(ch.StatusActive) {
 		return ReplicaRepairDecision{}
 	}
-	healthy := failoverHealthyNodeSet(input.Nodes)
-	replicas := failoverNodeSet(meta.Replicas)
-	isr := failoverNodeSet(meta.ISR)
-	healthyISR := countHealthyISR(meta.ISR, healthy)
+	var (
+		healthyISR int
+		source     uint64
+	)
+	if len(input.Nodes) <= 16 {
+		for _, nodeID := range meta.ISR {
+			if nodeHealthyInSlice(input.Nodes, nodeID) {
+				healthyISR++
+			}
+		}
+		for _, nodeID := range meta.Replicas {
+			if nodeID != 0 && !nodeHealthyInSlice(input.Nodes, nodeID) {
+				source = nodeID
+				break
+			}
+		}
+	} else {
+		healthy := failoverHealthyNodeSet(input.Nodes)
+		healthyISR = countHealthyISR(meta.ISR, healthy)
+		source = firstUnhealthyReplica(meta.Replicas, healthy)
+	}
 	degraded := len(meta.ISR) < len(meta.Replicas)
 	writable := meta.MinISR <= 0 || int64(healthyISR) >= meta.MinISR
-	source := firstUnhealthyReplica(meta.Replicas, healthy)
 	if source != 0 {
 		degraded = true
 	}
@@ -88,6 +104,8 @@ func (p ReplicaRepairPlanner) Plan(input ReplicaRepairPlanInput) ReplicaRepairDe
 		decision.BlockReason = replicaRepairBlockMinISRNotMet
 		return decision
 	}
+	replicas := failoverNodeSet(meta.Replicas)
+	isr := failoverNodeSet(meta.ISR)
 	target, ok := chooseReplicaRepairTarget(meta, input.Nodes, replicas, isr)
 	if !ok {
 		decision.Action = ReplicaRepairActionBlocked
@@ -97,6 +115,15 @@ func (p ReplicaRepairPlanner) Plan(input ReplicaRepairPlanInput) ReplicaRepairDe
 	decision.Action = ReplicaRepairActionCreateReplicaReplace
 	decision.TargetNode = target
 	return decision
+}
+
+func nodeHealthyInSlice(nodes []control.Node, nodeID uint64) bool {
+	for i := range nodes {
+		if nodes[i].NodeID == nodeID {
+			return control.NodeSchedulableForPlacement(nodes[i])
+		}
+	}
+	return false
 }
 
 func countHealthyISR(isr []uint64, healthy map[uint64]bool) int {

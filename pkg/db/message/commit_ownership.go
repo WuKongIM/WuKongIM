@@ -28,11 +28,140 @@ type appendBatchSlab struct {
 	checkpointEntries []*channelEntry
 }
 
+type appendBatchEntryPair struct {
+	entry *channelEntry
+	index int
+	pos   int
+}
+
+type appendBatchEntrySpan struct {
+	entry          *channelEntry
+	start          int
+	end            int
+	needCheckpoint bool
+}
+
+type appendBatchPendingResult struct {
+	index          int
+	successOutcome quorumlog.AppendOutcome
+}
+
+// appendBatchScratch pools temporary working slices and maps owned strictly
+// during one synchronous StoreAppendBatchInto call (never retained past return).
+type appendBatchScratch struct {
+	activeStoreList   []*ChannelStore
+	activeStoreSet    map[*ChannelStore]struct{}
+	groupIndexes      []int
+	pairs             []appendBatchEntryPair
+	spans             []appendBatchEntrySpan
+	entries           []*channelEntry
+	checkpointEntries []*channelEntry
+	lockedFlags       []bool
+	lockedCPFlags     []bool
+	pendingResults    []appendBatchPendingResult
+	stagedCommands    map[quorumlog.CommandID]durableProposalRecord
+	stagedLast        map[uint64]durableProposalRecord
+	stagedEntries     map[uint64]quorumlog.EntryIdentity
+}
+
 var (
-	commitOwnershipPool   sync.Pool
-	singleExactAppendPool sync.Pool
-	appendBatchSlabPool   sync.Pool
+	commitOwnershipPool    sync.Pool
+	singleExactAppendPool  sync.Pool
+	appendBatchSlabPool    sync.Pool
+	appendBatchScratchPool sync.Pool
 )
+
+func acquireAppendBatchScratch() *appendBatchScratch {
+	if raw := appendBatchScratchPool.Get(); raw != nil {
+		return raw.(*appendBatchScratch)
+	}
+	return &appendBatchScratch{}
+}
+
+func releaseAppendBatchScratch(s *appendBatchScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.activeStoreList[:cap(s.activeStoreList)])
+	if cap(s.activeStoreList) > maxPooledAppendBatchSlab {
+		s.activeStoreList = nil
+	} else {
+		s.activeStoreList = s.activeStoreList[:0]
+	}
+	if s.activeStoreSet != nil {
+		if len(s.activeStoreSet) > maxPooledAppendBatchSlab {
+			s.activeStoreSet = nil
+		} else {
+			clear(s.activeStoreSet)
+		}
+	}
+	if cap(s.groupIndexes) > maxPooledAppendBatchSlab {
+		s.groupIndexes = nil
+	} else {
+		s.groupIndexes = s.groupIndexes[:0]
+	}
+	clear(s.pairs[:cap(s.pairs)])
+	if cap(s.pairs) > maxPooledAppendBatchSlab {
+		s.pairs = nil
+	} else {
+		s.pairs = s.pairs[:0]
+	}
+	clear(s.spans[:cap(s.spans)])
+	if cap(s.spans) > maxPooledAppendBatchSlab {
+		s.spans = nil
+	} else {
+		s.spans = s.spans[:0]
+	}
+	clear(s.entries[:cap(s.entries)])
+	if cap(s.entries) > maxPooledAppendEntrySlices {
+		s.entries = nil
+	} else {
+		s.entries = s.entries[:0]
+	}
+	clear(s.checkpointEntries[:cap(s.checkpointEntries)])
+	if cap(s.checkpointEntries) > maxPooledAppendEntrySlices {
+		s.checkpointEntries = nil
+	} else {
+		s.checkpointEntries = s.checkpointEntries[:0]
+	}
+	if cap(s.lockedFlags) > maxPooledAppendEntrySlices {
+		s.lockedFlags = nil
+	} else {
+		s.lockedFlags = s.lockedFlags[:0]
+	}
+	if cap(s.lockedCPFlags) > maxPooledAppendEntrySlices {
+		s.lockedCPFlags = nil
+	} else {
+		s.lockedCPFlags = s.lockedCPFlags[:0]
+	}
+	if cap(s.pendingResults) > maxPooledAppendBatchSlab {
+		s.pendingResults = nil
+	} else {
+		s.pendingResults = s.pendingResults[:0]
+	}
+	if s.stagedCommands != nil {
+		if len(s.stagedCommands) > maxPooledAppendBatchSlab {
+			s.stagedCommands = nil
+		} else {
+			clear(s.stagedCommands)
+		}
+	}
+	if s.stagedLast != nil {
+		if len(s.stagedLast) > maxPooledAppendBatchSlab {
+			s.stagedLast = nil
+		} else {
+			clear(s.stagedLast)
+		}
+	}
+	if s.stagedEntries != nil {
+		if len(s.stagedEntries) > maxPooledAppendBatchSlab {
+			s.stagedEntries = nil
+		} else {
+			clear(s.stagedEntries)
+		}
+	}
+	appendBatchScratchPool.Put(s)
+}
 
 func acquireSingleExactAppendBuf() *singleExactAppendBuf {
 	if raw := singleExactAppendPool.Get(); raw != nil {
@@ -262,6 +391,7 @@ func (o *commitOwnership) buildRows(batch *engine.Batch) error {
 		var checkpoint *Checkpoint
 		if mutation.hasCheckpoint {
 			checkpoint = &mutation.checkpoint
+			mutation.entry.invalidateCheckpointLocked()
 		}
 		finishMQTT, err := mutation.entry.stageCommitRows(batch, mutation.rows, checkpoint, mutation.point, mutation.proposals, mutation.entries, ^uint64(0))
 		if err != nil {
@@ -291,6 +421,9 @@ func (o *commitOwnership) publishRows() error {
 		mutation.entry.publishCommittedRows(mutation.rows, mutation.nextLEO, mutation.proposals, mutation.entries)
 		if mutation.promise != nil {
 			mutation.entry.publishAuthorityPromiseLocked(*mutation.promise)
+		}
+		if mutation.hasCheckpoint {
+			mutation.entry.publishCheckpointLocked(mutation.checkpoint)
 		}
 	}
 	return nil

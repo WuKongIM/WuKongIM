@@ -38,6 +38,7 @@ func commitSet(batch *engine.Batch, key []byte, value []byte) error {
 	if err := batch.Set(key, value); err != nil {
 		return err
 	}
+	batch.MarkTracked()
 	return batch.Commit(true)
 }
 

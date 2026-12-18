@@ -69,7 +69,7 @@ func (p FailoverPlanner) Plan(input FailoverPlanInput) FailoverDecision {
 	if input.ActiveTask {
 		return FailoverDecision{Action: FailoverActionBlocked, BlockReason: failoverBlockActiveMigration}
 	}
-	meta := metadb.NormalizeChannelRuntimeMeta(input.Meta)
+	meta := metadb.NormalizeReadOnlyChannelRuntimeMeta(input.Meta)
 	healthy := failoverHealthyNodeSet(input.Nodes)
 	isr := failoverNodeSet(meta.ISR)
 	var best FailoverCandidateProbe

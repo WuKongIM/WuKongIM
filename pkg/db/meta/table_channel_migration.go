@@ -349,13 +349,15 @@ func (s *Shard) CreateChannelMigrationTask(ctx context.Context, task ChannelMigr
 	}
 	unlock := s.lock()
 	defer unlock()
+	s.db.channelMigrationActiveWitness.beginWrite(s.hashSlot)
+	defer s.db.channelMigrationActiveWitness.endWrite(s.hashSlot)
 
 	batch := s.db.engine.NewBatch()
 	defer batch.Close()
 	if err := s.stageCreateChannelMigrationTask(ctx, batch, task); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // GetChannelMigrationTask returns one migration task.
@@ -416,50 +418,92 @@ func (s *Shard) ListActiveChannelMigrationTaskPage(ctx context.Context, after Ch
 	if limit <= 0 {
 		return nil, after, true, nil
 	}
-	prefix := encodeChannelMigrationActiveIndexPrefix(s.hashSlot)
-	span := keycodec.NewPrefixSpan(prefix)
+	untracked0 := s.db.engine.UntrackedWriteGen()
+	var (
+		probeState uint64
+		canProve   bool
+	)
+	if after.ChannelID == "" && s.readSnapshot == nil {
+		if s.db.channelMigrationActiveWitness.isClean(s.hashSlot, &s.db.msgUpdateImportCount, untracked0) {
+			return nil, after, true, nil
+		}
+		probeState, canProve = s.db.channelMigrationActiveWitness.captureProbe(s.hashSlot, &s.db.msgUpdateImportCount, untracked0)
+	}
+	var (
+		prefixBuf [32]byte
+		startBuf  [128]byte
+		endBuf    [32]byte
+	)
+	prefix := appendChannelMigrationActiveIndexPrefix(prefixBuf[:0], s.hashSlot)
+	spanStart := prefix
+	spanEnd := keycodec.AppendPrefixEnd(endBuf[:0], prefix)
 	if after.ChannelID != "" {
 		if err := validateKeyString(after.ChannelID); err != nil {
 			return nil, after, false, err
 		}
-		span.Start = append(encodeChannelMigrationActiveIndexKey(s.hashSlot, after.ChannelID, after.ChannelType), 0)
+		spanStart = append(appendChannelMigrationActiveIndexKey(startBuf[:0], s.hashSlot, after.ChannelID, after.ChannelType), 0)
 	}
-	iter, err := s.db.engine.NewIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
+	iter, err := s.acquireTableReadIter(spanStart, spanEnd)
 	if err != nil {
 		return nil, after, false, err
 	}
-	defer iter.Close()
 
-	tasks := make([]ChannelMigrationTask, 0, limit)
-	ok := iter.First()
+	var (
+		tasks   []ChannelMigrationTask
+		scanErr error
+	)
+	firstOK := iter.First()
+	ok := firstOK
 	for scanned := 0; ok && scanned < limit; scanned++ {
 		if err := contextErr(ctx); err != nil {
-			return nil, after, false, err
+			scanErr = err
+			break
 		}
-		channelID, channelType, valid := decodeChannelMigrationActiveIndexKey(prefix, iter.Key())
+		channelID, channelType, valid := decodeChannelMigrationActiveIndexKey(prefix, iter.KeyView())
 		if !valid {
-			return nil, after, false, dberrors.ErrCorruptValue
+			scanErr = dberrors.ErrCorruptValue
+			break
 		}
-		value, err := iter.Value()
+		value, err := iter.ValueView()
 		if err != nil {
-			return nil, after, false, err
+			scanErr = err
+			break
 		}
 		taskID := string(value)
 		if err := validateKeyString(taskID); err != nil {
-			return nil, after, false, dberrors.ErrCorruptValue
+			scanErr = dberrors.ErrCorruptValue
+			break
 		}
 		task, exists, err := s.GetChannelMigrationTask(ctx, channelID, channelType, taskID)
 		if err != nil {
-			return nil, after, false, err
+			scanErr = err
+			break
 		}
 		after = ChannelMigrationTaskCursor{ChannelID: channelID, ChannelType: channelType}
 		if exists && task.IsActive() {
+			if tasks == nil {
+				initCap := limit
+				if initCap > 16 {
+					initCap = 16
+				}
+				tasks = make([]ChannelMigrationTask, 0, initCap)
+			}
 			tasks = append(tasks, task)
 		}
 		ok = iter.Next()
 	}
-	if err := iter.Error(); err != nil {
-		return nil, after, false, err
+	if scanErr == nil {
+		scanErr = iter.Error()
+	}
+	closeErr := engine.ReleaseViewIter(iter)
+	if scanErr == nil {
+		scanErr = closeErr
+	}
+	if scanErr != nil {
+		return nil, after, false, scanErr
+	}
+	if canProve && !firstOK {
+		s.db.channelMigrationActiveWitness.proveEmpty(s.hashSlot, probeState, &s.db.msgUpdateImportCount, untracked0, s.db.engine.UntrackedWriteGen())
 	}
 	return tasks, after, !ok, nil
 }
@@ -480,12 +524,14 @@ func (s *Shard) ClaimChannelMigrationTask(ctx context.Context, req ChannelMigrat
 	}
 	unlock := s.lock()
 	defer unlock()
+	s.db.channelMigrationActiveWitness.beginWrite(s.hashSlot)
+	defer s.db.channelMigrationActiveWitness.endWrite(s.hashSlot)
 	batch := s.db.engine.NewBatch()
 	defer batch.Close()
 	if err := s.stageClaimChannelMigrationTask(ctx, batch, req); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // AdvanceChannelMigrationTask applies a guarded phase/progress update.
@@ -495,12 +541,14 @@ func (s *Shard) AdvanceChannelMigrationTask(ctx context.Context, req ChannelMigr
 	}
 	unlock := s.lock()
 	defer unlock()
+	s.db.channelMigrationActiveWitness.beginWrite(s.hashSlot)
+	defer s.db.channelMigrationActiveWitness.endWrite(s.hashSlot)
 	batch := s.db.engine.NewBatch()
 	defer batch.Close()
 	if err := s.stageAdvanceChannelMigrationTask(ctx, batch, req); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // CountTerminalChannelMigrationTasksBefore counts terminal-index entries before a cutoff.

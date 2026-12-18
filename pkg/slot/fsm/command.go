@@ -818,16 +818,33 @@ func EncodeDeleteChannelCommand(channelID string, channelType int64) []byte {
 
 // EncodeUpsertChannelRuntimeMetaCommand encodes channel runtime metadata into a binary command.
 func EncodeUpsertChannelRuntimeMetaCommand(meta metadb.ChannelRuntimeMeta) []byte {
-	meta = canonicalizeChannelRuntimeMeta(meta)
+	meta = metadb.NormalizeReadOnlyChannelRuntimeMeta(meta)
 
-	buf := make([]byte, 0, headerSize+128)
+	var (
+		repStack [64]byte
+		isrStack [64]byte
+		repBytes []byte
+		isrBytes []byte
+	)
+	if len(meta.Replicas) <= 8 {
+		repBytes = putUint64Slice(repStack[:0], meta.Replicas)
+	} else {
+		repBytes = encodeUint64Slice(meta.Replicas)
+	}
+	if len(meta.ISR) <= 8 {
+		isrBytes = putUint64Slice(isrStack[:0], meta.ISR)
+	} else {
+		isrBytes = encodeUint64Slice(meta.ISR)
+	}
+	initCap := headerSize + 216 + len(meta.ChannelID) + len(meta.WriteFenceToken) + len(repBytes) + len(isrBytes)
+	buf := make([]byte, 0, initCap)
 	buf = append(buf, commandVersion, cmdTypeUpsertChannelRuntimeMeta)
 	buf = appendStringTLVField(buf, tagRuntimeMetaChannelID, meta.ChannelID)
 	buf = appendInt64TLVField(buf, tagRuntimeMetaChannelType, meta.ChannelType)
 	buf = appendUint64TLVField(buf, tagRuntimeMetaChannelEpoch, meta.ChannelEpoch)
 	buf = appendUint64TLVField(buf, tagRuntimeMetaLeaderEpoch, meta.LeaderEpoch)
-	buf = appendBytesTLVField(buf, tagRuntimeMetaReplicas, encodeUint64Slice(meta.Replicas))
-	buf = appendBytesTLVField(buf, tagRuntimeMetaISR, encodeUint64Slice(meta.ISR))
+	buf = appendBytesTLVField(buf, tagRuntimeMetaReplicas, repBytes)
+	buf = appendBytesTLVField(buf, tagRuntimeMetaISR, isrBytes)
 	buf = appendUint64TLVField(buf, tagRuntimeMetaLeader, meta.Leader)
 	buf = appendInt64TLVField(buf, tagRuntimeMetaMinISR, meta.MinISR)
 	buf = appendUint64TLVField(buf, tagRuntimeMetaStatus, uint64(meta.Status))
@@ -1930,7 +1947,7 @@ func decodeUpsertChannelRuntimeMeta(data []byte) (command, error) {
 		!haveFeatures || !haveLeaseUntilMS {
 		return nil, fmt.Errorf("%w: incomplete runtime metadata command", metadb.ErrCorruptValue)
 	}
-	return &upsertChannelRuntimeMetaCmd{meta: canonicalizeChannelRuntimeMeta(meta)}, nil
+	return &upsertChannelRuntimeMetaCmd{meta: metadb.NormalizeOwnedChannelRuntimeMeta(meta)}, nil
 }
 
 func decodeDeleteChannelRuntimeMeta(data []byte) (command, error) {
@@ -2267,6 +2284,16 @@ func canonicalizeUint64Set(values []uint64) []uint64 {
 		n++
 	}
 	return sorted[:n]
+}
+
+func putUint64Slice(dst []byte, values []uint64) []byte {
+	if len(values) == 0 {
+		return nil
+	}
+	for _, value := range values {
+		dst = binary.BigEndian.AppendUint64(dst, value)
+	}
+	return dst
 }
 
 func encodeUint64Slice(values []uint64) []byte {

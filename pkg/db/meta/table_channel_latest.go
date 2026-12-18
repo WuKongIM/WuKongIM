@@ -124,7 +124,7 @@ func (s *Shard) UpsertChannelLatest(ctx context.Context, latest ChannelLatest) e
 	if err := stageChannelLatest(batch, primaryKey, next); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 func (b *Batch) UpsertChannelLatest(hashSlot HashSlot, latest ChannelLatest) error {

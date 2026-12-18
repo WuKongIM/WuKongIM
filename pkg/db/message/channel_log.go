@@ -53,6 +53,9 @@ type channelEntry struct {
 	retentionRead atomic.Pointer[retentionReadState]
 	// checkpointMu serializes checkpoint reads followed by writes.
 	checkpointMu sync.Mutex
+	// checkpointCache retains the durable checkpoint under checkpointMu for
+	// unprotected channels, fenced by retentionGeneration and engine.UntrackedWriteGen.
+	checkpointCache checkpointCache
 	// leo caches the last durable message sequence after it is loaded.
 	leo atomic.Uint64
 	// loaded reports whether leo has been recovered from durable state.

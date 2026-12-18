@@ -349,7 +349,7 @@ func canonicalAdmissionBatch(items []PersonDirectoryAdmissionBatchItem) ([]Perso
 	canonical := append([]PersonDirectoryAdmissionBatchItem(nil), items...)
 	for i := range canonical {
 		item := &canonical[i]
-		item.RuntimeMeta = metadb.NormalizeChannelRuntimeMeta(item.RuntimeMeta)
+		item.RuntimeMeta = metadb.NormalizeReadOnlyChannelRuntimeMeta(item.RuntimeMeta)
 		if item.RuntimeMeta.ChannelID == "" || item.RuntimeMeta.ChannelType == 0 ||
 			item.Task.ChannelID != item.RuntimeMeta.ChannelID ||
 			item.Task.ChannelType != item.RuntimeMeta.ChannelType ||

@@ -32,7 +32,7 @@ func (s *Shard) ImportSubscriberSequence(ctx context.Context, n uint64) error {
 	if _, err = stageSubscriberSequence(b, subscriberSequenceKey(s.hashSlot), n); err != nil {
 		return err
 	}
-	return b.Commit(true)
+	return s.db.commitTrackedBatch(b, true)
 }
 
 // ImportSubscribers installs at most 4096 exact offline rows without assigning
@@ -63,6 +63,10 @@ func (s *Shard) ImportSubscribers(ctx context.Context, channelID string, channel
 	uids, _ = normalizeSubscriberUIDs(uids)
 	unlock := s.lock()
 	defer unlock()
+	s.db.subscriberWitness.beginWrite(s.hashSlot)
+	defer s.db.subscriberWitness.endWrite(s.hashSlot)
+	s.db.channelWitness.beginWrite(s.hashSlot)
+	defer s.db.channelWitness.endWrite(s.hashSlot)
 	sequence, err := s.SubscriberSequence(ctx)
 	if err != nil {
 		return err
@@ -112,7 +116,7 @@ func (s *Shard) ImportSubscribers(ctx context.Context, channelID string, channel
 	if err = s.stageChannel(b, chKey, ch); err != nil {
 		return err
 	}
-	if err = b.Commit(true); err != nil {
+	if err = s.db.commitTrackedBatch(b, true); err != nil {
 		return err
 	}
 	s.db.forgetChannel(chKey)

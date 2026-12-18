@@ -183,7 +183,7 @@ func (s *Shard) MarkAppliedHashSlotDelta(ctx context.Context, delta AppliedHashS
 	if err := batch.Set(encodeAppliedHashSlotDeltaKey(delta), nil); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // HasAppliedHashSlotDelta reports whether a migration delta was already applied.
@@ -244,7 +244,7 @@ func (s *Shard) DeleteAppliedHashSlotDelta(ctx context.Context, delta AppliedHas
 	if err := batch.Delete(encodeAppliedHashSlotDeltaKey(delta)); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // UpsertHashSlotMigrationOutbox stores a source delta outbox row.
@@ -264,7 +264,7 @@ func (s *Shard) UpsertHashSlotMigrationOutbox(ctx context.Context, row HashSlotM
 	if err := batch.Set(key, encodeHashSlotMigrationOutboxValue(row)); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // LoadHashSlotMigrationOutbox loads one source delta outbox row.
@@ -355,7 +355,7 @@ func (s *Shard) DeleteHashSlotMigrationOutbox(ctx context.Context, sourceSlot, t
 	if err := batch.Delete(encodeHashSlotMigrationOutboxKey(s.hashSlot, sourceSlot, targetSlot, sourceIndex)); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // DeleteHashSlotMigrationOutboxThrough removes outbox rows through sourceIndex.
@@ -382,7 +382,7 @@ func (s *Shard) DeleteHashSlotMigrationOutboxThrough(ctx context.Context, source
 	if err := batch.DeleteRange(engine.Span{Start: prefix, End: upper}); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // DeleteAllHashSlotMigrationOutbox removes every source delta outbox row for this shard.
@@ -399,7 +399,7 @@ func (s *Shard) DeleteAllHashSlotMigrationOutbox(ctx context.Context) error {
 	if err := batch.DeleteRange(engine.Span{Start: prefix, End: keycodec.PrefixEnd(prefix)}); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 func (s *Shard) validateHashSlotMigrationState(state HashSlotMigrationState) error {

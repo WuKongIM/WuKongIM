@@ -369,7 +369,7 @@ func (s *Shard) UpsertUserChannelMembership(ctx context.Context, membership User
 	if err := stageUserChannelMembership(batch, s.hashSlot, primaryKey, existing, exists, next); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // EnsureUserChannelMembership creates one membership when absent and advances
@@ -402,7 +402,7 @@ func (s *Shard) EnsureUserChannelMembership(ctx context.Context, membership User
 	if err := stageUserChannelMembership(batch, s.hashSlot, primaryKey, existing, exists, next); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // SetUserChannelMembershipActivatedAt changes directory priority for a live
@@ -492,7 +492,7 @@ func (s *Shard) mutateUserChannelMembership(ctx context.Context, uid string, key
 	if err := stageUserChannelMembership(batch, s.hashSlot, primaryKey, existing, true, next); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // DeleteUserChannelMembership removes one UID-owned channel membership row.

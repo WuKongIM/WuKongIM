@@ -83,6 +83,7 @@ func (l *ChannelLog) appendHistory(ctx context.Context, point EpochPoint) error 
 	if err := l.stageCatalog(batch); err != nil {
 		return err
 	}
+	batch.MarkTracked()
 	return batch.Commit(true)
 }
 
@@ -112,6 +113,7 @@ func (l *ChannelLog) truncateHistoryTo(ctx context.Context, leo uint64) error {
 	if err := l.stageCatalog(batch); err != nil {
 		return err
 	}
+	batch.MarkTracked()
 	return batch.Commit(true)
 }
 
