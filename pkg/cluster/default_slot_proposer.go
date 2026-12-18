@@ -36,6 +36,9 @@ type defaultSlotProposer struct {
 	contentEpoch func(context.Context) (uint64, error)
 	// metaCreateObserver receives one result at this authoritative proposal boundary.
 	metaCreateObserver clusterchannels.MetaCreateObserver
+	// leaderCoalescer optionally merges concurrent local and forwarded
+	// person-directory Slot batch proposals arriving at this Slot leader.
+	leaderCoalescer *personDirectorySlotCoalescer
 }
 
 type leaderSummaryReader interface {
@@ -57,6 +60,13 @@ func (p defaultSlotProposer) IsLocalLeader(slotID uint32) bool {
 
 // Propose submits one decoded cluster Slot command to the local Multi-Raft runtime.
 func (p defaultSlotProposer) Propose(ctx context.Context, slotID uint32, payload []byte) error {
+	if p.leaderCoalescer != nil {
+		if hashSlot, command, err := propose.DecodePayload(payload); err == nil {
+			if kind := personDirCoalesceKindFromCommand(command); kind != personDirCoalesceNone {
+				return p.leaderCoalescer.submitEncoded(ctx, kind, slotID, hashSlot, command)
+			}
+		}
+	}
 	_, err := p.propose(ctx, slotID, payload, false)
 	return err
 }

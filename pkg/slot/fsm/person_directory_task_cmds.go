@@ -21,6 +21,78 @@ const (
 	personDirectoryAdmissionPrefix   = 18
 )
 
+// PersonDirectoryBatchCommandKind identifies one coalescible person-directory
+// Slot batch command type from its wire header.
+type PersonDirectoryBatchCommandKind uint8
+
+const (
+	// PersonDirectoryBatchCommandNone indicates a non-person-directory or invalid command.
+	PersonDirectoryBatchCommandNone PersonDirectoryBatchCommandKind = iota
+	// PersonDirectoryBatchCommandAdmit identifies AdmitPersonDirectoryTaskBatch.
+	PersonDirectoryBatchCommandAdmit
+	// PersonDirectoryBatchCommandMembership identifies EnsureUserChannelMembershipBatch.
+	PersonDirectoryBatchCommandMembership
+	// PersonDirectoryBatchCommandComplete identifies CompletePersonDirectoryTaskBatch.
+	PersonDirectoryBatchCommandComplete
+)
+
+// ClassifyPersonDirectoryBatchCommand classifies a Slot FSM command in O(1)
+// time by inspecting its 2-byte version/type header without decoding entries.
+func ClassifyPersonDirectoryBatchCommand(data []byte) PersonDirectoryBatchCommandKind {
+	if len(data) < headerSize || data[0] != commandVersion {
+		return PersonDirectoryBatchCommandNone
+	}
+	switch data[1] {
+	case cmdTypeAdmitPersonDirectoryTaskBatch:
+		return PersonDirectoryBatchCommandAdmit
+	case cmdTypeEnsureUserChannelMembershipBatch:
+		return PersonDirectoryBatchCommandMembership
+	case cmdTypeCompletePersonDirectoryTaskBatch:
+		return PersonDirectoryBatchCommandComplete
+	default:
+		return PersonDirectoryBatchCommandNone
+	}
+}
+
+// DecodeAdmitPersonDirectoryTaskBatchItems decodes and validates a canonical
+// person-directory admission batch command.
+func DecodeAdmitPersonDirectoryTaskBatchItems(data []byte) ([]PersonDirectoryAdmissionBatchItem, error) {
+	if ClassifyPersonDirectoryBatchCommand(data) != PersonDirectoryBatchCommandAdmit {
+		return nil, metadb.ErrInvalidArgument
+	}
+	decoded, err := decodeAdmitPersonDirectoryTaskBatch(data[headerSize:])
+	if err != nil {
+		return nil, err
+	}
+	return decoded.(*admitPersonDirectoryTaskBatchCmd).items, nil
+}
+
+// DecodeEnsureUserChannelMembershipBatchItems decodes and validates a canonical
+// person-directory membership batch command.
+func DecodeEnsureUserChannelMembershipBatchItems(data []byte) ([]UserChannelMembershipBatchItem, error) {
+	if ClassifyPersonDirectoryBatchCommand(data) != PersonDirectoryBatchCommandMembership {
+		return nil, metadb.ErrInvalidArgument
+	}
+	decoded, err := decodeEnsureUserChannelMembershipBatch(data[headerSize:])
+	if err != nil {
+		return nil, err
+	}
+	return decoded.(*ensureUserChannelMembershipBatchCmd).items, nil
+}
+
+// DecodeCompletePersonDirectoryTaskBatchItems decodes and validates a canonical
+// person-directory completion batch command.
+func DecodeCompletePersonDirectoryTaskBatchItems(data []byte) ([]PersonDirectoryCompletionBatchItem, error) {
+	if ClassifyPersonDirectoryBatchCommand(data) != PersonDirectoryBatchCommandComplete {
+		return nil, metadb.ErrInvalidArgument
+	}
+	decoded, err := decodeCompletePersonDirectoryTaskBatch(data[headerSize:])
+	if err != nil {
+		return nil, err
+	}
+	return decoded.(*completePersonDirectoryTaskBatchCmd).items, nil
+}
+
 // UserChannelMembershipBatchItem binds one membership row to its logical hash slot.
 type UserChannelMembershipBatchItem struct {
 	HashSlot   uint16

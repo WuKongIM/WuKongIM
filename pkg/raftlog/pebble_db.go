@@ -16,7 +16,7 @@ import (
 const (
 	defaultSnapshotChunkSize              uint64 = 8 << 20
 	defaultWriteBatchMaxWait                     = 5 * time.Millisecond
-	defaultAdaptiveBurstWriteBatchMaxWait        = 12 * time.Millisecond
+	defaultAdaptiveBurstWriteBatchMaxWait        = 7 * time.Millisecond
 	defaultAdaptiveBurstIdleWindow               = 25 * time.Millisecond
 	defaultWriteBatchMaxItems                    = 128
 	maxWriteBatchItems                           = 1024
