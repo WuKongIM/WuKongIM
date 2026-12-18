@@ -179,6 +179,10 @@ type Node struct {
 	messageEventFinishCoalescer *messageEventFinishCoalescer
 	// pendingRPCHandlers stores public RPC handlers until the default transport exists.
 	pendingRPCHandlers map[uint8]clusternet.Handler
+	// localPersonPrepare invokes the registered person-directory preparation
+	// receiver directly for local-node calls without JSON marshal/unmarshal,
+	// sharing the same bounded owned/gate admission channels as RPC 109.
+	localPersonPrepare func(context.Context, []metadb.PersonDirectoryTaskLocation) ([]metadb.PersonDirectoryAppendFence, error)
 	// registeredRPCHandlers records handlers installed on the current default transport.
 	registeredRPCHandlers map[uint8]struct{}
 	// routeAuthorityWatchers receive best-effort route authority change events.

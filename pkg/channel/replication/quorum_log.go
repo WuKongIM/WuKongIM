@@ -197,13 +197,27 @@ func (l *quorumLog) Install(ctx context.Context, authority Authority) (installed
 			return Installed{}, ch.ErrNotReady
 		}
 	}
-	recovered, err := repairQuorumPrefix(ctx, recoveryRepairRequest{
-		ChannelKey: authority.Key, ChannelID: authority.ChannelID, Leader: authority.Leader, Local: l.cfg.Local,
-		Voters: authority.Voters, Quorum: authority.WriteQuorum, Selection: selection,
-		Timeout: l.cfg.RecoveryTimeout, MaxPageBytes: l.cfg.RecoveryPageBytes,
-	}, l.cfg.Recovery, l.cfg.Store)
-	if err != nil {
-		return Installed{}, err
+	// When authority promises are active, the Round-1 recovery probe already
+	// persisted this authority's durable promise on the local leader before
+	// reading selection.LocalState. If no convergence is needed and that local
+	// state already matches the selected quorum frontier (always true for
+	// brand-new empty channels and clean committed cold reloads), skip the
+	// redundant second local Store.Load inside repairQuorumPrefix.
+	var recovered ReplicaState
+	if promise != (AuthorityID{}) && !selection.NeedsConvergence && selection.HasLocalState &&
+		selection.LocalState.LEO == selection.Index &&
+		selection.LocalState.Committed == selection.Index &&
+		selection.LocalState.TailIdentity == selection.Identity {
+		recovered = selection.LocalState
+	} else {
+		recovered, err = repairQuorumPrefix(ctx, recoveryRepairRequest{
+			ChannelKey: authority.Key, ChannelID: authority.ChannelID, Leader: authority.Leader, Local: l.cfg.Local,
+			Voters: authority.Voters, Quorum: authority.WriteQuorum, Selection: selection,
+			Timeout: l.cfg.RecoveryTimeout, MaxPageBytes: l.cfg.RecoveryPageBytes,
+		}, l.cfg.Recovery, l.cfg.Store)
+		if err != nil {
+			return Installed{}, err
+		}
 	}
 	installedFrontier := recovered
 	// A quorum-proved empty log has no durable effect that needs a standalone

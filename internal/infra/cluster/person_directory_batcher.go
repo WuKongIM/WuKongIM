@@ -24,10 +24,15 @@ const (
 	personDirectoryQueueMaxItems = 4096
 	// Cold channels collect briefly for Slot-grouped proposals. Ready channels
 	// bypass this owner entirely; low-rate first sends never wait a 50ms window.
-	personDirectoryBatchTargetItems = 32
-	personDirectoryBatchMaxActive   = 8
-	personDirectoryBatchCollectWait = time.Millisecond
-	personDirectoryBatchTimeout     = 4 * time.Second
+	// While another batch is already active, subsequent waves use a wider
+	// adaptive burst window (still sealing immediately at targetItems) so
+	// cold-creation storms coalesce into full Slot batches instead of firing
+	// 1-item waves every millisecond.
+	personDirectoryBatchTargetItems      = 32
+	personDirectoryBatchMaxActive        = 8
+	personDirectoryBatchCollectWait      = time.Millisecond
+	personDirectoryBatchBurstCollectWait = 20 * time.Millisecond
+	personDirectoryBatchTimeout          = 4 * time.Second
 )
 
 type personDirectoryBatchNode interface {
@@ -79,15 +84,16 @@ type personDirectoryBatcher struct {
 	// maxQueued bounds owned directory mutations independently from active batches.
 	maxQueued int
 	// capacity is closed and replaced whenever queued ownership is released.
-	capacity    chan struct{}
-	collectWait time.Duration
-	targetItems int
-	timeout     time.Duration
-	active      chan struct{}
-	stopped     bool
-	owners      int
-	stoppedDone chan struct{}
-	stopOnce    sync.Once
+	capacity         chan struct{}
+	collectWait      time.Duration
+	burstCollectWait time.Duration
+	targetItems      int
+	timeout          time.Duration
+	active           chan struct{}
+	stopped          bool
+	owners           int
+	stoppedDone      chan struct{}
+	stopOnce         sync.Once
 }
 
 type personDirectoryBatch struct {
@@ -119,7 +125,7 @@ func newPersonDirectoryBatcher(node personDirectoryBatchNode, goroutines *gorunt
 	}
 	return &personDirectoryBatcher{
 		node: node, goroutines: goroutines, ctx: ctx, cancel: cancel,
-		collectWait: personDirectoryBatchCollectWait,
+		collectWait: personDirectoryBatchCollectWait, burstCollectWait: personDirectoryBatchBurstCollectWait,
 		targetItems: personDirectoryBatchTargetItems, timeout: personDirectoryBatchTimeout,
 		active: make(chan struct{}, personDirectoryBatchMaxActive), capacity: make(chan struct{}),
 		maxQueued: personDirectoryQueueMaxItems, inflight: make(map[personDirectoryKey]*personDirectoryEntry), stoppedDone: make(chan struct{}),
@@ -394,8 +400,16 @@ func (b *personDirectoryBatcher) detach(waiter *personDirectoryWaiter) {
 	b.mu.Unlock()
 }
 
+func (b *personDirectoryBatcher) collectWaitForRun() time.Duration {
+	wait := b.collectWait
+	if b.burstCollectWait > wait && wait == personDirectoryBatchCollectWait && len(b.active) > 0 {
+		return b.burstCollectWait
+	}
+	return wait
+}
+
 func (b *personDirectoryBatcher) run(batch *personDirectoryBatch) {
-	timer := time.NewTimer(b.collectWait)
+	timer := time.NewTimer(b.collectWaitForRun())
 	select {
 	case <-batch.trigger:
 		if !timer.Stop() {

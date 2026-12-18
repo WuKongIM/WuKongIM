@@ -321,7 +321,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		store: cfg.Store, peers: peers, executor: executor,
 		maxBatchBytes: cfg.BatchBytes, timers: localTimers,
 	}
-	localProbeWorkers := min(4, cfg.LocalWorkers)
+	localProbeWorkers := min(16, cfg.LocalWorkers)
 	localProbePool, err := workqueue.NewBoundedBatchPool(workqueue.BoundedBatchPoolConfig[localRecoveryProbeItem]{
 		Name: "channel_quorum_local_probe", Goroutines: cfg.Goroutines, Task: goruntimeregistry.TaskChannelQuorumOwner,
 		Workers: localProbeWorkers, QueueSize: cfg.QueueItems, ReleaseTimeout: cfg.CloseTimeout,
