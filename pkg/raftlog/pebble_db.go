@@ -14,10 +14,12 @@ import (
 )
 
 const (
-	defaultSnapshotChunkSize  uint64 = 8 << 20
-	defaultWriteBatchMaxWait         = 5 * time.Millisecond
-	defaultWriteBatchMaxItems        = 128
-	maxWriteBatchItems               = 1024
+	defaultSnapshotChunkSize              uint64 = 8 << 20
+	defaultWriteBatchMaxWait                     = 5 * time.Millisecond
+	defaultAdaptiveBurstWriteBatchMaxWait        = 12 * time.Millisecond
+	defaultAdaptiveBurstIdleWindow               = 25 * time.Millisecond
+	defaultWriteBatchMaxItems                    = 128
+	maxWriteBatchItems                           = 1024
 )
 
 // Options configures durable raft log storage.
@@ -35,6 +37,14 @@ type Options struct {
 	// WriteBatchMaxWait bounds how long the durable writer waits for writes from
 	// other Raft scopes to share one Pebble sync. Zero selects the default.
 	WriteBatchMaxWait time.Duration
+	// AdaptiveBurstWriteBatchMaxWait optionally widens WriteBatchMaxWait during
+	// sustained multi-Slot bursts (when a write follows a multi-request flush or
+	// sees additional queued writers within AdaptiveBurstIdleWindow), while
+	// keeping idle and single-Slot sequential traffic on WriteBatchMaxWait.
+	AdaptiveBurstWriteBatchMaxWait time.Duration
+	// AdaptiveBurstIdleWindow bounds how long after a physical flush completes
+	// the next multi-Slot arrival still counts as part of an active burst.
+	AdaptiveBurstIdleWindow time.Duration
 	// WriteBatchMaxItems bounds the number of Raft mutations committed by one
 	// Pebble sync. Zero selects the default.
 	WriteBatchMaxItems int
@@ -150,8 +160,20 @@ func normalizeOptions(path string, opts Options) (Options, error) {
 	if opts.WriteBatchMaxWait < 0 {
 		return Options{}, errors.New("raftstorage: write batch max wait must be non-negative")
 	}
+	if opts.AdaptiveBurstWriteBatchMaxWait < 0 {
+		return Options{}, errors.New("raftstorage: adaptive burst write batch max wait must be non-negative")
+	}
+	if opts.AdaptiveBurstIdleWindow < 0 {
+		return Options{}, errors.New("raftstorage: adaptive burst idle window must be non-negative")
+	}
 	if opts.WriteBatchMaxWait == 0 {
 		opts.WriteBatchMaxWait = defaultWriteBatchMaxWait
+	}
+	if opts.AdaptiveBurstWriteBatchMaxWait == 0 && opts.WriteBatchMaxWait == defaultWriteBatchMaxWait {
+		opts.AdaptiveBurstWriteBatchMaxWait = defaultAdaptiveBurstWriteBatchMaxWait
+	}
+	if opts.AdaptiveBurstWriteBatchMaxWait > 0 && opts.AdaptiveBurstIdleWindow == 0 {
+		opts.AdaptiveBurstIdleWindow = defaultAdaptiveBurstIdleWindow
 	}
 	if opts.WriteBatchMaxItems < 0 || opts.WriteBatchMaxItems > maxWriteBatchItems {
 		return Options{}, errors.New("raftstorage: write batch max items must be between 1 and 1024")

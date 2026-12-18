@@ -183,6 +183,9 @@ type Node struct {
 	// receiver directly for local-node calls without JSON marshal/unmarshal,
 	// sharing the same bounded owned/gate admission channels as RPC 109.
 	localPersonPrepare func(context.Context, []metadb.PersonDirectoryTaskLocation) ([]metadb.PersonDirectoryAppendFence, error)
+	// personDirCoalescer merges concurrent same-(kind, slotID) person-directory
+	// Raft proposals while another proposal for that lane is already in flight.
+	personDirCoalescer atomic.Pointer[personDirectorySlotCoalescer]
 	// registeredRPCHandlers records handlers installed on the current default transport.
 	registeredRPCHandlers map[uint8]struct{}
 	// routeAuthorityWatchers receive best-effort route authority change events.
@@ -305,6 +308,7 @@ func New(cfg Config, opts ...Option) (*Node, error) {
 	}
 	node.releaseWriteAdmissionFn = node.maintenanceAdmissionMu.RUnlock
 	node.presenceBoot = boot
+	node.personDirCoalescer.Store(newPersonDirectorySlotCoalescerWithRegistry(node.Propose, cfg.Goroutines))
 	for _, opt := range opts {
 		if opt != nil {
 			opt(node)

@@ -857,7 +857,10 @@ func (n *Node) AdmitPersonDirectoryTaskWaves(ctx context.Context, tasks []metadb
 				}
 				continue
 			}
-			proposals = append(proposals, personDirectoryProposal{slotID: slotID, hashSlot: items[0].HashSlot, command: command, indices: indices})
+			proposals = append(proposals, personDirectoryProposal{
+				slotID: slotID, hashSlot: items[0].HashSlot, command: command, indices: indices,
+				kind: personDirCoalesceAdmit, admit: items,
+			})
 		}
 	}
 	if observer, ok := n.cfg.Channel.Observer.(channels.AppendStageObserver); ok {
@@ -966,6 +969,7 @@ func (n *Node) EnsureUserChannelMembershipWaves(ctx context.Context, memberships
 			}
 			proposals = append(proposals, personDirectoryProposal{
 				slotID: slotID, hashSlot: items[0].HashSlot, command: command, indices: indices,
+				kind: personDirCoalesceMembership, memberships: items,
 			})
 		}
 	}
@@ -982,10 +986,14 @@ func (n *Node) EnsureUserChannelMembershipWaves(ctx context.Context, memberships
 type personDirectoryProposalBudgetKey struct{}
 
 type personDirectoryProposal struct {
-	slotID   uint32
-	hashSlot uint16
-	command  []byte
-	indices  []int
+	slotID      uint32
+	hashSlot    uint16
+	command     []byte
+	indices     []int
+	kind        personDirCoalesceKind
+	admit       []metafsm.PersonDirectoryAdmissionBatchItem
+	memberships []metafsm.UserChannelMembershipBatchItem
+	completions []metafsm.PersonDirectoryCompletionBatchItem
 }
 
 func (n *Node) submitPersonDirectoryProposalWaves(ctx context.Context, proposals []personDirectoryProposal, emit func(int, error)) {
@@ -1048,6 +1056,9 @@ func (n *Node) runPersonDirectoryProposal(ctx context.Context, proposal personDi
 				return ctx.Err()
 			}
 		}
+	}
+	if coalescer := n.personDirCoalescer.Load(); coalescer != nil && proposal.kind != personDirCoalesceNone {
+		return coalescer.submit(ctx, proposal)
 	}
 	return n.Propose(ctx, ProposeRequest{Command: proposal.command, Target: ProposeTarget{
 		HashSlot: proposal.hashSlot, HasHashSlot: true, SlotID: proposal.slotID, HasSlotID: true,

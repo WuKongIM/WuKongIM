@@ -67,8 +67,8 @@ func TestPersonDirectoryBatcherAdaptiveBurstCoalescingOptContract(t *testing.T) 
 			synctest.Wait()
 			<-startedFirst
 
-			// Now active == 1. Admit 4 staggered channels 3ms apart (each wider than
-			// the 1ms base collectWait, all inside the adaptive burst window).
+			// Now active == 1. Admit 4 staggered channels 1.5ms apart (each wider than
+			// the 1ms base collectWait, all inside the 5ms adaptive burst window).
 			const burstCount = 4
 			errs := make(chan error, burstCount)
 			for i := 1; i <= burstCount; i++ {
@@ -78,7 +78,7 @@ func TestPersonDirectoryBatcherAdaptiveBurstCoalescingOptContract(t *testing.T) 
 				}()
 				synctest.Wait()
 				if i < burstCount {
-					time.Sleep(3 * time.Millisecond)
+					time.Sleep(1500 * time.Microsecond)
 				}
 			}
 

@@ -63,8 +63,11 @@ It does not own product policy or expose Pebble-specific APIs to callers.
   store aligns `LBaseMaxBytes` (256 MiB), `TargetFileSizeBase` (16 MiB, doubling
   up to 128 MiB), and `FlushSplitBytes` (32 MiB) with its 64 MiB memtable.
 - The durable commit coordinator defaults to one shard and a 500-microsecond
-  wait window (with optional burst widening enabled on `MetaDB` up to 4 ms when
-  arrivals follow a prior commit within 25 ms, keeping idle writes at 500 µs).
+  wait window (with optional burst widening enabled on `MetaDB` up to 12 ms when
+  arrivals follow a prior commit within 25 ms, keeping idle writes at 500 µs;
+  `pkg/raftlog` similarly widens its 5 ms default batch wait to 12 ms only during
+  multi-Slot bursts where a prior batch carried >=2 writes or siblings are queued
+  within 25 ms, keeping single-Slot sequential writes on 5 ms).
   Expiry admits only one bounded snapshot of already-queued work;
   later arrivals cannot prolong that cohort. Request, record and byte limits,
   lane fairness and synchronous durability remain in force. Metadata can opt into

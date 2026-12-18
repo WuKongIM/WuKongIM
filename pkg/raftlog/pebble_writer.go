@@ -171,13 +171,17 @@ func (db *DB) runWriteWorker() {
 		marshalBuf: make([]byte, 0, 4096),
 	}
 
+	var lastFlushFinishedAt time.Time
+	lastBatchLen := 0
+
 	for {
 		req, ok := <-db.writeCh
 		if !ok {
 			return
 		}
 
-		timer.Reset(db.options.WriteBatchMaxWait)
+		wait := db.writeBatchWaitFor(time.Now(), lastFlushFinishedAt, lastBatchLen)
+		timer.Reset(wait)
 		reqs, closed, timerFired := collectWriteRequestsInto(scratch.reqs[:0], req, db.writeCh, db.options.WriteBatchMaxItems, timer.C)
 		scratch.reqs = reqs
 		if !timerFired && !timer.Stop() {
@@ -186,7 +190,12 @@ func (db *DB) runWriteWorker() {
 			default:
 			}
 		}
+		batchLen := len(reqs)
 		err := db.flushWriteRequestsWithScratch(reqs, &scratch)
+		if db.options.AdaptiveBurstWriteBatchMaxWait > db.options.WriteBatchMaxWait {
+			lastBatchLen = batchLen
+			lastFlushFinishedAt = time.Now()
+		}
 		for i, req := range reqs {
 			reqs[i] = nil
 			done := req.done
@@ -205,6 +214,22 @@ func (db *DB) runWriteWorker() {
 			return
 		}
 	}
+}
+
+// writeBatchWaitFor selects the widened adaptive burst window only during
+// genuine multi-Slot concurrency (a prior multi-item flush or queued siblings
+// arriving within AdaptiveBurstIdleWindow). Idle and single-Slot sequential
+// traffic always stay on the base WriteBatchMaxWait.
+func (db *DB) writeBatchWaitFor(now time.Time, lastFlushFinishedAt time.Time, lastBatchLen int) time.Duration {
+	base := db.options.WriteBatchMaxWait
+	burst := db.options.AdaptiveBurstWriteBatchMaxWait
+	if burst > base &&
+		!lastFlushFinishedAt.IsZero() &&
+		now.Sub(lastFlushFinishedAt) <= db.options.AdaptiveBurstIdleWindow &&
+		(lastBatchLen >= 2 || len(db.writeCh) > 0) {
+		return burst
+	}
+	return base
 }
 
 // collectWriteRequests waits for a bounded cross-scope write batch. The timer

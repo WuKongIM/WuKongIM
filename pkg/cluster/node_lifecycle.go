@@ -52,6 +52,9 @@ func (n *Node) Start(ctx context.Context) (err error) {
 		return err
 	}
 	n.invalidateWriteProbeProof()
+	if c := n.personDirCoalescer.Load(); c == nil || c.isClosed() {
+		n.personDirCoalescer.Store(newPersonDirectorySlotCoalescerWithRegistry(n.Propose, n.cfg.Goroutines))
+	}
 	n.stopping.Store(false)
 	resources := n.startResources()
 	if err := n.group.Start(ctx, resources...); err != nil {
@@ -170,6 +173,9 @@ func (n *Node) Stop(ctx context.Context) error {
 	}
 	if n.defaultSlotProxy != nil {
 		n.defaultSlotProxy.CloseSendPermissionReads()
+	}
+	if c := n.personDirCoalescer.Load(); c != nil {
+		c.Close()
 	}
 	if n.defaultChannels {
 		if n.channelRPCGateway != nil {
