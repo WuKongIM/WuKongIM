@@ -3,10 +3,10 @@ package cluster
 import (
 	"context"
 	"encoding/json"
-	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"sync"
 	"time"
 
+	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
@@ -33,6 +33,38 @@ type personPrepareResponse struct {
 func (n *Node) SetPersonDirectoryPreparation(prepare func(context.Context, []metadb.PersonDirectoryTaskEntry) []error) {
 	gate := make(chan struct{}, 8)
 	owned := make(chan struct{}, 32)
+	runBounded := func(ctx context.Context, tasks []metadb.PersonDirectoryTaskLocation) ([]metadb.PersonDirectoryAppendFence, error) {
+		if prepare == nil || len(tasks) == 0 || len(tasks) > personPrepareMaxItems {
+			return nil, metadb.ErrInvalidArgument
+		}
+		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		select {
+		case owned <- struct{}{}:
+			defer func() { <-owned }()
+		default:
+			return nil, ErrRouteNotReady
+		}
+		if err := n.ensureForeground(); err != nil {
+			return nil, err
+		}
+		select {
+		case gate <- struct{}{}:
+			defer func() { <-gate }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return n.preparePersonDirectoryLocalFences(ctx, tasks, prepare)
+	}
+	n.mu.Lock()
+	n.localPersonPrepare = runBounded
+	n.mu.Unlock()
 	n.RegisterRPC(clusternet.RPCPersonDirectoryPrepare, clusternet.HandlerFunc(func(ctx context.Context, payload []byte) ([]byte, error) {
 		if len(payload) > personPrepareMaxBytes || prepare == nil {
 			return nil, metadb.ErrInvalidArgument
@@ -219,6 +251,41 @@ func (n *Node) PreparePersonDirectoryTaskWaves(ctx context.Context, tasks []meta
 }
 
 func (n *Node) callPersonDirectoryPreparation(ctx context.Context, nodeID uint64, tasks []metadb.PersonDirectoryTaskLocation) ([]metadb.PersonDirectoryAppendFence, error) {
+	if nodeID == n.cfg.NodeID {
+		n.mu.RLock()
+		localFn := n.localPersonPrepare
+		handler := n.pendingRPCHandlers[clusternet.RPCPersonDirectoryPrepare]
+		n.mu.RUnlock()
+		if localFn != nil {
+			ready, err := localFn(ctx, tasks)
+			if err != nil {
+				return nil, err
+			}
+			if len(ready) != len(tasks) {
+				return nil, ErrRouteNotReady
+			}
+			return ready, nil
+		}
+		if handler == nil {
+			return nil, ErrRouteNotReady
+		}
+		payload, err := json.Marshal(personPrepareRequest{Version: 1, Tasks: tasks})
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) > personPrepareMaxBytes {
+			return nil, metadb.ErrInvalidArgument
+		}
+		response, err := handler.HandleRPC(ctx, payload)
+		if err != nil {
+			return nil, err
+		}
+		var result personPrepareResponse
+		if len(response) > personPrepareMaxBytes || json.Unmarshal(response, &result) != nil || result.Version != 1 || len(result.Ready) != len(tasks) {
+			return nil, ErrRouteNotReady
+		}
+		return result.Ready, nil
+	}
 	payload, err := json.Marshal(personPrepareRequest{Version: 1, Tasks: tasks})
 	if err != nil {
 		return nil, err
@@ -226,18 +293,7 @@ func (n *Node) callPersonDirectoryPreparation(ctx context.Context, nodeID uint64
 	if len(payload) > personPrepareMaxBytes {
 		return nil, metadb.ErrInvalidArgument
 	}
-	var response []byte
-	if nodeID == n.cfg.NodeID {
-		n.mu.RLock()
-		handler := n.pendingRPCHandlers[clusternet.RPCPersonDirectoryPrepare]
-		n.mu.RUnlock()
-		if handler == nil {
-			return nil, ErrRouteNotReady
-		}
-		response, err = handler.HandleRPC(ctx, payload)
-	} else {
-		response, err = n.CallRPC(ctx, nodeID, clusternet.RPCPersonDirectoryPrepare, payload)
-	}
+	response, err := n.CallRPC(ctx, nodeID, clusternet.RPCPersonDirectoryPrepare, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -249,6 +305,14 @@ func (n *Node) callPersonDirectoryPreparation(ctx context.Context, nodeID uint64
 }
 
 func (n *Node) preparePersonDirectoryLocal(ctx context.Context, tasks []metadb.PersonDirectoryTaskLocation, prepare func(context.Context, []metadb.PersonDirectoryTaskEntry) []error) ([]byte, error) {
+	ready, err := n.preparePersonDirectoryLocalFences(ctx, tasks, prepare)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(personPrepareResponse{Version: 1, Ready: ready})
+}
+
+func (n *Node) preparePersonDirectoryLocalFences(ctx context.Context, tasks []metadb.PersonDirectoryTaskLocation, prepare func(context.Context, []metadb.PersonDirectoryTaskEntry) []error) ([]metadb.PersonDirectoryAppendFence, error) {
 	if n.defaultSlotMetaDB == nil || n.defaultSlotProposer == nil {
 		return nil, ErrNotStarted
 	}
@@ -266,6 +330,8 @@ func (n *Node) preparePersonDirectoryLocal(ctx context.Context, tasks []metadb.P
 	candidates := make([]metadb.PersonDirectoryTaskEntry, 0, len(tasks))
 	expected := make([]uint64, len(tasks))
 	valid := make([]bool, len(tasks))
+	var missingIndices []int
+	var missingReads []metadb.PermissionFactRead
 	for i, route := range routes {
 		if route.Err != nil || route.Route.HashSlot != uint16(tasks[i].HashSlot) || !n.defaultSlotProposer.IsLocalLeader(route.Route.SlotID) {
 			continue
@@ -285,19 +351,27 @@ func (n *Node) preparePersonDirectoryLocal(ctx context.Context, tasks []metadb.P
 		} else {
 			// Completion deletes the task and publishes Ready atomically, but a
 			// concurrent Channel cache fill can still retain the earlier Pending
-			// row. Capture the completed generation from storage, not that cache.
-			// This is only a candidate: the fresh authoritative batch below must
-			// still prove the same generation and complete runtime append fence.
-			facts, err := n.defaultSlotMetaDB.ReadPermissionSnapshot(ctx, []metadb.PermissionFactRead{{
+			// row. Batch those storage snapshot probes below; this preliminary
+			// generation is only a candidate verified by the fresh authoritative
+			// batch after projection.
+			missingIndices = append(missingIndices, i)
+			missingReads = append(missingReads, metadb.PermissionFactRead{
 				Kind: metadb.PermissionFactChannel, HashSlot: route.Route.HashSlot,
 				ChannelID: tasks[i].ChannelID, ChannelType: 1,
-			}})
-			if err != nil || len(facts) != 1 || !facts[0].Found || facts[0].Channel.DirectoryProjectionState != metadb.DirectoryProjectionReady {
-				continue
+			})
+		}
+	}
+	if len(missingReads) > 0 {
+		facts, snapErr := n.defaultSlotMetaDB.ReadPermissionSnapshot(ctx, missingReads)
+		if snapErr == nil && len(facts) == len(missingIndices) {
+			for k, origIdx := range missingIndices {
+				fact := facts[k]
+				if !fact.Found || fact.Channel.DirectoryProjectionState != metadb.DirectoryProjectionReady {
+					continue
+				}
+				expected[origIdx] = fact.Channel.DirectoryProjectionGeneration
+				valid[origIdx] = tasks[origIdx].Generation == 0 || tasks[origIdx].Generation == expected[origIdx]
 			}
-			channel := facts[0].Channel
-			expected[i] = channel.DirectoryProjectionGeneration
-			valid[i] = tasks[i].Generation == 0 || tasks[i].Generation == expected[i]
 		}
 	}
 	// A racing recovery worker may complete between the read and direct dispatch.
@@ -305,27 +379,72 @@ func (n *Node) preparePersonDirectoryLocal(ctx context.Context, tasks []metadb.P
 	if len(candidates) > 0 {
 		prepare(ctx, candidates)
 	}
-	// Establish the runtime before the coherent Ready+runtime observation. A
-	// deletion during allocation invalidates the expected directory generation.
-	for i, task := range tasks {
-		if valid[i] {
-			if _, err := n.ResolveChannelAppendAuthority(ctx, ch.ChannelID{ID: task.ChannelID, Type: 1}); err != nil {
-				valid[i] = false
-			}
-		}
-	}
-	reads := make([]slotproxy.PermissionMetadataRead, len(tasks))
-	for i, task := range tasks {
-		reads[i] = slotproxy.PermissionMetadataRead{Kind: slotproxy.PermissionMetadataReadChannel, ChannelID: task.ChannelID, ChannelType: 1}
-	}
-	facts := n.ReadSendPermissionMetadataBatch(ctx, reads)
 	ready := make([]metadb.PersonDirectoryAppendFence, len(tasks))
-	if len(facts) == len(tasks) {
-		for i, fact := range facts {
-			if valid[i] && expected[i] != 0 && fact.Err == nil && fact.Found && fact.Channel.Disband == 0 && fact.Channel.DirectoryProjectionState == metadb.DirectoryProjectionReady && fact.Channel.DirectoryProjectionGeneration == expected[i] && fact.PersonDirectoryFence.Valid() && fact.PersonDirectoryFence.DirectoryGeneration == expected[i] {
-				ready[i] = fact.PersonDirectoryFence
+	validIndices := make([]int, 0, len(tasks))
+	reads := make([]slotproxy.PermissionMetadataRead, 0, len(tasks))
+	for i, task := range tasks {
+		if valid[i] && expected[i] != 0 {
+			validIndices = append(validIndices, i)
+			reads = append(reads, slotproxy.PermissionMetadataRead{
+				Kind: slotproxy.PermissionMetadataReadChannel, ChannelID: task.ChannelID, ChannelType: 1,
+			})
+		}
+	}
+	if len(reads) == 0 {
+		return ready, nil
+	}
+	// Read authoritative Ready + runtime append fence in one batched barrier first.
+	// AdmitPersonDirectoryTaskWaves already persists ChannelRuntimeMeta atomically
+	// alongside the task, so normal cold channels complete without per-channel
+	// ResolveChannelAppendAuthority calls. Only rare legacy Ready channels lacking
+	// runtime metadata fall back to ResolveChannelAppendAuthority and a single
+	// batched re-read below.
+	facts := n.ReadSendPermissionMetadataBatch(ctx, reads)
+	if len(facts) != len(reads) {
+		return ready, nil
+	}
+	var legacyIndices []int
+	for k, origIdx := range validIndices {
+		fact := facts[k]
+		if fact.Err != nil || !fact.Found || fact.Channel.Disband != 0 ||
+			fact.Channel.DirectoryProjectionState != metadb.DirectoryProjectionReady ||
+			fact.Channel.DirectoryProjectionGeneration != expected[origIdx] {
+			continue
+		}
+		if fact.PersonDirectoryFence.Valid() && fact.PersonDirectoryFence.DirectoryGeneration == expected[origIdx] {
+			ready[origIdx] = fact.PersonDirectoryFence
+			continue
+		}
+		legacyIndices = append(legacyIndices, origIdx)
+	}
+	if len(legacyIndices) > 0 {
+		rereadIndices := make([]int, 0, len(legacyIndices))
+		rereadReads := make([]slotproxy.PermissionMetadataRead, 0, len(legacyIndices))
+		for _, origIdx := range legacyIndices {
+			task := tasks[origIdx]
+			if _, err := n.ResolveChannelAppendAuthority(ctx, ch.ChannelID{ID: task.ChannelID, Type: 1}); err != nil {
+				continue
+			}
+			rereadIndices = append(rereadIndices, origIdx)
+			rereadReads = append(rereadReads, slotproxy.PermissionMetadataRead{
+				Kind: slotproxy.PermissionMetadataReadChannel, ChannelID: task.ChannelID, ChannelType: 1,
+			})
+		}
+		if len(rereadReads) > 0 {
+			refacts := n.ReadSendPermissionMetadataBatch(ctx, rereadReads)
+			if len(refacts) == len(rereadReads) {
+				for k, origIdx := range rereadIndices {
+					fact := refacts[k]
+					if fact.Err == nil && fact.Found && fact.Channel.Disband == 0 &&
+						fact.Channel.DirectoryProjectionState == metadb.DirectoryProjectionReady &&
+						fact.Channel.DirectoryProjectionGeneration == expected[origIdx] &&
+						fact.PersonDirectoryFence.Valid() &&
+						fact.PersonDirectoryFence.DirectoryGeneration == expected[origIdx] {
+						ready[origIdx] = fact.PersonDirectoryFence
+					}
+				}
 			}
 		}
 	}
-	return json.Marshal(personPrepareResponse{Version: 1, Ready: ready})
+	return ready, nil
 }

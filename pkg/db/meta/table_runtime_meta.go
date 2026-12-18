@@ -712,10 +712,18 @@ func decodeChannelRuntimeMetaValue(key []byte, value []byte) (ChannelRuntimeMeta
 	return normalizeOwnedChannelRuntimeMeta(meta), nil
 }
 
+const (
+	// runtimeMetaStatusDeleting and runtimeMetaStatusDeleted mirror
+	// pkg/channel.StatusDeleting (3) and StatusDeleted (4) without importing
+	// pkg/channel into the storage layer.
+	runtimeMetaStatusDeleting uint8 = 3
+	runtimeMetaStatusDeleted  uint8 = 4
+)
+
 // decodeChannelRuntimeMetaPersonFence extracts only the scalar person-directory
-// append fence and write-fence presence while performing the same envelope and
-// column wire validation as decodeChannelRuntimeMetaValue, avoiding Replicas,
-// ISR, and WriteFenceToken heap allocations on permission snapshot reads.
+// append fence and write-fence/non-appendable status while performing the same
+// envelope and column wire validation as decodeChannelRuntimeMetaValue, avoiding
+// Replicas, ISR, and WriteFenceToken heap allocations on permission snapshot reads.
 func decodeChannelRuntimeMetaPersonFence(key, value []byte) (PersonDirectoryAppendFence, bool, error) {
 	env, err := rowcodec.UnwrapBorrowed(key, value)
 	if err != nil {
@@ -727,9 +735,14 @@ func decodeChannelRuntimeMetaPersonFence(key, value []byte) (PersonDirectoryAppe
 	var (
 		channelEpoch        uint64
 		leaderEpoch         uint64
+		leader              uint64
+		minISR              int64
+		status              uint8
 		writeFenceVersion   uint64
 		routeGeneration     uint64
 		directoryGeneration uint64
+		replicaCount        uint64
+		isrCount            uint64
 		hasWriteFence       bool
 	)
 	scanner := rowcodec.BorrowedScanner(env.Payload)
@@ -739,17 +752,29 @@ func decodeChannelRuntimeMetaPersonFence(key, value []byte) (PersonDirectoryAppe
 			channelEpoch, err = scanner.Uint64()
 		case runtimeMetaColumnLeaderEpoch:
 			leaderEpoch, err = scanner.Uint64()
-		case runtimeMetaColumnReplicas, runtimeMetaColumnISR:
+		case runtimeMetaColumnReplicas:
 			var raw []byte
 			raw, err = scanner.BorrowedBytes()
 			if err == nil {
-				err = validateUint64Slice(raw)
+				replicaCount, err = validateUint64SliceCount(raw)
 			}
-		case runtimeMetaColumnLeader, runtimeMetaColumnFeatures, runtimeMetaColumnRetentionThroughSeq:
+		case runtimeMetaColumnISR:
+			var raw []byte
+			raw, err = scanner.BorrowedBytes()
+			if err == nil {
+				isrCount, err = validateUint64SliceCount(raw)
+			}
+		case runtimeMetaColumnLeader:
+			leader, err = scanner.Uint64()
+		case runtimeMetaColumnFeatures, runtimeMetaColumnRetentionThroughSeq:
 			_, err = scanner.Uint64()
-		case runtimeMetaColumnMinISR, runtimeMetaColumnLeaseUntilMS, runtimeMetaColumnRetentionUpdatedAt, runtimeMetaColumnWriteFenceUntilMS:
+		case runtimeMetaColumnMinISR:
+			minISR, err = scanner.Int64()
+		case runtimeMetaColumnLeaseUntilMS, runtimeMetaColumnRetentionUpdatedAt, runtimeMetaColumnWriteFenceUntilMS:
 			_, err = scanner.Int64()
-		case runtimeMetaColumnStatus, runtimeMetaColumnWriteFenceReason:
+		case runtimeMetaColumnStatus:
+			status, err = scanner.Uint8()
+		case runtimeMetaColumnWriteFenceReason:
 			_, err = scanner.Uint8()
 		case runtimeMetaColumnWriteFenceToken:
 			var token string
@@ -776,12 +801,20 @@ func decodeChannelRuntimeMetaPersonFence(key, value []byte) (PersonDirectoryAppe
 	if routeGeneration == 0 {
 		routeGeneration = maxUint64(channelEpoch, leaderEpoch, writeFenceVersion, 1)
 	}
+	nonAppendable := hasWriteFence ||
+		status == runtimeMetaStatusDeleting ||
+		status == runtimeMetaStatusDeleted ||
+		leader == 0 ||
+		minISR <= 0 ||
+		replicaCount == 0 ||
+		isrCount == 0 ||
+		uint64(minISR) > isrCount
 	return PersonDirectoryAppendFence{
 		ChannelEpoch:        channelEpoch,
 		LeaderEpoch:         leaderEpoch,
 		RouteGeneration:     routeGeneration,
 		DirectoryGeneration: directoryGeneration,
-	}, hasWriteFence, nil
+	}, nonAppendable, nil
 }
 
 func decodeRuntimeMetaColumn(scanner *rowcodec.Scanner, meta *ChannelRuntimeMeta) error {
@@ -910,15 +943,15 @@ func encodeUint64Slice(values []uint64) []byte {
 	return out
 }
 
-func validateUint64Slice(value []byte) error {
+func validateUint64SliceCount(value []byte) (uint64, error) {
 	count, n := binary.Uvarint(value)
 	if n <= 0 {
-		return dberrors.ErrCorruptValue
+		return 0, dberrors.ErrCorruptValue
 	}
 	if uint64(len(value)-n) != count*8 {
-		return dberrors.ErrCorruptValue
+		return 0, dberrors.ErrCorruptValue
 	}
-	return nil
+	return count, nil
 }
 
 func parseUint64SlicePayload(value []byte) ([]byte, int, error) {

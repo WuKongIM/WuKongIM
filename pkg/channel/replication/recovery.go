@@ -30,6 +30,11 @@ type recoverySelection struct {
 	CertifiedIdentity  ch.EntryIdentity
 	Supporters         []recoverySupporter
 	Continuation       *recoveryContinuation
+	// LocalState records the leader's own frontier observed during Round-1 of
+	// recoverQuorumPrefix so promised clean cold installs can skip a redundant
+	// second local Store.Load in repairQuorumPrefix.
+	LocalState    ReplicaState
+	HasLocalState bool
 }
 
 // recoverySupporter binds one donor candidate to the exact immutable frontier

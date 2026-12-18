@@ -365,6 +365,10 @@ func recoverQuorumPrefix(ctx context.Context, request recoveryProbeRequest, disp
 		if err == nil {
 			for _, report := range frontierReports {
 				selection.NeedsConvergence = selection.NeedsConvergence || report.Result.State.LEO > selection.Index
+				if report.Voter == request.Leader {
+					selection.LocalState = report.Result.State
+					selection.HasLocalState = true
+				}
 			}
 		}
 	}()
