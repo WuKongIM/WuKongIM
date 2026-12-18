@@ -13,6 +13,10 @@ const (
 	channelCacheCapacity = 8192
 	fastHashSlotCount    = 256
 
+	metaCommitFlushWindow              = 500 * time.Microsecond
+	metaCommitAdaptiveBurstFlushWindow = 8 * time.Millisecond
+	metaCommitAdaptiveBurstIdleWindow  = 25 * time.Millisecond
+
 	// Per-HashSlot message-update emptiness tracker state bits (low 2 bits;
 	// high 62 bits hold a monotonic generation counter).
 	msgUpdateSlotStateMask    uint64 = 3
@@ -92,9 +96,9 @@ func NewDB(engine *engine.DB) *MetaDB {
 	}
 	if engine != nil {
 		db.committer = commit.NewCoordinator(engine, commit.Config{
-			FlushWindow:              500 * time.Microsecond,
-			AdaptiveBurstFlushWindow: 12 * time.Millisecond,
-			AdaptiveBurstIdleWindow:  25 * time.Millisecond,
+			FlushWindow:              metaCommitFlushWindow,
+			AdaptiveBurstFlushWindow: metaCommitAdaptiveBurstFlushWindow,
+			AdaptiveBurstIdleWindow:  metaCommitAdaptiveBurstIdleWindow,
 			QueueSize:                1024,
 			MaxRequests:              128,
 		})

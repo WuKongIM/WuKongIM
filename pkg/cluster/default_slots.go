@@ -137,6 +137,17 @@ func (n *Node) ensureDefaultSlots() error {
 		contentEpoch:       n.messageContentEpoch,
 		metaCreateObserver: metaCreateObserver,
 	}
+	directSlotProposer := slotProposer
+	leaderCoalescer := newPersonDirectorySlotCoalescerWithConfig(
+		func(ctx context.Context, req ProposeRequest) error {
+			_, err := directSlotProposer.propose(ctx, req.Target.SlotID, propose.EncodePayload(req.Target.HashSlot, req.Command), false)
+			return err
+		},
+		n.cfg.Goroutines,
+		defaultLeaderPersonDirectorySlotCoalescerConfig(),
+	)
+	slotProposer.leaderCoalescer = leaderCoalescer
+	n.defaultSlotLeaderCoalescer = leaderCoalescer
 	n.defaultSlotProposer = slotProposer
 	n.slotStatusRuntime = runtime
 	editObserver, _ := n.cfg.Channel.Observer.(slotproxy.MessageUpdateReadObserver)

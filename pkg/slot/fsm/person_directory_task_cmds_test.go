@@ -151,3 +151,74 @@ func TestStateMachineDeleteRecreateFencesStalePersonDirectoryCompletion(t *testi
 		t.Fatalf("task after stale completion = (%+v,%v,%v), want generation %d", current, ok, err, second.Generation)
 	}
 }
+
+func TestClassifyAndDecodePersonDirectoryBatchCommands(t *testing.T) {
+	chID := runtimechannelid.EncodePersonChannel("u-alice", "u-bob")
+	admitItem := PersonDirectoryAdmissionBatchItem{
+		HashSlot: 7,
+		Task:     metadb.PersonDirectoryTask{ChannelID: chID, ChannelType: 1, CommittedTail: 3, CreatedAt: 100},
+		RuntimeMeta: metadb.ChannelRuntimeMeta{
+			ChannelID: chID, ChannelType: 1, ChannelEpoch: 1, LeaderEpoch: 1,
+			Leader: 1, Replicas: []uint64{1}, ISR: []uint64{1}, MinISR: 1, Status: 2,
+		},
+	}
+	admitCmd, err := EncodeAdmitPersonDirectoryTaskBatchCommandChecked([]PersonDirectoryAdmissionBatchItem{admitItem})
+	if err != nil {
+		t.Fatalf("encode admit: %v", err)
+	}
+	if got := ClassifyPersonDirectoryBatchCommand(admitCmd); got != PersonDirectoryBatchCommandAdmit {
+		t.Fatalf("ClassifyPersonDirectoryBatchCommand(admit) = %v, want Admit", got)
+	}
+	admitDecoded, err := DecodeAdmitPersonDirectoryTaskBatchItems(admitCmd)
+	if err != nil || len(admitDecoded) != 1 || admitDecoded[0].HashSlot != 7 || admitDecoded[0].Task.ChannelID != chID {
+		t.Fatalf("DecodeAdmitPersonDirectoryTaskBatchItems() = (%+v, %v)", admitDecoded, err)
+	}
+
+	memItem := UserChannelMembershipBatchItem{
+		HashSlot: 9,
+		Membership: metadb.UserChannelMembership{
+			UID: "u-alice", ChannelID: chID, ChannelType: 1, JoinSeq: 1, SourceVersion: 1, UpdatedAt: 100,
+		},
+	}
+	memCmd, err := EncodeEnsureUserChannelMembershipBatchCommandChecked([]UserChannelMembershipBatchItem{memItem})
+	if err != nil {
+		t.Fatalf("encode membership: %v", err)
+	}
+	if got := ClassifyPersonDirectoryBatchCommand(memCmd); got != PersonDirectoryBatchCommandMembership {
+		t.Fatalf("ClassifyPersonDirectoryBatchCommand(membership) = %v, want Membership", got)
+	}
+	memDecoded, err := DecodeEnsureUserChannelMembershipBatchItems(memCmd)
+	if err != nil || len(memDecoded) != 1 || memDecoded[0] != memItem {
+		t.Fatalf("DecodeEnsureUserChannelMembershipBatchItems() = (%+v, %v)", memDecoded, err)
+	}
+
+	compItem := PersonDirectoryCompletionBatchItem{
+		HashSlot: 7, ChannelID: chID, ChannelType: 1, Generation: 4,
+	}
+	compCmd, err := EncodeCompletePersonDirectoryTaskBatchCommandChecked([]PersonDirectoryCompletionBatchItem{compItem})
+	if err != nil {
+		t.Fatalf("encode complete: %v", err)
+	}
+	if got := ClassifyPersonDirectoryBatchCommand(compCmd); got != PersonDirectoryBatchCommandComplete {
+		t.Fatalf("ClassifyPersonDirectoryBatchCommand(complete) = %v, want Complete", got)
+	}
+	compDecoded, err := DecodeCompletePersonDirectoryTaskBatchItems(compCmd)
+	if err != nil || len(compDecoded) != 1 || compDecoded[0] != compItem {
+		t.Fatalf("DecodeCompletePersonDirectoryTaskBatchItems() = (%+v, %v)", compDecoded, err)
+	}
+
+	for _, nonDir := range [][]byte{nil, {commandVersion}, {commandVersion + 1, cmdTypeAdmitPersonDirectoryTaskBatch}, EncodeNoopCommand()} {
+		if got := ClassifyPersonDirectoryBatchCommand(nonDir); got != PersonDirectoryBatchCommandNone {
+			t.Fatalf("ClassifyPersonDirectoryBatchCommand(%x) = %v, want None", nonDir, got)
+		}
+		if _, err := DecodeAdmitPersonDirectoryTaskBatchItems(nonDir); err == nil {
+			t.Fatalf("DecodeAdmitPersonDirectoryTaskBatchItems(%x) succeeded unexpectedly", nonDir)
+		}
+		if _, err := DecodeEnsureUserChannelMembershipBatchItems(nonDir); err == nil {
+			t.Fatalf("DecodeEnsureUserChannelMembershipBatchItems(%x) succeeded unexpectedly", nonDir)
+		}
+		if _, err := DecodeCompletePersonDirectoryTaskBatchItems(nonDir); err == nil {
+			t.Fatalf("DecodeCompletePersonDirectoryTaskBatchItems(%x) succeeded unexpectedly", nonDir)
+		}
+	}
+}

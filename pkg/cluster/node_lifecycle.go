@@ -177,6 +177,9 @@ func (n *Node) Stop(ctx context.Context) error {
 	if c := n.personDirCoalescer.Load(); c != nil {
 		c.Close()
 	}
+	if n.defaultSlotLeaderCoalescer != nil {
+		n.defaultSlotLeaderCoalescer.Close()
+	}
 	if n.defaultChannels {
 		if n.channelRPCGateway != nil {
 			n.channelRPCGateway.Clear()
@@ -245,6 +248,7 @@ func (n *Node) Stop(ctx context.Context) error {
 			n.defaultSlotMetaDB = nil
 		}
 		n.defaultSlotProxy = nil
+		n.defaultSlotLeaderCoalescer = nil
 		n.defaultSlotProposer = nil
 		n.slotStatusRuntime = nil
 		n.slots = nil
