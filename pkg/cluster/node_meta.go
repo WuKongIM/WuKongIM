@@ -1057,8 +1057,10 @@ func (n *Node) runPersonDirectoryProposal(ctx context.Context, proposal personDi
 			}
 		}
 	}
-	if coalescer := n.personDirCoalescer.Load(); coalescer != nil && proposal.kind != personDirCoalesceNone {
-		return coalescer.submit(ctx, proposal)
+	if n.defaultSlotLeaderCoalescer.Load() == nil {
+		if coalescer := n.personDirCoalescer.Load(); coalescer != nil && proposal.kind != personDirCoalesceNone {
+			return coalescer.submit(ctx, proposal)
+		}
 	}
 	return n.Propose(ctx, ProposeRequest{Command: proposal.command, Target: ProposeTarget{
 		HashSlot: proposal.hashSlot, HasHashSlot: true, SlotID: proposal.slotID, HasSlotID: true,

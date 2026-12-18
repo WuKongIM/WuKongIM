@@ -17,49 +17,29 @@ import (
 )
 
 // TestPersonDirectorySlotCoalescerOptContract defines all failure modes for
-// per-(kind, slotID) pipelined bounded-window proposal coalescing:
+// per-(kind, slotID, proposalClass) single-in-flight proposal coalescing:
 //  1. Idle Slot fast path: when no proposal is in flight for (kind, slotID),
 //     a caller dispatches immediately with zero wait and its exact context.
-//  2. Concurrent burst coalescing: while one proposal for (kind, slotID) is in
-//     flight, concurrent callers targeting the same (kind, slotID) with
-//     disjoint keys merge into ONE combined canonical proposal (for Admit,
-//     EnsureUserChannelMembership, and Complete).
+//  2. Concurrent burst coalescing without timer shattering: while one proposal
+//     is in flight, ALL concurrent callers targeting the same (kind, slotID)
+//     with disjoint keys queue without early timer shattering and merge into
+//     ONE combined canonical proposal when the in-flight wave completes.
 //  3. Key-disjoint & item-bound splitting: queued callers sharing an item key
-//     or exceeding command item limits split into separate waves without
-//     rejecting either caller.
+//     or exceeding command item limits split into separate sequential waves
+//     without rejecting either caller.
 //  4. Zero cross-caller contamination (atomic isolation fallback): if a merged
 //     multi-caller proposal fails with a logical FSM error (e.g., ErrStaleMeta),
 //     each caller's original single-caller proposal is re-run individually so
 //     valid siblings still succeed and only the stale caller receives the error.
 //  5. Waiter cancellation isolation: canceling one queued caller returns
 //     context.Canceled promptly without canceling sibling callers in the queue.
-//  6. Pipelined bounded collect window: while Wave 1 is slow in flight (e.g.
-//     130ms Raft RTT), queued callers flush as a merged pipelined Wave 2 after
-//     collectWait (6ms origin / 3ms leader) WITHOUT stalling behind Wave 1,
-//     bounded by maxInFlight (4).
-//  7. Proposal-class isolation & non-amplifying backpressure errors: background
+//  6. Proposal-class isolation & non-amplifying backpressure errors: background
 //     and foreground proposals never cross-coalesce, and backpressure/throttled
 //     errors propagate without isolated retry amplification.
-//  8. Clean shutdown: Close stops armed timers, rejects unclaimed queued
-//     waiters with ErrNotStarted, and joins active dispatchers with zero leaked
-//     goroutines under -race.
+//  7. Clean shutdown: Close rejects unclaimed queued waiters with ErrNotStarted
+//     and joins active dispatchers with zero leaked goroutines under -race.
 func TestPersonDirectorySlotCoalescerOptContract(t *testing.T) {
-	deterministicQueueCfg := personDirectorySlotCoalescerConfig{
-		maxInFlight: 4,
-		collectWait: 5 * time.Second,
-	}
-
-	t.Run("default_pipelined_config_bounds", func(t *testing.T) {
-		originCfg := defaultOriginPersonDirectorySlotCoalescerConfig()
-		require.Equal(t, 4, originCfg.maxInFlight)
-		require.Equal(t, 6*time.Millisecond, originCfg.collectWait)
-
-		leaderCfg := defaultLeaderPersonDirectorySlotCoalescerConfig()
-		require.Equal(t, 4, leaderCfg.maxInFlight)
-		require.Equal(t, 3*time.Millisecond, leaderCfg.collectWait)
-	})
-
-	t.Run("idle_fast_path_and_concurrent_burst_coalescing_membership", func(t *testing.T) {
+	t.Run("idle_fast_path_and_concurrent_burst_coalescing_without_shattering", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
@@ -80,7 +60,7 @@ func TestPersonDirectorySlotCoalescerOptContract(t *testing.T) {
 			return nil
 		}
 
-		c := newPersonDirectorySlotCoalescerWithConfig(proposeFn, nil, deterministicQueueCfg)
+		c := newPersonDirectorySlotCoalescer(proposeFn)
 		t.Cleanup(c.Close)
 
 		mkMembership := func(i int) metafsm.UserChannelMembershipBatchItem {
@@ -122,6 +102,12 @@ func TestPersonDirectorySlotCoalescerOptContract(t *testing.T) {
 			return c.queuedCountForTest(personDirCoalesceMembership, 2) == 7
 		}, time.Second, 2*time.Millisecond, "all 7 concurrent callers must queue while Slot 2 is busy")
 
+		// Even after 20ms, queued callers MUST remain coalesced behind Wave 1 rather
+		// than shattering into extra concurrent in-flight Raft proposals.
+		time.Sleep(20 * time.Millisecond)
+		require.Equal(t, int32(1), calls.Load(), "busy lane must NOT shatter into extra concurrent proposals while Wave 1 is in flight")
+		require.Equal(t, 7, c.queuedCountForTest(personDirCoalesceMembership, 2))
+
 		close(releaseFirst)
 		wg.Wait()
 		for i, err := range errs {
@@ -140,14 +126,14 @@ func TestPersonDirectorySlotCoalescerOptContract(t *testing.T) {
 		var calls atomic.Int32
 		var firstHeld atomic.Bool
 
-		c := newPersonDirectorySlotCoalescerWithConfig(func(_ context.Context, _ ProposeRequest) error {
+		c := newPersonDirectorySlotCoalescer(func(_ context.Context, _ ProposeRequest) error {
 			calls.Add(1)
 			if firstHeld.CompareAndSwap(false, true) {
 				close(firstStarted)
 				<-releaseFirst
 			}
 			return nil
-		}, nil, deterministicQueueCfg)
+		})
 		t.Cleanup(c.Close)
 
 		ch0 := channelid.EncodePersonChannel("dup-a0", "dup-b0")
@@ -206,23 +192,21 @@ func TestPersonDirectorySlotCoalescerOptContract(t *testing.T) {
 		var firstHeld atomic.Bool
 		var calls atomic.Int32
 
-		c := newPersonDirectorySlotCoalescerWithConfig(func(_ context.Context, req ProposeRequest) error {
+		c := newPersonDirectorySlotCoalescer(func(_ context.Context, req ProposeRequest) error {
 			calls.Add(1)
 			if firstHeld.CompareAndSwap(false, true) {
 				close(firstStarted)
 				<-releaseFirst
 				return nil
 			}
-			// Merged command or single staleCmd fails with ErrStaleMeta; single goodCmd succeeds.
 			if string(req.Command) == string(goodCmd) {
 				return nil
 			}
 			if string(req.Command) == string(staleCmd) {
 				return metadb.ErrStaleMeta
 			}
-			// Combined command containing stale item rolls back atomically with ErrStaleMeta.
 			return metadb.ErrStaleMeta
-		}, nil, deterministicQueueCfg)
+		})
 		t.Cleanup(c.Close)
 
 		var wg sync.WaitGroup
@@ -263,13 +247,13 @@ func TestPersonDirectorySlotCoalescerOptContract(t *testing.T) {
 		releaseFirst := make(chan struct{})
 		var firstHeld atomic.Bool
 
-		c := newPersonDirectorySlotCoalescerWithConfig(func(_ context.Context, _ ProposeRequest) error {
+		c := newPersonDirectorySlotCoalescer(func(_ context.Context, _ ProposeRequest) error {
 			if firstHeld.CompareAndSwap(false, true) {
 				close(firstStarted)
 				<-releaseFirst
 			}
 			return nil
-		}, nil, deterministicQueueCfg)
+		})
 		t.Cleanup(c.Close)
 
 		mkAdmit := func(i int) metafsm.PersonDirectoryAdmissionBatchItem {
@@ -327,13 +311,13 @@ func TestPersonDirectorySlotCoalescerOptContract(t *testing.T) {
 		releaseFirst := make(chan struct{})
 		var firstHeld atomic.Bool
 
-		c := newPersonDirectorySlotCoalescerWithConfig(func(_ context.Context, _ ProposeRequest) error {
+		c := newPersonDirectorySlotCoalescer(func(_ context.Context, _ ProposeRequest) error {
 			if firstHeld.CompareAndSwap(false, true) {
 				close(firstStarted)
 				<-releaseFirst
 			}
 			return nil
-		}, nil, deterministicQueueCfg)
+		})
 
 		ch0 := channelid.EncodePersonChannel("cls-a0", "cls-b0")
 		ch1 := channelid.EncodePersonChannel("cls-a1", "cls-b1")
@@ -366,165 +350,6 @@ func TestPersonDirectorySlotCoalescerOptContract(t *testing.T) {
 		}
 	})
 
-	t.Run("pipelined_bounded_collect_does_not_stall_behind_slow_inflight", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		firstStarted := make(chan struct{})
-		releaseFirst := make(chan struct{})
-		var firstHeld atomic.Bool
-		var calls atomic.Int32
-		var wave2Items atomic.Int32
-
-		// Production default coalescer (maxInFlight=4, collectWait=6ms).
-		c := newPersonDirectorySlotCoalescer(func(_ context.Context, req ProposeRequest) error {
-			calls.Add(1)
-			if firstHeld.CompareAndSwap(false, true) {
-				close(firstStarted)
-				<-releaseFirst
-				return nil
-			}
-			items, err := metafsm.DecodeCompletePersonDirectoryTaskBatchItems(req.Command)
-			if err != nil {
-				return err
-			}
-			wave2Items.Add(int32(len(items)))
-			return nil
-		})
-		t.Cleanup(c.Close)
-
-		mkComp := func(i int) metafsm.PersonDirectoryCompletionBatchItem {
-			chID := channelid.EncodePersonChannel(fmt.Sprintf("pipe-a%d", i), fmt.Sprintf("pipe-b%d", i))
-			return metafsm.PersonDirectoryCompletionBatchItem{HashSlot: 11, ChannelID: chID, ChannelType: 1, Generation: 1}
-		}
-
-		// Wave 1 enters idle fast path and stays blocked (simulating a 130ms Raft RTT).
-		done0 := make(chan error, 1)
-		go func() {
-			done0 <- c.submitComplete(ctx, 11, []metafsm.PersonDirectoryCompletionBatchItem{mkComp(0)})
-		}()
-		<-firstStarted
-
-		// Callers 1..4 arrive concurrently while Wave 1 is STILL blocked.
-		// They MUST flush as a pipelined merged wave after collectWait (~6ms)
-		// WITHOUT waiting for releaseFirst!
-		var burstWG sync.WaitGroup
-		errs := make([]error, 4)
-		started := time.Now()
-		for i := 0; i < 4; i++ {
-			burstWG.Add(1)
-			go func(idx int) {
-				defer burstWG.Done()
-				errs[idx] = c.submitComplete(ctx, 11, []metafsm.PersonDirectoryCompletionBatchItem{mkComp(idx + 1)})
-			}(i)
-		}
-		burstDone := make(chan struct{})
-		go func() {
-			burstWG.Wait()
-			close(burstDone)
-		}()
-		select {
-		case <-burstDone:
-		case <-time.After(500 * time.Millisecond):
-			close(releaseFirst)
-			t.Fatal("queued burst stalled behind slow in-flight Wave 1 instead of pipelining after collectWait")
-		}
-		require.Less(t, time.Since(started), 300*time.Millisecond)
-		for i, err := range errs {
-			require.NoError(t, err, "pipelined caller[%d] error", i)
-		}
-		require.Equal(t, int32(4), wave2Items.Load(), "all 4 pipelined items must complete while Wave 1 is still blocked")
-		require.LessOrEqual(t, calls.Load(), int32(3), "pipelined burst must coalesce rather than fan out 1-per-caller")
-
-		close(releaseFirst)
-		require.NoError(t, <-done0)
-	})
-
-	t.Run("pipelining_bounded_by_max_inflight_and_drains_cleanly", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		var active atomic.Int32
-		var maxObserved atomic.Int32
-		var totalCalls atomic.Int32
-		waveStarted := make(chan int, 16)
-		releaseWave := make(chan struct{}, 16)
-
-		c := newPersonDirectorySlotCoalescerWithConfig(func(_ context.Context, _ ProposeRequest) error {
-			n := int(totalCalls.Add(1))
-			cur := active.Add(1)
-			for {
-				prev := maxObserved.Load()
-				if cur <= prev || maxObserved.CompareAndSwap(prev, cur) {
-					break
-				}
-			}
-			waveStarted <- n
-			<-releaseWave
-			active.Add(-1)
-			return nil
-		}, nil, personDirectorySlotCoalescerConfig{
-			maxInFlight: 4,
-			collectWait: 2 * time.Millisecond,
-		})
-		t.Cleanup(c.Close)
-
-		mkComp := func(i int) metafsm.PersonDirectoryCompletionBatchItem {
-			chID := channelid.EncodePersonChannel(fmt.Sprintf("cap-a%d", i), fmt.Sprintf("cap-b%d", i))
-			return metafsm.PersonDirectoryCompletionBatchItem{HashSlot: 4, ChannelID: chID, ChannelType: 1, Generation: 1}
-		}
-
-		var wg sync.WaitGroup
-		errs := make([]error, 7)
-		// Launch 4 staggered waves so all 4 in-flight slots become saturated.
-		for i := 0; i < 4; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				errs[idx] = c.submitComplete(ctx, 4, []metafsm.PersonDirectoryCompletionBatchItem{mkComp(idx)})
-			}(i)
-			select {
-			case <-waveStarted:
-			case <-time.After(time.Second):
-				t.Fatalf("wave %d did not start", i+1)
-			}
-		}
-		require.Equal(t, int32(4), active.Load())
-
-		// Launch 3 more callers while saturated (inFlight == 4): they MUST wait
-		// in queue without spawning a 5th concurrent proposal.
-		for i := 4; i < 7; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				errs[idx] = c.submitComplete(ctx, 4, []metafsm.PersonDirectoryCompletionBatchItem{mkComp(idx)})
-			}(i)
-		}
-		require.Eventually(t, func() bool {
-			return c.queuedCountForTest(personDirCoalesceComplete, 4) == 3
-		}, time.Second, 2*time.Millisecond)
-		time.Sleep(15 * time.Millisecond)
-		require.Equal(t, int32(4), totalCalls.Load(), "must not exceed maxInFlight=4 while saturated")
-		require.Equal(t, int32(4), maxObserved.Load())
-
-		// Releasing 1 of the 4 in-flight waves immediately hands off to 1 merged 5th wave.
-		releaseWave <- struct{}{}
-		select {
-		case <-waveStarted:
-		case <-time.After(time.Second):
-			t.Fatal("saturated queue did not launch merged 5th wave when an in-flight slot freed")
-		}
-		for i := 0; i < 4; i++ {
-			releaseWave <- struct{}{}
-		}
-		wg.Wait()
-		for i, err := range errs {
-			require.NoError(t, err, "caller[%d] error", i)
-		}
-		require.Equal(t, int32(5), totalCalls.Load(), "3 queued callers must merge into 1 single 5th wave")
-		require.Equal(t, int32(4), maxObserved.Load(), "active concurrency must stay bounded by maxInFlight=4")
-	})
-
 	t.Run("background_class_isolated_and_backpressure_does_not_amplify_retries", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -535,7 +360,7 @@ func TestPersonDirectorySlotCoalescerOptContract(t *testing.T) {
 		var bgCalls atomic.Int32
 		var fgCalls atomic.Int32
 
-		c := newPersonDirectorySlotCoalescerWithConfig(func(callCtx context.Context, _ ProposeRequest) error {
+		c := newPersonDirectorySlotCoalescer(func(callCtx context.Context, _ ProposeRequest) error {
 			if propose.ProposalClassFromContext(callCtx) == propose.ProposalClassBackground {
 				n := bgCalls.Add(1)
 				if n == 1 && firstHeld.CompareAndSwap(false, true) {
@@ -547,7 +372,7 @@ func TestPersonDirectorySlotCoalescerOptContract(t *testing.T) {
 			}
 			fgCalls.Add(1)
 			return nil
-		}, nil, deterministicQueueCfg)
+		})
 		t.Cleanup(c.Close)
 
 		mkComp := func(i int) metafsm.PersonDirectoryCompletionBatchItem {

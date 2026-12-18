@@ -714,9 +714,8 @@ func (n *Node) discardDefaultSlots() {
 	if n.defaultSlotProxy != nil {
 		n.defaultSlotProxy.CloseSendPermissionReads()
 	}
-	if n.defaultSlotLeaderCoalescer != nil {
-		n.defaultSlotLeaderCoalescer.Close()
-		n.defaultSlotLeaderCoalescer = nil
+	if c := n.defaultSlotLeaderCoalescer.Swap(nil); c != nil {
+		c.Close()
 	}
 	n.stopChannelPromiseActivationLoop()
 	n.stopSlotLeaderLoop()

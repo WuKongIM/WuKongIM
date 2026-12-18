@@ -175,7 +175,7 @@ type Node struct {
 	defaultSlotProposer propose.SlotRuntime
 	// defaultSlotLeaderCoalescer merges concurrent local and forwarded
 	// person-directory Slot proposals arriving at the local Slot leader.
-	defaultSlotLeaderCoalescer *personDirectorySlotCoalescer
+	defaultSlotLeaderCoalescer atomic.Pointer[personDirectorySlotCoalescer]
 	// messageEventStreamCache keeps in-flight stream event projections on the Slot leader.
 	messageEventStreamCache *messageEventStreamCache
 	// messageEventFinishCoalescer groups concurrent stream.finish proposals for the same channel.

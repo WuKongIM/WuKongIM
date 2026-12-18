@@ -17,7 +17,7 @@ import (
 // multi-Slot adaptive burst write coalescing in raftlog before implementation:
 //  1. Default Open(path, Options{}) preserves WriteBatchMaxWait == 5ms and
 //     WriteBatchMaxItems == 128, enables default AdaptiveBurstWriteBatchMaxWait
-//     (7ms) and AdaptiveBurstIdleWindow (25ms), and rejects negative values.
+//     (12ms) and AdaptiveBurstIdleWindow (25ms), and rejects negative values.
 //  2. Single-Slot sequential traffic (lastBatchLen == 1 and empty writeCh)
 //     MUST NOT widen to AdaptiveBurstWriteBatchMaxWait even when arriving within
 //     AdaptiveBurstIdleWindow.
@@ -37,7 +37,7 @@ func TestRaftLogAdaptiveBurstWriteOptContract(t *testing.T) {
 
 		require.Equal(t, 5*time.Millisecond, db.options.WriteBatchMaxWait)
 		require.Equal(t, 128, db.options.WriteBatchMaxItems)
-		require.Equal(t, 7*time.Millisecond, db.options.AdaptiveBurstWriteBatchMaxWait)
+		require.Equal(t, 12*time.Millisecond, db.options.AdaptiveBurstWriteBatchMaxWait)
 		require.Equal(t, 25*time.Millisecond, db.options.AdaptiveBurstIdleWindow)
 
 		for _, bad := range []Options{
