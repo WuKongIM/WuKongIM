@@ -468,6 +468,14 @@ func (s *ShardStore) ListChannelRuntimeMetaPage(ctx context.Context, after Chann
 	return s.shard.ListChannelRuntimeMetaPage(ctx, after, limit)
 }
 
+// ListChannelRuntimeMetaPageInto reads one runtime metadata page while reusing dst capacity.
+func (s *ShardStore) ListChannelRuntimeMetaPageInto(ctx context.Context, after ChannelRuntimeMetaCursor, limit int, dst []ChannelRuntimeMeta) ([]ChannelRuntimeMeta, ChannelRuntimeMetaCursor, bool, error) {
+	if err := s.validate(); err != nil {
+		return nil, ChannelRuntimeMetaCursor{}, false, err
+	}
+	return s.shard.ListChannelRuntimeMetaPageInto(ctx, after, limit, dst)
+}
+
 func (s *ShardStore) AddSubscribers(ctx context.Context, channelID string, channelType int64, uids []string, mutationVersion ...uint64) error {
 	if err := s.validate(); err != nil {
 		return err

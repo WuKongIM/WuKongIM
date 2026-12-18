@@ -80,11 +80,33 @@ func (e *DB) RecoveryEpoch() uint64 {
 // deletes this certificate at commit without invalidating disjoint owners.
 // Mixed unclassified requests still veto preservation for the entire batch.
 func (b *Batch) PreserveRecoveryCertificateAt(key []byte, epoch uint64) {
+	b.preserveCertificates = true
+	if b.certificateEpochs == nil && len(key) <= len(b.inlineCerts[0].keyBuf) {
+		for i := uint8(0); i < b.inlineCertCount; i++ {
+			e := &b.inlineCerts[i]
+			if int(e.keyLen) == len(key) && bytes.Equal(e.keyBuf[:e.keyLen], key) {
+				e.epoch = epoch
+				return
+			}
+		}
+		if int(b.inlineCertCount) < len(b.inlineCerts) {
+			e := &b.inlineCerts[b.inlineCertCount]
+			e.keyLen = uint8(len(key))
+			copy(e.keyBuf[:], key)
+			e.epoch = epoch
+			b.inlineCertCount++
+			return
+		}
+	}
 	if b.certificateEpochs == nil {
-		b.certificateEpochs = make(map[string]uint64)
+		b.certificateEpochs = make(map[string]uint64, int(b.inlineCertCount)+2)
+		for i := uint8(0); i < b.inlineCertCount; i++ {
+			e := &b.inlineCerts[i]
+			b.certificateEpochs[string(e.keyBuf[:e.keyLen])] = e.epoch
+		}
+		b.inlineCertCount = 0
 	}
 	b.certificateEpochs[string(key)] = epoch
-	b.preserveCertificates = true
 }
 
 // InvalidateRecoveryCertificates vetoes preservation for a grouped physical
@@ -108,13 +130,28 @@ func (b *Batch) commitSealed(opts *pebble.WriteOptions) error {
 			return err
 		}
 	} else {
-		for key, epoch := range b.certificateEpochs {
-			if bytes.Compare([]byte(key), s.certificates.Start) < 0 || bytes.Compare([]byte(key), s.certificates.End) >= 0 {
-				return dberrors.ErrInvalidArgument
+		if b.certificateEpochs == nil {
+			for i := uint8(0); i < b.inlineCertCount; i++ {
+				entry := &b.inlineCerts[i]
+				key := entry.keyBuf[:entry.keyLen]
+				if bytes.Compare(key, s.certificates.Start) < 0 || bytes.Compare(key, s.certificates.End) >= 0 {
+					return dberrors.ErrInvalidArgument
+				}
+				if entry.epoch != s.epoch {
+					if err := b.batch.Delete(key, nil); err != nil {
+						return err
+					}
+				}
 			}
-			if epoch != s.epoch {
-				if err := b.batch.Delete([]byte(key), nil); err != nil {
-					return err
+		} else {
+			for key, epoch := range b.certificateEpochs {
+				if bytes.Compare([]byte(key), s.certificates.Start) < 0 || bytes.Compare([]byte(key), s.certificates.End) >= 0 {
+					return dberrors.ErrInvalidArgument
+				}
+				if epoch != s.epoch {
+					if err := b.batch.Delete([]byte(key), nil); err != nil {
+						return err
+					}
 				}
 			}
 		}

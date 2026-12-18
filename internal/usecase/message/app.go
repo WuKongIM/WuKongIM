@@ -350,6 +350,12 @@ type PersonDirectoryWaveEnsurer interface {
 	AdmitPersonChannelDirectoryWaves([]PersonDirectoryAdmission, func([]PersonDirectoryAdmissionOutcome))
 }
 
+// PersonDirectorySingleEnsurer admits one person channel directly without
+// batch slice, wave callback, or reflect.Select allocations.
+type PersonDirectorySingleEnsurer interface {
+	AdmitSinglePersonChannelDirectory(ctx context.Context, channelID string, channelType int64, hasFact bool, fact PersonDirectoryChannelFact) (metadb.PersonDirectoryAppendFence, error)
+}
+
 // SystemUIDChecker identifies internal system senders that bypass business permissions.
 type SystemUIDChecker interface {
 	IsSystemUID(uid string) bool

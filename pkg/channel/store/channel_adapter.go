@@ -1105,34 +1105,29 @@ func (f *MessageDBFactory) StoreCheckpointBatch(ctx context.Context, items []Sto
 		}
 		return results
 	}
-	dbItems := make([]messagedb.CheckpointHWBatchItem, 0, len(items))
-	acquired := make([]batchAcquiredStore, 0, len(items))
-	defer func() {
-		for _, item := range acquired {
-			if err := mapMessageDBAdapterError(item.store.Close()); err != nil && results[item.index].Err == nil {
-				results[item.index].Err = err
-			}
-		}
-	}()
-	for i, item := range items {
-		dbStore, err := f.engine.ForChannel(channel.ChannelKey(item.ChannelKey), channel.ChannelID{ID: item.ChannelID.ID, Type: item.ChannelID.Type})
-		if err != nil {
-			results[i].Err = f.mapError(err)
-			continue
-		}
-		hw := item.Checkpoint.HW
-		dbItems = append(dbItems, messagedb.CheckpointHWBatchItem{Store: dbStore, HW: hw})
-		acquired = append(acquired, batchAcquiredStore{index: i, store: dbStore})
+	var stackItems [8]messagedb.CheckpointHWByKeyItem
+	var dbItems []messagedb.CheckpointHWByKeyItem
+	if len(items) <= len(stackItems) {
+		dbItems = stackItems[:len(items)]
+	} else {
+		dbItems = make([]messagedb.CheckpointHWByKeyItem, len(items))
 	}
-	dbResults := messagedb.StoreCheckpointHWMonotonicBatch(ctx, dbItems)
-	if len(dbResults) != len(acquired) {
-		for _, item := range acquired {
-			results[item.index].Err = ch.ErrInvalidConfig
+	for i, item := range items {
+		dbItems[i] = messagedb.CheckpointHWByKeyItem{
+			Key: channel.ChannelKey(item.ChannelKey),
+			ID:  channel.ChannelID{ID: item.ChannelID.ID, Type: item.ChannelID.Type},
+			HW:  item.Checkpoint.HW,
+		}
+	}
+	dbResults := f.engine.StoreCheckpointHWMonotonicBatchByKey(ctx, dbItems)
+	if len(dbResults) != len(items) {
+		for i := range results {
+			results[i].Err = ch.ErrInvalidConfig
 		}
 		return results
 	}
-	for i, acquiredItem := range acquired {
-		results[acquiredItem.index].Err = f.mapError(dbResults[i].Err)
+	for i := range dbResults {
+		results[i].Err = f.mapError(dbResults[i].Err)
 	}
 	return results
 }
@@ -1141,34 +1136,36 @@ func (f *MessageDBFactory) StoreCheckpointBatch(ctx context.Context, items []Sto
 // window or changing their durability, cancellation, or per-item error contract.
 func (f *MessageDBFactory) PromiseAuthorityBatch(ctx context.Context, items []AuthorityPromiseBatchItem) []error {
 	results := make([]error, len(items))
+	if len(items) == 0 {
+		return results
+	}
 	if err := f.availabilityError(); err != nil {
 		for i := range results {
 			results[i] = err
 		}
 		return results
 	}
-	dbItems := make([]messagedb.AuthorityPromiseBatchItem, 0, len(items))
-	acquired := make([]batchAcquiredStore, 0, len(items))
-	defer func() {
-		for _, item := range acquired {
-			if err := f.mapError(item.store.Close()); err != nil && results[item.index] == nil {
-				results[item.index] = err
-			}
-		}
-	}()
-	for i, item := range items {
-		dbStore, err := f.engine.ForChannel(channel.ChannelKey(item.ChannelKey), channel.ChannelID{ID: item.ChannelID.ID, Type: item.ChannelID.Type})
-		if err != nil {
-			results[i] = f.mapError(err)
-			continue
-		}
-		dbItems = append(dbItems, messagedb.AuthorityPromiseBatchItem{Store: dbStore, Promise: messagedb.AuthorityPromise{
-			ChannelEpoch: item.Promise.ChannelEpoch, LeaderTerm: item.Promise.LeaderTerm, FenceVersion: item.Promise.FenceVersion,
-		}})
-		acquired = append(acquired, batchAcquiredStore{index: i, store: dbStore})
+	var stackItems [8]messagedb.AuthorityPromiseByKeyItem
+	var dbItems []messagedb.AuthorityPromiseByKeyItem
+	if len(items) <= len(stackItems) {
+		dbItems = stackItems[:len(items)]
+	} else {
+		dbItems = make([]messagedb.AuthorityPromiseByKeyItem, len(items))
 	}
-	for i, err := range messagedb.PromiseAuthorityBatch(ctx, dbItems) {
-		results[acquired[i].index] = f.mapError(err)
+	for i, item := range items {
+		dbItems[i] = messagedb.AuthorityPromiseByKeyItem{
+			Key: channel.ChannelKey(item.ChannelKey),
+			ID:  channel.ChannelID{ID: item.ChannelID.ID, Type: item.ChannelID.Type},
+			Promise: messagedb.AuthorityPromise{
+				ChannelEpoch: item.Promise.ChannelEpoch,
+				LeaderTerm:   item.Promise.LeaderTerm,
+				FenceVersion: item.Promise.FenceVersion,
+			},
+		}
+	}
+	dbResults := f.engine.PromiseAuthorityBatchByKey(ctx, dbItems)
+	for i, err := range dbResults {
+		results[i] = f.mapError(err)
 	}
 	return results
 }

@@ -416,6 +416,10 @@ func (c *PresenceAuthorityClient) releaseRemoteBatchCtx(bc *presenceRemoteBatchC
 type presenceRemotePeerCoalescer struct {
 	leaderNodeID uint64
 
+	// batchPool is instance-scoped per peer so pooled per-member signal channels
+	// stay inside the owning PresenceAuthorityClient / testing/synctest bubble.
+	batchPool sync.Pool
+
 	mu                 sync.Mutex
 	closed             bool
 	inflight           int
@@ -434,6 +438,9 @@ type presenceRemoteCoalesceMember struct {
 	groupStart int
 	groupEnd   int
 	canceled   bool
+	// done is a buffered capacity-1 wake channel preallocated once for inline
+	// members and drained/reused across pooled presenceRemoteCoalesceBatch lifecycles.
+	done chan struct{}
 }
 
 type presenceRemoteBatchScratch struct {
@@ -492,7 +499,6 @@ func putPresenceRemoteBatchScratch(s *presenceRemoteBatchScratch) {
 type presenceRemoteCoalesceBatch struct {
 	peer         *presenceRemotePeerCoalescer
 	leaderNodeID uint64
-	done         chan struct{}
 
 	// Guarded by peer.mu.
 	membersInline    [presenceRemoteBatchMaxWaiters]presenceRemoteCoalesceMember
@@ -505,7 +511,7 @@ type presenceRemoteCoalesceBatch struct {
 	finished         bool
 	allCanceled      bool
 
-	// Written strictly before close(done) / dispatch; read-only afterward.
+	// Written strictly before signaling member done / dispatch; read-only afterward.
 	inlineOwner *presenceRemoteCoalesceMember
 	batchCtx    *presenceRemoteBatchContext
 	scratch     *presenceRemoteBatchScratch
@@ -518,17 +524,21 @@ type presenceRemoteCoalesceBatch struct {
 	refs atomic.Int32
 }
 
-var presenceRemoteBatchPool = sync.Pool{
-	New: func() any {
-		return &presenceRemoteCoalesceBatch{}
-	},
-}
-
 func acquirePresenceRemoteCoalesceBatch(peer *presenceRemotePeerCoalescer, leaderNodeID uint64) *presenceRemoteCoalesceBatch {
-	b := presenceRemoteBatchPool.Get().(*presenceRemoteCoalesceBatch)
+	var b *presenceRemoteCoalesceBatch
+	if peer != nil {
+		if v := peer.batchPool.Get(); v != nil {
+			b = v.(*presenceRemoteCoalesceBatch)
+		}
+	}
+	if b == nil {
+		b = &presenceRemoteCoalesceBatch{}
+		for i := range b.membersInline {
+			b.membersInline[i].done = make(chan struct{}, 1)
+		}
+	}
 	b.peer = peer
 	b.leaderNodeID = leaderNodeID
-	b.done = make(chan struct{})
 	b.members = b.membersPtrInline[:0]
 	b.liveMembers = 0
 	b.totalGroups = 0
@@ -547,23 +557,50 @@ func acquirePresenceRemoteCoalesceBatch(peer *presenceRemotePeerCoalescer, leade
 	return b
 }
 
+// signalMembers wakes every member registered on this sealed batch. Each member's
+// done channel is buffered with capacity 1 and drained in releaseRef once the
+// final reference drops to zero, so signaling is non-blocking and race-free.
+func (b *presenceRemoteCoalesceBatch) signalMembers() {
+	for _, m := range b.members {
+		select {
+		case m.done <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (b *presenceRemoteCoalesceBatch) releaseRef() {
 	if b.refs.Add(-1) == 0 {
+		peer := b.peer
 		s := b.scratch
 		b.scratch = nil
 		putPresenceRemoteBatchScratch(s)
-		clear(b.membersInline[:])
-		clear(b.membersPtrInline[:])
+		usedInline := len(b.members)
+		if usedInline > len(b.membersInline) {
+			usedInline = len(b.membersInline)
+		}
+		for i := 0; i < usedInline; i++ {
+			ch := b.membersInline[i].done
+			if ch != nil {
+				select {
+				case <-ch:
+				default:
+				}
+			}
+			b.membersInline[i] = presenceRemoteCoalesceMember{done: ch}
+		}
+		clear(b.membersPtrInline[:usedInline])
 		b.members = nil
 		b.peer = nil
-		b.done = nil
 		b.inlineOwner = nil
 		b.batchCtx = nil
 		b.batchGroups = nil
 		b.results = nil
 		b.err = nil
 		b.panicked = false
-		presenceRemoteBatchPool.Put(b)
+		if peer != nil {
+			peer.batchPool.Put(b)
+		}
 	}
 }
 
@@ -745,7 +782,6 @@ func (c *PresenceAuthorityClient) sealRemoteCoalesceBatchLocked(
 	}
 	if liveCount == 0 {
 		b.finished = true
-		close(b.done)
 		b.refs.Store(1)
 		b.releaseRef()
 		return nil
@@ -755,7 +791,10 @@ func (c *PresenceAuthorityClient) sealRemoteCoalesceBatchLocked(
 		b.refs.Store(1)
 		peer.inflight++
 		peer.lastBatchCoalesced = false
-		close(b.done)
+		select {
+		case soleLive.done <- struct{}{}:
+		default:
+		}
 		return nil
 	}
 
@@ -897,7 +936,7 @@ func (c *PresenceAuthorityClient) executeRemoteCoalesceBatch(b *presenceRemoteCo
 		}
 		b.peer.mu.Unlock()
 		c.releaseRemoteBatchCtx(bc, retired)
-		close(b.done)
+		b.signalMembers()
 		b.releaseRef()
 	}()
 
@@ -947,7 +986,6 @@ func (c *PresenceAuthorityClient) cancelRemoteCoalesceMember(
 			c.stopPeerFlushTimerLocked(peer)
 			b.sealed = true
 			b.finished = true
-			close(b.done)
 			b.refs.Store(1)
 			releaseRef = true
 		}
@@ -1044,18 +1082,26 @@ func (c *PresenceAuthorityClient) callRemoteEndpointsByTargetsInto(
 		openedNew = true
 	}
 	var member *presenceRemoteCoalesceMember
+	var doneCh chan struct{}
 	if idx := len(b.members); idx < len(b.membersInline) {
 		member = &b.membersInline[idx]
+		doneCh = member.done
+		if doneCh == nil {
+			doneCh = make(chan struct{}, 1)
+		}
 		*member = presenceRemoteCoalesceMember{
 			ctx:    ctx,
 			groups: groups,
 			items:  items,
+			done:   doneCh,
 		}
 	} else {
+		doneCh = make(chan struct{}, 1)
 		member = &presenceRemoteCoalesceMember{
 			ctx:    ctx,
 			groups: groups,
 			items:  items,
+			done:   doneCh,
 		}
 	}
 	b.members = append(b.members, member)
@@ -1074,7 +1120,6 @@ func (c *PresenceAuthorityClient) callRemoteEndpointsByTargetsInto(
 		}
 		c.armPeerFlushTimerLocked(peer, now, delay)
 	}
-	doneCh := b.done
 	peer.mu.Unlock()
 
 	if dispatchExisting != nil {

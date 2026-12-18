@@ -1071,14 +1071,27 @@ type goroutineConstMetric struct {
 
 func (m goroutineConstMetric) Desc() *prometheus.Desc { return m.desc }
 
+type goroutineCounterValue struct {
+	counter dto.Counter
+	value   float64
+}
+
+type goroutineGaugeValue struct {
+	gauge dto.Gauge
+	value float64
+}
+
 func (m goroutineConstMetric) Write(out *dto.Metric) error {
 	out.Label = m.labels
-	v := m.value
 	switch m.valType {
 	case prometheus.CounterValue:
-		out.Counter = &dto.Counter{Value: &v}
+		c := &goroutineCounterValue{value: m.value}
+		c.counter.Value = &c.value
+		out.Counter = &c.counter
 	case prometheus.GaugeValue:
-		out.Gauge = &dto.Gauge{Value: &v}
+		g := &goroutineGaugeValue{value: m.value}
+		g.gauge.Value = &g.value
+		out.Gauge = &g.gauge
 	}
 	return nil
 }

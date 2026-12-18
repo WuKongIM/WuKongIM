@@ -180,68 +180,94 @@ func (b *Batch) EnsurePersonDirectoryTask(hashSlot HashSlot, task PersonDirector
 	if task.CreatedAt < 0 {
 		return dberrors.ErrInvalidArgument
 	}
-	pk := personDirectoryTaskPrimaryKey(key.ChannelID, key.ChannelType)
-	primaryKey, err := personDirectoryTaskTable.primaryRowKey(hashSlot, pk)
+	b.markSlotDirty(hashSlot, dirtyMaskChannel|dirtyMaskPersonDirectoryTask)
+	b.registerHashSlot(hashSlot)
+	if b.ensurePersonTaskOps == nil {
+		b.ensurePersonTaskOps = b.inlineEnsurePersonTasks[:0]
+	}
+	argIdx := len(b.ensurePersonTaskOps)
+	b.ensurePersonTaskOps = append(b.ensurePersonTaskOps, batchEnsurePersonTaskOp{
+		hashSlot: hashSlot,
+		task:     task,
+	})
+	b.appendOp(metaBatchOp{
+		hashSlot: hashSlot,
+		kind:     metaBatchOpEnsurePersonDirectoryTask,
+		argIdx:   argIdx,
+	})
+	return nil
+}
+
+func applyEnsurePersonDirectoryTaskOp(ctx context.Context, state *batchCommitState, batch *engine.Batch, op *batchEnsurePersonTaskOp) error {
+	hashSlot := op.hashSlot
+	task := op.task
+	key := ChannelKey{ChannelID: task.ChannelID, ChannelType: task.ChannelType}
+
+	var chKeyBuf [128]byte
+	channelKey := appendChannelRowKey(chKeyBuf[:0], hashSlot, key.ChannelID, key.ChannelType, channelPrimaryFamilyID)
+	channel, channelExists, err := state.loadChannel(ctx, channelKey, key.ChannelID, key.ChannelType)
 	if err != nil {
 		return err
 	}
-	channelKey := encodeChannelRowKey(hashSlot, key.ChannelID, key.ChannelType, channelPrimaryFamilyID)
-	b.markSlotDirty(hashSlot, dirtyMaskChannel|dirtyMaskPersonDirectoryTask)
-	b.addOp(hashSlot, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
-		channel, channelExists, err := state.loadChannel(ctx, channelKey, key.ChannelID, key.ChannelType)
-		if err != nil {
-			return err
-		}
-		if channelExists && channel.DirectoryProjectionState == DirectoryProjectionReady {
-			return nil
-		}
-		runtimeKey := encodeChannelRuntimeMetaRowKey(hashSlot, key.ChannelID, key.ChannelType, channelRuntimeMetaPrimaryFamilyID)
-		runtimeMeta, runtimeExists, err := state.loadRuntimeMeta(ctx, hashSlot, runtimeKey, key.ChannelID, key.ChannelType)
-		if err != nil {
-			return err
-		}
-		generation := task.Generation
-		if runtimeExists {
-			generation = runtimeMeta.DirectoryGeneration
-		} else if _, retired, err := loadRuntimeRetirement(state, hashSlot, key.ChannelID, key.ChannelType); err != nil {
-			return err
-		} else if retired {
-			return dberrors.ErrConflict
-		}
-		if generation == 0 || (task.Generation != 0 && task.Generation != generation) {
-			return dberrors.ErrConflict
-		}
-		if !channelExists {
-			channel = Channel{ChannelID: key.ChannelID, ChannelType: key.ChannelType}
-		}
-		channel.DirectoryProjectionState = DirectoryProjectionPending
-		channel.DirectoryProjectionGeneration = generation
-		shard := &Shard{db: state.db, hashSlot: hashSlot}
-		if err := shard.stageChannel(batch, channelKey, channel); err != nil {
-			return err
-		}
-		state.publishChannel(channelKey, channel)
-
-		existingTask, exists, err := personDirectoryTaskTable.loadBatchRow(state, hashSlot, pk, primaryKey)
-		if err != nil {
-			return err
-		}
-		if exists {
-			if existingTask.Generation != generation {
-				return dberrors.ErrConflict
-			}
-			return nil
-		}
-		task.Generation = generation
-		value := appendValueUint64(nil, task.CommittedTail)
-		value = appendValueInt64(value, task.CreatedAt)
-		value = appendValueUint64(value, task.Generation)
-		if err := batch.Set(primaryKey, value); err != nil {
-			return err
-		}
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: append([]byte(nil), value...), exists: true}
+	if channelExists && channel.DirectoryProjectionState == DirectoryProjectionReady {
 		return nil
-	})
+	}
+	var rtKeyBuf [128]byte
+	runtimeKey := appendChannelRuntimeMetaRowKey(rtKeyBuf[:0], hashSlot, key.ChannelID, key.ChannelType, channelRuntimeMetaPrimaryFamilyID)
+	runtimeMeta, runtimeExists, err := state.loadRuntimeMeta(ctx, hashSlot, runtimeKey, key.ChannelID, key.ChannelType)
+	if err != nil {
+		return err
+	}
+	generation := task.Generation
+	if runtimeExists {
+		generation = runtimeMeta.DirectoryGeneration
+	} else if _, retired, err := loadRuntimeRetirement(state, hashSlot, key.ChannelID, key.ChannelType); err != nil {
+		return err
+	} else if retired {
+		return dberrors.ErrConflict
+	}
+	if generation == 0 || (task.Generation != 0 && task.Generation != generation) {
+		return dberrors.ErrConflict
+	}
+	if !channelExists {
+		channel = Channel{ChannelID: key.ChannelID, ChannelType: key.ChannelType}
+	}
+	channel.DirectoryProjectionState = DirectoryProjectionPending
+	channel.DirectoryProjectionGeneration = generation
+	shard := Shard{db: state.db, hashSlot: hashSlot}
+	if err := shard.stageChannel(batch, channelKey, channel); err != nil {
+		return err
+	}
+	state.publishChannel(channelKey, channel)
+
+	var pkBuf [2]KeyPart
+	pkBuf[0] = String(key.ChannelID)
+	pkBuf[1] = Int64Ordered(key.ChannelType)
+	pk := pkBuf[:]
+	var taskKeyBuf [128]byte
+	primaryKey, err := appendTablePrimaryRowKey(taskKeyBuf[:0], hashSlot, personDirectoryTaskTable.spec.ID, pk, personDirectoryTaskTable.spec.Primary.FamilyID, personDirectoryTaskTable.spec.Primary.OmitFamilySuffix)
+	if err != nil {
+		return err
+	}
+	existingTask, exists, err := personDirectoryTaskTable.loadBatchRow(state, hashSlot, pk, primaryKey)
+	if err != nil {
+		return err
+	}
+	if exists {
+		if existingTask.Generation != generation {
+			return dberrors.ErrConflict
+		}
+		return nil
+	}
+	task.Generation = generation
+	value := make([]byte, 0, 24)
+	value = appendValueUint64(value, task.CommittedTail)
+	value = appendValueInt64(value, task.CreatedAt)
+	value = appendValueUint64(value, task.Generation)
+	if err := batch.Set(primaryKey, value); err != nil {
+		return err
+	}
+	state.tableRows[string(primaryKey)] = tableRowOverlay{value: value, exists: true}
 	return nil
 }
 

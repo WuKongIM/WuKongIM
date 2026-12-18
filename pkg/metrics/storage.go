@@ -67,6 +67,8 @@ type StorageMetrics struct {
 	// commitBatchSnapshot publishes all batch families from one observation cut.
 	commitBatchSnapshot      *storageCommitBatchSnapshot
 	commitBatchSeries        map[[2]string]*storageCommitBatchSeries
+	pebbleSeriesMu           sync.RWMutex
+	pebbleSeries             map[string]*storagePebbleSeries
 	commitQueueMu            sync.RWMutex
 	commitQueueSeries        map[string]prometheus.Gauge
 	commitRequestMu          sync.RWMutex
@@ -608,6 +610,116 @@ func (m *StorageMetrics) SetDiskUsage(usageByStore map[string]int64) {
 	}
 }
 
+type storagePebbleSeries struct {
+	diskUsageBytes            prometheus.Gauge
+	readAmplification         prometheus.Gauge
+	blockCacheSizeBytes       prometheus.Gauge
+	blockCacheHits            prometheus.Gauge
+	blockCacheMisses          prometheus.Gauge
+	memTableReservedSizeBytes prometheus.Gauge
+	memTableSizeBytes         prometheus.Gauge
+	memTableCount             prometheus.Gauge
+	walFiles                  prometheus.Gauge
+	walSizeBytes              prometheus.Gauge
+	walPhysicalSizeBytes      prometheus.Gauge
+	walBytesIn                prometheus.Gauge
+	walBytesWritten           prometheus.Gauge
+	ssTableSizeBytes          prometheus.Gauge
+	flushBytesWritten         prometheus.Gauge
+	compactionBytesRead       prometheus.Gauge
+	compactionBytesWritten    prometheus.Gauge
+	flushCount                prometheus.Gauge
+	flushesInProgress         prometheus.Gauge
+	compactionCount           prometheus.Gauge
+	compactionEstimatedDebt   prometheus.Gauge
+	compactionInProgressBytes prometheus.Gauge
+	compactionsInProgress     prometheus.Gauge
+	writeStallMemTable        prometheus.Gauge
+	writeStallL0              prometheus.Gauge
+	writeStallOther           prometheus.Gauge
+	writeStallSeconds         prometheus.Gauge
+	writeStallMaxSeconds      prometheus.Gauge
+	writeStallActive          prometheus.Gauge
+	walFsyncCount             prometheus.Gauge
+	walFsyncSeconds           prometheus.Gauge
+	walFsyncSlow100ms         prometheus.Gauge
+	walFsyncSlow1s            prometheus.Gauge
+	walFsyncSlow5s            prometheus.Gauge
+	diskSlowWALEvents         prometheus.Gauge
+	diskSlowOtherEvents       prometheus.Gauge
+	diskSlowWALMaxSeconds     prometheus.Gauge
+	diskSlowOtherMaxSeconds   prometheus.Gauge
+	exactFreshAppends         prometheus.Gauge
+	predecessorCacheHits      prometheus.Gauge
+	predecessorValidations    prometheus.Gauge
+	idempotencyNegativeSkips  prometheus.Gauge
+	idempotencyPointReads     prometheus.Gauge
+}
+
+func (m *StorageMetrics) getPebbleSeries(store string) *storagePebbleSeries {
+	m.pebbleSeriesMu.RLock()
+	s := m.pebbleSeries[store]
+	m.pebbleSeriesMu.RUnlock()
+	if s != nil {
+		return s
+	}
+	m.pebbleSeriesMu.Lock()
+	defer m.pebbleSeriesMu.Unlock()
+	if m.pebbleSeries == nil {
+		m.pebbleSeries = make(map[string]*storagePebbleSeries, 8)
+	}
+	if s = m.pebbleSeries[store]; s != nil {
+		return s
+	}
+	s = &storagePebbleSeries{
+		diskUsageBytes:            m.pebbleDiskUsageBytes.WithLabelValues(store),
+		readAmplification:         m.pebbleReadAmplification.WithLabelValues(store),
+		blockCacheSizeBytes:       m.pebbleBlockCacheSizeBytes.WithLabelValues(store),
+		blockCacheHits:            m.pebbleBlockCacheHits.WithLabelValues(store),
+		blockCacheMisses:          m.pebbleBlockCacheMisses.WithLabelValues(store),
+		memTableReservedSizeBytes: m.pebbleMemTableReservedSizeBytes.WithLabelValues(store),
+		memTableSizeBytes:         m.pebbleMemTableSizeBytes.WithLabelValues(store),
+		memTableCount:             m.pebbleMemTableCount.WithLabelValues(store),
+		walFiles:                  m.pebbleWALFiles.WithLabelValues(store),
+		walSizeBytes:              m.pebbleWALSizeBytes.WithLabelValues(store),
+		walPhysicalSizeBytes:      m.pebbleWALPhysicalSizeBytes.WithLabelValues(store),
+		walBytesIn:                m.pebbleWALBytesIn.WithLabelValues(store),
+		walBytesWritten:           m.pebbleWALBytesWritten.WithLabelValues(store),
+		ssTableSizeBytes:          m.pebbleSSTableSizeBytes.WithLabelValues(store),
+		flushBytesWritten:         m.pebbleFlushBytesWritten.WithLabelValues(store),
+		compactionBytesRead:       m.pebbleCompactionBytesRead.WithLabelValues(store),
+		compactionBytesWritten:    m.pebbleCompactionBytesWritten.WithLabelValues(store),
+		flushCount:                m.pebbleFlushCount.WithLabelValues(store),
+		flushesInProgress:         m.pebbleFlushesInProgress.WithLabelValues(store),
+		compactionCount:           m.pebbleCompactionCount.WithLabelValues(store),
+		compactionEstimatedDebt:   m.pebbleCompactionEstimatedDebt.WithLabelValues(store),
+		compactionInProgressBytes: m.pebbleCompactionInProgressBytes.WithLabelValues(store),
+		compactionsInProgress:     m.pebbleCompactionsInProgress.WithLabelValues(store),
+		writeStallMemTable:        m.pebbleWriteStalls.WithLabelValues(store, "memtable"),
+		writeStallL0:              m.pebbleWriteStalls.WithLabelValues(store, "l0"),
+		writeStallOther:           m.pebbleWriteStalls.WithLabelValues(store, "other"),
+		writeStallSeconds:         m.pebbleWriteStallSeconds.WithLabelValues(store),
+		writeStallMaxSeconds:      m.pebbleWriteStallMaxSeconds.WithLabelValues(store),
+		writeStallActive:          m.pebbleWriteStallActive.WithLabelValues(store),
+		walFsyncCount:             m.pebbleWALFsyncCount.WithLabelValues(store),
+		walFsyncSeconds:           m.pebbleWALFsyncSeconds.WithLabelValues(store),
+		walFsyncSlow100ms:         m.pebbleWALFsyncSlow.WithLabelValues(store, "100ms"),
+		walFsyncSlow1s:            m.pebbleWALFsyncSlow.WithLabelValues(store, "1s"),
+		walFsyncSlow5s:            m.pebbleWALFsyncSlow.WithLabelValues(store, "5s"),
+		diskSlowWALEvents:         m.pebbleDiskSlowEvents.WithLabelValues(store, "wal"),
+		diskSlowOtherEvents:       m.pebbleDiskSlowEvents.WithLabelValues(store, "other"),
+		diskSlowWALMaxSeconds:     m.pebbleDiskSlowMaxSeconds.WithLabelValues(store, "wal"),
+		diskSlowOtherMaxSeconds:   m.pebbleDiskSlowMaxSeconds.WithLabelValues(store, "other"),
+		exactFreshAppends:         m.messageExactFreshAppends.WithLabelValues(store),
+		predecessorCacheHits:      m.messagePredecessorCacheHits.WithLabelValues(store),
+		predecessorValidations:    m.messagePredecessorValidations.WithLabelValues(store),
+		idempotencyNegativeSkips:  m.messageIdempotencyNegativeSkips.WithLabelValues(store),
+		idempotencyPointReads:     m.messageIdempotencyPointReads.WithLabelValues(store),
+	}
+	m.pebbleSeries[store] = s
+	return s
+}
+
 func (m *StorageMetrics) SetPebbleMetrics(store string, obs StoragePebbleObservation) {
 	if m == nil {
 		return
@@ -615,53 +727,54 @@ func (m *StorageMetrics) SetPebbleMetrics(store string, obs StoragePebbleObserva
 	if store == "" {
 		store = "unknown"
 	}
-	m.pebbleDiskUsageBytes.WithLabelValues(store).Set(float64(obs.DiskSpaceUsageBytes))
-	m.pebbleReadAmplification.WithLabelValues(store).Set(float64(obs.ReadAmplification))
-	m.pebbleBlockCacheSizeBytes.WithLabelValues(store).Set(float64(obs.BlockCacheSizeBytes))
-	m.pebbleBlockCacheHits.WithLabelValues(store).Set(float64(obs.BlockCacheHits))
-	m.pebbleBlockCacheMisses.WithLabelValues(store).Set(float64(obs.BlockCacheMisses))
-	m.pebbleMemTableReservedSizeBytes.WithLabelValues(store).Set(float64(obs.MemTableReservedSizeBytes))
-	m.pebbleMemTableSizeBytes.WithLabelValues(store).Set(float64(obs.MemTableSizeBytes))
-	m.pebbleMemTableCount.WithLabelValues(store).Set(float64(obs.MemTableCount))
-	m.pebbleWALFiles.WithLabelValues(store).Set(float64(obs.WALFiles))
-	m.pebbleWALSizeBytes.WithLabelValues(store).Set(float64(obs.WALSizeBytes))
-	m.pebbleWALPhysicalSizeBytes.WithLabelValues(store).Set(float64(obs.WALPhysicalSizeBytes))
-	m.pebbleWALBytesIn.WithLabelValues(store).Set(float64(obs.WALBytesIn))
-	m.pebbleWALBytesWritten.WithLabelValues(store).Set(float64(obs.WALBytesWritten))
-	m.pebbleSSTableSizeBytes.WithLabelValues(store).Set(float64(obs.SSTableSizeBytes))
-	m.pebbleFlushBytesWritten.WithLabelValues(store).Set(float64(obs.FlushBytesWritten))
-	m.pebbleCompactionBytesRead.WithLabelValues(store).Set(float64(obs.CompactionBytesRead))
-	m.pebbleCompactionBytesWritten.WithLabelValues(store).Set(float64(obs.CompactionBytesWritten))
-	m.pebbleFlushCount.WithLabelValues(store).Set(float64(obs.FlushCount))
-	m.pebbleFlushesInProgress.WithLabelValues(store).Set(float64(obs.FlushesInProgress))
-	m.pebbleCompactionCount.WithLabelValues(store).Set(float64(obs.CompactionCount))
-	m.pebbleCompactionEstimatedDebt.WithLabelValues(store).Set(float64(obs.CompactionEstimatedDebtBytes))
-	m.pebbleCompactionInProgressBytes.WithLabelValues(store).Set(float64(obs.CompactionInProgressBytes))
-	m.pebbleCompactionsInProgress.WithLabelValues(store).Set(float64(obs.CompactionsInProgress))
-	m.pebbleWriteStalls.WithLabelValues(store, "memtable").Set(float64(obs.WriteStallMemTableCount))
-	m.pebbleWriteStalls.WithLabelValues(store, "l0").Set(float64(obs.WriteStallL0Count))
-	m.pebbleWriteStalls.WithLabelValues(store, "other").Set(float64(obs.WriteStallOtherCount))
-	m.pebbleWriteStallSeconds.WithLabelValues(store).Set(float64(obs.WriteStallTotalNanos) / 1e9)
-	m.pebbleWriteStallMaxSeconds.WithLabelValues(store).Set(float64(obs.WriteStallMaxNanos) / 1e9)
+	s := m.getPebbleSeries(store)
+	s.diskUsageBytes.Set(float64(obs.DiskSpaceUsageBytes))
+	s.readAmplification.Set(float64(obs.ReadAmplification))
+	s.blockCacheSizeBytes.Set(float64(obs.BlockCacheSizeBytes))
+	s.blockCacheHits.Set(float64(obs.BlockCacheHits))
+	s.blockCacheMisses.Set(float64(obs.BlockCacheMisses))
+	s.memTableReservedSizeBytes.Set(float64(obs.MemTableReservedSizeBytes))
+	s.memTableSizeBytes.Set(float64(obs.MemTableSizeBytes))
+	s.memTableCount.Set(float64(obs.MemTableCount))
+	s.walFiles.Set(float64(obs.WALFiles))
+	s.walSizeBytes.Set(float64(obs.WALSizeBytes))
+	s.walPhysicalSizeBytes.Set(float64(obs.WALPhysicalSizeBytes))
+	s.walBytesIn.Set(float64(obs.WALBytesIn))
+	s.walBytesWritten.Set(float64(obs.WALBytesWritten))
+	s.ssTableSizeBytes.Set(float64(obs.SSTableSizeBytes))
+	s.flushBytesWritten.Set(float64(obs.FlushBytesWritten))
+	s.compactionBytesRead.Set(float64(obs.CompactionBytesRead))
+	s.compactionBytesWritten.Set(float64(obs.CompactionBytesWritten))
+	s.flushCount.Set(float64(obs.FlushCount))
+	s.flushesInProgress.Set(float64(obs.FlushesInProgress))
+	s.compactionCount.Set(float64(obs.CompactionCount))
+	s.compactionEstimatedDebt.Set(float64(obs.CompactionEstimatedDebtBytes))
+	s.compactionInProgressBytes.Set(float64(obs.CompactionInProgressBytes))
+	s.compactionsInProgress.Set(float64(obs.CompactionsInProgress))
+	s.writeStallMemTable.Set(float64(obs.WriteStallMemTableCount))
+	s.writeStallL0.Set(float64(obs.WriteStallL0Count))
+	s.writeStallOther.Set(float64(obs.WriteStallOtherCount))
+	s.writeStallSeconds.Set(float64(obs.WriteStallTotalNanos) / 1e9)
+	s.writeStallMaxSeconds.Set(float64(obs.WriteStallMaxNanos) / 1e9)
 	stallActive := 0.0
 	if obs.WriteStallActive {
 		stallActive = 1
 	}
-	m.pebbleWriteStallActive.WithLabelValues(store).Set(stallActive)
-	m.pebbleWALFsyncCount.WithLabelValues(store).Set(float64(obs.WALFsyncCount))
-	m.pebbleWALFsyncSeconds.WithLabelValues(store).Set(float64(obs.WALFsyncSumNanos) / 1e9)
-	m.pebbleWALFsyncSlow.WithLabelValues(store, "100ms").Set(float64(obs.WALFsyncOver100ms))
-	m.pebbleWALFsyncSlow.WithLabelValues(store, "1s").Set(float64(obs.WALFsyncOver1s))
-	m.pebbleWALFsyncSlow.WithLabelValues(store, "5s").Set(float64(obs.WALFsyncOver5s))
-	m.pebbleDiskSlowEvents.WithLabelValues(store, "wal").Set(float64(obs.DiskSlowWALEvents))
-	m.pebbleDiskSlowEvents.WithLabelValues(store, "other").Set(float64(obs.DiskSlowOtherEvents))
-	m.pebbleDiskSlowMaxSeconds.WithLabelValues(store, "wal").Set(float64(obs.DiskSlowWALMaxNanos) / 1e9)
-	m.pebbleDiskSlowMaxSeconds.WithLabelValues(store, "other").Set(float64(obs.DiskSlowOtherMaxNanos) / 1e9)
-	m.messageExactFreshAppends.WithLabelValues(store).Set(float64(obs.SequencedExactFreshAppends))
-	m.messagePredecessorCacheHits.WithLabelValues(store).Set(float64(obs.DurablePredecessorCacheHits))
-	m.messagePredecessorValidations.WithLabelValues(store).Set(float64(obs.DurablePredecessorValidations))
-	m.messageIdempotencyNegativeSkips.WithLabelValues(store).Set(float64(obs.IdempotencyNegativeFilterSkips))
-	m.messageIdempotencyPointReads.WithLabelValues(store).Set(float64(obs.IdempotencyPointReads))
+	s.writeStallActive.Set(stallActive)
+	s.walFsyncCount.Set(float64(obs.WALFsyncCount))
+	s.walFsyncSeconds.Set(float64(obs.WALFsyncSumNanos) / 1e9)
+	s.walFsyncSlow100ms.Set(float64(obs.WALFsyncOver100ms))
+	s.walFsyncSlow1s.Set(float64(obs.WALFsyncOver1s))
+	s.walFsyncSlow5s.Set(float64(obs.WALFsyncOver5s))
+	s.diskSlowWALEvents.Set(float64(obs.DiskSlowWALEvents))
+	s.diskSlowOtherEvents.Set(float64(obs.DiskSlowOtherEvents))
+	s.diskSlowWALMaxSeconds.Set(float64(obs.DiskSlowWALMaxNanos) / 1e9)
+	s.diskSlowOtherMaxSeconds.Set(float64(obs.DiskSlowOtherMaxNanos) / 1e9)
+	s.exactFreshAppends.Set(float64(obs.SequencedExactFreshAppends))
+	s.predecessorCacheHits.Set(float64(obs.DurablePredecessorCacheHits))
+	s.predecessorValidations.Set(float64(obs.DurablePredecessorValidations))
+	s.idempotencyNegativeSkips.Set(float64(obs.IdempotencyNegativeFilterSkips))
+	s.idempotencyPointReads.Set(float64(obs.IdempotencyPointReads))
 }
 
 type storageCommitBatchSeries struct {

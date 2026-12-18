@@ -4,9 +4,30 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 )
+
+type checkpointReadScratch struct {
+	keyBuf   [128]byte
+	cp       Checkpoint
+	decodeFn func(value []byte) error
+}
+
+var checkpointReadScratchPool = sync.Pool{
+	New: func() any {
+		sc := &checkpointReadScratch{}
+		sc.decodeFn = sc.decode
+		return sc
+	},
+}
+
+func (sc *checkpointReadScratch) decode(value []byte) error {
+	var err error
+	sc.cp, err = decodeCheckpoint(value)
+	return err
+}
 
 // checkpointCache retains the durable checkpoint under checkpointMu for
 // unprotected (non-MQTT) channels. Valid only while both the database
@@ -56,25 +77,29 @@ func (l *ChannelLog) LoadCheckpoint(ctx context.Context) (Checkpoint, bool, erro
 }
 
 func (l *ChannelLog) loadCheckpoint(ctx context.Context) (Checkpoint, bool, error) {
-	return l.loadCheckpointWithCache(ctx, false)
+	return l.channelEntry.loadCheckpointWithCache(ctx, false)
 }
 
 // loadCheckpointLocked loads the durable checkpoint while checkpointMu is held,
 // reusing channelEntry.checkpointCache on unprotected channels when both the DB
 // retentionGeneration and engine.UntrackedWriteGen match.
 func (l *ChannelLog) loadCheckpointLocked(ctx context.Context) (Checkpoint, bool, error) {
-	return l.loadCheckpointWithCache(ctx, true)
+	return l.channelEntry.loadCheckpointWithCache(ctx, true)
 }
 
-func (l *ChannelLog) loadCheckpointWithCache(ctx context.Context, locked bool) (Checkpoint, bool, error) {
+func (e *channelEntry) loadCheckpointLocked(ctx context.Context) (Checkpoint, bool, error) {
+	return e.loadCheckpointWithCache(ctx, true)
+}
+
+func (e *channelEntry) loadCheckpointWithCache(ctx context.Context, locked bool) (Checkpoint, bool, error) {
 	// Read protection first. Initial activation atomically creates an explicit
 	// checkpoint; reversing these reads could pair an earlier absence with a
 	// newly installed source and report corruption during a valid activation.
-	source, protected, err := l.channelEntry.loadMQTTSourceState(ctx)
+	source, protected, err := e.loadMQTTSourceState(ctx)
 	if err != nil {
 		return Checkpoint{}, false, err
 	}
-	if cp, ok, handled, err := l.mqttActivationCheckpoint(ctx, source); handled {
+	if cp, ok, handled, err := e.mqttActivationCheckpoint(ctx, source); handled {
 		return cp, ok, err
 	}
 	var (
@@ -83,22 +108,29 @@ func (l *ChannelLog) loadCheckpointWithCache(ctx context.Context, locked bool) (
 		untracked0 uint64
 	)
 	if locked && !protected {
-		gen, stable = l.db.retentionReadGeneration()
-		untracked0 = l.db.engine.UntrackedWriteGen()
-		if stable && l.checkpointCache.loaded &&
-			l.checkpointCache.generation == gen &&
-			l.checkpointCache.untrackedGen == untracked0 {
-			return l.checkpointCache.checkpoint, l.checkpointCache.present, nil
+		gen, stable = e.db.retentionReadGeneration()
+		untracked0 = e.db.engine.UntrackedWriteGen()
+		if stable && e.checkpointCache.loaded &&
+			e.checkpointCache.generation == gen &&
+			e.checkpointCache.untrackedGen == untracked0 {
+			return e.checkpointCache.checkpoint, e.checkpointCache.present, nil
 		}
 	}
-	var keyBuf [128]byte
-	key := l.appendKeyCache.appendSystemPrefix(keyBuf[:0], l.key, messageSystemIDCheckpoint)
-	var checkpoint Checkpoint
-	ok, err := l.db.engine.View(key, func(value []byte) error {
-		var decErr error
-		checkpoint, decErr = decodeCheckpoint(value)
-		return decErr
-	})
+	return e.loadCheckpointFromEngine(source, protected, locked, gen, stable, untracked0)
+}
+
+// loadCheckpointFromEngine runs out-of-line so warm checkpointCache hits in
+// loadCheckpointWithCache never hoist scratch/key allocations onto the fast path.
+//
+//go:noinline
+func (e *channelEntry) loadCheckpointFromEngine(source MQTTSourceState, protected, locked bool, gen uint64, stable bool, untracked0 uint64) (Checkpoint, bool, error) {
+	sc := checkpointReadScratchPool.Get().(*checkpointReadScratch)
+	sc.cp = Checkpoint{}
+	key := e.appendKeyCache.appendSystemPrefix(sc.keyBuf[:0], e.key, messageSystemIDCheckpoint)
+	ok, err := e.db.engine.View(key, sc.decodeFn)
+	checkpoint := sc.cp
+	sc.cp = Checkpoint{}
+	checkpointReadScratchPool.Put(sc)
 	if err != nil {
 		return Checkpoint{}, false, err
 	}
@@ -106,8 +138,8 @@ func (l *ChannelLog) loadCheckpointWithCache(ctx context.Context, locked bool) (
 		if protected {
 			return Checkpoint{}, false, dberrors.ErrCorruptState
 		}
-		if locked && !protected && stable && l.db.engine.UntrackedWriteGen() == untracked0 {
-			l.checkpointCache = checkpointCache{
+		if locked && !protected && stable && e.db.engine.UntrackedWriteGen() == untracked0 {
+			e.checkpointCache = checkpointCache{
 				generation:   gen,
 				untrackedGen: untracked0,
 				loaded:       true,
@@ -119,8 +151,8 @@ func (l *ChannelLog) loadCheckpointWithCache(ctx context.Context, locked bool) (
 	if protected && (validateCheckpoint(checkpoint) != nil || checkpoint.HW < source.CopiedThrough) {
 		return Checkpoint{}, false, dberrors.ErrCorruptState
 	}
-	if locked && !protected && stable && l.db.engine.UntrackedWriteGen() == untracked0 {
-		l.checkpointCache = checkpointCache{
+	if locked && !protected && stable && e.db.engine.UntrackedWriteGen() == untracked0 {
+		e.checkpointCache = checkpointCache{
 			generation:   gen,
 			untrackedGen: untracked0,
 			loaded:       true,
