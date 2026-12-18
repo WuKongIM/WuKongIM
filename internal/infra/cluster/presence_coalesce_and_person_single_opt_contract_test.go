@@ -121,9 +121,9 @@ func TestPresenceCoalesceChannelReuseAndPersonSingleOptContract(t *testing.T) {
 		readyFact := messageusecase.PersonDirectoryChannelFact{
 			Found: true,
 			Channel: metadb.Channel{
-				ChannelID:                   "u1@u2",
-				ChannelType:                 1,
-				DirectoryProjectionState:    metadb.DirectoryProjectionReady,
+				ChannelID:                     "u1@u2",
+				ChannelType:                   1,
+				DirectoryProjectionState:      metadb.DirectoryProjectionReady,
 				DirectoryProjectionGeneration: 4,
 			},
 			PersonDirectoryFence: validFence,
