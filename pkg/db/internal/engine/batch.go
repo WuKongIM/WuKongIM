@@ -5,12 +5,22 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 )
 
+type batchCertEntry struct {
+	keyBuf [32]byte
+	keyLen uint8
+	epoch  uint64
+}
+
 // Batch stages multiple writes for atomic commit.
 type Batch struct {
 	batch                *pebble.Batch
 	db                   *DB
 	preserveCertificates bool
-	// certificateEpochs scopes known mutations; epoch zero removes that proof.
+	// inlineCerts holds up to two short recovery certificate keys (<= 32 B)
+	// inline to avoid map allocations on single-Slot Raft commits.
+	inlineCerts     [2]batchCertEntry
+	inlineCertCount uint8
+	// certificateEpochs spills additional or >32 B keys; epoch zero removes that proof.
 	certificateEpochs      map[string]uint64
 	invalidateCertificates bool
 	// commitStats belongs to the most recent Commit attempt, before Close.

@@ -501,6 +501,106 @@ func (s *ChannelMetadataStore) AdmitPersonChannelDirectories(admissions []messag
 	return results
 }
 
+var _ messageusecase.PersonDirectorySingleEnsurer = (*ChannelMetadataStore)(nil)
+
+// AdmitSinglePersonChannelDirectory admits one person channel without batch
+// slice, callback closure, context.WithTimeout (when hasFact is true), or
+// reflect.Select allocations while preserving exact AdmitPersonChannelDirectoryWaves
+// validation, ready-fence fast path, and cache semantics.
+func (s *ChannelMetadataStore) AdmitSinglePersonChannelDirectory(
+	ctx context.Context,
+	channelID string,
+	channelType int64,
+	hasFact bool,
+	fact messageusecase.PersonDirectoryChannelFact,
+) (metadb.PersonDirectoryAppendFence, error) {
+	if s == nil || s.node == nil || s.personDirectories == nil {
+		return metadb.PersonDirectoryAppendFence{}, metadb.ErrInvalidArgument
+	}
+	node, ok := s.node.(PersonDirectoryNode)
+	if !ok {
+		return metadb.PersonDirectoryAppendFence{}, metadb.ErrInvalidArgument
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return metadb.PersonDirectoryAppendFence{}, err
+	}
+	if channelType != 1 {
+		return metadb.PersonDirectoryAppendFence{}, metadb.ErrInvalidArgument
+	}
+	if _, _, err := runtimechannelid.DecodePersonChannel(channelID); err != nil {
+		return metadb.PersonDirectoryAppendFence{}, err
+	}
+
+	var readResult messageusecase.PermissionReadResult
+	if hasFact {
+		if fact.Found && (fact.Channel.ChannelID != channelID || fact.Channel.ChannelType != channelType) {
+			return metadb.PersonDirectoryAppendFence{}, metadb.ErrInvalidArgument
+		}
+		readResult = messageusecase.PermissionReadResult{
+			Found:                fact.Found,
+			Channel:              fact.Channel,
+			PersonDirectoryFence: fact.PersonDirectoryFence,
+		}
+	} else {
+		readResult = s.readSingleChannelForDirectory(channelID, channelType)
+	}
+	if readResult.Err != nil {
+		return metadb.PersonDirectoryAppendFence{}, readResult.Err
+	}
+	if readResult.Found && readResult.Channel.DirectoryProjectionState == metadb.DirectoryProjectionReady && readResult.PersonDirectoryFence.Valid() {
+		s.appendMetadataCache.storeChannel(readResult.Channel)
+		return readResult.PersonDirectoryFence, nil
+	}
+	var tail uint64
+	if readResult.Found && readResult.Channel.DirectoryProjectionState == metadb.DirectoryProjectionNone {
+		var err error
+		tail, err = node.CommittedChannelTail(ctx, channelID, channelType)
+		if err != nil {
+			return metadb.PersonDirectoryAppendFence{}, err
+		}
+	}
+	var generation uint64
+	if readResult.Found && (readResult.Channel.DirectoryProjectionState == metadb.DirectoryProjectionPending || readResult.Channel.DirectoryProjectionState == metadb.DirectoryProjectionReady) {
+		generation = readResult.Channel.DirectoryProjectionGeneration
+	}
+	channel := readResult.Channel
+	channel.ChannelID = channelID
+	channel.ChannelType = channelType
+	channel.DirectoryProjectionState = metadb.DirectoryProjectionPending
+	fence, err := s.personDirectories.ensureOne(ctx, personDirectoryMutation{task: metadb.PersonDirectoryTask{
+		ChannelID:     channelID,
+		ChannelType:   channelType,
+		CommittedTail: tail,
+		CreatedAt:     time.Now().UnixNano(),
+		Generation:    generation,
+	}})
+	if err == nil {
+		s.appendMetadataCache.storeChannel(channel)
+	}
+	return fence, err
+}
+
+// readSingleChannelForDirectory runs out-of-line so hasFact == true callers do
+// not hoist slice or timeout allocations onto the ready-fact fast path.
+//
+//go:noinline
+func (s *ChannelMetadataStore) readSingleChannelForDirectory(channelID string, channelType int64) messageusecase.PermissionReadResult {
+	batchCtx, cancel := context.WithTimeout(context.Background(), personDirectoryBatchTimeout)
+	readResults := s.ReadPermissionsBatch(batchCtx, []messageusecase.PermissionRead{{
+		Kind:        messageusecase.PermissionReadChannel,
+		ChannelID:   channelID,
+		ChannelType: channelType,
+	}})
+	cancel()
+	if len(readResults) != 1 {
+		return messageusecase.PermissionReadResult{Err: metadb.ErrInvalidArgument}
+	}
+	return readResults[0]
+}
+
 // AdmitPersonChannelDirectoryWaves emits each independently sealed durable
 // batch as it finishes so a fast source Slot is not held behind a slow sibling.
 func (s *ChannelMetadataStore) AdmitPersonChannelDirectoryWaves(admissions []messageusecase.PersonDirectoryAdmission, emit func([]messageusecase.PersonDirectoryAdmissionOutcome)) {
@@ -564,13 +664,16 @@ func (s *ChannelMetadataStore) AdmitPersonChannelDirectoryWaves(admissions []mes
 		readIndexes = append(readIndexes, i)
 	}
 
-	batchCtx, cancel := context.WithTimeout(context.Background(), personDirectoryBatchTimeout)
-	readResults := s.ReadPermissionsBatch(batchCtx, reads)
-	cancel()
-	if len(readResults) != len(reads) {
-		readResults = make([]messageusecase.PermissionReadResult, len(reads))
-		for i := range readResults {
-			readResults[i].Err = metadb.ErrInvalidArgument
+	var readResults []messageusecase.PermissionReadResult
+	if len(reads) > 0 {
+		batchCtx, cancel := context.WithTimeout(context.Background(), personDirectoryBatchTimeout)
+		readResults = s.ReadPermissionsBatch(batchCtx, reads)
+		cancel()
+		if len(readResults) != len(reads) {
+			readResults = make([]messageusecase.PermissionReadResult, len(reads))
+			for i := range readResults {
+				readResults[i].Err = metadb.ErrInvalidArgument
+			}
 		}
 	}
 	pending := make([]personDirectoryBatchAdmission, 0, len(reads))

@@ -1391,10 +1391,24 @@ func appendPresenceRoute(dst []byte, route presence.Route) []byte {
 	return dst
 }
 
+func readStringInterned(body []byte, offset int) (string, int, error) {
+	raw, next, err := readStringBytesView(body, offset)
+	if err != nil {
+		return "", offset, err
+	}
+	if len(raw) == 0 {
+		return "", next, nil
+	}
+	if s, ok := internNodeRPCBytes(raw); ok {
+		return s, next, nil
+	}
+	return string(raw), next, nil
+}
+
 func readPresenceRoute(body []byte, offset int) (presence.Route, int, error) {
 	var route presence.Route
 	var err error
-	if route.UID, offset, err = readString(body, offset); err != nil {
+	if route.UID, offset, err = readStringInterned(body, offset); err != nil {
 		return presence.Route{}, offset, err
 	}
 	if route.OwnerNodeID, offset, err = readUvarint(body, offset); err != nil {
@@ -1409,7 +1423,7 @@ func readPresenceRoute(body []byte, offset int) (presence.Route, int, error) {
 	if route.SessionID, offset, err = readUvarint(body, offset); err != nil {
 		return presence.Route{}, offset, err
 	}
-	if route.DeviceID, offset, err = readString(body, offset); err != nil {
+	if route.DeviceID, offset, err = readStringInterned(body, offset); err != nil {
 		return presence.Route{}, offset, err
 	}
 	if route.DeviceFlag, offset, err = readByte(body, offset, "presence device flag"); err != nil {
@@ -1418,7 +1432,7 @@ func readPresenceRoute(body []byte, offset int) (presence.Route, int, error) {
 	if route.DeviceLevel, offset, err = readByte(body, offset, "presence device level"); err != nil {
 		return presence.Route{}, offset, err
 	}
-	if route.Listener, offset, err = readString(body, offset); err != nil {
+	if route.Listener, offset, err = readStringInterned(body, offset); err != nil {
 		return presence.Route{}, offset, err
 	}
 	if route.ConnectedUnix, offset, err = readVarint(body, offset); err != nil {

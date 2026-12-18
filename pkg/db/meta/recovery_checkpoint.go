@@ -139,18 +139,25 @@ func (b *Batch) SetSlotRecoveryCheckpointAt(slotID, index uint64, proof []byte, 
 	if err := b.SetSlotAppliedIndex(slotID, index); err != nil {
 		return err
 	}
-	value := make([]byte, 1+16+8+len(proof)+4)
-	value[0] = 1
-	copy(value[1:17], b.db.recoveryDBID[:])
-	binary.BigEndian.PutUint64(value[17:25], index)
-	copy(value[25:], proof)
-	binary.BigEndian.PutUint32(value[len(value)-4:], crc32.ChecksumIEEE(value[:len(value)-4]))
-	b.ops = append(b.ops, metaBatchOp{apply: func(_ context.Context, _ *batchCommitState, batch *engine.Batch) error {
-		var keyBuf [32]byte
-		key := recoveryCheckpointKeyInto(&keyBuf, slotID)
-		batch.PreserveRecoveryCertificateAt(key, epoch)
-		return batch.Set(key, value)
-	}})
+	if b.recoveryOps == nil {
+		b.recoveryOps = b.inlineRecovery[:0]
+	}
+	argIdx := len(b.recoveryOps)
+	var op batchRecoveryCheckpointOp
+	op.slotID = slotID
+	op.index = index
+	op.epoch = epoch
+	if len(proof) <= len(op.inlineProof) {
+		op.proofLen = uint8(len(proof))
+		copy(op.inlineProof[:], proof)
+	} else {
+		op.proofHeap = bytes.Clone(proof)
+	}
+	b.recoveryOps = append(b.recoveryOps, op)
+	b.appendOp(metaBatchOp{
+		kind:   metaBatchOpRecoveryCheckpoint,
+		argIdx: argIdx,
+	})
 	b.recoveryScoped = true
 	return nil
 }
@@ -162,14 +169,49 @@ func (b *Batch) ClearSlotRecoveryCheckpoint(slotID, index uint64) error {
 	if err := b.SetSlotAppliedIndex(slotID, index); err != nil {
 		return err
 	}
-	b.ops = append(b.ops, metaBatchOp{apply: func(_ context.Context, _ *batchCommitState, batch *engine.Batch) error {
-		var keyBuf [32]byte
-		key := recoveryCheckpointKeyInto(&keyBuf, slotID)
-		batch.PreserveRecoveryCertificateAt(key, 0)
-		return batch.Delete(key)
-	}})
+	if b.recoveryOps == nil {
+		b.recoveryOps = b.inlineRecovery[:0]
+	}
+	argIdx := len(b.recoveryOps)
+	b.recoveryOps = append(b.recoveryOps, batchRecoveryCheckpointOp{
+		slotID: slotID,
+		index:  index,
+		clear:  true,
+	})
+	b.appendOp(metaBatchOp{
+		kind:   metaBatchOpRecoveryCheckpoint,
+		argIdx: argIdx,
+	})
 	b.recoveryScoped = true
 	return nil
+}
+
+func applyRecoveryCheckpointOp(db *MetaDB, batch *engine.Batch, op *batchRecoveryCheckpointOp) error {
+	var keyBuf [32]byte
+	key := recoveryCheckpointKeyInto(&keyBuf, op.slotID)
+	if op.clear {
+		batch.PreserveRecoveryCertificateAt(key, 0)
+		return batch.Delete(key)
+	}
+	proof := op.proofHeap
+	if proof == nil {
+		proof = op.inlineProof[:op.proofLen]
+	}
+	valLen := 1 + 16 + 8 + len(proof) + 4
+	var stackVal [1 + 16 + 8 + 96 + 4]byte
+	var value []byte
+	if valLen <= len(stackVal) {
+		value = stackVal[:valLen]
+	} else {
+		value = make([]byte, valLen)
+	}
+	value[0] = 1
+	copy(value[1:17], db.recoveryDBID[:])
+	binary.BigEndian.PutUint64(value[17:25], op.index)
+	copy(value[25:], proof)
+	binary.BigEndian.PutUint32(value[len(value)-4:], crc32.ChecksumIEEE(value[:len(value)-4]))
+	batch.PreserveRecoveryCertificateAt(key, op.epoch)
+	return batch.Set(key, value)
 }
 
 // ClearSlotRecoveryCheckpoint forwards a known, currently unproven FSM write.

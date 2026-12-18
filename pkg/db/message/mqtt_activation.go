@@ -261,23 +261,23 @@ func (e *channelEntry) stageMQTTActivation(batch *engine.Batch, checkpoint *Chec
 
 // mqttActivationCheckpoint pins only activated/pending logs. Native checkpoints
 // use one additional bounded marker lookup and do not allocate a snapshot.
-func (l *ChannelLog) mqttActivationCheckpoint(ctx context.Context, source MQTTSourceState) (Checkpoint, bool, bool, error) {
+func (e *channelEntry) mqttActivationCheckpoint(ctx context.Context, source MQTTSourceState) (Checkpoint, bool, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return Checkpoint{}, false, true, err
 	}
-	_, present, err := l.channelEntry.loadMQTTActivationCached()
+	_, present, err := e.loadMQTTActivationCached()
 	if err != nil {
 		return Checkpoint{}, false, true, err
 	}
 	if !present && !strings.HasPrefix(source.Generation, "mqtt-log-v1:") {
 		return Checkpoint{}, false, false, nil
 	}
-	view, err := l.db.engine.NewSnapshot()
+	view, err := e.db.engine.NewSnapshot()
 	if err != nil {
 		return Checkpoint{}, false, true, err
 	}
 	defer view.Close()
-	evidence, err := readMQTTActivationEvidence(view, l.key)
+	evidence, err := readMQTTActivationEvidence(view, e.key)
 	return evidence.checkpoint, evidence.checkpointPresent, true, err
 }
 

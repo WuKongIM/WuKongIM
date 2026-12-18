@@ -2904,72 +2904,246 @@ func StoreCheckpointHWMonotonicBatch(ctx context.Context, items []CheckpointHWBa
 	return results
 }
 
+// CheckpointHWByKeyItem stages one monotonic checkpoint HW update directly
+// against an Engine by key/identity without allocating a *ChannelStore wrapper.
+type CheckpointHWByKeyItem struct {
+	Key channel.ChannelKey
+	ID  channel.ChannelID
+	HW  uint64
+}
+
+// StoreCheckpointHWMonotonicBatchByKey persists monotonic checkpoint HW updates
+// directly against Engine's canonical channel entries, preserving duplicate
+// rejection, cancellation, and monotonic durability semantics.
+func (e *Engine) StoreCheckpointHWMonotonicBatchByKey(ctx context.Context, items []CheckpointHWByKeyItem) []CheckpointHWBatchResult {
+	results := make([]CheckpointHWBatchResult, len(items))
+	if len(items) == 0 {
+		return results
+	}
+	if e == nil {
+		for i := range results {
+			results[i].Err = channel.ErrInvalidArgument
+		}
+		return results
+	}
+	e.mu.Lock()
+	db := e.db
+	e.mu.Unlock()
+	if db == nil {
+		for i := range results {
+			results[i].Err = channel.ErrClosed
+		}
+		return results
+	}
+	if err := ctxErr(ctx); err != nil {
+		for i := range results {
+			results[i].Err = err
+		}
+		return results
+	}
+
+	var (
+		acquiredStack [8]*channelEntry
+		itemEntryBuf  [8]*channelEntry
+		hwBuf         [8]uint64
+		indexesStack  [8]int
+		dupStack      [8]bool
+	)
+	acquired := acquiredStack[:0]
+	var itemEntries []*channelEntry
+	var hws []uint64
+	var indexes []int
+	var isDup []bool
+	if len(items) <= len(itemEntryBuf) {
+		itemEntries = itemEntryBuf[:len(items)]
+		hws = hwBuf[:len(items)]
+		indexes = indexesStack[:0]
+		isDup = dupStack[:len(items)]
+	} else {
+		acquired = make([]*channelEntry, 0, len(items))
+		itemEntries = make([]*channelEntry, len(items))
+		hws = make([]uint64, len(items))
+		indexes = make([]int, 0, len(items))
+		isDup = make([]bool, len(items))
+	}
+	defer func() {
+		for _, entry := range acquired {
+			db.registry.releaseLease(entry)
+		}
+	}()
+
+	// Acquire entries and detect duplicate channels in the batch (preserving exact
+	// StoreCheckpointHWMonotonicBatch contract: duplicates fail with ErrInvalidArgument).
+	var firstIdxByEntry map[*channelEntry]int
+	if len(items) > len(itemEntryBuf) {
+		firstIdxByEntry = make(map[*channelEntry]int, len(items))
+	}
+	for i, item := range items {
+		if item.Key == "" {
+			results[i].Err = channel.ErrInvalidArgument
+			continue
+		}
+		entry, err := db.registry.acquireEntry(db, ChannelKey(item.Key), ChannelID{ID: item.ID.ID, Type: item.ID.Type})
+		if err != nil {
+			results[i].Err = toChannelError(err)
+			continue
+		}
+		acquired = append(acquired, entry)
+		itemEntries[i] = entry
+		hws[i] = item.HW
+		if firstIdxByEntry != nil {
+			if prev, exists := firstIdxByEntry[entry]; exists {
+				isDup[prev] = true
+				isDup[i] = true
+			} else {
+				firstIdxByEntry[entry] = i
+			}
+		} else {
+			for j := 0; j < i; j++ {
+				if itemEntries[j] == entry {
+					isDup[j] = true
+					isDup[i] = true
+				}
+			}
+		}
+	}
+	for i := range items {
+		if isDup[i] {
+			results[i].Err = channel.ErrInvalidArgument
+			continue
+		}
+		if results[i].Err == nil && itemEntries[i] != nil {
+			indexes = append(indexes, i)
+		}
+	}
+	if len(indexes) == 0 {
+		return results
+	}
+	storeCheckpointHWEntries(ctx, e, itemEntries, hws, indexes, results)
+	return results
+}
+
 type preparedCheckpointHW struct {
 	index      int
 	store      *ChannelStore
+	entry      *channelEntry
 	checkpoint Checkpoint
 }
 
-func storeCheckpointHWBatchOwner(ctx context.Context, owner *Engine, items []CheckpointHWBatchItem, indexes []int, results []CheckpointHWBatchResult) {
-	entries := make([]*channelEntry, 0, len(indexes))
-	indexByEntry := make(map[*channelEntry]int, len(indexes))
-	for _, index := range indexes {
-		entry := items[index].Store.log.channelEntry
-		entries = append(entries, entry)
-		indexByEntry[entry] = index
+func (p preparedCheckpointHW) channelEntry() *channelEntry {
+	if p.entry != nil {
+		return p.entry
 	}
-	slices.SortFunc(entries, func(a, b *channelEntry) int { return cmp.Compare(a.key, b.key) })
+	if p.store != nil && p.store.log != nil {
+		return p.store.log.channelEntry
+	}
+	return nil
+}
+
+func storeCheckpointHWBatchOwner(ctx context.Context, owner *Engine, items []CheckpointHWBatchItem, indexes []int, results []CheckpointHWBatchResult) {
+	itemEntries := make([]*channelEntry, len(items))
+	hws := make([]uint64, len(items))
+	for _, index := range indexes {
+		itemEntries[index] = items[index].Store.log.channelEntry
+		hws[index] = items[index].HW
+	}
+	storeCheckpointHWEntries(ctx, owner, itemEntries, hws, indexes, results)
+}
+
+func storeCheckpointHWEntries(ctx context.Context, owner *Engine, itemEntries []*channelEntry, hws []uint64, indexes []int, results []CheckpointHWBatchResult) {
+	var (
+		entriesStack [8]*channelEntry
+		itemIdxStack [8]int
+		lockedStack  [8]bool
+		prepStack    [8]preparedCheckpointHW
+		cpEntStack   [8]*channelEntry
+	)
+	entries := entriesStack[:0]
+	itemIdx := itemIdxStack[:0]
+	var lockedFlags []bool
+	if len(indexes) > len(entriesStack) {
+		entries = make([]*channelEntry, 0, len(indexes))
+		itemIdx = make([]int, 0, len(indexes))
+		lockedFlags = make([]bool, len(indexes))
+	} else {
+		lockedFlags = lockedStack[:len(indexes)]
+	}
+	for _, index := range indexes {
+		entries = append(entries, itemEntries[index])
+		itemIdx = append(itemIdx, index)
+	}
+	// Sort entries and parallel itemIdx together by channel key to avoid deadlock.
+	if len(entries) > 1 {
+		for i := 1; i < len(entries); i++ {
+			e := entries[i]
+			idx := itemIdx[i]
+			j := i - 1
+			for j >= 0 && entries[j].key > e.key {
+				entries[j+1] = entries[j]
+				itemIdx[j+1] = itemIdx[j]
+				j--
+			}
+			entries[j+1] = e
+			itemIdx[j+1] = idx
+		}
+	}
 	if err := lockCommitEntriesWithoutHoldAndWait(ctx, nil, entries); err != nil {
 		for _, index := range indexes {
 			results[index].Err = err
 		}
 		return
 	}
-	locked := make(map[*channelEntry]struct{}, len(entries))
-	for _, entry := range entries {
-		locked[entry] = struct{}{}
+	for i := range entries {
+		lockedFlags[i] = true
 	}
 	defer func() {
-		for entry := range locked {
-			entry.checkpointMu.Unlock()
+		for i := len(entries) - 1; i >= 0; i-- {
+			if lockedFlags[i] {
+				entries[i].checkpointMu.Unlock()
+			}
 		}
 	}()
 
-	prepared := make([]preparedCheckpointHW, 0, len(entries))
-	for _, entry := range entries {
-		index := indexByEntry[entry]
+	prepared := prepStack[:0]
+	if len(entries) > len(prepStack) {
+		prepared = make([]preparedCheckpointHW, 0, len(entries))
+	}
+	for i, entry := range entries {
+		index := itemIdx[i]
 		if err := ctxErr(ctx); err != nil {
 			results[index].Err = err
 			entry.checkpointMu.Unlock()
-			delete(locked, entry)
+			lockedFlags[i] = false
 			continue
 		}
-		current, ok, err := items[index].Store.log.loadCheckpoint(ctx)
+		current, ok, err := entry.loadCheckpointLocked(ctx)
 		if err != nil {
 			results[index].Err = toChannelError(err)
 			entry.checkpointMu.Unlock()
-			delete(locked, entry)
+			lockedFlags[i] = false
 			continue
 		}
 		if !ok {
 			current = Checkpoint{}
 		}
-		if ok && items[index].HW <= current.HW {
+		if ok && hws[index] <= current.HW {
 			entry.checkpointMu.Unlock()
-			delete(locked, entry)
+			lockedFlags[i] = false
 			continue
 		}
-		current.HW = items[index].HW
-		prepared = append(prepared, preparedCheckpointHW{index: index, store: items[index].Store, checkpoint: current})
+		current.HW = hws[index]
+		prepared = append(prepared, preparedCheckpointHW{index: index, entry: entry, checkpoint: current})
+		lockedFlags[i] = false
 	}
 	if len(prepared) == 0 {
 		return
 	}
-	checkpointEntries := make([]*channelEntry, 0, len(prepared))
+	checkpointEntries := cpEntStack[:0]
+	if len(prepared) > len(cpEntStack) {
+		checkpointEntries = make([]*channelEntry, 0, len(prepared))
+	}
 	for _, item := range prepared {
-		entry := item.store.log.channelEntry
-		checkpointEntries = append(checkpointEntries, entry)
-		delete(locked, entry)
+		checkpointEntries = append(checkpointEntries, item.entry)
 	}
 	if err := commitPreparedCheckpointHWBatch(ctx, owner, prepared, checkpointEntries); err != nil {
 		err = toChannelError(err)
@@ -3005,12 +3179,13 @@ func commitPreparedCheckpointHWBatch(ctx context.Context, owner *Engine, prepare
 	}
 	request := commit.Request{
 		Lane:      commit.Lane{Name: commitRowsLaneName(commitLaneFollowerApply), Priority: commit.PriorityNormal},
-		Partition: string(prepared[0].store.key) + ":checkpoint_hw",
+		Partition: string(prepared[0].channelEntry().key) + ":checkpoint_hw",
 		Build: func(batch *engine.Batch) error {
 			for _, item := range prepared {
-				item.store.log.channelEntry.invalidateCheckpointLocked()
+				entry := item.channelEntry()
+				entry.invalidateCheckpointLocked()
 				checkpoint := item.checkpoint
-				finishMQTT, err := item.store.log.channelEntry.stageCommitRows(batch, nil, &checkpoint, nil, nil, nil, ^uint64(0))
+				finishMQTT, err := entry.stageCommitRows(batch, nil, &checkpoint, nil, nil, nil, ^uint64(0))
 				if err != nil {
 					return err
 				}
@@ -3020,7 +3195,7 @@ func commitPreparedCheckpointHWBatch(ctx context.Context, owner *Engine, prepare
 		},
 		Publish: func() error {
 			for _, item := range prepared {
-				item.store.log.channelEntry.publishCheckpointLocked(item.checkpoint)
+				item.channelEntry().publishCheckpointLocked(item.checkpoint)
 			}
 			return nil
 		},
@@ -3624,7 +3799,7 @@ func (s *ChannelStore) prepareApplyFetchedRecordsLocked(ctx context.Context, req
 		if *req.CheckpointHW > nextLEO {
 			return preparedCommitRows{}, channel.ErrCorruptState
 		}
-		current, ok, err := s.log.loadCheckpoint(ctx)
+		current, ok, err := s.log.loadCheckpointLocked(ctx)
 		if err != nil {
 			return preparedCommitRows{}, toChannelError(err)
 		}
@@ -3724,7 +3899,7 @@ func (s *ChannelStore) StoreCheckpointHWMonotonic(ctx context.Context, hw uint64
 	defer s.endUse()
 	s.log.checkpointMu.Lock()
 	defer s.log.checkpointMu.Unlock()
-	current, ok, err := s.log.loadCheckpoint(ctx)
+	current, ok, err := s.log.loadCheckpointLocked(ctx)
 	if err != nil {
 		return toChannelError(err)
 	}
@@ -3735,6 +3910,15 @@ func (s *ChannelStore) StoreCheckpointHWMonotonic(ctx context.Context, hw uint64
 		return nil
 	}
 	current.HW = hw
+	return s.storeCheckpointHWMonotonicCommitLocked(ctx, current)
+}
+
+// storeCheckpointHWMonotonicCommitLocked runs out-of-line so the common
+// monotonic no-op path (hw <= current.HW) does not heap-escape current via the
+// commit.Request Build/Publish closures.
+//
+//go:noinline
+func (s *ChannelStore) storeCheckpointHWMonotonicCommitLocked(ctx context.Context, current Checkpoint) error {
 	if err := ctxErr(ctx); err != nil {
 		return err
 	}
@@ -3754,9 +3938,14 @@ func (s *ChannelStore) StoreCheckpointHWMonotonic(ctx context.Context, hw uint64
 			Lane:      commit.Lane{Name: commitRowsLaneName(commitLaneFollowerApply), Priority: commit.PriorityNormal},
 			Partition: string(s.key) + ":checkpoint_hw",
 			Build: func(batch *engine.Batch) error {
+				s.log.channelEntry.invalidateCheckpointLocked()
 				var buildErr error
 				finishMQTT, buildErr = s.log.channelEntry.stageCommitRows(batch, nil, &current, nil, nil, nil, ^uint64(0))
 				return buildErr
+			},
+			Publish: func() error {
+				s.log.channelEntry.publishCheckpointLocked(current)
+				return nil
 			},
 			Finalize: func() {
 				if finishMQTT != nil {

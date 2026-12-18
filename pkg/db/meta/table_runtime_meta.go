@@ -257,6 +257,12 @@ func (s *Shard) DeleteChannelRuntimeMeta(ctx context.Context, channelID string, 
 
 // ListChannelRuntimeMetaPage returns runtime metadata in channel ID/type order.
 func (s *Shard) ListChannelRuntimeMetaPage(ctx context.Context, cursor ChannelRuntimeMetaCursor, limit int) ([]ChannelRuntimeMeta, ChannelRuntimeMetaCursor, bool, error) {
+	return s.ListChannelRuntimeMetaPageInto(ctx, cursor, limit, nil)
+}
+
+// ListChannelRuntimeMetaPageInto returns runtime metadata in channel ID/type
+// order while reusing dst capacity when provided.
+func (s *Shard) ListChannelRuntimeMetaPageInto(ctx context.Context, cursor ChannelRuntimeMetaCursor, limit int, dst []ChannelRuntimeMeta) ([]ChannelRuntimeMeta, ChannelRuntimeMetaCursor, bool, error) {
 	if err := s.check(ctx); err != nil {
 		return nil, ChannelRuntimeMetaCursor{}, false, err
 	}
@@ -266,17 +272,16 @@ func (s *Shard) ListChannelRuntimeMetaPage(ctx context.Context, cursor ChannelRu
 	if limit <= 0 {
 		return nil, ChannelRuntimeMetaCursor{}, false, dberrors.ErrInvalidArgument
 	}
+	var afterBuf [2]KeyPart
 	var after KeyParts
 	if cursor != (ChannelRuntimeMetaCursor{}) {
-		after = channelRuntimeMetaPrimaryKey(cursor.ChannelID, cursor.ChannelType)
+		afterBuf[0] = String(cursor.ChannelID)
+		afterBuf[1] = Int64Ordered(cursor.ChannelType)
+		after = afterBuf[:]
 	}
-	rows, _, _, err := channelRuntimeMetaTable.ScanPrimary(ctx, s, after, limit+1)
+	rows, done, err := channelRuntimeMetaTable.ScanPrimaryValuesInto(ctx, s, after, limit, dst)
 	if err != nil {
 		return nil, ChannelRuntimeMetaCursor{}, false, err
-	}
-	done := len(rows) <= limit
-	if len(rows) > limit {
-		rows = rows[:limit]
 	}
 	nextCursor := cursor
 	if len(rows) > 0 {

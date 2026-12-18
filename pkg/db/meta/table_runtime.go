@@ -305,7 +305,21 @@ func (t Table[R]) ScanPrimary(ctx context.Context, s *Shard, after KeyParts, lim
 	if limit <= 0 {
 		return nil, nil, true, nil
 	}
-	return t.scanPrimary(ctx, s, nil, after, limit, false, false, false)
+	return t.scanPrimaryInto(ctx, s, nil, after, limit, false, false, false, true, nil)
+}
+
+// ScanPrimaryValuesInto behaves identically to ScanPrimary while reusing dst
+// capacity and skipping the final KeyParts cursor copy when the caller derives
+// its cursor directly from the returned rows.
+func (t Table[R]) ScanPrimaryValuesInto(ctx context.Context, s *Shard, after KeyParts, limit int, dst []R) ([]R, bool, error) {
+	if limit <= 0 {
+		if dst != nil {
+			return dst[:0], true, nil
+		}
+		return nil, true, nil
+	}
+	rows, _, done, err := t.scanPrimaryInto(ctx, s, nil, after, limit, false, false, false, false, dst)
+	return rows, done, err
 }
 
 // ScanPrimaryPrefix returns primary-key ordered rows matching prefix.
@@ -684,6 +698,20 @@ func (t Table[R]) getByPrimaryKey(db *MetaDB, hashSlot HashSlot, pk KeyParts) (R
 	return row, true, nil
 }
 
+func (t Table[R]) getByEncodedPrimaryKey(db *MetaDB, primaryKey []byte, pk KeyParts) (R, bool, error) {
+	var zero R
+	var row R
+	ok, err := db.engine.View(primaryKey, func(value []byte) error {
+		var decodeErr error
+		row, decodeErr = t.decodeValue(primaryKey, pk, value)
+		return decodeErr
+	})
+	if err != nil || !ok {
+		return zero, false, err
+	}
+	return row, true, nil
+}
+
 func (t Table[R]) loadBatchRow(state *batchCommitState, hashSlot HashSlot, pk KeyParts, primaryKey []byte) (R, bool, error) {
 	var zero R
 	if overlay, ok := state.tableRows[string(primaryKey)]; ok {
@@ -701,15 +729,15 @@ func (t Table[R]) loadBatchRow(state *batchCommitState, hashSlot HashSlot, pk Ke
 			return zero, false, nil
 		}
 	}
-	return t.getByPrimaryKey(state.db, hashSlot, pk)
+	return t.getByEncodedPrimaryKey(state.db, primaryKey, pk)
 }
 
 type scanPrimaryScratch struct {
 	basePrefixBuf [metaRowPrefixLen]byte
-	scanPrefixBuf [64]byte
-	spanEndBuf    [64]byte
-	afterKeyBuf   [64]byte
-	spanStartBuf  [64]byte
+	scanPrefixBuf [192]byte
+	spanEndBuf    [192]byte
+	afterKeyBuf   [192]byte
+	spanStartBuf  [192]byte
 	pkCurBuf      [4]KeyPart
 	pkLastBuf     [4]KeyPart
 }
@@ -730,6 +758,10 @@ func putScanPrimaryScratch(sc *scanPrimaryScratch) {
 }
 
 func (t Table[R]) scanPrimary(ctx context.Context, s *Shard, prefix KeyParts, after KeyParts, limit int, unlimited bool, strictMalformed bool, stopAtLimit bool) ([]R, KeyParts, bool, error) {
+	return t.scanPrimaryInto(ctx, s, prefix, after, limit, unlimited, strictMalformed, stopAtLimit, true, nil)
+}
+
+func (t Table[R]) scanPrimaryInto(ctx context.Context, s *Shard, prefix KeyParts, after KeyParts, limit int, unlimited bool, strictMalformed bool, stopAtLimit bool, needCursor bool, dst []R) ([]R, KeyParts, bool, error) {
 	if err := s.check(ctx); err != nil {
 		return nil, nil, false, err
 	}
@@ -767,6 +799,9 @@ func (t Table[R]) scanPrimary(ctx context.Context, s *Shard, prefix KeyParts, af
 		done       = true
 		useCurNext = true
 	)
+	if dst != nil {
+		rows = dst[:0]
+	}
 	iter, err := s.acquireTableReadIter(spanStart, spanEnd)
 	if err != nil {
 		return nil, nil, false, err
@@ -791,6 +826,10 @@ func (t Table[R]) scanPrimary(ctx context.Context, s *Shard, prefix KeyParts, af
 				break
 			}
 			continue
+		}
+		if !unlimited && len(rows) == limit && !strictMalformed {
+			done = false
+			break
 		}
 		value, err := iter.ValueView()
 		if err != nil {
@@ -832,6 +871,9 @@ func (t Table[R]) scanPrimary(ctx context.Context, s *Shard, prefix KeyParts, af
 		return nil, nil, false, scanErr
 	}
 	if !done {
+		if !needCursor {
+			return rows, nil, false, nil
+		}
 		// Copy lastPK before defer putScanPrimaryScratch clears sc.pkCurBuf/pkLastBuf.
 		return rows, append(KeyParts(nil), lastPK...), false, nil
 	}

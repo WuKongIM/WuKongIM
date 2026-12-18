@@ -45,25 +45,69 @@ type batchDirtySlot struct {
 	mask slotDirtyMask
 }
 
+type metaBatchOpKind uint8
+
+const (
+	metaBatchOpClosure metaBatchOpKind = iota
+	metaBatchOpSlotAppliedIndex
+	metaBatchOpRecoveryCheckpoint
+	metaBatchOpEnsurePersonDirectoryTask
+	metaBatchOpEnsureUserChannelMembership
+)
+
+type batchSlotAppliedOp struct {
+	slotID uint64
+	index  uint64
+}
+
+type batchRecoveryCheckpointOp struct {
+	slotID      uint64
+	index       uint64
+	epoch       uint64
+	inlineProof [96]byte
+	proofLen    uint8
+	proofHeap   []byte
+	clear       bool
+}
+
+type batchEnsurePersonTaskOp struct {
+	hashSlot HashSlot
+	task     PersonDirectoryTask
+}
+
+type batchEnsureMembershipOp struct {
+	hashSlot   HashSlot
+	membership UserChannelMembership
+}
+
 // Batch stages metadata mutations across one or more hash slots.
 type Batch struct {
-	db                  *MetaDB
-	ops                 []metaBatchOp
-	inlineHashSlots     [2]HashSlot
-	hashSlots           []HashSlot
-	hashSlotSeen        map[HashSlot]struct{}
-	inlineDirtySlots    [4]batchDirtySlot
-	dirtySlotLen        int
-	dirtySlotOverflow   map[HashSlot]slotDirtyMask
-	channelOverlay      map[string]Channel
-	migrationActive     map[string]struct{}
-	messageEventStates  map[string]MessageEventState
-	messageEventCursors map[string]MessageEventCursor
-	messageEventApplied map[string]MessageEventApplied
-	closed              bool
-	inlineLocked        [2]HashSlot
-	lockedSlots         []HashSlot
-	commitState         batchCommitState
+	db                      *MetaDB
+	inlineOps               [4]metaBatchOp
+	ops                     []metaBatchOp
+	inlineSlotApplied       [1]batchSlotAppliedOp
+	slotAppliedOps          []batchSlotAppliedOp
+	inlineRecovery          [1]batchRecoveryCheckpointOp
+	recoveryOps             []batchRecoveryCheckpointOp
+	inlineEnsurePersonTasks [2]batchEnsurePersonTaskOp
+	ensurePersonTaskOps     []batchEnsurePersonTaskOp
+	inlineEnsureMemberships [2]batchEnsureMembershipOp
+	ensureMembershipOps     []batchEnsureMembershipOp
+	inlineHashSlots         [2]HashSlot
+	hashSlots               []HashSlot
+	hashSlotSeen            map[HashSlot]struct{}
+	inlineDirtySlots        [4]batchDirtySlot
+	dirtySlotLen            int
+	dirtySlotOverflow       map[HashSlot]slotDirtyMask
+	channelOverlay          map[string]Channel
+	migrationActive         map[string]struct{}
+	messageEventStates      map[string]MessageEventState
+	messageEventCursors     map[string]MessageEventCursor
+	messageEventApplied     map[string]MessageEventApplied
+	closed                  bool
+	inlineLocked            [2]HashSlot
+	lockedSlots             []HashSlot
+	commitState             batchCommitState
 	// lastSubscriberReadOp1 is the 1-based index of the final staged operation
 	// that reads batchCommitState.subscriberRows (0 when no operation does).
 	lastSubscriberReadOp1 int
@@ -73,6 +117,8 @@ type Batch struct {
 
 type metaBatchOp struct {
 	hashSlot              HashSlot
+	kind                  metaBatchOpKind
+	argIdx                int
 	subscriberReadChannel string
 	subscriberReadType    int64
 	readsSubscriberRows   bool
@@ -129,6 +175,10 @@ func (b *Batch) Close() error {
 	}
 	b.closed = true
 	b.ops = nil
+	b.slotAppliedOps = nil
+	b.recoveryOps = nil
+	b.ensurePersonTaskOps = nil
+	b.ensureMembershipOps = nil
 	b.lastSubscriberReadOp1 = 0
 	b.commitState.ops = nil
 	b.hashSlots = nil
@@ -440,7 +490,7 @@ func (b *Batch) Commit(ctx context.Context) error {
 			state := &b.commitState
 			for i, op := range b.ops {
 				state.currentOpIdx = i
-				if err := op.apply(commitCtx, state, engineBatch); err != nil {
+				if err := b.executeOp(commitCtx, state, engineBatch, op); err != nil {
 					return err
 				}
 			}
@@ -591,34 +641,56 @@ func (b *Batch) ensureOpen() error {
 	return nil
 }
 
-func (b *Batch) addOp(hashSlot HashSlot, apply func(context.Context, *batchCommitState, *engine.Batch) error) {
+func (b *Batch) executeOp(ctx context.Context, state *batchCommitState, engineBatch *engine.Batch, op metaBatchOp) error {
+	switch op.kind {
+	case metaBatchOpSlotAppliedIndex:
+		return applySlotAppliedIndexOp(engineBatch, &b.slotAppliedOps[op.argIdx])
+	case metaBatchOpRecoveryCheckpoint:
+		return applyRecoveryCheckpointOp(b.db, engineBatch, &b.recoveryOps[op.argIdx])
+	case metaBatchOpEnsurePersonDirectoryTask:
+		return applyEnsurePersonDirectoryTaskOp(ctx, state, engineBatch, &b.ensurePersonTaskOps[op.argIdx])
+	case metaBatchOpEnsureUserChannelMembership:
+		return applyEnsureUserChannelMembershipOp(state, engineBatch, &b.ensureMembershipOps[op.argIdx])
+	default:
+		return op.apply(ctx, state, engineBatch)
+	}
+}
+
+func (b *Batch) registerHashSlot(hashSlot HashSlot) {
 	if b.hashSlotSeen != nil {
 		if _, ok := b.hashSlotSeen[hashSlot]; !ok {
 			b.hashSlotSeen[hashSlot] = struct{}{}
 			b.hashSlots = append(b.hashSlots, hashSlot)
 		}
-	} else {
-		found := false
-		for _, existing := range b.hashSlots {
-			if existing == hashSlot {
-				found = true
-				break
-			}
-		}
-		if !found {
-			if b.hashSlots == nil {
-				b.hashSlots = b.inlineHashSlots[:0]
-			}
-			b.hashSlots = append(b.hashSlots, hashSlot)
-			if len(b.hashSlots) >= 4 {
-				b.hashSlotSeen = make(map[HashSlot]struct{}, len(b.hashSlots)*2)
-				for _, hs := range b.hashSlots {
-					b.hashSlotSeen[hs] = struct{}{}
-				}
-			}
+		return
+	}
+	for _, existing := range b.hashSlots {
+		if existing == hashSlot {
+			return
 		}
 	}
-	b.ops = append(b.ops, metaBatchOp{hashSlot: hashSlot, apply: apply})
+	if b.hashSlots == nil {
+		b.hashSlots = b.inlineHashSlots[:0]
+	}
+	b.hashSlots = append(b.hashSlots, hashSlot)
+	if len(b.hashSlots) >= 4 {
+		b.hashSlotSeen = make(map[HashSlot]struct{}, len(b.hashSlots)*2)
+		for _, hs := range b.hashSlots {
+			b.hashSlotSeen[hs] = struct{}{}
+		}
+	}
+}
+
+func (b *Batch) appendOp(op metaBatchOp) {
+	if b.ops == nil {
+		b.ops = b.inlineOps[:0]
+	}
+	b.ops = append(b.ops, op)
+}
+
+func (b *Batch) addOp(hashSlot HashSlot, apply func(context.Context, *batchCommitState, *engine.Batch) error) {
+	b.registerHashSlot(hashSlot)
+	b.appendOp(metaBatchOp{hashSlot: hashSlot, apply: apply})
 }
 
 func (b *Batch) addSubscriberReadOp(hashSlot HashSlot, channelID string, channelType int64, apply func(context.Context, *batchCommitState, *engine.Batch) error) {

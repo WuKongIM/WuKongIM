@@ -160,7 +160,37 @@ func (b *personDirectoryBatcher) Stop(ctx context.Context) error {
 }
 
 func (b *personDirectoryBatcher) ensure(ctx context.Context, mutation personDirectoryMutation) error {
-	return b.ensureBatch([]personDirectoryBatchAdmission{{ctx: ctx, mutation: mutation}})[0]
+	_, err := b.ensureOne(ctx, mutation)
+	return err
+}
+
+// ensureOne admits one person-directory mutation and awaits its outcome using a
+// native Go select instead of reflect.Select, avoiding reflection slice and
+// interface boxing allocations on the single-send cold path.
+func (b *personDirectoryBatcher) ensureOne(ctx context.Context, mutation personDirectoryMutation) (metadb.PersonDirectoryAppendFence, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return metadb.PersonDirectoryAppendFence{}, err
+	}
+	if b == nil || b.node == nil || mutation.task.ChannelID == "" || mutation.task.ChannelType != 1 {
+		return metadb.PersonDirectoryAppendFence{}, metadb.ErrInvalidArgument
+	}
+	waiter, err := b.admit(ctx, mutation)
+	if err != nil {
+		return metadb.PersonDirectoryAppendFence{}, err
+	}
+	select {
+	case outcome, ok := <-waiter.result:
+		if !ok {
+			return metadb.PersonDirectoryAppendFence{}, metadb.ErrInvalidArgument
+		}
+		return outcome.fence, outcome.err
+	case <-ctx.Done():
+		b.detach(waiter)
+		return metadb.PersonDirectoryAppendFence{}, ctx.Err()
+	}
 }
 
 func (b *personDirectoryBatcher) ensureBatch(admissions []personDirectoryBatchAdmission) []error {
@@ -174,6 +204,13 @@ func (b *personDirectoryBatcher) ensureBatch(admissions []personDirectoryBatchAd
 }
 
 func (b *personDirectoryBatcher) ensureBatchWaves(admissions []personDirectoryBatchAdmission, emit func([]personDirectoryBatchOutcome)) {
+	if len(admissions) == 1 {
+		fence, err := b.ensureOne(admissions[0].ctx, admissions[0].mutation)
+		if emit != nil {
+			emit([]personDirectoryBatchOutcome{{index: 0, fence: fence, err: err}})
+		}
+		return
+	}
 	waiters := make([]*personDirectoryWaiter, len(admissions))
 	contexts := make([]context.Context, len(admissions))
 	immediate := make([]personDirectoryBatchOutcome, 0, len(admissions))

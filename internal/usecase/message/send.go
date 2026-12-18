@@ -595,6 +595,10 @@ func (a *App) admitSinglePersonDirectory(ctx context.Context, cmd *SendCommand, 
 // path out-of-line so hot-path SendOne callers never heap-escape SendBatchItem
 // or permission outcomes through interface/closure captures.
 func (a *App) admitSinglePersonDirectoryCold(ctx context.Context, channelID string, channelType int64, hasFact bool, factVal PersonDirectoryChannelFact) (metadb.PersonDirectoryAppendFence, error, error) {
+	if single, ok := a.personDirectory.(PersonDirectorySingleEnsurer); ok {
+		fence, err := single.AdmitSinglePersonChannelDirectory(ctx, channelID, channelType, hasFact, factVal)
+		return fence, err, nil
+	}
 	var fact *PersonDirectoryChannelFact
 	if hasFact {
 		factCopy := factVal

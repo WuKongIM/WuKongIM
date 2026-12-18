@@ -740,27 +740,49 @@ func (b *Batch) EnsureUserChannelMembership(hashSlot HashSlot, membership UserCh
 	if err := validateUserChannelMembership(membership); err != nil {
 		return err
 	}
-	pk := userChannelMembershipPrimaryKey(membership.UID, membership.ChannelID, membership.ChannelType)
-	primaryKey, err := userChannelMembershipTable.primaryRowKey(hashSlot, pk)
+	b.registerHashSlot(hashSlot)
+	if b.ensureMembershipOps == nil {
+		b.ensureMembershipOps = b.inlineEnsureMemberships[:0]
+	}
+	argIdx := len(b.ensureMembershipOps)
+	b.ensureMembershipOps = append(b.ensureMembershipOps, batchEnsureMembershipOp{
+		hashSlot:   hashSlot,
+		membership: membership,
+	})
+	b.appendOp(metaBatchOp{
+		hashSlot: hashSlot,
+		kind:     metaBatchOpEnsureUserChannelMembership,
+		argIdx:   argIdx,
+	})
+	return nil
+}
+
+func applyEnsureUserChannelMembershipOp(state *batchCommitState, batch *engine.Batch, op *batchEnsureMembershipOp) error {
+	hashSlot := op.hashSlot
+	membership := op.membership
+	var pkBuf [3]KeyPart
+	pkBuf[0] = String(membership.UID)
+	pkBuf[1] = String(membership.ChannelID)
+	pkBuf[2] = Int64Ordered(membership.ChannelType)
+	pk := pkBuf[:]
+	var keyBuf [192]byte
+	primaryKey, err := appendTablePrimaryRowKey(keyBuf[:0], hashSlot, userChannelMembershipTable.spec.ID, pk, userChannelMembershipTable.spec.Primary.FamilyID, userChannelMembershipTable.spec.Primary.OmitFamilySuffix)
 	if err != nil {
 		return err
 	}
-	b.addOp(hashSlot, func(_ context.Context, state *batchCommitState, batch *engine.Batch) error {
-		existing, exists, err := userChannelMembershipTable.loadBatchRow(state, hashSlot, pk, primaryKey)
-		if err != nil {
-			return err
-		}
-		next := resolveEnsuredUserChannelMembership(existing, exists, membership)
-		if exists && next == existing {
-			return nil
-		}
-		if err := stageUserChannelMembership(batch, hashSlot, primaryKey, existing, exists, next); err != nil {
-			return err
-		}
-		value := encodeUserChannelMembershipValue(next)
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: append([]byte(nil), value...), exists: true}
+	existing, exists, err := userChannelMembershipTable.loadBatchRow(state, hashSlot, pk, primaryKey)
+	if err != nil {
+		return err
+	}
+	next := resolveEnsuredUserChannelMembership(existing, exists, membership)
+	if exists && next == existing {
 		return nil
-	})
+	}
+	if err := stageUserChannelMembership(batch, hashSlot, primaryKey, existing, exists, next); err != nil {
+		return err
+	}
+	value := encodeUserChannelMembershipValue(next)
+	state.tableRows[string(primaryKey)] = tableRowOverlay{value: value, exists: true}
 	return nil
 }
 
