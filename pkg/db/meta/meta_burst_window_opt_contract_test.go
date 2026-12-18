@@ -13,17 +13,16 @@ import (
 )
 
 // TestMetaDBAdaptiveBurstWindowConfigOptContract verifies that MetaDB's commit
-// coordinator preserves the 500us idle fast path while widening to 8ms
-// during multi-Slot bursts so staggered ApplyBatch writes (> 500us idle window,
-// < 8ms burst window) coalesce into ONE physical WAL commit without incurring
-// excessive multi-hop tail latency.
+// coordinator preserves the 500us idle fast path while widening to 12ms
+// during multi-Slot bursts so staggered ApplyBatch writes (e.g., 6ms apart,
+// wider than the previous 4ms cap) coalesce into ONE physical WAL commit.
 func TestMetaDBAdaptiveBurstWindowConfigOptContract(t *testing.T) {
 	require.Equal(t, 500*time.Microsecond, metaCommitFlushWindow)
-	require.Equal(t, 8*time.Millisecond, metaCommitAdaptiveBurstFlushWindow)
+	require.Equal(t, 12*time.Millisecond, metaCommitAdaptiveBurstFlushWindow)
 	require.Equal(t, 25*time.Millisecond, metaCommitAdaptiveBurstIdleWindow)
 
 	// Disable unit-test fast storage for this test so NewDB wires the production
-	// commit.Coordinator burst window (500us base / 8ms adaptive burst) rather
+	// commit.Coordinator burst window (500us base / 12ms adaptive burst) rather
 	// than the TestNoSync immediate-flush shortcut.
 	prev := engine.TestFastStorageEnabled()
 	engine.SetTestFastStorage(false)
@@ -52,8 +51,8 @@ func TestMetaDBAdaptiveBurstWindowConfigOptContract(t *testing.T) {
 	require.NoError(t, commitUser(1, "meta-burst-prime"))
 	require.Equal(t, int64(1), commits.Load())
 
-	// 2. Submit two concurrent Slot writes staggered by 3ms (> 500us idle window,
-	// < 8ms burst window). They must coalesce into ONE physical commit.
+	// 2. Submit two concurrent Slot writes staggered by 6ms (> old 4ms cap,
+	// < 12ms burst window). They must coalesce into ONE physical commit.
 	before := commits.Load()
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -62,7 +61,7 @@ func TestMetaDBAdaptiveBurstWindowConfigOptContract(t *testing.T) {
 		defer wg.Done()
 		errs[0] = commitUser(2, fmt.Sprintf("meta-burst-%d", 0))
 	}()
-	time.Sleep(3 * time.Millisecond)
+	time.Sleep(6 * time.Millisecond)
 	go func() {
 		defer wg.Done()
 		errs[1] = commitUser(3, fmt.Sprintf("meta-burst-%d", 1))
@@ -71,5 +70,5 @@ func TestMetaDBAdaptiveBurstWindowConfigOptContract(t *testing.T) {
 	require.NoError(t, errs[0])
 	require.NoError(t, errs[1])
 	require.Equal(t, int64(1), commits.Load()-before,
-		"staggered 3ms multi-Slot MetaDB writes during burst must coalesce into 1 commit under 8ms AdaptiveBurstFlushWindow")
+		"staggered 6ms multi-Slot MetaDB writes during burst must coalesce into 1 commit under 12ms AdaptiveBurstFlushWindow")
 }

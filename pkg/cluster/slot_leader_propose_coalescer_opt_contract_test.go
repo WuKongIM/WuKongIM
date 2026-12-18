@@ -66,19 +66,17 @@ func (f blockingSlotFuture) Wait(ctx context.Context) (multiraft.Result, error) 
 	}
 }
 
-func newTestLeaderProposerWithCoalescer(t *testing.T, rt defaultSlotRuntime, observer clusterchannels.MetaCreateObserver, cfg personDirectorySlotCoalescerConfig) defaultSlotProposer {
+func newTestLeaderProposerWithCoalescer(t *testing.T, rt defaultSlotRuntime, observer clusterchannels.MetaCreateObserver) defaultSlotProposer {
 	t.Helper()
 	base := defaultSlotProposer{
 		runtime:            rt,
 		metaCreateObserver: observer,
 	}
-	coalescer := newPersonDirectorySlotCoalescerWithConfig(
+	coalescer := newPersonDirectorySlotCoalescer(
 		func(ctx context.Context, req ProposeRequest) error {
 			_, err := base.propose(ctx, req.Target.SlotID, propose.EncodePayload(req.Target.HashSlot, req.Command), false)
 			return err
 		},
-		nil,
-		cfg,
 	)
 	t.Cleanup(coalescer.Close)
 	base.leaderCoalescer = coalescer
@@ -86,20 +84,23 @@ func newTestLeaderProposerWithCoalescer(t *testing.T, rt defaultSlotRuntime, obs
 }
 
 // TestSlotLeaderPersonDirectoryProposeCoalescerOptContract defines all failure
-// modes for cross-node Slot-leader coalescing in defaultSlotProposer.Propose:
+// modes for single-point cross-node Slot-leader coalescing:
 //  1. Idle fast path & bypass: non-person-directory commands and ProposeResult
 //     bypass leaderCoalescer completely without queueing or waiting behind
 //     in-flight person-directory proposals.
-//  2. Cross-node Admit coalescing + exact MetaCreate accounting: concurrent
-//     local and ForwardHandler AdmitPersonDirectoryTaskBatch proposals targeting
-//     the same busy Slot merge into ONE pipelined runtime.Propose while Wave 1
-//     is still blocked, and metaCreateObserver records the exact 1:1 count of
+//  2. Cross-node Admit coalescing + exact MetaCreate accounting (zero shattering):
+//     concurrent local and ForwardHandler AdmitPersonDirectoryTaskBatch
+//     proposals targeting the same busy Slot queue without shattering and merge
+//     into ONE canonical runtime.Propose on leader handoff, recording exact 1:1
 //     Created and AlreadyExisting outcomes across all merged items.
-//  3. Cross-node Membership and Complete coalescing: concurrent local and
-//     forwarded EnsureUserChannelMembershipBatch / CompletePersonDirectoryTaskBatch
-//     proposals targeting the same busy Slot merge into ONE canonical Raft entry
-//     containing every node's items.
-//  4. Malformed command fallback: invalid bytes matching a person-directory
+//  3. Cross-node Membership coalescing: concurrent local and forwarded
+//     EnsureUserChannelMembershipBatch proposals targeting the same busy Slot
+//     merge into ONE canonical Raft entry containing every node's items.
+//  4. Single-point coalescing (no double-hop): when Node has an active
+//     defaultSlotLeaderCoalescer, runPersonDirectoryProposal skips origin
+//     serialization so concurrent callers coalesce ONCE at the Slot leader
+//     rather than waiting twice across origin and leader.
+//  5. Malformed command fallback: invalid bytes matching a person-directory
 //     command header fall back cleanly to direct propose without panicking or
 //     hiding errors.
 func TestSlotLeaderPersonDirectoryProposeCoalescerOptContract(t *testing.T) {
@@ -121,10 +122,7 @@ func TestSlotLeaderPersonDirectoryProposeCoalescerOptContract(t *testing.T) {
 				return recordingSlotFuture{data: []byte("ok")}, nil
 			},
 		}
-		leader := newTestLeaderProposerWithCoalescer(t, rt, nil, personDirectorySlotCoalescerConfig{
-			maxInFlight: 4,
-			collectWait: 5 * time.Second,
-		})
+		leader := newTestLeaderProposerWithCoalescer(t, rt, nil)
 
 		ch0 := channelid.EncodePersonChannel("byp-a0", "byp-b0")
 		compCmd, err := metafsm.EncodeCompletePersonDirectoryTaskBatchCommandChecked([]metafsm.PersonDirectoryCompletionBatchItem{
@@ -150,7 +148,7 @@ func TestSlotLeaderPersonDirectoryProposeCoalescerOptContract(t *testing.T) {
 		require.Equal(t, 3, rt.callCount())
 	})
 
-	t.Run("merges_local_and_forwarded_admit_with_exact_meta_create_accounting", func(t *testing.T) {
+	t.Run("merges_local_and_forwarded_admit_into_single_wave_with_exact_meta_create_accounting", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
@@ -182,12 +180,12 @@ func TestSlotLeaderPersonDirectoryProposeCoalescerOptContract(t *testing.T) {
 						result:  multiraft.Result{Data: encodedRes},
 					}, nil
 				}
-				wave2DecodedItems.Add(int32(len(items)))
+				wave2DecodedItems.Store(int32(len(items)))
 				return recordingSlotFuture{data: encodedRes}, nil
 			},
 		}
 		observer := &recordingMetaCreateObserver{}
-		leader := newTestLeaderProposerWithCoalescer(t, rt, observer, defaultLeaderPersonDirectorySlotCoalescerConfig())
+		leader := newTestLeaderProposerWithCoalescer(t, rt, observer)
 		forwardHandler := propose.NewForwardHandler(leader)
 
 		mkAdmitCmd := func(idx int) []byte {
@@ -212,7 +210,7 @@ func TestSlotLeaderPersonDirectoryProposeCoalescerOptContract(t *testing.T) {
 		<-firstStarted
 
 		// Simulate 1 local proposal + 2 remote forwarded proposals arriving concurrently
-		// on Slot 12 while Wave 1 is STILL blocked.
+		// on Slot 12 while Wave 1 is in flight.
 		var wg sync.WaitGroup
 		errs := make([]error, 3)
 		wg.Add(3)
@@ -235,25 +233,21 @@ func TestSlotLeaderPersonDirectoryProposeCoalescerOptContract(t *testing.T) {
 			}()
 		}
 
-		wave2Done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(wave2Done)
-		}()
-		select {
-		case <-wave2Done:
-		case <-time.After(500 * time.Millisecond):
-			close(releaseFirst)
-			t.Fatal("leader coalescer stalled local + forwarded Admit behind Wave 1 instead of pipelining")
-		}
+		require.Eventually(t, func() bool {
+			return leader.leaderCoalescer.queuedCountForTest(personDirCoalesceAdmit, 12) == 3
+		}, time.Second, 2*time.Millisecond)
+		// Single-in-flight leader handoff must NOT shatter into extra concurrent proposals.
+		time.Sleep(15 * time.Millisecond)
+		require.Equal(t, 1, rt.callCount(), "leader coalescer must keep exactly 1 in-flight Admit wave per Slot")
+
+		close(releaseFirst)
+		wg.Wait()
+		require.NoError(t, <-done0)
 		for i, err := range errs {
 			require.NoError(t, err, "wave2 caller[%d] error", i)
 		}
-		require.Equal(t, int32(3), wave2DecodedItems.Load(), "all 3 cross-node Admit items must commit while Wave 1 is still blocked")
-		require.LessOrEqual(t, rt.callCount(), 3, "local + forwarded Admit callers must coalesce at the Slot leader")
-
-		close(releaseFirst)
-		require.NoError(t, <-done0)
+		require.Equal(t, 2, rt.callCount(), "1 local + 2 forwarded Admit callers must coalesce into ONE single Raft proposal (total=2)")
+		require.Equal(t, int32(3), wave2DecodedItems.Load(), "merged Raft proposal must carry all 3 cross-node Admit items")
 
 		// Verify exact 1:1 authoritative MetaCreate accounting across all 4 items (1 in Wave 1 + 3 in Wave 2).
 		require.Len(t, observer.events, 4, "metaCreateObserver must record exactly 1 event per admitted channel across merged waves")
@@ -286,10 +280,7 @@ func TestSlotLeaderPersonDirectoryProposeCoalescerOptContract(t *testing.T) {
 				return recordingSlotFuture{}, nil
 			},
 		}
-		leader := newTestLeaderProposerWithCoalescer(t, rt, nil, personDirectorySlotCoalescerConfig{
-			maxInFlight: 4,
-			collectWait: 5 * time.Second,
-		})
+		leader := newTestLeaderProposerWithCoalescer(t, rt, nil)
 		forwardHandler := propose.NewForwardHandler(leader)
 
 		mkMemCmd := func(idx int) []byte {
@@ -346,6 +337,57 @@ func TestSlotLeaderPersonDirectoryProposeCoalescerOptContract(t *testing.T) {
 		require.Equal(t, int32(3), mergedCount.Load(), "merged Raft proposal must contain all 3 nodes' membership items")
 	})
 
+	t.Run("node_skips_origin_coalescer_when_leader_coalescer_active", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var originCalls atomic.Int32
+		var directCalls atomic.Int32
+		proposer := &stubProposer{
+			proposeFn: func(_ context.Context, _ propose.Request) error {
+				directCalls.Add(1)
+				return nil
+			},
+		}
+		node := &Node{
+			proposer: proposer,
+		}
+		node.started.Store(true)
+		originCoalescer := newPersonDirectorySlotCoalescer(func(ctx context.Context, req ProposeRequest) error {
+			originCalls.Add(1)
+			return node.Propose(ctx, req)
+		})
+		t.Cleanup(originCoalescer.Close)
+		node.personDirCoalescer.Store(originCoalescer)
+
+		chID := channelid.EncodePersonChannel("sp-a", "sp-b")
+		item := metafsm.PersonDirectoryCompletionBatchItem{HashSlot: 4, ChannelID: chID, ChannelType: 1, Generation: 1}
+		cmd, err := metafsm.EncodeCompletePersonDirectoryTaskBatchCommandChecked([]metafsm.PersonDirectoryCompletionBatchItem{item})
+		require.NoError(t, err)
+		prop := personDirectoryProposal{
+			slotID:      4,
+			hashSlot:    4,
+			command:     cmd,
+			kind:        personDirCoalesceComplete,
+			completions: []metafsm.PersonDirectoryCompletionBatchItem{item},
+		}
+
+		// Without defaultSlotLeaderCoalescer, Node falls back to origin personDirCoalescer.
+		require.NoError(t, node.runPersonDirectoryProposal(ctx, prop))
+		require.Equal(t, int32(1), originCalls.Load())
+		require.Equal(t, int32(1), directCalls.Load())
+
+		// With active defaultSlotLeaderCoalescer, Node bypasses origin personDirCoalescer
+		// so proposals coalesce ONCE at the authoritative Slot leader without double-hop wait.
+		leaderCoalescer := newPersonDirectorySlotCoalescer(func(_ context.Context, _ ProposeRequest) error { return nil })
+		t.Cleanup(leaderCoalescer.Close)
+		node.defaultSlotLeaderCoalescer.Store(leaderCoalescer)
+
+		require.NoError(t, node.runPersonDirectoryProposal(ctx, prop))
+		require.Equal(t, int32(1), originCalls.Load(), "origin coalescer must be bypassed when leader coalescer is active")
+		require.Equal(t, int32(2), directCalls.Load())
+	})
+
 	t.Run("malformed_command_falls_back_cleanly_while_busy", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -363,10 +405,7 @@ func TestSlotLeaderPersonDirectoryProposeCoalescerOptContract(t *testing.T) {
 				return recordingSlotFuture{}, nil
 			},
 		}
-		leader := newTestLeaderProposerWithCoalescer(t, rt, nil, personDirectorySlotCoalescerConfig{
-			maxInFlight: 4,
-			collectWait: 5 * time.Second,
-		})
+		leader := newTestLeaderProposerWithCoalescer(t, rt, nil)
 
 		ch0 := channelid.EncodePersonChannel("bad-a0", "bad-b0")
 		validCmd, err := metafsm.EncodeCompletePersonDirectoryTaskBatchCommandChecked([]metafsm.PersonDirectoryCompletionBatchItem{
@@ -389,4 +428,12 @@ func TestSlotLeaderPersonDirectoryProposeCoalescerOptContract(t *testing.T) {
 		require.NoError(t, <-done0)
 		require.Equal(t, 2, rt.callCount())
 	})
+}
+
+type stubProposer struct {
+	proposeFn func(context.Context, propose.Request) error
+}
+
+func (s *stubProposer) Propose(ctx context.Context, req propose.Request) error {
+	return s.proposeFn(ctx, req)
 }

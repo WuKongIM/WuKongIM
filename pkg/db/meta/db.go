@@ -14,7 +14,7 @@ const (
 	fastHashSlotCount    = 256
 
 	metaCommitFlushWindow              = 500 * time.Microsecond
-	metaCommitAdaptiveBurstFlushWindow = 8 * time.Millisecond
+	metaCommitAdaptiveBurstFlushWindow = 12 * time.Millisecond
 	metaCommitAdaptiveBurstIdleWindow  = 25 * time.Millisecond
 
 	// Per-HashSlot message-update emptiness tracker state bits (low 2 bits;
