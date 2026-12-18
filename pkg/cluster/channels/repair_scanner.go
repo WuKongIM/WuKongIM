@@ -218,7 +218,7 @@ func (s *RepairScanner) RunOnce(ctx context.Context) (RepairScannerResult, error
 }
 
 func (s *RepairScanner) scanMeta(ctx context.Context, snapshot control.Snapshot, item RepairScannerRuntimeMeta, result *RepairScannerResult) error {
-	meta := metadb.NormalizeChannelRuntimeMeta(item.Meta)
+	meta := metadb.NormalizeReadOnlyChannelRuntimeMeta(item.Meta)
 	if meta.ChannelID == "" || meta.ChannelType < 0 || meta.ChannelType > maxMigrationChannelType || meta.Status != uint8(ch.StatusActive) {
 		return nil
 	}

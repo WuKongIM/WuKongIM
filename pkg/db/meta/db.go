@@ -44,6 +44,7 @@ type MetaDB struct {
 
 	channelCache *channelReadCache
 	runtimeCache *runtimeReadCache
+	permCache    *permissionReadCache
 	// msgUpdateSlotState tracks whether standard 0..255 HashSlots are proved
 	// empty of message-update rows (head/pending/retention), fenced by
 	// monotonic generations across mutations and snapshot/restore imports.
@@ -52,6 +53,20 @@ type MetaDB struct {
 	// proved empty of TableIDHashSlotMigration state rows, fenced by monotonic
 	// generations across mutations and snapshot/restore imports.
 	hashSlotMigrationSlotState [fastHashSlotCount]atomic.Uint64
+	// slotMutationWitness advances on every typed HashSlot mutation/import,
+	// fencing derived runtime-meta facts such as PersonDirectoryAppendFence.
+	slotMutationWitness slotEmptyWitness
+	// channelMigrationActiveWitness tracks per-HashSlot emptiness for active
+	// TableIDChannelMigration index rows, self-healing after task completion.
+	channelMigrationActiveWitness slotEmptyWitness
+	// personDirectoryTaskWitness tracks per-HashSlot emptiness for pending
+	// TableIDPersonDirectoryTask rows, self-healing after projection completion.
+	personDirectoryTaskWitness slotEmptyWitness
+	// subscriberWitness fences PermissionFactSubscriber and
+	// PermissionFactHasSubscribers read cache entries per HashSlot.
+	subscriberWitness slotEmptyWitness
+	// channelWitness fences PermissionFactChannel read cache entries per HashSlot.
+	channelWitness slotEmptyWitness
 	// slotSnapshotSizeHints caches the last encoded entry byte count per standard
 	// 0..255 HashSlot so repeated ExportHashSlotSnapshot calls pre-size their
 	// payload buffer without slice-doubling reallocations. slotSnapshotAvgBytes
@@ -70,6 +85,7 @@ func NewDB(engine *engine.DB) *MetaDB {
 		shardLocks:   make(map[HashSlot]*sync.Mutex),
 		channelCache: newChannelReadCache(channelCacheCapacity),
 		runtimeCache: newRuntimeReadCache(),
+		permCache:    &permissionReadCache{},
 	}
 	for i := range db.fastShards {
 		db.fastShards[i] = Shard{db: db, hashSlot: HashSlot(i)}
@@ -132,9 +148,11 @@ func (db *MetaDB) lockHashSlots(hashSlots []HashSlot) func() {
 		db.mu.Unlock()
 	}
 	db.runtimeCache.startMutation(ordered)
+	db.slotMutationWitness.beginBulk(ordered)
 	return func() {
 		// All typed mutations and snapshot replacement own these locks. Advance
 		// read generations even on errors, including uncertain durable outcomes.
+		db.slotMutationWitness.endBulk(ordered)
 		db.runtimeCache.finishMutation(ordered)
 		for i := len(locks) - 1; i >= 0; i-- {
 			locks[i].Unlock()
@@ -249,8 +267,9 @@ func (db *MetaDB) resetMessageUpdateStates(hashSlots []HashSlot) {
 	}
 }
 
-// beginMessageUpdateImport fences concurrent empty-slot probes across snapshot
-// installation, restore, or hash-slot deletion, resetting state on entry and exit.
+// beginMessageUpdateImport fences concurrent empty-slot probes and read caches
+// across snapshot installation, restore, or hash-slot deletion, resetting state
+// on entry and exit.
 func (db *MetaDB) beginMessageUpdateImport(hashSlots []HashSlot) func() {
 	if db == nil {
 		return func() {}
@@ -258,11 +277,29 @@ func (db *MetaDB) beginMessageUpdateImport(hashSlots []HashSlot) func() {
 	db.msgUpdateImportCount.Add(1)
 	db.resetMessageUpdateStates(hashSlots)
 	db.resetHashSlotMigrationStates(hashSlots)
+	db.slotMutationWitness.beginBulk(hashSlots)
+	db.channelMigrationActiveWitness.beginBulk(hashSlots)
+	db.personDirectoryTaskWitness.beginBulk(hashSlots)
+	db.subscriberWitness.beginBulk(hashSlots)
+	db.channelWitness.beginBulk(hashSlots)
 	return func() {
+		db.channelWitness.endBulk(hashSlots)
+		db.subscriberWitness.endBulk(hashSlots)
+		db.personDirectoryTaskWitness.endBulk(hashSlots)
+		db.channelMigrationActiveWitness.endBulk(hashSlots)
+		db.slotMutationWitness.endBulk(hashSlots)
 		db.resetMessageUpdateStates(hashSlots)
 		db.resetHashSlotMigrationStates(hashSlots)
 		db.msgUpdateImportCount.Add(-1)
 	}
+}
+
+// commitTrackedBatch commits a MetaDB-owned engine batch after marking it
+// tracked so domain caches and witnesses remain valid for untouched tables
+// while raw untracked engine writes still fail closed.
+func (db *MetaDB) commitTrackedBatch(batch *engine.Batch, sync bool) error {
+	batch.MarkTracked()
+	return batch.Commit(sync)
 }
 
 // markHashSlotMigrationDirty atomically advances hashSlot's migration-state

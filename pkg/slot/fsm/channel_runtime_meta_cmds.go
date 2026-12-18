@@ -109,7 +109,7 @@ func canonicalCreateChannelRuntimeMetaBatch(items []CreateChannelRuntimeMetaBatc
 	}
 	canonical := make([]CreateChannelRuntimeMetaBatchItem, len(items))
 	for i, item := range items {
-		item.Meta = metadb.NormalizeChannelRuntimeMeta(item.Meta)
+		item.Meta = metadb.NormalizeReadOnlyChannelRuntimeMeta(item.Meta)
 		if item.Meta.ChannelID == "" || item.Meta.ChannelType == 0 {
 			return nil, metadb.ErrInvalidArgument
 		}

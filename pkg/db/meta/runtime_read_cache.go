@@ -84,6 +84,16 @@ func (c *runtimeReadCache) getBorrowed(key runtimeReadKey) (ChannelRuntimeMeta, 
 }
 
 func (c *runtimeReadCache) put(key runtimeReadKey, m ChannelRuntimeMeta, generation uint64) {
+	c.putEntry(key, m, generation, false)
+}
+
+// putOwned inserts a freshly decoded ChannelRuntimeMeta whose Replicas/ISR
+// slices are already isolated and read-only, avoiding a redundant clone.
+func (c *runtimeReadCache) putOwned(key runtimeReadKey, m ChannelRuntimeMeta, generation uint64) {
+	c.putEntry(key, m, generation, true)
+}
+
+func (c *runtimeReadCache) putEntry(key runtimeReadKey, m ChannelRuntimeMeta, generation uint64, owned bool) {
 	if c == nil {
 		return
 	}
@@ -102,9 +112,11 @@ func (c *runtimeReadCache) put(key runtimeReadKey, m ChannelRuntimeMeta, generat
 		c.remove(e)
 	}
 	key.channelID = strings.Clone(key.channelID)
-	m = cloneRuntimeReadMeta(m)
+	if !owned {
+		m = cloneRuntimeReadMeta(m)
+		m.WriteFenceToken = strings.Clone(m.WriteFenceToken)
+	}
 	m.ChannelID = key.channelID
-	m.WriteFenceToken = strings.Clone(m.WriteFenceToken)
 	e := c.lru.PushFront(&runtimeReadEntry{key: key, meta: m, generation: generation, bytes: size})
 	c.entries[key] = e
 	c.bytes += size

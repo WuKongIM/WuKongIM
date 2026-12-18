@@ -124,7 +124,7 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
 - Monotonic checkpoint updates preserve epoch/log-start fields. Protected sources
   require an intact explicit checkpoint on every load; missing or inconsistent
   evidence cannot be recreated by a writer. Raw setters also reject protected HW
-  regression. Suffix cuts hold append then checkpoint locks through commit.
+  regression. Suffix cuts hold append then checkpoint locks through commit. Unprotected channels retain a generation-fenced `checkpointCache` under `checkpointMu` (fenced by `retentionGeneration` + `engine.UntrackedWriteGen`, preserved in `channelWarmState`, invalidated before commit and published only on durable commit); `StoreAppendBatchInto` reuses pooled `appendBatchScratch` and contiguous `batchSlab` ranges across multi-item same-channel spans.
 - Retention reads reuse immutable state in the bounded canonical/warm registry.
   A database-wide generation disables hits/fills during overlapping retention
   mutations, truncation, recovery replacement, discard and either backup import

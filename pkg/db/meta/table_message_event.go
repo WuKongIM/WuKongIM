@@ -303,7 +303,7 @@ func (s *Shard) AppendMessageEvent(ctx context.Context, event MessageEventAppend
 	if err := batch.Set(appliedKey, encodeMessageEventAppliedValue(nextApplied)); err != nil {
 		return MessageEventAppendResult{}, err
 	}
-	if err := batch.Commit(true); err != nil {
+	if err := s.db.commitTrackedBatch(batch, true); err != nil {
 		return MessageEventAppendResult{}, err
 	}
 	return result, nil

@@ -303,7 +303,7 @@ func RuntimeMetaFromPlacement(id ch.ChannelID, placement ChannelPlacement) (meta
 	if minISR > len(replicas) {
 		return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: initial min ISR exceeds replicas", ch.ErrInvalidConfig)
 	}
-	return metadb.NormalizeChannelRuntimeMeta(metadb.ChannelRuntimeMeta{
+	return metadb.NormalizeOwnedChannelRuntimeMeta(metadb.ChannelRuntimeMeta{
 		ChannelID:    id.ID,
 		ChannelType:  int64(id.Type),
 		ChannelEpoch: 1,

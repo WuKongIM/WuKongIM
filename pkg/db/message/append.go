@@ -46,6 +46,7 @@ func (l *ChannelLog) Append(ctx context.Context, records []Record, opts AppendOp
 	if err := l.stageCatalogForAppend(batch, result.BaseSeq); err != nil {
 		return AppendResult{}, err
 	}
+	batch.MarkTracked()
 	if err := batch.Commit(true); err != nil {
 		return AppendResult{}, err
 	}
@@ -231,13 +232,15 @@ func (l *channelEntry) stageSenderSeqIndexRow(batch *engine.Batch, row messageRo
 }
 
 // appendValidationSeen tracks in-batch duplicate keys during one append.
+// Small batches (<= 8 records per channel) stay completely on the stack without
+// map allocations before spilling to hash maps for larger spans.
 type appendValidationSeen struct {
 	messageIDs          map[uint64]struct{}
-	firstMessageID      uint64
-	hasMessageID        bool
+	inlineMessageIDs    [8]uint64
+	inlineMessageCount  int
 	idempotencyKeys     map[IdempotencyKey]struct{}
-	firstIdempotencyKey IdempotencyKey
-	hasIdempotencyKey   bool
+	inlineIdempKeys     [8]IdempotencyKey
+	inlineIdempCount    int
 	idempotencyCapacity int
 }
 
@@ -248,17 +251,22 @@ func newAppendValidationSeen(recordCount int) appendValidationSeen {
 }
 
 func (s *appendValidationSeen) rememberMessageID(messageID uint64) bool {
-	if !s.hasMessageID {
-		s.firstMessageID = messageID
-		s.hasMessageID = true
-		return false
-	}
-	if s.firstMessageID == messageID {
-		return true
-	}
 	if s.messageIDs == nil {
-		s.messageIDs = make(map[uint64]struct{}, s.idempotencyCapacity)
-		s.messageIDs[s.firstMessageID] = struct{}{}
+		for i := 0; i < s.inlineMessageCount; i++ {
+			if s.inlineMessageIDs[i] == messageID {
+				return true
+			}
+		}
+		if s.inlineMessageCount < len(s.inlineMessageIDs) {
+			s.inlineMessageIDs[s.inlineMessageCount] = messageID
+			s.inlineMessageCount++
+			return false
+		}
+		capHint := max(s.idempotencyCapacity, len(s.inlineMessageIDs)*2)
+		s.messageIDs = make(map[uint64]struct{}, capHint)
+		for i := 0; i < s.inlineMessageCount; i++ {
+			s.messageIDs[s.inlineMessageIDs[i]] = struct{}{}
+		}
 	}
 	if _, ok := s.messageIDs[messageID]; ok {
 		return true
@@ -268,17 +276,22 @@ func (s *appendValidationSeen) rememberMessageID(messageID uint64) bool {
 }
 
 func (s *appendValidationSeen) rememberIdempotencyKey(key IdempotencyKey) bool {
-	if !s.hasIdempotencyKey {
-		s.firstIdempotencyKey = key
-		s.hasIdempotencyKey = true
-		return false
-	}
-	if s.firstIdempotencyKey == key {
-		return true
-	}
 	if s.idempotencyKeys == nil {
-		s.idempotencyKeys = make(map[IdempotencyKey]struct{}, s.idempotencyCapacity)
-		s.idempotencyKeys[s.firstIdempotencyKey] = struct{}{}
+		for i := 0; i < s.inlineIdempCount; i++ {
+			if s.inlineIdempKeys[i] == key {
+				return true
+			}
+		}
+		if s.inlineIdempCount < len(s.inlineIdempKeys) {
+			s.inlineIdempKeys[s.inlineIdempCount] = key
+			s.inlineIdempCount++
+			return false
+		}
+		capHint := max(s.idempotencyCapacity, len(s.inlineIdempKeys)*2)
+		s.idempotencyKeys = make(map[IdempotencyKey]struct{}, capHint)
+		for i := 0; i < s.inlineIdempCount; i++ {
+			s.idempotencyKeys[s.inlineIdempKeys[i]] = struct{}{}
+		}
 	}
 	if _, ok := s.idempotencyKeys[key]; ok {
 		return true

@@ -130,7 +130,7 @@ func (s *Shard) UpsertUserCMDChannelMembership(ctx context.Context, membership U
 	if err := batch.Set(primaryKey, encodeUserCMDChannelMembershipValue(next)); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // AdvanceUserCMDChannelMembershipAckSeq monotonically acknowledges CMD sync.

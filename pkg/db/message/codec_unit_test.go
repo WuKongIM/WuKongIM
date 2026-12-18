@@ -2,6 +2,7 @@ package message
 
 import (
 	"bytes"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -35,11 +36,30 @@ func TestAppendValidationSeenAllocatesIdempotencyMapOnlyWhenNeeded(t *testing.T)
 	if seen.idempotencyKeys != nil {
 		t.Fatal("duplicate first idempotency key allocated idempotency map")
 	}
-	if duplicate := seen.rememberIdempotencyKey(IdempotencyKey{FromUID: "u2", ClientMsgNo: "c2"}); duplicate {
-		t.Fatal("second distinct idempotency key marked duplicate")
+	for i := 2; i <= len(seen.inlineIdempKeys); i++ {
+		key := IdempotencyKey{FromUID: "u1", ClientMsgNo: fmt.Sprintf("c%d", i)}
+		if duplicate := seen.rememberIdempotencyKey(key); duplicate {
+			t.Fatalf("inline idempotency key %d marked duplicate", i)
+		}
+		if seen.idempotencyKeys != nil {
+			t.Fatalf("inline idempotency key %d allocated idempotency map prematurely", i)
+		}
+		if duplicate := seen.rememberIdempotencyKey(key); !duplicate {
+			t.Fatalf("duplicate inline idempotency key %d was not detected", i)
+		}
+	}
+	spill := IdempotencyKey{FromUID: "u2", ClientMsgNo: "spill"}
+	if duplicate := seen.rememberIdempotencyKey(spill); duplicate {
+		t.Fatal("spill idempotency key marked duplicate")
 	}
 	if seen.idempotencyKeys == nil {
-		t.Fatal("second distinct idempotency key did not allocate idempotency map")
+		t.Fatal("spilling past inline idempotency capacity did not allocate idempotency map")
+	}
+	if duplicate := seen.rememberIdempotencyKey(spill); !duplicate {
+		t.Fatal("duplicate spill idempotency key was not detected after map spill")
+	}
+	if duplicate := seen.rememberIdempotencyKey(IdempotencyKey{FromUID: "u1", ClientMsgNo: "c1"}); !duplicate {
+		t.Fatal("inline key lost after spilling to idempotency map")
 	}
 }
 

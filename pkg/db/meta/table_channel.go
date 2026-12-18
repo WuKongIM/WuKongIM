@@ -206,6 +206,7 @@ func (b *Batch) DeleteChannel(hashSlot HashSlot, channelID string, channelType i
 			return err
 		}
 	}
+	b.markSlotDirty(hashSlot, dirtyMaskChannel|dirtyMaskSubscriber|dirtyMaskPersonDirectoryTask)
 	b.addOp(hashSlot, func(ctx context.Context, state *batchCommitState, engineBatch *engine.Batch) error {
 		existing, exists, err := state.loadChannel(ctx, primaryKey, channelID, channelType)
 		decodedExisting := err == nil
@@ -358,12 +359,14 @@ func (s *Shard) writeChannel(ctx context.Context, channel Channel, mode tableWri
 		}
 	}
 
+	s.db.channelWitness.beginWrite(s.hashSlot)
+	defer s.db.channelWitness.endWrite(s.hashSlot)
 	batch := s.db.engine.NewBatch()
 	defer batch.Close()
 	if err := s.stageChannel(batch, primaryKey, channel); err != nil {
 		return nil, err
 	}
-	if err := batch.Commit(true); err != nil {
+	if err := s.db.commitTrackedBatch(batch, true); err != nil {
 		return nil, err
 	}
 	return primaryKey, nil

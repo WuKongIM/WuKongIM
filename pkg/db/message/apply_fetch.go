@@ -81,8 +81,15 @@ func (l *ChannelLog) ApplyFetch(ctx context.Context, req ApplyFetchRequest) (App
 	} else if err := l.stageCatalog(batch); err != nil {
 		return AppendResult{}, err
 	}
+	if req.Checkpoint != nil {
+		l.invalidateCheckpointLocked()
+	}
+	batch.MarkTracked()
 	if err := batch.Commit(true); err != nil {
 		return AppendResult{}, err
+	}
+	if req.Checkpoint != nil {
+		l.publishCheckpointLocked(*req.Checkpoint)
 	}
 	l.publishAppendLocked(result)
 	return result, nil

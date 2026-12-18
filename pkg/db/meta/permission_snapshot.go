@@ -298,6 +298,9 @@ func (db *DB) readPermissionFactsDirectInto(ctx context.Context, reads []Permiss
 		}
 	}()
 
+	metaDB := db.meta
+	untracked0 := db.engine.UntrackedWriteGen()
+
 	for i, q := range reads {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -318,19 +321,60 @@ func (db *DB) readPermissionFactsDirectInto(ctx context.Context, reads []Permiss
 			if err = validateKeyString(q.ChannelID); err != nil {
 				return err
 			}
-			sc.curChannelID = q.ChannelID
-			sc.curChannelType = q.ChannelType
-			key := appendChannelRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
-			curFact.Found, err = db.engine.View(key, sc.decodeChannelFn)
-			if err == nil && curFact.Found && q.ChannelType == 1 && curFact.Channel.DirectoryProjectionState == DirectoryProjectionReady {
+			var (
+				chGen    uint64
+				chGenOK  bool
+				rtGen    uint64
+				rtGenOK  bool
+				chCached bool
+				fnCached bool
+			)
+			if metaDB != nil && metaDB.permCache != nil {
+				chGen, chGenOK = metaDB.channelWitness.captureReadGen(hs, &metaDB.msgUpdateImportCount)
+				if chGenOK {
+					if q.ChannelType == 1 {
+						rtGen, rtGenOK = metaDB.slotMutationWitness.captureReadGen(hs, &metaDB.msgUpdateImportCount)
+					}
+					cachedCh, cachedFound, cachedFence, fenceValid, hit := metaDB.permCache.getChannel(q.HashSlot, q.ChannelType, q.ChannelID, chGen, rtGen, untracked0)
+					if hit {
+						curFact.Found = cachedFound
+						curFact.Channel = cachedCh
+						chCached = true
+						if q.ChannelType != 1 || !cachedFound || cachedCh.DirectoryProjectionState != DirectoryProjectionReady {
+							fnCached = true
+						} else if rtGenOK && fenceValid {
+							curFact.PersonDirectoryFence = cachedFence
+							fnCached = true
+						}
+					}
+				}
+			}
+			if !chCached {
+				sc.curChannelID = q.ChannelID
+				sc.curChannelType = q.ChannelType
+				key := appendChannelRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
+				curFact.Found, err = db.engine.View(key, sc.decodeChannelFn)
+			}
+			var fenceResolved bool
+			if err == nil && !fnCached && curFact.Found && q.ChannelType == 1 && curFact.Channel.DirectoryProjectionState == DirectoryProjectionReady {
 				rtKey := appendChannelRuntimeMetaRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelRuntimeMetaPrimaryFamilyID)
 				sc.curFence = PersonDirectoryAppendFence{}
 				sc.curHasWriteFence = false
 				var found bool
 				found, err = db.engine.ViewKeyValue(rtKey, sc.decodeRuntimeFenceFn)
-				if err == nil && found && !sc.curHasWriteFence && sc.curFence.DirectoryGeneration == curFact.Channel.DirectoryProjectionGeneration && sc.curFence.Valid() {
-					curFact.PersonDirectoryFence = sc.curFence
+				if err == nil {
+					if found && !sc.curHasWriteFence && sc.curFence.DirectoryGeneration == curFact.Channel.DirectoryProjectionGeneration && sc.curFence.Valid() {
+						curFact.PersonDirectoryFence = sc.curFence
+					}
+					fenceResolved = true
 				}
+			}
+			if err == nil && chGenOK && (!chCached || fenceResolved) && metaDB.channelWitness.stillAtReadGen(hs, chGen, &metaDB.msgUpdateImportCount) && db.engine.UntrackedWriteGen() == untracked0 {
+				fenceSet := false
+				if q.ChannelType == 1 && curFact.Found && curFact.Channel.DirectoryProjectionState == DirectoryProjectionReady {
+					fenceSet = rtGenOK && metaDB.slotMutationWitness.stillAtReadGen(hs, rtGen, &metaDB.msgUpdateImportCount)
+				}
+				metaDB.permCache.putChannel(q.HashSlot, q.ChannelType, q.ChannelID, chGen, rtGen, untracked0, curFact.Found, curFact.Channel, fenceSet, curFact.PersonDirectoryFence)
 			}
 		case PermissionFactSubscriber:
 			if err = validateKeyString(q.ChannelID); err != nil {
@@ -339,14 +383,43 @@ func (db *DB) readPermissionFactsDirectInto(ctx context.Context, reads []Permiss
 			if err = validateKeyString(q.UID); err != nil {
 				return err
 			}
+			var (
+				subGen   uint64
+				subGenOK bool
+			)
+			if metaDB != nil && metaDB.permCache != nil {
+				subGen, subGenOK = metaDB.subscriberWitness.captureReadGen(hs, &metaDB.msgUpdateImportCount)
+				if subGenOK {
+					if exists, hit := metaDB.permCache.getSub(q.HashSlot, q.ChannelType, q.ChannelID, q.UID, subGen, untracked0); hit {
+						curFact.Value = exists
+						break
+					}
+				}
+			}
 			key := appendSubscriberRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, q.UID, subscriberPrimaryFamilyID)
 			curFact.Value, err = db.engine.ViewKeyValue(key, validateSubscriberValue)
+			if err == nil && subGenOK && metaDB.subscriberWitness.stillAtReadGen(hs, subGen, &metaDB.msgUpdateImportCount) && db.engine.UntrackedWriteGen() == untracked0 {
+				metaDB.permCache.putSub(q.HashSlot, q.ChannelType, q.ChannelID, q.UID, subGen, untracked0, curFact.Value)
+			}
 		case PermissionFactAgentGroupMember:
 			curFact.AgentMember, curFact.Found, err = directUpdateRow(db.engine, agentGroupMemberTable, hs, agentGroupMemberPrimaryKey(q.ChannelID, q.ChannelType, q.UID))
 			curFact.Value = curFact.Found
 		case PermissionFactHasSubscribers:
 			if err = validateKeyString(q.ChannelID); err != nil {
 				return err
+			}
+			var (
+				subGen   uint64
+				subGenOK bool
+			)
+			if metaDB != nil && metaDB.permCache != nil {
+				subGen, subGenOK = metaDB.subscriberWitness.captureReadGen(hs, &metaDB.msgUpdateImportCount)
+				if subGenOK {
+					if has, hit := metaDB.permCache.getHasSub(q.HashSlot, q.ChannelType, q.ChannelID, subGen, untracked0); hit {
+						curFact.Value = has
+						break
+					}
+				}
 			}
 			if sc.subBounds == nil {
 				sc.subBounds = &permissionSubBounds{}
@@ -362,6 +435,9 @@ func (db *DB) readPermissionFactsDirectInto(ctx context.Context, reads []Permiss
 			if err == nil {
 				curFact.Value = hasSubIter.First()
 				err = hasSubIter.Error()
+			}
+			if err == nil && subGenOK && metaDB.subscriberWitness.stillAtReadGen(hs, subGen, &metaDB.msgUpdateImportCount) && db.engine.UntrackedWriteGen() == untracked0 {
+				metaDB.permCache.putHasSub(q.HashSlot, q.ChannelType, q.ChannelID, subGen, untracked0, curFact.Value)
 			}
 		default:
 			return ErrInvalidArgument
@@ -424,14 +500,68 @@ func (db *DB) readSinglePermissionFactInto(ctx context.Context, q PermissionFact
 	} else {
 		out = make([]PermissionFact, 1)
 	}
+	hs := HashSlot(q.HashSlot)
+	curFact := &out[0]
+	metaDB := db.meta
+	untracked0 := db.engine.UntrackedWriteGen()
+	var (
+		subGen   uint64
+		subGenOK bool
+		chGen    uint64
+		chGenOK  bool
+	)
+	switch q.Kind {
+	case PermissionFactChannel:
+		if err := validateKeyString(q.ChannelID); err != nil {
+			return nil, err
+		}
+		if metaDB != nil && metaDB.permCache != nil {
+			chGen, chGenOK = metaDB.channelWitness.captureReadGen(hs, &metaDB.msgUpdateImportCount)
+			if chGenOK {
+				if cachedCh, cachedFound, _, _, hit := metaDB.permCache.getChannel(q.HashSlot, q.ChannelType, q.ChannelID, chGen, 0, untracked0); hit {
+					curFact.Found = cachedFound
+					curFact.Channel = cachedCh
+					return out, nil
+				}
+			}
+		}
+	case PermissionFactSubscriber:
+		if err := validateKeyString(q.ChannelID); err != nil {
+			return nil, err
+		}
+		if err := validateKeyString(q.UID); err != nil {
+			return nil, err
+		}
+		if metaDB != nil && metaDB.permCache != nil {
+			subGen, subGenOK = metaDB.subscriberWitness.captureReadGen(hs, &metaDB.msgUpdateImportCount)
+			if subGenOK {
+				if exists, hit := metaDB.permCache.getSub(q.HashSlot, q.ChannelType, q.ChannelID, q.UID, subGen, untracked0); hit {
+					curFact.Value = exists
+					return out, nil
+				}
+			}
+		}
+	case PermissionFactHasSubscribers:
+		if err := validateKeyString(q.ChannelID); err != nil {
+			return nil, err
+		}
+		if metaDB != nil && metaDB.permCache != nil {
+			subGen, subGenOK = metaDB.subscriberWitness.captureReadGen(hs, &metaDB.msgUpdateImportCount)
+			if subGenOK {
+				if has, hit := metaDB.permCache.getHasSub(q.HashSlot, q.ChannelType, q.ChannelID, subGen, untracked0); hit {
+					curFact.Value = has
+					return out, nil
+				}
+			}
+		}
+	}
+
 	sc := permissionSnapshotScratchPool.Get().(*permissionSnapshotScratch)
 	defer func() {
 		sc.reset()
 		permissionSnapshotScratchPool.Put(sc)
 	}()
 
-	hs := HashSlot(q.HashSlot)
-	curFact := &out[0]
 	sc.curFact = curFact
 	var err error
 	switch q.Kind {
@@ -443,26 +573,20 @@ func (db *DB) readSinglePermissionFactInto(ctx context.Context, q PermissionFact
 		curFact.UserPolicy = SendBanResult{Status: "ok"}
 		curFact.Found, err = db.engine.View(key, sc.decodeUserFn)
 	case PermissionFactChannel:
-		if err = validateKeyString(q.ChannelID); err != nil {
-			return nil, err
-		}
 		sc.curChannelID = q.ChannelID
 		sc.curChannelType = q.ChannelType
 		key := appendChannelRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, channelPrimaryFamilyID)
 		curFact.Found, err = db.engine.View(key, sc.decodeChannelFn)
+		if err == nil && chGenOK && metaDB.channelWitness.stillAtReadGen(hs, chGen, &metaDB.msgUpdateImportCount) && db.engine.UntrackedWriteGen() == untracked0 {
+			metaDB.permCache.putChannel(q.HashSlot, q.ChannelType, q.ChannelID, chGen, 0, untracked0, curFact.Found, curFact.Channel, false, PersonDirectoryAppendFence{})
+		}
 	case PermissionFactSubscriber:
-		if err = validateKeyString(q.ChannelID); err != nil {
-			return nil, err
-		}
-		if err = validateKeyString(q.UID); err != nil {
-			return nil, err
-		}
 		key := appendSubscriberRowKey(sc.keyBuf[:0], hs, q.ChannelID, q.ChannelType, q.UID, subscriberPrimaryFamilyID)
 		curFact.Value, err = db.engine.ViewKeyValue(key, validateSubscriberValue)
-	case PermissionFactHasSubscribers:
-		if err = validateKeyString(q.ChannelID); err != nil {
-			return nil, err
+		if err == nil && subGenOK && metaDB.subscriberWitness.stillAtReadGen(hs, subGen, &metaDB.msgUpdateImportCount) && db.engine.UntrackedWriteGen() == untracked0 {
+			metaDB.permCache.putSub(q.HashSlot, q.ChannelType, q.ChannelID, q.UID, subGen, untracked0, curFact.Value)
 		}
+	case PermissionFactHasSubscribers:
 		if sc.subBounds == nil {
 			sc.subBounds = &permissionSubBounds{}
 		}
@@ -472,6 +596,9 @@ func (db *DB) readSinglePermissionFactInto(ctx context.Context, q PermissionFact
 			curFact.Value = it.First()
 			return it.Error()
 		})
+		if err == nil && subGenOK && metaDB.subscriberWitness.stillAtReadGen(hs, subGen, &metaDB.msgUpdateImportCount) && db.engine.UntrackedWriteGen() == untracked0 {
+			metaDB.permCache.putHasSub(q.HashSlot, q.ChannelType, q.ChannelID, subGen, untracked0, curFact.Value)
+		}
 	default:
 		return nil, ErrInvalidArgument
 	}

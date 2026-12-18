@@ -31,6 +31,20 @@ type ChannelRuntimeMetaGuard struct {
 	ExpectedWriteFenceVersion uint64
 }
 
+type slotDirtyMask uint8
+
+const (
+	dirtyMaskSubscriber slotDirtyMask = 1 << iota
+	dirtyMaskChannel
+	dirtyMaskChannelMigration
+	dirtyMaskPersonDirectoryTask
+)
+
+type batchDirtySlot struct {
+	slot HashSlot
+	mask slotDirtyMask
+}
+
 // Batch stages metadata mutations across one or more hash slots.
 type Batch struct {
 	db                  *MetaDB
@@ -38,6 +52,9 @@ type Batch struct {
 	inlineHashSlots     [2]HashSlot
 	hashSlots           []HashSlot
 	hashSlotSeen        map[HashSlot]struct{}
+	inlineDirtySlots    [4]batchDirtySlot
+	dirtySlotLen        int
+	dirtySlotOverflow   map[HashSlot]slotDirtyMask
 	channelOverlay      map[string]Channel
 	migrationActive     map[string]struct{}
 	messageEventStates  map[string]MessageEventState
@@ -116,6 +133,8 @@ func (b *Batch) Close() error {
 	b.commitState.ops = nil
 	b.hashSlots = nil
 	b.hashSlotSeen = nil
+	b.dirtySlotLen = 0
+	b.dirtySlotOverflow = nil
 	b.channelOverlay = nil
 	b.migrationActive = nil
 	b.messageEventStates = nil
@@ -170,6 +189,7 @@ func (b *Batch) UpsertChannel(hashSlot HashSlot, channel Channel) error {
 		b.channelOverlay = make(map[string]Channel)
 	}
 	b.channelOverlay[string(primaryKey)] = channel
+	b.markSlotDirty(hashSlot, dirtyMaskChannel)
 	b.addOp(hashSlot, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		next := channel
 		existing, exists, err := state.loadChannel(ctx, primaryKey, channel.ChannelID, channel.ChannelType)
@@ -335,6 +355,7 @@ func (b *Batch) CreateChannelMigrationTask(hashSlot HashSlot, task ChannelMigrat
 		}
 		b.migrationActive[string(activeKey)] = struct{}{}
 	}
+	b.markSlotDirty(hashSlot, dirtyMaskChannelMigration)
 	b.addOp(hashSlot, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		shard := &Shard{db: state.db, hashSlot: hashSlot}
 		if err := shard.stageCreateChannelMigrationTask(ctx, batch, task); err != nil {
@@ -464,14 +485,102 @@ func (b *Batch) lockSlotsForCommit() {
 		b.db.lockForHashSlot(hashSlot).Lock()
 	}
 	b.db.runtimeCache.startMutation(b.lockedSlots)
+	b.db.slotMutationWitness.beginBulk(b.lockedSlots)
+	b.beginDirtySlotWrites()
 }
 
 func (b *Batch) unlockSlotsAfterCommit() {
 	// All typed mutations own these locks. Advance read generations even on
 	// errors, including uncertain durable outcomes.
+	b.endDirtySlotWrites()
+	b.db.slotMutationWitness.endBulk(b.lockedSlots)
 	b.db.runtimeCache.finishMutation(b.lockedSlots)
 	for i := len(b.lockedSlots) - 1; i >= 0; i-- {
 		b.db.lockForHashSlot(b.lockedSlots[i]).Unlock()
+	}
+}
+
+func (b *Batch) markSlotDirty(hs HashSlot, mask slotDirtyMask) {
+	if b == nil || mask == 0 {
+		return
+	}
+	if b.dirtySlotOverflow != nil {
+		b.dirtySlotOverflow[hs] |= mask
+		return
+	}
+	for i := 0; i < b.dirtySlotLen; i++ {
+		if b.inlineDirtySlots[i].slot == hs {
+			b.inlineDirtySlots[i].mask |= mask
+			return
+		}
+	}
+	if b.dirtySlotLen < len(b.inlineDirtySlots) {
+		b.inlineDirtySlots[b.dirtySlotLen] = batchDirtySlot{slot: hs, mask: mask}
+		b.dirtySlotLen++
+		return
+	}
+	b.dirtySlotOverflow = make(map[HashSlot]slotDirtyMask, len(b.inlineDirtySlots)*2)
+	for i := 0; i < b.dirtySlotLen; i++ {
+		b.dirtySlotOverflow[b.inlineDirtySlots[i].slot] = b.inlineDirtySlots[i].mask
+	}
+	b.dirtySlotOverflow[hs] |= mask
+}
+
+func (b *Batch) beginDirtySlotWrites() {
+	if b == nil || b.db == nil {
+		return
+	}
+	apply := func(hs HashSlot, mask slotDirtyMask) {
+		if mask&dirtyMaskSubscriber != 0 {
+			b.db.subscriberWitness.beginWrite(hs)
+		}
+		if mask&dirtyMaskChannel != 0 {
+			b.db.channelWitness.beginWrite(hs)
+		}
+		if mask&dirtyMaskChannelMigration != 0 {
+			b.db.channelMigrationActiveWitness.beginWrite(hs)
+		}
+		if mask&dirtyMaskPersonDirectoryTask != 0 {
+			b.db.personDirectoryTaskWitness.beginWrite(hs)
+		}
+	}
+	if b.dirtySlotOverflow != nil {
+		for hs, mask := range b.dirtySlotOverflow {
+			apply(hs, mask)
+		}
+		return
+	}
+	for i := 0; i < b.dirtySlotLen; i++ {
+		apply(b.inlineDirtySlots[i].slot, b.inlineDirtySlots[i].mask)
+	}
+}
+
+func (b *Batch) endDirtySlotWrites() {
+	if b == nil || b.db == nil {
+		return
+	}
+	apply := func(hs HashSlot, mask slotDirtyMask) {
+		if mask&dirtyMaskPersonDirectoryTask != 0 {
+			b.db.personDirectoryTaskWitness.endWrite(hs)
+		}
+		if mask&dirtyMaskChannelMigration != 0 {
+			b.db.channelMigrationActiveWitness.endWrite(hs)
+		}
+		if mask&dirtyMaskChannel != 0 {
+			b.db.channelWitness.endWrite(hs)
+		}
+		if mask&dirtyMaskSubscriber != 0 {
+			b.db.subscriberWitness.endWrite(hs)
+		}
+	}
+	if b.dirtySlotOverflow != nil {
+		for hs, mask := range b.dirtySlotOverflow {
+			apply(hs, mask)
+		}
+		return
+	}
+	for i := b.dirtySlotLen - 1; i >= 0; i-- {
+		apply(b.inlineDirtySlots[i].slot, b.inlineDirtySlots[i].mask)
 	}
 }
 

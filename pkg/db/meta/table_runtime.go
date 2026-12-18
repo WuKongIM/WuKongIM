@@ -259,7 +259,45 @@ func (t Table[R]) Delete(ctx context.Context, s *Shard, pk KeyParts) error {
 	if err := batch.Delete(primaryKey); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.commitTableBatch(t.spec.ID, batch)
+}
+
+func dirtyMaskForTableID(tableID uint32) slotDirtyMask {
+	switch tableID {
+	case TableIDSubscriber:
+		return dirtyMaskSubscriber
+	case TableIDChannel:
+		return dirtyMaskChannel
+	case TableIDChannelMigration:
+		return dirtyMaskChannelMigration
+	case TableIDPersonDirectoryTask:
+		return dirtyMaskPersonDirectoryTask
+	default:
+		return 0
+	}
+}
+
+func (s *Shard) commitTableBatch(tableID uint32, batch *engine.Batch) error {
+	mask := dirtyMaskForTableID(tableID)
+	if mask != 0 {
+		if mask&dirtyMaskSubscriber != 0 {
+			s.db.subscriberWitness.beginWrite(s.hashSlot)
+			defer s.db.subscriberWitness.endWrite(s.hashSlot)
+		}
+		if mask&dirtyMaskChannel != 0 {
+			s.db.channelWitness.beginWrite(s.hashSlot)
+			defer s.db.channelWitness.endWrite(s.hashSlot)
+		}
+		if mask&dirtyMaskChannelMigration != 0 {
+			s.db.channelMigrationActiveWitness.beginWrite(s.hashSlot)
+			defer s.db.channelMigrationActiveWitness.endWrite(s.hashSlot)
+		}
+		if mask&dirtyMaskPersonDirectoryTask != 0 {
+			s.db.personDirectoryTaskWitness.beginWrite(s.hashSlot)
+			defer s.db.personDirectoryTaskWitness.endWrite(s.hashSlot)
+		}
+	}
+	return s.db.commitTrackedBatch(batch, true)
 }
 
 // ScanPrimary returns a primary-key ordered page after cursor.
@@ -430,6 +468,7 @@ func (t Table[R]) StageDelete(b *Batch, hashSlot HashSlot, pk KeyParts) error {
 	if err != nil {
 		return err
 	}
+	b.markSlotDirty(hashSlot, dirtyMaskForTableID(t.spec.ID))
 	b.addOp(hashSlot, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		if err := t.stageDeletePrimaryFromIndexEntries(batch, hashSlot, pk); err != nil {
 			return err
@@ -520,7 +559,7 @@ func (t Table[R]) write(ctx context.Context, s *Shard, row R, mode tableWriteMod
 	if err := t.stagePutIndexEntries(batch, s.hashSlot, row, pk, value); err != nil {
 		return err
 	}
-	return batch.Commit(true)
+	return s.commitTableBatch(t.spec.ID, batch)
 }
 
 func (t Table[R]) stageWrite(b *Batch, hashSlot HashSlot, row R, mode tableWriteMode) error {
@@ -545,6 +584,7 @@ func (t Table[R]) stageWrite(b *Batch, hashSlot HashSlot, row R, mode tableWrite
 		return err
 	}
 	value = append([]byte(nil), value...)
+	b.markSlotDirty(hashSlot, dirtyMaskForTableID(t.spec.ID))
 	b.addOp(hashSlot, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		existingValue, exists, err := t.loadBatchValue(state, primaryKey)
 		if err != nil {

@@ -21,6 +21,9 @@ func (b *Batch) deleteChannelRuntimeMeta(slot HashSlot, id string, typ int64, re
 		return err
 	}
 	key := encodeChannelRuntimeMetaRowKey(slot, id, typ, channelRuntimeMetaPrimaryFamilyID)
+	if typ == 1 {
+		b.markSlotDirty(slot, dirtyMaskChannel|dirtyMaskPersonDirectoryTask)
+	}
 	b.addOp(slot, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		old, found, err := state.loadRuntimeMeta(ctx, slot, key, id, typ)
 		if err != nil {

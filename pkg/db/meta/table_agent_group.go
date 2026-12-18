@@ -995,6 +995,7 @@ func (b *WriteBatch) UpsertAgentGroupChannel(hashSlot uint16, q AgentGroupUpsert
 		return nil, err
 	}
 
+	b.batch.markSlotDirty(hs, dirtyMaskChannel|dirtyMaskSubscriber)
 	b.batch.addOp(hs, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		*out = AgentGroupMutationResult{Status: AgentGroupStatusOK}
 		ch, exists, err := state.loadChannel(ctx, chKey, q.Channel.ChannelID, ChannelTypeAgentGroup)
@@ -1088,6 +1089,7 @@ func (b *WriteBatch) UpdateAgentGroupPolicy(hashSlot uint16, q AgentGroupPolicyM
 		return nil, err
 	}
 
+	b.batch.markSlotDirty(hs, dirtyMaskChannel)
 	b.batch.addOp(hs, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		*out = AgentGroupMutationResult{Status: AgentGroupStatusOK}
 		ch, exists, err := state.loadChannel(ctx, chKey, q.Channel.ChannelID, ChannelTypeAgentGroup)
@@ -1160,6 +1162,7 @@ func (b *WriteBatch) AddAgentGroupMembers(hashSlot uint16, q AgentGroupMembersMu
 		return nil, err
 	}
 
+	b.batch.markSlotDirty(hs, dirtyMaskChannel|dirtyMaskSubscriber)
 	b.batch.addOp(hs, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		*out = AgentGroupMutationResult{Status: AgentGroupStatusOK}
 		ch, exists, err := state.loadChannel(ctx, chKey, q.ChannelID, ChannelTypeAgentGroup)
@@ -1218,6 +1221,7 @@ func (b *WriteBatch) RemoveAgentGroupMembers(hashSlot uint16, q AgentGroupRemove
 	hs := HashSlot(hashSlot)
 	chKey := encodeChannelRowKey(hs, q.ChannelID, ChannelTypeAgentGroup, channelPrimaryFamilyID)
 
+	b.batch.markSlotDirty(hs, dirtyMaskChannel|dirtyMaskSubscriber)
 	b.batch.addOp(hs, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		*out = AgentGroupMutationResult{Status: AgentGroupStatusOK, RequestedCount: len(normalizedUIDs)}
 		ch, exists, err := state.loadChannel(ctx, chKey, q.ChannelID, ChannelTypeAgentGroup)

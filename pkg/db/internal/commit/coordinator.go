@@ -838,6 +838,7 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 	cohortRef := reqs.beginCohort()
 	reqs.traceStage(rpctrace.StageCommitBuild, rpctrace.ResultOK)
 	batch := c.db.NewBatch()
+	batch.MarkTracked()
 	defer batch.Close()
 	buildStarted := time.Now()
 	reqs.phaseStart(rpctrace.CommitPhaseBuild, buildStarted)

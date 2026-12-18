@@ -15,6 +15,19 @@ type Batch struct {
 	invalidateCertificates bool
 	// commitStats belongs to the most recent Commit attempt, before Close.
 	commitStats NativeCommitStats
+	// tracked indicates the owning domain store (MetaDB / MessageDB) maintains
+	// its own caches and witnesses for this batch so Commit does not advance
+	// DB.untrackedWriteGen. Unmarked/raw batches fail closed and invalidate all
+	// domain caches.
+	tracked bool
+}
+
+// MarkTracked marks this batch as owned by a domain store that maintains its
+// own read-cache and emptiness-witness invalidation fences.
+func (b *Batch) MarkTracked() {
+	if b != nil {
+		b.tracked = true
+	}
 }
 
 // Set stages a key/value write.
@@ -75,7 +88,13 @@ func (b *Batch) Commit(sync bool) error {
 	if b.db != nil {
 		b.db.writeActive.Add(1)
 		b.db.writeEpoch.Add(1)
+		if !b.tracked {
+			b.db.untrackedWriteGen.Add(1)
+		}
 		defer func() {
+			if !b.tracked {
+				b.db.untrackedWriteGen.Add(1)
+			}
 			b.db.writeEpoch.Add(1)
 			b.db.writeActive.Add(-1)
 		}()
