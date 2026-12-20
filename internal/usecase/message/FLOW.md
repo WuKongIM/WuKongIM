@@ -43,10 +43,7 @@ SEND hooks, directory writes or append; delayed publications must authorize agai
    a Channel order key use session grouping.
    Scalar/batched hot sends reuse the current permission Ready fact without a cross-request cache or extra directory RPC.
    NoPersist, SyncOnce and request-scoped sends keep their existing paths.
-   Optional `SubmitBatchEach` joins the same preparation, then transfers append
-   completion to an injected bounded admission owner. Admission progress never
-   reads completion state; serialized publication and deadline cleanup join both
-   preparation and all results. Callers own cross-batch order and reservations.
+   Optional `SubmitBatchEach` joins the same preparation, then transfers append completion to an injected bounded admission owner. Fresh non-person `PermissionReadChannel` facts attach origin-only `ChannelMetadata` (`Large`, `SubscriberMutationVersion`) when hooks keep the target. Admission progress never reads completion state; serialized publication and deadline cleanup join both preparation and all results. Callers own cross-batch order and reservations.
 2. Single and batch sync validate membership and visibility, canonicalize
    Channel IDs, and pass page intent plus an independent visibility floor to
    `PageReader`. It owns latest-page selection, scan bounds, bounded lookahead,

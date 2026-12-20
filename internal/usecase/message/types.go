@@ -77,5 +77,8 @@ type SendResult = channelappend.SendResult
 // SendBatchItem carries one send command with its cancellation context.
 type SendBatchItem = channelappend.SendBatchItem
 
+// AuthoritativeChannelMetadata carries origin-only fresh mutable recipient metadata.
+type AuthoritativeChannelMetadata = channelappend.AuthoritativeChannelMetadata
+
 // SendBatchItemResult aligns with one SendBatch item.
 type SendBatchItemResult = channelappend.SendBatchItemResult

@@ -52,8 +52,9 @@ func NewChannelAppendClient(node ChannelAppendAuthorityNode, remote ChannelAppen
 	return &ChannelAppendClient{node: node, remote: remote, metadata: metadata}
 }
 
-// ResolveAppendAuthority maps channel runtime metadata to a channelappend authority target.
-func (c *ChannelAppendClient) ResolveAppendAuthority(ctx context.Context, id channelappend.ChannelID) (channelappend.AuthorityTarget, error) {
+// resolveRuntimeAuthority maps cached/fresh cluster runtime metadata to an
+// AuthorityTarget without reading mutable channel recipient metadata.
+func (c *ChannelAppendClient) resolveRuntimeAuthority(ctx context.Context, id channelappend.ChannelID) (channelappend.AuthorityTarget, error) {
 	if err := contextError(ctx); err != nil {
 		return channelappend.AuthorityTarget{}, err
 	}
@@ -80,6 +81,31 @@ func (c *ChannelAppendClient) ResolveAppendAuthority(ctx context.Context, id cha
 	}
 	if target.ChannelID != id {
 		return channelappend.AuthorityTarget{}, channelappend.ErrStaleRoute
+	}
+	return target, nil
+}
+
+// ResolveAppendAuthorityWithMetadata resolves runtime append authority and
+// applies freshly observed authoritative mutable channel metadata from the same
+// SEND's permission check, skipping a redundant Slot channel-metadata RPC.
+func (c *ChannelAppendClient) ResolveAppendAuthorityWithMetadata(ctx context.Context, id channelappend.ChannelID, meta channelappend.AuthoritativeChannelMetadata) (channelappend.AuthorityTarget, error) {
+	if !meta.Valid || meta.ChannelID != id {
+		return c.ResolveAppendAuthority(ctx, id)
+	}
+	target, err := c.resolveRuntimeAuthority(ctx, id)
+	if err != nil {
+		return channelappend.AuthorityTarget{}, err
+	}
+	target.Large = meta.Large
+	target.SubscriberMutationVersion = meta.SubscriberMutationVersion
+	return target, nil
+}
+
+// ResolveAppendAuthority maps channel runtime metadata to a channelappend authority target.
+func (c *ChannelAppendClient) ResolveAppendAuthority(ctx context.Context, id channelappend.ChannelID) (channelappend.AuthorityTarget, error) {
+	target, err := c.resolveRuntimeAuthority(ctx, id)
+	if err != nil {
+		return channelappend.AuthorityTarget{}, err
 	}
 	// Person recipients are fixed by the canonical channel identity. Mutable
 	// membership must read the current durable version on every routed batch:

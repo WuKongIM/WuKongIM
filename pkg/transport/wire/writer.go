@@ -64,6 +64,79 @@ func WriteFramesInto(w io.Writer, buffers *net.Buffers, frames []Frame, maxBodyB
 	return WriteFramesWithScratch(w, buffers, &headers, frames, maxBodyBytes)
 }
 
+// smallWriteCoalesceMaxBytes bounds the total wire bytes copied into a
+// connection-owned contiguous write scratch buffer to replace scatter-gather
+// writev syscalls with a single write on small RPC frame batches.
+const smallWriteCoalesceMaxBytes = 8 * 1024
+
+// WriteFramesWithScratchAndBuffer writes frames to w. Small batches whose total
+// encoded size fits within smallWriteCoalesceMaxBytes are copied into caller-owned
+// flatBuf and written in one contiguous w.Write call, avoiding scatter-gather
+// iovec marshaling overhead; larger batches fall back to zero-copy net.Buffers
+// via WriteFramesWithScratch without growing flatBuf.
+func WriteFramesWithScratchAndBuffer(w io.Writer, buffers *net.Buffers, headers *[][HeaderSize]byte, flatBuf *[]byte, frames []Frame, maxBodyBytes int) error {
+	if len(frames) == 0 {
+		if buffers != nil {
+			*buffers = (*buffers)[:0]
+		}
+		return nil
+	}
+	if flatBuf != nil {
+		totalBytes := 0
+		fitsFlat := true
+		for _, frame := range frames {
+			bodyLen := len(frame.Body.Bytes())
+			if bodyLen > maxBodyBytes || uint64(bodyLen) > uint64(^uint32(0)) {
+				fitsFlat = false
+				break
+			}
+			totalBytes += HeaderSize + bodyLen
+			if totalBytes > smallWriteCoalesceMaxBytes {
+				fitsFlat = false
+				break
+			}
+		}
+		if fitsFlat {
+			// Validate every header before writing any byte to w.
+			for _, frame := range frames {
+				header := frame.Header
+				header.BodyLen = uint32(len(frame.Body.Bytes()))
+				if err := validateOutboundHeader(header, maxBodyBytes); err != nil {
+					return err
+				}
+			}
+			buf := *flatBuf
+			if cap(buf) < totalBytes {
+				buf = make([]byte, totalBytes)
+			} else {
+				buf = buf[:totalBytes]
+			}
+			offset := 0
+			for _, frame := range frames {
+				body := frame.Body.Bytes()
+				header := frame.Header
+				header.BodyLen = uint32(len(body))
+				EncodeHeaderInto((*[HeaderSize]byte)(buf[offset:offset+HeaderSize]), header)
+				offset += HeaderSize
+				if len(body) > 0 {
+					copy(buf[offset:offset+len(body)], body)
+					offset += len(body)
+				}
+			}
+			n, err := w.Write(buf[:offset])
+			*flatBuf = buf[:0]
+			if err != nil {
+				return err
+			}
+			if n != offset {
+				return io.ErrShortWrite
+			}
+			return nil
+		}
+	}
+	return WriteFramesWithScratch(w, buffers, headers, frames, maxBodyBytes)
+}
+
 // WriteFramesWithScratch writes frames as one net.Buffers batch using
 // caller-owned net.Buffers and header scratch slices to avoid per-frame
 // header and net.Buffers allocations on long-lived connection writer loops.

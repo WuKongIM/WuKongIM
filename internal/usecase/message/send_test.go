@@ -460,8 +460,16 @@ func TestSendBatchUsesOneAuthoritativePermissionReadBatchForDistinctGroups(t *te
 	if got, want := len(store.reads), 1+itemCount*5; got != want {
 		t.Fatalf("batched permission reads = %d, want %d deduplicated facts", got, want)
 	}
-	if len(submitter.batchItems) != 1 || !reflect.DeepEqual(submitter.batchItems[0], items) {
-		t.Fatalf("delegated items = %#v, want every original command in order", submitter.batchItems)
+	wantDelegated := make([]SendBatchItem, len(items))
+	for i, item := range items {
+		item.ChannelMetadata = AuthoritativeChannelMetadata{
+			ChannelID: ChannelID{ID: item.Command.ChannelID, Type: item.Command.ChannelType},
+			Valid:     true,
+		}
+		wantDelegated[i] = item
+	}
+	if len(submitter.batchItems) != 1 || !reflect.DeepEqual(submitter.batchItems[0], wantDelegated) {
+		t.Fatalf("delegated items = %#v, want every original command in order with authoritative channel metadata", submitter.batchItems)
 	}
 }
 

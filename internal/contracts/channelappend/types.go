@@ -192,6 +192,20 @@ type SendResult struct {
 	Reason Reason
 }
 
+// AuthoritativeChannelMetadata carries request-scoped mutable recipient
+// metadata freshly read from Slot authority during permission evaluation.
+// It is origin-only and never serialized on the wire.
+type AuthoritativeChannelMetadata struct {
+	// ChannelID identifies the exact canonical channel this metadata describes.
+	ChannelID ChannelID
+	// Large reports whether the channel uses paged large-group delivery.
+	Large bool
+	// SubscriberMutationVersion identifies the durable subscriber-list version.
+	SubscriberMutationVersion uint64
+	// Valid distinguishes a freshly observed metadata snapshot from an unset zero value.
+	Valid bool
+}
+
 // SendBatchItem carries one send command with its cancellation context.
 type SendBatchItem struct {
 	// Context is the per-send request context.
@@ -205,6 +219,11 @@ type SendBatchItem struct {
 	// OrderChannel is the optional origin-only key for SEND preparation and
 	// result order. It does not participate in authority or append routing.
 	OrderChannel ChannelID
+	// ChannelMetadata is optional origin-only mutable recipient metadata freshly
+	// read during this invocation's authoritative permission check. Router uses
+	// it only on the initial route attempt when ChannelID matches the canonical
+	// route target; route retries always reread fresh authority.
+	ChannelMetadata AuthoritativeChannelMetadata
 	// AppendAdmission is trusted origin-only permission, never wire metadata.
 	// Router invokes it before every local/remote submission, including retries,
 	// then strips it before handing off accepted work. Failure forbids submission.

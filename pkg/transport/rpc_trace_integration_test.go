@@ -541,9 +541,16 @@ type delayedWriteReturn struct {
 }
 
 func (c *delayedWriteReturn) Write(p []byte) (int, error) {
-	if len(p) == 24 && binary.BigEndian.Uint16(p[6:8]) == 1 && (FrameKind(p[4]) == FrameKindRPCRequest || FrameKind(p[4]) == FrameKindRPCBudgetRequest) {
-		c.remaining = int(binary.BigEndian.Uint32(p[16:20]))
-		return c.Conn.Write(p)
+	if len(p) >= 24 && binary.BigEndian.Uint16(p[6:8]) == 1 && (FrameKind(p[4]) == FrameKindRPCRequest || FrameKind(p[4]) == FrameKindRPCBudgetRequest) {
+		bodyLen := int(binary.BigEndian.Uint32(p[16:20]))
+		n, err := c.Conn.Write(p)
+		if err == nil && n >= 24+bodyLen {
+			c.once.Do(func() { close(c.blocked) })
+			<-c.gate
+		} else if err == nil {
+			c.remaining = 24 + bodyLen - n
+		}
+		return n, err
 	}
 	n, err := c.Conn.Write(p)
 	if c.remaining > 0 {

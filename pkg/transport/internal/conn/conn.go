@@ -2,6 +2,7 @@
 package conn
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -138,6 +139,7 @@ type Conn struct {
 	nextRequestID atomic.Uint64
 	readHeader    [wire.HeaderSize]byte
 	writeHeaders  [][wire.HeaderSize]byte
+	writeFlatBuf  []byte
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -442,10 +444,16 @@ func (c *Conn) WaitContext(ctx context.Context) error {
 	return nil
 }
 
+// connReadBufferBytes sizes the per-connection read buffer so ReadFrameInto
+// consumes frame headers, small bodies, and pipelined bursts from a single
+// underlying socket Read without double-copying frames larger than 64 KiB.
+const connReadBufferBytes = 64 * 1024
+
 func (c *Conn) readLoop() {
 	defer close(c.readDone)
+	reader := bufio.NewReaderSize(c.raw, connReadBufferBytes)
 	for {
-		frame, err := wire.ReadFrameInto(c.raw, &c.readHeader, c.cfg.Limits.MaxFrameBodyBytes)
+		frame, err := wire.ReadFrameInto(reader, &c.readHeader, c.cfg.Limits.MaxFrameBodyBytes)
 		if err != nil {
 			c.shutdown(err)
 			return
@@ -582,7 +590,7 @@ func (c *Conn) writeOutboundBatch(items []sched.TypedItem[Outbound], outbounds [
 		if writeFramesInto != nil {
 			err = writeFramesInto(c.raw, buffers, frames, c.cfg.Limits.MaxFrameBodyBytes)
 		} else {
-			err = wire.WriteFramesWithScratch(c.raw, buffers, &c.writeHeaders, frames, c.cfg.Limits.MaxFrameBodyBytes)
+			err = wire.WriteFramesWithScratchAndBuffer(c.raw, buffers, &c.writeHeaders, &c.writeFlatBuf, frames, c.cfg.Limits.MaxFrameBodyBytes)
 		}
 		if err != nil {
 			finishOutbounds(outbounds, err)

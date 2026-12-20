@@ -70,6 +70,7 @@ type sendBatchPermissionOutcome struct {
 	err                    error
 	personDirectoryFactVal PersonDirectoryChannelFact
 	hasPersonDirectoryFact bool
+	channelMetadata        AuthoritativeChannelMetadata
 }
 
 type sendBatchPermissionDeadlineCohort struct {
@@ -253,6 +254,11 @@ func (a *App) sendBatchEach(items []SendBatchItem, emit func(int, SendBatchItemR
 			// Permission normalization currently changes only ChannelID. Preserve
 			// each item's payload, identity, deadline, and hook metadata.
 			item.Command.ChannelID = outcome.channelID
+			if outcome.channelMetadata.Valid && outcome.channelMetadata.ChannelID.ID == item.Command.ChannelID && outcome.channelMetadata.ChannelID.Type == item.Command.ChannelType {
+				item.ChannelMetadata = outcome.channelMetadata
+			} else {
+				item.ChannelMetadata = AuthoritativeChannelMetadata{}
+			}
 			prepared[i] = item
 			contexts[i] = itemCtx
 			allowedItems[i] = true
@@ -486,6 +492,11 @@ func (a *App) SendOne(item SendBatchItem) (SendBatchItemResult, error) {
 		return SendBatchItemResult{Result: SendResult{Reason: reason}, Err: err}, invariantErr
 	}
 	item.Command = cmd
+	if outcome.channelMetadata.Valid && outcome.channelMetadata.ChannelID.ID == cmd.ChannelID && outcome.channelMetadata.ChannelID.Type == cmd.ChannelType && !cmd.RequestScoped && len(cmd.MessageScopedUIDs) == 0 {
+		item.ChannelMetadata = outcome.channelMetadata
+	} else {
+		item.ChannelMetadata = AuthoritativeChannelMetadata{}
+	}
 	preAppendDuration := time.Since(preAppendStartedAt)
 	a.observeSendBatchStage(sendBatchStagePreAppend, sendBatchStageResultOK, 1, preAppendDuration)
 	recordPreparationAttempt(ctx, sendtrace.StageMessagePreAppend, preAppendStartedAt, preAppendDuration, sendBatchStageResultOK)
@@ -792,6 +803,9 @@ func (a *App) submitSendBatchLane(
 			continue
 		}
 		item.Command = cmd
+		if item.ChannelMetadata.Valid && (item.ChannelMetadata.ChannelID.ID != cmd.ChannelID || item.ChannelMetadata.ChannelID.Type != cmd.ChannelType || cmd.RequestScoped || len(cmd.MessageScopedUIDs) > 0) {
+			item.ChannelMetadata = AuthoritativeChannelMetadata{}
+		}
 		allowed = append(allowed, item)
 		allowedIndexes = append(allowedIndexes, i)
 	}
