@@ -134,6 +134,8 @@ func (n *Node) IsLocal(nodeID multiraft.NodeID) bool {
 }
 
 // PeersForSlot returns desired Slot replica peers from the foreground router.
+// Callers must treat the returned slice as read-only; full-slice capacity
+// isolation prevents append from mutating cached backing memory.
 func (n *Node) PeersForSlot(slotID multiraft.SlotID) []multiraft.NodeID {
 	if n == nil || n.router == nil {
 		return nil
@@ -142,12 +144,37 @@ func (n *Node) PeersForSlot(slotID multiraft.SlotID) []multiraft.NodeID {
 	if table == nil {
 		return nil
 	}
-	peers := table.SlotPeers[uint32(slotID)]
-	out := make([]multiraft.NodeID, 0, len(peers))
-	for _, peer := range peers {
-		out = append(out, multiraft.NodeID(peer))
+	view := n.slotPeersCache.Load()
+	if view == nil || view.table != table {
+		view = buildSlotPeersReadView(table)
+		n.slotPeersCache.Store(view)
 	}
-	return out
+	return view.peers[uint32(slotID)]
+}
+
+func buildSlotPeersReadView(table *routing.Table) *slotPeersReadView {
+	total := 0
+	for _, peers := range table.SlotPeers {
+		total += len(peers)
+	}
+	peersMap := make(map[uint32][]multiraft.NodeID, len(table.SlotPeers))
+	var backing []multiraft.NodeID
+	if total > 0 {
+		backing = make([]multiraft.NodeID, total)
+	}
+	off := 0
+	for slotID, peers := range table.SlotPeers {
+		if len(peers) == 0 {
+			continue
+		}
+		dst := backing[off : off+len(peers) : off+len(peers)]
+		for i, peer := range peers {
+			dst[i] = multiraft.NodeID(peer)
+		}
+		peersMap[slotID] = dst
+		off += len(peers)
+	}
+	return &slotPeersReadView{table: table, peers: peersMap}
 }
 
 // RPCService invokes a node-scoped RPC service; slotID is retained for legacy proxy compatibility.

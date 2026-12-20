@@ -177,6 +177,102 @@ func TestOfflineScratchReuseOptContract(t *testing.T) {
 			t.Fatalf("retaining observer batches aliased: b0=%v b1=%v", obs.batches[0], obs.batches[1])
 		}
 	})
+
+	t.Run("large_group_transition_avoids_progressive_slice_doubling", func(t *testing.T) {
+		makeMultiTargetPlan := func(msgID uint64, targets, perTarget int) onlinedelivery.RecipientDeliveryPlan {
+			batches := make([]onlinedelivery.RecipientTargetBatch, targets)
+			for i := 0; i < targets; i++ {
+				recs := make([]channelappendcontract.Recipient, perTarget)
+				for j := 0; j < perTarget; j++ {
+					recs[j] = channelappendcontract.Recipient{UID: fmt.Sprintf("g-%d-%d", i, j)}
+				}
+				batches[i] = onlinedelivery.RecipientTargetBatch{
+					Target:     authority.Target{HashSlot: uint16(i), SlotID: 1, LeaderNodeID: 1, LeaderTerm: 1},
+					Recipients: recs,
+				}
+			}
+			return onlinedelivery.RecipientDeliveryPlan{
+				Mode: onlinedelivery.ModeDurable,
+				Event: channelappendcontract.CommittedEnvelope{
+					MessageID:   msgID,
+					MessageSeq:  msgID,
+					ChannelID:   "group-512",
+					ChannelType: 2,
+					FromUID:     "sender-1",
+				},
+				Targets: batches,
+			}
+		}
+
+		obs := &optContractNonRetainingOfflineObserver{clones: true}
+		rt := NewRuntime(RuntimeOptions{
+			LocalNodeID:               1,
+			Presence:                  optContractEmptyPresenceResolver{},
+			OfflineRecipientsObserver: obs,
+		})
+		// First warm scratch with a small 2-member chat (cap=2), then transition
+		// to a 512-member group split across 64 hash-slot targets.
+		smallPlan := makePlan(1, "small-a", "small-b")
+		largePlan := makeMultiTargetPlan(2, 64, 8) // 512 offline recipients
+		if err := rt.processPlan(context.Background(), smallPlan); err != nil {
+			t.Fatal(err)
+		}
+		if !raceEnabled {
+			// Measure exact small (cap=2) -> 512 transition on every iteration by
+			// resetting only planScratch.offlineUIDs back to a small 2-cap slice
+			// while keeping results pre-sized at 64.
+			// Before optimization: 8 progressive doublings (2->4->8->16->32->64->128->256->512).
+			// After optimization: 1 allocation for the 512-element slice + 1 for the test's seed = <= 2.
+			if err := rt.processPlan(context.Background(), largePlan); err != nil {
+				t.Fatal(err)
+			}
+			smallBuf := make([]string, 0, 2)
+			transAllocs := testing.AllocsPerRun(50, func() {
+				rt.planScratchMu.Lock()
+				rt.planScratchFree[0].offlineUIDs = smallBuf
+				rt.planScratchMu.Unlock()
+				if err := rt.processPlan(context.Background(), largePlan); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if transAllocs > 1 {
+				t.Fatalf("small(cap=2)->512 transition allocs = %.1f, want <= 1 (no progressive slice doubling)", transAllocs)
+			}
+			// Steady-state 512-member plan reuses the warmed scratch with 0 allocs.
+			steadyAllocs := testing.AllocsPerRun(50, func() {
+				if err := rt.processPlan(context.Background(), largePlan); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if steadyAllocs != 0 {
+				t.Fatalf("steady 512-member offline plan allocs = %.1f, want 0", steadyAllocs)
+			}
+		}
+
+		// Retaining observer with a single-target 256-recipient offline batch
+		// allocates once (exact target size, not 64->128->256).
+		singleBig := makeMultiTargetPlan(3, 1, 256)
+		retObs := &optContractNonRetainingOfflineObserver{clones: false}
+		retRT := NewRuntime(RuntimeOptions{
+			LocalNodeID:               1,
+			Presence:                  optContractEmptyPresenceResolver{},
+			OfflineRecipientsObserver: retObs,
+		})
+		if err := retRT.processPlan(context.Background(), singleBig); err != nil {
+			t.Fatal(err)
+		}
+		if !raceEnabled {
+			retAllocs := testing.AllocsPerRun(50, func() {
+				if err := retRT.processPlan(context.Background(), singleBig); err != nil {
+					t.Fatal(err)
+				}
+			})
+			// Only 1 allocation per run for the independent non-aliased offline slice.
+			if retAllocs > 1 {
+				t.Fatalf("retaining observer 256-offline single-target allocs = %.1f, want <= 1", retAllocs)
+			}
+		}
+	})
 }
 
 func BenchmarkProcessPlanOfflineRecipients(b *testing.B) {

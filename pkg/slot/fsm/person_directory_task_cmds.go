@@ -6,10 +6,43 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"sync"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	runtimechannelid "github.com/WuKongIM/WuKongIM/pkg/protocol/channelid"
 )
+
+const maxPooledCanonicalBatchScratchBytes = 64 << 10
+
+type canonicalBatchScratch struct {
+	buf []byte
+}
+
+var canonicalBatchScratchPool = sync.Pool{
+	New: func() any { return &canonicalBatchScratch{} },
+}
+
+func borrowCanonicalBatchScratch(size int) *canonicalBatchScratch {
+	sc := canonicalBatchScratchPool.Get().(*canonicalBatchScratch)
+	if cap(sc.buf) < size {
+		sc.buf = make([]byte, 0, size)
+	} else {
+		sc.buf = sc.buf[:0]
+	}
+	return sc
+}
+
+func releaseCanonicalBatchScratch(sc *canonicalBatchScratch) {
+	if sc == nil {
+		return
+	}
+	if cap(sc.buf) > maxPooledCanonicalBatchScratchBytes {
+		sc.buf = nil
+	} else {
+		sc.buf = sc.buf[:0]
+	}
+	canonicalBatchScratchPool.Put(sc)
+}
 
 const (
 	// MaxPersonDirectoryBatchItems bounds one multi-hash-slot directory command.
@@ -232,6 +265,28 @@ func (c *completePersonDirectoryTaskBatchCmd) applyHashSlots(uint16) []uint16 {
 	return hashSlots
 }
 
+func encodedAdmitPersonDirectoryTaskBatchBodySize(canonical []PersonDirectoryAdmissionBatchItem) int {
+	total := 0
+	for i := range canonical {
+		entrySize := personDirectoryAdmissionPrefix + encodedNormalizedUpsertChannelRuntimeMetaCommandSize(canonical[i].RuntimeMeta)
+		total += tlvOverhead + entrySize
+	}
+	return total
+}
+
+func appendAdmitPersonDirectoryTaskBatchBody(dst []byte, canonical []PersonDirectoryAdmissionBatchItem) []byte {
+	for i := range canonical {
+		item := &canonical[i]
+		entrySize := personDirectoryAdmissionPrefix + encodedNormalizedUpsertChannelRuntimeMetaCommandSize(item.RuntimeMeta)
+		dst = appendTLVHeader(dst, tagPersonDirectoryTaskBatchEntry, entrySize)
+		dst = binary.BigEndian.AppendUint16(dst, item.HashSlot)
+		dst = binary.BigEndian.AppendUint64(dst, item.Task.CommittedTail)
+		dst = binary.BigEndian.AppendUint64(dst, uint64(item.Task.CreatedAt))
+		dst = appendNormalizedUpsertChannelRuntimeMetaCommand(dst, item.RuntimeMeta)
+	}
+	return dst
+}
+
 // EncodeAdmitPersonDirectoryTaskBatchCommandChecked encodes source-Slot task
 // admission together with create-only Channel runtime metadata.
 func EncodeAdmitPersonDirectoryTaskBatchCommandChecked(items []PersonDirectoryAdmissionBatchItem) ([]byte, error) {
@@ -239,20 +294,33 @@ func EncodeAdmitPersonDirectoryTaskBatchCommandChecked(items []PersonDirectoryAd
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 0, headerSize+len(canonical)*192)
-	buf = append(buf, commandVersion, cmdTypeAdmitPersonDirectoryTaskBatch)
-	for _, item := range canonical {
-		entry := make([]byte, personDirectoryAdmissionPrefix)
-		binary.BigEndian.PutUint16(entry[:2], item.HashSlot)
-		binary.BigEndian.PutUint64(entry[2:10], item.Task.CommittedTail)
-		binary.BigEndian.PutUint64(entry[10:18], uint64(item.Task.CreatedAt))
-		entry = append(entry, EncodeUpsertChannelRuntimeMetaCommand(item.RuntimeMeta)...)
-		buf = appendBytesTLVField(buf, tagPersonDirectoryTaskBatchEntry, entry)
-	}
-	if len(buf) > maxPreparePersonDirectoryBatchBytes {
+	total := headerSize + encodedAdmitPersonDirectoryTaskBatchBodySize(canonical)
+	if total > maxPreparePersonDirectoryBatchBytes {
 		return nil, metadb.ErrInvalidArgument
 	}
-	return buf, nil
+	buf := make([]byte, 0, total)
+	buf = append(buf, commandVersion, cmdTypeAdmitPersonDirectoryTaskBatch)
+	return appendAdmitPersonDirectoryTaskBatchBody(buf, canonical), nil
+}
+
+func encodedUserChannelMembershipBatchBodySize(canonical []UserChannelMembershipBatchItem) int {
+	total := 0
+	for i := range canonical {
+		entrySize := 2 + encodedUserChannelMembershipEntrySize(canonical[i].Membership, true)
+		total += tlvOverhead + entrySize
+	}
+	return total
+}
+
+func appendUserChannelMembershipBatchBody(dst []byte, canonical []UserChannelMembershipBatchItem) []byte {
+	for i := range canonical {
+		item := &canonical[i]
+		entrySize := 2 + encodedUserChannelMembershipEntrySize(item.Membership, true)
+		dst = appendTLVHeader(dst, tagPersonDirectoryTaskBatchEntry, entrySize)
+		dst = binary.BigEndian.AppendUint16(dst, item.HashSlot)
+		dst = appendUserChannelMembershipEntry(dst, item.Membership, true)
+	}
+	return dst
 }
 
 // EncodeEnsureUserChannelMembershipBatchCommandChecked encodes bounded
@@ -262,18 +330,13 @@ func EncodeEnsureUserChannelMembershipBatchCommandChecked(items []UserChannelMem
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 0, headerSize+len(canonical)*128)
-	buf = append(buf, commandVersion, cmdTypeEnsureUserChannelMembershipBatch)
-	for _, item := range canonical {
-		entry := make([]byte, 2)
-		binary.BigEndian.PutUint16(entry, item.HashSlot)
-		entry = append(entry, encodeUserChannelMembershipEntry(item.Membership, true)...)
-		buf = appendBytesTLVField(buf, tagPersonDirectoryTaskBatchEntry, entry)
-	}
-	if len(buf) > maxPersonDirectoryBatchBytes {
+	total := headerSize + encodedUserChannelMembershipBatchBodySize(canonical)
+	if total > maxPersonDirectoryBatchBytes {
 		return nil, metadb.ErrInvalidArgument
 	}
-	return buf, nil
+	buf := make([]byte, 0, total)
+	buf = append(buf, commandVersion, cmdTypeEnsureUserChannelMembershipBatch)
+	return appendUserChannelMembershipBatchBody(buf, canonical), nil
 }
 
 // EncodeCompletePersonDirectoryTaskBatchCommandChecked encodes atomic source
@@ -283,18 +346,23 @@ func EncodeCompletePersonDirectoryTaskBatchCommandChecked(items []PersonDirector
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 0, headerSize+len(canonical)*64)
-	buf = append(buf, commandVersion, cmdTypeCompletePersonDirectoryTaskBatch)
-	for _, item := range canonical {
-		entry := make([]byte, 10)
-		binary.BigEndian.PutUint16(entry, item.HashSlot)
-		binary.BigEndian.PutUint64(entry[2:10], item.Generation)
-		channel := encodeChannelCommand(cmdTypeCompletePersonDirectoryTaskBatch, metadb.Channel{ChannelID: item.ChannelID, ChannelType: item.ChannelType})
-		entry = append(entry, channel[headerSize:]...)
-		buf = appendBytesTLVField(buf, tagPersonDirectoryTaskBatchEntry, entry)
+	total := headerSize
+	for i := range canonical {
+		entrySize := 10 + encodedChannelCommandBodySize(canonical[i].ChannelID)
+		total += tlvOverhead + entrySize
 	}
-	if len(buf) > maxPersonDirectoryBatchBytes {
+	if total > maxPersonDirectoryBatchBytes {
 		return nil, metadb.ErrInvalidArgument
+	}
+	buf := make([]byte, 0, total)
+	buf = append(buf, commandVersion, cmdTypeCompletePersonDirectoryTaskBatch)
+	for i := range canonical {
+		item := &canonical[i]
+		entrySize := 10 + encodedChannelCommandBodySize(item.ChannelID)
+		buf = appendTLVHeader(buf, tagPersonDirectoryTaskBatchEntry, entrySize)
+		buf = binary.BigEndian.AppendUint16(buf, item.HashSlot)
+		buf = binary.BigEndian.AppendUint64(buf, item.Generation)
+		buf = appendChannelCommandBody(buf, metadb.Channel{ChannelID: item.ChannelID, ChannelType: item.ChannelType})
 	}
 	return buf, nil
 }
@@ -316,31 +384,33 @@ func decodeAdmitPersonDirectoryTaskBatch(data []byte) (command, error) {
 		if value[personDirectoryAdmissionPrefix] != commandVersion || value[personDirectoryAdmissionPrefix+1] != cmdTypeUpsertChannelRuntimeMeta {
 			return nil, metadb.ErrInvalidArgument
 		}
-		decoded, err := decodeUpsertChannelRuntimeMeta(value[personDirectoryAdmissionPrefix+2:])
+		meta, err := decodeUpsertChannelRuntimeMetaValue(value[personDirectoryAdmissionPrefix+2:])
 		if err != nil {
 			return nil, err
 		}
-		upsert, ok := decoded.(*upsertChannelRuntimeMetaCmd)
-		if !ok {
-			return nil, metadb.ErrCorruptValue
-		}
 		items = append(items, PersonDirectoryAdmissionBatchItem{
 			HashSlot: binary.BigEndian.Uint16(value[:2]),
-			Task: metadb.PersonDirectoryTask{ChannelID: upsert.meta.ChannelID, ChannelType: upsert.meta.ChannelType,
+			Task: metadb.PersonDirectoryTask{ChannelID: meta.ChannelID, ChannelType: meta.ChannelType,
 				CommittedTail: binary.BigEndian.Uint64(value[2:10]), CreatedAt: int64(binary.BigEndian.Uint64(value[10:18]))},
-			RuntimeMeta: upsert.meta,
+			RuntimeMeta: meta,
 		})
 	}
-	canonical, err := canonicalAdmissionBatch(items)
+	canonical, err := canonicalizeAdmissionBatchInPlace(items)
 	if err != nil {
 		return nil, err
 	}
-	reencoded, err := EncodeAdmitPersonDirectoryTaskBatchCommandChecked(canonical)
-	if err != nil {
-		return nil, err
+	bodySize := encodedAdmitPersonDirectoryTaskBatchBodySize(canonical)
+	if headerSize+bodySize > maxPreparePersonDirectoryBatchBytes {
+		return nil, metadb.ErrInvalidArgument
 	}
-	original := append([]byte{commandVersion, cmdTypeAdmitPersonDirectoryTaskBatch}, data...)
-	if !bytes.Equal(original, reencoded) {
+	if bodySize != len(data) {
+		return nil, fmt.Errorf("%w: non-canonical person directory admission batch", metadb.ErrCorruptValue)
+	}
+	sc := borrowCanonicalBatchScratch(bodySize)
+	sc.buf = appendAdmitPersonDirectoryTaskBatchBody(sc.buf[:0], canonical)
+	equal := bytes.Equal(data, sc.buf)
+	releaseCanonicalBatchScratch(sc)
+	if !equal {
 		return nil, fmt.Errorf("%w: non-canonical person directory admission batch", metadb.ErrCorruptValue)
 	}
 	return &admitPersonDirectoryTaskBatchCmd{items: canonical}, nil
@@ -419,6 +489,13 @@ func canonicalAdmissionBatch(items []PersonDirectoryAdmissionBatchItem) ([]Perso
 		return nil, metadb.ErrInvalidArgument
 	}
 	canonical := append([]PersonDirectoryAdmissionBatchItem(nil), items...)
+	return canonicalizeAdmissionBatchInPlace(canonical)
+}
+
+func canonicalizeAdmissionBatchInPlace(canonical []PersonDirectoryAdmissionBatchItem) ([]PersonDirectoryAdmissionBatchItem, error) {
+	if len(canonical) == 0 || len(canonical) > MaxPersonDirectoryBatchItems {
+		return nil, metadb.ErrInvalidArgument
+	}
 	for i := range canonical {
 		item := &canonical[i]
 		item.RuntimeMeta = metadb.NormalizeReadOnlyChannelRuntimeMeta(item.RuntimeMeta)
@@ -548,6 +625,13 @@ func canonicalMembershipBatch(items []UserChannelMembershipBatchItem) ([]UserCha
 		return nil, metadb.ErrInvalidArgument
 	}
 	canonical := append([]UserChannelMembershipBatchItem(nil), items...)
+	return canonicalizeMembershipBatchInPlace(canonical)
+}
+
+func canonicalizeMembershipBatchInPlace(canonical []UserChannelMembershipBatchItem) ([]UserChannelMembershipBatchItem, error) {
+	if len(canonical) == 0 || len(canonical) > MaxPersonDirectoryBatchItems {
+		return nil, metadb.ErrInvalidArgument
+	}
 	for _, item := range canonical {
 		if item.Membership.UID == "" || item.Membership.ChannelID == "" || item.Membership.ChannelType <= 0 {
 			return nil, metadb.ErrInvalidArgument

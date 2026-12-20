@@ -105,6 +105,15 @@ func (n *Node) IsLocalLeaderHashSlot(ctx context.Context, hashSlot metadb.HashSl
 
 // ListPersonDirectoryTaskPage reads one locally led source hash-slot page.
 func (n *Node) ListPersonDirectoryTaskPage(ctx context.Context, hashSlot metadb.HashSlot, after metadb.PersonDirectoryTaskCursor, limit int) ([]metadb.PersonDirectoryTask, metadb.PersonDirectoryTaskCursor, bool, error) {
+	return n.ScanPersonDirectoryTaskPageInto(ctx, hashSlot, after, limit, nil)
+}
+
+// ScanPersonDirectoryTaskPageInto reads one locally led source hash-slot page
+// into dst[:0] so single-owner scanners can reuse a scratch buffer across hash
+// slots. Named distinctly from TaskSource.ListPersonDirectoryTaskPageInto so
+// external decorators embedding *Node and overriding ListPersonDirectoryTaskPage
+// never accidentally bypass their override.
+func (n *Node) ScanPersonDirectoryTaskPageInto(ctx context.Context, hashSlot metadb.HashSlot, after metadb.PersonDirectoryTaskCursor, limit int, dst []metadb.PersonDirectoryTask) ([]metadb.PersonDirectoryTask, metadb.PersonDirectoryTaskCursor, bool, error) {
 	if err := ctxErr(ctx); err != nil {
 		return nil, metadb.PersonDirectoryTaskCursor{}, false, err
 	}
@@ -121,7 +130,7 @@ func (n *Node) ListPersonDirectoryTaskPage(ctx context.Context, hashSlot metadb.
 	if !n.defaultSlotProposer.IsLocalLeader(route.SlotID) {
 		return nil, metadb.PersonDirectoryTaskCursor{}, false, ErrNotLeader
 	}
-	return n.defaultSlotMetaDB.ForHashSlot(uint16(hashSlot)).ListPersonDirectoryTaskPage(ctx, after, limit)
+	return n.defaultSlotMetaDB.ForHashSlot(uint16(hashSlot)).ListPersonDirectoryTaskPageInto(ctx, after, limit, dst)
 }
 
 // ValidatePersonDirectoryTasks rechecks exact source generations immediately

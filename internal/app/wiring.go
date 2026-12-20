@@ -328,6 +328,9 @@ func (a *App) wirePersonDirectoryProjector() error {
 	if !sourceOK || !membershipsOK {
 		return fmt.Errorf("internal/app: incomplete person-directory cluster ports")
 	}
+	if node, ok := a.cluster.(*cluster.Node); ok {
+		source = clusterinfra.NewBufferedPersonDirectoryTaskSource(node)
+	}
 	projector, err := persondirectory.New(persondirectory.Options{
 		Source:      source,
 		Memberships: clusterinfra.NewPersonDirectoryMembershipWriter(memberships),

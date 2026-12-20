@@ -868,6 +868,7 @@ func (t Table[R]) scanPrimaryInto(ctx context.Context, s *Shard, prefix KeyParts
 		scanErr = closeErr
 	}
 	if scanErr != nil {
+		clear(rows)
 		return nil, nil, false, scanErr
 	}
 	if !done {

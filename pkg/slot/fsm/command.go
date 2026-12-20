@@ -777,10 +777,23 @@ func EncodePatchChannelBusinessFlagsCommand(channelID string, channelType int64,
 	return raw
 }
 
+func encodedChannelCommandBodySize(channelID string) int {
+	return tlvOverhead + len(channelID) + 7*(tlvOverhead+8)
+}
+
+func appendChannelCommandBody(dst []byte, ch metadb.Channel) []byte {
+	dst = appendStringTLVField(dst, tagChannelID, ch.ChannelID)
+	dst = appendInt64TLVField(dst, tagChannelType, ch.ChannelType)
+	dst = appendInt64TLVField(dst, tagChannelBan, ch.Ban)
+	dst = appendInt64TLVField(dst, tagChannelDisband, ch.Disband)
+	dst = appendInt64TLVField(dst, tagChannelSendBan, ch.SendBan)
+	dst = appendInt64TLVField(dst, tagChannelAllowStranger, ch.AllowStranger)
+	dst = appendInt64TLVField(dst, tagChannelLarge, ch.Large)
+	return appendInt64TLVField(dst, tagChannelSendBanVersion, int64(ch.SendBanVersion))
+}
+
 func encodeChannelCommand(commandType uint8, ch metadb.Channel) []byte {
-	idLen := len(ch.ChannelID)
-	// header + 1 string field + 7 numeric fields
-	size := headerSize + tlvOverhead + idLen + 7*(tlvOverhead+8)
+	size := headerSize + encodedChannelCommandBodySize(ch.ChannelID)
 
 	buf := make([]byte, size)
 	off := 0
@@ -816,50 +829,45 @@ func EncodeDeleteChannelCommand(channelID string, channelType int64) []byte {
 	return appendUint64TLVField(buf, tagChannelSendBanVersion, 0)
 }
 
+func encodedNormalizedUpsertChannelRuntimeMetaCommandSize(meta metadb.ChannelRuntimeMeta) int {
+	// header + 14 fixed 8-byte fields + ChannelID + Replicas + ISR (+ optional WriteFenceToken)
+	size := headerSize + 14*(tlvOverhead+8) + 3*tlvOverhead +
+		len(meta.ChannelID) + 8*len(meta.Replicas) + 8*len(meta.ISR)
+	if meta.WriteFenceToken != "" {
+		size += tlvOverhead + len(meta.WriteFenceToken)
+	}
+	return size
+}
+
+func appendNormalizedUpsertChannelRuntimeMetaCommand(dst []byte, meta metadb.ChannelRuntimeMeta) []byte {
+	dst = append(dst, commandVersion, cmdTypeUpsertChannelRuntimeMeta)
+	dst = appendStringTLVField(dst, tagRuntimeMetaChannelID, meta.ChannelID)
+	dst = appendInt64TLVField(dst, tagRuntimeMetaChannelType, meta.ChannelType)
+	dst = appendUint64TLVField(dst, tagRuntimeMetaChannelEpoch, meta.ChannelEpoch)
+	dst = appendUint64TLVField(dst, tagRuntimeMetaLeaderEpoch, meta.LeaderEpoch)
+	dst = appendUint64SliceTLVField(dst, tagRuntimeMetaReplicas, meta.Replicas)
+	dst = appendUint64SliceTLVField(dst, tagRuntimeMetaISR, meta.ISR)
+	dst = appendUint64TLVField(dst, tagRuntimeMetaLeader, meta.Leader)
+	dst = appendInt64TLVField(dst, tagRuntimeMetaMinISR, meta.MinISR)
+	dst = appendUint64TLVField(dst, tagRuntimeMetaStatus, uint64(meta.Status))
+	dst = appendUint64TLVField(dst, tagRuntimeMetaFeatures, meta.Features)
+	dst = appendInt64TLVField(dst, tagRuntimeMetaLeaseUntilMS, meta.LeaseUntilMS)
+	dst = appendUint64TLVField(dst, tagRuntimeMetaRetentionThroughSeq, meta.RetentionThroughSeq)
+	dst = appendInt64TLVField(dst, tagRuntimeMetaRetentionUpdatedAtMS, meta.RetentionUpdatedAtMS)
+	if meta.WriteFenceToken != "" {
+		dst = appendStringTLVField(dst, tagRuntimeMetaWriteFenceToken, meta.WriteFenceToken)
+	}
+	dst = appendUint64TLVField(dst, tagRuntimeMetaWriteFenceVersion, meta.WriteFenceVersion)
+	dst = appendUint64TLVField(dst, tagRuntimeMetaWriteFenceReason, uint64(meta.WriteFenceReason))
+	dst = appendInt64TLVField(dst, tagRuntimeMetaWriteFenceUntilMS, meta.WriteFenceUntilMS)
+	return appendUint64TLVField(dst, tagRuntimeMetaRouteGeneration, meta.RouteGeneration)
+}
+
 // EncodeUpsertChannelRuntimeMetaCommand encodes channel runtime metadata into a binary command.
 func EncodeUpsertChannelRuntimeMetaCommand(meta metadb.ChannelRuntimeMeta) []byte {
 	meta = metadb.NormalizeReadOnlyChannelRuntimeMeta(meta)
-
-	var (
-		repStack [64]byte
-		isrStack [64]byte
-		repBytes []byte
-		isrBytes []byte
-	)
-	if len(meta.Replicas) <= 8 {
-		repBytes = putUint64Slice(repStack[:0], meta.Replicas)
-	} else {
-		repBytes = encodeUint64Slice(meta.Replicas)
-	}
-	if len(meta.ISR) <= 8 {
-		isrBytes = putUint64Slice(isrStack[:0], meta.ISR)
-	} else {
-		isrBytes = encodeUint64Slice(meta.ISR)
-	}
-	initCap := headerSize + 216 + len(meta.ChannelID) + len(meta.WriteFenceToken) + len(repBytes) + len(isrBytes)
-	buf := make([]byte, 0, initCap)
-	buf = append(buf, commandVersion, cmdTypeUpsertChannelRuntimeMeta)
-	buf = appendStringTLVField(buf, tagRuntimeMetaChannelID, meta.ChannelID)
-	buf = appendInt64TLVField(buf, tagRuntimeMetaChannelType, meta.ChannelType)
-	buf = appendUint64TLVField(buf, tagRuntimeMetaChannelEpoch, meta.ChannelEpoch)
-	buf = appendUint64TLVField(buf, tagRuntimeMetaLeaderEpoch, meta.LeaderEpoch)
-	buf = appendBytesTLVField(buf, tagRuntimeMetaReplicas, repBytes)
-	buf = appendBytesTLVField(buf, tagRuntimeMetaISR, isrBytes)
-	buf = appendUint64TLVField(buf, tagRuntimeMetaLeader, meta.Leader)
-	buf = appendInt64TLVField(buf, tagRuntimeMetaMinISR, meta.MinISR)
-	buf = appendUint64TLVField(buf, tagRuntimeMetaStatus, uint64(meta.Status))
-	buf = appendUint64TLVField(buf, tagRuntimeMetaFeatures, meta.Features)
-	buf = appendInt64TLVField(buf, tagRuntimeMetaLeaseUntilMS, meta.LeaseUntilMS)
-	buf = appendUint64TLVField(buf, tagRuntimeMetaRetentionThroughSeq, meta.RetentionThroughSeq)
-	buf = appendInt64TLVField(buf, tagRuntimeMetaRetentionUpdatedAtMS, meta.RetentionUpdatedAtMS)
-	if meta.WriteFenceToken != "" {
-		buf = appendStringTLVField(buf, tagRuntimeMetaWriteFenceToken, meta.WriteFenceToken)
-	}
-	buf = appendUint64TLVField(buf, tagRuntimeMetaWriteFenceVersion, meta.WriteFenceVersion)
-	buf = appendUint64TLVField(buf, tagRuntimeMetaWriteFenceReason, uint64(meta.WriteFenceReason))
-	buf = appendInt64TLVField(buf, tagRuntimeMetaWriteFenceUntilMS, meta.WriteFenceUntilMS)
-	buf = appendUint64TLVField(buf, tagRuntimeMetaRouteGeneration, meta.RouteGeneration)
-	return buf
+	buf := make([]byte, 0, encodedNormalizedUpsertChannelRuntimeMetaCommandSize(meta))
+	return appendNormalizedUpsertChannelRuntimeMetaCommand(buf, meta)
 }
 
 // EncodeDeleteChannelRuntimeMetaCommand encodes runtime metadata deletion into a binary command.
@@ -1110,29 +1118,44 @@ func encodeSubscribersCommand(cmdType uint8, channelID string, channelType int64
 	return buf
 }
 
-func encodeUserChannelMembershipEntry(membership metadb.UserChannelMembership, includeState bool) []byte {
-	buf := make([]byte, 0, 112)
-	buf = appendStringTLVField(buf, tagUserChannelMembershipEntryUID, membership.UID)
-	buf = appendStringTLVField(buf, tagUserChannelMembershipChannelID, membership.ChannelID)
-	buf = appendInt64TLVField(buf, tagUserChannelMembershipChannelType, membership.ChannelType)
+func encodedUserChannelMembershipEntrySize(membership metadb.UserChannelMembership, includeState bool) int {
+	size := 2*tlvOverhead + len(membership.UID) + len(membership.ChannelID) + (tlvOverhead + 8)
 	if includeState {
-		buf = appendUint64TLVField(buf, tagUserChannelMembershipJoinSeq, membership.JoinSeq)
-		buf = appendUint64TLVField(buf, tagUserChannelMembershipReadSeq, membership.ReadSeq)
-		buf = appendUint64TLVField(buf, tagUserChannelMembershipDeletedSeq, membership.DeletedToSeq)
-		buf = appendInt64TLVField(buf, tagUserChannelMembershipActivatedAt, membership.ActivatedAt)
-		if membership.Tombstone {
-			buf = appendUint64TLVField(buf, tagUserChannelMembershipTombstone, 1)
-		} else {
-			buf = appendUint64TLVField(buf, tagUserChannelMembershipTombstone, 0)
-		}
-		buf = appendInt64TLVField(buf, tagUserChannelMembershipTombstoneAt, membership.TombstoneAt)
-		buf = appendUint64TLVField(buf, tagUserChannelMembershipSourceVer, membership.SourceVersion)
-		buf = appendInt64TLVField(buf, tagUserChannelMembershipUpdatedAt, membership.UpdatedAt)
+		size += 8 * (tlvOverhead + 8)
 		if membership.ConversationHiddenThroughSeq != 0 {
-			buf = appendUint64TLVField(buf, tagUserChannelMembershipConversationHidden, membership.ConversationHiddenThroughSeq)
+			size += tlvOverhead + 8
 		}
 	}
-	return buf
+	return size
+}
+
+func appendUserChannelMembershipEntry(dst []byte, membership metadb.UserChannelMembership, includeState bool) []byte {
+	dst = appendStringTLVField(dst, tagUserChannelMembershipEntryUID, membership.UID)
+	dst = appendStringTLVField(dst, tagUserChannelMembershipChannelID, membership.ChannelID)
+	dst = appendInt64TLVField(dst, tagUserChannelMembershipChannelType, membership.ChannelType)
+	if includeState {
+		dst = appendUint64TLVField(dst, tagUserChannelMembershipJoinSeq, membership.JoinSeq)
+		dst = appendUint64TLVField(dst, tagUserChannelMembershipReadSeq, membership.ReadSeq)
+		dst = appendUint64TLVField(dst, tagUserChannelMembershipDeletedSeq, membership.DeletedToSeq)
+		dst = appendInt64TLVField(dst, tagUserChannelMembershipActivatedAt, membership.ActivatedAt)
+		if membership.Tombstone {
+			dst = appendUint64TLVField(dst, tagUserChannelMembershipTombstone, 1)
+		} else {
+			dst = appendUint64TLVField(dst, tagUserChannelMembershipTombstone, 0)
+		}
+		dst = appendInt64TLVField(dst, tagUserChannelMembershipTombstoneAt, membership.TombstoneAt)
+		dst = appendUint64TLVField(dst, tagUserChannelMembershipSourceVer, membership.SourceVersion)
+		dst = appendInt64TLVField(dst, tagUserChannelMembershipUpdatedAt, membership.UpdatedAt)
+		if membership.ConversationHiddenThroughSeq != 0 {
+			dst = appendUint64TLVField(dst, tagUserChannelMembershipConversationHidden, membership.ConversationHiddenThroughSeq)
+		}
+	}
+	return dst
+}
+
+func encodeUserChannelMembershipEntry(membership metadb.UserChannelMembership, includeState bool) []byte {
+	buf := make([]byte, 0, encodedUserChannelMembershipEntrySize(membership, includeState))
+	return appendUserChannelMembershipEntry(buf, membership, includeState)
 }
 
 func userChannelMembershipUIDs(memberships []metadb.UserChannelMembership) []string {
@@ -1812,6 +1835,17 @@ func decodeDeleteChannel(data []byte) (command, error) {
 }
 
 func decodeUpsertChannelRuntimeMeta(data []byte) (command, error) {
+	meta, err := decodeUpsertChannelRuntimeMetaValue(data)
+	if err != nil {
+		return nil, err
+	}
+	return &upsertChannelRuntimeMetaCmd{meta: meta}, nil
+}
+
+// decodeUpsertChannelRuntimeMetaValue decodes runtime metadata by value and
+// packs Replicas and ISR into one full-slice-isolated uint64 allocation so
+// batch decoders avoid per-item command boxing and duplicate slice allocations.
+func decodeUpsertChannelRuntimeMetaValue(data []byte) (metadb.ChannelRuntimeMeta, error) {
 	var meta metadb.ChannelRuntimeMeta
 	var (
 		haveChannelID    bool
@@ -1825,12 +1859,14 @@ func decodeUpsertChannelRuntimeMeta(data []byte) (command, error) {
 		haveStatus       bool
 		haveFeatures     bool
 		haveLeaseUntilMS bool
+		repRaw           []byte
+		isrRaw           []byte
 	)
 	off := 0
 	for off < len(data) {
 		tag, value, n, err := readTLV(data[off:])
 		if err != nil {
-			return nil, err
+			return metadb.ChannelRuntimeMeta{}, err
 		}
 		off += n
 
@@ -1840,102 +1876,102 @@ func decodeUpsertChannelRuntimeMeta(data []byte) (command, error) {
 			haveChannelID = true
 		case tagRuntimeMetaChannelType:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime ChannelType length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime ChannelType length", metadb.ErrCorruptValue)
 			}
 			meta.ChannelType = int64(binary.BigEndian.Uint64(value))
 			haveChannelType = true
 		case tagRuntimeMetaChannelEpoch:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime ChannelEpoch length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime ChannelEpoch length", metadb.ErrCorruptValue)
 			}
 			meta.ChannelEpoch = binary.BigEndian.Uint64(value)
 			haveChannelEpoch = true
 		case tagRuntimeMetaLeaderEpoch:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime LeaderEpoch length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime LeaderEpoch length", metadb.ErrCorruptValue)
 			}
 			meta.LeaderEpoch = binary.BigEndian.Uint64(value)
 			haveLeaderEpoch = true
 		case tagRuntimeMetaReplicas:
-			meta.Replicas, err = decodeUint64Slice(value)
-			if err != nil {
-				return nil, err
+			if len(value)%8 != 0 {
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: malformed runtime uint64 slice", metadb.ErrCorruptValue)
 			}
+			repRaw = value
 			haveReplicas = true
 		case tagRuntimeMetaISR:
-			meta.ISR, err = decodeUint64Slice(value)
-			if err != nil {
-				return nil, err
+			if len(value)%8 != 0 {
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: malformed runtime uint64 slice", metadb.ErrCorruptValue)
 			}
+			isrRaw = value
 			haveISR = true
 		case tagRuntimeMetaLeader:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime Leader length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime Leader length", metadb.ErrCorruptValue)
 			}
 			meta.Leader = binary.BigEndian.Uint64(value)
 			haveLeader = true
 		case tagRuntimeMetaMinISR:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime MinISR length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime MinISR length", metadb.ErrCorruptValue)
 			}
 			meta.MinISR = int64(binary.BigEndian.Uint64(value))
 			haveMinISR = true
 		case tagRuntimeMetaStatus:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime Status length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime Status length", metadb.ErrCorruptValue)
 			}
 			raw := binary.BigEndian.Uint64(value)
 			if raw > uint64(^uint8(0)) {
-				return nil, fmt.Errorf("%w: bad runtime Status value %d", metadb.ErrCorruptValue, raw)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime Status value %d", metadb.ErrCorruptValue, raw)
 			}
 			meta.Status = uint8(raw)
 			haveStatus = true
 		case tagRuntimeMetaFeatures:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime Features length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime Features length", metadb.ErrCorruptValue)
 			}
 			meta.Features = binary.BigEndian.Uint64(value)
 			haveFeatures = true
 		case tagRuntimeMetaLeaseUntilMS:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime LeaseUntilMS length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime LeaseUntilMS length", metadb.ErrCorruptValue)
 			}
 			meta.LeaseUntilMS = int64(binary.BigEndian.Uint64(value))
 			haveLeaseUntilMS = true
 		case tagRuntimeMetaRetentionThroughSeq:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime RetentionThroughSeq length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime RetentionThroughSeq length", metadb.ErrCorruptValue)
 			}
 			meta.RetentionThroughSeq = binary.BigEndian.Uint64(value)
 		case tagRuntimeMetaRetentionUpdatedAtMS:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime RetentionUpdatedAtMS length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime RetentionUpdatedAtMS length", metadb.ErrCorruptValue)
 			}
 			meta.RetentionUpdatedAtMS = int64(binary.BigEndian.Uint64(value))
 		case tagRuntimeMetaWriteFenceToken:
 			meta.WriteFenceToken = string(value)
 		case tagRuntimeMetaWriteFenceVersion:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime WriteFenceVersion length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime WriteFenceVersion length", metadb.ErrCorruptValue)
 			}
 			meta.WriteFenceVersion = binary.BigEndian.Uint64(value)
 		case tagRuntimeMetaWriteFenceReason:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime WriteFenceReason length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime WriteFenceReason length", metadb.ErrCorruptValue)
 			}
 			raw := binary.BigEndian.Uint64(value)
 			if raw > uint64(^uint8(0)) {
-				return nil, fmt.Errorf("%w: bad runtime WriteFenceReason value %d", metadb.ErrCorruptValue, raw)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime WriteFenceReason value %d", metadb.ErrCorruptValue, raw)
 			}
 			meta.WriteFenceReason = uint8(raw)
 		case tagRuntimeMetaWriteFenceUntilMS:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime WriteFenceUntilMS length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime WriteFenceUntilMS length", metadb.ErrCorruptValue)
 			}
 			meta.WriteFenceUntilMS = int64(binary.BigEndian.Uint64(value))
 		case tagRuntimeMetaRouteGeneration:
 			if len(value) != 8 {
-				return nil, fmt.Errorf("%w: bad runtime RouteGeneration length", metadb.ErrCorruptValue)
+				return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: bad runtime RouteGeneration length", metadb.ErrCorruptValue)
 			}
 			meta.RouteGeneration = binary.BigEndian.Uint64(value)
 		default:
@@ -1945,9 +1981,25 @@ func decodeUpsertChannelRuntimeMeta(data []byte) (command, error) {
 	if !haveChannelID || !haveChannelType || !haveChannelEpoch || !haveLeaderEpoch ||
 		!haveReplicas || !haveISR || !haveLeader || !haveMinISR || !haveStatus ||
 		!haveFeatures || !haveLeaseUntilMS {
-		return nil, fmt.Errorf("%w: incomplete runtime metadata command", metadb.ErrCorruptValue)
+		return metadb.ChannelRuntimeMeta{}, fmt.Errorf("%w: incomplete runtime metadata command", metadb.ErrCorruptValue)
 	}
-	return &upsertChannelRuntimeMetaCmd{meta: metadb.NormalizeOwnedChannelRuntimeMeta(meta)}, nil
+	nRep, nISR := len(repRaw)/8, len(isrRaw)/8
+	if total := nRep + nISR; total > 0 {
+		backing := make([]uint64, total)
+		if nRep > 0 {
+			meta.Replicas = backing[:nRep:nRep]
+			for i := 0; i < nRep; i++ {
+				meta.Replicas[i] = binary.BigEndian.Uint64(repRaw[i*8:])
+			}
+		}
+		if nISR > 0 {
+			meta.ISR = backing[nRep : nRep+nISR : nRep+nISR]
+			for i := 0; i < nISR; i++ {
+				meta.ISR[i] = binary.BigEndian.Uint64(isrRaw[i*8:])
+			}
+		}
+	}
+	return metadb.NormalizeOwnedChannelRuntimeMeta(meta), nil
 }
 
 func decodeDeleteChannelRuntimeMeta(data []byte) (command, error) {
@@ -2176,15 +2228,27 @@ func putInt64Field(buf []byte, off int, tag uint8, v int64) int {
 	return off + 8
 }
 
-func appendStringTLVField(dst []byte, tag uint8, value string) []byte {
+func appendTLVHeader(dst []byte, tag uint8, length int) []byte {
 	dst = append(dst, tag, 0, 0, 0, 0)
-	binary.BigEndian.PutUint32(dst[len(dst)-4:], uint32(len(value)))
+	binary.BigEndian.PutUint32(dst[len(dst)-4:], uint32(length))
+	return dst
+}
+
+func appendUint64SliceTLVField(dst []byte, tag uint8, values []uint64) []byte {
+	dst = appendTLVHeader(dst, tag, 8*len(values))
+	for _, value := range values {
+		dst = binary.BigEndian.AppendUint64(dst, value)
+	}
+	return dst
+}
+
+func appendStringTLVField(dst []byte, tag uint8, value string) []byte {
+	dst = appendTLVHeader(dst, tag, len(value))
 	return append(dst, value...)
 }
 
 func appendBytesTLVField(dst []byte, tag uint8, value []byte) []byte {
-	dst = append(dst, tag, 0, 0, 0, 0)
-	binary.BigEndian.PutUint32(dst[len(dst)-4:], uint32(len(value)))
+	dst = appendTLVHeader(dst, tag, len(value))
 	return append(dst, value...)
 }
 
@@ -2286,16 +2350,6 @@ func canonicalizeUint64Set(values []uint64) []uint64 {
 	return sorted[:n]
 }
 
-func putUint64Slice(dst []byte, values []uint64) []byte {
-	if len(values) == 0 {
-		return nil
-	}
-	for _, value := range values {
-		dst = binary.BigEndian.AppendUint64(dst, value)
-	}
-	return dst
-}
-
 func encodeUint64Slice(values []uint64) []byte {
 	if len(values) == 0 {
 		return nil
@@ -2305,20 +2359,6 @@ func encodeUint64Slice(values []uint64) []byte {
 		binary.BigEndian.PutUint64(buf[i*8:], value)
 	}
 	return buf
-}
-
-func decodeUint64Slice(data []byte) ([]uint64, error) {
-	if len(data) == 0 {
-		return nil, nil
-	}
-	if len(data)%8 != 0 {
-		return nil, fmt.Errorf("%w: malformed runtime uint64 slice", metadb.ErrCorruptValue)
-	}
-	values := make([]uint64, len(data)/8)
-	for i := range values {
-		values[i] = binary.BigEndian.Uint64(data[i*8:])
-	}
-	return values, nil
 }
 
 func encodeStringSet(values []string) []byte {
