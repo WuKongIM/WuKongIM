@@ -15,6 +15,7 @@ const (
 	inlineStorageRespCap          = 8
 	inlineStorageEntriesCap       = 4
 	maxPooledStorageWorkApplyData = 64 << 10
+	maxPooledStorageQueueCap      = 32
 )
 
 // storageWork is one accepted Ready's local messages. The append FIFO also
@@ -134,12 +135,13 @@ type storageCompletion struct {
 // storagePipeline serializes append work per generation and caps physical
 // worker concurrency. Completion memory was prepaid by each Ready's lease.
 type storagePipeline struct {
-	mu     sync.Mutex
-	queues map[*slot][]*storageWork
-	ready  chan *slot
-	stop   chan struct{}
-	wg     sync.WaitGroup
-	budget *storageBudget
+	mu        sync.Mutex
+	queues    map[*slot][]*storageWork
+	queueFree [][]*storageWork
+	ready     chan *slot
+	stop      chan struct{}
+	wg        sync.WaitGroup
+	budget    *storageBudget
 
 	// workPoolMu is a leaf mutex guarding bounded storageWork reuse; drained on close().
 	workPoolMu     sync.Mutex
@@ -205,12 +207,45 @@ func (p *storagePipeline) enqueue(w *storageWork) error {
 	g.mu.Unlock()
 	p.mu.Lock()
 	q := p.queues[g]
+	if q == nil {
+		q = p.acquireQueueLocked()
+	}
 	p.queues[g] = append(q, w)
 	if len(q) == 0 {
 		p.ready <- g
 	}
 	p.mu.Unlock()
 	return nil
+}
+
+func (p *storagePipeline) acquireQueueLocked() []*storageWork {
+	if n := len(p.queueFree); n > 0 {
+		q := p.queueFree[n-1]
+		p.queueFree[n-1] = nil
+		p.queueFree = p.queueFree[:n-1]
+		return q[:0]
+	}
+	return make([]*storageWork, 0, storageSlotOwners)
+}
+
+func (p *storagePipeline) finishQueuePrefixLocked(g *slot, count int) {
+	orig := p.queues[g]
+	if len(orig) <= count {
+		clear(orig)
+		delete(p.queues, g)
+		maxFree := 16
+		if p.budget != nil && p.budget.nodeCount > maxFree {
+			maxFree = p.budget.nodeCount
+		}
+		if cap(orig) > 0 && cap(orig) <= maxPooledStorageQueueCap && len(p.queueFree) < maxFree {
+			p.queueFree = append(p.queueFree, orig[:0])
+		}
+		return
+	}
+	remaining := copy(orig, orig[count:])
+	clear(orig[remaining:len(orig)])
+	p.queues[g] = orig[:remaining]
+	p.ready <- g
 }
 
 // run freezes a bounded compatible append prefix, then rotates to other Slots.
@@ -258,14 +293,7 @@ func (p *storagePipeline) run() {
 				g.publishStorageCompletion(storageCompletion{work: w, part: storageAppendPart, persist: member, err: err})
 			}
 			p.mu.Lock()
-			q := p.queues[g]
-			q = q[count:]
-			if len(q) == 0 {
-				delete(p.queues, g)
-			} else {
-				p.queues[g] = q
-				p.ready <- g
-			}
+			p.finishQueuePrefixLocked(g, count)
 			p.mu.Unlock()
 		}
 	}
@@ -275,6 +303,10 @@ func (p *storagePipeline) close() {
 	if p != nil {
 		close(p.stop)
 		p.wg.Wait()
+		p.mu.Lock()
+		clear(p.queueFree)
+		p.queueFree = nil
+		p.mu.Unlock()
 		p.workPoolMu.Lock()
 		p.workPoolClosed = true
 		clear(p.workFree)

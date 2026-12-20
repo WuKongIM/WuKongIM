@@ -494,16 +494,24 @@ func (c *Conn) writeLoop() {
 		buffers   net.Buffers
 	)
 	for {
-		var err error
-		batch, err = c.scheduler.WaitBatchInto(batch)
+		var (
+			hasMore bool
+			err     error
+		)
+		batch, hasMore, err = c.scheduler.WaitBatchIntoStatus(batch)
 		if err != nil {
 			return
 		}
-		batch, available = c.collectAvailableWriteItems(batch, available)
+		if hasMore || c.shouldWaitForWriteBatch(batch) {
+			batch, available = c.collectAvailableWriteItems(batch, available)
+		}
 		var werr error
 		outbounds, frames, werr = c.writeOutboundBatch(batch, outbounds, frames, &buffers)
 		clear(batch)
-		clear(available)
+		if len(available) > 0 {
+			clear(available)
+			available = available[:0]
+		}
 		if werr != nil {
 			c.shutdown(werr)
 			return

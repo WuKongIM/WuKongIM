@@ -81,6 +81,7 @@ type TypedScheduler[T any] struct {
 	roundOutput   bool
 	queuedItems   int
 	queuedBytes   int64
+	waiters       int
 	queueRevision uint64
 	stopped       bool
 	stopErr       error
@@ -214,7 +215,9 @@ func (s *TypedScheduler[T]) Enqueue(ctx context.Context, item TypedItem[T]) erro
 				snapshot = s.snapshotQueueLocked()
 				laneSnapshot = s.snapshotLaneQueueLocked(item.Priority)
 			}
-			s.cond.Signal()
+			if s.waiters > 0 {
+				s.cond.Signal()
+			}
 			if item.Priority == core.PriorityControl || item.Priority == core.PriorityRaft {
 				select {
 				case s.urgentReady <- struct{}{}:
@@ -276,7 +279,9 @@ func (s *TypedScheduler[T]) WaitBatch() ([]TypedItem[T], error) {
 	s.mu.Lock()
 
 	for s.queuedItems == 0 && !s.stopped {
+		s.waiters++
 		s.cond.Wait()
+		s.waiters--
 	}
 	if s.stopped {
 		s.mu.Unlock()
@@ -293,19 +298,31 @@ func (s *TypedScheduler[T]) WaitBatch() ([]TypedItem[T], error) {
 // It appends the returned items into dst[:0], allowing hot callers to reuse
 // batch storage across write-loop iterations.
 func (s *TypedScheduler[T]) WaitBatchInto(dst []TypedItem[T]) ([]TypedItem[T], error) {
+	batch, _, err := s.WaitBatchIntoStatus(dst)
+	return batch, err
+}
+
+// WaitBatchIntoStatus blocks until a batch is available or the scheduler is
+// stopped, reusing dst[:0] and reporting whether additional items remained
+// queued when the lock was released so callers with zero coalescing delay can
+// skip a redundant NextBatchInto lock acquisition.
+func (s *TypedScheduler[T]) WaitBatchIntoStatus(dst []TypedItem[T]) ([]TypedItem[T], bool, error) {
 	s.mu.Lock()
 
 	for s.queuedItems == 0 && !s.stopped {
+		s.waiters++
 		s.cond.Wait()
+		s.waiters--
 	}
 	if s.stopped {
 		s.mu.Unlock()
-		return nil, s.stopErr
+		return nil, false, s.stopErr
 	}
 	batch, observation := s.nextBatchLocked(dst, s.observer != nil)
+	hasMore := s.queuedItems > 0
 	s.mu.Unlock()
 	s.observeBatch(batch, observation)
-	return batch, nil
+	return batch, hasMore, nil
 }
 
 // Stop marks the scheduler stopped, drains queued items back to caller ownership, and wakes all waiters.
