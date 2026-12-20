@@ -582,6 +582,15 @@ func (s *ShardStore) ListPersonDirectoryTaskPage(ctx context.Context, after Pers
 	return s.shard.ListPersonDirectoryTaskPage(ctx, after, limit)
 }
 
+// ListPersonDirectoryTaskPageInto appends pending person-directory tasks into
+// dst[:0] so callers can reuse one slice across scans.
+func (s *ShardStore) ListPersonDirectoryTaskPageInto(ctx context.Context, after PersonDirectoryTaskCursor, limit int, dst []PersonDirectoryTask) ([]PersonDirectoryTask, PersonDirectoryTaskCursor, bool, error) {
+	if err := s.validate(); err != nil {
+		return nil, PersonDirectoryTaskCursor{}, false, err
+	}
+	return s.shard.ListPersonDirectoryTaskPageInto(ctx, after, limit, dst)
+}
+
 // GetUserCMDChannelMembership returns one UID-owned CMD directory row.
 func (s *ShardStore) GetUserCMDChannelMembership(ctx context.Context, uid, commandChannelID string, channelType int64) (UserCMDChannelMembership, bool, error) {
 	if err := s.validate(); err != nil {

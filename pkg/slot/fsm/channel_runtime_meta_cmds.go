@@ -92,13 +92,19 @@ func EncodeCreateChannelRuntimeMetaBatchCommandChecked(items []CreateChannelRunt
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 0, headerSize+len(canonical)*160)
+	total := headerSize
+	for i := range canonical {
+		entrySize := 2 + encodedNormalizedUpsertChannelRuntimeMetaCommandSize(canonical[i].Meta)
+		total += tlvOverhead + entrySize
+	}
+	buf := make([]byte, 0, total)
 	buf = append(buf, commandVersion, cmdTypeCreateChannelRuntimeMeta)
-	for _, item := range canonical {
-		entry := make([]byte, 2)
-		binary.BigEndian.PutUint16(entry, item.HashSlot)
-		entry = append(entry, EncodeUpsertChannelRuntimeMetaCommand(item.Meta)...)
-		buf = appendBytesTLVField(buf, tagCreateChannelRuntimeMetaBatchEntry, entry)
+	for i := range canonical {
+		item := &canonical[i]
+		entrySize := 2 + encodedNormalizedUpsertChannelRuntimeMetaCommandSize(item.Meta)
+		buf = appendTLVHeader(buf, tagCreateChannelRuntimeMetaBatchEntry, entrySize)
+		buf = binary.BigEndian.AppendUint16(buf, item.HashSlot)
+		buf = appendNormalizedUpsertChannelRuntimeMetaCommand(buf, item.Meta)
 	}
 	return buf, nil
 }
@@ -200,15 +206,11 @@ func decodeCreateChannelRuntimeMeta(data []byte) (command, error) {
 		if value[2] != commandVersion || value[3] != cmdTypeUpsertChannelRuntimeMeta {
 			return nil, fmt.Errorf("%w: invalid create runtime metadata record", metadb.ErrCorruptValue)
 		}
-		decoded, err := decodeUpsertChannelRuntimeMeta(value[4:])
+		meta, err := decodeUpsertChannelRuntimeMetaValue(value[4:])
 		if err != nil {
 			return nil, err
 		}
-		upsert, ok := decoded.(*upsertChannelRuntimeMetaCmd)
-		if !ok {
-			return nil, fmt.Errorf("%w: create runtime metadata payload", metadb.ErrCorruptValue)
-		}
-		items = append(items, CreateChannelRuntimeMetaBatchItem{HashSlot: hashSlot, Meta: upsert.meta})
+		items = append(items, CreateChannelRuntimeMetaBatchItem{HashSlot: hashSlot, Meta: meta})
 	}
 	canonical, err := canonicalCreateChannelRuntimeMetaBatch(items)
 	if err != nil {
@@ -235,19 +237,23 @@ func createRuntimeMetaItemsEqual(left, right []CreateChannelRuntimeMetaBatchItem
 
 // EncodeCreateChannelRuntimeMetaBatchResult encodes identity-bound outcomes.
 func EncodeCreateChannelRuntimeMetaBatchResult(results []CreateChannelRuntimeMetaBatchResult) []byte {
-	buf := append([]byte(nil), createChannelRuntimeMetaResultMagic[:]...)
-	var count [2]byte
-	binary.BigEndian.PutUint16(count[:], uint16(len(results)))
-	buf = append(buf, count[:]...)
-	for _, result := range results {
-		var fixed [15]byte
-		binary.BigEndian.PutUint16(fixed[0:2], result.HashSlot)
-		binary.BigEndian.PutUint64(fixed[2:10], uint64(result.ChannelType))
+	total := len(createChannelRuntimeMetaResultMagic) + 2
+	for i := range results {
+		total += 15 + len(results[i].ChannelID)
+	}
+	buf := make([]byte, 0, total)
+	buf = append(buf, createChannelRuntimeMetaResultMagic[:]...)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(results)))
+	for i := range results {
+		result := &results[i]
+		buf = binary.BigEndian.AppendUint16(buf, result.HashSlot)
+		buf = binary.BigEndian.AppendUint64(buf, uint64(result.ChannelType))
 		if result.Created {
-			fixed[10] = 1
+			buf = append(buf, 1)
+		} else {
+			buf = append(buf, 0)
 		}
-		binary.BigEndian.PutUint32(fixed[11:15], uint32(len(result.ChannelID)))
-		buf = append(buf, fixed[:]...)
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(result.ChannelID)))
 		buf = append(buf, result.ChannelID...)
 	}
 	return buf

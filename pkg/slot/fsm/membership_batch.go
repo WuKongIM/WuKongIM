@@ -2,7 +2,6 @@ package fsm
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
@@ -51,21 +50,21 @@ func EncodeUpsertUserChannelMembershipBatchCommandChecked(items []UserChannelMem
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 0, headerSize+len(canonical)*128)
-	buf = append(buf, commandVersion, cmdTypeUpsertUserChannelMembershipBatch)
-	for _, item := range canonical {
+	total := headerSize
+	for i := range canonical {
+		item := &canonical[i]
 		if len(item.Membership.UID) > maxPersonDirectoryBatchBytes || len(item.Membership.ChannelID) > maxPersonDirectoryBatchBytes {
 			return nil, metadb.ErrInvalidArgument
 		}
-		entry := make([]byte, 2)
-		binary.BigEndian.PutUint16(entry, item.HashSlot)
-		entry = append(entry, encodeUserChannelMembershipEntry(item.Membership, true)...)
-		if len(buf)+5+len(entry) > maxPersonDirectoryBatchBytes {
+		entrySize := 2 + encodedUserChannelMembershipEntrySize(item.Membership, true)
+		if total+tlvOverhead+entrySize > maxPersonDirectoryBatchBytes {
 			return nil, metadb.ErrInvalidArgument
 		}
-		buf = appendBytesTLVField(buf, tagPersonDirectoryTaskBatchEntry, entry)
+		total += tlvOverhead + entrySize
 	}
-	return buf, nil
+	buf := make([]byte, 0, total)
+	buf = append(buf, commandVersion, cmdTypeUpsertUserChannelMembershipBatch)
+	return appendUserChannelMembershipBatchBody(buf, canonical), nil
 }
 
 func decodeUpsertUserChannelMembershipBatch(data []byte) (command, error) {
@@ -73,12 +72,31 @@ func decodeUpsertUserChannelMembershipBatch(data []byte) (command, error) {
 	if err != nil {
 		return nil, err
 	}
-	reencoded, err := EncodeUpsertUserChannelMembershipBatchCommandChecked(items)
+	canonical, err := canonicalizeMembershipBatchInPlace(items)
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.Equal(data, reencoded[headerSize:]) {
+	bodySize := 0
+	for i := range canonical {
+		item := &canonical[i]
+		if len(item.Membership.UID) > maxPersonDirectoryBatchBytes || len(item.Membership.ChannelID) > maxPersonDirectoryBatchBytes {
+			return nil, metadb.ErrInvalidArgument
+		}
+		entrySize := 2 + encodedUserChannelMembershipEntrySize(item.Membership, true)
+		if headerSize+bodySize+tlvOverhead+entrySize > maxPersonDirectoryBatchBytes {
+			return nil, metadb.ErrInvalidArgument
+		}
+		bodySize += tlvOverhead + entrySize
+	}
+	if bodySize != len(data) {
 		return nil, fmt.Errorf("%w: non-canonical membership upsert batch", metadb.ErrCorruptValue)
 	}
-	return &upsertUserChannelMembershipBatchCmd{items: items}, nil
+	sc := borrowCanonicalBatchScratch(bodySize)
+	sc.buf = appendUserChannelMembershipBatchBody(sc.buf[:0], canonical)
+	equal := bytes.Equal(data, sc.buf)
+	releaseCanonicalBatchScratch(sc)
+	if !equal {
+		return nil, fmt.Errorf("%w: non-canonical membership upsert batch", metadb.ErrCorruptValue)
+	}
+	return &upsertUserChannelMembershipBatchCmd{items: canonical}, nil
 }

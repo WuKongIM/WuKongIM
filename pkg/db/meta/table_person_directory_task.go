@@ -126,6 +126,13 @@ func (s *Shard) GetPersonDirectoryTask(ctx context.Context, channelID string, ch
 
 // ListPersonDirectoryTaskPage returns pending tasks in channel key order.
 func (s *Shard) ListPersonDirectoryTaskPage(ctx context.Context, after PersonDirectoryTaskCursor, limit int) ([]PersonDirectoryTask, PersonDirectoryTaskCursor, bool, error) {
+	return s.ListPersonDirectoryTaskPageInto(ctx, after, limit, nil)
+}
+
+// ListPersonDirectoryTaskPageInto appends pending tasks in channel key order
+// into dst[:0], allowing single-owner scanners to reuse one slice across pages
+// while preserving empty-witness fast paths and exact pagination cursors.
+func (s *Shard) ListPersonDirectoryTaskPageInto(ctx context.Context, after PersonDirectoryTaskCursor, limit int, dst []PersonDirectoryTask) ([]PersonDirectoryTask, PersonDirectoryTaskCursor, bool, error) {
 	if err := s.check(ctx); err != nil {
 		return nil, PersonDirectoryTaskCursor{}, false, err
 	}
@@ -142,15 +149,23 @@ func (s *Shard) ListPersonDirectoryTaskPage(ctx context.Context, after PersonDir
 	)
 	if after == (PersonDirectoryTaskCursor{}) && s.readSnapshot == nil {
 		if s.db.personDirectoryTaskWitness.isClean(s.hashSlot, &s.db.msgUpdateImportCount, untracked0) {
+			if dst != nil {
+				return dst[:0], after, true, nil
+			}
 			return nil, after, true, nil
 		}
 		probeState, canProve = s.db.personDirectoryTaskWitness.captureProbe(s.hashSlot, &s.db.msgUpdateImportCount, untracked0)
 	}
-	var cursor KeyParts
+	var (
+		cursorBuf [2]KeyPart
+		cursor    KeyParts
+	)
 	if after != (PersonDirectoryTaskCursor{}) {
-		cursor = personDirectoryTaskPrimaryKey(after.ChannelID, after.ChannelType)
+		cursorBuf[0] = String(after.ChannelID)
+		cursorBuf[1] = Int64Ordered(after.ChannelType)
+		cursor = cursorBuf[:]
 	}
-	rows, next, done, err := personDirectoryTaskTable.ScanPrimary(ctx, s, cursor, limit)
+	rows, _, done, err := personDirectoryTaskTable.scanPrimaryInto(ctx, s, nil, cursor, limit, false, false, false, false, dst)
 	if err != nil {
 		return nil, PersonDirectoryTaskCursor{}, false, err
 	}
@@ -158,9 +173,7 @@ func (s *Shard) ListPersonDirectoryTaskPage(ctx context.Context, after PersonDir
 		s.db.personDirectoryTaskWitness.proveEmpty(s.hashSlot, probeState, &s.db.msgUpdateImportCount, untracked0, s.db.engine.UntrackedWriteGen())
 	}
 	nextCursor := after
-	if len(next) >= 2 {
-		nextCursor = PersonDirectoryTaskCursor{ChannelID: next[0].S, ChannelType: next[1].I64}
-	} else if len(rows) > 0 {
+	if len(rows) > 0 {
 		last := rows[len(rows)-1]
 		nextCursor = PersonDirectoryTaskCursor{ChannelID: last.ChannelID, ChannelType: last.ChannelType}
 	}

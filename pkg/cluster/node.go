@@ -100,6 +100,15 @@ type routeAuthorityReadView struct {
 	epochs []uint64
 }
 
+// slotPeersReadView caches immutable multiraft.NodeID peer slices derived from
+// one immutable *routing.Table snapshot so PeersForSlot avoids per-call copies.
+type slotPeersReadView struct {
+	// table is the immutable Router snapshot that produced peers.
+	table *routing.Table
+	// peers maps physical Slot ID to a full-slice-isolated read-only peer slice.
+	peers map[uint32][]multiraft.NodeID
+}
+
 // Node is the cluster lifecycle root and public runtime facade.
 type Node struct {
 	// presenceBoot is equality-only process identity; ordering comes from committed G.
@@ -110,11 +119,13 @@ type Node struct {
 	presenceProtocol     atomic.Uint32
 	presenceRead         atomic.Pointer[presenceReadView]
 	// presenceRetired survives local publication changes; no old G reopens after a claim attempt.
-	presenceRetired  atomic.Pointer[presenceRetiredView]
-	cfg              Config
-	resources        []lifecycle.NamedResource
-	control          control.Controller
-	router           *routing.Router
+	presenceRetired atomic.Pointer[presenceRetiredView]
+	cfg             Config
+	resources       []lifecycle.NamedResource
+	control         control.Controller
+	router          *routing.Router
+	// slotPeersCache caches immutable multiraft peer slices keyed by the current *routing.Table pointer.
+	slotPeersCache   atomic.Pointer[slotPeersReadView]
 	discovery        *clusternet.Discovery
 	transportServer  *clusternet.TransportServer
 	transportClient  *clusternet.TransportClient

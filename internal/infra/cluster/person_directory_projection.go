@@ -7,6 +7,28 @@ import (
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 )
 
+// BufferedPersonDirectoryTaskNode is implemented by *cluster.Node to expose
+// caller-buffered task page scans without promoting the optional runtime method
+// onto external decorators that embed *cluster.Node.
+type BufferedPersonDirectoryTaskNode interface {
+	persondirectory.TaskSource
+	ScanPersonDirectoryTaskPageInto(context.Context, metadb.HashSlot, metadb.PersonDirectoryTaskCursor, int, []metadb.PersonDirectoryTask) ([]metadb.PersonDirectoryTask, metadb.PersonDirectoryTaskCursor, bool, error)
+}
+
+type bufferedPersonDirectoryTaskSource struct {
+	BufferedPersonDirectoryTaskNode
+}
+
+// NewBufferedPersonDirectoryTaskSource adapts a concrete cluster node so
+// persondirectory.Projector can reuse one scan page buffer across hash slots.
+func NewBufferedPersonDirectoryTaskSource(node BufferedPersonDirectoryTaskNode) persondirectory.TaskSource {
+	return bufferedPersonDirectoryTaskSource{BufferedPersonDirectoryTaskNode: node}
+}
+
+func (s bufferedPersonDirectoryTaskSource) ListPersonDirectoryTaskPageInto(ctx context.Context, hashSlot metadb.HashSlot, after metadb.PersonDirectoryTaskCursor, limit int, dst []metadb.PersonDirectoryTask) ([]metadb.PersonDirectoryTask, metadb.PersonDirectoryTaskCursor, bool, error) {
+	return s.ScanPersonDirectoryTaskPageInto(ctx, hashSlot, after, limit, dst)
+}
+
 // PersonDirectoryMembershipNode exposes aligned create-if-absent projection
 // results from current UID Slot leaders.
 type PersonDirectoryMembershipNode interface {

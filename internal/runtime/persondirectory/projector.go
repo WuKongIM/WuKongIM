@@ -62,6 +62,12 @@ type PressureObserver interface {
 	ObservePersonDirectoryPressure(PressureObservation)
 }
 
+// bufferedTaskSource is an optional TaskSource extension that reuses a
+// caller-owned page slice across hash-slot scans on the single scanner goroutine.
+type bufferedTaskSource interface {
+	ListPersonDirectoryTaskPageInto(context.Context, metadb.HashSlot, metadb.PersonDirectoryTaskCursor, int, []metadb.PersonDirectoryTask) ([]metadb.PersonDirectoryTask, metadb.PersonDirectoryTaskCursor, bool, error)
+}
+
 // membershipWaveWriter reports durable membership groups while the wave owns
 // its proposal credits. Queued Ready calls keep the supplied context through
 // their joined completion.
@@ -134,6 +140,12 @@ type taskResult struct {
 type projectorScanState struct {
 	nextSlot int
 	cursors  map[metadb.HashSlot]metadb.PersonDirectoryTaskCursor
+	// pageBuf is owned exclusively by the single scanner goroutine and cleared
+	// after copying rows into scanResult.tasks so no task strings stay pinned.
+	pageBuf []metadb.PersonDirectoryTask
+	// selected deduplicates discovered tasks within one scan call and is cleared
+	// before scan returns.
+	selected map[ownedTaskKey]struct{}
 }
 
 type scanRequest struct {
@@ -417,14 +429,42 @@ func (p *Projector) scan(ctx context.Context, request scanRequest, state *projec
 	}
 	remaining := request.limit
 	result := scanResult{tasks: make([]ownedTask, 0, remaining), led: led}
-	selected := make(map[ownedTaskKey]struct{}, remaining)
+	if state.selected == nil {
+		state.selected = make(map[ownedTaskKey]struct{}, remaining)
+	} else {
+		clear(state.selected)
+	}
+	defer clear(state.selected)
+	selected := state.selected
+	buffered, useBuffered := p.source.(bufferedTaskSource)
 	noProgress := 0
 	for remaining > 0 && noProgress < len(hashSlots) {
 		hashSlot := hashSlots[state.nextSlot]
 		state.nextSlot = (state.nextSlot + 1) % len(hashSlots)
 		cursor := state.cursors[hashSlot]
-		rows, next, done, listErr := p.source.ListPersonDirectoryTaskPage(ctx, hashSlot, cursor, min(projectorPageSize, remaining))
+		pageLimit := min(projectorPageSize, remaining)
+		var (
+			rows    []metadb.PersonDirectoryTask
+			next    metadb.PersonDirectoryTaskCursor
+			done    bool
+			listErr error
+		)
+		if useBuffered {
+			if state.pageBuf == nil {
+				state.pageBuf = make([]metadb.PersonDirectoryTask, 0, projectorPageSize)
+			}
+			rows, next, done, listErr = buffered.ListPersonDirectoryTaskPageInto(ctx, hashSlot, cursor, pageLimit, state.pageBuf[:0])
+			if rows != nil {
+				state.pageBuf = rows
+			}
+		} else {
+			rows, next, done, listErr = p.source.ListPersonDirectoryTaskPage(ctx, hashSlot, cursor, pageLimit)
+		}
 		if listErr != nil {
+			if useBuffered && len(state.pageBuf) > 0 {
+				clear(state.pageBuf)
+				state.pageBuf = state.pageBuf[:0]
+			}
 			noProgress++
 			continue
 		}
@@ -449,6 +489,10 @@ func (p *Projector) scan(ctx context.Context, request scanRequest, state *projec
 			if remaining == 0 {
 				break
 			}
+		}
+		if useBuffered && len(state.pageBuf) > 0 {
+			clear(state.pageBuf)
+			state.pageBuf = state.pageBuf[:0]
 		}
 		if added == 0 || (!done && next == cursor) {
 			noProgress++
