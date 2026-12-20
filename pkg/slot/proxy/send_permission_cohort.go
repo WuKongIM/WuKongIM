@@ -681,12 +681,81 @@ func releaseSendPermCohortRunScratch(sc *sendPermCohortRunScratch) {
 	sendPermCohortRunScratchPool.Put(sc)
 }
 
+type sendPermissionDirectCancel struct {
+	cancel context.CancelFunc
+}
+
 // ReadSendPermissionMetadataBatch reads an idle one/two-fact request immediately
 // and collects concurrent callers in a bounded short window. Full execution
 // retains ready callers in the same owned-data budget. Seal always precedes
 // fresh barriers; late arrivals cannot consume an already executing result.
 func (s *Store) ReadSendPermissionMetadataBatch(ctx context.Context, reads []PermissionMetadataRead) []PermissionMetadataReadResult {
 	return s.ReadSendPermissionMetadataBatchInto(ctx, reads, nil)
+}
+
+// ReadSendPermissionMetadataBatchDirect executes an already-batched fresh Slot
+// metadata read immediately without entering the gateway send-permission cohort
+// collection window or consuming gateway cohort capacity. Callers (such as
+// person-directory preparation fence verification) still run full fresh Slot
+// ReadIndex barriers and join cleanly on CloseSendPermissionReads.
+func (s *Store) ReadSendPermissionMetadataBatchDirect(ctx context.Context, reads []PermissionMetadataRead) []PermissionMetadataReadResult {
+	fail := func(err error) []PermissionMetadataReadResult {
+		return permissionMetadataErrorResults(make([]PermissionMetadataReadResult, len(reads)), err)
+	}
+	if len(reads) == 0 {
+		return nil
+	}
+	if s == nil || s.cluster == nil || s.db == nil || len(reads) > permissionBatchMaxReads {
+		return fail(metadb.ErrInvalidArgument)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	valid := false
+	for _, r := range reads {
+		if _, err := permissionReadKey(r); err == nil {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		return fail(metadb.ErrInvalidArgument)
+	}
+	var execution context.Context
+	var cancel context.CancelFunc
+	if d, ok := ctx.Deadline(); ok && !d.After(time.Now().Add(sendPermissionCohortMaxExecution)) {
+		execution, cancel = context.WithCancel(ctx)
+	} else {
+		execution, cancel = context.WithTimeout(ctx, sendPermissionCohortMaxExecution)
+	}
+	entry := &sendPermissionDirectCancel{cancel: cancel}
+	s.permissionCohortMu.Lock()
+	if s.permissionCohortClosed {
+		s.permissionCohortMu.Unlock()
+		cancel()
+		return fail(context.Canceled)
+	}
+	if s.permissionDirectCancels == nil {
+		s.permissionDirectCancels = make(map[*sendPermissionDirectCancel]struct{})
+	}
+	s.permissionDirectCancels[entry] = struct{}{}
+	s.permissionCohortWG.Add(1)
+	s.permissionCohortMu.Unlock()
+	defer func() {
+		cancel()
+		s.permissionCohortMu.Lock()
+		delete(s.permissionDirectCancels, entry)
+		s.permissionCohortMu.Unlock()
+		s.permissionCohortWG.Done()
+	}()
+	out := s.readSendPermissionMetadataBatchInto(execution, reads, nil)
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	return out
 }
 
 // ReadSendPermissionMetadataBatchInto is identical to
@@ -1592,6 +1661,9 @@ func (s *Store) CloseSendPermissionReads() {
 	for c := range s.permissionCohorts {
 		c.cancel()
 		s.sealSendPermissionCohortLocked(c)
+	}
+	for entry := range s.permissionDirectCancels {
+		entry.cancel()
 	}
 	timers := s.permissionTimers
 	s.permissionTimers = nil

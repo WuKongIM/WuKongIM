@@ -19,10 +19,14 @@ type Store struct {
 	// serializes collection, cancellation, result transfer and credit release.
 	permissionCohortMu sync.Mutex
 	// Pending members own prepaid inputs without a worker or collection timer.
-	permissionPendingHead    *sendPermissionCohortMember
-	permissionPendingTail    *sendPermissionCohortMember
-	permissionCollecting     *sendPermissionCohort
-	permissionCohorts        map[*sendPermissionCohort]struct{}
+	permissionPendingHead *sendPermissionCohortMember
+	permissionPendingTail *sendPermissionCohortMember
+	permissionCollecting  *sendPermissionCohort
+	permissionCohorts     map[*sendPermissionCohort]struct{}
+	// permissionDirectCancels tracks in-flight direct (non-cohort) authoritative
+	// permission reads so CloseSendPermissionReads cancels and joins them without
+	// mixing them into gateway cohort admission counts or collection timers.
+	permissionDirectCancels  map[*sendPermissionDirectCancel]struct{}
 	permissionCohortRequests int
 	permissionCohortBytes    int
 	permissionCohortClosed   bool
