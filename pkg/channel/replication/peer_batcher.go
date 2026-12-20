@@ -1139,6 +1139,7 @@ type peerDrainScratch struct {
 	errs            []error
 	exchangeItems   []ExchangeItem
 	replicateCopies []ReplicateRequest
+	probeCopies     []ProbeRequest
 	decodedResults  []ExchangeItemResult
 }
 
@@ -1188,6 +1189,12 @@ func (b *peerBatcher) releaseDrainScratch(s *peerDrainScratch) {
 		s.replicateCopies = s.replicateCopies[:0]
 	} else {
 		s.replicateCopies = nil
+	}
+	clear(s.probeCopies)
+	if cap(s.probeCopies) <= maxPooledPeerDrainCap {
+		s.probeCopies = s.probeCopies[:0]
+	} else {
+		s.probeCopies = nil
 	}
 	clear(s.decodedResults)
 	if cap(s.decodedResults) <= maxPooledPeerDrainCap {
@@ -1516,7 +1523,9 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 	}
 	batch := ExchangeBatch{Version: ExchangeVersion, Priority: priority, Items: exchangeItems}
 	var replicateCopies []ReplicateRequest
-	if items[0].kind == ExchangeReplicate || items[0].kind == ExchangeStoragePrepare || items[0].kind == ExchangeStorageCancel {
+	var probeCopies []ProbeRequest
+	switch items[0].kind {
+	case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
 		if borrowScratch {
 			if cap(scratch.replicateCopies) >= len(items) {
 				replicateCopies = scratch.replicateCopies[:len(items)]
@@ -1527,6 +1536,16 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 			scratch.replicateCopies = replicateCopies
 		} else {
 			replicateCopies = make([]ReplicateRequest, len(items))
+		}
+	case ExchangeProbe:
+		if borrowScratch {
+			if cap(scratch.probeCopies) >= len(items) {
+				probeCopies = scratch.probeCopies[:len(items)]
+				clear(probeCopies)
+			} else {
+				probeCopies = make([]ProbeRequest, len(items), nextPooledDrainCap(len(items)))
+			}
+			scratch.probeCopies = probeCopies
 		}
 	}
 	if borrowScratch && cap(scratch.decodedResults) < len(items) {
@@ -1546,8 +1565,15 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 			}
 			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: item.kind, FundingNonce: item.fundingNonce, Replicate: reqPtr}
 		case ExchangeProbe:
-			request := *item.probe
-			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: ExchangeProbe, Probe: &request}
+			var reqPtr *ProbeRequest
+			if probeCopies != nil {
+				probeCopies[index] = *item.probe
+				reqPtr = &probeCopies[index]
+			} else {
+				request := *item.probe
+				reqPtr = &request
+			}
+			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: ExchangeProbe, Probe: reqPtr}
 		case ExchangeFetch:
 			request := *item.fetch
 			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: ExchangeFetch, Fetch: &request}

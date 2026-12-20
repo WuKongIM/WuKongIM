@@ -4667,7 +4667,8 @@ func commitPreparedRowsBatchResultWithSlabs(ctx context.Context, owner *Engine, 
 	} else if cap(ownership.mutationsBuf) >= len(prepared) {
 		ownership.mutations = ownership.mutationsBuf[:len(prepared)]
 	} else {
-		ownership.mutationsBuf = make([]preparedCommitMutation, len(prepared))
+		allocCap := nextPooledAppendSlabCap(len(prepared), maxPooledCommitMutations)
+		ownership.mutationsBuf = make([]preparedCommitMutation, len(prepared), allocCap)
 		ownership.mutations = ownership.mutationsBuf
 	}
 	for i := range prepared {

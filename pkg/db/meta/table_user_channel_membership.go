@@ -718,11 +718,11 @@ func (b *Batch) UpsertUserChannelMembership(hashSlot HashSlot, membership UserCh
 		if existing == next && exists {
 			return nil
 		}
-		if err := stageUserChannelMembership(batch, hashSlot, primaryKey, existing, exists, next); err != nil {
+		value, err := stageUserChannelMembershipWithPK(batch, hashSlot, pk, primaryKey, existing, exists, next)
+		if err != nil {
 			return err
 		}
-		value := encodeUserChannelMembershipValue(next)
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: append([]byte(nil), value...), exists: true}
+		state.tableRows[string(primaryKey)] = tableRowOverlay{value: value, exists: true}
 		return nil
 	})
 	return nil
@@ -778,10 +778,10 @@ func applyEnsureUserChannelMembershipOp(state *batchCommitState, batch *engine.B
 	if exists && next == existing {
 		return nil
 	}
-	if err := stageUserChannelMembership(batch, hashSlot, primaryKey, existing, exists, next); err != nil {
+	value, err := stageUserChannelMembershipWithPK(batch, hashSlot, pk, primaryKey, existing, exists, next)
+	if err != nil {
 		return err
 	}
-	value := encodeUserChannelMembershipValue(next)
 	state.tableRows[string(primaryKey)] = tableRowOverlay{value: value, exists: true}
 	return nil
 }
@@ -897,11 +897,11 @@ func (b *Batch) mutateUserChannelMembership(hashSlot HashSlot, uid string, key C
 		if next == existing {
 			return nil
 		}
-		if err := stageUserChannelMembership(batch, hashSlot, primaryKey, existing, true, next); err != nil {
+		value, err := stageUserChannelMembershipWithPK(batch, hashSlot, pk, primaryKey, existing, true, next)
+		if err != nil {
 			return err
 		}
-		value := encodeUserChannelMembershipValue(next)
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: append([]byte(nil), value...), exists: true}
+		state.tableRows[string(primaryKey)] = tableRowOverlay{value: value, exists: true}
 		return nil
 	})
 	return nil
@@ -919,16 +919,24 @@ func (b *Batch) DeleteUserChannelMembership(hashSlot HashSlot, uid string, key C
 
 func stageUserChannelMembership(batch *engine.Batch, hashSlot HashSlot, primaryKey []byte, existing UserChannelMembership, exists bool, membership UserChannelMembership) error {
 	pk := userChannelMembershipPrimaryKey(membership.UID, membership.ChannelID, membership.ChannelType)
+	_, err := stageUserChannelMembershipWithPK(batch, hashSlot, pk, primaryKey, existing, exists, membership)
+	return err
+}
+
+func stageUserChannelMembershipWithPK(batch *engine.Batch, hashSlot HashSlot, pk KeyParts, primaryKey []byte, existing UserChannelMembership, exists bool, membership UserChannelMembership) ([]byte, error) {
 	if exists {
 		if err := userChannelMembershipTable.stageDeleteIndexEntries(batch, hashSlot, existing, pk); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	value := encodeUserChannelMembershipValue(membership)
 	if err := batch.Set(primaryKey, value); err != nil {
-		return err
+		return nil, err
 	}
-	return userChannelMembershipTable.stagePutIndexEntries(batch, hashSlot, membership, pk, value)
+	if err := userChannelMembershipTable.stagePutIndexEntries(batch, hashSlot, membership, pk, value); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
 func resolveUserChannelMembership(existing UserChannelMembership, exists bool, next UserChannelMembership) UserChannelMembership {

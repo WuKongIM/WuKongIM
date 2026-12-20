@@ -34,6 +34,7 @@ const (
 	maxPooledOwnerPushRoutes = 512
 	maxPooledPlanResults     = 4096
 	maxPooledPlanRoutes      = 16384
+	maxPooledPlanScratchFree = 64
 )
 
 type ownerRouteBucket struct {
@@ -50,16 +51,7 @@ type planProcessScratch struct {
 	offlineUIDs    []string
 }
 
-var planProcessScratchPool = sync.Pool{
-	New: func() any {
-		return &planProcessScratch{}
-	},
-}
-
-func putPlanProcessScratch(s *planProcessScratch) {
-	if s == nil {
-		return
-	}
+func resetPlanProcessScratch(s *planProcessScratch) {
 	if cap(s.results) > maxPooledPlanResults {
 		s.results = nil
 	} else {
@@ -90,7 +82,36 @@ func putPlanProcessScratch(s *planProcessScratch) {
 		clear(s.offlineUIDs[:cap(s.offlineUIDs)])
 		s.offlineUIDs = s.offlineUIDs[:0]
 	}
-	planProcessScratchPool.Put(s)
+}
+
+func (r *Runtime) borrowPlanProcessScratch() *planProcessScratch {
+	if r != nil {
+		r.planScratchMu.Lock()
+		if n := len(r.planScratchFree); n > 0 {
+			s := r.planScratchFree[n-1]
+			r.planScratchFree[n-1] = nil
+			r.planScratchFree = r.planScratchFree[:n-1]
+			r.planScratchMu.Unlock()
+			return s
+		}
+		r.planScratchMu.Unlock()
+	}
+	return &planProcessScratch{}
+}
+
+func (r *Runtime) releasePlanProcessScratch(s *planProcessScratch) {
+	if s == nil {
+		return
+	}
+	resetPlanProcessScratch(s)
+	if r == nil {
+		return
+	}
+	r.planScratchMu.Lock()
+	if len(r.planScratchFree) < maxPooledPlanScratchFree {
+		r.planScratchFree = append(r.planScratchFree, s)
+	}
+	r.planScratchMu.Unlock()
 }
 
 func putOfflineDedupScratch(s *offlineDedupScratch) {
@@ -422,6 +443,9 @@ type Runtime struct {
 	pendingAckExpiryNext atomic.Int64
 	// planDeadlines recycles per-plan timeout timers scoped to this Runtime.
 	planDeadlines planDeadlinePool
+	// planScratchMu guards the bounded GC-surviving processPlan scratch freelist.
+	planScratchMu   sync.Mutex
+	planScratchFree []*planProcessScratch
 	// ownerPushHelpers reuses bounded pre-labeled helper goroutines for multi-
 	// owner plan fanout within the current Start/Stop generation.
 	ownerPushHelpers atomic.Pointer[ownerPushWorkerPool]
@@ -782,8 +806,8 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	if r.presence == nil {
 		return newPlanFailure(PlanFailurePhasePresence, plan, 0, 0, ErrPresenceResolverUnavailable)
 	}
-	planScratch := planProcessScratchPool.Get().(*planProcessScratch)
-	defer putPlanProcessScratch(planScratch)
+	planScratch := r.borrowPlanProcessScratch()
+	defer r.releasePlanProcessScratch(planScratch)
 	var resolved []TargetPresenceResult
 	if buffered, ok := r.presence.(TargetPresenceBufferResolver); ok {
 		resolved, planScratch.presenceRoutes = buffered.EndpointsByTargetsInto(ctx, plan.Targets, planScratch.results[:0], planScratch.presenceRoutes[:0])
@@ -2064,6 +2088,10 @@ func (r *Runtime) finishClosedLocked() int {
 	r.quiesceOnce = sync.Once{}
 	r.pendingAckExpiryNext.Store(0)
 	r.planDeadlines.drain()
+	r.planScratchMu.Lock()
+	clear(r.planScratchFree)
+	r.planScratchFree = nil
+	r.planScratchMu.Unlock()
 	r.ackMu.Lock()
 	removed := r.acks.PendingCount()
 	r.acks.Reset()
