@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	maxPooledPresenceGroups      = 4096
-	maxPooledPresenceItems       = 16384
-	maxPooledPresenceScratchFree = 64
+	maxPooledPresenceGroups      = 1024
+	maxPooledPresenceItems       = 2048
+	maxPooledPresenceScratchFree = 256
 	minPooledPresenceScratchCap  = 16
 )
 
@@ -42,25 +42,25 @@ func resetPresenceLookupScratch(s *presenceLookupScratch) {
 	if cap(s.groups) > maxPooledPresenceGroups {
 		s.groups = nil
 	} else {
-		clear(s.groups[:cap(s.groups)])
+		clear(s.groups)
 		s.groups = s.groups[:0]
 	}
 	if cap(s.uidBacking) > maxPooledPresenceItems {
 		s.uidBacking = nil
 	} else {
-		clear(s.uidBacking[:cap(s.uidBacking)])
+		clear(s.uidBacking)
 		s.uidBacking = s.uidBacking[:0]
 	}
 	if cap(s.presenceResults) > maxPooledPresenceGroups {
 		s.presenceResults = nil
 	} else {
-		clear(s.presenceResults[:cap(s.presenceResults)])
+		clear(s.presenceResults)
 		s.presenceResults = s.presenceResults[:0]
 	}
 	if cap(s.presenceRoutes) > maxPooledPresenceItems {
 		s.presenceRoutes = nil
 	} else {
-		clear(s.presenceRoutes[:cap(s.presenceRoutes)])
+		clear(s.presenceRoutes)
 		s.presenceRoutes = s.presenceRoutes[:0]
 	}
 }
@@ -131,7 +131,10 @@ func (r *PresenceResolver) EndpointsByTargetsInto(
 		results = dstResults[:len(batches)]
 		clear(results)
 	} else {
-		allocCap := nextPresenceScratchCap(len(batches), minPooledPresenceScratchCap, maxPooledPresenceGroups)
+		allocCap := len(batches)
+		if dstResults != nil {
+			allocCap = nextPresenceScratchCap(len(batches), minPooledPresenceScratchCap, maxPooledPresenceGroups)
+		}
 		results = make([]runtimedelivery.TargetPresenceResult, len(batches), allocCap)
 	}
 	if len(batches) == 0 {
@@ -145,7 +148,12 @@ func (r *PresenceResolver) EndpointsByTargetsInto(
 	}
 
 	scratch := r.borrowLookupScratch()
-	defer r.releaseLookupScratch(scratch)
+	panicked := true
+	defer func() {
+		if !panicked {
+			r.releaseLookupScratch(scratch)
+		}
+	}()
 
 	if cap(scratch.groups) < len(batches) {
 		allocCap := nextPresenceScratchCap(len(batches), minPooledPresenceScratchCap, maxPooledPresenceGroups)
@@ -201,7 +209,10 @@ func (r *PresenceResolver) EndpointsByTargetsInto(
 		if cap(dstRoutes) >= totalRoutes {
 			routeBacking = dstRoutes[:totalRoutes]
 		} else {
-			allocCap := nextPresenceScratchCap(totalRoutes, minPooledPresenceScratchCap, maxPooledPresenceItems)
+			allocCap := totalRoutes
+			if dstRoutes != nil {
+				allocCap = nextPresenceScratchCap(totalRoutes, minPooledPresenceScratchCap, maxPooledPresenceItems)
+			}
 			routeBacking = make([]onlinedelivery.Route, totalRoutes, allocCap)
 		}
 	} else {
@@ -233,6 +244,7 @@ func (r *PresenceResolver) EndpointsByTargetsInto(
 		results[i].Routes = dst
 		routeOffset += len(routes)
 	}
+	panicked = false
 	return results, routeBacking
 }
 

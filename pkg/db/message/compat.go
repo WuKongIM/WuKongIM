@@ -1376,6 +1376,7 @@ func StoreAppendBatchInto(ctx context.Context, items []AppendBatchItem, resultsD
 		}
 		lane := commitLaneForAppendBatchClass(group.class)
 		storeAppendBatchOwner(ctx, group.owner, items, group.indexes, results, lane, scratch)
+		scratch.resetOwnerSlices()
 	}
 	return results
 }
@@ -1531,13 +1532,19 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	// batch slab whose ownership transfers into commitOwnership.finalize() so
 	// canceled callers never alias an in-flight background commit.
 	batchSlab := acquireAppendBatchSlab(totalBatchRecords, len(indexes), len(spans))
-	defer func() {
-		releaseAppendBatchSlab(batchSlab)
-	}()
 	rowSlab := batchSlab.rows
 	proposalSlab := batchSlab.proposals
 	entrySlab := batchSlab.entries
 	preparedRows := batchSlab.preparedRows
+	defer func() {
+		if batchSlab != nil {
+			batchSlab.rows = rowSlab
+			batchSlab.proposals = proposalSlab
+			batchSlab.entries = entrySlab
+			batchSlab.preparedRows = preparedRows
+			releaseAppendBatchSlab(batchSlab)
+		}
+	}()
 	var pendingResults []appendBatchPendingResult
 	if cap(scratch.pendingResults) >= len(indexes) {
 		pendingResults = scratch.pendingResults[:0]
@@ -1697,6 +1704,9 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 			}
 			itemDetail.End()
 			if prepareErr != nil {
+				clear(rowsDst[:cap(rowsDst)])
+				clear(propsDst[:cap(propsDst)])
+				clear(entriesDst[:cap(entriesDst)])
 				results[index].Err = prepareErr
 				results[index].Outcome = appendOutcomeForPreCommitError(prepareErr)
 				var gap *exactAppendGapError
@@ -1724,6 +1734,15 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 					entrySlab = entrySlab[:len(entrySlab)+len(prepared.entries)]
 					entryAdv = true
 				}
+			}
+			if !rowAdv && cap(rowsDst) > 0 {
+				clear(rowsDst[:cap(rowsDst)])
+			}
+			if !propAdv && cap(propsDst) > 0 {
+				clear(propsDst[:cap(propsDst)])
+			}
+			if !entryAdv && cap(entriesDst) > 0 {
+				clear(entriesDst[:cap(entriesDst)])
 			}
 			prepared.index = index
 			results[index].BaseOffset = prepared.baseOffset
@@ -4592,8 +4611,12 @@ func commitPreparedRowsBatchResultWithSlabs(ctx context.Context, owner *Engine, 
 		}
 		appendEntries, checkpointEntries, duplicate = preparedCommitEntriesInto(prepared, appendDst, cpDst)
 		if batchSlab != nil {
-			batchSlab.appendEntries = appendEntries
-			batchSlab.checkpointEntries = checkpointEntries
+			if appendEntries != nil {
+				batchSlab.appendEntries = appendEntries
+			}
+			if checkpointEntries != nil {
+				batchSlab.checkpointEntries = checkpointEntries
+			}
 		}
 		if len(appendEntries) == 0 {
 			return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted, Err: channel.ErrInvalidArgument}

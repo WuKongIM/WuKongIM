@@ -32,9 +32,9 @@ const (
 	inlineOwnerPushDupLimit  = 256
 	inlineOwnerPushDupSlots  = 512
 	maxPooledOwnerPushRoutes = 512
-	maxPooledPlanResults     = 4096
-	maxPooledPlanRoutes      = 16384
-	maxPooledPlanScratchFree = 64
+	maxPooledPlanResults     = 1024
+	maxPooledPlanRoutes      = 2048
+	maxPooledPlanScratchFree = 256
 )
 
 type ownerRouteBucket struct {
@@ -55,31 +55,31 @@ func resetPlanProcessScratch(s *planProcessScratch) {
 	if cap(s.results) > maxPooledPlanResults {
 		s.results = nil
 	} else {
-		clear(s.results[:cap(s.results)])
+		clear(s.results)
 		s.results = s.results[:0]
 	}
 	if cap(s.presenceRoutes) > maxPooledPlanRoutes {
 		s.presenceRoutes = nil
 	} else {
-		clear(s.presenceRoutes[:cap(s.presenceRoutes)])
+		clear(s.presenceRoutes)
 		s.presenceRoutes = s.presenceRoutes[:0]
 	}
 	if cap(s.ownerRoutes) > maxPooledPlanRoutes {
 		s.ownerRoutes = nil
 	} else {
-		clear(s.ownerRoutes[:cap(s.ownerRoutes)])
+		clear(s.ownerRoutes)
 		s.ownerRoutes = s.ownerRoutes[:0]
 	}
 	if cap(s.owners) > maxPooledPlanResults {
 		s.owners = nil
 	} else {
-		clear(s.owners[:cap(s.owners)])
+		clear(s.owners)
 		s.owners = s.owners[:0]
 	}
 	if cap(s.offlineUIDs) > maxPooledPlanResults {
 		s.offlineUIDs = nil
 	} else {
-		clear(s.offlineUIDs[:cap(s.offlineUIDs)])
+		clear(s.offlineUIDs)
 		s.offlineUIDs = s.offlineUIDs[:0]
 	}
 }
@@ -807,7 +807,12 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		return newPlanFailure(PlanFailurePhasePresence, plan, 0, 0, ErrPresenceResolverUnavailable)
 	}
 	planScratch := r.borrowPlanProcessScratch()
-	defer r.releasePlanProcessScratch(planScratch)
+	panicked := true
+	defer func() {
+		if !panicked {
+			r.releasePlanProcessScratch(planScratch)
+		}
+	}()
 	var resolved []TargetPresenceResult
 	if buffered, ok := r.presence.(TargetPresenceBufferResolver); ok {
 		resolved, planScratch.presenceRoutes = buffered.EndpointsByTargetsInto(ctx, plan.Targets, planScratch.results[:0], planScratch.presenceRoutes[:0])
@@ -897,6 +902,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	}
 	r.notifyOfflineSafely(ctx, plan, offline)
 	if totalRoutes == 0 {
+		panicked = false
 		return firstErr
 	}
 
@@ -927,6 +933,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		if sample := r.runOwnerBatches(ctx, plan, resolved, bucket.nodeID, routes); sample.Err != nil && firstErr == nil {
 			firstErr = &planFailureError{sample: sample}
 		}
+		panicked = false
 		return firstErr
 	}
 
@@ -938,8 +945,8 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			multiOwners = planScratch.owners[:inlineOwnerCount]
 		} else {
 			multiOwners = make([]ownerRouteBucket, inlineOwnerCount)
-			planScratch.owners = multiOwners
 		}
+		planScratch.owners = multiOwners
 		copy(multiOwners, inlineOwners[:inlineOwnerCount])
 	}
 	var routeBacking []onlinedelivery.Route
@@ -947,8 +954,8 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		routeBacking = planScratch.ownerRoutes[:totalRoutes]
 	} else {
 		routeBacking = make([]onlinedelivery.Route, totalRoutes)
-		planScratch.ownerRoutes = routeBacking
 	}
+	planScratch.ownerRoutes = routeBacking
 	nextOffset := 0
 	for idx := range multiOwners {
 		multiOwners[idx].offset = nextOffset
@@ -988,7 +995,9 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 			cursors[ownerIdx] = pos + 1
 		}
 	}
-	return r.runMultiOwnerBatches(ctx, plan, resolved, multiOwners, routeBacking, firstErr)
+	err := r.runMultiOwnerBatches(ctx, plan, resolved, multiOwners, routeBacking, firstErr)
+	panicked = false
+	return err
 }
 
 func (r *Runtime) runMultiOwnerBatches(

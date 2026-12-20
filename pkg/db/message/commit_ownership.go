@@ -17,8 +17,8 @@ const (
 	maxPooledCommitMutations   = 256
 	maxPooledAppendBatchSlab   = 256
 	maxPooledAppendEntrySlices = 256
-	// Bound GC-surviving append freelists to peak concurrent local+peer workers.
-	maxPooledAppendFreelist = 64
+	// Bound GC-surviving append freelists above peak concurrent local+peer workers.
+	maxPooledAppendFreelist = 256
 	minPooledAppendSlabCap  = 8
 )
 
@@ -105,50 +105,32 @@ func acquireAppendBatchScratch() *appendBatchScratch {
 	return &appendBatchScratch{}
 }
 
-func releaseAppendBatchScratch(s *appendBatchScratch) {
+func (s *appendBatchScratch) resetOwnerSlices() {
 	if s == nil {
 		return
 	}
-	clear(s.activeStoreList[:cap(s.activeStoreList)])
-	if cap(s.activeStoreList) > maxPooledAppendBatchSlab {
-		s.activeStoreList = nil
-	} else {
-		s.activeStoreList = s.activeStoreList[:0]
-	}
-	if s.activeStoreSet != nil {
-		if len(s.activeStoreSet) > maxPooledAppendBatchSlab {
-			s.activeStoreSet = nil
-		} else {
-			clear(s.activeStoreSet)
-		}
-	}
-	if cap(s.groupIndexes) > maxPooledAppendBatchSlab {
-		s.groupIndexes = nil
-	} else {
-		s.groupIndexes = s.groupIndexes[:0]
-	}
-	clear(s.pairs[:cap(s.pairs)])
 	if cap(s.pairs) > maxPooledAppendBatchSlab {
 		s.pairs = nil
 	} else {
+		clear(s.pairs)
 		s.pairs = s.pairs[:0]
 	}
-	clear(s.spans[:cap(s.spans)])
 	if cap(s.spans) > maxPooledAppendBatchSlab {
 		s.spans = nil
 	} else {
+		clear(s.spans)
 		s.spans = s.spans[:0]
 	}
-	clear(s.entries[:cap(s.entries)])
 	if cap(s.entries) > maxPooledAppendEntrySlices {
 		s.entries = nil
 	} else {
+		clear(s.entries)
 		s.entries = s.entries[:0]
 	}
-	clear(s.checkpointEntries[:cap(s.checkpointEntries)])
 	if cap(s.checkpointEntries) > maxPooledAppendEntrySlices {
 		s.checkpointEntries = nil
 	} else {
+		clear(s.checkpointEntries)
 		s.checkpointEntries = s.checkpointEntries[:0]
 	}
 	if cap(s.lockedFlags) > maxPooledAppendEntrySlices {
@@ -166,6 +148,31 @@ func releaseAppendBatchScratch(s *appendBatchScratch) {
 	} else {
 		s.pendingResults = s.pendingResults[:0]
 	}
+}
+
+func releaseAppendBatchScratch(s *appendBatchScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.activeStoreList) > maxPooledAppendBatchSlab {
+		s.activeStoreList = nil
+	} else {
+		clear(s.activeStoreList)
+		s.activeStoreList = s.activeStoreList[:0]
+	}
+	if s.activeStoreSet != nil {
+		if len(s.activeStoreSet) > maxPooledAppendBatchSlab {
+			s.activeStoreSet = nil
+		} else {
+			clear(s.activeStoreSet)
+		}
+	}
+	if cap(s.groupIndexes) > maxPooledAppendBatchSlab {
+		s.groupIndexes = nil
+	} else {
+		s.groupIndexes = s.groupIndexes[:0]
+	}
+	s.resetOwnerSlices()
 	if s.stagedCommands != nil {
 		if len(s.stagedCommands) > maxPooledAppendBatchSlab {
 			s.stagedCommands = nil
@@ -256,40 +263,40 @@ func releaseAppendBatchSlab(slab *appendBatchSlab) {
 	if slab == nil {
 		return
 	}
-	clear(slab.rows[:cap(slab.rows)])
 	if cap(slab.rows) > maxPooledAppendBatchSlab {
 		slab.rows = nil
 	} else {
+		clear(slab.rows)
 		slab.rows = slab.rows[:0]
 	}
-	clear(slab.proposals[:cap(slab.proposals)])
 	if cap(slab.proposals) > maxPooledAppendBatchSlab {
 		slab.proposals = nil
 	} else {
+		clear(slab.proposals)
 		slab.proposals = slab.proposals[:0]
 	}
-	clear(slab.entries[:cap(slab.entries)])
 	if cap(slab.entries) > maxPooledAppendBatchSlab {
 		slab.entries = nil
 	} else {
+		clear(slab.entries)
 		slab.entries = slab.entries[:0]
 	}
-	clear(slab.preparedRows[:cap(slab.preparedRows)])
 	if cap(slab.preparedRows) > maxPooledAppendBatchSlab {
 		slab.preparedRows = nil
 	} else {
+		clear(slab.preparedRows)
 		slab.preparedRows = slab.preparedRows[:0]
 	}
-	clear(slab.appendEntries[:cap(slab.appendEntries)])
 	if cap(slab.appendEntries) > maxPooledAppendEntrySlices {
 		slab.appendEntries = nil
 	} else {
+		clear(slab.appendEntries)
 		slab.appendEntries = slab.appendEntries[:0]
 	}
-	clear(slab.checkpointEntries[:cap(slab.checkpointEntries)])
 	if cap(slab.checkpointEntries) > maxPooledAppendEntrySlices {
 		slab.checkpointEntries = nil
 	} else {
+		clear(slab.checkpointEntries)
 		slab.checkpointEntries = slab.checkpointEntries[:0]
 	}
 	appendBatchSlabFreeMu.Lock()

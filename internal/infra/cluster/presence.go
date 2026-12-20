@@ -440,7 +440,7 @@ type presenceLeaderBatchScratch struct {
 }
 
 const (
-	maxPooledPresenceLeaderScratchFree = 64
+	maxPooledPresenceLeaderScratchFree = 256
 	minPooledPresenceLeaderCap         = 16
 	minPooledPresenceLeaderScratchCap  = 32
 )
@@ -498,16 +498,16 @@ func resetPresenceLeaderBucket(b *presenceLeaderBucket) {
 	b.items = 0
 	b.offset = 0
 	b.next = 0
-	clear(b.tmpResults[:cap(b.tmpResults)])
 	if cap(b.tmpResults) > maxPooledPresenceLeaderGroups {
 		b.tmpResults = nil
 	} else {
+		clear(b.tmpResults)
 		b.tmpResults = b.tmpResults[:0]
 	}
-	clear(b.tmpRoutes[:cap(b.tmpRoutes)])
 	if cap(b.tmpRoutes) > maxPooledPresenceLeaderTmpRoutes {
 		b.tmpRoutes = nil
 	} else {
+		clear(b.tmpRoutes)
 		b.tmpRoutes = b.tmpRoutes[:0]
 	}
 }
@@ -520,14 +520,11 @@ func (c *PresenceAuthorityClient) releasePresenceLeaderBatchScratch(s *presenceL
 	for i := 0; i < inlineLimit; i++ {
 		resetPresenceLeaderBucket(&s.inlineBuckets[i])
 	}
-	for i := range s.extraBuckets {
-		resetPresenceLeaderBucket(&s.extraBuckets[i])
-	}
 	s.extraBuckets = nil
-	clear(s.groups[:cap(s.groups)])
 	if cap(s.groups) > maxPooledPresenceLeaderGroups {
 		s.groups = nil
 	} else {
+		clear(s.groups)
 		s.groups = s.groups[:0]
 	}
 	if cap(s.indexes) > maxPooledPresenceLeaderGroups {
@@ -598,7 +595,10 @@ func reusePresenceResultsSlice(dst []presence.EndpointLookupResult, n int) []pre
 		clear(out)
 		return out
 	}
-	allocCap := nextPresenceLeaderCap(n, minPooledPresenceLeaderCap, maxPooledPresenceLeaderGroups)
+	allocCap := n
+	if dst != nil {
+		allocCap = nextPresenceLeaderCap(n, minPooledPresenceLeaderCap, maxPooledPresenceLeaderGroups)
+	}
 	return make([]presence.EndpointLookupResult, n, allocCap)
 }
 
@@ -667,8 +667,11 @@ func (c *PresenceAuthorityClient) endpointsByTargetsOnceInto(
 	results := reusePresenceResultsSlice(dstResults, len(groups))
 	scratch := c.borrowPresenceLeaderBatchScratch()
 	leaderCount := 0
+	panicked := true
 	defer func() {
-		c.releasePresenceLeaderBatchScratch(scratch, leaderCount)
+		if !panicked {
+			c.releasePresenceLeaderBatchScratch(scratch, leaderCount)
+		}
 	}()
 
 	totalActiveGroups := 0
@@ -686,6 +689,7 @@ func (c *PresenceAuthorityClient) endpointsByTargetsOnceInto(
 		totalActiveGroups++
 	}
 	if leaderCount == 0 {
+		panicked = false
 		return results, dstRoutes[:0]
 	}
 
@@ -748,6 +752,7 @@ func (c *PresenceAuthorityClient) endpointsByTargetsOnceInto(
 			results[outIdx] = presence.EndpointLookupResult{Routes: routes[start:end:end]}
 		}
 	}
+	panicked = false
 	return results, routes
 }
 
@@ -1021,6 +1026,8 @@ func (c *PresenceAuthorityClient) processSinglePresenceEndpointLeaderInto(
 	}
 	defer func() {
 		if recover() != nil {
+			clear(dstResults[:cap(dstResults)])
+			clear(dstRoutes[:cap(dstRoutes)])
 			results = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(dstResults, len(groups)), nil, errPresenceEndpointLookupPanic)
 			routes = dstRoutes[:0]
 		}
@@ -1054,6 +1061,8 @@ func (c *PresenceAuthorityClient) processSinglePresenceEndpointLeaderInto(
 		if buffered, ok := c.local.(presenceLocalTargetBatchBufferAuthority); ok {
 			localResults, localRoutes := buffered.EndpointsByTargetsInto(ctx, groups, dstResults, dstRoutes)
 			if len(localResults) != len(groups) {
+				clear(localResults)
+				clear(localRoutes)
 				err := fmt.Errorf("%w: aligned local endpoint result count %d does not match group count %d", authoritypresence.ErrRouteNotReady, len(localResults), len(groups))
 				results = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(dstResults, len(groups)), nil, err)
 				return results, localRoutes[:0]
@@ -1081,10 +1090,16 @@ func (c *PresenceAuthorityClient) processSinglePresenceEndpointLeaderInto(
 	}
 	remoteResults, remoteRoutes, err := c.callRemoteEndpointsByTargetsInto(ctx, leaderNodeID, groups, items, dstResults, dstRoutes)
 	if err != nil {
+		clear(dstResults[:cap(dstResults)])
+		clear(dstRoutes[:cap(dstRoutes)])
+		clear(remoteResults)
+		clear(remoteRoutes)
 		results = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(dstResults, len(groups)), nil, err)
 		return results, routes
 	}
 	if len(remoteResults) != len(groups) {
+		clear(remoteResults)
+		clear(remoteRoutes)
 		err := fmt.Errorf("%w: aligned endpoint result count %d does not match group count %d", authoritypresence.ErrRouteNotReady, len(remoteResults), len(groups))
 		results = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(dstResults, len(groups)), nil, err)
 		return results, remoteRoutes[:0]
@@ -1106,6 +1121,9 @@ func (c *PresenceAuthorityClient) processPresenceLeaderBucket(
 	}
 	defer func() {
 		if recover() != nil {
+			clear(b.tmpResults[:cap(b.tmpResults)])
+			clear(b.tmpRoutes[:cap(b.tmpRoutes)])
+			b.tmpRoutes = b.tmpRoutes[:0]
 			b.tmpResults = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(b.tmpResults, len(batchGroups)), nil, errPresenceEndpointLookupPanic)
 		}
 		if observer != nil {
@@ -1139,6 +1157,7 @@ func (c *PresenceAuthorityClient) processPresenceLeaderBucket(
 			localResults, localRoutes := buffered.EndpointsByTargetsInto(ctx, batchGroups, b.tmpResults[:0], b.tmpRoutes[:0])
 			b.tmpRoutes = localRoutes
 			if len(localResults) != len(batchGroups) {
+				clear(localResults)
 				err := fmt.Errorf("%w: aligned local endpoint result count %d does not match group count %d", authoritypresence.ErrRouteNotReady, len(localResults), len(batchGroups))
 				b.tmpResults = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(b.tmpResults, len(batchGroups)), nil, err)
 				return
@@ -1167,12 +1186,18 @@ func (c *PresenceAuthorityClient) processPresenceLeaderBucket(
 		return
 	}
 	remoteResults, remoteRoutes, err := c.callRemoteEndpointsByTargetsInto(ctx, b.leaderNodeID, batchGroups, b.items, b.tmpResults[:0], b.tmpRoutes[:0])
-	b.tmpRoutes = remoteRoutes
 	if err != nil {
+		clear(b.tmpResults[:cap(b.tmpResults)])
+		clear(b.tmpRoutes[:cap(b.tmpRoutes)])
+		clear(remoteResults)
+		clear(remoteRoutes)
+		b.tmpRoutes = b.tmpRoutes[:0]
 		b.tmpResults = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(b.tmpResults, len(batchGroups)), nil, err)
 		return
 	}
+	b.tmpRoutes = remoteRoutes
 	if len(remoteResults) != len(batchGroups) {
+		clear(remoteResults)
 		err := fmt.Errorf("%w: aligned endpoint result count %d does not match group count %d", authoritypresence.ErrRouteNotReady, len(remoteResults), len(batchGroups))
 		b.tmpResults = fillPresenceEndpointLookupErrors(reusePresenceResultsSlice(b.tmpResults, len(batchGroups)), nil, err)
 		return
