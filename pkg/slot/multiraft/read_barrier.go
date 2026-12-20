@@ -782,7 +782,8 @@ func (g *slot) hasPendingInlineBlocker() bool {
 		len(g.controls) > 0 ||
 		g.tickPending ||
 		len(g.storageCompletions) > 0 ||
-		g.compactionPending
+		g.compactionPending ||
+		g.compactionDone != nil
 }
 
 func (r *Runtime) tryInlineReadBarrier(g *slot, req *readBarrierRequest, batchTx *batchTransport) bool {

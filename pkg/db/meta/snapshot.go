@@ -90,6 +90,73 @@ type slotSnapshotMeta struct {
 
 const maxSlotSnapshotPreallocBytes = 64 << 20
 
+// PinnedHashSlotSnapshot holds a point-in-time engine snapshot for a
+// normalized set of hash slots so callers can materialize the portable WKDB
+// snapshot payload without holding hash-slot write locks or blocking writes.
+// Callers must always call Close to release the pinned engine snapshot.
+type PinnedHashSlotSnapshot struct {
+	db        *MetaDB
+	hashSlots []HashSlot
+	view      *engine.Snapshot
+	closed    bool
+}
+
+// PinHashSlotSnapshot captures a point-in-time engine snapshot for hashSlots.
+// Hash-slot locks are held only for the duration of pinning the engine view
+// and released immediately before returning.
+func (db *MetaDB) PinHashSlotSnapshot(ctx context.Context, hashSlots []uint16) (*PinnedHashSlotSnapshot, error) {
+	normalized, err := normalizeSnapshotHashSlots(hashSlots)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSnapshotDB(ctx, db); err != nil {
+		return nil, err
+	}
+	unlock := db.lockHashSlots(normalized)
+	view, err := db.engine.NewSnapshot()
+	unlock()
+	if err != nil {
+		return nil, err
+	}
+	return &PinnedHashSlotSnapshot{
+		db:        db,
+		hashSlots: normalized,
+		view:      view,
+	}, nil
+}
+
+// ExportWithPrefix materializes all row, index, and system data from the pinned
+// view with prefixLen leading zero bytes reserved in Data[0:prefixLen].
+// The portable WKDB payload and its CRC32 cover strictly Data[prefixLen:], and
+// Stats.Bytes reports len(Data)-prefixLen so callers can stamp an outer header
+// in-place without copying the full snapshot payload a second time.
+func (p *PinnedHashSlotSnapshot) ExportWithPrefix(ctx context.Context, prefixLen int) (SlotSnapshot, error) {
+	if prefixLen < 0 {
+		return SlotSnapshot{}, dberrors.ErrInvalidArgument
+	}
+	if p == nil || p.closed || p.view == nil || p.db == nil {
+		return SlotSnapshot{}, dberrors.ErrClosed
+	}
+	if err := contextErr(ctx); err != nil {
+		return SlotSnapshot{}, err
+	}
+	return p.db.exportHashSlotSnapshot(ctx, p.view, p.hashSlots, prefixLen)
+}
+
+// Close releases the underlying pinned engine snapshot. It is idempotent.
+func (p *PinnedHashSlotSnapshot) Close() error {
+	if p == nil || p.closed {
+		return nil
+	}
+	p.closed = true
+	if p.view == nil {
+		return nil
+	}
+	err := p.view.Close()
+	p.view = nil
+	return err
+}
+
 // ExportHashSlotSnapshot exports all row, index, and system data for hashSlots.
 func (db *MetaDB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16) (SlotSnapshot, error) {
 	return db.ExportHashSlotSnapshotWithPrefix(ctx, hashSlots, 0)
@@ -113,14 +180,25 @@ func (db *MetaDB) ExportHashSlotSnapshotWithPrefix(ctx context.Context, hashSlot
 	}
 	unlock := db.lockHashSlots(normalized)
 	defer unlock()
+	return db.exportHashSlotSnapshot(ctx, nil, normalized, prefixLen)
+}
 
+func (db *MetaDB) exportHashSlotSnapshot(ctx context.Context, view *engine.Snapshot, normalized []HashSlot, prefixLen int) (SlotSnapshot, error) {
 	prealloc := db.estimateSlotSnapshotPayloadCap(normalized) + prefixLen
 	data, countPos := beginSlotSnapshotPayloadWithPrefixAndCap(normalized, prefixLen, prealloc)
 	entryCount := 0
 	for _, hashSlot := range normalized {
 		slotStart := len(data)
 		for _, span := range hashSlotAllDataSpans(hashSlot) {
-			iter, err := db.engine.NewIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
+			var (
+				iter *engine.Iter
+				err  error
+			)
+			if view != nil {
+				iter, err = view.NewIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
+			} else {
+				iter, err = db.engine.NewIter(engine.Span{Start: span.Start, End: span.End}, engine.IterOptions{})
+			}
 			if err != nil {
 				return SlotSnapshot{}, err
 			}

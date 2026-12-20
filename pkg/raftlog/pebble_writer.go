@@ -118,6 +118,7 @@ type persistentWriteState struct {
 type saveOp struct {
 	state                persistentWriteState
 	allowSnapshotReplace bool
+	minAppliedIndex      uint64
 }
 
 type markAppliedOp struct {
@@ -597,6 +598,16 @@ func (op saveOp) applyWithScratch(batch *pebble.Batch, state *scopeWriteState, s
 		if err := batch.Set(hsKey[:], hsData, nil); err != nil {
 			return err
 		}
+	}
+
+	if op.minAppliedIndex > state.meta.AppliedIndex {
+		var value [appliedIndexSize]byte
+		binary.BigEndian.PutUint64(value[:], op.minAppliedIndex)
+		key := encodeMetaKeyFixed(scope, recordTypeAppliedIndex)
+		if err := batch.Set(key[:], value[:], nil); err != nil {
+			return err
+		}
+		state.meta.AppliedIndex = op.minAppliedIndex
 	}
 
 	state.hardState = hs

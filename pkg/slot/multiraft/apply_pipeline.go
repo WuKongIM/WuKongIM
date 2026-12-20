@@ -24,6 +24,10 @@ type applyTask struct {
 	// pipeline lock; a zero term keeps the original one-task behavior.
 	batchTerm      uint64
 	batchLastIndex uint64
+	// checkpointPersist, when non-nil, persists a re-anchored recovery
+	// checkpoint on the serialized per-Slot apply lane without blocking the
+	// Raft owner on a synchronous MetaDB fsync.
+	checkpointPersist *RecoveryCheckpoint
 }
 
 type applyQueue struct {
@@ -407,6 +411,23 @@ func (p *applyPipeline) waitQueueRetired(slotID SlotID, q *applyQueue) {
 // runApplyBatch applies one frozen prefix and publishes each original Ready
 // completion only after its shared durable boundary or terminal failure.
 func (g *slot) runApplyBatch(ctx context.Context, tasks []applyTask) {
+	if len(tasks) == 1 && tasks[0].checkpointPersist != nil {
+		proof := *tasks[0].checkpointPersist
+		tasks[0] = applyTask{}
+		defer g.finishApply()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if g.hasFatalErr() {
+			return
+		}
+		if fsm, ok := g.stateMachine.(CheckpointStateMachine); ok {
+			if err := fsm.PersistRecoveryCheckpoint(ctx, proof); err != nil {
+				g.logCompactionWarning(err, proof.AppliedIndex)
+			}
+		}
+		return
+	}
 	appliedBefore := tasks[0].appliedBefore
 	var groups [storageSlotOwners][]raftpb.Entry
 	for i := range tasks {

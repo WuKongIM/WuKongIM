@@ -176,6 +176,15 @@ func (db *DB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16) (S
 	return db.meta.ExportHashSlotSnapshot(ctx, hashSlots)
 }
 
+// PinHashSlotSnapshot captures a point-in-time engine view for selected hash
+// slots without holding hash-slot locks across payload materialization.
+func (db *DB) PinHashSlotSnapshot(ctx context.Context, hashSlots []uint16) (*PinnedHashSlotSnapshot, error) {
+	if db == nil || db.meta == nil {
+		return nil, dberrors.ErrClosed
+	}
+	return db.meta.PinHashSlotSnapshot(ctx, hashSlots)
+}
+
 // ExportHashSlotSnapshotWithPrefix exports selected hash slots with prefixLen
 // leading zero bytes reserved for an outer caller header.
 func (db *DB) ExportHashSlotSnapshotWithPrefix(ctx context.Context, hashSlots []uint16, prefixLen int) (SlotSnapshot, error) {

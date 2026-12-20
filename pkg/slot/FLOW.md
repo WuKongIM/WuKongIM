@@ -53,9 +53,7 @@ plugin, migration, message projections, and MQTT session state.
    Original leases/results/responses stay separate; later arrivals wait for another turn. Network messages progress during Save while count capacity remains. The runtime batches normal
    entries, flushes before configuration changes, and atomically applies an
    ownership-validated FSM batch before persisting apply and completing futures.
-   Durable Slot storage owns snapshot payload bytes; the Raft memory view keeps
-   only the matching index, term, and membership boundary and loads the payload
-   from durable storage only when a lagging peer needs snapshot transfer.
+   Durable Slot storage owns snapshot payload bytes; the Raft memory view keeps only the matching index, term, and membership boundary and loads the payload from durable storage only when a lagging peer needs snapshot transfer. Supporting `PinnedSnapshotStateMachine`s (`fsm.stateMachine`) run automatic log compaction off the Slot owner loop: the owner pins a point-in-time MetaDB view and captures recovery-epoch continuity in sub-ms time, a Runtime-paced background worker (at most one automatic compaction per Runtime at a time with `min(CheckInterval/2, 2s)` cooldown, FIFO deferred dispatch, and deterministic `[0, TriggerEntries/4)` initial stagger for `TriggerEntries >= 64`) materializes the prefixed payload, computes its digest, and persists snapshot+monotonic `AppliedIndex` atomically via `AtomicSnapshotAppliedStorage.SaveSnapshotWithApplied` (staging external chunks outside `lockScopeMutation` with narrowed `snapshotLifecycleMu`), and owner finalization re-anchors `RecoveryCheckpoint` across concurrent tail entries (persisting on the per-Slot `applyPipeline` lane) before compacting `MemoryStorage`; post-`ConfChange` snapshot refreshes, manual `CompactLog`, external snapshot replacement, incoming `MsgSnap`, `CloseSlot`, `ReloadSlot`, and `Runtime.Close` cancel and fence in-flight automatic compaction and refresh synchronously so Raft never ships a pre-`ConfChange` snapshot to a newly added learner.
    Fenced startup verifies pinned snapshots and optional FSM proofs against engine
    continuity, identity, ownership and exact Raft history. Valid proofs skip rewriting;
    otherwise bounded installation publishes its watermark before registration.
@@ -111,8 +109,7 @@ plugin, migration, message projections, and MQTT session state.
   Network Step rejects local-storage types/endpoints; only private completions deliver those responses.
 - Recovery starts at a verified snapshot/certified FSM boundary and replays its
   committed suffix; a watermark alone cannot skip replay. Unknown or migration writes invalidate
-  all proofs; disjoint FSM writes invalidate only their own. Compaction reanchors
-  after durable snapshot publication. Snapshotless legacy
+  all proofs; disjoint FSM writes invalidate only their own. Compaction reanchors after durable snapshot publication (advancing across entries applied while async compaction ran and persisting on the per-Slot apply lane). Snapshotless legacy
   recovery keeps watermark semantics without certifying unknown state.
 - Ordinary and CMD membership progress is monotonic and UID-owned. Removed
   conversation table IDs stay reserved and must not be reused.

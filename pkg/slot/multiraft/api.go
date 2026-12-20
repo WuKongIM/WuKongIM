@@ -23,6 +23,7 @@ func (r *Runtime) Close() error {
 		slots = append(slots, g)
 		g.mu.Lock()
 		g.closed = true
+		g.cancelAsyncCompactionLocked()
 		completions = append(completions, g.failPendingLocked(ErrRuntimeClosed)...)
 		g.mu.Unlock()
 	}
@@ -48,6 +49,7 @@ func (r *Runtime) Close() error {
 			r.apply.waitQueueRetired(g.id, applyQueue)
 		}
 	}
+	r.compactionWG.Wait()
 	if r.apply != nil {
 		r.apply.close()
 	}
@@ -163,6 +165,7 @@ func (r *Runtime) CloseSlot(ctx context.Context, slotID SlotID) error {
 	}
 	g.mu.Lock()
 	g.closed = true
+	g.cancelAsyncCompactionLocked()
 	completions := g.failPendingLocked(ErrSlotClosed)
 	delete(r.slots, slotID)
 	r.opening[slotID] = struct{}{}
@@ -170,6 +173,7 @@ func (r *Runtime) CloseSlot(ctx context.Context, slotID SlotID) error {
 	defer r.finishOpen(slotID)
 	r.mu.Unlock()
 	g.mu.Unlock()
+	r.removeDeferredCompaction(slotID)
 	dispatchFutureCompletions(completions)
 	var applyQueue *applyQueue
 	if r.apply != nil {
@@ -208,6 +212,7 @@ func (r *Runtime) ReloadSlot(ctx context.Context, slotID SlotID) error {
 	}
 	current.mu.Lock()
 	current.closed = true
+	current.cancelAsyncCompactionLocked()
 	completions := current.failPendingLocked(ErrSlotClosed)
 	delete(r.slots, slotID)
 	r.opening[slotID] = struct{}{}
@@ -215,6 +220,7 @@ func (r *Runtime) ReloadSlot(ctx context.Context, slotID SlotID) error {
 	defer r.finishOpen(slotID)
 	r.mu.Unlock()
 	current.mu.Unlock()
+	r.removeDeferredCompaction(slotID)
 	dispatchFutureCompletions(completions)
 
 	var applyQueue *applyQueue

@@ -32,7 +32,7 @@ It does not own product business policy or expose engine-specific APIs.
    iterator while preserving deduplicated input discovery order.
 3. Snapshot and restore cover registered row, index, and system spans; restore
    installs isolated portable metadata, replays ordered Slot FSM commands, and
-   verifies canonical digests.
+   verifies canonical digests. `PinHashSlotSnapshot` briefly locks the target hash slots only to pin an engine snapshot so `ExportWithPrefix` materializes WKDB bytes without holding write locks; callers must close pinned handles before closing the database.
    Ordinary and semantic backup streams release their pinned view before
    publishing terminal EOF/error. Close unblocks the writer and joins that
    owner, including cancellation and repeated/concurrent Close.

@@ -42,18 +42,24 @@ type slot struct {
 	// Close/fatal need not clear it; a replacement generation starts unpaused.
 	storageCountPaused bool
 	// storagePipeline owns bounded append work; only the Raft owner consumes completions.
-	storagePipeline          *storagePipeline
-	storageTasks             int
-	storageCompletions       []storageCompletion
-	inlineStorageCompletions [storageSlotOwners]storageCompletion
-	storageWake              chan struct{}
-	storageNotify            func()
-	compactionPending        bool
-	compactionRefresh        bool
-	closed                   bool
-	fatalErr                 error
-	cond                     *sync.Cond
-	processing               bool
+	storagePipeline             *storagePipeline
+	storageTasks                int
+	storageCompletions          []storageCompletion
+	inlineStorageCompletions    [storageSlotOwners]storageCompletion
+	storageWake                 chan struct{}
+	storageNotify               func()
+	compactionPending           bool
+	compactionRefresh           bool
+	compactionInFlight          bool
+	compactionDone              *asyncCompactionResult
+	compactionEpoch             uint64
+	compactionCtxCancel         context.CancelFunc
+	compactionPinDeferrals      int
+	compactionFinalizeDeferrals int
+	closed                      bool
+	fatalErr                    error
+	cond                        *sync.Cond
+	processing                  bool
 	// applying counts async apply tasks that have been accepted for this Slot.
 	applying       int
 	rawNode        *raft.RawNode
@@ -459,7 +465,7 @@ func newSlot(ctx context.Context, nodeID NodeID, logger wklog.Logger, raftOpts R
 		rawNode:                     rawNode,
 		durableAppliedIndex:         appliedIndex,
 		durableConfigAppliedIndex:   configAppliedIndex,
-		compactor:                   newLogCompactor(raftOpts.LogCompaction, snapshot.Metadata.Index),
+		compactor:                   newLogCompactorForSlot(raftOpts.LogCompaction, snapshot.Metadata.Index, nodeID, opts.ID),
 		maxQueuedRequests:           raftOpts.MaxQueuedRequests,
 		maxQueuedControls:           raftOpts.MaxQueuedControls,
 		maxQueuedBackgroundControls: raftOpts.MaxQueuedBackgroundControls,
@@ -697,6 +703,10 @@ func (g *slot) processControls(ctx context.Context) bool {
 				owner := g.beginOwnerStorage(0, ownerOtherCompaction)
 				defer owner.end()
 				if err := g.waitStorageIdle(action.compact.ctx, owner); err != nil {
+					action.compact.resp <- logCompactionResponse{err: err}
+					return
+				}
+				if err := g.fenceAsyncCompaction(action.compact.ctx); err != nil {
 					action.compact.resp <- logCompactionResponse{err: err}
 					return
 				}
@@ -1111,6 +1121,15 @@ func (g *slot) processReadyWithBatch(ctx context.Context, transport Transport, b
 	if err := g.waitStorageIdle(ctx, owner); err != nil {
 		g.fail(err)
 		return true, false
+	}
+	if synchronous {
+		// Fence any in-flight async compaction before incoming MsgSnap restore
+		// or synchronous ConfChange application so durable/in-memory snapshot
+		// state never races membership transitions.
+		if err := g.fenceAsyncCompaction(ctx); err != nil {
+			g.fail(err)
+			return true, false
+		}
 	}
 	if !g.shouldProcess() {
 		return true, false
@@ -2207,17 +2226,24 @@ func (g *slot) beginApply() error {
 
 func (g *slot) finishApply() {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.applying > 0 {
 		g.applying--
 	}
 	if g.cond != nil {
 		g.cond.Broadcast()
 	}
+	wake := g.storageWake
+	g.mu.Unlock()
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (g *slot) waitIdleLocked() {
-	for g.processing || g.applying > 0 || g.storageTasks > 0 {
+	for g.processing || g.applying > 0 || g.storageTasks > 0 || g.compactionInFlight {
 		g.cond.Wait()
 	}
 }
@@ -2292,6 +2318,7 @@ func (g *slot) fail(err error) {
 		return
 	}
 	g.fatalErr = err
+	g.cancelAsyncCompactionLocked()
 	g.retireStorageCompletionsLocked()
 	completions := g.failPendingLocked(err)
 	g.mu.Unlock()

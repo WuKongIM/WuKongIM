@@ -53,6 +53,16 @@ type Runtime struct {
 	readWaveWake           chan struct{}
 	readWaveFlushCh        chan struct{}
 	readWaveFlushMu        sync.Mutex
+
+	// Auto-compaction pacer caps automatic log compaction to one Slot at a time
+	// per Runtime with a bounded inter-Slot cooldown and deferred dispatch.
+	compactionMu          sync.Mutex
+	compactionInFlight    bool
+	compactionNextAt      time.Time
+	compactionDeferred    []deferredCompaction
+	compactionDeferredSet map[SlotID]int
+	hasDeferredCompaction atomic.Bool
+	compactionWG          sync.WaitGroup
 }
 
 func New(opts Options) (*Runtime, error) {
@@ -158,6 +168,7 @@ func (r *Runtime) runTicker() {
 			return
 		case <-ticker.C:
 			r.runBatchedTickPass()
+			r.dispatchDeferredCompaction()
 		case <-r.readWaveWake:
 			armed, flushEarly, deadline := r.readWaveTimerState()
 			if !armed {
@@ -329,6 +340,7 @@ func (r *Runtime) processSlot(slotID SlotID) bool {
 		}
 		g.setStorageCountPaused(false)
 	}
+	g.finalizeAsyncCompactionIfIdle()
 	worked = g.processRequests() || worked
 	if !g.shouldProcess() {
 		return false
