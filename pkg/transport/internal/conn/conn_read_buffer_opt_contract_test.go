@@ -59,11 +59,11 @@ func (c *scriptedReadConn) Close() error {
 	return nil
 }
 
-func (c *scriptedReadConn) LocalAddr() net.Addr                { return fakeAddr("local") }
-func (c *scriptedReadConn) RemoteAddr() net.Addr               { return fakeAddr("remote") }
-func (c *scriptedReadConn) SetDeadline(time.Time) error        { return nil }
-func (c *scriptedReadConn) SetReadDeadline(time.Time) error    { return nil }
-func (c *scriptedReadConn) SetWriteDeadline(time.Time) error   { return nil }
+func (c *scriptedReadConn) LocalAddr() net.Addr              { return fakeAddr("local") }
+func (c *scriptedReadConn) RemoteAddr() net.Addr             { return fakeAddr("remote") }
+func (c *scriptedReadConn) SetDeadline(time.Time) error      { return nil }
+func (c *scriptedReadConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *scriptedReadConn) SetWriteDeadline(time.Time) error { return nil }
 
 func encodeTestFrames(t *testing.T, bodies [][]byte, maxBodyBytes int) []byte {
 	t.Helper()
