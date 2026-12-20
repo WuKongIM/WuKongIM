@@ -320,16 +320,32 @@ func translateTransportCallError(nodeID uint64, serviceID uint8, err error) erro
 	return err
 }
 
+// serviceShardKey assigns cluster RPC services to dedicated transport
+// connection classes so hot foreground message-path RPCs coalesce onto one
+// multiplexed peer socket while keeping Raft consensus, bulk pulls, control
+// traffic, and large admin/backup/history streams strictly isolated.
 func serviceShardKey(serviceID uint8) uint64 {
 	switch serviceID {
-	case RPCChannelAppend, RPCChannelAppendBatch:
+	case MsgSlotRaft, MsgSlotRaftBatch, RPCControlRaft:
 		return 0
 	case RPCChannelPull, RPCChannelPullBatch:
 		return 1
-	case RPCChannelAck, RPCChannelPullHint, RPCChannelPullHintBatch, RPCChannelNotify:
+	case RPCChannelAck, RPCChannelPullHint, RPCChannelPullHintBatch, RPCChannelNotify,
+		RPCSlotForwardPropose, RPCControlStateSync, RPCControlReportNode,
+		RPCControlReportSlots, RPCControlTaskResult, RPCControlWrite,
+		RPCSlotStatus, RPCNodeLifecycle:
 		return 2
+	case RPCChannelAppend, RPCChannelAppendBatch,
+		RPCChannelAuthoritySend, RPCChannelQuorumExchange,
+		RPCDeliveryPush, RPCPresenceAuthority, RPCPresenceOwner,
+		RPCNodeSendPermissions, RPCSlotPermissionMetadataBatch,
+		RPCSlotChannelMetadata, RPCSlotRuntimeMetadata,
+		RPCSlotUserMembership, RPCSlotIdentityMetadata,
+		RPCSlotSubscriberMetadata, RPCMessageUpdateHint,
+		RPCMessageEventDelivery:
+		return 3
 	default:
-		return uint64(serviceID) + 3
+		return 4 + uint64(serviceID)%12
 	}
 }
 

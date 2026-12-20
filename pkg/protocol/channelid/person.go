@@ -21,9 +21,15 @@ type personChannelCacheEntry struct {
 	encoded string
 }
 
-// personChannelCache is a fixed-size, lock-free direct-mapped cache that avoids
-// repeated "left@right" allocations for hot person channels.
-var personChannelCache [personChannelCacheSize]atomic.Pointer[personChannelCacheEntry]
+type personChannelCacheSet struct {
+	ways   [2]atomic.Pointer[personChannelCacheEntry]
+	victim atomic.Uint32
+}
+
+// personChannelCache is a fixed-size, lock-free 2-way set-associative cache
+// that avoids repeated "left@right" allocations and birthday-collision
+// thrashing for hot person channels.
+var personChannelCache [personChannelCacheSize]personChannelCacheSet
 
 func crc32String(s string) uint32 {
 	tbl := crc32.IEEETable
@@ -43,15 +49,28 @@ func isCanonicalPersonPair(leftUID, rightUID string) bool {
 func encodeOrderedPersonChannel(first, second string, firstHash, secondHash uint32) string {
 	if len(first) <= personChannelCacheMaxUIDLen && len(second) <= personChannelCacheMaxUIDLen {
 		idx := (firstHash*2654435761 ^ secondHash) & (personChannelCacheSize - 1)
-		if entry := personChannelCache[idx].Load(); entry != nil && entry.left == first && entry.right == second {
-			return entry.encoded
+		set := &personChannelCache[idx]
+		e0 := set.ways[0].Load()
+		if e0 != nil && e0.left == first && e0.right == second {
+			return e0.encoded
+		}
+		e1 := set.ways[1].Load()
+		if e1 != nil && e1.left == first && e1.right == second {
+			return e1.encoded
 		}
 		encoded := first + "@" + second
-		personChannelCache[idx].Store(&personChannelCacheEntry{
+		entry := &personChannelCacheEntry{
 			left:    encoded[:len(first)],
 			right:   encoded[len(first)+1:],
 			encoded: encoded,
-		})
+		}
+		if e0 == nil {
+			set.ways[0].Store(entry)
+		} else if e1 == nil {
+			set.ways[1].Store(entry)
+		} else {
+			set.ways[set.victim.Add(1)&1].Store(entry)
+		}
 		return encoded
 	}
 	return first + "@" + second
