@@ -11,9 +11,25 @@ import (
 )
 
 const (
-	maxPooledPresenceGroups = 4096
-	maxPooledPresenceItems  = 16384
+	maxPooledPresenceGroups      = 4096
+	maxPooledPresenceItems       = 16384
+	maxPooledPresenceScratchFree = 64
+	minPooledPresenceScratchCap  = 16
 )
+
+func nextPresenceScratchCap(want, minCap, maxCap int) int {
+	if want > maxCap {
+		return want
+	}
+	n := minCap
+	for n < want {
+		n *= 2
+	}
+	if n > maxCap {
+		return maxCap
+	}
+	return n
+}
 
 type presenceLookupScratch struct {
 	groups          []presenceusecase.EndpointLookupGroup
@@ -22,16 +38,7 @@ type presenceLookupScratch struct {
 	presenceRoutes  []presenceusecase.Route
 }
 
-var presenceLookupScratchPool = sync.Pool{
-	New: func() any {
-		return &presenceLookupScratch{}
-	},
-}
-
-func putPresenceLookupScratch(s *presenceLookupScratch) {
-	if s == nil {
-		return
-	}
+func resetPresenceLookupScratch(s *presenceLookupScratch) {
 	if cap(s.groups) > maxPooledPresenceGroups {
 		s.groups = nil
 	} else {
@@ -56,13 +63,45 @@ func putPresenceLookupScratch(s *presenceLookupScratch) {
 		clear(s.presenceRoutes[:cap(s.presenceRoutes)])
 		s.presenceRoutes = s.presenceRoutes[:0]
 	}
-	presenceLookupScratchPool.Put(s)
 }
 
 // PresenceResolver adapts exact-target presence lookups to Online Delivery.
 type PresenceResolver struct {
 	// presence performs entry-agnostic exact-target authority lookups.
 	presence *presenceusecase.App
+	// scratchMu guards the bounded GC-surviving lookup scratch freelist.
+	scratchMu   sync.Mutex
+	scratchFree []*presenceLookupScratch
+}
+
+func (r *PresenceResolver) borrowLookupScratch() *presenceLookupScratch {
+	if r != nil {
+		r.scratchMu.Lock()
+		if n := len(r.scratchFree); n > 0 {
+			s := r.scratchFree[n-1]
+			r.scratchFree[n-1] = nil
+			r.scratchFree = r.scratchFree[:n-1]
+			r.scratchMu.Unlock()
+			return s
+		}
+		r.scratchMu.Unlock()
+	}
+	return &presenceLookupScratch{}
+}
+
+func (r *PresenceResolver) releaseLookupScratch(s *presenceLookupScratch) {
+	if s == nil {
+		return
+	}
+	resetPresenceLookupScratch(s)
+	if r == nil {
+		return
+	}
+	r.scratchMu.Lock()
+	if len(r.scratchFree) < maxPooledPresenceScratchFree {
+		r.scratchFree = append(r.scratchFree, s)
+	}
+	r.scratchMu.Unlock()
 }
 
 var _ runtimedelivery.PlanPresenceResolver = (*PresenceResolver)(nil)
@@ -92,7 +131,8 @@ func (r *PresenceResolver) EndpointsByTargetsInto(
 		results = dstResults[:len(batches)]
 		clear(results)
 	} else {
-		results = make([]runtimedelivery.TargetPresenceResult, len(batches))
+		allocCap := nextPresenceScratchCap(len(batches), minPooledPresenceScratchCap, maxPooledPresenceGroups)
+		results = make([]runtimedelivery.TargetPresenceResult, len(batches), allocCap)
 	}
 	if len(batches) == 0 {
 		return results, dstRoutes[:0]
@@ -104,11 +144,12 @@ func (r *PresenceResolver) EndpointsByTargetsInto(
 		return results, dstRoutes[:0]
 	}
 
-	scratch := presenceLookupScratchPool.Get().(*presenceLookupScratch)
-	defer putPresenceLookupScratch(scratch)
+	scratch := r.borrowLookupScratch()
+	defer r.releaseLookupScratch(scratch)
 
 	if cap(scratch.groups) < len(batches) {
-		scratch.groups = make([]presenceusecase.EndpointLookupGroup, len(batches))
+		allocCap := nextPresenceScratchCap(len(batches), minPooledPresenceScratchCap, maxPooledPresenceGroups)
+		scratch.groups = make([]presenceusecase.EndpointLookupGroup, len(batches), allocCap)
 	} else {
 		scratch.groups = scratch.groups[:len(batches)]
 	}
@@ -120,7 +161,8 @@ func (r *PresenceResolver) EndpointsByTargetsInto(
 	var uidBacking []string
 	if totalUIDs > 0 {
 		if cap(scratch.uidBacking) < totalUIDs {
-			scratch.uidBacking = make([]string, totalUIDs)
+			allocCap := nextPresenceScratchCap(totalUIDs, minPooledPresenceScratchCap, maxPooledPresenceItems)
+			scratch.uidBacking = make([]string, totalUIDs, allocCap)
 		} else {
 			scratch.uidBacking = scratch.uidBacking[:totalUIDs]
 		}
@@ -159,7 +201,8 @@ func (r *PresenceResolver) EndpointsByTargetsInto(
 		if cap(dstRoutes) >= totalRoutes {
 			routeBacking = dstRoutes[:totalRoutes]
 		} else {
-			routeBacking = make([]onlinedelivery.Route, totalRoutes)
+			allocCap := nextPresenceScratchCap(totalRoutes, minPooledPresenceScratchCap, maxPooledPresenceItems)
+			routeBacking = make([]onlinedelivery.Route, totalRoutes, allocCap)
 		}
 	} else {
 		routeBacking = dstRoutes[:0]

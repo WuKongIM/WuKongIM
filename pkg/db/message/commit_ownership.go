@@ -17,7 +17,24 @@ const (
 	maxPooledCommitMutations   = 256
 	maxPooledAppendBatchSlab   = 256
 	maxPooledAppendEntrySlices = 256
+	// Bound GC-surviving append freelists to peak concurrent local+peer workers.
+	maxPooledAppendFreelist = 64
+	minPooledAppendSlabCap  = 8
 )
+
+func nextPooledAppendSlabCap(want, maxCap int) int {
+	if want > maxCap {
+		return want
+	}
+	n := minPooledAppendSlabCap
+	for n < want {
+		n *= 2
+	}
+	if n > maxCap {
+		return maxCap
+	}
+	return n
+}
 
 type appendBatchSlab struct {
 	rows              []messageRow
@@ -65,16 +82,26 @@ type appendBatchScratch struct {
 }
 
 var (
-	commitOwnershipPool    sync.Pool
-	singleExactAppendPool  sync.Pool
-	appendBatchSlabPool    sync.Pool
-	appendBatchScratchPool sync.Pool
+	singleExactAppendPool sync.Pool
+
+	commitOwnershipFreeMu  sync.Mutex
+	commitOwnershipFree    []*commitOwnership
+	appendBatchSlabFreeMu  sync.Mutex
+	appendBatchSlabFree    []*appendBatchSlab
+	appendBatchScratchMu   sync.Mutex
+	appendBatchScratchFree []*appendBatchScratch
 )
 
 func acquireAppendBatchScratch() *appendBatchScratch {
-	if raw := appendBatchScratchPool.Get(); raw != nil {
-		return raw.(*appendBatchScratch)
+	appendBatchScratchMu.Lock()
+	if n := len(appendBatchScratchFree); n > 0 {
+		s := appendBatchScratchFree[n-1]
+		appendBatchScratchFree[n-1] = nil
+		appendBatchScratchFree = appendBatchScratchFree[:n-1]
+		appendBatchScratchMu.Unlock()
+		return s
 	}
+	appendBatchScratchMu.Unlock()
 	return &appendBatchScratch{}
 }
 
@@ -160,7 +187,11 @@ func releaseAppendBatchScratch(s *appendBatchScratch) {
 			clear(s.stagedEntries)
 		}
 	}
-	appendBatchScratchPool.Put(s)
+	appendBatchScratchMu.Lock()
+	if len(appendBatchScratchFree) < maxPooledAppendFreelist {
+		appendBatchScratchFree = append(appendBatchScratchFree, s)
+	}
+	appendBatchScratchMu.Unlock()
 }
 
 func acquireSingleExactAppendBuf() *singleExactAppendBuf {
@@ -180,24 +211,29 @@ func releaseSingleExactAppendBuf(buf *singleExactAppendBuf) {
 
 func acquireAppendBatchSlab(totalRecords, proposalCap, spanCap int) *appendBatchSlab {
 	var slab *appendBatchSlab
-	if raw := appendBatchSlabPool.Get(); raw != nil {
-		slab = raw.(*appendBatchSlab)
-	} else {
+	appendBatchSlabFreeMu.Lock()
+	if n := len(appendBatchSlabFree); n > 0 {
+		slab = appendBatchSlabFree[n-1]
+		appendBatchSlabFree[n-1] = nil
+		appendBatchSlabFree = appendBatchSlabFree[:n-1]
+	}
+	appendBatchSlabFreeMu.Unlock()
+	if slab == nil {
 		slab = &appendBatchSlab{}
 	}
 	if totalRecords > 0 {
 		if cap(slab.rows) < totalRecords {
-			slab.rows = make([]messageRow, 0, totalRecords)
+			slab.rows = make([]messageRow, 0, nextPooledAppendSlabCap(totalRecords, maxPooledAppendBatchSlab))
 		} else {
 			slab.rows = slab.rows[:0]
 		}
 		if cap(slab.proposals) < proposalCap {
-			slab.proposals = make([]durableProposalRecord, 0, proposalCap)
+			slab.proposals = make([]durableProposalRecord, 0, nextPooledAppendSlabCap(proposalCap, maxPooledAppendBatchSlab))
 		} else {
 			slab.proposals = slab.proposals[:0]
 		}
 		if cap(slab.entries) < totalRecords {
-			slab.entries = make([]quorumlog.EntryIdentity, 0, totalRecords)
+			slab.entries = make([]quorumlog.EntryIdentity, 0, nextPooledAppendSlabCap(totalRecords, maxPooledAppendBatchSlab))
 		} else {
 			slab.entries = slab.entries[:0]
 		}
@@ -207,7 +243,7 @@ func acquireAppendBatchSlab(totalRecords, proposalCap, spanCap int) *appendBatch
 		slab.entries = slab.entries[:0]
 	}
 	if cap(slab.preparedRows) < spanCap {
-		slab.preparedRows = make([]preparedCommitRows, 0, spanCap)
+		slab.preparedRows = make([]preparedCommitRows, 0, nextPooledAppendSlabCap(spanCap, maxPooledAppendBatchSlab))
 	} else {
 		slab.preparedRows = slab.preparedRows[:0]
 	}
@@ -256,7 +292,11 @@ func releaseAppendBatchSlab(slab *appendBatchSlab) {
 	} else {
 		slab.checkpointEntries = slab.checkpointEntries[:0]
 	}
-	appendBatchSlabPool.Put(slab)
+	appendBatchSlabFreeMu.Lock()
+	if len(appendBatchSlabFree) < maxPooledAppendFreelist {
+		appendBatchSlabFree = append(appendBatchSlabFree, slab)
+	}
+	appendBatchSlabFreeMu.Unlock()
 }
 
 type commitStorageReservation struct {
@@ -313,11 +353,16 @@ func (o *commitOwnership) addMQTTMutationFinish(finish func()) {
 }
 
 func acquireCommitOwnership() *commitOwnership {
-	if raw := commitOwnershipPool.Get(); raw != nil {
-		o := raw.(*commitOwnership)
+	commitOwnershipFreeMu.Lock()
+	if n := len(commitOwnershipFree); n > 0 {
+		o := commitOwnershipFree[n-1]
+		commitOwnershipFree[n-1] = nil
+		commitOwnershipFree = commitOwnershipFree[:n-1]
+		commitOwnershipFreeMu.Unlock()
 		o.finalized.Store(false)
 		return o
 	}
+	commitOwnershipFreeMu.Unlock()
 	o := &commitOwnership{}
 	o.buildFn = o.buildRows
 	o.publishFn = o.publishRows
@@ -369,7 +414,7 @@ func newCommitOwnershipWithPins(registry *channelRegistry, pinEntries, appendLoc
 	} else if cap(ownership.pinsBuf) >= len(pinEntries) {
 		ownership.pins = ownership.pinsBuf[:0]
 	} else {
-		ownership.pinsBuf = make([]*channelEntry, 0, len(pinEntries))
+		ownership.pinsBuf = make([]*channelEntry, 0, nextPooledAppendSlabCap(len(pinEntries), maxPooledCommitMutations))
 		ownership.pins = ownership.pinsBuf
 	}
 	for _, entry := range pinEntries {
@@ -481,7 +526,11 @@ func (o *commitOwnership) finalize() {
 	o.singleMutation[0] = preparedCommitMutation{}
 	releaseSingleExactAppendBuf(singleBuf)
 	releaseAppendBatchSlab(batchSlab)
-	commitOwnershipPool.Put(o)
+	commitOwnershipFreeMu.Lock()
+	if len(commitOwnershipFree) < maxPooledAppendFreelist {
+		commitOwnershipFree = append(commitOwnershipFree, o)
+	}
+	commitOwnershipFreeMu.Unlock()
 }
 
 func preparedCommitEntries(prepared []preparedCommitRows) (appendEntries, checkpointEntries []*channelEntry, duplicate bool) {

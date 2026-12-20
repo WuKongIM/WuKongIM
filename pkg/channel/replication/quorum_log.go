@@ -376,8 +376,27 @@ func (s *quorumChannel) clearPendingLocked() {
 	s.pendingInlineRecord[0] = ch.Record{}
 }
 
+const (
+	// retainedLinearScanThreshold keeps small active Channels in a map-free
+	// linear scan before promoting to retainedIndex, avoiding per-Channel map
+	// allocations during early message traffic.
+	retainedLinearScanThreshold = 16
+	// initialRetainedRingCap starts active Channels at 4 inline manifests
+	// (640B, capped at MaxRetainedCommands) so low-volume Channels avoid
+	// over-reserving while empty installed Channels keep retainedRing nil.
+	initialRetainedRingCap = 4
+)
+
 func (s *quorumChannel) lookupRetained(command ch.CommandID) (ch.ProposalManifest, bool) {
-	if s == nil {
+	if s == nil || len(s.retainedRing) == 0 {
+		return ch.ProposalManifest{}, false
+	}
+	if s.retainedIndex == nil {
+		for i := range s.retainedRing {
+			if s.retainedRing[i].CommandID == command {
+				return s.retainedRing[i], true
+			}
+		}
 		return ch.ProposalManifest{}, false
 	}
 	slot, ok := s.retainedIndex[command]
@@ -391,7 +410,7 @@ func (s *quorumChannel) retainedCount() int {
 	if s == nil {
 		return 0
 	}
-	return len(s.retainedIndex)
+	return len(s.retainedRing)
 }
 
 func (s *quorumChannel) resetRetainedLocked(dropBacking bool) {
@@ -756,25 +775,77 @@ func receiptForManifest(authority AuthorityID, manifest ch.ProposalManifest) Rec
 	}
 }
 
-func (l *quorumLog) remember(state *quorumChannel, manifest ch.ProposalManifest) {
-	command := manifest.CommandID
-	if slot, exists := state.retainedIndex[command]; exists {
-		state.retainedRing[slot] = manifest
+func growRetainedRing(state *quorumChannel, maxRetained int) {
+	if len(state.retainedRing) < cap(state.retainedRing) {
 		return
 	}
-	if state.retainedIndex == nil {
-		state.retainedIndex = make(map[ch.CommandID]int)
+	nextCap := cap(state.retainedRing) * 2
+	if nextCap < initialRetainedRingCap {
+		nextCap = initialRetainedRingCap
+	}
+	if nextCap > maxRetained {
+		nextCap = maxRetained
+	}
+	grown := make([]ch.ProposalManifest, len(state.retainedRing), nextCap)
+	copy(grown, state.retainedRing)
+	state.retainedRing = grown
+}
+
+func (l *quorumLog) remember(state *quorumChannel, manifest ch.ProposalManifest) {
+	command := manifest.CommandID
+	if state.retainedIndex != nil {
+		if slot, exists := state.retainedIndex[command]; exists {
+			state.retainedRing[slot] = manifest
+			return
+		}
+		if len(state.retainedRing) < l.cfg.MaxRetainedCommands {
+			growRetainedRing(state, l.cfg.MaxRetainedCommands)
+			slot := len(state.retainedRing)
+			state.retainedRing = append(state.retainedRing, manifest)
+			state.retainedIndex[command] = slot
+			return
+		}
+		slot := state.retainedHead
+		delete(state.retainedIndex, state.retainedRing[slot].CommandID)
+		state.retainedRing[slot] = manifest
+		state.retainedIndex[command] = slot
+		state.retainedHead++
+		if state.retainedHead == len(state.retainedRing) {
+			state.retainedHead = 0
+		}
+		return
+	}
+
+	for i := range state.retainedRing {
+		if state.retainedRing[i].CommandID == command {
+			state.retainedRing[i] = manifest
+			return
+		}
 	}
 	if len(state.retainedRing) < l.cfg.MaxRetainedCommands {
-		slot := len(state.retainedRing)
+		if len(state.retainedRing) >= retainedLinearScanThreshold {
+			// Size hint 28 fits a 32-slot Go map table (7/8 load factor),
+			// avoiding the 64 > 56 cliff that jumps directly to a 128-slot table.
+			initMapCap := l.cfg.MaxRetainedCommands
+			if initMapCap > 28 {
+				initMapCap = 28
+			}
+			state.retainedIndex = make(map[ch.CommandID]int, initMapCap)
+			for i := range state.retainedRing {
+				state.retainedIndex[state.retainedRing[i].CommandID] = i
+			}
+			growRetainedRing(state, l.cfg.MaxRetainedCommands)
+			slot := len(state.retainedRing)
+			state.retainedRing = append(state.retainedRing, manifest)
+			state.retainedIndex[command] = slot
+			return
+		}
+		growRetainedRing(state, l.cfg.MaxRetainedCommands)
 		state.retainedRing = append(state.retainedRing, manifest)
-		state.retainedIndex[command] = slot
 		return
 	}
 	slot := state.retainedHead
-	delete(state.retainedIndex, state.retainedRing[slot].CommandID)
 	state.retainedRing[slot] = manifest
-	state.retainedIndex[command] = slot
 	state.retainedHead++
 	if state.retainedHead == len(state.retainedRing) {
 		state.retainedHead = 0

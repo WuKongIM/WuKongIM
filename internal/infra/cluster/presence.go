@@ -67,6 +67,10 @@ type PresenceAuthorityClient struct {
 	remoteCoalesceMaxGroups  int
 	remoteCoalesceMaxUIDs    int
 	remoteCoalesceMaxWaiters int
+
+	// Bounded GC-surviving freelist for multi-leader endpoint lookup scratch.
+	leaderScratchMu   sync.Mutex
+	leaderScratchFree []*presenceLeaderBatchScratch
 }
 
 const (
@@ -435,17 +439,57 @@ type presenceLeaderBatchScratch struct {
 	wg            sync.WaitGroup
 }
 
-var presenceLeaderBatchScratchPool = sync.Pool{
-	New: func() any {
-		return &presenceLeaderBatchScratch{
-			indexes: make([]int, 0, 32),
-			groups:  make([]presence.EndpointLookupGroup, 0, 32),
-		}
-	},
+const (
+	maxPooledPresenceLeaderScratchFree = 64
+	minPooledPresenceLeaderCap         = 16
+	minPooledPresenceLeaderScratchCap  = 32
+)
+
+func nextPresenceLeaderCap(want, minCap, maxCap int) int {
+	if want > maxCap {
+		return want
+	}
+	n := minCap
+	for n < want {
+		n *= 2
+	}
+	if n > maxCap {
+		return maxCap
+	}
+	return n
 }
 
-func borrowPresenceLeaderBatchScratch() *presenceLeaderBatchScratch {
-	return presenceLeaderBatchScratchPool.Get().(*presenceLeaderBatchScratch)
+func (s *presenceLeaderBatchScratch) ensureGroupCapacity(n int) {
+	if cap(s.indexes) < n {
+		allocCap := nextPresenceLeaderCap(n, minPooledPresenceLeaderScratchCap, maxPooledPresenceLeaderGroups)
+		s.indexes = make([]int, n, allocCap)
+	} else {
+		s.indexes = s.indexes[:n]
+	}
+	if cap(s.groups) < n {
+		allocCap := nextPresenceLeaderCap(n, minPooledPresenceLeaderScratchCap, maxPooledPresenceLeaderGroups)
+		s.groups = make([]presence.EndpointLookupGroup, n, allocCap)
+	} else {
+		s.groups = s.groups[:n]
+	}
+}
+
+func (c *PresenceAuthorityClient) borrowPresenceLeaderBatchScratch() *presenceLeaderBatchScratch {
+	if c != nil {
+		c.leaderScratchMu.Lock()
+		if n := len(c.leaderScratchFree); n > 0 {
+			s := c.leaderScratchFree[n-1]
+			c.leaderScratchFree[n-1] = nil
+			c.leaderScratchFree = c.leaderScratchFree[:n-1]
+			c.leaderScratchMu.Unlock()
+			return s
+		}
+		c.leaderScratchMu.Unlock()
+	}
+	return &presenceLeaderBatchScratch{
+		indexes: make([]int, 0, minPooledPresenceLeaderScratchCap),
+		groups:  make([]presence.EndpointLookupGroup, 0, minPooledPresenceLeaderScratchCap),
+	}
 }
 
 func resetPresenceLeaderBucket(b *presenceLeaderBucket) {
@@ -468,7 +512,7 @@ func resetPresenceLeaderBucket(b *presenceLeaderBucket) {
 	}
 }
 
-func releasePresenceLeaderBatchScratch(s *presenceLeaderBatchScratch, leaderCount int) {
+func (c *PresenceAuthorityClient) releasePresenceLeaderBatchScratch(s *presenceLeaderBatchScratch, leaderCount int) {
 	if s == nil {
 		return
 	}
@@ -491,7 +535,14 @@ func releasePresenceLeaderBatchScratch(s *presenceLeaderBatchScratch, leaderCoun
 	} else {
 		s.indexes = s.indexes[:0]
 	}
-	presenceLeaderBatchScratchPool.Put(s)
+	if c == nil {
+		return
+	}
+	c.leaderScratchMu.Lock()
+	if len(c.leaderScratchFree) < maxPooledPresenceLeaderScratchFree {
+		c.leaderScratchFree = append(c.leaderScratchFree, s)
+	}
+	c.leaderScratchMu.Unlock()
 }
 
 func (s *presenceLeaderBatchScratch) bucketAt(i int) *presenceLeaderBucket {
@@ -547,7 +598,8 @@ func reusePresenceResultsSlice(dst []presence.EndpointLookupResult, n int) []pre
 		clear(out)
 		return out
 	}
-	return make([]presence.EndpointLookupResult, n)
+	allocCap := nextPresenceLeaderCap(n, minPooledPresenceLeaderCap, maxPooledPresenceLeaderGroups)
+	return make([]presence.EndpointLookupResult, n, allocCap)
 }
 
 // EndpointsByTargets reads aligned endpoint groups through their exact observed targets.
@@ -613,10 +665,10 @@ func (c *PresenceAuthorityClient) endpointsByTargetsOnceInto(
 	}
 
 	results := reusePresenceResultsSlice(dstResults, len(groups))
-	scratch := borrowPresenceLeaderBatchScratch()
+	scratch := c.borrowPresenceLeaderBatchScratch()
 	leaderCount := 0
 	defer func() {
-		releasePresenceLeaderBatchScratch(scratch, leaderCount)
+		c.releasePresenceLeaderBatchScratch(scratch, leaderCount)
 	}()
 
 	totalActiveGroups := 0
@@ -637,16 +689,7 @@ func (c *PresenceAuthorityClient) endpointsByTargetsOnceInto(
 		return results, dstRoutes[:0]
 	}
 
-	if cap(scratch.indexes) < totalActiveGroups {
-		scratch.indexes = make([]int, totalActiveGroups)
-	} else {
-		scratch.indexes = scratch.indexes[:totalActiveGroups]
-	}
-	if cap(scratch.groups) < totalActiveGroups {
-		scratch.groups = make([]presence.EndpointLookupGroup, totalActiveGroups)
-	} else {
-		scratch.groups = scratch.groups[:totalActiveGroups]
-	}
+	scratch.ensureGroupCapacity(totalActiveGroups)
 	offset := 0
 	for k := 0; k < leaderCount; k++ {
 		b := scratch.bucketAt(k)
@@ -729,6 +772,10 @@ func (c *PresenceAuthorityClient) Close() {
 		close(stopCh)
 	}
 	c.bucketWorkerWG.Wait()
+	c.leaderScratchMu.Lock()
+	clear(c.leaderScratchFree)
+	c.leaderScratchFree = nil
+	c.leaderScratchMu.Unlock()
 }
 
 func (c *PresenceAuthorityClient) executeBucketTask(task presenceBucketTask) {
