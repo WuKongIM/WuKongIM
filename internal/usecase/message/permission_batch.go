@@ -374,6 +374,16 @@ func (a *App) checkSendPermissionsBatchInto(ctx context.Context, items []SendBat
 				out[i].personDirectoryFactVal = PersonDirectoryChannelFact{Found: r.Found, Channel: r.Channel, PersonDirectoryFence: r.PersonDirectoryFence}
 				out[i].hasPersonDirectoryFact = true
 			}
+		} else if item.Command.ChannelType != channelTypePerson && item.Command.ChannelType != channelTypeThread && sources[i] != "" && !item.Command.RequestScoped && len(item.Command.MessageScopedUIDs) == 0 {
+			r, e := facts.get(PermissionRead{Kind: PermissionReadChannel, ChannelID: sources[i], ChannelType: int64(item.Command.ChannelType)})
+			if e == nil && r.Found && r.Channel.ChannelID == sources[i] && r.Channel.ChannelType == int64(item.Command.ChannelType) {
+				out[i].channelMetadata = AuthoritativeChannelMetadata{
+					ChannelID:                 ChannelID{ID: sources[i], Type: item.Command.ChannelType},
+					Large:                     r.Channel.Large != 0,
+					SubscriberMutationVersion: r.Channel.SubscriberMutationVersion,
+					Valid:                     true,
+				}
+			}
 		}
 	}
 }

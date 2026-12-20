@@ -59,6 +59,9 @@ type SendResult = contract.SendResult
 // SendBatchItem carries one send command with its cancellation context.
 type SendBatchItem = contract.SendBatchItem
 
+// AuthoritativeChannelMetadata carries origin-only fresh mutable recipient metadata.
+type AuthoritativeChannelMetadata = contract.AuthoritativeChannelMetadata
+
 // SendBatchItemResult aligns with one SendBatch item.
 type SendBatchItemResult = contract.SendBatchItemResult
 

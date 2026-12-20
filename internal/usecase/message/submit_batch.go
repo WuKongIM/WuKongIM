@@ -323,6 +323,11 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 		return
 	}
 	item.Command = cmd
+	if outcome.channelMetadata.Valid && outcome.channelMetadata.ChannelID.ID == cmd.ChannelID && outcome.channelMetadata.ChannelID.Type == cmd.ChannelType && !cmd.RequestScoped && len(cmd.MessageScopedUIDs) == 0 {
+		item.ChannelMetadata = outcome.channelMetadata
+	} else {
+		item.ChannelMetadata = AuthoritativeChannelMetadata{}
+	}
 
 	submitterStartedAt := time.Now()
 	state := acquireSingleSubmitCallback()

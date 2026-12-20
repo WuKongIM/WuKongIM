@@ -49,6 +49,13 @@ type AuthorityResolver interface {
 	ResolveAppendAuthority(context.Context, ChannelID) (AuthorityTarget, error)
 }
 
+// metadataAuthorityResolver is an optional fast path that reuses fresh
+// request-scoped mutable channel metadata already read during permission checks
+// on the initial route attempt, avoiding a redundant Slot channel-metadata RPC.
+type metadataAuthorityResolver interface {
+	ResolveAppendAuthorityWithMetadata(context.Context, ChannelID, AuthoritativeChannelMetadata) (AuthorityTarget, error)
+}
+
 // AuthorityInvalidator optionally invalidates the exact failed fenced route
 // before a bounded retry resolves authority metadata again.
 type AuthorityInvalidator interface {
@@ -342,7 +349,7 @@ func (r *Router) sendSingle(item SendBatchItem) (out SendBatchItemResult) {
 		}
 		started := time.Now()
 		timing.Attempts++
-		target, err := r.resolver.ResolveAppendAuthority(routerItemContext(prepared), routeChannel)
+		target, err := r.resolveAppendAuthorityForItem(routerItemContext(prepared), routeChannel, prepared, attempts)
 		timing.Resolve += time.Since(started)
 		if err != nil {
 			if shouldRetryRouterError(err) && canRetryRouterItem(prepared, attempts, r.maxRouteAttempts, time.Now()) {
@@ -451,7 +458,7 @@ func (r *Router) resolvePending(items []SendBatchItem, routeChannels []ChannelID
 			ctx, cancel = routerAllItemsContextForIndexes(items, indexes)
 			defer cancel()
 		}
-		target, err := r.resolver.ResolveAppendAuthority(ctx, channelID)
+		target, err := r.resolveAppendAuthorityForGroup(ctx, channelID, items, indexes, attempts)
 		if err == nil {
 			target, err = normalizeRouterTarget(channelID, target)
 		}
@@ -1463,6 +1470,41 @@ func (r *Router) releaseOutbound(nodeID uint64) {
 		return
 	}
 	r.outbound[nodeID]--
+}
+
+// resolveAppendAuthorityForItem uses fresh request-scoped permission channel
+// metadata on the initial attempt when supported by the resolver, avoiding a
+// redundant Slot channel-metadata RPC. Route retries always reread authority.
+func (r *Router) resolveAppendAuthorityForItem(ctx context.Context, channelID ChannelID, item SendBatchItem, attempt int) (AuthorityTarget, error) {
+	if attempt == 1 && item.ChannelMetadata.Valid && item.ChannelMetadata.ChannelID == channelID {
+		if fast, ok := r.resolver.(metadataAuthorityResolver); ok {
+			return fast.ResolveAppendAuthorityWithMetadata(ctx, channelID, item.ChannelMetadata)
+		}
+	}
+	return r.resolver.ResolveAppendAuthority(ctx, channelID)
+}
+
+// resolveAppendAuthorityForGroup reuses fresh permission channel metadata only
+// when every item in the canonical channel group is on its first route attempt
+// and carries matching valid metadata for channelID.
+func (r *Router) resolveAppendAuthorityForGroup(ctx context.Context, channelID ChannelID, items []SendBatchItem, indexes []int, attempts []int) (AuthorityTarget, error) {
+	if fast, ok := r.resolver.(metadataAuthorityResolver); ok && len(indexes) > 0 {
+		first := items[indexes[0]].ChannelMetadata
+		if attempts[indexes[0]] == 1 && first.Valid && first.ChannelID == channelID {
+			consistent := true
+			for _, idx := range indexes[1:] {
+				meta := items[idx].ChannelMetadata
+				if attempts[idx] != 1 || !meta.Valid || meta != first {
+					consistent = false
+					break
+				}
+			}
+			if consistent {
+				return fast.ResolveAppendAuthorityWithMetadata(ctx, channelID, first)
+			}
+		}
+	}
+	return r.resolver.ResolveAppendAuthority(ctx, channelID)
 }
 
 // suppressNonSubmission preserves uncertainty from any prior submitted call.
