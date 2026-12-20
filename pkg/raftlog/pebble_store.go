@@ -17,6 +17,7 @@ type pebbleStore struct {
 }
 
 var _ multiraft.ExternalSnapshotStorage = (*pebbleStore)(nil)
+var _ multiraft.AtomicSnapshotAppliedStorage = (*pebbleStore)(nil)
 
 // snapshotSavePlan describes the metadata and external IO needed for a snapshot save.
 type snapshotSavePlan struct {
@@ -209,6 +210,90 @@ func (s *pebbleStore) Save(ctx context.Context, st multiraft.PersistentState) er
 	return err
 }
 
+// SaveSnapshotWithApplied stages external snapshot chunks without holding the
+// per-scope mutation lock, then atomically publishes the snapshot manifest and
+// advances AppliedIndex monotonically in one Pebble write batch.
+func (s *pebbleStore) SaveSnapshotWithApplied(
+	ctx context.Context,
+	snapshot raftpb.Snapshot,
+	appliedIndex uint64,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	prePlan, err := s.db.planSnapshotSave(ctx, s.scope, snapshot)
+	if err != nil {
+		return err
+	}
+	var staged *stagedSnapshot
+	if prePlan.NeedsExternalWrite {
+		staged, err = s.db.prepareAndWriteSnapshot(ctx, s.scope, snapshot)
+		if err != nil {
+			return err
+		}
+	}
+	cleanupStagedTmp := func() {
+		if staged == nil {
+			return
+		}
+		_ = cleanupStagedTmpPreservingError(staged, nil)
+		if staged.tmpRegistered {
+			s.db.snapshotLifecycleMu.Lock()
+			s.db.removeActiveSnapshotPathLocked(staged.tmpDir)
+			staged.tmpRegistered = false
+			s.db.snapshotLifecycleMu.Unlock()
+		}
+		staged = nil
+	}
+	defer cleanupStagedTmp()
+
+	unlock := s.db.lockScopeMutation(s.scope)
+	defer unlock()
+
+	plan, err := s.db.planSnapshotSave(ctx, s.scope, snapshot)
+	if err != nil {
+		return err
+	}
+	writeState := withoutSnapshotData(multiraft.PersistentState{Snapshot: &snapshot})
+	writeState.Snapshot = &plan.Metadata
+	if !plan.NeedsExternalWrite {
+		cleanupStagedTmp()
+		writeState.SnapshotManifest = cloneSnapshotManifestPtr(plan.ExistingManifest)
+	} else {
+		if staged == nil {
+			staged, err = s.db.prepareAndWriteSnapshot(ctx, s.scope, snapshot)
+			if err != nil {
+				return err
+			}
+		}
+		writeState.SnapshotManifest = cloneSnapshotManifestPtr(&staged.manifest)
+	}
+
+	req := acquireWriteRequest()
+	defer releaseWriteRequest(req)
+	req.scope = s.scope
+	req.kind = writeOpSave
+	req.save = saveOp{
+		state:           writeState,
+		minAppliedIndex: appliedIndex,
+	}
+	if staged == nil {
+		return s.db.submitWrite(req)
+	}
+
+	activeStaged := staged
+	staged = nil
+	err = s.db.publishSnapshotAndCommit(activeStaged, req)
+	if err == nil {
+		s.db.startSnapshotGC()
+	}
+	return err
+}
+
 // ReplaceSnapshot atomically publishes a different recovery snapshot at the
 // exact durable applied boundary. It is intentionally separate from Save so
 // ordinary Raft persistence cannot silently rewrite same-index history.
@@ -357,24 +442,37 @@ func (db *DB) publishSnapshotAndCommit(staged *stagedSnapshot, req *writeRequest
 	published := false
 	cleanupPublishedOnFailure := false
 	db.snapshotLifecycleMu.Lock()
-	if staged.tmpRegistered {
+	// Keep both tmpDir and finalDir protected while renaming so concurrent
+	// snapshot GC cannot delete either path during the transition, without
+	// holding snapshotLifecycleMu across disk fsyncs or Pebble WAL commits.
+	db.addActiveSnapshotPathLocked(staged.finalDir)
+	db.snapshotLifecycleMu.Unlock()
+	unregisterTmp := func() {
+		if !staged.tmpRegistered {
+			return
+		}
+		db.snapshotLifecycleMu.Lock()
 		db.removeActiveSnapshotPathLocked(staged.tmpDir)
 		staged.tmpRegistered = false
-	}
-	db.addActiveSnapshotPathLocked(staged.finalDir)
-	defer func() {
-		db.removeActiveSnapshotPathLocked(staged.finalDir)
 		db.snapshotLifecycleMu.Unlock()
-		// Worker failures leave unreferenced final dirs for retry/GC; pre-worker failures are cleaned.
+	}
+	defer func() {
+		// Worker failures leave unreferenced final dirs for retry/GC; pre-worker failures are cleaned
+		// while finalDir is still protected from concurrent GC.
 		if retErr != nil && published && cleanupPublishedOnFailure {
 			db.removePublishedSnapshotDir(staged)
 		}
+		unregisterTmp()
+		db.snapshotLifecycleMu.Lock()
+		db.removeActiveSnapshotPathLocked(staged.finalDir)
+		db.snapshotLifecycleMu.Unlock()
 	}()
 
 	if err := db.snapshotStore.publishFinal(staged); err != nil {
 		db.removePublishedSnapshotDirIfRenamed(staged)
 		return cleanupStagedTmpPreservingError(staged, err)
 	}
+	unregisterTmp()
 	published = true
 	cleanupPublishedOnFailure = true
 	if db.snapshotAfterPublishTestHook != nil {

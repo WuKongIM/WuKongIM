@@ -834,8 +834,45 @@ func (m *stateMachine) SnapshotWithPrefix(ctx context.Context, prefixLen int) (m
 	}, nil
 }
 
+type pinnedMetaSnapshot struct {
+	pinned *metadb.PinnedHashSlotSnapshot
+}
+
+func (p *pinnedMetaSnapshot) MaterializeWithPrefix(ctx context.Context, prefixLen int) (multiraft.Snapshot, error) {
+	if p == nil || p.pinned == nil {
+		return multiraft.Snapshot{}, metadb.ErrInvalidArgument
+	}
+	snap, err := p.pinned.ExportWithPrefix(ctx, prefixLen)
+	if err != nil {
+		return multiraft.Snapshot{}, err
+	}
+	return multiraft.Snapshot{Data: snap.Data}, nil
+}
+
+func (p *pinnedMetaSnapshot) Close() error {
+	if p == nil || p.pinned == nil {
+		return nil
+	}
+	return p.pinned.Close()
+}
+
+// PinSnapshot captures a point-in-time MetaDB snapshot of the currently owned
+// hash slots without holding hash-slot locks across payload serialization.
+func (m *stateMachine) PinSnapshot(ctx context.Context) (multiraft.PinnedSnapshot, error) {
+	m.ownershipMu.RLock()
+	hashSlots := m.runtimeSnapshotHashSlotsLocked()
+	m.ownershipMu.RUnlock()
+
+	pinned, err := m.db.PinHashSlotSnapshot(ctx, hashSlots)
+	if err != nil {
+		return nil, err
+	}
+	return &pinnedMetaSnapshot{pinned: pinned}, nil
+}
+
 var (
 	_ multiraft.PrefixSnapshotStateMachine       = (*stateMachine)(nil)
+	_ multiraft.PinnedSnapshotStateMachine       = (*stateMachine)(nil)
 	_ multiraft.BorrowedApplyCommandStateMachine = (*stateMachine)(nil)
 )
 

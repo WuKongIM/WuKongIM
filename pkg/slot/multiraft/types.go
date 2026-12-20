@@ -261,6 +261,14 @@ type ConfigAppliedIndexStorage interface {
 	MarkConfigApplied(ctx context.Context, index uint64) error
 }
 
+// AtomicSnapshotAppliedStorage optionally mirrors a monotonic applied watermark
+// in the same durable write batch as local compaction snapshot publication,
+// eliminating an extra synchronous MarkApplied write and keeping external chunk
+// staging off the per-scope mutation lock.
+type AtomicSnapshotAppliedStorage interface {
+	SaveSnapshotWithApplied(ctx context.Context, snapshot raftpb.Snapshot, appliedIndex uint64) error
+}
+
 type BootstrapState struct {
 	HardState raftpb.HardState
 	ConfState raftpb.ConfState
@@ -331,6 +339,22 @@ type DurableAppliedStateMachine interface {
 type PrefixSnapshotStateMachine interface {
 	StateMachine
 	SnapshotWithPrefix(ctx context.Context, prefixLen int) (Snapshot, error)
+}
+
+// PinnedSnapshot is an immutable point-in-time state-machine view captured at
+// a specific applied boundary. MaterializeWithPrefix may execute concurrently
+// with subsequent applies; callers must always call Close to release pins.
+type PinnedSnapshot interface {
+	MaterializeWithPrefix(ctx context.Context, prefixLen int) (Snapshot, error)
+	Close() error
+}
+
+// PinnedSnapshotStateMachine optionally separates fast point-in-time snapshot
+// pinning from heavy payload materialization so automatic log compaction can
+// serialize and persist snapshots off the Slot owner loop.
+type PinnedSnapshotStateMachine interface {
+	StateMachine
+	PinSnapshot(ctx context.Context) (PinnedSnapshot, error)
 }
 
 // BorrowedApplyCommandStateMachine optionally advertises that Apply and

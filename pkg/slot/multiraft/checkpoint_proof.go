@@ -160,6 +160,65 @@ func verifyCheckpointProof(base, proof RecoveryCheckpoint, entries []raftpb.Entr
 	return matched && expected == commit+1
 }
 
+// advanceCheckpointOverEntries advances base across contiguous Raft entries in
+// index order, tracking ConfState and ConfigAppliedIndex identically to startup
+// proof verification.
+func advanceCheckpointOverEntries(base RecoveryCheckpoint, entries []raftpb.Entry) (RecoveryCheckpoint, bool) {
+	progress := tracker.MakeProgressTracker(1, 0)
+	if len(base.ConfState.Voters) > 0 || len(base.ConfState.VotersOutgoing) > 0 {
+		cfg, prs, err := confchange.Restore(confchange.Changer{Tracker: progress, LastIndex: base.AppliedIndex}, base.ConfState)
+		if err != nil {
+			return RecoveryCheckpoint{}, false
+		}
+		progress.Config = cfg
+		progress.Progress = prs
+	}
+	current := base
+	expected := base.AppliedIndex + 1
+	for _, entry := range entries {
+		if entry.Index != expected {
+			return RecoveryCheckpoint{}, false
+		}
+		expected++
+		configIndex := current.ConfigAppliedIndex
+		if isConfigChangeEntry(entry) {
+			var change raftpb.ConfChangeV2
+			if entry.Type == raftpb.EntryConfChange {
+				var old raftpb.ConfChange
+				if old.Unmarshal(entry.Data) != nil {
+					return RecoveryCheckpoint{}, false
+				}
+				change = old.AsV2()
+			} else if change.Unmarshal(entry.Data) != nil {
+				return RecoveryCheckpoint{}, false
+			}
+			changer := confchange.Changer{Tracker: progress, LastIndex: entry.Index}
+			var cfg tracker.Config
+			var prs tracker.ProgressMap
+			var err error
+			if change.LeaveJoint() {
+				cfg, prs, err = changer.LeaveJoint()
+			} else if auto, ok := change.EnterJoint(); ok {
+				cfg, prs, err = changer.EnterJoint(auto, change.Changes...)
+			} else {
+				cfg, prs, err = changer.Simple(change.Changes...)
+			}
+			if err != nil {
+				return RecoveryCheckpoint{}, false
+			}
+			progress.Config = cfg
+			progress.Progress = prs
+			configIndex = entry.Index
+		}
+		var err error
+		current, err = advanceCheckpointProof(current, entry, progress.ConfState(), configIndex)
+		if err != nil {
+			return RecoveryCheckpoint{}, false
+		}
+	}
+	return current, true
+}
+
 func checkpointBoundaryEqual(a, b RecoveryCheckpoint) bool {
 	return a.AppliedIndex == b.AppliedIndex && a.AppliedTerm == b.AppliedTerm && a.ConfigAppliedIndex == b.ConfigAppliedIndex && a.LogDigest == b.LogDigest && sameConfState(a.ConfState, b.ConfState)
 }
