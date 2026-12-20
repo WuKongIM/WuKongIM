@@ -251,6 +251,13 @@ func (n *Node) PreparePersonDirectoryTaskWaves(ctx context.Context, tasks []meta
 }
 
 func (n *Node) callPersonDirectoryPreparation(ctx context.Context, nodeID uint64, tasks []metadb.PersonDirectoryTaskLocation) ([]metadb.PersonDirectoryAppendFence, error) {
+	if coalescer := n.personPrepareCoalescer.Load(); coalescer != nil {
+		return coalescer.submit(ctx, nodeID, tasks)
+	}
+	return n.callPersonDirectoryPreparationRaw(ctx, nodeID, tasks)
+}
+
+func (n *Node) callPersonDirectoryPreparationRaw(ctx context.Context, nodeID uint64, tasks []metadb.PersonDirectoryTaskLocation) ([]metadb.PersonDirectoryAppendFence, error) {
 	if nodeID == n.cfg.NodeID {
 		n.mu.RLock()
 		localFn := n.localPersonPrepare
@@ -393,13 +400,14 @@ func (n *Node) preparePersonDirectoryLocalFences(ctx context.Context, tasks []me
 	if len(reads) == 0 {
 		return ready, nil
 	}
-	// Read authoritative Ready + runtime append fence in one batched barrier first.
+	// Read authoritative Ready + runtime append fence in one direct batched
+	// barrier without entering the gateway send-permission cohort window.
 	// AdmitPersonDirectoryTaskWaves already persists ChannelRuntimeMeta atomically
 	// alongside the task, so normal cold channels complete without per-channel
 	// ResolveChannelAppendAuthority calls. Only rare legacy Ready channels lacking
 	// runtime metadata fall back to ResolveChannelAppendAuthority and a single
 	// batched re-read below.
-	facts := n.ReadSendPermissionMetadataBatch(ctx, reads)
+	facts := n.readSendPermissionMetadataBatchDirect(ctx, reads)
 	if len(facts) != len(reads) {
 		return ready, nil
 	}
@@ -431,7 +439,7 @@ func (n *Node) preparePersonDirectoryLocalFences(ctx context.Context, tasks []me
 			})
 		}
 		if len(rereadReads) > 0 {
-			refacts := n.ReadSendPermissionMetadataBatch(ctx, rereadReads)
+			refacts := n.readSendPermissionMetadataBatchDirect(ctx, rereadReads)
 			if len(refacts) == len(rereadReads) {
 				for k, origIdx := range rereadIndices {
 					fact := refacts[k]

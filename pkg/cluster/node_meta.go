@@ -23,6 +23,10 @@ const (
 	// without spawning a worker per logical Hash Slot or changing command scope.
 	maxMembershipProposalConcurrency      = 8
 	maxPersonDirectoryProposalConcurrency = 10
+	// Sixteen supervised workers allow a standard 12-Slot (up to 16-Slot) cluster
+	// to admit cold person-directory tasks across all physical Slots in one
+	// parallel Raft wave without serializing tail Slots behind a 10-worker cap.
+	maxPersonDirectoryAdmitConcurrency = 16
 )
 
 // CreateUserMetadata persists durable UID metadata through Slot ownership.
@@ -1018,7 +1022,13 @@ func (n *Node) submitPersonDirectoryProposalGroups(ctx context.Context, proposal
 		jobs <- index
 	}
 	close(jobs)
-	workerCount := min(len(proposals), maxPersonDirectoryProposalConcurrency)
+	maxConcurrency := maxPersonDirectoryAdmitConcurrency
+	if ctx != nil {
+		if _, hasBudget := ctx.Value(personDirectoryProposalBudgetKey{}).(chan struct{}); hasBudget {
+			maxConcurrency = maxPersonDirectoryProposalConcurrency
+		}
+	}
+	workerCount := min(len(proposals), maxConcurrency)
 	var workers sync.WaitGroup
 	worker := func() {
 		for index := range jobs {

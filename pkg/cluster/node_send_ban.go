@@ -121,6 +121,26 @@ func (n *Node) ReadSendPermissionMetadataBatchInto(ctx context.Context, q []prox
 	return n.defaultSlotProxy.ReadSendPermissionMetadataBatchInto(ctx, q, dst)
 }
 
+// readSendPermissionMetadataBatchDirect executes an already-batched fresh Slot
+// read directly without entering the gateway send-permission cohort window.
+func (n *Node) readSendPermissionMetadataBatchDirect(ctx context.Context, q []proxy.PermissionMetadataRead) []proxy.PermissionMetadataReadResult {
+	if err := n.ensureForeground(); err != nil {
+		out := make([]proxy.PermissionMetadataReadResult, len(q))
+		for i := range out {
+			out[i].Err = err
+		}
+		return out
+	}
+	if n.defaultSlotProxy == nil {
+		out := make([]proxy.PermissionMetadataReadResult, len(q))
+		for i := range out {
+			out[i].Err = ErrNotStarted
+		}
+		return out
+	}
+	return n.defaultSlotProxy.ReadSendPermissionMetadataBatchDirect(ctx, q)
+}
+
 // UpdateChannelInfoMetadata applies business flags without overwriting policy.
 func (n *Node) UpdateChannelInfoMetadata(ctx context.Context, q metadb.ChannelInfoMutation) (metadb.SendBanResult, error) {
 	if err := n.ensureForeground(); err != nil {

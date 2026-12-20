@@ -189,6 +189,10 @@ type Node struct {
 	// personDirCoalescer merges concurrent same-(kind, slotID) person-directory
 	// Raft proposals while another proposal for that lane is already in flight.
 	personDirCoalescer atomic.Pointer[personDirectorySlotCoalescer]
+	// personPrepareCoalescer bounds concurrent origin person-directory
+	// preparation calls per target node and coalesces waiting burst callers
+	// into deduplicated waves up to personPrepareMaxItems.
+	personPrepareCoalescer atomic.Pointer[personPrepareCoalescer]
 	// registeredRPCHandlers records handlers installed on the current default transport.
 	registeredRPCHandlers map[uint8]struct{}
 	// routeAuthorityWatchers receive best-effort route authority change events.
@@ -312,6 +316,7 @@ func New(cfg Config, opts ...Option) (*Node, error) {
 	node.releaseWriteAdmissionFn = node.maintenanceAdmissionMu.RUnlock
 	node.presenceBoot = boot
 	node.personDirCoalescer.Store(newPersonDirectorySlotCoalescerWithRegistry(node.Propose, cfg.Goroutines))
+	node.personPrepareCoalescer.Store(newPersonPrepareCoalescer(node.callPersonDirectoryPreparationRaw, cfg.Goroutines))
 	for _, opt := range opts {
 		if opt != nil {
 			opt(node)
