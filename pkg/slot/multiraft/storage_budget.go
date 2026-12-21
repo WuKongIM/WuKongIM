@@ -1,6 +1,7 @@
 package multiraft
 
 import (
+	"bytes"
 	"math"
 	"sync"
 	"unsafe"
@@ -200,6 +201,43 @@ func entriesAllNormal(entries []raftpb.Entry) bool {
 	return true
 }
 
+func nextPooledApplySlabCap(want int) int {
+	n := 256
+	for n < want && n < maxPooledStorageWorkApplyData {
+		n *= 2
+	}
+	if n > maxPooledStorageWorkApplyData {
+		return maxPooledStorageWorkApplyData
+	}
+	return n
+}
+
+// matchClonedEntries reports whether target is a contiguous entry sequence
+// identical to a sub-slice of the freshly detached immutable cloned entries.
+// When matched, callers may reuse the returned full-slice-isolated sub-slice
+// without duplicating entry headers or payload slabs across follower MsgApps.
+func matchClonedEntries(cloned, target []raftpb.Entry) ([]raftpb.Entry, bool) {
+	if len(cloned) == 0 || len(target) == 0 || len(target) > len(cloned) {
+		return nil, false
+	}
+	if target[0].Index < cloned[0].Index {
+		return nil, false
+	}
+	diff := target[0].Index - cloned[0].Index
+	if diff > uint64(len(cloned)-len(target)) {
+		return nil, false
+	}
+	off := int(diff)
+	for i := range target {
+		ce := &cloned[off+i]
+		te := &target[i]
+		if ce.Index != te.Index || ce.Term != te.Term || ce.Type != te.Type || !bytes.Equal(ce.Data, te.Data) {
+			return nil, false
+		}
+	}
+	return cloned[off : off+len(target) : off+len(target)], true
+}
+
 // cloneStorageMessageWithSlab detaches m's slices using caller-owned response,
 // entry, and optional pooled apply-data buffers when they fit, falling back to
 // exact-length heap allocations.
@@ -225,7 +263,11 @@ func cloneStorageMessageWithSlab(m raftpb.Message, respBuf []raftpb.Message, ent
 				if cap(*dataSlabPtr) >= totalData {
 					dataSlab = (*dataSlabPtr)[:totalData]
 				} else {
-					dataSlab = make([]byte, totalData)
+					allocCap := totalData
+					if totalData <= maxPooledStorageWorkApplyData {
+						allocCap = nextPooledApplySlabCap(totalData)
+					}
+					dataSlab = make([]byte, totalData, allocCap)
 				}
 				*dataSlabPtr = dataSlab
 			} else {
@@ -248,7 +290,20 @@ func cloneStorageMessageWithSlab(m raftpb.Message, respBuf []raftpb.Message, ent
 		} else {
 			c.Responses = make([]raftpb.Message, len(m.Responses))
 		}
+		// Only share c.Entries across Responses when c.Entries was freshly
+		// detached onto its own immutable heap slab (never a pooled apply slab).
+		canShareEntries := dataSlabPtr == nil && len(c.Entries) > 0
 		for i, r := range m.Responses {
+			if canShareEntries && len(r.Entries) > 0 {
+				if shared, ok := matchClonedEntries(c.Entries, r.Entries); ok {
+					rNoEntries := r
+					rNoEntries.Entries = nil
+					clonedResp := cloneStorageMessageWithSlab(rNoEntries, nil, nil, nil)
+					clonedResp.Entries = shared
+					c.Responses[i] = clonedResp
+					continue
+				}
+			}
 			c.Responses[i] = cloneStorageMessageWithSlab(r, nil, nil, nil)
 		}
 	}

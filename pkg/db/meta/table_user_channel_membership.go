@@ -760,16 +760,16 @@ func (b *Batch) EnsureUserChannelMembership(hashSlot HashSlot, membership UserCh
 func applyEnsureUserChannelMembershipOp(state *batchCommitState, batch *engine.Batch, op *batchEnsureMembershipOp) error {
 	hashSlot := op.hashSlot
 	membership := op.membership
-	var pkBuf [3]KeyPart
-	pkBuf[0] = String(membership.UID)
-	pkBuf[1] = String(membership.ChannelID)
-	pkBuf[2] = Int64Ordered(membership.ChannelType)
-	pk := pkBuf[:]
-	var keyBuf [192]byte
-	primaryKey, err := appendTablePrimaryRowKey(keyBuf[:0], hashSlot, userChannelMembershipTable.spec.ID, pk, userChannelMembershipTable.spec.Primary.FamilyID, userChannelMembershipTable.spec.Primary.OmitFamilySuffix)
+	state.pkScratch[0] = String(membership.UID)
+	state.pkScratch[1] = String(membership.ChannelID)
+	state.pkScratch[2] = Int64Ordered(membership.ChannelType)
+	pk := state.pkScratch[:3]
+	defer clear(pk)
+	primaryKey, err := appendTablePrimaryRowKey(state.keyScratch1[:0], hashSlot, userChannelMembershipTable.spec.ID, pk, userChannelMembershipTable.spec.Primary.FamilyID, userChannelMembershipTable.spec.Primary.OmitFamilySuffix)
 	if err != nil {
 		return err
 	}
+	state.keyScratch1 = primaryKey
 	existing, exists, err := userChannelMembershipTable.loadBatchRow(state, hashSlot, pk, primaryKey)
 	if err != nil {
 		return err
@@ -778,7 +778,7 @@ func applyEnsureUserChannelMembershipOp(state *batchCommitState, batch *engine.B
 	if exists && next == existing {
 		return nil
 	}
-	value, err := stageUserChannelMembershipWithPK(batch, hashSlot, pk, primaryKey, existing, exists, next)
+	value, err := stageUserChannelMembershipWithState(batch, state, hashSlot, pk, primaryKey, existing, exists, next)
 	if err != nil {
 		return err
 	}
@@ -921,6 +921,47 @@ func stageUserChannelMembership(batch *engine.Batch, hashSlot HashSlot, primaryK
 	pk := userChannelMembershipPrimaryKey(membership.UID, membership.ChannelID, membership.ChannelType)
 	_, err := stageUserChannelMembershipWithPK(batch, hashSlot, pk, primaryKey, existing, exists, membership)
 	return err
+}
+
+func stageUserChannelMembershipWithState(batch *engine.Batch, state *batchCommitState, hashSlot HashSlot, pk KeyParts, primaryKey []byte, existing UserChannelMembership, exists bool, membership UserChannelMembership) ([]byte, error) {
+	if state == nil {
+		return stageUserChannelMembershipWithPK(batch, hashSlot, pk, primaryKey, existing, exists, membership)
+	}
+	if exists && existing.ActivatedAt != membership.ActivatedAt {
+		state.idxPKScratch[0] = String(existing.UID)
+		state.idxPKScratch[1] = Int64Desc(existing.ActivatedAt)
+		state.idxPKScratch[2] = String(existing.ChannelID)
+		state.idxPKScratch[3] = Int64Ordered(existing.ChannelType)
+		oldParts := state.idxPKScratch[:4]
+		oldKey, err := appendTableIndexScanPrefix(state.indexKeyScratch[:0], hashSlot, TableIDUserChannelMembership, userChannelMembershipActivationIndexID, oldParts)
+		clear(oldParts)
+		if err != nil {
+			return nil, err
+		}
+		state.indexKeyScratch = oldKey[:0]
+		if err := batch.Delete(oldKey); err != nil {
+			return nil, err
+		}
+	}
+	value := encodeUserChannelMembershipValue(membership)
+	if err := batch.Set(primaryKey, value); err != nil {
+		return nil, err
+	}
+	state.idxPKScratch[0] = String(membership.UID)
+	state.idxPKScratch[1] = Int64Desc(membership.ActivatedAt)
+	state.idxPKScratch[2] = String(membership.ChannelID)
+	state.idxPKScratch[3] = Int64Ordered(membership.ChannelType)
+	newParts := state.idxPKScratch[:4]
+	newKey, err := appendTableIndexScanPrefix(state.indexKeyScratch[:0], hashSlot, TableIDUserChannelMembership, userChannelMembershipActivationIndexID, newParts)
+	clear(newParts)
+	if err != nil {
+		return nil, err
+	}
+	state.indexKeyScratch = newKey[:0]
+	if err := batch.Set(newKey, nil); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
 func stageUserChannelMembershipWithPK(batch *engine.Batch, hashSlot HashSlot, pk KeyParts, primaryKey []byte, existing UserChannelMembership, exists bool, membership UserChannelMembership) ([]byte, error) {

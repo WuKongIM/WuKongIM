@@ -404,7 +404,7 @@ func (c *personDirectorySlotCoalescer) submit(ctx context.Context, proposal pers
 		kind:        proposal.kind,
 		slotID:      proposal.slotID,
 		hashSlot:    proposal.hashSlot,
-		encoded:     proposal.command,
+		encoded:     append([]byte(nil), proposal.command...),
 		admit:       proposal.admit,
 		memberships: proposal.memberships,
 		completions: proposal.completions,

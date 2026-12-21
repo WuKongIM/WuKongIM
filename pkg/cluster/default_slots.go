@@ -140,7 +140,7 @@ func (n *Node) ensureDefaultSlots() error {
 	directSlotProposer := slotProposer
 	leaderCoalescer := newPersonDirectorySlotCoalescerWithRegistry(
 		func(ctx context.Context, req ProposeRequest) error {
-			_, err := directSlotProposer.propose(ctx, req.Target.SlotID, propose.EncodePayload(req.Target.HashSlot, req.Command), false)
+			_, err := directSlotProposer.proposeCommand(ctx, req.Target.SlotID, req.Target.HashSlot, req.Command, false)
 			return err
 		},
 		n.cfg.Goroutines,

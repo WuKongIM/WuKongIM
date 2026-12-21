@@ -13,7 +13,7 @@ import (
 
 const (
 	inlineStorageRespCap          = 8
-	inlineStorageEntriesCap       = 4
+	inlineStorageEntriesCap       = 8
 	maxPooledStorageWorkApplyData = 64 << 10
 	maxPooledStorageQueueCap      = 32
 )
