@@ -131,7 +131,21 @@ func (l *WKProto) DecodeFrameDetached(data []byte, version uint8) (frame.Frame, 
 	return l.decodeFrame(data, version, true)
 }
 
+var (
+	// Immutable singletons returned for canonical zero-flag 1-byte PING/PONG frames.
+	canonicalPingPacket = frame.PingPacket{Framer: frame.Framer{FrameType: frame.PING, FrameSize: 1}}
+	canonicalPongPacket = frame.PongPacket{Framer: frame.Framer{FrameType: frame.PONG, FrameSize: 1}}
+)
+
 func (l *WKProto) decodeFrame(data []byte, version uint8, detachPayload bool) (frame.Frame, int, error) {
+	if len(data) > 0 {
+		switch data[0] {
+		case byte(frame.PING) << 4:
+			return &canonicalPingPacket, 1, nil
+		case byte(frame.PONG) << 4:
+			return &canonicalPongPacket, 1, nil
+		}
+	}
 	framer, remainingLengthLength, err := l.decodeFramer(data)
 	if err != nil {
 		return nil, 0, nil

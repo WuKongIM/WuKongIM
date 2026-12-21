@@ -71,10 +71,10 @@ type MetaDB struct {
 	subscriberWitness slotEmptyWitness
 	// channelWitness fences PermissionFactChannel read cache entries per HashSlot.
 	channelWitness slotEmptyWitness
-	// slotSnapshotSizeHints caches the last encoded entry byte count per standard
-	// 0..255 HashSlot so repeated ExportHashSlotSnapshot calls pre-size their
-	// payload buffer without slice-doubling reallocations. slotSnapshotAvgBytes
-	// tracks a rolling per-HashSlot average for cold first-time slot exports.
+	// slotSnapshotSizeHints caches observed encoded entry byte counts per
+	// standard 0..255 HashSlot encoded as (slotBytes + 1) so 0 means unobserved
+	// (cold), 1 means observed-empty (0 bytes), and n+1 means observed n bytes.
+	// slotSnapshotAvgBytes tracks a rolling per-HashSlot average for cold slots.
 	slotSnapshotSizeHints [fastHashSlotCount]atomic.Int64
 	slotSnapshotAvgBytes  atomic.Int64
 	msgUpdateImportCount  atomic.Int32

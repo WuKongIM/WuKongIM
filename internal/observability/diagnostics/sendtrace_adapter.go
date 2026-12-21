@@ -129,22 +129,11 @@ func (s *SendTraceSink) recordSendTrace(event sendtrace.Event, ref sendtrace.RPC
 		}
 		diagEvent.SampleReason = reason
 	}
-	if hasRef {
-		diagEvent.RPCReference = cloneValidDiagRPCReference(ref)
-	}
-	s.store.Record(diagEvent)
+	s.store.recordWithRPCReference(diagEvent, ref, hasRef)
 	if s.metrics != nil {
 		s.metrics.RecordEvent(string(diagEvent.Stage), string(diagEvent.Result))
 		s.metrics.SetBufferUsageRatio(s.store.UsageRatio())
 	}
-}
-
-func cloneValidDiagRPCReference(ref sendtrace.RPCReference) *sendtrace.RPCReference {
-	if !ref.Valid() {
-		return nil
-	}
-	cloned := ref
-	return &cloned
 }
 
 // WithAttemptStore attaches the independently enabled fixed summary capability.

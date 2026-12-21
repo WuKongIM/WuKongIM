@@ -5,6 +5,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
 )
 
 const (
@@ -33,8 +35,10 @@ type StoreOptions struct {
 }
 
 type storedEvent struct {
-	id    uint64
-	event Event
+	id        uint64
+	event     Event
+	rpcRef    sendtrace.RPCReference
+	hasRPCRef bool
 }
 
 // Store keeps recent diagnostics events in a bounded ring with bounded indexes.
@@ -84,7 +88,28 @@ func (s *Store) Record(event Event) {
 	if s == nil {
 		return
 	}
+	var (
+		rpcRef    sendtrace.RPCReference
+		hasRPCRef bool
+	)
+	if event.RPCReference != nil {
+		rpcRef = *event.RPCReference
+		hasRPCRef = true
+		event.RPCReference = nil
+	}
+	s.recordWithRPCReference(event, rpcRef, hasRPCRef)
+}
+
+func (s *Store) recordWithRPCReference(event Event, rpcRef sendtrace.RPCReference, hasRPCRef bool) {
+	if s == nil {
+		return
+	}
+	event.RPCReference = nil
 	event = cloneEvent(normalizeEvent(event, s.now(), s.maxError))
+	if hasRPCRef && !rpcRef.Valid() {
+		rpcRef = sendtrace.RPCReference{}
+		hasRPCRef = false
+	}
 	s.mu.Lock()
 	if overwritten := s.events[s.nextSlot]; overwritten.id != 0 {
 		s.index.forgetRPC(overwritten.event.Stage, overwritten.id)
@@ -92,10 +117,15 @@ func (s *Store) Record(event Event) {
 	}
 	s.nextID++
 	id := s.nextID
-	s.events[s.nextSlot] = storedEvent{id: id, event: event}
+	s.events[s.nextSlot] = storedEvent{
+		id:        id,
+		event:     event,
+		rpcRef:    rpcRef,
+		hasRPCRef: hasRPCRef,
+	}
 	s.byID[id] = s.nextSlot
 	s.nextSlot = (s.nextSlot + 1) % len(s.events)
-	s.index.add(id, event)
+	s.index.add(id, event, hasRPCRef)
 	s.mu.Unlock()
 }
 
@@ -178,7 +208,12 @@ func (s *Store) candidateEventsLocked(ids []uint64) []Event {
 	out := make([]Event, 0, len(ids))
 	for _, id := range ids {
 		if slot, ok := s.byID[id]; ok && s.events[slot].id == id {
-			out = append(out, s.events[slot].event)
+			stored := &s.events[slot]
+			ev := stored.event
+			if stored.hasRPCRef {
+				ev.RPCReference = stored.rpcRef.CloneValid()
+			}
+			out = append(out, ev)
 		}
 	}
 	return out
@@ -192,11 +227,15 @@ func (s *Store) retainedCandidateEventsLocked() []Event {
 	out := make([]Event, 0, len(s.byID))
 	for i := 0; i < len(s.events); i++ {
 		slot := (s.nextSlot + i) % len(s.events)
-		stored := s.events[slot]
+		stored := &s.events[slot]
 		if stored.id == 0 {
 			continue
 		}
-		out = append(out, stored.event)
+		ev := stored.event
+		if stored.hasRPCRef {
+			ev.RPCReference = stored.rpcRef.CloneValid()
+		}
+		out = append(out, ev)
 	}
 	return out
 }

@@ -201,7 +201,7 @@ func (db *MetaDB) ExportHashSlotSnapshotWithPrefixInto(ctx context.Context, hash
 func (db *MetaDB) exportHashSlotSnapshotInto(ctx context.Context, view *engine.Snapshot, normalized []HashSlot, prefixLen int, dst []byte) (SlotSnapshot, error) {
 	hasColdHints := false
 	for _, hashSlot := range normalized {
-		if int(hashSlot) >= len(db.slotSnapshotSizeHints) || db.slotSnapshotSizeHints[hashSlot].Load() <= 0 {
+		if int(hashSlot) >= len(db.slotSnapshotSizeHints) || db.slotSnapshotSizeHints[hashSlot].Load() == 0 {
 			hasColdHints = true
 			break
 		}
@@ -250,23 +250,32 @@ func (db *MetaDB) exportHashSlotSnapshotInto(ctx context.Context, view *engine.S
 		}
 		slotBytes := int64(len(data) - slotStart)
 		if int(hashSlot) < len(db.slotSnapshotSizeHints) {
-			db.slotSnapshotSizeHints[hashSlot].Store(slotBytes)
+			// Encode observed byte count as slotBytes+1 so observed-empty slots (1)
+			// remain distinct from unobserved cold slots (0).
+			db.slotSnapshotSizeHints[hashSlot].Store(slotBytes + 1)
 		}
 		if slotBytes > 0 {
 			db.recordSlotSnapshotAvgBytes(slotBytes)
 			nonEmptySlots++
 			totalSlotBytes += slotBytes
-			// When exporting a cold multi-hashSlot physical Slot (no prior hints),
-			// refine buffer capacity using the rolling slot-byte estimate on the
-			// first non-empty slot and whenever remaining capacity is unlikely to
-			// absorb the next slot, preventing chained multi-MiB slice doublings
-			// inside appendSlotSnapshotEntry on skewed hash slots.
+			// When exporting a cold multi-hashSlot physical Slot (unobserved hints),
+			// refine buffer capacity using observed hints for already-known slots
+			// and the rolling estimate only for remaining unobserved slots,
+			// preventing chained multi-MiB slice doublings without overshooting.
 			if hasColdHints && idx+1 < len(normalized) {
 				avgBytes := totalSlotBytes / nonEmptySlots
 				estPerSlot := max(avgBytes, slotBytes)
 				if !refinedColdCap || int64(len(data))+estPerSlot+64 > int64(cap(data)) {
-					remaining := int64(len(normalized) - idx - 1)
-					remainingBytes := remaining * estPerSlot
+					var remainingBytes int64
+					for _, remSlot := range normalized[idx+1:] {
+						if int(remSlot) < len(db.slotSnapshotSizeHints) {
+							if raw := db.slotSnapshotSizeHints[remSlot].Load(); raw > 0 {
+								remainingBytes += raw - 1
+								continue
+							}
+						}
+						remainingBytes += estPerSlot
+					}
 					var headroom int64
 					if !refinedColdCap {
 						headroom = remainingBytes / 2
@@ -332,9 +341,12 @@ func (db *MetaDB) estimateSlotSnapshotPayloadCaps(hashSlots []HashSlot) (reuseCa
 	for _, hashSlot := range hashSlots {
 		var n int64
 		if int(hashSlot) < len(db.slotSnapshotSizeHints) {
-			n = db.slotSnapshotSizeHints[hashSlot].Load()
-		}
-		if n <= 0 {
+			if raw := db.slotSnapshotSizeHints[hashSlot].Load(); raw > 0 {
+				n = raw - 1
+			} else {
+				n = fallbackAvg
+			}
+		} else {
 			n = fallbackAvg
 		}
 		hinted += n

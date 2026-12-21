@@ -49,7 +49,7 @@ func newIndexes(maxEventsPerKey, maxKeys int) *indexes {
 	}
 }
 
-func (i *indexes) add(id uint64, event Event) {
+func (i *indexes) add(id uint64, event Event, hasValidRPCRef bool) {
 	if event.TraceID != "" {
 		i.trace.Add(event.TraceID, id)
 	}
@@ -75,7 +75,7 @@ func (i *indexes) add(id uint64, event Event) {
 		i.slot.Add(uint64(event.SlotID), id)
 	}
 	if event.Stage != "" {
-		i.addStage(id, event)
+		i.addStage(id, event, hasValidRPCRef)
 	}
 	if event.ChannelKey != "" && event.RangeStart > 0 && event.RangeEnd >= event.RangeStart {
 		i.channelSpan.Add(event.ChannelKey, rangeEntry{start: event.RangeStart, end: event.RangeEnd, id: id})
@@ -110,7 +110,7 @@ func (i *indexes) lookup(q Query) []uint64 {
 	return uniqueIDs(ids)
 }
 
-func (i *indexes) addStage(id uint64, event Event) {
+func (i *indexes) addStage(id uint64, event Event, hasValidRPCRef bool) {
 	var index **rpcRecallIndex
 	switch event.Stage {
 	case StageRPCClient:
@@ -126,7 +126,7 @@ func (i *indexes) addStage(id uint64, event Event) {
 	if *index == nil {
 		*index = newRPCRecallIndex(i.stage.maxEvents)
 	}
-	(*index).add(id, event)
+	(*index).add(id, event, hasValidRPCRef)
 }
 
 func (i *indexes) stageIDs(stage Stage) []uint64 {
@@ -174,11 +174,11 @@ func newRPCRecallIndex(limit int) *rpcRecallIndex {
 	return &rpcRecallIndex{recentLimit: limit - 2*priority, priorityLimit: priority}
 }
 
-func (r *rpcRecallIndex) add(id uint64, event Event) {
+func (r *rpcRecallIndex) add(id uint64, event Event, hasValidRPCRef bool) {
 	r.recent = appendRecallID(r.recent, id, r.recentLimit)
 	observed := event.RPC != nil
 	if event.Stage == recallForwardStage {
-		observed = event.RPCReference != nil && event.RPCReference.Valid()
+		observed = hasValidRPCRef || (event.RPCReference != nil && event.RPCReference.Valid())
 	}
 	if !observed || r.priorityLimit == 0 {
 		return
