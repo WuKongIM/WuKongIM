@@ -5,6 +5,7 @@ import gatewaytypes "github.com/WuKongIM/WuKongIM/pkg/gateway/types"
 type Handler = gatewaytypes.Handler
 type FrameReleaser = gatewaytypes.FrameReleaser
 type FrameReleaseControl = gatewaytypes.FrameReleaseControl
+type SynchronousRecvackHandler = gatewaytypes.SynchronousRecvackHandler
 type SendBatchItem = gatewaytypes.SendBatchItem
 type SendOrderKey = gatewaytypes.SendOrderKey
 type SendOrderKeyer = gatewaytypes.SendOrderKeyer

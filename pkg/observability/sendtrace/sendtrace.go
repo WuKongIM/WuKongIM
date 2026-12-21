@@ -3,7 +3,6 @@ package sendtrace
 import (
 	"encoding/base64"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -159,7 +158,11 @@ func Elapsed(start, end time.Time) time.Duration {
 }
 
 const (
-	channelKeyCacheSize     = 8192
+	// channelKeyCacheSize is the number of 4-way sets (16384 * 4 = 65,536 total
+	// cached channel keys), eliminating direct-mapped thrashing under 25k–50k
+	// concurrent channels while remaining lock-free and strictly bounded.
+	channelKeyCacheSize     = 16384
+	channelKeyCacheWays     = 4
 	channelKeyCacheMaxIDLen = 128
 )
 
@@ -169,9 +172,14 @@ type channelKeyCacheEntry struct {
 	key         string
 }
 
-// channelKeyCache is a fixed-size, lock-free direct-mapped cache that avoids
-// repeated base64+string allocations when hot sessions emit sendtrace events.
-var channelKeyCache [channelKeyCacheSize]atomic.Pointer[channelKeyCacheEntry]
+type channelKeyCacheSet struct {
+	ways   [channelKeyCacheWays]atomic.Pointer[channelKeyCacheEntry]
+	victim atomic.Uint32
+}
+
+// channelKeyCache is a fixed-size, lock-free 4-way set-associative cache that
+// avoids repeated base64+string allocations when hot sessions emit sendtrace events.
+var channelKeyCache [channelKeyCacheSize]channelKeyCacheSet
 
 func hashChannelKey(channelID string, channelType uint8) uint32 {
 	const (
@@ -184,6 +192,12 @@ func hashChannelKey(channelID string, channelType uint8) uint32 {
 		h ^= uint32(channelID[i])
 		h *= prime32
 	}
+	// Murmur3 32-bit finalizer avalanches sequential ASCII channel suffixes across sets.
+	h ^= h >> 16
+	h *= 0x85ebca6b
+	h ^= h >> 13
+	h *= 0xc2b2ae35
+	h ^= h >> 16
 	return h
 }
 
@@ -193,11 +207,23 @@ func ChannelKeyFromID(channelID string, channelType uint8) string {
 		return ""
 	}
 	cacheable := len(channelID) <= channelKeyCacheMaxIDLen
-	var cacheIdx uint32
+	var (
+		set      *channelKeyCacheSet
+		emptyWay = -1
+	)
 	if cacheable {
-		cacheIdx = hashChannelKey(channelID, channelType) & (channelKeyCacheSize - 1)
-		if entry := channelKeyCache[cacheIdx].Load(); entry != nil && entry.channelType == channelType && entry.channelID == channelID {
-			return entry.key
+		set = &channelKeyCache[hashChannelKey(channelID, channelType)&(channelKeyCacheSize-1)]
+		for way := 0; way < channelKeyCacheWays; way++ {
+			entry := set.ways[way].Load()
+			if entry == nil {
+				if emptyWay < 0 {
+					emptyWay = way
+				}
+				continue
+			}
+			if entry.channelType == channelType && entry.channelID == channelID {
+				return entry.key
+			}
 		}
 	}
 	encLen := base64.RawURLEncoding.EncodedLen(len(channelID))
@@ -227,15 +253,34 @@ func ChannelKeyFromID(channelID string, channelType uint8) string {
 	start := len(buf)
 	buf = buf[:start+encLen]
 	base64.RawURLEncoding.Encode(buf[start:], src)
-	key := string(buf)
 	if cacheable {
-		channelKeyCache[cacheIdx].Store(&channelKeyCacheEntry{
-			channelID:   strings.Clone(channelID),
+		// Pack channelID + encoded key bytes into one contiguous string allocation
+		// so cache admission avoids both a throwaway key string and strings.Clone.
+		var packStack [288]byte
+		packLen := len(channelID) + len(buf)
+		var packBuf []byte
+		if packLen <= len(packStack) {
+			packBuf = packStack[:packLen]
+		} else {
+			packBuf = make([]byte, packLen)
+		}
+		copy(packBuf, channelID)
+		copy(packBuf[len(channelID):], buf)
+		packed := string(packBuf)
+		clonedID := packed[:len(channelID)]
+		packedKey := packed[len(channelID):]
+		way := emptyWay
+		if way < 0 {
+			way = int(set.victim.Add(1)-1) & (channelKeyCacheWays - 1)
+		}
+		set.ways[way].Store(&channelKeyCacheEntry{
+			channelID:   clonedID,
 			channelType: channelType,
-			key:         key,
+			key:         packedKey,
 		})
+		return packedKey
 	}
-	return key
+	return string(buf)
 }
 
 // Sink receives send trace events from hot-path instrumentation.

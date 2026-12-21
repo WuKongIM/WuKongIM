@@ -950,11 +950,11 @@ func (c *exchangeCursor) fixed32() ([32]byte, bool) {
 }
 
 const (
-	exchangeChannelKeyInternSlots    = 8192
+	exchangeChannelKeyInternSlots    = 16384
 	exchangeChannelKeyInternWays     = 4
 	exchangeChannelKeyInternMaxBytes = 128
 
-	exchangeFromUIDInternSlots    = 4096
+	exchangeFromUIDInternSlots    = 16384
 	exchangeFromUIDInternWays     = 4
 	exchangeFromUIDInternMaxBytes = 96
 )

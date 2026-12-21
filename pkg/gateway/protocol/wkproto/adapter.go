@@ -161,6 +161,17 @@ func (a *Adapter) DecodeIntoWithReleasers(sess session.Session, in []byte, dst [
 				rel = sendRel
 			}
 			n = rawLen
+		} else if ack, ackLen, ackMatched, ackRel, ackErr := a.codec.DecodeRecvackPooled(in[consumed:], version); ackMatched {
+			if ackErr != nil {
+				releaseAll()
+				return nil, nil, 0, ackErr
+			}
+			if ackLen == 0 {
+				break
+			}
+			f = ack
+			rel = ackRel
+			n = ackLen
 		} else if !encryptedSession {
 			f, n, err = a.codec.DecodeFrameDetached(in[consumed:], version)
 			if err != nil {
@@ -417,7 +428,9 @@ func decodeEncryptedRawSendForSessionPooled(sess session.Session, raw *codec.Raw
 		}
 		return nil, nil, err
 	}
-	raw.PopulateSendPacket(pkt, plain)
+	// ValidateRawSendWithCrypto already verified raw.MsgKeyRaw; omit copying
+	// MsgKey on the internal pooled gateway path where no downstream consumer reads it.
+	raw.PopulateSendPacketWithoutMsgKey(pkt, plain)
 	return pkt, rel, nil
 }
 

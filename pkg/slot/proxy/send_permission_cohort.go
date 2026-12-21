@@ -283,7 +283,7 @@ type sendPermissionCohort struct {
 	cancelFn      context.CancelFunc
 	seal          chan struct{}
 	done          chan struct{}
-	inlineMembers [4]*sendPermissionCohortMember
+	inlineMembers [sendPermissionCohortMaxCalls]*sendPermissionCohortMember
 	members       []*sendPermissionCohortMember
 	inputs        int
 	live          int
@@ -1440,7 +1440,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 			}
 			c.finished = true
 			c.members = nil
-			c.inlineMembers = [4]*sendPermissionCohortMember{}
+			clear(c.inlineMembers[:])
 			delete(s.permissionCohorts, c)
 			s.permissionCohortOwned("cohorts", -1)
 			c.cancel()
@@ -1506,7 +1506,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 		}
 		c.finished = true
 		c.members = nil
-		c.inlineMembers = [4]*sendPermissionCohortMember{}
+		clear(c.inlineMembers[:])
 		delete(s.permissionCohorts, c)
 		s.permissionCohortOwned("cohorts", -1)
 		c.cancel()
@@ -1604,7 +1604,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	}
 	c.finished = true
 	c.members = nil
-	c.inlineMembers = [4]*sendPermissionCohortMember{}
+	clear(c.inlineMembers[:])
 	delete(s.permissionCohorts, c)
 	s.permissionCohortOwned("cohorts", -1)
 	c.cancel()

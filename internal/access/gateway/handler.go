@@ -495,6 +495,13 @@ func (h *Handler) handleSend(ctx *coregateway.Context, pkt *frame.SendPacket) er
 	return h.writeSendack(ctx, pkt, result, source, class, sendTraceFieldsFromContext(cmd, ctx))
 }
 
+// DoesNotRetainRecvack declares that Handler processes *frame.RecvackPacket
+// synchronously inside handleRecvack without retaining the packet pointer,
+// allowing gateway core to recycle pooled RECVACK frames safely.
+func (h *Handler) DoesNotRetainRecvack() bool {
+	return true
+}
+
 func (h *Handler) handleRecvack(ctx *coregateway.Context, pkt *frame.RecvackPacket) error {
 	if h.delivery == nil || ctx == nil || ctx.Session == nil || pkt == nil {
 		return nil

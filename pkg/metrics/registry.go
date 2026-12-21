@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -131,20 +132,88 @@ func (g channelRuntimeAliasGatherer) Gather() ([]*dto.MetricFamily, error) {
 	return appendChannelRuntimePromotedFamilies(families), err
 }
 
+// promotedChannelNameCache memoizes the fixed set of promoted channel metric
+// alias name pointers so scrapes never allocate strings or string pointers.
+var promotedChannelNameCache sync.Map
+
+func cachedPromotedChannelMetricName(v2Name string) *string {
+	if cached, ok := promotedChannelNameCache.Load(v2Name); ok {
+		return cached.(*string)
+	}
+	promoted := "wukongim_channel_" + strings.TrimPrefix(v2Name, "wukongim_channelv2_")
+	actual, _ := promotedChannelNameCache.LoadOrStore(v2Name, &promoted)
+	return actual.(*string)
+}
+
 // appendChannelRuntimePromotedFamilies clones legacy Channel runtime families with promoted names.
 func appendChannelRuntimePromotedFamilies(families []*dto.MetricFamily) []*dto.MetricFamily {
 	if len(families) == 0 {
 		return families
 	}
-	names := make(map[string]struct{}, len(families))
-	for _, family := range families {
-		if family == nil {
-			continue
+	sortedInput := true
+	v2Count := 0
+	prevName := ""
+	for i, family := range families {
+		name := ""
+		if family != nil {
+			name = family.GetName()
 		}
-		names[family.GetName()] = struct{}{}
+		if i > 0 && name < prevName {
+			sortedInput = false
+		}
+		prevName = name
+		if strings.HasPrefix(name, "wukongim_channelv2_") {
+			v2Count++
+		}
 	}
-	out := make([]*dto.MetricFamily, 0, len(families)*2)
-	out = append(out, families...)
+	if v2Count == 0 {
+		return families
+	}
+	if !sortedInput {
+		// Fallback for arbitrary unsorted inputs (standard Registry.Gather is sorted).
+		names := make(map[string]struct{}, len(families))
+		for _, family := range families {
+			if family != nil {
+				names[family.GetName()] = struct{}{}
+			}
+		}
+		aliasSlab := make([]dto.MetricFamily, 0, v2Count)
+		out := make([]*dto.MetricFamily, 0, len(families)+v2Count)
+		out = append(out, families...)
+		for _, family := range families {
+			if family == nil {
+				continue
+			}
+			name := family.GetName()
+			if !strings.HasPrefix(name, "wukongim_channelv2_") {
+				continue
+			}
+			aliasNamePtr := cachedPromotedChannelMetricName(name)
+			if _, exists := names[*aliasNamePtr]; exists {
+				continue
+			}
+			idx := len(aliasSlab)
+			aliasSlab = append(aliasSlab, dto.MetricFamily{
+				Name:   aliasNamePtr,
+				Help:   family.Help,
+				Type:   family.Type,
+				Metric: family.Metric,
+			})
+			out = append(out, &aliasSlab[idx])
+			names[*aliasNamePtr] = struct{}{}
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].GetName() < out[j].GetName()
+		})
+		return out
+	}
+
+	// Fast path for sorted Registry.Gather output: binary search skips existing
+	// promoted names without allocating a map, pack aliases into one contiguous
+	// slab (preserving sorted order since wukongim_channelv2_* order matches
+	// wukongim_channel_* order), and linear-merge into the output slice.
+	aliasSlab := make([]dto.MetricFamily, 0, v2Count)
+	lastAlias := ""
 	for _, family := range families {
 		if family == nil {
 			continue
@@ -153,24 +222,47 @@ func appendChannelRuntimePromotedFamilies(families []*dto.MetricFamily) []*dto.M
 		if !strings.HasPrefix(name, "wukongim_channelv2_") {
 			continue
 		}
-		promotedName := "wukongim_channel_" + strings.TrimPrefix(name, "wukongim_channelv2_")
-		if _, exists := names[promotedName]; exists {
+		aliasNamePtr := cachedPromotedChannelMetricName(name)
+		promoted := *aliasNamePtr
+		if promoted == lastAlias {
 			continue
 		}
-		// Shallow-copy the freshly gathered top-level MetricFamily with the
-		// promoted name instead of deep-cloning every Metric/Bucket DTO via proto.Clone.
-		aliasName := promotedName
-		alias := &dto.MetricFamily{
-			Name:   &aliasName,
+		pos := sort.Search(len(families), func(i int) bool {
+			if families[i] == nil {
+				return false
+			}
+			return families[i].GetName() >= promoted
+		})
+		if pos < len(families) && families[pos] != nil && families[pos].GetName() == promoted {
+			continue
+		}
+		aliasSlab = append(aliasSlab, dto.MetricFamily{
+			Name:   aliasNamePtr,
 			Help:   family.Help,
 			Type:   family.Type,
 			Metric: family.Metric,
-		}
-		out = append(out, alias)
-		names[promotedName] = struct{}{}
+		})
+		lastAlias = promoted
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].GetName() < out[j].GetName()
-	})
+	if len(aliasSlab) == 0 {
+		return families
+	}
+	out := make([]*dto.MetricFamily, 0, len(families)+len(aliasSlab))
+	i, j := 0, 0
+	for i < len(families) && j < len(aliasSlab) {
+		if families[i] == nil || families[i].GetName() <= aliasSlab[j].GetName() {
+			out = append(out, families[i])
+			i++
+		} else {
+			out = append(out, &aliasSlab[j])
+			j++
+		}
+	}
+	for ; i < len(families); i++ {
+		out = append(out, families[i])
+	}
+	for ; j < len(aliasSlab); j++ {
+		out = append(out, &aliasSlab[j])
+	}
 	return out
 }

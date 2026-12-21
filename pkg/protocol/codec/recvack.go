@@ -2,10 +2,45 @@ package codec
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 	"github.com/pkg/errors"
 )
+
+type pooledRecvack struct {
+	pkt   frame.RecvackPacket
+	inUse atomic.Bool
+}
+
+var pooledRecvackPool = sendSlabBucket[pooledRecvack]{max: 256}
+
+func (h *pooledRecvack) ReleaseFrame() {
+	if h.inUse.CompareAndSwap(true, false) {
+		h.pkt = frame.RecvackPacket{}
+		pooledRecvackPool.release(h)
+	}
+}
+
+func decodeRecvackFramerPooled(framer frame.Framer, data []byte, version uint8) (*frame.RecvackPacket, SendPacketSlabReleaser, error) {
+	dec := Decoder{p: data}
+	messageID, err := dec.Int64()
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "解码MessageId失败！")
+	}
+	messageSeq, err := decodeMessageSeq(&dec, version)
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "解码MessageSeq失败！")
+	}
+	h := pooledRecvackPool.acquire()
+	h.pkt = frame.RecvackPacket{
+		Framer:     framer,
+		MessageID:  messageID,
+		MessageSeq: messageSeq,
+	}
+	h.inUse.Store(true)
+	return &h.pkt, h, nil
+}
 
 // 51 * 40B + 8B = 2048B exact size class (zero internal fragmentation).
 const recvackSlabSize = 51

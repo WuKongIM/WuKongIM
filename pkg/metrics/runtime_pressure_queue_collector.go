@@ -18,20 +18,22 @@ type runtimePressureQueueEntry struct {
 }
 
 // runtimePressureFrozenGauge implements prometheus.Metric using pre-built
-// immutable label pairs and a snapshotted float64 value, eliminating per-scrape
-// gauge.Write and prometheus.NewConstMetric / MakeLabelPairs allocations.
+// immutable label pairs, an embedded dto.Gauge, and a snapshotted float64
+// value inside a single per-scrape contiguous slab, eliminating per-gauge
+// interface boxing, dto.Gauge, and float64 heap allocations.
 type runtimePressureFrozenGauge struct {
 	desc   *prometheus.Desc
 	labels []*dto.LabelPair
 	value  float64
+	gauge  dto.Gauge
 }
 
-func (m runtimePressureFrozenGauge) Desc() *prometheus.Desc { return m.desc }
+func (m *runtimePressureFrozenGauge) Desc() *prometheus.Desc { return m.desc }
 
-func (m runtimePressureFrozenGauge) Write(out *dto.Metric) error {
+func (m *runtimePressureFrozenGauge) Write(out *dto.Metric) error {
 	out.Label = m.labels
-	v := m.value
-	out.Gauge = &dto.Gauge{Value: &v}
+	m.gauge.Value = &m.value
+	out.Gauge = &m.gauge
 	return nil
 }
 
@@ -55,6 +57,20 @@ func (c runtimePressureQueueCollector) Collect(out chan<- prometheus.Metric) {
 		return
 	}
 	entries := *entriesPtr
+	if len(entries) == 0 {
+		return
+	}
+
+	slab := make([]runtimePressureFrozenGauge, 0, len(entries)*4)
+	emit := func(desc *prometheus.Desc, labels []*dto.LabelPair, value float64) {
+		idx := len(slab)
+		slab = append(slab, runtimePressureFrozenGauge{
+			desc:   desc,
+			labels: labels,
+			value:  value,
+		})
+		out <- &slab[idx]
+	}
 
 	for i := range entries {
 		series := &entries[i].series
@@ -69,16 +85,16 @@ func (c runtimePressureQueueCollector) Collect(out chan<- prometheus.Metric) {
 		// without holding the publication lock while the consumer drains output.
 		labels := series.promLabels
 		if series.depthDesc != nil {
-			out <- runtimePressureFrozenGauge{desc: series.depthDesc, labels: labels, value: depth}
+			emit(series.depthDesc, labels, depth)
 		}
 		if series.capacityDesc != nil {
-			out <- runtimePressureFrozenGauge{desc: series.capacityDesc, labels: labels, value: capacity}
+			emit(series.capacityDesc, labels, capacity)
 		}
 		if series.bytesDesc != nil {
-			out <- runtimePressureFrozenGauge{desc: series.bytesDesc, labels: labels, value: bytesVal}
+			emit(series.bytesDesc, labels, bytesVal)
 		}
 		if series.bytesCapacityDesc != nil {
-			out <- runtimePressureFrozenGauge{desc: series.bytesCapacityDesc, labels: labels, value: bytesCapacity}
+			emit(series.bytesCapacityDesc, labels, bytesCapacity)
 		}
 	}
 }

@@ -12,6 +12,7 @@ type dispatcher struct {
 	batchHandler    gatewaytypes.SendBatchHandler
 	deferredHandler gatewaytypes.DeferredSendBatchHandler
 	sendOrderKeyer  gatewaytypes.SendOrderKeyer
+	releaseRecvack  bool
 }
 
 func newDispatcher(handler gatewaytypes.Handler) dispatcher {
@@ -21,6 +22,9 @@ func newDispatcher(handler gatewaytypes.Handler) dispatcher {
 	}
 	dispatcher.deferredHandler, _ = handler.(gatewaytypes.DeferredSendBatchHandler)
 	dispatcher.sendOrderKeyer, _ = dispatcher.deferredHandler.(gatewaytypes.SendOrderKeyer)
+	if syncRecvack, ok := handler.(gatewaytypes.SynchronousRecvackHandler); ok && syncRecvack.DoesNotRetainRecvack() {
+		dispatcher.releaseRecvack = true
+	}
 	return dispatcher
 }
 

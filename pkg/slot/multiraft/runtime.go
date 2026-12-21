@@ -49,10 +49,14 @@ type Runtime struct {
 	readWaveLastFlushAt    time.Time
 	readWaveNextEligibleAt time.Time
 	readWaveLastCoalesced  bool
-	readWaveSlots          []*slot
-	readWaveWake           chan struct{}
-	readWaveFlushCh        chan struct{}
-	readWaveFlushMu        sync.Mutex
+	// readWaveQuietStreak counts consecutive non-coalesced wave flushes while
+	// paced wave mode is active so a single Poisson 1-envelope dip does not
+	// shatter synchronized 6ms wave coalescing.
+	readWaveQuietStreak uint8
+	readWaveSlots       []*slot
+	readWaveWake        chan struct{}
+	readWaveFlushCh     chan struct{}
+	readWaveFlushMu     sync.Mutex
 
 	// Auto-compaction pacer caps automatic log compaction to one Slot at a time
 	// per Runtime with a bounded inter-Slot cooldown and deferred dispatch.
