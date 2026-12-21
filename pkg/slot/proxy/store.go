@@ -51,6 +51,12 @@ type Store struct {
 	// permissionExecTimers reuses AfterFunc deadline timers for cohort execution
 	// contexts, bounded to sendPermissionCohortMaxActive and drained on Close.
 	permissionExecTimers []*cohortExecTimer
+	// permissionRouteScratchMu is a leaf mutex guarding the GC-surviving
+	// sendPermRouteScratch freelist, bounded to sendPermissionCohortMaxActive
+	// and drained on CloseSendPermissionReads.
+	permissionRouteScratchMu     sync.Mutex
+	permissionRouteScratchClosed bool
+	permissionRouteScratchFree   []*sendPermRouteScratch
 	// permissionCohortWorkers, permissionBatchWorkers, and runtimeMetaBatchWorkers
 	// reuse bounded pre-labeled helper goroutines across steady-state batches
 	// and drain cleanly on CloseSendPermissionReads (or idle TTL).

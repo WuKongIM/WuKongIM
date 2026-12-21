@@ -73,10 +73,14 @@ func (r *asyncRuntime) submitSend(state *sessionState, replyToken string, sendFr
 }
 
 func (r *asyncRuntime) submitOwnedSend(state *sessionState, replyToken string, sendFrame *frame.SendPacket) bool {
+	return r.submitOwnedSendWithReleaser(state, replyToken, sendFrame, nil)
+}
+
+func (r *asyncRuntime) submitOwnedSendWithReleaser(state *sessionState, replyToken string, sendFrame *frame.SendPacket, rel gatewaytypes.FrameReleaser) bool {
 	if r == nil || r.send == nil {
 		return false
 	}
-	return r.send.submitOwned(state, replyToken, sendFrame)
+	return r.send.submitOwnedWithReleaser(state, replyToken, sendFrame, rel)
 }
 
 func (r *asyncRuntime) drainSends(ctx context.Context) error {

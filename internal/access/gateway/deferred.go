@@ -127,6 +127,7 @@ type singleDeferredGatewayState struct {
 	handler       *deferredHandler
 	ctx           coregateway.Context
 	pkt           *frame.SendPacket
+	frameRelease  *coregateway.FrameReleaseControl
 	traceEnabled  bool
 	trace         sendTraceFields
 	started       time.Time
@@ -157,6 +158,9 @@ func (s *singleDeferredGatewayState) onEmit(index int, result message.SendBatchI
 		return ErrSendBatchResultCountMismatch
 	}
 	s.emitted = true
+	if result.PayloadNotRetained {
+		s.frameRelease.AllowRelease()
+	}
 	sendResult := result.Result
 	source := sendackSourceBatchResult
 	class := sendackErrorClassNone
@@ -197,6 +201,7 @@ func (s *singleDeferredGatewayState) resetAndRelease() {
 	s.handler = nil
 	s.ctx = coregateway.Context{}
 	s.pkt = nil
+	s.frameRelease = nil
 	s.traceEnabled = false
 	s.trace = sendTraceFields{}
 	s.started = time.Time{}
@@ -232,6 +237,7 @@ func (h *deferredHandler) onSendBatchDeferredOne(item coregateway.SendBatchItem,
 	cmd, err := mapSendCommandWithPayload(&ctx, item.Frame, h.ownerNodeID, traceIDGenerator)
 	if err != nil {
 		if errors.Is(err, ErrUnauthenticatedSession) {
+			item.FrameRelease.AllowRelease()
 			writer := acquireDeferredSendackWriter(h.Handler, ctx, item.Frame, message.SendResult{Reason: message.ReasonAuthFail}, sendackSourceBatchPrecheck, sendackErrorClassUnauthenticated, sendTraceFields{})
 			if pubErr := publish(0, writer.writeFn); pubErr != nil {
 				writer.resetAndRelease()
@@ -240,6 +246,7 @@ func (h *deferredHandler) onSendBatchDeferredOne(item coregateway.SendBatchItem,
 			done(nil)
 			return nil
 		}
+		item.FrameRelease.AllowRelease()
 		h.logSendMappingFailure(&ctx, item.Frame, err)
 		return err
 	}
@@ -248,6 +255,7 @@ func (h *deferredHandler) onSendBatchDeferredOne(item coregateway.SendBatchItem,
 		trace = sendTraceFieldsFromContext(cmd, &ctx)
 	}
 	if ctx.RequestContext == nil {
+		item.FrameRelease.AllowRelease()
 		h.logMissingRequestContext(&ctx, item.Frame, sendackSourceBatchMissingRequestContext)
 		writer := acquireDeferredSendackWriter(h.Handler, ctx, item.Frame, message.SendResult{Reason: message.ReasonSystemError}, sendackSourceBatchMissingRequestContext, sendackErrorClassMissingRequestContext, trace)
 		if pubErr := publish(0, writer.writeFn); pubErr != nil {
@@ -263,6 +271,7 @@ func (h *deferredHandler) onSendBatchDeferredOne(item coregateway.SendBatchItem,
 	state.handler = h
 	state.ctx = ctx
 	state.pkt = item.Frame
+	state.frameRelease = item.FrameRelease
 	state.traceEnabled = traceEnabled
 	state.trace = trace
 	if traceEnabled {
@@ -279,6 +288,7 @@ func (h *deferredHandler) onSendBatchDeferredOne(item coregateway.SendBatchItem,
 		OrderChannel: message.ChannelID{ID: item.OrderKey.ID, Type: item.OrderKey.Type},
 	}
 	if err := h.messages.SubmitBatchEach(state.itemBuf[:1], state.emitFn, state.doneFn); err != nil {
+		item.FrameRelease.AllowRelease()
 		state.resetAndRelease()
 		return err
 	}
@@ -311,6 +321,7 @@ func (h *deferredHandler) OnSendBatchDeferred(items []coregateway.SendBatchItem,
 			if !batch.prechecked[i] {
 				continue
 			}
+			items[i].FrameRelease.AllowRelease()
 			result := gatewayBatchSendack{result: batch.precheckResults[i], source: batch.precheckSources[i], class: batch.precheckClasses[i]}
 			if batch.traceFields != nil {
 				result.trace = batch.traceFields[i]
@@ -337,6 +348,9 @@ func (h *deferredHandler) OnSendBatchDeferred(items []coregateway.SendBatchItem,
 		}
 		emitted[index] = true
 		emittedCount++
+		if result.PayloadNotRetained {
+			items[batch.validIndexes[index]].FrameRelease.AllowRelease()
+		}
 		return queue(batch.validIndexes[index], h.sendBatchCompletion(batch, index, result, started))
 	}, func(err error) {
 		if err == nil && emittedCount != len(emitted) {

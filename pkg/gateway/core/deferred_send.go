@@ -45,6 +45,9 @@ type deferredSendRecord struct {
 	readyAt time.Time
 	// errorReported prevents item cleanup from reporting the batch failure again.
 	errorReported bool
+	// frameRelease records fail-safe opt-in from deferred handlers to recycle
+	// task.frameReleaser after BOTH completion and publication finish.
+	frameRelease gatewaytypes.FrameReleaseControl
 }
 
 // deferredSendBatch keeps early inline completions from releasing frame ownership
@@ -216,6 +219,7 @@ func (e *sendExecutor) dispatchDeferredBatch(shard int, tasks []asyncDispatchTas
 				job.finish(errDeferredSendCompletion)
 				return
 			}
+			item.FrameRelease = &job.records[0].frameRelease
 			if err := single.OnSendBatchDeferredOne(item, job.publishFn, job.finishFn); err != nil {
 				job.finish(err)
 			}
@@ -226,6 +230,9 @@ func (e *sendExecutor) dispatchDeferredBatch(shard int, tasks []asyncDispatchTas
 	if len(items) != len(tasks) {
 		job.finish(errDeferredSendCompletion)
 		return
+	}
+	for i := range items {
+		items[i].FrameRelease = &job.records[i].frameRelease
 	}
 	if err := e.server.dispatcher.deferredHandler.OnSendBatchDeferred(items, job.publishFn, job.finishFn); err != nil {
 		job.finish(err)
@@ -321,31 +328,37 @@ func (b *deferredSendBatch) finish(err error) {
 	}
 	owner.mu.Lock()
 	b.completed = true
-	count, recycle := b.collectReleaseLocked()
+	var relBuf [maxPooledDeferredSendBatchCap]gatewaytypes.FrameReleaser
+	count, recycle, releasers := b.collectReleaseLocked(relBuf[:0])
 	owner.mu.Unlock()
-	b.finishRelease(count, recycle)
+	b.finishRelease(count, recycle, releasers)
 }
 
 func (b *deferredSendBatch) markReturned() {
 	owner := b.owner
 	owner.mu.Lock()
 	b.returned = true
-	count, recycle := b.collectReleaseLocked()
+	var relBuf [maxPooledDeferredSendBatchCap]gatewaytypes.FrameReleaser
+	count, recycle, releasers := b.collectReleaseLocked(relBuf[:0])
 	owner.mu.Unlock()
-	b.finishRelease(count, recycle)
+	b.finishRelease(count, recycle, releasers)
 }
 
 // collectReleaseLocked needs both preparation fences as well as actual publication.
 // The original admission slots, not an additional completion queue, bound storage.
-func (b *deferredSendBatch) collectReleaseLocked() (int, bool) {
+func (b *deferredSendBatch) collectReleaseLocked(relDst []gatewaytypes.FrameReleaser) (int, bool, []gatewaytypes.FrameReleaser) {
 	if !b.completed || !b.returned {
-		return 0, false
+		return 0, false, relDst
 	}
 	count := 0
 	for i := range b.records {
 		record := &b.records[i]
 		if record.published && !record.released {
 			record.released = true
+			if record.frameRelease.Allowed() && record.task.frameReleaser != nil {
+				relDst = append(relDst, record.task.frameReleaser)
+			}
+			record.frameRelease.Reset()
 			record.task = asyncDispatchTask{}
 			count++
 		}
@@ -355,25 +368,30 @@ func (b *deferredSendBatch) collectReleaseLocked() (int, bool) {
 	if recycle {
 		b.recycled = true
 	}
-	return count, recycle
+	return count, recycle, relDst
 }
 
-func (b *deferredSendBatch) releaseRecordLocked(record *deferredSendRecord) (bool, bool) {
+func (b *deferredSendBatch) releaseRecordLocked(record *deferredSendRecord) (bool, bool, gatewaytypes.FrameReleaser) {
 	if !b.completed || !b.returned || record.released {
-		return false, false
+		return false, false, nil
 	}
 	record.released = true
+	var rel gatewaytypes.FrameReleaser
+	if record.frameRelease.Allowed() {
+		rel = record.task.frameReleaser
+	}
+	record.frameRelease.Reset()
 	record.task = asyncDispatchTask{}
 	b.releasedCount++
 	recycle := !b.recycled && b.releasedCount == len(b.records)
 	if recycle {
 		b.recycled = true
 	}
-	return true, recycle
+	return true, recycle, rel
 }
 
-func (b *deferredSendBatch) finishRelease(count int, recycle bool) {
-	if count == 0 && !recycle {
+func (b *deferredSendBatch) finishRelease(count int, recycle bool, releasers []gatewaytypes.FrameReleaser) {
+	if count == 0 && !recycle && len(releasers) == 0 {
 		return
 	}
 	executor := b.executor
@@ -381,6 +399,7 @@ func (b *deferredSendBatch) finishRelease(count int, recycle bool) {
 	if recycle {
 		releaseDeferredSendBatch(b)
 	}
+	releaseFrameReleasers(releasers)
 	if count == 0 {
 		return
 	}
@@ -433,10 +452,20 @@ func (owner *deferredSendShard) runLane(lane *deferredSendLane) {
 			delete(owner.lanes, lane.key)
 			owner.releaseLaneLocked(lane)
 		}
-		released, recycle := job.releaseRecordLocked(record)
+		released, recycle, rel := job.releaseRecordLocked(record)
 		owner.mu.Unlock()
-		if released {
-			job.finishRelease(1, recycle)
+		if released || rel != nil {
+			var relBuf [1]gatewaytypes.FrameReleaser
+			var rels []gatewaytypes.FrameReleaser
+			if rel != nil {
+				relBuf[0] = rel
+				rels = relBuf[:1]
+			}
+			count := 0
+			if released {
+				count = 1
+			}
+			job.finishRelease(count, recycle, rels)
 		}
 		if laneEmpty {
 			return

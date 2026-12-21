@@ -2,11 +2,46 @@ package types
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/gateway/session"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 )
+
+// FrameReleaser recycles a pooled decoded frame slab once core proves neither
+// the handler nor ordered publication/observation retains any slice from it.
+type FrameReleaser interface {
+	ReleaseFrame()
+}
+
+// FrameReleaseControl lets a deferred SEND handler opt an owned decoded
+// SendPacket slab back into core's pool once BOTH handler completion and
+// ordered publication/observation have finished. The zero value is unreleasable
+// (fail-safe default) so paths that retain Payload never trigger reuse.
+type FrameReleaseControl struct {
+	allowRelease atomic.Bool
+}
+
+// AllowRelease marks the associated SEND frame eligible for recycling once
+// core completes handler execution and ordered publication.
+func (c *FrameReleaseControl) AllowRelease() {
+	if c != nil {
+		c.allowRelease.Store(true)
+	}
+}
+
+// Allowed reports whether AllowRelease was invoked.
+func (c *FrameReleaseControl) Allowed() bool {
+	return c != nil && c.allowRelease.Load()
+}
+
+// Reset clears the release opt-in before a pooled batch record is reused.
+func (c *FrameReleaseControl) Reset() {
+	if c != nil {
+		c.allowRelease.Store(false)
+	}
+}
 
 type Handler interface {
 	OnListenerError(listener string, err error)
@@ -32,6 +67,10 @@ type SendBatchItem struct {
 	ByteCount int
 	// OrderKey is the immutable Channel order supplied by the deferred handler.
 	OrderKey SendOrderKey
+	// FrameRelease is an optional core-owned opt-in handle that lets deferred
+	// handlers mark non-retained SEND frames eligible for slab recycling after
+	// completion and publication. Nil disables recycling.
+	FrameRelease *FrameReleaseControl
 }
 
 // SendOrderKey identifies a Channel within one deferred SEND Session.

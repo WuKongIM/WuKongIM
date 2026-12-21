@@ -95,6 +95,8 @@ type DB struct {
 	walFsyncCache walFsyncSnapshotCache
 	// diskHealth stops the owned health-check FS when a custom threshold is set.
 	diskHealth io.Closer
+	// bufferedFS drains pooled SSTable write buffers on Close.
+	bufferedFS *bufferedTableFS
 }
 
 // Open opens a Pebble-backed engine at path.
@@ -119,6 +121,7 @@ func Open(path string, opts Options) (*DB, error) {
 	}
 	popts.EventListener.DiskSlow = disk.observe
 	var diskHealth io.Closer
+	var bufferedFS *bufferedTableFS
 	disableSync := opts.DisableSync || opts.MemFS != nil
 	switch {
 	case opts.MemFS != nil:
@@ -138,17 +141,22 @@ func Open(path string, opts Options) (*DB, error) {
 		if opts.ReadOnly {
 			popts.FS = healthFS
 		} else {
-			popts.FS = newBufferedTableFS(healthFS, platformTableWriteBufferBytes())
+			fs := newBufferedTableFS(healthFS, platformTableWriteBufferBytes())
+			bufferedFS, _ = fs.(*bufferedTableFS)
+			popts.FS = fs
 		}
 	}
 	pdb, err := pebble.Open(path, popts)
 	if err != nil {
+		if bufferedFS != nil {
+			bufferedFS.Close()
+		}
 		if diskHealth != nil {
 			_ = diskHealth.Close()
 		}
 		return nil, err
 	}
-	return &DB{pdb: pdb, disableSync: disableSync, stalls: stalls, disk: disk, diskHealth: diskHealth}, nil
+	return &DB{pdb: pdb, disableSync: disableSync, stalls: stalls, disk: disk, diskHealth: diskHealth, bufferedFS: bufferedFS}, nil
 }
 
 // TestNoSync reports whether this engine instance skips durable filesystem syncs.
@@ -164,6 +172,10 @@ func (e *DB) Close() error {
 	pdb := e.pdb
 	e.pdb = nil
 	err := pdb.Close()
+	if e.bufferedFS != nil {
+		e.bufferedFS.Close()
+		e.bufferedFS = nil
+	}
 	if e.diskHealth != nil {
 		err = errors.Join(err, e.diskHealth.Close())
 		e.diskHealth = nil

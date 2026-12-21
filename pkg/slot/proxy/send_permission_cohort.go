@@ -1683,4 +1683,9 @@ func (s *Store) CloseSendPermissionReads() {
 	s.permissionCohortWorkers.close()
 	s.permissionBatchWorkers.close()
 	s.runtimeMetaBatchWorkers.close()
+	s.permissionRouteScratchMu.Lock()
+	s.permissionRouteScratchClosed = true
+	clear(s.permissionRouteScratchFree)
+	s.permissionRouteScratchFree = nil
+	s.permissionRouteScratchMu.Unlock()
 }

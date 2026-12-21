@@ -102,6 +102,105 @@ func (a *Adapter) Decode(sess session.Session, in []byte) ([]frame.Frame, int, e
 	return a.DecodeInto(sess, in, nil)
 }
 
+// DecodeIntoWithReleasers decodes complete frames from in into dst and records
+// optional pooled-slab releasers aligned with frames in relDst. Only gateway
+// core paths that track fail-safe release call this method; Decode and
+// DecodeInto keep returning unpooled heap-owned frames.
+func (a *Adapter) DecodeIntoWithReleasers(sess session.Session, in []byte, dst []frame.Frame, relDst []gatewaytypes.FrameReleaser) ([]frame.Frame, []gatewaytypes.FrameReleaser, int, error) {
+	if a == nil || len(in) == 0 {
+		return nil, nil, 0, nil
+	}
+
+	frames := dst[:0]
+	if cap(frames) == 0 {
+		frames = make([]frame.Frame, 0, 1)
+	}
+	releasers := relDst[:0]
+	if cap(releasers) == 0 {
+		releasers = make([]gatewaytypes.FrameReleaser, 0, cap(frames))
+	}
+	releaseAll := func() {
+		for _, r := range releasers {
+			if r != nil {
+				r.ReleaseFrame()
+			}
+		}
+		clear(releasers)
+		clear(frames)
+	}
+	consumed := 0
+	version := uint8(frame.LatestVersion)
+	if sessVersion, ok := sessionVersion(sess, false); ok {
+		version = sessVersion
+	}
+	encryptedSession := wkprotoenc.SessionEncryptionEnabled(sess)
+	for consumed < len(in) {
+		var (
+			f   frame.Frame
+			rel gatewaytypes.FrameReleaser
+			n   int
+			err error
+		)
+		if raw, rawLen, matched, rawErr := a.codec.DecodeSendRaw(in[consumed:], version); matched {
+			if rawErr != nil {
+				releaseAll()
+				return nil, nil, 0, rawErr
+			}
+			if rawLen == 0 {
+				break
+			}
+			if !encryptedSession || raw.Setting.IsSet(frame.SettingNoEncrypt) {
+				f, rel = raw.MaterializePooled()
+			} else {
+				send, sendRel, decErr := decodeEncryptedRawSendForSessionPooled(sess, &raw)
+				if decErr != nil {
+					releaseAll()
+					return nil, nil, 0, decErr
+				}
+				f = send
+				rel = sendRel
+			}
+			n = rawLen
+		} else if !encryptedSession {
+			f, n, err = a.codec.DecodeFrameDetached(in[consumed:], version)
+			if err != nil {
+				releaseAll()
+				return nil, nil, 0, err
+			}
+			if f == nil || n == 0 {
+				break
+			}
+		} else {
+			f, n, err = a.codec.DecodeFrame(in[consumed:], version)
+			if err != nil {
+				releaseAll()
+				return nil, nil, 0, err
+			}
+			if f == nil || n == 0 {
+				break
+			}
+			if send, ok := f.(*frame.SendPacket); ok {
+				decrypted := false
+				if !send.Setting.IsSet(frame.SettingNoEncrypt) {
+					if err := decryptSendPacketForSession(sess, send); err != nil {
+						releaseAll()
+						return nil, nil, 0, err
+					}
+					decrypted = true
+				}
+				if !decrypted {
+					detachSendPayload(send)
+				}
+			}
+		}
+		frames = append(frames, f)
+		releasers = append(releasers, rel)
+		consumed += n
+	}
+
+	return frames, releasers, consumed, nil
+}
+
 // DecodeInto decodes complete frames from in into dst, avoiding a per-call
 // slice allocation when the caller supplies a reusable or stack-backed buffer.
 func (a *Adapter) DecodeInto(sess session.Session, in []byte, dst []frame.Frame) ([]frame.Frame, int, error) {
@@ -280,6 +379,46 @@ func sealRecvPacketForSession(sess session.Session, recv *frame.RecvPacket) (*fr
 		return nil, wkprotoenc.ErrMissingSessionKey
 	}
 	return wkprotoenc.SealRecvPacket(recv, keys)
+}
+
+func decodeEncryptedRawSendForSessionPooled(sess session.Session, raw *codec.RawSendFrame) (*frame.SendPacket, gatewaytypes.FrameReleaser, error) {
+	if raw.Setting.IsSet(frame.SettingNoEncrypt) {
+		pkt, rel := raw.MaterializePooled()
+		return pkt, rel, nil
+	}
+	sessionCrypto, ok := wkprotoenc.SessionCryptoFromSession(sess)
+	if !ok {
+		keys, hasKeys := wkprotoenc.SessionKeysFromSession(sess)
+		if !hasKeys {
+			return nil, nil, wkprotoenc.ErrMissingSessionKey
+		}
+		var err error
+		sessionCrypto, err = wkprotoenc.NewSessionCrypto(keys)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := wkprotoenc.ValidateRawSendWithCrypto(
+		raw.ClientSeq,
+		raw.ClientMsgNoRaw,
+		raw.ChannelIDRaw,
+		raw.ChannelType,
+		raw.PayloadRaw,
+		raw.MsgKeyRaw,
+		sessionCrypto,
+	); err != nil {
+		return nil, nil, err
+	}
+	pkt, slabBuf, rel := codec.AcquirePooledSendPacketSlab(base64.StdEncoding.DecodedLen(len(raw.PayloadRaw)))
+	plain, err := wkprotoenc.DecryptPayloadWithCryptoInto(slabBuf, raw.PayloadRaw, sessionCrypto)
+	if err != nil {
+		if rel != nil {
+			rel.ReleaseFrame()
+		}
+		return nil, nil, err
+	}
+	raw.PopulateSendPacket(pkt, plain)
+	return pkt, rel, nil
 }
 
 func decodeEncryptedRawSendForSession(sess session.Session, raw *codec.RawSendFrame) (*frame.SendPacket, error) {

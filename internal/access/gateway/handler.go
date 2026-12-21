@@ -176,23 +176,28 @@ func (h *Handler) IsPlannedShutdown() bool {
 }
 
 const (
-	traceIDRawBytes      = 16
-	traceIDHexBytes      = traceIDRawBytes * 2
-	traceIDBatchCount    = 16
-	traceIDBatchRawBytes = traceIDRawBytes * traceIDBatchCount
-	traceIDBatchHexBytes = traceIDHexBytes * traceIDBatchCount
+	traceIDRawBytes         = 16
+	traceIDHexBytes         = traceIDRawBytes * 2
+	traceIDBatchCount       = 64
+	traceIDBatchRawBytes    = traceIDRawBytes * traceIDBatchCount
+	traceIDBatchHexBytes    = traceIDHexBytes * traceIDBatchCount
+	maxTraceIDGeneratorFree = 32
 )
 
 var (
 	traceIDRandRead    = rand.Read
-	defaultTraceIDPool = sync.Pool{New: func() any { return &traceIDBatchGenerator{} }}
+	defaultTraceIDMu   sync.Mutex
+	defaultTraceIDFree []*traceIDBatchGenerator
 )
 
 // traceIDBatchGenerator amortizes crypto/rand syscalls and 32-byte hex string
-// allocations across a 16-ID (512-byte) immutable string slab.
+// allocations across a 64-ID (2 KiB) immutable string slab while keeping its
+// raw and hex scratch arrays inline so crypto/rand never heap-escapes them.
 type traceIDBatchGenerator struct {
-	slab string
-	pos  int
+	slab   string
+	pos    int
+	raw    [traceIDBatchRawBytes]byte
+	hexBuf [traceIDBatchHexBytes]byte
 }
 
 func (g *traceIDBatchGenerator) next() string {
@@ -201,11 +206,9 @@ func (g *traceIDBatchGenerator) next() string {
 		g.pos += traceIDHexBytes
 		return id
 	}
-	var raw [traceIDBatchRawBytes]byte
-	if _, err := traceIDRandRead(raw[:]); err == nil {
-		var hexBuf [traceIDBatchHexBytes]byte
-		hex.Encode(hexBuf[:], raw[:])
-		g.slab = string(hexBuf[:])
+	if _, err := traceIDRandRead(g.raw[:]); err == nil {
+		hex.Encode(g.hexBuf[:], g.raw[:])
+		g.slab = string(g.hexBuf[:])
 		g.pos = traceIDHexBytes
 		return g.slab[:traceIDHexBytes]
 	}
@@ -213,11 +216,35 @@ func (g *traceIDBatchGenerator) next() string {
 	return strconv.FormatInt(time.Now().UnixNano(), 36) + "-" + strconv.FormatUint(next, 36)
 }
 
+func acquireTraceIDBatchGenerator() *traceIDBatchGenerator {
+	defaultTraceIDMu.Lock()
+	if n := len(defaultTraceIDFree); n > 0 {
+		g := defaultTraceIDFree[n-1]
+		defaultTraceIDFree[n-1] = nil
+		defaultTraceIDFree = defaultTraceIDFree[:n-1]
+		defaultTraceIDMu.Unlock()
+		return g
+	}
+	defaultTraceIDMu.Unlock()
+	return &traceIDBatchGenerator{}
+}
+
+func releaseTraceIDBatchGenerator(g *traceIDBatchGenerator) {
+	if g == nil {
+		return
+	}
+	defaultTraceIDMu.Lock()
+	if len(defaultTraceIDFree) < maxTraceIDGeneratorFree {
+		defaultTraceIDFree = append(defaultTraceIDFree, g)
+	}
+	defaultTraceIDMu.Unlock()
+}
+
 // defaultTraceIDGenerator returns a random trace id with a monotonic time fallback.
 func defaultTraceIDGenerator() string {
-	g := defaultTraceIDPool.Get().(*traceIDBatchGenerator)
+	g := acquireTraceIDBatchGenerator()
 	id := g.next()
-	defaultTraceIDPool.Put(g)
+	releaseTraceIDBatchGenerator(g)
 	return id
 }
 

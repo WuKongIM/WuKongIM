@@ -42,18 +42,19 @@ func (a *App) SubmitBatchEach(items []SendBatchItem, emit func(int, SendBatchIte
 }
 
 type singleSubmitCallback struct {
-	app                *App
-	emit               func(int, SendBatchItemResult) error
-	deadlineCtx        *sendDeadlineContext
-	complete           func(error)
-	invariantErr       error
-	deadline           time.Time
-	permissionDuration time.Duration
-	preAppendDuration  time.Duration
-	startedAt          time.Time
-	traceEnabled       bool
-	recycleDeadline    bool
-	trace              sendBatchPublicationTrace
+	app                     *App
+	emit                    func(int, SendBatchItemResult) error
+	deadlineCtx             *sendDeadlineContext
+	complete                func(error)
+	invariantErr            error
+	deadline                time.Time
+	permissionDuration      time.Duration
+	preAppendDuration       time.Duration
+	startedAt               time.Time
+	traceEnabled            bool
+	recycleDeadline         bool
+	allowPayloadNotRetained bool
+	trace                   sendBatchPublicationTrace
 	// cb and cbOne cache the bound method values once per pooled object so
 	// single-item SubmitBatchEach incurs zero closure allocation on the hot path.
 	cb    func([]SendBatchItemResult)
@@ -120,9 +121,14 @@ func (s *singleSubmitCallback) finishOne(result SendBatchItemResult) {
 	startedAt := s.startedAt
 	traceEnabled := s.traceEnabled
 	recycleDeadline := s.recycleDeadline
+	allowPayloadNotRetained := s.allowPayloadNotRetained
 	trace := s.trace
 
 	s.resetAndRelease()
+
+	if !allowPayloadNotRetained {
+		result.PayloadNotRetained = false
+	}
 
 	duration := time.Since(startedAt)
 	stageResult := sendBatchStageResultOK
@@ -170,12 +176,14 @@ func (s *singleSubmitCallback) finishRejected(rejectErr error) {
 	preAppendDuration := s.preAppendDuration
 	startedAt := s.startedAt
 	traceEnabled := s.traceEnabled
+	allowPayloadNotRetained := s.allowPayloadNotRetained
 	trace := s.trace
 
 	s.resetAndRelease()
 
 	duration := time.Since(startedAt)
 	result := SendBatchItemResult{
+		PayloadNotRetained: allowPayloadNotRetained,
 		Err: annotateSendBatchTimeout(rejectErr, SendBatchFailureDiagnostics{
 			FailedStage:                sendBatchStageSubmitter,
 			Permission:                 permissionDuration,
@@ -208,6 +216,7 @@ func (s *singleSubmitCallback) resetAndRelease() {
 	s.startedAt = time.Time{}
 	s.traceEnabled = false
 	s.recycleDeadline = false
+	s.allowPayloadNotRetained = false
 	s.trace = sendBatchPublicationTrace{}
 	singleSubmitCallbackPool.Put(s)
 }
@@ -278,8 +287,9 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	recordPreparationAttempt(ctx, sendtrace.StageMessagePermissionBatch, permissionStartedAt, permissionDuration, permissionResult)
 	if outcome.err != nil || outcome.reason != ReasonSuccess {
 		finishSingleBatchEmit(emit, deadlineCtx, complete, nil, SendBatchItemResult{
-			Result: SendResult{Reason: outcome.reason},
-			Err:    outcome.err,
+			Result:             SendResult{Reason: outcome.reason},
+			Err:                outcome.err,
+			PayloadNotRetained: true,
 		}, traceEnabled, trace)
 		return
 	}
@@ -287,8 +297,9 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	if item.Command.ChannelType == channelTypeThread {
 		if rootReason, rootErr := a.validateThreadRootForSend(ctx, item.Command); rootErr != nil || rootReason != ReasonSuccess {
 			finishSingleBatchEmit(emit, deadlineCtx, complete, nil, SendBatchItemResult{
-				Result: SendResult{Reason: rootReason},
-				Err:    rootErr,
+				Result:             SendResult{Reason: rootReason},
+				Err:                rootErr,
+				PayloadNotRetained: true,
 			}, traceEnabled, trace)
 			return
 		}
@@ -302,12 +313,13 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	directoryErr, invariantErr := a.admitSinglePersonDirectory(ctx, &item.Command, fact)
 	if directoryErr != nil {
 		finishSingleBatchEmit(emit, deadlineCtx, complete, invariantErr, SendBatchItemResult{
-			Result: SendResult{Reason: ReasonSystemError},
-			Err:    directoryErr,
+			Result:             SendResult{Reason: ReasonSystemError},
+			Err:                directoryErr,
+			PayloadNotRetained: true,
 		}, traceEnabled, trace)
 		return
 	}
-	cmd, reason, hookErr := a.beforeSendHook(ctx, item.Command)
+	cmd, reason, hookErr, hookInvoked := a.beforeSendHookWithStatus(ctx, item.Command)
 	preAppendResult := sendBatchStageResultOK
 	if hookErr != nil {
 		preAppendResult = sendBatchStageResultErr
@@ -317,8 +329,9 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	recordPreparationAttempt(ctx, sendtrace.StageMessagePreAppend, preAppendStartedAt, preAppendDuration, preAppendResult)
 	if hookErr != nil || reason != ReasonSuccess {
 		finishSingleBatchEmit(emit, deadlineCtx, complete, invariantErr, SendBatchItemResult{
-			Result: SendResult{Reason: reason},
-			Err:    hookErr,
+			Result:             SendResult{Reason: reason},
+			Err:                hookErr,
+			PayloadNotRetained: !hookInvoked && !item.Command.NoPersist,
 		}, traceEnabled, trace)
 		return
 	}
@@ -342,6 +355,7 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 	state.startedAt = submitterStartedAt
 	state.traceEnabled = traceEnabled
 	state.recycleDeadline = a != nil && a.batchAdmissionReleasesContexts
+	state.allowPayloadNotRetained = !hookInvoked && !cmd.NoPersist
 	state.trace = trace
 
 	var err error
@@ -489,7 +503,7 @@ func (p *sendBatchPublication) finishLocked() (func(error), error) {
 	return p.complete, p.err
 }
 
-func (a *App) admitSendBatchLane(admission BatchAdmission, items []SendBatchItem, indexes []int, permission, preAppend time.Duration, started time.Time, finalize func(int, SendBatchItemResult)) {
+func (a *App) admitSendBatchLane(admission BatchAdmission, items []SendBatchItem, indexes []int, hookInvoked []bool, permission, preAppend time.Duration, started time.Time, finalize func(int, SendBatchItemResult)) {
 	complete := func(results []SendBatchItemResult) {
 		duration := time.Since(started)
 		stageResult := sendBatchStageResultOK
@@ -508,6 +522,10 @@ func (a *App) admitSendBatchLane(admission BatchAdmission, items []SendBatchItem
 		// Observe before final publication so complete joins this lane's diagnostics.
 		a.observeSendBatchStage(sendBatchStageSubmitter, stageResult, len(items), duration)
 		for i, result := range results {
+			cmd := items[i].Command
+			if cmd.NoPersist || (hookInvoked != nil && i < len(hookInvoked) && hookInvoked[i]) {
+				result.PayloadNotRetained = false
+			}
 			finalize(indexes[i], result)
 		}
 	}

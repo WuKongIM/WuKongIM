@@ -15,6 +15,14 @@ type SendHook interface {
 	BeforeSend(context.Context, SendCommand) (SendCommand, Reason, error)
 }
 
+// OptionalSendHookActivity allows a SendHook implementation (such as the
+// plugin subsystem) to report whether any Send hook is currently active.
+// When HasActiveSendHook returns false, message admission skips invoking
+// BeforeSend so no hook can inspect or retain cmd.Payload.
+type OptionalSendHookActivity interface {
+	HasActiveSendHook() bool
+}
+
 // ChannelMessageReader owns compatible channel message sync reads.
 type ChannelMessageReader interface {
 	// SyncMessages returns one authoritative channel message page.

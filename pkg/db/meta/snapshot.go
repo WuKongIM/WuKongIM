@@ -184,10 +184,18 @@ func (db *MetaDB) ExportHashSlotSnapshotWithPrefix(ctx context.Context, hashSlot
 }
 
 func (db *MetaDB) exportHashSlotSnapshot(ctx context.Context, view *engine.Snapshot, normalized []HashSlot, prefixLen int) (SlotSnapshot, error) {
+	hasColdHints := false
+	for _, hashSlot := range normalized {
+		if int(hashSlot) >= len(db.slotSnapshotSizeHints) || db.slotSnapshotSizeHints[hashSlot].Load() <= 0 {
+			hasColdHints = true
+			break
+		}
+	}
 	prealloc := db.estimateSlotSnapshotPayloadCap(normalized) + prefixLen
 	data, countPos := beginSlotSnapshotPayloadWithPrefixAndCap(normalized, prefixLen, prealloc)
 	entryCount := 0
-	for _, hashSlot := range normalized {
+	refinedColdCap := false
+	for idx, hashSlot := range normalized {
 		slotStart := len(data)
 		for _, span := range hashSlotAllDataSpans(hashSlot) {
 			var (
@@ -229,6 +237,23 @@ func (db *MetaDB) exportHashSlotSnapshot(ctx context.Context, view *engine.Snaps
 		}
 		if slotBytes > 0 {
 			db.recordSlotSnapshotAvgBytes(slotBytes)
+			// When exporting a cold multi-hashSlot physical Slot (no prior hints),
+			// refine buffer capacity once after observing the first non-empty
+			// hash slot so remaining slots avoid chained multi-MiB slice doublings
+			// without disturbing warm hinted multi-slot preallocations.
+			if hasColdHints && !refinedColdCap && idx+1 < len(normalized) {
+				refinedColdCap = true
+				remaining := int64(len(normalized) - idx - 1)
+				projected := int64(len(data)) + remaining*slotBytes + (remaining*slotBytes)/4 + 64
+				if projected > maxSlotSnapshotPreallocBytes+int64(prefixLen) {
+					projected = maxSlotSnapshotPreallocBytes + int64(prefixLen)
+				}
+				if int(projected) > cap(data) {
+					grown := make([]byte, len(data), int(projected))
+					copy(grown, data)
+					data = grown
+				}
+			}
 		}
 	}
 	data, stats := finishSlotSnapshotPayloadWithPrefix(data, prefixLen, countPos, entryCount)

@@ -194,6 +194,10 @@ func (e *sendExecutor) submit(state *sessionState, replyToken string, send *fram
 // the protocol guarantees decoded-frame ownership, avoiding a redundant struct
 // clone while still capping Payload capacity.
 func (e *sendExecutor) submitOwned(state *sessionState, replyToken string, send *frame.SendPacket) bool {
+	return e.submitOwnedWithReleaser(state, replyToken, send, nil)
+}
+
+func (e *sendExecutor) submitOwnedWithReleaser(state *sessionState, replyToken string, send *frame.SendPacket, rel gatewaytypes.FrameReleaser) bool {
 	if send == nil {
 		return false
 	}
@@ -202,13 +206,21 @@ func (e *sendExecutor) submitOwned(state *sessionState, replyToken string, send 
 		return false
 	}
 	var queued frame.Frame
+	var taskRel gatewaytypes.FrameReleaser
 	if stateOwnsDecodedFrames(state) {
-		send.Payload = send.Payload[:len(send.Payload):len(send.Payload)]
+		if cap(send.Payload) != len(send.Payload) {
+			send.Payload = send.Payload[:len(send.Payload):len(send.Payload)]
+		}
 		queued = send
+		taskRel = rel
 	} else {
 		queued = cloneAsyncSendFrame(send, false)
+		// Original decoded frame is no longer needed once cloned.
+		if rel != nil {
+			rel.ReleaseFrame()
+		}
 	}
-	return e.enqueue(shard, asyncDispatchTask{state: state, replyToken: replyToken, frame: queued, orderKey: key})
+	return e.enqueue(shard, asyncDispatchTask{state: state, replyToken: replyToken, frame: queued, frameReleaser: taskRel, orderKey: key})
 }
 func (e *sendExecutor) submitPacket(state *sessionState, packet protocol.InboundPacket) bool {
 	if e == nil || e.server == nil || !e.server.reservePacketBytes(packet.Bytes) {
