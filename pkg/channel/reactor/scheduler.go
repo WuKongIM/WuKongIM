@@ -1,7 +1,6 @@
 package reactor
 
 import (
-	"container/heap"
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
@@ -35,7 +34,8 @@ type dueSlot struct {
 	key  ch.ChannelKey
 }
 
-// dueScheduler is a min-heap of channel maintenance work ordered by due time.
+// dueScheduler is a concrete typed binary min-heap of channel maintenance work
+// ordered by due time without container/heap interface boxing.
 type dueScheduler struct {
 	items []dueItem
 	slots map[dueSlot]int
@@ -52,18 +52,20 @@ func (s *dueScheduler) push(item dueItem) {
 	if index, ok := s.slots[slot]; ok && index >= 0 && index < len(s.items) {
 		item.index = index
 		s.items[index] = item
-		heap.Fix(s, index)
+		s.fixAt(index)
 		return
 	}
-	heap.Push(s, item)
+	item.index = len(s.items)
+	s.items = append(s.items, item)
+	s.slots[slot] = item.index
+	s.siftUp(item.index)
 }
 
 func (s *dueScheduler) popDue(now time.Time) (dueItem, bool) {
 	if s == nil || len(s.items) == 0 || now.Before(s.items[0].due) {
 		return dueItem{}, false
 	}
-	item, _ := heap.Pop(s).(dueItem)
-	return item, true
+	return s.removeAt(0), true
 }
 
 func (s *dueScheduler) remove(kind dueKind, key ch.ChannelKey) bool {
@@ -74,7 +76,7 @@ func (s *dueScheduler) remove(kind dueKind, key ch.ChannelKey) bool {
 	if !ok || index < 0 || index >= len(s.items) {
 		return false
 	}
-	heap.Remove(s, index)
+	s.removeAt(index)
 	return true
 }
 
@@ -91,9 +93,9 @@ func (s *dueScheduler) nextWait(now time.Time) time.Duration {
 
 func (s dueScheduler) Len() int { return len(s.items) }
 
-func (s dueScheduler) Less(i, j int) bool {
-	left := s.items[i]
-	right := s.items[j]
+func (s *dueScheduler) less(i, j int) bool {
+	left := &s.items[i]
+	right := &s.items[j]
 	if !left.due.Equal(right.due) {
 		return left.due.Before(right.due)
 	}
@@ -106,7 +108,7 @@ func (s dueScheduler) Less(i, j int) bool {
 	return left.version < right.version
 }
 
-func (s dueScheduler) Swap(i, j int) {
+func (s *dueScheduler) swap(i, j int) {
 	s.items[i], s.items[j] = s.items[j], s.items[i]
 	s.items[i].index = i
 	s.items[j].index = j
@@ -116,23 +118,55 @@ func (s dueScheduler) Swap(i, j int) {
 	}
 }
 
-func (s *dueScheduler) Push(x any) {
-	item := x.(dueItem)
-	item.index = len(s.items)
-	s.items = append(s.items, item)
-	if s.slots == nil {
-		s.slots = make(map[dueSlot]int)
+func (s *dueScheduler) siftUp(j int) {
+	for {
+		i := (j - 1) / 2
+		if i == j || !s.less(j, i) {
+			break
+		}
+		s.swap(i, j)
+		j = i
 	}
-	s.slots[dueSlot{kind: item.kind, key: item.key}] = item.index
 }
 
-func (s *dueScheduler) Pop() any {
-	old := s.items
-	n := len(old)
-	item := old[n-1]
+func (s *dueScheduler) siftDown(i0, n int) bool {
+	i := i0
+	for {
+		j1 := 2*i + 1
+		if j1 >= n || j1 < 0 {
+			break
+		}
+		j := j1
+		if j2 := j1 + 1; j2 < n && s.less(j2, j1) {
+			j = j2
+		}
+		if !s.less(j, i) {
+			break
+		}
+		s.swap(i, j)
+		i = j
+	}
+	return i > i0
+}
+
+func (s *dueScheduler) fixAt(i int) {
+	if !s.siftDown(i, len(s.items)) {
+		s.siftUp(i)
+	}
+}
+
+func (s *dueScheduler) removeAt(i int) dueItem {
+	n := len(s.items) - 1
+	if n != i {
+		s.swap(i, n)
+		if !s.siftDown(i, n) {
+			s.siftUp(i)
+		}
+	}
+	item := s.items[n]
 	item.index = -1
-	old[n-1] = dueItem{}
-	s.items = old[:n-1]
+	s.items[n] = dueItem{}
+	s.items = s.items[:n]
 	if s.slots != nil {
 		delete(s.slots, dueSlot{kind: item.kind, key: item.key})
 	}

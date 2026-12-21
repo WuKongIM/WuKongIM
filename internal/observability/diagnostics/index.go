@@ -256,15 +256,28 @@ func removeRecallID(ids []uint64, id uint64) []uint64 {
 	return ids
 }
 
+const boundedKeyInlineCap = 4
+
+// boundedKeySlot stores up to boundedKeyInlineCap event IDs directly inline
+// inside the slot table to avoid per-key []uint64 heap allocations for
+// low-cardinality keys (such as trace, client, and channelSeq keys), promoting
+// to a reusable extra slice only when a key exceeds inline capacity.
+type boundedKeySlot struct {
+	inline [boundedKeyInlineCap]uint64
+	count  uint8
+	extra  []uint64
+}
+
 // boundedKeyIndex maintains a FIFO-bounded set of keys, each storing up to
 // maxEvents recent event IDs. Once maxKeys is reached, evicted slots recycle
-// their backing []uint64 slice directly so rotating unique keys incur zero
-// slice allocations in steady state while still releasing evicted key strings.
+// inline storage and any promoted []uint64 slice directly so rotating unique
+// keys incur zero slice allocations in steady state while still releasing
+// evicted key strings.
 type boundedKeyIndex[K comparable] struct {
 	maxEvents int
 	maxKeys   int
 	values    map[K]int
-	slots     [][]uint64
+	slots     []boundedKeySlot
 	order     []K
 	orderHead int
 }
@@ -292,25 +305,52 @@ func (b *boundedKeyIndex[K]) Add(key K, id uint64) {
 	if !ok {
 		slotIdx = b.allocateSlot(key)
 	}
+	slot := &b.slots[slotIdx]
 	if b.maxEvents <= 0 {
-		b.slots[slotIdx] = nil
+		slot.count = 0
+		slot.extra = nil
 		return
 	}
-	ids := b.slots[slotIdx]
-	if len(ids) < b.maxEvents {
-		if ids == nil {
-			initCap := b.maxEvents
-			if initCap > 8 {
-				initCap = 8
-			}
-			ids = make([]uint64, 0, initCap)
+	if len(slot.extra) > 0 {
+		ids := slot.extra
+		if len(ids) < b.maxEvents {
+			ids = append(ids, id)
+		} else {
+			copy(ids, ids[1:])
+			ids[len(ids)-1] = id
 		}
-		ids = append(ids, id)
-	} else {
-		copy(ids, ids[1:])
-		ids[len(ids)-1] = id
+		slot.extra = ids
+		return
 	}
-	b.slots[slotIdx] = ids
+	if b.maxEvents <= boundedKeyInlineCap {
+		if int(slot.count) < b.maxEvents {
+			slot.inline[slot.count] = id
+			slot.count++
+		} else {
+			copy(slot.inline[:b.maxEvents-1], slot.inline[1:b.maxEvents])
+			slot.inline[b.maxEvents-1] = id
+		}
+		return
+	}
+	if int(slot.count) < boundedKeyInlineCap {
+		slot.inline[slot.count] = id
+		slot.count++
+		return
+	}
+	// Promote inline[0..3] + id into reusable extra slice.
+	initCap := b.maxEvents
+	if initCap > 8 {
+		initCap = 8
+	}
+	if cap(slot.extra) >= initCap {
+		slot.extra = append(slot.extra[:0], slot.inline[:]...)
+	} else {
+		ids := make([]uint64, 0, initCap)
+		ids = append(ids, slot.inline[:]...)
+		slot.extra = ids
+	}
+	slot.extra = append(slot.extra, id)
+	slot.count = 0
 }
 
 func (b *boundedKeyIndex[K]) Get(key K) []uint64 {
@@ -318,11 +358,16 @@ func (b *boundedKeyIndex[K]) Get(key K) []uint64 {
 	if !ok {
 		return nil
 	}
-	ids := b.slots[slotIdx]
-	if len(ids) == 0 {
+	slot := &b.slots[slotIdx]
+	if len(slot.extra) > 0 {
+		return append([]uint64(nil), slot.extra...)
+	}
+	if slot.count == 0 {
 		return nil
 	}
-	return append([]uint64(nil), ids...)
+	out := make([]uint64, slot.count)
+	copy(out, slot.inline[:slot.count])
+	return out
 }
 
 func (b *boundedKeyIndex[K]) Len() int { return len(b.values) }
@@ -330,8 +375,23 @@ func (b *boundedKeyIndex[K]) Len() int { return len(b.values) }
 func (b *boundedKeyIndex[K]) allocateSlot(key K) int {
 	if len(b.order) < b.maxKeys {
 		slotIdx := len(b.order)
+		if slotIdx == cap(b.order) {
+			nextCap := cap(b.order) * 2
+			if nextCap < 16 {
+				nextCap = 16
+			}
+			if nextCap > b.maxKeys {
+				nextCap = b.maxKeys
+			}
+			nextOrder := make([]K, slotIdx, nextCap)
+			copy(nextOrder, b.order)
+			b.order = nextOrder
+			nextSlots := make([]boundedKeySlot, slotIdx, nextCap)
+			copy(nextSlots, b.slots)
+			b.slots = nextSlots
+		}
 		b.order = append(b.order, key)
-		b.slots = append(b.slots, nil)
+		b.slots = append(b.slots, boundedKeySlot{})
 		b.values[key] = slotIdx
 		return slotIdx
 	}
@@ -344,7 +404,11 @@ func (b *boundedKeyIndex[K]) allocateSlot(key K) int {
 	if b.orderHead == len(b.order) {
 		b.orderHead = 0
 	}
-	b.slots[slotIdx] = b.slots[slotIdx][:0]
+	slot := &b.slots[slotIdx]
+	slot.count = 0
+	if slot.extra != nil {
+		slot.extra = slot.extra[:0]
+	}
 	b.values[key] = slotIdx
 	return slotIdx
 }

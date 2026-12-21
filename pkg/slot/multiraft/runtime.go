@@ -67,6 +67,12 @@ type Runtime struct {
 	compactionDeferredSet map[SlotID]int
 	hasDeferredCompaction atomic.Bool
 	compactionWG          sync.WaitGroup
+
+	// Bounded Runtime-scoped snapshot buffer pool reused across paced async
+	// compactions when Storage implements NonRetainingSnapshotStorage and
+	// PinnedSnapshot implements ReusablePinnedSnapshot.
+	compactionSnapBufMu sync.Mutex
+	compactionSnapBufs  [][]byte
 }
 
 func New(opts Options) (*Runtime, error) {

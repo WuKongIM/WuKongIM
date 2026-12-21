@@ -113,8 +113,9 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 	if limit <= 0 {
 		return metadb.ChannelRuntimeMetaCursor{}, false, metadb.ErrInvalidArgument
 	}
+	var hashSlotsStack [32]uint16
 	n.mu.RLock()
-	hashSlots := hashSlotsOfPhysicalSlot(n.controlSnapshot.HashSlots, slotID)
+	hashSlots := hashSlotsOfPhysicalSlotInto(n.controlSnapshot.HashSlots, slotID, hashSlotsStack[:0])
 	n.mu.RUnlock()
 	if len(hashSlots) == 0 {
 		return metadb.ChannelRuntimeMetaCursor{}, false, ErrSlotNotFound
@@ -140,7 +141,7 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 	// interface boxing). Seed each slot with 1 row to avoid wasting decodes on
 	// non-contributing slots, then adaptively prefetch 4 -> 8 -> 16 rows (capped
 	// by remaining page budget) only when a slot actually wins the merge heap.
-	var streamsStack [16]channelRuntimeMetaMergeStream
+	var streamsStack [32]channelRuntimeMetaMergeStream
 	var streams []channelRuntimeMetaMergeStream
 	if len(hashSlots) <= len(streamsStack) {
 		streams = streamsStack[:0]

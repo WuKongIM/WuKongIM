@@ -193,7 +193,9 @@ func (b requestBatch) beginCohort() *rpctrace.CommitCohortRef {
 	for i, req := range b.requests {
 		req.trace.beginCohort(ref, uint32(i), at)
 	}
-	return &ref
+	out := new(rpctrace.CommitCohortRef)
+	*out = ref
+	return out
 }
 func (b requestBatch) phaseStart(phase rpctrace.CommitPhase, at time.Time) {
 	for _, req := range b.requests {
