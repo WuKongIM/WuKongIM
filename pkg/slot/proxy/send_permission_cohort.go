@@ -80,6 +80,11 @@ func (pt *cohortExecTimer) fire() {
 	}
 }
 
+type cohortCancelNotifySlot struct {
+	token uint64
+	fn    func()
+}
+
 // cohortExecContext is embedded inside sendPermissionCohort so cohort execution
 // avoids context.WithCancel, context.WithDeadline, cancel closures, and eager
 // Done() channel allocations while preserving exact cancellation, deadline, and
@@ -98,7 +103,11 @@ type cohortExecContext struct {
 	done                chan struct{}
 	closed              bool
 	timer               *cohortExecTimer
-	notify              func()
+	nextToken           uint64
+	legacyNotifyToken   uint64
+	notifiesInline      [8]cohortCancelNotifySlot
+	notifiesCount       int
+	notifiesOverflow    []cohortCancelNotifySlot
 }
 
 func (c *cohortExecContext) setDeadline(d time.Time) {
@@ -192,6 +201,79 @@ func (c *cohortExecContext) Done() <-chan struct{} {
 	return done
 }
 
+func (c *cohortExecContext) insertNotifyLocked(notify func()) uint64 {
+	c.nextToken++
+	tok := c.nextToken
+	entry := cohortCancelNotifySlot{token: tok, fn: notify}
+	if c.notifiesCount < len(c.notifiesInline) {
+		c.notifiesInline[c.notifiesCount] = entry
+		c.notifiesCount++
+		return tok
+	}
+	c.notifiesOverflow = append(c.notifiesOverflow, entry)
+	return tok
+}
+
+func (c *cohortExecContext) removeNotifyLocked(token uint64) {
+	if token == 0 {
+		return
+	}
+	for i := 0; i < c.notifiesCount; i++ {
+		if c.notifiesInline[i].token == token {
+			last := c.notifiesCount - 1
+			c.notifiesInline[i] = c.notifiesInline[last]
+			c.notifiesInline[last] = cohortCancelNotifySlot{}
+			c.notifiesCount = last
+			return
+		}
+	}
+	for i := range c.notifiesOverflow {
+		if c.notifiesOverflow[i].token == token {
+			last := len(c.notifiesOverflow) - 1
+			c.notifiesOverflow[i] = c.notifiesOverflow[last]
+			c.notifiesOverflow[last] = cohortCancelNotifySlot{}
+			c.notifiesOverflow = c.notifiesOverflow[:last]
+			return
+		}
+	}
+}
+
+// InstallLocalTimerNotifyToken registers one independent non-blocking wake
+// callback without allocating a Done() channel, allowing concurrent local
+// ReadBarriers and remote RPC fanout on the same cohort execution context.
+func (c *cohortExecContext) InstallLocalTimerNotifyToken(notify func()) (parentDone <-chan struct{}, token uint64, installed bool, alreadyDone bool) {
+	if notify == nil {
+		return nil, 0, false, false
+	}
+	if c.state.Load() != cohortExecActive {
+		return nil, 0, false, true
+	}
+	c.mu.Lock()
+	c.armed.Store(true)
+	if c.state.Load() != cohortExecActive {
+		c.mu.Unlock()
+		return nil, 0, false, true
+	}
+	if !c.armTimerLocked() {
+		c.mu.Unlock()
+		return nil, 0, false, true
+	}
+	tok := c.insertNotifyLocked(notify)
+	c.mu.Unlock()
+	return nil, tok, true, false
+}
+
+// DetachLocalTimerNotifyToken unregisters a previously installed wake callback
+// before the caller recycles its completion state.
+func (c *cohortExecContext) DetachLocalTimerNotifyToken(token uint64) {
+	if token == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.removeNotifyLocked(token)
+	c.mu.Unlock()
+}
+
 // InstallCancelNotify registers one non-blocking wake callback without
 // allocating a Done() channel.
 func (c *cohortExecContext) InstallCancelNotify(notify func()) (installed bool, alreadyDone bool) {
@@ -202,7 +284,7 @@ func (c *cohortExecContext) InstallCancelNotify(notify func()) (installed bool, 
 		return false, true
 	}
 	c.mu.Lock()
-	if c.notify != nil {
+	if c.legacyNotifyToken != 0 {
 		c.mu.Unlock()
 		return false, false
 	}
@@ -215,7 +297,7 @@ func (c *cohortExecContext) InstallCancelNotify(notify func()) (installed bool, 
 		c.mu.Unlock()
 		return false, true
 	}
-	c.notify = notify
+	c.legacyNotifyToken = c.insertNotifyLocked(notify)
 	c.mu.Unlock()
 	return true, false
 }
@@ -224,7 +306,9 @@ func (c *cohortExecContext) InstallCancelNotify(notify func()) (installed bool, 
 // its completion state.
 func (c *cohortExecContext) DetachCancelNotify() {
 	c.mu.Lock()
-	c.notify = nil
+	tok := c.legacyNotifyToken
+	c.legacyNotifyToken = 0
+	c.removeNotifyLocked(tok)
 	c.mu.Unlock()
 }
 
@@ -237,20 +321,41 @@ func (c *cohortExecContext) terminate(next uint32) {
 	if !c.armed.Load() {
 		return
 	}
+	var stackFns [8]func()
+	stackCount := 0
+	var overflowFns []cohortCancelNotifySlot
 	c.mu.Lock()
 	store := c.store
 	pt := c.timer
 	c.timer = nil
-	notify := c.notify
-	c.notify = nil
-	if notify != nil {
-		notify()
+	for i := 0; i < c.notifiesCount; i++ {
+		if fn := c.notifiesInline[i].fn; fn != nil {
+			stackFns[stackCount] = fn
+			stackCount++
+		}
+		c.notifiesInline[i] = cohortCancelNotifySlot{}
+	}
+	c.notifiesCount = 0
+	c.legacyNotifyToken = 0
+	if len(c.notifiesOverflow) > 0 {
+		overflowFns = c.notifiesOverflow
+		c.notifiesOverflow = nil
 	}
 	if !c.closed && c.done != nil {
 		c.closed = true
 		close(c.done)
 	}
 	c.mu.Unlock()
+	for i := 0; i < stackCount; i++ {
+		stackFns[i]()
+		stackFns[i] = nil
+	}
+	for i := range overflowFns {
+		if overflowFns[i].fn != nil {
+			overflowFns[i].fn()
+			overflowFns[i].fn = nil
+		}
+	}
 	if pt != nil {
 		if store.releasePermissionExecTimer(pt) {
 			c.timerStoppedCleanly.Store(true)

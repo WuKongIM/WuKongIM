@@ -195,6 +195,8 @@ func (db *MetaDB) exportHashSlotSnapshot(ctx context.Context, view *engine.Snaps
 	data, countPos := beginSlotSnapshotPayloadWithPrefixAndCap(normalized, prefixLen, prealloc)
 	entryCount := 0
 	refinedColdCap := false
+	nonEmptySlots := int64(0)
+	totalSlotBytes := int64(0)
 	for idx, hashSlot := range normalized {
 		slotStart := len(data)
 		for _, span := range hashSlotAllDataSpans(hashSlot) {
@@ -237,21 +239,35 @@ func (db *MetaDB) exportHashSlotSnapshot(ctx context.Context, view *engine.Snaps
 		}
 		if slotBytes > 0 {
 			db.recordSlotSnapshotAvgBytes(slotBytes)
+			nonEmptySlots++
+			totalSlotBytes += slotBytes
 			// When exporting a cold multi-hashSlot physical Slot (no prior hints),
-			// refine buffer capacity once after observing the first non-empty
-			// hash slot so remaining slots avoid chained multi-MiB slice doublings
-			// without disturbing warm hinted multi-slot preallocations.
-			if hasColdHints && !refinedColdCap && idx+1 < len(normalized) {
-				refinedColdCap = true
-				remaining := int64(len(normalized) - idx - 1)
-				projected := int64(len(data)) + remaining*slotBytes + (remaining*slotBytes)/4 + 64
-				if projected > maxSlotSnapshotPreallocBytes+int64(prefixLen) {
-					projected = maxSlotSnapshotPreallocBytes + int64(prefixLen)
-				}
-				if int(projected) > cap(data) {
-					grown := make([]byte, len(data), int(projected))
-					copy(grown, data)
-					data = grown
+			// refine buffer capacity using the rolling slot-byte estimate on the
+			// first non-empty slot and whenever remaining capacity is unlikely to
+			// absorb the next slot, preventing chained multi-MiB slice doublings
+			// inside appendSlotSnapshotEntry on skewed hash slots.
+			if hasColdHints && idx+1 < len(normalized) {
+				avgBytes := totalSlotBytes / nonEmptySlots
+				estPerSlot := max(avgBytes, slotBytes)
+				if !refinedColdCap || int64(len(data))+estPerSlot+64 > int64(cap(data)) {
+					remaining := int64(len(normalized) - idx - 1)
+					remainingBytes := remaining * estPerSlot
+					var headroom int64
+					if !refinedColdCap {
+						headroom = remainingBytes / 2
+					} else {
+						headroom = remainingBytes / 4
+					}
+					refinedColdCap = true
+					projected := int64(len(data)) + remainingBytes + headroom + 64
+					if projected > maxSlotSnapshotPreallocBytes+int64(prefixLen) {
+						projected = maxSlotSnapshotPreallocBytes + int64(prefixLen)
+					}
+					if int(projected) > cap(data) {
+						grown := make([]byte, len(data), int(projected))
+						copy(grown, data)
+						data = grown
+					}
 				}
 			}
 		}

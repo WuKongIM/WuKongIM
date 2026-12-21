@@ -11,6 +11,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/control"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	metafsm "github.com/WuKongIM/WuKongIM/pkg/slot/fsm"
+	"github.com/WuKongIM/WuKongIM/pkg/slot/multiraft"
 )
 
 // ListRunnableMigrationTasks lists active migration tasks owned by locally led physical Slots.
@@ -43,6 +44,12 @@ func (n *Node) ListRunnableMigrationTasks(ctx context.Context, localNode uint64,
 
 // LocalLeaderSlotIDs returns physical Slot IDs currently led by this node.
 func (n *Node) LocalLeaderSlotIDs(ctx context.Context) ([]uint32, error) {
+	return n.LocalLeaderSlotIDsInto(ctx, nil)
+}
+
+// LocalLeaderSlotIDsInto appends sorted physical Slot IDs currently led by this
+// node into dst[:0] so periodic scanners can reuse a scratch slice.
+func (n *Node) LocalLeaderSlotIDsInto(ctx context.Context, dst []uint32) ([]uint32, error) {
 	if err := ctxErr(ctx); err != nil {
 		return nil, err
 	}
@@ -53,34 +60,61 @@ func (n *Node) LocalLeaderSlotIDs(ctx context.Context) ([]uint32, error) {
 		return nil, ErrNotStarted
 	}
 	slotIDs := n.defaultSlotRuntime.Slots()
-	out := make([]uint32, 0, len(slotIDs))
+	out := dst[:0]
+	if cap(out) < len(slotIDs) {
+		out = make([]uint32, 0, len(slotIDs))
+	}
 	for _, slotID := range slotIDs {
 		id := uint32(slotID)
 		if n.defaultSlotProposer.IsLocalLeader(id) {
 			out = append(out, id)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	slices.Sort(out)
 	return out, nil
 }
 
 // LocalLeaderHashSlots returns physical hash slots whose logical Slot Raft
 // groups are currently led by this node.
 func (n *Node) LocalLeaderHashSlots(ctx context.Context) ([]metadb.HashSlot, error) {
-	slotIDs, err := n.LocalLeaderSlotIDs(ctx)
-	if err != nil {
+	return n.LocalLeaderHashSlotsInto(ctx, nil)
+}
+
+// LocalLeaderHashSlotsInto appends sorted physical hash slots whose logical Slot
+// Raft groups are currently led by this node into dst[:0], avoiding per-tick
+// intermediate slice allocations on steady-state background scanners.
+func (n *Node) LocalLeaderHashSlotsInto(ctx context.Context, dst []metadb.HashSlot) ([]metadb.HashSlot, error) {
+	if err := ctxErr(ctx); err != nil {
 		return nil, err
+	}
+	if err := n.ensureForeground(); err != nil {
+		return nil, err
+	}
+	if n.defaultSlotRuntime == nil || n.defaultSlotProposer == nil {
+		return nil, ErrNotStarted
 	}
 	n.mu.RLock()
 	hashSlots := n.controlSnapshot.HashSlots
 	n.mu.RUnlock()
-	result := make([]metadb.HashSlot, 0, int(hashSlots.Count))
-	for _, slotID := range slotIDs {
-		for _, hashSlot := range hashSlotsOfPhysicalSlot(hashSlots, slotID) {
-			result = append(result, metadb.HashSlot(hashSlot))
+	result := dst[:0]
+	if cap(result) == 0 && int(hashSlots.Count) > 0 {
+		result = make([]metadb.HashSlot, 0, int(hashSlots.Count))
+	}
+	for _, item := range hashSlots.Ranges {
+		if item.To < item.From {
+			continue
+		}
+		if _, err := n.defaultSlotRuntime.LeaderSummary(multiraft.SlotID(item.SlotID)); err != nil {
+			continue
+		}
+		if !n.defaultSlotProposer.IsLocalLeader(item.SlotID) {
+			continue
+		}
+		for hs := int(item.From); hs <= int(item.To); hs++ {
+			result = append(result, metadb.HashSlot(hs))
 		}
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
+	slices.Sort(result)
 	return result, nil
 }
 

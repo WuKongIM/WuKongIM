@@ -137,9 +137,19 @@ type taskResult struct {
 	err       error
 }
 
+type localLeaderHashSlotsIntoSource interface {
+	// Named distinctly from (*cluster.Node).LocalLeaderHashSlotsInto so external
+	// decorators embedding *cluster.Node and overriding LocalLeaderHashSlots
+	// never accidentally bypass their override; only explicit buffered adapters
+	// (such as NewBufferedPersonDirectoryTaskSource) implement this method.
+	ScanLocalLeaderHashSlotsInto(context.Context, []metadb.HashSlot) ([]metadb.HashSlot, error)
+}
+
 type projectorScanState struct {
 	nextSlot int
 	cursors  map[metadb.HashSlot]metadb.PersonDirectoryTaskCursor
+	// hashSlotsBuf reuses the sorted leader hash-slot slice across scanner ticks.
+	hashSlotsBuf []metadb.HashSlot
 	// pageBuf is owned exclusively by the single scanner goroutine and cleared
 	// after copying rows into scanResult.tasks so no task strings stay pinned.
 	pageBuf []metadb.PersonDirectoryTask
@@ -411,7 +421,18 @@ func (p *Projector) runScanner(run *projectorRun) {
 }
 
 func (p *Projector) scan(ctx context.Context, request scanRequest, state *projectorScanState) scanResult {
-	hashSlots, err := p.source.LocalLeaderHashSlots(ctx)
+	var (
+		hashSlots []metadb.HashSlot
+		err       error
+	)
+	if intoSource, ok := p.source.(localLeaderHashSlotsIntoSource); ok {
+		hashSlots, err = intoSource.ScanLocalLeaderHashSlotsInto(ctx, state.hashSlotsBuf[:0])
+		if err == nil {
+			state.hashSlotsBuf = hashSlots
+		}
+	} else {
+		hashSlots, err = p.source.LocalLeaderHashSlots(ctx)
+	}
 	if err != nil {
 		return scanResult{}
 	}
@@ -428,7 +449,7 @@ func (p *Projector) scan(ctx context.Context, request scanRequest, state *projec
 		state.nextSlot = 0
 	}
 	remaining := request.limit
-	result := scanResult{tasks: make([]ownedTask, 0, remaining), led: led}
+	result := scanResult{led: led}
 	if state.selected == nil {
 		state.selected = make(map[ownedTaskKey]struct{}, remaining)
 	} else {
@@ -483,6 +504,9 @@ func (p *Projector) scan(ctx context.Context, request scanRequest, state *projec
 				continue
 			}
 			selected[key] = struct{}{}
+			if result.tasks == nil {
+				result.tasks = make([]ownedTask, 0, remaining)
+			}
 			result.tasks = append(result.tasks, ownedTask{hashSlot: hashSlot, task: task})
 			remaining--
 			added++

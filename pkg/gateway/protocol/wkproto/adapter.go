@@ -15,7 +15,13 @@ import (
 
 const Name = "wkproto"
 
-const maxPooledEncodeBufferCap = 64 << 10
+const (
+	maxPooledEncodeBufferCap   = 64 << 10
+	maxFreelistEncodeBufferCap = 4096
+	encodeBufferFreelistCap    = 64
+	maxFreelistSealedRecvCap   = 4096
+	sealedRecvFreelistCap      = 32
+)
 
 type pooledEncodeBuffer struct {
 	buf []byte
@@ -25,6 +31,25 @@ var encodeBufferPool = sync.Pool{
 	New: func() any {
 		return &pooledEncodeBuffer{}
 	},
+}
+
+var encodeBufferFreelist struct {
+	mu    sync.Mutex
+	items [encodeBufferFreelistCap]*pooledEncodeBuffer
+	count int
+}
+
+func acquireEncodeBuffer() *pooledEncodeBuffer {
+	encodeBufferFreelist.mu.Lock()
+	if encodeBufferFreelist.count > 0 {
+		encodeBufferFreelist.count--
+		b := encodeBufferFreelist.items[encodeBufferFreelist.count]
+		encodeBufferFreelist.items[encodeBufferFreelist.count] = nil
+		encodeBufferFreelist.mu.Unlock()
+		return b
+	}
+	encodeBufferFreelist.mu.Unlock()
+	return encodeBufferPool.Get().(*pooledEncodeBuffer)
 }
 
 // pooledSealedRecv holds a temporary encrypted RecvPacket header, 32-byte ASCII
@@ -42,6 +67,25 @@ var sealedRecvPool = sync.Pool{
 	},
 }
 
+var sealedRecvFreelist struct {
+	mu    sync.Mutex
+	items [sealedRecvFreelistCap]*pooledSealedRecv
+	count int
+}
+
+func acquireSealedRecv() *pooledSealedRecv {
+	sealedRecvFreelist.mu.Lock()
+	if sealedRecvFreelist.count > 0 {
+		sealedRecvFreelist.count--
+		s := sealedRecvFreelist.items[sealedRecvFreelist.count]
+		sealedRecvFreelist.items[sealedRecvFreelist.count] = nil
+		sealedRecvFreelist.mu.Unlock()
+		return s
+	}
+	sealedRecvFreelist.mu.Unlock()
+	return sealedRecvPool.Get().(*pooledSealedRecv)
+}
+
 func (s *pooledSealedRecv) release() {
 	if s == nil {
 		return
@@ -54,6 +98,16 @@ func (s *pooledSealedRecv) release() {
 		return
 	}
 	s.payload = s.payload[:0]
+	if cap(s.payload) <= maxFreelistSealedRecvCap {
+		sealedRecvFreelist.mu.Lock()
+		if sealedRecvFreelist.count < sealedRecvFreelistCap {
+			sealedRecvFreelist.items[sealedRecvFreelist.count] = s
+			sealedRecvFreelist.count++
+			sealedRecvFreelist.mu.Unlock()
+			return
+		}
+		sealedRecvFreelist.mu.Unlock()
+	}
 	sealedRecvPool.Put(s)
 }
 
@@ -65,6 +119,16 @@ func (b *pooledEncodeBuffer) ReleasePayload() {
 		return
 	}
 	b.buf = b.buf[:0]
+	if cap(b.buf) <= maxFreelistEncodeBufferCap {
+		encodeBufferFreelist.mu.Lock()
+		if encodeBufferFreelist.count < encodeBufferFreelistCap {
+			encodeBufferFreelist.items[encodeBufferFreelist.count] = b
+			encodeBufferFreelist.count++
+			encodeBufferFreelist.mu.Unlock()
+			return
+		}
+		encodeBufferFreelist.mu.Unlock()
+	}
 	encodeBufferPool.Put(b)
 }
 
@@ -298,7 +362,7 @@ func (a *Adapter) Encode(sess session.Session, f frame.Frame, _ session.Outbound
 	var sealedEntry *pooledSealedRecv
 	if recv, ok := f.(*frame.RecvPacket); ok && !recv.Setting.IsSet(frame.SettingNoEncrypt) && wkprotoenc.SessionEncryptionEnabled(sess) {
 		if sessionCrypto, hasCrypto := wkprotoenc.SessionCryptoFromSession(sess); hasCrypto {
-			sealedEntry = sealedRecvPool.Get().(*pooledSealedRecv)
+			sealedEntry = acquireSealedRecv()
 			encrypted, msgKeyHex, err := wkprotoenc.SealRecvPacketWithCryptoHexInto(&sealedEntry.packet, recv, sessionCrypto, sealedEntry.payload[:0])
 			if err != nil {
 				sealedEntry.release()
@@ -341,7 +405,7 @@ func (a *Adapter) EncodeOwned(sess session.Session, f frame.Frame, _ session.Out
 	var sealedEntry *pooledSealedRecv
 	if recv, ok := f.(*frame.RecvPacket); ok && !recv.Setting.IsSet(frame.SettingNoEncrypt) && wkprotoenc.SessionEncryptionEnabled(sess) {
 		if sessionCrypto, hasCrypto := wkprotoenc.SessionCryptoFromSession(sess); hasCrypto {
-			sealedEntry = sealedRecvPool.Get().(*pooledSealedRecv)
+			sealedEntry = acquireSealedRecv()
 			encrypted, msgKeyHex, err := wkprotoenc.SealRecvPacketWithCryptoHexInto(&sealedEntry.packet, recv, sessionCrypto, sealedEntry.payload[:0])
 			if err != nil {
 				sealedEntry.release()
@@ -362,7 +426,7 @@ func (a *Adapter) EncodeOwned(sess session.Session, f frame.Frame, _ session.Out
 	if !ok {
 		version = uint8(frame.LegacyMessageSeqVersion)
 	}
-	entry := encodeBufferPool.Get().(*pooledEncodeBuffer)
+	entry := acquireEncodeBuffer()
 	var (
 		encoded []byte
 		err     error

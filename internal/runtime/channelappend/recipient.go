@@ -16,6 +16,8 @@ const (
 	maxPooledPlanRecipients      = 1024
 	maxLargePooledPlanRecipients = 16384
 	largePlanBackingSlots        = 8
+	mediumPlanBackingSlots       = 32
+	smallPlanBackingSlots        = 64
 	maxPooledPlanTargets         = 512
 	maxPooledPlanExtraTokens     = 32
 )
@@ -66,7 +68,24 @@ var smallPlanBackingPool = sync.Pool{
 	},
 }
 
+var smallPlanBackingFreelist struct {
+	mu    sync.Mutex
+	items [smallPlanBackingSlots]*smallRecipientPlanBacking
+	count int
+}
+
 func acquireSmallPlanBacking() *smallRecipientPlanBacking {
+	smallPlanBackingFreelist.mu.Lock()
+	if smallPlanBackingFreelist.count > 0 {
+		smallPlanBackingFreelist.count--
+		b := smallPlanBackingFreelist.items[smallPlanBackingFreelist.count]
+		smallPlanBackingFreelist.items[smallPlanBackingFreelist.count] = nil
+		smallPlanBackingFreelist.mu.Unlock()
+		b.payloadLease = nil
+		b.refs.Store(1)
+		return b
+	}
+	smallPlanBackingFreelist.mu.Unlock()
 	b := smallPlanBackingPool.Get().(*smallRecipientPlanBacking)
 	b.payloadLease = nil
 	b.refs.Store(1)
@@ -82,6 +101,17 @@ func (b *smallRecipientPlanBacking) Release() {
 		b.payloadLease = nil
 		b.recipients = [2]Recipient{}
 		b.targets = [2]onlinedelivery.RecipientTargetBatch{}
+		smallPlanBackingFreelist.mu.Lock()
+		if smallPlanBackingFreelist.count < smallPlanBackingSlots {
+			smallPlanBackingFreelist.items[smallPlanBackingFreelist.count] = b
+			smallPlanBackingFreelist.count++
+			smallPlanBackingFreelist.mu.Unlock()
+			if lease != nil {
+				lease.ReleasePayload()
+			}
+			return
+		}
+		smallPlanBackingFreelist.mu.Unlock()
 		smallPlanBackingPool.Put(b)
 		if lease != nil {
 			lease.ReleasePayload()
@@ -139,6 +169,12 @@ var largePlanBackingFreelist struct {
 	count int
 }
 
+var mediumPlanBackingFreelist struct {
+	mu    sync.Mutex
+	items [mediumPlanBackingSlots]*recipientPlanBacking
+	count int
+}
+
 func acquireRecipientPlanBacking(recipientCount int) *recipientPlanBacking {
 	if recipientCount <= 0 || recipientCount > maxLargePooledPlanRecipients {
 		return nil
@@ -157,7 +193,16 @@ func acquireRecipientPlanBacking(recipientCount int) *recipientPlanBacking {
 		}
 		b.largeTier = true
 	} else {
-		b = groupPlanBackingPool.Get().(*recipientPlanBacking)
+		mediumPlanBackingFreelist.mu.Lock()
+		if mediumPlanBackingFreelist.count > 0 {
+			mediumPlanBackingFreelist.count--
+			b = mediumPlanBackingFreelist.items[mediumPlanBackingFreelist.count]
+			mediumPlanBackingFreelist.items[mediumPlanBackingFreelist.count] = nil
+		}
+		mediumPlanBackingFreelist.mu.Unlock()
+		if b == nil {
+			b = groupPlanBackingPool.Get().(*recipientPlanBacking)
+		}
 		b.largeTier = false
 	}
 	b.payloadLease = nil
@@ -277,6 +322,17 @@ func (b *recipientPlanBacking) recycle() {
 		}
 		return
 	}
+	mediumPlanBackingFreelist.mu.Lock()
+	if mediumPlanBackingFreelist.count < mediumPlanBackingSlots {
+		mediumPlanBackingFreelist.items[mediumPlanBackingFreelist.count] = b
+		mediumPlanBackingFreelist.count++
+		mediumPlanBackingFreelist.mu.Unlock()
+		if lease != nil {
+			lease.ReleasePayload()
+		}
+		return
+	}
+	mediumPlanBackingFreelist.mu.Unlock()
 	groupPlanBackingPool.Put(b)
 	if lease != nil {
 		lease.ReleasePayload()
@@ -364,6 +420,7 @@ const (
 	// periodic GC cycles do not repeatedly reallocate MB-sized scratch buffers.
 	maxLargePooledRecipientDispatchScratchCap = 16384
 	largeRecipientDispatchScratchSlots        = 8
+	mediumRecipientDispatchScratchSlots       = 16
 	linearRecipientAuthorityUIDLimit          = 16
 	linearRecipientGroupScanLimit             = 8
 )
@@ -380,6 +437,12 @@ var largeRecipientDispatchScratchFreelist struct {
 	count int
 }
 
+var mediumRecipientDispatchScratchFreelist struct {
+	mu    sync.Mutex
+	items [mediumRecipientDispatchScratchSlots]*recipientDispatchScratch
+	count int
+}
+
 func acquireRecipientDispatchScratch(recipientCount int) *recipientDispatchScratch {
 	if recipientCount > inlineRecipientAuthorityUIDLimit && recipientCount <= maxLargePooledRecipientDispatchScratchCap {
 		largeRecipientDispatchScratchFreelist.mu.Lock()
@@ -393,6 +456,15 @@ func acquireRecipientDispatchScratch(recipientCount int) *recipientDispatchScrat
 		largeRecipientDispatchScratchFreelist.mu.Unlock()
 		return &recipientDispatchScratch{largeTier: true}
 	}
+	mediumRecipientDispatchScratchFreelist.mu.Lock()
+	if mediumRecipientDispatchScratchFreelist.count > 0 {
+		mediumRecipientDispatchScratchFreelist.count--
+		s := mediumRecipientDispatchScratchFreelist.items[mediumRecipientDispatchScratchFreelist.count]
+		mediumRecipientDispatchScratchFreelist.items[mediumRecipientDispatchScratchFreelist.count] = nil
+		mediumRecipientDispatchScratchFreelist.mu.Unlock()
+		return s
+	}
+	mediumRecipientDispatchScratchFreelist.mu.Unlock()
 	return recipientDispatchScratchPool.Get().(*recipientDispatchScratch)
 }
 
@@ -467,6 +539,14 @@ func releaseRecipientDispatchScratch(s *recipientDispatchScratch) {
 		largeRecipientDispatchScratchFreelist.mu.Unlock()
 		return
 	}
+	mediumRecipientDispatchScratchFreelist.mu.Lock()
+	if mediumRecipientDispatchScratchFreelist.count < mediumRecipientDispatchScratchSlots {
+		mediumRecipientDispatchScratchFreelist.items[mediumRecipientDispatchScratchFreelist.count] = s
+		mediumRecipientDispatchScratchFreelist.count++
+		mediumRecipientDispatchScratchFreelist.mu.Unlock()
+		return
+	}
+	mediumRecipientDispatchScratchFreelist.mu.Unlock()
 	recipientDispatchScratchPool.Put(s)
 }
 
