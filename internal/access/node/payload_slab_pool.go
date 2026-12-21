@@ -142,28 +142,48 @@ var (
 	nodePayloadPool18432 = nodePayloadBucket[nodePayloadSlab18432]{max: 64}
 )
 
-func (h *nodePayloadSlab48) RetainPayload() bool    { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab48) ReleasePayload()        { releaseNodePayloadRefs(&h.refs, &nodePayloadPool48, h) }
-func (h *nodePayloadSlab128) RetainPayload() bool   { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab128) ReleasePayload()       { releaseNodePayloadRefs(&h.refs, &nodePayloadPool128, h) }
-func (h *nodePayloadSlab272) RetainPayload() bool   { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab272) ReleasePayload()       { releaseNodePayloadRefs(&h.refs, &nodePayloadPool272, h) }
-func (h *nodePayloadSlab336) RetainPayload() bool   { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab336) ReleasePayload()       { releaseNodePayloadRefs(&h.refs, &nodePayloadPool336, h) }
-func (h *nodePayloadSlab512) RetainPayload() bool   { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab512) ReleasePayload()       { releaseNodePayloadRefs(&h.refs, &nodePayloadPool512, h) }
-func (h *nodePayloadSlab1024) RetainPayload() bool  { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab1024) ReleasePayload()      { releaseNodePayloadRefs(&h.refs, &nodePayloadPool1024, h) }
-func (h *nodePayloadSlab1280) RetainPayload() bool  { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab1280) ReleasePayload()      { releaseNodePayloadRefs(&h.refs, &nodePayloadPool1280, h) }
-func (h *nodePayloadSlab2048) RetainPayload() bool  { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab2048) ReleasePayload()      { releaseNodePayloadRefs(&h.refs, &nodePayloadPool2048, h) }
-func (h *nodePayloadSlab4096) RetainPayload() bool  { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab4096) ReleasePayload()      { releaseNodePayloadRefs(&h.refs, &nodePayloadPool4096, h) }
-func (h *nodePayloadSlab4864) RetainPayload() bool  { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab4864) ReleasePayload()      { releaseNodePayloadRefs(&h.refs, &nodePayloadPool4864, h) }
-func (h *nodePayloadSlab8192) RetainPayload() bool  { return retainNodePayloadRefs(&h.refs) }
-func (h *nodePayloadSlab8192) ReleasePayload()      { releaseNodePayloadRefs(&h.refs, &nodePayloadPool8192, h) }
+func (h *nodePayloadSlab48) RetainPayload() bool  { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab48) ReleasePayload()      { releaseNodePayloadRefs(&h.refs, &nodePayloadPool48, h) }
+func (h *nodePayloadSlab128) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab128) ReleasePayload() {
+	releaseNodePayloadRefs(&h.refs, &nodePayloadPool128, h)
+}
+func (h *nodePayloadSlab272) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab272) ReleasePayload() {
+	releaseNodePayloadRefs(&h.refs, &nodePayloadPool272, h)
+}
+func (h *nodePayloadSlab336) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab336) ReleasePayload() {
+	releaseNodePayloadRefs(&h.refs, &nodePayloadPool336, h)
+}
+func (h *nodePayloadSlab512) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab512) ReleasePayload() {
+	releaseNodePayloadRefs(&h.refs, &nodePayloadPool512, h)
+}
+func (h *nodePayloadSlab1024) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab1024) ReleasePayload() {
+	releaseNodePayloadRefs(&h.refs, &nodePayloadPool1024, h)
+}
+func (h *nodePayloadSlab1280) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab1280) ReleasePayload() {
+	releaseNodePayloadRefs(&h.refs, &nodePayloadPool1280, h)
+}
+func (h *nodePayloadSlab2048) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab2048) ReleasePayload() {
+	releaseNodePayloadRefs(&h.refs, &nodePayloadPool2048, h)
+}
+func (h *nodePayloadSlab4096) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab4096) ReleasePayload() {
+	releaseNodePayloadRefs(&h.refs, &nodePayloadPool4096, h)
+}
+func (h *nodePayloadSlab4864) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab4864) ReleasePayload() {
+	releaseNodePayloadRefs(&h.refs, &nodePayloadPool4864, h)
+}
+func (h *nodePayloadSlab8192) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
+func (h *nodePayloadSlab8192) ReleasePayload() {
+	releaseNodePayloadRefs(&h.refs, &nodePayloadPool8192, h)
+}
 func (h *nodePayloadSlab12288) RetainPayload() bool { return retainNodePayloadRefs(&h.refs) }
 func (h *nodePayloadSlab12288) ReleasePayload() {
 	releaseNodePayloadRefs(&h.refs, &nodePayloadPool12288, h)
