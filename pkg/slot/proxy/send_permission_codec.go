@@ -375,18 +375,29 @@ type spJSONDecoder struct {
 	keyScratch [64]byte
 }
 
-var spJSONDecoderPool = sync.Pool{
-	New: func() any {
-		return &spJSONDecoder{
+const maxPooledSPJSONDecoders = 64
+
+var (
+	spJSONDecoderMu   sync.Mutex
+	spJSONDecoderFree []*spJSONDecoder
+)
+
+func borrowSPJSONDecoder(raw []byte) *spJSONDecoder {
+	spJSONDecoderMu.Lock()
+	var d *spJSONDecoder
+	if n := len(spJSONDecoderFree); n > 0 {
+		d = spJSONDecoderFree[n-1]
+		spJSONDecoderFree[n-1] = nil
+		spJSONDecoderFree = spJSONDecoderFree[:n-1]
+	}
+	spJSONDecoderMu.Unlock()
+	if d == nil {
+		d = &spJSONDecoder{
 			strBuf:     make([]byte, 0, 512),
 			patches:    make([]spStringPatch, 0, 32),
 			groupSpans: make([]spSliceSpan, 0, 8),
 		}
-	},
-}
-
-func borrowSPJSONDecoder(raw []byte) *spJSONDecoder {
-	d := spJSONDecoderPool.Get().(*spJSONDecoder)
+	}
 	d.raw = raw
 	d.pos = 0
 	d.strBuf = d.strBuf[:0]
@@ -414,7 +425,11 @@ func releaseSPJSONDecoder(d *spJSONDecoder) {
 	} else {
 		d.groupSpans = d.groupSpans[:0]
 	}
-	spJSONDecoderPool.Put(d)
+	spJSONDecoderMu.Lock()
+	if len(spJSONDecoderFree) < maxPooledSPJSONDecoders {
+		spJSONDecoderFree = append(spJSONDecoderFree, d)
+	}
+	spJSONDecoderMu.Unlock()
 }
 
 func (d *spJSONDecoder) skipWS() {
@@ -1761,7 +1776,7 @@ func (d *spJSONDecoder) readMetaChannel(groupIdx, itemIdx int, ch *metadb.Channe
 		}
 		switch string(key) {
 		case "ChannelID":
-			err = d.readArenaString(groupIdx, itemIdx, spFieldReplyChannelID, nil)
+			err = d.readInternedReadString(groupIdx, itemIdx, spFieldReplyChannelID, &ch.ChannelID)
 		case "ChannelType":
 			err = d.readInt64(&ch.ChannelType)
 		case "Ban":
@@ -1791,7 +1806,7 @@ func (d *spJSONDecoder) readMetaChannel(groupIdx, itemIdx int, ch *metadb.Channe
 		default:
 			switch {
 			case strings.EqualFold(string(key), "ChannelID"):
-				err = d.readArenaString(groupIdx, itemIdx, spFieldReplyChannelID, nil)
+				err = d.readInternedReadString(groupIdx, itemIdx, spFieldReplyChannelID, &ch.ChannelID)
 			case strings.EqualFold(string(key), "ChannelType"):
 				err = d.readInt64(&ch.ChannelType)
 			case strings.EqualFold(string(key), "Ban"):
@@ -1943,11 +1958,11 @@ func (d *spJSONDecoder) readAgentGroupMember(groupIdx, itemIdx int, m *metadb.Ag
 		}
 		switch string(key) {
 		case "channel_id":
-			err = d.readArenaString(groupIdx, itemIdx, spFieldReplyAgentChannelID, nil)
+			err = d.readInternedReadString(groupIdx, itemIdx, spFieldReplyAgentChannelID, &m.ChannelID)
 		case "channel_type":
 			err = d.readInt64(&m.ChannelType)
 		case "uid":
-			err = d.readArenaString(groupIdx, itemIdx, spFieldReplyAgentUID, nil)
+			err = d.readInternedReadString(groupIdx, itemIdx, spFieldReplyAgentUID, &m.UID)
 		case "actor_kind":
 			err = d.readUint8(&m.ActorKind)
 		case "wake_mode":
@@ -1961,11 +1976,11 @@ func (d *spJSONDecoder) readAgentGroupMember(groupIdx, itemIdx int, m *metadb.Ag
 		default:
 			switch {
 			case strings.EqualFold(string(key), "channel_id"):
-				err = d.readArenaString(groupIdx, itemIdx, spFieldReplyAgentChannelID, nil)
+				err = d.readInternedReadString(groupIdx, itemIdx, spFieldReplyAgentChannelID, &m.ChannelID)
 			case strings.EqualFold(string(key), "channel_type"):
 				err = d.readInt64(&m.ChannelType)
 			case strings.EqualFold(string(key), "uid"):
-				err = d.readArenaString(groupIdx, itemIdx, spFieldReplyAgentUID, nil)
+				err = d.readInternedReadString(groupIdx, itemIdx, spFieldReplyAgentUID, &m.UID)
 			case strings.EqualFold(string(key), "actor_kind"):
 				err = d.readUint8(&m.ActorKind)
 			case strings.EqualFold(string(key), "wake_mode"):

@@ -15,6 +15,14 @@ type FrameReleaser interface {
 	ReleaseFrame()
 }
 
+// SynchronousRecvackHandler optionally declares that a Handler consumes
+// *frame.RecvackPacket frames synchronously inside OnFrame without retaining
+// the packet pointer, allowing gateway core to recycle pooled RECVACK slabs
+// immediately after OnFrame and frame observation return.
+type SynchronousRecvackHandler interface {
+	DoesNotRetainRecvack() bool
+}
+
 // FrameReleaseControl lets a deferred SEND handler opt an owned decoded
 // SendPacket slab back into core's pool once BOTH handler completion and
 // ordered publication/observation have finished. The zero value is unreleasable

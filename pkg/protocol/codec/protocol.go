@@ -223,6 +223,36 @@ func (l *WKProto) DecodeSendackInto(dst *frame.SendackPacket, data []byte, versi
 	return msgLen, true, nil
 }
 
+// DecodeRecvackPooled decodes a leading RECVACK frame into a pooled
+// RecvackPacket paired with an idempotent GC-surviving releaser. Callers that
+// never call ReleaseFrame leave the packet safely owned by GC. When data does
+// not start with a RECVACK frame, matched=false is returned.
+func (l *WKProto) DecodeRecvackPooled(data []byte, version uint8) (*frame.RecvackPacket, int, bool, SendPacketSlabReleaser, error) {
+	if len(data) == 0 || frame.FrameType(data[0]>>4) != frame.RECVACK {
+		return nil, 0, false, nil, nil
+	}
+	framer, remainingLengthLength, err := l.decodeFramer(data)
+	if err != nil {
+		return nil, 0, true, nil, nil
+	}
+	if framer.GetFrameType() != frame.RECVACK {
+		return nil, 0, true, nil, nil
+	}
+	if framer.RemainingLength > MaxRemaingLength {
+		return nil, 0, true, nil, fmt.Errorf("消息超出最大限制[%d]！", MaxRemaingLength)
+	}
+	msgLen := int(framer.RemainingLength) + 1 + remainingLengthLength
+	if len(data) < msgLen {
+		return nil, 0, true, nil, nil
+	}
+	body := data[1+remainingLengthLength : msgLen]
+	pkt, rel, err := decodeRecvackFramerPooled(framer, body, version)
+	if err != nil {
+		return nil, 0, true, nil, errors.Wrap(err, fmt.Sprintf("解码包[%s]失败！", frame.RECVACK))
+	}
+	return pkt, msgLen, true, rel, nil
+}
+
 // DecodeSendRaw decodes a leading SEND frame into a stack-allocated RawSendFrame
 // borrowing byte slices directly from data with zero heap allocations. Callers
 // can validate MsgKey before allocating and materialize a fused SendPacket plus

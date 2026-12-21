@@ -232,6 +232,17 @@ func (r *RawSendFrame) MaterializeDetached() *frame.SendPacket {
 // from r into dst, interning repeated ChannelID and Topic values and packing any
 // remaining dynamic strings into at most one string arena allocation.
 func (r *RawSendFrame) PopulateSendPacket(dst *frame.SendPacket, payload []byte) {
+	r.populateSendPacket(dst, payload, true)
+}
+
+// PopulateSendPacketWithoutMsgKey behaves identically to PopulateSendPacket
+// except it omits copying MsgKeyRaw after the caller has already verified the
+// wire MsgKey, shrinking the packed string arena allocation on encrypted SENDs.
+func (r *RawSendFrame) PopulateSendPacketWithoutMsgKey(dst *frame.SendPacket, payload []byte) {
+	r.populateSendPacket(dst, payload, false)
+}
+
+func (r *RawSendFrame) populateSendPacket(dst *frame.SendPacket, payload []byte, includeMsgKey bool) {
 	dst.Framer = r.Framer
 	dst.Setting = r.Setting
 	dst.ClientSeq = r.ClientSeq
@@ -252,7 +263,10 @@ func (r *RawSendFrame) PopulateSendPacket(dst *frame.SendPacket, payload []byte)
 		dst.Topic, topicInterned = sendPacketStringInterner.lookupOrAdmit(r.TopicRaw)
 	}
 
-	totalStr := len(r.ClientMsgNoRaw) + len(r.StreamNoRaw) + len(r.MsgKeyRaw)
+	totalStr := len(r.ClientMsgNoRaw) + len(r.StreamNoRaw)
+	if includeMsgKey {
+		totalStr += len(r.MsgKeyRaw)
+	}
 	if !chInterned {
 		totalStr += len(r.ChannelIDRaw)
 	}
@@ -279,8 +293,11 @@ func (r *RawSendFrame) PopulateSendPacket(dst *frame.SendPacket, payload []byte)
 		nChannelID = copy(buf[off:], r.ChannelIDRaw)
 		off += nChannelID
 	}
-	nMsgKey := copy(buf[off:], r.MsgKeyRaw)
-	off += nMsgKey
+	nMsgKey := 0
+	if includeMsgKey {
+		nMsgKey = copy(buf[off:], r.MsgKeyRaw)
+		off += nMsgKey
+	}
 	nTopic := 0
 	if !topicInterned {
 		nTopic = copy(buf[off:], r.TopicRaw)

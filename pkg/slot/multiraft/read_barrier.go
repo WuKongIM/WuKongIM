@@ -1169,8 +1169,36 @@ func (r *Runtime) closeReadWaves() {
 	r.readWaveArmed = false
 	r.readWaveFlushEarly = false
 	r.readWaveLastCoalesced = false
+	r.readWaveQuietStreak = 0
 	clear(r.readWaveSlots)
 	r.readWaveSlots = nil
+	r.readWaveMu.Unlock()
+}
+
+// recordReadWaveFlushOutcome updates adaptive wave pacing after one scheduled
+// flush. Once sustained concurrency enters coalesced mode, a single Poisson
+// 1-envelope dip stays phase-locked; two consecutive non-coalesced flushes
+// exit paced mode so idle/sequential callers return to the 0ms fast path.
+func (r *Runtime) recordReadWaveFlushOutcome(coalesced bool, now time.Time) {
+	if r == nil {
+		return
+	}
+	r.readWaveMu.Lock()
+	if coalesced {
+		r.readWaveLastCoalesced = true
+		r.readWaveQuietStreak = 0
+	} else if r.readWaveLastCoalesced && r.readWaveQuietStreak == 0 {
+		r.readWaveQuietStreak = 1
+	} else {
+		r.readWaveLastCoalesced = false
+		r.readWaveQuietStreak = 0
+	}
+	if r.readWaveWindow > 0 && !now.IsZero() {
+		nextEligible := now.Add(r.readWaveWindow)
+		if nextEligible.After(r.readWaveNextEligibleAt) {
+			r.readWaveNextEligibleAt = nextEligible
+		}
+	}
 	r.readWaveMu.Unlock()
 }
 
@@ -1257,9 +1285,7 @@ func (r *Runtime) flushScheduledReadWavesLocked() {
 		_ = r.opts.Transport.Send(context.Background(), batchTx.envelopes)
 	}
 	coalesced := stats.coalesced()
-	r.readWaveMu.Lock()
-	r.readWaveLastCoalesced = coalesced
-	r.readWaveMu.Unlock()
+	r.recordReadWaveFlushOutcome(coalesced, now)
 }
 
 func (r *Runtime) tryInlineFlushReadWave(g *slot, batchTx *batchTransport, stats *readWaveFlushStats) {

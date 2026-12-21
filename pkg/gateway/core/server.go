@@ -642,7 +642,7 @@ func (s *Server) decodeInboundFramesInto(listener *listenerRuntime, state *sessi
 		consumed  int
 		err       error
 	)
-	if withRel, ok := listener.adapter.(frameIntoWithReleasersDecoder); ok && s.dispatcher.deferredHandler != nil {
+	if withRel, ok := listener.adapter.(frameIntoWithReleasersDecoder); ok && (s.dispatcher.deferredHandler != nil || s.dispatcher.releaseRecvack) {
 		frames, releasers, consumed, err = withRel.DecodeIntoWithReleasers(state.session, data, dst, relDst)
 	} else if into, ok := listener.adapter.(frameIntoDecoder); ok {
 		frames, consumed, err = into.DecodeInto(state.session, data, dst)
@@ -719,7 +719,13 @@ func (s *Server) dispatchInboundFrames(listener *listenerRuntime, state *session
 			s.dispatchSendFrameAsyncWithReleaser(state, replyToken, send, rel)
 			continue
 		}
-		if err := s.dispatchFrame(state, replyToken, f); err != nil {
+		err = s.dispatchFrame(state, replyToken, f)
+		if rel != nil && s.dispatcher.releaseRecvack {
+			if _, ok := f.(*frame.RecvackPacket); ok {
+				rel.ReleaseFrame()
+			}
+		}
+		if err != nil {
 			s.handleHandlerError(state, err)
 			if state.isClosed() {
 				releaseRemaining(i + 1)
