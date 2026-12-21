@@ -107,6 +107,16 @@ func NewChannelAppender(node ChannelAppendNode, logger ...wklog.Logger) *Channel
 	return appender
 }
 
+// SupportsPayloadLease reports whether the underlying cluster node honors
+// ch.Message.PayloadLease across durable quorum and trailing-follower writes.
+func (a *ChannelAppender) SupportsPayloadLease() bool {
+	if a == nil || a.node == nil {
+		return false
+	}
+	sup, ok := a.node.(interface{ SupportsPayloadLease() bool })
+	return ok && sup.SupportsPayloadLease()
+}
+
 // AppendBatch appends a channelappend message batch through cluster.
 func (a *ChannelAppender) AppendBatch(ctx context.Context, req channelappend.AppendBatchRequest) (channelappend.AppendBatchResult, error) {
 	return a.AppendBatchInto(ctx, req, nil)
@@ -246,6 +256,10 @@ func toChannelMessagesInto(dst []channelruntime.Message, in []channelappend.Mess
 			payload = append([]byte(nil), payload...)
 			meta = append([]byte(nil), meta...)
 		}
+		var payloadLease channelruntime.PayloadLease
+		if payloadsImmutable {
+			payloadLease = msg.PayloadLease
+		}
 		out = append(out, channelruntime.Message{
 			MessageID:           msg.MessageID,
 			MessageSeq:          msg.MessageSeq,
@@ -257,6 +271,7 @@ func toChannelMessagesInto(dst []channelruntime.Message, in []channelappend.Mess
 			TraceID:             msg.TraceID,
 			ChannelKey:          msg.ChannelKey,
 			Payload:             payload,
+			PayloadLease:        payloadLease,
 			PublicationMetadata: meta,
 			SyncOnce:            msg.SyncOnce,
 			RedDot:              msg.RedDot,

@@ -49,6 +49,14 @@ type RemoteOwnerPusher interface {
 	PushOwner(context.Context, onlinedelivery.OwnerPush) (onlinedelivery.OwnerPushResult, error)
 }
 
+// NonRetainingRemoteOwnerPusher is an optional extension of RemoteOwnerPusher
+// reporting whether PushOwner and PushOwnerCounts never retain
+// push.Event.Payload after returning.
+type NonRetainingRemoteOwnerPusher interface {
+	RemoteOwnerPusher
+	DoesNotRetainDeliveryPayload() bool
+}
+
 // OwnerPushCountResult summarizes one remote owner push without allocating
 // Accepted or Dropped route slices when the caller only needs exact counts and
 // retryable routes.
@@ -151,6 +159,15 @@ type OfflineRecipientsObserver interface {
 type NonRetainingOfflineRecipientsObserver interface {
 	OfflineRecipientsObserver
 	ClonesOfflineRecipientUIDs() bool
+}
+
+// NonRetainingOfflinePayloadObserver is an optional extension of
+// OfflineRecipientsObserver reporting whether ObserveOfflineRecipients never
+// retains event.Event.Payload after returning (either short-circuiting or
+// cloning synchronously).
+type NonRetainingOfflinePayloadObserver interface {
+	OfflineRecipientsObserver
+	ClonesOfflinePayload() bool
 }
 
 // PlanAdmissionEvent describes one bounded plan admission result.

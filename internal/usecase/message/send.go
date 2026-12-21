@@ -154,6 +154,9 @@ func (a *App) Send(ctx context.Context, cmd SendCommand) (SendResult, error) {
 	if directoryErr, invariantErr := a.admitSinglePersonDirectory(ctx, &cmd, fact); directoryErr != nil || invariantErr != nil {
 		return SendResult{Reason: ReasonSystemError}, errors.Join(directoryErr, invariantErr)
 	}
+	if cmd.NoPersist {
+		cmd.PayloadLease = nil
+	}
 	if a == nil || a.submitter == nil {
 		return SendResult{}, ErrRouteNotReady
 	}
@@ -491,6 +494,9 @@ func (a *App) SendOne(item SendBatchItem) (SendBatchItemResult, error) {
 		recordPreparationAttempt(ctx, sendtrace.StageMessagePreAppend, preAppendStartedAt, preAppendDuration, preAppendResult)
 		return SendBatchItemResult{Result: SendResult{Reason: reason}, Err: err}, invariantErr
 	}
+	if cmd.NoPersist {
+		cmd.PayloadLease = nil
+	}
 	item.Command = cmd
 	if outcome.channelMetadata.Valid && outcome.channelMetadata.ChannelID.ID == cmd.ChannelID && outcome.channelMetadata.ChannelID.Type == cmd.ChannelType && !cmd.RequestScoped && len(cmd.MessageScopedUIDs) == 0 {
 		item.ChannelMetadata = outcome.channelMetadata
@@ -802,6 +808,9 @@ func (a *App) submitSendBatchLane(
 			results[i] = SendBatchItemResult{Result: SendResult{Reason: reason}, PayloadNotRetained: !hookInvoked && !item.Command.NoPersist}
 			finalize(i, results[i])
 			continue
+		}
+		if hookInvoked || cmd.NoPersist {
+			cmd.PayloadLease = nil
 		}
 		item.Command = cmd
 		if item.ChannelMetadata.Valid && (item.ChannelMetadata.ChannelID.ID != cmd.ChannelID || item.ChannelMetadata.ChannelID.Type != cmd.ChannelType || cmd.RequestScoped || len(cmd.MessageScopedUIDs) > 0) {
@@ -1115,7 +1124,9 @@ func (a *App) beforeSendHookWithStatus(ctx context.Context, cmd SendCommand) (Se
 	if err != nil || reason != ReasonSuccess || a == nil || a.beforeSendWebhook == nil {
 		return cmd, reason, err, pluginInvoked
 	}
+	cmd.PayloadLease = nil
 	cmd, reason, err = a.beforeSendWebhook.check(ctx, cmd, a.commandChannels)
+	cmd.PayloadLease = nil
 	return cmd, reason, err, true
 }
 
@@ -1141,7 +1152,9 @@ func (a *App) beforePluginSendHookWithStatus(ctx context.Context, cmd SendComman
 		return cmd, ReasonSuccess, nil, false
 	}
 	originalRecipients := slices.Clone(cmd.MessageScopedUIDs)
+	cmd.PayloadLease = nil
 	mutated, reason, err := a.sendHook.BeforeSend(ctx, cmd)
+	mutated.PayloadLease = nil
 	if err != nil {
 		if reason != 0 {
 			return mutated, reason, err, true

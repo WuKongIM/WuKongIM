@@ -133,6 +133,13 @@ type Meta struct {
 	Status Status
 }
 
+// PayloadLease is an optional ref-counted lease on an immutable pooled Payload
+// byte slice. Leaving it nil preserves standard GC ownership.
+type PayloadLease interface {
+	RetainPayload() bool
+	ReleasePayload()
+}
+
 // Message is the v0 client-visible message model.
 type Message struct {
 	// Version and UpdatedAtMS describe a transient latest-content read; they are not append or replication fields.
@@ -159,6 +166,9 @@ type Message struct {
 	// RedDot preserves the protocol unread-badge flag through storage and replication.
 	RedDot  bool
 	Payload []byte
+	// PayloadLease optionally pins a pooled Payload backing slab across
+	// asynchronous quorum and trailing-follower writes.
+	PayloadLease PayloadLease
 	// PublicationMetadata is optional bounded immutable publication content.
 	PublicationMetadata []byte
 }
@@ -199,6 +209,9 @@ type Record struct {
 	RedDot bool
 	// Payload is the encoded message body in v0 memory and store adapters.
 	Payload []byte
+	// PayloadLease optionally pins a pooled Payload backing slab until quorum
+	// and trailing-follower replication complete.
+	PayloadLease PayloadLease
 	// PublicationMetadata follows Payload through every replica and recovery copy.
 	PublicationMetadata []byte
 	// SizeBytes counts Payload plus PublicationMetadata for batching/read budgets.

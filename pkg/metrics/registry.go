@@ -1,6 +1,8 @@
 package metrics
 
 import (
+	"compress/gzip"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -109,7 +111,112 @@ func (r *Registry) Handler() http.Handler {
 	if r == nil || r.registry == nil {
 		return promhttp.Handler()
 	}
-	return promhttp.HandlerFor(channelRuntimeAliasGatherer{base: r.registry}, promhttp.HandlerOpts{})
+	base := promhttp.HandlerFor(channelRuntimeAliasGatherer{base: r.registry}, promhttp.HandlerOpts{
+		DisableCompression: true,
+	})
+	return pooledGzipMetricsHandler{next: base}
+}
+
+const maxPooledMetricsGzipWriters = 4
+
+// metricsGzipWriterPool retains a bounded set of *gzip.Writer instances across
+// GC cycles so periodic /metrics scrapes do not allocate a fresh ~800 KiB
+// flate.compressor on every scrape after GC evicts promhttp's sync.Pool.
+var metricsGzipWriterPool struct {
+	mu   sync.Mutex
+	free []*gzip.Writer
+}
+
+func acquireMetricsGzipWriter(dst io.Writer) *gzip.Writer {
+	metricsGzipWriterPool.mu.Lock()
+	if n := len(metricsGzipWriterPool.free); n > 0 {
+		gw := metricsGzipWriterPool.free[n-1]
+		metricsGzipWriterPool.free[n-1] = nil
+		metricsGzipWriterPool.free = metricsGzipWriterPool.free[:n-1]
+		metricsGzipWriterPool.mu.Unlock()
+		gw.Reset(dst)
+		return gw
+	}
+	metricsGzipWriterPool.mu.Unlock()
+	return gzip.NewWriter(dst)
+}
+
+func releaseMetricsGzipWriter(gw *gzip.Writer) {
+	if gw == nil {
+		return
+	}
+	gw.Reset(io.Discard)
+	metricsGzipWriterPool.mu.Lock()
+	if len(metricsGzipWriterPool.free) < maxPooledMetricsGzipWriters {
+		metricsGzipWriterPool.free = append(metricsGzipWriterPool.free, gw)
+	}
+	metricsGzipWriterPool.mu.Unlock()
+}
+
+type pooledGzipMetricsHandler struct {
+	next http.Handler
+}
+
+func (h pooledGzipMetricsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if !requestAcceptsGzip(req.Header.Values("Accept-Encoding")) {
+		h.next.ServeHTTP(w, req)
+		return
+	}
+	hdr := w.Header()
+	hdr.Add("Vary", "Accept-Encoding")
+	hdr.Set("Content-Encoding", "gzip")
+	hdr.Del("Content-Length")
+	gw := acquireMetricsGzipWriter(w)
+	rw := &pooledGzipResponseWriter{ResponseWriter: w, gw: gw}
+	defer func() {
+		_ = gw.Close()
+		releaseMetricsGzipWriter(gw)
+	}()
+	h.next.ServeHTTP(rw, req)
+}
+
+type pooledGzipResponseWriter struct {
+	http.ResponseWriter
+	gw *gzip.Writer
+}
+
+func (w *pooledGzipResponseWriter) Write(p []byte) (int, error) {
+	return w.gw.Write(p)
+}
+
+// requestAcceptsGzip parses RFC 7231 Accept-Encoding values for gzip while
+// rejecting explicit q=0 opt-outs.
+func requestAcceptsGzip(values []string) bool {
+	for _, raw := range values {
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			coding := part
+			params := ""
+			if idx := strings.IndexByte(part, ';'); idx >= 0 {
+				coding = strings.TrimSpace(part[:idx])
+				params = part[idx+1:]
+			}
+			if !strings.EqualFold(coding, "gzip") {
+				continue
+			}
+			accepted := true
+			for _, param := range strings.Split(params, ";") {
+				param = strings.TrimSpace(param)
+				if len(param) >= 2 && (param[0] == 'q' || param[0] == 'Q') && param[1] == '=' {
+					if q, err := strconv.ParseFloat(strings.TrimSpace(param[2:]), 64); err == nil && q <= 0 {
+						accepted = false
+					}
+				}
+			}
+			if accepted {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *Registry) ChannelExecutionMetrics() *ChannelMetrics {

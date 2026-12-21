@@ -1834,7 +1834,7 @@ func (b *peerBatcher) popReadyCallbackLocked() {
 	b.callbackReady[b.callbackReadyHead] = peerCallbackKey{}
 	b.callbackReadyHead++
 	if b.callbackReadyHead == len(b.callbackReady) {
-		if cap(b.callbackReady) > 64 {
+		if cap(b.callbackReady) > 1024 {
 			b.callbackReady = nil
 		} else {
 			b.callbackReady = b.callbackReady[:0]

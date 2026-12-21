@@ -71,6 +71,9 @@ type ChannelID = channelappend.ChannelID
 // SendCommand is an entry-agnostic SEND request.
 type SendCommand = channelappend.SendCommand
 
+// PayloadLease is an optional ref-counted lease attached to an immutable borrowed payload.
+type PayloadLease = channelappend.PayloadLease
+
 // SendResult is the client-facing SEND outcome.
 type SendResult = channelappend.SendResult
 

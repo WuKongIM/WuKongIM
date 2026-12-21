@@ -153,6 +153,10 @@ type nonRetainingOfflineRecipientUIDs interface {
 	ClonesOfflineRecipientUIDs() bool
 }
 
+type nonRetainingOfflinePayload interface {
+	ClonesOfflinePayload() bool
+}
+
 // ClonesOfflineRecipientUIDs reports whether the wrapped observer synchronously
 // short-circuits or clones event.UIDs before returning, enabling pooled offline
 // UID buffers in runtime/delivery without risking aliasing in retaining mocks.
@@ -162,6 +166,16 @@ func (o onlineDeliveryOfflineObserver) ClonesOfflineRecipientUIDs() bool {
 	}
 	nr, ok := o.next.(nonRetainingOfflineRecipientUIDs)
 	return ok && nr.ClonesOfflineRecipientUIDs()
+}
+
+// ClonesOfflinePayload reports whether the wrapped observer synchronously
+// short-circuits or clones event.Event.Payload before returning.
+func (o onlineDeliveryOfflineObserver) ClonesOfflinePayload() bool {
+	if o.next == nil {
+		return true
+	}
+	nr, ok := o.next.(nonRetainingOfflinePayload)
+	return ok && nr.ClonesOfflinePayload()
 }
 
 func (o onlineDeliveryOfflineObserver) ObserveOfflineRecipients(ctx context.Context, event runtimedelivery.OfflineRecipientsEvent) {

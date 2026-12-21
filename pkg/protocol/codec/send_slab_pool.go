@@ -14,6 +14,14 @@ type SendPacketSlabReleaser interface {
 	ReleaseFrame()
 }
 
+const (
+	// sendSlabFrameHeld occupies bit 31 of each pooled slab's atomic state while
+	// the gateway frame owner holds its reference (cleared idempotently by
+	// ReleaseFrame). Bits 0..30 hold active PayloadLease references.
+	sendSlabFrameHeld uint32 = 1 << 31
+	sendSlabRefMask   uint32 = sendSlabFrameHeld - 1
+)
+
 type sendSlabBucket[T any] struct {
 	mu   sync.Mutex
 	free []*T
@@ -41,392 +49,445 @@ func (b *sendSlabBucket[T]) release(h *T) {
 	b.mu.Unlock()
 }
 
-// Pooled size-classed SendPacket+payload slabs sized 1 byte shorter than their
-// detached counterparts so adding the 1-byte atomic.Bool inUse guard keeps every
-// struct in the exact same Go 64-bit mallocgc size class.
+func releaseSendSlabFrame[T any](state *atomic.Uint32, pkt *frame.SendPacket, pool *sendSlabBucket[T], h *T) {
+	for {
+		cur := state.Load()
+		if cur&sendSlabFrameHeld == 0 {
+			return
+		}
+		next := cur &^ sendSlabFrameHeld
+		if state.CompareAndSwap(cur, next) {
+			if next == 0 {
+				*pkt = frame.SendPacket{}
+				pool.release(h)
+			}
+			return
+		}
+	}
+}
+
+func retainSendSlabPayload(state *atomic.Uint32) bool {
+	for {
+		cur := state.Load()
+		if cur == 0 || (cur&sendSlabRefMask) == sendSlabRefMask {
+			return false
+		}
+		if state.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func releaseSendSlabPayload[T any](state *atomic.Uint32, pkt *frame.SendPacket, pool *sendSlabBucket[T], h *T) {
+	for {
+		cur := state.Load()
+		if cur&sendSlabRefMask == 0 {
+			return
+		}
+		next := cur - 1
+		if state.CompareAndSwap(cur, next) {
+			if next == 0 {
+				*pkt = frame.SendPacket{}
+				pool.release(h)
+			}
+			return
+		}
+	}
+}
+
+// Pooled size-classed SendPacket+payload slabs sized 4 bytes shorter than their
+// detached counterparts so embedding the 4-byte atomic.Uint32 state keeps every
+// struct in the exact same Go 64-bit mallocgc size class while supporting both
+// idempotent ReleaseFrame() and ref-counted PayloadLease sharing.
 type (
-	pooledSend39 struct {
+	pooledSend36 struct {
 		pkt     frame.SendPacket
-		payload [39]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [36]byte
 	}
-	pooledSend119 struct {
+	pooledSend116 struct {
 		pkt     frame.SendPacket
-		payload [119]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [116]byte
 	}
-	pooledSend247 struct {
+	pooledSend244 struct {
 		pkt     frame.SendPacket
-		payload [247]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [244]byte
 	}
-	pooledSend279 struct {
+	pooledSend276 struct {
 		pkt     frame.SendPacket
-		payload [279]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [276]byte
 	}
-	pooledSend343 struct {
+	pooledSend340 struct {
 		pkt     frame.SendPacket
-		payload [343]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [340]byte
 	}
-	pooledSend399 struct {
+	pooledSend396 struct {
 		pkt     frame.SendPacket
-		payload [399]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [396]byte
 	}
-	pooledSend527 struct {
+	pooledSend524 struct {
 		pkt     frame.SendPacket
-		payload [527]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [524]byte
 	}
-	pooledSend719 struct {
+	pooledSend716 struct {
 		pkt     frame.SendPacket
-		payload [719]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [716]byte
 	}
-	pooledSend847 struct {
+	pooledSend844 struct {
 		pkt     frame.SendPacket
-		payload [847]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [844]byte
 	}
-	pooledSend1103 struct {
+	pooledSend1100 struct {
 		pkt     frame.SendPacket
-		payload [1103]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [1100]byte
 	}
-	pooledSend1231 struct {
+	pooledSend1228 struct {
 		pkt     frame.SendPacket
-		payload [1231]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [1228]byte
 	}
-	pooledSend1615 struct {
+	pooledSend1612 struct {
 		pkt     frame.SendPacket
-		payload [1615]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [1612]byte
 	}
-	pooledSend2127 struct {
+	pooledSend2124 struct {
 		pkt     frame.SendPacket
-		payload [2127]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [2124]byte
 	}
-	pooledSend2895 struct {
+	pooledSend2892 struct {
 		pkt     frame.SendPacket
-		payload [2895]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [2892]byte
 	}
-	pooledSend3919 struct {
+	pooledSend3916 struct {
 		pkt     frame.SendPacket
-		payload [3919]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [3916]byte
 	}
-	pooledSend4687 struct {
+	pooledSend4684 struct {
 		pkt     frame.SendPacket
-		payload [4687]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [4684]byte
 	}
-	pooledSend5967 struct {
+	pooledSend5964 struct {
 		pkt     frame.SendPacket
-		payload [5967]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [5964]byte
 	}
-	pooledSend8015 struct {
+	pooledSend8012 struct {
 		pkt     frame.SendPacket
-		payload [8015]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [8012]byte
 	}
-	pooledSend9295 struct {
+	pooledSend9292 struct {
 		pkt     frame.SendPacket
-		payload [9295]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [9292]byte
 	}
-	pooledSend12111 struct {
+	pooledSend12108 struct {
 		pkt     frame.SendPacket
-		payload [12111]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [12108]byte
 	}
-	pooledSend16207 struct {
+	pooledSend16204 struct {
 		pkt     frame.SendPacket
-		payload [16207]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [16204]byte
 	}
-	pooledSend18255 struct {
+	pooledSend18252 struct {
 		pkt     frame.SendPacket
-		payload [18255]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [18252]byte
 	}
-	pooledSend20303 struct {
+	pooledSend20300 struct {
 		pkt     frame.SendPacket
-		payload [20303]byte
-		inUse   atomic.Bool
+		state   atomic.Uint32
+		payload [20300]byte
 	}
 )
 
 var (
-	sendSlabPool39    = sendSlabBucket[pooledSend39]{max: 64}
-	sendSlabPool119   = sendSlabBucket[pooledSend119]{max: 64}
-	sendSlabPool247   = sendSlabBucket[pooledSend247]{max: 64}
-	sendSlabPool279   = sendSlabBucket[pooledSend279]{max: 128}
-	sendSlabPool343   = sendSlabBucket[pooledSend343]{max: 64}
-	sendSlabPool399   = sendSlabBucket[pooledSend399]{max: 64}
-	sendSlabPool527   = sendSlabBucket[pooledSend527]{max: 64}
-	sendSlabPool719   = sendSlabBucket[pooledSend719]{max: 64}
-	sendSlabPool847   = sendSlabBucket[pooledSend847]{max: 64}
-	sendSlabPool1103  = sendSlabBucket[pooledSend1103]{max: 128}
-	sendSlabPool1231  = sendSlabBucket[pooledSend1231]{max: 64}
-	sendSlabPool1615  = sendSlabBucket[pooledSend1615]{max: 64}
-	sendSlabPool2127  = sendSlabBucket[pooledSend2127]{max: 64}
-	sendSlabPool2895  = sendSlabBucket[pooledSend2895]{max: 32}
-	sendSlabPool3919  = sendSlabBucket[pooledSend3919]{max: 32}
-	sendSlabPool4687  = sendSlabBucket[pooledSend4687]{max: 64}
-	sendSlabPool5967  = sendSlabBucket[pooledSend5967]{max: 32}
-	sendSlabPool8015  = sendSlabBucket[pooledSend8015]{max: 32}
-	sendSlabPool9295  = sendSlabBucket[pooledSend9295]{max: 16}
-	sendSlabPool12111 = sendSlabBucket[pooledSend12111]{max: 16}
-	sendSlabPool16207 = sendSlabBucket[pooledSend16207]{max: 16}
-	sendSlabPool18255 = sendSlabBucket[pooledSend18255]{max: 32}
-	sendSlabPool20303 = sendSlabBucket[pooledSend20303]{max: 8}
+	sendSlabPool36    = sendSlabBucket[pooledSend36]{max: 128}
+	sendSlabPool116   = sendSlabBucket[pooledSend116]{max: 128}
+	sendSlabPool244   = sendSlabBucket[pooledSend244]{max: 128}
+	sendSlabPool276   = sendSlabBucket[pooledSend276]{max: 256}
+	sendSlabPool340   = sendSlabBucket[pooledSend340]{max: 128}
+	sendSlabPool396   = sendSlabBucket[pooledSend396]{max: 128}
+	sendSlabPool524   = sendSlabBucket[pooledSend524]{max: 128}
+	sendSlabPool716   = sendSlabBucket[pooledSend716]{max: 128}
+	sendSlabPool844   = sendSlabBucket[pooledSend844]{max: 128}
+	sendSlabPool1100  = sendSlabBucket[pooledSend1100]{max: 256}
+	sendSlabPool1228  = sendSlabBucket[pooledSend1228]{max: 128}
+	sendSlabPool1612  = sendSlabBucket[pooledSend1612]{max: 128}
+	sendSlabPool2124  = sendSlabBucket[pooledSend2124]{max: 128}
+	sendSlabPool2892  = sendSlabBucket[pooledSend2892]{max: 64}
+	sendSlabPool3916  = sendSlabBucket[pooledSend3916]{max: 64}
+	sendSlabPool4684  = sendSlabBucket[pooledSend4684]{max: 128}
+	sendSlabPool5964  = sendSlabBucket[pooledSend5964]{max: 64}
+	sendSlabPool8012  = sendSlabBucket[pooledSend8012]{max: 64}
+	sendSlabPool9292  = sendSlabBucket[pooledSend9292]{max: 32}
+	sendSlabPool12108 = sendSlabBucket[pooledSend12108]{max: 32}
+	sendSlabPool16204 = sendSlabBucket[pooledSend16204]{max: 32}
+	sendSlabPool18252 = sendSlabBucket[pooledSend18252]{max: 64}
+	sendSlabPool20300 = sendSlabBucket[pooledSend20300]{max: 16}
 )
 
-func (h *pooledSend39) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool39.release(h)
-	}
+func (h *pooledSend36) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool36, h) }
+func (h *pooledSend36) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend36) ReleasePayload()     { releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool36, h) }
+
+func (h *pooledSend116) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool116, h) }
+func (h *pooledSend116) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend116) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool116, h)
 }
-func (h *pooledSend119) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool119.release(h)
-	}
+
+func (h *pooledSend244) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool244, h) }
+func (h *pooledSend244) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend244) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool244, h)
 }
-func (h *pooledSend247) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool247.release(h)
-	}
+
+func (h *pooledSend276) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool276, h) }
+func (h *pooledSend276) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend276) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool276, h)
 }
-func (h *pooledSend279) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool279.release(h)
-	}
+
+func (h *pooledSend340) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool340, h) }
+func (h *pooledSend340) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend340) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool340, h)
 }
-func (h *pooledSend343) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool343.release(h)
-	}
+
+func (h *pooledSend396) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool396, h) }
+func (h *pooledSend396) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend396) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool396, h)
 }
-func (h *pooledSend399) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool399.release(h)
-	}
+
+func (h *pooledSend524) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool524, h) }
+func (h *pooledSend524) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend524) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool524, h)
 }
-func (h *pooledSend527) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool527.release(h)
-	}
+
+func (h *pooledSend716) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool716, h) }
+func (h *pooledSend716) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend716) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool716, h)
 }
-func (h *pooledSend719) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool719.release(h)
-	}
+
+func (h *pooledSend844) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool844, h) }
+func (h *pooledSend844) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend844) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool844, h)
 }
-func (h *pooledSend847) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool847.release(h)
-	}
+
+func (h *pooledSend1100) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool1100, h) }
+func (h *pooledSend1100) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend1100) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool1100, h)
 }
-func (h *pooledSend1103) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool1103.release(h)
-	}
+
+func (h *pooledSend1228) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool1228, h) }
+func (h *pooledSend1228) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend1228) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool1228, h)
 }
-func (h *pooledSend1231) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool1231.release(h)
-	}
+
+func (h *pooledSend1612) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool1612, h) }
+func (h *pooledSend1612) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend1612) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool1612, h)
 }
-func (h *pooledSend1615) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool1615.release(h)
-	}
+
+func (h *pooledSend2124) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool2124, h) }
+func (h *pooledSend2124) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend2124) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool2124, h)
 }
-func (h *pooledSend2127) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool2127.release(h)
-	}
+
+func (h *pooledSend2892) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool2892, h) }
+func (h *pooledSend2892) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend2892) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool2892, h)
 }
-func (h *pooledSend2895) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool2895.release(h)
-	}
+
+func (h *pooledSend3916) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool3916, h) }
+func (h *pooledSend3916) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend3916) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool3916, h)
 }
-func (h *pooledSend3919) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool3919.release(h)
-	}
+
+func (h *pooledSend4684) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool4684, h) }
+func (h *pooledSend4684) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend4684) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool4684, h)
 }
-func (h *pooledSend4687) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool4687.release(h)
-	}
+
+func (h *pooledSend5964) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool5964, h) }
+func (h *pooledSend5964) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend5964) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool5964, h)
 }
-func (h *pooledSend5967) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool5967.release(h)
-	}
+
+func (h *pooledSend8012) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool8012, h) }
+func (h *pooledSend8012) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend8012) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool8012, h)
 }
-func (h *pooledSend8015) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool8015.release(h)
-	}
+
+func (h *pooledSend9292) ReleaseFrame()       { releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool9292, h) }
+func (h *pooledSend9292) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend9292) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool9292, h)
 }
-func (h *pooledSend9295) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool9295.release(h)
-	}
+
+func (h *pooledSend12108) ReleaseFrame() {
+	releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool12108, h)
 }
-func (h *pooledSend12111) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool12111.release(h)
-	}
+func (h *pooledSend12108) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend12108) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool12108, h)
 }
-func (h *pooledSend16207) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool16207.release(h)
-	}
+
+func (h *pooledSend16204) ReleaseFrame() {
+	releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool16204, h)
 }
-func (h *pooledSend18255) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool18255.release(h)
-	}
+func (h *pooledSend16204) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend16204) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool16204, h)
 }
-func (h *pooledSend20303) ReleaseFrame() {
-	if h.inUse.CompareAndSwap(true, false) {
-		h.pkt = frame.SendPacket{}
-		sendSlabPool20303.release(h)
-	}
+
+func (h *pooledSend18252) ReleaseFrame() {
+	releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool18252, h)
+}
+func (h *pooledSend18252) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend18252) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool18252, h)
+}
+
+func (h *pooledSend20300) ReleaseFrame() {
+	releaseSendSlabFrame(&h.state, &h.pkt, &sendSlabPool20300, h)
+}
+func (h *pooledSend20300) RetainPayload() bool { return retainSendSlabPayload(&h.state) }
+func (h *pooledSend20300) ReleasePayload() {
+	releaseSendSlabPayload(&h.state, &h.pkt, &sendSlabPool20300, h)
 }
 
 // AcquirePooledSendPacketSlab acquires a SendPacket paired with a contiguous
 // payload backing slice up to 18,256 bytes from a bounded GC-surviving
 // size-classed freelist. Callers that never invoke ReleaseFrame leave the slab
 // safely owned by GC with no leaks; callers that prove the SendPacket and its
-// Payload slice are no longer retained may call ReleaseFrame() to recycle it.
+// Payload slice are no longer retained may call ReleaseFrame() (and share
+// Payload across concurrent owners via RetainPayload/ReleasePayload).
 func AcquirePooledSendPacketSlab(payloadCap int) (*frame.SendPacket, []byte, SendPacketSlabReleaser) {
 	switch {
 	case payloadCap <= 0 || payloadCap > 18256:
 		return &frame.SendPacket{}, nil, nil
-	case payloadCap <= 39:
-		h := sendSlabPool39.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 36:
+		h := sendSlabPool36.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 119:
-		h := sendSlabPool119.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 116:
+		h := sendSlabPool116.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 247:
-		h := sendSlabPool247.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 244:
+		h := sendSlabPool244.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 279:
-		h := sendSlabPool279.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 276:
+		h := sendSlabPool276.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 343:
-		h := sendSlabPool343.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 340:
+		h := sendSlabPool340.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 399:
-		h := sendSlabPool399.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 396:
+		h := sendSlabPool396.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 527:
-		h := sendSlabPool527.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 524:
+		h := sendSlabPool524.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 719:
-		h := sendSlabPool719.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 716:
+		h := sendSlabPool716.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 847:
-		h := sendSlabPool847.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 844:
+		h := sendSlabPool844.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 1103:
-		h := sendSlabPool1103.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 1100:
+		h := sendSlabPool1100.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 1231:
-		h := sendSlabPool1231.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 1228:
+		h := sendSlabPool1228.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 1615:
-		h := sendSlabPool1615.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 1612:
+		h := sendSlabPool1612.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 2127:
-		h := sendSlabPool2127.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 2124:
+		h := sendSlabPool2124.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 2895:
-		h := sendSlabPool2895.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 2892:
+		h := sendSlabPool2892.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 3919:
-		h := sendSlabPool3919.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 3916:
+		h := sendSlabPool3916.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 4687:
-		h := sendSlabPool4687.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 4684:
+		h := sendSlabPool4684.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 5967:
-		h := sendSlabPool5967.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 5964:
+		h := sendSlabPool5964.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 8015:
-		h := sendSlabPool8015.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 8012:
+		h := sendSlabPool8012.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 9295:
-		h := sendSlabPool9295.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 9292:
+		h := sendSlabPool9292.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 12111:
-		h := sendSlabPool12111.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 12108:
+		h := sendSlabPool12108.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 16207:
-		h := sendSlabPool16207.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 16204:
+		h := sendSlabPool16204.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
-	case payloadCap <= 18255:
-		h := sendSlabPool18255.acquire()
-		h.inUse.Store(true)
+	case payloadCap <= 18252:
+		h := sendSlabPool18252.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
 	default:
-		h := sendSlabPool20303.acquire()
-		h.inUse.Store(true)
+		h := sendSlabPool20300.acquire()
+		h.state.Store(sendSlabFrameHeld)
 		return &h.pkt, h.payload[:payloadCap:payloadCap], h
 	}
 }

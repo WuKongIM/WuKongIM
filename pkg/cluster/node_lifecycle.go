@@ -213,6 +213,7 @@ func (n *Node) Stop(ctx context.Context) error {
 			n.defaultChannelReplication = nil
 		}
 		n.channels = nil
+		n.updateChannelsPayloadLease(nil)
 		n.defaultChannels = false
 		if err := n.closeDefaultChannelStore(); err != nil {
 			errs = append(errs, err)

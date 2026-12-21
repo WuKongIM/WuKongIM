@@ -714,7 +714,9 @@ func (r *Router) submitGroup(group routerBatchGroup) []SendBatchItemResult {
 			}
 		} else {
 			for i := range results {
-				results[i].PayloadNotRetained = false
+				if group.items[i].Command.PayloadLease == nil || !results[i].PayloadNotRetained {
+					results[i].PayloadNotRetained = false
+				}
 			}
 		}
 		observeRouterGroup(r.observer, RouterObservation{Path: path, Result: routerResultsClass(results), Items: len(group.items), Duration: time.Since(startedAt)})
@@ -857,9 +859,6 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 	}
 	submitted = true
 	if local {
-		if touchedLocal != nil {
-			*touchedLocal = true
-		}
 		started := time.Now()
 		timing.LocalAttempts++
 		submitCtx := ctx
@@ -879,9 +878,15 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 		refScope.Release()
 		timing.LocalSubmit += time.Since(started)
 		if err != nil {
+			if touchedLocal != nil {
+				*touchedLocal = true
+			}
 			return finish(SendBatchItemResult{Err: err})
 		}
 		if future == nil {
+			if touchedLocal != nil {
+				*touchedLocal = true
+			}
 			return finish(SendBatchItemResult{Err: ErrAppendResultMissing})
 		}
 		defer future.Release()
@@ -889,10 +894,19 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 		activeResult, err := future.WaitOne(ctx)
 		timing.LocalWait += time.Since(started)
 		if err != nil {
+			if touchedLocal != nil {
+				*touchedLocal = true
+			}
 			if errors.Is(err, ErrAppendResultMissing) {
 				return finish(SendBatchItemResult{Err: ErrAppendResultMissing})
 			}
 			return finish(rewriteTerminalRouterError(item, SendBatchItemResult{Err: err}, time.Now()))
+		}
+		if item.Command.PayloadLease == nil || !activeResult.PayloadNotRetained {
+			if touchedLocal != nil {
+				*touchedLocal = true
+			}
+			activeResult.PayloadNotRetained = false
 		}
 		result := rewriteTerminalRouterError(item, activeResult, time.Now())
 		return finish(result)

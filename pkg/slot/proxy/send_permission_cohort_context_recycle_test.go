@@ -80,53 +80,53 @@ func TestSendPermissionCohortExecContextRecycleContract(t *testing.T) {
 
 	t.Run("retires_cohort_after_done_observed_and_preserves_err", func(t *testing.T) {
 		store := &Store{}
-		c := &sendPermissionCohort{seal: make(chan struct{}, 1)}
-		c.execCtx.store = store
+		execCtx := &cohortExecContext{store: store}
+		c := &sendPermissionCohort{seal: make(chan struct{}, 1), execCtx: execCtx}
 		c.execCtx.setDeadline(time.Now().Add(time.Minute))
 
-		doneCh := c.execCtx.Done()
+		doneCh := execCtx.Done()
 		require.NotNil(t, doneCh)
-		childCtx, childCancel := context.WithTimeout(&c.execCtx, time.Minute)
+		childCtx, childCancel := context.WithTimeout(execCtx, time.Minute)
 		defer childCancel()
 
 		store.permissionCohortMu.Lock()
 		c.cancel()
 		store.recycleSendPermissionCohortLocked(c)
-		poolLen := len(store.permissionCohortPool)
+		execPoolLen := len(store.permissionExecCtxPool)
 		store.permissionCohortMu.Unlock()
 
-		require.Equal(t, 0, poolLen, "cohort with observed Done() must not be recycled")
+		require.Equal(t, 0, execPoolLen, "execCtx with observed Done() must not be recycled")
 		<-doneCh
 		<-childCtx.Done()
 		require.ErrorIs(t, childCtx.Err(), context.Canceled)
-		require.ErrorIs(t, c.execCtx.Err(), context.Canceled)
+		require.ErrorIs(t, execCtx.Err(), context.Canceled)
 
 		// Even when Done() is first observed after cancel(), recycling must retire
-		// the cohort so late callers never observe a reset Err().
-		c2 := &sendPermissionCohort{seal: make(chan struct{}, 1)}
-		c2.execCtx.store = store
+		// the execCtx so late callers never observe a reset Err().
+		execCtx2 := &cohortExecContext{store: store}
+		c2 := &sendPermissionCohort{seal: make(chan struct{}, 1), execCtx: execCtx2}
 		c2.execCtx.setDeadline(time.Now().Add(time.Minute))
 		c2.cancel()
-		<-c2.execCtx.Done()
+		<-execCtx2.Done()
 
 		store.permissionCohortMu.Lock()
 		store.recycleSendPermissionCohortLocked(c2)
-		poolLen2 := len(store.permissionCohortPool)
+		execPoolLen2 := len(store.permissionExecCtxPool)
 		store.permissionCohortMu.Unlock()
 
-		require.Equal(t, 0, poolLen2)
-		require.ErrorIs(t, c2.execCtx.Err(), context.Canceled)
+		require.Equal(t, 0, execPoolLen2)
+		require.ErrorIs(t, execCtx2.Err(), context.Canceled)
 		store.CloseSendPermissionReads()
 	})
 
 	t.Run("retires_cohort_when_exec_timer_fires", func(t *testing.T) {
 		store := &Store{}
-		c := &sendPermissionCohort{seal: make(chan struct{}, 1)}
-		c.execCtx.store = store
+		execCtx := &cohortExecContext{store: store}
+		c := &sendPermissionCohort{seal: make(chan struct{}, 1), execCtx: execCtx}
 		c.execCtx.setDeadline(time.Now().Add(2 * time.Millisecond))
 
 		fired := make(chan struct{}, 1)
-		installed, alreadyDone := c.execCtx.InstallCancelNotify(func() {
+		installed, alreadyDone := execCtx.InstallCancelNotify(func() {
 			select {
 			case fired <- struct{}{}:
 			default:
@@ -140,41 +140,43 @@ func TestSendPermissionCohortExecContextRecycleContract(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("timed out waiting for cohort exec timer expiry")
 		}
-		require.ErrorIs(t, c.execCtx.Err(), context.DeadlineExceeded)
+		require.ErrorIs(t, execCtx.Err(), context.DeadlineExceeded)
 
 		store.permissionCohortMu.Lock()
 		c.cancel()
 		store.recycleSendPermissionCohortLocked(c)
-		poolLen := len(store.permissionCohortPool)
+		execPoolLen := len(store.permissionExecCtxPool)
 		store.permissionCohortMu.Unlock()
 
-		require.Equal(t, 0, poolLen, "cohort whose exec timer fired must retire")
-		require.ErrorIs(t, c.execCtx.Err(), context.DeadlineExceeded)
+		require.Equal(t, 0, execPoolLen, "execCtx whose exec timer fired must retire")
+		require.ErrorIs(t, execCtx.Err(), context.DeadlineExceeded)
 		store.CloseSendPermissionReads()
 	})
 
 	t.Run("recycles_cohort_when_only_install_cancel_notify_used_and_disarmed", func(t *testing.T) {
 		store := &Store{}
-		c := &sendPermissionCohort{seal: make(chan struct{}, 1)}
-		c.execCtx.store = store
+		execCtx := &cohortExecContext{store: store}
+		c := &sendPermissionCohort{seal: make(chan struct{}, 1), execCtx: execCtx}
 		c.execCtx.setDeadline(time.Now().Add(time.Minute))
 
 		var woke atomic.Int32
-		installed, alreadyDone := c.execCtx.InstallCancelNotify(func() {
+		installed, alreadyDone := execCtx.InstallCancelNotify(func() {
 			woke.Add(1)
 		})
 		require.True(t, installed)
 		require.False(t, alreadyDone)
-		c.execCtx.DetachCancelNotify()
+		execCtx.DetachCancelNotify()
 
 		store.permissionCohortMu.Lock()
 		c.cancel()
 		store.recycleSendPermissionCohortLocked(c)
 		poolLen := len(store.permissionCohortPool)
+		execPoolLen := len(store.permissionExecCtxPool)
 		store.permissionCohortMu.Unlock()
 
 		require.Equal(t, 0, int(woke.Load()))
 		require.Equal(t, 1, poolLen, "cohort without Done() and with cleanly disarmed timer must recycle")
+		require.Equal(t, 1, execPoolLen, "execCtx without Done() and with cleanly disarmed timer must recycle")
 		store.CloseSendPermissionReads()
 	})
 
@@ -182,17 +184,19 @@ func TestSendPermissionCohortExecContextRecycleContract(t *testing.T) {
 		store := &Store{}
 		store.CloseSendPermissionReads()
 
-		c := &sendPermissionCohort{seal: make(chan struct{}, 1)}
-		c.execCtx.store = store
+		execCtx := &cohortExecContext{store: store}
+		c := &sendPermissionCohort{seal: make(chan struct{}, 1), execCtx: execCtx}
 		c.execCtx.setDeadline(time.Now().Add(time.Minute))
 		c.cancel()
 
 		store.permissionCohortMu.Lock()
 		store.recycleSendPermissionCohortLocked(c)
 		poolLen := len(store.permissionCohortPool)
+		execPoolLen := len(store.permissionExecCtxPool)
 		store.permissionCohortMu.Unlock()
 
 		require.Equal(t, 0, poolLen)
-		require.ErrorIs(t, c.execCtx.Err(), context.Canceled)
+		require.Equal(t, 0, execPoolLen)
+		require.ErrorIs(t, execCtx.Err(), context.Canceled)
 	})
 }

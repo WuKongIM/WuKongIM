@@ -281,6 +281,11 @@ func (h *deferredHandler) onSendBatchDeferredOne(item coregateway.SendBatchItem,
 	state.done = done
 	state.emitted = false
 	state.emissionCount = 0
+	if cmd.PayloadOwned && !cmd.NoPersist {
+		if lease, ok := item.FrameRelease.PayloadLease().(message.PayloadLease); ok {
+			cmd.PayloadLease = lease
+		}
+	}
 	state.itemBuf[0] = message.SendBatchItem{
 		Context:      ctx.RequestContext,
 		Deadline:     now.Add(h.sendTimeout),
@@ -438,6 +443,11 @@ func (h *Handler) prepareSendBatch(items []coregateway.SendBatchItem) (*prepared
 			precheckClasses[i] = sendackErrorClassMissingRequestContext
 			h.logMissingRequestContext(ctx, item.Frame, sendackSourceBatchMissingRequestContext)
 			continue
+		}
+		if cmd.PayloadOwned && !cmd.NoPersist {
+			if lease, ok := item.FrameRelease.PayloadLease().(message.PayloadLease); ok {
+				cmd.PayloadLease = lease
+			}
 		}
 		validIndexes = append(validIndexes, i)
 		validItems = append(validItems, message.SendBatchItem{

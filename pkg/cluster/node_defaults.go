@@ -181,6 +181,7 @@ func (n *Node) ensureDefaultRuntime() (bool, error) {
 			}
 		}
 		n.channels = service
+		n.updateChannelsPayloadLease(service)
 		n.defaultChannels = true
 		n.defaultChannelStore = storeFactory
 		n.defaultChannelReplication = quorumRuntime
@@ -703,6 +704,7 @@ func (n *Node) discardDefaultChannels() {
 		n.defaultChannelReplication = nil
 	}
 	n.channels = nil
+	n.updateChannelsPayloadLease(nil)
 	n.defaultChannels = false
 	_ = n.closeDefaultChannelStore()
 }

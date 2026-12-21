@@ -166,7 +166,7 @@ func TestSendPermissionCohortResultSlicePoolAndContextOptContract(t *testing.T) 
 
 	t.Run("cancel_under_cohort_mu_after_timer_armed_no_deadlock", func(t *testing.T) {
 		store := &Store{}
-		c := &sendPermissionCohort{}
+		c := &sendPermissionCohort{execCtx: &cohortExecContext{}}
 		c.execCtx.store = store
 		c.execCtx.setDeadline(time.Now().Add(time.Minute))
 

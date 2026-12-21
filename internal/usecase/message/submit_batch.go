@@ -335,6 +335,9 @@ func (a *App) submitBatchEachOne(item SendBatchItem, emit func(int, SendBatchIte
 		}, traceEnabled, trace)
 		return
 	}
+	if hookInvoked || cmd.NoPersist {
+		cmd.PayloadLease = nil
+	}
 	item.Command = cmd
 	if outcome.channelMetadata.Valid && outcome.channelMetadata.ChannelID.ID == cmd.ChannelID && outcome.channelMetadata.ChannelID.Type == cmd.ChannelType && !cmd.RequestScoped && len(cmd.MessageScopedUIDs) == 0 {
 		item.ChannelMetadata = outcome.channelMetadata

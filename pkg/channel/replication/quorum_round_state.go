@@ -136,6 +136,14 @@ type durableRound struct {
 	// context.AfterFunc never allocates a per-round method value closure.
 	// Recycling is disabled whenever !stopCancel() or cancel() runs.
 	cancelFn func()
+	// leasedPayloads records whether startDurableRoundInternal retained a
+	// PayloadLease reference on one or more records in proposal.records.
+	leasedPayloads bool
+	// durableResolved records whether the round reached a durable terminal
+	// outcome (AppendOutcomeDurable with nil error). Retained PayloadLeases are
+	// released when refs reaches 0 only on durable resolution so non-durable
+	// pending rounds can never race with slab reuse.
+	durableResolved bool
 }
 
 // startDurableRound returns after initial dispatch, transferring exactly one
@@ -286,6 +294,15 @@ func startDurableRoundInternal(
 		r.inlineRecord[0] = r.proposal.records[0]
 		r.proposal.records = r.inlineRecord[:1]
 	}
+	for i := range r.proposal.records {
+		if lease := r.proposal.records[i].PayloadLease; lease != nil {
+			if lease.RetainPayload() {
+				r.leasedPayloads = true
+			} else {
+				r.proposal.records[i].PayloadLease = nil
+			}
+		}
+	}
 	r.dispatcher = dispatcher
 	r.votersBuf = votersBuf
 	r.voterCount = voterCount
@@ -375,8 +392,20 @@ func (r *durableRound) releaseRef() {
 
 func (r *durableRound) releaseRefLocked() {
 	r.refs--
+	releaseLeases := r.refs == 0 && r.delivered && r.leasedPayloads
+	durable := r.durableResolved
+	if releaseLeases {
+		r.leasedPayloads = false
+	}
 	recycle := r.refs == 0 && r.poolable && r.delivered
 	r.mu.Unlock()
+	if releaseLeases && durable {
+		for i := range r.proposal.records {
+			if lease := r.proposal.records[i].PayloadLease; lease != nil {
+				lease.ReleasePayload()
+			}
+		}
+	}
 	if recycle {
 		recycleDurableRound(r)
 	}
@@ -386,6 +415,7 @@ func (r *durableRound) deliverTerminal(deliver bool, completeFn func(durableRoun
 	if !deliver {
 		return
 	}
+	defer r.releaseRef()
 	if completeFn != nil {
 		completeFn(res, finishErr)
 		return
@@ -402,6 +432,11 @@ func (r *durableRound) deliverTerminal(deliver bool, completeFn func(durableRoun
 		}
 		r.commitState.inflight = false
 		r.commitState.mu.Unlock()
+		if err != nil {
+			r.mu.Lock()
+			r.durableResolved = false
+			r.mu.Unlock()
+		}
 		decisionPhase.End(rpctrace.ResultFor(err))
 		if r.commitReceiver != nil {
 			r.commitReceiver.CompleteCommit(receipt, err)
@@ -560,7 +595,7 @@ func (r *durableRound) submitDeferred(d deferredReplicaDispatcher, write roundWr
 		}
 	}()
 	cb := noopDurabilityCompletion
-	if r.progress != nil || r.proofs != nil {
+	if r.progress != nil || r.proofs != nil || r.leasedPayloads {
 		voter := write.voter
 		cb = func(c durabilityCompletion) { r.onDeferredResult(voter, c) }
 	}
@@ -752,6 +787,11 @@ func (r *durableRound) finishLocked() (bool, func(durableRoundResult, error), du
 		return false, nil, durableRoundResult{}, nil
 	}
 	r.delivered = true
+	r.durableResolved = r.result.outcome == ch.AppendOutcomeDurable && r.terminalErr == nil
+	// Hold a reference until deliverTerminal returns so finishCommit /
+	// clearPendingLocked and CompleteCommit finish before leases or the round
+	// are released.
+	r.refs++
 	r.stopHedgeLocked()
 	if r.cancelHub != nil {
 		if !r.cancelHub.unregisterRound(r) {

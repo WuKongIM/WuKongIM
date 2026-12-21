@@ -333,6 +333,13 @@ func (a pluginDesiredStoreAdapter) Delete(_ context.Context, no string) error {
 	return a.store.Delete(no)
 }
 
+// DoesNotRetainPersistAfterPayload reports that pluginPersistAfterEnqueuer
+// either short-circuits with zero active plugins or clones event.Payload before
+// asynchronous dispatch.
+func (e pluginPersistAfterEnqueuer) DoesNotRetainPersistAfterPayload() bool {
+	return true
+}
+
 // EnqueuePersistAfter converts one committed durable envelope into a plugin PersistAfter event.
 func (e pluginPersistAfterEnqueuer) EnqueuePersistAfter(ctx context.Context, event channelappend.CommittedEnvelope) {
 	if e.worker == nil {
@@ -359,6 +366,12 @@ func (e pluginPersistAfterEnqueuer) EnqueuePersistAfter(ctx context.Context, eve
 		SyncOnce:          event.SyncOnce,
 		MessageScopedUIDs: scopedUIDs,
 	})
+}
+
+// ClonesOfflinePayload reports that pluginReceiveObserver either short-circuits
+// with zero active Receive plugins or clones event.Event.Payload in Worker.
+func (o pluginReceiveObserver) ClonesOfflinePayload() bool {
+	return true
 }
 
 // ObserveOfflineRecipient converts one offline recipient into a plugin Receive event.

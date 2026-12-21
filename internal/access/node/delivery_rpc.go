@@ -236,6 +236,12 @@ func (c *Client) PushBatch(ctx context.Context, nodeID uint64, cmd runtimedelive
 	}
 }
 
+// DoesNotRetainDeliveryPayload reports that Client synchronously serializes
+// OwnerPush payloads into transport request buffers before returning.
+func (c *Client) DoesNotRetainDeliveryPayload() bool {
+	return c != nil
+}
+
 // PushOwner forwards a canonical owner push through the lossless delivery wire
 // version selected for its content. It never downgrades an extended envelope.
 func (c *Client) PushOwner(ctx context.Context, cmd onlinedelivery.OwnerPush) (onlinedelivery.OwnerPushResult, error) {

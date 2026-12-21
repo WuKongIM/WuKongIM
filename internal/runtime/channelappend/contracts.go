@@ -15,6 +15,9 @@ type AuthorityTarget = contract.AuthorityTarget
 // SendCommand is an entry-agnostic SEND request.
 type SendCommand = contract.SendCommand
 
+// PayloadLease is an optional ref-counted lease attached to an immutable borrowed payload.
+type PayloadLease = contract.PayloadLease
+
 // Reason is the entry-agnostic result code for SEND.
 type Reason = contract.Reason
 
@@ -132,6 +135,30 @@ type OfflineRecipientObserver interface {
 // calling plan.Release() after every accepted RecipientDeliveryPlan completes.
 type ReleasingDeliveryEnqueuer interface {
 	ReleasesDeliveryPlans() bool
+}
+
+// PayloadLeaseAppender is an optional extension of Appender reporting that
+// AppendBatch / AppendBatchInto retains any non-nil Message.PayloadLease before
+// transferring payloads to asynchronous storage or replication and releases its
+// reference once all asynchronous consumers complete.
+type PayloadLeaseAppender interface {
+	SupportsPayloadLease() bool
+}
+
+// NonRetainingPersistAfterPayload is an optional extension of
+// PersistAfterEnqueuer reporting that EnqueuePersistAfter never retains
+// event.Payload after returning (either short-circuiting or cloning
+// synchronously).
+type NonRetainingPersistAfterPayload interface {
+	DoesNotRetainPersistAfterPayload() bool
+}
+
+// NonRetainingDeliveryPayloadEnqueuer is an optional extension of
+// OnlineDeliveryEnqueuer reporting that every accepted plan's Event.Payload is
+// no longer referenced once plan.Release() has been invoked.
+type NonRetainingDeliveryPayloadEnqueuer interface {
+	ReleasesDeliveryPlans() bool
+	ReleasesDeliveryPayloads() bool
 }
 
 // SubscriberPageRequest describes one channel subscriber page scan.

@@ -478,22 +478,37 @@ func preparePortsFromOptions(opts Options) preparePorts {
 }
 
 func appendPortsFromOptions(opts Options) appendPorts {
+	payloadLeaseAppender, _ := opts.Appender.(PayloadLeaseAppender)
 	return appendPorts{
-		commandChannels:   runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix},
-		appender:          opts.Appender,
-		idempotency:       opts.Idempotency,
-		observer:          opts.Observer,
-		clock:             opts.Clock,
-		agentGroupStates:  opts.AgentGroupStates,
-		agentGroupTail:    opts.AgentGroupTail,
-		systemUIDs:        opts.SystemUIDs,
-		systemDeviceID:    opts.SystemDeviceID,
-		agentLoopAlerts:   opts.AgentLoopAlerts,
-		agentGroupMetrics: opts.AgentGroupMetrics,
+		commandChannels:      runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix},
+		appender:             opts.Appender,
+		idempotency:          opts.Idempotency,
+		observer:             opts.Observer,
+		clock:                opts.Clock,
+		agentGroupStates:     opts.AgentGroupStates,
+		agentGroupTail:       opts.AgentGroupTail,
+		systemUIDs:           opts.SystemUIDs,
+		systemDeviceID:       opts.SystemDeviceID,
+		agentLoopAlerts:      opts.AgentLoopAlerts,
+		agentGroupMetrics:    opts.AgentGroupMetrics,
+		payloadLeaseAppender: payloadLeaseAppender,
 	}
 }
 
 func commitPortsFromOptions(opts Options) commitPorts {
+	supportsPayloadLease := true
+	if opts.PersistAfterEnqueuer != nil {
+		nr, ok := opts.PersistAfterEnqueuer.(NonRetainingPersistAfterPayload)
+		if !ok || !nr.DoesNotRetainPersistAfterPayload() {
+			supportsPayloadLease = false
+		}
+	}
+	if opts.OnlineDeliveryEnqueuer != nil {
+		nr, ok := opts.OnlineDeliveryEnqueuer.(NonRetainingDeliveryPayloadEnqueuer)
+		if !ok || !nr.ReleasesDeliveryPlans() || !nr.ReleasesDeliveryPayloads() {
+			supportsPayloadLease = false
+		}
+	}
 	return commitPorts{
 		commandChannels:            runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix},
 		subscribers:                opts.Subscribers,
@@ -506,6 +521,7 @@ func commitPortsFromOptions(opts Options) commitPorts {
 		agentGroupStates:           opts.AgentGroupStates,
 		systemUIDs:                 opts.SystemUIDs,
 		agentGroupMetrics:          opts.AgentGroupMetrics,
+		supportsPayloadLease:       supportsPayloadLease,
 	}
 }
 

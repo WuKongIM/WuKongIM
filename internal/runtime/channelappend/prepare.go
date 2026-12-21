@@ -94,7 +94,11 @@ func prepareBatchInto(preparedDst []preparedSend, runtimeCtx context.Context, it
 			if results == nil {
 				results = make([]SendBatchItemResult, len(items))
 			}
-			results[i] = SendBatchItemResult{Result: next.result, Err: next.err}
+			results[i] = SendBatchItemResult{
+				Result:             next.result,
+				Err:                next.err,
+				PayloadNotRetained: item.Command.PayloadLease != nil,
+			}
 			if next.canonicalResult {
 				canonicalResults = append(canonicalResults, canonicalTerminalResult{
 					index:   i,

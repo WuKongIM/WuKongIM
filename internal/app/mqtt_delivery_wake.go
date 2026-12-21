@@ -14,6 +14,12 @@ import (
 // The source key matches cursor discovery; no payload or send proof is retained.
 type mqttPostCommitWake struct{ notify func(string) }
 
+// DoesNotRetainPersistAfterPayload reports that mqttPostCommitWake reads only
+// ChannelType and ChannelID and never retains event.Payload.
+func (e mqttPostCommitWake) DoesNotRetainPersistAfterPayload() bool {
+	return true
+}
+
 func (e mqttPostCommitWake) EnqueuePersistAfter(_ context.Context, event channelappend.CommittedEnvelope) {
 	if e.notify != nil && event.MessageSeq != 0 && event.ChannelID != "" {
 		e.notify(strconv.Itoa(int(event.ChannelType)) + ":" + event.ChannelID)

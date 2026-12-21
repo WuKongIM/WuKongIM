@@ -340,6 +340,7 @@ func (n *Node) rebuildDefaultChannelRuntimeForRestore() error {
 		}
 		closeErr = errors.Join(closeErr, n.channels.Close())
 		n.channels = nil
+		n.updateChannelsPayloadLease(nil)
 	}
 	if n.defaultChannelReplication != nil {
 		closeErr = errors.Join(closeErr, n.defaultChannelReplication.Close(context.Background()))
