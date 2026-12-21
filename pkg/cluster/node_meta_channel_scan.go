@@ -83,6 +83,10 @@ func (n *Node) loadChannelMetadataMergeItem(ctx context.Context, hashSlot uint16
 }
 
 func hashSlotsOfPhysicalSlot(table control.HashSlotTable, slotID uint32) []uint16 {
+	return hashSlotsOfPhysicalSlotInto(table, slotID, nil)
+}
+
+func hashSlotsOfPhysicalSlotInto(table control.HashSlotTable, slotID uint32, dst []uint16) []uint16 {
 	total := 0
 	for _, item := range table.Ranges {
 		if item.SlotID != slotID || item.To < item.From {
@@ -90,7 +94,12 @@ func hashSlotsOfPhysicalSlot(table control.HashSlotTable, slotID uint32) []uint1
 		}
 		total += int(item.To) - int(item.From) + 1
 	}
-	hashSlots := make([]uint16, 0, total)
+	var hashSlots []uint16
+	if cap(dst) >= total {
+		hashSlots = dst[:0]
+	} else {
+		hashSlots = make([]uint16, 0, total)
+	}
 	for _, item := range table.Ranges {
 		if item.SlotID != slotID {
 			continue

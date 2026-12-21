@@ -269,6 +269,13 @@ type AtomicSnapshotAppliedStorage interface {
 	SaveSnapshotWithApplied(ctx context.Context, snapshot raftpb.Snapshot, appliedIndex uint64) error
 }
 
+// NonRetainingSnapshotStorage marks durable Storage implementations that
+// synchronously persist snapshot payload bytes and never retain references
+// to Snapshot.Data after Save or SaveSnapshotWithApplied returns.
+type NonRetainingSnapshotStorage interface {
+	DoesNotRetainSnapshotData() bool
+}
+
 type BootstrapState struct {
 	HardState raftpb.HardState
 	ConfState raftpb.ConfState
@@ -347,6 +354,13 @@ type PrefixSnapshotStateMachine interface {
 type PinnedSnapshot interface {
 	MaterializeWithPrefix(ctx context.Context, prefixLen int) (Snapshot, error)
 	Close() error
+}
+
+// ReusablePinnedSnapshot is an optional extension of PinnedSnapshot that
+// writes the prefixed snapshot payload into caller-supplied dst[:0]
+// (growing if necessary) and returns a caller-owned Snapshot.Data slice.
+type ReusablePinnedSnapshot interface {
+	MaterializeWithPrefixInto(ctx context.Context, prefixLen int, dst []byte) (Snapshot, error)
 }
 
 // PinnedSnapshotStateMachine optionally separates fast point-in-time snapshot

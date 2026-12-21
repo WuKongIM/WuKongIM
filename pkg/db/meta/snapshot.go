@@ -131,6 +131,14 @@ func (db *MetaDB) PinHashSlotSnapshot(ctx context.Context, hashSlots []uint16) (
 // Stats.Bytes reports len(Data)-prefixLen so callers can stamp an outer header
 // in-place without copying the full snapshot payload a second time.
 func (p *PinnedHashSlotSnapshot) ExportWithPrefix(ctx context.Context, prefixLen int) (SlotSnapshot, error) {
+	return p.ExportWithPrefixInto(ctx, prefixLen, nil)
+}
+
+// ExportWithPrefixInto materializes all row, index, and system data from the
+// pinned view into caller-supplied dst when cap(dst) is sufficient (zeroing
+// Data[0:prefixLen] before writing the WKDB header and payload). When dst is
+// nil or too small, a fresh slice is allocated.
+func (p *PinnedHashSlotSnapshot) ExportWithPrefixInto(ctx context.Context, prefixLen int, dst []byte) (SlotSnapshot, error) {
 	if prefixLen < 0 {
 		return SlotSnapshot{}, dberrors.ErrInvalidArgument
 	}
@@ -140,7 +148,7 @@ func (p *PinnedHashSlotSnapshot) ExportWithPrefix(ctx context.Context, prefixLen
 	if err := contextErr(ctx); err != nil {
 		return SlotSnapshot{}, err
 	}
-	return p.db.exportHashSlotSnapshot(ctx, p.view, p.hashSlots, prefixLen)
+	return p.db.exportHashSlotSnapshotInto(ctx, p.view, p.hashSlots, prefixLen, dst)
 }
 
 // Close releases the underlying pinned engine snapshot. It is idempotent.
@@ -168,6 +176,13 @@ func (db *MetaDB) ExportHashSlotSnapshot(ctx context.Context, hashSlots []uint16
 // Stats.Bytes reports len(Data)-prefixLen so callers can stamp an outer header
 // in-place without copying the full snapshot payload a second time.
 func (db *MetaDB) ExportHashSlotSnapshotWithPrefix(ctx context.Context, hashSlots []uint16, prefixLen int) (SlotSnapshot, error) {
+	return db.ExportHashSlotSnapshotWithPrefixInto(ctx, hashSlots, prefixLen, nil)
+}
+
+// ExportHashSlotSnapshotWithPrefixInto exports all row, index, and system data
+// for hashSlots into caller-supplied dst when cap(dst) is sufficient, reserving
+// prefixLen zeroed leading bytes in Data[0:prefixLen].
+func (db *MetaDB) ExportHashSlotSnapshotWithPrefixInto(ctx context.Context, hashSlots []uint16, prefixLen int, dst []byte) (SlotSnapshot, error) {
 	if prefixLen < 0 {
 		return SlotSnapshot{}, dberrors.ErrInvalidArgument
 	}
@@ -180,10 +195,10 @@ func (db *MetaDB) ExportHashSlotSnapshotWithPrefix(ctx context.Context, hashSlot
 	}
 	unlock := db.lockHashSlots(normalized)
 	defer unlock()
-	return db.exportHashSlotSnapshot(ctx, nil, normalized, prefixLen)
+	return db.exportHashSlotSnapshotInto(ctx, nil, normalized, prefixLen, dst)
 }
 
-func (db *MetaDB) exportHashSlotSnapshot(ctx context.Context, view *engine.Snapshot, normalized []HashSlot, prefixLen int) (SlotSnapshot, error) {
+func (db *MetaDB) exportHashSlotSnapshotInto(ctx context.Context, view *engine.Snapshot, normalized []HashSlot, prefixLen int, dst []byte) (SlotSnapshot, error) {
 	hasColdHints := false
 	for _, hashSlot := range normalized {
 		if int(hashSlot) >= len(db.slotSnapshotSizeHints) || db.slotSnapshotSizeHints[hashSlot].Load() <= 0 {
@@ -191,8 +206,8 @@ func (db *MetaDB) exportHashSlotSnapshot(ctx context.Context, view *engine.Snaps
 			break
 		}
 	}
-	prealloc := db.estimateSlotSnapshotPayloadCap(normalized) + prefixLen
-	data, countPos := beginSlotSnapshotPayloadWithPrefixAndCap(normalized, prefixLen, prealloc)
+	reuseCap, freshCap := db.estimateSlotSnapshotPayloadCaps(normalized)
+	data, countPos := beginSlotSnapshotPayloadWithPrefixInto(normalized, prefixLen, reuseCap+prefixLen, freshCap+prefixLen, dst)
 	entryCount := 0
 	refinedColdCap := false
 	nonEmptySlots := int64(0)
@@ -300,6 +315,14 @@ func (db *MetaDB) recordSlotSnapshotAvgBytes(slotBytes int64) {
 }
 
 func (db *MetaDB) estimateSlotSnapshotPayloadCap(hashSlots []HashSlot) int {
+	_, fresh := db.estimateSlotSnapshotPayloadCaps(hashSlots)
+	return fresh
+}
+
+// estimateSlotSnapshotPayloadCaps returns both the unpadded hinted capacity
+// required to reuse a caller-supplied dst buffer and the +25% headroom capacity
+// used when allocating a fresh snapshot buffer.
+func (db *MetaDB) estimateSlotSnapshotPayloadCaps(hashSlots []HashSlot) (reuseCap, freshCap int) {
 	headerAndTrailer := 4 + 2 + 2 + len(hashSlots)*2 + 8 + 4
 	fallbackAvg := db.slotSnapshotAvgBytes.Load()
 	if fallbackAvg <= 0 {
@@ -316,19 +339,24 @@ func (db *MetaDB) estimateSlotSnapshotPayloadCap(hashSlots []HashSlot) int {
 		}
 		hinted += n
 		if hinted >= maxSlotSnapshotPreallocBytes {
-			return maxSlotSnapshotPreallocBytes
+			return maxSlotSnapshotPreallocBytes, maxSlotSnapshotPreallocBytes
 		}
 	}
 	if hinted <= 0 {
-		return max(32, headerAndTrailer)
+		base := max(32, headerAndTrailer)
+		return base, base
 	}
-	// Add 25% headroom (+64 B) so growing metadata Slots avoid multi-MiB slice
-	// doublings between compactions while staying strictly capped.
-	total := int64(headerAndTrailer) + hinted + (hinted >> 2) + 64
-	if total > maxSlotSnapshotPreallocBytes {
-		return maxSlotSnapshotPreallocBytes
+	reuseTotal := int64(headerAndTrailer) + hinted + 64
+	if reuseTotal > maxSlotSnapshotPreallocBytes {
+		reuseTotal = maxSlotSnapshotPreallocBytes
 	}
-	return int(total)
+	// Add 25% headroom (+64 B) for fresh allocations so growing metadata Slots
+	// avoid multi-MiB slice doublings between compactions while staying capped.
+	freshTotal := reuseTotal + (hinted >> 2)
+	if freshTotal > maxSlotSnapshotPreallocBytes {
+		freshTotal = maxSlotSnapshotPreallocBytes
+	}
+	return int(reuseTotal), int(freshTotal)
 }
 
 // OpenHashSlotSnapshot opens the existing portable snapshot format from a pinned, streaming read view.
@@ -803,11 +831,24 @@ func beginSlotSnapshotPayloadWithCap(hashSlots []HashSlot, prealloc int) ([]byte
 }
 
 func beginSlotSnapshotPayloadWithPrefixAndCap(hashSlots []HashSlot, prefixLen int, prealloc int) ([]byte, int) {
+	return beginSlotSnapshotPayloadWithPrefixInto(hashSlots, prefixLen, prealloc, prealloc, nil)
+}
+
+func beginSlotSnapshotPayloadWithPrefixInto(hashSlots []HashSlot, prefixLen int, reuseMinCap int, freshPrealloc int, dst []byte) ([]byte, int) {
 	minCap := prefixLen + 4 + 2 + 2 + len(hashSlots)*2 + 8 + 4
-	if prealloc < minCap {
-		prealloc = minCap
+	if reuseMinCap < minCap {
+		reuseMinCap = minCap
 	}
-	data := make([]byte, prefixLen, prealloc)
+	if freshPrealloc < minCap {
+		freshPrealloc = minCap
+	}
+	var data []byte
+	if cap(dst) >= reuseMinCap {
+		data = dst[:prefixLen]
+		clear(data)
+	} else {
+		data = make([]byte, prefixLen, freshPrealloc)
+	}
 	data = append(data, slotSnapshotMagic[:]...)
 	data = binary.BigEndian.AppendUint16(data, slotSnapshotVersion)
 	data = binary.BigEndian.AppendUint16(data, uint16(len(hashSlots)))

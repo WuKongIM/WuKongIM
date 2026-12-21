@@ -194,6 +194,15 @@ func (db *DB) ExportHashSlotSnapshotWithPrefix(ctx context.Context, hashSlots []
 	return db.meta.ExportHashSlotSnapshotWithPrefix(ctx, hashSlots, prefixLen)
 }
 
+// ExportHashSlotSnapshotWithPrefixInto exports selected hash slots into dst
+// when cap(dst) is sufficient, reserving prefixLen zeroed leading bytes.
+func (db *DB) ExportHashSlotSnapshotWithPrefixInto(ctx context.Context, hashSlots []uint16, prefixLen int, dst []byte) (SlotSnapshot, error) {
+	if db == nil || db.meta == nil {
+		return SlotSnapshot{}, dberrors.ErrClosed
+	}
+	return db.meta.ExportHashSlotSnapshotWithPrefixInto(ctx, hashSlots, prefixLen, dst)
+}
+
 // OpenHashSlotSnapshot opens a pinned streaming snapshot for selected hash slots.
 func (db *DB) OpenHashSlotSnapshot(ctx context.Context, hashSlots []uint16) (io.ReadCloser, error) {
 	if db == nil || db.meta == nil {

@@ -126,6 +126,7 @@ type Conn struct {
 	budgetTimersClosed bool
 	budgetTimerPool    []*connBudgetTimer
 	budgetCtxPool      []*budgetedInboundContext
+	queueCtxPool       []*inboundQueueContext
 	// pendingObservationMu orders absolute pending-RPC snapshots after concurrent
 	// pending-table mutations so downstream revision-aware gauges cannot regress.
 	pendingObservationMu sync.Mutex

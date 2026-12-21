@@ -1096,6 +1096,33 @@ func (m goroutineConstMetric) Write(out *dto.Metric) error {
 	return nil
 }
 
+// goroutineFrozenMetric is one pointer-backed prometheus.Metric element inside
+// a single contiguous per-scrape slab so Collect avoids per-metric interface
+// boxing and Write avoids per-metric dto.Counter/dto.Gauge/float64 allocations.
+type goroutineFrozenMetric struct {
+	desc    *prometheus.Desc
+	labels  []*dto.LabelPair
+	valType prometheus.ValueType
+	value   float64
+	counter dto.Counter
+	gauge   dto.Gauge
+}
+
+func (m *goroutineFrozenMetric) Desc() *prometheus.Desc { return m.desc }
+
+func (m *goroutineFrozenMetric) Write(out *dto.Metric) error {
+	out.Label = m.labels
+	switch m.valType {
+	case prometheus.CounterValue:
+		m.counter.Value = &m.value
+		out.Counter = &m.counter
+	case prometheus.GaugeValue:
+		m.gauge.Value = &m.value
+		out.Gauge = &m.gauge
+	}
+	return nil
+}
+
 // Collect implements prometheus.Collector using one scrape-time snapshot.
 func (r *Registry) Collect(ch chan<- prometheus.Metric) {
 	r.collectWithDescriptors(ch, r.descriptors, nil)
@@ -1103,6 +1130,30 @@ func (r *Registry) Collect(ch chan<- prometheus.Metric) {
 
 func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metricDescriptors, taskLabels map[TaskID][]*dto.LabelPair) {
 	snapshot := r.Snapshot()
+	totalMetrics := 0
+	for _, module := range snapshot.Modules {
+		for _, task := range module.Tasks {
+			totalMetrics += 3
+			if task.Kind == TaskKindPool {
+				totalMetrics += 5
+			}
+		}
+	}
+	if totalMetrics == 0 {
+		return
+	}
+	slab := make([]goroutineFrozenMetric, totalMetrics)
+	idx := 0
+	emit := func(d *prometheus.Desc, labels []*dto.LabelPair, vt prometheus.ValueType, val float64) {
+		slab[idx] = goroutineFrozenMetric{
+			desc:    d,
+			labels:  labels,
+			valType: vt,
+			value:   val,
+		}
+		ch <- &slab[idx]
+		idx++
+	}
 	for _, module := range snapshot.Modules {
 		for _, task := range module.Tasks {
 			var labels []*dto.LabelPair
@@ -1114,17 +1165,17 @@ func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metr
 			if labels == nil {
 				labels = prometheus.MakeLabelPairs(desc.active, []string{string(module.Module), task.Name, string(task.Kind)})
 			}
-			ch <- goroutineConstMetric{desc: desc.active, labels: labels, valType: prometheus.GaugeValue, value: float64(task.Active)}
-			ch <- goroutineConstMetric{desc: desc.started, labels: labels, valType: prometheus.CounterValue, value: float64(task.TotalStarted)}
-			ch <- goroutineConstMetric{desc: desc.panics, labels: labels, valType: prometheus.CounterValue, value: float64(task.PanicCount)}
+			emit(desc.active, labels, prometheus.GaugeValue, float64(task.Active))
+			emit(desc.started, labels, prometheus.CounterValue, float64(task.TotalStarted))
+			emit(desc.panics, labels, prometheus.CounterValue, float64(task.PanicCount))
 			if task.Kind != TaskKindPool {
 				continue
 			}
-			ch <- goroutineConstMetric{desc: desc.poolBusy, labels: labels, valType: prometheus.GaugeValue, value: float64(task.BusyTasks)}
-			ch <- goroutineConstMetric{desc: desc.poolCapacity, labels: labels, valType: prometheus.GaugeValue, value: float64(task.PoolCapacity)}
-			ch <- goroutineConstMetric{desc: desc.poolQueueCap, labels: labels, valType: prometheus.GaugeValue, value: float64(task.QueueCapacity)}
-			ch <- goroutineConstMetric{desc: desc.poolQueue, labels: labels, valType: prometheus.GaugeValue, value: float64(task.QueueDepth)}
-			ch <- goroutineConstMetric{desc: desc.poolRejected, labels: labels, valType: prometheus.CounterValue, value: float64(task.RejectedTotal)}
+			emit(desc.poolBusy, labels, prometheus.GaugeValue, float64(task.BusyTasks))
+			emit(desc.poolCapacity, labels, prometheus.GaugeValue, float64(task.PoolCapacity))
+			emit(desc.poolQueueCap, labels, prometheus.GaugeValue, float64(task.QueueCapacity))
+			emit(desc.poolQueue, labels, prometheus.GaugeValue, float64(task.QueueDepth))
+			emit(desc.poolRejected, labels, prometheus.CounterValue, float64(task.RejectedTotal))
 		}
 	}
 }

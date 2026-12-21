@@ -50,6 +50,7 @@ func (r *Runtime) Close() error {
 		}
 	}
 	r.compactionWG.Wait()
+	r.drainCompactionSnapshotBufs()
 	if r.apply != nil {
 		r.apply.close()
 	}

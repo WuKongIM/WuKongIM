@@ -838,11 +838,17 @@ type pinnedMetaSnapshot struct {
 	pinned *metadb.PinnedHashSlotSnapshot
 }
 
+var _ multiraft.ReusablePinnedSnapshot = (*pinnedMetaSnapshot)(nil)
+
 func (p *pinnedMetaSnapshot) MaterializeWithPrefix(ctx context.Context, prefixLen int) (multiraft.Snapshot, error) {
+	return p.MaterializeWithPrefixInto(ctx, prefixLen, nil)
+}
+
+func (p *pinnedMetaSnapshot) MaterializeWithPrefixInto(ctx context.Context, prefixLen int, dst []byte) (multiraft.Snapshot, error) {
 	if p == nil || p.pinned == nil {
 		return multiraft.Snapshot{}, metadb.ErrInvalidArgument
 	}
-	snap, err := p.pinned.ExportWithPrefix(ctx, prefixLen)
+	snap, err := p.pinned.ExportWithPrefixInto(ctx, prefixLen, dst)
 	if err != nil {
 		return multiraft.Snapshot{}, err
 	}

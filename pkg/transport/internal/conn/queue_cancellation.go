@@ -61,10 +61,18 @@ func (bt *connBudgetTimer) fire() {
 
 // inboundQueueContext implements context.Context directly for unbudgeted inbound
 // requests without eagerly allocating a child cancelCtx or Done channel.
-// The owner is never pooled.
+// Standard Finish() never recycles the context so direct callers retaining ctx
+// stay memory-safe; FinishReusable() recycles into the Conn-scoped free list
+// only when no external cancel, Done() observation, escaping callback closure,
+// or pending watcher raced with completion.
 type inboundQueueContext struct {
 	conn *Conn
 	id   uint64
+
+	// externalClaimed is guarded by conn.inboundMu and latched by CancelInbound
+	// before unlocking so FinishReusable never recycles a concurrently canceled
+	// context whose doCancel() may still be in flight.
+	externalClaimed bool
 
 	canceled atomic.Bool
 	// mu arbitrates lazy stdCtx creation and detaching queue/exec callbacks
@@ -75,6 +83,7 @@ type inboundQueueContext struct {
 	queueCancel        func()
 	queueWatcher       rpc.QueueCancelWatcher
 	watchInstalled     bool
+	watchClosureIssued bool
 	execWatcher        rpc.ExecCancelWatcher
 	execWatchInstalled bool
 }
@@ -180,6 +189,7 @@ func (r *inboundQueueContext) DetachExecWatcher() bool {
 // A successful stop prevents invocation; false does not wait for its completion.
 func (r *inboundQueueContext) WatchQueueCancellation(f func()) func() bool {
 	r.mu.Lock()
+	r.watchClosureIssued = true
 	if r.watchInstalled {
 		r.mu.Unlock()
 		return context.AfterFunc(r.standardContext(), f)
@@ -196,6 +206,7 @@ func (r *inboundQueueContext) WatchQueueCancellation(f func()) func() bool {
 }
 
 // Finish removes this request from the connection's tracking table and cancels it.
+// It never recycles the context itself so callers retaining ctx stay safe.
 func (r *inboundQueueContext) Finish() {
 	c := r.conn
 	c.inboundMu.Lock()
@@ -206,16 +217,47 @@ func (r *inboundQueueContext) Finish() {
 	r.cancel()
 }
 
+// FinishReusable removes this request from the connection's tracking table and
+// returns the inboundQueueContext to the Conn-scoped free list when no external
+// cancel, Done() observation, escaping callback closure, or pending watcher
+// raced with completion.
+func (r *inboundQueueContext) FinishReusable() {
+	safeRecycle := r.cancelInternal()
+	c := r.conn
+	c.inboundMu.Lock()
+	if cur, ok := c.inboundRequests[r.id]; ok && cur.owner == r {
+		delete(c.inboundRequests, r.id)
+	}
+	if safeRecycle && !r.externalClaimed && !c.budgetTimersClosed && c.ctx.Err() == nil && len(c.queueCtxPool) < maxConnBudgetCtxPool {
+		r.id = 0
+		r.externalClaimed = false
+		r.watchInstalled = false
+		r.watchClosureIssued = false
+		r.execWatchInstalled = false
+		r.canceled.Store(false)
+		c.queueCtxPool = append(c.queueCtxPool, r)
+	}
+	c.inboundMu.Unlock()
+}
+
 // cancel is used by explicit cancel frames, connection close and request finish.
 // Close cancels the parent first; the table walk still invokes this method so
 // listeners installed before parent cancellation cannot be left behind.
 func (r *inboundQueueContext) cancel() {
-	r.canceled.Store(true)
+	_ = r.cancelInternal()
+}
+
+func (r *inboundQueueContext) cancelInternal() bool {
+	if !r.canceled.CompareAndSwap(false, true) {
+		return false
+	}
 	r.mu.Lock()
+	stdCtx := r.stdCtx
 	stdCancel := r.stdCancel
 	f := r.queueCancel
 	w := r.queueWatcher
 	ew := r.execWatcher
+	watchClosureIssued := r.watchClosureIssued
 	r.queueCancel = nil
 	r.queueWatcher = nil
 	r.execWatcher = nil
@@ -232,6 +274,7 @@ func (r *inboundQueueContext) cancel() {
 	if w != nil {
 		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskTransportRPCService, w.OnQueueContextCanceled)
 	}
+	return stdCtx == nil && stdCancel == nil && f == nil && w == nil && ew == nil && !watchClosureIssued
 }
 
 const (
@@ -490,6 +533,7 @@ var (
 	_ rpc.QueueCancellationOwner  = (*inboundQueueContext)(nil)
 	_ rpc.ExecCancellationOwner   = (*inboundQueueContext)(nil)
 	_ rpc.RequestFinisher         = (*inboundQueueContext)(nil)
+	_ rpc.ReusableRequestFinisher = (*inboundQueueContext)(nil)
 	_ rpc.QueueCancellationOwner  = (*budgetedInboundContext)(nil)
 	_ rpc.ExecCancellationOwner   = (*budgetedInboundContext)(nil)
 	_ rpc.RequestFinisher         = (*budgetedInboundContext)(nil)

@@ -18,6 +18,14 @@ type pebbleStore struct {
 
 var _ multiraft.ExternalSnapshotStorage = (*pebbleStore)(nil)
 var _ multiraft.AtomicSnapshotAppliedStorage = (*pebbleStore)(nil)
+var _ multiraft.NonRetainingSnapshotStorage = (*pebbleStore)(nil)
+
+// DoesNotRetainSnapshotData reports true because pebbleStore synchronously
+// writes snapshot payload chunks to disk and strips Snapshot.Data via
+// withoutSnapshotData before publishing or returning.
+func (s *pebbleStore) DoesNotRetainSnapshotData() bool {
+	return true
+}
 
 // snapshotSavePlan describes the metadata and external IO needed for a snapshot save.
 type snapshotSavePlan struct {

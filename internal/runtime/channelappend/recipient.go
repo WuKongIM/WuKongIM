@@ -16,11 +16,33 @@ const (
 	maxPooledPlanRecipients      = 1024
 	maxLargePooledPlanRecipients = 16384
 	largePlanBackingSlots        = 8
-	mediumPlanBackingSlots       = 32
+	mediumPlanBackingSlots       = 64
 	smallPlanBackingSlots        = 64
 	maxPooledPlanTargets         = 512
 	maxPooledPlanExtraTokens     = 32
+	minPooledPlanRecipientCap    = 32
+	minPooledPlanTargetCap       = 16
 )
+
+// planBackingAllocCap rounds need up to the next power of two >= minCap,
+// clamped to maxCap so pooled backing slices avoid staircase reallocations
+// across mixed group sizes without exceeding recycle() retention caps.
+func planBackingAllocCap(need, minCap, maxCap int) int {
+	if need > maxCap {
+		return need
+	}
+	c := minCap
+	if c < 1 {
+		c = 1
+	}
+	for c < need && c < maxCap {
+		c <<= 1
+	}
+	if c > maxCap {
+		c = maxCap
+	}
+	return c
+}
 
 func isReleasingDeliveryEnqueuer(enqueuer OnlineDeliveryEnqueuer) bool {
 	rel, ok := enqueuer.(ReleasingDeliveryEnqueuer)
@@ -209,8 +231,13 @@ func acquireRecipientPlanBacking(recipientCount int) *recipientPlanBacking {
 	b.inlineTokenCount = 0
 	b.extraTokenCount = 0
 	b.refs.Store(0)
+	maxRecCap := maxPooledPlanRecipients
+	if b.largeTier {
+		maxRecCap = maxLargePooledPlanRecipients
+	}
 	if cap(b.recipients) < recipientCount {
-		b.recipients = make([]Recipient, recipientCount)
+		allocCap := planBackingAllocCap(recipientCount, minPooledPlanRecipientCap, maxRecCap)
+		b.recipients = make([]Recipient, recipientCount, allocCap)
 	} else {
 		b.recipients = b.recipients[:recipientCount]
 	}
@@ -219,7 +246,8 @@ func acquireRecipientPlanBacking(recipientCount int) *recipientPlanBacking {
 
 func (b *recipientPlanBacking) ensureTargetsCap(targetCount int) []onlinedelivery.RecipientTargetBatch {
 	if cap(b.targets) < targetCount {
-		b.targets = make([]onlinedelivery.RecipientTargetBatch, 0, targetCount)
+		allocCap := planBackingAllocCap(targetCount, minPooledPlanTargetCap, maxPooledPlanTargets)
+		b.targets = make([]onlinedelivery.RecipientTargetBatch, 0, allocCap)
 	} else {
 		b.targets = b.targets[:0]
 	}

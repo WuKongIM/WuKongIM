@@ -837,30 +837,81 @@ func (g *slot) startAsyncPinnedCompaction(pinnedSM PinnedSnapshotStateMachine, a
 			checkpointState:    checkpointState,
 		}
 
-		stateSnap, runErr := pinned.MaterializeWithPrefix(bgCtx, slotSnapshotDataHeaderSize)
-		// Release the pinned engine view immediately after materialization so
-		// Pebble compactions and CloseSlot/ReloadSlot fences never wait past IO.
-		closePinned()
-		if runErr == nil {
-			snapshotData := stampSlotSnapshotDataHeader(stateSnap.Data, configAppliedIndex)
-			snap := raftpb.Snapshot{
-				Data:     snapshotData,
-				Metadata: res.snapMeta,
+		reusablePinned, rpOk := pinned.(ReusablePinnedSnapshot)
+		nr, nrOk := g.storage.(NonRetainingSnapshotStorage)
+		useReusableBuf := r != nil && rpOk && nrOk && nr.DoesNotRetainSnapshotData()
+		var (
+			stateSnap Snapshot
+			runErr    error
+		)
+		if useReusableBuf {
+			buf := r.acquireCompactionSnapshotBuf()
+			recycleBuf := buf
+			// Registered AFTER the outer releaseAutoCompaction/compactionWG.Done
+			// defer so LIFO returns recycleBuf to the Runtime pool BEFORE the
+			// next Slot compaction starts or Runtime.Close() finishes waiting.
+			defer func() {
+				r.releaseCompactionSnapshotBuf(recycleBuf)
+			}()
+			stateSnap, runErr = reusablePinned.MaterializeWithPrefixInto(bgCtx, slotSnapshotDataHeaderSize, buf)
+			if runErr == nil && cap(stateSnap.Data) > 0 {
+				recycleBuf = stateSnap.Data
 			}
-			if hasCheckpoint {
-				res.snapshotDigest = sha256.Sum256(snap.Data)
-			}
-			acquired, acqErr := g.acquireSave(bgCtx, nil)
-			if acqErr != nil {
-				runErr = acqErr
-			} else {
-				if acquired {
-					defer g.releaseSave()
+			// Release the pinned engine view immediately after materialization so
+			// Pebble compactions and CloseSlot/ReloadSlot fences never wait past IO.
+			closePinned()
+			if runErr == nil {
+				snapshotData := stampSlotSnapshotDataHeader(stateSnap.Data, configAppliedIndex)
+				if cap(snapshotData) > 0 {
+					recycleBuf = snapshotData
 				}
-				if bgCtx.Err() != nil {
-					runErr = bgCtx.Err()
+				snap := raftpb.Snapshot{
+					Data:     snapshotData,
+					Metadata: res.snapMeta,
+				}
+				if hasCheckpoint {
+					res.snapshotDigest = sha256.Sum256(snap.Data)
+				}
+				acquired, acqErr := g.acquireSave(bgCtx, nil)
+				if acqErr != nil {
+					runErr = acqErr
 				} else {
-					runErr = g.persistCompactionSnapshot(bgCtx, snap, applied, false)
+					if acquired {
+						defer g.releaseSave()
+					}
+					if bgCtx.Err() != nil {
+						runErr = bgCtx.Err()
+					} else {
+						runErr = g.persistCompactionSnapshot(bgCtx, snap, applied, false)
+					}
+				}
+			}
+		} else {
+			stateSnap, runErr = pinned.MaterializeWithPrefix(bgCtx, slotSnapshotDataHeaderSize)
+			// Release the pinned engine view immediately after materialization so
+			// Pebble compactions and CloseSlot/ReloadSlot fences never wait past IO.
+			closePinned()
+			if runErr == nil {
+				snapshotData := stampSlotSnapshotDataHeader(stateSnap.Data, configAppliedIndex)
+				snap := raftpb.Snapshot{
+					Data:     snapshotData,
+					Metadata: res.snapMeta,
+				}
+				if hasCheckpoint {
+					res.snapshotDigest = sha256.Sum256(snap.Data)
+				}
+				acquired, acqErr := g.acquireSave(bgCtx, nil)
+				if acqErr != nil {
+					runErr = acqErr
+				} else {
+					if acquired {
+						defer g.releaseSave()
+					}
+					if bgCtx.Err() != nil {
+						runErr = bgCtx.Err()
+					} else {
+						runErr = g.persistCompactionSnapshot(bgCtx, snap, applied, false)
+					}
 				}
 			}
 		}
@@ -886,4 +937,47 @@ func (g *slot) startAsyncPinnedCompaction(pinnedSM PinnedSnapshotStateMachine, a
 			r.scheduler.enqueue(g.id)
 		}
 	})
+}
+
+const (
+	maxCompactionSnapshotBufPool = 2
+	maxCompactionSnapshotBufCap  = 16 << 20
+)
+
+func (r *Runtime) acquireCompactionSnapshotBuf() []byte {
+	if r == nil {
+		return nil
+	}
+	r.compactionSnapBufMu.Lock()
+	n := len(r.compactionSnapBufs)
+	if n == 0 {
+		r.compactionSnapBufMu.Unlock()
+		return nil
+	}
+	buf := r.compactionSnapBufs[n-1]
+	r.compactionSnapBufs[n-1] = nil
+	r.compactionSnapBufs = r.compactionSnapBufs[:n-1]
+	r.compactionSnapBufMu.Unlock()
+	return buf[:0]
+}
+
+func (r *Runtime) releaseCompactionSnapshotBuf(buf []byte) {
+	if r == nil || cap(buf) == 0 || cap(buf) > maxCompactionSnapshotBufCap {
+		return
+	}
+	r.compactionSnapBufMu.Lock()
+	if len(r.compactionSnapBufs) < maxCompactionSnapshotBufPool {
+		r.compactionSnapBufs = append(r.compactionSnapBufs, buf[:0])
+	}
+	r.compactionSnapBufMu.Unlock()
+}
+
+func (r *Runtime) drainCompactionSnapshotBufs() {
+	if r == nil {
+		return
+	}
+	r.compactionSnapBufMu.Lock()
+	clear(r.compactionSnapBufs)
+	r.compactionSnapBufs = nil
+	r.compactionSnapBufMu.Unlock()
 }
