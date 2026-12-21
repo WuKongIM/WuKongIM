@@ -242,6 +242,10 @@ type SendBatchItemResult struct {
 	Result SendResult
 	// Err is a context or infrastructure error.
 	Err error
+	// PayloadNotRetained reports that this node proved Command.Payload was not
+	// retained locally (e.g. forwarded remotely or rejected before local
+	// authority). Default is false (fail-safe).
+	PayloadNotRetained bool
 }
 
 // Submitter accepts channel append commands and returns item-aligned results.

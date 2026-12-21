@@ -1595,7 +1595,11 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		var stagedCommands map[quorumlog.CommandID]durableProposalRecord
 		var stagedLast map[uint64]durableProposalRecord
 		var stagedEntries map[uint64]quorumlog.EntryIdentity
-		if len(groupPairs) > 1 {
+		// Small multi-item same-channel spans (<= smallAppendSpanMapThreshold)
+		// scan combined.proposals / combined.entries linearly with zero map
+		// bucket or indirect value-box allocations; larger spans use pooled maps.
+		useStagedMaps := len(groupPairs) > smallAppendSpanMapThreshold
+		if useStagedMaps {
 			if scratch.stagedCommands == nil {
 				scratch.stagedCommands = make(map[quorumlog.CommandID]durableProposalRecord, max(len(groupPairs), 4))
 			} else {
@@ -1671,11 +1675,11 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 					prepareErr = &exactAppendGapError{needFrom: virtualLEO + 1}
 				case virtualLEO > physicalLEO && item.ExpectedBaseOffset >= physicalLEO && item.ExpectedBaseOffset < virtualLEO:
 					prepared, prepareErr = item.Store.prepareStagedExactReplayLocked(
-						ctx, item, virtualLEO, stagedCommands, stagedLast, stagedEntries,
+						ctx, item, virtualLEO, stagedCommands, stagedLast, stagedEntries, combined.proposals, combined.entries,
 					)
 				case item.ExpectedBaseOffset > physicalLEO:
 					prepared, prepareErr = item.Store.prepareAdjacentExactAppendLocked(
-						ctx, item, previousStaged, mode, &seen, stagedCommands, stagedLast, stagedEntries,
+						ctx, item, previousStaged, mode, &seen, stagedCommands, stagedLast, stagedEntries, combined.proposals, combined.entries,
 						rowsDst, propsDst, entriesDst,
 					)
 				default:
@@ -1784,15 +1788,17 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 				virtualLEO = prepared.nextLEO
 				if pos+1 < len(groupPairs) {
 					// Register newly staged proposals & entries from combined's tail.
-					if len(combined.proposals) > 0 {
+					if useStagedMaps && len(combined.proposals) > 0 {
 						lastProp := combined.proposals[len(combined.proposals)-1]
 						stagedCommands[lastProp.manifest.CommandID] = lastProp
 						stagedLast[lastProp.manifest.LastOffset] = lastProp
 					}
 					if len(combined.entries) >= itemRecCount {
 						tailEntries := combined.entries[len(combined.entries)-itemRecCount:]
-						for _, stagedEntry := range tailEntries {
-							stagedEntries[stagedEntry.Index] = stagedEntry
+						if useStagedMaps {
+							for _, stagedEntry := range tailEntries {
+								stagedEntries[stagedEntry.Index] = stagedEntry
+							}
 						}
 						previousStaged = tailEntries[len(tailEntries)-1]
 					}
@@ -3641,6 +3647,47 @@ func (s *ChannelStore) prepareExactCheckpointLocked(ctx context.Context, committ
 	return nil
 }
 
+const smallAppendSpanMapThreshold = 8
+
+func lookupStagedCommand(m map[quorumlog.CommandID]durableProposalRecord, proposals []durableProposalRecord, cmdID quorumlog.CommandID) (durableProposalRecord, bool) {
+	if m != nil {
+		rec, ok := m[cmdID]
+		return rec, ok
+	}
+	for i := len(proposals) - 1; i >= 0; i-- {
+		if proposals[i].manifest.CommandID == cmdID {
+			return proposals[i], true
+		}
+	}
+	return durableProposalRecord{}, false
+}
+
+func lookupStagedLast(m map[uint64]durableProposalRecord, proposals []durableProposalRecord, lastOffset uint64) (durableProposalRecord, bool) {
+	if m != nil {
+		rec, ok := m[lastOffset]
+		return rec, ok
+	}
+	for i := len(proposals) - 1; i >= 0; i-- {
+		if proposals[i].manifest.LastOffset == lastOffset {
+			return proposals[i], true
+		}
+	}
+	return durableProposalRecord{}, false
+}
+
+func lookupStagedEntry(m map[uint64]quorumlog.EntryIdentity, entries []quorumlog.EntryIdentity, index uint64) (quorumlog.EntryIdentity, bool) {
+	if m != nil {
+		e, ok := m[index]
+		return e, ok
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Index == index {
+			return entries[i], true
+		}
+	}
+	return quorumlog.EntryIdentity{}, false
+}
+
 func (s *ChannelStore) prepareStagedExactReplayLocked(
 	ctx context.Context,
 	item AppendBatchItem,
@@ -3648,6 +3695,8 @@ func (s *ChannelStore) prepareStagedExactReplayLocked(
 	stagedCommands map[quorumlog.CommandID]durableProposalRecord,
 	stagedLast map[uint64]durableProposalRecord,
 	stagedEntries map[uint64]quorumlog.EntryIdentity,
+	stagedProposals []durableProposalRecord,
+	stagedEntrySlice []quorumlog.EntryIdentity,
 ) (preparedCommitRows, error) {
 	manifest := item.Proposal
 	if err := validateDurableProposalManifest(manifest, item.ExpectedBaseOffset, item.recordCount()); err != nil {
@@ -3676,13 +3725,13 @@ func (s *ChannelStore) prepareStagedExactReplayLocked(
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
 	proposal := durableProposalRecord{manifest: manifest}
-	byCommand, commandPresent := stagedCommands[manifest.CommandID]
-	byLast, lastPresent := stagedLast[manifest.LastOffset]
+	byCommand, commandPresent := lookupStagedCommand(stagedCommands, stagedProposals, manifest.CommandID)
+	byLast, lastPresent := lookupStagedLast(stagedLast, stagedProposals, manifest.LastOffset)
 	if !commandPresent || !lastPresent || !sameDurableProposal(byCommand, proposal) || !sameDurableProposal(byLast, proposal) {
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
 	for _, entry := range entries {
-		if persisted, present := stagedEntries[entry.Index]; !present || persisted != entry {
+		if persisted, present := lookupStagedEntry(stagedEntries, stagedEntrySlice, entry.Index); !present || persisted != entry {
 			return preparedCommitRows{}, channel.ErrCorruptState
 		}
 	}
@@ -3705,6 +3754,8 @@ func (s *ChannelStore) prepareAdjacentExactAppendLocked(
 	stagedCommands map[quorumlog.CommandID]durableProposalRecord,
 	stagedLast map[uint64]durableProposalRecord,
 	stagedEntries map[uint64]quorumlog.EntryIdentity,
+	stagedProposals []durableProposalRecord,
+	stagedEntrySlice []quorumlog.EntryIdentity,
 	rowsDst []messageRow,
 	proposalsDst []durableProposalRecord,
 	entriesDst []quorumlog.EntryIdentity,
@@ -3739,10 +3790,10 @@ func (s *ChannelStore) prepareAdjacentExactAppendLocked(
 	if !ok || entries[len(entries)-1].Digest != manifest.Digest {
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
-	if _, exists := stagedCommands[manifest.CommandID]; exists {
+	if _, exists := lookupStagedCommand(stagedCommands, stagedProposals, manifest.CommandID); exists {
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
-	if _, exists := stagedLast[manifest.LastOffset]; exists {
+	if _, exists := lookupStagedLast(stagedLast, stagedProposals, manifest.LastOffset); exists {
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
 	if _, present, err := s.loadDurableProposalByCommand(manifest.CommandID); err != nil || present {
@@ -3758,7 +3809,7 @@ func (s *ChannelStore) prepareAdjacentExactAppendLocked(
 		return preparedCommitRows{}, channel.ErrCorruptState
 	}
 	for _, entry := range entries {
-		if _, exists := stagedEntries[entry.Index]; exists {
+		if _, exists := lookupStagedEntry(stagedEntries, stagedEntrySlice, entry.Index); exists {
 			return preparedCommitRows{}, channel.ErrCorruptState
 		}
 		if _, present, err := loadDurableEntryIdentityFrom(s.log.db.engine, s.log.key, entry.Index); err != nil || present {
@@ -3779,10 +3830,12 @@ func (s *ChannelStore) prepareAdjacentExactAppendLocked(
 	if err := s.prepareExactCheckpointLocked(ctx, item.Committed, manifest.LastOffset, manifest.LastOffset, manifest.Version == quorumlog.MQTTSourceProposalManifestVersion, &prepared); err != nil {
 		return preparedCommitRows{}, err
 	}
-	stagedCommands[manifest.CommandID] = proposal
-	stagedLast[manifest.LastOffset] = proposal
-	for _, entry := range entries {
-		stagedEntries[entry.Index] = entry
+	if stagedCommands != nil {
+		stagedCommands[manifest.CommandID] = proposal
+		stagedLast[manifest.LastOffset] = proposal
+		for _, entry := range entries {
+			stagedEntries[entry.Index] = entry
+		}
 	}
 	return prepared, nil
 }

@@ -19,6 +19,9 @@ const (
 	// SSTable write syscalls while keeping WAL and MANIFEST writes unbuffered.
 	darwinTableWriteBufferBytes  = 1 << 20
 	defaultTableWriteBufferBytes = 256 << 10
+	// maxBufferedTableFreeBufs bounds the GC-surviving write-buffer freelist
+	// per bufferedTableFS instance (at most 4 MiB on Darwin, 1 MiB elsewhere).
+	maxBufferedTableFreeBufs = 4
 )
 
 func platformTableWriteBufferBytes() int {
@@ -28,19 +31,16 @@ func platformTableWriteBufferBytes() int {
 	return defaultTableWriteBufferBytes
 }
 
-var tableWriteBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, platformTableWriteBufferBytes())
-		return &buf
-	},
-}
-
 // bufferedTableFS wraps a vfs.FS to coalesce sequential writes to newly created
 // immutable .sst files. WAL (.log), MANIFEST, OPTIONS, CURRENT, lock files,
 // directories, reads, and reused files pass straight through without buffering.
 type bufferedTableFS struct {
 	vfs.FS
 	bufSize int
+	// bufPoolMu guards the bounded GC-surviving write-buffer freelist; drained on Close().
+	bufPoolMu     sync.Mutex
+	bufPoolClosed bool
+	bufFree       []*[]byte
 }
 
 var _ vfs.FS = (*bufferedTableFS)(nil)
@@ -52,6 +52,48 @@ func newBufferedTableFS(base vfs.FS, bufSize int) vfs.FS {
 	return &bufferedTableFS{FS: base, bufSize: bufSize}
 }
 
+// Close drains all pooled SSTable write buffers and prevents later file closes
+// from repopulating the freelist.
+func (fs *bufferedTableFS) Close() {
+	if fs == nil {
+		return
+	}
+	fs.bufPoolMu.Lock()
+	fs.bufPoolClosed = true
+	clear(fs.bufFree)
+	fs.bufFree = nil
+	fs.bufPoolMu.Unlock()
+}
+
+func (fs *bufferedTableFS) acquireBuf() *[]byte {
+	if fs == nil {
+		buf := make([]byte, platformTableWriteBufferBytes())
+		return &buf
+	}
+	fs.bufPoolMu.Lock()
+	if n := len(fs.bufFree); n > 0 {
+		p := fs.bufFree[n-1]
+		fs.bufFree[n-1] = nil
+		fs.bufFree = fs.bufFree[:n-1]
+		fs.bufPoolMu.Unlock()
+		return p
+	}
+	fs.bufPoolMu.Unlock()
+	buf := make([]byte, fs.bufSize)
+	return &buf
+}
+
+func (fs *bufferedTableFS) releaseBuf(p *[]byte) {
+	if fs == nil || p == nil || len(*p) != fs.bufSize {
+		return
+	}
+	fs.bufPoolMu.Lock()
+	if !fs.bufPoolClosed && len(fs.bufFree) < maxBufferedTableFreeBufs {
+		fs.bufFree = append(fs.bufFree, p)
+	}
+	fs.bufPoolMu.Unlock()
+}
+
 func (fs *bufferedTableFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
 	file, err := fs.FS.Create(name, category)
 	if err != nil {
@@ -60,12 +102,13 @@ func (fs *bufferedTableFS) Create(name string, category vfs.DiskWriteCategory) (
 	if !strings.HasSuffix(name, ".sst") {
 		return file, nil
 	}
-	return newBufferedTableFile(file, fs.bufSize), nil
+	return newBufferedTableFile(fs, file, fs.bufSize), nil
 }
 
 // bufferedTableFile coalesces sequential Write calls on a single-writer .sst
 // file handle and flushes before any sync, read, stat, or close barrier.
 type bufferedTableFile struct {
+	owner     *bufferedTableFS
 	inner     vfs.File
 	pooledBuf *[]byte
 	buf       []byte
@@ -76,16 +119,17 @@ type bufferedTableFile struct {
 
 var _ vfs.File = (*bufferedTableFile)(nil)
 
-func newBufferedTableFile(inner vfs.File, bufSize int) *bufferedTableFile {
+func newBufferedTableFile(owner *bufferedTableFS, inner vfs.File, bufSize int) *bufferedTableFile {
 	var pooled *[]byte
 	var buf []byte
-	if bufSize == platformTableWriteBufferBytes() {
-		pooled = tableWriteBufPool.Get().(*[]byte)
+	if owner != nil {
+		pooled = owner.acquireBuf()
 		buf = *pooled
 	} else {
 		buf = make([]byte, bufSize)
 	}
 	return &bufferedTableFile{
+		owner:     owner,
 		inner:     inner,
 		pooledBuf: pooled,
 		buf:       buf,
@@ -219,9 +263,10 @@ func (f *bufferedTableFile) Close() error {
 	flushErr := f.flushLocked()
 	closeErr := f.inner.Close()
 	if f.pooledBuf != nil {
-		tableWriteBufPool.Put(f.pooledBuf)
+		f.owner.releaseBuf(f.pooledBuf)
 		f.pooledBuf = nil
 	}
+	f.owner = nil
 	f.buf = nil
 	if flushErr != nil {
 		return flushErr

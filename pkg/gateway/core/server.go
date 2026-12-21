@@ -110,9 +110,10 @@ type sessionState struct {
 	key            connKey
 	closeSessionFn func(gatewaytypes.CloseReason, error)
 
-	inboundMu sync.Mutex
-	inbound   []byte
-	decodeBuf [8]frame.Frame
+	inboundMu    sync.Mutex
+	inbound      []byte
+	decodeBuf    [8]frame.Frame
+	decodeRelBuf [8]gatewaytypes.FrameReleaser
 
 	metaMu           sync.RWMutex
 	closeReasonValue gatewaytypes.CloseReason
@@ -548,25 +549,32 @@ func (s *Server) onData(listener *listenerRuntime, conn transport.Conn, data []b
 			return nil
 		}
 
-		frames, consumed, ok := s.decodeInboundFramesInto(listener, state, data, state.decodeBuf[:0])
+		frames, releasers, consumed, ok := s.decodeInboundFramesInto(listener, state, data, state.decodeBuf[:0], state.decodeRelBuf[:0])
 		if state.isClosed() {
+			releaseFrameReleasers(releasers)
 			clear(frames)
+			clear(releasers)
 			return nil
 		}
 		if !ok {
+			releaseFrameReleasers(releasers)
 			clear(frames)
+			clear(releasers)
 			state.inbound = append(state.inbound, data...)
 			return nil
 		}
 		if err := s.syncSessionProtocol(state); err != nil {
 			s.handleHandlerError(state, err)
 			if state.isClosed() {
+				releaseFrameReleasers(releasers)
 				clear(frames)
+				clear(releasers)
 				return nil
 			}
 		}
-		s.dispatchInboundFrames(listener, state, frames)
+		s.dispatchInboundFrames(listener, state, frames, releasers)
 		clear(frames)
+		clear(releasers)
 		if state.isClosed() || consumed == len(data) {
 			return nil
 		}
@@ -581,15 +589,19 @@ func (s *Server) onData(listener *listenerRuntime, conn transport.Conn, data []b
 	}
 
 	for !state.isClosed() {
-		frames, consumed, ok := s.decodeInboundFramesInto(listener, state, state.inbound, state.decodeBuf[:0])
+		frames, releasers, consumed, ok := s.decodeInboundFramesInto(listener, state, state.inbound, state.decodeBuf[:0], state.decodeRelBuf[:0])
 		if state.isClosed() || !ok {
+			releaseFrameReleasers(releasers)
 			clear(frames)
+			clear(releasers)
 			return nil
 		}
 		if err := s.syncSessionProtocol(state); err != nil {
 			s.handleHandlerError(state, err)
 			if state.isClosed() {
+				releaseFrameReleasers(releasers)
 				clear(frames)
+				clear(releasers)
 				return nil
 			}
 		}
@@ -599,8 +611,9 @@ func (s *Server) onData(listener *listenerRuntime, conn transport.Conn, data []b
 		} else {
 			state.inbound = state.inbound[consumed:]
 		}
-		s.dispatchInboundFrames(listener, state, frames)
+		s.dispatchInboundFrames(listener, state, frames, releasers)
 		clear(frames)
+		clear(releasers)
 	}
 
 	return nil
@@ -610,68 +623,106 @@ type frameIntoDecoder interface {
 	DecodeInto(session.Session, []byte, []frame.Frame) ([]frame.Frame, int, error)
 }
 
-func (s *Server) decodeInboundFramesInto(listener *listenerRuntime, state *sessionState, data []byte, dst []frame.Frame) ([]frame.Frame, int, bool) {
+type frameIntoWithReleasersDecoder interface {
+	DecodeIntoWithReleasers(session.Session, []byte, []frame.Frame, []gatewaytypes.FrameReleaser) ([]frame.Frame, []gatewaytypes.FrameReleaser, int, error)
+}
+
+func releaseFrameReleasers(releasers []gatewaytypes.FrameReleaser) {
+	for _, r := range releasers {
+		if r != nil {
+			r.ReleaseFrame()
+		}
+	}
+}
+
+func (s *Server) decodeInboundFramesInto(listener *listenerRuntime, state *sessionState, data []byte, dst []frame.Frame, relDst []gatewaytypes.FrameReleaser) ([]frame.Frame, []gatewaytypes.FrameReleaser, int, bool) {
 	var (
-		frames   []frame.Frame
-		consumed int
-		err      error
+		frames    []frame.Frame
+		releasers []gatewaytypes.FrameReleaser
+		consumed  int
+		err       error
 	)
-	if into, ok := listener.adapter.(frameIntoDecoder); ok {
+	if withRel, ok := listener.adapter.(frameIntoWithReleasersDecoder); ok && s.dispatcher.deferredHandler != nil {
+		frames, releasers, consumed, err = withRel.DecodeIntoWithReleasers(state.session, data, dst, relDst)
+	} else if into, ok := listener.adapter.(frameIntoDecoder); ok {
 		frames, consumed, err = into.DecodeInto(state.session, data, dst)
 	} else {
 		frames, consumed, err = listener.adapter.Decode(state.session, data)
 	}
 	if err != nil {
+		releaseFrameReleasers(releasers)
 		state.close(gatewaytypes.CloseReasonProtocolError, err)
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	if consumed < 0 || consumed > len(data) {
+		releaseFrameReleasers(releasers)
 		state.close(gatewaytypes.CloseReasonProtocolError, ErrInvalidDecodeStep)
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	if consumed == 0 && len(frames) == 0 {
-		return nil, 0, false
+		releaseFrameReleasers(releasers)
+		return nil, nil, 0, false
 	}
 	if consumed == 0 {
+		releaseFrameReleasers(releasers)
 		state.close(gatewaytypes.CloseReasonProtocolError, ErrDecodeNoProgress)
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
-	return frames, consumed, true
+	return frames, releasers, consumed, true
 }
 
-func (s *Server) dispatchInboundFrames(listener *listenerRuntime, state *sessionState, frames []frame.Frame) {
+func (s *Server) dispatchInboundFrames(listener *listenerRuntime, state *sessionState, frames []frame.Frame, releasers []gatewaytypes.FrameReleaser) {
 	tokens := s.replyTokens(listener, state.session, len(frames))
+	releaseRemaining := func(from int) {
+		if from < len(releasers) {
+			releaseFrameReleasers(releasers[from:])
+		}
+	}
 	for i, f := range frames {
+		var rel gatewaytypes.FrameReleaser
+		if i < len(releasers) {
+			rel = releasers[i]
+		}
 		replyToken := ""
 		if i < len(tokens) {
 			replyToken = tokens[i]
 		}
 		handled, err := s.handleAuthFrame(state, replyToken, f, i+1 < len(frames))
 		if err != nil {
+			if rel != nil {
+				rel.ReleaseFrame()
+			}
 			s.handleHandlerError(state, err)
 			if state.isClosed() {
+				releaseRemaining(i + 1)
 				return
 			}
 			continue
 		}
 		if handled {
+			if rel != nil {
+				rel.ReleaseFrame()
+			}
 			if state.isClosed() {
+				releaseRemaining(i + 1)
 				return
 			}
 			continue
 		}
 		state.waitOpenComplete()
 		if state.isClosed() {
+			releaseRemaining(i)
 			return
 		}
 		s.observeFrameIn(state, f)
 		if send, ok := isSendPacket(f); ok {
-			s.dispatchSendFrameAsync(state, replyToken, send)
+			s.dispatchSendFrameAsyncWithReleaser(state, replyToken, send, rel)
 			continue
 		}
 		if err := s.dispatchFrame(state, replyToken, f); err != nil {
 			s.handleHandlerError(state, err)
 			if state.isClosed() {
+				releaseRemaining(i + 1)
 				return
 			}
 		}
@@ -700,7 +751,14 @@ func cloneAsyncSendFrame(send *frame.SendPacket, ownsDecodedFrames bool) frame.F
 }
 
 func (s *Server) dispatchSendFrameAsync(state *sessionState, replyToken string, send *frame.SendPacket) {
+	s.dispatchSendFrameAsyncWithReleaser(state, replyToken, send, nil)
+}
+
+func (s *Server) dispatchSendFrameAsyncWithReleaser(state *sessionState, replyToken string, send *frame.SendPacket, rel gatewaytypes.FrameReleaser) {
 	if s == nil {
+		if rel != nil {
+			rel.ReleaseFrame()
+		}
 		return
 	}
 
@@ -709,7 +767,7 @@ func (s *Server) dispatchSendFrameAsync(state *sessionState, replyToken string, 
 	if runtime != nil {
 		queue = runtime.send
 	}
-	accepted := runtime != nil && runtime.submitOwnedSend(state, replyToken, send)
+	accepted := runtime != nil && runtime.submitOwnedSendWithReleaser(state, replyToken, send, rel)
 	s.observeAsyncSendAdmission(queue, accepted)
 	if accepted {
 		s.observeAsyncSendQueue(queue)
@@ -721,9 +779,15 @@ func (s *Server) dispatchSendFrameAsync(state *sessionState, replyToken string, 
 	// A missing or stopping executor still closes the session.
 	if send != nil && runtime != nil && runtime.send != nil && !runtime.send.closed.Load() {
 		ack := &frame.SendackPacket{ClientSeq: send.ClientSeq, ClientMsgNo: send.ClientMsgNo, ReasonCode: frame.ReasonSystemBusy}
-		if err := s.writeImmediateFrame(state, replyToken, ack); err == nil {
+		err := s.writeImmediateFrame(state, replyToken, ack)
+		if rel != nil {
+			rel.ReleaseFrame()
+		}
+		if err == nil {
 			return
 		}
+	} else if rel != nil {
+		rel.ReleaseFrame()
 	}
 	state.close(gatewaytypes.CloseReasonAsyncDispatchQueueFull, gatewaytypes.ErrAsyncDispatchQueueFull)
 }
@@ -1298,9 +1362,12 @@ type asyncDispatchTask struct {
 	state      *sessionState
 	replyToken string
 	frame      frame.Frame
-	packet     *protocol.InboundPacket
-	enqueuedAt time.Time
-	orderKey   gatewaytypes.SendOrderKey
+	// frameReleaser optionally recycles a pooled SendPacket slab once deferred
+	// handling, publication, and observation all finish with AllowRelease() set.
+	frameReleaser gatewaytypes.FrameReleaser
+	packet        *protocol.InboundPacket
+	enqueuedAt    time.Time
+	orderKey      gatewaytypes.SendOrderKey
 	// attemptToken belongs to this actual admitted frame only.
 	attemptToken sendtrace.AttemptToken
 }

@@ -782,6 +782,7 @@ func (a *App) submitSendBatchLane(
 ) {
 	allowed := make([]SendBatchItem, 0, len(indexes))
 	allowedIndexes := make([]int, 0, len(indexes))
+	var allowedHookInvoked []bool
 	for _, i := range indexes {
 		if !allowedItems[i] {
 			finalize(i, results[i])
@@ -790,15 +791,15 @@ func (a *App) submitSendBatchLane(
 		item := prepared[i]
 		ctx := contexts[i]
 		cmd := item.Command
-		cmd, reason, err := a.beforeSendHook(ctx, cmd)
+		cmd, reason, err, hookInvoked := a.beforeSendHookWithStatus(ctx, cmd)
 		if err != nil {
-			results[i] = SendBatchItemResult{Result: SendResult{Reason: reason}, Err: err}
+			results[i] = SendBatchItemResult{Result: SendResult{Reason: reason}, Err: err, PayloadNotRetained: !hookInvoked && !item.Command.NoPersist}
 			preAppendResult = sendBatchStageResultErr
 			finalize(i, results[i])
 			continue
 		}
 		if reason != ReasonSuccess {
-			results[i] = SendBatchItemResult{Result: SendResult{Reason: reason}}
+			results[i] = SendBatchItemResult{Result: SendResult{Reason: reason}, PayloadNotRetained: !hookInvoked && !item.Command.NoPersist}
 			finalize(i, results[i])
 			continue
 		}
@@ -806,8 +807,14 @@ func (a *App) submitSendBatchLane(
 		if item.ChannelMetadata.Valid && (item.ChannelMetadata.ChannelID.ID != cmd.ChannelID || item.ChannelMetadata.ChannelID.Type != cmd.ChannelType || cmd.RequestScoped || len(cmd.MessageScopedUIDs) > 0) {
 			item.ChannelMetadata = AuthoritativeChannelMetadata{}
 		}
+		if hookInvoked && allowedHookInvoked == nil {
+			allowedHookInvoked = make([]bool, len(allowed), len(indexes))
+		}
 		allowed = append(allowed, item)
 		allowedIndexes = append(allowedIndexes, i)
+		if allowedHookInvoked != nil {
+			allowedHookInvoked = append(allowedHookInvoked, hookInvoked)
+		}
 	}
 	preAppendDuration := time.Since(preAppendStartedAt)
 	a.observeSendBatchStage(sendBatchStagePreAppend, preAppendResult, len(indexes), preAppendDuration)
@@ -819,7 +826,7 @@ func (a *App) submitSendBatchLane(
 	}
 	submitterStartedAt := time.Now()
 	if admission != nil {
-		a.admitSendBatchLane(admission, allowed, allowedIndexes, permissionDuration, preAppendDuration, submitterStartedAt, finalize)
+		a.admitSendBatchLane(admission, allowed, allowedIndexes, allowedHookInvoked, permissionDuration, preAppendDuration, submitterStartedAt, finalize)
 		return
 	}
 	if a == nil || a.submitter == nil {
@@ -1093,58 +1100,75 @@ func sendNeedsPersonDirectory(cmd SendCommand) bool {
 }
 
 func (a *App) beforeSendHook(ctx context.Context, cmd SendCommand) (SendCommand, Reason, error) {
-	cmd, reason, err := a.beforePluginSendHook(ctx, cmd)
+	cmd, reason, err, _ := a.beforeSendHookWithStatus(ctx, cmd)
+	return cmd, reason, err
+}
+
+// beforeSendHookWithStatus runs plugin and webhook pre-send hooks and reports
+// whether any external hook actually received cmd (so callers can keep
+// fail-safe PayloadNotRetained proofs when no Send hook was invoked).
+func (a *App) beforeSendHookWithStatus(ctx context.Context, cmd SendCommand) (SendCommand, Reason, error, bool) {
+	cmd, reason, err, pluginInvoked := a.beforePluginSendHookWithStatus(ctx, cmd)
 	if !sendNeedsPersonDirectory(cmd) {
 		cmd.PersonDirectoryFence = metadb.PersonDirectoryAppendFence{}
 	}
 	if err != nil || reason != ReasonSuccess || a == nil || a.beforeSendWebhook == nil {
-		return cmd, reason, err
+		return cmd, reason, err, pluginInvoked
 	}
-	return a.beforeSendWebhook.check(ctx, cmd, a.commandChannels)
+	cmd, reason, err = a.beforeSendWebhook.check(ctx, cmd, a.commandChannels)
+	return cmd, reason, err, true
 }
 
 func (a *App) beforePluginSendHook(ctx context.Context, cmd SendCommand) (SendCommand, Reason, error) {
+	cmd, reason, err, _ := a.beforePluginSendHookWithStatus(ctx, cmd)
+	return cmd, reason, err
+}
+
+func (a *App) beforePluginSendHookWithStatus(ctx context.Context, cmd SendCommand) (SendCommand, Reason, error, bool) {
 	if cmd.SkipPluginHooks || a == nil || a.sendHook == nil {
-		return cmd, ReasonSuccess, nil
+		return cmd, ReasonSuccess, nil, false
 	}
 	if cmd.Origin == "" {
 		cmd.Origin = SendOriginClient
 	}
 	if cmd.Origin == SendOriginPlugin {
 		if cmd.HookDepth >= DefaultPluginSendMaxHookDepth {
-			return cmd, ReasonSystemError, ErrSendHookDepthExceeded
+			return cmd, ReasonSystemError, ErrSendHookDepthExceeded, false
 		}
 		cmd.HookDepth++
+	}
+	if activity, ok := a.sendHook.(OptionalSendHookActivity); ok && !activity.HasActiveSendHook() {
+		return cmd, ReasonSuccess, nil, false
 	}
 	originalRecipients := slices.Clone(cmd.MessageScopedUIDs)
 	mutated, reason, err := a.sendHook.BeforeSend(ctx, cmd)
 	if err != nil {
 		if reason != 0 {
-			return mutated, reason, err
+			return mutated, reason, err, true
 		}
-		return mutated, ReasonSystemError, err
+		return mutated, ReasonSystemError, err, true
 	}
 	if reason != 0 && reason != ReasonSuccess {
-		return mutated, reason, nil
+		return mutated, reason, nil, true
 	}
 	mutated.PersonDirectoryFence = cmd.PersonDirectoryFence
 	if cmd.FromUID != mutated.FromUID || cmd.DeviceID != mutated.DeviceID || cmd.ChannelID != mutated.ChannelID || cmd.ChannelType != mutated.ChannelType || cmd.NormalizePersonChannel != mutated.NormalizePersonChannel || cmd.RequestScoped != mutated.RequestScoped || (!sendNeedsPersonDirectory(cmd) && sendNeedsPersonDirectory(mutated)) || !slices.Equal(originalRecipients, mutated.MessageScopedUIDs) {
 		// A hook cannot carry admission to another sender or source Channel.
 		checked, reason, err := a.checkSendPermission(ctx, mutated)
 		if err != nil || reason != ReasonSuccess {
-			return checked, reason, err
+			return checked, reason, err, true
 		}
 		if checked.ChannelType == channelTypeThread {
 			if rootReason, rootErr := a.validateThreadRootForSend(ctx, checked); rootErr != nil || rootReason != ReasonSuccess {
-				return checked, rootReason, rootErr
+				return checked, rootReason, rootErr, true
 			}
 		}
 		if directoryErr, invariantErr := a.admitSinglePersonDirectory(ctx, &checked, nil); directoryErr != nil || invariantErr != nil {
-			return checked, ReasonSystemError, errors.Join(directoryErr, invariantErr)
+			return checked, ReasonSystemError, errors.Join(directoryErr, invariantErr), true
 		}
 		mutated = checked
 	}
-	return mutated, ReasonSuccess, nil
+	return mutated, ReasonSuccess, nil, true
 }
 
 // permissionCohortContext seals equal-budget reads without making one item's

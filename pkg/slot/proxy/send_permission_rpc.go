@@ -202,27 +202,62 @@ type sendPermRouteScratch struct {
 	envelopes  []sendPermissionRequest
 	groupsSlab []sendPermissionGroup
 	readsSlab  []sendPermissionRead
+	// Embedded multi-envelope worker arguments plus a once-bound execFn method
+	// value avoid per-batch closure allocations in readSendPermissionMetadataProgressInto.
+	execStore      *Store
+	execCtx        context.Context
+	execEnvelopes  []sendPermissionRequest
+	execOut        []PermissionMetadataReadResult
+	execPublished  []bool
+	execCompleted  func(int, PermissionMetadataReadResult)
+	execAllowRetry bool
+	execFn         func(int)
 }
 
-var sendPermRouteScratchPool = sync.Pool{
-	New: func() any {
-		return &sendPermRouteScratch{
-			keys:       make([]string, 0, 16),
-			pending:    make([]int, 0, 16),
-			routes:     make([]SendPermissionRoute, 0, 16),
-			routed:     make([]routedSendPermissionRead, 0, 16),
-			envelopes:  make([]sendPermissionRequest, 0, 4),
-			groupsSlab: make([]sendPermissionGroup, 0, 8),
-			readsSlab:  make([]sendPermissionRead, 0, 16),
+func newSendPermRouteScratch() *sendPermRouteScratch {
+	sc := &sendPermRouteScratch{
+		keys:       make([]string, 0, 16),
+		pending:    make([]int, 0, 16),
+		routes:     make([]SendPermissionRoute, 0, 16),
+		routed:     make([]routedSendPermissionRead, 0, 16),
+		envelopes:  make([]sendPermissionRequest, 0, 4),
+		groupsSlab: make([]sendPermissionGroup, 0, 8),
+		readsSlab:  make([]sendPermissionRead, 0, 16),
+	}
+	sc.execFn = sc.execEnvelope
+	return sc
+}
+
+func (sc *sendPermRouteScratch) execEnvelope(i int) {
+	sc.execStore.executeSendPermissionEnvelope(sc.execCtx, sc.execEnvelopes[i], sc.execOut, sc.execPublished, sc.execCompleted, sc.execAllowRetry)
+}
+
+func (s *Store) borrowSendPermRouteScratch() *sendPermRouteScratch {
+	if s != nil {
+		s.permissionRouteScratchMu.Lock()
+		if n := len(s.permissionRouteScratchFree); n > 0 {
+			sc := s.permissionRouteScratchFree[n-1]
+			s.permissionRouteScratchFree[n-1] = nil
+			s.permissionRouteScratchFree = s.permissionRouteScratchFree[:n-1]
+			s.permissionRouteScratchMu.Unlock()
+			return sc
 		}
-	},
+		s.permissionRouteScratchMu.Unlock()
+	}
+	return newSendPermRouteScratch()
 }
 
-func borrowSendPermRouteScratch() *sendPermRouteScratch {
-	return sendPermRouteScratchPool.Get().(*sendPermRouteScratch)
-}
-
-func releaseSendPermRouteScratch(sc *sendPermRouteScratch) {
+func (s *Store) releaseSendPermRouteScratch(sc *sendPermRouteScratch) {
+	if sc == nil {
+		return
+	}
+	sc.execStore = nil
+	sc.execCtx = nil
+	sc.execEnvelopes = nil
+	sc.execOut = nil
+	sc.execPublished = nil
+	sc.execCompleted = nil
+	sc.execAllowRetry = false
 	if cap(sc.published) > sendPermScratchMaxCap {
 		sc.published = nil
 	} else {
@@ -282,7 +317,13 @@ func releaseSendPermRouteScratch(sc *sendPermRouteScratch) {
 		clear(sc.readsSlab)
 		sc.readsSlab = sc.readsSlab[:0]
 	}
-	sendPermRouteScratchPool.Put(sc)
+	if s != nil {
+		s.permissionRouteScratchMu.Lock()
+		if !s.permissionRouteScratchClosed && len(s.permissionRouteScratchFree) < sendPermissionCohortMaxActive {
+			s.permissionRouteScratchFree = append(s.permissionRouteScratchFree, sc)
+		}
+		s.permissionRouteScratchMu.Unlock()
+	}
 }
 
 type sendPermEligibleGroup struct {
@@ -465,8 +506,8 @@ func (s *Store) executeSendPermissionEnvelope(
 }
 
 func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, reads []PermissionMetadataRead, dst []PermissionMetadataReadResult, completed func(int, PermissionMetadataReadResult)) []PermissionMetadataReadResult {
-	sc := borrowSendPermRouteScratch()
-	defer releaseSendPermRouteScratch(sc)
+	sc := s.borrowSendPermRouteScratch()
+	defer s.releaseSendPermRouteScratch(sc)
 	var out []PermissionMetadataReadResult
 	if completed != nil {
 		// Callback callers (runSendPermissionCohort) consume facts via completed
@@ -664,10 +705,20 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		if len(envelopes) == 1 {
 			s.executeSendPermissionEnvelope(ctx, envelopes[0], out, published, completed, attempt == 0)
 		} else if len(envelopes) > 1 {
-			allowRetry := attempt == 0
-			s.runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(envelopes), func(i int) {
-				s.executeSendPermissionEnvelope(ctx, envelopes[i], out, published, completed, allowRetry)
-			})
+			sc.execStore = s
+			sc.execCtx = ctx
+			sc.execEnvelopes = envelopes
+			sc.execOut = out
+			sc.execPublished = published
+			sc.execCompleted = completed
+			sc.execAllowRetry = attempt == 0
+			s.runSlotMetadataBatchWorkers(goruntimeregistry.TaskSlotPermissionBatch, len(envelopes), sc.execFn)
+			sc.execStore = nil
+			sc.execCtx = nil
+			sc.execEnvelopes = nil
+			sc.execOut = nil
+			sc.execPublished = nil
+			sc.execCompleted = nil
 		}
 		retry := pending[:0]
 		for _, i := range pending {

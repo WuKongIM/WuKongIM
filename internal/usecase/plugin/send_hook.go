@@ -17,6 +17,13 @@ const (
 	sendHookResultInvalidReason = "invalid_reason"
 )
 
+// HasActiveSendHook reports whether at least one observed Send plugin is
+// currently registered, allowing message.App to skip BeforeSend invocation and
+// preserve fail-safe payload non-retention proofs when no Send plugins are active.
+func (a *App) HasActiveSendHook() bool {
+	return a != nil && a.hasObservedMethod(MethodSend)
+}
+
 // BeforeSend runs local Send plugins in hook order and returns the mutated command.
 func (a *App) BeforeSend(ctx context.Context, cmd message.SendCommand) (message.SendCommand, message.Reason, error) {
 	plugins, err := a.SendPluginCandidates(ctx)

@@ -65,6 +65,29 @@ func (a *Adapter) Decode(sess session.Session, in []byte) ([]frame.Frame, int, e
 	return a.DecodeInto(sess, in, nil)
 }
 
+// DecodeIntoWithReleasers selects the nested protocol on the first frame and
+// delegates wkproto sessions to DecodeIntoWithReleasers so WebSocket wkproto
+// connections recycle pooled SendPacket slabs identically to TCP wkproto.
+func (a *Adapter) DecodeIntoWithReleasers(sess session.Session, in []byte, dst []frame.Frame, relDst []gatewaytypes.FrameReleaser) ([]frame.Frame, []gatewaytypes.FrameReleaser, int, error) {
+	adapter, protocolName, alreadySelected, err := a.resolveAdapter(sess, in)
+	if err != nil || adapter == nil {
+		return nil, nil, 0, err
+	}
+	if !alreadySelected && sess != nil && protocolName != "" {
+		sess.SetValue(gatewaytypes.SessionValueProtocolName, protocolName)
+	}
+	switch protocolName {
+	case protowkproto.Name:
+		return a.wkproto.DecodeIntoWithReleasers(sess, in, dst, relDst)
+	case protojsonrpc.Name:
+		frames, consumed, err := a.jsonrpc.DecodeInto(sess, in, dst)
+		return frames, nil, consumed, err
+	default:
+		frames, consumed, err := adapter.Decode(sess, in)
+		return frames, nil, consumed, err
+	}
+}
+
 // DecodeInto selects the nested protocol on the first frame (persisting the selection
 // only once per session) and delegates decoding into dst to avoid per-frame slice
 // and session-value allocations.

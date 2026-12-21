@@ -243,12 +243,16 @@ func (r *Router) SendBatchEach(items []SendBatchItem, emit func(int, SendBatchIt
 	results := make([]SendBatchItemResult, len(items))
 	finalized := make([]bool, len(items))
 	submissionUnknown := make([]bool, len(items))
+	touchedLocal := make([]bool, len(items))
 	finalize := func(index int, result SendBatchItemResult) {
 		if index < 0 || index >= len(results) || finalized[index] {
 			return
 		}
 		if submissionUnknown[index] {
 			result.Err = suppressNonSubmission(result.Err)
+		}
+		if touchedLocal[index] {
+			result.PayloadNotRetained = false
 		}
 		results[index] = result
 		finalized[index] = true
@@ -270,6 +274,7 @@ func (r *Router) SendBatchEach(items []SendBatchItem, emit func(int, SendBatchIt
 	for i, item := range items {
 		prepared, routeChannel, result, done := prepareRouterItem(item, time.Now(), r.commandChannels)
 		if done {
+			result.PayloadNotRetained = true
 			finalize(i, result)
 			continue
 		}
@@ -291,6 +296,7 @@ func (r *Router) SendBatchEach(items []SendBatchItem, emit func(int, SendBatchIt
 		}
 		for _, index := range pending {
 			if !deferred[index] {
+				results[index].PayloadNotRetained = true
 				finalize(index, results[index])
 			}
 		}
@@ -299,6 +305,9 @@ func (r *Router) SendBatchEach(items []SendBatchItem, emit func(int, SendBatchIt
 			invalidate := false
 			for i, result := range normalizeRouterGroupResults(len(group.indexes), groupResults) {
 				index := group.indexes[i]
+				if !result.PayloadNotRetained {
+					touchedLocal[index] = true
+				}
 				submissionUnknown[index] = submissionUnknown[index] || errors.Is(result.Err, errRouterSubmissionUnknown)
 				invalidate = invalidate || shouldInvalidateRouterAuthority(result.Err)
 				if shouldRetryRouterError(result.Err) && canRetryRouterItem(items[index], attempts[index], r.maxRouteAttempts, time.Now()) {
@@ -319,7 +328,7 @@ func (r *Router) SendBatchEach(items []SendBatchItem, emit func(int, SendBatchIt
 	}
 	for index := range results {
 		if !finalized[index] {
-			finalize(index, SendBatchItemResult{Err: ErrAppendResultMissing})
+			finalize(index, SendBatchItemResult{Err: ErrAppendResultMissing, PayloadNotRetained: !touchedLocal[index]})
 		}
 	}
 }
@@ -328,13 +337,18 @@ func (r *Router) SendBatchEach(items []SendBatchItem, emit func(int, SendBatchIt
 // Only its final timeout publishes a value copy; multi-item routing stays absent.
 func (r *Router) sendSingle(item SendBatchItem) (out SendBatchItemResult) {
 	var timing contract.RoutingFailureDiagnostics
+	var touchedLocal bool
 	defer func() {
 		if errors.Is(out.Err, context.DeadlineExceeded) {
 			out.Err = &routingFailureError{cause: out.Err, timing: timing}
 		}
+		if touchedLocal {
+			out.PayloadNotRetained = false
+		}
 	}()
 	prepared, routeChannel, result, done := prepareRouterItem(item, time.Now(), r.commandChannels)
 	if done {
+		result.PayloadNotRetained = true
 		return result
 	}
 	attempts := 0
@@ -342,10 +356,10 @@ func (r *Router) sendSingle(item SendBatchItem) (out SendBatchItemResult) {
 	for {
 		attempts++
 		if err := routerItemError(prepared, time.Now()); err != nil {
-			return SendBatchItemResult{Err: err}
+			return SendBatchItemResult{Err: err, PayloadNotRetained: !touchedLocal}
 		}
 		if r.resolver == nil {
-			return SendBatchItemResult{Err: ErrRouteNotReady}
+			return SendBatchItemResult{Err: ErrRouteNotReady, PayloadNotRetained: !touchedLocal}
 		}
 		started := time.Now()
 		timing.Attempts++
@@ -358,11 +372,11 @@ func (r *Router) sendSingle(item SendBatchItem) (out SendBatchItemResult) {
 				timing.RetryDelay += time.Since(started)
 				continue
 			}
-			return SendBatchItemResult{Err: err}
+			return SendBatchItemResult{Err: err, PayloadNotRetained: !touchedLocal}
 		}
 		target, err = normalizeRouterTarget(routeChannel, target)
 		if err != nil {
-			return SendBatchItemResult{Err: err}
+			return SendBatchItemResult{Err: err, PayloadNotRetained: !touchedLocal}
 		}
 		// A refreshed route cannot renew the invocation's directory preparation.
 		if prepared.Command.PersonDirectoryFence.Valid() && !preparedCommandMatchesTarget(target, prepared.Command) {
@@ -373,9 +387,9 @@ func (r *Router) sendSingle(item SendBatchItem) (out SendBatchItemResult) {
 				timing.RetryDelay += time.Since(started)
 				continue
 			}
-			return SendBatchItemResult{Result: SendResult{Reason: ReasonNodeNotMatch}, Err: ErrStaleRoute}
+			return SendBatchItemResult{Result: SendResult{Reason: ReasonNodeNotMatch}, Err: ErrStaleRoute, PayloadNotRetained: !touchedLocal}
 		}
-		result = r.submitSingleTarget(target, prepared, &timing)
+		result = r.submitSingleTarget(target, prepared, &timing, &touchedLocal)
 		submissionUnknown = submissionUnknown || errors.Is(result.Err, errRouterSubmissionUnknown)
 		if shouldInvalidateRouterAuthority(result.Err) {
 			r.invalidateAppendAuthority(routeChannel, target)
@@ -388,6 +402,11 @@ func (r *Router) sendSingle(item SendBatchItem) (out SendBatchItemResult) {
 		}
 		if submissionUnknown {
 			result.Err = suppressNonSubmission(result.Err)
+		}
+		if !touchedLocal {
+			result.PayloadNotRetained = true
+		} else {
+			result.PayloadNotRetained = false
 		}
 		return result
 	}
@@ -687,7 +706,17 @@ func (r *Router) submitGroup(group routerBatchGroup) []SendBatchItemResult {
 	path := "remote"
 	results := make([]SendBatchItemResult, len(group.items))
 	activeItems, activePositions := activeRouterGroupItems(group.items, results, time.Now())
+	localSubmitted := false
 	finish := func() []SendBatchItemResult {
+		if !localSubmitted {
+			for i := range results {
+				results[i].PayloadNotRetained = true
+			}
+		} else {
+			for i := range results {
+				results[i].PayloadNotRetained = false
+			}
+		}
 		observeRouterGroup(r.observer, RouterObservation{Path: path, Result: routerResultsClass(results), Items: len(group.items), Duration: time.Since(startedAt)})
 		return results
 	}
@@ -740,6 +769,7 @@ func (r *Router) submitGroup(group routerBatchGroup) []SendBatchItemResult {
 	}
 	submitted = true
 	if local {
+		localSubmitted = true
 		submitCtx := ctx
 		var refScope sendtrace.AppendRPCReferenceScope
 		if sendtrace.Enabled() {
@@ -765,7 +795,7 @@ func (r *Router) submitGroup(group routerBatchGroup) []SendBatchItemResult {
 	return finishActive(activeResults)
 }
 
-func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, timing *contract.RoutingFailureDiagnostics) SendBatchItemResult {
+func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, timing *contract.RoutingFailureDiagnostics, touchedLocal *bool) SendBatchItemResult {
 	startedAt := time.Now()
 	submitted := false
 	path := "remote"
@@ -827,6 +857,9 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 	}
 	submitted = true
 	if local {
+		if touchedLocal != nil {
+			*touchedLocal = true
+		}
 		started := time.Now()
 		timing.LocalAttempts++
 		submitCtx := ctx

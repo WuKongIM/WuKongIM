@@ -3,6 +3,8 @@ package gateway
 import gatewaytypes "github.com/WuKongIM/WuKongIM/pkg/gateway/types"
 
 type Handler = gatewaytypes.Handler
+type FrameReleaser = gatewaytypes.FrameReleaser
+type FrameReleaseControl = gatewaytypes.FrameReleaseControl
 type SendBatchItem = gatewaytypes.SendBatchItem
 type SendOrderKey = gatewaytypes.SendOrderKey
 type SendOrderKeyer = gatewaytypes.SendOrderKeyer
