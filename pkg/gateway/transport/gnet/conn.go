@@ -729,14 +729,29 @@ func (c *stateConn) writeTCPOwned(data []byte, releaser transport.OwnedPayloadRe
 				return transport.ErrOutboundBytesExceeded
 			}
 		}
-		if !c.state.loopOutbound.enqueueOrClaimAnchor(c.state, data, tracked) {
+		anchor, trigger := c.state.loopOutbound.submit(c.state, data, tracked)
+		if !trigger {
 			c.state.outboundSubmitMu.Unlock()
 			if tracked {
 				c.state.observeTransportSnapshot(snapshot)
 			}
 			return nil
 		}
-		err := c.state.triggerLoopOutboundAnchor(data, tracked)
+		if anchor.state != c.state {
+			// Threshold flush popped a sibling connection's queued write as
+			// the anchor; release our outboundSubmitMu before triggering it to
+			// avoid cross-connection lock ordering inversion.
+			c.state.outboundSubmitMu.Unlock()
+			if tracked {
+				c.state.observeTransportSnapshot(snapshot)
+			}
+			if err := anchor.state.triggerLoopOutboundAnchor(anchor.data, anchor.tracked); err != nil {
+				anchor.state.recordAsyncSubmitError(err)
+				c.state.loopOutbound.recoverAfterAnchorError()
+			}
+			return nil
+		}
+		err := c.state.triggerLoopOutboundAnchor(anchor.data, anchor.tracked)
 		if err != nil {
 			// Preserve FIFO reservation until callback or close so an ambiguous
 			// gnet Trigger error cannot release a still-referenced buffer.

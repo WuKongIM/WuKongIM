@@ -40,6 +40,11 @@ type Store struct {
 	// permissionMembers reuses cleared cohort members and their buffered wakeup
 	// channels, bounded to 2*sendPermissionCohortMaxActive and drained on Close.
 	permissionMembers []*sendPermissionCohortMember
+	// permissionMemberOverflowPool spills excess clean cohort members (zero
+	// Store or context references) when burst concurrency exceeds
+	// 2*sendPermissionCohortMaxActive while keeping channels isolated per Store
+	// (including testing/synctest bubbles).
+	permissionMemberOverflowPool sync.Pool
 	// permissionCohortPool reuses cleared cohort headers and their buffered seal
 	// channels, bounded to sendPermissionCohortMaxActive and drained on Close.
 	permissionCohortPool []*sendPermissionCohort

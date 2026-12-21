@@ -163,7 +163,7 @@ func (g *engineGroup) loopOutboundFor(loop gnetv2.EventLoop) *loopOutboundQueue 
 		g.loopOutbounds = make(map[gnetv2.EventLoop]*loopOutboundQueue)
 	}
 	if q = g.loopOutbounds[loop]; q == nil {
-		q = &loopOutboundQueue{}
+		q = &loopOutboundQueue{enableBurstCoalescing: true}
 		g.loopOutbounds[loop] = q
 	}
 	g.loopOutboundMu.Unlock()
@@ -175,6 +175,9 @@ func (g *engineGroup) resetLoopOutbounds() {
 		return
 	}
 	g.loopOutboundMu.Lock()
+	for _, q := range g.loopOutbounds {
+		q.close()
+	}
 	g.loopOutbounds = nil
 	g.loopOutboundMu.Unlock()
 }
@@ -532,6 +535,9 @@ func (g *engineGroup) OnTraffic(c gnetv2.Conn) (action gnetv2.Action) {
 	}
 	if len(buf) > 0 {
 		g.dispatchInbound(c, state, buf)
+	}
+	if state.loopOutbound != nil && state.loopOutbound.hasTimerPending.Load() {
+		state.loopOutbound.drainTimerPendingOnLoop()
 	}
 	return gnetv2.None
 }

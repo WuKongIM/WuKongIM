@@ -3,6 +3,8 @@ package gnet
 import (
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	gnetv2 "github.com/panjf2000/gnet/v2"
 )
@@ -15,6 +17,18 @@ const (
 	// maxRetainedLoopOutboundCap caps idle backing capacity on per-EventLoop
 	// outbound batch slices after burst traffic subsides.
 	maxRetainedLoopOutboundCap = 1024
+	// loopOutboundBurstGap is the max inter-drain gap considered sustained
+	// outbound traffic on an EventLoop; sparser traffic uses the 0us fast path.
+	loopOutboundBurstGap = 2 * time.Millisecond
+	// loopOutboundBurstWindow bounds micro-coalescing wait during sustained
+	// bursts when neither OnTraffic piggyback nor flush threshold fires first.
+	loopOutboundBurstWindow = 250 * time.Microsecond
+	// loopOutboundBurstFlushCount triggers an immediate anchor flush once this
+	// many burst-queued writes accumulate without waiting out the timer window.
+	loopOutboundBurstFlushCount = 16
+	// loopOutboundBurstMinStreak requires consecutive active drains before
+	// arming the burst timer so idle/single-shot callers see 0us delay.
+	loopOutboundBurstMinStreak = 2
 )
 
 type loopOutboundItem struct {
@@ -25,15 +39,32 @@ type loopOutboundItem struct {
 
 // loopOutboundQueue coalesces concurrent TCP outbound submissions targeting
 // connections owned by the same gnet EventLoop onto a single HighPriority
-// AsyncWrite trigger while a drain is already scheduled.
+// AsyncWrite trigger (or zero-AsyncWrite OnTraffic piggyback drains during
+// sustained bursts) while preserving strict per-connection FIFO order.
 type loopOutboundQueue struct {
-	mu        sync.Mutex
-	scheduled bool
-	pending   []loopOutboundItem
-	drain     []loopOutboundItem
+	mu                    sync.Mutex
+	enableBurstCoalescing bool
+	scheduled             bool
+	anchorInFlight        bool
+	timerArmed            bool
+	closed                bool
+	burstStreak           uint8
+	lastDrainAt           time.Time
+	flushTimer            *time.Timer
+	hasTimerPending       atomic.Bool
+	pending               []loopOutboundItem
+	drain                 []loopOutboundItem
 }
 
 func (q *loopOutboundQueue) enqueueOrClaimAnchor(state *connState, data []byte, tracked bool) bool {
+	_, trigger := q.submit(state, data, tracked)
+	return trigger
+}
+
+// submit enqueues one TCP outbound write into the EventLoop batch queue.
+// When trigger is true, the caller MUST invoke anchor.state.triggerLoopOutboundAnchor
+// (outside any foreign connection's outboundSubmitMu if anchor.state != state).
+func (q *loopOutboundQueue) submit(state *connState, data []byte, tracked bool) (loopOutboundItem, bool) {
 	q.mu.Lock()
 	if q.scheduled {
 		q.pending = append(q.pending, loopOutboundItem{
@@ -41,12 +72,117 @@ func (q *loopOutboundQueue) enqueueOrClaimAnchor(state *connState, data []byte, 
 			data:    data,
 			tracked: tracked,
 		})
+		if q.timerArmed && len(q.pending) >= loopOutboundBurstFlushCount {
+			if q.flushTimer != nil {
+				q.flushTimer.Stop()
+			}
+			q.timerArmed = false
+			q.hasTimerPending.Store(false)
+			anchor, ok := q.popHeadLocked()
+			if ok {
+				q.anchorInFlight = true
+				q.mu.Unlock()
+				return anchor, true
+			}
+			q.clearScheduledLocked()
+		}
 		q.mu.Unlock()
-		return false
+		return loopOutboundItem{}, false
+	}
+	if q.enableBurstCoalescing &&
+		!q.closed &&
+		q.burstStreak >= loopOutboundBurstMinStreak &&
+		!q.lastDrainAt.IsZero() &&
+		time.Since(q.lastDrainAt) <= loopOutboundBurstGap {
+		q.pending = append(q.pending, loopOutboundItem{
+			state:   state,
+			data:    data,
+			tracked: tracked,
+		})
+		q.scheduled = true
+		q.timerArmed = true
+		q.hasTimerPending.Store(true)
+		if q.flushTimer == nil {
+			q.flushTimer = time.AfterFunc(loopOutboundBurstWindow, q.flushFromTimer)
+		} else {
+			q.flushTimer.Reset(loopOutboundBurstWindow)
+		}
+		q.mu.Unlock()
+		return loopOutboundItem{}, false
 	}
 	q.scheduled = true
+	q.anchorInFlight = true
 	q.mu.Unlock()
-	return true
+	return loopOutboundItem{
+		state:   state,
+		data:    data,
+		tracked: tracked,
+	}, true
+}
+
+func (q *loopOutboundQueue) flushFromTimer() {
+	q.mu.Lock()
+	if !q.timerArmed || q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.timerArmed = false
+	q.hasTimerPending.Store(false)
+	item, ok := q.popHeadLocked()
+	if !ok {
+		q.clearScheduledLocked()
+		q.mu.Unlock()
+		return
+	}
+	q.anchorInFlight = true
+	q.mu.Unlock()
+
+	if err := item.state.triggerLoopOutboundAnchor(item.data, item.tracked); err != nil {
+		item.state.recordAsyncSubmitError(err)
+		q.recoverAfterAnchorError()
+	}
+}
+
+// drainTimerPendingOnLoop runs exclusively on the owning gnet EventLoop
+// goroutine (e.g. at the end of OnTraffic) to drain burst-queued writes with
+// zero AsyncWrite allocations whenever no anchor AsyncWrite is in flight.
+func (q *loopOutboundQueue) drainTimerPendingOnLoop() {
+	if q == nil || !q.hasTimerPending.Load() {
+		return
+	}
+	q.mu.Lock()
+	if !q.timerArmed || q.anchorInFlight || q.closed {
+		q.mu.Unlock()
+		return
+	}
+	if q.flushTimer != nil {
+		q.flushTimer.Stop()
+	}
+	q.timerArmed = false
+	q.hasTimerPending.Store(false)
+	q.anchorInFlight = true
+	q.mu.Unlock()
+
+	q.drainLoop()
+}
+
+func (q *loopOutboundQueue) close() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.closed = true
+	if q.flushTimer != nil {
+		q.flushTimer.Stop()
+		q.flushTimer = nil
+	}
+	q.timerArmed = false
+	q.hasTimerPending.Store(false)
+	clear(q.pending)
+	q.pending = nil
+	clear(q.drain)
+	q.drain = nil
+	q.mu.Unlock()
 }
 
 func (q *loopOutboundQueue) popHeadLocked() (loopOutboundItem, bool) {
@@ -73,6 +209,9 @@ func (q *loopOutboundQueue) clearScheduledLocked() {
 		q.pending = nil
 	}
 	q.scheduled = false
+	q.anchorInFlight = false
+	q.timerArmed = false
+	q.hasTimerPending.Store(false)
 }
 
 // recoverAfterAnchorError re-anchors any sibling connections' queued writes
@@ -87,6 +226,7 @@ func (q *loopOutboundQueue) recoverAfterAnchorError() {
 			q.mu.Unlock()
 			return
 		}
+		q.anchorInFlight = true
 		q.mu.Unlock()
 		if err := item.state.triggerLoopOutboundAnchor(item.data, item.tracked); err != nil {
 			item.state.recordAsyncSubmitError(err)
@@ -97,12 +237,24 @@ func (q *loopOutboundQueue) recoverAfterAnchorError() {
 }
 
 // drainLoop runs exclusively on the gnet EventLoop goroutine inside the anchor
-// AsyncWrite callback, writing coalesced payloads directly via conn.Write.
+// AsyncWrite callback or OnTraffic piggyback, writing coalesced payloads
+// directly via conn.Write.
 func (q *loopOutboundQueue) drainLoop() {
 	processed := 0
 	for {
 		q.mu.Lock()
 		if len(q.pending) == 0 {
+			if q.enableBurstCoalescing {
+				now := time.Now()
+				if !q.lastDrainAt.IsZero() && now.Sub(q.lastDrainAt) <= loopOutboundBurstGap {
+					if q.burstStreak < 4 {
+						q.burstStreak++
+					}
+				} else {
+					q.burstStreak = 1
+				}
+				q.lastDrainAt = now
+			}
 			q.clearScheduledLocked()
 			q.mu.Unlock()
 			return
@@ -114,6 +266,7 @@ func (q *loopOutboundQueue) drainLoop() {
 				q.mu.Unlock()
 				return
 			}
+			q.anchorInFlight = true
 			q.mu.Unlock()
 			if err := next.state.triggerLoopOutboundAnchor(next.data, next.tracked); err != nil {
 				next.state.recordAsyncSubmitError(err)
@@ -151,7 +304,6 @@ func (q *loopOutboundQueue) drainLoop() {
 			}
 			processed++
 		}
-		q.drain = batch[:0]
 	}
 }
 

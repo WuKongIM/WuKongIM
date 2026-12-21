@@ -1155,6 +1155,8 @@ func (s *Store) acquireSendPermissionCohortMemberLocked(ctx context.Context, cos
 		m = s.permissionMembers[n-1]
 		s.permissionMembers[n-1] = nil
 		s.permissionMembers = s.permissionMembers[:n-1]
+	} else if v := s.permissionMemberOverflowPool.Get(); v != nil {
+		m = v.(*sendPermissionCohortMember)
 	} else {
 		m = &sendPermissionCohortMember{
 			done:     make(chan struct{}, 1),
@@ -1192,8 +1194,12 @@ func (s *Store) recycleSendPermissionCohortMemberLocked(m *sendPermissionCohortM
 		}
 	}
 	*m = sendPermissionCohortMember{done: done, cancelCh: cancelCh, cancelWakeFn: cancelWakeFn}
-	if !s.permissionCohortClosed && len(s.permissionMembers) < sendPermissionCohortMaxActive*2 {
-		s.permissionMembers = append(s.permissionMembers, m)
+	if !s.permissionCohortClosed {
+		if len(s.permissionMembers) < sendPermissionCohortMaxActive*2 {
+			s.permissionMembers = append(s.permissionMembers, m)
+		} else {
+			s.permissionMemberOverflowPool.Put(m)
+		}
 	}
 }
 
@@ -1792,6 +1798,8 @@ func (s *Store) CloseSendPermissionReads() {
 	s.permissionResultSlices = nil
 	clear(s.permissionMembers)
 	s.permissionMembers = nil
+	for s.permissionMemberOverflowPool.Get() != nil {
+	}
 	clear(s.permissionCohortPool)
 	s.permissionCohortPool = nil
 	clear(s.permissionExecCtxPool)

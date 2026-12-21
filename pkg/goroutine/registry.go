@@ -47,6 +47,13 @@ type Registry struct {
 
 	registerers []prometheus.Registerer
 	descriptors metricDescriptors
+
+	// Immutable catalog indices precomputed in New() so Prometheus scrapes emit
+	// metrics directly without allocating Registry.Snapshot() structs/maps.
+	sortedTasks      []TaskID
+	totalPromMetrics int
+	poolTaskSlot     map[TaskID]int
+	poolTaskCount    int
 }
 
 type taskState struct {
@@ -333,7 +340,15 @@ func New(opts ...Option) *Registry {
 		processTotal:     runtime.NumGoroutine,
 		descriptors:      newMetricDescriptors(),
 	}
+	sortedTasks := make([]TaskID, 0, len(catalog))
+	poolTaskSlot := make(map[TaskID]int)
+	totalPromMetrics := 0
 	for id, spec := range catalog {
+		sortedTasks = append(sortedTasks, id)
+		totalPromMetrics += 3
+		if spec.Kind == TaskKindPool {
+			totalPromMetrics += 5
+		}
 		registry.tasks[id] = &taskState{
 			labels: pprof.Labels("module", string(spec.Module), "task", spec.Name),
 			promLabels: prometheus.MakeLabelPairs(
@@ -345,6 +360,16 @@ func New(opts ...Option) *Registry {
 			registry.modules[spec.Module] = &moduleState{}
 		}
 	}
+	sort.Slice(sortedTasks, func(i, j int) bool { return sortedTasks[i] < sortedTasks[j] })
+	for _, id := range sortedTasks {
+		if catalog[id].Kind == TaskKindPool {
+			poolTaskSlot[id] = len(poolTaskSlot)
+		}
+	}
+	registry.sortedTasks = sortedTasks
+	registry.totalPromMetrics = totalPromMetrics
+	registry.poolTaskSlot = poolTaskSlot
+	registry.poolTaskCount = len(poolTaskSlot)
 	for _, opt := range opts {
 		opt(registry)
 	}
@@ -1128,21 +1153,53 @@ func (r *Registry) Collect(ch chan<- prometheus.Metric) {
 	r.collectWithDescriptors(ch, r.descriptors, nil)
 }
 
-func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metricDescriptors, taskLabels map[TaskID][]*dto.LabelPair) {
-	snapshot := r.Snapshot()
-	totalMetrics := 0
-	for _, module := range snapshot.Modules {
-		for _, task := range module.Tasks {
-			totalMetrics += 3
-			if task.Kind == TaskKindPool {
-				totalMetrics += 5
-			}
-		}
-	}
-	if totalMetrics == 0 {
+func (r *Registry) snapshotPoolMetricsInto(dst []PoolStats) {
+	if len(dst) == 0 {
 		return
 	}
-	slab := make([]goroutineFrozenMetric, totalMetrics)
+	r.poolsMu.RLock()
+	for _, registration := range r.pools {
+		slot, ok := r.poolTaskSlot[registration.task]
+		if !ok || slot >= len(dst) {
+			continue
+		}
+		stats := registration.snapshot()
+		cur := &dst[slot]
+		cur.Goroutines += clampNonNegative(stats.Goroutines)
+		cur.BusyTasks += clampNonNegative(stats.BusyTasks)
+		cur.Capacity += clampNonNegative(stats.Capacity)
+		cur.QueueDepth += clampNonNegative(stats.QueueDepth)
+		cur.QueueCapacity += clampNonNegative(stats.QueueCapacity)
+		cur.RejectedTotal += clampNonNegative(stats.RejectedTotal)
+	}
+	for task, retired := range r.retiredReject {
+		slot, ok := r.poolTaskSlot[task]
+		if !ok || slot >= len(dst) {
+			continue
+		}
+		dst[slot].RejectedTotal += retired
+	}
+	r.poolsMu.RUnlock()
+}
+
+func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metricDescriptors, taskLabels map[TaskID][]*dto.LabelPair) {
+	if r == nil {
+		fallbackRegistry.collectWithDescriptors(ch, desc, taskLabels)
+		return
+	}
+	if r.totalPromMetrics == 0 {
+		return
+	}
+	var poolStack [32]PoolStats
+	var poolStats []PoolStats
+	if r.poolTaskCount <= len(poolStack) {
+		poolStats = poolStack[:r.poolTaskCount]
+	} else {
+		poolStats = make([]PoolStats, r.poolTaskCount)
+	}
+	r.snapshotPoolMetricsInto(poolStats)
+
+	slab := make([]goroutineFrozenMetric, r.totalPromMetrics)
 	idx := 0
 	emit := func(d *prometheus.Desc, labels []*dto.LabelPair, vt prometheus.ValueType, val float64) {
 		slab[idx] = goroutineFrozenMetric{
@@ -1154,29 +1211,37 @@ func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metr
 		ch <- &slab[idx]
 		idx++
 	}
-	for _, module := range snapshot.Modules {
-		for _, task := range module.Tasks {
-			var labels []*dto.LabelPair
-			if taskLabels != nil {
-				labels = taskLabels[task.Task]
-			} else if state := r.tasks[task.Task]; state != nil {
-				labels = state.promLabels
+	for _, id := range r.sortedTasks {
+		spec := r.catalog[id]
+		state := r.tasks[id]
+		var pool PoolStats
+		if spec.Kind == TaskKindPool {
+			if slot, ok := r.poolTaskSlot[id]; ok {
+				pool = poolStats[slot]
 			}
-			if labels == nil {
-				labels = prometheus.MakeLabelPairs(desc.active, []string{string(module.Module), task.Name, string(task.Kind)})
-			}
-			emit(desc.active, labels, prometheus.GaugeValue, float64(task.Active))
-			emit(desc.started, labels, prometheus.CounterValue, float64(task.TotalStarted))
-			emit(desc.panics, labels, prometheus.CounterValue, float64(task.PanicCount))
-			if task.Kind != TaskKindPool {
-				continue
-			}
-			emit(desc.poolBusy, labels, prometheus.GaugeValue, float64(task.BusyTasks))
-			emit(desc.poolCapacity, labels, prometheus.GaugeValue, float64(task.PoolCapacity))
-			emit(desc.poolQueueCap, labels, prometheus.GaugeValue, float64(task.QueueCapacity))
-			emit(desc.poolQueue, labels, prometheus.GaugeValue, float64(task.QueueDepth))
-			emit(desc.poolRejected, labels, prometheus.CounterValue, float64(task.RejectedTotal))
 		}
+		active := state.active.Load() + pool.Goroutines
+		updatePeak(&state.peak, active)
+		var labels []*dto.LabelPair
+		if taskLabels != nil {
+			labels = taskLabels[id]
+		} else if state != nil {
+			labels = state.promLabels
+		}
+		if labels == nil {
+			labels = prometheus.MakeLabelPairs(desc.active, []string{string(spec.Module), spec.Name, string(spec.Kind)})
+		}
+		emit(desc.active, labels, prometheus.GaugeValue, float64(active))
+		emit(desc.started, labels, prometheus.CounterValue, float64(state.started.Load()))
+		emit(desc.panics, labels, prometheus.CounterValue, float64(state.panics.Load()))
+		if spec.Kind != TaskKindPool {
+			continue
+		}
+		emit(desc.poolBusy, labels, prometheus.GaugeValue, float64(pool.BusyTasks))
+		emit(desc.poolCapacity, labels, prometheus.GaugeValue, float64(pool.Capacity))
+		emit(desc.poolQueueCap, labels, prometheus.GaugeValue, float64(pool.QueueCapacity))
+		emit(desc.poolQueue, labels, prometheus.GaugeValue, float64(pool.QueueDepth))
+		emit(desc.poolRejected, labels, prometheus.CounterValue, float64(pool.RejectedTotal))
 	}
 }
 

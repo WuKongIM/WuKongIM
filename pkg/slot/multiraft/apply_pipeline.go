@@ -42,6 +42,11 @@ type applyQueue struct {
 	enqueueReservations int
 }
 
+const (
+	maxApplyQueueFree       = 32
+	maxRetainedApplyTaskCap = 64
+)
+
 type applyPipeline struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
@@ -51,6 +56,9 @@ type applyPipeline struct {
 	ready  []*applyQueue
 	// readyHead is the next ready queue offset, avoiding O(n) front removal.
 	readyHead int
+	// queueFree caches retired non-closed *applyQueue structs and bounded task
+	// slices to avoid per-commit allocations across idle->active Slot cycles.
+	queueFree []*applyQueue
 	// observer receives low-cardinality async apply pipeline observations.
 	observer ApplyPipelineObserver
 }
@@ -134,7 +142,7 @@ func (p *applyPipeline) enqueue(task applyTask) error {
 	}
 	q := p.queues[slotID]
 	if q == nil {
-		q = &applyQueue{slotID: slotID}
+		q = p.acquireQueueLocked(slotID)
 		p.queues[slotID] = q
 	}
 	if q.closed {
@@ -287,6 +295,21 @@ func (q *applyQueue) taskLenLocked() int {
 	return len(q.tasks) - q.taskHead
 }
 
+func (p *applyPipeline) acquireQueueLocked(slotID SlotID) *applyQueue {
+	if n := len(p.queueFree); n > 0 {
+		q := p.queueFree[n-1]
+		p.queueFree[n-1] = nil
+		p.queueFree = p.queueFree[:n-1]
+		q.slotID = slotID
+		q.taskHead = 0
+		q.running = false
+		q.closed = false
+		q.enqueueReservations = 0
+		return q
+	}
+	return &applyQueue{slotID: slotID}
+}
+
 func (p *applyPipeline) deleteQueueIfIdleLocked(slotID SlotID, q *applyQueue) {
 	if q == nil ||
 		p.queues[slotID] != q ||
@@ -296,6 +319,18 @@ func (p *applyPipeline) deleteQueueIfIdleLocked(slotID SlotID, q *applyQueue) {
 		return
 	}
 	delete(p.queues, slotID)
+	// Never recycle closed queues so waitQueueRetired(slotID, q) retains strict
+	// pointer-identity fencing.
+	if !q.closed && !p.closed && len(p.queueFree) < maxApplyQueueFree {
+		q.slotID = 0
+		q.taskHead = 0
+		if cap(q.tasks) > maxRetainedApplyTaskCap {
+			q.tasks = nil
+		} else {
+			q.tasks = q.tasks[:0]
+		}
+		p.queueFree = append(p.queueFree, q)
+	}
 	p.cond.Broadcast()
 }
 
@@ -377,6 +412,10 @@ func (p *applyPipeline) close() {
 	p.cond.Broadcast()
 	p.mu.Unlock()
 	p.wg.Wait()
+	p.mu.Lock()
+	clear(p.queueFree)
+	p.queueFree = nil
+	p.mu.Unlock()
 }
 
 func (p *applyPipeline) closeSlot(slotID SlotID) *applyQueue {
