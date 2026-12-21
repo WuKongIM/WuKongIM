@@ -29,6 +29,7 @@ type SynchronousRecvackHandler interface {
 // (fail-safe default) so paths that retain Payload never trigger reuse.
 type FrameReleaseControl struct {
 	allowRelease atomic.Bool
+	payloadLease any
 }
 
 // AllowRelease marks the associated SEND frame eligible for recycling once
@@ -44,10 +45,27 @@ func (c *FrameReleaseControl) Allowed() bool {
 	return c != nil && c.allowRelease.Load()
 }
 
-// Reset clears the release opt-in before a pooled batch record is reused.
+// SetPayloadLease binds the optional ref-counted payload lease owned by this
+// frame's pooled slab so local authority handlers can share the slab safely.
+func (c *FrameReleaseControl) SetPayloadLease(lease any) {
+	if c != nil {
+		c.payloadLease = lease
+	}
+}
+
+// PayloadLease returns the optional ref-counted payload lease attached by core.
+func (c *FrameReleaseControl) PayloadLease() any {
+	if c == nil {
+		return nil
+	}
+	return c.payloadLease
+}
+
+// Reset clears the release opt-in and lease reference before reuse.
 func (c *FrameReleaseControl) Reset() {
 	if c != nil {
 		c.allowRelease.Store(false)
+		c.payloadLease = nil
 	}
 }
 

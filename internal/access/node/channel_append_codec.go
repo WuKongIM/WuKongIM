@@ -339,10 +339,23 @@ func (a *channelAppendStringArena) materialize(body []byte, target *channelappen
 }
 
 func decodeChannelAppendRequest(body []byte) (channelAppendRequest, error) {
-	return decodeChannelAppendRequestInto(body, nil)
+	return decodeChannelAppendRequestIntoWithPool(body, nil, false)
 }
 
 func decodeChannelAppendRequestInto(body []byte, itemsBuf []channelAppendItem) (channelAppendRequest, error) {
+	return decodeChannelAppendRequestIntoWithPool(body, itemsBuf, false)
+}
+
+func releaseDecodedChannelAppendPayloadLeases(items []channelAppendItem) {
+	for i := range items {
+		if lease := items[i].Command.PayloadLease; lease != nil {
+			items[i].Command.PayloadLease = nil
+			lease.ReleasePayload()
+		}
+	}
+}
+
+func decodeChannelAppendRequestIntoWithPool(body []byte, itemsBuf []channelAppendItem, poolPayload bool) (channelAppendRequest, error) {
 	if !hasMagic(body, channelAppendRequestMagic[:]) && !hasMagic(body, channelAppendPublicationRequestMagic[:]) && !hasMagic(body, channelAppendDirectoryRequestMagic[:]) {
 		return channelAppendRequest{}, fmt.Errorf("internal/access/node: invalid channel append request codec")
 	}
@@ -362,10 +375,11 @@ func decodeChannelAppendRequestInto(body []byte, itemsBuf []channelAppendItem) (
 			return channelAppendRequest{}, fmt.Errorf("internal/access/node: missing prepared target route")
 		}
 	}
-	if req.Items, offset, err = readChannelAppendItemsArenaInto(body, offset, body[4], itemsBuf, arena); err != nil {
+	if req.Items, offset, err = readChannelAppendItemsArenaInto(body, offset, body[4], itemsBuf, arena, poolPayload); err != nil {
 		return channelAppendRequest{}, err
 	}
 	if offset != len(body) {
+		releaseDecodedChannelAppendPayloadLeases(req.Items)
 		return channelAppendRequest{}, fmt.Errorf("internal/access/node: trailing channel append request bytes")
 	}
 	arena.materialize(body, &req.Target)
@@ -538,7 +552,7 @@ func appendChannelAppendItems(dst []byte, items []channelAppendItem, version byt
 	return dst
 }
 
-func readChannelAppendItemsArenaInto(body []byte, offset int, version byte, itemsBuf []channelAppendItem, arena *channelAppendStringArena) ([]channelAppendItem, int, error) {
+func readChannelAppendItemsArenaInto(body []byte, offset int, version byte, itemsBuf []channelAppendItem, arena *channelAppendStringArena, poolPayload bool) ([]channelAppendItem, int, error) {
 	count, next, err := readUvarint(body, offset)
 	if err != nil {
 		return nil, offset, err
@@ -558,7 +572,8 @@ func readChannelAppendItemsArenaInto(body []byte, offset int, version byte, item
 		items = make([]channelAppendItem, int(count))
 	}
 	for i := range items {
-		if offset, err = readChannelAppendItemInto(body, offset, version, &items[i], arena); err != nil {
+		if offset, err = readChannelAppendItemInto(body, offset, version, &items[i], arena, poolPayload); err != nil {
+			releaseDecodedChannelAppendPayloadLeases(items[:i+1])
 			return nil, offset, err
 		}
 	}
@@ -570,10 +585,10 @@ func appendChannelAppendItem(dst []byte, item channelAppendItem, version byte) [
 	return appendVarint(dst, int64(item.Timeout))
 }
 
-func readChannelAppendItemInto(body []byte, offset int, version byte, item *channelAppendItem, arena *channelAppendStringArena) (int, error) {
+func readChannelAppendItemInto(body []byte, offset int, version byte, item *channelAppendItem, arena *channelAppendStringArena, poolPayload bool) (int, error) {
 	var timeout int64
 	var err error
-	if offset, err = readChannelAppendSendCommandInto(body, offset, version, &item.Command, arena); err != nil {
+	if offset, err = readChannelAppendSendCommandInto(body, offset, version, &item.Command, arena, poolPayload); err != nil {
 		return offset, err
 	}
 	if timeout, offset, err = readVarint(body, offset); err != nil {
@@ -625,7 +640,7 @@ func appendChannelAppendSendCommand(dst []byte, cmd channelappend.SendCommand, v
 	return dst
 }
 
-func readChannelAppendSendCommandInto(body []byte, offset int, version byte, cmd *channelappend.SendCommand, arena *channelAppendStringArena) (int, error) {
+func readChannelAppendSendCommandInto(body []byte, offset int, version byte, cmd *channelappend.SendCommand, arena *channelAppendStringArena, poolPayload bool) (int, error) {
 	var err error
 	if offset, err = arena.readInternedInto(body, offset, &cmd.FromUID); err != nil {
 		return offset, err
@@ -675,11 +690,30 @@ func readChannelAppendSendCommandInto(body []byte, offset int, version byte, cmd
 	}
 	cmd.Expire = uint32(expire)
 	offset = next
-	if cmd.Payload, offset, err = readBytes(body, offset); err != nil {
+	rawPayload, nextOff, err := readBytesBorrowed(body, offset)
+	if err != nil {
 		return offset, err
 	}
+	offset = nextOff
 	if cmd.NoPersist, offset, err = readChannelAppendBool(body, offset, "channel append no persist"); err != nil {
 		return offset, err
+	}
+	if len(rawPayload) == 0 {
+		cmd.Payload = nil
+	} else if poolPayload && !cmd.NoPersist {
+		if slab, lease := AcquireNodePayloadSlab(len(rawPayload)); slab != nil {
+			copy(slab, rawPayload)
+			cmd.Payload = slab
+			cmd.PayloadLease = lease
+		} else {
+			copied := make([]byte, len(rawPayload))
+			copy(copied, rawPayload)
+			cmd.Payload = copied
+		}
+	} else {
+		copied := make([]byte, len(rawPayload))
+		copy(copied, rawPayload)
+		cmd.Payload = copied
 	}
 	if cmd.SyncOnce, offset, err = readChannelAppendBool(body, offset, "channel append sync once"); err != nil {
 		return offset, err

@@ -43,6 +43,10 @@ type Store struct {
 	// permissionCohortPool reuses cleared cohort headers and their buffered seal
 	// channels, bounded to sendPermissionCohortMaxActive and drained on Close.
 	permissionCohortPool []*sendPermissionCohort
+	// permissionExecCtxPool reuses unobserved cleanly-canceled cohortExecContext
+	// instances separately from sendPermissionCohort so observed Done() channels
+	// retire only the small context without discarding the 64-slot cohort struct.
+	permissionExecCtxPool []*cohortExecContext
 	// permissionExecTimerMu is a leaf mutex protecting permissionExecTimers and
 	// permissionExecTimersClosed. It is strictly ordered below both
 	// permissionCohortMu and cohortExecContext.mu and never acquires another lock.

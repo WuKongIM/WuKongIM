@@ -140,6 +140,10 @@ type Node struct {
 	// invoked synchronously by Start, applySnapshot, or the control watch loop.
 	preferredLeaderReconciler taskExecutor
 	channels                  channelService
+	// channelsSupportsPayloadLease publishes whether the currently installed
+	// Channel service executes durable appends through QuorumLog and honors
+	// ch.Record.PayloadLease. Updated atomically whenever channels changes.
+	channelsSupportsPayloadLease atomic.Bool
 	// channelDataNodes tracks health-schedulable data nodes for default Channel placement.
 	channelDataNodes dataNodeView
 	// channelDataPlaneLease gates local Channel leader appends on fresh control visibility.
@@ -370,6 +374,7 @@ func withPreferredLeaderReconcileInterval(interval time.Duration) Option {
 func WithChannels(service *channels.Service) Option {
 	return func(n *Node) {
 		n.channels = service
+		n.updateChannelsPayloadLease(service)
 		n.defaultChannels = false
 	}
 }
@@ -975,6 +980,24 @@ func (n *Node) AppendChannel(ctx context.Context, req channelruntime.AppendReque
 // AppendChannelBatch appends a batch of messages through the hosted Channel service.
 func (n *Node) AppendChannelBatch(ctx context.Context, req channelruntime.AppendBatchRequest) (channelruntime.AppendBatchResult, error) {
 	return n.AppendChannelBatchInto(ctx, req, nil)
+}
+
+func (n *Node) updateChannelsPayloadLease(svc channelService) {
+	if n == nil {
+		return
+	}
+	if svc == nil {
+		n.channelsSupportsPayloadLease.Store(false)
+		return
+	}
+	sup, ok := svc.(interface{ SupportsPayloadLease() bool })
+	n.channelsSupportsPayloadLease.Store(ok && sup.SupportsPayloadLease())
+}
+
+// SupportsPayloadLease reports whether this node's hosted Channel service
+// honors ch.Message.PayloadLease across quorum and trailing-follower writes.
+func (n *Node) SupportsPayloadLease() bool {
+	return n != nil && n.channelsSupportsPayloadLease.Load()
 }
 
 type channelServiceAppendBatchInto interface {

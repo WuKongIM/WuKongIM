@@ -192,6 +192,7 @@ func (e *sendExecutor) dispatchDeferredBatch(shard int, tasks []asyncDispatchTas
 		}
 		record := &job.records[i]
 		*record = deferredSendRecord{job: job, lane: lane, task: task}
+		record.frameRelease.SetPayloadLease(task.frameReleaser)
 		if lane.tail == nil {
 			lane.head = record
 		} else {

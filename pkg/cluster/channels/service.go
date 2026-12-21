@@ -433,6 +433,16 @@ func NewService(cfg Config) (*Service, error) {
 // Runtime returns the Channel public cluster surface.
 func (s *Service) Runtime() ch.Cluster { return s.runtime }
 
+// SupportsPayloadLease reports whether the underlying Channel runtime executes
+// durable appends through QuorumLog and honors ch.Record.PayloadLease.
+func (s *Service) SupportsPayloadLease() bool {
+	if s == nil || s.runtime == nil {
+		return false
+	}
+	sup, ok := s.runtime.(interface{ SupportsPayloadLease() bool })
+	return ok && sup.SupportsPayloadLease()
+}
+
 // Server returns the Channel replication server surface.
 func (s *Service) Server() channeltransport.Server { return s.runtime }
 

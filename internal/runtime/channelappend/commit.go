@@ -22,6 +22,7 @@ type commitPorts struct {
 	agentGroupStates           AgentGroupStateReader
 	systemUIDs                 AgentGroupSystemChecker
 	agentGroupMetrics          AgentGroupMetricsObserver
+	supportsPayloadLease       bool
 }
 
 func (p commitPorts) hasPostCommitWork() bool {
@@ -92,6 +93,9 @@ type commitCompletedEvent struct {
 	// failures contains observation-only side-effect failures that must not change item completion.
 	failures        []commitCompletedItem
 	subscriberCache subscriberCache
+	// panicked marks completions produced by commitPanicCompletion so
+	// applyCommitCompletion fails safe and does not release PayloadLeases.
+	panicked bool
 }
 
 func (e *commitCompletedEvent) release() {
@@ -131,7 +135,9 @@ func (e commitEffect) run(runtimeCtx context.Context, ports commitPorts) commitC
 	cache := e.subscriberCache
 	for _, committed := range e.events {
 		event := committed.envelope
-		enqueuePersistAfterBestEffort(runtimeCtx, ports.persistAfter, event)
+		persistEvent := event
+		persistEvent.PayloadLease = nil
+		enqueuePersistAfterBestEffort(runtimeCtx, ports.persistAfter, persistEvent)
 		if !ports.hasRecipientWork() {
 			completion.items = append(completion.items, commitCompletedItem{event: event, checkpointSeq: event.MessageSeq})
 			continue
@@ -169,7 +175,9 @@ func enqueuePersistAfterBestEffort(ctx context.Context, enqueuer PersistAfterEnq
 }
 
 func commitPanicCompletion(effect commitEffect, recovered any) commitCompletedEvent {
-	return commitErrorCompletion(effect, effectPanicError(effectStagePostCommit, recovered), PostCommitFailureDetail{Phase: "panic"})
+	completion := commitErrorCompletion(effect, effectPanicError(effectStagePostCommit, recovered), PostCommitFailureDetail{Phase: "panic"})
+	completion.panicked = true
+	return completion
 }
 
 func commitErrorCompletion(effect commitEffect, err error, detail PostCommitFailureDetail) commitCompletedEvent {

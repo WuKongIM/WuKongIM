@@ -39,6 +39,15 @@ type InboxAppenderOptions struct {
 // durable boundary. It owns no worker, queue or connection execution scope.
 type InboxAppender struct{ options InboxAppenderOptions }
 
+// SupportsPayloadLease delegates PayloadLease support to the underlying durable appender.
+func (p *InboxAppender) SupportsPayloadLease() bool {
+	if p == nil || p.options.Next == nil {
+		return false
+	}
+	sup, ok := p.options.Next.(interface{ SupportsPayloadLease() bool })
+	return ok && sup.SupportsPayloadLease()
+}
+
 func NewInboxAppender(o InboxAppenderOptions) (*InboxAppender, error) {
 	if o.Attempts == 0 {
 		o.Attempts = 64

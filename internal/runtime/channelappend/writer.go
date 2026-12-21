@@ -512,7 +512,7 @@ func (w *channelWriter) admitPreparedLocked(target AuthorityTarget, future *Futu
 	handoffRejected := 0
 	for _, item := range outcome.canonicalResults {
 		if !preparedCommandMatchesTarget(target, item.command) {
-			setOutcomeResult(item.index, SendBatchItemResult{Err: ErrStaleRoute})
+			setOutcomeResult(item.index, SendBatchItemResult{Err: ErrStaleRoute, PayloadNotRetained: item.command.PayloadLease != nil})
 		}
 	}
 
@@ -528,7 +528,7 @@ func (w *channelWriter) admitPreparedLocked(target AuthorityTarget, future *Futu
 	matching := outcome.prepared[:0]
 	for _, item := range outcome.prepared {
 		if !preparedCommandMatchesTarget(target, item.Command) {
-			setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrStaleRoute})
+			setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrStaleRoute, PayloadNotRetained: item.Command.PayloadLease != nil})
 			continue
 		}
 		item.future = future
@@ -569,7 +569,7 @@ func (w *channelWriter) admitPreparedLocked(target AuthorityTarget, future *Futu
 							pendingFlags[item.Index] = false
 							pendingCount--
 						}
-						setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrChannelBusy})
+						setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrChannelBusy, PayloadNotRetained: item.Command.PayloadLease != nil})
 						handoffRejected++
 						continue
 					}
@@ -591,7 +591,7 @@ func (w *channelWriter) admitPreparedLocked(target AuthorityTarget, future *Futu
 					pendingFlags[item.Index] = false
 					pendingCount--
 				}
-				setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrChannelBusy})
+				setOutcomeResult(item.Index, SendBatchItemResult{Err: ErrChannelBusy, PayloadNotRetained: item.Command.PayloadLease != nil})
 			}
 		}
 	}
@@ -784,6 +784,7 @@ func (w *channelWriter) applyAppendCompletionWithPending(event appendCompletedEv
 	events := eventsStack[:0]
 	var releases []postCommitReservation
 	hasPostCommit := w.ports.commit.hasPostCommitWork()
+	canLease := w.ports.append.supportsPayloadLease() && (!hasPostCommit || w.ports.commit.supportsPayloadLease)
 	w.mu.Lock()
 	w.state.recyclePending(completedPending)
 	w.state.recordAppendCompletion(event)
@@ -813,6 +814,16 @@ func (w *channelWriter) applyAppendCompletionWithPending(event appendCompletedEv
 					completion.result.Err == nil &&
 					completion.result.Result.Reason == ReasonSuccess {
 					envelope := committedEnvelopeForAppend(completion.item, completion.appended)
+					if canLease && completion.item.Command.PayloadOwned && !completion.item.Command.NoPersist && completion.item.Command.PayloadLease != nil {
+						if len(completion.appended.Message.Payload) == 0 {
+							if completion.item.Command.PayloadLease.RetainPayload() {
+								envelope.PayloadLease = completion.item.Command.PayloadLease
+								completion.result.PayloadNotRetained = true
+							}
+						} else {
+							completion.result.PayloadNotRetained = true
+						}
+					}
 					w.state.enqueueCommitted(envelope, postCommitReservation{
 						future: completion.item.future,
 						index:  completion.item.Index,
@@ -823,6 +834,19 @@ func (w *channelWriter) applyAppendCompletionWithPending(event appendCompletedEv
 						future: completion.item.future,
 						index:  completion.item.Index,
 					})
+				}
+			}
+		} else if canLease {
+			for i := range next.items {
+				completion := &next.items[i]
+				if completion.committed &&
+					completion.traceErr == nil &&
+					completion.result.Err == nil &&
+					completion.result.Result.Reason == ReasonSuccess &&
+					completion.item.Command.PayloadOwned &&
+					!completion.item.Command.NoPersist &&
+					completion.item.Command.PayloadLease != nil {
+					completion.result.PayloadNotRetained = true
 				}
 			}
 		}
@@ -1035,11 +1059,16 @@ func (w *channelWriter) applyCommitCompletion(event commitCompletedEvent) {
 	if releaseCount > len(event.committed) {
 		releaseCount = len(event.committed)
 	}
+	var leasesStack [8]PayloadLease
+	leasesToRelease := leasesStack[:0]
 	// Release exact item ownership before clearing commitInflight. The advance
 	// loop may reuse the commit effect's backing slice as soon as the writer lock
 	// is dropped, while event.committed intentionally aliases that slice.
 	for _, committed := range event.committed[:releaseCount] {
 		w.ports.handoff.release(committed.reservation)
+		if !event.panicked && committed.envelope.PayloadLease != nil {
+			leasesToRelease = append(leasesToRelease, committed.envelope.PayloadLease)
+		}
 	}
 	if len(event.items) > 0 {
 		w.state.recordSubscriberCache(event.subscriberCache)
@@ -1049,6 +1078,9 @@ func (w *channelWriter) applyCommitCompletion(event commitCompletedEvent) {
 	}
 	w.ports.metrics.addPostCommitBacklog(w.state.commitBacklog() - backlogBefore)
 	w.mu.Unlock()
+	for _, lease := range leasesToRelease {
+		lease.ReleasePayload()
+	}
 	w.ports.metrics.observePressure()
 	observeEffect(w.ports.append.observer, EffectObservation{
 		Stage: effectStagePostCommit, Result: result, Items: len(event.items), Duration: event.duration,

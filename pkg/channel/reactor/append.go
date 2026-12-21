@@ -169,9 +169,12 @@ func appendRecordFromMessage(msg ch.Message, admittedAt time.Time, payloadsImmut
 	}
 	payload := msg.Payload
 	metadata := msg.PublicationMetadata
+	var payloadLease ch.PayloadLease
 	if !payloadsImmutable {
 		payload = append([]byte(nil), msg.Payload...)
 		metadata = append([]byte(nil), metadata...)
+	} else {
+		payloadLease = msg.PayloadLease
 	}
 	return ch.Record{
 		ID:                  msg.MessageID,
@@ -179,6 +182,7 @@ func appendRecordFromMessage(msg ch.Message, admittedAt time.Time, payloadsImmut
 		FromUID:             msg.FromUID,
 		ClientMsgNo:         msg.ClientMsgNo,
 		Payload:             payload,
+		PayloadLease:        payloadLease,
 		PublicationMetadata: metadata,
 		SizeBytes:           len(msg.Payload) + len(metadata),
 		ServerTimestampMS:   serverTimestampMS,

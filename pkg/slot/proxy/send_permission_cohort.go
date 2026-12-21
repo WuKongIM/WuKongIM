@@ -279,7 +279,7 @@ func (c *cohortExecContext) canRecycle() bool {
 type sendPermissionCohort struct {
 	// Arrival cutoff is checked under admission, even if timer scheduling lags.
 	collectUntil  time.Time
-	execCtx       cohortExecContext
+	execCtx       *cohortExecContext
 	cancelFn      context.CancelFunc
 	seal          chan struct{}
 	done          chan struct{}
@@ -296,7 +296,9 @@ func (c *sendPermissionCohort) cancel() {
 		c.cancelFn()
 		return
 	}
-	c.execCtx.cancel()
+	if c.execCtx != nil {
+		c.execCtx.cancel()
+	}
 }
 
 type permissionLocalTimerCancelNotifier interface {
@@ -1091,10 +1093,15 @@ func (s *Store) recycleSendPermissionCohortMemberLocked(m *sendPermissionCohortM
 }
 
 func (s *Store) recycleSendPermissionCohortLocked(c *sendPermissionCohort) {
-	if c == nil || c.done != nil || s.permissionCohortClosed || len(s.permissionCohortPool) >= sendPermissionCohortMaxActive {
+	if c == nil || c.done != nil || s.permissionCohortClosed {
 		return
 	}
-	if !c.execCtx.canRecycle() {
+	execCtx := c.execCtx
+	if execCtx != nil && execCtx.canRecycle() && len(s.permissionExecCtxPool) < sendPermissionCohortMaxActive {
+		*execCtx = cohortExecContext{}
+		s.permissionExecCtxPool = append(s.permissionExecCtxPool, execCtx)
+	}
+	if len(s.permissionCohortPool) >= sendPermissionCohortMaxActive {
 		return
 	}
 	seal := c.seal
@@ -1119,7 +1126,16 @@ func (s *Store) newSendPermissionCohortLocked(cutoff time.Time) *sendPermissionC
 	} else {
 		c = &sendPermissionCohort{seal: make(chan struct{}, 1)}
 	}
-	c.execCtx.store = s
+	var execCtx *cohortExecContext
+	if n := len(s.permissionExecCtxPool); n > 0 {
+		execCtx = s.permissionExecCtxPool[n-1]
+		s.permissionExecCtxPool[n-1] = nil
+		s.permissionExecCtxPool = s.permissionExecCtxPool[:n-1]
+	} else {
+		execCtx = &cohortExecContext{}
+	}
+	execCtx.store = s
+	c.execCtx = execCtx
 	c.collectUntil = cutoff
 	c.members = c.inlineMembers[:0]
 	if s.permissionCohorts == nil {
@@ -1356,7 +1372,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 			c.execCtx.cancel()
 		}
 	}()
-	var execution context.Context = &c.execCtx
+	var execution context.Context = c.execCtx
 	var attempts sendtrace.PermissionAttempts
 	var unique []PermissionMetadataRead
 	// Single-member fast path: skip map + [][]destination overhead for the
@@ -1673,6 +1689,8 @@ func (s *Store) CloseSendPermissionReads() {
 	s.permissionMembers = nil
 	clear(s.permissionCohortPool)
 	s.permissionCohortPool = nil
+	clear(s.permissionExecCtxPool)
+	s.permissionExecCtxPool = nil
 	s.permissionCohortMu.Unlock()
 	for _, t := range timers {
 		if t != nil {

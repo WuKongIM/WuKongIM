@@ -91,6 +91,15 @@ type cluster struct {
 	group *reactor.Group
 	// observer receives optional low-cardinality service stage metrics.
 	observer reactor.Observer
+	// usesQuorumLog reports whether leader appends flow through QuorumLog.
+	usesQuorumLog bool
+}
+
+// SupportsPayloadLease reports whether this channel service executes durable
+// leader appends through QuorumLog (retaining and releasing Record.PayloadLease
+// across quorum and trailing-follower writes).
+func (c *cluster) SupportsPayloadLease() bool {
+	return c != nil && c.usesQuorumLog
 }
 
 // New constructs a channel cluster facade.
@@ -140,7 +149,7 @@ func New(cfg Config) (ch.Cluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &cluster{group: group, observer: cfg.Observer}, nil
+	return &cluster{group: group, observer: cfg.Observer, usesQuorumLog: cfg.QuorumLog != nil}, nil
 }
 
 func (c *cluster) Tick(ctx context.Context) error {

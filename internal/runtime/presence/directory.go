@@ -61,6 +61,9 @@ type authoritySlot struct {
 	expiryBySeen map[int64]*expiryBucket
 	// expiryByKey locates the exact bucket membership for each indexed route.
 	expiryByKey map[identityKey]*expiryBucket
+	// expiryBucketFree caches cleared activity-second buckets to avoid per-second
+	// struct and map allocations during steady-state route touches.
+	expiryBucketFree []*expiryBucket
 	// nextID allocates shard-local pending route tokens.
 	nextID uint64
 	// recovered and recoveryOrder bound positive and negative UID reconstruction proofs.

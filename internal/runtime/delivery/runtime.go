@@ -682,6 +682,35 @@ func (r *Runtime) ReleasesDeliveryPlans() bool {
 	return r != nil
 }
 
+// ReleasesDeliveryPayloads reports whether Runtime guarantees that every
+// configured consumer of plan.Event.Payload (local session writer, remote owner
+// pusher, and offline recipient observer) finishes using or clones Payload
+// before plan.Release() runs.
+func (r *Runtime) ReleasesDeliveryPayloads() bool {
+	if r == nil {
+		return false
+	}
+	if r.sessionWriter != nil {
+		borrowed, ok := r.sessionWriter.(BorrowedPayloadSessionWriter)
+		if !ok || !borrowed.SupportsBorrowedPayload() {
+			return false
+		}
+	}
+	if r.remoteOwnerPusher != nil {
+		nonRetaining, ok := r.remoteOwnerPusher.(NonRetainingRemoteOwnerPusher)
+		if !ok || !nonRetaining.DoesNotRetainDeliveryPayload() {
+			return false
+		}
+	}
+	if r.offlineRecipientsObserver != nil {
+		nonRetaining, ok := r.offlineRecipientsObserver.(NonRetainingOfflinePayloadObserver)
+		if !ok || !nonRetaining.ClonesOfflinePayload() {
+			return false
+		}
+	}
+	return true
+}
+
 // EnqueueRecipientDeliveryPlan transfers ownership of one valid bounded plan.
 func (r *Runtime) EnqueueRecipientDeliveryPlan(ctx context.Context, plan onlinedelivery.RecipientDeliveryPlan) error {
 	started := time.Now()

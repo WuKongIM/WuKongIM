@@ -25,13 +25,39 @@ func isReleasingDeliveryEnqueuer(enqueuer OnlineDeliveryEnqueuer) bool {
 	return ok && rel.ReleasesDeliveryPlans()
 }
 
+func isPayloadLeaseDeliveryEnqueuer(enqueuer OnlineDeliveryEnqueuer) bool {
+	rel, ok := enqueuer.(NonRetainingDeliveryPayloadEnqueuer)
+	return ok && rel.ReleasesDeliveryPlans() && rel.ReleasesDeliveryPayloads()
+}
+
+// payloadLeasePlanReleaser releases one retained PayloadLease reference when a
+// RecipientDeliveryPlan completes on paths without a pooled plan backing.
+type payloadLeasePlanReleaser struct {
+	lease    PayloadLease
+	released atomic.Bool
+}
+
+func (r *payloadLeasePlanReleaser) Release() {
+	if r == nil {
+		return
+	}
+	if r.released.CompareAndSwap(false, true) {
+		lease := r.lease
+		r.lease = nil
+		if lease != nil {
+			lease.ReleasePayload()
+		}
+	}
+}
+
 // smallRecipientPlanBacking pools the 1-2 recipient and 1-2 target backing
 // arrays for person-chat RecipientDeliveryPlans consumed by a releasing
 // OnlineDeliveryEnqueuer.
 type smallRecipientPlanBacking struct {
-	refs       atomic.Int32
-	recipients [2]Recipient
-	targets    [2]onlinedelivery.RecipientTargetBatch
+	refs         atomic.Int32
+	payloadLease PayloadLease
+	recipients   [2]Recipient
+	targets      [2]onlinedelivery.RecipientTargetBatch
 }
 
 var smallPlanBackingPool = sync.Pool{
@@ -42,6 +68,7 @@ var smallPlanBackingPool = sync.Pool{
 
 func acquireSmallPlanBacking() *smallRecipientPlanBacking {
 	b := smallPlanBackingPool.Get().(*smallRecipientPlanBacking)
+	b.payloadLease = nil
 	b.refs.Store(1)
 	return b
 }
@@ -51,9 +78,14 @@ func (b *smallRecipientPlanBacking) Release() {
 		return
 	}
 	if b.refs.CompareAndSwap(1, 0) {
+		lease := b.payloadLease
+		b.payloadLease = nil
 		b.recipients = [2]Recipient{}
 		b.targets = [2]onlinedelivery.RecipientTargetBatch{}
 		smallPlanBackingPool.Put(b)
+		if lease != nil {
+			lease.ReleasePayload()
+		}
 	}
 }
 
@@ -82,6 +114,7 @@ func (t *planRefToken) Release() {
 type recipientPlanBacking struct {
 	refs             atomic.Int32
 	largeTier        bool
+	payloadLease     PayloadLease
 	recipients       []Recipient
 	targets          []onlinedelivery.RecipientTargetBatch
 	inlineTokens     [4]planRefToken
@@ -127,6 +160,7 @@ func acquireRecipientPlanBacking(recipientCount int) *recipientPlanBacking {
 		b = groupPlanBackingPool.Get().(*recipientPlanBacking)
 		b.largeTier = false
 	}
+	b.payloadLease = nil
 	b.inlineTokenCount = 0
 	b.extraTokenCount = 0
 	b.refs.Store(0)
@@ -200,6 +234,8 @@ func (b *recipientPlanBacking) recycle() {
 	if b == nil {
 		return
 	}
+	lease := b.payloadLease
+	b.payloadLease = nil
 	clear(b.recipients)
 	clear(b.targets)
 	for i := 0; i < b.inlineTokenCount; i++ {
@@ -236,9 +272,15 @@ func (b *recipientPlanBacking) recycle() {
 			largePlanBackingFreelist.count++
 		}
 		largePlanBackingFreelist.mu.Unlock()
+		if lease != nil {
+			lease.ReleasePayload()
+		}
 		return
 	}
 	groupPlanBackingPool.Put(b)
+	if lease != nil {
+		lease.ReleasePayload()
+	}
 }
 
 // Bound each snapshot read before the Slot store allocates its row page.
@@ -785,6 +827,9 @@ func dispatchSmallRecipientSetForMode(
 		)
 		if isReleasingDeliveryEnqueuer(enqueuer) {
 			backing := acquireSmallPlanBacking()
+			if event.PayloadLease != nil && isPayloadLeaseDeliveryEnqueuer(enqueuer) && event.PayloadLease.RetainPayload() {
+				backing.payloadLease = event.PayloadLease
+			}
 			recipientStorage = backing.recipients[:normCount:normCount]
 			copy(recipientStorage, norm[:normCount])
 			if sameTarget {
@@ -826,9 +871,11 @@ func dispatchSmallRecipientSetForMode(
 				}
 			}
 		}
+		planEvent := event
+		planEvent.PayloadLease = nil
 		plan := onlinedelivery.RecipientDeliveryPlan{
 			Mode:     mode,
-			Event:    event,
+			Event:    planEvent,
 			Targets:  targets,
 			Releaser: releaser,
 		}
@@ -996,7 +1043,11 @@ func dispatchRecipientPlansWithBacking(
 	// remain isolated without over-allocating per flushed plan.
 	var allTargets []onlinedelivery.RecipientTargetBatch
 	singlePlan := false
+	leaseEnqueuer := event.PayloadLease != nil && isPayloadLeaseDeliveryEnqueuer(enqueuer)
 	if backing != nil {
+		if leaseEnqueuer && event.PayloadLease.RetainPayload() {
+			backing.payloadLease = event.PayloadLease
+		}
 		allTargets = backing.ensureTargetsCap(totalTargetBatches)
 		singlePlan = totalRecipients <= batchSize
 		if singlePlan {
@@ -1008,6 +1059,8 @@ func dispatchRecipientPlansWithBacking(
 	} else {
 		allTargets = make([]onlinedelivery.RecipientTargetBatch, 0, totalTargetBatches)
 	}
+	planEvent := event
+	planEvent.PayloadLease = nil
 	planStart := 0
 	flush := func() error {
 		if len(allTargets) == planStart {
@@ -1020,10 +1073,12 @@ func dispatchRecipientPlansWithBacking(
 			} else {
 				releaser = backing.acquirePlanToken()
 			}
+		} else if leaseEnqueuer && event.PayloadLease.RetainPayload() {
+			releaser = &payloadLeasePlanReleaser{lease: event.PayloadLease}
 		}
 		plan := onlinedelivery.RecipientDeliveryPlan{
 			Mode:     mode,
-			Event:    event,
+			Event:    planEvent,
 			Targets:  allTargets[planStart:len(allTargets):len(allTargets)],
 			Releaser: releaser,
 		}

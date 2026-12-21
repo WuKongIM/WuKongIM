@@ -40,18 +40,23 @@ type batchAppenderInto interface {
 }
 
 type appendPorts struct {
-	commandChannels   runtimechannelid.CommandCodec
-	appender          Appender
-	idempotency       IdempotencyStore
-	observer          AppendObserver
-	clock             Clock
-	agentGroupStates  AgentGroupStateReader
-	agentGroupTail    AgentGroupTailReader
-	systemUIDs        AgentGroupSystemChecker
-	systemDeviceID    string
-	agentLoopAlerts   AgentLoopAlertObserver
-	agentGroupMetrics AgentGroupMetricsObserver
-	cancelPool        *appendCancelPool
+	commandChannels      runtimechannelid.CommandCodec
+	appender             Appender
+	idempotency          IdempotencyStore
+	observer             AppendObserver
+	clock                Clock
+	agentGroupStates     AgentGroupStateReader
+	agentGroupTail       AgentGroupTailReader
+	systemUIDs           AgentGroupSystemChecker
+	systemDeviceID       string
+	agentLoopAlerts      AgentLoopAlertObserver
+	agentGroupMetrics    AgentGroupMetricsObserver
+	cancelPool           *appendCancelPool
+	payloadLeaseAppender PayloadLeaseAppender
+}
+
+func (p appendPorts) supportsPayloadLease() bool {
+	return p.payloadLeaseAppender != nil && p.payloadLeaseAppender.SupportsPayloadLease()
 }
 
 type appendEffect struct {
@@ -468,6 +473,10 @@ func appendRequestInto(dst []Message, target AuthorityTarget, active []preparedS
 		if serverTimestampMS == 0 {
 			serverTimestampMS = time.Now().UnixMilli()
 		}
+		var payloadLease PayloadLease
+		if cmd.PayloadOwned && !cmd.NoPersist {
+			payloadLease = cmd.PayloadLease
+		}
 		req.Messages = append(req.Messages, Message{
 			MessageID:           cmd.MessageID,
 			ChannelID:           cmd.ChannelID,
@@ -480,6 +489,7 @@ func appendRequestInto(dst []Message, target AuthorityTarget, active []preparedS
 			TraceID:             cmd.TraceID,
 			ChannelKey:          cmd.ChannelKey,
 			Payload:             cmd.Payload,
+			PayloadLease:        payloadLease,
 			PublicationMetadata: cmd.PublicationMetadata,
 			SyncOnce:            cmd.SyncOnce,
 			RedDot:              cmd.RedDot,

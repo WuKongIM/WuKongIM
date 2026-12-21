@@ -171,6 +171,17 @@ type SendCommand struct {
 	// allocated, immutable buffers whose ownership has been transferred to the
 	// append pipeline. Default false preserves defensive cloning at every boundary.
 	PayloadOwned bool
+	// PayloadLease optionally binds a ref-counted pooled backing slab to Payload
+	// so local authority, quorum replication, and online delivery can recycle
+	// the slab once every owner completes. Cleared by Clone().
+	PayloadLease PayloadLease
+}
+
+// PayloadLease is an optional ref-counted lease on an immutable pooled Payload
+// byte slice. Leaving it nil preserves standard GC ownership.
+type PayloadLease interface {
+	RetainPayload() bool
+	ReleasePayload()
 }
 
 // Clone returns an independent copy of the send command.
@@ -179,6 +190,7 @@ func (c SendCommand) Clone() SendCommand {
 	c.PublicationMetadata = cloneBytes(c.PublicationMetadata)
 	c.MessageScopedUIDs = append([]string(nil), c.MessageScopedUIDs...)
 	c.PayloadOwned = false
+	c.PayloadLease = nil
 	return c
 }
 
@@ -309,6 +321,8 @@ type Message struct {
 	ChannelKey string
 	// Payload is the durable message body.
 	Payload []byte
+	// PayloadLease optionally pins a pooled Payload slab across quorum writes.
+	PayloadLease PayloadLease
 	// PublicationMetadata is bounded immutable content and its original expiry basis.
 	PublicationMetadata []byte
 	// SyncOnce marks this durable message as a one-shot command-sync entry.
@@ -323,6 +337,7 @@ type Message struct {
 func (m Message) Clone() Message {
 	m.Payload = cloneBytes(m.Payload)
 	m.PublicationMetadata = cloneBytes(m.PublicationMetadata)
+	m.PayloadLease = nil
 	return m
 }
 
@@ -426,6 +441,9 @@ type CommittedEnvelope struct {
 	ServerTimestampMS int64
 	// Payload is the writer-owned post-commit payload copy. Delivery paths treat it as immutable.
 	Payload []byte
+	// PayloadLease optionally pins a pooled Payload slab until post-commit and
+	// online delivery plans finish consuming Payload. Cleared by Clone().
+	PayloadLease PayloadLease
 	// PublicationMetadata is bounded immutable content and its original expiry basis.
 	PublicationMetadata []byte
 	// RedDot carries the client red-dot flag for delivery side effects.
@@ -439,6 +457,7 @@ type CommittedEnvelope struct {
 // Clone returns an independent copy of the committed envelope.
 func (e CommittedEnvelope) Clone() CommittedEnvelope {
 	e.Payload = cloneBytes(e.Payload)
+	e.PayloadLease = nil
 	e.PublicationMetadata = cloneBytes(e.PublicationMetadata)
 	e.MessageScopedUIDs = append([]string(nil), e.MessageScopedUIDs...)
 	return e

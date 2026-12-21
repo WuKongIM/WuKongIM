@@ -93,6 +93,40 @@ func routeSeenUnix(route Route) int64 {
 	return route.ConnectedUnix
 }
 
+const (
+	maxPooledExpiryBuckets    = 16
+	maxPooledExpiryBucketKeys = 512
+)
+
+func (s *authoritySlot) acquireExpiryBucketLocked(seenUnix int64) *expiryBucket {
+	if n := len(s.expiryBucketFree); n > 0 {
+		bucket := s.expiryBucketFree[n-1]
+		s.expiryBucketFree[n-1] = nil
+		s.expiryBucketFree = s.expiryBucketFree[:n-1]
+		bucket.seenUnix = seenUnix
+		bucket.heapIndex = -1
+		return bucket
+	}
+	return &expiryBucket{
+		seenUnix:  seenUnix,
+		heapIndex: -1,
+		keys:      make(map[identityKey]struct{}, 1),
+	}
+}
+
+func (s *authoritySlot) releaseExpiryBucketLocked(bucket *expiryBucket) {
+	if bucket == nil || len(s.expiryBucketFree) >= maxPooledExpiryBuckets {
+		return
+	}
+	if len(bucket.keys) > maxPooledExpiryBucketKeys {
+		return
+	}
+	clear(bucket.keys)
+	bucket.seenUnix = 0
+	bucket.heapIndex = -1
+	s.expiryBucketFree = append(s.expiryBucketFree, bucket)
+}
+
 func (s *authoritySlot) scheduleExpiryLocked(key identityKey, route Route) {
 	seenUnix := routeSeenUnix(route)
 	existing := s.expiryByKey[key]
@@ -111,11 +145,7 @@ func (s *authoritySlot) scheduleExpiryLocked(key identityKey, route Route) {
 	}
 	bucket := s.expiryBySeen[seenUnix]
 	if bucket == nil {
-		bucket = &expiryBucket{
-			seenUnix:  seenUnix,
-			heapIndex: -1,
-			keys:      make(map[identityKey]struct{}, 1),
-		}
+		bucket = s.acquireExpiryBucketLocked(seenUnix)
 		s.expiryBySeen[seenUnix] = bucket
 		s.expiryHeap.push(bucket)
 	}
@@ -143,6 +173,7 @@ func (s *authoritySlot) detachKeyFromExpiryBucketLocked(key identityKey, bucket 
 	if bucket.heapIndex >= 0 {
 		s.expiryHeap.removeAt(bucket.heapIndex)
 	}
+	s.releaseExpiryBucketLocked(bucket)
 }
 
 func (s *authoritySlot) expireLocked(now time.Time, ttl time.Duration, dir *Directory) ExpireResult {
@@ -175,6 +206,7 @@ func (s *authoritySlot) expireLocked(now time.Time, ttl time.Duration, dir *Dire
 				s.removeActiveWithoutExpiryLocked(key, route)
 				result.Expired++
 			}
+			s.releaseExpiryBucketLocked(bucket)
 		}
 		if result.Expired > 0 && s.generation == nil {
 			// Rotate legacy recovery proof generation once for the whole expiry pass

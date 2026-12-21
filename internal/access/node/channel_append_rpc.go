@@ -127,7 +127,7 @@ func releaseChannelAppendExecScratch(s *channelAppendExecScratch) {
 func (a *ChannelAppendAdapter) executeChannelAppendRPCInto(ctx context.Context, payload []byte, singleResultBuf *[1]channelappend.SendBatchItemResult) (channelAppendResponse, error) {
 	scratch := borrowChannelAppendExecScratch()
 	defer releaseChannelAppendExecScratch(scratch)
-	req, err := decodeChannelAppendRequestInto(payload, scratch.reqItems[:0])
+	req, err := decodeChannelAppendRequestIntoWithPool(payload, scratch.reqItems[:0], true)
 	if err != nil {
 		a.channelAppendRPCLogger().Warn("channel append rpc decode failed",
 			wklog.Event("internal.access.node.channel_append_decode_failed"),
@@ -140,6 +140,7 @@ func (a *ChannelAppendAdapter) executeChannelAppendRPCInto(ctx context.Context, 
 		scratch.reqItems = req.Items
 	}
 	if a == nil || a.channelAppend == nil {
+		releaseDecodedChannelAppendPayloadLeases(req.Items)
 		return channelAppendResponse{Status: rpcStatusRejected}, nil
 	}
 	baseCtx := ctx
@@ -169,6 +170,9 @@ func (a *ChannelAppendAdapter) executeChannelAppendRPCInto(ctx context.Context, 
 				item.Deadline = now.Add(req.Items[0].Timeout)
 			}
 			singleResultBuf[0] = single.SubmitOneForAuthority(ctx, req.Target, item)
+			if singleResultBuf[0].PayloadNotRetained && cmd.PayloadLease != nil {
+				cmd.PayloadLease.ReleasePayload()
+			}
 			return channelAppendResponse{Status: rpcStatusOK, Results: singleResultBuf[:]}, nil
 		}
 	}
@@ -194,6 +198,11 @@ func (a *ChannelAppendAdapter) executeChannelAppendRPCInto(ctx context.Context, 
 		}
 	}
 	results := a.channelAppend.SubmitForAuthority(ctx, req.Target, items)
+	for i := range items {
+		if i < len(results) && results[i].PayloadNotRetained && items[i].Command.PayloadLease != nil {
+			items[i].Command.PayloadLease.ReleasePayload()
+		}
+	}
 	return channelAppendResponse{Status: rpcStatusOK, Results: results}, nil
 }
 
