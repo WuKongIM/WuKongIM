@@ -143,6 +143,40 @@ type engineGroup struct {
 	nextConnID            atomic.Uint64
 	actors                atomic.Pointer[actorPool] // active actor pool for the running engine.
 	actorPressureRevision atomic.Uint64             // monotonic across engine restarts for shared actor pressure sources.
+
+	loopOutboundMu sync.RWMutex
+	loopOutbounds  map[gnetv2.EventLoop]*loopOutboundQueue
+}
+
+func (g *engineGroup) loopOutboundFor(loop gnetv2.EventLoop) *loopOutboundQueue {
+	if g == nil || loop == nil {
+		return nil
+	}
+	g.loopOutboundMu.RLock()
+	q := g.loopOutbounds[loop]
+	g.loopOutboundMu.RUnlock()
+	if q != nil {
+		return q
+	}
+	g.loopOutboundMu.Lock()
+	if g.loopOutbounds == nil {
+		g.loopOutbounds = make(map[gnetv2.EventLoop]*loopOutboundQueue)
+	}
+	if q = g.loopOutbounds[loop]; q == nil {
+		q = &loopOutboundQueue{}
+		g.loopOutbounds[loop] = q
+	}
+	g.loopOutboundMu.Unlock()
+	return q
+}
+
+func (g *engineGroup) resetLoopOutbounds() {
+	if g == nil {
+		return
+	}
+	g.loopOutboundMu.Lock()
+	g.loopOutbounds = nil
+	g.loopOutboundMu.Unlock()
 }
 
 func newEngineGroup(specs []transport.ListenerSpec) *engineGroup {
@@ -311,6 +345,7 @@ func (g *engineGroup) startEngine(runtimes []*listenerRuntime) error {
 	actors.start()
 	g.actors.Store(actors)
 
+	g.resetLoopOutbounds()
 	g.mu.Lock()
 	g.cycle = cycle
 	g.bootRuntimes = append([]*listenerRuntime(nil), runtimes...)
@@ -402,6 +437,7 @@ func (g *engineGroup) stopEngine(engine gnetv2.Engine, cycle *engineCycle) error
 		if actors := g.actors.Swap(nil); actors != nil {
 			actors.stop()
 		}
+		g.resetLoopOutbounds()
 	}
 	return err
 }
@@ -439,6 +475,11 @@ func (g *engineGroup) OnOpen(c gnetv2.Conn) (out []byte, action gnetv2.Action) {
 	}
 
 	state := newConnState(g.nextConnID.Add(1), c, runtime)
+	if state.mode == connModeTCP {
+		if loop := c.EventLoop(); loop != nil {
+			state.loopOutbound = g.loopOutboundFor(loop)
+		}
+	}
 	actors := g.actors.Load()
 	if actors == nil {
 		return nil, gnetv2.Close
@@ -605,6 +646,7 @@ func (g *engineGroup) handleWSBytes(c gnetv2.Conn, state *connState, buf []byte)
 func (g *engineGroup) OnClose(c gnetv2.Conn, err error) (action gnetv2.Action) {
 	state, _ := c.Context().(*connState)
 	if state != nil {
+		state.loopClosed = true
 		state.cancelProxyHandshake()
 		state.runtime.untrackConn(state)
 		state.enqueueClose(err)

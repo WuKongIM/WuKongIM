@@ -25,8 +25,19 @@ func NewBufferedPersonDirectoryTaskSource(node BufferedPersonDirectoryTaskNode) 
 	return bufferedPersonDirectoryTaskSource{BufferedPersonDirectoryTaskNode: node}
 }
 
+type localLeaderHashSlotsIntoNode interface {
+	LocalLeaderHashSlotsInto(context.Context, []metadb.HashSlot) ([]metadb.HashSlot, error)
+}
+
 func (s bufferedPersonDirectoryTaskSource) ListPersonDirectoryTaskPageInto(ctx context.Context, hashSlot metadb.HashSlot, after metadb.PersonDirectoryTaskCursor, limit int, dst []metadb.PersonDirectoryTask) ([]metadb.PersonDirectoryTask, metadb.PersonDirectoryTaskCursor, bool, error) {
 	return s.ScanPersonDirectoryTaskPageInto(ctx, hashSlot, after, limit, dst)
+}
+
+func (s bufferedPersonDirectoryTaskSource) ScanLocalLeaderHashSlotsInto(ctx context.Context, dst []metadb.HashSlot) ([]metadb.HashSlot, error) {
+	if into, ok := s.BufferedPersonDirectoryTaskNode.(localLeaderHashSlotsIntoNode); ok {
+		return into.LocalLeaderHashSlotsInto(ctx, dst)
+	}
+	return s.LocalLeaderHashSlots(ctx)
 }
 
 // PersonDirectoryMembershipNode exposes aligned create-if-absent projection

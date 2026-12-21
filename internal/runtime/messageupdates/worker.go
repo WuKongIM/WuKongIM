@@ -92,12 +92,22 @@ func (w *Worker) Stop(ctx context.Context) error {
 	w.mu.Unlock()
 	return nil
 }
+
+type localLeaderHashSlotsIntoSource interface {
+	LocalLeaderHashSlotsInto(context.Context, []metadb.HashSlot) ([]metadb.HashSlot, error)
+}
+
 func (w *Worker) run(ctx context.Context) {
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	cursors := make(map[metadb.HashSlot]metadb.MessageUpdatePendingCursor)
 	cleanup := make(map[metadb.HashSlot]metadb.MessageUpdateRetentionCursor)
 	active := make(map[metadb.HashSlot]bool)
+	var (
+		slotsBuf       []metadb.HashSlot
+		activeSlotsBuf []metadb.HashSlot
+	)
+	intoSource, hasIntoSource := w.source.(localLeaderHashSlotsIntoSource)
 	activeOffset := 0
 	offset := 0
 	failureCount := 0
@@ -114,27 +124,55 @@ func (w *Worker) run(ctx context.Context) {
 			continue
 		}
 		turn, cancel := context.WithTimeout(ctx, 4*time.Second)
-		slots, err := w.source.LocalLeaderHashSlots(turn)
+		var (
+			slots []metadb.HashSlot
+			err   error
+		)
+		if hasIntoSource {
+			slots, err = intoSource.LocalLeaderHashSlotsInto(turn, slotsBuf[:0])
+			if err == nil {
+				slotsBuf = slots
+			}
+		} else {
+			slots, err = w.source.LocalLeaderHashSlots(turn)
+		}
 		if err != nil {
 			failureCount++
 		}
 		if err == nil && len(slots) > 0 {
-			led := make(map[metadb.HashSlot]bool, len(slots))
+			var ledBits [256]bool
+			var ledOverflow map[metadb.HashSlot]bool
 			for _, s := range slots {
-				led[s] = true
+				if int(s) < len(ledBits) {
+					ledBits[s] = true
+				} else {
+					if ledOverflow == nil {
+						ledOverflow = make(map[metadb.HashSlot]bool)
+					}
+					ledOverflow[s] = true
+				}
 			}
 			for s := range cursors {
-				if !led[s] {
+				stillLed := false
+				if int(s) < len(ledBits) {
+					stillLed = ledBits[s]
+				} else if ledOverflow != nil {
+					stillLed = ledOverflow[s]
+				}
+				if !stillLed {
 					delete(cursors, s)
 					delete(cleanup, s)
 					delete(active, s)
 				}
 			}
-			activeSlots := make([]metadb.HashSlot, 0, len(active))
-			for _, slot := range slots {
-				if active[slot] {
-					activeSlots = append(activeSlots, slot)
+			activeSlots := activeSlotsBuf[:0]
+			if len(active) > 0 {
+				for _, slot := range slots {
+					if active[slot] {
+						activeSlots = append(activeSlots, slot)
+					}
 				}
+				activeSlotsBuf = activeSlots
 			}
 			selected, nextOffset, nextActiveOffset := selectRepairSlots(slots, activeSlots, offset, activeOffset)
 			offset, activeOffset = nextOffset, nextActiveOffset

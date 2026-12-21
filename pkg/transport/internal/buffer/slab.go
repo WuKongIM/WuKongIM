@@ -17,7 +17,15 @@ type slabEntry struct {
 }
 
 func (e *slabEntry) ReleasePooledBuffer() {
-	e.class.pool.Put(e)
+	c := e.class
+	c.freeMu.Lock()
+	if len(c.free) < c.maxFree {
+		c.free = append(c.free, e)
+		c.freeMu.Unlock()
+		return
+	}
+	c.freeMu.Unlock()
+	c.pool.Put(e)
 }
 
 func newSlabEntry(class *slabClass) *slabEntry {
@@ -30,8 +38,26 @@ func newSlabEntry(class *slabClass) *slabEntry {
 }
 
 type slabClass struct {
-	size int
-	pool sync.Pool
+	size    int
+	maxFree int
+	freeMu  sync.Mutex
+	free    []*slabEntry
+	pool    sync.Pool
+}
+
+func slabClassMaxFree(size int) int {
+	switch {
+	case size <= 4096:
+		return 32
+	case size <= 16384:
+		return 16
+	case size <= 65536:
+		return 8
+	case size <= 262144:
+		return 4
+	default:
+		return 2
+	}
 }
 
 // SlabPool owns fixed-size payload buffer classes.
@@ -59,6 +85,8 @@ func NewSlabPool(sizes []int) *SlabPool {
 	for i, size := range classes {
 		class := &pool.classes[i]
 		class.size = size
+		class.maxFree = slabClassMaxFree(size)
+		class.free = make([]*slabEntry, 0, class.maxFree)
 		class.pool = sync.Pool{
 			New: func() any {
 				return newSlabEntry(class)
@@ -81,9 +109,20 @@ func (p *SlabPool) Get(n int) core.OwnedBuffer {
 		if n > class.size {
 			continue
 		}
-		entry, ok := class.pool.Get().(*slabEntry)
-		if !ok || entry == nil || cap(entry.slab) < class.size {
-			entry = newSlabEntry(class)
+		var entry *slabEntry
+		class.freeMu.Lock()
+		if k := len(class.free); k > 0 {
+			entry = class.free[k-1]
+			class.free[k-1] = nil
+			class.free = class.free[:k-1]
+		}
+		class.freeMu.Unlock()
+		if entry == nil {
+			var ok bool
+			entry, ok = class.pool.Get().(*slabEntry)
+			if !ok || entry == nil || cap(entry.slab) < class.size {
+				entry = newSlabEntry(class)
+			}
 		}
 		payload := entry.slab[:n:n]
 		return entry.state.Acquire(payload)

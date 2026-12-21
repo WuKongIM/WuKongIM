@@ -2,10 +2,54 @@ package cluster
 
 import (
 	"context"
+	"sync"
 
 	"github.com/WuKongIM/WuKongIM/pkg/cluster/channels"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 )
+
+const (
+	channelRuntimeMetaChunkFreelistSlots = 32
+	maxPooledChannelRuntimeMetaChunkCap  = 16
+)
+
+var channelRuntimeMetaChunkFreelist struct {
+	mu    sync.Mutex
+	items [channelRuntimeMetaChunkFreelistSlots]*[]metadb.ChannelRuntimeMeta
+	count int
+}
+
+func acquireChannelRuntimeMetaChunkBuf() *[]metadb.ChannelRuntimeMeta {
+	channelRuntimeMetaChunkFreelist.mu.Lock()
+	if channelRuntimeMetaChunkFreelist.count > 0 {
+		channelRuntimeMetaChunkFreelist.count--
+		p := channelRuntimeMetaChunkFreelist.items[channelRuntimeMetaChunkFreelist.count]
+		channelRuntimeMetaChunkFreelist.items[channelRuntimeMetaChunkFreelist.count] = nil
+		channelRuntimeMetaChunkFreelist.mu.Unlock()
+		return p
+	}
+	channelRuntimeMetaChunkFreelist.mu.Unlock()
+	buf := make([]metadb.ChannelRuntimeMeta, 0, maxPooledChannelRuntimeMetaChunkCap)
+	return &buf
+}
+
+func releaseChannelRuntimeMetaChunkBuf(p *[]metadb.ChannelRuntimeMeta) {
+	if p == nil {
+		return
+	}
+	s := *p
+	clear(s)
+	if cap(s) > maxPooledChannelRuntimeMetaChunkCap {
+		return
+	}
+	*p = s[:0]
+	channelRuntimeMetaChunkFreelist.mu.Lock()
+	if channelRuntimeMetaChunkFreelist.count < channelRuntimeMetaChunkFreelistSlots {
+		channelRuntimeMetaChunkFreelist.items[channelRuntimeMetaChunkFreelist.count] = p
+		channelRuntimeMetaChunkFreelist.count++
+	}
+	channelRuntimeMetaChunkFreelist.mu.Unlock()
+}
 
 // ScanChannelRuntimeMetaSlotPage reads one channel runtime metadata page for a physical Slot.
 func (n *Node) ScanChannelRuntimeMetaSlotPage(ctx context.Context, slotID uint32, after metadb.ChannelRuntimeMetaCursor, limit int) ([]metadb.ChannelRuntimeMeta, metadb.ChannelRuntimeMetaCursor, bool, error) {
@@ -27,9 +71,16 @@ func (n *Node) ScanChannelRuntimeMetaSlotPage(ctx context.Context, slotID uint32
 
 // ListRepairScannerRuntimeMetaPage reads one repair-scanner page and preserves each row's owning hash slot.
 func (n *Node) ListRepairScannerRuntimeMetaPage(ctx context.Context, slotID uint32, after metadb.ChannelRuntimeMetaCursor, limit int) ([]channels.RepairScannerRuntimeMeta, metadb.ChannelRuntimeMetaCursor, bool, error) {
-	var out []channels.RepairScannerRuntimeMeta
+	return n.ListRepairScannerRuntimeMetaPageInto(ctx, slotID, after, limit, nil)
+}
+
+// ListRepairScannerRuntimeMetaPageInto reads one repair-scanner page into dst[:0]
+// when its capacity suffices, clearing stale tail entries on reuse.
+func (n *Node) ListRepairScannerRuntimeMetaPageInto(ctx context.Context, slotID uint32, after metadb.ChannelRuntimeMetaCursor, limit int, dst []channels.RepairScannerRuntimeMeta) ([]channels.RepairScannerRuntimeMeta, metadb.ChannelRuntimeMetaCursor, bool, error) {
+	clear(dst)
+	out := dst[:0]
 	cursor, done, err := n.scanChannelRuntimeMetaSlotPageEach(ctx, slotID, after, limit, func(hashSlot uint16, m metadb.ChannelRuntimeMeta) {
-		if out == nil {
+		if cap(out) < limit {
 			out = make([]channels.RepairScannerRuntimeMeta, 0, limit)
 		}
 		out = append(out, channels.RepairScannerRuntimeMeta{HashSlot: hashSlot, Meta: m})
@@ -116,6 +167,16 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 	if len(streams) == 0 {
 		return after, true, nil
 	}
+	defer func() {
+		for i := range streams {
+			if streams[i].pooledBuf != nil {
+				*streams[i].pooledBuf = streams[i].buf
+				releaseChannelRuntimeMetaChunkBuf(streams[i].pooledBuf)
+				streams[i].pooledBuf = nil
+				streams[i].buf = nil
+			}
+		}
+	}()
 	for i := len(streams)/2 - 1; i >= 0; i-- {
 		siftDownChannelRuntimeMetaStreams(streams, i)
 	}
@@ -136,6 +197,12 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 			continue
 		}
 		if top.done {
+			if top.pooledBuf != nil {
+				*top.pooledBuf = top.buf
+				releaseChannelRuntimeMetaChunkBuf(top.pooledBuf)
+				top.pooledBuf = nil
+				top.buf = nil
+			}
 			last := len(streams) - 1
 			streams[0] = streams[last]
 			streams[last] = channelRuntimeMetaMergeStream{}
@@ -161,11 +228,21 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 		if fetchLimit < 1 {
 			fetchLimit = 1
 		}
+		if top.pooledBuf == nil && fetchLimit <= maxPooledChannelRuntimeMetaChunkCap {
+			top.pooledBuf = acquireChannelRuntimeMetaChunkBuf()
+			top.buf = (*top.pooledBuf)[:0]
+		}
 		rows, nextCursor, done, err := n.defaultSlotMetaDB.ForHashSlot(top.hashSlot).ListChannelRuntimeMetaPageInto(ctx, top.cursor, fetchLimit, top.buf[:0])
 		if err != nil {
 			return metadb.ChannelRuntimeMetaCursor{}, false, err
 		}
 		if len(rows) == 0 {
+			if top.pooledBuf != nil {
+				*top.pooledBuf = rows
+				releaseChannelRuntimeMetaChunkBuf(top.pooledBuf)
+				top.pooledBuf = nil
+				top.buf = nil
+			}
 			last := len(streams) - 1
 			streams[0] = streams[last]
 			streams[last] = channelRuntimeMetaMergeStream{}
@@ -177,6 +254,9 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 		}
 		top.head = rows[0]
 		top.buf = rows
+		if top.pooledBuf != nil {
+			*top.pooledBuf = rows
+		}
 		top.idx = 1
 		top.cursor = nextCursor
 		top.done = done
@@ -192,6 +272,7 @@ type channelRuntimeMetaMergeStream struct {
 	hashSlot  uint16
 	head      metadb.ChannelRuntimeMeta
 	buf       []metadb.ChannelRuntimeMeta
+	pooledBuf *[]metadb.ChannelRuntimeMeta
 	idx       int
 	cursor    metadb.ChannelRuntimeMetaCursor
 	done      bool

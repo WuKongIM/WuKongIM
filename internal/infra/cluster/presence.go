@@ -198,6 +198,53 @@ func (c *PresenceAuthorityClient) ResolveRouteTarget(uid string) (presence.Route
 	return routeTargetFromClusterRoute(route), nil
 }
 
+type presenceAuthorityBatchRouterInto interface {
+	RouteAuthoritiesPartialInto([]string, []cluster.RouteAuthorityResult) ([]cluster.RouteAuthorityResult, error)
+}
+
+const (
+	presenceRouteAuthFreelistSlots = 16
+	maxPooledPresenceRouteAuthCap  = 1024
+)
+
+var presenceRouteAuthFreelist struct {
+	mu    sync.Mutex
+	items [presenceRouteAuthFreelistSlots]*[]cluster.RouteAuthorityResult
+	count int
+}
+
+func acquirePresenceRouteAuthBuf(n int) *[]cluster.RouteAuthorityResult {
+	presenceRouteAuthFreelist.mu.Lock()
+	if presenceRouteAuthFreelist.count > 0 {
+		presenceRouteAuthFreelist.count--
+		p := presenceRouteAuthFreelist.items[presenceRouteAuthFreelist.count]
+		presenceRouteAuthFreelist.items[presenceRouteAuthFreelist.count] = nil
+		presenceRouteAuthFreelist.mu.Unlock()
+		return p
+	}
+	presenceRouteAuthFreelist.mu.Unlock()
+	buf := make([]cluster.RouteAuthorityResult, 0, n)
+	return &buf
+}
+
+func releasePresenceRouteAuthBuf(p *[]cluster.RouteAuthorityResult) {
+	if p == nil {
+		return
+	}
+	s := *p
+	clear(s)
+	if cap(s) > maxPooledPresenceRouteAuthCap {
+		return
+	}
+	*p = s[:0]
+	presenceRouteAuthFreelist.mu.Lock()
+	if presenceRouteAuthFreelist.count < presenceRouteAuthFreelistSlots {
+		presenceRouteAuthFreelist.items[presenceRouteAuthFreelist.count] = p
+		presenceRouteAuthFreelist.count++
+	}
+	presenceRouteAuthFreelist.mu.Unlock()
+}
+
 // ResolveRouteTargets returns one aligned authority target result per input UID.
 func (c *PresenceAuthorityClient) ResolveRouteTargets(ctx context.Context, uids []string) []presence.RouteTargetResult {
 	results := make([]presence.RouteTargetResult, len(uids))
@@ -212,6 +259,34 @@ func (c *PresenceAuthorityClient) ResolveRouteTargets(ctx context.Context, uids 
 	}
 	if c == nil || c.node == nil {
 		return fillPresenceRouteTargetErrors(results, authoritypresence.ErrRouteNotReady)
+	}
+
+	if ar, ok := c.node.(presenceAuthorityBatchRouterInto); ok {
+		pooled := acquirePresenceRouteAuthBuf(len(uids))
+		auths, err := ar.RouteAuthoritiesPartialInto(uids, (*pooled)[:0])
+		*pooled = auths
+		defer releasePresenceRouteAuthBuf(pooled)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fillPresenceRouteTargetErrors(results, ctxErr)
+		}
+		if err != nil {
+			return fillPresenceRouteTargetErrors(results, mapPresenceRouteError(err))
+		}
+		if len(auths) != len(uids) {
+			return fillPresenceRouteTargetErrors(results, fmt.Errorf("%w: aligned route result count %d does not match uid count %d", authoritypresence.ErrRouteNotReady, len(auths), len(uids)))
+		}
+		for i, authResult := range auths {
+			if authResult.Err != nil {
+				results[i].Err = mapPresenceRouteError(authResult.Err)
+				continue
+			}
+			if authResult.Authority.LeaderNodeID == 0 {
+				results[i].Err = fmt.Errorf("%w: route leader is unknown", authoritypresence.ErrRouteNotReady)
+				continue
+			}
+			results[i].Target = routeTargetFromClusterAuthority(authResult.Authority)
+		}
+		return results
 	}
 
 	routes, err := c.node.RouteKeysPartial(uids)
@@ -1589,6 +1664,18 @@ func routeTargetFromClusterRoute(route cluster.Route) presence.RouteTarget {
 		ConfigEpoch:    route.ConfigEpoch,
 		RouteRevision:  route.Revision,
 		AuthorityEpoch: route.AuthorityEpoch,
+	}
+}
+
+func routeTargetFromClusterAuthority(authority cluster.RouteAuthority) presence.RouteTarget {
+	return presence.RouteTarget{
+		HashSlot:       authority.HashSlot,
+		SlotID:         authority.SlotID,
+		LeaderNodeID:   authority.LeaderNodeID,
+		LeaderTerm:     authority.LeaderTerm,
+		ConfigEpoch:    authority.ConfigEpoch,
+		RouteRevision:  authority.RouteRevision,
+		AuthorityEpoch: authority.AuthorityEpoch,
 	}
 }
 

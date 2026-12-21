@@ -149,6 +149,12 @@ type connState struct {
 	outboundRevision       uint64
 	outboundWriteFrameFree []*wsWritevFrame
 	outboundWrites         []outboundWrite
+
+	// loopOutbound points to the per-EventLoop outbound batch queue for TCP
+	// connections attached to a live gnet EventLoop. loopClosed is owned
+	// exclusively by that EventLoop goroutine (written in OnClose, read in drainLoop).
+	loopOutbound *loopOutboundQueue
+	loopClosed   bool
 }
 
 // outboundWrite owns one raw gnet submission until that submission's callback.
@@ -699,6 +705,51 @@ func (c *stateConn) writeTCPOwned(data []byte, releaser transport.OwnedPayloadRe
 			complete(err)
 			return nil
 		})
+	}
+	if c.state.loopOutbound != nil {
+		tracked := releaser != nil || complete != nil || c.state.maxOutboundBytes > 0
+		c.state.outboundSubmitMu.Lock()
+		if c.state.outboundSubmitErr != nil {
+			err := c.state.outboundSubmitErr
+			c.state.outboundSubmitMu.Unlock()
+			if releaser != nil {
+				releaser.ReleasePayload()
+			}
+			return err
+		}
+		var snapshot transportPressureSnapshot
+		if tracked {
+			var admitted bool
+			snapshot, admitted = c.state.beginOutboundWriteWithReleaser(len(data), nil, releaser, complete)
+			if !admitted {
+				c.state.outboundSubmitMu.Unlock()
+				if releaser != nil {
+					releaser.ReleasePayload()
+				}
+				return transport.ErrOutboundBytesExceeded
+			}
+		}
+		if !c.state.loopOutbound.enqueueOrClaimAnchor(c.state, data, tracked) {
+			c.state.outboundSubmitMu.Unlock()
+			if tracked {
+				c.state.observeTransportSnapshot(snapshot)
+			}
+			return nil
+		}
+		err := c.state.triggerLoopOutboundAnchor(data, tracked)
+		if err != nil {
+			// Preserve FIFO reservation until callback or close so an ambiguous
+			// gnet Trigger error cannot release a still-referenced buffer.
+			c.state.outboundSubmitErr = err
+		}
+		c.state.outboundSubmitMu.Unlock()
+		if tracked {
+			c.state.observeTransportSnapshot(snapshot)
+		}
+		if err != nil {
+			c.state.loopOutbound.recoverAfterAnchorError()
+		}
+		return err
 	}
 	if releaser == nil && complete == nil && c.state.maxOutboundBytes <= 0 {
 		return c.state.raw.AsyncWrite(data, nil)
