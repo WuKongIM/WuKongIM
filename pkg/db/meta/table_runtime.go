@@ -916,7 +916,9 @@ func (t Table[R]) stagePutIndexEntries(batch *engine.Batch, hashSlot HashSlot, r
 		}
 		var indexValue []byte
 		if index.StorePrimaryValue {
-			indexValue = append([]byte(nil), value...)
+			// engine.Batch.Set copies value into the Pebble batch immediately;
+			// cloning value here is redundant.
+			indexValue = value
 		}
 		if err := batch.Set(key, indexValue); err != nil {
 			return err

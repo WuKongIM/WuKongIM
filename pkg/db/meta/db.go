@@ -78,7 +78,13 @@ type MetaDB struct {
 	slotSnapshotSizeHints [fastHashSlotCount]atomic.Int64
 	slotSnapshotAvgBytes  atomic.Int64
 	msgUpdateImportCount  atomic.Int32
-	testLocked            []HashSlot
+	// batchBufMu guards the bounded GC-surviving batch slice-buffer freelist;
+	// drained on MetaDB.Close(). Never pools *Batch pointers themselves so
+	// closed *Batch handles remain permanently unusable.
+	batchBufMu     sync.Mutex
+	batchBufClosed bool
+	batchBufFree   []*metaBatchBufs
+	testLocked     []HashSlot
 }
 
 // NewDB creates a MetaDB backed by engine.
@@ -112,7 +118,15 @@ func (db *MetaDB) Close() {
 }
 
 func (db *MetaDB) close() {
-	if db == nil || db.committer == nil {
+	if db == nil {
+		return
+	}
+	db.batchBufMu.Lock()
+	db.batchBufClosed = true
+	clear(db.batchBufFree)
+	db.batchBufFree = nil
+	db.batchBufMu.Unlock()
+	if db.committer == nil {
 		return
 	}
 	db.committer.Close()

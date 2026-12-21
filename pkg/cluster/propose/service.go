@@ -84,11 +84,32 @@ func (s *Service) proposeOnceInternal(ctx context.Context, req Request, wantResu
 	if err != nil {
 		return nil, err
 	}
-	payload := EncodePayload(route.HashSlot, req.Command)
+	var payload []byte
 	var lastNotLeader error
-	for _, leader := range routeLeaderCandidates(route) {
+	if route.Leader != 0 {
 		var result []byte
-		result, err = s.proposeToLeaderInternal(ctx, route, leader, payload, wantResult)
+		result, payload, err = s.proposeToLeaderInternal(ctx, route, route.Leader, req.Command, payload, wantResult)
+		if !errors.Is(err, ErrNotLeader) {
+			return result, err
+		}
+		lastNotLeader = err
+	}
+	for i, peer := range route.Peers {
+		if peer == 0 || peer == route.Leader {
+			continue
+		}
+		dup := false
+		for j := 0; j < i; j++ {
+			if route.Peers[j] == peer {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		var result []byte
+		result, payload, err = s.proposeToLeaderInternal(ctx, route, peer, req.Command, payload, wantResult)
 		if !errors.Is(err, ErrNotLeader) {
 			return result, err
 		}
@@ -100,67 +121,76 @@ func (s *Service) proposeOnceInternal(ctx context.Context, req Request, wantResu
 	return nil, ErrNotLeader
 }
 
-func (s *Service) proposeToLeaderInternal(ctx context.Context, route routing.Route, leader uint64, payload []byte, wantResult bool) ([]byte, error) {
+func (s *Service) proposeToLeaderInternal(ctx context.Context, route routing.Route, leader uint64, command []byte, payload []byte, wantResult bool) ([]byte, []byte, error) {
 	if leader == s.localNode || s.slots.IsLocalLeader(route.SlotID) {
 		started := time.Now()
 		var result []byte
 		var err error
-		if wantResult {
-			if slots, ok := s.slots.(ResultSlotRuntime); ok {
-				result, err = slots.ProposeResult(ctx, route.SlotID, payload)
+		if direct, ok := s.slots.(DirectSlotRuntime); ok {
+			if wantResult {
+				result, err = direct.ProposeCommandResult(ctx, route.SlotID, route.HashSlot, command)
+			} else {
+				err = direct.ProposeCommand(ctx, route.SlotID, route.HashSlot, command)
+			}
+		} else {
+			if payload == nil {
+				payload = EncodePayload(route.HashSlot, command)
+			}
+			if wantResult {
+				if slots, ok := s.slots.(ResultSlotRuntime); ok {
+					result, err = slots.ProposeResult(ctx, route.SlotID, payload)
+				} else {
+					err = s.slots.Propose(ctx, route.SlotID, payload)
+				}
 			} else {
 				err = s.slots.Propose(ctx, route.SlotID, payload)
 			}
-		} else {
-			err = s.slots.Propose(ctx, route.SlotID, payload)
 		}
 		ObserveStage(ctx, stageMetaCreateProposeLocal, err, time.Since(started))
-		return result, err
+		return result, payload, err
 	}
 	if s.forward == nil {
-		return nil, fmt.Errorf("%w: missing forward client", ErrInvalidRequest)
+		return nil, payload, fmt.Errorf("%w: missing forward client", ErrInvalidRequest)
 	}
 	started := time.Now()
-	req := ForwardRequest{
-		SlotID:     route.SlotID,
-		HashSlot:   route.HashSlot,
-		Class:      ProposalClassFromContext(ctx),
-		WantResult: wantResult,
-		Payload:    payload,
-	}
 	var result []byte
 	var err error
-	if wantResult {
-		if forward, ok := s.forward.(ResultForwardClient); ok {
-			result, err = forward.ForwardProposeResult(ctx, leader, req)
+	if direct, ok := s.forward.(DirectForwardClient); ok {
+		cmdReq := ForwardCommandRequest{
+			SlotID:     route.SlotID,
+			HashSlot:   route.HashSlot,
+			Class:      ProposalClassFromContext(ctx),
+			WantResult: wantResult,
+			Command:    command,
+		}
+		if wantResult {
+			result, err = direct.ForwardProposeCommandResult(ctx, leader, cmdReq)
+		} else {
+			err = direct.ForwardProposeCommand(ctx, leader, cmdReq)
+		}
+	} else {
+		if payload == nil {
+			payload = EncodePayload(route.HashSlot, command)
+		}
+		req := ForwardRequest{
+			SlotID:     route.SlotID,
+			HashSlot:   route.HashSlot,
+			Class:      ProposalClassFromContext(ctx),
+			WantResult: wantResult,
+			Payload:    payload,
+		}
+		if wantResult {
+			if forward, ok := s.forward.(ResultForwardClient); ok {
+				result, err = forward.ForwardProposeResult(ctx, leader, req)
+			} else {
+				err = s.forward.ForwardPropose(ctx, leader, req)
+			}
 		} else {
 			err = s.forward.ForwardPropose(ctx, leader, req)
 		}
-	} else {
-		err = s.forward.ForwardPropose(ctx, leader, req)
 	}
 	ObserveStage(ctx, stageMetaCreateProposeForward, err, time.Since(started))
-	return result, err
-}
-
-func routeLeaderCandidates(route routing.Route) []uint64 {
-	candidates := make([]uint64, 0, 1+len(route.Peers))
-	seen := make(map[uint64]struct{}, 1+len(route.Peers))
-	add := func(nodeID uint64) {
-		if nodeID == 0 {
-			return
-		}
-		if _, ok := seen[nodeID]; ok {
-			return
-		}
-		seen[nodeID] = struct{}{}
-		candidates = append(candidates, nodeID)
-	}
-	add(route.Leader)
-	for _, peer := range route.Peers {
-		add(peer)
-	}
-	return candidates
+	return result, payload, err
 }
 
 func isLeaderChangeRetryable(err error) bool {

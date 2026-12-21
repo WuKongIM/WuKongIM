@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -1107,15 +1108,22 @@ func ValidateSubscriberCommandLimits(uids []string) error {
 }
 
 func encodeSubscribersCommand(cmdType uint8, channelID string, channelType int64, uids []string, subscriberMutationVersion ...uint64) []byte {
-	buf := make([]byte, 0, headerSize+len(channelID)+len(uids)*8+16)
+	sorted := normalizedStringSet(uids)
+	setSize := encodedStringSetSize(sorted)
+	hasVersion := len(subscriberMutationVersion) > 0 && subscriberMutationVersion[0] > 0
+	total := headerSize + (tlvOverhead + len(channelID)) + (tlvOverhead + 8) + (tlvOverhead + setSize)
+	if hasVersion {
+		total += tlvOverhead + 8
+	}
+	buf := make([]byte, 0, total)
 	buf = append(buf, commandVersion, cmdType)
 	buf = appendStringTLVField(buf, tagSubscriberChannelID, channelID)
 	buf = appendInt64TLVField(buf, tagSubscriberChannelType, channelType)
-	if len(subscriberMutationVersion) > 0 && subscriberMutationVersion[0] > 0 {
+	if hasVersion {
 		buf = appendUint64TLVField(buf, tagSubscriberMutationVersion, subscriberMutationVersion[0])
 	}
-	buf = appendBytesTLVField(buf, tagSubscriberUIDs, encodeStringSet(uids))
-	return buf
+	buf = appendTLVHeader(buf, tagSubscriberUIDs, setSize)
+	return appendEncodedStringSet(buf, sorted)
 }
 
 func encodedUserChannelMembershipEntrySize(membership metadb.UserChannelMembership, includeState bool) int {
@@ -2361,12 +2369,27 @@ func encodeUint64Slice(values []uint64) []byte {
 	return buf
 }
 
-func encodeStringSet(values []string) []byte {
+func isSortedUniqueStrings(values []string) bool {
+	for i := 1; i < len(values); i++ {
+		if values[i-1] >= values[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizedStringSet returns strictly ascending unique strings without copying
+// when values is already sorted and duplicate-free. Callers must treat the
+// returned slice as read-only.
+func normalizedStringSet(values []string) []string {
 	if len(values) == 0 {
 		return nil
 	}
+	if len(values) == 1 || isSortedUniqueStrings(values) {
+		return values
+	}
 	sorted := append([]string(nil), values...)
-	sort.Strings(sorted)
+	slices.Sort(sorted)
 	n := 1
 	for i := 1; i < len(sorted); i++ {
 		if sorted[i] == sorted[n-1] {
@@ -2375,8 +2398,37 @@ func encodeStringSet(values []string) []byte {
 		sorted[n] = sorted[i]
 		n++
 	}
-	sorted = sorted[:n]
-	return []byte(strings.Join(sorted, "\x00"))
+	return sorted[:n]
+}
+
+func encodedStringSetSize(sorted []string) int {
+	if len(sorted) == 0 {
+		return 0
+	}
+	total := len(sorted) - 1
+	for _, s := range sorted {
+		total += len(s)
+	}
+	return total
+}
+
+func appendEncodedStringSet(dst []byte, sorted []string) []byte {
+	for i, s := range sorted {
+		if i > 0 {
+			dst = append(dst, 0)
+		}
+		dst = append(dst, s...)
+	}
+	return dst
+}
+
+func encodeStringSet(values []string) []byte {
+	sorted := normalizedStringSet(values)
+	if len(sorted) == 0 {
+		return nil
+	}
+	buf := make([]byte, 0, encodedStringSetSize(sorted))
+	return appendEncodedStringSet(buf, sorted)
 }
 
 func decodeStringSet(data []byte) []string {

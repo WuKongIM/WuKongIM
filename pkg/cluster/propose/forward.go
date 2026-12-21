@@ -30,6 +30,30 @@ func (c *NetworkForwardClient) ForwardProposeResult(ctx context.Context, nodeID 
 	return c.forward(ctx, nodeID, req, true)
 }
 
+// ForwardProposeCommand encodes req into a single forward wire buffer and sends it to nodeID.
+func (c *NetworkForwardClient) ForwardProposeCommand(ctx context.Context, nodeID uint64, req ForwardCommandRequest) error {
+	_, err := c.forwardCommand(ctx, nodeID, req, false)
+	return err
+}
+
+// ForwardProposeCommandResult encodes req into a single forward wire buffer, sends it to nodeID, and returns remote apply bytes.
+func (c *NetworkForwardClient) ForwardProposeCommandResult(ctx context.Context, nodeID uint64, req ForwardCommandRequest) ([]byte, error) {
+	return c.forwardCommand(ctx, nodeID, req, true)
+}
+
+func (c *NetworkForwardClient) forwardCommand(ctx context.Context, nodeID uint64, req ForwardCommandRequest, wantResult bool) ([]byte, error) {
+	req.WantResult = wantResult
+	payload, err := EncodeForwardCommandRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	result, err := clusternet.CallOwnedPayload(ctx, c.caller, nodeID, clusternet.RPCSlotForwardPropose, payload)
+	if err != nil {
+		return nil, mapForwardError(err)
+	}
+	return result, nil
+}
+
 func (c *NetworkForwardClient) forward(ctx context.Context, nodeID uint64, req ForwardRequest, wantResult bool) ([]byte, error) {
 	req.WantResult = wantResult
 	payload, err := EncodeForwardRequest(req)
@@ -78,6 +102,7 @@ func (h *ForwardHandler) HandleRPC(ctx context.Context, payload []byte) ([]byte,
 
 var _ ForwardClient = (*NetworkForwardClient)(nil)
 var _ ResultForwardClient = (*NetworkForwardClient)(nil)
+var _ DirectForwardClient = (*NetworkForwardClient)(nil)
 
 func mapForwardError(err error) error {
 	if err == nil {

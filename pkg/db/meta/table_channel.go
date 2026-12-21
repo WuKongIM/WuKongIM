@@ -291,21 +291,34 @@ func (s *Shard) ListChannelsByChannelID(ctx context.Context, channelID string) (
 }
 
 func (s *Shard) stageChannel(batch *engine.Batch, primaryKey []byte, channel Channel) error {
+	return s.stageChannelWithState(batch, nil, primaryKey, channel)
+}
+
+func (s *Shard) stageChannelWithState(batch *engine.Batch, state *batchCommitState, primaryKey []byte, channel Channel) error {
+	if err := validateChannel(channel); err != nil {
+		return err
+	}
+	value := encodeChannelValue(channel)
+	if err := batch.Set(primaryKey, value); err != nil {
+		return err
+	}
+	if state != nil {
+		state.idxPKScratch[0] = String(channel.ChannelID)
+		state.idxPKScratch[1] = Int64Ordered(channel.ChannelType)
+		idxParts := state.idxPKScratch[:2]
+		idxKey, err := appendTableIndexScanPrefix(state.indexKeyScratch[:0], s.hashSlot, TableIDChannel, channelIDIndexID, idxParts)
+		clear(idxParts)
+		if err != nil {
+			return err
+		}
+		state.indexKeyScratch = idxKey[:0]
+		return batch.Set(idxKey, value)
+	}
 	pk, err := channelTable.primaryKey(channel)
 	if err != nil {
 		return err
 	}
-	value, err := channelTable.spec.EncodeValue(channel)
-	if err != nil {
-		return err
-	}
-	if err := batch.Set(primaryKey, value); err != nil {
-		return err
-	}
-	if err := channelTable.stagePutIndexEntries(batch, s.hashSlot, channel, pk, value); err != nil {
-		return err
-	}
-	return nil
+	return channelTable.stagePutIndexEntries(batch, s.hashSlot, channel, pk, value)
 }
 
 func (s *Shard) writeChannel(ctx context.Context, channel Channel, mode tableWriteMode) ([]byte, error) {

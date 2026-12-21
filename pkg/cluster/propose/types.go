@@ -97,6 +97,40 @@ type ResultSlotRuntime interface {
 	ProposeResult(context.Context, uint32, []byte) ([]byte, error)
 }
 
+// DirectSlotRuntime is an optional SlotRuntime extension allowing local leaders
+// to accept decoded (slotID, hashSlot, command) proposals directly without
+// allocating and immediately stripping a propose payload envelope.
+type DirectSlotRuntime interface {
+	// ProposeCommand submits command for hashSlot to local slotID.
+	ProposeCommand(ctx context.Context, slotID uint32, hashSlot uint16, command []byte) error
+	// ProposeCommandResult submits command for hashSlot to local slotID and returns apply bytes.
+	ProposeCommandResult(ctx context.Context, slotID uint32, hashSlot uint16, command []byte) ([]byte, error)
+}
+
+// ForwardCommandRequest carries an unframed command for single-allocation
+// remote forwarding over the existing forward-propose wire format.
+type ForwardCommandRequest struct {
+	// SlotID is the target physical Slot.
+	SlotID uint32
+	// HashSlot is the logical hash slot for Command.
+	HashSlot uint16
+	// Class is the proposal admission class for the target Slot runtime.
+	Class ProposalClass
+	// WantResult requests the remote handler to return Slot FSM apply bytes.
+	WantResult bool
+	// Command is the raw encoded Slot FSM command bytes (without the 3-byte propose prefix).
+	Command []byte
+}
+
+// DirectForwardClient is an optional ForwardClient extension that encodes the
+// forward frame and propose envelope in a single wire buffer allocation.
+type DirectForwardClient interface {
+	// ForwardProposeCommand forwards req to nodeID.
+	ForwardProposeCommand(context.Context, uint64, ForwardCommandRequest) error
+	// ForwardProposeCommandResult forwards req to nodeID and returns remote apply bytes.
+	ForwardProposeCommandResult(context.Context, uint64, ForwardCommandRequest) ([]byte, error)
+}
+
 // ForwardClient forwards proposals to remote Slot leaders.
 type ForwardClient interface {
 	// ForwardPropose forwards req to nodeID.

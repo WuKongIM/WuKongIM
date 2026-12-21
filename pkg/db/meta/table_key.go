@@ -205,10 +205,14 @@ func decodeTablePrimaryRowKey(prefix []byte, key []byte, layout KeyLayout, famil
 	return parts, true
 }
 
+func appendTableIndexScanPrefix(dst []byte, hashSlot HashSlot, tableID uint32, indexID uint16, prefixParts KeyParts) ([]byte, error) {
+	dst = appendIndexPrefix(dst, hashSlot, tableID, indexID)
+	return encodeKeyParts(dst, prefixParts)
+}
+
 func encodeTableIndexScanPrefix(hashSlot HashSlot, tableID uint32, indexID uint16, prefixParts KeyParts) ([]byte, error) {
 	key := make([]byte, 0, metaIndexPrefixLen+keyPartsEncodedSize(prefixParts))
-	key = appendIndexPrefix(key, hashSlot, tableID, indexID)
-	return encodeKeyParts(key, prefixParts)
+	return appendTableIndexScanPrefix(key, hashSlot, tableID, indexID, prefixParts)
 }
 
 func encodeTableIndexKey(hashSlot HashSlot, tableID uint32, indexID uint16, indexParts KeyParts, primary KeyParts) ([]byte, error) {

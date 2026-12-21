@@ -216,8 +216,8 @@ func applyEnsurePersonDirectoryTaskOp(ctx context.Context, state *batchCommitSta
 	task := op.task
 	key := ChannelKey{ChannelID: task.ChannelID, ChannelType: task.ChannelType}
 
-	var chKeyBuf [128]byte
-	channelKey := appendChannelRowKey(chKeyBuf[:0], hashSlot, key.ChannelID, key.ChannelType, channelPrimaryFamilyID)
+	channelKey := appendChannelRowKey(state.keyScratch1[:0], hashSlot, key.ChannelID, key.ChannelType, channelPrimaryFamilyID)
+	state.keyScratch1 = channelKey
 	channel, channelExists, err := state.loadChannel(ctx, channelKey, key.ChannelID, key.ChannelType)
 	if err != nil {
 		return err
@@ -225,8 +225,8 @@ func applyEnsurePersonDirectoryTaskOp(ctx context.Context, state *batchCommitSta
 	if channelExists && channel.DirectoryProjectionState == DirectoryProjectionReady {
 		return nil
 	}
-	var rtKeyBuf [128]byte
-	runtimeKey := appendChannelRuntimeMetaRowKey(rtKeyBuf[:0], hashSlot, key.ChannelID, key.ChannelType, channelRuntimeMetaPrimaryFamilyID)
+	runtimeKey := appendChannelRuntimeMetaRowKey(state.keyScratch2[:0], hashSlot, key.ChannelID, key.ChannelType, channelRuntimeMetaPrimaryFamilyID)
+	state.keyScratch2 = runtimeKey
 	runtimeMeta, runtimeExists, err := state.loadRuntimeMeta(ctx, hashSlot, runtimeKey, key.ChannelID, key.ChannelType)
 	if err != nil {
 		return err
@@ -248,20 +248,20 @@ func applyEnsurePersonDirectoryTaskOp(ctx context.Context, state *batchCommitSta
 	channel.DirectoryProjectionState = DirectoryProjectionPending
 	channel.DirectoryProjectionGeneration = generation
 	shard := Shard{db: state.db, hashSlot: hashSlot}
-	if err := shard.stageChannel(batch, channelKey, channel); err != nil {
+	if err := shard.stageChannelWithState(batch, state, channelKey, channel); err != nil {
 		return err
 	}
 	state.publishChannel(channelKey, channel)
 
-	var pkBuf [2]KeyPart
-	pkBuf[0] = String(key.ChannelID)
-	pkBuf[1] = Int64Ordered(key.ChannelType)
-	pk := pkBuf[:]
-	var taskKeyBuf [128]byte
-	primaryKey, err := appendTablePrimaryRowKey(taskKeyBuf[:0], hashSlot, personDirectoryTaskTable.spec.ID, pk, personDirectoryTaskTable.spec.Primary.FamilyID, personDirectoryTaskTable.spec.Primary.OmitFamilySuffix)
+	state.pkScratch[0] = String(key.ChannelID)
+	state.pkScratch[1] = Int64Ordered(key.ChannelType)
+	pk := state.pkScratch[:2]
+	defer clear(pk)
+	primaryKey, err := appendTablePrimaryRowKey(state.keyScratch2[:0], hashSlot, personDirectoryTaskTable.spec.ID, pk, personDirectoryTaskTable.spec.Primary.FamilyID, personDirectoryTaskTable.spec.Primary.OmitFamilySuffix)
 	if err != nil {
 		return err
 	}
+	state.keyScratch2 = primaryKey
 	existingTask, exists, err := personDirectoryTaskTable.loadBatchRow(state, hashSlot, pk, primaryKey)
 	if err != nil {
 		return err
@@ -273,10 +273,12 @@ func applyEnsurePersonDirectoryTaskOp(ctx context.Context, state *batchCommitSta
 		return nil
 	}
 	task.Generation = generation
-	value := make([]byte, 0, 24)
-	value = appendValueUint64(value, task.CommittedTail)
-	value = appendValueInt64(value, task.CreatedAt)
-	value = appendValueUint64(value, task.Generation)
+	start := len(state.valueSlab)
+	state.valueSlab = appendValueUint64(state.valueSlab, task.CommittedTail)
+	state.valueSlab = appendValueInt64(state.valueSlab, task.CreatedAt)
+	state.valueSlab = appendValueUint64(state.valueSlab, task.Generation)
+	end := len(state.valueSlab)
+	value := state.valueSlab[start:end:end]
 	if err := batch.Set(primaryKey, value); err != nil {
 		return err
 	}

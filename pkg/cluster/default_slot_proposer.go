@@ -60,33 +60,63 @@ func (p defaultSlotProposer) IsLocalLeader(slotID uint32) bool {
 
 // Propose submits one decoded cluster Slot command to the local Multi-Raft runtime.
 func (p defaultSlotProposer) Propose(ctx context.Context, slotID uint32, payload []byte) error {
-	if p.leaderCoalescer != nil {
-		if hashSlot, command, err := propose.DecodePayload(payload); err == nil {
-			if kind := personDirCoalesceKindFromCommand(command); kind != personDirCoalesceNone {
-				return p.leaderCoalescer.submitEncoded(ctx, kind, slotID, hashSlot, command)
-			}
-		}
+	if p.leaderCoalescer == nil && p.runtime == nil {
+		return propose.ErrInvalidRequest
 	}
-	_, err := p.propose(ctx, slotID, payload, false)
-	return err
+	hashSlot, command, err := propose.DecodePayloadView(payload)
+	if err != nil {
+		return err
+	}
+	return p.ProposeCommand(ctx, slotID, hashSlot, command)
 }
 
 // ProposeResult submits one decoded cluster Slot command and returns FSM apply bytes.
 func (p defaultSlotProposer) ProposeResult(ctx context.Context, slotID uint32, payload []byte) ([]byte, error) {
-	return p.propose(ctx, slotID, payload, true)
+	if p.runtime == nil {
+		return nil, propose.ErrInvalidRequest
+	}
+	hashSlot, command, err := propose.DecodePayloadView(payload)
+	if err != nil {
+		return nil, err
+	}
+	return p.ProposeCommandResult(ctx, slotID, hashSlot, command)
+}
+
+// ProposeCommand submits an already-unwrapped command for hashSlot to local slotID.
+func (p defaultSlotProposer) ProposeCommand(ctx context.Context, slotID uint32, hashSlot uint16, command []byte) error {
+	if p.leaderCoalescer != nil {
+		if kind := personDirCoalesceKindFromCommand(command); kind != personDirCoalesceNone {
+			return p.leaderCoalescer.submitEncoded(ctx, kind, slotID, hashSlot, command)
+		}
+	}
+	_, err := p.proposeCommand(ctx, slotID, hashSlot, command, false)
+	return err
+}
+
+// ProposeCommandResult submits an already-unwrapped command for hashSlot to local slotID and returns FSM apply bytes.
+func (p defaultSlotProposer) ProposeCommandResult(ctx context.Context, slotID uint32, hashSlot uint16, command []byte) ([]byte, error) {
+	return p.proposeCommand(ctx, slotID, hashSlot, command, true)
 }
 
 func (p defaultSlotProposer) propose(ctx context.Context, slotID uint32, payload []byte, wantResult bool) ([]byte, error) {
 	if p.runtime == nil {
 		return nil, propose.ErrInvalidRequest
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	hashSlot, command, err := propose.DecodePayload(payload)
+	hashSlot, command, err := propose.DecodePayloadView(payload)
 	if err != nil {
 		return nil, err
 	}
+	return p.proposeCommand(ctx, slotID, hashSlot, command, wantResult)
+}
+
+func (p defaultSlotProposer) proposeCommand(ctx context.Context, slotID uint32, hashSlot uint16, command []byte, wantResult bool) ([]byte, error) {
+	if p.runtime == nil {
+		return nil, propose.ErrInvalidRequest
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var err error
 	metaCreate := metafsm.IsCreateChannelRuntimeMetaCommand(command)
 	metaCreateCount := 0
 	if metaCreate {
@@ -266,6 +296,7 @@ func mapSlotApplyResult(command []byte, result []byte) error {
 
 var _ propose.SlotRuntime = defaultSlotProposer{}
 var _ propose.ResultSlotRuntime = defaultSlotProposer{}
+var _ propose.DirectSlotRuntime = defaultSlotProposer{}
 
 type defaultSlotProposalStageObserver struct {
 	observer propose.StageObserver

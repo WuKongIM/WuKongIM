@@ -22,12 +22,47 @@ func EncodePayload(hashSlot uint16, command []byte) []byte {
 	return out
 }
 
-// DecodePayload decodes a cluster Slot propose envelope.
+// DecodePayload decodes a cluster Slot propose envelope and returns an owned command copy.
 func DecodePayload(payload []byte) (uint16, []byte, error) {
+	hashSlot, view, err := DecodePayloadView(payload)
+	if err != nil {
+		return 0, nil, err
+	}
+	return hashSlot, append([]byte(nil), view...), nil
+}
+
+// DecodePayloadView decodes a cluster Slot propose envelope returning a read-only
+// sub-slice of payload without allocating. Callers must not mutate the returned
+// slice and must clone it before retaining it beyond payload's lifetime.
+func DecodePayloadView(payload []byte) (uint16, []byte, error) {
 	if len(payload) < 3 || payload[0] != payloadVersion {
 		return 0, nil, fmt.Errorf("%w: propose payload", ErrInvalidPayload)
 	}
-	return binary.BigEndian.Uint16(payload[1:3]), append([]byte(nil), payload[3:]...), nil
+	return binary.BigEndian.Uint16(payload[1:3]), payload[3:], nil
+}
+
+// EncodeForwardCommandRequest encodes req directly into the standard v3
+// forward-propose wire format in a single buffer allocation without first
+// allocating an intermediate EncodePayload slice.
+func EncodeForwardCommandRequest(req ForwardCommandRequest) ([]byte, error) {
+	if req.SlotID == 0 || len(req.Command) == 0 {
+		return nil, ErrInvalidRequest
+	}
+	req.Class = normalizeProposalClass(req.Class)
+	payloadLen := 3 + len(req.Command)
+	out := make([]byte, 13+payloadLen)
+	out[0] = forwardVersion
+	out[1] = byte(req.Class)
+	if req.WantResult {
+		out[2] = forwardFlagWantResult
+	}
+	binary.BigEndian.PutUint32(out[3:7], req.SlotID)
+	binary.BigEndian.PutUint16(out[7:9], req.HashSlot)
+	binary.BigEndian.PutUint32(out[9:13], uint32(payloadLen))
+	out[13] = payloadVersion
+	binary.BigEndian.PutUint16(out[14:16], req.HashSlot)
+	copy(out[16:], req.Command)
+	return out, nil
 }
 
 // EncodeForwardRequest encodes req for remote forwarding.

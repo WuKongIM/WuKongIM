@@ -80,9 +80,63 @@ type batchEnsureMembershipOp struct {
 	membership UserChannelMembership
 }
 
+const (
+	maxPooledMetaBatchBufs      = 64
+	maxPooledMetaBatchOps       = 256
+	maxPooledMetaBatchValueSlab = 16 << 10
+	maxPooledMetaBatchKeyBytes  = 512
+)
+
+// metaBatchBufs holds reusable grown slice backing buffers for MetaDB Batches.
+// Only the slice backing arrays are pooled (never *Batch itself), and Close
+// zeroes retained pointer-bearing slices in O(len) and drops oversized buffers.
+type metaBatchBufs struct {
+	ops                 []metaBatchOp
+	ensurePersonTaskOps []batchEnsurePersonTaskOp
+	ensureMembershipOps []batchEnsureMembershipOp
+	hashSlots           []HashSlot
+	lockedSlots         []HashSlot
+	valueSlab           []byte
+	keyScratch1         []byte
+	keyScratch2         []byte
+	indexKeyScratch     []byte
+}
+
+func (db *MetaDB) borrowBatchBufs() *metaBatchBufs {
+	if db == nil {
+		return nil
+	}
+	db.batchBufMu.Lock()
+	if n := len(db.batchBufFree); n > 0 {
+		bufs := db.batchBufFree[n-1]
+		db.batchBufFree[n-1] = nil
+		db.batchBufFree = db.batchBufFree[:n-1]
+		db.batchBufMu.Unlock()
+		return bufs
+	}
+	db.batchBufMu.Unlock()
+	return &metaBatchBufs{
+		keyScratch1:     make([]byte, 0, 192),
+		keyScratch2:     make([]byte, 0, 128),
+		indexKeyScratch: make([]byte, 0, 192),
+	}
+}
+
+func (db *MetaDB) releaseBatchBufs(bufs *metaBatchBufs) {
+	if db == nil || bufs == nil {
+		return
+	}
+	db.batchBufMu.Lock()
+	if !db.batchBufClosed && len(db.batchBufFree) < maxPooledMetaBatchBufs {
+		db.batchBufFree = append(db.batchBufFree, bufs)
+	}
+	db.batchBufMu.Unlock()
+}
+
 // Batch stages metadata mutations across one or more hash slots.
 type Batch struct {
 	db                      *MetaDB
+	pooledBufs              *metaBatchBufs
 	inlineOps               [4]metaBatchOp
 	ops                     []metaBatchOp
 	inlineSlotApplied       [1]batchSlotAppliedOp
@@ -146,6 +200,15 @@ type batchCommitState struct {
 	channelPublishes       map[string]Channel
 	channelDeletes         map[string]struct{}
 	deviceCredentialGroups map[deviceCredentialGroupKey]map[string]DeviceCredential
+	// Single-goroutine Commit scratch buffers reused across staged ops to avoid
+	// per-op stack escapes in applyEnsurePersonDirectoryTaskOp and
+	// applyEnsureUserChannelMembershipOp.
+	pkScratch       [4]KeyPart
+	idxPKScratch    [4]KeyPart
+	keyScratch1     []byte
+	keyScratch2     []byte
+	indexKeyScratch []byte
+	valueSlab       []byte
 }
 
 type tableRowOverlay struct {
@@ -165,7 +228,23 @@ type migrationTaskOverlay struct {
 
 // NewBatch creates an atomic metadata batch.
 func (db *MetaDB) NewBatch() *Batch {
-	return &Batch{db: db}
+	bufs := db.borrowBatchBufs()
+	b := &Batch{db: db, pooledBufs: bufs}
+	if bufs != nil {
+		if bufs.ops != nil {
+			b.ops = bufs.ops[:0]
+		}
+		if bufs.ensurePersonTaskOps != nil {
+			b.ensurePersonTaskOps = bufs.ensurePersonTaskOps[:0]
+		}
+		if bufs.ensureMembershipOps != nil {
+			b.ensureMembershipOps = bufs.ensureMembershipOps[:0]
+		}
+		if bufs.hashSlots != nil {
+			b.hashSlots = bufs.hashSlots[:0]
+		}
+	}
+	return b
 }
 
 // Close marks the batch unusable and releases staged operations.
@@ -174,14 +253,75 @@ func (b *Batch) Close() error {
 		return nil
 	}
 	b.closed = true
+	if bufs := b.pooledBufs; bufs != nil {
+		b.pooledBufs = nil
+		if cap(b.ops) > len(b.inlineOps) && cap(b.ops) <= maxPooledMetaBatchOps {
+			clear(b.ops)
+			bufs.ops = b.ops[:0]
+		} else {
+			bufs.ops = nil
+		}
+		if cap(b.ensurePersonTaskOps) > len(b.inlineEnsurePersonTasks) && cap(b.ensurePersonTaskOps) <= maxPooledMetaBatchOps {
+			clear(b.ensurePersonTaskOps)
+			bufs.ensurePersonTaskOps = b.ensurePersonTaskOps[:0]
+		} else {
+			bufs.ensurePersonTaskOps = nil
+		}
+		if cap(b.ensureMembershipOps) > len(b.inlineEnsureMemberships) && cap(b.ensureMembershipOps) <= maxPooledMetaBatchOps {
+			clear(b.ensureMembershipOps)
+			bufs.ensureMembershipOps = b.ensureMembershipOps[:0]
+		} else {
+			bufs.ensureMembershipOps = nil
+		}
+		if cap(b.hashSlots) > len(b.inlineHashSlots) && cap(b.hashSlots) <= maxPooledMetaBatchOps {
+			bufs.hashSlots = b.hashSlots[:0]
+		} else {
+			bufs.hashSlots = nil
+		}
+		if cap(b.lockedSlots) > len(b.inlineLocked) && cap(b.lockedSlots) <= maxPooledMetaBatchOps {
+			bufs.lockedSlots = b.lockedSlots[:0]
+		} else {
+			bufs.lockedSlots = nil
+		}
+		if cap(b.commitState.valueSlab) > 0 {
+			if cap(b.commitState.valueSlab) <= maxPooledMetaBatchValueSlab {
+				bufs.valueSlab = b.commitState.valueSlab[:0]
+			} else {
+				bufs.valueSlab = nil
+			}
+		}
+		if cap(b.commitState.keyScratch1) > 0 {
+			if cap(b.commitState.keyScratch1) <= maxPooledMetaBatchKeyBytes {
+				bufs.keyScratch1 = b.commitState.keyScratch1[:0]
+			} else {
+				bufs.keyScratch1 = nil
+			}
+		}
+		if cap(b.commitState.keyScratch2) > 0 {
+			if cap(b.commitState.keyScratch2) <= maxPooledMetaBatchKeyBytes {
+				bufs.keyScratch2 = b.commitState.keyScratch2[:0]
+			} else {
+				bufs.keyScratch2 = nil
+			}
+		}
+		if cap(b.commitState.indexKeyScratch) > 0 {
+			if cap(b.commitState.indexKeyScratch) <= maxPooledMetaBatchKeyBytes {
+				bufs.indexKeyScratch = b.commitState.indexKeyScratch[:0]
+			} else {
+				bufs.indexKeyScratch = nil
+			}
+		}
+		b.db.releaseBatchBufs(bufs)
+	}
 	b.ops = nil
 	b.slotAppliedOps = nil
 	b.recoveryOps = nil
 	b.ensurePersonTaskOps = nil
 	b.ensureMembershipOps = nil
 	b.lastSubscriberReadOp1 = 0
-	b.commitState.ops = nil
+	b.commitState = batchCommitState{}
 	b.hashSlots = nil
+	b.lockedSlots = nil
 	b.hashSlotSeen = nil
 	b.dirtySlotLen = 0
 	b.dirtySlotOverflow = nil
@@ -481,11 +621,22 @@ func (b *Batch) Commit(ctx context.Context) error {
 			if !b.recoveryScoped {
 				engineBatch.InvalidateRecoveryCertificates()
 			}
+			var keyScratch1, keyScratch2, indexKeyScratch, valueSlab []byte
+			if b.pooledBufs != nil {
+				keyScratch1 = b.pooledBufs.keyScratch1[:0]
+				keyScratch2 = b.pooledBufs.keyScratch2[:0]
+				indexKeyScratch = b.pooledBufs.indexKeyScratch[:0]
+				valueSlab = b.pooledBufs.valueSlab[:0]
+			}
 			b.commitState = batchCommitState{
 				db:                    b.db,
 				tableRows:             make(map[string]tableRowOverlay),
 				ops:                   b.ops,
 				lastSubscriberReadOp1: b.lastSubscriberReadOp1,
+				keyScratch1:           keyScratch1,
+				keyScratch2:           keyScratch2,
+				indexKeyScratch:       indexKeyScratch,
+				valueSlab:             valueSlab,
 			}
 			state := &b.commitState
 			for i, op := range b.ops {
@@ -526,7 +677,12 @@ func (b *Batch) lockSlotsForCommit() {
 		b.inlineLocked[1] = s1
 		b.lockedSlots = b.inlineLocked[:2]
 	default:
-		ordered := make([]HashSlot, len(b.hashSlots))
+		var ordered []HashSlot
+		if b.pooledBufs != nil && cap(b.pooledBufs.lockedSlots) >= len(b.hashSlots) {
+			ordered = b.pooledBufs.lockedSlots[:len(b.hashSlots)]
+		} else {
+			ordered = make([]HashSlot, len(b.hashSlots))
+		}
 		copy(ordered, b.hashSlots)
 		slices.Sort(ordered)
 		b.lockedSlots = ordered
