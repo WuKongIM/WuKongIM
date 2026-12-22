@@ -57,8 +57,8 @@ type loopOutboundQueue struct {
 	timerGen        uint64
 	flushTimer      *time.Timer
 	hasTimerPending atomic.Bool
-	pending               []loopOutboundItem
-	drain                 []loopOutboundItem
+	pending         []loopOutboundItem
+	drain           []loopOutboundItem
 }
 
 func (q *loopOutboundQueue) enqueueOrClaimAnchor(state *connState, data []byte, tracked bool) bool {
