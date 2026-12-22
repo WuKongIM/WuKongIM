@@ -23,7 +23,7 @@ const (
 	// defaultReadBarrierWaveWindow bounds synchronized cross-Slot ReadBarrier
 	// wave pacing under sustained concurrency; idle and sequential callers skip
 	// it with 0ms delay.
-	defaultReadBarrierWaveWindow  = 6 * time.Millisecond
+	defaultReadBarrierWaveWindow  = 12 * time.Millisecond
 	readBarrierWaveFlushThreshold = 64
 )
 

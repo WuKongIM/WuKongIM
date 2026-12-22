@@ -1,8 +1,11 @@
 package engine
 
 import (
+	"errors"
 	"runtime"
 	"testing"
+
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 )
 
 func TestPebbleOptionsEnableBloomFiltersAtEveryLevel(t *testing.T) {
@@ -101,5 +104,53 @@ func TestPebbleOptionsPreserveDefaultLSMSizingWhenUnset(t *testing.T) {
 	}
 	if opts.TargetFileSizes[0] != 2<<20 {
 		t.Fatalf("default TargetFileSizes[0] = %d, want %d", opts.TargetFileSizes[0], 2<<20)
+	}
+}
+
+func TestPebbleOptionsHonorExplicitBlockAndIndexBlockSizes(t *testing.T) {
+	opts := mustPebbleOptions(t, Options{
+		BlockSize:      32 << 10,
+		IndexBlockSize: 256 << 10,
+	})
+	opts.EnsureDefaults()
+	for level, lo := range opts.Levels {
+		if lo.BlockSize != 32<<10 {
+			t.Fatalf("level %d BlockSize = %d, want %d", level, lo.BlockSize, 32<<10)
+		}
+		if lo.IndexBlockSize != 256<<10 {
+			t.Fatalf("level %d IndexBlockSize = %d, want %d", level, lo.IndexBlockSize, 256<<10)
+		}
+		if lo.FilterPolicy == nil {
+			t.Fatalf("level %d FilterPolicy = nil, want Bloom filter preserved", level)
+		}
+	}
+}
+
+func TestPebbleOptionsPreserveDefaultBlockSizesWhenUnset(t *testing.T) {
+	opts := mustPebbleOptions(t, Options{})
+	opts.EnsureDefaults()
+	for level, lo := range opts.Levels {
+		if lo.BlockSize != 4096 {
+			t.Fatalf("level %d default BlockSize = %d, want 4096", level, lo.BlockSize)
+		}
+		if lo.IndexBlockSize != 4096 {
+			t.Fatalf("level %d default IndexBlockSize = %d, want 4096", level, lo.IndexBlockSize)
+		}
+	}
+}
+
+func TestPebbleOptionsRejectOversizedBlockSizes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts Options
+	}{
+		{"block_size", Options{BlockSize: 1 << 31}},
+		{"index_block_size", Options{IndexBlockSize: 1 << 31}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := pebbleOptions(tc.opts, nil); !errors.Is(err, dberrors.ErrInvalidArgument) {
+				t.Fatalf("pebbleOptions(%s) err = %v, want ErrInvalidArgument", tc.name, err)
+			}
+		})
 	}
 }

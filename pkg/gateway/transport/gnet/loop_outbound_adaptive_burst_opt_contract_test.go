@@ -249,4 +249,56 @@ func TestLoopOutboundAdaptiveBurstOptContract(t *testing.T) {
 		defer cancel()
 		_ = ctx
 	})
+
+	t.Run("multi_loop_inter_write_gap_stays_coalesced_and_idle_resets", func(t *testing.T) {
+		if loopOutboundBurstGap < 10*time.Millisecond {
+			t.Fatalf("loopOutboundBurstGap = %s, want >= 10ms for multi-EventLoop sustained bursts", loopOutboundBurstGap)
+		}
+		if loopOutboundBurstWindow < time.Millisecond {
+			t.Fatalf("loopOutboundBurstWindow = %s, want >= 1ms", loopOutboundBurstWindow)
+		}
+		q := &loopOutboundQueue{enableBurstCoalescing: true}
+		defer q.close()
+
+		rawA := &loopBatchTestConn{}
+		stateA := &connState{raw: rawA, mode: connModeTCP, loopOutbound: q}
+		rawA.SetContext(stateA)
+		scA := &stateConn{state: stateA}
+
+		// Warm burst streak, then simulate a 3ms inter-drain gap (typical ~300 writes/s/loop).
+		for i := range loopOutboundBurstMinStreak {
+			if err := scA.WriteOwned([]byte(fmt.Sprintf("gap-warm-%d", i)), nil); err != nil {
+				t.Fatalf("gap-warm-%d: %v", i, err)
+			}
+			if !rawA.flushNextAsyncCB(nil) {
+				t.Fatalf("gap-warm-%d missing async callback", i)
+			}
+		}
+		q.mu.Lock()
+		q.lastDrainAt = time.Now().Add(-3 * time.Millisecond)
+		q.mu.Unlock()
+
+		baseAsync := rawA.asyncWriteCount()
+		if err := scA.WriteOwned([]byte("gap-coalesced"), nil); err != nil {
+			t.Fatalf("gap-coalesced: %v", err)
+		}
+		if rawA.asyncWriteCount() != baseAsync || !q.hasTimerPending.Load() {
+			t.Fatalf("expected 3ms inter-drain gap to stay in burst coalescing mode (asyncWrites=%d base=%d timerPending=%v)",
+				rawA.asyncWriteCount(), baseAsync, q.hasTimerPending.Load())
+		}
+		q.drainTimerPendingOnLoop()
+
+		// Idle gap strictly beyond loopOutboundBurstGap must return to 0us immediate anchor.
+		q.mu.Lock()
+		q.lastDrainAt = time.Now().Add(-(loopOutboundBurstGap + 2*time.Millisecond))
+		q.mu.Unlock()
+		if err := scA.WriteOwned([]byte("idle-immediate"), nil); err != nil {
+			t.Fatalf("idle-immediate: %v", err)
+		}
+		if rawA.asyncWriteCount() != baseAsync+1 {
+			t.Fatalf("idle write after gap > %s did not dispatch immediately (asyncWrites=%d want %d)",
+				loopOutboundBurstGap, rawA.asyncWriteCount(), baseAsync+1)
+		}
+		_ = rawA.flushNextAsyncCB(nil)
+	})
 }

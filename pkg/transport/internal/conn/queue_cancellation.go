@@ -11,8 +11,10 @@ import (
 )
 
 const (
-	maxConnBudgetTimerPool = 64
-	maxConnBudgetCtxPool   = 64
+	// Size per-Conn inbound budget timer/context pools for multiplexed peer
+	// connections carrying >64 concurrent RPCs without steady-state timer churn.
+	maxConnBudgetTimerPool = 256
+	maxConnBudgetCtxPool   = 256
 )
 
 var closedInboundDone = func() chan struct{} {

@@ -367,6 +367,11 @@ const (
 	messageEngineLBaseMaxBytes      = 256 << 20
 	messageEngineTargetFileSizeBase = 16 << 20
 	messageEngineFlushSplitBytes    = 32 << 20
+	// Align message SSTable data blocks (32 KiB) and index blocks (256 KiB) with
+	// ~1-2 KiB message records and 16-128 MiB SSTables so flushes and compactions
+	// do not churn millions of 4 KiB blocks or two-level index partitions.
+	messageEngineBlockSize      = 32 << 10
+	messageEngineIndexBlockSize = 256 << 10
 )
 
 // OpenOptions configures a message DB engine opened by OpenWithOptions.
@@ -389,6 +394,8 @@ func messageEngineOptions(logger wklog.Logger) engine.Options {
 		LBaseMaxBytes:                  messageEngineLBaseMaxBytes,
 		TargetFileSizeBase:             messageEngineTargetFileSizeBase,
 		FlushSplitBytes:                messageEngineFlushSplitBytes,
+		BlockSize:                      messageEngineBlockSize,
+		IndexBlockSize:                 messageEngineIndexBlockSize,
 		Logger:                         logger,
 	}
 }

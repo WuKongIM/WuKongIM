@@ -102,6 +102,9 @@ const (
 	defaultAsyncPoolReleaseTimeout = 100 * time.Millisecond
 
 	defaultAsyncSendBatchMaxWait    = time.Millisecond
+	defaultMaxInboundBytes          = 1 << 20
+	defaultMaxOutboundBytes         = 1 << 20
+	defaultIdleTimeout              = 3 * time.Minute
 	defaultAsyncSendBatchMaxRecords = 128
 	defaultAsyncSendBatchMaxBytes   = 512 * 1024
 )
@@ -186,32 +189,31 @@ func (o *Options) Validate() error {
 }
 
 func NormalizeSessionOptions(opt SessionOptions) SessionOptions {
-	def := DefaultSessionOptions()
 	if opt == (SessionOptions{}) {
-		return def
+		return DefaultSessionOptions()
 	}
 	if opt.MaxInboundBytes == 0 {
-		opt.MaxInboundBytes = def.MaxInboundBytes
+		opt.MaxInboundBytes = defaultMaxInboundBytes
 	}
 	if opt.MaxOutboundBytes == 0 {
-		opt.MaxOutboundBytes = def.MaxOutboundBytes
+		opt.MaxOutboundBytes = defaultMaxOutboundBytes
 	}
 	if opt.IdleTimeout == 0 {
-		opt.IdleTimeout = def.IdleTimeout
+		opt.IdleTimeout = defaultIdleTimeout
 	}
 	if opt.AsyncSendBatchMaxWait == 0 {
-		opt.AsyncSendBatchMaxWait = def.AsyncSendBatchMaxWait
+		opt.AsyncSendBatchMaxWait = defaultAsyncSendBatchMaxWait
 	} else if opt.AsyncSendBatchMaxWait < 0 {
 		opt.AsyncSendBatchMaxWait = 0
 	}
 	if opt.AsyncSendBatchMaxRecords <= 0 {
-		opt.AsyncSendBatchMaxRecords = def.AsyncSendBatchMaxRecords
+		opt.AsyncSendBatchMaxRecords = defaultAsyncSendBatchMaxRecords
 	}
 	if opt.AsyncSendBatchMaxBytes <= 0 {
-		opt.AsyncSendBatchMaxBytes = def.AsyncSendBatchMaxBytes
+		opt.AsyncSendBatchMaxBytes = defaultAsyncSendBatchMaxBytes
 	}
 	if opt.CloseOnHandlerError == nil {
-		opt.CloseOnHandlerError = def.CloseOnHandlerError
+		opt.CloseOnHandlerError = boolPtr(true)
 	}
 	return opt
 }

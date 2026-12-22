@@ -67,6 +67,7 @@ type peerBatcher struct {
 
 	mu         sync.Mutex
 	targets    map[ch.NodeID]*peerTargetQueue
+	targetFree []*peerTargetQueue
 	ownedItems int
 	ownedBytes int
 	// ownedByChannel shares the existing item bound and retains a key only
@@ -105,10 +106,15 @@ var (
 			return new(peerCallbackQueue)
 		},
 	}
-	peerTargetQueuePool sync.Pool
 )
 
-const maxRetainedPeerQueueCap = MaxExchangeBatchItems
+const (
+	// Retain up to 2x MaxExchangeBatchItems on recycled peerTargetQueue slices
+	// so power-of-two slice growth on 256-item bursts does not discard and
+	// reallocate urgent/deferred queues on every burst.
+	maxRetainedPeerQueueCap   = MaxExchangeBatchItems * 2
+	maxRetainedPeerTargetFree = 16
+)
 
 func borrowPeerCallbackEnvelope() *peerCallbackEnvelope {
 	if raw := peerCallbackEnvelopePool.Get(); raw != nil {
@@ -119,13 +125,16 @@ func borrowPeerCallbackEnvelope() *peerCallbackEnvelope {
 	return env
 }
 
-func borrowPeerTargetQueue() *peerTargetQueue {
-	if raw := peerTargetQueuePool.Get(); raw != nil {
-		return raw.(*peerTargetQueue)
+func (b *peerBatcher) borrowTargetLocked() *peerTargetQueue {
+	if n := len(b.targetFree); n > 0 {
+		q := b.targetFree[n-1]
+		b.targetFree[n-1] = nil
+		b.targetFree = b.targetFree[:n-1]
+		return q
 	}
 	q := &peerTargetQueue{
-		urgent:     make([]queuedPeerItem, 0, 8),
-		deferred:   make([]queuedPeerItem, 0, 8),
+		urgent:     make([]queuedPeerItem, 0, 16),
+		deferred:   make([]queuedPeerItem, 0, 16),
 		background: make([]queuedPeerItem, 0, 8),
 		inflight:   make(map[ch.ChannelKey]struct{}, 8),
 		callbacks:  make(map[ch.ChannelKey]*peerCallbackQueue, 8),
@@ -179,7 +188,9 @@ func (b *peerBatcher) releaseTargetLocked(node ch.NodeID, target *peerTargetQueu
 		clear(target.trailingCount)
 	}
 	target.trailingCount = nil
-	peerTargetQueuePool.Put(target)
+	if !b.stopping && len(b.targetFree) < maxRetainedPeerTargetFree {
+		b.targetFree = append(b.targetFree, target)
+	}
 }
 
 const maxRetainedPeerBlockedCap = 256
@@ -473,7 +484,7 @@ func (b *peerBatcher) submitReplicateBatch(ctx context.Context, node ch.NodeID, 
 		if totalBytes > b.cfg.MaxTargetQueuedBytes {
 			return ch.ErrBackpressured
 		}
-		target = borrowPeerTargetQueue()
+		target = b.borrowTargetLocked()
 		target.owner = b
 		target.node = node
 		b.targets[node] = target
@@ -658,7 +669,7 @@ func (b *peerBatcher) enqueue(ctx context.Context, node ch.NodeID, item queuedPe
 		if item.bytes > b.cfg.MaxTargetQueuedBytes {
 			return ch.ErrBackpressured
 		}
-		target = borrowPeerTargetQueue()
+		target = b.borrowTargetLocked()
 		target.owner = b
 		target.node = node
 		b.targets[node] = target
@@ -784,6 +795,8 @@ func (b *peerBatcher) drainAccepted() bool {
 		}
 	}
 	if b.stopping {
+		clear(b.targetFree)
+		b.targetFree = nil
 		b.scratchMu.Lock()
 		b.scratchClosed = true
 		b.scratchFree = nil
@@ -1125,10 +1138,10 @@ func nextPooledDrainCap(want int) int {
 	return n
 }
 
-// nextPooledResultCap grows large ExchangeItemResult slices starting at 2 so
-// common 1..2-item exchanges do not over-allocate 8x1.8 KiB per worker.
+// nextPooledResultCap grows large ExchangeItemResult slices starting at 8 so
+// steady-state exchanges avoid 2->4->8 reallocation ladders while staying bounded.
 func nextPooledResultCap(want int) int {
-	n := 2
+	n := 8
 	for n < want {
 		n *= 2
 	}
@@ -1207,7 +1220,7 @@ func (b *peerBatcher) releaseDrainScratch(s *peerDrainScratch) {
 	} else {
 		s.decodedResults = nil
 	}
-	maxFree := max(8, b.cfg.MaxTargetFlight*4)
+	maxFree := max(16, b.cfg.MaxTargetFlight*8)
 	b.scratchMu.Lock()
 	if !b.scratchClosed && len(b.scratchFree) < maxFree {
 		b.scratchFree = append(b.scratchFree, s)

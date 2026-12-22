@@ -36,3 +36,15 @@ func TestMessageEngineOptionsUseLargerMemTable(t *testing.T) {
 		t.Fatalf("message FlushSplitBytes = %d, want %d", got, wantFlushSplitBytes)
 	}
 }
+
+func TestMessageEngineOptionsUseLargeBlockAndIndexBlockSizes(t *testing.T) {
+	const wantBlockSize = 32 << 10
+	const wantIndexBlockSize = 256 << 10
+	opts := messageEngineOptions(nil)
+	if got := opts.BlockSize; got != wantBlockSize {
+		t.Fatalf("message BlockSize = %d, want %d", got, wantBlockSize)
+	}
+	if got := opts.IndexBlockSize; got != wantIndexBlockSize {
+		t.Fatalf("message IndexBlockSize = %d, want %d", got, wantIndexBlockSize)
+	}
+}

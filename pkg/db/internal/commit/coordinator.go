@@ -647,7 +647,10 @@ func (c *Coordinator) run() {
 			c.lastCommitFinishedAt = time.Now()
 		}
 		clear(batch.requests)
-		maxRetained := max(64, c.cfg.MaxRequests)
+		maxRetained := 512
+		if c.cfg.MaxRequests > 0 {
+			maxRetained = max(512, min(c.cfg.MaxRequests*2, 4096))
+		}
 		if cap(batch.requests) <= maxRetained {
 			c.collectBuf = batch.requests[:0]
 		} else {

@@ -61,7 +61,8 @@ It does not own product policy or expose Pebble-specific APIs to callers.
   above Pebble's disk health checks, flushing before every sync, read, stat, or
   close barrier while leaving WAL and `MANIFEST` writes unbuffered. The message
   store aligns `LBaseMaxBytes` (256 MiB), `TargetFileSizeBase` (16 MiB, doubling
-  up to 128 MiB), and `FlushSplitBytes` (32 MiB) with its 64 MiB memtable.
+  up to 128 MiB), `FlushSplitBytes` (32 MiB), `BlockSize` (32 KiB), and
+  `IndexBlockSize` (256 KiB) with its 64 MiB memtable.
 - The durable commit coordinator defaults to one shard and a 500-microsecond
   wait window (with optional burst widening enabled on `MetaDB` up to 12 ms when
   arrivals follow a prior commit within 25 ms, keeping idle writes at 500 µs;
