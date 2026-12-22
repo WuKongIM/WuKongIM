@@ -564,6 +564,10 @@ func (a *App) gatewayPresenceUsecase() accessgateway.PresenceUsecase {
 }
 
 func (a *App) currentPresenceAuthorities() []cluster.RouteAuthority {
+	return a.currentPresenceAuthoritiesInto(nil)
+}
+
+func (a *App) currentPresenceAuthoritiesInto(dst []cluster.RouteAuthority) []cluster.RouteAuthority {
 	routes, ok := a.cluster.(clusterWriteReadyRuntime)
 	if !ok {
 		return nil
@@ -572,7 +576,10 @@ func (a *App) currentPresenceAuthorities() []cluster.RouteAuthority {
 	if snapshot.HashSlotCount == 0 {
 		return nil
 	}
-	authorities := make([]cluster.RouteAuthority, 0, snapshot.HashSlotCount)
+	authorities := dst[:0]
+	if cap(authorities) < int(snapshot.HashSlotCount) {
+		authorities = make([]cluster.RouteAuthority, 0, snapshot.HashSlotCount)
+	}
 	if scalarRoutes, ok := a.cluster.(hashSlotAuthorityRouter); ok {
 		for hashSlot := uint16(0); hashSlot < snapshot.HashSlotCount; hashSlot++ {
 			authority, err := scalarRoutes.RouteAuthorityHashSlot(hashSlot)

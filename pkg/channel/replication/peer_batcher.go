@@ -78,8 +78,11 @@ type peerBatcher struct {
 	callbackReady     []peerCallbackKey
 	callbackReadyHead int
 	callbackOwners    int
-	stopping          bool
-	progress          chan struct{}
+	// publishKeys reuses the temporary ChannelKey slice across >16-item
+	// publishCallbacks batches under b.mu, cleared before returning.
+	publishKeys []ch.ChannelKey
+	stopping    bool
+	progress    chan struct{}
 	// scratchMu guards instance-scoped reusable peerDrainScratch buffers so
 	// hot peer workers survive GC cycles without repeatedly reallocating large
 	// ExchangeItemResult and peerExchangeResult slices.
@@ -812,6 +815,8 @@ func (b *peerBatcher) closeTimers() {
 	}
 	b.mu.Lock()
 	b.closePaceTimersLocked()
+	clear(b.publishKeys)
+	b.publishKeys = nil
 	b.mu.Unlock()
 	if b.exchangeTimers != nil {
 		b.exchangeTimers.close()
@@ -1751,10 +1756,17 @@ func (b *peerBatcher) publishCallbacks(node ch.NodeID, items []queuedPeerItem, r
 	}
 	var keyStack [16]ch.ChannelKey
 	var keys []ch.ChannelKey
+	reusingPublishKeys := false
 	if len(items) <= len(keyStack) {
 		keys = keyStack[:len(items)]
 	} else {
-		keys = make([]ch.ChannelKey, len(items))
+		if cap(b.publishKeys) < len(items) {
+			b.publishKeys = make([]ch.ChannelKey, len(items))
+		} else {
+			b.publishKeys = b.publishKeys[:len(items)]
+		}
+		keys = b.publishKeys
+		reusingPublishKeys = true
 	}
 	isProbeBatch := len(items) > 0 && items[0].kind == ExchangeProbe
 	for i := range items {
@@ -1781,6 +1793,14 @@ func (b *peerBatcher) publishCallbacks(node ch.NodeID, items []queuedPeerItem, r
 	}
 	for _, key := range keys {
 		delete(target.inflight, key)
+	}
+	if reusingPublishKeys {
+		clear(keys)
+		if cap(b.publishKeys) > 1024 {
+			b.publishKeys = nil
+		} else {
+			b.publishKeys = b.publishKeys[:0]
+		}
 	}
 	if isProbeBatch && target.probeInflight > 0 {
 		target.probeInflight--

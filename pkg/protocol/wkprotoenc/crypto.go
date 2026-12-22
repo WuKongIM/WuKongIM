@@ -18,17 +18,29 @@ import (
 )
 
 const sessionIVSize = 16
-const msgKeyScratchMaxRetained = 64 * 1024
+const (
+	msgKeyScratchMaxRetained   = 64 * 1024
+	msgKeyScratchMinCap        = 512
+	msgKeyScratchFreelistSlots = 32
+)
 
 type pooledMsgKeyScratch struct {
 	buf []byte
 }
 
-// msgKeyScratchPool reuses short-lived buffers used while calculating packet verification keys
-// and temporary AES-CBC encryption blocks. Storing pointers avoids slice-header boxing on Put.
+// msgKeyScratchFreelist retains a bounded number of short-lived scratch buffers
+// across GC cycles to avoid post-GC buffer rebuilds on steady message traffic.
+var msgKeyScratchFreelist struct {
+	mu    sync.Mutex
+	items [msgKeyScratchFreelistSlots]*pooledMsgKeyScratch
+	count int
+}
+
+// msgKeyScratchPool reuses burst overflow buffers used while calculating packet
+// verification keys and temporary AES-CBC encryption blocks.
 var msgKeyScratchPool = sync.Pool{
 	New: func() any {
-		return &pooledMsgKeyScratch{buf: make([]byte, 0, 256)}
+		return &pooledMsgKeyScratch{buf: make([]byte, 0, msgKeyScratchMinCap)}
 	},
 }
 
@@ -564,18 +576,37 @@ func pkcs7UnpadView(payload []byte, blockSize int) ([]byte, error) {
 	return payload[:len(payload)-padding], nil
 }
 
+func msgKeyScratchAllocCap(size int) int {
+	c := msgKeyScratchMinCap
+	for c < size && c < msgKeyScratchMaxRetained {
+		c <<= 1
+	}
+	if c > msgKeyScratchMaxRetained {
+		c = msgKeyScratchMaxRetained
+	}
+	return c
+}
+
 func getMsgKeyScratch(size int) (*pooledMsgKeyScratch, []byte) {
-	entry := msgKeyScratchPool.Get().(*pooledMsgKeyScratch)
+	if size > msgKeyScratchMaxRetained {
+		return nil, make([]byte, size)
+	}
+	var entry *pooledMsgKeyScratch
+	msgKeyScratchFreelist.mu.Lock()
+	if msgKeyScratchFreelist.count > 0 {
+		msgKeyScratchFreelist.count--
+		entry = msgKeyScratchFreelist.items[msgKeyScratchFreelist.count]
+		msgKeyScratchFreelist.items[msgKeyScratchFreelist.count] = nil
+	}
+	msgKeyScratchFreelist.mu.Unlock()
+	if entry == nil {
+		entry = msgKeyScratchPool.Get().(*pooledMsgKeyScratch)
+	}
 	if cap(entry.buf) >= size {
 		return entry, entry.buf[:size]
 	}
-	if size <= msgKeyScratchMaxRetained {
-		entry.buf = make([]byte, size)
-		return entry, entry.buf
-	}
-	// Oversized request: return the reusable entry immediately and use an unpooled slice.
-	msgKeyScratchPool.Put(entry)
-	return nil, make([]byte, size)
+	entry.buf = make([]byte, size, msgKeyScratchAllocCap(size))
+	return entry, entry.buf
 }
 
 func putMsgKeyScratch(entry *pooledMsgKeyScratch, used int) {
@@ -592,6 +623,14 @@ func putMsgKeyScratch(entry *pooledMsgKeyScratch, used int) {
 		clear(entry.buf[:used])
 	}
 	entry.buf = entry.buf[:0]
+	msgKeyScratchFreelist.mu.Lock()
+	if msgKeyScratchFreelist.count < msgKeyScratchFreelistSlots {
+		msgKeyScratchFreelist.items[msgKeyScratchFreelist.count] = entry
+		msgKeyScratchFreelist.count++
+		msgKeyScratchFreelist.mu.Unlock()
+		return
+	}
+	msgKeyScratchFreelist.mu.Unlock()
 	msgKeyScratchPool.Put(entry)
 }
 

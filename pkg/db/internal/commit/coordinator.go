@@ -200,10 +200,11 @@ type Coordinator struct {
 	acceptMu  sync.RWMutex
 	closed    bool
 
-	// collectBuf, flushTimer, and lastCommitFinishedAt are owned exclusively by the single run() loop.
+	// collectBuf, flushTimer, lastCommitFinishedAt, and reusableBatch are owned exclusively by the single run() loop.
 	collectBuf           []pendingRequest
 	flushTimer           *time.Timer
 	lastCommitFinishedAt time.Time
+	reusableBatch        *engine.Batch
 
 	// pendingMu guards coordinator-scoped reusable pendingRequestState instances
 	// (including their buffered done channels). Keeping channels scoped to each
@@ -618,6 +619,10 @@ func (c *Coordinator) run() {
 		if c.flushTimer != nil {
 			c.flushTimer.Stop()
 		}
+		if c.reusableBatch != nil {
+			_ = c.reusableBatch.Close()
+			c.reusableBatch = nil
+		}
 		clear(c.collectBuf)
 		c.collectBuf = nil
 		c.pendingMu.Lock()
@@ -837,9 +842,20 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 	}
 	cohortRef := reqs.beginCohort()
 	reqs.traceStage(rpctrace.StageCommitBuild, rpctrace.ResultOK)
-	batch := c.db.NewBatch()
+	batch := c.reusableBatch
+	c.reusableBatch = nil
+	if batch == nil || batch.IsClosed() {
+		batch = c.db.NewBatch()
+	}
 	batch.MarkTracked()
-	defer batch.Close()
+	recycleBatch := false
+	defer func() {
+		if recycleBatch && !batch.IsClosed() && c.reusableBatch == nil && batch.Reset() == nil {
+			c.reusableBatch = batch
+			return
+		}
+		_ = batch.Close()
+	}()
 	buildStarted := time.Now()
 	reqs.phaseStart(rpctrace.CommitPhaseBuild, buildStarted)
 	for index, req := range reqs.requests {
@@ -904,6 +920,7 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 			TotalDuration:   collectDuration + buildDuration + commitDuration,
 			Err:             err,
 		})
+		_ = batch.Close()
 		reqs.completeAll(SubmitResult{Outcome: OutcomeUnknown, Err: err})
 		return
 	}
@@ -911,11 +928,18 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 	commitDuration := commitEnded.Sub(commitStarted)
 	reqs.phaseEnd(rpctrace.CommitPhaseDurable, commitEnded)
 	native := batch.CommitStats()
+	recycleBatch = true
 	reqs.traceStage(rpctrace.StageCommitPublish, rpctrace.ResultOK)
 	publishStarted := time.Now()
 	reqs.phaseStart(rpctrace.CommitPhasePublish, publishStarted)
 	var publishErr error
-	publishResults := make([]error, len(reqs.requests))
+	var publishResultsStack [32]error
+	var publishResults []error
+	if len(reqs.requests) <= len(publishResultsStack) {
+		publishResults = publishResultsStack[:len(reqs.requests)]
+	} else {
+		publishResults = make([]error, len(reqs.requests))
+	}
 	for i, req := range reqs.requests {
 		if req.Publish != nil {
 			if err := req.Publish(); err != nil {

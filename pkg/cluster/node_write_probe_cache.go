@@ -56,7 +56,7 @@ func (n *Node) invalidateWriteProbeProof() {
 
 // probeWriteReadyWithProof runs only after current local and remote Slot status
 // validation. It coalesces the expensive Raft writes, never the live health gates.
-func (n *Node) probeWriteReadyWithProof(ctx context.Context, plan writeProbeStatusPlan, generation uint64) error {
+func (n *Node) probeWriteReadyWithProof(ctx context.Context, plan *writeProbeStatusPlan, generation uint64) error {
 	c := &n.writeProbe
 	c.mu.Lock()
 	if c.generation != generation {
@@ -66,7 +66,7 @@ func (n *Node) probeWriteReadyWithProof(ctx context.Context, plan writeProbeStat
 	now := c.currentTime()
 	if proof := c.proof; proof != nil {
 		age := now.Sub(proof.startedAt)
-		if age >= 0 && age < writeProbeProofTTL && sameWriteProbeAuthority(plan, proof.plan) {
+		if age >= 0 && age < writeProbeProofTTL && sameWriteProbeAuthority(plan, &proof.plan) {
 			c.mu.Unlock()
 			if err := n.checkWriteProbeCurrent(ctx, plan); err != nil {
 				return err
@@ -108,7 +108,7 @@ func (n *Node) probeWriteReadyWithProof(ctx context.Context, plan writeProbeStat
 		err = ErrRouteNotReady
 	}
 	if err == nil {
-		c.proof = &writeProbeProof{plan: plan, startedAt: now}
+		c.proof = &writeProbeProof{plan: *plan, startedAt: now}
 	}
 	flight.err = err
 	c.flight = nil
@@ -123,7 +123,7 @@ func (n *Node) probeWriteReadyWithProof(ctx context.Context, plan writeProbeStat
 
 // checkWriteProbeCurrent fences both fresh commits and cache hits against
 // cancellation, lifecycle changes, placement loss and changed route authority.
-func (n *Node) checkWriteProbeCurrent(ctx context.Context, plan writeProbeStatusPlan) error {
+func (n *Node) checkWriteProbeCurrent(ctx context.Context, plan *writeProbeStatusPlan) error {
 	if err := ctxErr(ctx); err != nil {
 		return err
 	}
@@ -140,9 +140,19 @@ func (n *Node) checkWriteProbeCurrent(ctx context.Context, plan writeProbeStatus
 	return n.ensureWriteProbeStatusPlanCurrent(plan)
 }
 
-func sameWriteProbeAuthority(a, b writeProbeStatusPlan) bool {
+func (p *writeProbeStatusPlan) sameAuthorityEpochs(other *writeProbeStatusPlan) bool {
+	if p.authorityEpochCount != other.authorityEpochCount {
+		return false
+	}
+	if p.authorityEpochCount <= len(p.inlineAuthorityEpochs) {
+		return slices.Equal(p.inlineAuthorityEpochs[:p.authorityEpochCount], other.inlineAuthorityEpochs[:other.authorityEpochCount])
+	}
+	return slices.Equal(p.overflowAuthorityEpochs, other.overflowAuthorityEpochs)
+}
+
+func sameWriteProbeAuthority(a, b *writeProbeStatusPlan) bool {
 	return slices.Equal(a.hashToSlot, b.hashToSlot) &&
-		slices.Equal(a.authorityEpochs, b.authorityEpochs) &&
+		a.sameAuthorityEpochs(b) &&
 		slices.Equal(a.localAssignedSlotIDs, b.localAssignedSlotIDs) &&
 		maps.Equal(a.slotLeaders, b.slotLeaders) &&
 		maps.Equal(a.slotLeaderTerms, b.slotLeaderTerms) &&

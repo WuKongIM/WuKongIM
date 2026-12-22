@@ -241,7 +241,14 @@ func encodeGenerationRequest(req generationRequest) ([]byte, error) {
 	if !ok {
 		return nil, errGenerationWire
 	}
-	b := make([]byte, 0, wireSize)
+	return appendGenerationRequest(make([]byte, 0, wireSize), req)
+}
+
+func appendGenerationRequest(dst []byte, req generationRequest) ([]byte, error) {
+	if !generationOperation(req.Op) || len(req.UIDs) > 512 || len(req.Routes) > 4096 || req.MaxRows < 0 || req.MaxRows > 4096 || req.MaxBytes < 0 || req.MaxBytes > 128<<20 {
+		return nil, errGenerationWire
+	}
+	b := dst
 	b = append(b, generationRequestMagic...)
 	b = append(b, req.Op)
 	b = appendGenerationClaim(b, req.Claim)

@@ -25,7 +25,8 @@ func (n *Node) ScanUsersSlotPage(ctx context.Context, slotID uint32, after metad
 	if err != nil {
 		return nil, metadb.UserCursor{}, false, err
 	}
-	hashSlots := hashSlotsOfPhysicalSlot(snapshot.HashSlots, slotID)
+	var hashSlotStack [32]uint16
+	hashSlots := hashSlotsOfPhysicalSlotInto(snapshot.HashSlots, slotID, hashSlotStack[:0])
 	if len(hashSlots) == 0 {
 		return nil, metadb.UserCursor{}, false, ErrSlotNotFound
 	}

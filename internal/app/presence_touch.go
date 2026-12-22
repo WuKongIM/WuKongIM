@@ -85,6 +85,9 @@ type presenceTouchWorkerOptions struct {
 	Watch func() <-chan cluster.RouteAuthorityEvent
 	// Initial returns visible authorities to seed local state after startup.
 	Initial func() []cluster.RouteAuthority
+	// InitialInto populates visible authorities into dst[:0] so periodic
+	// tick reconciliations reuse a caller-owned buffer without allocating.
+	InitialInto func(dst []cluster.RouteAuthority) []cluster.RouteAuthority
 	// Local stores owner-local active sessions with pending touch updates.
 	Local presenceTouchLocalRegistry
 	// Authority sends grouped touches to the observed authority target.
@@ -204,18 +207,22 @@ func (w *presenceTouchWorker) tick(ctx context.Context) {
 	defer w.wg.Done()
 	ticker := time.NewTicker(w.opts.FlushInterval)
 	defer ticker.Stop()
+	var reconcileBuf []cluster.RouteAuthority
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			w.reconcileAuthorities()
+			reconcileBuf = w.reconcileAuthoritiesInto(reconcileBuf)
 			w.flushOnce(ctx, now)
 		}
 	}
 }
 
-func (w *presenceTouchWorker) initialAuthorities() []cluster.RouteAuthority {
+func (w *presenceTouchWorker) initialAuthoritiesInto(dst []cluster.RouteAuthority) []cluster.RouteAuthority {
+	if w.opts.InitialInto != nil {
+		return w.opts.InitialInto(dst)
+	}
 	if w.opts.Initial == nil {
 		return nil
 	}
@@ -223,9 +230,15 @@ func (w *presenceTouchWorker) initialAuthorities() []cluster.RouteAuthority {
 }
 
 func (w *presenceTouchWorker) reconcileAuthorities() {
-	for _, authority := range w.initialAuthorities() {
+	_ = w.reconcileAuthoritiesInto(nil)
+}
+
+func (w *presenceTouchWorker) reconcileAuthoritiesInto(dst []cluster.RouteAuthority) []cluster.RouteAuthority {
+	authorities := w.initialAuthoritiesInto(dst)
+	for _, authority := range authorities {
 		w.handleAuthority(authority)
 	}
+	return authorities
 }
 
 func (w *presenceTouchWorker) handleAuthority(authority cluster.RouteAuthority) {

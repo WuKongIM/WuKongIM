@@ -27,7 +27,8 @@ func (n *Node) ScanChannelsSlotPage(ctx context.Context, slotID uint32, after me
 	if err != nil {
 		return nil, metadb.ChannelCursor{}, false, err
 	}
-	hashSlots := hashSlotsOfPhysicalSlot(snapshot.HashSlots, slotID)
+	var hashSlotStack [32]uint16
+	hashSlots := hashSlotsOfPhysicalSlotInto(snapshot.HashSlots, slotID, hashSlotStack[:0])
 	if len(hashSlots) == 0 {
 		return nil, metadb.ChannelCursor{}, false, ErrSlotNotFound
 	}
