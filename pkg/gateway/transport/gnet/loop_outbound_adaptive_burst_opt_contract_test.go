@@ -254,8 +254,8 @@ func TestLoopOutboundAdaptiveBurstOptContract(t *testing.T) {
 		if loopOutboundBurstGap < 10*time.Millisecond {
 			t.Fatalf("loopOutboundBurstGap = %s, want >= 10ms for multi-EventLoop sustained bursts", loopOutboundBurstGap)
 		}
-		if loopOutboundBurstWindow < time.Millisecond {
-			t.Fatalf("loopOutboundBurstWindow = %s, want >= 1ms", loopOutboundBurstWindow)
+		if loopOutboundBurstWindow != 250*time.Microsecond {
+			t.Fatalf("loopOutboundBurstWindow = %s, want 250µs for low-latency SENDACK/RECV coalescing", loopOutboundBurstWindow)
 		}
 		q := &loopOutboundQueue{enableBurstCoalescing: true}
 		defer q.close()
