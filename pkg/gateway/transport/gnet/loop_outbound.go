@@ -18,11 +18,13 @@ const (
 	// outbound batch slices after burst traffic subsides.
 	maxRetainedLoopOutboundCap = 1024
 	// loopOutboundBurstGap is the max inter-drain gap considered sustained
-	// outbound traffic on an EventLoop; sparser traffic uses the 0us fast path.
-	loopOutboundBurstGap = 2 * time.Millisecond
+	// outbound traffic on an EventLoop (covering multi-EventLoop deployments
+	// where per-loop inter-write intervals are several milliseconds); sparser
+	// traffic uses the 0us fast path.
+	loopOutboundBurstGap = 10 * time.Millisecond
 	// loopOutboundBurstWindow bounds micro-coalescing wait during sustained
 	// bursts when neither OnTraffic piggyback nor flush threshold fires first.
-	loopOutboundBurstWindow = 250 * time.Microsecond
+	loopOutboundBurstWindow = 1 * time.Millisecond
 	// loopOutboundBurstFlushCount triggers an immediate anchor flush once this
 	// many burst-queued writes accumulate without waiting out the timer window.
 	loopOutboundBurstFlushCount = 16

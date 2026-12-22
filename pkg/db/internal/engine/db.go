@@ -12,6 +12,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/wklog"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/bloom"
+	"github.com/cockroachdb/pebble/v2/sstable"
 	"github.com/cockroachdb/pebble/v2/vfs"
 )
 
@@ -52,6 +53,12 @@ type Options struct {
 	// FlushSplitBytes configures Pebble's L0 flush-split target interval.
 	// Values <= 0 keep Pebble's default.
 	FlushSplitBytes int64
+	// BlockSize configures Pebble's target uncompressed SSTable data block size
+	// across all levels. Values <= 0 keep Pebble's default (4 KiB).
+	BlockSize int
+	// IndexBlockSize configures Pebble's target uncompressed SSTable index block
+	// size across all levels. Values <= 0 keep Pebble's default (matching BlockSize).
+	IndexBlockSize int
 	// ReadOnly opens the engine without allowing writes or background compactions.
 	ReadOnly bool
 	// Logger receives structured Pebble diagnostics; routine recovery details are debug-only.
@@ -437,6 +444,9 @@ func pebbleOptions(opts Options, stalls *stallRecorder) (*pebble.Options, error)
 	if opts.CacheSize > maxInt || opts.MemTableSize > (maxInt-opts.CacheSize)/memtableAllowances {
 		return nil, dberrors.ErrInvalidArgument
 	}
+	if opts.BlockSize > sstable.MaximumRestartOffset || opts.IndexBlockSize > sstable.MaximumRestartOffset {
+		return nil, dberrors.ErrInvalidArgument
+	}
 	cacheBudget := opts.CacheSize + memtableAllowances*opts.MemTableSize
 	if opts.CompactionDebtConcurrencyBytes <= 0 {
 		opts.CompactionDebtConcurrencyBytes = opts.MemTableSize * compactionDebtMemTableCount
@@ -490,6 +500,12 @@ func pebbleOptions(opts Options, stalls *stallRecorder) (*pebble.Options, error)
 	}
 	for i := range popts.Levels {
 		popts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
+		if opts.BlockSize > 0 {
+			popts.Levels[i].BlockSize = opts.BlockSize
+		}
+		if opts.IndexBlockSize > 0 {
+			popts.Levels[i].IndexBlockSize = opts.IndexBlockSize
+		}
 	}
 	return popts, nil
 }
