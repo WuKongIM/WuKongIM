@@ -52,8 +52,11 @@ type loopOutboundQueue struct {
 	closed                bool
 	burstStreak           uint8
 	lastDrainAt           time.Time
-	flushTimer            *time.Timer
-	hasTimerPending       atomic.Bool
+	// timerGen fences stale flushFromTimer goroutines that raced with a failed
+	// flushTimer.Stop() so they cannot steal a subsequent burst cycle's anchor.
+	timerGen        uint64
+	flushTimer      *time.Timer
+	hasTimerPending atomic.Bool
 	pending               []loopOutboundItem
 	drain                 []loopOutboundItem
 }
@@ -75,11 +78,7 @@ func (q *loopOutboundQueue) submit(state *connState, data []byte, tracked bool) 
 			tracked: tracked,
 		})
 		if q.timerArmed && len(q.pending) >= loopOutboundBurstFlushCount {
-			if q.flushTimer != nil {
-				q.flushTimer.Stop()
-			}
-			q.timerArmed = false
-			q.hasTimerPending.Store(false)
+			q.cancelTimerLocked()
 			anchor, ok := q.popHeadLocked()
 			if ok {
 				q.anchorInFlight = true
@@ -105,7 +104,11 @@ func (q *loopOutboundQueue) submit(state *connState, data []byte, tracked bool) 
 		q.timerArmed = true
 		q.hasTimerPending.Store(true)
 		if q.flushTimer == nil {
-			q.flushTimer = time.AfterFunc(loopOutboundBurstWindow, q.flushFromTimer)
+			q.timerGen++
+			gen := q.timerGen
+			q.flushTimer = time.AfterFunc(loopOutboundBurstWindow, func() {
+				q.flushFromTimer(gen)
+			})
 		} else {
 			q.flushTimer.Reset(loopOutboundBurstWindow)
 		}
@@ -122,9 +125,24 @@ func (q *loopOutboundQueue) submit(state *connState, data []byte, tracked bool) 
 	}, true
 }
 
-func (q *loopOutboundQueue) flushFromTimer() {
+// cancelTimerLocked disarms the burst flush timer while q.mu is held.
+// When Stop reports the timer already fired (an AfterFunc goroutine is
+// racing to acquire q.mu), advancing timerGen and clearing flushTimer
+// fences that stale goroutine while keeping Reset 0-alloc in the common path.
+func (q *loopOutboundQueue) cancelTimerLocked() {
+	if q.flushTimer != nil {
+		if !q.flushTimer.Stop() {
+			q.timerGen++
+			q.flushTimer = nil
+		}
+	}
+	q.timerArmed = false
+	q.hasTimerPending.Store(false)
+}
+
+func (q *loopOutboundQueue) flushFromTimer(gen uint64) {
 	q.mu.Lock()
-	if !q.timerArmed || q.closed {
+	if gen != q.timerGen || !q.timerArmed || q.anchorInFlight || q.closed {
 		q.mu.Unlock()
 		return
 	}
@@ -157,11 +175,7 @@ func (q *loopOutboundQueue) drainTimerPendingOnLoop() {
 		q.mu.Unlock()
 		return
 	}
-	if q.flushTimer != nil {
-		q.flushTimer.Stop()
-	}
-	q.timerArmed = false
-	q.hasTimerPending.Store(false)
+	q.cancelTimerLocked()
 	q.anchorInFlight = true
 	q.mu.Unlock()
 
@@ -174,6 +188,7 @@ func (q *loopOutboundQueue) close() {
 	}
 	q.mu.Lock()
 	q.closed = true
+	q.timerGen++
 	if q.flushTimer != nil {
 		q.flushTimer.Stop()
 		q.flushTimer = nil
@@ -309,11 +324,19 @@ func (q *loopOutboundQueue) drainLoop() {
 	}
 }
 
-func (s *connState) triggerLoopOutboundAnchor(data []byte, tracked bool) error {
+func (s *connState) loopOutboundAnchorCallback(tracked bool) gnetv2.AsyncCallback {
+	s.loopOutboundCBOnce.Do(func() {
+		s.loopOutboundTrackedCB = s.onLoopOutboundTrackedAnchor
+		s.loopOutboundUntrackedCB = s.onLoopOutboundUntrackedAnchor
+	})
 	if tracked {
-		return s.raw.AsyncWrite(data, drainLoopOutboundTrackedCallback)
+		return s.loopOutboundTrackedCB
 	}
-	return s.raw.AsyncWrite(data, drainLoopOutboundUntrackedCallback)
+	return s.loopOutboundUntrackedCB
+}
+
+func (s *connState) triggerLoopOutboundAnchor(data []byte, tracked bool) error {
+	return s.raw.AsyncWrite(data, s.loopOutboundAnchorCallback(tracked))
 }
 
 func (s *connState) recordAsyncSubmitError(err error) {
@@ -327,25 +350,23 @@ func (s *connState) recordAsyncSubmitError(err error) {
 	s.outboundSubmitMu.Unlock()
 }
 
-func drainLoopOutboundTrackedCallback(conn gnetv2.Conn, err error) error {
-	if conn == nil {
+func (s *connState) onLoopOutboundTrackedAnchor(conn gnetv2.Conn, err error) error {
+	if s == nil {
 		return nil
 	}
-	if state, ok := conn.Context().(*connState); ok && state != nil {
-		state.finishNextOutboundWrite(conn, err)
-		if state.loopOutbound != nil {
-			state.loopOutbound.drainLoop()
-		}
+	if conn == nil {
+		conn = s.raw
+	}
+	s.finishNextOutboundWrite(conn, err)
+	if s.loopOutbound != nil {
+		s.loopOutbound.drainLoop()
 	}
 	return nil
 }
 
-func drainLoopOutboundUntrackedCallback(conn gnetv2.Conn, _ error) error {
-	if conn == nil {
-		return nil
-	}
-	if state, ok := conn.Context().(*connState); ok && state != nil && state.loopOutbound != nil {
-		state.loopOutbound.drainLoop()
+func (s *connState) onLoopOutboundUntrackedAnchor(_ gnetv2.Conn, _ error) error {
+	if s != nil && s.loopOutbound != nil {
+		s.loopOutbound.drainLoop()
 	}
 	return nil
 }

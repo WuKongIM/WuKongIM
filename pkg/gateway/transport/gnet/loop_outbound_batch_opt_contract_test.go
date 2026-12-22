@@ -221,6 +221,113 @@ func TestLoopOutboundBatchOptContract(t *testing.T) {
 		}
 	})
 
+	t.Run("closed_anchor_cleared_context_drains_siblings", func(t *testing.T) {
+		t.Run("tracked_anchor", func(t *testing.T) {
+			q := &loopOutboundQueue{}
+			rawAnchor := &loopBatchTestConn{}
+			rawSibling := &loopBatchTestConn{}
+			stateAnchor := &connState{raw: rawAnchor, mode: connModeTCP, loopOutbound: q}
+			stateSibling := &connState{raw: rawSibling, mode: connModeTCP, loopOutbound: q}
+			rawAnchor.SetContext(stateAnchor)
+			rawSibling.SetContext(stateSibling)
+			connAnchor := &stateConn{state: stateAnchor}
+			connSibling := &stateConn{state: stateSibling}
+
+			var relAnchor, relSibling countingPayloadReleaser
+			var anchorErr, siblingErr error
+			if err := connAnchor.WriteOwnedObserved([]byte("closing-anchor"), "sendack", &relAnchor, func(err error) { anchorErr = err }); err != nil {
+				t.Fatalf("connAnchor write: %v", err)
+			}
+			if err := connSibling.WriteOwnedObserved([]byte("live-sibling"), "sendack", &relSibling, func(err error) { siblingErr = err }); err != nil {
+				t.Fatalf("connSibling write: %v", err)
+			}
+
+			// Simulate gnet/v2 conn.release() clearing conn.ctx = nil on close
+			// or write error before asyncWrite's defer invokes the callback.
+			stateAnchor.loopClosed = true
+			rawAnchor.SetContext(nil)
+
+			if !rawAnchor.flushNextAsyncCB(net.ErrClosed) {
+				t.Fatal("expected anchor callback on rawAnchor")
+			}
+
+			if !errors.Is(anchorErr, net.ErrClosed) {
+				t.Fatalf("anchorErr = %v, want net.ErrClosed", anchorErr)
+			}
+			if relAnchor.count.Load() != 1 {
+				t.Fatalf("relAnchor = %d, want 1", relAnchor.count.Load())
+			}
+			if siblingErr != nil || relSibling.count.Load() != 1 {
+				t.Fatalf("sibling completion failed: err=%v rel=%d", siblingErr, relSibling.count.Load())
+			}
+			if got := rawSibling.writtenPayloads(); len(got) != 1 || !bytes.Equal(got[0], []byte("live-sibling")) {
+				t.Fatalf("rawSibling written = %q, want [live-sibling]", got)
+			}
+			q.mu.Lock()
+			stuckScheduled := q.scheduled
+			stuckAnchor := q.anchorInFlight
+			q.mu.Unlock()
+			if stuckScheduled || stuckAnchor {
+				t.Fatalf("queue wedged after cleared-context anchor callback: scheduled=%v anchorInFlight=%v", stuckScheduled, stuckAnchor)
+			}
+
+			// A follow-up write on connSibling must claim a fresh anchor and deliver normally.
+			var relFollowup countingPayloadReleaser
+			if err := connSibling.WriteOwned([]byte("after-close"), &relFollowup); err != nil {
+				t.Fatalf("connSibling follow-up write: %v", err)
+			}
+			if got := rawSibling.asyncWriteCount(); got != 1 {
+				t.Fatalf("rawSibling AsyncWrite count = %d, want 1", got)
+			}
+			if !rawSibling.flushNextAsyncCB(nil) {
+				t.Fatal("expected follow-up anchor callback on rawSibling")
+			}
+			if relFollowup.count.Load() != 1 {
+				t.Fatalf("relFollowup = %d, want 1", relFollowup.count.Load())
+			}
+		})
+
+		t.Run("untracked_anchor", func(t *testing.T) {
+			q := &loopOutboundQueue{}
+			rawAnchor := &loopBatchTestConn{}
+			rawSibling := &loopBatchTestConn{}
+			stateAnchor := &connState{raw: rawAnchor, mode: connModeTCP, loopOutbound: q}
+			stateSibling := &connState{raw: rawSibling, mode: connModeTCP, loopOutbound: q}
+			rawAnchor.SetContext(stateAnchor)
+			rawSibling.SetContext(stateSibling)
+			connAnchor := &stateConn{state: stateAnchor}
+			connSibling := &stateConn{state: stateSibling}
+
+			var relSibling countingPayloadReleaser
+			if err := connAnchor.WriteOwned([]byte("untracked-anchor"), nil); err != nil {
+				t.Fatalf("connAnchor write: %v", err)
+			}
+			if err := connSibling.WriteOwned([]byte("untracked-sibling"), &relSibling); err != nil {
+				t.Fatalf("connSibling write: %v", err)
+			}
+
+			stateAnchor.loopClosed = true
+			rawAnchor.SetContext(nil)
+
+			if !rawAnchor.flushNextAsyncCB(net.ErrClosed) {
+				t.Fatal("expected untracked anchor callback on rawAnchor")
+			}
+			if relSibling.count.Load() != 1 {
+				t.Fatalf("relSibling = %d, want 1", relSibling.count.Load())
+			}
+			if got := rawSibling.writtenPayloads(); len(got) != 1 || !bytes.Equal(got[0], []byte("untracked-sibling")) {
+				t.Fatalf("rawSibling written = %q, want [untracked-sibling]", got)
+			}
+			q.mu.Lock()
+			stuckScheduled := q.scheduled
+			stuckAnchor := q.anchorInFlight
+			q.mu.Unlock()
+			if stuckScheduled || stuckAnchor {
+				t.Fatalf("queue wedged after cleared-context untracked anchor: scheduled=%v anchorInFlight=%v", stuckScheduled, stuckAnchor)
+			}
+		})
+	})
+
 	t.Run("anchor_error_recovers_siblings", func(t *testing.T) {
 		q := &loopOutboundQueue{}
 		triggerErr := errors.New("poller trigger failed")
@@ -347,6 +454,26 @@ func TestLoopOutboundBatchOptContract(t *testing.T) {
 		})
 		if allocs != 0 {
 			t.Fatalf("coalesced WriteOwned allocs/op = %.2f, want 0", allocs)
+		}
+	})
+
+	t.Run("anchor_callback_selection_zero_alloc", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("skip alloc assertion under -race")
+		}
+		q := &loopOutboundQueue{}
+		raw := &loopBatchTestConn{}
+		state := &connState{raw: raw, mode: connModeTCP, loopOutbound: q}
+		// Warm sync.Once initialization once.
+		if state.loopOutboundAnchorCallback(true) == nil || state.loopOutboundAnchorCallback(false) == nil {
+			t.Fatal("expected non-nil anchor callbacks")
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = state.loopOutboundAnchorCallback(true)
+			_ = state.loopOutboundAnchorCallback(false)
+		})
+		if allocs != 0 {
+			t.Fatalf("loopOutboundAnchorCallback allocs/op = %.2f, want 0", allocs)
 		}
 	})
 

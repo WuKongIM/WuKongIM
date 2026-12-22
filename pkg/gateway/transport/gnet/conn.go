@@ -155,6 +155,13 @@ type connState struct {
 	// exclusively by that EventLoop goroutine (written in OnClose, read in drainLoop).
 	loopOutbound *loopOutboundQueue
 	loopClosed   bool
+	// loopOutboundCBOnce lazily initializes the connection-bound AsyncWrite
+	// anchor callbacks once per connState so callbacks stay 0-alloc in steady
+	// state and remain bound to connState/loopOutbound even after gnet's
+	// conn.release() clears conn.Context() on close or write error.
+	loopOutboundCBOnce      sync.Once
+	loopOutboundTrackedCB   gnetv2.AsyncCallback
+	loopOutboundUntrackedCB gnetv2.AsyncCallback
 }
 
 // outboundWrite owns one raw gnet submission until that submission's callback.
