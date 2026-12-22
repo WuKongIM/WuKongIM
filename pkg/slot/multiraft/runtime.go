@@ -51,7 +51,7 @@ type Runtime struct {
 	readWaveLastCoalesced  bool
 	// readWaveQuietStreak counts consecutive non-coalesced wave flushes while
 	// paced wave mode is active so a single Poisson 1-envelope dip does not
-	// shatter synchronized 12ms wave coalescing.
+	// shatter synchronized 4ms wave coalescing.
 	readWaveQuietStreak uint8
 	readWaveSlots       []*slot
 	readWaveWake        chan struct{}

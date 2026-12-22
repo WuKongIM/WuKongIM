@@ -24,7 +24,7 @@ const (
 	loopOutboundBurstGap = 10 * time.Millisecond
 	// loopOutboundBurstWindow bounds micro-coalescing wait during sustained
 	// bursts when neither OnTraffic piggyback nor flush threshold fires first.
-	loopOutboundBurstWindow = 1 * time.Millisecond
+	loopOutboundBurstWindow = 250 * time.Microsecond
 	// loopOutboundBurstFlushCount triggers an immediate anchor flush once this
 	// many burst-queued writes accumulate without waiting out the timer window.
 	loopOutboundBurstFlushCount = 16
