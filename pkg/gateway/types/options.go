@@ -111,9 +111,9 @@ const (
 
 func DefaultSessionOptions() SessionOptions {
 	return SessionOptions{
-		MaxInboundBytes:          defaultMaxInboundBytes,
-		MaxOutboundBytes:         defaultMaxOutboundBytes,
-		IdleTimeout:              defaultIdleTimeout,
+		MaxInboundBytes:          1 << 20,
+		MaxOutboundBytes:         1 << 20,
+		IdleTimeout:              3 * time.Minute,
 		AsyncSendBatchMaxWait:    defaultAsyncSendBatchMaxWait,
 		AsyncSendBatchMaxRecords: defaultAsyncSendBatchMaxRecords,
 		AsyncSendBatchMaxBytes:   defaultAsyncSendBatchMaxBytes,
