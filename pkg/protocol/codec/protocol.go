@@ -303,13 +303,30 @@ func (l *WKProto) EncodeFrame(f frame.Frame, version uint8) ([]byte, error) {
 	return l.EncodeFrameInto(nil, f, version)
 }
 
+func nextPooledEncodeCap(size int) int {
+	if size <= 512 {
+		return 512
+	}
+	if size > 4096 {
+		return size
+	}
+	n := 512
+	for n < size {
+		n *= 2
+	}
+	return n
+}
+
 // EncodeFrameInto encodes a WKProto frame into dst when dst has sufficient
-// capacity, or into an exact-sized newly allocated byte slice otherwise.
+// capacity, or into a newly allocated byte slice otherwise (rounding capacity
+// to power-of-2 buckets up to 4 KiB when a non-nil reusable dst grows).
 func (l *WKProto) EncodeFrameInto(dst []byte, f frame.Frame, version uint8) ([]byte, error) {
 	var enc Encoder
 	size := encodedFrameSize(f, version)
 	if cap(dst) >= size {
 		enc.buf = dst[:0]
+	} else if dst != nil {
+		enc.buf = make([]byte, 0, nextPooledEncodeCap(size))
 	} else {
 		enc.buf = make([]byte, 0, size)
 	}
@@ -331,6 +348,8 @@ func (l *WKProto) EncodeRecvWithMsgKeyInto(dst []byte, recvPacket *frame.RecvPac
 	var enc Encoder
 	if cap(dst) >= size {
 		enc.buf = dst[:0]
+	} else if dst != nil {
+		enc.buf = make([]byte, 0, nextPooledEncodeCap(size))
 	} else {
 		enc.buf = make([]byte, 0, size)
 	}

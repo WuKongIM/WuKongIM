@@ -77,21 +77,28 @@ func (n *Node) ListRepairScannerRuntimeMetaPage(ctx context.Context, slotID uint
 // ListRepairScannerRuntimeMetaPageInto reads one repair-scanner page into dst[:0]
 // when its capacity suffices, clearing stale tail entries on reuse.
 func (n *Node) ListRepairScannerRuntimeMetaPageInto(ctx context.Context, slotID uint32, after metadb.ChannelRuntimeMetaCursor, limit int, dst []channels.RepairScannerRuntimeMeta) ([]channels.RepairScannerRuntimeMeta, metadb.ChannelRuntimeMetaCursor, bool, error) {
+	rows, cursor, done, _, err := n.ListRepairScannerRuntimeMetaPageWithBackingInto(ctx, slotID, after, limit, dst, nil)
+	return rows, cursor, done, err
+}
+
+// ListRepairScannerRuntimeMetaPageWithBackingInto reads one repair-scanner page
+// into dst[:0] while reusing u64Dst as the backing slab for row Replicas/ISR slices.
+func (n *Node) ListRepairScannerRuntimeMetaPageWithBackingInto(ctx context.Context, slotID uint32, after metadb.ChannelRuntimeMetaCursor, limit int, dst []channels.RepairScannerRuntimeMeta, u64Dst []uint64) ([]channels.RepairScannerRuntimeMeta, metadb.ChannelRuntimeMetaCursor, bool, []uint64, error) {
 	clear(dst)
 	out := dst[:0]
-	cursor, done, err := n.scanChannelRuntimeMetaSlotPageEach(ctx, slotID, after, limit, func(hashSlot uint16, m metadb.ChannelRuntimeMeta) {
+	cursor, done, u64Out, err := n.scanChannelRuntimeMetaSlotPageEachWithBacking(ctx, slotID, after, limit, u64Dst, func(hashSlot uint16, m metadb.ChannelRuntimeMeta) {
 		if cap(out) < limit {
 			out = make([]channels.RepairScannerRuntimeMeta, 0, limit)
 		}
 		out = append(out, channels.RepairScannerRuntimeMeta{HashSlot: hashSlot, Meta: m})
 	})
 	if err != nil {
-		return nil, metadb.ChannelRuntimeMetaCursor{}, false, err
+		return nil, metadb.ChannelRuntimeMetaCursor{}, false, u64Out, err
 	}
 	if out == nil {
 		out = []channels.RepairScannerRuntimeMeta{}
 	}
-	return out, cursor, done, nil
+	return out, cursor, done, u64Out, nil
 }
 
 func (n *Node) scanChannelRuntimeMetaSlotPageEach(
@@ -101,40 +108,67 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 	limit int,
 	emit func(hashSlot uint16, meta metadb.ChannelRuntimeMeta),
 ) (metadb.ChannelRuntimeMetaCursor, bool, error) {
+	cursor, done, _, err := n.scanChannelRuntimeMetaSlotPageEachWithBacking(ctx, slotID, after, limit, nil, emit)
+	return cursor, done, err
+}
+
+func (n *Node) scanChannelRuntimeMetaSlotPageEachWithBacking(
+	ctx context.Context,
+	slotID uint32,
+	after metadb.ChannelRuntimeMetaCursor,
+	limit int,
+	u64Slab []uint64,
+	emit func(hashSlot uint16, meta metadb.ChannelRuntimeMeta),
+) (metadb.ChannelRuntimeMetaCursor, bool, []uint64, error) {
 	if err := ctxErr(ctx); err != nil {
-		return metadb.ChannelRuntimeMetaCursor{}, false, err
+		return metadb.ChannelRuntimeMetaCursor{}, false, u64Slab, err
 	}
 	if err := n.ensureForeground(); err != nil {
-		return metadb.ChannelRuntimeMetaCursor{}, false, err
+		return metadb.ChannelRuntimeMetaCursor{}, false, u64Slab, err
 	}
 	if n.defaultSlotMetaDB == nil {
-		return metadb.ChannelRuntimeMetaCursor{}, false, ErrNotStarted
+		return metadb.ChannelRuntimeMetaCursor{}, false, u64Slab, ErrNotStarted
 	}
 	if limit <= 0 {
-		return metadb.ChannelRuntimeMetaCursor{}, false, metadb.ErrInvalidArgument
+		return metadb.ChannelRuntimeMetaCursor{}, false, u64Slab, metadb.ErrInvalidArgument
 	}
 	var hashSlotsStack [32]uint16
 	n.mu.RLock()
 	hashSlots := hashSlotsOfPhysicalSlotInto(n.controlSnapshot.HashSlots, slotID, hashSlotsStack[:0])
 	n.mu.RUnlock()
 	if len(hashSlots) == 0 {
-		return metadb.ChannelRuntimeMetaCursor{}, false, ErrSlotNotFound
+		return metadb.ChannelRuntimeMetaCursor{}, false, u64Slab, ErrSlotNotFound
 	}
 
 	// Single-hashSlot fast path avoids any k-way merge heap overhead.
 	if len(hashSlots) == 1 {
 		hs := hashSlots[0]
-		rows, next, done, err := n.defaultSlotMetaDB.ForHashSlot(hs).ListChannelRuntimeMetaPage(ctx, after, limit)
+		var (
+			pooled *[]metadb.ChannelRuntimeMeta
+			dst    []metadb.ChannelRuntimeMeta
+		)
+		if limit <= maxPooledChannelRuntimeMetaChunkCap {
+			pooled = acquireChannelRuntimeMetaChunkBuf()
+			dst = (*pooled)[:0]
+			defer func() {
+				*pooled = dst
+				releaseChannelRuntimeMetaChunkBuf(pooled)
+			}()
+		}
+		rows, next, done, u64Out, err := n.defaultSlotMetaDB.ForHashSlot(hs).ListChannelRuntimeMetaPageWithBackingInto(ctx, after, limit, dst, u64Slab)
+		if pooled != nil {
+			dst = rows
+		}
 		if err != nil {
-			return metadb.ChannelRuntimeMetaCursor{}, false, err
+			return metadb.ChannelRuntimeMetaCursor{}, false, u64Out, err
 		}
 		for i := range rows {
 			emit(hs, rows[i])
 		}
 		if len(rows) == 0 {
-			return after, true, nil
+			return after, true, u64Out, nil
 		}
-		return next, done, nil
+		return next, done, u64Out, nil
 	}
 
 	// Concrete typed min-heap of per-hashSlot adaptive streams (zero container/heap
@@ -150,9 +184,10 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 	}
 	var seedBuf [1]metadb.ChannelRuntimeMeta
 	for _, hashSlot := range hashSlots {
-		rows, nextCursor, done, err := n.defaultSlotMetaDB.ForHashSlot(hashSlot).ListChannelRuntimeMetaPageInto(ctx, after, 1, seedBuf[:0])
+		rows, nextCursor, done, nextSlab, err := n.defaultSlotMetaDB.ForHashSlot(hashSlot).ListChannelRuntimeMetaPageWithBackingInto(ctx, after, 1, seedBuf[:0], u64Slab)
+		u64Slab = nextSlab
 		if err != nil {
-			return metadb.ChannelRuntimeMetaCursor{}, false, err
+			return metadb.ChannelRuntimeMetaCursor{}, false, u64Slab, err
 		}
 		if len(rows) == 0 {
 			continue
@@ -166,7 +201,7 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 		})
 	}
 	if len(streams) == 0 {
-		return after, true, nil
+		return after, true, u64Slab, nil
 	}
 	defer func() {
 		for i := range streams {
@@ -233,9 +268,10 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 			top.pooledBuf = acquireChannelRuntimeMetaChunkBuf()
 			top.buf = (*top.pooledBuf)[:0]
 		}
-		rows, nextCursor, done, err := n.defaultSlotMetaDB.ForHashSlot(top.hashSlot).ListChannelRuntimeMetaPageInto(ctx, top.cursor, fetchLimit, top.buf[:0])
+		rows, nextCursor, done, nextSlab, err := n.defaultSlotMetaDB.ForHashSlot(top.hashSlot).ListChannelRuntimeMetaPageWithBackingInto(ctx, top.cursor, fetchLimit, top.buf[:0], u64Slab)
+		u64Slab = nextSlab
 		if err != nil {
-			return metadb.ChannelRuntimeMetaCursor{}, false, err
+			return metadb.ChannelRuntimeMetaCursor{}, false, u64Slab, err
 		}
 		if len(rows) == 0 {
 			if top.pooledBuf != nil {
@@ -266,7 +302,7 @@ func (n *Node) scanChannelRuntimeMetaSlotPageEach(
 		}
 		siftDownChannelRuntimeMetaStreams(streams, 0)
 	}
-	return cursor, len(streams) == 0, nil
+	return cursor, len(streams) == 0, u64Slab, nil
 }
 
 type channelRuntimeMetaMergeStream struct {

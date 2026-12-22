@@ -183,7 +183,30 @@ func (s *Store) readSendPermissionMetadataBatchInto(ctx context.Context, reads [
 // readSendPermissionMetadataProgress publishes terminal facts after full envelope
 // validation and the existing stale-route retry. Callbacks may run concurrently;
 // return still joins every worker, including work unrelated to an early member.
-const sendPermScratchMaxCap = 256
+const (
+	sendPermScratchMaxCap        = 1024
+	sendPermScratchFreelistSlots = 32
+)
+
+func sendPermPow2Cap(want, minCap, maxCap int) int {
+	if want <= 0 {
+		return 0
+	}
+	if want > maxCap {
+		return want
+	}
+	n := minCap
+	if n < 1 {
+		n = 1
+	}
+	for n < want {
+		n *= 2
+	}
+	if n > maxCap {
+		return maxCap
+	}
+	return n
+}
 
 type routedSendPermissionRead struct {
 	fence SendPermissionFence
@@ -366,11 +389,29 @@ var sendPermServeScratchPool = sync.Pool{
 	},
 }
 
+var sendPermServeScratchFreelist struct {
+	mu    sync.Mutex
+	items [sendPermScratchFreelistSlots]*sendPermServeScratch
+	count int
+}
+
 func borrowSendPermServeScratch() *sendPermServeScratch {
+	sendPermServeScratchFreelist.mu.Lock()
+	if sendPermServeScratchFreelist.count > 0 {
+		sendPermServeScratchFreelist.count--
+		sc := sendPermServeScratchFreelist.items[sendPermServeScratchFreelist.count]
+		sendPermServeScratchFreelist.items[sendPermServeScratchFreelist.count] = nil
+		sendPermServeScratchFreelist.mu.Unlock()
+		return sc
+	}
+	sendPermServeScratchFreelist.mu.Unlock()
 	return sendPermServeScratchPool.Get().(*sendPermServeScratch)
 }
 
 func releaseSendPermServeScratch(sc *sendPermServeScratch) {
+	if sc == nil {
+		return
+	}
 	if cap(sc.allKeys) > sendPermScratchMaxCap {
 		sc.allKeys = nil
 	} else {
@@ -435,6 +476,14 @@ func releaseSendPermServeScratch(sc *sendPermServeScratch) {
 		clear(sc.readyKeys)
 		sc.readyKeys = sc.readyKeys[:0]
 	}
+	sendPermServeScratchFreelist.mu.Lock()
+	if sendPermServeScratchFreelist.count < sendPermScratchFreelistSlots {
+		sendPermServeScratchFreelist.items[sendPermServeScratchFreelist.count] = sc
+		sendPermServeScratchFreelist.count++
+		sendPermServeScratchFreelist.mu.Unlock()
+		return
+	}
+	sendPermServeScratchFreelist.mu.Unlock()
 	sendPermServeScratchPool.Put(sc)
 }
 
@@ -1200,6 +1249,9 @@ func (s *Store) serveAdmittedSendPermissionsBatchedInto(
 	sc := borrowSendPermServeScratch()
 	defer releaseSendPermServeScratch(sc)
 
+	if cap(sc.allKeys) < totalReads {
+		sc.allKeys = make([]string, 0, sendPermPow2Cap(totalReads, 16, sendPermScratchMaxCap))
+	}
 	allKeys := sc.allKeys[:0]
 	if cap(sc.groupKeyStarts) < len(q.Groups) {
 		sc.groupKeyStarts = make([]int, len(q.Groups))
@@ -1216,6 +1268,9 @@ func (s *Store) serveAdmittedSendPermissionsBatchedInto(
 	}
 	sc.allKeys = allKeys
 
+	if cap(sc.preRoutes) < len(allKeys) {
+		sc.preRoutes = make([]SendPermissionRoute, 0, sendPermPow2Cap(len(allKeys), 16, sendPermScratchMaxCap))
+	}
 	preRoutes := routeSendPermissionsInto(router, sc.preRoutes[:0], allKeys)
 	sc.preRoutes = preRoutes
 	if len(preRoutes) != len(allKeys) {
@@ -1305,12 +1360,18 @@ func (s *Store) serveAdmittedSendPermissionsBatchedInto(
 		return
 	}
 
+	if cap(sc.flatReads) < readyTotal {
+		sc.flatReads = make([]metadb.PermissionFactRead, 0, sendPermPow2Cap(readyTotal, 16, sendPermScratchMaxCap))
+	}
 	flatReads := sc.flatReads[:0]
 	allReadyInOrder := len(ready) == len(q.Groups) && readyTotal == len(allKeys)
 	var readyKeys []string
 	if allReadyInOrder {
 		readyKeys = allKeys
 	} else {
+		if cap(sc.readyKeys) < readyTotal {
+			sc.readyKeys = make([]string, 0, sendPermPow2Cap(readyTotal, 16, sendPermScratchMaxCap))
+		}
 		readyKeys = sc.readyKeys[:0]
 	}
 	for _, item := range ready {
@@ -1334,6 +1395,9 @@ func (s *Store) serveAdmittedSendPermissionsBatchedInto(
 		sc.readyKeys = readyKeys
 	}
 
+	if cap(sc.facts) < len(flatReads) {
+		sc.facts = make([]metadb.PermissionFact, 0, sendPermPow2Cap(len(flatReads), 16, sendPermScratchMaxCap))
+	}
 	snapshotStarted := s.permissionStart()
 	snapshotSpan := rpctrace.Begin(ctx, rpctrace.StagePermissionSnapshot)
 	facts, err := s.db.ReadPermissionSnapshotInto(ctx, flatReads, sc.facts[:0])
@@ -1348,6 +1412,9 @@ func (s *Store) serveAdmittedSendPermissionsBatchedInto(
 		return
 	}
 
+	if cap(sc.postRoutes) < len(readyKeys) {
+		sc.postRoutes = make([]SendPermissionRoute, 0, sendPermPow2Cap(len(readyKeys), 16, sendPermScratchMaxCap))
+	}
 	postRoutes := routeSendPermissionsInto(router, sc.postRoutes[:0], readyKeys)
 	sc.postRoutes = postRoutes
 	if len(postRoutes) != len(readyKeys) {
@@ -1359,6 +1426,8 @@ func (s *Store) serveAdmittedSendPermissionsBatchedInto(
 	var resultsSlab []sendPermissionValue
 	if replyScratch != nil && cap(replyScratch.values) >= readyTotal {
 		resultsSlab = replyScratch.values[:0]
+	} else if replyScratch != nil {
+		resultsSlab = make([]sendPermissionValue, 0, sendPermPow2Cap(readyTotal, 16, sendPermScratchMaxCap))
 	} else {
 		resultsSlab = make([]sendPermissionValue, 0, readyTotal)
 	}

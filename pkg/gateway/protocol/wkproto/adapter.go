@@ -16,11 +16,12 @@ import (
 const Name = "wkproto"
 
 const (
-	maxPooledEncodeBufferCap   = 64 << 10
-	maxFreelistEncodeBufferCap = 4096
-	encodeBufferFreelistCap    = 64
-	maxFreelistSealedRecvCap   = 4096
-	sealedRecvFreelistCap      = 32
+	maxPooledEncodeBufferCap    = 64 << 10
+	maxFreelistEncodeBufferCap  = 4096
+	encodeBufferFreelistCap     = 256
+	initialPooledEncodeBufBytes = 512
+	maxFreelistSealedRecvCap    = 4096
+	sealedRecvFreelistCap       = 32
 )
 
 type pooledEncodeBuffer struct {
@@ -427,6 +428,9 @@ func (a *Adapter) EncodeOwned(sess session.Session, f frame.Frame, _ session.Out
 		version = uint8(frame.LegacyMessageSeqVersion)
 	}
 	entry := acquireEncodeBuffer()
+	if cap(entry.buf) == 0 {
+		entry.buf = make([]byte, 0, initialPooledEncodeBufBytes)
+	}
 	var (
 		encoded []byte
 		err     error

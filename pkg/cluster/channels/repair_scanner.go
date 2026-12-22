@@ -89,8 +89,14 @@ func (r RepairScannerResult) mutations() int {
 	return r.TasksCreated + r.TasksAborted + r.TasksCompletedForFailover
 }
 
+const maxRepairScannerU64ScratchCap = 4096
+
 type repairScannerRuntimeMetaPageIntoSource interface {
 	ListRepairScannerRuntimeMetaPageInto(context.Context, uint32, metadb.ChannelRuntimeMetaCursor, int, []RepairScannerRuntimeMeta) ([]RepairScannerRuntimeMeta, metadb.ChannelRuntimeMetaCursor, bool, error)
+}
+
+type repairScannerRuntimeMetaPageWithBackingIntoSource interface {
+	ListRepairScannerRuntimeMetaPageWithBackingInto(context.Context, uint32, metadb.ChannelRuntimeMetaCursor, int, []RepairScannerRuntimeMeta, []uint64) ([]RepairScannerRuntimeMeta, metadb.ChannelRuntimeMetaCursor, bool, []uint64, error)
 }
 
 // RepairScanner scans Slot-owned channel metadata and creates bounded repair work.
@@ -111,6 +117,20 @@ type RepairScanner struct {
 	// pageScratch reuses the per-page row slice across serial RunOnce calls and
 	// is cleared immediately after processing so no stale row strings stay pinned.
 	pageScratch []RepairScannerRuntimeMeta
+	// u64Scratch reuses the backing slab for row Replicas/ISR slices across serial
+	// RunOnce calls and is cleared/bounded after each page.
+	u64Scratch []uint64
+}
+
+func (s *RepairScanner) resetPageScratch() {
+	clear(s.pageScratch)
+	s.pageScratch = s.pageScratch[:0]
+	if cap(s.u64Scratch) > maxRepairScannerU64ScratchCap {
+		s.u64Scratch = nil
+	} else {
+		clear(s.u64Scratch)
+		s.u64Scratch = s.u64Scratch[:0]
+	}
 }
 
 // NewRepairScanner creates a bounded Channel repair scanner.
@@ -185,6 +205,7 @@ func (s *RepairScanner) RunOnce(ctx context.Context) (RepairScannerResult, error
 		index = sort.Search(len(slotIDs), func(i int) bool { return slotIDs[i] > s.lastSlot }) % len(slotIDs)
 	}
 	finished := make(map[uint32]bool, len(slotIDs))
+	backingSource, hasBackingSource := s.source.(repairScannerRuntimeMetaPageWithBackingIntoSource)
 	intoSource, hasIntoSource := s.source.(repairScannerRuntimeMetaPageIntoSource)
 	for result.PagesScanned < s.cfg.MaxPagesPerTick && result.mutations() < s.cfg.MaxTasksPerTick && len(finished) < len(slotIDs) {
 		slotID := slotIDs[index]
@@ -198,7 +219,14 @@ func (s *RepairScanner) RunOnce(ctx context.Context) (RepairScannerResult, error
 			next metadb.ChannelRuntimeMetaCursor
 			done bool
 		)
-		if hasIntoSource {
+		if hasBackingSource {
+			var u64Out []uint64
+			page, next, done, u64Out, err = backingSource.ListRepairScannerRuntimeMetaPageWithBackingInto(ctx, slotID, s.cursors[slotID], s.cfg.PageLimit, s.pageScratch[:0], s.u64Scratch[:0])
+			s.u64Scratch = u64Out
+			if err == nil {
+				s.pageScratch = page
+			}
+		} else if hasIntoSource {
 			page, next, done, err = intoSource.ListRepairScannerRuntimeMetaPageInto(ctx, slotID, s.cursors[slotID], s.cfg.PageLimit, s.pageScratch[:0])
 			if err == nil {
 				s.pageScratch = page
@@ -207,8 +235,7 @@ func (s *RepairScanner) RunOnce(ctx context.Context) (RepairScannerResult, error
 			page, next, done, err = s.source.ListRepairScannerRuntimeMetaPage(ctx, slotID, s.cursors[slotID], s.cfg.PageLimit)
 		}
 		if err != nil {
-			clear(s.pageScratch)
-			s.pageScratch = s.pageScratch[:0]
+			s.resetPageScratch()
 			return s.observeRepairScan(result), err
 		}
 		result.PagesScanned++
@@ -218,8 +245,7 @@ func (s *RepairScanner) RunOnce(ctx context.Context) (RepairScannerResult, error
 				break
 			}
 			if err := s.scanMeta(ctx, snapshot, item, &result); err != nil {
-				clear(s.pageScratch)
-				s.pageScratch = s.pageScratch[:0]
+				s.resetPageScratch()
 				return s.observeRepairScan(result), err
 			}
 			// A task limit can stop inside a page. Resume after only the last
@@ -237,9 +263,8 @@ func (s *RepairScanner) RunOnce(ctx context.Context) (RepairScannerResult, error
 				s.cursors[slotID] = next
 			}
 		}
-		if hasIntoSource {
-			clear(s.pageScratch)
-			s.pageScratch = s.pageScratch[:0]
+		if hasBackingSource || hasIntoSource {
+			s.resetPageScratch()
 		}
 	}
 	return s.observeRepairScan(result), nil
