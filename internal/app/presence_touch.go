@@ -33,6 +33,12 @@ type presenceTouchAuthority interface {
 	TouchRoutesTo(context.Context, presence.RouteTarget, []presence.Route) error
 }
 
+type presenceTouchAuthorityInto interface {
+	ResolveRouteTargetsInto(context.Context, []string, []presence.RouteTargetResult) []presence.RouteTargetResult
+}
+
+const maxPresenceTouchFlushScratchCap = 2048
+
 // presenceTouchDirectory owns local authority state and TTL expiry.
 type presenceTouchDirectory interface {
 	BecomeAuthority(presence.RouteTarget)
@@ -116,6 +122,57 @@ type presenceTouchWorker struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	latest map[uint16]presence.RouteTarget
+
+	// Serial flushOnce scratch buffers owned exclusively by the worker goroutine,
+	// cleared immediately after each chunk so no UID/route strings stay pinned.
+	flushUIDs           []string
+	flushResolveResults []presence.RouteTargetResult
+	flushRouteBacking   []presence.Route
+	flushOwnerBacking   []online.OwnerRoute
+}
+
+func presenceTouchPow2Cap(want int) int {
+	if want <= 0 {
+		return 0
+	}
+	if want > maxPresenceTouchFlushScratchCap {
+		return want
+	}
+	n := 32
+	for n < want {
+		n *= 2
+	}
+	if n > maxPresenceTouchFlushScratchCap {
+		return maxPresenceTouchFlushScratchCap
+	}
+	return n
+}
+
+func (w *presenceTouchWorker) clearFlushScratch() {
+	if cap(w.flushUIDs) > maxPresenceTouchFlushScratchCap {
+		w.flushUIDs = nil
+	} else {
+		clear(w.flushUIDs[:cap(w.flushUIDs)])
+		w.flushUIDs = w.flushUIDs[:0]
+	}
+	if cap(w.flushResolveResults) > maxPresenceTouchFlushScratchCap {
+		w.flushResolveResults = nil
+	} else {
+		clear(w.flushResolveResults[:cap(w.flushResolveResults)])
+		w.flushResolveResults = w.flushResolveResults[:0]
+	}
+	if cap(w.flushRouteBacking) > maxPresenceTouchFlushScratchCap {
+		w.flushRouteBacking = nil
+	} else {
+		clear(w.flushRouteBacking[:cap(w.flushRouteBacking)])
+		w.flushRouteBacking = w.flushRouteBacking[:0]
+	}
+	if cap(w.flushOwnerBacking) > maxPresenceTouchFlushScratchCap {
+		w.flushOwnerBacking = nil
+	} else {
+		clear(w.flushOwnerBacking[:cap(w.flushOwnerBacking)])
+		w.flushOwnerBacking = w.flushOwnerBacking[:0]
+	}
 }
 
 func newPresenceTouchWorker(opts presenceTouchWorkerOptions) *presenceTouchWorker {
@@ -337,6 +394,8 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 		return
 	}
 	remaining := w.opts.MaxRoutesPerFlush
+	defer w.clearFlushScratch()
+	authorityInto, hasAuthorityInto := w.opts.Authority.(presenceTouchAuthorityInto)
 
 	for remaining > 0 {
 		if ctx.Err() != nil {
@@ -365,8 +424,18 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 		} else {
 			uidIdx = make([]int, len(touched))
 		}
-		uids := uniqueOwnerRouteUIDsInto(touched, uidIdx)
-		results := w.opts.Authority.ResolveRouteTargets(ctx, uids)
+		uids := uniqueOwnerRouteUIDsInto(touched, uidIdx, w.flushUIDs[:0])
+		w.flushUIDs = uids
+		var results []presence.RouteTargetResult
+		if hasAuthorityInto {
+			if cap(w.flushResolveResults) < len(uids) {
+				w.flushResolveResults = make([]presence.RouteTargetResult, 0, presenceTouchPow2Cap(len(uids)))
+			}
+			results = authorityInto.ResolveRouteTargetsInto(ctx, uids, w.flushResolveResults[:0])
+			w.flushResolveResults = results
+		} else {
+			results = w.opts.Authority.ResolveRouteTargets(ctx, uids)
+		}
 		if ctx.Err() != nil {
 			requeue = append(requeue, touched...)
 			return
@@ -445,8 +514,18 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 
 		resolvedRoutes := len(touched) - failedRoutes
 		if resolvedRoutes > 0 {
-			routeBacking := make([]presence.Route, resolvedRoutes)
-			ownerBacking := make([]online.OwnerRoute, resolvedRoutes)
+			if cap(w.flushRouteBacking) < resolvedRoutes {
+				w.flushRouteBacking = make([]presence.Route, resolvedRoutes, presenceTouchPow2Cap(resolvedRoutes))
+			} else {
+				w.flushRouteBacking = w.flushRouteBacking[:resolvedRoutes]
+			}
+			if cap(w.flushOwnerBacking) < resolvedRoutes {
+				w.flushOwnerBacking = make([]online.OwnerRoute, resolvedRoutes, presenceTouchPow2Cap(resolvedRoutes))
+			} else {
+				w.flushOwnerBacking = w.flushOwnerBacking[:resolvedRoutes]
+			}
+			routeBacking := w.flushRouteBacking
+			ownerBacking := w.flushOwnerBacking
 			offset := 0
 			for i := range groups {
 				end := offset + groups[i].count
@@ -499,6 +578,7 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 				observation.Sent += len(group.routes)
 			}
 		}
+		w.clearFlushScratch()
 		if len(touched) < request {
 			return
 		}
@@ -519,9 +599,14 @@ type presenceTouchRouteGroup struct {
 	count       int
 }
 
-func uniqueOwnerRouteUIDsInto(routes []online.OwnerRoute, uidIdx []int) []string {
+func uniqueOwnerRouteUIDsInto(routes []online.OwnerRoute, uidIdx []int, dst []string) []string {
 	seen := make(map[string]int, len(routes))
-	uids := make([]string, 0, len(routes))
+	var uids []string
+	if cap(dst) >= len(routes) {
+		uids = dst[:0]
+	} else {
+		uids = make([]string, 0, presenceTouchPow2Cap(len(routes)))
+	}
 	for i, route := range routes {
 		if idx, ok := seen[route.UID]; ok {
 			uidIdx[i] = idx

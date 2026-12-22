@@ -993,7 +993,29 @@ var (
 	}
 )
 
+var (
+	sendPermReqDecodeScratchFreelist struct {
+		mu    sync.Mutex
+		items [sendPermScratchFreelistSlots]*sendPermReqDecodeScratch
+		count int
+	}
+	sendPermReplyDecodeScratchFreelist struct {
+		mu    sync.Mutex
+		items [sendPermScratchFreelistSlots]*sendPermReplyDecodeScratch
+		count int
+	}
+)
+
 func borrowSendPermReqDecodeScratch() *sendPermReqDecodeScratch {
+	sendPermReqDecodeScratchFreelist.mu.Lock()
+	if sendPermReqDecodeScratchFreelist.count > 0 {
+		sendPermReqDecodeScratchFreelist.count--
+		sc := sendPermReqDecodeScratchFreelist.items[sendPermReqDecodeScratchFreelist.count]
+		sendPermReqDecodeScratchFreelist.items[sendPermReqDecodeScratchFreelist.count] = nil
+		sendPermReqDecodeScratchFreelist.mu.Unlock()
+		return sc
+	}
+	sendPermReqDecodeScratchFreelist.mu.Unlock()
 	return sendPermReqDecodeScratchPool.Get().(*sendPermReqDecodeScratch)
 }
 
@@ -1013,10 +1035,27 @@ func releaseSendPermReqDecodeScratch(sc *sendPermReqDecodeScratch) {
 	} else {
 		sc.reads = sc.reads[:0]
 	}
+	sendPermReqDecodeScratchFreelist.mu.Lock()
+	if sendPermReqDecodeScratchFreelist.count < sendPermScratchFreelistSlots {
+		sendPermReqDecodeScratchFreelist.items[sendPermReqDecodeScratchFreelist.count] = sc
+		sendPermReqDecodeScratchFreelist.count++
+		sendPermReqDecodeScratchFreelist.mu.Unlock()
+		return
+	}
+	sendPermReqDecodeScratchFreelist.mu.Unlock()
 	sendPermReqDecodeScratchPool.Put(sc)
 }
 
 func borrowSendPermReplyDecodeScratch() *sendPermReplyDecodeScratch {
+	sendPermReplyDecodeScratchFreelist.mu.Lock()
+	if sendPermReplyDecodeScratchFreelist.count > 0 {
+		sendPermReplyDecodeScratchFreelist.count--
+		sc := sendPermReplyDecodeScratchFreelist.items[sendPermReplyDecodeScratchFreelist.count]
+		sendPermReplyDecodeScratchFreelist.items[sendPermReplyDecodeScratchFreelist.count] = nil
+		sendPermReplyDecodeScratchFreelist.mu.Unlock()
+		return sc
+	}
+	sendPermReplyDecodeScratchFreelist.mu.Unlock()
 	return sendPermReplyDecodeScratchPool.Get().(*sendPermReplyDecodeScratch)
 }
 
@@ -1036,6 +1075,14 @@ func releaseSendPermReplyDecodeScratch(sc *sendPermReplyDecodeScratch) {
 	} else {
 		sc.values = sc.values[:0]
 	}
+	sendPermReplyDecodeScratchFreelist.mu.Lock()
+	if sendPermReplyDecodeScratchFreelist.count < sendPermScratchFreelistSlots {
+		sendPermReplyDecodeScratchFreelist.items[sendPermReplyDecodeScratchFreelist.count] = sc
+		sendPermReplyDecodeScratchFreelist.count++
+		sendPermReplyDecodeScratchFreelist.mu.Unlock()
+		return
+	}
+	sendPermReplyDecodeScratchFreelist.mu.Unlock()
 	sendPermReplyDecodeScratchPool.Put(sc)
 }
 
@@ -1591,6 +1638,12 @@ func (d *spJSONDecoder) readReplyResults(groupIdx int, allResults *[]sendPermiss
 	}
 	for {
 		itemIdx := len(*allResults)
+		if itemIdx == cap(*allResults) && itemIdx+1 <= sendPermScratchMaxCap {
+			nextCap := sendPermPow2Cap(itemIdx+1, 16, sendPermScratchMaxCap)
+			grown := make([]sendPermissionValue, itemIdx, nextCap)
+			copy(grown, *allResults)
+			*allResults = grown
+		}
 		*allResults = append(*allResults, sendPermissionValue{})
 		empty, err := d.readObjectStart()
 		if err != nil {

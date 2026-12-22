@@ -60,7 +60,10 @@ type exchangeDecodeScratch struct {
 	strOffsets   []int
 }
 
-const maxPooledDecodePatches = 2048
+const (
+	maxPooledDecodePatches           = 2048
+	exchangeDecodeScratchFreelistCap = 32
+)
 
 var exchangeDecodeScratchPool = sync.Pool{
 	New: func() any {
@@ -68,7 +71,22 @@ var exchangeDecodeScratchPool = sync.Pool{
 	},
 }
 
+var exchangeDecodeScratchFreelist struct {
+	mu    sync.Mutex
+	items [exchangeDecodeScratchFreelistCap]*exchangeDecodeScratch
+	count int
+}
+
 func acquireExchangeDecodeScratch() *exchangeDecodeScratch {
+	exchangeDecodeScratchFreelist.mu.Lock()
+	if exchangeDecodeScratchFreelist.count > 0 {
+		exchangeDecodeScratchFreelist.count--
+		s := exchangeDecodeScratchFreelist.items[exchangeDecodeScratchFreelist.count]
+		exchangeDecodeScratchFreelist.items[exchangeDecodeScratchFreelist.count] = nil
+		exchangeDecodeScratchFreelist.mu.Unlock()
+		return s
+	}
+	exchangeDecodeScratchFreelist.mu.Unlock()
 	return exchangeDecodeScratchPool.Get().(*exchangeDecodeScratch)
 }
 
@@ -93,6 +111,14 @@ func releaseExchangeDecodeScratch(s *exchangeDecodeScratch) {
 	} else {
 		s.strOffsets = s.strOffsets[:0]
 	}
+	exchangeDecodeScratchFreelist.mu.Lock()
+	if exchangeDecodeScratchFreelist.count < exchangeDecodeScratchFreelistCap {
+		exchangeDecodeScratchFreelist.items[exchangeDecodeScratchFreelist.count] = s
+		exchangeDecodeScratchFreelist.count++
+		exchangeDecodeScratchFreelist.mu.Unlock()
+		return
+	}
+	exchangeDecodeScratchFreelist.mu.Unlock()
 	exchangeDecodeScratchPool.Put(s)
 }
 
@@ -120,6 +146,16 @@ func (a *recordSlabArena) alloc(n int) []ch.Record {
 		size := a.hint
 		if size < n {
 			size = n
+		}
+		if size <= MaxExchangeBatchItems {
+			allocCap := 8
+			for allocCap < size {
+				allocCap *= 2
+			}
+			if allocCap > MaxExchangeBatchItems {
+				allocCap = MaxExchangeBatchItems
+			}
+			size = allocCap
 		}
 		a.buf = make([]ch.Record, size)
 		if cap(a.buf) > cap(a.backing) {

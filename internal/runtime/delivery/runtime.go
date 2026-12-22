@@ -35,7 +35,28 @@ const (
 	maxPooledPlanResults     = 1024
 	maxPooledPlanRoutes      = 2048
 	maxPooledPlanScratchFree = 256
+	deliveryScratchFreelist  = 32
 )
+
+func nextDeliveryPow2Cap(want, minCap, maxCap int) int {
+	if want <= 0 {
+		return 0
+	}
+	if want > maxCap {
+		return want
+	}
+	n := minCap
+	if n < 1 {
+		n = 1
+	}
+	for n < want {
+		n *= 2
+	}
+	if n > maxCap {
+		return maxCap
+	}
+	return n
+}
 
 type ownerRouteBucket struct {
 	nodeID uint64
@@ -114,11 +135,38 @@ func (r *Runtime) releasePlanProcessScratch(s *planProcessScratch) {
 	r.planScratchMu.Unlock()
 }
 
+var offlineDedupFreelist struct {
+	mu    sync.Mutex
+	items [deliveryScratchFreelist]*offlineDedupScratch
+	count int
+}
+
+func acquireOfflineDedupScratch() *offlineDedupScratch {
+	offlineDedupFreelist.mu.Lock()
+	if offlineDedupFreelist.count > 0 {
+		offlineDedupFreelist.count--
+		s := offlineDedupFreelist.items[offlineDedupFreelist.count]
+		offlineDedupFreelist.items[offlineDedupFreelist.count] = nil
+		offlineDedupFreelist.mu.Unlock()
+		return s
+	}
+	offlineDedupFreelist.mu.Unlock()
+	return offlineDedupPool.Get().(*offlineDedupScratch)
+}
+
 func putOfflineDedupScratch(s *offlineDedupScratch) {
 	if s == nil {
 		return
 	}
 	s.reset()
+	offlineDedupFreelist.mu.Lock()
+	if offlineDedupFreelist.count < deliveryScratchFreelist {
+		offlineDedupFreelist.items[offlineDedupFreelist.count] = s
+		offlineDedupFreelist.count++
+		offlineDedupFreelist.mu.Unlock()
+		return
+	}
+	offlineDedupFreelist.mu.Unlock()
 	offlineDedupPool.Put(s)
 }
 
@@ -200,25 +248,45 @@ var ownerPushScratchPool = sync.Pool{
 	},
 }
 
+var ownerPushScratchFreelist struct {
+	mu    sync.Mutex
+	items [deliveryScratchFreelist]*ownerPushScratch
+	count int
+}
+
 func getOwnerPushScratch(n int) *ownerPushScratch {
-	s := ownerPushScratchPool.Get().(*ownerPushScratch)
+	var s *ownerPushScratch
+	ownerPushScratchFreelist.mu.Lock()
+	if ownerPushScratchFreelist.count > 0 {
+		ownerPushScratchFreelist.count--
+		s = ownerPushScratchFreelist.items[ownerPushScratchFreelist.count]
+		ownerPushScratchFreelist.items[ownerPushScratchFreelist.count] = nil
+	}
+	ownerPushScratchFreelist.mu.Unlock()
+	if s == nil {
+		s = ownerPushScratchPool.Get().(*ownerPushScratch)
+	}
 	if cap(s.pendings) < n {
-		s.pendings = make([]PendingRecvAck, n)
+		allocCap := nextDeliveryPow2Cap(n, 16, maxPooledOwnerPushRoutes)
+		s.pendings = make([]PendingRecvAck, n, allocCap)
 	} else {
 		s.pendings = s.pendings[:n]
 	}
 	if cap(s.duplicates) < n {
-		s.duplicates = make([]bool, n)
+		allocCap := nextDeliveryPow2Cap(n, 16, maxPooledOwnerPushRoutes)
+		s.duplicates = make([]bool, n, allocCap)
 	} else {
 		s.duplicates = s.duplicates[:n]
 	}
 	if cap(s.tokens) < n {
-		s.tokens = make([]AckBindToken, n)
+		allocCap := nextDeliveryPow2Cap(n, 16, maxPooledOwnerPushRoutes)
+		s.tokens = make([]AckBindToken, n, allocCap)
 	} else {
 		s.tokens = s.tokens[:n]
 	}
 	if cap(s.acceptedIndexes) < n {
-		s.acceptedIndexes = make([]int, 0, n)
+		allocCap := nextDeliveryPow2Cap(n, 16, maxPooledOwnerPushRoutes)
+		s.acceptedIndexes = make([]int, 0, allocCap)
 	} else {
 		s.acceptedIndexes = s.acceptedIndexes[:0]
 	}
@@ -238,16 +306,23 @@ func putOwnerPushScratch(s *ownerPushScratch) {
 		s.duplicates = nil
 		s.acceptedIndexes = nil
 		s.tokens = nil
-		ownerPushScratchPool.Put(s)
+	} else {
+		clear(s.pendings)
+		clear(s.duplicates)
+		clear(s.tokens)
+		s.pendings = s.pendings[:0]
+		s.duplicates = s.duplicates[:0]
+		s.acceptedIndexes = s.acceptedIndexes[:0]
+		s.tokens = s.tokens[:0]
+	}
+	ownerPushScratchFreelist.mu.Lock()
+	if ownerPushScratchFreelist.count < deliveryScratchFreelist {
+		ownerPushScratchFreelist.items[ownerPushScratchFreelist.count] = s
+		ownerPushScratchFreelist.count++
+		ownerPushScratchFreelist.mu.Unlock()
 		return
 	}
-	clear(s.pendings)
-	clear(s.duplicates)
-	clear(s.tokens)
-	s.pendings = s.pendings[:0]
-	s.duplicates = s.duplicates[:0]
-	s.acceptedIndexes = s.acceptedIndexes[:0]
-	s.tokens = s.tokens[:0]
+	ownerPushScratchFreelist.mu.Unlock()
 	ownerPushScratchPool.Put(s)
 }
 
@@ -860,7 +935,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	var offlineSelfSuppressUID string
 	reuseOfflineScratch := false
 	if plan.Mode == onlinedelivery.ModeDurable && r.offlineRecipientsObserver != nil {
-		offlineDedup = offlineDedupPool.Get().(*offlineDedupScratch)
+		offlineDedup = acquireOfflineDedupScratch()
 		offlineSelfSuppressUID = agentGroupOfflineSelfSuppressUID(plan)
 		defer putOfflineDedupScratch(offlineDedup)
 		if nonRetaining, ok := r.offlineRecipientsObserver.(NonRetainingOfflineRecipientsObserver); ok && nonRetaining.ClonesOfflineRecipientUIDs() {
@@ -973,7 +1048,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 		if cap(planScratch.owners) >= inlineOwnerCount {
 			multiOwners = planScratch.owners[:inlineOwnerCount]
 		} else {
-			multiOwners = make([]ownerRouteBucket, inlineOwnerCount)
+			multiOwners = make([]ownerRouteBucket, inlineOwnerCount, nextDeliveryPow2Cap(inlineOwnerCount, 16, maxPooledPlanResults))
 		}
 		planScratch.owners = multiOwners
 		copy(multiOwners, inlineOwners[:inlineOwnerCount])
@@ -982,7 +1057,7 @@ func (r *Runtime) processPlan(ctx context.Context, plan onlinedelivery.Recipient
 	if cap(planScratch.ownerRoutes) >= totalRoutes {
 		routeBacking = planScratch.ownerRoutes[:totalRoutes]
 	} else {
-		routeBacking = make([]onlinedelivery.Route, totalRoutes)
+		routeBacking = make([]onlinedelivery.Route, totalRoutes, nextDeliveryPow2Cap(totalRoutes, 16, maxPooledPlanRoutes))
 	}
 	planScratch.ownerRoutes = routeBacking
 	nextOffset := 0
@@ -1880,7 +1955,7 @@ func offlineInitCap(maxOffline, guaranteedTargetOffline int, reuseScratch bool) 
 		return 1
 	}
 	if reuseScratch {
-		return min(maxOffline, maxPooledPlanResults)
+		return nextDeliveryPow2Cap(min(maxOffline, maxPooledPlanResults), 16, maxPooledPlanResults)
 	}
 	limit := 64
 	if guaranteedTargetOffline > limit {

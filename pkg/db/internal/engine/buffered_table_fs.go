@@ -20,8 +20,8 @@ const (
 	darwinTableWriteBufferBytes  = 1 << 20
 	defaultTableWriteBufferBytes = 256 << 10
 	// maxBufferedTableFreeBufs bounds the GC-surviving write-buffer freelist
-	// per bufferedTableFS instance (at most 4 MiB on Darwin, 1 MiB elsewhere).
-	maxBufferedTableFreeBufs = 4
+	// per bufferedTableFS instance (at most 8 MiB on Darwin, 2 MiB elsewhere).
+	maxBufferedTableFreeBufs = 8
 )
 
 func platformTableWriteBufferBytes() int {

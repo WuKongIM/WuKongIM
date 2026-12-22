@@ -247,7 +247,19 @@ func releasePresenceRouteAuthBuf(p *[]cluster.RouteAuthorityResult) {
 
 // ResolveRouteTargets returns one aligned authority target result per input UID.
 func (c *PresenceAuthorityClient) ResolveRouteTargets(ctx context.Context, uids []string) []presence.RouteTargetResult {
-	results := make([]presence.RouteTargetResult, len(uids))
+	return c.ResolveRouteTargetsInto(ctx, uids, nil)
+}
+
+// ResolveRouteTargetsInto returns one aligned authority target result per input
+// UID, reusing dst capacity when large enough.
+func (c *PresenceAuthorityClient) ResolveRouteTargetsInto(ctx context.Context, uids []string, dst []presence.RouteTargetResult) []presence.RouteTargetResult {
+	var results []presence.RouteTargetResult
+	if cap(dst) >= len(uids) {
+		results = dst[:len(uids)]
+		clear(results)
+	} else {
+		results = make([]presence.RouteTargetResult, len(uids))
+	}
 	if len(uids) == 0 {
 		return results
 	}

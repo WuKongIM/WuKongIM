@@ -374,15 +374,69 @@ func VerifyEntry(entry EntryIdentity, record Record) bool {
 }
 
 const (
-	proposalDigestStackCap = 2048
-	proposalDigestPoolMax  = 64 << 10
+	proposalDigestStackCap      = 2048
+	proposalDigestPoolMin       = 4096
+	proposalDigestPoolMax       = 64 << 10
+	proposalDigestFreelistSlots = 16
 )
 
 var proposalDigestBufPool = sync.Pool{
 	New: func() any {
-		buf := make([]byte, 0, 4096)
+		buf := make([]byte, 0, proposalDigestPoolMin)
 		return &buf
 	},
+}
+
+var proposalDigestBufFreelist struct {
+	mu    sync.Mutex
+	items [proposalDigestFreelistSlots]*[]byte
+	count int
+}
+
+func nextProposalDigestCap(want int) int {
+	if want <= proposalDigestPoolMin {
+		return proposalDigestPoolMin
+	}
+	if want >= proposalDigestPoolMax {
+		return proposalDigestPoolMax
+	}
+	n := proposalDigestPoolMin
+	for n < want {
+		n *= 2
+	}
+	if n > proposalDigestPoolMax {
+		return proposalDigestPoolMax
+	}
+	return n
+}
+
+func acquireProposalDigestBuf() *[]byte {
+	proposalDigestBufFreelist.mu.Lock()
+	if proposalDigestBufFreelist.count > 0 {
+		proposalDigestBufFreelist.count--
+		bp := proposalDigestBufFreelist.items[proposalDigestBufFreelist.count]
+		proposalDigestBufFreelist.items[proposalDigestBufFreelist.count] = nil
+		proposalDigestBufFreelist.mu.Unlock()
+		return bp
+	}
+	proposalDigestBufFreelist.mu.Unlock()
+	return proposalDigestBufPool.Get().(*[]byte)
+}
+
+func releaseProposalDigestBuf(bp *[]byte, buf []byte) {
+	if bp == nil || cap(buf) > proposalDigestPoolMax {
+		return
+	}
+	*bp = buf[:0]
+	proposalDigestBufFreelist.mu.Lock()
+	if proposalDigestBufFreelist.count < proposalDigestFreelistSlots {
+		proposalDigestBufFreelist.items[proposalDigestBufFreelist.count] = bp
+		proposalDigestBufFreelist.count++
+		proposalDigestBufFreelist.mu.Unlock()
+		return
+	}
+	proposalDigestBufFreelist.mu.Unlock()
+	proposalDigestBufPool.Put(bp)
 }
 
 func proposalEntryDomainTag(version uint16) string {
@@ -457,19 +511,16 @@ func digestProposalEntry(entry EntryIdentity, record Record) EntryDigest {
 
 func digestProposalEntryLarge(totalSize int, tag string, entry EntryIdentity, record Record) EntryDigest {
 	if totalSize <= proposalDigestPoolMax {
-		bp := proposalDigestBufPool.Get().(*[]byte)
+		bp := acquireProposalDigestBuf()
 		buf := *bp
 		if cap(buf) < totalSize {
-			buf = make([]byte, 0, totalSize)
+			buf = make([]byte, 0, nextProposalDigestCap(totalSize))
 		} else {
 			buf = buf[:0]
 		}
 		buf = appendProposalEntryDigestBytes(buf, tag, entry, record)
 		digest := EntryDigest(sha256.Sum256(buf))
-		if cap(buf) <= proposalDigestPoolMax {
-			*bp = buf[:0]
-			proposalDigestBufPool.Put(bp)
-		}
+		releaseProposalDigestBuf(bp, buf)
 		return digest
 	}
 	buf := make([]byte, 0, totalSize)

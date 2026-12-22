@@ -494,6 +494,15 @@ func (s *ShardStore) ListChannelRuntimeMetaPageInto(ctx context.Context, after C
 	return s.shard.ListChannelRuntimeMetaPageInto(ctx, after, limit, dst)
 }
 
+// ListChannelRuntimeMetaPageWithBackingInto reads one runtime metadata page while
+// reusing both dst and u64Dst (backing slice for Replicas/ISR slices).
+func (s *ShardStore) ListChannelRuntimeMetaPageWithBackingInto(ctx context.Context, after ChannelRuntimeMetaCursor, limit int, dst []ChannelRuntimeMeta, u64Dst []uint64) ([]ChannelRuntimeMeta, ChannelRuntimeMetaCursor, bool, []uint64, error) {
+	if err := s.validate(); err != nil {
+		return nil, ChannelRuntimeMetaCursor{}, false, u64Dst, err
+	}
+	return s.shard.ListChannelRuntimeMetaPageWithBackingInto(ctx, after, limit, dst, u64Dst)
+}
+
 func (s *ShardStore) AddSubscribers(ctx context.Context, channelID string, channelType int64, uids []string, mutationVersion ...uint64) error {
 	if err := s.validate(); err != nil {
 		return err

@@ -74,7 +74,17 @@ func (a *App) debugClusterSnapshot(ctx context.Context) (debugClusterResponse, e
 	if !ok {
 		return debugClusterResponse{}, errors.New("debug cluster unavailable")
 	}
-	snapshot, err := runtime.LocalControlSnapshot(ctx)
+	var (
+		snapshot control.Snapshot
+		err      error
+	)
+	if fast, ok := a.cluster.(interface {
+		ControlSnapshotWithoutPresence(context.Context) (control.Snapshot, error)
+	}); ok {
+		snapshot, err = fast.ControlSnapshotWithoutPresence(ctx)
+	} else {
+		snapshot, err = runtime.LocalControlSnapshot(ctx)
+	}
 	if err != nil {
 		return debugClusterResponse{}, errors.New("debug cluster control snapshot unavailable")
 	}

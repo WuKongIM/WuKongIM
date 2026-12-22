@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/rowcodec"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/schema"
@@ -263,14 +264,23 @@ func (s *Shard) ListChannelRuntimeMetaPage(ctx context.Context, cursor ChannelRu
 // ListChannelRuntimeMetaPageInto returns runtime metadata in channel ID/type
 // order while reusing dst capacity when provided.
 func (s *Shard) ListChannelRuntimeMetaPageInto(ctx context.Context, cursor ChannelRuntimeMetaCursor, limit int, dst []ChannelRuntimeMeta) ([]ChannelRuntimeMeta, ChannelRuntimeMetaCursor, bool, error) {
+	rows, nextCursor, done, _, err := s.ListChannelRuntimeMetaPageWithBackingInto(ctx, cursor, limit, dst, nil)
+	return rows, nextCursor, done, err
+}
+
+// ListChannelRuntimeMetaPageWithBackingInto returns runtime metadata in channel
+// ID/type order while reusing both dst and u64Dst (the shared backing slab for
+// row Replicas and ISR slices). Each row's Replicas and ISR slices use full-slice
+// capacity expressions so appending to one slice never mutates siblings.
+func (s *Shard) ListChannelRuntimeMetaPageWithBackingInto(ctx context.Context, cursor ChannelRuntimeMetaCursor, limit int, dst []ChannelRuntimeMeta, u64Dst []uint64) ([]ChannelRuntimeMeta, ChannelRuntimeMetaCursor, bool, []uint64, error) {
 	if err := s.check(ctx); err != nil {
-		return nil, ChannelRuntimeMetaCursor{}, false, err
+		return nil, ChannelRuntimeMetaCursor{}, false, u64Dst, err
 	}
 	if err := validateChannelRuntimeMetaCursor(cursor); err != nil {
-		return nil, ChannelRuntimeMetaCursor{}, false, err
+		return nil, ChannelRuntimeMetaCursor{}, false, u64Dst, err
 	}
 	if limit <= 0 {
-		return nil, ChannelRuntimeMetaCursor{}, false, dberrors.ErrInvalidArgument
+		return nil, ChannelRuntimeMetaCursor{}, false, u64Dst, dberrors.ErrInvalidArgument
 	}
 	var afterBuf [2]KeyPart
 	var after KeyParts
@@ -279,16 +289,100 @@ func (s *Shard) ListChannelRuntimeMetaPageInto(ctx context.Context, cursor Chann
 		afterBuf[1] = Int64Ordered(cursor.ChannelType)
 		after = afterBuf[:]
 	}
-	rows, done, err := channelRuntimeMetaTable.ScanPrimaryValuesInto(ctx, s, after, limit, dst)
+	if len(after) > 0 {
+		if err := channelRuntimeMetaTable.validatePrimaryKey(after); err != nil {
+			return nil, ChannelRuntimeMetaCursor{}, false, u64Dst, err
+		}
+	}
+
+	sc := scanPrimaryScratchPool.Get().(*scanPrimaryScratch)
+	defer putScanPrimaryScratch(sc)
+
+	basePrefix := appendRowPrefix(sc.basePrefixBuf[:0], s.hashSlot, channelRuntimeMetaTable.spec.ID)
+	spanStart := basePrefix
+	spanEnd := keycodec.AppendPrefixEnd(sc.spanEndBuf[:0], basePrefix)
+	if len(after) > 0 {
+		afterKey, err := appendTablePrimaryRowKey(sc.afterKeyBuf[:0], s.hashSlot, channelRuntimeMetaTable.spec.ID, after, channelRuntimeMetaTable.spec.Primary.FamilyID, channelRuntimeMetaTable.spec.Primary.OmitFamilySuffix)
+		if err != nil {
+			return nil, ChannelRuntimeMetaCursor{}, false, u64Dst, err
+		}
+		spanStart = keycodec.AppendPrefixEnd(sc.spanStartBuf[:0], afterKey)
+	}
+
+	const maxScanPrimaryInitialRowCap = 16
+	var (
+		rows    []ChannelRuntimeMeta
+		u64Slab = u64Dst
+		done    = true
+	)
+	if dst != nil {
+		rows = dst[:0]
+	}
+	iter, err := s.acquireTableReadIter(spanStart, spanEnd)
 	if err != nil {
-		return nil, ChannelRuntimeMetaCursor{}, false, err
+		return nil, ChannelRuntimeMetaCursor{}, false, u64Slab, err
+	}
+	var scanErr error
+	for ok := iter.First(); ok; ok = iter.Next() {
+		if err := contextErr(ctx); err != nil {
+			scanErr = err
+			break
+		}
+		keyView := iter.KeyView()
+		pk, ok := channelRuntimeMetaTable.decodePrimaryRowKeyInto(basePrefix, keyView, sc.pkCurBuf[:0])
+		if !ok {
+			continue
+		}
+		if len(rows) == limit {
+			done = false
+			break
+		}
+		value, err := iter.ValueView()
+		if err != nil {
+			scanErr = err
+			break
+		}
+		if u64Slab == nil {
+			initRows := limit
+			if initRows > maxScanPrimaryInitialRowCap {
+				initRows = maxScanPrimaryInitialRowCap
+			}
+			u64Slab = make([]uint64, 0, initRows*6)
+		}
+		row, nextSlab, err := decodeChannelRuntimeMetaValueWithSlab(keyView, value, u64Slab)
+		if err != nil {
+			scanErr = err
+			break
+		}
+		u64Slab = nextSlab
+		row.ChannelID = pk[0].S
+		row.ChannelType = pk[1].I64
+		if rows == nil {
+			initCap := limit
+			if initCap > maxScanPrimaryInitialRowCap {
+				initCap = maxScanPrimaryInitialRowCap
+			}
+			rows = make([]ChannelRuntimeMeta, 0, initCap)
+		}
+		rows = append(rows, row)
+	}
+	if scanErr == nil {
+		scanErr = iter.Error()
+	}
+	closeErr := engine.ReleaseViewIter(iter)
+	if scanErr == nil {
+		scanErr = closeErr
+	}
+	if scanErr != nil {
+		clear(rows)
+		return nil, ChannelRuntimeMetaCursor{}, false, u64Slab, scanErr
 	}
 	nextCursor := cursor
 	if len(rows) > 0 {
 		last := rows[len(rows)-1]
 		nextCursor = ChannelRuntimeMetaCursor{ChannelID: last.ChannelID, ChannelType: last.ChannelType}
 	}
-	return rows, nextCursor, done, nil
+	return rows, nextCursor, done, u64Slab, nil
 }
 
 // AdvanceChannelRetentionThroughSeq advances only retention fields behind an observed fence.
@@ -652,12 +746,17 @@ func encodeChannelRuntimeMetaValue(key []byte, meta ChannelRuntimeMeta) []byte {
 }
 
 func decodeChannelRuntimeMetaValue(key []byte, value []byte) (ChannelRuntimeMeta, error) {
+	meta, _, err := decodeChannelRuntimeMetaValueWithSlab(key, value, nil)
+	return meta, err
+}
+
+func decodeChannelRuntimeMetaValueWithSlab(key []byte, value []byte, slab []uint64) (ChannelRuntimeMeta, []uint64, error) {
 	env, err := rowcodec.UnwrapBorrowed(key, value)
 	if err != nil {
-		return ChannelRuntimeMeta{}, err
+		return ChannelRuntimeMeta{}, slab, err
 	}
 	if env.Version != runtimeMetaValueVersion || env.Codec != rowcodec.CodecColumns {
-		return ChannelRuntimeMeta{}, fmt.Errorf("%w: invalid runtime meta envelope", dberrors.ErrCorruptValue)
+		return ChannelRuntimeMeta{}, slab, fmt.Errorf("%w: invalid runtime meta envelope", dberrors.ErrCorruptValue)
 	}
 	var (
 		meta          ChannelRuntimeMeta
@@ -672,34 +771,55 @@ func decodeChannelRuntimeMetaValue(key []byte, value []byte) (ChannelRuntimeMeta
 		case runtimeMetaColumnReplicas:
 			raw, err := scanner.BorrowedBytes()
 			if err != nil {
-				return ChannelRuntimeMeta{}, err
+				return ChannelRuntimeMeta{}, slab, err
 			}
 			replicasBody, replicasCount, err = parseUint64SlicePayload(raw)
 			if err != nil {
-				return ChannelRuntimeMeta{}, err
+				return ChannelRuntimeMeta{}, slab, err
 			}
 		case runtimeMetaColumnISR:
 			raw, err := scanner.BorrowedBytes()
 			if err != nil {
-				return ChannelRuntimeMeta{}, err
+				return ChannelRuntimeMeta{}, slab, err
 			}
 			isrBody, isrCount, err = parseUint64SlicePayload(raw)
 			if err != nil {
-				return ChannelRuntimeMeta{}, err
+				return ChannelRuntimeMeta{}, slab, err
 			}
 		default:
 			if err := decodeRuntimeMetaColumn(&scanner, &meta); err != nil {
-				return ChannelRuntimeMeta{}, err
+				return ChannelRuntimeMeta{}, slab, err
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return ChannelRuntimeMeta{}, err
+		return ChannelRuntimeMeta{}, slab, err
 	}
 	// Pack Replicas and ISR into one shared backing slice using full-slice
-	// expressions so callers appending to Replicas cannot overwrite ISR.
+	// expressions so callers appending to Replicas cannot overwrite ISR or
+	// adjacent rows in a caller-supplied slab.
 	if total := replicasCount + isrCount; total > 0 {
-		backing := make([]uint64, total)
+		var backing []uint64
+		if slab != nil {
+			start := len(slab)
+			need := start + total
+			if cap(slab) < need {
+				nextCap := cap(slab) * 2
+				if nextCap < need {
+					nextCap = need
+				}
+				if nextCap < 64 {
+					nextCap = 64
+				}
+				grown := make([]uint64, start, nextCap)
+				copy(grown, slab)
+				slab = grown
+			}
+			slab = slab[:need]
+			backing = slab[start:need:need]
+		} else {
+			backing = make([]uint64, total)
+		}
 		if replicasCount > 0 {
 			meta.Replicas = backing[:replicasCount:replicasCount]
 			fillUint64Slice(meta.Replicas, replicasBody)
@@ -709,7 +829,7 @@ func decodeChannelRuntimeMetaValue(key []byte, value []byte) (ChannelRuntimeMeta
 			fillUint64Slice(meta.ISR, isrBody)
 		}
 	}
-	return normalizeOwnedChannelRuntimeMeta(meta), nil
+	return normalizeOwnedChannelRuntimeMeta(meta), slab, nil
 }
 
 const (

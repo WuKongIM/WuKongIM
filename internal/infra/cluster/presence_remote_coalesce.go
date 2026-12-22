@@ -461,7 +461,44 @@ var presenceRemoteBatchScratchPool = sync.Pool{
 	},
 }
 
+const presenceRemoteBatchScratchFreelistSlots = 32
+
+var presenceRemoteBatchScratchFreelist struct {
+	mu    sync.Mutex
+	items [presenceRemoteBatchScratchFreelistSlots]*presenceRemoteBatchScratch
+	count int
+}
+
+func presenceRemoteScratchCap(want, minCap, maxCap int) int {
+	if want <= 0 {
+		return 0
+	}
+	if want > maxCap {
+		return want
+	}
+	n := minCap
+	if n < 1 {
+		n = 1
+	}
+	for n < want {
+		n *= 2
+	}
+	if n > maxCap {
+		return maxCap
+	}
+	return n
+}
+
 func getPresenceRemoteBatchScratch() *presenceRemoteBatchScratch {
+	presenceRemoteBatchScratchFreelist.mu.Lock()
+	if presenceRemoteBatchScratchFreelist.count > 0 {
+		presenceRemoteBatchScratchFreelist.count--
+		s := presenceRemoteBatchScratchFreelist.items[presenceRemoteBatchScratchFreelist.count]
+		presenceRemoteBatchScratchFreelist.items[presenceRemoteBatchScratchFreelist.count] = nil
+		presenceRemoteBatchScratchFreelist.mu.Unlock()
+		return s
+	}
+	presenceRemoteBatchScratchFreelist.mu.Unlock()
 	return presenceRemoteBatchScratchPool.Get().(*presenceRemoteBatchScratch)
 }
 
@@ -493,6 +530,14 @@ func putPresenceRemoteBatchScratch(s *presenceRemoteBatchScratch) {
 	} else {
 		s.routes = s.routes[:0]
 	}
+	presenceRemoteBatchScratchFreelist.mu.Lock()
+	if presenceRemoteBatchScratchFreelist.count < presenceRemoteBatchScratchFreelistSlots {
+		presenceRemoteBatchScratchFreelist.items[presenceRemoteBatchScratchFreelist.count] = s
+		presenceRemoteBatchScratchFreelist.count++
+		presenceRemoteBatchScratchFreelist.mu.Unlock()
+		return
+	}
+	presenceRemoteBatchScratchFreelist.mu.Unlock()
 	presenceRemoteBatchScratchPool.Put(s)
 }
 
@@ -803,12 +848,12 @@ func (c *PresenceAuthorityClient) sealRemoteCoalesceBatchLocked(
 	// race on recycled caller buffers.
 	scratch := getPresenceRemoteBatchScratch()
 	if cap(scratch.groups) < totalGroups {
-		scratch.groups = make([]presence.EndpointLookupGroup, 0, totalGroups)
+		scratch.groups = make([]presence.EndpointLookupGroup, 0, presenceRemoteScratchCap(totalGroups, 32, maxPooledRemoteBatchGroups))
 	} else {
 		scratch.groups = scratch.groups[:0]
 	}
 	if cap(scratch.uids) < totalUIDs {
-		scratch.uids = make([]string, 0, totalUIDs)
+		scratch.uids = make([]string, 0, presenceRemoteScratchCap(totalUIDs, 64, maxPooledRemoteBatchUIDs))
 	} else {
 		scratch.uids = scratch.uids[:0]
 	}
