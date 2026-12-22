@@ -83,10 +83,10 @@ func (n *Node) probeWriteReady(ctx context.Context, generation uint64) error {
 		}
 		slotHashSlots = statusPlan.slotHashSlots
 		slotLeaders = statusPlan.slotLeaders
-		if err := n.validateWriteProbeSlotStatuses(ctx, statusPlan); err != nil {
+		if err := n.validateWriteProbeSlotStatusesRef(ctx, &statusPlan); err != nil {
 			return err
 		}
-		if err := n.ensureWriteProbeStatusPlanCurrent(statusPlan); err != nil {
+		if err := n.ensureWriteProbeStatusPlanCurrent(&statusPlan); err != nil {
 			return err
 		}
 	} else {
@@ -98,7 +98,7 @@ func (n *Node) probeWriteReady(ctx context.Context, generation uint64) error {
 	}
 
 	if validateStatuses {
-		return n.probeWriteReadyWithProof(ctx, statusPlan, generation)
+		return n.probeWriteReadyWithProof(ctx, &statusPlan, generation)
 	}
 	// Propose-only overrides have no live runtime evidence to fence reuse.
 	if err := n.proposeWriteProbe(ctx, slotHashSlots, slotLeaders); err != nil {
@@ -144,7 +144,11 @@ type writeProbeStatusPlan struct {
 	slotConfigEpochs map[uint32]uint64
 	slotPeers        map[uint32][]uint64
 	// Local observation epochs reject authority loss/recovery with identical final fences.
-	authorityEpochs []uint64
+	// Up to 256 hash slots (the default topology) are stored inline to avoid
+	// per-probe slice allocations; larger topologies spill into overflowAuthorityEpochs.
+	authorityEpochCount     int
+	inlineAuthorityEpochs   [256]uint64
+	overflowAuthorityEpochs []uint64
 	// localAssignedSlotIDs includes followers as well as locally led Slots.
 	localAssignedSlotIDs []uint32
 	// localStatusRuntime reads node-local Multi-Raft status without an RPC round trip.
@@ -173,9 +177,20 @@ func (n *Node) captureWriteProbeStatusPlan() (writeProbeStatusPlan, error) {
 			localAssignedSlotIDs = append(localAssignedSlotIDs, slot.SlotID)
 		}
 	}
-	epochs := make([]uint64, int(snapshot.HashSlotCount))
-	for hashSlot := range epochs {
-		epochs[hashSlot] = n.routeAuthorityEpochs[uint16(hashSlot)]
+	epochCount := int(snapshot.HashSlotCount)
+	var (
+		inlineEpochs   [256]uint64
+		overflowEpochs []uint64
+	)
+	if epochCount <= len(inlineEpochs) {
+		for hashSlot := 0; hashSlot < epochCount; hashSlot++ {
+			inlineEpochs[hashSlot] = n.routeAuthorityEpochs[uint16(hashSlot)]
+		}
+	} else {
+		overflowEpochs = make([]uint64, epochCount)
+		for hashSlot := range overflowEpochs {
+			overflowEpochs[hashSlot] = n.routeAuthorityEpochs[uint16(hashSlot)]
+		}
 	}
 	n.mu.RUnlock()
 	stateRevision := snapshot.StateRevision
@@ -187,16 +202,20 @@ func (n *Node) captureWriteProbeStatusPlan() (writeProbeStatusPlan, error) {
 		return writeProbeStatusPlan{}, fmt.Errorf("%w: write probe route revision=%d state_revision=%d hash_slots=%d", ErrRouteNotReady, routeTableRevision(table), stateRevision, snapshot.HashSlotCount)
 	}
 	plan := writeProbeStatusPlan{
-		hashToSlot:           append([]uint32(nil), table.HashToSlot...),
-		slotHashSlots:        make(map[uint32]uint16),
-		slotLeaders:          make(map[uint32]uint64),
-		slotLeaderTerms:      make(map[uint32]uint64),
-		slotConfigEpochs:     table.SlotConfigEpochs,
-		slotPeers:            table.SlotPeers,
-		authorityEpochs:      epochs,
-		localAssignedSlotIDs: localAssignedSlotIDs,
-		localStatusRuntime:   statusRuntime,
-		remoteStatusCaller:   statusCaller,
+		// table.HashToSlot is immutable once published on *routing.Table and
+		// writeProbeStatusPlan only reads it for equality checks.
+		hashToSlot:              table.HashToSlot,
+		slotHashSlots:           make(map[uint32]uint16),
+		slotLeaders:             make(map[uint32]uint64),
+		slotLeaderTerms:         make(map[uint32]uint64),
+		slotConfigEpochs:        table.SlotConfigEpochs,
+		slotPeers:               table.SlotPeers,
+		authorityEpochCount:     epochCount,
+		inlineAuthorityEpochs:   inlineEpochs,
+		overflowAuthorityEpochs: overflowEpochs,
+		localAssignedSlotIDs:    localAssignedSlotIDs,
+		localStatusRuntime:      statusRuntime,
+		remoteStatusCaller:      statusCaller,
 	}
 	for hashSlot, slotID := range table.HashToSlot {
 		if slotID == 0 {
@@ -261,6 +280,10 @@ func (n *Node) collectWriteProbeRoutes(hashSlotCount uint16) (map[uint32]uint16,
 // validateWriteProbeSlotStatuses proves every routed physical Slot has a live
 // runtime that agrees with the foreground route before bounded noop proposals.
 func (n *Node) validateWriteProbeSlotStatuses(ctx context.Context, plan writeProbeStatusPlan) error {
+	return n.validateWriteProbeSlotStatusesRef(ctx, &plan)
+}
+
+func (n *Node) validateWriteProbeSlotStatusesRef(ctx context.Context, plan *writeProbeStatusPlan) error {
 	if err := ctxErr(ctx); err != nil {
 		return err
 	}
@@ -355,12 +378,12 @@ func writeProbeLocalStatusError(nodeID uint64, slotID uint32, err error) error {
 }
 
 // ensureWriteProbeStatusPlanCurrent rejects probes whose route authority changed while they ran.
-func (n *Node) ensureWriteProbeStatusPlanCurrent(plan writeProbeStatusPlan) error {
+func (n *Node) ensureWriteProbeStatusPlanCurrent(plan *writeProbeStatusPlan) error {
 	current, err := n.captureWriteProbeStatusPlan()
 	if err != nil {
 		return err
 	}
-	if !sameWriteProbeAuthority(plan, current) {
+	if !sameWriteProbeAuthority(plan, &current) {
 		return fmt.Errorf("%w: write probe authority changed during validation", ErrRouteNotReady)
 	}
 	return nil

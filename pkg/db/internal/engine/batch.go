@@ -121,6 +121,30 @@ func (b *Batch) Commit(sync bool) error {
 	return err
 }
 
+// IsClosed reports whether the batch has already been closed.
+func (b *Batch) IsClosed() bool {
+	return b == nil || b.batch == nil
+}
+
+// Reset clears staged mutations, recovery certificate tracking, and commit stats
+// so the caller can reuse the batch for a subsequent commit on the same DB.
+func (b *Batch) Reset() error {
+	if b == nil || b.batch == nil {
+		return dberrors.ErrClosed
+	}
+	b.batch.Reset()
+	b.preserveCertificates = false
+	b.inlineCertCount = 0
+	if b.certificateEpochs != nil {
+		clear(b.certificateEpochs)
+		b.certificateEpochs = nil
+	}
+	b.invalidateCertificates = false
+	b.commitStats = NativeCommitStats{}
+	b.tracked = false
+	return nil
+}
+
 // Close releases batch resources.
 func (b *Batch) Close() error {
 	if b == nil || b.batch == nil {

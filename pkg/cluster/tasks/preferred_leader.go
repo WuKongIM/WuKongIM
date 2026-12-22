@@ -170,6 +170,7 @@ func (r *PreferredLeaderReconciler) Reconcile(ctx context.Context, snapshot cont
 		return nil
 	}
 
+	summaryRT, hasSummaryRT := r.cfg.Runtime.(preferredLeaderSummaryRuntime)
 	start := r.cursor % len(snapshot.Slots)
 	checks := 0
 	for offset := 0; offset < len(snapshot.Slots); offset++ {
@@ -181,6 +182,38 @@ func (r *PreferredLeaderReconciler) Reconcile(ctx context.Context, snapshot cont
 		if assignment.SlotID == 0 || assignment.PreferredLeader == 0 ||
 			!containsNode(assignment.DesiredPeers, r.cfg.LocalNode) {
 			continue
+		}
+
+		// Fast path: use allocation-free LeaderSummary for steady-state matched
+		// preferred-leader slots and follower slots, only calling Status() when
+		// this node is a non-preferred leader that needs voter verification.
+		if hasSummaryRT {
+			summary, err := summaryRT.LeaderSummary(multiraft.SlotID(assignment.SlotID))
+			if err != nil {
+				r.observeSlotDecision(preferredLeaderDecisionError, assignment, multiraft.Status{}, 0)
+				r.cursor = (index + 1) % len(snapshot.Slots)
+				return err
+			}
+			if summary.Term != 0 && summary.LeaderID == multiraft.NodeID(assignment.PreferredLeader) {
+				r.clearAttempt(assignment.SlotID)
+				scalarStatus := multiraft.Status{
+					SlotID:   summary.SlotID,
+					NodeID:   summary.NodeID,
+					LeaderID: summary.LeaderID,
+					Term:     summary.Term,
+					Role:     summary.Role,
+				}
+				if uint64(summary.LeaderID) == r.cfg.LocalNode {
+					r.observeSlotDecision(preferredLeaderDecisionMatch, assignment, scalarStatus, 0)
+				} else {
+					r.observeSlotDetail(preferredLeaderDecisionMatch, assignment, scalarStatus, 0)
+				}
+				continue
+			}
+			if uint64(summary.LeaderID) != r.cfg.LocalNode || summary.Term == 0 {
+				r.clearAttempt(assignment.SlotID)
+				continue
+			}
 		}
 
 		status, err := r.cfg.Runtime.Status(multiraft.SlotID(assignment.SlotID))
@@ -367,8 +400,21 @@ func (r *PreferredLeaderReconciler) clearAttempt(slotID uint32) {
 	r.mu.Unlock()
 }
 
+// preferredLeaderSummaryRuntime is an optional allocation-free LeaderSummary
+// fast path implemented by *multiraft.Runtime.
+type preferredLeaderSummaryRuntime interface {
+	LeaderSummary(slotID multiraft.SlotID) (multiraft.LeaderSummary, error)
+}
+
 // pruneAttempts drops cooldown state for physical Slots absent from the current snapshot.
 func (r *PreferredLeaderReconciler) pruneAttempts(assignments []control.SlotAssignment) {
+	r.mu.Lock()
+	if len(r.attempts) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
 	current := make(map[uint32]struct{}, len(assignments))
 	for _, assignment := range assignments {
 		if assignment.SlotID != 0 {

@@ -100,7 +100,7 @@ func TestRecipientPlanBackingPow2OptContract(t *testing.T) {
 	mediumPlanBackingFreelist.mu.Lock()
 	gotCount := mediumPlanBackingFreelist.count
 	mediumPlanBackingFreelist.mu.Unlock()
-	if gotCount != 64 {
-		t.Fatalf("mediumPlanBackingFreelist.count = %d after 64 releases + GC, want 64", gotCount)
+	if gotCount < 64 {
+		t.Fatalf("mediumPlanBackingFreelist.count = %d after 64 releases + GC, want >= 64", gotCount)
 	}
 }

@@ -521,6 +521,7 @@ func (a *App) wirePresence() error {
 				NodeID:            presenceNode.NodeID(),
 				Watch:             presenceNode.WatchRouteAuthorities,
 				Initial:           a.currentPresenceAuthorities,
+				InitialInto:       a.currentPresenceAuthoritiesInto,
 				Local:             a.online,
 				Authority:         client,
 				Directory:         directory,

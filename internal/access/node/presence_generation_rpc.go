@@ -177,6 +177,53 @@ func (c *Client) callGenerationWire(ctx context.Context, nodeID uint64, service 
 	return c.node.CallRPC(ctx, nodeID, service, body)
 }
 func (c *Client) callGeneration(ctx context.Context, nodeID uint64, service uint8, req generationRequest) (generationResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return generationResponse{}, err
+	}
+	if c == nil || c.node == nil || nodeID == 0 {
+		return generationResponse{}, authority.ErrSlotIncomplete
+	}
+	if ownedBufNode, ok := c.node.(ownedBufferRPCNode); ok {
+		if !generationOperation(req.Op) || len(req.UIDs) > 512 || len(req.Routes) > 4096 || req.MaxRows < 0 || req.MaxRows > 4096 || req.MaxBytes < 0 || req.MaxBytes > 128<<20 {
+			return generationResponse{}, errGenerationWire
+		}
+		wireSize, ok := generationRequestWireSize(req)
+		if !ok {
+			return generationResponse{}, errGenerationWire
+		}
+		rb, dst := transport.AcquireRPCRequestBuffer(wireSize)
+		frame, err := appendGenerationRequest(dst, req)
+		if err != nil {
+			rb.Release()
+			return generationResponse{}, err
+		}
+		respBuf, err := ownedBufNode.CallRPCOwnedBuffer(ctx, nodeID, service, rb.Finalize(frame))
+		if err != nil {
+			return generationResponse{}, err
+		}
+		resp, err := decodeGenerationResponse(respBuf.Bytes(), req.Op)
+		respBuf.Release()
+		if err == nil {
+			err = requireGenerationOperation(resp, req.Op)
+		}
+		return resp, err
+	}
+	if ownedNode, ok := c.node.(ownedResponseRPCNode); ok {
+		body, err := encodeGenerationRequest(req)
+		if err != nil {
+			return generationResponse{}, err
+		}
+		respBuf, err := ownedNode.CallRPCOwned(ctx, nodeID, service, body)
+		if err != nil {
+			return generationResponse{}, err
+		}
+		resp, err := decodeGenerationResponse(respBuf.Bytes(), req.Op)
+		respBuf.Release()
+		if err == nil {
+			err = requireGenerationOperation(resp, req.Op)
+		}
+		return resp, err
+	}
 	body, err := c.callGenerationWire(ctx, nodeID, service, req)
 	if err != nil {
 		return generationResponse{}, err

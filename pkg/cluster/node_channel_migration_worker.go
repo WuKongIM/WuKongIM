@@ -25,16 +25,24 @@ func (n *Node) ListRunnableMigrationTasks(ctx context.Context, localNode uint64,
 	if n.defaultSlotMetaDB == nil {
 		return nil, ErrNotStarted
 	}
-	slotIDs, err := n.LocalLeaderSlotIDs(ctx)
+	var slotIDStack [32]uint32
+	slotIDs, err := n.LocalLeaderSlotIDsInto(ctx, slotIDStack[:0])
 	if err != nil {
 		return nil, err
 	}
 	n.mu.RLock()
 	hashSlotTable := n.controlSnapshot.HashSlots
 	n.mu.RUnlock()
-	hashSlots := make([]uint16, 0, int(hashSlotTable.Count))
+	var hashSlotStack [256]uint16
+	var hashSlots []uint16
+	if int(hashSlotTable.Count) <= len(hashSlotStack) {
+		hashSlots = hashSlotStack[:0]
+	} else {
+		hashSlots = make([]uint16, 0, int(hashSlotTable.Count))
+	}
+	var perSlotStack [32]uint16
 	for _, slotID := range slotIDs {
-		hashSlots = append(hashSlots, hashSlotsOfPhysicalSlot(hashSlotTable, slotID)...)
+		hashSlots = append(hashSlots, hashSlotsOfPhysicalSlotInto(hashSlotTable, slotID, perSlotStack[:0])...)
 	}
 	slices.Sort(hashSlots)
 	return n.channelMigrationScan.page(ctx, hashSlots, limit, func(ctx context.Context, hashSlot uint16, after metadb.ChannelMigrationTaskCursor, limit int) ([]metadb.ChannelMigrationTask, metadb.ChannelMigrationTaskCursor, bool, error) {
@@ -130,11 +138,11 @@ func (n *Node) IsLocalLeaderHashSlot(ctx context.Context, hashSlot metadb.HashSl
 	if n.defaultSlotProposer == nil {
 		return false, ErrNotStarted
 	}
-	route, err := n.RouteHashSlot(uint16(hashSlot))
+	authority, err := n.RouteAuthorityHashSlot(uint16(hashSlot))
 	if err != nil {
 		return false, err
 	}
-	return n.defaultSlotProposer.IsLocalLeader(route.SlotID), nil
+	return n.defaultSlotProposer.IsLocalLeader(authority.SlotID), nil
 }
 
 // ListPersonDirectoryTaskPage reads one locally led source hash-slot page.

@@ -441,7 +441,100 @@ type routerResolvedChannel struct {
 	err    error
 }
 
+func (r *Router) resolvePendingSingleChannel(channelID ChannelID, items []SendBatchItem, results []SendBatchItemResult, pending []int, attempts []int) ([]routerBatchGroup, []int) {
+	var validStack [32]int
+	var validIndexes []int
+	if len(pending) <= len(validStack) {
+		validIndexes = validStack[:0]
+	} else {
+		validIndexes = make([]int, 0, len(pending))
+	}
+	for _, index := range pending {
+		attempts[index]++
+		item := items[index]
+		if err := routerItemError(item, time.Now()); err != nil {
+			results[index] = SendBatchItemResult{Err: err}
+			continue
+		}
+		if r.resolver == nil {
+			results[index] = SendBatchItemResult{Err: ErrRouteNotReady}
+			continue
+		}
+		validIndexes = append(validIndexes, index)
+	}
+	if len(validIndexes) == 0 {
+		return nil, nil
+	}
+	ctx := routerItemContext(items[validIndexes[0]])
+	if len(validIndexes) > 1 {
+		// Shared authority lookup survives until every grouped item ends.
+		var cancel context.CancelFunc
+		ctx, cancel = routerAllItemsContextForIndexes(items, validIndexes)
+		defer cancel()
+	}
+	target, err := r.resolveAppendAuthorityForGroup(ctx, channelID, items, validIndexes, attempts)
+	if err == nil {
+		target, err = normalizeRouterTarget(channelID, target)
+	}
+	if err != nil {
+		var nextPending []int
+		for _, index := range validIndexes {
+			item := items[index]
+			result := rewriteTerminalRouterError(item, SendBatchItemResult{Err: err}, time.Now())
+			if errors.Is(err, ErrAppendNotSubmitted) && !errors.Is(result.Err, ErrAppendNotSubmitted) {
+				result.Err = errors.Join(ErrAppendNotSubmitted, result.Err)
+			}
+			if shouldRetryRouterError(result.Err) && canRetryRouterItem(item, attempts[index], r.maxRouteAttempts, time.Now()) {
+				nextPending = append(nextPending, index)
+				continue
+			}
+			results[index] = result
+		}
+		return nil, nextPending
+	}
+	group := routerBatchGroup{
+		target:  target,
+		indexes: make([]int, 0, len(validIndexes)),
+		items:   make([]SendBatchItem, 0, len(validIndexes)),
+	}
+	var nextPending []int
+	for _, index := range validIndexes {
+		if items[index].Command.PersonDirectoryFence.Valid() && !preparedCommandMatchesTarget(target, items[index].Command) {
+			if directoryRouteBehindProof(target, items[index].Command) && canRetryRouterItem(items[index], attempts[index], r.maxRouteAttempts, time.Now()) {
+				r.invalidateAppendAuthority(channelID, target)
+				nextPending = append(nextPending, index)
+				continue
+			}
+			results[index] = SendBatchItemResult{Result: SendResult{Reason: ReasonNodeNotMatch}, Err: ErrStaleRoute}
+			continue
+		}
+		group.indexes = append(group.indexes, index)
+		group.items = append(group.items, items[index])
+	}
+	return []routerBatchGroup{group}, nextPending
+}
+
 func (r *Router) resolvePending(items []SendBatchItem, routeChannels []ChannelID, results []SendBatchItemResult, pending []int, attempts []int) ([]routerBatchGroup, []int) {
+	if len(pending) > 0 {
+		var (
+			firstChannel ChannelID
+			haveChannel  bool
+			singleCh     = true
+		)
+		for _, index := range pending {
+			ch := routeChannels[index]
+			if !haveChannel {
+				firstChannel = ch
+				haveChannel = true
+			} else if ch != firstChannel {
+				singleCh = false
+				break
+			}
+		}
+		if singleCh {
+			return r.resolvePendingSingleChannel(firstChannel, items, results, pending, attempts)
+		}
+	}
 	groups := make([]routerBatchGroup, 0, len(pending))
 	indexesByChannel := make(map[ChannelID][]int, len(pending))
 	channelOrder := make([]ChannelID, 0, len(pending))

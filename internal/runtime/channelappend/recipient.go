@@ -15,8 +15,8 @@ import (
 const (
 	maxPooledPlanRecipients      = 1024
 	maxLargePooledPlanRecipients = 16384
-	largePlanBackingSlots        = 8
-	mediumPlanBackingSlots       = 64
+	largePlanBackingSlots        = 16
+	mediumPlanBackingSlots       = 128
 	smallPlanBackingSlots        = 64
 	maxPooledPlanTargets         = 512
 	maxPooledPlanExtraTokens     = 32
@@ -181,6 +181,15 @@ var groupPlanBackingPool = sync.Pool{
 	},
 }
 
+// largePlanBackingPool overflows burst concurrent large-group dispatches beyond
+// the GC-surviving largePlanBackingFreelist so >16 concurrent large groups reuse
+// their multi-hundred-KiB recipient slices between GC cycles.
+var largePlanBackingPool = sync.Pool{
+	New: func() any {
+		return &recipientPlanBacking{largeTier: true}
+	},
+}
+
 // largePlanBackingFreelist retains a tiny bounded number of large-group
 // recipientPlanBacking buffers (1,025..16,384 recipients) across GC cycles so
 // 4,096..10,000-member group dispatches and 100k paged dispatches avoid
@@ -211,7 +220,7 @@ func acquireRecipientPlanBacking(recipientCount int) *recipientPlanBacking {
 		}
 		largePlanBackingFreelist.mu.Unlock()
 		if b == nil {
-			b = &recipientPlanBacking{largeTier: true}
+			b = largePlanBackingPool.Get().(*recipientPlanBacking)
 		}
 		b.largeTier = true
 	} else {
@@ -343,8 +352,14 @@ func (b *recipientPlanBacking) recycle() {
 		if largePlanBackingFreelist.count < largePlanBackingSlots {
 			largePlanBackingFreelist.items[largePlanBackingFreelist.count] = b
 			largePlanBackingFreelist.count++
+			largePlanBackingFreelist.mu.Unlock()
+			if lease != nil {
+				lease.ReleasePayload()
+			}
+			return
 		}
 		largePlanBackingFreelist.mu.Unlock()
+		largePlanBackingPool.Put(b)
 		if lease != nil {
 			lease.ReleasePayload()
 		}
