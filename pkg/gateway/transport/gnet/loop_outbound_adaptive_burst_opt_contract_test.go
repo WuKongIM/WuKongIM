@@ -301,4 +301,235 @@ func TestLoopOutboundAdaptiveBurstOptContract(t *testing.T) {
 		}
 		_ = rawA.flushNextAsyncCB(nil)
 	})
+
+	t.Run("real_tcp_engine_anchor_close_churn_never_wedges_siblings", func(t *testing.T) {
+		const (
+			canaryCount    = 2
+			canaryMsgs     = 200
+			payloadBytes   = 32
+			churnWaves     = 5
+			churnPerWave   = 6
+			churnBurstMsgs = 8
+		)
+		var (
+			openedCh = make(chan transport.Conn, 64)
+		)
+		handler := &callbackConnHandler{
+			onOpen: func(c transport.Conn) error {
+				openedCh <- c
+				return nil
+			},
+			onData: func(_ transport.Conn, _ []byte) error {
+				return nil
+			},
+		}
+		group := newEngineGroupWithOptions([]transport.ListenerSpec{{
+			Options: transport.ListenerOptions{
+				Name:             "tcp-close-churn-test",
+				Network:          "tcp",
+				Address:          "127.0.0.1:0",
+				MaxOutboundBytes: 4 << 20,
+			},
+			Handler: handler,
+		}}, Options{NumEventLoop: 1})
+		rt := group.runtimes[0]
+		if err := group.start(rt); err != nil {
+			t.Fatalf("group.start: %v", err)
+		}
+		defer func() { _ = group.stop(rt) }()
+
+		canaries := make([]net.Conn, canaryCount)
+		srvCanaries := make([]transport.Conn, canaryCount)
+		for i := range canaryCount {
+			c, err := net.DialTimeout("tcp", rt.addr(), 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial canary %d: %v", i, err)
+			}
+			canaries[i] = c
+			defer func() { _ = c.Close() }()
+			if _, err := c.Write([]byte("X")); err != nil {
+				t.Fatalf("canary %d preface write: %v", i, err)
+			}
+			select {
+			case sc := <-openedCh:
+				srvCanaries[i] = sc
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for canary %d open", i)
+			}
+		}
+
+		// Spawn persistent canary readers with strict deadlines.
+		var readerWG sync.WaitGroup
+		readErrs := make(chan error, canaryCount)
+		for idx := range canaryCount {
+			readerWG.Add(1)
+			go func(id int, nc net.Conn) {
+				defer readerWG.Done()
+				buf := make([]byte, payloadBytes)
+				for m := range canaryMsgs {
+					_ = nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+					if _, err := io.ReadFull(nc, buf); err != nil {
+						readErrs <- fmt.Errorf("canary %d msg %d ReadFull: %w", id, m, err)
+						return
+					}
+					want := fmt.Sprintf("k%02d-m%04d-0123456789abcdefghijkl", id, m)[:payloadBytes]
+					if string(buf) != want {
+						readErrs <- fmt.Errorf("canary %d msg %d = %q, want %q", id, m, string(buf), want)
+						return
+					}
+				}
+			}(idx, canaries[idx])
+		}
+
+		// Run concurrent ephemeral RST/FIN churn while writing continuously to canaries.
+		var workWG sync.WaitGroup
+		for idx := range canaryCount {
+			workWG.Add(1)
+			go func(id int, sc transport.Conn, nc net.Conn) {
+				defer workWG.Done()
+				for m := range canaryMsgs {
+					msg := fmt.Sprintf("k%02d-m%04d-0123456789abcdefghijkl", id, m)[:payloadBytes]
+					if err := sc.Write([]byte(msg)); err != nil {
+						readErrs <- fmt.Errorf("canary %d server write %d: %w", id, m, err)
+						return
+					}
+					if m%5 == 0 {
+						_, _ = nc.Write([]byte("p"))
+					}
+					if m%10 == 0 {
+						time.Sleep(time.Millisecond)
+					}
+				}
+			}(idx, srvCanaries[idx], canaries[idx])
+		}
+
+		workWG.Add(1)
+		go func() {
+			defer workWG.Done()
+			for w := range churnWaves {
+				var waveWG sync.WaitGroup
+				for i := range churnPerWave {
+					c, err := net.DialTimeout("tcp", rt.addr(), 2*time.Second)
+					if err != nil {
+						readErrs <- fmt.Errorf("churn wave %d client %d dial: %w", w, i, err)
+						return
+					}
+					if _, err := c.Write([]byte("X")); err != nil {
+						_ = c.Close()
+						continue
+					}
+					var srvConn transport.Conn
+					select {
+					case srvConn = <-openedCh:
+					case <-time.After(3 * time.Second):
+						_ = c.Close()
+						readErrs <- fmt.Errorf("churn wave %d client %d open timeout", w, i)
+						return
+					}
+					useRST := (w*churnPerWave+i)%2 == 0
+					waveWG.Add(2)
+					go func(sc transport.Conn) {
+						defer waveWG.Done()
+						payload := bytes.Repeat([]byte("z"), 256)
+						for range churnBurstMsgs {
+							if err := sc.Write(payload); err != nil {
+								return
+							}
+						}
+					}(srvConn)
+					go func(nc net.Conn, rst bool) {
+						defer waveWG.Done()
+						if rst {
+							if tc, ok := nc.(*net.TCPConn); ok {
+								_ = tc.SetLinger(0)
+							}
+						}
+						_ = nc.Close()
+					}(c, useRST)
+				}
+				waveWG.Wait()
+			}
+		}()
+
+		workWG.Wait()
+		readerWG.Wait()
+		close(readErrs)
+		for err := range readErrs {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("stale_timer_fire_fenced_after_cancel", func(t *testing.T) {
+		q := &loopOutboundQueue{enableBurstCoalescing: true}
+		defer q.close()
+
+		rawA := &loopBatchTestConn{}
+		stateA := &connState{raw: rawA, mode: connModeTCP, loopOutbound: q}
+		rawA.SetContext(stateA)
+		scA := &stateConn{state: stateA}
+
+		// Warm burst streak via immediate anchors.
+		for i := range loopOutboundBurstMinStreak {
+			if err := scA.WriteOwned([]byte(fmt.Sprintf("stale-warm-%d", i)), nil); err != nil {
+				t.Fatalf("stale-warm-%d: %v", i, err)
+			}
+			if !rawA.flushNextAsyncCB(nil) {
+				t.Fatalf("stale-warm-%d missing async callback", i)
+			}
+		}
+
+		// Cycle 1 arms burst timer with gen1.
+		if err := scA.WriteOwned([]byte("cycle-1"), nil); err != nil {
+			t.Fatalf("cycle-1: %v", err)
+		}
+		q.mu.Lock()
+		gen1 := q.timerGen
+		// Simulate the timer having already fired right before cancelTimerLocked
+		// runs (Stop returns false because the AfterFunc goroutine is racing on q.mu).
+		if q.flushTimer != nil {
+			q.flushTimer.Stop()
+		}
+		q.flushTimer = time.NewTimer(0)
+		<-q.flushTimer.C
+		q.mu.Unlock()
+
+		// OnTraffic piggyback drains Cycle 1 and detects !Stop(), advancing timerGen and clearing flushTimer.
+		q.drainTimerPendingOnLoop()
+		q.mu.Lock()
+		if q.timerGen <= gen1 {
+			q.mu.Unlock()
+			t.Fatalf("timerGen = %d, want > %d after failed Stop", q.timerGen, gen1)
+		}
+		if q.flushTimer != nil {
+			q.mu.Unlock()
+			t.Fatal("flushTimer must be cleared after failed Stop so next cycle binds a new generation")
+		}
+		q.mu.Unlock()
+
+		// Cycle 2 arms a fresh timer with gen2 > gen1.
+		baseAsync := rawA.asyncWriteCount()
+		if err := scA.WriteOwned([]byte("cycle-2"), nil); err != nil {
+			t.Fatalf("cycle-2: %v", err)
+		}
+		// Late stale goroutine from Cycle 1 acquires q.mu and MUST be a strict no-op.
+		q.flushFromTimer(gen1)
+		if rawA.asyncWriteCount() != baseAsync {
+			t.Fatalf("stale flushFromTimer(%d) triggered anchor prematurely: asyncWrites=%d base=%d",
+				gen1, rawA.asyncWriteCount(), baseAsync)
+		}
+		q.mu.Lock()
+		stillArmed := q.timerArmed
+		q.mu.Unlock()
+		if !stillArmed || !q.hasTimerPending.Load() {
+			t.Fatalf("stale flushFromTimer disarmed Cycle 2 timer: timerArmed=%v hasTimerPending=%v",
+				stillArmed, q.hasTimerPending.Load())
+		}
+
+		// Cycle 2 still drains cleanly via OnTraffic piggyback.
+		q.drainTimerPendingOnLoop()
+		got := rawA.writtenPayloads()
+		if len(got) == 0 || string(got[len(got)-1]) != "cycle-2" {
+			t.Fatalf("Cycle 2 payload not delivered: %q", got)
+		}
+	})
 }
