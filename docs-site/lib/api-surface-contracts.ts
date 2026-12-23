@@ -435,6 +435,7 @@ export const nodeTransportServices: readonly NodeTransportService[] = [
   nodeService(112, 'RPCNodePermissionMetadataBatch', 'node_permission_metadata_batch'),
   nodeService(113, 'RPCNodeRuntimeMetadataBatch', 'node_runtime_metadata_batch'),
   nodeService(114, 'RPCSlotAgentGroupRead', 'slot_agent_group_read'),
+  nodeService(115, 'RPCDeliveryPushBatch', 'delivery_push_batch'),
 ];
 
 export const nodeTransportBoundary =

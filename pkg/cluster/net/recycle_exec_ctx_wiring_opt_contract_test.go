@@ -27,6 +27,7 @@ func TestTransportServerRecycleExecContextPolicyContract(t *testing.T) {
 		RPCSlotStatus,
 		RPCPresenceAuthority,
 		RPCDeliveryPush,
+		RPCDeliveryPushBatch,
 		RPCChannelLastVisible,
 		RPCChannelConversationHeads,
 		RPCChannelCommittedReads,

@@ -58,7 +58,7 @@ scheduled backup or restore
 - Channel append request 4 carries the target route generation and immutable person-directory authority proofs; missing/partial proofs never downgrade. Request 3 carries bounded publication metadata. Unfenced native-only
   requests retain version-2 bytes; invalid metadata fails before dispatch.
 - Owner-push request 2 preserves publication metadata, original timestamp and
-  message settings. Empty extensions keep version-1 bytes; lossy downgrade is forbidden.
+  message settings. Empty extensions keep version-1 bytes; lossy downgrade is forbidden. Optional service 115 (`RPCDeliveryPushBatch`, `WKVB1`/`WKVb1`, <=32 items/1 MiB/4,096 routes) atomically decodes before execution, keeps cold `ChannelID`/route `UID` outside the shared ephemeral arena, isolates per-item rejections, and pairs with `DeliveryPushBatchClient` (0 µs idle fast path, 2 ms adaptive per-peer coalescing, `DoesNotRetainDeliveryPayload`, `ErrServiceNotFound` fallback to service 15).
 - MQTT owner RPC 107 uses bounded `WKMQ`/`WKMq` format 1 and echoes the complete
   owner identity. Only a completed local quiescence returns success; unknown
   boots, missing support, malformed replies and transport failure prove nothing.

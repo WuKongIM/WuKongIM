@@ -57,7 +57,7 @@ Stop or startup rollback
   Real single-node SEND/SENDACK smoke coverage lives in the integration tier and
   uses the production-default send deadline; native-package preview runs it explicitly. HTTP/WKProto waits for person-directory Ready before durable append. The app-owned projector serves bounded source-leader preparation (RPC 109) and periodic recovery; preparation owners stop before cluster dependencies. WKProto orders SEND within each canonical Channel on a connection. Channel append assigns the committed sequence across connections and nodes.
 - Synchronous before-send Webhook admission is independent of Webhook workers and plugin enablement; configuration errors fail startup.
-- Gateway feedback uses Online Delivery FeedbackHandler directly; disabled delivery leaves that optional port absent.
+- Gateway feedback uses Online Delivery FeedbackHandler directly; disabled delivery leaves that optional port absent. Remote online delivery wires `DeliveryPushBatchClient` and registers owned handlers for both `RPCDeliveryPush` (15) and `RPCDeliveryPushBatch` (115), closing the coalescing client after `deliveryWorker.Stop` on shutdown or rollback.
 - Optional features require all their ports; unavailable capabilities remain explicit.
 - RPC phase samples require diagnostics enabled and nonzero `diagnostics.rpc_sample_every`. Trusted owner header declarations label selected server samples before enqueue, preserving queued cancellation evidence and execution policy; unpaired clients remain unknown and no operation metric label is added.
   Both transport endpoints feed detached samples through the bounded observer drain, independently of metrics.

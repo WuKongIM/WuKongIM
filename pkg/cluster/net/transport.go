@@ -338,7 +338,7 @@ func serviceShardKey(serviceID uint8) uint64 {
 		return 2
 	case RPCChannelAppend, RPCChannelAppendBatch,
 		RPCChannelAuthoritySend, RPCChannelQuorumExchange,
-		RPCDeliveryPush, RPCPresenceAuthority, RPCPresenceOwner,
+		RPCDeliveryPush, RPCDeliveryPushBatch, RPCPresenceAuthority, RPCPresenceOwner,
 		RPCNodeSendPermissions, RPCSlotPermissionMetadataBatch,
 		RPCSlotChannelMetadata, RPCSlotRuntimeMetadata,
 		RPCSlotUserMembership, RPCSlotIdentityMetadata,
@@ -443,7 +443,7 @@ func (s *TransportServer) serviceOptions(serviceID uint8) transport.ServiceOptio
 	case MsgSlotRaft, MsgSlotRaftBatch, RPCControlRaft,
 		RPCChannelAuthoritySend, RPCChannelQuorumExchange,
 		RPCNodeSendPermissions, RPCNodeMessageUpdates, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotChannelMetadata, RPCSlotRuntimeMetadata, RPCSlotStatus,
-		RPCPresenceAuthority, RPCDeliveryPush,
+		RPCPresenceAuthority, RPCDeliveryPush, RPCDeliveryPushBatch,
 		RPCChannelLastVisible, RPCChannelConversationHeads, RPCChannelCommittedReads:
 		opts.RecycleExecContext = true
 	}

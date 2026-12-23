@@ -18,6 +18,12 @@ type ownedResponseRPCNode interface {
 // DeliveryPushRPCServiceID is the cluster RPC service for owner-node delivery batches.
 const DeliveryPushRPCServiceID uint8 = clusternet.RPCDeliveryPush
 
+// DeliveryPushBatchRPCServiceID is the optional cluster RPC service for
+// coalesced remote owner-node delivery push batches. Older peers without this
+// service return clusternet.ErrServiceNotFound and callers fall back to single
+// DeliveryPushRPCServiceID calls.
+const DeliveryPushBatchRPCServiceID uint8 = clusternet.RPCDeliveryPushBatch
+
 // HandleDeliveryPushRPC handles one encoded delivery push RPC payload.
 func (a *Adapter) HandleDeliveryPushRPC(ctx context.Context, payload []byte) ([]byte, error) {
 	if canonical := canonicalDeliveryOwnerPush(a); canonical != nil {
@@ -182,6 +188,134 @@ func (a *Adapter) HandleDeliveryPushRPCOwned(ctx context.Context, payload []byte
 	return transport.EncodedRPCResponse{}, resp, err
 }
 
+// HandleDeliveryPushBatchRPC handles one coalesced WKVB1 delivery push batch RPC payload.
+func (a *Adapter) HandleDeliveryPushBatchRPC(ctx context.Context, payload []byte) ([]byte, error) {
+	scratch := deliveryBatchDecodeScratchPool.Get().(*deliveryBatchDecodeScratch)
+	defer putDeliveryBatchDecodeScratch(scratch)
+	if err := a.executeDeliveryPushBatchInto(ctx, payload, scratch); err != nil {
+		return nil, err
+	}
+	size := onlineDeliveryPushBatchResponseSize(scratch.outcomes, scratch.retryableRoutes)
+	return appendOnlineDeliveryPushBatchResponse(make([]byte, 0, size), scratch.outcomes, scratch.retryableRoutes), nil
+}
+
+// HandleDeliveryPushBatchRPCOwned handles one coalesced WKVB1 delivery push
+// batch RPC payload and writes the compact WKVb1 response directly into a
+// pooled transport response slab.
+func (a *Adapter) HandleDeliveryPushBatchRPCOwned(ctx context.Context, payload []byte) (transport.EncodedRPCResponse, []byte, error) {
+	scratch := deliveryBatchDecodeScratchPool.Get().(*deliveryBatchDecodeScratch)
+	defer putDeliveryBatchDecodeScratch(scratch)
+	if err := a.executeDeliveryPushBatchInto(ctx, payload, scratch); err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	size := onlineDeliveryPushBatchResponseSize(scratch.outcomes, scratch.retryableRoutes)
+	rb, dst := transport.AcquireRPCResponseBuffer(size)
+	encoded := appendOnlineDeliveryPushBatchResponse(dst, scratch.outcomes, scratch.retryableRoutes)
+	if finalized, ok := rb.TryFinalize(encoded); ok {
+		return finalized, nil, nil
+	}
+	rb.Release()
+	return transport.EncodedRPCResponse{}, encoded, nil
+}
+
+func (a *Adapter) executeDeliveryPushBatchInto(ctx context.Context, payload []byte, scratch *deliveryBatchDecodeScratch) error {
+	canonical := canonicalDeliveryOwnerPush(a)
+	var (
+		into          OnlineDeliveryOwnerPushInto
+		hasInto       bool
+		reuseRoutes   bool
+		borrowPayload bool
+	)
+	if canonical != nil {
+		into, hasInto = canonical.(OnlineDeliveryOwnerPushInto)
+		if hasInto {
+			reuseRoutes = true
+			borrowPayload = into.SupportsBorrowedPayload()
+		}
+	}
+	// Atomic decode-then-execute: validate every item in the batch before
+	// invoking any owner-local delivery handler.
+	itemCount, err := decodeOnlineDeliveryPushBatchRequestInto(payload, scratch, reuseRoutes, borrowPayload)
+	if err != nil {
+		a.rpcLogger().Warn("delivery push batch rpc decode failed",
+			wklog.Event("internal.access.node.delivery_push_decode_failed"),
+			wklog.Int("payloadBytes", len(payload)),
+			wklog.Error(err),
+		)
+		return err
+	}
+	scratch.outcomes = scratch.outcomes[:0]
+	scratch.retryableRoutes = scratch.retryableRoutes[:0]
+	for i := 0; i < itemCount; i++ {
+		push := scratch.pushes[i]
+		var (
+			acceptedCount int
+			droppedCount  int
+			retryable     []onlinedelivery.Route
+			pushErr       error
+		)
+		switch {
+		case hasInto:
+			if err := into.PushOwnerInto(ctx, push, &scratch.pushResult); err != nil {
+				pushErr = err
+			} else {
+				acceptedCount = len(scratch.pushResult.Accepted)
+				droppedCount = len(scratch.pushResult.Dropped)
+				retryable = scratch.pushResult.Retryable
+			}
+		case canonical != nil:
+			res, err := canonical.PushOwner(ctx, push)
+			if err != nil {
+				pushErr = err
+			} else {
+				acceptedCount = len(res.Accepted)
+				droppedCount = len(res.Dropped)
+				retryable = res.Retryable
+			}
+		case a != nil && a.delivery != nil:
+			res, err := a.delivery.Push(ctx, legacyDeliveryPushFromOnline(push))
+			if err != nil {
+				pushErr = err
+			} else {
+				onlineRes := onlineDeliveryResultFromLegacy(res)
+				acceptedCount = len(onlineRes.Accepted)
+				droppedCount = len(onlineRes.Dropped)
+				retryable = onlineRes.Retryable
+			}
+		default:
+			scratch.outcomes = append(scratch.outcomes, deliveryBatchServerOutcome{status: deliveryBatchStatusRejected})
+			continue
+		}
+		if pushErr != nil {
+			a.rpcLogger().Warn("delivery push rpc rejected",
+				wklog.Event("internal.access.node.delivery_push_rejected"),
+				wklog.Uint64("ownerNodeID", push.OwnerNodeID),
+				wklog.ChannelID(push.Event.ChannelID),
+				wklog.ChannelType(int64(push.Event.ChannelType)),
+				wklog.Uint64("messageID", push.Event.MessageID),
+				wklog.MessageSeq(push.Event.MessageSeq),
+				wklog.Int("routes", len(push.Routes)),
+				wklog.Error(pushErr),
+			)
+			scratch.outcomes = append(scratch.outcomes, deliveryBatchServerOutcome{status: deliveryBatchStatusRejected})
+			continue
+		}
+		rStart := len(scratch.retryableRoutes)
+		if len(retryable) > 0 {
+			scratch.retryableRoutes = append(scratch.retryableRoutes, retryable...)
+		}
+		rEnd := len(scratch.retryableRoutes)
+		scratch.outcomes = append(scratch.outcomes, deliveryBatchServerOutcome{
+			status:         deliveryBatchStatusOK,
+			accepted:       acceptedCount,
+			dropped:        droppedCount,
+			retryableStart: rStart,
+			retryableEnd:   rEnd,
+		})
+	}
+	return nil
+}
+
 type canonicalDeliveryOwnerPushProvider interface {
 	onlineDeliveryOwnerPush() OnlineDeliveryOwnerPush
 }
@@ -308,11 +442,21 @@ func (c *Client) PushOwnerCounts(ctx context.Context, cmd onlinedelivery.OwnerPu
 	if err != nil {
 		return runtimedelivery.OwnerPushCountResult{}, err
 	}
+	return c.pushOwnerCountsSingleEncoded(ctx, cmd, magic, size)
+}
+
+func (c *Client) pushOwnerCountsSingleEncoded(
+	ctx context.Context,
+	cmd onlinedelivery.OwnerPush,
+	magic [5]byte,
+	size int,
+) (runtimedelivery.OwnerPushCountResult, error) {
 	var (
 		status        string
 		acceptedCount int
 		retryable     []onlinedelivery.Route
 		droppedCount  int
+		err           error
 	)
 	if ownedBufNode, ok := c.node.(ownedBufferRPCNode); ok {
 		rb, dst := transport.AcquireRPCRequestBuffer(size)
@@ -340,8 +484,57 @@ func (c *Client) PushOwnerCounts(ctx context.Context, cmd onlinedelivery.OwnerPu
 		}
 		status, acceptedCount, retryable, droppedCount, err = decodeOnlineDeliveryPushResponseCounts(respBody)
 	}
-	if err != nil {
-		return runtimedelivery.OwnerPushCountResult{}, err
+	return deliveryPushCountResultFromStatus(status, acceptedCount, retryable, droppedCount, err)
+}
+
+func (c *Client) callSingleDeliveryPushPreEncoded(
+	ctx context.Context,
+	ownerNodeID uint64,
+	rawFrame []byte,
+) (runtimedelivery.OwnerPushCountResult, error) {
+	var (
+		status        string
+		acceptedCount int
+		retryable     []onlinedelivery.Route
+		droppedCount  int
+		err           error
+	)
+	if ownedBufNode, ok := c.node.(ownedBufferRPCNode); ok {
+		rb, dst := transport.AcquireRPCRequestBuffer(len(rawFrame))
+		dst = append(dst, rawFrame...)
+		reqBuf := rb.Finalize(dst)
+		respBuf, callErr := ownedBufNode.CallRPCOwnedBuffer(ctx, ownerNodeID, DeliveryPushRPCServiceID, reqBuf)
+		if callErr != nil {
+			return runtimedelivery.OwnerPushCountResult{}, callErr
+		}
+		status, acceptedCount, retryable, droppedCount, err = decodeOnlineDeliveryPushResponseCounts(respBuf.Bytes())
+		respBuf.Release()
+	} else if ownedNode, ok := c.node.(ownedResponseRPCNode); ok {
+		respBuf, callErr := ownedNode.CallRPCOwned(ctx, ownerNodeID, DeliveryPushRPCServiceID, rawFrame)
+		if callErr != nil {
+			return runtimedelivery.OwnerPushCountResult{}, callErr
+		}
+		status, acceptedCount, retryable, droppedCount, err = decodeOnlineDeliveryPushResponseCounts(respBuf.Bytes())
+		respBuf.Release()
+	} else {
+		respBody, callErr := c.node.CallRPC(ctx, ownerNodeID, DeliveryPushRPCServiceID, rawFrame)
+		if callErr != nil {
+			return runtimedelivery.OwnerPushCountResult{}, callErr
+		}
+		status, acceptedCount, retryable, droppedCount, err = decodeOnlineDeliveryPushResponseCounts(respBody)
+	}
+	return deliveryPushCountResultFromStatus(status, acceptedCount, retryable, droppedCount, err)
+}
+
+func deliveryPushCountResultFromStatus(
+	status string,
+	acceptedCount int,
+	retryable []onlinedelivery.Route,
+	droppedCount int,
+	decodeErr error,
+) (runtimedelivery.OwnerPushCountResult, error) {
+	if decodeErr != nil {
+		return runtimedelivery.OwnerPushCountResult{}, decodeErr
 	}
 	switch status {
 	case rpcStatusOK:

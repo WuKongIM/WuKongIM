@@ -548,6 +548,9 @@ func (a *App) Stop(ctx context.Context) error {
 			err = errors.Join(err, stopErr)
 		} else {
 			a.deliveryStarted = false
+			if a.deliveryRemoteClient != nil {
+				a.deliveryRemoteClient.Close()
+			}
 		}
 	}
 	if a.webhookStarted && a.webhook != nil {
@@ -765,6 +768,9 @@ func (a *App) rollbackStarted(ctx context.Context) error {
 			err = errors.Join(err, stopErr)
 		} else {
 			a.deliveryStarted = false
+			if a.deliveryRemoteClient != nil {
+				a.deliveryRemoteClient.Close()
+			}
 		}
 	}
 	if a.webhookStarted && a.webhook != nil {

@@ -16,6 +16,7 @@ import (
 
 	accessapi "github.com/WuKongIM/WuKongIM/internal/access/api"
 	accessgateway "github.com/WuKongIM/WuKongIM/internal/access/gateway"
+	accessnode "github.com/WuKongIM/WuKongIM/internal/access/node"
 	accessops "github.com/WuKongIM/WuKongIM/internal/access/opsmcp"
 	clusterinfra "github.com/WuKongIM/WuKongIM/internal/infra/cluster"
 	obsdiagnostics "github.com/WuKongIM/WuKongIM/internal/observability/diagnostics"
@@ -148,6 +149,8 @@ type App struct {
 	users         *userusecase.App
 	// onlineDelivery owns canonical recipient-plan processing and owner-local ACK state.
 	onlineDelivery *runtimedelivery.Runtime
+	// deliveryRemoteClient coalesces remote owner-node PushOwnerCounts bursts onto RPCDeliveryPushBatch.
+	deliveryRemoteClient *accessnode.DeliveryPushBatchClient
 	// deliveryWorker owns the canonical delivery runtime lifecycle.
 	deliveryWorker WorkerRuntime
 	// personDirectoryProjector materializes UID-owned directory rows from

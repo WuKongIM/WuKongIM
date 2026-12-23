@@ -19,7 +19,11 @@ func (a *App) wireDelivery() {
 	var remote runtimedelivery.RemoteOwnerPusher
 	if presenceNode, ok := a.cluster.(clusterinfra.PresenceNode); ok {
 		localNodeID = presenceNode.NodeID()
-		remote = accessnode.NewClient(presenceNode)
+		deliveryRemote := accessnode.NewDeliveryPushBatchClient(presenceNode, accessnode.DeliveryPushBatchOptions{
+			Goroutines: a.goroutines,
+		})
+		a.deliveryRemoteClient = deliveryRemote
+		remote = deliveryRemote
 	}
 	offlineBatch := composeOfflineRecipientObservers(a.pluginReceive, a.webhookOffline)
 	var offlineObserver runtimedelivery.OfflineRecipientsObserver
@@ -59,6 +63,10 @@ func (a *App) wireDelivery() {
 		presenceNode.RegisterRPC(accessnode.DeliveryPushRPCServiceID, clusternet.OwnedHandler{
 			Fallback: adapter.HandleDeliveryPushRPC,
 			Owned:    adapter.HandleDeliveryPushRPCOwned,
+		})
+		presenceNode.RegisterRPC(accessnode.DeliveryPushBatchRPCServiceID, clusternet.OwnedHandler{
+			Fallback: adapter.HandleDeliveryPushBatchRPC,
+			Owned:    adapter.HandleDeliveryPushBatchRPCOwned,
 		})
 	}
 }

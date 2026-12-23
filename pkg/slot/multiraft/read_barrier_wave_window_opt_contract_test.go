@@ -145,26 +145,30 @@ func TestReadBarrierWaveWindowOptContract(t *testing.T) {
 			c.bootstrapSlot(t, id, 1, nodes)
 		}
 		c.waitSlotsIdle(t, slots)
-		c.runtimes[1].setReadBarrierWaveWindowForTest(wantWindow)
+		// Scale window and cadence proportionally (5x) to preserve the exact 1.25x
+		// cadence-to-window ratio (5ms/4ms) and 3x idle grace while remaining
+		// immune to ordinary 2-vCPU CI runner scheduling pauses.
+		const testWindow = 20 * time.Millisecond
+		c.runtimes[1].setReadBarrierWaveWindowForTest(testWindow)
 		c.resetRecordings(true)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		// Seed phase-lock via one overlapping pair, then run 3 staggered 5ms-cadence
+		// Seed phase-lock via one overlapping pair, then run 3 staggered 1.25x-window
 		// multi-Slot callers (mirroring 3 peer sendPermissionCohorts).
 		var (
 			wg        sync.WaitGroup
 			envelopes atomic.Int64
 			errCh     = make(chan error, 16)
-			stopAt    = time.Now().Add(140 * time.Millisecond)
+			stopAt    = time.Now().Add(450 * time.Millisecond)
 		)
 		const callers = 3
 		for i := 0; i < callers; i++ {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				// Initial simultaneous burst seeds coalesced mode, then stagger by ~1.6ms across 5ms cycles.
+				// Initial simultaneous burst seeds coalesced mode, then stagger across 25ms cycles.
 				for iter := 0; time.Now().Before(stopAt); iter++ {
 					errs := c.runtimes[1].ReadBarriers(ctx, slots)
 					for _, err := range errs {
@@ -178,9 +182,9 @@ func TestReadBarrierWaveWindowOptContract(t *testing.T) {
 					}
 					envelopes.Add(1)
 					if iter == 0 && idx > 0 {
-						time.Sleep(time.Duration(idx) * 1500 * time.Microsecond)
+						time.Sleep(time.Duration(idx) * 6 * time.Millisecond)
 					} else {
-						time.Sleep(5 * time.Millisecond)
+						time.Sleep(25 * time.Millisecond)
 					}
 				}
 			}(i)
