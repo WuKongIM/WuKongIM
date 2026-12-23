@@ -29,8 +29,10 @@ import (
 //     incur 0 allocs/op on warm identities with empty Payload/ClientMsgNo (and
 //     <= 64 B/op for a 24-byte unique ClientMsgNo with empty Payload).
 //  5. High-cardinality 14,000-key warmup MUST achieve >= 95% hit rate, one-shot
-//     cold keys (>96B or unseen) MUST NOT evict hot keys or alias wire buffers,
+//     cold keys (>256B or unseen) MUST NOT evict hot keys or alias wire buffers,
 //     and concurrent mixed decodes remain race-free.
+//  6. Derived allowlist/denylist ChannelIDs (>96B and <=256B) MUST promote to
+//     0 allocs/op on warm hits while >256B slices remain rejected.
 func TestNodeRPCStringInternOptContract(t *testing.T) {
 	t.Run("delivery_push_multi_route_and_single_route_intern", func(t *testing.T) {
 		multiPush := onlinedelivery.OwnerPush{
@@ -343,5 +345,42 @@ func TestNodeRPCStringInternOptContract(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+	})
+
+	t.Run("derived_allowlist_denylist_ids_up_to_256_bytes_intern_zero_alloc", func(t *testing.T) {
+		allowBytes := []byte("__wk_internal_memberlist__/allow/2/dGhyZWUtbm9kZS1maXhlZC0yNTBjaC0wMDQwMDAtcXBzLXRob3VzYW5kLWdyb3Vwcy0yNDk")
+		denyBytes := []byte("__wk_internal_memberlist__/deny/2/dGhyZWUtbm9kZS1maXhlZC0yNTBjaC0wMDQwMDAtcXBzLXRob3VzYW5kLWdyb3Vwcy0yNDk")
+		require.Greater(t, len(allowBytes), 96)
+		require.LessOrEqual(t, len(allowBytes), 256)
+		require.Greater(t, len(denyBytes), 96)
+		require.LessOrEqual(t, len(denyBytes), 256)
+
+		// 2-hit admission.
+		_, _ = internNodeRPCBytes(allowBytes)
+		gotAllow, okAllow := internNodeRPCBytes(allowBytes)
+		require.True(t, okAllow, "expected derived allowlist ID (>96B <=256B) to promote on 2nd hit")
+		require.Equal(t, string(allowBytes), gotAllow)
+
+		_, _ = internNodeRPCBytes(denyBytes)
+		gotDeny, okDeny := internNodeRPCBytes(denyBytes)
+		require.True(t, okDeny, "expected derived denylist ID (>96B <=256B) to promote on 2nd hit")
+		require.Equal(t, string(denyBytes), gotDeny)
+
+		if !raceEnabled {
+			allocs := testing.AllocsPerRun(200, func() {
+				s1, ok1 := internNodeRPCBytes(allowBytes)
+				s2, ok2 := internNodeRPCBytes(denyBytes)
+				if !ok1 || !ok2 || len(s1) != len(allowBytes) || len(s2) != len(denyBytes) {
+					t.Fatalf("warm intern hit failed")
+				}
+			})
+			require.Equal(t, float64(0), allocs)
+		}
+
+		oversized := []byte(strings.Repeat("y", 300))
+		_, ok1 := internNodeRPCBytes(oversized)
+		_, ok2 := internNodeRPCBytes(oversized)
+		require.False(t, ok1)
+		require.False(t, ok2)
 	})
 }

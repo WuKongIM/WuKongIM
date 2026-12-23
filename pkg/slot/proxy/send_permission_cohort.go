@@ -452,9 +452,13 @@ func (m *sendPermissionCohortMember) signalDone() {
 
 // clonePermissionReadsInto copies reads into dst while detaching all non-empty
 const (
-	sendPermStringInternSets     = 16384
-	sendPermStringInternWays     = 4
-	sendPermStringInternMaxBytes = 96
+	sendPermStringInternSets = 16384
+	sendPermStringInternWays = 4
+	// sendPermStringInternMaxBytes caps interned permission identity strings.
+	// 256 bytes covers derived __wk_internal_memberlist__/{allow,deny}/<type>/<base64(channelID)>
+	// keys for raw channel IDs up to ~165 bytes (which exceeded the prior 96-byte cap at >=46 bytes)
+	// while still refusing oversized keys.
+	sendPermStringInternMaxBytes = 256
 )
 
 type sendPermInternSet struct {

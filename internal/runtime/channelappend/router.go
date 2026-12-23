@@ -130,6 +130,7 @@ type Router struct {
 	remote          RemoteForwarder
 
 	forwardTimeout                time.Duration
+	forwardDeadlines              *forwardDeadlinePool
 	retryBackoff                  time.Duration
 	maxRouteAttempts              int
 	maxConcurrentResolvesPerBatch int
@@ -179,6 +180,7 @@ func NewRouter(opts RouterOptions) *Router {
 		remote:                        opts.Remote,
 		retryBackoff:                  retryBackoff,
 		forwardTimeout:                forwardTimeout,
+		forwardDeadlines:              &forwardDeadlinePool{},
 		maxRouteAttempts:              maxRouteAttempts,
 		maxConcurrentResolvesPerBatch: maxConcurrentResolvesPerBatch,
 		maxConcurrentGroupsPerBatch:   maxConcurrentGroupsPerBatch,
@@ -1012,14 +1014,24 @@ func (r *Router) submitSingleTarget(target AuthorityTarget, item SendBatchItem, 
 	return finish(result)
 }
 
+func (r *Router) acquireForwardDeadline(ctx context.Context) (context.Context, *forwardDeadlineContext) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline := time.Now().Add(r.forwardTimeout)
+	if cur, ok := ctx.Deadline(); ok && !deadline.Before(cur) {
+		return ctx, nil
+	}
+	dc := r.forwardDeadlines.acquire(ctx, deadline)
+	return dc, dc
+}
+
 // forwardOne applies the same forwardTimeout and authority-invalidation
 // semantics as forwardBatch while avoiding slice allocations on single SENDs.
 func (r *Router) forwardOne(ctx context.Context, target AuthorityTarget, item SendBatchItem) SendBatchItemResult {
-	attempt := ctx
-	if cur, ok := ctx.Deadline(); !ok || time.Now().Add(r.forwardTimeout).Before(cur) {
-		var cancel context.CancelFunc
-		attempt, cancel = context.WithTimeout(ctx, r.forwardTimeout)
-		defer cancel()
+	attempt, deadlineCtx := r.acquireForwardDeadline(ctx)
+	if deadlineCtx != nil {
+		defer deadlineCtx.release()
 	}
 	var result SendBatchItemResult
 	if single, ok := r.remote.(singleRemoteForwarder); ok {
@@ -1056,11 +1068,9 @@ func (r *Router) forwardOne(ctx context.Context, target AuthorityTarget, item Se
 // forwardBatch releases an unresponsive leader without canceling caller-owned
 // work. Only persistent, keyed sends can safely retry an ambiguous RPC outcome.
 func (r *Router) forwardBatch(ctx context.Context, target AuthorityTarget, items []SendBatchItem) []SendBatchItemResult {
-	attempt := ctx
-	if cur, ok := ctx.Deadline(); !ok || time.Now().Add(r.forwardTimeout).Before(cur) {
-		var cancel context.CancelFunc
-		attempt, cancel = context.WithTimeout(ctx, r.forwardTimeout)
-		defer cancel()
+	attempt, deadlineCtx := r.acquireForwardDeadline(ctx)
+	if deadlineCtx != nil {
+		defer deadlineCtx.release()
 	}
 	results := r.remote.ForwardSendBatch(attempt, target, items)
 	if len(results) != len(items) || attempt.Err() == nil {
