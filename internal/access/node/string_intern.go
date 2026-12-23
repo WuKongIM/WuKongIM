@@ -6,9 +6,12 @@ const (
 	// nodeRPCStringInternSets and nodeRPCStringInternWays size a bounded 65,536-slot
 	// 4-way set-associative cache of hot detached identity strings (ChannelID,
 	// ChannelKey, UID, DeviceID, Topic) decoded from internal node RPC frames.
+	// nodeRPCStringInternMaxBytes = 256 covers derived member-list allow/deny
+	// ChannelIDs (__wk_internal_memberlist__/{allow,deny}/<type>/<base64(channelID)>)
+	// while still rejecting oversized payloads.
 	nodeRPCStringInternSets     = 16384
 	nodeRPCStringInternWays     = 4
-	nodeRPCStringInternMaxBytes = 96
+	nodeRPCStringInternMaxBytes = 256
 )
 
 type nodeRPCInternSet struct {

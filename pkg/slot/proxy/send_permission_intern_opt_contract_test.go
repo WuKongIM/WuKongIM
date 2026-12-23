@@ -55,6 +55,47 @@ func TestSendPermissionInternOptContract(t *testing.T) {
 		}
 	})
 
+	t.Run("derived_allowlist_denylist_ids_up_to_256_bytes_intern_zero_alloc_while_oversized_bypasses", func(t *testing.T) {
+		// Realistic derived member-list channel IDs exceed 96 bytes whenever the
+		// raw channel ID is >= 46 bytes (35-byte prefix + base64(channelID)).
+		allowID := "__wk_internal_memberlist__/allow/2/dGhyZWUtbm9kZS1maXhlZC0yNTBjaC0wMDQwMDAtcXBzLXRob3VzYW5kLWdyb3Vwcy0yNDk"
+		denyID := "__wk_internal_memberlist__/deny/2/dGhyZWUtbm9kZS1maXhlZC0yNTBjaC0wMDQwMDAtcXBzLXRob3VzYW5kLWdyb3Vwcy0yNDk"
+		if len(allowID) <= 96 || len(allowID) > 256 || len(denyID) <= 96 || len(denyID) > 256 {
+			t.Fatalf("test setup lengths out of expected (96, 256] range: allow=%d deny=%d", len(allowID), len(denyID))
+		}
+		uid := "bench004000-u0000999"
+		reads := []PermissionMetadataRead{
+			{Kind: PermissionMetadataReadSubscriberContains, ChannelID: denyID, ChannelType: 2, UID: uid},
+			{Kind: PermissionMetadataReadSubscriberHasAny, ChannelID: allowID, ChannelType: 2},
+			{Kind: PermissionMetadataReadSubscriberContains, ChannelID: allowID, ChannelType: 2, UID: uid},
+		}
+		dst := make([]PermissionMetadataRead, len(reads))
+		// 2-hit admission.
+		clonePermissionReadsInto(dst, reads)
+		clonePermissionReadsInto(dst, reads)
+
+		allocs := testing.AllocsPerRun(200, func() {
+			clonePermissionReadsInto(dst, reads)
+		})
+		for i := range reads {
+			if dst[i] != reads[i] {
+				t.Fatalf("derived read[%d] mismatch: got=%+v want=%+v", i, dst[i], reads[i])
+			}
+		}
+		if allocs != 0 {
+			t.Fatalf("clonePermissionReadsInto(derived allow/deny >96B) allocs=%.1f, want 0", allocs)
+		}
+
+		// Oversized (>256B) strings must still bypass the intern table and detach cleanly.
+		oversized := strings.Repeat("z", 300)
+		if _, ok := internPermissionReadString(oversized); ok {
+			t.Fatal("oversized (>256B) string was unexpectedly interned")
+		}
+		if _, ok := internPermissionReadString(oversized); ok {
+			t.Fatal("oversized (>256B) string was unexpectedly interned on 2nd hit")
+		}
+	})
+
 	t.Run("detaches_oversized_backing_buffers", func(t *testing.T) {
 		const slabBytes = 4 << 20
 		runtime.GC()
