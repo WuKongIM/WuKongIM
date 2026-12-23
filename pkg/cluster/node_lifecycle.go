@@ -58,6 +58,7 @@ func (n *Node) Start(ctx context.Context) (err error) {
 	if c := n.personPrepareCoalescer.Load(); c == nil || c.isClosed() {
 		n.personPrepareCoalescer.Store(newPersonPrepareCoalescer(n.callPersonDirectoryPreparationRaw, n.cfg.Goroutines))
 	}
+	n.readBarrierDeadlines.open()
 	n.stopping.Store(false)
 	resources := n.startResources()
 	if err := n.group.Start(ctx, resources...); err != nil {
@@ -275,6 +276,7 @@ func (n *Node) Stop(ctx context.Context) error {
 	}
 	n.discardDefaultControl()
 	n.discardDefaultTransport()
+	n.readBarrierDeadlines.close()
 	n.started.Store(false)
 	return errors.Join(errs...)
 }
