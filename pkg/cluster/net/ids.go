@@ -184,6 +184,9 @@ const (
 	RPCNodeRuntimeMetadataBatch
 	// RPCSlotAgentGroupRead serves bounded authoritative AgentGroup (12) policy and member reads.
 	RPCSlotAgentGroupRead
+	// RPCDeliveryPushBatch multiplexes coalesced remote owner-node delivery pushes
+	// for one owner node using a compact binary batch wire codec.
+	RPCDeliveryPushBatch
 )
 
 func transportServiceAlias(serviceID uint8) string {
@@ -226,6 +229,8 @@ func transportServiceAlias(serviceID uint8) string {
 		return "presence owner action"
 	case RPCDeliveryPush:
 		return "delivery push"
+	case RPCDeliveryPushBatch:
+		return "delivery push batch"
 	case RPCDeliveryFanout:
 		return "delivery fanout"
 	case RPCChannelPullBatch:

@@ -93,6 +93,7 @@ func rpcServiceIDsForTest() map[string]uint8 {
 		"channel_quorum_exchange":        RPCChannelQuorumExchange,
 		"slot_identity_metadata":         RPCSlotIdentityMetadata,
 		"slot_agent_group_read":          RPCSlotAgentGroupRead,
+		"delivery_push_batch":            RPCDeliveryPushBatch,
 	}
 }
 
@@ -211,5 +212,12 @@ func TestNodeBatchedSlotReadServiceIdentities(t *testing.T) {
 	}
 	if RPCNodeRuntimeMetadataBatch != 113 || transportServiceAlias(RPCNodeRuntimeMetadataBatch) != "node runtime metadata batch" {
 		t.Fatal("node runtime metadata batch service identity or alias changed")
+	}
+}
+
+func TestDeliveryPushBatchServiceIdentity(t *testing.T) {
+	if RPCDeliveryPushBatch != 115 || transportServiceAlias(RPCDeliveryPushBatch) != "delivery push batch" {
+		t.Fatalf("delivery push batch service identity=%d alias=%q, want 115 / delivery push batch",
+			RPCDeliveryPushBatch, transportServiceAlias(RPCDeliveryPushBatch))
 	}
 }

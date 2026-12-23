@@ -41,7 +41,7 @@ func TestServiceShardKeyTrafficClassIsolationOptContract(t *testing.T) {
 	hotRPCServices := []uint8{
 		RPCChannelAppend, RPCChannelAppendBatch,
 		RPCChannelAuthoritySend, RPCChannelQuorumExchange,
-		RPCDeliveryPush, RPCPresenceAuthority, RPCPresenceOwner,
+		RPCDeliveryPush, RPCDeliveryPushBatch, RPCPresenceAuthority, RPCPresenceOwner,
 		RPCNodeSendPermissions, RPCSlotPermissionMetadataBatch,
 		RPCSlotChannelMetadata, RPCSlotRuntimeMetadata,
 		RPCSlotUserMembership, RPCSlotIdentityMetadata,
