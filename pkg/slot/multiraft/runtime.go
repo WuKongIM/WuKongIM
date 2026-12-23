@@ -48,7 +48,11 @@ type Runtime struct {
 	readWaveDeadline       time.Time
 	readWaveLastFlushAt    time.Time
 	readWaveNextEligibleAt time.Time
-	readWaveLastCoalesced  bool
+	// readWaveIdleExpireAt retains phase-locked wave coalescing across upstream
+	// cohort cycles (such as 5ms sendPermissionCohortWindow) while still expiring
+	// back to the 0ms idle fast path once traffic goes quiet.
+	readWaveIdleExpireAt  time.Time
+	readWaveLastCoalesced bool
 	// readWaveQuietStreak counts consecutive non-coalesced wave flushes while
 	// paced wave mode is active so a single Poisson 1-envelope dip does not
 	// shatter synchronized 4ms wave coalescing.
