@@ -100,7 +100,9 @@ Message, presence, Channel, and Controller business policy stays outside gateway
   One constant-size receipt preserves decoded DISCONNECT reason/expiry/time across
   EOF before dispatch. Entry validates it; no strings or payloads are retained.
 - Session writes serialize encode and close interaction; business code must not
-  write directly to the transport connection.
+  write directly to the transport connection. TCP `RECV` frames optionally use
+  `transport.DeferrableOwnedWriter` for bounded EventLoop outbound burst
+  coalescing while urgent frames (`SENDACK`, control frames) keep tight bounds.
   Sealed ACK enqueue failure never reopens ordinary writes, and remote proof
   still requires the client's exact decoded ACK.
 - Physical isolation uses optional CloseTransportAndWait, fencing new I/O and

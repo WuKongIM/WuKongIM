@@ -681,7 +681,23 @@ func (c *stateConn) WriteOwned(data []byte, releaser transport.OwnedPayloadRelea
 	if c.state.runtime != nil && c.state.runtime.opts.Network == "websocket" {
 		return c.writeWebSocketOwned(data, transport.WebSocketMessageUnknown, releaser)
 	}
-	return c.writeTCPOwned(data, releaser, nil)
+	return c.writeTCPOwned(data, releaser, nil, false)
+}
+
+// WriteOwnedDeferrable submits a caller-owned TCP payload (such as an async RECV
+// push) that can use the wider deferrable EventLoop burst coalescing window while
+// allowing any arriving urgent frame to clamp the window immediately.
+func (c *stateConn) WriteOwnedDeferrable(data []byte, releaser transport.OwnedPayloadReleaser) error {
+	if c.state.closeReceipt.Load() != nil {
+		if releaser != nil {
+			releaser.ReleasePayload()
+		}
+		return transport.ErrConnectionClosing
+	}
+	if c.state.runtime != nil && c.state.runtime.opts.Network == "websocket" {
+		return c.writeWebSocketOwned(data, transport.WebSocketMessageUnknown, releaser)
+	}
+	return c.writeTCPOwned(data, releaser, nil, true)
 }
 
 // WriteOwnedObserved submits a caller-owned TCP payload and invokes both
@@ -697,10 +713,10 @@ func (c *stateConn) WriteOwnedObserved(data []byte, _ string, releaser transport
 	if c.state.runtime != nil && c.state.runtime.opts.Network == "websocket" {
 		return c.writeWebSocketOwned(data, transport.WebSocketMessageUnknown, releaser)
 	}
-	return c.writeTCPOwned(data, releaser, complete)
+	return c.writeTCPOwned(data, releaser, complete, false)
 }
 
-func (c *stateConn) writeTCPOwned(data []byte, releaser transport.OwnedPayloadReleaser, complete func(error)) error {
+func (c *stateConn) writeTCPOwned(data []byte, releaser transport.OwnedPayloadReleaser, complete func(error), deferrable bool) error {
 	if len(data) == 0 {
 		if releaser != nil {
 			releaser.ReleasePayload()
@@ -736,7 +752,7 @@ func (c *stateConn) writeTCPOwned(data []byte, releaser transport.OwnedPayloadRe
 				return transport.ErrOutboundBytesExceeded
 			}
 		}
-		anchor, trigger := c.state.loopOutbound.submit(c.state, data, tracked)
+		anchor, trigger := c.state.loopOutbound.submitWithClass(c.state, data, tracked, deferrable)
 		if !trigger {
 			c.state.outboundSubmitMu.Unlock()
 			if tracked {
@@ -802,7 +818,7 @@ func (c *stateConn) writeTCPOwned(data []byte, releaser transport.OwnedPayloadRe
 }
 
 func (c *stateConn) writeTCP(data []byte, complete func(error)) error {
-	return c.writeTCPOwned(data, nil, complete)
+	return c.writeTCPOwned(data, nil, complete, false)
 }
 
 func (c *stateConn) WriteWebSocketMessage(data []byte, messageType transport.WebSocketMessageType) error {

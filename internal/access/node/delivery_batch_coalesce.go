@@ -24,6 +24,7 @@ const (
 
 	deliveryPushBurstIdleGraceMultiplier = 3
 	maxDeliveryPeerFreeTimers            = 4
+	maxDeliveryPeerFreeBatches           = 8
 	maxDeliveryBatchCtxFree              = 64
 	maxPooledDeliveryBatchItemsBufBytes  = 64 << 10
 	maxDeliveryBatchPoolWorkers          = 16
@@ -304,6 +305,8 @@ func (c *DeliveryPushBatchClient) Close() {
 			}
 		}
 		peer.freeTimers = nil
+		clear(peer.freeBatches)
+		peer.freeBatches = nil
 		var dispatch *deliveryPushCoalesceBatch
 		if b := peer.collecting; b != nil && !b.sealed {
 			select {
@@ -802,11 +805,19 @@ type deliveryPeerCoalescer struct {
 	burstExpireAt      time.Time
 	collecting         *deliveryPushCoalesceBatch
 	freeTimers         []*time.Timer
+	// freeBatches is a bounded GC-surviving L1 freelist of reset batches
+	// protected by mu, avoiding repeated 65-channel batch rebuilds across GC cycles.
+	freeBatches []*deliveryPushCoalesceBatch
 }
 
+// acquireBatch borrows a reset batch for ownerNodeID. Callers MUST hold p.mu.
 func (p *deliveryPeerCoalescer) acquireBatch(ownerNodeID uint64) *deliveryPushCoalesceBatch {
 	var b *deliveryPushCoalesceBatch
-	if raw := p.batchPool.Get(); raw != nil {
+	if n := len(p.freeBatches); n > 0 {
+		b = p.freeBatches[n-1]
+		p.freeBatches[n-1] = nil
+		p.freeBatches = p.freeBatches[:n-1]
+	} else if raw := p.batchPool.Get(); raw != nil {
 		b = raw.(*deliveryPushCoalesceBatch)
 	} else {
 		b = &deliveryPushCoalesceBatch{
@@ -1016,6 +1027,13 @@ func (b *deliveryPushCoalesceBatch) releaseRef() {
 	}
 	b.peer = nil
 	if peer != nil {
+		peer.mu.Lock()
+		if !peer.closed && len(peer.freeBatches) < maxDeliveryPeerFreeBatches {
+			peer.freeBatches = append(peer.freeBatches, b)
+			peer.mu.Unlock()
+			return
+		}
+		peer.mu.Unlock()
 		peer.batchPool.Put(b)
 	}
 }

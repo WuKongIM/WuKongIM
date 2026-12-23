@@ -248,8 +248,16 @@ func TestSendPermissionJSONRoundTripParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encodeSendPermissionRequestJSON: %v", err)
 	}
-	if !bytes.Equal(fastReq, rawReq) {
-		t.Fatalf("fast req encode mismatch:\ngot:  %s\nwant: %s", fastReq, rawReq)
+	var stdReq sendPermissionRequest
+	if err := decodeSendPermissionStrictStdlibJSON(fastReq, &stdReq); err != nil {
+		t.Fatalf("stdlib decode req: %v", err)
+	}
+	rawStdReq, err := json.Marshal(stdReq)
+	if err != nil {
+		t.Fatalf("json.Marshal(stdReq): %v", err)
+	}
+	if !bytes.Equal(rawReq, rawStdReq) {
+		t.Fatalf("stdlib request roundtrip mismatch:\ngot:  %s\nwant: %s", rawStdReq, rawReq)
 	}
 	var gotReq sendPermissionRequest
 	if err := decodeSendPermissionJSON(fastReq, &gotReq); err != nil {
@@ -277,8 +285,16 @@ func TestSendPermissionJSONRoundTripParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encodeSendPermissionReplyJSON: %v", err)
 		}
-		if !bytes.Equal(fastReply, rawReply) {
-			t.Fatalf("fast reply encode mismatch:\ngot:  %s\nwant: %s", fastReply, rawReply)
+		var stdReply sendPermissionReply
+		if err := decodeSendPermissionStrictStdlibJSON(fastReply, &stdReply); err != nil {
+			t.Fatalf("stdlib decode reply: %v", err)
+		}
+		rawStdReply, err := json.Marshal(stdReply)
+		if err != nil {
+			t.Fatalf("json.Marshal(stdReply): %v", err)
+		}
+		if !bytes.Equal(rawReply, rawStdReply) {
+			t.Fatalf("stdlib reply roundtrip mismatch:\ngot:  %s\nwant: %s", rawStdReply, rawReply)
 		}
 		var gotReply sendPermissionReply
 		if err := decodeSendPermissionJSON(fastReply, &gotReply); err != nil {

@@ -22,9 +22,13 @@ const (
 	// where per-loop inter-write intervals are several milliseconds); sparser
 	// traffic uses the 0us fast path.
 	loopOutboundBurstGap = 10 * time.Millisecond
-	// loopOutboundBurstWindow bounds micro-coalescing wait during sustained
-	// bursts when neither OnTraffic piggyback nor flush threshold fires first.
+	// loopOutboundBurstWindow bounds micro-coalescing wait for urgent frames
+	// during sustained bursts when neither OnTraffic piggyback nor flush threshold fires first.
 	loopOutboundBurstWindow = 250 * time.Microsecond
+	// loopOutboundDeferrableBurstWindow bounds micro-coalescing wait for
+	// asynchronous deferrable frames (such as RECV pushes) during sustained
+	// bursts; any arriving urgent frame immediately clamps it to loopOutboundBurstWindow.
+	loopOutboundDeferrableBurstWindow = 1500 * time.Microsecond
 	// loopOutboundBurstFlushCount triggers an immediate anchor flush once this
 	// many burst-queued writes accumulate without waiting out the timer window.
 	loopOutboundBurstFlushCount = 16
@@ -49,9 +53,11 @@ type loopOutboundQueue struct {
 	scheduled             bool
 	anchorInFlight        bool
 	timerArmed            bool
+	timerUrgent           bool
 	closed                bool
 	burstStreak           uint8
 	lastDrainAt           time.Time
+	timerStartedAt        time.Time
 	// timerGen fences stale flushFromTimer goroutines that raced with a failed
 	// flushTimer.Stop() so they cannot steal a subsequent burst cycle's anchor.
 	timerGen        uint64
@@ -66,10 +72,19 @@ func (q *loopOutboundQueue) enqueueOrClaimAnchor(state *connState, data []byte, 
 	return trigger
 }
 
-// submit enqueues one TCP outbound write into the EventLoop batch queue.
+// submit enqueues one urgent TCP outbound write into the EventLoop batch queue.
 // When trigger is true, the caller MUST invoke anchor.state.triggerLoopOutboundAnchor
 // (outside any foreign connection's outboundSubmitMu if anchor.state != state).
 func (q *loopOutboundQueue) submit(state *connState, data []byte, tracked bool) (loopOutboundItem, bool) {
+	return q.submitWithClass(state, data, tracked, false)
+}
+
+// submitWithClass enqueues one TCP outbound write into the EventLoop batch queue.
+// Deferrable writes (e.g. async RECV pushes) use loopOutboundDeferrableBurstWindow
+// during sustained bursts; any urgent write arriving while a deferrable timer is
+// armed clamps the remaining wait to <= loopOutboundBurstWindow (or flushes
+// immediately if >= loopOutboundBurstWindow already elapsed).
+func (q *loopOutboundQueue) submitWithClass(state *connState, data []byte, tracked bool, deferrable bool) (loopOutboundItem, bool) {
 	q.mu.Lock()
 	if q.scheduled {
 		q.pending = append(q.pending, loopOutboundItem{
@@ -86,6 +101,27 @@ func (q *loopOutboundQueue) submit(state *connState, data []byte, tracked bool) 
 				return anchor, true
 			}
 			q.clearScheduledLocked()
+		} else if q.timerArmed && !deferrable && !q.timerUrgent {
+			q.timerUrgent = true
+			remaining := loopOutboundBurstWindow - time.Since(q.timerStartedAt)
+			if remaining <= 0 {
+				q.cancelTimerLocked()
+				anchor, ok := q.popHeadLocked()
+				if ok {
+					q.anchorInFlight = true
+					q.mu.Unlock()
+					return anchor, true
+				}
+				q.clearScheduledLocked()
+			} else if q.flushTimer != nil && q.flushTimer.Stop() {
+				q.flushTimer.Reset(remaining)
+			} else {
+				q.timerGen++
+				gen := q.timerGen
+				q.flushTimer = time.AfterFunc(remaining, func() {
+					q.flushFromTimer(gen)
+				})
+			}
 		}
 		q.mu.Unlock()
 		return loopOutboundItem{}, false
@@ -95,6 +131,10 @@ func (q *loopOutboundQueue) submit(state *connState, data []byte, tracked bool) 
 		q.burstStreak >= loopOutboundBurstMinStreak &&
 		!q.lastDrainAt.IsZero() &&
 		time.Since(q.lastDrainAt) <= loopOutboundBurstGap {
+		window := loopOutboundBurstWindow
+		if deferrable {
+			window = loopOutboundDeferrableBurstWindow
+		}
 		q.pending = append(q.pending, loopOutboundItem{
 			state:   state,
 			data:    data,
@@ -102,15 +142,17 @@ func (q *loopOutboundQueue) submit(state *connState, data []byte, tracked bool) 
 		})
 		q.scheduled = true
 		q.timerArmed = true
+		q.timerUrgent = !deferrable
+		q.timerStartedAt = time.Now()
 		q.hasTimerPending.Store(true)
 		if q.flushTimer == nil {
 			q.timerGen++
 			gen := q.timerGen
-			q.flushTimer = time.AfterFunc(loopOutboundBurstWindow, func() {
+			q.flushTimer = time.AfterFunc(window, func() {
 				q.flushFromTimer(gen)
 			})
 		} else {
-			q.flushTimer.Reset(loopOutboundBurstWindow)
+			q.flushTimer.Reset(window)
 		}
 		q.mu.Unlock()
 		return loopOutboundItem{}, false
@@ -137,6 +179,8 @@ func (q *loopOutboundQueue) cancelTimerLocked() {
 		}
 	}
 	q.timerArmed = false
+	q.timerUrgent = false
+	q.timerStartedAt = time.Time{}
 	q.hasTimerPending.Store(false)
 }
 
@@ -147,6 +191,8 @@ func (q *loopOutboundQueue) flushFromTimer(gen uint64) {
 		return
 	}
 	q.timerArmed = false
+	q.timerUrgent = false
+	q.timerStartedAt = time.Time{}
 	q.hasTimerPending.Store(false)
 	item, ok := q.popHeadLocked()
 	if !ok {
@@ -194,6 +240,8 @@ func (q *loopOutboundQueue) close() {
 		q.flushTimer = nil
 	}
 	q.timerArmed = false
+	q.timerUrgent = false
+	q.timerStartedAt = time.Time{}
 	q.hasTimerPending.Store(false)
 	clear(q.pending)
 	q.pending = nil
@@ -228,6 +276,8 @@ func (q *loopOutboundQueue) clearScheduledLocked() {
 	q.scheduled = false
 	q.anchorInFlight = false
 	q.timerArmed = false
+	q.timerUrgent = false
+	q.timerStartedAt = time.Time{}
 	q.hasTimerPending.Store(false)
 }
 

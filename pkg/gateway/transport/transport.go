@@ -76,6 +76,13 @@ type OwnedObservedWriter interface {
 	WriteOwnedObserved(data []byte, frameType string, releaser OwnedPayloadReleaser, complete func(error)) error
 }
 
+// DeferrableOwnedWriter submits a caller-owned TCP payload that can tolerate
+// bounded EventLoop outbound burst coalescing (such as asynchronous RECV
+// server pushes) without delaying latency-sensitive request/response frames.
+type DeferrableOwnedWriter interface {
+	WriteOwnedDeferrable(data []byte, releaser OwnedPayloadReleaser) error
+}
+
 // WebSocketMessageType identifies the websocket opcode for an outbound application message.
 type WebSocketMessageType uint8
 
