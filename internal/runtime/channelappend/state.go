@@ -7,8 +7,52 @@ const (
 	commitBatchMaxEvents         = 64
 	maxRetainedCommittedCap      = 8
 	maxPooledPreparedSendCap     = 64
+	defaultPreparedSendCap       = 4
+	maxPreparedSendFreelistSlots = 64
 	maxPooledAppendCompletionCap = 64
 )
+
+// preparedSendFreelist is a bounded GC-surviving L2 freelist of zeroed
+// []preparedSend slices backing channelState.enqueuePrepared/recyclePending
+// when overlapping in-flight appends miss a channel's single L1 pendingSpare slot.
+var preparedSendFreelist struct {
+	mu    sync.Mutex
+	items [maxPreparedSendFreelistSlots][]preparedSend
+	count int
+}
+
+func acquirePreparedSendSlice(minCap int) []preparedSend {
+	preparedSendFreelist.mu.Lock()
+	for i := preparedSendFreelist.count - 1; i >= 0; i-- {
+		s := preparedSendFreelist.items[i]
+		if cap(s) >= minCap {
+			last := preparedSendFreelist.count - 1
+			preparedSendFreelist.items[i] = preparedSendFreelist.items[last]
+			preparedSendFreelist.items[last] = nil
+			preparedSendFreelist.count = last
+			preparedSendFreelist.mu.Unlock()
+			return s[:0]
+		}
+	}
+	preparedSendFreelist.mu.Unlock()
+	c := defaultPreparedSendCap
+	if minCap > c {
+		c = minCap
+	}
+	return make([]preparedSend, 0, c)
+}
+
+func releasePreparedSendSlice(items []preparedSend) {
+	if cap(items) == 0 || cap(items) > maxPooledPreparedSendCap {
+		return
+	}
+	preparedSendFreelist.mu.Lock()
+	if preparedSendFreelist.count < maxPreparedSendFreelistSlots {
+		preparedSendFreelist.items[preparedSendFreelist.count] = items[:0]
+		preparedSendFreelist.count++
+	}
+	preparedSendFreelist.mu.Unlock()
+}
 
 type appendCompletionBuf struct {
 	items []appendItemCompletion
@@ -118,9 +162,13 @@ func (s *channelState) enqueuePrepared(items []preparedSend) {
 	if len(items) == 0 {
 		return
 	}
-	if s.pendingItems == nil && s.pendingSpare != nil {
-		s.pendingItems = s.pendingSpare[:0]
-		s.pendingSpare = nil
+	if s.pendingItems == nil {
+		if s.pendingSpare != nil {
+			s.pendingItems = s.pendingSpare[:0]
+			s.pendingSpare = nil
+		} else {
+			s.pendingItems = acquirePreparedSendSlice(len(items))
+		}
 	}
 	s.pendingItems = append(s.pendingItems, items...)
 }
@@ -130,9 +178,17 @@ func (s *channelState) recyclePending(items []preparedSend) {
 		return
 	}
 	clear(items[:cap(items)])
-	if cap(items) > cap(s.pendingSpare) {
+	if s.pendingSpare == nil {
 		s.pendingSpare = items[:0]
+		return
 	}
+	if cap(items) > cap(s.pendingSpare) {
+		old := s.pendingSpare
+		s.pendingSpare = items[:0]
+		releasePreparedSendSlice(old)
+		return
+	}
+	releasePreparedSendSlice(items[:0])
 }
 
 func (s *channelState) refreshRecipientMetadata(target AuthorityTarget) {

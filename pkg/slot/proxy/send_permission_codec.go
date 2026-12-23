@@ -67,12 +67,18 @@ func appendSendPermissionRequestJSON(b []byte, q sendPermissionRequest) ([]byte,
 					b = strconv.AppendUint(b, uint64(r.HashSlot), 10)
 					b = append(b, `,"Read":{"Kind":`...)
 					b = strconv.AppendUint(b, uint64(r.Read.Kind), 10)
-					b = append(b, `,"ChannelID":`...)
-					b = appendJSONStringHTMLSafe(b, r.Read.ChannelID)
-					b = append(b, `,"ChannelType":`...)
-					b = strconv.AppendInt(b, r.Read.ChannelType, 10)
-					b = append(b, `,"UID":`...)
-					b = appendJSONStringHTMLSafe(b, r.Read.UID)
+					if r.Read.ChannelID != "" {
+						b = append(b, `,"ChannelID":`...)
+						b = appendJSONStringHTMLSafe(b, r.Read.ChannelID)
+					}
+					if r.Read.ChannelType != 0 {
+						b = append(b, `,"ChannelType":`...)
+						b = strconv.AppendInt(b, r.Read.ChannelType, 10)
+					}
+					if r.Read.UID != "" {
+						b = append(b, `,"UID":`...)
+						b = appendJSONStringHTMLSafe(b, r.Read.UID)
+					}
 					b = append(b, "}}"...)
 				}
 				b = append(b, ']')
@@ -95,15 +101,27 @@ func estimateSendPermissionReplyJSONBytes(r sendPermissionReply) int {
 		est += len(g.Status)
 		for j := range g.Results {
 			f := &g.Results[j].Fact
-			est += 400 + len(f.Channel.ChannelID) + len(f.UserPolicy.Status)
+			est += 48
+			if f.Found {
+				est += 13
+			}
+			if f.Value {
+				est += 13
+			}
+			if f.Channel != (metadb.Channel{}) {
+				est += 192 + len(f.Channel.ChannelID)
+			}
+			if f.UserPolicy != (metadb.SendBanResult{}) {
+				est += 64 + len(f.UserPolicy.Status)
+				if f.UserPolicy.Previous != nil {
+					est += 72
+				}
+			}
 			if f.PersonDirectoryFence != (metadb.PersonDirectoryAppendFence{}) {
 				est += 140
 			}
-			if f.UserPolicy.Previous != nil {
-				est += 72
-			}
 			if f.AgentMember != (metadb.AgentGroupMember{}) {
-				est += 200 + len(f.AgentMember.ChannelID) + len(f.AgentMember.UID)
+				est += 180 + len(f.AgentMember.ChannelID) + len(f.AgentMember.UID)
 			}
 		}
 	}
@@ -192,82 +210,277 @@ func appendSendPermissionFenceJSON(b []byte, f SendPermissionFence) []byte {
 
 func appendPermissionFactJSON(b []byte, f *metadb.PermissionFact) []byte {
 	b = append(b, '{')
+	wrote := false
 	if f.PersonDirectoryFence != (metadb.PersonDirectoryAppendFence{}) {
 		pf := f.PersonDirectoryFence
-		b = append(b, `"PersonDirectoryFence":{"ChannelEpoch":`...)
-		b = strconv.AppendUint(b, pf.ChannelEpoch, 10)
-		b = append(b, `,"LeaderEpoch":`...)
-		b = strconv.AppendUint(b, pf.LeaderEpoch, 10)
-		b = append(b, `,"RouteGeneration":`...)
-		b = strconv.AppendUint(b, pf.RouteGeneration, 10)
-		b = append(b, `,"DirectoryGeneration":`...)
-		b = strconv.AppendUint(b, pf.DirectoryGeneration, 10)
-		b = append(b, "},"...)
-	}
-	ch := &f.Channel
-	b = append(b, `"Channel":{"ChannelID":`...)
-	b = appendJSONStringHTMLSafe(b, ch.ChannelID)
-	b = append(b, `,"ChannelType":`...)
-	b = strconv.AppendInt(b, ch.ChannelType, 10)
-	b = append(b, `,"Ban":`...)
-	b = strconv.AppendInt(b, ch.Ban, 10)
-	b = append(b, `,"Disband":`...)
-	b = strconv.AppendInt(b, ch.Disband, 10)
-	b = append(b, `,"SendBan":`...)
-	b = strconv.AppendInt(b, ch.SendBan, 10)
-	b = append(b, `,"SendBanVersion":`...)
-	b = strconv.AppendUint(b, ch.SendBanVersion, 10)
-	b = append(b, `,"AllowStranger":`...)
-	b = strconv.AppendInt(b, ch.AllowStranger, 10)
-	b = append(b, `,"Large":`...)
-	b = strconv.AppendInt(b, ch.Large, 10)
-	b = append(b, `,"SubscriberMutationVersion":`...)
-	b = strconv.AppendUint(b, ch.SubscriberMutationVersion, 10)
-	b = append(b, `,"SubscriberCount":`...)
-	b = strconv.AppendUint(b, ch.SubscriberCount, 10)
-	b = append(b, `,"DirectoryProjectionState":`...)
-	b = strconv.AppendUint(b, uint64(ch.DirectoryProjectionState), 10)
-	b = append(b, `,"DirectoryProjectionGeneration":`...)
-	b = strconv.AppendUint(b, ch.DirectoryProjectionGeneration, 10)
-	b = append(b, `},"UserPolicy":{"status":`...)
-	up := &f.UserPolicy
-	b = appendJSONStringHTMLSafe(b, up.Status)
-	b = append(b, `,"send_ban":`...)
-	b = strconv.AppendInt(b, up.SendBan, 10)
-	b = append(b, `,"send_ban_version":`...)
-	b = strconv.AppendUint(b, up.Version, 10)
-	if up.Previous != nil {
-		b = append(b, `,"previous_policy":{"send_ban":`...)
-		b = strconv.AppendInt(b, up.Previous.SendBan, 10)
-		b = append(b, `,"send_ban_version":`...)
-		b = strconv.AppendUint(b, up.Previous.Version, 10)
+		b = append(b, `"PersonDirectoryFence":{`...)
+		pfWrote := false
+		if pf.ChannelEpoch != 0 {
+			b = append(b, `"ChannelEpoch":`...)
+			b = strconv.AppendUint(b, pf.ChannelEpoch, 10)
+			pfWrote = true
+		}
+		if pf.LeaderEpoch != 0 {
+			if pfWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"LeaderEpoch":`...)
+			b = strconv.AppendUint(b, pf.LeaderEpoch, 10)
+			pfWrote = true
+		}
+		if pf.RouteGeneration != 0 {
+			if pfWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"RouteGeneration":`...)
+			b = strconv.AppendUint(b, pf.RouteGeneration, 10)
+			pfWrote = true
+		}
+		if pf.DirectoryGeneration != 0 {
+			if pfWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"DirectoryGeneration":`...)
+			b = strconv.AppendUint(b, pf.DirectoryGeneration, 10)
+		}
 		b = append(b, '}')
+		wrote = true
 	}
-	b = append(b, '}')
+	if f.Channel != (metadb.Channel{}) {
+		if wrote {
+			b = append(b, ',')
+		}
+		ch := &f.Channel
+		b = append(b, `"Channel":{`...)
+		chWrote := false
+		if ch.ChannelID != "" {
+			b = append(b, `"ChannelID":`...)
+			b = appendJSONStringHTMLSafe(b, ch.ChannelID)
+			chWrote = true
+		}
+		if ch.ChannelType != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"ChannelType":`...)
+			b = strconv.AppendInt(b, ch.ChannelType, 10)
+			chWrote = true
+		}
+		if ch.Ban != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"Ban":`...)
+			b = strconv.AppendInt(b, ch.Ban, 10)
+			chWrote = true
+		}
+		if ch.Disband != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"Disband":`...)
+			b = strconv.AppendInt(b, ch.Disband, 10)
+			chWrote = true
+		}
+		if ch.SendBan != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"SendBan":`...)
+			b = strconv.AppendInt(b, ch.SendBan, 10)
+			chWrote = true
+		}
+		if ch.SendBanVersion != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"SendBanVersion":`...)
+			b = strconv.AppendUint(b, ch.SendBanVersion, 10)
+			chWrote = true
+		}
+		if ch.AllowStranger != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"AllowStranger":`...)
+			b = strconv.AppendInt(b, ch.AllowStranger, 10)
+			chWrote = true
+		}
+		if ch.Large != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"Large":`...)
+			b = strconv.AppendInt(b, ch.Large, 10)
+			chWrote = true
+		}
+		if ch.SubscriberMutationVersion != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"SubscriberMutationVersion":`...)
+			b = strconv.AppendUint(b, ch.SubscriberMutationVersion, 10)
+			chWrote = true
+		}
+		if ch.SubscriberCount != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"SubscriberCount":`...)
+			b = strconv.AppendUint(b, ch.SubscriberCount, 10)
+			chWrote = true
+		}
+		if ch.DirectoryProjectionState != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"DirectoryProjectionState":`...)
+			b = strconv.AppendUint(b, uint64(ch.DirectoryProjectionState), 10)
+			chWrote = true
+		}
+		if ch.DirectoryProjectionGeneration != 0 {
+			if chWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"DirectoryProjectionGeneration":`...)
+			b = strconv.AppendUint(b, ch.DirectoryProjectionGeneration, 10)
+		}
+		b = append(b, '}')
+		wrote = true
+	}
+	if f.UserPolicy != (metadb.SendBanResult{}) {
+		if wrote {
+			b = append(b, ',')
+		}
+		up := &f.UserPolicy
+		b = append(b, `"UserPolicy":{`...)
+		upWrote := false
+		if up.Status != "" {
+			b = append(b, `"status":`...)
+			b = appendJSONStringHTMLSafe(b, up.Status)
+			upWrote = true
+		}
+		if up.SendBan != 0 {
+			if upWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"send_ban":`...)
+			b = strconv.AppendInt(b, up.SendBan, 10)
+			upWrote = true
+		}
+		if up.Version != 0 {
+			if upWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"send_ban_version":`...)
+			b = strconv.AppendUint(b, up.Version, 10)
+			upWrote = true
+		}
+		if up.Previous != nil {
+			if upWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"previous_policy":{`...)
+			prevWrote := false
+			if up.Previous.SendBan != 0 {
+				b = append(b, `"send_ban":`...)
+				b = strconv.AppendInt(b, up.Previous.SendBan, 10)
+				prevWrote = true
+			}
+			if up.Previous.Version != 0 {
+				if prevWrote {
+					b = append(b, ',')
+				}
+				b = append(b, `"send_ban_version":`...)
+				b = strconv.AppendUint(b, up.Previous.Version, 10)
+			}
+			b = append(b, '}')
+		}
+		b = append(b, '}')
+		wrote = true
+	}
 	if f.AgentMember != (metadb.AgentGroupMember{}) {
+		if wrote {
+			b = append(b, ',')
+		}
 		am := &f.AgentMember
-		b = append(b, `,"AgentMember":{"channel_id":`...)
-		b = appendJSONStringHTMLSafe(b, am.ChannelID)
-		b = append(b, `,"channel_type":`...)
-		b = strconv.AppendInt(b, am.ChannelType, 10)
-		b = append(b, `,"uid":`...)
-		b = appendJSONStringHTMLSafe(b, am.UID)
-		b = append(b, `,"actor_kind":`...)
-		b = strconv.AppendUint(b, uint64(am.ActorKind), 10)
-		b = append(b, `,"wake_mode":`...)
-		b = strconv.AppendUint(b, uint64(am.WakeMode), 10)
-		b = append(b, `,"read_only":`...)
-		b = strconv.AppendBool(b, am.ReadOnly)
-		b = append(b, `,"attr_version":`...)
-		b = strconv.AppendUint(b, am.AttrVersion, 10)
-		b = append(b, `,"updated_at":`...)
-		b = strconv.AppendInt(b, am.UpdatedAt, 10)
+		b = append(b, `"AgentMember":{`...)
+		amWrote := false
+		if am.ChannelID != "" {
+			b = append(b, `"channel_id":`...)
+			b = appendJSONStringHTMLSafe(b, am.ChannelID)
+			amWrote = true
+		}
+		if am.ChannelType != 0 {
+			if amWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"channel_type":`...)
+			b = strconv.AppendInt(b, am.ChannelType, 10)
+			amWrote = true
+		}
+		if am.UID != "" {
+			if amWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"uid":`...)
+			b = appendJSONStringHTMLSafe(b, am.UID)
+			amWrote = true
+		}
+		if am.ActorKind != 0 {
+			if amWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"actor_kind":`...)
+			b = strconv.AppendUint(b, uint64(am.ActorKind), 10)
+			amWrote = true
+		}
+		if am.WakeMode != 0 {
+			if amWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"wake_mode":`...)
+			b = strconv.AppendUint(b, uint64(am.WakeMode), 10)
+			amWrote = true
+		}
+		if am.ReadOnly {
+			if amWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"read_only":true`...)
+			amWrote = true
+		}
+		if am.AttrVersion != 0 {
+			if amWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"attr_version":`...)
+			b = strconv.AppendUint(b, am.AttrVersion, 10)
+			amWrote = true
+		}
+		if am.UpdatedAt != 0 {
+			if amWrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"updated_at":`...)
+			b = strconv.AppendInt(b, am.UpdatedAt, 10)
+		}
 		b = append(b, '}')
+		wrote = true
 	}
-	b = append(b, `,"Found":`...)
-	b = strconv.AppendBool(b, f.Found)
-	b = append(b, `,"Value":`...)
-	b = strconv.AppendBool(b, f.Value)
+	if f.Found {
+		if wrote {
+			b = append(b, ',')
+		}
+		b = append(b, `"Found":true`...)
+		wrote = true
+	}
+	if f.Value {
+		if wrote {
+			b = append(b, ',')
+		}
+		b = append(b, `"Value":true`...)
+	}
 	return append(b, '}')
 }
 
@@ -1543,7 +1756,7 @@ func (d *spJSONDecoder) readReplyGroups(groups *[]sendPermissionGroupReply, allR
 		*groups = (*groups)[:0]
 	}
 	if cap(*allResults) == 0 {
-		est := len(d.raw) / 320
+		est := len(d.raw) / 64
 		if est < 4 {
 			est = 4
 		}

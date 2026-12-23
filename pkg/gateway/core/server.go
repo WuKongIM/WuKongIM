@@ -1188,14 +1188,28 @@ func (s *Server) encodeAndWrite(state *sessionState, f frame.Frame, meta session
 						return ownedObserved.WriteOwnedObserved(encoded, pw.frameType, releaser, pw.cb)
 					}
 				}
-			} else if ownedWriter, ok := state.conn.(transport.OwnedWriter); ok {
-				if ownedEncoder, ok := state.listener.adapter.(ownedFrameEncoder); ok {
-					encoded, releaser, err := ownedEncoder.EncodeOwned(state.session, f, meta)
-					if err != nil {
-						return err
+			} else {
+				if f != nil && f.GetFrameType() == frame.RECV {
+					if deferrableWriter, ok := state.conn.(transport.DeferrableOwnedWriter); ok {
+						if ownedEncoder, ok := state.listener.adapter.(ownedFrameEncoder); ok {
+							encoded, releaser, err := ownedEncoder.EncodeOwned(state.session, f, meta)
+							if err != nil {
+								return err
+							}
+							s.observeFrameOut(state, f, len(encoded))
+							return deferrableWriter.WriteOwnedDeferrable(encoded, releaser)
+						}
 					}
-					s.observeFrameOut(state, f, len(encoded))
-					return ownedWriter.WriteOwned(encoded, releaser)
+				}
+				if ownedWriter, ok := state.conn.(transport.OwnedWriter); ok {
+					if ownedEncoder, ok := state.listener.adapter.(ownedFrameEncoder); ok {
+						encoded, releaser, err := ownedEncoder.EncodeOwned(state.session, f, meta)
+						if err != nil {
+							return err
+						}
+						s.observeFrameOut(state, f, len(encoded))
+						return ownedWriter.WriteOwned(encoded, releaser)
+					}
 				}
 			}
 		}
