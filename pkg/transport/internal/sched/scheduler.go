@@ -66,6 +66,9 @@ type TypedScheduler[T any] struct {
 	cond *sync.Cond
 	// urgentReady interrupts optional coalescing when control or Raft work arrives.
 	urgentReady chan struct{}
+	// burstReady wakes adaptive burst coalescing early once burstFlushItems are queued.
+	burstReady      chan struct{}
+	burstFlushItems int
 
 	maxItems       int
 	maxBytes       int64
@@ -108,6 +111,7 @@ func NewTyped[T any](cfg Config) *TypedScheduler[T] {
 
 	s := &TypedScheduler[T]{
 		urgentReady:    make(chan struct{}, 1),
+		burstReady:     make(chan struct{}, 1),
 		maxItems:       cfg.MaxItems,
 		maxBytes:       cfg.MaxBytes,
 		maxBatchFrames: maxBatchFrames,
@@ -224,6 +228,12 @@ func (s *TypedScheduler[T]) Enqueue(ctx context.Context, item TypedItem[T]) erro
 				default:
 				}
 			}
+			if s.burstFlushItems > 0 && s.queuedItems >= s.burstFlushItems {
+				select {
+				case s.burstReady <- struct{}{}:
+				default:
+				}
+			}
 			s.mu.Unlock()
 			if observe {
 				s.observeEnqueue("ok", item, snapshot, laneSnapshot)
@@ -246,15 +256,38 @@ func (s *TypedScheduler[T]) Enqueue(ctx context.Context, item TypedItem[T]) erro
 // UrgentReady wakes an optional writer delay; a stale signal may only shorten it.
 func (s *TypedScheduler[T]) UrgentReady() <-chan struct{} { return s.urgentReady }
 
+// SetBurstNotifyThreshold configures the queued-item threshold that wakes
+// BurstReady during adaptive burst coalescing; non-positive values disable it.
+func (s *TypedScheduler[T]) SetBurstNotifyThreshold(items int) {
+	s.mu.Lock()
+	s.burstFlushItems = items
+	s.mu.Unlock()
+}
+
+// BurstReady wakes an adaptive burst coalescing wait once enough queued items
+// have accumulated to flush immediately.
+func (s *TypedScheduler[T]) BurstReady() <-chan struct{} { return s.burstReady }
+
+func (s *TypedScheduler[T]) drainBurstReadyIfEmptyLocked() {
+	if s.queuedItems == 0 {
+		select {
+		case <-s.burstReady:
+		default:
+		}
+	}
+}
+
 // NextBatch returns the next weighted batch without blocking.
 func (s *TypedScheduler[T]) NextBatch() []TypedItem[T] {
 	s.mu.Lock()
 
 	if s.queuedItems == 0 {
+		s.drainBurstReadyIfEmptyLocked()
 		s.mu.Unlock()
 		return nil
 	}
 	batch, observation := s.nextBatchLocked(nil, s.observer != nil)
+	s.drainBurstReadyIfEmptyLocked()
 	s.mu.Unlock()
 	s.observeBatch(batch, observation)
 	return batch
@@ -265,10 +298,12 @@ func (s *TypedScheduler[T]) NextBatchInto(dst []TypedItem[T]) []TypedItem[T] {
 	s.mu.Lock()
 
 	if s.queuedItems == 0 {
+		s.drainBurstReadyIfEmptyLocked()
 		s.mu.Unlock()
 		return dst[:0]
 	}
 	batch, observation := s.nextBatchLocked(dst, s.observer != nil)
+	s.drainBurstReadyIfEmptyLocked()
 	s.mu.Unlock()
 	s.observeBatch(batch, observation)
 	return batch
@@ -288,6 +323,7 @@ func (s *TypedScheduler[T]) WaitBatch() ([]TypedItem[T], error) {
 		return nil, s.stopErr
 	}
 	batch, observation := s.nextBatchLocked(nil, s.observer != nil)
+	s.drainBurstReadyIfEmptyLocked()
 	s.mu.Unlock()
 	s.observeBatch(batch, observation)
 	return batch, nil
@@ -320,6 +356,7 @@ func (s *TypedScheduler[T]) WaitBatchIntoStatus(dst []TypedItem[T]) ([]TypedItem
 	}
 	batch, observation := s.nextBatchLocked(dst, s.observer != nil)
 	hasMore := s.queuedItems > 0
+	s.drainBurstReadyIfEmptyLocked()
 	s.mu.Unlock()
 	s.observeBatch(batch, observation)
 	return batch, hasMore, nil

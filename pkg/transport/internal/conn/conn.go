@@ -20,10 +20,24 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/transport/wire"
 )
 
+const (
+	// adaptiveWriteBurstIdleWindow retains adaptive burst micro-coalescing after
+	// a multi-frame batch while sustained traffic continues, then exits back to
+	// the 0us immediate path once traffic goes quiet.
+	adaptiveWriteBurstIdleWindow = 5 * time.Millisecond
+	// adaptiveWriteBurstFlushFrames triggers an immediate flush once this many
+	// frames (including the initial dequeued frame) are ready during a burst wait.
+	adaptiveWriteBurstFlushFrames = 8
+	// adaptiveWriteBurstMaxQuietStreak exits adaptive burst mode after this many
+	// consecutive single-frame waits fail to coalesce a sibling frame.
+	adaptiveWriteBurstMaxQuietStreak = 2
+)
+
 var (
 	// writeFramesInto is an optional test hook overriding wire.WriteFramesWithScratch.
-	writeFramesInto   func(io.Writer, *net.Buffers, []wire.Frame, int) error
-	waitForWriteBatch = waitForBatch
+	writeFramesInto func(io.Writer, *net.Buffers, []wire.Frame, int) error
+	// waitForWriteBatch is an optional test hook overriding Conn.waitForWriteBatchPooled.
+	waitForWriteBatch func(context.Context, <-chan struct{}, time.Duration)
 )
 
 // Config configures a single connection actor.
@@ -141,6 +155,11 @@ type Conn struct {
 	readHeader    [wire.HeaderSize]byte
 	writeHeaders  [][wire.HeaderSize]byte
 	writeFlatBuf  []byte
+	// Write-loop exclusive state for zero-alloc adaptive burst micro-coalescing.
+	writeBatchTimer       *time.Timer
+	writeBurstWarm        bool
+	writeBurstQuietStreak uint8
+	writeBurstExpireAt    time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -161,7 +180,7 @@ func New(raw net.Conn, cfg Config, dispatch Dispatch) *Conn {
 	if cfg.SourceID == 0 {
 		cfg.SourceID = nextSourceID.Add(1)
 	}
-	return &Conn{
+	c := &Conn{
 		raw:      raw,
 		cfg:      cfg,
 		dispatch: dispatch,
@@ -180,6 +199,10 @@ func New(raw net.Conn, cfg Config, dispatch Dispatch) *Conn {
 		readDone:    make(chan struct{}),
 		writeDone:   make(chan struct{}),
 	}
+	if cfg.Limits.WriteBatchMaxWait == 0 && cfg.Limits.AdaptiveWriteBurstMaxWait > 0 {
+		c.scheduler.SetBurstNotifyThreshold(adaptiveWriteBurstFlushFrames - 1)
+	}
+	return c
 }
 
 // Start launches the single read and write loops. Repeated calls are ignored.
@@ -486,7 +509,13 @@ func (c *Conn) readLoop() {
 }
 
 func (c *Conn) writeLoop() {
-	defer close(c.writeDone)
+	defer func() {
+		if c.writeBatchTimer != nil {
+			c.writeBatchTimer.Stop()
+			c.writeBatchTimer = nil
+		}
+		close(c.writeDone)
+	}()
 	var (
 		batch     []sched.TypedItem[Outbound]
 		available []sched.TypedItem[Outbound]
@@ -503,9 +532,12 @@ func (c *Conn) writeLoop() {
 		if err != nil {
 			return
 		}
-		if hasMore || c.shouldWaitForWriteBatch(batch) {
-			batch, available = c.collectAvailableWriteItems(batch, available)
+		waitDelay, adaptive := c.writeBatchWaitDelay(batch)
+		waitedAdaptive := false
+		if hasMore || waitDelay > 0 {
+			batch, available, waitedAdaptive = c.collectAvailableWriteItemsWithDelay(batch, available, waitDelay, adaptive)
 		}
+		c.recordWriteBatchOutcome(len(batch), waitedAdaptive)
 		var werr error
 		outbounds, frames, werr = c.writeOutboundBatch(batch, outbounds, frames, &buffers)
 		clear(batch)
@@ -521,19 +553,52 @@ func (c *Conn) writeLoop() {
 }
 
 func (c *Conn) collectAvailableWriteItems(batch, scratch []sched.TypedItem[Outbound]) ([]sched.TypedItem[Outbound], []sched.TypedItem[Outbound]) {
+	waitDelay, adaptive := c.writeBatchWaitDelay(batch)
+	outBatch, outScratch, _ := c.collectAvailableWriteItemsWithDelay(batch, scratch, waitDelay, adaptive)
+	return outBatch, outScratch
+}
+
+func (c *Conn) collectAvailableWriteItemsWithDelay(batch, scratch []sched.TypedItem[Outbound], waitDelay time.Duration, adaptive bool) ([]sched.TypedItem[Outbound], []sched.TypedItem[Outbound], bool) {
 	if len(batch) >= c.cfg.Limits.MaxBatchFrames {
-		return batch, scratch[:0]
+		return batch, scratch[:0], false
 	}
 	scratch = c.scheduler.NextBatchInto(scratch)
 	if len(scratch) > 0 {
-		return append(batch, scratch...), scratch
+		return append(batch, scratch...), scratch, false
 	}
-	if !c.shouldWaitForWriteBatch(batch) {
-		return batch, scratch
+	if waitDelay <= 0 {
+		return batch, scratch, false
 	}
-	waitForWriteBatch(c.ctx, c.scheduler.UrgentReady(), c.cfg.Limits.WriteBatchMaxWait)
+	if waitForWriteBatch != nil {
+		waitForWriteBatch(c.ctx, c.scheduler.UrgentReady(), waitDelay)
+	} else {
+		c.waitForWriteBatchPooled(waitDelay, adaptive)
+	}
 	scratch = c.scheduler.NextBatchInto(scratch)
-	return append(batch, scratch...), scratch
+	return append(batch, scratch...), scratch, adaptive
+}
+
+// waitForWriteBatchPooled waits up to delay using a Conn-owned reusable
+// time.Timer (0 allocs/op after initial arm) while waking immediately on
+// shutdown, urgent Raft/control work, or (in adaptive burst mode) reaching the
+// early burst flush threshold.
+func (c *Conn) waitForWriteBatchPooled(delay time.Duration, allowBurstWake bool) {
+	if c.writeBatchTimer == nil {
+		c.writeBatchTimer = time.NewTimer(delay)
+	} else {
+		c.writeBatchTimer.Reset(delay)
+	}
+	var burstCh <-chan struct{}
+	if allowBurstWake {
+		burstCh = c.scheduler.BurstReady()
+	}
+	select {
+	case <-c.ctx.Done():
+	case <-c.scheduler.UrgentReady():
+	case <-burstCh:
+	case <-c.writeBatchTimer.C:
+	}
+	c.writeBatchTimer.Stop()
 }
 
 // waitForBatch never delays urgent traffic or connection shutdown for coalescing.
@@ -547,16 +612,55 @@ func waitForBatch(ctx context.Context, urgent <-chan struct{}, delay time.Durati
 	}
 }
 
-func (c *Conn) shouldWaitForWriteBatch(batch []sched.TypedItem[Outbound]) bool {
-	if c == nil || c.cfg.Limits.WriteBatchMaxWait <= 0 || len(batch) != 1 {
-		return false
+func (c *Conn) writeBatchWaitDelay(batch []sched.TypedItem[Outbound]) (time.Duration, bool) {
+	if c == nil || len(batch) != 1 {
+		return 0, false
 	}
 	switch batch[0].Priority {
 	case core.PriorityRPC, core.PriorityBulk:
-		return true
 	default:
-		return false
+		return 0, false
 	}
+	if c.cfg.Limits.WriteBatchMaxWait > 0 {
+		return c.cfg.Limits.WriteBatchMaxWait, false
+	}
+	if c.cfg.Limits.AdaptiveWriteBurstMaxWait > 0 && c.writeBurstWarm {
+		if !time.Now().Before(c.writeBurstExpireAt) {
+			c.writeBurstWarm = false
+			c.writeBurstQuietStreak = 0
+			c.writeBurstExpireAt = time.Time{}
+			return 0, false
+		}
+		return c.cfg.Limits.AdaptiveWriteBurstMaxWait, true
+	}
+	return 0, false
+}
+
+func (c *Conn) recordWriteBatchOutcome(batchFrames int, waitedAdaptive bool) {
+	if c == nil || c.cfg.Limits.WriteBatchMaxWait > 0 || c.cfg.Limits.AdaptiveWriteBurstMaxWait <= 0 {
+		return
+	}
+	if batchFrames >= 2 {
+		c.writeBurstWarm = true
+		c.writeBurstQuietStreak = 0
+		c.writeBurstExpireAt = time.Now().Add(adaptiveWriteBurstIdleWindow)
+		return
+	}
+	if waitedAdaptive {
+		c.writeBurstQuietStreak++
+		if c.writeBurstQuietStreak >= adaptiveWriteBurstMaxQuietStreak {
+			c.writeBurstWarm = false
+			c.writeBurstQuietStreak = 0
+			c.writeBurstExpireAt = time.Time{}
+		} else {
+			c.writeBurstExpireAt = time.Now().Add(adaptiveWriteBurstIdleWindow)
+		}
+	}
+}
+
+func (c *Conn) shouldWaitForWriteBatch(batch []sched.TypedItem[Outbound]) bool {
+	delay, _ := c.writeBatchWaitDelay(batch)
+	return delay > 0
 }
 
 func (c *Conn) writeOutbound(outbound Outbound) error {

@@ -25,6 +25,10 @@ const (
 	// it with 0ms delay.
 	defaultReadBarrierWaveWindow  = 4 * time.Millisecond
 	readBarrierWaveFlushThreshold = 64
+	// readWaveIdleGraceMultiplier keeps sustained phase-locked wave coalescing
+	// active across upstream cohort windows (e.g., 5ms sendPermissionCohortWindow)
+	// before expiring back to the 0ms idle fast path.
+	readWaveIdleGraceMultiplier = 3
 )
 
 var readBarrierBatchBucketCaps = [3]int{4, 16, 64}
@@ -1092,7 +1096,31 @@ func (r *Runtime) shouldParkIntoReadWave(now time.Time) bool {
 	if r.readWaveArmed && !r.readWaveFlushEarly && now.Before(r.readWaveDeadline) {
 		return true
 	}
-	return r.readWaveLastCoalesced && now.Before(r.readWaveNextEligibleAt)
+	return r.isReadWavePhaseLockedLocked(now)
+}
+
+func (r *Runtime) isReadWavePhaseLockedLocked(now time.Time) bool {
+	if !r.readWaveLastCoalesced {
+		return false
+	}
+	return now.Before(r.readWaveIdleExpireAt) || now.Before(r.readWaveNextEligibleAt)
+}
+
+// nextReadWaveDeadlineLocked computes the next synchronized wave deadline under
+// r.readWaveMu. When re-arming close to readWaveNextEligibleAt, it enforces a
+// half-window minimum collection floor so late arrivals do not arm a sub-ms
+// stub wave that flushes solo and breaks phase-locking.
+func (r *Runtime) nextReadWaveDeadlineLocked(now time.Time) time.Time {
+	deadline := now.Add(r.readWaveWindow)
+	if r.readWaveLastCoalesced && now.Before(r.readWaveNextEligibleAt) && r.readWaveNextEligibleAt.Before(deadline) {
+		minDeadline := now.Add(r.readWaveWindow / 2)
+		if r.readWaveNextEligibleAt.After(minDeadline) {
+			deadline = r.readWaveNextEligibleAt
+		} else {
+			deadline = minDeadline
+		}
+	}
+	return deadline
 }
 
 // registerReadWaveSlot records g on the Runtime's synchronized wave list and
@@ -1117,12 +1145,8 @@ func (r *Runtime) registerReadWaveSlot(g *slot, now time.Time, waveLen int) {
 			r.readWaveSlots = append(r.readWaveSlots, g)
 		}
 		if !r.readWaveArmed {
-			deadline := now.Add(r.readWaveWindow)
-			if r.readWaveLastCoalesced && now.Before(r.readWaveNextEligibleAt) && r.readWaveNextEligibleAt.Before(deadline) {
-				deadline = r.readWaveNextEligibleAt
-			}
 			r.readWaveArmed = true
-			r.readWaveDeadline = deadline
+			r.readWaveDeadline = r.nextReadWaveDeadlineLocked(now)
 			wake = true
 		}
 		if waveLen >= readBarrierWaveFlushThreshold && !r.readWaveFlushEarly {
@@ -1157,9 +1181,9 @@ func (r *Runtime) shouldHoldReadWave(g *slot, waveLen int, parkedSince time.Time
 			if !r.readWaveFlushEarly && now.Before(r.readWaveDeadline) {
 				held = true
 			}
-		} else if r.readWaveLastCoalesced && now.Before(r.readWaveNextEligibleAt) {
+		} else if r.isReadWavePhaseLockedLocked(now) {
 			r.readWaveArmed = true
-			r.readWaveDeadline = r.readWaveNextEligibleAt
+			r.readWaveDeadline = r.nextReadWaveDeadlineLocked(now)
 			wake = true
 			held = true
 		}
@@ -1229,6 +1253,7 @@ func (r *Runtime) closeReadWaves() {
 	r.readWaveFlushEarly = false
 	r.readWaveLastCoalesced = false
 	r.readWaveQuietStreak = 0
+	r.readWaveIdleExpireAt = time.Time{}
 	clear(r.readWaveSlots)
 	r.readWaveSlots = nil
 	r.readWaveMu.Unlock()
@@ -1251,11 +1276,18 @@ func (r *Runtime) recordReadWaveFlushOutcome(coalesced bool, now time.Time) {
 	} else {
 		r.readWaveLastCoalesced = false
 		r.readWaveQuietStreak = 0
+		r.readWaveIdleExpireAt = time.Time{}
 	}
 	if r.readWaveWindow > 0 && !now.IsZero() {
 		nextEligible := now.Add(r.readWaveWindow)
 		if nextEligible.After(r.readWaveNextEligibleAt) {
 			r.readWaveNextEligibleAt = nextEligible
+		}
+		if r.readWaveLastCoalesced {
+			idleExpire := now.Add(readWaveIdleGraceMultiplier * r.readWaveWindow)
+			if idleExpire.After(r.readWaveIdleExpireAt) {
+				r.readWaveIdleExpireAt = idleExpire
+			}
 		}
 	}
 	r.readWaveMu.Unlock()
@@ -1328,6 +1360,12 @@ func (r *Runtime) flushScheduledReadWavesLocked() {
 	r.readWaveFlushEarly = false
 	r.readWaveLastFlushAt = now
 	r.readWaveNextEligibleAt = now.Add(r.readWaveWindow)
+	if r.readWaveLastCoalesced {
+		idleExpire := now.Add(readWaveIdleGraceMultiplier * r.readWaveWindow)
+		if idleExpire.After(r.readWaveIdleExpireAt) {
+			r.readWaveIdleExpireAt = idleExpire
+		}
+	}
 	r.readWaveMu.Unlock()
 
 	if len(slots) == 0 {

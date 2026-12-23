@@ -162,6 +162,12 @@ type Limits struct {
 	MaxBatchFrames int
 	// WriteBatchMaxWait is the bounded coalescing delay for isolated RPC or bulk frames; zero disables it.
 	WriteBatchMaxWait time.Duration
+	// AdaptiveWriteBurstMaxWait is the bounded micro-coalescing delay applied to
+	// isolated RPC or bulk frames only while sustained multi-frame concurrency is
+	// active on the connection (and ignored when WriteBatchMaxWait > 0). Idle,
+	// single-shot, sequential single-caller, Raft, and control traffic incur zero
+	// wait; zero disables adaptive burst coalescing.
+	AdaptiveWriteBurstMaxWait time.Duration
 	// DialFailureCooldown is the peer reconnect backoff after a dial failure; zero disables cooldown.
 	DialFailureCooldown time.Duration
 	// WriteTimeout bounds individual connection writes; zero disables the write deadline.
@@ -187,7 +193,7 @@ func (l Limits) Validate() error {
 	if l.MaxBatchFrames <= 0 {
 		return fmt.Errorf("%w: MaxBatchFrames must be positive", ErrInvalidConfig)
 	}
-	if l.WriteBatchMaxWait < 0 || l.DialFailureCooldown < 0 || l.WriteTimeout < 0 || l.ReadIdleTimeout < 0 {
+	if l.WriteBatchMaxWait < 0 || l.AdaptiveWriteBurstMaxWait < 0 || l.DialFailureCooldown < 0 || l.WriteTimeout < 0 || l.ReadIdleTimeout < 0 {
 		return fmt.Errorf("%w: timeouts must be non-negative", ErrInvalidConfig)
 	}
 	return nil
