@@ -337,7 +337,7 @@ func serviceShardKey(serviceID uint8) uint64 {
 		RPCSlotStatus, RPCNodeLifecycle:
 		return 2
 	case RPCChannelAppend, RPCChannelAppendBatch,
-		RPCChannelAuthoritySend, RPCChannelQuorumExchange,
+		RPCChannelAuthoritySend, RPCChannelQuorumExchange, RPCChannelQuorumExchangeCompact,
 		RPCDeliveryPush, RPCDeliveryPushBatch, RPCPresenceAuthority, RPCPresenceOwner,
 		RPCNodeSendPermissions, RPCSlotPermissionMetadataBatch,
 		RPCSlotChannelMetadata, RPCSlotRuntimeMetadata,
@@ -441,7 +441,7 @@ func (s *TransportServer) serviceOptions(serviceID uint8) transport.ServiceOptio
 	// retirement on any Done() observation, panic, or cancellation race).
 	switch serviceID {
 	case MsgSlotRaft, MsgSlotRaftBatch, RPCControlRaft,
-		RPCChannelAuthoritySend, RPCChannelQuorumExchange,
+		RPCChannelAuthoritySend, RPCChannelQuorumExchange, RPCChannelQuorumExchangeCompact,
 		RPCNodeSendPermissions, RPCNodeMessageUpdates, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotChannelMetadata, RPCSlotRuntimeMetadata, RPCSlotStatus,
 		RPCPresenceAuthority, RPCDeliveryPush, RPCDeliveryPushBatch,
 		RPCChannelLastVisible, RPCChannelConversationHeads, RPCChannelCommittedReads:
@@ -461,7 +461,7 @@ func isOrderedRaftService(serviceID uint8) bool {
 
 func isForegroundChannelMutationService(serviceID uint8) bool {
 	switch serviceID {
-	case RPCChannelAppend, RPCChannelAppendBatch, RPCChannelAuthoritySend, RPCMessageEventAppend, RPCChannelQuorumExchange, RPCChannelMQTTSource, RPCChannelMQTTReplay, RPCChannelMQTTCopy, RPCChannelMQTTAnchor, RPCChannelMQTTPlan, RPCChannelMQTTRepair, RPCChannelMQTTRecovery, RPCChannelMQTTRetirement, RPCChannelMQTTRetirementSelection, RPCChannelMQTTConsumerRead, RPCChannelWillReceipt, RPCChannelMQTTOriginals:
+	case RPCChannelAppend, RPCChannelAppendBatch, RPCChannelAuthoritySend, RPCMessageEventAppend, RPCChannelQuorumExchange, RPCChannelQuorumExchangeCompact, RPCChannelMQTTSource, RPCChannelMQTTReplay, RPCChannelMQTTCopy, RPCChannelMQTTAnchor, RPCChannelMQTTPlan, RPCChannelMQTTRepair, RPCChannelMQTTRecovery, RPCChannelMQTTRetirement, RPCChannelMQTTRetirementSelection, RPCChannelMQTTConsumerRead, RPCChannelWillReceipt, RPCChannelMQTTOriginals:
 		return true
 	default:
 		return false
