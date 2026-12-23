@@ -178,6 +178,11 @@ type Node struct {
 	defaultPreferredLeaderReconciler bool
 	// defaultSlotRuntime owns the Node-created Slot Multi-Raft runtime.
 	defaultSlotRuntime *multiraft.Runtime
+	// readBarrierDeadlines pools per-call ReadSlotBarrier/ReadSlotBarriersInto
+	// deadline contexts and timers so local Slot barriers bound execution to
+	// readSlotBarrierTimeout without calling parent.Done() or breaking caller
+	// context recycling.
+	readBarrierDeadlines readBarrierDeadlinePool
 	// slotRaftDiagnostics performs context-bounded, owner-loop fresh Slot status reads.
 	slotRaftDiagnostics slotRaftDiagnosticReader
 	// defaultSlotRaftDB owns the Node-created Slot Raft log store.
