@@ -13,25 +13,49 @@ import (
 )
 
 type quorumRoundTripStub struct {
-	handler clusternet.Handler
+	handler  clusternet.Handler
+	handlers map[uint8]clusternet.Handler
 }
 
-func (s *quorumRoundTripStub) Register(_ uint8, handler clusternet.Handler) {
+func (s *quorumRoundTripStub) Register(serviceID uint8, handler clusternet.Handler) {
+	if s.handlers == nil {
+		s.handlers = make(map[uint8]clusternet.Handler, 2)
+	}
 	s.handler = handler
+	s.handlers[serviceID] = handler
 }
 
-func (s *quorumRoundTripStub) Call(ctx context.Context, _ uint64, _ uint8, payload []byte) ([]byte, error) {
-	return s.handler.HandleRPC(ctx, payload)
+func (s *quorumRoundTripStub) handlerFor(serviceID uint8) (clusternet.Handler, error) {
+	if h := s.handlers[serviceID]; h != nil {
+		return h, nil
+	}
+	return nil, clusternet.ErrServiceNotFound
 }
 
-func (s *quorumRoundTripStub) CallOwned(ctx context.Context, _ uint64, _ uint8, payload transport.OwnedBuffer) ([]byte, error) {
+func (s *quorumRoundTripStub) Call(ctx context.Context, _ uint64, serviceID uint8, payload []byte) ([]byte, error) {
+	h, err := s.handlerFor(serviceID)
+	if err != nil {
+		return nil, err
+	}
+	return h.HandleRPC(ctx, payload)
+}
+
+func (s *quorumRoundTripStub) CallOwned(ctx context.Context, _ uint64, serviceID uint8, payload transport.OwnedBuffer) ([]byte, error) {
 	defer payload.Release()
-	return s.handler.HandleRPC(ctx, payload.Bytes())
+	h, err := s.handlerFor(serviceID)
+	if err != nil {
+		return nil, err
+	}
+	return h.HandleRPC(ctx, payload.Bytes())
 }
 
-func (s *quorumRoundTripStub) CallOwnedResponse(ctx context.Context, _ uint64, _ uint8, payload transport.OwnedBuffer) (transport.OwnedBuffer, error) {
+func (s *quorumRoundTripStub) CallOwnedResponse(ctx context.Context, _ uint64, serviceID uint8, payload transport.OwnedBuffer) (transport.OwnedBuffer, error) {
 	defer payload.Release()
-	if owned, ok := s.handler.(clusternet.OwnedResponseHandler); ok {
+	h, err := s.handlerFor(serviceID)
+	if err != nil {
+		return transport.OwnedBuffer{}, err
+	}
+	if owned, ok := h.(clusternet.OwnedResponseHandler); ok {
 		enc, raw, err := owned.HandleOwnedRPC(ctx, payload.Bytes())
 		if err != nil {
 			return transport.OwnedBuffer{}, err
@@ -41,7 +65,7 @@ func (s *quorumRoundTripStub) CallOwnedResponse(ctx context.Context, _ uint64, _
 		}
 		return transport.NewOwnedBuffer(raw, nil), nil
 	}
-	resp, err := s.handler.HandleRPC(ctx, payload.Bytes())
+	resp, err := h.HandleRPC(ctx, payload.Bytes())
 	if err != nil {
 		return transport.OwnedBuffer{}, err
 	}
@@ -49,14 +73,18 @@ func (s *quorumRoundTripStub) CallOwnedResponse(ctx context.Context, _ uint64, _
 }
 
 type plainQuorumCaller struct {
-	handler clusternet.Handler
-	reqs    [][]byte
+	handlers map[uint8]clusternet.Handler
+	reqs     [][]byte
 }
 
-func (c *plainQuorumCaller) Call(ctx context.Context, _ uint64, _ uint8, payload []byte) ([]byte, error) {
+func (c *plainQuorumCaller) Call(ctx context.Context, _ uint64, serviceID uint8, payload []byte) ([]byte, error) {
 	// Intentionally retain payload slice to verify pooled request buffers are detached for plain Caller.
 	c.reqs = append(c.reqs, payload)
-	return c.handler.HandleRPC(ctx, payload)
+	h := c.handlers[serviceID]
+	if h == nil {
+		return nil, clusternet.ErrServiceNotFound
+	}
+	return h.HandleRPC(ctx, payload)
 }
 
 type echoQuorumExchangeServer struct{}
@@ -165,7 +193,7 @@ func TestQuorumPeerLinkOwnedAndPlainFallbackContracts(t *testing.T) {
 	ownedLink, err := NewQuorumPeerLink(1, stub)
 	require.NoError(t, err)
 
-	plainCaller := &plainQuorumCaller{handler: stub.handler}
+	plainCaller := &plainQuorumCaller{handlers: stub.handlers}
 	plainLink, err := NewQuorumPeerLink(1, plainCaller)
 	require.NoError(t, err)
 

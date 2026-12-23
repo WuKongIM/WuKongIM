@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/channel/replication"
@@ -34,6 +36,11 @@ const (
 	maxPooledQuorumExchangeCap        = replication.MaxExchangeBatchItems
 	maxPooledQuorumExchangeRecordsCap = 1024
 	maxPooledQuorumExchangeFree       = 64
+
+	// defaultQuorumCompactRetryInterval bounds how long a peer that returned
+	// ErrServiceNotFound on RPCChannelQuorumExchangeCompact falls back directly
+	// to legacy RPCChannelQuorumExchange before re-probing after rolling upgrade.
+	defaultQuorumCompactRetryInterval = 30 * time.Second
 )
 
 type quorumExchangeHandlerScratch struct {
@@ -103,8 +110,14 @@ func (p *quorumExchangeScratchPool) release(s *quorumExchangeHandlerScratch) {
 
 // QuorumPeerLink carries the data-bearing quorum protocol over cluster RPC.
 type QuorumPeerLink struct {
-	local  ch.NodeID
-	caller clusternet.Caller
+	local                ch.NodeID
+	caller               clusternet.Caller
+	compactRetryInterval time.Duration
+	// hasUnsupported gates the zero-lock steady-state fast path when every peer
+	// supports RPCChannelQuorumExchangeCompact (116).
+	hasUnsupported     atomic.Bool
+	peerMu             sync.RWMutex
+	compactUnsupported map[ch.NodeID]int64
 }
 
 // NewQuorumPeerLink creates one node-owned quorum peer transport.
@@ -112,7 +125,63 @@ func NewQuorumPeerLink(local ch.NodeID, caller clusternet.Caller) (*QuorumPeerLi
 	if local == 0 || caller == nil {
 		return nil, ch.ErrInvalidConfig
 	}
-	return &QuorumPeerLink{local: local, caller: caller}, nil
+	return &QuorumPeerLink{
+		local:                local,
+		caller:               caller,
+		compactRetryInterval: defaultQuorumCompactRetryInterval,
+	}, nil
+}
+
+func (l *QuorumPeerLink) isCompactUnsupported(node ch.NodeID) bool {
+	if !l.hasUnsupported.Load() {
+		return false
+	}
+	l.peerMu.RLock()
+	until, ok := l.compactUnsupported[node]
+	l.peerMu.RUnlock()
+	if !ok {
+		return false
+	}
+	return time.Now().UnixNano() < until
+}
+
+func (l *QuorumPeerLink) markCompactUnsupported(node ch.NodeID) {
+	interval := l.compactRetryInterval
+	if interval <= 0 {
+		interval = defaultQuorumCompactRetryInterval
+	}
+	until := time.Now().Add(interval).UnixNano()
+	l.peerMu.Lock()
+	if l.compactUnsupported == nil {
+		l.compactUnsupported = make(map[ch.NodeID]int64, 4)
+	}
+	l.compactUnsupported[node] = until
+	l.hasUnsupported.Store(true)
+	l.peerMu.Unlock()
+}
+
+func (l *QuorumPeerLink) clearCompactUnsupported(node ch.NodeID) {
+	l.peerMu.Lock()
+	if len(l.compactUnsupported) > 0 {
+		delete(l.compactUnsupported, node)
+		if len(l.compactUnsupported) == 0 {
+			l.hasUnsupported.Store(false)
+		}
+	}
+	l.peerMu.Unlock()
+}
+
+func (l *QuorumPeerLink) encodeRequestBuffer(batch replication.ExchangeBatch) (wktransport.OwnedBuffer, error) {
+	var prefix [binary.MaxVarintLen64]byte
+	prefixLen := binary.PutUvarint(prefix[:], uint64(l.local))
+	rb, reqSlice := wktransport.AcquireRPCRequestBuffer(prefixLen + replication.EstimateExchangeBatchSize(batch))
+	reqSlice = append(reqSlice, prefix[:prefixLen]...)
+	frame, err := replication.AppendExchangeBatch(reqSlice, batch)
+	if err != nil {
+		rb.Release()
+		return wktransport.OwnedBuffer{}, err
+	}
+	return rb.Finalize(frame), nil
 }
 
 // Exchange sends one bounded batch and decodes its position-correlated result.
@@ -122,20 +191,35 @@ func (l *QuorumPeerLink) Exchange(ctx context.Context, node ch.NodeID, batch rep
 
 // ExchangeInto sends one bounded batch in a pooled request buffer and decodes
 // its position-correlated result from a pooled OwnedBuffer response into dst.
+// It prefers RPCChannelQuorumExchangeCompact (116) and transparently falls back
+// to legacy RPCChannelQuorumExchange (86) on clusternet.ErrServiceNotFound for
+// rolling upgrades, acquiring a fresh request buffer for the fallback call.
 func (l *QuorumPeerLink) ExchangeInto(ctx context.Context, node ch.NodeID, batch replication.ExchangeBatch, dst []replication.ExchangeItemResult) (replication.ExchangeBatchResult, error) {
 	if l == nil || ctx == nil || l.local == 0 || l.caller == nil || node == 0 || node == l.local {
 		return replication.ExchangeBatchResult{}, ch.ErrInvalidConfig
 	}
-	var prefix [binary.MaxVarintLen64]byte
-	prefixLen := binary.PutUvarint(prefix[:], uint64(l.local))
-	rb, reqSlice := wktransport.AcquireRPCRequestBuffer(prefixLen + replication.EstimateExchangeBatchSize(batch))
-	reqSlice = append(reqSlice, prefix[:prefixLen]...)
-	frame, err := replication.AppendExchangeBatch(reqSlice, batch)
+	if !l.isCompactUnsupported(node) {
+		reqBuf, err := l.encodeRequestBuffer(batch)
+		if err != nil {
+			return replication.ExchangeBatchResult{}, err
+		}
+		response, err := clusternet.CallOwnedBufferWithOwnedResponse(ctx, l.caller, uint64(node), clusternet.RPCChannelQuorumExchangeCompact, reqBuf)
+		if err == nil {
+			if l.hasUnsupported.Load() {
+				l.clearCompactUnsupported(node)
+			}
+			defer response.Release()
+			return replication.DecodeExchangeBatchResultCompactInto(response.Bytes(), dst)
+		}
+		if !errors.Is(err, clusternet.ErrServiceNotFound) {
+			return replication.ExchangeBatchResult{}, err
+		}
+		l.markCompactUnsupported(node)
+	}
+	reqBuf, err := l.encodeRequestBuffer(batch)
 	if err != nil {
-		rb.Release()
 		return replication.ExchangeBatchResult{}, err
 	}
-	reqBuf := rb.Finalize(frame)
 	response, err := clusternet.CallOwnedBufferWithOwnedResponse(ctx, l.caller, uint64(node), clusternet.RPCChannelQuorumExchange, reqBuf)
 	if err != nil {
 		return replication.ExchangeBatchResult{}, err
@@ -144,13 +228,14 @@ func (l *QuorumPeerLink) ExchangeInto(ctx context.Context, node ch.NodeID, batch
 	return replication.DecodeExchangeBatchResultInto(response.Bytes(), dst)
 }
 
-// RegisterQuorumExchangeHandlerOn registers the stable quorum exchange RPC with
-// pooled zero-copy response ownership when the registrar supports OwnedHandler.
+// RegisterQuorumExchangeHandlerOn registers both the compact quorum exchange
+// RPC (116) and the legacy quorum exchange RPC (86) with pooled zero-copy
+// response ownership when the registrar supports OwnedHandler.
 func RegisterQuorumExchangeHandlerOn(registrar HandlerRegistrar, server QuorumExchangeServer) {
 	// Handler-scoped bounded freelist survives GC cycles during active serving
 	// and is collected once the node's registrar releases the handler.
 	var scratchPool quorumExchangeScratchPool
-	handleQuorum := func(ctx context.Context, payload []byte, encodeOwned bool) (wktransport.EncodedRPCResponse, []byte, error) {
+	handleQuorum := func(ctx context.Context, payload []byte, encodeOwned bool, compactResp bool) (wktransport.EncodedRPCResponse, []byte, error) {
 		origin, size := binary.Uvarint(payload)
 		if size <= 0 || origin == 0 || size == len(payload) {
 			return wktransport.EncodedRPCResponse{}, nil, errInvalidQuorumExchangeFrame
@@ -205,9 +290,22 @@ func RegisterQuorumExchangeHandlerOn(registrar HandlerRegistrar, server QuorumEx
 			}
 		}
 		if encodeOwned {
-			est := replication.EstimateExchangeBatchResultSize(result)
+			var est int
+			if compactResp {
+				est = replication.EstimateExchangeBatchResultCompactSize(result)
+			} else {
+				est = replication.EstimateExchangeBatchResultSize(result)
+			}
 			rb, dst := wktransport.AcquireRPCResponseBuffer(est)
-			encoded, err := replication.AppendExchangeBatchResult(dst, result)
+			var (
+				encoded []byte
+				err     error
+			)
+			if compactResp {
+				encoded, err = replication.AppendExchangeBatchResultCompact(dst, result)
+			} else {
+				encoded, err = replication.AppendExchangeBatchResult(dst, result)
+			}
 			if err != nil {
 				rb.Release()
 				return wktransport.EncodedRPCResponse{}, nil, err
@@ -217,17 +315,36 @@ func RegisterQuorumExchangeHandlerOn(registrar HandlerRegistrar, server QuorumEx
 			}
 			return wktransport.EncodedRPCResponse{}, encoded, nil
 		}
-		raw, err := replication.EncodeExchangeBatchResult(result)
+		var (
+			raw []byte
+			err error
+		)
+		if compactResp {
+			raw, err = replication.EncodeExchangeBatchResultCompact(result)
+		} else {
+			raw, err = replication.EncodeExchangeBatchResult(result)
+		}
 		return wktransport.EncodedRPCResponse{}, raw, err
 	}
 
-	registrar.Register(clusternet.RPCChannelQuorumExchange, clusternet.OwnedHandler{
+	// Register compact (116) before legacy (86) so single-slot legacy test
+	// registrars retain the legacy 86 handler while full registrars serve both.
+	registrar.Register(clusternet.RPCChannelQuorumExchangeCompact, clusternet.OwnedHandler{
 		Fallback: func(ctx context.Context, payload []byte) ([]byte, error) {
-			_, raw, err := handleQuorum(ctx, payload, false)
+			_, raw, err := handleQuorum(ctx, payload, false, true)
 			return raw, err
 		},
 		Owned: func(ctx context.Context, payload []byte) (wktransport.EncodedRPCResponse, []byte, error) {
-			return handleQuorum(ctx, payload, true)
+			return handleQuorum(ctx, payload, true, true)
+		},
+	})
+	registrar.Register(clusternet.RPCChannelQuorumExchange, clusternet.OwnedHandler{
+		Fallback: func(ctx context.Context, payload []byte) ([]byte, error) {
+			_, raw, err := handleQuorum(ctx, payload, false, false)
+			return raw, err
+		},
+		Owned: func(ctx context.Context, payload []byte) (wktransport.EncodedRPCResponse, []byte, error) {
+			return handleQuorum(ctx, payload, true, false)
 		},
 	})
 }

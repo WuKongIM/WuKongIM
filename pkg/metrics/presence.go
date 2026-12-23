@@ -10,24 +10,36 @@ import (
 
 // PresenceMetrics exposes bounded authority expiry and owner touch-flush metrics.
 type PresenceMetrics struct {
-	recovery               *presenceRecoveryCollector
-	expiryTotal            *prometheus.CounterVec
-	expiryDuration         *prometheus.HistogramVec
-	expiryDueBuckets       prometheus.Gauge
-	expiryExaminedRoutes   prometheus.Gauge
-	expiredRoutes          prometheus.Gauge
-	expiryIndexRoutes      prometheus.Gauge
-	expiryIndexBuckets     prometheus.Gauge
-	touchFlushTotal        *prometheus.CounterVec
-	touchFlushDuration     *prometheus.HistogramVec
-	touchFlushRoutes       *prometheus.CounterVec
-	touchFlushChunks       prometheus.Counter
-	touchFlushTargetGroups prometheus.Counter
-	endpointLookupTotal    *prometheus.CounterVec
-	endpointLookupItems    *prometheus.CounterVec
-	endpointLookupGroups   *prometheus.CounterVec
-	endpointLookupDuration *prometheus.HistogramVec
-	endpointLookupSeries   [4][10][2]presenceEndpointLookupSeries
+	recovery                  *presenceRecoveryCollector
+	expiryTotal               *prometheus.CounterVec
+	expiryDuration            *prometheus.HistogramVec
+	expiryDueBuckets          prometheus.Gauge
+	expiryExaminedRoutes      prometheus.Gauge
+	expiredRoutes             prometheus.Gauge
+	expiryIndexRoutes         prometheus.Gauge
+	expiryIndexBuckets        prometheus.Gauge
+	touchFlushTotal           *prometheus.CounterVec
+	touchFlushDuration        *prometheus.HistogramVec
+	touchFlushRoutes          *prometheus.CounterVec
+	touchFlushChunks          prometheus.Counter
+	touchFlushTargetGroups    prometheus.Counter
+	touchFlushSeries          [5][2]presenceTouchFlushSeries
+	touchFlushRouteStagesOnce sync.Once
+	touchFlushRoutesDrained   prometheus.Counter
+	touchFlushRoutesResolved  prometheus.Counter
+	touchFlushRoutesSent      prometheus.Counter
+	touchFlushRoutesRequeued  prometheus.Counter
+	endpointLookupTotal       *prometheus.CounterVec
+	endpointLookupItems       *prometheus.CounterVec
+	endpointLookupGroups      *prometheus.CounterVec
+	endpointLookupDuration    *prometheus.HistogramVec
+	endpointLookupSeries      [4][10][2]presenceEndpointLookupSeries
+}
+
+type presenceTouchFlushSeries struct {
+	once     sync.Once
+	total    prometheus.Counter
+	duration prometheus.Observer
 }
 
 type presenceEndpointLookupSeries struct {
@@ -168,15 +180,53 @@ func (m *PresenceMetrics) ObserveTouchFlush(result string, dur time.Duration, dr
 	if m == nil {
 		return
 	}
-	budgetLabel := strconv.FormatBool(budgetReached)
-	m.touchFlushTotal.WithLabelValues(result, budgetLabel).Inc()
-	m.touchFlushDuration.WithLabelValues(result, budgetLabel).Observe(dur.Seconds())
-	m.touchFlushRoutes.WithLabelValues("drained").Add(float64(drained))
-	m.touchFlushRoutes.WithLabelValues("resolved").Add(float64(resolved))
-	m.touchFlushRoutes.WithLabelValues("sent").Add(float64(sent))
-	m.touchFlushRoutes.WithLabelValues("requeued").Add(float64(requeued))
+	m.touchFlushRouteStagesOnce.Do(func() {
+		m.touchFlushRoutesDrained = m.touchFlushRoutes.WithLabelValues("drained")
+		m.touchFlushRoutesResolved = m.touchFlushRoutes.WithLabelValues("resolved")
+		m.touchFlushRoutesSent = m.touchFlushRoutes.WithLabelValues("sent")
+		m.touchFlushRoutesRequeued = m.touchFlushRoutes.WithLabelValues("requeued")
+	})
+	if idx := presenceTouchFlushResultIndex(result); idx >= 0 {
+		budgetIndex := 0
+		if budgetReached {
+			budgetIndex = 1
+		}
+		series := &m.touchFlushSeries[idx][budgetIndex]
+		series.once.Do(func() {
+			budgetLabel := strconv.FormatBool(budgetReached)
+			series.total = m.touchFlushTotal.WithLabelValues(result, budgetLabel)
+			series.duration = m.touchFlushDuration.WithLabelValues(result, budgetLabel)
+		})
+		series.total.Inc()
+		series.duration.Observe(dur.Seconds())
+	} else {
+		budgetLabel := strconv.FormatBool(budgetReached)
+		m.touchFlushTotal.WithLabelValues(result, budgetLabel).Inc()
+		m.touchFlushDuration.WithLabelValues(result, budgetLabel).Observe(dur.Seconds())
+	}
+	m.touchFlushRoutesDrained.Add(float64(drained))
+	m.touchFlushRoutesResolved.Add(float64(resolved))
+	m.touchFlushRoutesSent.Add(float64(sent))
+	m.touchFlushRoutesRequeued.Add(float64(requeued))
 	m.touchFlushChunks.Add(float64(chunks))
 	m.touchFlushTargetGroups.Add(float64(targetGroups))
+}
+
+func presenceTouchFlushResultIndex(result string) int {
+	switch result {
+	case "ok":
+		return 0
+	case "empty":
+		return 1
+	case "error":
+		return 2
+	case "canceled":
+		return 3
+	case "partial":
+		return 4
+	default:
+		return -1
+	}
 }
 
 // ObserveEndpointLookup records one local, remote, or legacy exact-target lookup batch.

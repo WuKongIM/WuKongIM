@@ -18,6 +18,7 @@ func TestTransportServerRecycleExecContextPolicyContract(t *testing.T) {
 		RPCControlRaft,
 		RPCChannelAuthoritySend,
 		RPCChannelQuorumExchange,
+		RPCChannelQuorumExchangeCompact,
 		RPCNodeSendPermissions,
 		RPCNodeMessageUpdates,
 		RPCNodePermissionMetadataBatch,

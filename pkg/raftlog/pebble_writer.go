@@ -24,7 +24,10 @@ const (
 	writeOpMarkConfigApplied
 )
 
-const maxWriteWorkerMarshalBufCap = 256 << 10
+const (
+	maxWriteWorkerMarshalBufCap    = 256 << 10
+	maxRetainedRaftWriteBatchBytes = 256 << 10
+)
 
 type writeRequest struct {
 	scope           Scope
@@ -76,6 +79,21 @@ type writeWorkerScratch struct {
 	stateCache map[Scope]*scopeWriteState
 	stateBuf   []scopeWriteState
 	marshalBuf []byte
+	// store avoids per-request pebbleStore heap escapes caused by the
+	// interface dispatch in the custom writeOp fallback branch.
+	store pebbleStore
+	// batch is a single-worker reusable Pebble write batch reset after healthy
+	// commits within maxRetainedRaftWriteBatchBytes and disposed on any error,
+	// panic, oversized flush, or worker exit.
+	batch *pebble.Batch
+}
+
+func (s *writeWorkerScratch) closeBatch() {
+	if s == nil || s.batch == nil {
+		return
+	}
+	_ = s.batch.Close()
+	s.batch = nil
 }
 
 var errDBClosing = errors.New("raftstorage: db closing")
@@ -171,6 +189,7 @@ func (db *DB) runWriteWorker() {
 		stateBuf:   make([]scopeWriteState, 0, 16),
 		marshalBuf: make([]byte, 0, 4096),
 	}
+	defer scratch.closeBatch()
 
 	var lastFlushFinishedAt time.Time
 	lastBatchLen := 0
@@ -272,12 +291,26 @@ func (db *DB) flushWriteRequests(reqs []*writeRequest) error {
 		stateCache: make(map[Scope]*scopeWriteState, len(reqs)),
 		stateBuf:   make([]scopeWriteState, 0, len(reqs)),
 	}
+	defer scratch.closeBatch()
 	return db.flushWriteRequestsWithScratch(reqs, &scratch)
 }
 
 func (db *DB) flushWriteRequestsWithScratch(reqs []*writeRequest, scratch *writeWorkerScratch) error {
-	batch := db.db.NewBatch()
-	defer batch.Close()
+	batch := scratch.batch
+	if batch == nil {
+		batch = db.db.NewBatch()
+		scratch.batch = batch
+	} else {
+		batch.Reset()
+	}
+	reusable := false
+	defer func() {
+		if reusable && len(batch.Repr()) <= maxRetainedRaftWriteBatchBytes {
+			batch.Reset()
+			return
+		}
+		scratch.closeBatch()
+	}()
 
 	if scratch.stateCache == nil {
 		scratch.stateCache = make(map[Scope]*scopeWriteState, len(reqs))
@@ -290,6 +323,7 @@ func (db *DB) flushWriteRequestsWithScratch(reqs []*writeRequest, scratch *write
 		scratch.stateBuf = scratch.stateBuf[:0]
 	}
 	defer func() {
+		scratch.store = pebbleStore{}
 		clear(scratch.stateCache)
 		clear(scratch.stateBuf)
 		if cap(scratch.stateBuf) > maxWriteBatchItems {
@@ -310,23 +344,23 @@ func (db *DB) flushWriteRequestsWithScratch(reqs []*writeRequest, scratch *write
 		if err != nil {
 			return err
 		}
-		store := pebbleStore{db: db, scope: req.scope}
+		scratch.store = pebbleStore{db: db, scope: req.scope}
 		switch req.kind {
 		case writeOpSave:
-			if err := req.save.applyWithScratch(batch, state, &store, &scratch.marshalBuf); err != nil {
+			if err := req.save.applyWithScratch(batch, state, &scratch.store, &scratch.marshalBuf); err != nil {
 				return err
 			}
 		case writeOpMarkApplied:
-			if err := (markAppliedOp{index: req.markIndex}).applyWithScratch(batch, state, &store, &scratch.marshalBuf); err != nil {
+			if err := (markAppliedOp{index: req.markIndex}).applyWithScratch(batch, state, &scratch.store, &scratch.marshalBuf); err != nil {
 				return err
 			}
 		case writeOpMarkConfigApplied:
-			if err := (markConfigAppliedOp{index: req.markIndex}).apply(batch, state, &store); err != nil {
+			if err := (markConfigAppliedOp{index: req.markIndex}).apply(batch, state, &scratch.store); err != nil {
 				return err
 			}
 		default:
 			if req.op != nil {
-				if err := req.op.apply(batch, state, &store); err != nil {
+				if err := req.op.apply(batch, state, &scratch.store); err != nil {
 					return err
 				}
 			}
@@ -348,6 +382,7 @@ func (db *DB) flushWriteRequestsWithScratch(reqs []*writeRequest, scratch *write
 		db.stateCache[scope] = *state
 	}
 	committed = true
+	reusable = true
 	return nil
 }
 

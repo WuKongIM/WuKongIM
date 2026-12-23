@@ -187,6 +187,9 @@ const (
 	// RPCDeliveryPushBatch multiplexes coalesced remote owner-node delivery pushes
 	// for one owner node using a compact binary batch wire codec.
 	RPCDeliveryPushBatch
+	// RPCChannelQuorumExchangeCompact carries bounded quorum replication, probe,
+	// and repair batches with bitmask-compacted responses that omit zero branches.
+	RPCChannelQuorumExchangeCompact
 )
 
 func transportServiceAlias(serviceID uint8) string {
@@ -307,6 +310,8 @@ func transportServiceAlias(serviceID uint8) string {
 		return "slot permission metadata batch"
 	case RPCChannelQuorumExchange:
 		return "channel quorum exchange"
+	case RPCChannelQuorumExchangeCompact:
+		return "channel quorum exchange compact"
 	case RPCSlotIdentityMetadata:
 		return "slot identity metadata"
 	case RPCChannelMigrationMeta:

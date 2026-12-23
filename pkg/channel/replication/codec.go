@@ -29,6 +29,18 @@ const (
 	exchangeWirePromiseProbe    byte = 7
 )
 
+const (
+	// exchangeCompactResultFormatVersion identifies the bitmask-driven compact
+	// ExchangeBatchResult wire layout served by RPCChannelQuorumExchangeCompact.
+	exchangeCompactResultFormatVersion byte = 1
+
+	exchangeCompactFlagFunding   byte = 1 << 0
+	exchangeCompactFlagReplicate byte = 1 << 1
+	exchangeCompactFlagProbe     byte = 1 << 2
+	exchangeCompactFlagFetch     byte = 1 << 3
+	exchangeCompactFlagsMask     byte = exchangeCompactFlagFunding | exchangeCompactFlagReplicate | exchangeCompactFlagProbe | exchangeCompactFlagFetch
+)
+
 var (
 	errInvalidExchangeFrame = errors.New("channel replication: invalid exchange frame")
 
@@ -523,6 +535,190 @@ func DecodeExchangeBatchResultInto(data []byte, dst []ExchangeItemResult) (Excha
 		}
 		if len(item.Fetch.Proposals) > 0 {
 			hasFetchProposals = true
+		}
+	}
+	if c.offset != len(data) {
+		return ExchangeBatchResult{}, errInvalidExchangeFrame
+	}
+	c.materialize()
+	if hasFetchProposals {
+		for i := range result.Items {
+			for j := range result.Items[i].Fetch.Proposals {
+				if !validProposalRecords(result.Items[i].Fetch.Proposals[j].Records, MaxExchangeBatchBytes) {
+					return ExchangeBatchResult{}, errInvalidExchangeFrame
+				}
+			}
+		}
+	}
+	return result, nil
+}
+
+func probeResultIsZero(r ProbeResult) bool {
+	return r.Proof.ChannelKey == "" &&
+		r.Proof.ChannelID == (ch.ChannelID{}) &&
+		r.Proof.Leader == 0 &&
+		r.Proof.Follower == 0 &&
+		r.Proof.Indexes == nil &&
+		r.State == (ReplicaState{}) &&
+		r.Entries == nil
+}
+
+func fetchResultIsZero(r FetchResult) bool {
+	return r.Proof == (FetchProof{}) &&
+		r.State == (ReplicaState{}) &&
+		r.Proposals == nil
+}
+
+// EstimateExchangeBatchResultCompactSize returns a tight encoded byte-length
+// estimate for the compact bitmask-driven ExchangeBatchResult wire format.
+func EstimateExchangeBatchResultCompactSize(result ExchangeBatchResult) int {
+	return estimateExchangeBatchResultCompactSize(result)
+}
+
+// EncodeExchangeBatchResultCompact encodes one bounded position-correlated
+// response using the compact bitmask wire format that omits all-zero branches.
+func EncodeExchangeBatchResultCompact(result ExchangeBatchResult) ([]byte, error) {
+	return AppendExchangeBatchResultCompact(make([]byte, 0, estimateExchangeBatchResultCompactSize(result)), result)
+}
+
+// AppendExchangeBatchResultCompact appends the compact ExchangeBatchResult wire
+// bytes onto dst, preserving any caller-supplied leading prefix (such as an RPC
+// status byte). All-zero union branches are omitted via a per-item presence
+// bitmask while preserving full cryptographic proofs and nil vs empty slices.
+func AppendExchangeBatchResultCompact(dst []byte, result ExchangeBatchResult) ([]byte, error) {
+	if result.Version != ExchangeVersion || len(result.Items) == 0 || len(result.Items) > MaxExchangeBatchItems {
+		return nil, ch.ErrInvalidConfig
+	}
+	baseLen := len(dst)
+	buf := appendCodecUvarint(dst, uint64(result.Version))
+	buf = append(buf, exchangeCompactResultFormatVersion)
+	buf = appendCodecUvarint(buf, uint64(len(result.Items)))
+	for i := range result.Items {
+		item := &result.Items[i]
+		if item.RequestID == 0 || len(item.Probe.Entries) > maxRecoveryProbeIndexes ||
+			len(item.Fetch.Proposals) > maxRecoveryReplacementProposals {
+			return nil, ch.ErrInvalidConfig
+		}
+		for _, proposal := range item.Fetch.Proposals {
+			if !validProposalRecords(proposal.Records, MaxExchangeBatchBytes) {
+				return nil, ch.ErrInvalidConfig
+			}
+		}
+		var flags byte
+		if item.Funding != (StorageFundingResult{}) {
+			flags |= exchangeCompactFlagFunding
+		}
+		if item.Replicate != (ReplicateResult{}) {
+			flags |= exchangeCompactFlagReplicate
+		}
+		if !probeResultIsZero(item.Probe) {
+			flags |= exchangeCompactFlagProbe
+		}
+		if !fetchResultIsZero(item.Fetch) {
+			flags |= exchangeCompactFlagFetch
+		}
+		buf = appendCodecUvarint(buf, item.RequestID)
+		buf = append(buf, flags)
+		if flags&exchangeCompactFlagFunding != 0 {
+			buf = appendCodecUvarint(buf, item.Funding.Nonce)
+			buf = appendCodecBool(buf, item.Funding.Prepared)
+			buf = appendCodecBool(buf, item.Funding.Canceled)
+			buf = appendCodecUvarint(buf, item.Funding.NeedFrom)
+			buf = appendReplicateProof(buf, item.Funding.Proof)
+		}
+		if flags&exchangeCompactFlagReplicate != 0 {
+			buf = appendReplicateResult(buf, item.Replicate)
+		}
+		if flags&exchangeCompactFlagProbe != 0 {
+			buf = appendProbeResult(buf, item.Probe)
+		}
+		if flags&exchangeCompactFlagFetch != 0 {
+			buf = appendFetchResult(buf, item.Fetch)
+		}
+		if len(buf)-baseLen > MaxExchangeBatchBytes {
+			return nil, ch.ErrBackpressured
+		}
+	}
+	return buf, nil
+}
+
+// DecodeExchangeBatchResultCompact decodes one bounded position-correlated
+// response encoded with the compact bitmask wire format.
+func DecodeExchangeBatchResultCompact(data []byte) (ExchangeBatchResult, error) {
+	return DecodeExchangeBatchResultCompactInto(data, nil)
+}
+
+// DecodeExchangeBatchResultCompactInto decodes one compact bitmask-encoded
+// response into dst when dst has sufficient capacity, avoiding per-call slice
+// allocations on hot follower reply paths.
+func DecodeExchangeBatchResultCompactInto(data []byte, dst []ExchangeItemResult) (ExchangeBatchResult, error) {
+	if len(data) == 0 || len(data) > MaxExchangeBatchBytes {
+		return ExchangeBatchResult{}, errInvalidExchangeFrame
+	}
+	scratch := acquireExchangeDecodeScratch()
+	defer releaseExchangeDecodeScratch(scratch)
+
+	c := exchangeCursor{data: data, scratch: scratch}
+	version, ok := c.uvarint()
+	if !ok || version != uint64(ExchangeVersion) {
+		return ExchangeBatchResult{}, errInvalidExchangeFrame
+	}
+	format, ok := c.byte()
+	if !ok || format != exchangeCompactResultFormatVersion {
+		return ExchangeBatchResult{}, errInvalidExchangeFrame
+	}
+	count, ok := c.count(MaxExchangeBatchItems)
+	if !ok || count == 0 {
+		return ExchangeBatchResult{}, errInvalidExchangeFrame
+	}
+	var items []ExchangeItemResult
+	if cap(dst) >= count {
+		items = dst[:count]
+		clear(items)
+	} else {
+		items = make([]ExchangeItemResult, count)
+	}
+	result := ExchangeBatchResult{Version: ExchangeVersion, Items: items}
+	hasFetchProposals := false
+	for index := range result.Items {
+		item := &result.Items[index]
+		requestID, valid := c.uvarint()
+		flags, okFlags := c.byte()
+		if !valid || requestID == 0 || !okFlags || flags&^exchangeCompactFlagsMask != 0 {
+			return ExchangeBatchResult{}, errInvalidExchangeFrame
+		}
+		item.RequestID = requestID
+		if flags&exchangeCompactFlagFunding != 0 {
+			nonce, okNonce := c.uvarint()
+			prepared, okPrepared := c.boolean()
+			canceled, okCanceled := c.boolean()
+			need, okNeed := c.uvarint()
+			item.Funding.Nonce = nonce
+			item.Funding.Prepared = prepared
+			item.Funding.Canceled = canceled
+			item.Funding.NeedFrom = need
+			okProof := c.decodeReplicateProofInto(&item.Funding.Proof)
+			if !okNonce || !okPrepared || !okCanceled || !okNeed || !okProof || (prepared && canceled) {
+				return ExchangeBatchResult{}, errInvalidExchangeFrame
+			}
+		}
+		if flags&exchangeCompactFlagReplicate != 0 {
+			if !c.decodeReplicateResultInto(&item.Replicate) {
+				return ExchangeBatchResult{}, errInvalidExchangeFrame
+			}
+		}
+		if flags&exchangeCompactFlagProbe != 0 {
+			if !c.decodeProbeResultInto(&item.Probe) {
+				return ExchangeBatchResult{}, errInvalidExchangeFrame
+			}
+		}
+		if flags&exchangeCompactFlagFetch != 0 {
+			if !c.decodeFetchResultInto(&item.Fetch) {
+				return ExchangeBatchResult{}, errInvalidExchangeFrame
+			}
+			if len(item.Fetch.Proposals) > 0 {
+				hasFetchProposals = true
+			}
 		}
 	}
 	if c.offset != len(data) {
@@ -1523,6 +1719,35 @@ func estimateExchangeBatchResultSize(result ExchangeBatchResult) int {
 			2*encodedManifestEstimateBytes + 3*encodedEntryEstimateBytes
 		for j := range item.Fetch.Proposals {
 			size += encodedManifestEstimateBytes + estimateRecordsSize(item.Fetch.Proposals[j].Records)
+		}
+		if size >= MaxExchangeBatchBytes {
+			return MaxExchangeBatchBytes
+		}
+	}
+	return size
+}
+
+func estimateExchangeBatchResultCompactSize(result ExchangeBatchResult) int {
+	size := 16
+	for i := range result.Items {
+		item := &result.Items[i]
+		size += 12
+		if item.Funding != (StorageFundingResult{}) {
+			size += 32 + len(item.Funding.Proof.ChannelKey) + len(item.Funding.Proof.ChannelID.ID) + encodedManifestEstimateBytes
+		}
+		if item.Replicate != (ReplicateResult{}) {
+			size += 32 + len(item.Replicate.Proof.ChannelKey) + len(item.Replicate.Proof.ChannelID.ID) + encodedManifestEstimateBytes
+		}
+		if !probeResultIsZero(item.Probe) {
+			size += 32 + len(item.Probe.Proof.ChannelKey) + len(item.Probe.Proof.ChannelID.ID) + len(item.Probe.Proof.Indexes)*10 +
+				encodedManifestEstimateBytes + encodedEntryEstimateBytes + len(item.Probe.Entries)*(encodedEntryEstimateBytes+12)
+		}
+		if !fetchResultIsZero(item.Fetch) {
+			size += 48 + len(item.Fetch.Proof.ChannelKey) + len(item.Fetch.Proof.ChannelID.ID) +
+				2*encodedManifestEstimateBytes + 3*encodedEntryEstimateBytes
+			for j := range item.Fetch.Proposals {
+				size += encodedManifestEstimateBytes + estimateRecordsSize(item.Fetch.Proposals[j].Records)
+			}
 		}
 		if size >= MaxExchangeBatchBytes {
 			return MaxExchangeBatchBytes
