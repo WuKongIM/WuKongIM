@@ -600,9 +600,9 @@ func TestSendPermissionBinaryCodecOptContract(t *testing.T) {
 		// 4. Both spReadFlagUID and spReadFlagSameUID set.
 		makeOneReadFrame := func(flags uint8, extra ...byte) []byte {
 			b := append([]byte(nil), sendPermissionReqBinaryMagic[:]...)
-			b = append(b, 0x02, 0x01, 0x01)       // format=1, groupsNonNil, 1 group
-			b = append(b, 1, 2, 3, 4, 5)          // fence
-			b = append(b, 0x01, 0x01)             // readsNonNil, 1 read
+			b = append(b, 0x02, 0x01, 0x01)        // format=1, groupsNonNil, 1 group
+			b = append(b, 1, 2, 3, 4, 5)           // fence
+			b = append(b, 0x01, 0x01)              // readsNonNil, 1 read
 			b = append(b, 0x00, 0x01, 0x01, flags) // idx=0, hs=1, kind=1, flags
 			return append(b, extra...)
 		}

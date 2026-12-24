@@ -18,11 +18,11 @@ var (
 	// sendPermissionReply{Format: 1, Error: "busy", Groups: []sendPermissionGroupReply{}}.
 	sendPermissionBusyReplyBinary = []byte{
 		'W', 'S', 'p', '1',
-		0x02,       // varint(Format = 1)
-		0x03,       // flags: hasError(0x01) | groupsNonNil(0x02)
-		0x04,       // len("busy")
+		0x02, // varint(Format = 1)
+		0x03, // flags: hasError(0x01) | groupsNonNil(0x02)
+		0x04, // len("busy")
 		'b', 'u', 's', 'y',
-		0x00,       // len(Groups) = 0
+		0x00, // len(Groups) = 0
 	}
 )
 
@@ -61,19 +61,19 @@ const (
 	spFactFlagValidMask         = spFactFlagFound | spFactFlagValue | spFactFlagChannel |
 		spFactFlagUserPolicy | spFactFlagPersonFence | spFactFlagAgentMember
 
-	spChMaskChannelID        uint64 = 1 << 0
-	spChMaskChannelType      uint64 = 1 << 1
-	spChMaskBan              uint64 = 1 << 2
-	spChMaskDisband          uint64 = 1 << 3
-	spChMaskSendBan          uint64 = 1 << 4
-	spChMaskSendBanVersion   uint64 = 1 << 5
-	spChMaskAllowStranger    uint64 = 1 << 6
-	spChMaskLarge            uint64 = 1 << 7
-	spChMaskSubMutVersion    uint64 = 1 << 8
-	spChMaskSubCount         uint64 = 1 << 9
-	spChMaskDirProjState     uint64 = 1 << 10
-	spChMaskDirProjGen       uint64 = 1 << 11
-	spChMaskValidAll         uint64 = (1 << 12) - 1
+	spChMaskChannelID      uint64 = 1 << 0
+	spChMaskChannelType    uint64 = 1 << 1
+	spChMaskBan            uint64 = 1 << 2
+	spChMaskDisband        uint64 = 1 << 3
+	spChMaskSendBan        uint64 = 1 << 4
+	spChMaskSendBanVersion uint64 = 1 << 5
+	spChMaskAllowStranger  uint64 = 1 << 6
+	spChMaskLarge          uint64 = 1 << 7
+	spChMaskSubMutVersion  uint64 = 1 << 8
+	spChMaskSubCount       uint64 = 1 << 9
+	spChMaskDirProjState   uint64 = 1 << 10
+	spChMaskDirProjGen     uint64 = 1 << 11
+	spChMaskValidAll       uint64 = (1 << 12) - 1
 
 	spUPMaskStatusOK     uint8 = 1 << 0
 	spUPMaskStatusCustom uint8 = 1 << 1
