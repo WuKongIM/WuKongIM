@@ -95,6 +95,7 @@ func rpcServiceIDsForTest() map[string]uint8 {
 		"slot_agent_group_read":           RPCSlotAgentGroupRead,
 		"delivery_push_batch":             RPCDeliveryPushBatch,
 		"channel_quorum_exchange_compact": RPCChannelQuorumExchangeCompact,
+		"node_send_permissions_binary":    RPCNodeSendPermissionsBinary,
 	}
 }
 
@@ -234,5 +235,20 @@ func TestChannelQuorumExchangeCompactServiceIdentity(t *testing.T) {
 	s := &TransportServer{}
 	if s.serviceOptions(RPCChannelQuorumExchangeCompact).CancelRunning {
 		t.Fatal("quorum exchange compact mutation service must not enable CancelRunning")
+	}
+}
+
+func TestNodeSendPermissionsBinaryServiceIdentity(t *testing.T) {
+	if RPCNodeSendPermissionsBinary != 117 || transportServiceAlias(RPCNodeSendPermissionsBinary) != "node send permissions binary" {
+		t.Fatalf("node send permissions binary service identity=%d alias=%q, want 117 / node send permissions binary",
+			RPCNodeSendPermissionsBinary, transportServiceAlias(RPCNodeSendPermissionsBinary))
+	}
+	if isForegroundChannelMutationService(RPCNodeSendPermissionsBinary) {
+		t.Fatal("node send permissions binary read service must not be classified as a channel mutation service")
+	}
+	s := &TransportServer{}
+	opts := s.serviceOptions(RPCNodeSendPermissionsBinary)
+	if !opts.CancelRunning {
+		t.Fatal("node send permissions binary read service must enable CancelRunning")
 	}
 }

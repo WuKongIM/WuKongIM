@@ -190,6 +190,9 @@ const (
 	// RPCChannelQuorumExchangeCompact carries bounded quorum replication, probe,
 	// and repair batches with bitmask-compacted responses that omit zero branches.
 	RPCChannelQuorumExchangeCompact
+	// RPCNodeSendPermissionsBinary multiplexes authoritative Slot permission
+	// reads per node using a compact bitmask binary wire codec (WSP1/WSp1).
+	RPCNodeSendPermissionsBinary
 )
 
 func transportServiceAlias(serviceID uint8) string {
@@ -366,6 +369,8 @@ func transportServiceAlias(serviceID uint8) string {
 		return "channel mqtt replay"
 	case RPCMessageEventDelivery:
 		return "message event delivery"
+	case RPCNodeSendPermissionsBinary:
+		return "node send permissions binary"
 	default:
 		return "unknown service"
 	}

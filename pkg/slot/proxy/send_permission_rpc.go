@@ -823,8 +823,51 @@ func (s *Store) callSendPermission(ctx context.Context, q sendPermissionRequest)
 	return s.callSendPermissionInto(ctx, q, nil)
 }
 
+const sendPermissionBinaryFallbackCooldown = 30 * time.Second
+
+func (s *Store) useSendPermissionBinary(peer multiraft.NodeID) bool {
+	if !s.sendPermissionBinaryEnabled {
+		return false
+	}
+	if !s.sendPermissionBinaryHasUnsupported.Load() {
+		return true
+	}
+	s.sendPermissionBinaryMu.Lock()
+	until, ok := s.sendPermissionBinaryUnsupported[peer]
+	if !ok {
+		s.sendPermissionBinaryMu.Unlock()
+		return true
+	}
+	if time.Now().Before(until) {
+		s.sendPermissionBinaryMu.Unlock()
+		return false
+	}
+	delete(s.sendPermissionBinaryUnsupported, peer)
+	if len(s.sendPermissionBinaryUnsupported) == 0 {
+		s.sendPermissionBinaryHasUnsupported.Store(false)
+	}
+	s.sendPermissionBinaryMu.Unlock()
+	return true
+}
+
+func (s *Store) markSendPermissionBinaryUnsupported(peer multiraft.NodeID) {
+	cooldown := s.sendPermissionBinaryCooldown
+	if cooldown <= 0 {
+		cooldown = sendPermissionBinaryFallbackCooldown
+	}
+	until := time.Now().Add(cooldown)
+	s.sendPermissionBinaryMu.Lock()
+	if s.sendPermissionBinaryUnsupported == nil {
+		s.sendPermissionBinaryUnsupported = make(map[multiraft.NodeID]time.Time, 4)
+	}
+	s.sendPermissionBinaryUnsupported[peer] = until
+	s.sendPermissionBinaryHasUnsupported.Store(true)
+	s.sendPermissionBinaryMu.Unlock()
+}
+
 func (s *Store) callSendPermissionInto(ctx context.Context, q sendPermissionRequest, scratch *sendPermReplyDecodeScratch) (reply sendPermissionReply, err error) {
-	if s.cluster.IsLocal(multiraft.NodeID(q.Groups[0].Fence.LeaderNodeID)) {
+	peer := multiraft.NodeID(q.Groups[0].Fence.LeaderNodeID)
+	if s.cluster.IsLocal(peer) {
 		s.permissionCount("local_envelopes", 1)
 		return s.serveSendPermissionsInto(ctx, q, scratch)
 	}
@@ -837,6 +880,61 @@ func (s *Store) callSendPermissionInto(ctx context.Context, q sendPermissionRequ
 			attempts.RecordRPCEnvelope(started, duration, sendtrace.Result(rpctrace.ResultFor(err)))
 		}
 	}()
+	baseCtx := ctx
+	// Each physical envelope gets its own passive capture on the existing owner.
+	// Shared originals receive a detached identity only after this call returns.
+	attempts.AddContext(baseCtx)
+	var capture *rpctrace.TerminalCapture
+	if attempts.Enabled() {
+		defer func() {
+			if capture != nil {
+				if ref, ok := sendtrace.RPCReferenceValueForTerminal(capture.Snapshot()); ok {
+					attempts.RecordRPC(ref)
+				}
+			}
+		}()
+	}
+
+	countedEnvelope := false
+	if s.useSendPermissionBinary(peer) {
+		rb, dst := transport.AcquireRPCRequestBuffer(estimateSendPermissionRequestBinaryBytes(q))
+		encoded, encErr := appendSendPermissionRequestBinary(dst, q)
+		if encErr != nil || len(encoded) > sendPermissionMaxBytes {
+			rb.Release()
+			return sendPermissionReply{}, metadb.ErrInvalidArgument
+		}
+		reqLen := len(encoded)
+		reqBuf := rb.Finalize(encoded)
+		s.permissionCount("node_envelopes", 1)
+		countedEnvelope = true
+		s.permissionCount("request_bytes", reqLen)
+		callCtx := baseCtx
+		if attempts.Enabled() {
+			callCtx, capture = rpctrace.WithPassiveTerminalCapture(baseCtx)
+		}
+		invoked = true
+		respBuf, callErr := callSlotRPCServiceOwnedBuffer(callCtx, s.cluster, peer, 0, sendPermissionBinaryRPCServiceID, reqBuf)
+		if callErr == nil {
+			defer respBuf.Release()
+			body := respBuf.Bytes()
+			s.permissionCount("response_bytes", len(body))
+			var out sendPermissionReply
+			if scratch != nil {
+				scratch.groups, scratch.values, err = decodeSendPermissionReplyBinaryInto(body, &out, scratch.groups, scratch.values)
+			} else {
+				err = decodeSendPermissionReplyBinary(body, &out)
+			}
+			if err != nil {
+				return out, err
+			}
+			return out, nil
+		}
+		if !errors.Is(callErr, clusternet.ErrServiceNotFound) {
+			return sendPermissionReply{}, callErr
+		}
+		s.markSendPermissionBinaryUnsupported(peer)
+	}
+
 	rb, dst := transport.AcquireRPCRequestBuffer(estimateSendPermissionRequestJSONBytes(q))
 	encoded, err := appendSendPermissionRequestJSON(dst, q)
 	if err != nil || len(encoded) > sendPermissionMaxBytes {
@@ -845,22 +943,16 @@ func (s *Store) callSendPermissionInto(ctx context.Context, q sendPermissionRequ
 	}
 	reqLen := len(encoded)
 	reqBuf := rb.Finalize(encoded)
-	s.permissionCount("node_envelopes", 1)
+	if !countedEnvelope {
+		s.permissionCount("node_envelopes", 1)
+	}
 	s.permissionCount("request_bytes", reqLen)
-	// Each physical envelope gets its own passive capture on the existing owner.
-	// Shared originals receive a detached identity only after this call returns.
-	attempts.AddContext(ctx)
+	callCtx := baseCtx
 	if attempts.Enabled() {
-		var capture *rpctrace.TerminalCapture
-		ctx, capture = rpctrace.WithPassiveTerminalCapture(ctx)
-		defer func() {
-			if ref, ok := sendtrace.RPCReferenceValueForTerminal(capture.Snapshot()); ok {
-				attempts.RecordRPC(ref)
-			}
-		}()
+		callCtx, capture = rpctrace.WithPassiveTerminalCapture(baseCtx)
 	}
 	invoked = true
-	respBuf, err := callSlotRPCServiceOwnedBuffer(ctx, s.cluster, multiraft.NodeID(q.Groups[0].Fence.LeaderNodeID), 0, sendPermissionRPCServiceID, reqBuf)
+	respBuf, err := callSlotRPCServiceOwnedBuffer(callCtx, s.cluster, peer, 0, sendPermissionRPCServiceID, reqBuf)
 	if err != nil {
 		return sendPermissionReply{}, err
 	}
@@ -970,6 +1062,87 @@ func (s *Store) handleSendPermissionRPCOwned(ctx context.Context, raw []byte) (t
 	}
 	rb, dst := transport.AcquireRPCResponseBuffer(estimateSendPermissionReplyJSONBytes(r))
 	encoded, err := appendSendPermissionReplyJSON(dst, r)
+	if err != nil {
+		rb.Release()
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	if len(encoded) > sendPermissionMaxBytes {
+		rb.Release()
+		return transport.EncodedRPCResponse{}, nil, metadb.ErrInvalidArgument
+	}
+	if enc, finalized := rb.TryFinalize(encoded); finalized {
+		return enc, nil, nil
+	}
+	return transport.EncodedRPCResponse{}, encoded, nil
+}
+
+func (s *Store) handleSendPermissionBinaryRPC(ctx context.Context, raw []byte) ([]byte, error) {
+	if len(raw) > sendPermissionMaxBytes {
+		return nil, metadb.ErrInvalidArgument
+	}
+	err := s.acquireSendPermissionEnvelopePermit(ctx, len(raw))
+	if errors.Is(err, ErrPermissionBusy) {
+		return append([]byte(nil), sendPermissionBusyReplyBinary...), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer s.releaseSendPermissionEnvelope()
+	reqScratch := borrowSendPermReqDecodeScratch()
+	defer releaseSendPermReqDecodeScratch(reqScratch)
+	var q sendPermissionRequest
+	reqScratch.groups, reqScratch.reads, err = decodeSendPermissionRequestBinaryInto(raw, &q, reqScratch.groups, reqScratch.reads)
+	if err != nil {
+		return nil, err
+	}
+	replyScratch := borrowSendPermReplyDecodeScratch()
+	defer releaseSendPermReplyDecodeScratch(replyScratch)
+	r, err := s.serveAdmittedSendPermissionsInto(ctx, q, replyScratch)
+	if err != nil {
+		return nil, err
+	}
+	body, err := encodeSendPermissionReplyBinary(r)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > sendPermissionMaxBytes {
+		return nil, metadb.ErrInvalidArgument
+	}
+	return body, nil
+}
+
+func (s *Store) handleSendPermissionBinaryRPCOwned(ctx context.Context, raw []byte) (transport.EncodedRPCResponse, []byte, error) {
+	if len(raw) > sendPermissionMaxBytes {
+		return transport.EncodedRPCResponse{}, nil, metadb.ErrInvalidArgument
+	}
+	err := s.acquireSendPermissionEnvelopePermit(ctx, len(raw))
+	if errors.Is(err, ErrPermissionBusy) {
+		rb, dst := transport.AcquireRPCResponseBuffer(len(sendPermissionBusyReplyBinary))
+		encoded := append(dst, sendPermissionBusyReplyBinary...)
+		if enc, finalized := rb.TryFinalize(encoded); finalized {
+			return enc, nil, nil
+		}
+		return transport.EncodedRPCResponse{}, encoded, nil
+	}
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	defer s.releaseSendPermissionEnvelope()
+	reqScratch := borrowSendPermReqDecodeScratch()
+	defer releaseSendPermReqDecodeScratch(reqScratch)
+	var q sendPermissionRequest
+	reqScratch.groups, reqScratch.reads, err = decodeSendPermissionRequestBinaryInto(raw, &q, reqScratch.groups, reqScratch.reads)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	replyScratch := borrowSendPermReplyDecodeScratch()
+	defer releaseSendPermReplyDecodeScratch(replyScratch)
+	r, err := s.serveAdmittedSendPermissionsInto(ctx, q, replyScratch)
+	if err != nil {
+		return transport.EncodedRPCResponse{}, nil, err
+	}
+	rb, dst := transport.AcquireRPCResponseBuffer(estimateSendPermissionReplyBinaryBytes(r))
+	encoded, err := appendSendPermissionReplyBinary(dst, r)
 	if err != nil {
 		rb.Release()
 		return transport.EncodedRPCResponse{}, nil, err

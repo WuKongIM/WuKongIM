@@ -21,18 +21,18 @@ func (f storeRPCHandlerFunc) HandleRPC(ctx context.Context, payload []byte) ([]b
 	return f(ctx, payload)
 }
 
-func registerStoreRPCHandlers(cluster Cluster, store *Store) {
+func registerStoreRPCHandlers(cluster Cluster, store *Store) bool {
 	if cluster == nil || store == nil {
-		return
+		return false
 	}
-	registerSelectedStoreRPCHandlers(cluster, storeRPCHandlers(store))
+	return registerSelectedStoreRPCHandlers(cluster, storeRPCHandlers(store))
 }
 
-func registerSelectedStoreRPCHandlers(cluster Cluster, handlers []storeRPCRegistration) {
+func registerSelectedStoreRPCHandlers(cluster Cluster, handlers []storeRPCRegistration) bool {
 	if cluster == nil {
-		return
+		return false
 	}
-	registerPromotedStoreRPCHandlers(cluster, handlers)
+	return registerPromotedStoreRPCHandlers(cluster, handlers)
 }
 
 // RegisterRPCHandlers exposes Store-owned RPC handlers to composition roots.
@@ -52,6 +52,7 @@ func storeRPCHandlers(store *Store) []storeRPCRegistration {
 		{serviceID: subscriberRPCServiceID, handler: store.handleSubscriberRPC},
 		{serviceID: channelRPCServiceID, handler: store.handleChannelRPC},
 		{serviceID: permissionBatchRPCServiceID, handler: store.handlePermissionBatchRPC},
+		{serviceID: sendPermissionBinaryRPCServiceID, handler: store.handleSendPermissionBinaryRPC, ownedHandler: store.handleSendPermissionBinaryRPCOwned},
 		{serviceID: sendPermissionRPCServiceID, handler: store.handleSendPermissionRPC, ownedHandler: store.handleSendPermissionRPCOwned},
 		{serviceID: channelMigrationRPCServiceID, handler: store.handleChannelMigrationRPC},
 		{serviceID: pluginBindingRPCServiceID, handler: store.handlePluginBindingRPC},

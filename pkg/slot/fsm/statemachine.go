@@ -182,12 +182,18 @@ func (m *stateMachine) ApplyBatch(ctx context.Context, cmds []multiraft.Command)
 	defer wb.Close()
 
 	results := make([][]byte, len(cmds))
-	appliedCommands := make([]command, len(cmds))
+	var appliedCommandsStack [8]command
+	var appliedCommands []command
+	if len(cmds) <= len(appliedCommandsStack) {
+		appliedCommands = appliedCommandsStack[:len(cmds)]
+	} else {
+		appliedCommands = make([]command, len(cmds))
+	}
 	var pendingDeltaKeys []deltaReplayKey
 	var pendingForwardDeltas []pendingForwardDelta
 	var migrationMaintenance bool
-	pendingDeltaRecords := make(map[metadb.AppliedHashSlotDelta]struct{})
-	pendingMigrationStates := make(map[uint16]metadb.HashSlotMigrationState)
+	var pendingDeltaRecords map[metadb.AppliedHashSlotDelta]struct{}
+	var pendingMigrationStates map[uint16]metadb.HashSlotMigrationState
 commandLoop:
 	for i, cmd := range cmds {
 		if err := ctx.Err(); err != nil {
@@ -219,23 +225,23 @@ commandLoop:
 					return nil, err
 				}
 				if fenced {
-					results[i] = []byte(ApplyResultHashSlotFenced)
+					results[i] = applyResultHashSlotFencedBytes
 					continue commandLoop
 				}
 			}
 		}
 		if ack, ok := decoded.(*ackMigrationOutboxCmd); ok {
-			if err := m.applyMigrationOutboxAck(ctx, wb, hashSlot, ack, pendingMigrationStates); err != nil {
+			if err := m.applyMigrationOutboxAck(ctx, wb, hashSlot, ack, &pendingMigrationStates); err != nil {
 				return nil, err
 			}
-			results[i] = []byte(ApplyResultOK)
+			results[i] = applyResultOKBytes
 			continue
 		}
 		if cleanup, ok := decoded.(*cleanupMigrationOutboxCmd); ok {
 			if err := m.applyMigrationOutboxCleanup(ctx, wb, hashSlot, cleanup, pendingMigrationStates); err != nil {
 				return nil, err
 			}
-			results[i] = []byte(ApplyResultOK)
+			results[i] = applyResultOKBytes
 			continue
 		}
 		var (
@@ -255,7 +261,7 @@ commandLoop:
 				SourceIndex: applyDelta.SourceIndex,
 			}
 			if _, ok := pendingDeltaRecords[appliedDeltaRecord]; ok {
-				results[i] = []byte(ApplyResultOK)
+				results[i] = applyResultOKBytes
 				continue
 			}
 			applied, err := m.db.HasAppliedHashSlotDelta(ctx, appliedDeltaRecord)
@@ -263,7 +269,7 @@ commandLoop:
 				return nil, err
 			}
 			if applied {
-				results[i] = []byte(ApplyResultOK)
+				results[i] = applyResultOKBytes
 				continue
 			}
 			shouldMarkAppliedDelta = true
@@ -285,16 +291,18 @@ commandLoop:
 			if err := wb.MarkAppliedHashSlotDelta(appliedDeltaRecord); err != nil {
 				return nil, err
 			}
+			if pendingDeltaRecords == nil {
+				pendingDeltaRecords = make(map[metadb.AppliedHashSlotDelta]struct{})
+			}
 			pendingDeltaRecords[appliedDeltaRecord] = struct{}{}
 			pendingDeltaKeys = append(pendingDeltaKeys, appliedDeltaKey)
 		}
-		pendingForwards, err := m.stageMigrationMaintenanceForHashSlots(ctx, wb, cmd, hashSlot, applyHashSlots, decoded, pendingMigrationStates)
+		pendingForwards, err := m.stageMigrationMaintenanceForHashSlots(ctx, wb, cmd, hashSlot, applyHashSlots, decoded, &pendingMigrationStates)
 		if err != nil {
 			return nil, fmt.Errorf("%w: stage migration maintenance slot=%d hash_slot=%d command_type=%d", err, m.slot, hashSlot, commandTypeForDiagnostics(cmd.Data))
 		}
 		pendingForwardDeltas = append(pendingForwardDeltas, pendingForwards...)
 		appliedCommands[i] = decoded
-		results[i] = commandApplyResult(decoded)
 	}
 	if len(cmds) > 0 && cmds[len(cmds)-1].Index > 0 {
 		last := cmds[len(cmds)-1]
@@ -377,11 +385,20 @@ func (m *stateMachine) DurableAppliedIndex(ctx context.Context) (uint64, error) 
 	return m.db.SlotAppliedIndex(ctx, m.slot)
 }
 
+var (
+	// Capacity-isolated immutable byte slices for standard FSM apply statuses
+	// avoid per-command heap allocations while ensuring append() by any caller
+	// allocates a fresh backing array.
+	applyResultOKBytes             = []byte(ApplyResultOK)[:len(ApplyResultOK):len(ApplyResultOK)]
+	applyResultHashSlotFencedBytes = []byte(ApplyResultHashSlotFenced)[:len(ApplyResultHashSlotFenced):len(ApplyResultHashSlotFenced)]
+	applyResultStaleMetaBytes      = []byte(ApplyResultStaleMeta)[:len(ApplyResultStaleMeta):len(ApplyResultStaleMeta)]
+)
+
 func commandApplyResult(decoded command) []byte {
 	if result, ok := decoded.(resultCommand); ok {
 		return result.applyResult()
 	}
-	return []byte(ApplyResultOK)
+	return applyResultOKBytes
 }
 
 func commandApplyHashSlots(decoded command, envelopeHashSlot uint16) []uint16 {
@@ -418,7 +435,7 @@ func (m *stateMachine) applySplitBatchAfterStaleResult(ctx context.Context, cmds
 		if err := m.commitStaleAppliedIndex(ctx, cmds[0]); err != nil {
 			return nil, err
 		}
-		return [][]byte{[]byte(ApplyResultStaleMeta)}, nil
+		return [][]byte{applyResultStaleMetaBytes}, nil
 	}
 	middle := len(cmds) / 2
 	left, err := m.ApplyBatch(ctx, cmds[:middle])
@@ -537,14 +554,21 @@ func (m *stateMachine) isHashSlotFenced(ctx context.Context, hashSlot uint16, pe
 	return true, nil
 }
 
-func (m *stateMachine) applyMigrationOutboxAck(ctx context.Context, wb *metadb.WriteBatch, hashSlot uint16, ack *ackMigrationOutboxCmd, pendingStates map[uint16]metadb.HashSlotMigrationState) error {
+func setPendingMigrationState(pendingStates *map[uint16]metadb.HashSlotMigrationState, hashSlot uint16, state metadb.HashSlotMigrationState) {
+	if *pendingStates == nil {
+		*pendingStates = make(map[uint16]metadb.HashSlotMigrationState)
+	}
+	(*pendingStates)[hashSlot] = state
+}
+
+func (m *stateMachine) applyMigrationOutboxAck(ctx context.Context, wb *metadb.WriteBatch, hashSlot uint16, ack *ackMigrationOutboxCmd, pendingStates *map[uint16]metadb.HashSlotMigrationState) error {
 	if m == nil || ack == nil {
 		return nil
 	}
 	if ack.HashSlot != hashSlot || uint64(ack.SourceSlot) != m.slot || ack.TargetSlot == 0 || ack.SourceIndex == 0 {
 		return metadb.ErrInvalidArgument
 	}
-	state, ok := pendingStates[hashSlot]
+	state, ok := (*pendingStates)[hashSlot]
 	if !ok {
 		var err error
 		state, err = m.db.LoadHashSlotMigrationState(ctx, hashSlot)
@@ -567,7 +591,7 @@ func (m *stateMachine) applyMigrationOutboxAck(ctx context.Context, wb *metadb.W
 	if err := wb.DeleteHashSlotMigrationOutbox(hashSlot, uint64(ack.SourceSlot), uint64(ack.TargetSlot), ack.SourceIndex); err != nil {
 		return err
 	}
-	pendingStates[hashSlot] = state
+	setPendingMigrationState(pendingStates, hashSlot, state)
 	return nil
 }
 
@@ -595,7 +619,7 @@ func (m *stateMachine) applyMigrationOutboxCleanup(ctx context.Context, wb *meta
 	return wb.DeleteHashSlotMigrationOutboxThrough(hashSlot, uint64(cleanup.SourceSlot), uint64(cleanup.TargetSlot), cleanup.ThroughIndex)
 }
 
-func (m *stateMachine) stageMigrationMaintenanceForHashSlots(ctx context.Context, wb *metadb.WriteBatch, cmd multiraft.Command, envelopeHashSlot uint16, hashSlots []uint16, decoded command, pendingStates map[uint16]metadb.HashSlotMigrationState) ([]pendingForwardDelta, error) {
+func (m *stateMachine) stageMigrationMaintenanceForHashSlots(ctx context.Context, wb *metadb.WriteBatch, cmd multiraft.Command, envelopeHashSlot uint16, hashSlots []uint16, decoded command, pendingStates *map[uint16]metadb.HashSlotMigrationState) ([]pendingForwardDelta, error) {
 	if fence, ok := decoded.(*enterFenceCmd); ok {
 		pending, ok, err := m.stageMigrationFence(ctx, wb, cmd, envelopeHashSlot, fence, pendingStates)
 		if err != nil || !ok {
@@ -616,7 +640,7 @@ func (m *stateMachine) stageMigrationMaintenanceForHashSlots(ctx context.Context
 	return pending, nil
 }
 
-func (m *stateMachine) stageMigrationFence(ctx context.Context, wb *metadb.WriteBatch, cmd multiraft.Command, hashSlot uint16, fence *enterFenceCmd, pendingStates map[uint16]metadb.HashSlotMigrationState) (pendingForwardDelta, bool, error) {
+func (m *stateMachine) stageMigrationFence(ctx context.Context, wb *metadb.WriteBatch, cmd multiraft.Command, hashSlot uint16, fence *enterFenceCmd, pendingStates *map[uint16]metadb.HashSlotMigrationState) (pendingForwardDelta, bool, error) {
 	if m == nil {
 		return pendingForwardDelta{}, false, nil
 	}
@@ -625,7 +649,7 @@ func (m *stateMachine) stageMigrationFence(ctx context.Context, wb *metadb.Write
 		return pendingForwardDelta{}, false, metadb.ErrInvalidArgument
 	}
 
-	state, err := m.loadOrCreateMigrationState(ctx, wb, hashSlot, migration, pendingStates)
+	state, err := m.loadOrCreateMigrationState(ctx, wb, hashSlot, migration, *pendingStates)
 	if err != nil {
 		return pendingForwardDelta{}, false, err
 	}
@@ -651,7 +675,7 @@ func (m *stateMachine) stageMigrationFence(ctx context.Context, wb *metadb.Write
 	if err := wb.UpsertHashSlotMigrationState(state); err != nil {
 		return pendingForwardDelta{}, false, err
 	}
-	pendingStates[hashSlot] = state
+	setPendingMigrationState(pendingStates, hashSlot, state)
 
 	if migration.phase < migrationPhaseDelta {
 		return pendingForwardDelta{}, false, nil
@@ -679,7 +703,7 @@ func (m *stateMachine) migrationForFence(hashSlot uint16, target multiraft.SlotI
 	return migrationRuntimeState{target: target, phase: migrationPhaseSnapshot}, true
 }
 
-func (m *stateMachine) stageMigrationOutbox(ctx context.Context, wb *metadb.WriteBatch, cmd multiraft.Command, hashSlot uint16, decoded command, pendingStates map[uint16]metadb.HashSlotMigrationState) (pendingForwardDelta, bool, error) {
+func (m *stateMachine) stageMigrationOutbox(ctx context.Context, wb *metadb.WriteBatch, cmd multiraft.Command, hashSlot uint16, decoded command, pendingStates *map[uint16]metadb.HashSlotMigrationState) (pendingForwardDelta, bool, error) {
 	if m == nil {
 		return pendingForwardDelta{}, false, nil
 	}
@@ -695,7 +719,7 @@ func (m *stateMachine) stageMigrationOutbox(ctx context.Context, wb *metadb.Writ
 		return pendingForwardDelta{}, false, nil
 	}
 
-	state, err := m.loadOrCreateMigrationState(ctx, wb, hashSlot, migration, pendingStates)
+	state, err := m.loadOrCreateMigrationState(ctx, wb, hashSlot, migration, *pendingStates)
 	if err != nil {
 		return pendingForwardDelta{}, false, err
 	}
@@ -717,7 +741,7 @@ func (m *stateMachine) stageMigrationOutbox(ctx context.Context, wb *metadb.Writ
 	if err := wb.UpsertHashSlotMigrationState(state); err != nil {
 		return pendingForwardDelta{}, false, err
 	}
-	pendingStates[hashSlot] = state
+	setPendingMigrationState(pendingStates, hashSlot, state)
 
 	forwardCmd := multiraft.Command{
 		SlotID:   cmd.SlotID,

@@ -339,7 +339,7 @@ func serviceShardKey(serviceID uint8) uint64 {
 	case RPCChannelAppend, RPCChannelAppendBatch,
 		RPCChannelAuthoritySend, RPCChannelQuorumExchange, RPCChannelQuorumExchangeCompact,
 		RPCDeliveryPush, RPCDeliveryPushBatch, RPCPresenceAuthority, RPCPresenceOwner,
-		RPCNodeSendPermissions, RPCSlotPermissionMetadataBatch,
+		RPCNodeSendPermissions, RPCNodeSendPermissionsBinary, RPCSlotPermissionMetadataBatch,
 		RPCSlotChannelMetadata, RPCSlotRuntimeMetadata,
 		RPCSlotUserMembership, RPCSlotIdentityMetadata,
 		RPCSlotSubscriberMetadata, RPCMessageUpdateHint,
@@ -433,7 +433,7 @@ func (s *TransportServer) serviceOptions(serviceID uint8) transport.ServiceOptio
 	// Mutations and mixed-purpose services keep running after caller cancellation;
 	// these read-only services may cooperatively stop once their caller is gone.
 	switch serviceID {
-	case RPCChannelLastVisible, RPCChannelConversationHeads, RPCChannelCommittedReads, RPCSlotStatus, RPCNodeSendPermissions, RPCNodeMessageUpdates, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotMQTTMetadata, RPCChannelMQTTConsumerRead, RPCChannelWillReceipt, RPCChannelMQTTOriginals:
+	case RPCChannelLastVisible, RPCChannelConversationHeads, RPCChannelCommittedReads, RPCSlotStatus, RPCNodeSendPermissions, RPCNodeSendPermissionsBinary, RPCNodeMessageUpdates, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotMQTTMetadata, RPCChannelMQTTConsumerRead, RPCChannelWillReceipt, RPCChannelMQTTOriginals:
 		opts.CancelRunning = true
 	}
 	// Audited synchronous hot-path services never retain ctx after handler return,
@@ -442,7 +442,7 @@ func (s *TransportServer) serviceOptions(serviceID uint8) transport.ServiceOptio
 	switch serviceID {
 	case MsgSlotRaft, MsgSlotRaftBatch, RPCControlRaft,
 		RPCChannelAuthoritySend, RPCChannelQuorumExchange, RPCChannelQuorumExchangeCompact,
-		RPCNodeSendPermissions, RPCNodeMessageUpdates, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotChannelMetadata, RPCSlotRuntimeMetadata, RPCSlotStatus,
+		RPCNodeSendPermissions, RPCNodeSendPermissionsBinary, RPCNodeMessageUpdates, RPCNodePermissionMetadataBatch, RPCNodeRuntimeMetadataBatch, RPCSlotChannelMetadata, RPCSlotRuntimeMetadata, RPCSlotStatus,
 		RPCPresenceAuthority, RPCDeliveryPush, RPCDeliveryPushBatch,
 		RPCChannelLastVisible, RPCChannelConversationHeads, RPCChannelCommittedReads:
 		opts.RecycleExecContext = true

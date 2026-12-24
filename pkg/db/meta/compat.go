@@ -138,7 +138,7 @@ func (db *DB) NewWriteBatch() *WriteBatch {
 	if db == nil || db.meta == nil {
 		return &WriteBatch{err: dberrors.ErrClosed}
 	}
-	return &WriteBatch{db: db, batch: db.meta.NewBatch(), migrationCreates: make(map[string]ChannelMigrationTask)}
+	return &WriteBatch{db: db, batch: db.meta.NewBatch()}
 }
 
 // SlotAppliedIndex returns the atomic state-machine watermark for slotID.
@@ -1605,6 +1605,9 @@ func (b *WriteBatch) CreateChannelMigrationTask(hashSlot uint16, task ChannelMig
 			return dberrors.ErrAlreadyExists
 		}
 		b.batch.migrationActive[string(activeKey)] = struct{}{}
+	}
+	if b.migrationCreates == nil {
+		b.migrationCreates = make(map[string]ChannelMigrationTask)
 	}
 	b.migrationCreates[string(primaryKey)] = task
 	b.batch.markSlotDirty(hs, dirtyMaskChannelMigration)
