@@ -155,12 +155,12 @@ func stageUpsertDeviceCredential(b *Batch, hashSlot HashSlot, cred DeviceCredent
 				return err
 			}
 			delete(group, victim.DeviceID)
-			state.tableRows[string(victimKey)] = tableRowOverlay{exists: false}
+			state.setTableRow(string(victimKey), tableRowOverlay{exists: false})
 		}
 		if err := batch.Set(primaryKey, value); err != nil {
 			return err
 		}
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: value, exists: true}
+		state.setTableRow(string(primaryKey), tableRowOverlay{value: value, exists: true})
 		return nil
 	})
 	return nil
@@ -190,7 +190,7 @@ func stageClearDeviceCredentials(b *Batch, hashSlot HashSlot, uid string, device
 			if err := batch.Delete(key); err != nil {
 				return err
 			}
-			state.tableRows[string(key)] = tableRowOverlay{exists: false}
+			state.setTableRow(string(key), tableRowOverlay{exists: false})
 			delete(group, deviceID)
 		}
 		return nil

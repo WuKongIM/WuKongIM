@@ -722,7 +722,7 @@ func (b *Batch) UpsertUserChannelMembership(hashSlot HashSlot, membership UserCh
 		if err != nil {
 			return err
 		}
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: value, exists: true}
+		state.setTableRow(string(primaryKey), tableRowOverlay{value: value, exists: true})
 		return nil
 	})
 	return nil
@@ -782,7 +782,7 @@ func applyEnsureUserChannelMembershipOp(state *batchCommitState, batch *engine.B
 	if err != nil {
 		return err
 	}
-	state.tableRows[string(primaryKey)] = tableRowOverlay{value: value, exists: true}
+	state.setTableRow(string(primaryKey), tableRowOverlay{value: value, exists: true})
 	return nil
 }
 
@@ -901,7 +901,7 @@ func (b *Batch) mutateUserChannelMembership(hashSlot HashSlot, uid string, key C
 		if err != nil {
 			return err
 		}
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: value, exists: true}
+		state.setTableRow(string(primaryKey), tableRowOverlay{value: value, exists: true})
 		return nil
 	})
 	return nil

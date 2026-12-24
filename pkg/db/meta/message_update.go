@@ -120,7 +120,7 @@ func stageUpdateRow[R any](t Table[R], state *batchCommitState, b *engine.Batch,
 	if err = t.stagePutIndexEntries(b, slot, row, pk, value); err != nil {
 		return err
 	}
-	state.tableRows[string(key)] = tableRowOverlay{value: value, exists: true}
+	state.setTableRow(string(key), tableRowOverlay{value: value, exists: true})
 	return nil
 }
 
@@ -762,7 +762,7 @@ func deleteChannelMessageUpdates(state *batchCommitState, b *engine.Batch, slot 
 		span := keycodec.NewPrefixSpan(prefix)
 		for key := range state.tableRows {
 			if strings.HasPrefix(key, string(prefix)) {
-				state.tableRows[key] = tableRowOverlay{exists: false}
+				state.setTableRow(key, tableRowOverlay{exists: false})
 			}
 		}
 		if err = b.DeleteRange(engine.Span{Start: span.Start, End: span.End}); err != nil {
@@ -777,7 +777,7 @@ func deleteChannelMessageUpdates(state *batchCommitState, b *engine.Batch, slot 
 		span := keycodec.NewPrefixSpan(prefix)
 		for key := range state.tableRows {
 			if strings.HasPrefix(key, string(prefix)) {
-				state.tableRows[key] = tableRowOverlay{exists: false}
+				state.setTableRow(key, tableRowOverlay{exists: false})
 			}
 		}
 		if err = b.DeleteRange(engine.Span{Start: span.Start, End: span.End}); err != nil {
@@ -788,7 +788,7 @@ func deleteChannelMessageUpdates(state *batchCommitState, b *engine.Batch, slot 
 	if err != nil {
 		return err
 	}
-	state.tableRows[string(key)] = tableRowOverlay{exists: false}
+	state.setTableRow(string(key), tableRowOverlay{exists: false})
 	return nil
 }
 
@@ -911,6 +911,6 @@ func deleteUpdateRow[R any](t Table[R], state *batchCommitState, b *engine.Batch
 	if err = b.Delete(key); err != nil {
 		return err
 	}
-	state.tableRows[string(key)] = tableRowOverlay{exists: false}
+	state.setTableRow(string(key), tableRowOverlay{exists: false})
 	return nil
 }

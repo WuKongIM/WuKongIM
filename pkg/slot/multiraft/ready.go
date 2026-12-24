@@ -78,12 +78,21 @@ func (s *storageAdapter) persistReady(ctx context.Context, ready raft.Ready) err
 }
 
 func (s *storageAdapter) persistReadyDurable(ctx context.Context, ready raft.Ready) (PersistentState, error) {
+	return s.persistReadyDurableInto(ctx, ready, nil)
+}
+
+func (s *storageAdapter) persistReadyDurableInto(ctx context.Context, ready raft.Ready, hsBuf *raftpb.HardState) (PersistentState, error) {
 	persist := PersistentState{}
 	needsSave := false
 
 	if !raft.IsEmptyHardState(ready.HardState) {
-		hs := ready.HardState
-		persist.HardState = &hs
+		if hsBuf != nil {
+			*hsBuf = ready.HardState
+			persist.HardState = hsBuf
+		} else {
+			hs := ready.HardState
+			persist.HardState = &hs
+		}
 		needsSave = true
 	}
 	if len(ready.Entries) > 0 {

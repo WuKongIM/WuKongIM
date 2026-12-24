@@ -78,18 +78,27 @@ func (g *slot) resetCheckpointAnchor(ctx context.Context, snapshot raftpb.Snapsh
 	if err := fsm.PersistRecoveryCheckpoint(ctx, proof); err != nil {
 		return err
 	}
-	g.checkpoint = &proof
+	g.checkpointBuf = proof
+	g.checkpoint = &g.checkpointBuf
+	return nil
+}
+
+func (g *slot) advanceCheckpointInPlace(entry raftpb.Entry) error {
+	if g.checkpoint == nil {
+		return nil
+	}
+	proof, err := advanceCheckpointProof(*g.checkpoint, entry, g.storageView.memory.confState, g.configAppliedIndexForSnapshot(entry.Index))
+	if err != nil {
+		return err
+	}
+	g.checkpointBuf = proof
+	g.checkpoint = &g.checkpointBuf
 	return nil
 }
 
 func (g *slot) advanceCheckpoint(entry raftpb.Entry) (*RecoveryCheckpoint, error) {
-	if g.checkpoint == nil {
-		return nil, nil
-	}
-	proof, err := advanceCheckpointProof(*g.checkpoint, entry, g.storageView.memory.confState, g.configAppliedIndexForSnapshot(entry.Index))
-	if err != nil {
+	if err := g.advanceCheckpointInPlace(entry); err != nil {
 		return nil, err
 	}
-	g.checkpoint = &proof
-	return &proof, nil
+	return g.checkpoint, nil
 }

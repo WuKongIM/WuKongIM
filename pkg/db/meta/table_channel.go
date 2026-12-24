@@ -241,7 +241,7 @@ func (b *Batch) DeleteChannel(hashSlot HashSlot, channelID string, channelType i
 			if err := engineBatch.Delete(directoryTaskKey); err != nil {
 				return err
 			}
-			state.tableRows[string(directoryTaskKey)] = tableRowOverlay{exists: false}
+			state.setTableRow(string(directoryTaskKey), tableRowOverlay{exists: false})
 			if exists {
 				runtimeKey := encodeChannelRuntimeMetaRowKey(hashSlot, channelID, channelType, channelRuntimeMetaPrimaryFamilyID)
 				runtimeMeta, runtimeExists, err := state.loadRuntimeMeta(ctx, hashSlot, runtimeKey, channelID, channelType)

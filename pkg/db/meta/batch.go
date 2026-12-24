@@ -61,13 +61,13 @@ type batchSlotAppliedOp struct {
 }
 
 type batchRecoveryCheckpointOp struct {
-	slotID      uint64
-	index       uint64
-	epoch       uint64
-	inlineProof [96]byte
-	proofLen    uint8
-	proofHeap   []byte
-	clear       bool
+	slotID    uint64
+	index     uint64
+	epoch     uint64
+	proofOff  int
+	proofLen  int
+	proofHeap []byte
+	clear     bool
 }
 
 type batchEnsurePersonTaskOp struct {
@@ -81,10 +81,11 @@ type batchEnsureMembershipOp struct {
 }
 
 const (
-	maxPooledMetaBatchBufs      = 64
-	maxPooledMetaBatchOps       = 256
-	maxPooledMetaBatchValueSlab = 16 << 10
-	maxPooledMetaBatchKeyBytes  = 512
+	maxPooledMetaBatchBufs          = 64
+	maxPooledMetaBatchOps           = 256
+	maxPooledMetaBatchValueSlab     = 16 << 10
+	maxPooledMetaBatchKeyBytes      = 512
+	maxPooledMetaBatchRecoveryProof = 4 << 10
 )
 
 // metaBatchBufs holds reusable grown slice backing buffers for MetaDB Batches.
@@ -96,6 +97,7 @@ type metaBatchBufs struct {
 	ensureMembershipOps []batchEnsureMembershipOp
 	hashSlots           []HashSlot
 	lockedSlots         []HashSlot
+	recoveryProofBuf    []byte
 	valueSlab           []byte
 	keyScratch1         []byte
 	keyScratch2         []byte
@@ -143,6 +145,7 @@ type Batch struct {
 	slotAppliedOps          []batchSlotAppliedOp
 	inlineRecovery          [1]batchRecoveryCheckpointOp
 	recoveryOps             []batchRecoveryCheckpointOp
+	recoveryProofBuf        []byte
 	inlineEnsurePersonTasks [2]batchEnsurePersonTaskOp
 	ensurePersonTaskOps     []batchEnsurePersonTaskOp
 	inlineEnsureMemberships [2]batchEnsureMembershipOp
@@ -243,6 +246,9 @@ func (db *MetaDB) NewBatch() *Batch {
 		if bufs.hashSlots != nil {
 			b.hashSlots = bufs.hashSlots[:0]
 		}
+		if bufs.recoveryProofBuf != nil {
+			b.recoveryProofBuf = bufs.recoveryProofBuf[:0]
+		}
 	}
 	return b
 }
@@ -283,6 +289,13 @@ func (b *Batch) Close() error {
 		} else {
 			bufs.lockedSlots = nil
 		}
+		if cap(b.recoveryProofBuf) > 0 {
+			if cap(b.recoveryProofBuf) <= maxPooledMetaBatchRecoveryProof {
+				bufs.recoveryProofBuf = b.recoveryProofBuf[:0]
+			} else {
+				bufs.recoveryProofBuf = nil
+			}
+		}
 		if cap(b.commitState.valueSlab) > 0 {
 			if cap(b.commitState.valueSlab) <= maxPooledMetaBatchValueSlab {
 				bufs.valueSlab = b.commitState.valueSlab[:0]
@@ -316,6 +329,7 @@ func (b *Batch) Close() error {
 	b.ops = nil
 	b.slotAppliedOps = nil
 	b.recoveryOps = nil
+	b.recoveryProofBuf = nil
 	b.ensurePersonTaskOps = nil
 	b.ensureMembershipOps = nil
 	b.lastSubscriberReadOp1 = 0
@@ -360,7 +374,7 @@ func (b *Batch) UpsertUser(hashSlot HashSlot, user User) error {
 		if err := batch.Set(key, value); err != nil {
 			return err
 		}
-		state.tableRows[string(key)] = tableRowOverlay{value: value, exists: true}
+		state.setTableRow(string(key), tableRowOverlay{value: value, exists: true})
 		return nil
 	})
 	return nil
@@ -630,7 +644,6 @@ func (b *Batch) Commit(ctx context.Context) error {
 			}
 			b.commitState = batchCommitState{
 				db:                    b.db,
-				tableRows:             make(map[string]tableRowOverlay),
 				ops:                   b.ops,
 				lastSubscriberReadOp1: b.lastSubscriberReadOp1,
 				keyScratch1:           keyScratch1,
@@ -802,7 +815,7 @@ func (b *Batch) executeOp(ctx context.Context, state *batchCommitState, engineBa
 	case metaBatchOpSlotAppliedIndex:
 		return applySlotAppliedIndexOp(engineBatch, &b.slotAppliedOps[op.argIdx])
 	case metaBatchOpRecoveryCheckpoint:
-		return applyRecoveryCheckpointOp(b.db, engineBatch, &b.recoveryOps[op.argIdx])
+		return applyRecoveryCheckpointOp(b.db, state, engineBatch, &b.recoveryOps[op.argIdx], b.recoveryProofBuf)
 	case metaBatchOpEnsurePersonDirectoryTask:
 		return applyEnsurePersonDirectoryTaskOp(ctx, state, engineBatch, &b.ensurePersonTaskOps[op.argIdx])
 	case metaBatchOpEnsureUserChannelMembership:
@@ -880,6 +893,13 @@ func (state *batchCommitState) hasLaterSubscriberReaderFor(hashSlot HashSlot, ch
 
 func (b *Batch) lockedOrderForTest() []HashSlot {
 	return append([]HashSlot(nil), b.lockedSlots...)
+}
+
+func (state *batchCommitState) setTableRow(key string, overlay tableRowOverlay) {
+	if state.tableRows == nil {
+		state.tableRows = make(map[string]tableRowOverlay, 4)
+	}
+	state.tableRows[key] = overlay
 }
 
 func (state *batchCommitState) markTableCreate(key []byte) {

@@ -12,6 +12,7 @@ import (
 
 	clusternet "github.com/WuKongIM/WuKongIM/pkg/cluster/net"
 	controller "github.com/WuKongIM/WuKongIM/pkg/controller"
+	"github.com/WuKongIM/WuKongIM/pkg/transport"
 	"go.etcd.io/raft/v3/raftpb"
 )
 
@@ -39,7 +40,8 @@ func EncodeRaftBatch(messages []raftpb.Message) ([]byte, error) {
 		return append(out, "[]"...), nil
 	}
 	if canFastEncodeScalarRaftBatch(messages) {
-		return encodeScalarRaftBatch(messages), nil
+		out := make([]byte, 0, estimateScalarRaftBatchSize(messages))
+		return appendScalarRaftBatch(out, messages), nil
 	}
 	payload, err := json.Marshal(messages)
 	if err != nil {
@@ -48,6 +50,36 @@ func EncodeRaftBatch(messages []raftpb.Message) ([]byte, error) {
 	out := make([]byte, 0, 2+len(payload))
 	out = clusternet.PutHeader(out, controlRPCVersion, controlKindRaftBatch)
 	return append(out, payload...), nil
+}
+
+// encodeRaftBatchBuffer encodes Controller Raft messages into a pooled
+// RPCRequestBuffer for zero-copy SendOwnedBuffer transmission.
+func encodeRaftBatchBuffer(messages []raftpb.Message) (transport.OwnedBuffer, error) {
+	if messages == nil {
+		rb, dst := transport.AcquireRPCRequestBuffer(6)
+		dst = clusternet.PutHeader(dst, controlRPCVersion, controlKindRaftBatch)
+		dst = append(dst, "null"...)
+		return rb.Finalize(dst), nil
+	}
+	if len(messages) == 0 {
+		rb, dst := transport.AcquireRPCRequestBuffer(4)
+		dst = clusternet.PutHeader(dst, controlRPCVersion, controlKindRaftBatch)
+		dst = append(dst, "[]"...)
+		return rb.Finalize(dst), nil
+	}
+	if canFastEncodeScalarRaftBatch(messages) {
+		rb, dst := transport.AcquireRPCRequestBuffer(estimateScalarRaftBatchSize(messages))
+		dst = appendScalarRaftBatch(dst, messages)
+		return rb.Finalize(dst), nil
+	}
+	payload, err := json.Marshal(messages)
+	if err != nil {
+		return transport.OwnedBuffer{}, err
+	}
+	rb, dst := transport.AcquireRPCRequestBuffer(2 + len(payload))
+	dst = clusternet.PutHeader(dst, controlRPCVersion, controlKindRaftBatch)
+	dst = append(dst, payload...)
+	return rb.Finalize(dst), nil
 }
 
 // DecodeRaftBatch decodes Controller Raft messages from cluster RPC.
@@ -82,14 +114,17 @@ func canFastEncodeScalarRaftBatch(messages []raftpb.Message) bool {
 	return true
 }
 
-func encodeScalarRaftBatch(messages []raftpb.Message) []byte {
+func estimateScalarRaftBatchSize(messages []raftpb.Message) int {
 	est := 4 + len(messages)*160
 	for i := range messages {
 		if len(messages[i].Context) > 0 {
 			est += 14 + base64.StdEncoding.EncodedLen(len(messages[i].Context))
 		}
 	}
-	out := make([]byte, 0, est)
+	return est
+}
+
+func appendScalarRaftBatch(out []byte, messages []raftpb.Message) []byte {
 	out = clusternet.PutHeader(out, controlRPCVersion, controlKindRaftBatch)
 	out = append(out, '[')
 	for i := range messages {

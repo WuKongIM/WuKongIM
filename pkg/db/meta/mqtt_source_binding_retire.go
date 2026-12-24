@@ -95,7 +95,7 @@ func stageMQTTBindingSystem(state *batchCommitState, b *engine.Batch, key, body 
 	if err := b.Set(key, value); err != nil {
 		return err
 	}
-	state.tableRows[string(key)] = tableRowOverlay{value: value, exists: true}
+	state.setTableRow(string(key), tableRowOverlay{value: value, exists: true})
 	return nil
 }
 
@@ -233,7 +233,7 @@ func (b *Batch) ClearMQTTReplayMarker(slot HashSlot, owner MQTTBindingOwner) (*M
 		if err = batch.Delete(mk); err != nil {
 			return err
 		}
-		state.tableRows[string(mk)] = tableRowOverlay{exists: false}
+		state.setTableRow(string(mk), tableRowOverlay{exists: false})
 		*result = MQTTSourceBindingResult{Status: MQTTSessionCASApplied}
 		return nil
 	})

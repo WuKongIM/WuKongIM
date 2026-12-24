@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"slices"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
@@ -59,6 +60,12 @@ func recoveryCheckpointKeyInto(buf *[32]byte, slotID uint64) []byte {
 	copy(buf[:n], recoveryCheckpointKeyPrefixBytes)
 	binary.BigEndian.PutUint64(buf[n:n+8], slotID)
 	return buf[:n+8]
+}
+
+// appendRecoveryCheckpointKey appends the slot recovery checkpoint key into dst.
+func appendRecoveryCheckpointKey(dst []byte, slotID uint64) []byte {
+	dst = append(dst, recoveryCheckpointKeyPrefixBytes...)
+	return binary.BigEndian.AppendUint64(dst, slotID)
 }
 
 func recoveryCheckpointKey(slotID uint64) []byte {
@@ -147,9 +154,10 @@ func (b *Batch) SetSlotRecoveryCheckpointAt(slotID, index uint64, proof []byte, 
 	op.slotID = slotID
 	op.index = index
 	op.epoch = epoch
-	if len(proof) <= len(op.inlineProof) {
-		op.proofLen = uint8(len(proof))
-		copy(op.inlineProof[:], proof)
+	if b.pooledBufs != nil && len(b.recoveryProofBuf)+len(proof) <= maxPooledMetaBatchRecoveryProof {
+		op.proofOff = len(b.recoveryProofBuf)
+		op.proofLen = len(proof)
+		b.recoveryProofBuf = append(b.recoveryProofBuf, proof...)
 	} else {
 		op.proofHeap = bytes.Clone(proof)
 	}
@@ -186,22 +194,31 @@ func (b *Batch) ClearSlotRecoveryCheckpoint(slotID, index uint64) error {
 	return nil
 }
 
-func applyRecoveryCheckpointOp(db *MetaDB, batch *engine.Batch, op *batchRecoveryCheckpointOp) error {
-	var keyBuf [32]byte
-	key := recoveryCheckpointKeyInto(&keyBuf, op.slotID)
+func applyRecoveryCheckpointOp(db *MetaDB, state *batchCommitState, batch *engine.Batch, op *batchRecoveryCheckpointOp, proofBuf []byte) error {
+	var key []byte
+	if state != nil {
+		key = appendRecoveryCheckpointKey(state.keyScratch1[:0], op.slotID)
+		state.keyScratch1 = key
+	} else {
+		key = recoveryCheckpointKey(op.slotID)
+	}
 	if op.clear {
 		batch.PreserveRecoveryCertificateAt(key, 0)
 		return batch.Delete(key)
 	}
 	proof := op.proofHeap
 	if proof == nil {
-		proof = op.inlineProof[:op.proofLen]
+		proof = proofBuf[op.proofOff : op.proofOff+op.proofLen]
 	}
 	valLen := 1 + 16 + 8 + len(proof) + 4
-	var stackVal [1 + 16 + 8 + 96 + 4]byte
 	var value []byte
-	if valLen <= len(stackVal) {
-		value = stackVal[:valLen]
+	priorSlabLen := 0
+	usedSlab := false
+	if state != nil {
+		priorSlabLen = len(state.valueSlab)
+		state.valueSlab = slices.Grow(state.valueSlab, valLen)[:priorSlabLen+valLen]
+		value = state.valueSlab[priorSlabLen : priorSlabLen+valLen]
+		usedSlab = true
 	} else {
 		value = make([]byte, valLen)
 	}
@@ -211,7 +228,11 @@ func applyRecoveryCheckpointOp(db *MetaDB, batch *engine.Batch, op *batchRecover
 	copy(value[25:], proof)
 	binary.BigEndian.PutUint32(value[len(value)-4:], crc32.ChecksumIEEE(value[:len(value)-4]))
 	batch.PreserveRecoveryCertificateAt(key, op.epoch)
-	return batch.Set(key, value)
+	err := batch.Set(key, value)
+	if usedSlab {
+		state.valueSlab = state.valueSlab[:priorSlabLen]
+	}
+	return err
 }
 
 // ClearSlotRecoveryCheckpoint forwards a known, currently unproven FSM write.

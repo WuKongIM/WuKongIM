@@ -1059,7 +1059,7 @@ func (b *WriteBatch) CreateUser(hashSlot uint16, user User) error {
 		if err := batch.Set(key, value); err != nil {
 			return err
 		}
-		state.tableRows[string(key)] = tableRowOverlay{value: append([]byte(nil), value...), exists: true}
+		state.setTableRow(string(key), tableRowOverlay{value: append([]byte(nil), value...), exists: true})
 		return nil
 	})
 	return nil

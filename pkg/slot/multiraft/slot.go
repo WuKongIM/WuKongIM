@@ -22,10 +22,14 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 )
 
+const maxRetainedApplyScratchCap = 64
+
 type slot struct {
 	// checkpoint is advanced only by the serialized apply/compaction owner.
-	checkpoint *RecoveryCheckpoint
-	clusterID  string
+	// checkpointBuf backs g.checkpoint inline to avoid per-entry heap escapes.
+	checkpoint    *RecoveryCheckpoint
+	checkpointBuf RecoveryCheckpoint
+	clusterID     string
 	// recovery tracks only the committed suffix present when this Slot opens.
 	recovery                     *recoveryReporter
 	recoveryFrom, recoveryTarget uint64
@@ -113,9 +117,16 @@ type slot struct {
 	maxApplyingTasks            int
 	resolutionBuf               []futureResolution
 	transportBuf                []Envelope
-	tickPending                 bool
-	tickCount                   int
-	lastKnownLeaderID           NodeID
+	// Bounded apply-owner scratch buffers reused across applyCommittedEntries
+	// calls (single-threaded per Slot via waitApplyIdle / single apply worker).
+	applyBatchEntries []raftpb.Entry
+	applyBatchProofs  []*RecoveryCheckpoint
+	applyProofValues  []RecoveryCheckpoint
+	applyCommands     []Command
+	applyFutures      []*future
+	tickPending       bool
+	tickCount         int
+	lastKnownLeaderID NodeID
 	// pendingLeaderTransferTarget records an expected transfer target until the next non-zero leader change is observed.
 	pendingLeaderTransferTarget NodeID
 	// durableAppliedIndex is the highest index that completed FSM apply and Storage.MarkApplied.
@@ -1284,149 +1295,53 @@ func (g *slot) applyCommittedEntries(
 	batchSM BatchStateMachine,
 	canBatch bool,
 ) ([]futureResolution, bool) {
-	// Collect contiguous normal entries for batched apply.
-	var batchEntries []raftpb.Entry
-	var batchProofs []*RecoveryCheckpoint
+	// Reuse bounded Slot-owned scratch buffers for contiguous normal entries.
+	batchEntries := g.applyBatchEntries[:0]
+	proofValues := g.applyProofValues[:0]
 	var lastCertified uint64
 	if g.checkpoint != nil {
 		lastCertified = g.checkpoint.AppliedIndex
 	}
 	var configChanged bool
-
-	flushBatch := func() bool {
-		if len(batchEntries) == 0 {
-			return true
+	defer func() {
+		clear(batchEntries)
+		if cap(batchEntries) <= maxRetainedApplyScratchCap {
+			g.applyBatchEntries = batchEntries[:0]
+		} else {
+			g.applyBatchEntries = nil
 		}
-		defer func() {
-			batchEntries = batchEntries[:0]
-			clear(batchProofs)
-			batchProofs = batchProofs[:0]
-		}()
-
-		if !canBatch || len(batchEntries) == 1 {
-			// Fall back to one-by-one Apply.
-			for i, entry := range batchEntries {
-				fut := g.proposalFuture(entry.Index, entry.Term)
-				var trackedAt time.Time
-				if fut != nil {
-					trackedAt = fut.trackedAt
-				}
-				fut.observeStageSince("meta_create_slot_raft_commit_wait", nil, trackedAt)
-				hashSlot, data, err := decodeProposalPayload(entry.Data)
-				if err != nil {
-					g.resolveProposal(entry.Index, entry.Term, Result{
-						Index: entry.Index,
-						Term:  entry.Term,
-					}, err)
-					g.fail(err)
-					return false
-				}
-				applyCtx := withProposalStageObservers(ctx, proposalStageObserversFromFutures([]*future{fut}))
-				started := time.Now()
-				result, err := g.stateMachine.Apply(applyCtx, Command{
-					Checkpoint: batchProofs[i],
-					SlotID:     g.id,
-					HashSlot:   hashSlot,
-					Index:      entry.Index,
-					Term:       entry.Term,
-					Data:       data,
-				})
-				fut.observeStage("meta_create_slot_fsm_apply", err, time.Since(started))
-				if err != nil {
-					g.resolveProposal(entry.Index, entry.Term, Result{
-						Index: entry.Index,
-						Term:  entry.Term,
-						Data:  result,
-					}, err)
-					g.fail(err)
-					return false
-				}
-				resolutions = append(resolutions, futureResolution{
-					kind:   controlPropose,
-					index:  entry.Index,
-					term:   entry.Term,
-					future: fut,
-					result: Result{
-						Index: entry.Index,
-						Term:  entry.Term,
-						Data:  result,
-					},
-				})
-				lastCertified = entry.Index
-			}
-			return true
+		clear(proofValues)
+		if cap(proofValues) <= maxRetainedApplyScratchCap {
+			g.applyProofValues = proofValues[:0]
+		} else {
+			g.applyProofValues = nil
 		}
-
-		// Batched apply.
-		cmds := make([]Command, len(batchEntries))
-		futures := g.proposalFutures(batchEntries)
-		for i, entry := range batchEntries {
-			hashSlot, data, err := decodeProposalPayload(entry.Data)
-			if err != nil {
-				g.resolveProposal(entry.Index, entry.Term, Result{
-					Index: entry.Index,
-					Term:  entry.Term,
-				}, err)
-				g.fail(err)
-				return false
-			}
-			cmds[i] = Command{
-				Checkpoint: batchProofs[i],
-				SlotID:     g.id,
-				HashSlot:   hashSlot,
-				Index:      entry.Index,
-				Term:       entry.Term,
-				Data:       data,
-			}
+		clear(g.applyBatchProofs)
+		if cap(g.applyBatchProofs) <= maxRetainedApplyScratchCap {
+			g.applyBatchProofs = g.applyBatchProofs[:0]
+		} else {
+			g.applyBatchProofs = nil
 		}
-		observeFuturesSince(futures, "meta_create_slot_raft_commit_wait", nil, func(f *future) time.Time {
-			if f == nil {
-				return time.Time{}
-			}
-			return f.trackedAt
-		})
-		applyCtx := withProposalStageObservers(ctx, proposalStageObserversFromFutures(futures))
-		started := time.Now()
-		results, err := batchSM.ApplyBatch(applyCtx, cmds)
-		observeFutures(futures, "meta_create_slot_fsm_apply", err, time.Since(started))
-		if err != nil {
-			// Resolve the last entry and fail the slot.
-			last := batchEntries[len(batchEntries)-1]
-			g.resolveProposal(last.Index, last.Term, Result{
-				Index: last.Index,
-				Term:  last.Term,
-			}, err)
-			g.fail(err)
-			return false
+		clear(g.applyCommands)
+		if cap(g.applyCommands) <= maxRetainedApplyScratchCap {
+			g.applyCommands = g.applyCommands[:0]
+		} else {
+			g.applyCommands = nil
 		}
-		lastCertified = batchEntries[len(batchEntries)-1].Index
-		for i, entry := range batchEntries {
-			var data []byte
-			if i < len(results) {
-				data = results[i]
-			}
-			resolutions = append(resolutions, futureResolution{
-				kind:   controlPropose,
-				index:  entry.Index,
-				term:   entry.Term,
-				future: futures[i],
-				result: Result{
-					Index: entry.Index,
-					Term:  entry.Term,
-					Data:  data,
-				},
-			})
+		clear(g.applyFutures)
+		if cap(g.applyFutures) <= maxRetainedApplyScratchCap {
+			g.applyFutures = g.applyFutures[:0]
+		} else {
+			g.applyFutures = nil
 		}
-		return true
-	}
+	}()
 
 	for _, entries := range entryGroups {
 		for _, entry := range entries {
 			*lastApplied = entry.Index
 			switch entry.Type {
 			case raftpb.EntryNormal:
-				proof, err := g.advanceCheckpoint(entry)
-				if err != nil {
+				if err := g.advanceCheckpointInPlace(entry); err != nil {
 					g.fail(err)
 					return resolutions, configChanged
 				}
@@ -1434,11 +1349,19 @@ func (g *slot) applyCommittedEntries(
 					continue
 				}
 				batchEntries = append(batchEntries, entry)
-				batchProofs = append(batchProofs, proof)
+				if g.checkpoint != nil {
+					proofValues = append(proofValues, *g.checkpoint)
+				}
 				continue
 			case raftpb.EntryConfChange:
 				// Flush pending normal entries before processing conf change.
-				if !flushBatch() {
+				var ok bool
+				resolutions, ok = g.flushApplyBatch(ctx, batchEntries, proofValues, resolutions, batchSM, canBatch, &lastCertified)
+				clear(batchEntries)
+				batchEntries = batchEntries[:0]
+				clear(proofValues)
+				proofValues = proofValues[:0]
+				if !ok {
 					return resolutions, configChanged
 				}
 				var cc raftpb.ConfChange
@@ -1466,7 +1389,13 @@ func (g *slot) applyCommittedEntries(
 				})
 			case raftpb.EntryConfChangeV2:
 				// Flush pending normal entries before processing conf change.
-				if !flushBatch() {
+				var ok bool
+				resolutions, ok = g.flushApplyBatch(ctx, batchEntries, proofValues, resolutions, batchSM, canBatch, &lastCertified)
+				clear(batchEntries)
+				batchEntries = batchEntries[:0]
+				clear(proofValues)
+				proofValues = proofValues[:0]
+				if !ok {
 					return resolutions, configChanged
 				}
 				var cc raftpb.ConfChangeV2
@@ -1493,20 +1422,192 @@ func (g *slot) applyCommittedEntries(
 					},
 				})
 			}
-			if _, err := g.advanceCheckpoint(entry); err != nil {
+			if err := g.advanceCheckpointInPlace(entry); err != nil {
 				g.fail(err)
 				return resolutions, configChanged
 			}
 		}
-
 	}
 	// Flush any remaining normal entries, then certify a config/noop-only tail.
-	if flushBatch() && g.checkpoint != nil && g.checkpoint.AppliedIndex > lastCertified {
+	var ok bool
+	resolutions, ok = g.flushApplyBatch(ctx, batchEntries, proofValues, resolutions, batchSM, canBatch, &lastCertified)
+	if ok && g.checkpoint != nil && g.checkpoint.AppliedIndex > lastCertified {
 		if err := g.stateMachine.(CheckpointStateMachine).PersistRecoveryCheckpoint(ctx, *g.checkpoint); err != nil {
 			g.fail(err)
 		}
 	}
 	return resolutions, configChanged
+}
+
+func (g *slot) flushApplyBatch(
+	ctx context.Context,
+	batchEntries []raftpb.Entry,
+	proofValues []RecoveryCheckpoint,
+	resolutions []futureResolution,
+	batchSM BatchStateMachine,
+	canBatch bool,
+	lastCertified *uint64,
+) ([]futureResolution, bool) {
+	if len(batchEntries) == 0 {
+		return resolutions, true
+	}
+	hasProofs := len(proofValues) == len(batchEntries)
+	var batchProofs []*RecoveryCheckpoint
+	if hasProofs {
+		if cap(g.applyBatchProofs) >= len(batchEntries) {
+			batchProofs = g.applyBatchProofs[:len(batchEntries)]
+		} else {
+			batchProofs = make([]*RecoveryCheckpoint, len(batchEntries))
+			g.applyBatchProofs = batchProofs
+		}
+		for i := range proofValues {
+			batchProofs[i] = &proofValues[i]
+		}
+	}
+
+	if !canBatch || len(batchEntries) == 1 {
+		// Fall back to one-by-one Apply.
+		for i, entry := range batchEntries {
+			fut := g.proposalFuture(entry.Index, entry.Term)
+			if fut != nil {
+				fut.observeStageSince("meta_create_slot_raft_commit_wait", nil, fut.trackedAt)
+			}
+			hashSlot, data, err := decodeProposalPayload(entry.Data)
+			if err != nil {
+				g.resolveProposal(entry.Index, entry.Term, Result{
+					Index: entry.Index,
+					Term:  entry.Term,
+				}, err)
+				g.fail(err)
+				return resolutions, false
+			}
+			applyCtx := ctx
+			if fut != nil && len(fut.observers) > 0 {
+				applyCtx = withProposalStageObservers(ctx, fut.observers)
+			}
+			var cp *RecoveryCheckpoint
+			if hasProofs {
+				cp = batchProofs[i]
+			}
+			var started time.Time
+			if fut != nil && len(fut.observers) > 0 {
+				started = time.Now()
+			}
+			result, err := g.stateMachine.Apply(applyCtx, Command{
+				Checkpoint: cp,
+				SlotID:     g.id,
+				HashSlot:   hashSlot,
+				Index:      entry.Index,
+				Term:       entry.Term,
+				Data:       data,
+			})
+			if fut != nil && len(fut.observers) > 0 {
+				fut.observeStage("meta_create_slot_fsm_apply", err, time.Since(started))
+			}
+			if err != nil {
+				g.resolveProposal(entry.Index, entry.Term, Result{
+					Index: entry.Index,
+					Term:  entry.Term,
+					Data:  result,
+				}, err)
+				g.fail(err)
+				return resolutions, false
+			}
+			resolutions = append(resolutions, futureResolution{
+				kind:   controlPropose,
+				index:  entry.Index,
+				term:   entry.Term,
+				future: fut,
+				result: Result{
+					Index: entry.Index,
+					Term:  entry.Term,
+					Data:  result,
+				},
+			})
+			*lastCertified = entry.Index
+		}
+		return resolutions, true
+	}
+
+	// Batched apply.
+	var cmds []Command
+	if cap(g.applyCommands) >= len(batchEntries) {
+		cmds = g.applyCommands[:len(batchEntries)]
+	} else {
+		cmds = make([]Command, len(batchEntries))
+		g.applyCommands = cmds
+	}
+	futures := g.proposalFuturesInto(batchEntries, g.applyFutures)
+	g.applyFutures = futures
+	for i, entry := range batchEntries {
+		hashSlot, data, err := decodeProposalPayload(entry.Data)
+		if err != nil {
+			g.resolveProposal(entry.Index, entry.Term, Result{
+				Index: entry.Index,
+				Term:  entry.Term,
+			}, err)
+			g.fail(err)
+			return resolutions, false
+		}
+		var cp *RecoveryCheckpoint
+		if hasProofs {
+			cp = batchProofs[i]
+		}
+		cmds[i] = Command{
+			Checkpoint: cp,
+			SlotID:     g.id,
+			HashSlot:   hashSlot,
+			Index:      entry.Index,
+			Term:       entry.Term,
+			Data:       data,
+		}
+	}
+	hasObserver := false
+	for _, f := range futures {
+		if f != nil && len(f.observers) > 0 {
+			hasObserver = true
+			f.observeStageSince("meta_create_slot_raft_commit_wait", nil, f.trackedAt)
+		}
+	}
+	applyCtx := ctx
+	var started time.Time
+	if hasObserver {
+		applyCtx = withProposalStageObservers(ctx, proposalStageObserversFromFutures(futures))
+		started = time.Now()
+	}
+	results, err := batchSM.ApplyBatch(applyCtx, cmds)
+	if hasObserver {
+		observeFutures(futures, "meta_create_slot_fsm_apply", err, time.Since(started))
+	}
+	if err != nil {
+		// Resolve the last entry and fail the slot.
+		last := batchEntries[len(batchEntries)-1]
+		g.resolveProposal(last.Index, last.Term, Result{
+			Index: last.Index,
+			Term:  last.Term,
+		}, err)
+		g.fail(err)
+		return resolutions, false
+	}
+	*lastCertified = batchEntries[len(batchEntries)-1].Index
+	for i, entry := range batchEntries {
+		var data []byte
+		if i < len(results) {
+			data = results[i]
+		}
+		resolutions = append(resolutions, futureResolution{
+			kind:   controlPropose,
+			index:  entry.Index,
+			term:   entry.Term,
+			future: futures[i],
+			result: Result{
+				Index: entry.Index,
+				Term:  entry.Term,
+				Data:  data,
+			},
+		})
+	}
+	return resolutions, true
 }
 
 // proposalEnvelopeSize is [hashSlot:2][createdAtMS:8] before the Slot FSM command.
@@ -1542,7 +1643,17 @@ func (g *slot) proposalFuture(index, term uint64) *future {
 }
 
 func (g *slot) proposalFutures(entries []raftpb.Entry) []*future {
-	futures := make([]*future, len(entries))
+	return g.proposalFuturesInto(entries, nil)
+}
+
+func (g *slot) proposalFuturesInto(entries []raftpb.Entry, dst []*future) []*future {
+	var futures []*future
+	if cap(dst) >= len(entries) {
+		futures = dst[:len(entries)]
+		clear(futures)
+	} else {
+		futures = make([]*future, len(entries))
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 

@@ -252,7 +252,7 @@ func (b *Batch) UpsertUserCMDChannelMembership(hashSlot HashSlot, membership Use
 		if err := batch.Set(primaryKey, value); err != nil {
 			return err
 		}
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: append([]byte(nil), value...), exists: true}
+		state.setTableRow(string(primaryKey), tableRowOverlay{value: append([]byte(nil), value...), exists: true})
 		return nil
 	})
 	return nil
@@ -317,7 +317,7 @@ func (b *Batch) mutateUserCMDChannelMembership(hashSlot HashSlot, membership Use
 		if err := batch.Set(primaryKey, value); err != nil {
 			return err
 		}
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: append([]byte(nil), value...), exists: true}
+		state.setTableRow(string(primaryKey), tableRowOverlay{value: append([]byte(nil), value...), exists: true})
 		return nil
 	})
 	return nil

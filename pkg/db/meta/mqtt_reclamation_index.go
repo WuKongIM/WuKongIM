@@ -183,7 +183,7 @@ func (b *Batch) BuildMQTTReclamationIndex(slot HashSlot) (*MQTTReclamationIndexR
 		if err = batch.Set(key, value); err != nil {
 			return err
 		}
-		state.tableRows[string(key)] = tableRowOverlay{value: value, exists: true}
+		state.setTableRow(string(key), tableRowOverlay{value: value, exists: true})
 		*result = MQTTReclamationIndexResult{Scanned: len(keys), Done: done}
 		return nil
 	})

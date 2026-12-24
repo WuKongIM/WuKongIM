@@ -149,7 +149,7 @@ func (b *Batch) UpsertChannelLatest(hashSlot HashSlot, latest ChannelLatest) err
 			return err
 		}
 		value := encodeChannelLatestValue(next)
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: append([]byte(nil), value...), exists: true}
+		state.setTableRow(string(primaryKey), tableRowOverlay{value: append([]byte(nil), value...), exists: true})
 		return nil
 	})
 	return nil
