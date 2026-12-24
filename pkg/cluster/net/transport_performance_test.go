@@ -32,6 +32,7 @@ func TestTransportBudgetsPreserveMutationAndBackupPolicies(t *testing.T) {
 		{RPCChannelCommittedReads, true, 30 * time.Second},
 		{RPCSlotMQTTMetadata, true, 30 * time.Second},
 		{RPCNodeSendPermissions, true, 30 * time.Second},
+		{RPCNodeSendPermissionsBinary, true, 30 * time.Second},
 		{RPCNodeMessageUpdates, true, 30 * time.Second},
 		{RPCNodePermissionMetadataBatch, true, 30 * time.Second},
 		{RPCNodeRuntimeMetadataBatch, true, 30 * time.Second},

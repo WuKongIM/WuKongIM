@@ -84,8 +84,18 @@ type Store struct {
 	permissionWaiting      atomic.Int64
 	permissionInflight     atomic.Int64
 	permissionObserver     SendPermissionObserver
-	cluster                Cluster
-	db                     *metadb.DB
+	// sendPermissionBinaryEnabled is true when cluster supports service-ID-routed
+	// promoted RPC registration, enabling compact binary RPCNodeSendPermissionsBinary
+	// (117) with automatic ErrServiceNotFound fallback to legacy JSON service 91.
+	sendPermissionBinaryEnabled bool
+	// sendPermissionBinaryHasUnsupported is a zero-lock fast-path flag that stays
+	// false when all peers support RPCNodeSendPermissionsBinary (117).
+	sendPermissionBinaryHasUnsupported atomic.Bool
+	sendPermissionBinaryMu             sync.Mutex
+	sendPermissionBinaryUnsupported    map[multiraft.NodeID]time.Time
+	sendPermissionBinaryCooldown       time.Duration
+	cluster                            Cluster
+	db                                 *metadb.DB
 	// messageUpdateObserver observes serving edit reads; nil disables timing.
 	messageUpdateObserver MessageUpdateReadObserver
 }
@@ -93,7 +103,7 @@ type Store struct {
 // New creates a Store.
 func New(cluster Cluster, db *metadb.DB) *Store {
 	store := &Store{cluster: cluster, db: db}
-	registerStoreRPCHandlers(cluster, store)
+	store.sendPermissionBinaryEnabled = registerStoreRPCHandlers(cluster, store)
 	return store
 }
 
@@ -104,12 +114,13 @@ func NewChannelMetadataStore(cluster Cluster, db *metadb.DB, observers ...Messag
 	if len(observers) != 0 && observers[0] != nil && observers[0].MessageUpdateReadObservationEnabled() {
 		store.messageUpdateObserver = observers[0]
 	}
-	registerSelectedStoreRPCHandlers(cluster, []storeRPCRegistration{
+	store.sendPermissionBinaryEnabled = registerSelectedStoreRPCHandlers(cluster, []storeRPCRegistration{
 		{serviceID: identityRPCServiceID, handler: store.handleDeviceIdentityRPC},
 		{serviceID: runtimeMetaRPCServiceID, handler: store.handleRuntimeMetaRPC},
 		{serviceID: subscriberRPCServiceID, handler: store.handleSubscriberRPC},
 		{serviceID: channelRPCServiceID, handler: store.handleChannelRPC},
 		{serviceID: permissionBatchRPCServiceID, handler: store.handlePermissionBatchRPC},
+		{serviceID: sendPermissionBinaryRPCServiceID, handler: store.handleSendPermissionBinaryRPC, ownedHandler: store.handleSendPermissionBinaryRPCOwned},
 		{serviceID: sendPermissionRPCServiceID, handler: store.handleSendPermissionRPC, ownedHandler: store.handleSendPermissionRPCOwned},
 		{serviceID: membershipRPCServiceID, handler: store.handleMembershipRPC, ownedHandler: store.handleMembershipRPCOwned},
 		{serviceID: messageUpdateRPCServiceID, handler: store.handleMessageUpdateReadRPC},

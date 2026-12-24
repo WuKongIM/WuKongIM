@@ -42,7 +42,7 @@ func TestServiceShardKeyTrafficClassIsolationOptContract(t *testing.T) {
 		RPCChannelAppend, RPCChannelAppendBatch,
 		RPCChannelAuthoritySend, RPCChannelQuorumExchange, RPCChannelQuorumExchangeCompact,
 		RPCDeliveryPush, RPCDeliveryPushBatch, RPCPresenceAuthority, RPCPresenceOwner,
-		RPCNodeSendPermissions, RPCSlotPermissionMetadataBatch,
+		RPCNodeSendPermissions, RPCNodeSendPermissionsBinary, RPCSlotPermissionMetadataBatch,
 		RPCSlotChannelMetadata, RPCSlotRuntimeMetadata,
 		RPCSlotUserMembership, RPCSlotIdentityMetadata,
 		RPCSlotSubscriberMetadata, RPCMessageUpdateHint,

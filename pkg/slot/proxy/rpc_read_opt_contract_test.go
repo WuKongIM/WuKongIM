@@ -38,6 +38,8 @@ func TestNewChannelMetadataStoreRegistersOwnedReadHandlersContract(t *testing.T)
 	NewChannelMetadataStore(cluster, nil)
 
 	wantOwned := []uint8{
+		sendPermissionBinaryRPCServiceID,
+		sendPermissionRPCServiceID,
 		membershipRPCServiceID,
 		nodeMessageUpdateRPCServiceID,
 		nodePermissionBatchRPCServiceID,

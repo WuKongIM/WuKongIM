@@ -52,11 +52,18 @@ func EncodeRaftBatch(messages []raftpb.Message) ([]byte, error) {
 
 // DecodeRaftBatch decodes Controller Raft messages from cluster RPC.
 func DecodeRaftBatch(data []byte) ([]raftpb.Message, error) {
+	return DecodeRaftBatchInto(data, nil)
+}
+
+// DecodeRaftBatchInto decodes Controller Raft messages from cluster RPC into
+// dst when the wire payload uses the scalar fast path, preserving DecodeRaftBatch
+// semantics while letting serial handlers reuse backing storage across calls.
+func DecodeRaftBatchInto(data []byte, dst []raftpb.Message) ([]raftpb.Message, error) {
 	payload, err := clusternet.CheckHeader(data, controlRPCVersion, controlKindRaftBatch)
 	if err != nil {
 		return nil, err
 	}
-	if messages, ok := decodeScalarRaftBatchJSON(payload); ok {
+	if messages, ok := decodeScalarRaftBatchJSONInto(payload, dst); ok {
 		return messages, nil
 	}
 	var messages []raftpb.Message
@@ -134,6 +141,10 @@ func encodeScalarRaftBatch(messages []raftpb.Message) []byte {
 }
 
 func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
+	return decodeScalarRaftBatchJSONInto(payload, nil)
+}
+
+func decodeScalarRaftBatchJSONInto(payload []byte, dst []raftpb.Message) ([]raftpb.Message, bool) {
 	if bytes.Equal(payload, []byte("null")) {
 		return nil, true
 	}
@@ -147,11 +158,20 @@ func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
 	if count == 0 {
 		return nil, false
 	}
-	out := make([]raftpb.Message, 0, count)
+	var out []raftpb.Message
+	if cap(dst) >= count {
+		out = dst[:0]
+	} else {
+		out = make([]raftpb.Message, 0, count)
+	}
+	fail := func() ([]raftpb.Message, bool) {
+		clear(out)
+		return nil, false
+	}
 	pos := 1
 	for {
 		if pos >= len(payload) || payload[pos] != '{' {
-			return nil, false
+			return fail()
 		}
 		pos++
 		var msg raftpb.Message
@@ -160,23 +180,23 @@ func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
 		} else {
 			for {
 				if pos >= len(payload) || payload[pos] != '"' {
-					return nil, false
+					return fail()
 				}
 				pos++
 				kStart := pos
 				for pos < len(payload) && payload[pos] != '"' {
 					if payload[pos] == '\\' {
-						return nil, false
+						return fail()
 					}
 					pos++
 				}
 				if pos >= len(payload) {
-					return nil, false
+					return fail()
 				}
 				key := payload[kStart:pos]
 				pos++ // skip '"'
 				if pos >= len(payload) || payload[pos] != ':' {
-					return nil, false
+					return fail()
 				}
 				pos++ // skip ':'
 
@@ -184,66 +204,66 @@ func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
 				case "type":
 					v, next, ok := parseFastJSONUint64(payload, pos)
 					if !ok || v > math.MaxInt32 {
-						return nil, false
+						return fail()
 					}
 					if _, valid := raftpb.MessageType_name[int32(v)]; !valid {
-						return nil, false
+						return fail()
 					}
 					msg.Type = raftpb.MessageType(v)
 					pos = next
 				case "to":
 					v, next, ok := parseFastJSONUint64(payload, pos)
 					if !ok {
-						return nil, false
+						return fail()
 					}
 					msg.To = v
 					pos = next
 				case "from":
 					v, next, ok := parseFastJSONUint64(payload, pos)
 					if !ok {
-						return nil, false
+						return fail()
 					}
 					msg.From = v
 					pos = next
 				case "term":
 					v, next, ok := parseFastJSONUint64(payload, pos)
 					if !ok {
-						return nil, false
+						return fail()
 					}
 					msg.Term = v
 					pos = next
 				case "logTerm":
 					v, next, ok := parseFastJSONUint64(payload, pos)
 					if !ok {
-						return nil, false
+						return fail()
 					}
 					msg.LogTerm = v
 					pos = next
 				case "index":
 					v, next, ok := parseFastJSONUint64(payload, pos)
 					if !ok {
-						return nil, false
+						return fail()
 					}
 					msg.Index = v
 					pos = next
 				case "commit":
 					v, next, ok := parseFastJSONUint64(payload, pos)
 					if !ok {
-						return nil, false
+						return fail()
 					}
 					msg.Commit = v
 					pos = next
 				case "vote":
 					v, next, ok := parseFastJSONUint64(payload, pos)
 					if !ok {
-						return nil, false
+						return fail()
 					}
 					msg.Vote = v
 					pos = next
 				case "rejectHint":
 					v, next, ok := parseFastJSONUint64(payload, pos)
 					if !ok {
-						return nil, false
+						return fail()
 					}
 					msg.RejectHint = v
 					pos = next
@@ -255,7 +275,7 @@ func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
 						msg.Reject = true
 						pos += 4
 					} else {
-						return nil, false
+						return fail()
 					}
 				case "entries":
 					if hasPrefixAt(payload, pos, "null") {
@@ -265,7 +285,7 @@ func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
 						msg.Entries = []raftpb.Entry{}
 						pos += 2
 					} else {
-						return nil, false
+						return fail()
 					}
 				case "responses":
 					if hasPrefixAt(payload, pos, "null") {
@@ -275,14 +295,14 @@ func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
 						msg.Responses = []raftpb.Message{}
 						pos += 2
 					} else {
-						return nil, false
+						return fail()
 					}
 				case "snapshot":
 					if hasPrefixAt(payload, pos, "null") {
 						msg.Snapshot = nil
 						pos += 4
 					} else {
-						return nil, false
+						return fail()
 					}
 				case "context":
 					if hasPrefixAt(payload, pos, "null") {
@@ -293,12 +313,12 @@ func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
 						vStart := pos
 						for pos < len(payload) && payload[pos] != '"' {
 							if payload[pos] == '\\' {
-								return nil, false
+								return fail()
 							}
 							pos++
 						}
 						if pos >= len(payload) {
-							return nil, false
+							return fail()
 						}
 						rawB64 := payload[vStart:pos]
 						pos++ // skip '"'
@@ -308,19 +328,19 @@ func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
 							decoded := make([]byte, base64.StdEncoding.DecodedLen(len(rawB64)))
 							n, err := base64.StdEncoding.Decode(decoded, rawB64)
 							if err != nil {
-								return nil, false
+								return fail()
 							}
 							msg.Context = decoded[:n]
 						}
 					} else {
-						return nil, false
+						return fail()
 					}
 				default:
-					return nil, false
+					return fail()
 				}
 
 				if pos >= len(payload) {
-					return nil, false
+					return fail()
 				}
 				if payload[pos] == ',' {
 					pos++
@@ -330,12 +350,12 @@ func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
 					pos++
 					break
 				}
-				return nil, false
+				return fail()
 			}
 		}
 		out = append(out, msg)
 		if pos >= len(payload) {
-			return nil, false
+			return fail()
 		}
 		if payload[pos] == ',' {
 			pos++
@@ -345,10 +365,10 @@ func decodeScalarRaftBatchJSON(payload []byte) ([]raftpb.Message, bool) {
 			pos++
 			break
 		}
-		return nil, false
+		return fail()
 	}
 	if pos != len(payload) {
-		return nil, false
+		return fail()
 	}
 	return out, true
 }

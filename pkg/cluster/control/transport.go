@@ -304,11 +304,44 @@ func NewRaftHandler(stepper raftStepper) clusternet.Handler {
 }
 
 func newRaftHandler(stepper raftStepper, stepTimeout time.Duration) clusternet.Handler {
+	const maxRetainedMessages = 64
+	var scratchMu sync.Mutex
+	var scratch []raftpb.Message
 	return clusternet.HandlerFunc(func(ctx context.Context, payload []byte) ([]byte, error) {
-		messages, err := DecodeRaftBatch(payload)
+		scratchMu.Lock()
+		buf := scratch
+		scratch = nil
+		scratchMu.Unlock()
+
+		messages, err := DecodeRaftBatchInto(payload, buf)
 		if err != nil {
+			if cap(buf) > 0 && cap(buf) <= maxRetainedMessages {
+				clear(buf[:cap(buf)])
+				scratchMu.Lock()
+				if scratch == nil {
+					scratch = buf[:0]
+				}
+				scratchMu.Unlock()
+			}
 			return nil, err
 		}
+		defer func() {
+			var recycle []raftpb.Message
+			if cap(messages) > 0 && cap(messages) <= maxRetainedMessages {
+				clear(messages)
+				recycle = messages[:0]
+			} else if cap(buf) > 0 && cap(buf) <= maxRetainedMessages {
+				clear(buf[:cap(buf)])
+				recycle = buf[:0]
+			}
+			if recycle != nil {
+				scratchMu.Lock()
+				if scratch == nil {
+					scratch = recycle
+				}
+				scratchMu.Unlock()
+			}
+		}()
 		for _, msg := range messages {
 			if stepper == nil {
 				continue
