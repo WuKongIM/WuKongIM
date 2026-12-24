@@ -123,7 +123,7 @@ func pruneMessageUpdate(state *batchCommitState, b *engine.Batch, hs HashSlot, p
 	// Retried commands later in this apply batch must not see deleted results.
 	for key := range state.tableRows {
 		if len(key) >= len(prefix) && key[:len(prefix)] == string(prefix) {
-			state.tableRows[key] = tableRowOverlay{exists: false}
+			state.setTableRow(key, tableRowOverlay{exists: false})
 		}
 	}
 	return nil

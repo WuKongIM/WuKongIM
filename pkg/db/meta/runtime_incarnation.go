@@ -67,7 +67,7 @@ func retireRuntimeDirectory(ctx context.Context, state *batchCommitState, batch 
 	if err := batch.Delete(taskKey); err != nil {
 		return err
 	}
-	state.tableRows[string(taskKey)] = tableRowOverlay{exists: false}
+	state.setTableRow(string(taskKey), tableRowOverlay{exists: false})
 	channelKey := encodeChannelRowKey(slot, m.ChannelID, m.ChannelType, channelPrimaryFamilyID)
 	channel, found, err := state.loadChannel(ctx, channelKey, m.ChannelID, m.ChannelType)
 	if err != nil || !found {
@@ -135,7 +135,7 @@ func retireRuntimeAuthority(state *batchCommitState, b *engine.Batch, slot HashS
 	if state.tableRows == nil {
 		state.tableRows = make(map[string]tableRowOverlay)
 	}
-	state.tableRows[string(key)] = tableRowOverlay{value: v, exists: true}
+	state.setTableRow(string(key), tableRowOverlay{value: v, exists: true})
 	return nil
 }
 

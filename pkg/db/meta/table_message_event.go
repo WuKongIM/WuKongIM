@@ -401,9 +401,9 @@ func (b *Batch) AppendMessageEvent(hashSlot HashSlot, event MessageEventAppend) 
 		if err := batch.Set(appliedKey, appliedValue); err != nil {
 			return err
 		}
-		state.tableRows[string(stateKey)] = tableRowOverlay{value: append([]byte(nil), stateValue...), exists: true}
-		state.tableRows[string(cursorKey)] = tableRowOverlay{value: append([]byte(nil), cursorValue...), exists: true}
-		state.tableRows[string(appliedKey)] = tableRowOverlay{value: append([]byte(nil), appliedValue...), exists: true}
+		state.setTableRow(string(stateKey), tableRowOverlay{value: append([]byte(nil), stateValue...), exists: true})
+		state.setTableRow(string(cursorKey), tableRowOverlay{value: append([]byte(nil), cursorValue...), exists: true})
+		state.setTableRow(string(appliedKey), tableRowOverlay{value: append([]byte(nil), appliedValue...), exists: true})
 		return nil
 	})
 	return result, nil

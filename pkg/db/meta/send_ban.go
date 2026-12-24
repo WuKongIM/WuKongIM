@@ -129,7 +129,7 @@ func (b *WriteBatch) ApplySendBan(hashSlot uint16, q SendBanMutation) (*SendBanR
 			if err := batch.Set(key, value); err != nil {
 				return err
 			}
-			state.tableRows[string(key)] = tableRowOverlay{value: value, exists: true}
+			state.setTableRow(string(key), tableRowOverlay{value: value, exists: true})
 		} else {
 			channel.SendBan, channel.SendBanVersion = result.SendBan, result.Version
 			shard := &Shard{db: state.db, hashSlot: hs}

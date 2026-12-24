@@ -282,7 +282,7 @@ func (b *WriteBatch) ReplayFormat1ChannelPolicy(hashSlot uint16, ch Channel, con
 			if err := batch.Set(witness, nil); err != nil {
 				return err
 			}
-			state.tableRows[string(witness)] = tableRowOverlay{exists: true}
+			state.setTableRow(string(witness), tableRowOverlay{exists: true})
 		}
 		if ch.ChannelType == 1 {
 			key := encodeUserRowKey(hs, ch.ChannelID, userPrimaryFamilyID)
@@ -302,7 +302,7 @@ func (b *WriteBatch) ReplayFormat1ChannelPolicy(hashSlot uint16, ch Channel, con
 			if err := batch.Set(key, raw); err != nil {
 				return err
 			}
-			state.tableRows[string(key)] = tableRowOverlay{value: raw, exists: true}
+			state.setTableRow(string(key), tableRowOverlay{value: raw, exists: true})
 		}
 		if deleted {
 			return nil

@@ -501,7 +501,7 @@ func (t Table[R]) StageDelete(b *Batch, hashSlot HashSlot, pk KeyParts) error {
 		if err := batch.Delete(primaryKey); err != nil {
 			return err
 		}
-		state.tableRows[string(primaryKey)] = tableRowOverlay{exists: false}
+		state.setTableRow(string(primaryKey), tableRowOverlay{exists: false})
 		return nil
 	})
 	return nil
@@ -641,7 +641,7 @@ func (t Table[R]) stageWrite(b *Batch, hashSlot HashSlot, row R, mode tableWrite
 		if err := t.stagePutIndexEntries(batch, hashSlot, row, pk, value); err != nil {
 			return err
 		}
-		state.tableRows[string(primaryKey)] = tableRowOverlay{value: append([]byte(nil), value...), exists: true}
+		state.setTableRow(string(primaryKey), tableRowOverlay{value: append([]byte(nil), value...), exists: true})
 		return nil
 	})
 	return nil

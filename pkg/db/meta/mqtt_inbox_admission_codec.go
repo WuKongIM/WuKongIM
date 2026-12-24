@@ -98,6 +98,6 @@ func stageMQTTInboxAdmission(state *batchCommitState, b *engine.Batch, key []byt
 	if err = b.Set(key, value); err != nil {
 		return err
 	}
-	state.tableRows[string(key)] = tableRowOverlay{value: value, exists: true}
+	state.setTableRow(string(key), tableRowOverlay{value: value, exists: true})
 	return nil
 }

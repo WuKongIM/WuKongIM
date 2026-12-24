@@ -282,7 +282,7 @@ func applyEnsurePersonDirectoryTaskOp(ctx context.Context, state *batchCommitSta
 	if err := batch.Set(primaryKey, value); err != nil {
 		return err
 	}
-	state.tableRows[string(primaryKey)] = tableRowOverlay{value: value, exists: true}
+	state.setTableRow(string(primaryKey), tableRowOverlay{value: value, exists: true})
 	return nil
 }
 
@@ -330,7 +330,7 @@ func (b *Batch) CompletePersonDirectoryTask(hashSlot HashSlot, location PersonDi
 		if err := batch.Delete(primaryKey); err != nil {
 			return err
 		}
-		state.tableRows[string(primaryKey)] = tableRowOverlay{exists: false}
+		state.setTableRow(string(primaryKey), tableRowOverlay{exists: false})
 		channel.DirectoryProjectionState = DirectoryProjectionReady
 		shard := &Shard{db: state.db, hashSlot: hashSlot}
 		if err := shard.stageChannel(batch, channelKey, channel); err != nil {

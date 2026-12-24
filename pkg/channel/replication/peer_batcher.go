@@ -86,9 +86,12 @@ type peerBatcher struct {
 	progress    chan struct{}
 	// scratchMu guards instance-scoped reusable peerDrainScratch buffers so
 	// hot peer workers survive GC cycles without repeatedly reallocating large
-	// ExchangeItemResult and peerExchangeResult slices.
+	// ExchangeItemResult and peerExchangeResult slices. bgScratchFree isolates
+	// background trailing workers from foreground workers so larger trailing
+	// batches never inflate foreground scratch capacities.
 	scratchMu     sync.Mutex
 	scratchFree   []*peerDrainScratch
+	bgScratchFree []*peerDrainScratch
 	scratchClosed bool
 
 	// exchangeTimers pools reusable AfterFunc timers scoped to cfg.OwnerContext.
@@ -800,6 +803,7 @@ func (b *peerBatcher) drainAccepted() bool {
 		b.scratchMu.Lock()
 		b.scratchClosed = true
 		b.scratchFree = nil
+		b.bgScratchFree = nil
 		b.scratchMu.Unlock()
 		b.closePaceTimersLocked()
 		if b.exchangeTimers != nil {
@@ -1127,7 +1131,8 @@ const (
 	initialPooledPeerDrainCap = 4
 	// Align retained drain scratch capacity with MaxExchangeBatchItems (256) so
 	// coalesced 65..256-item quorum batches do not churn large slices every turn.
-	maxPooledPeerDrainCap = MaxExchangeBatchItems
+	maxPooledPeerDrainCap  = MaxExchangeBatchItems
+	maxPooledBgScratchFree = 4
 )
 
 func nextPooledDrainCap(want int) int {
@@ -1162,7 +1167,22 @@ type peerDrainScratch struct {
 }
 
 func (b *peerBatcher) borrowDrainScratch() *peerDrainScratch {
+	return b.borrowDrainScratchFor(peerWorkUrgent)
+}
+
+func (b *peerBatcher) borrowDrainScratchFor(class peerWorkClass) *peerDrainScratch {
 	b.scratchMu.Lock()
+	if class == peerWorkBackground {
+		if n := len(b.bgScratchFree); n > 0 {
+			s := b.bgScratchFree[n-1]
+			b.bgScratchFree[n-1] = nil
+			b.bgScratchFree = b.bgScratchFree[:n-1]
+			b.scratchMu.Unlock()
+			return s
+		}
+		b.scratchMu.Unlock()
+		return &peerDrainScratch{}
+	}
 	if n := len(b.scratchFree); n > 0 {
 		s := b.scratchFree[n-1]
 		b.scratchFree[n-1] = nil
@@ -1175,6 +1195,10 @@ func (b *peerBatcher) borrowDrainScratch() *peerDrainScratch {
 }
 
 func (b *peerBatcher) releaseDrainScratch(s *peerDrainScratch) {
+	b.releaseDrainScratchFor(peerWorkUrgent, s)
+}
+
+func (b *peerBatcher) releaseDrainScratchFor(class peerWorkClass, s *peerDrainScratch) {
 	if s == nil {
 		return
 	}
@@ -1220,18 +1244,26 @@ func (b *peerBatcher) releaseDrainScratch(s *peerDrainScratch) {
 	} else {
 		s.decodedResults = nil
 	}
-	maxFree := max(16, b.cfg.MaxTargetFlight*8)
 	b.scratchMu.Lock()
-	if !b.scratchClosed && len(b.scratchFree) < maxFree {
-		b.scratchFree = append(b.scratchFree, s)
+	if !b.scratchClosed {
+		if class == peerWorkBackground {
+			if len(b.bgScratchFree) < maxPooledBgScratchFree {
+				b.bgScratchFree = append(b.bgScratchFree, s)
+			}
+		} else {
+			maxFree := max(16, b.cfg.MaxTargetFlight*8)
+			if len(b.scratchFree) < maxFree {
+				b.scratchFree = append(b.scratchFree, s)
+			}
+		}
 	}
 	b.scratchMu.Unlock()
 }
 
 func (b *peerBatcher) drainTarget(node ch.NodeID, class peerWorkClass) {
 	defer b.finishTargetWorker(node, class)
-	scratch := b.borrowDrainScratch()
-	defer b.releaseDrainScratch(scratch)
+	scratch := b.borrowDrainScratchFor(class)
+	defer b.releaseDrainScratchFor(class, scratch)
 	firstTurn := true
 	for {
 		items := b.takeBatchIntoTurn(scratch.items[:0], node, class, firstTurn)

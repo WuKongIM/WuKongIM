@@ -32,6 +32,7 @@ type RaftTransport struct {
 	observer transport.Observer
 	queues   []chan raftTransportBatch
 	done     chan struct{}
+	timeouts *controlTimeoutPool
 
 	mu       sync.RWMutex
 	stopped  bool
@@ -64,9 +65,9 @@ type RaftTransportOptions struct {
 }
 
 type raftTransportBatch struct {
-	nodeID  uint64
-	payload []byte
-	items   int
+	nodeID uint64
+	buf    transport.OwnedBuffer
+	items  int
 }
 
 // NewRaftTransport creates a Controller Raft transport backed by sender.
@@ -91,6 +92,7 @@ func NewRaftTransportWithOptions(sender clusternet.Sender, opts RaftTransportOpt
 		observer: opts.Observer,
 		queues:   make([]chan raftTransportBatch, opts.WorkerCount),
 		done:     make(chan struct{}),
+		timeouts: newControlTimeoutPool(max(8, opts.WorkerCount*2)),
 	}
 	for i := range t.queues {
 		t.queues[i] = make(chan raftTransportBatch, opts.QueueSizePerWorker)
@@ -177,16 +179,17 @@ func (t *RaftTransport) Send(messages []raftpb.Message) {
 }
 
 func (t *RaftTransport) enqueueEncodedBatch(nodeID uint64, batch []raftpb.Message) {
-	payload, err := EncodeRaftBatch(batch)
+	buf, err := encodeRaftBatchBuffer(batch)
 	if err != nil {
 		t.observeTask("invalid", len(batch), 0)
 		return
 	}
 	queue := t.queues[nodeID%uint64(len(t.queues))]
 	select {
-	case queue <- raftTransportBatch{nodeID: nodeID, payload: payload, items: len(batch)}:
+	case queue <- raftTransportBatch{nodeID: nodeID, buf: buf, items: len(batch)}:
 		t.observeQueue("ok")
 	default:
+		buf.Release()
 		depth, capacity := t.queueUsage()
 		t.observeAdmission("full", depth, capacity)
 	}
@@ -202,6 +205,9 @@ func (t *RaftTransport) Stop() {
 		t.stopped = true
 		close(t.done)
 		t.mu.Unlock()
+		if t.timeouts != nil {
+			t.timeouts.close()
+		}
 		t.wg.Wait()
 	})
 }
@@ -216,6 +222,7 @@ func (t *RaftTransport) run(queue chan raftTransportBatch) {
 		case batch := <-queue:
 			select {
 			case <-t.done:
+				batch.buf.Release()
 				t.observeTask("stopped", batch.items, 0)
 				t.dropQueued(queue)
 				return
@@ -231,6 +238,7 @@ func (t *RaftTransport) dropQueued(queue chan raftTransportBatch) {
 	for {
 		select {
 		case batch := <-queue:
+			batch.buf.Release()
 			t.observeTask("stopped", batch.items, 0)
 		default:
 			t.observeQueue("stopped")
@@ -241,9 +249,16 @@ func (t *RaftTransport) dropQueued(queue chan raftTransportBatch) {
 
 func (t *RaftTransport) sendBatch(batch raftTransportBatch) {
 	startedAt := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), t.timeout)
-	err := clusternet.SendOwnedPayload(ctx, t.sender, batch.nodeID, clusternet.RPCControlRaft, batch.payload)
-	cancel()
+	var err error
+	if t.timeouts != nil {
+		ownedCtx := t.timeouts.acquire(t.timeout)
+		err = clusternet.SendOwnedBuffer(ownedCtx, t.sender, batch.nodeID, clusternet.RPCControlRaft, batch.buf)
+		ownedCtx.release()
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), t.timeout)
+		err = clusternet.SendOwnedBuffer(ctx, t.sender, batch.nodeID, clusternet.RPCControlRaft, batch.buf)
+		cancel()
+	}
 	t.observeTask(raftTransportResult(err), batch.items, time.Since(startedAt))
 }
 

@@ -77,7 +77,8 @@ func storageAppendMemberState(w *storageWork) PersistentState {
 	persist := PersistentState{Entries: w.append.Entries}
 	hs := raftpb.HardState{Term: w.append.Term, Vote: w.append.Vote, Commit: w.append.Commit}
 	if !raft.IsEmptyHardState(hs) {
-		persist.HardState = &hs
+		w.inlineHardState = hs
+		persist.HardState = &w.inlineHardState
 	}
 	return persist
 }

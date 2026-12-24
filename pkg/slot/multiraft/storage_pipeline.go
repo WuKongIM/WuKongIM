@@ -41,9 +41,10 @@ type storageWork struct {
 
 	// Inline backing storage for common multi-response / multi-entry Ready
 	// paths; sliced without overlap across append and apply.
-	inlineLease   storageLease
-	inlineResp    [inlineStorageRespCap]raftpb.Message
-	inlineEntries [inlineStorageEntriesCap]raftpb.Entry
+	inlineLease     storageLease
+	inlineHardState raftpb.HardState
+	inlineResp      [inlineStorageRespCap]raftpb.Message
+	inlineEntries   [inlineStorageEntriesCap]raftpb.Entry
 	// applyDataSlab reuses a bounded backing slice for borrowed normal
 	// w.apply.Entries payloads across recycled storageWork lifetimes.
 	applyDataSlab []byte
@@ -374,7 +375,7 @@ func (g *slot) runStorageAppend(ctx context.Context, w *storageWork, owner *owne
 		stage = readySaveStage(rd)
 		g.beginReadReadyOverlay(stage, false)
 	}
-	persist, err := g.storageView.persistReadyDurable(ctx, rd)
+	persist, err := g.storageView.persistReadyDurableInto(ctx, rd, &w.inlineHardState)
 	if g.readBarrierTracing {
 		g.endReadReadyOverlay(stage, err, false)
 	}

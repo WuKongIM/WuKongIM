@@ -186,7 +186,7 @@ func stageMQTTAccounting(state *batchCommitState, b *engine.Batch, slot HashSlot
 	if err != nil {
 		return err
 	}
-	state.tableRows[string(key)] = tableRowOverlay{value: value, exists: !erase}
+	state.setTableRow(string(key), tableRowOverlay{value: value, exists: !erase})
 	return nil
 }
 

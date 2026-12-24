@@ -629,7 +629,7 @@ func deleteChannelAgentGroupState(state *batchCommitState, engineBatch *engine.B
 	if err := engineBatch.Delete(policyKey); err != nil {
 		return err
 	}
-	state.tableRows[string(policyKey)] = tableRowOverlay{exists: false}
+	state.setTableRow(string(policyKey), tableRowOverlay{exists: false})
 
 	_, memberPrefix, err := agentGroupMemberPrefix(hashSlot, channelID, channelType)
 	if err != nil {
@@ -789,7 +789,7 @@ func (b *WriteBatch) stageAgentGroupMembersApply(
 			if err := batch.Delete(memKey); err != nil {
 				return false, err
 			}
-			state.tableRows[string(memKey)] = tableRowOverlay{exists: false}
+			state.setTableRow(string(memKey), tableRowOverlay{exists: false})
 		}
 
 		addedUIDs, addedHumanUIDs, upserted, err := stageAgentGroupMemberUpserts(state, batch, hs, channelID, existing, incoming, updatedAt)
@@ -886,7 +886,7 @@ func stageAgentGroupMemberUpserts(
 			if setErr := batch.Set(memKey, memVal); setErr != nil {
 				return nil, nil, 0, setErr
 			}
-			state.tableRows[string(memKey)] = tableRowOverlay{value: append([]byte(nil), memVal...), exists: true}
+			state.setTableRow(string(memKey), tableRowOverlay{value: append([]byte(nil), memVal...), exists: true})
 			addedUIDs = append(addedUIDs, m.UID)
 			if m.ActorKind == AgentActorKindHuman {
 				addedHumanUIDs = append(addedHumanUIDs, m.UID)
@@ -908,7 +908,7 @@ func stageAgentGroupMemberUpserts(
 			if setErr := batch.Set(memKey, memVal); setErr != nil {
 				return nil, nil, 0, setErr
 			}
-			state.tableRows[string(memKey)] = tableRowOverlay{value: append([]byte(nil), memVal...), exists: true}
+			state.setTableRow(string(memKey), tableRowOverlay{value: append([]byte(nil), memVal...), exists: true})
 			changed++
 		}
 	}
@@ -1037,7 +1037,7 @@ func (b *WriteBatch) UpsertAgentGroupChannel(hashSlot uint16, q AgentGroupUpsert
 			if err := batch.Set(policyKey, polVal); err != nil {
 				return err
 			}
-			state.tableRows[string(policyKey)] = tableRowOverlay{value: append([]byte(nil), polVal...), exists: true}
+			state.setTableRow(string(policyKey), tableRowOverlay{value: append([]byte(nil), polVal...), exists: true})
 			if ch.SubscriberMutationVersion == prevMutVer {
 				ch.SubscriberMutationVersion++
 			}
@@ -1126,7 +1126,7 @@ func (b *WriteBatch) UpdateAgentGroupPolicy(hashSlot uint16, q AgentGroupPolicyM
 			if err := batch.Set(policyKey, polVal); err != nil {
 				return err
 			}
-			state.tableRows[string(policyKey)] = tableRowOverlay{value: append([]byte(nil), polVal...), exists: true}
+			state.setTableRow(string(policyKey), tableRowOverlay{value: append([]byte(nil), polVal...), exists: true})
 			ch.SubscriberMutationVersion++
 		}
 		shard := &Shard{db: state.db, hashSlot: hs}
@@ -1190,7 +1190,7 @@ func (b *WriteBatch) AddAgentGroupMembers(hashSlot uint16, q AgentGroupMembersMu
 			if err := batch.Set(policyKey, polVal); err != nil {
 				return err
 			}
-			state.tableRows[string(policyKey)] = tableRowOverlay{value: append([]byte(nil), polVal...), exists: true}
+			state.setTableRow(string(policyKey), tableRowOverlay{value: append([]byte(nil), polVal...), exists: true})
 		}
 		shard := &Shard{db: state.db, hashSlot: hs}
 		if err := shard.stageChannel(batch, chKey, ch); err != nil {
@@ -1263,7 +1263,7 @@ func (b *WriteBatch) RemoveAgentGroupMembers(hashSlot uint16, q AgentGroupRemove
 			if err := batch.Delete(memKey); err != nil {
 				return err
 			}
-			state.tableRows[string(memKey)] = tableRowOverlay{exists: false}
+			state.setTableRow(string(memKey), tableRowOverlay{exists: false})
 
 			if present {
 				removedUIDs = append(removedUIDs, uid)
@@ -1374,7 +1374,7 @@ func (b *WriteBatch) UpdateAgentGroupMemberAttributes(hashSlot uint16, q AgentGr
 			if err := batch.Set(key, val); err != nil {
 				return err
 			}
-			state.tableRows[string(key)] = tableRowOverlay{value: append([]byte(nil), val...), exists: true}
+			state.setTableRow(string(key), tableRowOverlay{value: append([]byte(nil), val...), exists: true})
 			changed++
 		}
 		if changed > 0 {
