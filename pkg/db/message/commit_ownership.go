@@ -18,8 +18,9 @@ const (
 	maxPooledAppendBatchSlab   = 256
 	maxPooledAppendEntrySlices = 256
 	// Bound GC-surviving append freelists above peak concurrent local+peer workers.
-	maxPooledAppendFreelist = 256
-	minPooledAppendSlabCap  = 8
+	maxPooledAppendFreelist   = 256
+	maxPooledAppendBgFreelist = 4
+	minPooledAppendSlabCap    = 8
 )
 
 func nextPooledAppendSlabCap(want, maxCap int) int {
@@ -37,6 +38,7 @@ func nextPooledAppendSlabCap(want, maxCap int) int {
 }
 
 type appendBatchSlab struct {
+	trailing          bool
 	rows              []messageRow
 	proposals         []durableProposalRecord
 	entries           []quorumlog.EntryIdentity
@@ -66,6 +68,7 @@ type appendBatchPendingResult struct {
 // appendBatchScratch pools temporary working slices and maps owned strictly
 // during one synchronous StoreAppendBatchInto call (never retained past return).
 type appendBatchScratch struct {
+	trailing          bool
 	activeStoreList   []*ChannelStore
 	activeStoreSet    map[*ChannelStore]struct{}
 	groupIndexes      []int
@@ -84,21 +87,40 @@ type appendBatchScratch struct {
 var (
 	singleExactAppendPool sync.Pool
 
-	commitOwnershipFreeMu  sync.Mutex
-	commitOwnershipFree    []*commitOwnership
-	appendBatchSlabFreeMu  sync.Mutex
-	appendBatchSlabFree    []*appendBatchSlab
-	appendBatchScratchMu   sync.Mutex
-	appendBatchScratchFree []*appendBatchScratch
+	commitOwnershipFreeMu    sync.Mutex
+	commitOwnershipFree      []*commitOwnership
+	appendBatchSlabFreeMu    sync.Mutex
+	appendBatchSlabFree      []*appendBatchSlab
+	bgAppendBatchSlabFree    []*appendBatchSlab
+	appendBatchScratchMu     sync.Mutex
+	appendBatchScratchFree   []*appendBatchScratch
+	bgAppendBatchScratchFree []*appendBatchScratch
 )
 
 func acquireAppendBatchScratch() *appendBatchScratch {
+	return acquireAppendBatchScratchFor(false)
+}
+
+func acquireAppendBatchScratchFor(trailing bool) *appendBatchScratch {
 	appendBatchScratchMu.Lock()
+	if trailing {
+		if n := len(bgAppendBatchScratchFree); n > 0 {
+			s := bgAppendBatchScratchFree[n-1]
+			bgAppendBatchScratchFree[n-1] = nil
+			bgAppendBatchScratchFree = bgAppendBatchScratchFree[:n-1]
+			appendBatchScratchMu.Unlock()
+			s.trailing = true
+			return s
+		}
+		appendBatchScratchMu.Unlock()
+		return &appendBatchScratch{trailing: true}
+	}
 	if n := len(appendBatchScratchFree); n > 0 {
 		s := appendBatchScratchFree[n-1]
 		appendBatchScratchFree[n-1] = nil
 		appendBatchScratchFree = appendBatchScratchFree[:n-1]
 		appendBatchScratchMu.Unlock()
+		s.trailing = false
 		return s
 	}
 	appendBatchScratchMu.Unlock()
@@ -195,7 +217,11 @@ func releaseAppendBatchScratch(s *appendBatchScratch) {
 		}
 	}
 	appendBatchScratchMu.Lock()
-	if len(appendBatchScratchFree) < maxPooledAppendFreelist {
+	if s.trailing {
+		if len(bgAppendBatchScratchFree) < maxPooledAppendBgFreelist {
+			bgAppendBatchScratchFree = append(bgAppendBatchScratchFree, s)
+		}
+	} else if len(appendBatchScratchFree) < maxPooledAppendFreelist {
 		appendBatchScratchFree = append(appendBatchScratchFree, s)
 	}
 	appendBatchScratchMu.Unlock()
@@ -217,9 +243,19 @@ func releaseSingleExactAppendBuf(buf *singleExactAppendBuf) {
 }
 
 func acquireAppendBatchSlab(totalRecords, proposalCap, spanCap int) *appendBatchSlab {
+	return acquireAppendBatchSlabFor(false, totalRecords, proposalCap, spanCap)
+}
+
+func acquireAppendBatchSlabFor(trailing bool, totalRecords, proposalCap, spanCap int) *appendBatchSlab {
 	var slab *appendBatchSlab
 	appendBatchSlabFreeMu.Lock()
-	if n := len(appendBatchSlabFree); n > 0 {
+	if trailing {
+		if n := len(bgAppendBatchSlabFree); n > 0 {
+			slab = bgAppendBatchSlabFree[n-1]
+			bgAppendBatchSlabFree[n-1] = nil
+			bgAppendBatchSlabFree = bgAppendBatchSlabFree[:n-1]
+		}
+	} else if n := len(appendBatchSlabFree); n > 0 {
 		slab = appendBatchSlabFree[n-1]
 		appendBatchSlabFree[n-1] = nil
 		appendBatchSlabFree = appendBatchSlabFree[:n-1]
@@ -228,6 +264,7 @@ func acquireAppendBatchSlab(totalRecords, proposalCap, spanCap int) *appendBatch
 	if slab == nil {
 		slab = &appendBatchSlab{}
 	}
+	slab.trailing = trailing
 	if totalRecords > 0 {
 		if cap(slab.rows) < totalRecords {
 			slab.rows = make([]messageRow, 0, nextPooledAppendSlabCap(totalRecords, maxPooledAppendBatchSlab))
@@ -300,7 +337,11 @@ func releaseAppendBatchSlab(slab *appendBatchSlab) {
 		slab.checkpointEntries = slab.checkpointEntries[:0]
 	}
 	appendBatchSlabFreeMu.Lock()
-	if len(appendBatchSlabFree) < maxPooledAppendFreelist {
+	if slab.trailing {
+		if len(bgAppendBatchSlabFree) < maxPooledAppendBgFreelist {
+			bgAppendBatchSlabFree = append(bgAppendBatchSlabFree, slab)
+		}
+	} else if len(appendBatchSlabFree) < maxPooledAppendFreelist {
 		appendBatchSlabFree = append(appendBatchSlabFree, slab)
 	}
 	appendBatchSlabFreeMu.Unlock()

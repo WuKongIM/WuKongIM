@@ -28,8 +28,9 @@ type StoreAdapterConfig struct {
 type storeAdapter struct {
 	cfg StoreAdapterConfig
 
-	syncScratchMu   sync.Mutex
-	syncScratchFree []*storeSyncScratch
+	syncScratchMu     sync.Mutex
+	syncScratchFree   []*storeSyncScratch
+	bgSyncScratchFree []*storeSyncScratch
 }
 
 // NewStoreAdapter adapts the Channel store factory to the exact ReplicaStore
@@ -285,6 +286,7 @@ const (
 	// freelist bound with peak peer+local worker concurrency (64).
 	maxPooledStoreSyncCap     = MaxExchangeBatchItems
 	maxPooledStoreSyncFreeLen = 64
+	maxPooledStoreSyncBgFree  = 4
 )
 
 type storeSyncScratch struct {
@@ -294,7 +296,22 @@ type storeSyncScratch struct {
 }
 
 func (a *storeAdapter) borrowStoreSyncScratch() *storeSyncScratch {
+	return a.borrowStoreSyncScratchFor(false)
+}
+
+func (a *storeAdapter) borrowStoreSyncScratchFor(trailing bool) *storeSyncScratch {
 	a.syncScratchMu.Lock()
+	if trailing {
+		if n := len(a.bgSyncScratchFree); n > 0 {
+			s := a.bgSyncScratchFree[n-1]
+			a.bgSyncScratchFree[n-1] = nil
+			a.bgSyncScratchFree = a.bgSyncScratchFree[:n-1]
+			a.syncScratchMu.Unlock()
+			return s
+		}
+		a.syncScratchMu.Unlock()
+		return &storeSyncScratch{}
+	}
 	if n := len(a.syncScratchFree); n > 0 {
 		s := a.syncScratchFree[n-1]
 		a.syncScratchFree[n-1] = nil
@@ -307,6 +324,10 @@ func (a *storeAdapter) borrowStoreSyncScratch() *storeSyncScratch {
 }
 
 func (a *storeAdapter) releaseStoreSyncScratch(s *storeSyncScratch) {
+	a.releaseStoreSyncScratchFor(false, s)
+}
+
+func (a *storeAdapter) releaseStoreSyncScratchFor(trailing bool, s *storeSyncScratch) {
 	if s == nil {
 		return
 	}
@@ -329,7 +350,11 @@ func (a *storeAdapter) releaseStoreSyncScratch(s *storeSyncScratch) {
 		s.fences = nil
 	}
 	a.syncScratchMu.Lock()
-	if len(a.syncScratchFree) < maxPooledStoreSyncFreeLen {
+	if trailing {
+		if len(a.bgSyncScratchFree) < maxPooledStoreSyncBgFree {
+			a.bgSyncScratchFree = append(a.bgSyncScratchFree, s)
+		}
+	} else if len(a.syncScratchFree) < maxPooledStoreSyncFreeLen {
 		a.syncScratchFree = append(a.syncScratchFree, s)
 	}
 	a.syncScratchMu.Unlock()
@@ -353,7 +378,11 @@ func (a *storeAdapter) SyncInto(ctx context.Context, mutations []Mutation, resul
 		results = resultsDst[:len(mutations)]
 		clear(results)
 	} else {
-		results = make([]MutationResult, len(mutations))
+		allocCap := len(mutations)
+		if resultsDst != nil && allocCap <= maxPooledStoreSyncCap {
+			allocCap = min(nextPooledDrainCap(allocCap), maxPooledStoreSyncCap)
+		}
+		results = make([]MutationResult, len(mutations), allocCap)
 	}
 	if a == nil || ctx == nil || len(mutations) == 0 || len(mutations) > a.cfg.MaxBatchItems {
 		return rejectMutations(results, ch.ErrInvalidConfig)
@@ -382,8 +411,9 @@ func (a *storeAdapter) SyncInto(ctx context.Context, mutations []Mutation, resul
 		return rejectMutations(results, err)
 	}
 	if batcher, ok := a.cfg.Factory.(channelstore.LeaderAppendBatcher); ok {
-		scratch := a.borrowStoreSyncScratch()
-		defer a.releaseStoreSyncScratch(scratch)
+		trailing := mutations[0].Class == MutationClassTrailing
+		scratch := a.borrowStoreSyncScratchFor(trailing)
+		defer a.releaseStoreSyncScratchFor(trailing, scratch)
 		var items []channelstore.AppendLeaderBatchItem
 		if cap(scratch.items) >= len(mutations) {
 			items = scratch.items[:len(mutations)]

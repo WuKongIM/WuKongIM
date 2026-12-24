@@ -181,8 +181,11 @@ type Engine struct {
 	closeErr error
 	// byKeyScratchMu guards engine-scoped StoreAppendBatchByKeyInto scratch
 	// buffers so hot 65..256-item batches survive GC cycles without reallocating.
+	// bgByKeyScratchFree isolates AppendBatchClassTrailing batches from
+	// foreground/local scratches so larger trailing batches do not bloat them.
 	byKeyScratchMu     sync.Mutex
 	byKeyScratchFree   []*byKeyAppendScratch
+	bgByKeyScratchFree []*byKeyAppendScratch
 	byKeyScratchClosed bool
 }
 
@@ -471,6 +474,7 @@ func (e *Engine) Close() error {
 		e.byKeyScratchMu.Lock()
 		e.byKeyScratchClosed = true
 		e.byKeyScratchFree = nil
+		e.bgByKeyScratchFree = nil
 		e.byKeyScratchMu.Unlock()
 
 		if committer != nil {
@@ -926,8 +930,9 @@ type AppendBatchKeyItem struct {
 const (
 	// Align retained by-key append scratch capacity with maxPooledAppendBatchSlab
 	// (256) and freelist bound with peak peer+local worker concurrency (64).
-	maxPooledByKeyAppendCap  = 256
-	maxPooledByKeyAppendFree = 64
+	maxPooledByKeyAppendCap    = 256
+	maxPooledByKeyAppendFree   = 64
+	maxPooledByKeyAppendBgFree = 4
 )
 
 func nextPooledByKeyCap(want int) int {
@@ -951,8 +956,23 @@ type byKeyAppendScratch struct {
 }
 
 func (e *Engine) borrowByKeyAppendScratch() *byKeyAppendScratch {
+	return e.borrowByKeyAppendScratchFor(false)
+}
+
+func (e *Engine) borrowByKeyAppendScratchFor(trailing bool) *byKeyAppendScratch {
 	if e != nil {
 		e.byKeyScratchMu.Lock()
+		if trailing {
+			if n := len(e.bgByKeyScratchFree); n > 0 {
+				s := e.bgByKeyScratchFree[n-1]
+				e.bgByKeyScratchFree[n-1] = nil
+				e.bgByKeyScratchFree = e.bgByKeyScratchFree[:n-1]
+				e.byKeyScratchMu.Unlock()
+				return s
+			}
+			e.byKeyScratchMu.Unlock()
+			return &byKeyAppendScratch{}
+		}
 		if n := len(e.byKeyScratchFree); n > 0 {
 			s := e.byKeyScratchFree[n-1]
 			e.byKeyScratchFree[n-1] = nil
@@ -966,6 +986,10 @@ func (e *Engine) borrowByKeyAppendScratch() *byKeyAppendScratch {
 }
 
 func (e *Engine) releaseByKeyAppendScratch(s *byKeyAppendScratch) {
+	e.releaseByKeyAppendScratchFor(false, s)
+}
+
+func (e *Engine) releaseByKeyAppendScratchFor(trailing bool, s *byKeyAppendScratch) {
 	if s == nil {
 		return
 	}
@@ -1011,8 +1035,14 @@ func (e *Engine) releaseByKeyAppendScratch(s *byKeyAppendScratch) {
 		return
 	}
 	e.byKeyScratchMu.Lock()
-	if !e.byKeyScratchClosed && len(e.byKeyScratchFree) < maxPooledByKeyAppendFree {
-		e.byKeyScratchFree = append(e.byKeyScratchFree, s)
+	if !e.byKeyScratchClosed {
+		if trailing {
+			if len(e.bgByKeyScratchFree) < maxPooledByKeyAppendBgFree {
+				e.bgByKeyScratchFree = append(e.bgByKeyScratchFree, s)
+			}
+		} else if len(e.byKeyScratchFree) < maxPooledByKeyAppendFree {
+			e.byKeyScratchFree = append(e.byKeyScratchFree, s)
+		}
 	}
 	e.byKeyScratchMu.Unlock()
 }
@@ -1063,7 +1093,8 @@ func (e *Engine) StoreAppendBatchByKeyInto(ctx context.Context, items []AppendBa
 		return results
 	}
 
-	scratch := e.borrowByKeyAppendScratch()
+	trailing := items[0].Class == AppendBatchClassTrailing
+	scratch := e.borrowByKeyAppendScratchFor(trailing)
 	n := len(items)
 	allocCap := n
 	if n <= maxPooledByKeyAppendCap {
@@ -1098,7 +1129,7 @@ func (e *Engine) StoreAppendBatchByKeyInto(ctx context.Context, items []AppendBa
 		scratch.entries = entries
 		scratch.batchItems = batchItems
 		scratch.itemIndex = itemIndex
-		e.releaseByKeyAppendScratch(scratch)
+		e.releaseByKeyAppendScratchFor(trailing, scratch)
 	}()
 
 	for i := range items {
@@ -1219,7 +1250,8 @@ func StoreAppendBatchInto(ctx context.Context, items []AppendBatchItem, resultsD
 		storeAppendSingleOwner(ctx, item.Store.engine, items, 0, results, commitLaneForAppendBatchClass(item.Class))
 		return results
 	}
-	scratch := acquireAppendBatchScratch()
+	trailing := items[0].Class == AppendBatchClassTrailing
+	scratch := acquireAppendBatchScratchFor(trailing)
 	var (
 		activeStoreList []*ChannelStore
 		activeStoreSet  map[*ChannelStore]struct{}
@@ -1227,7 +1259,7 @@ func StoreAppendBatchInto(ctx context.Context, items []AppendBatchItem, resultsD
 	if cap(scratch.activeStoreList) >= len(items) {
 		activeStoreList = scratch.activeStoreList[:0]
 	} else {
-		activeStoreList = make([]*ChannelStore, 0, len(items))
+		activeStoreList = make([]*ChannelStore, 0, nextPooledAppendSlabCap(len(items), maxPooledAppendBatchSlab))
 	}
 	if len(items) > 16 {
 		if scratch.activeStoreSet == nil {
@@ -1341,7 +1373,7 @@ func StoreAppendBatchInto(ctx context.Context, items []AppendBatchItem, resultsD
 		if cap(scratch.groupIndexes) >= validCount {
 			groupIndexes = scratch.groupIndexes[:0]
 		} else {
-			groupIndexes = make([]int, 0, validCount)
+			groupIndexes = make([]int, 0, nextPooledAppendSlabCap(validCount, maxPooledAppendBatchSlab))
 		}
 		for i := range items {
 			if results[i].Err == nil {
@@ -1411,8 +1443,9 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		storeAppendSingleOwner(ctx, owner, items, indexes[0], results, lane)
 		return
 	}
+	trailing := lane == commitLaneReplicaTrailing
 	if scratch == nil {
-		scratch = acquireAppendBatchScratch()
+		scratch = acquireAppendBatchScratchFor(trailing)
 		defer releaseAppendBatchScratch(scratch)
 	}
 	// Group items by canonical entry in sorted key order using pooled scratch
@@ -1421,7 +1454,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	if cap(scratch.pairs) >= len(indexes) {
 		pairs = scratch.pairs[:len(indexes)]
 	} else {
-		pairs = make([]appendBatchEntryPair, len(indexes))
+		pairs = make([]appendBatchEntryPair, len(indexes), nextPooledAppendSlabCap(len(indexes), maxPooledAppendBatchSlab))
 	}
 	scratch.pairs = pairs
 	// Preparation ownership includes all admitted group items. Actual cohort
@@ -1448,7 +1481,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	if cap(scratch.spans) >= len(pairs) {
 		spans = scratch.spans[:0]
 	} else {
-		spans = make([]appendBatchEntrySpan, 0, len(pairs))
+		spans = make([]appendBatchEntrySpan, 0, nextPooledAppendSlabCap(len(pairs), maxPooledAppendBatchSlab))
 	}
 	checkpointCount := 0
 	for i := 0; i < len(pairs); {
@@ -1472,7 +1505,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	if cap(scratch.entries) >= len(spans) {
 		entries = scratch.entries[:len(spans)]
 	} else {
-		entries = make([]*channelEntry, len(spans))
+		entries = make([]*channelEntry, len(spans), nextPooledAppendSlabCap(len(spans), maxPooledAppendEntrySlices))
 	}
 	scratch.entries = entries
 	var checkpointEntries []*channelEntry
@@ -1480,7 +1513,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		if cap(scratch.checkpointEntries) >= checkpointCount {
 			checkpointEntries = scratch.checkpointEntries[:0]
 		} else {
-			checkpointEntries = make([]*channelEntry, 0, checkpointCount)
+			checkpointEntries = make([]*channelEntry, 0, nextPooledAppendSlabCap(checkpointCount, maxPooledAppendEntrySlices))
 		}
 	}
 	for i := range spans {
@@ -1511,12 +1544,12 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	if cap(scratch.lockedFlags) >= len(spans) {
 		lockedFlags = scratch.lockedFlags[:len(spans)]
 	} else {
-		lockedFlags = make([]bool, len(spans))
+		lockedFlags = make([]bool, len(spans), nextPooledAppendSlabCap(len(spans), maxPooledAppendEntrySlices))
 	}
 	if cap(scratch.lockedCPFlags) >= len(spans) {
 		lockedCPFlags = scratch.lockedCPFlags[:len(spans)]
 	} else {
-		lockedCPFlags = make([]bool, len(spans))
+		lockedCPFlags = make([]bool, len(spans), nextPooledAppendSlabCap(len(spans), maxPooledAppendEntrySlices))
 	}
 	scratch.lockedFlags = lockedFlags
 	scratch.lockedCPFlags = lockedCPFlags
@@ -1538,7 +1571,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	// Pack rows, proposals, entry identities, and prepared rows into a pooled
 	// batch slab whose ownership transfers into commitOwnership.finalize() so
 	// canceled callers never alias an in-flight background commit.
-	batchSlab := acquireAppendBatchSlab(totalBatchRecords, len(indexes), len(spans))
+	batchSlab := acquireAppendBatchSlabFor(trailing, totalBatchRecords, len(indexes), len(spans))
 	rowSlab := batchSlab.rows
 	proposalSlab := batchSlab.proposals
 	entrySlab := batchSlab.entries
@@ -1556,7 +1589,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	if cap(scratch.pendingResults) >= len(indexes) {
 		pendingResults = scratch.pendingResults[:0]
 	} else {
-		pendingResults = make([]appendBatchPendingResult, 0, len(indexes))
+		pendingResults = make([]appendBatchPendingResult, 0, nextPooledAppendSlabCap(len(indexes), maxPooledAppendBatchSlab))
 	}
 	var commitObservation rpctrace.CommitObservation
 	for spanIdx := range spans {

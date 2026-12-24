@@ -12,8 +12,9 @@ import (
 const (
 	// Align retained follower exchange scratch capacity with MaxExchangeBatchItems
 	// (256) and freelist bound with peak peer+local worker concurrency (64).
-	maxPooledExchangeServerCap  = MaxExchangeBatchItems
-	maxPooledExchangeServerFree = 64
+	maxPooledExchangeServerCap    = MaxExchangeBatchItems
+	maxPooledExchangeServerFree   = 64
+	maxPooledExchangeServerBgFree = 4
 )
 
 type channelOperationKey struct {
@@ -34,8 +35,23 @@ type replicaStoreSyncInto interface {
 }
 
 func (s *ExchangeServer) borrowScratch() *exchangeServerScratch {
+	return s.borrowScratchFor(ExchangePriorityForeground)
+}
+
+func (s *ExchangeServer) borrowScratchFor(priority ExchangePriority) *exchangeServerScratch {
 	if s != nil {
 		s.scratchMu.Lock()
+		if priority == ExchangePriorityBackground {
+			if n := len(s.bgScratchFree); n > 0 {
+				sc := s.bgScratchFree[n-1]
+				s.bgScratchFree[n-1] = nil
+				s.bgScratchFree = s.bgScratchFree[:n-1]
+				s.scratchMu.Unlock()
+				return sc
+			}
+			s.scratchMu.Unlock()
+			return &exchangeServerScratch{}
+		}
 		if n := len(s.scratchFree); n > 0 {
 			sc := s.scratchFree[n-1]
 			s.scratchFree[n-1] = nil
@@ -49,6 +65,10 @@ func (s *ExchangeServer) borrowScratch() *exchangeServerScratch {
 }
 
 func (s *ExchangeServer) releaseScratch(sc *exchangeServerScratch) {
+	s.releaseScratchFor(ExchangePriorityForeground, sc)
+}
+
+func (s *ExchangeServer) releaseScratchFor(priority ExchangePriority, sc *exchangeServerScratch) {
 	if sc == nil {
 		return
 	}
@@ -83,7 +103,11 @@ func (s *ExchangeServer) releaseScratch(sc *exchangeServerScratch) {
 		return
 	}
 	s.scratchMu.Lock()
-	if len(s.scratchFree) < maxPooledExchangeServerFree {
+	if priority == ExchangePriorityBackground {
+		if len(s.bgScratchFree) < maxPooledExchangeServerBgFree {
+			s.bgScratchFree = append(s.bgScratchFree, sc)
+		}
+	} else if len(s.scratchFree) < maxPooledExchangeServerFree {
 		s.scratchFree = append(s.scratchFree, sc)
 	}
 	s.scratchMu.Unlock()
@@ -103,8 +127,11 @@ type ExchangeServer struct {
 	cfg ExchangeServerConfig
 	// scratchMu guards instance-scoped reusable scratch buffers so hot follower
 	// RPC workers survive GC cycles without reallocating 256-item slices/maps.
-	scratchMu   sync.Mutex
-	scratchFree []*exchangeServerScratch
+	// bgScratchFree isolates ExchangePriorityBackground batches from foreground
+	// scratches so larger trailing batches cannot inflate foreground capacities.
+	scratchMu     sync.Mutex
+	scratchFree   []*exchangeServerScratch
+	bgScratchFree []*exchangeServerScratch
 }
 
 // NewExchangeServer creates one exact follower exchange endpoint.
@@ -149,7 +176,7 @@ func (s *ExchangeServer) HandleInto(ctx context.Context, from ch.NodeID, batch E
 	}
 	var inlineOps [inlineCheckLimit]inlineOpEntry
 	inlineCount := 0
-	scratch := s.borrowScratch()
+	scratch := s.borrowScratchFor(batch.Priority)
 	var seen map[uint64]struct{}
 	var channelKinds map[channelOperationKey]ExchangeKind
 	if nItems > inlineCheckLimit {
@@ -179,7 +206,7 @@ func (s *ExchangeServer) HandleInto(ctx context.Context, from ch.NodeID, batch E
 	defer func() {
 		scratch.mutations = mutations
 		scratch.mutationPositions = mutationPositions
-		s.releaseScratch(scratch)
+		s.releaseScratchFor(batch.Priority, scratch)
 	}()
 	var loads []LoadRequest
 	var loadPositions []int
