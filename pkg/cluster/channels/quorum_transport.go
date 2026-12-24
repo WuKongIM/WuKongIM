@@ -36,6 +36,7 @@ const (
 	maxPooledQuorumExchangeCap        = replication.MaxExchangeBatchItems
 	maxPooledQuorumExchangeRecordsCap = 1024
 	maxPooledQuorumExchangeFree       = 64
+	maxPooledQuorumExchangeBgFree     = 4
 
 	// defaultQuorumCompactRetryInterval bounds how long a peer that returned
 	// ErrServiceNotFound on RPCChannelQuorumExchangeCompact falls back directly
@@ -51,12 +52,33 @@ type quorumExchangeHandlerScratch struct {
 }
 
 type quorumExchangeScratchPool struct {
-	mu   sync.Mutex
-	free []*quorumExchangeHandlerScratch
+	mu     sync.Mutex
+	free   []*quorumExchangeHandlerScratch
+	bgFree []*quorumExchangeHandlerScratch
 }
 
 func (p *quorumExchangeScratchPool) borrow() *quorumExchangeHandlerScratch {
+	return p.borrowFor(replication.ExchangePriorityForeground)
+}
+
+func (p *quorumExchangeScratchPool) borrowFor(priority replication.ExchangePriority) *quorumExchangeHandlerScratch {
 	p.mu.Lock()
+	if priority == replication.ExchangePriorityBackground {
+		if n := len(p.bgFree); n > 0 {
+			s := p.bgFree[n-1]
+			p.bgFree[n-1] = nil
+			p.bgFree = p.bgFree[:n-1]
+			p.mu.Unlock()
+			return s
+		}
+		p.mu.Unlock()
+		return &quorumExchangeHandlerScratch{
+			items:       make([]replication.ExchangeItem, 0, 2),
+			replicates:  make([]replication.ReplicateRequest, 0, 2),
+			records:     make([]ch.Record, 0, 2),
+			resultItems: make([]replication.ExchangeItemResult, 0, 2),
+		}
+	}
 	if n := len(p.free); n > 0 {
 		s := p.free[n-1]
 		p.free[n-1] = nil
@@ -74,6 +96,10 @@ func (p *quorumExchangeScratchPool) borrow() *quorumExchangeHandlerScratch {
 }
 
 func (p *quorumExchangeScratchPool) release(s *quorumExchangeHandlerScratch) {
+	p.releaseFor(replication.ExchangePriorityForeground, s)
+}
+
+func (p *quorumExchangeScratchPool) releaseFor(priority replication.ExchangePriority, s *quorumExchangeHandlerScratch) {
 	if s == nil {
 		return
 	}
@@ -102,7 +128,11 @@ func (p *quorumExchangeScratchPool) release(s *quorumExchangeHandlerScratch) {
 		s.resultItems = make([]replication.ExchangeItemResult, 0, 2)
 	}
 	p.mu.Lock()
-	if len(p.free) < maxPooledQuorumExchangeFree {
+	if priority == replication.ExchangePriorityBackground {
+		if len(p.bgFree) < maxPooledQuorumExchangeBgFree {
+			p.bgFree = append(p.bgFree, s)
+		}
+	} else if len(p.free) < maxPooledQuorumExchangeFree {
 		p.free = append(p.free, s)
 	}
 	p.mu.Unlock()
@@ -264,8 +294,12 @@ func RegisterQuorumExchangeHandlerOn(registrar HandlerRegistrar, server QuorumEx
 				return wktransport.EncodedRPCResponse{}, nil, err
 			}
 		} else {
-			scratch := scratchPool.borrow()
-			defer scratchPool.release(scratch)
+			priority, ok := replication.PeekExchangeBatchPriority(payload[size:])
+			if !ok {
+				priority = replication.ExchangePriorityForeground
+			}
+			scratch := scratchPool.borrowFor(priority)
+			defer scratchPool.releaseFor(priority, scratch)
 			var (
 				batch replication.ExchangeBatch
 				reqs  []replication.ReplicateRequest

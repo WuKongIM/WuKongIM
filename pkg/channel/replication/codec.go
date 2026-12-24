@@ -203,6 +203,22 @@ func EstimateExchangeBatchSize(batch ExchangeBatch) int {
 	return estimateExchangeBatchSize(batch)
 }
 
+// PeekExchangeBatchPriority reads the leading wire version and ExchangePriority
+// from an encoded ExchangeBatch frame without allocating. Callers may use it to
+// route foreground and background RPC decode scratches into isolated freelists
+// before full decoding; malformed or unknown frames return (0, false).
+func PeekExchangeBatchPriority(raw []byte) (ExchangePriority, bool) {
+	version, n := binary.Uvarint(raw)
+	if n <= 0 || version != uint64(ExchangeVersion) || n >= len(raw) {
+		return 0, false
+	}
+	priority := ExchangePriority(raw[n])
+	if !priority.Valid() {
+		return 0, false
+	}
+	return priority, true
+}
+
 // EncodeExchangeBatch encodes one bounded peer request batch.
 func EncodeExchangeBatch(batch ExchangeBatch) ([]byte, error) {
 	if batch.Version != ExchangeVersion || !batch.Priority.Valid() || len(batch.Items) == 0 || len(batch.Items) > MaxExchangeBatchItems {

@@ -58,8 +58,11 @@ type MessageDBFactory struct {
 	closed atomic.Bool
 	// leaderBatchScratchMu guards factory-scoped AppendLeaderBatchInto scratch
 	// buffers so hot 65..256-item batches survive GC cycles without reallocating.
+	// bgLeaderBatchScratchFree isolates AppendClassTrailing batches from
+	// foreground/local scratches so larger trailing batches do not bloat them.
 	leaderBatchScratchMu     sync.Mutex
 	leaderBatchScratchFree   []*appendLeaderBatchScratch
+	bgLeaderBatchScratchFree []*appendLeaderBatchScratch
 	leaderBatchScratchClosed bool
 }
 
@@ -768,6 +771,7 @@ const (
 	maxPooledLeaderBatchCap        = 256
 	maxPooledLeaderBatchRecordsCap = 1024
 	maxPooledLeaderBatchFree       = 64
+	maxPooledLeaderBatchBgFree     = 4
 )
 
 func nextPooledLeaderBatchCap(want, maxCap int) int {
@@ -789,8 +793,23 @@ type appendLeaderBatchScratch struct {
 }
 
 func (f *MessageDBFactory) borrowAppendLeaderBatchScratch() *appendLeaderBatchScratch {
+	return f.borrowAppendLeaderBatchScratchFor(false)
+}
+
+func (f *MessageDBFactory) borrowAppendLeaderBatchScratchFor(trailing bool) *appendLeaderBatchScratch {
 	if f != nil {
 		f.leaderBatchScratchMu.Lock()
+		if trailing {
+			if n := len(f.bgLeaderBatchScratchFree); n > 0 {
+				s := f.bgLeaderBatchScratchFree[n-1]
+				f.bgLeaderBatchScratchFree[n-1] = nil
+				f.bgLeaderBatchScratchFree = f.bgLeaderBatchScratchFree[:n-1]
+				f.leaderBatchScratchMu.Unlock()
+				return s
+			}
+			f.leaderBatchScratchMu.Unlock()
+			return &appendLeaderBatchScratch{}
+		}
 		if n := len(f.leaderBatchScratchFree); n > 0 {
 			s := f.leaderBatchScratchFree[n-1]
 			f.leaderBatchScratchFree[n-1] = nil
@@ -804,6 +823,10 @@ func (f *MessageDBFactory) borrowAppendLeaderBatchScratch() *appendLeaderBatchSc
 }
 
 func (f *MessageDBFactory) releaseAppendLeaderBatchScratch(s *appendLeaderBatchScratch) {
+	f.releaseAppendLeaderBatchScratchFor(false, s)
+}
+
+func (f *MessageDBFactory) releaseAppendLeaderBatchScratchFor(trailing bool, s *appendLeaderBatchScratch) {
 	if s == nil {
 		return
 	}
@@ -834,8 +857,14 @@ func (f *MessageDBFactory) releaseAppendLeaderBatchScratch(s *appendLeaderBatchS
 		return
 	}
 	f.leaderBatchScratchMu.Lock()
-	if !f.leaderBatchScratchClosed && len(f.leaderBatchScratchFree) < maxPooledLeaderBatchFree {
-		f.leaderBatchScratchFree = append(f.leaderBatchScratchFree, s)
+	if !f.leaderBatchScratchClosed {
+		if trailing {
+			if len(f.bgLeaderBatchScratchFree) < maxPooledLeaderBatchBgFree {
+				f.bgLeaderBatchScratchFree = append(f.bgLeaderBatchScratchFree, s)
+			}
+		} else if len(f.leaderBatchScratchFree) < maxPooledLeaderBatchFree {
+			f.leaderBatchScratchFree = append(f.leaderBatchScratchFree, s)
+		}
 	}
 	f.leaderBatchScratchMu.Unlock()
 }
@@ -883,7 +912,8 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 		}
 		return results
 	}
-	scratch := f.borrowAppendLeaderBatchScratch()
+	trailing := items[0].Request.Class == AppendClassTrailing
+	scratch := f.borrowAppendLeaderBatchScratchFor(trailing)
 	nItems := len(items)
 	if cap(scratch.keyItems) < nItems {
 		allocCap := nItems
@@ -917,7 +947,7 @@ func (f *MessageDBFactory) AppendLeaderBatchInto(ctx context.Context, items []Ap
 		scratch.keyItems = keyItems
 		scratch.itemIndex = itemIndex
 		scratch.msgRecords = msgRecords
-		f.releaseAppendLeaderBatchScratch(scratch)
+		f.releaseAppendLeaderBatchScratchFor(trailing, scratch)
 	}()
 	for i, item := range items {
 		if !item.Request.Class.Valid() {
@@ -1179,6 +1209,7 @@ func (f *MessageDBFactory) Close() error {
 	f.leaderBatchScratchMu.Lock()
 	f.leaderBatchScratchClosed = true
 	f.leaderBatchScratchFree = nil
+	f.bgLeaderBatchScratchFree = nil
 	f.leaderBatchScratchMu.Unlock()
 	return mapMessageDBAdapterError(f.engine.Close())
 }
