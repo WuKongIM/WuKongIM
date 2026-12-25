@@ -61,6 +61,21 @@ func (r *Router) RouteKey(key string) (Route, error) {
 	return route, nil
 }
 
+// RouteKeyWithoutPeers routes key through the current table without cloning
+// placement peers while preserving PreferredLeader, Revision, and all authority fences.
+func (r *Router) RouteKeyWithoutPeers(key string) (Route, error) {
+	table := r.Table()
+	if table == nil {
+		return Route{}, ErrRouteNotReady
+	}
+	hashSlot := HashSlotForKey(key, table.HashSlotCount)
+	route, err := table.routeHashSlotWithoutPeers(hashSlot)
+	if err != nil {
+		return Route{}, fmt.Errorf("route key=%q hashSlot=%d: %w", key, hashSlot, err)
+	}
+	return route, nil
+}
+
 // SlotForKey selects the current physical Slot without copying placement peers.
 // It preserves RouteKey's missing-table, mapping and observed-leader checks.
 func (r *Router) SlotForKey(key string) (uint32, error) {
@@ -88,6 +103,28 @@ func (r *Router) RouteKeys(keys []string) ([]Route, error) {
 	routes := make([]Route, len(keys))
 	for i, key := range keys {
 		route, hashSlot, err := routeKey(table, key)
+		if err != nil {
+			return nil, fmt.Errorf("route key index=%d key=%q hashSlot=%d: %w", i, key, hashSlot, err)
+		}
+		routes[i] = route
+	}
+	return routes, nil
+}
+
+// RouteKeysWithoutPeers routes keys through one current table snapshot in input
+// order without cloning placement peers per key.
+func (r *Router) RouteKeysWithoutPeers(keys []string) ([]Route, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	table := r.Table()
+	if table == nil {
+		return nil, ErrRouteNotReady
+	}
+	routes := make([]Route, len(keys))
+	for i, key := range keys {
+		hashSlot := HashSlotForKey(key, table.HashSlotCount)
+		route, err := table.routeHashSlotWithoutPeers(hashSlot)
 		if err != nil {
 			return nil, fmt.Errorf("route key index=%d key=%q hashSlot=%d: %w", i, key, hashSlot, err)
 		}

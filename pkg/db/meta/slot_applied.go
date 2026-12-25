@@ -18,7 +18,7 @@ func (b *Batch) SetSlotAppliedIndex(slotID uint64, index uint64) error {
 		return dberrors.ErrInvalidArgument
 	}
 	if b.slotAppliedOps == nil {
-		b.slotAppliedOps = b.inlineSlotApplied[:0]
+		b.slotAppliedOps = b.ensureStaging().inlineSlotApplied[:0]
 	}
 	argIdx := len(b.slotAppliedOps)
 	b.slotAppliedOps = append(b.slotAppliedOps, batchSlotAppliedOp{

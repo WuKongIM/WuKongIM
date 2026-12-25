@@ -42,13 +42,19 @@ var (
 	errMetaCreateRetryMissing = errors.New("channel metadata create uncertain result is authoritatively missing")
 )
 
+type peerlessRuntimeMetaBatchRouter interface {
+	RouteKeyWithoutPeers(string) (routing.Route, error)
+	RouteKeysWithoutPeers([]string) ([]routing.Route, error)
+}
+
 type metaCreateBatcher struct {
-	router     RuntimeMetaBatchRouter
-	store      RuntimeMetaBatchStore
-	observer   MetaCreateBatchObserver
-	goroutines *goruntimeregistry.Registry
-	build      runtimeMetaCreateBatchBuilder
-	stage      func(string, string, time.Duration)
+	router         RuntimeMetaBatchRouter
+	skipRoutePeers bool
+	store          RuntimeMetaBatchStore
+	observer       MetaCreateBatchObserver
+	goroutines     *goruntimeregistry.Registry
+	build          runtimeMetaCreateBatchBuilder
+	stage          func(string, string, time.Duration)
 	// collectWait bounds how long the oldest queued identity may wait for peers.
 	collectWait time.Duration
 	// batchTimeout bounds one submitted proposal and its authoritative reread.
@@ -108,7 +114,19 @@ func (b *metaCreateBatcher) ensure(ctx context.Context, id ch.ChannelID) metaCre
 }
 
 func (b *metaCreateBatcher) ensureOnce(ctx context.Context, id ch.ChannelID) metaCreateEnsureResult {
-	route, err := b.router.RouteKey(id.ID)
+	var (
+		route routing.Route
+		err   error
+	)
+	if b.skipRoutePeers {
+		if peerless, ok := b.router.(peerlessRuntimeMetaBatchRouter); ok {
+			route, err = peerless.RouteKeyWithoutPeers(id.ID)
+		} else {
+			route, err = b.router.RouteKey(id.ID)
+		}
+	} else {
+		route, err = b.router.RouteKey(id.ID)
+	}
 	if err != nil {
 		return metaCreateEnsureResult{err: err, createErr: err}
 	}
@@ -398,7 +416,19 @@ func (o *metaCreateSlotOwner) submit(batch []*metaCreateEntry) map[metadb.Channe
 	for i, entry := range batch {
 		keys[i] = entry.item.Meta.ChannelID
 	}
-	routes, err := o.batcher.router.RouteKeys(keys)
+	var (
+		routes []routing.Route
+		err    error
+	)
+	if o.batcher.skipRoutePeers {
+		if peerless, ok := o.batcher.router.(peerlessRuntimeMetaBatchRouter); ok {
+			routes, err = peerless.RouteKeysWithoutPeers(keys)
+		} else {
+			routes, err = o.batcher.router.RouteKeys(keys)
+		}
+	} else {
+		routes, err = o.batcher.router.RouteKeys(keys)
+	}
 	if err != nil || len(routes) != len(batch) {
 		if err == nil {
 			err = fmt.Errorf("%w: aligned runtime metadata routes", metadb.ErrCorruptValue)

@@ -29,6 +29,10 @@ type TableSpec[R any] struct {
 	EncodeValue func(R) ([]byte, error)
 	// EncodeValueWithKey encodes a row value for codecs whose checksum binds the physical row key.
 	EncodeValueWithKey func([]byte, R) ([]byte, error)
+	// AppendPrimaryRowKey optionally appends the complete physical primary row key directly into dst.
+	AppendPrimaryRowKey func([]byte, HashSlot, R) ([]byte, error)
+	// AppendValue optionally appends the encoded row value directly into dst.
+	AppendValue func([]byte, R) ([]byte, error)
 	// DecodeValue decodes a row value when the codec does not depend on the physical row key.
 	DecodeValue func(KeyParts, []byte) (R, error)
 	// DecodeValueWithKey decodes a row value for codecs whose checksum binds the physical row key.
@@ -467,6 +471,9 @@ func (t Table[R]) StageUpdate(b *Batch, hashSlot HashSlot, row R) error {
 
 // StageUpsert stages a row upsert in a metadata batch.
 func (t Table[R]) StageUpsert(b *Batch, hashSlot HashSlot, row R) error {
+	if len(t.spec.Indexes) == 0 {
+		return t.stageIndexFreeUpsert(b, hashSlot, row)
+	}
 	return t.stageWrite(b, hashSlot, row, tableWriteUpsert)
 }
 
@@ -641,9 +648,60 @@ func (t Table[R]) stageWrite(b *Batch, hashSlot HashSlot, row R, mode tableWrite
 		if err := t.stagePutIndexEntries(batch, hashSlot, row, pk, value); err != nil {
 			return err
 		}
-		state.setTableRow(string(primaryKey), tableRowOverlay{value: append([]byte(nil), value...), exists: true})
+		state.setTableRow(string(primaryKey), tableRowOverlay{value: value, exists: true})
 		return nil
 	})
+	return nil
+}
+
+func (t Table[R]) stageIndexFreeUpsert(b *Batch, hashSlot HashSlot, row R) error {
+	if err := b.ensureOpen(); err != nil {
+		return err
+	}
+	if t.spec.Validate != nil {
+		if err := t.spec.Validate(row); err != nil {
+			return err
+		}
+	}
+	st := b.ensureStaging()
+	origLen := len(st.rawWriteSlab)
+	var (
+		slab []byte
+		err  error
+	)
+	if t.spec.AppendPrimaryRowKey != nil {
+		slab, err = t.spec.AppendPrimaryRowKey(st.rawWriteSlab, hashSlot, row)
+	} else {
+		pk, pkErr := t.primaryKey(row)
+		if pkErr != nil {
+			return pkErr
+		}
+		slab, err = appendTablePrimaryRowKey(st.rawWriteSlab, hashSlot, t.spec.ID, pk, t.spec.Primary.FamilyID, t.spec.Primary.OmitFamilySuffix)
+	}
+	if err != nil {
+		st.rawWriteSlab = st.rawWriteSlab[:origLen]
+		return err
+	}
+	keyOff := origLen
+	keyLen := len(slab) - origLen
+	valOff := len(slab)
+	if t.spec.AppendValue != nil {
+		slab, err = t.spec.AppendValue(slab, row)
+	} else {
+		var val []byte
+		val, err = t.encodeValue(slab[keyOff:keyOff+keyLen], row)
+		if err == nil {
+			slab = append(slab, val...)
+		}
+	}
+	if err != nil {
+		st.rawWriteSlab = st.rawWriteSlab[:origLen]
+		return err
+	}
+	valLen := len(slab) - valOff
+	st.rawWriteSlab = slab
+	b.markSlotDirty(hashSlot, dirtyMaskForTableID(t.spec.ID))
+	b.stageRawTableUpsert(hashSlot, keyOff, keyLen, valOff, valLen)
 	return nil
 }
 
@@ -989,7 +1047,19 @@ func (t Table[R]) indexEntryKey(hashSlot HashSlot, index IndexSpec[R], indexPart
 	return encodeTableIndexKey(hashSlot, t.spec.ID, index.ID, indexParts, primary)
 }
 
+func (t Table[R]) hasUniqueIndexes() bool {
+	for _, index := range t.spec.Indexes {
+		if !index.DescriptorOnly && index.Unique {
+			return true
+		}
+	}
+	return false
+}
+
 func (t Table[R]) stageUniqueIndexChecks(ctx context.Context, db *MetaDB, state *batchCommitState, hashSlot HashSlot, row R, pk KeyParts) error {
+	if !t.hasUniqueIndexes() {
+		return nil
+	}
 	for _, index := range t.spec.Indexes {
 		if index.DescriptorOnly {
 			continue

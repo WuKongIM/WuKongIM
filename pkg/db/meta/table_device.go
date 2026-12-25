@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
+	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/schema"
 )
 
@@ -32,7 +33,9 @@ var deviceTable = registerMetaTable(TableSpec[Device]{
 		Layout:   KeyLayout{KeyString, KeyInt64Ordered},
 		Key:      func(device Device) KeyParts { return KeyParts{String(device.UID), Int64Ordered(device.DeviceFlag)} },
 	},
-	Validate: validateDevice,
+	Validate:            validateDevice,
+	AppendPrimaryRowKey: appendDevicePrimaryRowKey,
+	AppendValue:         appendDeviceValue,
 	EncodeValue: func(device Device) ([]byte, error) {
 		return encodeDeviceValue(device), nil
 	},
@@ -59,6 +62,20 @@ func (s *Shard) GetDevice(ctx context.Context, uid string, deviceFlag int64) (De
 
 func validateDevice(device Device) error {
 	return validateKeyString(device.UID)
+}
+
+func appendDevicePrimaryRowKey(dst []byte, hashSlot HashSlot, device Device) ([]byte, error) {
+	dst = appendRowPrefix(dst, hashSlot, TableIDDevice)
+	dst = keycodec.AppendString(dst, device.UID)
+	dst = keycodec.AppendInt64Ordered(dst, device.DeviceFlag)
+	dst = keycodec.AppendUint16(dst, devicePrimaryFamilyID)
+	return dst, nil
+}
+
+func appendDeviceValue(dst []byte, device Device) ([]byte, error) {
+	dst = appendValueString(dst, device.Token)
+	dst = appendValueInt64(dst, device.DeviceLevel)
+	return dst, nil
 }
 
 func encodeDeviceValue(device Device) []byte {

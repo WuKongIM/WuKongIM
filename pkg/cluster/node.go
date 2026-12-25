@@ -473,6 +473,27 @@ func (n *Node) RouteKeys(keys []string) ([]Route, error) {
 	return out, nil
 }
 
+// RouteAuthority routes key using the currently installed route snapshot and
+// returns only distributed authority fence fields plus the local observation
+// epoch without cloning placement peers.
+func (n *Node) RouteAuthority(key string) (RouteAuthority, error) {
+	if err := n.ensureForeground(); err != nil {
+		return RouteAuthority{}, err
+	}
+	view := n.loadRouteAuthorityReadView()
+	if view == nil || view.table == nil {
+		return RouteAuthority{}, mapRouteError(routing.ErrRouteNotReady)
+	}
+	authority, _, err := view.table.RouteAuthorityKey(key)
+	if err != nil {
+		return RouteAuthority{}, mapRouteError(err)
+	}
+	if hashSlot := int(authority.HashSlot); hashSlot < len(view.epochs) {
+		authority.AuthorityEpoch = view.epochs[hashSlot]
+	}
+	return authority, nil
+}
+
 // RouteAuthorities routes keys using one installed route snapshot and returns
 // only distributed authority fence fields plus the local observation epoch.
 func (n *Node) RouteAuthorities(keys []string) ([]RouteAuthority, error) {

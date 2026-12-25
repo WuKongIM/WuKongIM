@@ -195,11 +195,12 @@ func (b *Batch) EnsurePersonDirectoryTask(hashSlot HashSlot, task PersonDirector
 	}
 	b.markSlotDirty(hashSlot, dirtyMaskChannel|dirtyMaskPersonDirectoryTask)
 	b.registerHashSlot(hashSlot)
-	if b.ensurePersonTaskOps == nil && b.pooledBufs != nil {
-		b.ensurePersonTaskOps = b.pooledBufs.inlineEnsurePersonTasks[:0]
+	st := b.ensureStaging()
+	if st.ensurePersonTaskOps == nil && b.pooledBufs != nil {
+		st.ensurePersonTaskOps = b.pooledBufs.inlineEnsurePersonTasks[:0]
 	}
-	argIdx := len(b.ensurePersonTaskOps)
-	b.ensurePersonTaskOps = append(b.ensurePersonTaskOps, batchEnsurePersonTaskOp{
+	argIdx := len(st.ensurePersonTaskOps)
+	st.ensurePersonTaskOps = append(st.ensurePersonTaskOps, batchEnsurePersonTaskOp{
 		hashSlot: hashSlot,
 		task:     task,
 	})
@@ -208,6 +209,7 @@ func (b *Batch) EnsurePersonDirectoryTask(hashSlot HashSlot, task PersonDirector
 		kind:     metaBatchOpEnsurePersonDirectoryTask,
 		argIdx:   argIdx,
 	})
+	b.lastTableRowReadOp1 = int32(len(b.ops))
 	return nil
 }
 

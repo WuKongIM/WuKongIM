@@ -147,7 +147,7 @@ func (b *Batch) SetSlotRecoveryCheckpointAt(slotID, index uint64, proof []byte, 
 		return err
 	}
 	if b.recoveryOps == nil {
-		b.recoveryOps = b.inlineRecovery[:0]
+		b.recoveryOps = b.ensureStaging().inlineRecovery[:0]
 	}
 	argIdx := len(b.recoveryOps)
 	var op batchRecoveryCheckpointOp
@@ -178,7 +178,7 @@ func (b *Batch) ClearSlotRecoveryCheckpoint(slotID, index uint64) error {
 		return err
 	}
 	if b.recoveryOps == nil {
-		b.recoveryOps = b.inlineRecovery[:0]
+		b.recoveryOps = b.ensureStaging().inlineRecovery[:0]
 	}
 	argIdx := len(b.recoveryOps)
 	b.recoveryOps = append(b.recoveryOps, batchRecoveryCheckpointOp{

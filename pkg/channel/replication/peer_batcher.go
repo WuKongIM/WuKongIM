@@ -1128,7 +1128,7 @@ type peerExchangeIntoLink interface {
 }
 
 const (
-	initialPooledPeerDrainCap = 4
+	initialPooledPeerDrainCap = 16
 	// Align retained drain scratch capacity with MaxExchangeBatchItems (256) so
 	// coalesced 65..256-item quorum batches do not churn large slices every turn.
 	maxPooledPeerDrainCap  = MaxExchangeBatchItems
@@ -1143,10 +1143,10 @@ func nextPooledDrainCap(want int) int {
 	return n
 }
 
-// nextPooledResultCap grows large ExchangeItemResult slices starting at 8 so
-// steady-state exchanges avoid 2->4->8 reallocation ladders while staying bounded.
+// nextPooledResultCap grows large ExchangeItemResult slices starting at 16 so
+// steady-state exchanges avoid 2->4->8->16 reallocation ladders while staying bounded.
 func nextPooledResultCap(want int) int {
-	n := 8
+	n := 16
 	for n < want {
 		n *= 2
 	}

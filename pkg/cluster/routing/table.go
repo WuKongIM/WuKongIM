@@ -230,6 +230,32 @@ func (t *Table) routeHashSlot(hashSlot uint16) (Route, error) {
 	}, nil
 }
 
+func (t *Table) routeHashSlotWithoutPeers(hashSlot uint16) (Route, error) {
+	if t == nil || len(t.HashToSlot) == 0 {
+		return Route{}, ErrRouteNotReady
+	}
+	if int(hashSlot) >= len(t.HashToSlot) {
+		return Route{}, fmt.Errorf("%w: hash slot %d out of range", ErrRouteNotReady, hashSlot)
+	}
+	slotID := t.HashToSlot[int(hashSlot)]
+	if slotID == 0 {
+		return Route{}, ErrRouteNotReady
+	}
+	leader := t.SlotLeaders[slotID]
+	if leader == 0 {
+		return Route{}, ErrNoSlotLeader
+	}
+	return Route{
+		HashSlot:        hashSlot,
+		SlotID:          slotID,
+		Leader:          leader,
+		LeaderTerm:      t.SlotLeaderTerms[slotID],
+		ConfigEpoch:     t.SlotConfigEpochs[slotID],
+		PreferredLeader: t.SlotPreferredLeaders[slotID],
+		Revision:        t.Revision,
+	}, nil
+}
+
 // RouteAuthorityHashSlot resolves scalar authority fields for hashSlot without cloning placement peers.
 func (t *Table) RouteAuthorityHashSlot(hashSlot uint16) (AuthorityRoute, error) {
 	return t.routeAuthorityHashSlot(hashSlot)
