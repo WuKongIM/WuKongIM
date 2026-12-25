@@ -95,12 +95,14 @@ type Options struct {
 
 // workerRun owns one lifecycle generation so close/drain never races with restart.
 type workerRun struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	queue      chan hookEvent
-	acceptDone chan struct{}
-	done       chan struct{}
-	finalized  chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
+	queue          chan hookEvent
+	acceptDone     chan struct{}
+	finalized      chan struct{}
+	wg             sync.WaitGroup
+	inFlight       atomic.Int32
+	spawnedWorkers int
 }
 
 type hookEventKind uint8
@@ -217,27 +219,12 @@ func (w *Worker) Start(ctx context.Context) error {
 	run := &workerRun{
 		ctx:        runCtx,
 		cancel:     cancel,
-		queue:      make(chan hookEvent, w.queueSize),
 		acceptDone: make(chan struct{}),
-		done:       make(chan struct{}),
 		finalized:  make(chan struct{}),
 	}
 	w.run = run
 	w.state = workerStateOpen
 	w.stateAtomic.Store(uint32(workerStateOpen))
-
-	var runWG sync.WaitGroup
-	runWG.Add(w.workers)
-	for i := 0; i < w.workers; i++ {
-		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskPluginHookWorker, func() {
-			defer runWG.Done()
-			w.runWorker(run)
-		})
-	}
-	goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskPluginHookFinalize, func() {
-		runWG.Wait()
-		close(run.done)
-	})
 	return nil
 }
 
@@ -345,6 +332,7 @@ func (w *Worker) enqueue(event hookEvent, observe func(string, time.Duration)) {
 
 	select {
 	case run.queue <- event:
+		run.inFlight.Add(1)
 		if !w.runStillOpen(run) {
 			result = enqueueResultClosed
 		}
@@ -380,11 +368,31 @@ func (w *Worker) tryEnqueueEvent(expected *workerRun, event hookEvent) (*workerR
 	if expected != nil && run != expected {
 		return nil, false, false
 	}
+	if run.queue == nil {
+		run.queue = make(chan hookEvent, w.queueSize)
+	}
 	select {
 	case run.queue <- event:
+		need := int(run.inFlight.Add(1))
+		w.ensureWorkersLocked(run, need)
 		return nil, true, true
 	default:
+		w.ensureWorkersLocked(run, w.workers)
 		return run, false, true
+	}
+}
+
+func (w *Worker) ensureWorkersLocked(run *workerRun, need int) {
+	if need > w.workers {
+		need = w.workers
+	}
+	for run.spawnedWorkers < need {
+		run.spawnedWorkers++
+		run.wg.Add(1)
+		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskPluginHookWorker, func() {
+			defer run.wg.Done()
+			w.runWorker(run)
+		})
 	}
 }
 
@@ -397,13 +405,23 @@ func (w *Worker) beginStop() (*workerRun, error) {
 		return nil, nil
 	case workerStateOpen:
 		run := w.run
+		if run == nil {
+			w.state = workerStateClosed
+			w.stateAtomic.Store(uint32(workerStateClosed))
+			return nil, nil
+		}
+		run.cancel()
+		close(run.acceptDone)
+		if run.spawnedWorkers == 0 && run.queue == nil {
+			w.run = nil
+			w.state = workerStateClosed
+			w.stateAtomic.Store(uint32(workerStateClosed))
+			close(run.finalized)
+			return nil, nil
+		}
 		w.state = workerStateClosing
 		w.stateAtomic.Store(uint32(workerStateClosing))
-		if run != nil {
-			run.cancel()
-			close(run.acceptDone)
-			goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskPluginHookFinalize, func() { w.finalizeRun(run) })
-		}
+		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskPluginHookFinalize, func() { w.finalizeRun(run) })
 		return run, nil
 	case workerStateClosing:
 		return w.run, nil
@@ -413,8 +431,10 @@ func (w *Worker) beginStop() (*workerRun, error) {
 }
 
 func (w *Worker) finalizeRun(run *workerRun) {
-	<-run.done
-	w.discardQueued(run.queue)
+	run.wg.Wait()
+	if run.queue != nil {
+		w.discardQueued(run)
+	}
 
 	w.mu.Lock()
 	if w.run == run {
@@ -434,9 +454,11 @@ func (w *Worker) runWorker(run *workerRun) {
 			return
 		case event := <-run.queue:
 			if run.ctx.Err() != nil {
+				run.inFlight.Add(-1)
 				return
 			}
 			w.invoke(run.ctx, event)
+			run.inFlight.Add(-1)
 		}
 	}
 }
@@ -514,10 +536,11 @@ func (w *Worker) invokeEvent(ctx context.Context, event hookEvent) error {
 	}
 }
 
-func (w *Worker) discardQueued(queue <-chan hookEvent) {
+func (w *Worker) discardQueued(run *workerRun) {
 	for {
 		select {
-		case <-queue:
+		case <-run.queue:
+			run.inFlight.Add(-1)
 		default:
 			return
 		}

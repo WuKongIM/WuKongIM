@@ -53,7 +53,7 @@ func TestMetaBatchScratchAndIndexAllocOptContract(t *testing.T) {
 
 		next := mdb.NewBatch()
 		require.LessOrEqual(t, cap(next.ops), maxPooledMetaBatchOps)
-		require.LessOrEqual(t, cap(next.ensureMembershipOps), maxPooledMetaBatchOps)
+		require.LessOrEqual(t, cap(next.staging.ensureMembershipOps), maxPooledMetaBatchOps)
 		require.NoError(t, next.Close())
 	})
 

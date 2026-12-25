@@ -100,6 +100,7 @@ type Runtime struct {
 	peerPool       *workqueue.BoundedPool[func()]
 	// callbackPool owns terminal execution independently from peer network I/O.
 	callbackPool *workqueue.BoundedPool[func()]
+	local        *runtimeLocalDurability
 	repairs      *runtimeRepairOwner
 	peers        *peerBatcher
 	localTimers  *ownerTimeoutPool
@@ -134,6 +135,10 @@ type runtimeLocalDurability struct {
 	timeout  time.Duration
 	observer StageObserver
 	timers   *ownerTimeoutPool
+
+	scratchMu     sync.Mutex
+	scratchFree   []*localDurabilityScratch
+	scratchClosed bool
 }
 
 type runtimePeerExecutor struct {
@@ -151,6 +156,8 @@ type runtimeRepairOwner struct {
 	ctx          context.Context
 	store        ReplicaStore
 	peers        *peerBatcher
+	goroutines   *goruntimeregistry.Registry
+	maxWorkers   int
 	timeout      time.Duration
 	maxPageBytes int
 	retryDelay   time.Duration
@@ -161,8 +168,10 @@ type runtimeRepairOwner struct {
 	pending     map[runtimeRepairKey]*runtimeRepairEntry
 	authorities map[ch.ChannelKey]runtimeRepairAuthority
 	ready       []runtimeRepairKey
+	running     int
+	spawned     int
 	notify      chan struct{}
-	done        chan struct{}
+	wg          sync.WaitGroup
 	workers     atomic.Int32
 }
 
@@ -288,6 +297,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	localTimers := newOwnerTimeoutPool(ctx, max(16, cfg.LocalWorkers*4))
 	runtime.localTimers = localTimers
 	local := &runtimeLocalDurability{runtime: runtime, store: cfg.Store, timeout: cfg.LocalTimeout, observer: stageObserver, timers: localTimers}
+	runtime.local = local
 	localPool, err := workqueue.NewBoundedBatchPool(workqueue.BoundedBatchPoolConfig[localDurabilityItem]{
 		Name: "channel_quorum_local", Goroutines: cfg.Goroutines, Task: goruntimeregistry.TaskChannelQuorumOwner,
 		Workers: cfg.LocalWorkers, QueueSize: cfg.QueueItems, ReleaseTimeout: cfg.CloseTimeout,
@@ -576,6 +586,9 @@ func (r *Runtime) cleanup() {
 	if err := r.localPool.Close(ctx); err != nil {
 		errs = append(errs, err)
 	}
+	if r.local != nil {
+		r.local.closeScratch()
+	}
 	if r.localTimers != nil {
 		r.localTimers.close()
 	}
@@ -621,27 +634,34 @@ type syncIntoStore interface {
 	SyncInto(context.Context, []Mutation, []MutationResult) []MutationResult
 }
 
-const maxPooledLocalDurabilityCap = 64
+const (
+	// Align local durability scratch capacity with MaxExchangeBatchItems (256)
+	// and retain an instance-scoped freelist across GC cycles.
+	maxPooledLocalDurabilityCap  = MaxExchangeBatchItems
+	maxPooledLocalDurabilityFree = 64
+)
 
 type localDurabilityScratch struct {
 	mutations []Mutation
 	results   []MutationResult
 }
 
-var localDurabilityScratchPool = sync.Pool{
-	New: func() any {
-		return &localDurabilityScratch{
-			mutations: make([]Mutation, 0, 8),
-			results:   make([]MutationResult, 0, 8),
+func (l *runtimeLocalDurability) borrowScratch() *localDurabilityScratch {
+	if l != nil {
+		l.scratchMu.Lock()
+		if n := len(l.scratchFree); n > 0 {
+			s := l.scratchFree[n-1]
+			l.scratchFree[n-1] = nil
+			l.scratchFree = l.scratchFree[:n-1]
+			l.scratchMu.Unlock()
+			return s
 		}
-	},
+		l.scratchMu.Unlock()
+	}
+	return &localDurabilityScratch{}
 }
 
-func borrowLocalDurabilityScratch() *localDurabilityScratch {
-	return localDurabilityScratchPool.Get().(*localDurabilityScratch)
-}
-
-func releaseLocalDurabilityScratch(s *localDurabilityScratch) {
+func (l *runtimeLocalDurability) releaseScratch(s *localDurabilityScratch) {
 	if s == nil {
 		return
 	}
@@ -657,7 +677,25 @@ func releaseLocalDurabilityScratch(s *localDurabilityScratch) {
 	} else {
 		s.results = nil
 	}
-	localDurabilityScratchPool.Put(s)
+	if l == nil {
+		return
+	}
+	l.scratchMu.Lock()
+	if !l.scratchClosed && len(l.scratchFree) < maxPooledLocalDurabilityFree {
+		l.scratchFree = append(l.scratchFree, s)
+	}
+	l.scratchMu.Unlock()
+}
+
+func (l *runtimeLocalDurability) closeScratch() {
+	if l == nil {
+		return
+	}
+	l.scratchMu.Lock()
+	l.scratchClosed = true
+	clear(l.scratchFree)
+	l.scratchFree = nil
+	l.scratchMu.Unlock()
 }
 
 func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabilityItem) error {
@@ -666,13 +704,17 @@ func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabi
 		item.queuePhase.End(rpctrace.ResultOK)
 		observeReplicationStage(l.observer, stageQuorumLocalQueue, nil, batchStartedAt.Sub(item.submittedAt))
 	}
-	scratch := borrowLocalDurabilityScratch()
-	defer releaseLocalDurabilityScratch(scratch)
+	scratch := l.borrowScratch()
+	defer l.releaseScratch(scratch)
 	var mutations []Mutation
 	if cap(scratch.mutations) >= len(items) {
 		mutations = scratch.mutations[:len(items)]
 	} else {
-		mutations = make([]Mutation, len(items))
+		allocCap := len(items)
+		if allocCap <= maxPooledLocalDurabilityCap {
+			allocCap = min(nextPooledDrainCap(allocCap), maxPooledLocalDurabilityCap)
+		}
+		mutations = make([]Mutation, len(items), allocCap)
 	}
 	scratch.mutations = mutations
 	for index, item := range items {
@@ -801,21 +843,36 @@ func newRuntimeRepairOwner(cfg runtimeRepairOwnerConfig) (*runtimeRepairOwner, e
 		return nil, ch.ErrInvalidConfig
 	}
 	owner := &runtimeRepairOwner{
-		ctx: cfg.Context, store: cfg.Store, peers: cfg.Peers, timeout: cfg.Timeout,
-		maxPageBytes: cfg.MaxPageBytes, retryDelay: cfg.RetryDelay, maxPending: cfg.MaxPending, onProof: cfg.OnProof,
+		ctx: cfg.Context, store: cfg.Store, peers: cfg.Peers,
+		goroutines: cfg.Goroutines, maxWorkers: cfg.Workers,
+		timeout: cfg.Timeout, maxPageBytes: cfg.MaxPageBytes, retryDelay: cfg.RetryDelay,
+		maxPending: cfg.MaxPending, onProof: cfg.OnProof,
 		pending: make(map[runtimeRepairKey]*runtimeRepairEntry), authorities: make(map[ch.ChannelKey]runtimeRepairAuthority),
-		notify: make(chan struct{}, 1), done: make(chan struct{}),
+		notify: make(chan struct{}, 1),
 	}
-	owner.workers.Store(int32(cfg.Workers))
-	goruntimeregistry.SafeGoN(cfg.Goroutines, goruntimeregistry.TaskChannelQuorumOwner, cfg.Workers, func(_ int) {
-		defer func() {
-			if owner.workers.Add(-1) == 0 {
-				close(owner.done)
-			}
-		}()
-		owner.runWorker()
-	})
 	return owner, nil
+}
+
+func (o *runtimeRepairOwner) ensureWorkersLocked() {
+	if o.ctx.Err() != nil {
+		return
+	}
+	need := o.running + len(o.ready)
+	if need > o.maxWorkers {
+		need = o.maxWorkers
+	}
+	for o.spawned < need {
+		o.spawned++
+		o.workers.Add(1)
+		o.wg.Add(1)
+		goruntimeregistry.SafeGo(o.goroutines, goruntimeregistry.TaskChannelQuorumOwner, func() {
+			defer func() {
+				o.workers.Add(-1)
+				o.wg.Done()
+			}()
+			o.runWorker()
+		})
+	}
 }
 
 // RecordFollowerRepair retains exact evidence until a fixed worker proves the
@@ -843,6 +900,7 @@ func (o *runtimeRepairOwner) RecordFollowerRepair(repair followerRepair) {
 		entry = &runtimeRepairEntry{repair: repair, version: 1, queued: true, ctx: entryCtx, cancel: cancel}
 		o.pending[key] = entry
 		o.ready = append(o.ready, key)
+		o.ensureWorkersLocked()
 	} else if merged, changed := mergeFollowerRepair(entry.repair, repair); changed || repair.needFrom <= entry.repair.needFrom {
 		invalidatesProgress := repair.needFrom <= entry.repair.needFrom
 		entry.repair = merged
@@ -854,6 +912,7 @@ func (o *runtimeRepairOwner) RecordFollowerRepair(repair followerRepair) {
 		if !entry.running && !entry.queued {
 			entry.queued = true
 			o.ready = append(o.ready, key)
+			o.ensureWorkersLocked()
 		}
 	}
 	o.mu.Unlock()
@@ -1086,6 +1145,7 @@ func (o *runtimeRepairOwner) take() (runtimeRepairKey, followerRepair, *runtimeR
 		}
 		entry.queued = false
 		entry.running = true
+		o.running++
 		return key, entry.repair, entry, entry.version, true
 	}
 	return runtimeRepairKey{}, followerRepair{}, nil, 0, false
@@ -1159,6 +1219,9 @@ func (o *runtimeRepairOwner) retainOutcomeAndCountFailures(key runtimeRepairKey,
 
 func (o *runtimeRepairOwner) finish(key runtimeRepairKey, completed *runtimeRepairEntry, version uint64, succeeded bool) {
 	o.mu.Lock()
+	if o.running > 0 {
+		o.running--
+	}
 	entry := o.pending[key]
 	if entry != nil && entry == completed {
 		entry.running = false
@@ -1172,6 +1235,7 @@ func (o *runtimeRepairOwner) finish(key runtimeRepairKey, completed *runtimeRepa
 		default:
 			entry.queued = true
 			o.ready = append(o.ready, key)
+			o.ensureWorkersLocked()
 		}
 		o.retireReleasedAuthorityLocked(key.channel)
 	}
@@ -1195,8 +1259,23 @@ func (o *runtimeRepairOwner) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	o.mu.Lock()
+	spawned := o.spawned
+	o.mu.Unlock()
+	if spawned == 0 {
+		return nil
+	}
+	if ctx.Done() == nil {
+		o.wg.Wait()
+		return nil
+	}
+	done := make(chan struct{})
+	goruntimeregistry.SafeGo(o.goroutines, goruntimeregistry.TaskChannelQuorumOwner, func() {
+		o.wg.Wait()
+		close(done)
+	})
 	select {
-	case <-o.done:
+	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

@@ -1598,13 +1598,14 @@ func (b *WriteBatch) CreateChannelMigrationTask(hashSlot uint16, task ChannelMig
 	}
 	if task.IsActive() {
 		activeKey := encodeChannelMigrationActiveIndexKey(hs, task.ChannelID, task.ChannelType)
-		if b.batch.migrationActive == nil {
-			b.batch.migrationActive = make(map[string]struct{})
+		staging := b.batch.ensureStaging()
+		if staging.migrationActive == nil {
+			staging.migrationActive = make(map[string]struct{})
 		}
-		if _, ok := b.batch.migrationActive[string(activeKey)]; ok {
+		if _, ok := staging.migrationActive[string(activeKey)]; ok {
 			return dberrors.ErrAlreadyExists
 		}
-		b.batch.migrationActive[string(activeKey)] = struct{}{}
+		staging.migrationActive[string(activeKey)] = struct{}{}
 	}
 	if b.migrationCreates == nil {
 		b.migrationCreates = make(map[string]ChannelMigrationTask)

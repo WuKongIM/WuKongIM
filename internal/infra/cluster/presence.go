@@ -183,10 +183,24 @@ func (c *PresenceAuthorityClient) SetEndpointLookupObserver(observer PresenceEnd
 	c.endpointObserver = observer
 }
 
+type presenceAuthoritySingleRouter interface {
+	RouteAuthority(string) (cluster.RouteAuthority, error)
+}
+
 // ResolveRouteTarget returns the current authority target for uid.
 func (c *PresenceAuthorityClient) ResolveRouteTarget(uid string) (presence.RouteTarget, error) {
 	if c == nil || c.node == nil {
 		return presence.RouteTarget{}, authoritypresence.ErrRouteNotReady
+	}
+	if ar, ok := c.node.(presenceAuthoritySingleRouter); ok {
+		auth, err := ar.RouteAuthority(uid)
+		if err != nil {
+			return presence.RouteTarget{}, mapPresenceRouteError(err)
+		}
+		if auth.LeaderNodeID == 0 {
+			return presence.RouteTarget{}, fmt.Errorf("%w: route leader is unknown", authoritypresence.ErrRouteNotReady)
+		}
+		return routeTargetFromClusterAuthority(auth), nil
 	}
 	route, err := c.node.RouteKey(uid)
 	if err != nil {

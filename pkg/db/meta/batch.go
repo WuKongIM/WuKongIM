@@ -53,7 +53,15 @@ const (
 	metaBatchOpRecoveryCheckpoint
 	metaBatchOpEnsurePersonDirectoryTask
 	metaBatchOpEnsureUserChannelMembership
+	metaBatchOpRawTableUpsert
 )
+
+type batchRawTableUpsertOp struct {
+	keyOff int
+	keyLen int
+	valOff int
+	valLen int
+}
 
 type batchSlotAppliedOp struct {
 	slotID uint64
@@ -88,6 +96,31 @@ const (
 	maxPooledMetaBatchRecoveryProof = 4 << 10
 )
 
+// batchStagingState houses inline operation/slot arrays, raw upsert slab, and
+// rare staging overlay maps inside pooled metaBatchBufs so unpooled *Batch
+// allocations stay <= 192 bytes while retaining post-Close ErrClosed fencing.
+type batchStagingState struct {
+	inlineOps           [4]metaBatchOp
+	inlineSlotApplied   [1]batchSlotAppliedOp
+	inlineRecovery      [1]batchRecoveryCheckpointOp
+	ensurePersonTaskOps []batchEnsurePersonTaskOp
+	ensureMembershipOps []batchEnsureMembershipOp
+	inlineRawUpserts    [4]batchRawTableUpsertOp
+	rawUpsertOps        []batchRawTableUpsertOp
+	rawWriteSlab        []byte
+	inlineHashSlots     [2]HashSlot
+	inlineLocked        [2]HashSlot
+	inlineDirtySlots    [4]batchDirtySlot
+	dirtySlotLen        int
+	hashSlotSeen        map[HashSlot]struct{}
+	dirtySlotOverflow   map[HashSlot]slotDirtyMask
+	channelOverlay      map[string]Channel
+	migrationActive     map[string]struct{}
+	messageEventStates  map[string]MessageEventState
+	messageEventCursors map[string]MessageEventCursor
+	messageEventApplied map[string]MessageEventApplied
+}
+
 // metaBatchBufs holds reusable grown slice backing buffers, inline rare-op
 // arrays, and commitState scratch for MetaDB Batches. Only metaBatchBufs is
 // pooled (never *Batch itself), and Close zeroes all retained references and
@@ -98,6 +131,7 @@ type metaBatchBufs struct {
 	ensurePersonTaskOps     []batchEnsurePersonTaskOp
 	inlineEnsureMemberships [2]batchEnsureMembershipOp
 	ensureMembershipOps     []batchEnsureMembershipOp
+	rawUpsertOps            []batchRawTableUpsertOp
 	hashSlots               []HashSlot
 	lockedSlots             []HashSlot
 	recoveryProofBuf        []byte
@@ -105,6 +139,7 @@ type metaBatchBufs struct {
 	keyScratch1             []byte
 	keyScratch2             []byte
 	indexKeyScratch         []byte
+	staging                 batchStagingState
 	commitState             batchCommitState
 }
 
@@ -125,6 +160,9 @@ func (db *MetaDB) borrowBatchBufs() *metaBatchBufs {
 		keyScratch1:     make([]byte, 0, 192),
 		keyScratch2:     make([]byte, 0, 128),
 		indexKeyScratch: make([]byte, 0, 192),
+		staging: batchStagingState{
+			rawWriteSlab: make([]byte, 0, 256),
+		},
 	}
 }
 
@@ -141,35 +179,23 @@ func (db *MetaDB) releaseBatchBufs(bufs *metaBatchBufs) {
 
 // Batch stages metadata mutations across one or more hash slots.
 type Batch struct {
-	db                  *MetaDB
-	pooledBufs          *metaBatchBufs
-	inlineOps           [4]metaBatchOp
-	ops                 []metaBatchOp
-	inlineSlotApplied   [1]batchSlotAppliedOp
-	slotAppliedOps      []batchSlotAppliedOp
-	inlineRecovery      [1]batchRecoveryCheckpointOp
-	recoveryOps         []batchRecoveryCheckpointOp
-	recoveryProofBuf    []byte
-	ensurePersonTaskOps []batchEnsurePersonTaskOp
-	ensureMembershipOps []batchEnsureMembershipOp
-	inlineHashSlots     [2]HashSlot
-	hashSlots           []HashSlot
-	hashSlotSeen        map[HashSlot]struct{}
-	inlineDirtySlots    [4]batchDirtySlot
-	dirtySlotLen        int
-	dirtySlotOverflow   map[HashSlot]slotDirtyMask
-	channelOverlay      map[string]Channel
-	migrationActive     map[string]struct{}
-	messageEventStates  map[string]MessageEventState
-	messageEventCursors map[string]MessageEventCursor
-	messageEventApplied map[string]MessageEventApplied
-	closed              bool
-	inlineLocked        [2]HashSlot
-	lockedSlots         []HashSlot
-	commitState         *batchCommitState
+	db               *MetaDB
+	pooledBufs       *metaBatchBufs
+	staging          *batchStagingState
+	commitState      *batchCommitState
+	ops              []metaBatchOp
+	slotAppliedOps   []batchSlotAppliedOp
+	recoveryOps      []batchRecoveryCheckpointOp
+	recoveryProofBuf []byte
+	hashSlots        []HashSlot
+	lockedSlots      []HashSlot
 	// lastSubscriberReadOp1 is the 1-based index of the final staged operation
 	// that reads batchCommitState.subscriberRows (0 when no operation does).
 	lastSubscriberReadOp1 int
+	// lastTableRowReadOp1 is the 1-based index of the final staged operation
+	// that may read batchCommitState.tableRows (0 when no operation does).
+	lastTableRowReadOp1 int32
+	closed              bool
 	// recoveryScoped means the FSM explicitly classified this request's owner.
 	recoveryScoped bool
 }
@@ -199,6 +225,7 @@ type batchCommitState struct {
 	ops                   []metaBatchOp
 	currentOpIdx          int
 	lastSubscriberReadOp1 int
+	lastTableRowReadOp1   int
 	// subscriberDeletes bounds range tombstones to channels touched by this batch.
 	subscriberDeletes      [][]byte
 	subscriberSequences    map[HashSlot]uint64
@@ -236,15 +263,19 @@ func (db *MetaDB) NewBatch() *Batch {
 	bufs := db.borrowBatchBufs()
 	b := &Batch{db: db, pooledBufs: bufs}
 	if bufs != nil {
+		b.staging = &bufs.staging
 		b.commitState = &bufs.commitState
 		if bufs.ops != nil {
 			b.ops = bufs.ops[:0]
 		}
 		if bufs.ensurePersonTaskOps != nil {
-			b.ensurePersonTaskOps = bufs.ensurePersonTaskOps[:0]
+			bufs.staging.ensurePersonTaskOps = bufs.ensurePersonTaskOps[:0]
 		}
 		if bufs.ensureMembershipOps != nil {
-			b.ensureMembershipOps = bufs.ensureMembershipOps[:0]
+			bufs.staging.ensureMembershipOps = bufs.ensureMembershipOps[:0]
+		}
+		if bufs.rawUpsertOps != nil {
+			bufs.staging.rawUpsertOps = bufs.rawUpsertOps[:0]
 		}
 		if bufs.hashSlots != nil {
 			b.hashSlots = bufs.hashSlots[:0]
@@ -254,6 +285,37 @@ func (db *MetaDB) NewBatch() *Batch {
 		}
 	}
 	return b
+}
+
+func (b *Batch) ensureStaging() *batchStagingState {
+	if b.staging == nil {
+		if b.pooledBufs != nil {
+			b.staging = &b.pooledBufs.staging
+		} else {
+			b.staging = &batchStagingState{}
+		}
+	}
+	return b.staging
+}
+
+func (b *Batch) resetStagedForReuseTest() {
+	b.ops = b.ops[:0]
+	b.slotAppliedOps = b.slotAppliedOps[:0]
+	b.recoveryOps = b.recoveryOps[:0]
+	b.recoveryProofBuf = b.recoveryProofBuf[:0]
+	b.hashSlots = b.hashSlots[:0]
+	b.lockedSlots = b.lockedSlots[:0]
+	b.lastSubscriberReadOp1 = 0
+	b.lastTableRowReadOp1 = 0
+	if st := b.staging; st != nil {
+		st.ensurePersonTaskOps = st.ensurePersonTaskOps[:0]
+		st.ensureMembershipOps = st.ensureMembershipOps[:0]
+		st.rawUpsertOps = st.rawUpsertOps[:0]
+		st.rawWriteSlab = st.rawWriteSlab[:0]
+		st.dirtySlotLen = 0
+		clear(st.hashSlotSeen)
+		clear(st.dirtySlotOverflow)
+	}
 }
 
 func (b *Batch) ensureCommitState() *batchCommitState {
@@ -275,32 +337,43 @@ func (b *Batch) Close() error {
 	b.closed = true
 	if bufs := b.pooledBufs; bufs != nil {
 		b.pooledBufs = nil
-		if cap(b.ops) > len(b.inlineOps) && cap(b.ops) <= maxPooledMetaBatchOps {
+		st := &bufs.staging
+		if cap(b.ops) > len(st.inlineOps) && cap(b.ops) <= maxPooledMetaBatchOps {
 			clear(b.ops)
 			bufs.ops = b.ops[:0]
 		} else {
 			bufs.ops = nil
 		}
-		if cap(b.ensurePersonTaskOps) > len(bufs.inlineEnsurePersonTasks) && cap(b.ensurePersonTaskOps) <= maxPooledMetaBatchOps {
-			clear(b.ensurePersonTaskOps)
-			bufs.ensurePersonTaskOps = b.ensurePersonTaskOps[:0]
+		if cap(st.ensurePersonTaskOps) > len(bufs.inlineEnsurePersonTasks) && cap(st.ensurePersonTaskOps) <= maxPooledMetaBatchOps {
+			clear(st.ensurePersonTaskOps)
+			bufs.ensurePersonTaskOps = st.ensurePersonTaskOps[:0]
 		} else {
 			bufs.ensurePersonTaskOps = nil
 		}
 		bufs.inlineEnsurePersonTasks = [2]batchEnsurePersonTaskOp{}
-		if cap(b.ensureMembershipOps) > len(bufs.inlineEnsureMemberships) && cap(b.ensureMembershipOps) <= maxPooledMetaBatchOps {
-			clear(b.ensureMembershipOps)
-			bufs.ensureMembershipOps = b.ensureMembershipOps[:0]
+		if cap(st.ensureMembershipOps) > len(bufs.inlineEnsureMemberships) && cap(st.ensureMembershipOps) <= maxPooledMetaBatchOps {
+			clear(st.ensureMembershipOps)
+			bufs.ensureMembershipOps = st.ensureMembershipOps[:0]
 		} else {
 			bufs.ensureMembershipOps = nil
 		}
 		bufs.inlineEnsureMemberships = [2]batchEnsureMembershipOp{}
-		if cap(b.hashSlots) > len(b.inlineHashSlots) && cap(b.hashSlots) <= maxPooledMetaBatchOps {
+		if cap(st.rawUpsertOps) > len(st.inlineRawUpserts) && cap(st.rawUpsertOps) <= maxPooledMetaBatchOps {
+			clear(st.rawUpsertOps)
+			bufs.rawUpsertOps = st.rawUpsertOps[:0]
+		} else {
+			bufs.rawUpsertOps = nil
+		}
+		var savedRawWriteSlab []byte
+		if cap(st.rawWriteSlab) > 0 && cap(st.rawWriteSlab) <= maxPooledMetaBatchValueSlab {
+			savedRawWriteSlab = st.rawWriteSlab[:0]
+		}
+		if cap(b.hashSlots) > len(st.inlineHashSlots) && cap(b.hashSlots) <= maxPooledMetaBatchOps {
 			bufs.hashSlots = b.hashSlots[:0]
 		} else {
 			bufs.hashSlots = nil
 		}
-		if cap(b.lockedSlots) > len(b.inlineLocked) && cap(b.lockedSlots) <= maxPooledMetaBatchOps {
+		if cap(b.lockedSlots) > len(st.inlineLocked) && cap(b.lockedSlots) <= maxPooledMetaBatchOps {
 			bufs.lockedSlots = b.lockedSlots[:0]
 		} else {
 			bufs.lockedSlots = nil
@@ -342,27 +415,20 @@ func (b *Batch) Close() error {
 				}
 			}
 		}
+		bufs.staging = batchStagingState{rawWriteSlab: savedRawWriteSlab}
 		bufs.commitState = batchCommitState{}
 		b.db.releaseBatchBufs(bufs)
 	}
+	b.staging = nil
 	b.ops = nil
 	b.slotAppliedOps = nil
 	b.recoveryOps = nil
 	b.recoveryProofBuf = nil
-	b.ensurePersonTaskOps = nil
-	b.ensureMembershipOps = nil
 	b.lastSubscriberReadOp1 = 0
+	b.lastTableRowReadOp1 = 0
 	b.commitState = nil
 	b.hashSlots = nil
 	b.lockedSlots = nil
-	b.hashSlotSeen = nil
-	b.dirtySlotLen = 0
-	b.dirtySlotOverflow = nil
-	b.channelOverlay = nil
-	b.migrationActive = nil
-	b.messageEventStates = nil
-	b.messageEventCursors = nil
-	b.messageEventApplied = nil
 	return nil
 }
 
@@ -408,10 +474,11 @@ func (b *Batch) UpsertChannel(hashSlot HashSlot, channel Channel) error {
 		return err
 	}
 	primaryKey := encodeChannelRowKey(hashSlot, channel.ChannelID, channel.ChannelType, channelPrimaryFamilyID)
-	if b.channelOverlay == nil {
-		b.channelOverlay = make(map[string]Channel)
+	st := b.ensureStaging()
+	if st.channelOverlay == nil {
+		st.channelOverlay = make(map[string]Channel)
 	}
-	b.channelOverlay[string(primaryKey)] = channel
+	st.channelOverlay[string(primaryKey)] = channel
 	b.markSlotDirty(hashSlot, dirtyMaskChannel)
 	b.addOp(hashSlot, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
 		next := channel
@@ -452,8 +519,10 @@ func (b *Batch) GetChannel(ctx context.Context, hashSlot HashSlot, channelID str
 		return Channel{}, false, err
 	}
 	primaryKey := encodeChannelRowKey(hashSlot, channelID, channelType, channelPrimaryFamilyID)
-	if channel, ok := b.channelOverlay[string(primaryKey)]; ok {
-		return channel, true, nil
+	if b.staging != nil {
+		if channel, ok := b.staging.channelOverlay[string(primaryKey)]; ok {
+			return channel, true, nil
+		}
 	}
 	return b.db.HashSlot(hashSlot).GetChannel(ctx, channelID, channelType)
 }
@@ -570,13 +639,14 @@ func (b *Batch) CreateChannelMigrationTask(hashSlot HashSlot, task ChannelMigrat
 	}
 	activeKey := encodeChannelMigrationActiveIndexKey(hashSlot, task.ChannelID, task.ChannelType)
 	if task.IsActive() {
-		if b.migrationActive == nil {
-			b.migrationActive = make(map[string]struct{})
+		st := b.ensureStaging()
+		if st.migrationActive == nil {
+			st.migrationActive = make(map[string]struct{})
 		}
-		if _, ok := b.migrationActive[string(activeKey)]; ok {
+		if _, ok := st.migrationActive[string(activeKey)]; ok {
 			return dberrors.ErrAlreadyExists
 		}
-		b.migrationActive[string(activeKey)] = struct{}{}
+		st.migrationActive[string(activeKey)] = struct{}{}
 	}
 	b.markSlotDirty(hashSlot, dirtyMaskChannelMigration)
 	b.addOp(hashSlot, func(ctx context.Context, state *batchCommitState, batch *engine.Batch) error {
@@ -645,7 +715,10 @@ func (b *Batch) Commit(ctx context.Context) error {
 	// operations until the coordinator reports one durable terminal outcome.
 	// Callers commonly defer Batch.Close, so returning an ambiguous cancellation
 	// here would otherwise allow Close to clear operations still queued for Build.
-	commitCtx := context.WithoutCancel(ctx)
+	commitCtx := ctx
+	if ctx.Done() != nil {
+		commitCtx = context.WithoutCancel(ctx)
+	}
 	return b.db.committer.Submit(commitCtx, commit.Request{
 		Lane:                commit.Lane{Name: "meta"},
 		RebuildOnGroupAbort: true,
@@ -666,6 +739,7 @@ func (b *Batch) Commit(ctx context.Context) error {
 				db:                    b.db,
 				ops:                   b.ops,
 				lastSubscriberReadOp1: b.lastSubscriberReadOp1,
+				lastTableRowReadOp1:   int(b.lastTableRowReadOp1),
 				keyScratch1:           keyScratch1,
 				keyScratch2:           keyScratch2,
 				indexKeyScratch:       indexKeyScratch,
@@ -700,16 +774,18 @@ func (b *Batch) lockSlotsForCommit() {
 	case 0:
 		b.lockedSlots = nil
 	case 1:
-		b.inlineLocked[0] = b.hashSlots[0]
-		b.lockedSlots = b.inlineLocked[:1]
+		st := b.ensureStaging()
+		st.inlineLocked[0] = b.hashSlots[0]
+		b.lockedSlots = st.inlineLocked[:1]
 	case 2:
+		st := b.ensureStaging()
 		s0, s1 := b.hashSlots[0], b.hashSlots[1]
 		if s0 > s1 {
 			s0, s1 = s1, s0
 		}
-		b.inlineLocked[0] = s0
-		b.inlineLocked[1] = s1
-		b.lockedSlots = b.inlineLocked[:2]
+		st.inlineLocked[0] = s0
+		st.inlineLocked[1] = s1
+		b.lockedSlots = st.inlineLocked[:2]
 	default:
 		var ordered []HashSlot
 		if b.pooledBufs != nil && cap(b.pooledBufs.lockedSlots) >= len(b.hashSlots) {
@@ -744,32 +820,34 @@ func (b *Batch) markSlotDirty(hs HashSlot, mask slotDirtyMask) {
 	if b == nil || mask == 0 {
 		return
 	}
-	if b.dirtySlotOverflow != nil {
-		b.dirtySlotOverflow[hs] |= mask
+	st := b.ensureStaging()
+	if st.dirtySlotOverflow != nil {
+		st.dirtySlotOverflow[hs] |= mask
 		return
 	}
-	for i := 0; i < b.dirtySlotLen; i++ {
-		if b.inlineDirtySlots[i].slot == hs {
-			b.inlineDirtySlots[i].mask |= mask
+	for i := 0; i < st.dirtySlotLen; i++ {
+		if st.inlineDirtySlots[i].slot == hs {
+			st.inlineDirtySlots[i].mask |= mask
 			return
 		}
 	}
-	if b.dirtySlotLen < len(b.inlineDirtySlots) {
-		b.inlineDirtySlots[b.dirtySlotLen] = batchDirtySlot{slot: hs, mask: mask}
-		b.dirtySlotLen++
+	if st.dirtySlotLen < len(st.inlineDirtySlots) {
+		st.inlineDirtySlots[st.dirtySlotLen] = batchDirtySlot{slot: hs, mask: mask}
+		st.dirtySlotLen++
 		return
 	}
-	b.dirtySlotOverflow = make(map[HashSlot]slotDirtyMask, len(b.inlineDirtySlots)*2)
-	for i := 0; i < b.dirtySlotLen; i++ {
-		b.dirtySlotOverflow[b.inlineDirtySlots[i].slot] = b.inlineDirtySlots[i].mask
+	st.dirtySlotOverflow = make(map[HashSlot]slotDirtyMask, len(st.inlineDirtySlots)*2)
+	for i := 0; i < st.dirtySlotLen; i++ {
+		st.dirtySlotOverflow[st.inlineDirtySlots[i].slot] = st.inlineDirtySlots[i].mask
 	}
-	b.dirtySlotOverflow[hs] |= mask
+	st.dirtySlotOverflow[hs] |= mask
 }
 
 func (b *Batch) beginDirtySlotWrites() {
-	if b == nil || b.db == nil {
+	if b == nil || b.db == nil || b.staging == nil {
 		return
 	}
+	st := b.staging
 	apply := func(hs HashSlot, mask slotDirtyMask) {
 		if mask&dirtyMaskSubscriber != 0 {
 			b.db.subscriberWitness.beginWrite(hs)
@@ -784,21 +862,22 @@ func (b *Batch) beginDirtySlotWrites() {
 			b.db.personDirectoryTaskWitness.beginWrite(hs)
 		}
 	}
-	if b.dirtySlotOverflow != nil {
-		for hs, mask := range b.dirtySlotOverflow {
+	if st.dirtySlotOverflow != nil {
+		for hs, mask := range st.dirtySlotOverflow {
 			apply(hs, mask)
 		}
 		return
 	}
-	for i := 0; i < b.dirtySlotLen; i++ {
-		apply(b.inlineDirtySlots[i].slot, b.inlineDirtySlots[i].mask)
+	for i := 0; i < st.dirtySlotLen; i++ {
+		apply(st.inlineDirtySlots[i].slot, st.inlineDirtySlots[i].mask)
 	}
 }
 
 func (b *Batch) endDirtySlotWrites() {
-	if b == nil || b.db == nil {
+	if b == nil || b.db == nil || b.staging == nil {
 		return
 	}
+	st := b.staging
 	apply := func(hs HashSlot, mask slotDirtyMask) {
 		if mask&dirtyMaskPersonDirectoryTask != 0 {
 			b.db.personDirectoryTaskWitness.endWrite(hs)
@@ -813,14 +892,14 @@ func (b *Batch) endDirtySlotWrites() {
 			b.db.subscriberWitness.endWrite(hs)
 		}
 	}
-	if b.dirtySlotOverflow != nil {
-		for hs, mask := range b.dirtySlotOverflow {
+	if st.dirtySlotOverflow != nil {
+		for hs, mask := range st.dirtySlotOverflow {
 			apply(hs, mask)
 		}
 		return
 	}
-	for i := b.dirtySlotLen - 1; i >= 0; i-- {
-		apply(b.inlineDirtySlots[i].slot, b.inlineDirtySlots[i].mask)
+	for i := st.dirtySlotLen - 1; i >= 0; i-- {
+		apply(st.inlineDirtySlots[i].slot, st.inlineDirtySlots[i].mask)
 	}
 }
 
@@ -838,18 +917,54 @@ func (b *Batch) executeOp(ctx context.Context, state *batchCommitState, engineBa
 	case metaBatchOpRecoveryCheckpoint:
 		return applyRecoveryCheckpointOp(b.db, state, engineBatch, &b.recoveryOps[op.argIdx], b.recoveryProofBuf)
 	case metaBatchOpEnsurePersonDirectoryTask:
-		return applyEnsurePersonDirectoryTaskOp(ctx, state, engineBatch, &b.ensurePersonTaskOps[op.argIdx])
+		return applyEnsurePersonDirectoryTaskOp(ctx, state, engineBatch, &b.staging.ensurePersonTaskOps[op.argIdx])
 	case metaBatchOpEnsureUserChannelMembership:
-		return applyEnsureUserChannelMembershipOp(state, engineBatch, &b.ensureMembershipOps[op.argIdx])
+		return applyEnsureUserChannelMembershipOp(state, engineBatch, &b.staging.ensureMembershipOps[op.argIdx])
+	case metaBatchOpRawTableUpsert:
+		return b.applyRawTableUpsertOp(state, engineBatch, &b.staging.rawUpsertOps[op.argIdx])
 	default:
 		return op.apply(ctx, state, engineBatch)
 	}
 }
 
+func (b *Batch) stageRawTableUpsert(hashSlot HashSlot, keyOff, keyLen, valOff, valLen int) {
+	b.registerHashSlot(hashSlot)
+	st := b.ensureStaging()
+	if st.rawUpsertOps == nil {
+		st.rawUpsertOps = st.inlineRawUpserts[:0]
+	}
+	argIdx := len(st.rawUpsertOps)
+	st.rawUpsertOps = append(st.rawUpsertOps, batchRawTableUpsertOp{
+		keyOff: keyOff,
+		keyLen: keyLen,
+		valOff: valOff,
+		valLen: valLen,
+	})
+	b.appendOp(metaBatchOp{
+		hashSlot: hashSlot,
+		kind:     metaBatchOpRawTableUpsert,
+		argIdx:   argIdx,
+	})
+}
+
+func (b *Batch) applyRawTableUpsertOp(state *batchCommitState, engineBatch *engine.Batch, op *batchRawTableUpsertOp) error {
+	slab := b.staging.rawWriteSlab
+	key := slab[op.keyOff : op.keyOff+op.keyLen]
+	val := slab[op.valOff : op.valOff+op.valLen]
+	if err := engineBatch.Set(key, val); err != nil {
+		return err
+	}
+	if state.currentOpIdx+1 < state.lastTableRowReadOp1 {
+		state.setTableRow(string(key), tableRowOverlay{value: val, exists: true})
+	}
+	return nil
+}
+
 func (b *Batch) registerHashSlot(hashSlot HashSlot) {
-	if b.hashSlotSeen != nil {
-		if _, ok := b.hashSlotSeen[hashSlot]; !ok {
-			b.hashSlotSeen[hashSlot] = struct{}{}
+	st := b.ensureStaging()
+	if st.hashSlotSeen != nil {
+		if _, ok := st.hashSlotSeen[hashSlot]; !ok {
+			st.hashSlotSeen[hashSlot] = struct{}{}
 			b.hashSlots = append(b.hashSlots, hashSlot)
 		}
 		return
@@ -860,20 +975,20 @@ func (b *Batch) registerHashSlot(hashSlot HashSlot) {
 		}
 	}
 	if b.hashSlots == nil {
-		b.hashSlots = b.inlineHashSlots[:0]
+		b.hashSlots = st.inlineHashSlots[:0]
 	}
 	b.hashSlots = append(b.hashSlots, hashSlot)
 	if len(b.hashSlots) >= 4 {
-		b.hashSlotSeen = make(map[HashSlot]struct{}, len(b.hashSlots)*2)
+		st.hashSlotSeen = make(map[HashSlot]struct{}, len(b.hashSlots)*2)
 		for _, hs := range b.hashSlots {
-			b.hashSlotSeen[hs] = struct{}{}
+			st.hashSlotSeen[hs] = struct{}{}
 		}
 	}
 }
 
 func (b *Batch) appendOp(op metaBatchOp) {
 	if b.ops == nil {
-		b.ops = b.inlineOps[:0]
+		b.ops = b.ensureStaging().inlineOps[:0]
 	}
 	b.ops = append(b.ops, op)
 }
@@ -881,6 +996,7 @@ func (b *Batch) appendOp(op metaBatchOp) {
 func (b *Batch) addOp(hashSlot HashSlot, apply func(context.Context, *batchCommitState, *engine.Batch) error) {
 	b.registerHashSlot(hashSlot)
 	b.appendOp(metaBatchOp{hashSlot: hashSlot, apply: apply})
+	b.lastTableRowReadOp1 = int32(len(b.ops))
 }
 
 func (b *Batch) addSubscriberReadOp(hashSlot HashSlot, channelID string, channelType int64, apply func(context.Context, *batchCommitState, *engine.Batch) error) {

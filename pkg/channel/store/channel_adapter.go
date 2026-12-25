@@ -775,7 +775,10 @@ const (
 )
 
 func nextPooledLeaderBatchCap(want, maxCap int) int {
-	n := 2
+	n := 16
+	if maxCap > maxPooledLeaderBatchCap {
+		n = 32
+	}
 	for n < want {
 		n *= 2
 	}

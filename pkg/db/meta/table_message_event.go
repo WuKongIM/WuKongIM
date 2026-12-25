@@ -353,19 +353,20 @@ func (b *Batch) AppendMessageEvent(hashSlot HashSlot, event MessageEventAppend) 
 	if !didApply {
 		return result, nil
 	}
-	if b.messageEventStates == nil {
-		b.messageEventStates = make(map[string]MessageEventState)
+	st := b.ensureStaging()
+	if st.messageEventStates == nil {
+		st.messageEventStates = make(map[string]MessageEventState)
 	}
-	if b.messageEventCursors == nil {
-		b.messageEventCursors = make(map[string]MessageEventCursor)
+	if st.messageEventCursors == nil {
+		st.messageEventCursors = make(map[string]MessageEventCursor)
 	}
-	if b.messageEventApplied == nil {
-		b.messageEventApplied = make(map[string]MessageEventApplied)
+	if st.messageEventApplied == nil {
+		st.messageEventApplied = make(map[string]MessageEventApplied)
 	}
-	b.messageEventStates[string(stateKey)] = cloneMessageEventState(nextState)
-	b.messageEventCursors[string(cursorKey)] = nextCursor
+	st.messageEventStates[string(stateKey)] = cloneMessageEventState(nextState)
+	st.messageEventCursors[string(cursorKey)] = nextCursor
 	nextApplied := messageEventAppliedFromResult(event, result)
-	b.messageEventApplied[string(appliedKey)] = nextApplied
+	st.messageEventApplied[string(appliedKey)] = nextApplied
 
 	stateValue := encodeMessageEventStateValue(nextState)
 	cursorValue := encodeMessageEventCursorValue(nextCursor)
@@ -432,8 +433,8 @@ func (b *Batch) messageEventAppendResultFromApplied(hashSlot HashSlot, event Mes
 }
 
 func (b *Batch) loadMessageEventStateForAppend(hashSlot HashSlot, stateKey []byte, event MessageEventAppend) (MessageEventState, bool, error) {
-	if b.messageEventStates != nil {
-		if state, ok := b.messageEventStates[string(stateKey)]; ok {
+	if b.staging != nil && b.staging.messageEventStates != nil {
+		if state, ok := b.staging.messageEventStates[string(stateKey)]; ok {
 			return cloneMessageEventState(state), true, nil
 		}
 	}
@@ -441,8 +442,8 @@ func (b *Batch) loadMessageEventStateForAppend(hashSlot HashSlot, stateKey []byt
 }
 
 func (b *Batch) loadMessageEventCursorForAppend(hashSlot HashSlot, cursorKey []byte, event MessageEventAppend) (MessageEventCursor, bool, error) {
-	if b.messageEventCursors != nil {
-		if cursor, ok := b.messageEventCursors[string(cursorKey)]; ok {
+	if b.staging != nil && b.staging.messageEventCursors != nil {
+		if cursor, ok := b.staging.messageEventCursors[string(cursorKey)]; ok {
 			return cursor, true, nil
 		}
 	}
@@ -450,8 +451,8 @@ func (b *Batch) loadMessageEventCursorForAppend(hashSlot HashSlot, cursorKey []b
 }
 
 func (b *Batch) loadMessageEventAppliedForAppend(hashSlot HashSlot, appliedKey []byte, event MessageEventAppend) (MessageEventApplied, bool, error) {
-	if b.messageEventApplied != nil {
-		if applied, ok := b.messageEventApplied[string(appliedKey)]; ok {
+	if b.staging != nil && b.staging.messageEventApplied != nil {
+		if applied, ok := b.staging.messageEventApplied[string(appliedKey)]; ok {
 			return applied, true, nil
 		}
 	}

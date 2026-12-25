@@ -741,11 +741,12 @@ func (b *Batch) EnsureUserChannelMembership(hashSlot HashSlot, membership UserCh
 		return err
 	}
 	b.registerHashSlot(hashSlot)
-	if b.ensureMembershipOps == nil && b.pooledBufs != nil {
-		b.ensureMembershipOps = b.pooledBufs.inlineEnsureMemberships[:0]
+	st := b.ensureStaging()
+	if st.ensureMembershipOps == nil && b.pooledBufs != nil {
+		st.ensureMembershipOps = b.pooledBufs.inlineEnsureMemberships[:0]
 	}
-	argIdx := len(b.ensureMembershipOps)
-	b.ensureMembershipOps = append(b.ensureMembershipOps, batchEnsureMembershipOp{
+	argIdx := len(st.ensureMembershipOps)
+	st.ensureMembershipOps = append(st.ensureMembershipOps, batchEnsureMembershipOp{
 		hashSlot:   hashSlot,
 		membership: membership,
 	})
@@ -754,6 +755,7 @@ func (b *Batch) EnsureUserChannelMembership(hashSlot HashSlot, membership UserCh
 		kind:     metaBatchOpEnsureUserChannelMembership,
 		argIdx:   argIdx,
 	})
+	b.lastTableRowReadOp1 = int32(len(b.ops))
 	return nil
 }
 

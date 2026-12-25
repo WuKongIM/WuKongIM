@@ -72,12 +72,7 @@ func (p *quorumExchangeScratchPool) borrowFor(priority replication.ExchangePrior
 			return s
 		}
 		p.mu.Unlock()
-		return &quorumExchangeHandlerScratch{
-			items:       make([]replication.ExchangeItem, 0, 2),
-			replicates:  make([]replication.ReplicateRequest, 0, 2),
-			records:     make([]ch.Record, 0, 2),
-			resultItems: make([]replication.ExchangeItemResult, 0, 2),
-		}
+		return &quorumExchangeHandlerScratch{}
 	}
 	if n := len(p.free); n > 0 {
 		s := p.free[n-1]
@@ -87,12 +82,7 @@ func (p *quorumExchangeScratchPool) borrowFor(priority replication.ExchangePrior
 		return s
 	}
 	p.mu.Unlock()
-	return &quorumExchangeHandlerScratch{
-		items:       make([]replication.ExchangeItem, 0, 2),
-		replicates:  make([]replication.ReplicateRequest, 0, 2),
-		records:     make([]ch.Record, 0, 2),
-		resultItems: make([]replication.ExchangeItemResult, 0, 2),
-	}
+	return &quorumExchangeHandlerScratch{}
 }
 
 func (p *quorumExchangeScratchPool) release(s *quorumExchangeHandlerScratch) {
@@ -107,25 +97,25 @@ func (p *quorumExchangeScratchPool) releaseFor(priority replication.ExchangePrio
 	if cap(s.items) <= maxPooledQuorumExchangeCap {
 		s.items = s.items[:0]
 	} else {
-		s.items = make([]replication.ExchangeItem, 0, 2)
+		s.items = nil
 	}
 	clear(s.replicates)
 	if cap(s.replicates) <= maxPooledQuorumExchangeCap {
 		s.replicates = s.replicates[:0]
 	} else {
-		s.replicates = make([]replication.ReplicateRequest, 0, 2)
+		s.replicates = nil
 	}
 	clear(s.records)
 	if cap(s.records) <= maxPooledQuorumExchangeRecordsCap {
 		s.records = s.records[:0]
 	} else {
-		s.records = make([]ch.Record, 0, 2)
+		s.records = nil
 	}
 	clear(s.resultItems)
 	if cap(s.resultItems) <= maxPooledQuorumExchangeCap {
 		s.resultItems = s.resultItems[:0]
 	} else {
-		s.resultItems = make([]replication.ExchangeItemResult, 0, 2)
+		s.resultItems = nil
 	}
 	p.mu.Lock()
 	if priority == replication.ExchangePriorityBackground {
