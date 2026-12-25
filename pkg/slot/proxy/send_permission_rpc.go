@@ -185,7 +185,7 @@ func (s *Store) readSendPermissionMetadataBatchInto(ctx context.Context, reads [
 // return still joins every worker, including work unrelated to an early member.
 const (
 	sendPermScratchMaxCap        = 1024
-	sendPermScratchFreelistSlots = 32
+	sendPermScratchFreelistSlots = 64
 )
 
 func sendPermPow2Cap(want, minCap, maxCap int) int {
@@ -216,6 +216,7 @@ type routedSendPermissionRead struct {
 
 type sendPermRouteScratch struct {
 	published  []bool
+	errs       []error
 	results    []PermissionMetadataReadResult
 	keys       []string
 	pending    []int
@@ -231,6 +232,7 @@ type sendPermRouteScratch struct {
 	execCtx        context.Context
 	execEnvelopes  []sendPermissionRequest
 	execOut        []PermissionMetadataReadResult
+	execErrs       []error
 	execPublished  []bool
 	execCompleted  func(int, PermissionMetadataReadResult)
 	execAllowRetry bool
@@ -252,7 +254,7 @@ func newSendPermRouteScratch() *sendPermRouteScratch {
 }
 
 func (sc *sendPermRouteScratch) execEnvelope(i int) {
-	sc.execStore.executeSendPermissionEnvelope(sc.execCtx, sc.execEnvelopes[i], sc.execOut, sc.execPublished, sc.execCompleted, sc.execAllowRetry)
+	sc.execStore.executeSendPermissionEnvelope(sc.execCtx, sc.execEnvelopes[i], sc.execOut, sc.execErrs, sc.execPublished, sc.execCompleted, sc.execAllowRetry)
 }
 
 func (s *Store) borrowSendPermRouteScratch() *sendPermRouteScratch {
@@ -278,6 +280,7 @@ func (s *Store) releaseSendPermRouteScratch(sc *sendPermRouteScratch) {
 	sc.execCtx = nil
 	sc.execEnvelopes = nil
 	sc.execOut = nil
+	sc.execErrs = nil
 	sc.execPublished = nil
 	sc.execCompleted = nil
 	sc.execAllowRetry = false
@@ -286,6 +289,12 @@ func (s *Store) releaseSendPermRouteScratch(sc *sendPermRouteScratch) {
 	} else {
 		clear(sc.published)
 		sc.published = sc.published[:0]
+	}
+	if cap(sc.errs) > sendPermScratchMaxCap {
+		sc.errs = nil
+	} else {
+		clear(sc.errs)
+		sc.errs = sc.errs[:0]
 	}
 	if cap(sc.results) > sendPermScratchMaxCap {
 		sc.results = nil
@@ -491,26 +500,44 @@ func (s *Store) readSendPermissionMetadataProgress(ctx context.Context, reads []
 	return s.readSendPermissionMetadataProgressInto(ctx, reads, nil, completed)
 }
 
-func publishSendPermissionFact(
+func setSendPermissionItemError(
 	out []PermissionMetadataReadResult,
+	errs []error,
+	index int,
+	err error,
+) {
+	if errs != nil {
+		errs[index] = err
+		return
+	}
+	out[index].Err = err
+}
+
+func publishSendPermissionError(
+	errs []error,
 	published []bool,
 	completed func(int, PermissionMetadataReadResult),
 	index int,
 	retry bool,
 ) {
-	if completed == nil || published[index] || retry && errors.Is(out[index].Err, ErrReadStaleRoute) {
+	if completed == nil || published[index] {
+		return
+	}
+	err := errs[index]
+	if retry && errors.Is(err, ErrReadStaleRoute) {
 		return
 	}
 	// Each index belongs to one worker per attempt; attempts join before
 	// retry. The final fallback below runs only after those workers join.
 	published[index] = true
-	completed(index, out[index])
+	completed(index, PermissionMetadataReadResult{Err: err})
 }
 
 func (s *Store) executeSendPermissionEnvelope(
 	ctx context.Context,
 	q sendPermissionRequest,
 	out []PermissionMetadataReadResult,
+	errs []error,
 	published []bool,
 	completed func(int, PermissionMetadataReadResult),
 	allowRetry bool,
@@ -524,8 +551,8 @@ func (s *Store) executeSendPermissionEnvelope(
 	if err != nil {
 		for _, g := range q.Groups {
 			for _, r := range g.Reads {
-				out[r.Index].Err = err
-				publishSendPermissionFact(out, published, completed, r.Index, allowRetry)
+				setSendPermissionItemError(out, errs, r.Index, err)
+				publishSendPermissionError(errs, published, completed, r.Index, allowRetry)
 			}
 		}
 		return
@@ -543,13 +570,21 @@ func (s *Store) executeSendPermissionEnvelope(
 		}
 		for k, r := range q.Groups[j].Reads {
 			if groupErr != nil {
-				out[r.Index].Err = groupErr
-				publishSendPermissionFact(out, published, completed, r.Index, allowRetry)
+				setSendPermissionItemError(out, errs, r.Index, groupErr)
+				publishSendPermissionError(errs, published, completed, r.Index, allowRetry)
 				continue
 			}
 			fact := g.Results[k].Fact
-			out[r.Index] = PermissionMetadataReadResult{PersonDirectoryFence: fact.PersonDirectoryFence, Channel: fact.Channel, AgentMember: fact.AgentMember, Found: fact.Found, Value: fact.Value, UserPolicy: fact.UserPolicy}
-			publishSendPermissionFact(out, published, completed, r.Index, false)
+			res := PermissionMetadataReadResult{PersonDirectoryFence: fact.PersonDirectoryFence, Channel: fact.Channel, AgentMember: fact.AgentMember, Found: fact.Found, Value: fact.Value, UserPolicy: fact.UserPolicy}
+			if errs != nil {
+				errs[r.Index] = nil
+				if !published[r.Index] {
+					published[r.Index] = true
+					completed(r.Index, res)
+				}
+			} else {
+				out[r.Index] = res
+			}
 		}
 	}
 }
@@ -557,26 +592,22 @@ func (s *Store) executeSendPermissionEnvelope(
 func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, reads []PermissionMetadataRead, dst []PermissionMetadataReadResult, completed func(int, PermissionMetadataReadResult)) []PermissionMetadataReadResult {
 	sc := s.borrowSendPermRouteScratch()
 	defer s.releaseSendPermRouteScratch(sc)
-	var out []PermissionMetadataReadResult
+	var (
+		out       []PermissionMetadataReadResult
+		errs      []error
+		published []bool
+	)
 	if completed != nil {
-		// Callback callers (runSendPermissionCohort) consume facts via completed
-		// and discard the returned slice; borrow scratch storage to avoid a
-		// duplicate per-cohort result slice allocation.
-		if cap(sc.results) < len(reads) {
-			sc.results = make([]PermissionMetadataReadResult, len(reads), sendPermPow2Cap(len(reads), 16, sendPermScratchMaxCap))
+		// Callback callers (runSendPermissionCohort) consume full facts via
+		// completed immediately and discard the return value; track only 16B/item
+		// retry errors in sc.errs instead of allocating a ~450B/item result slice.
+		if cap(sc.errs) < len(reads) {
+			sc.errs = make([]error, len(reads), sendPermPow2Cap(len(reads), 16, sendPermScratchMaxCap))
 		} else {
-			sc.results = sc.results[:len(reads)]
-			clear(sc.results)
+			sc.errs = sc.errs[:len(reads)]
+			clear(sc.errs)
 		}
-		out = sc.results
-	} else if cap(dst) >= len(reads) {
-		out = dst[:len(reads)]
-		clear(out)
-	} else {
-		out = make([]PermissionMetadataReadResult, len(reads))
-	}
-	var published []bool
-	if completed != nil {
+		errs = sc.errs
 		if cap(sc.published) < len(reads) {
 			sc.published = make([]bool, len(reads), sendPermPow2Cap(len(reads), 16, sendPermScratchMaxCap))
 		} else {
@@ -585,19 +616,39 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		}
 		published = sc.published
 		defer func() {
-			for i := range out {
-				publishSendPermissionFact(out, published, completed, i, false)
+			for i := range errs {
+				publishSendPermissionError(errs, published, completed, i, false)
 			}
 		}()
+	} else if cap(dst) >= len(reads) {
+		out = dst[:len(reads)]
+		clear(out)
+	} else {
+		out = make([]PermissionMetadataReadResult, len(reads))
 	}
 	if len(reads) == 0 {
+		if completed != nil {
+			return nil
+		}
 		return out
 	}
 	if s == nil || s.cluster == nil || s.db == nil || len(reads) > permissionBatchMaxReads {
+		if errs != nil {
+			for i := range errs {
+				errs[i] = metadb.ErrInvalidArgument
+			}
+			return nil
+		}
 		return permissionMetadataErrorResults(out, metadb.ErrInvalidArgument)
 	}
 	router, ok := s.cluster.(sendPermissionRouter)
 	if !ok {
+		if errs != nil {
+			for i := range errs {
+				errs[i] = ErrReadStaleRoute
+			}
+			return nil
+		}
 		return permissionMetadataErrorResults(out, ErrReadStaleRoute)
 	}
 	if cap(sc.keys) < len(reads) {
@@ -616,8 +667,8 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		key, err := permissionReadKey(q)
 		keys[i] = key
 		if err != nil {
-			out[i].Err = err
-			publishSendPermissionFact(out, published, completed, i, false)
+			setSendPermissionItemError(out, errs, i, err)
+			publishSendPermissionError(errs, published, completed, i, false)
 		} else {
 			pending = append(pending, i)
 		}
@@ -626,7 +677,7 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 	for attempt := 0; attempt < 2 && len(pending) > 0; attempt++ {
 		if err := ctx.Err(); err != nil {
 			for _, i := range pending {
-				out[i].Err = err
+				setSendPermissionItemError(out, errs, i, err)
 			}
 			break
 		}
@@ -649,7 +700,7 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		sc.routes = routes
 		if len(routes) != len(pending) {
 			for _, i := range pending {
-				out[i].Err = metadb.ErrCorruptValue
+				setSendPermissionItemError(out, errs, i, metadb.ErrCorruptValue)
 			}
 			break
 		}
@@ -662,13 +713,13 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		for j, i := range pending {
 			r := routes[j]
 			if r.Err != nil {
-				out[i].Err = r.Err
-				publishSendPermissionFact(out, published, completed, i, attempt == 0)
+				setSendPermissionItemError(out, errs, i, r.Err)
+				publishSendPermissionError(errs, published, completed, i, attempt == 0)
 				continue
 			}
 			if r.Fence.SlotID == 0 || r.Fence.LeaderNodeID == 0 {
-				out[i].Err = ErrReadStaleRoute
-				publishSendPermissionFact(out, published, completed, i, attempt == 0)
+				setSendPermissionItemError(out, errs, i, ErrReadStaleRoute)
+				publishSendPermissionError(errs, published, completed, i, attempt == 0)
 				continue
 			}
 			routed = append(routed, routedSendPermissionRead{
@@ -724,8 +775,8 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 				// without reflection-marshaling every read item to throwaway JSON.
 				cost := 2*estimateSendPermissionReadJSONBytes(read) + 1024
 				if cost > sendPermissionMaxBytes/2 {
-					out[read.Index].Err = metadb.ErrInvalidArgument
-					publishSendPermissionFact(out, published, completed, read.Index, false)
+					setSendPermissionItemError(out, errs, read.Index, metadb.ErrInvalidArgument)
+					publishSendPermissionError(errs, published, completed, read.Index, false)
 					continue
 				}
 				if estimated+cost > sendPermissionMaxBytes/2 {
@@ -752,12 +803,13 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		sc.groupsSlab = groupsSlab
 		s.permissionStage("route", "ok", routeStarted)
 		if len(envelopes) == 1 {
-			s.executeSendPermissionEnvelope(ctx, envelopes[0], out, published, completed, attempt == 0)
+			s.executeSendPermissionEnvelope(ctx, envelopes[0], out, errs, published, completed, attempt == 0)
 		} else if len(envelopes) > 1 {
 			sc.execStore = s
 			sc.execCtx = ctx
 			sc.execEnvelopes = envelopes
 			sc.execOut = out
+			sc.execErrs = errs
 			sc.execPublished = published
 			sc.execCompleted = completed
 			sc.execAllowRetry = attempt == 0
@@ -766,12 +818,19 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 			sc.execCtx = nil
 			sc.execEnvelopes = nil
 			sc.execOut = nil
+			sc.execErrs = nil
 			sc.execPublished = nil
 			sc.execCompleted = nil
 		}
 		retry := pending[:0]
 		for _, i := range pending {
-			if errors.Is(out[i].Err, ErrReadStaleRoute) {
+			var itemErr error
+			if errs != nil {
+				itemErr = errs[i]
+			} else {
+				itemErr = out[i].Err
+			}
+			if errors.Is(itemErr, ErrReadStaleRoute) {
 				retry = append(retry, i)
 			}
 		}
@@ -1350,7 +1409,7 @@ func (s *Store) serveAdmittedSendPermissionsInto(ctx context.Context, q sendPerm
 		clear(out.Groups)
 		replyScratch.groups = out.Groups
 	} else {
-		out.Groups = make([]sendPermissionGroupReply, len(q.Groups))
+		out.Groups = make([]sendPermissionGroupReply, len(q.Groups), sendPermPow2Cap(len(q.Groups), 8, sendPermScratchMaxCap))
 		if replyScratch != nil {
 			replyScratch.groups = out.Groups
 		}
@@ -1708,13 +1767,16 @@ func (s *Store) readSendPermissionSlotInto(ctx context.Context, g sendPermission
 	sc := borrowSendPermServeScratch()
 	defer releaseSendPermServeScratch(sc)
 	if cap(sc.allKeys) < len(g.Reads) {
-		sc.allKeys = make([]string, len(g.Reads))
+		sc.allKeys = make([]string, len(g.Reads), sendPermPow2Cap(len(g.Reads), 16, sendPermScratchMaxCap))
 	} else {
 		sc.allKeys = sc.allKeys[:len(g.Reads)]
 	}
 	keys := sc.allKeys
 	for i, r := range g.Reads {
 		keys[i], _ = permissionReadKey(r.Read)
+	}
+	if cap(sc.preRoutes) < len(keys) {
+		sc.preRoutes = make([]SendPermissionRoute, 0, sendPermPow2Cap(len(keys), 16, sendPermScratchMaxCap))
 	}
 	// Retain the first owned route projection as the receiver-local topology
 	// guard. This token is never compared with another node's observation.
@@ -1740,13 +1802,16 @@ func (s *Store) readSendPermissionSlotInto(ctx context.Context, g sendPermission
 	barrierSpan.End(rpctrace.ResultOK)
 	s.permissionStage("barrier", "ok", barrierStarted)
 	if cap(sc.flatReads) < len(g.Reads) {
-		sc.flatReads = make([]metadb.PermissionFactRead, len(g.Reads))
+		sc.flatReads = make([]metadb.PermissionFactRead, len(g.Reads), sendPermPow2Cap(len(g.Reads), 16, sendPermScratchMaxCap))
 	} else {
 		sc.flatReads = sc.flatReads[:len(g.Reads)]
 	}
 	reads := sc.flatReads
 	for i, r := range g.Reads {
 		reads[i] = metadb.PermissionFactRead{Kind: permissionMetadataReadKindToMeta(r.Read.Kind), HashSlot: r.HashSlot, ChannelID: r.Read.ChannelID, ChannelType: r.Read.ChannelType, UID: r.Read.UID}
+	}
+	if cap(sc.facts) < len(reads) {
+		sc.facts = make([]metadb.PermissionFact, 0, sendPermPow2Cap(len(reads), 16, sendPermScratchMaxCap))
 	}
 	snapshotStarted := s.permissionStart()
 	snapshotSpan := rpctrace.Begin(ctx, rpctrace.StagePermissionSnapshot)
@@ -1759,6 +1824,9 @@ func (s *Store) readSendPermissionSlotInto(ctx context.Context, g sendPermission
 	if err != nil {
 		return out, valuesDst
 	}
+	if cap(sc.postRoutes) < len(keys) {
+		sc.postRoutes = make([]SendPermissionRoute, 0, sendPermPow2Cap(len(keys), 16, sendPermScratchMaxCap))
+	}
 	postRoutes := routeSendPermissionsInto(router, sc.postRoutes[:0], keys)
 	sc.postRoutes = postRoutes
 	if !s.validSendPermissionRoutes(g, postRoutes, baseline) {
@@ -1769,7 +1837,7 @@ func (s *Store) readSendPermissionSlotInto(ctx context.Context, g sendPermission
 	if cap(valuesDst) >= len(facts) {
 		out.Results = valuesDst[:len(facts)]
 	} else {
-		out.Results = make([]sendPermissionValue, len(facts))
+		out.Results = make([]sendPermissionValue, len(facts), sendPermPow2Cap(len(facts), 16, sendPermScratchMaxCap))
 	}
 	for i, f := range facts {
 		out.Results[i] = sendPermissionValue{Index: g.Reads[i].Index, Kind: g.Reads[i].Read.Kind, Fact: f}

@@ -1576,15 +1576,7 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 	var probeCopies []ProbeRequest
 	switch items[0].kind {
 	case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
-		if borrowScratch {
-			if cap(scratch.replicateCopies) >= len(items) {
-				replicateCopies = scratch.replicateCopies[:len(items)]
-				clear(replicateCopies)
-			} else {
-				replicateCopies = make([]ReplicateRequest, len(items), nextPooledDrainCap(len(items)))
-			}
-			scratch.replicateCopies = replicateCopies
-		} else {
+		if !borrowScratch {
 			replicateCopies = make([]ReplicateRequest, len(items))
 		}
 	case ExchangeProbe:
@@ -1606,12 +1598,11 @@ func (b *peerBatcher) exchangeIntoScratch(scratch *peerDrainScratch, node ch.Nod
 		switch item.kind {
 		case ExchangeReplicate, ExchangeStoragePrepare, ExchangeStorageCancel:
 			var reqPtr *ReplicateRequest
-			if replicateCopies != nil {
+			if borrowScratch {
+				reqPtr = &item.replicate
+			} else {
 				replicateCopies[index] = item.replicate
 				reqPtr = &replicateCopies[index]
-			} else {
-				request := item.replicate
-				reqPtr = &request
 			}
 			batch.Items[index] = ExchangeItem{RequestID: item.requestID, Kind: item.kind, FundingNonce: item.fundingNonce, Replicate: reqPtr}
 		case ExchangeProbe:

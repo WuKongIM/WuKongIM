@@ -682,11 +682,12 @@ type cohortDestNode struct {
 }
 
 type sendPermCohortRunScratch struct {
-	unique    []PermissionMetadataRead
-	indexes   map[PermissionMetadataRead]int
-	destNodes []cohortDestNode
-	destHeads []int32
-	results   [][]PermissionMetadataReadResult
+	unique     []PermissionMetadataRead
+	indexes    map[PermissionMetadataRead]int
+	indexesCap int
+	destNodes  []cohortDestNode
+	destHeads  []int32
+	results    [][]PermissionMetadataReadResult
 	// store and publishFn bind the cohort progress callback once per pooled
 	// scratch instance, eliminating per-cohort closure and slice-header escapes.
 	store     *Store
@@ -714,13 +715,7 @@ func (sc *sendPermCohortRunScratch) publishProgress(index int, fact PermissionMe
 }
 
 func newSendPermCohortRunScratch() *sendPermCohortRunScratch {
-	sc := &sendPermCohortRunScratch{
-		unique:    make([]PermissionMetadataRead, 0, 32),
-		indexes:   make(map[PermissionMetadataRead]int, 32),
-		destNodes: make([]cohortDestNode, 0, 32),
-		destHeads: make([]int32, 0, 32),
-		results:   make([][]PermissionMetadataReadResult, 0, 16),
-	}
+	sc := &sendPermCohortRunScratch{}
 	sc.publishFn = sc.publishProgress
 	return sc
 }
@@ -763,8 +758,9 @@ func (s *Store) borrowSendPermCohortRunScratch(inputs, members int) *sendPermCoh
 	} else {
 		sc.unique = sc.unique[:0]
 	}
-	if sc.indexes == nil {
+	if sc.indexes == nil || sc.indexesCap < inputCap {
 		sc.indexes = make(map[PermissionMetadataRead]int, inputCap)
+		sc.indexesCap = inputCap
 	}
 	if cap(sc.destNodes) < inputs {
 		sc.destNodes = make([]cohortDestNode, 0, inputCap)
@@ -796,8 +792,9 @@ func (s *Store) releaseSendPermCohortRunScratch(sc *sendPermCohortRunScratch) {
 		clear(sc.unique)
 		sc.unique = sc.unique[:0]
 	}
-	if len(sc.indexes) > sendPermScratchMaxCap {
+	if len(sc.indexes) > sendPermScratchMaxCap || sc.indexesCap > sendPermScratchMaxCap {
 		sc.indexes = nil
+		sc.indexesCap = 0
 	} else {
 		clear(sc.indexes)
 	}

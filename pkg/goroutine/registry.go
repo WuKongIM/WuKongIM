@@ -50,14 +50,16 @@ type Registry struct {
 
 	// Immutable catalog indices precomputed in New() so Prometheus scrapes emit
 	// metrics directly without allocating Registry.Snapshot() structs/maps.
-	sortedTasks       []TaskID
-	promEntries       []promTaskCatalogEntry
-	defaultZeros      []goroutineTaskZeroSet
-	totalPromMetrics  int
-	totalPromCounters int
-	totalPromGauges   int
-	poolTaskSlot      map[TaskID]int
-	poolTaskCount     int
+	sortedTasks        []TaskID
+	promEntries        []promTaskCatalogEntry
+	defaultZeros       []goroutineTaskZeroSet
+	collectCacheMu     sync.Mutex
+	defaultMetricCache []goroutineTaskMetricCache
+	totalPromMetrics   int
+	totalPromCounters  int
+	totalPromGauges    int
+	poolTaskSlot       map[TaskID]int
+	poolTaskCount      int
 }
 
 type promTaskCatalogEntry struct {
@@ -402,6 +404,7 @@ func New(opts ...Option) *Registry {
 	registry.sortedTasks = sortedTasks
 	registry.promEntries = promEntries
 	registry.defaultZeros = defaultZeros
+	registry.defaultMetricCache = make([]goroutineTaskMetricCache, len(sortedTasks))
 	registry.totalPromMetrics = totalPromMetrics
 	registry.totalPromCounters = totalPromCounters
 	registry.totalPromGauges = totalPromGauges
@@ -1158,10 +1161,9 @@ func (m goroutineConstMetric) Write(out *dto.Metric) error {
 	return nil
 }
 
-// goroutineFrozenCounter and goroutineFrozenGauge are dedicated pointer-backed
-// prometheus.Metric elements inside contiguous per-scrape counter/gauge slabs so
-// Collect avoids per-metric interface boxing, Write avoids per-metric DTO/float64
-// allocations, and neither slab pays for the opposite DTO struct or valType tag.
+// goroutineFrozenCounter and goroutineFrozenGauge are immutable pointer-backed
+// prometheus.Metric elements initialized once before publication so concurrent
+// scrapes and cached copy-on-change reuse never mutate DTO pointers in Write.
 type goroutineFrozenCounter struct {
 	desc    *prometheus.Desc
 	labels  []*dto.LabelPair
@@ -1169,11 +1171,17 @@ type goroutineFrozenCounter struct {
 	counter dto.Counter
 }
 
+func (m *goroutineFrozenCounter) init(desc *prometheus.Desc, labels []*dto.LabelPair, val float64) {
+	m.desc = desc
+	m.labels = labels
+	m.value = val
+	m.counter.Value = &m.value
+}
+
 func (m *goroutineFrozenCounter) Desc() *prometheus.Desc { return m.desc }
 
 func (m *goroutineFrozenCounter) Write(out *dto.Metric) error {
 	out.Label = m.labels
-	m.counter.Value = &m.value
 	out.Counter = &m.counter
 	return nil
 }
@@ -1185,13 +1193,40 @@ type goroutineFrozenGauge struct {
 	gauge  dto.Gauge
 }
 
+func (m *goroutineFrozenGauge) init(desc *prometheus.Desc, labels []*dto.LabelPair, val float64) {
+	m.desc = desc
+	m.labels = labels
+	m.value = val
+	m.gauge.Value = &m.value
+}
+
 func (m *goroutineFrozenGauge) Desc() *prometheus.Desc { return m.desc }
 
 func (m *goroutineFrozenGauge) Write(out *dto.Metric) error {
 	out.Label = m.labels
-	m.gauge.Value = &m.value
 	out.Gauge = &m.gauge
 	return nil
+}
+
+type goroutineCachedCounter struct {
+	val    int64
+	metric *goroutineFrozenCounter
+}
+
+type goroutineCachedGauge struct {
+	val    int64
+	metric *goroutineFrozenGauge
+}
+
+type goroutineTaskMetricCache struct {
+	active       goroutineCachedGauge
+	started      goroutineCachedCounter
+	panics       goroutineCachedCounter
+	poolBusy     goroutineCachedGauge
+	poolCapacity goroutineCachedGauge
+	poolQueueCap goroutineCachedGauge
+	poolQueue    goroutineCachedGauge
+	poolRejected goroutineCachedCounter
 }
 
 var zeroPromValue float64
@@ -1273,7 +1308,7 @@ func (r *Registry) Collect(ch chan<- prometheus.Metric) {
 		fallbackRegistry.Collect(ch)
 		return
 	}
-	r.collectWithDescriptors(ch, r.descriptors, r.defaultZeros)
+	r.collectWithDescriptors(ch, r.descriptors, r.defaultZeros, &r.collectCacheMu, r.defaultMetricCache)
 }
 
 func (r *Registry) snapshotPoolMetricsInto(dst []PoolStats) {
@@ -1305,9 +1340,15 @@ func (r *Registry) snapshotPoolMetricsInto(dst []PoolStats) {
 	r.poolsMu.RUnlock()
 }
 
-func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metricDescriptors, zeros []goroutineTaskZeroSet) {
+func (r *Registry) collectWithDescriptors(
+	ch chan<- prometheus.Metric,
+	desc metricDescriptors,
+	zeros []goroutineTaskZeroSet,
+	cacheMu *sync.Mutex,
+	cache []goroutineTaskMetricCache,
+) {
 	if r == nil {
-		fallbackRegistry.collectWithDescriptors(ch, desc, zeros)
+		fallbackRegistry.collectWithDescriptors(ch, desc, zeros, &fallbackRegistry.collectCacheMu, fallbackRegistry.defaultMetricCache)
 		return
 	}
 	if r.totalPromMetrics == 0 || len(r.promEntries) == 0 {
@@ -1331,8 +1372,6 @@ func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metr
 		samples = make([]goroutineTaskScrapeSample, nEntries)
 	}
 
-	nonZeroCounters := 0
-	nonZeroGauges := 0
 	for i := range r.promEntries {
 		entry := &r.promEntries[i]
 		state := entry.state
@@ -1342,48 +1381,163 @@ func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metr
 		}
 		active := state.active.Load() + pool.Goroutines
 		updatePeak(&state.peak, active)
-		started := state.started.Load()
-		panics := state.panics.Load()
-
 		samples[i] = goroutineTaskScrapeSample{
 			active:       active,
-			started:      started,
-			panics:       panics,
+			started:      state.started.Load(),
+			panics:       state.panics.Load(),
 			poolBusy:     pool.BusyTasks,
 			poolCapacity: pool.Capacity,
 			poolQueueCap: pool.QueueCapacity,
 			poolQueue:    pool.QueueDepth,
 			poolRejected: pool.RejectedTotal,
 		}
-		if active != 0 {
+	}
+
+	var emitStack [768]prometheus.Metric
+	var emitted []prometheus.Metric
+	if r.totalPromMetrics <= len(emitStack) {
+		emitted = emitStack[:0]
+	} else {
+		emitted = make([]prometheus.Metric, 0, r.totalPromMetrics)
+	}
+
+	if cacheMu != nil && len(cache) == nEntries {
+		cacheMu.Lock()
+		changedCounters := 0
+		changedGauges := 0
+		for i := range r.promEntries {
+			entry := &r.promEntries[i]
+			s := &samples[i]
+			c := &cache[i]
+			if s.active != 0 && (c.active.metric == nil || c.active.val != s.active) {
+				changedGauges++
+			}
+			if s.started != 0 && (c.started.metric == nil || c.started.val != s.started) {
+				changedCounters++
+			}
+			if s.panics != 0 && (c.panics.metric == nil || c.panics.val != s.panics) {
+				changedCounters++
+			}
+			if !entry.isPool {
+				continue
+			}
+			if s.poolBusy != 0 && (c.poolBusy.metric == nil || c.poolBusy.val != s.poolBusy) {
+				changedGauges++
+			}
+			if s.poolCapacity != 0 && (c.poolCapacity.metric == nil || c.poolCapacity.val != s.poolCapacity) {
+				changedGauges++
+			}
+			if s.poolQueueCap != 0 && (c.poolQueueCap.metric == nil || c.poolQueueCap.val != s.poolQueueCap) {
+				changedGauges++
+			}
+			if s.poolQueue != 0 && (c.poolQueue.metric == nil || c.poolQueue.val != s.poolQueue) {
+				changedGauges++
+			}
+			if s.poolRejected != 0 && (c.poolRejected.metric == nil || c.poolRejected.val != s.poolRejected) {
+				changedCounters++
+			}
+		}
+
+		var counters []goroutineFrozenCounter
+		if changedCounters > 0 {
+			counters = make([]goroutineFrozenCounter, changedCounters)
+		}
+		var gauges []goroutineFrozenGauge
+		if changedGauges > 0 {
+			gauges = make([]goroutineFrozenGauge, changedGauges)
+		}
+		cIdx := 0
+		gIdx := 0
+		resolveCounter := func(d *prometheus.Desc, labels []*dto.LabelPair, zero *goroutineZeroCounter, slot *goroutineCachedCounter, val int64) prometheus.Metric {
+			if val == 0 && zero.desc != nil {
+				return zero
+			}
+			if slot.metric != nil && slot.val == val {
+				return slot.metric
+			}
+			m := &counters[cIdx]
+			cIdx++
+			m.init(d, labels, float64(val))
+			slot.val = val
+			slot.metric = m
+			return m
+		}
+		resolveGauge := func(d *prometheus.Desc, labels []*dto.LabelPair, zero *goroutineZeroGauge, slot *goroutineCachedGauge, val int64) prometheus.Metric {
+			if val == 0 && zero.desc != nil {
+				return zero
+			}
+			if slot.metric != nil && slot.val == val {
+				return slot.metric
+			}
+			m := &gauges[gIdx]
+			gIdx++
+			m.init(d, labels, float64(val))
+			slot.val = val
+			slot.metric = m
+			return m
+		}
+		for i := range r.promEntries {
+			entry := &r.promEntries[i]
+			s := &samples[i]
+			z := &zeros[i]
+			c := &cache[i]
+			labels := z.labels
+			emitted = append(emitted,
+				resolveGauge(desc.active, labels, &z.active, &c.active, s.active),
+				resolveCounter(desc.started, labels, &z.started, &c.started, s.started),
+				resolveCounter(desc.panics, labels, &z.panics, &c.panics, s.panics),
+			)
+			if !entry.isPool {
+				continue
+			}
+			emitted = append(emitted,
+				resolveGauge(desc.poolBusy, labels, &z.poolBusy, &c.poolBusy, s.poolBusy),
+				resolveGauge(desc.poolCapacity, labels, &z.poolCapacity, &c.poolCapacity, s.poolCapacity),
+				resolveGauge(desc.poolQueueCap, labels, &z.poolQueueCap, &c.poolQueueCap, s.poolQueueCap),
+				resolveGauge(desc.poolQueue, labels, &z.poolQueue, &c.poolQueue, s.poolQueue),
+				resolveCounter(desc.poolRejected, labels, &z.poolRejected, &c.poolRejected, s.poolRejected),
+			)
+		}
+		cacheMu.Unlock()
+		for _, m := range emitted {
+			ch <- m
+		}
+		return
+	}
+
+	nonZeroCounters := 0
+	nonZeroGauges := 0
+	for i := range r.promEntries {
+		entry := &r.promEntries[i]
+		s := &samples[i]
+		if s.active != 0 {
 			nonZeroGauges++
 		}
-		if started != 0 {
+		if s.started != 0 {
 			nonZeroCounters++
 		}
-		if panics != 0 {
+		if s.panics != 0 {
 			nonZeroCounters++
 		}
 		if !entry.isPool {
 			continue
 		}
-		if pool.BusyTasks != 0 {
+		if s.poolBusy != 0 {
 			nonZeroGauges++
 		}
-		if pool.Capacity != 0 {
+		if s.poolCapacity != 0 {
 			nonZeroGauges++
 		}
-		if pool.QueueCapacity != 0 {
+		if s.poolQueueCap != 0 {
 			nonZeroGauges++
 		}
-		if pool.QueueDepth != 0 {
+		if s.poolQueue != 0 {
 			nonZeroGauges++
 		}
-		if pool.RejectedTotal != 0 {
+		if s.poolRejected != 0 {
 			nonZeroCounters++
 		}
 	}
-
 	var counters []goroutineFrozenCounter
 	if nonZeroCounters > 0 {
 		counters = make([]goroutineFrozenCounter, nonZeroCounters)
@@ -1399,28 +1553,21 @@ func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metr
 			ch <- zero
 			return
 		}
-		counters[cIdx] = goroutineFrozenCounter{
-			desc:   d,
-			labels: labels,
-			value:  float64(val),
-		}
-		ch <- &counters[cIdx]
+		m := &counters[cIdx]
 		cIdx++
+		m.init(d, labels, float64(val))
+		ch <- m
 	}
 	emitGauge := func(d *prometheus.Desc, labels []*dto.LabelPair, zero *goroutineZeroGauge, val int64) {
 		if val == 0 && zero.desc != nil {
 			ch <- zero
 			return
 		}
-		gauges[gIdx] = goroutineFrozenGauge{
-			desc:   d,
-			labels: labels,
-			value:  float64(val),
-		}
-		ch <- &gauges[gIdx]
+		m := &gauges[gIdx]
 		gIdx++
+		m.init(d, labels, float64(val))
+		ch <- m
 	}
-
 	for i := range r.promEntries {
 		entry := &r.promEntries[i]
 		s := &samples[i]
@@ -1441,12 +1588,15 @@ func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metr
 }
 
 // constLabelsCollector exposes a Registry with fixed Prometheus const labels
-// pre-baked into descriptors, sorted label pairs, and zero-value metric sets,
-// avoiding per-scrape wrapDesc/wrappingMetric and zero-series slab allocations.
+// pre-baked into descriptors, sorted label pairs, zero-value metric sets, and
+// copy-on-change immutable metric caches, avoiding per-scrape wrapDesc and
+// unchanged non-zero slab allocations.
 type constLabelsCollector struct {
 	registry    *Registry
 	descriptors metricDescriptors
 	zeros       []goroutineTaskZeroSet
+	cacheMu     sync.Mutex
+	cache       []goroutineTaskMetricCache
 }
 
 // CollectorWithConstLabels returns a prometheus.Collector that emits all
@@ -1477,6 +1627,7 @@ func (r *Registry) CollectorWithConstLabels(constLabels prometheus.Labels) prome
 		registry:    r,
 		descriptors: desc,
 		zeros:       zeros,
+		cache:       make([]goroutineTaskMetricCache, len(r.promEntries)),
 	}
 }
 
@@ -1492,7 +1643,7 @@ func (c *constLabelsCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c *constLabelsCollector) Collect(ch chan<- prometheus.Metric) {
-	c.registry.collectWithDescriptors(ch, c.descriptors, c.zeros)
+	c.registry.collectWithDescriptors(ch, c.descriptors, c.zeros, &c.cacheMu, c.cache)
 }
 
 var fallbackRegistry = New()

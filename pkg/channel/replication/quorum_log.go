@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"sync"
@@ -84,9 +85,10 @@ type quorumChannel struct {
 	inflight bool
 	// Committed retries need only their verified manifest. The installed
 	// generation owns the authority and the manifest already binds the range.
-	// Store 160-byte ProposalManifest values inline in retainedRing and map
-	// CommandID -> slot index so Go maps avoid per-commit indirect heap allocs.
-	retainedIndex map[ch.CommandID]int
+	// Store 160-byte ProposalManifest values inline in retainedRing and index
+	// active Channels (>16 commits) with a tombstone-free open-addressed 1-based
+	// []int32 slot table so steady-state ring rotation allocates 0 heap bytes.
+	retainedIndex []int32
 	retainedRing  []ch.ProposalManifest
 	retainedHead  int
 	// promised is the authority whose durable promise quorum proved the
@@ -387,6 +389,86 @@ const (
 	initialRetainedRingCap = 4
 )
 
+func hashRetainedCommandID(id ch.CommandID) uint64 {
+	w0 := binary.LittleEndian.Uint64(id[0:8])
+	w1 := binary.LittleEndian.Uint64(id[8:16])
+	w2 := binary.LittleEndian.Uint64(id[16:24])
+	w3 := binary.LittleEndian.Uint64(id[24:32])
+	h := w0*0x9e3779b97f4a7c15 ^ w1*0xbf58476d1ce4e5b9 ^ w2*0x94d049bb133111eb ^ w3*0xd6e8feb86659fd93
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	return h
+}
+
+func retainedIndexTableLen(maxRetained int) int {
+	n := 32
+	need := maxRetained * 2
+	for n < need {
+		n *= 2
+	}
+	return n
+}
+
+func (s *quorumChannel) retainedIndexLookup(command ch.CommandID) (int, bool) {
+	table := s.retainedIndex
+	mask := uint64(len(table) - 1)
+	idx := hashRetainedCommandID(command) & mask
+	for {
+		v := table[idx]
+		if v == 0 {
+			return 0, false
+		}
+		slot := int(v - 1)
+		if s.retainedRing[slot].CommandID == command {
+			return slot, true
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (s *quorumChannel) retainedIndexInsertNew(command ch.CommandID, slot int) {
+	table := s.retainedIndex
+	mask := uint64(len(table) - 1)
+	idx := hashRetainedCommandID(command) & mask
+	for table[idx] != 0 {
+		idx = (idx + 1) & mask
+	}
+	table[idx] = int32(slot + 1)
+}
+
+func (s *quorumChannel) retainedIndexDeleteSlot(oldCommand ch.CommandID, slot int) {
+	table := s.retainedIndex
+	mask := uint64(len(table) - 1)
+	target := int32(slot + 1)
+	i := hashRetainedCommandID(oldCommand) & mask
+	for {
+		v := table[i]
+		if v == 0 {
+			return
+		}
+		if v == target {
+			break
+		}
+		i = (i + 1) & mask
+	}
+	empty := i
+	j := (i + 1) & mask
+	for {
+		v := table[j]
+		if v == 0 {
+			table[empty] = 0
+			return
+		}
+		natural := hashRetainedCommandID(s.retainedRing[v-1].CommandID) & mask
+		if ((j - natural) & mask) >= ((j - empty) & mask) {
+			table[empty] = v
+			empty = j
+		}
+		j = (j + 1) & mask
+	}
+}
+
 func (s *quorumChannel) lookupRetained(command ch.CommandID) (ch.ProposalManifest, bool) {
 	if s == nil || len(s.retainedRing) == 0 {
 		return ch.ProposalManifest{}, false
@@ -399,7 +481,7 @@ func (s *quorumChannel) lookupRetained(command ch.CommandID) (ch.ProposalManifes
 		}
 		return ch.ProposalManifest{}, false
 	}
-	slot, ok := s.retainedIndex[command]
+	slot, ok := s.retainedIndexLookup(command)
 	if !ok {
 		return ch.ProposalManifest{}, false
 	}
@@ -779,9 +861,17 @@ func growRetainedRing(state *quorumChannel, maxRetained int) {
 	if len(state.retainedRing) < cap(state.retainedRing) {
 		return
 	}
-	nextCap := cap(state.retainedRing) * 2
-	if nextCap < initialRetainedRingCap {
+	curCap := cap(state.retainedRing)
+	var nextCap int
+	switch {
+	case curCap == 0:
 		nextCap = initialRetainedRingCap
+	case curCap < 16:
+		nextCap = 16
+	case curCap < 64:
+		nextCap = 64
+	default:
+		nextCap = curCap * 2
 	}
 	if nextCap > maxRetained {
 		nextCap = maxRetained
@@ -794,7 +884,7 @@ func growRetainedRing(state *quorumChannel, maxRetained int) {
 func (l *quorumLog) remember(state *quorumChannel, manifest ch.ProposalManifest) {
 	command := manifest.CommandID
 	if state.retainedIndex != nil {
-		if slot, exists := state.retainedIndex[command]; exists {
+		if slot, exists := state.retainedIndexLookup(command); exists {
 			state.retainedRing[slot] = manifest
 			return
 		}
@@ -802,13 +892,13 @@ func (l *quorumLog) remember(state *quorumChannel, manifest ch.ProposalManifest)
 			growRetainedRing(state, l.cfg.MaxRetainedCommands)
 			slot := len(state.retainedRing)
 			state.retainedRing = append(state.retainedRing, manifest)
-			state.retainedIndex[command] = slot
+			state.retainedIndexInsertNew(command, slot)
 			return
 		}
 		slot := state.retainedHead
-		delete(state.retainedIndex, state.retainedRing[slot].CommandID)
+		state.retainedIndexDeleteSlot(state.retainedRing[slot].CommandID, slot)
 		state.retainedRing[slot] = manifest
-		state.retainedIndex[command] = slot
+		state.retainedIndexInsertNew(command, slot)
 		state.retainedHead++
 		if state.retainedHead == len(state.retainedRing) {
 			state.retainedHead = 0
@@ -824,20 +914,14 @@ func (l *quorumLog) remember(state *quorumChannel, manifest ch.ProposalManifest)
 	}
 	if len(state.retainedRing) < l.cfg.MaxRetainedCommands {
 		if len(state.retainedRing) >= retainedLinearScanThreshold {
-			// Size hint 28 fits a 32-slot Go map table (7/8 load factor),
-			// avoiding the 64 > 56 cliff that jumps directly to a 128-slot table.
-			initMapCap := l.cfg.MaxRetainedCommands
-			if initMapCap > 28 {
-				initMapCap = 28
-			}
-			state.retainedIndex = make(map[ch.CommandID]int, initMapCap)
+			state.retainedIndex = make([]int32, retainedIndexTableLen(l.cfg.MaxRetainedCommands))
 			for i := range state.retainedRing {
-				state.retainedIndex[state.retainedRing[i].CommandID] = i
+				state.retainedIndexInsertNew(state.retainedRing[i].CommandID, i)
 			}
 			growRetainedRing(state, l.cfg.MaxRetainedCommands)
 			slot := len(state.retainedRing)
 			state.retainedRing = append(state.retainedRing, manifest)
-			state.retainedIndex[command] = slot
+			state.retainedIndexInsertNew(command, slot)
 			return
 		}
 		growRetainedRing(state, l.cfg.MaxRetainedCommands)

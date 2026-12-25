@@ -58,7 +58,7 @@ func TestSendPermissionScratchPow2AndCohortFreelistOptContract(t *testing.T) {
 	store.permissionRouteScratchMu.Lock()
 	require.Len(t, store.permissionRouteScratchFree, 1)
 	sc := store.permissionRouteScratchFree[0]
-	resultsCap := cap(sc.results)
+	errsCap := cap(sc.errs)
 	publishedCap := cap(sc.published)
 	keysCap := cap(sc.keys)
 	pendingCap := cap(sc.pending)
@@ -66,7 +66,7 @@ func TestSendPermissionScratchPow2AndCohortFreelistOptContract(t *testing.T) {
 	readsSlabCap := cap(sc.readsSlab)
 	store.permissionRouteScratchMu.Unlock()
 
-	require.GreaterOrEqual(t, resultsCap, 32, "results must grow to pow2 >= 32 on 17 reads")
+	require.GreaterOrEqual(t, errsCap, 32, "errs must grow to pow2 >= 32 on 17 reads")
 	require.GreaterOrEqual(t, publishedCap, 32, "published must grow to pow2 >= 32 on 17 reads")
 	require.GreaterOrEqual(t, keysCap, 32, "keys must grow to pow2 >= 32 on 17 reads")
 	require.GreaterOrEqual(t, pendingCap, 32, "pending must grow to pow2 >= 32 on 17 reads")
