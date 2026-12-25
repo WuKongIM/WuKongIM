@@ -328,3 +328,239 @@ func TestLocalSessionWriterPrepareEventGroupPersonThreadAndErrorSemantics(t *tes
 		t.Fatalf("active route with overflow event = %#v, want dropped with overflow err", res)
 	}
 }
+
+// TestLocalSessionWriterClearsRedDotOnlyOnSenderSelfEcho enumerates all failure
+// modes for RedDot projection when delivering to the sender's own online
+// sessions (HTTP /message/send self-echo and multi-device client SEND echo)
+// versus non-sender recipients:
+//  1. WriteSession clears RedDot (false) when route.UID == event.FromUID across
+//     both typed reusable (CanReuseRecvPacket()==true) and generic retaining
+//     (CanReuseRecvPacket()==false) sessions for Person, Group, Thread,
+//     SyncOnce command (__cmd), and NoPersist (MessageSeq==0) envelopes, while
+//     preserving peer ChannelID projection and RedDot==true for other UIDs.
+//  2. PrepareEvent().WriteRoute() clears RedDot only for routes where
+//     route.UID == event.FromUID without mutating or aliasing the shared packet
+//     for subsequent or preceding non-sender routes in the same batch across
+//     shared-packet (Group/AgentGroup) and per-recipient (Person/Thread) paths,
+//     and preserves detached payload cloning for retaining sessions.
+//  3. Empty FromUID envelopes preserve event.RedDot for authenticated non-empty
+//     recipient routes, and event.RedDot==false stays false everywhere.
+//  4. Typed WriteRecvPacket sessions keep 0 allocs/op on both WriteSession and
+//     PrepareEvent+WriteRoute+Release even when a batch mixes sender self-echo
+//     and non-sender recipient routes.
+func TestLocalSessionWriterClearsRedDotOnlyOnSenderSelfEcho(t *testing.T) {
+	reg := online.NewRegistry(online.RegistryOptions{ShardCount: 4})
+	senderTyped := &optContractTypedRecvSession{record: true}
+	recipientTyped := &optContractTypedRecvSession{record: true}
+	senderRetain := &optContractRetainingDeliverySession{}
+	recipientRetain := &optContractRetainingDeliverySession{}
+
+	rSenderTyped := registerOptContractSession(t, reg, "user_a", 101, senderTyped)
+	rRecipientTyped := registerOptContractSession(t, reg, "user_b", 102, recipientTyped)
+	rSenderRetain := registerOptContractSession(t, reg, "user_a", 103, senderRetain)
+	rRecipientRetain := registerOptContractSession(t, reg, "user_b", 104, recipientRetain)
+
+	writer := NewLocalSessionWriter(LocalSessionWriterOptions{
+		CommandChannelSuffix: "__cmd",
+		Online:               reg,
+	})
+
+	personChannel := runtimechannelid.EncodePersonChannel("user_a", "user_b")
+	threadChannel := "t1/1/" + personChannel + "/888"
+
+	cases := []struct {
+		name              string
+		event             channelappendcontract.CommittedEnvelope
+		wantSenderChan    string
+		wantRecipientChan string
+		wantRecipientDot  bool
+	}{
+		{
+			name: "person_durable_red_dot",
+			event: channelappendcontract.CommittedEnvelope{
+				MessageID: 1001, MessageSeq: 1, ChannelID: personChannel,
+				ChannelType: frame.ChannelTypePerson, FromUID: "user_a",
+				RedDot: true, Payload: []byte("dm-hello"),
+			},
+			wantSenderChan:    "user_b",
+			wantRecipientChan: "user_a",
+			wantRecipientDot:  true,
+		},
+		{
+			name: "person_transient_red_dot",
+			event: channelappendcontract.CommittedEnvelope{
+				MessageID: 1002, MessageSeq: 0, ChannelID: personChannel,
+				ChannelType: frame.ChannelTypePerson, FromUID: "user_a",
+				RedDot: true, Payload: []byte("dm-transient"),
+			},
+			wantSenderChan:    "user_b",
+			wantRecipientChan: "user_a",
+			wantRecipientDot:  true,
+		},
+		{
+			name: "group_shared_packet_red_dot",
+			event: channelappendcontract.CommittedEnvelope{
+				MessageID: 1003, MessageSeq: 5, ChannelID: "group_1",
+				ChannelType: frame.ChannelTypeGroup, FromUID: "user_a",
+				RedDot: true, Payload: []byte("group-hello"),
+			},
+			wantSenderChan:    "group_1",
+			wantRecipientChan: "group_1",
+			wantRecipientDot:  true,
+		},
+		{
+			name: "group_command_channel_red_dot",
+			event: channelappendcontract.CommittedEnvelope{
+				MessageID: 1004, MessageSeq: 6, ChannelID: "group_1__cmd",
+				ChannelType: frame.ChannelTypeGroup, FromUID: "user_a",
+				RedDot: true, SyncOnce: true, Payload: []byte("group-cmd"),
+			},
+			wantSenderChan:    "group_1",
+			wantRecipientChan: "group_1",
+			wantRecipientDot:  true,
+		},
+		{
+			name: "thread_dm_red_dot",
+			event: channelappendcontract.CommittedEnvelope{
+				MessageID: 1005, MessageSeq: 2, ChannelID: threadChannel,
+				ChannelType: frame.ChannelTypeThread, FromUID: "user_a",
+				RedDot: true, Payload: []byte("thread-reply"),
+			},
+			wantSenderChan:    runtimechannelid.ProjectThreadChannelForUser("user_a", threadChannel),
+			wantRecipientChan: runtimechannelid.ProjectThreadChannelForUser("user_b", threadChannel),
+			wantRecipientDot:  true,
+		},
+		{
+			name: "empty_from_uid_preserves_red_dot",
+			event: channelappendcontract.CommittedEnvelope{
+				MessageID: 1006, MessageSeq: 7, ChannelID: "group_1",
+				ChannelType: frame.ChannelTypeGroup, FromUID: "",
+				RedDot: true, Payload: []byte("system-broadcast"),
+			},
+			wantSenderChan:    "group_1",
+			wantRecipientChan: "group_1",
+			wantRecipientDot:  true,
+		},
+		{
+			name: "red_dot_false_stays_false",
+			event: channelappendcontract.CommittedEnvelope{
+				MessageID: 1007, MessageSeq: 8, ChannelID: personChannel,
+				ChannelType: frame.ChannelTypePerson, FromUID: "user_a",
+				RedDot: false, Payload: []byte("silent-dm"),
+			},
+			wantSenderChan:    "user_b",
+			wantRecipientChan: "user_a",
+			wantRecipientDot:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("WriteSession/"+tc.name, func(t *testing.T) {
+			senderTyped.captured = senderTyped.captured[:0]
+			recipientTyped.captured = recipientTyped.captured[:0]
+			senderRetain.retained = senderRetain.retained[:0]
+			recipientRetain.retained = recipientRetain.retained[:0]
+
+			wantSenderDot := tc.wantRecipientDot && tc.event.FromUID != "user_a"
+
+			for _, route := range []onlinedelivery.Route{rSenderTyped, rRecipientTyped, rSenderRetain, rRecipientRetain} {
+				res := writer.WriteSession(context.Background(), runtimedelivery.LocalSessionWrite{
+					Event: tc.event,
+					Route: route,
+				})
+				if res.Disposition != runtimedelivery.SessionWriteAccepted {
+					t.Fatalf("WriteSession(%s, sid=%d) = %+v", route.UID, route.SessionID, res)
+				}
+			}
+
+			if got := senderTyped.captured[0]; got.RedDot != wantSenderDot || got.ChannelID != tc.wantSenderChan || got.NoPersist != (tc.event.MessageSeq == 0) {
+				t.Fatalf("sender typed packet = %+v, want RedDot=%v ChannelID=%q", got, wantSenderDot, tc.wantSenderChan)
+			}
+			if got := recipientTyped.captured[0]; got.RedDot != tc.wantRecipientDot || got.ChannelID != tc.wantRecipientChan || got.NoPersist != (tc.event.MessageSeq == 0) {
+				t.Fatalf("recipient typed packet = %+v, want RedDot=%v ChannelID=%q", got, tc.wantRecipientDot, tc.wantRecipientChan)
+			}
+			if got := senderRetain.retained[0]; got.RedDot != wantSenderDot || got.ChannelID != tc.wantSenderChan {
+				t.Fatalf("sender retaining packet = %+v, want RedDot=%v ChannelID=%q", got, wantSenderDot, tc.wantSenderChan)
+			}
+			if got := recipientRetain.retained[0]; got.RedDot != tc.wantRecipientDot || got.ChannelID != tc.wantRecipientChan {
+				t.Fatalf("recipient retaining packet = %+v, want RedDot=%v ChannelID=%q", got, tc.wantRecipientDot, tc.wantRecipientChan)
+			}
+		})
+
+		t.Run("PrepareEvent/"+tc.name, func(t *testing.T) {
+			senderTyped.captured = senderTyped.captured[:0]
+			recipientTyped.captured = recipientTyped.captured[:0]
+			senderRetain.retained = senderRetain.retained[:0]
+			recipientRetain.retained = recipientRetain.retained[:0]
+
+			// Clone input payload so we can overwrite it after Release() and verify retaining detachment.
+			mutablePayload := append([]byte(nil), tc.event.Payload...)
+			ev := tc.event
+			ev.Payload = mutablePayload
+
+			wantSenderDot := tc.wantRecipientDot && ev.FromUID != "user_a"
+
+			// Interleave sender -> recipient -> sender -> recipient in the SAME prepared batch
+			// so any in-place mutation of p.packet.RedDot immediately exposes cross-route aliasing.
+			prepared := writer.PrepareEvent(ev)
+			for _, route := range []onlinedelivery.Route{rSenderTyped, rRecipientTyped, rSenderRetain, rRecipientRetain} {
+				res := prepared.WriteRoute(context.Background(), route)
+				if res.Disposition != runtimedelivery.SessionWriteAccepted {
+					t.Fatalf("WriteRoute(%s, sid=%d) = %+v", route.UID, route.SessionID, res)
+				}
+			}
+			prepared.(runtimedelivery.ReleasablePreparedEventSessionWriter).Release()
+			for i := range mutablePayload {
+				mutablePayload[i] = 'X'
+			}
+
+			if got := senderTyped.captured[0]; got.RedDot != wantSenderDot || got.ChannelID != tc.wantSenderChan || got.NoPersist != (tc.event.MessageSeq == 0) {
+				t.Fatalf("prepared sender typed packet = %+v, want RedDot=%v ChannelID=%q", got, wantSenderDot, tc.wantSenderChan)
+			}
+			if got := recipientTyped.captured[0]; got.RedDot != tc.wantRecipientDot || got.ChannelID != tc.wantRecipientChan || got.NoPersist != (tc.event.MessageSeq == 0) {
+				t.Fatalf("prepared recipient typed packet = %+v, want RedDot=%v ChannelID=%q", got, tc.wantRecipientDot, tc.wantRecipientChan)
+			}
+			if got := senderRetain.retained[0]; got.RedDot != wantSenderDot || got.ChannelID != tc.wantSenderChan || string(got.Payload) != string(tc.event.Payload) {
+				t.Fatalf("prepared sender retaining packet = %+v, want RedDot=%v ChannelID=%q Payload=%q", got, wantSenderDot, tc.wantSenderChan, tc.event.Payload)
+			}
+			if got := recipientRetain.retained[0]; got.RedDot != tc.wantRecipientDot || got.ChannelID != tc.wantRecipientChan || string(got.Payload) != string(tc.event.Payload) {
+				t.Fatalf("prepared recipient retaining packet = %+v, want RedDot=%v ChannelID=%q Payload=%q", got, tc.wantRecipientDot, tc.wantRecipientChan, tc.event.Payload)
+			}
+			if senderRetain.retained[0] == recipientRetain.retained[0] {
+				t.Fatal("retaining sender and recipient packets aliased the same *frame.RecvPacket pointer")
+			}
+		})
+	}
+
+	if !raceEnabled {
+		senderTyped.record = false
+		recipientTyped.record = false
+		groupEvent := channelappendcontract.CommittedEnvelope{
+			MessageID: 2001, MessageSeq: 1, ChannelID: "group_alloc",
+			ChannelType: frame.ChannelTypeGroup, FromUID: "user_a",
+			RedDot: true, Payload: []byte("zero-alloc-check"),
+		}
+		writeAllocs := testing.AllocsPerRun(100, func() {
+			r := writer.WriteSession(context.Background(), runtimedelivery.LocalSessionWrite{Event: groupEvent, Route: rSenderTyped})
+			if r.Disposition != runtimedelivery.SessionWriteAccepted {
+				t.Fatalf("WriteSession failed: %+v", r)
+			}
+		})
+		if writeAllocs != 0 {
+			t.Fatalf("WriteSession(sender self-echo, typed) allocs = %.1f, want 0", writeAllocs)
+		}
+		prepAllocs := testing.AllocsPerRun(100, func() {
+			pw := writer.PrepareEvent(groupEvent)
+			if r := pw.WriteRoute(context.Background(), rSenderTyped); r.Disposition != runtimedelivery.SessionWriteAccepted {
+				t.Fatalf("WriteRoute(sender) failed: %+v", r)
+			}
+			if r := pw.WriteRoute(context.Background(), rRecipientTyped); r.Disposition != runtimedelivery.SessionWriteAccepted {
+				t.Fatalf("WriteRoute(recipient) failed: %+v", r)
+			}
+			pw.(runtimedelivery.ReleasablePreparedEventSessionWriter).Release()
+		})
+		if prepAllocs != 0 {
+			t.Fatalf("PrepareEvent+WriteRoute(mixed sender & recipient, typed)+Release allocs = %.1f, want 0", prepAllocs)
+		}
+	}
+}
