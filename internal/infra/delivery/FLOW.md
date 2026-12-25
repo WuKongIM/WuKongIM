@@ -31,7 +31,7 @@ It does not own plan admission, retries, ACK tracking, or offline classification
 
 - Packet projection removes the configured command suffix before deriving a
   person peer UID and preserves command, thread-DM peer-view projection (`ChannelTypeThread = 13`), `PublicationMetadata` (`SourceAgentGroup` routing for `ChannelTypeAgentGroup = 12` / `t1/12/...`), and non-persistence flags on the receive
-  packet and `message_updated` hints. It also preserves the complete message setting bitset, topic, and
+  packet and `message_updated` hints. Online `RECV` projection clears `RedDot` (`false`) when `route.UID == event.FromUID` (sender self-echo and multi-device echo) while preserving `event.RedDot` for other recipients. It also preserves the complete message setting bitset, topic, and
   expiration from the envelope. Sequence-zero envelopes are transient.
 - The writer performs the final owner fence immediately before the write.
 - Accepted writes return success; missing registry state is retryable, while

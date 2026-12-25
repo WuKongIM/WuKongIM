@@ -186,7 +186,8 @@ func (p *preparedOnlineDeliveryWriter) WriteRoute(ctx context.Context, route onl
 		)
 		return runtimedelivery.SessionWriteResult{Disposition: runtimedelivery.SessionWriteDropped, Err: p.buildErr}
 	}
-	if p.sharedPacket {
+	redDot := onlineDeliveryRecvRedDot(p.event, route.UID)
+	if p.sharedPacket && redDot == p.packet.RedDot {
 		if typed, ok := session.Session.(recvPacketDeliveryWriter); ok && typed.CanReuseRecvPacket() {
 			return w.writeTypedRecvPacket(typed, route, p.event.MessageID, &p.packet)
 		}
@@ -196,6 +197,7 @@ func (p *preparedOnlineDeliveryWriter) WriteRoute(ctx context.Context, route onl
 	if typed, ok := session.Session.(recvPacketDeliveryWriter); ok && typed.CanReuseRecvPacket() {
 		packet := borrowDeliveryRecvPacket()
 		*packet = p.packet
+		packet.RedDot = redDot
 		if p.event.ChannelType == frame.ChannelTypePerson {
 			source := p.event
 			source.ChannelID = p.baseChannelID
@@ -208,6 +210,7 @@ func (p *preparedOnlineDeliveryWriter) WriteRoute(ctx context.Context, route onl
 		return result
 	}
 	projected := detachRecvPacket(p.packet)
+	projected.RedDot = redDot
 	if p.event.ChannelType == frame.ChannelTypePerson {
 		source := p.event
 		source.ChannelID = p.baseChannelID
@@ -358,7 +361,7 @@ func (w *LocalSessionWriter) fillOnlineDeliveryRecvPacket(dst *frame.RecvPacket,
 	}
 	*dst = frame.RecvPacket{
 		// Transient envelopes have no durable Channel sequence.
-		Framer:              frame.Framer{NoPersist: event.MessageSeq == 0, RedDot: event.RedDot, SyncOnce: event.SyncOnce},
+		Framer:              frame.Framer{NoPersist: event.MessageSeq == 0, RedDot: onlineDeliveryRecvRedDot(event, uid), SyncOnce: event.SyncOnce},
 		Setting:             frame.Setting(event.Setting),
 		Topic:               event.Topic,
 		Expire:              event.Expire,
@@ -373,6 +376,14 @@ func (w *LocalSessionWriter) fillOnlineDeliveryRecvPacket(dst *frame.RecvPacket,
 		PublicationMetadata: event.PublicationMetadata,
 	}
 	return nil
+}
+
+// onlineDeliveryRecvRedDot clears the client unread-badge flag when delivering
+// an echo RECV packet to the sender's own online sessions (HTTP /message/send
+// self-echo or multi-device client SEND echo), matching v2 setRedDotDisplay and
+// server-side conversation unread semantics without altering other recipients.
+func onlineDeliveryRecvRedDot(event channelappendcontract.CommittedEnvelope, recipientUID string) bool {
+	return event.RedDot && (recipientUID == "" || recipientUID != event.FromUID)
 }
 
 func (w *LocalSessionWriter) buildOnlineDeliveryRecvPacket(event channelappendcontract.CommittedEnvelope, uid string, timestamp int32) (*frame.RecvPacket, error) {
