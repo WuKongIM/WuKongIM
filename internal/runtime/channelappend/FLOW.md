@@ -95,7 +95,7 @@ complete setting bitset, topic, and expiration just as durable envelopes do.
   Pause fences admission and joins the same callbacks without terminating workers;
   Resume requires idle ownership and cannot reopen a closed owner. Dependency
   links occupy at most one entry per distinct admitted Channel key; completed
-  keys leave no historical cache. Fixed workers may merge an already-ready prefix
+  keys leave no historical cache. Bounded on-demand workers may merge an already-ready prefix
   within record/payload targets, without splitting original jobs or waiting to
   fill a batch. An optional same-Channel mode seals an already-admitted durable
   FIFO prefix into one routing call, bounded by separate record/payload targets.
@@ -104,7 +104,7 @@ complete setting bitset, topic, and expiration just as durable envelopes do.
   callbacks release ownership in order before outside successors may run.
   Each callback retains its own aligned results and reservation;
   completed payload references are cleared before returning that budget.
-  Its fixed workers use the existing Channel
+  Its bounded on-demand workers use the existing Channel
   append pool identity with distinct busy-batch and queued-record observations.
   Timeout errors carry immutable per-original-job queue, joined sender and
   pre-callback timings. Queue is split at the final canonical-Channel predecessor

@@ -128,7 +128,10 @@ func encodeChannelAppendRequest(req channelAppendRequest) ([]byte, error) {
 	return appendChannelAppendRequestWithMagic(make([]byte, 0, est), req, magic), nil
 }
 
-const channelAppendStringArenaMaxCap = 64
+const (
+	channelAppendStringArenaMaxCap   = 64
+	channelAppendStringArenaMaxBytes = 4 << 10
+)
 
 type channelAppendStringPatch struct {
 	dst       *string
@@ -143,6 +146,7 @@ type channelAppendStringArena struct {
 	targetKeyStart int
 	targetKeyEnd   int
 	patches        []channelAppendStringPatch
+	buf            []byte
 	total          int
 }
 
@@ -150,6 +154,7 @@ var channelAppendStringArenaPool = sync.Pool{
 	New: func() any {
 		return &channelAppendStringArena{
 			patches: make([]channelAppendStringPatch, 0, 24),
+			buf:     make([]byte, 0, 512),
 		}
 	},
 }
@@ -167,6 +172,11 @@ func releaseChannelAppendStringArena(a *channelAppendStringArena) {
 		a.patches = nil
 	} else {
 		a.patches = a.patches[:0]
+	}
+	if cap(a.buf) > channelAppendStringArenaMaxBytes {
+		a.buf = nil
+	} else {
+		a.buf = a.buf[:0]
 	}
 	a.targetIDStart, a.targetIDEnd = 0, 0
 	a.targetKeyStart, a.targetKeyEnd = 0, 0
@@ -284,8 +294,15 @@ func (a *channelAppendStringArena) materialize(body []byte, target *channelappen
 	var buf []byte
 	if a.total <= len(stackBuf) {
 		buf = stackBuf[:0]
+	} else if cap(a.buf) >= a.total {
+		buf = a.buf[:0]
 	} else {
-		buf = make([]byte, 0, a.total)
+		allocCap := a.total
+		if allocCap < 512 {
+			allocCap = 512
+		}
+		a.buf = make([]byte, 0, allocCap)
+		buf = a.buf
 	}
 	var targetIDPos, targetIDLen int
 	if hasTargetID {

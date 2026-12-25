@@ -147,11 +147,10 @@ func TestWorkerQueueHonorsPreCanceledAndBoundedNonblockingAdmission(t *testing.T
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	queue := &BoundedWorkerQueue[int]{
-		cfg:   BoundedWorkerQueueConfig{Workers: 1, QueueSize: 1},
-		queue: make(chan int, 1), slots: make(chan struct{}, 1), stop: make(chan struct{}),
+		cfg:  BoundedWorkerQueueConfig{Workers: 1, QueueSize: 1},
+		ring: newBoundedWorkerRing[int](1), stop: make(chan struct{}),
 		ctx: ctx, cancel: cancel,
 	}
-	queue.slots <- struct{}{}
 	canceled, cancelSubmit := context.WithCancel(context.Background())
 	cancelSubmit()
 	if err := queue.Submit(canceled, 1); !errors.Is(err, context.Canceled) {
@@ -184,8 +183,10 @@ func TestWorkerQueueHonorsPreCanceledAndBoundedNonblockingAdmission(t *testing.T
 	if stats := queue.poolStats(); stats.QueueDepth != 1 || stats.RejectedTotal != 1 {
 		t.Fatalf("worker queue stats = %+v", stats)
 	}
-	queue.releaseSlot()
-	queue.releaseSlot()
+	queue.mu.Lock()
+	queue.notifySpaceLocked()
+	queue.notifySpaceLocked()
+	queue.mu.Unlock()
 }
 
 func TestBatchCancellationReleasesEveryAcceptedSlotExactlyOnce(t *testing.T) {

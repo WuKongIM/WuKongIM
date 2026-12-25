@@ -14,13 +14,18 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/observability/diagnostics"
 )
 
-// The ring owns fixed-capacity Event storage at construction. Filling it must
-// not allocate another retained copy of every complete Event in its indexes.
+// The ring grows lazily on demand up to fixed Capacity. Once filled, wrapping
+// through additional generations must stay within budget and total retained
+// heap must not duplicate complete Event structs inside indexes.
 func TestStoreRetainedEventsStayWithinAdditionalHeapBudget(t *testing.T) {
 	const capacity = 50000
 	const total = 150000
 	const budget = 8 << 20
+	const maxTotalRetainedBytes = 32 << 20
 	base := time.Unix(1700000000, 0)
+	runtime.GC()
+	var constructBefore runtime.MemStats
+	runtime.ReadMemStats(&constructBefore)
 	store := diagnostics.NewStore(diagnostics.StoreOptions{Capacity: capacity})
 	record := func(i int) {
 		trace := "retained"
@@ -29,23 +34,28 @@ func TestStoreRetainedEventsStayWithinAdditionalHeapBudget(t *testing.T) {
 		}
 		store.Record(diagnostics.Event{TraceID: trace, Stage: "memory.boundary", At: base.Add(time.Duration(i)), MessageSeq: uint64(i + 1)})
 	}
-	for i := 0; i < 256; i++ {
+	for i := 0; i < capacity; i++ {
 		record(i)
 	}
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	for i := 256; i < total; i++ {
+	for i := capacity; i < total; i++ {
 		record(i)
 	}
 	runtime.GC()
 	runtime.ReadMemStats(&after)
 	delta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	totalRetained := int64(after.HeapAlloc) - int64(constructBefore.HeapAlloc)
 	runtime.KeepAlive(store)
 
 	passed := true
 	if delta > budget {
-		t.Errorf("additional retained heap = %d bytes, limit = %d", delta, budget)
+		t.Errorf("additional retained heap after full ring wrap = %d bytes, limit = %d", delta, budget)
+		passed = false
+	}
+	if totalRetained > maxTotalRetainedBytes {
+		t.Errorf("total retained heap (ring + byID + indexes) = %d bytes, limit = %d", totalRetained, maxTotalRetainedBytes)
 		passed = false
 	}
 	if got := store.UsageRatio(); got != 1 {
