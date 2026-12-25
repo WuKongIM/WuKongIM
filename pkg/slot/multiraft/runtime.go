@@ -12,9 +12,10 @@ import (
 type Runtime struct {
 	opts Options
 
-	mu     sync.RWMutex
-	closed bool
-	slots  map[SlotID]*slot
+	mu             sync.RWMutex
+	closed         bool
+	spawnedWorkers int
+	slots          map[SlotID]*slot
 	// opening reserves identities before a constructor may mutate durable data.
 	opening   map[SlotID]struct{}
 	openWG    sync.WaitGroup
@@ -119,19 +120,39 @@ func New(opts Options) (*Runtime, error) {
 }
 
 func (r *Runtime) start() {
-	for i := 0; i < r.opts.Workers; i++ {
-		r.wg.Add(1)
-		goroutine.SafeGo(r.opts.Goroutines, goroutine.TaskSlotRaftWorker, func() {
-			defer r.wg.Done()
-			r.runWorker()
-		})
-	}
+	r.mu.Lock()
+	r.ensureWorkersForSlotsLocked()
+	r.mu.Unlock()
 
 	r.wg.Add(1)
 	goroutine.SafeGo(r.opts.Goroutines, goroutine.TaskSlotRaftTicker, func() {
 		defer r.wg.Done()
 		r.runTicker()
 	})
+}
+
+func (r *Runtime) ensureWorkersForSlotsLocked() {
+	if r.closed {
+		return
+	}
+	target := len(r.slots)
+	if target < 1 {
+		// Keep one baseline scheduler worker alive for read-wave flush signals
+		// and first-Slot bootstrap scheduling; scale additional workers with open
+		// Slots up to opts.Workers.
+		target = 1
+	}
+	if target > r.opts.Workers {
+		target = r.opts.Workers
+	}
+	for r.spawnedWorkers < target {
+		r.spawnedWorkers++
+		r.wg.Add(1)
+		goroutine.SafeGo(r.opts.Goroutines, goroutine.TaskSlotRaftWorker, func() {
+			defer r.wg.Done()
+			r.runWorker()
+		})
+	}
 }
 
 func (r *Runtime) runWorker() {

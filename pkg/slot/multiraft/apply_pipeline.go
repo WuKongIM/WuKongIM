@@ -48,12 +48,16 @@ const (
 )
 
 type applyPipeline struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	wg     sync.WaitGroup
-	closed bool
-	queues map[SlotID]*applyQueue
-	ready  []*applyQueue
+	mu             sync.Mutex
+	cond           *sync.Cond
+	wg             sync.WaitGroup
+	closed         bool
+	maxWorkers     int
+	spawnedWorkers int
+	idleWorkers    int
+	goroutines     *goroutine.Registry
+	queues         map[SlotID]*applyQueue
+	ready          []*applyQueue
 	// readyHead is the next ready queue offset, avoiding O(n) front removal.
 	readyHead int
 	// queueFree caches retired non-closed *applyQueue structs and bounded task
@@ -110,19 +114,14 @@ func newApplyPipeline(workers int, goroutines *goroutine.Registry, observer Sche
 		workers = 1
 	}
 	p := &applyPipeline{
-		queues: make(map[SlotID]*applyQueue),
+		maxWorkers: workers,
+		goroutines: goroutines,
+		queues:     make(map[SlotID]*applyQueue),
 	}
 	if applyObserver, ok := observer.(ApplyPipelineObserver); ok {
 		p.observer = applyObserver
 	}
 	p.cond = sync.NewCond(&p.mu)
-	for i := 0; i < workers; i++ {
-		p.wg.Add(1)
-		goroutine.SafeGo(goroutines, goroutine.TaskSlotRaftApplyWorker, func() {
-			defer p.wg.Done()
-			p.runWorker()
-		})
-	}
 	return p
 }
 
@@ -189,6 +188,15 @@ func (p *applyPipeline) scheduleLocked(q *applyQueue) {
 	}
 	q.running = true
 	p.pushReadyLocked(q)
+	if !p.closed && p.readyLenLocked() > p.idleWorkers && p.spawnedWorkers < p.maxWorkers {
+		p.spawnedWorkers++
+		p.wg.Add(1)
+		goroutine.SafeGo(p.goroutines, goroutine.TaskSlotRaftApplyWorker, func() {
+			defer p.wg.Done()
+			p.runWorker()
+		})
+		return
+	}
 	p.cond.Signal()
 }
 
@@ -196,7 +204,9 @@ func (p *applyPipeline) runWorker() {
 	for {
 		p.mu.Lock()
 		for p.readyLenLocked() == 0 && !p.closed {
+			p.idleWorkers++
 			p.cond.Wait()
+			p.idleWorkers--
 		}
 		if p.readyLenLocked() == 0 && p.closed {
 			p.mu.Unlock()

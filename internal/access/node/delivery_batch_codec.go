@@ -222,7 +222,7 @@ func decodeOnlineDeliveryPushBatchRequestInto(
 		itemBody := body[offset:itemEnd:itemEnd]
 		offset = itemEnd
 
-		push, spans, routeCount, err := decodeOnlineDeliveryPushItemForBatch(itemBody, scratch, reuseRoutes, borrowPayload, totalRoutes)
+		push, spans, routeCount, err := decodeOnlineDeliveryPushItemForBatch(itemBody, scratch, reuseRoutes, borrowPayload, totalRoutes, itemCount == 1)
 		if err != nil {
 			return 0, err
 		}
@@ -275,6 +275,7 @@ func decodeOnlineDeliveryPushItemForBatch(
 	reuseRoutes bool,
 	borrowPayload bool,
 	totalRoutesSoFar int,
+	singleItemBatch bool,
 ) (onlinedelivery.OwnerPush, deliveryBatchItemSpans, int, error) {
 	if !hasMagic(body, deliveryRPCRequestMagic[:]) && !hasMagic(body, deliveryRPCContentRequestMagic[:]) {
 		return onlinedelivery.OwnerPush{}, deliveryBatchItemSpans{}, 0, fmt.Errorf("internal/access/node: invalid delivery request codec")
@@ -332,8 +333,15 @@ func decodeOnlineDeliveryPushItemForBatch(
 	if env.SenderSessionID, offset, err = readUvarint(body, offset); err != nil {
 		return onlinedelivery.OwnerPush{}, deliveryBatchItemSpans{}, 0, err
 	}
-	if spans.clientMsgNo, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
-		return onlinedelivery.OwnerPush{}, deliveryBatchItemSpans{}, 0, err
+	var deferredSingleClientMsgNo []byte
+	if singleItemBatch {
+		if deferredSingleClientMsgNo, offset, err = readStringBytesView(body, offset); err != nil {
+			return onlinedelivery.OwnerPush{}, deliveryBatchItemSpans{}, 0, err
+		}
+	} else {
+		if spans.clientMsgNo, offset, err = readStringIntoArena(body, offset, &scratch.arena); err != nil {
+			return onlinedelivery.OwnerPush{}, deliveryBatchItemSpans{}, 0, err
+		}
 	}
 	if redDot, offset, err = readByte(body, offset, "delivery red dot"); err != nil {
 		return onlinedelivery.OwnerPush{}, deliveryBatchItemSpans{}, 0, err
@@ -502,6 +510,15 @@ func decodeOnlineDeliveryPushItemForBatch(
 	}
 	if offset != len(body) {
 		return onlinedelivery.OwnerPush{}, deliveryBatchItemSpans{}, 0, fmt.Errorf("internal/access/node: trailing delivery request bytes")
+	}
+	if len(deferredSingleClientMsgNo) > 0 {
+		if len(scratch.arena) == 0 {
+			env.ClientMsgNo = string(deferredSingleClientMsgNo)
+		} else {
+			start := uint32(len(scratch.arena))
+			scratch.arena = append(scratch.arena, deferredSingleClientMsgNo...)
+			spans.clientMsgNo = deliveryStringSpan{start: start, end: uint32(len(scratch.arena))}
+		}
 	}
 	push.Event = env
 	return push, spans, routeCount, nil

@@ -73,6 +73,9 @@ func TestRaftStorageMetricsNativeFsyncHistogramUnitsAndBuckets(t *testing.T) {
 	for _, duration := range []time.Duration{50 * time.Microsecond, 200 * time.Millisecond, 1500 * time.Millisecond, 6 * time.Second} {
 		histogram.Observe(float64(duration))
 	}
+	// Synthetic Observe bypasses Pebble's WAL commit pipeline; bump syncEpoch
+	// so MetricsSnapshot refreshes from the directly mutated histogram.
+	db.syncEpoch.Add(1)
 	after := db.MetricsSnapshot()
 	if after.WALFsyncCount-before.WALFsyncCount != 4 || after.WALFsyncSumNanos-before.WALFsyncSumNanos != int64(7700050*time.Microsecond) {
 		t.Fatalf("native histogram count/sum changed units: before=%+v after=%+v", before, after)

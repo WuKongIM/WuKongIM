@@ -297,14 +297,14 @@ type Node struct {
 }
 
 // preferredLeaderIntentGeneration linearizes snapshot invalidation against
-// the final nonblocking Raft TransferLeader call.
+// the final nonblocking Raft TransferLeader call. It implements context.Context
+// directly with lazy Done() channel creation so routine Controller heartbeats
+// do not allocate context.WithCancel state when no transfer is active.
 type preferredLeaderIntentGeneration struct {
-	// mu serializes invalidation with the final guarded transfer action.
+	// mu serializes invalidation, lazy Done() allocation, and guarded actions.
 	mu sync.Mutex
-	// ctx is canceled when snapshot apply or shutdown invalidates this generation.
-	ctx context.Context
-	// cancel cancels ctx exactly once while mu is held.
-	cancel context.CancelFunc
+	// done is lazily allocated on Done() while current and closed on invalidate().
+	done chan struct{}
 	// current reports whether guarded actions may still execute.
 	current bool
 	// revision, hasTasks, and slots hold only the immutable Controller intent

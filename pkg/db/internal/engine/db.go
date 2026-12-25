@@ -66,6 +66,11 @@ type Options struct {
 	// DiskSlowThreshold reports disk operations slower than this duration into
 	// DiskSlow metrics. Zero keeps Pebble's built-in 5s health-check threshold.
 	DiskSlowThreshold time.Duration
+	// WALMinSyncInterval configures Pebble's post-sync minimum interval between
+	// consecutive WAL fsyncs on durable writable engines. Idle writes incur zero
+	// delay; arrivals within this window after a completed fsync continue
+	// flushing WAL data blocks immediately and coalesce into the next fsync.
+	WALMinSyncInterval time.Duration
 	// DisableSync disables durable filesystem syncs. Intended strictly for unit
 	// tests; never enable in production or durability integration tests.
 	DisableSync bool
@@ -488,6 +493,10 @@ func pebbleOptions(opts Options, stalls *stallRecorder) (*pebble.Options, error)
 	}
 	if opts.FlushSplitBytes > 0 {
 		popts.FlushSplitBytes = opts.FlushSplitBytes
+	}
+	if opts.WALMinSyncInterval > 0 && !opts.DisableSync && opts.MemFS == nil && !opts.ReadOnly {
+		interval := opts.WALMinSyncInterval
+		popts.WALMinSyncInterval = func() time.Duration { return interval }
 	}
 	if stalls != nil {
 		popts.EventListener = &pebble.EventListener{
