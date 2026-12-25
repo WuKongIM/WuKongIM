@@ -250,7 +250,11 @@ func (s *pebbleStore) persistMeta(meta logMeta) error {
 	if err != nil {
 		return err
 	}
-	return s.db.db.Set(encodeGroupStateKey(s.scope), data, pebble.Sync)
+	if err := s.db.db.Set(encodeGroupStateKey(s.scope), data, pebble.Sync); err != nil {
+		return err
+	}
+	s.db.syncEpoch.Add(1)
+	return nil
 }
 
 func (s *pebbleStore) loadEntries(lo, hi uint64) ([]raftpb.Entry, error) {

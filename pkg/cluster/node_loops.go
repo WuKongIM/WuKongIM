@@ -474,18 +474,82 @@ func (n *Node) beginPreferredLeaderIntentApply() {
 	}
 }
 
+var closedPreferredLeaderIntentChan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+func preferredLeaderSlotsEqual(a, b []control.SlotAssignment) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].SlotID != b[i].SlotID ||
+			a[i].ConfigEpoch != b[i].ConfigEpoch ||
+			a[i].PreferredLeader != b[i].PreferredLeader ||
+			!slices.Equal(a[i].DesiredPeers, b[i].DesiredPeers) {
+			return false
+		}
+	}
+	return true
+}
+
+func clonePreferredLeaderSlots(src []control.SlotAssignment) []control.SlotAssignment {
+	if len(src) == 0 {
+		return nil
+	}
+	slots := make([]control.SlotAssignment, len(src))
+	totalPeers := 0
+	for i := range src {
+		totalPeers += len(src[i].DesiredPeers)
+	}
+	var peersSlab []uint64
+	if totalPeers > 0 {
+		peersSlab = make([]uint64, totalPeers)
+	}
+	off := 0
+	for i, assignment := range src {
+		var peers []uint64
+		if len(assignment.DesiredPeers) > 0 {
+			n := copy(peersSlab[off:], assignment.DesiredPeers)
+			peers = peersSlab[off : off+n : off+n]
+			off += n
+		}
+		slots[i] = control.SlotAssignment{
+			SlotID:          assignment.SlotID,
+			DesiredPeers:    peers,
+			ConfigEpoch:     assignment.ConfigEpoch,
+			PreferredLeader: assignment.PreferredLeader,
+		}
+	}
+	return slots
+}
+
 func (n *Node) publishPreferredLeaderIntent(snapshot control.Snapshot) {
 	if n == nil {
 		return
 	}
-	generation := newPreferredLeaderIntentGeneration(snapshot)
 	n.preferredLeaderIntentMu.Lock()
 	if n.stopping.Load() {
 		n.preferredLeaderIntentMu.Unlock()
-		generation.invalidate()
 		return
 	}
 	previous := n.preferredLeaderIntentGeneration
+	var slots []control.SlotAssignment
+	if len(snapshot.Slots) > 0 {
+		if previous != nil && preferredLeaderSlotsEqual(previous.slots, snapshot.Slots) {
+			slots = previous.slots
+		} else {
+			slots = clonePreferredLeaderSlots(snapshot.Slots)
+		}
+	}
+	generation := &preferredLeaderIntentGeneration{
+		current:  true,
+		revision: snapshot.Revision,
+		hasTasks: len(snapshot.Tasks) != 0,
+		slots:    slots,
+	}
 	n.preferredLeaderIntentGeneration = generation
 	n.preferredLeaderIntentMu.Unlock()
 	if previous != nil {
@@ -511,41 +575,11 @@ func (n *Node) preferredLeaderIntentGuard(intent tasks.PreferredLeaderIntent) (m
 }
 
 func newPreferredLeaderIntentGeneration(snapshot control.Snapshot) *preferredLeaderIntentGeneration {
-	ctx, cancel := context.WithCancel(context.Background())
-	var slots []control.SlotAssignment
-	if len(snapshot.Slots) > 0 {
-		slots = make([]control.SlotAssignment, len(snapshot.Slots))
-		totalPeers := 0
-		for i := range snapshot.Slots {
-			totalPeers += len(snapshot.Slots[i].DesiredPeers)
-		}
-		var peersSlab []uint64
-		if totalPeers > 0 {
-			peersSlab = make([]uint64, totalPeers)
-		}
-		off := 0
-		for i, assignment := range snapshot.Slots {
-			var peers []uint64
-			if len(assignment.DesiredPeers) > 0 {
-				n := copy(peersSlab[off:], assignment.DesiredPeers)
-				peers = peersSlab[off : off+n : off+n]
-				off += n
-			}
-			slots[i] = control.SlotAssignment{
-				SlotID:          assignment.SlotID,
-				DesiredPeers:    peers,
-				ConfigEpoch:     assignment.ConfigEpoch,
-				PreferredLeader: assignment.PreferredLeader,
-			}
-		}
-	}
 	return &preferredLeaderIntentGeneration{
-		ctx:      ctx,
-		cancel:   cancel,
 		current:  true,
 		revision: snapshot.Revision,
 		hasTasks: len(snapshot.Tasks) != 0,
-		slots:    slots,
+		slots:    clonePreferredLeaderSlots(snapshot.Slots),
 	}
 }
 
@@ -553,7 +587,45 @@ func (g *preferredLeaderIntentGeneration) Context() context.Context {
 	if g == nil {
 		return nil
 	}
-	return g.ctx
+	return g
+}
+
+func (g *preferredLeaderIntentGeneration) Deadline() (time.Time, bool) {
+	return time.Time{}, false
+}
+
+func (g *preferredLeaderIntentGeneration) Value(any) any {
+	return nil
+}
+
+func (g *preferredLeaderIntentGeneration) Done() <-chan struct{} {
+	if g == nil {
+		return closedPreferredLeaderIntentChan
+	}
+	g.mu.Lock()
+	if !g.current {
+		g.mu.Unlock()
+		return closedPreferredLeaderIntentChan
+	}
+	if g.done == nil {
+		g.done = make(chan struct{})
+	}
+	ch := g.done
+	g.mu.Unlock()
+	return ch
+}
+
+func (g *preferredLeaderIntentGeneration) Err() error {
+	if g == nil {
+		return context.Canceled
+	}
+	g.mu.Lock()
+	cur := g.current
+	g.mu.Unlock()
+	if !cur {
+		return context.Canceled
+	}
+	return nil
 }
 
 func (g *preferredLeaderIntentGeneration) ExecuteIfCurrent(action func()) bool {
@@ -577,7 +649,7 @@ func (g *preferredLeaderIntentGeneration) matches(intent tasks.PreferredLeaderIn
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.current || g.ctx == nil || g.ctx.Err() != nil {
+	if !g.current {
 		return false
 	}
 	if g.revision != intent.Revision || g.hasTasks {
@@ -602,7 +674,9 @@ func (g *preferredLeaderIntentGeneration) invalidate() {
 	g.mu.Lock()
 	if g.current {
 		g.current = false
-		g.cancel()
+		if g.done != nil {
+			close(g.done)
+		}
 	}
 	g.mu.Unlock()
 }

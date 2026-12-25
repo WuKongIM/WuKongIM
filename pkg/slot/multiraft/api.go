@@ -91,6 +91,7 @@ func (r *Runtime) OpenSlot(ctx context.Context, opts SlotOptions) error {
 		return ErrSlotExists
 	}
 	r.slots[opts.ID] = g
+	r.ensureWorkersForSlotsLocked()
 	return nil
 }
 
@@ -138,6 +139,7 @@ func (r *Runtime) BootstrapSlot(ctx context.Context, req BootstrapSlotRequest) e
 			g.requestCampaignAfterReady()
 		}
 	}
+	r.ensureWorkersForSlotsLocked()
 	r.mu.Unlock()
 
 	r.scheduler.enqueue(req.Slot.ID)
@@ -266,6 +268,7 @@ func (r *Runtime) ReloadSlot(ctx context.Context, slotID SlotID) error {
 		return ErrSlotExists
 	}
 	r.slots[slotID] = replacement
+	r.ensureWorkersForSlotsLocked()
 	r.mu.Unlock()
 	r.scheduler.enqueue(slotID)
 	return nil

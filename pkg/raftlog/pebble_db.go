@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/pkg/goroutine"
@@ -61,6 +62,9 @@ type DB struct {
 	db *pebble.DB
 	// storageEvents owns fixed-size disk/stall aggregates for this DB lifetime.
 	storageEvents *storageEvents
+	// syncEpoch advances on every synced commit to fence walFsyncCache reuse.
+	syncEpoch     atomic.Uint64
+	walFsyncCache raftWALFsyncCache
 
 	options Options
 	// snapshotStore manages external snapshot chunk directories for this DB.
@@ -196,7 +200,11 @@ func (db *DB) ensureManifest() error {
 	if !errors.Is(err, pebble.ErrNotFound) {
 		return err
 	}
-	return db.db.Set(encodeManifestKey(), []byte{currentFormatVersion}, pebble.Sync)
+	if err := db.db.Set(encodeManifestKey(), []byte{currentFormatVersion}, pebble.Sync); err != nil {
+		return err
+	}
+	db.syncEpoch.Add(1)
+	return nil
 }
 
 func (db *DB) Close() error {

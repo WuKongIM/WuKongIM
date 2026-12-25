@@ -136,13 +136,18 @@ type storageCompletion struct {
 // storagePipeline serializes append work per generation and caps physical
 // worker concurrency. Completion memory was prepaid by each Ready's lease.
 type storagePipeline struct {
-	mu        sync.Mutex
-	queues    map[*slot][]*storageWork
-	queueFree [][]*storageWork
-	ready     chan *slot
-	stop      chan struct{}
-	wg        sync.WaitGroup
-	budget    *storageBudget
+	mu             sync.Mutex
+	closed         bool
+	maxWorkers     int
+	spawnedWorkers int
+	busyWorkers    int
+	goroutines     *goroutine.Registry
+	queues         map[*slot][]*storageWork
+	queueFree      [][]*storageWork
+	ready          chan *slot
+	stop           chan struct{}
+	wg             sync.WaitGroup
+	budget         *storageBudget
 
 	// workPoolMu is a leaf mutex guarding bounded storageWork reuse; drained on close().
 	workPoolMu     sync.Mutex
@@ -187,12 +192,32 @@ func (p *storagePipeline) releaseWork(w *storageWork) {
 }
 
 func newStoragePipeline(workers int, budget *storageBudget, registry *goroutine.Registry) *storagePipeline {
-	p := &storagePipeline{queues: make(map[*slot][]*storageWork), ready: make(chan *slot, budget.nodeCount), stop: make(chan struct{}), budget: budget}
-	for range workers {
-		p.wg.Add(1)
-		goroutine.SafeGo(registry, goroutine.TaskSlotRaftWorker, func() { defer p.wg.Done(); p.run() })
+	if workers <= 0 {
+		workers = 1
 	}
-	return p
+	return &storagePipeline{
+		maxWorkers: workers,
+		goroutines: registry,
+		queues:     make(map[*slot][]*storageWork),
+		ready:      make(chan *slot, budget.nodeCount),
+		stop:       make(chan struct{}),
+		budget:     budget,
+	}
+}
+
+func (p *storagePipeline) maybeSpawnWorkerLocked() {
+	if p.closed || p.spawnedWorkers >= p.maxWorkers {
+		return
+	}
+	idle := p.spawnedWorkers - p.busyWorkers
+	if len(p.ready) > idle {
+		p.spawnedWorkers++
+		p.wg.Add(1)
+		goroutine.SafeGo(p.goroutines, goroutine.TaskSlotRaftWorker, func() {
+			defer p.wg.Done()
+			p.run()
+		})
+	}
 }
 
 // enqueue transfers prepaid Ready ownership to its generation's append FIFO.
@@ -207,6 +232,13 @@ func (p *storagePipeline) enqueue(w *storageWork) error {
 	g.storageTasks++
 	g.mu.Unlock()
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		g.mu.Lock()
+		g.storageTasks--
+		g.mu.Unlock()
+		return ErrRuntimeClosed
+	}
 	q := p.queues[g]
 	if q == nil {
 		q = p.acquireQueueLocked()
@@ -214,6 +246,7 @@ func (p *storagePipeline) enqueue(w *storageWork) error {
 	p.queues[g] = append(q, w)
 	if len(q) == 0 {
 		p.ready <- g
+		p.maybeSpawnWorkerLocked()
 	}
 	p.mu.Unlock()
 	return nil
@@ -247,6 +280,7 @@ func (p *storagePipeline) finishQueuePrefixLocked(g *slot, count int) {
 	clear(orig[remaining:len(orig)])
 	p.queues[g] = orig[:remaining]
 	p.ready <- g
+	p.maybeSpawnWorkerLocked()
 }
 
 // run freezes a bounded compatible append prefix, then rotates to other Slots.
@@ -260,6 +294,7 @@ func (p *storagePipeline) run() {
 		case g := <-p.ready:
 			var selected [storageSlotOwners]*storageWork
 			p.mu.Lock()
+			p.busyWorkers++
 			frozen := copy(selected[:], p.queues[g])
 			p.mu.Unlock()
 			count := storageAppendBatchSize(selected[:frozen])
@@ -294,6 +329,7 @@ func (p *storagePipeline) run() {
 				g.publishStorageCompletion(storageCompletion{work: w, part: storageAppendPart, persist: member, err: err})
 			}
 			p.mu.Lock()
+			p.busyWorkers--
 			p.finishQueuePrefixLocked(g, count)
 			p.mu.Unlock()
 		}
@@ -302,7 +338,14 @@ func (p *storagePipeline) run() {
 
 func (p *storagePipeline) close() {
 	if p != nil {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return
+		}
+		p.closed = true
 		close(p.stop)
+		p.mu.Unlock()
 		p.wg.Wait()
 		p.mu.Lock()
 		clear(p.queueFree)

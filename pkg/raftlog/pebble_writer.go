@@ -375,6 +375,7 @@ func (db *DB) flushWriteRequestsWithScratch(reqs []*writeRequest, scratch *write
 	if err := batch.Commit(pebble.Sync); err != nil {
 		return err
 	}
+	db.syncEpoch.Add(1)
 	for scope, state := range scratch.stateCache {
 		// Snapshot, SnapshotManifest, and meta.ConfState are copy-on-write
 		// immutable inside the single write worker, so publishing the committed

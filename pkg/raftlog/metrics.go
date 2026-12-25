@@ -1,10 +1,35 @@
 package raftlog
 
 import (
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	dto "github.com/prometheus/client_model/go"
 )
+
+type raftWALFsyncSummary struct {
+	count     uint64
+	sumNanos  int64
+	over100ms uint64
+	over1s    uint64
+	over5s    uint64
+}
+
+type raftWALFsyncCache struct {
+	mu           sync.Mutex
+	valid        bool
+	syncEpoch    uint64
+	bytesIn      uint64
+	bytesWritten uint64
+	physicalSize uint64
+	workDuration time.Duration
+	files        int64
+	flushes      int64
+	summary      raftWALFsyncSummary
+	refreshes    atomic.Int64
+}
 
 // MetricsSnapshot is a stable view of the raft log engine's local storage state.
 type MetricsSnapshot struct {
@@ -145,13 +170,73 @@ func (db *DB) MetricsSnapshot() MetricsSnapshot {
 		CompactionsInProgress:        metrics.Compact.NumInProgress,
 	}
 	// Pebble installs this histogram unconditionally during Open, including
-	// before the first write. Its observations and bucket bounds are nanoseconds.
-	var histogram dto.Metric
-	if err := metrics.LogWriter.FsyncLatency.Write(&histogram); err == nil {
-		populateWALFsync(&snapshot, histogram.GetHistogram())
-	}
+	// before the first write. Cache the summarized counters while WAL sync
+	// state is unchanged so /metrics scrapes do not allocate protobuf bucket
+	// slices on idle or read-only intervals.
+	db.populateCachedWALFsync(&snapshot, metrics)
 	db.storageEvents.populate(&snapshot)
 	return snapshot
+}
+
+func (db *DB) populateCachedWALFsync(snapshot *MetricsSnapshot, metrics *pebble.Metrics) {
+	if metrics == nil || metrics.LogWriter.FsyncLatency == nil {
+		return
+	}
+	epoch := db.syncEpoch.Load()
+	bytesIn := metrics.WAL.BytesIn
+	bytesWritten := metrics.WAL.BytesWritten
+	physicalSize := metrics.WAL.PhysicalSize
+	workDuration := metrics.LogWriter.WriteThroughput.WorkDuration
+	files := metrics.WAL.Files
+	flushes := metrics.Flush.Count
+
+	db.walFsyncCache.mu.Lock()
+	if db.walFsyncCache.valid &&
+		db.walFsyncCache.syncEpoch == epoch &&
+		db.walFsyncCache.bytesIn == bytesIn &&
+		db.walFsyncCache.bytesWritten == bytesWritten &&
+		db.walFsyncCache.physicalSize == physicalSize &&
+		db.walFsyncCache.workDuration == workDuration &&
+		db.walFsyncCache.files == files &&
+		db.walFsyncCache.flushes == flushes {
+		cached := db.walFsyncCache.summary
+		db.walFsyncCache.mu.Unlock()
+		snapshot.WALFsyncCount = cached.count
+		snapshot.WALFsyncSumNanos = cached.sumNanos
+		snapshot.WALFsyncOver100ms = cached.over100ms
+		snapshot.WALFsyncOver1s = cached.over1s
+		snapshot.WALFsyncOver5s = cached.over5s
+		return
+	}
+	db.walFsyncCache.mu.Unlock()
+
+	var histogram dto.Metric
+	if err := metrics.LogWriter.FsyncLatency.Write(&histogram); err != nil {
+		return
+	}
+	db.walFsyncCache.refreshes.Add(1)
+	populateWALFsync(snapshot, histogram.GetHistogram())
+	summary := raftWALFsyncSummary{
+		count:     snapshot.WALFsyncCount,
+		sumNanos:  snapshot.WALFsyncSumNanos,
+		over100ms: snapshot.WALFsyncOver100ms,
+		over1s:    snapshot.WALFsyncOver1s,
+		over5s:    snapshot.WALFsyncOver5s,
+	}
+
+	db.walFsyncCache.mu.Lock()
+	if db.syncEpoch.Load() == epoch {
+		db.walFsyncCache.valid = true
+		db.walFsyncCache.syncEpoch = epoch
+		db.walFsyncCache.bytesIn = bytesIn
+		db.walFsyncCache.bytesWritten = bytesWritten
+		db.walFsyncCache.physicalSize = physicalSize
+		db.walFsyncCache.workDuration = workDuration
+		db.walFsyncCache.files = files
+		db.walFsyncCache.flushes = flushes
+		db.walFsyncCache.summary = summary
+	}
+	db.walFsyncCache.mu.Unlock()
 }
 
 // populateWALFsync preserves the native histogram's cumulative population.

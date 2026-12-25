@@ -20,6 +20,7 @@ const (
 	// request wait than batching benefit.
 	defaultFlushWindow             = 500 * time.Microsecond
 	defaultAdaptiveBurstIdleWindow = 25 * time.Millisecond
+	defaultInFlightCoalesceWindow  = 12 * time.Millisecond
 	defaultQueueSize               = 1024
 	maxConsecutiveHigh             = 8
 )
@@ -201,10 +202,12 @@ type Coordinator struct {
 	closed    bool
 
 	// collectBuf, flushTimer, lastCommitFinishedAt, and reusableBatch are owned exclusively by the single run() loop.
-	collectBuf           []pendingRequest
-	flushTimer           *time.Timer
-	lastCommitFinishedAt time.Time
-	reusableBatch        *engine.Batch
+	collectBuf             []pendingRequest
+	flushTimer             *time.Timer
+	lastCommitFinishedAt   time.Time
+	reusableBatch          *engine.Batch
+	commitGate             *shardCommitGate
+	inFlightCoalesceWindow time.Duration
 
 	// pendingMu guards coordinator-scoped reusable pendingRequestState instances
 	// (including their buffered done channels). Keeping channels scoped to each
@@ -309,6 +312,54 @@ type coordinatorShard struct {
 	coordinator *Coordinator
 }
 
+// shardCommitGate tracks whether any shard of a multi-shard Coordinator is
+// currently executing physical commitFunc on the shared engine.DB, allowing
+// sibling collector loops to keep coalescing incoming arrivals while the WAL
+// flusher is busy and wake immediately upon completion.
+type shardCommitGate struct {
+	mu       sync.Mutex
+	inFlight int
+	doneCh   chan struct{}
+}
+
+func (g *shardCommitGate) begin() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.inFlight++
+	if g.inFlight == 1 {
+		g.doneCh = make(chan struct{})
+	}
+	g.mu.Unlock()
+}
+
+func (g *shardCommitGate) end() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.inFlight > 0 {
+		g.inFlight--
+		if g.inFlight == 0 && g.doneCh != nil {
+			close(g.doneCh)
+			g.doneCh = nil
+		}
+	}
+	g.mu.Unlock()
+}
+
+func (g *shardCommitGate) waitChan() (<-chan struct{}, bool) {
+	if g == nil {
+		return nil, false
+	}
+	g.mu.Lock()
+	ch := g.doneCh
+	active := g.inFlight > 0 && ch != nil
+	g.mu.Unlock()
+	return ch, active
+}
+
 // NewCoordinator starts a commit coordinator for db.
 func NewCoordinator(db *engine.DB, cfg Config) *Coordinator {
 	cfg = effectiveConfig(cfg)
@@ -319,6 +370,12 @@ func NewCoordinator(db *engine.DB, cfg Config) *Coordinator {
 	if cfg.Shards > 1 {
 		c := &Coordinator{db: db, cfg: cfg}
 		observer := newShardedObserver(cfg.Observer, cfg.Shards)
+		var gate *shardCommitGate
+		var coalesceWindow time.Duration
+		if cfg.FlushWindow > 0 {
+			gate = &shardCommitGate{}
+			coalesceWindow = max(cfg.FlushWindow, defaultInFlightCoalesceWindow)
+		}
 		c.shards = make([]coordinatorShard, cfg.Shards)
 		for i := range c.shards {
 			shardCfg := cfg
@@ -326,17 +383,23 @@ func NewCoordinator(db *engine.DB, cfg Config) *Coordinator {
 			if observer != nil {
 				shardCfg.Observer = observer.shard(i)
 			}
-			c.shards[i].coordinator = NewCoordinator(db, shardCfg)
+			c.shards[i].coordinator = newSingleCoordinator(db, shardCfg, gate, coalesceWindow)
 		}
 		return c
 	}
+	return newSingleCoordinator(db, cfg, nil, 0)
+}
+
+func newSingleCoordinator(db *engine.DB, cfg Config, gate *shardCommitGate, coalesceWindow time.Duration) *Coordinator {
 	c := &Coordinator{
-		db:         db,
-		cfg:        cfg,
-		requests:   make(chan pendingRequest, cfg.QueueSize),
-		queueSlots: make(chan struct{}, cfg.QueueSize),
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
+		db:                     db,
+		cfg:                    cfg,
+		requests:               make(chan pendingRequest, cfg.QueueSize),
+		queueSlots:             make(chan struct{}, cfg.QueueSize),
+		stopCh:                 make(chan struct{}),
+		doneCh:                 make(chan struct{}),
+		commitGate:             gate,
+		inFlightCoalesceWindow: coalesceWindow,
 	}
 	c.commitFunc = func(batch *engine.Batch) error { return batch.Commit(true) }
 	goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskDatabaseCommitCoordinator, c.run)
@@ -757,6 +820,67 @@ func (c *Coordinator) collectAt(first pendingRequest, now time.Time) requestBatc
 	for {
 		select {
 		case <-timer.C:
+			return c.coalesceWhileSiblingInFlight(batch, now, window, timer, stopFlush)
+		case <-c.stopCh:
+			stopFlush()
+			batch.closed = true
+			return batch
+		default:
+		}
+		c.drainIncoming()
+		if req, ok := c.popPending(false); ok {
+			if c.wouldExceed(batch, req) {
+				stopFlush()
+				c.requeueFront(req)
+				return batch
+			}
+			req.enterBatch()
+			batch.requests = append(batch.requests, req)
+			if c.limitReached(batch) {
+				stopFlush()
+				return batch
+			}
+			continue
+		}
+		select {
+		case req := <-c.requests:
+			c.enqueuePending(req)
+		case <-timer.C:
+			return c.coalesceWhileSiblingInFlight(batch, now, window, timer, stopFlush)
+		case <-c.stopCh:
+			stopFlush()
+			batch.closed = true
+			return batch
+		}
+	}
+}
+
+func (c *Coordinator) coalesceWhileSiblingInFlight(
+	batch requestBatch,
+	collectStarted time.Time,
+	baseWindow time.Duration,
+	timer *time.Timer,
+	stopFlush func(),
+) requestBatch {
+	batch = c.collectQueuedSnapshot(batch)
+	if batch.closed || c.limitReached(batch) || c.commitGate == nil || c.inFlightCoalesceWindow <= baseWindow {
+		return batch
+	}
+	inFlightDone, active := c.commitGate.waitChan()
+	if !active {
+		return batch
+	}
+	remaining := c.inFlightCoalesceWindow - time.Since(collectStarted)
+	if remaining <= 0 {
+		return batch
+	}
+	timer.Reset(remaining)
+	for {
+		select {
+		case <-inFlightDone:
+			stopFlush()
+			return c.collectQueuedSnapshot(batch)
+		case <-timer.C:
 			return c.collectQueuedSnapshot(batch)
 		case <-c.stopCh:
 			stopFlush()
@@ -782,6 +906,9 @@ func (c *Coordinator) collectAt(first pendingRequest, now time.Time) requestBatc
 		select {
 		case req := <-c.requests:
 			c.enqueuePending(req)
+		case <-inFlightDone:
+			stopFlush()
+			return c.collectQueuedSnapshot(batch)
 		case <-timer.C:
 			return c.collectQueuedSnapshot(batch)
 		case <-c.stopCh:
@@ -904,7 +1031,18 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 	commitStarted := time.Now()
 	reqs.phaseStart(rpctrace.CommitPhaseDurable, commitStarted)
 	reqs.traceStage(rpctrace.StageCommitDurable, rpctrace.ResultOK)
-	if err := commitFunc(batch); err != nil {
+	gateEnded := false
+	c.commitGate.begin()
+	defer func() {
+		if !gateEnded {
+			c.commitGate.end()
+		}
+	}()
+	commitErr := commitFunc(batch)
+	gateEnded = true
+	c.commitGate.end()
+	if commitErr != nil {
+		err := commitErr
 		commitEnded := time.Now()
 		commitDuration := commitEnded.Sub(commitStarted)
 		reqs.phaseEnd(rpctrace.CommitPhaseDurable, commitEnded)

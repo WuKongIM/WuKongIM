@@ -909,13 +909,20 @@ func decodePresenceEndpointsByTargetsResultsWithGroupsInto(
 }
 
 const (
-	presenceDeviceInternSlots    = 4096
+	presenceDeviceInternSets     = 8192
+	presenceDeviceInternWays     = 4
 	presenceDeviceInternMaxBytes = 64
 )
 
-// presenceDeviceInternTable is a bounded, lock-free, direct-mapped cache of
-// immutable DeviceID strings decoded from presence endpoint lookup replies.
-var presenceDeviceInternTable [presenceDeviceInternSlots]atomic.Pointer[string]
+type presenceDeviceInternSet struct {
+	ways   [presenceDeviceInternWays]atomic.Pointer[string]
+	victim atomic.Uint32
+}
+
+// presenceDeviceInternTable is a bounded 32,768-slot 4-way set-associative
+// lock-free cache of immutable DeviceID strings decoded from presence endpoint
+// lookup replies.
+var presenceDeviceInternTable [presenceDeviceInternSets]presenceDeviceInternSet
 
 func internPresenceDeviceID(raw []byte) (string, bool) {
 	if len(raw) == 0 || len(raw) > presenceDeviceInternMaxBytes {
@@ -926,12 +933,30 @@ func internPresenceDeviceID(raw []byte) (string, bool) {
 		h ^= uint64(b)
 		h *= 1099511628211
 	}
-	slot := &presenceDeviceInternTable[h&(presenceDeviceInternSlots-1)]
-	if p := slot.Load(); p != nil && bytesEqualString(raw, *p) {
-		return *p, true
+	// Murmur3 64-bit finalizer avalanches sequential ASCII suffixes across sets.
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	set := &presenceDeviceInternTable[h&(presenceDeviceInternSets-1)]
+	emptyWay := -1
+	for i := 0; i < presenceDeviceInternWays; i++ {
+		p := set.ways[i].Load()
+		if p == nil {
+			if emptyWay < 0 {
+				emptyWay = i
+			}
+			continue
+		}
+		if bytesEqualString(raw, *p) {
+			return *p, true
+		}
 	}
 	s := string(raw)
-	slot.Store(&s)
+	way := emptyWay
+	if way < 0 {
+		way = int(set.victim.Add(1) & (presenceDeviceInternWays - 1))
+	}
+	set.ways[way].Store(&s)
 	return s, true
 }
 
