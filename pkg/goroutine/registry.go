@@ -50,10 +50,12 @@ type Registry struct {
 
 	// Immutable catalog indices precomputed in New() so Prometheus scrapes emit
 	// metrics directly without allocating Registry.Snapshot() structs/maps.
-	sortedTasks      []TaskID
-	totalPromMetrics int
-	poolTaskSlot     map[TaskID]int
-	poolTaskCount    int
+	sortedTasks       []TaskID
+	totalPromMetrics  int
+	totalPromCounters int
+	totalPromGauges   int
+	poolTaskSlot      map[TaskID]int
+	poolTaskCount     int
 }
 
 type taskState struct {
@@ -343,11 +345,17 @@ func New(opts ...Option) *Registry {
 	sortedTasks := make([]TaskID, 0, len(catalog))
 	poolTaskSlot := make(map[TaskID]int)
 	totalPromMetrics := 0
+	totalPromCounters := 0
+	totalPromGauges := 0
 	for id, spec := range catalog {
 		sortedTasks = append(sortedTasks, id)
 		totalPromMetrics += 3
+		totalPromCounters += 2
+		totalPromGauges += 1
 		if spec.Kind == TaskKindPool {
 			totalPromMetrics += 5
+			totalPromCounters += 1
+			totalPromGauges += 4
 		}
 		registry.tasks[id] = &taskState{
 			labels: pprof.Labels("module", string(spec.Module), "task", spec.Name),
@@ -368,6 +376,8 @@ func New(opts ...Option) *Registry {
 	}
 	registry.sortedTasks = sortedTasks
 	registry.totalPromMetrics = totalPromMetrics
+	registry.totalPromCounters = totalPromCounters
+	registry.totalPromGauges = totalPromGauges
 	registry.poolTaskSlot = poolTaskSlot
 	registry.poolTaskCount = len(poolTaskSlot)
 	for _, opt := range opts {
@@ -1121,30 +1131,39 @@ func (m goroutineConstMetric) Write(out *dto.Metric) error {
 	return nil
 }
 
-// goroutineFrozenMetric is one pointer-backed prometheus.Metric element inside
-// a single contiguous per-scrape slab so Collect avoids per-metric interface
-// boxing and Write avoids per-metric dto.Counter/dto.Gauge/float64 allocations.
-type goroutineFrozenMetric struct {
+// goroutineFrozenCounter and goroutineFrozenGauge are dedicated pointer-backed
+// prometheus.Metric elements inside contiguous per-scrape counter/gauge slabs so
+// Collect avoids per-metric interface boxing, Write avoids per-metric DTO/float64
+// allocations, and neither slab pays for the opposite DTO struct or valType tag.
+type goroutineFrozenCounter struct {
 	desc    *prometheus.Desc
 	labels  []*dto.LabelPair
-	valType prometheus.ValueType
 	value   float64
 	counter dto.Counter
-	gauge   dto.Gauge
 }
 
-func (m *goroutineFrozenMetric) Desc() *prometheus.Desc { return m.desc }
+func (m *goroutineFrozenCounter) Desc() *prometheus.Desc { return m.desc }
 
-func (m *goroutineFrozenMetric) Write(out *dto.Metric) error {
+func (m *goroutineFrozenCounter) Write(out *dto.Metric) error {
 	out.Label = m.labels
-	switch m.valType {
-	case prometheus.CounterValue:
-		m.counter.Value = &m.value
-		out.Counter = &m.counter
-	case prometheus.GaugeValue:
-		m.gauge.Value = &m.value
-		out.Gauge = &m.gauge
-	}
+	m.counter.Value = &m.value
+	out.Counter = &m.counter
+	return nil
+}
+
+type goroutineFrozenGauge struct {
+	desc   *prometheus.Desc
+	labels []*dto.LabelPair
+	value  float64
+	gauge  dto.Gauge
+}
+
+func (m *goroutineFrozenGauge) Desc() *prometheus.Desc { return m.desc }
+
+func (m *goroutineFrozenGauge) Write(out *dto.Metric) error {
+	out.Label = m.labels
+	m.gauge.Value = &m.value
+	out.Gauge = &m.gauge
 	return nil
 }
 
@@ -1199,17 +1218,27 @@ func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metr
 	}
 	r.snapshotPoolMetricsInto(poolStats)
 
-	slab := make([]goroutineFrozenMetric, r.totalPromMetrics)
-	idx := 0
-	emit := func(d *prometheus.Desc, labels []*dto.LabelPair, vt prometheus.ValueType, val float64) {
-		slab[idx] = goroutineFrozenMetric{
-			desc:    d,
-			labels:  labels,
-			valType: vt,
-			value:   val,
+	counters := make([]goroutineFrozenCounter, r.totalPromCounters)
+	gauges := make([]goroutineFrozenGauge, r.totalPromGauges)
+	cIdx := 0
+	gIdx := 0
+	emitCounter := func(d *prometheus.Desc, labels []*dto.LabelPair, val float64) {
+		counters[cIdx] = goroutineFrozenCounter{
+			desc:   d,
+			labels: labels,
+			value:  val,
 		}
-		ch <- &slab[idx]
-		idx++
+		ch <- &counters[cIdx]
+		cIdx++
+	}
+	emitGauge := func(d *prometheus.Desc, labels []*dto.LabelPair, val float64) {
+		gauges[gIdx] = goroutineFrozenGauge{
+			desc:   d,
+			labels: labels,
+			value:  val,
+		}
+		ch <- &gauges[gIdx]
+		gIdx++
 	}
 	for _, id := range r.sortedTasks {
 		spec := r.catalog[id]
@@ -1231,17 +1260,17 @@ func (r *Registry) collectWithDescriptors(ch chan<- prometheus.Metric, desc metr
 		if labels == nil {
 			labels = prometheus.MakeLabelPairs(desc.active, []string{string(spec.Module), spec.Name, string(spec.Kind)})
 		}
-		emit(desc.active, labels, prometheus.GaugeValue, float64(active))
-		emit(desc.started, labels, prometheus.CounterValue, float64(state.started.Load()))
-		emit(desc.panics, labels, prometheus.CounterValue, float64(state.panics.Load()))
+		emitGauge(desc.active, labels, float64(active))
+		emitCounter(desc.started, labels, float64(state.started.Load()))
+		emitCounter(desc.panics, labels, float64(state.panics.Load()))
 		if spec.Kind != TaskKindPool {
 			continue
 		}
-		emit(desc.poolBusy, labels, prometheus.GaugeValue, float64(pool.BusyTasks))
-		emit(desc.poolCapacity, labels, prometheus.GaugeValue, float64(pool.Capacity))
-		emit(desc.poolQueueCap, labels, prometheus.GaugeValue, float64(pool.QueueCapacity))
-		emit(desc.poolQueue, labels, prometheus.GaugeValue, float64(pool.QueueDepth))
-		emit(desc.poolRejected, labels, prometheus.CounterValue, float64(pool.RejectedTotal))
+		emitGauge(desc.poolBusy, labels, float64(pool.BusyTasks))
+		emitGauge(desc.poolCapacity, labels, float64(pool.Capacity))
+		emitGauge(desc.poolQueueCap, labels, float64(pool.QueueCapacity))
+		emitGauge(desc.poolQueue, labels, float64(pool.QueueDepth))
+		emitCounter(desc.poolRejected, labels, float64(pool.RejectedTotal))
 	}
 }
 

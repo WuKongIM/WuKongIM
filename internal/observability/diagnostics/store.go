@@ -42,9 +42,12 @@ type storedEvent struct {
 }
 
 // Store keeps recent diagnostics events in a bounded ring with bounded indexes.
+// Backing ring storage and the byID map allocate lazily on demand up to capacity
+// so idle or low-sample nodes avoid preallocating ~22.5 MiB per node at startup.
 type Store struct {
-	mu     sync.RWMutex
-	events []storedEvent
+	mu       sync.RWMutex
+	capacity int
+	events   []storedEvent
 	// byID references ring slots; the ring is the sole owner of stored Events.
 	// Lookup validates the event ID before using a possibly recycled slot.
 	byID     map[uint64]int
@@ -55,6 +58,8 @@ type Store struct {
 	now      func() time.Time
 	maxError int
 }
+
+const defaultInitialStoreRingCap = 64
 
 // NewStore creates a bounded node-local diagnostics store.
 func NewStore(opts StoreOptions) *Store {
@@ -74,8 +79,7 @@ func NewStore(opts StoreOptions) *Store {
 		opts.Now = time.Now
 	}
 	return &Store{
-		events:   make([]storedEvent, opts.Capacity),
-		byID:     make(map[uint64]int, opts.Capacity),
+		capacity: opts.Capacity,
 		index:    newIndexes(opts.MaxEventsPerKey, opts.MaxKeysPerIndex),
 		nodeID:   opts.NodeID,
 		now:      opts.Now,
@@ -111,20 +115,45 @@ func (s *Store) recordWithRPCReference(event Event, rpcRef sendtrace.RPCReferenc
 		hasRPCRef = false
 	}
 	s.mu.Lock()
-	if overwritten := s.events[s.nextSlot]; overwritten.id != 0 {
-		s.index.forgetRPC(overwritten.event.Stage, overwritten.id)
-		delete(s.byID, overwritten.id)
+	if s.byID == nil {
+		s.byID = make(map[uint64]int, minInt(defaultInitialStoreRingCap, s.capacity))
 	}
 	s.nextID++
 	id := s.nextID
-	s.events[s.nextSlot] = storedEvent{
+	entry := storedEvent{
 		id:        id,
 		event:     event,
 		rpcRef:    rpcRef,
 		hasRPCRef: hasRPCRef,
 	}
-	s.byID[id] = s.nextSlot
-	s.nextSlot = (s.nextSlot + 1) % len(s.events)
+	if len(s.events) < s.capacity {
+		slot := len(s.events)
+		if slot == cap(s.events) {
+			nextCap := cap(s.events) * 2
+			if nextCap < defaultInitialStoreRingCap {
+				nextCap = defaultInitialStoreRingCap
+			}
+			if nextCap > s.capacity {
+				nextCap = s.capacity
+			}
+			grown := make([]storedEvent, slot, nextCap)
+			copy(grown, s.events)
+			s.events = grown
+		}
+		s.events = append(s.events, entry)
+		s.byID[id] = slot
+		if len(s.events) == s.capacity {
+			s.nextSlot = 0
+		}
+	} else {
+		if overwritten := s.events[s.nextSlot]; overwritten.id != 0 {
+			s.index.forgetRPC(overwritten.event.Stage, overwritten.id)
+			delete(s.byID, overwritten.id)
+		}
+		s.events[s.nextSlot] = entry
+		s.byID[id] = s.nextSlot
+		s.nextSlot = (s.nextSlot + 1) % s.capacity
+	}
 	s.index.add(id, event, hasRPCRef)
 	s.mu.Unlock()
 }
@@ -136,10 +165,10 @@ func (s *Store) UsageRatio() float64 {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if len(s.events) == 0 {
+	if s.capacity <= 0 {
 		return 0
 	}
-	return float64(len(s.byID)) / float64(len(s.events))
+	return float64(len(s.byID)) / float64(s.capacity)
 }
 
 // Query returns a redacted, sorted snapshot of retained events matching q.

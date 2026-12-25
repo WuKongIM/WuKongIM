@@ -713,42 +713,71 @@ func (sc *sendPermCohortRunScratch) publishProgress(index int, fact PermissionMe
 	}
 }
 
+func newSendPermCohortRunScratch() *sendPermCohortRunScratch {
+	sc := &sendPermCohortRunScratch{
+		unique:    make([]PermissionMetadataRead, 0, 32),
+		indexes:   make(map[PermissionMetadataRead]int, 32),
+		destNodes: make([]cohortDestNode, 0, 32),
+		destHeads: make([]int32, 0, 32),
+		results:   make([][]PermissionMetadataReadResult, 0, 16),
+	}
+	sc.publishFn = sc.publishProgress
+	return sc
+}
+
 var sendPermCohortRunScratchPool = sync.Pool{
 	New: func() any {
-		sc := &sendPermCohortRunScratch{
-			unique:    make([]PermissionMetadataRead, 0, 32),
-			indexes:   make(map[PermissionMetadataRead]int, 32),
-			destNodes: make([]cohortDestNode, 0, 32),
-			destHeads: make([]int32, 0, 32),
-			results:   make([][]PermissionMetadataReadResult, 0, 16),
-		}
-		sc.publishFn = sc.publishProgress
-		return sc
+		return newSendPermCohortRunScratch()
 	},
 }
 
 func borrowSendPermCohortRunScratch(inputs, members int) *sendPermCohortRunScratch {
-	sc := sendPermCohortRunScratchPool.Get().(*sendPermCohortRunScratch)
+	return (*Store)(nil).borrowSendPermCohortRunScratch(inputs, members)
+}
+
+func releaseSendPermCohortRunScratch(sc *sendPermCohortRunScratch) {
+	(*Store)(nil).releaseSendPermCohortRunScratch(sc)
+}
+
+func (s *Store) borrowSendPermCohortRunScratch(inputs, members int) *sendPermCohortRunScratch {
+	var sc *sendPermCohortRunScratch
+	if s != nil {
+		s.permissionRouteScratchMu.Lock()
+		if n := len(s.permissionCohortRunScratchFree); n > 0 {
+			sc = s.permissionCohortRunScratchFree[n-1]
+			s.permissionCohortRunScratchFree[n-1] = nil
+			s.permissionCohortRunScratchFree = s.permissionCohortRunScratchFree[:n-1]
+		}
+		s.permissionRouteScratchMu.Unlock()
+	}
+	if sc == nil {
+		if s != nil {
+			sc = newSendPermCohortRunScratch()
+		} else {
+			sc = sendPermCohortRunScratchPool.Get().(*sendPermCohortRunScratch)
+		}
+	}
+	inputCap := sendPermPow2Cap(inputs, 32, sendPermScratchMaxCap)
 	if cap(sc.unique) < inputs {
-		sc.unique = make([]PermissionMetadataRead, 0, inputs)
+		sc.unique = make([]PermissionMetadataRead, 0, inputCap)
 	} else {
 		sc.unique = sc.unique[:0]
 	}
 	if sc.indexes == nil {
-		sc.indexes = make(map[PermissionMetadataRead]int, inputs)
+		sc.indexes = make(map[PermissionMetadataRead]int, inputCap)
 	}
 	if cap(sc.destNodes) < inputs {
-		sc.destNodes = make([]cohortDestNode, 0, inputs)
+		sc.destNodes = make([]cohortDestNode, 0, inputCap)
 	} else {
 		sc.destNodes = sc.destNodes[:0]
 	}
 	if cap(sc.destHeads) < inputs {
-		sc.destHeads = make([]int32, 0, inputs)
+		sc.destHeads = make([]int32, 0, inputCap)
 	} else {
 		sc.destHeads = sc.destHeads[:0]
 	}
 	if cap(sc.results) < members {
-		sc.results = make([][]PermissionMetadataReadResult, members)
+		sc.results = make([][]PermissionMetadataReadResult, members, sendPermPow2Cap(members, 16, sendPermissionCohortMaxCalls))
 	} else {
 		sc.results = sc.results[:members]
 		clear(sc.results)
@@ -756,7 +785,7 @@ func borrowSendPermCohortRunScratch(inputs, members int) *sendPermCohortRunScrat
 	return sc
 }
 
-func releaseSendPermCohortRunScratch(sc *sendPermCohortRunScratch) {
+func (s *Store) releaseSendPermCohortRunScratch(sc *sendPermCohortRunScratch) {
 	if sc == nil {
 		return
 	}
@@ -788,6 +817,14 @@ func releaseSendPermCohortRunScratch(sc *sendPermCohortRunScratch) {
 	} else {
 		clear(sc.results)
 		sc.results = sc.results[:0]
+	}
+	if s != nil {
+		s.permissionRouteScratchMu.Lock()
+		if !s.permissionRouteScratchClosed && len(s.permissionCohortRunScratchFree) < sendPermissionCohortMaxActive {
+			s.permissionCohortRunScratchFree = append(s.permissionCohortRunScratchFree, sc)
+		}
+		s.permissionRouteScratchMu.Unlock()
+		return
 	}
 	sendPermCohortRunScratchPool.Put(sc)
 }
@@ -1658,7 +1695,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 		return
 	}
 
-	sc := borrowSendPermCohortRunScratch(c.inputs, len(members))
+	sc := s.borrowSendPermCohortRunScratch(c.inputs, len(members))
 	unique = sc.unique
 	indexes := sc.indexes
 	// Store reverse links as a flat intrusive singly-linked list indexed by
@@ -1712,7 +1749,7 @@ func (s *Store) runSendPermissionCohort(c *sendPermissionCohort) {
 	// Early publication does not refund shared physical ownership. Drop all
 	// borrowed DTO/consumer references after the reader joins, before refunds.
 	unique, indexes, destNodes, destHeads, results = nil, nil, nil, nil, nil
-	releaseSendPermCohortRunScratch(sc)
+	s.releaseSendPermCohortRunScratch(sc)
 	s.permissionCohortMu.Lock()
 	for _, m := range members {
 		m.retired = true
@@ -1822,5 +1859,7 @@ func (s *Store) CloseSendPermissionReads() {
 	s.permissionRouteScratchClosed = true
 	clear(s.permissionRouteScratchFree)
 	s.permissionRouteScratchFree = nil
+	clear(s.permissionCohortRunScratchFree)
+	s.permissionCohortRunScratchFree = nil
 	s.permissionRouteScratchMu.Unlock()
 }

@@ -2,12 +2,85 @@ package workqueue
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 )
+
+const (
+	defaultBoundedWorkerRingInitCap  = 16
+	boundedWorkerRingShrinkThreshold = 256
+)
+
+type boundedWorkerRing[T any] struct {
+	buf     []T
+	head    int
+	count   int
+	limit   int
+	initCap int
+}
+
+func newBoundedWorkerRing[T any](limit int) boundedWorkerRing[T] {
+	if limit <= 0 {
+		limit = 1
+	}
+	initCap := defaultBoundedWorkerRingInitCap
+	if initCap > limit {
+		initCap = limit
+	}
+	return boundedWorkerRing[T]{limit: limit, initCap: initCap}
+}
+
+func (r *boundedWorkerRing[T]) push(item T) bool {
+	if r.count >= r.limit {
+		return false
+	}
+	if r.count == len(r.buf) {
+		nextCap := len(r.buf) * 2
+		if nextCap < r.initCap {
+			nextCap = r.initCap
+		}
+		if nextCap > r.limit {
+			nextCap = r.limit
+		}
+		grown := make([]T, nextCap)
+		if r.count > 0 {
+			firstLen := min(r.count, len(r.buf)-r.head)
+			copy(grown, r.buf[r.head:r.head+firstLen])
+			if firstLen < r.count {
+				copy(grown[firstLen:], r.buf[:r.count-firstLen])
+			}
+		}
+		r.buf = grown
+		r.head = 0
+	}
+	tail := (r.head + r.count) % len(r.buf)
+	r.buf[tail] = item
+	r.count++
+	return true
+}
+
+func (r *boundedWorkerRing[T]) pop() (T, bool) {
+	var zero T
+	if r.count == 0 {
+		return zero, false
+	}
+	item := r.buf[r.head]
+	r.buf[r.head] = zero
+	r.head++
+	if r.head == len(r.buf) {
+		r.head = 0
+	}
+	r.count--
+	if r.count == 0 {
+		r.head = 0
+		if len(r.buf) > boundedWorkerRingShrinkThreshold {
+			r.buf = nil
+		}
+	}
+	return item, true
+}
 
 // BoundedWorkerQueueHandler processes one item admitted by a BoundedWorkerQueue.
 type BoundedWorkerQueueHandler[T any] func(context.Context, T) error
@@ -20,25 +93,29 @@ type BoundedWorkerQueueConfig struct {
 	Goroutines *goruntimeregistry.Registry
 	// Task is the fixed module/task owner of this queue and its workers.
 	Task goruntimeregistry.TaskID
-	// Workers is the number of direct worker goroutines.
+	// Workers is the maximum number of concurrent direct worker goroutines.
 	Workers int
 	// QueueSize bounds accepted work that has not entered a worker.
 	QueueSize int
 }
 
-// BoundedWorkerQueue admits work into a bounded queue and executes it on direct goroutines.
+// BoundedWorkerQueue admits work into a lazy bounded ring and executes it on
+// on-demand direct worker goroutines up to cfg.Workers.
 type BoundedWorkerQueue[T any] struct {
 	cfg     BoundedWorkerQueueConfig
 	handler BoundedWorkerQueueHandler[T]
 
-	queue chan T
-	slots chan struct{}
-	stop  chan struct{}
+	stop chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu sync.Mutex
+	mu          sync.Mutex
+	workCond    *sync.Cond
+	ring        boundedWorkerRing[T]
+	spaceWait   chan struct{}
+	liveWorkers int
+	idleWorkers int
 	// closed gates admission and is protected by mu.
 	closed bool
 
@@ -46,12 +123,14 @@ type BoundedWorkerQueue[T any] struct {
 	closeErr  error
 	workerWG  sync.WaitGroup
 
+	queued         atomic.Int64
 	running        atomic.Int64
 	rejected       atomic.Int64
 	unregisterPool func()
 }
 
-// NewBoundedWorkerQueue starts a bounded direct worker queue.
+// NewBoundedWorkerQueue starts a bounded direct worker queue whose backing ring
+// and worker goroutines scale lazily on demand up to configured limits.
 func NewBoundedWorkerQueue[T any](cfg BoundedWorkerQueueConfig, handler BoundedWorkerQueueHandler[T]) (*BoundedWorkerQueue[T], error) {
 	if cfg.Workers <= 0 || cfg.QueueSize <= 0 || handler == nil {
 		return nil, ErrInvalidConfig
@@ -61,25 +140,18 @@ func NewBoundedWorkerQueue[T any](cfg BoundedWorkerQueueConfig, handler BoundedW
 	q := &BoundedWorkerQueue[T]{
 		cfg:     cfg,
 		handler: handler,
-		queue:   make(chan T, cfg.QueueSize),
-		slots:   make(chan struct{}, cfg.QueueSize),
+		ring:    newBoundedWorkerRing[T](cfg.QueueSize),
 		stop:    make(chan struct{}),
 		ctx:     ctx,
 		cancel:  cancel,
 	}
-	for i := 0; i < cfg.QueueSize; i++ {
-		q.slots <- struct{}{}
-	}
+	q.workCond = sync.NewCond(&q.mu)
 	unregister, err := cfg.Goroutines.RegisterPool(cfg.Task, q.poolStats)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
 	q.unregisterPool = unregister
-	q.workerWG.Add(cfg.Workers)
-	goruntimeregistry.SafeGoN(cfg.Goroutines, cfg.Task, cfg.Workers, func(int) {
-		q.runWorker()
-	})
 	return q, nil
 }
 
@@ -110,47 +182,33 @@ func (q *BoundedWorkerQueue[T]) submit(ctx context.Context, item T, wait bool) e
 			q.mu.Unlock()
 			return ErrClosed
 		}
-		select {
-		case <-q.slots:
-			if err := q.enqueueWithSlotLocked(item); err != nil {
-				q.mu.Unlock()
-				q.releaseSlot()
-				if errors.Is(err, ErrClosed) {
-					return err
-				}
-				continue
+		if err := q.enqueueWithSlotLocked(item); err == nil {
+			spawn := false
+			if q.ring.count > q.idleWorkers && q.liveWorkers < q.cfg.Workers && q.handler != nil {
+				q.liveWorkers++
+				q.workerWG.Add(1)
+				spawn = true
+			} else if q.workCond != nil {
+				q.workCond.Signal()
 			}
 			q.mu.Unlock()
+			if spawn {
+				goroutines, task := normalizeOwnership(q.cfg.Goroutines, q.cfg.Task)
+				goruntimeregistry.SafeGo(goroutines, task, q.runWorker)
+			}
 			return nil
-		default:
 		}
 		if !wait {
 			q.mu.Unlock()
 			q.rejected.Add(1)
 			return ErrFull
 		}
-		slots := q.slots
+		waitCh := q.spaceWaitLocked()
 		stop := q.stop
 		q.mu.Unlock()
 
 		select {
-		case <-slots:
-			q.mu.Lock()
-			if q.closed {
-				q.mu.Unlock()
-				q.releaseSlot()
-				return ErrClosed
-			}
-			if err := q.enqueueWithSlotLocked(item); err != nil {
-				q.mu.Unlock()
-				q.releaseSlot()
-				if errors.Is(err, ErrClosed) {
-					return err
-				}
-				continue
-			}
-			q.mu.Unlock()
-			return nil
+		case <-waitCh:
 		case <-stop:
 			return ErrClosed
 		case <-ctx.Done():
@@ -159,17 +217,28 @@ func (q *BoundedWorkerQueue[T]) submit(ctx context.Context, item T, wait bool) e
 	}
 }
 
-// enqueueWithSlotLocked writes an item after the caller has acquired one free slot.
-// The caller must hold q.mu so Close cannot close admission between validation and enqueue.
 func (q *BoundedWorkerQueue[T]) enqueueWithSlotLocked(item T) error {
 	if q.closed {
 		return ErrClosed
 	}
-	select {
-	case q.queue <- item:
-		return nil
-	default:
+	if !q.ring.push(item) {
 		return ErrFull
+	}
+	q.queued.Add(1)
+	return nil
+}
+
+func (q *BoundedWorkerQueue[T]) spaceWaitLocked() <-chan struct{} {
+	if q.spaceWait == nil {
+		q.spaceWait = make(chan struct{})
+	}
+	return q.spaceWait
+}
+
+func (q *BoundedWorkerQueue[T]) notifySpaceLocked() {
+	if q.spaceWait != nil {
+		close(q.spaceWait)
+		q.spaceWait = nil
 	}
 }
 
@@ -185,7 +254,21 @@ func (q *BoundedWorkerQueue[T]) Close(ctx context.Context) error {
 		q.mu.Lock()
 		q.closed = true
 		close(q.stop)
+		q.notifySpaceLocked()
+		if q.workCond != nil {
+			q.workCond.Broadcast()
+		}
+		noWorkers := q.liveWorkers == 0 && q.ring.count == 0
 		q.mu.Unlock()
+
+		if noWorkers {
+			q.workerWG.Wait()
+			if q.unregisterPool != nil {
+				q.unregisterPool()
+			}
+			q.cancel()
+			return
+		}
 
 		done := make(chan struct{})
 		goruntimeregistry.SafeGo(q.cfg.Goroutines, q.cfg.Task, func() {
@@ -225,7 +308,7 @@ func (q *BoundedWorkerQueue[T]) QueueDepth() int {
 	if q == nil {
 		return 0
 	}
-	return len(q.queue)
+	return int(q.queued.Load())
 }
 
 // Workers returns the configured worker count.
@@ -256,28 +339,42 @@ func (q *BoundedWorkerQueue[T]) Closed() bool {
 }
 
 func (q *BoundedWorkerQueue[T]) runWorker() {
-	defer q.workerWG.Done()
+	normalExit := false
+	defer func() {
+		if !normalExit {
+			respawn := false
+			q.mu.Lock()
+			q.liveWorkers--
+			if q.ring.count > q.idleWorkers && q.liveWorkers < q.cfg.Workers {
+				q.liveWorkers++
+				q.workerWG.Add(1)
+				respawn = true
+			}
+			q.mu.Unlock()
+			if respawn {
+				goruntimeregistry.SafeGo(q.cfg.Goroutines, q.cfg.Task, q.runWorker)
+			}
+		}
+		q.workerWG.Done()
+	}()
 	for {
-		select {
-		case item := <-q.queue:
-			q.releaseSlot()
-			q.runItem(item)
-		case <-q.stop:
-			q.drain()
+		q.mu.Lock()
+		for q.ring.count == 0 && !q.closed {
+			q.idleWorkers++
+			q.workCond.Wait()
+			q.idleWorkers--
+		}
+		item, ok := q.ring.pop()
+		if !ok {
+			q.liveWorkers--
+			normalExit = true
+			q.mu.Unlock()
 			return
 		}
-	}
-}
-
-func (q *BoundedWorkerQueue[T]) drain() {
-	for {
-		select {
-		case item := <-q.queue:
-			q.releaseSlot()
-			q.runItem(item)
-		default:
-			return
-		}
+		q.queued.Add(-1)
+		q.notifySpaceLocked()
+		q.mu.Unlock()
+		q.runItem(item)
 	}
 }
 
@@ -285,11 +382,4 @@ func (q *BoundedWorkerQueue[T]) runItem(item T) {
 	q.running.Add(1)
 	defer q.running.Add(-1)
 	_ = q.handler(q.ctx, item)
-}
-
-func (q *BoundedWorkerQueue[T]) releaseSlot() {
-	select {
-	case q.slots <- struct{}{}:
-	default:
-	}
 }

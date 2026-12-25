@@ -563,7 +563,7 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		// and discard the returned slice; borrow scratch storage to avoid a
 		// duplicate per-cohort result slice allocation.
 		if cap(sc.results) < len(reads) {
-			sc.results = make([]PermissionMetadataReadResult, len(reads))
+			sc.results = make([]PermissionMetadataReadResult, len(reads), sendPermPow2Cap(len(reads), 16, sendPermScratchMaxCap))
 		} else {
 			sc.results = sc.results[:len(reads)]
 			clear(sc.results)
@@ -578,7 +578,7 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 	var published []bool
 	if completed != nil {
 		if cap(sc.published) < len(reads) {
-			sc.published = make([]bool, len(reads))
+			sc.published = make([]bool, len(reads), sendPermPow2Cap(len(reads), 16, sendPermScratchMaxCap))
 		} else {
 			sc.published = sc.published[:len(reads)]
 			clear(sc.published)
@@ -601,13 +601,13 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		return permissionMetadataErrorResults(out, ErrReadStaleRoute)
 	}
 	if cap(sc.keys) < len(reads) {
-		sc.keys = make([]string, len(reads))
+		sc.keys = make([]string, len(reads), sendPermPow2Cap(len(reads), 16, sendPermScratchMaxCap))
 	} else {
 		sc.keys = sc.keys[:len(reads)]
 	}
 	keys := sc.keys
 	if cap(sc.pending) < len(reads) {
-		sc.pending = make([]int, 0, len(reads))
+		sc.pending = make([]int, 0, sendPermPow2Cap(len(reads), 16, sendPermScratchMaxCap))
 	} else {
 		sc.pending = sc.pending[:0]
 	}
@@ -636,7 +636,7 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 			subset = keys
 		} else {
 			if cap(sc.subset) < len(pending) {
-				sc.subset = make([]string, len(pending))
+				sc.subset = make([]string, len(pending), sendPermPow2Cap(len(pending), 16, sendPermScratchMaxCap))
 			} else {
 				sc.subset = sc.subset[:len(pending)]
 			}
@@ -657,7 +657,7 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		if cap(sc.routed) >= len(pending) {
 			routed = sc.routed[:0]
 		} else {
-			routed = make([]routedSendPermissionRead, 0, len(pending))
+			routed = make([]routedSendPermissionRead, 0, sendPermPow2Cap(len(pending), 16, sendPermScratchMaxCap))
 		}
 		for j, i := range pending {
 			r := routes[j]
@@ -691,7 +691,7 @@ func (s *Store) readSendPermissionMetadataProgressInto(ctx context.Context, read
 		if cap(sc.readsSlab) >= len(routed) {
 			readsSlab = sc.readsSlab[:0]
 		} else {
-			readsSlab = make([]sendPermissionRead, 0, len(routed))
+			readsSlab = make([]sendPermissionRead, 0, sendPermPow2Cap(len(routed), 16, sendPermScratchMaxCap))
 		}
 		groupsSlab := sc.groupsSlab[:0]
 		var (
@@ -1427,7 +1427,7 @@ func (s *Store) serveAdmittedSendPermissionsBatchedInto(
 	}
 	allKeys := sc.allKeys[:0]
 	if cap(sc.groupKeyStarts) < len(q.Groups) {
-		sc.groupKeyStarts = make([]int, len(q.Groups))
+		sc.groupKeyStarts = make([]int, len(q.Groups), sendPermPow2Cap(len(q.Groups), 8, sendPermScratchMaxCap))
 	} else {
 		sc.groupKeyStarts = sc.groupKeyStarts[:len(q.Groups)]
 	}
@@ -1481,7 +1481,7 @@ func (s *Store) serveAdmittedSendPermissionsBatchedInto(
 	}
 
 	if cap(sc.slots) < len(eligible) {
-		sc.slots = make([]multiraft.SlotID, len(eligible))
+		sc.slots = make([]multiraft.SlotID, len(eligible), sendPermPow2Cap(len(eligible), 8, sendPermScratchMaxCap))
 	} else {
 		sc.slots = sc.slots[:len(eligible)]
 	}

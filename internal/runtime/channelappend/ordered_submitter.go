@@ -74,17 +74,22 @@ type OrderedSubmitter struct {
 	freeLanes    []*orderedSubmitLane
 	// head and tail contain dependency-ready jobs, never a scan of blocked work.
 	head, tail *orderedSubmitJob
+	// readyJobs counts jobs currently linked in the head..tail ready queue.
+	readyJobs int
 	// records and payloadBytes include queued, executing and callback-owned inputs.
 	records, payloadBytes int
 	// queuedRecords and busyTasks keep waiting records distinct from executing batches.
 	queuedRecords, busyTasks int
 	closed                   bool
+	closedDone               bool
 	// paused fences maintenance admission without terminating the worker generation.
 	paused bool
 	// idle is lazily allocated by Pause when records > 0 and closed when records drains to 0.
 	idle chan struct{}
-	// workers counts live owners; the last one retires pressure before closing done.
+	// workers counts live spawned owners (0..opts.Workers); idleWorkers counts
+	// live owners currently parked in ready.Wait().
 	workers        int
+	idleWorkers    int
 	done           chan struct{}
 	rejected       atomic.Int64
 	unregisterPool func()
@@ -118,8 +123,9 @@ type orderedSubmitJob struct {
 	next    *orderedSubmitJob
 }
 
-// NewOrderedSubmitter starts a fixed number of node-owned workers. It does not
-// construct routing, storage or product policy implementations.
+// NewOrderedSubmitter creates a bounded node-owned ordered submitter whose
+// worker goroutines scale on demand up to opts.Workers. It does not construct
+// routing, storage or product policy implementations.
 func NewOrderedSubmitter(opts OrderedSubmitterOptions, sender BatchSender) (*OrderedSubmitter, error) {
 	if sender == nil || opts.Workers <= 0 || opts.Capacity <= 0 || opts.PayloadCapacity <= 0 || opts.Workers > opts.Capacity || opts.BatchMaxRecords < 0 || opts.BatchMaxBytes < 0 {
 		return nil, errors.New("channelappend: invalid ordered submitter configuration")
@@ -127,16 +133,13 @@ func NewOrderedSubmitter(opts OrderedSubmitterOptions, sender BatchSender) (*Ord
 	if opts.SameChannelMaxRecords < 0 || opts.SameChannelMaxBytes < 0 || (opts.SameChannelMaxRecords == 0) != (opts.SameChannelMaxBytes == 0) {
 		return nil, errors.New("channelappend: invalid same-channel cohort targets")
 	}
-	s := &OrderedSubmitter{sender: sender, opts: opts, channels: runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix}, lanes: make(map[ChannelID]*orderedSubmitLane), workers: opts.Workers, done: make(chan struct{})}
+	s := &OrderedSubmitter{sender: sender, opts: opts, channels: runtimechannelid.CommandCodec{Suffix: opts.CommandChannelSuffix}, lanes: make(map[ChannelID]*orderedSubmitLane), done: make(chan struct{})}
 	s.ready = sync.NewCond(&s.mu)
 	unregister, err := opts.Goroutines.RegisterPool(goruntimeregistry.TaskChannelAppendWorkerPool, s.poolStats)
 	if err != nil {
 		return nil, err
 	}
 	s.unregisterPool = unregister
-	for range opts.Workers {
-		goruntimeregistry.SafeGo(opts.Goroutines, goruntimeregistry.TaskChannelAppendWorkerPool, s.run)
-	}
 	return s, nil
 }
 
@@ -350,6 +353,24 @@ func (s *OrderedSubmitter) acquireLaneLocked() *orderedSubmitLane {
 	return &orderedSubmitLane{}
 }
 
+func (s *OrderedSubmitter) tryFinalizeCloseLocked() func() {
+	if !s.closed || s.records != 0 || s.workers != 0 || s.closedDone {
+		return nil
+	}
+	s.closedDone = true
+	s.freeJobs = nil
+	s.freeJobCount = 0
+	s.freeLanes = nil
+	unreg := s.unregisterPool
+	s.unregisterPool = nil
+	return func() {
+		if unreg != nil {
+			unreg()
+		}
+		close(s.done)
+	}
+}
+
 // Close fences new admission and joins every accepted execution and callback.
 // A caller timeout never cancels accepted work; later callers join the same drain.
 // It does not replace the append Group's drain for writes that outlive a caller result.
@@ -363,7 +384,11 @@ func (s *OrderedSubmitter) Close(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	s.ready.Broadcast()
+	finalize := s.tryFinalizeCloseLocked()
 	s.mu.Unlock()
+	if finalize != nil {
+		finalize()
+	}
 	select {
 	case <-s.done:
 		return nil
@@ -372,7 +397,9 @@ func (s *OrderedSubmitter) Close(ctx context.Context) error {
 	}
 }
 
-// enqueueReady requires mu and schedules only the dependency-ready edge.
+// enqueueReady requires mu and schedules only the dependency-ready edge,
+// spawning a new worker up to opts.Workers whenever ready work exceeds idle
+// parked workers.
 func (s *OrderedSubmitter) enqueueReady(job *orderedSubmitJob) {
 	if s.tail == nil {
 		s.head = job
@@ -380,6 +407,12 @@ func (s *OrderedSubmitter) enqueueReady(job *orderedSubmitJob) {
 		s.tail.next = job
 	}
 	s.tail = job
+	s.readyJobs++
+	if s.readyJobs > s.idleWorkers && s.workers < s.opts.Workers {
+		s.workers++
+		goruntimeregistry.SafeGo(s.opts.Goroutines, goruntimeregistry.TaskChannelAppendWorkerPool, s.run)
+		return
+	}
 	s.ready.Signal()
 }
 
@@ -387,19 +420,21 @@ func (s *OrderedSubmitter) run() {
 	for {
 		s.mu.Lock()
 		for s.head == nil && !(s.closed && s.records == 0) {
+			s.idleWorkers++
 			s.ready.Wait()
+			s.idleWorkers--
 		}
 		if s.head == nil {
 			s.workers--
-			last := s.workers == 0
+			finalize := s.tryFinalizeCloseLocked()
 			s.mu.Unlock()
-			if last {
-				s.unregisterPool()
-				close(s.done)
+			if finalize != nil {
+				finalize()
 			}
 			return
 		}
 		first, last := s.head, s.head
+		poppedReady := 1
 		records, payloadBytes := len(first.items), first.payloadBytes
 		nextReady := first.next
 		// Seal only an already-admitted same-Channel prefix. Its members keep
@@ -427,6 +462,7 @@ func (s *OrderedSubmitter) run() {
 				records += len(next.items)
 				payloadBytes += next.payloadBytes
 				last = next
+				poppedReady++
 			}
 			nextReady = last.next
 		}
@@ -435,6 +471,7 @@ func (s *OrderedSubmitter) run() {
 		if s.head == nil {
 			s.tail = nil
 		}
+		s.readyJobs -= poppedReady
 		s.queuedRecords -= records
 		s.busyTasks++
 		selectedAt := time.Now()
