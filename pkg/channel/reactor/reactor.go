@@ -17,6 +17,7 @@ import (
 
 const (
 	defaultReactorDrain              = 128
+	defaultReactorInitialDrain       = 8
 	defaultAppendCancelSweepInterval = 5 * time.Millisecond
 
 	// defaultFollowerRecoveryProbeInterval keeps lost PullHint recovery within the gateway send timeout budget.
@@ -325,7 +326,7 @@ func NewReactor(cfg ReactorConfig) *Reactor {
 		storeCloses = newStoreCloseTracker()
 		ownsStoreCloses = true
 	}
-	r := &Reactor{cfg: cfg, mailbox: NewMailbox(MailboxConfig{HighSize: cfg.MailboxSize, NormalSize: cfg.MailboxSize, LowSize: cfg.MailboxSize}), drainBuf: make([]Event, 0, defaultReactorDrain), channels: make(map[ch.ChannelKey]*runtimeChannel), stop: make(chan struct{}), done: make(chan struct{}), appendAdmissionGuard: cfg.AppendAdmissionGuard, storeCloses: storeCloses, ownsStoreCloses: ownsStoreCloses}
+	r := &Reactor{cfg: cfg, mailbox: NewMailbox(MailboxConfig{HighSize: cfg.MailboxSize, NormalSize: cfg.MailboxSize, LowSize: cfg.MailboxSize}), drainBuf: make([]Event, 0, defaultReactorInitialDrain), channels: make(map[ch.ChannelKey]*runtimeChannel), stop: make(chan struct{}), done: make(chan struct{}), appendAdmissionGuard: cfg.AppendAdmissionGuard, storeCloses: storeCloses, ownsStoreCloses: ownsStoreCloses}
 	r.observeAllMailboxCapacities()
 	return r
 }

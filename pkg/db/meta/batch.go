@@ -88,20 +88,24 @@ const (
 	maxPooledMetaBatchRecoveryProof = 4 << 10
 )
 
-// metaBatchBufs holds reusable grown slice backing buffers for MetaDB Batches.
-// Only the slice backing arrays are pooled (never *Batch itself), and Close
-// zeroes retained pointer-bearing slices in O(len) and drops oversized buffers.
+// metaBatchBufs holds reusable grown slice backing buffers, inline rare-op
+// arrays, and commitState scratch for MetaDB Batches. Only metaBatchBufs is
+// pooled (never *Batch itself), and Close zeroes all retained references and
+// drops oversized buffers before returning bufs to the freelist.
 type metaBatchBufs struct {
-	ops                 []metaBatchOp
-	ensurePersonTaskOps []batchEnsurePersonTaskOp
-	ensureMembershipOps []batchEnsureMembershipOp
-	hashSlots           []HashSlot
-	lockedSlots         []HashSlot
-	recoveryProofBuf    []byte
-	valueSlab           []byte
-	keyScratch1         []byte
-	keyScratch2         []byte
-	indexKeyScratch     []byte
+	ops                     []metaBatchOp
+	inlineEnsurePersonTasks [2]batchEnsurePersonTaskOp
+	ensurePersonTaskOps     []batchEnsurePersonTaskOp
+	inlineEnsureMemberships [2]batchEnsureMembershipOp
+	ensureMembershipOps     []batchEnsureMembershipOp
+	hashSlots               []HashSlot
+	lockedSlots             []HashSlot
+	recoveryProofBuf        []byte
+	valueSlab               []byte
+	keyScratch1             []byte
+	keyScratch2             []byte
+	indexKeyScratch         []byte
+	commitState             batchCommitState
 }
 
 func (db *MetaDB) borrowBatchBufs() *metaBatchBufs {
@@ -137,34 +141,32 @@ func (db *MetaDB) releaseBatchBufs(bufs *metaBatchBufs) {
 
 // Batch stages metadata mutations across one or more hash slots.
 type Batch struct {
-	db                      *MetaDB
-	pooledBufs              *metaBatchBufs
-	inlineOps               [4]metaBatchOp
-	ops                     []metaBatchOp
-	inlineSlotApplied       [1]batchSlotAppliedOp
-	slotAppliedOps          []batchSlotAppliedOp
-	inlineRecovery          [1]batchRecoveryCheckpointOp
-	recoveryOps             []batchRecoveryCheckpointOp
-	recoveryProofBuf        []byte
-	inlineEnsurePersonTasks [2]batchEnsurePersonTaskOp
-	ensurePersonTaskOps     []batchEnsurePersonTaskOp
-	inlineEnsureMemberships [2]batchEnsureMembershipOp
-	ensureMembershipOps     []batchEnsureMembershipOp
-	inlineHashSlots         [2]HashSlot
-	hashSlots               []HashSlot
-	hashSlotSeen            map[HashSlot]struct{}
-	inlineDirtySlots        [4]batchDirtySlot
-	dirtySlotLen            int
-	dirtySlotOverflow       map[HashSlot]slotDirtyMask
-	channelOverlay          map[string]Channel
-	migrationActive         map[string]struct{}
-	messageEventStates      map[string]MessageEventState
-	messageEventCursors     map[string]MessageEventCursor
-	messageEventApplied     map[string]MessageEventApplied
-	closed                  bool
-	inlineLocked            [2]HashSlot
-	lockedSlots             []HashSlot
-	commitState             batchCommitState
+	db                  *MetaDB
+	pooledBufs          *metaBatchBufs
+	inlineOps           [4]metaBatchOp
+	ops                 []metaBatchOp
+	inlineSlotApplied   [1]batchSlotAppliedOp
+	slotAppliedOps      []batchSlotAppliedOp
+	inlineRecovery      [1]batchRecoveryCheckpointOp
+	recoveryOps         []batchRecoveryCheckpointOp
+	recoveryProofBuf    []byte
+	ensurePersonTaskOps []batchEnsurePersonTaskOp
+	ensureMembershipOps []batchEnsureMembershipOp
+	inlineHashSlots     [2]HashSlot
+	hashSlots           []HashSlot
+	hashSlotSeen        map[HashSlot]struct{}
+	inlineDirtySlots    [4]batchDirtySlot
+	dirtySlotLen        int
+	dirtySlotOverflow   map[HashSlot]slotDirtyMask
+	channelOverlay      map[string]Channel
+	migrationActive     map[string]struct{}
+	messageEventStates  map[string]MessageEventState
+	messageEventCursors map[string]MessageEventCursor
+	messageEventApplied map[string]MessageEventApplied
+	closed              bool
+	inlineLocked        [2]HashSlot
+	lockedSlots         []HashSlot
+	commitState         *batchCommitState
 	// lastSubscriberReadOp1 is the 1-based index of the final staged operation
 	// that reads batchCommitState.subscriberRows (0 when no operation does).
 	lastSubscriberReadOp1 int
@@ -234,6 +236,7 @@ func (db *MetaDB) NewBatch() *Batch {
 	bufs := db.borrowBatchBufs()
 	b := &Batch{db: db, pooledBufs: bufs}
 	if bufs != nil {
+		b.commitState = &bufs.commitState
 		if bufs.ops != nil {
 			b.ops = bufs.ops[:0]
 		}
@@ -253,6 +256,17 @@ func (db *MetaDB) NewBatch() *Batch {
 	return b
 }
 
+func (b *Batch) ensureCommitState() *batchCommitState {
+	if b.commitState == nil {
+		if b.pooledBufs != nil {
+			b.commitState = &b.pooledBufs.commitState
+		} else {
+			b.commitState = &batchCommitState{}
+		}
+	}
+	return b.commitState
+}
+
 // Close marks the batch unusable and releases staged operations.
 func (b *Batch) Close() error {
 	if b == nil {
@@ -267,18 +281,20 @@ func (b *Batch) Close() error {
 		} else {
 			bufs.ops = nil
 		}
-		if cap(b.ensurePersonTaskOps) > len(b.inlineEnsurePersonTasks) && cap(b.ensurePersonTaskOps) <= maxPooledMetaBatchOps {
+		if cap(b.ensurePersonTaskOps) > len(bufs.inlineEnsurePersonTasks) && cap(b.ensurePersonTaskOps) <= maxPooledMetaBatchOps {
 			clear(b.ensurePersonTaskOps)
 			bufs.ensurePersonTaskOps = b.ensurePersonTaskOps[:0]
 		} else {
 			bufs.ensurePersonTaskOps = nil
 		}
-		if cap(b.ensureMembershipOps) > len(b.inlineEnsureMemberships) && cap(b.ensureMembershipOps) <= maxPooledMetaBatchOps {
+		bufs.inlineEnsurePersonTasks = [2]batchEnsurePersonTaskOp{}
+		if cap(b.ensureMembershipOps) > len(bufs.inlineEnsureMemberships) && cap(b.ensureMembershipOps) <= maxPooledMetaBatchOps {
 			clear(b.ensureMembershipOps)
 			bufs.ensureMembershipOps = b.ensureMembershipOps[:0]
 		} else {
 			bufs.ensureMembershipOps = nil
 		}
+		bufs.inlineEnsureMemberships = [2]batchEnsureMembershipOp{}
 		if cap(b.hashSlots) > len(b.inlineHashSlots) && cap(b.hashSlots) <= maxPooledMetaBatchOps {
 			bufs.hashSlots = b.hashSlots[:0]
 		} else {
@@ -296,34 +312,37 @@ func (b *Batch) Close() error {
 				bufs.recoveryProofBuf = nil
 			}
 		}
-		if cap(b.commitState.valueSlab) > 0 {
-			if cap(b.commitState.valueSlab) <= maxPooledMetaBatchValueSlab {
-				bufs.valueSlab = b.commitState.valueSlab[:0]
-			} else {
-				bufs.valueSlab = nil
+		if state := b.commitState; state != nil {
+			if cap(state.valueSlab) > 0 {
+				if cap(state.valueSlab) <= maxPooledMetaBatchValueSlab {
+					bufs.valueSlab = state.valueSlab[:0]
+				} else {
+					bufs.valueSlab = nil
+				}
+			}
+			if cap(state.keyScratch1) > 0 {
+				if cap(state.keyScratch1) <= maxPooledMetaBatchKeyBytes {
+					bufs.keyScratch1 = state.keyScratch1[:0]
+				} else {
+					bufs.keyScratch1 = nil
+				}
+			}
+			if cap(state.keyScratch2) > 0 {
+				if cap(state.keyScratch2) <= maxPooledMetaBatchKeyBytes {
+					bufs.keyScratch2 = state.keyScratch2[:0]
+				} else {
+					bufs.keyScratch2 = nil
+				}
+			}
+			if cap(state.indexKeyScratch) > 0 {
+				if cap(state.indexKeyScratch) <= maxPooledMetaBatchKeyBytes {
+					bufs.indexKeyScratch = state.indexKeyScratch[:0]
+				} else {
+					bufs.indexKeyScratch = nil
+				}
 			}
 		}
-		if cap(b.commitState.keyScratch1) > 0 {
-			if cap(b.commitState.keyScratch1) <= maxPooledMetaBatchKeyBytes {
-				bufs.keyScratch1 = b.commitState.keyScratch1[:0]
-			} else {
-				bufs.keyScratch1 = nil
-			}
-		}
-		if cap(b.commitState.keyScratch2) > 0 {
-			if cap(b.commitState.keyScratch2) <= maxPooledMetaBatchKeyBytes {
-				bufs.keyScratch2 = b.commitState.keyScratch2[:0]
-			} else {
-				bufs.keyScratch2 = nil
-			}
-		}
-		if cap(b.commitState.indexKeyScratch) > 0 {
-			if cap(b.commitState.indexKeyScratch) <= maxPooledMetaBatchKeyBytes {
-				bufs.indexKeyScratch = b.commitState.indexKeyScratch[:0]
-			} else {
-				bufs.indexKeyScratch = nil
-			}
-		}
+		bufs.commitState = batchCommitState{}
 		b.db.releaseBatchBufs(bufs)
 	}
 	b.ops = nil
@@ -333,7 +352,7 @@ func (b *Batch) Close() error {
 	b.ensurePersonTaskOps = nil
 	b.ensureMembershipOps = nil
 	b.lastSubscriberReadOp1 = 0
-	b.commitState = batchCommitState{}
+	b.commitState = nil
 	b.hashSlots = nil
 	b.lockedSlots = nil
 	b.hashSlotSeen = nil
@@ -642,7 +661,8 @@ func (b *Batch) Commit(ctx context.Context) error {
 				indexKeyScratch = b.pooledBufs.indexKeyScratch[:0]
 				valueSlab = b.pooledBufs.valueSlab[:0]
 			}
-			b.commitState = batchCommitState{
+			state := b.ensureCommitState()
+			*state = batchCommitState{
 				db:                    b.db,
 				ops:                   b.ops,
 				lastSubscriberReadOp1: b.lastSubscriberReadOp1,
@@ -651,7 +671,6 @@ func (b *Batch) Commit(ctx context.Context) error {
 				indexKeyScratch:       indexKeyScratch,
 				valueSlab:             valueSlab,
 			}
-			state := &b.commitState
 			for i, op := range b.ops {
 				state.currentOpIdx = i
 				if err := b.executeOp(commitCtx, state, engineBatch, op); err != nil {
@@ -661,11 +680,13 @@ func (b *Batch) Commit(ctx context.Context) error {
 			return nil
 		},
 		Publish: func() error {
-			for cacheKey, channel := range b.commitState.channelPublishes {
-				b.db.rememberChannel([]byte(cacheKey), channel)
-			}
-			for cacheKey := range b.commitState.channelDeletes {
-				b.db.forgetChannel([]byte(cacheKey))
+			if state := b.commitState; state != nil {
+				for cacheKey, channel := range state.channelPublishes {
+					b.db.rememberChannel([]byte(cacheKey), channel)
+				}
+				for cacheKey := range state.channelDeletes {
+					b.db.forgetChannel([]byte(cacheKey))
+				}
 			}
 			b.closed = true
 			return nil

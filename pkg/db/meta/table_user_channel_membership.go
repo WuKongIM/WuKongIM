@@ -741,8 +741,8 @@ func (b *Batch) EnsureUserChannelMembership(hashSlot HashSlot, membership UserCh
 		return err
 	}
 	b.registerHashSlot(hashSlot)
-	if b.ensureMembershipOps == nil {
-		b.ensureMembershipOps = b.inlineEnsureMemberships[:0]
+	if b.ensureMembershipOps == nil && b.pooledBufs != nil {
+		b.ensureMembershipOps = b.pooledBufs.inlineEnsureMemberships[:0]
 	}
 	argIdx := len(b.ensureMembershipOps)
 	b.ensureMembershipOps = append(b.ensureMembershipOps, batchEnsureMembershipOp{

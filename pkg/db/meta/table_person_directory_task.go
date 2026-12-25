@@ -195,8 +195,8 @@ func (b *Batch) EnsurePersonDirectoryTask(hashSlot HashSlot, task PersonDirector
 	}
 	b.markSlotDirty(hashSlot, dirtyMaskChannel|dirtyMaskPersonDirectoryTask)
 	b.registerHashSlot(hashSlot)
-	if b.ensurePersonTaskOps == nil {
-		b.ensurePersonTaskOps = b.inlineEnsurePersonTasks[:0]
+	if b.ensurePersonTaskOps == nil && b.pooledBufs != nil {
+		b.ensurePersonTaskOps = b.pooledBufs.inlineEnsurePersonTasks[:0]
 	}
 	argIdx := len(b.ensurePersonTaskOps)
 	b.ensurePersonTaskOps = append(b.ensurePersonTaskOps, batchEnsurePersonTaskOp{

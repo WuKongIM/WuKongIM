@@ -11,6 +11,8 @@ import (
 
 var _ multiraft.CheckpointStateMachine = (*stateMachine)(nil)
 
+const maxPooledRecoveryProofEncodeBytes = 4 << 10
+
 // recoveryIsolated excludes legacy hash-Slot migration windows whose source
 // and destination may share partitions in the same physical metadata database.
 func (m *stateMachine) recoveryIsolated() bool {
@@ -77,11 +79,18 @@ func (m *stateMachine) stageRecoveryCheckpoint(batch *metadb.WriteBatch, cmd mul
 	if proof.Version != 1 || proof.AppliedIndex != cmd.Index || proof.AppliedTerm != cmd.Term || uint64(proof.SlotID) != m.slot {
 		return metadb.ErrInvalidArgument
 	}
-	data, err := proof.MarshalBinary()
-	if err != nil {
-		return err
+	m.proofEncodeMu.Lock()
+	data, err := proof.AppendBinary(m.proofEncodeBuf[:0])
+	if err == nil {
+		if cap(data) <= maxPooledRecoveryProofEncodeBytes {
+			m.proofEncodeBuf = data[:0]
+		} else {
+			m.proofEncodeBuf = nil
+		}
+		err = batch.SetSlotRecoveryCheckpointAt(m.slot, cmd.Index, data, proof.LiveEpoch)
 	}
-	return batch.SetSlotRecoveryCheckpointAt(m.slot, cmd.Index, data, proof.LiveEpoch)
+	m.proofEncodeMu.Unlock()
+	return err
 }
 
 // PersistRecoveryCheckpoint publishes config/noop boundaries or a new durable
