@@ -37,22 +37,28 @@ type BoundedPoolConfig struct {
 	Observer BoundedPoolObserver
 }
 
-// BoundedPool admits work into a bounded queue and executes it on an ants pool.
+// BoundedPool admits work into a lazy bounded ring and executes it on an ants pool.
 type BoundedPool[T any] struct {
 	cfg     BoundedPoolConfig
 	handler BoundedPoolHandler[T]
 
-	queue chan boundedPoolTask[T]
-	slots chan struct{}
-	stop  chan struct{}
+	stop      chan struct{}
+	workReady chan struct{}
+
+	mu              sync.Mutex
+	ring            boundedWorkerRing[boundedPoolTask[T]]
+	reserved        int
+	spaceWait       chan struct{}
+	dispatchStarted bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	pool   *ants.PoolWithFuncGeneric[boundedPoolTask[T]]
 
-	closed   atomic.Bool
-	running  atomic.Int64
-	rejected atomic.Int64
+	closed      atomic.Bool
+	queuedDepth atomic.Int64
+	running     atomic.Int64
+	rejected    atomic.Int64
 
 	closeOnce      sync.Once
 	closeErr       error
@@ -77,13 +83,13 @@ func NewBoundedPool[T any](cfg BoundedPoolConfig, handler BoundedPoolHandler[T])
 	cfg.Goroutines, cfg.Task = normalizeOwnership(cfg.Goroutines, cfg.Task)
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &BoundedPool[T]{
-		cfg:     cfg,
-		handler: handler,
-		queue:   make(chan boundedPoolTask[T], cfg.QueueSize),
-		slots:   make(chan struct{}, cfg.QueueSize),
-		stop:    make(chan struct{}),
-		ctx:     ctx,
-		cancel:  cancel,
+		cfg:       cfg,
+		handler:   handler,
+		ring:      newBoundedWorkerRing[boundedPoolTask[T]](cfg.QueueSize),
+		stop:      make(chan struct{}),
+		workReady: make(chan struct{}, 1),
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 	pool, err := ants.NewPoolWithFuncGeneric[boundedPoolTask[T]](
 		cfg.Workers,
@@ -106,8 +112,6 @@ func NewBoundedPool[T any](cfg BoundedPoolConfig, handler BoundedPoolHandler[T])
 	p.unregisterPool = unregister
 	p.observeCapacity()
 	p.observeDepth()
-	p.dispatchWG.Add(1)
-	goruntimeregistry.SafeGo(cfg.Goroutines, cfg.Task, p.dispatch)
 	return p, nil
 }
 
@@ -119,6 +123,47 @@ func (p *BoundedPool[T]) Submit(ctx context.Context, item T) error {
 // SubmitWait waits for bounded admission until ctx is canceled or capacity is available.
 func (p *BoundedPool[T]) SubmitWait(ctx context.Context, item T) error {
 	return p.submit(ctx, item, true)
+}
+
+func (p *BoundedPool[T]) ensureRingLocked() {
+	if p.ring.limit <= 0 {
+		limit := p.cfg.QueueSize
+		if limit <= 0 {
+			limit = 1
+		}
+		p.ring = newBoundedWorkerRing[boundedPoolTask[T]](limit)
+	}
+}
+
+func (p *BoundedPool[T]) spaceWaitLocked() <-chan struct{} {
+	if p.spaceWait == nil {
+		p.spaceWait = make(chan struct{})
+	}
+	return p.spaceWait
+}
+
+func (p *BoundedPool[T]) notifySpaceLocked() {
+	if p.spaceWait != nil {
+		close(p.spaceWait)
+		p.spaceWait = nil
+	}
+}
+
+func (p *BoundedPool[T]) signalWorkReady() {
+	if p.workReady == nil {
+		return
+	}
+	select {
+	case p.workReady <- struct{}{}:
+	default:
+	}
+}
+
+func (p *BoundedPool[T]) reserveSlotsForTest(n int) {
+	p.mu.Lock()
+	p.reserved += n
+	p.queuedDepth.Store(int64(p.reserved))
+	p.mu.Unlock()
 }
 
 func (p *BoundedPool[T]) submit(ctx context.Context, item T, wait bool) error {
@@ -136,58 +181,54 @@ func (p *BoundedPool[T]) submit(ctx context.Context, item T, wait bool) error {
 		p.observeAdmission(contextResult(err))
 		return err
 	}
-	if err := p.acquireSlot(ctx, wait); err != nil {
-		if errors.Is(err, ErrFull) {
-			p.rejected.Add(1)
+	for {
+		p.mu.Lock()
+		if p.closed.Load() {
+			p.mu.Unlock()
+			p.observeAdmission(resultClosed)
+			return ErrClosed
 		}
-		p.observeAdmission(errorResult(err))
-		return err
-	}
-	task := boundedPoolTask[T]{item: item, enqueuedAt: time.Now()}
-	select {
-	case p.queue <- task:
-		p.observeAdmission(resultOK)
-		p.observeDepth()
-		return nil
-	case <-p.stop:
-		p.releaseSlots(1)
-		p.observeAdmission(resultClosed)
-		p.observeDepth()
-		return ErrClosed
-	case <-ctx.Done():
-		p.releaseSlots(1)
-		p.observeAdmission(contextResult(ctx.Err()))
-		p.observeDepth()
-		return ctx.Err()
-	default:
-		p.releaseSlots(1)
-		p.rejected.Add(1)
-		p.observeAdmission(resultFull)
-		p.observeDepth()
-		return ErrFull
-	}
-}
-
-func (p *BoundedPool[T]) acquireSlot(ctx context.Context, wait bool) error {
-	if wait {
-		select {
-		case p.slots <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			p.mu.Unlock()
+			p.observeAdmission(contextResult(err))
+			return err
+		}
+		p.ensureRingLocked()
+		if p.reserved < p.cfg.QueueSize && p.ring.push(boundedPoolTask[T]{item: item, enqueuedAt: time.Now()}) {
+			p.reserved++
+			p.queuedDepth.Store(int64(p.reserved))
+			startDispatch := !p.dispatchStarted && p.handler != nil && p.pool != nil
+			if startDispatch {
+				p.dispatchStarted = true
+				p.dispatchWG.Add(1)
+			}
+			p.mu.Unlock()
+			if startDispatch {
+				goruntimeregistry.SafeGo(p.cfg.Goroutines, p.cfg.Task, p.dispatch)
+			}
+			p.signalWorkReady()
+			p.observeAdmission(resultOK)
+			p.observeDepth()
 			return nil
+		}
+		if !wait {
+			p.mu.Unlock()
+			p.rejected.Add(1)
+			p.observeAdmission(resultFull)
+			return ErrFull
+		}
+		waitCh := p.spaceWaitLocked()
+		p.mu.Unlock()
+		select {
+		case <-waitCh:
 		case <-p.stop:
+			p.observeAdmission(resultClosed)
 			return ErrClosed
 		case <-ctx.Done():
-			return ctx.Err()
+			err := ctx.Err()
+			p.observeAdmission(contextResult(err))
+			return err
 		}
-	}
-	select {
-	case p.slots <- struct{}{}:
-		return nil
-	case <-p.stop:
-		return ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-		return ErrFull
 	}
 }
 
@@ -200,20 +241,33 @@ func (p *BoundedPool[T]) Close(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	p.closeOnce.Do(func() {
+		p.mu.Lock()
 		p.closed.Store(true)
+		wasStarted := p.dispatchStarted
+		p.notifySpaceLocked()
 		close(p.stop)
-		done := make(chan struct{})
-		goruntimeregistry.SafeGo(p.cfg.Goroutines, p.cfg.Task, func() {
-			p.dispatchWG.Wait()
-			p.taskWG.Wait()
-			close(done)
-		})
-		select {
-		case <-done:
-			p.closeErr = nil
-		case <-ctx.Done():
-			p.cancel()
-			p.closeErr = ctx.Err()
+		p.mu.Unlock()
+
+		if wasStarted {
+			if ctx.Done() == nil {
+				p.dispatchWG.Wait()
+				p.taskWG.Wait()
+				p.closeErr = nil
+			} else {
+				done := make(chan struct{})
+				goruntimeregistry.SafeGo(p.cfg.Goroutines, p.cfg.Task, func() {
+					p.dispatchWG.Wait()
+					p.taskWG.Wait()
+					close(done)
+				})
+				select {
+				case <-done:
+					p.closeErr = nil
+				case <-ctx.Done():
+					p.cancel()
+					p.closeErr = ctx.Err()
+				}
+			}
 		}
 		if p.pool != nil {
 			releaseOwnedPool(
@@ -251,7 +305,7 @@ func (p *BoundedPool[T]) QueueDepth() int {
 	if p == nil {
 		return 0
 	}
-	return len(p.slots)
+	return int(p.queuedDepth.Load())
 }
 
 // Workers returns the configured worker capacity.
@@ -270,6 +324,17 @@ func (p *BoundedPool[T]) QueueCapacity() int {
 	return p.cfg.QueueSize
 }
 
+func (p *BoundedPool[T]) popTask() (boundedPoolTask[T], bool) {
+	p.mu.Lock()
+	task, ok := p.ring.pop()
+	hasMore := p.ring.count > 0
+	p.mu.Unlock()
+	if hasMore {
+		p.signalWorkReady()
+	}
+	return task, ok
+}
+
 func (p *BoundedPool[T]) dispatch() {
 	defer p.dispatchWG.Done()
 	var retryTimer *time.Timer
@@ -279,12 +344,15 @@ func (p *BoundedPool[T]) dispatch() {
 		}
 	}()
 	for {
-		select {
-		case task := <-p.queue:
+		if task, ok := p.popTask(); ok {
 			p.observeDepth()
 			if !p.submitToExecutor(task, &retryTimer) {
 				return
 			}
+			continue
+		}
+		select {
+		case <-p.workReady:
 		case <-p.stop:
 			p.drainQueue(&retryTimer)
 			return
@@ -294,13 +362,12 @@ func (p *BoundedPool[T]) dispatch() {
 
 func (p *BoundedPool[T]) drainQueue(retryTimer **time.Timer) {
 	for {
-		select {
-		case task := <-p.queue:
-			if !p.submitToExecutor(task, retryTimer) {
-				return
-			}
-		default:
+		task, ok := p.popTask()
+		if !ok {
 			p.observeDepth()
+			return
+		}
+		if !p.submitToExecutor(task, retryTimer) {
 			return
 		}
 	}
@@ -387,13 +454,18 @@ func (p *BoundedPool[T]) runTask(task boundedPoolTask[T]) {
 }
 
 func (p *BoundedPool[T]) releaseSlots(count int) {
-	for i := 0; i < count; i++ {
-		select {
-		case <-p.slots:
-		default:
-			return
-		}
+	if count <= 0 {
+		return
 	}
+	p.mu.Lock()
+	if p.reserved <= count {
+		p.reserved = 0
+	} else {
+		p.reserved -= count
+	}
+	p.queuedDepth.Store(int64(p.reserved))
+	p.notifySpaceLocked()
+	p.mu.Unlock()
 }
 
 func (p *BoundedPool[T]) observeCapacity() {

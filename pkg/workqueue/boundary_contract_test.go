@@ -204,18 +204,17 @@ func TestBatchCancellationReleasesEveryAcceptedSlotExactlyOnce(t *testing.T) {
 				mu.Unlock()
 			},
 		},
-		queue: make(chan boundedBatchPoolTask[int], 2), slots: make(chan struct{}, 2),
+		ring: newBoundedWorkerRing[boundedBatchPoolTask[int]](2),
 	}
-	pool.queue <- boundedBatchPoolTask[int]{item: 1}
-	pool.queue <- boundedBatchPoolTask[int]{item: 2}
-	pool.slots <- struct{}{}
-	pool.slots <- struct{}{}
+	pool.enqueueTaskForTest(boundedBatchPoolTask[int]{item: 1})
+	pool.enqueueTaskForTest(boundedBatchPoolTask[int]{item: 2})
+	pool.reserveSlotsForTest(2)
 	pool.cancelQueued()
 	mu.Lock()
 	got := append([]int(nil), canceled...)
 	mu.Unlock()
-	if len(got) != 2 || got[0] != 1 || got[1] != 2 || pool.QueueDepth() != 0 || len(pool.queue) != 0 {
-		t.Fatalf("cancellation = items %v depth %d queued %d", got, pool.QueueDepth(), len(pool.queue))
+	if len(got) != 2 || got[0] != 1 || got[1] != 2 || pool.QueueDepth() != 0 || pool.ringLenForTest() != 0 {
+		t.Fatalf("cancellation = items %v depth %d queued %d", got, pool.QueueDepth(), pool.ringLenForTest())
 	}
 	pool.cancelItems(nil)
 	pool.releaseSlots(1)
@@ -229,10 +228,10 @@ func TestBatchCollectionHonorsFirstItemPolicyAndQueueCapacity(t *testing.T) {
 				return BatchOptions{MaxItems: first, MaxWait: 0}
 			},
 		},
-		queue: make(chan boundedBatchPoolTask[int], 3),
+		ring: newBoundedWorkerRing[boundedBatchPoolTask[int]](3),
 	}
-	pool.queue <- boundedBatchPoolTask[int]{item: 2}
-	pool.queue <- boundedBatchPoolTask[int]{item: 3}
+	pool.enqueueTaskForTest(boundedBatchPoolTask[int]{item: 2})
+	pool.enqueueTaskForTest(boundedBatchPoolTask[int]{item: 3})
 	batch := pool.collectBatch(boundedBatchPoolTask[int]{item: 10})
 	if len(batch.items) != 3 || batch.items[0] != 10 || batch.items[1] != 2 || batch.items[2] != 3 {
 		t.Fatalf("collectBatch() = %+v", batch)

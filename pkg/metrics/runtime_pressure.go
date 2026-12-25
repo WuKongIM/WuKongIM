@@ -94,18 +94,24 @@ type runtimePressureQueueSeries struct {
 	bytesDesc         *prometheus.Desc
 	bytesCapacityDesc *prometheus.Desc
 	// promLabels caches the immutable sorted Prometheus label pairs for Collect.
-	promLabels  []*dto.LabelPair
-	publication *runtimePressureQueuePublication
+	promLabels        []*dto.LabelPair
+	zeroDepth         *runtimePressureConstGauge
+	zeroCapacity      *runtimePressureConstGauge
+	zeroBytes         *runtimePressureConstGauge
+	zeroBytesCapacity *runtimePressureConstGauge
+	publication       *runtimePressureQueuePublication
 }
 
 type runtimePressureQueuePublication struct {
 	// mu joins every setter with construction of immutable scrape metrics.
-	mu            sync.Mutex
-	revision      uint64
-	depth         float64
-	capacity      float64
-	bytes         float64
-	bytesCapacity float64
+	mu                 sync.Mutex
+	revision           uint64
+	depth              float64
+	capacity           float64
+	bytes              float64
+	bytesCapacity      float64
+	constCapacity      *runtimePressureConstGauge
+	constBytesCapacity *runtimePressureConstGauge
 }
 
 func newRuntimePressureMetrics(registry prometheus.Registerer, labels prometheus.Labels) *RuntimePressureMetrics {
@@ -440,7 +446,14 @@ func (m *RuntimePressureMetrics) boundQueueSeries(component, pool, queue, priori
 	if sampleDesc != nil {
 		series.promLabels = prometheus.MakeLabelPairs(sampleDesc, []string{key.component, key.pool, key.queue, key.priority})
 	}
-	series.publication = &runtimePressureQueuePublication{}
+	series.zeroDepth = newRuntimePressureConstGauge(series.depthDesc, series.promLabels, 0)
+	series.zeroCapacity = newRuntimePressureConstGauge(series.capacityDesc, series.promLabels, 0)
+	series.zeroBytes = newRuntimePressureConstGauge(series.bytesDesc, series.promLabels, 0)
+	series.zeroBytesCapacity = newRuntimePressureConstGauge(series.bytesCapacityDesc, series.promLabels, 0)
+	series.publication = &runtimePressureQueuePublication{
+		constCapacity:      series.zeroCapacity,
+		constBytesCapacity: series.zeroBytesCapacity,
+	}
 	if m.queueSeries == nil {
 		m.queueSeries = make(map[runtimePressureQueueKey]runtimePressureQueueSeries)
 	}

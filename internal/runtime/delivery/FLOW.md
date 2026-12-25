@@ -24,7 +24,7 @@ It does not select subscribers, append messages, or build gateway packets.
 ## Main Flows
 
 1. Admission validates an immutable plan and places it in a globally bounded
-   per-Channel FIFO; ready Channels share a fixed worker pool in round-robin order.
+   per-Channel FIFO; ready Channels share a bounded on-demand worker pool in round-robin order.
 2. A worker resolves aligned presence groups, emits durable-only offline
    batches, groups online routes by owner, and performs bounded owner pushes;
    retries contain only exact retryable routes.

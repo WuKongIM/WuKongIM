@@ -59,29 +59,58 @@ type BoundedBatchPoolConfig[T any] struct {
 	ReuseBatchSlice bool
 }
 
-const maxPooledBatchSliceCap = 64
+const (
+	maxPooledBatchSliceCap = 256
+	minPooledBatchSliceCap = 8
+)
 
-// BoundedBatchPool admits work into a bounded queue and executes adjacent batches on an ants pool.
+func nextBatchSlicePow2Cap(wantCap, maxItems int) int {
+	target := wantCap
+	if maxItems > 1 && target < min(maxItems, minPooledBatchSliceCap) {
+		target = min(maxItems, minPooledBatchSliceCap)
+	}
+	if target <= 1 {
+		return 1
+	}
+	n := 1
+	for n < target {
+		n *= 2
+	}
+	if maxItems > 0 && n > maxItems && wantCap <= maxItems {
+		// Still keep power-of-2 up to maxPooledBatchSliceCap when maxItems >= n/2,
+		// or clamp to maxItems if maxItems itself is smaller than minPooledBatchSliceCap.
+		if maxItems < minPooledBatchSliceCap {
+			return maxItems
+		}
+	}
+	return n
+}
+
+// BoundedBatchPool admits work into a lazy bounded ring and executes adjacent batches on an ants pool.
 type BoundedBatchPool[T any] struct {
 	cfg     BoundedBatchPoolConfig[T]
 	handler BoundedBatchPoolHandler[T]
 
-	queue chan boundedBatchPoolTask[T]
-	slots chan struct{}
-	stop  chan struct{}
+	stop      chan struct{}
+	workReady chan struct{}
+
+	mu              sync.Mutex
+	ring            boundedWorkerRing[boundedBatchPoolTask[T]]
+	reserved        int
+	dispatchStarted bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	pool   *ants.PoolWithFuncGeneric[boundedBatchPoolBatch[T]]
 
-	closed   atomic.Bool
-	running  atomic.Int64
-	rejected atomic.Int64
+	closed      atomic.Bool
+	queuedDepth atomic.Int64
+	running     atomic.Int64
+	rejected    atomic.Int64
 
 	batchSliceMu sync.Mutex
 	batchSlices  [][]T
 
-	admissionMu    sync.RWMutex
 	closeOnce      sync.Once
 	closeErr       error
 	dispatchWG     sync.WaitGroup
@@ -115,13 +144,13 @@ func NewBoundedBatchPool[T any](cfg BoundedBatchPoolConfig[T], handler BoundedBa
 	cfg.Goroutines, cfg.Task = normalizeOwnership(cfg.Goroutines, cfg.Task)
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &BoundedBatchPool[T]{
-		cfg:     cfg,
-		handler: handler,
-		queue:   make(chan boundedBatchPoolTask[T], cfg.QueueSize),
-		slots:   make(chan struct{}, cfg.QueueSize),
-		stop:    make(chan struct{}),
-		ctx:     ctx,
-		cancel:  cancel,
+		cfg:       cfg,
+		handler:   handler,
+		ring:      newBoundedWorkerRing[boundedBatchPoolTask[T]](cfg.QueueSize),
+		stop:      make(chan struct{}),
+		workReady: make(chan struct{}, 1),
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 	pool, err := ants.NewPoolWithFuncGeneric[boundedBatchPoolBatch[T]](
 		cfg.Workers,
@@ -144,9 +173,63 @@ func NewBoundedBatchPool[T any](cfg BoundedBatchPoolConfig[T], handler BoundedBa
 	p.unregisterPool = unregister
 	p.observeCapacity()
 	p.observeDepth()
-	p.dispatchWG.Add(1)
-	goruntimeregistry.SafeGo(cfg.Goroutines, cfg.Task, p.dispatch)
 	return p, nil
+}
+
+func (p *BoundedBatchPool[T]) ensureRingLocked() {
+	if p.ring.limit <= 0 {
+		limit := p.cfg.QueueSize
+		if limit <= 0 {
+			limit = 1
+		}
+		p.ring = newBoundedWorkerRing[boundedBatchPoolTask[T]](limit)
+	}
+}
+
+func (p *BoundedBatchPool[T]) signalWorkReady() {
+	if p.workReady == nil {
+		return
+	}
+	select {
+	case p.workReady <- struct{}{}:
+	default:
+	}
+}
+
+func (p *BoundedBatchPool[T]) drainWorkReadySignal() {
+	if p.workReady == nil {
+		return
+	}
+	select {
+	case <-p.workReady:
+	default:
+	}
+}
+
+func (p *BoundedBatchPool[T]) enqueueTaskForTest(task boundedBatchPoolTask[T]) {
+	p.mu.Lock()
+	p.ensureRingLocked()
+	_ = p.ring.push(task)
+	p.mu.Unlock()
+}
+
+func (p *BoundedBatchPool[T]) popTaskForTest() (boundedBatchPoolTask[T], bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.ring.pop()
+}
+
+func (p *BoundedBatchPool[T]) ringLenForTest() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.ring.count
+}
+
+func (p *BoundedBatchPool[T]) reserveSlotsForTest(n int) {
+	p.mu.Lock()
+	p.reserved += n
+	p.queuedDepth.Store(int64(p.reserved))
+	p.mu.Unlock()
 }
 
 // Submit attempts non-blocking bounded admission.
@@ -157,7 +240,6 @@ func (p *BoundedBatchPool[T]) Submit(ctx context.Context, item T) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
 	if p.closed.Load() {
 		p.observeAdmission(resultClosed)
 		return ErrClosed
@@ -166,65 +248,40 @@ func (p *BoundedBatchPool[T]) Submit(ctx context.Context, item T) error {
 		p.observeAdmission(contextResult(err))
 		return err
 	}
-	if err := p.acquireSlot(ctx); err != nil {
-		if errors.Is(err, ErrFull) {
-			p.rejected.Add(1)
-		}
-		p.observeAdmission(errorResult(err))
-		return err
-	}
 
-	p.admissionMu.RLock()
-	defer p.admissionMu.RUnlock()
-
+	p.mu.Lock()
 	if p.closed.Load() {
-		p.releaseSlots(1)
+		p.mu.Unlock()
 		p.observeAdmission(resultClosed)
-		p.observeDepth()
 		return ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
-		p.releaseSlots(1)
+		p.mu.Unlock()
 		p.observeAdmission(contextResult(err))
-		p.observeDepth()
 		return err
 	}
-	task := boundedBatchPoolTask[T]{item: item, enqueuedAt: time.Now()}
-	select {
-	case p.queue <- task:
-		p.observeAdmission(resultOK)
-		p.observeDepth()
-		return nil
-	case <-p.stop:
-		p.releaseSlots(1)
-		p.observeAdmission(resultClosed)
-		p.observeDepth()
-		return ErrClosed
-	case <-ctx.Done():
-		p.releaseSlots(1)
-		p.observeAdmission(contextResult(ctx.Err()))
-		p.observeDepth()
-		return ctx.Err()
-	default:
-		p.releaseSlots(1)
+	p.ensureRingLocked()
+	if p.reserved >= p.cfg.QueueSize || !p.ring.push(boundedBatchPoolTask[T]{item: item, enqueuedAt: time.Now()}) {
+		p.mu.Unlock()
 		p.rejected.Add(1)
 		p.observeAdmission(resultFull)
-		p.observeDepth()
 		return ErrFull
 	}
-}
-
-func (p *BoundedBatchPool[T]) acquireSlot(ctx context.Context) error {
-	select {
-	case p.slots <- struct{}{}:
-		return nil
-	case <-p.stop:
-		return ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-		return ErrFull
+	p.reserved++
+	p.queuedDepth.Store(int64(p.reserved))
+	startDispatch := !p.dispatchStarted && p.handler != nil && p.pool != nil
+	if startDispatch {
+		p.dispatchStarted = true
+		p.dispatchWG.Add(1)
 	}
+	p.mu.Unlock()
+	if startDispatch {
+		goruntimeregistry.SafeGo(p.cfg.Goroutines, p.cfg.Task, p.dispatch)
+	}
+	p.signalWorkReady()
+	p.observeAdmission(resultOK)
+	p.observeDepth()
+	return nil
 }
 
 // Close closes admission and drains or cancels already accepted work until ctx expires.
@@ -236,26 +293,39 @@ func (p *BoundedBatchPool[T]) Close(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	p.closeOnce.Do(func() {
-		p.admissionMu.Lock()
+		p.mu.Lock()
 		p.closed.Store(true)
+		wasStarted := p.dispatchStarted
+		hasUnstartedItems := !wasStarted && p.ring.count > 0
 		close(p.stop)
-		p.admissionMu.Unlock()
+		p.mu.Unlock()
 		if p.cfg.CancelRunningOnClose {
 			p.cancel()
 		}
+		if hasUnstartedItems && p.cfg.CancelAcceptedOnClose {
+			p.cancelQueued()
+		}
 
-		done := make(chan struct{})
-		goruntimeregistry.SafeGo(p.cfg.Goroutines, p.cfg.Task, func() {
-			p.dispatchWG.Wait()
-			p.taskWG.Wait()
-			close(done)
-		})
-		select {
-		case <-done:
-			p.closeErr = nil
-		case <-ctx.Done():
-			p.cancel()
-			p.closeErr = ctx.Err()
+		if wasStarted {
+			if ctx.Done() == nil {
+				p.dispatchWG.Wait()
+				p.taskWG.Wait()
+				p.closeErr = nil
+			} else {
+				done := make(chan struct{})
+				goruntimeregistry.SafeGo(p.cfg.Goroutines, p.cfg.Task, func() {
+					p.dispatchWG.Wait()
+					p.taskWG.Wait()
+					close(done)
+				})
+				select {
+				case <-done:
+					p.closeErr = nil
+				case <-ctx.Done():
+					p.cancel()
+					p.closeErr = ctx.Err()
+				}
+			}
 		}
 		if p.pool != nil {
 			releaseOwnedPool(
@@ -274,33 +344,37 @@ func (p *BoundedBatchPool[T]) Close(ctx context.Context) error {
 	return p.closeErr
 }
 
-func (p *BoundedBatchPool[T]) borrowBatchSlice(wantCap int) []T {
+func (p *BoundedBatchPool[T]) borrowBatchSlice(wantCap, maxItems int) []T {
 	if !p.cfg.ReuseBatchSlice {
 		return make([]T, 0, wantCap)
 	}
+	targetCap := nextBatchSlicePow2Cap(wantCap, maxItems)
 	p.batchSliceMu.Lock()
+	for i := len(p.batchSlices) - 1; i >= 0; i-- {
+		s := p.batchSlices[i]
+		if cap(s) >= targetCap {
+			last := len(p.batchSlices) - 1
+			p.batchSlices[i] = p.batchSlices[last]
+			p.batchSlices[last] = nil
+			p.batchSlices = p.batchSlices[:last]
+			p.batchSliceMu.Unlock()
+			return s[:0]
+		}
+	}
 	if n := len(p.batchSlices); n > 0 {
-		s := p.batchSlices[n-1]
+		// Drop one undersized slice so the pool converges upward to active batch sizes.
 		p.batchSlices[n-1] = nil
 		p.batchSlices = p.batchSlices[:n-1]
-		p.batchSliceMu.Unlock()
-		if cap(s) >= wantCap {
-			return s[:0]
-		}
-		if cap(s) > 0 {
-			return s[:0]
-		}
-	} else {
-		p.batchSliceMu.Unlock()
 	}
-	return make([]T, 0, wantCap)
+	p.batchSliceMu.Unlock()
+	return make([]T, 0, targetCap)
 }
 
 func (p *BoundedBatchPool[T]) releaseBatchSlice(items []T) {
 	if !p.cfg.ReuseBatchSlice || cap(items) == 0 {
 		return
 	}
-	clear(items)
+	clear(items[:cap(items)])
 	if cap(items) > maxPooledBatchSliceCap {
 		return
 	}
@@ -334,7 +408,7 @@ func (p *BoundedBatchPool[T]) QueueDepth() int {
 	if p == nil {
 		return 0
 	}
-	return len(p.slots)
+	return int(p.queuedDepth.Load())
 }
 
 // Workers returns the configured worker capacity.
@@ -361,6 +435,17 @@ func (p *BoundedBatchPool[T]) Closed() bool {
 	return p.closed.Load()
 }
 
+func (p *BoundedBatchPool[T]) popTask() (boundedBatchPoolTask[T], bool) {
+	p.mu.Lock()
+	task, ok := p.ring.pop()
+	hasMore := p.ring.count > 0
+	p.mu.Unlock()
+	if hasMore {
+		p.signalWorkReady()
+	}
+	return task, ok
+}
+
 func (p *BoundedBatchPool[T]) dispatch() {
 	defer p.dispatchWG.Done()
 	var waitTimer *time.Timer
@@ -370,32 +455,37 @@ func (p *BoundedBatchPool[T]) dispatch() {
 		}
 	}()
 	for {
-		select {
-		case task := <-p.queue:
-			p.observeDepth()
-			if p.shouldCancelAccepted() {
-				p.cancelItem(task.item)
-				p.cancelQueued()
-				return
-			}
-			batch := p.collectBatchWithTimer(task, &waitTimer)
-			if len(batch.items) == 0 {
+		task, ok := p.popTask()
+		if !ok {
+			select {
+			case <-p.workReady:
 				continue
-			}
-			if p.shouldCancelAccepted() {
-				p.cancelItems(batch.items)
-				p.cancelQueued()
+			case <-p.stop:
+				if p.cfg.CancelAcceptedOnClose {
+					p.cancelQueued()
+					return
+				}
+				p.drainQueue(&waitTimer)
 				return
 			}
-			if !p.submitToExecutor(batch, &waitTimer) {
-				return
-			}
-		case <-p.stop:
-			if p.cfg.CancelAcceptedOnClose {
-				p.cancelQueued()
-				return
-			}
-			p.drainQueue(&waitTimer)
+		}
+		p.observeDepth()
+		if p.shouldCancelAccepted() {
+			p.cancelItem(task.item)
+			p.cancelQueued()
+			return
+		}
+		batch := p.collectBatchWithTimer(task, &waitTimer)
+		if len(batch.items) == 0 {
+			continue
+		}
+		if p.shouldCancelAccepted() {
+			p.cancelItems(batch.items)
+			p.releaseBatchSlice(batch.items)
+			p.cancelQueued()
+			return
+		}
+		if !p.submitToExecutor(batch, &waitTimer) {
 			return
 		}
 	}
@@ -403,18 +493,17 @@ func (p *BoundedBatchPool[T]) dispatch() {
 
 func (p *BoundedBatchPool[T]) drainQueue(waitTimer **time.Timer) {
 	for {
-		select {
-		case task := <-p.queue:
+		task, ok := p.popTask()
+		if !ok {
 			p.observeDepth()
-			batch := p.collectBatchWithTimer(task, waitTimer)
-			if len(batch.items) == 0 {
-				continue
-			}
-			if !p.submitToExecutor(batch, waitTimer) {
-				return
-			}
-		default:
-			p.observeDepth()
+			return
+		}
+		p.observeDepth()
+		batch := p.collectBatchWithTimer(task, waitTimer)
+		if len(batch.items) == 0 {
+			continue
+		}
+		if !p.submitToExecutor(batch, waitTimer) {
 			return
 		}
 	}
@@ -434,7 +523,7 @@ func (p *BoundedBatchPool[T]) collectBatchWithTimer(first boundedBatchPoolTask[T
 	opts := p.cfg.Policy(first.item)
 	maxItems := opts.MaxItems
 	if maxItems <= 1 {
-		items := append(p.borrowBatchSlice(1), first.item)
+		items := append(p.borrowBatchSlice(1, 1), first.item)
 		return boundedBatchPoolBatch[T]{
 			firstEnqueuedAt: first.enqueuedAt,
 			items:           items,
@@ -443,12 +532,40 @@ func (p *BoundedBatchPool[T]) collectBatchWithTimer(first boundedBatchPoolTask[T
 	if maxItems > p.cfg.QueueSize {
 		maxItems = p.cfg.QueueSize
 	}
-	// Queue depth is only an allocation hint. Later arrivals can still grow the
-	// batch to maxItems during collection or executor retry.
-	initialCapacity := min(maxItems, len(p.queue)+1)
-	items := append(p.borrowBatchSlice(initialCapacity), first.item)
-	p.drainReadyInto(&items, maxItems)
+
+	p.mu.Lock()
+	ready := p.ring.count
+	initialCapacity := min(maxItems, ready+1)
+	items := append(p.borrowBatchSlice(initialCapacity, maxItems), first.item)
+	popped := 0
+	for len(items) < maxItems && p.ring.count > 0 {
+		next, ok := p.ring.pop()
+		if !ok {
+			break
+		}
+		items = append(items, next.item)
+		popped++
+	}
+	hasMore := p.ring.count > 0
+	p.mu.Unlock()
+	if hasMore {
+		p.signalWorkReady()
+	}
+	if popped > 0 {
+		p.observeDepth()
+	}
+
 	if len(items) >= maxItems || opts.MaxWait <= 0 || p.closed.Load() {
+		return boundedBatchPoolBatch[T]{
+			firstEnqueuedAt: first.enqueuedAt,
+			items:           items,
+		}
+	}
+
+	// Clear any stale wakeup token, then re-check the ring before arming MaxWait
+	// so only a fresh peer arrival (or timeout/stop) ends the coalescing window.
+	p.drainWorkReadySignal()
+	if p.drainReadyInto(&items, maxItems) > 0 || len(items) >= maxItems || p.closed.Load() {
 		return boundedBatchPoolBatch[T]{
 			firstEnqueuedAt: first.enqueuedAt,
 			items:           items,
@@ -457,10 +574,8 @@ func (p *BoundedBatchPool[T]) collectBatchWithTimer(first boundedBatchPoolTask[T
 
 	timer := resetReusableTimer(waitTimer, opts.MaxWait)
 	select {
-	case next := <-p.queue:
+	case <-p.workReady:
 		stopReusableTimer(timer)
-		items = append(items, next.item)
-		p.observeDepth()
 		p.drainReadyInto(&items, maxItems)
 	case <-timer.C:
 	case <-p.stop:
@@ -475,16 +590,29 @@ func (p *BoundedBatchPool[T]) collectBatchWithTimer(first boundedBatchPoolTask[T
 	}
 }
 
-func (p *BoundedBatchPool[T]) drainReadyInto(items *[]T, maxItems int) {
-	for len(*items) < maxItems {
-		select {
-		case next := <-p.queue:
-			*items = append(*items, next.item)
-			p.observeDepth()
-		default:
-			return
-		}
+func (p *BoundedBatchPool[T]) drainReadyInto(items *[]T, maxItems int) int {
+	if len(*items) >= maxItems {
+		return 0
 	}
+	p.mu.Lock()
+	popped := 0
+	for len(*items) < maxItems && p.ring.count > 0 {
+		next, ok := p.ring.pop()
+		if !ok {
+			break
+		}
+		*items = append(*items, next.item)
+		popped++
+	}
+	hasMore := p.ring.count > 0
+	p.mu.Unlock()
+	if hasMore {
+		p.signalWorkReady()
+	}
+	if popped > 0 {
+		p.observeDepth()
+	}
+	return popped
 }
 
 func (p *BoundedBatchPool[T]) submitToExecutor(batch boundedBatchPoolBatch[T], waitTimer **time.Timer) bool {
@@ -612,13 +740,12 @@ func (p *BoundedBatchPool[T]) shouldCancelAccepted() bool {
 
 func (p *BoundedBatchPool[T]) cancelQueued() {
 	for {
-		select {
-		case task := <-p.queue:
-			p.cancelItem(task.item)
-		default:
+		task, ok := p.popTask()
+		if !ok {
 			p.observeDepth()
 			return
 		}
+		p.cancelItem(task.item)
 	}
 }
 
@@ -645,13 +772,17 @@ func (p *BoundedBatchPool[T]) cancelItems(items []T) {
 }
 
 func (p *BoundedBatchPool[T]) releaseSlots(count int) {
-	for i := 0; i < count; i++ {
-		select {
-		case <-p.slots:
-		default:
-			return
-		}
+	if count <= 0 {
+		return
 	}
+	p.mu.Lock()
+	if p.reserved <= count {
+		p.reserved = 0
+	} else {
+		p.reserved -= count
+	}
+	p.queuedDepth.Store(int64(p.reserved))
+	p.mu.Unlock()
 }
 
 func (p *BoundedBatchPool[T]) observeCapacity() {

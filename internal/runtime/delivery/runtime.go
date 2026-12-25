@@ -508,6 +508,11 @@ type Runtime struct {
 	admissionSenders sync.WaitGroup
 	// ownerPushes accounts synchronous RPC owner pushes during shutdown.
 	ownerPushes sync.WaitGroup
+	// activeGates tracks live admissionSenders + ownerPushes so an idle Stop
+	// can finalize synchronously without spawning a lifecycle waiter goroutine.
+	activeGates atomic.Int64
+	// workerGen coordinates on-demand plan workers for the current generation.
+	workerGen *deliveryWorkerGen
 	// ackMu serializes tracker mutation observations with recipient feedback.
 	ackMu sync.Mutex
 	// inflight publishes the number of executing plan workers.
@@ -613,25 +618,23 @@ func (r *Runtime) Start(context.Context) error {
 	maxHelpers := max(1, min(r.workers*max(1, r.ownerConcurrency-1), maxOwnerPushPoolWorkers))
 	ownerHelpers := newOwnerPushWorkerPool(r.goroutines, maxHelpers)
 	r.ownerPushHelpers.Store(ownerHelpers)
-	var workers sync.WaitGroup
-	workers.Add(r.workers)
-	for i := 0; i < r.workers; i++ {
-		goruntimeregistry.SafeGo(r.goroutines, goruntimeregistry.TaskOnlineDeliveryWorker, func() {
-			defer workers.Done()
-			r.runWorker(runCtx, stopReady)
-		})
+	gen := &deliveryWorkerGen{
+		runtime:      r,
+		runCtx:       runCtx,
+		stopReady:    stopReady,
+		done:         done,
+		ownerHelpers: ownerHelpers,
 	}
-	goruntimeregistry.SafeGo(r.goroutines, goruntimeregistry.TaskOnlineDeliveryLifecycle, func() {
-		workers.Wait()
-		ownerHelpers.close()
-		close(done)
-	})
 	r.acceptDone = acceptDone
 	r.stopReady = stopReady
 	r.runCancel = runCancel
 	r.done = done
+	r.workerGen = gen
 	r.state = runtimeOpen
 	r.mu.Unlock()
+	if qDepth := r.queue.Depth(); qDepth > 0 {
+		gen.ensureWorkers(qDepth)
+	}
 	if resetRemoved >= 0 {
 		r.observeAckReset(resetRemoved)
 	}
@@ -667,14 +670,24 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	stopReady := r.stopReady
 	runCancel := r.runCancel
 	done := r.done
+	gen := r.workerGen
 	r.state = runtimeClosing
 	close(acceptDone)
+	noActiveGates := r.activeGates.Load() == 0
 	r.mu.Unlock()
-	goruntimeregistry.SafeGo(r.goroutines, goruntimeregistry.TaskOnlineDeliveryLifecycle, func() {
+	if noActiveGates {
 		r.admissionSenders.Wait()
 		r.ownerPushes.Wait()
 		close(stopReady)
-	})
+		gen.onStopReady()
+	} else {
+		goruntimeregistry.SafeGo(r.goroutines, goruntimeregistry.TaskOnlineDeliveryLifecycle, func() {
+			r.admissionSenders.Wait()
+			r.ownerPushes.Wait()
+			close(stopReady)
+			gen.onStopReady()
+		})
+	}
 	err := r.waitClosed(ctx, done)
 	if err != nil && runCancel != nil {
 		// A failed graceful drain releases cooperative adapters while the
@@ -712,6 +725,7 @@ func (r *Runtime) Quiesce(ctx context.Context) error {
 	acceptDone := r.acceptDone
 	stopReady := r.stopReady
 	done := r.done
+	gen := r.workerGen
 	r.state = runtimeClosing
 	r.quiescing = true
 	r.quiesceDone = make(chan struct{})
@@ -723,6 +737,7 @@ func (r *Runtime) Quiesce(ctx context.Context) error {
 			r.admissionSenders.Wait()
 			r.ownerPushes.Wait()
 			close(stopReady)
+			gen.onStopReady()
 			<-done
 			r.waitPendingAcks()
 			close(quiesceDone)
@@ -819,12 +834,18 @@ func (r *Runtime) EnqueueRecipientDeliveryPlan(ctx context.Context, plan onlined
 		return ErrRuntimeClosed
 	}
 	acceptDone := r.acceptDone
+	gen := r.workerGen
+	r.activeGates.Add(1)
 	r.admissionSenders.Add(1)
 	r.mu.Unlock()
-	defer r.admissionSenders.Done()
+	defer func() {
+		r.activeGates.Add(-1)
+		r.admissionSenders.Done()
+	}()
 
-	err := r.queue.enqueue(ctx, acceptDone, plan)
+	neededWorkers, err := r.queue.enqueueWithNeededWorkers(ctx, acceptDone, plan)
 	if err == nil {
+		gen.ensureWorkers(neededWorkers)
 		r.observePressure()
 		return nil
 	} else if errors.Is(err, ErrRuntimeClosed) {
@@ -855,17 +876,95 @@ func (r *Runtime) validatePlan(plan onlinedelivery.RecipientDeliveryPlan) error 
 	return nil
 }
 
+type deliveryWorkerGen struct {
+	runtime      *Runtime
+	runCtx       context.Context
+	stopReady    chan struct{}
+	done         chan struct{}
+	ownerHelpers *ownerPushWorkerPool
+
+	mu          sync.Mutex
+	liveWorkers int
+	stopping    bool
+	doneClosed  bool
+}
+
+func (g *deliveryWorkerGen) ensureWorkers(needed int) {
+	if g == nil || needed <= 0 {
+		return
+	}
+	target := min(needed, g.runtime.workers)
+	toSpawn := 0
+	g.mu.Lock()
+	if !g.stopping && g.liveWorkers < target {
+		toSpawn = target - g.liveWorkers
+		g.liveWorkers = target
+	}
+	g.mu.Unlock()
+	for i := 0; i < toSpawn; i++ {
+		goruntimeregistry.SafeGo(g.runtime.goroutines, goruntimeregistry.TaskOnlineDeliveryWorker, g.runWorker)
+	}
+}
+
+func (g *deliveryWorkerGen) onStopReady() {
+	if g == nil {
+		return
+	}
+	spawnDrain := false
+	finalizeNow := false
+	g.mu.Lock()
+	if g.liveWorkers == 0 && g.runtime.queue.Depth() > 0 && !g.doneClosed {
+		g.liveWorkers = 1
+		g.stopping = true
+		spawnDrain = true
+	} else {
+		g.stopping = true
+		if g.liveWorkers == 0 && !g.doneClosed {
+			g.doneClosed = true
+			finalizeNow = true
+		}
+	}
+	g.mu.Unlock()
+	if spawnDrain {
+		goruntimeregistry.SafeGo(g.runtime.goroutines, goruntimeregistry.TaskOnlineDeliveryWorker, g.runWorker)
+		return
+	}
+	if finalizeNow {
+		g.ownerHelpers.close()
+		close(g.done)
+	}
+}
+
+func (g *deliveryWorkerGen) onWorkerExit() {
+	finalizeNow := false
+	g.mu.Lock()
+	g.liveWorkers--
+	if g.stopping && g.liveWorkers == 0 && !g.doneClosed {
+		g.doneClosed = true
+		finalizeNow = true
+	}
+	g.mu.Unlock()
+	if finalizeNow {
+		g.ownerHelpers.close()
+		close(g.done)
+	}
+}
+
 // runWorker drains ownership-transferred plans after admission closes. The
 // generation context is canceled only when the caller's graceful-stop budget
 // expires, so a successful Stop never discards accepted delivery work.
-func (r *Runtime) runWorker(runCtx context.Context, stopReady <-chan struct{}) {
+func (g *deliveryWorkerGen) runWorker() {
+	defer g.onWorkerExit()
+	r := g.runtime
 	for {
-		plan, ok := r.queue.dequeue(stopReady)
+		plan, ok := r.queue.dequeue(g.stopReady)
 		if !ok {
 			return
 		}
-		r.runPlan(runCtx, plan)
-		r.queue.complete(plan)
+		r.runPlan(g.runCtx, plan)
+		if neededAfter := r.queue.completeWithNeededWorkers(plan); neededAfter > 0 {
+			g.ensureWorkers(neededAfter)
+		}
 		plan.Release()
 	}
 }
@@ -1428,9 +1527,13 @@ func (r *Runtime) PushOwner(ctx context.Context, push onlinedelivery.OwnerPush) 
 		r.mu.Unlock()
 		return onlinedelivery.OwnerPushResult{}, ErrRuntimeClosed
 	}
+	r.activeGates.Add(1)
 	r.ownerPushes.Add(1)
 	r.mu.Unlock()
-	defer r.ownerPushes.Done()
+	defer func() {
+		r.activeGates.Add(-1)
+		r.ownerPushes.Done()
+	}()
 	return r.pushOwnerLocalInto(ctx, push, true, nil)
 }
 
@@ -1455,9 +1558,13 @@ func (r *Runtime) PushOwnerInto(ctx context.Context, push onlinedelivery.OwnerPu
 		r.mu.Unlock()
 		return ErrRuntimeClosed
 	}
+	r.activeGates.Add(1)
 	r.ownerPushes.Add(1)
 	r.mu.Unlock()
-	defer r.ownerPushes.Done()
+	defer func() {
+		r.activeGates.Add(-1)
+		r.ownerPushes.Done()
+	}()
 	res, err := r.pushOwnerLocalInto(ctx, push, true, dst)
 	if dst != nil {
 		*dst = res
@@ -2217,6 +2324,7 @@ func (r *Runtime) finishClosedLocked() int {
 		r.runCancel = nil
 	}
 	r.done = nil
+	r.workerGen = nil
 	r.quiescing = false
 	r.quiesceDone = nil
 	r.quiesceOnce = sync.Once{}

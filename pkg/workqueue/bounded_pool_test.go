@@ -204,14 +204,13 @@ func TestBoundedPoolReleasesQueueSlotBeforeHandlerStarts(t *testing.T) {
 				Workers:   1,
 				QueueSize: 1,
 			},
-			slots: make(chan struct{}, 1),
-			ctx:   context.Background(),
+			ctx: context.Background(),
 			handler: func(ctx context.Context, item int) error {
 				gotDepth = pool.QueueDepth()
 				return nil
 			},
 		}
-		pool.slots <- struct{}{}
+		pool.reserveSlotsForTest(1)
 		pool.taskWG.Add(1)
 		pool.runTask(boundedPoolTask[int]{item: 1, enqueuedAt: time.Now()})
 		if gotDepth != 0 {
