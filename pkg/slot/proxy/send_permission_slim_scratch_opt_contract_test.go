@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"context"
-	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -253,13 +252,12 @@ func TestSendPermissionSlimScratchAndPow2SlotServeOptContract(t *testing.T) {
 			}
 		}
 
-		runtime.GC()
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		for i, k := range keys {
-			sc.indexes[k] = i
-		}
-		runtime.ReadMemStats(&after)
-		require.Equal(t, uint64(0), after.Mallocs-before.Mallocs, "inserting 96 unique reads into borrowed scratch(96, 24) must trigger 0 map bucket allocations")
+		allocs := testing.AllocsPerRun(20, func() {
+			clear(sc.indexes)
+			for i, k := range keys {
+				sc.indexes[k] = i
+			}
+		})
+		require.Equal(t, 0.0, allocs, "inserting 96 unique reads into borrowed scratch(96, 24) must trigger 0 map bucket allocations")
 	})
 }

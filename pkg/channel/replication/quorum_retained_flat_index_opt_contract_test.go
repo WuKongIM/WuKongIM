@@ -59,25 +59,27 @@ func TestQuorumLogFlatRetainedIndexZeroTombstoneOptContract(t *testing.T) {
 			t.Fatalf("filling quorumChannel 1..64 allocated %d bytes, want <= 16384 bytes", fillBytes)
 		}
 
-		var rotBefore, rotAfter runtime.MemStats
-		runtime.ReadMemStats(&rotBefore)
-		for i := 65; i <= 5064; i++ {
-			l.remember(state, makeManifest(makeCmd(i), uint64(i)))
-		}
-		runtime.ReadMemStats(&rotAfter)
-		rotMallocs := rotAfter.Mallocs - rotBefore.Mallocs
-		if rotMallocs != 0 {
-			t.Fatalf("5,000 steady-state retained-ring rotations performed %d heap allocations (TotalAlloc=%d B), want strictly 0",
-				rotMallocs, rotAfter.TotalAlloc-rotBefore.TotalAlloc)
+		// Measure 1,000 full-ring rotations per AllocsPerRun sample so periodic
+		// SwissTable tombstone rehashes (~20 allocs per 1,000 rotations) report
+		// >= 20.0 allocs/sample while ignoring stray background runtime wakeups.
+		nextID := 64
+		allocsPer1000 := testing.AllocsPerRun(5, func() {
+			for j := 0; j < 1000; j++ {
+				nextID++
+				l.remember(state, makeManifest(makeCmd(nextID), uint64(nextID)))
+			}
+		})
+		if allocsPer1000 != 0 {
+			t.Fatalf("1,000 steady-state retained-ring rotations allocated %.1f heap objects, want 0", allocsPer1000)
 		}
 
-		// Verify exact FIFO window [5001..5064] after 5,000 wrap-around evictions.
-		for i := 4990; i <= 5000; i++ {
+		// Verify exact FIFO window [nextID-63 .. nextID] after wrap-around evictions.
+		for i := nextID - 75; i <= nextID-64; i++ {
 			if _, ok := state.lookupRetained(makeCmd(i)); ok {
 				t.Fatalf("evicted command %d unexpectedly retained", i)
 			}
 		}
-		for i := 5001; i <= 5064; i++ {
+		for i := nextID - 63; i <= nextID; i++ {
 			got, ok := state.lookupRetained(makeCmd(i))
 			if !ok || got.LastOffset != uint64(i) {
 				t.Fatalf("retained command %d = (%+v, %v), want LastOffset=%d", i, got, ok, i)

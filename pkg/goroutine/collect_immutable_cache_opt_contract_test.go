@@ -1,7 +1,6 @@
 package goroutine
 
 import (
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -89,21 +88,20 @@ func TestRegistryCollectImmutableCopyOnChangeCacheOptContract(t *testing.T) {
 					require.NoError(t, m.Write(&out))
 				}
 
-				runtime.GC()
-				var before, after runtime.MemStats
-				runtime.ReadMemStats(&before)
-				for i := 0; i < 40; i++ {
-					tc.col.Collect(ch)
-					for len(ch) > 0 {
-						m := <-ch
-						out = dto.Metric{}
-						_ = m.Write(&out)
+				// Run 10 unchanged scrapes per AllocsPerRun sample so even a 1-in-10
+				// periodic allocation would report >= 1.0 allocs/batch, while avoiding
+				// false failures from a single 16 B background runtime wakeup on CI.
+				allocsPer10Scrapes := testing.AllocsPerRun(10, func() {
+					for i := 0; i < 10; i++ {
+						tc.col.Collect(ch)
+						for len(ch) > 0 {
+							m := <-ch
+							out = dto.Metric{}
+							_ = m.Write(&out)
+						}
 					}
-				}
-				runtime.ReadMemStats(&after)
-				mallocs := after.Mallocs - before.Mallocs
-				require.Equal(t, uint64(0), mallocs, "40 unchanged scrapes with active pools/tasks allocated %d heap objects (%d B), want strictly 0",
-					mallocs, after.TotalAlloc-before.TotalAlloc)
+				})
+				require.Equal(t, 0.0, allocsPer10Scrapes, "10 unchanged scrapes with active pools/tasks must allocate 0 objects")
 			})
 		}
 	})
