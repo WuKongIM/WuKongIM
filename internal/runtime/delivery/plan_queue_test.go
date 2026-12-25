@@ -43,7 +43,7 @@ func TestPlanQueueRotatesChannelsAndReleasesOwnership(t *testing.T) {
 		t.Fatal("Channel continuation lost")
 	}
 	q.complete(next)
-	if q.Depth() != 0 || len(q.channels) != 0 || len(q.slots) != q.Capacity() || q.readyHead != nil || q.readyTail != nil {
-		t.Fatalf("queue retained drained ownership: depth=%d channels=%d slots=%d", q.Depth(), len(q.channels), len(q.slots))
+	if q.Depth() != 0 || len(q.channels) != 0 || q.availableSlots() != q.Capacity() || q.readyHead != nil || q.readyTail != nil {
+		t.Fatalf("queue retained drained ownership: depth=%d channels=%d slots=%d", q.Depth(), len(q.channels), q.availableSlots())
 	}
 }

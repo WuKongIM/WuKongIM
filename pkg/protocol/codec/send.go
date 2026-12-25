@@ -276,6 +276,10 @@ func (r *RawSendFrame) populateSendPacket(dst *frame.SendPacket, payload []byte,
 	if totalStr == 0 {
 		return
 	}
+	if totalStr == len(r.ClientMsgNoRaw) {
+		dst.ClientMsgNo = string(r.ClientMsgNoRaw)
+		return
+	}
 	var stackBuf [256]byte
 	var buf []byte
 	if totalStr <= len(stackBuf) {

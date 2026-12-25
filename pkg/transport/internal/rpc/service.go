@@ -129,10 +129,14 @@ type Service struct {
 	// cancel stops the service root context.
 	cancel context.CancelFunc
 
-	// mu protects stopped, queuedItems, and queuedBytes while Stop races with Enqueue and pump.
+	// mu protects stopped, pumpStarted, doneClosed, queuedItems, and queuedBytes while Stop races with Enqueue and pump.
 	mu sync.Mutex
 	// stopped rejects new requests and causes the pump to release late dequeues.
 	stopped bool
+	// pumpStarted reports whether the service's lazy queue pump goroutine has been launched.
+	pumpStarted bool
+	// doneClosed guards closing done exactly once across lazy idle stop and pump exit.
+	doneClosed bool
 	// queuedItems is the item count currently waiting in queue.
 	queuedItems int
 	// queuedBytes is the byte cost currently waiting in queue.
@@ -236,15 +240,16 @@ func newService(id uint16, handler core.Handler, ownedHandler core.OwnedResponse
 		tokens:       make(chan struct{}, opts.Concurrency),
 		done:         make(chan struct{}),
 	}
-	s.pumpWG.Add(1)
-	goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskTransportRPCService, s.pump)
-	goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskTransportRPCService, func() {
-		s.pumpWG.Wait()
-		s.taskWG.Wait()
-		s.requestWG.Wait()
-		close(s.done)
-	})
 	return s
+}
+
+func (s *Service) closeDone() {
+	s.mu.Lock()
+	if !s.doneClosed {
+		s.doneClosed = true
+		close(s.done)
+	}
+	s.mu.Unlock()
 }
 
 // TraceOperationFor borrows the narrow registered header classifier. The server
@@ -321,6 +326,11 @@ func (s *Service) Enqueue(req Request) error {
 	s.retainedBytes += req.retainedBytes
 	s.retainedItems++
 	s.requestWG.Add(1)
+	startPump := !s.pumpStarted
+	if startPump {
+		s.pumpStarted = true
+		s.pumpWG.Add(1)
+	}
 	// Install under the queue lock so cancellation cannot race past ownership transfer.
 	entry.watchQueue(s)
 	var snapshot queueSnapshot
@@ -330,6 +340,9 @@ func (s *Service) Enqueue(req Request) error {
 		retained = s.retainedEventLocked()
 	}
 	s.mu.Unlock()
+	if startPump {
+		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskTransportRPCService, s.pump)
+	}
 	req.Dispatch.Mark(rpctrace.DispatchEnqueueUnlocked)
 	if s.observer != nil {
 		s.observe(retained)
@@ -351,6 +364,10 @@ func (s *Service) CloseAdmission() {
 	s.stopped = true
 	s.cancel()
 	s.armQueueTimerLocked()
+	if !s.pumpStarted && !s.doneClosed {
+		s.doneClosed = true
+		close(s.done)
+	}
 	s.mu.Unlock()
 	s.cancelExecContexts()
 }
@@ -383,12 +400,17 @@ func (s *Service) Stop() {
 		s.mu.Lock()
 		s.stopped = true
 		s.cancel()
+		noPump := !s.pumpStarted
 		var drained []Request
 		for s.head != nil {
 			entry := s.head
 			s.unlinkLocked(entry)
 			entry.canRecycle = entry.stopQueueWatch()
 			drained = append(drained, entry.req)
+		}
+		if noPump && len(drained) == 0 && !s.doneClosed {
+			s.doneClosed = true
+			close(s.done)
 		}
 		event := s.queueEvent("stopped", s.queueSnapshotLocked())
 		s.mu.Unlock()
@@ -411,7 +433,12 @@ func (s *Service) Stop() {
 }
 
 func (s *Service) pump() {
-	defer s.pumpWG.Done()
+	defer func() {
+		s.pumpWG.Done()
+		s.taskWG.Wait()
+		s.requestWG.Wait()
+		s.closeDone()
+	}()
 	var retryTimer *time.Timer
 	defer func() {
 		if retryTimer != nil {
