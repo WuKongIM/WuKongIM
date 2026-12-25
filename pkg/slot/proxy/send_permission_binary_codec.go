@@ -726,7 +726,7 @@ func decodeSendPermissionReplyBinaryInto(
 				groupsBuf = groupsBuf[:gc]
 				clear(groupsBuf)
 			} else {
-				groupsBuf = make([]sendPermissionGroupReply, gc)
+				groupsBuf = make([]sendPermissionGroupReply, gc, sendPermPow2Cap(gc, 8, sendPermScratchMaxCap))
 			}
 			valuesBuf = valuesBuf[:0]
 			totalValues := 0
@@ -789,28 +789,44 @@ func decodeSendPermissionReplyBinaryInto(
 					continue
 				}
 				start := len(valuesBuf)
+				need := start + vc
+				if cap(valuesBuf) < need {
+					grown := make([]sendPermissionValue, need, sendPermPow2Cap(need, 32, sendPermScratchMaxCap))
+					copy(grown, valuesBuf)
+					offset := 0
+					for prev := 0; prev < gi; prev++ {
+						prevLen := len(groupsBuf[prev].Results)
+						if prevLen > 0 {
+							groupsBuf[prev].Results = grown[offset : offset+prevLen : offset+prevLen]
+							offset += prevLen
+						}
+					}
+					valuesBuf = grown
+				} else {
+					valuesBuf = valuesBuf[:need]
+					clear(valuesBuf[start:need])
+				}
 				for vi := 0; vi < vc; vi++ {
 					if pos >= len(raw) {
 						return groupsBuf, valuesBuf, metadb.ErrInvalidArgument
 					}
-					var v sendPermissionValue
-					v.Kind = PermissionMetadataReadKind(raw[pos])
+					dstVal := &valuesBuf[start+vi]
+					dstVal.Kind = PermissionMetadataReadKind(raw[pos])
 					pos++
 
 					idx, n := binary.Varint(raw[pos:])
 					if n <= 0 || idx < math.MinInt || idx > math.MaxInt {
 						return groupsBuf, valuesBuf, metadb.ErrInvalidArgument
 					}
-					v.Index = int(idx)
+					dstVal.Index = int(idx)
 					pos += n
 
-					pos, err = decodePermissionFactBinary(raw, pos, &v.Fact)
+					pos, err = decodePermissionFactBinary(raw, pos, &dstVal.Fact)
 					if err != nil {
 						return groupsBuf, valuesBuf, err
 					}
-					valuesBuf = append(valuesBuf, v)
 				}
-				groupsBuf[gi].Results = valuesBuf[start : start+vc : start+vc]
+				groupsBuf[gi].Results = valuesBuf[start:need:need]
 			}
 			out.Groups = groupsBuf
 		}

@@ -14,6 +14,19 @@ const (
 	raftLogLevelError
 )
 
+var (
+	raftBaseEventField    = Event("raft.log")
+	raftEventLeaderChange = RaftEvent("leader_change")
+	raftEventCampaign     = RaftEvent("campaign")
+	raftEventHeartbeat    = RaftEvent("heartbeat")
+	raftEventConfigChange = RaftEvent("config_change")
+	raftEventSnapshot     = RaftEvent("snapshot")
+	raftEventProposal     = RaftEvent("proposal")
+	raftEventReadIndex    = RaftEvent("read_index")
+	raftEventProbe        = RaftEvent("probe")
+	raftEventGeneral      = RaftEvent("general")
+)
+
 type RaftLogger struct {
 	logger Logger
 }
@@ -29,10 +42,16 @@ func NewRaftLogger(logger Logger, fields ...Field) *RaftLogger {
 }
 
 func (l *RaftLogger) Debug(v ...interface{}) {
+	if !DebugEnabled(l.logger) {
+		return
+	}
 	l.log(renderRaftArgs(v...), raftLogLevelDebug)
 }
 
 func (l *RaftLogger) Debugf(format string, v ...interface{}) {
+	if !DebugEnabled(l.logger) {
+		return
+	}
 	l.log(fmt.Sprintf(format, v...), raftLogLevelDebug)
 }
 
@@ -85,17 +104,19 @@ func (l *RaftLogger) Panicf(format string, v ...interface{}) {
 }
 
 func (l *RaftLogger) log(msg string, level raftLogLevel) {
-	event, effectiveLevel := classifyRaftLog(msg, level)
-	fields := []Field{Event("raft.log"), RaftEvent(event)}
+	eventField, effectiveLevel := classifyRaftLogField(msg, level)
+	if effectiveLevel == raftLogLevelDebug && !DebugEnabled(l.logger) {
+		return
+	}
 	switch effectiveLevel {
 	case raftLogLevelDebug:
-		l.logger.Debug(msg, fields...)
+		l.logger.Debug(msg, raftBaseEventField, eventField)
 	case raftLogLevelWarn:
-		l.logger.Warn(msg, fields...)
+		l.logger.Warn(msg, raftBaseEventField, eventField)
 	case raftLogLevelError:
-		l.logger.Error(msg, fields...)
+		l.logger.Error(msg, raftBaseEventField, eventField)
 	default:
-		l.logger.Info(msg, fields...)
+		l.logger.Info(msg, raftBaseEventField, eventField)
 	}
 }
 
@@ -107,35 +128,41 @@ func renderRaftArgs(v ...interface{}) string {
 }
 
 func classifyRaftLog(msg string, level raftLogLevel) (string, raftLogLevel) {
+	field, effective := classifyRaftLogField(msg, level)
+	s, _ := field.Value.(string)
+	return s, effective
+}
+
+func classifyRaftLogField(msg string, level raftLogLevel) (Field, raftLogLevel) {
 	lower := strings.ToLower(strings.TrimSpace(msg))
 	switch {
 	case containsAny(lower, "became leader", "leader changed", "lost leader", "leader lost"):
-		return "leader_change", level
+		return raftEventLeaderChange, level
 	case containsAny(lower, "starting a new election", "became candidate", "campaign"):
-		return "campaign", demoteRaftInfo(level)
+		return raftEventCampaign, demoteRaftInfo(level)
 	case containsAny(lower, "msgheartbeat", "heartbeat"):
 		if level == raftLogLevelInfo {
-			return "heartbeat", raftLogLevelDebug
+			return raftEventHeartbeat, raftLogLevelDebug
 		}
-		return "heartbeat", level
+		return raftEventHeartbeat, level
 	case containsAny(lower, "switched to configuration", "confchange", "configuration voters"):
-		return "config_change", demoteRaftInfo(level)
+		return raftEventConfigChange, demoteRaftInfo(level)
 	case containsAny(lower, "snapshot"):
-		return "snapshot", level
+		return raftEventSnapshot, level
 	case containsAny(lower, "msgprop", "proposal"):
-		return "proposal", level
+		return raftEventProposal, level
 	case containsAny(lower, "readindex", "read index", "readonly"):
 		if level == raftLogLevelInfo {
-			return "read_index", raftLogLevelDebug
+			return raftEventReadIndex, raftLogLevelDebug
 		}
-		return "read_index", level
+		return raftEventReadIndex, level
 	case containsAny(lower, "probe"):
 		if level == raftLogLevelInfo {
-			return "probe", raftLogLevelDebug
+			return raftEventProbe, raftLogLevelDebug
 		}
-		return "probe", level
+		return raftEventProbe, level
 	default:
-		return "general", demoteRaftInfo(level)
+		return raftEventGeneral, demoteRaftInfo(level)
 	}
 }
 

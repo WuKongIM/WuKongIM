@@ -22,9 +22,10 @@ It does not own business retries, fencing, ordering, or protocol semantics.
 
 ## Main Flows
 
-1. `BoundedPool` and `BoundedWorkerQueue` reserve one admission slot, enqueue,
-   release capacity on worker entry before invoking the handler, and run with a
-   pool context. Nonblocking submit returns `ErrFull`; waiting submit obeys context.
+1. `BoundedPool` and `BoundedWorkerQueue` reserve one admission slot, lazily
+   initialize their ring and executor on first admission, enqueue, release
+   capacity on worker entry before invoking the handler, and run with a pool
+   context. Nonblocking submit returns `ErrFull`; waiting submit obeys context.
 2. `BoundedBatchPool` selects collection policy from the first item, drains
    adjacent ready peers, optionally waits for one peer, extends before executor
    retry, then releases all item slots on worker entry before invoking the handler.

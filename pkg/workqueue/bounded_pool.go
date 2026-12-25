@@ -53,7 +53,7 @@ type BoundedPool[T any] struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	pool   *ants.PoolWithFuncGeneric[boundedPoolTask[T]]
+	pool   atomic.Pointer[ants.PoolWithFuncGeneric[boundedPoolTask[T]]]
 
 	closed      atomic.Bool
 	queuedDepth atomic.Int64
@@ -85,27 +85,13 @@ func NewBoundedPool[T any](cfg BoundedPoolConfig, handler BoundedPoolHandler[T])
 	p := &BoundedPool[T]{
 		cfg:       cfg,
 		handler:   handler,
-		ring:      newBoundedWorkerRing[boundedPoolTask[T]](cfg.QueueSize),
 		stop:      make(chan struct{}),
 		workReady: make(chan struct{}, 1),
 		ctx:       ctx,
 		cancel:    cancel,
 	}
-	pool, err := ants.NewPoolWithFuncGeneric[boundedPoolTask[T]](
-		cfg.Workers,
-		p.runTask,
-		ants.WithNonblocking(true),
-		ants.WithDisablePurge(true),
-		ants.WithPanicHandler(poolPanicHandler(cfg.Goroutines, cfg.Task)),
-	)
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	p.pool = pool
 	unregister, err := cfg.Goroutines.RegisterPool(cfg.Task, p.poolStats)
 	if err != nil {
-		pool.Release()
 		cancel()
 		return nil, err
 	}
@@ -133,6 +119,36 @@ func (p *BoundedPool[T]) ensureRingLocked() {
 		}
 		p.ring = newBoundedWorkerRing[boundedPoolTask[T]](limit)
 	}
+}
+
+func (p *BoundedPool[T]) ensurePoolLocked() (*ants.PoolWithFuncGeneric[boundedPoolTask[T]], error) {
+	if pool := p.pool.Load(); pool != nil {
+		return pool, nil
+	}
+	pool, err := ants.NewPoolWithFuncGeneric[boundedPoolTask[T]](
+		p.cfg.Workers,
+		p.runTask,
+		ants.WithNonblocking(true),
+		ants.WithDisablePurge(true),
+		ants.WithPanicHandler(poolPanicHandler(p.cfg.Goroutines, p.cfg.Task)),
+	)
+	if err != nil {
+		return nil, err
+	}
+	p.pool.Store(pool)
+	return pool, nil
+}
+
+func (p *BoundedPool[T]) ensurePool() (*ants.PoolWithFuncGeneric[boundedPoolTask[T]], error) {
+	if pool := p.pool.Load(); pool != nil {
+		return pool, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed.Load() {
+		return nil, ants.ErrPoolClosed
+	}
+	return p.ensurePoolLocked()
 }
 
 func (p *BoundedPool[T]) spaceWaitLocked() <-chan struct{} {
@@ -194,22 +210,34 @@ func (p *BoundedPool[T]) submit(ctx context.Context, item T, wait bool) error {
 			return err
 		}
 		p.ensureRingLocked()
-		if p.reserved < p.cfg.QueueSize && p.ring.push(boundedPoolTask[T]{item: item, enqueuedAt: time.Now()}) {
-			p.reserved++
-			p.queuedDepth.Store(int64(p.reserved))
-			startDispatch := !p.dispatchStarted && p.handler != nil && p.pool != nil
-			if startDispatch {
-				p.dispatchStarted = true
-				p.dispatchWG.Add(1)
+		if p.reserved < p.cfg.QueueSize {
+			var pool *ants.PoolWithFuncGeneric[boundedPoolTask[T]]
+			if p.handler != nil {
+				var err error
+				pool, err = p.ensurePoolLocked()
+				if err != nil {
+					p.mu.Unlock()
+					p.observeAdmission(resultError)
+					return err
+				}
 			}
-			p.mu.Unlock()
-			if startDispatch {
-				goruntimeregistry.SafeGo(p.cfg.Goroutines, p.cfg.Task, p.dispatch)
+			if p.ring.push(boundedPoolTask[T]{item: item, enqueuedAt: time.Now()}) {
+				p.reserved++
+				p.queuedDepth.Store(int64(p.reserved))
+				startDispatch := !p.dispatchStarted && p.handler != nil && pool != nil
+				if startDispatch {
+					p.dispatchStarted = true
+					p.dispatchWG.Add(1)
+				}
+				p.mu.Unlock()
+				if startDispatch {
+					goruntimeregistry.SafeGo(p.cfg.Goroutines, p.cfg.Task, p.dispatch)
+				}
+				p.signalWorkReady()
+				p.observeAdmission(resultOK)
+				p.observeDepth()
+				return nil
 			}
-			p.signalWorkReady()
-			p.observeAdmission(resultOK)
-			p.observeDepth()
-			return nil
 		}
 		if !wait {
 			p.mu.Unlock()
@@ -269,14 +297,16 @@ func (p *BoundedPool[T]) Close(ctx context.Context) error {
 				}
 			}
 		}
-		if p.pool != nil {
+		if pool := p.pool.Load(); pool != nil {
 			releaseOwnedPool(
 				p.cfg.Goroutines,
 				p.cfg.Task,
-				func() error { return p.pool.ReleaseTimeout(p.cfg.ReleaseTimeout) },
-				p.pool.Running,
+				func() error { return pool.ReleaseTimeout(p.cfg.ReleaseTimeout) },
+				pool.Running,
 				p.unregisterPool,
 			)
+		} else if p.unregisterPool != nil {
+			p.unregisterPool()
 		}
 		p.cancel()
 	})
@@ -294,8 +324,8 @@ func (p *BoundedPool[T]) poolStats() goruntimeregistry.PoolStats {
 		QueueCapacity: int64(p.cfg.QueueSize),
 		RejectedTotal: p.rejected.Load(),
 	}
-	if p.pool != nil {
-		stats.Goroutines = poolGoroutines(p.pool.Running(), p.pool.IsClosed())
+	if pool := p.pool.Load(); pool != nil {
+		stats.Goroutines = poolGoroutines(pool.Running(), pool.IsClosed())
 	}
 	return stats
 }
@@ -374,9 +404,15 @@ func (p *BoundedPool[T]) drainQueue(retryTimer **time.Timer) {
 }
 
 func (p *BoundedPool[T]) submitToExecutor(task boundedPoolTask[T], retryTimer **time.Timer) bool {
+	pool, poolErr := p.ensurePool()
+	if poolErr != nil {
+		p.releaseSlots(1)
+		p.observeDepth()
+		return false
+	}
 	for {
 		p.taskWG.Add(1)
-		err := p.pool.Invoke(task)
+		err := pool.Invoke(task)
 		if err == nil {
 			// Release the slot inside runTask on worker entry so the handler
 			// always observes freed queue capacity even if it starts before
@@ -525,8 +561,8 @@ func (p *BoundedPool[T]) observeTask(result string, err error, duration time.Dur
 
 func (p *BoundedPool[T]) observeWorker(running int) {
 	waiting := 0
-	if p.pool != nil {
-		waiting = p.pool.Waiting()
+	if pool := p.pool.Load(); pool != nil {
+		waiting = pool.Waiting()
 	}
 	p.observe(BoundedPoolObservation{
 		Name:          p.cfg.Name,
