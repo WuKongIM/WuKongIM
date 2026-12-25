@@ -58,7 +58,11 @@ func (r *Reactor) loop() {
 			r.handle(events[i])
 			events[i] = Event{}
 		}
-		r.drainBuf = events[:0]
+		if cap(events) > defaultReactorDrain {
+			r.drainBuf = make([]Event, 0, defaultReactorInitialDrain)
+		} else {
+			r.drainBuf = events[:0]
+		}
 		r.processDue(time.Now())
 	}
 }
@@ -267,7 +271,11 @@ func (r *Reactor) failQueuedEvents(err error) []detachedStoreHandle {
 			}
 			events[i] = Event{}
 		}
-		r.drainBuf = events[:0]
+		if cap(events) > defaultReactorDrain {
+			r.drainBuf = make([]Event, 0, defaultReactorInitialDrain)
+		} else {
+			r.drainBuf = events[:0]
+		}
 	}
 }
 

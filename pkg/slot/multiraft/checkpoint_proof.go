@@ -32,7 +32,14 @@ type CheckpointStateMachine interface {
 }
 
 // MarshalBinary returns the bounded, versioned opaque proof stored by the FSM.
-func (p RecoveryCheckpoint) MarshalBinary() ([]byte, error) { return encodeCheckpointProof(p) }
+func (p RecoveryCheckpoint) MarshalBinary() ([]byte, error) { return appendCheckpointProof(nil, p) }
+
+// AppendBinary appends the canonical JSON recovery checkpoint proof to dst,
+// allowing hot Slot apply paths to reuse a scratch buffer without per-commit
+// heap allocations.
+func (p RecoveryCheckpoint) AppendBinary(dst []byte) ([]byte, error) {
+	return appendCheckpointProof(dst, p)
+}
 
 // RecoveryCheckpoint binds a durable FSM state to one exact Raft history and
 // ownership set. The metadata adapter additionally binds the proof to its
@@ -255,19 +262,33 @@ func appendJSONUint64Slice(dst []byte, vals []uint64) []byte {
 	return append(dst, ']')
 }
 
-// encodeCheckpointProof encodes proof into the exact canonical JSON byte layout
-// produced by encoding/json.Marshal without reflection overhead on the common
-// ASCII ClusterID hot path.
 func encodeCheckpointProof(proof RecoveryCheckpoint) ([]byte, error) {
+	return appendCheckpointProof(nil, proof)
+}
+
+// appendCheckpointProof appends proof into dst using the exact canonical JSON
+// byte layout produced by encoding/json.Marshal without reflection overhead on
+// the common ASCII ClusterID hot path.
+func appendCheckpointProof(dst []byte, proof RecoveryCheckpoint) ([]byte, error) {
 	if !isPlainJSONASCII(proof.ClusterID) {
-		return json.Marshal(proof)
+		raw, err := json.Marshal(proof)
+		if err != nil {
+			return nil, err
+		}
+		return append(dst, raw...), nil
 	}
 	baseEst := 624
 	if proof.SnapshotIndex != 0 {
 		baseEst = 688
 	}
 	est := baseEst + len(proof.ClusterID) + 12*(len(proof.ConfState.Voters)+len(proof.ConfState.Learners)+len(proof.ConfState.VotersOutgoing)+len(proof.ConfState.LearnersNext))
-	buf := make([]byte, 0, est)
+	var buf []byte
+	if cap(dst)-len(dst) >= est {
+		buf = dst
+	} else {
+		buf = make([]byte, len(dst), len(dst)+est)
+		copy(buf, dst)
+	}
 	buf = append(buf, `{"Version":`...)
 	buf = strconv.AppendUint(buf, uint64(proof.Version), 10)
 	buf = append(buf, `,"ClusterID":"`...)

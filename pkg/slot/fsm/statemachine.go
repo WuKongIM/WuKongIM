@@ -57,6 +57,10 @@ type stateMachine struct {
 	forwardDelta       func(context.Context, multiraft.SlotID, multiraft.Command) error
 	appliedDeltaMu     sync.Mutex
 	appliedDelta       map[deltaReplayKey]struct{}
+	// proofEncodeMu guards the reusable proof encoding scratch buffer used by
+	// stageRecoveryCheckpoint so RecoveryCheckpoint JSON encoding avoids per-apply allocations.
+	proofEncodeMu  sync.Mutex
+	proofEncodeBuf []byte
 }
 
 // NewStateMachine creates a state machine for the given slot.

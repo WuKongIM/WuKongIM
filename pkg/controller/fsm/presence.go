@@ -96,8 +96,53 @@ func (sm *StateMachine) applyClaimPresenceGeneration(next *state.ClusterState, i
 	if index <= previous.Generation {
 		return reject(ReasonPresenceGenerationConflict)
 	}
-	before := next.Clone()
 	generation := state.PresenceGeneration{Fence: claim.Fence, OwnerSetEpoch: claim.OwnerSetEpoch, ServingBoot: claim.ServingBoot, Generation: index, PreviousGeneration: claim.ExpectedGeneration, AppliedRaftIndex: index}
+	if next.IsNormalized() {
+		// Normalized states only mutate one Presence.Generations entry plus
+		// Revision/UpdatedAt; insert/update in sorted HashSlot order and roll
+		// back only those fields on validation failure instead of cloning all
+		// 256 PresenceGenerations.
+		prevRevision := next.Revision
+		prevUpdatedAt := next.UpdatedAt
+		var (
+			prevGen  state.PresenceGeneration
+			insertAt int
+		)
+		if position >= 0 {
+			prevGen = next.Presence.Generations[position]
+			next.Presence.Generations[position] = generation
+		} else {
+			insertAt = len(next.Presence.Generations)
+			for i := range next.Presence.Generations {
+				if next.Presence.Generations[i].Fence.HashSlot > claim.Fence.HashSlot {
+					insertAt = i
+					break
+				}
+			}
+			next.Presence.Generations = append(next.Presence.Generations, state.PresenceGeneration{})
+			copy(next.Presence.Generations[insertAt+1:], next.Presence.Generations[insertAt:])
+			next.Presence.Generations[insertAt] = generation
+		}
+		next.Revision++
+		next.UpdatedAt = nextUpdatedAt(prevUpdatedAt, cmd.IssuedAt)
+		if err := next.Validate(); err != nil {
+			next.Revision = prevRevision
+			next.UpdatedAt = prevUpdatedAt
+			if position >= 0 {
+				next.Presence.Generations[position] = prevGen
+			} else {
+				copy(next.Presence.Generations[insertAt:], next.Presence.Generations[insertAt+1:])
+				last := len(next.Presence.Generations) - 1
+				next.Presence.Generations[last] = state.PresenceGeneration{}
+				next.Presence.Generations = next.Presence.Generations[:last]
+			}
+			return reject(ReasonInvalidState)
+		}
+		result := changed()
+		result.PresenceGeneration = &generation
+		return result
+	}
+	before := next.Clone()
 	if position < 0 {
 		next.Presence.Generations = append(next.Presence.Generations, generation)
 	} else {

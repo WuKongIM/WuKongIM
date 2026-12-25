@@ -118,7 +118,7 @@ func TestMetaBatchRecoveryAndLazyTableRowsOptContract(t *testing.T) {
 		eb := mdb.engine.NewBatch()
 		defer eb.Close()
 
-		state := &b.commitState
+		state := b.ensureCommitState()
 		state.keyScratch1 = b.pooledBufs.keyScratch1[:0]
 		state.valueSlab = append(b.pooledBufs.valueSlab[:0], "prior-overlay-bytes"...)
 		priorView := state.valueSlab[:len("prior-overlay-bytes")]
@@ -138,7 +138,7 @@ func TestMetaBatchRecoveryAndLazyTableRowsOptContract(t *testing.T) {
 			b := mdb.NewBatch()
 			require.NoError(t, b.SetSlotRecoveryCheckpointAt(1, uint64(i+1), proof, epoch))
 			eb := mdb.engine.NewBatch()
-			state := &b.commitState
+			state := b.ensureCommitState()
 			if b.pooledBufs != nil {
 				state.keyScratch1 = b.pooledBufs.keyScratch1[:0]
 				state.valueSlab = b.pooledBufs.valueSlab[:0]
@@ -152,7 +152,7 @@ func TestMetaBatchRecoveryAndLazyTableRowsOptContract(t *testing.T) {
 		defer b.Close()
 		eb := mdb.engine.NewBatch()
 		defer eb.Close()
-		state := &b.commitState
+		state := b.ensureCommitState()
 		state.keyScratch1 = b.pooledBufs.keyScratch1[:0]
 		state.valueSlab = b.pooledBufs.valueSlab[:0]
 		require.NoError(t, b.SetSlotRecoveryCheckpointAt(1, 100, proof, epoch))
