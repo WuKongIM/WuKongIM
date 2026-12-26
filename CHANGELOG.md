@@ -6,6 +6,16 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+## [v3.4.1] - 2026-12-26
+
+### 🔒 Security / 安全
+
+- Upgrade the Go toolchain and Docker builder image to `Go 1.26.12` (`golang:1.26.12-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0`, fixing Go standard library `CVE-2026-97044`, `CVE-2026-97048`, `CVE-2026-97049`, and `CVE-2026-97053`), upgrade `golang.org/x/net` to `v0.65.0` and `golang.org/x/crypto` to `v0.62.0` in the root Go module (`CVE-2026-97044`), and pin `golang.org/x/net@v0.65.0` plus `golang.org/x/crypto@v0.62.0` in the embedded Prometheus Docker build (`3.14.0-wukongim.6`), clearing all `CRITICAL` and `HIGH` Trivy findings across `wukongim`, `wkcli`, and embedded Prometheus. / 将 Go 构建工具链与 Docker 编译基础镜像升级至 `Go 1.26.12`（`golang:1.26.12-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0`，修复 Go 标准库 `CVE-2026-97044`、`CVE-2026-97048`、`CVE-2026-97049` 与 `CVE-2026-97053`），将根模块与内嵌 Prometheus Docker 构建（`3.14.0-wukongim.6`）中的 `golang.org/x/net` 升级至 `v0.65.0`（修复 `CVE-2026-97044`）、`golang.org/x/crypto` 升级至 `v0.62.0`，清零 `wukongim`、`wkcli` 与内嵌 Prometheus 二进制的全部 Trivy `CRITICAL`/`HIGH` 漏洞。
+
+### ⬆️ Upgrade Notes / 升级说明
+
+- `v3.4.1` is the first published `v3.4.x` release (`v3.4.0` was withheld before publication by the Trivy vulnerability gate) and includes every feature, performance improvement, and bug fix listed under `v3.4.0` below (8-language Manager & 15-Demo i18n, 8 new interactive Live Demos completing the 15-Demo catalog, sharded `MessageDB` adaptive WAL `F_FULLFSYNC` wave coalescing & scalable idempotency Bloom layers, compact binary cluster RPCs `115`/`116`/`117` with automatic rolling-upgrade fallback, ~177 MiB/node idle live heap & >4,100 idle startup goroutine reductions, zero-alloc unchanged Prometheus scrapes, `#1307` sender self-echo `RedDot=false` fix, `gnet` `loopOutboundQueue` anchor-close deadlock fix, batched follower repair & active-leader `FetchForLocalRepair` livelock fixes, and `#1273` `HashSlots.Revision` stabilization). `v3.4.1` is 100% wire-, storage-, configuration-, and public-API-compatible with `v3.3.1`, supporting zero-downtime rolling upgrades and direct binary rollback without data migration. / `v3.4.1` 是首个公开发布的 `v3.4.x` 正式版本（`v3.4.0` 在发布前被 Trivy 安全门禁拦截且未公开发布），包含下方 `v3.4.0` 节内的全部新功能、性能优化与问题修复（Manager 与 15 个 Demo 的完整 8 语言国际化、补齐 15 场景交互式在线 Demo 矩阵、多分片 `MessageDB` 自适应 WAL `F_FULLFSYNC` 提交波次合流与几何扩展幂等 Bloom 过滤、带滚动升级自动回退的紧凑二进制集群 RPC `115`/`116`/`117`、单节点约 177 MiB 常驻堆与逾 4,100 个空闲启动协程削减、未变更 Prometheus 抓取零分配、`#1307` 发送方自身回显 `RedDot=false` 修复、`gnet` `loopOutboundQueue` 锚点关闭死锁修复、批量副本追赶与活跃主节点 `FetchForLocalRepair` 活锁修复，以及 `#1273` `HashSlots.Revision` 路由版本稳定化）。`v3.4.1` 与 `v3.3.1` 在网络协议、磁盘存储、配置项及公开 API 上 100% 兼容，支持零停机滚动升级与无需数据迁移的二进制直接回滚。
+
 ## [v3.4.0] - 2026-12-26
 
 ### 🚀 New Features / 新功能

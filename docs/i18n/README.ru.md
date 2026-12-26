@@ -349,7 +349,7 @@ curl -fsS -X POST http://127.0.0.1:5001/message/send \
 
 ## Сборка и участие в разработке
 
-Репозиторий закреплён на версии **Go 1.26.10**. Ознакомьтесь с [руководством по конфигурации](https://docs.githubim.com/en/server/configuration/), [соглашениями репозитория](../../AGENTS.md) и [руководством по CI](../../docs/development/CI.md).
+Репозиторий закреплён на версии **Go 1.26.12**. Ознакомьтесь с [руководством по конфигурации](https://docs.githubim.com/en/server/configuration/), [соглашениями репозитория](../../AGENTS.md) и [руководством по CI](../../docs/development/CI.md).
 
 ```bash
 GOWORK=off go build ./cmd/wukongim ./cmd/wkcli

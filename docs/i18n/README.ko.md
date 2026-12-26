@@ -349,7 +349,7 @@ curl -fsS -X POST http://127.0.0.1:5001/message/send \
 
 ## 빌드 및 기여하기
 
-이 저장소는 **Go 1.26.10** 버전을 사용합니다. [설정 가이드](https://docs.githubim.com/en/server/configuration/), [저장소 컨벤션](../../AGENTS.md), [CI 가이드](../../docs/development/CI.md)를 참고해 주세요.
+이 저장소는 **Go 1.26.12** 버전을 사용합니다. [설정 가이드](https://docs.githubim.com/en/server/configuration/), [저장소 컨벤션](../../AGENTS.md), [CI 가이드](../../docs/development/CI.md)를 참고해 주세요.
 
 ```bash
 GOWORK=off go build ./cmd/wukongim ./cmd/wkcli

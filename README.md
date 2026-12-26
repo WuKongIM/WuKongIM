@@ -349,7 +349,7 @@ An open-source, self-hosted enterprise messaging product with native clients for
 
 ## Build & Contribute
 
-The repository pins **Go 1.26.10**. See the [configuration guide](https://docs.githubim.com/en/server/configuration/), [repository conventions](./AGENTS.md), and [CI guide](./docs/development/CI.md).
+The repository pins **Go 1.26.12**. See the [configuration guide](https://docs.githubim.com/en/server/configuration/), [repository conventions](./AGENTS.md), and [CI guide](./docs/development/CI.md).
 
 ```bash
 GOWORK=off go build ./cmd/wukongim ./cmd/wkcli
