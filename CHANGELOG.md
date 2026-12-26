@@ -6,6 +6,16 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+## [v3.4.2] - 2026-12-26
+
+### 🐛 Bug Fixes / 问题修复
+
+- Prevent single-Slot point `ReadBarrier` calls in `pkg/slot/multiraft` from re-arming `4 ms` synchronized `ReadWave` timers out of `12 ms` multi-Slot phase-lock idle grace (`shouldJoinArmedReadWave` and `nextReadWavePaced`): single-Slot point reads still join an already-armed synchronized wave and still coalesce behind in-flight `ReadIndex` quorum rounds (flushing immediately upon round confirmation), eliminating a `10×` bistable latency amplification (`~48 ms → ~445 ms+`) on multi-round sequential single-Slot read loops such as `/conversation/sync` hidden-candidate replenishment while preserving multi-Slot `ReadBarriers` phase-locked wave coalescing. / 修复 `pkg/slot/multiraft` 中单 Slot 点查 `ReadBarrier` 在多 Slot `12 ms` 锁相空闲宽限期内反复自我重武装 `4 ms` `ReadWave` 波次定时器的问题（`shouldJoinArmedReadWave` 与 `nextReadWavePaced`）：单 Slot 点查在已有活跃武装波次时仍正常并入合批、在已有在途 `ReadIndex` 轮次时仍正常合并并在轮次确认后即刻刷新，彻底消除 `/conversation/sync` 隐藏会话逐条补齐等多轮串行单 Slot 读路径上的 `10×` 双稳态延迟放大（`~48 ms → ~445 ms+`），同时完整保留多 Slot `ReadBarriers` 的跨周期锁相合批能力。
+
+### ⬆️ Upgrade Notes / 升级说明
+
+- `v3.4.2` is the first published `v3.4.x` release (`v3.4.0` was withheld before publication by the Trivy vulnerability gate and `v3.4.1` was withheld before publication by the `conversation-qps` `/conversation/sync` `hidden_after_99_visible` P99 release gate) and includes every security fix, feature, performance improvement, and bug fix listed under `v3.4.1` and `v3.4.0` below (Go `1.26.12` toolchain & `golang.org/x/net v0.65.0` security upgrades, 8-language Manager & 15-Demo i18n, 15-scenario interactive Live Demo catalog, sharded `MessageDB` adaptive WAL `F_FULLFSYNC` wave coalescing & scalable idempotency Bloom layers, compact binary cluster RPCs `115`/`116`/`117` with automatic rolling-upgrade fallback, ~177 MiB/node idle live heap & >4,100 idle startup goroutine reductions, zero-alloc unchanged Prometheus scrapes, `#1307` sender self-echo `RedDot=false` fix, `gnet` `loopOutboundQueue` anchor-close deadlock fix, batched follower repair & active-leader `FetchForLocalRepair` livelock fixes, and `#1273` `HashSlots.Revision` stabilization). `v3.4.2` is 100% wire-, storage-, configuration-, and public-API-compatible with `v3.3.1`, supporting zero-downtime rolling upgrades and direct binary rollback without data migration. / `v3.4.2` 是首个公开发布的 `v3.4.x` 正式版本（`v3.4.0` 与 `v3.4.1` 分别在发布前被 Trivy 安全门禁与 `conversation-qps` `/conversation/sync` 隐藏会话 P99 门禁拦截且均未公开发布），包含下方 `v3.4.1` 与 `v3.4.0` 节内的全部安全修复、新功能、性能优化与问题修复（Go `1.26.12` 工具链与 `golang.org/x/net v0.65.0` 安全升级、Manager 与 15 个 Demo 的完整 8 语言国际化、15 场景交互式在线 Demo 矩阵、多分片 `MessageDB` 自适应 WAL `F_FULLFSYNC` 提交波次合流与几何扩展幂等 Bloom 过滤、带滚动升级自动回退的紧凑二进制集群 RPC `115`/`116`/`117`、单节点约 177 MiB 常驻堆与逾 4,100 个空闲启动协程削减、未变更 Prometheus 抓取零分配、`#1307` 发送方自身回显 `RedDot=false` 修复、`gnet` `loopOutboundQueue` 锚点关闭死锁修复、批量副本追赶与活跃主节点 `FetchForLocalRepair` 活锁修复，以及 `#1273` `HashSlots.Revision` 路由版本稳定化）。`v3.4.2` 与 `v3.3.1` 在网络协议、磁盘存储、配置项及公开 API 上 100% 兼容，支持零停机滚动升级与无需数据迁移的二进制直接回滚。
+
 ## [v3.4.1] - 2026-12-26
 
 ### 🔒 Security / 安全

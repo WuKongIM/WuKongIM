@@ -945,11 +945,14 @@ func (r *Runtime) readBarrier(ctx context.Context, slotID SlotID) (err error) {
 	}
 	if !g.readBarrierTracing {
 		now := time.Now()
-		allowPacedWave := r.shouldParkIntoReadWave(now)
+		allowPacedWave := r.shouldJoinArmedReadWave(now)
 		if parked, waveLen := g.tryParkReadBarrierNextWaveWithPacing(request, allowPacedWave, now); parked {
-			// Parked into the active next-wave queue; the synchronized wave
-			// flusher, in-flight round completion, or next tick flushes this wave.
-			r.registerReadWaveSlot(g, now, waveLen)
+			// Parked into the active next-wave queue; register on the Runtime wave
+			// list when joining an already-armed synchronized wave, while pure
+			// in-flight single-Slot piggybacks flush immediately on round confirm.
+			if allowPacedWave {
+				r.registerReadWaveSlot(g, now, waveLen)
+			}
 		} else if g.isMultiVoterLeader() && r.tryInlineReadBarrier(g, request, nil) {
 			// Issued inline on an idle multi-voter leader without waking a worker.
 		} else {
@@ -1099,6 +1102,22 @@ func (r *Runtime) shouldParkIntoReadWave(now time.Time) bool {
 	return r.isReadWavePhaseLockedLocked(now)
 }
 
+// shouldJoinArmedReadWave reports whether an already-armed synchronized
+// cross-Slot ReadBarrier wave is currently open. Single-Slot point ReadBarrier
+// calls join an open wave when one is already armed, but never re-arm a fresh
+// wave from idle phase-lock grace on their own so sequential single-Slot loops
+// cannot trap into N * readWaveWindow latency amplification.
+func (r *Runtime) shouldJoinArmedReadWave(now time.Time) bool {
+	if r == nil {
+		return false
+	}
+	r.readWaveMu.Lock()
+	ok := r.readWaveWindow > 0 && !r.readWaveClosed &&
+		r.readWaveArmed && !r.readWaveFlushEarly && now.Before(r.readWaveDeadline)
+	r.readWaveMu.Unlock()
+	return ok
+}
+
 func (r *Runtime) isReadWavePhaseLockedLocked(now time.Time) bool {
 	if !r.readWaveLastCoalesced {
 		return false
@@ -1168,6 +1187,10 @@ func (r *Runtime) registerReadWaveSlot(g *slot, now time.Time, waveLen int) {
 // the Runtime's open or phase-locked synchronized cross-Slot wave deadline
 // instead of emitting an isolated single-Slot ReadIndex round immediately.
 func (r *Runtime) shouldHoldReadWave(g *slot, waveLen int, parkedSince time.Time) bool {
+	return r.shouldHoldReadWaveWithRearm(g, waveLen, parkedSince, true)
+}
+
+func (r *Runtime) shouldHoldReadWaveWithRearm(g *slot, waveLen int, parkedSince time.Time, allowRearm bool) bool {
 	if r == nil || g == nil || waveLen >= readBarrierWaveFlushThreshold {
 		return false
 	}
@@ -1181,7 +1204,7 @@ func (r *Runtime) shouldHoldReadWave(g *slot, waveLen int, parkedSince time.Time
 			if !r.readWaveFlushEarly && now.Before(r.readWaveDeadline) {
 				held = true
 			}
-		} else if r.isReadWavePhaseLockedLocked(now) {
+		} else if allowRearm && r.isReadWavePhaseLockedLocked(now) {
 			r.readWaveArmed = true
 			r.readWaveDeadline = r.nextReadWaveDeadlineLocked(now)
 			wake = true
@@ -1491,9 +1514,13 @@ func (g *slot) tryParkReadBarrierNextWaveWithPacing(request *readBarrierRequest,
 	if len(g.nextReadWave) == 0 {
 		g.nextReadWaveTerm = g.status.Term
 		g.nextReadWaveSince = now
+		g.nextReadWavePaced = false
 	} else if g.nextReadWaveTerm != g.status.Term {
 		g.mu.Unlock()
 		return false, 0
+	}
+	if allowPacedWave {
+		g.nextReadWavePaced = true
 	}
 	g.nextReadWave = append(g.nextReadWave, request)
 	waveLen := len(g.nextReadWave)
@@ -1507,6 +1534,7 @@ func (g *slot) tryParkReadBarrierNextWaveWithPacing(request *readBarrierRequest,
 func (g *slot) takeNextReadWaveLocked() []*readBarrierRequest {
 	wave := g.nextReadWave
 	g.nextReadWaveSince = time.Time{}
+	g.nextReadWavePaced = false
 	if g.nextReadWaveScratch != nil {
 		g.nextReadWave = g.nextReadWaveScratch[:0]
 		g.nextReadWaveScratch = nil
@@ -1542,8 +1570,9 @@ func (g *slot) flushNextReadWaveIfIdle() bool {
 	}
 	waveLen := len(g.nextReadWave)
 	parkedSince := g.nextReadWaveSince
+	paced := g.nextReadWavePaced
 	g.mu.Unlock()
-	if g.runtime != nil && g.runtime.shouldHoldReadWave(g, waveLen, parkedSince) {
+	if g.runtime != nil && g.runtime.shouldHoldReadWaveWithRearm(g, waveLen, parkedSince, paced) {
 		return false
 	}
 	g.mu.Lock()
@@ -1569,10 +1598,11 @@ func (g *slot) flushNextReadWaveForTick() bool {
 	}
 	waveLen := len(g.nextReadWave)
 	parkedSince := g.nextReadWaveSince
+	paced := g.nextReadWavePaced
 	unconfirmed := g.unconfirmedReadRounds
 	g.mu.Unlock()
 	if g.runtime != nil && (unconfirmed == 0 || !parkedSince.IsZero()) &&
-		g.runtime.shouldHoldReadWave(g, waveLen, parkedSince) {
+		g.runtime.shouldHoldReadWaveWithRearm(g, waveLen, parkedSince, paced) {
 		return false
 	}
 	return g.flushNextReadWave()
@@ -1885,6 +1915,7 @@ func (g *slot) failNextReadWaveLocked(err error) {
 	}
 	clear(wave)
 	g.nextReadWaveSince = time.Time{}
+	g.nextReadWavePaced = false
 	if cap(wave) <= maxRetainedReadWaveCap {
 		g.nextReadWave = wave[:0]
 	} else {
