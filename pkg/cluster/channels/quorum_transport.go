@@ -36,7 +36,7 @@ const (
 	maxPooledQuorumExchangeCap        = replication.MaxExchangeBatchItems
 	maxPooledQuorumExchangeRecordsCap = 1024
 	maxPooledQuorumExchangeFree       = 64
-	maxPooledQuorumExchangeBgFree     = 4
+	maxPooledQuorumExchangeBgFree     = 16
 
 	// defaultQuorumCompactRetryInterval bounds how long a peer that returned
 	// ErrServiceNotFound on RPCChannelQuorumExchangeCompact falls back directly

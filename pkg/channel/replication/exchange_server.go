@@ -14,7 +14,7 @@ const (
 	// (256) and freelist bound with peak peer+local worker concurrency (64).
 	maxPooledExchangeServerCap    = MaxExchangeBatchItems
 	maxPooledExchangeServerFree   = 64
-	maxPooledExchangeServerBgFree = 4
+	maxPooledExchangeServerBgFree = 16
 )
 
 type channelOperationKey struct {

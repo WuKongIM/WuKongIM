@@ -21,6 +21,7 @@ const (
 	defaultFlushWindow             = 500 * time.Microsecond
 	defaultAdaptiveBurstIdleWindow = 25 * time.Millisecond
 	defaultInFlightCoalesceWindow  = 12 * time.Millisecond
+	maxInFlightCoalesceWindow      = 48 * time.Millisecond
 	defaultQueueSize               = 1024
 	maxConsecutiveHigh             = 8
 )
@@ -115,6 +116,11 @@ type Config struct {
 	// the next arrival still counts as part of an active burst when
 	// AdaptiveBurstFlushWindow is enabled. Zero defaults to 25 ms.
 	AdaptiveBurstIdleWindow time.Duration
+	// PostSyncJoinWindow bounds how briefly after a completed sibling physical
+	// commit a returning shard skips in-flight deferral (and clamps wider
+	// FlushWindow timers) so it can build and join Pebble's post-sync
+	// WALMinSyncInterval wave. Zero derives 85% of db.WALMinSyncInterval() when positive.
+	PostSyncJoinWindow time.Duration
 	// QueueSize bounds waiting requests.
 	QueueSize int
 	// Shards routes logical requests across independent coordinators by partition. One keeps serial behavior.
@@ -315,11 +321,16 @@ type coordinatorShard struct {
 // shardCommitGate tracks whether any shard of a multi-shard Coordinator is
 // currently executing physical commitFunc on the shared engine.DB, allowing
 // sibling collector loops to keep coalescing incoming arrivals while the WAL
-// flusher is busy and wake immediately upon completion.
+// flusher is busy, wake immediately on every completed physical commit without
+// chain-locking behind overlapping flushes, and join Pebble's post-sync
+// WALMinSyncInterval launch window together.
 type shardCommitGate struct {
-	mu       sync.Mutex
-	inFlight int
-	doneCh   chan struct{}
+	mu                 sync.Mutex
+	inFlight           int
+	wakeCh             chan struct{}
+	lastDoneAt         time.Time
+	lastCommitDuration time.Duration
+	postSyncJoinWindow time.Duration
 }
 
 func (g *shardCommitGate) begin() {
@@ -328,36 +339,83 @@ func (g *shardCommitGate) begin() {
 	}
 	g.mu.Lock()
 	g.inFlight++
-	if g.inFlight == 1 {
-		g.doneCh = make(chan struct{})
+	if g.wakeCh == nil {
+		g.wakeCh = make(chan struct{})
 	}
 	g.mu.Unlock()
 }
 
-func (g *shardCommitGate) end() {
+func (g *shardCommitGate) end(now time.Time, commitDuration time.Duration) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	if g.inFlight > 0 {
 		g.inFlight--
-		if g.inFlight == 0 && g.doneCh != nil {
-			close(g.doneCh)
-			g.doneCh = nil
+	}
+	if !now.IsZero() {
+		g.lastDoneAt = now
+	}
+	if commitDuration > 0 {
+		decayed := g.lastCommitDuration * 3 / 4
+		if commitDuration >= decayed {
+			g.lastCommitDuration = commitDuration
+		} else {
+			g.lastCommitDuration = decayed
+		}
+	}
+	if g.wakeCh != nil {
+		close(g.wakeCh)
+		if g.inFlight > 0 {
+			g.wakeCh = make(chan struct{})
+		} else {
+			g.wakeCh = nil
 		}
 	}
 	g.mu.Unlock()
 }
 
-func (g *shardCommitGate) waitChan() (<-chan struct{}, bool) {
-	if g == nil {
-		return nil, false
+func (g *shardCommitGate) remainingPostSyncCollectWindow(now time.Time) (time.Duration, bool) {
+	if g == nil || g.postSyncJoinWindow <= 0 {
+		return 0, false
 	}
 	g.mu.Lock()
-	ch := g.doneCh
-	active := g.inFlight > 0 && ch != nil
+	lastDone := g.lastDoneAt
 	g.mu.Unlock()
-	return ch, active
+	if lastDone.IsZero() {
+		return 0, false
+	}
+	target := g.postSyncJoinWindow * 7 / 8
+	if target <= 0 {
+		target = g.postSyncJoinWindow
+	}
+	elapsed := now.Sub(lastDone)
+	if elapsed < 0 || elapsed >= target {
+		return 0, false
+	}
+	return target - elapsed, true
+}
+
+func (g *shardCommitGate) waitState(now time.Time, baseCeiling time.Duration) (<-chan struct{}, time.Duration, bool) {
+	if g == nil {
+		return nil, 0, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inFlight <= 0 || g.wakeCh == nil {
+		return nil, 0, false
+	}
+	if g.postSyncJoinWindow > 0 && !g.lastDoneAt.IsZero() && now.Sub(g.lastDoneAt) <= g.postSyncJoinWindow {
+		return nil, 0, false
+	}
+	ceiling := baseCeiling
+	if g.lastCommitDuration > 0 {
+		adaptive := min(g.lastCommitDuration*2, maxInFlightCoalesceWindow)
+		if adaptive > ceiling {
+			ceiling = adaptive
+		}
+	}
+	return g.wakeCh, ceiling, true
 }
 
 // NewCoordinator starts a commit coordinator for db.
@@ -373,7 +431,13 @@ func NewCoordinator(db *engine.DB, cfg Config) *Coordinator {
 		var gate *shardCommitGate
 		var coalesceWindow time.Duration
 		if cfg.FlushWindow > 0 {
-			gate = &shardCommitGate{}
+			joinWindow := cfg.PostSyncJoinWindow
+			if joinWindow <= 0 && db != nil {
+				if minSync := db.WALMinSyncInterval(); minSync > 0 {
+					joinWindow = minSync * 17 / 20
+				}
+			}
+			gate = &shardCommitGate{postSyncJoinWindow: joinWindow}
 			coalesceWindow = max(cfg.FlushWindow, defaultInFlightCoalesceWindow)
 		}
 		c.shards = make([]coordinatorShard, cfg.Shards)
@@ -754,12 +818,18 @@ func (c *Coordinator) nextRequest() (pendingRequest, bool) {
 }
 
 func (c *Coordinator) flushWindowFor(now time.Time) time.Duration {
+	window := c.cfg.FlushWindow
 	if c.cfg.AdaptiveBurstFlushWindow > c.cfg.FlushWindow &&
 		!c.lastCommitFinishedAt.IsZero() &&
 		now.Sub(c.lastCommitFinishedAt) <= c.cfg.AdaptiveBurstIdleWindow {
-		return c.cfg.AdaptiveBurstFlushWindow
+		window = c.cfg.AdaptiveBurstFlushWindow
 	}
-	return c.cfg.FlushWindow
+	if window > 0 && c.commitGate != nil {
+		if rem, ok := c.commitGate.remainingPostSyncCollectWindow(now); ok && rem < window {
+			return rem
+		}
+	}
+	return window
 }
 
 func (c *Coordinator) collect(first pendingRequest) requestBatch {
@@ -866,11 +936,12 @@ func (c *Coordinator) coalesceWhileSiblingInFlight(
 	if batch.closed || c.limitReached(batch) || c.commitGate == nil || c.inFlightCoalesceWindow <= baseWindow {
 		return batch
 	}
-	inFlightDone, active := c.commitGate.waitChan()
-	if !active {
+	now := time.Now()
+	inFlightDone, ceiling, active := c.commitGate.waitState(now, c.inFlightCoalesceWindow)
+	if !active || ceiling <= baseWindow {
 		return batch
 	}
-	remaining := c.inFlightCoalesceWindow - time.Since(collectStarted)
+	remaining := ceiling - now.Sub(collectStarted)
 	if remaining <= 0 {
 		return batch
 	}
@@ -1035,16 +1106,16 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 	c.commitGate.begin()
 	defer func() {
 		if !gateEnded {
-			c.commitGate.end()
+			c.commitGate.end(time.Now(), 0)
 		}
 	}()
 	commitErr := commitFunc(batch)
+	commitEnded := time.Now()
+	commitDuration := commitEnded.Sub(commitStarted)
 	gateEnded = true
-	c.commitGate.end()
+	c.commitGate.end(commitEnded, commitDuration)
 	if commitErr != nil {
 		err := commitErr
-		commitEnded := time.Now()
-		commitDuration := commitEnded.Sub(commitStarted)
 		reqs.phaseEnd(rpctrace.CommitPhaseDurable, commitEnded)
 		native := batch.CommitStats()
 		reqs.physicalEnd(commitEnded, buildDuration+commitDuration, native, OutcomeUnknown)
@@ -1065,8 +1136,6 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 		reqs.completeAll(SubmitResult{Outcome: OutcomeUnknown, Err: err})
 		return
 	}
-	commitEnded := time.Now()
-	commitDuration := commitEnded.Sub(commitStarted)
 	reqs.phaseEnd(rpctrace.CommitPhaseDurable, commitEnded)
 	native := batch.CommitStats()
 	recycleBatch = true

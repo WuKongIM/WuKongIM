@@ -84,6 +84,9 @@ type DB struct {
 	pdb *pebble.DB
 	// disableSync skips synchronous WAL fsyncs and coordinator timers in unit tests.
 	disableSync bool
+	// walMinSyncInterval retains the effective post-sync WAL fsync hold interval
+	// configured on durable writable engines (zero when disabled or no-sync).
+	walMinSyncInterval time.Duration
 	// sealMu serializes sequence-certified writes only when recovery sealing is enabled.
 	sealMu sync.Mutex
 	seal   *recoverySeal
@@ -168,12 +171,33 @@ func Open(path string, opts Options) (*DB, error) {
 		}
 		return nil, err
 	}
-	return &DB{pdb: pdb, disableSync: disableSync, stalls: stalls, disk: disk, diskHealth: diskHealth, bufferedFS: bufferedFS}, nil
+	var walMinSyncInterval time.Duration
+	if !disableSync && !opts.ReadOnly && opts.WALMinSyncInterval > 0 {
+		walMinSyncInterval = opts.WALMinSyncInterval
+	}
+	return &DB{
+		pdb:                pdb,
+		disableSync:        disableSync,
+		walMinSyncInterval: walMinSyncInterval,
+		stalls:             stalls,
+		disk:               disk,
+		diskHealth:         diskHealth,
+		bufferedFS:         bufferedFS,
+	}, nil
 }
 
 // TestNoSync reports whether this engine instance skips durable filesystem syncs.
 func (e *DB) TestNoSync() bool {
 	return e != nil && e.disableSync
+}
+
+// WALMinSyncInterval reports the effective post-sync minimum interval between
+// consecutive WAL fsyncs on durable writable engines, or zero when disabled.
+func (e *DB) WALMinSyncInterval() time.Duration {
+	if e == nil {
+		return 0
+	}
+	return e.walMinSyncInterval
 }
 
 // Close closes the underlying engine.

@@ -19,7 +19,7 @@ const (
 	maxPooledAppendEntrySlices = 256
 	// Bound GC-surviving append freelists above peak concurrent local+peer workers.
 	maxPooledAppendFreelist   = 256
-	maxPooledAppendBgFreelist = 4
+	maxPooledAppendBgFreelist = 16
 	minPooledAppendSlabCap    = 8
 )
 

@@ -286,7 +286,7 @@ const (
 	// freelist bound with peak peer+local worker concurrency (64).
 	maxPooledStoreSyncCap     = MaxExchangeBatchItems
 	maxPooledStoreSyncFreeLen = 64
-	maxPooledStoreSyncBgFree  = 4
+	maxPooledStoreSyncBgFree  = 16
 )
 
 type storeSyncScratch struct {
