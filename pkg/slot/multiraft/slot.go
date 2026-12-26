@@ -87,6 +87,7 @@ type slot struct {
 	nextReadWaveScratch    []*readBarrierRequest
 	nextReadWaveTerm       uint64
 	nextReadWaveSince      time.Time
+	nextReadWavePaced      bool
 	unconfirmedReadRounds  int
 	unconfirmedRoundLeader *readBarrierRequest
 	readSequence           uint64
