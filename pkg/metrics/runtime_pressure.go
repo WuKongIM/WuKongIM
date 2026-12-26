@@ -40,10 +40,10 @@ type RuntimePressureMetrics struct {
 	// The caches mirror MetricVec children and do not introduce additional label combinations.
 	seriesMu    sync.RWMutex
 	poolSeries  map[runtimePressurePoolKey]runtimePressurePoolSeries
-	queueSeries map[runtimePressureQueueKey]runtimePressureQueueSeries
+	queueSeries map[runtimePressureQueueKey]*runtimePressureQueueSeries
 	// queueEntries holds an immutable copy-on-write snapshot of registered
-	// queue series so scrape-time Collect iterates lock-free without allocating.
-	queueEntries    atomic.Pointer[[]runtimePressureQueueEntry]
+	// queue series pointers so scrape-time Collect iterates lock-free without allocating.
+	queueEntries    atomic.Pointer[[]*runtimePressureQueueSeries]
 	admissionSeries map[runtimePressureResultKey]prometheus.Counter
 	waitSeries      map[runtimePressureResultKey]prometheus.Observer
 	taskSeries      map[runtimePressureTaskKey]prometheus.Observer
@@ -397,7 +397,7 @@ func (m *RuntimePressureMetrics) boundPoolSeries(component, pool string) runtime
 	return series
 }
 
-func (m *RuntimePressureMetrics) boundQueueSeries(component, pool, queue, priority string) runtimePressureQueueSeries {
+func (m *RuntimePressureMetrics) boundQueueSeries(component, pool, queue, priority string) *runtimePressureQueueSeries {
 	key := runtimePressureQueueKey{
 		component: normalizeRuntimePressureLabel(component),
 		pool:      normalizeRuntimePressureLabel(pool),
@@ -416,6 +416,7 @@ func (m *RuntimePressureMetrics) boundQueueSeries(component, pool, queue, priori
 	if series, ok = m.queueSeries[key]; ok {
 		return series
 	}
+	series = &runtimePressureQueueSeries{}
 	var sampleDesc *prometheus.Desc
 	if m.queueDepth != nil {
 		series.depth = m.queueDepth.WithLabelValues(key.component, key.pool, key.queue, key.priority)
@@ -455,13 +456,16 @@ func (m *RuntimePressureMetrics) boundQueueSeries(component, pool, queue, priori
 		constBytesCapacity: series.zeroBytesCapacity,
 	}
 	if m.queueSeries == nil {
-		m.queueSeries = make(map[runtimePressureQueueKey]runtimePressureQueueSeries)
+		m.queueSeries = make(map[runtimePressureQueueKey]*runtimePressureQueueSeries)
 	}
 	m.queueSeries[key] = series
-	entries := make([]runtimePressureQueueEntry, 0, len(m.queueSeries))
-	for k, s := range m.queueSeries {
-		entries = append(entries, runtimePressureQueueEntry{key: k, series: s})
+	var prev []*runtimePressureQueueSeries
+	if prevPtr := m.queueEntries.Load(); prevPtr != nil {
+		prev = *prevPtr
 	}
+	entries := make([]*runtimePressureQueueSeries, len(prev)+1)
+	copy(entries, prev)
+	entries[len(prev)] = series
 	m.queueEntries.Store(&entries)
 	return series
 }

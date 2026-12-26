@@ -523,7 +523,11 @@ func DecodeExchangeBatchResultInto(data []byte, dst []ExchangeItemResult) (Excha
 		items = dst[:count]
 		clear(items)
 	} else {
-		items = make([]ExchangeItemResult, count)
+		allocCap := count
+		if dst != nil && count <= MaxExchangeBatchItems {
+			allocCap = nextPooledResultCap(count)
+		}
+		items = make([]ExchangeItemResult, count, allocCap)
 	}
 	result := ExchangeBatchResult{Version: ExchangeVersion, Items: items}
 	hasFetchProposals := false
@@ -692,7 +696,11 @@ func DecodeExchangeBatchResultCompactInto(data []byte, dst []ExchangeItemResult)
 		items = dst[:count]
 		clear(items)
 	} else {
-		items = make([]ExchangeItemResult, count)
+		allocCap := count
+		if dst != nil && count <= MaxExchangeBatchItems {
+			allocCap = nextPooledResultCap(count)
+		}
+		items = make([]ExchangeItemResult, count, allocCap)
 	}
 	result := ExchangeBatchResult{Version: ExchangeVersion, Items: items}
 	hasFetchProposals := false

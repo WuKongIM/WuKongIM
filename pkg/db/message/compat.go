@@ -373,9 +373,12 @@ const (
 	// Align message SSTable data blocks (32 KiB) and index blocks (256 KiB) with
 	// ~1-2 KiB message records and 16-128 MiB SSTables so flushes and compactions
 	// do not churn millions of 4 KiB blocks or two-level index partitions.
-	messageEngineBlockSize          = 32 << 10
-	messageEngineIndexBlockSize     = 256 << 10
-	messageEngineWALMinSyncInterval = 500 * time.Microsecond
+	messageEngineBlockSize      = 32 << 10
+	messageEngineIndexBlockSize = 256 << 10
+	// A 1ms post-sync WALMinSyncInterval covers the 500µs coordinator FlushWindow
+	// plus ~125µs batch Build so all 4 shards join the same upcoming WAL fsync
+	// wave while keeping idle writes at zero pre-sync delay.
+	messageEngineWALMinSyncInterval = 1 * time.Millisecond
 )
 
 // OpenOptions configures a message DB engine opened by OpenWithOptions.
@@ -934,7 +937,7 @@ const (
 	// (256) and freelist bound with peak peer+local worker concurrency (64).
 	maxPooledByKeyAppendCap    = 256
 	maxPooledByKeyAppendFree   = 64
-	maxPooledByKeyAppendBgFree = 4
+	maxPooledByKeyAppendBgFree = 16
 )
 
 func nextPooledByKeyCap(want int) int {

@@ -771,7 +771,7 @@ const (
 	maxPooledLeaderBatchCap        = 256
 	maxPooledLeaderBatchRecordsCap = 1024
 	maxPooledLeaderBatchFree       = 64
-	maxPooledLeaderBatchBgFree     = 4
+	maxPooledLeaderBatchBgFree     = 16
 )
 
 func nextPooledLeaderBatchCap(want, maxCap int) int {

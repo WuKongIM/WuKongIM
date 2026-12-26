@@ -12,11 +12,6 @@ type runtimePressureQueueCollector struct {
 	metrics *RuntimePressureMetrics
 }
 
-type runtimePressureQueueEntry struct {
-	key    runtimePressureQueueKey
-	series runtimePressureQueueSeries
-}
-
 // runtimePressureConstGauge is an immutable prometheus.Metric whose dto.Gauge
 // Value pointer is wired once at construction and never mutated, allowing
 // scrapes to emit zero depth/bytes and stable capacity series with 0 allocs.
@@ -109,7 +104,7 @@ func (c runtimePressureQueueCollector) Collect(out chan<- prometheus.Metric) {
 
 	dynamicCount := 0
 	for i := range entries {
-		series := &entries[i].series
+		series := entries[i]
 		pub := series.publication
 		pub.mu.Lock()
 		depth := pub.depth
@@ -176,7 +171,7 @@ func (c runtimePressureQueueCollector) Collect(out chan<- prometheus.Metric) {
 	}
 
 	for i := range entries {
-		series := &entries[i].series
+		series := entries[i]
 		snap := &snaps[i]
 		labels := series.promLabels
 

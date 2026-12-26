@@ -1132,7 +1132,7 @@ const (
 	// Align retained drain scratch capacity with MaxExchangeBatchItems (256) so
 	// coalesced 65..256-item quorum batches do not churn large slices every turn.
 	maxPooledPeerDrainCap  = MaxExchangeBatchItems
-	maxPooledBgScratchFree = 4
+	maxPooledBgScratchFree = 16
 )
 
 func nextPooledDrainCap(want int) int {

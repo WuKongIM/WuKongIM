@@ -33,10 +33,15 @@ func (m *PresenceMetrics) SetRecoverySnapshot(snapshot func() PresenceRecoverySn
 
 // One scrape captures scalar state once, then emits immutable metrics without
 // holding the callback lock or the runtime's ownership lock during serialization.
+// Unchanged snapshots reuse cached ConstMetric instances across scrapes.
 type presenceRecoveryCollector struct {
-	mu          sync.RWMutex
-	snapshot    func() PresenceRecoverySnapshot
-	descriptors [29]*prometheus.Desc
+	mu             sync.RWMutex
+	snapshot       func() PresenceRecoverySnapshot
+	descriptors    [29]*prometheus.Desc
+	cacheMu        sync.Mutex
+	cachedReady    bool
+	cachedSnapshot PresenceRecoverySnapshot
+	cachedMetrics  [29]prometheus.Metric
 }
 
 func newPresenceRecoveryCollector(labels prometheus.Labels) *presenceRecoveryCollector {
@@ -92,20 +97,30 @@ func (c *presenceRecoveryCollector) Collect(out chan<- prometheus.Metric) {
 	if snapshot != nil {
 		s = snapshot()
 	}
-	boolean := func(v bool) float64 {
-		if v {
-			return 1
+	c.cacheMu.Lock()
+	if !c.cachedReady || c.cachedSnapshot != s {
+		boolean := func(v bool) float64 {
+			if v {
+				return 1
+			}
+			return 0
 		}
-		return 0
+		values := [...]float64{float64(s.QueuedCalls), float64(s.ActiveBatches), float64(s.ResultCalls), float64(s.Members), float64(s.FencedUIDs), float64(s.OwnedUIDBytes), boolean(s.ResultLimited), boolean(s.ExecutionLimited),
+			float64(s.BatchesTotal), float64(s.BatchCallsTotal), float64(s.BatchUIDsTotal), float64(s.BatchCallsHighWater), float64(s.BatchUIDsHighWater),
+			float64(s.ResultRows), float64(s.ResultDecodedBytes), float64(s.PageRows), float64(s.PageDecodedBytes), float64(s.ResultRowsHighWater), float64(s.ResultDecodedBytesHighWater), float64(s.PageRowsHighWater), float64(s.PageDecodedBytesHighWater), float64(s.DecodedBytesHighWater), boolean(s.ResultCensusEnabled), boolean(s.ResultBudgetEnabled), float64(s.OwnedResultRows), float64(s.OwnedResultBytes), float64(s.OwnedResultRowsHighWater), float64(s.OwnedResultBytesHighWater), float64(s.ResultBudgetRejected)}
+		for i, value := range values {
+			kind := prometheus.GaugeValue
+			if (i >= 8 && i <= 10) || i == 28 {
+				kind = prometheus.CounterValue
+			}
+			c.cachedMetrics[i] = prometheus.MustNewConstMetric(c.descriptors[i], kind, value)
+		}
+		c.cachedSnapshot = s
+		c.cachedReady = true
 	}
-	values := [...]float64{float64(s.QueuedCalls), float64(s.ActiveBatches), float64(s.ResultCalls), float64(s.Members), float64(s.FencedUIDs), float64(s.OwnedUIDBytes), boolean(s.ResultLimited), boolean(s.ExecutionLimited),
-		float64(s.BatchesTotal), float64(s.BatchCallsTotal), float64(s.BatchUIDsTotal), float64(s.BatchCallsHighWater), float64(s.BatchUIDsHighWater),
-		float64(s.ResultRows), float64(s.ResultDecodedBytes), float64(s.PageRows), float64(s.PageDecodedBytes), float64(s.ResultRowsHighWater), float64(s.ResultDecodedBytesHighWater), float64(s.PageRowsHighWater), float64(s.PageDecodedBytesHighWater), float64(s.DecodedBytesHighWater), boolean(s.ResultCensusEnabled), boolean(s.ResultBudgetEnabled), float64(s.OwnedResultRows), float64(s.OwnedResultBytes), float64(s.OwnedResultRowsHighWater), float64(s.OwnedResultBytesHighWater), float64(s.ResultBudgetRejected)}
-	for i, value := range values {
-		kind := prometheus.GaugeValue
-		if (i >= 8 && i <= 10) || i == 28 {
-			kind = prometheus.CounterValue
-		}
-		out <- prometheus.MustNewConstMetric(c.descriptors[i], kind, value)
+	metrics := c.cachedMetrics
+	c.cacheMu.Unlock()
+	for i := range metrics {
+		out <- metrics[i]
 	}
 }
