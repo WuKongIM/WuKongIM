@@ -349,7 +349,7 @@ curl -fsS -X POST http://127.0.0.1:5001/message/send \
 
 ## 從原始碼建置與貢獻
 
-本儲存庫固定使用 **Go 1.26.10**。參與開發前請參閱[設定指南](https://docs.githubim.com/zh/server/configuration/)、[儲存庫開發規範](../../AGENTS.md)與 [CI 指南](../../docs/development/CI.md)。
+本儲存庫固定使用 **Go 1.26.12**。參與開發前請參閱[設定指南](https://docs.githubim.com/zh/server/configuration/)、[儲存庫開發規範](../../AGENTS.md)與 [CI 指南](../../docs/development/CI.md)。
 
 ```bash
 GOWORK=off go build ./cmd/wukongim ./cmd/wkcli

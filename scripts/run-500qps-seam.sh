@@ -20,7 +20,7 @@ lscpu --json >"$evidence/host.json"
 go version >"$evidence/go-version.txt"
 # Pin concurrency and toolchain. CPU model remains recorded, not assumed fixed
 # across GitHub-hosted allocations; pressure during load never excuses failure.
-[[ "$(go env GOVERSION)" == go1.26.10 && "$(uname -m)" == x86_64 && "$(nproc)" == 4 ]] || {
+[[ "$(go env GOVERSION)" == go1.26.12 && "$(uname -m)" == x86_64 && "$(nproc)" == 4 ]] || {
   printf '{"status":"environment_invalid","reason":"toolchain_or_cpu_contract"}\n' >"$evidence/result.json"
   exit 2
 }

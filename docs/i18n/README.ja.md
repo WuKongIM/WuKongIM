@@ -349,7 +349,7 @@ curl -fsS -X POST http://127.0.0.1:5001/message/send \
 
 ## ビルドとコントリビュート
 
-本リポジトリは **Go 1.26.10** にバージョン固定しています。[設定ガイド](https://docs.githubim.com/en/server/configuration/)、[リポジトリ規約](../../AGENTS.md)、[CI ガイド](../../docs/development/CI.md)をご確認ください。
+本リポジトリは **Go 1.26.12** にバージョン固定しています。[設定ガイド](https://docs.githubim.com/en/server/configuration/)、[リポジトリ規約](../../AGENTS.md)、[CI ガイド](../../docs/development/CI.md)をご確認ください。
 
 ```bash
 GOWORK=off go build ./cmd/wukongim ./cmd/wkcli

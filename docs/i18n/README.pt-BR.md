@@ -349,7 +349,7 @@ Um produto de mensageria corporativa de código aberto e auto-hospedado com clie
 
 ## Compilar e contribuir
 
-O repositório fixa a versão **Go 1.26.10**. Consulte o [guia de configuração](https://docs.githubim.com/en/server/configuration/), as [convenções do repositório](../../AGENTS.md) e o [guia de CI](../../docs/development/CI.md).
+O repositório fixa a versão **Go 1.26.12**. Consulte o [guia de configuração](https://docs.githubim.com/en/server/configuration/), as [convenções do repositório](../../AGENTS.md) e o [guia de CI](../../docs/development/CI.md).
 
 ```bash
 GOWORK=off go build ./cmd/wukongim ./cmd/wkcli

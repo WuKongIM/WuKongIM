@@ -350,7 +350,7 @@ curl -fsS -X POST http://127.0.0.1:5001/message/send \
 
 ## 源码构建与贡献
 
-仓库固定使用 **Go 1.26.10**，开发前请阅读[配置与启动指南](https://docs.githubim.com/zh/server/configuration/)、[仓库约定](./AGENTS.md)与 [CI 指南](./docs/development/CI.md)。
+仓库固定使用 **Go 1.26.12**，开发前请阅读[配置与启动指南](https://docs.githubim.com/zh/server/configuration/)、[仓库约定](./AGENTS.md)与 [CI 指南](./docs/development/CI.md)。
 
 ```bash
 GOWORK=off go build ./cmd/wukongim ./cmd/wkcli

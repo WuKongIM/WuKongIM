@@ -1779,7 +1779,7 @@ if [[ " $* " == *' run ./cmd/wkclouddiagnosis validate '* && "${WK_ANALYZE_GO_VA
   wait "$child"
 fi
 if [[ "$*" == "env GOVERSION" ]]; then
-  printf '%s\n' go1.26.10
+  printf '%s\n' go1.26.12
 elif [[ "$*" == "env GOMODCACHE" ]]; then
   module_cache="$(cd "$(dirname "$0")/.." && pwd)/gomodcache"
   mkdir -p "$module_cache"
