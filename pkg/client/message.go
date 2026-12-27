@@ -20,7 +20,9 @@ type Identity struct {
 
 // Message is one outbound WKProto SEND command.
 type Message struct {
-	// Setting carries WKProto message flags such as no-persist and red-dot behavior.
+	// NoPersist sets the WKProto fixed-header NoPersist flag for transient non-persisted sends.
+	NoPersist bool
+	// Setting carries WKProto message setting flags such as receipt, topic, stream, and no-encrypt.
 	Setting frame.Setting
 	// Expire is the server-side message expiry in seconds; zero means no expiry.
 	Expire uint32

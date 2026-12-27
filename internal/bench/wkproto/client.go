@@ -386,6 +386,7 @@ func (c *Client) TrySend(pkt *frame.SendPacket) error {
 
 func clientMessage(pkt *frame.SendPacket) wkclient.Message {
 	return wkclient.Message{
+		NoPersist:   pkt.Framer.NoPersist,
 		Setting:     pkt.Setting,
 		Expire:      pkt.Expire,
 		ClientSeq:   pkt.ClientSeq,

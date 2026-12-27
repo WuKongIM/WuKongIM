@@ -1,0 +1,176 @@
+---
+title: 30 分钟自行复现指南
+description: 用 4 台按量付费云主机在 30 分钟内独立复现 WuKongIM 官方基准套件，生成双端防伪对账报告，或查阅历次版本 CI 公证归档。
+---
+
+<!-- 目标部署路径：docs-site/content/docs/server/benchmarks/reproduce.mdx（同步生成英文版 reproduce.en.mdx） -->
+
+检验一份性能报告有没有水分，最直接的方式是在你自己的云账号里亲自跑一遍。
+
+我们把生成官方报告所用的同款自动化压测与内核对账套件随仓库完全开源，并提供两档 Profile：
+
+* **`--profile quick-30m`（30 分钟快速验真档，推荐外部选型首选）**：约 **25～30 分钟**，按量云成本约 **¥20～¥30 / \$3～\$4**。覆盖硬件探底（`fio` + `iperf3`）、3 分钟轻量预热、3 档核心阶梯吞吐拐点、10 万人大群隔离度探针、AI 流式 / AgentGroup、以及节点非优雅失联恢复（RTO）与双端物理对账。
+* **`--profile full-qualification`（约 3.5 小时完整认证档，官方 CI 发版同款）**：预灌数十 GiB 老龄底库、跑满 5 阶梯过载曲线、独立初始化单副本与 `no_persist=1` 三模式对照、双端口 30 万长连接斜率、重连风暴、以及备份/Webhook 干扰全矩阵。
+
+> [!CAUTION]
+> **严禁针对生产集群运行本套件！**
+> 压测套件会启用 `/bench/v1/*` 准备接口、批量写入百万级测试消息、主动把目标推至背压上限，并在故障恢复阶段对目标节点执行 `SIGKILL`。只能在**全新、隔离、随时可销毁的专用测试环境**中运行，测试结束后立即销毁或关闭 `bench.api_enable`。
+
+---
+
+## 1. 准备 4 台隔离测试主机
+
+在任意主流云厂商同一可用区（Same AZ）创建 **4 台 `Ubuntu 24.04 LTS`（`amd64 / x86_64`）** 按量付费实例，确保内网互通（注：官方签名 APT/DNF 软件包目前提供 `amd64/x86_64` 架构；若使用 `arm64` 主机复现，请改用官方多架构 Docker 镜像 `ghcr.io/wukongim/wukongim:WK_CURRENT_IMAGE_TAG` 或源码构建）：
+
+| 角色 | 数量 | 推荐等价配置（阿里云 / AWS / 腾讯云） | 存储要求 | 内网端口放行（仅限这 4 台主机互访） |
+| :--- | :---: | :--- | :--- | :--- |
+| **服务节点（`node-1..3`）** | 3 台 | `8 vCPU / 32 GiB`<br/>（`ecs.g8i.2xlarge` / `m7i.2xlarge` / `S6.2XLARGE32`） | 系统盘外单独挂载 **`500 GiB` ESSD PL1 / gp3**（≥ 15,000 IOPS）至 `/var/lib/wukongim` | `5001` (API/Metrics)、`5100` (TCP 主端口)、`5101` (可选，仅 `full-qualification` 30 万连接压测启用)、`5200` (WS)、`7000` (节点间 Transport) |
+| **压测协调机（`load-1`）** | 1 台 | `8 vCPU / 32 GiB`（与服务节点同代 CPU；若跑 `full-qualification` 10 万人群全量接收校验建议 `16 vCPU`） | `100 GiB` SSD（存放压测日志与证据包） | 出站访问 `node-1..3`；本机 Worker 端口 `19090..19092` |
+
+在 **4 台机器** 上调高文件描述符上限与本地临时端口范围（避免高并发连接撞上默认 `1024` 句柄或端口耗尽）：
+
+```bash
+cat <<'EOF' | sudo tee /etc/security/limits.d/99-wukongim-bench.conf
+* soft nofile 1048576
+* hard nofile 1048576
+EOF
+sudo sysctl -w fs.file-max=2097152 net.core.somaxconn=65535 net.ipv4.ip_local_port_range="1024 65535"
+```
+
+---
+
+## 2. 四步一键复现标准套件
+
+以下操作均在 **压测协调机（`load-1`）** 上执行（假设 `load-1` 已配置免密 SSH 登录 `node-1..3` 运维账号）。
+
+### 第 1 步：安装并校验官方发布版二进制
+
+在全部 4 台主机安装 `wukongim` 与 `wkcli`（以官方 APT 签名源为例；也可从 GitHub Releases 下载对应架构压缩包并校验 `SHA256SUMS`），确保跑的是与生产完全一致的公开制品：
+
+```bash
+curl -fsSL https://packages.githubim.com/repo | sudo sh
+sudo apt update && sudo apt install -y wukongim fio iperf3 sysstat jq
+wukongim version --output json
+wkcli version --output json
+```
+
+### 第 2 步：填写 4 机拓扑清单 `hosts.yaml`
+
+在 `load-1` 拉取与被测版本匹配的仓库评测脚本目录并填写内网 IP：
+
+```bash
+git clone --depth 1 --branch WK_CURRENT_RELEASE_TAG https://github.com/WuKongIM/WuKongIM.git
+cd WuKongIM
+cp configs/wkbench/public-suite/hosts.example.yaml ./hosts.yaml
+```
+
+编辑 `./hosts.yaml` 为你的 4 台机器真实内网 IP：
+
+```yaml
+cluster_id: "repro-cluster-01"
+release_tag: "WK_CURRENT_RELEASE_TAG"
+ssh_user: "ubuntu"
+data_dir: "/var/lib/wukongim"
+
+service_nodes:
+  - id: 1
+    host: "10.0.0.11"
+  - id: 2
+    host: "10.0.0.12"
+  - id: 3
+    host: "10.0.0.13"
+
+load_node:
+  host: "10.0.0.14"
+  workers: 3
+```
+
+### 第 3 步：运行硬件裸测预检（Preflight）
+
+先单独跑 2 分钟预检：脚本会自动校验 4 台机器二进制的 SHA-256、`ulimit -n`、时钟同步状态，并在 3 台服务节点数据盘执行 `fio` `4K fdatasync` 与节点间 RTT 探底：
+
+```bash
+scripts/public-bench/preflight.sh \
+  --hosts ./hosts.yaml \
+  --output-dir ./tmp/public-bench-run
+```
+
+检查终端输出的 `hardware-baseline.json` 摘要：确认数据盘未误挂在根分区低速盘，且单流 `4K fdatasync` P99 在预期云盘规格范围内（ESSD PL1 / gp3 通常 `< 3 ms`）。
+
+### 第 4 步：一键运行 30 分钟标准基准并生成防伪对账单
+
+预检通过后，自动生成的临时随机 `WK_BENCH_API_TOKEN` 与 `WK_BENCH_WORKER_TOKEN` 仅保存在本机 `0600` 权限临时文件中，随后一键启动完整矩阵：
+
+```bash
+# 外部快速验真（约 25~30 分钟，覆盖核心拐点、大群隔离、AI 流式、故障 RTO 与物理对账）
+scripts/public-bench/run-public-suite.sh \
+  --hosts ./hosts.yaml \
+  --output-dir ./tmp/public-bench-run \
+  --profile quick-30m
+
+# 如需复现官方完整认证全表（约 3.5 小时，含老龄库与 30 万双端口连接），替换为：
+# --profile full-qualification
+```
+
+运行完成后（`quick-30m` 约 25～30 分钟；故障阶段脚本会自动临时抑制 Node 2 systemd `Restart=on-failure` 以真实模拟 120s 失联，测试完毕立即恢复原单元状态），脚本自动执行三方交叉对账并输出以下目录结构：
+
+```text
+./tmp/public-bench-run/
+├── env-fingerprint.json       # CPU、内核、挂载文件系统、官方二进制 SHA-256 与脱敏 TOML
+├── hardware-baseline.json     # 开测前 fio 4K fdatasync IOPS/延迟与内网 RTT/带宽实测值
+├── bench-results/             # 阶梯拐点、长连接、大群隔离、AI 流式、SIGKILL RTO 各阶段原始 report.json
+├── os-telemetry/              # 服务端 /proc/diskstats、/proc/net/dev、进程真实 VmRSS 与 CPU 采样序列
+├── audit-check.json           # 客户端净荷 × 3 副本 vs Linux 物理写扇区对账结果（passed: true/false）
+└── SUMMARY.md                 # 自动生成的完整实测结果报告（可直接与官方第 3 页表格逐项对比）
+```
+
+> [!TIP]
+> **测试完毕别忘释放按量云主机！** 将 `./tmp/public-bench-run` 打包下载到本地留存后，即可直接销毁这 4 台临时云服务器，避免持续计费。
+
+---
+
+## 3. 复现结果偏差自查指南
+
+如果你跑出的吞吐或 P99 延迟与官方基线相差超过 **15%**，请按以下顺序对照 `hardware-baseline.json` 与 `audit-check.json` 定位环境差异（90% 以上的偏差来自云盘 IOPS 等级或虚拟化宿主机限频）：
+
+| 观察到的现象 | 优先核查文件与字段 | 常见根因与解决办法 |
+| :--- | :--- | :--- |
+| `1,000 ~ 2,500 SEND/s` 时 `SENDACK` P99 就超过 `300 ms`，但 CPU `< 30%` | `hardware-baseline.json` → `fio_4k_fdatasync_p99_ms` | 使用了普通云盘、机械盘、NAS 网络挂载盘，或小容量云盘基础 IOPS 配额不足（例如 AWS 小容量 `gp2` / 阿里云 `ESSD PL0`）。请确认独立挂载了 `≥ 500 GiB ESSD PL1` 或等价 NVMe SSD |
+| 前 5 分钟吞吐很高，随后突然断崖下跌 | `os-telemetry/node-*.json` → `cpu_steal_pct` 与磁盘 `await_ms` | 误选了**突发性能实例**（如 `t3` / `e` 系列）触发了 CPU 积分耗尽限频，或云盘突发 IOPS 桶耗尽 |
+| 3 副本延迟明显偏高，但单副本模式很快 | `hardware-baseline.json` → `inter_node_rtt_p99_ms` | 3 台服务节点被分配到了**不同可用区（Cross-AZ）**甚至跨地域，每次多数派复制多出 `1.5 ~ 5 ms+` 网络延迟；请确认 4 台机器在同一可用区子网 |
+| 长连接推到几万条时报错 `connection reset` 或 `too many open files` | `env-fingerprint.json` → `nofile_limit`、内核 `dmesg` | systemd 服务单元未配置 `LimitNOFILE=1048576`（官方 deb/rpm 包已内置该配置，手写裸进程启动时易漏），或宿主机 `nf_conntrack_max` 满导致内核丢包 |
+| `audit-check.json` 提示 `harness_invalid` | `os-telemetry/load-host.json` → `cpu_busy_pct` | 压测协调机（`load-1`）规格过小（如用 2C4G 压 3 台 8C32G），导致客户端自身加密编解码与接收校验 CPU 打满 |
+
+---
+
+## 4. 官方历次版本公证归档
+
+每次核心版本发布后，我们通过本仓库公开的 GitHub Actions 流水线在标准云硬件上执行回归取证，并将不可篡改的运行日志与原始证据包永久归档如下：
+
+| 发布版本 | 测试日期 | 标准硬件拓扑 | GitHub Actions 公开运行记录 | 原始 Evidence Bundle 下载与 SHA-256 | 核心变更备注 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × 8C32G ESSD PL1` + `1 × 8C32G` (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | `public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`<br/>`{{BUNDLE_SHA256}}` | 首发标准云公证基线（含多分片 WAL 波次合流、紧凑二进制集群 RPC `115/116/117`、单 Slot ReadBarrier P99 修复） |
+
+---
+
+## 5. 社区独立复现榜（Community Verified Runs）
+
+我们欢迎并长期收录任何第三方企业选型团队、基础设施工程师或独立开发者在不同云厂商（腾讯云、华为云、AWS、GCP、Azure）或自建物理机上跑出的真实复现报告——**无论跑出的数字高于还是低于官方基线，只要 `audit-check.json` 双端物理对账通过，我们都原样收录**。
+
+### 如何提交你的独立复现记录
+
+1. 按上方步骤跑完 `run-public-suite.sh`；
+2. 执行内置脱敏打包命令（自动擦除主机公网信息与临时 Token，仅保留硬件型号、`fio` 基线、指标汇总与对账哈希）：
+
+```bash
+wkcli bench report redact-config \
+  --input ./tmp/public-bench-run/configs/node-1.toml \
+  --output ./tmp/public-bench-run/configs/node-1.redacted.toml
+scripts/public-bench/package-community-submission.sh ./tmp/public-bench-run
+```
+
+3. 在 GitHub 仓库提交 **Community Benchmark Verification** Issue 或 Pull Request，附上生成的 `.tar.zst` 证据包即可。
+
+| 提交团队 / GitHub ID | 验证版本 | 云厂商 / 硬件规格 | 3 副本稳定吞吐 (P99 < 200ms) | 对账状态 (`audit-check`) | 原始证据链接 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| *虚位以待：欢迎提交首份外部独立云环境复现记录* | — | — | — | — | — |

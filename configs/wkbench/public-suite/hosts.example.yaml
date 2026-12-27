@@ -1,0 +1,21 @@
+# Example 4-host inventory for WuKongIM public benchmark reproduction.
+# Use 4 isolated same-AZ Ubuntu 24.04 (amd64 / x86_64) hosts; NEVER point at production.
+
+cluster_id: "repro-cluster-01"
+release_tag: "v3.4.2"
+ssh_user: "ubuntu"
+data_dir: "/var/lib/wukongim"
+instance_sku: "ecs.g8i.2xlarge"
+disk_spec: "500 GiB ESSD PL1"
+
+service_nodes:
+  - id: 1
+    host: "10.0.0.11"
+  - id: 2
+    host: "10.0.0.12"
+  - id: 3
+    host: "10.0.0.13"
+
+load_node:
+  host: "10.0.0.14"
+  workers: 3

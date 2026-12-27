@@ -380,11 +380,18 @@ type MessagesConfig struct {
 	Traffic []TrafficConfig `json:"traffic" yaml:"traffic"`
 }
 
+const (
+	// PayloadModeDeterministic fills payloads beyond the marker with repeating deterministic tokens.
+	PayloadModeDeterministic = "deterministic"
+	// PayloadModeHighEntropy fills payloads beyond the marker with deterministic incompressible high-entropy bytes.
+	PayloadModeHighEntropy = "high_entropy"
+)
+
 // PayloadConfig describes generated message payload shape.
 type PayloadConfig struct {
 	// SizeBytes is the generated message payload size in bytes.
 	SizeBytes int `json:"size_bytes" yaml:"size_bytes"`
-	// Mode selects the payload generation strategy.
+	// Mode selects the payload generation strategy ("deterministic" or "high_entropy").
 	Mode string `json:"mode" yaml:"mode"`
 }
 
@@ -410,6 +417,9 @@ type TrafficConfig struct {
 	SenderPick string `json:"sender_pick" yaml:"sender_pick"`
 	// RecvAck controls whether simulated clients send receive acknowledgements.
 	RecvAck bool `json:"recv_ack" yaml:"recv_ack"`
+	// NoPersist marks outbound SEND frames with the WKProto fixed-header NoPersist flag.
+	// Omitted from JSON when false to preserve backward-compatible scenario digests.
+	NoPersist bool `json:"no_persist,omitempty" yaml:"no_persist,omitempty"`
 	// Verify controls receive verification sampling.
 	Verify VerifyConfig `json:"verify" yaml:"verify"`
 }

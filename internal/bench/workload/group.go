@@ -113,6 +113,10 @@ type GroupConfig struct {
 	ClientMsgPrefix string
 	// PayloadSizeBytes controls the generated payload size. Zero keeps the base payload as-is.
 	PayloadSizeBytes int
+	// PayloadMode selects deterministic legacy fill or incompressible high_entropy fill.
+	PayloadMode string
+	// NoPersist marks outbound SEND frames with the WKProto fixed-header NoPersist flag.
+	NoPersist bool
 	// Phase identifies the traffic phase used in generated message identities.
 	Phase string
 	// RunDuration is the measured duration used during Run.
@@ -533,6 +537,7 @@ func (w *GroupWorkload) sendChannelFromSenderInPhase(ctx context.Context, phase 
 	payload := w.buildPayload(phase, ch.ChannelIndex, messageIndex)
 	clientMsgNo := w.clientMsgNo(phase, ch.ChannelIndex, messageIndex)
 	pkt := &frame.SendPacket{
+		Framer:      frame.Framer{NoPersist: w.cfg.NoPersist},
 		ClientMsgNo: clientMsgNo,
 		ChannelID:   ch.ChannelID,
 		ChannelType: frame.ChannelTypeGroup,
@@ -1053,24 +1058,7 @@ func (w *GroupWorkload) waitForRecv(ctx context.Context, client PersonClient, ch
 
 func (w *GroupWorkload) buildPayload(phase string, channelIndex, messageIndex int) []byte {
 	base := w.payloadMarker(phase, channelIndex, messageIndex)
-	if w.cfg.PayloadSizeBytes <= 0 {
-		return []byte(base)
-	}
-	if len(base) >= w.cfg.PayloadSizeBytes {
-		return []byte(base[:w.cfg.PayloadSizeBytes])
-	}
-	payload := make([]byte, 0, w.cfg.PayloadSizeBytes)
-	payload = append(payload, base...)
-	fill := fmt.Sprintf("|%s|%d|", w.cfg.ClientMsgPrefix, messageIndex)
-	for len(payload) < w.cfg.PayloadSizeBytes {
-		remaining := w.cfg.PayloadSizeBytes - len(payload)
-		if remaining >= len(fill) {
-			payload = append(payload, fill...)
-			continue
-		}
-		payload = append(payload, fill[:remaining]...)
-	}
-	return payload
+	return buildBenchPayload(base, w.cfg.ClientMsgPrefix, messageIndex, w.cfg.PayloadSizeBytes, w.cfg.PayloadMode)
 }
 
 func (w *GroupWorkload) payloadMarker(phase string, channelIndex, messageIndex int) string {

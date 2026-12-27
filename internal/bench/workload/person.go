@@ -70,6 +70,10 @@ type PersonConfig struct {
 	DevicePrefix string
 	// PayloadSizeBytes controls the generated payload size. Zero keeps the base payload as-is.
 	PayloadSizeBytes int
+	// PayloadMode selects deterministic legacy fill or incompressible high_entropy fill.
+	PayloadMode string
+	// NoPersist marks outbound SEND frames with the WKProto fixed-header NoPersist flag.
+	NoPersist bool
 	// Rate is the per-channel send rate used during Run.
 	Rate model.Rate
 	// MaxConcurrency bounds concurrent send+sendack operations. Zero preserves sequential sends.
@@ -464,6 +468,7 @@ func (w *PersonWorkload) sendPairInPhase(ctx context.Context, pair PersonPair, p
 	payload := w.buildPayload(phase, channelIndex, messageIndex)
 	clientMsgNo := w.clientMsgNo(phase, channelIndex, messageIndex)
 	pkt := &frame.SendPacket{
+		Framer:      frame.Framer{NoPersist: w.cfg.NoPersist},
 		ClientMsgNo: clientMsgNo,
 		ChannelID:   encodeBenchPersonChannel(pair.SenderUID, pair.RecipientUID),
 		ChannelType: frame.ChannelTypePerson,
@@ -637,24 +642,7 @@ func (w *PersonWorkload) waitForRecv(ctx context.Context, client PersonClient, c
 
 func (w *PersonWorkload) buildPayload(phase string, channelIndex, messageIndex int) []byte {
 	base := w.payloadMarker(phase, channelIndex, messageIndex)
-	if w.cfg.PayloadSizeBytes <= 0 {
-		return []byte(base)
-	}
-	if len(base) >= w.cfg.PayloadSizeBytes {
-		return []byte(base[:w.cfg.PayloadSizeBytes])
-	}
-	payload := make([]byte, 0, w.cfg.PayloadSizeBytes)
-	payload = append(payload, base...)
-	fill := fmt.Sprintf("|%s|%d|", w.cfg.ClientMsgPrefix, messageIndex)
-	for len(payload) < w.cfg.PayloadSizeBytes {
-		remaining := w.cfg.PayloadSizeBytes - len(payload)
-		if remaining >= len(fill) {
-			payload = append(payload, fill...)
-			continue
-		}
-		payload = append(payload, fill[:remaining]...)
-	}
-	return payload
+	return buildBenchPayload(base, w.cfg.ClientMsgPrefix, messageIndex, w.cfg.PayloadSizeBytes, w.cfg.PayloadMode)
 }
 
 func (w *PersonWorkload) payloadMarker(phase string, channelIndex, messageIndex int) string {

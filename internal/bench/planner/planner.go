@@ -31,6 +31,9 @@ func Build(s model.Scenario, workers []model.Worker) (model.Plan, error) {
 	if err := validateScheduledChurn(s, identityTotalUsers); err != nil {
 		return model.Plan{}, err
 	}
+	if err := validatePayloadMode(s.Messages.Payload.Mode); err != nil {
+		return model.Plan{}, err
+	}
 	profilesByName, profileOrder, personParticipants, err := validateProfiles(s.Channels.Profiles)
 	if err != nil {
 		return model.Plan{}, err
@@ -145,6 +148,15 @@ func Build(s model.Scenario, workers []model.Worker) (model.Plan, error) {
 	}
 
 	return plan, nil
+}
+
+func validatePayloadMode(mode string) error {
+	switch strings.TrimSpace(mode) {
+	case "", model.PayloadModeDeterministic, model.PayloadModeHighEntropy:
+		return nil
+	default:
+		return fmt.Errorf("messages.payload.mode %q must be empty, %q, or %q", mode, model.PayloadModeDeterministic, model.PayloadModeHighEntropy)
+	}
 }
 
 func validateScheduledChurn(s model.Scenario, identityTotalUsers int) error {
