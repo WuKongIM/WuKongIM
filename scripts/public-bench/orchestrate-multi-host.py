@@ -463,6 +463,8 @@ def snapshot_remote_proc(ssh_user: str, host: str, data_dir: str, out_dir: pathl
 
 
 def read_local_cpu_stat() -> dict[str, int] | None:
+    if os.environ.get("WK_PUBLIC_BENCH_FAST_TEST") == "1":
+        return None
     p = pathlib.Path("/proc/stat")
     if not p.is_file():
         return None
