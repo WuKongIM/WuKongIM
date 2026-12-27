@@ -273,6 +273,22 @@ EOF
     --report "$OUTPUT_DIR/bench-results/agent-group/agent_group_report.json" \
     --output "$OUTPUT_DIR/bench-results/agent-group/summary.json"
 
+  # Exercise native WKProto CONNECT + zero-coverage /conversation/list login storm benchmark.
+  "$WKCLI_BIN" bench capacity login-storm \
+    --api "http://127.0.0.1:$API_PORT" \
+    --gateway "127.0.0.1:$TCP_PORT" \
+    --run-id "public-smoke-ls" \
+    --users 8 \
+    --conversations 10 \
+    --hidden-conversations 2 \
+    --page-size 5 \
+    --concurrency 4 \
+    --duration 3s \
+    --report-dir "$OUTPUT_DIR/bench-results/login-storm/conv50"
+  python3 "$SCRIPT_DIR/summarize-step.py" login-storm \
+    --conv50-report "$OUTPUT_DIR/bench-results/login-storm/conv50/login_storm_report.json" \
+    --output "$OUTPUT_DIR/bench-results/login-storm/summary.json"
+
   python3 "$SCRIPT_DIR/audit-bundle.py" --bundle-dir "$OUTPUT_DIR"
   python3 "$SCRIPT_DIR/render-public-report.py" \
     --bundle-dir "$OUTPUT_DIR" \

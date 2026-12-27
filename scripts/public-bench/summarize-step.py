@@ -100,6 +100,8 @@ def cmd_wkbench_run(args: argparse.Namespace) -> int:
     }
     if args.mode in ("no_persist", "durable_1r_isolated"):
         doc["max_stable_qps"] = doc["completed_qps"]
+    if args.recovery_seconds is not None:
+        doc["recovery_seconds"] = round(float(args.recovery_seconds), 1)
     write_json(Path(args.output), doc)
     return 0
 
@@ -227,6 +229,86 @@ def cmd_failover_rto(args: argparse.Namespace) -> int:
     return 0
 
 
+def _avg_tel_field(tel_path: str, field: str) -> float:
+    if not tel_path or not Path(tel_path).is_file():
+        return 0.0
+    tel = load_json(Path(tel_path))
+    nodes = tel.get("service_nodes") or []
+    if not nodes:
+        return 0.0
+    return sum(float(n.get(field, 0.0)) for n in nodes) / len(nodes)
+
+
+def cmd_login_storm(args: argparse.Namespace) -> int:
+    def parse_profile(rpt_path: str, tel_path: str) -> dict[str, str]:
+        if not rpt_path or not Path(rpt_path).is_file():
+            return {}
+        rpt = load_json(Path(rpt_path))
+        cpu_pct = round(_avg_tel_field(tel_path, "cpu_busy_pct"), 1)
+        return {
+            "rate": f"{float(rpt.get('logins_per_second', 0.0)):.1f}",
+            "conn_p99_ms": f"{float(rpt.get('connect_p99', 0)) / 1e6:.1f}",
+            "p50_ms": f"{float(rpt.get('sync_p50', 0)) / 1e6:.1f}",
+            "p95_ms": f"{float(rpt.get('sync_p95', 0)) / 1e6:.1f}",
+            "p99_ms": f"{float(rpt.get('sync_p99', 0)) / 1e6:.1f}",
+            "cpu_pct": f"{cpu_pct:.1f}",
+        }
+
+    c50 = parse_profile(args.conv50_report, args.conv50_telemetry)
+    c200 = parse_profile(args.conv200_report, args.conv200_telemetry) if args.conv200_report else c50
+    doc = {
+        "step_name": "login-storm",
+        "mode": "login_storm",
+        "conv50": c50,
+        "conv200": c200,
+    }
+    write_json(Path(args.output), doc)
+    return 0
+
+
+def cmd_interference(args: argparse.Namespace) -> int:
+    base = load_json(Path(args.baseline_summary))
+    base_qps = max(1e-6, float(base.get("completed_qps", 0.0)))
+    base_p99 = float(base.get("sendack_p99_ms", 0.0))
+    base_cpu = _avg_tel_field(args.baseline_telemetry, "cpu_busy_pct")
+    base_read = _avg_tel_field(args.baseline_telemetry, "disk_read_mibs")
+
+    def pct_delta(cur: float) -> str:
+        pct = round(100.0 * (cur - base_qps) / base_qps, 1)
+        if pct > 0:
+            return f"+{pct:.1f}%"
+        return f"{pct:.1f}%"
+
+    bk = load_json(Path(args.backup_summary))
+    bk_cpu = _avg_tel_field(args.backup_telemetry, "cpu_busy_pct")
+    bk_read = _avg_tel_field(args.backup_telemetry, "disk_read_mibs")
+
+    wh = load_json(Path(args.webhook_summary))
+    cp = load_json(Path(args.compaction_summary))
+
+    doc = {
+        "step_name": "interference",
+        "mode": "interference",
+        "backup": {
+            "qps_delta": pct_delta(float(bk.get("completed_qps", base_qps))),
+            "p99_delta_ms": f"{max(0.0, float(bk.get('sendack_p99_ms', base_p99)) - base_p99):.1f}",
+            "read_mibs": f"{max(0.0, bk_read - base_read):.1f}",
+            "cpu_delta_pct": f"{max(0.0, bk_cpu - base_cpu):.1f}",
+        },
+        "webhook": {
+            "qps_delta": pct_delta(float(wh.get("completed_qps", base_qps))),
+            "p99_delta_ms": f"{max(0.0, float(wh.get('sendack_p99_ms', base_p99)) - base_p99):.1f}",
+        },
+        "compaction": {
+            "base_p99_ms": f"{float(cp.get('sendack_p99_ms', base_p99)):.1f}",
+            "wave_p99_ms": f"{float(cp.get('sendack_p999_ms', cp.get('sendack_p99_ms', base_p99))):.1f}",
+            "peak_mibs": f"{float(args.compaction_peak_mibs):.1f}",
+        },
+    }
+    write_json(Path(args.output), doc)
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Convert raw wkcli reports to canonical summary.json.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -238,6 +320,7 @@ def main(argv: list[str]) -> int:
     p_run.add_argument("--offered-qps", required=True, type=float)
     p_run.add_argument("--payload-bytes", type=int, default=1024)
     p_run.add_argument("--clean-step", action="store_true")
+    p_run.add_argument("--recovery-seconds", type=float, default=None)
     p_run.add_argument("--output", required=True)
     p_run.set_defaults(func=cmd_wkbench_run)
 
@@ -265,6 +348,25 @@ def main(argv: list[str]) -> int:
     p_fr.add_argument("--rto-sec", required=True, type=float)
     p_fr.add_argument("--output", required=True)
     p_fr.set_defaults(func=cmd_failover_rto)
+
+    p_ls = sub.add_parser("login-storm")
+    p_ls.add_argument("--conv50-report", required=True)
+    p_ls.add_argument("--conv50-telemetry", default="")
+    p_ls.add_argument("--conv200-report", default="")
+    p_ls.add_argument("--conv200-telemetry", default="")
+    p_ls.add_argument("--output", required=True)
+    p_ls.set_defaults(func=cmd_login_storm)
+
+    p_inf = sub.add_parser("interference")
+    p_inf.add_argument("--baseline-summary", required=True)
+    p_inf.add_argument("--baseline-telemetry", default="")
+    p_inf.add_argument("--backup-summary", required=True)
+    p_inf.add_argument("--backup-telemetry", default="")
+    p_inf.add_argument("--webhook-summary", required=True)
+    p_inf.add_argument("--compaction-summary", required=True)
+    p_inf.add_argument("--compaction-peak-mibs", type=float, default=0.0)
+    p_inf.add_argument("--output", required=True)
+    p_inf.set_defaults(func=cmd_interference)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

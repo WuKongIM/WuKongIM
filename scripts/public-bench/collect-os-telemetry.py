@@ -124,6 +124,12 @@ def cmd_diff_proc(args: argparse.Namespace) -> int:
     a_cpu = parse_proc_stat_cpu(read_text_if_exists(after_dir / "stat"))
     rss_kb = parse_vm_rss_kb(read_text_if_exists(after_dir / "proc_status"))
 
+    sectors_read = max(0, a_disk["sectors_read"] - b_disk["sectors_read"])
+    reads_completed = max(0, a_disk["reads_completed"] - b_disk["reads_completed"])
+    disk_read_bytes = sectors_read * 512
+    disk_read_mibs = round((disk_read_bytes / (1024 * 1024)) / duration, 3)
+    disk_read_iops = round(reads_completed / duration, 2)
+
     sectors_written = max(0, a_disk["sectors_written"] - b_disk["sectors_written"])
     writes_completed = max(0, a_disk["writes_completed"] - b_disk["writes_completed"])
     disk_written_bytes = sectors_written * 512
@@ -148,6 +154,9 @@ def cmd_diff_proc(args: argparse.Namespace) -> int:
         "cpu_steal_pct": cpu_steal_pct,
         "rss_kb": rss_kb,
         "rss_gib": rss_gib,
+        "disk_read_bytes": disk_read_bytes,
+        "disk_read_mibs": disk_read_mibs,
+        "disk_read_iops": disk_read_iops,
         "disk_written_bytes": disk_written_bytes,
         "disk_write_mibs": disk_write_mibs,
         "disk_write_iops": disk_write_iops,

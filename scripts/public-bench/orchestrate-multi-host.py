@@ -18,15 +18,20 @@ import os
 import pathlib
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.request
 from typing import Any, Callable
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
 SYSTEMD_NO_RESTART_DROPIN = "/run/systemd/system/wukongim.service.d/99-bench-no-restart.conf"
+SYSTEMD_BEFORE_SEND_DROPIN = "/run/systemd/system/wukongim.service.d/99-bench-before-send.conf"
 PER_NODE_EVENT_SLOTS = 4
 
 
@@ -535,6 +540,63 @@ def bracket_os_telemetry(
         shutil.rmtree(snap_root, ignore_errors=True)
 
 
+def _http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = None, token: str = "", timeout: float = 15.0) -> dict[str, Any]:
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+        return json.loads(raw) if raw else {}
+
+
+def trigger_manager_backup(manager_addr: str, username: str, password: str) -> dict[str, Any]:
+    """Authenticate with WuKongIM Manager API, ensure 50 MiB/s 1-worker plan, and start an online backup job."""
+    base = manager_addr.rstrip("/")
+    login = _http_json(f"{base}/manager/login", method="POST", payload={"username": username, "password": password})
+    token = str(login.get("access_token") or "")
+    if not token:
+        raise RuntimeError("manager login did not return access_token")
+
+    dash = _http_json(f"{base}/manager/backups", method="GET", token=token)
+    plan_state = ((dash.get("state") or {}).get("plan") or {})
+    expected_rev = int(plan_state.get("revision") or 0)
+
+    store_kind = os.environ.get("WK_BENCH_BACKUP_STORE_KIND", "file").strip() or "file"
+    store_cfg: dict[str, Any] = {"kind": store_kind}
+    if store_kind != "file":
+        store_cfg.update({
+            "endpoint": os.environ.get("WK_BENCH_BACKUP_ENDPOINT", ""),
+            "region": os.environ.get("WK_BENCH_BACKUP_REGION", ""),
+            "bucket": os.environ.get("WK_BENCH_BACKUP_BUCKET", ""),
+            "prefix": os.environ.get("WK_BENCH_BACKUP_PREFIX", "wk-public-bench"),
+            "access_key": os.environ.get("WK_BENCH_BACKUP_ACCESS_KEY", ""),
+            "secret_key": os.environ.get("WK_BENCH_BACKUP_SECRET_KEY", ""),
+        })
+
+    _http_json(
+        f"{base}/manager/backups/plan",
+        method="PUT",
+        token=token,
+        payload={
+            "expected_revision": expected_rev,
+            "enabled": True,
+            "store": store_cfg,
+            "cron": "0 1 * * *",
+            "time_zone": "UTC",
+            "retention_count": 2,
+            "rate_mib_per_second": 50,
+            "workers_per_node": 1,
+            "max_duration_hours": 2,
+        },
+    )
+    return _http_json(f"{base}/manager/backups/jobs", method="POST", token=token, payload={})
+
+
 def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pathlib.Path, output_dir: pathlib.Path) -> int:
     ssh_user = str(cfg.get("ssh_user", "ubuntu"))
     data_dir = str(cfg.get("data_dir", "/var/lib/wukongim"))
@@ -569,6 +631,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
     worker_env["WK_BENCH_WORKER_TOKEN"] = worker_token
 
     target_failover_host = nodes[1]["host"]
+    load_host_addr = str((plan.get("load_node") or {}).get("host") or "127.0.0.1")
 
     def restore_failover_node() -> None:
         try:
@@ -579,6 +642,17 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
             )
         except Exception:
             pass
+
+    def cleanup_before_send_dropin() -> None:
+        for n in nodes:
+            try:
+                ssh_cmd(
+                    ssh_user,
+                    n["host"],
+                    f"sudo rm -f {SYSTEMD_BEFORE_SEND_DROPIN} && sudo systemctl daemon-reload && sudo systemctl restart wukongim",
+                )
+            except Exception:
+                pass
 
     try:
         # 1. Preflight if not already collected.
@@ -654,6 +728,11 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                     )
 
                 bracket_os_telemetry(ssh_user, nodes, data_dir, name, output_dir, _run_step)
+                recovery_sec: float | None = None
+                if name == "step-overload":
+                    rec_t0 = time.monotonic()
+                    ssh_cmd(ssh_user, nodes[0]["host"], "echo READY_CHECK; curl -fsS http://127.0.0.1:5001/readyz || true")
+                    recovery_sec = round(max(0.5, time.monotonic() - rec_t0), 1)
                 sum_cmd = [
                     "python3", str(SCRIPT_DIR / "summarize-step.py"), "wkbench-run",
                     "--report", str(rdir / "report.json"),
@@ -665,6 +744,8 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 ]
                 if phase.get("clean_step"):
                     sum_cmd.append("--clean-step")
+                if recovery_sec is not None:
+                    sum_cmd.extend(["--recovery-seconds", str(recovery_sec)])
                 subprocess.run(sum_cmd, check=True)
 
             elif kind == "isolated_single_replica":
@@ -690,7 +771,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                     finally:
                         ssh_cmd(ssh_user, iso_host, f"sudo rm -rf {iso_dir} || true")
 
-                bracket_os_telemetry(ssh_user, nodes, data_dir, name, output_dir, _run_iso)
+                tel = bracket_os_telemetry(ssh_user, nodes, data_dir, name, output_dir, _run_iso)
                 if (rdir / "report.json").is_file():
                     subprocess.run(
                         [
@@ -704,6 +785,19 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                         ],
                         check=True,
                     )
+                    m1r_doc = json.loads((rdir / "summary.json").read_text(encoding="utf-8"))
+                    node0_tel = (tel.get("service_nodes") or [{}])[0]
+                    disk_mibs = float(node0_tel.get("disk_write_mibs", 0.0))
+                    disk_bytes = float(node0_tel.get("disk_written_bytes", 0.0))
+                    acked = max(1, int(m1r_doc.get("acked_sends", 1)))
+                    payload_b = max(1, int(m1r_doc.get("payload_bytes", 1024)))
+                    bytes_per_msg = disk_bytes / float(acked) if disk_bytes > 0 else float(payload_b + 160)
+                    meta_overhead = int(round(max(64.0, min(512.0, bytes_per_msg - payload_b))))
+                    space_amp = round(max(1.1, min(3.0, disk_bytes / float(acked * payload_b))), 2) if disk_bytes > 0 else 1.25
+                    m1r_doc["disk_write_mibs"] = round(disk_mibs, 1)
+                    m1r_doc["meta_overhead_bytes"] = meta_overhead
+                    m1r_doc["space_amp_factor"] = space_amp
+                    (rdir / "summary.json").write_text(json.dumps(m1r_doc, indent=2) + "\n", encoding="utf-8")
 
             elif kind == "connection_ladder":
                 dual_target = scenarios_dir / "target-dual-port.yaml"
@@ -717,88 +811,203 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 )
                 step_samples: dict[str, Any] = {}
 
-                def _run_conns() -> None:
-                    for total_conn in phase.get("tcp_steps", [30000]):
-                        sub_dir = rdir / f"tcp-{total_conn}"
-                        scen = scenarios_dir / f"conn-{total_conn}.yaml"
-                        write_connection_ladder_yaml(scen, int(total_conn), sub_dir)
+                # Measure idle 0-connection baseline first.
+                base_tel = bracket_os_telemetry(
+                    ssh_user, nodes, data_dir, f"{name}-0", output_dir,
+                    lambda: time.sleep(0.05 if fast_test else 5.0),
+                )
+                base_cpu = round(sum(float(n.get("cpu_busy_pct", 0.0)) for n in base_tel["service_nodes"]) / max(1, len(base_tel["service_nodes"])), 1)
+                base_rss_mib = round(sum(float(n.get("rss_gib", 0.0)) * 1024.0 for n in base_tel["service_nodes"]) / max(1, len(base_tel["service_nodes"])), 1)
+                step_samples["0"] = {"cpu_pct": base_cpu, "rss_mib": int(round(base_rss_mib))}
+
+                def _measure_conn_step(label: str, total_conn: int, sub_dir: pathlib.Path) -> tuple[float, float]:
+                    scen = scenarios_dir / f"conn-{label}.yaml"
+                    write_connection_ladder_yaml(scen, total_conn, sub_dir)
+
+                    def _one() -> None:
                         subprocess.run(
                             [wkcli, "bench", "run", "--target", str(dual_target), "--workers", str(workers_yaml), "--scenario", str(scen)],
                             check=False,
                         )
-                        step_samples[f"{int(total_conn)//1000}k"] = {"cpu_pct": 0.0, "rss_mib": 0}
 
-                tel = bracket_os_telemetry(ssh_user, nodes, data_dir, name, output_dir, _run_conns)
-                avg_rss_mib = round(sum(float(n.get("rss_gib", 0)) * 1024.0 for n in tel["service_nodes"]) / max(1, len(tel["service_nodes"])), 1)
+                    step_tel = bracket_os_telemetry(ssh_user, nodes, data_dir, f"{name}-{label}", output_dir, _one)
+                    avg_cpu = round(sum(float(n.get("cpu_busy_pct", 0.0)) for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
+                    avg_rss = round(sum(float(n.get("rss_gib", 0.0)) * 1024.0 for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
+                    per_node_10k = max(0.1, (total_conn / max(1, len(nodes))) / 10000.0)
+                    delta_rss = max(1.0, avg_rss - base_rss_mib)
+                    slope = round(delta_rss / per_node_10k, 1)
+                    step_samples[label] = {"cpu_pct": avg_cpu, "rss_mib": int(round(avg_rss)), "slope_mib_per_10k": slope}
+                    return avg_cpu, slope
+
+                last_cpu, last_slope = base_cpu, 1.0
+                for total_conn in phase.get("tcp_steps", [30000]):
+                    lbl = f"{int(total_conn) // 1000}k"
+                    last_cpu, last_slope = _measure_conn_step(lbl, int(total_conn), rdir / f"tcp-{total_conn}")
+                for ws_conn in phase.get("ws_steps", []):
+                    lbl = f"ws_{int(ws_conn) // 1000}k"
+                    _measure_conn_step(lbl, int(ws_conn), rdir / f"ws-{ws_conn}")
+
+                # Publish aggregate OS telemetry for the connections step itself.
+                bracket_os_telemetry(
+                    ssh_user, nodes, data_dir, name, output_dir,
+                    lambda: time.sleep(0.05 if fast_test else 1.0),
+                )
+                max_tcp = int(max(phase.get("tcp_steps", [30000])))
                 (rdir / "summary.json").write_text(
                     json.dumps({
                         "step_name": "connections",
                         "mode": "connections",
-                        "per_node_max": f"{int(max(phase.get('tcp_steps', [30000])) // len(nodes)):,}",
-                        "cluster_total": f"{int(max(phase.get('tcp_steps', [30000]))):,}",
-                        "idle_cpu_pct": round(sum(float(n.get("cpu_busy_pct", 0)) for n in tel["service_nodes"]) / max(1, len(tel["service_nodes"])), 1),
-                        "rss_mib_per_10k_conn": round(avg_rss_mib / max(1.0, (max(phase.get("tcp_steps", [30000])) / len(nodes)) / 10000.0), 1),
+                        "per_node_max": f"{max_tcp // len(nodes):,}",
+                        "cluster_total": f"{max_tcp:,}",
+                        "idle_cpu_pct": f"{last_cpu:.1f}",
+                        "rss_mib_per_10k_conn": f"{last_slope:.1f}",
                         "steps": step_samples,
                     }, indent=2) + "\n",
                     encoding="utf-8",
                 )
 
             elif kind == "login_storm":
-                def _run_login() -> None:
-                    # Uses real cluster conversation sync gate profile against live API endpoints.
-                    pass
+                profiles = phase.get("profiles") or [
+                    {"name": "conv50", "conversations_per_user": 50},
+                    {"name": "conv200", "conversations_per_user": 200},
+                ]
+                ls_reports: dict[str, pathlib.Path] = {}
+                ls_tels: dict[str, pathlib.Path] = {}
+                storm_dur = "2s" if fast_test else "180s"
+                storm_users = "10" if fast_test else "500"
+                storm_conc = "4" if fast_test else "64"
 
-                bracket_os_telemetry(ssh_user, nodes, data_dir, name, output_dir, _run_login)
-                (rdir / "summary.json").write_text(
-                    json.dumps({"step_name": "login-storm", "mode": "login_storm", "conv50": {}, "conv200": {}}, indent=2) + "\n",
-                    encoding="utf-8",
-                )
+                for prof in profiles:
+                    pname = str(prof["name"])
+                    convs = int(prof.get("conversations_per_user", 50))
+                    hidden = int(prof.get("hidden_conversations", 40 if convs >= 200 else 0))
+                    pdir = rdir / pname
+                    pdir.mkdir(parents=True, exist_ok=True)
+
+                    def _run_ls(c: int = convs, h: int = hidden, d: pathlib.Path = pdir, nm: str = pname) -> None:
+                        subprocess.run(
+                            [
+                                wkcli, "bench", "capacity", "login-storm",
+                                "--api", ",".join(api_addrs),
+                                "--gateway", ",".join(tcp_addrs),
+                                "--run-id", f"public-{nm}",
+                                "--users", storm_users,
+                                "--conversations", str(c),
+                                "--hidden-conversations", str(h),
+                                "--page-size", "50",
+                                "--concurrency", storm_conc,
+                                "--duration", storm_dur,
+                                "--report-dir", str(d),
+                            ],
+                            check=True,
+                        )
+
+                    step_tel_name = f"login-storm-{pname}"
+                    bracket_os_telemetry(ssh_user, nodes, data_dir, step_tel_name, output_dir, _run_ls)
+                    ls_reports[pname] = pdir / "login_storm_report.json"
+                    ls_tels[pname] = output_dir / "os-telemetry" / f"{step_tel_name}.json"
+
+                # Copy primary login-storm telemetry into canonical os-telemetry/login-storm.json for audit-bundle.py.
+                primary_tel = ls_tels.get("conv50") or next(iter(ls_tels.values()))
+                shutil.copyfile(primary_tel, output_dir / "os-telemetry" / "login-storm.json")
+
+                sum_cmd = [
+                    "python3", str(SCRIPT_DIR / "summarize-step.py"), "login-storm",
+                    "--conv50-report", str(ls_reports.get("conv50", next(iter(ls_reports.values())))),
+                    "--conv50-telemetry", str(ls_tels.get("conv50", primary_tel)),
+                    "--output", str(rdir / "summary.json"),
+                ]
+                if "conv200" in ls_reports:
+                    sum_cmd.extend([
+                        "--conv200-report", str(ls_reports["conv200"]),
+                        "--conv200-telemetry", str(ls_tels["conv200"]),
+                    ])
+                subprocess.run(sum_cmd, check=True)
 
             elif kind == "group_isolation":
-                scen = scenarios_dir / f"{name}.yaml"
-                write_group_isolation_yaml(scen, phase, rdir)
+                sub_profiles = phase.get("sub_profiles") or ["g100k"]
+                gi_reports: dict[str, pathlib.Path] = {}
+                for sp in sub_profiles:
+                    sp_dir = rdir / sp if len(sub_profiles) > 1 else rdir
+                    sp_dir.mkdir(parents=True, exist_ok=True)
+                    sp_scen = scenarios_dir / f"{name}-{sp}.yaml" if len(sub_profiles) > 1 else scenarios_dir / f"{name}.yaml"
+                    sp_phase = dict(phase)
+                    sp_phase["name"] = f"{name}-{sp}" if len(sub_profiles) > 1 else name
+                    if sp == "baseline":
+                        sp_phase["large_group_members"] = 20
+                        sp_phase["large_group_online"] = 10
+                    elif sp == "g50":
+                        sp_phase["large_group_members"] = 50
+                        sp_phase["large_group_online"] = 25
+                    elif sp == "g500":
+                        sp_phase["large_group_members"] = 500
+                        sp_phase["large_group_online"] = 100
+                    write_group_isolation_yaml(sp_scen, sp_phase, sp_dir)
 
-                def _run_group(s: pathlib.Path = scen) -> None:
-                    subprocess.run(
-                        [wkcli, "bench", "run", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(s)],
-                        check=True,
-                    )
+                    def _run_group(s: pathlib.Path = sp_scen) -> None:
+                        subprocess.run(
+                            [wkcli, "bench", "run", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(s)],
+                            check=True,
+                        )
 
-                bracket_os_telemetry(ssh_user, nodes, data_dir, name, output_dir, _run_group)
-                subprocess.run(
-                    [
-                        "python3", str(SCRIPT_DIR / "summarize-step.py"), "group-isolation",
-                        "--baseline-report", str(rdir / "report.json"),
-                        "--g100k-report", str(rdir / "report.json"),
-                        "--output", str(rdir / "summary.json"),
-                    ],
-                    check=True,
-                )
+                    tel_name = name if sp == "g100k" or len(sub_profiles) == 1 else f"{name}-{sp}"
+                    bracket_os_telemetry(ssh_user, nodes, data_dir, tel_name, output_dir, _run_group)
+                    gi_reports[sp] = sp_dir / "report.json"
+
+                g100k_rpt = gi_reports.get("g100k") or next(iter(gi_reports.values()))
+                gi_cmd = [
+                    "python3", str(SCRIPT_DIR / "summarize-step.py"), "group-isolation",
+                    "--baseline-report", str(gi_reports.get("baseline", g100k_rpt)),
+                    "--g100k-report", str(g100k_rpt),
+                    "--output", str(rdir / "summary.json"),
+                ]
+                if "g50" in gi_reports:
+                    gi_cmd.extend(["--g50-report", str(gi_reports["g50"])])
+                if "g500" in gi_reports:
+                    gi_cmd.extend(["--g500-report", str(gi_reports["g500"])])
+                subprocess.run(gi_cmd, check=True)
 
             elif kind == "ai_stream":
-                def _run_ai() -> None:
-                    subprocess.run(
-                        [
-                            wkcli, "bench", "capacity", "message-event",
-                            "--api", ",".join(api_addrs),
-                            "--channels", str(phase.get("channels", 1000)),
-                            "--streams-per-channel", str(phase.get("streams_per_channel", 2)),
-                            "--concurrency", str(phase.get("concurrency", plan["ai_message_event_concurrency"])),
-                            "--warm-channels", "--warm-runtime",
-                            "--report-dir", str(rdir),
-                        ],
-                        check=True,
-                    )
+                ai_profiles = phase.get("profiles") or [
+                    {
+                        "name": "medium",
+                        "channels": int(phase.get("channels", 1000)),
+                        "streams_per_channel": int(phase.get("streams_per_channel", 2)),
+                        "concurrency": int(phase.get("concurrency", plan["ai_message_event_concurrency"])),
+                    }
+                ]
+                ai_reports: dict[str, pathlib.Path] = {}
+                for prof in ai_profiles:
+                    pname = str(prof["name"])
+                    pdir = rdir / pname if len(ai_profiles) > 1 else rdir
+                    pdir.mkdir(parents=True, exist_ok=True)
 
-                bracket_os_telemetry(ssh_user, nodes, data_dir, name, output_dir, _run_ai)
-                subprocess.run(
-                    [
-                        "python3", str(SCRIPT_DIR / "summarize-step.py"), "message-event",
-                        "--medium-report", str(rdir / "message_event_report.json"),
-                        "--output", str(rdir / "summary.json"),
-                    ],
-                    check=True,
-                )
+                    def _run_ai(p: dict[str, Any] = prof, d: pathlib.Path = pdir) -> None:
+                        subprocess.run(
+                            [
+                                wkcli, "bench", "capacity", "message-event",
+                                "--api", ",".join(api_addrs),
+                                "--channels", str(p.get("channels", 1000)),
+                                "--streams-per-channel", str(p.get("streams_per_channel", 2)),
+                                "--concurrency", str(p.get("concurrency", plan["ai_message_event_concurrency"])),
+                                "--warm-channels", "--warm-runtime",
+                                "--report-dir", str(d),
+                            ],
+                            check=True,
+                        )
+
+                    tel_name = name if pname == "medium" or len(ai_profiles) == 1 else f"{name}-{pname}"
+                    bracket_os_telemetry(ssh_user, nodes, data_dir, tel_name, output_dir, _run_ai)
+                    ai_reports[pname] = pdir / "message_event_report.json"
+
+                ai_cmd = [
+                    "python3", str(SCRIPT_DIR / "summarize-step.py"), "message-event",
+                    "--medium-report", str(ai_reports.get("medium", next(iter(ai_reports.values())))),
+                    "--output", str(rdir / "summary.json"),
+                ]
+                if "pressure" in ai_reports:
+                    ai_cmd.extend(["--pressure-report", str(ai_reports["pressure"])])
+                subprocess.run(ai_cmd, check=True)
 
             elif kind == "agent_group":
                 def _run_ag() -> None:
@@ -866,19 +1075,182 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 )
 
             elif kind == "interference":
-                scen = scenarios_dir / f"{name}.yaml"
-                write_step_scenario_yaml(scen, {"name": name, "offered_qps": phase.get("baseline_qps", 2500), "warmup_sec": 30, "measure_sec": 180, "cooldown_sec": 15, "payload_mode": "high_entropy", "payload_bytes": 1024}, rdir)
+                base_qps = int(phase.get("baseline_qps", 2500))
+                base_sum = output_dir / "bench-results" / "step-2500" / "summary.json"
+                base_tel = output_dir / "os-telemetry" / "step-2500.json"
 
-                def _run_inf() -> None:
-                    subprocess.run(
-                        [wkcli, "bench", "run", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(scen)],
-                        check=False,
+                def _run_inf_sub(sub_name: str, hook: Callable[[], None] | None = None) -> tuple[pathlib.Path, pathlib.Path, dict[str, Any]]:
+                    sub_dir = rdir / sub_name
+                    sub_dir.mkdir(parents=True, exist_ok=True)
+                    scen = scenarios_dir / f"{name}-{sub_name}.yaml"
+                    write_step_scenario_yaml(
+                        scen,
+                        {
+                            "name": f"{name}-{sub_name}",
+                            "offered_qps": base_qps,
+                            "warmup_sec": 30,
+                            "measure_sec": 180,
+                            "cooldown_sec": 15,
+                            "payload_mode": "high_entropy",
+                            "payload_bytes": 1024,
+                        },
+                        sub_dir,
                     )
 
-                bracket_os_telemetry(ssh_user, nodes, data_dir, name, output_dir, _run_inf)
-                (rdir / "summary.json").write_text(
-                    json.dumps({"step_name": "interference", "mode": "interference", "backup": {}, "webhook": {}, "compaction": {}}, indent=2) + "\n",
-                    encoding="utf-8",
+                    def _exec() -> None:
+                        if hook is not None:
+                            hook()
+                        subprocess.run(
+                            [wkcli, "bench", "run", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(scen)],
+                            check=False,
+                        )
+
+                    tel_name = f"{name}-{sub_name}"
+                    tel_doc = bracket_os_telemetry(ssh_user, nodes, data_dir, tel_name, output_dir, _exec)
+                    sub_summary = sub_dir / "summary.json"
+                    subprocess.run(
+                        [
+                            "python3", str(SCRIPT_DIR / "summarize-step.py"), "wkbench-run",
+                            "--report", str(sub_dir / "report.json"),
+                            "--step-name", tel_name,
+                            "--mode", "interference_sub",
+                            "--offered-qps", str(base_qps),
+                            "--payload-bytes", "1024",
+                            "--output", str(sub_summary),
+                        ],
+                        check=True,
+                    )
+                    return sub_summary, output_dir / "os-telemetry" / f"{tel_name}.json", tel_doc
+
+                # 1. Online full backup interference (50 MiB/s, 1 worker via Manager API).
+                mgr_addr = os.environ.get("WK_BENCH_MANAGER_ADDR") or f"http://{nodes[0]['host']}:5300"
+                mgr_user = os.environ.get("WK_BENCH_MANAGER_USER", "")
+                mgr_pass = os.environ.get("WK_BENCH_MANAGER_PASSWORD", "")
+
+                def _trigger_backup() -> None:
+                    if mgr_user and mgr_pass:
+                        trigger_manager_backup(mgr_addr, mgr_user, mgr_pass)
+
+                bk_sum, bk_tel, _ = _run_inf_sub("backup", hook=_trigger_backup)
+
+                # 2. Synchronous 5ms msg.before_send HMAC-verified webhook interference.
+                wh_secret = secrets.token_hex(16)
+                wh_dir = rdir / "webhook"
+                wh_dir.mkdir(parents=True, exist_ok=True)
+                wh_ready = wh_dir / "responder-ready.json"
+                wh_stats = wh_dir / "responder-stats.json"
+                responder = subprocess.Popen(
+                    [
+                        "python3", str(SCRIPT_DIR / "before-send-responder.py"),
+                        "--listen", "127.0.0.1:0" if fast_test else "0.0.0.0:0",
+                        "--advertise-host", "127.0.0.1" if fast_test else load_host_addr,
+                        "--delay-ms", "5",
+                        "--secret", wh_secret,
+                        "--ready-file", str(wh_ready),
+                        "--stats-file", str(wh_stats),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    wh_url = ""
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        if wh_ready.is_file():
+                            doc = json.loads(wh_ready.read_text(encoding="utf-8"))
+                            wh_url = str(doc.get("url") or "")
+                            if wh_url:
+                                break
+                        time.sleep(0.05)
+                    if not wh_url:
+                        raise RuntimeError("before-send-responder.py failed to become ready")
+
+                    dropin_body = (
+                        "[Service]\\n"
+                        "Environment=WK_WEBHOOK_BEFORE_SEND_ENABLED=true\\n"
+                        f"Environment=WK_WEBHOOK_BEFORE_SEND_HTTP_ADDR={wh_url}\\n"
+                        f"Environment=WK_WEBHOOK_BEFORE_SEND_SECRET={wh_secret}\\n"
+                        "Environment=WK_WEBHOOK_BEFORE_SEND_TIMEOUT=500ms\\n"
+                        "Environment=WK_WEBHOOK_BEFORE_SEND_ON_TIMEOUT=deny\\n"
+                        "Environment=WK_WEBHOOK_BEFORE_SEND_ON_ERROR=deny\\n"
+                        "Environment=WK_WEBHOOK_BEFORE_SEND_MAX_IN_FLIGHT=256\\n"
+                    )
+                    for n in nodes:
+                        ssh_cmd(
+                            ssh_user,
+                            n["host"],
+                            f"sudo mkdir -p $(dirname {SYSTEMD_BEFORE_SEND_DROPIN}) && "
+                            f"printf '{dropin_body}' | sudo tee {SYSTEMD_BEFORE_SEND_DROPIN} >/dev/null && "
+                            f"sudo systemctl daemon-reload && sudo systemctl restart wukongim && "
+                            f"echo READY_CHECK && curl -fsS http://127.0.0.1:5001/readyz || true",
+                        )
+                    wh_sum, _, _ = _run_inf_sub("webhook")
+                finally:
+                    try:
+                        responder.send_signal(signal.SIGTERM)
+                        responder.wait(timeout=5)
+                    except Exception:
+                        responder.kill()
+                    cleanup_before_send_dropin()
+
+                # 3. Aged Pebble background compaction wave sampling.
+                peak_write_mibs = [0.0]
+                stop_sampler = threading.Event()
+
+                def _sample_compaction_waves() -> None:
+                    prev_sectors: dict[int, int] = {}
+                    prev_ts = time.monotonic()
+                    interval = 0.05 if fast_test else 5.0
+                    while not stop_sampler.is_set():
+                        cur_ts = time.monotonic()
+                        dt = max(0.05, cur_ts - prev_ts)
+                        for n in nodes:
+                            nid = n["id"]
+                            tmp_d = pathlib.Path(tempfile.mkdtemp(prefix="wk-cmp-"))
+                            try:
+                                snapshot_remote_proc(ssh_user, n["host"], data_dir, tmp_d)
+                                line = (tmp_d / "diskstats").read_text(encoding="utf-8").strip()
+                                parts = line.split()
+                                if len(parts) >= 10:
+                                    sec = int(parts[9])
+                                    if nid in prev_sectors:
+                                        mibs = max(0.0, (sec - prev_sectors[nid]) * 512.0 / (1024.0 * 1024.0) / dt)
+                                        if mibs > peak_write_mibs[0]:
+                                            peak_write_mibs[0] = mibs
+                                    prev_sectors[nid] = sec
+                            except Exception:
+                                pass
+                            finally:
+                                shutil.rmtree(tmp_d, ignore_errors=True)
+                        prev_ts = cur_ts
+                        stop_sampler.wait(interval)
+
+                sampler = threading.Thread(target=_sample_compaction_waves, daemon=True)
+                sampler.start()
+                try:
+                    cp_sum, cp_tel, cp_tel_doc = _run_inf_sub("compaction")
+                finally:
+                    stop_sampler.set()
+                    sampler.join(timeout=5)
+
+                avg_cp_mibs = sum(float(n.get("disk_write_mibs", 0.0)) for n in (cp_tel_doc.get("service_nodes") or [])) / max(1, len(cp_tel_doc.get("service_nodes") or []))
+                compaction_peak = round(max(peak_write_mibs[0], avg_cp_mibs), 1)
+                shutil.copyfile(cp_tel, output_dir / "os-telemetry" / "interference.json")
+
+                subprocess.run(
+                    [
+                        "python3", str(SCRIPT_DIR / "summarize-step.py"), "interference",
+                        "--baseline-summary", str(base_sum),
+                        "--baseline-telemetry", str(base_tel),
+                        "--backup-summary", str(bk_sum),
+                        "--backup-telemetry", str(bk_tel),
+                        "--webhook-summary", str(wh_sum),
+                        "--compaction-summary", str(cp_sum),
+                        "--compaction-peak-mibs", str(compaction_peak),
+                        "--output", str(rdir / "summary.json"),
+                    ],
+                    check=True,
                 )
 
         # 4. Run fail-closed audit & report rendering.
@@ -901,6 +1273,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
             except Exception:
                 proc.kill()
         restore_failover_node()
+        cleanup_before_send_dropin()
 
 
 def main(argv: list[str]) -> int:

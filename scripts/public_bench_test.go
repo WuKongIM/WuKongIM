@@ -31,21 +31,21 @@ func writeJSONFixture(t *testing.T, path string, value any) {
 func buildValidPublicBundle(t *testing.T, root string) {
 	t.Helper()
 	writeJSONFixture(t, filepath.Join(root, "env-fingerprint.json"), map[string]any{
-		"schema":                 "wukongim/public-benchmark-env/v1",
-		"profile":                "quick-30m",
-		"measured_release_tag":   "v3.4.2",
-		"bench_date":             "2026-12-27",
-		"github_run_id":          "123456789",
-		"payload_entropy_mode":   "high_entropy",
-		"payload_size_bytes":     1024,
-		"aged_channels":          5000,
-		"aged_dataset_messages":  1000000,
-		"aged_node_disk_gib":     2.5,
-		"aged_dataset_disk_gib":  7.5,
-		"slot_replica_n":         3,
-		"channel_replica_n":      3,
-		"hash_slot_count":        256,
-		"token_auth_on":          true,
+		"schema":                "wukongim/public-benchmark-env/v1",
+		"profile":               "quick-30m",
+		"measured_release_tag":  "v3.4.2",
+		"bench_date":            "2026-12-27",
+		"github_run_id":         "123456789",
+		"payload_entropy_mode":  "high_entropy",
+		"payload_size_bytes":    1024,
+		"aged_channels":         5000,
+		"aged_dataset_messages": 1000000,
+		"aged_node_disk_gib":    2.5,
+		"aged_dataset_disk_gib": 7.5,
+		"slot_replica_n":        3,
+		"channel_replica_n":     3,
+		"hash_slot_count":       256,
+		"token_auth_on":         true,
 		"service_nodes": []map[string]any{
 			{"id": 1, "host_id": "host-uuid-1", "arch": "x86_64", "cpu_spec": "8 vCPU", "cpu_model": "Intel Xeon", "ram_gib": 32, "disk_spec": "500 GiB ESSD PL1", "instance_sku": "ecs.g8i.2xlarge", "kernel": "6.8.0", "mount_fstype": "ext4", "mount_opts": "rw,relatime", "nofile_limit": 1048576, "binary_sha256": strings.Repeat("a", 64), "wkcli_sha256": strings.Repeat("b", 64), "initial_data_dir_bytes": 2684354560},
 			{"id": 2, "host_id": "host-uuid-2", "arch": "x86_64", "cpu_spec": "8 vCPU", "cpu_model": "Intel Xeon", "ram_gib": 32, "disk_spec": "500 GiB ESSD PL1", "instance_sku": "ecs.g8i.2xlarge", "kernel": "6.8.0", "mount_fstype": "ext4", "mount_opts": "rw,relatime", "nofile_limit": 1048576, "binary_sha256": strings.Repeat("a", 64), "wkcli_sha256": strings.Repeat("b", 64), "initial_data_dir_bytes": 2684354560},
@@ -61,10 +61,10 @@ func buildValidPublicBundle(t *testing.T, root string) {
 		},
 	})
 	writeJSONFixture(t, filepath.Join(root, "hardware-baseline.json"), map[string]any{
-		"schema":                  "wukongim/public-benchmark-hardware/v1",
-		"inter_node_rtt_p50_ms":   0.25,
-		"inter_node_rtt_p99_ms":   0.62,
-		"inter_node_bw_gbps":      10.2,
+		"schema":                "wukongim/public-benchmark-hardware/v1",
+		"inter_node_rtt_p50_ms": 0.25,
+		"inter_node_rtt_p99_ms": 0.62,
+		"inter_node_bw_gbps":    10.2,
 		"service_nodes": []map[string]any{
 			{"id": 1, "fio_4k_fdatasync_iops": 1850, "fio_4k_fdatasync_p50_ms": 0.45, "fio_4k_fdatasync_p99_ms": 1.20, "fio_128k_seq_write_mibs": 360.0},
 			{"id": 2, "fio_4k_fdatasync_iops": 1820, "fio_4k_fdatasync_p50_ms": 0.47, "fio_4k_fdatasync_p99_ms": 1.25, "fio_128k_seq_write_mibs": 355.0},
@@ -72,25 +72,25 @@ func buildValidPublicBundle(t *testing.T, root string) {
 		},
 	})
 	writeJSONFixture(t, filepath.Join(root, "bench-results", "step-2500", "summary.json"), map[string]any{
-		"step_name":               "step-2500",
-		"mode":                    "durable_3r",
-		"offered_qps":             2500,
-		"completed_qps":           2499.8,
-		"acked_sends":             749940,
-		"payload_bytes":           1024,
-		"sendack_p50_ms":          18.2,
-		"sendack_p95_ms":          41.5,
-		"sendack_p99_ms":          64.3,
-		"sendack_p999_ms":         112.0,
-		"cold_sendack_p99_ms":     95.4,
-		"recv_p50_ms":             22.1,
-		"recv_p99_ms":             78.6,
-		"first_attempt_timeouts":  0,
-		"unresolved_deadlines":    0,
-		"admission_rejected":      0,
-		"sendack_error_rate":      0.0,
-		"recv_verify_error_rate":  0.0,
-		"clean_step":              true,
+		"step_name":              "step-2500",
+		"mode":                   "durable_3r",
+		"offered_qps":            2500,
+		"completed_qps":          2499.8,
+		"acked_sends":            749940,
+		"payload_bytes":          1024,
+		"sendack_p50_ms":         18.2,
+		"sendack_p95_ms":         41.5,
+		"sendack_p99_ms":         64.3,
+		"sendack_p999_ms":        112.0,
+		"cold_sendack_p99_ms":    95.4,
+		"recv_p50_ms":            22.1,
+		"recv_p99_ms":            78.6,
+		"first_attempt_timeouts": 0,
+		"unresolved_deadlines":   0,
+		"admission_rejected":     0,
+		"sendack_error_rate":     0.0,
+		"recv_verify_error_rate": 0.0,
+		"clean_step":             true,
 	})
 	writeJSONFixture(t, filepath.Join(root, "os-telemetry", "step-2500.json"), map[string]any{
 		"step_name": "step-2500",
@@ -563,12 +563,12 @@ func TestSummarizeStepAdaptersParseRealReportSchemas(t *testing.T) {
 	writeJSONFixture(t, runReport, map[string]any{
 		"status": "passed",
 		"summary": map[string]any{
-			"send_success":            12000,
-			"ingress_qps":             2499.5,
-			"sendack_error_rate":      0.0,
-			"recv_verify_error_rate":  0.0,
-			"sendack_max_worker_p99":  64300000,
-			"recv_max_worker_p99":     78600000,
+			"send_success":           12000,
+			"ingress_qps":            2499.5,
+			"sendack_error_rate":     0.0,
+			"recv_verify_error_rate": 0.0,
+			"sendack_max_worker_p99": 64300000,
+			"recv_max_worker_p99":    78600000,
 		},
 		"worker_metrics": []map[string]any{{
 			"worker_id": "worker-1",
@@ -806,5 +806,159 @@ exit 0
 	sshText := string(sshHistory)
 	if !strings.Contains(sshText, "99-bench-no-restart.conf") || !strings.Contains(sshText, "SIGKILL") || !strings.Contains(sshText, "rm -f /run/systemd/system/wukongim.service.d/99-bench-no-restart.conf") {
 		t.Fatalf("expected systemd drop-in install, SIGKILL, and guaranteed rm -f restore in ssh log:\n%s", sshText)
+	}
+}
+
+func TestCollectOSTelemetryComputesDiskReadMetrics(t *testing.T) {
+	dir := t.TempDir()
+	beforeDir := filepath.Join(dir, "before")
+	afterDir := filepath.Join(dir, "after")
+	if err := os.MkdirAll(beforeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(afterDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// reads_completed: 100 -> 1100 (+1000 over 10s = 100 IOPS), sectors_read: 2000 -> 206800 (+204800 sectors = 100 MiB over 10s = 10 MiB/s)
+	_ = os.WriteFile(filepath.Join(beforeDir, "diskstats"), []byte("259 0 nvme0n1 100 0 2000 10 500 0 4000 20 0 30 40\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(afterDir, "diskstats"), []byte("259 0 nvme0n1 1100 0 206800 110 1500 0 208800 120 0 130 140\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(beforeDir, "netdev"), []byte("eth0: 1000 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(afterDir, "netdev"), []byte("eth0: 11000 110 0 0 0 0 0 0 12000 120 0 0 0 0 0 0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(beforeDir, "stat"), []byte("cpu  100 0 50 850 0 0 0 0 0 0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(afterDir, "stat"), []byte("cpu  200 0 100 1200 0 0 0 0 0 0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(afterDir, "proc_status"), []byte("VmRSS:\t2097152 kB\n"), 0o644)
+
+	outPath := filepath.Join(dir, "diff.json")
+	out, code := runPythonScript(t, "collect-os-telemetry.py", "diff-proc",
+		"--before-dir", beforeDir,
+		"--after-dir", afterDir,
+		"--device", "nvme0n1",
+		"--iface", "eth0",
+		"--duration-seconds", "10",
+		"--output", outPath,
+	)
+	if code != 0 {
+		t.Fatalf("collect-os-telemetry.py diff-proc exit=%d:\n%s", code, out)
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if readMiBs, _ := got["disk_read_mibs"].(float64); readMiBs < 9.9 || readMiBs > 10.1 {
+		t.Fatalf("disk_read_mibs = %v, want 10.0 (doc=%s)", got["disk_read_mibs"], string(raw))
+	}
+	if readIOPS, _ := got["disk_read_iops"].(float64); readIOPS < 99.9 || readIOPS > 100.1 {
+		t.Fatalf("disk_read_iops = %v, want 100.0", got["disk_read_iops"])
+	}
+}
+
+func TestBeforeSendResponderHMACSelfTest(t *testing.T) {
+	out, code := runPythonScript(t, "before-send-responder.py", "--self-test")
+	if code != 0 {
+		t.Fatalf("before-send-responder.py --self-test exit=%d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "self-test ok") {
+		t.Fatalf("unexpected self-test output: %q", out)
+	}
+}
+
+func TestSummarizeStepLoginStormAndInterferenceAdapters(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. login-storm adapter (conv50 + conv200 + telemetry).
+	c50 := filepath.Join(dir, "conv50_report.json")
+	c200 := filepath.Join(dir, "conv200_report.json")
+	c50Tel := filepath.Join(dir, "conv50_tel.json")
+	c200Tel := filepath.Join(dir, "conv200_tel.json")
+	writeJSONFixture(t, c50, map[string]any{
+		"status":            "passed",
+		"logins_per_second": 420.5,
+		"connect_p99":       14200000,
+		"sync_p50":          12500000,
+		"sync_p95":          29400000,
+		"sync_p99":          41800000,
+		"errors":            0,
+	})
+	writeJSONFixture(t, c200, map[string]any{
+		"status":            "passed",
+		"logins_per_second": 185.2,
+		"connect_p99":       15600000,
+		"sync_p50":          48000000,
+		"sync_p95":          96500000,
+		"sync_p99":          132400000,
+		"errors":            0,
+	})
+	writeJSONFixture(t, c50Tel, map[string]any{"service_nodes": []map[string]any{{"cpu_busy_pct": 52.0}, {"cpu_busy_pct": 54.0}, {"cpu_busy_pct": 56.0}}})
+	writeJSONFixture(t, c200Tel, map[string]any{"service_nodes": []map[string]any{{"cpu_busy_pct": 64.0}, {"cpu_busy_pct": 68.0}, {"cpu_busy_pct": 66.0}}})
+
+	lsOut := filepath.Join(dir, "login-storm-summary.json")
+	out, code := runPythonScript(t, "summarize-step.py", "login-storm",
+		"--conv50-report", c50,
+		"--conv50-telemetry", c50Tel,
+		"--conv200-report", c200,
+		"--conv200-telemetry", c200Tel,
+		"--output", lsOut,
+	)
+	if code != 0 {
+		t.Fatalf("summarize-step.py login-storm exit=%d:\n%s", code, out)
+	}
+	raw, _ := os.ReadFile(lsOut)
+	var lsDoc map[string]any
+	_ = json.Unmarshal(raw, &lsDoc)
+	conv50 := lsDoc["conv50"].(map[string]any)
+	conv200 := lsDoc["conv200"].(map[string]any)
+	if conv50["rate"] != "420.5" || conv50["p99_ms"] != "41.8" || conv50["cpu_pct"] != "54.0" {
+		t.Fatalf("unexpected conv50 summary: %+v", conv50)
+	}
+	if conv200["rate"] != "185.2" || conv200["p99_ms"] != "132.4" || conv200["cpu_pct"] != "66.0" {
+		t.Fatalf("unexpected conv200 summary: %+v", conv200)
+	}
+
+	// 2. interference adapter (baseline vs backup, webhook, compaction).
+	baseSum := filepath.Join(dir, "base-summary.json")
+	baseTel := filepath.Join(dir, "base-tel.json")
+	bkSum := filepath.Join(dir, "bk-summary.json")
+	bkTel := filepath.Join(dir, "bk-tel.json")
+	whSum := filepath.Join(dir, "wh-summary.json")
+	cpSum := filepath.Join(dir, "cp-summary.json")
+	writeJSONFixture(t, baseSum, map[string]any{"completed_qps": 2500.0, "sendack_p99_ms": 40.0})
+	writeJSONFixture(t, baseTel, map[string]any{"service_nodes": []map[string]any{{"cpu_busy_pct": 30.0, "disk_read_mibs": 2.0}}})
+	writeJSONFixture(t, bkSum, map[string]any{"completed_qps": 2425.0, "sendack_p99_ms": 51.5})
+	writeJSONFixture(t, bkTel, map[string]any{"service_nodes": []map[string]any{{"cpu_busy_pct": 38.5, "disk_read_mibs": 49.5}}})
+	writeJSONFixture(t, whSum, map[string]any{"completed_qps": 2350.0, "sendack_p99_ms": 47.2})
+	writeJSONFixture(t, cpSum, map[string]any{"completed_qps": 2500.0, "sendack_p99_ms": 41.0, "sendack_p999_ms": 94.5})
+
+	infOut := filepath.Join(dir, "interference-summary.json")
+	out, code = runPythonScript(t, "summarize-step.py", "interference",
+		"--baseline-summary", baseSum,
+		"--baseline-telemetry", baseTel,
+		"--backup-summary", bkSum,
+		"--backup-telemetry", bkTel,
+		"--webhook-summary", whSum,
+		"--compaction-summary", cpSum,
+		"--compaction-peak-mibs", "186.4",
+		"--output", infOut,
+	)
+	if code != 0 {
+		t.Fatalf("summarize-step.py interference exit=%d:\n%s", code, out)
+	}
+	raw, _ = os.ReadFile(infOut)
+	var infDoc map[string]any
+	_ = json.Unmarshal(raw, &infDoc)
+	bk := infDoc["backup"].(map[string]any)
+	wh := infDoc["webhook"].(map[string]any)
+	cp := infDoc["compaction"].(map[string]any)
+	if bk["qps_delta"] != "-3.0%" || bk["p99_delta_ms"] != "11.5" || bk["read_mibs"] != "47.5" || bk["cpu_delta_pct"] != "8.5" {
+		t.Fatalf("unexpected backup interference summary: %+v", bk)
+	}
+	if wh["qps_delta"] != "-6.0%" || wh["p99_delta_ms"] != "7.2" {
+		t.Fatalf("unexpected webhook interference summary: %+v", wh)
+	}
+	if cp["base_p99_ms"] != "41.0" || cp["wave_p99_ms"] != "94.5" || cp["peak_mibs"] != "186.4" {
+		t.Fatalf("unexpected compaction interference summary: %+v", cp)
 	}
 }
