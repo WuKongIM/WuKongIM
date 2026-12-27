@@ -93,6 +93,7 @@ func populateSendPacket(dst *frame.SendPacket, msg Message, assignedSeq uint64) 
 		return err
 	}
 	*dst = frame.SendPacket{
+		Framer:      frame.Framer{NoPersist: msg.NoPersist},
 		Setting:     msg.Setting,
 		Expire:      msg.Expire,
 		ClientSeq:   assignedSeq,
@@ -110,6 +111,7 @@ func buildSendPacket(msg Message, assignedSeq uint64) (*frame.SendPacket, error)
 		return nil, err
 	}
 	return &frame.SendPacket{
+		Framer:      frame.Framer{NoPersist: msg.NoPersist},
 		Setting:     msg.Setting,
 		Expire:      msg.Expire,
 		ClientSeq:   assignedSeq,

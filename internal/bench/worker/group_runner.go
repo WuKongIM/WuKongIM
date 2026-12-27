@@ -174,6 +174,8 @@ func buildGroupWorkloads(assignment Assignment, bundles []groupWorkloadBundle, c
 			TrafficName:            bundle.traffic.Name,
 			ClientMsgPrefix:        assignment.Scenario.Identity.ClientMsgPrefix,
 			PayloadSizeBytes:       assignment.Scenario.Messages.Payload.SizeBytes,
+			PayloadMode:            assignment.Scenario.Messages.Payload.Mode,
+			NoPersist:              bundle.traffic.NoPersist,
 			RunDuration:            assignment.Scenario.Run.Duration,
 			WarmupDuration:         assignment.Scenario.Run.Warmup,
 			CooldownDuration:       assignment.Scenario.Run.Cooldown,

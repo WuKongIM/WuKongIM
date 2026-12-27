@@ -20,6 +20,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/bench/config"
 	"github.com/WuKongIM/WuKongIM/internal/bench/coordinator"
 	"github.com/WuKongIM/WuKongIM/internal/bench/devsim"
+	"github.com/WuKongIM/WuKongIM/internal/bench/loginstorm"
 	"github.com/WuKongIM/WuKongIM/internal/bench/messageevent"
 	benchmetrics "github.com/WuKongIM/WuKongIM/internal/bench/metrics"
 	"github.com/WuKongIM/WuKongIM/internal/bench/planner"
@@ -329,6 +330,10 @@ type agentGroupRunner interface {
 	Run(context.Context) (agentgroup.Result, error)
 }
 
+type loginStormRunner interface {
+	Run(context.Context) (loginstorm.Result, error)
+}
+
 type capacityRunner interface {
 	Run(context.Context) (capacity.Result, error)
 }
@@ -357,6 +362,10 @@ var newMessageEventRunner = func(cfg messageevent.Config) messageEventRunner {
 
 var newAgentGroupRunner = func(cfg agentgroup.Config) agentGroupRunner {
 	return agentgroup.NewRunner(cfg)
+}
+
+var newLoginStormRunner = func(cfg loginstorm.Config) loginStormRunner {
+	return loginstorm.NewRunner(cfg)
 }
 
 func runCapacitySendConfig(cfg capacity.Config, stderr io.Writer) int {
@@ -447,6 +456,25 @@ func runCapacityAgentGroupConfig(cfg agentgroup.Config, stderr io.Writer) int {
 		return exitWorker
 	}
 	if result.Status != agentgroup.StatusPassed {
+		return exitWorker
+	}
+	return 0
+}
+
+func runCapacityLoginStormConfig(cfg loginstorm.Config, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	result, err := newLoginStormRunner(cfg).Run(ctx)
+	if writeErr := loginstorm.WriteResult(result.ReportDir, result); writeErr != nil {
+		fmt.Fprintf(stderr, "login-storm report write failed: %v\n", writeErr)
+		return exitInternal
+	}
+	fmt.Fprint(stderr, loginstorm.ConsoleSummary(result))
+	if err != nil {
+		fmt.Fprintf(stderr, "login-storm run failed: %v\n", err)
+		return exitWorker
+	}
+	if result.Status != loginstorm.StatusPassed {
 		return exitWorker
 	}
 	return 0
@@ -570,6 +598,18 @@ func finalizeCapacityAgentGroupConfig(cfg *agentgroup.Config, apiCSV, wsCSV, met
 	cfg.APIAddrs = splitCSV(apiCSV)
 	cfg.WSAddrs = splitCSV(wsCSV)
 	cfg.MetricsAddrs = splitCSV(metricsCSV)
+	if len(cfg.APIAddrs) == 0 {
+		return fmt.Errorf("--api is required")
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("config validation failed: %w", err)
+	}
+	return nil
+}
+
+func finalizeCapacityLoginStormConfig(cfg *loginstorm.Config, apiCSV, gatewayCSV string) error {
+	cfg.APIAddrs = splitCSV(apiCSV)
+	cfg.GatewayTCPAddrs = splitCSV(gatewayCSV)
 	if len(cfg.APIAddrs) == 0 {
 		return fmt.Errorf("--api is required")
 	}

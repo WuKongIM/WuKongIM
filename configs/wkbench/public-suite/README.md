@@ -1,0 +1,37 @@
+# WuKongIM Public Benchmark Suite
+
+This directory holds the host inventory template, documentation templates, and contracts for WuKongIM's reproducible public benchmark reports.
+
+## Profiles
+
+- `local-smoke`: Fast local single-node-cluster end-to-end verification (`~45s`, zero cloud spend). Verifies `high_entropy` durable writes, `no_persist=1` transient writes, `/message/event` AI streaming, `ChannelType = 12` AgentGroup selective wakeup, `wkcli bench capacity login-storm` zero-coverage `/conversation/list` sync, `audit-bundle.py`, and `render-public-report.py`. Not formal cloud capacity evidence.
+- `quick-30m`: 4-host same-AZ Linux verification suite (`~25–30 min`). Runs `fio`/RTT hardware baseline, 3-step durable throughput curve, large-group isolation probe, AI/AgentGroup, and non-graceful single-node failover RTO with three-way OS kernel cross-accounting.
+- `full-qualification`: 4-host same-AZ full certification suite (`~3.5 hours`) used for official release reports (pre-aged multi-tens-of-GiB dataset, 5-step overload curve, isolated single-replica & `no_persist=1` baselines, dual-port 300k connection ladder, `wkcli bench capacity login-storm` reconnect sync storm, failover RTO, and online backup / HMAC-verified `msg.before_send` 5 ms webhook / compaction overhead).
+
+## Optional Environment Variables (`full-qualification`)
+
+- `WK_BENCH_API_TOKEN` / `WK_BENCH_WORKER_TOKEN`: Shared tokens for bench API and worker control plane (ephemeral random tokens are generated automatically when omitted).
+- `WK_BENCH_MANAGER_ADDR` / `WK_BENCH_MANAGER_USER` / `WK_BENCH_MANAGER_PASSWORD`: Manager API credentials used during the `interference` online-backup sub-step (`PUT /manager/backups/plan` at `50 MiB/s`, `1` worker + `POST /manager/backups/jobs`).
+- `WK_BENCH_BACKUP_STORE_KIND` (`file`, `s3`, `oss`, `cos`) and matching `WK_BENCH_BACKUP_*` repository parameters when testing object-storage backup targets.
+
+## Evidence Bundle Contract
+
+Every run writes a self-contained directory verified by `scripts/public-bench/audit-bundle.py`:
+
+- `env-fingerprint.json` (`wukongim/public-benchmark-env/v1`)
+- `hardware-baseline.json` (`wukongim/public-benchmark-hardware/v1`)
+- `bench-results/*/summary.json`
+- `os-telemetry/*.json`
+- `audit-check.json` (`wukongim/public-benchmark-audit/v1`)
+- `bundle-values.json` & `SUMMARY.md`
+
+## Bilingual `docs-site` Publication (Stage C)
+
+`templates/` maintains 8 Fumadocs-MDX-compliant templates with 1:1 placeholder parity (`{index,methodology,results,reproduce}.{mdx,en.mdx}.tmpl`). Once a real `full-qualification` run passes `audit-bundle.py` against a strict SemVer release tag, publish atomically to `docs-site`:
+
+```bash
+scripts/public-bench/publish-to-docs-site.py \
+  --bundle-dir ./tmp/public-bench-run \
+  --write-navigation
+cd docs-site && bun run navigation:write && bun run verify
+```

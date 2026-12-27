@@ -5,6 +5,7 @@ import (
 
 	"github.com/WuKongIM/WuKongIM/internal/bench/agentgroup"
 	"github.com/WuKongIM/WuKongIM/internal/bench/capacity"
+	"github.com/WuKongIM/WuKongIM/internal/bench/loginstorm"
 	"github.com/WuKongIM/WuKongIM/internal/bench/messageevent"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -28,6 +29,7 @@ func newCapacityCommand(stderr io.Writer) *cobra.Command {
 		newCapacityActivateChannelsCommand(stderr),
 		newCapacityMessageEventCommand(stderr),
 		newCapacityAgentGroupCommand(stderr),
+		newCapacityLoginStormCommand(stderr),
 	)
 	return cmd
 }
@@ -119,6 +121,24 @@ func newCapacityAgentGroupCommand(stderr io.Writer) *cobra.Command {
 		},
 	}
 	bindCapacityAgentGroupFlags(cmd.Flags(), &cfg, &apiCSV, &wsCSV, &metricsCSV)
+	return cmd
+}
+
+func newCapacityLoginStormCommand(stderr io.Writer) *cobra.Command {
+	cfg := loginstorm.DefaultConfig()
+	var apiCSV string
+	var gatewayCSV string
+	cmd := &cobra.Command{
+		Use:   "login-storm",
+		Short: "Benchmark concurrent WKProto CONNECT plus zero-coverage /conversation/list full sync",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := finalizeCapacityLoginStormConfig(&cfg, apiCSV, gatewayCSV); err != nil {
+				return exitConfigError(err)
+			}
+			return exitCodeError(runCapacityLoginStormConfig(cfg, stderr))
+		},
+	}
+	bindCapacityLoginStormFlags(cmd.Flags(), &cfg, &apiCSV, &gatewayCSV)
 	return cmd
 }
 
@@ -220,4 +240,20 @@ func bindCapacityAgentGroupFlags(flags *pflag.FlagSet, cfg *agentgroup.Config, a
 	flags.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "timeout for individual HTTP API and JSON-RPC calls")
 	flags.DurationVar(&cfg.DrainTimeout, "drain-timeout", cfg.DrainTimeout, "maximum wait for expected recv notifications after final SENDACK")
 	flags.StringVar(&cfg.ReportDir, "report-dir", cfg.ReportDir, "agent-group benchmark report output directory")
+}
+
+func bindCapacityLoginStormFlags(flags *pflag.FlagSet, cfg *loginstorm.Config, apiCSV *string, gatewayCSV *string) {
+	flags.StringVar(apiCSV, "api", "", "comma-separated target Product HTTP API base addresses")
+	flags.StringVar(gatewayCSV, "gateway", "", "optional comma-separated WKProto TCP gateway addresses (auto-discovered via GET /route when empty)")
+	flags.StringVar(&cfg.APIToken, "api-token", cfg.APIToken, "optional Bearer token for Product HTTP API calls")
+	flags.StringVar(&cfg.RunID, "run-id", cfg.RunID, "stable benchmark run identifier")
+	flags.IntVar(&cfg.Users, "users", cfg.Users, "number of seeded users cycled during the login storm")
+	flags.IntVar(&cfg.ConversationsPerUser, "conversations", cfg.ConversationsPerUser, "number of person conversations seeded per user")
+	flags.IntVar(&cfg.HiddenConversations, "hidden-conversations", cfg.HiddenConversations, "number of seeded conversations hidden via /conversations/delete per user")
+	flags.IntVar(&cfg.PageSize, "page-size", cfg.PageSize, "page limit sent to POST /conversation/list")
+	flags.IntVar(&cfg.Concurrency, "concurrency", cfg.Concurrency, "number of concurrent login and sync workers")
+	flags.IntVar(&cfg.ProvisionConcurrency, "provision-concurrency", cfg.ProvisionConcurrency, "maximum parallel user/conversation seeding requests")
+	flags.DurationVar(&cfg.Duration, "duration", cfg.Duration, "measured login storm duration")
+	flags.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "timeout for individual CONNECT handshakes and HTTP API calls")
+	flags.StringVar(&cfg.ReportDir, "report-dir", cfg.ReportDir, "login-storm benchmark report output directory")
 }

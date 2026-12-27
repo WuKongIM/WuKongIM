@@ -26,8 +26,9 @@ It does not provision users or channels, choose benchmark policy, or retry sends
    optional session crypto, publishes the new session, starts writer/reader,
    then closes the replaced connection.
 2. Send reserves bounded inflight state, records `(ClientSeq, ClientMsgNo)`,
-   queues a writer request, and resolves the exact future when the reader sees
-   its SENDACK.
+   propagates `Message.NoPersist` onto the WKProto fixed header, queues a
+   writer request, and resolves the exact future when the reader sees its
+   SENDACK.
 3. The reader decrypts RECV into a bounded queue and optionally sends RECVACK.
    A grant-bound terminal seal quiesces SEND/PING and reconnect, joins admitted
    SENDACKs, writes the reserved marker, and requires its exact peer ACK with

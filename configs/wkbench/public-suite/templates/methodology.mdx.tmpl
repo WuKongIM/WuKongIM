@@ -1,0 +1,192 @@
+---
+title: 测试方法与零作弊清单
+description: 公开官方压测的硬件物理底线、刷盘与多数派一致性约束、开环施压口径、配置快照及操作系统内核双端对账规则。
+---
+
+如果一份基准报告不交代**是否刷盘、几副本提交回 ACK、是不是空库、客户端是开环还是闭环、重试有没有算进成功率**，那么它的吞吐数字再高也没有工程参考价值。
+
+本页公开 WuKongIM 官方性能报告的全部实验约束、机器物理底线与防伪对账方法。任何一次官方发布的基准数据都必须通过本页定义的机器审计断言，否则自动判定为无效运行。
+
+---
+
+## 1. 排除三类常见的 IM 跑分假象
+
+我们在设计压测套件（`wkcli bench`）时，专门封堵了分布式消息系统最常见的三类失真跑分方式：
+
+1. **拒绝“空库 + 页缓存”幻觉**：空数据库刚开始写入时，所有数据都在内存 MemTable 与极浅的 L0 SSTable 中，既没有历史索引读放大，也没有后台 Compaction 争抢磁盘 IOPS。官方正式基准必须在**预填充老龄数据集**（已存在大量历史频道与消息文件）上起测，并强制启用 Pebble WAL 物理同步（`fsync`）。
+2. **拒绝“闭环压测（Closed-loop）”掩盖排队尾延迟**：如果压测端采用“发一条、等收到 ACK 再发下一条”的闭环模型，一旦服务端因 GC 或 Compaction 卡顿，压测端发包速率会自动降下来配合服务端，测出来的 P99 延迟会虚假偏低（即 *Coordinated Omission* 协调遗漏）。官方基准统一采用**开环固定到达率调度（Scheduled Arrival）**：到点必须发包，服务端处理慢会如实反映为排队耗时与超时。
+3. **拒绝“重试后 100% 成功”掩盖首轮毛刺**：SDK 自动重试能让最终送达率看起来完美无缺，但如果首轮有 5% 的请求超时了 2 秒才靠重试成功，线上用户体验其实已经很差。官方报告将**首轮按时完成、首轮超时、未决请求、重试完成、背压拒绝**拆成独立账本公开。
+
+---
+
+## 2. 零作弊承诺清单（No-Cheat Checklist）
+
+每一份公开发布的 `Evidence Bundle` 压缩包内均包含以下 8 项约束的机器核验凭据：
+
+| 核查项 | 官方基准硬性约束 | 违例后果 | 证据包核验路径 |
+| :--- | :--- | :--- | :--- |
+| **1. 二进制真实性与版本锁定** | 直接下载 GitHub Release 已发布的精确字面版本 `{{MEASURED_RELEASE_TAG}}` 官方二进制，开测前核对 SHA-256 Digest，严禁使用未公开分支或删减校验逻辑的“跑分特供版”；历史报告版本字面量固定不变，避免跨版本虚假归因 | 预检直接中止（Exit `2`） | `env-fingerprint.json` → `binary_sha256`、`release_tag` |
+| **2. 物理持久化** | Pebble WAL 同步刷盘保持开启；禁用任何 `tmpfs` / 内存盘挂载数据目录 | 块设备类型与物理写扇区对账失败即判废 | `env-fingerprint.json` → `mount_fstype`、`audit-check.json` |
+| **3. 多数派复制语义** | `hash_slot_count = 256`、`slot_replica_n = 3`、`channel_replica_n = 3`；消息必须在 Channel Leader 与多数派副本完成持久化提交后才向客户端返回 `SENDACK` | 配置审计不通过 | `configs/node-{1..3}.redacted.toml` |
+| **4. 真实接入与鉴权链路** | 客户端 100% 通过公网入口协议（WKProto TCP / WebSocket 或 JSON-RPC）建立真实连接，强制开启 `gateway.token_auth_on = true` 与跨 Slot 发送权限实时判定 | 严禁通过内部 RPC 或直写存储引擎造数据 | `configs/node-1.redacted.toml`、`metrics/after.prom` |
+| **5. 预置老龄数据集与高熵负载** | 完整认证档（`full-qualification`）在阶梯测试前预灌入 **`{{AGED_CHANNELS}}` 个频道 / `{{AGED_DATASET_MESSAGES}}` 条历史消息（每节点约 `{{AGED_NODE_DISK_GIB}}` GiB 落盘文件）**；30 分钟快速验真档（`quick-30m`）执行 3 分钟轻量预热并显式标注档位。全部测试消息采用**不可压缩高熵伪随机字节负载**，杜绝靠 LSM-Tree 高压缩率虚报写吞吐 | 空库或低熵全零负载不得进入正式认证报告 | `env-fingerprint.json` → `initial_data_dir_bytes`、`payload_entropy_mode` |
+| **6. 物理隔离施压与统一单调时钟** | 压测进程（`wkcli bench worker` + `coordinator`）全部独立运行在专门的第 4 台主机（`load-1`）上，走真实云 VPC 网卡、严禁混部走回环；发送与接收 Worker 共享同一台 `load-1` 物理主机的 Linux `CLOCK_MONOTONIC` 单调时钟，彻底消除跨主机 NTP 时钟偏斜对端到端 `Sender SEND → Receiver RECV` 毫秒级延迟的污染 | 主机 UUID 重合即拒绝出正式报告 | `env-fingerprint.json` → `host_ids` |
+| **7. 接收端完整性证明** | 启用 `verify.recv` 多重集见证（Multiset Witness）校验，不仅核对接收总条数相等，还防止“1 条重复投递 + 1 条漏发”互相抵消凑齐总数 | 差 1 条直接判 `product_failure`（Exit `7`） | `bench-results/*/report.json` |
+| **8. 压测机自身不饱和** | 实时监控压测机自身 CPU（需 `< 70%`）与发送调度滞后；若压测机先于服务端出现调度延迟，结果标记为 `harness_invalid`（Exit `8`）而非服务端上限 | 防止把客户端瓶颈误报或漏报 | `os-telemetry/load-host.json` |
+
+---
+
+## 3. 物理拓扑与硬件裸测底线
+
+### 3.1 四主机隔离压测拓扑
+
+<div className="tutorial-diagram">
+
+```mermaid
+flowchart LR
+  subgraph LoadHost["独立压测主机 (Host 4: 8 vCPU / 32 GiB)"]
+    Coord["wkcli bench coordinator"]
+    Workers["wkcli bench workers x 3<br/>开环调度 + 单调时钟计时"]
+    Coord --> Workers
+  end
+
+  subgraph ClusterVPC["同可用区私有网络 (VPC) · 256 Hash Slots · 3 Replicas"]
+    N1["Node 1 (8 vCPU / 32 GiB)<br/>500 GiB ESSD PL1 独占盘"]
+    N2["Node 2 (8 vCPU / 32 GiB)<br/>500 GiB ESSD PL1 独占盘"]
+    N3["Node 3 (8 vCPU / 32 GiB)<br/>500 GiB ESSD PL1 独占盘"]
+    N1 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N2
+    N2 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N3
+    N1 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N3
+  end
+
+  Workers -->|"Port 5100/5200 真实客户端连接"| N1
+  Workers -->|"Port 5100/5200 真实客户端连接"| N2
+  Workers -->|"Port 5100/5200 真实客户端连接"| N3
+```
+
+</div>
+
+### 3.2 开测前硬件物理极限实测（`fio` & `iperf3`）
+
+云厂商相同标称规格的实例在不同宿主机或云盘类型下，磁盘 `fsync` 延迟可能相差 3 倍以上。因此套件在启动 WuKongIM 进程前，会先在 3 台服务节点的数据分区执行 60 秒硬件物理探底并写入 `hardware-baseline.json`：
+
+| 硬件物理指标（Preflight 实测记录） | Node 1 | Node 2 | Node 3 | 对 WuKongIM 指标的物理约束意义 |
+| :--- | :--- | :--- | :--- | :--- |
+| **云实例规格与内核** | `{{INSTANCE_SKU}}` · `{{KERNEL_RELEASE}}` | 同左 | 同左 | 统一调度器、epoll 与文件系统基线 |
+| **CPU 型号** | `{{CPU_MODEL_NAME}}` | 同左 | 同左 | 决定协议编解码、AES 加解密与哈希单核效率 |
+| **文件系统与挂载选项** | `{{FS_TYPE}}`（`{{MOUNT_OPTS}}`） | 同左 | 同左 | 确认无禁用 barrier 等危险挂载参数 |
+| **`fio` 单线程 4K 随机写 + `fdatasync` IOPS** | `{{FIO_SYNC_IOPS_N1}}` IOPS | `{{FIO_SYNC_IOPS_N2}}` IOPS | `{{FIO_SYNC_IOPS_N3}}` IOPS | 不合批情况下每秒最多可完成的物理落盘次数 |
+| **`fio` 4K `fdatasync` 物理延迟（P50 / P99）** | `{{FIO_SYNC_P50_N1}}` / `{{FIO_SYNC_P99_N1}}` ms | `{{FIO_SYNC_P50_N2}}` / `{{FIO_SYNC_P99_N2}}` ms | `{{FIO_SYNC_P50_N3}}` / `{{FIO_SYNC_P99_N3}}` ms | 决定单次 Pebble WAL 提交的物理时间下限；WuKongIM 之所以能突破单线程 `fsync` IOPS 上限，靠的是多请求 Group Commit 合批刷盘 |
+| **`fio` 128K 顺序写带宽上限** | `{{FIO_SEQ_BW_N1}}` MiB/s | `{{FIO_SEQ_BW_N2}}` MiB/s | `{{FIO_SEQ_BW_N3}}` MiB/s | 决定高吞吐写入加后台 Compaction 的总磁盘带宽天花板 |
+| **节点间内网 `ping` RTT（P50 / P99）** | `{{NET_RTT_P50_MS}}` / `{{NET_RTT_P99_MS}}` ms | 同左 | 同左 | 3 副本多数派复制至少包含 1 次跨机内网往返 |
+| **节点间 `iperf3` 单流 TCP 带宽** | `{{NET_BW_GBPS}}` Gbps | 同左 | 同左 | 约束大群跨节点扇出与副本追赶上限 |
+
+<details>
+  <summary>查看 Preflight 执行的精确 fio 与网络探底命令</summary>
+
+```bash
+# 1. 测定目标数据盘单流 4K 每次写后强制 fdatasync 的真实物理延迟与 IOPS 上限
+fio --name=wk-wal-fsync-probe \
+  --directory=/var/lib/wukongim/fio-probe \
+  --rw=randwrite --bs=4k --size=1G --numjobs=1 --iodepth=1 \
+  --fdatasync=1 --direct=1 --runtime=30 --time_based \
+  --output-format=json
+
+# 2. 测定目标数据盘 128K 顺序写持续吞吐上限（模拟大批量 WAL 与 SSTable 冲刷）
+fio --name=wk-seq-throughput-probe \
+  --directory=/var/lib/wukongim/fio-probe \
+  --rw=write --bs=128k --size=4G --numjobs=2 --iodepth=16 \
+  --direct=1 --runtime=30 --time_based \
+  --output-format=json
+
+# 测试完毕立即彻底删除探测文件，再启动 WuKongIM
+rm -rf /var/lib/wukongim/fio-probe
+```
+
+</details>
+
+---
+
+## 4. 被测 `wukongim.toml` 配置与默认值差异说明
+
+为保证选型者开箱即得同等性能，官方基准**不做隐藏参数特调**。3 台服务节点使用的配置除节点 ID 与内网 IP 外完全一致：
+
+```toml
+[node]
+id = 1 # Node 2、Node 3 分别为 2、3
+data_dir = "/var/lib/wukongim"
+
+[cluster]
+id = "wk-public-bench"
+listen_addr = "0.0.0.0:7000"
+join_token = "<redacted-in-bundle>"
+initial_slot_count = 12
+hash_slot_count = 256
+slot_replica_n = 3
+channel_replica_n = 3
+nodes = [
+  { id = 1, addr = "10.0.0.11:7000" },
+  { id = 2, addr = "10.0.0.12:7000" },
+  { id = 3, addr = "10.0.0.13:7000" }
+]
+
+[api]
+listen_addr = "0.0.0.0:5001"
+external_tcp_addr = "10.0.0.11:5100" # 对应各节点真实内网地址
+external_ws_addr = "ws://10.0.0.11:5200"
+
+[gateway]
+token_auth_on = true
+listeners = [
+  { name = "tcp-wkproto", network = "tcp", address = "0.0.0.0:5100", transport = "gnet", protocol = "wkproto" },
+  { name = "ws-gateway", network = "websocket", address = "0.0.0.0:5200", transport = "gnet", protocol = "wsmux" }
+]
+
+[observability]
+metrics_enable = true
+
+[bench]
+# 仅在受控压测集群开启，用于准备阶段批量初始化测试用户 Token 与频道订阅关系；生产环境保持 false
+api_enable = true
+api_token = "<redacted-in-bundle>"
+```
+
+| 相比单机默认模板的改动字段 | 改动原因 | 是否改变服务端生产运行路径？ |
+| :--- | :--- | :--- |
+| `cluster.slot_replica_n = 3` / `channel_replica_n = 3` | 启用完整 3 副本高可用多数派提交语义（比单副本更严苛） | 属于标准多节点生产配置 |
+| `bench.api_enable = true` | 允许协调器在 `prepare` 阶段快速注册测试账号与初始群成员；**正式施压阶段的消息收发 100% 走 5100/5200 网关或公开业务 API，不走 `/bench/v1/*`** | 否（不介入消息读写热路径） |
+| 其余所有队列、线程池、合批窗口参数 | **100% 保持二进制内置出厂默认值** | 零特调 |
+
+---
+
+## 5. 超时、重试与错误的诚实统计口径
+
+阅读 [分场景实测报告与拐点分析](/zh/server/benchmarks/results) 实测数据表时，所有请求结果严格按下表互斥/分层口径统计，绝不混为一谈：
+
+| 报告指标字段 | 精确定义 | 为什么选型者需要关注它？ |
+| :--- | :--- | :--- |
+| **Offered SEND/s（目标施压速率）** | 开环调度器按固定时间表应发出的请求速率 | 衡量测试施加的真实外部压力 |
+| **Completed SEND/s（实际确认速率）** | 测量窗口内服务端已完成多数派持久化并返回成功 `SENDACK` 的速率 | 若 `Completed < Offered`，说明系统已进入饱和排队或背压限流 |
+| **首轮超时数（`first_attempt_timeouts`）** | 第一次发送尝试超过设定期限（默认 `5s`）才收到响应或错误的确定计数 | 直接暴露被重试机制掩盖的长尾卡顿 |
+| **未决首轮覆盖差（`unresolved = deadlines - resolved`）** | 测量窗口截止时仍未拿到确定传输结果的在途首轮请求数 | 只有 `first_attempt_timeouts == 0` **且** `unresolved == 0`，才能证明 100% 首轮请求按时完成 |
+| **网关/准入背压拒绝（`admission_rejected`）** | 服务端有界队列满时主动快速返回的繁忙拒绝计数（如 `ReasonSystemBusy`） | 验证过载时系统能否优雅快速失败保护自身，而非无限堆积导致 OOM |
+| **重试后成功数（`retried_succeeded`）** | 首轮超时或遇瞬时路由切换（如节点故障选主）后，按客户端标准退避重试最终成功的条数 | 在故障注入（`SIGKILL`）场景下衡量 SDK 自动恢复能力 |
+
+---
+
+## 6. 客户端 × Linux 内核双端交叉对账规则
+
+为了证明压测报告中的数字不是客户端单方面打印的假日志，每次运行的自动审计脚本 `audit-bundle.py` 会将 **`wkcli bench` 客户端统计**、**WuKongIM `/metrics` Prometheus 快照增量** 与 **Linux 操作系统 `/proc` 内核计数增量** 进行三方交叉核验：
+
+1. **物理落盘写放大核验**：
+   采集 3 台服务节点数据盘在测量窗口前后的 `/proc/diskstats` 写入扇区差值，计算物理落盘总字节 `W_disk`，并与客户端已确认持久化消息净荷总量 `W_payload = N_ack × B_payload` 对比：
+
+   ```text
+   全集群实测物理写放大系数 A_write = (W_disk_1 + W_disk_2 + W_disk_3) ÷ (N_ack × B_payload)
+   ```
+
+   由于官方套件强制采用**不可压缩高熵负载**，且 Pebble WAL 顺序日志本身不做压缩，3 副本强一致持久化测试中每条消息必须在 3 台节点各自物理写入 WAL（并叠加报文头、元数据检查点与后台 Compaction），**`A_write` 在数学上必然严格大于 `3.0`**（实测通常在 `{{TYPICAL_WRITE_AMP_RANGE}}` 区间）。若审计脚本发现 `A_write < 3.0`，说明未真实完成 3 副本物理刷盘或混入了高可压缩失真负载，直接判定报告无效。
+2. **内存统计以 OS `VmRSS` 为准**：
+   Go 运行时的 `go_memstats_heap_alloc_bytes` 不包含空闲未归还页、协程栈、CGO/系统映射以及 Pebble 底层缓存结构。本专栏所有内存指标一律取自 Linux 内核 `/proc/<pid>/status` 的 **`VmRSS`（真实常驻物理内存）**，与运维 `top` / Kubernetes `container_memory_working_set_bytes` 看到的值完全一致。
+3. **网卡流量与消息条数核验**：
+   核验服务端 `wukongim_gateway_messages_received_total`、`wukongim_gateway_messages_delivered_total` 的窗口增量与压测端 `SENDACK`、`RECV` 计数精确吻合，且 `/proc/net/dev` 网卡物理收发字节大于等于协议层净荷总和。
