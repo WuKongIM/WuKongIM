@@ -3,9 +3,7 @@ title: 分场景实测报告与拐点分析
 description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载拐点、长连接斜率、十万人大群隔离度、AI 流式并发及节点暴毙恢复（RTO）实测数据。
 ---
 
-<!-- 目标部署路径：docs-site/content/docs/server/benchmarks/results.mdx（同步生成英文版 results.en.mdx） -->
-
-本页展示官方发布版字面版本 **`{{MEASURED_RELEASE_TAG}}`** 在标准测试集群（**3 台 `8 vCPU / 32 GiB / ESSD PL1` `x86_64` 服务节点 + 1 台独立压测主机**，配置与物理底线见《测试方法与零作弊清单》）上的完整认证实测数据（由 `--profile full-qualification` 约 3.5 小时完整认证档产出；外部团队复现核心指标可使用 `--profile quick-30m` 30 分钟快速验真档，详见第 4 页）。
+本页展示官方发布版字面版本 **`{{MEASURED_RELEASE_TAG}}`** 在标准测试集群（**3 台 `8 vCPU / 32 GiB / ESSD PL1` `x86_64` 服务节点 + 1 台独立压测主机**，配置与物理底线见 [测试方法与零作弊清单](/zh/server/benchmarks/methodology)）上的完整认证实测数据（由 `--profile full-qualification` 约 3.5 小时完整认证档产出；外部团队复现核心指标可使用 `--profile quick-30m` 30 分钟快速验真档，详见 [30 分钟自行复现指南](/zh/server/benchmarks/reproduce)）。
 
 我们不仅展示推荐生产水位下的表现，还**完整保留了加压至硬件饱和触发背压保护的过载拐点、Pebble 后台 Compaction 引起的尾延迟波动，以及直接 `SIGKILL` 节点的故障切换损耗**。
 
@@ -14,6 +12,7 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 ## 1. 场景一：3 副本强一致持久化 —— 阶梯加压至过载拐点
 
 ### 1.1 测试负载设定
+
 * **预置老龄底库**：每节点数据盘已落盘约 `{{AGED_NODE_DISK_GIB}}` GiB 历史数据（`{{AGED_CHANNELS}}` 个历史频道、`{{AGED_DATASET_MESSAGES}}` 条历史消息）；
 * **活跃会话与频道**：`10,000` 名同时在线活跃用户，分布在 `5,000` 个活跃频道（单聊与普通群聊混合，跨 256 个物理哈希槽均匀哈希），消息净荷固定 **`1,024 Bytes`**；
 * **运行方式**：每个阶梯预热 60 秒后，按开环固定到达率持续测量 300 秒，直至触发系统有界队列背压拐点。
@@ -29,15 +28,16 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 | **`{{S1_OVERLOAD_QPS}}`** | `{{S1_OVER_DONE}}` | `{{S1_OVER_P50}}` / `{{S1_OVER_P95}}` / `{{S1_OVER_P99}}` / `{{S1_OVER_P999}}` | `{{S1_OVER_COLD_P99}}` | `{{S1_OVER_RECV_P50}}` / `{{S1_OVER_RECV_P99}}` | `{{S1_OVER_ERRS}}` | `{{S1_OVER_CPU}}%` | `{{S1_OVER_RSS}}` | `{{S1_OVER_MBPS}}` · `{{S1_OVER_IOPS}}` | 🔴 **饱和触发有界背压** |
 
 **拐点与工程行为解读**：
-* **为什么吞吐能远超云盘单线程 `fsync` IOPS？** 在第 2 页裸测中，ESSD PL1 单次 `4K fdatasync` 极限约为 `{{FIO_SYNC_IOPS_N1}}` 次/秒；WuKongIM 通过 `MessageDB` 自适应 WAL 提交波次合批（Group Commit）与跨节点紧凑二进制复制 RPC（`115/116/117`），将数十条并发提案合并进同一次物理 `fsync`，在低负载保持 `0 µs` 快路径的同时放大高并发吞吐。
+
+* **为什么吞吐能远超云盘单线程 `fsync` IOPS？** 在硬件裸测中，ESSD PL1 单次 `4K fdatasync` 极限约为 `{{FIO_SYNC_IOPS_N1}}` 次/秒；WuKongIM 通过 `MessageDB` 自适应 WAL 提交波次合批（Group Commit）与跨节点紧凑二进制复制 RPC（`115/116/117`），将数十条并发提案合并进同一次物理 `fsync`，在低负载保持 `0 µs` 快路径的同时放大高并发吞吐。
 * **过载保护表现**：当外部施压推至 `{{S1_OVERLOAD_QPS}} SEND/s` 超过磁盘与复制带宽物理极限时，网关 `131,072` 有界预算与发送队列触发快速拒绝，**进程 RSS 内存封顶在 `{{S1_OVER_RSS}}` GiB，未发生内存无限膨胀（OOM）或 EventLoop 死锁**；压力降回 `2,500 SEND/s` 后，P99 在 `{{S1_RECOVERY_SEC}}` 秒内自动回落至正常水平。
 * **物理写放大对账**：在 `5,000 SEND/s` 档位下，Linux `iostat` 实测全集群 3 节点合计磁盘物理写放大系数为 **`{{S1_5K_WRITE_AMP}}×`**（含 3 副本 WAL、元数据检查点与后台 L0/L1 Compaction）。
 
 ### 1.3 同硬件三档一致性与持久化物理代价对照
 
-为了直观呈现“3 副本多数派复制”与“磁盘 `fsync`”各自消耗了多少硬件预算，下表在同一套机器与 1 KiB 不可压缩高熵消息体下对比三种运行模式（其中单副本对照按《多节点集群》规范使用**独立初始化的数据目录**，严禁在已有 3 副本数据目录上修改副本数）：
+为了直观呈现“3 副本多数派复制”与“磁盘 `fsync`”各自消耗了多少硬件预算，下表在同一套机器与 1 KiB 不可压缩高熵消息体下对比三种运行模式（其中单副本对照按 [多节点集群](/zh/server/deployment/multi-node) 规范使用**独立初始化的数据目录**，严禁在已有 3 副本数据目录上修改副本数）：
 
-| 持久化与复制模式 | 最大稳定吞吐<br/>(P99 < 200 ms) | 稳态 `SENDACK`<br/>P50 / P99 (ms) | 单机磁盘写带宽 | 核心瓶颈位置 | 典型适用场景 |
+| 持久化与复制模式 | 最大稳定吞吐<br/>(P99 `< 200 ms`) | 稳态 `SENDACK`<br/>P50 / P99 (ms) | 单机磁盘写带宽 | 核心瓶颈位置 | 典型适用场景 |
 | :--- | ---: | :--- | ---: | :--- | :--- |
 | **3 节点 3 副本强一致（`fsync`）** | **`{{MODE_3R_MAX_QPS}}` msg/s** | `{{MODE_3R_P50}}` / `{{MODE_3R_P99}}` | `{{MODE_3R_DISK_MBPS}}` MiB/s | 跨机多数派 RTT + 3 节点 WAL `fsync` + Compaction | 核心单聊/群聊、政企协同、客服工单、AI 对话审计 |
 | **单副本本地强持久（`fsync`）** | **`{{MODE_1R_MAX_QPS}}` msg/s** | `{{MODE_1R_P50}}` / `{{MODE_1R_P99}}` | `{{MODE_1R_DISK_MBPS}}` MiB/s | 省去跨节点多数派网络确认，瓶颈在本地 WAL 与 CPU | 开发测试、可容忍单机磁盘故障的非关键通知 |
@@ -81,8 +81,9 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 | **50 个 500 人活跃群（20% 在线 = 每条推 100 人）** | `{{FAN_500G_SEND}}` | `{{FAN_500G_RECV}}` | `{{FAN_500G_MBPS}}` | `{{FAN_500G_P50}}` / `{{FAN_500G_P99}}` | `{{FAN_500G_1V1_P99}}` ms | `0 / 0` |
 | **1 个 100,000 人超大群（5,000 人实时在线实收）** | `{{FAN_100K_SEND}}` | **`{{FANOUT_PEAK_RECV_QPS}}`** | `{{FAN_100K_MBPS}}` | `{{FAN_100K_P50}}` / `{{FAN_100K_P99}}` | **`{{FAN_100K_1V1_P99}}` ms（偏移 `{{ISOLATION_P99_DELTA_MS}}` ms）** | `0 / 0` |
 
-> [!NOTE]
-> **隔离度机制说明**：WuKongIM 的投递执行器按频道保持 FIFO 顺序，同时通过 `delivery.fanout_page_size = 512` 分页扇出与 `recipient_worker_concurrency = 320` 多频道共享并发池调度，避免单一 10 万人超大群长时间独占全部投递线程从而阻塞同节点的普通单聊消息。
+<Callout type="info" title="隔离度机制说明">
+  WuKongIM 的投递执行器按频道保持 FIFO 顺序，同时通过 `delivery.fanout_page_size = 512` 分页扇出与 `recipient_worker_concurrency = 320` 多频道共享并发池调度，避免单一 10 万人超大群长时间独占全部投递线程从而阻塞同节点的普通单聊消息。
+</Callout>
 
 ---
 
@@ -112,13 +113,14 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 
 ### 5.1 持续负载下节点非优雅失联（`SIGKILL` + 120s 宕机保持）与重启追赶
 
-> [!NOTE]
-> **关于默认 systemd 自动重启策略的说明**：官方 deb/rpm 软件包自带的 `wukongim.service` 默认配置了 `Restart=on-failure` 与 `RestartSec=5s`，因此单次进程崩溃在生产默认配置下约 5 秒就会被 systemd 自动拉起。为同时完整观测“主节点暴毙切换”与“120 秒双节点降级稳态运行”，本实验在 Node 2 通过临时抑制自动拉起（模拟整机断电失联 120 秒）后直接发送 `SIGKILL` 非优雅中止进程，不提前摘流；第 `180s` 恢复拉起 Node 2 观测批量副本追赶（Follower Repair）。
+<Callout type="info" title="关于默认 systemd 自动重启策略的说明">
+  官方 deb/rpm 软件包自带的 `wukongim.service` 默认配置了 `Restart=on-failure` 与 `RestartSec=5s`，因此单次进程崩溃在生产默认配置下约 5 秒就会被 systemd 自动拉起。为同时完整观测“主节点暴毙切换”与“120 秒双节点降级稳态运行”，本实验在 Node 2 通过临时抑制自动拉起（模拟整机断电失联 120 秒）后直接发送 `SIGKILL` 非优雅中止进程，不提前摘流；第 `180s` 恢复拉起 Node 2 观测批量副本追赶（Follower Repair）。
+</Callout>
 
 在 `2,000 SEND/s` 开环持续流量下，于第 `60s` 对承载约 1/3 Slot Leader 与 Channel Leader 的 **Node 2** 注入上述非优雅断电故障：
 
 | 时间窗口阶段 | 窗口时长 | 实际完成吞吐 (SEND/s) | Hot `SENDACK` P99 | 窗口内首轮超时重试数 | **已确认 `SENDACK` 消息丢失数** | 集群行为说明 |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| :--- | :--- | ---: | ---: | :--- | ---: | :--- |
 | **① 故障前稳态（`0s ~ 60s`）** | 60 s | `{{F_PRE_QPS}}` | `{{F_PRE_P99}}` ms | `0` | **`0`** | 3 节点均衡承载读写 |
 | **② 节点暴毙与选主切换窗口（`60s ~ 60+RTO`）** | **`{{FAILOVER_RTO_SEC}}` s** | 最低瞬时 `{{F_DIP_QPS}}` | 峰值 `{{F_SPIKE_P99}}` ms | `{{F_RETRY_COUNT}}` 条（重试后全成功） | **`0`** | Slot Raft（`2s` 最小选举超时）与 Channel Leader 切换至存活多数派（Node 1 & 3） |
 | **③ 双节点降级稳态运行（切换后 `~ 180s`）** | ~115 s | `{{F_DEG_QPS}}` | `{{F_DEG_P99}}` ms | `0` | **`0`** | 剩余 2 台节点承接全部连接与 2/3 多数派写入 |
@@ -142,5 +144,5 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 
 1. **TLS 终止开销独立核算**：本基准遵循生产推荐架构，在负载均衡/边缘网关层终止外部 TLS/WSS，测试测量的是 WuKongIM 节点自身的协议与存储内核容量。若在同一台机器上混部 Nginx Stream SSL 终止几十万 TLS 连接，需额外为 Nginx 预留 `2 ~ 4 vCPU`。
 2. **同可用区低延迟内网前提**：3 副本多数派提交的延迟高度依赖节点间内网 RTT（本报告内网 RTT `< {{NET_RTT_P99_MS}} ms`）。若将 3 个副本跨城市、跨地域（RTT `20 ~ 50 ms`）部署，每次持久化写入的物理延迟下限将直接增加至少 1 个跨城 RTT。
-3. **3 节点故障期间的新频道放置限制**：如第 1 页所述，3 节点三副本集群在宕机 1 台期间（上述 5.1 阶段 ③），已有频道读写完全正常，但新建三副本频道需要第 4 台存活节点才能满足完整三副本放置与 `/readyz = 200`。
+3. **3 节点故障期间的新频道放置限制**：如 [性能基准与容量规划](/zh/server/benchmarks) 所述，3 节点三副本集群在宕机 1 台期间（上述 5.1 阶段 ③），已有频道读写完全正常，但新建三副本频道需要第 4 台存活节点才能满足完整三副本放置与 `/readyz = 200`。
 4. **MQTT 5 仍为开发预览**：`mqtt.enable` 目前处于默认关闭的开发预览阶段，其持久会话与大规模恢复验收尚未纳入本正式生产容量承诺。

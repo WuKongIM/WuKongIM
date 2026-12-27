@@ -3,18 +3,16 @@ title: 30 分钟自行复现指南
 description: 用 4 台按量付费云主机在 30 分钟内独立复现 WuKongIM 官方基准套件，生成双端防伪对账报告，或查阅历次版本 CI 公证归档。
 ---
 
-<!-- 目标部署路径：docs-site/content/docs/server/benchmarks/reproduce.mdx（同步生成英文版 reproduce.en.mdx） -->
-
 检验一份性能报告有没有水分，最直接的方式是在你自己的云账号里亲自跑一遍。
 
 我们把生成官方报告所用的同款自动化压测与内核对账套件随仓库完全开源，并提供两档 Profile：
 
-* **`--profile quick-30m`（30 分钟快速验真档，推荐外部选型首选）**：约 **25～30 分钟**，按量云成本约 **¥20～¥30 / \$3～\$4**。覆盖硬件探底（`fio` + `iperf3`）、3 分钟轻量预热、3 档核心阶梯吞吐拐点、10 万人大群隔离度探针、AI 流式 / AgentGroup、以及节点非优雅失联恢复（RTO）与双端物理对账。
+* **`--profile quick-30m`（30 分钟快速验真档，推荐外部选型首选）**：约 **25～30 分钟**，按量云成本约 **¥20～¥30 / $3～$4**。覆盖硬件探底（`fio` + `iperf3`）、3 分钟轻量预热、3 档核心阶梯吞吐拐点、10 万人大群隔离度探针、AI 流式 / AgentGroup、以及节点非优雅失联恢复（RTO）与双端物理对账。
 * **`--profile full-qualification`（约 3.5 小时完整认证档，官方 CI 发版同款）**：预灌数十 GiB 老龄底库、跑满 5 阶梯过载曲线、独立初始化单副本与 `no_persist=1` 三模式对照、双端口 30 万长连接斜率、重连风暴、以及备份/Webhook 干扰全矩阵。
 
-> [!CAUTION]
-> **严禁针对生产集群运行本套件！**
-> 压测套件会启用 `/bench/v1/*` 准备接口、批量写入百万级测试消息、主动把目标推至背压上限，并在故障恢复阶段对目标节点执行 `SIGKILL`。只能在**全新、隔离、随时可销毁的专用测试环境**中运行，测试结束后立即销毁或关闭 `bench.api_enable`。
+<Callout type="error" title="严禁针对生产集群运行本套件">
+  压测套件会启用 `/bench/v1/*` 准备接口、批量写入百万级测试消息、主动把目标推至背压上限，并在故障恢复阶段对目标节点执行 `SIGKILL`。只能在**全新、隔离、随时可销毁的专用测试环境**中运行，测试结束后立即销毁或关闭 `bench.api_enable`。
+</Callout>
 
 ---
 
@@ -124,8 +122,9 @@ scripts/public-bench/run-public-suite.sh \
 └── SUMMARY.md                 # 自动生成的完整实测结果报告（可直接与官方第 3 页表格逐项对比）
 ```
 
-> [!TIP]
-> **测试完毕别忘释放按量云主机！** 将 `./tmp/public-bench-run` 打包下载到本地留存后，即可直接销毁这 4 台临时云服务器，避免持续计费。
+<Callout type="info" title="测试完毕别忘释放按量云主机">
+  将 `./tmp/public-bench-run` 打包下载到本地留存后，即可直接销毁这 4 台临时云服务器，避免持续计费。
+</Callout>
 
 ---
 
@@ -171,6 +170,6 @@ scripts/public-bench/package-community-submission.sh ./tmp/public-bench-run
 
 3. 在 GitHub 仓库提交 **Community Benchmark Verification** Issue 或 Pull Request，附上生成的 `.tar.zst` 证据包即可。
 
-| 提交团队 / GitHub ID | 验证版本 | 云厂商 / 硬件规格 | 3 副本稳定吞吐 (P99 < 200ms) | 对账状态 (`audit-check`) | 原始证据链接 |
+| 提交团队 / GitHub ID | 验证版本 | 云厂商 / 硬件规格 | 3 副本稳定吞吐 (P99 `< 200 ms`) | 对账状态 (`audit-check`) | 原始证据链接 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | *虚位以待：欢迎提交首份外部独立云环境复现记录* | — | — | — | — | — |

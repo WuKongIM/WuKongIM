@@ -377,7 +377,12 @@ exit 0
 	}
 
 	placeholderRE := regexp.MustCompile(`\{\{[A-Z0-9_]+\}\}`)
-	for _, docName := range []string{"index.mdx", "methodology.mdx", "results.mdx", "reproduce.mdx"} {
+	for _, docName := range []string{
+		"index.mdx", "index.en.mdx",
+		"methodology.mdx", "methodology.en.mdx",
+		"results.mdx", "results.en.mdx",
+		"reproduce.mdx", "reproduce.en.mdx",
+	} {
 		raw, err := os.ReadFile(filepath.Join(strictOutDir, docName))
 		if err != nil {
 			t.Fatalf("read rendered %s: %v", docName, err)

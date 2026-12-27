@@ -3,13 +3,11 @@ title: 性能基准与容量规划
 description: 基于公有云多机实测证据评估 WuKongIM 吞吐、尾延迟、长连接密度，并测算生产服务器、磁盘与带宽预算。
 ---
 
-<!-- 目标部署路径：docs-site/content/docs/server/benchmarks/index.mdx（同步生成英文版 index.en.mdx） -->
-<!-- 模板说明：全部双花括号占位符均由压测汇总脚本从公开 Evidence Bundle JSON 自动注入，严禁人工手填。 -->
-
 选型与上线前只回答三个问题：**当前版本在标准云硬件上到底能扛多少负载、我的业务规模需要买几台什么规格的机器、线上看到什么监控信号就该扩容。**
 
-> [!IMPORTANT]
-> **公证基准环境与原始证据溯源**：本专栏全量认证数据采集自 **4 台同可用区独立 `x86_64` Linux 云主机**（3 台数据服务节点 `{{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB / {{HOST_DISK_SPEC}}` + 1 台独立压测协调机），运行官方发布版字面版本 **`{{MEASURED_RELEASE_TAG}}`**（二进制 SHA-256：`{{BINARY_SHA256}}`，该版本标签严格绑定本次实测，不会随后续补丁版自动改写）。测试通过 `--profile full-qualification`（约 3.5 小时完整认证档）执行，全程开启 **256 哈希槽 · 3 副本多数派提交 · Pebble WAL 物理刷盘（`fsync`）· 客户端 Token 鉴权 · 不可压缩高熵负载**，并在预填充 `{{AGED_DATASET_MESSAGES}}` 条历史消息（`{{AGED_DATASET_DISK_GIB}}` GiB）的老龄数据集上完成。外部选型团队可使用同一套件的 `--profile quick-30m` 在 30 分钟内独立复现核心指标。完整控制台日志与机器对账包见 **GitHub Actions Run `#{{GITHUB_RUN_ID}}`**（产物 SHA-256：`{{BUNDLE_SHA256}}`）。
+<Callout type="info" title="公证基准环境与原始证据溯源">
+  本专栏全量认证数据采集自 **4 台同可用区独立 `x86_64` Linux 云主机**（3 台数据服务节点 `{{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB / {{HOST_DISK_SPEC}}` + 1 台独立压测协调机），运行官方发布版字面版本 **`{{MEASURED_RELEASE_TAG}}`**（二进制 SHA-256：`{{BINARY_SHA256}}`，该版本标签严格绑定本次实测，不会随后续补丁版自动改写）。测试通过 `--profile full-qualification`（约 3.5 小时完整认证档）执行，全程开启 **256 哈希槽 · 3 副本多数派提交 · Pebble WAL 物理刷盘（`fsync`）· 客户端 Token 鉴权 · 不可压缩高熵负载**，并在预填充 `{{AGED_DATASET_MESSAGES}}` 条历史消息（`{{AGED_DATASET_DISK_GIB}}` GiB）的老龄数据集上完成。外部选型团队可使用同一套件的 `--profile quick-30m` 在 30 分钟内独立复现核心指标。完整控制台日志与机器对账包见 **GitHub Actions Run `#{{GITHUB_RUN_ID}}`**（产物 SHA-256：`{{BUNDLE_SHA256}}`）。
+</Callout>
 
 ---
 
@@ -27,7 +25,7 @@ description: 基于公有云多机实测证据评估 WuKongIM 吞吐、尾延迟
 | **AI 流式与 Agent 协同** | **`{{AI_CONCURRENT_STREAMS}}` 并发流 · `{{AI_EVENTS_PER_SEC}}` events/s** | `/message/event` 增量流 0 缓存未命中、0 背压拒绝；500 成员 `AgentGroup` 按需唤醒节省 **`{{AGENT_ALLOC_SAVING_PCT}}%`** 无关投递分配 |
 | **单节点暴毙恢复（RTO）** | **`{{FAILOVER_RTO_SEC}}` 秒**恢复 0 报错稳态 | `2,000 SEND/s` 持续施压中直接 `SIGKILL` 1 台活跃 Leader 节点，已确认 `SENDACK` 消息 **0 丢失** |
 
-需要核对硬件裸测底线与防作弊验证规则，请看《测试方法与零作弊清单》；需要查看完整阶梯加压至过载崩溃曲线，请看《分场景实测报告与拐点分析》。
+需要核对硬件裸测底线与防作弊验证规则，请看 [测试方法与零作弊清单](/zh/server/benchmarks/methodology)；需要查看完整阶梯加压至过载拐点曲线，请看 [分场景实测报告与拐点分析](/zh/server/benchmarks/results)。
 
 ---
 
@@ -42,9 +40,9 @@ WuKongIM 单二进制内置 Pebble 存储与 Multi-Raft 复制，**无需额外�
 | **成长型生产（~50 万 DAU）** | ~100,000 | ~2,500 SEND/s<br/>~30,000 RECV/s | **4 × `8 vCPU / 16~32 GiB`**<br/>（3 副本 + 1 故障冗余节点） | 500 GiB ESSD PL1（≥ 25k IOPS）<br/>200 Mbps / 节点 | 服务器数量与跨机网络序列化开销减少约 50%～60%，无缓存与 DB 双写不一致风险 |
 | **大型生产（~200 万 DAU+）** | ~400,000+ | ~10,000 SEND/s<br/>~150,000+ RECV/s | **6～9 × `16 vCPU / 32~64 GiB`**<br/>（3 副本，按槽位横向分摊） | 1 TiB+ ESSD PL2（≥ 50k IOPS）<br/>1 Gbps+ / 节点 | 基于 256 物理哈希槽在线迁槽扩容，免去传统关系型消息库分库分表迁移停机 |
 
-> [!WARNING]
-> **为什么生产三副本高可用推荐 4 台而不是 3 台服务节点起步？**
-> 3 台服务器配置 `slot_replica_n = 3` 与 `channel_replica_n = 3` 时**没有备用节点**：停掉 1 台后，已有频道在满足多数派时仍可继续读写，但**新建三副本频道因凑不齐 3 个健康副本可能放置失败，其余节点的 `/readyz` 也可能因此返回 `503`**。若生产 SLA 要求单机故障或滚动维护期间仍能正常建新群并保持完整就绪门禁，请至少部署 **4 台** 服务节点。
+<Callout type="warn" title="为什么生产三副本高可用推荐 4 台而不是 3 台服务节点起步？">
+  3 台服务器配置 `slot_replica_n = 3` 与 `channel_replica_n = 3` 时**没有备用节点**：停掉 1 台后，已有频道在满足多数派时仍可继续读写，但**新建三副本频道因凑不齐 3 个健康副本可能放置失败，其余节点的 `/readyz` 也可能因此返回 `503`**。若生产 SLA 要求单机故障或滚动维护期间仍能正常建新群并保持完整就绪门禁，请至少部署 **4 台** 服务节点。
+</Callout>
 
 ---
 
@@ -54,32 +52,34 @@ WuKongIM 单二进制内置 Pebble 存储与 Multi-Raft 复制，**无需额外�
 
 ### 3.1 磁盘容量预算公式
 
-每条持久化消息在集群内保存 $R$ 份副本（生产标准 $R = 3$），除原始业务 Payload 外，还包含协议包头、Slot/Channel 元数据索引、Raft/Quorum 复制日志以及 Pebble LSM-Tree 的空间放大与预留水位：
+每条持久化消息在集群内保存 `R` 份副本（生产标准 `R = 3`），除原始业务 Payload 外，还包含协议包头、Slot/Channel 元数据索引、Raft/Quorum 复制日志以及 Pebble LSM-Tree 的空间放大与预留水位：
 
-$$\text{集群每日净增磁盘字节} = N_{\text{msg/day}} \times \left( B_{\text{payload}} + B_{\text{meta}} \right) \times R \times K_{\text{space}}$$
+```text
+集群每日净增磁盘字节 = N_msg_day × (B_payload + B_meta) × R × K_space
+单节点推荐购买磁盘容量 = (集群每日净增磁盘字节 × D_retain ÷ M) × 1.5 + 20 GiB
+```
 
-* $N_{\text{msg/day}}$：每日新增**持久化**消息总条数（`no_persist=1` 瞬时消息不落盘，计为 `0`）；
-* $B_{\text{payload}}$：压缩/编码后的平均业务消息体字节数（典型文本+JSON 结构约 `300 ~ 1024 B`，图片与文件只传 URL 元数据，不把二进制塞进 IM 报文）；
-* $B_{\text{meta}}$：单条消息固定存储头与主索引开销，实测基准取 **`{{MEASURED_META_OVERHEAD_BYTES}}` B**；
-* $R$：副本数（3 副本取 `3`）；
-* $K_{\text{space}}$：Pebble SSTable 压缩后连同 WAL、Raft 日志保留段的综合空间系数，实测稳态取 **`{{MEASURED_SPACE_AMP_FACTOR}}`**。
+* `N_msg_day`：每日新增**持久化**消息总条数（`no_persist=1` 瞬时消息不落盘，计为 `0`）；
+* `B_payload`：压缩/编码后的平均业务消息体字节数（典型文本+JSON 结构约 `300 ~ 1024 B`，图片与文件只传 URL 元数据，不把二进制塞进 IM 报文）；
+* `B_meta`：单条消息固定存储头与主索引开销，实测基准取 **`{{MEASURED_META_OVERHEAD_BYTES}}` B**；
+* `R`：副本数（3 副本取 `3`）；`M`：服务节点数；`D_retain`：历史消息保留天数；
+* `K_space`：Pebble SSTable 压缩后连同 WAL、Raft 日志保留段的综合空间系数，实测稳态取 **`{{MEASURED_SPACE_AMP_FACTOR}}`**。
 
-**单节点所需总磁盘容量（留足运维安全余量）**：
-
-$$\text{单节点推荐购买磁盘容量} = \frac{\text{集群每日净增磁盘字节} \times D_{\text{retain}}}{\text{服务节点数 } M} \times 1.5 + 20\text{ GiB}$$
-
-> [!TIP]
-> **为什么要乘 `1.5` 倍安全余量？**
-> 一方面 Pebble 后台 Compaction 需要临时合并空间；另一方面若使用内置在线恢复（Restore），节点本地需要预留回滚快照与分阶段校验空间。生产监控应在磁盘剩余空间低于 **25%** 时告警扩容。
+<Callout type="info" title="为什么要乘 1.5 倍安全余量？">
+  一方面 Pebble 后台 Compaction 需要临时合并空间；另一方面若使用内置在线恢复（Restore），节点本地需要预留回滚快照与分阶段校验空间。生产监控应在磁盘剩余空间低于 **25%** 时告警扩容。
+</Callout>
 
 #### 代入演算示例（50 万 DAU 典型业务）
-假设你的应用每天产生 **5,000 万条** 持久化消息（$N_{\text{msg/day}} = 5 \times 10^7$），平均 Payload 为 **512 B**，演示代入固定元数据开销 `256 B`、3 副本（$R=3$）、综合空间系数 `1.25`（正式发布报告中将直接代入上方实测校准常数），部署 **4 台** 服务节点（$M=4$）：
-1. **集群每日净增容量**：$5 \times 10^7 \times (512 + 256) \times 3 \times 1.25 \approx 144\text{ GB/天}$（约 `134 GiB/天`）；
+
+假设你的应用每天产生 **5,000 万条** 持久化消息（`N_msg_day = 50,000,000`），平均 Payload 为 **512 B**，演示代入固定元数据开销 `256 B`、3 副本（`R = 3`）、综合空间系数 `1.25`（正式测算请代入上方实测校准常数），部署 **4 台** 服务节点（`M = 4`）：
+
+1. **集群每日净增容量**：`50,000,000 × (512 + 256) × 3 × 1.25 ≈ 144 GB/天`（约 `134 GiB/天`）；
 2. **分摊到 4 台节点**：每台节点每天增长约 **`33.5 GiB`**；
-3. **保留 30 天历史消息（$D_{\text{retain}} = 30$）**：每节点需 $(33.5 \times 30) \times 1.5 + 20 \approx 1,528\text{ GiB}$，即每台节点挂载一块 **`1.5 TiB ~ 2 TiB ESSD PL1`** 即可实现空间动态平衡。
+3. **保留 30 天历史消息（`D_retain = 30`）**：每节点需 `(33.5 × 30) × 1.5 + 20 ≈ 1,528 GiB`，即每台节点挂载一块 **`1.5 TiB ~ 2 TiB ESSD PL1`** 即可实现空间动态平衡。
 
 #### 自动过期清理注意事项
-若希望磁盘占用在保留期 $D_{\text{retain}}$ 后封顶，必须在 `wukongim.toml` 中**同时**配置保留时长与物理 GC：
+
+若希望磁盘占用在保留期 `D_retain` 后封顶，必须在 `wukongim.toml` 中**同时**配置保留时长与物理 GC：
 
 ```toml
 [channel]
@@ -93,19 +93,21 @@ message_retention_physical_gc_enable = true
 
 在群聊、直播间与多端在线场景中，**出站投递带宽（Egress）往往远大于入站写入带宽（Ingress）**，切勿按写入 QPS 购买公网带宽：
 
-$$\text{集群峰值公网出站带宽 (Mbps)} = \frac{8}{10^6} \times \left( Q_{\text{person}} \times \bar{d}_{\text{online}} + \sum_{g} Q_{g} \times U_{g,\text{online}} \right) \times \left( B_{\text{payload}} + B_{\text{frame}} \right)$$
+```text
+集群峰值公网出站带宽 (Mbps) = (8 ÷ 1,000,000) × (Q_person × d_online + Σ(Q_g × U_g_online)) × (B_payload + B_frame)
+```
 
-* $Q_{\text{person}}$：单聊峰值写入 QPS；$\bar{d}_{\text{online}}$：单聊接收方连同发送方多端回显的平均在线连接数（常取 `1.2 ~ 1.8`）；
-* $Q_{g}$：第 $g$ 类群聊峰值写入 QPS；$U_{g,\text{online}}$：该群收到在线推送的平均实时连接数；
-* $B_{\text{frame}}$：协议帧与 WebSocket/TLS 封装开销（建议按 `128 B` 预留）。
+* `Q_person`：单聊峰值写入 QPS；`d_online`：单聊接收方连同发送方多端回显的平均在线连接数（常取 `1.2 ~ 1.8`）；
+* `Q_g`：第 `g` 类群聊峰值写入 QPS；`U_g_online`：该群收到在线推送的平均实时连接数；
+* `B_frame`：协议帧与 WebSocket/TLS 封装开销（建议按 `128 B` 预留）。
 
-**演算示例**：若晚高峰有 `2,000 SEND/s` 单聊（平均推 `1.5` 个终端）+ 活跃群合计每秒扇出 `27,000` 条在线 `RECV`（总计 `30,000 RECV/s`），平均每条连帧头 `640 B`，则集群公网总出站带宽为 $30,000 \times 640 \times 8 \div 10^6 \approx \mathbf{153.6\text{ Mbps}}$；按 3 倍突发水位预留，负载均衡与 4 台网关节点合计准备 **`400 ~ 500 Mbps`** 出站带宽即可从容应对。
+**演算示例**：若晚高峰有 `2,000 SEND/s` 单聊（平均推 `1.5` 个终端）+ 活跃群合计每秒扇出 `27,000` 条在线 `RECV`（总计 `30,000 RECV/s`），平均每条连帧头 `640 B`，则集群公网总出站带宽为 `30,000 × 640 × 8 ÷ 1,000,000 ≈ 153.6 Mbps`；按 3 倍突发水位预留，负载均衡与 4 台网关节点合计准备 **`400 ~ 500 Mbps`** 出站带宽即可从容应对。
 
 ---
 
 ## 4. 生产扩容预警线与监控信号
 
-不要等客户端大面积报超时才临时买机器。将以下 5 个信号接入 Prometheus 告警，**任一指标在晚高峰连续 15 分钟触及扩容阈值**，即按《扩容与缩容》流程增加节点或升级磁盘规格：
+不要等客户端大面积报超时才临时买机器。将以下 5 个信号接入 Prometheus 告警，**任一指标在晚高峰连续 15 分钟触及扩容阈值**，即按 [扩容与缩容](/zh/server/operations/scaling) 流程增加节点或升级磁盘规格：
 
 | 资源面 | 观测指标 / PromQL 表达式 | 健康水位 | 建议扩容阈值 | 瓶颈含义与处置动作 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -119,6 +121,6 @@ $$\text{集群峰值公网出站带宽 (Mbps)} = \frac{8}{10^6} \times \left( Q_
 
 ## 5. 下一步阅读路径
 
-* **想审查测试有没有水分、硬件物理上限是多少？** → 进入 **第 2 页：《测试方法与零作弊清单》**
-* **想查看完整阶梯加压拐点、十万人群隔离度、AI 流式与 `SIGKILL` 故障恢复曲线？** → 进入 **第 3 页：《分场景实测报告与拐点分析》**
-* **想在自己的云账号花 30 分钟亲自跑一遍验证真伪？** → 进入 **第 4 页：《30 分钟自行复现指南与公证归档》**
+* **想审查测试有没有水分、硬件物理上限是多少？** → [测试方法与零作弊清单](/zh/server/benchmarks/methodology)
+* **想查看完整阶梯加压拐点、十万人群隔离度、AI 流式与 `SIGKILL` 故障恢复曲线？** → [分场景实测报告与拐点分析](/zh/server/benchmarks/results)
+* **想在自己的云账号花 30 分钟亲自跑一遍验证真伪？** → [30 分钟自行复现指南](/zh/server/benchmarks/reproduce)

@@ -24,3 +24,14 @@ Every run writes a self-contained directory verified by `scripts/public-bench/au
 - `os-telemetry/*.json`
 - `audit-check.json` (`wukongim/public-benchmark-audit/v1`)
 - `bundle-values.json` & `SUMMARY.md`
+
+## Bilingual `docs-site` Publication (Stage C)
+
+`templates/` maintains 8 Fumadocs-MDX-compliant templates with 1:1 placeholder parity (`{index,methodology,results,reproduce}.{mdx,en.mdx}.tmpl`). Once a real `full-qualification` run passes `audit-bundle.py` against a strict SemVer release tag, publish atomically to `docs-site`:
+
+```bash
+scripts/public-bench/publish-to-docs-site.py \
+  --bundle-dir ./tmp/public-bench-run \
+  --write-navigation
+cd docs-site && bun run navigation:write && bun run verify
+```

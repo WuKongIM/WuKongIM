@@ -3,8 +3,6 @@ title: 测试方法与零作弊清单
 description: 公开官方压测的硬件物理底线、刷盘与多数派一致性约束、开环施压口径、配置快照及操作系统内核双端对账规则。
 ---
 
-<!-- 目标部署路径：docs-site/content/docs/server/benchmarks/methodology.mdx（同步生成英文版 methodology.en.mdx） -->
-
 如果一份基准报告不交代**是否刷盘、几副本提交回 ACK、是不是空库、客户端是开环还是闭环、重试有没有算进成功率**，那么它的吞吐数字再高也没有工程参考价值。
 
 本页公开 WuKongIM 官方性能报告的全部实验约束、机器物理底线与防伪对账方法。任何一次官方发布的基准数据都必须通过本页定义的机器审计断言，否则自动判定为无效运行。
@@ -42,18 +40,20 @@ description: 公开官方压测的硬件物理底线、刷盘与多数派一致�
 
 ### 3.1 四主机隔离压测拓扑
 
+<div className="tutorial-diagram">
+
 ```mermaid
 flowchart LR
   subgraph LoadHost["独立压测主机 (Host 4: 8 vCPU / 32 GiB)"]
     Coord["wkcli bench coordinator"]
-    Workers["wkcli bench workers x 3\n(开环调度 + 单调时钟计时)"]
+    Workers["wkcli bench workers x 3<br/>开环调度 + 单调时钟计时"]
     Coord --> Workers
   end
 
   subgraph ClusterVPC["同可用区私有网络 (VPC) · 256 Hash Slots · 3 Replicas"]
-    N1["Node 1 (8 vCPU / 32 GiB)\n500 GiB ESSD PL1 独占盘"]
-    N2["Node 2 (8 vCPU / 32 GiB)\n500 GiB ESSD PL1 独占盘"]
-    N3["Node 3 (8 vCPU / 32 GiB)\n500 GiB ESSD PL1 独占盘"]
+    N1["Node 1 (8 vCPU / 32 GiB)<br/>500 GiB ESSD PL1 独占盘"]
+    N2["Node 2 (8 vCPU / 32 GiB)<br/>500 GiB ESSD PL1 独占盘"]
+    N3["Node 3 (8 vCPU / 32 GiB)<br/>500 GiB ESSD PL1 独占盘"]
     N1 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N2
     N2 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N3
     N1 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N3
@@ -63,6 +63,8 @@ flowchart LR
   Workers -->|"Port 5100/5200 真实客户端连接"| N2
   Workers -->|"Port 5100/5200 真实客户端连接"| N3
 ```
+
+</div>
 
 ### 3.2 开测前硬件物理极限实测（`fio` & `iperf3`）
 
@@ -159,7 +161,7 @@ api_token = "<redacted-in-bundle>"
 
 ## 5. 超时、重试与错误的诚实统计口径
 
-阅读第 3 页实测数据表时，所有请求结果严格按下表互斥/分层口径统计，绝不混为一谈：
+阅读 [分场景实测报告与拐点分析](/zh/server/benchmarks/results) 实测数据表时，所有请求结果严格按下表互斥/分层口径统计，绝不混为一谈：
 
 | 报告指标字段 | 精确定义 | 为什么选型者需要关注它？ |
 | :--- | :--- | :--- |
@@ -177,11 +179,13 @@ api_token = "<redacted-in-bundle>"
 为了证明压测报告中的数字不是客户端单方面打印的假日志，每次运行的自动审计脚本 `audit-bundle.py` 会将 **`wkcli bench` 客户端统计**、**WuKongIM `/metrics` Prometheus 快照增量** 与 **Linux 操作系统 `/proc` 内核计数增量** 进行三方交叉核验：
 
 1. **物理落盘写放大核验**：
-   采集 3 台服务节点数据盘在测量窗口前后的 `/proc/diskstats` 写入扇区差值，计算物理落盘总字节 $W_{\text{disk}}$，并与客户端已确认持久化消息净荷总量 $W_{\text{payload}} = N_{\text{ack}} \times B_{\text{payload}}$ 对比：
+   采集 3 台服务节点数据盘在测量窗口前后的 `/proc/diskstats` 写入扇区差值，计算物理落盘总字节 `W_disk`，并与客户端已确认持久化消息净荷总量 `W_payload = N_ack × B_payload` 对比：
 
-   $$\text{全集群实测物理写放大系数 } A_{\text{write}} = \frac{\sum_{i=1}^{3} W_{\text{disk}, i}}{N_{\text{ack}} \times B_{\text{payload}}}$$
+   ```text
+   全集群实测物理写放大系数 A_write = (W_disk_1 + W_disk_2 + W_disk_3) ÷ (N_ack × B_payload)
+   ```
 
-   由于官方套件强制采用**不可压缩高熵负载**，且 Pebble WAL 顺序日志本身不做压缩，3 副本强一致持久化测试中每条消息必须在 3 台节点各自物理写入 WAL（并叠加报文头、元数据检查点与后台 Compaction），**$A_{\text{write}}$ 在数学上必然严格大于 `3.0`**（实测通常在 `{{TYPICAL_WRITE_AMP_RANGE}}` 区间）。若审计脚本发现 $A_{\text{write}} < 3.0$，说明未真实完成 3 副本物理刷盘或混入了高可压缩失真负载，直接判定报告无效。
+   由于官方套件强制采用**不可压缩高熵负载**，且 Pebble WAL 顺序日志本身不做压缩，3 副本强一致持久化测试中每条消息必须在 3 台节点各自物理写入 WAL（并叠加报文头、元数据检查点与后台 Compaction），**`A_write` 在数学上必然严格大于 `3.0`**（实测通常在 `{{TYPICAL_WRITE_AMP_RANGE}}` 区间）。若审计脚本发现 `A_write < 3.0`，说明未真实完成 3 副本物理刷盘或混入了高可压缩失真负载，直接判定报告无效。
 2. **内存统计以 OS `VmRSS` 为准**：
    Go 运行时的 `go_memstats_heap_alloc_bytes` 不包含空闲未归还页、协程栈、CGO/系统映射以及 Pebble 底层缓存结构。本专栏所有内存指标一律取自 Linux 内核 `/proc/<pid>/status` 的 **`VmRSS`（真实常驻物理内存）**，与运维 `top` / Kubernetes `container_memory_working_set_bytes` 看到的值完全一致。
 3. **网卡流量与消息条数核验**：

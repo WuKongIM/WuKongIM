@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -961,4 +962,288 @@ func TestSummarizeStepLoginStormAndInterferenceAdapters(t *testing.T) {
 	if cp["base_p99_ms"] != "41.0" || cp["wave_p99_ms"] != "94.5" || cp["peak_mibs"] != "186.4" {
 		t.Fatalf("unexpected compaction interference summary: %+v", cp)
 	}
+}
+
+func TestBilingualTemplatesParityAndFumadocsMDXContracts(t *testing.T) {
+	tmplDir := filepath.Join("..", "configs", "wkbench", "public-suite", "templates")
+	pages := []string{"index", "methodology", "results", "reproduce"}
+	placeholderRE := regexp.MustCompile(`\{\{[A-Z0-9_]+\}\}`)
+
+	extractPlaceholders := func(text string) map[string]bool {
+		out := map[string]bool{}
+		for _, m := range placeholderRE.FindAllString(text, -1) {
+			out[m] = true
+		}
+		return out
+	}
+
+	for _, page := range pages {
+		zhPath := filepath.Join(tmplDir, page+".mdx.tmpl")
+		enPath := filepath.Join(tmplDir, page+".en.mdx.tmpl")
+		zhRaw, err := os.ReadFile(zhPath)
+		if err != nil {
+			t.Fatalf("missing Chinese template %s: %v", zhPath, err)
+		}
+		enRaw, err := os.ReadFile(enPath)
+		if err != nil {
+			t.Fatalf("missing English template %s: %v", enPath, err)
+		}
+
+		for _, pair := range []struct {
+			name string
+			body string
+		}{
+			{page + ".mdx.tmpl", string(zhRaw)},
+			{page + ".en.mdx.tmpl", string(enRaw)},
+		} {
+			if !strings.HasPrefix(pair.body, "---\ntitle:") || !strings.Contains(pair.body, "\ndescription:") {
+				t.Fatalf("%s missing required frontmatter title/description", pair.name)
+			}
+			if strings.Contains(pair.body, "<!--") {
+				t.Fatalf("%s contains HTML comment <!-- which breaks Fumadocs MDX compilation", pair.name)
+			}
+			if strings.Contains(pair.body, "> [!") {
+				t.Fatalf("%s contains raw GitHub alert syntax instead of Fumadocs <Callout>", pair.name)
+			}
+			if strings.Contains(pair.body, "$$") {
+				t.Fatalf("%s contains $$ KaTeX block (docs-site does not enable remark-math/katex)", pair.name)
+			}
+			if strings.Count(pair.body, "<Callout ") != strings.Count(pair.body, "</Callout>") {
+				t.Fatalf("%s has unbalanced <Callout> tags", pair.name)
+			}
+		}
+
+		zhVars := extractPlaceholders(string(zhRaw))
+		enVars := extractPlaceholders(string(enRaw))
+		for k := range zhVars {
+			if !enVars[k] {
+				t.Fatalf("%s.en.mdx.tmpl is missing placeholder %s present in %s.mdx.tmpl", page, k, page)
+			}
+		}
+		for k := range enVars {
+			if !zhVars[k] {
+				t.Fatalf("%s.en.mdx.tmpl has extra placeholder %s not present in %s.mdx.tmpl", page, k, page)
+			}
+		}
+		if strings.Count(string(zhRaw), "```mermaid") != strings.Count(string(enRaw), "```mermaid") {
+			t.Fatalf("%s Mermaid fence count differs between zh and en templates", page)
+		}
+	}
+}
+
+func TestPublishToDocsSiteFailClosedGatesAndAtomicBilingualPublish(t *testing.T) {
+	tmplDir := filepath.Join("..", "configs", "wkbench", "public-suite", "templates")
+	realNavPath := filepath.Join("..", "docs-site", "lib", "navigation.ts")
+	realNavRaw, err := os.ReadFile(realNavPath)
+	if err != nil {
+		t.Fatalf("read docs-site/lib/navigation.ts: %v", err)
+	}
+
+	makeFullBundle := func(t *testing.T, profile, tag string, auditPassed bool) string {
+		t.Helper()
+		b := t.TempDir()
+		buildValidPublicBundle(t, b)
+		// Patch env-fingerprint profile & measured_release_tag.
+		envPath := filepath.Join(b, "env-fingerprint.json")
+		rawEnv, _ := os.ReadFile(envPath)
+		var envDoc map[string]any
+		_ = json.Unmarshal(rawEnv, &envDoc)
+		envDoc["profile"] = profile
+		envDoc["measured_release_tag"] = tag
+		writeJSONFixture(t, envPath, envDoc)
+
+		// Add full 10-table summaries matching TestRenderPublicReportResolvesAllTemplatePlaceholdersStrictly.
+		for _, spec := range []struct {
+			name  string
+			qps   float64
+			clean bool
+		}{
+			{"step-1000", 1000, true},
+			{"step-2500", 2500, true},
+			{"step-5000", 5000, true},
+			{"step-7500", 7500, false},
+			{"step-overload", 12000, false},
+		} {
+			doc := map[string]any{
+				"step_name": spec.name, "mode": "durable_3r", "offered_qps": spec.qps, "completed_qps": spec.qps,
+				"acked_sends": int(spec.qps * 60), "payload_bytes": 1024, "sendack_p50_ms": 18.0, "sendack_p95_ms": 42.0,
+				"sendack_p99_ms": 60.0, "sendack_p999_ms": 110.0, "cold_sendack_p99_ms": 95.0, "recv_p50_ms": 22.0,
+				"recv_p99_ms": 75.0, "first_attempt_timeouts": 0, "unresolved_deadlines": 0, "admission_rejected": 0,
+				"sendack_error_rate": 0.0, "recv_verify_error_rate": 0.0, "clean_step": spec.clean,
+			}
+			if spec.name == "step-overload" {
+				doc["recovery_seconds"] = 8.4
+			}
+			writeJSONFixture(t, filepath.Join(b, "bench-results", spec.name, "summary.json"), doc)
+			writeJSONFixture(t, filepath.Join(b, "os-telemetry", spec.name+".json"), map[string]any{
+				"step_name": spec.name, "load_host": map[string]any{"cpu_busy_pct": 25.0},
+				"service_nodes": []map[string]any{
+					{"id": 1, "cpu_busy_pct": 40.0, "rss_gib": 3.0, "disk_write_mibs": 30.0, "disk_write_iops": 1200, "disk_written_bytes": int(spec.qps * 60 * 1024 * 1.4)},
+					{"id": 2, "cpu_busy_pct": 40.0, "rss_gib": 3.0, "disk_write_mibs": 30.0, "disk_write_iops": 1200, "disk_written_bytes": int(spec.qps * 60 * 1024 * 1.4)},
+					{"id": 3, "cpu_busy_pct": 40.0, "rss_gib": 3.0, "disk_write_mibs": 30.0, "disk_write_iops": 1200, "disk_written_bytes": int(spec.qps * 60 * 1024 * 1.4)},
+				},
+			})
+		}
+		writeJSONFixture(t, filepath.Join(b, "bench-results", "mode-1r", "summary.json"), map[string]any{
+			"step_name": "mode-1r", "mode": "durable_1r_isolated", "max_stable_qps": 9800.0, "sendack_p50_ms": 8.0, "sendack_p99_ms": 24.0, "disk_write_mibs": 48.0, "meta_overhead_bytes": 240, "space_amp_factor": 1.24,
+		})
+		writeJSONFixture(t, filepath.Join(b, "os-telemetry", "mode-1r.json"), map[string]any{"step_name": "mode-1r", "load_host": map[string]any{"cpu_busy_pct": 20.0}, "service_nodes": []map[string]any{{"id": 1, "cpu_busy_pct": 45.0, "rss_gib": 2.5}}})
+		writeJSONFixture(t, filepath.Join(b, "bench-results", "mode-nopersist", "summary.json"), map[string]any{
+			"step_name": "mode-nopersist", "mode": "no_persist", "max_stable_qps": 42000.0, "sendack_p50_ms": 2.1, "sendack_p99_ms": 9.4,
+		})
+		writeJSONFixture(t, filepath.Join(b, "os-telemetry", "mode-nopersist.json"), map[string]any{"step_name": "mode-nopersist", "load_host": map[string]any{"cpu_busy_pct": 30.0}, "service_nodes": []map[string]any{{"id": 1, "cpu_busy_pct": 55.0, "rss_gib": 2.4}}})
+		writeJSONFixture(t, filepath.Join(b, "bench-results", "connections", "summary.json"), map[string]any{
+			"step_name": "connections", "mode": "connections", "per_node_max": "100,000", "cluster_total": "300,000", "idle_cpu_pct": "6.5", "rss_mib_per_10k_conn": "185",
+			"steps": map[string]any{
+				"0":       map[string]any{"cpu_pct": "0.4", "rss_mib": "220"},
+				"30k":     map[string]any{"cpu_pct": "1.2", "rss_mib": "410", "slope_mib_per_10k": "190"},
+				"150k":    map[string]any{"cpu_pct": "3.4", "rss_mib": "1,150", "slope_mib_per_10k": "186"},
+				"300k":    map[string]any{"cpu_pct": "6.5", "rss_mib": "2,070", "slope_mib_per_10k": "185"},
+				"ws_150k": map[string]any{"cpu_pct": "4.1", "rss_mib": "1,320", "slope_mib_per_10k": "220"},
+			},
+		})
+		writeJSONFixture(t, filepath.Join(b, "os-telemetry", "connections.json"), map[string]any{"step_name": "connections", "load_host": map[string]any{"cpu_busy_pct": 18.0}, "service_nodes": []map[string]any{{"id": 1, "cpu_busy_pct": 6.5, "rss_gib": 2.1}}})
+		writeJSONFixture(t, filepath.Join(b, "bench-results", "login-storm", "summary.json"), map[string]any{
+			"step_name": "login-storm", "mode": "login_storm",
+			"conv50":  map[string]any{"rate": "1,250", "conn_p99_ms": "18.5", "p50_ms": "12.0", "p95_ms": "29.0", "p99_ms": "44.0", "cpu_pct": "52.0"},
+			"conv200": map[string]any{"rate": "680", "conn_p99_ms": "22.0", "p50_ms": "38.0", "p95_ms": "84.0", "p99_ms": "118.0", "cpu_pct": "64.0"},
+		})
+		writeJSONFixture(t, filepath.Join(b, "os-telemetry", "login-storm.json"), map[string]any{"step_name": "login-storm", "load_host": map[string]any{"cpu_busy_pct": 22.0}, "service_nodes": []map[string]any{{"id": 1, "cpu_busy_pct": 52.0, "rss_gib": 3.1}}})
+		writeJSONFixture(t, filepath.Join(b, "bench-results", "group-isolation", "summary.json"), map[string]any{
+			"step_name": "group-isolation", "mode": "group_isolation", "peak_recv_qps": "120,000", "egress_mbps": "960", "isolation_p99_delta_ms": "+6.2",
+			"baseline": map[string]any{"mbps": "12", "person_p99_ms": "31.0"},
+			"g50":      map[string]any{"send_qps": "1,200", "recv_qps": "30,000", "mbps": "240", "p50_ms": "18.0", "p99_ms": "48.0", "person_p99_ms": "32.5"},
+			"g500":     map[string]any{"send_qps": "800", "recv_qps": "80,000", "mbps": "640", "p50_ms": "24.0", "p99_ms": "68.0", "person_p99_ms": "35.0"},
+			"g100k":    map[string]any{"send_qps": "24", "mbps": "960", "p50_ms": "35.0", "p99_ms": "115.0", "person_p99_ms": "37.2"},
+		})
+		writeJSONFixture(t, filepath.Join(b, "os-telemetry", "group-isolation.json"), map[string]any{"step_name": "group-isolation", "load_host": map[string]any{"cpu_busy_pct": 35.0}, "service_nodes": []map[string]any{{"id": 1, "cpu_busy_pct": 58.0, "rss_gib": 4.2}}})
+		writeJSONFixture(t, filepath.Join(b, "bench-results", "ai-message-event", "summary.json"), map[string]any{
+			"step_name": "ai-message-event", "mode": "ai_stream", "concurrent_streams": "20,000", "events_per_sec": "180,000",
+			"medium":   map[string]any{"events_qps": "24,000", "delta_p99_ms": "4.2", "finish_p99_ms": "36.5", "cache_mib": "42"},
+			"pressure": map[string]any{"delta_p99_ms": "14.8", "finish_p99_ms": "78.0", "cache_mib": "380"},
+		})
+		writeJSONFixture(t, filepath.Join(b, "os-telemetry", "ai-message-event.json"), map[string]any{"step_name": "ai-message-event", "load_host": map[string]any{"cpu_busy_pct": 28.0}, "service_nodes": []map[string]any{{"id": 1, "cpu_busy_pct": 46.0, "rss_gib": 3.5}}})
+		writeJSONFixture(t, filepath.Join(b, "bench-results", "agent-group", "summary.json"), map[string]any{
+			"step_name": "agent-group", "mode": "agent_group", "broadcast_alloc_mib": "480", "selective_alloc_mib": "24", "alloc_saving_pct": "95.0",
+		})
+		writeJSONFixture(t, filepath.Join(b, "os-telemetry", "agent-group.json"), map[string]any{"step_name": "agent-group", "load_host": map[string]any{"cpu_busy_pct": 20.0}, "service_nodes": []map[string]any{{"id": 1, "cpu_busy_pct": 32.0, "rss_gib": 2.9}}})
+		writeJSONFixture(t, filepath.Join(b, "bench-results", "failover-rto", "summary.json"), map[string]any{
+			"step_name": "failover-rto", "mode": "failover_rto", "rto_sec": "4.2", "pre_qps": "2,000", "pre_p99_ms": "36.0", "dip_qps": "1,420", "spike_p99_ms": "410.0", "retry_count": "128", "degraded_qps": "2,000", "degraded_p99_ms": "48.0", "repair_qps": "2,000", "repair_p99_ms": "55.0",
+		})
+		writeJSONFixture(t, filepath.Join(b, "os-telemetry", "failover-rto.json"), map[string]any{"step_name": "failover-rto", "load_host": map[string]any{"cpu_busy_pct": 22.0}, "service_nodes": []map[string]any{{"id": 1, "cpu_busy_pct": 44.0, "rss_gib": 3.0}}})
+		writeJSONFixture(t, filepath.Join(b, "bench-results", "interference", "summary.json"), map[string]any{
+			"step_name": "interference", "mode": "interference",
+			"backup":     map[string]any{"qps_delta": "-3.5%", "p99_delta_ms": "12.4", "read_mibs": "48.0", "cpu_delta_pct": "8.2"},
+			"webhook":    map[string]any{"qps_delta": "-6.0%", "p99_delta_ms": "7.8"},
+			"compaction": map[string]any{"base_p99_ms": "42.0", "wave_p99_ms": "96.0", "peak_mibs": "210"},
+		})
+		writeJSONFixture(t, filepath.Join(b, "os-telemetry", "interference.json"), map[string]any{"step_name": "interference", "load_host": map[string]any{"cpu_busy_pct": 24.0}, "service_nodes": []map[string]any{{"id": 1, "cpu_busy_pct": 48.0, "rss_gib": 3.4}}})
+
+		_, auditCode := runPythonScript(t, "audit-bundle.py", "--bundle-dir", b)
+		if auditCode != 0 {
+			t.Fatalf("audit-bundle.py failed on fixture bundle (exit=%d)", auditCode)
+		}
+		if !auditPassed {
+			writeJSONFixture(t, filepath.Join(b, "audit-check.json"), map[string]any{"passed": false, "verdict": "audit_failed", "failures": []string{"synthetic"}})
+		}
+		return b
+	}
+
+	makeFakeDocsSite := func(t *testing.T) string {
+		t.Helper()
+		ds := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ds, "lib"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ds, "content", "docs", "server"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ds, "lib", "navigation.ts"), realNavRaw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return ds
+	}
+
+	t.Run("refuses failed audit without writing files", func(t *testing.T) {
+		bundle := makeFullBundle(t, "full-qualification", "v3.4.2", false)
+		ds := makeFakeDocsSite(t)
+		out, code := runPythonScript(t, "publish-to-docs-site.py", "--bundle-dir", bundle, "--docs-site-dir", ds, "--templates-dir", tmplDir)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit on failed audit:\n%s", out)
+		}
+		if _, err := os.Stat(filepath.Join(ds, "content", "docs", "server", "benchmarks")); !os.IsNotExist(err) {
+			t.Fatalf("must not write benchmarks directory on failed audit")
+		}
+	})
+
+	t.Run("refuses non-full-qualification profile", func(t *testing.T) {
+		bundle := makeFullBundle(t, "quick-30m", "v3.4.2", true)
+		ds := makeFakeDocsSite(t)
+		out, code := runPythonScript(t, "publish-to-docs-site.py", "--bundle-dir", bundle, "--docs-site-dir", ds, "--templates-dir", tmplDir)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit on quick-30m profile:\n%s", out)
+		}
+	})
+
+	t.Run("refuses non-semver measured_release_tag", func(t *testing.T) {
+		bundle := makeFullBundle(t, "full-qualification", "dev", true)
+		ds := makeFakeDocsSite(t)
+		out, code := runPythonScript(t, "publish-to-docs-site.py", "--bundle-dir", bundle, "--docs-site-dir", ds, "--templates-dir", tmplDir)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit on non-semver tag:\n%s", out)
+		}
+	})
+
+	t.Run("publishes all 8 bilingual MDX pages and updates navigation idempotently", func(t *testing.T) {
+		bundle := makeFullBundle(t, "full-qualification", "v3.4.2", true)
+		ds := makeFakeDocsSite(t)
+		out, code := runPythonScript(t, "publish-to-docs-site.py",
+			"--bundle-dir", bundle,
+			"--docs-site-dir", ds,
+			"--templates-dir", tmplDir,
+			"--write-navigation",
+		)
+		if code != 0 {
+			t.Fatalf("publish-to-docs-site.py failed (exit=%d):\n%s", code, out)
+		}
+
+		placeholderRE := regexp.MustCompile(`\{\{[A-Z0-9_]+\}\}`)
+		for _, f := range []string{
+			"index.mdx", "index.en.mdx",
+			"methodology.mdx", "methodology.en.mdx",
+			"results.mdx", "results.en.mdx",
+			"reproduce.mdx", "reproduce.en.mdx",
+		} {
+			raw, err := os.ReadFile(filepath.Join(ds, "content", "docs", "server", "benchmarks", f))
+			if err != nil {
+				t.Fatalf("missing published %s: %v", f, err)
+			}
+			if m := placeholderRE.FindString(string(raw)); m != "" {
+				t.Fatalf("published %s still contains placeholder %s", f, m)
+			}
+			if !strings.Contains(string(raw), "v3.4.2") && !strings.HasPrefix(f, "methodology") {
+				t.Fatalf("published %s missing literal measured tag v3.4.2", f)
+			}
+		}
+
+		navAfter1, _ := os.ReadFile(filepath.Join(ds, "lib", "navigation.ts"))
+		if !strings.Contains(string(navAfter1), "publishedGroup(\n        'benchmarks',") {
+			t.Fatalf("navigation.ts missing benchmarks publishedGroup")
+		}
+
+		// Idempotency: running a second time must produce byte-identical navigation.ts.
+		out2, code2 := runPythonScript(t, "publish-to-docs-site.py",
+			"--bundle-dir", bundle,
+			"--docs-site-dir", ds,
+			"--templates-dir", tmplDir,
+			"--write-navigation",
+		)
+		if code2 != 0 {
+			t.Fatalf("second publish-to-docs-site.py run failed (exit=%d):\n%s", code2, out2)
+		}
+		navAfter2, _ := os.ReadFile(filepath.Join(ds, "lib", "navigation.ts"))
+		if string(navAfter1) != string(navAfter2) {
+			t.Fatalf("publish-to-docs-site.py --write-navigation is not idempotent")
+		}
+	})
 }
