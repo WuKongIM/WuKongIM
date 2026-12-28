@@ -41,10 +41,10 @@ func TestPublishedPublicBenchmarkArchiveAndDocsContract(t *testing.T) {
 	indexEN := readFile(t, filepath.Join(root, "docs-site", "content", "docs", "server", "benchmarks", "index.en.mdx"))
 
 	type archivedMeta struct {
-		tag           string
-		binarySHA256  string
-		auditSHA256   string
-		archiveName   string
+		tag          string
+		binarySHA256 string
+		auditSHA256  string
+		archiveName  string
 	}
 	var allArchived []archivedMeta
 
@@ -789,7 +789,7 @@ func TestPublicBenchPublishReleaseIdentityArchiveAndHistory(t *testing.T) {
 		}
 
 		for _, tc := range []struct {
-			file    string
+			file     string
 			notes343 string
 			notes342 string
 		}{
