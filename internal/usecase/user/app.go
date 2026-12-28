@@ -13,6 +13,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/runtime/online"
 	"github.com/WuKongIM/WuKongIM/internal/usecase/presence"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
+	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	"github.com/WuKongIM/WuKongIM/pkg/wklog"
 )
 
@@ -176,12 +177,12 @@ func (a *App) UpdateTokensBatch(ctx context.Context, cmds []UpdateTokenCommand) 
 			accepted.Add(1)
 		}
 	}
-	for i := 1; i < workerCount; i++ {
-		wg.Add(1)
-		go func() {
+	if workerCount > 1 {
+		wg.Add(workerCount - 1)
+		goruntimeregistry.SafeGoN(nil, goruntimeregistry.TaskAppDeliveryMetadata, workerCount-1, func(int) {
 			defer wg.Done()
 			run()
-		}()
+		})
 	}
 	run()
 	wg.Wait()
