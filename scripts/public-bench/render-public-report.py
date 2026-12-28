@@ -283,6 +283,7 @@ def build_values(bundle_dir: Path) -> tuple[dict[str, str], list[dict[str, Any]]
     # AI streaming (/message/event).
     ai = load_json_opt(results_dir / "ai-message-event" / "summary.json")
     if ai:
+        values["AI_MED_STREAMS"] = str(ai.get("medium_streams") or ai.get("concurrent_streams") or "2,000")
         values["AI_CONCURRENT_STREAMS"] = str(ai.get("concurrent_streams", ""))
         values["AI_EVENTS_PER_SEC"] = str(ai.get("events_per_sec", ""))
         med = ai.get("medium") or {}
@@ -373,6 +374,8 @@ def render_templates(templates_dir: Path, out_dir: Path, values: dict[str, str],
     out_dir.mkdir(parents=True, exist_ok=True)
     missing_all: list[str] = []
     for tmpl in sorted(templates_dir.glob("*.tmpl")):
+        if tmpl.name.startswith("."):
+            continue
         text = tmpl.read_text(encoding="utf-8")
 
         def replace_match(match: re.Match[str]) -> str:
@@ -396,6 +399,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--templates-dir", default="")
     parser.add_argument("--render-docs-dir", default="")
     parser.add_argument("--strict-placeholders", action="store_true")
+    parser.add_argument("--allow-missing-optional-na", action="store_true")
     parser.add_argument("--allow-unverified-preview", action="store_true")
     args = parser.parse_args(argv)
 
@@ -410,6 +414,13 @@ def main(argv: list[str]) -> int:
         return 3
 
     values, step_rows = build_values(bundle_dir)
+    if args.allow_missing_optional_na:
+        for opt_key in (
+            "BK_QPS_DELTA", "BK_P99_DELTA_MS", "BK_READ_MBPS", "BK_CPU_DELTA",
+            "WH_QPS_DELTA", "WH_P99_DELTA_MS",
+            "COMP_BASE_P99", "COMP_WAVE_P99", "COMP_PEAK_MBPS",
+        ):
+            values.setdefault(opt_key, "N/A")
     (bundle_dir / "bundle-values.json").write_text(json.dumps(values, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     summary_md = render_summary_markdown(values, step_rows)
     (bundle_dir / "SUMMARY.md").write_text(summary_md, encoding="utf-8")

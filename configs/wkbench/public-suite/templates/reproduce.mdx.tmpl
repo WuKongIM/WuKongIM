@@ -68,7 +68,7 @@ cp configs/wkbench/public-suite/hosts.example.yaml ./hosts.yaml
 cluster_id: "repro-cluster-01"
 release_tag: "WK_CURRENT_RELEASE_TAG"
 ssh_user: "ubuntu"
-data_dir: "/var/lib/wukongim"
+data_dir: "/var/lib/wukongim/data"
 
 service_nodes:
   - id: 1
@@ -80,7 +80,7 @@ service_nodes:
 
 load_node:
   host: "10.0.0.14"
-  workers: 3
+  workers: 4
 ```
 
 ### 第 3 步：运行硬件裸测预检（Preflight）
@@ -148,7 +148,7 @@ scripts/public-bench/run-public-suite.sh \
 
 | 发布版本 | 测试日期 | 标准硬件拓扑 | GitHub Actions 公开运行记录 | 原始 Evidence Bundle 下载与 SHA-256 | 核心变更备注 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × 8C32G ESSD PL1` + `1 × 8C32G` (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | `public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`<br/>`{{BUNDLE_SHA256}}` | 首发标准云公证基线（含多分片 WAL 波次合流、紧凑二进制集群 RPC `115/116/117`、单 Slot ReadBarrier P99 修复） |
+| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB ({{HOST_DISK_SPEC}})` + `1 × {{HOST_CPU_SPEC}}` (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | [`public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst)（[SHA-256](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst.sha256)）<br/>`audit-check.json`: `{{BUNDLE_SHA256}}` | 首发标准云公证基线（含多分片 WAL 波次合流、紧凑二进制集群 RPC `115/116/117`、单 Slot ReadBarrier P99 修复） |
 
 ---
 

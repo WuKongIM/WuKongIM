@@ -68,7 +68,7 @@ Fill in the private VPC IPs of your 4 hosts:
 cluster_id: "repro-cluster-01"
 release_tag: "WK_CURRENT_RELEASE_TAG"
 ssh_user: "ubuntu"
-data_dir: "/var/lib/wukongim"
+data_dir: "/var/lib/wukongim/data"
 
 service_nodes:
   - id: 1
@@ -80,7 +80,7 @@ service_nodes:
 
 load_node:
   host: "10.0.0.14"
-  workers: 3
+  workers: 4
 ```
 
 ### Step 3: Run Hardware Preflight Probes
@@ -148,7 +148,7 @@ After each major release, official cloud qualification runs publish immutable lo
 
 | Release Tag | Test Date | Standard Hardware Topology | Public GitHub Actions Run | Evidence Bundle & SHA-256 | Release Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × 8C32G ESSD PL1` + `1 × 8C32G` (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | `public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`<br/>`{{BUNDLE_SHA256}}` | Initial certified cloud baseline (sharded WAL wave coalescing, compact binary cluster RPCs `115/116/117`, single-Slot ReadBarrier P99 fix) |
+| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB ({{HOST_DISK_SPEC}})` + `1 × {{HOST_CPU_SPEC}}` (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | [`public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst) ([SHA-256](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst.sha256))<br/>`audit-check.json`: `{{BUNDLE_SHA256}}` | Initial certified cloud baseline (sharded WAL wave coalescing, compact binary cluster RPCs `115/116/117`, single-Slot ReadBarrier P99 fix) |
 
 ---
 

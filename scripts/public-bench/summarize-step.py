@@ -75,6 +75,10 @@ def cmd_wkbench_run(args: argparse.Namespace) -> int:
     recv_p99 = max(recv_run["p99"], group_recv_run["p99"], round(float(summary.get("recv_max_worker_p99", 0)) / 1e6, 2))
 
     retries = extract_counter_sum(rpt, "retry_attempt_total", "run")
+    send_errors = (
+        extract_counter_sum(rpt, "person_send_error_total", "run")
+        + extract_counter_sum(rpt, "group_send_error_total", "run")
+    )
     exhausted = extract_counter_sum(rpt, "retry_exhausted_total", "run")
 
     doc: dict[str, Any] = {
@@ -91,7 +95,7 @@ def cmd_wkbench_run(args: argparse.Namespace) -> int:
         "cold_sendack_p99_ms": cold_p99,
         "recv_p50_ms": recv_p50,
         "recv_p99_ms": recv_p99,
-        "first_attempt_timeouts": retries,
+        "first_attempt_timeouts": retries + send_errors,
         "unresolved_deadlines": 0,
         "admission_rejected": exhausted,
         "sendack_error_rate": float(summary.get("sendack_error_rate", 0.0)),
@@ -133,6 +137,7 @@ def cmd_message_event(args: argparse.Namespace) -> int:
     doc = {
         "step_name": "ai-message-event",
         "mode": "ai_stream",
+        "medium_streams": f"{med['streams']:,}",
         "concurrent_streams": f"{prs['streams']:,}",
         "events_per_sec": prs["events_qps"],
         "medium": {k: med[k] for k in ("events_qps", "delta_p99_ms", "finish_p99_ms", "cache_mib")},
@@ -161,32 +166,62 @@ def cmd_agent_group(args: argparse.Namespace) -> int:
 
 
 def cmd_group_isolation(args: argparse.Namespace) -> int:
-    def parse_one(path_str: str | None) -> dict[str, Any]:
+    def parse_one(path_str: str | None, tel_str: str | None = None) -> dict[str, Any]:
         if not path_str:
             return {"send_qps": "N/A", "recv_qps": "N/A", "mbps": "N/A", "p50_ms": "N/A", "p99_ms": "N/A", "person_p99_ms": "0.0", "person_p99_num": 0.0, "recv_qps_num": 0.0}
         rpt = load_json(Path(path_str))
         summary = rpt.get("summary") or {}
         p_recv = extract_hist_max(rpt, "person_recv_latency_seconds", "run")
         g_recv = extract_hist_max(rpt, "group_recv_latency_seconds", "run")
-        send_qps = float(summary.get("ingress_qps", 0.0))
+        run_sec = max(1.0, float(((rpt.get("scenario") or {}).get("run") or {}).get("duration", 120e9)) / 1e9)
+        group_sends = extract_counter_sum(rpt, "group_send_success_total", "run")
+        person_sends = extract_counter_sum(rpt, "person_send_success_total", "run")
+        group_send_qps = group_sends / run_sec
+        person_send_qps = person_sends / run_sec
+        total_send_qps = float(summary.get("ingress_qps", 0.0))
+
+        # Compute actual online fanout delivery rate from scenario online members.
+        online_group_members = 0
+        for prof in ((rpt.get("scenario") or {}).get("channels") or {}).get("profiles") or []:
+            if prof.get("channel_type") == "group":
+                m = int((prof.get("members") or {}).get("count", 0))
+                ratio = float((prof.get("online") or {}).get("member_ratio", 0.0))
+                online_group_members = int(round(m * ratio)) if ratio > 0 else m
+                break
+        if group_sends > 0 and online_group_members > 1:
+            fanout_recv_qps = group_send_qps * (online_group_members - 1) + person_send_qps
+            reported_send_qps = group_send_qps
+        else:
+            fanout_recv_qps = total_send_qps
+            reported_send_qps = total_send_qps
+
+        # Prefer real /proc/net/dev cluster TX Mbps when telemetry is provided.
+        egress_mbps = round(fanout_recv_qps * 1152 * 8 / 1e6, 1)
+        if tel_str and Path(tel_str).is_file():
+            tel = load_json(Path(tel_str))
+            dur = max(1.0, float(tel.get("duration_seconds", 1.0)))
+            tx_bytes = sum(int(n.get("net_tx_bytes", 0)) for n in (tel.get("service_nodes") or []))
+            if tx_bytes > 0:
+                egress_mbps = round(tx_bytes * 8.0 / dur / 1e6, 1)
+
         person_p99 = p_recv["p99"] or round(float(summary.get("recv_max_worker_p99", 0)) / 1e6, 2)
         group_p50 = g_recv["p50"]
         group_p99 = g_recv["p99"] or person_p99
         return {
-            "send_qps": f"{send_qps:,.1f}",
-            "recv_qps": f"{send_qps:,.1f}",
-            "mbps": f"{round(send_qps * 1152 * 8 / 1e6, 1):,.1f}",
+            "send_qps": f"{reported_send_qps:,.1f}",
+            "recv_qps": f"{fanout_recv_qps:,.1f}",
+            "mbps": f"{egress_mbps:,.1f}",
             "p50_ms": f"{group_p50:.1f}",
             "p99_ms": f"{group_p99:.1f}",
             "person_p99_ms": f"{person_p99:.1f}",
             "person_p99_num": person_p99,
-            "recv_qps_num": send_qps,
+            "recv_qps_num": fanout_recv_qps,
         }
 
-    base = parse_one(args.baseline_report)
-    g50 = parse_one(args.g50_report)
-    g500 = parse_one(args.g500_report)
-    g100k = parse_one(args.g100k_report)
+    base = parse_one(args.baseline_report, args.baseline_telemetry)
+    g50 = parse_one(args.g50_report, args.g50_telemetry)
+    g500 = parse_one(args.g500_report, args.g500_telemetry)
+    g100k = parse_one(args.g100k_report, args.g100k_telemetry)
     delta = round(g100k["person_p99_num"] - base["person_p99_num"], 1)
     delta_str = f"+{delta:.1f}" if delta >= 0 else f"{delta:.1f}"
 
@@ -337,9 +372,13 @@ def main(argv: list[str]) -> int:
 
     p_gi = sub.add_parser("group-isolation")
     p_gi.add_argument("--baseline-report", default="")
+    p_gi.add_argument("--baseline-telemetry", default="")
     p_gi.add_argument("--g50-report", default="")
+    p_gi.add_argument("--g50-telemetry", default="")
     p_gi.add_argument("--g500-report", default="")
+    p_gi.add_argument("--g500-telemetry", default="")
     p_gi.add_argument("--g100k-report", required=True)
+    p_gi.add_argument("--g100k-telemetry", default="")
     p_gi.add_argument("--output", required=True)
     p_gi.set_defaults(func=cmd_group_isolation)
 

@@ -169,9 +169,17 @@ def cmd_diff_proc(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_fio_json(path: Path) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8")
+    idx = raw.find("{")
+    if idx < 0:
+        raise ValueError(f"fio JSON output missing opening brace in {path}")
+    return json.loads(raw[idx:])
+
+
 def cmd_parse_fio(args: argparse.Namespace) -> int:
-    sync_doc = json.loads(Path(args.sync_json).read_text(encoding="utf-8"))
-    seq_doc = json.loads(Path(args.seq_json).read_text(encoding="utf-8"))
+    sync_doc = _load_fio_json(Path(args.sync_json))
+    seq_doc = _load_fio_json(Path(args.seq_json))
 
     sync_job = sync_doc["jobs"][0]
     write_stats = sync_job["write"]
