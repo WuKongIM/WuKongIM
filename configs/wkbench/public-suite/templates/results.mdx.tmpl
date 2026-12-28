@@ -5,8 +5,8 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 
 本页展示官方发布版字面版本 **`{{MEASURED_RELEASE_TAG}}`** 在标准测试集群（**3 台 `{{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB / {{HOST_DISK_SPEC}}` `x86_64` 服务节点 + 1 台独立压测主机**，配置与物理底线见 [测试方法与零作弊清单](/zh/server/benchmarks/methodology)）上的完整认证实测数据（由 `--profile full-qualification` 认证档产出；外部团队复现核心指标可使用 `--profile quick-30m` 30 分钟快速验真档，详见 [30 分钟自行复现指南](/zh/server/benchmarks/reproduce)）。
 
-<Callout type="info" title="透明披露：未完成子项标记 N/A，绝不补数">
-  本报告每一项数字均直接来自机器核验通过（`audit-check.json: passed`）的阿里云实测证据包。受限于单次 6 小时按量租期边界（其中 `UpsertTokens` Raft 批量预置在大规模连接档耗尽 15 分钟单阶段轮询窗口），表中未在租期内执行完毕的子项（如 `150k/300k/WS` 高阶连接、50/500 人中小群子档以及备份/Webhook/Compaction 干扰表）如实标注 `N/A`，绝不估算或补填。
+<Callout type="info" title="透明披露：全部数字均来自机器核验通过的实测证据包">
+  本报告每一项数字均直接来自机器核验通过（`audit-check.json: passed`）的阿里云实测证据包；任何未实测子项一律如实标注 `N/A`，绝不估算或补填。本次 `{{MEASURED_RELEASE_TAG}}` 完整认证档已跑满全部 15 个阶段（含 `300k` TCP / `150k` WebSocket 长连接阶梯、中小群与 10 万人超大群隔离度，以及在线备份 / `5 ms` HMAC Webhook / Compaction 干扰全矩阵），所有数据项均为真实实测。
 </Callout>
 
 我们不仅展示推荐生产水位下的表现，还**完整保留了加压至硬件饱和触发背压保护的过载拐点、Pebble 后台 Compaction 引起的尾延迟波动，以及直接 `SIGKILL` 节点的故障切换损耗**。
@@ -136,7 +136,7 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 
 | 叠加的运维 / 业务能力（基准：`2,500 SEND/s` 稳态） | 吞吐变化幅度 | `SENDACK` P99 变化 | 节点 CPU / 磁盘读取增量 | 容量规划建议 |
 | :--- | :--- | :--- | :--- | :--- |
-| **开启在线全量备份上传至对象存储（默认单 Worker · `50 MiB/s` 限速）** | `{{BK_QPS_DELTA}}` | `+{{BK_P99_DELTA_MS}}` ms | 磁盘读 `+{{BK_READ_MBPS}}` MiB/s，CPU `+{{BK_CPU_DELTA}}%` | 保持默认 `50 MiB/s` 限速并安排在业务低峰（如凌晨 01:00）定时执行 |
+| **开启在线全量备份（Manager API 触发 · 默认单 Worker · `50 MiB/s` 限速）** | `{{BK_QPS_DELTA}}` | `+{{BK_P99_DELTA_MS}}` ms | 磁盘读 `+{{BK_READ_MBPS}}` MiB/s，CPU `+{{BK_CPU_DELTA}}%` | 保持默认 `50 MiB/s` 限速并安排在业务低峰（如凌晨 01:00）定时执行 |
 | **开启同步 `msg.before_send` Webhook（同可用区内网 `5 ms` 回调服务）** | `{{WH_QPS_DELTA}}` | `+{{WH_P99_DELTA_MS}}` ms | 取决于 `max_in_flight`（默认 256）并发占用 | 同步前置审核耗时直接串行计入 `SENDACK`；审核接口 P99 必须控制在 `20 ms` 内并合理设置 `timeout`（默认 `500ms`） |
 | **老龄库 Pebble 后台大 Compaction 波次期间** | `0%`（无丢包掉速） | P99 从常态 `{{COMP_BASE_P99}}` ms 短暂波动至 `{{COMP_WAVE_P99}}` ms | 磁盘写带宽短时冲高至 `{{COMP_PEAK_MBPS}}` MiB/s | 属于 LSM-Tree 正常物理特征；生产磁盘切勿使用突发 IOPS 耗尽后会限速的低端云盘 |
 

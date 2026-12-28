@@ -5,8 +5,8 @@ description: Full certified measurements for WuKongIM on a 3-node cloud cluster 
 
 This page presents full certified results for literal official release **`{{MEASURED_RELEASE_TAG}}`** on the standard benchmark cluster (**3 × `{{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB / {{HOST_DISK_SPEC}}` `x86_64` service nodes + 1 dedicated load host**; exact configuration and bare hardware baselines in [Methodology & No-Cheat Checklist](/en/server/benchmarks/methodology)), produced by `--profile full-qualification` (external teams can verify core metrics in ~30 minutes via `--profile quick-30m`, see [Reproduce in 30 Minutes](/en/server/benchmarks/reproduce)).
 
-<Callout type="info" title="Transparency Note: Uncompleted Sub-Profiles Marked N/A">
-  Every number on this page comes directly from the machine-audited (`audit-check.json: passed`) Alibaba Cloud Evidence Bundle. Sub-profiles that did not complete inside the single 6-hour pay-as-you-go cloud lease boundary (such as the `150k/300k/WS` connection steps where `UpsertTokens` Raft batch seeding exceeded the 15-minute poll timeout, the `g50/g500` intermediate group sub-steps, and the operational interference sub-table) are reported honestly as `N/A` and never estimated or interpolated.
+<Callout type="info" title="Transparency Note: Machine-Audited Evidence Only">
+  Every number on this page comes directly from the machine-audited (`audit-check.json: passed`) Alibaba Cloud Evidence Bundle; any omitted sub-profile is reported honestly as `N/A` and never estimated or interpolated. This `{{MEASURED_RELEASE_TAG}}` full-qualification run completed all 15 phases—including the `300k` TCP / `150k` WebSocket connection ladder, intermediate and 100k-member group isolation, and the full online backup / `5 ms` HMAC webhook / compaction interference matrix—with every table cell backed by live measurements.
 </Callout>
 
 We publish not only steady production operating points, but also **the overload inflection point where bounded backpressure engages, Pebble compaction tail-latency waves, and hard `SIGKILL` failover loss/RTO behavior**.

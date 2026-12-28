@@ -25,11 +25,11 @@ Every published `Evidence Bundle` archive embeds machine-verifiable proofs for a
 
 | Audit Check | Mandatory Official Invariant | Failure Consequence | Evidence Path |
 | :--- | :--- | :--- | :--- |
-| **1. Binary Authenticity & Literal Tag Pin** | Downloads the exact official GitHub Release binary for literal tag `v3.4.2` and verifies its SHA-256 digest before testing; no private "benchmark-tuned" branch; historical report tags remain literal forever | Preflight aborts (Exit `2`) | `env-fingerprint.json` → `binary_sha256`, `release_tag` |
+| **1. Binary Authenticity & Literal Tag Pin** | Downloads the exact official GitHub Release binary for literal tag `v3.4.4` and verifies its SHA-256 digest before testing; no private "benchmark-tuned" branch; historical report tags remain literal forever | Preflight aborts (Exit `2`) | `env-fingerprint.json` → `binary_sha256`, `release_tag` |
 | **2. Physical Durability** | Pebble WAL `fsync` stays enabled; mounting the data directory on `tmpfs` or RAM disks is forbidden | Fails block-device & physical write-sector audit | `env-fingerprint.json` → `mount_fstype`, `audit-check.json` |
 | **3. Quorum Replication Semantics** | `hash_slot_count = 256`, `slot_replica_n = 3`, `channel_replica_n = 3`; messages must commit durably on the Channel Leader and quorum replicas before returning `SENDACK` | Fails configuration audit | `configs/node-{1..3}.redacted.toml` |
 | **4. Real Entry & Auth Path** | 100% of traffic enters through real client protocols (WKProto TCP/WS or JSON-RPC) with `gateway.token_auth_on = true` and live cross-slot send-permission checks | Direct internal RPC or storage injection is forbidden | `configs/node-1.redacted.toml`, `metrics/after.prom` |
-| **5. Pre-Aged Dataset & High-Entropy Payload** | `full-qualification` pre-populates **`5,000` channels / `4,499,999` historical messages (`~6.01` GiB on disk per node)** before stepped load; `quick-30m` runs a 3-minute lightweight warmup and labels its profile explicitly. All payloads use **deterministic incompressible high-entropy bytes** so LSM compression cannot inflate apparent write throughput | Empty DBs or compressible zero/repeating payloads cannot pass official qualification | `env-fingerprint.json` → `initial_data_dir_bytes`, `payload_entropy_mode` |
+| **5. Pre-Aged Dataset & High-Entropy Payload** | `full-qualification` pre-populates **`5,000` channels / `4,500,000` historical messages (`~7.76` GiB on disk per node)** before stepped load; `quick-30m` runs a 3-minute lightweight warmup and labels its profile explicitly. All payloads use **deterministic incompressible high-entropy bytes** so LSM compression cannot inflate apparent write throughput | Empty DBs or compressible zero/repeating payloads cannot pass official qualification | `env-fingerprint.json` → `initial_data_dir_bytes`, `payload_entropy_mode` |
 | **6. Host Isolation & Single Monotonic Clock** | All `wkcli bench` workers and the coordinator run exclusively on dedicated Host 4 (`load-1`) over real VPC NICs—never loopback co-located; senders and receivers share `load-1`'s Linux `CLOCK_MONOTONIC` clock, eliminating cross-host NTP skew from end-to-end `Sender SEND → Receiver RECV` millisecond latency | Duplicate host UUIDs fail the audit | `env-fingerprint.json` → `host_ids` |
 | **7. End-to-End Receive Completeness** | Enables `verify.recv` Multiset Witness verification—proving exact message identity rather than merely equal counts (prevents "1 duplicate + 1 drop" from cancelling out) | Even 1 missing/duplicate message fails with `product_failure` (Exit `7`) | `bench-results/*/report.json` |
 | **8. Unsaturated Load Generator** | Continuously tracks `load-1` CPU (must stay `< 70%`) and scheduler lag; if the load host saturates before the cluster, the run is marked `harness_invalid` (Exit `8`) | Prevents misreporting client bottlenecks as server ceilings | `os-telemetry/load-host.json` |
@@ -51,9 +51,9 @@ flowchart LR
   end
 
   subgraph ClusterVPC["Same-AZ Private VPC · 256 Hash Slots · 3 Replicas"]
-    N1["Node 1 (8 vCPU / 31 GiB)<br/>500 GiB Alibaba Cloud ESSD PL0 (NVMe)"]
-    N2["Node 2 (8 vCPU / 31 GiB)<br/>500 GiB Alibaba Cloud ESSD PL0 (NVMe)"]
-    N3["Node 3 (8 vCPU / 31 GiB)<br/>500 GiB Alibaba Cloud ESSD PL0 (NVMe)"]
+    N1["Node 1 (8 vCPU / 31 GiB)<br/>500 GiB ESSD PL0"]
+    N2["Node 2 (8 vCPU / 31 GiB)<br/>500 GiB ESSD PL0"]
+    N3["Node 3 (8 vCPU / 31 GiB)<br/>500 GiB ESSD PL0"]
     N1 <-->|"Port 7000 Inter-node Raft & Replication RPC"| N2
     N2 <-->|"Port 7000 Inter-node Raft & Replication RPC"| N3
     N1 <-->|"Port 7000 Inter-node Raft & Replication RPC"| N3
@@ -74,12 +74,12 @@ Identical cloud VM SKUs can vary by over 3× in `fsync` latency depending on dis
 | :--- | :--- | :--- | :--- | :--- |
 | **Instance SKU & Kernel** | `ecs.u2a-c1m4.2xlarge` · `6.8.0-155-generic` | Same | Same | Pins scheduler, epoll, and filesystem baseline |
 | **CPU Model** | `AMD EPYC` | Same | Same | Governs codec, AES encryption, and hashing single-core speed |
-| **Filesystem & Mount Options** | `ext4` (`rw,relatime`) | Same | Same | Verifies no unsafe barrier-disabling mount options |
-| **`fio` 1-Thread 4K Randwrite + `fdatasync` IOPS** | `742.5` IOPS | `739.4` IOPS | `737.4` IOPS | Unbatched physical durable commits/sec ceiling |
-| **`fio` 4K `fdatasync` Latency (P50 / P99)** | `0.872` / `1.155` ms | `0.872` / `1.188` ms | `0.872` / `1.188` ms | Lower bound of a single Pebble WAL sync; WuKongIM exceeds single-thread IOPS via adaptive Group Commit batching |
-| **`fio` 128K Sequential Write Ceiling** | `186.07` MiB/s | `186.09` MiB/s | `186.07` MiB/s | Ceiling for combined foreground WAL + background compaction writes |
-| **Inter-Node `ping` RTT (P50 / P99)** | `0.059` / `0.411` ms | Same | Same | 3-replica quorum commit pays at least 1 cross-host RTT |
-| **Inter-Node `iperf3` Single-Stream TCP** | `12.79` Gbps | Same | Same | Caps cross-node fanout and follower log repair throughput |
+| **Filesystem & Mount Options** | `ext4` (`rw,noatime`) | Same | Same | Verifies no unsafe barrier-disabling mount options |
+| **`fio` 1-Thread 4K Randwrite + `fdatasync` IOPS** | `728.5` IOPS | `737.7` IOPS | `743.9` IOPS | Unbatched physical durable commits/sec ceiling |
+| **`fio` 4K `fdatasync` Latency (P50 / P99)** | `0.872` / `1.352` ms | `0.872` / `1.204` ms | `0.872` / `1.139` ms | Lower bound of a single Pebble WAL sync; WuKongIM exceeds single-thread IOPS via adaptive Group Commit batching |
+| **`fio` 128K Sequential Write Ceiling** | `186.15` MiB/s | `186.15` MiB/s | `186.15` MiB/s | Ceiling for combined foreground WAL + background compaction writes |
+| **Inter-Node `ping` RTT (P50 / P99)** | `0.069` / `0.203` ms | Same | Same | 3-replica quorum commit pays at least 1 cross-host RTT |
+| **Inter-Node `iperf3` Single-Stream TCP** | `12.66` Gbps | Same | Same | Caps cross-node fanout and follower log repair throughput |
 
 <details>
   <summary>View exact preflight fio and network probe commands</summary>
@@ -185,7 +185,7 @@ To prove reported throughput reflects physical work rather than synthetic client
    Cluster Physical Write Amplification A_write = (W_disk_1 + W_disk_2 + W_disk_3) ÷ (N_ack × B_payload)
    ```
 
-   Because official runs use **incompressible high-entropy payloads** and Pebble WAL logs are uncompressed, 3-replica durable writes must physically flush every message on all 3 nodes plus headers, checkpoints, and compaction—so **`A_write` is mathematically guaranteed to exceed `3.0`** (typically `33.12x ~ 37.95x`). If `audit-bundle.py` sees `A_write < 3.0`, the bundle fails closed immediately.
+   Because official runs use **incompressible high-entropy payloads** and Pebble WAL logs are uncompressed, 3-replica durable writes must physically flush every message on all 3 nodes plus headers, checkpoints, and compaction—so **`A_write` is mathematically guaranteed to exceed `3.0`** (typically `21.19x ~ 25.88x`). If `audit-bundle.py` sees `A_write < 3.0`, the bundle fails closed immediately.
 2. **Memory Reported Strictly as OS `VmRSS`**:
    Go's `go_memstats_heap_alloc_bytes` omits unreturned spans, goroutine stacks, runtime mappings, and Pebble off-heap caches. Every memory figure uses Linux `/proc/<pid>/status` **`VmRSS`**, matching `top` and Kubernetes `container_memory_working_set_bytes`.
 3. **NIC Bytes & Message Counter Parity**:

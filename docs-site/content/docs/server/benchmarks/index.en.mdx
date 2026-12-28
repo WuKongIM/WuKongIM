@@ -6,24 +6,24 @@ description: Evaluate WuKongIM throughput, tail latency, and connection density 
 Before selecting or deploying a messaging engine, only three questions matter: **how much load does the exact released binary sustain on standard cloud hardware, what server and disk topology does your workload require, and which monitoring signals tell you when to scale out.**
 
 <Callout type="info" title="Certified Benchmark Environment & Evidence Provenance">
-  All full-certification measurements in this section were captured on **4 isolated same-AZ `x86_64` Linux cloud hosts** (3 data service nodes at `8 vCPU / 31 GiB / 500 GiB Alibaba Cloud ESSD PL0 (NVMe)` plus 1 dedicated load/coordinator host) running the exact literal official release **`v3.4.2`** (binary SHA-256: `48fc2f4e2cf824e52fd6dc53cf44be2426847ef7c2b6b681acfc48bc2b3f2c70`; historical benchmark tags stay pinned to the measured release and are never auto-rewritten by later patches). The run executed `--profile full-qualification` (~3.5 hours) with **256 hash slots, 3-replica quorum durability, Pebble WAL `fsync`, client token authentication, and incompressible high-entropy payloads** on a pre-aged dataset of `4,499,999` messages (`18.03` GiB). External evaluation teams can reproduce the core metrics in ~30 minutes using `--profile quick-30m`. Full console logs and machine-verified evidence archive: **GitHub Actions Run `#52220845054`** (bundle SHA-256: `cc876ef6f549a04e92edb51ffebbb84c12d2ed68f77fb09fa00125d77f495381`).
+  All full-certification measurements in this section were captured on **4 isolated same-AZ `x86_64` Linux cloud hosts** (3 data service nodes at `8 vCPU / 31 GiB / 500 GiB ESSD PL0` plus 1 dedicated load/coordinator host) running the exact literal official release **`v3.4.4`** (binary SHA-256: `51f1e4fa1ddf4275171e3430401bd0da05c8afba38ec968742c74417dcec7e56`; historical benchmark tags stay pinned to the measured release and are never auto-rewritten by later patches). The run executed `--profile full-qualification` (~3.5 hours) with **256 hash slots, 3-replica quorum durability, Pebble WAL `fsync`, client token authentication, and incompressible high-entropy payloads** on a pre-aged dataset of `4,500,000` messages (`23.29` GiB). External evaluation teams can reproduce the core metrics in ~30 minutes using `--profile quick-30m`. Full console logs and machine-verified evidence archive: **GitHub Actions Run `#52344016341`** (bundle SHA-256: `73c209fcb79b414cc3d22e58ec0413232870ec7648b886c1658bda056996ef78`).
 </Callout>
 
 ---
 
 ## 1. Core Measured Capability Card
 
-The table below summarizes the verified operating boundaries of a standard **3-data-node cluster (`3 × 8 vCPU / 31 GiB RAM / 500 GiB Alibaba Cloud ESSD PL0 (NVMe)`)** under zero-message-loss and bounded tail-latency gates:
+The table below summarizes the verified operating boundaries of a standard **3-data-node cluster (`3 × 8 vCPU / 31 GiB RAM / 500 GiB ESSD PL0`)** under zero-message-loss and bounded tail-latency gates:
 
 | Capability Dimension | Verified Baseline | Measurement Path & Hard Gate |
 | :--- | :--- | :--- |
-| **Sustained Durable Write Throughput** | **`7,500.0` SEND/s**<br/>Hot `SENDACK` P99 `40.3` ms · `RECV` P99 `8.5` ms | 1 KiB payload · 3-replica quorum `fsync` before `SENDACK` · open-loop scheduled arrival · **0 lost** acknowledged messages |
-| **In-Memory Transient Ceiling** | **`19,999.9` msg/s**<br/>End-to-end P99 `17.8` ms | `no_persist=1` transient path (live danmaku, collaborative cursors, call ringing baseline; 0 disk message rows written) |
-| **Connection Density per Node** | **`10,000` active sessions / node**<br/>(`30,000` cluster-wide across 3 nodes) | Real 30s bidirectional heartbeats · idle heartbeat CPU `0.8%` · **`39.5` MiB RSS** net memory per 10k connections (dual TCP ports bypass the 65,535 single-source ephemeral-port cap) |
-| **Reconnect & Conversation Sync Storm** | **`2345.0` logins/s** | Full `CONNECT` auth + zero-cursor paginated `/conversation/list` sync (50 conversations/user, full sync P99 `8.2` ms) |
-| **Group & 100k-Member Fanout Isolation** | **`12,831.0` RECV/s**<br/>(Cluster egress `98.9` Mbps) | Includes a 100,000-member mega-group (5,000 live online receivers); concurrent 1-on-1 person `RECV` P99 shifted by only **`+10.2` ms** |
-| **AI Streaming & Multi-Agent Swarm** | **`1,000` streams · `68` events/s** | `/message/event` delta streaming with 0 cache misses and 0 backpressure rejects; 500-member `AgentGroup` selective wakeup cuts server allocations by **`22.3%`** |
-| **Single-Node Crash Recovery (RTO)** | **`91.0` s** to zero-error steady state | Hard `SIGKILL` on 1 active Leader node under sustained `2,000 SEND/s`; **0 lost** acknowledged `SENDACK` messages |
+| **Sustained Durable Write Throughput** | **`17,914.4` SEND/s**<br/>Hot `SENDACK` P99 `148.4` ms · `RECV` P99 `13.9` ms | 1 KiB payload · 3-replica quorum `fsync` before `SENDACK` · open-loop scheduled arrival · **0 lost** acknowledged messages |
+| **In-Memory Transient Ceiling** | **`19,999.9` msg/s**<br/>End-to-end P99 `17.6` ms | `no_persist=1` transient path (live danmaku, collaborative cursors, call ringing baseline; 0 disk message rows written) |
+| **Connection Density per Node** | **`100,000` active sessions / node**<br/>(`300,000` cluster-wide across 3 nodes) | Real 30s bidirectional heartbeats · idle heartbeat CPU `7.3%` · **`242.7` MiB RSS** net memory per 10k connections (dual TCP ports bypass the 65,535 single-source ephemeral-port cap) |
+| **Reconnect & Conversation Sync Storm** | **`2376.3` logins/s** | Full `CONNECT` auth + zero-cursor paginated `/conversation/list` sync (50 conversations/user, full sync P99 `8.1` ms) |
+| **Group & 100k-Member Fanout Isolation** | **`13,664.1` RECV/s**<br/>(Cluster egress `181.0` Mbps) | Includes a 100,000-member mega-group (5,000 live online receivers); concurrent 1-on-1 person `RECV` P99 shifted by only **`+8.4` ms** |
+| **AI Streaming & Multi-Agent Swarm** | **`2,000` streams · `67` events/s** | `/message/event` delta streaming with 0 cache misses and 0 backpressure rejects; 500-member `AgentGroup` selective wakeup cuts server allocations by **`17.4%`** |
+| **Single-Node Crash Recovery (RTO)** | **`90.8` s** to zero-error steady state | Hard `SIGKILL` on 1 active Leader node under sustained `2,000 SEND/s`; **0 lost** acknowledged `SENDACK` messages |
 
 Inspect hardware preflight baselines and anti-cheat audit rules in [Methodology & No-Cheat Checklist](/en/server/benchmarks/methodology), or review full overload curves and failure breakdowns in [Scenario Results & Inflection Analysis](/en/server/benchmarks/results).
 
