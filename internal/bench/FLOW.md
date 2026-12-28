@@ -50,6 +50,9 @@ native local baseline
 
 - Planning is deterministic from validated config and seed; identity, Channel,
   traffic, and worker partitions do not overlap or retain unbounded history.
+  `prepareBenchTokens` bounds concurrent 1,000-user `/bench/v1/users/tokens`
+  batches (default 4, capped at `min(Prepare.Concurrency, 8)`) rotated across
+  configured target API addresses, canceling and joining workers on failure.
 - The worker assignment lifecycle module owns generation admission, phase and
   channel-preparation tasks, cancel/join, terminal-cut acknowledgement, teardown,
   and terminal evidence. The HTTP adapter only authenticates, maps requests and

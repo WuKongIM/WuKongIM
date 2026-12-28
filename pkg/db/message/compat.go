@@ -379,6 +379,14 @@ const (
 	// plus ~125µs batch Build so all 4 shards join the same upcoming WAL fsync
 	// wave while keeping idle writes at zero pre-sync delay.
 	messageEngineWALMinSyncInterval = 1 * time.Millisecond
+	// Separate >= 512B message rows into external Pebble v2 blob files so high-
+	// entropy payloads write once on flush instead of rewriting across L0->L5->L6
+	// compactions. All WuKongIM v3 releases ship pebble/v2 v2.1.4 and read/write
+	// FormatValueSeparation cleanly across in-place upgrades and rollbacks.
+	messageEngineValueSepMinSizeBytes       = 512
+	messageEngineValueSepMaxBlobRefDepth    = 64
+	messageEngineValueSepRewriteMinAge      = 5 * time.Minute
+	messageEngineValueSepTargetGarbageRatio = 0.25
 )
 
 // OpenOptions configures a message DB engine opened by OpenWithOptions.
@@ -404,7 +412,14 @@ func messageEngineOptions(logger wklog.Logger) engine.Options {
 		BlockSize:                      messageEngineBlockSize,
 		IndexBlockSize:                 messageEngineIndexBlockSize,
 		WALMinSyncInterval:             messageEngineWALMinSyncInterval,
-		Logger:                         logger,
+		ValueSeparation: engine.ValueSeparationOptions{
+			Enabled:               true,
+			MinimumSize:           messageEngineValueSepMinSizeBytes,
+			MaxBlobReferenceDepth: messageEngineValueSepMaxBlobRefDepth,
+			RewriteMinimumAge:     messageEngineValueSepRewriteMinAge,
+			TargetGarbageRatio:    messageEngineValueSepTargetGarbageRatio,
+		},
+		Logger: logger,
 	}
 }
 

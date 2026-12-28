@@ -26,6 +26,10 @@ It does not own HTTP, gateway frames, concrete storage, or cluster transport.
    `(uid, device_flag, device_id)` token state, and schedules delayed
    `kick_then_close` route actions across the cluster (with local fallback)
    for master-device replacement (excluding the updated `device_id` when set).
+   `UpdateTokensBatch` validates every item upfront before any mutation,
+   delegates legacy batches to optional `UserDeviceBatchStore` (falling back to
+   bounded concurrent `UpdateToken` calls), schedules master-only kicks after
+   persistence, and returns the exact durably persisted count on partial failure.
    CONNECT verification prefers an exact per-device credential (including
    empty-token revocation tombstones without legacy fallback) before falling
    back to the legacy row when absent, compares the opaque token in constant

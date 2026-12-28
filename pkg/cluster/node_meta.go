@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	channelruntime "github.com/WuKongIM/WuKongIM/pkg/channel"
@@ -27,6 +28,12 @@ const (
 	// to admit cold person-directory tasks across all physical Slots in one
 	// parallel Raft wave without serializing tail Slots behind a 10-worker cap.
 	maxPersonDirectoryAdmitConcurrency = 16
+	// 256 supervised workers fan out bulk user/device token upserts across
+	// all physical Slots (~21 per Slot on a 12-Slot cluster, well below the
+	// 8,192 per-Slot control bound and 4,096 per-conn transport queue) so
+	// Multi-Raft coalesces concurrent per-Slot proposals into shared WAL and
+	// MetaDB commits while keeping concurrency strictly bounded.
+	maxTokenBatchProposalConcurrency = 256
 )
 
 // CreateUserMetadata persists durable UID metadata through Slot ownership.
@@ -73,6 +80,161 @@ func (n *Node) UpsertDeviceMetadata(ctx context.Context, device metadb.Device) e
 		Key:     device.UID,
 		Command: metafsm.EncodeUpsertDeviceCommand(device),
 	})
+}
+
+type slotTokenProposal struct {
+	slotID   uint32
+	hashSlot uint16
+	command  []byte
+}
+
+// EnsureUsersAndUpsertDevices creates missing UID metadata rows and persists
+// device tokens across physical Slots concurrently using existing Slot FSM
+// commands, returning the exact count of durably persisted device updates.
+func (n *Node) EnsureUsersAndUpsertDevices(ctx context.Context, devices []metadb.Device) (int, error) {
+	if err := ctxErr(ctx); err != nil {
+		return 0, err
+	}
+	if n == nil {
+		return 0, ErrNotStarted
+	}
+	if len(devices) == 0 {
+		return 0, nil
+	}
+	uniqueUIDs := make([]string, 0, len(devices))
+	seenUIDs := make(map[string]struct{}, len(devices))
+	for _, device := range devices {
+		if device.UID == "" {
+			return 0, metadb.ErrInvalidArgument
+		}
+		if _, ok := seenUIDs[device.UID]; !ok {
+			seenUIDs[device.UID] = struct{}{}
+			uniqueUIDs = append(uniqueUIDs, device.UID)
+		}
+	}
+	routes, err := n.RouteKeysPartial(uniqueUIDs)
+	if err != nil {
+		return 0, err
+	}
+	type uidSlotTarget struct {
+		slotID   uint32
+		hashSlot uint16
+	}
+	uidRoutes := make(map[string]uidSlotTarget, len(uniqueUIDs))
+	missingBySlot := make(map[uint32][]slotTokenProposal)
+	for i, result := range routes {
+		if result.Err != nil {
+			return 0, result.Err
+		}
+		uid := uniqueUIDs[i]
+		uidRoutes[uid] = uidSlotTarget{slotID: result.Route.SlotID, hashSlot: result.Route.HashSlot}
+		if n.defaultSlotMetaDB != nil {
+			if _, getErr := n.defaultSlotMetaDB.ForHashSlot(result.Route.HashSlot).GetUser(ctx, uid); getErr == nil {
+				continue
+			} else if !errors.Is(getErr, metadb.ErrNotFound) {
+				return 0, getErr
+			}
+		}
+		missingBySlot[result.Route.SlotID] = append(missingBySlot[result.Route.SlotID], slotTokenProposal{
+			slotID:   result.Route.SlotID,
+			hashSlot: result.Route.HashSlot,
+			command:  metafsm.EncodeCreateUserCommand(metadb.User{UID: uid}),
+		})
+	}
+	if createWave := interleaveSlotTokenProposals(missingBySlot); len(createWave) > 0 {
+		if _, err := n.submitSlotTokenProposalWave(ctx, createWave); err != nil {
+			return 0, err
+		}
+	}
+	devicesBySlot := make(map[uint32][]slotTokenProposal)
+	for _, device := range devices {
+		route := uidRoutes[device.UID]
+		devicesBySlot[route.slotID] = append(devicesBySlot[route.slotID], slotTokenProposal{
+			slotID:   route.slotID,
+			hashSlot: route.hashSlot,
+			command:  metafsm.EncodeUpsertDeviceCommand(device),
+		})
+	}
+	deviceWave := interleaveSlotTokenProposals(devicesBySlot)
+	return n.submitSlotTokenProposalWave(ctx, deviceWave)
+}
+
+func interleaveSlotTokenProposals(bySlot map[uint32][]slotTokenProposal) []slotTokenProposal {
+	if len(bySlot) == 0 {
+		return nil
+	}
+	slotIDs := make([]uint32, 0, len(bySlot))
+	total := 0
+	for slotID, items := range bySlot {
+		if len(items) == 0 {
+			continue
+		}
+		slotIDs = append(slotIDs, slotID)
+		total += len(items)
+	}
+	sort.Slice(slotIDs, func(i, j int) bool { return slotIDs[i] < slotIDs[j] })
+	out := make([]slotTokenProposal, 0, total)
+	for round := 0; len(out) < total; round++ {
+		for _, slotID := range slotIDs {
+			items := bySlot[slotID]
+			if round < len(items) {
+				out = append(out, items[round])
+			}
+		}
+	}
+	return out
+}
+
+func (n *Node) submitSlotTokenProposalWave(ctx context.Context, proposals []slotTokenProposal) (int, error) {
+	if len(proposals) == 0 {
+		return 0, nil
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int, len(proposals))
+	for index := range proposals {
+		jobs <- index
+	}
+	close(jobs)
+	workerCount := min(len(proposals), maxTokenBatchProposalConcurrency)
+	var (
+		workers      sync.WaitGroup
+		accepted     atomic.Int64
+		firstErr     error
+		firstErrOnce sync.Once
+	)
+	worker := func() {
+		for index := range jobs {
+			if workerCtx.Err() != nil {
+				return
+			}
+			proposal := proposals[index]
+			if err := n.Propose(workerCtx, ProposeRequest{
+				Command: proposal.command,
+				Target:  ProposeTarget{HashSlot: proposal.hashSlot, HasHashSlot: true, SlotID: proposal.slotID, HasSlotID: true},
+			}); err != nil {
+				firstErrOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+				continue
+			}
+			accepted.Add(1)
+		}
+	}
+	if workerCount > 1 {
+		workers.Add(workerCount - 1)
+		goruntimeregistry.SafeGoN(n.cfg.Goroutines, goruntimeregistry.TaskClusterMembershipBatch, workerCount-1, func(int) {
+			defer workers.Done()
+			worker()
+		})
+	}
+	worker()
+	workers.Wait()
+	if firstErr != nil {
+		return int(accepted.Load()), firstErr
+	}
+	return int(accepted.Load()), ctxErr(ctx)
 }
 
 // GetDeviceMetadata reads device credentials from the current Slot leader so

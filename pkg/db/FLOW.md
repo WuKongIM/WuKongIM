@@ -56,13 +56,18 @@ It does not own product policy or expose Pebble-specific APIs to callers.
   reservations (active/recycled/pinned); these exclude flushable-batch backing.
 - Metrics must not race root shutdown or a direct message-domain close.
 - Darwin uses 16 MiB `BytesPerSync` to avoid compaction range-sync full-file
-  fsync behavior. Writable on-disk engines coalesce sequential `.sst` output
-  through a pooled write-buffer FS (`1 MiB` on Darwin, `256 KiB` elsewhere)
-  above Pebble's disk health checks, flushing before every sync, read, stat, or
-  close barrier while leaving WAL and `MANIFEST` writes unbuffered. The message
-  store aligns `LBaseMaxBytes` (256 MiB), `TargetFileSizeBase` (16 MiB, doubling
-  up to 128 MiB), `FlushSplitBytes` (32 MiB), `BlockSize` (32 KiB), and
-  `IndexBlockSize` (256 KiB) with its 64 MiB memtable.
+  fsync behavior. Writable on-disk engines coalesce sequential `.sst` and
+  `.blob` output through a pooled write-buffer FS (`1 MiB` on Darwin, `256 KiB`
+  elsewhere) above Pebble's disk health checks, flushing before every sync,
+  read, stat, or close barrier while leaving WAL and `MANIFEST` writes
+  unbuffered. The message store aligns `LBaseMaxBytes` (256 MiB),
+  `TargetFileSizeBase` (16 MiB, doubling up to 128 MiB), `FlushSplitBytes`
+  (32 MiB), `BlockSize` (32 KiB), and `IndexBlockSize` (256 KiB) with its
+  64 MiB memtable, and enables Pebble v2 `FormatValueSeparation` (`MinimumSize`
+  512 B, `MaxBlobReferenceDepth` 64, `RewriteMinimumAge` 5 m,
+  `TargetGarbageRatio` 0.25) so message payloads write once into immutable
+  `.blob` files instead of rewriting across LSM compactions; flush/compaction
+  metrics include blob I/O alongside SSTables.
 - The durable commit coordinator defaults to one shard and a 500-microsecond
   wait window (with optional burst widening enabled on `MetaDB` up to 12 ms when
   arrivals follow a prior commit within 25 ms, keeping idle writes at 500 µs;

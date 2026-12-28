@@ -31,11 +31,12 @@ type MetricsSnapshot struct {
 	WALBytesWritten uint64
 	// SSTableSizeBytes is the current physical size of live SSTables across all levels.
 	SSTableSizeBytes uint64
-	// FlushBytesWritten is the cumulative bytes written to SSTables by flushes.
+	// FlushBytesWritten is the cumulative bytes written to SSTables and value-separated
+	// blob files by flushes.
 	FlushBytesWritten uint64
-	// CompactionBytesRead is the cumulative SSTable bytes read by compactions.
+	// CompactionBytesRead is the cumulative SSTable and referenced blob bytes read by compactions.
 	CompactionBytesRead uint64
-	// CompactionBytesWritten is the cumulative SSTable bytes written by compactions.
+	// CompactionBytesWritten is the cumulative SSTable and blob bytes written by compactions.
 	CompactionBytesWritten uint64
 	// FlushCount is the number of completed flushes since this engine opened.
 	FlushCount int64
@@ -76,9 +77,16 @@ func (e *DB) MetricsSnapshot() MetricsSnapshot {
 		if level.TablesSize > 0 {
 			sstableSizeBytes += uint64(level.TablesSize)
 		}
-		flushBytesWritten += level.TableBytesFlushed
-		compactionBytesRead += level.TableBytesRead
-		compactionBytesWritten += level.TableBytesCompacted
+		// Pebble v2.1.4 records flush-emitted blob bytes in both BlobBytesFlushed
+		// and BlobBytesCompacted on L0; subtract BlobBytesFlushed so
+		// CompactionBytesWritten excludes flush writes without double-counting.
+		var blobCompacted uint64
+		if level.BlobBytesCompacted > level.BlobBytesFlushed {
+			blobCompacted = level.BlobBytesCompacted - level.BlobBytesFlushed
+		}
+		flushBytesWritten += level.TableBytesFlushed + level.BlobBytesFlushed
+		compactionBytesRead += level.TableBytesRead + level.BlobBytesReadEstimate
+		compactionBytesWritten += level.TableBytesCompacted + blobCompacted
 	}
 	// Pebble v2.1.4 subtracts queue bytes (including flushable batches) from
 	// arena-only reservations to form ZombieSize. Unsigned addition restores
