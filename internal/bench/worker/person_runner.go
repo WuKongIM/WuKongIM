@@ -1712,6 +1712,26 @@ func personToken(mode, uid string) string {
 	}
 }
 
+func rotatedGroupPrepareTarget(tgt model.Target, offset int) model.Target {
+	rotate := func(addrs []string) []string {
+		if len(addrs) <= 1 {
+			return addrs
+		}
+		start := offset % len(addrs)
+		if start == 0 {
+			return addrs
+		}
+		out := make([]string, len(addrs))
+		copy(out, addrs[start:])
+		copy(out[len(addrs)-start:], addrs[:start])
+		return out
+	}
+	out := tgt
+	out.BenchAPI.Addrs = rotate(tgt.BenchAPI.Addrs)
+	out.API.Addrs = rotate(tgt.API.Addrs)
+	return out
+}
+
 func prepareBenchTokens(ctx context.Context, assignment Assignment) error {
 	if strings.TrimSpace(assignment.Scenario.Identity.Token.Mode) != "bench_api" {
 		return nil
@@ -1723,8 +1743,12 @@ func prepareBenchTokens(ctx context.Context, assignment Assignment) error {
 	if len(users) == 0 {
 		return nil
 	}
-	client := groupPrepareClient(assignment.Target)
-	const batchSize = 1000
+	const (
+		batchSize             = 1000
+		defaultTokenBatchConc = 4
+		maxTokenBatchConc     = 8
+	)
+	batches := make([]model.BatchTokensRequest, 0, (len(users)+batchSize-1)/batchSize)
 	for start := 0; start < len(users); start += batchSize {
 		end := start + batchSize
 		if end > len(users) {
@@ -1739,11 +1763,64 @@ func prepareBenchTokens(ctx context.Context, assignment Assignment) error {
 		for _, user := range users[start:end] {
 			req.Users = append(req.Users, model.UserTokenItem{UID: user.UID, Token: user.Token})
 		}
-		if err := client.UpsertTokens(ctx, req); err != nil {
+		batches = append(batches, req)
+	}
+	if len(batches) == 1 {
+		if err := groupPrepareClient(assignment.Target).UpsertTokens(ctx, batches[0]); err != nil {
 			return fmt.Errorf("prepare bench tokens: %w", err)
 		}
+		return nil
 	}
-	return nil
+	concurrency := assignment.Scenario.Prepare.Concurrency
+	if concurrency <= 0 {
+		concurrency = defaultTokenBatchConc
+	}
+	if concurrency > maxTokenBatchConc {
+		concurrency = maxTokenBatchConc
+	}
+	if concurrency > len(batches) {
+		concurrency = len(batches)
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int, len(batches))
+	for i := range batches {
+		jobs <- i
+	}
+	close(jobs)
+	var (
+		wg           sync.WaitGroup
+		firstErr     error
+		firstErrOnce sync.Once
+	)
+	run := func() {
+		for idx := range jobs {
+			if workCtx.Err() != nil {
+				return
+			}
+			client := groupPrepareClient(rotatedGroupPrepareTarget(assignment.Target, idx))
+			if err := client.UpsertTokens(workCtx, batches[idx]); err != nil {
+				firstErrOnce.Do(func() {
+					firstErr = fmt.Errorf("prepare bench tokens: %w", err)
+					cancel()
+				})
+				continue
+			}
+		}
+	}
+	for i := 1; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			run()
+		}()
+	}
+	run()
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func connectionUsersForAssignment(assignment Assignment) ([]benchworkload.ConnectionUser, error) {

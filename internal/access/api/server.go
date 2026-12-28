@@ -878,6 +878,10 @@ func (r tokensRequest) tokenItems() []userTokenItem {
 	return r.Items
 }
 
+type batchTokenUpdater interface {
+	UpdateTokensBatch(ctx context.Context, cmds []userusecase.UpdateTokenCommand) (int, error)
+}
+
 func (s *Server) handleBenchTokens(c *gin.Context) {
 	var req tokensRequest
 	if !s.bindBenchJSON(c, &req) {
@@ -894,6 +898,27 @@ func (s *Server) handleBenchTokens(c *gin.Context) {
 	}
 	// Token preparation uses the same cluster-backed persistence as /user/token.
 	// A failed batch may have a durable prefix; callers can safely upsert it again.
+	if batcher, ok := s.users.(batchTokenUpdater); ok {
+		cmds := make([]userusecase.UpdateTokenCommand, len(items))
+		for i, item := range items {
+			cmds[i] = userusecase.UpdateTokenCommand{
+				UID:         item.UID,
+				Token:       item.Token,
+				DeviceFlag:  protocolmeta.DeviceFlag(item.DeviceFlag),
+				DeviceLevel: protocolmeta.DeviceLevel(item.DeviceLevel),
+			}
+		}
+		accepted, err := batcher.UpdateTokensBatch(c.Request.Context(), cmds)
+		if accepted > 0 {
+			s.addCount("accepted_users", accepted)
+		}
+		if err != nil {
+			writeBenchError(c, http.StatusInternalServerError, "bench user token update failed")
+			return
+		}
+		c.JSON(http.StatusOK, mutationResponse{RunID: req.RunID, BatchID: req.BatchID, Accepted: len(items)})
+		return
+	}
 	for _, item := range items {
 		if err := s.users.UpdateToken(c.Request.Context(), userusecase.UpdateTokenCommand{
 			UID: item.UID, Token: item.Token,

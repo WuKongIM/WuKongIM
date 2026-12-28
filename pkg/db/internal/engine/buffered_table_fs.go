@@ -32,8 +32,8 @@ func platformTableWriteBufferBytes() int {
 }
 
 // bufferedTableFS wraps a vfs.FS to coalesce sequential writes to newly created
-// immutable .sst files. WAL (.log), MANIFEST, OPTIONS, CURRENT, lock files,
-// directories, reads, and reused files pass straight through without buffering.
+// immutable .sst and .blob files. WAL (.log), MANIFEST, OPTIONS, CURRENT, lock
+// files, directories, reads, and reused files pass straight through without buffering.
 type bufferedTableFS struct {
 	vfs.FS
 	bufSize int
@@ -99,7 +99,7 @@ func (fs *bufferedTableFS) Create(name string, category vfs.DiskWriteCategory) (
 	if err != nil {
 		return nil, err
 	}
-	if !strings.HasSuffix(name, ".sst") {
+	if !strings.HasSuffix(name, ".sst") && !strings.HasSuffix(name, ".blob") {
 		return file, nil
 	}
 	return newBufferedTableFile(fs, file, fs.bufSize), nil

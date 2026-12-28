@@ -5,6 +5,8 @@ import (
 	"crypto/subtle"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WuKongIM/WuKongIM/internal/contracts/protocolmeta"
@@ -13,6 +15,8 @@ import (
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/wklog"
 )
+
+const batchTokenFallbackConcurrency = 32
 
 // UpdateToken creates missing user metadata and upserts the selected device token.
 func (a *App) UpdateToken(ctx context.Context, cmd UpdateTokenCommand) error {
@@ -77,6 +81,114 @@ func (a *App) UpdateToken(ctx context.Context, cmd UpdateTokenCommand) error {
 		a.kickDevice(ctx, cmd.UID, cmd.DeviceFlag, updateTokenCloseDelay, 0, updateTokenKickReason)
 	}
 	return nil
+}
+
+// UpdateTokensBatch validates every command upfront and persists a batch of
+// user/device token updates concurrently, returning the exact count of durably
+// persisted device updates even on partial failure.
+func (a *App) UpdateTokensBatch(ctx context.Context, cmds []UpdateTokenCommand) (int, error) {
+	if len(cmds) == 0 {
+		return 0, nil
+	}
+	if a == nil || a.users == nil {
+		return 0, ErrUserStoreRequired
+	}
+	hasLegacy := false
+	hasPerDevice := false
+	for _, cmd := range cmds {
+		if err := cmd.validate(); err != nil {
+			return 0, err
+		}
+		if a.systemUID != "" && cmd.UID == a.systemUID {
+			return 0, errors.New("系统账号不允许更新token！")
+		}
+		if strings.TrimSpace(cmd.DeviceID) != "" {
+			hasPerDevice = true
+		} else {
+			hasLegacy = true
+		}
+	}
+	if hasLegacy && a.devices == nil {
+		return 0, ErrDeviceStoreRequired
+	}
+	if hasPerDevice && a.deviceCredentials == nil {
+		return 0, ErrDeviceCredentialStoreRequired
+	}
+	if !hasPerDevice {
+		batchStore, ok := a.users.(UserDeviceBatchStore)
+		if !ok {
+			batchStore, ok = a.devices.(UserDeviceBatchStore)
+		}
+		if ok {
+			devices := make([]metadb.Device, len(cmds))
+			for i, cmd := range cmds {
+				devices[i] = metadb.Device{
+					UID:         cmd.UID,
+					DeviceFlag:  int64(cmd.DeviceFlag),
+					Token:       cmd.Token,
+					DeviceLevel: int64(cmd.DeviceLevel),
+				}
+			}
+			accepted, err := batchStore.EnsureUsersAndUpsertDevices(ctx, devices)
+			if err != nil {
+				return accepted, err
+			}
+			for _, cmd := range cmds {
+				if cmd.DeviceLevel == protocolmeta.DeviceLevelMaster {
+					a.kickDevice(ctx, cmd.UID, cmd.DeviceFlag, updateTokenCloseDelay, 0, updateTokenKickReason)
+				}
+			}
+			return accepted, nil
+		}
+	}
+	if len(cmds) == 1 {
+		if err := a.UpdateToken(ctx, cmds[0]); err != nil {
+			return 0, err
+		}
+		return 1, nil
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int, len(cmds))
+	for i := range cmds {
+		jobs <- i
+	}
+	close(jobs)
+	workerCount := min(len(cmds), batchTokenFallbackConcurrency)
+	var (
+		wg           sync.WaitGroup
+		accepted     atomic.Int64
+		firstErr     error
+		firstErrOnce sync.Once
+	)
+	run := func() {
+		for idx := range jobs {
+			if workCtx.Err() != nil {
+				return
+			}
+			if err := a.UpdateToken(workCtx, cmds[idx]); err != nil {
+				firstErrOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+				continue
+			}
+			accepted.Add(1)
+		}
+	}
+	for i := 1; i < workerCount; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			run()
+		}()
+	}
+	run()
+	wg.Wait()
+	if firstErr != nil {
+		return int(accepted.Load()), firstErr
+	}
+	return int(accepted.Load()), ctx.Err()
 }
 
 // VerifyToken validates one CONNECT credential against legacy durable (UID, DeviceFlag) metadata.

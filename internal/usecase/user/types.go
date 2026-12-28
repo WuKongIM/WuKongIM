@@ -63,6 +63,11 @@ type DeviceStore interface {
 	UpsertDevice(ctx context.Context, device metadb.Device) error
 }
 
+// UserDeviceBatchStore optionally persists legacy user-create and device-upsert batches concurrently.
+type UserDeviceBatchStore interface {
+	EnsureUsersAndUpsertDevices(ctx context.Context, devices []metadb.Device) (int, error)
+}
+
 // DeviceReader loads per-device token metadata for CONNECT verification and device lifecycle operations.
 type DeviceReader interface {
 	GetDevice(ctx context.Context, uid string, deviceFlag int64) (metadb.Device, error)

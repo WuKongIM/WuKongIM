@@ -31,6 +31,24 @@ const (
 	darwinBytesPerSync = 16 << 20
 )
 
+// ValueSeparationOptions configures Pebble v2 value separation into external
+// immutable blob files so large message payloads do not rewrite across LSM
+// compactions. Zero-value leaves value separation disabled.
+type ValueSeparationOptions struct {
+	// Enabled activates Pebble FormatValueSeparation and external blob files.
+	Enabled bool
+	// MinimumSize sets the minimum value byte length separated into blob files.
+	MinimumSize int
+	// MaxBlobReferenceDepth bounds distinct overlapping blob files referenced
+	// by one output SSTable before compaction rewrites values for locality.
+	MaxBlobReferenceDepth int
+	// RewriteMinimumAge bounds the minimum blob file age eligible for GC rewrite.
+	RewriteMinimumAge time.Duration
+	// TargetGarbageRatio sets the unreferenced-value fraction that triggers
+	// background blob rewrite compaction (0..1; 1 disables rewrite).
+	TargetGarbageRatio float64
+}
+
 // Options controls Pebble engine tuning.
 type Options struct {
 	// CacheSize is the read-cache headroom target. Pebble also charges writable
@@ -71,6 +89,9 @@ type Options struct {
 	// delay; arrivals within this window after a completed fsync continue
 	// flushing WAL data blocks immediately and coalesce into the next fsync.
 	WALMinSyncInterval time.Duration
+	// ValueSeparation separates large values into external immutable blob files
+	// on Pebble FormatValueSeparation to cut LSM compaction write amplification.
+	ValueSeparation ValueSeparationOptions
 	// DisableSync disables durable filesystem syncs. Intended strictly for unit
 	// tests; never enable in production or durability integration tests.
 	DisableSync bool
@@ -476,6 +497,12 @@ func pebbleOptions(opts Options, stalls *stallRecorder) (*pebble.Options, error)
 	if opts.BlockSize > sstable.MaximumRestartOffset || opts.IndexBlockSize > sstable.MaximumRestartOffset {
 		return nil, dberrors.ErrInvalidArgument
 	}
+	if vs := opts.ValueSeparation; vs.Enabled {
+		if vs.MinimumSize <= 0 || vs.MaxBlobReferenceDepth <= 0 ||
+			vs.RewriteMinimumAge < 0 || vs.TargetGarbageRatio < 0 || vs.TargetGarbageRatio > 1 {
+			return nil, dberrors.ErrInvalidArgument
+		}
+	}
 	cacheBudget := opts.CacheSize + memtableAllowances*opts.MemTableSize
 	if opts.CompactionDebtConcurrencyBytes <= 0 {
 		opts.CompactionDebtConcurrencyBytes = opts.MemTableSize * compactionDebtMemTableCount
@@ -521,6 +548,21 @@ func pebbleOptions(opts Options, stalls *stallRecorder) (*pebble.Options, error)
 	if opts.WALMinSyncInterval > 0 && !opts.DisableSync && opts.MemFS == nil && !opts.ReadOnly {
 		interval := opts.WALMinSyncInterval
 		popts.WALMinSyncInterval = func() time.Duration { return interval }
+	}
+	if vs := opts.ValueSeparation; vs.Enabled {
+		if !opts.ReadOnly {
+			popts.FormatMajorVersion = pebble.FormatValueSeparation
+		}
+		policy := pebble.ValueSeparationPolicy{
+			Enabled:               true,
+			MinimumSize:           vs.MinimumSize,
+			MaxBlobReferenceDepth: vs.MaxBlobReferenceDepth,
+			RewriteMinimumAge:     vs.RewriteMinimumAge,
+			TargetGarbageRatio:    vs.TargetGarbageRatio,
+		}
+		popts.Experimental.ValueSeparationPolicy = func() pebble.ValueSeparationPolicy {
+			return policy
+		}
 	}
 	if stalls != nil {
 		popts.EventListener = &pebble.EventListener{
