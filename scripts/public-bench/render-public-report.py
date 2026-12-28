@@ -117,6 +117,7 @@ def build_values(bundle_dir: Path) -> tuple[dict[str, str], list[dict[str, Any]]
         "NET_RTT_P99_MS": str(hw.get("inter_node_rtt_p99_ms", "N/A")),
         "NET_BW_GBPS": str(hw.get("inter_node_bw_gbps", "N/A")),
         "AUDIT_VERDICT": str(audit.get("verdict", "unknown")),
+        "RELEASE_BENCH_NOTES": str(env.get("release_bench_notes") or "Certified 4-host cloud baseline (audit-check.json passed)"),
     }
 
     for hw_node in hw.get("service_nodes") or []:
@@ -370,16 +371,29 @@ def render_summary_markdown(values: dict[str, str], step_rows: list[dict[str, An
     return "\n".join(lines)
 
 
-def render_templates(templates_dir: Path, out_dir: Path, values: dict[str, str], strict: bool) -> list[str]:
+def render_templates(
+    templates_dir: Path,
+    out_dir: Path,
+    values: dict[str, str],
+    strict: bool,
+    release_notes_zh: str = "",
+    release_notes_en: str = "",
+) -> list[str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     missing_all: list[str] = []
     for tmpl in sorted(templates_dir.glob("*.tmpl")):
         if tmpl.name.startswith("."):
             continue
         text = tmpl.read_text(encoding="utf-8")
+        is_en = tmpl.name.endswith(".en.mdx.tmpl")
 
         def replace_match(match: re.Match[str]) -> str:
             key = match.group(1)
+            if key == "RELEASE_BENCH_NOTES":
+                if is_en and release_notes_en:
+                    return release_notes_en
+                if not is_en and release_notes_zh:
+                    return release_notes_zh
             if key in values:
                 return values[key]
             missing_all.append(f"{tmpl.name}:{key}")
@@ -401,6 +415,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--strict-placeholders", action="store_true")
     parser.add_argument("--allow-missing-optional-na", action="store_true")
     parser.add_argument("--allow-unverified-preview", action="store_true")
+    parser.add_argument("--release-notes-zh", default="")
+    parser.add_argument("--release-notes-en", default="")
     args = parser.parse_args(argv)
 
     bundle_dir = Path(args.bundle_dir)
@@ -412,6 +428,10 @@ def main(argv: list[str]) -> int:
     if not audit.get("passed", False) and not args.allow_unverified_preview:
         sys.stderr.write(f"refusing to render: audit-check.json failed (verdict={audit.get('verdict')})\n")
         return 3
+
+    env = load_json_opt(bundle_dir / "env-fingerprint.json")
+    notes_zh = args.release_notes_zh.strip() or str(env.get("release_bench_notes_zh", "")).strip()
+    notes_en = args.release_notes_en.strip() or str(env.get("release_bench_notes_en", "")).strip()
 
     values, step_rows = build_values(bundle_dir)
     if args.allow_missing_optional_na:
@@ -427,7 +447,14 @@ def main(argv: list[str]) -> int:
 
     if args.templates_dir and args.render_docs_dir:
         try:
-            render_templates(Path(args.templates_dir), Path(args.render_docs_dir), values, args.strict_placeholders)
+            render_templates(
+                Path(args.templates_dir),
+                Path(args.render_docs_dir),
+                values,
+                args.strict_placeholders,
+                release_notes_zh=notes_zh,
+                release_notes_en=notes_en,
+            )
         except RuntimeError as exc:
             sys.stderr.write(f"{exc}\n")
             return 4

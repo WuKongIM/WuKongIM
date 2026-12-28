@@ -33,21 +33,46 @@ def write_json_atomic(path: Path, doc: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-def audit_bundle(bundle_dir: Path) -> tuple[dict[str, Any], int]:
+def audit_bundle(
+    bundle_dir: Path,
+    expected_release_tag: str = "",
+    expected_binary_sha256: str = "",
+    expected_profile: str = "",
+) -> tuple[dict[str, Any], int]:
     failures: list[str] = []
     warnings: list[str] = []
     step_audits: dict[str, Any] = {}
+    identity_checks: dict[str, str] = {}
     harness_invalid = False
+
+    exp_tag = expected_release_tag.strip()
+    exp_bin = expected_binary_sha256.strip().lower()
+    exp_profile = expected_profile.strip()
+    if exp_tag:
+        identity_checks["expected_release_tag"] = exp_tag
+    if exp_profile:
+        identity_checks["expected_profile"] = exp_profile
+    if exp_bin:
+        identity_checks["expected_binary_sha256"] = exp_bin
+        if not HEX64_RE.match(exp_bin):
+            failures.append(f"invalid_expected_binary_sha256:{exp_bin}")
 
     env_path = bundle_dir / "env-fingerprint.json"
     hw_path = bundle_dir / "hardware-baseline.json"
     if not env_path.is_file():
         failures.append("missing_env_fingerprint")
-        return build_audit_doc(False, "audit_failed", failures, warnings, step_audits), 3
+        return build_audit_doc(False, "audit_failed", failures, warnings, step_audits, identity_checks), 3
 
     env = load_json(env_path)
     profile = str(env.get("profile", "")).strip()
     is_local_smoke = profile == "local-smoke"
+
+    if exp_profile and profile != exp_profile:
+        failures.append(f"unexpected_profile:{profile or 'empty'}!={exp_profile}")
+
+    actual_tag = str(env.get("measured_release_tag", "")).strip()
+    if exp_tag and actual_tag != exp_tag:
+        failures.append(f"unexpected_release_tag:{actual_tag or 'empty'}!={exp_tag}")
 
     if not is_local_smoke and not hw_path.is_file():
         failures.append("missing_hardware_baseline")
@@ -80,6 +105,9 @@ def audit_bundle(bundle_dir: Path) -> tuple[dict[str, Any], int]:
 
     if len(binary_digests) > 1:
         failures.append("mismatched_service_binary_sha256")
+    if exp_bin and HEX64_RE.match(exp_bin) and binary_digests != {exp_bin}:
+        got_bins = ",".join(sorted(binary_digests)) or "empty"
+        failures.append(f"unexpected_binary_sha256:{got_bins}!={exp_bin}")
 
     load_hid = str(load_node.get("host_id", "")).strip()
     if not load_hid:
@@ -152,10 +180,10 @@ def audit_bundle(bundle_dir: Path) -> tuple[dict[str, Any], int]:
         step_audits[step_name] = step_info
 
     if harness_invalid:
-        return build_audit_doc(False, "harness_invalid", failures, warnings, step_audits), 8
+        return build_audit_doc(False, "harness_invalid", failures, warnings, step_audits, identity_checks), 8
     if failures:
-        return build_audit_doc(False, "audit_failed", failures, warnings, step_audits), 3
-    return build_audit_doc(True, "passed", failures, warnings, step_audits), 0
+        return build_audit_doc(False, "audit_failed", failures, warnings, step_audits, identity_checks), 3
+    return build_audit_doc(True, "passed", failures, warnings, step_audits, identity_checks), 0
 
 
 def build_audit_doc(
@@ -164,8 +192,9 @@ def build_audit_doc(
     failures: list[str],
     warnings: list[str],
     step_audits: dict[str, Any],
+    identity_checks: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    return {
+    doc: dict[str, Any] = {
         "schema": AUDIT_SCHEMA,
         "passed": passed,
         "verdict": verdict,
@@ -173,15 +202,26 @@ def build_audit_doc(
         "warnings": warnings,
         "steps": step_audits,
     }
+    if identity_checks:
+        doc["identity_checks"] = identity_checks
+    return doc
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Audit a WuKongIM public benchmark Evidence Bundle.")
     parser.add_argument("--bundle-dir", required=True, help="Path to the benchmark output directory.")
+    parser.add_argument("--expected-release-tag", default="", help="Fail closed unless env-fingerprint measured_release_tag matches.")
+    parser.add_argument("--expected-binary-sha256", default="", help="Fail closed unless every service node binary_sha256 matches this 64-hex digest.")
+    parser.add_argument("--expected-profile", default="", help="Fail closed unless env-fingerprint profile matches (e.g. quick-30m or full-qualification).")
     args = parser.parse_args(argv)
 
     bundle_dir = Path(args.bundle_dir)
-    doc, code = audit_bundle(bundle_dir)
+    doc, code = audit_bundle(
+        bundle_dir,
+        expected_release_tag=args.expected_release_tag,
+        expected_binary_sha256=args.expected_binary_sha256,
+        expected_profile=args.expected_profile,
+    )
     write_json_atomic(bundle_dir / "audit-check.json", doc)
     if code != 0:
         sys.stderr.write(json.dumps(doc, indent=2) + "\n")

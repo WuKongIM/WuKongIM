@@ -168,3 +168,27 @@ audit Release, and public exact-version verification. If any stage is blocked
 or fails, name that stage and keep the overall release incomplete. Clean up
 merged task branches and clean worktrees after their tips are verified in the
 target branch.
+
+## Public benchmark regression and report refresh
+
+The mandatory `conversation-qps` gate in `binary-release-publish.yml` runs on
+GitHub-hosted runners and guards correctness/allocations; it does not replace
+fixed-hardware cloud benchmarking. Follow
+[`PUBLIC_BENCHMARK_RELEASE.md`](PUBLIC_BENCHMARK_RELEASE.md) for the
+standardized release benchmark cadence:
+
+- **Pre-release regression (`quick-30m`, paid cloud — explicit authorization
+  required)**: before tagging a minor release or hot-path patch release, run
+  `scripts/public-bench/run-public-suite.sh --profile quick-30m`, verify binary
+  identity with `audit-bundle.py --expected-profile quick-30m`, compare against
+  the latest archived release via `compare-bundles.py --fail-on-regression`,
+  and destroy the temporary lease with zero-inventory proof. Never publish
+  `quick-30m` or unreleased `main` numbers to `docs-site`.
+- **Post-release public report refresh (`full-qualification`, paid cloud —
+  explicit authorization required)**: after the official `vX.Y.Z` release is
+  published, benchmark the exact published binary SHA-256, archive the redacted
+  bundle append-only under `docs-site/public/benchmarks/public-bench-vX.Y.Z.tar.zst`,
+  and publish bilingual docs via
+  `publish-to-docs-site.py --expected-release-tag --expected-binary-sha256 --verify-archive --preserve-archive-history`.
+  Paid cloud benchmarks are never auto-triggered by release scripts or routine
+  approvals.

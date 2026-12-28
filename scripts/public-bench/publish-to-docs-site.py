@@ -17,11 +17,14 @@ Enforces every docs-site publication invariant before modifying any file:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -30,6 +33,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
 PAGES = ("index", "methodology", "results", "reproduce")
 PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+ARCHIVE_ROW_RE = re.compile(r"^\|\s*\*\*`(v[^`]+)`\*\*\s*\|")
 SEMVER_TAG_RE = re.compile(
     r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
@@ -137,6 +142,116 @@ def ensure_navigation_registered(nav_path: Path) -> bool:
     return True
 
 
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_published_archive(docs_site_dir: Path, tag: str, bundle_audit_sha256: str) -> str | None:
+    archive_name = f"public-bench-{tag}.tar.zst"
+    archive_path = docs_site_dir / "public" / "benchmarks" / archive_name
+    sidecar_path = docs_site_dir / "public" / "benchmarks" / f"{archive_name}.sha256"
+    if not archive_path.is_file():
+        return f"missing published archive {archive_path}"
+    if not sidecar_path.is_file():
+        return f"missing archive checksum sidecar {sidecar_path}"
+
+    sidecar_fields = sidecar_path.read_text(encoding="utf-8").strip().split()
+    if len(sidecar_fields) < 2:
+        return f"malformed archive checksum sidecar {sidecar_path}"
+    want_sha = sidecar_fields[0].lower()
+    if not HEX64_RE.match(want_sha):
+        return f"invalid sha256 in {sidecar_path}: {want_sha!r}"
+    if Path(sidecar_fields[1]).name != archive_name:
+        return f"sidecar {sidecar_path} references {sidecar_fields[1]!r}, want {archive_name!r}"
+
+    got_sha = sha256_file(archive_path)
+    if got_sha != want_sha:
+        return f"archive checksum mismatch for {archive_name}: got {got_sha}, sidecar wants {want_sha}"
+
+    zstd_bin = shutil.which("zstd")
+    if not zstd_bin:
+        return "cannot inspect .tar.zst archive: zstd executable not found in PATH"
+    proc = subprocess.run([zstd_bin, "-dc", str(archive_path)], capture_output=True, check=False)
+    if proc.returncode != 0:
+        return f"zstd decompress failed for {archive_name}: {proc.stderr.decode('utf-8', errors='replace').strip()}"
+
+    archived_audit_sha: str | None = None
+    try:
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                norm = Path(member.name).as_posix().lstrip("./")
+                if norm == "audit-check.json" or norm.endswith("/audit-check.json"):
+                    extracted = tf.extractfile(member)
+                    if extracted is not None:
+                        archived_audit_sha = sha256_bytes(extracted.read())
+                        break
+    except tarfile.TarError as exc:
+        return f"invalid tar stream inside {archive_name}: {exc}"
+
+    if not archived_audit_sha:
+        return f"archive {archive_name} does not contain audit-check.json"
+    if archived_audit_sha != bundle_audit_sha256:
+        return (
+            f"archive {archive_name} audit-check.json sha256 ({archived_audit_sha}) "
+            f"mismatches bundle audit-check.json ({bundle_audit_sha256})"
+        )
+    return None
+
+
+def extract_section4_archive_rows(text: str, exclude_tag: str) -> list[str]:
+    lines = text.splitlines()
+    in_sec4 = False
+    rows: list[str] = []
+    seen_tags: set[str] = set()
+    for line in lines:
+        if line.startswith("## 4."):
+            in_sec4 = True
+            continue
+        if in_sec4 and line.startswith("## "):
+            break
+        if not in_sec4:
+            continue
+        m = ARCHIVE_ROW_RE.match(line)
+        if m:
+            row_tag = m.group(1)
+            if row_tag != exclude_tag and row_tag not in seen_tags:
+                rows.append(line)
+                seen_tags.add(row_tag)
+    return rows
+
+
+def merge_preserved_archive_rows(rendered_text: str, current_tag: str, preserved_rows: list[str]) -> str:
+    if not preserved_rows:
+        return rendered_text
+    lines = rendered_text.splitlines()
+    out: list[str] = []
+    in_sec4 = False
+    inserted = False
+    for line in lines:
+        if line.startswith("## 4."):
+            in_sec4 = True
+        elif in_sec4 and line.startswith("## "):
+            in_sec4 = False
+        out.append(line)
+        if in_sec4 and not inserted:
+            m = ARCHIVE_ROW_RE.match(line)
+            if m and m.group(1) == current_tag:
+                out.extend(preserved_rows)
+                inserted = True
+    trailing = "\n" if rendered_text.endswith("\n") else ""
+    return "\n".join(out) + trailing
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Publish verified full-qualification benchmark bundle to docs-site.")
     parser.add_argument("--bundle-dir", required=True, help="Verified public benchmark Evidence Bundle directory")
@@ -148,12 +263,22 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--write-navigation", action="store_true", help="Idempotently register benchmarks group in docs-site/lib/navigation.ts")
     parser.add_argument("--allow-missing-optional-na", action="store_true", help="Allow omitted optional interference cells to render explicitly as N/A")
+    parser.add_argument("--expected-release-tag", default="", help="Fail closed unless bundle measured_release_tag equals this exact tag")
+    parser.add_argument("--expected-binary-sha256", default="", help="Fail closed unless every service node binary_sha256 equals this exact 64-hex digest")
+    parser.add_argument("--verify-archive", action="store_true", help="Fail closed unless public/benchmarks/public-bench-<tag>.tar.zst and .sha256 match bundle")
+    parser.add_argument("--preserve-archive-history", action="store_true", help="Preserve prior version rows in Section 4 of existing reproduce.{mdx,en.mdx}")
+    parser.add_argument("--release-notes-zh", default="", help="Single-line Chinese release notes for Section 4 archive table")
+    parser.add_argument("--release-notes-en", default="", help="Single-line English release notes for Section 4 archive table")
     parser.add_argument("--check-only", action="store_true", help="Validate bundle and rendered MDX without writing to docs-site")
     args = parser.parse_args(argv)
 
     bundle_dir = Path(args.bundle_dir)
     docs_site_dir = Path(args.docs_site_dir)
     templates_dir = Path(args.templates_dir)
+
+    for label, note in (("--release-notes-zh", args.release_notes_zh), ("--release-notes-en", args.release_notes_en)):
+        if "\n" in note or "\r" in note or "|" in note:
+            return fail(f"{label} must be a single line without '|' characters")
 
     # 1. Fail-closed audit verification.
     audit_path = bundle_dir / "audit-check.json"
@@ -163,7 +288,7 @@ def main(argv: list[str]) -> int:
     if audit.get("passed") is not True:
         return fail(f"audit-check.json did not pass (verdict={audit.get('verdict')}, failures={audit.get('failures')})")
 
-    # 2. Fail-closed profile & literal SemVer release tag checks.
+    # 2. Fail-closed profile, literal SemVer tag, and release-identity checks.
     env_path = bundle_dir / "env-fingerprint.json"
     if not env_path.is_file():
         return fail("missing env-fingerprint.json")
@@ -174,6 +299,24 @@ def main(argv: list[str]) -> int:
     tag = str(env.get("measured_release_tag", "")).strip()
     if not SEMVER_TAG_RE.match(tag):
         return fail(f"measured_release_tag {tag!r} is not a strict SemVer release tag (expected vX.Y.Z)")
+
+    exp_tag = args.expected_release_tag.strip()
+    if exp_tag and tag != exp_tag:
+        return fail(f"expected_release_tag mismatch: bundle has {tag!r}, expected {exp_tag!r}")
+
+    exp_bin = args.expected_binary_sha256.strip().lower()
+    if exp_bin:
+        if not HEX64_RE.match(exp_bin):
+            return fail(f"invalid expected_binary_sha256 {exp_bin!r}")
+        service_nodes = env.get("service_nodes") or []
+        got_bins = {str(n.get("binary_sha256", "")).strip().lower() for n in service_nodes}
+        if not service_nodes or got_bins != {exp_bin}:
+            return fail(f"expected_binary_sha256 mismatch: bundle nodes have {sorted(got_bins)}, expected {exp_bin}")
+
+    if args.verify_archive:
+        archive_err = verify_published_archive(docs_site_dir, tag, sha256_file(audit_path))
+        if archive_err:
+            return fail(archive_err)
 
     # 3. Validate all 8 bilingual templates upfront.
     tmpl_errs = validate_templates(templates_dir)
@@ -197,6 +340,10 @@ def main(argv: list[str]) -> int:
         ]
         if args.allow_missing_optional_na:
             render_cmd.append("--allow-missing-optional-na")
+        if args.release_notes_zh.strip():
+            render_cmd.extend(["--release-notes-zh", args.release_notes_zh.strip()])
+        if args.release_notes_en.strip():
+            render_cmd.extend(["--release-notes-en", args.release_notes_en.strip()])
         proc = subprocess.run(render_cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             return fail(f"strict rendering failed (exit={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
@@ -208,6 +355,17 @@ def main(argv: list[str]) -> int:
         blank_keys = sorted(k for k, v in bvals.items() if not str(v).strip())
         if blank_keys:
             return fail(f"blank values in bundle-values.json: {blank_keys}")
+
+        target_dir = docs_site_dir / "content" / "docs" / "server" / "benchmarks"
+        if args.preserve_archive_history:
+            for repro_name in ("reproduce.mdx", "reproduce.en.mdx"):
+                existing_repro = target_dir / repro_name
+                staged_repro = stage_docs / repro_name
+                if existing_repro.is_file() and staged_repro.is_file():
+                    preserved = extract_section4_archive_rows(existing_repro.read_text(encoding="utf-8"), exclude_tag=tag)
+                    if preserved:
+                        merged = merge_preserved_archive_rows(staged_repro.read_text(encoding="utf-8"), tag, preserved)
+                        staged_repro.write_text(merged, encoding="utf-8")
 
         expected_files = [f"{p}.{ext}" for p in PAGES for ext in ("mdx", "en.mdx")]
         render_errs: list[str] = []
@@ -225,7 +383,6 @@ def main(argv: list[str]) -> int:
             return 0
 
         # 5. Atomically write verified files into docs-site/content/docs/server/benchmarks/.
-        target_dir = docs_site_dir / "content" / "docs" / "server" / "benchmarks"
         target_dir.mkdir(parents=True, exist_ok=True)
         for fname in expected_files:
             src = stage_docs / fname

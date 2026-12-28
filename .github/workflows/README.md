@@ -100,7 +100,11 @@ whose disk writes were about 3.5 times slower (median channel-append p99
 
 Capacity (sustaining 500 QPS within 400 ms p99 on real disks) needs fixed
 hardware, such as a rented fixed-specification instance, and is not claimed
-by hosted-runner results.
+by hosted-runner results. For operator-authorized pre-release `quick-30m`
+cloud regression checks, baseline-vs-candidate comparisons (`compare-bundles.py`),
+and post-release `full-qualification` public report upgrades to `docs-site`,
+follow
+[`PUBLIC_BENCHMARK_RELEASE.md`](../../docs/development/PUBLIC_BENCHMARK_RELEASE.md).
 
 ## Compatibility
 

@@ -148,7 +148,7 @@ After each major release, official cloud qualification runs publish immutable lo
 
 | Release Tag | Test Date | Standard Hardware Topology | Public GitHub Actions Run | Evidence Bundle & SHA-256 | Release Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB ({{HOST_DISK_SPEC}})` + `1 × {{HOST_CPU_SPEC}}` (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | [`public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst) ([SHA-256](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst.sha256))<br/>`audit-check.json`: `{{BUNDLE_SHA256}}` | Initial certified cloud baseline (sharded WAL wave coalescing, compact binary cluster RPCs `115/116/117`, single-Slot ReadBarrier P99 fix) |
+| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB ({{HOST_DISK_SPEC}})` + `1 × {{HOST_CPU_SPEC}}` (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | [`public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst) ([SHA-256](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst.sha256))<br/>`audit-check.json`: `{{BUNDLE_SHA256}}` | {{RELEASE_BENCH_NOTES}} |
 
 ---
 
