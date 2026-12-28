@@ -25,13 +25,45 @@ Every run writes a self-contained directory verified by `scripts/public-bench/au
 - `audit-check.json` (`wukongim/public-benchmark-audit/v1`)
 - `bundle-values.json` & `SUMMARY.md`
 
+## Release Workflow & Baseline Comparison
+
+For the standardized pre-release `quick-30m` regression workflow, anti-cheating
+checklist, paid-procurement boundary, and append-only `docs-site` report
+upgrade procedure, follow
+[`docs/development/PUBLIC_BENCHMARK_RELEASE.md`](../../../docs/development/PUBLIC_BENCHMARK_RELEASE.md).
+
+### Release-Identity Audit & Baseline Comparison
+
+```bash
+# Enforce exact release tag, profile, and binary SHA-256 on an audited bundle:
+python3 scripts/public-bench/audit-bundle.py \
+  --bundle-dir ./tmp/public-bench-run \
+  --expected-profile quick-30m \
+  --expected-release-tag v3.4.3-rc.1 \
+  --expected-binary-sha256 <64-hex-sha256>
+
+# Compare a candidate run against an archived official release baseline:
+python3 scripts/public-bench/compare-bundles.py \
+  --baseline docs-site/public/benchmarks/public-bench-v3.4.2.tar.zst \
+  --candidate ./tmp/public-bench-run \
+  --output-json ./tmp/public-bench-run/comparison.json \
+  --output-md ./tmp/public-bench-run/comparison.md \
+  --fail-on-regression
+```
+
 ## Bilingual `docs-site` Publication (Stage C)
 
-`templates/` maintains 8 Fumadocs-MDX-compliant templates with 1:1 placeholder parity (`{index,methodology,results,reproduce}.{mdx,en.mdx}.tmpl`). Once a real `full-qualification` run passes `audit-bundle.py` against a strict SemVer release tag, publish atomically to `docs-site`:
+`templates/` maintains 8 Fumadocs-MDX-compliant templates with 1:1 placeholder parity (`{index,methodology,results,reproduce}.{mdx,en.mdx}.tmpl`). Once a real `full-qualification` run passes `audit-bundle.py` against a published strict SemVer release tag and its redacted archive is staged under `docs-site/public/benchmarks/public-bench-<tag>.tar.zst` (+ `.sha256`), publish atomically to `docs-site` while preserving prior release archive rows:
 
 ```bash
 scripts/public-bench/publish-to-docs-site.py \
   --bundle-dir ./tmp/public-bench-run \
+  --expected-release-tag v3.4.3 \
+  --expected-binary-sha256 <official-64-hex-sha256> \
+  --verify-archive \
+  --preserve-archive-history \
+  --release-notes-zh "<中文核心变更摘要>" \
+  --release-notes-en "<English key benchmark changes>" \
   --write-navigation
 cd docs-site && bun run navigation:write && bun run verify
 ```
