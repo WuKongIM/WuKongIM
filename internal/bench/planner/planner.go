@@ -152,10 +152,10 @@ func Build(s model.Scenario, workers []model.Worker) (model.Plan, error) {
 
 func validatePayloadMode(mode string) error {
 	switch strings.TrimSpace(mode) {
-	case "", model.PayloadModeDeterministic, model.PayloadModeHighEntropy:
+	case "", model.PayloadModeFixed, model.PayloadModeDeterministic, model.PayloadModeHighEntropy:
 		return nil
 	default:
-		return fmt.Errorf("messages.payload.mode %q must be empty, %q, or %q", mode, model.PayloadModeDeterministic, model.PayloadModeHighEntropy)
+		return fmt.Errorf("messages.payload.mode %q must be empty, %q, %q, or %q", mode, model.PayloadModeFixed, model.PayloadModeDeterministic, model.PayloadModeHighEntropy)
 	}
 }
 

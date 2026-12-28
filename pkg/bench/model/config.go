@@ -381,6 +381,8 @@ type MessagesConfig struct {
 }
 
 const (
+	// PayloadModeFixed is the legacy alias for deterministic fixed-pattern payload filling.
+	PayloadModeFixed = "fixed"
 	// PayloadModeDeterministic fills payloads beyond the marker with repeating deterministic tokens.
 	PayloadModeDeterministic = "deterministic"
 	// PayloadModeHighEntropy fills payloads beyond the marker with deterministic incompressible high-entropy bytes.
@@ -391,7 +393,7 @@ const (
 type PayloadConfig struct {
 	// SizeBytes is the generated message payload size in bytes.
 	SizeBytes int `json:"size_bytes" yaml:"size_bytes"`
-	// Mode selects the payload generation strategy ("deterministic" or "high_entropy").
+	// Mode selects the payload generation strategy ("fixed", "deterministic", or "high_entropy").
 	Mode string `json:"mode" yaml:"mode"`
 }
 

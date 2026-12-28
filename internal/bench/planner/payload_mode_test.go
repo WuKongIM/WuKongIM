@@ -24,7 +24,7 @@ func TestBuildValidatesPayloadMode(t *testing.T) {
 		}
 	}
 
-	for _, valid := range []string{"", model.PayloadModeDeterministic, model.PayloadModeHighEntropy} {
+	for _, valid := range []string{"", model.PayloadModeFixed, model.PayloadModeDeterministic, model.PayloadModeHighEntropy} {
 		if _, err := Build(makeScenario(valid), workers); err != nil {
 			t.Fatalf("Build(mode=%q) unexpected error: %v", valid, err)
 		}

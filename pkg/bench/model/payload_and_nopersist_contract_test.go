@@ -7,6 +7,9 @@ import (
 )
 
 func TestTrafficNoPersistAndPayloadModeContracts(t *testing.T) {
+	if PayloadModeFixed != "fixed" {
+		t.Fatalf("PayloadModeFixed = %q, want fixed", PayloadModeFixed)
+	}
 	if PayloadModeDeterministic != "deterministic" {
 		t.Fatalf("PayloadModeDeterministic = %q, want deterministic", PayloadModeDeterministic)
 	}

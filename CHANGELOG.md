@@ -6,6 +6,16 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+## [v3.4.4] - 2026-12-28
+
+### 🐛 Bug Fixes / 问题修复
+
+- Restore backward compatibility for legacy `messages.payload.mode: "fixed"` in `wkcli bench` scenario validation (`pkg/bench/model.PayloadModeFixed` and `internal/bench/planner.validatePayloadMode`): `v3.4.3`'s `high_entropy` validation accidentally rejected existing `wkbench/v1` scenarios specifying `mode: fixed` (caught by the four-distribution `installed_cli_verified` package acceptance gate). `v3.4.4` accepts empty, `"fixed"`, `"deterministic"`, and `"high_entropy"` with identical deterministic fill behavior for legacy modes. / 恢复 `wkcli bench` 场景校验对存量 `messages.payload.mode: "fixed"` 的向后兼容（`pkg/bench/model.PayloadModeFixed` 与 `internal/bench/planner.validatePayloadMode`）：`v3.4.3` 新增 `high_entropy` 校验时误拒了既有 `wkbench/v1` 配置中的 `mode: fixed`（被四发行版 `installed_cli_verified` 安装态 CLI 门禁拦截）。`v3.4.4` 同时接受空值、`"fixed"`、`"deterministic"` 与 `"high_entropy"`，保持既有模式的确定性填充语义不变。
+
+### ⬆️ Upgrade Notes / 升级说明
+
+- `v3.4.4` supersedes `v3.4.3` (whose native package publication stopped at the four-distribution `installed_cli_verified` gate due to `messages.payload.mode: "fixed"` validation) and includes every improvement from `v3.4.3` (Pebble v2 `MessageDB` native Value Separation cutting 4-host Alibaba Cloud `step-5000` cluster write amplification by `-50.0%` and `SENDACK P99` by `-52.3%`, end-to-end parallelized `/bench/v1/users/tokens` preparation, audited public benchmark suite, and release regression tooling). `v3.4.4` is 100% wire-, storage-, configuration-, and public-API-compatible with all `v3.0.0`–`v3.4.3` releases, supporting zero-downtime rolling upgrades and direct binary rollback without data migration. / `v3.4.4` 取代 `v3.4.3`（`v3.4.3` 因 `messages.payload.mode: "fixed"` 校验在四发行版 `installed_cli_verified` 原生包验收阶段被拦截而未完成完整发布），包含 `v3.4.3` 的全部优化与能力（Pebble v2 `MessageDB` 原生 Value Separation 在阿里云 4 机 `step-5000` 实测降低集群物理写放大 `50.0%`、`SENDACK P99` 降低 `52.3%`，`/bench/v1/users/tokens` 全链路并发化，公开性能基准套件与发版回归规范）。`v3.4.4` 与全系列 `v3.0.0`–`v3.4.3` 在网络协议、磁盘存储、配置项及公开 API 上保持 100% 兼容，支持零停机滚动升级与无需数据迁移的二进制直接回滚。
+
 ## [v3.4.3] - 2026-12-28
 
 ### 🔧 Improvements / 改进
