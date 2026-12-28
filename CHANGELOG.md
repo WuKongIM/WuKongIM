@@ -6,6 +6,10 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+### 📚 Documentation / 文档
+
+- Upgrade the audited bilingual (`zh`/`en`) public benchmark report in `docs-site/content/docs/server/benchmarks/` to official **`v3.4.4`** (`full-qualification` Alibaba Cloud 4-host run on `3 × ecs.u2a-c1m4.2xlarge / 500 GiB ESSD PL0`, official binary SHA-256 `51f1e4fa1ddf4275171e3430401bd0da05c8afba38ec968742c74417dcec7e56`, `audit-check.json: passed`) with append-only Evidence Bundle archive `docs-site/public/benchmarks/public-bench-v3.4.4.tar.zst` (preserving `v3.4.2` archive and Section 4 history row intact): demonstrates `-26.8%` to `-37.4%` lower 3-replica cluster physical write amplification (`21.19× ~ 25.88×` vs `33.12× ~ 37.95×`), `-45.1%` lower `step-5000` `SENDACK P99` (`25.3 ms` vs `46.2 ms`), clean `17,914.4 SEND/s` zero-error sustained throughput at the `18,000` step (`SENDACK P99 148.4 ms`, `RECV P99 13.9 ms`), and completes every previously `N/A` sub-matrix (`30k / 150k / 300k` TCP + `150k` WebSocket connections, `g50 / g500 / g100k` group isolation, and `50 MiB/s` online backup + `5 ms` HMAC-SHA256 `msg.before_send` webhook + aged Pebble compaction interference) with zero `N/A` cells. / 将 `docs-site/content/docs/server/benchmarks/` 中的中英双语公开性能基准报告升级至官方 **`v3.4.4`**（阿里云 4 主机 `3 × ecs.u2a-c1m4.2xlarge / 500 GiB ESSD PL0` `full-qualification` 全量认证，官方发布版二进制 SHA-256 `51f1e4fa1ddf4275171e3430401bd0da05c8afba38ec968742c74417dcec7e56`，`audit-check.json: passed`），以只增不删方式归档脱敏证据包 `docs-site/public/benchmarks/public-bench-v3.4.4.tar.zst`（完整保留 `v3.4.2` 证据包与第 4 节历史记录）：验证 Pebble v2 `ValueSeparation` 将全档 3 副本集群物理写放大降低 `26.8%～37.4%`（`21.19× ~ 25.88×` vs `33.12× ~ 37.95×`）、`step-5000` `SENDACK P99` 降低 `45.1%`（`25.3 ms` vs `46.2 ms`）、`18,000` 阶梯实现 `17,914.4 SEND/s` 零错误稳态（`SENDACK P99 148.4 ms`、`RECV P99 13.9 ms`），并补齐全部 `30k / 150k / 300k` TCP + `150k` WebSocket 长连接阶梯、`g50 / g500 / g100k` 群聊隔离度以及 `50 MiB/s` 在线备份 / `5 ms` HMAC-SHA256 `msg.before_send` 同步 Webhook / Compaction 干扰子表（全表零 `N/A`）。
+
 ## [v3.4.4] - 2026-12-28
 
 ### 🐛 Bug Fixes / 问题修复

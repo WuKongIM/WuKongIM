@@ -25,11 +25,11 @@ description: 公开官方压测的硬件物理底线、刷盘与多数派一致�
 
 | 核查项 | 官方基准硬性约束 | 违例后果 | 证据包核验路径 |
 | :--- | :--- | :--- | :--- |
-| **1. 二进制真实性与版本锁定** | 直接下载 GitHub Release 已发布的精确字面版本 `v3.4.2` 官方二进制，开测前核对 SHA-256 Digest，严禁使用未公开分支或删减校验逻辑的“跑分特供版”；历史报告版本字面量固定不变，避免跨版本虚假归因 | 预检直接中止（Exit `2`） | `env-fingerprint.json` → `binary_sha256`、`release_tag` |
+| **1. 二进制真实性与版本锁定** | 直接下载 GitHub Release 已发布的精确字面版本 `v3.4.4` 官方二进制，开测前核对 SHA-256 Digest，严禁使用未公开分支或删减校验逻辑的“跑分特供版”；历史报告版本字面量固定不变，避免跨版本虚假归因 | 预检直接中止（Exit `2`） | `env-fingerprint.json` → `binary_sha256`、`release_tag` |
 | **2. 物理持久化** | Pebble WAL 同步刷盘保持开启；禁用任何 `tmpfs` / 内存盘挂载数据目录 | 块设备类型与物理写扇区对账失败即判废 | `env-fingerprint.json` → `mount_fstype`、`audit-check.json` |
 | **3. 多数派复制语义** | `hash_slot_count = 256`、`slot_replica_n = 3`、`channel_replica_n = 3`；消息必须在 Channel Leader 与多数派副本完成持久化提交后才向客户端返回 `SENDACK` | 配置审计不通过 | `configs/node-{1..3}.redacted.toml` |
 | **4. 真实接入与鉴权链路** | 客户端 100% 通过公网入口协议（WKProto TCP / WebSocket 或 JSON-RPC）建立真实连接，强制开启 `gateway.token_auth_on = true` 与跨 Slot 发送权限实时判定 | 严禁通过内部 RPC 或直写存储引擎造数据 | `configs/node-1.redacted.toml`、`metrics/after.prom` |
-| **5. 预置老龄数据集与高熵负载** | 完整认证档（`full-qualification`）在阶梯测试前预灌入 **`5,000` 个频道 / `4,499,999` 条历史消息（每节点约 `6.01` GiB 落盘文件）**；30 分钟快速验真档（`quick-30m`）执行 3 分钟轻量预热并显式标注档位。全部测试消息采用**不可压缩高熵伪随机字节负载**，杜绝靠 LSM-Tree 高压缩率虚报写吞吐 | 空库或低熵全零负载不得进入正式认证报告 | `env-fingerprint.json` → `initial_data_dir_bytes`、`payload_entropy_mode` |
+| **5. 预置老龄数据集与高熵负载** | 完整认证档（`full-qualification`）在阶梯测试前预灌入 **`5,000` 个频道 / `4,500,000` 条历史消息（每节点约 `7.76` GiB 落盘文件）**；30 分钟快速验真档（`quick-30m`）执行 3 分钟轻量预热并显式标注档位。全部测试消息采用**不可压缩高熵伪随机字节负载**，杜绝靠 LSM-Tree 高压缩率虚报写吞吐 | 空库或低熵全零负载不得进入正式认证报告 | `env-fingerprint.json` → `initial_data_dir_bytes`、`payload_entropy_mode` |
 | **6. 物理隔离施压与统一单调时钟** | 压测进程（`wkcli bench worker` + `coordinator`）全部独立运行在专门的第 4 台主机（`load-1`）上，走真实云 VPC 网卡、严禁混部走回环；发送与接收 Worker 共享同一台 `load-1` 物理主机的 Linux `CLOCK_MONOTONIC` 单调时钟，彻底消除跨主机 NTP 时钟偏斜对端到端 `Sender SEND → Receiver RECV` 毫秒级延迟的污染 | 主机 UUID 重合即拒绝出正式报告 | `env-fingerprint.json` → `host_ids` |
 | **7. 接收端完整性证明** | 启用 `verify.recv` 多重集见证（Multiset Witness）校验，不仅核对接收总条数相等，还防止“1 条重复投递 + 1 条漏发”互相抵消凑齐总数 | 差 1 条直接判 `product_failure`（Exit `7`） | `bench-results/*/report.json` |
 | **8. 压测机自身不饱和** | 实时监控压测机自身 CPU（需 `< 70%`）与发送调度滞后；若压测机先于服务端出现调度延迟，结果标记为 `harness_invalid`（Exit `8`）而非服务端上限 | 防止把客户端瓶颈误报或漏报 | `os-telemetry/load-host.json` |
@@ -51,9 +51,9 @@ flowchart LR
   end
 
   subgraph ClusterVPC["同可用区私有网络 (VPC) · 256 Hash Slots · 3 Replicas"]
-    N1["Node 1 (8 vCPU / 31 GiB)<br/>500 GiB Alibaba Cloud ESSD PL0 (NVMe)"]
-    N2["Node 2 (8 vCPU / 31 GiB)<br/>500 GiB Alibaba Cloud ESSD PL0 (NVMe)"]
-    N3["Node 3 (8 vCPU / 31 GiB)<br/>500 GiB Alibaba Cloud ESSD PL0 (NVMe)"]
+    N1["Node 1 (8 vCPU / 31 GiB)<br/>500 GiB ESSD PL0"]
+    N2["Node 2 (8 vCPU / 31 GiB)<br/>500 GiB ESSD PL0"]
+    N3["Node 3 (8 vCPU / 31 GiB)<br/>500 GiB ESSD PL0"]
     N1 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N2
     N2 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N3
     N1 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N3
@@ -74,12 +74,12 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **云实例规格与内核** | `ecs.u2a-c1m4.2xlarge` · `6.8.0-155-generic` | 同左 | 同左 | 统一调度器、epoll 与文件系统基线 |
 | **CPU 型号** | `AMD EPYC` | 同左 | 同左 | 决定协议编解码、AES 加解密与哈希单核效率 |
-| **文件系统与挂载选项** | `ext4`（`rw,relatime`） | 同左 | 同左 | 确认无禁用 barrier 等危险挂载参数 |
-| **`fio` 单线程 4K 随机写 + `fdatasync` IOPS** | `742.5` IOPS | `739.4` IOPS | `737.4` IOPS | 不合批情况下每秒最多可完成的物理落盘次数 |
-| **`fio` 4K `fdatasync` 物理延迟（P50 / P99）** | `0.872` / `1.155` ms | `0.872` / `1.188` ms | `0.872` / `1.188` ms | 决定单次 Pebble WAL 提交的物理时间下限；WuKongIM 之所以能突破单线程 `fsync` IOPS 上限，靠的是多请求 Group Commit 合批刷盘 |
-| **`fio` 128K 顺序写带宽上限** | `186.07` MiB/s | `186.09` MiB/s | `186.07` MiB/s | 决定高吞吐写入加后台 Compaction 的总磁盘带宽天花板 |
-| **节点间内网 `ping` RTT（P50 / P99）** | `0.059` / `0.411` ms | 同左 | 同左 | 3 副本多数派复制至少包含 1 次跨机内网往返 |
-| **节点间 `iperf3` 单流 TCP 带宽** | `12.79` Gbps | 同左 | 同左 | 约束大群跨节点扇出与副本追赶上限 |
+| **文件系统与挂载选项** | `ext4`（`rw,noatime`） | 同左 | 同左 | 确认无禁用 barrier 等危险挂载参数 |
+| **`fio` 单线程 4K 随机写 + `fdatasync` IOPS** | `728.5` IOPS | `737.7` IOPS | `743.9` IOPS | 不合批情况下每秒最多可完成的物理落盘次数 |
+| **`fio` 4K `fdatasync` 物理延迟（P50 / P99）** | `0.872` / `1.352` ms | `0.872` / `1.204` ms | `0.872` / `1.139` ms | 决定单次 Pebble WAL 提交的物理时间下限；WuKongIM 之所以能突破单线程 `fsync` IOPS 上限，靠的是多请求 Group Commit 合批刷盘 |
+| **`fio` 128K 顺序写带宽上限** | `186.15` MiB/s | `186.15` MiB/s | `186.15` MiB/s | 决定高吞吐写入加后台 Compaction 的总磁盘带宽天花板 |
+| **节点间内网 `ping` RTT（P50 / P99）** | `0.069` / `0.203` ms | 同左 | 同左 | 3 副本多数派复制至少包含 1 次跨机内网往返 |
+| **节点间 `iperf3` 单流 TCP 带宽** | `12.66` Gbps | 同左 | 同左 | 约束大群跨节点扇出与副本追赶上限 |
 
 <details>
   <summary>查看 Preflight 执行的精确 fio 与网络探底命令</summary>
@@ -185,7 +185,7 @@ api_token = "<redacted-in-bundle>"
    全集群实测物理写放大系数 A_write = (W_disk_1 + W_disk_2 + W_disk_3) ÷ (N_ack × B_payload)
    ```
 
-   由于官方套件强制采用**不可压缩高熵负载**，且 Pebble WAL 顺序日志本身不做压缩，3 副本强一致持久化测试中每条消息必须在 3 台节点各自物理写入 WAL（并叠加报文头、元数据检查点与后台 Compaction），**`A_write` 在数学上必然严格大于 `3.0`**（实测通常在 `33.12x ~ 37.95x` 区间）。若审计脚本发现 `A_write < 3.0`，说明未真实完成 3 副本物理刷盘或混入了高可压缩失真负载，直接判定报告无效。
+   由于官方套件强制采用**不可压缩高熵负载**，且 Pebble WAL 顺序日志本身不做压缩，3 副本强一致持久化测试中每条消息必须在 3 台节点各自物理写入 WAL（并叠加报文头、元数据检查点与后台 Compaction），**`A_write` 在数学上必然严格大于 `3.0`**（实测通常在 `21.19x ~ 25.88x` 区间）。若审计脚本发现 `A_write < 3.0`，说明未真实完成 3 副本物理刷盘或混入了高可压缩失真负载，直接判定报告无效。
 2. **内存统计以 OS `VmRSS` 为准**：
    Go 运行时的 `go_memstats_heap_alloc_bytes` 不包含空闲未归还页、协程栈、CGO/系统映射以及 Pebble 底层缓存结构。本专栏所有内存指标一律取自 Linux 内核 `/proc/<pid>/status` 的 **`VmRSS`（真实常驻物理内存）**，与运维 `top` / Kubernetes `container_memory_working_set_bytes` 看到的值完全一致。
 3. **网卡流量与消息条数核验**：

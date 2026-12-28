@@ -148,6 +148,7 @@ After each major release, official cloud qualification runs publish immutable lo
 
 | Release Tag | Test Date | Standard Hardware Topology | Public GitHub Actions Run | Evidence Bundle & SHA-256 | Release Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`v3.4.4`** | `2026-12-28` | `3 × 8 vCPU / 31 GiB (500 GiB ESSD PL0)` + `1 × 8 vCPU` (`x86_64`) | `Run #52344016341` | [`public-bench-v3.4.4.tar.zst`](/benchmarks/public-bench-v3.4.4.tar.zst) ([SHA-256](/benchmarks/public-bench-v3.4.4.tar.zst.sha256))<br/>`audit-check.json`: `73c209fcb79b414cc3d22e58ec0413232870ec7648b886c1658bda056996ef78` | Enabled Pebble v2 MessageDB ValueSeparation (26.8%-37.4% lower write amp, 17,914 SEND/s clean at 18k step), parallel token prep, and full 300k TCP / 150k WS + backup/webhook/compaction interference matrices (zero N/A) |
 | **`v3.4.2`** | `2026-12-28` | `3 × 8 vCPU / 31 GiB (500 GiB Alibaba Cloud ESSD PL0 (NVMe))` + `1 × 8 vCPU` (`x86_64`) | `Run #52220845054` | [`public-bench-v3.4.2.tar.zst`](/benchmarks/public-bench-v3.4.2.tar.zst) ([SHA-256](/benchmarks/public-bench-v3.4.2.tar.zst.sha256))<br/>`audit-check.json`: `cc876ef6f549a04e92edb51ffebbb84c12d2ed68f77fb09fa00125d77f495381` | Initial certified cloud baseline (sharded WAL wave coalescing, compact binary cluster RPCs `115/116/117`, single-Slot ReadBarrier P99 fix) |
 
 ---
