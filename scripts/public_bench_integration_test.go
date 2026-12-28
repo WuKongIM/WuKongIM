@@ -152,6 +152,7 @@ func TestOrchestrateMultiHostFullQualificationStrictRenderWithFakeAdapters(t *te
 	var (
 		mgrMu          sync.Mutex
 		mgrLoggedIn    bool
+		mgrRepoTested  bool
 		mgrPlanUpdated bool
 		mgrJobStarted  bool
 	)
@@ -175,6 +176,17 @@ func TestOrchestrateMultiHostFullQualificationStrictRenderWithFakeAdapters(t *te
 			mgrPlanUpdated = req["rate_mib_per_second"] == float64(50) && req["workers_per_node"] == float64(1)
 			mgrMu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"plan": map[string]any{"revision": 2}})
+		case r.Method == http.MethodPost && r.URL.Path == "/manager/backups/repository/test":
+			if r.Header.Get("Authorization") != "Bearer mgr-jwt-test" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mgrMu.Lock()
+			mgrRepoTested = req["expected_plan_revision"] == float64(2)
+			mgrMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "passed"})
 		case r.Method == http.MethodPost && r.URL.Path == "/manager/backups/jobs":
 			if r.Header.Get("Authorization") != "Bearer mgr-jwt-test" {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -328,12 +340,12 @@ exit 0
 		t.Fatalf("full-qualification live orchestrator failed: %v\n%s", err, string(out))
 	}
 
-	// 1. Verify Manager backup trigger actually executed login + plan + job start.
+	// 1. Verify Manager backup trigger actually executed login + save plan + repo test + enable plan + job start.
 	mgrMu.Lock()
-	loggedIn, planUpdated, jobStarted := mgrLoggedIn, mgrPlanUpdated, mgrJobStarted
+	loggedIn, repoTested, planUpdated, jobStarted := mgrLoggedIn, mgrRepoTested, mgrPlanUpdated, mgrJobStarted
 	mgrMu.Unlock()
-	if !loggedIn || !planUpdated || !jobStarted {
-		t.Fatalf("expected Manager backup API calls (login=%v plan=%v job=%v)", loggedIn, planUpdated, jobStarted)
+	if !loggedIn || !repoTested || !planUpdated || !jobStarted {
+		t.Fatalf("expected Manager backup API calls (login=%v repo_test=%v plan=%v job=%v)", loggedIn, repoTested, planUpdated, jobStarted)
 	}
 
 	// 2. Verify login-storm invoked BOTH conv50 and conv200 (--hidden-conversations) profiles.

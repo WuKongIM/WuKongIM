@@ -73,6 +73,10 @@ Route: `/{lang}/server`
   - **wkcli bench / wkcli bench** `/{lang}/server/tools/wkbench` — 执行黑盒压力测试、容量评估和回归验证。 / Runs black-box load tests, capacity evaluations, and regression checks.
   - **诊断能力 / Diagnostics** `/{lang}/server/tools/diagnostics` — 选择日志、指标、Top、pprof 和只读 Operations MCP。 / Selects among logs, metrics, Top, pprof, and the read-only Operations MCP.
   - **wkagentmcp / wkagentmcp** `/{lang}/server/tools/wkagentmcp` — 通过 stdio 或 Streamable HTTP 将外部 AI Agent 接入 AgentGroup（12）。 / Bridges external AI agents into AgentGroup (12) rooms over stdio or Streamable HTTP.
+- **性能基准 / Benchmarks** `/{lang}/server/benchmarks` — 查看公开可复现的多节点云集群性能实测、容量测算公式与 30 分钟复现指南。 / Review reproducible multi-node cloud benchmarks, capacity sizing formulas, and 30-minute reproduction steps.
+  - **测试方法与零作弊清单 / Methodology & No-Cheat Checklist** `/{lang}/server/benchmarks/methodology` — 公开硬件裸测底线、刷盘与多数派约束、开环施压口径及内核双端对账规则。 / Discloses bare hardware baselines, durability and quorum rules, open-loop accounting, and kernel cross-verification.
+  - **分场景实测与拐点分析 / Scenario Results & Inflection Analysis** `/{lang}/server/benchmarks/results` — 查阅阶梯过载拐点、长连接斜率、十万人群隔离度、AI 流式与节点暴毙恢复（RTO）实测数据。 / Inspects overload inflection curves, connection RSS slopes, 100k-group isolation, AI streaming, and hard SIGKILL failover RTO.
+  - **30 分钟自行复现指南 / Reproduce in 30 Minutes** `/{lang}/server/benchmarks/reproduce` — 用 4 台云主机在 30 分钟内独立复现官方基准套件并生成防伪对账报告。 / Reproduces the official benchmark suite and anti-cheat audit bundle in 30 minutes on 4 cloud hosts.
 - **架构 / Architecture** `/{lang}/server/architecture` — 从控制、元数据、消息和网络层理解系统。 / Understand the system through control, metadata, messaging, and network layers.
   - **Controller 控制层 / Controller Layer** `/{lang}/server/architecture/controller` — 解释集群元数据、节点管理、任务和一致性控制。 / Explains cluster metadata, node management, tasks, and consistency control.
   - **Slot 元数据层 / Slot Metadata Layer** `/{lang}/server/architecture/slots` — 解释默认 256 个 Hash Slot、归属、副本和 Leader 路由。 / Explains the default 256 hash slots, ownership, replicas, and leader routing.

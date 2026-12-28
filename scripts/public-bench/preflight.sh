@@ -91,7 +91,7 @@ env = {
         "arch": arch,
         "cpu_spec": "local",
         "cpu_model": "local",
-        "ram_gib": 0,
+        "ram_gib": int(subprocess.run(["sh", "-c", "awk '/MemTotal/{printf \"%d\", ($2+524288)/1024/1024}' /proc/meminfo"], check=True, capture_output=True, text=True).stdout.strip() or 0),
         "disk_spec": "local",
         "instance_sku": "local-dev",
         "kernel": kernel,
@@ -106,7 +106,7 @@ env = {
         "host_id": f"{host_id}-load",
         "arch": arch,
         "cpu_spec": "local",
-        "ram_gib": 0,
+        "ram_gib": int(subprocess.run(["sh", "-c", "awk '/MemTotal/{printf \"%d\", ($2+524288)/1024/1024}' /proc/meminfo"], check=True, capture_output=True, text=True).stdout.strip() or 0),
         "nofile_limit": int(nofile) if nofile.isdigit() else 0,
         "wkcli_sha256": cli_sha,
     },
@@ -198,18 +198,18 @@ for node in nodes:
     nid = node["id"]
     probe_cmd = (
         f"set -euo pipefail; "
-        f"WK_PATH=$(command -v wukongim); CLI_PATH=$(command -v wkcli); "
+        f"WK_PATH=$(command -v wukongim); CLI_PATH=$(command -v wkcli || true); "
         f"echo HOST_ID=$(cat /etc/machine-id 2>/dev/null || hostname); "
         f"echo ARCH=$(uname -m); echo KERNEL=$(uname -r); "
         f"echo CPU_MODEL=$(lscpu | awk -F: '/Model name/{{gsub(/^ +/,\"\",$2); print $2; exit}}'); "
         f"echo CPU_CORES=$(nproc); "
-        f"echo RAM_GIB=$(awk '/MemTotal/{{printf \"%d\", $2/1024/1024}}' /proc/meminfo); "
+        f"echo RAM_GIB=$(awk '/MemTotal/{{printf \"%d\", ($2+524288)/1024/1024}}' /proc/meminfo); "
         f"echo NOFILE=$(ulimit -n); "
         f"echo WK_SHA=$(sha256sum \"$WK_PATH\" | awk '{{print $1}}'); "
-        f"echo CLI_SHA=$(sha256sum \"$CLI_PATH\" | awk '{{print $1}}'); "
+        f"if [ -n \"$CLI_PATH\" ]; then echo CLI_SHA=$(sha256sum \"$CLI_PATH\" | awk '{{print $1}}'); else echo CLI_SHA=; fi; "
         f"echo FS_TYPE=$(findmnt -n -o FSTYPE -T {data_dir}); "
         f"echo MOUNT_OPTS=$(findmnt -n -o OPTIONS -T {data_dir}); "
-        f"echo DATA_BYTES=$(du -sb {data_dir} 2>/dev/null | awk '{{print $1}}' || echo 0)"
+        f"echo DATA_BYTES=$(sudo du -sb {data_dir} 2>/dev/null | awk '{{print $1}}' | head -n1)"
     )
     kv = {}
     for line in ssh_run(host, probe_cmd).splitlines():
@@ -230,7 +230,7 @@ for node in nodes:
         host,
         f"mkdir -p {data_dir}/fio-probe && "
         f"fio --name=wk-seq-throughput-probe --directory={data_dir}/fio-probe --rw=write --bs=128k --size=4G "
-        f"--numjobs=2 --iodepth=16 --direct=1 --runtime=30 --time_based --output-format=json && "
+        f"--ioengine=libaio --numjobs=2 --iodepth=16 --direct=1 --runtime=30 --time_based --output-format=json && "
         f"rm -rf {data_dir}/fio-probe",
     )
     (fio_dir / "sync.json").write_text(sync_json, encoding="utf-8")
@@ -263,11 +263,11 @@ for node in nodes:
         "nofile_limit": int(kv.get("NOFILE", "0") or 0),
         "binary_sha256": kv.get("WK_SHA", ""),
         "wkcli_sha256": kv.get("CLI_SHA", ""),
-        "initial_data_dir_bytes": int(kv.get("DATA_BYTES", "0") or 0),
+        "initial_data_dir_bytes": int((kv.get("DATA_BYTES", "0").split() or ["0"])[0]),
     })
 
 # Measure inter-node RTT between node 1 and node 2.
-ping_out = ssh_run(nodes[0]["host"], f"ping -c 30 -i 0.05 {nodes[1]['host']}")
+ping_out = ssh_run(nodes[0]["host"], f"sudo ping -c 30 -i 0.05 {nodes[1]['host']} 2>/dev/null || ping -c 15 -i 0.2 {nodes[1]['host']}")
 rtts = []
 for line in ping_out.splitlines():
     if "time=" in line:
@@ -303,7 +303,7 @@ env_doc = {
         "host_id": load_host_id,
         "arch": subprocess.run(["uname", "-m"], check=True, capture_output=True, text=True).stdout.strip(),
         "cpu_spec": f"{subprocess.run(['nproc'], check=True, capture_output=True, text=True).stdout.strip()} vCPU",
-        "ram_gib": 0,
+        "ram_gib": int(subprocess.run(["sh", "-c", "awk '/MemTotal/{printf \"%d\", ($2+524288)/1024/1024}' /proc/meminfo"], check=True, capture_output=True, text=True).stdout.strip() or 0),
         "nofile_limit": int(subprocess.run(["sh", "-c", "ulimit -n"], check=True, capture_output=True, text=True).stdout.strip() or 0),
         "wkcli_sha256": load_cli_sha,
     },

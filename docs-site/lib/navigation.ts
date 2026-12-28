@@ -1003,6 +1003,36 @@ export const domains: DocumentationDomain[] = [
         ],
       ),
       publishedGroup(
+        'benchmarks',
+        '性能基准',
+        'Benchmarks',
+        '查看公开可复现的多节点云集群性能实测、容量测算公式与 30 分钟复现指南。',
+        'Review reproducible multi-node cloud benchmarks, capacity sizing formulas, and 30-minute reproduction steps.',
+        [
+          publishedPage(
+            'methodology',
+            '测试方法与零作弊清单',
+            'Methodology & No-Cheat Checklist',
+            '公开硬件裸测底线、刷盘与多数派约束、开环施压口径及内核双端对账规则。',
+            'Discloses bare hardware baselines, durability and quorum rules, open-loop accounting, and kernel cross-verification.',
+          ),
+          publishedPage(
+            'results',
+            '分场景实测与拐点分析',
+            'Scenario Results & Inflection Analysis',
+            '查阅阶梯过载拐点、长连接斜率、十万人群隔离度、AI 流式与节点暴毙恢复（RTO）实测数据。',
+            'Inspects overload inflection curves, connection RSS slopes, 100k-group isolation, AI streaming, and hard SIGKILL failover RTO.',
+          ),
+          publishedPage(
+            'reproduce',
+            '30 分钟自行复现指南',
+            'Reproduce in 30 Minutes',
+            '用 4 台云主机在 30 分钟内独立复现官方基准套件并生成防伪对账报告。',
+            'Reproduces the official benchmark suite and anti-cheat audit bundle in 30 minutes on 4 cloud hosts.',
+          ),
+        ],
+      ),
+      publishedGroup(
         'architecture',
         '架构',
         'Architecture',

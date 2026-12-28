@@ -147,6 +147,7 @@ def main(argv: list[str]) -> int:
         help="Directory holding the 8 bilingual .tmpl files",
     )
     parser.add_argument("--write-navigation", action="store_true", help="Idempotently register benchmarks group in docs-site/lib/navigation.ts")
+    parser.add_argument("--allow-missing-optional-na", action="store_true", help="Allow omitted optional interference cells to render explicitly as N/A")
     parser.add_argument("--check-only", action="store_true", help="Validate bundle and rendered MDX without writing to docs-site")
     args = parser.parse_args(argv)
 
@@ -183,22 +184,20 @@ def main(argv: list[str]) -> int:
     stage_root = Path(tempfile.mkdtemp(prefix="wk-docs-publish-"))
     try:
         stage_docs = stage_root / "benchmarks"
-        proc = subprocess.run(
-            [
-                "python3",
-                str(SCRIPT_DIR / "render-public-report.py"),
-                "--bundle-dir",
-                str(bundle_dir),
-                "--templates-dir",
-                str(templates_dir),
-                "--render-docs-dir",
-                str(stage_docs),
-                "--strict-placeholders",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        render_cmd = [
+            "python3",
+            str(SCRIPT_DIR / "render-public-report.py"),
+            "--bundle-dir",
+            str(bundle_dir),
+            "--templates-dir",
+            str(templates_dir),
+            "--render-docs-dir",
+            str(stage_docs),
+            "--strict-placeholders",
+        ]
+        if args.allow_missing_optional_na:
+            render_cmd.append("--allow-missing-optional-na")
+        proc = subprocess.run(render_cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             return fail(f"strict rendering failed (exit={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
 

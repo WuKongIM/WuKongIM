@@ -4,7 +4,7 @@
 cluster_id: "repro-cluster-01"
 release_tag: "v3.4.2"
 ssh_user: "ubuntu"
-data_dir: "/var/lib/wukongim"
+data_dir: "/var/lib/wukongim/data"
 instance_sku: "ecs.g8i.2xlarge"
 disk_spec: "500 GiB ESSD PL1"
 
@@ -18,4 +18,4 @@ service_nodes:
 
 load_node:
   host: "10.0.0.14"
-  workers: 3
+  workers: 4

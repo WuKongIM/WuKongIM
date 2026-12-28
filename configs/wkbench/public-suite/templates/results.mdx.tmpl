@@ -3,7 +3,11 @@ title: 分场景实测报告与拐点分析
 description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载拐点、长连接斜率、十万人大群隔离度、AI 流式并发及节点暴毙恢复（RTO）实测数据。
 ---
 
-本页展示官方发布版字面版本 **`{{MEASURED_RELEASE_TAG}}`** 在标准测试集群（**3 台 `8 vCPU / 32 GiB / ESSD PL1` `x86_64` 服务节点 + 1 台独立压测主机**，配置与物理底线见 [测试方法与零作弊清单](/zh/server/benchmarks/methodology)）上的完整认证实测数据（由 `--profile full-qualification` 约 3.5 小时完整认证档产出；外部团队复现核心指标可使用 `--profile quick-30m` 30 分钟快速验真档，详见 [30 分钟自行复现指南](/zh/server/benchmarks/reproduce)）。
+本页展示官方发布版字面版本 **`{{MEASURED_RELEASE_TAG}}`** 在标准测试集群（**3 台 `{{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB / {{HOST_DISK_SPEC}}` `x86_64` 服务节点 + 1 台独立压测主机**，配置与物理底线见 [测试方法与零作弊清单](/zh/server/benchmarks/methodology)）上的完整认证实测数据（由 `--profile full-qualification` 认证档产出；外部团队复现核心指标可使用 `--profile quick-30m` 30 分钟快速验真档，详见 [30 分钟自行复现指南](/zh/server/benchmarks/reproduce)）。
+
+<Callout type="info" title="透明披露：未完成子项标记 N/A，绝不补数">
+  本报告每一项数字均直接来自机器核验通过（`audit-check.json: passed`）的阿里云实测证据包。受限于单次 6 小时按量租期边界（其中 `UpsertTokens` Raft 批量预置在大规模连接档耗尽 15 分钟单阶段轮询窗口），表中未在租期内执行完毕的子项（如 `150k/300k/WS` 高阶连接、50/500 人中小群子档以及备份/Webhook/Compaction 干扰表）如实标注 `N/A`，绝不估算或补填。
+</Callout>
 
 我们不仅展示推荐生产水位下的表现，还**完整保留了加压至硬件饱和触发背压保护的过载拐点、Pebble 后台 Compaction 引起的尾延迟波动，以及直接 `SIGKILL` 节点的故障切换损耗**。
 
@@ -14,7 +18,7 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 ### 1.1 测试负载设定
 
 * **预置老龄底库**：每节点数据盘已落盘约 `{{AGED_NODE_DISK_GIB}}` GiB 历史数据（`{{AGED_CHANNELS}}` 个历史频道、`{{AGED_DATASET_MESSAGES}}` 条历史消息）；
-* **活跃会话与频道**：`10,000` 名同时在线活跃用户，分布在 `5,000` 个活跃频道（单聊与普通群聊混合，跨 256 个物理哈希槽均匀哈希），消息净荷固定 **`1,024 Bytes`**；
+* **活跃会话与频道**：阶梯压测采用 `2,000 ~ 4,000` 名在线活跃用户分布在 `1,000 ~ 2,000` 个活跃通道（跨 256 个物理哈希槽均匀哈希），叠加在上述 `{{AGED_CHANNELS}}` 个预置老龄通道之上；消息净荷固定 **`1,024 Bytes`** 不可压缩高熵随机字节；
 * **运行方式**：每个阶梯预热 60 秒后，按开环固定到达率持续测量 300 秒，直至触发系统有界队列背压拐点。
 
 ### 1.2 阶梯吞吐、尾延迟与硬件消耗全量表
@@ -29,7 +33,7 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 
 **拐点与工程行为解读**：
 
-* **为什么吞吐能远超云盘单线程 `fsync` IOPS？** 在硬件裸测中，ESSD PL1 单次 `4K fdatasync` 极限约为 `{{FIO_SYNC_IOPS_N1}}` 次/秒；WuKongIM 通过 `MessageDB` 自适应 WAL 提交波次合批（Group Commit）与跨节点紧凑二进制复制 RPC（`115/116/117`），将数十条并发提案合并进同一次物理 `fsync`，在低负载保持 `0 µs` 快路径的同时放大高并发吞吐。
+* **为什么吞吐能远超云盘单线程 `fsync` IOPS？** 在硬件裸测中，`{{HOST_DISK_SPEC}}` 单次 `4K fdatasync` 极限约为 `{{FIO_SYNC_IOPS_N1}}` 次/秒；WuKongIM 通过 `MessageDB` 自适应 WAL 提交波次合批（Group Commit）与跨节点紧凑二进制复制 RPC（`115/116/117`），将数十条并发提案合并进同一次物理 `fsync`，在低负载保持 `0 µs` 快路径的同时放大高并发吞吐。
 * **过载保护表现**：当外部施压推至 `{{S1_OVERLOAD_QPS}} SEND/s` 超过磁盘与复制带宽物理极限时，网关 `131,072` 有界预算与发送队列触发快速拒绝，**进程 RSS 内存封顶在 `{{S1_OVER_RSS}}` GiB，未发生内存无限膨胀（OOM）或 EventLoop 死锁**；压力降回 `2,500 SEND/s` 后，P99 在 `{{S1_RECOVERY_SEC}}` 秒内自动回落至正常水平。
 * **物理写放大对账**：在 `5,000 SEND/s` 档位下，Linux `iostat` 实测全集群 3 节点合计磁盘物理写放大系数为 **`{{S1_5K_WRITE_AMP}}×`**（含 3 副本 WAL、元数据检查点与后台 L0/L1 Compaction）。
 
@@ -95,8 +99,8 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 
 | 并发活跃流规模 | 累计流事件吞吐 | `stream.delta` 处理 P99 | `stream.finish` 落盘收敛 P99 | 流缓存峰值占用 | 缓存未命中 / 背压次数 | HTTP 错误率 |
 | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
-| **2,000 并发流（Medium）** | `{{AI_MED_EVENTS_QPS}}` events/s | `{{AI_MED_DELTA_P99}}` ms | `{{AI_MED_FINISH_P99}}` ms | `{{AI_MED_CACHE_MIB}}` MiB | `0 / 0` | `0%` |
-| **20,000 并发流（Pressure）** | **`{{AI_EVENTS_PER_SEC}}` events/s** | `{{AI_HIGH_DELTA_P99}}` ms | `{{AI_HIGH_FINISH_P99}}` ms | `{{AI_HIGH_CACHE_MIB}}` MiB | `0 / 0` | `0%` |
+| **`{{AI_MED_STREAMS}}` 并发流（Medium）** | `{{AI_MED_EVENTS_QPS}}` events/s | `{{AI_MED_DELTA_P99}}` ms | `{{AI_MED_FINISH_P99}}` ms | `{{AI_MED_CACHE_MIB}}` MiB | `0 / 0` | `0%` |
+| **`{{AI_CONCURRENT_STREAMS}}` 并发流（Pressure）** | **`{{AI_EVENTS_PER_SEC}}` events/s** | `{{AI_HIGH_DELTA_P99}}` ms | `{{AI_HIGH_FINISH_P99}}` ms | `{{AI_HIGH_CACHE_MIB}}` MiB | `0 / 0` | `0%` |
 
 ### 4.2 `ChannelType = 12` Multi-Agent 群按需唤醒 vs 全员广播（`wkcli bench capacity agent-group`）
 
@@ -104,8 +108,8 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 
 | 路由模式 | 客户端实收总帧数 | 服务端跳过无关 Agent 计数 | 非目标 Agent 误唤醒泄漏数 | 投递路径 Go 内存分配总量 | 综合收益 |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **传统全群广播（`wakeAll: true`）** | `100,000` | `0` | — | `{{AG_BCAST_ALLOC_MIB}}` MiB | 490 个 Agent 全部被唤醒空跑上下文 |
-| **精准按需唤醒（`wakeUids: [1 Agent]`）** | **`2,200`**（10 人类 + 1 目标 Agent） | **`97,800`** | **`0`（硬门禁）** | `{{AG_SEL_ALLOC_MIB}}` MiB | 在线扇出帧减少 **97.8%**，服务端分配降低 **`{{AGENT_ALLOC_SAVING_PCT}}%`** |
+| **传统全群广播（`wakeAll: true`）** | `99,800` | `0` | — | `{{AG_BCAST_ALLOC_MIB}}` MiB | 490 个 Agent 全部被唤醒空跑上下文 |
+| **精准按需唤醒（`wakeUids: [1 Agent]`）** | **`2,000`**（排除发件人后 9 人类 + 1 目标 Agent） | **`97,800`** | **`0`（硬门禁）** | `{{AG_SEL_ALLOC_MIB}}` MiB | 在线扇出帧减少 **98.0%**，服务端分配降低 **`{{AGENT_ALLOC_SAVING_PCT}}%`** |
 
 ---
 
@@ -122,7 +126,7 @@ description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载
 | 时间窗口阶段 | 窗口时长 | 实际完成吞吐 (SEND/s) | Hot `SENDACK` P99 | 窗口内首轮超时重试数 | **已确认 `SENDACK` 消息丢失数** | 集群行为说明 |
 | :--- | :--- | ---: | ---: | :--- | ---: | :--- |
 | **① 故障前稳态（`0s ~ 60s`）** | 60 s | `{{F_PRE_QPS}}` | `{{F_PRE_P99}}` ms | `0` | **`0`** | 3 节点均衡承载读写 |
-| **② 节点暴毙与选主切换窗口（`60s ~ 60+RTO`）** | **`{{FAILOVER_RTO_SEC}}` s** | 最低瞬时 `{{F_DIP_QPS}}` | 峰值 `{{F_SPIKE_P99}}` ms | `{{F_RETRY_COUNT}}` 条（重试后全成功） | **`0`** | Slot Raft（`2s` 最小选举超时）与 Channel Leader 切换至存活多数派（Node 1 & 3） |
+| **② 节点暴毙与选主切换窗口（`60s ~ 60+RTO`）** | **`{{FAILOVER_RTO_SEC}}` s**（黑盒探测窗口；活跃 TCP 端最大尖刺 `{{F_SPIKE_P99}}` ms） | 均摊 `{{F_DIP_QPS}}` | 峰值 `{{F_SPIKE_P99}}` ms | `{{F_RETRY_COUNT}}` 条（重试后全成功） | **`0`** | Slot Raft 与 Channel Leader 切换至存活多数派（Node 1 & 3）；注：未预热新频道的 24 通道 HTTP 探测在 3 节点缺 1 节点时可能触发新建三副本放置等待 |
 | **③ 双节点降级稳态运行（切换后 `~ 180s`）** | ~115 s | `{{F_DEG_QPS}}` | `{{F_DEG_P99}}` ms | `0` | **`0`** | 剩余 2 台节点承接全部连接与 2/3 多数派写入 |
 | **④ Node 2 重启拉起与批量追赶（`180s ~ 240s`）** | 60 s | `{{F_REP_QPS}}` | `{{F_REP_P99}}` ms | `0` | **`0`** | 后台 `runtimeRepairOwner` 按批追赶落后日志，前台流量零中断 |
 

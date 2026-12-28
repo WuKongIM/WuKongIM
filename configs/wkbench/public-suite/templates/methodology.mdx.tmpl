@@ -44,16 +44,16 @@ description: 公开官方压测的硬件物理底线、刷盘与多数派一致�
 
 ```mermaid
 flowchart LR
-  subgraph LoadHost["独立压测主机 (Host 4: 8 vCPU / 32 GiB)"]
+  subgraph LoadHost["独立压测主机 (Host 4: {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB)"]
     Coord["wkcli bench coordinator"]
-    Workers["wkcli bench workers x 3<br/>开环调度 + 单调时钟计时"]
+    Workers["wkcli bench workers x 4<br/>开环调度 + 单调时钟计时"]
     Coord --> Workers
   end
 
   subgraph ClusterVPC["同可用区私有网络 (VPC) · 256 Hash Slots · 3 Replicas"]
-    N1["Node 1 (8 vCPU / 32 GiB)<br/>500 GiB ESSD PL1 独占盘"]
-    N2["Node 2 (8 vCPU / 32 GiB)<br/>500 GiB ESSD PL1 独占盘"]
-    N3["Node 3 (8 vCPU / 32 GiB)<br/>500 GiB ESSD PL1 独占盘"]
+    N1["Node 1 ({{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB)<br/>{{HOST_DISK_SPEC}}"]
+    N2["Node 2 ({{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB)<br/>{{HOST_DISK_SPEC}}"]
+    N3["Node 3 ({{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB)<br/>{{HOST_DISK_SPEC}}"]
     N1 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N2
     N2 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N3
     N1 <-->|"Port 7000 节点间 Raft & 复制 RPC"| N3
@@ -95,7 +95,7 @@ fio --name=wk-wal-fsync-probe \
 # 2. 测定目标数据盘 128K 顺序写持续吞吐上限（模拟大批量 WAL 与 SSTable 冲刷）
 fio --name=wk-seq-throughput-probe \
   --directory=/var/lib/wukongim/fio-probe \
-  --rw=write --bs=128k --size=4G --numjobs=2 --iodepth=16 \
+  --rw=write --bs=128k --size=4G --ioengine=libaio --numjobs=2 --iodepth=16 \
   --direct=1 --runtime=30 --time_based \
   --output-format=json
 
@@ -114,7 +114,7 @@ rm -rf /var/lib/wukongim/fio-probe
 ```toml
 [node]
 id = 1 # Node 2、Node 3 分别为 2、3
-data_dir = "/var/lib/wukongim"
+data_dir = "/var/lib/wukongim/data"
 
 [cluster]
 id = "wk-public-bench"

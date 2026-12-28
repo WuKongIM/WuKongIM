@@ -47,6 +47,7 @@ describe('documentation navigation contract', () => {
       'configuration',
       'operations',
       'tools',
+      'benchmarks',
       'architecture',
     ]);
     expect(byKey.sdk.groups.map((group) => group.slug)).toEqual(['wukongim', 'easy']);
@@ -514,6 +515,10 @@ describe('documentation navigation contract', () => {
         `/${locale}/server/tools/wkbench`,
         `/${locale}/server/tools/diagnostics`,
         `/${locale}/server/tools/wkagentmcp`,
+        `/${locale}/server/benchmarks`,
+        `/${locale}/server/benchmarks/methodology`,
+        `/${locale}/server/benchmarks/results`,
+        `/${locale}/server/benchmarks/reproduce`,
         `/${locale}/server/architecture`,
         `/${locale}/server/architecture/controller`,
         `/${locale}/server/architecture/slots`,

@@ -1,0 +1,126 @@
+---
+title: Benchmarks & Capacity Planning
+description: Evaluate WuKongIM throughput, tail latency, and connection density from multi-host cloud evidence, and size production servers, disks, and bandwidth.
+---
+
+Before selecting or deploying a messaging engine, only three questions matter: **how much load does the exact released binary sustain on standard cloud hardware, what server and disk topology does your workload require, and which monitoring signals tell you when to scale out.**
+
+<Callout type="info" title="Certified Benchmark Environment & Evidence Provenance">
+  All full-certification measurements in this section were captured on **4 isolated same-AZ `x86_64` Linux cloud hosts** (3 data service nodes at `8 vCPU / 31 GiB / 500 GiB Alibaba Cloud ESSD PL0 (NVMe)` plus 1 dedicated load/coordinator host) running the exact literal official release **`v3.4.2`** (binary SHA-256: `48fc2f4e2cf824e52fd6dc53cf44be2426847ef7c2b6b681acfc48bc2b3f2c70`; historical benchmark tags stay pinned to the measured release and are never auto-rewritten by later patches). The run executed `--profile full-qualification` (~3.5 hours) with **256 hash slots, 3-replica quorum durability, Pebble WAL `fsync`, client token authentication, and incompressible high-entropy payloads** on a pre-aged dataset of `4,499,999` messages (`18.03` GiB). External evaluation teams can reproduce the core metrics in ~30 minutes using `--profile quick-30m`. Full console logs and machine-verified evidence archive: **GitHub Actions Run `#52220845054`** (bundle SHA-256: `cc876ef6f549a04e92edb51ffebbb84c12d2ed68f77fb09fa00125d77f495381`).
+</Callout>
+
+---
+
+## 1. Core Measured Capability Card
+
+The table below summarizes the verified operating boundaries of a standard **3-data-node cluster (`3 × 8 vCPU / 31 GiB RAM / 500 GiB Alibaba Cloud ESSD PL0 (NVMe)`)** under zero-message-loss and bounded tail-latency gates:
+
+| Capability Dimension | Verified Baseline | Measurement Path & Hard Gate |
+| :--- | :--- | :--- |
+| **Sustained Durable Write Throughput** | **`7,500.0` SEND/s**<br/>Hot `SENDACK` P99 `40.3` ms · `RECV` P99 `8.5` ms | 1 KiB payload · 3-replica quorum `fsync` before `SENDACK` · open-loop scheduled arrival · **0 lost** acknowledged messages |
+| **In-Memory Transient Ceiling** | **`19,999.9` msg/s**<br/>End-to-end P99 `17.8` ms | `no_persist=1` transient path (live danmaku, collaborative cursors, call ringing baseline; 0 disk message rows written) |
+| **Connection Density per Node** | **`10,000` active sessions / node**<br/>(`30,000` cluster-wide across 3 nodes) | Real 30s bidirectional heartbeats · idle heartbeat CPU `0.8%` · **`39.5` MiB RSS** net memory per 10k connections (dual TCP ports bypass the 65,535 single-source ephemeral-port cap) |
+| **Reconnect & Conversation Sync Storm** | **`2345.0` logins/s** | Full `CONNECT` auth + zero-cursor paginated `/conversation/list` sync (50 conversations/user, full sync P99 `8.2` ms) |
+| **Group & 100k-Member Fanout Isolation** | **`12,831.0` RECV/s**<br/>(Cluster egress `98.9` Mbps) | Includes a 100,000-member mega-group (5,000 live online receivers); concurrent 1-on-1 person `RECV` P99 shifted by only **`+10.2` ms** |
+| **AI Streaming & Multi-Agent Swarm** | **`1,000` streams · `68` events/s** | `/message/event` delta streaming with 0 cache misses and 0 backpressure rejects; 500-member `AgentGroup` selective wakeup cuts server allocations by **`22.3%`** |
+| **Single-Node Crash Recovery (RTO)** | **`91.0` s** to zero-error steady state | Hard `SIGKILL` on 1 active Leader node under sustained `2,000 SEND/s`; **0 lost** acknowledged `SENDACK` messages |
+
+Inspect hardware preflight baselines and anti-cheat audit rules in [Methodology & No-Cheat Checklist](/en/server/benchmarks/methodology), or review full overload curves and failure breakdowns in [Scenario Results & Inflection Analysis](/en/server/benchmarks/results).
+
+---
+
+## 2. Workload Scale → Server Sizing Quick Reference
+
+WuKongIM embeds Pebble storage and Multi-Raft consensus in a single binary with **no external MySQL, Redis, Kafka, MongoDB, or Etcd to deploy or maintain**. Use the table below as an initial topology guide:
+
+| Workload Tier & Profile | Peak Concurrent Online | Peak Message Rate (Ingress / Egress) | Recommended WuKongIM Topology | Per-Node Storage & Egress Guidance | Comparison vs Multi-Component IM Stack (Gateway + MySQL + Redis + Kafka + Etcd) |
+| :--- | ---: | :--- | :--- | :--- | :--- |
+| **Dev / Internal Micro App** | ≤ 5,000 | ≤ 300 SEND/s<br/>≤ 1,500 RECV/s | **1 × `2 vCPU / 4 GiB`**<br/>(single-node cluster, 1 replica) | 100 GiB standard SSD<br/>10 Mbps | Starts in 30s while keeping full 256-hash-slot semantics; eliminates 4 middleware memory footprints |
+| **Small–Mid Production (~100k DAU)** | ~20,000 | ~500 SEND/s<br/>~5,000 RECV/s | **4 × `4 vCPU / 8 GiB`**<br/>(3 replicas + 1 spare fault domain) | 200 GiB ESSD PL1 (≥ 10k IOPS)<br/>50 Mbps / node | Traditional HA stacks typically need 8–11 instances across DB primary/replica, Redis Sentinel, 3-node Kafka, and gateways |
+| **Growth Production (~500k DAU)** | ~100,000 | ~2,500 SEND/s<br/>~30,000 RECV/s | **4 × `8 vCPU / 16–32 GiB`**<br/>(3 replicas + 1 spare fault domain) | 500 GiB ESSD PL1 (≥ 25k IOPS)<br/>200 Mbps / node | ~50%–60% fewer hosts and cross-hop serialization overhead, with zero cache/DB dual-write drift |
+| **Large Production (~2M+ DAU)** | ~400,000+ | ~10,000 SEND/s<br/>~150,000+ RECV/s | **6–9 × `16 vCPU / 32–64 GiB`**<br/>(3 replicas sharded across slots) | 1 TiB+ ESSD PL2 (≥ 50k IOPS)<br/>1 Gbps+ / node | Scales horizontally via online 256-slot migration without relational sharding downtime |
+
+<Callout type="warn" title="Why start production 3-replica HA at 4 nodes instead of 3?">
+  A 3-node cluster with `slot_replica_n = 3` and `channel_replica_n = 3` has **zero spare capacity**: when 1 node stops, existing channels continue serving reads and writes via the surviving 2/3 quorum, but **newly created 3-replica channels may fail placement and remaining nodes may report `/readyz` `503`**. If your production SLA requires creating new channels and maintaining full readiness during single-node failure or rolling maintenance, deploy at least **4** service nodes.
+</Callout>
+
+---
+
+## 3. Disk Space, IOPS & Bandwidth Sizing Formulas
+
+Do not guess cloud disk or egress budgets. Use these calibrated formulas before provisioning production hardware.
+
+### 3.1 Disk Capacity Budget Formula
+
+Each persisted message stores `R` replicas across the cluster (`R = 3` for production HA). Beyond raw business payload bytes, disk usage includes frame metadata, Slot/Channel indexes, replication logs, and Pebble LSM-Tree space amplification:
+
+```text
+Daily Cluster Net Disk Bytes = N_msg_day × (B_payload + B_meta) × R × K_space
+Recommended Per-Node Disk    = (Daily Cluster Net Disk Bytes × D_retain ÷ M) × 1.5 + 20 GiB
+```
+
+* `N_msg_day`: daily **persisted** message count (`no_persist=1` transient messages consume `0` disk rows);
+* `B_payload`: average encoded payload size in bytes (typical JSON text payloads are `300–1024 B`; images/files should store URL metadata rather than raw binaries);
+* `B_meta`: per-message storage header and primary index overhead; measured baseline **`512` B**;
+* `R`: replica count (`3` for 3-replica HA); `M`: number of service nodes; `D_retain`: retention window in days;
+* `K_space`: combined steady-state Pebble SSTable + WAL + Raft log retention factor; measured baseline **`3.0`**.
+
+<Callout type="info" title="Why include a 1.5× disk headroom multiplier?">
+  Pebble background compaction requires temporary merge space, and built-in online restore stages rollback snapshots and verification files locally. Alert and expand storage when free disk drops below **25%**.
+</Callout>
+
+#### Worked Example (500k DAU Workload)
+
+Suppose your app persists **50 million messages/day** (`N_msg_day = 50,000,000`) with a **512 B** average payload, illustrative metadata overhead `256 B`, 3 replicas (`R = 3`), space factor `1.25` (substitute the calibrated constants above for exact sizing), and **4** service nodes (`M = 4`):
+
+1. **Cluster daily net growth**: `50,000,000 × (512 + 256) × 3 × 1.25 ≈ 144 GB/day` (`~134 GiB/day`);
+2. **Per-node daily growth across 4 nodes**: **`~33.5 GiB/node/day`**;
+3. **30-day retention (`D_retain = 30`)**: `(33.5 × 30) × 1.5 + 20 ≈ 1,528 GiB`, so attaching one **`1.5 TiB–2 TiB ESSD PL1`** disk per node keeps capacity balanced.
+
+#### Automatic Retention & Physical GC
+
+To cap disk usage at `D_retain`, enable **both** retention age and physical garbage collection in `wukongim.toml`:
+
+```toml
+[channel]
+# Example: retain 30 days (720h); default "0s" retains indefinitely
+message_retention_max_age = "720h"
+# Must be explicitly true to physically delete expired rows and reclaim disk space
+message_retention_physical_gc_enable = true
+```
+
+### 3.2 Network Egress Bandwidth Formula
+
+In group chat, live rooms, and multi-device deployments, **outbound delivery egress is typically far higher than ingress write bandwidth**:
+
+```text
+Peak Cluster Egress (Mbps) = (8 ÷ 1,000,000) × (Q_person × d_online + Σ(Q_g × U_g_online)) × (B_payload + B_frame)
+```
+
+* `Q_person`: peak person-chat ingress QPS; `d_online`: average online connections receiving each person message including multi-device echo (typically `1.2–1.8`);
+* `Q_g`: peak ingress QPS for group class `g`; `U_g_online`: average real-time online connections receiving push in group class `g`;
+* `B_frame`: protocol frame + WebSocket/TLS framing overhead (budget `128 B`).
+
+**Worked Example**: `2,000 SEND/s` person messages (`1.5` online devices each) plus group fanout of `27,000 RECV/s` (`30,000 RECV/s` total) at `640 B` framed size requires `30,000 × 640 × 8 ÷ 1,000,000 ≈ 153.6 Mbps`. With 3× burst headroom, budget **`400–500 Mbps`** aggregate egress across the load balancer and 4 gateway nodes.
+
+---
+
+## 4. Production Scale-Out Signals & PromQL Thresholds
+
+Wire these 5 Prometheus alerts before launch. **When any threshold holds for 15 consecutive minutes during peak traffic**, scale out nodes or upgrade disk tier following [Scaling](/en/server/operations/scaling):
+
+| Resource Domain | Metric / PromQL Expression | Healthy Zone | Scale-Out Threshold | Bottleneck Meaning & Action |
+| :--- | :--- | :--- | :--- | :--- |
+| **Compute CPU** | Node process CPU utilization (host metrics / `process_cpu_seconds_total` rate) | `< 50%` | **`> 65%`** | Codec, crypto, or fanout approaching ceiling; add nodes horizontally to share connections and Leaders |
+| **Physical Memory** | Process resident **RSS** ÷ host physical RAM | `< 65%` | **`> 75%`** | Sessions, active channels, or Pebble cache nearing ceiling; never rely on Swap—upgrade RAM or add nodes |
+| **Storage Sync** | `histogram_quantile(0.99, sum by (node_id, le) (rate(wukongim_message_append_duration_seconds_bucket[5m])))` | `< 0.05s`<br/>(50 ms) | **`> 0.15s`**<br/>(150 ms) | Cross-check `wukongim_storage_pebble_disk_slow_events` and `wukongim_storage_pebble_disk_slow_max_seconds`; upgrade cloud disk tier (e.g. PL1 → PL2) or shard slots across more nodes |
+| **Delivery Backlog** | `max by (node_id) (wukongim_delivery_recipient_worker_queue_depth)` | Near `0`, drains quickly | **Sustained growth or `> 200`** | High-fanout groups or slow downstream sockets backing up; check NIC egress and add nodes |
+| **Rejections & Errors** | `sum by (node_id, reason) (increase(wukongim_gateway_sendacks_total{reason!="success"}[5m]))` | Non-policy rejects `= 0` | **Any backpressure / timeout rejects** | Bounded gateway or append queues engaged self-protection; shed load and scale out immediately |
+
+---
+
+## 5. Next Reading Path
+
+* **Audit test fairness, hardware limits, and kernel cross-accounting?** → [Methodology & No-Cheat Checklist](/en/server/benchmarks/methodology)
+* **Inspect overload curves, 100k-group isolation, AI streams, and `SIGKILL` RTO?** → [Scenario Results & Inflection Analysis](/en/server/benchmarks/results)
+* **Reproduce the official suite in 30 minutes on your own cloud account?** → [Reproduce in 30 Minutes](/en/server/benchmarks/reproduce)

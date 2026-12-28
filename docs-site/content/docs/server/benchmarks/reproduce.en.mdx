@@ -1,0 +1,175 @@
+---
+title: Reproduce in 30 Minutes
+description: Independently reproduce WuKongIM's official benchmark suite and kernel cross-accounting audit on 4 pay-as-you-go cloud hosts in 30 minutes, or inspect official CI archives.
+---
+
+The strongest proof that a benchmark has no hidden shortcuts is running the exact same suite in your own cloud account.
+
+The entire automated benchmark orchestrator and OS kernel auditor is open source in the WuKongIM repository with two profiles:
+
+* **`--profile quick-30m` (30-minute fast verification — recommended for external evaluation)**: ~**25–30 minutes**, ~**$3–$4** on-demand cloud cost. Covers bare hardware probes (`fio` + `iperf3`), 3-minute warmup, 3-step durable throughput curve, 100k-group isolation probe, AI streaming / AgentGroup, non-graceful `SIGKILL` failover RTO, and three-way kernel cross-accounting.
+* **`--profile full-qualification` (~3.5-hour official certification suite)**: Pre-ages tens of GiB on disk, runs the 5-step overload curve, isolated 1-replica and `no_persist=1` baselines, dual-port 300k connection ladder, reconnect sync storm, and full backup/webhook/compaction interference matrix.
+
+<Callout type="error" title="Never run this suite against a production cluster">
+  This suite enables `/bench/v1/*`, writes millions of generated messages, drives the cluster into bounded backpressure, and sends `SIGKILL` to a live node during failover testing. Run only against a fresh, isolated, disposable test cluster, and destroy it immediately afterward.
+</Callout>
+
+---
+
+## 1. Provision 4 Isolated Test Hosts
+
+Launch **4 same-AZ `Ubuntu 24.04 LTS` (`amd64 / x86_64`)** on-demand instances in any major cloud with private VPC reachability (official signed APT/DNF packages currently target `amd64/x86_64`; on `arm64`, use the multi-arch container image `ghcr.io/wukongim/wukongim:WK_CURRENT_IMAGE_TAG` or build from source):
+
+| Role | Count | Equivalent Cloud SKU (Alibaba / AWS / Tencent) | Storage Requirement | Private VPC Ports (Only Between These 4 Hosts) |
+| :--- | :---: | :--- | :--- | :--- |
+| **Service Nodes (`node-1..3`)** | 3 | `8 vCPU / 32 GiB`<br/>(`ecs.g8i.2xlarge` / `m7i.2xlarge` / `S6.2XLARGE32`) | Dedicated **`500 GiB` ESSD PL1 / gp3** volume (≥ 15,000 IOPS) mounted at `/var/lib/wukongim` | `5001` (API/Metrics), `5100` (primary TCP), `5101` (optional, used by `full-qualification` 300k connection ladder), `5200` (WS), `7000` (inter-node transport) |
+| **Load Coordinator (`load-1`)** | 1 | `8 vCPU / 32 GiB` (same CPU generation; use `16 vCPU` for `full-qualification` 100k-group full verify) | `100 GiB` SSD (logs & Evidence Bundle) | Outbound to `node-1..3`; local workers `19090..19092` |
+
+Raise file-descriptor limits and ephemeral port range on **all 4 hosts**:
+
+```bash
+cat <<'EOF' | sudo tee /etc/security/limits.d/99-wukongim-bench.conf
+* soft nofile 1048576
+* hard nofile 1048576
+EOF
+sudo sysctl -w fs.file-max=2097152 net.core.somaxconn=65535 net.ipv4.ip_local_port_range="1024 65535"
+```
+
+---
+
+## 2. Four-Step Reproduction
+
+Run all commands below from **Host 4 (`load-1`)** with passwordless SSH access to `node-1..3`.
+
+### Step 1: Install & Verify the Official Release Binaries
+
+Install `wukongim` and `wkcli` on all 4 hosts from the signed APT repository (or download matching GitHub Release archives and verify `SHA256SUMS`):
+
+```bash
+curl -fsSL https://packages.githubim.com/repo | sudo sh
+sudo apt update && sudo apt install -y wukongim fio iperf3 sysstat jq
+wukongim version --output json
+wkcli version --output json
+```
+
+### Step 2: Configure `hosts.yaml`
+
+Clone the matching release tag on `load-1` and edit `./hosts.yaml`:
+
+```bash
+git clone --depth 1 --branch WK_CURRENT_RELEASE_TAG https://github.com/WuKongIM/WuKongIM.git
+cd WuKongIM
+cp configs/wkbench/public-suite/hosts.example.yaml ./hosts.yaml
+```
+
+Fill in the private VPC IPs of your 4 hosts:
+
+```yaml
+cluster_id: "repro-cluster-01"
+release_tag: "WK_CURRENT_RELEASE_TAG"
+ssh_user: "ubuntu"
+data_dir: "/var/lib/wukongim/data"
+
+service_nodes:
+  - id: 1
+    host: "10.0.0.11"
+  - id: 2
+    host: "10.0.0.12"
+  - id: 3
+    host: "10.0.0.13"
+
+load_node:
+  host: "10.0.0.14"
+  workers: 4
+```
+
+### Step 3: Run Hardware Preflight Probes
+
+Run the 2-minute preflight to verify binary SHA-256 uniformity, `ulimit -n`, clock sync, `fio` `4K fdatasync`, and inter-node RTT:
+
+```bash
+scripts/public-bench/preflight.sh \
+  --hosts ./hosts.yaml \
+  --output-dir ./tmp/public-bench-run
+```
+
+Inspect `hardware-baseline.json` to confirm the data directory sits on the dedicated high-IOPS volume and single-stream `4K fdatasync` P99 is within expected bounds (typically `< 3 ms` on ESSD PL1 / gp3).
+
+### Step 4: Run the Suite & Generate the Audited Summary
+
+Launch the suite (ephemeral `WK_BENCH_API_TOKEN` and `WK_BENCH_WORKER_TOKEN` are generated automatically in local `0600` temp storage):
+
+```bash
+# Fast 30-minute external verification (core curve, 100k-group isolation, AI/AgentGroup, SIGKILL RTO & audit)
+scripts/public-bench/run-public-suite.sh \
+  --hosts ./hosts.yaml \
+  --output-dir ./tmp/public-bench-run \
+  --profile quick-30m
+
+# Or run the ~3.5-hour official certification profile:
+# --profile full-qualification
+```
+
+When complete (during failover, the script temporarily suppresses Node 2's systemd `Restart=on-failure` for the 120s outage window and unconditionally restores it afterward), the output directory contains:
+
+```text
+./tmp/public-bench-run/
+├── env-fingerprint.json       # CPU, kernel, mount fstype, binary SHA-256 & redacted TOML
+├── hardware-baseline.json     # Pre-run fio 4K fdatasync IOPS/latency & VPC RTT/bandwidth
+├── bench-results/             # Raw report.json & summary.json per scenario
+├── os-telemetry/              # Before/after /proc/diskstats, /proc/net/dev, VmRSS & CPU series
+├── audit-check.json           # Three-way client × Prometheus × Linux write-sector audit (passed: true/false)
+└── SUMMARY.md                 # Rendered summary report for side-by-side comparison with Scenario Results
+```
+
+<Callout type="info" title="Remember to terminate your temporary cloud VMs">
+  Once you archive `./tmp/public-bench-run` locally, destroy all 4 pay-as-you-go instances so billing stops immediately.
+</Callout>
+
+---
+
+## 3. Troubleshooting Variance > 15%
+
+If your throughput or P99 diverges by more than **15%** from the official baseline, inspect `hardware-baseline.json` and `audit-check.json` in this order (over 90% of variance traces to cloud disk tier or hypervisor throttling):
+
+| Observed Symptom | Inspect First | Common Root Cause & Fix |
+| :--- | :--- | :--- |
+| `SENDACK` P99 exceeds `300 ms` at `1,000–2,500 SEND/s` while CPU `< 30%` | `hardware-baseline.json` → `fio_4k_fdatasync_p99_ms` | Data dir placed on standard HDD/NAS or small low-IOPS volume (e.g., small `gp2` / `ESSD PL0`). Mount a dedicated `≥ 500 GiB ESSD PL1` or NVMe SSD |
+| Fast for 5 minutes, then sharp cliff drop | `os-telemetry/node-*.json` → `cpu_steal_pct` & disk `await_ms` | Burstable VM SKU (e.g., `t3` / `e` family) exhausted CPU credits or disk burst IOPS bucket |
+| 3-replica latency high while 1-replica is fast | `hardware-baseline.json` → `inter_node_rtt_p99_ms` | Nodes placed across different availability zones (`1.5–5 ms+` extra RTT per quorum commit); co-locate all 4 hosts in the same AZ subnet |
+| `connection reset` or `too many open files` during connection ladder | `env-fingerprint.json` → `nofile_limit`, `dmesg` | Missing `LimitNOFILE=1048576` in custom systemd unit (built into official deb/rpm packages) or saturated `nf_conntrack_max` |
+| `audit-check.json` reports `harness_invalid` | `os-telemetry/load-host.json` → `cpu_busy_pct` | Undersized `load-1` VM saturated client-side crypto/verification CPU (`≥ 70%`) before the cluster |
+
+---
+
+## 4. Official Certified Release Archive
+
+After each major release, official cloud qualification runs publish immutable logs and signed Evidence Bundles here:
+
+| Release Tag | Test Date | Standard Hardware Topology | Public GitHub Actions Run | Evidence Bundle & SHA-256 | Release Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`v3.4.2`** | `2026-12-28` | `3 × 8 vCPU / 31 GiB (500 GiB Alibaba Cloud ESSD PL0 (NVMe))` + `1 × 8 vCPU` (`x86_64`) | `Run #52220845054` | [`public-bench-v3.4.2.tar.zst`](/benchmarks/public-bench-v3.4.2.tar.zst) ([SHA-256](/benchmarks/public-bench-v3.4.2.tar.zst.sha256))<br/>`audit-check.json`: `cc876ef6f549a04e92edb51ffebbb84c12d2ed68f77fb09fa00125d77f495381` | Initial certified cloud baseline (sharded WAL wave coalescing, compact binary cluster RPCs `115/116/117`, single-Slot ReadBarrier P99 fix) |
+
+---
+
+## 5. Community Verified Runs
+
+We welcome independent reproductions from evaluation teams, SREs, and community developers across Alibaba Cloud, AWS, GCP, Azure, Tencent Cloud, or bare metal—**higher or lower than our official baseline, every run that passes `audit-check.json` is listed transparently**.
+
+### How to Submit a Verified Run
+
+1. Complete `run-public-suite.sh` above;
+2. Package the redacted Evidence Bundle (strips private IPs and ephemeral tokens while keeping hardware baselines, metrics, and audit hashes):
+
+```bash
+wkcli bench report redact-config \
+  --input ./tmp/public-bench-run/configs/node-1.toml \
+  --output ./tmp/public-bench-run/configs/node-1.redacted.toml
+scripts/public-bench/package-community-submission.sh ./tmp/public-bench-run
+```
+
+3. Open a **Community Benchmark Verification** Issue or Pull Request on GitHub attaching the `.tar.zst` archive.
+
+| Team / GitHub Handle | Verified Tag | Cloud / Hardware Spec | 3-Replica Stable QPS (P99 `< 200 ms`) | Audit Status (`audit-check`) | Evidence Link |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| *Open slot — submit the first independent third-party cloud verification* | — | — | — | — | — |

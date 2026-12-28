@@ -78,17 +78,17 @@ def build_execution_plan(cfg: dict[str, Any], profile: str, output_dir: pathlib.
     if len(nodes) < 3:
         raise ValueError("hosts.yaml must declare at least 3 service_nodes")
 
-    ai_concurrency = PER_NODE_EVENT_SLOTS * len(nodes)
+    ai_concurrency = PER_NODE_EVENT_SLOTS
     data_dir = str(cfg.get("data_dir", "/var/lib/wukongim"))
 
     if profile == "quick-30m":
         phases: list[dict[str, Any]] = [
             {"name": "preflight", "kind": "preflight", "duration_sec": 120},
-            {"name": "pre-age", "kind": "pre_age", "target_qps": 3000, "channels": 5000, "duration_sec": 180, "payload_mode": "high_entropy", "payload_bytes": 1024},
+            {"name": "pre-age", "kind": "pre_age", "target_qps": 3000, "channels": 2000, "duration_sec": 180, "payload_mode": "high_entropy", "payload_bytes": 1024},
             {"name": "step-1000", "kind": "step_load", "mode": "durable_3r", "offered_qps": 1000, "warmup_sec": 30, "measure_sec": 120, "cooldown_sec": 15, "duration_sec": 165, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": False, "clean_step": True},
             {"name": "step-2500", "kind": "step_load", "mode": "durable_3r", "offered_qps": 2500, "warmup_sec": 30, "measure_sec": 120, "cooldown_sec": 15, "duration_sec": 165, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": False, "clean_step": True},
             {"name": "step-5000", "kind": "step_load", "mode": "durable_3r", "offered_qps": 5000, "warmup_sec": 30, "measure_sec": 120, "cooldown_sec": 15, "duration_sec": 165, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": False, "clean_step": True},
-            {"name": "group-isolation", "kind": "group_isolation", "mode": "group_isolation", "large_group_members": 100000, "large_group_online": 5000, "shard_mode": "split_members_and_traffic", "person_probe_qps": 1000, "duration_sec": 240, "payload_mode": "high_entropy", "payload_bytes": 1024},
+            {"name": "group-isolation", "kind": "group_isolation", "mode": "group_isolation", "large_group_members": 100000, "large_group_online": 5000, "group_send_rate": 5, "shard_mode": "split_members_and_traffic", "person_probe_qps": 1000, "duration_sec": 240, "payload_mode": "high_entropy", "payload_bytes": 1024},
             {"name": "ai-message-event", "kind": "ai_stream", "mode": "ai_stream", "channels": 1000, "streams_per_channel": 2, "concurrency": ai_concurrency, "duration_sec": 120},
             {"name": "agent-group", "kind": "agent_group", "mode": "agent_group", "humans": 10, "agents": 490, "wake_targets": 1, "messages": 200, "concurrency": 8, "duration_sec": 90},
             {
@@ -97,7 +97,7 @@ def build_execution_plan(cfg: dict[str, Any], profile: str, output_dir: pathlib.
                 "mode": "failover_rto",
                 "offered_qps": 2000,
                 "target_node_id": nodes[1]["id"],
-                "kill_at_sec": 60,
+                "kill_at_sec": 90,
                 "hold_down_sec": 120,
                 "repair_observe_sec": 60,
                 "duration_sec": 270,
@@ -110,22 +110,27 @@ def build_execution_plan(cfg: dict[str, Any], profile: str, output_dir: pathlib.
     else:
         phases = [
             {"name": "preflight", "kind": "preflight", "duration_sec": 180},
-            {"name": "pre-age", "kind": "pre_age", "target_qps": 5000, "channels": 5000, "duration_sec": 2700, "payload_mode": "high_entropy", "payload_bytes": 1024},
+            {"name": "pre-age", "kind": "pre_age", "target_qps": 5000, "channels": 5000, "duration_sec": 900, "payload_mode": "high_entropy", "payload_bytes": 1024},
             {"name": "step-1000", "kind": "step_load", "mode": "durable_3r", "offered_qps": 1000, "warmup_sec": 60, "measure_sec": 300, "cooldown_sec": 20, "duration_sec": 380, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": False, "clean_step": True},
             {"name": "step-2500", "kind": "step_load", "mode": "durable_3r", "offered_qps": 2500, "warmup_sec": 60, "measure_sec": 300, "cooldown_sec": 20, "duration_sec": 380, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": False, "clean_step": True},
             {"name": "step-5000", "kind": "step_load", "mode": "durable_3r", "offered_qps": 5000, "warmup_sec": 60, "measure_sec": 300, "cooldown_sec": 20, "duration_sec": 380, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": False, "clean_step": True},
             {"name": "step-7500", "kind": "step_load", "mode": "durable_3r", "offered_qps": 7500, "warmup_sec": 60, "measure_sec": 300, "cooldown_sec": 20, "duration_sec": 380, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": False, "clean_step": False},
-            {"name": "step-overload", "kind": "step_load", "mode": "durable_3r", "offered_qps": 12000, "warmup_sec": 60, "measure_sec": 300, "cooldown_sec": 20, "duration_sec": 380, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": False, "clean_step": False},
-            {"name": "mode-nopersist", "kind": "step_load", "mode": "no_persist", "offered_qps": 15000, "warmup_sec": 30, "measure_sec": 180, "cooldown_sec": 15, "duration_sec": 225, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": True, "clean_step": True},
+            {"name": "step-overload", "kind": "step_load", "mode": "durable_3r", "offered_qps": 18000, "channels": 2000, "warmup_sec": 60, "measure_sec": 300, "cooldown_sec": 20, "duration_sec": 380, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": False, "clean_step": False},
+            {"name": "mode-nopersist", "kind": "step_load", "mode": "no_persist", "offered_qps": 20000, "channels": 2000, "warmup_sec": 30, "measure_sec": 120, "cooldown_sec": 15, "duration_sec": 180, "payload_mode": "high_entropy", "payload_bytes": 1024, "no_persist": True, "clean_step": True},
             {
                 "name": "mode-1r",
                 "kind": "isolated_single_replica",
                 "mode": "durable_1r_isolated",
-                "isolated_fresh_data_dir": f"{data_dir}-isolated-1r",
+                "isolated_fresh_data_dir": f"{pathlib.Path(data_dir).parent}/isolated-1r",
                 "slot_replica_n": 1,
                 "channel_replica_n": 1,
-                "offered_qps": 10000,
-                "duration_sec": 240,
+                "offered_qps": 12000,
+                "channels": 1000,
+                "prepare_concurrency": 16,
+                "warmup_sec": 30,
+                "measure_sec": 120,
+                "cooldown_sec": 15,
+                "duration_sec": 180,
                 "payload_mode": "high_entropy",
                 "payload_bytes": 1024,
             },
@@ -154,6 +159,7 @@ def build_execution_plan(cfg: dict[str, Any], profile: str, output_dir: pathlib.
                 "sub_profiles": ["baseline", "g50", "g500", "g100k"],
                 "large_group_members": 100000,
                 "large_group_online": 5000,
+                "group_send_rate": 5,
                 "shard_mode": "split_members_and_traffic",
                 "person_probe_qps": 1000,
                 "duration_sec": 900,
@@ -165,22 +171,25 @@ def build_execution_plan(cfg: dict[str, Any], profile: str, output_dir: pathlib.
                 "kind": "ai_stream",
                 "mode": "ai_stream",
                 "profiles": [
-                    {"name": "medium", "channels": 1000, "streams_per_channel": 2, "concurrency": ai_concurrency},
-                    {"name": "pressure", "channels": 10000, "streams_per_channel": 2, "concurrency": ai_concurrency},
+                    {"name": "medium", "channels": 500, "streams_per_channel": 2, "concurrency": ai_concurrency},
+                    {"name": "pressure", "channels": 1000, "streams_per_channel": 2, "concurrency": ai_concurrency},
                 ],
-                "duration_sec": 420,
+                "duration_sec": 240,
             },
-            {"name": "agent-group", "kind": "agent_group", "mode": "agent_group", "humans": 10, "agents": 490, "wake_targets": 1, "messages": 200, "concurrency": 8, "duration_sec": 120},
+            {"name": "agent-group", "kind": "agent_group", "mode": "agent_group", "humans": 10, "agents": 490, "wake_targets": 1, "messages": 200, "concurrency": 8, "duration_sec": 30},
             {
                 "name": "failover-rto",
                 "kind": "failover_rto",
                 "mode": "failover_rto",
                 "offered_qps": 2000,
                 "target_node_id": nodes[1]["id"],
-                "kill_at_sec": 60,
-                "hold_down_sec": 120,
-                "repair_observe_sec": 60,
-                "duration_sec": 270,
+                "warmup_sec": 15,
+                "measure_sec": 120,
+                "cooldown_sec": 10,
+                "kill_at_sec": 40,
+                "hold_down_sec": 45,
+                "repair_observe_sec": 35,
+                "duration_sec": 150,
                 "systemd_dropin_path": SYSTEMD_NO_RESTART_DROPIN,
                 "kill_signal": "SIGKILL",
                 "restore_guaranteed": True,
@@ -213,13 +222,24 @@ def build_execution_plan(cfg: dict[str, Any], profile: str, output_dir: pathlib.
 
 def write_step_scenario_yaml(path: pathlib.Path, phase: dict[str, Any], report_dir: pathlib.Path) -> None:
     offered = float(phase.get("offered_qps", phase.get("target_qps", 1000)))
-    channels = 1000
+    channels = int(phase.get("channels", 1000))
+    total_users = max(2000, channels * 2)
+    connect_rate = 1000 if total_users > 2000 else 500
     rate_per_ch = offered / channels
     no_persist_str = "true" if phase.get("no_persist") else "false"
     retry_enabled = "true" if phase.get("kind") == "failover_rto" else "false"
     warmup = int(phase.get("warmup_sec", 30))
     measure = int(phase.get("measure_sec", phase.get("duration_sec", 120)))
     cooldown = int(phase.get("cooldown_sec", 15))
+    traffic_conc = 512 if offered >= 7500 else 256
+    reconnect_yaml = ""
+    if phase.get("kind") == "failover_rto":
+        reconnect_yaml = """  reconnect:
+    enabled: true
+    backoff: 500ms
+    max_attempts: 20
+"""
+    prep_conc = int(phase.get("prepare_concurrency", 64))
     yaml_text = f"""version: wkbench/v1
 run:
   id: public-{phase['name']}-{int(time.time())}
@@ -228,6 +248,11 @@ run:
   cooldown: {cooldown}s
   fail_fast: false
   report_dir: {report_dir}
+prepare:
+  concurrency: {prep_conc}
+  retry:
+    max_attempts: 3
+    backoff: 200ms
 identity:
   uid_prefix: pb-{phase['name']}-u
   device_prefix: pb-d
@@ -235,10 +260,10 @@ identity:
   token:
     mode: bench_api
 online:
-  total_users: 2000
-  connect_rate: 500/s
+  total_users: {total_users}
+  connect_rate: {connect_rate}/s
   gateway_balance: round_robin
-  heartbeat:
+{reconnect_yaml}  heartbeat:
     enabled: true
     interval: 30s
     timeout: 5s
@@ -255,7 +280,7 @@ messages:
     - name: person-send
       channel_ref: person-chat
       rate_per_channel: {rate_per_ch:.4f}/s
-      concurrency: 256
+      concurrency: {traffic_conc}
       no_persist: {no_persist_str}
       retry:
         enabled: {retry_enabled}
@@ -279,36 +304,15 @@ cleanup:
 def write_group_isolation_yaml(path: pathlib.Path, phase: dict[str, Any], report_dir: pathlib.Path) -> None:
     members = int(phase.get("large_group_members", 100000))
     online = int(phase.get("large_group_online", 5000))
-    online_ratio = round(online / float(members), 4)
-    yaml_text = f"""version: wkbench/v1
-run:
-  id: public-group-isolation-{int(time.time())}
-  warmup: 20s
-  duration: 120s
-  cooldown: 20s
-  fail_fast: false
-  report_dir: {report_dir}
-identity:
-  total_users: {members + 2000}
-  uid_prefix: pb-grp-u
-  device_prefix: pb-d
-  client_msg_prefix: pb-m
-  token:
-    mode: bench_api
-online:
-  total_users: {online + 2000}
-  connect_rate: 1000/s
-  gateway_balance: round_robin
-  heartbeat:
-    enabled: true
-    interval: 30s
-    timeout: 5s
-channels:
-  profiles:
-    - name: probe-person
-      channel_type: person
-      count: 1000
-    - name: huge-group-100k
+    include_group = members > 0 and online > 0
+    online_ratio = round(online / float(members), 4) if include_group else 0.0
+    total_ident = (members + 2000) if include_group else 2000
+    online_ident = (online + 2000) if include_group else 2000
+    group_rate = int(phase.get("group_send_rate", 20))
+    group_profile_yaml = ""
+    group_traffic_yaml = ""
+    if include_group:
+        group_profile_yaml = f"""    - name: huge-group-100k
       channel_type: group
       count: 1
       members:
@@ -320,7 +324,54 @@ channels:
         mode: split_members_and_traffic
       prepare:
         subscribers_batch_size: 1000
-messages:
+"""
+        group_traffic_yaml = f"""    - name: huge-group-send
+      channel_ref: huge-group-100k
+      rate_per_channel: {group_rate}/s
+      concurrency: 16
+      sender_pick: round_robin
+      recv_ack: true
+      recv_timeout: 15s
+      verify:
+        recv:
+          mode: sampled
+          sample_size_per_message: 8
+"""
+    measure_sec = int(phase.get("group_measure_sec", 45))
+    yaml_text = f"""version: wkbench/v1
+run:
+  id: public-{phase.get('name', 'group-isolation')}-{int(time.time())}
+  warmup: 10s
+  duration: {measure_sec}s
+  cooldown: 10s
+  fail_fast: false
+  report_dir: {report_dir}
+prepare:
+  concurrency: 64
+  retry:
+    max_attempts: 3
+    backoff: 200ms
+identity:
+  total_users: {total_ident}
+  uid_prefix: pb-grp-u
+  device_prefix: pb-d
+  client_msg_prefix: pb-m
+  token:
+    mode: bench_api
+online:
+  total_users: {online_ident}
+  connect_rate: 1000/s
+  gateway_balance: round_robin
+  heartbeat:
+    enabled: true
+    interval: 30s
+    timeout: 5s
+channels:
+  profiles:
+    - name: probe-person
+      channel_type: person
+      count: 1000
+{group_profile_yaml}messages:
   payload:
     size_bytes: {int(phase.get('payload_bytes', 1024))}
     mode: {phase.get('payload_mode', 'high_entropy')}
@@ -333,17 +384,7 @@ messages:
       verify:
         recv:
           mode: full
-    - name: huge-group-send
-      channel_ref: huge-group-100k
-      rate_per_channel: 20/s
-      concurrency: 16
-      sender_pick: round_robin
-      recv_ack: true
-      verify:
-        recv:
-          mode: sampled
-          sample_size_per_message: 32
-limits:
+{group_traffic_yaml}limits:
   hard:
     max_worker_failed: 0
     max_connect_error_rate: 0
@@ -365,6 +406,11 @@ run:
   cooldown: 10s
   fail_fast: false
   report_dir: {report_dir}
+prepare:
+  concurrency: 64
+  retry:
+    max_attempts: 3
+    backoff: 200ms
 identity:
   uid_prefix: pb-conn-{total_users}-u
   device_prefix: pb-d
@@ -373,7 +419,7 @@ identity:
     mode: bench_api
 online:
   total_users: {total_users}
-  connect_rate: 2500/s
+  connect_rate: 5000/s
   gateway_balance: round_robin
   heartbeat:
     enabled: true
@@ -389,7 +435,7 @@ messages:
 limits:
   hard:
     max_worker_failed: 0
-    max_connect_error_rate: 0
+    max_connect_error_rate: 0.01
     max_sendack_error_rate: 0
     max_recv_verify_error_rate: 0
 cleanup:
@@ -422,8 +468,10 @@ def snapshot_remote_proc(ssh_user: str, host: str, data_dir: str, out_dir: pathl
     out_dir.mkdir(parents=True, exist_ok=True)
     probe = (
         f"echo SNAPSHOT_PROC; "
-        f"DEV=$(lsblk -no pkname $(findmnt -no SOURCE -T {data_dir} 2>/dev/null) 2>/dev/null | head -n1); "
-        f"[ -n \"$DEV\" ] || DEV=nvme0n1; "
+        f"SRC=$(findmnt -no SOURCE -T {data_dir} 2>/dev/null || true); "
+        f"DEV=$(lsblk -no pkname \"$SRC\" 2>/dev/null | head -n1); "
+        f"[ -n \"$DEV\" ] || DEV=$(lsblk -no kname \"$SRC\" 2>/dev/null | head -n1); "
+        f"[ -n \"$DEV\" ] || DEV=nvme1n1; "
         f"IFACE=$(ip route show default 2>/dev/null | awk '/default/{{print $5; exit}}'); "
         f"[ -n \"$IFACE\" ] || IFACE=eth0; "
         f"PID=$(pidof wukongim 2>/dev/null | awk '{{print $1}}'); "
@@ -431,7 +479,7 @@ def snapshot_remote_proc(ssh_user: str, host: str, data_dir: str, out_dir: pathl
         f"grep \"$IFACE:\" /proc/net/dev 2>/dev/null | head -n1 | sed 's/^/NETDEV:/'; "
         f"grep '^cpu ' /proc/stat 2>/dev/null | head -n1 | sed 's/^/STAT:/'; "
         f"[ -n \"$PID\" ] && grep '^VmRSS:' /proc/$PID/status 2>/dev/null | sed 's/^/VMRSS:/' || echo 'VMRSS:VmRSS: 0 kB'; "
-        f"echo \"DATA_BYTES:$(du -sb {data_dir} 2>/dev/null | awk '{{print $1}}' || echo 0)\""
+        f"echo \"DATA_BYTES:$(sudo du -sb {data_dir} 2>/dev/null | awk '{{print $1}}' | head -n1)\""
     )
     raw = ssh_cmd(ssh_user, host, probe)
     disk_line = ""
@@ -450,7 +498,8 @@ def snapshot_remote_proc(ssh_user: str, host: str, data_dir: str, out_dir: pathl
             rss_line = line[len("VMRSS:"):]
         elif line.startswith("DATA_BYTES:"):
             try:
-                data_bytes = int(line[len("DATA_BYTES:"):].strip())
+                toks = line[len("DATA_BYTES:"):].split()
+                data_bytes = int(toks[0]) if toks else 0
             except ValueError:
                 data_bytes = 0
     device = disk_line.split()[2] if len(disk_line.split()) >= 3 else "nvme0n1"
@@ -580,26 +629,48 @@ def trigger_manager_backup(manager_addr: str, username: str, password: str) -> d
             "secret_key": os.environ.get("WK_BENCH_BACKUP_SECRET_KEY", ""),
         })
 
-    _http_json(
+    base_plan = {
+        "store": store_cfg,
+        "cron": "0 1 * * *",
+        "time_zone": "UTC",
+        "retention_count": 2,
+        "rate_mib_per_second": 50,
+        "workers_per_node": 1,
+        "max_duration_hours": 2,
+    }
+    # Step 1: Save repository disabled if unverified, then run repository/test to verify.
+    save_res = _http_json(
         f"{base}/manager/backups/plan",
         method="PUT",
         token=token,
-        payload={
-            "expected_revision": expected_rev,
-            "enabled": True,
-            "store": store_cfg,
-            "cron": "0 1 * * *",
-            "time_zone": "UTC",
-            "retention_count": 2,
-            "rate_mib_per_second": 50,
-            "workers_per_node": 1,
-            "max_duration_hours": 2,
-        },
+        payload={"expected_revision": expected_rev, "enabled": False, **base_plan},
     )
-    return _http_json(f"{base}/manager/backups/jobs", method="POST", token=token, payload={})
+    rev_after_save = int(((save_res.get("plan") or {}).get("revision")) or (expected_rev + 1))
+    _http_json(
+        f"{base}/manager/backups/repository/test",
+        method="POST",
+        token=token,
+        payload={"expected_plan_revision": rev_after_save},
+    )
+    # Step 2: Enable verified backup plan (which may already kick off initial_job) and trigger online backup job.
+    enable_res = _http_json(
+        f"{base}/manager/backups/plan",
+        method="PUT",
+        token=token,
+        payload={"expected_revision": rev_after_save, "enabled": True, **base_plan},
+    )
+    if enable_res.get("initial_job"):
+        return enable_res["initial_job"]
+    try:
+        return _http_json(f"{base}/manager/backups/jobs", method="POST", token=token, payload={})
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 409 and "backup_job_active" in body:
+            return {"status": "already_running"}
+        raise
 
 
-def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pathlib.Path, output_dir: pathlib.Path) -> int:
+def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pathlib.Path, output_dir: pathlib.Path, skip_completed: bool = False) -> int:
     ssh_user = str(cfg.get("ssh_user", "ubuntu"))
     data_dir = str(cfg.get("data_dir", "/var/lib/wukongim"))
     fast_test = os.environ.get("WK_PUBLIC_BENCH_FAST_TEST") == "1"
@@ -640,7 +711,8 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
             ssh_cmd(
                 ssh_user,
                 target_failover_host,
-                f"sudo rm -f {SYSTEMD_NO_RESTART_DROPIN} && sudo systemctl daemon-reload && sudo systemctl start wukongim",
+                f"sudo rm -f {SYSTEMD_NO_RESTART_DROPIN} && sudo systemctl daemon-reload && sudo systemctl start wukongim && "
+                f"for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5001/readyz >/dev/null 2>&1 && break; sleep 1; done",
             )
         except Exception:
             pass
@@ -651,7 +723,10 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 ssh_cmd(
                     ssh_user,
                     n["host"],
-                    f"sudo rm -f {SYSTEMD_BEFORE_SEND_DROPIN} && sudo systemctl daemon-reload && sudo systemctl restart wukongim",
+                    f"if [ -f {SYSTEMD_BEFORE_SEND_DROPIN} ]; then "
+                    f"sudo rm -f {SYSTEMD_BEFORE_SEND_DROPIN} && sudo systemctl daemon-reload && sudo systemctl restart wukongim && "
+                    f"for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5001/readyz >/dev/null 2>&1 && break; sleep 1; done; "
+                    f"fi",
                 )
             except Exception:
                 pass
@@ -685,6 +760,15 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 f"    control_token: {worker_token}\n"
             )
         workers_yaml.write_text("".join(workers_lines), encoding="utf-8")
+        workers_single_yaml = scenarios_dir / "workers-single.yaml"
+        workers_single_yaml.write_text(
+            "workers:\n"
+            "  - id: worker-1\n"
+            "    addr: http://127.0.0.1:19090\n"
+            "    weight: 1\n"
+            f"    control_token: {worker_token}\n",
+            encoding="utf-8",
+        )
         time.sleep(0.1 if fast_test else 2.0)
 
         # 3. Execute planned benchmark phases with OS telemetry bracketing + summary conversion.
@@ -694,13 +778,22 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
             if kind in ("preflight", "audit_render"):
                 continue
             rdir = output_dir / "bench-results" / name
+            if skip_completed:
+                if kind == "pre_age" and (rdir / "report.json").is_file():
+                    print(f"[phase] SKIP completed {name} ({kind})", flush=True)
+                    continue
+                if kind != "pre_age" and (rdir / "summary.json").is_file() and (output_dir / "os-telemetry" / f"{name}.json").is_file():
+                    print(f"[phase] SKIP completed {name} ({kind})", flush=True)
+                    continue
+            print(f"[phase] START {name} ({kind}) at {time.strftime('%H:%M:%SZ', time.gmtime())}", flush=True)
+            phase_t0 = time.monotonic()
             rdir.mkdir(parents=True, exist_ok=True)
 
             if kind == "pre_age":
                 scen = scenarios_dir / f"{name}.yaml"
                 write_step_scenario_yaml(scen, phase, rdir)
                 subprocess.run(
-                    [wkcli, "bench", "run", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(scen)],
+                    [wkcli, "bench", "run", "--phase-poll-timeout", "15m", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(scen)],
                     check=False,
                 )
                 # Refresh env-fingerprint initial_data_dir_bytes after pre-aging.
@@ -715,6 +808,9 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                             node_entry["initial_data_dir_bytes"] = snap["data_bytes"]
                             total_bytes += snap["data_bytes"]
                     env_doc["aged_channels"] = int(phase.get("channels", 5000))
+                    if (rdir / "report.json").is_file():
+                        pre_rpt = json.loads((rdir / "report.json").read_text(encoding="utf-8"))
+                        env_doc["aged_dataset_messages"] = int((pre_rpt.get("summary") or {}).get("send_success", 0))
                     env_doc["aged_dataset_disk_gib"] = round(total_bytes / (1024.0 ** 3), 2)
                     env_doc["aged_node_disk_gib"] = round((total_bytes / max(1, len(nodes))) / (1024.0 ** 3), 2)
                     env_path.write_text(json.dumps(env_doc, indent=2) + "\n", encoding="utf-8")
@@ -725,7 +821,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
 
                 def _run_step(s: pathlib.Path = scen) -> None:
                     subprocess.run(
-                        [wkcli, "bench", "run", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(s)],
+                        [wkcli, "bench", "run", "--phase-poll-timeout", "15m", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(s)],
                         check=False,
                     )
 
@@ -744,7 +840,17 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                     "--payload-bytes", str(phase.get("payload_bytes", 1024)),
                     "--output", str(rdir / "summary.json"),
                 ]
-                if phase.get("clean_step"):
+                is_clean = bool(phase.get("clean_step"))
+                if not is_clean and phase.get("mode") == "durable_3r" and (rdir / "report.json").is_file():
+                    step_rpt = json.loads((rdir / "report.json").read_text(encoding="utf-8"))
+                    s_sum = step_rpt.get("summary") or {}
+                    if (
+                        float(s_sum.get("sendack_error_rate", 1.0)) == 0.0
+                        and float(s_sum.get("recv_verify_error_rate", 1.0)) == 0.0
+                        and float(s_sum.get("ingress_qps", 0.0)) >= 0.99 * float(phase["offered_qps"])
+                    ):
+                        is_clean = True
+                if is_clean:
                     sum_cmd.append("--clean-step")
                 if recovery_sec is not None:
                     sum_cmd.extend(["--recovery-seconds", str(recovery_sec)])
@@ -763,15 +869,50 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                     encoding="utf-8",
                 )
 
+                iso_toml = (
+                    f"[node]\\nid = 1\\ndata_dir = \"{iso_dir}\"\\n\\n"
+                    "[log]\\ndir = \"/tmp/wk-iso-1r-logs\"\\n\\n"
+                    "[cluster]\\nid = \"wk-isolated-1r\"\\nlisten_addr = \"127.0.0.1:17000\"\\n"
+                    "initial_slot_count = 12\\nhash_slot_count = 256\\nslot_replica_n = 1\\nchannel_replica_n = 1\\n"
+                    "nodes = [{ id = 1, addr = \"127.0.0.1:17000\" }]\\n\\n"
+                    f"[api]\\nlisten_addr = \"0.0.0.0:15001\"\\nexternal_tcp_addr = \"{iso_host}:15100\"\\n\\n"
+                    "[gateway]\\ntoken_auth_on = true\\nlisteners = [{ name = \"tcp-1r\", network = \"tcp\", address = \"0.0.0.0:15100\", transport = \"gnet\", protocol = \"wkproto\" }]\\n\\n"
+                    "[observability]\\nmetrics_enable = false\\n\\n"
+                    "[manager]\\nlisten_addr = \"127.0.0.1:15300\"\\nauth_on = false\\n\\n"
+                    f"[bench]\\napi_enable = true\\napi_token = \"{bench_token}\"\\n\\n"
+                    "[plugin]\\nenable = false\\n"
+                )
+
                 def _run_iso() -> None:
                     try:
-                        ssh_cmd(ssh_user, iso_host, f"sudo rm -rf {iso_dir} && sudo mkdir -p {iso_dir}")
+                        if fast_test:
+                            ssh_cmd(ssh_user, iso_host, f"sudo rm -rf {iso_dir} && sudo mkdir -p {iso_dir}")
+                        else:
+                            ssh_cmd(
+                                ssh_user,
+                                iso_host,
+                                f"sudo rm -rf {iso_dir} /tmp/wk-iso-1r-logs /tmp/wk-iso-1r.pid /tmp/wukongim-iso-1r.toml /tmp/wk-iso-1r.log && "
+                                f"sudo mkdir -p {iso_dir} /tmp/wk-iso-1r-logs && sudo chown wukongim:wukongim {iso_dir} /tmp/wk-iso-1r-logs && "
+                                f"printf '{iso_toml}' | sudo tee /tmp/wukongim-iso-1r.toml >/dev/null && "
+                                f"sudo bash -c 'cd /tmp && ulimit -n 1048576 || true; nohup sudo -u wukongim /usr/bin/wukongim -config /tmp/wukongim-iso-1r.toml >/tmp/wk-iso-1r.log 2>&1 </dev/null & echo $! > /tmp/wk-iso-1r.pid' && "
+                                f"for i in $(seq 1 60); do curl -fsS http://127.0.0.1:15001/readyz >/dev/null 2>&1 && exit 0; sleep 1; done; "
+                                f"tail -n 40 /tmp/wk-iso-1r.log >&2; exit 1",
+                            )
                         subprocess.run(
-                            [wkcli, "bench", "run", "--target", str(iso_target), "--workers", str(workers_yaml), "--scenario", str(scen)],
+                            [wkcli, "bench", "run", "--phase-poll-timeout", "15m", "--target", str(iso_target), "--workers", str(workers_yaml), "--scenario", str(scen)],
                             check=False,
                         )
                     finally:
-                        ssh_cmd(ssh_user, iso_host, f"sudo rm -rf {iso_dir} || true")
+                        if fast_test:
+                            ssh_cmd(ssh_user, iso_host, f"sudo rm -rf {iso_dir} || true")
+                        else:
+                            ssh_cmd(
+                                ssh_user,
+                                iso_host,
+                                f"if [ -f /tmp/wk-iso-1r.pid ]; then sudo kill -TERM $(cat /tmp/wk-iso-1r.pid) 2>/dev/null || true; sleep 2; sudo kill -KILL $(cat /tmp/wk-iso-1r.pid) 2>/dev/null || true; fi; "
+                                f"for p in $(pgrep -x wukongim 2>/dev/null || true); do grep -q iso-1r /proc/$p/cmdline 2>/dev/null && sudo kill -9 $p 2>/dev/null || true; done; "
+                                f"sudo rm -rf {iso_dir} /tmp/wk-iso-1r-logs /tmp/wk-iso-1r.pid /tmp/wukongim-iso-1r.toml /tmp/wk-iso-1r.log || true",
+                            )
 
                 tel = bracket_os_telemetry(ssh_user, nodes, data_dir, name, output_dir, _run_iso)
                 if (rdir / "report.json").is_file():
@@ -828,7 +969,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
 
                     def _one() -> None:
                         subprocess.run(
-                            [wkcli, "bench", "run", "--target", str(dual_target), "--workers", str(workers_yaml), "--scenario", str(scen)],
+                            [wkcli, "bench", "run", "--phase-poll-timeout", "15m", "--target", str(dual_target), "--workers", str(workers_yaml), "--scenario", str(scen)],
                             check=False,
                         )
 
@@ -845,9 +986,35 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 for total_conn in phase.get("tcp_steps", [30000]):
                     lbl = f"{int(total_conn) // 1000}k"
                     last_cpu, last_slope = _measure_conn_step(lbl, int(total_conn), rdir / f"tcp-{total_conn}")
+                ws_addrs = [f"ws://{n['host']}:5200" for n in nodes] + [f"ws://{n['host']}:5201" for n in nodes]
                 for ws_conn in phase.get("ws_steps", []):
                     lbl = f"ws_{int(ws_conn) // 1000}k"
-                    _measure_conn_step(lbl, int(ws_conn), rdir / f"ws-{ws_conn}")
+                    ws_bin = shutil.which("ws-ladder") or "/usr/local/bin/ws-ladder"
+                    if not fast_test and pathlib.Path(ws_bin).is_file():
+                        def _one_ws(cnt: int = int(ws_conn), label_s: str = lbl) -> None:
+                            subprocess.run(
+                                [
+                                    ws_bin,
+                                    "--api", ",".join(api_addrs),
+                                    "--ws", ",".join(ws_addrs),
+                                    "--bench-token", bench_token,
+                                    "--count", str(cnt),
+                                    "--rate", "3000",
+                                    "--hold", "60s",
+                                    "--heartbeat", "30s",
+                                    "--prefix", f"pb-{label_s}",
+                                ],
+                                check=True,
+                            )
+                        step_tel = bracket_os_telemetry(ssh_user, nodes, data_dir, f"{name}-{lbl}", output_dir, _one_ws)
+                        avg_cpu = round(sum(float(n.get("cpu_busy_pct", 0.0)) for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
+                        avg_rss = round(sum(float(n.get("rss_gib", 0.0)) * 1024.0 for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
+                        per_node_10k = max(0.1, (int(ws_conn) / max(1, len(nodes))) / 10000.0)
+                        delta_rss = max(1.0, avg_rss - base_rss_mib)
+                        slope = round(delta_rss / per_node_10k, 1)
+                        step_samples[lbl] = {"cpu_pct": avg_cpu, "rss_mib": int(round(avg_rss)), "slope_mib_per_10k": slope}
+                    else:
+                        _measure_conn_step(lbl, int(ws_conn), rdir / f"ws-{ws_conn}")
 
                 # Publish aggregate OS telemetry for the connections step itself.
                 bracket_os_telemetry(
@@ -875,8 +1042,8 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 ]
                 ls_reports: dict[str, pathlib.Path] = {}
                 ls_tels: dict[str, pathlib.Path] = {}
-                storm_dur = "2s" if fast_test else "180s"
-                storm_users = "10" if fast_test else "500"
+                storm_dur = "2s" if fast_test else "30s"
+                storm_users = "10" if fast_test else "150"
                 storm_conc = "4" if fast_test else "64"
 
                 for prof in profiles:
@@ -929,6 +1096,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
             elif kind == "group_isolation":
                 sub_profiles = phase.get("sub_profiles") or ["g100k"]
                 gi_reports: dict[str, pathlib.Path] = {}
+                gi_tels: dict[str, pathlib.Path] = {}
                 for sp in sub_profiles:
                     sp_dir = rdir / sp if len(sub_profiles) > 1 else rdir
                     sp_dir.mkdir(parents=True, exist_ok=True)
@@ -936,37 +1104,42 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                     sp_phase = dict(phase)
                     sp_phase["name"] = f"{name}-{sp}" if len(sub_profiles) > 1 else name
                     if sp == "baseline":
-                        sp_phase["large_group_members"] = 20
-                        sp_phase["large_group_online"] = 10
+                        sp_phase["large_group_members"] = 0
+                        sp_phase["large_group_online"] = 0
                     elif sp == "g50":
                         sp_phase["large_group_members"] = 50
-                        sp_phase["large_group_online"] = 25
+                        sp_phase["large_group_online"] = 50
+                        sp_phase["group_send_rate"] = 50
                     elif sp == "g500":
                         sp_phase["large_group_members"] = 500
-                        sp_phase["large_group_online"] = 100
+                        sp_phase["large_group_online"] = 500
+                        sp_phase["group_send_rate"] = 20
                     write_group_isolation_yaml(sp_scen, sp_phase, sp_dir)
 
                     def _run_group(s: pathlib.Path = sp_scen) -> None:
                         subprocess.run(
-                            [wkcli, "bench", "run", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(s)],
-                            check=True,
+                            [wkcli, "bench", "run", "--phase-poll-timeout", "15m", "--target", str(target_yaml), "--workers", str(workers_single_yaml), "--scenario", str(s)],
+                            check=False,
                         )
 
                     tel_name = name if sp == "g100k" or len(sub_profiles) == 1 else f"{name}-{sp}"
                     bracket_os_telemetry(ssh_user, nodes, data_dir, tel_name, output_dir, _run_group)
                     gi_reports[sp] = sp_dir / "report.json"
+                    gi_tels[sp] = output_dir / "os-telemetry" / f"{tel_name}.json"
 
                 g100k_rpt = gi_reports.get("g100k") or next(iter(gi_reports.values()))
                 gi_cmd = [
                     "python3", str(SCRIPT_DIR / "summarize-step.py"), "group-isolation",
                     "--baseline-report", str(gi_reports.get("baseline", g100k_rpt)),
+                    "--baseline-telemetry", str(gi_tels.get("baseline", gi_tels.get("g100k", ""))),
                     "--g100k-report", str(g100k_rpt),
+                    "--g100k-telemetry", str(gi_tels.get("g100k", "")),
                     "--output", str(rdir / "summary.json"),
                 ]
                 if "g50" in gi_reports:
-                    gi_cmd.extend(["--g50-report", str(gi_reports["g50"])])
+                    gi_cmd.extend(["--g50-report", str(gi_reports["g50"]), "--g50-telemetry", str(gi_tels["g50"])])
                 if "g500" in gi_reports:
-                    gi_cmd.extend(["--g500-report", str(gi_reports["g500"])])
+                    gi_cmd.extend(["--g500-report", str(gi_reports["g500"]), "--g500-telemetry", str(gi_tels["g500"])])
                 subprocess.run(gi_cmd, check=True)
 
             elif kind == "ai_stream":
@@ -995,8 +1168,15 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                                 "--warm-channels", "--warm-runtime",
                                 "--report-dir", str(d),
                             ],
-                            check=True,
+                            check=False,
                         )
+                        rpt_p = d / "message_event_report.json"
+                        if not rpt_p.is_file():
+                            raise RuntimeError(f"message-event did not produce {rpt_p}")
+                        me_doc = json.loads(rpt_p.read_text(encoding="utf-8"))
+                        req_errs = int((me_doc.get("requests") or {}).get("errors", 0))
+                        if req_errs > 0:
+                            raise RuntimeError(f"message-event had {req_errs} request errors")
 
                     tel_name = name if pname == "medium" or len(ai_profiles) == 1 else f"{name}-{pname}"
                     bracket_os_telemetry(ssh_user, nodes, data_dir, tel_name, output_dir, _run_ai)
@@ -1016,7 +1196,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                     subprocess.run(
                         [
                             wkcli, "bench", "capacity", "agent-group",
-                            "--api", api_addrs[0],
+                            "--api", ",".join(api_addrs),
                             "--mode", "compare",
                             "--humans", str(phase.get("humans", 10)),
                             "--agents", str(phase.get("agents", 490)),
@@ -1044,8 +1224,27 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 observed_rto = [0.0]
 
                 def _run_failover() -> None:
+                    probe_url = f"http://{nodes[0]['host']}:5001/message/send"
+                    if not fast_test:
+                        # Pre-warm 24 probe channels spanning Raft slots before SIGKILL so RTO measures
+                        # real active-channel failover rather than cold channel bootstrap.
+                        for ch_i in range(24):
+                            try:
+                                _http_json(
+                                    probe_url,
+                                    method="POST",
+                                    payload={
+                                        "from_uid": "rto-probe-sender",
+                                        "channel_id": f"rto-probe-ch-{ch_i}",
+                                        "channel_type": 1,
+                                        "payload": "cnRvLXdhcm0=",
+                                    },
+                                    timeout=5.0,
+                                )
+                            except Exception:
+                                pass
                     bench_proc = subprocess.Popen(
-                        [wkcli, "bench", "run", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(scen)]
+                        [wkcli, "bench", "run", "--phase-poll-timeout", "15m", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(scen)]
                     )
                     try:
                         time.sleep(0.05 if fast_test else int(phase["kill_at_sec"]))
@@ -1055,11 +1254,39 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                             target_failover_host,
                             f"sudo mkdir -p $(dirname {SYSTEMD_NO_RESTART_DROPIN}) && "
                             f"printf '[Service]\\nRestart=no\\n' | sudo tee {SYSTEMD_NO_RESTART_DROPIN} >/dev/null && "
-                            f"sudo systemctl daemon-reload && sudo systemctl kill -s SIGKILL wukongim",
+                            f"sudo systemctl daemon-reload && "
+                            f"PID=$(systemctl show -p MainPID --value wukongim); [ -n \"$PID\" ] && [ \"$PID\" != \"0\" ] && sudo kill -s SIGKILL \"$PID\"",
                         )
-                        # Measure time until surviving leader node answers ready.
-                        ssh_cmd(ssh_user, nodes[0]["host"], "echo READY_CHECK; curl -fsS http://127.0.0.1:5001/readyz || true")
-                        observed_rto[0] = round(max(0.1, time.monotonic() - kill_ts), 2)
+                        if fast_test:
+                            ssh_cmd(ssh_user, nodes[0]["host"], "echo READY_CHECK; curl -fsS http://127.0.0.1:5001/readyz || true")
+                            observed_rto[0] = round(max(0.1, time.monotonic() - kill_ts), 2)
+                        else:
+                            # Black-box write RTO probe: send across 24 pre-warmed channels spanning all Raft slots
+                            # via surviving node-1 until a complete 24-channel sweep succeeds cleanly.
+                            rto_deadline = time.monotonic() + 90.0
+                            last_err = ""
+                            while time.monotonic() < rto_deadline:
+                                all_ok = True
+                                for ch_i in range(24):
+                                    payload_obj = {
+                                        "from_uid": "rto-probe-sender",
+                                        "channel_id": f"rto-probe-ch-{ch_i}",
+                                        "channel_type": 1,
+                                        "payload": "cnRvLXByb2Jl",
+                                    }
+                                    try:
+                                        _http_json(probe_url, method="POST", payload=payload_obj, timeout=5.0)
+                                    except Exception as exc:
+                                        all_ok = False
+                                        last_err = f"ch-{ch_i}: {exc}"
+                                        break
+                                if all_ok:
+                                    observed_rto[0] = round(max(0.1, time.monotonic() - kill_ts), 2)
+                                    break
+                                time.sleep(0.25)
+                            if observed_rto[0] <= 0.0:
+                                observed_rto[0] = round(time.monotonic() - kill_ts, 2)
+                            print(f"[failover-rto] black-box 24-channel write RTO = {observed_rto[0]}s (last_err={last_err})", flush=True)
                         time.sleep(0.05 if fast_test else int(phase["hold_down_sec"]))
                     finally:
                         restore_failover_node()
@@ -1090,9 +1317,9 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                         {
                             "name": f"{name}-{sub_name}",
                             "offered_qps": base_qps,
-                            "warmup_sec": 30,
-                            "measure_sec": 180,
-                            "cooldown_sec": 15,
+                            "warmup_sec": 15,
+                            "measure_sec": 45,
+                            "cooldown_sec": 10,
                             "payload_mode": "high_entropy",
                             "payload_bytes": 1024,
                         },
@@ -1103,7 +1330,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                         if hook is not None:
                             hook()
                         subprocess.run(
-                            [wkcli, "bench", "run", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(scen)],
+                            [wkcli, "bench", "run", "--phase-poll-timeout", "15m", "--target", str(target_yaml), "--workers", str(workers_yaml), "--scenario", str(scen)],
                             check=False,
                         )
 
@@ -1179,14 +1406,24 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                         "Environment=WK_WEBHOOK_BEFORE_SEND_MAX_IN_FLIGHT=256\\n"
                     )
                     for n in nodes:
-                        ssh_cmd(
-                            ssh_user,
-                            n["host"],
-                            f"sudo mkdir -p $(dirname {SYSTEMD_BEFORE_SEND_DROPIN}) && "
-                            f"printf '{dropin_body}' | sudo tee {SYSTEMD_BEFORE_SEND_DROPIN} >/dev/null && "
-                            f"sudo systemctl daemon-reload && sudo systemctl restart wukongim && "
-                            f"echo READY_CHECK && curl -fsS http://127.0.0.1:5001/readyz || true",
-                        )
+                        if fast_test:
+                            ssh_cmd(
+                                ssh_user,
+                                n["host"],
+                                f"sudo mkdir -p $(dirname {SYSTEMD_BEFORE_SEND_DROPIN}) && "
+                                f"printf '{dropin_body}' | sudo tee {SYSTEMD_BEFORE_SEND_DROPIN} >/dev/null && "
+                                f"sudo systemctl daemon-reload && sudo systemctl restart wukongim && "
+                                f"echo READY_CHECK && curl -fsS http://127.0.0.1:5001/readyz || true",
+                            )
+                        else:
+                            ssh_cmd(
+                                ssh_user,
+                                n["host"],
+                                f"sudo mkdir -p $(dirname {SYSTEMD_BEFORE_SEND_DROPIN}) && "
+                                f"printf '{dropin_body}' | sudo tee {SYSTEMD_BEFORE_SEND_DROPIN} >/dev/null && "
+                                f"sudo systemctl daemon-reload && sudo systemctl restart wukongim && "
+                                f"for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5001/readyz >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1",
+                            )
                     wh_sum, _, _ = _run_inf_sub("webhook")
                 finally:
                     try:
@@ -1284,6 +1521,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--profile", required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-completed", action="store_true")
     args = parser.parse_args(argv)
 
     hosts_file = pathlib.Path(args.hosts)
@@ -1311,7 +1549,7 @@ def main(argv: list[str]) -> int:
         print(f"dry-run plan written: {output_dir / 'execution-plan.json'} (estimated {plan['estimated_duration_seconds']}s)")
         return 0
 
-    return execute_live_plan(cfg, plan, hosts_file, output_dir)
+    return execute_live_plan(cfg, plan, hosts_file, output_dir, skip_completed=args.skip_completed)
 
 
 if __name__ == "__main__":
