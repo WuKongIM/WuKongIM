@@ -46,7 +46,7 @@ It does not execute benchmarks, manage workers, or depend on server runtimes.
 - Generic retry is opt-in and fixed to an initial attempt plus 100 ms, 500 ms,
   and 2 s retries; scenarios cannot tune the policy while resembling a
   reviewed baseline.
-- `Messages.Payload.Mode` accepts empty, `"deterministic"`, or incompressible
+- `Messages.Payload.Mode` accepts empty, legacy `"fixed"`, `"deterministic"`, or incompressible
   `"high_entropy"`; `TrafficConfig.NoPersist` omits false from JSON so legacy
   persistent scenario digests stay unchanged.
 - Terminal receive proof requires two separated zero-work cuts with complete
