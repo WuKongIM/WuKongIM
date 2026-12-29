@@ -24,6 +24,9 @@ const (
 	ProviderName = "alibaba"
 	// RegionHangzhou is the only region authorized by the chat-lifecycle design.
 	RegionHangzhou = "cn-hangzhou"
+	// TagAlibabaInstanceFamilies optionally restricts compute discovery to exact
+	// comma-separated ECS instance families (for example "g8i,g7,c8i,c7").
+	TagAlibabaInstanceFamilies = "alibaba_instance_families"
 
 	quoteTTL                   = 10 * time.Minute
 	maxConcurrentQuoteOffers   = 2
@@ -61,7 +64,8 @@ var (
 	// ErrReadOnly reports a lifecycle operation unavailable on a Quote-only provider.
 	ErrReadOnly = errors.New("internal/infra/cloudlease/alibaba: quote-only provider")
 
-	ubuntu2404ImagePattern = regexp.MustCompile(`^ubuntu_24_04_x64_20G_alibase_[0-9]{8}\.vhd$`)
+	ubuntu2404ImagePattern     = regexp.MustCompile(`^ubuntu_24_04_x64_20G_alibase_[0-9]{8}\.vhd$`)
+	alibabaInstanceFamilyToken = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 	// eipBillingEvidenceValidUntil forces periodic price and waiver review.
 	eipBillingEvidenceValidUntil = time.Date(2027, time.February, 19, 0, 0, 0, 0, time.UTC)
 )
@@ -319,7 +323,7 @@ func (p *Provider) Quote(ctx context.Context, request cloudlease.QuoteRequest) (
 		if err != nil {
 			return cloudlease.Quote{}, discoveryError("instance types", err)
 		}
-		eligible := eligibleInstanceTypes(types, cs.vcpus, cs.memoryBytes)
+		eligible := eligibleInstanceTypes(types, cs.vcpus, cs.memoryBytes, shape.allowedFamilies)
 		if len(eligible) == 0 {
 			return cloudlease.Quote{}, cloudlease.ErrCapacityUnavailable
 		}
@@ -602,18 +606,20 @@ type quoteGroup struct {
 }
 
 type providerPlanShape struct {
-	vcpus              int
-	memoryBytes        int64
-	uniformCompute     bool
-	computeShapes      []computeShape
-	totalVCPUs         int
-	totalHosts         int
-	publicHosts        int
-	publicRole         string
-	peakBandwidthMbps  int
-	systemDiskSizesGiB []int
-	dataDiskSizesGiB   []int
-	groups             []quoteGroup
+	vcpus               int
+	memoryBytes         int64
+	uniformCompute      bool
+	computeShapes       []computeShape
+	hostsByComputeShape map[[2]int64]int
+	allowedFamilies     []string
+	totalVCPUs          int
+	totalHosts          int
+	publicHosts         int
+	publicRole          string
+	peakBandwidthMbps   int
+	systemDiskSizesGiB  []int
+	dataDiskSizesGiB    []int
+	groups              []quoteGroup
 }
 
 // providerShapeFor validates only capabilities implemented by this adapter:
@@ -625,6 +631,14 @@ func providerShapeFor(plan cloudlease.Plan) (providerPlanShape, error) {
 		len(plan.HostGroups) == 0 || providerLifecycleTagCount(plan) > 20 {
 		return providerPlanShape{}, ErrUnsupportedPlan
 	}
+	var allowedFamilies []string
+	if rawFamilies, hasFamilies := plan.Tags[TagAlibabaInstanceFamilies]; hasFamilies {
+		parsed, ok := parseAlibabaInstanceFamilies(rawFamilies)
+		if !ok {
+			return providerPlanShape{}, ErrUnsupportedPlan
+		}
+		allowedFamilies = parsed
+	}
 	first := plan.HostGroups[0].Compute
 	if first.VCPUs <= 0 || first.MemoryBytes <= 0 || !strings.EqualFold(first.Architecture, providerArchitectureX86) ||
 		!strings.EqualFold(first.BillingModel, providerBillingPostPaid) || first.AllowBurstable {
@@ -632,7 +646,9 @@ func providerShapeFor(plan cloudlease.Plan) (providerPlanShape, error) {
 	}
 	shape := providerPlanShape{
 		vcpus: first.VCPUs, memoryBytes: first.MemoryBytes, uniformCompute: true,
-		groups: make([]quoteGroup, 0, len(plan.HostGroups)),
+		hostsByComputeShape: make(map[[2]int64]int, len(plan.HostGroups)),
+		allowedFamilies:     allowedFamilies,
+		groups:              make([]quoteGroup, 0, len(plan.HostGroups)),
 	}
 	for _, group := range plan.HostGroups {
 		if group.Count <= 0 || group.Compute.VCPUs <= 0 || group.Compute.MemoryBytes <= 0 ||
@@ -648,6 +664,11 @@ func providerShapeFor(plan cloudlease.Plan) (providerPlanShape, error) {
 		if !slices.Contains(shape.computeShapes, cs) {
 			shape.computeShapes = append(shape.computeShapes, cs)
 		}
+		shapeKey := [2]int64{int64(group.Compute.VCPUs), group.Compute.MemoryBytes}
+		if shape.hostsByComputeShape[shapeKey] > math.MaxInt-group.Count {
+			return providerPlanShape{}, ErrUnsupportedPlan
+		}
+		shape.hostsByComputeShape[shapeKey] += group.Count
 		groupVCPUs, vcpuOK := checkedIntMultiply(group.Compute.VCPUs, group.Count)
 		if !vcpuOK || shape.totalVCPUs > math.MaxInt-groupVCPUs {
 			return providerPlanShape{}, ErrUnsupportedPlan
@@ -759,7 +780,40 @@ func eligibleZones(zones []Zone) []Zone {
 	return result
 }
 
-func eligibleInstanceTypes(instanceTypes []InstanceType, vcpus int, memoryBytes int64) []InstanceType {
+func parseAlibabaInstanceFamilies(raw string) ([]string, bool) {
+	if raw == "" {
+		return nil, false
+	}
+	parts := strings.Split(raw, ",")
+	families := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if !alibabaInstanceFamilyToken.MatchString(part) {
+			return nil, false
+		}
+		if !slices.Contains(families, part) {
+			families = append(families, part)
+		}
+	}
+	if len(families) == 0 {
+		return nil, false
+	}
+	slices.Sort(families)
+	return families, true
+}
+
+func alibabaInstanceFamily(instanceTypeID string) string {
+	if !strings.HasPrefix(instanceTypeID, "ecs.") {
+		return ""
+	}
+	rest := strings.TrimPrefix(instanceTypeID, "ecs.")
+	dot := strings.IndexByte(rest, '.')
+	if dot <= 0 || dot == len(rest)-1 {
+		return ""
+	}
+	return rest[:dot]
+}
+
+func eligibleInstanceTypes(instanceTypes []InstanceType, vcpus int, memoryBytes int64, allowedFamilies []string) []InstanceType {
 	result := make([]InstanceType, 0, len(instanceTypes))
 	seen := make(map[string]struct{}, len(instanceTypes))
 	for _, instanceType := range instanceTypes {
@@ -769,6 +823,9 @@ func eligibleInstanceTypes(instanceTypes []InstanceType, vcpus int, memoryBytes 
 		if instanceType.ID == "" || (architecture != "x86_64" && architecture != "x86" && architecture != "amd64") ||
 			instanceType.VCPUs != vcpus || instanceType.MemoryBytes != memoryBytes || instanceType.GPUCount != 0 ||
 			familyLevel != "EnterpriseLevel" {
+			continue
+		}
+		if len(allowedFamilies) > 0 && !slices.Contains(allowedFamilies, alibabaInstanceFamily(instanceType.ID)) {
 			continue
 		}
 		if _, exists := seen[instanceType.ID]; exists {
@@ -829,59 +886,118 @@ func (p *Provider) quoteHeterogeneousZone(
 	checks := 0
 
 	for _, group := range shape.groups {
-		candidates := typesByShape[[2]int64{int64(group.vcpus), group.memoryBytes}]
+		shapeKey := [2]int64{int64(group.vcpus), group.memoryBytes}
+		candidates := typesByShape[shapeKey]
+		shapeHostCount := max(group.count, shape.hostsByComputeShape[shapeKey])
 		var bestType, bestImage string
 		var bestGroupCost int64
 		var bestQuantity int
 
-		for _, candidate := range candidates {
-			if excludedOffer(request.Plan.Placement.ExcludedOffers, zone, candidate.ID) {
-				continue
-			}
-			checks++
+		type groupCandidateResult struct {
+			checked      bool
+			hasCapacity  bool
+			availability Availability
+			instanceType string
+			imageID      string
+			cost         int64
+			quantity     int
+			err          error
+		}
+		evalCandidate := func(candidateID string) groupCandidateResult {
 			avail, err := p.api.Availability(ctx, AvailabilityRequest{
-				Region: RegionHangzhou, Zone: zone, InstanceType: candidate.ID,
-				HostCount: group.count, SystemDiskSizesGiB: []int{group.systemDiskGiB},
+				Region: RegionHangzhou, Zone: zone, InstanceType: candidateID,
+				HostCount: shapeHostCount, SystemDiskSizesGiB: []int{group.systemDiskGiB},
 				DataDiskSizesGiB: []int{group.dataDiskGiB},
 			})
 			if err != nil {
-				return nil, checks, false, discoveryError("availability", err)
+				return groupCandidateResult{checked: true, err: discoveryError("availability", err)}
 			}
-			if !avail.Instance || !avail.SystemESSDPL0 || !avail.DataESSDPL0 {
-				recordAvailabilityEvidence(availabilityEvidence, "instance", avail.Instance, avail.InstanceReason)
-				recordAvailabilityEvidence(availabilityEvidence, "system_disk", avail.SystemESSDPL0, avail.SystemESSDPL0Reason)
-				recordAvailabilityEvidence(availabilityEvidence, "data_disk", avail.DataESSDPL0, avail.DataESSDPL0Reason)
-				continue
+			res := groupCandidateResult{
+				checked:      true,
+				availability: avail,
+				hasCapacity:  avail.Instance && avail.SystemESSDPL0 && avail.DataESSDPL0,
+				instanceType: candidateID,
 			}
-			images, err := p.api.Images(ctx, RegionHangzhou, candidate.ID)
+			if !res.hasCapacity {
+				return res
+			}
+			images, err := p.api.Images(ctx, RegionHangzhou, candidateID)
 			if err != nil {
-				return nil, checks, false, discoveryError("images", err)
+				return groupCandidateResult{checked: true, err: discoveryError("images", err)}
 			}
 			img, found := latestUbuntu2404(images)
 			if !found {
-				continue
+				return res
 			}
 			price, err := p.api.Price(ctx, hostPriceRequest(
-				zone, candidate.ID, img.ID,
+				zone, candidateID, img.ID,
 				group.systemDiskGiB, group.systemDiskLevel,
 				group.dataDiskGiB, group.dataDiskLevel,
 			))
 			if err := validatePrice(price, request.Plan.Budget.Currency, err); err != nil {
-				return nil, checks, false, discoveryError(group.role+" host price", err)
+				return groupCandidateResult{checked: true, err: discoveryError(group.role+" host price", err)}
 			}
 			qty, ok := checkedIntMultiply(group.count, hours)
 			if !ok {
-				return nil, checks, false, discoveryError(group.role+" quantity overflow", nil)
+				return groupCandidateResult{checked: true, err: discoveryError(group.role+" quantity overflow", nil)}
 			}
 			cost, ok := checkedMultiply(price.UnitCostMicros, int64(qty))
 			if !ok {
-				return nil, checks, false, discoveryError(group.role+" price overflow", nil)
+				return groupCandidateResult{checked: true, err: discoveryError(group.role+" price overflow", nil)}
 			}
-			if bestType == "" || cost < bestGroupCost || (cost == bestGroupCost && candidate.ID < bestType) {
-				bestType = candidate.ID
-				bestImage = img.ID
-				bestGroupCost = cost
-				bestQuantity = qty
+			res.imageID = img.ID
+			res.cost = cost
+			res.quantity = qty
+			return res
+		}
+
+		for offset := 0; offset < len(candidates); offset += maxConcurrentQuoteOffers {
+			batch := candidates[offset:min(offset+maxConcurrentQuoteOffers, len(candidates))]
+			var results [maxConcurrentQuoteOffers]groupCandidateResult
+			var reads sync.WaitGroup
+			for index, candidate := range batch {
+				if excludedOffer(request.Plan.Placement.ExcludedOffers, zone, candidate.ID) {
+					continue
+				}
+				reads.Add(1)
+				cid := candidate.ID
+				idx := index
+				goroutine.SafeGo(nil, goroutine.TaskCloudLeaseQuoteOffer, func() {
+					defer func() {
+						if recovered := recover(); recovered != nil {
+							panic(recovered)
+						}
+						reads.Done()
+					}()
+					results[idx] = evalCandidate(cid)
+				})
+			}
+			reads.Wait()
+			for _, res := range results[:len(batch)] {
+				if res.checked {
+					checks++
+				}
+				if res.err != nil {
+					return nil, checks, false, res.err
+				}
+				if !res.checked {
+					continue
+				}
+				if !res.hasCapacity {
+					recordAvailabilityEvidence(availabilityEvidence, "instance", res.availability.Instance, res.availability.InstanceReason)
+					recordAvailabilityEvidence(availabilityEvidence, "system_disk", res.availability.SystemESSDPL0, res.availability.SystemESSDPL0Reason)
+					recordAvailabilityEvidence(availabilityEvidence, "data_disk", res.availability.DataESSDPL0, res.availability.DataESSDPL0Reason)
+					continue
+				}
+				if res.imageID == "" {
+					continue
+				}
+				if bestType == "" || res.cost < bestGroupCost || (res.cost == bestGroupCost && res.instanceType < bestType) {
+					bestType = res.instanceType
+					bestImage = res.imageID
+					bestGroupCost = res.cost
+					bestQuantity = res.quantity
+				}
 			}
 		}
 		if bestType == "" {

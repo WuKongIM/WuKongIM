@@ -115,6 +115,13 @@ def audit_bundle(
     else:
         host_ids.append(load_hid)
 
+    for idx, lw in enumerate(env.get("load_workers") or []):
+        lw_hid = str((lw or {}).get("host_id", "")).strip()
+        if not lw_hid:
+            failures.append(f"missing_load_worker_host_id_{idx + 1}")
+        else:
+            host_ids.append(lw_hid)
+
     if not is_local_smoke:
         if len(set(host_ids)) != len(host_ids):
             failures.append("colocated_host_ids_detected")
