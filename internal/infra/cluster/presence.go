@@ -71,10 +71,30 @@ type PresenceAuthorityClient struct {
 	// Bounded GC-surviving freelist for multi-leader endpoint lookup scratch.
 	leaderScratchMu   sync.Mutex
 	leaderScratchFree []*presenceLeaderBatchScratch
+
+	// Bounded best-effort async unregister queue and warm self-expiring worker
+	// pool so mass session disconnects never block gateway actor shards, idle
+	// monitors, or server shutdown on remote RPCs or stale-generation retries.
+	unregisterMu         sync.Mutex
+	unregisterClosed     bool
+	unregisterQueue      chan presenceUnregisterTask
+	unregisterCtx        context.Context
+	unregisterCancel     context.CancelFunc
+	unregisterWorkers    int
+	unregisterWG         sync.WaitGroup
+	unregisterQueueSize  int
+	unregisterMaxWorkers int
+	unregisterWorkerIdle time.Duration
+	unregisterDropped    atomic.Int64
 }
 
 const (
 	defaultPresenceUnregisterTimeout         = 3 * time.Second
+	defaultPresenceAsyncUnregisterTimeout    = time.Second
+	defaultPresenceAsyncUnregisterAttempts   = 3
+	defaultPresenceUnregisterQueueSize       = 65536
+	maxPresenceUnregisterWorkers             = 32
+	presenceUnregisterWorkerIdleTTL          = 2 * time.Second
 	defaultPresenceRouteRetryAttempts        = 100
 	defaultPresenceRouteRetryBackoff         = 5 * time.Millisecond
 	defaultPresenceEndpointRetryAttempts     = 50
@@ -83,6 +103,11 @@ const (
 	maxPresenceBucketPoolWorkers             = 64
 	presenceBucketWorkerIdleTTL              = 2 * time.Second
 )
+
+type presenceUnregisterTask struct {
+	identity presence.RouteIdentity
+	ownerSeq uint64
+}
 
 type presenceBucketTask struct {
 	ctx         context.Context
@@ -411,26 +436,156 @@ func (c *PresenceAuthorityClient) AbortRoute(ctx context.Context, token presence
 
 // UnregisterRoute removes or tombstones one exact owner route on its UID authority.
 func (c *PresenceAuthorityClient) UnregisterRoute(ctx context.Context, identity presence.RouteIdentity, ownerSeq uint64) error {
+	return c.unregisterRouteWithAttempts(ctx, identity, ownerSeq, defaultPresenceRouteRetryAttempts)
+}
+
+func (c *PresenceAuthorityClient) unregisterRouteWithAttempts(ctx context.Context, identity presence.RouteIdentity, ownerSeq uint64, maxAttempts int) error {
 	if c.fullGeneration {
-		return c.unregisterGeneration(ctx, identity, ownerSeq)
+		return c.unregisterGenerationWithAttempts(ctx, identity, ownerSeq, maxAttempts)
 	}
-	return c.withFreshTarget(ctx, identity.UID, func(target presence.RouteTarget) error {
+	_, err := c.withFreshTargetSourceAttempts(ctx, identity.UID, maxAttempts, func(target presence.RouteTarget) error {
 		authority, err := c.authorityForTarget(target)
 		if err != nil {
 			return err
 		}
 		return authority.UnregisterRoute(ctx, target, identity, ownerSeq)
 	})
+	return err
 }
 
-// EnqueueUnregister performs a bounded best-effort unregister for the presence usecase port.
-func (c *PresenceAuthorityClient) EnqueueUnregister(ctx context.Context, identity presence.RouteIdentity, ownerSeq uint64) {
-	if ctx == nil {
-		ctx = context.Background()
+func (c *PresenceAuthorityClient) unregisterAtTargetOnce(ctx context.Context, target presence.RouteTarget, identity presence.RouteIdentity, ownerSeq uint64) error {
+	if c.fullGeneration {
+		return c.unregisterGenerationAtTarget(ctx, target, identity, ownerSeq)
 	}
-	unregisterCtx, cancel := context.WithTimeout(ctx, defaultPresenceUnregisterTimeout)
+	authority, err := c.authorityForTarget(target)
+	if err != nil {
+		return err
+	}
+	return authority.UnregisterRoute(ctx, target, identity, ownerSeq)
+}
+
+// EnqueueUnregister performs a non-blocking, bounded best-effort unregister for
+// the presence usecase port. Local-leader fast paths execute one zero-sleep
+// in-memory unregister inline; remote leaders and retryable handoffs enqueue
+// onto bounded warm workers so mass disconnects never stall gateway actors.
+func (c *PresenceAuthorityClient) EnqueueUnregister(ctx context.Context, identity presence.RouteIdentity, ownerSeq uint64) {
+	if c == nil || c.node == nil {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if target, err := c.ResolveRouteTarget(identity.UID); err == nil && target.LeaderNodeID == c.node.NodeID() {
+		localCtx := ctx
+		if localCtx == nil {
+			localCtx = context.Background()
+		}
+		localErr := c.unregisterAtTargetOnce(localCtx, target, identity, ownerSeq)
+		if localErr == nil || !shouldRetryPresenceRouteLookup(localErr) {
+			return
+		}
+	}
+	c.enqueueAsyncUnregister(presenceUnregisterTask{
+		identity: identity,
+		ownerSeq: ownerSeq,
+	})
+}
+
+func (c *PresenceAuthorityClient) enqueueAsyncUnregister(task presenceUnregisterTask) {
+	c.unregisterMu.Lock()
+	if c.unregisterClosed {
+		c.unregisterMu.Unlock()
+		return
+	}
+	if c.unregisterQueue == nil {
+		size := c.unregisterQueueSize
+		if size <= 0 {
+			size = defaultPresenceUnregisterQueueSize
+		}
+		c.unregisterQueue = make(chan presenceUnregisterTask, size)
+		c.unregisterCtx, c.unregisterCancel = context.WithCancel(context.Background())
+	}
+	select {
+	case c.unregisterQueue <- task:
+	default:
+		c.unregisterMu.Unlock()
+		c.unregisterDropped.Add(1)
+		return
+	}
+	maxWorkers := c.unregisterMaxWorkers
+	if maxWorkers <= 0 {
+		maxWorkers = maxPresenceUnregisterWorkers
+	}
+	queueDepth := len(c.unregisterQueue)
+	if c.unregisterWorkers < maxWorkers && (c.unregisterWorkers == 0 || queueDepth > c.unregisterWorkers) {
+		c.unregisterWorkers++
+		c.unregisterWG.Add(1)
+		queue := c.unregisterQueue
+		runCtx := c.unregisterCtx
+		idleTTL := c.unregisterWorkerIdle
+		if idleTTL <= 0 {
+			idleTTL = presenceUnregisterWorkerIdleTTL
+		}
+		c.unregisterMu.Unlock()
+		goruntimeregistry.SafeGo(nil, goruntimeregistry.TaskPresenceUnregister, func() {
+			c.runPresenceUnregisterWorker(runCtx, queue, idleTTL)
+		})
+		return
+	}
+	c.unregisterMu.Unlock()
+}
+
+func (c *PresenceAuthorityClient) runPresenceUnregisterWorker(ctx context.Context, queue <-chan presenceUnregisterTask, idleTTL time.Duration) {
+	defer c.unregisterWG.Done()
+	timer := time.NewTimer(idleTTL)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			c.unregisterMu.Lock()
+			c.unregisterWorkers--
+			c.unregisterMu.Unlock()
+			return
+		case task := <-queue:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			c.executeAsyncUnregister(ctx, task)
+			timer.Reset(idleTTL)
+		case <-timer.C:
+			c.unregisterMu.Lock()
+			if ctx.Err() != nil || len(queue) == 0 {
+				c.unregisterWorkers--
+				c.unregisterMu.Unlock()
+				return
+			}
+			c.unregisterMu.Unlock()
+			timer.Reset(idleTTL)
+		}
+	}
+}
+
+func (c *PresenceAuthorityClient) executeAsyncUnregister(ctx context.Context, task presenceUnregisterTask) {
+	if ctx.Err() != nil {
+		return
+	}
+	unregisterCtx, cancel := context.WithTimeout(ctx, defaultPresenceAsyncUnregisterTimeout)
 	defer cancel()
-	_ = c.UnregisterRoute(unregisterCtx, identity, ownerSeq)
+	_ = c.unregisterRouteWithAttempts(unregisterCtx, task.identity, task.ownerSeq, defaultPresenceAsyncUnregisterAttempts)
+}
+
+func (c *PresenceAuthorityClient) closeUnregisterWorkers() {
+	c.unregisterMu.Lock()
+	c.unregisterClosed = true
+	cancel := c.unregisterCancel
+	c.unregisterMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	c.unregisterWG.Wait()
 }
 
 // EndpointsByUID reads active authority routes for one UID.
@@ -857,13 +1012,14 @@ func (c *PresenceAuthorityClient) endpointsByTargetsOnceInto(
 	return results, routes
 }
 
-// Close stops any warm presence fan-out workers and active remote coalescing
-// timers and waits for them to exit. Callers that do not invoke Close still
-// remain leak-free because idle workers self-expire after presenceBucketWorkerIdleTTL.
+// Close stops any warm presence fan-out workers, async unregister workers, and
+// active remote coalescing timers and waits for them to exit. Callers that do
+// not invoke Close still remain leak-free because idle workers self-expire.
 func (c *PresenceAuthorityClient) Close() {
 	if c == nil {
 		return
 	}
+	c.closeUnregisterWorkers()
 	c.closeRemoteCoalescers()
 	c.bucketPoolMu.Lock()
 	if c.bucketPoolClosed {
@@ -1585,17 +1741,24 @@ func (c *PresenceAuthorityClient) withFreshTarget(ctx context.Context, uid strin
 }
 
 func (c *PresenceAuthorityClient) withFreshTargetSource(ctx context.Context, uid string, call func(presence.RouteTarget) error) (bool, error) {
+	return c.withFreshTargetSourceAttempts(ctx, uid, defaultPresenceRouteRetryAttempts, call)
+}
+
+func (c *PresenceAuthorityClient) withFreshTargetSourceAttempts(ctx context.Context, uid string, maxAttempts int, call func(presence.RouteTarget) error) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
 	fromAuthority := false
-	for attempt := 0; attempt < defaultPresenceRouteRetryAttempts; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return fromAuthority, err
 		}
 		target, err := c.ResolveRouteTarget(uid)
 		if err != nil {
-			if attempt+1 < defaultPresenceRouteRetryAttempts && shouldRetryPresenceRouteLookup(err) {
+			if attempt+1 < maxAttempts && shouldRetryPresenceRouteLookup(err) {
 				if sleepErr := c.sleepBeforeRouteRetry(ctx); sleepErr != nil {
 					return fromAuthority, sleepErr
 				}
@@ -1608,7 +1771,7 @@ func (c *PresenceAuthorityClient) withFreshTargetSource(ctx context.Context, uid
 		if err == nil {
 			return true, nil
 		}
-		if attempt+1 < defaultPresenceRouteRetryAttempts && shouldRetryPresenceRoute(err) {
+		if attempt+1 < maxAttempts && shouldRetryPresenceRoute(err) {
 			if sleepErr := c.sleepBeforeRouteRetry(ctx); sleepErr != nil {
 				return true, sleepErr
 			}

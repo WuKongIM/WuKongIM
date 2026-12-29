@@ -50,6 +50,7 @@ closure, dependency order, and restart policy.
   identities and bounded worker cohorts.
 - Transport shutdown has one dynamic owner per client/server; caller deadline expiry retains request, late dial, connection, executor and observer responsibility until a later join succeeds.
 - Presence recovery uses one dynamic re-panic identity for bounded on-demand workers; the usecase closes admission and joins owners before cluster shutdown.
+- Presence async unregister uses one dynamic recover identity (`presence/unregister`) for bounded on-demand workers that self-expire when idle and cancel/join on client Close.
 - Cold conversation reads activate runtime metadata through one bounded Cluster
   burst identity instead of untracked request-scoped workers. Multi-leader
   Channel head/message read fanout uses `cluster/channel_read_fanout` with at
