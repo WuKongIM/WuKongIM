@@ -18,10 +18,12 @@
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multi-arch"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/?lang=ru"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 живых демо"></a>
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.4%20Audited-0E8A16?style=flat-square" alt="v3.4.4 Audited Benchmarks"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/?lang=ru"><strong>Попробовать 15 живых демо ↗</strong></a> ·
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>Бенчмарки (v3.4.4) ↗</strong></a> ·
   <a href="#быстрый-старт-за-30-секунд">Быстрый старт</a> ·
   <a href="#почему-wukongim">Архитектура</a> ·
   <a href="https://docs.githubim.com/en/">Документация</a> ·
@@ -165,19 +167,20 @@
 | **Расширяемость и наблюдаемость** | Песочница `.wkp`-плагинов с горячей перезагрузкой, встроенный Web Manager, комплектный Prometheus, единый CLI `wkcli` (`top`, `bench`, `db`, `migrate`) и Operations MCP в режиме только чтения. |
 | **100% владение инфраструктурой** | Лицензия Apache 2.0. Ваше приложение полностью контролирует интерфейс, учётные записи, права доступа и данные. |
 
-### Подтверждённые показатели производительности
+### Подтверждённые облачные бенчмарки (`v3.4.4`)
 
-По итогам воспроизводимого локального приёмочного прогона из трёх процессов (**3 узла · 3 реплики · 256 хеш-слотов · 5 000 каналов · 30 минут непрерывной нагрузки**):
+Измерено на **4 изолированных хостах Alibaba Cloud в одной AZ** (**3 × `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** серверов + **1 выделенный генератор нагрузки**) на официальном бинарнике `v3.4.4` (`--profile full-qualification` · **256 хеш-слотов · кворум из 3 реплик с `fsync` · токен-авторизация · предварительно наполненная база `23.29 GiB` · несжимаемый 1 KiB payload высокой энтропии**, тройная перекрёстная проверка по Linux `/proc` с `audit-check.json: passed`):
 
-| Метрика | Измеренный результат |
+| Направление | Измеренный результат (`v3.4.4`) |
 | --- | --- |
-| Устойчивая пропускная способность | **4 499,7 msg/s** (**8,1 млн** SEND / **16,2 млн** доставок) |
-| Хвостовая задержка (P99) | **379 мс** SENDACK · **320 мс** RECV |
-| Ошибки приёма / отклонения | **0** (непрерывная работа, полная обработка очередей) |
-| Суммарный heap трёх узлов | **< 859 МБ** |
-| Приёмка крупных групп | Пройден порог **группы на 100 000 участников** |
+| **Надёжная запись (3 реплики, `fsync`)** | **`17,914.4 SEND/s`** (0 ошибок · `SENDACK P99 148.4 мс` · `RECV P99 13.9 мс`; при `5,000 SEND/s`: `SENDACK P99 25.3 мс` · `RECV P99 8.4 мс`) |
+| **Транзиентная пересылка (`no_persist=1`)** | **`19,999.9 msg/s`** (`SENDACK P99 17.6 мс` · `RECV P99 8.3 мс`) |
+| **Долгие соединения (heartbeat 30 с)** | **`300,000` WKProto TCP** (`100k`/узел, `7.3%` CPU, `3,327 MiB` RSS) и **`150,000` WebSocket** (`3.0%` CPU, `1,659 MiB` RSS) — `0` ошибок |
+| **Шторм логинов и синхронизации диалогов** | **`2,376.3 logins/s`** (50 диалогов, sync P99 `8.1 мс`) · **`739.3 logins/s`** (200 диалогов со скрытыми, sync P99 `27.6 мс`) |
+| **Изоляция группы на 100 000 участников** | **`13,664.1 RECV/s`** (`5,000` активных онлайн-получателей, исход `181.0 Mbps`; сдвиг 1v1 `RECV P99` **`+8.4 мс`**) |
+| **AI / Agent и отказоустойчивость** | Избирательное пробуждение `AgentGroup` **`-98.0%`** фан-аута (`0` утечек); онлайн-бэкап `50 MiB/s` **`0.0%` QPS Δ** (`+0.6 мс` P99 Δ); отказ `SIGKILL` — **0 потерь подтверждённых сообщений** |
 
-> Результаты соответствуют оборудованию и ревизии, зафиксированным в [полном отчёте о приёмке](../../docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md). Вы можете в любой момент протестировать собственное оборудование и нагрузку с помощью [`wkcli bench`](../../cmd/wkcli/internal/benchmark/README.md).
+> Подробнее: [Обзор и расчёт мощностей](https://docs.githubim.com/en/server/benchmarks/), [Результаты по сценариям и точки перегиба](https://docs.githubim.com/en/server/benchmarks/results/), [Методика без накруток](https://docs.githubim.com/en/server/benchmarks/methodology/) и [Аудированный пакет доказательств (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst) — или воспроизведите за 30 минут в своём облаке по [Руководству воспроизведения](https://docs.githubim.com/en/server/benchmarks/reproduce/).
 
 ---
 

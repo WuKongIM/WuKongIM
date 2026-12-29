@@ -18,10 +18,12 @@
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 멀티 아키텍처"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/?lang=ko"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15개 라이브 데모"></a>
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.4%20Audited-0E8A16?style=flat-square" alt="v3.4.4 Audited Benchmarks"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/?lang=ko"><strong>15개 라이브 데모 체험 ↗</strong></a> ·
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>성능 벤치마크 (v3.4.4) ↗</strong></a> ·
   <a href="#30초-빠른-시작">빠른 시작</a> ·
   <a href="#왜-wukongim인가요">아키텍처</a> ·
   <a href="https://docs.githubim.com/en/">문서</a> ·
@@ -165,19 +167,20 @@
 | **확장성과 관측성** | 핫 리로드 샌드박스 `.wkp` 플러그인, 내장 Web Manager, 번들 Prometheus, 통합 CLI `wkcli`(`top`, `bench`, `db`, `migrate`), 읽기 전용 Operations MCP를 제공합니다. |
 | **100% 소유권** | Apache 2.0 라이선스. UI, 계정, 권한, 데이터의 완전한 소유권을 애플리케이션이 유지합니다. |
 
-### 검증된 성능 기준선
+### 검증된 클라우드 성능 기준선 (`v3.4.4`)
 
-재현 가능한 3프로세스 로컬 인수 테스트 기준 결과(**3노드 · 3복제본 · 256 해시 슬롯 · 5,000채널 · 30분 연속 부하**):
+동일 AZ의 **독립된 Alibaba Cloud 호스트 4대**(**3 × `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** 서비스 노드 + **전용 부하 생성 호스트 1대**)에서 공식 `v3.4.4` 릴리스 바이너리를 실측(`--profile full-qualification` · **256 해시 슬롯 · 3복제본 쿼럼 `fsync` · 토큰 인증 · `23.29 GiB` 사전 에이징 데이터셋 · 1 KiB 비압축 고엔트로피 페이로드**, Linux `/proc` 3자 교차 감사 `audit-check.json: passed`):
 
-| 항목 | 측정 결과 |
+| 성능 항목 | 실측 결과 (`v3.4.4`) |
 | --- | --- |
-| 지속 처리량 | **4,499.7 msg/s** (총 **810만** SEND / **1,620만** 전달) |
-| 테일 지연 시간 (P99) | **379 ms** SENDACK · **320 ms** RECV |
-| 승인 / 거절 오류 | **0** (연속 가동, 완전 드레인) |
-| 3노드 총 힙 메모리 | **< 859 MB** |
-| 초대형 그룹 검증 | **100,000명 그룹** 인수 게이트 통과 |
+| **3복제본 강일관성 쓰기 처리량** | **`17,914.4 SEND/s`** (오류 0 · `SENDACK P99 148.4 ms` · `RECV P99 13.9 ms`; `5,000 SEND/s` 구간 `SENDACK P99 25.3 ms` · `RECV P99 8.4 ms`) |
+| **메모리 즉시 전달 (`no_persist=1`)** | **`19,999.9 msg/s`** (`SENDACK P99 17.6 ms` · `RECV P99 8.3 ms`) |
+| **동시 장시간 연결 (30초 하트비트)** | **`300,000` WKProto TCP** (`100k`/노드, CPU `7.3%`, RSS `3,327 MiB`) & **`150,000` WebSocket** (CPU `3.0%`, RSS `1,659 MiB`) — 오류 `0` |
+| **로그인 및 제로 커서 동기화 스톰** | **`2,376.3 logins/s`** (50개 대화, 동기화 P99 `8.1 ms`) · **`739.3 logins/s`** (숨김 보충 포함 200개 대화, 동기화 P99 `27.6 ms`) |
+| **10만 명 초대형 그룹 격리 성능** | **`13,664.1 RECV/s`** (실시간 온라인 수신 `5,000`명, 송신 `181.0 Mbps`; 동시 1:1 `RECV P99` 편차 **`+8.4 ms`**) |
+| **AI / Agent 및 운영 복원력** | `AgentGroup` 선택적 깨우기 팬아웃 **`-98.0%`** (누수 `0`); `50 MiB/s` 온라인 백업 **`0.0%` QPS Δ** (`+0.6 ms` P99 Δ); `SIGKILL` 페일오버 **ACK 메시지 유실 0** |
 
-> 위 수치는 [전체 성능 인수 리포트](../../docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md)에 기록된 하드웨어와 리비전 기준입니다. [`wkcli bench`](../../cmd/wkcli/internal/benchmark/README.md)로 언제든 직접 보유한 하드웨어와 워크로드를 벤치마킹해 보세요.
+> 전체 [용량 산정 및 개요](https://docs.githubim.com/en/server/benchmarks/), [시나리오별 실측 및 변곡점 분석](https://docs.githubim.com/en/server/benchmarks/results/), [무조작 검증 방법론](https://docs.githubim.com/en/server/benchmarks/methodology/), [원본 증거 번들(`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst)을 확인하거나 [30분 재현 가이드](https://docs.githubim.com/en/server/benchmarks/reproduce/)로 직접 클라우드 환경에서 검증해 보세요.
 
 ---
 

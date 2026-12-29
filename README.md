@@ -18,10 +18,12 @@
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multi-arch"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 Live Demos"></a>
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.4%20Audited-0E8A16?style=flat-square" alt="v3.4.4 Audited Benchmarks"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/"><strong>Try 15 Live Demos ↗</strong></a> ·
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>Benchmarks (v3.4.4) ↗</strong></a> ·
   <a href="#quick-start-30-seconds">Quick Start</a> ·
   <a href="#why-wukongim">Architecture</a> ·
   <a href="https://docs.githubim.com/en/">Documentation</a> ·
@@ -165,19 +167,20 @@ Most teams either pay recurring per-MAU SaaS bills with vendor lock-in, or stitc
 | **Extensible & Observable** | Hot-reload sandboxed `.wkp` plugins, embedded Web Manager, bundled Prometheus, unified `wkcli` (`top`, `bench`, `db`, `migrate`), and read-only Operations MCP. |
 | **100% Ownership** | Apache 2.0 licensed. Your app keeps full ownership of UI, accounts, permissions, and data. |
 
-### Verified Performance Baseline
+### Audited Cloud Performance Baseline (`v3.4.4`)
 
-From our reproducible three-process local acceptance gate (**3 nodes · 3 replicas · 256 hash slots · 5,000 channels · 30-minute sustained load**):
+Measured on **4 isolated same-AZ Alibaba Cloud hosts** (**3 × `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** service nodes + **1 dedicated load host**) running the official `v3.4.4` release binary (`--profile full-qualification`, **256 hash slots · 3-replica quorum `fsync` · Token auth · `23.29 GiB` pre-aged corpus · 1 KiB incompressible high-entropy payloads**, Linux `/proc` three-way cross-verified with `audit-check.json: passed`):
 
-| Metric | Measured Result |
+| Capability | Measured Result (`v3.4.4`) |
 | --- | --- |
-| Sustained throughput | **4,499.7 msg/s** (**8.1M** SENDs / **16.2M** deliveries) |
-| Tail latency (P99) | **379 ms** SENDACK · **320 ms** RECV |
-| Admission / rejection errors | **0** (continuous process, full drain) |
-| Aggregate 3-node heap | **< 859 MB** |
-| Large group acceptance | **100,000-member group** gate passed |
+| **3-Replica Durable Throughput** | **`17,914.4 SEND/s`** (0 errors · `SENDACK P99 148.4 ms` · `RECV P99 13.9 ms`; at `5,000 SEND/s`: `SENDACK P99 25.3 ms` · `RECV P99 8.4 ms`) |
+| **Transient Forwarding (`no_persist=1`)** | **`19,999.9 msg/s`** (`SENDACK P99 17.6 ms` · `RECV P99 8.3 ms`) |
+| **Concurrent Connections (30s Heartbeats)** | **`300,000` WKProto TCP** (`100k/node`, `7.3%` CPU, `3,327 MiB` RSS) & **`150,000` WebSocket** (`3.0%` CPU, `1,659 MiB` RSS) — `0` errors |
+| **Login & Zero-Cursor Sync Storm** | **`2,376.3 logins/s`** (50 convs, sync P99 `8.1 ms`) · **`739.3 logins/s`** (200 convs w/ hidden replenishment, sync P99 `27.6 ms`) |
+| **100,000-Member Group Isolation** | **`13,664.1 RECV/s`** (`5,000` live online recipients, `181.0 Mbps` egress; concurrent 1v1 `RECV P99` delta **`+8.4 ms`**) |
+| **AI / Agent & Operational Resilience** | `AgentGroup` selective wakeup **`-98.0%`** fanout (`0` leaks); `50 MiB/s` online backup **`0.0%` QPS Δ** (`+0.6 ms` P99 Δ); `SIGKILL` failover **0 lost acked messages** |
 
-> Results reflect the recorded hardware and revision in the [full acceptance report](./docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md). Benchmark your own hardware and workload anytime with [`wkcli bench`](./cmd/wkcli/internal/benchmark/README.md).
+> Inspect the complete [Capacity Sizing & Overview](https://docs.githubim.com/en/server/benchmarks/), [Scenario Results & Inflection Analysis](https://docs.githubim.com/en/server/benchmarks/results/), [No-Cheat Methodology](https://docs.githubim.com/en/server/benchmarks/methodology/), and [Raw Audited Evidence Bundle (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst) — or verify independently on your own cloud account in 30 minutes with our [Reproduce in 30 Minutes Guide](https://docs.githubim.com/en/server/benchmarks/reproduce/).
 
 ---
 
