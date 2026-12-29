@@ -55,9 +55,9 @@ func flagshipHeterogeneousPlan(now time.Time) cloudlease.Plan {
 
 func flagshipReadAPI() *fakeReadAPI {
 	img := []Image{{
-		ID: "ubuntu_24_04_x64_20G_alibase_20261222.vhd",
+		ID:           "ubuntu_24_04_x64_20G_alibase_20261222.vhd",
 		CreationTime: time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC),
-		Official: true, CloudInit: true, Architecture: "x86_64",
+		Official:     true, CloudInit: true, Architecture: "x86_64",
 	}}
 	return &fakeReadAPI{
 		accountHash: "sha256:account",
