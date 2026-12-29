@@ -33,6 +33,10 @@ const (
 	providerSpotNoSpot         = "NoSpot"
 	providerDiskESSD           = "cloud_essd"
 	providerDiskLevelPL0       = "PL0"
+	providerDiskLevelPL1       = "PL1"
+	providerDiskLevelPL2       = "PL2"
+	minDiskGiBPL1              = 20
+	minDiskGiBPL2              = 461
 	providerInternetPayTraffic = "PayByTraffic"
 	planDiskESSD               = "essd"
 	eipRetentionWaiverMaxQuota = int64(2_000)
@@ -309,15 +313,23 @@ func (p *Provider) Quote(ctx context.Context, request cloudlease.QuoteRequest) (
 	if err != nil {
 		return cloudlease.Quote{}, discoveryError("zones", err)
 	}
-	types, err := p.api.InstanceTypes(ctx, RegionHangzhou, shape.vcpus, shape.memoryBytes)
-	if err != nil {
-		return cloudlease.Quote{}, discoveryError("instance types", err)
+	typesByShape := make(map[[2]int64][]InstanceType, len(shape.computeShapes))
+	for _, cs := range shape.computeShapes {
+		types, err := p.api.InstanceTypes(ctx, RegionHangzhou, cs.vcpus, cs.memoryBytes)
+		if err != nil {
+			return cloudlease.Quote{}, discoveryError("instance types", err)
+		}
+		eligible := eligibleInstanceTypes(types, cs.vcpus, cs.memoryBytes)
+		if len(eligible) == 0 {
+			return cloudlease.Quote{}, cloudlease.ErrCapacityUnavailable
+		}
+		typesByShape[[2]int64{int64(cs.vcpus), cs.memoryBytes}] = eligible
 	}
 	zones = eligibleZones(zones)
-	types = eligibleInstanceTypes(types, shape.vcpus, shape.memoryBytes)
-	if len(zones) == 0 || len(types) == 0 {
+	if len(zones) == 0 {
 		return cloudlease.Quote{}, cloudlease.ErrCapacityUnavailable
 	}
+	types := typesByShape[[2]int64{int64(shape.vcpus), shape.memoryBytes}]
 
 	eipQuota, err := p.api.EIPQuota(ctx, RegionHangzhou)
 	if err != nil || eipQuota.Limit <= 0 || eipQuota.Used < 0 || eipQuota.Used > eipQuota.Limit {
@@ -399,10 +411,29 @@ func (p *Provider) Quote(ctx context.Context, request cloudlease.QuoteRequest) (
 		if quotaErr != nil || quota.Limit < 0 || quota.Used < 0 || quota.Used > quota.Limit {
 			return cloudlease.Quote{}, discoveryError("PostPaid quota", quotaErr)
 		}
-		if quota.Limit-quota.Used < int64(shape.vcpus*shape.totalHosts) {
+		if quota.Limit-quota.Used < int64(shape.totalVCPUs) {
 			continue
 		}
 		sawQuota = true
+		if !shape.uniformCompute {
+			zoneOffer, checked, zoneHasCap, zoneErr := p.quoteHeterogeneousZone(
+				ctx, request, shape, zone.ID, typesByShape, hours, trafficGiB,
+				eipCost, eipRetentionQuantity, eipRetentionCost, availabilityEvidence,
+			)
+			availabilityChecks += checked
+			if zoneErr != nil {
+				return cloudlease.Quote{}, zoneErr
+			}
+			if !zoneHasCap || zoneOffer == nil {
+				continue
+			}
+			sawCapacity = true
+			if best == nil || zoneOffer.cost < best.cost ||
+				(zoneOffer.cost == best.cost && offerIdentity(*zoneOffer) < offerIdentity(*best)) {
+				best = zoneOffer
+			}
+			continue
+		}
 		// Independent read-only offers share one small batch. Join before reducing
 		// in catalog order so incomplete evidence cannot admit a cheaper offer.
 		for offset := 0; offset < len(types); offset += maxConcurrentQuoteOffers {
@@ -473,16 +504,24 @@ func (p *Provider) Quote(ctx context.Context, request cloudlease.QuoteRequest) (
 		"lease_hours":                      strconv.Itoa(hours), "conservative_public_egress_gib": strconv.Itoa(trafficGiB),
 	}
 	commonSystemDisk := shape.groups[0].systemDiskGiB
+	commonSystemLevel := shape.groups[0].systemDiskLevel
 	for _, group := range shape.groups {
-		selection[group.role+"_instance_type"] = best.instanceType
-		selection[group.role+"_system_disk"] = diskSelection(group.systemDiskGiB)
-		selection[group.role+"_data_disk"] = diskSelection(group.dataDiskGiB)
-		if group.systemDiskGiB != commonSystemDisk {
+		groupType := best.instanceType
+		if best.groupInstanceTypes != nil && best.groupInstanceTypes[group.role] != "" {
+			groupType = best.groupInstanceTypes[group.role]
+		}
+		selection[group.role+"_instance_type"] = groupType
+		if best.groupImageIDs != nil && best.groupImageIDs[group.role] != "" {
+			selection[group.role+"_image_id"] = best.groupImageIDs[group.role]
+		}
+		selection[group.role+"_system_disk"] = diskSelectionWithLevel(group.systemDiskLevel, group.systemDiskGiB)
+		selection[group.role+"_data_disk"] = diskSelectionWithLevel(group.dataDiskLevel, group.dataDiskGiB)
+		if group.systemDiskGiB != commonSystemDisk || group.systemDiskLevel != commonSystemLevel {
 			commonSystemDisk = 0
 		}
 	}
 	if commonSystemDisk > 0 {
-		selection["system_disk"] = diskSelection(commonSystemDisk)
+		selection["system_disk"] = diskSelectionWithLevel(commonSystemLevel, commonSystemDisk)
 	}
 	validUntil := now.Add(quoteTTL)
 	if eipBillingEvidenceValidUntil.Before(validUntil) {
@@ -542,20 +581,32 @@ func excludedOffer(exclusions []cloudlease.PlacementExclusion, zone, computeType
 	})
 }
 
-func diskSelection(sizeGiB int) string {
-	return providerDiskESSD + ":" + providerDiskLevelPL0 + ":" + strconv.Itoa(sizeGiB) + "GiB"
+func diskSelectionWithLevel(level string, sizeGiB int) string {
+	return providerDiskESSD + ":" + level + ":" + strconv.Itoa(sizeGiB) + "GiB"
+}
+
+type computeShape struct {
+	vcpus       int
+	memoryBytes int64
 }
 
 type quoteGroup struct {
-	role          string
-	count         int
-	systemDiskGiB int
-	dataDiskGiB   int
+	role            string
+	count           int
+	vcpus           int
+	memoryBytes     int64
+	systemDiskGiB   int
+	systemDiskLevel string
+	dataDiskGiB     int
+	dataDiskLevel   string
 }
 
 type providerPlanShape struct {
 	vcpus              int
 	memoryBytes        int64
+	uniformCompute     bool
+	computeShapes      []computeShape
+	totalVCPUs         int
 	totalHosts         int
 	publicHosts        int
 	publicRole         string
@@ -566,7 +617,7 @@ type providerPlanShape struct {
 }
 
 // providerShapeFor validates only capabilities implemented by this adapter:
-// regular x86 PostPaid compute, one common type, ESSD PL0 disks, and one
+// regular x86 PostPaid compute, ESSD PL0/PL1/PL2 disks, and one
 // directly-associated EIP. Workload topology and role policy remain in use cases.
 func providerShapeFor(plan cloudlease.Plan) (providerPlanShape, error) {
 	if plan.Provider != ProviderName || plan.Region != RegionHangzhou || plan.Budget.Currency != "CNY" ||
@@ -580,18 +631,30 @@ func providerShapeFor(plan cloudlease.Plan) (providerPlanShape, error) {
 		return providerPlanShape{}, ErrUnsupportedPlan
 	}
 	shape := providerPlanShape{
-		vcpus: first.VCPUs, memoryBytes: first.MemoryBytes,
+		vcpus: first.VCPUs, memoryBytes: first.MemoryBytes, uniformCompute: true,
 		groups: make([]quoteGroup, 0, len(plan.HostGroups)),
 	}
 	for _, group := range plan.HostGroups {
-		if group.Count <= 0 || group.Compute.VCPUs != first.VCPUs || group.Compute.MemoryBytes != first.MemoryBytes ||
+		if group.Count <= 0 || group.Compute.VCPUs <= 0 || group.Compute.MemoryBytes <= 0 ||
 			!strings.EqualFold(group.Compute.Architecture, first.Architecture) ||
 			!strings.EqualFold(group.Compute.BillingModel, first.BillingModel) || group.Compute.AllowBurstable ||
 			len(group.DataDisks) != 1 {
 			return providerPlanShape{}, ErrUnsupportedPlan
 		}
-		systemGiB, systemOK := providerDiskGiB(group.SystemDisk, maxSystemDiskGiB)
-		dataGiB, dataOK := providerDiskGiB(group.DataDisks[0], maxDataDiskGiB)
+		if group.Compute.VCPUs != first.VCPUs || group.Compute.MemoryBytes != first.MemoryBytes {
+			shape.uniformCompute = false
+		}
+		cs := computeShape{vcpus: group.Compute.VCPUs, memoryBytes: group.Compute.MemoryBytes}
+		if !slices.Contains(shape.computeShapes, cs) {
+			shape.computeShapes = append(shape.computeShapes, cs)
+		}
+		groupVCPUs, vcpuOK := checkedIntMultiply(group.Compute.VCPUs, group.Count)
+		if !vcpuOK || shape.totalVCPUs > math.MaxInt-groupVCPUs {
+			return providerPlanShape{}, ErrUnsupportedPlan
+		}
+		shape.totalVCPUs += groupVCPUs
+		systemGiB, systemLevel, systemOK := providerDiskSpec(group.SystemDisk, maxSystemDiskGiB)
+		dataGiB, dataLevel, dataOK := providerDiskSpec(group.DataDisks[0], maxDataDiskGiB)
 		if !systemOK || !dataOK || shape.totalHosts > math.MaxInt-group.Count {
 			return providerPlanShape{}, ErrUnsupportedPlan
 		}
@@ -599,7 +662,10 @@ func providerShapeFor(plan cloudlease.Plan) (providerPlanShape, error) {
 		shape.systemDiskSizesGiB = appendUniqueInt(shape.systemDiskSizesGiB, systemGiB)
 		shape.dataDiskSizesGiB = appendUniqueInt(shape.dataDiskSizesGiB, dataGiB)
 		shape.groups = append(shape.groups, quoteGroup{
-			role: group.Role, count: group.Count, systemDiskGiB: systemGiB, dataDiskGiB: dataGiB,
+			role: group.Role, count: group.Count,
+			vcpus: group.Compute.VCPUs, memoryBytes: group.Compute.MemoryBytes,
+			systemDiskGiB: systemGiB, systemDiskLevel: systemLevel,
+			dataDiskGiB: dataGiB, dataDiskLevel: dataLevel,
 		})
 		switch {
 		case group.PublicIPv4:
@@ -618,7 +684,7 @@ func providerShapeFor(plan cloudlease.Plan) (providerPlanShape, error) {
 	// Quote v1 has one aggregate public-traffic ceiling and can therefore prove
 	// the retention-fee waiver only for one directly-associated EIP.
 	if shape.totalHosts <= 0 || shape.publicHosts != 1 || shape.peakBandwidthMbps <= 0 ||
-		shape.vcpus > math.MaxInt/shape.totalHosts {
+		shape.totalVCPUs <= 0 {
 		return providerPlanShape{}, ErrUnsupportedPlan
 	}
 	return shape, nil
@@ -643,16 +709,36 @@ func appendUniqueInt(values []int, value int) []int {
 	return append(values, value)
 }
 
-func providerDiskGiB(disk cloudlease.DiskPlan, maximumGiB int) (int, bool) {
+func validESSDLevelAndSize(level string, sizeGiB, maximumGiB int) (string, bool) {
+	if sizeGiB <= 0 || sizeGiB > maximumGiB {
+		return "", false
+	}
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case providerDiskLevelPL0:
+		return providerDiskLevelPL0, true
+	case providerDiskLevelPL1:
+		return providerDiskLevelPL1, sizeGiB >= minDiskGiBPL1
+	case providerDiskLevelPL2:
+		return providerDiskLevelPL2, sizeGiB >= minDiskGiBPL2
+	default:
+		return "", false
+	}
+}
+
+func providerDiskSpec(disk cloudlease.DiskPlan, maximumGiB int) (int, string, bool) {
 	if disk.CountPerHost != 1 || disk.SizeBytes <= 0 || disk.SizeBytes%bytesPerGiB != 0 ||
-		!strings.EqualFold(disk.Class, planDiskESSD) || !strings.EqualFold(disk.PerformanceLevel, providerDiskLevelPL0) {
-		return 0, false
+		!strings.EqualFold(disk.Class, planDiskESSD) {
+		return 0, "", false
 	}
 	sizeGiB := disk.SizeBytes / bytesPerGiB
 	if sizeGiB <= 0 || sizeGiB > int64(maximumGiB) {
-		return 0, false
+		return 0, "", false
 	}
-	return int(sizeGiB), true
+	level, ok := validESSDLevelAndSize(disk.PerformanceLevel, int(sizeGiB), maximumGiB)
+	if !ok {
+		return 0, "", false
+	}
+	return int(sizeGiB), level, true
 }
 
 func eligibleZones(zones []Zone) []Zone {
@@ -715,11 +801,129 @@ func latestUbuntu2404(images []Image) (Image, bool) {
 }
 
 type offer struct {
-	zone         string
-	instanceType string
-	imageID      string
-	cost         int64
-	lineItems    []cloudlease.QuoteLineItem
+	zone               string
+	instanceType       string
+	imageID            string
+	groupInstanceTypes map[string]string
+	groupImageIDs      map[string]string
+	cost               int64
+	lineItems          []cloudlease.QuoteLineItem
+}
+
+func (p *Provider) quoteHeterogeneousZone(
+	ctx context.Context,
+	request cloudlease.QuoteRequest,
+	shape providerPlanShape,
+	zone string,
+	typesByShape map[[2]int64][]InstanceType,
+	hours, trafficGiB int,
+	eipCost int64,
+	eipRetentionQuantity int,
+	eipRetentionCost int64,
+	availabilityEvidence map[string]map[string]int,
+) (*offer, int, bool, error) {
+	lineItems := make([]cloudlease.QuoteLineItem, 0, len(shape.groups)+2)
+	groupTypes := make(map[string]string, len(shape.groups))
+	groupImages := make(map[string]string, len(shape.groups))
+	total := int64(0)
+	checks := 0
+
+	for _, group := range shape.groups {
+		candidates := typesByShape[[2]int64{int64(group.vcpus), group.memoryBytes}]
+		var bestType, bestImage string
+		var bestGroupCost int64
+		var bestQuantity int
+
+		for _, candidate := range candidates {
+			if excludedOffer(request.Plan.Placement.ExcludedOffers, zone, candidate.ID) {
+				continue
+			}
+			checks++
+			avail, err := p.api.Availability(ctx, AvailabilityRequest{
+				Region: RegionHangzhou, Zone: zone, InstanceType: candidate.ID,
+				HostCount: group.count, SystemDiskSizesGiB: []int{group.systemDiskGiB},
+				DataDiskSizesGiB: []int{group.dataDiskGiB},
+			})
+			if err != nil {
+				return nil, checks, false, discoveryError("availability", err)
+			}
+			if !avail.Instance || !avail.SystemESSDPL0 || !avail.DataESSDPL0 {
+				recordAvailabilityEvidence(availabilityEvidence, "instance", avail.Instance, avail.InstanceReason)
+				recordAvailabilityEvidence(availabilityEvidence, "system_disk", avail.SystemESSDPL0, avail.SystemESSDPL0Reason)
+				recordAvailabilityEvidence(availabilityEvidence, "data_disk", avail.DataESSDPL0, avail.DataESSDPL0Reason)
+				continue
+			}
+			images, err := p.api.Images(ctx, RegionHangzhou, candidate.ID)
+			if err != nil {
+				return nil, checks, false, discoveryError("images", err)
+			}
+			img, found := latestUbuntu2404(images)
+			if !found {
+				continue
+			}
+			price, err := p.api.Price(ctx, hostPriceRequest(
+				zone, candidate.ID, img.ID,
+				group.systemDiskGiB, group.systemDiskLevel,
+				group.dataDiskGiB, group.dataDiskLevel,
+			))
+			if err := validatePrice(price, request.Plan.Budget.Currency, err); err != nil {
+				return nil, checks, false, discoveryError(group.role+" host price", err)
+			}
+			qty, ok := checkedIntMultiply(group.count, hours)
+			if !ok {
+				return nil, checks, false, discoveryError(group.role+" quantity overflow", nil)
+			}
+			cost, ok := checkedMultiply(price.UnitCostMicros, int64(qty))
+			if !ok {
+				return nil, checks, false, discoveryError(group.role+" price overflow", nil)
+			}
+			if bestType == "" || cost < bestGroupCost || (cost == bestGroupCost && candidate.ID < bestType) {
+				bestType = candidate.ID
+				bestImage = img.ID
+				bestGroupCost = cost
+				bestQuantity = qty
+			}
+		}
+		if bestType == "" {
+			return nil, checks, false, nil
+		}
+		var ok bool
+		total, ok = checkedAdd(total, bestGroupCost)
+		if !ok {
+			return nil, checks, false, discoveryError("host price overflow", nil)
+		}
+		groupTypes[group.role] = bestType
+		groupImages[group.role] = bestImage
+		lineItems = append(lineItems, cloudlease.QuoteLineItem{
+			Kind: "postpaid_host_hour", Role: group.role, Quantity: bestQuantity, CostMicros: bestGroupCost,
+		})
+	}
+
+	var ok bool
+	total, ok = checkedAdd(total, eipCost)
+	if !ok {
+		return nil, checks, false, discoveryError("lease price overflow", nil)
+	}
+	total, ok = checkedAdd(total, eipRetentionCost)
+	if !ok {
+		return nil, checks, false, discoveryError("EIP retention price overflow", nil)
+	}
+	lineItems = append(lineItems,
+		cloudlease.QuoteLineItem{
+			Kind: "eip_public_egress_gib", Role: shape.publicRole,
+			Quantity: trafficGiB, CostMicros: eipCost,
+		},
+		cloudlease.QuoteLineItem{
+			Kind: "eip_retention_policy_risk_hour", Role: shape.publicRole,
+			Quantity: eipRetentionQuantity, CostMicros: eipRetentionCost,
+		},
+	)
+	firstRole := shape.groups[0].role
+	return &offer{
+		zone: zone, instanceType: groupTypes[firstRole], imageID: groupImages[firstRole],
+		groupInstanceTypes: groupTypes, groupImageIDs: groupImages,
+		cost: total, lineItems: lineItems,
+	}, checks, true, nil
 }
 
 func (p *Provider) quoteOffer(ctx context.Context, request cloudlease.QuoteRequest, shape providerPlanShape, zone, instanceType, imageID string, hours, trafficGiB int, eipCost int64, eipRetentionQuantity int, eipRetentionCost int64) (offer, error) {
@@ -727,7 +931,9 @@ func (p *Provider) quoteOffer(ctx context.Context, request cloudlease.QuoteReque
 	total := int64(0)
 	for _, group := range shape.groups {
 		price, err := p.api.Price(ctx, hostPriceRequest(
-			zone, instanceType, imageID, group.systemDiskGiB, group.dataDiskGiB,
+			zone, instanceType, imageID,
+			group.systemDiskGiB, group.systemDiskLevel,
+			group.dataDiskGiB, group.dataDiskLevel,
 		))
 		if err := validatePrice(price, request.Plan.Budget.Currency, err); err != nil {
 			return offer{}, discoveryError(group.role+" host price", err)
@@ -772,12 +978,12 @@ func (p *Provider) quoteOffer(ctx context.Context, request cloudlease.QuoteReque
 	}, nil
 }
 
-func hostPriceRequest(zone, instanceType, imageID string, systemDiskGiB, dataDiskGiB int) PriceRequest {
+func hostPriceRequest(zone, instanceType, imageID string, systemDiskGiB int, systemDiskLevel string, dataDiskGiB int, dataDiskLevel string) PriceRequest {
 	return PriceRequest{
 		Kind: PriceKindHost, Region: RegionHangzhou, Zone: zone,
 		InstanceType: instanceType, ImageID: imageID, BillingModel: providerBillingPostPaid,
-		SystemDiskGiB: systemDiskGiB, SystemDiskClass: providerDiskESSD, SystemDiskLevel: providerDiskLevelPL0,
-		DataDiskGiB: dataDiskGiB, DataDiskClass: providerDiskESSD, DataDiskLevel: providerDiskLevelPL0,
+		SystemDiskGiB: systemDiskGiB, SystemDiskClass: providerDiskESSD, SystemDiskLevel: systemDiskLevel,
+		DataDiskGiB: dataDiskGiB, DataDiskClass: providerDiskESSD, DataDiskLevel: dataDiskLevel,
 	}
 }
 

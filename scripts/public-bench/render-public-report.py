@@ -59,6 +59,7 @@ def populate_step_vars(
     avg_disk_mibs = round(avg([float(n.get("disk_write_mibs", 0.0)) for n in tel_nodes]), 1)
     avg_disk_iops = int(round(avg([float(n.get("disk_write_iops", 0.0)) for n in tel_nodes])))
 
+    values[f"{prefix}_OFFERED"] = fmt_num(step.get("offered_qps", 0), 0)
     values[f"{prefix}_DONE"] = fmt_num(step.get("completed_qps", 0.0), 1)
     values[f"{prefix}_P50"] = fmt_num(step.get("sendack_p50_ms", 0.0), 1)
     values[f"{prefix}_P95"] = fmt_num(step.get("sendack_p95_ms", 0.0), 1)
@@ -226,18 +227,62 @@ def build_values(bundle_dir: Path) -> tuple[dict[str, str], list[dict[str, Any]]
     # Connection ladder.
     conn = load_json_opt(results_dir / "connections" / "summary.json")
     if conn:
+        node_count = max(1, len(nodes))
         values["CONN_PER_NODE_MAX"] = str(conn.get("per_node_max", ""))
         values["CONN_CLUSTER_TOTAL"] = str(conn.get("cluster_total", ""))
         values["CONN_IDLE_CPU_PCT"] = str(conn.get("idle_cpu_pct", ""))
         values["RSS_MIB_PER_10K_CONN"] = str(conn.get("rss_mib_per_10k_conn", ""))
         steps = conn.get("steps") or {}
-        for k, pfx in [("0", "CONN_0"), ("30k", "CONN_30K"), ("150k", "CONN_150K"), ("300k", "CONN_300K"), ("ws_150k", "CONN_WS_150K")]:
-            item = steps.get(k) or {}
-            if item:
-                values[f"{pfx}_CPU"] = str(item.get("cpu_pct", ""))
-                values[f"{pfx}_RSS_MIB"] = str(item.get("rss_mib", ""))
-                if "slope_mib_per_10k" in item:
-                    values[f"{pfx}_SLOPE"] = str(item["slope_mib_per_10k"])
+
+        def _parse_conn_key(raw_key: str) -> int:
+            s = raw_key.lower().removeprefix("ws_").strip()
+            if s.endswith("k") and s[:-1].isdigit():
+                return int(s[:-1]) * 1000
+            if s.endswith("m") and s[:-1].isdigit():
+                return int(s[:-1]) * 1000000
+            return int(s) if s.isdigit() else -1
+
+        def _set_conn_vars(pfx: str, item: dict[str, Any]) -> None:
+            if not item:
+                return
+            values[f"{pfx}_CPU"] = str(item.get("cpu_pct", ""))
+            values[f"{pfx}_RSS_MIB"] = str(item.get("rss_mib", ""))
+            if "slope_mib_per_10k" in item:
+                values[f"{pfx}_SLOPE"] = str(item["slope_mib_per_10k"])
+
+        _set_conn_vars("CONN_0", steps.get("0") or {})
+
+        tcp_pairs = sorted(
+            [( _parse_conn_key(k), k, v ) for k, v in steps.items() if k != "0" and not k.startswith("ws_") and _parse_conn_key(k) > 0],
+            key=lambda x: x[0],
+        )
+        ws_pairs = sorted(
+            [( _parse_conn_key(k), k, v ) for k, v in steps.items() if k.startswith("ws_") and _parse_conn_key(k) > 0],
+            key=lambda x: x[0],
+        )
+
+        # Populate positional step totals/per-node and backfill legacy CONN_30K/150K/300K/WS_150K variables.
+        legacy_tcp_prefixes = ["CONN_30K", "CONN_150K", "CONN_300K"]
+        for idx, pfx in enumerate(legacy_tcp_prefixes):
+            step_idx = idx + 1
+            if idx < len(tcp_pairs):
+                cnt, _, item = tcp_pairs[idx]
+                values[f"CONN_STEP{step_idx}_TOTAL"] = f"{cnt:,}"
+                values[f"CONN_STEP{step_idx}_PER_NODE"] = f"{cnt // node_count:,}"
+                _set_conn_vars(pfx, item)
+                _set_conn_vars(f"CONN_STEP{step_idx}", item)
+
+        if ws_pairs:
+            ws_cnt, _, ws_item = ws_pairs[-1]
+            values["CONN_WS_TOTAL"] = f"{ws_cnt:,}"
+            values["CONN_WS_PER_NODE"] = f"{ws_cnt // node_count:,}"
+            _set_conn_vars("CONN_WS_150K", ws_item)
+            _set_conn_vars("CONN_WS", ws_item)
+
+        # Exact legacy keys still override if explicitly present.
+        for k, pfx in [("30k", "CONN_30K"), ("150k", "CONN_150K"), ("300k", "CONN_300K"), ("ws_150k", "CONN_WS_150K")]:
+            if k in steps:
+                _set_conn_vars(pfx, steps[k] or {})
 
     # Login & conversation sync storm.
     ls = load_json_opt(results_dir / "login-storm" / "summary.json")

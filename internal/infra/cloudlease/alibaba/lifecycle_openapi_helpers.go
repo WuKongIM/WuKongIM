@@ -149,8 +149,8 @@ func (a *OpenAPI) waitCreatedHostAssets(ctx context.Context, request HostCreateR
 					dataDisk = disk
 				}
 			}
-			if validCreatedDisk(systemDisk, instanceID, request.SystemDiskGiB) &&
-				validCreatedDisk(dataDisk, instanceID, request.DataDiskGiB) {
+			if validCreatedDiskWithLevel(systemDisk, instanceID, request.SystemDiskGiB, request.SystemDiskLevel) &&
+				validCreatedDiskWithLevel(dataDisk, instanceID, request.DataDiskGiB, request.DataDiskLevel) {
 				if tagErr := a.tagECSResourceIDs(request.Region, "disk", []string{systemDisk.DiskID, dataDisk.DiskID}, tags); tagErr != nil {
 					return nil, tagErr
 				}
@@ -184,8 +184,15 @@ func (a *OpenAPI) waitCreatedHostAssets(ctx context.Context, request HostCreateR
 }
 
 func validCreatedDisk(disk createdDiskJSON, instanceID string, sizeGiB int) bool {
+	return validCreatedDiskWithLevel(disk, instanceID, sizeGiB, providerDiskLevelPL0)
+}
+
+func validCreatedDiskWithLevel(disk createdDiskJSON, instanceID string, sizeGiB int, expectedLevel string) bool {
+	if expectedLevel == "" {
+		expectedLevel = providerDiskLevelPL0
+	}
 	return disk.DiskID != "" && disk.InstanceID == instanceID && instanceID != "" && disk.Category == providerDiskESSD &&
-		disk.PerformanceLevel == providerDiskLevelPL0 && disk.Size == int32(sizeGiB)
+		disk.PerformanceLevel == expectedLevel && disk.Size == int32(sizeGiB)
 }
 
 func (a *OpenAPI) describeCreatedHost(region, instanceID string) (createdInstanceJSON, []createdDiskJSON, createdENIJSON, error) {

@@ -228,7 +228,7 @@ func TestProviderQuoteRejectsUnsupportedProviderCapabilityBeforeDiscovery(t *tes
 		{name: "billing", change: func(plan *cloudlease.Plan) { plan.HostGroups[0].Compute.BillingModel = "spot" }},
 		{name: "burstable", change: func(plan *cloudlease.Plan) { plan.HostGroups[0].Compute.AllowBurstable = true }},
 		{name: "architecture", change: func(plan *cloudlease.Plan) { plan.HostGroups[0].Compute.Architecture = "arm64" }},
-		{name: "mixed compute", change: func(plan *cloudlease.Plan) { plan.HostGroups[1].Compute.VCPUs = 8 }},
+		{name: "zero compute vcpus", change: func(plan *cloudlease.Plan) { plan.HostGroups[1].Compute.VCPUs = 0 }},
 		{name: "disk class", change: func(plan *cloudlease.Plan) { plan.HostGroups[0].DataDisks[0].Class = "cloud" }},
 		{name: "fractional disk", change: func(plan *cloudlease.Plan) { plan.HostGroups[0].DataDisks[0].SizeBytes++ }},
 		{name: "multiple data disks", change: func(plan *cloudlease.Plan) {

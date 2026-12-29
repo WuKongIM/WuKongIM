@@ -1130,11 +1130,11 @@ func (a *OpenAPI) Price(ctx context.Context, request PriceRequest) (Price, error
 		SetAmount(1)
 	switch request.Kind {
 	case PriceKindHost:
+		sysLevel, sysOK := validESSDLevelAndSize(request.SystemDiskLevel, request.SystemDiskGiB, maxSystemDiskGiB)
+		dataLevel, dataOK := validESSDLevelAndSize(request.DataDiskLevel, request.DataDiskGiB, maxDataDiskGiB)
 		if request.BillingModel != providerBillingPostPaid || request.Zone == "" || request.InstanceType == "" || request.ImageID == "" ||
-			request.SystemDiskGiB <= 0 || request.SystemDiskGiB > maxSystemDiskGiB ||
-			request.SystemDiskClass != providerDiskESSD || request.SystemDiskLevel != providerDiskLevelPL0 ||
-			request.DataDiskGiB <= 0 || request.DataDiskGiB > maxDataDiskGiB ||
-			request.DataDiskClass != providerDiskESSD || request.DataDiskLevel != providerDiskLevelPL0 {
+			request.SystemDiskClass != providerDiskESSD || !sysOK ||
+			request.DataDiskClass != providerDiskESSD || !dataOK {
 			return Price{}, ErrInvalidConfig
 		}
 		providerRequest.
@@ -1147,11 +1147,11 @@ func (a *OpenAPI) Price(ctx context.Context, request PriceRequest) (Price, error
 			SetSpotStrategy(providerSpotNoSpot).
 			SetSystemDisk((&ecs.DescribePriceRequestSystemDisk{}).
 				SetCategory(request.SystemDiskClass).
-				SetPerformanceLevel(request.SystemDiskLevel).
+				SetPerformanceLevel(sysLevel).
 				SetSize(int32(request.SystemDiskGiB))).
 			SetDataDisk([]*ecs.DescribePriceRequestDataDisk{(&ecs.DescribePriceRequestDataDisk{}).
 				SetCategory(request.DataDiskClass).
-				SetPerformanceLevel(request.DataDiskLevel).
+				SetPerformanceLevel(dataLevel).
 				SetSize(int64(request.DataDiskGiB))})
 	case PriceKindEIPTraffic:
 		if request.InternetCharge != providerInternetPayTraffic || request.PeakBandwidthMbps <= 0 || request.PeakBandwidthMbps > math.MaxInt32 {

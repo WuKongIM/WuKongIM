@@ -24,8 +24,9 @@ It does not choose Lease policy, deploy WuKongIM, or run workloads.
 ## Main Flows
 
 1. Quote validates region capabilities, paginates completely, finds exact
-   4-CPU/8-GiB capacity, checks quota and image facts, and returns the lowest
-   complete postpaid estimate including the versioned EIP risk allowance.
+   requested compute shapes (uniform or per-role) and ESSD `PL0`/`PL1`/`PL2`
+   capacity, checks quota and image facts, and returns the lowest complete
+   postpaid estimate including the versioned EIP risk allowance.
    It joins at most two independent offer reads with separate ECS clients,
    then reduces results in catalog order within the original freshness bound.
 2. Acquire creates one tagged VPC, vSwitch, security group, three service
