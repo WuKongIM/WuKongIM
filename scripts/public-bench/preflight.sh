@@ -161,7 +161,7 @@ hosts_file, output_dir, profile, script_dir = sys.argv[1:5]
 
 def parse_simple_hosts(path: pathlib.Path) -> dict:
     # Minimal YAML subset parser so hosts.yaml needs zero external PyYAML dependency.
-    data = {"service_nodes": [], "load_node": {}}
+    data = {"service_nodes": [], "load_node": {}, "load_workers": []}
     section = None
     current_node = None
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -179,10 +179,10 @@ def parse_simple_hosts(path: pathlib.Path) -> dict:
             data[k.strip()] = v.strip().strip('"').strip("'")
             section = None
             continue
-        if section == "service_nodes":
+        if section in ("service_nodes", "load_workers"):
             if stripped.startswith("- "):
                 current_node = {}
-                data["service_nodes"].append(current_node)
+                data[section].append(current_node)
                 stripped = stripped[2:].strip()
             if current_node is not None and ":" in stripped:
                 k, v = stripped.split(":", 1)
@@ -321,6 +321,36 @@ except Exception:
 load_host_id = subprocess.run(["sh", "-c", "cat /etc/machine-id 2>/dev/null || hostname"], check=True, capture_output=True, text=True).stdout.strip()
 load_cli_sha = subprocess.run(["sh", "-c", "sha256sum $(command -v wkcli) | awk '{print $1}'"], check=True, capture_output=True, text=True).stdout.strip()
 
+load_workers_env = []
+for idx, lw in enumerate(cfg.get("load_workers") or []):
+    lw_host = lw["host"]
+    lw_id = lw.get("id", idx + 1)
+    lw_out = ssh_run(
+        lw_host,
+        "set -euo pipefail; "
+        "CLI_PATH=$(command -v wkcli || true); "
+        "echo HOST_ID=$(cat /etc/machine-id 2>/dev/null || hostname); "
+        "echo ARCH=$(uname -m); "
+        "echo CPU_CORES=$(nproc); "
+        "echo RAM_GIB=$(awk '/MemTotal/{printf \"%d\", ($2+524288)/1024/1024}' /proc/meminfo); "
+        "echo NOFILE=$(ulimit -n); "
+        "if [ -n \"$CLI_PATH\" ]; then echo CLI_SHA=$(sha256sum \"$CLI_PATH\" | awk '{print $1}'); else echo CLI_SHA=; fi",
+    )
+    lw_kv = {}
+    for line in lw_out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            lw_kv[k] = v.strip()
+    load_workers_env.append({
+        "id": lw_id,
+        "host_id": lw_kv.get("HOST_ID", ""),
+        "arch": lw_kv.get("ARCH", ""),
+        "cpu_spec": f"{lw_kv.get('CPU_CORES', '0')} vCPU",
+        "ram_gib": int(lw_kv.get("RAM_GIB", "0") or 0),
+        "nofile_limit": int(lw_kv.get("NOFILE", "0") or 0),
+        "wkcli_sha256": lw_kv.get("CLI_SHA", ""),
+    })
+
 env_doc = {
     "schema": "wukongim/public-benchmark-env/v1",
     "profile": profile,
@@ -347,6 +377,8 @@ env_doc = {
         "wkcli_sha256": load_cli_sha,
     },
 }
+if load_workers_env:
+    env_doc["load_workers"] = load_workers_env
 hw_doc = {
     "schema": "wukongim/public-benchmark-hardware/v1",
     "inter_node_rtt_p50_ms": rtt_p50,

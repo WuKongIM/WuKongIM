@@ -249,3 +249,165 @@ func TestValidCreatedDiskRequiresExactRequestedPerformanceLevel(t *testing.T) {
 		t.Fatal("validCreatedDiskWithLevel rejected exact matching PL2 disk")
 	}
 }
+
+func flagshipSevenHostMultiLoadPlan(now time.Time) cloudlease.Plan {
+	serviceCompute := cloudlease.ComputePlan{
+		VCPUs: 16, MemoryBytes: 64 << 30, Architecture: "x86_64",
+		BillingModel: "postpaid", AllowBurstable: false,
+	}
+	loadCompute := cloudlease.ComputePlan{
+		VCPUs: 8, MemoryBytes: 16 << 30, Architecture: "x86_64",
+		BillingModel: "postpaid", AllowBurstable: false,
+	}
+	systemPL1 := cloudlease.DiskPlan{
+		Role: "system", CountPerHost: 1, SizeBytes: 40 << 30, Class: "essd", PerformanceLevel: "PL1",
+	}
+	expiresAt := now.Add(4 * time.Hour)
+	return cloudlease.Plan{
+		Schema: cloudlease.PlanSchemaV1, LeaseID: "lease-1m-7vm", RequestID: "req-1m-7vm",
+		Provider: ProviderName, Region: RegionHangzhou, Repository: "WuKongIM/WuKongIM", Operator: "tester",
+		ExpiresAt: expiresAt,
+		Budget:    cloudlease.Budget{Currency: "CNY", LimitMicros: 300_000_000, CommittedMicros: 0},
+		Tags: map[string]string{
+			"stage":                     "public-bench",
+			"alibaba_instance_families": "g8i,g7,c8i,c7",
+		},
+		Network: cloudlease.NetworkPlan{
+			Isolated: true, SingleZone: true, ConservativePublicEgressBytes: 4 << 30,
+			InitialAccess: []cloudlease.AccessGrant{{
+				ID: "public-ssh", TargetRole: "load", Protocol: cloudlease.ProtocolTCP,
+				PortFrom: 22, PortTo: 22, SourcePrefix: netip.MustParsePrefix("0.0.0.0/0"), Until: expiresAt,
+			}},
+		},
+		HostGroups: []cloudlease.HostGroupPlan{
+			{
+				Role: "service", Count: 3, Compute: serviceCompute, SystemDisk: systemPL1,
+				DataDisks: []cloudlease.DiskPlan{{
+					Role: "data", CountPerHost: 1, SizeBytes: 1024 << 30, Class: "essd", PerformanceLevel: "PL2",
+				}},
+			},
+			{
+				Role: "load", Count: 1, Compute: loadCompute, SystemDisk: systemPL1,
+				DataDisks: []cloudlease.DiskPlan{{
+					Role: "data", CountPerHost: 1, SizeBytes: 200 << 30, Class: "essd", PerformanceLevel: "PL1",
+				}},
+				PublicIPv4: true, InternetEgress: true, PeakBandwidthMbps: 50,
+			},
+			{
+				Role: "load-worker", Count: 3, Compute: loadCompute, SystemDisk: systemPL1,
+				DataDisks: []cloudlease.DiskPlan{{
+					Role: "data", CountPerHost: 1, SizeBytes: 40 << 30, Class: "essd", PerformanceLevel: "PL1",
+				}},
+			},
+		},
+	}
+}
+
+func TestAlibabaInstanceFamiliesFilterRejectsMalformedTagsFailClosed(t *testing.T) {
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	badValues := []string{
+		"g8i,",
+		",g8i",
+		"ecs.g8i",
+		"G8I",
+		"g8i,*",
+		"g8i, c8i",
+	}
+	for _, bad := range badValues {
+		t.Run(bad, func(t *testing.T) {
+			api := flagshipReadAPI()
+			provider := New(api, Options{Now: func() time.Time { return now }})
+			controller := cloudlease.NewController(provider, func() time.Time { return now })
+			plan := flagshipSevenHostMultiLoadPlan(now)
+			plan.Tags["alibaba_instance_families"] = bad
+			if _, err := controller.Quote(context.Background(), plan); !errors.Is(err, ErrUnsupportedPlan) {
+				t.Fatalf("Quote(%q) error = %v, want ErrUnsupportedPlan", bad, err)
+			}
+		})
+	}
+}
+
+func TestSevenHostMultiLoadFleetFiltersToHighConnectionFamiliesAndChecksAggregateShapeStock(t *testing.T) {
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	img := []Image{{
+		ID:           "ubuntu_24_04_x64_20G_alibase_20261222.vhd",
+		CreationTime: time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC),
+		Official:     true, CloudInit: true, Architecture: "x86_64",
+	}}
+	api := &fakeReadAPI{
+		accountHash: "sha256:account",
+		zones:       []Zone{{ID: "cn-hangzhou-b", SupportsESSD: true}},
+		instanceTypes: []InstanceType{
+			// Lower-connection families that are cheaper MUST be filtered out by alibaba_instance_families.
+			{ID: "ecs.u2a-c1m4.4xlarge", Architecture: "x86_64", VCPUs: 16, MemoryBytes: 64 << 30, FamilyLevel: "EnterpriseLevel"},
+			{ID: "ecs.g8a.4xlarge", Architecture: "x86_64", VCPUs: 16, MemoryBytes: 64 << 30, FamilyLevel: "EnterpriseLevel"},
+			{ID: "ecs.g8i.4xlarge", Architecture: "x86_64", VCPUs: 16, MemoryBytes: 64 << 30, FamilyLevel: "EnterpriseLevel"},
+			{ID: "ecs.u2a-c1m2.2xlarge", Architecture: "x86_64", VCPUs: 8, MemoryBytes: 16 << 30, FamilyLevel: "EnterpriseLevel"},
+			{ID: "ecs.c8i.2xlarge", Architecture: "x86_64", VCPUs: 8, MemoryBytes: 16 << 30, FamilyLevel: "EnterpriseLevel"},
+		},
+		images: map[string][]Image{
+			"ecs.u2a-c1m4.4xlarge": img,
+			"ecs.g8a.4xlarge":      img,
+			"ecs.g8i.4xlarge":      img,
+			"ecs.u2a-c1m2.2xlarge": img,
+			"ecs.c8i.2xlarge":      img,
+		},
+		availability: map[string]Availability{
+			offerKey("cn-hangzhou-b", "ecs.u2a-c1m4.4xlarge"): {Instance: true, SystemESSDPL0: true, DataESSDPL0: true},
+			offerKey("cn-hangzhou-b", "ecs.g8a.4xlarge"):      {Instance: true, SystemESSDPL0: true, DataESSDPL0: true},
+			offerKey("cn-hangzhou-b", "ecs.g8i.4xlarge"):      {Instance: true, SystemESSDPL0: true, DataESSDPL0: true},
+			offerKey("cn-hangzhou-b", "ecs.u2a-c1m2.2xlarge"): {Instance: true, SystemESSDPL0: true, DataESSDPL0: true},
+			offerKey("cn-hangzhou-b", "ecs.c8i.2xlarge"):      {Instance: true, SystemESSDPL0: true, DataESSDPL0: true},
+		},
+		quotas:   map[string]VCPUQuota{"cn-hangzhou-b": {Limit: 96, Used: 16}}, // exact 80 vCPUs free (3*16 + 1*8 + 3*8)
+		eipQuota: EIPQuota{Limit: 20, Used: 0},
+		hostPrices: map[string]int64{
+			priceKey("cn-hangzhou-b", "ecs.u2a-c1m4.4xlarge", 1024): 4_000_000,
+			priceKey("cn-hangzhou-b", "ecs.g8a.4xlarge", 1024):      5_000_000,
+			priceKey("cn-hangzhou-b", "ecs.g8i.4xlarge", 1024):      6_500_000,
+			priceKey("cn-hangzhou-b", "ecs.u2a-c1m2.2xlarge", 200):  1_500_000,
+			priceKey("cn-hangzhou-b", "ecs.u2a-c1m2.2xlarge", 40):   1_200_000,
+			priceKey("cn-hangzhou-b", "ecs.c8i.2xlarge", 200):       2_400_000,
+			priceKey("cn-hangzhou-b", "ecs.c8i.2xlarge", 40):        2_100_000,
+		},
+		eipPrice: Price{Currency: "CNY", UnitCostMicros: 800_000},
+	}
+
+	lifecycleAPI := newLifecycleAPIStub()
+	provider := NewLifecycle(api, lifecycleAPI, Options{Now: func() time.Time { return now }})
+	controller := cloudlease.NewController(provider, func() time.Time { return now })
+	plan := flagshipSevenHostMultiLoadPlan(now)
+
+	quote, err := controller.Quote(context.Background(), plan)
+	if err != nil {
+		t.Fatalf("Quote() error = %v", err)
+	}
+	if got := quote.Selection["service_instance_type"]; got != "ecs.g8i.4xlarge" {
+		t.Fatalf("service_instance_type = %q, want ecs.g8i.4xlarge (filtering out u2a and g8a)", got)
+	}
+	if got := quote.Selection["load_instance_type"]; got != "ecs.c8i.2xlarge" {
+		t.Fatalf("load_instance_type = %q, want ecs.c8i.2xlarge (filtering out u2a)", got)
+	}
+	if got := quote.Selection["load-worker_instance_type"]; got != "ecs.c8i.2xlarge" {
+		t.Fatalf("load-worker_instance_type = %q, want ecs.c8i.2xlarge", got)
+	}
+
+	// Verify AvailabilityRequest for ecs.c8i.2xlarge checked aggregate 4-host stock (1 load + 3 load-worker).
+	sawAggregate4HostCheck := false
+	for _, ar := range api.availabilityRequests {
+		if ar.InstanceType == "ecs.c8i.2xlarge" && ar.HostCount == 4 {
+			sawAggregate4HostCheck = true
+		}
+	}
+	if !sawAggregate4HostCheck {
+		t.Fatalf("expected aggregate HostCount=4 availability check for ecs.c8i.2xlarge across load + load-worker, got %#v", api.availabilityRequests)
+	}
+
+	receipt, err := controller.AcquireWithBootstrap(context.Background(), plan, quote, lifecycleBootstrap(t))
+	if err != nil {
+		t.Fatalf("AcquireWithBootstrap() error = %v", err)
+	}
+	if receipt.State != cloudlease.StateActive || len(lifecycleAPI.hostRequests) != 7 {
+		t.Fatalf("Acquire receipt state=%s hosts=%d, want active and 7 hosts", receipt.State, len(lifecycleAPI.hostRequests))
+	}
+}

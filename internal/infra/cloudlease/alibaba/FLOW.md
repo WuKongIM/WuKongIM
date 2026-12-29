@@ -24,13 +24,15 @@ It does not choose Lease policy, deploy WuKongIM, or run workloads.
 ## Main Flows
 
 1. Quote validates region capabilities, paginates completely, finds exact
-   requested compute shapes (uniform or per-role) and ESSD `PL0`/`PL1`/`PL2`
+   requested compute shapes (uniform or per-role, optionally bounded by
+   `alibaba_instance_families`) and ESSD `PL0`/`PL1`/`PL2`
    capacity, checks quota and image facts, and returns the lowest complete
    postpaid estimate including the versioned EIP risk allowance.
    It joins at most two independent offer reads with separate ECS clients,
    then reduces results in catalog order within the original freshness bound.
-2. Acquire creates one tagged VPC, vSwitch, security group, three service
-   nodes, one load node, ESSD disks, and one EIP, then reconstructs an exact
+2. Acquire creates one tagged VPC, vSwitch, security group, all requested
+   private and single-public host groups (such as service, load, and
+   load-worker), ESSD disks, and one EIP, then reconstructs an exact
    receipt from provider inventory.
 3. Inspect, list, release, and sweep use complete tagged inventory; release
    deletes dependencies in bounded order and proves the lease empty.
