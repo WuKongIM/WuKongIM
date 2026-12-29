@@ -18,12 +18,12 @@
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multi-arch"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/?lang=ru"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 живых демо"></a>
-  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.4%20Audited-0E8A16?style=flat-square" alt="v3.4.4 Audited Benchmarks"></a>
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.5%20Audited-0E8A16?style=flat-square" alt="v3.4.5 Audited Benchmarks"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/?lang=ru"><strong>Попробовать 15 живых демо ↗</strong></a> ·
-  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>Бенчмарки (v3.4.4) ↗</strong></a> ·
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>Бенчмарки (v3.4.5) ↗</strong></a> ·
   <a href="#быстрый-старт-за-30-секунд">Быстрый старт</a> ·
   <a href="#почему-wukongim">Архитектура</a> ·
   <a href="https://docs.githubim.com/en/">Документация</a> ·
@@ -167,20 +167,34 @@
 | **Расширяемость и наблюдаемость** | Песочница `.wkp`-плагинов с горячей перезагрузкой, встроенный Web Manager, комплектный Prometheus, единый CLI `wkcli` (`top`, `bench`, `db`, `migrate`) и Operations MCP в режиме только чтения. |
 | **100% владение инфраструктурой** | Лицензия Apache 2.0. Ваше приложение полностью контролирует интерфейс, учётные записи, права доступа и данные. |
 
-### Подтверждённые облачные бенчмарки (`v3.4.4`)
+### Подтверждённые облачные бенчмарки (`v3.4.5`)
 
-Измерено на **4 изолированных хостах Alibaba Cloud в одной AZ** (**3 × `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** серверов + **1 выделенный генератор нагрузки**) на официальном бинарнике `v3.4.4` (`--profile full-qualification` · **256 хеш-слотов · кворум из 3 реплик с `fsync` · токен-авторизация · предварительно наполненная база `23.29 GiB` · несжимаемый 1 KiB payload высокой энтропии**, тройная перекрёстная проверка по Linux `/proc` с `audit-check.json: passed`):
+<p align="center">
+  <a href="https://docs.githubim.com/en/server/benchmarks/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../images/benchmarks/benchmark-overview-en-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="../images/benchmarks/benchmark-overview-en-light.svg">
+      <img src="../images/benchmarks/benchmark-overview-en-dark.svg" alt="WuKongIM v3.4.5 Audited Alibaba Cloud Cluster Benchmark" width="100%">
+    </picture>
+  </a>
+</p>
 
-| Направление | Измеренный результат (`v3.4.4`) |
+<p align="center">
+  <a href="https://docs.githubim.com/en/server/benchmarks/">
+    <img src="../images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 Live Web Manager & Benchmark Terminal (1,000,000 Live Connections)" width="100%">
+  </a><br>
+  <sub>▶ Реальная съёмка кластера Alibaba Cloud (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 выделенных узла нагрузки). Нажмите, чтобы посмотреть 45-секундное видео и таблицу подбора серверов по DAU.</sub>
+</p>
+
+| Ключевая метрика для CTO | Реальный результат в Alibaba Cloud (`v3.4.5`) |
 | --- | --- |
-| **Надёжная запись (3 реплики, `fsync`)** | **`17,914.4 SEND/s`** (0 ошибок · `SENDACK P99 148.4 мс` · `RECV P99 13.9 мс`; при `5,000 SEND/s`: `SENDACK P99 25.3 мс` · `RECV P99 8.4 мс`) |
-| **Транзиентная пересылка (`no_persist=1`)** | **`19,999.9 msg/s`** (`SENDACK P99 17.6 мс` · `RECV P99 8.3 мс`) |
-| **Долгие соединения (heartbeat 30 с)** | **`300,000` WKProto TCP** (`100k`/узел, `7.3%` CPU, `3,327 MiB` RSS) и **`150,000` WebSocket** (`3.0%` CPU, `1,659 MiB` RSS) — `0` ошибок |
-| **Шторм логинов и синхронизации диалогов** | **`2,376.3 logins/s`** (50 диалогов, sync P99 `8.1 мс`) · **`739.3 logins/s`** (200 диалогов со скрытыми, sync P99 `27.6 мс`) |
-| **Изоляция группы на 100 000 участников** | **`13,664.1 RECV/s`** (`5,000` активных онлайн-получателей, исход `181.0 Mbps`; сдвиг 1v1 `RECV P99` **`+8.4 мс`**) |
-| **AI / Agent и отказоустойчивость** | Избирательное пробуждение `AgentGroup` **`-98.0%`** фан-аута (`0` утечек); онлайн-бэкап `50 MiB/s` **`0.0%` QPS Δ** (`+0.6 мс` P99 Δ); отказ `SIGKILL` — **0 потерь подтверждённых сообщений** |
+| **Одновременные живые соединения** | **`1,000,000` TCP** (`333,333`/узел · `6.2%` CPU на heartbeat) и **`300,000` WebSocket** — `0` ошибок |
+| **Устойчивая пропускная способность** | **`35,000.0 msg/s`** (3 реплики Raft `fsync`, 1 KiB высокая энтропия; пик `42,444.8/s`) · **`94,557.9 msg/s`** (`no_persist=1` сигналинг) |
+| **Сквозная задержка доставки** | **`11.0 мс` `RECV P99`** — прямая отправка в сокет после Raft-кворума, **0 потерь сообщений** |
+| **Изоляция группы 100k и Multi-Agent** | Фан-аут в группе на 100 000 участников (**`12,220.0 RECV/s`**) сдвигает P99 личных чатов 1v1 всего на **`+18.9 мс`**; `AgentGroup` снижает рассылку на **`98.0%`** |
+| **Отказоустойчивость `kill -9` и TCO** | Восстановление после `SIGKILL` лидера за **`4.6 с`** (**0 потерь**); единый бинарник экономит **55%+ бюджета облака** без MySQL, Redis и Kafka |
 
-> Подробнее: [Обзор и расчёт мощностей](https://docs.githubim.com/en/server/benchmarks/), [Результаты по сценариям и точки перегиба](https://docs.githubim.com/en/server/benchmarks/results/), [Методика без накруток](https://docs.githubim.com/en/server/benchmarks/methodology/) и [Аудированный пакет доказательств (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst) — или воспроизведите за 30 минут в своём облаке по [Руководству воспроизведения](https://docs.githubim.com/en/server/benchmarks/reproduce/).
+> Смотрите **45-секундную запись кластера**, **таблицу серверов по DAU** и гид воспроизведения за 30 минут (~$3.50): [Бенчмарки и сайзинг](https://docs.githubim.com/en/server/benchmarks/) · [Графики и скриншоты](https://docs.githubim.com/en/server/benchmarks/results/) · [Воспроизвести за 30 мин](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [Пакет доказательств (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

@@ -18,12 +18,12 @@
   <a href="https://docs.githubim.com/zh/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 多架構映像"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/?lang=zh-TW"><img src="https://img.shields.io/badge/%E7%B7%9A%E4%B8%8A%20Demo-15%20%E5%A4%A7%E5%A0%B4%E6%99%AF-FF6B42?style=flat-square" alt="15 大線上 Demo"></a>
-  <a href="https://docs.githubim.com/zh/server/benchmarks/"><img src="https://img.shields.io/badge/%E6%95%88%E8%83%BD%E5%9F%BA%E6%BA%96-v3.4.4%20%E5%AF%A6%E6%B8%AC%E5%85%AC%E8%AD%89-0E8A16?style=flat-square" alt="v3.4.4 公證效能基準"></a>
+  <a href="https://docs.githubim.com/zh/server/benchmarks/"><img src="https://img.shields.io/badge/%E6%95%88%E8%83%BD%E5%9F%BA%E6%BA%96-v3.4.5%20%E5%AF%A6%E6%B8%AC%E5%85%AC%E8%AD%89-0E8A16?style=flat-square" alt="v3.4.5 公證效能基準"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/?lang=zh-TW"><strong>線上體驗 15 大 Demo ↗</strong></a> ·
-  <a href="https://docs.githubim.com/zh/server/benchmarks/"><strong>效能基準 (v3.4.4) ↗</strong></a> ·
+  <a href="https://docs.githubim.com/zh/server/benchmarks/"><strong>效能基準 (v3.4.5) ↗</strong></a> ·
   <a href="#30-秒快速上手">快速上手</a> ·
   <a href="#為什麼選擇-wukongim">核心架構</a> ·
   <a href="https://docs.githubim.com/zh/">開發者文件</a> ·
@@ -167,20 +167,34 @@
 | **可擴充且全面可觀測** | 支援沙箱熱載入 `.wkp` 外掛、嵌入式 Web Manager 控制台、內建 Prometheus、統一命令列 `wkcli`（`top`、`bench`、`db`、`migrate`）以及唯讀維運 MCP。 |
 | **100% 自主掌控** | 採用 Apache 2.0 授權條款。您的應用程式保有 UI、帳號體系、權限規則與全部資料的完整所有權。 |
 
-### 官方公有雲實測效能基準（`v3.4.4`）
+### 阿里雲真實叢集效能實測（`v3.4.5`）
 
-基於 **4 台同可用區獨立阿里雲主機**（**3 台 `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** 服務節點 + **1 台獨立壓測協調機**）執行官方 `v3.4.4` 發布版二進位檔實測（`--profile full-qualification`：**256 雜湊槽 · 3 副本多數派 `fsync` · Token 驗證 · `23.29 GiB` 預老化資料庫 · 1 KiB 不可壓縮高熵負載**，通過 Linux `/proc` 三方物理對帳 `audit-check.json: passed`）：
+<p align="center">
+  <a href="https://docs.githubim.com/zh/server/benchmarks/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../images/benchmarks/benchmark-overview-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="../images/benchmarks/benchmark-overview-light.svg">
+      <img src="../images/benchmarks/benchmark-overview-dark.svg" alt="WuKongIM v3.4.5 阿里雲真實叢集公證效能基準" width="100%">
+    </picture>
+  </a>
+</p>
 
-| 能力維度 | 官方 `v3.4.4` 實測結果 |
+<p align="center">
+  <a href="https://docs.githubim.com/zh/server/benchmarks/">
+    <img src="../images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 內建 Web Manager 維運台與百萬連線終端實拍" width="100%">
+  </a><br>
+  <sub>▶ 阿里雲同可用區 7 機隔離實拍（3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 台獨立壓測機）。點擊觀看 45 秒分屏實錄影片與按日活採購清單。</sub>
+</p>
+
+| 選型核心指標 | 阿里雲真實叢集實測結果（`v3.4.5`） |
 | --- | --- |
-| **3 副本強一致寫入吞吐** | **`17,914.4 SEND/s`**（0 錯誤 · `SENDACK P99 148.4 ms` · `RECV P99 13.9 ms`；`5,000 SEND/s` 下 `SENDACK P99 25.3 ms` · `RECV P99 8.4 ms`） |
-| **純記憶體瞬時轉發（`no_persist=1`）** | **`19,999.9 msg/s`**（`SENDACK P99 17.6 ms` · `RECV P99 8.3 ms`） |
-| **長連線並發承載（30s 真實心跳）** | **`300,000` WKProto TCP**（單節點 `100k`，CPU `7.3%`，RSS `3,327 MiB`）& **`150,000` WebSocket**（CPU `3.0%`，RSS `1,659 MiB`）—— 全檔 `0` 錯誤 |
-| **重連與零游標會話列表同步風暴** | **`2,376.3 logins/s`**（50 會話，同步 P99 `8.1 ms`）· **`739.3 logins/s`**（200 會話含隱藏會話補齊，同步 P99 `27.6 ms`） |
-| **十萬人超大群線上扇出與隔離度** | **`13,664.1 RECV/s`**（`5,000` 人即時線上實收，出站 `181.0 Mbps`；同叢集 1v1 單聊 `RECV P99` 僅偏移 **`+8.4 ms`**） |
-| **AI / Agent 與逆境維運韌性** | `AgentGroup` 按需喚醒扇出削減 **`98.0%`**（`0` 洩漏）；`50 MiB/s` 線上全量備份吞吐 **`0.0%`** 折損（P99 `+0.6 ms`）；`SIGKILL` 故障切換 **已確認訊息 0 遺失** |
+| **真實並發長連線** | **`1,000,000` TCP 在線**（單機 `333,333` · 心跳 CPU 僅 `6.2%`）& **`300,000` WebSocket** —— 全程 `0` 錯誤 |
+| **叢集持續訊息吞吐** | **`35,000.0 則/秒`**（3 副本強一致 `fsync` 落盤，1 KiB 高熵載荷；極限 `42,444.8/s`）· **`94,557.9 則/秒`**（`no_persist=1` 純記憶體信令/彈幕） |
+| **端到端投遞延遲** | **`11.0 ms` `RECV P99`** —— Raft 多數派確認後記憶體直推 Socket，**0 掉訊息** |
+| **十萬人大群與 Agent 隔離** | 10 萬人超大群峰值扇出 **`12,220.0 RECV/s`** 期間，同叢集 1v1 私聊 P99 僅波動 **`+18.9 ms`**；`AgentGroup` 按需喚醒減少 **`98.0%`** 無效廣播 |
+| **`kill -9` 秒級自癒與成本** | 強殺主節點 **`4.6 秒`**自動選主恢復、**已確認訊息 0 遺失**；單二進位省去 MySQL/Redis/Kafka，同日活伺服器帳單**直降 55%+** |
 
-> 查閱完整[效能基準與容量規劃](https://docs.githubim.com/zh/server/benchmarks/)、[分場景實測與拐點分析](https://docs.githubim.com/zh/server/benchmarks/results/)、[測試方法與零作弊清單](https://docs.githubim.com/zh/server/benchmarks/methodology/)與[原始脫敏證據包（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst)，或依[30 分鐘自行重現指南](https://docs.githubim.com/zh/server/benchmarks/reproduce/)在您自己的雲帳號獨立驗證。
+> 觀看 **45 秒叢集分屏實錄影片**、查閱**按日活（DAU）伺服器採購速查表**，或花約 $3.5 按量雲成本 30 分鐘親自重現：[效能基準與選型](https://docs.githubim.com/zh/server/benchmarks/) · [實測圖表與截圖](https://docs.githubim.com/zh/server/benchmarks/results/) · [30 分鐘重現指南](https://docs.githubim.com/zh/server/benchmarks/reproduce/) · [原始防偽證據包（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

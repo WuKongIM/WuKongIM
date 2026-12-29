@@ -11,6 +11,13 @@ import {
   ReasonCodeTable,
 } from './developer-contracts';
 import { ClientProtocolPacketTable } from './client-protocol-contracts';
+import {
+  ArchitectureTcoComparison,
+  BenchmarkHeroCards,
+  BenchmarkLiveVideo,
+  ConnectionDensityChart,
+  ThroughputLatencyChart,
+} from './benchmark-visuals';
 import { Mermaid } from './mermaid';
 import { TutorialScreenshot } from './tutorial-screenshot';
 
@@ -29,14 +36,19 @@ export function getMDXComponents(components?: MDXComponents) {
   return {
     ...defaultMdxComponents,
     table: ScrollableTable,
+    ArchitectureTcoComparison,
+    BenchmarkHeroCards,
+    BenchmarkLiveVideo,
     ChannelTypeTable,
     ClientProtocolPacketTable,
     CompatibilitySnapshot,
+    ConnectionDensityChart,
     DeviceFlagTable,
     GoldenPathContract,
     JavaScriptCapabilityMatrix,
     MessageFlagTable,
     Mermaid,
+    ThroughputLatencyChart,
     TutorialScreenshot,
     ReasonCodeTable,
     ...components,

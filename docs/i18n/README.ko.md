@@ -18,12 +18,12 @@
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 멀티 아키텍처"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/?lang=ko"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15개 라이브 데모"></a>
-  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.4%20Audited-0E8A16?style=flat-square" alt="v3.4.4 Audited Benchmarks"></a>
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.5%20Audited-0E8A16?style=flat-square" alt="v3.4.5 Audited Benchmarks"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/?lang=ko"><strong>15개 라이브 데모 체험 ↗</strong></a> ·
-  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>성능 벤치마크 (v3.4.4) ↗</strong></a> ·
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>성능 벤치마크 (v3.4.5) ↗</strong></a> ·
   <a href="#30초-빠른-시작">빠른 시작</a> ·
   <a href="#왜-wukongim인가요">아키텍처</a> ·
   <a href="https://docs.githubim.com/en/">문서</a> ·
@@ -167,20 +167,34 @@
 | **확장성과 관측성** | 핫 리로드 샌드박스 `.wkp` 플러그인, 내장 Web Manager, 번들 Prometheus, 통합 CLI `wkcli`(`top`, `bench`, `db`, `migrate`), 읽기 전용 Operations MCP를 제공합니다. |
 | **100% 소유권** | Apache 2.0 라이선스. UI, 계정, 권한, 데이터의 완전한 소유권을 애플리케이션이 유지합니다. |
 
-### 검증된 클라우드 성능 기준선 (`v3.4.4`)
+### 검증된 클라우드 실측 벤치마크 (`v3.4.5`)
 
-동일 AZ의 **독립된 Alibaba Cloud 호스트 4대**(**3 × `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** 서비스 노드 + **전용 부하 생성 호스트 1대**)에서 공식 `v3.4.4` 릴리스 바이너리를 실측(`--profile full-qualification` · **256 해시 슬롯 · 3복제본 쿼럼 `fsync` · 토큰 인증 · `23.29 GiB` 사전 에이징 데이터셋 · 1 KiB 비압축 고엔트로피 페이로드**, Linux `/proc` 3자 교차 감사 `audit-check.json: passed`):
+<p align="center">
+  <a href="https://docs.githubim.com/en/server/benchmarks/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../images/benchmarks/benchmark-overview-en-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="../images/benchmarks/benchmark-overview-en-light.svg">
+      <img src="../images/benchmarks/benchmark-overview-en-dark.svg" alt="WuKongIM v3.4.5 Audited Alibaba Cloud Cluster Benchmark" width="100%">
+    </picture>
+  </a>
+</p>
 
-| 성능 항목 | 실측 결과 (`v3.4.4`) |
+<p align="center">
+  <a href="https://docs.githubim.com/en/server/benchmarks/">
+    <img src="../images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 Web Manager & Benchmark Terminal (1,000,000 Live Connections)" width="100%">
+  </a><br>
+  <sub>▶ Alibaba Cloud 실제 클러스터 촬영 (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 전용 부하 호스트 4대). 클릭하여 45초 라이브 분할 화면 영상과 DAU별 서버 산정표를 확인하세요.</sub>
+</p>
+
+| 핵심 의사결정 지표 | Alibaba Cloud 실측 결과 (`v3.4.5`) |
 | --- | --- |
-| **3복제본 강일관성 쓰기 처리량** | **`17,914.4 SEND/s`** (오류 0 · `SENDACK P99 148.4 ms` · `RECV P99 13.9 ms`; `5,000 SEND/s` 구간 `SENDACK P99 25.3 ms` · `RECV P99 8.4 ms`) |
-| **메모리 즉시 전달 (`no_persist=1`)** | **`19,999.9 msg/s`** (`SENDACK P99 17.6 ms` · `RECV P99 8.3 ms`) |
-| **동시 장시간 연결 (30초 하트비트)** | **`300,000` WKProto TCP** (`100k`/노드, CPU `7.3%`, RSS `3,327 MiB`) & **`150,000` WebSocket** (CPU `3.0%`, RSS `1,659 MiB`) — 오류 `0` |
-| **로그인 및 제로 커서 동기화 스톰** | **`2,376.3 logins/s`** (50개 대화, 동기화 P99 `8.1 ms`) · **`739.3 logins/s`** (숨김 보충 포함 200개 대화, 동기화 P99 `27.6 ms`) |
-| **10만 명 초대형 그룹 격리 성능** | **`13,664.1 RECV/s`** (실시간 온라인 수신 `5,000`명, 송신 `181.0 Mbps`; 동시 1:1 `RECV P99` 편차 **`+8.4 ms`**) |
-| **AI / Agent 및 운영 복원력** | `AgentGroup` 선택적 깨우기 팬아웃 **`-98.0%`** (누수 `0`); `50 MiB/s` 온라인 백업 **`0.0%` QPS Δ** (`+0.6 ms` P99 Δ); `SIGKILL` 페일오버 **ACK 메시지 유실 0** |
+| **실시간 동시 연결** | **`1,000,000` TCP** (`333,333`/노드 · 하트비트 CPU `6.2%`) & **`300,000` WebSocket** — 오류 `0` |
+| **지속 메시지 처리량** | **`35,000.0 msg/s`** (3복제본 Raft `fsync`, 1 KiB 고엔트로피; 피크 `42,444.8/s`) · **`94,557.9 msg/s`** (`no_persist=1` 실시간 시그널링) |
+| **종단간 전달 지연 시간** | **`11.0 ms` `RECV P99`** — Raft 커밋 직후 소켓 푸시, **메시지 유실 0** |
+| **10만 명 그룹 & Agent 격리** | 10만 명 대형 그룹 팬아웃(**`12,220.0 RECV/s`**) 중에도 1:1 채팅 P99 편차는 단 **`+18.9 ms`**; `AgentGroup` 불필요 팬아웃 **`98.0%` 절감** |
+| **`kill -9` 자동 복구 & 비용 절감** | 리더 강제 종료 후 **`4.6초`** 만에 자동 선출 복구(**유실 0**); 단일 바이너리로 MySQL/Redis/Kafka 제거, 서버 비용 **55%+ 절감** |
 
-> 전체 [용량 산정 및 개요](https://docs.githubim.com/en/server/benchmarks/), [시나리오별 실측 및 변곡점 분석](https://docs.githubim.com/en/server/benchmarks/results/), [무조작 검증 방법론](https://docs.githubim.com/en/server/benchmarks/methodology/), [원본 증거 번들(`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst)을 확인하거나 [30분 재현 가이드](https://docs.githubim.com/en/server/benchmarks/reproduce/)로 직접 클라우드 환경에서 검증해 보세요.
+> **45초 라이브 클러스터 영상**, **DAU별 서버 구매 가이드**, 30분 재현 방법: [벤치마크 & 서버 산정](https://docs.githubim.com/en/server/benchmarks/) · [차트 & 실제 스크린샷](https://docs.githubim.com/en/server/benchmarks/results/) · [30분 재현 가이드](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [원본 증거 번들(`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

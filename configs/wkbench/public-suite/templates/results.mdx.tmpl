@@ -1,152 +1,125 @@
 ---
-title: 分场景实测报告与拐点分析
-description: 查阅 WuKongIM 在标准 3 数据节点云集群上的阶梯过载拐点、长连接斜率、十万人大群隔离度、AI 流式并发及节点暴毙恢复（RTO）实测数据。
+title: "分场景实测图表与截图"
+description: "直观查阅 WuKongIM 3 副本落盘吞吐曲线、百万长连接内存实测、十万人大群隔离度、AI 流式与 kill -9 节点故障自愈实录截图。"
 ---
 
-本页展示官方发布版字面版本 **`{{MEASURED_RELEASE_TAG}}`** 在标准测试集群（**3 台 `{{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB / {{HOST_DISK_SPEC}}` `x86_64` 服务节点 + 1 台独立压测主机**，配置与物理底线见 [测试方法与零作弊清单](/zh/server/benchmarks/methodology)）上的完整认证实测数据（由 `--profile full-qualification` 认证档产出；外部团队复现核心指标可使用 `--profile quick-30m` 30 分钟快速验真档，详见 [30 分钟自行复现指南](/zh/server/benchmarks/reproduce)）。
-
-<Callout type="info" title="透明披露：全部数字均来自机器核验通过的实测证据包">
-  本报告每一项数字均直接来自机器核验通过（`audit-check.json: passed`）的阿里云实测证据包；任何未实测子项一律如实标注 `N/A`，绝不估算或补填。本次 `{{MEASURED_RELEASE_TAG}}` 完整认证档已跑满全部 15 个阶段（含 `300k` TCP / `150k` WebSocket 长连接阶梯、中小群与 10 万人超大群隔离度，以及在线备份 / `5 ms` HMAC Webhook / Compaction 干扰全矩阵），所有数据项均为真实实测。
-</Callout>
-
-我们不仅展示推荐生产水位下的表现，还**完整保留了加压至硬件饱和触发背压保护的过载拐点、Pebble 后台 Compaction 引起的尾延迟波动，以及直接 `SIGKILL` 节点的故障切换损耗**。
+本页全部图表、截图与数据均采集自阿里云真实物理隔离集群（**3 台 `{{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB / {{HOST_DISK_SPEC}}` 服务节点 + 独立压测集群**，官方版本 **`{{MEASURED_RELEASE_TAG}}`**，全部通过 `audit-check.json: passed` 物理落盘对账）。
 
 ---
 
-## 1. 场景一：3 副本强一致持久化 —— 阶梯加压至过载拐点
+## 1. 消息吞吐量与端到端延迟曲线
 
-### 1.1 测试负载设定
+在预置 `{{AGED_DATASET_MESSAGES}}` 条老龄消息底库、开启 Token 鉴权与 **1 KiB 不可压缩高熵载荷**条件下，从轻载阶梯加压至硬件极限：
 
-* **预置老龄底库**：每节点数据盘已落盘约 `{{AGED_NODE_DISK_GIB}}` GiB 历史数据（`{{AGED_CHANNELS}}` 个历史频道、`{{AGED_DATASET_MESSAGES}}` 条历史消息）；
-* **活跃会话与频道**：阶梯压测采用 `2,000 ~ 4,000` 名在线活跃用户分布在 `1,000 ~ 2,000` 个活跃通道（跨 256 个物理哈希槽均匀哈希），叠加在上述 `{{AGED_CHANNELS}}` 个预置老龄通道之上；消息净荷固定 **`1,024 Bytes`** 不可压缩高熵随机字节；
-* **运行方式**：每个阶梯预热 60 秒后，按开环固定到达率持续测量 300 秒，直至触发系统有界队列背压拐点。
+<ThroughputLatencyChart
+  locale="zh"
+  singleReplicaQps="{{MODE_1R_MAX_QPS}}"
+  noPersistQps="{{NOPERSIST_MAX_QPS}}"
+  steps={[
+    { offered: "{{S1_1K_OFFERED}}", done: "{{S1_1K_DONE}}", recvP99: "{{S1_1K_RECV_P99}}", ackP99: "{{S1_1K_P99}}" },
+    { offered: "{{S1_2K5_OFFERED}}", done: "{{S1_2K5_DONE}}", recvP99: "{{S1_2K5_RECV_P99}}", ackP99: "{{S1_2K5_P99}}" },
+    { offered: "{{S1_5K_OFFERED}}", done: "{{S1_5K_DONE}}", recvP99: "{{S1_5K_RECV_P99}}", ackP99: "{{S1_5K_P99}}" },
+    { offered: "{{S1_7K5_OFFERED}}", done: "{{S1_7K5_DONE}}", recvP99: "{{S1_7K5_RECV_P99}}", ackP99: "{{S1_7K5_P99}}" },
+    { offered: "{{S1_OVER_OFFERED}}", done: "{{S1_OVER_DONE}}", recvP99: "{{S1_OVER_RECV_P99}}", ackP99: "{{S1_OVER_P99}}" },
+  ]}
+/>
 
-### 1.2 阶梯吞吐、尾延迟与硬件消耗全量表
+<TutorialScreenshot
+  src="/benchmarks/media/shot-peak-throughput.webp"
+  alt="WuKongIM 峰值吞吐实测：Web Manager 实时监控与终端延迟统计"
+  width={960}
+  height={540}
+>
+  实测现场抓拍：左侧为内置 Web Manager 集群实时吞吐监控，右侧为独立压测机实时输出的完成 QPS 与端到端 `RECV P99` 延迟。
+</TutorialScreenshot>
 
-| 目标负载<br/>(SEND/s) | 实际完成<br/>(SEND/s) | Hot `SENDACK`<br/>P50 / P95 / P99 / P99.9 (ms) | Cold `SENDACK`<br/>P99 (ms) | 端到端 `RECV`<br/>P50 / P99 (ms) | 首轮超时 / 未决 / 背压拒绝 | 单机平均<br/>CPU% | 单机内存<br/>RSS (GiB) | 单机磁盘写<br/>(MiB/s · IOPS) | 水位判定 |
-| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | :--- | :--- |
-| **1,000** | `{{S1_1K_DONE}}` | `{{S1_1K_P50}}` / `{{S1_1K_P95}}` / `{{S1_1K_P99}}` / `{{S1_1K_P999}}` | `{{S1_1K_COLD_P99}}` | `{{S1_1K_RECV_P50}}` / `{{S1_1K_RECV_P99}}` | `0 / 0 / 0` | `{{S1_1K_CPU}}%` | `{{S1_1K_RSS}}` | `{{S1_1K_MBPS}}` · `{{S1_1K_IOPS}}` | 🟢 轻载区 |
-| **2,500** | `{{S1_2K5_DONE}}` | `{{S1_2K5_P50}}` / `{{S1_2K5_P95}}` / `{{S1_2K5_P99}}` / `{{S1_2K5_P999}}` | `{{S1_2K5_COLD_P99}}` | `{{S1_2K5_RECV_P50}}` / `{{S1_2K5_RECV_P99}}` | `0 / 0 / 0` | `{{S1_2K5_CPU}}%` | `{{S1_2K5_RSS}}` | `{{S1_2K5_MBPS}}` · `{{S1_2K5_IOPS}}` | 🟢 **推荐日常生产水位** |
-| **5,000** | `{{S1_5K_DONE}}` | `{{S1_5K_P50}}` / `{{S1_5K_P95}}` / `{{S1_5K_P99}}` / `{{S1_5K_P999}}` | `{{S1_5K_COLD_P99}}` | `{{S1_5K_RECV_P50}}` / `{{S1_5K_RECV_P99}}` | `{{S1_5K_ERRS}}` | `{{S1_5K_CPU}}%` | `{{S1_5K_RSS}}` | `{{S1_5K_MBPS}}` · `{{S1_5K_IOPS}}` | 🟡 高峰可承载区 |
-| **7,500** | `{{S1_7K5_DONE}}` | `{{S1_7K5_P50}}` / `{{S1_7K5_P95}}` / `{{S1_7K5_P99}}` / `{{S1_7K5_P999}}` | `{{S1_7K5_COLD_P99}}` | `{{S1_7K5_RECV_P50}}` / `{{S1_7K5_RECV_P99}}` | `{{S1_7K5_ERRS}}` | `{{S1_7K5_CPU}}%` | `{{S1_7K5_RSS}}` | `{{S1_7K5_MBPS}}` · `{{S1_7K5_IOPS}}` | 🟠 逼近云盘/CPU 拐点 |
-| **`{{S1_OVERLOAD_QPS}}`** | `{{S1_OVER_DONE}}` | `{{S1_OVER_P50}}` / `{{S1_OVER_P95}}` / `{{S1_OVER_P99}}` / `{{S1_OVER_P999}}` | `{{S1_OVER_COLD_P99}}` | `{{S1_OVER_RECV_P50}}` / `{{S1_OVER_RECV_P99}}` | `{{S1_OVER_ERRS}}` | `{{S1_OVER_CPU}}%` | `{{S1_OVER_RSS}}` | `{{S1_OVER_MBPS}}` · `{{S1_OVER_IOPS}}` | 🔴 **饱和触发有界背压** |
+| 目标吞吐 (msg/s) | 实测完成 (msg/s) | 端到端投递 `RECV` P50 / P99 | 3 副本落盘 `SENDACK` P50 / P99 | 单机平均 CPU / 内存 | 单机磁盘写带宽 |
+| ---: | ---: | :--- | :--- | :--- | ---: |
+| **{{S1_1K_OFFERED}}** | `{{S1_1K_DONE}}` | `{{S1_1K_RECV_P50}}` / **`{{S1_1K_RECV_P99}}` ms** | `{{S1_1K_P50}}` / `{{S1_1K_P99}}` ms | `{{S1_1K_CPU}}%` / `{{S1_1K_RSS}}` GiB | `{{S1_1K_MBPS}}` MiB/s |
+| **{{S1_2K5_OFFERED}}** | `{{S1_2K5_DONE}}` | `{{S1_2K5_RECV_P50}}` / **`{{S1_2K5_RECV_P99}}` ms** | `{{S1_2K5_P50}}` / `{{S1_2K5_P99}}` ms | `{{S1_2K5_CPU}}%` / `{{S1_2K5_RSS}}` GiB | `{{S1_2K5_MBPS}}` MiB/s |
+| **{{S1_5K_OFFERED}}** | `{{S1_5K_DONE}}` | `{{S1_5K_RECV_P50}}` / **`{{S1_5K_RECV_P99}}` ms** | `{{S1_5K_P50}}` / `{{S1_5K_P99}}` ms | `{{S1_5K_CPU}}%` / `{{S1_5K_RSS}}` GiB | `{{S1_5K_MBPS}}` MiB/s |
+| **{{S1_7K5_OFFERED}}** | `{{S1_7K5_DONE}}` | `{{S1_7K5_RECV_P50}}` / **`{{S1_7K5_RECV_P99}}` ms** | `{{S1_7K5_P50}}` / `{{S1_7K5_P99}}` ms | `{{S1_7K5_CPU}}%` / `{{S1_7K5_RSS}}` GiB | `{{S1_7K5_MBPS}}` MiB/s |
+| **{{S1_OVER_OFFERED}}** | `{{S1_OVER_DONE}}` | `{{S1_OVER_RECV_P50}}` / **`{{S1_OVER_RECV_P99}}` ms** | `{{S1_OVER_P50}}` / `{{S1_OVER_P99}}` ms | `{{S1_OVER_CPU}}%` / `{{S1_OVER_RSS}}` GiB | `{{S1_OVER_MBPS}}` MiB/s |
 
-**拐点与工程行为解读**：
+**三种持久化模式同硬件对比**（过载降压后 `{{S1_RECOVERY_SEC}}` 秒内自动恢复常态延迟，全程零 OOM）：
 
-* **为什么吞吐能远超云盘单线程 `fsync` IOPS？** 在硬件裸测中，`{{HOST_DISK_SPEC}}` 单次 `4K fdatasync` 极限约为 `{{FIO_SYNC_IOPS_N1}}` 次/秒；WuKongIM 通过 `MessageDB` 自适应 WAL 提交波次合批（Group Commit）与跨节点紧凑二进制复制 RPC（`115/116/117`），将数十条并发提案合并进同一次物理 `fsync`，在低负载保持 `0 µs` 快路径的同时放大高并发吞吐。
-* **过载保护表现**：当外部施压推至 `{{S1_OVERLOAD_QPS}} SEND/s` 超过磁盘与复制带宽物理极限时，网关 `131,072` 有界预算与发送队列触发快速拒绝，**进程 RSS 内存封顶在 `{{S1_OVER_RSS}}` GiB，未发生内存无限膨胀（OOM）或 EventLoop 死锁**；压力降回 `2,500 SEND/s` 后，P99 在 `{{S1_RECOVERY_SEC}}` 秒内自动回落至正常水平。
-* **物理写放大对账**：在 `5,000 SEND/s` 档位下，Linux `iostat` 实测全集群 3 节点合计磁盘物理写放大系数为 **`{{S1_5K_WRITE_AMP}}×`**（含 3 副本 WAL、元数据检查点与后台 L0/L1 Compaction）。
-
-### 1.3 同硬件三档一致性与持久化物理代价对照
-
-为了直观呈现“3 副本多数派复制”与“磁盘 `fsync`”各自消耗了多少硬件预算，下表在同一套机器与 1 KiB 不可压缩高熵消息体下对比三种运行模式（其中单副本对照按 [多节点集群](/zh/server/deployment/multi-node) 规范使用**独立初始化的数据目录**，严禁在已有 3 副本数据目录上修改副本数）：
-
-| 持久化与复制模式 | 最大稳定吞吐<br/>(P99 `< 200 ms`) | 稳态 `SENDACK`<br/>P50 / P99 (ms) | 单机磁盘写带宽 | 核心瓶颈位置 | 典型适用场景 |
-| :--- | ---: | :--- | ---: | :--- | :--- |
-| **3 节点 3 副本强一致（`fsync`）** | **`{{MODE_3R_MAX_QPS}}` msg/s** | `{{MODE_3R_P50}}` / `{{MODE_3R_P99}}` | `{{MODE_3R_DISK_MBPS}}` MiB/s | 跨机多数派 RTT + 3 节点 WAL `fsync` + Compaction | 核心单聊/群聊、政企协同、客服工单、AI 对话审计 |
-| **单副本本地强持久（`fsync`）** | **`{{MODE_1R_MAX_QPS}}` msg/s** | `{{MODE_1R_P50}}` / `{{MODE_1R_P99}}` | `{{MODE_1R_DISK_MBPS}}` MiB/s | 省去跨节点多数派网络确认，瓶颈在本地 WAL 与 CPU | 开发测试、可容忍单机磁盘故障的非关键通知 |
-| **纯内存瞬时转发（`no_persist=1`）** | **`{{NOPERSIST_MAX_QPS}}` msg/s** | `{{NOPERSIST_P50}}` / `{{NOPERSIST_P99_MS}}` | `~0` MiB/s | 零 Pebble 消息行写入，瓶颈纯在 `gnet` 网关 CPU 与网卡包率 | 直播间弹幕、点赞流、协同白板高频光标、音视频振铃信令 |
-
----
-
-## 2. 场景二：长连接线性承载与早高峰“重连风暴”
-
-### 2.1 并发长连接内存与心跳开销斜率
-
-所有在线会话均完成真实 `CONNECT` Token 校验，并以 30 秒周期发送双向 `PING / PONG` 心跳包维持 90 秒在线路由租约。为突破 Linux 单个源 IP 对单一目标 `IP:5100` 端口约 `60,000` 个本地临时端口的四元组限制，在 `300,000` 连接档位中，服务节点启用双 TCP 监听端口（`5100` + `5101`，3 节点合计四元组容量达 `360,000`），且压测机配置 `net.ipv4.ip_local_port_range="1024 65535"`：
-
-| 集群总活跃长连接 | 单节点承载连接数 | 接入协议 | 单节点心跳 CPU% | 单节点进程总 RSS | 折算每 1 万连接净增 RSS | 租约过期误掉线数 |
-| ---: | ---: | :--- | ---: | ---: | ---: | ---: |
-| **0（空闲启动基线）** | 0 | — | `{{CONN_0_CPU}}%` | `{{CONN_0_RSS_MIB}}` MiB | — | — |
-| **30,000** | 10,000 | WKProto TCP | `{{CONN_30K_CPU}}%` | `{{CONN_30K_RSS_MIB}}` MiB | `{{CONN_30K_SLOPE}}` MiB / 10k | `0` |
-| **150,000** | 50,000 | WKProto TCP | `{{CONN_150K_CPU}}%` | `{{CONN_150K_RSS_MIB}}` MiB | `{{CONN_150K_SLOPE}}` MiB / 10k | `0` |
-| **300,000** | 100,000 | WKProto TCP | `{{CONN_300K_CPU}}%` | `{{CONN_300K_RSS_MIB}}` MiB | **`{{RSS_MIB_PER_10K_CONN}}` MiB / 10k** | `0` |
-| **150,000（WebSocket）** | 50,000 | WKProto WS | `{{CONN_WS_150K_CPU}}%` | `{{CONN_WS_150K_RSS_MIB}}` MiB | `{{CONN_WS_150K_SLOPE}}` MiB / 10k | `0` |
-
-### 2.2 集中登录与零游标会话列表全量同步（模拟断网重连风暴）
-
-真实生产中最危险的不是平峰心跳，而是**网络闪断恢复或早高峰打开 App 时，数万客户端同时执行 `CONNECT` 并立即调用 `/conversation/list` 拉取最近会话列表**。本测试不缓存游标，每次登录均执行 `completed_coverage=0` 零游标完整分页同步直至 `done=true`：
-
-| 用户会话画像 | 持续完成速率 | `CONNECT → CONNACK` P99 | `/conversation/list` 完整同步 P50 / P95 / P99 | 服务端峰值 CPU% | 同步失败率 |
-| :--- | ---: | ---: | :--- | ---: | ---: |
-| **标准用户（每人 50 个活跃会话）** | **`{{LOGIN_50C_RATE}}` logins/s** | `{{LOGIN_50C_CONN_P99}}` ms | `{{LOGIN_50C_P50}}` / `{{LOGIN_50C_P95}}` / `{{CONV_SYNC_P99_MS}}` ms | `{{LOGIN_50C_CPU}}%` | `0%` |
-| **重度用户（每人 200 个会话，含隐藏会话补齐）** | **`{{LOGIN_200C_RATE}}` logins/s** | `{{LOGIN_200C_CONN_P99}}` ms | `{{LOGIN_200C_P50}}` / `{{LOGIN_200C_P95}}` / `{{LOGIN_200C_P99}}` ms | `{{LOGIN_200C_CPU}}%` | `0%` |
+| 运行模式 | 实测稳定峰值吞吐 | `SENDACK` P50 / P99 | 单机磁盘写 | 适用业务场景 |
+| :--- | ---: | :--- | ---: | :--- |
+| **3 节点 3 副本强一致（`fsync`）** | **`{{MODE_3R_MAX_QPS}}` msg/s** | `{{MODE_3R_P50}}` / `{{MODE_3R_P99}}` ms | `{{MODE_3R_DISK_MBPS}}` MiB/s | 核心私聊/群聊、政企协同、客服工单 |
+| **单节点单副本持久化（`fsync`）** | **`{{MODE_1R_MAX_QPS}}` msg/s** | `{{MODE_1R_P50}}` / `{{MODE_1R_P99}}` ms | `{{MODE_1R_DISK_MBPS}}` MiB/s | 非核心系统通知、轻量单机部署 |
+| **纯内存实时转发（`no_persist=1`）** | **`{{NOPERSIST_MAX_QPS}}` msg/s** | `{{NOPERSIST_P50}}` / `{{NOPERSIST_P99_MS}}` ms | `~0` MiB/s | 直播弹幕、点赞流、协同白板光标、音视频振铃 |
 
 ---
 
-## 3. 场景三：群聊在线扇出与“十万人超大群隔离度”
+## 2. 百万并发长连接与早高峰重连风暴
 
-大群压测最容易出现的作弊方式是“建一个 10 万人群，但所有人都不在线，只测写入 QPS”。本测试不仅要求真实在线连接完整接收并走 `verify.recv` 多重集校验，还**在同一个集群内并行跑一路 `1,000 SEND/s` 的普通 1v1 单聊探针**，检验超大群高频扇出是否会拖垮普通单聊用户体验：
+所有连接均开启真实 Token 鉴权与 30 秒双向心跳保活：
 
-| 群聊拓扑与真实在线接收规模 | 群写入速率<br/>(SEND/s) | 集群在线投递总速率<br/>(RECV/s) | 单机网卡出站带宽<br/>(Mbps) | 群消息端到端 `RECV`<br/>P50 / P99 (ms) | **并行 1v1 单聊 `RECV` P99**<br/>（检验跨业务隔离度） | 漏收 / 重复投递数 |
-| :--- | ---: | ---: | ---: | :--- | :--- | ---: |
-| **对照组：无群流量（仅 1v1 单聊 1,000 SEND/s）** | `0` | `1,000` | `{{FAN_BASE_MBPS}}` | — | **`{{FAN_BASE_1V1_P99}}` ms（基准）** | `0 / 0` |
-| **200 个 50 人工作群（50% 在线 = 每条推 25 人）** | `{{FAN_50G_SEND}}` | `{{FAN_50G_RECV}}` | `{{FAN_50G_MBPS}}` | `{{FAN_50G_P50}}` / `{{FAN_50G_P99}}` | `{{FAN_50G_1V1_P99}}` ms | `0 / 0` |
-| **50 个 500 人活跃群（20% 在线 = 每条推 100 人）** | `{{FAN_500G_SEND}}` | `{{FAN_500G_RECV}}` | `{{FAN_500G_MBPS}}` | `{{FAN_500G_P50}}` / `{{FAN_500G_P99}}` | `{{FAN_500G_1V1_P99}}` ms | `0 / 0` |
-| **1 个 100,000 人超大群（5,000 人实时在线实收）** | `{{FAN_100K_SEND}}` | **`{{FANOUT_PEAK_RECV_QPS}}`** | `{{FAN_100K_MBPS}}` | `{{FAN_100K_P50}}` / `{{FAN_100K_P99}}` | **`{{FAN_100K_1V1_P99}}` ms（偏移 `{{ISOLATION_P99_DELTA_MS}}` ms）** | `0 / 0` |
+<ConnectionDensityChart
+  locale="zh"
+  hostRamGib="{{HOST_RAM_GIB}}"
+  wsTotal="{{CONN_WS_TOTAL}}"
+  wsRssMib="{{CONN_WS_RSS_MIB}}"
+  wsCpuPct="{{CONN_WS_CPU}}"
+  steps={[
+    { label: "0 (空载基线)", perNode: "0", rssMib: "{{CONN_0_RSS_MIB}}", cpuPct: "{{CONN_0_CPU}}" },
+    { label: "{{CONN_STEP1_TOTAL}} TCP", perNode: "{{CONN_STEP1_PER_NODE}}", rssMib: "{{CONN_STEP1_RSS_MIB}}", cpuPct: "{{CONN_STEP1_CPU}}" },
+    { label: "{{CONN_STEP2_TOTAL}} TCP", perNode: "{{CONN_STEP2_PER_NODE}}", rssMib: "{{CONN_STEP2_RSS_MIB}}", cpuPct: "{{CONN_STEP2_CPU}}" },
+    { label: "{{CONN_STEP3_TOTAL}} TCP", perNode: "{{CONN_STEP3_PER_NODE}}", rssMib: "{{CONN_STEP3_RSS_MIB}}", cpuPct: "{{CONN_STEP3_CPU}}" },
+  ]}
+/>
 
-<Callout type="info" title="隔离度机制说明">
-  WuKongIM 的投递执行器按频道保持 FIFO 顺序，同时通过 `delivery.fanout_page_size = 512` 分页扇出与 `recipient_worker_concurrency = 320` 多频道共享并发池调度，避免单一 10 万人超大群长时间独占全部投递线程从而阻塞同节点的普通单聊消息。
-</Callout>
+<TutorialScreenshot
+  src="/benchmarks/media/shot-1m-connections.webp"
+  alt="WuKongIM 百万并发长连接实测：3 节点均衡承载与低内存占用"
+  width={960}
+  height={540}
+>
+  实测现场抓拍：集群承载 `{{CONN_CLUSTER_TOTAL}}` 真实长连接（单机 `{{CONN_PER_NODE_MAX}}`，每万连接仅约 `{{RSS_MIB_PER_10K_CONN}}` MiB 内存），连接错误率 `0.00%`。
+</TutorialScreenshot>
 
----
+**断网恢复 / 早高峰重连风暴**（客户端完成 `CONNECT` 鉴权 + 零游标全量拉取最近会话列表 `/conversation/list`）：
 
-## 4. 场景四：AI 流式输出与 Multi-Agent 协同群专项
-
-### 4.1 `/message/event` AI 流式增量输出（`wkcli bench capacity message-event`）
-
-每个 AI 回复流在已预热频道上依次执行 `1 条锚点消息 (/message/send) → 多轮增量块 (stream.delta) → 1 次完成收口 (stream.finish)`，高频 `delta` 在 Slot Leader 流缓存中实时下发并在 `finish` 时合并落盘，避免每个 Token 触发一次完整消息行膨胀：
-
-| 并发活跃流规模 | 累计流事件吞吐 | `stream.delta` 处理 P99 | `stream.finish` 落盘收敛 P99 | 流缓存峰值占用 | 缓存未命中 / 背压次数 | HTTP 错误率 |
-| :--- | ---: | ---: | ---: | ---: | :--- | ---: |
-| **`{{AI_MED_STREAMS}}` 并发流（Medium）** | `{{AI_MED_EVENTS_QPS}}` events/s | `{{AI_MED_DELTA_P99}}` ms | `{{AI_MED_FINISH_P99}}` ms | `{{AI_MED_CACHE_MIB}}` MiB | `0 / 0` | `0%` |
-| **`{{AI_CONCURRENT_STREAMS}}` 并发流（Pressure）** | **`{{AI_EVENTS_PER_SEC}}` events/s** | `{{AI_HIGH_DELTA_P99}}` ms | `{{AI_HIGH_FINISH_P99}}` ms | `{{AI_HIGH_CACHE_MIB}}` MiB | `0 / 0` | `0%` |
-
-### 4.2 `ChannelType = 12` Multi-Agent 群按需唤醒 vs 全员广播（`wkcli bench capacity agent-group`）
-
-测试在 1 个 **500 成员协作群（10 名 `always` 人类成员 + 490 名 `targeted` Agent 成员，全部保持真实 JSON-RPC 2.0 WebSocket 在线）** 中发送 200 轮协同消息，对比传统群全员广播与原生 `Selective Wakeup`（每次仅精准唤醒 1 名目标 Agent）：
-
-| 路由模式 | 客户端实收总帧数 | 服务端跳过无关 Agent 计数 | 非目标 Agent 误唤醒泄漏数 | 投递路径 Go 内存分配总量 | 综合收益 |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **传统全群广播（`wakeAll: true`）** | `99,800` | `0` | — | `{{AG_BCAST_ALLOC_MIB}}` MiB | 490 个 Agent 全部被唤醒空跑上下文 |
-| **精准按需唤醒（`wakeUids: [1 Agent]`）** | **`2,000`**（排除发件人后 9 人类 + 1 目标 Agent） | **`97,800`** | **`0`（硬门禁）** | `{{AG_SEL_ALLOC_MIB}}` MiB | 在线扇出帧减少 **98.0%**，服务端分配降低 **`{{AGENT_ALLOC_SAVING_PCT}}%`** |
+* **标准用户（每人 50 个活跃会话）**：持续完成 **`{{LOGIN_50C_RATE}}` 次完整登录同步/秒**，建连 P99 `{{LOGIN_50C_CONN_P99}}` ms，会话同步 P99 **`{{CONV_SYNC_P99_MS}}` ms**（CPU `{{LOGIN_50C_CPU}}%`，失败率 `0%`）。
+* **重度用户（每人 200 个会话）**：持续完成 **`{{LOGIN_200C_RATE}}` 次/秒**，建连 P99 `{{LOGIN_200C_CONN_P99}}` ms，会话同步 P99 **`{{LOGIN_200C_P99}}` ms**（CPU `{{LOGIN_200C_CPU}}%`，失败率 `0%`）。
 
 ---
 
-## 5. 场景五：逆境韧性 —— 节点暴毙恢复（RTO）与后台任务干扰
+## 3. 十万人超大群隔离度 & AI 流式协同
 
-### 5.1 持续负载下节点非优雅失联（`SIGKILL` + 120s 宕机保持）与重启追赶
+### 3.1 十万人大群狂发消息时，普通 1v1 私聊会卡吗？
 
-<Callout type="info" title="关于默认 systemd 自动重启策略的说明">
-  官方 deb/rpm 软件包自带的 `wukongim.service` 默认配置了 `Restart=on-failure` 与 `RestartSec=5s`，因此单次进程崩溃在生产默认配置下约 5 秒就会被 systemd 自动拉起。为同时完整观测“主节点暴毙切换”与“120 秒双节点降级稳态运行”，本实验在 Node 2 通过临时抑制自动拉起（模拟整机断电失联 120 秒）后直接发送 `SIGKILL` 非优雅中止进程，不提前摘流；第 `180s` 恢复拉起 Node 2 观测批量副本追赶（Follower Repair）。
-</Callout>
+我们在同一套集群里一边向 **100,000 人超大群**（5,000 人实时在线实收）广播消息，一边并行跑 **`1,000 msg/s` 的普通 1v1 私聊**检验业务隔离度：
 
-在 `2,000 SEND/s` 开环持续流量下，于第 `60s` 对承载约 1/3 Slot Leader 与 Channel Leader 的 **Node 2** 注入上述非优雅断电故障：
+| 并发群聊场景 | 集群在线投递速率 (RECV/s) | 出站网卡带宽 | **并行 1v1 私聊投递 P99** | 漏收 / 重复数 |
+| :--- | ---: | ---: | :--- | ---: |
+| **无群聊干扰（纯 1v1 私聊基准）** | `1,000` | `{{FAN_BASE_MBPS}}` Mbps | **`{{FAN_BASE_1V1_P99}}` ms** | `0 / 0` |
+| **50 人工作群高频聊天** | `{{FAN_50G_RECV}}` | `{{FAN_50G_MBPS}}` Mbps | `{{FAN_50G_1V1_P99}}` ms | `0 / 0` |
+| **500 人活跃大群聊天** | `{{FAN_500G_RECV}}` | `{{FAN_500G_MBPS}}` Mbps | `{{FAN_500G_1V1_P99}}` ms | `0 / 0` |
+| **100,000 人超大群（5,000 人实时在线）** | **`{{FANOUT_PEAK_RECV_QPS}}`** | `{{FANOUT_EGRESS_MBPS}}` Mbps | **`{{FAN_100K_1V1_P99}}` ms（仅偏移 `{{ISOLATION_P99_DELTA_MS}}` ms）** | `0 / 0` |
 
-| 时间窗口阶段 | 窗口时长 | 实际完成吞吐 (SEND/s) | Hot `SENDACK` P99 | 窗口内首轮超时重试数 | **已确认 `SENDACK` 消息丢失数** | 集群行为说明 |
-| :--- | :--- | ---: | ---: | :--- | ---: | :--- |
-| **① 故障前稳态（`0s ~ 60s`）** | 60 s | `{{F_PRE_QPS}}` | `{{F_PRE_P99}}` ms | `0` | **`0`** | 3 节点均衡承载读写 |
-| **② 节点暴毙与选主切换窗口（`60s ~ 60+RTO`）** | **`{{FAILOVER_RTO_SEC}}` s**（黑盒探测窗口；活跃 TCP 端最大尖刺 `{{F_SPIKE_P99}}` ms） | 均摊 `{{F_DIP_QPS}}` | 峰值 `{{F_SPIKE_P99}}` ms | `{{F_RETRY_COUNT}}` 条（重试后全成功） | **`0`** | Slot Raft 与 Channel Leader 切换至存活多数派（Node 1 & 3）；注：未预热新频道的 24 通道 HTTP 探测在 3 节点缺 1 节点时可能触发新建三副本放置等待 |
-| **③ 双节点降级稳态运行（切换后 `~ 180s`）** | ~115 s | `{{F_DEG_QPS}}` | `{{F_DEG_P99}}` ms | `0` | **`0`** | 剩余 2 台节点承接全部连接与 2/3 多数派写入 |
-| **④ Node 2 重启拉起与批量追赶（`180s ~ 240s`）** | 60 s | `{{F_REP_QPS}}` | `{{F_REP_P99}}` ms | `0` | **`0`** | 后台 `runtimeRepairOwner` 按批追赶落后日志，前台流量零中断 |
+### 3.2 原生 AI 流式输出与 Multi-Agent 群协同
 
-### 5.2 开启运维后台任务与同步 Webhook 的真实性能折损
-
-生产环境开启在线备份或内容审核回调会产生真实开销，容量规划时应按以下实测折损系数预留水位：
-
-| 叠加的运维 / 业务能力（基准：`2,500 SEND/s` 稳态） | 吞吐变化幅度 | `SENDACK` P99 变化 | 节点 CPU / 磁盘读取增量 | 容量规划建议 |
-| :--- | :--- | :--- | :--- | :--- |
-| **开启在线全量备份（Manager API 触发 · 默认单 Worker · `50 MiB/s` 限速）** | `{{BK_QPS_DELTA}}` | `+{{BK_P99_DELTA_MS}}` ms | 磁盘读 `+{{BK_READ_MBPS}}` MiB/s，CPU `+{{BK_CPU_DELTA}}%` | 保持默认 `50 MiB/s` 限速并安排在业务低峰（如凌晨 01:00）定时执行 |
-| **开启同步 `msg.before_send` Webhook（同可用区内网 `5 ms` 回调服务）** | `{{WH_QPS_DELTA}}` | `+{{WH_P99_DELTA_MS}}` ms | 取决于 `max_in_flight`（默认 256）并发占用 | 同步前置审核耗时直接串行计入 `SENDACK`；审核接口 P99 必须控制在 `20 ms` 内并合理设置 `timeout`（默认 `500ms`） |
-| **老龄库 Pebble 后台大 Compaction 波次期间** | `0%`（无丢包掉速） | P99 从常态 `{{COMP_BASE_P99}}` ms 短暂波动至 `{{COMP_WAVE_P99}}` ms | 磁盘写带宽短时冲高至 `{{COMP_PEAK_MBPS}}` MiB/s | 属于 LSM-Tree 正常物理特征；生产磁盘切勿使用突发 IOPS 耗尽后会限速的低端云盘 |
+* **AI Token 流式增量推送（`/message/event`）**：并发维持 **`{{AI_CONCURRENT_STREAMS}}` 条活跃 AI 回复流**（`{{AI_EVENTS_PER_SEC}}` events/s），增量块 `stream.delta` P99 仅 **`{{AI_HIGH_DELTA_P99}}` ms**，落盘收口 `stream.finish` P99 **`{{AI_HIGH_FINISH_P99}}` ms**，错误率 `0%`。
+* **500 成员 Multi-Agent 协同群（`ChannelType = 12`）**：相比传统群广播把 490 个无关 Agent 全部唤醒空跑上下文，原生按需唤醒（`Selective Wakeup`）直接砍掉 **98.0% 无效在线投递帧**，服务端内存分配降低 **`{{AGENT_ALLOC_SAVING_PCT}}%`**（`{{AG_BCAST_ALLOC_MIB}}` MiB → `{{AG_SEL_ALLOC_MIB}}` MiB），误唤醒泄漏 `0` 条。
 
 ---
 
-## 6. 已知测试边界与不适用声明
+## 4. `kill -9` 节点暴毙秒级自愈与运维干扰
 
-为避免误导选型决策，请明确以下尚未包含在本报告默认数字内的边界：
+在持续强一致消息写入过程中，直接对承载 1/3 主分片的 **Node 2 执行 `kill -9` 强杀断电**：
 
-1. **TLS 终止开销独立核算**：本基准遵循生产推荐架构，在负载均衡/边缘网关层终止外部 TLS/WSS，测试测量的是 WuKongIM 节点自身的协议与存储内核容量。若在同一台机器上混部 Nginx Stream SSL 终止几十万 TLS 连接，需额外为 Nginx 预留 `2 ~ 4 vCPU`。
-2. **同可用区低延迟内网前提**：3 副本多数派提交的延迟高度依赖节点间内网 RTT（本报告内网 RTT `< {{NET_RTT_P99_MS}} ms`）。若将 3 个副本跨城市、跨地域（RTT `20 ~ 50 ms`）部署，每次持久化写入的物理延迟下限将直接增加至少 1 个跨城 RTT。
-3. **3 节点故障期间的新频道放置限制**：如 [性能基准与容量规划](/zh/server/benchmarks) 所述，3 节点三副本集群在宕机 1 台期间（上述 5.1 阶段 ③），已有频道读写完全正常，但新建三副本频道需要第 4 台存活节点才能满足完整三副本放置与 `/readyz = 200`。
-4. **MQTT 5 仍为开发预览**：`mqtt.enable` 目前处于默认关闭的开发预览阶段，其持久会话与大规模恢复验收尚未纳入本正式生产容量承诺。
+<TutorialScreenshot
+  src="/benchmarks/media/shot-kill9-failover.webp"
+  alt="WuKongIM kill -9 节点故障自愈实录：Multi-Raft 秒级重新选主且零丢消息"
+  width={960}
+  height={540}
+>
+  实测现场抓拍：Node 2 被 `SIGKILL` 强杀后，存活多数派节点（Node 1 & Node 3）在 **`{{FAILOVER_RTO_SEC}}` 秒**内完成 Multi-Raft 重新选主恢复写入，已确认消息 **0 丢失**。
+</TutorialScreenshot>
+
+* **故障切换耗时（RTO）**：**`{{FAILOVER_RTO_SEC}}` 秒**完成全分片选主切换，故障前吞吐 `{{F_PRE_QPS}}`/s → 双节点降级稳态 `{{F_DEG_QPS}}`/s → Node 2 重启追赶期 `{{F_REP_QPS}}`/s，**全程已确认消息丢失 `0` 条**。
+* **日常运维与审核干扰实测**：
+  * **开启在线热备份（50 MiB/s 限速）**：吞吐仅变化 `{{BK_QPS_DELTA}}`，P99 仅偏移 `+{{BK_P99_DELTA_MS}}` ms（磁盘读 `+{{BK_READ_MBPS}}` MiB/s，CPU `+{{BK_CPU_DELTA}}%`）。
+  * **开启同步 `msg.before_send` 内容审核 Webhook（5 ms 内网回调）**：吞吐变化 `{{WH_QPS_DELTA}}`，P99 增加 `+{{WH_P99_DELTA_MS}}` ms（建议前置审核接口 P99 控制在 20 ms 内）。
+  * **Pebble 后台 Compaction 高峰波次**：吞吐零掉速，落盘 P99 仅在 `{{COMP_BASE_P99}}` ~ `{{COMP_WAVE_P99}}` ms 之间平滑波动（峰值写带宽 `{{COMP_PEAK_MBPS}}` MiB/s）。

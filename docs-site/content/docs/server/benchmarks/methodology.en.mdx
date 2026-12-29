@@ -1,192 +1,88 @@
 ---
-title: Methodology & No-Cheat Checklist
-description: Public disclosure of hardware physical baselines, durability and quorum rules, open-loop arrival accounting, exact configuration snapshots, and Linux kernel cross-verification.
+title: "Methodology & Anti-Cheat Rules"
+description: "One-page overview of WuKongIM's isolated cloud topology, fio bare-hardware baselines, and 6 automated anti-cheat gates."
 ---
 
-A benchmark report that omits **whether writes are `fsync`ed, how many replicas commit before ACK, whether the database starts empty, whether load is open-loop or closed-loop, and whether retries hide first-attempt timeouts** has no engineering value.
-
-This page discloses every experimental invariant, physical hardware floor, and automated anti-cheat audit check governing WuKongIM's official performance reports. Any run that violates an assertion below is automatically rejected.
-
----
-
-## 1. Eliminating Three Common IM Benchmark Illusions
-
-`wkcli bench` and the public suite explicitly block the three most common distortions in messaging benchmarks:
-
-1. **No "empty DB + page cache" illusion**: Freshly created databases absorb writes in RAM MemTables and shallow L0 files with zero historical read amplification or background compaction contention. Official full-qualification runs begin on a **pre-aged dataset** with Pebble WAL `fsync` enabled.
-2. **No closed-loop Coordinated Omission**: Closed-loop generators ("send one, wait for ACK, send next") slow down automatically whenever the server pauses for GC or compaction, masking real queuing tail latency. Official runs enforce **open-loop Scheduled Arrival**: requests fire on schedule, so any server stall shows up directly in queue wait and timeout counters.
-3. **No hiding tail stalls behind automatic retries**: Retries can disguise a 5% first-attempt timeout rate as "100% eventual delivery." Official tables separate **first-attempt completion, first-attempt timeouts, unresolved deadlines, retry recoveries, and backpressure rejections** into explicit counters.
+Every official benchmark must pass our automated fail-closed auditor (`audit-bundle.py`) — **any violation aborts publication immediately (Exit `3` / `8`)**.
 
 ---
 
-## 2. Eight-Item No-Cheat Checklist
+## 1. Physically Isolated Cloud Topology
 
-Every published `Evidence Bundle` archive embeds machine-verifiable proofs for all eight constraints:
-
-| Audit Check | Mandatory Official Invariant | Failure Consequence | Evidence Path |
-| :--- | :--- | :--- | :--- |
-| **1. Binary Authenticity & Literal Tag Pin** | Downloads the exact official GitHub Release binary for literal tag `v3.4.4` and verifies its SHA-256 digest before testing; no private "benchmark-tuned" branch; historical report tags remain literal forever | Preflight aborts (Exit `2`) | `env-fingerprint.json` → `binary_sha256`, `release_tag` |
-| **2. Physical Durability** | Pebble WAL `fsync` stays enabled; mounting the data directory on `tmpfs` or RAM disks is forbidden | Fails block-device & physical write-sector audit | `env-fingerprint.json` → `mount_fstype`, `audit-check.json` |
-| **3. Quorum Replication Semantics** | `hash_slot_count = 256`, `slot_replica_n = 3`, `channel_replica_n = 3`; messages must commit durably on the Channel Leader and quorum replicas before returning `SENDACK` | Fails configuration audit | `configs/node-{1..3}.redacted.toml` |
-| **4. Real Entry & Auth Path** | 100% of traffic enters through real client protocols (WKProto TCP/WS or JSON-RPC) with `gateway.token_auth_on = true` and live cross-slot send-permission checks | Direct internal RPC or storage injection is forbidden | `configs/node-1.redacted.toml`, `metrics/after.prom` |
-| **5. Pre-Aged Dataset & High-Entropy Payload** | `full-qualification` pre-populates **`5,000` channels / `4,500,000` historical messages (`~7.76` GiB on disk per node)** before stepped load; `quick-30m` runs a 3-minute lightweight warmup and labels its profile explicitly. All payloads use **deterministic incompressible high-entropy bytes** so LSM compression cannot inflate apparent write throughput | Empty DBs or compressible zero/repeating payloads cannot pass official qualification | `env-fingerprint.json` → `initial_data_dir_bytes`, `payload_entropy_mode` |
-| **6. Host Isolation & Single Monotonic Clock** | All `wkcli bench` workers and the coordinator run exclusively on dedicated Host 4 (`load-1`) over real VPC NICs—never loopback co-located; senders and receivers share `load-1`'s Linux `CLOCK_MONOTONIC` clock, eliminating cross-host NTP skew from end-to-end `Sender SEND → Receiver RECV` millisecond latency | Duplicate host UUIDs fail the audit | `env-fingerprint.json` → `host_ids` |
-| **7. End-to-End Receive Completeness** | Enables `verify.recv` Multiset Witness verification—proving exact message identity rather than merely equal counts (prevents "1 duplicate + 1 drop" from cancelling out) | Even 1 missing/duplicate message fails with `product_failure` (Exit `7`) | `bench-results/*/report.json` |
-| **8. Unsaturated Load Generator** | Continuously tracks `load-1` CPU (must stay `< 70%`) and scheduler lag; if the load host saturates before the cluster, the run is marked `harness_invalid` (Exit `8`) | Prevents misreporting client bottlenecks as server ceilings | `os-telemetry/load-host.json` |
-
----
-
-## 3. Physical Topology & Hardware Preflight Baseline
-
-### 3.1 Four-Host Isolated Benchmark Topology
+Load generators never run on service nodes or loopback interfaces (using 1 dedicated load host for 300k-connection `quick-30m` runs, and 4 sharded load hosts for 1M-connection flagship runs to avoid per-VM cloud vNIC session caps); 100% of traffic traverses real VPC NICs through public client gateways:
 
 <div className="tutorial-diagram">
 
 ```mermaid
 flowchart LR
-  subgraph LoadHost["Dedicated Load Host (Host 4: 8 vCPU / 31 GiB)"]
-    Coord["wkcli bench coordinator"]
-    Workers["wkcli bench workers x 4<br/>Open-loop schedule + CLOCK_MONOTONIC"]
-    Coord --> Workers
+  subgraph LoadHost["Dedicated Load Cluster (load-1..N)"]
+    Workers["wkcli bench Workers<br/>Open-loop arrival + receiver digest check"]
   end
 
-  subgraph ClusterVPC["Same-AZ Private VPC · 256 Hash Slots · 3 Replicas"]
-    N1["Node 1 (8 vCPU / 31 GiB)<br/>500 GiB ESSD PL0"]
-    N2["Node 2 (8 vCPU / 31 GiB)<br/>500 GiB ESSD PL0"]
-    N3["Node 3 (8 vCPU / 31 GiB)<br/>500 GiB ESSD PL0"]
-    N1 <-->|"Port 7000 Inter-node Raft & Replication RPC"| N2
-    N2 <-->|"Port 7000 Inter-node Raft & Replication RPC"| N3
-    N1 <-->|"Port 7000 Inter-node Raft & Replication RPC"| N3
+  subgraph ClusterVPC["Same-AZ VPC · 256 Hash Slots · 3-Replica Quorum"]
+    N1["Node 1 (16 vCPU / 62 GiB)<br/>1024 GiB ESSD PL2"]
+    N2["Node 2 (16 vCPU / 62 GiB)<br/>1024 GiB ESSD PL2"]
+    N3["Node 3 (16 vCPU / 62 GiB)<br/>1024 GiB ESSD PL2"]
+    N1 <-->|"Port 7000 Multi-Raft RPC"| N2
+    N2 <-->|"Port 7000 Multi-Raft RPC"| N3
+    N1 <-->|"Port 7000 Multi-Raft RPC"| N3
   end
 
-  Workers -->|"Port 5100/5200 Real Client Connections"| N1
-  Workers -->|"Port 5100/5200 Real Client Connections"| N2
-  Workers -->|"Port 5100/5200 Real Client Connections"| N3
+  Workers -->|"TCP 5100..5105 / WS 5200..5203"| N1
+  Workers -->|"TCP 5100..5105 / WS 5200..5203"| N2
+  Workers -->|"TCP 5100..5105 / WS 5200..5203"| N3
 ```
 
 </div>
 
-### 3.2 Pre-Run Hardware Physical Limits (`fio` & `iperf3`)
+---
 
-Identical cloud VM SKUs can vary by over 3× in `fsync` latency depending on disk tier and hypervisor placement. Before starting WuKongIM, preflight runs 60 seconds of bare hardware probes on each data volume and records `hardware-baseline.json`:
+## 2. Six Automated Anti-Cheat Gates
 
-| Hardware Baseline Metric (Preflight) | Node 1 | Node 2 | Node 3 | Physical Constraint on WuKongIM |
-| :--- | :--- | :--- | :--- | :--- |
-| **Instance SKU & Kernel** | `ecs.u2a-c1m4.2xlarge` · `6.8.0-155-generic` | Same | Same | Pins scheduler, epoll, and filesystem baseline |
-| **CPU Model** | `AMD EPYC` | Same | Same | Governs codec, AES encryption, and hashing single-core speed |
-| **Filesystem & Mount Options** | `ext4` (`rw,noatime`) | Same | Same | Verifies no unsafe barrier-disabling mount options |
-| **`fio` 1-Thread 4K Randwrite + `fdatasync` IOPS** | `728.5` IOPS | `737.7` IOPS | `743.9` IOPS | Unbatched physical durable commits/sec ceiling |
-| **`fio` 4K `fdatasync` Latency (P50 / P99)** | `0.872` / `1.352` ms | `0.872` / `1.204` ms | `0.872` / `1.139` ms | Lower bound of a single Pebble WAL sync; WuKongIM exceeds single-thread IOPS via adaptive Group Commit batching |
-| **`fio` 128K Sequential Write Ceiling** | `186.15` MiB/s | `186.15` MiB/s | `186.15` MiB/s | Ceiling for combined foreground WAL + background compaction writes |
-| **Inter-Node `ping` RTT (P50 / P99)** | `0.069` / `0.203` ms | Same | Same | 3-replica quorum commit pays at least 1 cross-host RTT |
-| **Inter-Node `iperf3` Single-Stream TCP** | `12.66` Gbps | Same | Same | Caps cross-node fanout and follower log repair throughput |
-
-<details>
-  <summary>View exact preflight fio and network probe commands</summary>
-
-```bash
-# 1. Probe single-stream 4K random write with mandatory fdatasync latency & IOPS ceiling
-fio --name=wk-wal-fsync-probe \
-  --directory=/var/lib/wukongim/fio-probe \
-  --rw=randwrite --bs=4k --size=1G --numjobs=1 --iodepth=1 \
-  --fdatasync=1 --direct=1 --runtime=30 --time_based \
-  --output-format=json
-
-# 2. Probe 128K sequential write throughput ceiling (WAL + SSTable flush envelope)
-fio --name=wk-seq-throughput-probe \
-  --directory=/var/lib/wukongim/fio-probe \
-  --rw=write --bs=128k --size=4G --ioengine=libaio --numjobs=2 --iodepth=16 \
-  --direct=1 --runtime=30 --time_based \
-  --output-format=json
-
-# Clean probe files completely before starting WuKongIM
-rm -rf /var/lib/wukongim/fio-probe
-```
-
-</details>
+| Gate | Enforced Rule | Automated Verification |
+| :--- | :--- | :--- |
+| **1. Official Released Binary** | Installs the exact signed release package; no custom benchmark builds | Identical binary SHA-256 across all 3 service nodes |
+| **2. 3-Replica Physical `fsync`** | `slot_replica_n = 3`, `channel_replica_n = 3`, Pebble WAL `fsync` on commit; `tmpfs` forbidden | Linux `/proc/diskstats` physical bytes ≥ 3× logical payload (measured write amp: `21.49x ~ 27.23x`) |
+| **3. Pre-Aged DB & High-Entropy Payload** | Pre-populated with **`5,000` channels / `4,499,999` historical messages** (`7.96` GiB/node); **1 KiB incompressible random payload** | `env-fingerprint.json` asserts `payload_entropy_mode == high_entropy` |
+| **4. Full Token Auth & Permissions** | `gateway.token_auth_on = true` and live channel permission checks enabled | Verified in redacted snapshot `configs/node-1.redacted.toml` |
+| **5. Full Receiver Digest Verification** | Multiset verification across every delivered message; 1 lost or corrupted message fails the run | Hard gate `recv_verify_error_rate == 0` |
+| **6. Uncongested Load Generator** | Load host CPU must remain `< 70%` or the run fails as `harness_invalid` | Dual-end `os-telemetry/*.json` `/proc` snapshots |
 
 ---
 
-## 4. Exact `wukongim.toml` & Deviation Disclosure
+## 3. Bare-Metal Cloud Hardware Baselines (`fio` & `iperf3`)
 
-Official runs **do not tune hidden runtime knobs**. All three service nodes share identical configuration apart from node ID and private IP:
+Measured on the data disks and VPC network before starting WuKongIM (`hardware-baseline.json`) so you can compare cloud disk tiers directly:
+
+| Bare Hardware Metric | Node 1 | Node 2 | Node 3 | Physical Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| **Instance SKU & CPU** | `ecs.g8i.4xlarge` (`Intel(R) Xeon(R) Platinum 8575C`) | Same | Same | Kernel `6.8.0-155-generic` · `ext4` (`rw,noatime`) |
+| **`fio` 1-Thread `4K fdatasync` IOPS** | **`2586.7` IOPS** | `2385.4` IOPS | `3113.8` IOPS | P50 / P99 sync latency: `0.222` / `0.561` ms (N2: `0.232`/`0.627`, N3: `0.2`/`0.379`) |
+| **`fio` `128K` Sequential Write** | **`653.16` MiB/s** | `653.3` MiB/s | `653.18` MiB/s | Sets total ceiling for batched WAL flushes + Pebble compaction |
+| **Inter-Node VPC RTT & Bandwidth** | RTT P50 `0.053` ms / P99 `0.196` ms | `25.89` Gbps | Same | Same-AZ low RTT keeps 3-replica Raft commits in single-digit milliseconds |
+
+<details>
+  <summary>Expand Tested Server Configuration (Zero Hidden Tuning)</summary>
+
+Aside from standard 3-replica mode and `bench.api_enable = true` (used strictly during pre-test account setup; 100% of measured traffic uses public client gateways), every worker pool, queue, and batching window stays at its out-of-the-box binary default:
 
 ```toml
-[node]
-id = 1 # Node 2 = 2, Node 3 = 3
-data_dir = "/var/lib/wukongim/data"
-
 [cluster]
-id = "wk-public-bench"
-listen_addr = "0.0.0.0:7000"
-join_token = "<redacted-in-bundle>"
-initial_slot_count = 12
 hash_slot_count = 256
 slot_replica_n = 3
-channel_replica_n = 3
-nodes = [
-  { id = 1, addr = "10.0.0.11:7000" },
-  { id = 2, addr = "10.0.0.12:7000" },
-  { id = 3, addr = "10.0.0.13:7000" }
-]
-
-[api]
-listen_addr = "0.0.0.0:5001"
-external_tcp_addr = "10.0.0.11:5100" # Per-node private IP
-external_ws_addr = "ws://10.0.0.11:5200"
+initial_slot_count = 12
 
 [gateway]
 token_auth_on = true
-listeners = [
-  { name = "tcp-wkproto", network = "tcp", address = "0.0.0.0:5100", transport = "gnet", protocol = "wkproto" },
-  { name = "ws-gateway", network = "websocket", address = "0.0.0.0:5200", transport = "gnet", protocol = "wsmux" }
-]
+gnet_num_event_loop = 16
+runtime_async_auth_workers = 64
+runtime_async_auth_queue_capacity = 65536
+# Multiple gateway ports avoid the single-source-IP 65,535 ephemeral port ceiling
 
-[observability]
-metrics_enable = true
-
-[bench]
-# Controlled benchmark cluster only: accelerates prepare-phase user/channel seeding; keep false in production
-api_enable = true
-api_token = "<redacted-in-bundle>"
+[presence]
+activation_timeout = "10s"
+route_ttl = "300s"
+touch_max_routes_per_flush = 262144
 ```
 
-| Field Changed vs Single-Node Default | Reason | Alters Production Hot Path? |
-| :--- | :--- | :--- |
-| `cluster.slot_replica_n = 3` / `channel_replica_n = 3` | Enables full 3-replica HA quorum durability (stricter than 1-replica) | Standard multi-node production config |
-| `bench.api_enable = true` | Allows coordinator to seed test tokens and group memberships during `prepare`; **100% of measured message traffic flows through port 5100/5200 gateways or public APIs, never `/bench/v1/*`** | No (never on message hot path) |
-| All other queues, worker pools, and batching windows | **100% unmodified built-in defaults** | Zero custom tuning |
-
----
-
-## 5. Honest Timeout, Retry & Rejection Accounting
-
-Every result table in [Scenario Results & Inflection Analysis](/en/server/benchmarks/results) separates outcomes cleanly:
-
-| Report Field | Exact Definition | Why Evaluators Should Check It |
-| :--- | :--- | :--- |
-| **Offered SEND/s** | Scheduled open-loop submission rate | Measures true external arrival pressure |
-| **Completed SEND/s** | Rate of messages durably committed to quorum with successful `SENDACK` inside the window | `Completed < Offered` reveals saturation queuing or backpressure |
-| **First-Attempt Timeouts (`first_attempt_timeouts`)** | Count of initial attempts exceeding the response deadline (default `5s`) | Exposes tail stalls that automatic retries would otherwise hide |
-| **Unresolved Deadlines (`unresolved = deadlines - resolved`)** | In-flight initial attempts still lacking a terminal outcome when the window ends | Only `first_attempt_timeouts == 0` **and** `unresolved == 0` proves 100% timely first-attempt completion |
-| **Backpressure Rejects (`admission_rejected`)** | Fast rejections from bounded server queues (e.g. `ReasonSystemBusy`) | Proves overload triggers graceful fast-fail rather than unbounded OOM |
-| **Retried Succeeded (`retried_succeeded`)** | Messages succeeding after standard client backoff retry (e.g. during leader failover) | Measures SDK resilience during `SIGKILL` fault injection |
-
----
-
-## 6. Three-Way Client × Prometheus × Linux Kernel Cross-Accounting
-
-To prove reported throughput reflects physical work rather than synthetic client logs, `audit-bundle.py` cross-verifies **`wkcli bench` client counters**, **WuKongIM `/metrics` Prometheus deltas**, and **Linux `/proc` kernel counter deltas**:
-
-1. **Physical Write-Amplification Verification**:
-   Reads before/after `/proc/diskstats` written sectors across all 3 data disks to compute total physical bytes written (`W_disk`) against acknowledged logical payload bytes (`W_payload = N_ack × B_payload`):
-
-   ```text
-   Cluster Physical Write Amplification A_write = (W_disk_1 + W_disk_2 + W_disk_3) ÷ (N_ack × B_payload)
-   ```
-
-   Because official runs use **incompressible high-entropy payloads** and Pebble WAL logs are uncompressed, 3-replica durable writes must physically flush every message on all 3 nodes plus headers, checkpoints, and compaction—so **`A_write` is mathematically guaranteed to exceed `3.0`** (typically `21.19x ~ 25.88x`). If `audit-bundle.py` sees `A_write < 3.0`, the bundle fails closed immediately.
-2. **Memory Reported Strictly as OS `VmRSS`**:
-   Go's `go_memstats_heap_alloc_bytes` omits unreturned spans, goroutine stacks, runtime mappings, and Pebble off-heap caches. Every memory figure uses Linux `/proc/<pid>/status` **`VmRSS`**, matching `top` and Kubernetes `container_memory_working_set_bytes`.
-3. **NIC Bytes & Message Counter Parity**:
-   Cross-checks `wukongim_gateway_messages_received_total` and `wukongim_gateway_messages_delivered_total` deltas against `SENDACK`/`RECV` totals and confirms `/proc/net/dev` physical RX/TX bytes meet or exceed logical wire payload volume.
+</details>

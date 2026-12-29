@@ -18,12 +18,12 @@
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multiarquitectura"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/?lang=es"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 demos en vivo"></a>
-  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.4%20Audited-0E8A16?style=flat-square" alt="v3.4.4 Audited Benchmarks"></a>
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.5%20Audited-0E8A16?style=flat-square" alt="v3.4.5 Audited Benchmarks"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/?lang=es"><strong>Probar 15 demos en vivo ↗</strong></a> ·
-  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>Benchmarks (v3.4.4) ↗</strong></a> ·
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>Benchmarks (v3.4.5) ↗</strong></a> ·
   <a href="#inicio-rápido-en-30-segundos">Inicio rápido</a> ·
   <a href="#por-qué-wukongim">Arquitectura</a> ·
   <a href="https://docs.githubim.com/en/">Documentación</a> ·
@@ -167,20 +167,34 @@ La mayoría de los equipos terminan pagando facturas recurrentes por MAU en SaaS
 | **Extensible y observable** | Plugins `.wkp` en sandbox con recarga en caliente, Web Manager embebido, Prometheus incluido, CLI unificada `wkcli` (`top`, `bench`, `db`, `migrate`) y Operations MCP de solo lectura. |
 | **100% de propiedad** | Licencia Apache 2.0. Tu aplicación conserva el control total sobre la interfaz, cuentas, permisos y datos. |
 
-### Línea base de rendimiento auditada en la nube (`v3.4.4`)
+### Rendimiento en la nube auditado en vivo (`v3.4.5`)
 
-Medida en **4 hosts aislados de Alibaba Cloud en la misma AZ** (**3 × `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** de servicio + **1 host de carga dedicado**) con el binario oficial `v3.4.4` (`--profile full-qualification` · **256 hash slots · cuórum 3 réplicas con `fsync` · autenticación por token · corpus pre-envejecido de `23.29 GiB` · cargas incompresibles de 1 KiB de alta entropía**, verificación cruzada triple en Linux `/proc` con `audit-check.json: passed`):
+<p align="center">
+  <a href="https://docs.githubim.com/en/server/benchmarks/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../images/benchmarks/benchmark-overview-en-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="../images/benchmarks/benchmark-overview-en-light.svg">
+      <img src="../images/benchmarks/benchmark-overview-en-dark.svg" alt="WuKongIM v3.4.5 Audited Alibaba Cloud Cluster Benchmark" width="100%">
+    </picture>
+  </a>
+</p>
 
-| Capacidad | Resultado medido (`v3.4.4`) |
+<p align="center">
+  <a href="https://docs.githubim.com/en/server/benchmarks/">
+    <img src="../images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 Live Web Manager & Benchmark Terminal (1,000,000 Live Connections)" width="100%">
+  </a><br>
+  <sub>▶ Captura real en Alibaba Cloud (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 nodos de carga dedicados). Haz clic para ver el video en vivo de 45s y la tabla de servidores por DAU.</sub>
+</p>
+
+| Métrica clave de decisión | Resultado real en Alibaba Cloud (`v3.4.5`) |
 | --- | --- |
-| **Escritura durable con 3 réplicas** | **`17,914.4 SEND/s`** (0 errores · `SENDACK P99 148.4 ms` · `RECV P99 13.9 ms`; a `5,000 SEND/s`: `SENDACK P99 25.3 ms` · `RECV P99 8.4 ms`) |
-| **Reenvío transitorio (`no_persist=1`)** | **`19,999.9 msg/s`** (`SENDACK P99 17.6 ms` · `RECV P99 8.3 ms`) |
-| **Conexiones concurrentes (heartbeat 30 s)** | **`300,000` WKProto TCP** (`100k`/nodo, `7.3%` CPU, `3,327 MiB` RSS) y **`150,000` WebSocket** (`3.0%` CPU, `1,659 MiB` RSS) — `0` errores |
-| **Tormenta de inicio de sesión y sincronización** | **`2,376.3 logins/s`** (50 convs, sync P99 `8.1 ms`) · **`739.3 logins/s`** (200 convs con reposición de ocultas, sync P99 `27.6 ms`) |
-| **Aislamiento de grupo de 100.000 miembros** | **`13,664.1 RECV/s`** (`5,000` receptores activos en línea, `181.0 Mbps` de salida; variación P99 en 1v1 paralelo **`+8.4 ms`**) |
-| **AI / Agent y resiliencia operativa** | Despertar selectivo `AgentGroup` **`-98.0%`** de fanout (`0` fugas); copia en línea `50 MiB/s` **`0.0%` QPS Δ** (`+0.6 ms` P99 Δ); fallo `SIGKILL` **0 mensajes confirmados perdidos** |
+| **Conexiones simultáneas reales** | **`1,000,000` TCP** (`333,333`/nodo · `6.2%` CPU de heartbeat) y **`300,000` WebSocket** — `0` errores |
+| **Rendimiento sostenido del clúster** | **`35,000.0 msg/s`** (3 réplicas Raft `fsync`, 1 KiB alta entropía; pico `42,444.8/s`) · **`94,557.9 msg/s`** (`no_persist=1` señalización) |
+| **Latencia de entrega extremo a extremo** | **`11.0 ms` `RECV P99`** — entrega directa tras confirmación Raft con **0 mensajes perdidos** |
+| **Aislamiento de grupo 100k y Multi-Agent** | Fanout en grupo de 100k miembros (**`12,220.0 RECV/s`**) mueve el P99 del chat 1v1 en solo **`+18.9 ms`**; `AgentGroup` reduce el fanout en **`98.0%`** |
+| **Failover `kill -9` y ahorro de nube** | Recuperación ante `SIGKILL` del líder en **`4.6s`** (**0 pérdidas**); un solo binario ahorra **más del 55% en servidores** frente a MySQL + Redis + Kafka |
 
-> Consulta [Resumen y dimensionamiento](https://docs.githubim.com/en/server/benchmarks/), [Resultados por escenario e inflexiones](https://docs.githubim.com/en/server/benchmarks/results/), [Metodología anti-trampa](https://docs.githubim.com/en/server/benchmarks/methodology/) y el [Paquete de evidencias auditado (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst), o reprodúcelo tú mismo en 30 minutos con la [Guía de reproducción](https://docs.githubim.com/en/server/benchmarks/reproduce/).
+> Mira el **video en vivo de 45s**, consulta la **Tabla de servidores por DAU** o reprodúcelo en 30 minutos (~$3.50): [Benchmarks y dimensionamiento](https://docs.githubim.com/en/server/benchmarks/) · [Gráficos y capturas](https://docs.githubim.com/en/server/benchmarks/results/) · [Reproducir en 30 min](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [Evidencia auditada (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

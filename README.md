@@ -18,12 +18,12 @@
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multi-arch"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 Live Demos"></a>
-  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.4%20Audited-0E8A16?style=flat-square" alt="v3.4.4 Audited Benchmarks"></a>
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.5%20Audited-0E8A16?style=flat-square" alt="v3.4.5 Audited Benchmarks"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/"><strong>Try 15 Live Demos ↗</strong></a> ·
-  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>Benchmarks (v3.4.4) ↗</strong></a> ·
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>Benchmarks (v3.4.5) ↗</strong></a> ·
   <a href="#quick-start-30-seconds">Quick Start</a> ·
   <a href="#why-wukongim">Architecture</a> ·
   <a href="https://docs.githubim.com/en/">Documentation</a> ·
@@ -167,20 +167,34 @@ Most teams either pay recurring per-MAU SaaS bills with vendor lock-in, or stitc
 | **Extensible & Observable** | Hot-reload sandboxed `.wkp` plugins, embedded Web Manager, bundled Prometheus, unified `wkcli` (`top`, `bench`, `db`, `migrate`), and read-only Operations MCP. |
 | **100% Ownership** | Apache 2.0 licensed. Your app keeps full ownership of UI, accounts, permissions, and data. |
 
-### Audited Cloud Performance Baseline (`v3.4.4`)
+### Audited Cloud Performance (`v3.4.5`)
 
-Measured on **4 isolated same-AZ Alibaba Cloud hosts** (**3 × `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** service nodes + **1 dedicated load host**) running the official `v3.4.4` release binary (`--profile full-qualification`, **256 hash slots · 3-replica quorum `fsync` · Token auth · `23.29 GiB` pre-aged corpus · 1 KiB incompressible high-entropy payloads**, Linux `/proc` three-way cross-verified with `audit-check.json: passed`):
+<p align="center">
+  <a href="https://docs.githubim.com/en/server/benchmarks/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./docs/images/benchmarks/benchmark-overview-en-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="./docs/images/benchmarks/benchmark-overview-en-light.svg">
+      <img src="./docs/images/benchmarks/benchmark-overview-en-dark.svg" alt="WuKongIM v3.4.5 Audited Alibaba Cloud Cluster Benchmark" width="100%">
+    </picture>
+  </a>
+</p>
 
-| Capability | Measured Result (`v3.4.4`) |
+<p align="center">
+  <a href="https://docs.githubim.com/en/server/benchmarks/">
+    <img src="./docs/images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 Live Web Manager & Benchmark Terminal (1,000,000 Live Connections)" width="100%">
+  </a><br>
+  <sub>▶ Live capture on Alibaba Cloud (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 dedicated load nodes). Click to watch the 45s split-screen video & inspect DAU server sizing.</sub>
+</p>
+
+| What Decision-Makers Care About | Live Alibaba Cloud Result (`v3.4.5`) |
 | --- | --- |
-| **3-Replica Durable Throughput** | **`17,914.4 SEND/s`** (0 errors · `SENDACK P99 148.4 ms` · `RECV P99 13.9 ms`; at `5,000 SEND/s`: `SENDACK P99 25.3 ms` · `RECV P99 8.4 ms`) |
-| **Transient Forwarding (`no_persist=1`)** | **`19,999.9 msg/s`** (`SENDACK P99 17.6 ms` · `RECV P99 8.3 ms`) |
-| **Concurrent Connections (30s Heartbeats)** | **`300,000` WKProto TCP** (`100k/node`, `7.3%` CPU, `3,327 MiB` RSS) & **`150,000` WebSocket** (`3.0%` CPU, `1,659 MiB` RSS) — `0` errors |
-| **Login & Zero-Cursor Sync Storm** | **`2,376.3 logins/s`** (50 convs, sync P99 `8.1 ms`) · **`739.3 logins/s`** (200 convs w/ hidden replenishment, sync P99 `27.6 ms`) |
-| **100,000-Member Group Isolation** | **`13,664.1 RECV/s`** (`5,000` live online recipients, `181.0 Mbps` egress; concurrent 1v1 `RECV P99` delta **`+8.4 ms`**) |
-| **AI / Agent & Operational Resilience** | `AgentGroup` selective wakeup **`-98.0%`** fanout (`0` leaks); `50 MiB/s` online backup **`0.0%` QPS Δ** (`+0.6 ms` P99 Δ); `SIGKILL` failover **0 lost acked messages** |
+| **Live Concurrent Connections** | **`1,000,000` TCP** (`333,333`/node · `6.2%` heartbeat CPU) & **`300,000` WebSocket** — `0` errors |
+| **Sustained Cluster Throughput** | **`35,000.0 msg/s`** (3-replica Raft `fsync`, 1 KiB high-entropy; peak `42,444.8/s`) · **`94,557.9 msg/s`** (`no_persist=1` signaling) |
+| **End-to-End Delivery Latency** | **`11.0 ms` `RECV P99`** — direct Raft commit to socket push with **0 lost messages** |
+| **100k-Group & Multi-Agent Isolation** | **`12,220.0 RECV/s`** live 100k-group fanout shifts concurrent 1v1 chat P99 by only **`+18.9 ms`**; `AgentGroup` cuts redundant fanout by **`98.0%`** |
+| **`kill -9` Failover & Infra Cost** | Leader `SIGKILL` recovers in **`4.6s`** with **0 message loss**; single binary saves **55%+ server cost** vs. MySQL + Redis + Kafka stacks |
 
-> Inspect the complete [Capacity Sizing & Overview](https://docs.githubim.com/en/server/benchmarks/), [Scenario Results & Inflection Analysis](https://docs.githubim.com/en/server/benchmarks/results/), [No-Cheat Methodology](https://docs.githubim.com/en/server/benchmarks/methodology/), and [Raw Audited Evidence Bundle (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst) — or verify independently on your own cloud account in 30 minutes with our [Reproduce in 30 Minutes Guide](https://docs.githubim.com/en/server/benchmarks/reproduce/).
+> Watch the **45s live cluster recording**, check the **Ready-to-Buy DAU Sizing Table**, or reproduce in 30 minutes (~$3.50 cloud cost): [Benchmarks & Sizing](https://docs.githubim.com/en/server/benchmarks/) · [Charts & Screenshots](https://docs.githubim.com/en/server/benchmarks/results/) · [Reproduce in 30 Min](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [Raw Evidence Bundle (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

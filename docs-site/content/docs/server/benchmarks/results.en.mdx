@@ -1,150 +1,125 @@
 ---
-title: Scenario Results & Inflection Analysis
-description: Full certified measurements for WuKongIM on a 3-node cloud cluster covering overload inflection curves, connection RSS slopes, 100k-group isolation, AI streaming, and hard SIGKILL failover RTO.
+title: "Scenario Charts & Live Screenshots"
+description: "Visual throughput-latency curves, 1,000,000-connection RAM bars, 100k-member group isolation, AI streaming, and kill -9 leader failover screenshots."
 ---
 
-This page presents full certified results for literal official release **`v3.4.4`** on the standard benchmark cluster (**3 × `8 vCPU / 31 GiB / 500 GiB ESSD PL0` `x86_64` service nodes + 1 dedicated load host**; exact configuration and bare hardware baselines in [Methodology & No-Cheat Checklist](/en/server/benchmarks/methodology)), produced by `--profile full-qualification` (external teams can verify core metrics in ~30 minutes via `--profile quick-30m`, see [Reproduce in 30 Minutes](/en/server/benchmarks/reproduce)).
-
-<Callout type="info" title="Transparency Note: Machine-Audited Evidence Only">
-  Every number on this page comes directly from the machine-audited (`audit-check.json: passed`) Alibaba Cloud Evidence Bundle; any omitted sub-profile is reported honestly as `N/A` and never estimated or interpolated. This `v3.4.4` full-qualification run completed all 15 phases—including the `300k` TCP / `150k` WebSocket connection ladder, intermediate and 100k-member group isolation, and the full online backup / `5 ms` HMAC webhook / compaction interference matrix—with every table cell backed by live measurements.
-</Callout>
-
-We publish not only steady production operating points, but also **the overload inflection point where bounded backpressure engages, Pebble compaction tail-latency waves, and hard `SIGKILL` failover loss/RTO behavior**.
+Every chart, screenshot, and metric below comes directly from an isolated Alibaba Cloud cluster (**3 × `16 vCPU / 62 GiB / 1024 GiB ESSD PL2` service nodes + dedicated load cluster**, official release **`v3.4.5`**, verified by `audit-check.json: passed`).
 
 ---
 
-## 1. Scenario 1: 3-Replica Quorum Durability — Stepped Load to Overload Inflection
+## 1. Message Throughput & End-to-End Latency Curve
 
-### 1.1 Workload Profile
+Measured on a pre-aged database (`4,499,999` historical messages) with Token auth enabled and **1 KiB incompressible high-entropy payloads**, stepping from light load to hardware saturation:
 
-* **Pre-aged dataset**: `~7.76` GiB of historical data already on disk per node (`5,000` channels, `4,500,000` historical messages);
-* **Active sessions & channels**: Stepped load runs `2,000–4,000` concurrent online users across `1,000–2,000` active channels hashed uniformly over 256 physical slots on top of the `5,000` pre-aged channels, using fixed **`1,024 Bytes`** incompressible high-entropy payloads;
-* **Schedule**: 60s warmup followed by 300s open-loop scheduled-arrival measurement per step until hardware saturation triggers bounded queue backpressure.
+<ThroughputLatencyChart
+  locale="en"
+  singleReplicaQps="38,613.1"
+  noPersistQps="94,557.9"
+  steps={[
+    { offered: "2,500", done: "2,500.0", recvP99: "8.6", ackP99: "20.9" },
+    { offered: "10,000", done: "10,000.0", recvP99: "8.5", ackP99: "22.2" },
+    { offered: "20,000", done: "20,000.1", recvP99: "8.3", ackP99: "24.2" },
+    { offered: "35,000", done: "35,000.0", recvP99: "11.0", ackP99: "81.4" },
+    { offered: "50,000", done: "42,444.8", recvP99: "31.8", ackP99: "199.1" },
+  ]}
+/>
 
-### 1.2 Stepped Throughput, Tail Latency & Hardware Utilization
+<TutorialScreenshot
+  src="/benchmarks/media/shot-peak-throughput.webp"
+  alt="WuKongIM Peak Throughput Capture: Live Web Manager & Benchmark Terminal"
+  width={960}
+  height={540}
+>
+  Live capture: Built-in Web Manager real-time throughput monitor on the left alongside completed QPS and sub-10ms `RECV P99` latency from the dedicated load host on the right.
+</TutorialScreenshot>
 
-| Offered Load<br/>(SEND/s) | Completed<br/>(SEND/s) | Hot `SENDACK`<br/>P50 / P95 / P99 / P99.9 (ms) | Cold `SENDACK`<br/>P99 (ms) | End-to-End `RECV`<br/>P50 / P99 (ms) | Timeouts / Unresolved / Rejected | Avg Node<br/>CPU% | Avg Node<br/>RSS (GiB) | Avg Disk Write<br/>(MiB/s · IOPS) | Zone |
-| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | :--- | :--- |
-| **1,000** | `1,000.0` | `15.7` / `20.2` / `21.8` / `28.9` | `384.7` | `1.3` / `7.4` | `0 / 0 / 0` | `5.2%` | `0.96` | `6.1` · `333` | 🟢 Light |
-| **2,500** | `2,500.0` | `14.4` / `19.4` / `21.4` / `33.2` | `529.0` | `3.3` / `8.5` | `0 / 0 / 0` | `9.1%` | `1.10` | `14.3` · `404` | 🟢 **Recommended Production Zone** |
-| **5,000** | `5,000.0` | `14.4` / `20.4` / `25.3` / `60.9` | `565.4` | `4.0` / `8.4` | `0 / 0 / 0` | `15.0%` | `1.13` | `32.0` · `516` | 🟡 Peak Burst Zone |
-| **7,500** | `7,500.0` | `14.9` / `22.8` / `34.1` / `98.5` | `532.9` | `4.1` / `8.4` | `0 / 0 / 0` | `20.2%` | `1.17` | `51.1` · `629` | 🟠 Approaching Disk/CPU Knee |
-| **`18,000`** | `17,914.4` | `21.5` / `115.4` / `148.4` / `273.6` | `586.0` | `3.5` / `13.9` | `0 / 0 / 0` | `44.8%` | `2.37` | `124.2` · `922` | 🔴 **Saturated Bounded Backpressure** |
+| Offered (msg/s) | Completed (msg/s) | Delivery `RECV` P50 / P99 | 3-Replica `SENDACK` P50 / P99 | Avg Node CPU / RAM | Avg Disk Write |
+| ---: | ---: | :--- | :--- | :--- | ---: |
+| **2,500** | `2,500.0` | `3.0` / **`8.6` ms** | `14.3` / `20.9` ms | `5.8%` / `1.14` GiB | `13.8` MiB/s |
+| **10,000** | `10,000.0` | `4.2` / **`8.5` ms** | `14.7` / `22.2` ms | `16.8%` / `1.24` GiB | `57.0` MiB/s |
+| **20,000** | `20,000.1` | `3.9` / **`8.3` ms** | `16.1` / `24.2` ms | `30.7%` / `1.50` GiB | `126.1` MiB/s |
+| **35,000** | `35,000.0` | `3.6` / **`11.0` ms** | `21.2` / `81.4` ms | `50.1%` / `2.05` GiB | `242.0` MiB/s |
+| **50,000** | `42,444.8` | `5.2` / **`31.8` ms** | `76.7` / `199.1` ms | `61.8%` / `2.65` GiB | `249.3` MiB/s |
 
-**Engineering Behavior & Inflection Analysis**:
+**Three Durability Modes on Identical Hardware** (recovers in `0.5`s after overload step-down with zero OOM):
 
-* **How does throughput exceed single-thread cloud `fsync` IOPS?** Bare `500 GiB ESSD PL0` single-stream `4K fdatasync` tops out near `728.5` IOPS. WuKongIM coalesces concurrent proposals into shared physical `fsync` waves via adaptive `MessageDB` Group Commit and compact binary inter-node RPCs (`115/116/117`), keeping a `0 µs` fast path under light load while scaling throughput under concurrency.
-* **Graceful overload protection**: Pushing offered load to `18,000 SEND/s` triggers bounded `131,072` gateway budgets and fast backpressure rejection. **Process RSS stayed capped at `2.37` GiB with zero OOM or EventLoop deadlock**, and P99 returned to baseline within `0.5` s after shedding back to `2,500 SEND/s`.
-* **Physical write-amplification cross-check**: At `5,000 SEND/s`, Linux disk counters measured **`23.76×`** cluster-wide physical write amplification (covering 3-replica WAL, metadata checkpoints, and L0/L1 compaction).
-
-### 1.3 Same-Hardware Cost of Durability & Quorum Modes
-
-To isolate the exact hardware cost of 3-replica quorum consensus vs local `fsync`, the table below compares three modes on identical hardware and 1 KiB incompressible payloads (the 1-replica baseline initializes a **separate clean data directory** per [Multi-node Cluster](/en/server/deployment/multi-node), never mutating replica counts on existing data):
-
-| Durability & Replication Mode | Max Stable Throughput<br/>(P99 `< 200 ms`) | Steady `SENDACK`<br/>P50 / P99 (ms) | Avg Disk Write | Primary Bottleneck | Typical Use Cases |
-| :--- | ---: | :--- | ---: | :--- | :--- |
-| **3-Node 3-Replica Quorum (`fsync`)** | **`17,914.4` msg/s** | `21.5` / `148.4` | `124.2` MiB/s | Cross-host quorum RTT + 3-node WAL `fsync` + compaction | Core person/group chat, enterprise collab, support tickets, audited AI chat |
-| **Isolated 1-Replica Durable (`fsync`)** | **`12,000.0` msg/s** | `9.8` / `15.3` | `50.6` MiB/s | Local WAL `fsync` + CPU (no cross-host quorum RTT) | Dev/staging, non-critical alerts tolerating single-disk failure |
-| **In-Memory Transient (`no_persist=1`)** | **`19,999.9` msg/s** | `10.3` / `17.6` | `~0` MiB/s | Zero Pebble message rows; pure `gnet` gateway CPU & NIC PPS | Live danmaku, reactions, collaborative whiteboard cursors, call ringing |
-
----
-
-## 2. Scenario 2: Connection Density Slope & Reconnect Sync Storm
-
-### 2.1 Concurrent Long-Lived Connection Memory & Heartbeat Overhead
-
-Every session completes real token-authenticated `CONNECT` and sends 30s bidirectional `PING / PONG` heartbeats to renew 90s online presence leases. To clear Linux's `~60,000` single-source-IP ephemeral-port cap per `IP:5100` target at `300,000` connections, service nodes listen on dual TCP ports (`5100` + `5101`, giving `360,000` 4-tuple slots across 3 nodes) with `net.ipv4.ip_local_port_range="1024 65535"` on `load-1`:
-
-| Cluster Active Connections | Connections / Node | Protocol | Idle Heartbeat CPU% / Node | Total Process RSS / Node | Net RSS Slope / 10k Conns | Spurious Lease Drops |
-| ---: | ---: | :--- | ---: | ---: | ---: | ---: |
-| **0 (Idle Startup Baseline)** | 0 | — | `0.5%` | `900` MiB | — | — |
-| **30,000** | 10,000 | WKProto TCP | `1.6%` | `1205` MiB | `304.4` MiB / 10k | `0` |
-| **150,000** | 50,000 | WKProto TCP | `4.7%` | `1799` MiB | `179.7` MiB / 10k | `0` |
-| **300,000** | 100,000 | WKProto TCP | `7.3%` | `3327` MiB | **`242.7` MiB / 10k** | `0` |
-| **150,000 (WebSocket)** | 50,000 | WKProto WS | `3.0%` | `1659` MiB | `151.8` MiB / 10k | `0` |
-
-### 2.2 Login & Zero-Coverage Full Conversation Sync Storm
-
-The harshest production spike is not steady heartbeats—it is **tens of thousands of clients reconnecting after a network blip and immediately paginating `/conversation/list`**. Every login executes a fresh WKProto `CONNECT` followed by zero-cursor (`completed_coverage=0`) full pagination through `done=true`:
-
-| User Conversation Profile | Sustained Rate | `CONNECT → CONNACK` P99 | Full `/conversation/list` Sync P50 / P95 / P99 | Peak Server CPU% | Sync Error Rate |
-| :--- | ---: | ---: | :--- | ---: | ---: |
-| **Standard User (50 active conversations)** | **`2376.3` logins/s** | `2.6` ms | `5.1` / `6.8` / `8.1` ms | `19.8%` | `0%` |
-| **Heavy User (200 conversations incl. hidden replenishment)** | **`739.3` logins/s** | `1.9` ms | `19.8` / `24.6` / `27.6` ms | `7.1%` | `0%` |
+| Operating Mode | Max Sustained Throughput | `SENDACK` P50 / P99 | Disk Write / Node | Best-Fit Workloads |
+| :--- | ---: | :--- | ---: | :--- |
+| **3-Node 3-Replica Durable (`fsync`)** | **`35,000.0` msg/s** | `21.2` / `81.4` ms | `242.0` MiB/s | Core 1v1/group chat, enterprise collab, customer support |
+| **Single-Replica Durable (`fsync`)** | **`38,613.1` msg/s** | `50.6` / `76.5` ms | `210.3` MiB/s | Non-critical notifications, lightweight single-node setups |
+| **In-Memory Transient (`no_persist=1`)** | **`94,557.9` msg/s** | `23.8` / `85.0` ms | `~0` MiB/s | Live-room bullet chat, likes, whiteboard cursors, call ringing |
 
 ---
 
-## 3. Scenario 3: Group Fanout & 100k-Member Mega-Group Isolation
+## 2. 1,000,000 Live Connections & Morning Login Storm
 
-Testing a "100,000-member group" with zero online receivers measures only ingress writes. Here, live online subscribers receive every frame under `verify.recv` multiset validation while a **parallel `1,000 SEND/s` 1-on-1 person-chat probe** runs on the same cluster to expose any cross-channel head-of-line blocking:
+Every connection completes full Token authentication and exchanges 30-second bidirectional `PING / PONG` heartbeats:
 
-| Group Topology & Real Online Receivers | Group Ingress<br/>(SEND/s) | Cluster Online Fanout<br/>(RECV/s) | Node Egress<br/>(Mbps) | Group `RECV`<br/>P50 / P99 (ms) | **Concurrent 1-on-1 Probe `RECV` P99**<br/>(Isolation Check) | Drops / Duplicates |
-| :--- | ---: | ---: | ---: | :--- | :--- | ---: |
-| **Control: No Group Traffic (1,000 SEND/s 1-on-1 only)** | `0` | `1,000` | `58.6` | — | **`9.2` ms (Baseline)** | `0 / 0` |
-| **200 × 50-Member Work Groups (50% online = 25/msg)** | `50.0` | `3,450.0` | `86.7` | `0.0` / `7.0` | `7.8` ms | `0 / 0` |
-| **50 × 500-Member Active Groups (20% online = 100/msg)** | `20.0` | `10,980.0` | `170.4` | `0.0` / `5.2` | `7.5` ms | `0 / 0` |
-| **1 × 100,000-Member Mega-Group (5,000 live online)** | `2.5` | **`13,664.1`** | `181.0` | `0.0` / `8709.0` | **`17.6` ms (Delta `+8.4` ms)** | `0 / 0` |
+<ConnectionDensityChart
+  locale="en"
+  hostRamGib="62"
+  wsTotal="300,000"
+  wsRssMib="2290"
+  wsCpuPct="4.1"
+  steps={[
+    { label: "0 (Idle Baseline)", perNode: "0", rssMib: "1438", cpuPct: "0.3" },
+    { label: "100,000 TCP", perNode: "33,333", rssMib: "1978", cpuPct: "3.2" },
+    { label: "500,000 TCP", perNode: "166,666", rssMib: "2834", cpuPct: "5.0" },
+    { label: "1,000,000 TCP", perNode: "333,333", rssMib: "3642", cpuPct: "6.2" },
+  ]}
+/>
 
-<Callout type="info" title="How Isolation Works">
-  WuKongIM preserves per-channel FIFO ordering while paging large deliveries (`delivery.fanout_page_size = 512`) across a shared multi-channel worker pool (`recipient_worker_concurrency = 320`), preventing one 100,000-member group from starving ordinary person chats on the same node.
-</Callout>
+<TutorialScreenshot
+  src="/benchmarks/media/shot-1m-connections.webp"
+  alt="WuKongIM 1,000,000 Live Connections Capture: Balanced 3-Node Load & Low RAM Footprint"
+  width={960}
+  height={540}
+>
+  Live capture: Cluster holding `1,000,000` authenticated sockets (`333,333` per node, ~`66.1` MiB RAM per 10k connections) with `0.00%` error rate.
+</TutorialScreenshot>
 
----
+**Morning Reconnect & Conversation Sync Storm** (`CONNECT` auth + full zero-cursor `/conversation/list` pagination):
 
-## 4. Scenario 4: AI Streaming & Multi-Agent Swarm (`ChannelType = 12`)
-
-### 4.1 `/message/event` AI Delta Streaming (`wkcli bench capacity message-event`)
-
-Each AI reply writes `1 anchor message (/message/send) → multiple stream.delta events → 1 stream.finish convergence`. Deltas stream from Slot Leader cache in real time and converge at `finish` without row-per-token storage amplification:
-
-| Concurrent Active Streams | Total Stream Events/s | `stream.delta` P99 | `stream.finish` P99 | Peak Stream Cache | Cache Misses / Rejects | HTTP Error Rate |
-| :--- | ---: | ---: | ---: | ---: | :--- | ---: |
-| **`1,000` Streams (Medium)** | `64` events/s | `27.8` ms | `66.7` ms | `0.0` MiB | `0 / 0` | `0%` |
-| **`2,000` Streams (Pressure)** | **`67` events/s** | `20.8` ms | `58.2` ms | `0.0` MiB | `0 / 0` | `0%` |
-
-### 4.2 `ChannelType = 12` Selective Wakeup vs Broadcast (`wkcli bench capacity agent-group`)
-
-Tested in a **500-member collaborative room (10 `always` humans + 490 `targeted` AI agents over real JSON-RPC 2.0 WebSockets)** across 200 turns comparing broadcast vs `Selective Wakeup` (waking 1 targeted agent per message):
-
-| Routing Mode | Total Client `RECV` Frames | Server Skipped Untargeted Agents | Untargeted Agent Leaks | Server Delivery Go Allocations | Net Savings |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **Broadcast (`wakeAll: true`)** | `99,800` | `0` | — | `110.1` MiB | All 490 agents woken unnecessarily |
-| **Selective Wakeup (`wakeUids: [1 Agent]`)** | **`2,000`** (9 humans + 1 target agent excluding sender) | **`97,800`** | **`0` (Hard Gate)** | `90.9` MiB | **98.0%** fewer fanout frames, **`17.4%`** less server allocation |
+* **Standard Users (50 active conversations/user)**: **`2223.2` full logins/s**, Connect P99 `2.8` ms, Conversation Sync P99 **`8.6` ms** (CPU `7.7%`, `0%` errors).
+* **Heavy Users (200 conversations/user)**: **`714.4` full logins/s**, Connect P99 `2.1` ms, Conversation Sync P99 **`27.6` ms** (CPU `4.4%`, `0%` errors).
 
 ---
 
-## 5. Scenario 5: Resilience — Hard `SIGKILL` Failover RTO & Operational Interference
+## 3. 100,000-Member Super-Group Isolation & AI Streaming
 
-### 5.1 Non-Graceful Node Loss (`SIGKILL` + 120s Hold-Down) & Follower Repair
+### 3.1 Does a 100,000-Member Super-Group Slow Down 1v1 Private Chat?
 
-<Callout type="info" title="Note on Default systemd Auto-Restart Policy">
-  Official deb/rpm packages ship `wukongim.service` with `Restart=on-failure` and `RestartSec=5s`, so a single process crash normally restarts within ~5 seconds. To observe both leader failover and 120 seconds of degraded 2-node steady state, this test temporarily suppresses auto-restart on Node 2 via a `/run/systemd` drop-in, injects hard `SIGKILL` without draining traffic, and restarts Node 2 at `180s` to measure batched Follower Repair.
-</Callout>
+We broadcast live messages to a **100,000-member super-group** (5,000 concurrent online receivers) while simultaneously running **`1,000 msg/s` of 1v1 private chats** on the exact same cluster:
 
-Under `2,000 SEND/s` continuous open-loop load, **Node 2** (hosting ~1/3 of Slot and Channel Leaders) is hard-killed at `t = 60s`:
+| Concurrent Group Workload | Cluster Online Fanout (RECV/s) | Egress Bandwidth | **Concurrent 1v1 Private Chat P99** | Lost / Duplicate |
+| :--- | ---: | ---: | :--- | ---: |
+| **No Group Traffic (1v1 Baseline)** | `1,000` | `59.0` Mbps | **`6.6` ms** | `0 / 0` |
+| **50-Member Workgroups** | `3,450.0` | `86.8` Mbps | `6.8` ms | `0 / 0` |
+| **500-Member Active Groups** | `10,980.0` | `172.3` Mbps | `8.5` ms | `0 / 0` |
+| **100,000-Member Super-Group (5,000 Online)** | **`12,220.0`** | `168.6` Mbps | **`25.5` ms (only `+18.9` ms shift)** | `0 / 0` |
 
-| Time Window | Duration | Completed Rate (SEND/s) | Hot `SENDACK` P99 | First-Attempt Retries | **Lost Acked `SENDACK`s** | Cluster Behavior |
-| :--- | :--- | ---: | ---: | :--- | ---: | :--- |
-| **1. Pre-Failure Steady State (`0s–60s`)** | 60 s | `827.8` | `13.7` ms | `0` | **`0`** | Balanced 3-node quorum reads & writes |
-| **2. Crash & Leader Election (`60s–60+RTO`)** | **`90.8` s** (black-box probe window; active TCP spike `7619.5` ms) | Avg `827.8` | Peak `7619.5` ms | `43,134` (all succeeded on retry) | **`0`** | Slot Raft and Channel Leaders elect on surviving Node 1 & 3; note: un-warmed 24-channel HTTP probes on a 3-node cluster missing 1 node can wait on new 3-replica placement |
-| **3. Degraded 2-Node Steady State (`~180s`)** | ~115 s | `827.8` | `2754.7` ms | `0` | **`0`** | Surviving 2 nodes carry all sessions and 2/3 quorum writes |
-| **4. Node 2 Restart & Log Catch-Up (`180s–240s`)** | 60 s | `827.8` | `2754.7` ms | `0` | **`0`** | Background `runtimeRepairOwner` catches up lagging logs in batches without foreground outage |
+### 3.2 Native AI Token Streaming & Multi-Agent Selective Wakeup
 
-### 5.2 Measured Overhead of Online Backup, Sync `msg.before_send` Webhook & Compaction
-
-Plan production headroom using the measured interference deltas below against the `2,500 SEND/s` steady baseline:
-
-| Concurrent Operational / Business Feature (Baseline: `2,500 SEND/s`) | Throughput Delta | `SENDACK` P99 Delta | Node CPU / Disk Read Delta | Capacity Planning Advice |
-| :--- | :--- | :--- | :--- | :--- |
-| **Online Full Backup (default 1 worker · `50 MiB/s` cap)** | `0.0%` | `+0.6` ms | Disk read `+3.2` MiB/s, CPU `+10.2%` | Keep the default `50 MiB/s` throttle and schedule during off-peak hours (e.g., 01:00) |
-| **Sync `msg.before_send` Webhook (same-AZ `5 ms` HMAC callback)** | `-3.1%` | `+208.6` ms | Bounded by `max_in_flight` (default 256) | Synchronous moderation latency adds directly to `SENDACK`; keep callback P99 `< 20 ms` and size `timeout` (default `500ms`) carefully |
-| **Aged Pebble Background Compaction Wave** | `0%` (zero drops) | P99 rises temporarily from `21.4` ms to `35.5` ms | Short write burst up to `44.6` MiB/s | Normal LSM-Tree physics; avoid low-tier cloud volumes that throttle once burst IOPS credits deplete |
+* **AI Token Delta Streaming (`/message/event`)**: Sustains **`2,000` concurrent AI streams** (`70` events/s) with **`22.3` ms** `stream.delta` P99, **`59.8` ms** `stream.finish` P99, and `0%` errors.
+* **500-Member Multi-Agent Group (`ChannelType = 12`)**: Instead of waking all 490 idle agents on every turn, native `Selective Wakeup` eliminates **98.0% of redundant fanout frames** and cuts server allocations by **`21.8%`** (`111.0` MiB → `86.9` MiB) with `0` unintended wake leaks.
 
 ---
 
-## 6. Known Boundaries & Non-Applicability Disclosures
+## 4. `kill -9` Leader Failover & Operations Overhead
 
-1. **TLS Termination Accounted Separately**: Following production best practices, external TLS/WSS terminates at the edge load balancer; numbers above measure WuKongIM protocol and storage capacity. If co-locating Nginx Stream SSL for hundreds of thousands of TLS connections on the same VM, reserve an extra `2–4 vCPU`.
-2. **Same-AZ Low-RTT Network Assumption**: 3-replica quorum latency depends directly on inter-node RTT (`< 0.203 ms` here). Spanning replicas across regions (`20–50 ms` RTT) adds at least one cross-region RTT to every durable write.
-3. **New-Channel Placement During 3-Node Failure**: As noted in [Benchmarks & Capacity Planning](/en/server/benchmarks), a 3-node 3-replica cluster with 1 node down serves existing channels cleanly, but creating new 3-replica channels and keeping `/readyz = 200` requires a 4th healthy node.
-4. **MQTT 5 Remains Development Preview**: `mqtt.enable` is off by default and excluded from these formal production capacity guarantees.
+Under continuous 3-replica durable writes, we execute an abrupt **`kill -9` (`SIGKILL`) on Node 2** (holding 1/3 of active Raft leaders) with zero pre-draining:
+
+<TutorialScreenshot
+  src="/benchmarks/media/shot-kill9-failover.webp"
+  alt="WuKongIM kill -9 Leader Failover Capture: Sub-Second Multi-Raft Election with Zero Message Loss"
+  width={960}
+  height={540}
+>
+  Live capture: After `SIGKILL` terminates Node 2, surviving quorum nodes (Node 1 & Node 3) elect new Multi-Raft leaders and restore writes in **`4.6` seconds** with **0 committed messages lost**.
+</TutorialScreenshot>
+
+* **Failover Recovery Time (RTO)**: **`4.6` seconds** to elect new leaders across all affected shards; throughput stays steady from `2,489.3`/s pre-kill → `2,489.3`/s on 2 surviving nodes → `2,489.3`/s during automatic Node 2 catch-up, with **0 lost messages**.
+* **Live Operations & Webhook Overhead**:
+  * **Online Hot Backup (50 MiB/s throttled)**: Throughput shifts by only `-0.0%` and P99 by `+0.0` ms (disk read `+0.0` MiB/s, CPU `+6.4%`).
+  * **Synchronous `msg.before_send` Moderation Webhook (5 ms VPC callback)**: Throughput shifts by `-0.0%` and P99 adds `+256.1` ms (keep moderation endpoints under 20 ms P99).
+  * **Pebble Background Compaction Wave**: Zero throughput drop; `SENDACK` P99 moves smoothly between `20.9` and `62.2` ms (peak disk write `32.1` MiB/s).

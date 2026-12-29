@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 310" width="1200" height="310" role="img" aria-label="WUKONGIM v3.4.5 · 阿里云真实集群公证基准">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111318"/>
+      <stop offset="100%" stop-color="#171922"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+
+  <rect x="0" y="0" width="1200" height="310" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="308" rx="15" fill="none" stroke="rgba(255,255,255,0.10)" stroke-width="1.5"/>
+
+  <circle cx="44" cy="36" r="5" fill="#34D399"/>
+  <text x="58" y="40" class="mono" font-size="12" font-weight="700" fill="#FF7E52" letter-spacing="1.1">WUKONGIM v3.4.5 · 阿里云真实集群公证基准</text>
+  <text x="1164" y="40" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#94A3B8">3 × (16 vCPU / 62 GiB · 1024 GiB ESSD PL2) + 4 台独立压测节点 · 256 Slots · 3 副本 fsync</text>
+  <line x1="36" y1="58" x2="1164" y2="58" stroke="rgba(255,255,255,0.10)" stroke-width="1"/>
+
+  <g>
+    <rect x="36" y="76" width="270" height="176" rx="13" fill="#1B1E28" stroke="rgba(255,255,255,0.10)" stroke-width="1.2"/>
+    <rect x="36" y="76" width="270" height="4" rx="2" fill="#38BDF8"/>
+    <text x="56" y="108" class="mono" font-size="11" font-weight="700" fill="#94A3B8" letter-spacing="0.6">真实并发长连接</text>
+    <text x="56" y="156" class="mono" font-size="34" font-weight="800" fill="#F8FAFC">1,000,000</text>
+    <text x="56" y="184" class="sans" font-size="13" font-weight="700" fill="#38BDF8">TCP 在线长连接 (0 错误)</text>
+    <line x1="56" y1="202" x2="286" y2="202" stroke="rgba(255,255,255,0.10)" stroke-width="1"/>
+    <text x="56" y="228" class="sans" font-size="12" font-weight="500" fill="#94A3B8">单机 333,333 · 心跳 CPU 6.2%</text>
+  </g>
+  <g>
+    <rect x="322" y="76" width="270" height="176" rx="13" fill="#1B1E28" stroke="rgba(255,255,255,0.10)" stroke-width="1.2"/>
+    <rect x="322" y="76" width="270" height="4" rx="2" fill="#34D399"/>
+    <text x="342" y="108" class="mono" font-size="11" font-weight="700" fill="#94A3B8" letter-spacing="0.6">集群持续消息吞吐</text>
+    <text x="342" y="156" class="mono" font-size="34" font-weight="800" fill="#F8FAFC">35,000.0/s</text>
+    <text x="342" y="184" class="sans" font-size="13" font-weight="700" fill="#34D399">3 副本强一致落盘 (1 KiB 高熵)</text>
+    <line x1="342" y1="202" x2="572" y2="202" stroke="rgba(255,255,255,0.10)" stroke-width="1"/>
+    <text x="342" y="228" class="sans" font-size="12" font-weight="500" fill="#94A3B8">纯内存信令 (no_persist=1): 94,557.9/s</text>
+  </g>
+  <g>
+    <rect x="608" y="76" width="270" height="176" rx="13" fill="#1B1E28" stroke="rgba(255,255,255,0.10)" stroke-width="1.2"/>
+    <rect x="608" y="76" width="270" height="4" rx="2" fill="#FBBF24"/>
+    <text x="628" y="108" class="mono" font-size="11" font-weight="700" fill="#94A3B8" letter-spacing="0.6">端到端投递与故障自愈</text>
+    <text x="628" y="156" class="mono" font-size="34" font-weight="800" fill="#F8FAFC">11.0 ms</text>
+    <text x="628" y="184" class="sans" font-size="13" font-weight="700" fill="#FBBF24">端到端 RECV P99 延迟</text>
+    <line x1="628" y1="202" x2="858" y2="202" stroke="rgba(255,255,255,0.10)" stroke-width="1"/>
+    <text x="628" y="228" class="sans" font-size="12" font-weight="500" fill="#94A3B8">kill -9 强杀主节点 4.6s 恢复 · 0 丢消息</text>
+  </g>
+  <g>
+    <rect x="894" y="76" width="270" height="176" rx="13" fill="#1B1E28" stroke="rgba(255,255,255,0.10)" stroke-width="1.2"/>
+    <rect x="894" y="76" width="270" height="4" rx="2" fill="#FF7E52"/>
+    <text x="914" y="108" class="mono" font-size="11" font-weight="700" fill="#94A3B8" letter-spacing="0.6">50 万日活服务器成本</text>
+    <text x="914" y="156" class="mono" font-size="34" font-weight="800" fill="#F8FAFC">-55%</text>
+    <text x="914" y="184" class="sans" font-size="13" font-weight="700" fill="#FF7E52">单二进制 · 零外部中间件</text>
+    <line x1="914" y1="202" x2="1144" y2="202" stroke="rgba(255,255,255,0.10)" stroke-width="1"/>
+    <text x="914" y="228" class="sans" font-size="12" font-weight="500" fill="#94A3B8">无需部署 MySQL / Redis / Kafka / Etcd</text>
+  </g>
+
+  <text x="36" y="284" class="sans" font-size="12.5" font-weight="700" fill="#FF7E52">▶ 点击查看 45 秒分屏实录视频（内置 Web Manager + SSH 压测终端）与按日活采购清单</text>
+  <text x="1164" y="284" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#34D399">audit-check.json: passed · Linux /proc 物理落盘对账通过</text>
+</svg>
