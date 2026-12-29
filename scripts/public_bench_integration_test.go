@@ -284,6 +284,22 @@ if [[ "$1" == "bench" && "$2" == "run" ]]; then
 JSON
   exit 0
 fi
+if [[ "$1" == "bench" && "$2" == "capacity" && "$3" == "conn-ladder" ]]; then
+  rdir=""
+  proto="tcp"
+  count="30000"
+  while [[ $# -gt 0 ]]; do
+    [[ "$1" == "--report-dir" ]] && rdir="$2"
+    [[ "$1" == "--protocol" ]] && proto="$2"
+    [[ "$1" == "--count" ]] && count="$2"
+    shift
+  done
+  mkdir -p "$rdir"
+  cat >"$rdir/conn_ladder_report.json" <<JSON
+{"status":"passed","protocol":"${proto}","target_count":${count},"connected":${count},"errors":0,"error_rate":0.0,"closed":${count}}
+JSON
+  exit 0
+fi
 if [[ "$1" == "bench" && "$2" == "capacity" && "$3" == "login-storm" ]]; then
   rdir=""
   convs="50"
@@ -348,9 +364,12 @@ exit 0
 		t.Fatalf("expected Manager backup API calls (login=%v repo_test=%v plan=%v job=%v)", loggedIn, repoTested, planUpdated, jobStarted)
 	}
 
-	// 2. Verify login-storm invoked BOTH conv50 and conv200 (--hidden-conversations) profiles.
+	// 2. Verify conn-ladder (TCP + WS) and login-storm (conv50 + conv200) invocations.
 	wkcliHistory, _ := os.ReadFile(wkcliLog)
 	wkcliText := string(wkcliHistory)
+	if !strings.Contains(wkcliText, "capacity conn-ladder") || !strings.Contains(wkcliText, "--protocol tcp") || !strings.Contains(wkcliText, "--protocol ws") || !strings.Contains(wkcliText, "--close-rate") {
+		t.Fatalf("expected conn-ladder tcp & ws invocations with paced close-rate in wkcli log:\n%s", wkcliText)
+	}
 	if !strings.Contains(wkcliText, "capacity login-storm") || !strings.Contains(wkcliText, "--conversations 50") || !strings.Contains(wkcliText, "--conversations 200") || !strings.Contains(wkcliText, "--hidden-conversations") {
 		t.Fatalf("expected login-storm conv50 & conv200 invocations in wkcli log:\n%s", wkcliText)
 	}

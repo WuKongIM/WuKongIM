@@ -18,6 +18,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/bench/capacity"
 	"github.com/WuKongIM/WuKongIM/internal/bench/chatlifecycle"
 	"github.com/WuKongIM/WuKongIM/internal/bench/config"
+	"github.com/WuKongIM/WuKongIM/internal/bench/connladder"
 	"github.com/WuKongIM/WuKongIM/internal/bench/coordinator"
 	"github.com/WuKongIM/WuKongIM/internal/bench/devsim"
 	"github.com/WuKongIM/WuKongIM/internal/bench/loginstorm"
@@ -334,6 +335,10 @@ type loginStormRunner interface {
 	Run(context.Context) (loginstorm.Result, error)
 }
 
+type connLadderRunner interface {
+	Run(context.Context) (connladder.Result, error)
+}
+
 type capacityRunner interface {
 	Run(context.Context) (capacity.Result, error)
 }
@@ -366,6 +371,10 @@ var newAgentGroupRunner = func(cfg agentgroup.Config) agentGroupRunner {
 
 var newLoginStormRunner = func(cfg loginstorm.Config) loginStormRunner {
 	return loginstorm.NewRunner(cfg)
+}
+
+var newConnLadderRunner = func(cfg connladder.Config) connLadderRunner {
+	return connladder.NewRunner(cfg)
 }
 
 func runCapacitySendConfig(cfg capacity.Config, stderr io.Writer) int {
@@ -475,6 +484,25 @@ func runCapacityLoginStormConfig(cfg loginstorm.Config, stderr io.Writer) int {
 		return exitWorker
 	}
 	if result.Status != loginstorm.StatusPassed {
+		return exitWorker
+	}
+	return 0
+}
+
+func runCapacityConnLadderConfig(cfg connladder.Config, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	result, err := newConnLadderRunner(cfg).Run(ctx)
+	if writeErr := connladder.WriteResult(result.ReportDir, result); writeErr != nil {
+		fmt.Fprintf(stderr, "conn-ladder report write failed: %v\n", writeErr)
+		return exitInternal
+	}
+	fmt.Fprint(stderr, connladder.ConsoleSummary(result))
+	if err != nil {
+		fmt.Fprintf(stderr, "conn-ladder run failed: %v\n", err)
+		return exitWorker
+	}
+	if result.Status != connladder.StatusPassed {
 		return exitWorker
 	}
 	return 0
@@ -612,6 +640,21 @@ func finalizeCapacityLoginStormConfig(cfg *loginstorm.Config, apiCSV, gatewayCSV
 	cfg.GatewayTCPAddrs = splitCSV(gatewayCSV)
 	if len(cfg.APIAddrs) == 0 {
 		return fmt.Errorf("--api is required")
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("config validation failed: %w", err)
+	}
+	return nil
+}
+
+func finalizeCapacityConnLadderConfig(cfg *connladder.Config, apiCSV, gatewayCSV string) error {
+	cfg.APIAddrs = splitCSV(apiCSV)
+	cfg.GatewayAddrs = splitCSV(gatewayCSV)
+	if len(cfg.APIAddrs) == 0 {
+		return fmt.Errorf("--api is required")
+	}
+	if len(cfg.GatewayAddrs) == 0 {
+		return fmt.Errorf("--gateway is required")
 	}
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
