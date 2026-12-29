@@ -69,4 +69,4 @@ scripts/public-bench/run-public-suite.sh \
 
 | 发布版本 | 测试日期 | 云集群硬件拓扑 | 流水线记录 | 原始证据包下载与校验 | 核心特性与实测备注 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB ({{HOST_DISK_SPEC}})` + `1 × {{HOST_CPU_SPEC}}` (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | [`public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst)（[SHA-256](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst.sha256)）<br/>`audit-check.json`: `{{BUNDLE_SHA256}}` | {{RELEASE_BENCH_NOTES}} |
+| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB ({{HOST_DISK_SPEC}})` + 独立压测集群 (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | [`public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst)（[SHA-256](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst.sha256)）<br/>`audit-check.json`: `{{BUNDLE_SHA256}}` | {{RELEASE_BENCH_NOTES}} |

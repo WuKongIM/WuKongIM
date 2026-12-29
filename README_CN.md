@@ -183,7 +183,7 @@
   <a href="https://docs.githubim.com/zh/server/benchmarks/">
     <img src="./docs/images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 内置 Web Manager 运维台与百万连接终端实拍" width="100%">
   </a><br>
-  <sub>▶ 阿里云同可用区 7 机隔离实拍（3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 台独立压测机）。点击观看 45 秒分屏实录视频与按日活采购清单。</sub>
+  <sub>▶ 阿里云同可用区 7 机隔离实拍（3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 台独立压测机）。点击观看集群分屏实录视频与按日活采购清单。</sub>
 </p>
 
 | 选型核心指标 | 阿里云真实集群实测结果（`v3.4.5`） |
@@ -194,7 +194,7 @@
 | **十万人大群与 Agent 隔离** | 10 万人超大群峰值扇出 **`12,220.0 RECV/s`** 期间，同集群 1v1 私聊 P99 仅波动 **`+18.9 ms`**；`AgentGroup` 按需唤醒砍掉 **`98.0%`** 无效广播 |
 | **`kill -9` 秒级自愈与成本** | 强杀主节点 **`4.6 秒`**自动选主恢复、**已确认消息 0 丢失**；单二进制省去 MySQL/Redis/Kafka，同日活服务器账单**直降 55%+** |
 
-> 观看 **45 秒集群分屏实录视频**、查阅**按日活（DAU）服务器采购速查表**，或花约 ¥25 按量云成本 30 分钟亲自复现：[性能基准与选型](https://docs.githubim.com/zh/server/benchmarks/) · [实测图表与截图](https://docs.githubim.com/zh/server/benchmarks/results/) · [30 分钟复现指南](https://docs.githubim.com/zh/server/benchmarks/reproduce/) · [原始防伪证据包（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
+> 观看 **集群真机分屏实录视频**、查阅**按日活（DAU）服务器采购速查表**，或花约 ¥25 按量云成本 30 分钟亲自复现：[性能基准与选型](https://docs.githubim.com/zh/server/benchmarks/) · [实测图表与截图](https://docs.githubim.com/zh/server/benchmarks/results/) · [30 分钟复现指南](https://docs.githubim.com/zh/server/benchmarks/reproduce/) · [原始防伪证据包（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

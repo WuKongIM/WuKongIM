@@ -37,7 +37,7 @@ No manual write-amplification or packet-header math needed — every row below a
 | :--- | ---: | :--- | :--- | :--- | :--- |
 | **Startup / Internal App**<br/>≤ 50k DAU · ≤ 3M msgs/day | ≤ 10,000 | **1 × `4 vCPU / 8 GiB`** | `200 GiB` ESSD PL1 / gp3 | `30 Mbps` | Single-node cluster with full 256-slot semantics; scales online later |
 | **Small Production**<br/>~100k DAU · ~10M msgs/day | ~30,000 | **4 × `4 vCPU / 16 GiB`** | `500 GiB` ESSD PL1 / gp3 | `100 Mbps` | 3-replica quorum + 1 spare node for zero-downtime maintenance |
-| **Growth Production**<br/>~500k DAU · ~50M msgs/day | ~150,000 | **4 × `8 vCPU / 32 GiB`** | `1.5 TiB` ESSD PL1 / gp3 | `400 Mbps` | Saves 55%+ vs. traditional 10-VM MySQL/Redis/Kafka IM stack |
+| **Growth Production**<br/>~500k DAU · ~50M msgs/day | ~150,000 | **3–4 × `8 vCPU / 32 GiB`** | `1.5 TiB` ESSD PL1 / gp3 | `400 Mbps` | 3 nodes carry full load (4 recommended for rolling upgrades); saves 55%+ vs. 10-VM stack |
 | **Large High-Scale Production**<br/>2M+ DAU · 200M+ msgs/day | 500,000 ~ 1,000,000+ | **4–8 × `16 vCPU / 64 GiB`** | `2 TiB+` ESSD PL2 / io2 | `1 ~ 2.5 Gbps` | Online slot rebalancing across 256 hash slots with zero DB sharding downtime |
 
 <Callout type="info" title="Production HA Tip: Start with 4 Nodes & Enable 30-Day Auto-GC">
@@ -61,7 +61,7 @@ Watch these 3 metrics in the built-in Web Manager or Prometheus — **scale out 
 ## 4. Explore the Charts & Reproduce Yourself
 
 * 📊 **[Scenario Charts & Live Screenshots](/en/server/benchmarks/results)**: Throughput-latency curves, 1M-connection memory bars, 100k-member group isolation, and `kill -9` failover screenshots.
-* 🛡️ **[Methodology & Anti-Cheat Rules](/en/server/benchmarks/methodology)**: 4-host physical isolation topology, `fio` bare-metal disk baselines, and Linux `/proc` cross-verification.
+* 🛡️ **[Methodology & Anti-Cheat Rules](/en/server/benchmarks/methodology)**: Physically isolated cloud topology, `fio` bare-metal disk baselines, and Linux `/proc` cross-verification.
 * ⚡ **[Reproduce in 30 Minutes](/en/server/benchmarks/reproduce)**: Spend ~\$3.50 on 4 temporary cloud VMs to run the exact same audit suite yourself, or download archived raw Evidence Bundles.
 
 <details>
@@ -69,7 +69,7 @@ Watch these 3 metrics in the built-in Web Manager or Prometheus — **scale out 
 
 * **Measured Official Release**: `v3.4.5` (Date: `2026-12-29`, Audit Verdict: `passed`)
 * **Cluster Topology**: 3 × service nodes `ecs.g8i.4xlarge` (`16 vCPU / 62 GiB / 1024 GiB ESSD PL2`) + dedicated load cluster (4 sharded load hosts for the 1M-connection tier) in the same VPC AZ
-* **Enforced Production Constraints**: 256 hash slots · 3-replica majority quorum · Pebble WAL physical `fsync` on commit · Token auth enabled · 1 KiB incompressible high-entropy payload · Pre-aged with `4,499,999` historical messages (`23.88` GiB)
+* **Enforced Production Constraints**: 256 hash slots · 3-replica majority quorum · Pebble WAL physical `fsync` on commit · Token auth enabled · 1 KiB incompressible high-entropy payload · Pre-aged with `4,499,999` historical messages across `5,000` active channels
 * **Cloud Lease Run ID**: `#52497956701`
 * **Server Binary SHA-256**: `d00470fb0e3c0dd1660def5abdae5eb34537cae0107219bb2a31377d0fb4c423`
 * **Audit Ledger `audit-check.json` SHA-256**: `8ea93a9e1c733197a0db2a772611dc3c7de9fb65bd8ad4f2c29802f16c46cd27`

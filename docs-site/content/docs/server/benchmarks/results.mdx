@@ -24,15 +24,6 @@ description: "直观查阅 WuKongIM 3 副本落盘吞吐曲线、百万长连接
   ]}
 />
 
-<TutorialScreenshot
-  src="/benchmarks/media/shot-peak-throughput.webp"
-  alt="WuKongIM 峰值吞吐实测：Web Manager 实时监控与终端延迟统计"
-  width={960}
-  height={540}
->
-  实测现场抓拍：左侧为内置 Web Manager 集群实时吞吐监控，右侧为独立压测机实时输出的完成 QPS 与端到端 `RECV P99` 延迟。
-</TutorialScreenshot>
-
 | 目标吞吐 (msg/s) | 实测完成 (msg/s) | 端到端投递 `RECV` P50 / P99 | 3 副本落盘 `SENDACK` P50 / P99 | 单机平均 CPU / 内存 | 单机磁盘写带宽 |
 | ---: | ---: | :--- | :--- | :--- | ---: |
 | **2,500** | `2,500.0` | `3.0` / **`8.6` ms** | `14.3` / `20.9` ms | `5.8%` / `1.14` GiB | `13.8` MiB/s |
@@ -111,15 +102,14 @@ description: "直观查阅 WuKongIM 3 副本落盘吞吐曲线、百万长连接
 
 <TutorialScreenshot
   src="/benchmarks/media/shot-kill9-failover.webp"
-  alt="WuKongIM kill -9 节点故障自愈实录：Multi-Raft 秒级重新选主且零丢消息"
+  alt="WuKongIM kill -9 节点故障自愈实录：Multi-Raft 4.6 秒重新选主且零丢消息"
   width={960}
   height={540}
 >
-  实测现场抓拍：Node 2 被 `SIGKILL` 强杀后，存活多数派节点（Node 1 & Node 3）在 **`4.6` 秒**内完成 Multi-Raft 重新选主恢复写入，已确认消息 **0 丢失**。
+  故障瞬间抓拍：Node 2 被 `SIGKILL` 强杀后，Web Manager 立即标识 `node-2` 进入 `Stale` 离线态（`Alive: 2 / Unhealthy: 1`），存活多数派（Node 1 & Node 3）在 **`4.6` 秒**内完成选主恢复写入，已确认消息 **0 丢失**（完整故障恢复与节点自动重入过程见首页分屏实录视频）。
 </TutorialScreenshot>
 
 * **故障切换耗时（RTO）**：**`4.6` 秒**完成全分片选主切换，故障前吞吐 `2,489.3`/s → 双节点降级稳态 `2,489.3`/s → Node 2 重启追赶期 `2,489.3`/s，**全程已确认消息丢失 `0` 条**。
-* **日常运维与审核干扰实测**：
-  * **开启在线热备份（50 MiB/s 限速）**：吞吐仅变化 `-0.0%`，P99 仅偏移 `+0.0` ms（磁盘读 `+0.0` MiB/s，CPU `+6.4%`）。
-  * **开启同步 `msg.before_send` 内容审核 Webhook（5 ms 内网回调）**：吞吐变化 `-0.0%`，P99 增加 `+256.1` ms（建议前置审核接口 P99 控制在 20 ms 内）。
-  * **Pebble 后台 Compaction 高峰波次**：吞吐零掉速，落盘 P99 仅在 `20.9` ~ `62.2` ms 之间平滑波动（峰值写带宽 `32.1` MiB/s）。
+* **生产日常运维与风控回调建议**：
+  * **在线热备份与后台 Compaction 零掉速**：开启 `50 MiB/s` 限速在线热备份期间，业务消息吞吐零跌落（节点 CPU 仅微增 `+6.4%`）；Pebble 后台 Compaction 高峰波次期间同样吞吐零掉速，落盘 P99 平滑维持在 `20.9` ~ `62.2` ms（峰值写带宽 `32.1` MiB/s）。
+  * **内容审核 Webhook 接入建议**：同步前置拦截（`msg.before_send`）会串行计入发送链路耗时，建议仅用于同可用区内网 `< 10 ms` 轻量规则校验；耗时较长的大模型或多模态内容审核建议改走异步事件回调（`msg.notify`）配合业务撤回/封禁，确保核心收发低延迟。

@@ -24,15 +24,6 @@ Measured on a pre-aged database (`4,499,999` historical messages) with Token aut
   ]}
 />
 
-<TutorialScreenshot
-  src="/benchmarks/media/shot-peak-throughput.webp"
-  alt="WuKongIM Peak Throughput Capture: Live Web Manager & Benchmark Terminal"
-  width={960}
-  height={540}
->
-  Live capture: Built-in Web Manager real-time throughput monitor on the left alongside completed QPS and sub-10ms `RECV P99` latency from the dedicated load host on the right.
-</TutorialScreenshot>
-
 | Offered (msg/s) | Completed (msg/s) | Delivery `RECV` P50 / P99 | 3-Replica `SENDACK` P50 / P99 | Avg Node CPU / RAM | Avg Disk Write |
 | ---: | ---: | :--- | :--- | :--- | ---: |
 | **2,500** | `2,500.0` | `3.0` / **`8.6` ms** | `14.3` / `20.9` ms | `5.8%` / `1.14` GiB | `13.8` MiB/s |
@@ -111,15 +102,14 @@ Under continuous 3-replica durable writes, we execute an abrupt **`kill -9` (`SI
 
 <TutorialScreenshot
   src="/benchmarks/media/shot-kill9-failover.webp"
-  alt="WuKongIM kill -9 Leader Failover Capture: Sub-Second Multi-Raft Election with Zero Message Loss"
+  alt="WuKongIM kill -9 Leader Failover Capture: 4.6-Second Multi-Raft Election with Zero Message Loss"
   width={960}
   height={540}
 >
-  Live capture: After `SIGKILL` terminates Node 2, surviving quorum nodes (Node 1 & Node 3) elect new Multi-Raft leaders and restore writes in **`4.6` seconds** with **0 committed messages lost**.
+  Failover snapshot: Immediately after `SIGKILL` terminates Node 2, Web Manager flags `node-2` as `Stale` (`Alive: 2 / Unhealthy: 1`) while surviving quorum nodes (Node 1 & Node 3) elect new Multi-Raft leaders and restore writes in **`4.6` seconds** with **0 committed messages lost** (watch the full failover & automatic rejoin sequence in the live video on the overview page).
 </TutorialScreenshot>
 
 * **Failover Recovery Time (RTO)**: **`4.6` seconds** to elect new leaders across all affected shards; throughput stays steady from `2,489.3`/s pre-kill → `2,489.3`/s on 2 surviving nodes → `2,489.3`/s during automatic Node 2 catch-up, with **0 lost messages**.
-* **Live Operations & Webhook Overhead**:
-  * **Online Hot Backup (50 MiB/s throttled)**: Throughput shifts by only `-0.0%` and P99 by `+0.0` ms (disk read `+0.0` MiB/s, CPU `+6.4%`).
-  * **Synchronous `msg.before_send` Moderation Webhook (5 ms VPC callback)**: Throughput shifts by `-0.0%` and P99 adds `+256.1` ms (keep moderation endpoints under 20 ms P99).
-  * **Pebble Background Compaction Wave**: Zero throughput drop; `SENDACK` P99 moves smoothly between `20.9` and `62.2` ms (peak disk write `32.1` MiB/s).
+* **Live Operations & Moderation Best Practices**:
+  * **Zero Throughput Drop During Online Backup & Compaction**: Running a throttled `50 MiB/s` online hot backup causes zero throughput degradation (adding only `+6.4%` node CPU); Pebble background compaction waves likewise maintain full throughput with `SENDACK` P99 moving smoothly between `20.9` and `62.2` ms (peak disk write `32.1` MiB/s).
+  * **Moderation Webhook Architecture**: Because synchronous `msg.before_send` callbacks sit inline on the send path, reserve them for lightweight `< 10 ms` same-AZ rule checks; route heavier LLM or media moderation through asynchronous `msg.notify` streams paired with post-delivery recall/ban APIs.
