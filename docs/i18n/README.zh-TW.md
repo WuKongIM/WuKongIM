@@ -18,10 +18,12 @@
   <a href="https://docs.githubim.com/zh/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 多架構映像"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/?lang=zh-TW"><img src="https://img.shields.io/badge/%E7%B7%9A%E4%B8%8A%20Demo-15%20%E5%A4%A7%E5%A0%B4%E6%99%AF-FF6B42?style=flat-square" alt="15 大線上 Demo"></a>
+  <a href="https://docs.githubim.com/zh/server/benchmarks/"><img src="https://img.shields.io/badge/%E6%95%88%E8%83%BD%E5%9F%BA%E6%BA%96-v3.4.4%20%E5%AF%A6%E6%B8%AC%E5%85%AC%E8%AD%89-0E8A16?style=flat-square" alt="v3.4.4 公證效能基準"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/?lang=zh-TW"><strong>線上體驗 15 大 Demo ↗</strong></a> ·
+  <a href="https://docs.githubim.com/zh/server/benchmarks/"><strong>效能基準 (v3.4.4) ↗</strong></a> ·
   <a href="#30-秒快速上手">快速上手</a> ·
   <a href="#為什麼選擇-wukongim">核心架構</a> ·
   <a href="https://docs.githubim.com/zh/">開發者文件</a> ·
@@ -165,19 +167,20 @@
 | **可擴充且全面可觀測** | 支援沙箱熱載入 `.wkp` 外掛、嵌入式 Web Manager 控制台、內建 Prometheus、統一命令列 `wkcli`（`top`、`bench`、`db`、`migrate`）以及唯讀維運 MCP。 |
 | **100% 自主掌控** | 採用 Apache 2.0 授權條款。您的應用程式保有 UI、帳號體系、權限規則與全部資料的完整所有權。 |
 
-### 可重現效能基準
+### 官方公有雲實測效能基準（`v3.4.4`）
 
-以下數據來自本專案可重現的三程序本機驗收基準（**3 節點 · 3 副本 · 256 雜湊槽 · 5,000 頻道 · 30 分鐘持續壓測**）：
+基於 **4 台同可用區獨立阿里雲主機**（**3 台 `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** 服務節點 + **1 台獨立壓測協調機**）執行官方 `v3.4.4` 發布版二進位檔實測（`--profile full-qualification`：**256 雜湊槽 · 3 副本多數派 `fsync` · Token 驗證 · `23.29 GiB` 預老化資料庫 · 1 KiB 不可壓縮高熵負載**，通過 Linux `/proc` 三方物理對帳 `audit-check.json: passed`）：
 
-| 指標 | 實測結果 |
+| 能力維度 | 官方 `v3.4.4` 實測結果 |
 | --- | --- |
-| 持續吞吐量 | **4,499.7 msg/s**（累計 **810 萬** 筆發送 / **1,620 萬** 筆投遞） |
-| 尾延遲（P99） | **379 ms** SENDACK · **320 ms** RECV |
-| 准入拒收／錯誤數 | **0**（全程穩定運行、完整排空） |
-| 3 節點總堆積記憶體 | **< 859 MB** |
-| 大型群組驗收 | 通過 **100,000 成員群組** 驗收門檻 |
+| **3 副本強一致寫入吞吐** | **`17,914.4 SEND/s`**（0 錯誤 · `SENDACK P99 148.4 ms` · `RECV P99 13.9 ms`；`5,000 SEND/s` 下 `SENDACK P99 25.3 ms` · `RECV P99 8.4 ms`） |
+| **純記憶體瞬時轉發（`no_persist=1`）** | **`19,999.9 msg/s`**（`SENDACK P99 17.6 ms` · `RECV P99 8.3 ms`） |
+| **長連線並發承載（30s 真實心跳）** | **`300,000` WKProto TCP**（單節點 `100k`，CPU `7.3%`，RSS `3,327 MiB`）& **`150,000` WebSocket**（CPU `3.0%`，RSS `1,659 MiB`）—— 全檔 `0` 錯誤 |
+| **重連與零游標會話列表同步風暴** | **`2,376.3 logins/s`**（50 會話，同步 P99 `8.1 ms`）· **`739.3 logins/s`**（200 會話含隱藏會話補齊，同步 P99 `27.6 ms`） |
+| **十萬人超大群線上扇出與隔離度** | **`13,664.1 RECV/s`**（`5,000` 人即時線上實收，出站 `181.0 Mbps`；同叢集 1v1 單聊 `RECV P99` 僅偏移 **`+8.4 ms`**） |
+| **AI / Agent 與逆境維運韌性** | `AgentGroup` 按需喚醒扇出削減 **`98.0%`**（`0` 洩漏）；`50 MiB/s` 線上全量備份吞吐 **`0.0%`** 折損（P99 `+0.6 ms`）；`SIGKILL` 故障切換 **已確認訊息 0 遺失** |
 
-> 數據對應[完整效能驗收報告](../../docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md)所記錄的硬體環境與程式碼版本。歡迎隨時使用 [`wkcli bench`](../../cmd/wkcli/internal/benchmark/README.md) 在您自己的硬體與負載下實測。
+> 查閱完整[效能基準與容量規劃](https://docs.githubim.com/zh/server/benchmarks/)、[分場景實測與拐點分析](https://docs.githubim.com/zh/server/benchmarks/results/)、[測試方法與零作弊清單](https://docs.githubim.com/zh/server/benchmarks/methodology/)與[原始脫敏證據包（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst)，或依[30 分鐘自行重現指南](https://docs.githubim.com/zh/server/benchmarks/reproduce/)在您自己的雲帳號獨立驗證。
 
 ---
 

@@ -18,10 +18,12 @@
   <a href="https://docs.githubim.com/zh/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 多架构镜像"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/?lang=zh-CN"><img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%20Demo-15%20%E5%A4%A7%E5%9C%BA%E6%99%AF-FF6B42?style=flat-square" alt="15 大在线 Demo"></a>
+  <a href="https://docs.githubim.com/zh/server/benchmarks/"><img src="https://img.shields.io/badge/%E6%80%A7%E8%83%BD%E5%9F%BA%E5%87%86-v3.4.4%20%E5%AE%9E%E6%B5%8B%E5%85%AC%E8%AF%81-0E8A16?style=flat-square" alt="v3.4.4 公证性能基准"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/?lang=zh-CN"><strong>在线体验 15 大 Demo ↗</strong></a> ·
+  <a href="https://docs.githubim.com/zh/server/benchmarks/"><strong>性能基准 (v3.4.4) ↗</strong></a> ·
   <a href="#30-秒快速上手">快速上手</a> ·
   <a href="#为什么选择-wukongim">核心架构</a> ·
   <a href="https://docs.githubim.com/zh/">开发者文档</a> ·
@@ -165,19 +167,20 @@
 | **可扩展、看得见的运维** | 沙箱热加载 `.wkp` 插件、内嵌 Web Manager、嵌入式 Prometheus、统一命令行 `wkcli`（`top` / `bench` / `db` / `migrate`）与只读运维 MCP。 |
 | **100% 自主可控** | Apache 2.0 协议商用友好；产品界面、账号体系、业务权限与消息数据完全掌握在你自己手中。 |
 
-### 可复现性能基准
+### 官方公有云实测性能基准（`v3.4.4`）
 
-来自仓库公开的三节点本机验收基线（**3 节点 · 3 副本 · 256 哈希槽 · 5,000 频道 · 30 分钟持续压力**）：
+基于 **4 台同可用区独立阿里云主机**（**3 台 `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** 服务节点 + **1 台独立压测协调机**）运行官方 `v3.4.4` 发布版二进制实测（`--profile full-qualification` 全量认证：**256 哈希槽 · 3 副本多数派 `fsync` · Token 鉴权 · `23.29 GiB` 预老化老龄库 · 1 KiB 不可压缩高熵负载**，经 Linux `/proc` 三方物理对账 `audit-check.json: passed`）：
 
-| 验收指标 | 实测数据 |
+| 能力维度 | 官方 `v3.4.4` 实测结果 |
 | --- | --- |
-| 持续写入与投递吞吐 | **4,499.7 msg/s**（累计 **810 万** 发送 / **1,620 万** 接收投递） |
-| 尾延迟（P99） | **379 ms** SENDACK · **320 ms** RECV |
-| 准入拒收 / 丢包数 | **0**（全程零异常、完整排空） |
-| 三节点总堆内存峰值 | **< 859 MB** |
-| 超大群门禁验证 | 通过 **100,000 成员大群** 专项验收 |
+| **3 副本强一致写入吞吐** | **`17,914.4 SEND/s`**（0 错误 · `SENDACK P99 148.4 ms` · `RECV P99 13.9 ms`；`5,000 SEND/s` 下 `SENDACK P99 25.3 ms` · `RECV P99 8.4 ms`） |
+| **纯内存瞬时转发（`no_persist=1`）** | **`19,999.9 msg/s`**（`SENDACK P99 17.6 ms` · `RECV P99 8.3 ms`） |
+| **长连接并发承载（30s 真实心跳）** | **`300,000` WKProto TCP**（单节点 `100k`，CPU `7.3%`，RSS `3,327 MiB`）& **`150,000` WebSocket**（CPU `3.0%`，RSS `1,659 MiB`）—— 全档 `0` 错误 |
+| **重连与零游标会话列表同步风暴** | **`2,376.3 logins/s`**（50 会话，同步 P99 `8.1 ms`）· **`739.3 logins/s`**（200 会话含隐藏会话补齐，同步 P99 `27.6 ms`） |
+| **十万人超大群在线扇出与隔离度** | **`13,664.1 RECV/s`**（`5,000` 人实时在线实收，出站 `181.0 Mbps`；同集群 1v1 单聊 `RECV P99` 仅偏移 **`+8.4 ms`**） |
+| **AI / Agent 与逆境运维韧性** | `AgentGroup` 按需唤醒扇出削减 **`98.0%`**（`0` 泄漏）；`50 MiB/s` 在线全量备份吞吐 **`0.0%`** 折损（P99 `+0.6 ms`）；`SIGKILL` 故障切换 **已确认消息 0 丢失** |
 
-> 上述数据对应[完整性能验收报告](./docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md)所记录的版本与环境；欢迎随时用内置压测工具 [`wkcli bench`](./cmd/wkcli/internal/benchmark/README.md) 在你自己的硬件上实测。
+> 查阅完整[性能基准与容量规划](https://docs.githubim.com/zh/server/benchmarks/)、[分场景实测与拐点分析](https://docs.githubim.com/zh/server/benchmarks/results/)、[测试方法与零作弊清单](https://docs.githubim.com/zh/server/benchmarks/methodology/)及[原始脱敏证据包（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst)，或按[30 分钟自行复现指南](https://docs.githubim.com/zh/server/benchmarks/reproduce/)在你自己的云账号中独立验真。
 
 ---
 

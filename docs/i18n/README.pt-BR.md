@@ -18,10 +18,12 @@
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker multiarquitetura"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/?lang=pt-BR"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 demos ao vivo"></a>
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.4%20Audited-0E8A16?style=flat-square" alt="v3.4.4 Audited Benchmarks"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/?lang=pt-BR"><strong>Testar 15 demos ao vivo ↗</strong></a> ·
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>Benchmarks (v3.4.4) ↗</strong></a> ·
   <a href="#início-rápido-em-30-segundos">Início rápido</a> ·
   <a href="#por-que-wukongim">Arquitetura</a> ·
   <a href="https://docs.githubim.com/en/">Documentação</a> ·
@@ -165,19 +167,20 @@ A maioria das equipes acaba pagando faturas recorrentes por MAU em serviços Saa
 | **Extensível e observável** | Plugins `.wkp` em sandbox com hot-reload, Web Manager embutido, Prometheus integrado, CLI unificada `wkcli` (`top`, `bench`, `db`, `migrate`) e Operations MCP somente leitura. |
 | **100% de propriedade** | Licença Apache 2.0. Sua aplicação mantém controle total sobre interface, contas, permissões e dados. |
 
-### Linha de base de desempenho verificada
+### Linha de base de desempenho auditada em nuvem (`v3.4.4`)
 
-Resultados da nossa bateria reproduzível de aceitação local com três processos (**3 nós · 3 réplicas · 256 slots de hash · 5.000 canais · 30 minutos de carga contínua**):
+Medida em **4 hosts isolados na mesma AZ da Alibaba Cloud** (**3 × `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** de serviço + **1 host dedicado de carga**) executando o binário oficial `v3.4.4` (`--profile full-qualification` · **256 slots de hash · quórum de 3 réplicas com `fsync` · autenticação por token · base pré-envelhecida de `23.29 GiB` · payloads incompressíveis de 1 KiB de alta entropia**, auditoria cruzada tripla no Linux `/proc` com `audit-check.json: passed`):
 
-| Métrica | Resultado medido |
+| Capacidade | Resultado medido (`v3.4.4`) |
 | --- | --- |
-| Vazão sustentada | **4.499,7 msg/s** (**8,1 M** SENDs / **16,2 M** entregas) |
-| Latência de cauda (P99) | **379 ms** SENDACK · **320 ms** RECV |
-| Erros de admissão / rejeição | **0** (processo contínuo, drenagem completa) |
-| Heap agregado dos 3 nós | **< 859 MB** |
-| Aceitação de grupo massivo | Aprovado no teste de **grupo com 100.000 membros** |
+| **Escrita durável com 3 réplicas** | **`17,914.4 SEND/s`** (0 erros · `SENDACK P99 148.4 ms` · `RECV P99 13.9 ms`; em `5,000 SEND/s`: `SENDACK P99 25.3 ms` · `RECV P99 8.4 ms`) |
+| **Encaminhamento transiente (`no_persist=1`)** | **`19,999.9 msg/s`** (`SENDACK P99 17.6 ms` · `RECV P99 8.3 ms`) |
+| **Conexões simultâneas (heartbeat 30 s)** | **`300,000` WKProto TCP** (`100k`/nó, `7.3%` CPU, `3,327 MiB` RSS) e **`150,000` WebSocket** (`3.0%` CPU, `1,659 MiB` RSS) — `0` erros |
+| **Tempestade de login e sincronização** | **`2,376.3 logins/s`** (50 convs, sync P99 `8.1 ms`) · **`739.3 logins/s`** (200 convs com reposição de ocultas, sync P99 `27.6 ms`) |
+| **Isolamento de grupo com 100.000 membros** | **`13,664.1 RECV/s`** (`5,000` receptores online reais, saída `181.0 Mbps`; variação P99 no 1v1 paralelo **`+8.4 ms`**) |
+| **AI / Agent e resiliência operacional** | Wakeup seletivo `AgentGroup` **`-98.0%`** de fanout (`0` vazamentos); backup online `50 MiB/s` **`0.0%` QPS Δ** (`+0.6 ms` P99 Δ); failover `SIGKILL` **0 mensagens confirmadas perdidas** |
 
-> Os resultados refletem o hardware e a revisão registrados no [relatório completo de aceitação](../../docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md). Faça benchmarks no seu próprio hardware e carga a qualquer momento com [`wkcli bench`](../../cmd/wkcli/internal/benchmark/README.md).
+> Veja [Visão geral e dimensionamento](https://docs.githubim.com/en/server/benchmarks/), [Resultados por cenário e pontos de inflexão](https://docs.githubim.com/en/server/benchmarks/results/), [Metodologia antifraude](https://docs.githubim.com/en/server/benchmarks/methodology/) e o [Pacote de evidências auditado (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst) — ou reproduza em 30 minutos na sua própria nuvem com o [Guia de reprodução](https://docs.githubim.com/en/server/benchmarks/reproduce/).
 
 ---
 

@@ -18,10 +18,12 @@
   <a href="https://docs.githubim.com/en/server/deployment/docker/"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker マルチアーキテクチャ"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://demo.githubim.com/?lang=ja"><img src="https://img.shields.io/badge/Live%20Demo-15%20Scenarios-FF6B42?style=flat-square" alt="15 のライブデモ"></a>
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-v3.4.4%20Audited-0E8A16?style=flat-square" alt="v3.4.4 Audited Benchmarks"></a>
 </p>
 
 <p align="center">
   <a href="https://demo.githubim.com/?lang=ja"><strong>15 のライブデモを体験 ↗</strong></a> ·
+  <a href="https://docs.githubim.com/en/server/benchmarks/"><strong>ベンチマーク (v3.4.4) ↗</strong></a> ·
   <a href="#30-秒クイックスタート">クイックスタート</a> ·
   <a href="#なぜ-wukongim-なのか">アーキテクチャ</a> ·
   <a href="https://docs.githubim.com/en/">ドキュメント</a> ·
@@ -165,19 +167,20 @@
 | **高い拡張性とオブザーバビリティ** | サンドボックス化されたホットリロード `.wkp` プラグイン、組み込み Web Manager、同梱 Prometheus、統合 CLI `wkcli`（`top`、`bench`、`db`、`migrate`）、読み取り専用 Operations MCP を標準装備。 |
 | **100% 自社オーナーシップ** | Apache 2.0 ライセンス。UI、アカウント体系、権限管理、データすべてを自社アプリケーション側で完全に所有できます。 |
 
-### 再現可能なパフォーマンスベースライン
+### 監査済みクラウドベンチマークベースライン（`v3.4.4`）
 
-再現可能な 3 プロセスローカル受け入れテストの結果（**3 ノード · 3 レプリカ · 256 ハッシュスロット · 5,000 チャネル · 30 分間の連続負荷**）：
+同一 AZ 上の **独立した 4 台の Alibaba Cloud ホスト**（**3 × `8 vCPU / 31 GiB / 500 GiB ESSD PL0`** サービスノード + **専用負荷生成ホスト 1 台**）で公式 `v3.4.4` リリースバイナリを実測（`--profile full-qualification`：**256 ハッシュスロット · 3 レプリカ過半数 `fsync` · Token 認証 · `23.29 GiB` 事前エージング済みデータ · 1 KiB 非圧縮高エントロピーペイロード**、Linux `/proc` 三者物理突合 `audit-check.json: passed`）：
 
-| 指標 | 実測値 |
+| 評価項目 | 実測結果（`v3.4.4`） |
 | --- | --- |
-| 継続スループット | **4,499.7 msg/s**（累計 **810 万** SEND / **1,620 万** 配信） |
-| テールレイテンシ（P99） | **379 ms** SENDACK · **320 ms** RECV |
-| アドミッション／拒否エラー | **0**（連続稼働・完全ドレイン） |
-| 3 ノード合計ヒープ使用量 | **< 859 MB** |
-| 大規模グループ受け入れ | **100,000 メンバーグループ** ゲート合格 |
+| **3 レプリカ強整合書き込みスループット** | **`17,914.4 SEND/s`**（エラー 0 · `SENDACK P99 148.4 ms` · `RECV P99 13.9 ms`；`5,000 SEND/s` 時 `SENDACK P99 25.3 ms` · `RECV P99 8.4 ms`） |
+| **メモリ内一時転送（`no_persist=1`）** | **`19,999.9 msg/s`**（`SENDACK P99 17.6 ms` · `RECV P99 8.3 ms`） |
+| **同時長寿命接続（30 秒ハートビート）** | **`300,000` WKProto TCP**（`100k`/ノード、CPU `7.3%`、RSS `3,327 MiB`）＆ **`150,000` WebSocket**（CPU `3.0%`、RSS `1,659 MiB`）— エラー `0` |
+| **ログイン＆ゼロカーソル同期ストーム** | **`2,376.3 logins/s`**（50 会話、同期 P99 `8.1 ms`）· **`739.3 logins/s`**（200 会話・非表示補完込み、同期 P99 `27.6 ms`） |
+| **10 万人大規模グループの分離性能** | **`13,664.1 RECV/s`**（オンライン実受信 `5,000` 名、送信帯域 `181.0 Mbps`；並行 1v1 `RECV P99` 変動 **`+8.4 ms`**） |
+| **AI / Agent ＆障害・運用耐性** | `AgentGroup` 選択ウェイクアップでファンアウト **`-98.0%`**（リーク `0`）；`50 MiB/s` オンラインバックアップ影響 **`0.0%` QPS Δ**（P99 `+0.6 ms`）；`SIGKILL` フェイルオーバー **ACK 済みメッセージ損失 0** |
 
-> 上記の測定値は[完全な受け入れレポート](../../docs/superpowers/reports/2026-08-06-membership-conversation-performance-acceptance.md)に記録されたハードウェア・リビジョン環境の結果です。[`wkcli bench`](../../cmd/wkcli/internal/benchmark/README.md) を使って、ご自身のハードウェアとワークロードでもいつでもベンチマークを実行できます。
+> 詳細は[キャパシティ設計と概要](https://docs.githubim.com/en/server/benchmarks/)、[シナリオ別実測と変曲点分析](https://docs.githubim.com/en/server/benchmarks/results/)、[チート防止測定手法](https://docs.githubim.com/en/server/benchmarks/methodology/)、[生エビデンスバンドル（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.4.tar.zst)をご覧ください。[30 分再現ガイド](https://docs.githubim.com/en/server/benchmarks/reproduce/)に従えば、ご自身のクラウド環境でも 30 分で独立検証できます。
 
 ---
 
