@@ -183,7 +183,7 @@
   <a href="https://docs.githubim.com/en/server/benchmarks/">
     <img src="../images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 Live Web Manager & Benchmark Terminal (1,000,000 Live Connections)" width="100%">
   </a><br>
-  <sub>▶ Реальная съёмка кластера Alibaba Cloud (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 выделенных узла нагрузки). Нажмите, чтобы посмотреть 45-секундное видео и таблицу подбора серверов по DAU.</sub>
+  <sub>▶ Реальная съёмка кластера Alibaba Cloud (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 выделенных узла нагрузки). Нажмите, чтобы посмотреть живую запись кластера и таблицу подбора серверов по DAU.</sub>
 </p>
 
 | Ключевая метрика для CTO | Реальный результат в Alibaba Cloud (`v3.4.5`) |
@@ -194,7 +194,7 @@
 | **Изоляция группы 100k и Multi-Agent** | Фан-аут в группе на 100 000 участников (**`12,220.0 RECV/s`**) сдвигает P99 личных чатов 1v1 всего на **`+18.9 мс`**; `AgentGroup` снижает рассылку на **`98.0%`** |
 | **Отказоустойчивость `kill -9` и TCO** | Восстановление после `SIGKILL` лидера за **`4.6 с`** (**0 потерь**); единый бинарник экономит **55%+ бюджета облака** без MySQL, Redis и Kafka |
 
-> Смотрите **45-секундную запись кластера**, **таблицу серверов по DAU** и гид воспроизведения за 30 минут (~$3.50): [Бенчмарки и сайзинг](https://docs.githubim.com/en/server/benchmarks/) · [Графики и скриншоты](https://docs.githubim.com/en/server/benchmarks/results/) · [Воспроизвести за 30 мин](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [Пакет доказательств (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
+> Смотрите **живую запись кластера**, **таблицу серверов по DAU** и гид воспроизведения за 30 минут (~$3.50): [Бенчмарки и сайзинг](https://docs.githubim.com/en/server/benchmarks/) · [Графики и скриншоты](https://docs.githubim.com/en/server/benchmarks/results/) · [Воспроизвести за 30 мин](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [Пакет доказательств (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

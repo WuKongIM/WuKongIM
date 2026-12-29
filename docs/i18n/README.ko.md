@@ -183,7 +183,7 @@
   <a href="https://docs.githubim.com/en/server/benchmarks/">
     <img src="../images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 Web Manager & Benchmark Terminal (1,000,000 Live Connections)" width="100%">
   </a><br>
-  <sub>▶ Alibaba Cloud 실제 클러스터 촬영 (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 전용 부하 호스트 4대). 클릭하여 45초 라이브 분할 화면 영상과 DAU별 서버 산정표를 확인하세요.</sub>
+  <sub>▶ Alibaba Cloud 실제 클러스터 촬영 (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 전용 부하 호스트 4대). 클릭하여 라이브 분할 화면 영상과 DAU별 서버 산정표를 확인하세요.</sub>
 </p>
 
 | 핵심 의사결정 지표 | Alibaba Cloud 실측 결과 (`v3.4.5`) |
@@ -194,7 +194,7 @@
 | **10만 명 그룹 & Agent 격리** | 10만 명 대형 그룹 팬아웃(**`12,220.0 RECV/s`**) 중에도 1:1 채팅 P99 편차는 단 **`+18.9 ms`**; `AgentGroup` 불필요 팬아웃 **`98.0%` 절감** |
 | **`kill -9` 자동 복구 & 비용 절감** | 리더 강제 종료 후 **`4.6초`** 만에 자동 선출 복구(**유실 0**); 단일 바이너리로 MySQL/Redis/Kafka 제거, 서버 비용 **55%+ 절감** |
 
-> **45초 라이브 클러스터 영상**, **DAU별 서버 구매 가이드**, 30분 재현 방법: [벤치마크 & 서버 산정](https://docs.githubim.com/en/server/benchmarks/) · [차트 & 실제 스크린샷](https://docs.githubim.com/en/server/benchmarks/results/) · [30분 재현 가이드](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [원본 증거 번들(`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
+> **실제 클러스터 라이브 영상**, **DAU별 서버 구매 가이드**, 30분 재현 방법: [벤치마크 & 서버 산정](https://docs.githubim.com/en/server/benchmarks/) · [차트 & 실제 스크린샷](https://docs.githubim.com/en/server/benchmarks/results/) · [30분 재현 가이드](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [원본 증거 번들(`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

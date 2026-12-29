@@ -183,7 +183,7 @@
   <a href="https://docs.githubim.com/en/server/benchmarks/">
     <img src="../images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 Web Manager & Benchmark Terminal (1,000,000 Live Connections)" width="100%">
   </a><br>
-  <sub>▶ Alibaba Cloud 実機クラスター収録（3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 専用負荷ホスト 4 台）。クリックして 45 秒の分割画面ライブ録画と DAU 別サーバー構成表を見る。</sub>
+  <sub>▶ Alibaba Cloud 実機クラスター収録（3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 専用負荷ホスト 4 台）。クリックして分割画面ライブ録画と DAU 別サーバー構成表を見る。</sub>
 </p>
 
 | 選定の重要指標 | Alibaba Cloud 実測結果（`v3.4.5`） |
@@ -194,7 +194,7 @@
 | **10 万人グループ＆Agent 分離** | 10 万人グループ配信（**`12,220.0 RECV/s`**）中も並行 1v1 チャット P99 変動はわずか **`+18.9 ms`**；`AgentGroup` で不要配信を **`98.0%` 削減** |
 | **`kill -9` 自動復旧＆コスト削減** | Leader 強制終了から **`4.6 秒`**で自動復旧（**損失 0**）；単一バイナリで MySQL/Redis/Kafka 不要、サーバー費用を **55% 以上削減** |
 
-> **45 秒のライブ録画**と **DAU 別サーバー構成早見表**、30 分再現手順はこちら：[ベンチマーク＆構成設計](https://docs.githubim.com/en/server/benchmarks/) · [グラフ＆実機スクリーンショット](https://docs.githubim.com/en/server/benchmarks/results/) · [30 分再現ガイド](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [生エビデンスバンドル（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
+> **実機クラスターのライブ録画**と **DAU 別サーバー構成早見表**、30 分再現手順はこちら：[ベンチマーク＆構成設計](https://docs.githubim.com/en/server/benchmarks/) · [グラフ＆実機スクリーンショット](https://docs.githubim.com/en/server/benchmarks/results/) · [30 分再現ガイド](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [生エビデンスバンドル（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

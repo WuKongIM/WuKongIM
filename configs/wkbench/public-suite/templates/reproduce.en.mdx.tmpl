@@ -69,4 +69,4 @@ Every official release benchmark publishes its raw `env-fingerprint.json`, `hard
 
 | Release | Date | Cloud Hardware Topology | Pipeline Run | Raw Evidence Bundle & Checksum | Key Highlights & Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB ({{HOST_DISK_SPEC}})` + `1 × {{HOST_CPU_SPEC}}` (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | [`public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst) ([SHA-256](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst.sha256))<br/>`audit-check.json`: `{{BUNDLE_SHA256}}` | {{RELEASE_BENCH_NOTES}} |
+| **`{{MEASURED_RELEASE_TAG}}`** | `{{BENCH_DATE}}` | `3 × {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB ({{HOST_DISK_SPEC}})` + Dedicated Load Cluster (`x86_64`) | `Run #{{GITHUB_RUN_ID}}` | [`public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst`](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst) ([SHA-256](/benchmarks/public-bench-{{MEASURED_RELEASE_TAG}}.tar.zst.sha256))<br/>`audit-check.json`: `{{BUNDLE_SHA256}}` | {{RELEASE_BENCH_NOTES}} |

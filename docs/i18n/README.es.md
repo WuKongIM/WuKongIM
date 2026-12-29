@@ -183,7 +183,7 @@ La mayoría de los equipos terminan pagando facturas recurrentes por MAU en SaaS
   <a href="https://docs.githubim.com/en/server/benchmarks/">
     <img src="../images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 Live Web Manager & Benchmark Terminal (1,000,000 Live Connections)" width="100%">
   </a><br>
-  <sub>▶ Captura real en Alibaba Cloud (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 nodos de carga dedicados). Haz clic para ver el video en vivo de 45s y la tabla de servidores por DAU.</sub>
+  <sub>▶ Captura real en Alibaba Cloud (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 nodos de carga dedicados). Haz clic para ver el video en vivo del clúster y la tabla de servidores por DAU.</sub>
 </p>
 
 | Métrica clave de decisión | Resultado real en Alibaba Cloud (`v3.4.5`) |
@@ -194,7 +194,7 @@ La mayoría de los equipos terminan pagando facturas recurrentes por MAU en SaaS
 | **Aislamiento de grupo 100k y Multi-Agent** | Fanout en grupo de 100k miembros (**`12,220.0 RECV/s`**) mueve el P99 del chat 1v1 en solo **`+18.9 ms`**; `AgentGroup` reduce el fanout en **`98.0%`** |
 | **Failover `kill -9` y ahorro de nube** | Recuperación ante `SIGKILL` del líder en **`4.6s`** (**0 pérdidas**); un solo binario ahorra **más del 55% en servidores** frente a MySQL + Redis + Kafka |
 
-> Mira el **video en vivo de 45s**, consulta la **Tabla de servidores por DAU** o reprodúcelo en 30 minutos (~$3.50): [Benchmarks y dimensionamiento](https://docs.githubim.com/en/server/benchmarks/) · [Gráficos y capturas](https://docs.githubim.com/en/server/benchmarks/results/) · [Reproducir en 30 min](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [Evidencia auditada (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
+> Mira el **video en vivo del clúster**, consulta la **Tabla de servidores por DAU** o reprodúcelo en 30 minutos (~$3.50): [Benchmarks y dimensionamiento](https://docs.githubim.com/en/server/benchmarks/) · [Gráficos y capturas](https://docs.githubim.com/en/server/benchmarks/results/) · [Reproducir en 30 min](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [Evidencia auditada (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

@@ -183,7 +183,7 @@
   <a href="https://docs.githubim.com/zh/server/benchmarks/">
     <img src="../images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 內建 Web Manager 維運台與百萬連線終端實拍" width="100%">
   </a><br>
-  <sub>▶ 阿里雲同可用區 7 機隔離實拍（3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 台獨立壓測機）。點擊觀看 45 秒分屏實錄影片與按日活採購清單。</sub>
+  <sub>▶ 阿里雲同可用區 7 機隔離實拍（3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 台獨立壓測機）。點擊觀看叢集分屏實錄影片與按日活採購清單。</sub>
 </p>
 
 | 選型核心指標 | 阿里雲真實叢集實測結果（`v3.4.5`） |
@@ -194,7 +194,7 @@
 | **十萬人大群與 Agent 隔離** | 10 萬人超大群峰值扇出 **`12,220.0 RECV/s`** 期間，同叢集 1v1 私聊 P99 僅波動 **`+18.9 ms`**；`AgentGroup` 按需喚醒減少 **`98.0%`** 無效廣播 |
 | **`kill -9` 秒級自癒與成本** | 強殺主節點 **`4.6 秒`**自動選主恢復、**已確認訊息 0 遺失**；單二進位省去 MySQL/Redis/Kafka，同日活伺服器帳單**直降 55%+** |
 
-> 觀看 **45 秒叢集分屏實錄影片**、查閱**按日活（DAU）伺服器採購速查表**，或花約 $3.5 按量雲成本 30 分鐘親自重現：[效能基準與選型](https://docs.githubim.com/zh/server/benchmarks/) · [實測圖表與截圖](https://docs.githubim.com/zh/server/benchmarks/results/) · [30 分鐘重現指南](https://docs.githubim.com/zh/server/benchmarks/reproduce/) · [原始防偽證據包（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
+> 觀看 **叢集真機分屏實錄影片**、查閱**按日活（DAU）伺服器採購速查表**，或花約 US$3.5 按量雲成本 30 分鐘親自重現：[效能基準與選型](https://docs.githubim.com/zh/server/benchmarks/) · [實測圖表與截圖](https://docs.githubim.com/zh/server/benchmarks/results/) · [30 分鐘重現指南](https://docs.githubim.com/zh/server/benchmarks/reproduce/) · [原始防偽證據包（`.tar.zst`）](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

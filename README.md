@@ -183,7 +183,7 @@ Most teams either pay recurring per-MAU SaaS bills with vendor lock-in, or stitc
   <a href="https://docs.githubim.com/en/server/benchmarks/">
     <img src="./docs/images/benchmarks/shot-1m-connections.webp" alt="WuKongIM v3.4.5 Live Web Manager & Benchmark Terminal (1,000,000 Live Connections)" width="100%">
   </a><br>
-  <sub>▶ Live capture on Alibaba Cloud (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 dedicated load nodes). Click to watch the 45s split-screen video & inspect DAU server sizing.</sub>
+  <sub>▶ Live capture on Alibaba Cloud (3 × 16 vCPU / 62 GiB / 1024 GiB ESSD PL2 + 4 dedicated load nodes). Click to watch the live split-screen video & inspect DAU server sizing.</sub>
 </p>
 
 | What Decision-Makers Care About | Live Alibaba Cloud Result (`v3.4.5`) |
@@ -194,7 +194,7 @@ Most teams either pay recurring per-MAU SaaS bills with vendor lock-in, or stitc
 | **100k-Group & Multi-Agent Isolation** | **`12,220.0 RECV/s`** live 100k-group fanout shifts concurrent 1v1 chat P99 by only **`+18.9 ms`**; `AgentGroup` cuts redundant fanout by **`98.0%`** |
 | **`kill -9` Failover & Infra Cost** | Leader `SIGKILL` recovers in **`4.6s`** with **0 message loss**; single binary saves **55%+ server cost** vs. MySQL + Redis + Kafka stacks |
 
-> Watch the **45s live cluster recording**, check the **Ready-to-Buy DAU Sizing Table**, or reproduce in 30 minutes (~$3.50 cloud cost): [Benchmarks & Sizing](https://docs.githubim.com/en/server/benchmarks/) · [Charts & Screenshots](https://docs.githubim.com/en/server/benchmarks/results/) · [Reproduce in 30 Min](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [Raw Evidence Bundle (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
+> Watch the **live cluster screen recording**, check the **Ready-to-Buy DAU Sizing Table**, or reproduce in 30 minutes (~$3.50 cloud cost): [Benchmarks & Sizing](https://docs.githubim.com/en/server/benchmarks/) · [Charts & Screenshots](https://docs.githubim.com/en/server/benchmarks/results/) · [Reproduce in 30 Min](https://docs.githubim.com/en/server/benchmarks/reproduce/) · [Raw Evidence Bundle (`.tar.zst`)](https://docs.githubim.com/benchmarks/public-bench-v3.4.5.tar.zst)
 
 ---
 

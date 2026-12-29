@@ -122,19 +122,13 @@ export function BenchmarkLiveVideo({
       time: 0,
       stamp: '00:00',
       title: zh ? '百万真实长连接并发' : '1,000,000 Live Connections',
-      desc: zh ? 'Web Manager 节点监控 + 终端实时探针' : 'Web Manager nodes + live socket probe',
+      desc: zh ? 'Web Manager 节点在线监控 + 终端实时连接/内存探针' : 'Web Manager live nodes + real-time socket & RSS probe',
     },
     {
-      time: 15,
-      stamp: '00:15',
-      title: zh ? '3 副本落盘峰值吞吐' : 'Peak Sustained Throughput',
-      desc: zh ? '1 KiB 高熵载荷 + <10ms 投递延迟' : '1 KiB high-entropy + sub-10ms delivery',
-    },
-    {
-      time: 30,
-      stamp: '00:30',
-      title: zh ? 'kill -9 节点暴毙秒级自愈' : 'kill -9 Leader Failover (0 Loss)',
-      desc: zh ? 'Multi-Raft 自动选主与节点重入' : 'Multi-Raft election & automatic rejoin',
+      time: 6,
+      stamp: '00:06',
+      title: zh ? 'kill -9 节点暴毙秒级自愈' : 'kill -9 Leader Failover & Auto-Rejoin',
+      desc: zh ? '强杀 Node 2 → 4.6s 自动选主 (0 丢消息) → 重启归队' : 'SIGKILL Node 2 → 4.6s election (0 loss) → automatic rejoin',
     },
   ];
 
@@ -153,8 +147,8 @@ export function BenchmarkLiveVideo({
           <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-500 shadow-[0_0_8px_#10b981]" />
           <span>
             {zh
-              ? '阿里云真实集群 45 秒分屏实录（左：内置 Web Manager 运维台 · 右：SSH 压测终端）'
-              : '45s Live Alibaba Cloud Split-Screen Capture (Left: Web Manager · Right: SSH Benchmark Terminal)'}
+              ? '阿里云真实集群分屏实录（左：内置 Web Manager 运维台 · 右：SSH 压测终端）'
+              : 'Live Alibaba Cloud Split-Screen Capture (Left: Web Manager · Right: SSH Benchmark Terminal)'}
           </span>
         </div>
         {hardwareLabel ? (
@@ -174,8 +168,7 @@ export function BenchmarkLiveVideo({
           poster={poster}
           onTimeUpdate={(e) => {
             const t = e.currentTarget.currentTime;
-            if (t >= 29.8) setActiveChapter(2);
-            else if (t >= 14.8) setActiveChapter(1);
+            if (t >= 5.8) setActiveChapter(1);
             else setActiveChapter(0);
           }}
         >
@@ -183,7 +176,7 @@ export function BenchmarkLiveVideo({
         </video>
       </div>
 
-      <div className="grid grid-cols-1 divide-y divide-[var(--color-fd-border)] sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+      <div className="grid grid-cols-1 divide-y divide-[var(--color-fd-border)] sm:grid-cols-2 sm:divide-x sm:divide-y-0">
         {chapters.map((ch, idx) => {
           const active = activeChapter === idx;
           return (
@@ -354,14 +347,6 @@ export function ThroughputLatencyChart({
               />
               <text
                 x={cx}
-                y={by - 7}
-                textAnchor="middle"
-                className="fill-[var(--color-fd-foreground)] font-mono text-[10.5px] font-bold"
-              >
-                {p.doneStr}
-              </text>
-              <text
-                x={cx}
                 y={padT + plotH + 18}
                 textAnchor="middle"
                 className="fill-[var(--color-fd-foreground)] font-mono text-[11px] font-semibold"
@@ -391,10 +376,30 @@ export function ThroughputLatencyChart({
 
         {parsed.map((p, i) => {
           const cx = xAt(i);
+          const by = yQps(p.done);
+          const yAck = yLat(p.ackP99);
+          const yRecv = yLat(p.recvP99);
+          let labelY = by - 8;
+          if (Math.abs(labelY - yAck) < 16 || Math.abs(labelY - yRecv) < 16 || (yAck < by && by - yAck < 22)) {
+            labelY = Math.min(by, yAck, yRecv) - 12;
+          }
+          labelY = Math.max(14, labelY);
           return (
             <g key={`dots-${i}`}>
-              <circle cx={cx} cy={yLat(p.ackP99)} r={4} fill="#f59e0b" />
-              <circle cx={cx} cy={yLat(p.recvP99)} r={4.5} fill="#10b981" />
+              <circle cx={cx} cy={yAck} r={4} fill="#f59e0b" />
+              <circle cx={cx} cy={yRecv} r={4.5} fill="#10b981" />
+              <text
+                x={cx}
+                y={labelY}
+                textAnchor="middle"
+                paintOrder="stroke"
+                stroke="var(--color-fd-card)"
+                strokeWidth={4}
+                strokeLinejoin="round"
+                className="fill-[var(--color-fd-foreground)] font-mono text-[10.5px] font-bold"
+              >
+                {p.doneStr}
+              </text>
             </g>
           );
         })}
@@ -531,11 +536,11 @@ export function ArchitectureTcoComparison({ locale = 'zh' }: { locale?: 'zh' | '
   return (
     <div className="not-prose my-6 grid grid-cols-1 gap-4 md:grid-cols-2">
       <div className="rounded-xl border border-[var(--color-fd-border)] bg-[var(--color-fd-card)] p-5">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-bold tracking-wide text-[var(--color-fd-muted-foreground)] uppercase">
             {zh ? '传统微服务 IM 架构（50 万日活）' : 'Traditional Distributed IM Stack (500k DAU)'}
           </span>
-          <span className="rounded bg-rose-500/15 px-2 py-0.5 font-mono text-xs font-bold text-rose-600 dark:text-rose-400">
+          <span className="shrink-0 whitespace-nowrap rounded bg-rose-500/15 px-2 py-0.5 font-mono text-xs font-bold text-rose-600 dark:text-rose-400">
             {zh ? '10~11 台云服务器' : '10–11 Cloud VMs'}
           </span>
         </div>
@@ -557,17 +562,17 @@ export function ArchitectureTcoComparison({ locale = 'zh' }: { locale?: 'zh' | '
       </div>
 
       <div className="rounded-xl border-2 border-emerald-500/50 bg-gradient-to-br from-emerald-500/10 via-[var(--color-fd-card)] to-sky-500/5 p-5 shadow-xs">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-bold tracking-wide text-emerald-600 uppercase dark:text-emerald-400">
             {zh ? 'WuKongIM 单二进制集群（50 万日活）' : 'WuKongIM Single-Binary Cluster (500k DAU)'}
           </span>
-          <span className="rounded bg-emerald-500 px-2.5 py-0.5 font-mono text-xs font-bold text-white">
-            {zh ? '3 台搞定 · 省 55%+ 成本' : '3 VMs · Save 55%+'}
+          <span className="shrink-0 whitespace-nowrap rounded bg-emerald-500 px-2.5 py-0.5 font-mono text-xs font-bold text-white">
+            {zh ? '3~4 台搞定 · 省 55%+' : '3–4 VMs · Save 55%+'}
           </span>
         </div>
         <div className="mt-3 flex flex-wrap gap-1.5 text-xs">
           {[
-            zh ? '3× WuKongIM 对等节点' : '3× Symmetric WuKongIM Nodes',
+            zh ? '3~4× WuKongIM 对等节点' : '3–4× Symmetric WuKongIM Nodes',
             zh ? '内置 Multi-Raft 一致性' : 'Built-in Multi-Raft',
             zh ? '内置 Pebble 高性能引擎' : 'Built-in Pebble KV',
             zh ? '内置 Web Manager 运维台' : 'Built-in Web Manager',
@@ -582,7 +587,7 @@ export function ArchitectureTcoComparison({ locale = 'zh' }: { locale?: 'zh' | '
         </div>
         <ul className="mt-4 space-y-1.5 text-xs text-[var(--color-fd-foreground)]">
           <li>✓ {zh ? '零外部数据库、零 Redis、零 Kafka，单个二进制 5 分钟拉起集群' : 'Zero external DB, Redis, or Kafka — deploy 1 binary in 5 minutes'}</li>
-          <li>✓ {zh ? 'Raft 多数派直写落盘并内存直推 Socket，端到端投递 P99 < 10 ms' : 'Direct Raft commit to socket push with sub-10ms RECV P99'}</li>
+          <li>✓ {zh ? '3 台即可满载承载（推荐 4 台留 1 台滚动维护冗余），端到端投递 P99 ~11 ms' : '3 nodes carry full load (4 recommended for rolling upgrades), ~11 ms RECV P99'}</li>
           <li>✓ {zh ? '参考云账单：约 ¥4,900 / 月（$680 / mo，直省一半以上机器与运维人力）' : 'Typical cloud bill: ~$680 / mo (¥4,900 / mo — >55% lower TCO)'}</li>
         </ul>
       </div>
