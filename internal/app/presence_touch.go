@@ -361,6 +361,7 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 	}
 	started := time.Now()
 	observation := presenceTouchFlushObservation{Result: presenceTouchResultSuccess}
+	hadFailures := false
 	var requeue []online.OwnerRoute
 	defer func() {
 		if len(requeue) > 0 && w.opts.Local != nil {
@@ -371,7 +372,7 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 		observation.BudgetReached = observation.Drained == w.opts.MaxRoutesPerFlush
 		if ctx.Err() != nil {
 			observation.Result = presenceTouchResultCanceled
-		} else if observation.Requeued > 0 {
+		} else if observation.Requeued > 0 || hadFailures {
 			observation.Result = presenceTouchResultPartial
 		}
 		if w.opts.Observer != nil {
@@ -546,6 +547,7 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 		observation.Resolved += resolvedRoutes
 		observation.TargetGroups += len(groups)
 		if failedUIDCount > 0 {
+			hadFailures = true
 			w.logger().Warn("presence touch route target resolve failed",
 				wklog.Event("internal.app.presence_touch_resolve_failed"),
 				wklog.String("errorClass", resolveErrorClass),
@@ -563,7 +565,11 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 				return
 			}
 			if err := w.opts.Authority.TouchRoutesTo(ctx, group.target, group.routes); err != nil {
-				requeue = append(requeue, group.ownerRoutes...)
+				hadFailures = true
+				requeueGroup := shouldRequeuePresenceTouchError(err)
+				if requeueGroup {
+					requeue = append(requeue, group.ownerRoutes...)
+				}
 				w.logger().Warn("presence touch flush failed",
 					wklog.Event("internal.app.presence_touch_failed"),
 					wklog.Int("hashSlot", int(group.target.HashSlot)),
@@ -572,6 +578,7 @@ func (w *presenceTouchWorker) flushOnce(ctx context.Context, now time.Time) {
 					wklog.Uint64("routeRevision", group.target.RouteRevision),
 					wklog.Uint64("authorityEpoch", group.target.AuthorityEpoch),
 					wklog.Int("routes", len(group.routes)),
+					wklog.Bool("requeued", requeueGroup),
 					wklog.Error(err),
 				)
 			} else {
@@ -640,6 +647,20 @@ func mergePresenceTouchResolveErrorClass(current, next string) string {
 		return next
 	}
 	return "mixed"
+}
+
+// shouldRequeuePresenceTouchError distinguishes transient routing/transport
+// failures from terminal generation or owner-vector mismatches. Requeueing a
+// closed/superseded generation or mismatched route spins the dirty queue on
+// every flush tick; online.Registry retains LastActivityUnix for the next
+// generation rebuild or client heartbeat.
+func shouldRequeuePresenceTouchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return !errors.Is(err, authoritypresence.ErrStaleGeneration) &&
+		!errors.Is(err, authoritypresence.ErrSlotIncomplete) &&
+		!errors.Is(err, authoritypresence.ErrStaleRoute)
 }
 
 func routeFromOwnerRoute(conn online.OwnerRoute) presence.Route {

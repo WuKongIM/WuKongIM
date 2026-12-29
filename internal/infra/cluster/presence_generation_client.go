@@ -143,20 +143,27 @@ func (c *PresenceAuthorityClient) touchGeneration(ctx context.Context, target pr
 	}
 	return c.remote.TouchPresenceGeneration(ctx, claim, routes)
 }
+func (c *PresenceAuthorityClient) unregisterGenerationAtTarget(ctx context.Context, target presence.RouteTarget, identity presence.RouteIdentity, seq uint64) error {
+	claim, err := c.observedGeneration(target)
+	if err != nil {
+		return err
+	}
+	if target.LeaderNodeID == c.node.NodeID() {
+		if c.localGeneration == nil {
+			return authority.ErrSlotIncomplete
+		}
+		return c.localGeneration.UnregisterRoute(ctx, claim, identity, seq)
+	}
+	return c.remote.UnregisterPresenceGeneration(ctx, claim, identity, seq)
+}
 func (c *PresenceAuthorityClient) unregisterGeneration(ctx context.Context, identity presence.RouteIdentity, seq uint64) error {
-	return c.withFreshTarget(ctx, identity.UID, func(target presence.RouteTarget) error {
-		claim, err := c.observedGeneration(target)
-		if err != nil {
-			return err
-		}
-		if target.LeaderNodeID == c.node.NodeID() {
-			if c.localGeneration == nil {
-				return authority.ErrSlotIncomplete
-			}
-			return c.localGeneration.UnregisterRoute(ctx, claim, identity, seq)
-		}
-		return c.remote.UnregisterPresenceGeneration(ctx, claim, identity, seq)
+	return c.unregisterGenerationWithAttempts(ctx, identity, seq, defaultPresenceRouteRetryAttempts)
+}
+func (c *PresenceAuthorityClient) unregisterGenerationWithAttempts(ctx context.Context, identity presence.RouteIdentity, seq uint64, maxAttempts int) error {
+	_, err := c.withFreshTargetSourceAttempts(ctx, identity.UID, maxAttempts, func(target presence.RouteTarget) error {
+		return c.unregisterGenerationAtTarget(ctx, target, identity, seq)
 	})
+	return err
 }
 func isGenerationRetryable(err error) bool {
 	return errors.Is(err, authority.ErrStaleGeneration) || errors.Is(err, authority.ErrSlotIncomplete)

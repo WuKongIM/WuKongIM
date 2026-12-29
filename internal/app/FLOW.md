@@ -115,7 +115,7 @@ Stop or startup rollback
   failure releases constructor-owned pools, sinks, and audit resources.
 - Full Presence shares the Node capability boot, monotonic sequence and receipts.
   Bound RPCs precede finite local-authority preparation; partial coverage is not a global readiness gate. Stop/rollback joins caller and slot
-  ownership before cluster close; reopening atomically replaces stable forwarding.
+  ownership before cluster close; reopening atomically replaces stable forwarding. `presenceTouchWorker` requeues transient routing/transport touch failures, but drops terminal `ErrStaleGeneration`/`ErrSlotIncomplete`/`ErrStaleRoute` batches (preserving `LastActivityUnix` in `online.Registry` for generation rebuilds) so closed or superseded slot generations cannot trap periodic flushes in a requeue storm.
 - Gateway admission opens only after cluster write routing and required runtime
   readiness, and `/readyz` reports not ready while a configured gateway is
   starting or shutting down without blocking on `lifecycleMu`. Joining nodes

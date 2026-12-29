@@ -47,6 +47,7 @@ management, plugins, diagnostics, and bounded operations observations.
    Register/Commit retain their actual authority receipt and pending claim;
    pending client tokens include G so an identical-fence rebuild cannot alias.
    Touch/close use the local applied claim, adding no per-flush Controller RPC.
+   `EnqueueUnregister` executes a single zero-sleep in-memory unregister inline when the resolved target leader is local, and hands off remote leaders or retryable handoffs non-blockingly to a bounded 65,536-entry queue drained by up to 32 self-expiring `presence/unregister` workers (3 bounded attempts, 1 s per-item timeout, canceled and joined on `Close`), preventing mass disconnects from stalling gateway actor shards or shutdown.
    Original caller/result credits remain owned through real I/O and publication.
    Legacy UID reconstruction retains its two-second chain/one-second-per-owner,
    exact fences, original-call caps and explicit-unsupported compatibility.
