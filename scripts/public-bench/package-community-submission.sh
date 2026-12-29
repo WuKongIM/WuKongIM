@@ -40,13 +40,13 @@ if [[ -d "$BUNDLE_DIR/bench-results" ]]; then
     [[ -d "$sub" ]] || continue
     name="$(basename "$sub")"
     mkdir -p "$PKG_ROOT/bench-results/$name"
-    for f in summary.json report.json message_event_report.json agent_group_report.json login_storm_report.json; do
+    for f in summary.json report.json message_event_report.json agent_group_report.json login_storm_report.json conn_ladder_report.json; do
       [[ -f "$sub/$f" ]] && cp "$sub/$f" "$PKG_ROOT/bench-results/$name/$f"
     done
-    for child in conv50 conv200 medium pressure baseline g50 g500 g100k backup webhook compaction; do
+    for child in conv50 conv200 medium pressure baseline g50 g500 g100k backup webhook compaction tcp-30000 tcp-100000 tcp-150000 tcp-300000 tcp-500000 tcp-1000000 ws-150000 ws-300000; do
       if [[ -d "$sub/$child" ]]; then
         mkdir -p "$PKG_ROOT/bench-results/$name/$child"
-        for f in summary.json report.json message_event_report.json login_storm_report.json responder-stats.json; do
+        for f in summary.json report.json message_event_report.json login_storm_report.json responder-stats.json conn_ladder_report.json; do
           [[ -f "$sub/$child/$f" ]] && cp "$sub/$child/$f" "$PKG_ROOT/bench-results/$name/$child/$f"
         done
       fi

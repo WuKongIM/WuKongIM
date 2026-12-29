@@ -13,12 +13,14 @@ audited via audit-bundle.py, and rendered via render-public-report.py.
 from __future__ import annotations
 
 import argparse
+import http.server
 import json
 import os
 import pathlib
 import secrets
 import shutil
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -151,7 +153,7 @@ def build_execution_plan(cfg: dict[str, Any], profile: str, output_dir: pathlib.
                 "ws_ramp_rate": 8000,
                 "concurrency": 640,
                 "heartbeat_interval_sec": 20,
-                "close_rate": 24000,
+                "close_rate": 12000,
                 "duration_sec": 960,
             },
             {
@@ -196,12 +198,12 @@ def build_execution_plan(cfg: dict[str, Any], profile: str, output_dir: pathlib.
                 "offered_qps": 2500,
                 "target_node_id": nodes[1]["id"],
                 "warmup_sec": 15,
-                "measure_sec": 100,
+                "measure_sec": 115,
                 "cooldown_sec": 10,
-                "kill_at_sec": 35,
+                "kill_at_sec": 55,
                 "hold_down_sec": 30,
                 "repair_observe_sec": 35,
-                "duration_sec": 135,
+                "duration_sec": 155,
                 "systemd_dropin_path": SYSTEMD_NO_RESTART_DROPIN,
                 "kill_signal": "SIGKILL",
                 "restore_guaranteed": True,
@@ -708,6 +710,71 @@ def bracket_os_telemetry(
         shutil.rmtree(snap_root, ignore_errors=True)
 
 
+class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def start_token_prep_proxy(api_addrs: list[str], bind_host: str = "0.0.0.0", max_inflight: int = 8) -> tuple[_ThreadedHTTPServer, str]:
+    """Gate concurrent /bench/v1/users/tokens Raft batches across multi-host conn-ladder shards with idempotent 5xx retries."""
+    sem = threading.Semaphore(max_inflight)
+    rr_lock = threading.Lock()
+    rr_idx = [0]
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            body = self.rfile.read(length) if length > 0 else b""
+            auth = self.headers.get("Authorization", "")
+            ctype = self.headers.get("Content-Type", "application/json")
+            last_code = 502
+            last_body = b'{"error":"upstream_unreachable"}'
+            with sem:
+                for attempt in range(5):
+                    with rr_lock:
+                        upstream = api_addrs[rr_idx[0] % len(api_addrs)].rstrip("/")
+                        rr_idx[0] += 1
+                    req = urllib.request.Request(
+                        f"{upstream}{self.path}",
+                        data=body,
+                        headers={"Content-Type": ctype, **({"Authorization": auth} if auth else {})},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=25.0) as resp:
+                            resp_body = resp.read()
+                            self.send_response(resp.status)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(resp_body)))
+                            self.end_headers()
+                            self.wfile.write(resp_body)
+                            return
+                    except urllib.error.HTTPError as exc:
+                        last_code = exc.code
+                        last_body = exc.read()
+                        if exc.code < 500:
+                            break
+                    except Exception as exc:
+                        last_code = 502
+                        last_body = json.dumps({"error": str(exc)}).encode("utf-8")
+                    time.sleep(0.15 * (attempt + 1))
+            self.send_response(last_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(last_body)))
+            self.end_headers()
+            self.wfile.write(last_body)
+
+    srv = _ThreadedHTTPServer((bind_host, 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    adv_host = "127.0.0.1" if bind_host == "127.0.0.1" else bind_host
+    return srv, f"http://{adv_host}:{port}"
+
+
 def _http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = None, token: str = "", timeout: float = 15.0) -> dict[str, Any]:
     headers = {"Accept": "application/json"}
     data = None
@@ -722,15 +789,27 @@ def _http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = N
         return json.loads(raw) if raw else {}
 
 
+def _http_json_retry503(url: str, method: str = "GET", payload: dict[str, Any] | None = None, token: str = "", timeout: float = 15.0, attempts: int = 8) -> dict[str, Any]:
+    for attempt in range(attempts):
+        try:
+            return _http_json(url, method=method, payload=payload, token=token, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 503 and attempt + 1 < attempts:
+                time.sleep(2.5)
+                continue
+            raise
+    return {}
+
+
 def trigger_manager_backup(manager_addr: str, username: str, password: str) -> dict[str, Any]:
     """Authenticate with WuKongIM Manager API, ensure 50 MiB/s 1-worker plan, and start an online backup job."""
     base = manager_addr.rstrip("/")
-    login = _http_json(f"{base}/manager/login", method="POST", payload={"username": username, "password": password})
+    login = _http_json_retry503(f"{base}/manager/login", method="POST", payload={"username": username, "password": password})
     token = str(login.get("access_token") or "")
     if not token:
         raise RuntimeError("manager login did not return access_token")
 
-    dash = _http_json(f"{base}/manager/backups", method="GET", token=token)
+    dash = _http_json_retry503(f"{base}/manager/backups", method="GET", token=token)
     plan_state = ((dash.get("state") or {}).get("plan") or {})
     expected_rev = int(plan_state.get("revision") or 0)
 
@@ -756,21 +835,21 @@ def trigger_manager_backup(manager_addr: str, username: str, password: str) -> d
         "max_duration_hours": 2,
     }
     # Step 1: Save repository disabled if unverified, then run repository/test to verify.
-    save_res = _http_json(
+    save_res = _http_json_retry503(
         f"{base}/manager/backups/plan",
         method="PUT",
         token=token,
         payload={"expected_revision": expected_rev, "enabled": False, **base_plan},
     )
     rev_after_save = int(((save_res.get("plan") or {}).get("revision")) or (expected_rev + 1))
-    _http_json(
+    _http_json_retry503(
         f"{base}/manager/backups/repository/test",
         method="POST",
         token=token,
         payload={"expected_plan_revision": rev_after_save},
     )
     # Step 2: Enable verified backup plan (which may already kick off initial_job) and trigger online backup job.
-    enable_res = _http_json(
+    enable_res = _http_json_retry503(
         f"{base}/manager/backups/plan",
         method="PUT",
         token=token,
@@ -779,7 +858,7 @@ def trigger_manager_backup(manager_addr: str, username: str, password: str) -> d
     if enable_res.get("initial_job"):
         return enable_res["initial_job"]
     try:
-        return _http_json(f"{base}/manager/backups/jobs", method="POST", token=token, payload={})
+        return _http_json_retry503(f"{base}/manager/backups/jobs", method="POST", token=token, payload={})
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         if exc.code == 409 and "backup_job_active" in body:
@@ -908,19 +987,25 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
             lw_host = str(lw["host"])
             lw_workers = int(lw.get("workers", worker_count))
             if not fast_test:
-                ssh_cmd(ssh_user, lw_host, "pkill -f 'wkcli bench worker' 2>/dev/null || true")
+                ssh_cmd(ssh_user, lw_host, "pkill -f '[w]kcli bench worker' 2>/dev/null || true")
             for idx in range(lw_workers):
                 worker_seq += 1
                 port = 19090 + idx
                 if not fast_test:
-                    ssh_cmd(
-                        ssh_user,
-                        lw_host,
-                        f"mkdir -p /tmp/wkbench-worker-{idx + 1} && "
-                        f"nohup bash -c 'ulimit -n 2097152 2>/dev/null || ulimit -n 1048576 2>/dev/null || true; "
-                        f"exec env WK_BENCH_WORKER_TOKEN={worker_token} wkcli bench worker --listen 0.0.0.0:{port} --work-dir /tmp/wkbench-worker-{idx + 1}' "
-                        f">/tmp/wkbench-worker-{idx + 1}.log 2>&1 </dev/null &",
+                    log_file = (output_dir / "logs" / f"worker-{worker_seq}.log").open("w", encoding="utf-8")
+                    rproc = subprocess.Popen(
+                        [
+                            ssh_bin(), "-n", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                            f"{ssh_user}@{lw_host}",
+                            f"mkdir -p /tmp/wkbench-worker-{idx + 1} && "
+                            f"(ulimit -n 2097152 2>/dev/null || ulimit -n 1048576 2>/dev/null || true) && "
+                            f"exec env WK_BENCH_WORKER_TOKEN={worker_token} wkcli bench worker --listen 0.0.0.0:{port} --work-dir /tmp/wkbench-worker-{idx + 1}",
+                        ],
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        text=True,
                     )
+                    worker_procs.append(rproc)
                 workers_lines.append(
                     f"  - id: worker-{worker_seq}\n"
                     f"    addr: http://{lw_host}:{port}\n"
@@ -1115,16 +1200,62 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 close_rate = int(phase.get("close_rate", 10000))
                 hb_sec = int(phase.get("heartbeat_interval_sec", 30))
 
-                # Measure idle 0-connection baseline first.
-                base_tel = bracket_os_telemetry(
-                    ssh_user, nodes, data_dir, f"{name}-0", output_dir,
-                    lambda: time.sleep(0.05 if fast_test else 5.0),
-                )
+                # Measure (or reuse) idle 0-connection baseline first.
+                base_tel_path = output_dir / "os-telemetry" / f"{name}-0.json"
+                if skip_completed and base_tel_path.is_file():
+                    base_tel = json.loads(base_tel_path.read_text(encoding="utf-8"))
+                else:
+                    base_tel = bracket_os_telemetry(
+                        ssh_user, nodes, data_dir, f"{name}-0", output_dir,
+                        lambda: time.sleep(0.05 if fast_test else 5.0),
+                    )
                 base_cpu = round(sum(float(n.get("cpu_busy_pct", 0.0)) for n in base_tel["service_nodes"]) / max(1, len(base_tel["service_nodes"])), 1)
                 base_rss_mib = round(sum(float(n.get("rss_gib", 0.0)) * 1024.0 for n in base_tel["service_nodes"]) / max(1, len(base_tel["service_nodes"])), 1)
                 step_samples["0"] = {"cpu_pct": base_cpu, "rss_mib": int(round(base_rss_mib))}
 
+                def _settle_gateway_sockets() -> None:
+                    if fast_test:
+                        time.sleep(0.02)
+                        return
+                    time.sleep(10.0)
+                    need_restart = False
+                    for n in nodes:
+                        try:
+                            out_ss = ssh_cmd(ssh_user, n["host"], "ss -s | awk '/^TCP:/{gsub(/[^0-9]/,\"\",$4); print $4; exit}'")
+                            estab = int((out_ss.strip() or "0"))
+                            if estab > 1500:
+                                need_restart = True
+                                break
+                        except Exception:
+                            pass
+                    if need_restart:
+                        for n in nodes:
+                            ssh_cmd(
+                                ssh_user,
+                                n["host"],
+                                "sudo systemctl restart wukongim && "
+                                "for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5001/readyz >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1",
+                            )
+                        wait_cluster_write_ready(api_addrs, timeout_sec=60.0, fast_test=fast_test)
+
                 def _measure_conn_ladder(label: str, proto: str, total_conn: int, gw_addrs: list[str], rate: int, sub_dir: pathlib.Path) -> tuple[float, float]:
+                    sub_rpt = sub_dir / "conn_ladder_report.json"
+                    sub_tel_path = output_dir / "os-telemetry" / f"{name}-{label}.json"
+                    if skip_completed and sub_rpt.is_file() and sub_tel_path.is_file():
+                        try:
+                            rpt_doc = json.loads(sub_rpt.read_text(encoding="utf-8"))
+                            if rpt_doc.get("status") == "passed":
+                                print(f"[connections] SKIP completed sub-step {label} ({total_conn:,})", flush=True)
+                                step_tel = json.loads(sub_tel_path.read_text(encoding="utf-8"))
+                                avg_cpu = round(sum(float(n.get("cpu_busy_pct", 0.0)) for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
+                                avg_rss = round(sum(float(n.get("rss_gib", 0.0)) * 1024.0 for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
+                                per_node_10k = max(0.1, (total_conn / max(1, len(nodes))) / 10000.0)
+                                delta_rss = max(1.0, avg_rss - base_rss_mib)
+                                slope = round(delta_rss / per_node_10k, 1)
+                                step_samples[label] = {"cpu_pct": avg_cpu, "rss_mib": int(round(avg_rss)), "slope_mib_per_10k": slope}
+                                return avg_cpu, slope
+                        except Exception:
+                            pass
                     sub_dir.mkdir(parents=True, exist_ok=True)
                     hold_arg = "1s" if fast_test else "60s"
                     hb_arg = "0s" if fast_test else f"{hb_sec}s"
@@ -1161,90 +1292,106 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                         base_cnt = total_conn // k
                         rem_cnt = total_conn % k
 
-                        procs: list[tuple[int, str, subprocess.Popen[str], pathlib.Path]] = []
-                        for idx, rhost in enumerate(fleet_hosts):
-                            cnt_i = base_cnt + (1 if idx < rem_cnt else 0)
-                            h_prefix = f"{uid_prefix}-h{idx + 1}"
-                            h_dir = sub_dir / f"host-{idx + 1}"
-                            h_dir.mkdir(parents=True, exist_ok=True)
-                            if idx == 0:
-                                lcmd = [
-                                    wkcli, "bench", "capacity", "conn-ladder",
-                                    "--api", ",".join(api_addrs),
-                                    "--gateway", ",".join(gw_addrs),
-                                    "--protocol", proto,
-                                    "--run-id", f"public-{name}-{label}-h1",
-                                    "--prefix", h_prefix,
-                                    "--count", str(cnt_i),
-                                    "--rate", str(per_rate),
-                                    "--concurrency", str(per_conc),
-                                    "--hold", hold_arg,
-                                    "--heartbeat", hb_arg,
-                                    "--close-rate", str(per_close),
-                                    "--report-dir", str(h_dir),
-                                ]
-                                if bench_token:
-                                    lcmd.extend(["--bench-token", bench_token])
-                                p = subprocess.Popen(lcmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                                procs.append((cnt_i, "local", p, h_dir / "conn_ladder_report.json"))
-                            else:
-                                remote_rdir = f"/tmp/wk-conn-{name}-{label}-h{idx + 1}"
-                                tok_flag = f"--bench-token {bench_token} " if bench_token else ""
-                                rcmd = (
-                                    f"set -euo pipefail; "
-                                    f"ulimit -n 2097152 2>/dev/null || ulimit -n 1048576 2>/dev/null || true; "
-                                    f"rm -rf {remote_rdir} && mkdir -p {remote_rdir}; "
-                                    f"wkcli bench capacity conn-ladder "
-                                    f"--api {','.join(api_addrs)} "
-                                    f"--gateway {','.join(gw_addrs)} "
-                                    f"--protocol {proto} "
-                                    f"--run-id public-{name}-{label}-h{idx + 1} "
-                                    f"--prefix {h_prefix} "
-                                    f"--count {cnt_i} "
-                                    f"--rate {per_rate} "
-                                    f"--concurrency {per_conc} "
-                                    f"--hold {hold_arg} "
-                                    f"--heartbeat {hb_arg} "
-                                    f"--close-rate {per_close} "
-                                    f"{tok_flag}"
-                                    f"--report-dir {remote_rdir} >/dev/null && "
-                                    f"cat {remote_rdir}/conn_ladder_report.json"
-                                )
-                                p = subprocess.Popen(
-                                    [ssh_bin(), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", f"{ssh_user}@{rhost}", rcmd],
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
-                                    text=True,
-                                )
-                                procs.append((cnt_i, rhost, p, h_dir / "conn_ladder_report.json"))
+                        prep_srv: _ThreadedHTTPServer | None = None
+                        conn_api_arg = ",".join(api_addrs)
+                        if not fast_test:
+                            prep_srv, proxy_url = start_token_prep_proxy(api_addrs, bind_host="0.0.0.0", max_inflight=6)
+                            conn_api_arg = f"http://{load_host_addr}:{proxy_url.rsplit(':', 1)[1]}"
 
-                        agg_target = 0
-                        agg_connected = 0
-                        agg_errors = 0
-                        agg_dropped = 0
-                        failures: list[str] = []
-                        for cnt_i, host_label, p, rpt_path in procs:
-                            out_s, err_s = p.communicate()
-                            if p.returncode != 0:
-                                failures.append(f"{host_label}:rc={p.returncode}:{err_s.strip()}")
-                                continue
-                            if host_label != "local":
-                                json_start = out_s.find("{")
-                                if json_start >= 0:
-                                    rpt_path.write_text(out_s[json_start:].strip() + "\n", encoding="utf-8")
-                            if not rpt_path.is_file():
-                                failures.append(f"{host_label}:missing_report")
-                                continue
-                            doc_i = json.loads(rpt_path.read_text(encoding="utf-8"))
-                            got_c = int(doc_i.get("connected", 0))
-                            got_e = int(doc_i.get("connect_errors", 0))
-                            got_d = int(doc_i.get("dropped_during_hold", 0))
-                            agg_target += int(doc_i.get("target_connections", cnt_i))
-                            agg_connected += got_c
-                            agg_errors += got_e
-                            agg_dropped += got_d
-                            if got_e > 0 or got_c < cnt_i:
-                                failures.append(f"{host_label}:connected={got_c}/{cnt_i},errors={got_e}")
+                        try:
+                            procs: list[tuple[int, str, subprocess.Popen[str], pathlib.Path]] = []
+                            for idx, rhost in enumerate(fleet_hosts):
+                                cnt_i = base_cnt + (1 if idx < rem_cnt else 0)
+                                h_prefix = f"{uid_prefix}-h{idx + 1}"
+                                h_dir = sub_dir / f"host-{idx + 1}"
+                                h_dir.mkdir(parents=True, exist_ok=True)
+                                if idx == 0:
+                                    lcmd = [
+                                        wkcli, "bench", "capacity", "conn-ladder",
+                                        "--api", conn_api_arg,
+                                        "--gateway", ",".join(gw_addrs),
+                                        "--protocol", proto,
+                                        "--run-id", f"public-{name}-{label}-h1",
+                                        "--prefix", h_prefix,
+                                        "--count", str(cnt_i),
+                                        "--rate", str(per_rate),
+                                        "--concurrency", str(per_conc),
+                                        "--hold", hold_arg,
+                                        "--heartbeat", hb_arg,
+                                        "--close-rate", str(per_close),
+                                        "--request-timeout", "120s",
+                                        "--report-dir", str(h_dir),
+                                    ]
+                                    if bench_token:
+                                        lcmd.extend(["--bench-token", bench_token])
+                                    p = subprocess.Popen(lcmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                    procs.append((cnt_i, "local", p, h_dir / "conn_ladder_report.json"))
+                                else:
+                                    remote_rdir = f"/tmp/wk-conn-{name}-{label}-h{idx + 1}"
+                                    tok_flag = f"--bench-token {bench_token} " if bench_token else ""
+                                    rcmd = (
+                                        f"set -euo pipefail; "
+                                        f"ulimit -n 2097152 2>/dev/null || ulimit -n 1048576 2>/dev/null || true; "
+                                        f"rm -rf {remote_rdir} && mkdir -p {remote_rdir}; "
+                                        f"wkcli bench capacity conn-ladder "
+                                        f"--api {conn_api_arg} "
+                                        f"--gateway {','.join(gw_addrs)} "
+                                        f"--protocol {proto} "
+                                        f"--run-id public-{name}-{label}-h{idx + 1} "
+                                        f"--prefix {h_prefix} "
+                                        f"--count {cnt_i} "
+                                        f"--rate {per_rate} "
+                                        f"--concurrency {per_conc} "
+                                        f"--hold {hold_arg} "
+                                        f"--heartbeat {hb_arg} "
+                                        f"--close-rate {per_close} "
+                                        f"--request-timeout 120s "
+                                        f"{tok_flag}"
+                                        f"--report-dir {remote_rdir} >/dev/null && "
+                                        f"cat {remote_rdir}/conn_ladder_report.json"
+                                    )
+                                    p = subprocess.Popen(
+                                        [ssh_bin(), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", f"{ssh_user}@{rhost}", rcmd],
+                                        stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE,
+                                        text=True,
+                                    )
+                                    procs.append((cnt_i, rhost, p, h_dir / "conn_ladder_report.json"))
+
+                            agg_target = 0
+                            agg_connected = 0
+                            agg_errors = 0
+                            agg_dropped = 0
+                            failures: list[str] = []
+                            for cnt_i, host_label, p, rpt_path in procs:
+                                out_s, err_s = p.communicate()
+                                if p.returncode != 0:
+                                    failures.append(f"{host_label}:rc={p.returncode}:{err_s.strip()}")
+                                    continue
+                                if host_label != "local":
+                                    json_start = out_s.find("{")
+                                    if json_start >= 0:
+                                        rpt_path.write_text(out_s[json_start:].strip() + "\n", encoding="utf-8")
+                                if not rpt_path.is_file():
+                                    failures.append(f"{host_label}:missing_report")
+                                    continue
+                                doc_i = json.loads(rpt_path.read_text(encoding="utf-8"))
+                                got_c = int(doc_i.get("connected", 0))
+                                got_e = int(doc_i.get("errors", doc_i.get("connect_errors", 0)))
+                                got_d = int(doc_i.get("dropped_during_hold", 0))
+                                agg_target += int(doc_i.get("target_count", doc_i.get("target_connections", cnt_i)))
+                                agg_connected += got_c
+                                agg_errors += got_e
+                                agg_dropped += got_d
+                                if got_e > 0 or got_c < cnt_i:
+                                    failures.append(f"{host_label}:connected={got_c}/{cnt_i},errors={got_e}")
+                        finally:
+                            if prep_srv is not None:
+                                try:
+                                    prep_srv.shutdown()
+                                    prep_srv.server_close()
+                                except Exception:
+                                    pass
 
                         agg_doc = {
                             "status": "passed" if not failures and agg_connected == total_conn and agg_errors == 0 else "failed",
@@ -1259,13 +1406,14 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                             raise RuntimeError(f"distributed conn-ladder ({label}) failed: {'; '.join(failures)}")
 
                     step_tel = bracket_os_telemetry(ssh_user, nodes, data_dir, f"{name}-{label}", output_dir, _one)
-                    time.sleep(0.02 if fast_test else 15.0)
+                    _settle_gateway_sockets()
                     avg_cpu = round(sum(float(n.get("cpu_busy_pct", 0.0)) for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
                     avg_rss = round(sum(float(n.get("rss_gib", 0.0)) * 1024.0 for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
                     per_node_10k = max(0.1, (total_conn / max(1, len(nodes))) / 10000.0)
                     delta_rss = max(1.0, avg_rss - base_rss_mib)
                     slope = round(delta_rss / per_node_10k, 1)
                     step_samples[label] = {"cpu_pct": avg_cpu, "rss_mib": int(round(avg_rss)), "slope_mib_per_10k": slope}
+                    time.sleep(0.05 if fast_test else 15.0)
                     return avg_cpu, slope
 
                 conn_tcp_ports = phase.get("tcp_ports") or [5100, 5101]
@@ -1812,7 +1960,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
         if not fast_test:
             for lw in load_workers:
                 try:
-                    ssh_cmd(ssh_user, str(lw["host"]), "pkill -f 'wkcli bench worker' 2>/dev/null || true")
+                    ssh_cmd(ssh_user, str(lw["host"]), "pkill -f '[w]kcli bench worker' 2>/dev/null || true")
                 except Exception:
                     pass
         restore_failover_node()

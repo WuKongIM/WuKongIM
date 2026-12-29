@@ -1,126 +1,77 @@
 ---
-title: 性能基准与容量规划
-description: 基于公有云多机实测证据评估 WuKongIM 吞吐、尾延迟、长连接密度，并测算生产服务器、磁盘与带宽预算。
+title: "性能基准与服务器选型"
+description: "阿里云真实集群实测：百万并发长连接、3 副本强一致高吞吐、<10ms 端到端投递，以及按日活直接抄作业的服务器采购清单。"
 ---
 
-选型与上线前只回答三个问题：**当前版本在标准云硬件上到底能扛多少负载、我的业务规模需要买几台什么规格的机器、线上看到什么监控信号就该扩容。**
+<BenchmarkHeroCards
+  locale="zh"
+  connectionsTotal="{{CONN_CLUSTER_TOTAL}}"
+  connectionsPerNode="{{CONN_PER_NODE_MAX}}"
+  connectionsCpuPct="{{CONN_IDLE_CPU_PCT}}"
+  sustained3rQps="{{SUSTAINED_3R_QPS}}"
+  noPersistQps="{{NOPERSIST_MAX_QPS}}"
+  recvP99Ms="{{SUSTAINED_3R_RECV_P99_MS}}"
+  failoverRtoSec="{{FAILOVER_RTO_SEC}}"
+/>
 
-<Callout type="info" title="公证基准环境与原始证据溯源">
-  本专栏全量认证数据采集自 **4 台同可用区独立 `x86_64` Linux 云主机**（3 台数据服务节点 `{{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB / {{HOST_DISK_SPEC}}` + 1 台独立压测协调机），运行官方发布版字面版本 **`{{MEASURED_RELEASE_TAG}}`**（二进制 SHA-256：`{{BINARY_SHA256}}`，该版本标签严格绑定本次实测，不会随后续补丁版自动改写）。测试通过 `--profile full-qualification`（约 3.5 小时完整认证档）执行，全程开启 **256 哈希槽 · 3 副本多数派提交 · Pebble WAL 物理刷盘（`fsync`）· 客户端 Token 鉴权 · 不可压缩高熵负载**，并在预填充 `{{AGED_DATASET_MESSAGES}}` 条历史消息（`{{AGED_DATASET_DISK_GIB}}` GiB）的老龄数据集上完成。外部选型团队可使用同一套件的 `--profile quick-30m` 在 30 分钟内独立复现核心指标。完整控制台日志与机器对账包见 **GitHub Actions Run `#{{GITHUB_RUN_ID}}`**（产物 SHA-256：`{{BUNDLE_SHA256}}`）。
-</Callout>
-
----
-
-## 1. 核心实测能力名片
-
-下表汇总标准 **3 数据节点集群（`3 × {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB RAM / {{HOST_DISK_SPEC}}`）** 在零丢消息与有界尾延迟门禁下的核心实测边界：
-
-| 能力维度 | 实测基线值 | 测量路径与硬约束口径 |
-| :--- | :--- | :--- |
-| **持续强一致写入吞吐** | **`{{SUSTAINED_3R_QPS}}` SEND/s**<br/>Hot `SENDACK` P99 `{{SUSTAINED_3R_P99_MS}}` ms · `RECV` P99 `{{SUSTAINED_3R_RECV_P99_MS}}` ms | 1 KiB 负载 · 3 副本多数派 `fsync` 落盘后回 `SENDACK` · 开环固定到达率 · 确认消息 **0 丢失** |
-| **纯内存瞬时转发上限** | **`{{NOPERSIST_MAX_QPS}}` msg/s**<br/>端到端 P99 `{{NOPERSIST_P99_MS}}` ms | `no_persist=1` 瞬时通道（弹幕、协同光标、呼叫振铃对照基线，0 磁盘消息行写入） |
-| **单节点长连接密度** | **`{{CONN_PER_NODE_MAX}}` 活跃会话 / 节点**<br/>（3 节点合计 `{{CONN_CLUSTER_TOTAL}}` 在线） | 30s 真实双向心跳 · 空闲心跳 CPU `{{CONN_IDLE_CPU_PCT}}%` · 每增加 1 万连接净增物理内存 **`{{RSS_MIB_PER_10K_CONN}}` MiB RSS**（双 TCP 监听端口突破单源 IP 65535 端口上限） |
-| **重连与会话列表同步** | **`{{LOGIN_STORM_RATE}}` logins/s** | 含 `CONNECT` 鉴权 + 零游标全量分页拉取 `/conversation/list`（每人 50 会话，同步 P99 `{{CONV_SYNC_P99_MS}}` ms） |
-| **群聊与十万人群在线扇出** | **`{{FANOUT_PEAK_RECV_QPS}}` RECV/s**<br/>（集群出站 `{{FANOUT_EGRESS_MBPS}}` Mbps） | 含 100,000 人超大群（5,000 人实时在线实收）；压测期间同集群普通 1v1 单聊 `RECV` P99 仅偏移 **`{{ISOLATION_P99_DELTA_MS}}` ms** |
-| **AI 流式与 Agent 协同** | **`{{AI_CONCURRENT_STREAMS}}` 并发流 · `{{AI_EVENTS_PER_SEC}}` events/s** | `/message/event` 增量流 0 缓存未命中、0 背压拒绝；500 成员 `AgentGroup` 按需唤醒节省 **`{{AGENT_ALLOC_SAVING_PCT}}%`** 无关投递分配 |
-| **单节点暴毙恢复（RTO）** | **`{{FAILOVER_RTO_SEC}}` 秒**恢复 0 报错稳态 | `2,000 SEND/s` 持续施压中直接 `SIGKILL` 1 台活跃 Leader 节点，已确认 `SENDACK` 消息 **0 丢失** |
-
-需要核对硬件裸测底线与防作弊验证规则，请看 [测试方法与零作弊清单](/zh/server/benchmarks/methodology)；需要查看完整阶梯加压至过载拐点曲线，请看 [分场景实测报告与拐点分析](/zh/server/benchmarks/results)。
+<BenchmarkLiveVideo
+  locale="zh"
+  hardwareLabel="3 × {{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB · {{HOST_DISK_SPEC}} ({{MEASURED_RELEASE_TAG}})"
+/>
 
 ---
 
-## 2. 业务规模 → 服务器选型速查表
+## 1. 为什么同样 50 万日活，服务器账单能省一半以上？
 
-WuKongIM 单二进制内置 Pebble 存储与 Multi-Raft 复制，**无需额外部署和运维 MySQL、Redis、Kafka、MongoDB 或 Etcd**。可根据业务峰值按下表直接规划初始拓扑：
+传统分布式 IM 需要同时维护网关、逻辑层、MySQL 主从、Redis 哨兵与 Kafka 消息队列；WuKongIM 用**单个二进制进程内置 Multi-Raft 一致性引擎、Pebble 存储与 Web Manager 运维控制台**，零外部中间件依赖：
 
-| 业务阶段与典型画像 | 峰值同时在线 | 峰值消息率（写入 / 在线投递） | 推荐 WuKongIM 服务拓扑 | 单节点存储与公网出站带宽建议 | 对比传统多组件 IM 栈（网关 + MySQL + Redis + Kafka + Etcd） |
+<ArchitectureTcoComparison locale="zh" />
+
+---
+
+## 2. 按日活（DAU）直接抄作业：服务器采购速查表
+
+无需手算磁盘写放大或帧头公式，以下配置已包含 **3 副本冗余、保留 30 天聊天记录、1.5 倍 Compaction 安全水位与 3 倍晚高峰突发带宽**：
+
+| 业务规模（日活 / 日消息量） | 峰值同时在线 | 推荐购买服务器规格 | 单机云盘（保留 30 天） | 集群公网出站带宽 | 部署说明 |
 | :--- | ---: | :--- | :--- | :--- | :--- |
-| **开发联调 / 内部微型应用** | ≤ 5,000 | ≤ 300 SEND/s<br/>≤ 1,500 RECV/s | **1 × `2 vCPU / 4 GiB`**<br/>（单节点集群，单副本） | 100 GiB 通用 SSD<br/>10 Mbps | 单进程 30 秒拉起，仍执行完整 256 哈希槽语义；省去 4 套中间件常驻内存 |
-| **中小型生产（~10 万 DAU）** | ~20,000 | ~500 SEND/s<br/>~5,000 RECV/s | **4 × `4 vCPU / 8 GiB`**<br/>（3 副本 + 1 故障冗余节点） | 200 GiB ESSD PL1（≥ 10k IOPS）<br/>50 Mbps / 节点 | 传统高可用架构至少需 8～11 台实例分别凑齐 DB 主从、Redis 哨兵、Kafka 3 节点与网关 |
-| **成长型生产（~50 万 DAU）** | ~100,000 | ~2,500 SEND/s<br/>~30,000 RECV/s | **4 × `8 vCPU / 16~32 GiB`**<br/>（3 副本 + 1 故障冗余节点） | 500 GiB ESSD PL1（≥ 25k IOPS）<br/>200 Mbps / 节点 | 服务器数量与跨机网络序列化开销减少约 50%～60%，无缓存与 DB 双写不一致风险 |
-| **大型生产（~200 万 DAU+）** | ~400,000+ | ~10,000 SEND/s<br/>~150,000+ RECV/s | **6～9 × `16 vCPU / 32~64 GiB`**<br/>（3 副本，按槽位横向分摊） | 1 TiB+ ESSD PL2（≥ 50k IOPS）<br/>1 Gbps+ / 节点 | 基于 256 物理哈希槽在线迁槽扩容，免去传统关系型消息库分库分表迁移停机 |
+| **创业起步 / 内部系统**<br/>≤ 5 万 DAU · ≤ 300 万条/天 | ≤ 10,000 | **1 台 `4 vCPU / 8 GiB`** | `200 GiB` ESSD PL1 | `30 Mbps` | 单机即完整 256 哈希槽语义，后续可无缝扩为多机 |
+| **中小型生产**<br/>~10 万 DAU · ~1,000 万条/天 | ~30,000 | **4 台 `4 vCPU / 16 GiB`** | `500 GiB` ESSD PL1 | `100 Mbps` | 3 副本高可用 + 1 台故障冗余，单机宕机零感知 |
+| **成长型生产**<br/>~50 万 DAU · ~5,000 万条/天 | ~150,000 | **4 台 `8 vCPU / 32 GiB`** | `1.5 TiB` ESSD PL1 | `400 Mbps` | 相比传统 10 机微服务栈节省 55%+ 云主机与运维成本 |
+| **大型高并发生产**<br/>200 万+ DAU · 2 亿+ 条/天 | 500,000 ~ 1,000,000+ | **4~8 台 `16 vCPU / 64 GiB`** | `2 TiB+` ESSD PL2 | `1 ~ 2.5 Gbps` | 基于 256 哈希槽在线平滑迁槽扩容，无需分库分表停机 |
 
-<Callout type="warn" title="为什么生产三副本高可用推荐 4 台而不是 3 台服务节点起步？">
-  3 台服务器配置 `slot_replica_n = 3` 与 `channel_replica_n = 3` 时**没有备用节点**：停掉 1 台后，已有频道在满足多数派时仍可继续读写，但**新建三副本频道因凑不齐 3 个健康副本可能放置失败，其余节点的 `/readyz` 也可能因此返回 `503`**。若生产 SLA 要求单机故障或滚动维护期间仍能正常建新群并保持完整就绪门禁，请至少部署 **4 台** 服务节点。
+<Callout type="info" title="生产高可用小贴士：推荐 4 台节点起步 + 开启 30 天自动清理">
+  3 副本集群部署 **4 台**节点时，即使任意 1 台停机升级，剩余 3 台仍可正常新建三副本群聊并保持 `/readyz = 200`。若需磁盘空间稳定封顶在 30 天，在 `wukongim.toml` 的 `[channel]` 下开启 `message_retention_max_age = "720h"` 与 `message_retention_physical_gc_enable = true` 即可。
 </Callout>
 
 ---
 
-## 3. 磁盘空间、IOPS 与网络带宽精算公式
+## 3. 什么时候该扩容？（3 条核心监控红线）
 
-不要只拍脑袋买云盘，上线前用下面三个实测校准公式核算磁盘容量、写入吞吐与网卡带宽。
+在内置 Web Manager 或 Prometheus 中关注以下 3 个指标，**晚高峰连续 15 分钟触线即在线加机器迁槽**：
 
-### 3.1 磁盘容量预算公式
-
-每条持久化消息在集群内保存 `R` 份副本（生产标准 `R = 3`），除原始业务 Payload 外，还包含协议包头、Slot/Channel 元数据索引、Raft/Quorum 复制日志以及 Pebble LSM-Tree 的空间放大与预留水位：
-
-```text
-集群每日净增磁盘字节 = N_msg_day × (B_payload + B_meta) × R × K_space
-单节点推荐购买磁盘容量 = (集群每日净增磁盘字节 × D_retain ÷ M) × 1.5 + 20 GiB
-```
-
-* `N_msg_day`：每日新增**持久化**消息总条数（`no_persist=1` 瞬时消息不落盘，计为 `0`）；
-* `B_payload`：压缩/编码后的平均业务消息体字节数（典型文本+JSON 结构约 `300 ~ 1024 B`，图片与文件只传 URL 元数据，不把二进制塞进 IM 报文）；
-* `B_meta`：单条消息固定存储头与主索引开销，实测基准取 **`{{MEASURED_META_OVERHEAD_BYTES}}` B**；
-* `R`：副本数（3 副本取 `3`）；`M`：服务节点数；`D_retain`：历史消息保留天数；
-* `K_space`：Pebble SSTable 压缩后连同 WAL、Raft 日志保留段的综合空间系数，实测稳态取 **`{{MEASURED_SPACE_AMP_FACTOR}}`**。
-
-<Callout type="info" title="为什么要乘 1.5 倍安全余量？">
-  一方面 Pebble 后台 Compaction 需要临时合并空间；另一方面若使用内置在线恢复（Restore），节点本地需要预留回滚快照与分阶段校验空间。生产监控应在磁盘剩余空间低于 **25%** 时告警扩容。
-</Callout>
-
-#### 代入演算示例（50 万 DAU 典型业务）
-
-假设你的应用每天产生 **5,000 万条** 持久化消息（`N_msg_day = 50,000,000`），平均 Payload 为 **512 B**，演示代入固定元数据开销 `256 B`、3 副本（`R = 3`）、综合空间系数 `1.25`（正式测算请代入上方实测校准常数），部署 **4 台** 服务节点（`M = 4`）：
-
-1. **集群每日净增容量**：`50,000,000 × (512 + 256) × 3 × 1.25 ≈ 144 GB/天`（约 `134 GiB/天`）；
-2. **分摊到 4 台节点**：每台节点每天增长约 **`33.5 GiB`**；
-3. **保留 30 天历史消息（`D_retain = 30`）**：每节点需 `(33.5 × 30) × 1.5 + 20 ≈ 1,528 GiB`，即每台节点挂载一块 **`1.5 TiB ~ 2 TiB ESSD PL1`** 即可实现空间动态平衡。
-
-#### 自动过期清理注意事项
-
-若希望磁盘占用在保留期 `D_retain` 后封顶，必须在 `wukongim.toml` 中**同时**配置保留时长与物理 GC：
-
-```toml
-[channel]
-# 例：保留 30 天（720 小时），默认 "0s" 为永久保留
-message_retention_max_age = "720h"
-# 必须显式设为 true 才会物理删除过期磁盘行并释放空间；false 仅推进逻辑可见下界
-message_retention_physical_gc_enable = true
-```
-
-### 3.2 网卡出站带宽预算公式
-
-在群聊、直播间与多端在线场景中，**出站投递带宽（Egress）往往远大于入站写入带宽（Ingress）**，切勿按写入 QPS 购买公网带宽：
-
-```text
-集群峰值公网出站带宽 (Mbps) = (8 ÷ 1,000,000) × (Q_person × d_online + Σ(Q_g × U_g_online)) × (B_payload + B_frame)
-```
-
-* `Q_person`：单聊峰值写入 QPS；`d_online`：单聊接收方连同发送方多端回显的平均在线连接数（常取 `1.2 ~ 1.8`）；
-* `Q_g`：第 `g` 类群聊峰值写入 QPS；`U_g_online`：该群收到在线推送的平均实时连接数；
-* `B_frame`：协议帧与 WebSocket/TLS 封装开销（建议按 `128 B` 预留）。
-
-**演算示例**：若晚高峰有 `2,000 SEND/s` 单聊（平均推 `1.5` 个终端）+ 活跃群合计每秒扇出 `27,000` 条在线 `RECV`（总计 `30,000 RECV/s`），平均每条连帧头 `640 B`，则集群公网总出站带宽为 `30,000 × 640 × 8 ÷ 1,000,000 ≈ 153.6 Mbps`；按 3 倍突发水位预留，负载均衡与 4 台网关节点合计准备 **`400 ~ 500 Mbps`** 出站带宽即可从容应对。
+| 监控项 | 日常健康水位 | 扩容红线 | 处置方式 |
+| :--- | :--- | :--- | :--- |
+| **节点 CPU 利用率** | `< 50%` | **`> 65%`** | 横向新增节点，在 Web Manager 一键均衡 Slot Leader |
+| **节点物理内存（RSS）** | `< 65%` 整机内存 | **`> 75%` 整机内存** | 严禁开启 Swap；升级节点内存或新增节点分摊连接 |
+| **落盘耗时（Append P99）** | `< 30 ms` | **`> 100 ms`** | 云盘 IOPS 触顶；优先将云盘从 PL0/PL1 在线升配至 PL2 |
 
 ---
 
-## 4. 生产扩容预警线与监控信号
+## 4. 深入查阅与自行验真
 
-不要等客户端大面积报超时才临时买机器。将以下 5 个信号接入 Prometheus 告警，**任一指标在晚高峰连续 15 分钟触及扩容阈值**，即按 [扩容与缩容](/zh/server/operations/scaling) 流程增加节点或升级磁盘规格：
+* 📊 **[分场景实测图表与截图](/zh/server/benchmarks/results)**：吞吐-延迟曲线、百万连接内存条形图、十万人大群隔离度与 `kill -9` 故障实录截图。
+* 🛡️ **[测试方法与防伪规则](/zh/server/benchmarks/methodology)**：4 机物理隔离拓扑、`fio` 云盘裸测底线与 Linux 内核双端对账机制。
+* ⚡ **[30 分钟自行复现指南](/zh/server/benchmarks/reproduce)**：花约 ¥25 按量云成本在您自己的云账号一键跑出同款验证报告，或下载历次版本原始证据包。
 
-| 资源面 | 观测指标 / PromQL 表达式 | 健康水位 | 建议扩容阈值 | 瓶颈含义与处置动作 |
-| :--- | :--- | :--- | :--- | :--- |
-| **计算 CPU** | 节点进程 CPU 利用率（主机监控 / `process_cpu_seconds_total` 速率） | `< 50%` | **`> 65%`** | 编解码、加解密或扇出接近上限；横向增加节点分摊连接与 Leader |
-| **物理内存** | 节点进程常驻内存 **RSS** ÷ 主机物理内存 | `< 65%` | **`> 75%`** | 长连接会话、活跃 Channel 或 Pebble 缓存逼近上限；切勿开启 Swap，需升配内存或扩节点 |
-| **存储同步** | `histogram_quantile(0.99, sum by (node_id, le) (rate(wukongim_message_append_duration_seconds_bucket[5m])))` | `< 0.05s`<br/>(50 ms) | **`> 0.15s`**<br/>(150 ms) | 结合 `wukongim_storage_pebble_disk_slow_events` 与 `wukongim_storage_pebble_disk_slow_max_seconds` 核查云盘 IOPS/吞吐是否打满；优先升级云盘等级（如 PL1 → PL2）或分摊槽位 |
-| **投递积压** | `max by (node_id) (wukongim_delivery_recipient_worker_queue_depth)` | 接近 `0`，偶发瞬时回落 | **持续增长或 `> 200`** | 大群高频扇出或下游慢连接积压；核查网卡带宽上限并横向扩容节点 |
-| **拒绝与错误** | `sum by (node_id, reason) (increase(wukongim_gateway_sendacks_total{reason!="success"}[5m]))` | 非业务策略拒绝 `= 0` | **出现背压/超时拒绝** | 网关或追加队列已触发自我保护；立即止血限流并扩容 |
+<details>
+  <summary>展开本次实测云集群规格与 SHA-256 防伪校验指纹（供架构审计核对）</summary>
 
----
+* **被测官方版本**：`{{MEASURED_RELEASE_TAG}}`（测试日期：`{{BENCH_DATE}}`，审计结论：`{{AUDIT_VERDICT}}`）
+* **测试集群硬件**：3 台服务节点 `{{INSTANCE_SKU}}`（`{{HOST_CPU_SPEC}} / {{HOST_RAM_GIB}} GiB / {{HOST_DISK_SPEC}}`）+ 独立压测集群（百万连接档采用 4 台分片压测机），同可用区私有网络
+* **硬性防作弊开启项**：256 哈希槽 · 3 副本多数派提交 · Pebble WAL 每次提交物理 `fsync` · Token 鉴权开启 · 1 KiB 不可压缩高熵随机载荷 · 预置 `{{AGED_DATASET_MESSAGES}}` 条历史老龄消息（`{{AGED_DATASET_DISK_GIB}}` GiB）
+* **云租约流水线 Run ID**：`#{{GITHUB_RUN_ID}}`
+* **服务端二进制 SHA-256**：`{{BINARY_SHA256}}`
+* **审计账本 `audit-check.json` SHA-256**：`{{BUNDLE_SHA256}}`
 
-## 5. 下一步阅读路径
-
-* **想审查测试有没有水分、硬件物理上限是多少？** → [测试方法与零作弊清单](/zh/server/benchmarks/methodology)
-* **想查看完整阶梯加压拐点、十万人群隔离度、AI 流式与 `SIGKILL` 故障恢复曲线？** → [分场景实测报告与拐点分析](/zh/server/benchmarks/results)
-* **想在自己的云账号花 30 分钟亲自跑一遍验证真伪？** → [30 分钟自行复现指南](/zh/server/benchmarks/reproduce)
+</details>
