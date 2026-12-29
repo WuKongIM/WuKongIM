@@ -118,6 +118,7 @@ native local baseline
 - Static/config, target, worker, hard-limit, cancellation, and internal failures retain distinct outcomes.
 - `internal/bench/agentgroup` exercises `ChannelTypeAgentGroup = 12` Selective Wakeup vs Broadcast strictly over public HTTP APIs, JSON-RPC 2.0 WebSockets, and `/metrics`, enforcing zero untargeted agent leaks, complete delivery, and exact Prometheus recipient deltas as hard gates.
 - `internal/bench/loginstorm` exercises concurrent WKProto TCP `CONNECT -> CONNACK` handshakes paired with zero-coverage (`completed_coverage=0`) full paginated `POST /conversation/list` syncs (including optional hidden-conversation replenishment), failing closed on truncated pagination, auth rejections, or HTTP errors without recording raw identities.
+- `internal/bench/connladder` holds high-scale (`30k–300k`) lightweight WKProto TCP and RFC 6455 WebSocket JSON-RPC 2.0 connection ladders over public `/bench/v1/users/tokens` and gateway listeners with periodic heartbeats, paced graceful teardown (`--close-rate`), fail-closed error-rate gates, and redacted reports.
 
 ## Read First
 

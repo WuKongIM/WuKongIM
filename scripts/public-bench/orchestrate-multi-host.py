@@ -139,16 +139,21 @@ def build_execution_plan(cfg: dict[str, Any], profile: str, output_dir: pathlib.
                 "kind": "connection_ladder",
                 "mode": "connections",
                 "tcp_ports": [5100, 5101],
+                "ws_ports": [5200, 5201],
                 "ws_port": 5200,
                 "tcp_steps": [30000, 150000, 300000],
                 "ws_steps": [150000],
                 "heartbeat_interval_sec": 30,
+                "close_rate": 10000,
                 "duration_sec": 720,
             },
             {
                 "name": "login-storm",
                 "kind": "login_storm",
                 "mode": "login_storm",
+                "users": 40,
+                "concurrency": 16,
+                "storm_duration": "30s",
                 "profiles": [{"name": "conv50", "conversations_per_user": 50}, {"name": "conv200", "conversations_per_user": 200}],
                 "duration_sec": 480,
             },
@@ -670,6 +675,31 @@ def trigger_manager_backup(manager_addr: str, username: str, password: str) -> d
         raise
 
 
+def wait_cluster_write_ready(api_addrs: list[str], timeout_sec: float = 60.0, fast_test: bool = False) -> None:
+    """Wait until every service node reports /readyz and accepts a probe /message/send after restart or failover."""
+    if fast_test or not api_addrs:
+        return
+    deadline = time.monotonic() + timeout_sec
+    probe_payload = {
+        "from_uid": "bench-settle-sender",
+        "channel_id": "bench-settle-probe",
+        "channel_type": 1,
+        "payload": "c2V0dGxl",
+    }
+    while time.monotonic() < deadline:
+        all_ready = True
+        for base in api_addrs:
+            try:
+                _http_json(f"{base.rstrip('/')}/readyz", method="GET", timeout=5.0)
+                _http_json(f"{base.rstrip('/')}/message/send", method="POST", payload=probe_payload, timeout=5.0)
+            except Exception:
+                all_ready = False
+                break
+        if all_ready:
+            return
+        time.sleep(1.0)
+
+
 def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pathlib.Path, output_dir: pathlib.Path, skip_completed: bool = False) -> int:
     ssh_user = str(cfg.get("ssh_user", "ubuntu"))
     data_dir = str(cfg.get("data_dir", "/var/lib/wukongim"))
@@ -943,16 +973,9 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                     (rdir / "summary.json").write_text(json.dumps(m1r_doc, indent=2) + "\n", encoding="utf-8")
 
             elif kind == "connection_ladder":
-                dual_target = scenarios_dir / "target-dual-port.yaml"
-                dual_target.write_text(
-                    "name: dual-port-connections\n"
-                    "api:\n  addrs:\n" + "".join(f"    - {a}\n" for a in api_addrs) +
-                    "gateway:\n  tcp:\n    addrs:\n" + "".join(f"      - {t}\n" for t in dual_tcp_addrs) +
-                    "bench_api:\n  enabled: true\n  addrs:\n" + "".join(f"    - {a}\n" for a in api_addrs) +
-                    f"  token: {bench_token}\n",
-                    encoding="utf-8",
-                )
                 step_samples: dict[str, Any] = {}
+                close_rate = int(phase.get("close_rate", 10000))
+                hb_sec = int(phase.get("heartbeat_interval_sec", 30))
 
                 # Measure idle 0-connection baseline first.
                 base_tel = bracket_os_telemetry(
@@ -963,15 +986,29 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 base_rss_mib = round(sum(float(n.get("rss_gib", 0.0)) * 1024.0 for n in base_tel["service_nodes"]) / max(1, len(base_tel["service_nodes"])), 1)
                 step_samples["0"] = {"cpu_pct": base_cpu, "rss_mib": int(round(base_rss_mib))}
 
-                def _measure_conn_step(label: str, total_conn: int, sub_dir: pathlib.Path) -> tuple[float, float]:
-                    scen = scenarios_dir / f"conn-{label}.yaml"
-                    write_connection_ladder_yaml(scen, total_conn, sub_dir)
+                def _measure_conn_ladder(label: str, proto: str, total_conn: int, gw_addrs: list[str], rate: int, sub_dir: pathlib.Path) -> tuple[float, float]:
+                    sub_dir.mkdir(parents=True, exist_ok=True)
+                    hold_arg = "1s" if fast_test else "60s"
+                    hb_arg = "0s" if fast_test else f"{hb_sec}s"
 
                     def _one() -> None:
-                        subprocess.run(
-                            [wkcli, "bench", "run", "--phase-poll-timeout", "15m", "--target", str(dual_target), "--workers", str(workers_yaml), "--scenario", str(scen)],
-                            check=False,
-                        )
+                        cmd = [
+                            wkcli, "bench", "capacity", "conn-ladder",
+                            "--api", ",".join(api_addrs),
+                            "--gateway", ",".join(gw_addrs),
+                            "--protocol", proto,
+                            "--run-id", f"public-{name}-{label}",
+                            "--prefix", f"pb-{label}",
+                            "--count", str(total_conn),
+                            "--rate", str(rate),
+                            "--hold", hold_arg,
+                            "--heartbeat", hb_arg,
+                            "--close-rate", str(close_rate),
+                            "--report-dir", str(sub_dir),
+                        ]
+                        if bench_token:
+                            cmd.extend(["--bench-token", bench_token])
+                        subprocess.run(cmd, check=True)
 
                     step_tel = bracket_os_telemetry(ssh_user, nodes, data_dir, f"{name}-{label}", output_dir, _one)
                     avg_cpu = round(sum(float(n.get("cpu_busy_pct", 0.0)) for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
@@ -985,36 +1022,12 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 last_cpu, last_slope = base_cpu, 1.0
                 for total_conn in phase.get("tcp_steps", [30000]):
                     lbl = f"{int(total_conn) // 1000}k"
-                    last_cpu, last_slope = _measure_conn_step(lbl, int(total_conn), rdir / f"tcp-{total_conn}")
-                ws_addrs = [f"ws://{n['host']}:5200" for n in nodes] + [f"ws://{n['host']}:5201" for n in nodes]
+                    last_cpu, last_slope = _measure_conn_ladder(lbl, "tcp", int(total_conn), dual_tcp_addrs, 5000, rdir / f"tcp-{total_conn}")
+                ws_ports = phase.get("ws_ports") or [5200, 5201]
+                ws_addrs = [f"ws://{n['host']}:{p}" for p in ws_ports for n in nodes]
                 for ws_conn in phase.get("ws_steps", []):
                     lbl = f"ws_{int(ws_conn) // 1000}k"
-                    ws_bin = shutil.which("ws-ladder") or "/usr/local/bin/ws-ladder"
-                    if not fast_test and pathlib.Path(ws_bin).is_file():
-                        def _one_ws(cnt: int = int(ws_conn), label_s: str = lbl) -> None:
-                            subprocess.run(
-                                [
-                                    ws_bin,
-                                    "--api", ",".join(api_addrs),
-                                    "--ws", ",".join(ws_addrs),
-                                    "--bench-token", bench_token,
-                                    "--count", str(cnt),
-                                    "--rate", "3000",
-                                    "--hold", "60s",
-                                    "--heartbeat", "30s",
-                                    "--prefix", f"pb-{label_s}",
-                                ],
-                                check=True,
-                            )
-                        step_tel = bracket_os_telemetry(ssh_user, nodes, data_dir, f"{name}-{lbl}", output_dir, _one_ws)
-                        avg_cpu = round(sum(float(n.get("cpu_busy_pct", 0.0)) for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
-                        avg_rss = round(sum(float(n.get("rss_gib", 0.0)) * 1024.0 for n in step_tel["service_nodes"]) / max(1, len(step_tel["service_nodes"])), 1)
-                        per_node_10k = max(0.1, (int(ws_conn) / max(1, len(nodes))) / 10000.0)
-                        delta_rss = max(1.0, avg_rss - base_rss_mib)
-                        slope = round(delta_rss / per_node_10k, 1)
-                        step_samples[lbl] = {"cpu_pct": avg_cpu, "rss_mib": int(round(avg_rss)), "slope_mib_per_10k": slope}
-                    else:
-                        _measure_conn_step(lbl, int(ws_conn), rdir / f"ws-{ws_conn}")
+                    _measure_conn_ladder(lbl, "ws", int(ws_conn), ws_addrs, 3000, rdir / f"ws-{ws_conn}")
 
                 # Publish aggregate OS telemetry for the connections step itself.
                 bracket_os_telemetry(
@@ -1042,9 +1055,9 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                 ]
                 ls_reports: dict[str, pathlib.Path] = {}
                 ls_tels: dict[str, pathlib.Path] = {}
-                storm_dur = "2s" if fast_test else "30s"
-                storm_users = "10" if fast_test else "150"
-                storm_conc = "4" if fast_test else "64"
+                storm_dur = "2s" if fast_test else str(phase.get("storm_duration", "30s"))
+                storm_users = "10" if fast_test else str(int(phase.get("users", 40)))
+                storm_conc = "4" if fast_test else str(int(phase.get("concurrency", 16)))
 
                 for prof in profiles:
                     pname = str(prof["name"])
@@ -1290,6 +1303,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                         time.sleep(0.05 if fast_test else int(phase["hold_down_sec"]))
                     finally:
                         restore_failover_node()
+                        wait_cluster_write_ready(api_addrs, timeout_sec=60.0, fast_test=fast_test)
                     bench_proc.wait()
 
                 bracket_os_telemetry(ssh_user, nodes, data_dir, name, output_dir, _run_failover)
@@ -1432,6 +1446,7 @@ def execute_live_plan(cfg: dict[str, Any], plan: dict[str, Any], hosts_file: pat
                     except Exception:
                         responder.kill()
                     cleanup_before_send_dropin()
+                    wait_cluster_write_ready(api_addrs, timeout_sec=60.0, fast_test=fast_test)
 
                 # 3. Aged Pebble background compaction wave sampling.
                 peak_write_mibs = [0.0]

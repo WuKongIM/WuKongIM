@@ -5,6 +5,7 @@ import (
 
 	"github.com/WuKongIM/WuKongIM/internal/bench/agentgroup"
 	"github.com/WuKongIM/WuKongIM/internal/bench/capacity"
+	"github.com/WuKongIM/WuKongIM/internal/bench/connladder"
 	"github.com/WuKongIM/WuKongIM/internal/bench/loginstorm"
 	"github.com/WuKongIM/WuKongIM/internal/bench/messageevent"
 	"github.com/spf13/cobra"
@@ -30,6 +31,7 @@ func newCapacityCommand(stderr io.Writer) *cobra.Command {
 		newCapacityMessageEventCommand(stderr),
 		newCapacityAgentGroupCommand(stderr),
 		newCapacityLoginStormCommand(stderr),
+		newCapacityConnLadderCommand(stderr),
 	)
 	return cmd
 }
@@ -139,6 +141,24 @@ func newCapacityLoginStormCommand(stderr io.Writer) *cobra.Command {
 		},
 	}
 	bindCapacityLoginStormFlags(cmd.Flags(), &cfg, &apiCSV, &gatewayCSV)
+	return cmd
+}
+
+func newCapacityConnLadderCommand(stderr io.Writer) *cobra.Command {
+	cfg := connladder.DefaultConfig()
+	var apiCSV string
+	var gatewayCSV string
+	cmd := &cobra.Command{
+		Use:   "conn-ladder",
+		Short: "Hold high-scale WKProto TCP or WebSocket JSON-RPC connection ladders with paced teardown",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := finalizeCapacityConnLadderConfig(&cfg, apiCSV, gatewayCSV); err != nil {
+				return exitConfigError(err)
+			}
+			return exitCodeError(runCapacityConnLadderConfig(cfg, stderr))
+		},
+	}
+	bindCapacityConnLadderFlags(cmd.Flags(), &cfg, &apiCSV, &gatewayCSV)
 	return cmd
 }
 
@@ -256,4 +276,22 @@ func bindCapacityLoginStormFlags(flags *pflag.FlagSet, cfg *loginstorm.Config, a
 	flags.DurationVar(&cfg.Duration, "duration", cfg.Duration, "measured login storm duration")
 	flags.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "timeout for individual CONNECT handshakes and HTTP API calls")
 	flags.StringVar(&cfg.ReportDir, "report-dir", cfg.ReportDir, "login-storm benchmark report output directory")
+}
+
+func bindCapacityConnLadderFlags(flags *pflag.FlagSet, cfg *connladder.Config, apiCSV *string, gatewayCSV *string) {
+	flags.StringVar(apiCSV, "api", "", "comma-separated target HTTP API base addresses for /bench/v1/users/tokens")
+	flags.StringVar(gatewayCSV, "gateway", "", "comma-separated WKProto TCP host:port or WebSocket ws:// gateway addresses")
+	flags.StringVar(&cfg.BenchToken, "bench-token", cfg.BenchToken, "optional Bearer token for /bench/v1/users/tokens")
+	flags.StringVar(&cfg.Protocol, "protocol", cfg.Protocol, "connection protocol: tcp or ws")
+	flags.StringVar(&cfg.RunID, "run-id", cfg.RunID, "stable benchmark run identifier")
+	flags.StringVar(&cfg.Prefix, "prefix", cfg.Prefix, "generated UID prefix for connection identities")
+	flags.IntVar(&cfg.Count, "count", cfg.Count, "target number of concurrent authenticated connections")
+	flags.IntVar(&cfg.Rate, "rate", cfg.Rate, "connection establishment rate in connections per second")
+	flags.DurationVar(&cfg.Hold, "hold", cfg.Hold, "duration to hold all established connections open")
+	flags.DurationVar(&cfg.Heartbeat, "heartbeat", cfg.Heartbeat, "periodic keepalive PING interval during hold (0 disables)")
+	flags.IntVar(&cfg.CloseRate, "close-rate", cfg.CloseRate, "paced graceful close rate in connections per second")
+	flags.IntVar(&cfg.Concurrency, "concurrency", cfg.Concurrency, "parallel dial workers during ramp")
+	flags.Float64Var(&cfg.MaxErrorRate, "max-error-rate", cfg.MaxErrorRate, "maximum allowed connect error ratio in [0, 1]")
+	flags.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "timeout for individual token batches and handshakes")
+	flags.StringVar(&cfg.ReportDir, "report-dir", cfg.ReportDir, "conn-ladder benchmark report output directory")
 }

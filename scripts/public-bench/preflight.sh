@@ -67,8 +67,25 @@ if [[ "$LOCAL_MODE" -eq 1 ]]; then
   today="$(date -u +%Y-%m-%d)"
 
   python3 - "$OUTPUT_DIR" "$PROFILE" "$wk_ver" "$today" "$host_id" "$arch" "$kernel" "$nofile" "$wk_sha" "$cli_sha" <<'PY'
-import json, pathlib, sys
+import json, pathlib, subprocess, sys
 out, profile, ver, today, host_id, arch, kernel, nofile, wk_sha, cli_sha = sys.argv[1:11]
+
+def detect_local_ram_gib() -> int:
+    meminfo = pathlib.Path("/proc/meminfo")
+    if meminfo.is_file():
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                return (kb + 524288) // (1024 * 1024)
+    try:
+        out_b = subprocess.run(["sysctl", "-n", "hw.memsize"], check=True, capture_output=True, text=True).stdout.strip()
+        if out_b.isdigit():
+            return (int(out_b) + (1 << 29)) // (1 << 30)
+    except Exception:
+        pass
+    return 0
+
+local_ram_gib = detect_local_ram_gib()
 env = {
     "schema": "wukongim/public-benchmark-env/v1",
     "profile": profile,
@@ -91,7 +108,7 @@ env = {
         "arch": arch,
         "cpu_spec": "local",
         "cpu_model": "local",
-        "ram_gib": int(subprocess.run(["sh", "-c", "awk '/MemTotal/{printf \"%d\", ($2+524288)/1024/1024}' /proc/meminfo"], check=True, capture_output=True, text=True).stdout.strip() or 0),
+        "ram_gib": local_ram_gib,
         "disk_spec": "local",
         "instance_sku": "local-dev",
         "kernel": kernel,
@@ -106,7 +123,7 @@ env = {
         "host_id": f"{host_id}-load",
         "arch": arch,
         "cpu_spec": "local",
-        "ram_gib": int(subprocess.run(["sh", "-c", "awk '/MemTotal/{printf \"%d\", ($2+524288)/1024/1024}' /proc/meminfo"], check=True, capture_output=True, text=True).stdout.strip() or 0),
+        "ram_gib": local_ram_gib,
         "nofile_limit": int(nofile) if nofile.isdigit() else 0,
         "wkcli_sha256": cli_sha,
     },
@@ -137,7 +154,7 @@ if [[ -z "$HOSTS_FILE" || ! -f "$HOSTS_FILE" ]]; then
 fi
 
 python3 - "$HOSTS_FILE" "$OUTPUT_DIR" "$PROFILE" "$SCRIPT_DIR" <<'PY'
-import json, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys
 from datetime import datetime, timezone
 
 hosts_file, output_dir, profile, script_dir = sys.argv[1:5]
@@ -279,6 +296,28 @@ rtts.sort()
 rtt_p50 = round(rtts[len(rtts) // 2], 3) if rtts else 0.0
 rtt_p99 = round(rtts[min(len(rtts) - 1, int(len(rtts) * 0.99))], 3) if rtts else 0.0
 
+# Measure inter-node TCP bandwidth using iperf3 on a dedicated port (default 5299)
+# so it never collides with WuKongIM's dual-port WebSocket gateway listener on :5201.
+iperf_port = int(os.environ.get("WK_PREFLIGHT_IPERF_PORT", "5299") or "5299")
+bw_gbps = 0.0
+try:
+    ssh_run(
+        nodes[1]["host"],
+        f"command -v iperf3 >/dev/null 2>&1 && iperf3 -s -p {iperf_port} -1 -D >/dev/null 2>&1",
+    )
+    iperf_out = ssh_run(
+        nodes[0]["host"],
+        f"iperf3 -c {nodes[1]['host']} -p {iperf_port} -t 5 -J",
+    )
+    iperf_doc = json.loads(iperf_out)
+    bps = float(((iperf_doc.get("end") or {}).get("sum_received") or {}).get("bits_per_second") or 0.0)
+    if bps <= 0.0:
+        bps = float(((iperf_doc.get("end") or {}).get("sum_sent") or {}).get("bits_per_second") or 0.0)
+    if bps > 0.0:
+        bw_gbps = round(bps / 1e9, 2)
+except Exception:
+    bw_gbps = 0.0
+
 load_host_id = subprocess.run(["sh", "-c", "cat /etc/machine-id 2>/dev/null || hostname"], check=True, capture_output=True, text=True).stdout.strip()
 load_cli_sha = subprocess.run(["sh", "-c", "sha256sum $(command -v wkcli) | awk '{print $1}'"], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -312,7 +351,7 @@ hw_doc = {
     "schema": "wukongim/public-benchmark-hardware/v1",
     "inter_node_rtt_p50_ms": rtt_p50,
     "inter_node_rtt_p99_ms": rtt_p99,
-    "inter_node_bw_gbps": 0.0,
+    "inter_node_bw_gbps": bw_gbps,
     "service_nodes": service_hw,
 }
 pathlib.Path(output_dir, "env-fingerprint.json").write_text(json.dumps(env_doc, indent=2) + "\n", encoding="utf-8")

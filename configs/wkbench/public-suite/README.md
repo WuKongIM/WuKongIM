@@ -13,6 +13,12 @@ This directory holds the host inventory template, documentation templates, and c
 - `WK_BENCH_API_TOKEN` / `WK_BENCH_WORKER_TOKEN`: Shared tokens for bench API and worker control plane (ephemeral random tokens are generated automatically when omitted).
 - `WK_BENCH_MANAGER_ADDR` / `WK_BENCH_MANAGER_USER` / `WK_BENCH_MANAGER_PASSWORD`: Manager API credentials used during the `interference` online-backup sub-step (`PUT /manager/backups/plan` at `50 MiB/s`, `1` worker + `POST /manager/backups/jobs`).
 - `WK_BENCH_BACKUP_STORE_KIND` (`file`, `s3`, `oss`, `cos`) and matching `WK_BENCH_BACKUP_*` repository parameters when testing object-storage backup targets.
+- `WK_PREFLIGHT_IPERF_PORT`: Dedicated `iperf3` TCP port used by `preflight.sh` to measure inter-node bandwidth (defaults to `5299` to avoid colliding with WuKongIM's dual-port WebSocket listener on `:5201`).
+
+## Production Host Prerequisites (`full-qualification`)
+
+- **Kernel & FD limits (service + load hosts)**: Set `LimitNOFILE=1048576` and `net.ipv4.tcp_max_orphans=524288` so `300,000` TCP + `150,000` WebSocket connection ladders (`wkcli bench capacity conn-ladder` with `--close-rate 10000`) never hit kernel orphan-socket limits during teardown.
+- **Multi-node `file` backup interference**: `StoreKindFile` repository probing (`POST /manager/backups/repository/test`) requires all 3 active data nodes to see the same shared filesystem at `<data_dir>/backup-repository` (for example, an NFSv4 export on the load host mounted on `node-1..3` with `all_squash` mapped to the `wukongim` UID/GID), or configure an S3/OSS/COS target via `WK_BENCH_BACKUP_STORE_KIND`.
 
 ## Evidence Bundle Contract
 

@@ -1247,3 +1247,90 @@ func TestPublishToDocsSiteFailClosedGatesAndAtomicBilingualPublish(t *testing.T)
 		}
 	})
 }
+
+func TestPublicBenchHarnessHardeningContracts(t *testing.T) {
+	t.Run("preflight uses dedicated iperf3 port 5299 avoiding ws-gateway-2 port 5201 and local mode succeeds", func(t *testing.T) {
+		preflightPath := filepath.Join(publicBenchDir(t), "preflight.sh")
+		raw, err := os.ReadFile(preflightPath)
+		if err != nil {
+			t.Fatalf("read preflight.sh: %v", err)
+		}
+		text := string(raw)
+		if !strings.Contains(text, "WK_PREFLIGHT_IPERF_PORT") || !strings.Contains(text, "5299") || !strings.Contains(text, "iperf3") {
+			t.Fatalf("preflight.sh must probe inter-node bandwidth with iperf3 on dedicated port 5299 (WK_PREFLIGHT_IPERF_PORT)")
+		}
+
+		// Local preflight smoke must run cleanly without Python NameError or Linux-only /proc crash.
+		dir := t.TempDir()
+		fakeBin := filepath.Join(dir, "fake-wk")
+		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\necho '{\"version\":\"v3.4.4\"}'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outDir := filepath.Join(dir, "out")
+		cmd := exec.Command("bash", preflightPath, "--local", "--output-dir", outDir, "--wukongim-bin", fakeBin, "--wkcli-bin", fakeBin)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("preflight.sh --local failed: %v\n%s", err, string(out))
+		}
+		if _, err := os.Stat(filepath.Join(outDir, "env-fingerprint.json")); err != nil {
+			t.Fatalf("preflight.sh --local did not produce env-fingerprint.json: %v", err)
+		}
+	})
+
+	t.Run("orchestrator uses conn-ladder, readpool-safe login-storm defaults, and post-failover settle", func(t *testing.T) {
+		orchPath := filepath.Join(publicBenchDir(t), "orchestrate-multi-host.py")
+		raw, err := os.ReadFile(orchPath)
+		if err != nil {
+			t.Fatalf("read orchestrate-multi-host.py: %v", err)
+		}
+		text := string(raw)
+		for _, want := range []string{
+			`"conn-ladder"`,
+			`"--close-rate"`,
+			`"--protocol"`,
+			`wait_cluster_write_ready`,
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("orchestrate-multi-host.py missing hardened contract token %s", want)
+			}
+		}
+
+		// Dry-run full-qualification plan must expose readpool-safe login-storm defaults (users=40, concurrency=16).
+		dir := t.TempDir()
+		hostsFile := filepath.Join("..", "configs", "wkbench", "public-suite", "hosts.example.yaml")
+		out, code := runPythonScript(t, "orchestrate-multi-host.py",
+			"--hosts", hostsFile,
+			"--output-dir", dir,
+			"--profile", "full-qualification",
+			"--dry-run",
+		)
+		if code != 0 {
+			t.Fatalf("orchestrate-multi-host.py(full-qualification --dry-run) exit=%d:\n%s", code, out)
+		}
+		var plan struct {
+			Phases []map[string]any `json:"phases"`
+		}
+		planBytes, err := os.ReadFile(filepath.Join(dir, "execution-plan.json"))
+		if err != nil {
+			t.Fatalf("read execution-plan.json: %v", err)
+		}
+		if err := json.Unmarshal(planBytes, &plan); err != nil {
+			t.Fatalf("unmarshal execution-plan.json: %v", err)
+		}
+		foundLoginStorm := false
+		for _, p := range plan.Phases {
+			if p["name"] == "login-storm" {
+				foundLoginStorm = true
+				if got := int(p["users"].(float64)); got != 40 {
+					t.Fatalf("login-storm default users = %d, want 40", got)
+				}
+				if got := int(p["concurrency"].(float64)); got != 16 {
+					t.Fatalf("login-storm default concurrency = %d, want 16", got)
+				}
+			}
+		}
+		if !foundLoginStorm {
+			t.Fatal("full-qualification plan missing login-storm phase")
+		}
+	})
+}
