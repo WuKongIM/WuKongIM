@@ -99,14 +99,26 @@ func (a *OpenAPI) CreateNetwork(ctx context.Context, request NetworkCreateReques
 }
 
 // CreateHost creates one regular PostPaid private ECS instance with one system
-// and one delete-with-instance ESSD PL0 data disk, then tags disks and its ENI.
+// and one delete-with-instance ESSD PL0/PL1/PL2 data disk, then tags disks and its ENI.
 func (a *OpenAPI) CreateHost(ctx context.Context, request HostCreateRequest) ([]LifecycleAsset, error) {
+	rawSysLevel := request.SystemDiskLevel
+	if rawSysLevel == "" {
+		rawSysLevel = providerDiskLevelPL0
+	}
+	rawDataLevel := request.DataDiskLevel
+	if rawDataLevel == "" {
+		rawDataLevel = providerDiskLevelPL0
+	}
+	sysLevel, sysOK := validESSDLevelAndSize(rawSysLevel, request.SystemDiskGiB, maxSystemDiskGiB)
+	dataLevel, dataOK := validESSDLevelAndSize(rawDataLevel, request.DataDiskGiB, maxDataDiskGiB)
 	if !a.lifecycleReady() || request.Region != a.region || request.Zone == "" || request.Role == "" || request.Ordinal <= 0 ||
 		request.InstanceType == "" || request.ImageID == "" || request.VSwitchID == "" || request.SecurityGroupID == "" ||
-		request.SystemDiskGiB <= 0 || request.DataDiskGiB <= 0 || request.PublicIPv4 ||
+		!sysOK || !dataOK || request.PublicIPv4 ||
 		request.AutoReleaseAt.IsZero() || request.ClientToken == "" || len(request.BootstrapAuthorizedKeys) != 2 {
 		return nil, ErrInvalidConfig
 	}
+	request.SystemDiskLevel = sysLevel
+	request.DataDiskLevel = dataLevel
 	userData, err := lifecycleCloudInit(request.BootstrapAuthorizedKeys)
 	if err != nil {
 		return nil, err
@@ -136,9 +148,9 @@ func (a *OpenAPI) CreateHost(ctx context.Context, request HostCreateRequest) ([]
 		SetUserData(userData).
 		SetClientToken(request.ClientToken).
 		SetSystemDisk((&ecs.RunInstancesRequestSystemDisk{}).
-			SetCategory(providerDiskESSD).SetPerformanceLevel(providerDiskLevelPL0).SetSize(strconv.Itoa(request.SystemDiskGiB))).
+			SetCategory(providerDiskESSD).SetPerformanceLevel(sysLevel).SetSize(strconv.Itoa(request.SystemDiskGiB))).
 		SetDataDisk([]*ecs.RunInstancesRequestDataDisk{(&ecs.RunInstancesRequestDataDisk{}).
-			SetCategory(providerDiskESSD).SetPerformanceLevel(providerDiskLevelPL0).
+			SetCategory(providerDiskESSD).SetPerformanceLevel(dataLevel).
 			SetSize(int32(request.DataDiskGiB)).SetDeleteWithInstance(true)}).
 		SetTag(runLifecycleInstanceTags(tags)))
 	if err != nil || response == nil || response.Body == nil || response.Body.InstanceIdSets == nil ||

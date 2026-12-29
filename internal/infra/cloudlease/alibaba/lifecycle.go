@@ -91,7 +91,9 @@ type HostCreateRequest struct {
 	VSwitchID               string
 	SecurityGroupID         string
 	SystemDiskGiB           int
+	SystemDiskLevel         string
 	DataDiskGiB             int
+	DataDiskLevel           string
 	PublicIPv4              bool
 	AutoReleaseAt           time.Time
 	ClientToken             string
@@ -190,12 +192,14 @@ func (p *Provider) Acquire(ctx context.Context, request cloudlease.AcquireReques
 
 	var publicInstance LifecycleAsset
 	for _, group := range shape.groups {
+		instType, imgID := selectedGroupCompute(request.Quote.Selection, group.role)
 		for ordinal := 1; ordinal <= group.count; ordinal++ {
 			created, createErr := p.lifecycle.CreateHost(ctx, HostCreateRequest{
 				Region: request.Plan.Region, Zone: request.Quote.Zone, Role: group.role, Ordinal: ordinal,
-				InstanceType: request.Quote.Selection["instance_type"], ImageID: request.Quote.Selection["image_id"],
+				InstanceType: instType, ImageID: imgID,
 				VSwitchID: vSwitchID, SecurityGroupID: securityGroupID,
-				SystemDiskGiB: group.systemDiskGiB, DataDiskGiB: group.dataDiskGiB,
+				SystemDiskGiB: group.systemDiskGiB, SystemDiskLevel: group.systemDiskLevel,
+				DataDiskGiB: group.dataDiskGiB, DataDiskLevel: group.dataDiskLevel,
 				PublicIPv4: false, AutoReleaseAt: request.Plan.ExpiresAt,
 				ClientToken:             lifecycleClientToken(request.Plan.LeaseID, "host", group.role, ordinal),
 				BootstrapAuthorizedKeys: slices.Clone(request.BootstrapAuthorizedKeys), Tags: providerTags,
@@ -268,6 +272,18 @@ func (p *Provider) Acquire(ctx context.Context, request cloudlease.AcquireReques
 	return receipt, nil
 }
 
+func selectedGroupCompute(selection map[string]string, role string) (string, string) {
+	instType := selection[role+"_instance_type"]
+	if instType == "" {
+		instType = selection["instance_type"]
+	}
+	imgID := selection[role+"_image_id"]
+	if imgID == "" {
+		imgID = selection["image_id"]
+	}
+	return instType, imgID
+}
+
 func validateLifecycleAdmission(request cloudlease.AcquireRequest, shape providerPlanShape) error {
 	selection := request.Quote.Selection
 	_, bootstrapDigest, bootstrapErr := lifecycleBootstrapIdentity(request.BootstrapAuthorizedKeys)
@@ -281,6 +297,15 @@ func validateLifecycleAdmission(request cloudlease.AcquireRequest, shape provide
 	}
 	if excludedOffer(request.Plan.Placement.ExcludedOffers, request.Quote.Zone, selection["instance_type"]) {
 		return cloudlease.ErrInvalidQuote
+	}
+	for _, group := range shape.groups {
+		if !shape.uniformCompute && selection[group.role+"_instance_type"] == "" {
+			return cloudlease.ErrInvalidQuote
+		}
+		instType, imgID := selectedGroupCompute(selection, group.role)
+		if instType == "" || imgID == "" || excludedOffer(request.Plan.Placement.ExcludedOffers, request.Quote.Zone, instType) {
+			return cloudlease.ErrInvalidQuote
+		}
 	}
 	for _, grant := range request.Plan.Network.InitialAccess {
 		if grant.TargetRole != shape.publicRole || !grant.SourcePrefix.Addr().Is4() {
