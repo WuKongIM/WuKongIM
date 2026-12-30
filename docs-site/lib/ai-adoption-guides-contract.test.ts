@@ -163,6 +163,8 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
     const raw = await repoText('context7.json');
     const cfg = JSON.parse(raw) as {
       $schema?: string;
+      url?: string;
+      public_key?: string;
       projectTitle?: string;
       description?: string;
       folders?: string[];
@@ -193,6 +195,8 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
     }
 
     expect(cfg.projectTitle).toBe('WuKongIM');
+    expect(cfg.url).toBe('https://context7.com/wukongim/wukongim');
+    expect(cfg.public_key).toMatch(/^pk_[A-Za-z0-9_-]{8,100}$/);
     expect((cfg.projectTitle ?? '').length).toBeGreaterThanOrEqual(1);
     expect((cfg.projectTitle ?? '').length).toBeLessThanOrEqual(100);
     expect((cfg.description ?? '').length).toBeGreaterThanOrEqual(10);
