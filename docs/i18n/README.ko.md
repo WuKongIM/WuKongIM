@@ -42,7 +42,8 @@
 </p>
 
 > [!TIP]
-> **WuKongIM v3.0.0 정식 버전(GA)이 출시되었습니다.** v2 또는 이전 v3 베타에서 업그레이드하시나요? [업그레이드 및 오프라인 마이그레이션 가이드](https://docs.githubim.com/en/server/operations/upgrade-and-migration/)(`wkcli migrate`)를 먼저 확인하세요.
+> - **AI 코딩 에이전트(Claude Code, Codex, Cursor)로 개발 중이신가요?** 공식 Skill을 설치(`npx skills add WuKongIM/WuKongIM --skill wukongim-dev`)하고 `wukongim dev`로 256 슬롯 단일 노드 클러스터 샌드박스를 즉시 실행하거나, 에이전트에 [`llms.txt`](https://docs.githubim.com/llms.txt) 및 [AI 통합 가이드](https://docs.githubim.com/en/guide/integration/ai-agents/)를 연결하세요.
+> - **WuKongIM v3.0.0 정식 버전(GA)이 출시되었습니다.** v2 또는 이전 v3 베타에서 업그레이드하시나요? [업그레이드 및 오프라인 마이그레이션 가이드](https://docs.githubim.com/en/server/operations/upgrade-and-migration/)(`wkcli migrate`)를 먼저 확인하세요.
 
 ---
 

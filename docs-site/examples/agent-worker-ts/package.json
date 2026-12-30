@@ -7,6 +7,11 @@
   "engines": {
     "node": ">=22.0.0"
   },
+  "files": [
+    "src/",
+    "AGENTS.md",
+    "README.md"
+  ],
   "exports": {
     ".": {
       "types": "./src/index.d.mts",

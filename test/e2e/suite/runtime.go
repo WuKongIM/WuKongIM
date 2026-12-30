@@ -206,6 +206,11 @@ func New(t *testing.T) *Suite {
 	}
 }
 
+// BinaryPath returns the resolved wukongim executable path for CLI black-box tests.
+func (s *Suite) BinaryPath() string {
+	return s.binaryPath
+}
+
 // StartSingleNodeCluster starts one real wukongim child process and waits for public readiness.
 func (s *Suite) StartSingleNodeCluster(opts ...Option) *StartedNode {
 	s.t.Helper()

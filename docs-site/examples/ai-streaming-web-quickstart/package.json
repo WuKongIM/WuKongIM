@@ -1,0 +1,24 @@
+{
+  "name": "@wukongim/docs-ai-streaming-web-quickstart",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal full-stack AI streaming chat starter on WuKongIM v3 (trusted Node.js BFF + easyjssdk Web UI + Stop Generating + Page-Refresh Recovery).",
+  "type": "module",
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "files": [
+    "AGENTS.md",
+    "README.md",
+    "public/",
+    "src/"
+  ],
+  "scripts": {
+    "start": "node src/server/main.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "node --test test/*.test.mjs && node --check src/server/main.mjs src/server/bff.mjs src/server/openai-stream.mjs src/client/stream-state.mjs public/app.mjs"
+  },
+  "dependencies": {
+    "easyjssdk": "2.0.5"
+  }
+}

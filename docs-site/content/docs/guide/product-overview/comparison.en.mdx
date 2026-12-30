@@ -1,0 +1,59 @@
+---
+title: Technology Comparison
+description: Compare WuKongIM objectively against raw SSE/WebSocket, real-time pub/sub gateways, and multi-service IM stacks.
+---
+
+When choosing real-time infrastructure for a product or AI application, the decisive questions are **whether you need per-channel ordered persistence, reconnect catch-up, multi-device sync, durable AI stream projections, and low self-hosted operational overhead**.
+
+WuKongIM packages the client gateway, Pebble message and metadata storage, **256**-hash-slot Multi-Raft replication, and an embedded Manager console into one Go binary — requiring no MySQL, Redis, Kafka, or Etcd. A one-node deployment runs as a **single-node cluster** on the exact same cluster path as a multi-node deployment.
+
+## At-a-glance comparison
+
+| Dimension | Raw HTTP SSE / DIY WebSocket | Socket.IO / Centrifugo / Supabase Realtime | Multi-Service Open-Source IM (MySQL + Redis + Kafka + Etcd) | WuKongIM v3 |
+| --- | --- | --- | --- | --- |
+| Runtime footprint & dependencies | Embedded inside your app server | Typically requires Redis or PostgreSQL for multi-node state | Multiple microservices plus 3–4 external databases/brokers | **Single binary, zero external middleware** (Pebble + 256-slot Raft) |
+| Local & AI sandbox startup | Starts with app server | Requires extra Redis or local Supabase stack | Heavy Compose/K8s setup; prone to sandbox readiness timeouts | 4 env vars or 1 container, verified via `GET /readyz` |
+| Per-channel durability & ordering | None built in; DIY tables & sequence numbers | Primarily transient pub/sub or short history windows | Built-in chat storage, often coupled to opinionated user tables | Built-in monotonic `message_seq` log plus `no_persist=1` signaling |
+| Reconnect recovery & multi-device sync | Refresh drops active streams; custom catch-up APIs needed | Bounded cache recovery or custom DB queries | Supported | Ordered offline sync, conversation unread state, Master/Slave device rules |
+| AI streaming & human-in-the-loop | One-way text stream; cancel, multi-device sync & approval cards require custom glue | Stream anchors, delta dedup, and terminal snapshots must be hand-rolled | Designed around human-only chat without native stream events | Native stream anchors + `POST /message/event` + `ChannelTypeAgentGroup` (`12`) |
+| Account & business data ownership | 100% owned by your backend | Owned by your backend or tied to BaaS | Often couples accounts/friends to the IM schema | **Cleanly decoupled**: your backend owns accounts, auth, and business rules |
+
+## 1. WuKongIM vs Raw SSE / DIY WebSocket for AI Applications
+
+For a single-turn, stateless prompt where losing output on page refresh is acceptable, plain HTTP `SSE` is the simplest choice. Once an AI product becomes stateful or collaborative, raw `SSE` hits structural limits:
+
+| Production AI Requirement | Cost with Raw `SSE` / Custom WebSocket | Built-In WuKongIM Mechanism |
+| --- | --- | --- |
+| Surviving page refresh or mobile backgrounding mid-generation | Stream breaks on disconnect; requires a custom Redis chunk buffer and polling endpoint | Base message (`setting=2`) commits a durable anchor; chunks append via `POST /message/event`; reconnecting clients hydrate via `POST /channel/messagesync` (`event_summary_mode: "full"`) |
+| Watching the same Agent run live on Web and Mobile simultaneously | Requires custom per-user socket routing and cross-instance pub/sub | Every authenticated device of the UID receives both `Message` and `CustomEvent` frames automatically |
+| Human-in-the-loop tool approval cards and mid-stream cancel | `SSE` is unidirectional; cancel, approval clicks, and in-place card updates need separate REST state machines | Bidirectional channel carries stream deltas, interactive approval messages, optimistic-lock `POST /message/update`, and `stream.cancel` |
+| Multi-agent rooms (Swarm) | Broadcast fanout wakes every agent and risks infinite loops | `ChannelTypeAgentGroup` (`12`) enforces `wake_uids` Selective Wakeup, derived `t1/12/<root_message_id>/<base64url(parent_id)>` Threads, and **Chain Guard** (`reason_code=31`) |
+
+See the runnable walkthroughs in [Agent Streaming Replies](/en/sdk/easy/agent-streaming) and [Multi-Agent Collaboration](/en/guide/tutorials/agent-groups).
+
+## 2. WuKongIM vs Socket.IO, Centrifugo, and Supabase Realtime
+
+- **Socket.IO**: Great for quick in-process room broadcasts, but it does not store ordered message logs, track conversation unread state, or provide offline catch-up. Scaling beyond one process requires a Redis adapter plus a separate persistence and sync layer.
+- **Centrifugo**: A strong real-time pub/sub server with optional short-term recovery windows. Choose Centrifugo when you only need live UI notifications or ephemeral pub/sub; choose WuKongIM when you also need **durable per-channel message logs, conversation lists, device-level session governance, and durable AI stream/AgentGroup primitives** without maintaining a second chat database.
+- **Supabase Realtime**: Ideal when your entire application already runs on Supabase Postgres and relies on Postgres Changes / Broadcast at moderate throughput. Choose WuKongIM when you need **dedicated high-throughput messaging (tens of thousands of Raft-fsynced messages/sec, up to a million concurrent sockets), zero database lock contention, or an independent self-hosted cluster deployment**.
+
+## 3. WuKongIM vs Multi-Service IM Stacks
+
+Some open-source IM suites bundle user registration, friend graphs, and UI templates on top of MySQL, Redis, Kafka, and Etcd.
+
+- **Choose an all-in-one social IM suite** if you want prebuilt social tables and are comfortable operating a multi-component middleware stack.
+- **Choose WuKongIM** if you **already have an application backend** (SaaS, AI copilot, customer support desk, marketplace, gaming, or IoT), want zero external middleware to operate, and want full ownership of your user identities and permissions.
+
+## 4. When to Choose Something Else
+
+WuKongIM intentionally stays focused on real-time user, device, agent, and channel communication. Pick a specialized tool instead for:
+
+- **Backend-to-backend job queues, ETL pipelines, or event streaming**: use Kafka, NATS JetStream, RabbitMQ, or a dedicated task queue.
+- **Long-horizon analytics, full-text search, or vector retrieval**: project events into ClickHouse, PostgreSQL, Elasticsearch, or a vector database.
+- **Frontend-only apps with no backend server**: WuKongIM HTTP API endpoints must stay behind a **trusted backend** and must never be exposed directly to browsers; serverless frontend-only apps should use a BaaS with client-facing row-level auth.
+
+<Cards>
+  <Card title="Build with AI Coding Agents" description="Equip Claude Code, Cursor, and Codex with v3 contracts, zero-config sandboxes, and guardrails." href="/en/guide/integration/ai-agents" />
+  <Card title="Benchmarks & Sizing" description="Inspect audited 1M-connection and 35,000 msg/s multi-host cloud benchmarks." href="/en/server/benchmarks" />
+  <Card title="Integration Architecture" description="Design the boundary between client SDKs, your trusted backend, and WuKongIM." href="/en/guide/integration/architecture" />
+</Cards>

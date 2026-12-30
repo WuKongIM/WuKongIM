@@ -42,7 +42,8 @@
 </p>
 
 > [!TIP]
-> **WuKongIM v3.0.0 が一般提供（GA）されました。** v2 または以前の v3 ベータ版からアップグレードする場合は、[アップグレード＆オフライン移行ガイド](https://docs.githubim.com/en/server/operations/upgrade-and-migration/)（`wkcli migrate`）をご確認ください。
+> - **AI コーディングエージェント（Claude Code、Codex、Cursor）で開発していますか？** 公式 Skill をインストール（`npx skills add WuKongIM/WuKongIM --skill wukongim-dev`）し、`wukongim dev` で 256 スロットの単一ノードクラスター・サンドボックスを起動するか、[`llms.txt`](https://docs.githubim.com/llms.txt) と [AI 統合ガイド](https://docs.githubim.com/en/guide/integration/ai-agents/) をエージェントに渡してください。
+> - **WuKongIM v3.0.0 が一般提供（GA）されました。** v2 または以前の v3 ベータ版からアップグレードする場合は、[アップグレード＆オフライン移行ガイド](https://docs.githubim.com/en/server/operations/upgrade-and-migration/)（`wkcli migrate`）をご確認ください。
 
 ---
 

@@ -1,0 +1,59 @@
+---
+title: 技术选型对比
+description: 客观对比 WuKongIM 与裸 SSE / WebSocket、实时推送服务及传统多组件 IM 栈的工程权衡。
+---
+
+为应用或 AI 产品选择实时通信底座时，最关键的判断维度是：**是否需要频道内严格有序的持久化历史、断线恢复、多设备同步、AI 流式增量投影，以及自托管运维复杂度**。
+
+WuKongIM 将连接网关、Pebble 消息与元数据存储、**256** 哈希槽 Multi-Raft 复制和可观测控制台整合为单个 Go 二进制（无需 MySQL、Redis、Kafka 或 Etcd）。单机部署即为**单节点集群**，与多节点部署执行完全一致的集群路径。
+
+## 方案定位速览
+
+| 维度 | 裸 HTTP SSE / 手写 WebSocket | Socket.IO / Centrifugo / Supabase Realtime | 多组件开源 IM（MySQL + Redis + Kafka + Etcd） | WuKongIM v3 |
+| --- | --- | --- | --- | --- |
+| 部署形态与外部依赖 | 无独立服务，耦合在业务进程内 | 通常依赖 Redis / PostgreSQL 做跨实例广播或状态 | 多微服务 + 3~4 种外部存储与协调中间件 | **单二进制零外部中间件**（内置 Pebble + 256 槽 Raft） |
+| 本机与 AI 沙盒启动 | 随业务服务启动 | 需额外拉起 Redis 或本地 Supabase 栈 | 容器编排重，沙盒环境易因依赖未就绪失败 | 4 个环境变量或单容器秒级就绪，`/readyz` 探针确认 |
+| 频道持久化与严格序号 | 无，需自行建表与编号 | 以瞬时 Pub/Sub 为主，持久历史需业务库自建 | 内置完整聊天存储，通常绑定固定账号/好友模型 | 内置每频道单调 `message_seq` 持久化与 `no_persist=1` 双模 |
+| 断线补偿与多设备同步 | 刷新或切后台即断流，需手写补拉协议 | 提供有限短期缓存或需回查业务数据库 | 支持多端同步 | 原生离线按序补齐、会话未读同步、Master/Slave 多端互踢 |
+| AI 流式与人机协同 | 单向文本流；中途取消、多端同步与审批卡片需自研胶水 | 需自行设计流锚点、幂等分片合并与终态快照 | 面向传统人工聊天设计，缺少原生流事件与按需唤醒 | 原生流式锚点 + `POST /message/event` + `ChannelTypeAgentGroup`（`12`） |
+| 账号与业务数据归属 | 100% 业务自持 | 业务自持或绑定 BaaS | 常内置耦合的业务用户/好友表 | **彻底解耦**：账号、关系与业务权限 100% 留在你的后端 |
+
+## 1. 对比裸 SSE / 手写 WebSocket（AI 应用与流式交互）
+
+单轮、无需跨端恢复的简单问答，用标准 HTTP `SSE` 最直接。但当 AI 产品进入生产阶段，裸 `SSE` 会迅速遇到结构性瓶颈：
+
+| 真实生产需求 | 裸 `SSE` / 自建 WebSocket 的代价 | WuKongIM 的内建机制 |
+| --- | --- | --- |
+| 页面刷新或手机切后台恢复 | 连接断开即丢失生成中的流，后端需额外维护 Redis 缓冲与轮询接口 | 基础消息（`setting=2`）落盘定序，增量走 `POST /message/event`，重连后通过 `POST /channel/messagesync`（`event_summary_mode: "full"`）一次拉取最新快照 |
+| 手机与电脑多端同时观看同一 Agent 执行 | 需自己维护用户级连接路由表与跨实例 Pub/Sub | 同一 UID 多设备连接自动收到同一频道的 `Message` 与 `CustomEvent` |
+| 工具调用审批（Human-in-the-loop）与中途打断 | `SSE` 仅单向下行，取消、人工确认卡片和状态回写需另起一套 HTTP 状态机 | 同一双向通道承载流式增量、审批交互消息、`POST /message/update` 乐观锁更新与 `stream.cancel` 终态 |
+| 多 Agent 群聊协作（Swarm） | 全员广播易引发 Token 风暴与死循环 | `ChannelTypeAgentGroup`（`12`）提供 `wake_uids` 选择性唤醒（Selective Wakeup）、派生 Thread（`t1/12/<root_message_id>/<base64url(parent_id)>`）与内核防循环护栏 Chain Guard（`reason_code=31`） |
+
+进一步了解可运行实现：[Agent 流式回复](/zh/sdk/easy/agent-streaming) 与 [多 Agent 协作](/zh/guide/tutorials/agent-groups)。
+
+## 2. 对比 Socket.IO、Centrifugo 与 Supabase Realtime
+
+- **Socket.IO**：非常适合进程内快速原型与房间广播，但不内置持久化消息日志、离线游标同步或十万人群扇出背压；多实例扩展需自行引入 Redis Adapter 并自己实现消息存储与重连对账。
+- **Centrifugo**：优秀的纯实时 Pub/Sub 网关，提供短期内存/Redis 历史窗口。如果你的产品只需要仪表盘实时刷新或短期频道推送，Centrifugo 很轻量；如果你的产品还需要**长期持久化的频道消息日志、会话列表未读体系、多端设备等级治理与原生多 Agent 房间语义**，WuKongIM 免去了再拼一套持久化聊天存储的工作。
+- **Supabase Realtime**：当你的核心业务已经深度构建在 Supabase / PostgreSQL WAL 订阅之上，且消息吞吐处于常规 BaaS 范围时非常顺手；当你需要**高吞吐持久聊天（单集群数万条/秒落盘、百万长连接）、完全脱离外部数据库锁瓶颈或独立自托管集群部署**时，WuKongIM 的专用 Pebble + Multi-Raft 引擎更合适。
+
+## 3. 对比多组件传统开源 IM 栈
+
+部分开源 IM 系统内置了注册登录、好友关系、群审批乃至完整前端工程，同时依赖 MySQL、Redis、Kafka、Etcd/ZooKeeper 等多套基础设施。
+
+- **选择全栈业务型 IM**：适合希望直接复用现成社交产品表结构，且团队具备多中间件运维能力的场景（也可以参考基于 WuKongIM 构建的开源业务层产品）。
+- **选择 WuKongIM**：适合**已有自己的账号与业务后端**（电商、SaaS、AI 助手、客服工作台、游戏、IoT），不希望引入外部中间件运维负担，也不希望把核心用户关系耦合进第三方 IM 数据库的团队。
+
+## 4. 什么时候不该选 WuKongIM
+
+保持清晰的工程边界同样重要——以下需求建议直接选择专用基础设施：
+
+- **跨微服务的通用异步任务队列、ETL 或大数据流处理**：请选择 Kafka、NATS JetStream、RabbitMQ 或云任务队列。
+- **长周期离线分析、全文检索或向量检索**：请将业务事件沉淀至 ClickHouse、PostgreSQL、Elasticsearch 或专用向量库。
+- **完全不想编写任何后端服务的纯前端静态托管应用**：WuKongIM HTTP API 必须置于**受信业务后端**之后，不可直接暴露给浏览器客户端；无后端项目更适合直接带客户端 RLS 鉴权的托管 BaaS。
+
+<Cards>
+  <Card title="AI 编程接入指南" description="让 Claude Code、Cursor、Codex 等 AI 工具一次跑通 WuKongIM v3。" href="/zh/guide/integration/ai-agents" />
+  <Card title="性能基准与选型" description="查看经机器审计的阿里云百万连接与 35,000 msg/s 实测数据。" href="/zh/server/benchmarks" />
+  <Card title="集成架构" description="设计客户端、受信业务后端与 WuKongIM 集群的职责边界。" href="/zh/guide/integration/architecture" />
+</Cards>

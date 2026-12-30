@@ -82,6 +82,7 @@ func (s *Server) registerMessageRoutes() {
 func (s *Server) handleSendMessage(c *gin.Context) {
 	var req sendMessageRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		setErrorHint(c, describeJSONBindHint(err, ""))
 		writeSendJSONError(c, http.StatusBadRequest, "invalid request")
 		return
 	}
@@ -94,21 +95,25 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 	}
 	requestScoped := len(req.Subscribers) > 0
 	if req.Payload == "" {
+		setErrorHint(c, "supply non-empty standard Base64-encoded bytes in payload")
 		writeSendJSONError(c, http.StatusBadRequest, "invalid request")
 		return
 	}
 	if requestScoped {
 		if req.ChannelID != "" {
+			setErrorHint(c, "omit channel_id when sending to explicit subscribers with sync_once=1")
 			writeSendJSONError(c, http.StatusBadRequest, "invalid request")
 			return
 		}
 	} else if req.ChannelID == "" || req.ChannelType == 0 {
+		setErrorHint(c, "provide non-empty channel_id and channel_type (e.g. 1=person, 2=group, 12=agent_group)")
 		writeSendJSONError(c, http.StatusBadRequest, "invalid request")
 		return
 	}
 
 	payload, err := base64.StdEncoding.DecodeString(req.Payload)
 	if err != nil {
+		setErrorHint(c, "payload must be standard Base64-encoded bytes (e.g. Base64 of JSON payload)")
 		writeSendJSONError(c, http.StatusBadRequest, "invalid payload")
 		return
 	}
@@ -139,11 +144,13 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 	if req.ThreadRootMessageID != "" {
 		threadRootRaw := strings.TrimSpace(req.ThreadRootMessageID)
 		if requestScoped || syncOnce || channelType == frame.ChannelTypeThread || (channelType != frame.ChannelTypePerson && channelType != frame.ChannelTypeGroup && channelType != frame.ChannelTypeAgentGroup) {
+			setErrorHint(c, "thread_root_message_id is only valid on parent channel_type 1, 2, or 12 without sync_once or subscribers")
 			writeSendJSONError(c, http.StatusBadRequest, "invalid request")
 			return
 		}
 		rootID, ok := runtimechannelid.ParseStrictPositiveUint64(threadRootRaw)
 		if !ok {
+			setErrorHint(c, "thread_root_message_id must be a canonical positive decimal uint64 string")
 			writeSendJSONError(c, http.StatusBadRequest, "invalid request")
 			return
 		}
@@ -153,6 +160,7 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 			RootMessageID:     rootID,
 		})
 		if encErr != nil {
+			setErrorHint(c, "channel_id cannot be encoded as a derived thread channel; verify parent channel_id length and characters")
 			writeSendJSONError(c, http.StatusBadRequest, "invalid channel id")
 			return
 		}
@@ -165,6 +173,7 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 		if raw := strings.TrimSpace(req.AgentRouting.CausationMsgID); raw != "" {
 			parsedID, ok := runtimechannelid.ParseStrictPositiveUint64(raw)
 			if !ok {
+				setErrorHint(c, "agent_routing.causation_msg_id must be a canonical positive decimal uint64 string")
 				writeSendJSONError(c, http.StatusBadRequest, "invalid agent_routing")
 				return
 			}
@@ -178,6 +187,7 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 			HopDepth:       req.AgentRouting.HopDepth,
 		})
 		if metaErr != nil {
+			setErrorHint(c, "agent_routing fields exceed bounds or contain invalid wake_uids / trace_id values")
 			writeSendJSONError(c, http.StatusBadRequest, "invalid agent_routing")
 			return
 		}
@@ -212,6 +222,9 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 	result, err := s.messages.Send(reqCtx, cmd)
 	if err != nil {
 		if status, msg, ok := mapSendError(err); ok {
+			if status == http.StatusBadRequest {
+				setErrorHint(c, "verify channel_id, channel_type, from_uid, setting (note setting=2 requires durable send without no_persist or sync_once), and agent_routing on POST /message/send")
+			}
 			writeSendJSONError(c, status, msg)
 			return
 		}

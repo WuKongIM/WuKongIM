@@ -22,6 +22,7 @@ import {
 } from '../lib/release-version';
 import { canonicalUrl, isPreviewBuild, siteUrl } from '../lib/shared';
 import { easySdkPlatforms, easySdkReleases } from '../lib/easy-sdk-version';
+import { requiredLLMPreambleFacts } from '../lib/llms-txt';
 import { nodeTransportServices } from '../lib/api-surface-contracts';
 import {
   RSC_REFRESH_ORIGIN,
@@ -824,10 +825,36 @@ export async function checkStaticOutput() {
         throw new Error(`${locale} release-check Markdown is missing fact: ${fact}`);
       }
     }
+
+    const comparisonMarkdown = await text(
+      `llms.mdx/${locale}/guide/product-overview/comparison/content.md`,
+    );
+    for (const fact of ['SSE', 'Socket.IO', 'Centrifugo', 'Supabase Realtime', '256']) {
+      if (!comparisonMarkdown.includes(fact)) {
+        throw new Error(`${locale} comparison Markdown is missing fact: ${fact}`);
+      }
+    }
+
+    const aiAgentsMarkdown = await text(
+      `llms.mdx/${locale}/guide/integration/ai-agents/content.md`,
+    );
+    for (const fact of ['wukongim-dev', 'WK_NODE_ID=1', 'message_idstr', 'POST /message/event']) {
+      if (!aiAgentsMarkdown.includes(fact)) {
+        throw new Error(`${locale} ai-agents Markdown is missing fact: ${fact}`);
+      }
+    }
   }
 
   const llmsIndex = await text('llms.txt');
   const llmsFull = await text('llms-full.txt');
+  for (const preambleFact of requiredLLMPreambleFacts) {
+    if (!llmsIndex.includes(preambleFact)) {
+      throw new Error(`llms.txt is missing orientation preamble fact: ${preambleFact}`);
+    }
+    if (!llmsFull.includes(preambleFact)) {
+      throw new Error(`llms-full.txt is missing orientation preamble fact: ${preambleFact}`);
+    }
+  }
   for (const fact of [
     'const: `200`',
     'Referenced schema — `LegacyMessage`',

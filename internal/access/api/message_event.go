@@ -40,14 +40,17 @@ type appendMessageEventResponse struct {
 func (s *Server) handleMessageEventAppend(c *gin.Context) {
 	var req appendMessageEventRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		setErrorHint(c, describeJSONBindHint(err, ""))
 		writeJSONError(c, "数据格式有误！")
 		return
 	}
 	if s == nil || s.messages == nil {
+		setErrorHint(c, "message usecase is not configured on this HTTP server")
 		writeJSONError(c, "message usecase not configured")
 		return
 	}
 	if req.Headers != nil {
+		setErrorHint(c, "omit headers (or set headers to null) on POST /message/event requests")
 		writeJSONError(c, "message event headers are not supported")
 		return
 	}
@@ -82,6 +85,14 @@ func (s *Server) handleMessageEventAppend(c *gin.Context) {
 		if errors.Is(err, messageusecase.ErrMessageEventNotAllowed) {
 			c.JSON(http.StatusForbidden, gin.H{"msg": err.Error(), "status": http.StatusForbidden})
 			return
+		}
+		switch {
+		case errors.Is(err, messageusecase.ErrStreamBaseRequired):
+			setErrorHint(c, "commit a durable base message via POST /message/send with setting=2 and matching channel_id, channel_type, from_uid, and client_msg_no before calling POST /message/event")
+		case errors.Is(err, messageusecase.ErrChannelNotFound):
+			setErrorHint(c, "create non-person channels via POST /channel and commit a durable base message via POST /message/send (with setting=2 for AI streaming) before calling POST /message/event")
+		default:
+			setErrorHint(c, "verify required channel_id, channel_type, client_msg_no, event_id, event_type (stream.open|stream.delta|stream.close|stream.error|stream.cancel|stream.snapshot|stream.finish), and note wake_uids/wake_all are valid only on stream.finish in AgentGroup (12) or t1/12/... threads")
 		}
 		writeJSONError(c, err.Error())
 		return

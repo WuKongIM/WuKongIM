@@ -165,7 +165,7 @@ interface FullSDKAdvancedPage {
   description: LocalizedText;
 }
 
-interface FullSDKPlatform {
+export interface FullSDKPlatform {
   slug: 'android' | 'ios' | 'javascript' | 'flutter' | 'harmonyos';
   label: string;
   packageName: string;
@@ -259,8 +259,8 @@ function publishedFullSDKPlatformGroup(platform: FullSDKPlatform): NavigationGro
   );
 }
 
-function publishedAndroidSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup({
+export const fullSdkPlatforms: readonly FullSDKPlatform[] = [
+  {
     slug: 'android',
     label: 'Android',
     packageName: 'WuKongIMAndroidSDK',
@@ -282,11 +282,8 @@ function publishedAndroidSDKGroup(): NavigationGroup {
         'Connect media upload and fill message history when local data is incomplete.',
       ),
     ],
-  });
-}
-
-function publishedIOSSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup({
+  },
+  {
     slug: 'ios',
     label: 'iOS',
     packageName: 'WuKongIMSDK',
@@ -308,11 +305,8 @@ function publishedIOSSDKGroup(): NavigationGroup {
         'Connect image and voice upload and synchronize history when local messages are incomplete.',
       ),
     ],
-  });
-}
-
-function publishedJavaScriptSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup({
+  },
+  {
     slug: 'javascript',
     label: 'JavaScript / Web',
     packageName: 'wukongimjssdk',
@@ -334,11 +328,8 @@ function publishedJavaScriptSDKGroup(): NavigationGroup {
         'Connect offline synchronization and migrate the retired UniApp SDK to the JavaScript SDK.',
       ),
     ],
-  });
-}
-
-function publishedFlutterSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup({
+  },
+  {
     slug: 'flutter',
     label: 'Flutter',
     packageName: 'wukongimfluttersdk',
@@ -360,11 +351,8 @@ function publishedFlutterSDKGroup(): NavigationGroup {
         'Connect media upload and fill message history when local data is incomplete.',
       ),
     ],
-  });
-}
-
-function publishedHarmonyOSSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup({
+  },
+  {
     slug: 'harmonyos',
     label: 'HarmonyOS',
     packageName: '@wukong/wkim',
@@ -386,8 +374,8 @@ function publishedHarmonyOSSDKGroup(): NavigationGroup {
         'Connect image or voice messages and fill history when local data is incomplete.',
       ),
     ],
-  });
-}
+  },
+];
 
 function publishedEasySDKGroup(): NavigationGroup {
   return publishedGroup(
@@ -508,11 +496,7 @@ function publishedWuKongIMSDKGroup(): NavigationGroup {
           '用简单语言理解 UID、Token、频道、消息状态、会话和 Provider。',
           'Understand UIDs, tokens, Channels, message states, Conversations, and providers in plain language.',
         ),
-        publishedAndroidSDKGroup(),
-        publishedIOSSDKGroup(),
-        publishedJavaScriptSDKGroup(),
-        publishedFlutterSDKGroup(),
-        publishedHarmonyOSSDKGroup(),
+        ...fullSdkPlatforms.map(publishedFullSDKPlatformGroup),
         publishedPage(
           'wukongim/upgrade',
           '升级 SDK',
@@ -600,6 +584,13 @@ export const domains: DocumentationDomain[] = [
             'Use Cases',
             '判断聊天、通知、客服及扩展场景如何使用 WuKongIM。',
             'Maps chat, notifications, customer service, and extended scenarios to WuKongIM.',
+          ),
+          publishedPage(
+            'comparison',
+            '技术选型对比',
+            'Technology Comparison',
+            '对比裸 SSE / WebSocket、Socket.IO、Centrifugo、Supabase Realtime 与多组件 IM 栈的工程边界。',
+            'Compares WuKongIM with raw SSE/WebSocket, Socket.IO, Centrifugo, Supabase Realtime, and multi-service IM stacks.',
           ),
         ],
       ),
@@ -732,6 +723,13 @@ export const domains: DocumentationDomain[] = [
             'Plugin Extensions',
             '说明插件的适用问题、生命周期和安全边界。',
             'Explains suitable plugin use cases, lifecycle, and security boundaries.',
+          ),
+          publishedPage(
+            'ai-agents',
+            'AI 编程接入指南',
+            'Build with AI Coding Agents',
+            '为 AI 编程代理配置零依赖单节点集群沙盒、官方 Skill、OpenAPI 契约与 v3 防幻觉规则。',
+            'Configure zero-config single-node cluster sandboxes, the official Skill, OpenAPI contracts, and v3 guardrails for AI coding agents.',
           ),
           publishedPage(
             'acceptance',

@@ -19,10 +19,15 @@ type updateTokenRequest struct {
 func (s *Server) handleUpdateToken(c *gin.Context) {
 	var req updateTokenRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		setErrorHint(c, describeJSONBindHint(
+			err,
+			"device_flag: 0=APP, 1=WEB, 2=PC, 99=SYSTEM; device_level: 0=Slave, 1=Master",
+		))
 		c.JSON(http.StatusBadRequest, gin.H{"msg": "invalid request", "status": http.StatusBadRequest})
 		return
 	}
 	if err := s.requireUserUsecase(); err != nil {
+		setErrorHint(c, "user usecase is not configured on this HTTP server")
 		writeJSONError(c, err.Error())
 		return
 	}
@@ -34,6 +39,7 @@ func (s *Server) handleUpdateToken(c *gin.Context) {
 		DeviceID:    req.DeviceID,
 	})
 	if err != nil {
+		setErrorHint(c, "provide non-empty uid and token, device_flag in {0=APP, 1=WEB, 2=PC, 99=SYSTEM}, device_level in {0=Slave, 1=Master}, and optional device_id <= 128 bytes")
 		writeJSONError(c, err.Error())
 		return
 	}

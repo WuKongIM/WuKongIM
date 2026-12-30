@@ -1,0 +1,24 @@
+{
+  "name": "@wukongim/ai-stream-backend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-dependency Node.js/TypeScript trusted-backend client and AI text-stream bridge for WuKongIM v3.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.mts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "AGENTS.md",
+    "README.md",
+    "src/"
+  ],
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

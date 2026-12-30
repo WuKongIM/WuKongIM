@@ -12,3 +12,6 @@ dependencies = []
 
 [tool.setuptools.packages.find]
 include = ["wukongim_agent_worker*"]
+
+[tool.setuptools.package-data]
+wukongim_agent_worker = ["AGENTS.md"]

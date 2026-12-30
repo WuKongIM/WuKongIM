@@ -1,0 +1,4 @@
+interface:
+  display_name: "WuKongIM Application Developer"
+  short_description: "Build chat, durable AI streaming, and multi-agent apps on WuKongIM v3"
+  default_prompt: "Use $wukongim-dev to integrate WuKongIM v3 with a trusted-backend boundary, single-node cluster sandbox, and v3 SDK/HTTP contracts."

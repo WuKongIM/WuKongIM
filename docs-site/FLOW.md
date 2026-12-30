@@ -30,7 +30,9 @@ summary: Owns the bilingual static v3 documentation site, shared navigation, pub
 1. Navigation metadata generates locale-equal menus, tabs, static parameters,
    publication planning, and machine-readable inclusion.
 2. Published bilingual MDX feeds pages, search, sitemap, LLM output, and
-   per-page Markdown. Planned and unknown content fail closed.
+   per-page Markdown (`lib/llms-txt.ts` prepends a release- and SDK-manifest-resolved
+   v3 orientation header ahead of `/llms.txt` and `/llms-full.txt`). Planned and
+   unknown content fail closed.
 3. The full SDK path starts at `/sdk`, explains shared concepts once, then uses
    the same task sequence for Android, iOS, JavaScript/Web, Flutter, and
    HarmonyOS: quickstart, connection, messages, conversations, channels,
@@ -63,7 +65,8 @@ summary: Owns the bilingual static v3 documentation site, shared navigation, pub
    WKProto, JSON-RPC, and private interfaces remain protocol documentation.
 7. `lib/release-version.ts` treats the latest exact root Changelog version
    heading as the current public release, validates an expected release tag,
-   derives its container tag, and replaces only reviewed MDX placeholders.
+   derives its container tag, and supplies the shared release loader for
+   reviewed MDX placeholders and LLM orientation output.
 8. Static export writes `out/`; all checks run before that exact Pages artifact
    uploads. The build derives an inert, fixed-origin, ordered, unique, bounded RSC
    URL inventory from physical page pairs and retains hidden files such as `.nojekyll`.

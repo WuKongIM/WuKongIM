@@ -1,0 +1,41 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "WuKongIM",
+  "description": "High-performance distributed messaging, AI streaming, and multi-agent infrastructure (WuKongIM v3) with 256 hash slots, Raft durability, EasySDK, full WuKongIMSDK, and wkagentmcp.",
+  "folders": [
+    "docs-site/content/docs",
+    "docs-site/examples",
+    ".agents/skills/wukongim-dev",
+    "cmd/wkagentmcp"
+  ],
+  "excludeFolders": [
+    "docs",
+    "internal",
+    "pkg",
+    "test",
+    "scripts",
+    "web",
+    "demo",
+    "packaging",
+    "docker",
+    "configs",
+    "resources",
+    ".github",
+    "docs-site/out",
+    "docs-site/node_modules",
+    "docs-site/.next",
+    "docs-site/public"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md"
+  ],
+  "rules": [
+    "Every WuKongIM v3 deployment is a 256-hash-slot cluster; describe a one-node deployment as a single-node cluster and boot local sandboxes with `wukongim dev --output json` (polling `GET /readyz` before testing).",
+    "Keep all WuKongIM HTTP API (`:5001`) routes (`/user/token`, `/route`, `/route/batch`, `/channel*`, `/message/*`, `/conversation/*`) strictly inside a trusted backend (BFF); browsers and mobile apps connect only to Gateway WebSocket (`:5200`) or TCP (`:5100`).",
+    "Base64-encode `payload` on HTTP `POST /message/send` (whereas `easyjssdk` `im.send(...)` takes plain JSON objects), and inspect the `X-WK-Error-Hint` response header on any HTTP `400` error for self-healing remediation.",
+    "Preserve 63-bit Snowflake message IDs without JS `Number` precision loss: read string `message_idstr` on `/channel/messagesync`, `/conversation/list`, `/messages`, and webhooks, and extract raw decimal digits for `message_id` on `POST /message/send`.",
+    "For durable AI streaming replies, commit a persistent base message with `setting=2` (`SettingStream`) and wait for `reason == 1` before serially appending `POST /message/event` (`stream.open` -> `stream.delta` -> `stream.finish` with `payload.snapshot`), or use `WuKongBackendClient.pipeTextStream`; recover offline streams via `POST /channel/messagesync` with `event_summary_mode: \"full\"`.",
+    "For `ChannelTypeAgentGroup = 12`, member `actor_kind` is immutable (`409 actor_kind_immutable`), selective wakeup uses `agent_routing.wake_uids` on `POST /message/send` but top-level `wake_uids` on `POST /message/event` (`stream.finish`), Chain Guard returns `reason_code = 31`, and derived Threads use `t1/<parent_type>/<root_message_id>/<base64url(parent_id)>`.",
+    "Never install retired `wukongimuniappsdk` and never manually set `config.platform` on `wukongimjssdk@1.3.5` (auto-detects `uni.connectSocket`, `wx.connectSocket`, or native `WebSocket`). Use `https://docs.githubim.com/llms.txt` and `https://docs.githubim.com/contracts/product-http.openapi.json` for exact v3 schemas."
+  ]
+}

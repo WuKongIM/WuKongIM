@@ -42,7 +42,8 @@
 </p>
 
 > [!TIP]
-> **WuKongIM v3.0.0 is now generally available.** Upgrading from v2 or an earlier v3 beta? Read the [upgrade & offline migration guide](https://docs.githubim.com/en/server/operations/upgrade-and-migration/) (`wkcli migrate`).
+> - **Building with AI coding agents (Claude Code, Codex, Cursor)?** Install the official Skill (`npx skills add WuKongIM/WuKongIM --skill wukongim-dev`), boot an isolated 256-slot single-node cluster sandbox with `wukongim dev`, or point your agent to [`llms.txt`](https://docs.githubim.com/llms.txt) and the [AI integration guide](https://docs.githubim.com/en/guide/integration/ai-agents/).
+> - **WuKongIM v3.0.0 is now generally available.** Upgrading from v2 or an earlier v3 beta? Read the [upgrade & offline migration guide](https://docs.githubim.com/en/server/operations/upgrade-and-migration/) (`wkcli migrate`).
 
 ---
 

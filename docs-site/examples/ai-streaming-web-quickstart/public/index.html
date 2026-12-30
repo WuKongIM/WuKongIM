@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WuKongIM v3 — Full-Stack AI Streaming Starter</title>
+    <style>
+      :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+      body { margin: 0; background: #0d1117; color: #e6edf3; display: flex; flex-direction: column; min-height: 100vh; }
+      header { padding: 14px 20px; border-bottom: 1px solid #30363d; display: flex; justify-content: space-between; align-items: center; }
+      header h1 { font-size: 16px; margin: 0; }
+      .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #21262d; border: 1px solid #30363d; }
+      main { flex: 1; max-width: 780px; width: 100%; margin: 0 auto; padding: 20px; box-sizing: border-box; display: flex; flex-direction: column; gap: 12px; }
+      .msg { padding: 12px 14px; border-radius: 12px; line-height: 1.5; white-space: pre-wrap; max-width: 85%; }
+      .msg.user { align-self: flex-end; background: #1f6feb; color: #fff; }
+      .msg.assistant { align-self: flex-start; background: #161b22; border: 1px solid #30363d; }
+      .meta { display: block; margin-top: 6px; font-size: 11px; color: #8b949e; }
+      footer { border-top: 1px solid #30363d; padding: 14px 20px; background: #161b22; }
+      form { max-width: 780px; margin: 0 auto; display: flex; gap: 10px; }
+      input { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3; font-size: 14px; }
+      button { padding: 10px 16px; border-radius: 8px; border: 0; font-weight: 600; cursor: pointer; }
+      button.primary { background: #238636; color: #fff; }
+      button.danger { background: #da3633; color: #fff; }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>WuKongIM v3 · Durable AI Streaming Starter</h1>
+      <span id="status" class="pill">Connecting…</span>
+    </header>
+    <main id="messages"></main>
+    <footer>
+      <form id="composer">
+        <input id="prompt" placeholder="Ask anything — click Stop mid-reply or reload the page to test recovery…" autocomplete="off" />
+        <button id="send" class="primary" type="submit">Send</button>
+        <button id="stop" class="danger" type="button" disabled>Stop Generating</button>
+      </form>
+    </footer>
+    <script type="module" src="/app.mjs"></script>
+  </body>
+</html>
