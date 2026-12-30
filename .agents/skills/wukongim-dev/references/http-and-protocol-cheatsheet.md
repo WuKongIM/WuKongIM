@@ -64,6 +64,6 @@
 - `reason_code = 25` (`ReasonSendBan`): Blocked by a User Send Ban or Channel Send Ban.
 - `reason_code = 30` (`ReasonSystemBusy`): Server admission saturated; retry with backoff and the same `client_msg_no`.
 - `reason_code = 31` (`ReasonAgentLoopLimitExceeded`): `ChannelTypeAgentGroup` Chain Guard hit `max_consecutive_agent_turns` or `max_hop_depth`; pause automatic agent retries until a `human` member sends a durable message.
-- HTTP `400`: Invalid JSON, unencoded non-Base64 `payload`, missing `client_msg_no`/`event_id`, or `GET /channel/members` `limit > 256`.
+- HTTP `400`: Invalid JSON, unencoded non-Base64 `payload` (or raw JSON object `payload` on `/message/send`), missing `setting=2` base anchor or nested `agent_routing` (instead of top-level `wake_uids`) on `/message/event`, missing `client_msg_no`/`event_id`, or `GET /channel/members` `limit > 256`. Inspect the `X-WK-Error-Hint` response header on `/message/send`, `/message/event`, and `/user/token` for exact self-healing remediation guidance.
 - HTTP `409`: Optimistic-lock conflict on `/message/update` or `actor_kind_immutable` on AgentGroup member update.
 - HTTP `503` (`MaintenanceError` / `RetryRequiredError`): Node not ready yet, slot leader election in flight, or `restore maintenance is active`; back off and retry idempotently with the same `client_msg_no` / `event_id`.

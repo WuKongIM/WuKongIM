@@ -82,7 +82,9 @@ func (s *Server) registerMessageRoutes() {
 func (s *Server) handleSendMessage(c *gin.Context) {
 	var req sendMessageRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		writeSendJSONError(c, http.StatusBadRequest, "invalid request")
+		msg, hint := describeSendBindError(err)
+		setErrorHint(c, hint)
+		writeSendJSONError(c, http.StatusBadRequest, msg)
 		return
 	}
 	if req.FromUID == "" {
@@ -94,21 +96,25 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 	}
 	requestScoped := len(req.Subscribers) > 0
 	if req.Payload == "" {
-		writeSendJSONError(c, http.StatusBadRequest, "invalid request")
+		setErrorHint(c, "supply non-empty standard Base64-encoded bytes in payload")
+		writeSendJSONError(c, http.StatusBadRequest, "invalid request: payload is required (base64-encoded bytes)")
 		return
 	}
 	if requestScoped {
 		if req.ChannelID != "" {
-			writeSendJSONError(c, http.StatusBadRequest, "invalid request")
+			setErrorHint(c, "omit channel_id when sending to explicit subscribers with sync_once=1")
+			writeSendJSONError(c, http.StatusBadRequest, "invalid request: subscribers cannot be combined with channel_id")
 			return
 		}
 	} else if req.ChannelID == "" || req.ChannelType == 0 {
-		writeSendJSONError(c, http.StatusBadRequest, "invalid request")
+		setErrorHint(c, "provide non-empty channel_id and channel_type (e.g. 1=person, 2=group, 12=agent_group)")
+		writeSendJSONError(c, http.StatusBadRequest, "invalid request: channel_id and channel_type are required (e.g. 1=person, 2=group, 12=agent_group)")
 		return
 	}
 
 	payload, err := base64.StdEncoding.DecodeString(req.Payload)
 	if err != nil {
+		setErrorHint(c, "payload must be standard Base64-encoded bytes (e.g. Base64 of JSON payload)")
 		writeSendJSONError(c, http.StatusBadRequest, "invalid payload")
 		return
 	}
@@ -139,12 +145,14 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 	if req.ThreadRootMessageID != "" {
 		threadRootRaw := strings.TrimSpace(req.ThreadRootMessageID)
 		if requestScoped || syncOnce || channelType == frame.ChannelTypeThread || (channelType != frame.ChannelTypePerson && channelType != frame.ChannelTypeGroup && channelType != frame.ChannelTypeAgentGroup) {
-			writeSendJSONError(c, http.StatusBadRequest, "invalid request")
+			setErrorHint(c, "thread_root_message_id is only valid on parent channel_type 1, 2, or 12 without sync_once or subscribers")
+			writeSendJSONError(c, http.StatusBadRequest, "invalid request: thread_root_message_id requires parent channel_type 1, 2, or 12 without sync_once or subscribers")
 			return
 		}
 		rootID, ok := runtimechannelid.ParseStrictPositiveUint64(threadRootRaw)
 		if !ok {
-			writeSendJSONError(c, http.StatusBadRequest, "invalid request")
+			setErrorHint(c, "thread_root_message_id must be a canonical positive decimal uint64 string")
+			writeSendJSONError(c, http.StatusBadRequest, "invalid request: thread_root_message_id must be a positive decimal uint64 string")
 			return
 		}
 		encoded, encErr := runtimechannelid.EncodeThreadChannel(runtimechannelid.ThreadChannel{

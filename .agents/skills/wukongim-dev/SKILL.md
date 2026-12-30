@@ -21,7 +21,11 @@ Before writing or testing client integration code, spin up a 256-slot
 for a development sandbox:
 
 ```bash
-# Option A: From a local wukongim binary (or `GOWORK=off go run ./cmd/wukongim`)
+# Option A (Recommended): Zero-config 256-slot single-node cluster sandbox
+# (`--output json` emits a single-line JSON readiness record; ephemeral data_dir auto-cleans on SIGINT/SIGTERM)
+wukongim dev --output json
+
+# Equivalent environment-only startup (supported on every v3.x binary):
 WK_NODE_ID=1 \
 WK_NODE_DATA_DIR="$(mktemp -d)" \
 WK_CLUSTER_LISTEN_ADDR="127.0.0.1:7001" \
@@ -151,6 +155,10 @@ handoffs:
   `POST /channel/member_attributes` only for `wake_mode` and `read_only`.
 - **Never append `/message/event` before base message commit**: Wait for base
   message quorum commit (`reason == 1`) with `setting=2`.
+- **Inspect `X-WK-Error-Hint` on HTTP `400` responses**: `/message/send`,
+  `/message/event`, and `/user/token` attach actionable self-healing remediation
+  hints in the `X-WK-Error-Hint` response header without breaking legacy JSON
+  error envelopes.
 
 ## 5. Reference Material
 

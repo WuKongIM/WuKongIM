@@ -36,6 +36,8 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"no MySQL, Redis, Kafka, or Etcd",
 		"trusted backend",
 		"Never expose the WuKongIM HTTP API",
+		"wukongim dev",
+		"--output json",
 		"WK_NODE_ID=1",
 		"--entrypoint /usr/local/bin/wukongim",
 		"WK_LOG_DIR=/var/lib/wukongim/logs",
@@ -130,6 +132,7 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"reason_code = 13` (`ReasonNotInWhitelist`)",
 		"reason_code = 25` (`ReasonSendBan`)",
 		"reason_code = 31` (`ReasonAgentLoopLimitExceeded`)",
+		"X-WK-Error-Hint",
 	} {
 		require.Contains(t, cheatsheetRef, required)
 	}

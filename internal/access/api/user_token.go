@@ -19,7 +19,13 @@ type updateTokenRequest struct {
 func (s *Server) handleUpdateToken(c *gin.Context) {
 	var req updateTokenRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"msg": "invalid request", "status": http.StatusBadRequest})
+		msg, hint := describeLegacyBindError(
+			err,
+			"invalid request",
+			"device_flag: 0=APP, 1=WEB, 2=PC, 99=SYSTEM; device_level: 0=Slave, 1=Master",
+		)
+		setErrorHint(c, hint)
+		c.JSON(http.StatusBadRequest, gin.H{"msg": msg, "status": http.StatusBadRequest})
 		return
 	}
 	if err := s.requireUserUsecase(); err != nil {

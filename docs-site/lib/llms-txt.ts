@@ -10,6 +10,8 @@ export const requiredLLMPreambleFacts = [
   'single-node cluster',
   '256 hash slots',
   'no MySQL, Redis, Kafka, or Etcd',
+  'wukongim dev',
+  'X-WK-Error-Hint',
   '--entrypoint /usr/local/bin/wukongim',
   'WK_LOG_DIR=/var/lib/wukongim/logs',
   '.agents/skills/wukongim-dev',
@@ -56,9 +58,9 @@ export function renderLLMPreamble(release: ReleaseVersion): string {
     '## Architecture & Sandbox Fast Path for AI Coding Agents',
     '',
     '- **Unified cluster semantics**: Every deployment is a cluster. A one-node deployment is a **single-node cluster** executing the same **256 hash slots** and Raft commit path as a multi-node cluster.',
-    '- **Zero-config local sandbox**: Start a single-node cluster without writing a TOML file using `WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wukongim-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim` (or in Docker with `--entrypoint /usr/local/bin/wukongim -e WK_NODE_ID=1 -e WK_NODE_DATA_DIR=/var/lib/wukongim -e WK_LOG_DIR=/var/lib/wukongim/logs -e WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 -e WK_API_LISTEN_ADDR=0.0.0.0:5001 ghcr.io/wukongim/wukongim:' +
+    '- **Zero-config local sandbox**: Start an isolated 256-slot single-node cluster in one command with `wukongim dev` (`wukongim dev --output json` for automated harnesses, auto-cleaning its ephemeral `data_dir` on exit), via env vars `WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wukongim-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim`, or in Docker with `--entrypoint /usr/local/bin/wukongim -e WK_NODE_ID=1 -e WK_NODE_DATA_DIR=/var/lib/wukongim -e WK_LOG_DIR=/var/lib/wukongim/logs -e WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 -e WK_API_LISTEN_ADDR=0.0.0.0:5001 ghcr.io/wukongim/wukongim:' +
       release.imageTag +
-      '`), then poll `GET http://127.0.0.1:5001/readyz` for `{"ready":true}`.',
+      '`, then poll `GET http://127.0.0.1:5001/readyz` for `{"ready":true}`.',
     '- **Repository Skill for coding agents**: Load `.agents/skills/wukongim-dev` (`SKILL.md` + `references/`) when scaffolding chat, durable AI streaming, or multi-agent collaboration.',
     '- **Selection & AI integration guides**:',
     '  - Technology comparison (vs raw SSE, WebSocket, Socket.IO, Centrifugo, Supabase Realtime, and multi-service IM stacks): `/en/guide/product-overview/comparison` · `/zh/guide/product-overview/comparison`',
@@ -75,7 +77,7 @@ export function renderLLMPreamble(release: ReleaseVersion): string {
     '## Critical v3 Invariants & Anti-Hallucination Rules',
     '',
     '- **Trusted-backend boundary**: Never expose the **WuKongIM HTTP API** (`:5001`) directly to browsers, mobile apps, or untrusted clients. Provision tokens (`POST /user/token`), gateway routes (`GET /route`, `POST /route/batch`), channels, and history sync exclusively inside your **trusted backend**.',
-    '- **Base64 HTTP payloads**: `POST /message/send` requires a **Base64**-encoded `payload` string; `easyjssdk` `im.send(...)` accepts JSON-serializable objects directly.',
+    '- **Base64 HTTP payloads & self-healing `400` hints**: `POST /message/send` requires a **Base64**-encoded `payload` string (`easyjssdk` `im.send(...)` accepts JSON-serializable objects directly). On HTTP `400` responses from `/message/send`, `/message/event`, and `/user/token`, inspect the `X-WK-Error-Hint` response header for exact remediation guidance.',
     '- **63-bit Snowflake ID safety**: Always read and store `message_idstr` (decimal string) on `POST /channel/messagesync`, `POST /conversation/list`, `POST /messages`, and Webhook payloads; on `POST /message/send` responses, extract raw 63-bit `message_id` from JSON text before `JSON.parse` rather than coercing to IEEE-754 `Number`.',
     '- **Durable AI streaming (`setting=2` + `POST /message/event`)**: Commit the base anchor message with `setting=2` (`SettingStream`) and wait for `reason == 1` before appending serialized `POST /message/event` writes (`stream.open` -> `stream.delta` -> `stream.finish` with `payload.snapshot`). Recover offline stream state via `POST /channel/messagesync` (`event_summary_mode: "full"`).',
     '- **Multi-agent rooms (`ChannelTypeAgentGroup` = `12`)**: Member `actor_kind` (`human` | `agent`) is immutable after creation (`409 actor_kind_immutable`). Use `agent_routing.wake_uids` on `POST /message/send` (or top-level `wake_uids` on `POST /message/event` `stream.finish`) for Selective Wakeup, encode derived Threads as `t1/<parent_type>/<root_message_id>/<base64url(parent_id)>`, and respect **Chain Guard** `reason_code = 31`.',

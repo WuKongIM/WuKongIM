@@ -62,12 +62,14 @@ func execute(ctx context.Context, args []string, streams commandIO, newApp appFa
 	case "init":
 		initArgs := append([]string{"--config", defaultPackageConfigPath}, args[1:]...)
 		return runConfigInitCommand(initArgs, streams)
+	case "dev":
+		return runDevCommand(ctx, args[1:], streams, newApp)
 	case "version":
 		return runVersionCommand(args[1:], streams.stdout)
 	case "config":
 		return runConfigCommand(args[1:], streams)
 	default:
-		return newCommandError(exitUsage, fmt.Errorf("unknown command %q; expected init, version, config, or -config", args[0]))
+		return newCommandError(exitUsage, fmt.Errorf("unknown command %q; expected init, dev, version, config, or -config", args[0]))
 	}
 }
 

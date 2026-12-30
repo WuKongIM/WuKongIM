@@ -42,7 +42,8 @@
 </p>
 
 > [!TIP]
-> **WuKongIM v3.0.0 正式版現已推出。** 計畫從 v2 或早期 v3 beta 升級？請先閱讀[升級與離線遷移指南](https://docs.githubim.com/zh/server/operations/upgrade-and-migration/)（內建 `wkcli migrate` 離線驗證遷移工具）。
+> - **正在使用 AI 程式開發工具（Claude Code、Codex、Cursor）？** 一鍵安裝官方 Skill（`npx skills add WuKongIM/WuKongIM --skill wukongim-dev`），執行 `wukongim dev` 秒級啟動 256 雜湊槽單節點叢集沙盒，或直接提供 [`llms.txt`](https://docs.githubim.com/llms.txt) 與 [AI 程式接入指南](https://docs.githubim.com/zh/guide/integration/ai-agents/)。
+> - **WuKongIM v3.0.0 正式版現已推出。** 計畫從 v2 或早期 v3 beta 升級？請先閱讀[升級與離線遷移指南](https://docs.githubim.com/zh/server/operations/upgrade-and-migration/)（內建 `wkcli migrate` 離線驗證遷移工具）。
 
 ---
 

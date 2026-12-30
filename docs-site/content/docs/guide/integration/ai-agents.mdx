@@ -26,7 +26,10 @@ description: 让 Claude Code、Codex、Cursor 等 AI 编程代理拿到准确的
 AI 代理在本机沙盒执行端到端测试时，**无需编写 `wukongim.toml`**，仅需环境变量即可启动完整的 256 哈希槽**单节点集群**（内置 Pebble 存储，无需 MySQL、Redis、Kafka 或 Etcd）：
 
 ```bash
-# 方式 A：使用本机 wukongim 二进制（或在源码目录运行 GOWORK=off go run ./cmd/wukongim）
+# 方式 A（推荐）：两词命令拉起隔离的 256 槽单节点集群沙盒（--output json 输出单行就绪 JSON，退出时自动清理临时目录）
+wukongim dev --output json
+
+# 等价纯环境变量启动（兼容所有 v3.x 二进制，或在源码目录运行 GOWORK=off go run ./cmd/wukongim dev）
 WK_NODE_ID=1 \
 WK_NODE_DATA_DIR="$(mktemp -d)" \
 WK_CLUSTER_LISTEN_ADDR="127.0.0.1:7001" \
@@ -64,7 +67,7 @@ docker run -d --name wukongim-sandbox \
 生成或审查 AI 编写的代码时，重点核对以下 6 条高频边界：
 
 1. **63 位雪花 ID 防精度丢失**：在 `/channel/messagesync`、`/conversation/list`、`/messages` 与 Webhook 中一律读取字符串 `message_idstr`；`POST /message/send` 响应返回原始整数 `message_id`，在 JS/TS 中若需读取应先从原始 JSON 文本提取字符串，切勿转为 IEEE-754 `Number`。
-2. **HTTP `POST /message/send` 的 `payload` 必须是 Base64**：WuKongIM HTTP API 接收原始字节的 Base64 字符串；前端 `easyjssdk` 的 `im.send(...)` 则直接传 JSON 对象。
+2. **HTTP `POST /message/send` 的 `payload` 必须是 Base64（遇 `400` 读取 `X-WK-Error-Hint` 自愈）**：WuKongIM HTTP API 接收原始字节的 Base64 字符串；前端 `easyjssdk` 的 `im.send(...)` 则直接传 JSON 对象。当 `/message/send`、`/message/event` 或 `/user/token` 返回 HTTP `400` 时，响应头 `X-WK-Error-Hint` 会直接给出修复提示（例如将 JSON 对象转为 Base64、先提交 `setting=2` 基础消息或改用顶层 `wake_uids`）。
 3. **AI 流式事件先建锚点再写增量，重连走 `/channel/messagesync`**：先用固定 `client_msg_no` 提交带 `setting: 2`（`SettingStream`）的持久基础消息，等返回 `reason == 1` 后再串行调用 `POST /message/event`（`stream.open` → `stream.delta` → 带 `payload.snapshot` 的 `stream.finish`）；断线恢复调用 `POST /channel/messagesync` 并传 `event_summary_mode: "full"`。
 4. **不要安装已退役的 `wukongimuniappsdk`，也不要手动设置 `config.platform`**：UniApp 项目统一使用 `wukongimjssdk@1.3.5`（会自动识别 `uni.connectSocket`、`wx.connectSocket` 或原生 `WebSocket`，手动设置 `config.platform` 会跳过 socket 工厂初始化；见 [离线恢复与 UniApp 迁移](/zh/sdk/javascript/advanced/offline-and-uniapp)）。
 5. **AgentGroup 不可变属性、唤醒字段位置与 Chain Guard**：`ChannelTypeAgentGroup`（`12`）成员的 `actor_kind` 创建后不可变（`409 actor_kind_immutable`）；选择性唤醒在 `POST /message/send` 中放在 `agent_routing.wake_uids`，而在 `POST /message/event` 的 `stream.finish` 中放在**顶层** `wake_uids`；触发 Chain Guard 返回 `reason_code = 31` 时等待人类发言重置；派生 Thread ID 格式为 `t1/<parent_type>/<root_message_id>/<base64url(parent_id)>`。
@@ -77,7 +80,7 @@ docker run -d --name wukongim-sandbox \
 ```markdown
 ## WuKongIM v3 Integration Rules
 
-- Local test environment runs a 256-slot WuKongIM single-node cluster (`WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wk-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim`); always check `GET http://127.0.0.1:5001/readyz` before running integration tests.
+- Local test environment runs a 256-slot WuKongIM single-node cluster (`wukongim dev --output json`, or `WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wk-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim`); always check `GET http://127.0.0.1:5001/readyz` before running integration tests and inspect the `X-WK-Error-Hint` header on any HTTP `400` response.
 - Keep all WuKongIM HTTP API (`:5001`) calls (`/user/token`, `/route`, `/route/batch`, `/channel*`, `/message/*`, `/conversation/*`) strictly inside our trusted backend; browsers and mobile apps connect only to the Gateway (`:5200` WS / `:5100` TCP).
 - Base64-encode `payload` on HTTP `POST /message/send`, always use `message_idstr` on sync/conversation/webhook payloads instead of JS `Number`, commit a `setting=2` base message (`reason == 1`) before streaming `POST /message/event`, and recover offline streams via `POST /channel/messagesync` (`event_summary_mode: "full"`).
 - Reference `https://docs.githubim.com/llms.txt` and `https://docs.githubim.com/contracts/product-http.openapi.json` for exact schemas.

@@ -49,6 +49,9 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       expect(doc.startsWith('---\n')).toBe(true);
       for (const required of [
         'wukongim-dev',
+        'wukongim dev',
+        '--output json',
+        'X-WK-Error-Hint',
         '/llms.txt',
         '/contracts/product-http.openapi.json',
         'WK_NODE_ID=1',

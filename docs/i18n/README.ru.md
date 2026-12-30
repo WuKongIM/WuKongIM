@@ -42,7 +42,8 @@
 </p>
 
 > [!TIP]
-> **WuKongIM v3.0.0 теперь доступен в стабильной версии (GA).** Обновляетесь с v2 или ранней бета-версии v3? Ознакомьтесь с [руководством по обновлению и офлайн-миграции](https://docs.githubim.com/en/server/operations/upgrade-and-migration/) (`wkcli migrate`).
+> - **Разрабатываете с ИИ-агентами (Claude Code, Codex, Cursor)?** Установите официальный Skill (`npx skills add WuKongIM/WuKongIM --skill wukongim-dev`), запустите песочницу одноузлового кластера на 256 слотов командой `wukongim dev` или передайте агенту [`llms.txt`](https://docs.githubim.com/llms.txt) и [руководство по интеграции с ИИ](https://docs.githubim.com/en/guide/integration/ai-agents/).
+> - **WuKongIM v3.0.0 теперь доступен в стабильной версии (GA).** Обновляетесь с v2 или ранней бета-версии v3? Ознакомьтесь с [руководством по обновлению и офлайн-миграции](https://docs.githubim.com/en/server/operations/upgrade-and-migration/) (`wkcli migrate`).
 
 ---
 

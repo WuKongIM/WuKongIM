@@ -1,12 +1,14 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
 
 	messageusecase "github.com/WuKongIM/WuKongIM/internal/usecase/message"
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 )
 
 type appendMessageEventRequest struct {
@@ -39,8 +41,10 @@ type appendMessageEventResponse struct {
 
 func (s *Server) handleMessageEventAppend(c *gin.Context) {
 	var req appendMessageEventRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		writeJSONError(c, "数据格式有误！")
+	if err := c.ShouldBindBodyWith(&req, binding.JSON); err != nil {
+		msg, hint := describeLegacyBindError(err, "数据格式有误！", "")
+		setErrorHint(c, hint)
+		writeJSONError(c, msg)
 		return
 	}
 	if s == nil || s.messages == nil {
@@ -48,7 +52,13 @@ func (s *Server) handleMessageEventAppend(c *gin.Context) {
 		return
 	}
 	if req.Headers != nil {
+		setErrorHint(c, "omit headers from POST /message/event requests")
 		writeJSONError(c, "message event headers are not supported")
+		return
+	}
+	if hasNonNullTopLevelField(c, "agent_routing") {
+		setErrorHint(c, "POST /message/event reads top-level wake_uids or wake_all on stream.finish, not nested agent_routing")
+		writeJSONError(c, "agent_routing is not supported on /message/event; pass top-level wake_uids or wake_all on stream.finish")
 		return
 	}
 	var messageID uint64
@@ -83,6 +93,11 @@ func (s *Server) handleMessageEventAppend(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"msg": err.Error(), "status": http.StatusForbidden})
 			return
 		}
+		if errors.Is(err, messageusecase.ErrStreamBaseRequired) {
+			setErrorHint(c, "commit a durable base message via POST /message/send with setting=2 and matching channel_id, channel_type, from_uid, and client_msg_no before calling POST /message/event")
+		} else if errors.Is(err, messageusecase.ErrChannelNotFound) {
+			setErrorHint(c, "create non-person channels via POST /channel and commit a durable base message via POST /message/send (with setting=2 for AI streaming) before calling POST /message/event")
+		}
 		writeJSONError(c, err.Error())
 		return
 	}
@@ -103,4 +118,28 @@ func (s *Server) handleMessageEventAppend(c *gin.Context) {
 			FromUID:      fromUID,
 		},
 	})
+}
+
+func hasNonNullTopLevelField(c *gin.Context, field string) bool {
+	if c == nil {
+		return false
+	}
+	raw, ok := c.Get(gin.BodyBytesKey)
+	if !ok {
+		return false
+	}
+	bodyBytes, ok := raw.([]byte)
+	if !ok || !bytes.Contains(bodyBytes, []byte(field)) {
+		return false
+	}
+	var topLevel map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &topLevel); err != nil {
+		return false
+	}
+	val, exists := topLevel[field]
+	if !exists {
+		return false
+	}
+	trimmed := bytes.TrimSpace(val)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }

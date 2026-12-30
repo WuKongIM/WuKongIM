@@ -26,6 +26,8 @@ describe('LLM machine-readable orientation contracts', () => {
     for (const platform of fullSdkPlatforms) {
       expect(preamble).toContain(`${platform.packageName}@${platform.version}`);
     }
+    expect(preamble).toContain('wukongim dev');
+    expect(preamble).toContain('X-WK-Error-Hint');
     expect(preamble).toContain('never manually set `config.platform`');
     expect(preamble).not.toContain('with `config.platform`');
     expect(preamble).not.toContain('WK_CURRENT_RELEASE_TAG');

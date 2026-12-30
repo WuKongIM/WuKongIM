@@ -42,7 +42,8 @@
 </p>
 
 > [!TIP]
-> **O WuKongIM v3.0.0 já está disponível para uso geral (GA).** Atualizando da v2 ou de uma versão beta anterior da v3? Leia o [guia de atualização e migração offline](https://docs.githubim.com/en/server/operations/upgrade-and-migration/) (`wkcli migrate`).
+> - **Desenvolvendo com agentes de IA (Claude Code, Codex, Cursor)?** Instale a Skill oficial (`npx skills add WuKongIM/WuKongIM --skill wukongim-dev`), inicie um sandbox de cluster de nó único com 256 slots usando `wukongim dev`, ou aponte seu agente para [`llms.txt`](https://docs.githubim.com/llms.txt) e o [guia de integração com IA](https://docs.githubim.com/en/guide/integration/ai-agents/).
+> - **O WuKongIM v3.0.0 já está disponível para uso geral (GA).** Atualizando da v2 ou de uma versão beta anterior da v3? Leia o [guia de atualização e migração offline](https://docs.githubim.com/en/server/operations/upgrade-and-migration/) (`wkcli migrate`).
 
 ---
 

@@ -20,7 +20,10 @@ async function wkPostRaw(path: string, body: unknown): Promise<string> {
   });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`POST ${path} failed (${res.status}): ${text}`);
+    const hint = res.headers.get('x-wk-error-hint');
+    throw new Error(
+      `POST ${path} failed (${res.status}): ${text}${hint ? ` [hint: ${hint}]` : ''}`,
+    );
   }
   return text;
 }
@@ -198,7 +201,7 @@ future AI coding sessions follow WuKongIM v3 rules on the first try:
 ```markdown
 ## WuKongIM v3 Integration Rules
 
-- **Cluster & Sandbox**: WuKongIM runs as a 256-hash-slot single-node cluster in local development (`WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wk-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim`). Verify `GET /readyz` returns `{"ready":true}` before running E2E tests.
+- **Cluster & Sandbox**: WuKongIM runs as a 256-hash-slot single-node cluster in local development (`wukongim dev --output json`, or `WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wk-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim`). Verify `GET /readyz` returns `{"ready":true}` before running E2E tests, and inspect `X-WK-Error-Hint` on any HTTP `400` response.
 - **Trusted-Backend Boundary**: Never call the WuKongIM HTTP API (`:5001`) directly from browser or mobile code. Provision tokens (`POST /user/token`), gateway routes (`GET /route`, `POST /route/batch`), channel membership, and history sync (`POST /channel/messagesync` with `event_summary_mode: "full"`) only through our trusted backend.
 - **Wire & Type Invariants**:
   - `POST /message/send` requires a Base64-encoded `payload` string.
