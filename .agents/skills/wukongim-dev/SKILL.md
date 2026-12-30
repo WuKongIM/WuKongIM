@@ -42,7 +42,7 @@ docker run -d --name wukongim-dev \
   -e WK_LOG_DIR=/var/lib/wukongim/logs \
   -e WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 \
   -e WK_API_LISTEN_ADDR=0.0.0.0:5001 \
-  ghcr.io/wukongim/wukongim:3.4.5
+  ghcr.io/wukongim/wukongim:3.4.6
 ```
 
 - **Non-TTY `config init` rule**: If you generate a persistent `wukongim.toml`
