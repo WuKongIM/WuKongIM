@@ -143,7 +143,9 @@ handoffs:
 - **Never emit raw string `payload` on HTTP `/message/send`**: The WuKongIM HTTP API
   expects Base64-encoded bytes; raw unencoded strings fail JSON/Base64 decoding.
 - **Never use retired `wukongimuniappsdk`**: UniApp projects must use
-  `wukongimjssdk` (`1.3.5`) with `config.platform` migration settings.
+  `wukongimjssdk` (`1.3.5`) and never manually set `config.platform` (`1.3.5`
+  auto-detects `uni.connectSocket`, `wx.connectSocket`, or `WebSocket`; manual
+  `config.platform` overrides skip socket factory initialization).
 - **Never mutate `actor_kind` on an existing AgentGroup member**: `actor_kind`
   is immutable after creation (`409 actor_kind_immutable`); use
   `POST /channel/member_attributes` only for `wake_mode` and `read_only`.

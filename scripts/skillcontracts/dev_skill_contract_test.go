@@ -2,14 +2,23 @@ package skillcontracts_test
 
 import (
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
+var changelogReleaseHeadingRe = regexp.MustCompile(`(?m)^## \[v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\] - \d{4}-\d{2}-\d{2}$`)
+
 func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testing.T) {
 	root := repoRoot(t)
 	skillDir := filepath.Join(root, ".agents", "skills", "wukongim-dev")
+
+	changelogRaw := readFile(t, filepath.Join(root, "CHANGELOG.md"))
+	releaseMatch := changelogReleaseHeadingRe.FindStringSubmatch(changelogRaw)
+	require.Len(t, releaseMatch, 2, "CHANGELOG.md must have at least one release heading")
+	expectedImageRef := "ghcr.io/wukongim/wukongim:" + strings.TrimSpace(releaseMatch[1])
 
 	skillRaw := readFile(t, filepath.Join(skillDir, "SKILL.md"))
 	quickstartRef := readFile(
@@ -30,6 +39,7 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"WK_NODE_ID=1",
 		"--entrypoint /usr/local/bin/wukongim",
 		"WK_LOG_DIR=/var/lib/wukongim/logs",
+		expectedImageRef,
 		"--admin-password-stdin",
 		"/readyz",
 		"POST /user/token",
@@ -51,6 +61,7 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"t1/<parent_type>/<root_message_id>/<base64url(parent_id)>",
 		"wkagentmcp",
 		"wukongimuniappsdk",
+		"never manually set `config.platform`",
 		"references/quickstart-single-file.md",
 		"references/http-and-protocol-cheatsheet.md",
 	} {
@@ -62,6 +73,7 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		":latest",
 		"Product HTTP",
 		"t1/12/<group>/<root_msg_no>",
+		"with `config.platform`",
 	} {
 		require.NotContains(t, skillRaw, forbidden)
 		require.NotContains(t, quickstartRef, forbidden)
@@ -84,6 +96,9 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"POST /message/send",
 		"POST /message/event",
 		"POST /channel/messagesync",
+		"event?.type === 'stream.finish'",
+		"await streamFinished",
+		"await runMinimalAIStreamDemo()",
 		"AGENTS.md",
 	} {
 		require.Contains(t, quickstartRef, required)
@@ -98,7 +113,9 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"/contracts/operations-http.openapi.json",
 		"/contracts/json-rpc.experimental.schema.json",
 		"POST /route/batch",
+		"member_specs",
 		"POST /message/eventsync",
+		"`limit` `0..256`",
 		"ChannelTypePerson",
 		"ChannelTypeGroup",
 		"ChannelTypeCustomerService",
@@ -116,4 +133,5 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 	} {
 		require.Contains(t, cheatsheetRef, required)
 	}
+	require.NotContains(t, cheatsheetRef, "`client_msg_no` / `message_id`")
 }

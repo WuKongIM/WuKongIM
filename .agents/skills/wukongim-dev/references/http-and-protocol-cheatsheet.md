@@ -21,14 +21,14 @@
 | Upsert device token | `POST /user/token` | `uid`, `token`, `device_flag` (`0` APP, `1` WEB, `2` PC, `99` SYSTEM), `device_level` (`0` Slave, `1` Master). |
 | Discover Gateway route | `GET /route?uid=<uid>` / `POST /route/batch` | Returns `tcp_addr`, `ws_addr`, and optional `wss_addr`. |
 | Create/update Channel | `POST /channel` | Creates group (`2`) or AgentGroup (`12` with `member_specs` & `agent_group_policy`). |
-| Add group subscribers | `POST /channel/subscriber_add` | `channel_id`, `channel_type`, `subscribers` (`minItems: 1`), optional `reset` (`0` or `1`). |
+| Add group subscribers | `POST /channel/subscriber_add` | `channel_id`, `channel_type`, `subscribers` (`minItems: 1`) for ordinary groups or `member_specs` for `AgentGroup` (`12`), optional `reset` (`0` or `1`). |
 | Send durable/transient message | `POST /message/send` | `payload` MUST be Base64. Save `client_msg_no`. Response returns `{ client_msg_no, message_id, message_seq, reason }` (extract 63-bit `message_id` from raw JSON text in JS before `JSON.parse`). Optional `setting` (`2` for `SettingStream`), `header`, and `agent_routing`. |
 | Append AI stream / message event | `POST /message/event` | Requires committed base message with `setting=2` and matching `channel_id`, `channel_type`, `from_uid`, `client_msg_no`. Unique idempotent `event_id`. For AgentGroup handoff on `stream.finish`, pass top-level `wake_uids` / `wake_all` (not `agent_routing`). |
 | Sync single-channel history & stream snapshots | `POST /channel/messagesync` | `login_uid`, `channel_id`, `channel_type`, `start_message_seq`, `end_message_seq`, `limit` (`<= 10000`), `pull_mode`, plus `event_summary_mode: "full"` for AI stream snapshot recovery. Returns `message_idstr`. |
-| Sync single-message event projection | `POST /message/eventsync` | Lower-level projection lookup for one message's event lanes (`channel_id`, `channel_type`, `client_msg_no` / `message_id`). |
+| Sync single-message event projection | `POST /message/eventsync` | Lower-level projection lookup for one message's event lanes (required `channel_id`, `channel_type`, `client_msg_no`; optional `from_uid`, `event_key`, `from_msg_event_seq`, `limit`, `include_private`). |
 | Edit message with optimistic lock | `POST /message/update` | In-place content update using decimal edit versions (`409` on version conflict). |
 | List conversations | `POST /conversation/list` | Paginated conversation list with `completed_coverage`, `tombstones_retained_since`, and `ConversationLastMessage` (`message_idstr`). |
-| Inspect/update AgentGroup members | `GET /channel/members`, `POST /channel/member_attributes` | `limit` `1..256` on `GET`; `actor_kind` is immutable after creation (`409 actor_kind_immutable`). |
+| Inspect/update AgentGroup members | `GET /channel/members`, `POST /channel/member_attributes` | `limit` `0..256` on `GET` (`0` uses default `100`, `> 256` returns `400`); `actor_kind` is immutable after creation (`409 actor_kind_immutable`). |
 
 ## 3. Protocol Dictionaries (Go Wire Authority)
 

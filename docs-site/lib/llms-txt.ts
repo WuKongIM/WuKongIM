@@ -4,6 +4,37 @@ import { fullSdkPlatforms } from './navigation';
 import { loadCurrentReleaseVersion, type ReleaseVersion } from './release-version';
 import { getLLMText, source } from './source';
 
+/** Core facts required in every rendered LLM orientation preamble. */
+export const requiredLLMPreambleFacts = [
+  '# WuKongIM v3',
+  'single-node cluster',
+  '256 hash slots',
+  'no MySQL, Redis, Kafka, or Etcd',
+  '--entrypoint /usr/local/bin/wukongim',
+  'WK_LOG_DIR=/var/lib/wukongim/logs',
+  '.agents/skills/wukongim-dev',
+  'trusted backend',
+  'WuKongIM HTTP API',
+  'Base64',
+  'message_idstr',
+  'setting=2',
+  'POST /message/event',
+  'POST /channel/messagesync',
+  'ChannelTypeAgentGroup',
+  'Chain Guard',
+  'wkagentmcp',
+  'wukongimuniappsdk',
+  '/en/guide/product-overview/comparison',
+  '/en/guide/integration/ai-agents',
+  'https://docs.githubim.com/llms.txt',
+  'https://docs.githubim.com/llms-full.txt',
+  'https://docs.githubim.com/contracts/product-http.openapi.json',
+  'https://docs.githubim.com/contracts/operations-http.openapi.json',
+  'https://docs.githubim.com/contracts/webhooks.openapi.json',
+  'https://docs.githubim.com/contracts/json-rpc.experimental.schema.json',
+  'https://docs.githubim.com/compatibility.json',
+] as const;
+
 /**
  * Renders the structured orientation header placed ahead of machine-readable
  * documentation indexes so LLMs and coding agents adopt v3 contracts accurately.
@@ -12,6 +43,10 @@ export function renderLLMPreamble(release: ReleaseVersion): string {
   const fullSdkSummary = fullSdkPlatforms
     .map((platform) => `${platform.label} \`${platform.packageName}@${platform.version}\``)
     .join(', ');
+  const jsFullSdk = fullSdkPlatforms.find((platform) => platform.slug === 'javascript');
+  if (!jsFullSdk) {
+    throw new Error('missing JavaScript platform in fullSdkPlatforms');
+  }
 
   return [
     `# WuKongIM v3 (${release.tag})`,
@@ -44,7 +79,7 @@ export function renderLLMPreamble(release: ReleaseVersion): string {
     '- **63-bit Snowflake ID safety**: Always read and store `message_idstr` (decimal string) on `POST /channel/messagesync`, `POST /conversation/list`, `POST /messages`, and Webhook payloads; on `POST /message/send` responses, extract raw 63-bit `message_id` from JSON text before `JSON.parse` rather than coercing to IEEE-754 `Number`.',
     '- **Durable AI streaming (`setting=2` + `POST /message/event`)**: Commit the base anchor message with `setting=2` (`SettingStream`) and wait for `reason == 1` before appending serialized `POST /message/event` writes (`stream.open` -> `stream.delta` -> `stream.finish` with `payload.snapshot`). Recover offline stream state via `POST /channel/messagesync` (`event_summary_mode: "full"`).',
     '- **Multi-agent rooms (`ChannelTypeAgentGroup` = `12`)**: Member `actor_kind` (`human` | `agent`) is immutable after creation (`409 actor_kind_immutable`). Use `agent_routing.wake_uids` on `POST /message/send` (or top-level `wake_uids` on `POST /message/event` `stream.finish`) for Selective Wakeup, encode derived Threads as `t1/<parent_type>/<root_message_id>/<base64url(parent_id)>`, and respect **Chain Guard** `reason_code = 31`.',
-    '- **Retired SDK**: Never install retired `wukongimuniappsdk`; migrate UniApp apps to `wukongimjssdk@1.3.5` with `config.platform`.',
+    `- **Retired SDK**: Never install retired \`wukongimuniappsdk\`; migrate UniApp apps to \`${jsFullSdk.packageName}@${jsFullSdk.version}\` and never manually set \`config.platform\` (the SDK auto-detects \`uni.connectSocket\`, \`wx.connectSocket\`, or \`WebSocket\`).`,
     '',
     '## Machine-Readable Specifications',
     '',
@@ -65,8 +100,8 @@ export async function renderLLMIndexDocument(): Promise<string> {
 }
 
 /** Renders `/llms-full.txt` with the v3 orientation preamble and every published page. */
-export async function renderLLMFullDocument(pages?: readonly string[]): Promise<string> {
+export async function renderLLMFullDocument(): Promise<string> {
   const release = loadCurrentReleaseVersion();
-  const resolvedPages = pages ?? (await Promise.all(source.getPages().map(getLLMText)));
+  const resolvedPages = await Promise.all(source.getPages().map(getLLMText));
   return `${renderLLMPreamble(release)}\n\n${resolvedPages.join('\n\n')}`;
 }

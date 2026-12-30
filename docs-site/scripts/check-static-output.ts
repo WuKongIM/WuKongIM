@@ -22,6 +22,7 @@ import {
 } from '../lib/release-version';
 import { canonicalUrl, isPreviewBuild, siteUrl } from '../lib/shared';
 import { easySdkPlatforms, easySdkReleases } from '../lib/easy-sdk-version';
+import { requiredLLMPreambleFacts } from '../lib/llms-txt';
 import { nodeTransportServices } from '../lib/api-surface-contracts';
 import {
   RSC_REFRESH_ORIGIN,
@@ -846,17 +847,12 @@ export async function checkStaticOutput() {
 
   const llmsIndex = await text('llms.txt');
   const llmsFull = await text('llms-full.txt');
-  for (const preambleFact of [
-    '# WuKongIM v3',
-    'single-node cluster',
-    '256 hash slots',
-    'no MySQL, Redis, Kafka, or Etcd',
-    'https://docs.githubim.com/contracts/product-http.openapi.json',
-    '.agents/skills/wukongim-dev',
-    'message_idstr',
-  ]) {
+  for (const preambleFact of requiredLLMPreambleFacts) {
     if (!llmsIndex.includes(preambleFact)) {
       throw new Error(`llms.txt is missing orientation preamble fact: ${preambleFact}`);
+    }
+    if (!llmsFull.includes(preambleFact)) {
+      throw new Error(`llms-full.txt is missing orientation preamble fact: ${preambleFact}`);
     }
   }
   for (const fact of [

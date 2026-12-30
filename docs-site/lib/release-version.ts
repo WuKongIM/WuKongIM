@@ -78,15 +78,13 @@ function replaceReleaseTokens(node: MarkdownNode, release: ReleaseVersion): void
 }
 
 /** Load and resolve the current release version from the root CHANGELOG.md. */
-export function loadCurrentReleaseVersion(
-  cwd = process.cwd(),
-  expectedTag = process.env.DOCS_RELEASE_TAG,
-): ReleaseVersion {
+export function loadCurrentReleaseVersion(): ReleaseVersion {
+  const cwd = process.cwd();
   const cwdChangelog = path.join(cwd, 'CHANGELOG.md');
   const changelogPath = existsSync(cwdChangelog)
     ? cwdChangelog
     : path.join(cwd, '..', 'CHANGELOG.md');
-  return resolveReleaseVersion(readFileSync(changelogPath, 'utf8'), expectedTag);
+  return resolveReleaseVersion(readFileSync(changelogPath, 'utf8'), process.env.DOCS_RELEASE_TAG);
 }
 
 /** Replace current-version tokens in every string-valued Markdown node. */

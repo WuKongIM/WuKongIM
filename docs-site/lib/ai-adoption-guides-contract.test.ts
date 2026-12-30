@@ -64,6 +64,7 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
         'ChannelTypeAgentGroup',
         'wkagentmcp',
         'wukongimuniappsdk',
+        'config.platform',
         'AGENTS.md',
       ]) {
         expect(doc, `${locale} ai-agents guide missing ${required}`).toContain(required);
@@ -71,7 +72,12 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       expect(doc).not.toContain('/message/event/sync');
       expect(doc).not.toContain('Product HTTP');
       expect(doc).not.toContain(':latest');
+      expect(doc).not.toContain('with `config.platform`');
+      expect(doc).not.toContain('通过 `config.platform`');
     }
+    expect(zh).toContain('完整 WuKongIM HTTP API OpenAPI 3.1');
+    expect(zh).toContain('不要手动设置 `config.platform`');
+    expect(en).toContain('never manually set `config.platform`');
     expect(en.toLowerCase()).not.toContain('local cluster');
     expect(en.toLowerCase()).not.toContain('standalone');
   });
@@ -98,6 +104,12 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       expect(content).not.toContain('Product HTTP');
       expect(content).not.toContain('/message/event/sync');
     }
+
+    const [pyRootAgents, pyPackageAgents] = await Promise.all([
+      repoText('docs-site/examples/agent-worker-python/AGENTS.md'),
+      repoText('docs-site/examples/agent-worker-python/wukongim_agent_worker/AGENTS.md'),
+    ]);
+    expect(pyPackageAgents).toBe(pyRootAgents);
 
     const tsManifest = JSON.parse(
       await repoText('docs-site/examples/agent-worker-ts/package.json'),

@@ -7,6 +7,7 @@ Prerequisites:
 2. `npm install easyjssdk` in a scratch or BFF project.
 
 ```ts
+import { pathToFileURL } from 'node:url';
 import { WKIM, WKIMChannelType, WKIMEvent } from 'easyjssdk';
 
 const WK_API_URL = process.env.WK_API_URL ?? 'http://127.0.0.1:5001';
@@ -61,11 +62,27 @@ export async function runMinimalAIStreamDemo() {
     { singleton: false, debugLogging: false },
   );
 
+  const clientMsgNo = `reply-${Date.now()}`;
+  let resolveFinish!: () => void;
+  const streamFinished = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`Timed out waiting for stream.finish (${clientMsgNo})`)),
+      5000,
+    );
+    resolveFinish = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+
   const onMessage = (msg: unknown) => {
     console.log('[base message]', msg);
   };
-  const onStreamEvent = (event: unknown) => {
+  const onStreamEvent = (event: { type?: string; data?: { client_msg_no?: string } }) => {
     console.log('[stream event]', event);
+    if (event?.type === 'stream.finish' && event?.data?.client_msg_no === clientMsgNo) {
+      resolveFinish();
+    }
   };
 
   alice.on(WKIMEvent.Message, onMessage);
@@ -81,7 +98,6 @@ export async function runMinimalAIStreamDemo() {
     });
 
     // 2. Trusted AI backend commits durable stream anchor (`setting: 2` = SettingStream)
-    const clientMsgNo = `reply-${Date.now()}`;
     const basePayload = Buffer.from(
       JSON.stringify({ type: 1, content: '', status: 'streaming' }),
     ).toString('base64');
@@ -144,6 +160,9 @@ export async function runMinimalAIStreamDemo() {
       payload: { snapshot: { kind: 'text', text: fullText } },
     });
 
+    // Wait until the live WebSocket CustomEvent stream reaches stream.finish
+    await streamFinished;
+
     // 4. Reconnect recovery check via POST /channel/messagesync with full event summary
     const recoveredRaw = await wkPostRaw('/channel/messagesync', {
       login_uid: 'alice',
@@ -164,6 +183,10 @@ export async function runMinimalAIStreamDemo() {
     alice.off(WKIMEvent.CustomEvent, onStreamEvent);
     alice.destroy();
   }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await runMinimalAIStreamDemo();
 }
 ```
 

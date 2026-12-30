@@ -377,32 +377,6 @@ export const fullSdkPlatforms: readonly FullSDKPlatform[] = [
   },
 ];
 
-function fullSdkPlatformBySlug(slug: FullSDKPlatform['slug']): FullSDKPlatform {
-  const found = fullSdkPlatforms.find((item) => item.slug === slug);
-  if (!found) throw new Error(`missing full SDK platform metadata: ${slug}`);
-  return found;
-}
-
-function publishedAndroidSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup(fullSdkPlatformBySlug('android'));
-}
-
-function publishedIOSSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup(fullSdkPlatformBySlug('ios'));
-}
-
-function publishedJavaScriptSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup(fullSdkPlatformBySlug('javascript'));
-}
-
-function publishedFlutterSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup(fullSdkPlatformBySlug('flutter'));
-}
-
-function publishedHarmonyOSSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup(fullSdkPlatformBySlug('harmonyos'));
-}
-
 function publishedEasySDKGroup(): NavigationGroup {
   return publishedGroup(
     'easy',
@@ -522,11 +496,7 @@ function publishedWuKongIMSDKGroup(): NavigationGroup {
           '用简单语言理解 UID、Token、频道、消息状态、会话和 Provider。',
           'Understand UIDs, tokens, Channels, message states, Conversations, and providers in plain language.',
         ),
-        publishedAndroidSDKGroup(),
-        publishedIOSSDKGroup(),
-        publishedJavaScriptSDKGroup(),
-        publishedFlutterSDKGroup(),
-        publishedHarmonyOSSDKGroup(),
+        ...fullSdkPlatforms.map(publishedFullSDKPlatformGroup),
         publishedPage(
           'wukongim/upgrade',
           '升级 SDK',
