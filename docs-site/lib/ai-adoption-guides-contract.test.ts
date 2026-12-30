@@ -172,11 +172,36 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
     };
 
     expect(cfg.$schema).toBe('https://context7.com/schema/context7.json');
+    const allowedKeys = new Set([
+      '$schema',
+      'projectTitle',
+      'description',
+      'branch',
+      'folders',
+      'excludeFolders',
+      'excludeFiles',
+      'includeExtensions',
+      'rules',
+      'disallow',
+      'redirect',
+      'previousVersions',
+      'url',
+      'public_key',
+    ]);
+    for (const key of Object.keys(cfg)) {
+      expect(allowedKeys.has(key), `unexpected context7.json property: ${key}`).toBe(true);
+    }
+
     expect(cfg.projectTitle).toBe('WuKongIM');
-    expect(cfg.description && cfg.description.length > 20).toBe(true);
+    expect((cfg.projectTitle ?? '').length).toBeGreaterThanOrEqual(1);
+    expect((cfg.projectTitle ?? '').length).toBeLessThanOrEqual(100);
+    expect((cfg.description ?? '').length).toBeGreaterThanOrEqual(10);
+    expect((cfg.description ?? '').length).toBeLessThanOrEqual(500);
     expect(cfg.description?.toLowerCase()).not.toContain('standalone');
 
     expect(Array.isArray(cfg.folders) && cfg.folders.length >= 4).toBe(true);
+    expect((cfg.folders ?? []).length).toBeLessThanOrEqual(50);
+    expect(new Set(cfg.folders ?? []).size).toBe((cfg.folders ?? []).length);
     for (const requiredFolder of [
       'docs-site/content/docs',
       'docs-site/examples',
@@ -188,6 +213,8 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       );
     }
     for (const folder of cfg.folders ?? []) {
+      expect(folder.length, `context7.json folder length out of bounds: ${folder}`).toBeGreaterThanOrEqual(1);
+      expect(folder.length, `context7.json folder exceeds 255 chars: ${folder}`).toBeLessThanOrEqual(255);
       const fullPath = repoPath(folder);
       expect(existsSync(fullPath), `context7.json folder does not exist: ${folder}`).toBe(true);
       expect(
@@ -197,6 +224,12 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
     }
 
     expect(Array.isArray(cfg.excludeFolders)).toBe(true);
+    expect((cfg.excludeFolders ?? []).length).toBeLessThanOrEqual(50);
+    expect(new Set(cfg.excludeFolders ?? []).size).toBe((cfg.excludeFolders ?? []).length);
+    for (const excluded of cfg.excludeFolders ?? []) {
+      expect(excluded.length).toBeGreaterThanOrEqual(1);
+      expect(excluded.length).toBeLessThanOrEqual(255);
+    }
     for (const excluded of [
       'docs',
       'internal',
@@ -213,9 +246,27 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
         excluded,
       );
     }
+    expect(Array.isArray(cfg.excludeFiles)).toBe(true);
+    expect((cfg.excludeFiles ?? []).length).toBeLessThanOrEqual(100);
+    expect(new Set(cfg.excludeFiles ?? []).size).toBe((cfg.excludeFiles ?? []).length);
+    for (const file of cfg.excludeFiles ?? []) {
+      expect(file.length).toBeGreaterThanOrEqual(1);
+      expect(file.length).toBeLessThanOrEqual(255);
+      expect(file, `context7.json excludeFiles entry must be basename only: ${file}`).toMatch(
+        /^[^/\\]+$/,
+      );
+    }
     expect(cfg.excludeFiles).toContain('CHANGELOG.md');
 
     expect(Array.isArray(cfg.rules) && cfg.rules.length >= 6).toBe(true);
+    expect((cfg.rules ?? []).length).toBeLessThanOrEqual(50);
+    for (const [idx, rule] of (cfg.rules ?? []).entries()) {
+      expect(rule.length, `context7.json rules[${idx}] must not be empty`).toBeGreaterThanOrEqual(1);
+      expect(
+        rule.length,
+        `context7.json rules[${idx}] exceeds Context7 255-char maxLength (${rule.length} chars)`,
+      ).toBeLessThanOrEqual(255);
+    }
     const rulesText = (cfg.rules ?? []).join('\n');
     for (const required of [
       'single-node cluster',
