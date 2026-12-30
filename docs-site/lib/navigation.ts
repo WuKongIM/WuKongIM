@@ -601,6 +601,13 @@ export const domains: DocumentationDomain[] = [
             '判断聊天、通知、客服及扩展场景如何使用 WuKongIM。',
             'Maps chat, notifications, customer service, and extended scenarios to WuKongIM.',
           ),
+          publishedPage(
+            'comparison',
+            '技术选型对比',
+            'Technology Comparison',
+            '对比裸 SSE / WebSocket、Socket.IO、Centrifugo、Supabase Realtime 与多组件 IM 栈的工程边界。',
+            'Compares WuKongIM with raw SSE/WebSocket, Socket.IO, Centrifugo, Supabase Realtime, and multi-service IM stacks.',
+          ),
         ],
       ),
       publishedGroup(
@@ -732,6 +739,13 @@ export const domains: DocumentationDomain[] = [
             'Plugin Extensions',
             '说明插件的适用问题、生命周期和安全边界。',
             'Explains suitable plugin use cases, lifecycle, and security boundaries.',
+          ),
+          publishedPage(
+            'ai-agents',
+            'AI 编程接入指南',
+            'Build with AI Coding Agents',
+            '为 AI 编程代理配置零依赖单节点集群沙盒、官方 Skill、OpenAPI 契约与 v3 防幻觉规则。',
+            'Configure zero-config single-node cluster sandboxes, the official Skill, OpenAPI contracts, and v3 guardrails for AI coding agents.',
           ),
           publishedPage(
             'acceptance',

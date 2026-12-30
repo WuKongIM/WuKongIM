@@ -92,11 +92,12 @@ describe('documentation navigation contract', () => {
 
     expect(
       productOverview?.children
-        .filter((page) => ['capabilities', 'use-cases'].includes(page.slug))
+        .filter((page) => ['capabilities', 'use-cases', 'comparison'].includes(page.slug))
         .map((page) => [page.slug, page.status]),
     ).toEqual([
       ['capabilities', 'published'],
       ['use-cases', 'published'],
+      ['comparison', 'published'],
     ]);
     expect(coreConcepts?.children.map((page) => [page.slug, page.status])).toEqual([
       ['messages', 'published'],
@@ -107,10 +108,11 @@ describe('documentation navigation contract', () => {
     ]);
     expect(
       integration?.children
-        .filter((page) => ['plugins', 'acceptance'].includes(page.slug))
+        .filter((page) => ['plugins', 'ai-agents', 'acceptance'].includes(page.slug))
         .map((page) => [page.slug, page.status]),
     ).toEqual([
       ['plugins', 'published'],
+      ['ai-agents', 'published'],
       ['acceptance', 'published'],
     ]);
   });
@@ -461,6 +463,7 @@ describe('documentation navigation contract', () => {
         `/${locale}/guide/product-overview`,
         `/${locale}/guide/product-overview/capabilities`,
         `/${locale}/guide/product-overview/use-cases`,
+        `/${locale}/guide/product-overview/comparison`,
         `/${locale}/guide/quick-start`,
         `/${locale}/guide/quick-start/prerequisites`,
         `/${locale}/guide/quick-start/single-node-cluster`,
@@ -479,6 +482,7 @@ describe('documentation navigation contract', () => {
         `/${locale}/guide/integration/messaging`,
         `/${locale}/guide/integration/webhooks`,
         `/${locale}/guide/integration/plugins`,
+        `/${locale}/guide/integration/ai-agents`,
         `/${locale}/guide/integration/acceptance`,
         `/${locale}/guide/tutorials`,
         `/${locale}/guide/tutorials/direct-chat`,
@@ -874,6 +878,8 @@ describe('documentation navigation contract', () => {
     expect(isPublishedContentPath('guide/product-overview/capabilities.en.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/product-overview/use-cases.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/product-overview/use-cases.en.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/product-overview/comparison.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/product-overview/comparison.en.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/core-concepts/messages.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/core-concepts/messages.en.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/core-concepts/channels.mdx')).toBe(true);
@@ -888,6 +894,8 @@ describe('documentation navigation contract', () => {
     expect(isPublishedContentPath('guide/core-concepts/users-and-devices.mdx')).toBe(false);
     expect(isPublishedContentPath('guide/integration/plugins.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/integration/plugins.en.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/integration/ai-agents.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/integration/ai-agents.en.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/integration/acceptance.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/integration/acceptance.en.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/choose-sdk.mdx')).toBe(false);

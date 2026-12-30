@@ -12,7 +12,7 @@
         "^TestChatLifecycleProjectSkillKeepsPaidAuthorityAndOperationsSeparate$",
         "-count=1"
       ],
-      "timeout_seconds": 15
+      "timeout_seconds": 10
     },
     {
       "id": "cloud-analysis-skill-contracts",
@@ -25,7 +25,20 @@
         "^TestCloudAnalysisSkill",
         "-count=1"
       ],
-      "timeout_seconds": 15
+      "timeout_seconds": 10
+    },
+    {
+      "id": "dev-skill-contracts",
+      "skill": "wukongim-dev",
+      "arguments": [
+        "go",
+        "test",
+        "./scripts/skillcontracts",
+        "-run",
+        "^TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination$",
+        "-count=1"
+      ],
+      "timeout_seconds": 10
     },
     {
       "id": "operations-skill-contracts",

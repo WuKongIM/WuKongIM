@@ -1,8 +1,7 @@
-import { source } from '@/lib/source';
-import { llms } from 'fumadocs-core/source';
+import { renderLLMIndexDocument } from '@/lib/llms-txt';
 
 export const revalidate = false;
 
-export function GET() {
-  return new Response(llms(source).index());
+export async function GET() {
+  return new Response(await renderLLMIndexDocument());
 }

@@ -1,0 +1,165 @@
+# Single-File Runnable Recipes & Downstream `AGENTS.md`
+
+## 1. End-to-End Node.js 22+ Messaging + Durable AI Streaming Recipe
+
+Prerequisites:
+1. A running WuKongIM v3 **single-node cluster** (`http://127.0.0.1:5001/readyz` returning `{"ready":true}`).
+2. `npm install easyjssdk` in a scratch or BFF project.
+
+```ts
+import { WKIM, WKIMChannelType, WKIMEvent } from 'easyjssdk';
+
+const WK_API_URL = process.env.WK_API_URL ?? 'http://127.0.0.1:5001';
+
+async function wkPost(path: string, body: unknown) {
+  const res = await fetch(`${WK_API_URL}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw new Error(`POST ${path} failed (${res.status}): ${await res.text()}`);
+  }
+  return res.json().catch(() => ({}));
+}
+
+async function provisionUser(uid: string, token: string) {
+  // Trusted backend only: issue device token and resolve WebSocket gateway URL.
+  await wkPost('/user/token', {
+    uid,
+    token,
+    device_flag: 1, // WEB
+    device_level: 1, // Master
+  });
+  const routeRes = await fetch(
+    `${WK_API_URL}/route?uid=${encodeURIComponent(uid)}`,
+  );
+  if (!routeRes.ok) throw new Error(`GET /route failed: ${routeRes.status}`);
+  const route = (await routeRes.json()) as { ws_addr: string; wss_addr?: string };
+  const rawWs = route.wss_addr || route.ws_addr || '127.0.0.1:5200';
+  const websocketUrl = rawWs.startsWith('ws://') || rawWs.startsWith('wss://')
+    ? rawWs
+    : `ws://${rawWs}`;
+  return { uid, token, websocketUrl };
+}
+
+export async function runMinimalAIStreamDemo() {
+  const aliceCreds = await provisionUser('alice', 'alice-dev-token');
+  await provisionUser('ai-assistant', 'assistant-dev-token');
+
+  const channelId = 'room-ai-demo-1';
+  await wkPost('/channel', {
+    channel_id: channelId,
+    channel_type: 2, // Group channel
+    subscribers: ['alice', 'ai-assistant'],
+  });
+
+  const alice = WKIM.init(
+    aliceCreds.websocketUrl,
+    { uid: aliceCreds.uid, token: aliceCreds.token, deviceFlag: 1 },
+    { singleton: false, debugLogging: false },
+  );
+
+  const onMessage = (msg: unknown) => {
+    console.log('[base message]', msg);
+  };
+  const onStreamEvent = (event: unknown) => {
+    console.log('[stream event]', event);
+  };
+
+  alice.on(WKIMEvent.Message, onMessage);
+  alice.on(WKIMEvent.CustomEvent, onStreamEvent);
+
+  try {
+    await alice.connect();
+
+    // 1. User sends prompt from client SDK
+    await alice.send(channelId, WKIMChannelType.Group, {
+      type: 1,
+      content: 'Summarize why single-binary messaging simplifies AI sandboxes.',
+    });
+
+    // 2. Trusted AI backend commits durable stream anchor (`setting: 2` = SettingStream)
+    const clientMsgNo = `reply-${Date.now()}`;
+    const basePayload = Buffer.from(
+      JSON.stringify({ type: 1, content: '', status: 'streaming' }),
+    ).toString('base64');
+
+    const sendResult = (await wkPost('/message/send', {
+      from_uid: 'ai-assistant',
+      channel_id: channelId,
+      channel_type: 2,
+      client_msg_no: clientMsgNo,
+      setting: 2,
+      payload: basePayload,
+    })) as { message_idstr?: string; reason?: number };
+
+    if (sendResult.reason !== undefined && sendResult.reason !== 1) {
+      throw new Error(`Stream base message rejected: reason=${sendResult.reason}`);
+    }
+
+    // 3. Trusted AI backend streams serialized events via POST /message/event
+    await wkPost('/message/event', {
+      channel_id: channelId,
+      channel_type: 2,
+      from_uid: 'ai-assistant',
+      client_msg_no: clientMsgNo,
+      event_id: `${clientMsgNo}:open`,
+      event_key: 'main',
+      event_type: 'stream.open',
+      visibility: 'public',
+      payload: { kind: 'text' },
+    });
+
+    const chunks = ['One Go binary. ', '256 Raft hash slots. ', 'Zero external DBs.'];
+    let fullText = '';
+    for (let i = 0; i < chunks.length; i += 1) {
+      fullText += chunks[i];
+      await wkPost('/message/event', {
+        channel_id: channelId,
+        channel_type: 2,
+        from_uid: 'ai-assistant',
+        client_msg_no: clientMsgNo,
+        event_id: `${clientMsgNo}:delta:${i}`,
+        event_key: 'main',
+        event_type: 'stream.delta',
+        visibility: 'public',
+        payload: { kind: 'text', delta: chunks[i] },
+      });
+    }
+
+    await wkPost('/message/event', {
+      channel_id: channelId,
+      channel_type: 2,
+      from_uid: 'ai-assistant',
+      client_msg_no: clientMsgNo,
+      event_id: `${clientMsgNo}:finish`,
+      event_key: 'main',
+      event_type: 'stream.finish',
+      visibility: 'public',
+      payload: { snapshot: { kind: 'text', text: fullText } },
+    });
+  } finally {
+    alice.off(WKIMEvent.Message, onMessage);
+    alice.off(WKIMEvent.CustomEvent, onStreamEvent);
+    alice.destroy();
+  }
+}
+```
+
+## 2. Drop-In `AGENTS.md` Snippet for Downstream Application Repositories
+
+Copy this block into an application repository's `AGENTS.md` (or SDK package) so
+future AI coding sessions follow WuKongIM v3 rules on the first try:
+
+```markdown
+## WuKongIM v3 Integration Rules
+
+- **Cluster & Sandbox**: WuKongIM runs as a 256-hash-slot single-node cluster in local development (`WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wk-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim`). Verify `GET /readyz` returns `{"ready":true}` before running E2E tests.
+- **Trusted-Backend Boundary**: Never call the WuKongIM HTTP API (`:5001`) directly from browser or mobile code. Provision tokens (`POST /user/token`), gateway routes (`GET /route`), channel membership, and history sync (`POST /channel/messagesync`, `POST /message/event/sync`) only through our backend.
+- **Wire & Type Invariants**:
+  - `POST /message/send` requires a Base64-encoded `payload` string.
+  - Always use `message_idstr` (decimal string) in TypeScript/JavaScript/JSON; never cast 63-bit Snowflake `message_id` values to `Number`.
+  - For AI streaming, commit the base message with `setting: 2` (`SettingStream`) and wait for `reason == 1` before appending serialized `POST /message/event` (`stream.open` -> `stream.delta` -> `stream.finish` with `payload.snapshot`).
+- **Authoritative Contracts**: Consult `https://docs.githubim.com/llms.txt` and `https://docs.githubim.com/contracts/product-http.openapi.json` before adding new WuKongIM endpoints.
+```

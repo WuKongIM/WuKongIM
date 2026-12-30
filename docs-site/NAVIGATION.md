@@ -13,6 +13,7 @@ Route: `/{lang}/guide`
 - **产品概览 / Product Overview** `/{lang}/guide/product-overview` — 判断 WuKongIM 是什么、是否适合你的产品，以及下一步如何验证。 / Decide what WuKongIM is, whether it fits your product, and how to validate it.
   - **核心能力 / Core Capabilities** `/{lang}/guide/product-overview/capabilities` — 从产品结果理解实时接入、可靠消息、多设备、集群和运维能力。 / Explains real-time access, reliable messaging, multi-device, cluster, and operations outcomes.
   - **适用场景 / Use Cases** `/{lang}/guide/product-overview/use-cases` — 判断聊天、通知、客服及扩展场景如何使用 WuKongIM。 / Maps chat, notifications, customer service, and extended scenarios to WuKongIM.
+  - **技术选型对比 / Technology Comparison** `/{lang}/guide/product-overview/comparison` — 对比裸 SSE / WebSocket、Socket.IO、Centrifugo、Supabase Realtime 与多组件 IM 栈的工程边界。 / Compares WuKongIM with raw SSE/WebSocket, Socket.IO, Centrifugo, Supabase Realtime, and multi-service IM stacks.
 - **快速开始 / Quick Start** `/{lang}/guide/quick-start` — 用 Docker 启动单节点集群，通过 Demo 验证消息，再选择 SDK。 / Start a single-node cluster with Docker, exchange messages in the Demo, then choose an SDK.
   - **环境准备 / Prerequisites** `/{lang}/guide/quick-start/prerequisites` — 准备 Docker、浏览器与本机端口；Linux 安装作为可选路径。 / Prepare Docker, a browser, and local ports, with Linux installation as an alternative.
   - **Linux 安装（可选） / Linux Installation (Optional)** `/{lang}/guide/quick-start/single-node-cluster` — 安装软件包并通过 systemd 启动单节点集群。 / Installs the package and starts a single-node cluster with systemd.
@@ -31,6 +32,7 @@ Route: `/{lang}/guide`
   - **消息收发 / Messaging** `/{lang}/guide/integration/messaging` — 串联连接、发送、接收、确认、重连和离线补偿。 / Connects sending, receiving, acknowledgements, reconnects, and offline recovery.
   - **Webhook / Webhooks** `/{lang}/guide/integration/webhooks` — 介绍事件回调、签名、重试、幂等和失败处理。 / Introduces event callbacks, signatures, retries, idempotency, and failure handling.
   - **插件扩展 / Plugin Extensions** `/{lang}/guide/integration/plugins` — 说明插件的适用问题、生命周期和安全边界。 / Explains suitable plugin use cases, lifecycle, and security boundaries.
+  - **AI 编程接入指南 / Build with AI Coding Agents** `/{lang}/guide/integration/ai-agents` — 为 AI 编程代理配置零依赖单节点集群沙盒、官方 Skill、OpenAPI 契约与 v3 防幻觉规则。 / Configure zero-config single-node cluster sandboxes, the official Skill, OpenAPI contracts, and v3 guardrails for AI coding agents.
   - **上线检查 / Release Checks** `/{lang}/guide/integration/acceptance` — 发布前检查身份、连接、消息、离线恢复、安全、容量和回滚。 / Checks identity, connection, messaging, offline recovery, security, capacity, and rollback before release.
 - **场景教程 / Tutorials** `/{lang}/guide/tutorials` — 提供面向典型业务场景的端到端方案。 / Provides end-to-end solutions for representative product scenarios.
   - **单聊 / Direct Chat** `/{lang}/guide/tutorials/direct-chat` — 实现用户、单聊频道、消息、未读数和多设备同步。 / Implements users, direct channels, messages, unread counts, and multi-device sync.

@@ -1,0 +1,84 @@
+---
+title: AI 编程接入指南
+description: 让 Claude Code、Codex、Cursor 等 AI 编程代理拿到准确的 WuKongIM v3 契约，在本地沙盒一次跑通实时消息与 AI 流式闭环。
+---
+
+使用 AI 编程工具（Claude Code、Codex、Cursor、Antigravity 等）开发应用时，接入成败取决于两件事：**AI 能否读到最新的 v3 机器可读契约（避免预训练语料中的 v2 旧写法幻觉）**，以及 **AI 能否在无交互终端沙盒里秒级拉起服务完成自验证**。
+
+<Callout type="warn" title="始终守住受信后端边界">
+  WuKongIM HTTP API（默认 `:5001`）不包含终端用户鉴权中间件，严禁直接暴露给浏览器、移动端或不可信客户端。所有 `/user/token`、`/route`、`/channel*`、`/message/*` 与 `/conversation/*` 调用必须放在你的**受信业务后端（BFF）**内。
+</Callout>
+
+## 1. 给 AI 挂载官方 Skill 与机器可读契约
+
+把以下任一入口喂给你的 AI 编程工具，即可让它获得与当前源码严格对齐的 v3 接口与协议字典：
+
+| 入口 | 地址 / 路径 | 用途 |
+| --- | --- | --- |
+| 官方应用开发 Skill | 仓库 `.agents/skills/wukongim-dev`（支持 `npx skills add WuKongIM/WuKongIM --skill wukongim-dev`） | 内置零配置沙盒启动、EasySDK / 完整版 SDK 选型、AI 流式闭环与 v3 防坑规则 |
+| LLM 导览与路由索引 | `https://docs.githubim.com/llms.txt` | 包含 v3 架构约束、固定 SDK 版本号、反幻觉清单与全站双语文档索引 |
+| LLM 全量知识库 | `https://docs.githubim.com/llms-full.txt` | 全站已发布文档、协议表与 OpenAPI 字段摘要的单文件合集（适合 Context7 / 本地 RAG） |
+| 完整业务 HTTP OpenAPI 3.1 | `https://docs.githubim.com/contracts/product-http.openapi.json` | 源码注册的全部业务 HTTP 路由、请求/响应 Schema 与 `x-wukongim-trust` 边界（详见 [OpenAPI 合同](/zh/api/specifications/openapi)） |
+| 多 Agent MCP 桥接器 | [`wkagentmcp`](/zh/server/tools/wkagentmcp) | 让支持 MCP 的外部 Agent 通过 stdio 或 Streamable HTTP 直接接入 `ChannelTypeAgentGroup`（`12`） |
+
+## 2. 10 秒零配置文件拉起沙盒单节点集群
+
+AI 代理在本地沙盒执行端到端测试时，**无需编写 `wukongim.toml`**，仅需 4 个环境变量即可启动完整的 256 哈希槽**单节点集群**（内置 Pebble 存储，无需 MySQL、Redis、Kafka 或 Etcd）：
+
+```bash
+# 方式 A：使用本机 wukongim 二进制（或在源码目录运行 GOWORK=off go run ./cmd/wukongim）
+WK_NODE_ID=1 \
+WK_NODE_DATA_DIR="$(mktemp -d)" \
+WK_CLUSTER_LISTEN_ADDR="127.0.0.1:7001" \
+WK_API_LISTEN_ADDR="127.0.0.1:5001" \
+wukongim
+
+# 方式 B：使用 Docker 单容器（零宿主机文件挂载，规避容器 UID 权限问题）
+docker run -d --name wukongim-sandbox \
+  -p 127.0.0.1:5001:5001 -p 127.0.0.1:5100:5100 -p 127.0.0.1:5200:5200 \
+  -e WK_NODE_ID=1 \
+  -e WK_NODE_DATA_DIR=/var/lib/wukongim \
+  -e WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 \
+  -e WK_API_LISTEN_ADDR=0.0.0.0:5001 \
+  ghcr.io/wukongim/wukongim:WK_CURRENT_IMAGE_TAG
+```
+
+- **就绪探针**：发消息前先轮询 `curl --fail http://127.0.0.1:5001/readyz`，确认返回 `{"ready":true}`（HTTP `200`）。
+- **无 TTY 终端初始化配置文件**：AI 工具的子进程通常没有交互式 TTY；若需调用 `wukongim config init` 生成正式配置文件，必须加上 `--admin-password-stdin`（密码不少于 12 位）：
+  ```bash
+  printf '%s\n' 'dev-manager-pass-123' | wukongim config init --config ./wukongim.toml --admin-password-stdin
+  ```
+
+## 3. 按场景让 AI 选对 SDK 与参考模板
+
+| 你的业务目标 | 告诉 AI 采用的组件 | 现成可运行参考 |
+| --- | --- | --- |
+| Web / 移动 / 后端轻量实时收发、AI 流式回复、直播弹幕、通知、IoT | [WuKongEasySDK](/zh/sdk/easy)（如 Web `easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION`） | [Web 快速接入](/zh/sdk/easy/javascript/getting-started) · [Agent 流式回复](/zh/sdk/easy/agent-streaming) |
+| 完整聊天产品（本地会话列表、未读红点、离线历史同步回调） | [WuKongIMSDK](/zh/sdk/wukongim)（如 Web `wukongimjssdk@1.3.5`） | [JavaScript 快速开始](/zh/sdk/javascript/quickstart) · `docs-site/examples/javascript-web-quickstart` |
+| 多 Agent 群聊（`ChannelTypeAgentGroup = 12`）、Vercel AI SDK / LangGraph 接入 | 零依赖 `AgentWorker` 或 [`wkagentmcp`](/zh/server/tools/wkagentmcp) | [多 Agent 协作](/zh/guide/tutorials/agent-groups) · `docs-site/examples/agent-worker-ts` · `docs-site/examples/agent-worker-python` |
+
+## 4. v3 防幻觉核对清单（消除大模型 v2 旧记忆）
+
+生成或审查 AI 编写的代码时，重点核对以下 6 条高频边界：
+
+1. **63 位雪花 ID 必须读字符串 `message_idstr`**：JavaScript / JSON `Number` 超过 `2^53 - 1` 会静默丢精度，读取、去重和落库一律使用 `message_idstr`。
+2. **HTTP `POST /message/send` 的 `payload` 必须是 Base64**：服务端 HTTP 接口接收原始字节的 Base64 字符串；前端 `easyjssdk` 的 `im.send(...)` 则直接传 JSON 对象。
+3. **AI 流式事件先建锚点再写增量**：必须先用固定 `client_msg_no` 提交带 `setting: 2`（`SettingStream`）的持久基础消息，等返回 `reason == 1` 后，再串行调用 `POST /message/event`（`stream.open` → `stream.delta` → 带 `payload.snapshot` 的 `stream.finish`）。
+4. **不要安装已退役的 `wukongimuniappsdk`**：UniApp 项目统一使用 `wukongimjssdk@1.3.5` 并通过 `config.platform` 适配（见 [离线恢复与 UniApp 迁移](/zh/sdk/javascript/advanced/offline-and-uniapp)）。
+5. **AgentGroup 成员 `actor_kind` 创建后不可变**：在 `ChannelTypeAgentGroup`（`12`）中修改已有成员的 `actor_kind` 会返回 `409 actor_kind_immutable`；运行时仅通过 `POST /channel/member_attributes` 调整 `wake_mode` 与 `read_only`。
+6. **区分单聊与群聊前置步骤**：单聊（`channel_type: 1`）无需预创建频道；群聊（`channel_type: 2`）与 AgentGroup（`channel_type: 12`）需先由受信后端调用 `POST /channel` 或 `POST /channel/subscriber_add`。
+
+## 5. 复制即用的业务仓库 `AGENTS.md` 片段
+
+将以下段落粘贴到你自己的业务项目根目录 `AGENTS.md`（或 `.cursorrules` / `CLAUDE.md`）中，让后续每次 AI 会话自动遵守 v3 规范：
+
+```markdown
+## WuKongIM v3 Integration Rules
+
+- Local test environment runs a 256-slot WuKongIM single-node cluster (`WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wk-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim`); always check `GET http://127.0.0.1:5001/readyz` before running integration tests.
+- Keep all WuKongIM HTTP API (`:5001`) calls (`/user/token`, `/route`, `/channel*`, `/message/*`, `/conversation/*`) strictly inside our trusted backend; browsers and mobile apps connect only to the Gateway (`:5200` WS / `:5100` TCP).
+- Base64-encode `payload` on HTTP `POST /message/send`, always use `message_idstr` instead of numeric `message_id` in JS/TS, and commit a `setting=2` base message (`reason == 1`) before streaming `POST /message/event`.
+- Reference `https://docs.githubim.com/llms.txt` and `https://docs.githubim.com/contracts/product-http.openapi.json` for exact schemas.
+```
+
+完成开发后，继续对照 [上线检查](/zh/guide/integration/acceptance) 验收断网恢复、安全边界与回滚方案。

@@ -1,0 +1,84 @@
+---
+title: Build with AI Coding Agents
+description: Give Claude Code, Codex, and Cursor exact WuKongIM v3 contracts, a zero-config single-node cluster sandbox, and v3 anti-hallucination guardrails.
+---
+
+When an AI coding agent (Claude Code, Codex, Cursor, Antigravity, or similar tools) integrates real-time infrastructure, first-try success depends on two factors: **loading authoritative v3 contracts instead of stale v2 pre-training memory**, and **booting a local cluster in one non-interactive command so the agent can verify its own code end to end**.
+
+<Callout type="warn" title="Keep the WuKongIM HTTP API inside your trusted backend">
+  WuKongIM HTTP API routes (default `:5001`) carry no end-user authentication middleware and must never be exposed directly to browsers, mobile apps, or untrusted clients. Keep `/user/token`, `/route`, `/channel*`, `/message/*`, and `/conversation/*` calls strictly inside your **trusted backend** or BFF.
+</Callout>
+
+## 1. Feed Authoritative v3 Context to Your Coding Agent
+
+Point your agent, MCP doc fetcher, or IDE rules to these source-generated artifacts:
+
+| Artifact | Path / URL | What It Gives the Agent |
+| --- | --- | --- |
+| Official Developer Skill | Repository `.agents/skills/wukongim-dev` (`npx skills add WuKongIM/WuKongIM --skill wukongim-dev`) | Step-by-step sandbox startup, SDK selection, runnable single-file AI streaming recipe, and v3 guardrails |
+| LLM Orientation & Index | `https://docs.githubim.com/llms.txt` | v3 architecture summary, pinned SDK versions, anti-hallucination rules, and full bilingual route index |
+| Complete LLM Corpus | `https://docs.githubim.com/llms-full.txt` | Single-file corpus of every published guide, protocol table, and OpenAPI operation (ideal for Context7 / RAG) |
+| Product HTTP OpenAPI 3.1 | `https://docs.githubim.com/contracts/product-http.openapi.json` | Every registered HTTP operation, schema, and `x-wukongim-trust` boundary (see [OpenAPI Contracts](/en/api/specifications/openapi)) |
+| Multi-Agent MCP Bridge | [`wkagentmcp`](/en/server/tools/wkagentmcp) | Connects external MCP-capable AI agents directly into `ChannelTypeAgentGroup` (`12`) and derived Threads |
+
+## 2. Start a Zero-Config Sandbox in 10 Seconds
+
+AI agent sandboxes do not need a `wukongim.toml` file to run integration tests. Four environment variables boot a full 256-hash-slot **single-node cluster** with built-in Pebble storage (no MySQL, Redis, Kafka, or Etcd):
+
+```bash
+# Option A: Local wukongim binary (or `GOWORK=off go run ./cmd/wukongim` from source)
+WK_NODE_ID=1 \
+WK_NODE_DATA_DIR="$(mktemp -d)" \
+WK_CLUSTER_LISTEN_ADDR="127.0.0.1:7001" \
+WK_API_LISTEN_ADDR="127.0.0.1:5001" \
+wukongim
+
+# Option B: Single Docker container (no host config volume mount required)
+docker run -d --name wukongim-sandbox \
+  -p 127.0.0.1:5001:5001 -p 127.0.0.1:5100:5100 -p 127.0.0.1:5200:5200 \
+  -e WK_NODE_ID=1 \
+  -e WK_NODE_DATA_DIR=/var/lib/wukongim \
+  -e WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 \
+  -e WK_API_LISTEN_ADDR=0.0.0.0:5001 \
+  ghcr.io/wukongim/wukongim:WK_CURRENT_IMAGE_TAG
+```
+
+- **Readiness gate**: Poll `curl --fail http://127.0.0.1:5001/readyz` until it returns `{"ready":true}` (HTTP `200`) before provisioning tokens or connecting clients.
+- **Non-TTY `config init` rule**: Agent subshells rarely attach a TTY to stdout. When generating a persistent `wukongim.toml` non-interactively, always pass `--admin-password-stdin` (minimum 12 characters):
+  ```bash
+  printf '%s\n' 'dev-manager-pass-123' | wukongim config init --config ./wukongim.toml --admin-password-stdin
+  ```
+
+## 3. Pick the Right SDK and Starter Template
+
+| Product Goal | Recommended Component | Verified Reference & Starter |
+| --- | --- | --- |
+| Lightweight web/mobile/backend messaging, AI streaming replies, live rooms, notifications, IoT | [WuKongEasySDK](/en/sdk/easy) (e.g. Web `easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION`) | [Web Quickstart](/en/sdk/easy/javascript/getting-started) · [Agent Streaming Replies](/en/sdk/easy/agent-streaming) |
+| Full chat UX (local conversation list, unread badges, offline history sync callbacks) | [WuKongIMSDK](/en/sdk/wukongim) (e.g. Web `wukongimjssdk@1.3.5`) | [JavaScript Quickstart](/en/sdk/javascript/quickstart) · `docs-site/examples/javascript-web-quickstart` |
+| Multi-agent rooms (`ChannelTypeAgentGroup = 12`), Vercel AI SDK, LangGraph, or OpenAI Agents | Zero-dep `AgentWorker` or [`wkagentmcp`](/en/server/tools/wkagentmcp) | [Multi-Agent Collaboration](/en/guide/tutorials/agent-groups) · `docs-site/examples/agent-worker-ts` · `docs-site/examples/agent-worker-python` |
+
+## 4. Six v3 Anti-Hallucination Rules
+
+Check agent-generated code against these six rules that pre-trained LLMs most commonly get wrong from older v2 material:
+
+1. **Use `message_idstr` for 63-bit Snowflake IDs**: JavaScript `Number` loses precision above `2^53 - 1`. Always read, deduplicate, and persist `message_idstr` as a string.
+2. **Base64-encode `payload` on HTTP `POST /message/send`**: The HTTP API expects Base64 bytes, whereas `easyjssdk` `im.send(...)` serializes JSON objects directly.
+3. **Commit a `setting: 2` base message before `POST /message/event`**: Persist `client_msg_no`, send the base message with `setting: 2` (`SettingStream`), wait for `reason == 1`, and only then serialize `stream.open` → `stream.delta` → `stream.finish` (with `payload.snapshot`).
+4. **Never use retired `wukongimuniappsdk`**: UniApp applications use `wukongimjssdk@1.3.5` with `config.platform` (see [Offline Recovery & UniApp Migration](/en/sdk/javascript/advanced/offline-and-uniapp)).
+5. **`actor_kind` in `ChannelTypeAgentGroup` (`12`) is immutable**: Updating an existing member's `actor_kind` returns `409 actor_kind_immutable`; mutate only `wake_mode` and `read_only` via `POST /channel/member_attributes`.
+6. **Pre-create group and AgentGroup channels**: Direct person chat (`channel_type: 1`) needs no channel creation, while group (`2`) and AgentGroup (`12`) channels must be created or populated via `POST /channel` / `POST /channel/subscriber_add` from your trusted backend.
+
+## 5. Copy-Paste `AGENTS.md` Snippet for Your Repository
+
+Drop this block into your own application repository's `AGENTS.md` (or `.cursorrules` / `CLAUDE.md`) so every future AI session keeps v3 invariants intact:
+
+```markdown
+## WuKongIM v3 Integration Rules
+
+- Local test environment runs a 256-slot WuKongIM single-node cluster (`WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wk-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim`); always check `GET http://127.0.0.1:5001/readyz` before running integration tests.
+- Keep all WuKongIM HTTP API (`:5001`) calls (`/user/token`, `/route`, `/channel*`, `/message/*`, `/conversation/*`) strictly inside our trusted backend; browsers and mobile apps connect only to the Gateway (`:5200` WS / `:5100` TCP).
+- Base64-encode `payload` on HTTP `POST /message/send`, always use `message_idstr` instead of numeric `message_id` in JS/TS, and commit a `setting=2` base message (`reason == 1`) before streaming `POST /message/event`.
+- Reference `https://docs.githubim.com/llms.txt` and `https://docs.githubim.com/contracts/product-http.openapi.json` for exact schemas.
+```
+
+Before shipping to production, run through [Release Checks](/en/guide/integration/acceptance) to validate reconnect recovery, network boundaries, and rollback readiness.
