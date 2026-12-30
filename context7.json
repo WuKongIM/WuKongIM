@@ -1,5 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
+  "url": "https://context7.com/wukongim/wukongim",
+  "public_key": "pk_L60ILCRx8vAUTqc0JZ1aw",
   "projectTitle": "WuKongIM",
   "description": "High-performance distributed messaging, AI streaming, and multi-agent infrastructure (WuKongIM v3) with 256 hash slots, Raft durability, EasySDK, full WuKongIMSDK, and wkagentmcp.",
   "folders": [
