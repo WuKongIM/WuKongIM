@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+
 export const currentReleaseTagToken = 'WK_CURRENT_RELEASE_TAG';
 export const currentImageTagToken = 'WK_CURRENT_IMAGE_TAG';
 
@@ -72,6 +75,18 @@ function replaceReleaseTokens(node: MarkdownNode, release: ReleaseVersion): void
       .replaceAll(currentImageTagToken, release.imageTag);
   }
   for (const child of node.children ?? []) replaceReleaseTokens(child, release);
+}
+
+/** Load and resolve the current release version from the root CHANGELOG.md. */
+export function loadCurrentReleaseVersion(
+  cwd = process.cwd(),
+  expectedTag = process.env.DOCS_RELEASE_TAG,
+): ReleaseVersion {
+  const cwdChangelog = path.join(cwd, 'CHANGELOG.md');
+  const changelogPath = existsSync(cwdChangelog)
+    ? cwdChangelog
+    : path.join(cwd, '..', 'CHANGELOG.md');
+  return resolveReleaseVersion(readFileSync(changelogPath, 'utf8'), expectedTag);
 }
 
 /** Replace current-version tokens in every string-valued Markdown node. */

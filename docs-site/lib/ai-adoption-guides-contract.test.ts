@@ -24,13 +24,16 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
         'Supabase Realtime',
         '256',
         'POST /message/event',
+        '/channel/messagesync',
         'ChannelTypeAgentGroup',
       ]) {
         expect(doc, `${locale} comparison missing ${required}`).toContain(required);
       }
+      expect(doc).not.toContain('/message/event/sync');
     }
     expect(zh).toContain('单节点集群');
     expect(en).toContain('single-node cluster');
+    expect(en.toLowerCase()).not.toContain('standalone');
   });
 
   test('equips AI coding agents with zero-config sandbox, v3 guardrails, and copyable AGENTS.md rules', async () => {
@@ -49,6 +52,8 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
         '/llms.txt',
         '/contracts/product-http.openapi.json',
         'WK_NODE_ID=1',
+        '--entrypoint /usr/local/bin/wukongim',
+        'WK_LOG_DIR=/var/lib/wukongim/logs',
         '--admin-password-stdin',
         '/readyz',
         '/user/token',
@@ -63,14 +68,20 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       ]) {
         expect(doc, `${locale} ai-agents guide missing ${required}`).toContain(required);
       }
+      expect(doc).not.toContain('/message/event/sync');
+      expect(doc).not.toContain('Product HTTP');
+      expect(doc).not.toContain(':latest');
     }
+    expect(en.toLowerCase()).not.toContain('local cluster');
+    expect(en.toLowerCase()).not.toContain('standalone');
   });
 
-  test('ships embedded AGENTS.md files inside runnable example starter packages', async () => {
+  test('ships embedded AGENTS.md files inside runnable example starter packages and package manifests', async () => {
     const starterAgentsFiles = [
       'docs-site/examples/javascript-web-quickstart/AGENTS.md',
       'docs-site/examples/agent-worker-ts/AGENTS.md',
       'docs-site/examples/agent-worker-python/AGENTS.md',
+      'docs-site/examples/agent-worker-python/wukongim_agent_worker/AGENTS.md',
     ];
 
     for (const file of starterAgentsFiles) {
@@ -78,11 +89,22 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       for (const required of [
         'single-node cluster',
         'trusted backend',
+        'WuKongIM HTTP API',
         'message_idstr',
         'https://docs.githubim.com/llms.txt',
       ]) {
         expect(content, `${file} missing ${required}`).toContain(required);
       }
+      expect(content).not.toContain('Product HTTP');
+      expect(content).not.toContain('/message/event/sync');
     }
+
+    const tsManifest = JSON.parse(
+      await repoText('docs-site/examples/agent-worker-ts/package.json'),
+    ) as { files?: string[] };
+    expect(tsManifest.files).toContain('AGENTS.md');
+
+    const pyManifest = await repoText('docs-site/examples/agent-worker-python/pyproject.toml');
+    expect(pyManifest).toContain('AGENTS.md');
   });
 });

@@ -28,24 +28,44 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"trusted backend",
 		"Never expose the WuKongIM HTTP API",
 		"WK_NODE_ID=1",
+		"--entrypoint /usr/local/bin/wukongim",
+		"WK_LOG_DIR=/var/lib/wukongim/logs",
 		"--admin-password-stdin",
 		"/readyz",
 		"POST /user/token",
-		"/route",
+		"GET /route",
+		"POST /route/batch",
 		"Base64",
 		"message_idstr",
 		"setting",
 		"POST /message/event",
+		"POST /channel/messagesync",
+		"event_summary_mode",
+		"POST /message/eventsync",
 		"stream.open",
 		"stream.delta",
 		"stream.finish",
+		"top-level `wake_uids`",
 		"ChannelTypeAgentGroup",
+		"Chain Guard",
+		"t1/<parent_type>/<root_message_id>/<base64url(parent_id)>",
 		"wkagentmcp",
 		"wukongimuniappsdk",
 		"references/quickstart-single-file.md",
 		"references/http-and-protocol-cheatsheet.md",
 	} {
 		require.Contains(t, skillRaw, required)
+	}
+
+	for _, forbidden := range []string{
+		"/message/event/sync",
+		":latest",
+		"Product HTTP",
+		"t1/12/<group>/<root_msg_no>",
+	} {
+		require.NotContains(t, skillRaw, forbidden)
+		require.NotContains(t, quickstartRef, forbidden)
+		require.NotContains(t, cheatsheetRef, forbidden)
 	}
 
 	require.True(
@@ -63,10 +83,12 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"WKIMEvent.CustomEvent",
 		"POST /message/send",
 		"POST /message/event",
+		"POST /channel/messagesync",
 		"AGENTS.md",
 	} {
 		require.Contains(t, quickstartRef, required)
 	}
+	require.NotContains(t, quickstartRef, "sendResult = (await wkPost('/message/send'")
 
 	for _, required := range []string{
 		"https://docs.githubim.com/llms.txt",
@@ -75,13 +97,22 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"/contracts/webhooks.openapi.json",
 		"/contracts/operations-http.openapi.json",
 		"/contracts/json-rpc.experimental.schema.json",
+		"POST /route/batch",
+		"POST /message/eventsync",
 		"ChannelTypePerson",
 		"ChannelTypeGroup",
+		"ChannelTypeCustomerService",
+		"deprecated",
+		"ChannelTypeVisitors",
 		"ChannelTypeAgentGroup",
 		"ChannelTypeThread",
+		"t1/<parent_type>/<root_message_id>/<base64url(parent_id)>",
 		"SettingStream",
 		"actor_kind",
-		"reason_code",
+		"reason_code = 11` (`ReasonNotAllowSend`)",
+		"reason_code = 13` (`ReasonNotInWhitelist`)",
+		"reason_code = 25` (`ReasonSendBan`)",
+		"reason_code = 31` (`ReasonAgentLoopLimitExceeded`)",
 	} {
 		require.Contains(t, cheatsheetRef, required)
 	}

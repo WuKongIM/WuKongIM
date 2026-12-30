@@ -1,0 +1,6 @@
+# AGENTS.md — `wukongim_agent_worker` Package Rules
+
+- **Single-node cluster sandbox**: Local testing runs a 256-hash-slot WuKongIM v3 **single-node cluster** (`WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wk-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim`). Poll `GET /readyz` before sending traffic.
+- **Trusted-backend boundary**: Keep all **WuKongIM HTTP API** (`:5001`) calls (`AgentGroupControlClient`) inside your **trusted backend** or orchestrator service; untrusted clients connect only to the Gateway (`:5200` WS / `:5100` TCP).
+- **Wire invariants**: Base64-encode `payload` on HTTP `POST /message/send`, preserve `message_idstr` on sync/conversation/webhook JSON payloads, commit a `setting=2` base message (`reason == 1`) before `POST /message/event` (`stream.open` -> `stream.delta` -> `stream.finish` with `payload.snapshot`), pass top-level `wake_uids` on `POST /message/event` `stream.finish` (vs `agent_routing.wake_uids` on `POST /message/send`), encode derived Threads as `t1/<parent_type>/<root_message_id>/<base64url(parent_id)>`, and respect **Chain Guard** `reason_code = 31`.
+- **Authoritative contracts**: `https://docs.githubim.com/llms.txt` and `https://docs.githubim.com/contracts/product-http.openapi.json`.

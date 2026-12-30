@@ -1,12 +1,12 @@
 ---
 title: AI 编程接入指南
-description: 让 Claude Code、Codex、Cursor 等 AI 编程代理拿到准确的 WuKongIM v3 契约，在本地沙盒一次跑通实时消息与 AI 流式闭环。
+description: 让 Claude Code、Codex、Cursor 等 AI 编程代理拿到准确的 WuKongIM v3 契约，在本机沙盒一次跑通实时消息与 AI 流式闭环。
 ---
 
-使用 AI 编程工具（Claude Code、Codex、Cursor、Antigravity 等）开发应用时，接入成败取决于两件事：**AI 能否读到最新的 v3 机器可读契约（避免预训练语料中的 v2 旧写法幻觉）**，以及 **AI 能否在无交互终端沙盒里秒级拉起服务完成自验证**。
+使用 AI 编程工具（Claude Code、Codex、Cursor、Antigravity 等）开发应用时，接入成败取决于两件事：**AI 能否读到最新的 v3 机器可读契约（避免预训练语料中的 v2 旧写法幻觉）**，以及 **AI 能否在无交互终端沙盒里秒级拉起单节点集群完成自验证**。
 
 <Callout type="warn" title="始终守住受信后端边界">
-  WuKongIM HTTP API（默认 `:5001`）不包含终端用户鉴权中间件，严禁直接暴露给浏览器、移动端或不可信客户端。所有 `/user/token`、`/route`、`/channel*`、`/message/*` 与 `/conversation/*` 调用必须放在你的**受信业务后端（BFF）**内。
+  WuKongIM HTTP API（默认 `:5001`）不包含终端用户鉴权中间件，严禁直接暴露给浏览器、移动端或不可信客户端。所有 `/user/token`、`/route`、`/route/batch`、`/channel*`、`/message/*` 与 `/conversation/*` 调用必须放在你的**受信业务后端（BFF）**内。
 </Callout>
 
 ## 1. 给 AI 挂载官方 Skill 与机器可读契约
@@ -18,12 +18,12 @@ description: 让 Claude Code、Codex、Cursor 等 AI 编程代理拿到准确的
 | 官方应用开发 Skill | 仓库 `.agents/skills/wukongim-dev`（支持 `npx skills add WuKongIM/WuKongIM --skill wukongim-dev`） | 内置零配置沙盒启动、EasySDK / 完整版 SDK 选型、AI 流式闭环与 v3 防坑规则 |
 | LLM 导览与路由索引 | `https://docs.githubim.com/llms.txt` | 包含 v3 架构约束、固定 SDK 版本号、反幻觉清单与全站双语文档索引 |
 | LLM 全量知识库 | `https://docs.githubim.com/llms-full.txt` | 全站已发布文档、协议表与 OpenAPI 字段摘要的单文件合集（适合 Context7 / 本地 RAG） |
-| 完整业务 HTTP OpenAPI 3.1 | `https://docs.githubim.com/contracts/product-http.openapi.json` | 源码注册的全部业务 HTTP 路由、请求/响应 Schema 与 `x-wukongim-trust` 边界（详见 [OpenAPI 合同](/zh/api/specifications/openapi)） |
+| 完整业务 HTTP OpenAPI 3.1 | `https://docs.githubim.com/contracts/product-http.openapi.json` | 源码注册的全部 WuKongIM HTTP API 路由、请求/响应 Schema 与 `x-wukongim-trust` 边界（详见 [OpenAPI 合同](/zh/api/specifications/openapi)） |
 | 多 Agent MCP 桥接器 | [`wkagentmcp`](/zh/server/tools/wkagentmcp) | 让支持 MCP 的外部 Agent 通过 stdio 或 Streamable HTTP 直接接入 `ChannelTypeAgentGroup`（`12`） |
 
 ## 2. 10 秒零配置文件拉起沙盒单节点集群
 
-AI 代理在本地沙盒执行端到端测试时，**无需编写 `wukongim.toml`**，仅需 4 个环境变量即可启动完整的 256 哈希槽**单节点集群**（内置 Pebble 存储，无需 MySQL、Redis、Kafka 或 Etcd）：
+AI 代理在本机沙盒执行端到端测试时，**无需编写 `wukongim.toml`**，仅需环境变量即可启动完整的 256 哈希槽**单节点集群**（内置 Pebble 存储，无需 MySQL、Redis、Kafka 或 Etcd）：
 
 ```bash
 # 方式 A：使用本机 wukongim 二进制（或在源码目录运行 GOWORK=off go run ./cmd/wukongim）
@@ -33,11 +33,13 @@ WK_CLUSTER_LISTEN_ADDR="127.0.0.1:7001" \
 WK_API_LISTEN_ADDR="127.0.0.1:5001" \
 wukongim
 
-# 方式 B：使用 Docker 单容器（零宿主机文件挂载，规避容器 UID 权限问题）
+# 方式 B：使用 Docker 单容器（显式覆盖默认 -config entrypoint，并将日志写入非 root 用户可写目录）
 docker run -d --name wukongim-sandbox \
+  --entrypoint /usr/local/bin/wukongim \
   -p 127.0.0.1:5001:5001 -p 127.0.0.1:5100:5100 -p 127.0.0.1:5200:5200 \
   -e WK_NODE_ID=1 \
   -e WK_NODE_DATA_DIR=/var/lib/wukongim \
+  -e WK_LOG_DIR=/var/lib/wukongim/logs \
   -e WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 \
   -e WK_API_LISTEN_ADDR=0.0.0.0:5001 \
   ghcr.io/wukongim/wukongim:WK_CURRENT_IMAGE_TAG
@@ -61,12 +63,12 @@ docker run -d --name wukongim-sandbox \
 
 生成或审查 AI 编写的代码时，重点核对以下 6 条高频边界：
 
-1. **63 位雪花 ID 必须读字符串 `message_idstr`**：JavaScript / JSON `Number` 超过 `2^53 - 1` 会静默丢精度，读取、去重和落库一律使用 `message_idstr`。
-2. **HTTP `POST /message/send` 的 `payload` 必须是 Base64**：服务端 HTTP 接口接收原始字节的 Base64 字符串；前端 `easyjssdk` 的 `im.send(...)` 则直接传 JSON 对象。
-3. **AI 流式事件先建锚点再写增量**：必须先用固定 `client_msg_no` 提交带 `setting: 2`（`SettingStream`）的持久基础消息，等返回 `reason == 1` 后，再串行调用 `POST /message/event`（`stream.open` → `stream.delta` → 带 `payload.snapshot` 的 `stream.finish`）。
+1. **63 位雪花 ID 防精度丢失**：在 `/channel/messagesync`、`/conversation/list`、`/messages` 与 Webhook 中一律读取字符串 `message_idstr`；`POST /message/send` 响应返回原始整数 `message_id`，在 JS/TS 中若需读取应先从原始 JSON 文本提取字符串，切勿转为 IEEE-754 `Number`。
+2. **HTTP `POST /message/send` 的 `payload` 必须是 Base64**：WuKongIM HTTP API 接收原始字节的 Base64 字符串；前端 `easyjssdk` 的 `im.send(...)` 则直接传 JSON 对象。
+3. **AI 流式事件先建锚点再写增量，重连走 `/channel/messagesync`**：先用固定 `client_msg_no` 提交带 `setting: 2`（`SettingStream`）的持久基础消息，等返回 `reason == 1` 后再串行调用 `POST /message/event`（`stream.open` → `stream.delta` → 带 `payload.snapshot` 的 `stream.finish`）；断线恢复调用 `POST /channel/messagesync` 并传 `event_summary_mode: "full"`。
 4. **不要安装已退役的 `wukongimuniappsdk`**：UniApp 项目统一使用 `wukongimjssdk@1.3.5` 并通过 `config.platform` 适配（见 [离线恢复与 UniApp 迁移](/zh/sdk/javascript/advanced/offline-and-uniapp)）。
-5. **AgentGroup 成员 `actor_kind` 创建后不可变**：在 `ChannelTypeAgentGroup`（`12`）中修改已有成员的 `actor_kind` 会返回 `409 actor_kind_immutable`；运行时仅通过 `POST /channel/member_attributes` 调整 `wake_mode` 与 `read_only`。
-6. **区分单聊与群聊前置步骤**：单聊（`channel_type: 1`）无需预创建频道；群聊（`channel_type: 2`）与 AgentGroup（`channel_type: 12`）需先由受信后端调用 `POST /channel` 或 `POST /channel/subscriber_add`。
+5. **AgentGroup 不可变属性、唤醒字段位置与 Chain Guard**：`ChannelTypeAgentGroup`（`12`）成员的 `actor_kind` 创建后不可变（`409 actor_kind_immutable`）；选择性唤醒在 `POST /message/send` 中放在 `agent_routing.wake_uids`，而在 `POST /message/event` 的 `stream.finish` 中放在**顶层** `wake_uids`；触发 Chain Guard 返回 `reason_code = 31` 时等待人类发言重置；派生 Thread ID 格式为 `t1/<parent_type>/<root_message_id>/<base64url(parent_id)>`。
+6. **区分单聊与群聊前置步骤及批量路由路径**：单聊（`channel_type: 1`）无需预创建频道；群聊（`2`）与 AgentGroup（`12`）需先调用 `POST /channel` 或 `POST /channel/subscriber_add`；单用户路由用 `GET /route?uid=...`，批量路由用 `POST /route/batch`。
 
 ## 5. 复制即用的业务仓库 `AGENTS.md` 片段
 
@@ -76,8 +78,8 @@ docker run -d --name wukongim-sandbox \
 ## WuKongIM v3 Integration Rules
 
 - Local test environment runs a 256-slot WuKongIM single-node cluster (`WK_NODE_ID=1 WK_NODE_DATA_DIR=/tmp/wk-dev WK_CLUSTER_LISTEN_ADDR=127.0.0.1:7001 WK_API_LISTEN_ADDR=127.0.0.1:5001 wukongim`); always check `GET http://127.0.0.1:5001/readyz` before running integration tests.
-- Keep all WuKongIM HTTP API (`:5001`) calls (`/user/token`, `/route`, `/channel*`, `/message/*`, `/conversation/*`) strictly inside our trusted backend; browsers and mobile apps connect only to the Gateway (`:5200` WS / `:5100` TCP).
-- Base64-encode `payload` on HTTP `POST /message/send`, always use `message_idstr` instead of numeric `message_id` in JS/TS, and commit a `setting=2` base message (`reason == 1`) before streaming `POST /message/event`.
+- Keep all WuKongIM HTTP API (`:5001`) calls (`/user/token`, `/route`, `/route/batch`, `/channel*`, `/message/*`, `/conversation/*`) strictly inside our trusted backend; browsers and mobile apps connect only to the Gateway (`:5200` WS / `:5100` TCP).
+- Base64-encode `payload` on HTTP `POST /message/send`, always use `message_idstr` on sync/conversation/webhook payloads instead of JS `Number`, commit a `setting=2` base message (`reason == 1`) before streaming `POST /message/event`, and recover offline streams via `POST /channel/messagesync` (`event_summary_mode: "full"`).
 - Reference `https://docs.githubim.com/llms.txt` and `https://docs.githubim.com/contracts/product-http.openapi.json` for exact schemas.
 ```
 

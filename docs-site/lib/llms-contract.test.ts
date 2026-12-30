@@ -1,13 +1,17 @@
 import { describe, expect, test } from 'bun:test';
 import { easySdkReleases } from './easy-sdk-version';
 import { renderLLMFullDocument, renderLLMIndexDocument, renderLLMPreamble } from './llms-txt';
-import { getAllNavigationEntries, getIndexedNavigationEntries, locales } from './navigation';
-import { resolveReleaseVersion } from './release-version';
+import {
+  fullSdkPlatforms,
+  getAllNavigationEntries,
+  getIndexedNavigationEntries,
+  locales,
+} from './navigation';
+import { loadCurrentReleaseVersion } from './release-version';
 
 describe('LLM machine-readable orientation contracts', () => {
-  test('renders a v3 preamble with architecture invariants, contracts, and resolved versions', async () => {
-    const changelog = await Bun.file(new URL('../../CHANGELOG.md', import.meta.url)).text();
-    const release = resolveReleaseVersion(changelog);
+  test('renders a v3 preamble with architecture invariants, contracts, and resolved versions', () => {
+    const release = loadCurrentReleaseVersion();
     const preamble = renderLLMPreamble(release);
 
     expect(preamble).toContain('# WuKongIM v3');
@@ -15,10 +19,17 @@ describe('LLM machine-readable orientation contracts', () => {
     expect(preamble).toContain('256 hash slots');
     expect(preamble).toContain('no MySQL, Redis, Kafka, or Etcd');
     expect(preamble).toContain(release.tag);
+    expect(preamble).toContain('--entrypoint /usr/local/bin/wukongim');
+    expect(preamble).toContain('WK_LOG_DIR=/var/lib/wukongim/logs');
     expect(preamble).toContain(`easyjssdk@${easySdkReleases.javascript.version}`);
-    expect(preamble).toContain('wukongimjssdk@1.3.5');
+    for (const platform of fullSdkPlatforms) {
+      expect(preamble).toContain(`${platform.packageName}@${platform.version}`);
+    }
     expect(preamble).not.toContain('WK_CURRENT_RELEASE_TAG');
     expect(preamble).not.toContain('WK_EASYSDK_');
+    expect(preamble).not.toContain('/message/event/sync');
+    expect(preamble).not.toContain('Product HTTP');
+    expect(preamble).not.toContain(':latest');
 
     for (const contractPath of [
       'https://docs.githubim.com/llms.txt',
@@ -35,11 +46,14 @@ describe('LLM machine-readable orientation contracts', () => {
 
     for (const guardrail of [
       'trusted backend',
+      'WuKongIM HTTP API',
       'Base64',
       'message_idstr',
       'setting=2',
       'POST /message/event',
+      'POST /channel/messagesync',
       'ChannelTypeAgentGroup',
+      'Chain Guard',
       'wkagentmcp',
       'wukongimuniappsdk',
       '/en/guide/product-overview/comparison',

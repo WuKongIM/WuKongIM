@@ -165,7 +165,7 @@ interface FullSDKAdvancedPage {
   description: LocalizedText;
 }
 
-interface FullSDKPlatform {
+export interface FullSDKPlatform {
   slug: 'android' | 'ios' | 'javascript' | 'flutter' | 'harmonyos';
   label: string;
   packageName: string;
@@ -259,8 +259,8 @@ function publishedFullSDKPlatformGroup(platform: FullSDKPlatform): NavigationGro
   );
 }
 
-function publishedAndroidSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup({
+export const fullSdkPlatforms: readonly FullSDKPlatform[] = [
+  {
     slug: 'android',
     label: 'Android',
     packageName: 'WuKongIMAndroidSDK',
@@ -282,11 +282,8 @@ function publishedAndroidSDKGroup(): NavigationGroup {
         'Connect media upload and fill message history when local data is incomplete.',
       ),
     ],
-  });
-}
-
-function publishedIOSSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup({
+  },
+  {
     slug: 'ios',
     label: 'iOS',
     packageName: 'WuKongIMSDK',
@@ -308,11 +305,8 @@ function publishedIOSSDKGroup(): NavigationGroup {
         'Connect image and voice upload and synchronize history when local messages are incomplete.',
       ),
     ],
-  });
-}
-
-function publishedJavaScriptSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup({
+  },
+  {
     slug: 'javascript',
     label: 'JavaScript / Web',
     packageName: 'wukongimjssdk',
@@ -334,11 +328,8 @@ function publishedJavaScriptSDKGroup(): NavigationGroup {
         'Connect offline synchronization and migrate the retired UniApp SDK to the JavaScript SDK.',
       ),
     ],
-  });
-}
-
-function publishedFlutterSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup({
+  },
+  {
     slug: 'flutter',
     label: 'Flutter',
     packageName: 'wukongimfluttersdk',
@@ -360,11 +351,8 @@ function publishedFlutterSDKGroup(): NavigationGroup {
         'Connect media upload and fill message history when local data is incomplete.',
       ),
     ],
-  });
-}
-
-function publishedHarmonyOSSDKGroup(): NavigationGroup {
-  return publishedFullSDKPlatformGroup({
+  },
+  {
     slug: 'harmonyos',
     label: 'HarmonyOS',
     packageName: '@wukong/wkim',
@@ -386,7 +374,33 @@ function publishedHarmonyOSSDKGroup(): NavigationGroup {
         'Connect image or voice messages and fill history when local data is incomplete.',
       ),
     ],
-  });
+  },
+];
+
+function fullSdkPlatformBySlug(slug: FullSDKPlatform['slug']): FullSDKPlatform {
+  const found = fullSdkPlatforms.find((item) => item.slug === slug);
+  if (!found) throw new Error(`missing full SDK platform metadata: ${slug}`);
+  return found;
+}
+
+function publishedAndroidSDKGroup(): NavigationGroup {
+  return publishedFullSDKPlatformGroup(fullSdkPlatformBySlug('android'));
+}
+
+function publishedIOSSDKGroup(): NavigationGroup {
+  return publishedFullSDKPlatformGroup(fullSdkPlatformBySlug('ios'));
+}
+
+function publishedJavaScriptSDKGroup(): NavigationGroup {
+  return publishedFullSDKPlatformGroup(fullSdkPlatformBySlug('javascript'));
+}
+
+function publishedFlutterSDKGroup(): NavigationGroup {
+  return publishedFullSDKPlatformGroup(fullSdkPlatformBySlug('flutter'));
+}
+
+function publishedHarmonyOSSDKGroup(): NavigationGroup {
+  return publishedFullSDKPlatformGroup(fullSdkPlatformBySlug('harmonyos'));
 }
 
 function publishedEasySDKGroup(): NavigationGroup {

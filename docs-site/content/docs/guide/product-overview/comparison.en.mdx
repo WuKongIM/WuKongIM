@@ -24,10 +24,10 @@ For a single-turn, stateless prompt where losing output on page refresh is accep
 
 | Production AI Requirement | Cost with Raw `SSE` / Custom WebSocket | Built-In WuKongIM Mechanism |
 | --- | --- | --- |
-| Surviving page refresh or mobile backgrounding mid-generation | Stream breaks on disconnect; requires a custom Redis chunk buffer and polling endpoint | Base message (`setting=2`) commits a durable anchor; chunks append via `POST /message/event`; reconnecting clients hydrate via `/message/event/sync` |
+| Surviving page refresh or mobile backgrounding mid-generation | Stream breaks on disconnect; requires a custom Redis chunk buffer and polling endpoint | Base message (`setting=2`) commits a durable anchor; chunks append via `POST /message/event`; reconnecting clients hydrate via `POST /channel/messagesync` (`event_summary_mode: "full"`) |
 | Watching the same Agent run live on Web and Mobile simultaneously | Requires custom per-user socket routing and cross-instance pub/sub | Every authenticated device of the UID receives both `Message` and `CustomEvent` frames automatically |
 | Human-in-the-loop tool approval cards and mid-stream cancel | `SSE` is unidirectional; cancel, approval clicks, and in-place card updates need separate REST state machines | Bidirectional channel carries stream deltas, interactive approval messages, optimistic-lock `POST /message/update`, and `stream.cancel` |
-| Multi-agent rooms (Swarm) | Broadcast fanout wakes every agent and risks infinite loops | `ChannelTypeAgentGroup` (`12`) enforces `wake_uids` selective wakeup, derived `t1/12/...` Threads, and kernel loop guards (`reason_code=31`) |
+| Multi-agent rooms (Swarm) | Broadcast fanout wakes every agent and risks infinite loops | `ChannelTypeAgentGroup` (`12`) enforces `wake_uids` Selective Wakeup, derived `t1/12/<root_message_id>/<base64url(parent_id)>` Threads, and **Chain Guard** (`reason_code=31`) |
 
 See the runnable walkthroughs in [Agent Streaming Replies](/en/sdk/easy/agent-streaming) and [Multi-Agent Collaboration](/en/guide/tutorials/agent-groups).
 
@@ -35,7 +35,7 @@ See the runnable walkthroughs in [Agent Streaming Replies](/en/sdk/easy/agent-st
 
 - **Socket.IO**: Great for quick in-process room broadcasts, but it does not store ordered message logs, track conversation unread state, or provide offline catch-up. Scaling beyond one process requires a Redis adapter plus a separate persistence and sync layer.
 - **Centrifugo**: A strong real-time pub/sub server with optional short-term recovery windows. Choose Centrifugo when you only need live UI notifications or ephemeral pub/sub; choose WuKongIM when you also need **durable per-channel message logs, conversation lists, device-level session governance, and durable AI stream/AgentGroup primitives** without maintaining a second chat database.
-- **Supabase Realtime**: Ideal when your entire application already runs on Supabase Postgres and relies on Postgres Changes / Broadcast at moderate throughput. Choose WuKongIM when you need **dedicated high-throughput messaging (tens of thousands of Raft-fsynced messages/sec, up to a million concurrent sockets), zero database lock contention, or standalone self-hosted deployment**.
+- **Supabase Realtime**: Ideal when your entire application already runs on Supabase Postgres and relies on Postgres Changes / Broadcast at moderate throughput. Choose WuKongIM when you need **dedicated high-throughput messaging (tens of thousands of Raft-fsynced messages/sec, up to a million concurrent sockets), zero database lock contention, or an independent self-hosted cluster deployment**.
 
 ## 3. WuKongIM vs Multi-Service IM Stacks
 
