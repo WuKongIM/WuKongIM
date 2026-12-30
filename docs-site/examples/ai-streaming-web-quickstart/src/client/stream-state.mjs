@@ -56,12 +56,25 @@ function decodeContentPayload(payload) {
   return '';
 }
 
+function applyTextSnapshot(item, payload) {
+  const snapshot = payload?.snapshot ?? payload;
+  if (snapshot?.kind === 'text' && typeof snapshot.text === 'string') {
+    item.text = snapshot.text;
+  }
+}
+
 /**
- * Inserts or updates a committed user or assistant message bubble.
+ * Inserts or updates a committed user or assistant message bubble belonging to
+ * this state's channel.
  */
 export function upsertMessageItem(state, msg) {
   if (!msg || !msg.clientMsgNo) return null;
-  const isUser = msg.fromUid === state.userUid;
+  if (msg.channelId !== undefined && msg.channelId !== state.channelId) return null;
+  if (msg.channelType !== undefined && Number(msg.channelType) !== Number(state.channelType)) {
+    return null;
+  }
+  const fromUid = msg.fromUid ?? msg.fromUID ?? '';
+  const isUser = fromUid === state.userUid;
   const content = decodeContentPayload(msg.payload);
   if (isUser && !content) return null;
 
@@ -122,46 +135,43 @@ export function applyCustomEvent(state, event) {
   }
 
   const payload = data.payload ?? {};
-  if (event.type === 'stream.delta' && !item.finished) {
-    const deltaText = typeof payload.delta === 'string' ? payload.delta : '';
-    if (deltaText.length > 0) {
-      const deltaBytes = utf8Encoder.encode(deltaText);
-      const currentBytes = utf8Encoder.encode(item.text);
-      const offset =
-        typeof data.text_offset === 'number' && data.text_offset >= 0
-          ? data.text_offset
-          : currentBytes.length;
-      if (offset <= currentBytes.length && offset + deltaBytes.length > currentBytes.length) {
-        const suffixBytes = deltaBytes.slice(currentBytes.length - offset);
-        item.text += utf8Decoder.decode(suffixBytes);
+  switch (event.type) {
+    case 'stream.delta':
+      if (!item.finished && typeof payload.delta === 'string' && payload.delta.length > 0) {
+        const deltaBytes = utf8Encoder.encode(payload.delta);
+        const currentBytes = utf8Encoder.encode(item.text);
+        const offset =
+          typeof data.text_offset === 'number' && data.text_offset >= 0
+            ? data.text_offset
+            : currentBytes.length;
+        if (offset <= currentBytes.length && offset + deltaBytes.length > currentBytes.length) {
+          item.text += utf8Decoder.decode(deltaBytes.slice(currentBytes.length - offset));
+        }
       }
-    }
-  }
-
-  if (
-    event.type === 'stream.close' ||
-    event.type === 'stream.cancel' ||
-    event.type === 'stream.error' ||
-    event.type === 'stream.finish' ||
-    event.type === 'stream.snapshot'
-  ) {
-    const snapshot = payload.snapshot ?? payload;
-    if (snapshot?.kind === 'text' && typeof snapshot.text === 'string') {
-      item.text = snapshot.text;
-    }
-  }
-
-  if (event.type === 'stream.cancel') {
-    item.status = 'cancelled';
-    item.finished = true;
-  } else if (event.type === 'stream.error') {
-    item.status = 'error';
-    item.finished = true;
-  } else if (event.type === 'stream.close' || event.type === 'stream.finish') {
-    if (item.status !== 'cancelled' && item.status !== 'error') {
-      item.status = 'done';
-    }
-    item.finished = true;
+      break;
+    case 'stream.snapshot':
+      applyTextSnapshot(item, payload);
+      break;
+    case 'stream.cancel':
+      applyTextSnapshot(item, payload);
+      item.status = 'cancelled';
+      item.finished = true;
+      break;
+    case 'stream.error':
+      applyTextSnapshot(item, payload);
+      item.status = 'error';
+      item.finished = true;
+      break;
+    case 'stream.close':
+    case 'stream.finish':
+      applyTextSnapshot(item, payload);
+      if (item.status !== 'cancelled' && item.status !== 'error') {
+        item.status = 'done';
+      }
+      item.finished = true;
+      break;
+    default:
+      break;
   }
 
   return item;
@@ -170,9 +180,14 @@ export function applyCustomEvent(state, event) {
 /**
  * Hydrates persisted messages + AI stream snapshots from `/api/chat/history`
  * (backed by `POST /channel/messagesync` `event_summary_mode: "full"`), then
- * replays any live events buffered during recovery without duplicating text.
+ * replays any live messages or events buffered during recovery.
  */
-export function applyHistoryRecovery(state, syncedMessages, bufferedEvents = []) {
+export function applyHistoryRecovery(
+  state,
+  syncedMessages,
+  bufferedEvents = [],
+  bufferedMessages = [],
+) {
   for (const msg of syncedMessages ?? []) {
     if (!msg?.clientMsgNo) continue;
     const isStreamReply = Boolean(msg.eventMeta) || msg.fromUid === state.assistantUid;
@@ -212,6 +227,9 @@ export function applyHistoryRecovery(state, syncedMessages, bufferedEvents = [])
     item.finished = status !== 'generating';
   }
 
+  for (const msg of bufferedMessages) {
+    upsertMessageItem(state, msg);
+  }
   for (const ev of bufferedEvents) {
     applyCustomEvent(state, ev);
   }
@@ -227,4 +245,19 @@ export function getOrderedItems(state) {
     }
     return a.insertOrder - b.insertOrder;
   });
+}
+
+/**
+ * Returns the latest in-progress assistant reply `clientMsgNo`, or `null` when
+ * every recovered assistant reply has already reached a terminal state.
+ */
+export function getActiveStreamClientMsgNo(state) {
+  const ordered = getOrderedItems(state);
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const item = ordered[i];
+    if (item.role === 'assistant' && !item.finished) {
+      return item.key;
+    }
+  }
+  return null;
 }

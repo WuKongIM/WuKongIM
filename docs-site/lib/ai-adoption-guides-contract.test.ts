@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test';
+import { existsSync, statSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { easySdkReleases } from './easy-sdk-version';
+
+function repoPath(relativePath: string) {
+  return fileURLToPath(new URL(`../../${relativePath}`, import.meta.url));
+}
 
 async function repoText(relativePath: string) {
   return Bun.file(new URL(`../../${relativePath}`, import.meta.url)).text();
@@ -50,6 +56,7 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       expect(doc.startsWith('---\n')).toBe(true);
       for (const required of [
         'wukongim-dev',
+        'context7.json',
         'wukongim dev',
         '--output json',
         'X-WK-Error-Hint',
@@ -150,5 +157,100 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
     ) as { files?: string[]; dependencies?: Record<string, string> };
     expect(webAiManifest.files).toContain('AGENTS.md');
     expect(webAiManifest.dependencies?.easyjssdk).toBe(easySdkReleases.javascript.version);
+  });
+
+  test('ships repository-root context7.json indexing authoritative v3 docs and wired into CI docs area', async () => {
+    const raw = await repoText('context7.json');
+    const cfg = JSON.parse(raw) as {
+      $schema?: string;
+      projectTitle?: string;
+      description?: string;
+      folders?: string[];
+      excludeFolders?: string[];
+      excludeFiles?: string[];
+      rules?: string[];
+    };
+
+    expect(cfg.$schema).toBe('https://context7.com/schema/context7.json');
+    expect(cfg.projectTitle).toBe('WuKongIM');
+    expect(cfg.description && cfg.description.length > 20).toBe(true);
+    expect(cfg.description?.toLowerCase()).not.toContain('standalone');
+
+    expect(Array.isArray(cfg.folders) && cfg.folders.length >= 4).toBe(true);
+    for (const requiredFolder of [
+      'docs-site/content/docs',
+      'docs-site/examples',
+      '.agents/skills/wukongim-dev',
+      'cmd/wkagentmcp',
+    ]) {
+      expect(cfg.folders, `context7.json folders missing ${requiredFolder}`).toContain(
+        requiredFolder,
+      );
+    }
+    for (const folder of cfg.folders ?? []) {
+      const fullPath = repoPath(folder);
+      expect(existsSync(fullPath), `context7.json folder does not exist: ${folder}`).toBe(true);
+      expect(
+        statSync(fullPath).isDirectory(),
+        `context7.json folder is not a directory: ${folder}`,
+      ).toBe(true);
+    }
+
+    expect(Array.isArray(cfg.excludeFolders)).toBe(true);
+    for (const excluded of [
+      'docs',
+      'internal',
+      'pkg',
+      'test',
+      'scripts',
+      'web',
+      'demo',
+      'docs-site/out',
+      'docs-site/node_modules',
+      'docs-site/.next',
+    ]) {
+      expect(cfg.excludeFolders, `context7.json excludeFolders missing ${excluded}`).toContain(
+        excluded,
+      );
+    }
+    expect(cfg.excludeFiles).toContain('CHANGELOG.md');
+
+    expect(Array.isArray(cfg.rules) && cfg.rules.length >= 6).toBe(true);
+    const rulesText = (cfg.rules ?? []).join('\n');
+    for (const required of [
+      'single-node cluster',
+      '256',
+      'wukongim dev',
+      'trusted backend',
+      ':5001',
+      'Base64',
+      'POST /message/send',
+      'message_idstr',
+      'setting=2',
+      'POST /message/event',
+      '/channel/messagesync',
+      'event_summary_mode',
+      'ChannelTypeAgentGroup',
+      'wake_uids',
+      'actor_kind',
+      'wukongimuniappsdk',
+      'config.platform',
+      'wukongimjssdk@1.3.5',
+      'X-WK-Error-Hint',
+      'https://docs.githubim.com/llms.txt',
+      'https://docs.githubim.com/contracts/product-http.openapi.json',
+    ]) {
+      expect(rulesText, `context7.json rules missing ${required}`).toContain(required);
+    }
+    for (const forbidden of ['Product HTTP', '/message/event/sync', ':latest']) {
+      expect(rulesText, `context7.json rules must not contain ${forbidden}`).not.toContain(
+        forbidden,
+      );
+    }
+    expect(rulesText.toLowerCase()).not.toContain('standalone');
+    expect(rulesText.toLowerCase()).not.toContain('local cluster');
+
+    const changesScript = await repoText('scripts/ci/changes.sh');
+    expect(changesScript).toMatch(/context7\.json[^\n]*sel_docs=true/);
   });
 });

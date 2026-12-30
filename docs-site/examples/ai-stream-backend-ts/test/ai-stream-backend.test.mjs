@@ -416,6 +416,35 @@ test('pipeTextStream aborts promptly while blocked on a slow LLM token, flushes 
       });
       assert.equal(utf8Res.text, '\uFFFD');
 
+      // 2b. Aborting a blocked ReadableStream must cancel & unlock the stream reader promptly
+      events.length = 0;
+      let readableCancelled = false;
+      const blockedReadable = new ReadableStream({
+        start(controller) {
+          controller.enqueue('Chunk1 ');
+        },
+        pull() {
+          return new Promise(() => {}); // intentionally stuck until cancel()
+        },
+        cancel() {
+          readableCancelled = true;
+        },
+      });
+      const ac2 = new AbortController();
+      setTimeout(() => ac2.abort(), 30);
+      const cancelReadableRes = await client.pipeTextStream({
+        fromUid: 'bot',
+        channelId: 'alice',
+        channelType: 1,
+        stream: blockedReadable,
+        signal: ac2.signal,
+        flushIntervalMs: 5,
+      });
+      assert.equal(cancelReadableRes.status, 'cancelled');
+      assert.equal(cancelReadableRes.text, 'Chunk1 ');
+      assert.equal(readableCancelled, true, 'ReadableStream underlying cancel() must be invoked on abort');
+      assert.equal(blockedReadable.locked, false, 'ReadableStream reader lock must be released after abort');
+
       // 3. Multi-lane sync prefers event_key === "main" over earlier "analysis" and preserves raw 63-bit message_id fallback
       const synced = await client.syncChannelMessages({
         loginUid: 'alice',

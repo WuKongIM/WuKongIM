@@ -5,7 +5,7 @@ const CHANNEL_TYPE_GROUP = 2;
 const DEFAULT_ASSISTANT_UID = 'ai-assistant';
 const MAX_HISTORY_LIMIT = 100;
 const MAX_PROMPT_CHARS = 8000;
-const MAX_BODY_BYTES = 64 * 1024;
+export const MAX_BODY_BYTES = 64 * 1024;
 const MAX_ACTIVE_RUNS = 64;
 
 function jsonResponse(status, value) {
@@ -49,6 +49,10 @@ function isValidChannelId(value) {
   return typeof value === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
 }
 
+function ownedChannelId(uid) {
+  return `ai-chat-${uid}`;
+}
+
 async function readBoundedJson(request) {
   const raw = await request.text();
   if (Buffer.byteLength(raw, 'utf8') > MAX_BODY_BYTES) {
@@ -85,7 +89,7 @@ export function createAiChatBff({
     if (!isValidUid(uid)) {
       return jsonResponse(400, { error: 'uid must match /^[A-Za-z0-9._-]{1,64}$/' });
     }
-    const channelId = `ai-chat-${uid}`;
+    const channelId = ownedChannelId(uid);
     const token = tokenFactory();
 
     await backend.provisionDeviceToken({ uid, token, deviceFlag: 1, deviceLevel: 1 });
@@ -113,6 +117,9 @@ export function createAiChatBff({
     if (!isValidUid(uid) || !isValidChannelId(channelId)) {
       return jsonResponse(400, { error: 'valid uid and channelId are required' });
     }
+    if (channelId !== ownedChannelId(uid)) {
+      return jsonResponse(403, { error: 'channelId does not belong to uid' });
+    }
     if (typeof prompt !== 'string' || prompt.trim().length === 0 || prompt.length > MAX_PROMPT_CHARS) {
       return jsonResponse(400, { error: `prompt must be a non-empty string (<= ${MAX_PROMPT_CHARS} chars)` });
     }
@@ -120,25 +127,17 @@ export function createAiChatBff({
       return jsonResponse(429, { error: 'too many concurrent AI stream runs' });
     }
 
-    // Persist the user prompt when requested (or when caller did not send via easyjssdk directly).
-    if (!body.skipUserMessage) {
-      await backend.sendMessage({
-        fromUid: uid,
-        channelId,
-        channelType: CHANNEL_TYPE_GROUP,
-        clientMsgNo: typeof body.promptClientMsgNo === 'string' && body.promptClientMsgNo
-          ? body.promptClientMsgNo
-          : `prompt-${randomUUID()}`,
-        payload: { type: 1, content: prompt.trim() },
-      });
-    }
+    await backend.sendMessage({
+      fromUid: uid,
+      channelId,
+      channelType: CHANNEL_TYPE_GROUP,
+      clientMsgNo: `prompt-${randomUUID()}`,
+      payload: { type: 1, content: prompt.trim() },
+    });
 
-    const clientMsgNo =
-      typeof body.clientMsgNo === 'string' && body.clientMsgNo.trim()
-        ? body.clientMsgNo.trim()
-        : `reply-${randomUUID()}`;
+    const clientMsgNo = `reply-${randomUUID()}`;
     const controller = new AbortController();
-    activeRuns.set(clientMsgNo, { channelId, controller });
+    activeRuns.set(clientMsgNo, { uid, channelId, controller });
 
     const runPromise = (async () => {
       try {
@@ -161,7 +160,6 @@ export function createAiChatBff({
 
     runPromises.set(clientMsgNo, runPromise);
     runPromise.finally(() => {
-      // Keep the finished promise briefly only until waitForRun resolves or clear immediately on next tick.
       setTimeout(() => runPromises.delete(clientMsgNo), 5_000).unref?.();
     });
 
@@ -174,16 +172,20 @@ export function createAiChatBff({
   }
 
   async function handleChatStop(body) {
-    const { channelId, clientMsgNo } = body;
-    if (!isValidChannelId(channelId) || typeof clientMsgNo !== 'string' || !clientMsgNo.trim()) {
-      return jsonResponse(400, { error: 'valid channelId and clientMsgNo are required' });
+    const { uid, channelId, clientMsgNo } = body;
+    if (!isValidUid(uid) || !isValidChannelId(channelId) || typeof clientMsgNo !== 'string' || !clientMsgNo.trim()) {
+      return jsonResponse(400, { error: 'valid uid, channelId, and clientMsgNo are required' });
     }
-    const entry = activeRuns.get(clientMsgNo.trim());
-    if (!entry || entry.channelId !== channelId) {
-      return jsonResponse(200, { stopped: false, clientMsgNo: clientMsgNo.trim() });
+    if (channelId !== ownedChannelId(uid)) {
+      return jsonResponse(403, { error: 'channelId does not belong to uid' });
+    }
+    const targetMsgNo = clientMsgNo.trim();
+    const entry = activeRuns.get(targetMsgNo);
+    if (!entry || entry.channelId !== channelId || entry.uid !== uid) {
+      return jsonResponse(200, { stopped: false, clientMsgNo: targetMsgNo });
     }
     entry.controller.abort();
-    return jsonResponse(200, { stopped: true, clientMsgNo: clientMsgNo.trim() });
+    return jsonResponse(200, { stopped: true, clientMsgNo: targetMsgNo });
   }
 
   async function handleChatHistory(body) {
@@ -191,6 +193,9 @@ export function createAiChatBff({
     const limit = body.limit === undefined ? 40 : body.limit;
     if (!isValidUid(uid) || !isValidChannelId(channelId)) {
       return jsonResponse(400, { error: 'valid uid and channelId are required' });
+    }
+    if (channelId !== ownedChannelId(uid)) {
+      return jsonResponse(403, { error: 'channelId does not belong to uid' });
     }
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_HISTORY_LIMIT) {
       return jsonResponse(400, { error: `limit must be an integer between 1 and ${MAX_HISTORY_LIMIT}` });

@@ -71,6 +71,17 @@ func boundedDiagTail(data []byte) string {
 	return "...(truncated)...\n" + string(data[len(data)-maxBytes:])
 }
 
+func runBridgeScript(ctx context.Context, t *testing.T, label, apiURL, bin string, args ...string) bridgeRunSummary {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = append(os.Environ(), "WK_TEST_API_URL="+apiURL)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s failed:\n%s", label, boundedDiagTail(out))
+	var summary bridgeRunSummary
+	require.NoError(t, json.Unmarshal(bytes.TrimSpace(out), &summary))
+	return summary
+}
+
 func repoRootFromCaller(t *testing.T) string {
 	t.Helper()
 	_, currentFile, _, ok := runtime.Caller(0)
@@ -183,11 +194,11 @@ func TestDevSubcommandBoots256SlotSingleNodeClusterSelfHealsErrorsAndCleansUp(t 
 	select {
 	case banner = <-bannerCh:
 	case waitErr := <-exited:
-		t.Fatalf("wukongim dev exited before readiness: %v\nstderr:\n%s", waitErr, stderr.String())
+		t.Fatalf("wukongim dev exited before readiness: %v\nstderr:\n%s", waitErr, boundedDiagTail(stderr.Bytes()))
 	case scanErr := <-scanErrCh:
-		t.Fatalf("scan stdout: %v\nstderr:\n%s", scanErr, stderr.String())
+		t.Fatalf("scan stdout: %v\nstderr:\n%s", scanErr, boundedDiagTail(stderr.Bytes()))
 	case <-time.After(20 * time.Second):
-		t.Fatalf("timed out waiting for wukongim dev readiness JSON\nstderr:\n%s", stderr.String())
+		t.Fatalf("timed out waiting for wukongim dev readiness JSON\nstderr:\n%s", boundedDiagTail(stderr.Bytes()))
 	}
 
 	require.Equal(t, "single-node cluster", banner.Topology)
@@ -352,12 +363,7 @@ console.log(JSON.stringify({
   cancelled_text: cancelled.text,
 }));
 `
-	tsCmd := exec.CommandContext(ctx, "node", "--input-type=module", "-e", tsScript)
-	tsCmd.Env = append(os.Environ(), "WK_TEST_API_URL="+banner.APIURL)
-	tsOut, tsErr := tsCmd.CombinedOutput()
-	require.NoError(t, tsErr, "TS bridge failed:\n%s", boundedDiagTail(tsOut))
-	var tsSummary bridgeRunSummary
-	require.NoError(t, json.Unmarshal(bytes.TrimSpace(tsOut), &tsSummary))
+	tsSummary := runBridgeScript(ctx, t, "TS bridge", banner.APIURL, "node", "--input-type=module", "-e", tsScript)
 	require.Equal(t, "TS durable stream!", tsSummary.CompletedText)
 	require.Equal(t, "cancelled", tsSummary.CancelledStatus)
 	require.Equal(t, "TS stopped ", tsSummary.CancelledText)
@@ -387,12 +393,7 @@ async def main():
 
 asyncio.run(main())
 `
-	pyCmd := exec.CommandContext(ctx, "python3", "-c", pyScript)
-	pyCmd.Env = append(os.Environ(), "WK_TEST_API_URL="+banner.APIURL)
-	pyOut, pyErr := pyCmd.CombinedOutput()
-	require.NoError(t, pyErr, "Python bridge failed:\n%s", boundedDiagTail(pyOut))
-	var pySummary bridgeRunSummary
-	require.NoError(t, json.Unmarshal(bytes.TrimSpace(pyOut), &pySummary))
+	pySummary := runBridgeScript(ctx, t, "Python bridge", banner.APIURL, "python3", "-c", pyScript)
 	require.Equal(t, "Python durable stream!", pySummary.CompletedText)
 
 	// Step 5: Verify full-stack AI streaming web quickstart BFF live against `wukongim dev`
@@ -425,7 +426,7 @@ const fullRun = await (await post('/api/chat/send', { uid: 'webuser', channelId:
 await bff.waitForRun(fullRun.clientMsgNo);
 const stopRun = await (await post('/api/chat/send', { uid: 'webuser', channelId: sess.channelId, prompt: 'STOP_ME now' })).json();
 await new Promise((r) => setTimeout(r, 80));
-const stopRes = await (await post('/api/chat/stop', { channelId: sess.channelId, clientMsgNo: stopRun.clientMsgNo })).json();
+const stopRes = await (await post('/api/chat/stop', { uid: 'webuser', channelId: sess.channelId, clientMsgNo: stopRun.clientMsgNo })).json();
 if (!stopRes.stopped) throw new Error('expected active run stop=true');
 const cancelledOutcome = await bff.waitForRun(stopRun.clientMsgNo);
 const hist = await (await post('/api/chat/history', { uid: 'webuser', channelId: sess.channelId, limit: 20 })).json();
@@ -441,23 +442,18 @@ console.log(JSON.stringify({
   cancelled_text: cancelMsg?.streamText ?? '',
 }));
 `
-	bffCmd := exec.CommandContext(ctx, "node", "--input-type=module", "-e", bffScript)
-	bffCmd.Env = append(os.Environ(), "WK_TEST_API_URL="+banner.APIURL)
-	bffOut, bffErr := bffCmd.CombinedOutput()
-	require.NoError(t, bffErr, "Full-stack BFF starter failed:\n%s", boundedDiagTail(bffOut))
-	var bffSummary bridgeRunSummary
-	require.NoError(t, json.Unmarshal(bytes.TrimSpace(bffOut), &bffSummary))
+	bffSummary := runBridgeScript(ctx, t, "Full-stack BFF starter", banner.APIURL, "node", "--input-type=module", "-e", bffScript)
 	require.Equal(t, "Full-stack BFF reply!", bffSummary.CompletedText)
 	require.Equal(t, "cancelled", bffSummary.CancelledStatus)
 	require.Contains(t, bffSummary.CancelledText, "Partial answer before stop.")
 
-	// Step 5: Graceful SIGTERM shutdown and ephemeral directory cleanup proof.
+	// Step 6: Graceful SIGTERM shutdown and ephemeral directory cleanup proof.
 	require.NoError(t, cmd.Process.Signal(syscall.SIGTERM))
 	select {
 	case waitErr := <-exited:
-		require.NoError(t, waitErr, "stderr:\n%s", stderr.String())
+		require.NoError(t, waitErr, "stderr:\n%s", boundedDiagTail(stderr.Bytes()))
 	case <-time.After(15 * time.Second):
-		t.Fatalf("timed out waiting for wukongim dev graceful exit\nstderr:\n%s", stderr.String())
+		t.Fatalf("timed out waiting for wukongim dev graceful exit\nstderr:\n%s", boundedDiagTail(stderr.Bytes()))
 	}
 
 	_, statAfterErr := os.Stat(banner.DataDir)

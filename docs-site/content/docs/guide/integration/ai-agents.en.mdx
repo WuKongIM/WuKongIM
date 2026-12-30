@@ -16,6 +16,7 @@ Point your agent, MCP doc fetcher, or IDE rules to these source-generated artifa
 | Artifact | Path / URL | What It Gives the Agent |
 | --- | --- | --- |
 | Official Developer Skill | Repository `.agents/skills/wukongim-dev` (`npx skills add WuKongIM/WuKongIM --skill wukongim-dev`) | Step-by-step sandbox startup, SDK selection, runnable single-file AI streaming recipe, and v3 guardrails |
+| Context7 MCP Index Config | Repository root `context7.json` | Scopes Context7 MCP indexing strictly to authoritative v3 docs, runnable starters, the official Skill, and `wkagentmcp`, with built-in v3 anti-hallucination rules |
 | LLM Orientation & Index | `https://docs.githubim.com/llms.txt` | v3 architecture summary, pinned SDK versions, anti-hallucination rules, and full bilingual route index |
 | Complete LLM Corpus | `https://docs.githubim.com/llms-full.txt` | Single-file corpus of every published guide, protocol table, and OpenAPI operation (ideal for Context7 / RAG) |
 | WuKongIM HTTP API OpenAPI 3.1 | `https://docs.githubim.com/contracts/product-http.openapi.json` | Every registered HTTP operation, schema, and `x-wukongim-trust` boundary (see [OpenAPI Contracts](/en/api/specifications/openapi)) |

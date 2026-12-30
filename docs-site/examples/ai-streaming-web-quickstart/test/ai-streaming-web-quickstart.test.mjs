@@ -5,6 +5,8 @@ import {
   applyCustomEvent,
   applyHistoryRecovery,
   createChatState,
+  getActiveStreamClientMsgNo,
+  upsertMessageItem,
 } from '../src/client/stream-state.mjs';
 import { createAiChatBff } from '../src/server/bff.mjs';
 import {
@@ -75,6 +77,21 @@ test('BFF enforces loopback host, same-origin POST, UID validation, and bounded 
     makeJsonRequest('/api/chat/history', { uid: 'alice', channelId: 'ai-chat-alice', limit: 500 }),
   );
   assert.equal(badLimit.status, 400);
+
+  // Cross-user channel mismatch must be rejected with 403 across send/stop/history
+  const crossSend = await bff.handleRequest(
+    makeJsonRequest('/api/chat/send', { uid: 'alice', channelId: 'ai-chat-bob', prompt: 'hi' }),
+  );
+  assert.equal(crossSend.status, 403);
+  const crossHistory = await bff.handleRequest(
+    makeJsonRequest('/api/chat/history', { uid: 'alice', channelId: 'ai-chat-bob', limit: 20 }),
+  );
+  assert.equal(crossHistory.status, 403);
+  const crossStop = await bff.handleRequest(
+    makeJsonRequest('/api/chat/stop', { uid: 'alice', channelId: 'ai-chat-bob', clientMsgNo: 'r1' }),
+  );
+  assert.equal(crossStop.status, 403);
+
   assert.equal(calls.length, 0, 'invalid requests must fail before calling WuKongIM HTTP API');
 
   const okSession = await bff.handleRequest(makeJsonRequest('/api/session', { uid: 'alice' }));
@@ -151,6 +168,7 @@ test('BFF /api/chat/send streams in background and /api/chat/stop aborts the act
 
   const stopResp = await bff.handleRequest(
     makeJsonRequest('/api/chat/stop', {
+      uid: 'alice',
       channelId: 'ai-chat-alice',
       clientMsgNo: sendData.clientMsgNo,
     }),
@@ -165,6 +183,7 @@ test('BFF /api/chat/send streams in background and /api/chat/stop aborts the act
   // Stopping again or unknown id is idempotent
   const stopAgain = await bff.handleRequest(
     makeJsonRequest('/api/chat/stop', {
+      uid: 'alice',
       channelId: 'ai-chat-alice',
       clientMsgNo: sendData.clientMsgNo,
     }),
@@ -173,7 +192,7 @@ test('BFF /api/chat/send streams in background and /api/chat/stop aborts the act
   assert.deepEqual(await stopAgain.json(), { stopped: false, clientMsgNo: sendData.clientMsgNo });
 });
 
-test('parseOpenAISSEStream extracts fragmented SSE deltas and stops cleanly at [DONE]', async () => {
+test('parseOpenAISSEStream extracts fragmented SSE deltas, trailing lines without newline, and stops at [DONE]', async () => {
   const encoder = new TextEncoder();
   const sseBody = new ReadableStream({
     start(controller) {
@@ -188,6 +207,16 @@ test('parseOpenAISSEStream extracts fragmented SSE deltas and stops cleanly at [
     tokens.push(tok);
   }
   assert.deepEqual(tokens, ['Hello ', 'WuKongIM!']);
+
+  // Trailing data line without trailing newline on AsyncIterable must still flush at EOF
+  async function* asyncNoTrailingNewline() {
+    yield encoder.encode('data: {"choices":[{"delta":{"content":"no-nl"}}]}');
+  }
+  const trailingTokens = [];
+  for await (const tok of parseOpenAISSEStream(asyncNoTrailingNewline())) {
+    trailingTokens.push(tok);
+  }
+  assert.deepEqual(trailingTokens, ['no-nl']);
 });
 
 test('stream-state reducer deduplicates events, applies UTF-8 offsets, and recovers cleanly on page reload', () => {
@@ -287,4 +316,31 @@ test('stream-state reducer deduplicates events, applies UTF-8 offsets, and recov
   assert.equal(reloaded.items.get('reply-1').text, '你好，世界！');
   assert.equal(reloaded.items.get('reply-1').status, 'done');
   assert.equal(reloaded.items.get('reply-1').messageId, '2138162290057285633');
+  assert.equal(getActiveStreamClientMsgNo(reloaded), null);
+
+  // Unrelated channel messages are ignored; in-progress reloaded replies expose activeClientMsgNo
+  const ignored = upsertMessageItem(reloaded, {
+    channelId: 'other-channel',
+    channelType: 2,
+    clientMsgNo: 'foreign-1',
+    fromUid: 'alice',
+    payload: { type: 1, content: 'wrong room' },
+  });
+  assert.equal(ignored, null);
+  assert.equal(reloaded.items.has('foreign-1'), false);
+
+  const midStreamState = createChatState({ channelId: 'ai-chat-alice', channelType: 2, userUid: 'alice' });
+  applyHistoryRecovery(midStreamState, [
+    {
+      messageId: '2138162290057285634',
+      messageSeq: 3,
+      clientMsgNo: 'reply-active',
+      fromUid: 'ai-assistant',
+      payload: { type: 1, content: '' },
+      eventMeta: { completed: false, events: [{ event_key: 'main', status: 'open', snapshot: { kind: 'text', text: 'Working...' } }] },
+      streamCompleted: false,
+      streamText: 'Working...',
+    },
+  ]);
+  assert.equal(getActiveStreamClientMsgNo(midStreamState), 'reply-active');
 });

@@ -111,50 +111,96 @@ function decodeStreamChunk(chunk, decoder) {
   return String(chunk ?? '');
 }
 
-async function* toAsyncTextIterable(source) {
+function createTextStreamReader(source) {
   if (source == null) {
-    return;
+    return {
+      async next() {
+        return { done: true, value: undefined };
+      },
+      async cancel() {},
+    };
   }
   if (typeof source === 'string') {
-    if (source.length > 0) yield source;
-    return;
-  }
-  if (typeof source[Symbol.asyncIterator] === 'function') {
-    const decoder = new TextDecoder();
-    for await (const chunk of source) {
-      const text = decodeStreamChunk(chunk, decoder);
-      if (text.length > 0) yield text;
-    }
-    const trailing = decoder.decode();
-    if (trailing.length > 0) yield trailing;
-    return;
+    let emitted = false;
+    return {
+      async next() {
+        if (emitted || source.length === 0) {
+          return { done: true, value: undefined };
+        }
+        emitted = true;
+        return { done: false, value: source };
+      },
+      async cancel() {
+        emitted = true;
+      },
+    };
   }
   if (typeof source.getReader === 'function') {
     const reader = source.getReader();
     const decoder = new TextDecoder();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = decodeStreamChunk(value, decoder);
+    let eofFlushed = false;
+    let released = false;
+    const releaseOnce = () => {
+      if (!released) {
+        released = true;
+        reader.releaseLock();
+      }
+    };
+    return {
+      async next() {
+        if (eofFlushed || released) {
+          return { done: true, value: undefined };
+        }
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            eofFlushed = true;
+            releaseOnce();
+            const trailing = decoder.decode();
+            if (trailing.length > 0) {
+              return { done: false, value: trailing };
+            }
+            return { done: true, value: undefined };
+          }
+          const text = decodeStreamChunk(value, decoder);
+          if (text.length > 0) {
+            return { done: false, value: text };
+          }
+        }
+      },
+      async cancel() {
+        if (released) return;
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors from already-closed or errored streams.
+        } finally {
+          releaseOnce();
+        }
+      },
+    };
+  }
+  if (
+    typeof source[Symbol.asyncIterator] === 'function' ||
+    typeof source[Symbol.iterator] === 'function'
+  ) {
+    const gen = (async function* () {
+      const decoder = new TextDecoder();
+      for await (const chunk of source) {
+        const text = decodeStreamChunk(chunk, decoder);
         if (text.length > 0) yield text;
       }
       const trailing = decoder.decode();
       if (trailing.length > 0) yield trailing;
-    } finally {
-      reader.releaseLock();
-    }
-    return;
-  }
-  if (typeof source[Symbol.iterator] === 'function') {
-    const decoder = new TextDecoder();
-    for (const chunk of source) {
-      const text = decodeStreamChunk(chunk, decoder);
-      if (text.length > 0) yield text;
-    }
-    const trailing = decoder.decode();
-    if (trailing.length > 0) yield trailing;
-    return;
+    })();
+    return {
+      next() {
+        return gen.next();
+      },
+      async cancel() {
+        void Promise.resolve(gen.return()).catch(() => {});
+      },
+    };
   }
   throw new TypeError('stream must be an AsyncIterable, Iterable, or ReadableStream of strings');
 }
@@ -499,7 +545,7 @@ export class WuKongBackendClient {
       await sendEvent(`delta:${deltaSeq}`, 'stream.delta', { kind: 'text', delta: chunkToSend });
     };
 
-    const iterator = toAsyncTextIterable(stream)[Symbol.asyncIterator]();
+    const streamReader = createTextStreamReader(stream);
     let pendingNext = null;
     let onAbort = null;
     let abortPromise = null;
@@ -512,20 +558,18 @@ export class WuKongBackendClient {
           });
     }
 
-    const releaseIteratorDetached = () => {
+    const cancelReader = async () => {
       if (pendingNext) {
         pendingNext.catch(() => {});
         pendingNext = null;
       }
-      if (typeof iterator.return === 'function') {
-        void Promise.resolve(iterator.return()).catch(() => {});
-      }
+      await streamReader.cancel();
     };
 
     try {
       while (true) {
         if (signal?.aborted) {
-          releaseIteratorDetached();
+          await cancelReader();
           await flushPending();
           await sendEvent('cancel', 'stream.cancel', { kind: 'text' });
           await sendEvent('finish', 'stream.finish', { snapshot: buildSnapshot(fullText) });
@@ -542,7 +586,7 @@ export class WuKongBackendClient {
         }
 
         if (!pendingNext) {
-          pendingNext = iterator.next();
+          pendingNext = streamReader.next();
         }
 
         const racers = [pendingNext.then((step) => ({ kind: 'step', step }))];
@@ -608,7 +652,7 @@ export class WuKongBackendClient {
         text: fullText,
       };
     } catch (err) {
-      releaseIteratorDetached();
+      await cancelReader();
       await flushPending().catch(() => {});
       const errMessage = err instanceof Error ? err.message : String(err);
       await sendEvent('error', 'stream.error', { kind: 'text', error: errMessage }).catch(() => {});

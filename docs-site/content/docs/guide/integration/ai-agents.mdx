@@ -16,6 +16,7 @@ description: 让 Claude Code、Codex、Cursor 等 AI 编程代理拿到准确的
 | 入口 | 地址 / 路径 | 用途 |
 | --- | --- | --- |
 | 官方应用开发 Skill | 仓库 `.agents/skills/wukongim-dev`（支持 `npx skills add WuKongIM/WuKongIM --skill wukongim-dev`） | 内置零配置沙盒启动、EasySDK / 完整版 SDK 选型、AI 流式闭环与 v3 防坑规则 |
+| Context7 MCP 索引配置 | 仓库根目录 `context7.json` | 为 Context7 MCP 指定仅索引 v3 权威文档、可运行模板、官方 Skill 与 `wkagentmcp`，并预置防 v2 幻觉规则 |
 | LLM 导览与路由索引 | `https://docs.githubim.com/llms.txt` | 包含 v3 架构约束、固定 SDK 版本号、反幻觉清单与全站双语文档索引 |
 | LLM 全量知识库 | `https://docs.githubim.com/llms-full.txt` | 全站已发布文档、协议表与 OpenAPI 字段摘要的单文件合集（适合 Context7 / 本地 RAG） |
 | 完整 WuKongIM HTTP API OpenAPI 3.1 | `https://docs.githubim.com/contracts/product-http.openapi.json` | 源码注册的全部 WuKongIM HTTP API 路由、请求/响应 Schema 与 `x-wukongim-trust` 边界（详见 [OpenAPI 合同](/zh/api/specifications/openapi)） |

@@ -21,6 +21,25 @@ function waitAbortable(ms, signal) {
   });
 }
 
+async function* iterateBodyChunks(body) {
+  if (typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        yield value;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return;
+  }
+  for await (const chunk of body) {
+    yield chunk;
+  }
+}
+
 /**
  * Parses an OpenAI-compatible `text/event-stream` (`ReadableStream<Uint8Array>`
  * or `AsyncIterable<Uint8Array | string>`) and yields incremental content tokens.
@@ -53,34 +72,7 @@ export async function* parseOpenAISSEStream(body) {
     return 'continue';
   };
 
-  if (typeof body.getReader === 'function') {
-    const reader = body.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = typeof value === 'string' ? value : decoder.decode(value, { stream: true });
-        const gen = processLines(text);
-        let step = gen.next();
-        while (!step.done) {
-          yield step.value;
-          step = gen.next();
-        }
-        if (step.value === 'done') return;
-      }
-      const tail = decoder.decode();
-      if (tail) {
-        for (const token of processLines(tail + '\n')) {
-          yield token;
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    return;
-  }
-
-  for await (const chunk of body) {
+  for await (const chunk of iterateBodyChunks(body)) {
     const text = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
     const gen = processLines(text);
     let step = gen.next();
@@ -89,6 +81,16 @@ export async function* parseOpenAISSEStream(body) {
       step = gen.next();
     }
     if (step.value === 'done') return;
+  }
+
+  const tail = decoder.decode();
+  if (tail || buffer) {
+    const gen = processLines(`${tail}\n`);
+    let step = gen.next();
+    while (!step.done) {
+      yield step.value;
+      step = gen.next();
+    }
   }
 }
 

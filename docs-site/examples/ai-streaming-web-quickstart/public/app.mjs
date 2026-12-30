@@ -3,6 +3,7 @@ import {
   applyCustomEvent,
   applyHistoryRecovery,
   createChatState,
+  getActiveStreamClientMsgNo,
   getOrderedItems,
   upsertMessageItem,
 } from '/client/stream-state.mjs';
@@ -21,8 +22,10 @@ let session = null;
 let chatState = null;
 let im = null;
 let activeClientMsgNo = null;
+let submitting = false;
 let recovering = false;
 let bufferedEvents = [];
+let bufferedMessages = [];
 
 async function postBff(path, body) {
   const res = await fetch(path, {
@@ -52,14 +55,27 @@ function render() {
     messagesEl.appendChild(bubble);
   }
   stopBtn.disabled = !activeClientMsgNo;
-  sendBtn.disabled = !session || Boolean(activeClientMsgNo);
+  sendBtn.disabled = !session || submitting || Boolean(activeClientMsgNo);
   messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function normalizeLiveMessage(msg) {
+  return {
+    channelId: msg.channelId ?? msg.channelID,
+    channelType: msg.channelType,
+    clientMsgNo: msg.clientMsgNo,
+    messageId: msg.messageId ? String(msg.messageId) : '',
+    messageSeq: msg.messageSeq,
+    fromUid: msg.fromUid ?? msg.fromUID ?? '',
+    payload: msg.payload,
+  };
 }
 
 async function recoverHistory() {
   if (!session || !chatState) return;
   recovering = true;
   bufferedEvents = [];
+  bufferedMessages = [];
   statusEl.textContent = 'Recovering history…';
   try {
     const history = await postBff('/api/chat/history', {
@@ -67,12 +83,14 @@ async function recoverHistory() {
       channelId: session.channelId,
       limit: 40,
     });
-    applyHistoryRecovery(chatState, history.messages, bufferedEvents);
+    applyHistoryRecovery(chatState, history.messages, bufferedEvents, bufferedMessages);
+    activeClientMsgNo = getActiveStreamClientMsgNo(chatState);
     statusEl.textContent = `Connected (${session.uid})`;
     render();
   } finally {
     recovering = false;
     bufferedEvents = [];
+    bufferedMessages = [];
   }
 }
 
@@ -92,13 +110,12 @@ async function boot() {
   );
 
   const onMessage = (msg) => {
-    upsertMessageItem(chatState, {
-      clientMsgNo: msg.clientMsgNo,
-      messageId: msg.messageId ? String(msg.messageId) : '',
-      messageSeq: msg.messageSeq,
-      fromUid: msg.fromUID,
-      payload: msg.payload,
-    });
+    const normalized = normalizeLiveMessage(msg);
+    if (recovering) {
+      if (bufferedMessages.length < 2048) bufferedMessages.push(normalized);
+      return;
+    }
+    upsertMessageItem(chatState, normalized);
     render();
   };
 
@@ -146,25 +163,46 @@ async function boot() {
 composerEl.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const prompt = promptEl.value.trim();
-  if (!prompt || !session || activeClientMsgNo) return;
-  promptEl.value = '';
-  const started = await postBff('/api/chat/send', {
-    uid: session.uid,
-    channelId: session.channelId,
-    prompt,
-  });
-  activeClientMsgNo = started.clientMsgNo;
+  if (!prompt || !session || submitting || activeClientMsgNo) return;
+  submitting = true;
   render();
+  try {
+    const started = await postBff('/api/chat/send', {
+      uid: session.uid,
+      channelId: session.channelId,
+      prompt,
+    });
+    promptEl.value = '';
+    const existing = chatState?.items.get(started.clientMsgNo);
+    if (!existing?.finished) {
+      activeClientMsgNo = started.clientMsgNo;
+    }
+  } catch (err) {
+    statusEl.textContent = `Send failed: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    submitting = false;
+    render();
+  }
 });
 
 stopBtn.addEventListener('click', async () => {
   if (!session || !activeClientMsgNo) return;
   const target = activeClientMsgNo;
   stopBtn.disabled = true;
-  await postBff('/api/chat/stop', {
-    channelId: session.channelId,
-    clientMsgNo: target,
-  });
+  try {
+    const result = await postBff('/api/chat/stop', {
+      uid: session.uid,
+      channelId: session.channelId,
+      clientMsgNo: target,
+    });
+    if (!result.stopped && activeClientMsgNo === target) {
+      activeClientMsgNo = getActiveStreamClientMsgNo(chatState);
+    }
+  } catch (err) {
+    statusEl.textContent = `Stop failed: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    render();
+  }
 });
 
 void boot().catch((err) => {
