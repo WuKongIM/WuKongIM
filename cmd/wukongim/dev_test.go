@@ -172,6 +172,8 @@ func TestDevCommandRejectsInvalidFlagsAndRetainsWorkspaceOnStopFailures(t *testi
 	badCases := [][]string{
 		{"dev", "--output", "yaml"},
 		{"dev", "--host", "[]"},
+		{"dev", "--host", "127.0.0.1:5001"},
+		{"dev", "--host", "127.0.0.1 extra"},
 		{"dev", "--api-port", "0"},
 		{"dev", "--ws-port", "70000"},
 		{"dev", "--api-port", "5001", "--ws-port", "5001"},
@@ -251,7 +253,7 @@ func TestDevCommandIsolatesAllAmbientWKEnvAndHandlesIPv6Hosts(t *testing.T) {
 	fake := &fakeRuntimeApp{onStart: func() { cancel() }}
 	err := execute(ctx, []string{
 		"dev",
-		"--host", "[::]",
+		"--host", "::0",
 		"--output", "json",
 		"--api-port", "15001",
 		"--tcp-port", "15100",
@@ -272,8 +274,8 @@ func TestDevCommandIsolatesAllAmbientWKEnvAndHandlesIPv6Hosts(t *testing.T) {
 	if capturedCfg.NodeID != 1 {
 		t.Fatalf("NodeID = %d, want 1", capturedCfg.NodeID)
 	}
-	if capturedCfg.API.ListenAddr != "[::]:15001" {
-		t.Fatalf("API.ListenAddr = %q, want [::]:15001", capturedCfg.API.ListenAddr)
+	if capturedCfg.API.ListenAddr != "[::0]:15001" {
+		t.Fatalf("API.ListenAddr = %q, want [::0]:15001", capturedCfg.API.ListenAddr)
 	}
 	if capturedCfg.Cluster.ListenAddr != "[::1]:17001" {
 		t.Fatalf("Cluster.ListenAddr = %q, want [::1]:17001 for IPv6 --host", capturedCfg.Cluster.ListenAddr)

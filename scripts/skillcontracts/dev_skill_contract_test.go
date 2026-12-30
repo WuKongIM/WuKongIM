@@ -64,6 +64,7 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"wkagentmcp",
 		"ai-stream-backend-ts",
 		"ai-stream-backend-python",
+		"ai-streaming-web-quickstart",
 		"pipeTextStream",
 		"wukongimuniappsdk",
 		"never manually set `config.platform`",

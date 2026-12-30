@@ -59,7 +59,16 @@ type devSandboxEvidenceReport struct {
 	RecoveredStreamText   string             `json:"recovered_stream_text"`
 	TypeScriptBridge      bridgeRunSummary   `json:"typescript_bridge"`
 	PythonBridge          bridgeRunSummary   `json:"python_bridge"`
+	FullStackBffStarter   bridgeRunSummary   `json:"fullstack_bff_starter"`
 	EphemeralDirCleaned   bool               `json:"ephemeral_dir_cleaned"`
+}
+
+func boundedDiagTail(data []byte) string {
+	const maxBytes = 4096
+	if len(data) <= maxBytes {
+		return string(data)
+	}
+	return "...(truncated)...\n" + string(data[len(data)-maxBytes:])
 }
 
 func repoRootFromCaller(t *testing.T) string {
@@ -196,11 +205,11 @@ func TestDevSubcommandBoots256SlotSingleNodeClusterSelfHealsErrorsAndCleansUp(t 
 	require.Equal(t, http.StatusOK, readyResp.StatusCode, string(readyBody))
 
 	// Step 1: Exercise AI self-healing 400 X-WK-Error-Hint diagnostics while preserving frozen legacy JSON envelopes.
-	status1, hdr1, body1 := postJSON(t, httpClient, banner.APIURL+"/message/send",
+	statusObjPayload, hdrObjPayload, bodyObjPayload := postJSON(t, httpClient, banner.APIURL+"/message/send",
 		`{"from_uid":"ai-bot","channel_id":"room-dev-1","channel_type":2,"payload":{"type":1,"content":"raw-object"}}`)
-	require.Equal(t, http.StatusBadRequest, status1)
-	require.JSONEq(t, `{"error":"invalid request"}`, string(body1))
-	require.Contains(t, strings.ToLower(hdr1.Get("X-WK-Error-Hint")), "base64")
+	require.Equal(t, http.StatusBadRequest, statusObjPayload)
+	require.JSONEq(t, `{"error":"invalid request"}`, string(bodyObjPayload))
+	require.Contains(t, strings.ToLower(hdrObjPayload.Get("X-WK-Error-Hint")), "base64")
 
 	statusMissingCh, hdrMissingCh, bodyMissingCh := postJSON(t, httpClient, banner.APIURL+"/message/event",
 		`{"channel_id":"room-dev-1","channel_type":2,"from_uid":"ai-bot","client_msg_no":"missing-anchor","event_id":"e0","event_type":"stream.open","payload":{"kind":"text"}}`)
@@ -231,16 +240,16 @@ func TestDevSubcommandBoots256SlotSingleNodeClusterSelfHealsErrorsAndCleansUp(t 
 		`{"from_uid":"ai-bot","channel_id":"room-dev-1","channel_type":2,"client_msg_no":"non-stream-msg","payload":"`+nonStreamPayload+`"}`)
 	require.Equal(t, http.StatusOK, statusPrompt, string(bodyPrompt))
 
-	status2, hdr2, body2 := postJSON(t, httpClient, banner.APIURL+"/message/event",
+	statusMissingBase, hdrMissingBase, bodyMissingBase := postJSON(t, httpClient, banner.APIURL+"/message/event",
 		`{"channel_id":"room-dev-1","channel_type":2,"from_uid":"ai-bot","client_msg_no":"non-stream-msg","event_id":"e1","event_type":"stream.open","payload":{"kind":"text"}}`)
-	require.Equal(t, http.StatusBadRequest, status2)
-	require.Contains(t, string(body2), "committed stream base message required")
-	require.Contains(t, hdr2.Get("X-WK-Error-Hint"), "setting=2")
+	require.Equal(t, http.StatusBadRequest, statusMissingBase)
+	require.Contains(t, string(bodyMissingBase), "committed stream base message required")
+	require.Contains(t, hdrMissingBase.Get("X-WK-Error-Hint"), "setting=2")
 
-	status3, hdr3, _ := postJSON(t, httpClient, banner.APIURL+"/message/event",
+	statusBadWake, hdrBadWake, _ := postJSON(t, httpClient, banner.APIURL+"/message/event",
 		`{"channel_id":"room-dev-1","channel_type":2,"from_uid":"ai-bot","client_msg_no":"non-stream-msg","event_id":"e2","event_type":"stream.delta","wake_uids":["coder"],"payload":{"kind":"text","delta":"x"}}`)
-	require.Equal(t, http.StatusBadRequest, status3)
-	require.Contains(t, hdr3.Get("X-WK-Error-Hint"), "stream.finish")
+	require.Equal(t, http.StatusBadRequest, statusBadWake)
+	require.Contains(t, hdrBadWake.Get("X-WK-Error-Hint"), "stream.finish")
 
 	// Step 3: Complete raw HTTP durable AI stream + /channel/messagesync recovery.
 	basePayload := base64.StdEncoding.EncodeToString([]byte(`{"type":1,"content":""}`))
@@ -346,7 +355,7 @@ console.log(JSON.stringify({
 	tsCmd := exec.CommandContext(ctx, "node", "--input-type=module", "-e", tsScript)
 	tsCmd.Env = append(os.Environ(), "WK_TEST_API_URL="+banner.APIURL)
 	tsOut, tsErr := tsCmd.CombinedOutput()
-	require.NoError(t, tsErr, "TS bridge failed:\n%s", string(tsOut))
+	require.NoError(t, tsErr, "TS bridge failed:\n%s", boundedDiagTail(tsOut))
 	var tsSummary bridgeRunSummary
 	require.NoError(t, json.Unmarshal(bytes.TrimSpace(tsOut), &tsSummary))
 	require.Equal(t, "TS durable stream!", tsSummary.CompletedText)
@@ -381,10 +390,66 @@ asyncio.run(main())
 	pyCmd := exec.CommandContext(ctx, "python3", "-c", pyScript)
 	pyCmd.Env = append(os.Environ(), "WK_TEST_API_URL="+banner.APIURL)
 	pyOut, pyErr := pyCmd.CombinedOutput()
-	require.NoError(t, pyErr, "Python bridge failed:\n%s", string(pyOut))
+	require.NoError(t, pyErr, "Python bridge failed:\n%s", boundedDiagTail(pyOut))
 	var pySummary bridgeRunSummary
 	require.NoError(t, json.Unmarshal(bytes.TrimSpace(pyOut), &pySummary))
 	require.Equal(t, "Python durable stream!", pySummary.CompletedText)
+
+	// Step 5: Verify full-stack AI streaming web quickstart BFF live against `wukongim dev`
+	// (/api/session -> /api/chat/send -> /api/chat/stop -> /api/chat/history reload recovery).
+	bffModulePath := filepath.ToSlash(filepath.Join(repoRoot, "docs-site", "examples", "ai-streaming-web-quickstart", "src", "server", "bff.mjs"))
+	bffScript := `
+import { WuKongBackendClient } from ` + strconv.Quote("file://"+tsModulePath) + `;
+import { createAiChatBff } from ` + strconv.Quote("file://"+bffModulePath) + `;
+const backend = new WuKongBackendClient({ apiUrl: process.env.WK_TEST_API_URL });
+async function* slowModelStream(prompt, signal) {
+  if (prompt.includes('STOP_ME')) {
+    yield 'Partial answer before stop.';
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 10000);
+      signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+    });
+    return;
+  }
+  yield 'Full-stack ';
+  yield 'BFF reply!';
+}
+const bff = createAiChatBff({ backend, createModelStream: slowModelStream });
+const post = (path, body) => bff.handleRequest(new Request('http://127.0.0.1:4173' + path, {
+  method: 'POST',
+  headers: { host: '127.0.0.1:4173', origin: 'http://127.0.0.1:4173', 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+}));
+const sess = await (await post('/api/session', { uid: 'webuser' })).json();
+const fullRun = await (await post('/api/chat/send', { uid: 'webuser', channelId: sess.channelId, prompt: 'Hello full-stack' })).json();
+await bff.waitForRun(fullRun.clientMsgNo);
+const stopRun = await (await post('/api/chat/send', { uid: 'webuser', channelId: sess.channelId, prompt: 'STOP_ME now' })).json();
+await new Promise((r) => setTimeout(r, 80));
+const stopRes = await (await post('/api/chat/stop', { channelId: sess.channelId, clientMsgNo: stopRun.clientMsgNo })).json();
+if (!stopRes.stopped) throw new Error('expected active run stop=true');
+const cancelledOutcome = await bff.waitForRun(stopRun.clientMsgNo);
+const hist = await (await post('/api/chat/history', { uid: 'webuser', channelId: sess.channelId, limit: 20 })).json();
+const fullMsg = hist.messages.find((m) => m.clientMsgNo === fullRun.clientMsgNo);
+const cancelMsg = hist.messages.find((m) => m.clientMsgNo === stopRun.clientMsgNo);
+if (!fullMsg || fullMsg.streamText !== 'Full-stack BFF reply!') {
+  throw new Error('unexpected full-stack history: ' + JSON.stringify(hist.messages));
+}
+console.log(JSON.stringify({
+  completed_message_id: fullMsg.messageId,
+  completed_text: fullMsg.streamText,
+  cancelled_status: cancelledOutcome?.status ?? 'cancelled',
+  cancelled_text: cancelMsg?.streamText ?? '',
+}));
+`
+	bffCmd := exec.CommandContext(ctx, "node", "--input-type=module", "-e", bffScript)
+	bffCmd.Env = append(os.Environ(), "WK_TEST_API_URL="+banner.APIURL)
+	bffOut, bffErr := bffCmd.CombinedOutput()
+	require.NoError(t, bffErr, "Full-stack BFF starter failed:\n%s", boundedDiagTail(bffOut))
+	var bffSummary bridgeRunSummary
+	require.NoError(t, json.Unmarshal(bytes.TrimSpace(bffOut), &bffSummary))
+	require.Equal(t, "Full-stack BFF reply!", bffSummary.CompletedText)
+	require.Equal(t, "cancelled", bffSummary.CancelledStatus)
+	require.Contains(t, bffSummary.CancelledText, "Partial answer before stop.")
 
 	// Step 5: Graceful SIGTERM shutdown and ephemeral directory cleanup proof.
 	require.NoError(t, cmd.Process.Signal(syscall.SIGTERM))
@@ -408,16 +473,17 @@ asyncio.run(main())
 		Scenario:              "message/dev_sandbox",
 		Banner:                banner,
 		ReadyzHTTPStatus:      readyResp.StatusCode,
-		ObjectPayloadBody:     strings.TrimSpace(string(body1)),
-		ObjectPayloadHint:     hdr1.Get("X-WK-Error-Hint"),
+		ObjectPayloadBody:     strings.TrimSpace(string(bodyObjPayload)),
+		ObjectPayloadHint:     hdrObjPayload.Get("X-WK-Error-Hint"),
 		MissingChannelHint:    hdrMissingCh.Get("X-WK-Error-Hint"),
-		MissingStreamBaseBody: strings.TrimSpace(string(body2)),
-		MissingStreamBaseHint: hdr2.Get("X-WK-Error-Hint"),
-		InvalidWakeStageHint:  hdr3.Get("X-WK-Error-Hint"),
+		MissingStreamBaseBody: strings.TrimSpace(string(bodyMissingBase)),
+		MissingStreamBaseHint: hdrMissingBase.Get("X-WK-Error-Hint"),
+		InvalidWakeStageHint:  hdrBadWake.Get("X-WK-Error-Hint"),
 		RecoveredMessageIDStr: msg.MessageIDStr,
 		RecoveredStreamText:   recoveredText,
 		TypeScriptBridge:      tsSummary,
 		PythonBridge:          pySummary,
+		FullStackBffStarter:   bffSummary,
 		EphemeralDirCleaned:   os.IsNotExist(statAfterErr),
 	}
 	encodedReport, err := json.MarshalIndent(report, "", "  ")

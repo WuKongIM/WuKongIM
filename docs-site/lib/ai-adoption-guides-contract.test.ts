@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { easySdkReleases } from './easy-sdk-version';
 
 async function repoText(relativePath: string) {
   return Bun.file(new URL(`../../${relativePath}`, import.meta.url)).text();
@@ -54,6 +55,7 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
         'X-WK-Error-Hint',
         'ai-stream-backend-ts',
         'ai-stream-backend-python',
+        'ai-streaming-web-quickstart',
         'pipeTextStream',
         '/llms.txt',
         '/contracts/product-http.openapi.json',
@@ -97,6 +99,7 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       'docs-site/examples/ai-stream-backend-ts/AGENTS.md',
       'docs-site/examples/ai-stream-backend-python/AGENTS.md',
       'docs-site/examples/ai-stream-backend-python/wukongim_ai_backend/AGENTS.md',
+      'docs-site/examples/ai-streaming-web-quickstart/AGENTS.md',
     ];
 
     for (const file of starterAgentsFiles) {
@@ -141,5 +144,11 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
 
     const aiPyManifest = await repoText('docs-site/examples/ai-stream-backend-python/pyproject.toml');
     expect(aiPyManifest).toContain('AGENTS.md');
+
+    const webAiManifest = JSON.parse(
+      await repoText('docs-site/examples/ai-streaming-web-quickstart/package.json'),
+    ) as { files?: string[]; dependencies?: Record<string, string> };
+    expect(webAiManifest.files).toContain('AGENTS.md');
+    expect(webAiManifest.dependencies?.easyjssdk).toBe(easySdkReleases.javascript.version);
   });
 });

@@ -9,6 +9,17 @@ export declare const SETTING_STREAM: 2;
 export declare const REASON_SUCCESS: 1;
 export declare const REASON_AGENT_LOOP_LIMIT_EXCEEDED: 31;
 
+export type ChannelType = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | (number & {});
+export type StreamEventType =
+  | 'stream.open'
+  | 'stream.delta'
+  | 'stream.close'
+  | 'stream.error'
+  | 'stream.cancel'
+  | 'stream.snapshot'
+  | 'stream.finish';
+export type EventVisibility = 'public' | 'private';
+
 export declare class WuKongHttpError extends Error {
   readonly status: number;
   readonly path: string;
@@ -20,14 +31,14 @@ export declare class WuKongHttpError extends Error {
 export declare class WuKongSendRejectedError extends Error {
   readonly reasonCode: number;
   readonly channelId: string;
-  readonly channelType: number;
+  readonly channelType: ChannelType;
   readonly clientMsgNo: string;
   readonly messageId: string;
   readonly messageSeq: number;
   constructor(opts: {
     reasonCode: number;
     channelId: string;
-    channelType: number;
+    channelType: ChannelType;
     clientMsgNo: string;
     messageId: string;
     messageSeq: number;
@@ -56,13 +67,13 @@ export interface SendMessageAck {
   messageSeq: number;
   reasonCode: number;
   threadChannelId?: string;
-  threadChannelType?: number;
+  threadChannelType?: ChannelType;
 }
 
 export interface PipeTextStreamResult {
   status: 'completed' | 'cancelled';
   channelId: string;
-  channelType: number;
+  channelType: ChannelType;
   clientMsgNo: string;
   messageId: string;
   messageSeq: number;
@@ -110,7 +121,7 @@ export declare class WuKongBackendClient {
 
   ensureChannel(opts: {
     channelId: string;
-    channelType?: number;
+    channelType?: ChannelType;
     subscribers?: string[];
     memberSpecs?: Array<{
       uid: string;
@@ -128,7 +139,7 @@ export declare class WuKongBackendClient {
   sendMessage(opts: {
     fromUid: string;
     channelId: string;
-    channelType: number;
+    channelType: ChannelType;
     payload: unknown;
     clientMsgNo?: string;
     setting?: number;
@@ -144,12 +155,12 @@ export declare class WuKongBackendClient {
   appendMessageEvent(opts: {
     fromUid: string;
     channelId: string;
-    channelType: number;
+    channelType: ChannelType;
     clientMsgNo: string;
     eventId: string;
-    eventType: string;
+    eventType: StreamEventType;
     eventKey?: string;
-    visibility?: string;
+    visibility?: EventVisibility;
     payload?: Record<string, unknown>;
     wakeUids?: string[];
     wakeAll?: boolean;
@@ -158,11 +169,15 @@ export declare class WuKongBackendClient {
   pipeTextStream(opts: {
     fromUid: string;
     channelId: string;
-    channelType: number;
-    stream: AsyncIterable<string | Uint8Array> | Iterable<string> | ReadableStream<string | Uint8Array>;
+    channelType: ChannelType;
+    stream:
+      | string
+      | AsyncIterable<string | Uint8Array>
+      | Iterable<string | Uint8Array>
+      | ReadableStream<string | Uint8Array>;
     clientMsgNo?: string;
     eventKey?: string;
-    visibility?: string;
+    visibility?: EventVisibility;
     flushIntervalMs?: number;
     flushMaxChars?: number;
     signal?: AbortSignal;
@@ -176,7 +191,7 @@ export declare class WuKongBackendClient {
   syncChannelMessages(opts: {
     loginUid: string;
     channelId: string;
-    channelType: number;
+    channelType: ChannelType;
     startMessageSeq?: number;
     endMessageSeq?: number;
     limit?: number;

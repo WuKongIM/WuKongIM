@@ -9,7 +9,6 @@
     "types": ["node"]
   },
   "include": [
-    "src/index.d.mts",
-    "examples/**/*.mts"
+    "src/index.d.mts"
   ]
 }

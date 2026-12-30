@@ -289,6 +289,127 @@ class AiStreamBackendTests(unittest.TestCase):
         self.assertEqual(
             decode_offline_recipients({"to_uids": ["bob"]}), ["bob"]
         )
+        # Edge cases: Unicode superscript digits, non-string headers, negative skew, invalid base64
+        self.assertFalse(
+            verify_webhook_signature(
+                raw_body=raw_body,
+                timestamp_header="176700000²",
+                signature_header=sig,
+                secret=secret,
+                now_seconds=1767000010,
+            )
+        )
+        self.assertFalse(
+            verify_webhook_signature(
+                raw_body=raw_body,
+                timestamp_header=1767000000,  # type: ignore[arg-type]
+                signature_header=sig,
+                secret=secret,
+                now_seconds=1767000010,
+            )
+        )
+        self.assertFalse(
+            verify_webhook_signature(
+                raw_body=raw_body,
+                timestamp_header=ts,
+                signature_header=sig,
+                secret=secret,
+                max_skew_seconds=-1,
+                now_seconds=1767000010,
+            )
+        )
+        with self.assertRaises(ValueError):
+            decode_offline_recipients({"compress_to_uids": "not!valid!base64!!!"})
+
+    def test_slow_cancel_reason_zero_bare_str_and_multilane_sync(self):
+        events = []
+
+        def handle(method, path, raw):
+            parsed = json.loads(raw)
+            if path == "/message/event":
+                events.append(parsed)
+            if path == "/message/send":
+                reason = 0 if parsed.get("client_msg_no") == "reason-zero" else 1
+                return (
+                    200,
+                    {},
+                    f'{{"client_msg_no":"{parsed["client_msg_no"]}","message_id":303,"message_seq":4,"reason":{reason}}}',
+                )
+            if path == "/channel/messagesync":
+                return (
+                    200,
+                    {},
+                    '{"more":0,"messages":[{"message_id":9007199254740997,"message_seq":4,"client_msg_no":"m-multi","from_uid":"bot","timestamp":1,"payload":"","event_meta":{"completed":true,"events":[{"event_key":"analysis","snapshot":{"kind":"text","text":"Hidden"}},{"event_key":"main","snapshot":{"kind":"text","text":"Main lane answer"}}]}}]}',
+                )
+            return (
+                200,
+                {},
+                '{"status":200,"data":{"client_msg_no":"m","event_id":"e","event_key":"main","msg_event_seq":1,"stream_status":"open"}}',
+            )
+
+        async def run_cases(api_url: str):
+            client = WuKongBackendClient(api_url=api_url)
+
+            # 1. reason=0 must not be coerced into reason=1
+            ack_zero = client.send_message(
+                from_uid="bot",
+                channel_id="alice",
+                channel_type=1,
+                client_msg_no="reason-zero",
+                payload="hello",
+            )
+            self.assertEqual(ack_zero.reason_code, 0)
+
+            # 2. cancel_event firing while awaiting a slow 10s token must abort promptly
+            cancel_ev = threading.Event()
+
+            async def slow_stream():
+                yield "Fast "
+                await asyncio.sleep(10)
+                yield "never"
+
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            loop.call_later(0.05, cancel_ev.set)
+            res = await client.pipe_text_stream_async(
+                from_uid="bot",
+                channel_id="alice",
+                channel_type=1,
+                stream=slow_stream(),
+                cancel_event=cancel_ev,
+                flush_interval_ms=5,
+            )
+            elapsed = loop.time() - started
+            self.assertEqual(res.status, "cancelled")
+            self.assertEqual(res.text, "Fast ")
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(
+                [e["event_type"] for e in events],
+                ["stream.open", "stream.delta", "stream.cancel", "stream.finish"],
+            )
+
+            # 3. Bare string must be sent as one chunk, not split character-by-character
+            events.clear()
+            bare = await client.pipe_text_stream_async(
+                from_uid="bot",
+                channel_id="alice",
+                channel_type=1,
+                stream="Hello",
+                flush_interval_ms=0,
+            )
+            deltas = [e["payload"]["delta"] for e in events if e["event_type"] == "stream.delta"]
+            self.assertEqual(bare.text, "Hello")
+            self.assertEqual(deltas, ["Hello"])
+
+            # 4. Multi-lane sync prefers event_key == "main" and falls back to message_id
+            synced = client.sync_channel_messages(
+                login_uid="alice", channel_id="bot", channel_type=1
+            )
+            self.assertEqual(synced.messages[0].stream_text, "Main lane answer")
+            self.assertEqual(synced.messages[0].message_id, "9007199254740997")
+
+        with _MockServer(handle) as srv:
+            asyncio.run(run_cases(srv.api_url))
 
 
 if __name__ == "__main__":

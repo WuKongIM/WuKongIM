@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import gzip
 import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import threading
@@ -19,7 +21,7 @@ import urllib.request
 import uuid
 from collections.abc import AsyncIterable, Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 CHANNEL_TYPE_PERSON = 1
 CHANNEL_TYPE_GROUP = 2
@@ -35,6 +37,7 @@ REASON_AGENT_LOOP_LIMIT_EXCEEDED = 31
 _MAX_OFFLINE_GZIP_BYTES = 4 * 1024 * 1024
 _MESSAGE_IDSTR_RE = re.compile(r'"message_idstr"\s*:\s*"(\d+)"')
 _MESSAGE_ID_RAW_RE = re.compile(r'"message_id"\s*:\s*(\d+)')
+_ITER_END = object()
 
 
 class WuKongHttpError(RuntimeError):
@@ -86,7 +89,7 @@ class SendMessageAck:
 
 @dataclass(frozen=True)
 class PipeTextStreamResult:
-    status: str  # "completed" | "cancelled"
+    status: Literal["completed", "cancelled"]
     channel_id: str
     channel_type: int
     client_msg_no: str
@@ -150,18 +153,29 @@ def verify_webhook_signature(
     now_seconds: int | None = None,
 ) -> bool:
     """Verifies WuKongIM X-WK-Timestamp + X-WK-Signature (sha256=<hex>) in constant time."""
-    if not secret or not timestamp_header or not signature_header:
+    if (
+        not isinstance(secret, str)
+        or not secret
+        or not isinstance(timestamp_header, str)
+        or not isinstance(signature_header, str)
+    ):
+        return False
+    if not isinstance(max_skew_seconds, (int, float)) or isinstance(max_skew_seconds, bool):
+        return False
+    if not math.isfinite(max_skew_seconds) or max_skew_seconds < 0:
         return False
     ts_text = timestamp_header.strip()
-    if not ts_text.isdigit():
+    if not ts_text or not ts_text.isascii() or not ts_text.isdigit():
         return False
     ts_val = int(ts_text)
-    now_val = int(time.time()) if now_seconds is None else int(now_seconds)
+    now_val = int(time.time()) if now_seconds is None else now_seconds
+    if not isinstance(now_val, (int, float)) or isinstance(now_val, bool) or not math.isfinite(now_val):
+        return False
     if abs(now_val - ts_val) > max_skew_seconds:
         return False
 
     body_bytes = (
-        raw_body if isinstance(raw_body, (bytes, bytearray)) else raw_body.encode("utf-8")
+        raw_body if isinstance(raw_body, (bytes, bytearray)) else str(raw_body).encode("utf-8")
     )
     mac = hmac.new(secret.encode("utf-8"), digestmod=hashlib.sha256)
     mac.update(f"{ts_text}.".encode("utf-8"))
@@ -176,7 +190,10 @@ def decode_offline_recipients(webhook_payload: dict[str, Any] | None) -> list[st
         return []
     compressed_b64 = webhook_payload.get("compress_to_uids")
     if isinstance(compressed_b64, str) and compressed_b64:
-        compressed = base64.b64decode(compressed_b64)
+        try:
+            compressed = base64.b64decode(compressed_b64, validate=True)
+        except (binascii.Error, ValueError) as err:
+            raise ValueError("invalid Base64 in compress_to_uids") from err
         with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as gz:
             unzipped = gz.read(_MAX_OFFLINE_GZIP_BYTES + 1)
         if len(unzipped) > _MAX_OFFLINE_GZIP_BYTES:
@@ -194,6 +211,15 @@ def _normalize_ws_url(raw_addr: str) -> str:
     if trimmed.startswith(("ws://", "wss://")):
         return trimmed
     return f"ws://{trimmed}"
+
+
+def _pick_primary_event_lane(events: Any) -> dict[str, Any] | None:
+    if not isinstance(events, list) or not events:
+        return None
+    for lane in events:
+        if isinstance(lane, dict) and lane.get("event_key") == "main":
+            return lane
+    return events[0] if isinstance(events[0], dict) else None
 
 
 class WuKongBackendClient:
@@ -356,11 +382,13 @@ class WuKongBackendClient:
         raw = self._request_raw("POST", "/message/send", body)
         message_id = extract_raw_decimal_message_id(raw)
         parsed = json.loads(raw)
+        raw_reason = parsed.get("reason")
+        reason_code = REASON_SUCCESS if raw_reason is None else int(raw_reason)
         return SendMessageAck(
             client_msg_no=str(parsed.get("client_msg_no") or msg_no),
             message_id=message_id,
             message_seq=int(parsed.get("message_seq") or 0),
-            reason_code=int(parsed.get("reason") or REASON_SUCCESS),
+            reason_code=reason_code,
             thread_channel_id=(
                 str(parsed["thread_channel_id"]) if parsed.get("thread_channel_id") else None
             ),
@@ -408,7 +436,7 @@ class WuKongBackendClient:
         from_uid: str,
         channel_id: str,
         channel_type: int,
-        stream: AsyncIterable[str] | Iterable[str],
+        stream: str | AsyncIterable[str] | Iterable[str],
         client_msg_no: str | None = None,
         event_key: str = "main",
         visibility: str = "public",
@@ -497,24 +525,60 @@ class WuKongBackendClient:
         def is_cancelled() -> bool:
             return bool(cancel_event is not None and cancel_event.is_set())
 
-        async def as_async_gen(src: AsyncIterable[str] | Iterable[str]):
+        async def wait_for_cancel() -> None:
+            if cancel_event is None:
+                return
+            if isinstance(cancel_event, asyncio.Event):
+                await cancel_event.wait()
+                return
+            while not cancel_event.is_set():
+                await asyncio.sleep(0.02)
+
+        async def as_async_gen(src: str | AsyncIterable[str] | Iterable[str]):
+            if isinstance(src, str):
+                if src:
+                    yield src
+                return
             if isinstance(src, AsyncIterable):
                 async for item in src:
                     if item:
                         yield str(item)
-            else:
-                for item in src:
-                    if item:
-                        yield str(item)
+                return
+            sync_iter = iter(src)
+            while True:
+                item = await asyncio.to_thread(next, sync_iter, _ITER_END)
+                if item is _ITER_END:
+                    break
+                if item:
+                    yield str(item)
 
         aiter = as_async_gen(stream).__aiter__()
         next_task: asyncio.Task[str] | None = None
+        cancel_task: asyncio.Task[None] | None = (
+            asyncio.create_task(wait_for_cancel()) if cancel_event is not None else None
+        )
+
+        async def cleanup_tasks() -> None:
+            nonlocal next_task, cancel_task
+            tasks = [t for t in (next_task, cancel_task) if t is not None]
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            next_task = None
+            cancel_task = None
+            aclose = getattr(aiter, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
         try:
             while True:
                 if is_cancelled():
-                    if next_task is not None and not next_task.done():
-                        next_task.cancel()
+                    await cleanup_tasks()
                     await flush_pending()
                     await send_event(
                         f"{base_ack.client_msg_no}:{event_key}:cancel",
@@ -540,16 +604,27 @@ class WuKongBackendClient:
                 if next_task is None:
                     next_task = asyncio.create_task(aiter.__anext__())
 
-                if pending_delta and flush_interval_ms > 0:
-                    done, _ = await asyncio.wait(
-                        {next_task}, timeout=flush_interval_ms / 1000.0
-                    )
-                    if not done:
-                        await flush_pending()
-                        continue
+                wait_set: set[asyncio.Task[Any]] = {next_task}
+                if cancel_task is not None:
+                    wait_set.add(cancel_task)
+                timeout = (
+                    flush_interval_ms / 1000.0
+                    if (pending_delta and flush_interval_ms > 0)
+                    else None
+                )
+                done, _ = await asyncio.wait(
+                    wait_set, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    await flush_pending()
+                    continue
+                if cancel_task is not None and cancel_task in done and is_cancelled():
+                    continue
+                if next_task not in done:
+                    continue
 
                 try:
-                    chunk = await next_task
+                    chunk = next_task.result()
                 except StopAsyncIteration:
                     next_task = None
                     break
@@ -563,6 +638,7 @@ class WuKongBackendClient:
                 if flush_interval_ms <= 0 or len(pending_delta) >= flush_max_chars:
                     await flush_pending()
 
+            await cleanup_tasks()
             await flush_pending()
             await send_event(
                 f"{base_ack.client_msg_no}:{event_key}:finish",
@@ -582,6 +658,7 @@ class WuKongBackendClient:
                 text=full_text,
             )
         except Exception as err:
+            await cleanup_tasks()
             try:
                 await flush_pending()
             except Exception:
@@ -603,6 +680,8 @@ class WuKongBackendClient:
             except Exception:
                 pass
             raise
+        finally:
+            await cleanup_tasks()
 
     def pipe_text_stream(
         self,
@@ -610,7 +689,7 @@ class WuKongBackendClient:
         from_uid: str,
         channel_id: str,
         channel_type: int,
-        stream: Iterable[str],
+        stream: str | Iterable[str],
         **kwargs: Any,
     ) -> PipeTextStreamResult:
         """Synchronous wrapper around pipe_text_stream_async for non-async backends."""
@@ -669,15 +748,19 @@ class WuKongBackendClient:
             stream_completed = False
             if isinstance(event_meta, dict):
                 stream_completed = bool(event_meta.get("completed"))
-                events = event_meta.get("events")
-                if isinstance(events, list) and events:
-                    snap = events[0].get("snapshot") if isinstance(events[0], dict) else None
-                    if isinstance(snap, dict) and isinstance(snap.get("text"), str):
-                        stream_text = snap["text"]
+                primary_lane = _pick_primary_event_lane(event_meta.get("events"))
+                snap = primary_lane.get("snapshot") if isinstance(primary_lane, dict) else None
+                if isinstance(snap, dict) and isinstance(snap.get("text"), str):
+                    stream_text = snap["text"]
+
+            msg_id_str = item.get("message_idstr")
+            if msg_id_str is None or str(msg_id_str) == "":
+                raw_msg_id = item.get("message_id")
+                msg_id_str = "" if raw_msg_id is None else str(raw_msg_id)
 
             messages.append(
                 SyncedChannelMessage(
-                    message_id=str(item.get("message_idstr") or ""),
+                    message_id=str(msg_id_str),
                     message_seq=int(item.get("message_seq") or 0),
                     client_msg_no=str(item.get("client_msg_no") or ""),
                     from_uid=str(item.get("from_uid") or ""),

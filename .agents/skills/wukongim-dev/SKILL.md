@@ -67,6 +67,7 @@ docker run -d --name wukongim-dev \
 
 | Integration Goal | Recommended Client / Tool | Key Boundary |
 | --- | --- | --- |
+| Full-stack AI streaming web app (ChatGPT-style typewriter + Stop Generating + reload recovery) | **`docs-site/examples/ai-streaming-web-quickstart`** (`easyjssdk` + loopback BFF) | End-to-end starter combining `WuKongBackendClient.pipeTextStream`, `POST /api/chat/stop` (`AbortController`), and `/api/chat/history` (`/channel/messagesync` `event_summary_mode: "full"`). |
 | Trusted backend (Next.js, Hono, Express, FastAPI, LangGraph) bridging LLM streams, tokens, routes, sync & webhooks | **`WuKongBackendClient`** (`docs-site/examples/ai-stream-backend-ts` & `docs-site/examples/ai-stream-backend-python`) | Zero-dependency single-file BFF helper: `pipeTextStream` / `pipe_text_stream_async` handles Base64, 63-bit `message_id`, 40 ms delta micro-batching, `AbortSignal` cancel, `503` idempotent retries, `X-WK-Error-Hint`, and Webhook HMAC-SHA256. |
 | Lightweight web/mobile/backend messaging, AI streaming, live rooms, notifications, IoT | **WuKongEasySDK** (`easyjssdk`, Python, Rust, C#, C++, iOS, Android, Flutter) | Handles online bidirectional messaging, reconnect, and live `CustomEvent` streaming; your BFF supplies history recovery when needed. |
 | Full chat product with local DB, conversation list, unread badges, and offline sync | **WuKongIMSDK** (`wukongimjssdk`, Android, iOS, Flutter, HarmonyOS) | Register `syncMessagesCallback` and `syncConversationsCallback` routed through your trusted backend. |

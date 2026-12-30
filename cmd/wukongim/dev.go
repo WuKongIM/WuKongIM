@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/WuKongIM/WuKongIM/internal/app"
 	productconfig "github.com/WuKongIM/WuKongIM/internal/config"
@@ -175,11 +176,22 @@ func runDevCommand(ctx context.Context, args []string, streams commandIO, newApp
 
 func normalizeDevHost(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
-	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-		trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
-	}
-	if trimmed == "" || strings.ContainsAny(trimmed, "[]") {
+	if trimmed == "" || strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 {
 		return "", fmt.Errorf("dev: --host must be a valid host or IP literal")
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		inner := trimmed[1 : len(trimmed)-1]
+		ip := net.ParseIP(inner)
+		if ip == nil || ip.To4() != nil {
+			return "", fmt.Errorf("dev: bracketed --host %q must be a valid IPv6 literal", raw)
+		}
+		return inner, nil
+	}
+	if strings.ContainsAny(trimmed, "[]") {
+		return "", fmt.Errorf("dev: --host must be a valid host or IP literal")
+	}
+	if net.ParseIP(trimmed) == nil && strings.Contains(trimmed, ":") {
+		return "", fmt.Errorf("dev: --host %q must not include a port (use --api-port / --tcp-port / --ws-port)", raw)
 	}
 	return trimmed, nil
 }
@@ -260,14 +272,13 @@ func isIPv6Literal(host string) bool {
 }
 
 func connectableDevHost(bindHost string) string {
-	switch bindHost {
-	case "0.0.0.0":
+	if ip := net.ParseIP(bindHost); ip != nil && ip.IsUnspecified() {
+		if ip.To4() == nil {
+			return "::1"
+		}
 		return "127.0.0.1"
-	case "::":
-		return "::1"
-	default:
-		return bindHost
 	}
+	return bindHost
 }
 
 func clusterLoopbackHost(bindHost string) string {

@@ -308,4 +308,123 @@ test('verifyWebhookSignature validates HMAC-SHA256 + timestamp skew and decodeOf
   const compressed = gzipSync(Buffer.from(JSON.stringify(['u1', 'u2', 'u3']))).toString('base64');
   assert.deepEqual(decodeOfflineRecipients({ compress_to_uids: compressed }), ['u1', 'u2', 'u3']);
   assert.deepEqual(decodeOfflineRecipients({ to_uids: ['alice'] }), ['alice']);
+
+  // Edge cases: NaN skew/now, negative skew, and duplicate array headers must fail closed.
+  assert.equal(
+    verifyWebhookSignature({
+      rawBody,
+      timestampHeader: timestamp,
+      signatureHeader: validSig,
+      secret,
+      maxSkewSeconds: Number.NaN,
+      nowSeconds: 1767000010,
+    }),
+    false,
+  );
+  assert.equal(
+    verifyWebhookSignature({
+      rawBody,
+      timestampHeader: timestamp,
+      signatureHeader: validSig,
+      secret,
+      maxSkewSeconds: -1,
+      nowSeconds: 1767000010,
+    }),
+    false,
+  );
+  assert.equal(
+    verifyWebhookSignature({
+      rawBody,
+      timestampHeader: [timestamp],
+      signatureHeader: validSig,
+      secret,
+      nowSeconds: 1767000010,
+    }),
+    false,
+  );
+});
+
+test('pipeTextStream aborts promptly while blocked on a slow LLM token, flushes UTF-8 EOF, and prefers main lane on sync', async () => {
+  const events = [];
+  await withMockServer(
+    (req, res, rawBody) => {
+      const parsed = JSON.parse(rawBody);
+      if (req.url === '/message/event') {
+        events.push(parsed);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/message/send') {
+        res.end(`{"client_msg_no":"${parsed.client_msg_no}","message_id":202,"message_seq":3,"reason":1}`);
+        return;
+      }
+      if (req.url === '/channel/messagesync') {
+        res.end(
+          '{"more":0,"messages":[{"message_id":9007199254740995,"message_seq":3,"client_msg_no":"m-multi","from_uid":"bot","timestamp":1,"payload":"","event_meta":{"completed":true,"events":[{"event_key":"analysis","snapshot":{"kind":"text","text":"Hidden thought"}},{"event_key":"main","snapshot":{"kind":"text","text":"Final main reply"}}]}}]}',
+        );
+        return;
+      }
+      res.end(
+        `{"status":200,"data":{"client_msg_no":"${parsed.client_msg_no}","event_id":"${parsed.event_id}","event_key":"main","msg_event_seq":1,"stream_status":"open"}}`,
+      );
+    },
+    async (apiUrl) => {
+      const client = new WuKongBackendClient({ apiUrl });
+
+      // 1. Slow blocked generator must abort promptly when AbortSignal fires
+      const ac = new AbortController();
+      async function* slowGenerator() {
+        yield 'First ';
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 10_000);
+          timer.unref?.();
+        });
+        yield 'never-reached';
+      }
+      const startedAt = Date.now();
+      setTimeout(() => ac.abort(), 30);
+      const res = await client.pipeTextStream({
+        fromUid: 'bot',
+        channelId: 'alice',
+        channelType: 1,
+        stream: slowGenerator(),
+        signal: ac.signal,
+        flushIntervalMs: 5,
+      });
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(res.status, 'cancelled');
+      assert.equal(res.text, 'First ');
+      assert.ok(elapsedMs < 1500, `expected prompt abort, took ${elapsedMs}ms`);
+      assert.deepEqual(
+        events.map((e) => e.event_type),
+        ['stream.open', 'stream.delta', 'stream.cancel', 'stream.finish'],
+      );
+
+      // 2. ReadableStream<Uint8Array> with truncated trailing UTF-8 byte sequence flushes replacement char on EOF
+      events.length = 0;
+      const truncatedUtf8 = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array([0xe4, 0xbd])); // incomplete lead bytes of "你"
+          controller.close();
+        },
+      });
+      const utf8Res = await client.pipeTextStream({
+        fromUid: 'bot',
+        channelId: 'alice',
+        channelType: 1,
+        stream: truncatedUtf8,
+        flushIntervalMs: 0,
+      });
+      assert.equal(utf8Res.text, '\uFFFD');
+
+      // 3. Multi-lane sync prefers event_key === "main" over earlier "analysis" and preserves raw 63-bit message_id fallback
+      const synced = await client.syncChannelMessages({
+        loginUid: 'alice',
+        channelId: 'bot',
+        channelType: 1,
+      });
+      assert.equal(synced.messages.length, 1);
+      assert.equal(synced.messages[0].streamText, 'Final main reply');
+      assert.equal(synced.messages[0].messageId, '9007199254740995');
+    },
+  );
 });

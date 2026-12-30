@@ -15,6 +15,7 @@ export const REASON_AGENT_LOOP_LIMIT_EXCEEDED = 31;
 const MAX_OFFLINE_GZIP_BYTES = 4 * 1024 * 1024;
 const MESSAGE_IDSTR_RE = /"message_idstr"\s*:\s*"(\d+)"/;
 const MESSAGE_ID_RAW_RE = /"message_id"\s*:\s*(\d+)/;
+const SNOWFLAKE_MESSAGE_ID_FIELD_RE = /("message_id"\s*:\s*)(\d{16,})/g;
 
 /**
  * WuKongHttpError wraps non-2xx WuKongIM HTTP API responses and surfaces any
@@ -85,6 +86,10 @@ export function extractRawDecimalMessageId(rawJsonText) {
   return byInt?.[1] ?? '';
 }
 
+function parseJsonPreservingMessageIds(rawJsonText) {
+  return JSON.parse(rawJsonText.replace(SNOWFLAKE_MESSAGE_ID_FIELD_RE, '$1"$2"'));
+}
+
 function normalizeWsUrl(rawAddr) {
   const trimmed = String(rawAddr ?? '').trim();
   if (!trimmed) {
@@ -94,6 +99,16 @@ function normalizeWsUrl(rawAddr) {
     return trimmed;
   }
   return `ws://${trimmed}`;
+}
+
+function decodeStreamChunk(chunk, decoder) {
+  if (typeof chunk === 'string') {
+    return chunk;
+  }
+  if (chunk instanceof Uint8Array) {
+    return decoder.decode(chunk, { stream: true });
+  }
+  return String(chunk ?? '');
 }
 
 async function* toAsyncTextIterable(source) {
@@ -107,13 +122,11 @@ async function* toAsyncTextIterable(source) {
   if (typeof source[Symbol.asyncIterator] === 'function') {
     const decoder = new TextDecoder();
     for await (const chunk of source) {
-      if (typeof chunk === 'string') {
-        if (chunk.length > 0) yield chunk;
-      } else if (chunk instanceof Uint8Array) {
-        const text = decoder.decode(chunk, { stream: true });
-        if (text.length > 0) yield text;
-      }
+      const text = decodeStreamChunk(chunk, decoder);
+      if (text.length > 0) yield text;
     }
+    const trailing = decoder.decode();
+    if (trailing.length > 0) yield trailing;
     return;
   }
   if (typeof source.getReader === 'function') {
@@ -123,27 +136,34 @@ async function* toAsyncTextIterable(source) {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        const text =
-          typeof value === 'string'
-            ? value
-            : value instanceof Uint8Array
-              ? decoder.decode(value, { stream: true })
-              : String(value ?? '');
+        const text = decodeStreamChunk(value, decoder);
         if (text.length > 0) yield text;
       }
+      const trailing = decoder.decode();
+      if (trailing.length > 0) yield trailing;
     } finally {
       reader.releaseLock();
     }
     return;
   }
   if (typeof source[Symbol.iterator] === 'function') {
+    const decoder = new TextDecoder();
     for (const chunk of source) {
-      const text = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+      const text = decodeStreamChunk(chunk, decoder);
       if (text.length > 0) yield text;
     }
+    const trailing = decoder.decode();
+    if (trailing.length > 0) yield trailing;
     return;
   }
   throw new TypeError('stream must be an AsyncIterable, Iterable, or ReadableStream of strings');
+}
+
+function pickPrimaryEventLane(events) {
+  if (!Array.isArray(events) || events.length === 0) {
+    return null;
+  }
+  return events.find((lane) => lane?.event_key === 'main') ?? events[0];
 }
 
 /**
@@ -158,26 +178,34 @@ export function verifyWebhookSignature({
   maxSkewSeconds = 300,
   nowSeconds = Math.floor(Date.now() / 1000),
 }) {
-  if (!secret || !timestampHeader || !signatureHeader) {
+  if (
+    typeof secret !== 'string' ||
+    secret.length === 0 ||
+    typeof timestampHeader !== 'string' ||
+    typeof signatureHeader !== 'string'
+  ) {
     return false;
   }
-  const tsText = String(timestampHeader).trim();
+  if (!Number.isFinite(maxSkewSeconds) || maxSkewSeconds < 0 || !Number.isFinite(nowSeconds)) {
+    return false;
+  }
+  const tsText = timestampHeader.trim();
   if (!/^\d+$/.test(tsText)) {
     return false;
   }
   const tsNum = Number(tsText);
-  if (!Number.isFinite(tsNum) || Math.abs(nowSeconds - tsNum) > maxSkewSeconds) {
+  if (!Number.isSafeInteger(tsNum) || Math.abs(nowSeconds - tsNum) > maxSkewSeconds) {
     return false;
   }
   const bodyBuf =
     rawBody instanceof Uint8Array ? Buffer.from(rawBody) : Buffer.from(String(rawBody ?? ''), 'utf8');
   const expected =
     'sha256=' +
-    createHmac('sha256', String(secret))
+    createHmac('sha256', secret)
       .update(`${tsText}.`, 'utf8')
       .update(bodyBuf)
       .digest('hex');
-  const actualBuf = Buffer.from(String(signatureHeader).trim(), 'utf8');
+  const actualBuf = Buffer.from(signatureHeader.trim(), 'utf8');
   const expectedBuf = Buffer.from(expected, 'utf8');
   if (actualBuf.length !== expectedBuf.length) {
     return false;
@@ -360,7 +388,7 @@ export class WuKongBackendClient {
       clientMsgNo: String(parsed.client_msg_no ?? clientMsgNo),
       messageId,
       messageSeq: Number(parsed.message_seq ?? 0),
-      reasonCode: Number(parsed.reason ?? REASON_SUCCESS),
+      reasonCode: parsed.reason === undefined || parsed.reason === null ? REASON_SUCCESS : Number(parsed.reason),
       threadChannelId: parsed.thread_channel_id ? String(parsed.thread_channel_id) : undefined,
       threadChannelType: parsed.thread_channel_type ? Number(parsed.thread_channel_type) : undefined,
     };
@@ -399,7 +427,7 @@ export class WuKongBackendClient {
   /**
    * Pipes a sync/async text stream into a durable WuKongIM stream message
    * (`setting=2` + `stream.open` -> coalesced `stream.delta` -> `stream.finish`),
-   * handling mid-stream `AbortSignal` cancellation and model errors cleanly.
+   * racing `AbortSignal` against blocked token reads and closing cleanly on errors.
    */
   async pipeTextStream({
     fromUid,
@@ -441,17 +469,21 @@ export class WuKongBackendClient {
     const targetChannelId = baseAck.threadChannelId ?? channelId;
     const targetChannelType = baseAck.threadChannelType ?? channelType;
 
-    await this.appendMessageEvent({
-      fromUid,
-      channelId: targetChannelId,
-      channelType: targetChannelType,
-      clientMsgNo: baseAck.clientMsgNo,
-      eventId: `${baseAck.clientMsgNo}:${eventKey}:open`,
-      eventKey,
-      eventType: 'stream.open',
-      visibility,
-      payload: { kind: 'text' },
-    });
+    const sendEvent = (suffix, eventType, payload, extra = {}) =>
+      this.appendMessageEvent({
+        fromUid,
+        channelId: targetChannelId,
+        channelType: targetChannelType,
+        clientMsgNo: baseAck.clientMsgNo,
+        eventId: `${baseAck.clientMsgNo}:${eventKey}:${suffix}`,
+        eventKey,
+        eventType,
+        visibility,
+        payload,
+        ...extra,
+      });
+
+    await sendEvent('open', 'stream.open', { kind: 'text' });
 
     let fullText = '';
     let pendingDelta = '';
@@ -464,51 +496,39 @@ export class WuKongBackendClient {
       const chunkToSend = pendingDelta;
       pendingDelta = '';
       deltaSeq += 1;
-      await this.appendMessageEvent({
-        fromUid,
-        channelId: targetChannelId,
-        channelType: targetChannelType,
-        clientMsgNo: baseAck.clientMsgNo,
-        eventId: `${baseAck.clientMsgNo}:${eventKey}:delta:${deltaSeq}`,
-        eventKey,
-        eventType: 'stream.delta',
-        visibility,
-        payload: { kind: 'text', delta: chunkToSend },
-      });
+      await sendEvent(`delta:${deltaSeq}`, 'stream.delta', { kind: 'text', delta: chunkToSend });
     };
 
     const iterator = toAsyncTextIterable(stream)[Symbol.asyncIterator]();
     let pendingNext = null;
+    let onAbort = null;
+    let abortPromise = null;
+    if (signal) {
+      abortPromise = signal.aborted
+        ? Promise.resolve({ kind: 'aborted' })
+        : new Promise((resolve) => {
+            onAbort = () => resolve({ kind: 'aborted' });
+            signal.addEventListener('abort', onAbort, { once: true });
+          });
+    }
+
+    const releaseIteratorDetached = () => {
+      if (pendingNext) {
+        pendingNext.catch(() => {});
+        pendingNext = null;
+      }
+      if (typeof iterator.return === 'function') {
+        void Promise.resolve(iterator.return()).catch(() => {});
+      }
+    };
 
     try {
       while (true) {
         if (signal?.aborted) {
+          releaseIteratorDetached();
           await flushPending();
-          await this.appendMessageEvent({
-            fromUid,
-            channelId: targetChannelId,
-            channelType: targetChannelType,
-            clientMsgNo: baseAck.clientMsgNo,
-            eventId: `${baseAck.clientMsgNo}:${eventKey}:cancel`,
-            eventKey,
-            eventType: 'stream.cancel',
-            visibility,
-            payload: { kind: 'text' },
-          });
-          await this.appendMessageEvent({
-            fromUid,
-            channelId: targetChannelId,
-            channelType: targetChannelType,
-            clientMsgNo: baseAck.clientMsgNo,
-            eventId: `${baseAck.clientMsgNo}:${eventKey}:finish`,
-            eventKey,
-            eventType: 'stream.finish',
-            visibility,
-            payload: { snapshot: buildSnapshot(fullText) },
-          });
-          if (typeof iterator.return === 'function') {
-            await iterator.return().catch(() => {});
-          }
+          await sendEvent('cancel', 'stream.cancel', { kind: 'text' });
+          await sendEvent('finish', 'stream.finish', { snapshot: buildSnapshot(fullText) });
           return {
             status: 'cancelled',
             channelId: targetChannelId,
@@ -525,25 +545,30 @@ export class WuKongBackendClient {
           pendingNext = iterator.next();
         }
 
-        let raceResult;
+        const racers = [pendingNext.then((step) => ({ kind: 'step', step }))];
+        if (abortPromise) {
+          racers.push(abortPromise);
+        }
+        let timerId;
         if (pendingDelta.length > 0 && flushIntervalMs > 0) {
-          let timerId;
-          const timeoutSentinel = new Promise((resolve) => {
-            timerId = setTimeout(() => resolve({ timedOut: true }), flushIntervalMs);
-          });
-          try {
-            raceResult = await Promise.race([
-              pendingNext.then((step) => ({ timedOut: false, step })),
-              timeoutSentinel,
-            ]);
-          } finally {
-            clearTimeout(timerId);
-          }
-        } else {
-          raceResult = { timedOut: false, step: await pendingNext };
+          racers.push(
+            new Promise((resolve) => {
+              timerId = setTimeout(() => resolve({ kind: 'timeout' }), flushIntervalMs);
+            }),
+          );
         }
 
-        if (raceResult.timedOut) {
+        let raceResult;
+        try {
+          raceResult = await Promise.race(racers);
+        } finally {
+          if (timerId !== undefined) clearTimeout(timerId);
+        }
+
+        if (raceResult.kind === 'aborted') {
+          continue;
+        }
+        if (raceResult.kind === 'timeout') {
           await flushPending();
           continue;
         }
@@ -553,7 +578,6 @@ export class WuKongBackendClient {
         if (done) {
           break;
         }
-
         if (signal?.aborted) {
           continue;
         }
@@ -566,19 +590,12 @@ export class WuKongBackendClient {
       }
 
       await flushPending();
-      await this.appendMessageEvent({
-        fromUid,
-        channelId: targetChannelId,
-        channelType: targetChannelType,
-        clientMsgNo: baseAck.clientMsgNo,
-        eventId: `${baseAck.clientMsgNo}:${eventKey}:finish`,
-        eventKey,
-        eventType: 'stream.finish',
-        visibility,
-        payload: { snapshot: buildSnapshot(fullText) },
-        wakeUids,
-        wakeAll,
-      });
+      await sendEvent(
+        'finish',
+        'stream.finish',
+        { snapshot: buildSnapshot(fullText) },
+        { wakeUids, wakeAll },
+      );
 
       return {
         status: 'completed',
@@ -591,31 +608,16 @@ export class WuKongBackendClient {
         text: fullText,
       };
     } catch (err) {
+      releaseIteratorDetached();
       await flushPending().catch(() => {});
       const errMessage = err instanceof Error ? err.message : String(err);
-      await this.appendMessageEvent({
-        fromUid,
-        channelId: targetChannelId,
-        channelType: targetChannelType,
-        clientMsgNo: baseAck.clientMsgNo,
-        eventId: `${baseAck.clientMsgNo}:${eventKey}:error`,
-        eventKey,
-        eventType: 'stream.error',
-        visibility,
-        payload: { kind: 'text', error: errMessage },
-      }).catch(() => {});
-      await this.appendMessageEvent({
-        fromUid,
-        channelId: targetChannelId,
-        channelType: targetChannelType,
-        clientMsgNo: baseAck.clientMsgNo,
-        eventId: `${baseAck.clientMsgNo}:${eventKey}:finish`,
-        eventKey,
-        eventType: 'stream.finish',
-        visibility,
-        payload: { snapshot: buildSnapshot(fullText) },
-      }).catch(() => {});
+      await sendEvent('error', 'stream.error', { kind: 'text', error: errMessage }).catch(() => {});
+      await sendEvent('finish', 'stream.finish', { snapshot: buildSnapshot(fullText) }).catch(() => {});
       throw err;
+    } finally {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
   }
 
@@ -639,7 +641,7 @@ export class WuKongBackendClient {
       pull_mode: pullMode,
       ...(includeEventMeta ? { event_summary_mode: 'full' } : {}),
     });
-    const parsed = JSON.parse(raw);
+    const parsed = parseJsonPreservingMessageIds(raw);
     const rawMessages = Array.isArray(parsed.messages) ? parsed.messages : [];
     const messages = rawMessages.map((item) => {
       const payloadText =
@@ -654,11 +656,17 @@ export class WuKongBackendClient {
           payloadJson = null;
         }
       }
-      const firstLane = Array.isArray(item.event_meta?.events) ? item.event_meta.events[0] : null;
+      const primaryLane = pickPrimaryEventLane(item.event_meta?.events);
       const streamText =
-        typeof firstLane?.snapshot?.text === 'string' ? firstLane.snapshot.text : null;
+        typeof primaryLane?.snapshot?.text === 'string' ? primaryLane.snapshot.text : null;
+      const rawId =
+        item.message_idstr !== undefined && item.message_idstr !== null && String(item.message_idstr) !== ''
+          ? String(item.message_idstr)
+          : item.message_id !== undefined && item.message_id !== null
+            ? String(item.message_id)
+            : '';
       return {
-        messageId: String(item.message_idstr ?? ''),
+        messageId: rawId,
         messageSeq: Number(item.message_seq ?? 0),
         clientMsgNo: String(item.client_msg_no ?? ''),
         fromUid: String(item.from_uid ?? ''),

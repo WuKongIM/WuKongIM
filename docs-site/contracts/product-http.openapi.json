@@ -3089,10 +3089,10 @@
             "schema": {
               "type": "string"
             },
-            "description": "Optional actionable remediation hint returned on validation or field-type errors.",
+            "description": "Optional actionable remediation hint returned on selected validation or field-type errors (such as /message/event and /user/token).",
             "x-i18n": {
               "zh": {
-                "description": "参数校验或字段类型错误时返回的可选修复指引。"
+                "description": "部分接口（如 /message/event 与 /user/token）在参数校验或字段类型错误时返回的可选修复指引。"
               }
             }
           }
