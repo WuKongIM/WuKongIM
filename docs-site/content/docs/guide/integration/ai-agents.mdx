@@ -58,6 +58,7 @@ docker run -d --name wukongim-sandbox \
 
 | 你的业务目标 | 告诉 AI 采用的组件 | 现成可运行参考 |
 | --- | --- | --- |
+| 受信业务后端（Next.js / Hono / Express / FastAPI）一行桥接大模型流式输出、签发凭据、历史同步与 Webhook 验签 | 零依赖 `WuKongBackendClient`（`pipeTextStream` / `pipe_text_stream_async`） | `docs-site/examples/ai-stream-backend-ts` · `docs-site/examples/ai-stream-backend-python` |
 | Web / 移动 / 后端轻量实时收发、AI 流式回复、直播弹幕、通知、IoT | [WuKongEasySDK](/zh/sdk/easy)（如 Web `easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION`） | [Web 快速接入](/zh/sdk/easy/javascript/getting-started) · [Agent 流式回复](/zh/sdk/easy/agent-streaming) |
 | 完整聊天产品（本地会话列表、未读红点、离线历史同步回调） | [WuKongIMSDK](/zh/sdk/wukongim)（如 Web `wukongimjssdk@1.3.5`） | [JavaScript 快速开始](/zh/sdk/javascript/quickstart) · `docs-site/examples/javascript-web-quickstart` |
 | 多 Agent 群聊（`ChannelTypeAgentGroup = 12`）、Vercel AI SDK / LangGraph 接入 | 零依赖 `AgentWorker` 或 [`wkagentmcp`](/zh/server/tools/wkagentmcp) | [多 Agent 协作](/zh/guide/tutorials/agent-groups) · `docs-site/examples/agent-worker-ts` · `docs-site/examples/agent-worker-python` |
@@ -67,7 +68,7 @@ docker run -d --name wukongim-sandbox \
 生成或审查 AI 编写的代码时，重点核对以下 6 条高频边界：
 
 1. **63 位雪花 ID 防精度丢失**：在 `/channel/messagesync`、`/conversation/list`、`/messages` 与 Webhook 中一律读取字符串 `message_idstr`；`POST /message/send` 响应返回原始整数 `message_id`，在 JS/TS 中若需读取应先从原始 JSON 文本提取字符串，切勿转为 IEEE-754 `Number`。
-2. **HTTP `POST /message/send` 的 `payload` 必须是 Base64（遇 `400` 读取 `X-WK-Error-Hint` 自愈）**：WuKongIM HTTP API 接收原始字节的 Base64 字符串；前端 `easyjssdk` 的 `im.send(...)` 则直接传 JSON 对象。当 `/message/send`、`/message/event` 或 `/user/token` 返回 HTTP `400` 时，响应头 `X-WK-Error-Hint` 会直接给出修复提示（例如将 JSON 对象转为 Base64、先提交 `setting=2` 基础消息或改用顶层 `wake_uids`）。
+2. **HTTP `POST /message/send` 的 `payload` 必须是 Base64（遇 `400` 读取 `X-WK-Error-Hint` 自愈）**：WuKongIM HTTP API 接收原始字节的 Base64 字符串；前端 `easyjssdk` 的 `im.send(...)` 则直接传 JSON 对象。当 `/message/send`、`/message/event` 或 `/user/token` 返回 HTTP `400` 时，在保持原有 JSON 错误包不变的前提下，响应头 `X-WK-Error-Hint` 会直接给出修复提示（例如将 JSON 对象转为 Base64、先创建频道或先提交 `setting=2` 基础消息）。
 3. **AI 流式事件先建锚点再写增量，重连走 `/channel/messagesync`**：先用固定 `client_msg_no` 提交带 `setting: 2`（`SettingStream`）的持久基础消息，等返回 `reason == 1` 后再串行调用 `POST /message/event`（`stream.open` → `stream.delta` → 带 `payload.snapshot` 的 `stream.finish`）；断线恢复调用 `POST /channel/messagesync` 并传 `event_summary_mode: "full"`。
 4. **不要安装已退役的 `wukongimuniappsdk`，也不要手动设置 `config.platform`**：UniApp 项目统一使用 `wukongimjssdk@1.3.5`（会自动识别 `uni.connectSocket`、`wx.connectSocket` 或原生 `WebSocket`，手动设置 `config.platform` 会跳过 socket 工厂初始化；见 [离线恢复与 UniApp 迁移](/zh/sdk/javascript/advanced/offline-and-uniapp)）。
 5. **AgentGroup 不可变属性、唤醒字段位置与 Chain Guard**：`ChannelTypeAgentGroup`（`12`）成员的 `actor_kind` 创建后不可变（`409 actor_kind_immutable`）；选择性唤醒在 `POST /message/send` 中放在 `agent_routing.wake_uids`，而在 `POST /message/event` 的 `stream.finish` 中放在**顶层** `wake_uids`；触发 Chain Guard 返回 `reason_code = 31` 时等待人类发言重置；派生 Thread ID 格式为 `t1/<parent_type>/<root_message_id>/<base64url(parent_id)>`。

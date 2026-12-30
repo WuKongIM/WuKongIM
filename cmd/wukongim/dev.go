@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,22 +22,57 @@ const devDefaultHashSlotCount = 256
 // devReadinessBanner describes the ready endpoints of a `wukongim dev`
 // 256-hash-slot single-node cluster sandbox.
 type devReadinessBanner struct {
-	Status        string `json:"status"`
-	Topology      string `json:"topology"`
-	HashSlotCount int    `json:"hash_slot_count"`
-	NodeID        uint64 `json:"node_id"`
-	DataDir       string `json:"data_dir"`
-	Ephemeral     bool   `json:"ephemeral"`
-	APIURL        string `json:"api_url"`
-	ReadyzURL     string `json:"readyz_url"`
-	WSURL         string `json:"ws_url"`
-	TCPAddr       string `json:"tcp_addr"`
+	// Status is "ready" once all cluster slots and public listeners are serving.
+	Status string `json:"status"`
+	// Topology is always "single-node cluster" to reflect real Raft cluster execution.
+	Topology string `json:"topology"`
+	// HashSlotCount reports the logical hash-slot ring size (always 256).
+	HashSlotCount int `json:"hash_slot_count"`
+	// NodeID reports the single-node cluster voter ID (always 1).
+	NodeID uint64 `json:"node_id"`
+	// DataDir is the absolute Pebble and Raft data directory for this run.
+	DataDir string `json:"data_dir"`
+	// Ephemeral is true when DataDir is owned by the sandbox and deleted on clean exit.
+	Ephemeral bool `json:"ephemeral"`
+	// APIURL is the connectable HTTP base URL for trusted-backend calls.
+	APIURL string `json:"api_url"`
+	// ReadyzURL is the connectable readiness probe URL (`GET /readyz`).
+	ReadyzURL string `json:"readyz_url"`
+	// WSURL is the connectable WebSocket WKProto/JSON-RPC Gateway URL.
+	WSURL string `json:"ws_url"`
+	// TCPAddr is the connectable `host:port` for the WKProto TCP Gateway.
+	TCPAddr string `json:"tcp_addr"`
 }
 
+// devPorts bundles the four distinct TCP listener ports owned by one `wukongim dev` sandbox.
+type devPorts struct {
+	api     int
+	tcp     int
+	ws      int
+	cluster int
+}
+
+// devWorkspace holds the isolated filesystem layout for one `wukongim dev` process.
+type devWorkspace struct {
+	// dataDir is passed as `node.data_dir` and remains empty before first startup.
+	dataDir string
+	// logDir lives outside dataDir so `dataformat.Check` sees an empty root on first boot.
+	logDir string
+	// configPath points to the generated sandbox `wukongim.dev.toml` outside dataDir.
+	configPath string
+	// cleanupDir is removed on clean shutdown (either the ephemeral root or runtime temp dir).
+	cleanupDir string
+	// ephemeral indicates whether dataDir itself is temporary and deleted on clean exit.
+	ephemeral bool
+}
+
+// runDevCommand starts an isolated 256-hash-slot single-node cluster sandbox,
+// emits a text or JSON readiness banner, blocks until ctx is cancelled, and
+// removes ephemeral state only after a clean `application.Stop`.
 func runDevCommand(ctx context.Context, args []string, streams commandIO, newApp appFactory) error {
 	fs := flag.NewFlagSet("wukongim dev", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	host := fs.String("host", "127.0.0.1", "bind host for API and client Gateway listeners")
+	hostFlag := fs.String("host", "127.0.0.1", "bind host for API and client Gateway listeners")
 	apiPort := fs.Int("api-port", 5001, "listen port for the WuKongIM HTTP API (trusted backend only)")
 	tcpPort := fs.Int("tcp-port", 5100, "listen port for the WKProto TCP Gateway")
 	wsPort := fs.Int("ws-port", 5200, "listen port for the WebSocket WKProto/JSON-RPC Gateway")
@@ -50,15 +86,21 @@ func runDevCommand(ctx context.Context, args []string, streams commandIO, newApp
 		return newCommandError(exitUsage, fmt.Errorf("dev: unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 
-	bindHost := strings.TrimSpace(*host)
-	if bindHost == "" {
-		return newCommandError(exitUsage, fmt.Errorf("dev: --host must not be empty"))
+	bindHost, err := normalizeDevHost(*hostFlag)
+	if err != nil {
+		return newCommandError(exitUsage, err)
 	}
 	outputMode := strings.ToLower(strings.TrimSpace(*output))
 	if outputMode != "text" && outputMode != "json" {
 		return newCommandError(exitUsage, fmt.Errorf("dev: --output must be text or json"))
 	}
-	if err := validateDevPorts(*apiPort, *tcpPort, *wsPort, *clusterPort); err != nil {
+	ports := devPorts{
+		api:     *apiPort,
+		tcp:     *tcpPort,
+		ws:      *wsPort,
+		cluster: *clusterPort,
+	}
+	if err := validateDevPorts(ports); err != nil {
 		return newCommandError(exitUsage, err)
 	}
 
@@ -72,7 +114,7 @@ func runDevCommand(ctx context.Context, args []string, streams commandIO, newApp
 		}
 	}
 
-	devTOML := renderDevClusterTOML(bindHost, ws.dataDir, ws.logDir, *apiPort, *tcpPort, *wsPort, *clusterPort)
+	devTOML := renderDevClusterTOML(bindHost, ws, ports)
 	if err := os.WriteFile(ws.configPath, []byte(devTOML), 0o600); err != nil {
 		cleanupWorkspace()
 		return newCommandError(exitConfig, fmt.Errorf("dev: write sandbox config: %w", err))
@@ -94,9 +136,9 @@ func runDevCommand(ctx context.Context, args []string, streams commandIO, newApp
 	}
 
 	connectHost := connectableDevHost(bindHost)
-	apiAddr := net.JoinHostPort(connectHost, strconv.Itoa(*apiPort))
-	wsAddr := net.JoinHostPort(connectHost, strconv.Itoa(*wsPort))
-	tcpAddr := net.JoinHostPort(connectHost, strconv.Itoa(*tcpPort))
+	apiAddr := net.JoinHostPort(connectHost, strconv.Itoa(ports.api))
+	wsAddr := net.JoinHostPort(connectHost, strconv.Itoa(ports.ws))
+	tcpAddr := net.JoinHostPort(connectHost, strconv.Itoa(ports.tcp))
 	banner := devReadinessBanner{
 		Status:        "ready",
 		Topology:      "single-node cluster",
@@ -111,8 +153,11 @@ func runDevCommand(ctx context.Context, args []string, streams commandIO, newApp
 	}
 	if err := writeDevReadinessBanner(streams.stdout, outputMode, banner); err != nil {
 		stopCtx, cancel := context.WithTimeout(context.Background(), stopTimeout(cfg))
-		_ = application.Stop(stopCtx)
+		stopErr := application.Stop(stopCtx)
 		cancel()
+		if stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
 		cleanupWorkspace()
 		return err
 	}
@@ -128,15 +173,26 @@ func runDevCommand(ctx context.Context, args []string, streams commandIO, newApp
 	return nil
 }
 
-func validateDevPorts(apiPort, tcpPort, wsPort, clusterPort int) error {
+func normalizeDevHost(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	}
+	if trimmed == "" || strings.ContainsAny(trimmed, "[]") {
+		return "", fmt.Errorf("dev: --host must be a valid host or IP literal")
+	}
+	return trimmed, nil
+}
+
+func validateDevPorts(ports devPorts) error {
 	named := []struct {
 		flag string
 		port int
 	}{
-		{flag: "--api-port", port: apiPort},
-		{flag: "--tcp-port", port: tcpPort},
-		{flag: "--ws-port", port: wsPort},
-		{flag: "--cluster-port", port: clusterPort},
+		{flag: "--api-port", port: ports.api},
+		{flag: "--tcp-port", port: ports.tcp},
+		{flag: "--ws-port", port: ports.ws},
+		{flag: "--cluster-port", port: ports.cluster},
 	}
 	seen := make(map[int]string, len(named))
 	for _, item := range named {
@@ -151,14 +207,8 @@ func validateDevPorts(apiPort, tcpPort, wsPort, clusterPort int) error {
 	return nil
 }
 
-type devWorkspace struct {
-	dataDir    string
-	logDir     string
-	configPath string
-	cleanupDir string
-	ephemeral  bool
-}
-
+// prepareDevWorkspace allocates an isolated directory layout where `wukongim.dev.toml`
+// and `logs` never pollute `dataDir` before `dataformat.Check` inspects it.
 func prepareDevWorkspace(raw string) (devWorkspace, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -194,70 +244,44 @@ func prepareDevWorkspace(raw string) (devWorkspace, error) {
 	}, nil
 }
 
-// devProtectedEnvKeys lists structural config keys owned by `wukongim dev` flags
-// and single-node 256-slot sandbox topology so ambient shell variables never
-// hijack listener ports, data_dir cleanup, or cluster membership.
-var devProtectedEnvKeys = map[string]struct{}{
-	"WK_NODE_ID":                    {},
-	"WK_NODE_DATA_DIR":              {},
-	"WK_LOG_DIR":                    {},
-	"WK_CLUSTER_LISTEN_ADDR":        {},
-	"WK_CLUSTER_NODES":              {},
-	"WK_CLUSTER_SEED":               {},
-	"WK_CLUSTER_INITIAL_SLOT_COUNT": {},
-	"WK_CLUSTER_HASH_SLOT_COUNT":    {},
-	"WK_CLUSTER_SLOT_REPLICA_N":     {},
-	"WK_CLUSTER_CHANNEL_REPLICA_N":  {},
-	"WK_API_LISTEN_ADDR":            {},
-	"WK_GATEWAY_LISTENERS":          {},
-}
-
-// loadDevConfig loads the generated sandbox TOML while ignoring downstream
-// application `WK_*` variables (such as `WK_API_URL` or `WK_AGENT_TOKEN`) and
-// structural overrides, while still honoring valid feature `WK_*` settings
-// (such as `WK_LOG_LEVEL` or `WK_WEBHOOK_*`).
+// loadDevConfig loads the generated single-node cluster TOML with an empty
+// environment slice so ambient `WK_*` variables never hijack sandbox topology,
+// route discovery, or startup validation.
 func loadDevConfig(devConfigPath string) (app.Config, error) {
-	known := make(map[string]struct{}, len(productconfig.SchemaFields()))
-	for _, field := range productconfig.SchemaFields() {
-		if field.EnvKey != "" {
-			known[field.EnvKey] = struct{}{}
-		}
-	}
-	rawEnv := os.Environ()
-	filtered := make([]string, 0, len(rawEnv))
-	for _, entry := range rawEnv {
-		key, _, ok := strings.Cut(entry, "=")
-		if !ok || !strings.HasPrefix(key, "WK_") {
-			continue
-		}
-		if _, protected := devProtectedEnvKeys[key]; protected {
-			continue
-		}
-		if _, valid := known[key]; !valid {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
 	return productconfig.Load(productconfig.Options{
 		Args:    []string{"-config", devConfigPath},
-		Environ: filtered,
+		Environ: []string{},
 	})
+}
+
+func isIPv6Literal(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.To4() == nil
 }
 
 func connectableDevHost(bindHost string) string {
 	switch bindHost {
-	case "0.0.0.0", "::", "[::]":
+	case "0.0.0.0":
 		return "127.0.0.1"
+	case "::":
+		return "::1"
 	default:
 		return bindHost
 	}
 }
 
-func renderDevClusterTOML(host, dataDir, logDir string, apiPort, tcpPort, wsPort, clusterPort int) string {
-	apiListen := net.JoinHostPort(host, strconv.Itoa(apiPort))
-	tcpListen := net.JoinHostPort(host, strconv.Itoa(tcpPort))
-	wsListen := net.JoinHostPort(host, strconv.Itoa(wsPort))
-	clusterListen := net.JoinHostPort("127.0.0.1", strconv.Itoa(clusterPort))
+func clusterLoopbackHost(bindHost string) string {
+	if isIPv6Literal(bindHost) {
+		return "::1"
+	}
+	return "127.0.0.1"
+}
+
+func renderDevClusterTOML(bindHost string, ws devWorkspace, ports devPorts) string {
+	apiListen := net.JoinHostPort(bindHost, strconv.Itoa(ports.api))
+	tcpListen := net.JoinHostPort(bindHost, strconv.Itoa(ports.tcp))
+	wsListen := net.JoinHostPort(bindHost, strconv.Itoa(ports.ws))
+	clusterListen := net.JoinHostPort(clusterLoopbackHost(bindHost), strconv.Itoa(ports.cluster))
 
 	return fmt.Sprintf(`[node]
 id = 1
@@ -297,8 +321,8 @@ protocol = "wsmux"
 [plugin]
 enable = false
 `,
-		strconv.Quote(dataDir),
-		strconv.Quote(logDir),
+		strconv.Quote(ws.dataDir),
+		strconv.Quote(ws.logDir),
 		strconv.Quote(clusterListen),
 		devDefaultHashSlotCount,
 		strconv.Quote(apiListen),

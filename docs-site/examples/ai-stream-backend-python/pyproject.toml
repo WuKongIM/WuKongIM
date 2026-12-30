@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wukongim-ai-backend"
+version = "0.1.0"
+description = "Zero-dependency Python trusted-backend client and AI text-stream bridge for WuKongIM v3."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["wukongim_ai_backend*"]
+
+[tool.setuptools.package-data]
+wukongim_ai_backend = ["AGENTS.md"]

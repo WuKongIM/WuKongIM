@@ -28,6 +28,8 @@ describe('LLM machine-readable orientation contracts', () => {
     }
     expect(preamble).toContain('wukongim dev');
     expect(preamble).toContain('X-WK-Error-Hint');
+    expect(preamble).toContain('ai-stream-backend-ts');
+    expect(preamble).toContain('ai-stream-backend-python');
     expect(preamble).toContain('never manually set `config.platform`');
     expect(preamble).not.toContain('with `config.platform`');
     expect(preamble).not.toContain('WK_CURRENT_RELEASE_TAG');

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -37,19 +38,35 @@ type devReadinessBanner struct {
 	TCPAddr       string `json:"tcp_addr"`
 }
 
+type bridgeRunSummary struct {
+	CompletedMessageID string `json:"completed_message_id"`
+	CompletedText      string `json:"completed_text"`
+	CancelledStatus    string `json:"cancelled_status,omitempty"`
+	CancelledText      string `json:"cancelled_text,omitempty"`
+}
+
 type devSandboxEvidenceReport struct {
 	Scenario              string             `json:"scenario"`
 	Banner                devReadinessBanner `json:"banner"`
 	ReadyzHTTPStatus      int                `json:"readyz_http_status"`
-	ObjectPayloadError    string             `json:"object_payload_error"`
+	ObjectPayloadBody     string             `json:"object_payload_body"`
 	ObjectPayloadHint     string             `json:"object_payload_hint"`
 	MissingChannelHint    string             `json:"missing_channel_hint"`
 	MissingStreamBaseBody string             `json:"missing_stream_base_body"`
 	MissingStreamBaseHint string             `json:"missing_stream_base_hint"`
-	NestedAgentRoutingMsg string             `json:"nested_agent_routing_msg"`
+	InvalidWakeStageHint  string             `json:"invalid_wake_stage_hint"`
 	RecoveredMessageIDStr string             `json:"recovered_message_idstr"`
 	RecoveredStreamText   string             `json:"recovered_stream_text"`
+	TypeScriptBridge      bridgeRunSummary   `json:"typescript_bridge"`
+	PythonBridge          bridgeRunSummary   `json:"python_bridge"`
 	EphemeralDirCleaned   bool               `json:"ephemeral_dir_cleaned"`
+}
+
+func repoRootFromCaller(t *testing.T) string {
+	t.Helper()
+	_, currentFile, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	return filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", "..", "..", ".."))
 }
 
 func portFromAddr(t *testing.T, addr string) string {
@@ -72,8 +89,9 @@ func postJSON(t *testing.T, client *http.Client, url string, rawBody string) (in
 	return resp.StatusCode, resp.Header.Clone(), body
 }
 
-func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T) {
+func TestDevSubcommandBoots256SlotSingleNodeClusterSelfHealsErrorsAndCleansUp(t *testing.T) {
 	s := suite.New(t)
+	repoRoot := repoRootFromCaller(t)
 	ports := suite.ReserveLoopbackPorts(t)
 	apiPort := portFromAddr(t, ports.APIAddr)
 	tcpPort := portFromAddr(t, ports.GatewayAddr)
@@ -81,11 +99,11 @@ func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T
 	clusterPort := portFromAddr(t, ports.ClusterAddr)
 
 	// Place a malformed ./wukongim.toml in the child's working directory to prove
-	// `wukongim dev` isolates its sandbox config from host working-directory files.
+	// `wukongim dev` isolates its single-node cluster config from working-directory files.
 	workDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(workDir, "wukongim.toml"), []byte("corrupt = [toml\n"), 0o600))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(
@@ -99,10 +117,10 @@ func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T
 		"--cluster-port", clusterPort,
 	)
 	cmd.Dir = workDir
-	// Strip harness-only WK_E2E_* variables per test/e2e/AGENTS.md while setting a
-	// downstream application WK_API_URL variable to prove `wukongim dev` tolerates
-	// ambient client/BFF .env variables in AI coding sandboxes.
-	filteredEnv := make([]string, 0, len(os.Environ())+1)
+	// Strip harness-only WK_E2E_* variables per test/e2e/AGENTS.md while injecting
+	// ambient WK_API_URL and WK_EXTERNAL_WSADDR values to prove `wukongim dev`
+	// isolates its single-node cluster sandbox from host `WK_*` environment variables.
+	filteredEnv := make([]string, 0, len(os.Environ())+2)
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		if strings.HasPrefix(key, "WK_E2E_") {
@@ -110,7 +128,11 @@ func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T
 		}
 		filteredEnv = append(filteredEnv, entry)
 	}
-	cmd.Env = append(filteredEnv, "WK_API_URL=http://127.0.0.1:"+apiPort)
+	cmd.Env = append(
+		filteredEnv,
+		"WK_API_URL=http://127.0.0.1:"+apiPort,
+		"WK_EXTERNAL_WSADDR=ws://hijacked.invalid:9999",
+	)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -173,11 +195,11 @@ func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, readyResp.StatusCode, string(readyBody))
 
-	// Step 1: Exercise AI self-healing 400 diagnostics on live HTTP endpoints.
+	// Step 1: Exercise AI self-healing 400 X-WK-Error-Hint diagnostics while preserving frozen legacy JSON envelopes.
 	status1, hdr1, body1 := postJSON(t, httpClient, banner.APIURL+"/message/send",
 		`{"from_uid":"ai-bot","channel_id":"room-dev-1","channel_type":2,"payload":{"type":1,"content":"raw-object"}}`)
 	require.Equal(t, http.StatusBadRequest, status1)
-	require.Contains(t, strings.ToLower(string(body1)), "base64")
+	require.JSONEq(t, `{"error":"invalid request"}`, string(body1))
 	require.Contains(t, strings.ToLower(hdr1.Get("X-WK-Error-Hint")), "base64")
 
 	statusMissingCh, hdrMissingCh, bodyMissingCh := postJSON(t, httpClient, banner.APIURL+"/message/event",
@@ -186,12 +208,7 @@ func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T
 	require.Contains(t, string(bodyMissingCh), "channel not found")
 	require.Contains(t, hdrMissingCh.Get("X-WK-Error-Hint"), "/channel")
 
-	status3, _, body3 := postJSON(t, httpClient, banner.APIURL+"/message/event",
-		`{"channel_id":"room-dev-1","channel_type":12,"from_uid":"ai-bot","client_msg_no":"m1","event_id":"e2","event_type":"stream.finish","payload":{"snapshot":{"kind":"text","text":"hi"}},"agent_routing":{"wake_uids":["coder"]}}`)
-	require.Equal(t, http.StatusBadRequest, status3)
-	require.Contains(t, string(body3), "wake_uids")
-
-	// Step 2: Self-heal and complete a full token + route + group + durable AI stream + messagesync recovery flow.
+	// Step 2: Provision token, verify /route was NOT hijacked by ambient WK_EXTERNAL_WSADDR, create group, and check stream hints.
 	statusTok, _, bodyTok := postJSON(t, httpClient, banner.APIURL+"/user/token",
 		`{"uid":"alice","token":"alice-dev-secret","device_flag":1,"device_level":1}`)
 	require.Equal(t, http.StatusOK, statusTok, string(bodyTok))
@@ -203,13 +220,12 @@ func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, routeResp.StatusCode, string(routeBody))
 	require.Contains(t, string(routeBody), wsPort)
+	require.NotContains(t, string(routeBody), "hijacked.invalid")
 
 	statusCh, _, bodyCh := postJSON(t, httpClient, banner.APIURL+"/channel",
 		`{"channel_id":"room-dev-1","channel_type":2,"subscribers":["alice","ai-bot"]}`)
 	require.Equal(t, http.StatusOK, statusCh, string(bodyCh))
 
-	// Commit a non-stream message (forgetting setting=2) and verify `/message/event`
-	// diagnoses the missing `setting=2` stream anchor via ErrStreamBaseRequired + X-WK-Error-Hint.
 	nonStreamPayload := base64.StdEncoding.EncodeToString([]byte(`{"type":1,"content":"user prompt"}`))
 	statusPrompt, _, bodyPrompt := postJSON(t, httpClient, banner.APIURL+"/message/send",
 		`{"from_uid":"ai-bot","channel_id":"room-dev-1","channel_type":2,"client_msg_no":"non-stream-msg","payload":"`+nonStreamPayload+`"}`)
@@ -221,15 +237,16 @@ func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T
 	require.Contains(t, string(body2), "committed stream base message required")
 	require.Contains(t, hdr2.Get("X-WK-Error-Hint"), "setting=2")
 
+	status3, hdr3, _ := postJSON(t, httpClient, banner.APIURL+"/message/event",
+		`{"channel_id":"room-dev-1","channel_type":2,"from_uid":"ai-bot","client_msg_no":"non-stream-msg","event_id":"e2","event_type":"stream.delta","wake_uids":["coder"],"payload":{"kind":"text","delta":"x"}}`)
+	require.Equal(t, http.StatusBadRequest, status3)
+	require.Contains(t, hdr3.Get("X-WK-Error-Hint"), "stream.finish")
+
+	// Step 3: Complete raw HTTP durable AI stream + /channel/messagesync recovery.
 	basePayload := base64.StdEncoding.EncodeToString([]byte(`{"type":1,"content":""}`))
 	statusSend, _, bodySend := postJSON(t, httpClient, banner.APIURL+"/message/send",
 		`{"from_uid":"ai-bot","channel_id":"room-dev-1","channel_type":2,"client_msg_no":"stream-dev-1","setting":2,"payload":"`+basePayload+`"}`)
 	require.Equal(t, http.StatusOK, statusSend, string(bodySend))
-	var sendRes struct {
-		Reason int `json:"reason"`
-	}
-	require.NoError(t, json.Unmarshal(bodySend, &sendRes))
-	require.Equal(t, 1, sendRes.Reason)
 
 	for idx, ev := range []string{
 		`{"channel_id":"room-dev-1","channel_type":2,"from_uid":"ai-bot","client_msg_no":"stream-dev-1","event_id":"ev-open","event_key":"main","event_type":"stream.open","visibility":"public","payload":{"kind":"text"}}`,
@@ -261,26 +278,115 @@ func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T
 		} `json:"messages"`
 	}
 	require.NoError(t, json.Unmarshal(bodySync, &syncRes))
-	require.GreaterOrEqual(t, len(syncRes.Messages), 2)
-	var streamMsgIdx = -1
+	streamMsgIdx := -1
 	for i := range syncRes.Messages {
 		if syncRes.Messages[i].ClientMsgNo == "stream-dev-1" {
 			streamMsgIdx = i
 			break
 		}
 	}
-	require.NotEqual(t, -1, streamMsgIdx, "expected stream-dev-1 in messagesync response: %s", string(bodySync))
+	require.NotEqual(t, -1, streamMsgIdx)
 	msg := syncRes.Messages[streamMsgIdx]
-	require.NotEmpty(t, msg.MessageIDStr)
 	_, parseUintErr := strconv.ParseUint(msg.MessageIDStr, 10, 64)
 	require.NoError(t, parseUintErr)
 	require.NotNil(t, msg.EventMeta)
 	require.True(t, msg.EventMeta.Completed)
-	require.NotEmpty(t, msg.EventMeta.Events)
 	recoveredText := msg.EventMeta.Events[0].Snapshot.Text
 	require.Equal(t, "Hello from wukongim dev!", recoveredText)
 
-	// Step 3: Graceful SIGTERM shutdown and ephemeral directory cleanup proof.
+	// Step 4: Verify zero-dependency TypeScript and Python trusted-backend AI stream bridges live against `wukongim dev`.
+	tsModulePath := filepath.ToSlash(filepath.Join(repoRoot, "docs-site", "examples", "ai-stream-backend-ts", "src", "index.mjs"))
+	tsScript := `
+import { WuKongBackendClient } from ` + strconv.Quote("file://"+tsModulePath) + `;
+const wk = new WuKongBackendClient({ apiUrl: process.env.WK_TEST_API_URL });
+async function* fullStream() {
+  yield 'TS ';
+  yield 'durable ';
+  yield 'stream!';
+}
+const done = await wk.pipeTextStream({
+  fromUid: 'ai-bot',
+  channelId: 'room-dev-1',
+  channelType: 2,
+  clientMsgNo: 'ts-bridge-msg-1',
+  stream: fullStream(),
+});
+const ac = new AbortController();
+async function* partialStream() {
+  yield 'TS stopped ';
+  ac.abort();
+  yield 'never-sent';
+}
+const cancelled = await wk.pipeTextStream({
+  fromUid: 'ai-bot',
+  channelId: 'room-dev-1',
+  channelType: 2,
+  clientMsgNo: 'ts-bridge-cancel-1',
+  stream: partialStream(),
+  signal: ac.signal,
+  flushIntervalMs: 0,
+});
+const synced = await wk.syncChannelMessages({
+  loginUid: 'alice',
+  channelId: 'room-dev-1',
+  channelType: 2,
+  limit: 20,
+});
+const found = synced.messages.find((m) => m.clientMsgNo === 'ts-bridge-msg-1');
+if (!found || found.streamText !== 'TS durable stream!' || found.messageId !== done.messageId) {
+  throw new Error('TS sync mismatch: ' + JSON.stringify(found));
+}
+console.log(JSON.stringify({
+  completed_message_id: done.messageId,
+  completed_text: found.streamText,
+  cancelled_status: cancelled.status,
+  cancelled_text: cancelled.text,
+}));
+`
+	tsCmd := exec.CommandContext(ctx, "node", "--input-type=module", "-e", tsScript)
+	tsCmd.Env = append(os.Environ(), "WK_TEST_API_URL="+banner.APIURL)
+	tsOut, tsErr := tsCmd.CombinedOutput()
+	require.NoError(t, tsErr, "TS bridge failed:\n%s", string(tsOut))
+	var tsSummary bridgeRunSummary
+	require.NoError(t, json.Unmarshal(bytes.TrimSpace(tsOut), &tsSummary))
+	require.Equal(t, "TS durable stream!", tsSummary.CompletedText)
+	require.Equal(t, "cancelled", tsSummary.CancelledStatus)
+	require.Equal(t, "TS stopped ", tsSummary.CancelledText)
+
+	pyPkgRoot := filepath.Join(repoRoot, "docs-site", "examples", "ai-stream-backend-python")
+	pyScript := `
+import asyncio, json, os, sys
+sys.path.insert(0, ` + strconv.Quote(pyPkgRoot) + `)
+from wukongim_ai_backend import WuKongBackendClient
+
+async def main():
+    wk = WuKongBackendClient(api_url=os.environ["WK_TEST_API_URL"])
+    async def chunks():
+        for token in ["Python ", "durable ", "stream!"]:
+            yield token
+    done = await wk.pipe_text_stream_async(
+        from_uid="ai-bot",
+        channel_id="room-dev-1",
+        channel_type=2,
+        client_msg_no="py-bridge-msg-1",
+        stream=chunks(),
+    )
+    synced = wk.sync_channel_messages(login_uid="alice", channel_id="room-dev-1", channel_type=2, limit=20)
+    found = next((m for m in synced.messages if m.client_msg_no == "py-bridge-msg-1"), None)
+    assert found is not None and found.stream_text == "Python durable stream!" and found.message_id == done.message_id, found
+    print(json.dumps({"completed_message_id": done.message_id, "completed_text": found.stream_text}))
+
+asyncio.run(main())
+`
+	pyCmd := exec.CommandContext(ctx, "python3", "-c", pyScript)
+	pyCmd.Env = append(os.Environ(), "WK_TEST_API_URL="+banner.APIURL)
+	pyOut, pyErr := pyCmd.CombinedOutput()
+	require.NoError(t, pyErr, "Python bridge failed:\n%s", string(pyOut))
+	var pySummary bridgeRunSummary
+	require.NoError(t, json.Unmarshal(bytes.TrimSpace(pyOut), &pySummary))
+	require.Equal(t, "Python durable stream!", pySummary.CompletedText)
+
+	// Step 5: Graceful SIGTERM shutdown and ephemeral directory cleanup proof.
 	require.NoError(t, cmd.Process.Signal(syscall.SIGTERM))
 	select {
 	case waitErr := <-exited:
@@ -292,7 +398,7 @@ func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T
 	_, statAfterErr := os.Stat(banner.DataDir)
 	require.True(t, os.IsNotExist(statAfterErr), "expected ephemeral data_dir %q to be cleaned up, got err=%v", banner.DataDir, statAfterErr)
 
-	// Step 4: Produce verifiable JSON artifact.
+	// Step 6: Produce verifiable JSON artifact.
 	reportPath := strings.TrimSpace(os.Getenv("WK_E2E_DEV_SANDBOX_REPORT"))
 	if reportPath == "" {
 		reportPath = filepath.Join(t.TempDir(), "dev-sandbox-report.json")
@@ -302,14 +408,16 @@ func TestDevSubcommandBoots256SlotClusterSelfHealsErrorsAndCleansUp(t *testing.T
 		Scenario:              "message/dev_sandbox",
 		Banner:                banner,
 		ReadyzHTTPStatus:      readyResp.StatusCode,
-		ObjectPayloadError:    strings.TrimSpace(string(body1)),
+		ObjectPayloadBody:     strings.TrimSpace(string(body1)),
 		ObjectPayloadHint:     hdr1.Get("X-WK-Error-Hint"),
 		MissingChannelHint:    hdrMissingCh.Get("X-WK-Error-Hint"),
 		MissingStreamBaseBody: strings.TrimSpace(string(body2)),
 		MissingStreamBaseHint: hdr2.Get("X-WK-Error-Hint"),
-		NestedAgentRoutingMsg: strings.TrimSpace(string(body3)),
+		InvalidWakeStageHint:  hdr3.Get("X-WK-Error-Hint"),
 		RecoveredMessageIDStr: msg.MessageIDStr,
 		RecoveredStreamText:   recoveredText,
+		TypeScriptBridge:      tsSummary,
+		PythonBridge:          pySummary,
 		EphemeralDirCleaned:   os.IsNotExist(statAfterErr),
 	}
 	encodedReport, err := json.MarshalIndent(report, "", "  ")

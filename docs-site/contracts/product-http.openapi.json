@@ -3084,6 +3084,19 @@
       },
       "CompatibilityBadRequest": {
         "description": "Input, validation, dependency, or downstream error",
+        "headers": {
+          "X-WK-Error-Hint": {
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional actionable remediation hint returned on validation or field-type errors.",
+            "x-i18n": {
+              "zh": {
+                "description": "参数校验或字段类型错误时返回的可选修复指引。"
+              }
+            }
+          }
+        },
         "content": {
           "application/json": {
             "schema": {
@@ -3164,6 +3177,19 @@
       },
       "SendBadRequest": {
         "description": "Invalid request or payload",
+        "headers": {
+          "X-WK-Error-Hint": {
+            "schema": {
+              "type": "string"
+            },
+            "description": "Actionable remediation hint returned on 400 validation or Base64 payload errors.",
+            "x-i18n": {
+              "zh": {
+                "description": "400 参数校验或 Base64 Payload 错误时返回的修复指引。"
+              }
+            }
+          }
+        },
         "content": {
           "application/json": {
             "schema": {

@@ -67,6 +67,7 @@ docker run -d --name wukongim-dev \
 
 | Integration Goal | Recommended Client / Tool | Key Boundary |
 | --- | --- | --- |
+| Trusted backend (Next.js, Hono, Express, FastAPI, LangGraph) bridging LLM streams, tokens, routes, sync & webhooks | **`WuKongBackendClient`** (`docs-site/examples/ai-stream-backend-ts` & `docs-site/examples/ai-stream-backend-python`) | Zero-dependency single-file BFF helper: `pipeTextStream` / `pipe_text_stream_async` handles Base64, 63-bit `message_id`, 40 ms delta micro-batching, `AbortSignal` cancel, `503` idempotent retries, `X-WK-Error-Hint`, and Webhook HMAC-SHA256. |
 | Lightweight web/mobile/backend messaging, AI streaming, live rooms, notifications, IoT | **WuKongEasySDK** (`easyjssdk`, Python, Rust, C#, C++, iOS, Android, Flutter) | Handles online bidirectional messaging, reconnect, and live `CustomEvent` streaming; your BFF supplies history recovery when needed. |
 | Full chat product with local DB, conversation list, unread badges, and offline sync | **WuKongIMSDK** (`wukongimjssdk`, Android, iOS, Flutter, HarmonyOS) | Register `syncMessagesCallback` and `syncConversationsCallback` routed through your trusted backend. |
 | External AI agents & multi-agent rooms (`ChannelTypeAgentGroup = 12`) | **`wkagentmcp`** (MCP stdio / Streamable HTTP) or zero-dep **`AgentWorker`** (Node.js / Python) | Selective Wakeup (`wake_uids`), derived Threads (`t1/<parent_type>/<root_message_id>/<base64url(parent_id)>`), and Chain Guard (`reason_code = 31`). |
@@ -96,7 +97,11 @@ docker run -d --name wukongim-dev \
 
 Use **one durable base message + serialized `POST /message/event` mutations** so
 AI responses survive page refreshes, mobile backgrounding, and multi-device
-handoffs:
+handoffs (in Node.js/TypeScript or Python backends, prefer
+`WuKongBackendClient.pipeTextStream` / `pipe_text_stream_async` from
+`docs-site/examples/ai-stream-backend-ts` or
+`docs-site/examples/ai-stream-backend-python` instead of hand-rolling raw HTTP
+glue):
 
 1. **Commit the stream anchor**: send the base reply via `POST /message/send`
    with `setting: 2` (`SettingStream`) — or `easyjssdk` with

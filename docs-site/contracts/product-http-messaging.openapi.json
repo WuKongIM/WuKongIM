@@ -378,6 +378,19 @@
             "description": "请求、Payload 或 Channel 标识无效。"
           }
         },
+        "headers": {
+          "X-WK-Error-Hint": {
+            "schema": {
+              "type": "string"
+            },
+            "description": "Actionable remediation hint returned on 400 validation or Base64 payload errors.",
+            "x-i18n": {
+              "zh": {
+                "description": "400 参数校验或 Base64 Payload 错误时返回的修复指引。"
+              }
+            }
+          }
+        },
         "content": {
           "application/json": {
             "schema": {

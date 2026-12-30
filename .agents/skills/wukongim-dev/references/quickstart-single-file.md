@@ -2,6 +2,8 @@
 
 ## 1. End-to-End Node.js 22+ Messaging + Durable AI Streaming Recipe
 
+> **Tip**: In real Node.js/TypeScript or Python backends, copy or import the zero-dependency `WuKongBackendClient` from `docs-site/examples/ai-stream-backend-ts/src/index.mjs` (`wk.pipeTextStream(...)`) or `docs-site/examples/ai-stream-backend-python/wukongim_ai_backend/client.py` (`await wk.pipe_text_stream_async(...)`) to get automatic 40 ms delta coalescing, `AbortSignal` `stream.cancel` handling, `503` idempotent retries, and Webhook HMAC-SHA256 verification out of the box.
+
 Prerequisites:
 1. A running WuKongIM v3 **single-node cluster** (`http://127.0.0.1:5001/readyz` returning `{"ready":true}`).
 2. `npm install easyjssdk` in a scratch or BFF project.

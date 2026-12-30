@@ -52,6 +52,9 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
         'wukongim dev',
         '--output json',
         'X-WK-Error-Hint',
+        'ai-stream-backend-ts',
+        'ai-stream-backend-python',
+        'pipeTextStream',
         '/llms.txt',
         '/contracts/product-http.openapi.json',
         'WK_NODE_ID=1',
@@ -91,6 +94,9 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       'docs-site/examples/agent-worker-ts/AGENTS.md',
       'docs-site/examples/agent-worker-python/AGENTS.md',
       'docs-site/examples/agent-worker-python/wukongim_agent_worker/AGENTS.md',
+      'docs-site/examples/ai-stream-backend-ts/AGENTS.md',
+      'docs-site/examples/ai-stream-backend-python/AGENTS.md',
+      'docs-site/examples/ai-stream-backend-python/wukongim_ai_backend/AGENTS.md',
     ];
 
     for (const file of starterAgentsFiles) {
@@ -121,5 +127,19 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
 
     const pyManifest = await repoText('docs-site/examples/agent-worker-python/pyproject.toml');
     expect(pyManifest).toContain('AGENTS.md');
+
+    const [aiPyRootAgents, aiPyPackageAgents] = await Promise.all([
+      repoText('docs-site/examples/ai-stream-backend-python/AGENTS.md'),
+      repoText('docs-site/examples/ai-stream-backend-python/wukongim_ai_backend/AGENTS.md'),
+    ]);
+    expect(aiPyPackageAgents).toBe(aiPyRootAgents);
+
+    const aiTsManifest = JSON.parse(
+      await repoText('docs-site/examples/ai-stream-backend-ts/package.json'),
+    ) as { files?: string[] };
+    expect(aiTsManifest.files).toContain('AGENTS.md');
+
+    const aiPyManifest = await repoText('docs-site/examples/ai-stream-backend-python/pyproject.toml');
+    expect(aiPyManifest).toContain('AGENTS.md');
   });
 });
