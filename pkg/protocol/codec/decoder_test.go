@@ -24,8 +24,8 @@ func TestDecoder_Bytes_InvalidLength(t *testing.T) {
 		t.Fatalf("expected negative size error, got %v", err)
 	}
 
-	if _, err := d.Bytes(math.MaxInt); err == nil {
-		t.Fatal("expected error for overflowing length, got nil")
+	if _, err := d.Bytes(math.MaxInt); err == nil || !strings.Contains(err.Error(), "Decoder couldn't read expect bytes") || strings.Contains(err.Error(), "-") {
+		t.Fatalf("expected non-overflowing bounds error, got %v", err)
 	}
 
 	b, err := d.Bytes(2)

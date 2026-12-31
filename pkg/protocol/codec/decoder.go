@@ -98,7 +98,7 @@ func (d *Decoder) Bytes(num int) ([]byte, error) {
 		return nil, fmt.Errorf("size is less than 0, size: %d", num)
 	}
 	if num > len(d.p)-d.offset {
-		return nil, fmt.Errorf("Decoder couldn't read expect bytes %d of %d", d.offset+num, len(d.p))
+		return nil, fmt.Errorf("Decoder couldn't read expect bytes %d of %d", uint64(d.offset)+uint64(num), len(d.p))
 	}
 	b := d.p[d.offset : d.offset+num]
 	d.offset += num
