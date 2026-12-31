@@ -94,7 +94,10 @@ func (d *Decoder) Uint16() (uint16, error) {
 
 // Bytes Bytes
 func (d *Decoder) Bytes(num int) ([]byte, error) {
-	if d.offset+num > len(d.p) {
+	if num < 0 {
+		return nil, fmt.Errorf("size is less than 0, size: %d", num)
+	}
+	if num > len(d.p)-d.offset {
 		return nil, fmt.Errorf("Decoder couldn't read expect bytes %d of %d", d.offset+num, len(d.p))
 	}
 	b := d.p[d.offset : d.offset+num]
