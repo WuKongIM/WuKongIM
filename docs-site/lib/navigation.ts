@@ -783,6 +783,20 @@ export const domains: DocumentationDomain[] = [
             'Build multi-agent rooms with AgentGroup (12) orthogonal attributes, selective wakeup, streaming handoff, threads, and anti-loop guards.',
           ),
           publishedPage(
+            'vercel-ai-sdk',
+            'Vercel AI SDK（Next.js）',
+            'Vercel AI SDK (Next.js)',
+            '用 WuKongIM v3 替代易断连的原生 SSE，为 Next.js App Router + streamText 提供刷新续传与中途停止生成。',
+            'Replace fragile raw SSE in Next.js App Router + Vercel AI SDK streamText with WuKongIM v3 durable streaming, reload recovery, and Stop Generating.',
+          ),
+          publishedPage(
+            'fastapi-langgraph',
+            'FastAPI + LangGraph',
+            'FastAPI + LangGraph',
+            '通过零依赖 Python 桥接将 LangGraph 与 OpenAI Agents 流式输出写入 WuKongIM v3，实现刷新恢复与中途取消。',
+            'Bridge LangGraph and OpenAI Agents SDK token streams from FastAPI into WuKongIM v3 durable channels with reload recovery and cancellation.',
+          ),
+          publishedPage(
             'mqtt',
             'MQTT 快速开始',
             'MQTT Quickstart',

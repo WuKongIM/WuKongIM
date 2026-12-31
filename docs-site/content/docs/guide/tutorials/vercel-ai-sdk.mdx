@@ -1,0 +1,488 @@
+---
+title: Vercel AI SDK（Next.js）持久化流式集成
+description: 用 WuKongIM v3 替代易断连的原生 SSE，让 Next.js App Router + Vercel AI SDK 的 streamText 具备刷新续传、多端同步与中途停止生成能力。
+---
+
+Next.js App Router 搭配 Vercel AI SDK 的 `streamText(...).toTextStreamResponse()` 可以快速演示流式输出，但原生 HTTP SSE 与浏览器单次请求强绑定：**用户刷新页面、切手机后台、弱网重连或换设备打开时，正在生成的回复会直接中断或丢失**。
+
+将 `result.textStream` 交给 WuKongIM v3 持久化流式通道（`SettingStream` `setting: 2` + 串行 `POST /message/event`）后，大模型生成与浏览器连接彻底解耦，且只需单个 WuKongIM Go 二进制（内置 Pebble 存储与 256 哈希槽，无需 Redis、Kafka 或 MySQL）。
+
+<Callout type="warn" title="严守受信后端边界与频道归属校验">
+  WuKongIM HTTP API（默认 `:5001`）没有终端用户鉴权中间件，严禁直接暴露给浏览器。所有 `/user/token`、`/route`、`/channel`、`/message/send`、`/message/event` 与 `/channel/messagesync` 请求必须保留在 Next.js 受信 Route Handler 或后端 BFF 内；生产环境中请从你自己的会话鉴权层提取登录 `uid`，并校验 `channelId` 归属于当前用户。
+</Callout>
+
+## 架构对比与数据流
+
+| 体验维度 | 原生 Next.js SSE（`toTextStreamResponse`） | Vercel AI SDK + WuKongIM v3 |
+| --- | --- | --- |
+| 生成中途刷新页面 | 连接中断，已生成片段或完整回复丢失 | 后端继续写入快照，重连走 `/channel/messagesync` 零丢失恢复并续接实时流 |
+| 多标签页 / 多端同步 | 仅发起请求的单个标签页可见 | 同一用户的 Web / App / PC 端实时同步打字机增量 |
+| 中途停止生成（Stop Generating） | 依赖前端断开 HTTP 连接，换标签页无法停止 | 调用 `POST /api/chat/stop` 触发 `AbortController`，落盘 `stream.cancel` → `stream.finish` 保留已生成文本 |
+| 历史记录与断线补偿 | 需另搭数据库 + 轮询或 Redis Pub/Sub | 单一通道持久排序，单次 `POST /channel/messagesync`（`event_summary_mode: "full"`）还原 |
+
+<div className="tutorial-diagram">
+
+```mermaid
+flowchart LR
+  ui["Next.js React UI<br/>easyjssdk WebSocket"] -->|"POST /api/chat/send (202)<br/>POST /api/chat/stop"| bff["Next.js Route Handlers<br/>受信后端 BFF"]
+  bff -->|"streamText()"| llm["LLM Provider<br/>result.textStream"]
+  llm -->|"WuKongBackendClient.pipeTextStream()"| wk["WuKongIM 256 槽单节点集群<br/>setting=2 + POST /message/event"]
+  wk -->|"WKIMEvent.CustomEvent<br/>stream.delta / finish / cancel"| ui
+  bff -.->|"POST /channel/messagesync<br/>event_summary_mode=full"| wk
+```
+
+</div>
+
+## 1. 拉起 256 槽单节点集群沙盒
+
+开发和本地集成测试无需编写 `wukongim.toml`，一条命令即可启动完整的 256 哈希槽**单节点集群**沙盒（退出时自动清理临时数据目录）：
+
+```bash
+wukongim dev --output json
+```
+
+确认就绪探针返回 HTTP `200`（`{"ready":true}`）：
+
+```bash
+curl --fail http://127.0.0.1:5001/readyz
+```
+
+如果本地使用 Docker 启动，请参考 [AI 编程接入指南](/zh/guide/integration/ai-agents#2-10-秒零配置文件拉起沙盒单节点集群) 中的精确版本标签命令。
+
+## 2. 安装依赖与引入零依赖桥接模块
+
+在 Next.js 项目中安装 Vercel AI SDK、模型 Provider 以及固定版本的 `easyjssdk`：
+
+```bash
+npm install ai @ai-sdk/openai easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION
+```
+
+服务端桥接直接使用仓库内置的零外部依赖模块 `docs-site/examples/ai-stream-backend-ts`（将 `src/index.mjs` 与 `src/index.d.mts` 复制到你的项目，例如 `src/lib/wukongim-ai-backend/`，或作为本地 workspace 包引入）。`WuKongBackendClient.pipeTextStream` 自动处理以下所有 v3 契约细节：
+
+- 提交带 `setting: 2`（`SettingStream`）的持久基础锚点消息并等待 `reason == 1`；
+- 将 `POST /message/send` 的 `payload` 自动 Base64 编码，并从原始 JSON 文本无损提取 63 位 `message_id`；
+- 以 40 ms / 512 字符微批串行发送 `POST /message/event`（`stream.open` → `stream.delta` → 带 `payload.snapshot` 的 `stream.finish`）；
+- 监听 `AbortSignal` 优雅落盘 `stream.cancel` → `stream.finish`，并在模型异常时落盘 `stream.error` → `stream.finish`；
+- 对瞬态 `503` 执行幂等退避重试，并在 HTTP `400` 时将 `X-WK-Error-Hint` 诊断头附加到 `WuKongHttpError.hint`。
+
+## 3. 编写 Next.js App Router 受信 BFF
+
+### 3.1 共享客户端与活跃任务注册表（`src/lib/wukongim.ts`）
+
+```ts
+import {
+  CHANNEL_TYPE_GROUP,
+  WuKongBackendClient,
+} from './wukongim-ai-backend/index.mjs';
+
+export const AI_CHANNEL_TYPE = CHANNEL_TYPE_GROUP;
+export const ASSISTANT_UID = 'ai-assistant';
+
+export const wk = new WuKongBackendClient({
+  apiUrl: process.env.WK_API_URL ?? 'http://127.0.0.1:5001',
+});
+
+export interface ActiveStreamRun {
+  uid: string;
+  channelId: string;
+  controller: AbortController;
+}
+
+// 防止 Next.js 开发热重载清空正在运行的中断句柄
+const globalRuns = globalThis as typeof globalThis & {
+  __wkActiveRuns?: Map<string, ActiveStreamRun>;
+};
+
+export const activeRuns =
+  globalRuns.__wkActiveRuns ?? (globalRuns.__wkActiveRuns = new Map());
+
+export function ownedChannelId(uid: string): string {
+  return `ai-chat-${uid}`;
+}
+```
+
+<Callout type="info" title="部署运行时提示（长驻 Node.js vs Serverless）">
+  上述内存 `activeRuns` 映射与后台流式任务适用于长驻 Node.js 进程（`next start`、Docker 容器、VPS 等，请确保 Route Handler 声明 `export const runtime = 'nodejs'`）。如果你部署在短生命周期的 Serverless Functions 上，请使用 Next.js `after()` 或将 `streamText` + `pipeTextStream` 下沉到独立 Node.js Worker，并通过共享控制面路由停止信号。
+</Callout>
+
+### 3.2 签发会话与 Gateway 路由（`src/app/api/session/route.ts`）
+
+```ts
+import { randomBytes } from 'node:crypto';
+import { NextResponse } from 'next/server';
+import { AI_CHANNEL_TYPE, ASSISTANT_UID, ownedChannelId, wk } from '@/lib/wukongim';
+
+export const runtime = 'nodejs';
+
+export async function POST(request: Request) {
+  // 生产环境应从 Cookie / Session / JWT 中提取已认证用户 uid
+  const { uid } = (await request.json()) as { uid?: string };
+  if (!uid || !/^[A-Za-z0-9._-]{1,64}$/.test(uid)) {
+    return NextResponse.json({ error: 'invalid uid' }, { status: 400 });
+  }
+
+  const channelId = ownedChannelId(uid);
+  const token = randomBytes(18).toString('hex');
+
+  await wk.provisionDeviceToken({ uid, token, deviceFlag: 1, deviceLevel: 1 });
+  await wk.ensureChannel({
+    channelId,
+    channelType: AI_CHANNEL_TYPE,
+    subscribers: [uid, ASSISTANT_UID],
+  });
+  const route = await wk.resolveRoute(uid);
+
+  return NextResponse.json({
+    uid,
+    token,
+    wsUrl: route.wsUrl,
+    channelId,
+    channelType: AI_CHANNEL_TYPE,
+    assistantUid: ASSISTANT_UID,
+  });
+}
+```
+
+### 3.3 发起持久化流式生成（`src/app/api/chat/send/route.ts`）
+
+用户提交问题后，BFF 先持久化用户提问消息，再把 Vercel AI SDK 的 `result.textStream` 直接传入 `wk.pipeTextStream(...)`，并立刻返回 HTTP `202`：
+
+```ts
+import { randomUUID } from 'node:crypto';
+import { NextResponse } from 'next/server';
+import { streamText } from 'ai';
+import { openai } from '@ai-sdk/openai';
+import {
+  AI_CHANNEL_TYPE,
+  ASSISTANT_UID,
+  activeRuns,
+  ownedChannelId,
+  wk,
+} from '@/lib/wukongim';
+
+export const runtime = 'nodejs';
+
+export async function POST(request: Request) {
+  const { uid, channelId, prompt } = (await request.json()) as {
+    uid?: string;
+    channelId?: string;
+    prompt?: string;
+  };
+  if (!uid || !channelId || !prompt?.trim()) {
+    return NextResponse.json({ error: 'uid, channelId, and prompt are required' }, { status: 400 });
+  }
+  if (channelId !== ownedChannelId(uid)) {
+    return NextResponse.json({ error: 'channelId does not belong to uid' }, { status: 403 });
+  }
+
+  // 1. 持久化用户提问
+  await wk.sendMessage({
+    fromUid: uid,
+    channelId,
+    channelType: AI_CHANNEL_TYPE,
+    clientMsgNo: `prompt-${randomUUID()}`,
+    payload: { type: 1, content: prompt.trim() },
+  });
+
+  // 2. 启动后台流式桥接：即使浏览器立刻刷新，生成仍持续写入 WuKongIM
+  const clientMsgNo = `reply-${randomUUID()}`;
+  const controller = new AbortController();
+  activeRuns.set(clientMsgNo, { uid, channelId, controller });
+
+  void (async () => {
+    try {
+      const result = streamText({
+        model: openai('gpt-4o-mini'),
+        prompt: prompt.trim(),
+        abortSignal: controller.signal,
+      });
+
+      await wk.pipeTextStream({
+        fromUid: ASSISTANT_UID,
+        channelId,
+        channelType: AI_CHANNEL_TYPE,
+        clientMsgNo,
+        stream: result.textStream,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      console.error('[ai-stream] pipeTextStream failed:', err);
+    } finally {
+      activeRuns.delete(clientMsgNo);
+    }
+  })();
+
+  return NextResponse.json(
+    { status: 'streaming', channelId, channelType: AI_CHANNEL_TYPE, clientMsgNo },
+    { status: 202 },
+  );
+}
+```
+
+### 3.4 中途停止生成（`src/app/api/chat/stop/route.ts`）与历史快照恢复（`src/app/api/chat/history/route.ts`）
+
+```ts
+// src/app/api/chat/stop/route.ts
+import { NextResponse } from 'next/server';
+import { activeRuns, ownedChannelId } from '@/lib/wukongim';
+
+export const runtime = 'nodejs';
+
+export async function POST(request: Request) {
+  const { uid, channelId, clientMsgNo } = (await request.json()) as {
+    uid?: string;
+    channelId?: string;
+    clientMsgNo?: string;
+  };
+  if (!uid || !channelId || !clientMsgNo) {
+    return NextResponse.json({ error: 'uid, channelId, and clientMsgNo are required' }, { status: 400 });
+  }
+  if (channelId !== ownedChannelId(uid)) {
+    return NextResponse.json({ error: 'channelId does not belong to uid' }, { status: 403 });
+  }
+
+  const run = activeRuns.get(clientMsgNo);
+  if (!run || run.uid !== uid || run.channelId !== channelId) {
+    return NextResponse.json({ stopped: false, clientMsgNo });
+  }
+  // 触发 AbortController：同时中止 streamText 与落盘 stream.cancel -> stream.finish
+  run.controller.abort();
+  return NextResponse.json({ stopped: true, clientMsgNo });
+}
+```
+
+```ts
+// src/app/api/chat/history/route.ts
+import { NextResponse } from 'next/server';
+import { AI_CHANNEL_TYPE, ownedChannelId, wk } from '@/lib/wukongim';
+
+export const runtime = 'nodejs';
+
+export async function POST(request: Request) {
+  const { uid, channelId, limit = 40 } = (await request.json()) as {
+    uid?: string;
+    channelId?: string;
+    limit?: number;
+  };
+  if (!uid || !channelId) {
+    return NextResponse.json({ error: 'uid and channelId are required' }, { status: 400 });
+  }
+  if (channelId !== ownedChannelId(uid)) {
+    return NextResponse.json({ error: 'channelId does not belong to uid' }, { status: 403 });
+  }
+
+  // includeEventMeta: true 底层向 POST /channel/messagesync 发送 event_summary_mode: "full"
+  const page = await wk.syncChannelMessages({
+    loginUid: uid,
+    channelId,
+    channelType: AI_CHANNEL_TYPE,
+    limit: Math.min(Math.max(limit, 1), 100),
+    pullMode: 1,
+    includeEventMeta: true,
+  });
+  return NextResponse.json(page);
+}
+```
+
+## 4. 在 React 前端接入 `easyjssdk`（打字机流 + 刷新恢复）
+
+前端通过 `easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION` 连接 Gateway，监听 `WKIMEvent.Message`（注意读取驼峰字段 `msg.fromUid`）与 `WKIMEvent.CustomEvent`。核心状态机可直接复用仓库 `docs-site/examples/ai-streaming-web-quickstart/src/client/stream-state.mjs`，它已内置 UTF-8 字节偏移去重、重连期间事件缓冲回放以及刷新后自动恢复 `activeClientMsgNo`（让 **Stop Generating** 按钮在刷新后依旧可用）：
+
+```tsx
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+import { WKIM, WKIMEvent } from 'easyjssdk';
+import {
+  applyCustomEvent,
+  applyHistoryRecovery,
+  createChatState,
+  getActiveStreamClientMsgNo,
+  getOrderedItems,
+  upsertMessageItem,
+} from '@/lib/stream-state.mjs';
+
+export function DurableAiChat({ uid }: { uid: string }) {
+  const [items, setItems] = useState<Array<{ key: string; role: string; text: string; status: string }>>([]);
+  const [activeClientMsgNo, setActiveClientMsgNo] = useState<string | null>(null);
+  const [prompt, setPrompt] = useState('');
+  const sessionRef = useRef<{ uid: string; channelId: string; channelType: number } | null>(null);
+
+  useEffect(() => {
+    let disposed = false;
+    let im: ReturnType<typeof WKIM.init> | null = null;
+    let recovering = false;
+    let bufferedEvents: unknown[] = [];
+    let bufferedMessages: unknown[] = [];
+    let chatState: ReturnType<typeof createChatState> | null = null;
+
+    const syncUi = () => {
+      if (!chatState || disposed) return;
+      setItems(getOrderedItems(chatState));
+      setActiveClientMsgNo(getActiveStreamClientMsgNo(chatState));
+    };
+
+    const recoverHistory = async () => {
+      const session = sessionRef.current;
+      if (!session || !chatState) return;
+      recovering = true;
+      bufferedEvents = [];
+      bufferedMessages = [];
+      try {
+        const res = await fetch('/api/chat/history', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uid: session.uid, channelId: session.channelId, limit: 40 }),
+        });
+        const history = await res.json();
+        applyHistoryRecovery(chatState, history.messages, bufferedEvents, bufferedMessages);
+        syncUi();
+      } finally {
+        recovering = false;
+        bufferedEvents = [];
+        bufferedMessages = [];
+      }
+    };
+
+    const onMessage = (msg: {
+      channelId?: string;
+      channelType?: number;
+      clientMsgNo?: string;
+      messageId?: string | bigint;
+      messageSeq?: number;
+      fromUid?: string;
+      payload?: unknown;
+    }) => {
+      const normalized = {
+        channelId: msg.channelId,
+        channelType: msg.channelType,
+        clientMsgNo: msg.clientMsgNo,
+        messageId: msg.messageId ? String(msg.messageId) : '',
+        messageSeq: msg.messageSeq,
+        fromUid: msg.fromUid ?? '',
+        payload: msg.payload,
+      };
+      if (recovering) {
+        bufferedMessages.push(normalized);
+        return;
+      }
+      upsertMessageItem(chatState, normalized);
+      syncUi();
+    };
+
+    const onCustomEvent = (event: unknown) => {
+      if (recovering) {
+        bufferedEvents.push(event);
+        return;
+      }
+      applyCustomEvent(chatState, event);
+      syncUi();
+    };
+
+    const onConnect = () => {
+      void recoverHistory();
+    };
+
+    void (async () => {
+      const res = await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid }),
+      });
+      const session = await res.json();
+      if (disposed) return;
+
+      sessionRef.current = session;
+      chatState = createChatState({
+        channelId: session.channelId,
+        channelType: session.channelType,
+        userUid: session.uid,
+        assistantUid: session.assistantUid,
+      });
+
+      im = WKIM.init(
+        session.wsUrl,
+        { uid: session.uid, token: session.token, deviceFlag: 1 },
+        { singleton: false },
+      );
+      im.on(WKIMEvent.Message, onMessage);
+      im.on(WKIMEvent.CustomEvent, onCustomEvent);
+      im.on(WKIMEvent.Connect, onConnect);
+      await im.connect();
+    })();
+
+    return () => {
+      disposed = true;
+      if (im) {
+        im.off(WKIMEvent.Message, onMessage);
+        im.off(WKIMEvent.CustomEvent, onCustomEvent);
+        im.off(WKIMEvent.Connect, onConnect);
+        im.destroy();
+      }
+    };
+  }, [uid]);
+
+  const sendPrompt = async () => {
+    const session = sessionRef.current;
+    if (!session || !prompt.trim() || activeClientMsgNo) return;
+    const res = await fetch('/api/chat/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: session.uid, channelId: session.channelId, prompt }),
+    });
+    const started = await res.json();
+    setPrompt('');
+    setActiveClientMsgNo(started.clientMsgNo);
+  };
+
+  const stopGeneration = async () => {
+    const session = sessionRef.current;
+    if (!session || !activeClientMsgNo) return;
+    await fetch('/api/chat/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        uid: session.uid,
+        channelId: session.channelId,
+        clientMsgNo: activeClientMsgNo,
+      }),
+    });
+  };
+
+  return (
+    <div>
+      {items.map((item) => (
+        <div key={item.key}>
+          <strong>{item.role === 'user' ? 'You' : `AI (${item.status})`}:</strong> {item.text}
+        </div>
+      ))}
+      <input value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+      <button onClick={sendPrompt} disabled={Boolean(activeClientMsgNo)}>Send</button>
+      <button onClick={stopGeneration} disabled={!activeClientMsgNo}>Stop</button>
+    </div>
+  );
+}
+```
+
+想要零配置、免 API Key 直接在浏览器里体验完整闭环（含自动端到端验证测试），运行仓库自带的全栈样板 `docs-site/examples/ai-streaming-web-quickstart` 即可。
+
+## 5. 升级到多 Agent 协作群（`ChannelTypeAgentGroup = 12`）
+
+当你的应用需要多个 Vercel AI SDK Agent 在同一房间与人类接力（例如 Planner → Coder → Reviewer），无需重写流式协议：直接使用 `docs-site/examples/agent-worker-ts/examples/vercel_ai_adapter.ts` 中的 `attachStreamingLLMAdapter`，把 `streamText(...).textStream` 接入 `AgentWorker`，即可获得：
+
+- **选择性唤醒**：仅在 `stream.finish` 提交后原子唤醒 `nextAgentUid`（避免未完成的半句文本触发下游 Agent）；
+- **按需上下文拉取**：被点名唤醒时自动通过 `/channel/messagesync` 读取完整房间或派生 Thread（`t1/12/...`）历史；
+- **防循环护栏**：触发 Chain Guard（`reason_code = 31`）时自动停止重试并等待人类发言重置。
+
+详见 [多 Agent 协作教程](/zh/guide/tutorials/agent-groups)。
+
+## 6. 验收清单与延伸阅读
+
+1. 启动 `wukongim dev --output json` 并验证 `/readyz` 返回 `{"ready":true}`；
+2. 发起提问后，在回复输出到一半时点击浏览器刷新，核对 `/api/chat/history` 立即还原已提交内容并无缝续接后续增量；
+3. 再次提问并在中途点击 **Stop**，确认模型调用立即中止、气泡状态变为 `cancelled`，且再次刷新后保留已生成的半段文本；
+4. 若本地调试误发非法 HTTP 请求收到 `400`，查看 `WuKongHttpError.hint`（源自响应头 `X-WK-Error-Hint`）快速定位原因。
+
+- [Python 后端：FastAPI + LangGraph / OpenAI Agents 集成](/zh/guide/tutorials/fastapi-langgraph)
+- [EasySDK Agent 流式回复协议详解](/zh/sdk/easy/agent-streaming)
+- [技术选型对比](/zh/guide/product-overview/comparison) · [AI 编程接入指南](/zh/guide/integration/ai-agents)

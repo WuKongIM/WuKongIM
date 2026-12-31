@@ -1,0 +1,339 @@
+---
+title: Durable Streaming with FastAPI + LangGraph / OpenAI Agents
+description: Replace fragile FastAPI StreamingResponse SSE with WuKongIM v3 durable streaming so LangGraph and OpenAI Agents replies survive reloads, support mid-stream Stop, and scale to multi-agent rooms.
+---
+
+LangGraph workflows and OpenAI Agents SDK tool loops often run for seconds or minutes. Streaming them over a raw FastAPI `StreamingResponse` SSE ties execution to a single HTTP socket: **reloading the browser, backgrounding a mobile app, or hitting a proxy timeout drops live tokens and leaves recovery to ad-hoc Redis Pub/Sub and database polling**.
+
+Bridging `graph.astream(..., stream_mode="messages")` or `Runner.run_streamed(...)` through the zero-dependency `WuKongBackendClient.pipe_text_stream_async` into WuKongIM v3 (`SettingStream` `setting=2` + serialized `POST /message/event`) decouples agent execution from client connections using **one self-hosted Go binary** (built-in Pebble storage and 256 hash slots).
+
+<Callout type="warn" title="Keep the WuKongIM HTTP API inside your trusted backend">
+  WuKongIM HTTP API routes (default `:5001`) carry no end-user authentication middleware and must stay inside your FastAPI trusted backend over loopback or a private network. In production, resolve `uid` from your auth dependency (JWT / OAuth2 / session cookie) and enforce `channel_id == f"ai-chat-{uid}"` on every endpoint.
+</Callout>
+
+## Architecture & Decoupled Lifecycle
+
+<div className="tutorial-diagram">
+
+```mermaid
+flowchart LR
+  ui["Web / Mobile UI<br/>easyjssdk WebSocket"] -->|"POST /api/chat/send (202)<br/>POST /api/chat/stop"| api["FastAPI Trusted Backend"]
+  api -->|"graph.astream / Runner.run_streamed"| agent["LangGraph / OpenAI Agents"]
+  agent -->|"WuKongBackendClient.pipe_text_stream_async()"| wk["WuKongIM 256-slot Single-Node Cluster<br/>setting=2 + POST /message/event"]
+  wk -->|"WKIMEvent.CustomEvent<br/>stream.delta / finish / cancel"| ui
+  api -.->|"POST /channel/messagesync<br/>event_summary_mode=full"| wk
+```
+
+</div>
+
+## 1. Boot a 256-Slot Single-Node Cluster Sandbox
+
+No `wukongim.toml` is needed for local development. Boot an isolated 256-hash-slot **single-node cluster** (its temporary data directory is cleaned up automatically on exit):
+
+```bash
+wukongim dev --output json
+```
+
+Verify readiness (`HTTP 200` `{"ready":true}`):
+
+```bash
+curl --fail http://127.0.0.1:5001/readyz
+```
+
+## 2. Install Python Dependencies and `WuKongBackendClient`
+
+Install FastAPI, your agent framework, and the zero-dependency bridge from `docs-site/examples/ai-stream-backend-python` (uses only Python stdlib `urllib` and `asyncio`):
+
+```bash
+pip install fastapi uvicorn pydantic
+# Pick your agent stack (or both):
+pip install langgraph langchain-openai
+# or:
+pip install openai-agents
+
+# Editable install of the zero-dep WuKongBackendClient (or vendor wukongim_ai_backend/client.py)
+pip install -e ./docs-site/examples/ai-stream-backend-python
+```
+
+`WuKongBackendClient.pipe_text_stream_async` handles every v3 streaming contract automatically:
+
+- Commits a durable `setting=2` (`SettingStream`) anchor message and checks quorum `reason == 1`;
+- Base64-encodes `POST /message/send` payloads and extracts 63-bit decimal `message_id` cleanly;
+- Serializes `POST /message/event` writes with 40 ms / 512-char delta micro-batching (`stream.open` → `stream.delta` → `stream.finish` with `payload.snapshot`);
+- Watches `asyncio.Event` cancellation to close the async generator and commit `stream.cancel` → `stream.finish` (and commits `stream.error` → `stream.finish` on failure);
+- Retries transient `503` responses idempotently and exposes the `X-WK-Error-Hint` header on HTTP `400` via `WuKongHttpError.hint`.
+
+## 3. Wrap LangGraph or OpenAI Agents as an `AsyncIterator[str]`
+
+Any async text-delta generator plugs straight into `pipe_text_stream_async`:
+
+### Option A: LangGraph (`graph.astream(..., stream_mode="messages")`)
+
+```python
+from collections.abc import AsyncIterator
+from typing import Any
+
+
+def _extract_text_delta(chunk: Any) -> str:
+    content = getattr(chunk, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        return "".join(parts)
+    return ""
+
+
+async def stream_langgraph_tokens(graph: Any, *, prompt: str, channel_id: str) -> AsyncIterator[str]:
+    # Key LangGraph checkpoint memory directly by WuKongIM channel_id
+    async for chunk, _meta in graph.astream(
+        {"messages": [{"role": "user", "content": prompt}]},
+        config={"configurable": {"thread_id": channel_id}},
+        stream_mode="messages",
+    ):
+        delta = _extract_text_delta(chunk)
+        if delta:
+            yield delta
+```
+
+### Option B: OpenAI Agents SDK (`Runner.run_streamed`)
+
+```python
+from collections.abc import AsyncIterator
+from agents import Agent, Runner
+
+
+async def stream_openai_agent_tokens(agent: Agent, *, prompt: str) -> AsyncIterator[str]:
+    stream = Runner.run_streamed(agent, input=prompt)
+    async for ev in stream.stream_events():
+        if ev.type == "raw_response_event":
+            delta = getattr(ev.data, "delta", None)
+            if isinstance(delta, str) and delta:
+                yield delta
+```
+
+## 4. Complete FastAPI Trusted BFF (`app.py`)
+
+```python
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import secrets
+import uuid
+from dataclasses import dataclass
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from wukongim_ai_backend import CHANNEL_TYPE_GROUP, WuKongBackendClient
+
+UID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+ASSISTANT_UID = "ai-assistant"
+
+app = FastAPI(title="WuKongIM Durable AI Streaming BFF")
+wk = WuKongBackendClient(api_url=os.environ.get("WK_API_URL", "http://127.0.0.1:5001"))
+
+
+@dataclass
+class ActiveRun:
+    uid: str
+    channel_id: str
+    cancel_event: asyncio.Event
+
+
+active_runs: dict[str, ActiveRun] = {}
+background_tasks: set[asyncio.Task[None]] = set()
+
+
+def owned_channel_id(uid: str) -> str:
+    return f"ai-chat-{uid}"
+
+
+def validate_uid(uid: str) -> str:
+    if not UID_RE.match(uid):
+        raise HTTPException(status_code=400, detail="invalid uid")
+    return uid
+
+
+class SessionRequest(BaseModel):
+    uid: str
+
+
+class SendRequest(BaseModel):
+    uid: str
+    channel_id: str
+    prompt: str = Field(min_length=1, max_length=8000)
+
+
+class StopRequest(BaseModel):
+    uid: str
+    channel_id: str
+    client_msg_no: str = Field(min_length=1)
+
+
+class HistoryRequest(BaseModel):
+    uid: str
+    channel_id: str
+    limit: int = Field(default=40, ge=1, le=100)
+
+
+@app.post("/api/session")
+async def create_session(req: SessionRequest) -> dict[str, object]:
+    # In production, resolve uid from FastAPI Depends(...) authentication
+    uid = validate_uid(req.uid)
+    channel_id = owned_channel_id(uid)
+    token = secrets.token_hex(18)
+
+    await asyncio.to_thread(
+        wk.provision_device_token, uid=uid, token=token, device_flag=1, device_level=1
+    )
+    await asyncio.to_thread(
+        wk.ensure_channel,
+        channel_id=channel_id,
+        channel_type=CHANNEL_TYPE_GROUP,
+        subscribers=[uid, ASSISTANT_UID],
+    )
+    route = await asyncio.to_thread(wk.resolve_route, uid)
+
+    return {
+        "uid": uid,
+        "token": token,
+        "ws_url": route["ws_url"],
+        "channel_id": channel_id,
+        "channel_type": CHANNEL_TYPE_GROUP,
+        "assistant_uid": ASSISTANT_UID,
+    }
+
+
+@app.post("/api/chat/send", status_code=202)
+async def send_chat(req: SendRequest) -> dict[str, object]:
+    uid = validate_uid(req.uid)
+    if req.channel_id != owned_channel_id(uid):
+        raise HTTPException(status_code=403, detail="channel_id does not belong to uid")
+
+    # 1. Persist the user's prompt first
+    await asyncio.to_thread(
+        wk.send_message,
+        from_uid=uid,
+        channel_id=req.channel_id,
+        channel_type=CHANNEL_TYPE_GROUP,
+        client_msg_no=f"prompt-{uuid.uuid4()}",
+        payload={"type": 1, "content": req.prompt.strip()},
+    )
+
+    # 2. Detach streaming generation from the HTTP response lifecycle
+    client_msg_no = f"reply-{uuid.uuid4()}"
+    cancel_event = asyncio.Event()
+    active_runs[client_msg_no] = ActiveRun(
+        uid=uid, channel_id=req.channel_id, cancel_event=cancel_event
+    )
+
+    async def _run_stream() -> None:
+        try:
+            # Swap in stream_langgraph_tokens(compiled_graph, ...) or stream_openai_agent_tokens(agent, ...)
+            token_stream = stream_langgraph_tokens(
+                compiled_graph, prompt=req.prompt.strip(), channel_id=req.channel_id
+            )
+            await wk.pipe_text_stream_async(
+                from_uid=ASSISTANT_UID,
+                channel_id=req.channel_id,
+                channel_type=CHANNEL_TYPE_GROUP,
+                client_msg_no=client_msg_no,
+                stream=token_stream,
+                cancel_event=cancel_event,
+            )
+        finally:
+            active_runs.pop(client_msg_no, None)
+
+    task = asyncio.create_task(_run_stream())
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+    return {
+        "status": "streaming",
+        "channel_id": req.channel_id,
+        "channel_type": CHANNEL_TYPE_GROUP,
+        "client_msg_no": client_msg_no,
+    }
+
+
+@app.post("/api/chat/stop")
+async def stop_chat(req: StopRequest) -> dict[str, object]:
+    uid = validate_uid(req.uid)
+    if req.channel_id != owned_channel_id(uid):
+        raise HTTPException(status_code=403, detail="channel_id does not belong to uid")
+
+    run = active_runs.get(req.client_msg_no)
+    if run is None or run.uid != uid or run.channel_id != req.channel_id:
+        return {"stopped": False, "client_msg_no": req.client_msg_no}
+
+    # Setting asyncio.Event closes the generator and commits stream.cancel -> stream.finish
+    run.cancel_event.set()
+    return {"stopped": True, "client_msg_no": req.client_msg_no}
+
+
+@app.post("/api/chat/history")
+async def chat_history(req: HistoryRequest) -> dict[str, object]:
+    uid = validate_uid(req.uid)
+    if req.channel_id != owned_channel_id(uid):
+        raise HTTPException(status_code=403, detail="channel_id does not belong to uid")
+
+    # include_event_meta=True sends event_summary_mode: "full" to POST /channel/messagesync
+    page = await asyncio.to_thread(
+        wk.sync_channel_messages,
+        login_uid=uid,
+        channel_id=req.channel_id,
+        channel_type=CHANNEL_TYPE_GROUP,
+        limit=req.limit,
+        pull_mode=1,
+        include_event_meta=True,
+    )
+    return {
+        "more": page.more,
+        "messages": [
+            {
+                "messageId": m.message_id,
+                "messageSeq": m.message_seq,
+                "clientMsgNo": m.client_msg_no,
+                "fromUid": m.from_uid,
+                "timestamp": m.timestamp,
+                "payload": m.payload,
+                "eventMeta": m.event_meta,
+                "streamCompleted": m.stream_completed,
+                "streamText": m.stream_text,
+            }
+            for m in page.messages
+        ],
+    }
+```
+
+<Callout type="info" title="Multi-worker deployment & frontend pairing">
+  The in-process `active_runs` map works cleanly with a single Uvicorn worker (`uvicorn app:app --workers 1`). When running multiple workers or replicas, route cancellation through your shared job control plane or hash-route `/api/chat/stop` to the owning worker while WuKongIM handles all cross-node fanout and persistence. Any browser or mobile client using `easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION` (see the [Vercel AI SDK React client](/en/guide/tutorials/vercel-ai-sdk#4-connect-react-to-easyjssdk-live-typewriter--reload-recovery)) connects directly to the returned `ws_url` without protocol changes.
+</Callout>
+
+## 5. Scale Up to Multi-Agent Rooms (`ChannelTypeAgentGroup = 12`)
+
+When multiple LangGraph or OpenAI Agents workers collaborate with humans in one room, plug the same async token generator into `docs-site/examples/agent-worker-python/examples/langgraph_adapter.py` (`attach_langgraph_worker`):
+
+- Key LangGraph checkpointer `thread_id` directly by WuKongIM room or derived Thread (`t1/12/...`) `channel_id`;
+- Stream live `stream.delta` tokens to humans and `wake_mode=always` observers while waking `next_agent_uid` atomically only when `stream.finish` commits;
+- Respect Chain Guard (`reason_code = 31` / `LoopLimitError`) without auto-retrying until a human turn resets the budget.
+
+See [Multi-Agent Groups](/en/guide/tutorials/agent-groups) for room policy and thread specifications.
+
+## 6. Verification Checklist & Next Steps
+
+1. Boot `wukongim dev --output json` and verify `GET /readyz` returns `{"ready":true}`;
+2. Start FastAPI, call `/api/session` and `/api/chat/send`, and verify clients receive `stream.delta` followed by `stream.finish`;
+3. Reload the client mid-reply and call `/api/chat/history`: verify `eventMeta` and `streamText` hydrate cleanly and live tokens continue seamlessly;
+4. Call `/api/chat/stop` mid-reply: verify the async generator closes, `stream.cancel` → `stream.finish` commits, and reloading retains the partial text;
+5. If an HTTP `400` occurs while integrating, inspect `WuKongHttpError.hint` (from `X-WK-Error-Hint`) for exact self-healing remediation guidance.
+
+- [Next.js / TypeScript: Durable Streaming with Vercel AI SDK](/en/guide/tutorials/vercel-ai-sdk)
+- [Agent Streaming Replies Protocol](/en/sdk/easy/agent-streaming)
+- [Technology Comparison](/en/guide/product-overview/comparison) · [Build with AI Coding Agents](/en/guide/integration/ai-agents)

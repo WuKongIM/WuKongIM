@@ -1,0 +1,339 @@
+---
+title: FastAPI + LangGraph / OpenAI Agents 持久化流式集成
+description: 用 WuKongIM v3 替代易断连的 FastAPI StreamingResponse，让 LangGraph 与 OpenAI Agents SDK 具备刷新续传、中途停止与多 Agent 协作升级路径。
+---
+
+在 Python AI 应用中，LangGraph 图执行与 OpenAI Agents SDK 的多步工具调用往往持续数秒到数十秒。若直接通过 FastAPI `StreamingResponse` 暴露 SSE，一旦浏览器刷新、移动网络切换或反向代理超时，前端不仅丢失实时增量，还很难在不额外引入 Redis Pub/Sub 与轮询表的情况下恢复同一条回复。
+
+使用零外部依赖的 `WuKongBackendClient.pipe_text_stream_async` 将 `graph.astream(..., stream_mode="messages")` 或 `Runner.run_streamed(...)` 桥接到 WuKongIM v3 持久流式通道（`SettingStream` `setting=2` + 串行 `POST /message/event`），单个 Go 二进制（内置 Pebble 存储与 256 哈希槽）即可同时承担实时流分发、断线快照恢复与中途取消。
+
+<Callout type="warn" title="严守受信后端边界与频道归属校验">
+  WuKongIM HTTP API（默认 `:5001`）没有终端用户鉴权中间件，必须仅由 FastAPI 受信后端在私网或回环调用。生产环境请从你的认证依赖（如 OAuth2 / JWT / Session）读取当前登录 `uid`，并严格校验 `channel_id == f"ai-chat-{uid}"`。
+</Callout>
+
+## 数据流与解耦边界
+
+<div className="tutorial-diagram">
+
+```mermaid
+flowchart LR
+  ui["Web / Mobile UI<br/>easyjssdk WebSocket"] -->|"POST /api/chat/send (202)<br/>POST /api/chat/stop"| api["FastAPI 受信后端"]
+  api -->|"graph.astream / Runner.run_streamed"| agent["LangGraph / OpenAI Agents"]
+  agent -->|"WuKongBackendClient.pipe_text_stream_async()"| wk["WuKongIM 256 槽单节点集群<br/>setting=2 + POST /message/event"]
+  wk -->|"WKIMEvent.CustomEvent<br/>stream.delta / finish / cancel"| ui
+  api -.->|"POST /channel/messagesync<br/>event_summary_mode=full"| wk
+```
+
+</div>
+
+## 1. 拉起 256 槽单节点集群沙盒
+
+无需编写 `wukongim.toml`，一条命令拉起隔离的 256 哈希槽**单节点集群**（退出时自动清理临时数据目录）：
+
+```bash
+wukongim dev --output json
+```
+
+确认 `/readyz` 返回 HTTP `200`（`{"ready":true}`）：
+
+```bash
+curl --fail http://127.0.0.1:5001/readyz
+```
+
+## 2. 安装 Python 依赖与零依赖桥接包
+
+安装 FastAPI 运行时、你的 Python Agent 框架，以及仓库内置的零外部依赖桥接包 `docs-site/examples/ai-stream-backend-python`（只使用 Python 标准库 `urllib` 与 `asyncio`）：
+
+```bash
+pip install fastapi uvicorn pydantic
+# 按你的技术栈二选一（或同时安装）：
+pip install langgraph langchain-openai
+# 或：
+pip install openai-agents
+
+# 从本地仓库以可编辑方式安装零依赖 WuKongBackendClient（也可直接拷贝 wukongim_ai_backend/client.py）
+pip install -e ./docs-site/examples/ai-stream-backend-python
+```
+
+`WuKongBackendClient.pipe_text_stream_async` 自动完成所有 v3 流式细节：
+
+- 提交 `setting=2`（`SettingStream`）持久锚点消息并核对 `reason == 1`；
+- 自动 Base64 编码 `POST /message/send` 载荷并无损保留 63 位 `message_id`；
+- 以 40 ms / 512 字符微批串行写入 `POST /message/event`（`stream.open` → `stream.delta` → 带 `payload.snapshot` 的 `stream.finish`）；
+- 监听 `asyncio.Event` 中断信号，立即落盘 `stream.cancel` → `stream.finish`，异常时落盘 `stream.error` → `stream.finish`；
+- 瞬态 `503` 自动幂等退避重试，HTTP `400` 抛出 `WuKongHttpError` 并通过 `err.hint` 透出 `X-WK-Error-Hint` 修复指引。
+
+## 3. 编写异步 Token 生成器（LangGraph / OpenAI Agents SDK）
+
+只要提供一个返回文本片段的 `AsyncIterable[str]`，即可无缝传入 `pipe_text_stream_async`。下面给出两种主流框架的直接适配写法：
+
+### 方案 A：LangGraph（`graph.astream(..., stream_mode="messages")`）
+
+```python
+from collections.abc import AsyncIterator
+from typing import Any
+
+
+def _extract_text_delta(chunk: Any) -> str:
+    content = getattr(chunk, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        return "".join(parts)
+    return ""
+
+
+async def stream_langgraph_tokens(graph: Any, *, prompt: str, channel_id: str) -> AsyncIterator[str]:
+    # 用 WuKongIM channel_id 作为 LangGraph checkpointer 的 thread_id，会话与记忆天然对齐
+    async for chunk, _meta in graph.astream(
+        {"messages": [{"role": "user", "content": prompt}]},
+        config={"configurable": {"thread_id": channel_id}},
+        stream_mode="messages",
+    ):
+        delta = _extract_text_delta(chunk)
+        if delta:
+            yield delta
+```
+
+### 方案 B：OpenAI Agents SDK（`Runner.run_streamed`）
+
+```python
+from collections.abc import AsyncIterator
+from agents import Agent, Runner
+
+
+async def stream_openai_agent_tokens(agent: Agent, *, prompt: str) -> AsyncIterator[str]:
+    stream = Runner.run_streamed(agent, input=prompt)
+    async for ev in stream.stream_events():
+        if ev.type == "raw_response_event":
+            delta = getattr(ev.data, "delta", None)
+            if isinstance(delta, str) and delta:
+                yield delta
+```
+
+## 4. 完整 FastAPI 受信 BFF（会话、流式发送、停止生成、历史恢复）
+
+```python
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import secrets
+import uuid
+from dataclasses import dataclass
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from wukongim_ai_backend import CHANNEL_TYPE_GROUP, WuKongBackendClient
+
+UID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+ASSISTANT_UID = "ai-assistant"
+
+app = FastAPI(title="WuKongIM Durable AI Streaming BFF")
+wk = WuKongBackendClient(api_url=os.environ.get("WK_API_URL", "http://127.0.0.1:5001"))
+
+
+@dataclass
+class ActiveRun:
+    uid: str
+    channel_id: str
+    cancel_event: asyncio.Event
+
+
+active_runs: dict[str, ActiveRun] = {}
+background_tasks: set[asyncio.Task[None]] = set()
+
+
+def owned_channel_id(uid: str) -> str:
+    return f"ai-chat-{uid}"
+
+
+def validate_uid(uid: str) -> str:
+    if not UID_RE.match(uid):
+        raise HTTPException(status_code=400, detail="invalid uid")
+    return uid
+
+
+class SessionRequest(BaseModel):
+    uid: str
+
+
+class SendRequest(BaseModel):
+    uid: str
+    channel_id: str
+    prompt: str = Field(min_length=1, max_length=8000)
+
+
+class StopRequest(BaseModel):
+    uid: str
+    channel_id: str
+    client_msg_no: str = Field(min_length=1)
+
+
+class HistoryRequest(BaseModel):
+    uid: str
+    channel_id: str
+    limit: int = Field(default=40, ge=1, le=100)
+
+
+@app.post("/api/session")
+async def create_session(req: SessionRequest) -> dict[str, object]:
+    # 生产环境应通过 FastAPI Depends(...) 从认证令牌解析 uid
+    uid = validate_uid(req.uid)
+    channel_id = owned_channel_id(uid)
+    token = secrets.token_hex(18)
+
+    await asyncio.to_thread(
+        wk.provision_device_token, uid=uid, token=token, device_flag=1, device_level=1
+    )
+    await asyncio.to_thread(
+        wk.ensure_channel,
+        channel_id=channel_id,
+        channel_type=CHANNEL_TYPE_GROUP,
+        subscribers=[uid, ASSISTANT_UID],
+    )
+    route = await asyncio.to_thread(wk.resolve_route, uid)
+
+    return {
+        "uid": uid,
+        "token": token,
+        "ws_url": route["ws_url"],
+        "channel_id": channel_id,
+        "channel_type": CHANNEL_TYPE_GROUP,
+        "assistant_uid": ASSISTANT_UID,
+    }
+
+
+@app.post("/api/chat/send", status_code=202)
+async def send_chat(req: SendRequest) -> dict[str, object]:
+    uid = validate_uid(req.uid)
+    if req.channel_id != owned_channel_id(uid):
+        raise HTTPException(status_code=403, detail="channel_id does not belong to uid")
+
+    # 1. 持久化用户提问消息
+    await asyncio.to_thread(
+        wk.send_message,
+        from_uid=uid,
+        channel_id=req.channel_id,
+        channel_type=CHANNEL_TYPE_GROUP,
+        client_msg_no=f"prompt-{uuid.uuid4()}",
+        payload={"type": 1, "content": req.prompt.strip()},
+    )
+
+    # 2. 启动后台异步流桥接（与 HTTP 请求生命周期完全解耦）
+    client_msg_no = f"reply-{uuid.uuid4()}"
+    cancel_event = asyncio.Event()
+    active_runs[client_msg_no] = ActiveRun(
+        uid=uid, channel_id=req.channel_id, cancel_event=cancel_event
+    )
+
+    async def _run_stream() -> None:
+        try:
+            # 替换为上文的 stream_langgraph_tokens(graph, ...) 或 stream_openai_agent_tokens(agent, ...)
+            token_stream = stream_langgraph_tokens(
+                compiled_graph, prompt=req.prompt.strip(), channel_id=req.channel_id
+            )
+            await wk.pipe_text_stream_async(
+                from_uid=ASSISTANT_UID,
+                channel_id=req.channel_id,
+                channel_type=CHANNEL_TYPE_GROUP,
+                client_msg_no=client_msg_no,
+                stream=token_stream,
+                cancel_event=cancel_event,
+            )
+        finally:
+            active_runs.pop(client_msg_no, None)
+
+    task = asyncio.create_task(_run_stream())
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+    return {
+        "status": "streaming",
+        "channel_id": req.channel_id,
+        "channel_type": CHANNEL_TYPE_GROUP,
+        "client_msg_no": client_msg_no,
+    }
+
+
+@app.post("/api/chat/stop")
+async def stop_chat(req: StopRequest) -> dict[str, object]:
+    uid = validate_uid(req.uid)
+    if req.channel_id != owned_channel_id(uid):
+        raise HTTPException(status_code=403, detail="channel_id does not belong to uid")
+
+    run = active_runs.get(req.client_msg_no)
+    if run is None or run.uid != uid or run.channel_id != req.channel_id:
+        return {"stopped": False, "client_msg_no": req.client_msg_no}
+
+    # 触发 asyncio.Event：pipe_text_stream_async 会立即中止迭代器并提交 stream.cancel -> stream.finish
+    run.cancel_event.set()
+    return {"stopped": True, "client_msg_no": req.client_msg_no}
+
+
+@app.post("/api/chat/history")
+async def chat_history(req: HistoryRequest) -> dict[str, object]:
+    uid = validate_uid(req.uid)
+    if req.channel_id != owned_channel_id(uid):
+        raise HTTPException(status_code=403, detail="channel_id does not belong to uid")
+
+    # include_event_meta=True 底层向 POST /channel/messagesync 发送 event_summary_mode: "full"
+    page = await asyncio.to_thread(
+        wk.sync_channel_messages,
+        login_uid=uid,
+        channel_id=req.channel_id,
+        channel_type=CHANNEL_TYPE_GROUP,
+        limit=req.limit,
+        pull_mode=1,
+        include_event_meta=True,
+    )
+    return {
+        "more": page.more,
+        "messages": [
+            {
+                "messageId": m.message_id,
+                "messageSeq": m.message_seq,
+                "clientMsgNo": m.client_msg_no,
+                "fromUid": m.from_uid,
+                "timestamp": m.timestamp,
+                "payload": m.payload,
+                "eventMeta": m.event_meta,
+                "streamCompleted": m.stream_completed,
+                "streamText": m.stream_text,
+            }
+            for m in page.messages
+        ],
+    }
+```
+
+<Callout type="info" title="多 Worker 部署与前端对接说明">
+  单进程 `uvicorn app:app --workers 1` 下内存字典 `active_runs` 即可精确路由停止指令；多 Worker 或多副本部署时，请将停止信号写入共享任务控制面（或按频道哈希路由到持有该任务的 Worker），而实时推送与历史持久化仍由 WuKongIM 集群统一承接。浏览器 / 移动端前端直接复用 `easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION`（详见 [Vercel AI SDK 前端接入示例](/zh/guide/tutorials/vercel-ai-sdk#4-在-react-前端接入-easyjssdk打字机流--刷新恢复)）连接 `/api/session` 返回的 `ws_url` 即可。
+</Callout>
+
+## 5. 升级到多 Agent 协作群（`ChannelTypeAgentGroup = 12`）
+
+需要让多个 LangGraph / OpenAI Agents Worker 在同一房间与人类协同接力时，无需自研编排消息总线：直接复用仓库 `docs-site/examples/agent-worker-python/examples/langgraph_adapter.py` 中的 `attach_langgraph_worker`：
+
+- 将 WuKongIM 房间或派生讨论串（`t1/12/...`）的 `channel_id` 直接作为 LangGraph `thread_id`；
+- 人类与 `wake_mode=always` 成员实时观看 `stream.delta` 打字机输出，`next_agent_uid` 仅在 `stream.finish` 提交后被选择性唤醒；
+- 当触发内核防循环护栏（`reason_code = 31` / `LoopLimitError`）时停止自动重试，等待人类发言重置预算。
+
+详见 [多 Agent 协作教程](/zh/guide/tutorials/agent-groups)。
+
+## 6. 验收清单与延伸阅读
+
+1. 启动 `wukongim dev --output json` 并确认 `/readyz` 返回 `{"ready":true}`；
+2. 启动 FastAPI 后调用 `/api/session` 与 `/api/chat/send`，观察客户端实时收到 `stream.delta` 与最终 `stream.finish`；
+3. 生成中途刷新页面调用 `/api/chat/history`，确认返回 `eventMeta` 与 `streamText` 并无缝继续接收剩余增量；
+4. 中途调用 `/api/chat/stop`，确认后台异步生成器立即关闭、客户端收到 `stream.cancel` → `stream.finish` 且部分文本持久保存；
+5. 若调试期间收到 HTTP `400`，打印 `WuKongHttpError.hint`（源自 `X-WK-Error-Hint` 响应头）按提示修复。
+
+- [Node.js / Next.js 前端与后端：Vercel AI SDK 持久化流式集成](/zh/guide/tutorials/vercel-ai-sdk)
+- [EasySDK Agent 流式回复协议详解](/zh/sdk/easy/agent-streaming)
+- [技术选型对比](/zh/guide/product-overview/comparison) · [AI 编程接入指南](/zh/guide/integration/ai-agents)

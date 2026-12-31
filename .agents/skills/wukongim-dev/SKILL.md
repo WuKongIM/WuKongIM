@@ -67,8 +67,8 @@ docker run -d --name wukongim-dev \
 
 | Integration Goal | Recommended Client / Tool | Key Boundary |
 | --- | --- | --- |
-| Full-stack AI streaming web app (ChatGPT-style typewriter + Stop Generating + reload recovery) | **`docs-site/examples/ai-streaming-web-quickstart`** (`easyjssdk` + loopback BFF) | End-to-end starter combining `WuKongBackendClient.pipeTextStream`, `POST /api/chat/stop` (`AbortController`), and `/api/chat/history` (`/channel/messagesync` `event_summary_mode: "full"`). |
-| Trusted backend (Next.js, Hono, Express, FastAPI, LangGraph) bridging LLM streams, tokens, routes, sync & webhooks | **`WuKongBackendClient`** (`docs-site/examples/ai-stream-backend-ts` & `docs-site/examples/ai-stream-backend-python`) | Zero-dependency single-file BFF helper: `pipeTextStream` / `pipe_text_stream_async` handles Base64, 63-bit `message_id`, 40 ms delta micro-batching, `AbortSignal` cancel, `503` idempotent retries, `X-WK-Error-Hint`, and Webhook HMAC-SHA256. |
+| Full-stack AI streaming web app (ChatGPT-style typewriter + Stop Generating + reload recovery) | **`docs-site/examples/ai-streaming-web-quickstart`** (`easyjssdk` + loopback BFF) | End-to-end starter combining `WuKongBackendClient.pipeTextStream`, `POST /api/chat/stop` (`AbortController`), and `/api/chat/history` (`/channel/messagesync` `event_summary_mode: "full"`). See also `/en/guide/tutorials/vercel-ai-sdk`. |
+| Trusted backend (Next.js, Hono, Express, FastAPI, LangGraph, OpenAI Agents) bridging LLM streams, tokens, routes, sync & webhooks | **`WuKongBackendClient`** (`docs-site/examples/ai-stream-backend-ts` & `docs-site/examples/ai-stream-backend-python`) | Zero-dependency single-file BFF helper: `pipeTextStream` / `pipe_text_stream_async` handles Base64, 63-bit `message_id`, 40 ms delta micro-batching, `AbortSignal` cancel, `503` idempotent retries, `X-WK-Error-Hint`, and Webhook HMAC-SHA256. See `/en/guide/tutorials/vercel-ai-sdk` and `/en/guide/tutorials/fastapi-langgraph`. |
 | Lightweight web/mobile/backend messaging, AI streaming, live rooms, notifications, IoT | **WuKongEasySDK** (`easyjssdk`, Python, Rust, C#, C++, iOS, Android, Flutter) | Handles online bidirectional messaging, reconnect, and live `CustomEvent` streaming; your BFF supplies history recovery when needed. |
 | Full chat product with local DB, conversation list, unread badges, and offline sync | **WuKongIMSDK** (`wukongimjssdk`, Android, iOS, Flutter, HarmonyOS) | Register `syncMessagesCallback` and `syncConversationsCallback` routed through your trusted backend. |
 | External AI agents & multi-agent rooms (`ChannelTypeAgentGroup = 12`) | **`wkagentmcp`** (MCP stdio / Streamable HTTP) or zero-dep **`AgentWorker`** (Node.js / Python) | Selective Wakeup (`wake_uids`), derived Threads (`t1/<parent_type>/<root_message_id>/<base64url(parent_id)>`), and Chain Guard (`reason_code = 31`). |
@@ -173,3 +173,6 @@ glue):
 - Exact v3 HTTP endpoints, protocol dictionaries, reason codes, and OpenAPI /
   LLM contract URLs:
   [references/http-and-protocol-cheatsheet.md](references/http-and-protocol-cheatsheet.md)
+- Framework-specific durable AI streaming guides:
+  `https://docs.githubim.com/en/guide/tutorials/vercel-ai-sdk` (Next.js App Router + Vercel AI SDK) and
+  `https://docs.githubim.com/en/guide/tutorials/fastapi-langgraph` (FastAPI + LangGraph / OpenAI Agents SDK)
