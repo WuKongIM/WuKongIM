@@ -1,0 +1,178 @@
+---
+title: HarmonyOS 流消息
+description: 使用原生 HarmonyOS EasySDK 接收实时流事件，创建流基础消息，并通过业务后端完成追加、终态快照与重连恢复。
+---
+
+使用 **WK_EASYSDK_HARMONYOS_VERSION** 的 `SendOptions`、`MessageSetting` 与 `onCustomEvent`，在同一个聊天气泡中逐段更新流式回复。先完成 [HarmonyOS 快速接入](/zh/sdk/easy/harmonyos/getting-started)，并确认集群启用了在线 EVENT 投递。
+
+## 1. 安装与职责
+
+```bash
+ohpm install @wukongim/easysdk@WK_EASYSDK_HARMONYOS_VERSION
+```
+
+| 位置 | 职责 |
+| --- | --- |
+| HarmonyOS 客户端 | 使用当前用户凭据连接；接收基础消息与实时 `CustomEvent`；维护有界气泡投影 |
+| 可信业务后端 | 校验用户、作者与频道权限；顺序追加事件；提供历史快照与取消接口 |
+| Agent 后端 | 持有模型 Key，读取模型 SSE，顺序写入增量与终态快照 |
+
+以下示例使用业务后端已授权的群频道（`channel_type = 2`）。普通终端不持有机器人 Token、模型 Key 或 WuKongIM HTTP API 管理凭据。
+
+## 2. 接收基础消息与实时事件
+
+使用 `WuKongEasySDK.createInstance()` 持有独立的流式读端，并在 `onConnect` 时触发第 5 节的历史快照恢复：
+
+```typescript
+import {
+  EventListenerToken,
+  EventNotification,
+  Message,
+  WuKongChannelType,
+  WuKongConfig,
+  WuKongEasySDK
+} from '@wukongim/easysdk';
+
+export class StreamReader {
+  private readonly sdk: WuKongEasySDK = WuKongEasySDK.createInstance();
+  private readonly tokens: Array<EventListenerToken> = [];
+
+  constructor(
+    config: WuKongConfig,
+    channelId: string,
+    onConnected: () => void,
+    onBase: (message: Message) => void,
+    onStreamEvent: (event: EventNotification) => void
+  ) {
+    this.sdk.init(config);
+    this.tokens.push(this.sdk.onConnect(() => {
+      onConnected();
+    }));
+    this.tokens.push(this.sdk.onMessage((message: Message) => {
+      if (
+        message.channelId === channelId &&
+        message.channelType === WuKongChannelType.GROUP &&
+        message.setting !== undefined &&
+        message.setting.stream &&
+        message.clientMsgNo !== undefined &&
+        message.clientMsgNo.length > 0
+      ) {
+        onBase(message);
+      }
+    }));
+    this.tokens.push(this.sdk.onCustomEvent((event: EventNotification) => {
+      const data = event.dataAsRecord();
+      if (data === null) {
+        return;
+      }
+      if (data['channel_id'] !== channelId || Number(data['channel_type']) !== WuKongChannelType.GROUP) {
+        return;
+      }
+      const key = data['client_msg_no'];
+      if (typeof key !== 'string' || key.length === 0 || !event.type.startsWith('stream.')) {
+        return;
+      }
+      if (data['event_key'] !== 'main' && event.type !== 'stream.finish') {
+        return;
+      }
+      onStreamEvent(event);
+    }));
+  }
+
+  public async connect(): Promise<void> {
+    await this.sdk.connect();
+  }
+
+  public close(): void {
+    for (let i = 0; i < this.tokens.length; i++) {
+      this.sdk.removeListener(this.tokens[i]);
+    }
+    this.sdk.destroy();
+  }
+}
+```
+
+SDK 已自动解包 JSON 字符串形式的 `event.data`，可直接通过 `event.dataAsRecord()` 读取字段，无需再次 Base64 解码。在线事件不会触发 `recvack`。
+
+## 3. 创建流消息基础消息
+
+生产者必须先完成认证连接。`clientMsgNo` 由业务层为一条回复生成并保存一次，重试沿用同一个值：
+
+```typescript
+import {
+  MessagePayload,
+  MessageSetting,
+  SendOptions,
+  SendResult,
+  WuKongChannelType,
+  WuKongEasySDK
+} from '@wukongim/easysdk';
+
+export async function sendStreamParent(
+  producer: WuKongEasySDK,
+  channelId: string,
+  clientMsgNo: string
+): Promise<SendResult> {
+  // 服务端拒绝时会直接抛出 WuKongServerError；返回即表示 reasonCode === 1
+  return producer.send(
+    channelId,
+    WuKongChannelType.GROUP,
+    MessagePayload.text(''),
+    new SendOptions({
+      clientMsgNo: clientMsgNo,
+      setting: new MessageSetting({ stream: true })
+    })
+  );
+}
+```
+
+`send()` 仅在服务端返回 `reasonCode === 1` 时正常 resolve，被拒绝时会抛出 `WuKongServerError`；只有基础消息发送成功后才能继续追加事件。`MessageSetting({ stream: true })` 必须搭配持久化基础消息；如果同时设置 `Header({ noPersist: true })` 或 `syncOnce: true`，SDK 会在本地直接抛出 `WuKongConfigurationError`。
+
+## 4. 业务后端追加事件
+
+由**可信后端**顺序调用 [POST /message/event](/zh/api/product-http/messages/appendMessageEvent)，依次提交 `stream.open`、`stream.delta` 与 `stream.finish`：
+
+```json
+{
+  "channel_id": "room-42", "channel_type": 2, "from_uid": "author-42",
+  "client_msg_no": "reply-42", "event_id": "reply-42:1",
+  "event_type": "stream.open", "event_key": "main", "visibility": "public",
+  "payload": { "kind": "text" }
+}
+```
+
+```json
+{
+  "channel_id": "room-42", "channel_type": 2, "from_uid": "author-42",
+  "client_msg_no": "reply-42", "event_id": "reply-42:2",
+  "event_type": "stream.delta", "event_key": "main", "visibility": "public",
+  "payload": { "kind": "text", "delta": "你好🙂" }
+}
+```
+
+```json
+{
+  "channel_id": "room-42", "channel_type": 2, "from_uid": "author-42",
+  "client_msg_no": "reply-42", "event_id": "reply-42:3",
+  "event_type": "stream.finish", "visibility": "public",
+  "payload": { "snapshot": { "kind": "text", "text": "你好🙂" } }
+}
+```
+
+模型调用与事件追加一律留在后端，见 [Agent 流式回复](/zh/sdk/easy/agent-streaming)。
+
+## 5. 投影、终态与恢复
+
+| 事件 / 场景 | 应用行为 |
+| --- | --- |
+| 基础消息或 `stream.open` | 按 `client_msg_no` 创建或定位气泡，不清空已有文本 |
+| `stream.delta` | 按 Event ID 去重，并使用 UTF-8 **字节偏移** `text_offset` 合并增量（`你好🙂` 占 10 字节，不是 ArkTS UTF-16 字符长度） |
+| 缺口 / 重叠增量 | 跳过已覆盖字节；遇到缺口等待完整快照 |
+| `stream.snapshot` / `stream.finish` | 以 `payload.snapshot` 的完整 `text` 替换并标记完成 |
+| 取消 / 失败终态 | `stream.cancel` / `stream.error` 后再写 `stream.finish`；终态不可被迟到事件覆盖 |
+
+**在线事件为尽力投递，没有 RECVACK 或离线队列。** 每次连接或重连成功后，由业务后端鉴权并调用一次 [/channel/messagesync](/zh/api/product-http/messages/syncQuickstartChannelMessages)（`event_summary_mode: "full"`），恢复期间先缓冲实时事件，再先应用历史快照后回放增量。完整有界投影实现见示例工程 `entry/src/main/ets/stream/StreamTimeline.ets`。
+
+## 6. 运行原生演示
+
+按 [官方示例 HarmonyOS 步骤](/zh/sdk/easy/examples#harmonyos) 构建并安装 `entry` Demo HAP，进入 **AI 流式聊天 Demo** 页面，填写设备可达的 WebSocket 与开发 HTTP API 地址，可完整体验完整流、模拟取消、模拟失败及断线重连快照恢复。

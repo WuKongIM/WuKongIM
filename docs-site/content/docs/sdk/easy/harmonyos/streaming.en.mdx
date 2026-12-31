@@ -1,0 +1,178 @@
+---
+title: HarmonyOS Streaming Messages
+description: Receive live stream events with the native HarmonyOS EasySDK, create stream parents, and use your backend for appends, terminal snapshots, and reconnect recovery.
+---
+
+Use **WK_EASYSDK_HARMONYOS_VERSION** with `SendOptions`, `MessageSetting`, and `onCustomEvent` to update one reply bubble incrementally. Complete the [HarmonyOS quickstart](/en/sdk/easy/harmonyos/getting-started) first and confirm your cluster enables online EVENT delivery.
+
+## 1. Install and assign ownership
+
+```bash
+ohpm install @wukongim/easysdk@WK_EASYSDK_HARMONYOS_VERSION
+```
+
+| Owner | Responsibility |
+| --- | --- |
+| HarmonyOS client | Authenticate with the current user's credentials; receive base messages and live `CustomEvent` notifications; maintain bounded bubble projections |
+| Trusted application backend | Authorize users, authors, and channels; append events in order; expose history and cancellation endpoints |
+| Agent backend | Hold model keys, consume model SSE, and write deltas and terminal snapshots |
+
+The examples use a group channel (`channel_type = 2`) authorized by your backend. Ordinary devices never hold bot tokens, model keys, or WuKongIM HTTP API credentials.
+
+## 2. Receive base messages and live events
+
+Create an independently owned reader with `WuKongEasySDK.createInstance()` and trigger history snapshot recovery on every `onConnect`:
+
+```typescript
+import {
+  EventListenerToken,
+  EventNotification,
+  Message,
+  WuKongChannelType,
+  WuKongConfig,
+  WuKongEasySDK
+} from '@wukongim/easysdk';
+
+export class StreamReader {
+  private readonly sdk: WuKongEasySDK = WuKongEasySDK.createInstance();
+  private readonly tokens: Array<EventListenerToken> = [];
+
+  constructor(
+    config: WuKongConfig,
+    channelId: string,
+    onConnected: () => void,
+    onBase: (message: Message) => void,
+    onStreamEvent: (event: EventNotification) => void
+  ) {
+    this.sdk.init(config);
+    this.tokens.push(this.sdk.onConnect(() => {
+      onConnected();
+    }));
+    this.tokens.push(this.sdk.onMessage((message: Message) => {
+      if (
+        message.channelId === channelId &&
+        message.channelType === WuKongChannelType.GROUP &&
+        message.setting !== undefined &&
+        message.setting.stream &&
+        message.clientMsgNo !== undefined &&
+        message.clientMsgNo.length > 0
+      ) {
+        onBase(message);
+      }
+    }));
+    this.tokens.push(this.sdk.onCustomEvent((event: EventNotification) => {
+      const data = event.dataAsRecord();
+      if (data === null) {
+        return;
+      }
+      if (data['channel_id'] !== channelId || Number(data['channel_type']) !== WuKongChannelType.GROUP) {
+        return;
+      }
+      const key = data['client_msg_no'];
+      if (typeof key !== 'string' || key.length === 0 || !event.type.startsWith('stream.')) {
+        return;
+      }
+      if (data['event_key'] !== 'main' && event.type !== 'stream.finish') {
+        return;
+      }
+      onStreamEvent(event);
+    }));
+  }
+
+  public async connect(): Promise<void> {
+    await this.sdk.connect();
+  }
+
+  public close(): void {
+    for (let i = 0; i < this.tokens.length; i++) {
+      this.sdk.removeListener(this.tokens[i]);
+    }
+    this.sdk.destroy();
+  }
+}
+```
+
+The SDK decodes JSON-string `event.data` envelopes automatically; read fields via `event.dataAsRecord()` without Base64-decoding again. Online events never trigger `recvack`.
+
+## 3. Create the stream parent message
+
+The producer must finish authenticating first. Generate and persist `clientMsgNo` once per reply and reuse it on retries:
+
+```typescript
+import {
+  MessagePayload,
+  MessageSetting,
+  SendOptions,
+  SendResult,
+  WuKongChannelType,
+  WuKongEasySDK
+} from '@wukongim/easysdk';
+
+export async function sendStreamParent(
+  producer: WuKongEasySDK,
+  channelId: string,
+  clientMsgNo: string
+): Promise<SendResult> {
+  // Throws WuKongServerError on server rejection; resolves only when reasonCode === 1
+  return producer.send(
+    channelId,
+    WuKongChannelType.GROUP,
+    MessagePayload.text(''),
+    new SendOptions({
+      clientMsgNo: clientMsgNo,
+      setting: new MessageSetting({ stream: true })
+    })
+  );
+}
+```
+
+`send()` resolves with `SendResult` only when the server accepts the message (`reasonCode === 1`) and throws `WuKongServerError` otherwise; append events only after the parent send succeeds. `MessageSetting({ stream: true })` requires a durable base message; combining it with `Header({ noPersist: true })` or `syncOnce: true` throws `WuKongConfigurationError` immediately.
+
+## 4. Append events from the backend
+
+The **trusted backend** calls [POST /message/event](/en/api/product-http/messages/appendMessageEvent) sequentially for `stream.open`, `stream.delta`, and `stream.finish`:
+
+```json
+{
+  "channel_id": "room-42", "channel_type": 2, "from_uid": "author-42",
+  "client_msg_no": "reply-42", "event_id": "reply-42:1",
+  "event_type": "stream.open", "event_key": "main", "visibility": "public",
+  "payload": { "kind": "text" }
+}
+```
+
+```json
+{
+  "channel_id": "room-42", "channel_type": 2, "from_uid": "author-42",
+  "client_msg_no": "reply-42", "event_id": "reply-42:2",
+  "event_type": "stream.delta", "event_key": "main", "visibility": "public",
+  "payload": { "kind": "text", "delta": "你好🙂" }
+}
+```
+
+```json
+{
+  "channel_id": "room-42", "channel_type": 2, "from_uid": "author-42",
+  "client_msg_no": "reply-42", "event_id": "reply-42:3",
+  "event_type": "stream.finish", "visibility": "public",
+  "payload": { "snapshot": { "kind": "text", "text": "你好🙂" } }
+}
+```
+
+Keep model calls and event writes on your backend. See [Agent Streaming Replies](/en/sdk/easy/agent-streaming).
+
+## 5. Projection, terminal states, and recovery
+
+| Event / condition | Application behavior |
+| --- | --- |
+| Base message or `stream.open` | Locate or create the bubble by `client_msg_no` without clearing existing text |
+| `stream.delta` | Deduplicate by Event ID and merge using UTF-8 **byte** `text_offset` (`你好🙂` is 10 UTF-8 bytes, not ArkTS UTF-16 length) |
+| Overlap / gap | Skip bytes already covered; wait for a snapshot when a gap occurs |
+| `stream.snapshot` / `stream.finish` | Replace text with the full `payload.snapshot.text` and mark finished |
+| Cancellation / error | Write `stream.cancel` / `stream.error` then `stream.finish`; never overwrite terminal states with late events |
+
+**Online events are best effort, with no RECVACK or offline queue.** On every connect or reconnect, call [/channel/messagesync](/en/api/product-http/messages/syncQuickstartChannelMessages) with `event_summary_mode: "full"` via your backend, buffering live events during recovery and replaying them after applying snapshots. See `entry/src/main/ets/stream/StreamTimeline.ets` in the example app for a complete bounded implementation.
+
+## 6. Run the native demo
+
+Build and install the `entry` Demo HAP following the [official HarmonyOS example steps](/en/sdk/easy/examples#harmonyos), then open **AI 流式聊天 Demo** to exercise complete streams, simulated cancellation, simulated errors, and reconnect snapshot recovery.

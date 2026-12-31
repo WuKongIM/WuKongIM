@@ -382,15 +382,15 @@ function publishedEasySDKGroup(): NavigationGroup {
     'easy',
     'WuKongEasySDK',
     'WuKongEasySDK',
-    '默认推荐的薄封装通信层 SDK（共享 100% 服务端能力）：支持八大平台，使用固定版本的 SDK 完成实时收发并与 HTTP API 组合落地完整 IM。',
-    'Recommended thin transport SDK (100% shared server capabilities): choose an eight-platform quickstart with pinned SDK versions and pair with HTTP API for complete IM.',
+    '默认推荐的薄封装通信层 SDK（共享 100% 服务端能力）：支持九大平台，使用固定版本的 SDK 完成实时收发并与 HTTP API 组合落地完整 IM。',
+    'Recommended thin transport SDK (100% shared server capabilities): choose a nine-platform quickstart with pinned SDK versions and pair with HTTP API for complete IM.',
     [
       publishedPage(
         'examples',
         '运行官方示例',
         'Run Official Examples',
-        '准备开发集群和两个账号，运行八个平台的示例并检查双向收发与退出清理。',
-        'Prepare a development cluster and two accounts, run examples for eight platforms, and check messaging and cleanup.',
+        '准备开发集群和两个账号，运行九个平台的示例并检查双向收发与退出清理。',
+        'Prepare a development cluster and two accounts, run examples for nine platforms, and check messaging and cleanup.',
       ),
       publishedPage(
         'full-capabilities',
@@ -440,6 +440,20 @@ function publishedEasySDKGroup(): NavigationGroup {
         'Flutter Streaming',
         `使用 v${easySdkReleases.flutter.version} 的独立连接、流消息设置和自定义事件，完成逐段回复、终态快照与重连恢复。`,
         `Use v${easySdkReleases.flutter.version} independent peers, stream settings, custom events, terminal snapshots and reconnect recovery.`,
+      ),
+      publishedPage(
+        'harmonyos/getting-started',
+        'HarmonyOS 快速接入',
+        'HarmonyOS quickstart',
+        `安装 @wukongim/easysdk v${easySdkReleases.harmonyos.version}，完成单聊收发、监听清理和 Alice/Bob 双向消息。`,
+        `Install @wukongim/easysdk v${easySdkReleases.harmonyos.version} for person messaging, listener cleanup, and Alice/Bob messaging.`,
+      ),
+      publishedPage(
+        'harmonyos/streaming',
+        'HarmonyOS 流消息',
+        'HarmonyOS Streaming Messages',
+        `使用 v${easySdkReleases.harmonyos.version} 接收实时流事件、发送基础消息并恢复历史快照。`,
+        `Use v${easySdkReleases.harmonyos.version} for live stream events, parent messages, and history recovery.`,
       ),
       publishedPage(
         'javascript/getting-started',

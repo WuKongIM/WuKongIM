@@ -240,6 +240,8 @@ describe('documentation navigation contract', () => {
       ['android/streaming', `v${easySdkReleases.android.version}`],
       ['flutter/getting-started', `v${easySdkReleases.flutter.version}`],
       ['flutter/streaming', `v${easySdkReleases.flutter.version}`],
+      ['harmonyos/getting-started', `v${easySdkReleases.harmonyos.version}`],
+      ['harmonyos/streaming', `v${easySdkReleases.harmonyos.version}`],
       ['javascript/getting-started', `v${easySdkReleases.javascript.version}`],
       ['python/getting-started', easySdkReleases.python.version],
       ['csharp/getting-started', easySdkReleases.csharp.version],
@@ -255,6 +257,8 @@ describe('documentation navigation contract', () => {
       ['android/streaming', 'published'],
       ['flutter/getting-started', 'published'],
       ['flutter/streaming', 'published'],
+      ['harmonyos/getting-started', 'published'],
+      ['harmonyos/streaming', 'published'],
       ['javascript/getting-started', 'published'],
       ['agent-streaming', 'published'],
       ['rust/getting-started', 'published'],
@@ -269,8 +273,8 @@ describe('documentation navigation contract', () => {
         continue;
       }
       if (page.slug === 'examples') {
-        expect(page.description.zh).toContain('八个平台');
-        expect(page.description.en).toContain('eight platforms');
+        expect(page.description.zh).toContain('九个平台');
+        expect(page.description.en).toContain('nine platforms');
         continue;
       }
       if (page.slug === 'full-capabilities') {
@@ -305,6 +309,8 @@ describe('documentation navigation contract', () => {
       '/en/sdk/easy/android/streaming',
       '/en/sdk/easy/flutter/getting-started',
       '/en/sdk/easy/flutter/streaming',
+      '/en/sdk/easy/harmonyos/getting-started',
+      '/en/sdk/easy/harmonyos/streaming',
       '/en/sdk/easy/javascript/getting-started',
       '/en/sdk/easy/rust/getting-started',
       '/en/sdk/easy/csharp/getting-started',
@@ -551,6 +557,8 @@ describe('documentation navigation contract', () => {
         `/${locale}/sdk/easy/android/streaming`,
         `/${locale}/sdk/easy/flutter/getting-started`,
         `/${locale}/sdk/easy/flutter/streaming`,
+        `/${locale}/sdk/easy/harmonyos/getting-started`,
+        `/${locale}/sdk/easy/harmonyos/streaming`,
         `/${locale}/sdk/easy/javascript/getting-started`,
         `/${locale}/sdk/easy/agent-streaming`,
         `/${locale}/sdk/easy/rust/getting-started`,
@@ -924,6 +932,8 @@ describe('documentation navigation contract', () => {
     expect(isPublishedContentPath('sdk/easy/android/getting-started.en.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/easy/flutter/getting-started.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/easy/flutter/getting-started.en.mdx')).toBe(true);
+    expect(isPublishedContentPath('sdk/easy/harmonyos/getting-started.mdx')).toBe(true);
+    expect(isPublishedContentPath('sdk/easy/harmonyos/getting-started.en.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/easy/javascript/getting-started.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/easy/javascript/getting-started.en.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/wukongim/index.mdx')).toBe(true);

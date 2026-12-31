@@ -1,0 +1,214 @@
+---
+title: HarmonyOS quickstart
+description: Install a pinned version of @wukongim/easysdk, exchange bidirectional online messages with backend-issued credentials, and release resources cleanly.
+---
+
+This guide uses **WK_EASYSDK_HARMONYOS_VERSION** to connect Alice and Bob in two independent clients and exchange online messages over WebSocket JSON-RPC CONNECT.
+
+## 1. Prepare
+
+Prepare the following prerequisites:
+
+- HarmonyOS NEXT (API 12 / `5.0.0(12)`) or newer;
+- DevEco Studio (HarmonyOS NEXT SDK) with a Stage-model ArkTS project;
+- A healthy WuKongIM single-node or multi-node cluster (`/readyz` returns HTTP `200`) whose WebSocket Gateway is reachable from the HarmonyOS device or emulator;
+- A trusted application backend that issues separate `uid`, short-lived `token`, and `websocketUrl` values for Alice and Bob.
+
+Read [Authentication & Tokens](/en/guide/integration/authentication) first. All credentials come from your backend; never embed real tokens in a HAP, source code, HiLog, or crash reports.
+
+To test messaging before integrating into your own app, run the [official HarmonyOS example](/en/sdk/easy/examples#harmonyos).
+
+The default device category is **APP `0`**. Register tokens on your backend with the same `device_flag` (`0` APP, `1` WEB, `2` PC / 2-in-1).
+
+## 2. Install the SDK
+
+Run in your application module directory:
+
+```bash
+ohpm install @wukongim/easysdk@WK_EASYSDK_HARMONYOS_VERSION
+```
+
+### Network permissions
+
+Declare internet permissions in `entry/src/main/module.json5`:
+
+```json5
+"requestPermissions": [
+  {
+    "name": "ohos.permission.INTERNET"
+  },
+  {
+    "name": "ohos.permission.GET_NETWORK_INFO"
+  }
+]
+```
+
+Always use `wss://` in production; reserve cleartext `ws://` for local development.
+
+## 3. Connect and listen
+
+```typescript
+interface IMBootstrap {
+  uid: string;
+  token: string;
+  websocketUrl: string;
+}
+```
+
+Your trusted backend authenticates the user and chooses the WebSocket endpoint. The HarmonyOS client receives only its own credentials and never calls the WuKongIM HTTP API directly.
+
+`WuKongEasySDK.createInstance()` returns an independently owned peer; `WuKongEasySDK.getInstance()` is also available for a process-shared instance. Initialize each instance once; destroy the old instance and create a new one when rotating tokens or switching accounts. See [HarmonyOS Streaming Messages](/en/sdk/easy/harmonyos/streaming) for multi-peer patterns.
+
+```typescript
+import {
+  ConnectResult,
+  DisconnectInfo,
+  EventListenerToken,
+  Message,
+  MessagePayload,
+  WuKongChannelType,
+  WuKongConfig,
+  WuKongEasySDK,
+  WuKongError
+} from '@wukongim/easysdk';
+
+const MAX_DISPLAY_MESSAGES: number = 100;
+
+export class EasyChatOwner {
+  private sdk: WuKongEasySDK | null = null;
+  private tokens: Array<EventListenerToken> = [];
+  private connected: boolean = false;
+  private messages: Array<Message> = [];
+  private seenIds: Set<string> = new Set<string>();
+
+  public async start(bootstrap: IMBootstrap): Promise<void> {
+    this.stop();
+
+    const config = WuKongConfig.builder()
+      .serverUrl(bootstrap.websocketUrl)
+      .uid(bootstrap.uid)
+      .token(bootstrap.token)
+      .connectionTimeout(15000)
+      .requestTimeout(15000)
+      .maxReconnectAttempts(5)
+      .debugLogging(false)
+      .build();
+
+    const peer = WuKongEasySDK.createInstance();
+    peer.init(config);
+
+    this.tokens.push(peer.onConnect((_result: ConnectResult) => {
+      this.connected = true;
+    }));
+    this.tokens.push(peer.onDisconnect((_info: DisconnectInfo) => {
+      this.connected = false;
+    }));
+    this.tokens.push(peer.onMessage((message: Message) => {
+      this.recordMessage(message);
+    }));
+    this.tokens.push(peer.onError((_error: WuKongError) => {
+      // Handle by error.code / error.reasonCode without logging secrets
+    }));
+
+    this.sdk = peer;
+    try {
+      await peer.connect();
+    } catch (error) {
+      this.stop();
+      throw error;
+    }
+  }
+
+  private recordMessage(message: Message): void {
+    if (this.seenIds.has(message.messageId)) {
+      return;
+    }
+    this.seenIds.add(message.messageId);
+    this.messages.push(message);
+    if (this.messages.length > MAX_DISPLAY_MESSAGES) {
+      const oldest = this.messages.shift();
+      if (oldest !== undefined) {
+        this.seenIds.delete(oldest.messageId);
+      }
+    }
+  }
+
+  public isConnected(): boolean {
+    return this.connected && this.sdk !== null && this.sdk.isConnected();
+  }
+
+  public stop(): void {
+    if (this.sdk !== null) {
+      for (let i = 0; i < this.tokens.length; i++) {
+        this.sdk.removeListener(this.tokens[i]);
+      }
+      this.tokens = [];
+      this.sdk.destroy();
+      this.sdk = null;
+    }
+    this.connected = false;
+  }
+}
+```
+
+Register listeners after `init()` and before `connect()`, retaining every returned `EventListenerToken` for `removeListener()`. `connectionTimeout(15000)` bounds the full WebSocket handshake and CONNECT authentication phase. `debugLogging(false)` is the default; when enabled, the SDK emits sanitized operational metadata only and all public model `toString()` methods redact sensitive fields.
+
+## 4. Exchange the first message
+
+Add this method to `EasyChatOwner` and invoke it only after both peers report connected:
+
+```typescript
+public async sendText(targetUid: string, text: string): Promise<void> {
+  if (this.sdk === null || !this.isConnected()) {
+    throw new Error('EasySDK is not connected');
+  }
+  // Throws WuKongServerError on server rejection; resolves only when reasonCode === 1
+  const ack = await this.sdk.send(
+    targetUid,
+    WuKongChannelType.PERSON,
+    MessagePayload.text(text)
+  );
+  // Record sanitized sequence metadata only
+  void ack.messageId;
+  void ack.messageSeq;
+}
+```
+
+Expected runtime output (sanitized status and sequence metadata only; never print tokens or full message bodies):
+
+```text
+[Alice] onConnect ok (nodeId=1)
+[Bob]   onConnect ok (nodeId=1)
+[Alice] send ok (messageId=..., messageSeq=1, reasonCode=1)
+[Bob]   onMessage (fromUid=alice, channelType=1, messageSeq=1)
+[Bob]   send ok (messageId=..., messageSeq=2, reasonCode=1)
+[Alice] onMessage (fromUid=bob, channelType=1, messageSeq=2)
+```
+
+A resolved `send()` confirms server acceptance (`reasonCode === 1`; server rejections throw `WuKongServerError`), not recipient delivery. Verify recipient delivery independently in Bob's `onMessage` listener:
+
+1. Fetch separate `uid`, short-lived `token`, and `websocketUrl` values for Alice and Bob from your backend.
+2. Wait until both clients fire `onConnect`.
+3. Have Alice call `sendText('bob', 'Hello, Bob')` and confirm `reasonCode === 1`.
+4. Verify `fromUid`, `channelId`, `messageId`, and `message.payloadAsRecord()` on Bob.
+5. Send a reply from Bob to Alice to prove the reverse path.
+6. Call `stop()` on page teardown or sign-out and confirm no lingering sockets or duplicate callbacks remain.
+
+## 5. Clean up
+
+Call `stop()` in your ArkUI component's `aboutToDisappear()` or account sign-out handler: remove every `EventListenerToken` with `removeListener()` and call `sdk.destroy()` to close the socket and cancel pending timers. Create a fresh `WuKongEasySDK.createInstance()` when rotating tokens or switching users.
+
+## 6. Troubleshooting
+
+- **`SDK is not initialized`**: Follow the exact order `init() → onConnect / onMessage → connect()`.
+- **Emulator or device cannot reach `127.0.0.1`**: `127.0.0.1` inside an emulator or phone points to the device itself. On a local HarmonyOS emulator, reverse-forward host ports with `hdc rport tcp:5200 tcp:5200` and connect to `ws://127.0.0.1:5200`; on a physical phone, point the development URL to your workstation's LAN IP (for example `ws://192.168.x.x:5200`) and allow the port through your firewall.
+- **Authentication fails (`WuKongAuthenticationError`)**: Verify that `/user/token` on your backend registered the matching `device_flag` (`0` for default `WuKongDeviceFlag.APP`, or `2` when explicitly configured for `WuKongDeviceFlag.PC`).
+- **Duplicate messages**: Unregister every `EventListenerToken` during `aboutToDisappear()` and deduplicate displayed items by `message.messageId`.
+
+## Next
+
+For incremental streaming replies, continue to [HarmonyOS Streaming Messages](/en/sdk/easy/harmonyos/streaming).
+
+Read [Messaging](/en/guide/integration/messaging) and [Production Checks](/en/guide/integration/acceptance) next. For offline history recovery, conversation lists, unread counts, multi-device sync, or offline push, continue to [Full Capabilities (Sync, Chats & Push)](/en/sdk/easy/full-capabilities)—these features are provided natively by the WuKongIM server without switching SDKs. If you specifically want an SDK-managed local database, see the [full HarmonyOS WuKongIMSDK](/en/sdk/harmonyos).
+
+> `@wukongim/easysdk@WK_EASYSDK_HARMONYOS_VERSION` (`WuKongEasySDK-HarmonyOS@v1.0.0` / `a7f37db395c78ea8ca85cde9d3fe8f9d9c7c923a`, OHPM integrity `sha512-ho6CRI5V6xc4en3ncccbHryTKP7f7GrQ7XtdT/4IplvxriesiRm5K59Wnozxxl6019Nl1gocAqjU4jC9jTEBbg==`) has been verified independently by installing from public OHPM Central (`https://ohpm.openharmony.cn/ohpm/`), compiling consumer HAP/`ohosTest` artifacts on HarmonyOS NEXT (API 12+ / SDK 26.0.1), and running live emulator acceptance against `WuKongIM@1ed835100` (bidirectional person/group messaging, 1.3s heartbeat keepalive, streaming `CustomEvent`, `/channel/messagesync` recovery, zero HiLog secret leakage). This evidence is separate from the [2026-09-08 eight-platform validation archive](https://github.com/WuKongIM/WuKongIM/blob/main/docs/superpowers/reports/2026-09-08-easysdk-validation-history.md).

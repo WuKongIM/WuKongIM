@@ -1,6 +1,6 @@
 ---
 title: WuKongEasySDK
-description: Recommended thin client SDK sharing 100% of WuKongIM server capabilities. Pick one of 8 platforms to exchange messages and pair with HTTP API for complete IM and AI apps.
+description: Recommended thin client SDK sharing 100% of WuKongIM server capabilities. Pick one of 9 platforms to exchange messages and pair with HTTP API for complete IM and AI apps.
 ---
 
 **WuKongEasySDK is the recommended default client SDK for WuKongIM.** It intentionally keeps the client library as a thin transport layer—authenticating with WebSocket JSON-RPC CONNECT, exchanging messages, and receiving realtime events—without forcing an SDK-owned local database or state container on your app.
@@ -15,6 +15,7 @@ Durable storage, offline history sync, conversations, unread counts, 100k-member
   <Card title="iOS" description="WK_EASYSDK_IOS_VERSION · Swift / iOS 15+" href="/en/sdk/easy/ios/getting-started" />
   <Card title="Android" description="WK_EASYSDK_ANDROID_VERSION · Kotlin / API 21+" href="/en/sdk/easy/android/getting-started" />
   <Card title="Flutter" description="WK_EASYSDK_FLUTTER_VERSION · Dart 3+ / Flutter 3+" href="/en/sdk/easy/flutter/getting-started" />
+  <Card title="HarmonyOS" description="WK_EASYSDK_HARMONYOS_VERSION · ArkTS / API 12+" href="/en/sdk/easy/harmonyos/getting-started" />
   <Card title="Python" description="WK_EASYSDK_PYTHON_VERSION · Python 3.11+ / asyncio" href="/en/sdk/easy/python/getting-started" />
   <Card title="Rust" description="WK_EASYSDK_RUST_VERSION · Rust 1.86+ / Tokio" href="/en/sdk/easy/rust/getting-started" />
   <Card title="C#" description="WK_EASYSDK_CSHARP_VERSION · .NET 8+" href="/en/sdk/easy/csharp/getting-started" />
@@ -36,7 +37,7 @@ EasySDK intentionally omits an embedded SQLite database or conversation state ma
 | Offline push & content moderation | Server Webhooks (`msg.offline` / `msg.before_send`), completely independent of client SDK choice |
 | AI streaming & live events | EasySDK receives `stream.*` deltas natively via `CustomEvent` and recovers via `event_summary_mode: "full"` |
 
-See [Full Capabilities (Sync, Chats & Push)](/en/sdk/easy/full-capabilities) for the complete BFF + HTTP API blueprint and links to the 15 live demos. EasySDK is neither a chat UI nor a product backend; a successful `send` means the server returned a send result, not that the peer received, displayed, or processed the message. Visit [SDK selection](/en/sdk) only if you specifically want an SDK that manages a client-side local database and conversation state (`WuKongIMSDK`), raw TCP binary WKProto, or HarmonyOS.
+See [Full Capabilities (Sync, Chats & Push)](/en/sdk/easy/full-capabilities) for the complete BFF + HTTP API blueprint and links to the 15 live demos. EasySDK is neither a chat UI nor a product backend; a successful `send` means the server returned a send result, not that the peer received, displayed, or processed the message. Visit [SDK selection](/en/sdk) only if you specifically want an SDK that manages a client-side local database and conversation state (`WuKongIMSDK`) or raw TCP binary WKProto.
 
 Rust uses one `Client` per identity; clones share the socket. `subscribe()` returns a bounded receiver, `disconnect().await` permits later connection, and `destroy().await` closes permanently. The default device category is PC `2`. See the [Rust quickstart](/en/sdk/easy/rust/getting-started) for installation and lifecycle.
 
@@ -90,6 +91,7 @@ To validate the environment first, follow [Run the Official Examples](/en/sdk/ea
 | iOS | `onMessage` / `removeListener` | `disconnect()` |
 | Android | `addEventListener` / `removeEventListener` | `disconnect()` |
 | Flutter | `addEventListener` / `removeEventListener` | `disconnect()` + `dispose()` |
+| HarmonyOS | `onMessage` / `removeListener` | `destroy()` |
 | Web | `on` / `off` | `destroy()` |
 | Rust | `subscribe()` / drop receiver | `destroy().await` |
 | C# | `+=` / `-=` | `await using` / `DisposeAsync()` |
@@ -105,6 +107,7 @@ An application object usually owns the connection. Pages remove their own subscr
 | [iOS](https://github.com/WuKongIM/WuKongEasySDK-iOS) | `WK_EASYSDK_IOS_VERSION` | Swift Package Manager / CocoaPods |
 | [Android](https://github.com/WuKongIM/WuKongEasySDK-Android) | `WK_EASYSDK_ANDROID_VERSION` | Maven Central |
 | [Flutter](https://github.com/WuKongIM/WuKongEasySDK-Flutter) | `WK_EASYSDK_FLUTTER_VERSION` | pub.dev |
+| [HarmonyOS](https://github.com/WuKongIM/WuKongEasySDK-HarmonyOS) | `WK_EASYSDK_HARMONYOS_VERSION` | OHPM |
 | [Web](https://github.com/WuKongIM/WuKongEasySDK-JS) | `WK_EASYSDK_JAVASCRIPT_VERSION` | npm |
 | [Rust](https://github.com/WuKongIM/WuKongEasySDK-Rust) | `WK_EASYSDK_RUST_VERSION` | crates.io |
 | [C#](https://github.com/WuKongIM/WuKongEasySDK-CSharp) | `WK_EASYSDK_CSHARP_VERSION` | NuGet |

@@ -1,7 +1,7 @@
 import releases from './easy-sdk-releases.json';
 
 export const easySdkPlatforms = [
-  'ios', 'android', 'flutter', 'javascript', 'rust', 'csharp', 'cpp', 'python',
+  'ios', 'android', 'flutter', 'harmonyos', 'javascript', 'rust', 'csharp', 'cpp', 'python',
 ] as const;
 export type EasySdkPlatform = (typeof easySdkPlatforms)[number];
 
@@ -29,7 +29,7 @@ export function createEasySdkTokens(selected: EasySdkReleases): Readonly<Record<
   const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
   const revisionPattern = /^[a-f0-9]{40}$/;
   if (Object.keys(selected).sort().join() !== [...easySdkPlatforms].sort().join()) {
-    throw new Error('EasySDK releases must select exactly the eight supported platforms');
+    throw new Error('EasySDK releases must select exactly the nine supported platforms');
   }
   for (const platform of easySdkPlatforms) {
     const release = selected[platform];

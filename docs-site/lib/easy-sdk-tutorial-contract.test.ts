@@ -9,6 +9,7 @@ const platforms = [
   { key: 'ios', install: `exact: "${easySdkReleases.ios.version}"`, api: ['WuKongConfig', 'sdk.onMessage', 'sdk.connect()', 'sdk.send('], cleanup: ['sdk.removeListener', 'sdk.disconnect()'], bounds: ['connectionTimeout: 15', 'requestTimeout: 15'] },
   { key: 'android', install: `implementation("com.githubim:easysdk-android:${easySdkReleases.android.version}")`, api: ['WuKongConfig.Builder()', 'addEventListener', 'easySDK.connect()', 'easySDK.send('], cleanup: ['removeEventListener', 'easySDK.disconnect()'], bounds: ['withTimeout(20_000)', '.connectionTimeout(15_000)'] },
   { key: 'flutter', install: `wukong_easy_sdk: ${easySdkReleases.flutter.version}`, api: ['WuKongEasySDK.getInstance()', 'addEventListener', 'easySDK.connect()', 'easySDK.send('], cleanup: ['removeEventListener', 'easySDK.disconnect()', 'easySDK.dispose()'], bounds: ['Duration(seconds: 20)', '.timeout('] },
+  { key: 'harmonyos', install: `ohpm install @wukongim/easysdk@${easySdkReleases.harmonyos.version}`, api: ['WuKongConfig.builder()', 'onMessage', 'peer.connect()', 'this.sdk.send('], cleanup: ['removeListener', 'this.sdk.destroy()'], bounds: ['connectionTimeout(15000)', 'requestTimeout(15000)'] },
   { key: 'javascript', install: `npm install --save-exact easyjssdk@${easySdkReleases.javascript.version}`, api: ['WKIM.init', 'im.on', 'im.connect()', 'im.send('], cleanup: ['im.off', 'im.destroy()'], bounds: ['Promise.race', '10_000'] },
   { key: 'rust', install: `wukong-easy-sdk = "=${easySdkReleases.rust.version}"`, api: ['client.subscribe()', 'client.connect().await', 'client.send(', 'Event::Message'], cleanup: ['client.destroy().await', 'listener.abort()'], bounds: ['Backpressure', 'Lagged'] },
   { key: 'csharp', install: `package WuKongEasySDK --version ${easySdkReleases.csharp.version} --source https://api.nuget.org/v3/index.json`, api: ['new WKIM', 'im.Message +=', 'im.ConnectAsync()', 'im.SendAsync('], cleanup: ['im.Message -=', 'await using', 'im.DisconnectAsync()'], bounds: ['TimeSpan.FromSeconds(10)', 'WKIMBackpressureException'] },
@@ -23,7 +24,7 @@ const taskNames = {
 describe('EasySDK first-message reader contract', () => {
   for (const locale of ['zh', 'en'] as const) {
     const suffix = locale === 'en' ? '.en' : '';
-    test(`${locale}: eight tutorials share discoverable, executable task paths`, async () => {
+    test(`${locale}: nine tutorials share discoverable, executable task paths`, async () => {
       const overview = await content(`index${suffix}.mdx`);
       const examples = await content(`examples${suffix}.mdx`);
       const urls = getIndexedNavigationEntries(locale).map((entry) => entry.url);
@@ -39,7 +40,11 @@ describe('EasySDK first-message reader contract', () => {
         expect(page).toContain(`/${locale}/guide/integration/authentication`);
         expect(page).toContain(`/${locale}/guide/integration/messaging`);
         expect(page).toContain(`/${locale}/sdk/easy/full-capabilities`);
-        expect(page).toContain(`${archivePath}#${platform.key}`);
+        if (platform.key === 'harmonyos') {
+          expect(page).toContain(archivePath);
+        } else {
+          expect(page).toContain(`${archivePath}#${platform.key}`);
+        }
         expect(page).toContain('Alice');
         expect(page).toContain('Bob');
         expect(page).toContain('WuKongIM HTTP API');
@@ -69,12 +74,17 @@ describe('EasySDK first-message reader contract', () => {
       const ios = await content(`ios/getting-started${suffix}.mdx`);
       const android = await content(`android/getting-started${suffix}.mdx`);
       const flutter = await content(`flutter/getting-started${suffix}.mdx`);
+      const harmonyos = await content(`harmonyos/getting-started${suffix}.mdx`);
       const web = await content(`javascript/getting-started${suffix}.mdx`);
       for (const token of ['enableDebugLogging: false', 'enableJsonLogging: false', 'messages.count > 100']) expect(ios).toContain(token);
       expect(ios).not.toContain('error.localizedDescription');
       for (const token of ['current.token == bootstrap.token', 'current.serverUrl == bootstrap.websocketUrl', 'debugLogging(false)']) expect(android).toContain(token);
       expect(flutter).toContain('messagesById.length > 100');
       expect(flutter).toContain('debugLogging: false');
+      expect(harmonyos).toContain('MAX_DISPLAY_MESSAGES: number = 100');
+      expect(harmonyos).toContain('debugLogging(false)');
+      expect(harmonyos).toContain('[Alice] onConnect ok');
+      expect(harmonyos).not.toContain('ack.reasonCode !== 1');
       for (const token of ['singleton: false', 'debugLogging: false', 'type RecvMessage', 'output.textContent', 'button.disabled = true', 'button.onclick']) expect(web).toContain(token);
       expect(web).not.toContain('new Map');
       expect(web).not.toContain('2.0.4');
@@ -94,10 +104,32 @@ describe('EasySDK first-message reader contract', () => {
     });
   }
   test('bilingual pages retain the same code-block sequence', async () => {
-    for (const name of ['index', 'examples', 'full-capabilities', ...platforms.map((platform) => `${platform.key}/getting-started`)]) {
+    for (const name of ['index', 'examples', 'full-capabilities', 'harmonyos/streaming', ...platforms.map((platform) => `${platform.key}/getting-started`)]) {
       const [zh, en] = await Promise.all([content(`${name}.mdx`), content(`${name}.en.mdx`)]);
       const languages = (page: string) => [...page.matchAll(/^```([^\n]*)/gm)].map((match) => match[1]);
       expect(languages(zh)).toEqual(languages(en));
+    }
+  });
+  test('harmonyos streaming tutorial preserves navigation and core streaming contracts', async () => {
+    for (const locale of ['zh', 'en'] as const) {
+      const suffix = locale === 'en' ? '.en' : '';
+      const urls = getIndexedNavigationEntries(locale).map((entry) => entry.url);
+      expect(urls).toContain(`/${locale}/sdk/easy/harmonyos/streaming`);
+      const page = await content(`harmonyos/streaming${suffix}.mdx`);
+      for (const token of [
+        `ohpm install @wukongim/easysdk@${easySdkReleases.harmonyos.version}`,
+        'WuKongEasySDK.createInstance()',
+        'SendOptions',
+        'MessageSetting',
+        'onCustomEvent',
+        'stream.open',
+        'stream.delta',
+        'stream.finish',
+        'event_summary_mode: "full"',
+      ]) {
+        expect(page).toContain(token);
+      }
+      expect(page).not.toMatch(/gh workflow run|actions\/runs\/|\.acceptance\//);
     }
   });
   test('historical results retain independent package/server/harness identities', async () => {

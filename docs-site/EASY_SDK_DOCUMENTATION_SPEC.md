@@ -12,10 +12,10 @@ backend and UI; EasySDK handles online messaging, not offline synchronization.
 
 Keep the existing `/sdk/easy` routes and Chinese/English parity. The overview
 helps choose a platform. `examples` prepares a development single-node cluster,
-credentials with matching device categories, and eight runnable entry points.
+credentials with matching device categories, and nine runnable entry points.
 Each platform quickstart follows prepare, install, connect/listen, exchange,
 cleanup, and troubleshooting, in that order. Native streaming follows each
-quickstart at `/sdk/easy/android/streaming`, `/sdk/easy/ios/streaming` and `/sdk/easy/flutter/streaming`, keeping advanced projection and
+quickstart at `/sdk/easy/android/streaming`, `/sdk/easy/ios/streaming`, `/sdk/easy/flutter/streaming` and `/sdk/easy/harmonyos/streaming`, keeping advanced projection and
 backend event responsibilities out of the first-message path.
 
 Use one default installation path. Put alternative installations after these
@@ -74,3 +74,5 @@ machine-readable outputs. Record compilation separately from a live message run.
 Flutter 1.2.0 adds independent peers, typed stream settings, JSON-string EVENT decoding and a native streaming demo. Its exact pub.dev consumer, native iOS acceptance and Web build are distinct from historical Flutter 1.1.0 matrix results.
 
 Flutter 1.2.1 repairs the acceptance runner's executable discovery; its SDK and Dart demo code are unchanged from 1.2.0. Current selection requires independent exact 1.2.1 public-package verification.
+
+HarmonyOS (`@wukongim/easysdk`) 1.0.0 adds a strict ArkTS HarmonyOS NEXT (API 12+) HAR with independent peers (`createInstance`), typed stream `SendOptions` / `MessageSetting`, `onCustomEvent` decoding, and a native demo HAP (`BasicChatPage` + `StreamingChatPage` + `StreamTimeline`). Its exact public OHPM consumer acceptance (`https://ohpm.openharmony.cn/ohpm/@wukongim/easysdk/-/easysdk-1.0.0.har`, integrity `sha512-ho6CRI5V6xc4en3ncccbHryTKP7f7GrQ7XtdT/4IplvxriesiRm5K59Wnozxxl6019Nl1gocAqjU4jC9jTEBbg==`, `WuKongEasySDK-HarmonyOS@v1.0.0` / `a7f37db395c78ea8ca85cde9d3fe8f9d9c7c923a`, HAR SHA-256 `272e642dad28dec6e4d861bc3c93942bafe82255b1b4ae98b29b70c6ebbd4240`, HarmonyOS SDK 26.0.1 consumer HAP/`ohosTest` against `WuKongIM@1ed835100`) is distinct from the historical 2026-09-08 eight-platform matrix.

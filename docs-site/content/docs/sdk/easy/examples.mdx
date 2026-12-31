@@ -1,6 +1,6 @@
 ---
 title: 运行官方示例
-description: 准备服务端与两个账号，运行八个平台的示例并确认在线双向消息。
+description: 准备服务端与两个账号，运行九个平台的示例并确认在线双向消息。
 ---
 
 先让 Alice 与 Bob 在两个客户端里互发消息，再把对应教程的代码接入应用。以下示例只需要你选择一个平台；两个客户端也可以使用不同平台。
@@ -31,7 +31,7 @@ curl -fsS -X POST http://127.0.0.1:5001/user/token \
   -d '{"uid":"bob","token":"bob-token","device_flag":0,"device_level":1}'
 ```
 
-iOS、Android、Flutter 默认 APP `0`，Web 默认 WEB `1`，Rust、C#、C++、Python 默认 PC `2`。默认产品装配会精确校验相同 UID 与设备类别的已存 Token；生产部署仍需保护该接口、实现过期与轮换策略，并单独证明无效、撤销和按业务规则过期的 Token 会被拒绝。
+iOS、Android、Flutter、HarmonyOS 默认 APP `0`，Web 默认 WEB `1`，Rust、C#、C++、Python 默认 PC `2`。默认产品装配会精确校验相同 UID 与设备类别的已存 Token；生产部署仍需保护该接口、实现过期与轮换策略，并单独证明无效、撤销和按业务规则过期的 Token 会被拒绝。
 
 根据客户端运行位置填写 WebSocket 地址：
 
@@ -39,6 +39,7 @@ iOS、Android、Flutter 默认 APP `0`，Web 默认 WEB `1`，Rust、C#、C++、
 | --- | --- |
 | 浏览器、Node.js、macOS App、iOS Simulator | `ws://127.0.0.1:5200` |
 | Android Emulator | `ws://10.0.2.2:5200` |
+| HarmonyOS Emulator | 先执行 `hdc rport tcp:5200 tcp:5200` 后使用 `ws://127.0.0.1:5200`（或使用开发机局域网 IP） |
 | 物理手机 | `ws://<开发机局域网 IP>:5200`，并确认防火墙与路由可达 |
 
 ## 3. 选择并运行示例
@@ -104,6 +105,23 @@ flutter run -d <device-id>
 为每个实际发布目标分别运行，不要用 iOS Simulator 结果替代 Android、Web 或桌面端验收。
 
 [Flutter 快速接入](/zh/sdk/easy/flutter/getting-started)
+
+### HarmonyOS [#harmonyos]
+
+```bash
+git clone https://github.com/WuKongIM/WuKongEasySDK-HarmonyOS.git
+cd WuKongEasySDK-HarmonyOS
+git checkout WK_EASYSDK_HARMONYOS_SOURCE_REF
+ohpm install --all
+hvigorw assembleHar --mode module -p module=easysdk@default -p product=default
+hvigorw assembleHap --mode module -p module=entry@default -p product=default
+hdc install -r entry/build/default/outputs/default/entry-default-unsigned.hap
+hdc shell aa start -a EntryAbility -b com.githubim.easysdk.demo
+```
+
+在 HarmonyOS NEXT（API 12+）本地模拟器中可直接安装未签名调试包 `entry-default-unsigned.hap`（或已签名调试包）；在真机上运行时，请先在 DevEco Studio 的 Signing Configs 中配置签名，再安装生成的 `entry-default-signed.hap`。模拟器可通过 `hdc rport tcp:5200 tcp:5200` 与 `hdc rport tcp:5001 tcp:5001` 映射宿主机端口，真机请填写开发机局域网 IP。进入 **基础在线收发 Demo** 可一键验证 Alice ↔ Bob 双向收发；进入 **AI 流式聊天 Demo** 可演示流式回复、取消、失败与重连快照恢复，详见 [HarmonyOS 流消息](/zh/sdk/easy/harmonyos/streaming)。
+
+[HarmonyOS 快速接入](/zh/sdk/easy/harmonyos/getting-started)
 
 ### Web [#javascript]
 
