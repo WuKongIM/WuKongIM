@@ -50,7 +50,7 @@ describe('documentation navigation contract', () => {
       'benchmarks',
       'architecture',
     ]);
-    expect(byKey.sdk.groups.map((group) => group.slug)).toEqual(['wukongim', 'easy']);
+    expect(byKey.sdk.groups.map((group) => group.slug)).toEqual(['easy', 'wukongim']);
     expect(byKey.api.groups.map((group) => group.slug)).toEqual([
       'product-http',
       'operations-http',
@@ -248,6 +248,7 @@ describe('documentation navigation contract', () => {
     expect(easy?.status).toBe('published');
     expect(easy?.children.map((page) => [page.slug, page.status])).toEqual([
       ['examples', 'published'],
+      ['full-capabilities', 'published'],
       ['ios/getting-started', 'published'],
       ['ios/streaming', 'published'],
       ['android/getting-started', 'published'],
@@ -272,6 +273,11 @@ describe('documentation navigation contract', () => {
         expect(page.description.en).toContain('eight platforms');
         continue;
       }
+      if (page.slug === 'full-capabilities') {
+        expect(page.description.zh).toContain('WuKongIM HTTP API');
+        expect(page.description.en).toContain('WuKongIM HTTP API');
+        continue;
+      }
       if (page.slug === 'rust/getting-started') {
         expect(page.description.zh).toContain(`${easySdkReleases.rust.version} 正式包`);
         expect(page.description.en).toContain(easySdkReleases.rust.version);
@@ -292,6 +298,7 @@ describe('documentation navigation contract', () => {
     for (const url of [
       '/en/sdk/easy',
       '/en/sdk/easy/examples',
+      '/en/sdk/easy/full-capabilities',
       '/en/sdk/easy/ios/getting-started',
       '/en/sdk/easy/ios/streaming',
       '/en/sdk/easy/android/getting-started',
@@ -535,6 +542,21 @@ describe('documentation navigation contract', () => {
         `/${locale}/server/architecture/message-flow`,
         `/${locale}/server/architecture/user-routing`,
         `/${locale}/sdk`,
+        `/${locale}/sdk/easy`,
+        `/${locale}/sdk/easy/examples`,
+        `/${locale}/sdk/easy/full-capabilities`,
+        `/${locale}/sdk/easy/ios/getting-started`,
+        `/${locale}/sdk/easy/ios/streaming`,
+        `/${locale}/sdk/easy/android/getting-started`,
+        `/${locale}/sdk/easy/android/streaming`,
+        `/${locale}/sdk/easy/flutter/getting-started`,
+        `/${locale}/sdk/easy/flutter/streaming`,
+        `/${locale}/sdk/easy/javascript/getting-started`,
+        `/${locale}/sdk/easy/agent-streaming`,
+        `/${locale}/sdk/easy/rust/getting-started`,
+        `/${locale}/sdk/easy/csharp/getting-started`,
+        `/${locale}/sdk/easy/cpp/getting-started`,
+        `/${locale}/sdk/easy/python/getting-started`,
         `/${locale}/sdk/wukongim`,
         `/${locale}/sdk/wukongim/concepts`,
         `/${locale}/sdk/android`,
@@ -588,20 +610,6 @@ describe('documentation navigation contract', () => {
         `/${locale}/sdk/harmonyos/advanced/media-and-history`,
         `/${locale}/sdk/harmonyos/api-reference`,
         `/${locale}/sdk/wukongim/upgrade`,
-        `/${locale}/sdk/easy`,
-        `/${locale}/sdk/easy/examples`,
-        `/${locale}/sdk/easy/ios/getting-started`,
-        `/${locale}/sdk/easy/ios/streaming`,
-        `/${locale}/sdk/easy/android/getting-started`,
-        `/${locale}/sdk/easy/android/streaming`,
-        `/${locale}/sdk/easy/flutter/getting-started`,
-        `/${locale}/sdk/easy/flutter/streaming`,
-        `/${locale}/sdk/easy/javascript/getting-started`,
-        `/${locale}/sdk/easy/agent-streaming`,
-        `/${locale}/sdk/easy/rust/getting-started`,
-        `/${locale}/sdk/easy/csharp/getting-started`,
-        `/${locale}/sdk/easy/cpp/getting-started`,
-        `/${locale}/sdk/easy/python/getting-started`,
         `/${locale}/api`,
         `/${locale}/api/conventions`,
         `/${locale}/api/authentication`,
@@ -908,6 +916,8 @@ describe('documentation navigation contract', () => {
     expect(isPublishedContentPath('sdk/easy/index.en.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/easy/examples.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/easy/examples.en.mdx')).toBe(true);
+    expect(isPublishedContentPath('sdk/easy/full-capabilities.mdx')).toBe(true);
+    expect(isPublishedContentPath('sdk/easy/full-capabilities.en.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/easy/ios/getting-started.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/easy/ios/getting-started.en.mdx')).toBe(true);
     expect(isPublishedContentPath('sdk/easy/android/getting-started.mdx')).toBe(true);

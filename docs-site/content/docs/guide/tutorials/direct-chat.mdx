@@ -100,8 +100,8 @@ Bob 收到 Alice 的原文且只显示一次，再回发给 Alice；Alice 独立
 
 | SDK 路径 | 验收方式 |
 | --- | --- |
-| 完整版 SDK | 同步缺失持久消息，合并在线与恢复结果并去重 |
-| EasySDK | 验证在线重连；历史、会话和未读恢复由业务后端另行实现 |
+| WuKongEasySDK（推荐） | 重连后经受信 BFF 调用 `/channel/messagesync` 与 `/conversation/list` 补齐缺失持久消息并去重（服务端持久能力完全一致，见[完整能力接入](/zh/sdk/easy/full-capabilities)） |
+| WuKongIMSDK（全托管状态层） | 通过 SDK 内置 Provider 同步缺失持久消息，合并在线与恢复结果并去重 |
 
 NoPersist 没有持久历史与离线恢复。`message_seq` 只表示一个频道内的顺序。
 
@@ -112,7 +112,7 @@ NoPersist 没有持久历史与离线恢复。`message_seq` 只表示一个频�
   height={720}
   marks={[{ x: 53, y: 78 }, { x: 53, y: 83 }]}
 >
-  ① SYNCED 是恢复的消息。② Sync complete · 1 recovered 是本次实测结果。这是完整版 Web SDK 示例，不表示 EasySDK 自动同步历史。点击查看原图。
+  ① SYNCED 是恢复的消息。② Sync complete · 1 recovered 是本次实测结果。此截图展示的是托管状态层的 Web SDK 示例；使用 EasySDK 时，通过受信 BFF 调用 `/channel/messagesync` 可获得完全一致的离线恢复结果。点击查看原图。
 </TutorialScreenshot>
 
 <details>

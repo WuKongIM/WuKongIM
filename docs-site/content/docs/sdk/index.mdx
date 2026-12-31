@@ -1,22 +1,49 @@
 ---
 title: 选择 SDK
-description: 在完整版 WuKongIMSDK 与轻量 WuKongEasySDK 之间快速做出选择。
+description: 默认推荐 WuKongEasySDK；了解两套 SDK 如何共享 100% 相同的服务端能力，并按客户端封装厚度做出选择。
 ---
 
-WuKongIM 提供两套客户端 SDK。先看你的应用需要由 SDK 管理多少客户端状态，再进入对应文档。
+<Callout type="info" title="两套 SDK 拥有完全一致的服务端能力">
+  `WuKongEasySDK` 并不是“功能缩水版”。持久化存储、离线历史同步、会话列表、未读计数、十万人大群、多设备同步与互踢、Webhook 离线推送、消息编辑、派生 Thread 与 AI 流式回复均由 WuKongIM 服务端原生提供。两套 SDK 的核心区别**不在于功能多少，而在于 SDK 在客户端帮你封装多少状态**。
+</Callout>
+
+WuKongIM 提供两套客户端 SDK，**新项目默认推荐从 WuKongEasySDK 开始**。两者在服务端完全互通，同一频道下不同端可混合接入。
 
 <Cards>
-  <Card title="WuKongIMSDK" description="完整 SDK：管理连接、消息、本地会话、未读数和离线数据。" href="/zh/sdk/wukongim" />
-  <Card title="WuKongEasySDK" description="轻量 SDK：更少的接口，适合只需要在线连接和消息收发的应用。" href="/zh/sdk/easy" />
+  <Card title="WuKongEasySDK（推荐首选）" description="薄封装通信层 SDK：只管连接、收发与实时事件，不侵入应用自有数据库与状态管理；覆盖 8 大平台，搭配 HTTP API 使用全部服务端能力。" href="/zh/sdk/easy" />
+  <Card title="WuKongIMSDK（全托管状态层）" description="可选的 WKProto 状态层 SDK：在连接之上额外内置本地消息存储、会话列表、未读数与 Provider 同步框架，覆盖 5 端（含 HarmonyOS）。" href="/zh/sdk/wukongim" />
 </Cards>
+
+## 差异在哪里：客户端封装厚度，而不是服务端功能
+
+```mermaid
+flowchart TD
+  subgraph Easy["WuKongEasySDK（默认推荐 · 薄封装）"]
+    EState["应用自有状态与存储（Pinia / Redux / Room / CoreData）"]
+    EConn["薄通信层：连接 · 鉴权 · 重连 · 实时收发 · CustomEvent（WSS JSON-RPC）"]
+    EState --> EConn
+  end
+
+  subgraph Full["WuKongIMSDK（可选 · 全托管状态层）"]
+    FState["SDK 托管层：本地消息库 · 会话列表 · 未读数 · Provider 回调"]
+    FConn["通信层：连接 · 鉴权 · 重连 · 实时收发（WKProto TCP / WS）"]
+    FState --> FConn
+  end
+
+  Server["同一个 WuKongIM 集群 & HTTP API（100% 相同服务端能力）<br/>持久化 · 离线同步 · 会话/未读 · 十万人大群 · 多端互踢 · Webhook 推送 · AI 流式"]
+
+  EConn --> Server
+  FConn --> Server
+```
 
 ## 怎么选
 
-| 你的需求 | 推荐 |
-| --- | --- |
-| SDK 需要维护本地消息与聊天列表 | WuKongIMSDK |
-| 需要未读数、历史消息和离线恢复 | WuKongIMSDK |
-| 只需要在线连接、发送和接收 | WuKongEasySDK |
-| 希望用尽量少的 API 完成集成 | WuKongEasySDK |
+| 对比维度 | WuKongEasySDK（默认首选） | WuKongIMSDK（可选） |
+| --- | --- | --- |
+| **服务端能力** | **全部可用**（搭配受信后端调用 HTTP API 与 Webhook，见[完整能力接入](/zh/sdk/easy/full-capabilities)） | **全部可用**（历史与会话同样需通过 Provider 向业务后端拉取） |
+| **客户端封装范围** | 极薄通信层：长连接、鉴权、心跳重连、实时消息与 `CustomEvent` | 通信层 + SDK 内置本地存储、会话列表、未读数与频道资料缓存 |
+| **传输协议** | WebSocket JSON-RPC（生产使用 `wss://`） | WKProto 二进制（原生 TCP / WebSocket，内置协议层加密） |
+| **支持平台** | Web · iOS · Android · Flutter · Rust · C# · C++ · Python | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
+| **适用团队与场景** | **绝大多数新项目**：聊天、AI 流式回复、Agent 协作、客服、直播、通知与 IoT；或希望客户端存储与状态管理 100% 自主可控 | 明确希望把本地消息库、会话列表和未读状态机交给 SDK 托管，或需要原生 TCP 二进制协议、HarmonyOS、UniApp 支持 |
 
-如果你正在开发完整聊天产品，从 [WuKongIMSDK](/zh/sdk/wukongim) 开始。如果只是给现有产品增加轻量实时通信，从 [WuKongEasySDK](/zh/sdk/easy) 开始。
+不确定怎么选时，直接从 [WuKongEasySDK](/zh/sdk/easy) 开始，并阅读[完整能力接入（离线、会话与推送）](/zh/sdk/easy/full-capabilities)。只有当你明确希望由 SDK 托管客户端本地数据层、或需要 HarmonyOS / 原生 TCP 协议时，再选择 [WuKongIMSDK](/zh/sdk/wukongim)。

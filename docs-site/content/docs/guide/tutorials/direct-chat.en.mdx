@@ -100,8 +100,8 @@ Disconnect Bob, send a new persistent message from Alice, then reconnect Bob. Ve
 
 | SDK path | Recovery check |
 | --- | --- |
-| Full SDK | Synchronize missing persistent messages and merge/deduplicate online and recovered results |
-| EasySDK | Verify online reconnect; history, conversations, and unread recovery require your backend implementation |
+| WuKongEasySDK (recommended) | After reconnect, fetch missing persistent messages via your trusted BFF calling `/channel/messagesync` and `/conversation/list` and deduplicate (identical server durability; see [Full Capabilities](/en/sdk/easy/full-capabilities)) |
+| WuKongIMSDK (managed client state) | Synchronize missing persistent messages through SDK Providers and merge/deduplicate online and recovered results |
 
 NoPersist has no durable history or offline recovery. `message_seq` orders one Channel, not all chats.
 
@@ -112,7 +112,7 @@ NoPersist has no durable history or offline recovery. `message_seq` orders one C
   height={720}
   marks={[{ x: 53, y: 78 }, { x: 53, y: 83 }]}
 >
-  ① SYNCED is the recovered message. ② Sync complete · 1 recovered is this run’s result. This is the full Web SDK example, not automatic EasySDK history sync. Click for the original.
+  ① SYNCED is the recovered message. ② Sync complete · 1 recovered is this run’s result. This capture shows the managed-state Web SDK example; with EasySDK, calling `/channel/messagesync` via your trusted BFF recovers the exact same persisted messages. Click for the original.
 </TutorialScreenshot>
 
 <details>

@@ -45,7 +45,7 @@ flowchart TD
 | --- | --- |
 | 明确拒绝 | 按 [Reason Code](/zh/api/dictionaries/reason-codes)修正身份、权限或参数 |
 | 超时或结果不确定 | 保留原消息标识，先核对结果，再按 SDK 支持的重试方式处理 |
-| 断网或重连 | 完整版 SDK 同步缺失的持久消息；EasySDK 的历史与会话补齐需业务另行实现 |
+| 断网或重连 | 服务端持久消息完全一致：EasySDK 重连后经受信 BFF 调用 `/channel/messagesync` 补齐（见[完整能力接入](/zh/sdk/easy/full-capabilities)）；`WuKongIMSDK` 通过内置 Provider 同步缺失消息 |
 
 `message_id` 是服务端消息标识，`message_seq` 只表示**一个频道内的顺序**，不是全局顺序。`client_msg_no` 由发送方生成并保存，用于关联请求和重试。
 
@@ -112,11 +112,11 @@ WuKongIM 传递字节，业务系统定义消息结构。使用带版本的信�
 </details>
 
 <details>
-  <summary>完整版 SDK 的恢复检查</summary>
+  <summary>断线后的历史与会话恢复检查</summary>
 
-保存频道同步进度，断线后重新发现路由并 CONNECT，补齐缺失持久消息，按消息标识与频道序号合并去重，并正确处理 RECVACK。会话目录与频道消息使用不同游标。具体连接状态、退避和同步 API 见[完整版 SDK](/zh/sdk/wukongim)。
+两套 SDK 共享完全一致的服务端持久化与同步接口。使用默认推荐的 **WuKongEasySDK** 时，重连后由前端请求受信 BFF 调用 `POST /channel/messagesync` 与 `POST /conversation/list` 补齐并按 `message_idstr` / `message_seq` 去重，详见[完整能力接入](/zh/sdk/easy/full-capabilities)。
 
-EasySDK 不自动提供这套历史、会话与未读恢复；业务需要时通过自己的后端补齐。
+如果选用托管本地状态层的 [WuKongIMSDK](/zh/sdk/wukongim)，则由 SDK 保存频道同步进度并在重连后触发 Provider 回调补齐缺失持久消息；会话目录与频道消息仍使用不同游标，并正确处理 RECVACK。
 
 </details>
 

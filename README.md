@@ -323,14 +323,16 @@ curl -fsS -X POST http://127.0.0.1:5001/message/send \
 ```
 
 > [!IMPORTANT]
-> Always keep the WuKongIM HTTP API behind your trusted backend or an authenticated API gateway — it intentionally delegates user identity and business authorization to your application. Walk through the runnable end-to-end sample in the [JavaScript / Web quickstart](https://docs.githubim.com/en/sdk/javascript/quickstart/).
+> Always keep the WuKongIM HTTP API behind your trusted backend or an authenticated API gateway — it intentionally delegates user identity and business authorization to your application. For offline recovery, conversations, unread counts, and push with EasySDK, see [Full Capabilities with HTTP API](https://docs.githubim.com/en/sdk/easy/full-capabilities/).
 
 ### Official Client SDKs
 
-| SDK | Best For | Supported Platforms |
+> Both SDK families connect to the same WuKongIM cluster and **share 100% of server capabilities** (persistence, offline sync, conversations & unread counts, 100k-member groups, multi-device kick, Webhook push, and AI streaming). They differ only in client-side state wrapping — **start new projects with `WuKongEasySDK` by default**.
+
+| SDK | Client Wrapper & Positioning | Supported Platforms |
 | --- | --- | --- |
-| [**WuKongIMSDK**](https://docs.githubim.com/en/sdk/wukongim/) | Full chat UX: local storage, conversations, unread counts & offline sync | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
-| [**WuKongEasySDK**](https://docs.githubim.com/en/sdk/easy/) | Lightweight real-time connections, AI streaming, notifications & IoT | Android · iOS · JavaScript / Web · Flutter · Rust · C# · C++ · Python |
+| [**WuKongEasySDK**](https://docs.githubim.com/en/sdk/easy/) (**Recommended**) | Thin transport SDK: handles connections, messaging & live events without forcing a client DB; pair with HTTP API for all server features | Web · iOS · Android · Flutter · Python · Rust · C# · C++ |
+| [**WuKongIMSDK**](https://docs.githubim.com/en/sdk/wukongim/) (Optional) | Managed client-state SDK (WKProto): adds local storage, chat list, unread counters & sync hooks on top of connections | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
 
 ---
 

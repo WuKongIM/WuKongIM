@@ -1,22 +1,49 @@
 ---
 title: Choose an SDK
-description: Quickly choose between the full WuKongIMSDK and the lightweight WuKongEasySDK.
+description: Start with WuKongEasySDK by default; both SDK families share 100% of WuKongIM server capabilities and differ only in client-side state wrapping and transport protocol.
 ---
 
-WuKongIM provides two client SDK families. Choose by how much client-side state the SDK should manage, then open the matching guide.
+<Callout type="info" title="Both SDKs share identical server-side capabilities">
+  `WuKongEasySDK` is not a feature-reduced SDK. Durable storage, offline history sync, conversations, unread counts, 100k-member groups, multi-device sync and kick, Webhook offline push, message edits, derived Threads, and AI streaming all live natively on the WuKongIM server. The real difference is **not how many features exist, but how much client-side state the SDK owns**.
+</Callout>
+
+WuKongIM provides two client SDK families, and **new projects should start with WuKongEasySDK by default**. Both families interoperate seamlessly on the same server and inside the same channels.
 
 <Cards>
-  <Card title="WuKongIMSDK" description="Full SDKs for connections, messages, local chats, unread counts, and offline data." href="/en/sdk/wukongim" />
-  <Card title="WuKongEasySDK" description="Lightweight SDKs with fewer APIs for online connections and messaging." href="/en/sdk/easy" />
+  <Card title="WuKongEasySDK (Recommended)" description="Thin transport SDK: owns connections, messaging, and realtime events without forcing a client database. Covers 8 platforms and pairs with HTTP API for full server features." href="/en/sdk/easy" />
+  <Card title="WuKongIMSDK (Managed Client State)" description="Optional WKProto SDK: adds SDK-managed local message storage, conversations, unread counts, and Provider sync hooks across 5 platforms (including HarmonyOS)." href="/en/sdk/wukongim" />
 </Cards>
+
+## Where they differ: client wrapping, not server features
+
+```mermaid
+flowchart TD
+  subgraph Easy["WuKongEasySDK (Recommended · Thin Transport)"]
+    EState["App-owned state & storage (Pinia / Redux / Room / CoreData)"]
+    EConn["Thin transport: connect · auth · reconnect · realtime messaging · CustomEvent (WSS JSON-RPC)"]
+    EState --> EConn
+  end
+
+  subgraph Full["WuKongIMSDK (Optional · Managed State)"]
+    FState["SDK-managed layer: local store · conversations · unread counts · Provider hooks"]
+    FConn["Transport: connect · auth · reconnect · realtime messaging (WKProto TCP / WS)"]
+    FState --> FConn
+  end
+
+  Server["Same WuKongIM Cluster & HTTP API (100% shared server capabilities)<br/>Durability · Offline Sync · Conversations & Unread · 100k Groups · Multi-Device · Webhook Push · AI Streaming"]
+
+  EConn --> Server
+  FConn --> Server
+```
 
 ## Which one should I use?
 
-| Your requirement | Recommended |
-| --- | --- |
-| The SDK should maintain local messages and the chat list | WuKongIMSDK |
-| You need unread counts, history, and offline recovery | WuKongIMSDK |
-| You only need an online connection plus send and receive | WuKongEasySDK |
-| You want the smallest possible integration surface | WuKongEasySDK |
+| Dimension | WuKongEasySDK (Default choice) | WuKongIMSDK (Optional) |
+| --- | --- | --- |
+| **Server capabilities** | **All available** (pair with your trusted backend calling HTTP API & Webhooks; see [Full Capabilities](/en/sdk/easy/full-capabilities)) | **All available** (history and conversations still fetch from your backend via Providers) |
+| **Client-side wrapper** | Thin transport only: connection, auth, reconnect, live messages, and `CustomEvent` | Transport + SDK-managed local storage, chat list, unread counters, and channel cache |
+| **Transport protocol** | WebSocket JSON-RPC (`wss://` in production) | WKProto binary (native TCP / WebSocket with protocol-layer encryption) |
+| **Supported platforms** | Web · iOS · Android · Flutter · Rust · C# · C++ · Python | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
+| **Best fit** | **Most new applications**: chat, AI streaming, multi-agent apps, support desks, live rooms, notifications, and IoT—especially when you want full control over client state and storage | Teams that specifically want the SDK to own local chat databases and conversation state, or require native TCP binary, HarmonyOS, or UniApp |
 
-For a complete chat product, start with [WuKongIMSDK](/en/sdk/wukongim). To add lightweight realtime communication to an existing product, start with [WuKongEasySDK](/en/sdk/easy).
+When in doubt, start with [WuKongEasySDK](/en/sdk/easy) and read [Full Capabilities (Sync, Chats & Push)](/en/sdk/easy/full-capabilities). Choose [WuKongIMSDK](/en/sdk/wukongim) only when you explicitly want SDK-managed local client state, raw TCP binary, or HarmonyOS support.

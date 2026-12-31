@@ -55,12 +55,12 @@ describe('documentation site experience', () => {
     }
   });
 
-  test('renders an application-developer entry to the JavaScript golden path', async () => {
+  test('renders an application-developer entry to the primary EasySDK Web quickstart', async () => {
     const html = renderToStaticMarkup(
       await HomePage({ params: Promise.resolve({ lang: 'en' }) }),
     );
 
-    expect(html).toContain('href="/en/sdk/javascript/quickstart"');
+    expect(html).toContain('href="/en/sdk/easy/javascript/getting-started"');
     expect(html).not.toContain('phase-one');
     expect(html).not.toContain('Navigation ready · detailed content planned');
 

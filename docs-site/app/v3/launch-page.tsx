@@ -1399,13 +1399,46 @@ export function V3LaunchPage() {
             <div className="two-col">
               <div className="sdk-box">
                 <div className="sdk-head">
-                  <h3>WuKongIMSDK</h3>
-                  <span className="sdk-badge">{isZh ? '完整 IM 套件' : 'Full Chat SDK'}</span>
+                  <h3>WuKongEasySDK</h3>
+                  <span className="sdk-badge">
+                    {isZh ? '推荐首选 · 薄封装通信层' : 'Recommended · Thin Transport'}
+                  </span>
                 </div>
                 <p>
                   {isZh
-                    ? '内置本地消息存储、会话列表、未读计数、断线重连与离线历史同步，开箱支撑完整聊天产品。'
-                    : 'Local storage, conversations, unread counts, reconnect recovery, and offline synchronization out of the box.'}
+                    ? '共享 100% 服务端能力（持久化、离线同步、会话未读、大群、推送、AI 流式），仅在客户端保持极薄封装、不侵入应用存储与状态管理。'
+                    : 'Shares 100% of WuKongIM server capabilities (offline sync, chats, unread, 100k groups, push, AI streaming) with a thin client wrapper that leaves storage and state under your control.'}
+                </p>
+                <div className="plat-grid">
+                  {['Web / JS', 'iOS', 'Android', 'Flutter', 'Python', 'Rust', 'C#', 'C++'].map((p) => (
+                    <span className="plat" key={p}>
+                      {p}
+                    </span>
+                  ))}
+                </div>
+                <div style={{ marginTop: 8 }}>
+                  <a
+                    className="btn btn-secondary"
+                    href={`${docsBase}/sdk/easy/`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {isZh ? '查看接入指南 ↗' : 'Explore SDK Docs ↗'}
+                  </a>
+                </div>
+              </div>
+
+              <div className="sdk-box">
+                <div className="sdk-head">
+                  <h3>WuKongIMSDK</h3>
+                  <span className="sdk-badge">
+                    {isZh ? '可选 · 全托管状态层' : 'Optional · Managed State'}
+                  </span>
+                </div>
+                <p>
+                  {isZh
+                    ? '基于 WKProto 二进制协议，在长连接之上额外封装本地消息存储、会话列表与未读状态机，适合需要 SDK 托管客户端数据或 HarmonyOS 的场景。'
+                    : 'Built on WKProto binary transport with SDK-managed local message storage, chat lists, and unread counters—ideal when you want the SDK to own client chat state or target HarmonyOS.'}
                 </p>
                 <div className="plat-grid">
                   {['Android', 'iOS', 'JavaScript / Web', 'Flutter', 'HarmonyOS'].map((p) => (
@@ -1418,35 +1451,6 @@ export function V3LaunchPage() {
                   <a
                     className="btn btn-secondary"
                     href={`${docsBase}/sdk/wukongim/`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    {isZh ? '查看接入指南 ↗' : 'Explore SDK Docs ↗'}
-                  </a>
-                </div>
-              </div>
-
-              <div className="sdk-box">
-                <div className="sdk-head">
-                  <h3>WuKongEasySDK</h3>
-                  <span className="sdk-badge">{isZh ? '轻量实时连接' : 'Lightweight Real-Time'}</span>
-                </div>
-                <p>
-                  {isZh
-                    ? '极简接入在线连接、消息收发与实时事件，专为 AI 流式对话、应用通知、直播互动与 IoT 打造。'
-                    : 'Minimal footprint for authenticated connections, live events, notifications, IoT, and AI streaming.'}
-                </p>
-                <div className="plat-grid">
-                  {['Android', 'iOS', 'JS / Web', 'Flutter', 'Rust', 'C#', 'C++', 'Python'].map((p) => (
-                    <span className="plat" key={p}>
-                      {p}
-                    </span>
-                  ))}
-                </div>
-                <div style={{ marginTop: 8 }}>
-                  <a
-                    className="btn btn-secondary"
-                    href={`${docsBase}/sdk/easy/`}
                     target="_blank"
                     rel="noopener noreferrer"
                   >

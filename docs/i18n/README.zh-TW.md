@@ -323,14 +323,16 @@ curl -fsS -X POST http://127.0.0.1:5001/message/send \
 ```
 
 > [!IMPORTANT]
-> 請務必將 WuKongIM HTTP API 置於受信任的業務後端或已驗證的 API 閘道器之後——其設計刻意將使用者身分識別與業務授權交由您的應用程式主導。完整可執行的端對端範例請參閱 [JavaScript / Web 快速入門](https://docs.githubim.com/zh/sdk/javascript/quickstart/)。
+> 請務必將 WuKongIM HTTP API 置於受信任的業務後端或已驗證的 API 閘道器之後——其設計刻意將使用者身分識別與業務授權交由您的應用程式主導。搭配離線恢復、對話列表與推播的完整前後端協作請參閱 [WuKongEasySDK 完整能力接入](https://docs.githubim.com/zh/sdk/easy/full-capabilities/)。
 
 ### 官方多平台 SDK
 
-| SDK | 適用情境 | 支援平台 |
+> 兩套 SDK 連接同一套 WuKongIM 叢集，**共享 100% 相同的伺服器端能力**（持久化、離線同步、對話/未讀、十萬人大群、多端互踢、Webhook 推播與 AI 串流）。差異僅在於用戶端封裝厚度，**新專案預設推薦 `WuKongEasySDK`**。
+
+| SDK | 定位與封裝邊界 | 支援平台 |
 | --- | --- | --- |
-| [**WuKongIMSDK**](https://docs.githubim.com/zh/sdk/wukongim/) | 完整即時聊天體驗：本機資料庫、對話列表、未讀計數與離線同步 | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
-| [**WuKongEasySDK**](https://docs.githubim.com/zh/sdk/easy/) | 輕量即時連線、AI 串流回覆、系統通知與 IoT 整合 | Android · iOS · JavaScript / Web · Flutter · Rust · C# · C++ · Python |
+| [**WuKongEasySDK**](https://docs.githubim.com/zh/sdk/easy/)（**推薦首選**） | 薄封裝通訊層：只負責連線、收發與即時事件，不侵入應用程式自有儲存與狀態管理；搭配 HTTP API 使用全部伺服器端能力 | Web · iOS · Android · Flutter · Python · Rust · C# · C++ |
+| [**WuKongIMSDK**](https://docs.githubim.com/zh/sdk/wukongim/)（選用） | 全託管狀態層（WKProto）：在連線之上額外內建本機資料庫、對話列表、未讀計數與同步回呼 | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
 
 ---
 

@@ -32,9 +32,9 @@ Sending, live reception, and offline synchronization are **different events**. V
 
 | Integration | Step 5 acceptance |
 | --- | --- |
-| Full SDK | Disconnect Bob, send another message from Alice, then reconnect and restore persistent messages; verify order, deduplication, conversations, and unread |
-| EasySDK online path | Verify disconnect/reconnect/error callbacks, listener removal, and instance destruction; do not assume automatic offline sync |
-| EasySDK with product history | Also verify your backend's history fetch, deduplication, conversations, and unread; promise these only after implementing them |
+| EasySDK + BFF full integration (recommended) | Disconnect Bob, send another message from Alice, reconnect, and fetch via your trusted BFF (`/channel/messagesync` & `/conversation/list`); verify order, deduplication, conversations, and unread (see [Full Capabilities](/en/sdk/easy/full-capabilities)) |
+| EasySDK online-only path | Verify disconnect/reconnect/error callbacks, listener removal, and instance destruction; do not promise offline history before wiring `/channel/messagesync` |
+| WuKongIMSDK (managed client state) | Disconnect Bob, send another message from Alice, then reconnect and restore persistent messages via SDK Providers; verify order, deduplication, conversations, and unread |
 
 Ordinary and command-style NoPersist have no persistent history and cannot prove offline recovery.
 

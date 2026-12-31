@@ -143,7 +143,7 @@ Webhook 队列是节点本地内存状态，满队列、进程退出、取消或
 
 ## 4. 点击后恢复原消息
 
-推送只携带安全摘要与业务定位键。Alice 打开应用后重新认证，通过 SDK 同步能力或受信后端的 `/channel/messagesync` 读取原消息；EasySDK 的历史恢复由业务另行实现。
+推送只携带安全摘要与业务定位键。Alice 打开应用后重新认证，通过受信后端调用 `/channel/messagesync`（EasySDK 推荐路径，见[完整能力接入](/zh/sdk/easy/full-capabilities)）或 `WuKongIMSDK` 同步回调读取原消息。
 
 **核对：** 通知定位到正确消息，原文只显示一次；用户退出、权限变化或消息已撤销时仍按当前业务规则处理。
 

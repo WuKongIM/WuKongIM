@@ -143,7 +143,7 @@ Webhook queues are node-local memory. Queue saturation, process exit, cancellati
 
 ## 4. Recover the message after opening
 
-Push carries only a safe summary and product locator. When Alice opens the app, authenticate again and read the original message through SDK sync or a trusted backend's `/channel/messagesync`. The product implements history recovery separately for EasySDK.
+Push carries only a safe summary and product locator. When Alice opens the app, authenticate again and read the original message through a trusted backend calling `/channel/messagesync` (recommended EasySDK path; see [Full Capabilities](/en/sdk/easy/full-capabilities)) or through `WuKongIMSDK` sync callbacks.
 
 **Check:** The notification opens the correct message, displayed once. Apply current product rules after logout, permission changes, or message retraction.
 

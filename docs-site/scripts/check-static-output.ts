@@ -228,8 +228,8 @@ export async function checkStaticOutput() {
 
   for (const locale of locales) {
     const home = await text(`${locale}/index.html`);
-    if (!home.includes(`href="/${locale}/sdk/javascript/quickstart/"`)) {
-      throw new Error(`${locale} home is missing the JavaScript application-developer entry`);
+    if (!home.includes(`href="/${locale}/sdk/easy/javascript/getting-started/"`)) {
+      throw new Error(`${locale} home is missing the primary EasySDK Web entry`);
     }
     if (
       home.includes('phase-one') ||
@@ -1053,6 +1053,9 @@ export async function checkStaticOutput() {
 
   const criticalPages = locales.flatMap((locale) => [
     { path: `${locale}/index.html`, locale },
+    { path: `${locale}/sdk/index.html`, locale },
+    { path: `${locale}/sdk/easy/index.html`, locale },
+    { path: `${locale}/sdk/easy/full-capabilities/index.html`, locale },
     { path: `${locale}/sdk/wukongim/concepts/index.html`, locale },
     { path: `${locale}/sdk/javascript/quickstart/index.html`, locale },
     { path: `${locale}/sdk/javascript/advanced/offline-and-uniapp/index.html`, locale },

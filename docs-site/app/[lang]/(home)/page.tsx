@@ -33,11 +33,15 @@ const domainCategories = {
   api: { zh: '接口与协议', en: 'REFERENCE' },
 };
 const platforms = [
-  { label: 'JavaScript / Web', slug: 'javascript' },
-  { label: 'Android', slug: 'android' },
-  { label: 'iOS', slug: 'ios' },
-  { label: 'Flutter', slug: 'flutter' },
-  { label: 'HarmonyOS', slug: 'harmonyos' },
+  { label: 'Web / JS', path: 'sdk/easy/javascript/getting-started' },
+  { label: 'iOS', path: 'sdk/easy/ios/getting-started' },
+  { label: 'Android', path: 'sdk/easy/android/getting-started' },
+  { label: 'Flutter', path: 'sdk/easy/flutter/getting-started' },
+  { label: 'Python', path: 'sdk/easy/python/getting-started' },
+  { label: 'Rust', path: 'sdk/easy/rust/getting-started' },
+  { label: 'C#', path: 'sdk/easy/csharp/getting-started' },
+  { label: 'C++', path: 'sdk/easy/cpp/getting-started' },
+  { label: 'HarmonyOS', path: 'sdk/harmonyos/quickstart' },
 ];
 
 const copy = {
@@ -51,8 +55,8 @@ const copy = {
     overview: '接入应用',
     search: '搜索文档',
     searchHint: '查找概念、配置或 API',
-    codeComment: '// 连接成功后，向 Bob 发送消息',
-    codeCaption: 'SDK 代码片段',
+    codeComment: '// 连接成功后，通过 WuKongEasySDK 向 Bob 发送消息',
+    codeCaption: 'WuKongEasySDK 代码片段',
     codeGuide: '查看完整接入流程',
     sender: '发送端',
     cluster: '集群',
@@ -145,8 +149,8 @@ const copy = {
     overview: 'Integrate your app',
     search: 'Search documentation',
     searchHint: 'Find a concept, setting, or API',
-    codeComment: '// Once connected, send a message to Bob',
-    codeCaption: 'SDK code excerpt',
+    codeComment: '// Once connected, send a message to Bob with WuKongEasySDK',
+    codeCaption: 'WuKongEasySDK code excerpt',
     codeGuide: 'Read the full quickstart',
     sender: 'SENDER',
     cluster: 'CLUSTER',
@@ -328,26 +332,22 @@ export default async function HomePage({
                   </span>
                   {'\n\n'}
                   <span className="home-syntax-purple">await</span>
-                  {' sdk.chatManager.'}
+                  {' im.'}
                   <span className="home-syntax-blue">send</span>
-                  {'(\n  '}
-                  <span className="home-syntax-purple">new</span>{' '}
-                  <span className="home-syntax-yellow">MessageText</span>
                   {'('}
+                  <span className="home-syntax-green">&apos;bob&apos;</span>
+                  {', WKIMChannelType.Person, {\n  type: '}
+                  <span className="home-syntax-yellow">1</span>
+                  {',\n  content: '}
                   <span className="home-syntax-green">
                     &apos;Hello, WuKongIM!&apos;
                   </span>
-                  {'),\n  '}
-                  <span className="home-syntax-purple">new</span>{' '}
-                  <span className="home-syntax-yellow">Channel</span>
-                  {'('}
-                  <span className="home-syntax-green">&apos;bob&apos;</span>
-                  {', ChannelTypePerson),\n);'}
+                  {',\n});'}
                 </code>
               </pre>
               <Link
                 className="home-code-guide"
-                href={`/${locale}/sdk/javascript/quickstart`}
+                href={`/${locale}/sdk/easy/javascript/getting-started`}
               >
                 {content.codeGuide}
                 <ArrowUpRight size={14} aria-hidden="true" />
@@ -392,10 +392,7 @@ export default async function HomePage({
         <span>{content.platforms}</span>
         <div>
           {platforms.map((platform) => (
-            <Link
-              key={platform.slug}
-              href={`/${locale}/sdk/${platform.slug}/quickstart`}
-            >
+            <Link key={platform.path} href={`/${locale}/${platform.path}`}>
               {platform.label}
               <ArrowUpRight size={12} aria-hidden="true" />
             </Link>

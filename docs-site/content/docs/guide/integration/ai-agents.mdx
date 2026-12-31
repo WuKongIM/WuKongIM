@@ -15,7 +15,7 @@ description: 让 Claude Code、Codex、Cursor 等 AI 编程代理拿到准确的
 
 | 入口 | 地址 / 路径 | 用途 |
 | --- | --- | --- |
-| 官方应用开发 Skill | 仓库 `.agents/skills/wukongim-dev`（支持 `npx skills add WuKongIM/WuKongIM --skill wukongim-dev`） | 内置零配置沙盒启动、EasySDK / 完整版 SDK 选型、AI 流式闭环与 v3 防坑规则 |
+| 官方应用开发 Skill | 仓库 `.agents/skills/wukongim-dev`（支持 `npx skills add WuKongIM/WuKongIM --skill wukongim-dev`） | 内置零配置沙盒启动、主推 EasySDK 与 WuKongIMSDK 选型、AI 流式闭环与 v3 防坑规则 |
 | Context7 MCP 索引配置 | 仓库根目录 `context7.json` | 为 Context7 MCP 指定仅索引 v3 权威文档、可运行模板、官方 Skill 与 `wkagentmcp`，并预置防 v2 幻觉规则 |
 | LLM 导览与路由索引 | `https://docs.githubim.com/llms.txt` | 包含 v3 架构约束、固定 SDK 版本号、反幻觉清单与全站双语文档索引 |
 | LLM 全量知识库 | `https://docs.githubim.com/llms-full.txt` | 全站已发布文档、协议表与 OpenAPI 字段摘要的单文件合集（适合 Context7 / 本地 RAG） |
@@ -61,8 +61,8 @@ docker run -d --name wukongim-sandbox \
 | --- | --- | --- |
 | 类 ChatGPT 全栈 AI 流式网页应用（打字机流式回复 + 中途停止按钮 + 刷新页面断线恢复） | 最小全栈样板（`easyjssdk` + 受信 BFF + `WuKongBackendClient`） | `docs-site/examples/ai-streaming-web-quickstart` · [Vercel AI SDK（Next.js）教程](/zh/guide/tutorials/vercel-ai-sdk) |
 | 受信业务后端（Next.js / Hono / Express / FastAPI / LangGraph）一行桥接大模型流式输出、签发凭据、历史同步与 Webhook 验签 | 零依赖 `WuKongBackendClient`（`pipeTextStream` / `pipe_text_stream_async`） | `docs-site/examples/ai-stream-backend-ts` · `docs-site/examples/ai-stream-backend-python` · [FastAPI + LangGraph 教程](/zh/guide/tutorials/fastapi-langgraph) |
-| Web / 移动 / 后端轻量实时收发、AI 流式回复、直播弹幕、通知、IoT | [WuKongEasySDK](/zh/sdk/easy)（如 Web `easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION`） | [Web 快速接入](/zh/sdk/easy/javascript/getting-started) · [Agent 流式回复](/zh/sdk/easy/agent-streaming) |
-| 完整聊天产品（本地会话列表、未读红点、离线历史同步回调） | [WuKongIMSDK](/zh/sdk/wukongim)（如 Web `wukongimjssdk@1.3.5`） | [JavaScript 快速开始](/zh/sdk/javascript/quickstart) · `docs-site/examples/javascript-web-quickstart` |
+| 绝大多数 Web / 移动 / 后端应用（单聊群聊、AI 流式、客服、直播、通知、IoT；共享 100% 服务端能力） | **默认首选 [WuKongEasySDK](/zh/sdk/easy)**（如 Web `easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION`）+ 受信 BFF 调 HTTP API | [Web 快速接入](/zh/sdk/easy/javascript/getting-started) · [完整能力接入](/zh/sdk/easy/full-capabilities) · [Agent 流式回复](/zh/sdk/easy/agent-streaming) |
+| 明确需要 SDK 托管客户端本地数据库 / 会话状态机，或需要原生 TCP / HarmonyOS / UniApp | 可选 [WuKongIMSDK](/zh/sdk/wukongim)（如 Web `wukongimjssdk@1.3.5`） | [JavaScript 快速开始](/zh/sdk/javascript/quickstart) · `docs-site/examples/javascript-web-quickstart` |
 | 多 Agent 群聊（`ChannelTypeAgentGroup = 12`）、Vercel AI SDK / LangGraph 接入 | 零依赖 `AgentWorker` 或 [`wkagentmcp`](/zh/server/tools/wkagentmcp) | [多 Agent 协作](/zh/guide/tutorials/agent-groups) · `docs-site/examples/agent-worker-ts` · `docs-site/examples/agent-worker-python` |
 
 ## 4. v3 防幻觉核对清单（消除大模型 v2 旧记忆）

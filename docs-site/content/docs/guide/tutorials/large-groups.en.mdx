@@ -106,9 +106,9 @@ curl -sS http://127.0.0.1:5001/channel/messagesync \
 | --- | --- |
 | Bob | Receives `hello team`, shown once |
 | Carol | Independently receives the same text, shown once |
-| Reconnected receiver | Missing persistent messages recover through full-SDK sync or your backend history path |
+| Reconnected receiver | Missing persistent messages recover via your trusted BFF calling `/channel/messagesync` (recommended EasySDK path) or via managed-state SDK Providers |
 
-`message_seq` orders this group only. Online delivery, RECVACK, unread, and recovery are separate checks; EasySDK does not automatically supply offline history or conversation recovery.
+`message_seq` orders this group only. Online delivery, RECVACK, unread, and recovery are separate checks; server persistence is identical across SDKs—see [Full Capabilities](/en/sdk/easy/full-capabilities) for the EasySDK + BFF sync flow.
 
 ## 4. Verify removal
 

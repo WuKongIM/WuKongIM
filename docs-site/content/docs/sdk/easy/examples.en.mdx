@@ -188,7 +188,7 @@ Example interfaces may display test content; production logs must not record Tok
 
 **Send succeeds but nothing arrives:** ensure the peer is online, the destination is its UID, and the message listener is registered. SENDACK does not prove recipient delivery.
 
-**Messages are missing after being offline:** EasySDK does not fetch history. Recover through your backend or choose the full SDK.
+**Messages are missing after being offline:** The server already persisted default messages. EasySDK stays a thin transport layer and does not pull history automatically—follow [Full Capabilities (Sync, Chats & Push)](/en/sdk/easy/full-capabilities) to recover via your trusted backend calling `POST /channel/messagesync`.
 
 ## Next
 

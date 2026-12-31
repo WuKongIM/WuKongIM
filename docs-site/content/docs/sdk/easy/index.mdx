@@ -1,34 +1,42 @@
 ---
 title: WuKongEasySDK
-description: 选择平台，使用固定版本完成第一次在线双向收发。
+description: 默认推荐的薄封装客户端 SDK：共享 100% 服务端能力，选择八大平台之一快速完成实时收发并搭配 HTTP API 构建完整 IM 与 AI 应用。
 ---
 
-WuKongEasySDK 提供轻量的连接、在线消息和事件 API。你负责业务后端与界面，SDK 负责通过 WebSocket JSON-RPC CONNECT 建立认证连接并收发消息。先选择平台；需要准备服务端和测试账号时，跟随[运行官方示例](/zh/sdk/easy/examples)。
+**WuKongEasySDK 是 WuKongIM 默认推荐的客户端 SDK。** 它故意将客户端封装保持为极薄的通信层——通过 WebSocket JSON-RPC CONNECT 建立认证连接、收发消息与接收实时事件——而不强行接管你的本地数据库或前端状态管理。
+
+持久化存储、离线历史同步、会话列表、未读计数、十万人大群、多设备同步与互踢、Webhook 离线推送以及 AI 流式事件**全部由 WuKongIM 服务端原生提供**；用 EasySDK 搭配你的受信业务后端（BFF）调用 WuKongIM HTTP API，即可零黑盒地使用全部生产能力（见[完整能力接入](/zh/sdk/easy/full-capabilities)）。需要准备服务端和测试账号时，先跟随[运行官方示例](/zh/sdk/easy/examples)。
 
 ## 选择平台，发送第一条消息
 
 <Cards>
+  <Card title="完整能力接入（离线、会话与推送）" description="了解如何用 EasySDK + 受信后端调 HTTP API 落地离线恢复、会话列表、未读数、多端与推送。" href="/zh/sdk/easy/full-capabilities" />
+  <Card title="Web" description="WK_EASYSDK_JAVASCRIPT_VERSION · TypeScript / WebSocket" href="/zh/sdk/easy/javascript/getting-started" />
   <Card title="iOS" description="WK_EASYSDK_IOS_VERSION · Swift / iOS 15+" href="/zh/sdk/easy/ios/getting-started" />
   <Card title="Android" description="WK_EASYSDK_ANDROID_VERSION · Kotlin / API 21+" href="/zh/sdk/easy/android/getting-started" />
   <Card title="Flutter" description="WK_EASYSDK_FLUTTER_VERSION · Dart 3+ / Flutter 3+" href="/zh/sdk/easy/flutter/getting-started" />
-  <Card title="Web" description="WK_EASYSDK_JAVASCRIPT_VERSION · TypeScript / WebSocket" href="/zh/sdk/easy/javascript/getting-started" />
+  <Card title="Python" description="WK_EASYSDK_PYTHON_VERSION · Python 3.11+ / asyncio" href="/zh/sdk/easy/python/getting-started" />
   <Card title="Rust" description="WK_EASYSDK_RUST_VERSION · Rust 1.86+ / Tokio" href="/zh/sdk/easy/rust/getting-started" />
   <Card title="C#" description="WK_EASYSDK_CSHARP_VERSION · .NET 8+" href="/zh/sdk/easy/csharp/getting-started" />
   <Card title="C++" description="WK_EASYSDK_CPP_VERSION · C++17 / CMake 3.20+" href="/zh/sdk/easy/cpp/getting-started" />
-  <Card title="Python" description="WK_EASYSDK_PYTHON_VERSION · Python 3.11+ / asyncio" href="/zh/sdk/easy/python/getting-started" />
   <Card title="Agent 流式回复" description="用 EasySDK 与真实模型构建在线流式聊天，处理取消、失败和重连恢复。" href="/zh/sdk/easy/agent-streaming" />
 </Cards>
 
-## 是否适合你的应用
+## 封装少 ≠ 功能少：完整 IM 能力怎么配合服务端实现
 
-| 选择 EasySDK，如果你只需要 | 选择完整版 WuKongIMSDK，如果你还需要 |
+EasySDK 不在客户端内置本地 SQLite 或会话状态机，但这**不代表缺失功能**——以下完整能力均由 WuKongIM 服务端原生支持，在 EasySDK 架构下直接可用：
+
+| 生产能力 | 在 EasySDK 架构下的实现方式（与 WuKongIMSDK 共享同一服务端） |
 | --- | --- |
-| WebSocket 连接与自动重连 | 本地消息数据库与离线恢复 |
-| 单聊或群聊 Channel 的在线消息 | 会话列表、未读数与消息同步 |
-| 发送结果和实时消息事件 | 推送、多设备与完整平台能力 |
-| 自己维护 UI、持久化和业务回执 | SDK 承担更多客户端消息状态 |
+| 实时收发与心跳重连 | 客户端 EasySDK 直连 Gateway（`WSS JSON-RPC`） |
+| 离线消息与断线历史恢复 | 客户端重连后经受信 BFF 调用 `POST /channel/messagesync` 补齐并按 `message_idstr` 去重 |
+| 会话列表与服务端未读数 | 受信 BFF 调用 `POST /conversation/list`、`POST /conversations/clearUnread`，写入应用自有 Store |
+| 单聊、群聊与十万人大群 | 群成员与权限由 BFF 调用 `/channel*` 维护，客户端直接向群频道发送 |
+| 多设备同步与同端互踢 | 服务端按 `device_flag` 与 `/user/token` 的 `device_level` 原生生效 |
+| 离线推送与内容风控 | 服务端 Webhook（`msg.offline` / `msg.before_send`），与选用哪套 SDK 无关 |
+| AI 流式回复与实时事件 | EasySDK 通过 `CustomEvent` 原生接收 `stream.*` 增量，重连通过 `event_summary_mode: "full"` 恢复 |
 
-EasySDK 不是聊天 UI，也不是完整产品后端。`send` 成功表示服务端返回了发送结果，不表示对方已经收到、展示或处理消息。需要完整能力时，回到 [SDK 选择](/zh/sdk)。
+完整前后端协作说明与官方 15 大 Demo 参考见[完整能力接入（离线、会话与推送）](/zh/sdk/easy/full-capabilities)。EasySDK 不是聊天 UI，也不是业务后端；`send` 成功表示服务端已返回发送结果，不表示对方已收到、展示或处理消息。仅当你明确希望由 SDK 托管客户端本地数据库、会话状态机，或需要原生 TCP 二进制协议、HarmonyOS 时，再前往 [SDK 选择](/zh/sdk)查看 `WuKongIMSDK`。
 
 ## 先认识三个概念
 
@@ -69,7 +77,7 @@ EasySDK 不是聊天 UI，也不是完整产品后端。`send` 成功表示服�
 5. Bob 向 Alice 回发，验证反向链路；
 6. 退出页面或账号，移除监听器并断开连接，确认没有重复事件或后台连接。
 
-这个闭环只验证在线消息。发送确认、实时接收与业务完成是三个不同状态，具体建模见[消息收发](/zh/guide/integration/messaging)。
+这个闭环先验证在线通道。发送确认、实时接收与业务完成是三个不同状态，具体建模见[消息收发](/zh/guide/integration/messaging)；需要接入离线历史、会话列表、未读数与离线推送时，继续阅读[完整能力接入](/zh/sdk/easy/full-capabilities)。
 
 ## 退出时释放资源
 
@@ -101,8 +109,8 @@ EasySDK 不是聊天 UI，也不是完整产品后端。`send` 成功表示服�
 
 教程固定上表版本，方便复现与排障。Web 2.0.5 包含握手失败时的重连修复，见[发布说明](https://github.com/WuKongIM/WuKongEasySDK-JS/releases/tag/v2.0.5)。C++ 使用 WuKongIM 自定义 registry 或匹配系统的预编译包。
 
-本次入门目标是在线双向消息；自动重连不会补拉离线历史，也不等于自动切换到其他节点。集群故障恢复与成员更新还取决于服务端版本。完整历史运行环境、成功与失败范围见[工程验证记录](https://github.com/WuKongIM/WuKongIM/blob/main/docs/superpowers/reports/2026-09-08-easysdk-validation-history.md)。
+平台入门教程聚焦先跑通在线双向消息；SDK 的自动重连不会自动拉取离线历史，也不会自动切换节点——离线补齐与会话同步通过你的 BFF 调用 WuKongIM HTTP API 完成（见[完整能力接入](/zh/sdk/easy/full-capabilities)）。集群故障恢复与成员更新还取决于服务端版本。完整历史运行环境、成功与失败范围见[工程验证记录](https://github.com/WuKongIM/WuKongIM/blob/main/docs/superpowers/reports/2026-09-08-easysdk-validation-history.md)。
 
 ## 下一步
 
-[运行官方示例](/zh/sdk/easy/examples) → 选择平台教程 → 完成双向收发 → 按[上线检查](/zh/guide/integration/acceptance)验证实际设备、WSS、Token 轮换和故障恢复。
+[运行官方示例](/zh/sdk/easy/examples) → 选择平台教程完成双向收发 → 阅读[完整能力接入](/zh/sdk/easy/full-capabilities)接上历史、会话与推送 → 按[上线检查](/zh/guide/integration/acceptance)验证实际设备、WSS、Token 轮换和故障恢复。

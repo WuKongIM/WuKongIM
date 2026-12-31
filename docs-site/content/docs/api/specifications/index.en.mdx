@@ -17,4 +17,4 @@ This section collects machine-readable contracts. They describe the current repo
 | JSON Schema 2020-12 | The pinned EasySDK core plus remaining experimental JSON-RPC shapes | General-purpose JSON-RPC or platform-runtime compatibility claims |
 | Protocol pages | Binary layout, negotiation, stability, and trust boundaries | HTTP SDK generation |
 
-Backends should start with the complete WuKongIM HTTP API contract. Choose a narrow profile only for its bounded scenario. Full SDK realtime clients use [WKProto](/en/api/client-protocols/tcp-binary); the four pinned EasySDKs may use the supported lightweight [WebSocket JSON-RPC core contract](/en/api/client-protocols/json-rpc).
+Backends should start with the complete WuKongIM HTTP API contract. Choose a narrow profile only for its bounded scenario. The recommended 8-platform thin `WuKongEasySDK` uses the supported [WebSocket JSON-RPC core contract](/en/api/client-protocols/json-rpc) (sharing 100% of server capabilities with HTTP API); the optional managed-state `WuKongIMSDK` uses [WKProto](/en/api/client-protocols/tcp-binary).

@@ -1,0 +1,121 @@
+---
+title: Full Capabilities (Sync, Chats & Push)
+description: Pair WuKongEasySDK with your trusted backend and WuKongIM HTTP API for offline history recovery, conversations, unread counts, multi-device sync, push, and message evolution.
+---
+
+**WuKongEasySDK is not a stripped-down SDK.** It intentionally keeps the client library as a thin transport layer, while durable storage, offline history, conversation directories, unread counts, 100k-member group governance, multi-device sync and kick, Webhook push, message edits, and AI streaming all live natively on the WuKongIM server.
+
+By pairing `WuKongEasySDK` with your trusted backend (BFF) calling the WuKongIM HTTP API, your application gets **100% of the same server capabilities as `WuKongIMSDK`** without locking your client into an SDK-managed local database.
+
+## 1. Two-Path Architecture: Realtime Transport + Trusted BFF
+
+```mermaid
+flowchart LR
+  App["Client App + WuKongEasySDK"] <-->|"WSS JSON-RPC (realtime send/recv & stream events)"| GW["WuKongIM Gateway"]
+  App <-->|"HTTPS (auth / history / chats / groups)"| BFF["Your Trusted Backend (BFF)"]
+  BFF <-->|"WuKongIM HTTP API (private network)"| Cluster["WuKongIM Cluster (256-Slot Raft)"]
+  GW <--> Cluster
+  Cluster -.->|"Webhooks (before_send / msg.offline)"| BFF
+```
+
+| Responsibility | Owner | Notes |
+| --- | --- | --- |
+| Realtime send/recv, heartbeats, reconnect, live AI stream events | Client `WuKongEasySDK` | Connects directly to Gateway and emits `Message` / `CustomEvent` into your own app state |
+| Login auth, history pagination, conversation sync, group membership | Trusted backend (BFF) | Enforces product auth and calls WuKongIM HTTP API on a private network |
+| Persistence, ordering, offline queue, multi-device routing, Webhooks | WuKongIM cluster | Both SDK families run against the exact same 256-hash-slot cluster and storage |
+
+<Callout type="warn" title="Never expose WuKongIM HTTP API directly to clients">
+  WuKongIM HTTP API routes (default `:5001`) have no end-user authentication middleware. Keep every HTTP API call behind your trusted backend (BFF) or authenticated gateway—never expose `:5001` directly to browsers or mobile apps.
+</Callout>
+
+## 2. Offline Messages & Reconnect History Recovery
+
+Default persistent messages sent with EasySDK commit through Raft quorum with monotonically increasing per-channel `message_seq`, identical to `WuKongIMSDK`. On reconnect, app launch, or scrollback, have the client call your BFF, which calls [`POST /channel/messagesync`](/en/api/product-http/messages/syncQuickstartChannelMessages):
+
+```json
+{
+  "login_uid": "bob",
+  "channel_id": "alice",
+  "channel_type": 1,
+  "start_message_seq": 0,
+  "limit": 50,
+  "pull_mode": 1,
+  "event_summary_mode": "full"
+}
+```
+
+- **Deduplicate and merge**: Merge realtime `Message` deliveries with `/channel/messagesync` results by string `message_idstr`, `client_msg_no`, and `message_seq` inside your own store (Pinia, Zustand, Redux, Room, CoreData, etc.).
+- **AI streaming recovery**: Pass `event_summary_mode: "full"` to hydrate terminal or latest stream snapshots in a single round-trip; see [Agent Streaming Replies](/en/sdk/easy/agent-streaming).
+- **Avoid 63-bit ID precision loss**: Always read string `message_idstr` in JavaScript/TypeScript instead of coercing 63-bit Snowflake IDs to `Number`.
+
+## 3. Conversation Lists & Server-Side Unread Counts
+
+WuKongIM maintains each user's canonical conversation directory along with `read_seq` and `unread`. To hydrate a chat list, call [`POST /conversation/list`](/en/api/product-http/conversations/listConversations) from your BFF:
+
+```json
+{
+  "uid": "bob",
+  "cursor": "",
+  "limit": 50,
+  "completed_coverage": 0
+}
+```
+
+- Paginate with `next_cursor`, persist `coverage` as your next `completed_coverage` only after `done: true`, and rebuild the local directory cache if `reset_required: true`.
+- Update the latest preview and unread badge in your own client store as realtime messages arrive.
+- When the user reads a conversation, call [`POST /conversations/clearUnread`](/en/api/product-http/conversations/clearConversationUnread) (or [`POST /conversations/setUnread`](/en/api/product-http/conversations/setConversationUnread)) from your BFF so other devices under the same UID converge automatically:
+
+```json
+{
+  "uid": "bob",
+  "channel_id": "alice",
+  "channel_type": 1
+}
+```
+
+## 4. Groups, 100k-Member Channels & Governance
+
+Direct person channels (`channel_type: 1`) need no pre-creation. For groups (`channel_type: 2`) and multi-agent rooms (`channel_type: 12`), create the channel via [`POST /channel`](/en/api/product-http/channels/upsertChannel) and manage members, allowlists, denylists, and send bans via [`POST /channel/subscriber_add`](/en/api/product-http/channels/addChannelSubscribers) and companion channel endpoints from your BFF:
+
+```json
+{
+  "channel_id": "team-42",
+  "channel_type": 2,
+  "subscribers": ["alice", "bob", "carol"]
+}
+```
+
+Clients simply call `im.send('team-42', 2, payload)`; 100k-member fanout, backpressure, and permission enforcement all execute on the server.
+
+## 5. Multi-Device Sync, Kick & Offline Push
+
+- **Multi-device coexistence & master kick**: The server enforces multi-device rules using `device_flag` (APP `0` / WEB `1` / PC `2`) and `device_level` (`1` Master / `0` Slave). Pass the matching `device_flag` when initializing EasySDK, and configure `device_level` on your trusted backend when provisioning [`POST /user/token`](/en/api/product-http/users/setQuickstartUserToken) (JSON-RPC `connect` itself does not take a `device_level` parameter):
+
+```json
+{
+  "uid": "alice",
+  "token": "short-lived-token",
+  "device_flag": 1,
+  "device_level": 0
+}
+```
+
+- **Offline push & moderation**: The server invokes `msg.before_send` synchronously for content moderation/rewriting and emits `msg.offline` asynchronously so your backend can trigger APNs, FCM, or vendor push channels. Both are 100% server-side and work identically regardless of which client SDK you use. See [Webhooks](/en/guide/integration/webhooks) and [Message Push](/en/guide/tutorials/push).
+
+## 6. Message Evolution & Cross-SDK Interoperability
+
+- **Edits, Threads & AI streams**: In-place edits ([`POST /message/update`](/en/api/product-http/messages/updateMessage)), derived Threads (`ChannelTypeThread = 13`), and durable streaming events ([`POST /message/event`](/en/api/product-http/messages/appendMessageEvent)) work out of the box with EasySDK—and EasySDK receives live stream deltas and event updates natively via `CustomEvent`.
+- **100% interoperable with WuKongIMSDK**: Clients using `WuKongEasySDK` (Web, Python, Rust, new mobile apps) and clients using `WuKongIMSDK` (existing native apps or HarmonyOS) exchange messages, sequences, conversations, and history seamlessly in the same channel—no big-bang migration required.
+
+## 7. Production Reference Demos
+
+Most of the repository's [15 live interactive demos](/en/guide/quick-start/chat-demo) are built on this exact **thin WebSocket (EasySDK / JSON-RPC) + trusted BFF calling WuKongIM HTTP API** pattern, including:
+
+- **AI Streaming Replies** (`streamdemo`) and **Agent Task Assistant** (`agentdemo`)
+- **Customer Support Desk** (`supportdemo`) and **Live Room & Barrage** (`livedemo`)
+- **Multi-Device Sync & Kick** (`multidevicedemo`) and **Team Collab & Message Evolution** (`collabdemo`)
+- **Group Governance & Privacy Floor** (`groupguarddemo`) and **Webhook Moderation & Offline Push** (`webhookdemo`)
+
+## Next
+
+Return to [WuKongEasySDK](/en/sdk/easy) to pick your platform, or review [Choose an SDK](/en/sdk) if you specifically want an SDK that manages client-side local storage and conversation state (`WuKongIMSDK`).

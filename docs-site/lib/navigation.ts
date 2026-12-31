@@ -382,8 +382,8 @@ function publishedEasySDKGroup(): NavigationGroup {
     'easy',
     'WuKongEasySDK',
     'WuKongEasySDK',
-    '选择 iOS、Android、Flutter、Web、C#、C++、Rust 或 Python 快速接入，使用固定版本的 SDK完成在线双向消息。',
-    'Choose an iOS, Android, Flutter, Web, C#, C++, Rust, or Python quickstart with pinned SDK versions for online bidirectional messaging.',
+    '默认推荐的薄封装通信层 SDK（共享 100% 服务端能力）：支持八大平台，使用固定版本的 SDK 完成实时收发并与 HTTP API 组合落地完整 IM。',
+    'Recommended thin transport SDK (100% shared server capabilities): choose an eight-platform quickstart with pinned SDK versions and pair with HTTP API for complete IM.',
     [
       publishedPage(
         'examples',
@@ -391,6 +391,13 @@ function publishedEasySDKGroup(): NavigationGroup {
         'Run Official Examples',
         '准备开发集群和两个账号，运行八个平台的示例并检查双向收发与退出清理。',
         'Prepare a development cluster and two accounts, run examples for eight platforms, and check messaging and cleanup.',
+      ),
+      publishedPage(
+        'full-capabilities',
+        '完整能力接入（离线、会话与推送）',
+        'Full Capabilities (Sync, Chats & Push)',
+        '使用 EasySDK 搭配受信后端与 WuKongIM HTTP API，实现离线历史恢复、会话列表、未读数、多端同步与离线推送。',
+        'Pair EasySDK with your trusted backend and WuKongIM HTTP API for offline history recovery, conversations, unread counts, multi-device sync, and push.',
       ),
       publishedPage(
         'ios/getting-started',
@@ -486,8 +493,8 @@ function publishedWuKongIMSDKGroup(): NavigationGroup {
       'wukongim',
       'WuKongIMSDK',
       'WuKongIMSDK',
-      '完整版客户端 SDK：管理连接、消息、本地会话、未读数与离线数据。',
-      'Full client SDKs that manage connections, messages, local conversations, unread counts, and offline data.',
+      '可选的全托管状态层 SDK（WKProto）：在长连接之上额外封装本地消息存储、会话列表、未读数与离线同步钩子。',
+      'Optional managed-state client SDKs (WKProto) that add local message storage, conversations, unread counts, and offline sync hooks on top of connections.',
       [
         publishedPage(
           'wukongim/concepts',
@@ -1101,12 +1108,12 @@ export const domains: DocumentationDomain[] = [
     key: 'sdk',
     label: text('SDK', 'SDK'),
     description: text(
-      '在不同客户端平台接入 WuKongIM。',
-      'Integrate WuKongIM across client platforms.',
+      '在不同客户端平台接入 WuKongIM，默认推荐 WuKongEasySDK。',
+      'Integrate WuKongIM across client platforms, starting with WuKongEasySDK.',
     ),
     status: 'published',
     pages: [],
-    groups: [publishedWuKongIMSDKGroup(), publishedEasySDKGroup()],
+    groups: [publishedEasySDKGroup(), publishedWuKongIMSDKGroup()],
   },
   {
     key: 'api',

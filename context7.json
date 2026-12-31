@@ -3,7 +3,7 @@
   "url": "https://context7.com/wukongim/wukongim",
   "public_key": "pk_L60ILCRx8vAUTqc0JZ1aw",
   "projectTitle": "WuKongIM",
-  "description": "High-performance distributed messaging, AI streaming, and multi-agent infrastructure (WuKongIM v3) with 256 hash slots, Raft durability, EasySDK, full WuKongIMSDK, and wkagentmcp.",
+  "description": "High-performance distributed messaging, AI streaming, and multi-agent infrastructure (WuKongIM v3) with 256 hash slots, Raft durability, WuKongEasySDK (recommended default thin SDK), optional WuKongIMSDK, and wkagentmcp.",
   "folders": [
     "docs-site/content/docs",
     "docs-site/examples",
@@ -41,6 +41,7 @@
     "In `ChannelTypeAgentGroup = 12`, member `actor_kind` is immutable (`409 actor_kind_immutable`), Chain Guard returns `reason_code = 31`, and derived Threads use `t1/<parent_type>/<root_message_id>/<base64url(parent_id)>`.",
     "Place Selective Wakeup targets in `agent_routing.wake_uids` on `POST /message/send`, but as top-level `wake_uids` on `POST /message/event` (`stream.finish`) in AgentGroup (`12`) or `t1/12/...` threads.",
     "Never install retired `wukongimuniappsdk` and never manually set `config.platform` on `wukongimjssdk@1.3.5` (auto-detects `uni.connectSocket`, `wx.connectSocket`, or native `WebSocket`).",
+    "Start new projects with WuKongEasySDK by default: it shares 100% of WuKongIM server capabilities with WuKongIMSDK (differs only in thin client wrapping); pair with trusted backend HTTP API for history, chats, unread, and push.",
     "Use `https://docs.githubim.com/llms.txt` and `https://docs.githubim.com/contracts/product-http.openapi.json` as authoritative WuKongIM v3 references instead of v2 memory."
   ]
 }

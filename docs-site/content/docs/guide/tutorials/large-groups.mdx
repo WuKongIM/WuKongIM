@@ -106,9 +106,9 @@ curl -sS http://127.0.0.1:5001/channel/messagesync \
 | --- | --- |
 | Bob | 收到 `hello team`，只显示一次 |
 | Carol | 独立收到同一原文，只显示一次 |
-| 重连的接收端 | 通过完整版 SDK 同步或业务历史能力，恢复缺失持久消息 |
+| 重连的接收端 | 通过受信 BFF 调用 `/channel/messagesync`（EasySDK 推荐路径）或托管状态层 SDK 同步，恢复缺失持久消息 |
 
-`message_seq` 只定义本群顺序。在线投递、RECVACK、未读与恢复分别检查；EasySDK 不自动提供离线历史与会话恢复。
+`message_seq` 只定义本群顺序。在线投递、RECVACK、未读与恢复分别检查；服务端持久日志完全一致，EasySDK 重连补齐与会话同步方式见[完整能力接入](/zh/sdk/easy/full-capabilities)。
 
 ## 4. 验证移除成员
 

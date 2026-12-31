@@ -188,7 +188,7 @@ python WuKongEasySDK-Python/examples/chat.py
 
 **发送成功但对端没收到**：确认对端已在线、发送目标是对方 UID，且事件监听已注册。SENDACK 不是对端接收证明。
 
-**离线后缺消息**：EasySDK 不补拉历史；需要业务后端恢复或选择完整版 SDK。
+**离线后缺消息**：服务端已持久化全部默认消息；EasySDK 保持通信层极薄，不会自动补拉历史，请按[完整能力接入（离线、会话与推送）](/zh/sdk/easy/full-capabilities)通过受信后端调用 `POST /channel/messagesync` 恢复。
 
 ## 下一步
 

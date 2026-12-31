@@ -45,7 +45,7 @@ flowchart TD
 | --- | --- |
 | Explicit rejection | Use [Reason Codes](/en/api/dictionaries/reason-codes) to correct identity, permissions, or inputs |
 | Timeout or unknown outcome | Retain the original identity, check the outcome, and use the SDK's supported retry method |
-| Network loss or reconnect | Full SDKs sync missing persistent messages; EasySDK history and conversation recovery require product implementation |
+| Network loss or reconnect | Server durability is identical: with EasySDK, call `/channel/messagesync` via your trusted BFF after reconnect (see [Full Capabilities](/en/sdk/easy/full-capabilities)); `WuKongIMSDK` syncs missing persistent messages through its Provider hooks |
 
 `message_id` is the server-assigned identity. `message_seq` orders messages **within one Channel**, not globally. The sender generates and retains `client_msg_no` for correlation and retries.
 
@@ -112,11 +112,11 @@ Ordinary and command-style `NoPersist` use transient online delivery: a message 
 </details>
 
 <details>
-  <summary>Full-SDK recovery checks</summary>
+  <summary>Reconnect history and conversation recovery checks</summary>
 
-Retain Channel sync progress. After disconnection, rediscover the route, CONNECT, sync missing persistent messages, merge/deduplicate by identity and Channel sequence, and handle RECVACK correctly. Conversation-directory and Channel-message cursors are separate. See [full SDKs](/en/sdk/wukongim) for connection state, backoff, and sync APIs.
+Both SDK families rely on the exact same server persistence and sync APIs. With the recommended **WuKongEasySDK**, have the client request your trusted BFF to call `POST /channel/messagesync` and `POST /conversation/list` after reconnect, then merge and deduplicate by `message_idstr` and `message_seq`; see [Full Capabilities](/en/sdk/easy/full-capabilities).
 
-EasySDK does not automatically supply this history, conversation, and unread recovery. Implement it through your own backend when required.
+When using the managed-state [WuKongIMSDK](/en/sdk/wukongim), the SDK retains Channel sync progress and invokes your Provider callbacks after reconnect to fill missing persistent messages; conversation-directory and Channel-message cursors remain separate, and RECVACK must be handled accurately.
 
 </details>
 
