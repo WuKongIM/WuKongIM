@@ -8,7 +8,7 @@ move those entries into a version section named for that exact tag.
 
 ### 📚 Documentation / 文档
 
-- Add bilingual (`zh`/`en`) durable AI streaming framework integration tutorials for **Vercel AI SDK (Next.js App Router)** (`/guide/tutorials/vercel-ai-sdk`) and **FastAPI + LangGraph / OpenAI Agents SDK** (`/guide/tutorials/fastapi-langgraph`), wired into `docs-site` navigation, `/llms.txt` orientation preamble, `docs-site/content/docs/guide/integration/ai-agents`, and the official `.agents/skills/wukongim-dev` Skill. / 新增中英双语持久化 AI 流式框架集成教程：**Vercel AI SDK（Next.js App Router）**（`/guide/tutorials/vercel-ai-sdk`）与 **FastAPI + LangGraph / OpenAI Agents SDK**（`/guide/tutorials/fastapi-langgraph`），并同步接入 `docs-site` 导航、`/llms.txt` 导览头、AI 编程接入指南及官方 `.agents/skills/wukongim-dev` Skill。
+- Add visual-first bilingual (`zh`/`en`) durable AI streaming framework integration tutorials for **Vercel AI SDK (Next.js App Router)** (`/guide/tutorials/vercel-ai-sdk`) and **FastAPI + LangGraph / OpenAI Agents SDK** (`/guide/tutorials/fastapi-langgraph`), backed by reusable zero-dependency visual components (`SseVsWuKongComparison`, `AiStreamingStepStrip`, `StreamRecoveryVisual`) and sequence/handoff diagrams, wired into `docs-site` navigation, `/llms.txt` orientation preamble, `docs-site/content/docs/guide/integration/ai-agents`, and the official `.agents/skills/wukongim-dev` Skill. / 新增图文精简版中英双语持久化 AI 流式框架集成教程：**Vercel AI SDK（Next.js App Router）**（`/guide/tutorials/vercel-ai-sdk`）与 **FastAPI + LangGraph / OpenAI Agents SDK**（`/guide/tutorials/fastapi-langgraph`），配备零依赖可视化组件（`SseVsWuKongComparison`、`AiStreamingStepStrip`、`StreamRecoveryVisual`）与端到端时序/接力图示，并同步接入 `docs-site` 导航、`/llms.txt` 导览头、AI 编程接入指南及官方 `.agents/skills/wukongim-dev` Skill。
 
 ## [v3.4.6] - 2026-12-30
 
