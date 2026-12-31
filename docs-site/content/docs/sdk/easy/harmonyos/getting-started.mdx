@@ -1,0 +1,214 @@
+---
+title: HarmonyOS 快速接入
+description: 安装固定版本 @wukongim/easysdk，通过业务后端提供的连接材料完成在线双向收发和退出清理。
+---
+
+本教程使用 **WK_EASYSDK_HARMONYOS_VERSION**，让 Alice 与 Bob 在两个独立客户端中在线收发。连接由 WebSocket JSON-RPC CONNECT 完成鉴权。
+
+## 1. 准备接入
+
+准备以下条件：
+
+- HarmonyOS NEXT（API 12 / `5.0.0(12)`）或更高版本；
+- DevEco Studio（HarmonyOS NEXT SDK），应用采用 Stage 模型与 ArkTS；
+- 一个 `/readyz` 正常且设备可访问 WebSocket Gateway 的 WuKongIM 单节点集群或多节点集群；
+- 业务后端能为 Alice 和 Bob 分别返回 `uid`、短期 `token` 与 `websocketUrl`。
+
+先阅读[身份与 Token](/zh/guide/integration/authentication)。示例变量来自业务后端，不应把真实 Token 写进 HAP、源码、HiLog 或崩溃报告。
+
+想先看到实际收发效果，可按[运行官方示例](/zh/sdk/easy/examples#harmonyos)准备两端；下文说明如何接入自己的应用。
+
+默认设备类别为 **APP `0`**；业务后端保存 Token 时使用相同的 `device_flag`。APP 为 `0`，WEB 为 `1`，PC / 2-in-1 为 `2`。
+
+## 2. 安装 SDK
+
+在应用模块目录执行：
+
+```bash
+ohpm install @wukongim/easysdk@WK_EASYSDK_HARMONYOS_VERSION
+```
+
+### 网络权限
+
+在 `entry/src/main/module.json5` 中加入：
+
+```json5
+"requestPermissions": [
+  {
+    "name": "ohos.permission.INTERNET"
+  },
+  {
+    "name": "ohos.permission.GET_NETWORK_INFO"
+  }
+]
+```
+
+生产环境必须使用 `wss://`，不要在正式包中依赖明文 `ws://`。
+
+## 3. 连接与监听
+
+```typescript
+interface IMBootstrap {
+  uid: string;
+  token: string;
+  websocketUrl: string;
+}
+```
+
+业务后端负责认证当前产品用户并选择 WebSocket 地址。HarmonyOS 客户端只获得自己的连接材料，不获得 WuKongIM HTTP API 管理凭据。
+
+`WuKongEasySDK.createInstance()` 返回独立连接实例，互不干扰；也支持 `WuKongEasySDK.getInstance()` 进程共享单例。每个实例只允许 `init()` 一次，切换账号或刷新凭据时销毁旧实例再创建新实例；多实例场景另见 [HarmonyOS 流消息](/zh/sdk/easy/harmonyos/streaming)。
+
+```typescript
+import {
+  ConnectResult,
+  DisconnectInfo,
+  EventListenerToken,
+  Message,
+  MessagePayload,
+  WuKongChannelType,
+  WuKongConfig,
+  WuKongEasySDK,
+  WuKongError
+} from '@wukongim/easysdk';
+
+const MAX_DISPLAY_MESSAGES: number = 100;
+
+export class EasyChatOwner {
+  private sdk: WuKongEasySDK | null = null;
+  private tokens: Array<EventListenerToken> = [];
+  private connected: boolean = false;
+  private messages: Array<Message> = [];
+  private seenIds: Set<string> = new Set<string>();
+
+  public async start(bootstrap: IMBootstrap): Promise<void> {
+    this.stop();
+
+    const config = WuKongConfig.builder()
+      .serverUrl(bootstrap.websocketUrl)
+      .uid(bootstrap.uid)
+      .token(bootstrap.token)
+      .connectionTimeout(15000)
+      .requestTimeout(15000)
+      .maxReconnectAttempts(5)
+      .debugLogging(false)
+      .build();
+
+    const peer = WuKongEasySDK.createInstance();
+    peer.init(config);
+
+    this.tokens.push(peer.onConnect((_result: ConnectResult) => {
+      this.connected = true;
+    }));
+    this.tokens.push(peer.onDisconnect((_info: DisconnectInfo) => {
+      this.connected = false;
+    }));
+    this.tokens.push(peer.onMessage((message: Message) => {
+      this.recordMessage(message);
+    }));
+    this.tokens.push(peer.onError((_error: WuKongError) => {
+      // 仅按 error.code / error.reasonCode 处理，不打印敏感内容
+    }));
+
+    this.sdk = peer;
+    try {
+      await peer.connect();
+    } catch (error) {
+      this.stop();
+      throw error;
+    }
+  }
+
+  private recordMessage(message: Message): void {
+    if (this.seenIds.has(message.messageId)) {
+      return;
+    }
+    this.seenIds.add(message.messageId);
+    this.messages.push(message);
+    if (this.messages.length > MAX_DISPLAY_MESSAGES) {
+      const oldest = this.messages.shift();
+      if (oldest !== undefined) {
+        this.seenIds.delete(oldest.messageId);
+      }
+    }
+  }
+
+  public isConnected(): boolean {
+    return this.connected && this.sdk !== null && this.sdk.isConnected();
+  }
+
+  public stop(): void {
+    if (this.sdk !== null) {
+      for (let i = 0; i < this.tokens.length; i++) {
+        this.sdk.removeListener(this.tokens[i]);
+      }
+      this.tokens = [];
+      this.sdk.destroy();
+      this.sdk = null;
+    }
+    this.connected = false;
+  }
+}
+```
+
+监听器必须在 `init()` 之后、`connect()` 之前注册，并保存返回的 `EventListenerToken` 供退出时调用 `removeListener()`。`connectionTimeout(15000)` 覆盖 WebSocket 握手与 JSON-RPC CONNECT 鉴权全流程，超时后立即失败并由 `stop()` 清理。`debugLogging(false)` 为默认值；开启后也仅输出脱敏运行元数据，且所有公开模型的 `toString()` 均已隐藏 Token、UID、URL 与 Payload。
+
+## 4. 收发第一条消息
+
+把下面方法放进上一节的 `EasyChatOwner` 类，在两端都确认连接成功后调用：
+
+```typescript
+public async sendText(targetUid: string, text: string): Promise<void> {
+  if (this.sdk === null || !this.isConnected()) {
+    throw new Error('EasySDK is not connected');
+  }
+  // 服务端拒绝时会直接抛出 WuKongServerError；返回即表示 reasonCode === 1
+  const ack = await this.sdk.send(
+    targetUid,
+    WuKongChannelType.PERSON,
+    MessagePayload.text(text)
+  );
+  // 仅记录脱敏后的序号元数据
+  void ack.messageId;
+  void ack.messageSeq;
+}
+```
+
+预期运行观察（仅输出脱敏状态与序号，不打印 Token 或完整正文）：
+
+```text
+[Alice] onConnect ok (nodeId=1)
+[Bob]   onConnect ok (nodeId=1)
+[Alice] send ok (messageId=..., messageSeq=1, reasonCode=1)
+[Bob]   onMessage (fromUid=alice, channelType=1, messageSeq=1)
+[Bob]   send ok (messageId=..., messageSeq=2, reasonCode=1)
+[Alice] onMessage (fromUid=bob, channelType=1, messageSeq=2)
+```
+
+`send()` 正常返回代表服务端已接受发送请求（`reasonCode === 1`；若被拒绝则会直接抛出 `WuKongServerError`），但仍不代表对端已经收到或展示消息。使用两台设备、两个进程或官方 Demo 的同屏双端模式验证双向链路：
+
+1. Alice 与 Bob 分别从业务后端获取自己的 `uid`、短期 `token` 和 `websocketUrl`；
+2. 两端都观察到 `onConnect` 成功回调；
+3. Alice 调用 `sendText('bob', '你好，Bob')` 并确认 `reasonCode === 1`；
+4. Bob 在 `onMessage` 回调中核对 `fromUid`、`channelId`、`messageId` 与 `message.payloadAsRecord()`；
+5. Bob 向 Alice 回发，确认反向链路正常；
+6. 页面销毁或退出账号时调用 `stop()`，确认连接关闭且无重复监听。
+
+## 5. 清理连接
+
+在 ArkUI 页面 `aboutToDisappear()` 或账号登出回调中调用 `stop()`：先通过 `removeListener(token)` 解除订阅，再调用 `sdk.destroy()` 关闭连接并释放定时器与待决请求。账号切换或 Token 轮换时销毁旧实例，再用 `WuKongEasySDK.createInstance()` 初始化新实例。
+
+## 6. 常见问题
+
+- **`SDK is not initialized`**：按 `init() → onConnect / onMessage → connect()` 顺序调用。
+- **模拟器或真机无法连接宿主机 `127.0.0.1`**：设备上的 `127.0.0.1` 指向设备自身。HarmonyOS 本地模拟器推荐通过 `hdc rport tcp:5200 tcp:5200` 反向映射后访问 `ws://127.0.0.1:5200`；真机联调请使用开发机局域网 IP（如 `ws://192.168.x.x:5200`）并放行防火墙端口。
+- **鉴权失败（`WuKongAuthenticationError`）**：确认业务后端调用 `/user/token` 时的 `device_flag` 与 SDK 默认值 `WuKongDeviceFlag.APP`（`0`）一致；若是鸿蒙 PC / 2-in-1 显式配置了 `WuKongDeviceFlag.PC`（`2`），后端也须匹配 `2`。
+- **重复收到消息**：在 `aboutToDisappear()` 中移除 `EventListenerToken`，并在业务层按 `message.messageId` 去重。
+
+## 下一步
+
+需要逐段流式回复时，继续阅读 [HarmonyOS 流消息](/zh/sdk/easy/harmonyos/streaming) 与内置示例工程。
+
+继续阅读[消息收发](/zh/guide/integration/messaging)与[上线检查](/zh/guide/integration/acceptance)。需要离线历史恢复、会话列表、未读数、多端同步或离线推送时，继续阅读[完整能力接入（离线、会话与推送）](/zh/sdk/easy/full-capabilities)——这些能力均由 WuKongIM 服务端原生提供，无需更换 SDK；如希望由 SDK 托管本地消息库，可参考 [HarmonyOS 完整版 SDK](/zh/sdk/harmonyos)。
+
+> `@wukongim/easysdk@WK_EASYSDK_HARMONYOS_VERSION`（`WuKongEasySDK-HarmonyOS@v1.0.0` / `a7f37db395c78ea8ca85cde9d3fe8f9d9c7c923a`，OHPM integrity `sha512-ho6CRI5V6xc4en3ncccbHryTKP7f7GrQ7XtdT/4IplvxriesiRm5K59Wnozxxl6019Nl1gocAqjU4jC9jTEBbg==`）已在 HarmonyOS NEXT（API 12+ / SDK 26.0.1）通过公共 OHPM 中心仓独立消费端安装编译与模拟器直连 `WuKongIM@1ed835100` 单节点集群实测（双向单聊、普通群聊、1.3s 心跳、流式 `CustomEvent` 与 `/channel/messagesync` 恢复，HiLog 零敏感泄露）；该验收结果独立于 [2026-09-08 八平台历史验证记录](https://github.com/WuKongIM/WuKongIM/blob/main/docs/superpowers/reports/2026-09-08-easysdk-validation-history.md)。

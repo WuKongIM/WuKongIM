@@ -38,7 +38,7 @@ summary: Owns the bilingual static v3 documentation site, shared navigation, pub
    HarmonyOS: quickstart, connection, messages, conversations, channels,
    supported advanced topics, and API lookup. One shared upgrade page replaces
    per-platform upgrade pages.
-4. EasySDK has one bilingual overview, one official-example guide, and eight
+4. EasySDK has one bilingual overview, one official-example guide, and nine
    platform quickstarts. Each follows prepare, install, connect/listen, exchange,
    cleanup, and troubleshooting. Alternative installs follow the first-message
    path. `EASY_SDK_DOCUMENTATION_SPEC.md` defines the reader contract.
@@ -47,8 +47,8 @@ summary: Owns the bilingual static v3 documentation site, shared navigation, pub
    validation history linked from each tutorial; they never imply that a newer
    tutorial version passed an older matrix. Public pages retain actionable
    compatibility, lifecycle, and server limitations.
-   `/sdk/easy/android/streaming`, `/sdk/easy/ios/streaming` and
-   `/sdk/easy/flutter/streaming` teach native parent
+   `/sdk/easy/android/streaming`, `/sdk/easy/ios/streaming`,
+   `/sdk/easy/flutter/streaming` and `/sdk/easy/harmonyos/streaming` teach native parent
    messages, custom events, peer ownership, terminal snapshots and backend recovery.
    `/sdk/easy/agent-streaming` teaches JS SDK live events, backend model calls,
    cancellation and history recovery; it requires the online EVENT server implementation.

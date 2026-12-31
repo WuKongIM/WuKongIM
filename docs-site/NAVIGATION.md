@@ -95,8 +95,8 @@ Route: `/{lang}/sdk`
 
 在不同客户端平台接入 WuKongIM，默认推荐 WuKongEasySDK。 / Integrate WuKongIM across client platforms, starting with WuKongEasySDK.
 
-- **WuKongEasySDK / WuKongEasySDK** `/{lang}/sdk/easy` — 默认推荐的薄封装通信层 SDK（共享 100% 服务端能力）：支持八大平台，使用固定版本的 SDK 完成实时收发并与 HTTP API 组合落地完整 IM。 / Recommended thin transport SDK (100% shared server capabilities): choose an eight-platform quickstart with pinned SDK versions and pair with HTTP API for complete IM.
-  - **运行官方示例 / Run Official Examples** `/{lang}/sdk/easy/examples` — 准备开发集群和两个账号，运行八个平台的示例并检查双向收发与退出清理。 / Prepare a development cluster and two accounts, run examples for eight platforms, and check messaging and cleanup.
+- **WuKongEasySDK / WuKongEasySDK** `/{lang}/sdk/easy` — 默认推荐的薄封装通信层 SDK（共享 100% 服务端能力）：支持九大平台，使用固定版本的 SDK 完成实时收发并与 HTTP API 组合落地完整 IM。 / Recommended thin transport SDK (100% shared server capabilities): choose a nine-platform quickstart with pinned SDK versions and pair with HTTP API for complete IM.
+  - **运行官方示例 / Run Official Examples** `/{lang}/sdk/easy/examples` — 准备开发集群和两个账号，运行九个平台的示例并检查双向收发与退出清理。 / Prepare a development cluster and two accounts, run examples for nine platforms, and check messaging and cleanup.
   - **完整能力接入（离线、会话与推送） / Full Capabilities (Sync, Chats & Push)** `/{lang}/sdk/easy/full-capabilities` — 使用 EasySDK 搭配受信后端与 WuKongIM HTTP API，实现离线历史恢复、会话列表、未读数、多端同步与离线推送。 / Pair EasySDK with your trusted backend and WuKongIM HTTP API for offline history recovery, conversations, unread counts, multi-device sync, and push.
   - **iOS 快速接入 / iOS quickstart** `/{lang}/sdk/easy/ios/getting-started` — 精确安装 v1.2.0，完成单聊收发、监听清理和 Alice/Bob 双向消息。 / Install exactly v1.2.0 for person messaging, listener cleanup, and Alice/Bob messaging.
   - **iOS 流消息 / iOS Streaming Messages** `/{lang}/sdk/easy/ios/streaming` — 使用 v1.2.0 接收实时流事件、发送基础消息并恢复历史快照。 / Use v1.2.0 for live stream events, parent messages, and history recovery.
@@ -104,6 +104,8 @@ Route: `/{lang}/sdk`
   - **Android 流消息 / Android Streaming Messages** `/{lang}/sdk/easy/android/streaming` — 使用 v1.1.0 接收实时流事件、发送基础消息并恢复历史快照。 / Use v1.1.0 for live stream events, parent messages, and history recovery.
   - **Flutter 快速接入 / Flutter quickstart** `/{lang}/sdk/easy/flutter/getting-started` — 精确安装并运行已验证的 v1.2.1 example，完成单聊收发、dispose 清理和 Alice/Bob 验收。 / Install and run the verified v1.2.1 example for person messaging, dispose cleanup, and Alice/Bob acceptance.
   - **Flutter 流消息 / Flutter Streaming** `/{lang}/sdk/easy/flutter/streaming` — 使用 v1.2.1 的独立连接、流消息设置和自定义事件，完成逐段回复、终态快照与重连恢复。 / Use v1.2.1 independent peers, stream settings, custom events, terminal snapshots and reconnect recovery.
+  - **HarmonyOS 快速接入 / HarmonyOS quickstart** `/{lang}/sdk/easy/harmonyos/getting-started` — 安装 @wukongim/easysdk v1.0.0，完成单聊收发、监听清理和 Alice/Bob 双向消息。 / Install @wukongim/easysdk v1.0.0 for person messaging, listener cleanup, and Alice/Bob messaging.
+  - **HarmonyOS 流消息 / HarmonyOS Streaming Messages** `/{lang}/sdk/easy/harmonyos/streaming` — 使用 v1.0.0 接收实时流事件、发送基础消息并恢复历史快照。 / Use v1.0.0 for live stream events, parent messages, and history recovery.
   - **Web 快速接入 / Web quickstart** `/{lang}/sdk/easy/javascript/getting-started` — 精确安装 easyjssdk v2.0.5，在浏览器中通过业务后端完成 Alice/Bob 在线消息。 / Install exactly easyjssdk v2.0.5 for Alice/Bob browser messaging with credentials from your backend.
   - **Agent 流式回复 / Agent Streaming Replies** `/{lang}/sdk/easy/agent-streaming` — 使用 EasySDK 与真实模型实现逐段回复、取消、失败和离线恢复。 / Build incremental replies with EasySDK and a real model, including cancellation, failures, and offline recovery.
   - **Rust 快速接入 / Rust quickstart** `/{lang}/sdk/easy/rust/getting-started` — 安装 WuKongEasySDK-Rust 0.1.0 正式包，使用 Tokio 完成在线消息、有限重连和清理。 / Install WuKongEasySDK-Rust 0.1.0 for Tokio online messaging, bounded reconnect, and cleanup.

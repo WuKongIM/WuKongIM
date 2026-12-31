@@ -1,6 +1,6 @@
 ---
 title: Run official examples
-description: Prepare a server and two accounts, run the eight platform examples, and check online bidirectional messaging.
+description: Prepare a server and two accounts, run the nine platform examples, and check online bidirectional messaging.
 ---
 
 Exchange messages between Alice and Bob before integrating the tutorial code into your application. Choose one platform below; the two clients may also use different platforms.
@@ -39,6 +39,7 @@ Choose the WebSocket URL from where the client runs:
 | --- | --- |
 | Browser, Node.js, macOS app, iOS Simulator | `ws://127.0.0.1:5200` |
 | Android Emulator | `ws://10.0.2.2:5200` |
+| HarmonyOS Emulator | `ws://127.0.0.1:5200` after `hdc rport tcp:5200 tcp:5200` (or workstation LAN IP) |
 | Physical phone | `ws://<development-host LAN IP>:5200`, with firewall and routing verified |
 
 ## 3. Choose and run an example
@@ -104,6 +105,23 @@ flutter run -d <device-id>
 Run every target you intend to ship. An iOS Simulator result cannot stand in for Android, Web, or desktop acceptance.
 
 [Flutter quickstart](/en/sdk/easy/flutter/getting-started)
+
+### HarmonyOS [#harmonyos]
+
+```bash
+git clone https://github.com/WuKongIM/WuKongEasySDK-HarmonyOS.git
+cd WuKongEasySDK-HarmonyOS
+git checkout WK_EASYSDK_HARMONYOS_SOURCE_REF
+ohpm install --all
+hvigorw assembleHar --mode module -p module=easysdk@default -p product=default
+hvigorw assembleHap --mode module -p module=entry@default -p product=default
+hdc install -r entry/build/default/outputs/default/entry-default-unsigned.hap
+hdc shell aa start -a EntryAbility -b com.githubim.easysdk.demo
+```
+
+Local HarmonyOS NEXT (API 12+) emulators accept `entry-default-unsigned.hap` directly (or a signed debug HAP); on a physical HarmonyOS NEXT device, configure Signing Configs in DevEco Studio first and install the resulting `entry-default-signed.hap`. Forward host ports into an emulator with `hdc rport tcp:5200 tcp:5200` and `hdc rport tcp:5001 tcp:5001`, or enter your workstation's LAN IP on a physical phone. Open **基础在线收发 Demo** for one-tap Alice ↔ Bob bidirectional verification, or **AI 流式聊天 Demo** for live stream replies, cancellation, failures, and reconnect snapshot recovery; see [HarmonyOS Streaming Messages](/en/sdk/easy/harmonyos/streaming).
+
+[HarmonyOS quickstart](/en/sdk/easy/harmonyos/getting-started)
 
 ### Web [#javascript]
 

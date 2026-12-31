@@ -1,6 +1,6 @@
 ---
 title: WuKongEasySDK
-description: 默认推荐的薄封装客户端 SDK：共享 100% 服务端能力，选择八大平台之一快速完成实时收发并搭配 HTTP API 构建完整 IM 与 AI 应用。
+description: 默认推荐的薄封装客户端 SDK：共享 100% 服务端能力，选择九大平台之一快速完成实时收发并搭配 HTTP API 构建完整 IM 与 AI 应用。
 ---
 
 **WuKongEasySDK 是 WuKongIM 默认推荐的客户端 SDK。** 它故意将客户端封装保持为极薄的通信层——通过 WebSocket JSON-RPC CONNECT 建立认证连接、收发消息与接收实时事件——而不强行接管你的本地数据库或前端状态管理。
@@ -15,6 +15,7 @@ description: 默认推荐的薄封装客户端 SDK：共享 100% 服务端能力
   <Card title="iOS" description="WK_EASYSDK_IOS_VERSION · Swift / iOS 15+" href="/zh/sdk/easy/ios/getting-started" />
   <Card title="Android" description="WK_EASYSDK_ANDROID_VERSION · Kotlin / API 21+" href="/zh/sdk/easy/android/getting-started" />
   <Card title="Flutter" description="WK_EASYSDK_FLUTTER_VERSION · Dart 3+ / Flutter 3+" href="/zh/sdk/easy/flutter/getting-started" />
+  <Card title="HarmonyOS" description="WK_EASYSDK_HARMONYOS_VERSION · ArkTS / API 12+" href="/zh/sdk/easy/harmonyos/getting-started" />
   <Card title="Python" description="WK_EASYSDK_PYTHON_VERSION · Python 3.11+ / asyncio" href="/zh/sdk/easy/python/getting-started" />
   <Card title="Rust" description="WK_EASYSDK_RUST_VERSION · Rust 1.86+ / Tokio" href="/zh/sdk/easy/rust/getting-started" />
   <Card title="C#" description="WK_EASYSDK_CSHARP_VERSION · .NET 8+" href="/zh/sdk/easy/csharp/getting-started" />
@@ -36,7 +37,7 @@ EasySDK 不在客户端内置本地 SQLite 或会话状态机，但这**不代�
 | 离线推送与内容风控 | 服务端 Webhook（`msg.offline` / `msg.before_send`），与选用哪套 SDK 无关 |
 | AI 流式回复与实时事件 | EasySDK 通过 `CustomEvent` 原生接收 `stream.*` 增量，重连通过 `event_summary_mode: "full"` 恢复 |
 
-完整前后端协作说明与官方 15 大 Demo 参考见[完整能力接入（离线、会话与推送）](/zh/sdk/easy/full-capabilities)。EasySDK 不是聊天 UI，也不是业务后端；`send` 成功表示服务端已返回发送结果，不表示对方已收到、展示或处理消息。仅当你明确希望由 SDK 托管客户端本地数据库、会话状态机，或需要原生 TCP 二进制协议、HarmonyOS 时，再前往 [SDK 选择](/zh/sdk)查看 `WuKongIMSDK`。
+完整前后端协作说明与官方 15 大 Demo 参考见[完整能力接入（离线、会话与推送）](/zh/sdk/easy/full-capabilities)。EasySDK 不是聊天 UI，也不是业务后端；`send` 成功表示服务端已返回发送结果，不表示对方已收到、展示或处理消息。仅当你明确希望由 SDK 托管客户端本地数据库、会话状态机，或需要原生 TCP 二进制协议时，再前往 [SDK 选择](/zh/sdk)查看 `WuKongIMSDK`。
 
 ## 先认识三个概念
 
@@ -86,6 +87,7 @@ EasySDK 不在客户端内置本地 SQLite 或会话状态机，但这**不代�
 | iOS | `onMessage` / `removeListener` | `disconnect()` |
 | Android | `addEventListener` / `removeEventListener` | `disconnect()` |
 | Flutter | `addEventListener` / `removeEventListener` | `disconnect()` + `dispose()` |
+| HarmonyOS | `onMessage` / `removeListener` | `destroy()` |
 | Web | `on` / `off` | `destroy()` |
 | Rust | `subscribe()` / drop receiver | `destroy().await` |
 | C# | `+=` / `-=` | `await using` / `DisposeAsync()` |
@@ -101,6 +103,7 @@ EasySDK 不在客户端内置本地 SQLite 或会话状态机，但这**不代�
 | [iOS](https://github.com/WuKongIM/WuKongEasySDK-iOS) | `WK_EASYSDK_IOS_VERSION` | Swift Package Manager / CocoaPods |
 | [Android](https://github.com/WuKongIM/WuKongEasySDK-Android) | `WK_EASYSDK_ANDROID_VERSION` | Maven Central |
 | [Flutter](https://github.com/WuKongIM/WuKongEasySDK-Flutter) | `WK_EASYSDK_FLUTTER_VERSION` | pub.dev |
+| [HarmonyOS](https://github.com/WuKongIM/WuKongEasySDK-HarmonyOS) | `WK_EASYSDK_HARMONYOS_VERSION` | OHPM |
 | [Web](https://github.com/WuKongIM/WuKongEasySDK-JS) | `WK_EASYSDK_JAVASCRIPT_VERSION` | npm |
 | [Rust](https://github.com/WuKongIM/WuKongEasySDK-Rust) | `WK_EASYSDK_RUST_VERSION` | crates.io |
 | [C#](https://github.com/WuKongIM/WuKongEasySDK-CSharp) | `WK_EASYSDK_CSHARP_VERSION` | NuGet |
