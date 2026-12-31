@@ -1,9 +1,11 @@
 ---
 title: WuKongIMSDK
-description: Choose a client platform and integrate the full WuKongIMSDK through a clear task-based path.
+description: Optional managed-state client SDKs (WKProto) that add local message storage, conversations, unread counts, and offline sync hooks on top of connections.
 ---
 
-WuKongIMSDK is the full client SDK family. It manages more than a network connection: it also maintains the local messages, chats, unread counts, and data needed for offline recovery.
+WuKongIMSDK is the **managed-state client SDK family** built on the WKProto binary protocol. It shares the exact same WuKongIM server capabilities as the thin transport path; the difference is that it also packages client-side local storage, conversation lists, unread counters, and `Provider` callbacks that fetch authoritative history from your backend.
+
+If you prefer a thin transport layer where your application owns client state and storage directly, review [Choose an SDK](/en/sdk) first. Use WuKongIMSDK when you explicitly want the SDK to own client chat state, require native TCP binary transport, or target HarmonyOS / UniApp.
 
 ## Where it fits
 

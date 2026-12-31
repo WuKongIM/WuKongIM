@@ -323,14 +323,16 @@ curl -fsS -X POST http://127.0.0.1:5001/message/send \
 ```
 
 > [!IMPORTANT]
-> WuKongIM HTTP API は必ず信頼できるバックエンドまたは認証済み API ゲートウェイの背後に配置してください。ユーザー認証と業務認可はアプリケーション側へ委譲する設計となっています。実行可能なエンドツーエンドサンプルは [JavaScript / Web クイックスタート](https://docs.githubim.com/en/sdk/javascript/quickstart/) をご覧ください。
+> WuKongIM HTTP API は必ず信頼できるバックエンドまたは認証済み API ゲートウェイの背後に配置してください。ユーザー認証と業務認可はアプリケーション側へ委譲する設計となっています。オフライン復元・会話一覧・プッシュ通知を含む連携手順は [WuKongEasySDK フル機能ガイド](https://docs.githubim.com/en/sdk/easy/full-capabilities/) をご覧ください。
 
 ### 公式クライアント SDK
 
-| SDK | 最適な用途 | 対応プラットフォーム |
+> 両 SDK は同一の WuKongIM クラスターに接続し、**サーバー側機能は 100% 共通**です（永続化、オフライン同期、会話一覧・未読管理、10 万人グループ、マルチデバイス同期、Webhook プッシュ、AI ストリーミング）。違いはクライアント側の状態ラップ範囲のみで、**新規プロジェクトは `WuKongEasySDK` を標準推奨**としています。
+
+| SDK | クライアント層の役割 | 対応プラットフォーム |
 | --- | --- | --- |
-| [**WuKongIMSDK**](https://docs.githubim.com/en/sdk/wukongim/) | フル機能のチャット UX：ローカル保存、会話一覧、未読カウント、オフライン同期 | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
-| [**WuKongEasySDK**](https://docs.githubim.com/en/sdk/easy/) | 軽量リアルタイム接続、AI ストリーミング、通知、IoT 連携 | Android · iOS · JavaScript / Web · Flutter · Rust · C# · C++ · Python |
+| [**WuKongEasySDK**](https://docs.githubim.com/en/sdk/easy/)（**推奨**） | 薄い通信層 SDK：接続・送受信・リアルタイムイベントに専念し、アプリ側の状態管理や DB を束縛せず HTTP API と組み合わせて全サーバー機能を利用 | Web · iOS · Android · Flutter · Python · Rust · C# · C++ |
+| [**WuKongIMSDK**](https://docs.githubim.com/en/sdk/wukongim/)（任意） | 状態管理内蔵 SDK（WKProto）：接続に加えローカル保存・会話一覧・未読カウント・同期フックを SDK 側で管理 | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
 
 ---
 

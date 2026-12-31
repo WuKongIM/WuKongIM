@@ -1,0 +1,121 @@
+---
+title: 完整能力接入（离线、会话与推送）
+description: 使用 WuKongEasySDK 搭配受信业务后端与 WuKongIM HTTP API，完整落地离线恢复、会话列表、未读数、多端同步、离线推送与消息演化。
+---
+
+**WuKongEasySDK 并不是“功能缩水版”**——它只把客户端 SDK 保持为极薄的通信层，而持久化存储、离线历史、会话聚合、未读计数、十万人大群治理、多端同步与互踢、Webhook 离线推送、消息编辑与 AI 流式回复全部由 WuKongIM 服务端原生提供。
+
+使用 `WuKongEasySDK` 搭配你的受信业务后端（BFF）调用 WuKongIM HTTP API，即可在**不引入重型客户端黑盒数据库**的前提下，获得与 `WuKongIMSDK` **100% 一致的全部服务端能力**。
+
+## 1. 双路径分工：实时通道 + 受信 BFF
+
+```mermaid
+flowchart LR
+  App["客户端应用 + WuKongEasySDK"] <-->|"WSS JSON-RPC（实时收发 / 流式事件）"| GW["WuKongIM Gateway"]
+  App <-->|"HTTPS（登录 / 历史 / 会话 / 群管理）"| BFF["受信业务后端（BFF）"]
+  BFF <-->|"WuKongIM HTTP API（私网）"| Cluster["WuKongIM 集群（256 Slot Raft）"]
+  GW <--> Cluster
+  Cluster -.->|"Webhook（before_send / msg.offline）"| BFF
+```
+
+| 职责 | 归属 | 说明 |
+| --- | --- | --- |
+| 实时收发、心跳重连、AI 流式事件 | 客户端 `WuKongEasySDK` | 直接连接 Gateway，拿到 `Message` 与 `CustomEvent` 后更新你自己的 UI 状态 |
+| 登录鉴权、历史补拉、会话列表、群成员 | 受信业务后端（BFF） | 校验业务会话与权限，再在私网调用 WuKongIM HTTP API |
+| 持久化、排序、离线消息、多端路由、Webhook | WuKongIM 集群 | 两套 SDK 共享同一套 256 哈希槽集群与数据存储 |
+
+<Callout type="warn" title="严禁在客户端直接调用 WuKongIM HTTP API">
+  WuKongIM HTTP API（默认 `:5001`）不包含终端用户鉴权中间件，必须放在你的受信业务后端（BFF）或鉴权网关之后，不要把管理端口暴露给浏览器或移动端。
+</Callout>
+
+## 2. 离线消息与断线历史恢复
+
+EasySDK 发出的默认持久消息会像 `WuKongIMSDK` 一样经过 Raft 多数派落盘并分配单调递增的 `message_seq`。重连、冷启动或上拉翻页时，由前端请求你的 BFF，再由 BFF 调用 [`POST /channel/messagesync`](/zh/api/product-http/messages/syncQuickstartChannelMessages)：
+
+```json
+{
+  "login_uid": "bob",
+  "channel_id": "alice",
+  "channel_type": 1,
+  "start_message_seq": 0,
+  "limit": 50,
+  "pull_mode": 1,
+  "event_summary_mode": "full"
+}
+```
+
+- **去重与合并**：客户端将在线实时到达的消息与 `/channel/messagesync` 返回的历史消息，按字符串 `message_idstr`、`client_msg_no` 与 `message_seq` 合并去重后存入自有状态层（Pinia / Zustand / Redux / Room / CoreData）。
+- **AI 流式恢复**：传入 `event_summary_mode: "full"` 即可在一次请求中拿回流式消息的终态或最新快照，详见 [Agent 流式回复](/zh/sdk/easy/agent-streaming)。
+- **避免精度丢失**：在 JavaScript/TypeScript 中一律读取字符串 `message_idstr`，避免 63 位雪花 ID 转为 `Number` 丢失精度。
+
+## 3. 会话列表与服务端未读数
+
+WuKongIM 服务端维护每位用户的规范会话目录与 `read_seq` / `unread`。打开聊天列表时，由 BFF 调用 [`POST /conversation/list`](/zh/api/product-http/conversations/listConversations)：
+
+```json
+{
+  "uid": "bob",
+  "cursor": "",
+  "limit": 50,
+  "completed_coverage": 0
+}
+```
+
+- 按响应返回的 `next_cursor` 翻页，仅在 `done: true` 时保存 `coverage` 作为下次增量同步的 `completed_coverage`；如果服务端返回 `reset_required: true`，重建本地会话列表缓存。
+- 在线收到新消息时，前端直接在自己的状态容器里更新对应会话的末条消息预览与未读计数。
+- 用户打开会话阅读后，由 BFF 调用 [`POST /conversations/clearUnread`](/zh/api/product-http/conversations/clearConversationUnread)（或 [`POST /conversations/setUnread`](/zh/api/product-http/conversations/setConversationUnread)）同步服务端已读位点，同一账号其他设备同步后即自动消红点：
+
+```json
+{
+  "uid": "bob",
+  "channel_id": "alice",
+  "channel_type": 1
+}
+```
+
+## 4. 群聊、十万人大群与群治理
+
+单聊（`channel_type: 1`）无需预创建频道；群聊（`channel_type: 2`）与多 Agent 群（`channel_type: 12`）由 BFF 调用 [`POST /channel`](/zh/api/product-http/channels/upsertChannel) 创建，并通过 [`POST /channel/subscriber_add`](/zh/api/product-http/channels/addChannelSubscribers) 等接口维护成员、白名单、黑名单与禁言规则：
+
+```json
+{
+  "channel_id": "team-42",
+  "channel_type": 2,
+  "subscribers": ["alice", "bob", "carol"]
+}
+```
+
+客户端只需使用 `im.send('team-42', 2, payload)` 发送消息，十万人群扇出、背压与权限拦截完全在服务端执行。
+
+## 5. 多设备同步、同端互踢与离线推送
+
+- **多设备共存与互踢**：服务端通过 `device_flag`（APP `0` / WEB `1` / PC `2`）与 `device_level`（主设备 `1` / 从设备 `0`）管理多端策略。客户端初始化 EasySDK 时保持与签发记录一致的 `device_flag`；主/从设备等级 `device_level` 由受信后端在调用 [`POST /user/token`](/zh/api/product-http/users/setQuickstartUserToken) 时指定（JSON-RPC `connect` 不单独传递 `device_level`）：
+
+```json
+{
+  "uid": "alice",
+  "token": "short-lived-token",
+  "device_flag": 1,
+  "device_level": 0
+}
+```
+
+- **离线推送与内容风控**：服务端在发送前同步回调 `msg.before_send`（审核、脱敏或拦截），对离线用户异步回调 `msg.offline`（触发 APNs / FCM / 厂商通道推送）。这些机制全部发生在服务端，与客户端选用 `WuKongEasySDK` 还是 `WuKongIMSDK` 无关。详见 [Webhook](/zh/guide/integration/webhooks) 与 [消息推送](/zh/guide/tutorials/push)。
+
+## 6. 消息编辑、派生 Thread 与跨 SDK 互通
+
+- **消息演化与流式**：原地编辑（[`POST /message/update`](/zh/api/product-http/messages/updateMessage)）、派生话题讨论串（`ChannelTypeThread = 13`）与持久化流式事件（[`POST /message/event`](/zh/api/product-http/messages/appendMessageEvent)）均对 EasySDK 完整可用，且 EasySDK 通过 `CustomEvent` 原生接收实时流增量与状态更新。
+- **与 WuKongIMSDK 100% 互通**：同一个频道中，Web / Python / Rust / 新版移动端可以使用 `WuKongEasySDK`，存量原生客户端或 HarmonyOS 端可以继续使用 `WuKongIMSDK`——两边收发的消息、序号、会话与历史完全互通，无需全端一次性迁移。
+
+## 7. 官方真实场景参考
+
+仓库内置的 [15 大在线 Demo](/zh/guide/quick-start/chat-demo) 中，绝大多数生产场景正是采用**薄长连接（EasySDK / JSON-RPC WebSocket）+ 受信 BFF 调用 WuKongIM HTTP API** 构建的，包括：
+
+- **AI 流式回复**（`streamdemo`）与 **Agent 任务助手**（`agentdemo`）
+- **在线客服工作台**（`supportdemo`）与 **直播弹幕互动**（`livedemo`）
+- **多端协同与互踢**（`multidevicedemo`）与 **团队协同与消息演化**（`collabdemo`）
+- **群治理与隐私边界**（`groupguarddemo`）与 **Webhook 风控与离线推送**（`webhookdemo`）
+
+## 下一步
+
+回到 [WuKongEasySDK 平台入口](/zh/sdk/easy) 选择你的语言，或查阅 [SDK 选择](/zh/sdk) 了解在哪些特定场景下才需要由 SDK 托管客户端本地状态（`WuKongIMSDK`）。

@@ -192,7 +192,7 @@ React can hold the client in a root Provider and call `stop()` during Effect cle
   ① Target the peer UID. ② Alice's send request succeeds. ③ Alice receives Bob's reply. Check sending and peer reception separately.
 </TutorialScreenshot>
 
-A resolved send Promise means the server returned a send result, **not that the peer read or processed it**. This page verifies online exchange; see [SDK selection](/en/sdk) for offline recovery, conversations, and unread state.
+A resolved send Promise means the server returned a send result, **not that the peer read or processed it**. This page verifies the online transport first; for offline history recovery, conversation lists, unread counts, multi-device sync, or push notifications, continue with [Full Capabilities (Sync, Chats & Push)](/en/sdk/easy/full-capabilities)—these are native WuKongIM server capabilities and do not require switching SDKs.
 
 <details>
   <summary>③ Complete page button and receive-area example</summary>

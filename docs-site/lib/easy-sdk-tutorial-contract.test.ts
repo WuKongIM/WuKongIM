@@ -38,6 +38,7 @@ describe('EasySDK first-message reader contract', () => {
         for (const token of [platform.install, ...platform.api, ...platform.cleanup, ...platform.bounds]) expect(page).toContain(token);
         expect(page).toContain(`/${locale}/guide/integration/authentication`);
         expect(page).toContain(`/${locale}/guide/integration/messaging`);
+        expect(page).toContain(`/${locale}/sdk/easy/full-capabilities`);
         expect(page).toContain(`${archivePath}#${platform.key}`);
         expect(page).toContain('Alice');
         expect(page).toContain('Bob');
@@ -47,6 +48,19 @@ describe('EasySDK first-message reader contract', () => {
       }
       expect(overview).toContain('JSON-RPC CONNECT');
       expect(overview).toContain('Payload');
+      expect(overview).toContain(`/${locale}/sdk/easy/full-capabilities`);
+      const fullCapabilities = await content(`full-capabilities${suffix}.mdx`);
+      for (const token of [
+        '/channel/messagesync',
+        '/conversation/list',
+        '/conversations/clearUnread',
+        'msg.offline',
+        'device_flag',
+        'device_level',
+        'message_idstr',
+      ]) {
+        expect(fullCapabilities).toContain(token);
+      }
       for (const token of ['/readyz', 'device_flag', '10.0.2.2', `git checkout v${easySdkReleases.javascript.version}`]) expect(examples).toContain(token);
       expect(examples).not.toContain('gh workflow run');
       expect(examples).not.toContain('git checkout 5676700');
@@ -80,7 +94,7 @@ describe('EasySDK first-message reader contract', () => {
     });
   }
   test('bilingual pages retain the same code-block sequence', async () => {
-    for (const name of ['index', 'examples', ...platforms.map((platform) => `${platform.key}/getting-started`)]) {
+    for (const name of ['index', 'examples', 'full-capabilities', ...platforms.map((platform) => `${platform.key}/getting-started`)]) {
       const [zh, en] = await Promise.all([content(`${name}.mdx`), content(`${name}.en.mdx`)]);
       const languages = (page: string) => [...page.matchAll(/^```([^\n]*)/gm)].map((match) => match[1]);
       expect(languages(zh)).toEqual(languages(en));

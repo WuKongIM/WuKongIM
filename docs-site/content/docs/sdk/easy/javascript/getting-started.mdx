@@ -192,7 +192,7 @@ React 可在根级 Provider 持有客户端，Effect 清理时调用 `stop()`；
   ① 目标使用对方 UID。② Alice 的发送请求成功。③ Alice 收到 Bob 的回发。发送结果与对方接收需要分别核对。
 </TutorialScreenshot>
 
-发送 Promise 成功代表服务端返回了发送结果，**不代表对方已读或已处理**。本页只验证在线收发；离线恢复、会话和未读见 [SDK 选择](/zh/sdk)。
+发送 Promise 成功代表服务端返回了发送结果，**不代表对方已读或已处理**。本页先验证在线通道；需要离线历史恢复、会话列表、未读数、多端同步或离线推送时，继续阅读[完整能力接入（离线、会话与推送）](/zh/sdk/easy/full-capabilities)——这些能力均由 WuKongIM 服务端原生提供，无需更换 SDK。
 
 <details>
   <summary>③ 页面按钮与接收区完整示例</summary>

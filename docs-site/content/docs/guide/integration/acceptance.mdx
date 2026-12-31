@@ -32,9 +32,9 @@ flowchart TD
 
 | 接入方式 | 第 ⑤ 步验收 |
 | --- | --- |
-| 完整版 SDK | Bob 断网后 Alice 再发一条；恢复后补齐持久消息，核对顺序、去重、会话与未读 |
-| EasySDK 在线接入 | 验证断开、重连与错误回调，以及监听解绑、实例销毁；不把它当作自动离线同步 |
-| EasySDK + 业务历史能力 | 额外验证业务后端的历史补拉、去重、会话与未读，业务未实现时不能承诺这些能力 |
+| EasySDK + 业务 BFF 完整接入（推荐） | Bob 断网后 Alice 再发一条；重连后经受信 BFF 调 `/channel/messagesync` 与 `/conversation/list` 补齐，核对顺序、去重、会话与未读（见[完整能力接入](/zh/sdk/easy/full-capabilities)） |
+| EasySDK 仅在线接入 | 验证断开、重连与错误回调，以及监听解绑、实例销毁；未接 `/channel/messagesync` 时不承诺离线历史恢复 |
+| WuKongIMSDK（全托管状态层） | Bob 断网后 Alice 再发一条；重连后由 SDK Provider 补齐持久消息，核对顺序、去重、会话与未读 |
 
 普通与命令式 NoPersist 没有持久历史，不用于离线恢复验收。
 

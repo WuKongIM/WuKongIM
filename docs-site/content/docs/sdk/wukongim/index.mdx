@@ -1,9 +1,11 @@
 ---
 title: WuKongIMSDK
-description: 选择客户端平台，并按清晰的任务顺序接入完整版 WuKongIMSDK。
+description: 可选的全托管状态层客户端 SDK（WKProto）：在长连接之上额外封装本地消息、会话、未读数与离线同步钩子。
 ---
 
-WuKongIMSDK 是完整版客户端 SDK。它不只负责网络连接，还会在客户端维护消息、会话、未读数和离线恢复所需的本地数据。
+WuKongIMSDK 是基于 WKProto 二进制协议的**全托管状态层客户端 SDK**。它与薄封装通信层路径共享完全相同的 WuKongIM 服务端能力；不同之处在于，它会在客户端额外封装本地消息存储、会话列表、未读数以及通过 `Provider` 回调向业务后端拉取历史数据的状态管理层。
+
+如果你的应用希望客户端保持极薄、由自有架构自主管理状态与存储，请先查阅 [选择 SDK](/zh/sdk)。当你明确需要由 SDK 托管本地聊天数据层、使用原生 TCP 二进制协议，或接入 HarmonyOS / UniApp 时，按下方路径接入 WuKongIMSDK。
 
 ## 它在应用中的位置
 

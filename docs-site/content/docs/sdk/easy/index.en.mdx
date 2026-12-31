@@ -1,34 +1,42 @@
 ---
 title: WuKongEasySDK
-description: Choose a platform and exchange your first online messages with a pinned SDK version.
+description: Recommended thin client SDK sharing 100% of WuKongIM server capabilities. Pick one of 8 platforms to exchange messages and pair with HTTP API for complete IM and AI apps.
 ---
 
-WuKongEasySDK provides lightweight connection, online messaging, and event APIs. Your application owns the backend and UI; the SDK authenticates with WebSocket JSON-RPC CONNECT and exchanges messages. Choose a platform below. Use [the official examples](/en/sdk/easy/examples) to prepare a server and test accounts.
+**WuKongEasySDK is the recommended default client SDK for WuKongIM.** It intentionally keeps the client library as a thin transport layer—authenticating with WebSocket JSON-RPC CONNECT, exchanging messages, and receiving realtime events—without forcing an SDK-owned local database or state container on your app.
+
+Durable storage, offline history sync, conversations, unread counts, 100k-member groups, multi-device sync and kick, Webhook offline push, and AI streaming events **all live natively on the WuKongIM server**. Pairing EasySDK with your trusted backend (BFF) calling the WuKongIM HTTP API unlocks 100% of production features with zero black-box client storage (see [Full Capabilities](/en/sdk/easy/full-capabilities)). Use [the official examples](/en/sdk/easy/examples) to prepare a server and test accounts.
 
 ## Choose a platform and send the first message
 
 <Cards>
+  <Card title="Full Capabilities (Sync, Chats & Push)" description="Pair EasySDK with your trusted backend and HTTP API for offline history, conversations, unread counts, multi-device sync, and push." href="/en/sdk/easy/full-capabilities" />
+  <Card title="Web" description="WK_EASYSDK_JAVASCRIPT_VERSION · TypeScript / WebSocket" href="/en/sdk/easy/javascript/getting-started" />
   <Card title="iOS" description="WK_EASYSDK_IOS_VERSION · Swift / iOS 15+" href="/en/sdk/easy/ios/getting-started" />
   <Card title="Android" description="WK_EASYSDK_ANDROID_VERSION · Kotlin / API 21+" href="/en/sdk/easy/android/getting-started" />
   <Card title="Flutter" description="WK_EASYSDK_FLUTTER_VERSION · Dart 3+ / Flutter 3+" href="/en/sdk/easy/flutter/getting-started" />
-  <Card title="Web" description="WK_EASYSDK_JAVASCRIPT_VERSION · TypeScript / WebSocket" href="/en/sdk/easy/javascript/getting-started" />
+  <Card title="Python" description="WK_EASYSDK_PYTHON_VERSION · Python 3.11+ / asyncio" href="/en/sdk/easy/python/getting-started" />
   <Card title="Rust" description="WK_EASYSDK_RUST_VERSION · Rust 1.86+ / Tokio" href="/en/sdk/easy/rust/getting-started" />
   <Card title="C#" description="WK_EASYSDK_CSHARP_VERSION · .NET 8+" href="/en/sdk/easy/csharp/getting-started" />
   <Card title="C++" description="WK_EASYSDK_CPP_VERSION · C++17 / CMake 3.20+" href="/en/sdk/easy/cpp/getting-started" />
-  <Card title="Python" description="WK_EASYSDK_PYTHON_VERSION · Python 3.11+ / asyncio" href="/en/sdk/easy/python/getting-started" />
   <Card title="Agent Streaming Replies" description="Build live streaming chat with EasySDK and a real model, including cancellation, failure, and reconnect recovery." href="/en/sdk/easy/agent-streaming" />
 </Cards>
 
-## Does it fit your application?
+## Thinner wrapper ≠ fewer features: how complete IM works with EasySDK
 
-| Choose EasySDK when you only need | Choose the full WuKongIMSDK when you also need |
+EasySDK intentionally omits an embedded SQLite database or conversation state machine on the client, **not server features**. Every capability below runs natively on WuKongIM and works directly with EasySDK:
+
+| Production capability | How it works with EasySDK (exact same server as WuKongIMSDK) |
 | --- | --- |
-| WebSocket connection and automatic reconnect | A local message database and offline recovery |
-| Online messages in person or group Channels | Conversations, unread counts, and message synchronization |
-| Send results and realtime message events | Push, multi-device behavior, and the broader platform API |
-| Product-owned UI, persistence, and receipts | More client message state owned by the SDK |
+| Realtime messaging & auto-reconnect | Client EasySDK connects directly to Gateway (`WSS JSON-RPC`) |
+| Offline messages & reconnect history | On reconnect, client calls your trusted BFF → `POST /channel/messagesync`, deduplicating by `message_idstr` |
+| Conversation lists & unread counts | Trusted BFF calls `POST /conversation/list` and `POST /conversations/clearUnread`, hydrating your own client store |
+| Direct, group & 100k-member channels | Trusted BFF manages members and rules via `/channel*`; client sends straight to the channel |
+| Multi-device sync & master kick | Enforced natively on the server via `device_flag` and `/user/token` `device_level` |
+| Offline push & content moderation | Server Webhooks (`msg.offline` / `msg.before_send`), completely independent of client SDK choice |
+| AI streaming & live events | EasySDK receives `stream.*` deltas natively via `CustomEvent` and recovers via `event_summary_mode: "full"` |
 
-EasySDK is neither a chat UI nor a complete product backend. A successful `send` means the server returned a send result; it does not mean the peer received, displayed, or processed the message. If you need the broader feature set, return to [SDK selection](/en/sdk).
+See [Full Capabilities (Sync, Chats & Push)](/en/sdk/easy/full-capabilities) for the complete BFF + HTTP API blueprint and links to the 15 live demos. EasySDK is neither a chat UI nor a product backend; a successful `send` means the server returned a send result, not that the peer received, displayed, or processed the message. Visit [SDK selection](/en/sdk) only if you specifically want an SDK that manages a client-side local database and conversation state (`WuKongIMSDK`), raw TCP binary WKProto, or HarmonyOS.
 
 Rust uses one `Client` per identity; clones share the socket. `subscribe()` returns a bounded receiver, `disconnect().await` permits later connection, and `destroy().await` closes permanently. The default device category is PC `2`. See the [Rust quickstart](/en/sdk/easy/rust/getting-started) for installation and lifecycle.
 
@@ -71,7 +79,7 @@ All platforms follow the same minimal path:
 5. Send from Bob to Alice and prove the reverse direction.
 6. Leave the page or sign out, remove listeners, and disconnect; confirm there is no duplicate event or background connection.
 
-This loop verifies online messaging only. Send acknowledgement, realtime receipt, and product completion are three different states; model them with [Messaging](/en/guide/integration/messaging).
+This loop validates the realtime transport first. Send acknowledgement, realtime receipt, and product completion are three different states; model them with [Messaging](/en/guide/integration/messaging). For offline history, conversations, unread counts, and push, continue with [Full Capabilities](/en/sdk/easy/full-capabilities).
 
 To validate the environment first, follow [Run the Official Examples](/en/sdk/easy/examples) with the verified server and client revisions before moving tutorial code into your application.
 
@@ -105,8 +113,8 @@ An application object usually owns the connection. Pages remove their own subscr
 
 Tutorials pin the versions above for reproducibility and troubleshooting. Web 2.0.5 includes a handshake-failure reconnect repair; see its [release notes](https://github.com/WuKongIM/WuKongEasySDK-JS/releases/tag/v2.0.5). C++ uses the WuKongIM custom registry or a prebuilt archive matching your system.
 
-The first task is online bidirectional messaging. Reconnect does not fetch offline history or automatically select another node. Cluster recovery and membership updates also depend on the server version. Exact historical environments, passing results, and failures remain in [engineering validation records](https://github.com/WuKongIM/WuKongIM/blob/main/docs/superpowers/reports/2026-09-08-easysdk-validation-history.md).
+Platform quickstarts focus on verifying online bidirectional messaging first. Automatic reconnect does not fetch offline history or automatically select another node—offline recovery and conversation sync run through your BFF calling the WuKongIM HTTP API (see [Full Capabilities](/en/sdk/easy/full-capabilities)). Cluster recovery and membership updates also depend on the server version. Exact historical environments, passing results, and failures remain in [engineering validation records](https://github.com/WuKongIM/WuKongIM/blob/main/docs/superpowers/reports/2026-09-08-easysdk-validation-history.md).
 
 ## Next
 
-[Run an official example](/en/sdk/easy/examples) → follow your platform tutorial → check both message directions → use [production checks](/en/guide/integration/acceptance) for actual devices, WSS, Token rotation, and recovery.
+[Run an official example](/en/sdk/easy/examples) → follow your platform tutorial → read [Full Capabilities](/en/sdk/easy/full-capabilities) for offline sync, conversations, and push → use [production checks](/en/guide/integration/acceptance) for actual devices, WSS, Token rotation, and recovery.

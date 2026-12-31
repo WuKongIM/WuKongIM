@@ -323,14 +323,16 @@ curl -fsS -X POST http://127.0.0.1:5001/message/send \
 ```
 
 > [!IMPORTANT]
-> Mantén siempre la API HTTP de WuKongIM detrás de tu backend de confianza o de un API gateway autenticado — delega intencionadamente la identidad de usuario y la autorización de negocio a tu aplicación. Sigue el ejemplo completo ejecutable en la [guía rápida de JavaScript / Web](https://docs.githubim.com/en/sdk/javascript/quickstart/).
+> Mantén siempre la API HTTP de WuKongIM detrás de tu backend de confianza o de un API gateway autenticado — delega intencionadamente la identidad de usuario y la autorización de negocio a tu aplicación. Consulta la guía completa de historial offline, conversaciones y push en [Capacidades completas de WuKongEasySDK](https://docs.githubim.com/en/sdk/easy/full-capabilities/).
 
 ### SDKs oficiales de cliente
 
-| SDK | Ideal para | Plataformas compatibles |
+> Ambas familias de SDK se conectan al mismo clúster WuKongIM y **comparten el 100% de las capacidades del servidor** (persistencia, sincronización offline, conversaciones y no leídos, grupos de 100k, multidispositivo, Webhooks push y streaming de IA). Solo difieren en cuánto estado gestiona el cliente — **para proyectos nuevos recomendamos `WuKongEasySDK` por defecto**.
+
+| SDK | Alcance del cliente | Plataformas compatibles |
 | --- | --- | --- |
-| [**WuKongIMSDK**](https://docs.githubim.com/en/sdk/wukongim/) | Experiencia de chat completa: almacenamiento local, conversaciones, contadores sin leer y sincronización offline | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
-| [**WuKongEasySDK**](https://docs.githubim.com/en/sdk/easy/) | Conexiones ligeras en tiempo real, streaming de IA, notificaciones e IoT | Android · iOS · JavaScript / Web · Flutter · Rust · C# · C++ · Python |
+| [**WuKongEasySDK**](https://docs.githubim.com/en/sdk/easy/) (**Recomendado**) | Capa de transporte ligera: gestiona conexión, mensajería y eventos en tiempo real sin imponer base de datos local; combínalo con la API HTTP para todas las funciones del servidor | Web · iOS · Android · Flutter · Python · Rust · C# · C++ |
+| [**WuKongIMSDK**](https://docs.githubim.com/en/sdk/wukongim/) (Opcional) | Capa de estado gestionada (WKProto): añade almacenamiento local, lista de chats, contadores sin leer y hooks de sincronización sobre la conexión | Android · iOS · JavaScript / Web · Flutter · HarmonyOS |
 
 ---
 
