@@ -66,6 +66,8 @@ func TestDeveloperSkillEnforcesV3ClusterBoundariesAndAntiHallucination(t *testin
 		"ai-stream-backend-python",
 		"ai-streaming-web-quickstart",
 		"pipeTextStream",
+		"/en/guide/tutorials/vercel-ai-sdk",
+		"/en/guide/tutorials/fastapi-langgraph",
 		"wukongimuniappsdk",
 		"never manually set `config.platform`",
 		"references/quickstart-single-file.md",

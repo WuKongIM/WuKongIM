@@ -128,6 +128,8 @@ describe('documentation navigation contract', () => {
       ['push', 'published'],
       ['ai-and-iot', 'published'],
       ['agent-groups', 'published'],
+      ['vercel-ai-sdk', 'published'],
+      ['fastapi-langgraph', 'published'],
       ['mqtt', 'published'],
     ]);
   });
@@ -490,6 +492,8 @@ describe('documentation navigation contract', () => {
         `/${locale}/guide/tutorials/push`,
         `/${locale}/guide/tutorials/ai-and-iot`,
         `/${locale}/guide/tutorials/agent-groups`,
+        `/${locale}/guide/tutorials/vercel-ai-sdk`,
+        `/${locale}/guide/tutorials/fastapi-langgraph`,
         `/${locale}/guide/tutorials/mqtt`,
         `/${locale}/server`,
         `/${locale}/server/deployment`,

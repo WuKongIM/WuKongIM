@@ -97,6 +97,124 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
     expect(en.toLowerCase()).not.toContain('standalone');
   });
 
+  test('ships bilingual Vercel AI SDK and FastAPI/LangGraph durable AI streaming framework guides', async () => {
+    const [
+      vercelZh,
+      vercelEn,
+      fastapiZh,
+      fastapiEn,
+      tutorialsZh,
+      tutorialsEn,
+      aiAgentsZh,
+      aiAgentsEn,
+    ] = await Promise.all([
+      repoText('docs-site/content/docs/guide/tutorials/vercel-ai-sdk.mdx'),
+      repoText('docs-site/content/docs/guide/tutorials/vercel-ai-sdk.en.mdx'),
+      repoText('docs-site/content/docs/guide/tutorials/fastapi-langgraph.mdx'),
+      repoText('docs-site/content/docs/guide/tutorials/fastapi-langgraph.en.mdx'),
+      repoText('docs-site/content/docs/guide/tutorials/index.mdx'),
+      repoText('docs-site/content/docs/guide/tutorials/index.en.mdx'),
+      repoText('docs-site/content/docs/guide/integration/ai-agents.mdx'),
+      repoText('docs-site/content/docs/guide/integration/ai-agents.en.mdx'),
+    ]);
+
+    for (const [locale, doc] of [
+      ['zh', vercelZh],
+      ['en', vercelEn],
+    ] as const) {
+      expect(doc.startsWith('---\n')).toBe(true);
+      for (const required of [
+        'wukongim dev',
+        'streamText',
+        'result.textStream',
+        'WuKongBackendClient',
+        'pipeTextStream',
+        'AbortController',
+        'easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION',
+        'WKIMEvent.CustomEvent',
+        'msg.fromUid',
+        'syncChannelMessages',
+        '/channel/messagesync',
+        'event_summary_mode',
+        'POST /message/event',
+        'SettingStream',
+        'stream.cancel',
+        'stream.finish',
+        'X-WK-Error-Hint',
+        'vercel_ai_adapter.ts',
+        'ai-stream-backend-ts',
+        'ai-streaming-web-quickstart',
+        'ChannelTypeAgentGroup',
+      ]) {
+        expect(doc, `${locale} vercel-ai-sdk guide missing ${required}`).toContain(required);
+      }
+      for (const forbidden of ['Product HTTP', '/message/event/sync', ':latest', 'wukongimuniappsdk']) {
+        expect(doc, `${locale} vercel-ai-sdk guide must not contain ${forbidden}`).not.toContain(
+          forbidden,
+        );
+      }
+    }
+    expect(vercelZh).toContain('单节点集群');
+    expect(vercelZh).toContain('受信后端');
+    expect(vercelEn).toContain('single-node cluster');
+    expect(vercelEn).toContain('trusted backend');
+    expect(vercelEn.toLowerCase()).not.toContain('standalone');
+    expect(vercelEn.toLowerCase()).not.toContain('local cluster');
+
+    for (const [locale, doc] of [
+      ['zh', fastapiZh],
+      ['en', fastapiEn],
+    ] as const) {
+      expect(doc.startsWith('---\n')).toBe(true);
+      for (const required of [
+        'wukongim dev',
+        'FastAPI',
+        'LangGraph',
+        'graph.astream',
+        'stream_mode="messages"',
+        'Runner.run_streamed',
+        'WuKongBackendClient',
+        'pipe_text_stream_async',
+        'asyncio.Event',
+        'sync_channel_messages',
+        '/channel/messagesync',
+        'event_summary_mode',
+        'POST /message/event',
+        'SettingStream',
+        'stream.cancel',
+        'stream.finish',
+        'X-WK-Error-Hint',
+        'langgraph_adapter.py',
+        'ai-stream-backend-python',
+        'ChannelTypeAgentGroup',
+        'reason_code',
+      ]) {
+        expect(doc, `${locale} fastapi-langgraph guide missing ${required}`).toContain(required);
+      }
+      for (const forbidden of ['Product HTTP', '/message/event/sync', ':latest', 'wukongimuniappsdk']) {
+        expect(doc, `${locale} fastapi-langgraph guide must not contain ${forbidden}`).not.toContain(
+          forbidden,
+        );
+      }
+    }
+    expect(fastapiZh).toContain('单节点集群');
+    expect(fastapiZh).toContain('受信后端');
+    expect(fastapiEn).toContain('single-node cluster');
+    expect(fastapiEn).toContain('trusted backend');
+    expect(fastapiEn.toLowerCase()).not.toContain('standalone');
+    expect(fastapiEn.toLowerCase()).not.toContain('local cluster');
+
+    expect(tutorialsZh).toContain('/zh/guide/tutorials/vercel-ai-sdk');
+    expect(tutorialsZh).toContain('/zh/guide/tutorials/fastapi-langgraph');
+    expect(tutorialsEn).toContain('/en/guide/tutorials/vercel-ai-sdk');
+    expect(tutorialsEn).toContain('/en/guide/tutorials/fastapi-langgraph');
+
+    expect(aiAgentsZh).toContain('/zh/guide/tutorials/vercel-ai-sdk');
+    expect(aiAgentsZh).toContain('/zh/guide/tutorials/fastapi-langgraph');
+    expect(aiAgentsEn).toContain('/en/guide/tutorials/vercel-ai-sdk');
+    expect(aiAgentsEn).toContain('/en/guide/tutorials/fastapi-langgraph');
+  });
+
   test('ships embedded AGENTS.md files inside runnable example starter packages and package manifests', async () => {
     const starterAgentsFiles = [
       'docs-site/examples/javascript-web-quickstart/AGENTS.md',

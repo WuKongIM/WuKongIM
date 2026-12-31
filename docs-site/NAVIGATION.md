@@ -40,6 +40,8 @@ Route: `/{lang}/guide`
   - **消息推送 / Message Push** `/{lang}/guide/tutorials/push` — 实现通知、系统消息、离线设备处理和失败恢复。 / Implements notifications, system messages, offline-device handling, and recovery.
   - **AI 与 IoT 通信 / AI & IoT Communication** `/{lang}/guide/tutorials/ai-and-iot` — 展示流式 AI 回复、设备上报和服务端指令。 / Demonstrates streaming AI replies, device telemetry, and server commands.
   - **多 Agent 协作 / Multi-Agent Groups** `/{lang}/guide/tutorials/agent-groups` — 使用 AgentGroup（12）实现正交属性、选择性唤醒、流式接力、讨论串隔离与防循环护栏。 / Build multi-agent rooms with AgentGroup (12) orthogonal attributes, selective wakeup, streaming handoff, threads, and anti-loop guards.
+  - **Vercel AI SDK（Next.js） / Vercel AI SDK (Next.js)** `/{lang}/guide/tutorials/vercel-ai-sdk` — 用 WuKongIM v3 替代易断连的原生 SSE，为 Next.js App Router + streamText 提供刷新续传与中途停止生成。 / Replace fragile raw SSE in Next.js App Router + Vercel AI SDK streamText with WuKongIM v3 durable streaming, reload recovery, and Stop Generating.
+  - **FastAPI + LangGraph / FastAPI + LangGraph** `/{lang}/guide/tutorials/fastapi-langgraph` — 通过零依赖 Python 桥接将 LangGraph 与 OpenAI Agents 流式输出写入 WuKongIM v3，实现刷新恢复与中途取消。 / Bridge LangGraph and OpenAI Agents SDK token streams from FastAPI into WuKongIM v3 durable channels with reload recovery and cancellation.
   - **MQTT 快速开始 / MQTT Quickstart** `/{lang}/guide/tutorials/mqtt` — 用 Node.js 和 MQTT.js 完成认证、订阅和双向消息验证。 / Authenticates, subscribes and verifies a two-way exchange using Node.js and MQTT.js.
 
 ## 服务端 / Server

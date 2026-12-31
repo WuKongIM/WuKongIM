@@ -59,8 +59,8 @@ docker run -d --name wukongim-sandbox \
 
 | 你的业务目标 | 告诉 AI 采用的组件 | 现成可运行参考 |
 | --- | --- | --- |
-| 类 ChatGPT 全栈 AI 流式网页应用（打字机流式回复 + 中途停止按钮 + 刷新页面断线恢复） | 最小全栈样板（`easyjssdk` + 受信 BFF + `WuKongBackendClient`） | `docs-site/examples/ai-streaming-web-quickstart` |
-| 受信业务后端（Next.js / Hono / Express / FastAPI）一行桥接大模型流式输出、签发凭据、历史同步与 Webhook 验签 | 零依赖 `WuKongBackendClient`（`pipeTextStream` / `pipe_text_stream_async`） | `docs-site/examples/ai-stream-backend-ts` · `docs-site/examples/ai-stream-backend-python` |
+| 类 ChatGPT 全栈 AI 流式网页应用（打字机流式回复 + 中途停止按钮 + 刷新页面断线恢复） | 最小全栈样板（`easyjssdk` + 受信 BFF + `WuKongBackendClient`） | `docs-site/examples/ai-streaming-web-quickstart` · [Vercel AI SDK（Next.js）教程](/zh/guide/tutorials/vercel-ai-sdk) |
+| 受信业务后端（Next.js / Hono / Express / FastAPI / LangGraph）一行桥接大模型流式输出、签发凭据、历史同步与 Webhook 验签 | 零依赖 `WuKongBackendClient`（`pipeTextStream` / `pipe_text_stream_async`） | `docs-site/examples/ai-stream-backend-ts` · `docs-site/examples/ai-stream-backend-python` · [FastAPI + LangGraph 教程](/zh/guide/tutorials/fastapi-langgraph) |
 | Web / 移动 / 后端轻量实时收发、AI 流式回复、直播弹幕、通知、IoT | [WuKongEasySDK](/zh/sdk/easy)（如 Web `easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION`） | [Web 快速接入](/zh/sdk/easy/javascript/getting-started) · [Agent 流式回复](/zh/sdk/easy/agent-streaming) |
 | 完整聊天产品（本地会话列表、未读红点、离线历史同步回调） | [WuKongIMSDK](/zh/sdk/wukongim)（如 Web `wukongimjssdk@1.3.5`） | [JavaScript 快速开始](/zh/sdk/javascript/quickstart) · `docs-site/examples/javascript-web-quickstart` |
 | 多 Agent 群聊（`ChannelTypeAgentGroup = 12`）、Vercel AI SDK / LangGraph 接入 | 零依赖 `AgentWorker` 或 [`wkagentmcp`](/zh/server/tools/wkagentmcp) | [多 Agent 协作](/zh/guide/tutorials/agent-groups) · `docs-site/examples/agent-worker-ts` · `docs-site/examples/agent-worker-python` |
