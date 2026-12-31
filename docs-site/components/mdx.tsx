@@ -12,6 +12,11 @@ import {
 } from './developer-contracts';
 import { ClientProtocolPacketTable } from './client-protocol-contracts';
 import {
+  AiStreamingStepStrip,
+  SseVsWuKongComparison,
+  StreamRecoveryVisual,
+} from './ai-streaming-visuals';
+import {
   ArchitectureTcoComparison,
   BenchmarkHeroCards,
   BenchmarkLiveVideo,
@@ -36,6 +41,7 @@ export function getMDXComponents(components?: MDXComponents) {
   return {
     ...defaultMdxComponents,
     table: ScrollableTable,
+    AiStreamingStepStrip,
     ArchitectureTcoComparison,
     BenchmarkHeroCards,
     BenchmarkLiveVideo,
@@ -48,6 +54,8 @@ export function getMDXComponents(components?: MDXComponents) {
     JavaScriptCapabilityMatrix,
     MessageFlagTable,
     Mermaid,
+    SseVsWuKongComparison,
+    StreamRecoveryVisual,
     ThroughputLatencyChart,
     TutorialScreenshot,
     ReasonCodeTable,

@@ -107,6 +107,8 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       tutorialsEn,
       aiAgentsZh,
       aiAgentsEn,
+      visualsSource,
+      mdxSource,
     ] = await Promise.all([
       repoText('docs-site/content/docs/guide/tutorials/vercel-ai-sdk.mdx'),
       repoText('docs-site/content/docs/guide/tutorials/vercel-ai-sdk.en.mdx'),
@@ -116,93 +118,102 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
       repoText('docs-site/content/docs/guide/tutorials/index.en.mdx'),
       repoText('docs-site/content/docs/guide/integration/ai-agents.mdx'),
       repoText('docs-site/content/docs/guide/integration/ai-agents.en.mdx'),
+      repoText('docs-site/components/ai-streaming-visuals.tsx'),
+      repoText('docs-site/components/mdx.tsx'),
     ]);
 
-    for (const [locale, doc] of [
-      ['zh', vercelZh],
-      ['en', vercelEn],
-    ] as const) {
-      expect(doc.startsWith('---\n')).toBe(true);
-      for (const required of [
-        'wukongim dev',
-        'streamText',
-        'result.textStream',
-        'WuKongBackendClient',
-        'pipeTextStream',
-        'AbortController',
-        'easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION',
-        'WKIMEvent.CustomEvent',
-        'msg.fromUid',
-        'syncChannelMessages',
-        '/channel/messagesync',
-        'event_summary_mode',
-        'POST /message/event',
-        'SettingStream',
-        'stream.cancel',
-        'stream.finish',
-        'X-WK-Error-Hint',
-        'vercel_ai_adapter.ts',
-        'ai-stream-backend-ts',
-        'ai-streaming-web-quickstart',
-        'ChannelTypeAgentGroup',
-      ]) {
-        expect(doc, `${locale} vercel-ai-sdk guide missing ${required}`).toContain(required);
-      }
-      for (const forbidden of ['Product HTTP', '/message/event/sync', ':latest', 'wukongimuniappsdk']) {
-        expect(doc, `${locale} vercel-ai-sdk guide must not contain ${forbidden}`).not.toContain(
-          forbidden,
-        );
-      }
-    }
-    expect(vercelZh).toContain('单节点集群');
-    expect(vercelZh).toContain('受信后端');
-    expect(vercelEn).toContain('single-node cluster');
-    expect(vercelEn).toContain('trusted backend');
-    expect(vercelEn.toLowerCase()).not.toContain('standalone');
-    expect(vercelEn.toLowerCase()).not.toContain('local cluster');
+    const sharedVisualAndProtocolTokens = [
+      '<SseVsWuKongComparison',
+      '<AiStreamingStepStrip',
+      '<StreamRecoveryVisual',
+      '```mermaid',
+      'sequenceDiagram',
+      'wukongim dev',
+      'WuKongBackendClient',
+      '/channel/messagesync',
+      'event_summary_mode',
+      'POST /message/event',
+      'SettingStream',
+      'stream.cancel',
+      'stream.finish',
+      'X-WK-Error-Hint',
+      'ChannelTypeAgentGroup',
+    ] as const;
 
-    for (const [locale, doc] of [
-      ['zh', fastapiZh],
-      ['en', fastapiEn],
-    ] as const) {
-      expect(doc.startsWith('---\n')).toBe(true);
-      for (const required of [
-        'wukongim dev',
-        'FastAPI',
-        'LangGraph',
-        'graph.astream',
-        'stream_mode="messages"',
-        'Runner.run_streamed',
-        'WuKongBackendClient',
-        'pipe_text_stream_async',
-        'asyncio.Event',
-        'sync_channel_messages',
-        '/channel/messagesync',
-        'event_summary_mode',
-        'POST /message/event',
-        'SettingStream',
-        'stream.cancel',
-        'stream.finish',
-        'X-WK-Error-Hint',
-        'langgraph_adapter.py',
-        'ai-stream-backend-python',
-        'ChannelTypeAgentGroup',
-        'reason_code',
-      ]) {
-        expect(doc, `${locale} fastapi-langgraph guide missing ${required}`).toContain(required);
+    const assertGuideContract = (
+      name: string,
+      zhDoc: string,
+      enDoc: string,
+      extraRequired: readonly string[],
+    ) => {
+      for (const [locale, doc] of [
+        ['zh', zhDoc],
+        ['en', enDoc],
+      ] as const) {
+        expect(doc.startsWith('---\n')).toBe(true);
+        for (const required of [...sharedVisualAndProtocolTokens, ...extraRequired]) {
+          expect(doc, `${locale} ${name} guide missing ${required}`).toContain(required);
+        }
+        expect(
+          doc.split('\n').length,
+          `${locale} ${name} guide should remain concise and visual-first`,
+        ).toBeLessThanOrEqual(240);
+        for (const forbidden of ['Product HTTP', '/message/event/sync', ':latest', 'wukongimuniappsdk']) {
+          expect(doc, `${locale} ${name} guide must not contain ${forbidden}`).not.toContain(forbidden);
+        }
       }
-      for (const forbidden of ['Product HTTP', '/message/event/sync', ':latest', 'wukongimuniappsdk']) {
-        expect(doc, `${locale} fastapi-langgraph guide must not contain ${forbidden}`).not.toContain(
-          forbidden,
-        );
-      }
+      expect(zhDoc).toContain('单节点集群');
+      expect(zhDoc).toContain('受信后端');
+      expect(enDoc).toContain('single-node cluster');
+      expect(enDoc).toContain('trusted backend');
+      expect(enDoc.toLowerCase()).not.toContain('standalone');
+      expect(enDoc.toLowerCase()).not.toContain('local cluster');
+    };
+
+    assertGuideContract('vercel-ai-sdk', vercelZh, vercelEn, [
+      'streamText',
+      'result.textStream',
+      'pipeTextStream',
+      'AbortController',
+      'easyjssdk@WK_EASYSDK_JAVASCRIPT_VERSION',
+      'WKIMEvent.CustomEvent',
+      'msg.fromUid',
+      'syncChannelMessages',
+      'vercel_ai_adapter.ts',
+      'ai-stream-backend-ts',
+      'ai-streaming-web-quickstart',
+    ]);
+
+    assertGuideContract('fastapi-langgraph', fastapiZh, fastapiEn, [
+      'FastAPI',
+      'LangGraph',
+      'graph.astream',
+      'stream_mode="messages"',
+      'Runner.run_streamed',
+      'pipe_text_stream_async',
+      'asyncio.Event',
+      'sync_channel_messages',
+      'langgraph_adapter.py',
+      'ai-stream-backend-python',
+      'reason_code',
+    ]);
+
+    for (const componentName of [
+      'SseVsWuKongComparison',
+      'AiStreamingStepStrip',
+      'StreamRecoveryVisual',
+    ]) {
+      expect(visualsSource).toContain(`export function ${componentName}`);
+      expect(mdxSource).toContain(componentName);
     }
-    expect(fastapiZh).toContain('单节点集群');
-    expect(fastapiZh).toContain('受信后端');
-    expect(fastapiEn).toContain('single-node cluster');
-    expect(fastapiEn).toContain('trusted backend');
-    expect(fastapiEn.toLowerCase()).not.toContain('standalone');
-    expect(fastapiEn.toLowerCase()).not.toContain('local cluster');
+    expect(visualsSource).toContain('POST /channel/messagesync');
+    expect(visualsSource).not.toMatch(/· \/messagesync\b/);
+    expect(visualsSource).toContain('single-node cluster');
+    for (const forbidden of ['Product HTTP', '/message/event/sync', ':latest']) {
+      expect(visualsSource).not.toContain(forbidden);
+    }
+    expect(visualsSource.toLowerCase()).not.toContain('standalone');
+    expect(visualsSource.toLowerCase()).not.toContain('local cluster');
 
     expect(tutorialsZh).toContain('/zh/guide/tutorials/vercel-ai-sdk');
     expect(tutorialsZh).toContain('/zh/guide/tutorials/fastapi-langgraph');
