@@ -17,7 +17,7 @@ if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2>/
 else
   while IFS= read -r path; do
     case "$path" in
-      *.go|go.mod|go.sum|cmd/*|internal/*|pkg/*|scripts/*|docker/*|test/*|configs/*|.github/workflows/ci.yml)
+      *.go|go.mod|go.sum|cmd/*|internal/*|pkg/*|scripts/*|docker/*|test/*|configs/*|codecov.yml|.github/workflows/ci.yml)
         sel_go=true ;;
     esac
     case "$path" in

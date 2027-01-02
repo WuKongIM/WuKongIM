@@ -36,11 +36,20 @@ Submit entries to high-trust directories frequently cited by LLM web retrieval, 
 
 1. **`avelino/awesome-go` (Existing `Messaging` Category — Prerequisite Gate)**
    - **Historical context (`avelino/awesome-go#5009`)**: Maintainer `@avelino` closed the earlier v1/v2 submission because it created a single-item `Instant Messaging` category, lacked a trailing period, and had no public test-coverage badge.
-   - **Required before opening a new PR**:
-     1. Place the entry alphabetically inside the existing **`Messaging`** category (do not create a new category).
-     2. Publish an automated coverage report (`codecov` or `coveralls`) at **80%+** alongside `pkg.go.dev` and `goreportcard.com` links.
-     3. End the single-sentence description with a period:
-        `* [WuKongIM](https://github.com/WuKongIM/WuKongIM) - Self-hosted real-time messaging, durable AI streaming, and multi-agent engine in a single Go binary with built-in Pebble storage and 256-slot Multi-Raft.`
+   - **In-repo readiness (shipped)**:
+     - All 8 repository READMEs carry `pkg.go.dev`, `goreportcard.com`, and `Codecov` badges.
+     - `codecov.yml` (`carryforward: true` across `unit`, `integration`, and `e2e`) and `.github/workflows/ci.yml` (`Publish Codecov coverage` OIDC job on `main` pushes and nightly runs) publish combined cross-package + black-box E2E coverage (> 80%).
+   - **One-time maintainer activation & PR body**:
+     1. Enable the Codecov GitHub App on `https://app.codecov.io/gh/WuKongIM/WuKongIM` and trigger `CI` (`workflow_dispatch`) or push once to `main` so the live Codecov report displays `≥ 80%`.
+     2. Add one alphabetical line under `## Messaging` in `avelino/awesome-go/README.md` (ending with a period):
+        `- [WuKongIM](https://github.com/WuKongIM/WuKongIM) - Self-hosted real-time messaging, durable AI streaming, and multi-agent engine in a single Go binary with built-in Pebble storage and 256-slot Multi-Raft.`
+     3. Include in the `awesome-go` PR body:
+        ```text
+        Forge link: https://github.com/WuKongIM/WuKongIM
+        pkg.go.dev: https://pkg.go.dev/github.com/WuKongIM/WuKongIM
+        Coverage: https://app.codecov.io/gh/WuKongIM/WuKongIM
+        goreportcard.com: https://goreportcard.com/report/github.com/WuKongIM/WuKongIM
+        ```
 2. **`awesome-selfhosted/awesome-selfhosted-data` (Human-Only Submission Policy)**
    - **Strict upstream rule**: `awesome-selfhosted-data/CONTRIBUTING.md` explicitly prohibits AI agents from opening Issues/PRs, authoring `software/*.yml` entries, or writing PR descriptions on a user's behalf.
    - **Eligibility verification**: WuKongIM meets the objective age (> 4 months since first tagged release), active maintenance (`Apache-2.0`, `Go`), and self-hosted installation criteria; note that `awesome-selfhosted` excludes pure SDKs/libraries that have no end-user UI, so a human maintainer should evaluate whether to submit `TangSengDaoDao` (complete end-user chat app) or `WuKongIM` (emphasizing its embedded Web Manager console and 15 built-in interactive web apps) by personally following `CONTRIBUTING.md` and `.github/ISSUE_TEMPLATE/addition.md`.

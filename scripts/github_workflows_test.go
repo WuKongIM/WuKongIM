@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -379,6 +380,70 @@ func TestEasySDKCompatibilityAntiFlakeContracts(t *testing.T) {
 		filepath.Join(root, "test", "easysdk-release", "ios", "ReleaseSmoke", "ReleaseSmokeApp.swift"),
 	)
 	require.Contains(t, iosApp, `"stage": stage`)
+}
+
+func TestCIWorkflowPublishesCodecovOnMainAndNightlyWithoutBlockingPRs(t *testing.T) {
+	root := repoRoot(t)
+	rawCI := readWorkflow(t, "ci.yml")
+	var ci struct {
+		Permissions map[string]string `yaml:"permissions"`
+		Jobs        map[string]struct {
+			If          string            `yaml:"if"`
+			Needs       any               `yaml:"needs"`
+			Permissions map[string]string `yaml:"permissions"`
+			Steps       []struct {
+				Name string            `yaml:"name"`
+				If   string            `yaml:"if"`
+				Uses string            `yaml:"uses"`
+				With map[string]string `yaml:"with"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(rawCI, &ci))
+	require.Equal(t, map[string]string{"contents": "read"}, ci.Permissions)
+
+	// ci-ok must never depend on external Codecov publication.
+	require.NotContains(t, fmt.Sprint(ci.Jobs["ci-ok"].Needs), "coverage")
+
+	covJob, ok := ci.Jobs["coverage"]
+	require.True(t, ok, "ci.yml must define a non-blocking coverage publication job")
+	require.Contains(t, covJob.If, "github.event_name != 'pull_request'")
+	require.Contains(t, covJob.If, "github.repository == 'WuKongIM/WuKongIM'")
+	require.Equal(
+		t,
+		map[string]string{"contents": "read", "id-token": "write"},
+		covJob.Permissions,
+	)
+
+	foundCodecovUpload := false
+	for _, step := range covJob.Steps {
+		if strings.HasPrefix(step.Uses, "codecov/codecov-action@") {
+			foundCodecovUpload = true
+			require.Equal(t, "true", step.With["use_oidc"])
+			require.Equal(t, "false", step.With["fail_ci_if_error"])
+			require.Equal(t, "true", step.With["disable_search"])
+		}
+	}
+	require.True(t, foundCodecovUpload, "coverage job must invoke pinned codecov/codecov-action with OIDC")
+
+	rawCodecov, err := os.ReadFile(filepath.Join(root, "codecov.yml"))
+	require.NoError(t, err)
+	var codecovCfg struct {
+		Flags map[string]struct {
+			Carryforward bool `yaml:"carryforward"`
+		} `yaml:"flags"`
+		Ignore []string `yaml:"ignore"`
+	}
+	require.NoError(t, yaml.Unmarshal(rawCodecov, &codecovCfg))
+	for _, flag := range []string{"unit", "integration", "e2e"} {
+		require.Contains(t, codecovCfg.Flags, flag)
+		require.True(t, codecovCfg.Flags[flag].Carryforward, "flag %s must set carryforward: true", flag)
+	}
+	require.Contains(t, codecovCfg.Ignore, "**/testkit/**")
+
+	workflowsDoc := readFile(t, filepath.Join(root, ".github", "workflows", "README.md"))
+	require.Contains(t, workflowsDoc, "Codecov")
 }
 
 func readWorkflow(t *testing.T, name string) []byte {
