@@ -155,6 +155,10 @@ type connState struct {
 	// exclusively by that EventLoop goroutine (written in OnClose, read in drainLoop).
 	loopOutbound *loopOutboundQueue
 	loopClosed   bool
+	// loopPending and loopCloseRequested are guarded by loopOutbound.mu so
+	// graceful stateConn.Close() flushes burst-queued frames before raw.Close().
+	loopPending        int
+	loopCloseRequested bool
 	// loopOutboundCBOnce lazily initializes the connection-bound AsyncWrite
 	// anchor callbacks once per connState so callbacks stay 0-alloc in steady
 	// state and remain bound to connState/loopOutbound even after gnet's
@@ -770,6 +774,9 @@ func (c *stateConn) writeTCPOwned(data []byte, releaser transport.OwnedPayloadRe
 			}
 			if err := anchor.state.triggerLoopOutboundAnchor(anchor.data, anchor.tracked); err != nil {
 				anchor.state.recordAsyncSubmitError(err)
+				if c.state.loopOutbound.completeStateWrite(anchor.state) {
+					_ = anchor.state.raw.Close()
+				}
 				c.state.loopOutbound.recoverAfterAnchorError()
 			}
 			return nil
@@ -785,6 +792,9 @@ func (c *stateConn) writeTCPOwned(data []byte, releaser transport.OwnedPayloadRe
 			c.state.observeTransportSnapshot(snapshot)
 		}
 		if err != nil {
+			if c.state.loopOutbound.completeStateWrite(anchor.state) {
+				_ = anchor.state.raw.Close()
+			}
 			c.state.loopOutbound.recoverAfterAnchorError()
 		}
 		return err
@@ -1380,6 +1390,26 @@ func (c *stateConn) Close() error {
 			}); err == nil {
 				return nil
 			}
+		}
+	}
+	if q := c.state.loopOutbound; q != nil {
+		c.state.outboundSubmitMu.Lock()
+		if c.state.outboundSubmitErr == nil {
+			c.state.outboundSubmitErr = errOutboundSubmissionClosed
+		}
+		anchor, trigger, deferred := q.requestGracefulClose(c.state)
+		c.state.outboundSubmitMu.Unlock()
+		if trigger {
+			if err := anchor.state.triggerLoopOutboundAnchor(anchor.data, anchor.tracked); err != nil {
+				anchor.state.recordAsyncSubmitError(err)
+				if q.completeStateWrite(anchor.state) {
+					_ = anchor.state.raw.Close()
+				}
+				q.recoverAfterAnchorError()
+			}
+		}
+		if deferred {
+			return nil
 		}
 	}
 	return c.state.raw.Close()

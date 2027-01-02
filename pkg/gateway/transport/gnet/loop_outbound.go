@@ -87,6 +87,7 @@ func (q *loopOutboundQueue) submit(state *connState, data []byte, tracked bool) 
 func (q *loopOutboundQueue) submitWithClass(state *connState, data []byte, tracked bool, deferrable bool) (loopOutboundItem, bool) {
 	q.mu.Lock()
 	if q.scheduled {
+		state.loopPending++
 		q.pending = append(q.pending, loopOutboundItem{
 			state:   state,
 			data:    data,
@@ -135,6 +136,7 @@ func (q *loopOutboundQueue) submitWithClass(state *connState, data []byte, track
 		if deferrable {
 			window = loopOutboundDeferrableBurstWindow
 		}
+		state.loopPending++
 		q.pending = append(q.pending, loopOutboundItem{
 			state:   state,
 			data:    data,
@@ -157,6 +159,7 @@ func (q *loopOutboundQueue) submitWithClass(state *connState, data []byte, track
 		q.mu.Unlock()
 		return loopOutboundItem{}, false
 	}
+	state.loopPending++
 	q.scheduled = true
 	q.anchorInFlight = true
 	q.mu.Unlock()
@@ -205,8 +208,51 @@ func (q *loopOutboundQueue) flushFromTimer(gen uint64) {
 
 	if err := item.state.triggerLoopOutboundAnchor(item.data, item.tracked); err != nil {
 		item.state.recordAsyncSubmitError(err)
+		if q.completeStateWrite(item.state) {
+			_ = item.state.raw.Close()
+		}
 		q.recoverAfterAnchorError()
 	}
+}
+
+// requestGracefulClose marks state for close once all loopOutbound writes
+// already admitted for state complete on the EventLoop. When a burst timer is
+// holding queued frames without an in-flight anchor, it cancels the timer and
+// returns the head anchor for immediate submission.
+func (q *loopOutboundQueue) requestGracefulClose(state *connState) (anchor loopOutboundItem, trigger bool, deferred bool) {
+	q.mu.Lock()
+	if q.closed || state == nil || state.loopClosed || state.loopPending == 0 {
+		q.mu.Unlock()
+		return loopOutboundItem{}, false, false
+	}
+	state.loopCloseRequested = true
+	if q.timerArmed && !q.anchorInFlight {
+		q.cancelTimerLocked()
+		if item, ok := q.popHeadLocked(); ok {
+			q.anchorInFlight = true
+			q.mu.Unlock()
+			return item, true, true
+		}
+		q.clearScheduledLocked()
+	}
+	q.mu.Unlock()
+	return loopOutboundItem{}, false, true
+}
+
+func (q *loopOutboundQueue) completeStateWrite(state *connState) bool {
+	if q == nil || state == nil {
+		return false
+	}
+	q.mu.Lock()
+	if state.loopPending > 0 {
+		state.loopPending--
+	}
+	closeNow := state.loopCloseRequested && state.loopPending == 0 && !state.loopClosed
+	if closeNow {
+		state.loopCloseRequested = false
+	}
+	q.mu.Unlock()
+	return closeNow
 }
 
 // drainTimerPendingOnLoop runs exclusively on the owning gnet EventLoop
@@ -243,6 +289,12 @@ func (q *loopOutboundQueue) close() {
 	q.timerUrgent = false
 	q.timerStartedAt = time.Time{}
 	q.hasTimerPending.Store(false)
+	for i := range q.pending {
+		if st := q.pending[i].state; st != nil {
+			st.loopPending = 0
+			st.loopCloseRequested = false
+		}
+	}
 	clear(q.pending)
 	q.pending = nil
 	clear(q.drain)
@@ -297,6 +349,9 @@ func (q *loopOutboundQueue) recoverAfterAnchorError() {
 		q.mu.Unlock()
 		if err := item.state.triggerLoopOutboundAnchor(item.data, item.tracked); err != nil {
 			item.state.recordAsyncSubmitError(err)
+			if q.completeStateWrite(item.state) {
+				_ = item.state.raw.Close()
+			}
 			continue
 		}
 		return
@@ -337,6 +392,9 @@ func (q *loopOutboundQueue) drainLoop() {
 			q.mu.Unlock()
 			if err := next.state.triggerLoopOutboundAnchor(next.data, next.tracked); err != nil {
 				next.state.recordAsyncSubmitError(err)
+				if q.completeStateWrite(next.state) {
+					_ = next.state.raw.Close()
+				}
 				q.recoverAfterAnchorError()
 			}
 			return
@@ -368,6 +426,9 @@ func (q *loopOutboundQueue) drainLoop() {
 			}
 			if item.tracked {
 				item.state.finishNextOutboundWrite(item.state.raw, writeErr)
+			}
+			if q.completeStateWrite(item.state) {
+				_ = item.state.raw.Close()
 			}
 			processed++
 		}
@@ -408,15 +469,24 @@ func (s *connState) onLoopOutboundTrackedAnchor(conn gnetv2.Conn, err error) err
 		conn = s.raw
 	}
 	s.finishNextOutboundWrite(conn, err)
-	if s.loopOutbound != nil {
-		s.loopOutbound.drainLoop()
+	if q := s.loopOutbound; q != nil {
+		closeSelf := q.completeStateWrite(s)
+		q.drainLoop()
+		if closeSelf {
+			_ = s.raw.Close()
+		}
 	}
 	return nil
 }
 
 func (s *connState) onLoopOutboundUntrackedAnchor(_ gnetv2.Conn, _ error) error {
 	if s != nil && s.loopOutbound != nil {
-		s.loopOutbound.drainLoop()
+		q := s.loopOutbound
+		closeSelf := q.completeStateWrite(s)
+		q.drainLoop()
+		if closeSelf {
+			_ = s.raw.Close()
+		}
 	}
 	return nil
 }

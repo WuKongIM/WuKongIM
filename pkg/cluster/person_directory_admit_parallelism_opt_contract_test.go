@@ -172,4 +172,72 @@ func TestPersonDirectoryAdmitParallelismOptContract(t *testing.T) {
 		}
 		require.Zero(t, reg.Snapshot().ManagedTotal)
 	})
+
+	t.Run("completion_and_membership_waves_stay_bounded_at_ten", func(t *testing.T) {
+		for _, kind := range []personDirCoalesceKind{personDirCoalesceComplete, personDirCoalesceMembership} {
+			reg := goruntimeregistry.New()
+			var active, peak atomic.Int32
+			release := make(chan struct{})
+			hitTen := make(chan struct{})
+			var once sync.Once
+
+			node := &Node{
+				cfg: Config{Goroutines: reg},
+				proposer: countingStubProposer{fn: func(ctx context.Context, _ propose.Request) error {
+					cur := active.Add(1)
+					defer active.Add(-1)
+					for old := peak.Load(); cur > old && !peak.CompareAndSwap(old, cur); old = peak.Load() {
+					}
+					if cur == int32(maxPersonDirectoryProposalConcurrency) {
+						once.Do(func() { close(hitTen) })
+					}
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}},
+			}
+			node.started.Store(true)
+
+			proposals := make([]personDirectoryProposal, 16)
+			for i := range proposals {
+				proposals[i] = personDirectoryProposal{
+					slotID:   uint32(i + 1),
+					hashSlot: uint16(i),
+					command:  []byte{byte(i + 1)},
+					indices:  []int{i},
+					kind:     kind,
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			errs := make([]error, len(proposals))
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				node.submitPersonDirectoryProposalWaves(ctx, proposals, func(index int, err error) {
+					errs[index] = err
+				})
+			}()
+
+			select {
+			case <-hitTen:
+			case <-ctx.Done():
+				close(release)
+				<-done
+				t.Fatalf("kind=%d only reached peak %d, want %d", kind, peak.Load(), maxPersonDirectoryProposalConcurrency)
+			}
+			time.Sleep(15 * time.Millisecond)
+			require.Equal(t, int32(maxPersonDirectoryProposalConcurrency), peak.Load(), "kind=%d must stay bounded at 10 concurrent proposals", kind)
+			close(release)
+			<-done
+			for i, err := range errs {
+				require.NoError(t, err, "slot[%d]", i)
+			}
+			require.Zero(t, reg.Snapshot().ManagedTotal)
+		}
+	})
 }

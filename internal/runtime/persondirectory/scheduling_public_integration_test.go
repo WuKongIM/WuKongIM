@@ -36,7 +36,12 @@ type scanReturnControl struct {
 	expired                                    atomic.Bool
 	failScan                                   atomic.Bool
 	failedScans                                atomic.Int32
+	observations                               atomic.Int32
 	holdCompletion, holdCanceledScan, disabled bool
+}
+
+func (s *scanReturnControl) ObservePersonDirectoryPressure(persondirectory.PressureObservation) {
+	s.observations.Add(1)
 }
 
 func (s *scanReturnControl) wait(ctx context.Context, release <-chan struct{}) {
@@ -117,7 +122,7 @@ func newSchedulingFixture(t *testing.T, mode string) *schedulingFixture {
 		holdCompletion: mode == "cancel", holdCanceledScan: mode == "stop", disabled: mode == "fairness" || mode == "scan-error"}
 	s.failScan.Store(mode == "scan-error")
 	f.registry = registry.New()
-	p, err := persondirectory.New(persondirectory.Options{Goroutines: f.registry, Source: s, Memberships: clusterinfra.NewPersonDirectoryMembershipWriter(n)})
+	p, err := persondirectory.New(persondirectory.Options{Goroutines: f.registry, Source: s, Memberships: clusterinfra.NewPersonDirectoryMembershipWriter(n), Observer: s})
 	require.NoError(t, err)
 	s.projector = p
 	f.source = s
@@ -245,7 +250,11 @@ func TestPrepareCancellationKeepsSharedCompletion(t *testing.T) {
 	defer cancel()
 	first := f.prepare(ctx, item)
 	f.controlled(t, item)
+	beforeSecond := f.source.observations.Load()
 	second := f.prepare(f.ctx, item)
+	require.Eventually(t, func() bool {
+		return f.source.observations.Load() > beforeSecond
+	}, time.Second, time.Millisecond)
 	cancel()
 	require.ErrorIs(t, errors.Join(awaitPreparation(t, f.ctx, first)...), context.Canceled)
 	f.release()

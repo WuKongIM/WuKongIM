@@ -1185,6 +1185,9 @@ func (n *Node) submitPersonDirectoryProposalGroups(ctx context.Context, proposal
 	}
 	close(jobs)
 	maxConcurrency := maxPersonDirectoryAdmitConcurrency
+	if proposals[0].kind == personDirCoalesceMembership || proposals[0].kind == personDirCoalesceComplete {
+		maxConcurrency = maxPersonDirectoryProposalConcurrency
+	}
 	if ctx != nil {
 		if _, hasBudget := ctx.Value(personDirectoryProposalBudgetKey{}).(chan struct{}); hasBudget {
 			maxConcurrency = maxPersonDirectoryProposalConcurrency

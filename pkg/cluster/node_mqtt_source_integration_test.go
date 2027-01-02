@@ -73,11 +73,17 @@ func TestMQTTSourceRoutingThreeNodeAuthorityAndRecovery(t *testing.T) {
 	// Startup readiness precedes fresh Slot authority after a leader restart.
 	waitNodeWriteReady(t, nodes[0])
 	waitRouteKeyLeaderConverged(t, nodes, id.ID)
-	actualMeta, err := nodes[0].GetChannelRuntimeMetaFresh(ctx, id.ID, 2)
-	require.NoError(t, err)
-	q.ExpectedLeaderEpoch = actualMeta.LeaderEpoch
-	q.ExpectedRouteGeneration = actualMeta.RouteGeneration
-	restarted, err := nodes[0].EnsureChannelMQTTSource(ctx, q)
+	var restarted ch.MQTTSourceSnapshot
+	require.Eventually(t, func() bool {
+		actualMeta, err := nodes[0].GetChannelRuntimeMetaFresh(ctx, id.ID, 2)
+		if err != nil {
+			return false
+		}
+		q.ExpectedLeaderEpoch = actualMeta.LeaderEpoch
+		q.ExpectedRouteGeneration = actualMeta.RouteGeneration
+		restarted, err = nodes[0].EnsureChannelMQTTSource(ctx, q)
+		return !errors.Is(err, ch.ErrNotReady)
+	}, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, err)
 	require.Equal(t, source.Generation, restarted.Generation)
 	route = waitRouteKeyLeaderConverged(t, nodes, id.ID)
