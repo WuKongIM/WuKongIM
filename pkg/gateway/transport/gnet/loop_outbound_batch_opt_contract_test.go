@@ -18,17 +18,43 @@ import (
 
 type loopBatchTestConn struct {
 	allocTestGnetConn
-	mu             sync.Mutex
-	asyncWrites    int
-	asyncWriteErr  error
-	pendingAsyncCB []gnetv2.AsyncCallback
-	written        [][]byte
-	writeErr       error
-	onWriteErr     func()
+	mu              sync.Mutex
+	asyncWrites     int
+	asyncWriteErr   error
+	pendingAsyncCB  []gnetv2.AsyncCallback
+	written         [][]byte
+	writeErr        error
+	onWriteErr      func()
+	closeCalls      int
+	writeAfterClose bool
+}
+
+func (c *loopBatchTestConn) Close() error {
+	c.mu.Lock()
+	c.closeCalls++
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *loopBatchTestConn) closeCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closeCalls
+}
+
+func (c *loopBatchTestConn) sawWriteAfterClose() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writeAfterClose
 }
 
 func (c *loopBatchTestConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
+	if c.closeCalls > 0 {
+		c.writeAfterClose = true
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
 	if c.writeErr != nil {
 		err := c.writeErr
 		onErr := c.onWriteErr
@@ -586,6 +612,188 @@ func TestLoopOutboundBatchOptContract(t *testing.T) {
 		defer cancel()
 		if err := srvConns[0].(transport.CloseWaiter).CloseAndWait(ctx); err != nil {
 			t.Fatalf("CloseAndWait: %v", err)
+		}
+	})
+}
+
+func TestLoopOutboundCloseFlushesPendingTerminalWrites(t *testing.T) {
+	t.Run("burst_timer_armed_close_flushes_before_close", func(t *testing.T) {
+		q := &loopOutboundQueue{enableBurstCoalescing: true}
+		defer q.close()
+
+		rawWarm := &loopBatchTestConn{}
+		stateWarm := &connState{raw: rawWarm, mode: connModeTCP, loopOutbound: q}
+		rawWarm.SetContext(stateWarm)
+		scWarm := &stateConn{state: stateWarm}
+
+		for i := range loopOutboundBurstMinStreak {
+			if err := scWarm.WriteOwned([]byte(fmt.Sprintf("warm-%d", i)), nil); err != nil {
+				t.Fatalf("warm %d: %v", i, err)
+			}
+			if !rawWarm.flushNextAsyncCB(nil) {
+				t.Fatalf("warm %d missing callback", i)
+			}
+		}
+
+		rawAuthFail := &loopBatchTestConn{}
+		stateAuthFail := &connState{raw: rawAuthFail, mode: connModeTCP, loopOutbound: q}
+		rawAuthFail.SetContext(stateAuthFail)
+		scAuthFail := &stateConn{state: stateAuthFail}
+
+		rel := &countingPayloadReleaser{}
+		if err := scAuthFail.WriteOwned([]byte("CONNACK-AUTH-FAIL"), rel); err != nil {
+			t.Fatalf("WriteOwned CONNACK: %v", err)
+		}
+		if rawAuthFail.asyncWriteCount() != 0 || !q.hasTimerPending.Load() {
+			t.Fatalf("expected CONNACK queued behind burst timer: async=%d timer=%v", rawAuthFail.asyncWriteCount(), q.hasTimerPending.Load())
+		}
+
+		// Immediately closing the connection must flush the pending CONNACK anchor
+		// FIRST and defer raw.Close() until the anchor/drain completes.
+		if err := scAuthFail.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if rawAuthFail.closeCount() != 0 {
+			t.Fatalf("raw.Close() fired prematurely (%d) before pending anchor callback completed", rawAuthFail.closeCount())
+		}
+		if rawAuthFail.asyncWriteCount() != 1 {
+			t.Fatalf("Close() must cancel burst timer and trigger anchor immediately: async=%d, want 1", rawAuthFail.asyncWriteCount())
+		}
+		if !rawAuthFail.flushNextAsyncCB(nil) {
+			t.Fatal("expected anchor callback on rawAuthFail")
+		}
+		if rawAuthFail.sawWriteAfterClose() {
+			t.Fatal("write occurred after raw.Close()")
+		}
+		if got := rawAuthFail.writtenPayloads(); len(got) != 1 || string(got[0]) != "CONNACK-AUTH-FAIL" {
+			t.Fatalf("written = %q, want [CONNACK-AUTH-FAIL]", got)
+		}
+		if rel.count.Load() != 1 {
+			t.Fatalf("releaser = %d, want 1", rel.count.Load())
+		}
+		if rawAuthFail.closeCount() != 1 {
+			t.Fatalf("raw.Close() count after drain = %d, want 1", rawAuthFail.closeCount())
+		}
+	})
+
+	t.Run("sibling_anchor_inflight_close_flushes_before_close", func(t *testing.T) {
+		q := &loopOutboundQueue{enableBurstCoalescing: true}
+		defer q.close()
+
+		rawSibling := &loopBatchTestConn{}
+		rawClosing := &loopBatchTestConn{}
+		stateSibling := &connState{raw: rawSibling, mode: connModeTCP, loopOutbound: q}
+		stateClosing := &connState{raw: rawClosing, mode: connModeTCP, loopOutbound: q}
+		rawSibling.SetContext(stateSibling)
+		rawClosing.SetContext(stateClosing)
+		scSibling := &stateConn{state: stateSibling}
+		scClosing := &stateConn{state: stateClosing}
+
+		// Sibling claims the in-flight anchor.
+		if err := scSibling.WriteOwned([]byte("sibling-anchor"), nil); err != nil {
+			t.Fatalf("sibling write: %v", err)
+		}
+		rel := &countingPayloadReleaser{}
+		if err := scClosing.WriteOwned([]byte("closing-disconnect"), rel); err != nil {
+			t.Fatalf("closing write: %v", err)
+		}
+		if err := scClosing.Close(); err != nil {
+			t.Fatalf("closing Close: %v", err)
+		}
+		if rawClosing.closeCount() != 0 {
+			t.Fatalf("rawClosing.Close() fired before sibling anchor drained pending frame")
+		}
+		if !rawSibling.flushNextAsyncCB(nil) {
+			t.Fatal("expected sibling anchor callback")
+		}
+		if rawClosing.sawWriteAfterClose() {
+			t.Fatal("write occurred after rawClosing.Close()")
+		}
+		if got := rawClosing.writtenPayloads(); len(got) != 1 || string(got[0]) != "closing-disconnect" {
+			t.Fatalf("rawClosing written = %q, want [closing-disconnect]", got)
+		}
+		if rel.count.Load() != 1 || rawClosing.closeCount() != 1 || rawSibling.closeCount() != 0 {
+			t.Fatalf("post-drain state: rel=%d closingCloses=%d siblingCloses=%d", rel.count.Load(), rawClosing.closeCount(), rawSibling.closeCount())
+		}
+	})
+
+	t.Run("real_tcp_engine_burst_write_then_immediate_close", func(t *testing.T) {
+		var warmConn atomic.Pointer[stateConn]
+		warmReady := make(chan struct{})
+		handler := &callbackConnHandler{
+			onOpen: func(c transport.Conn) error {
+				sc := c.(*stateConn)
+				if warmConn.CompareAndSwap(nil, sc) {
+					close(warmReady)
+				}
+				return nil
+			},
+			onData: func(c transport.Conn, data []byte) error {
+				if bytes.Equal(data, []byte("REJECT")) {
+					rel := &countingPayloadReleaser{}
+					if err := c.(*stateConn).WriteOwned([]byte("CONNACK_AUTH_FAIL!"), rel); err != nil {
+						return err
+					}
+					_ = c.Close()
+				}
+				return nil
+			},
+		}
+		group := newEngineGroupWithOptions([]transport.ListenerSpec{{
+			Options: transport.ListenerOptions{
+				Name:             "tcp-close-flush-test",
+				Network:          "tcp",
+				Address:          "127.0.0.1:0",
+				MaxOutboundBytes: 4 << 20,
+			},
+			Handler: handler,
+		}}, Options{NumEventLoop: 1})
+		rt := group.runtimes[0]
+		if err := group.start(rt); err != nil {
+			t.Fatalf("group.start: %v", err)
+		}
+		defer func() { _ = group.stop(rt) }()
+
+		addr := rt.addr()
+		warmClient, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial warmClient: %v", err)
+		}
+		defer warmClient.Close()
+		if _, err := warmClient.Write([]byte("W")); err != nil {
+			t.Fatalf("warmClient write: %v", err)
+		}
+		select {
+		case <-warmReady:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for warmConn")
+		}
+		go func() { _, _ = io.Copy(io.Discard, warmClient) }()
+
+		scWarm := warmConn.Load()
+		for round := 0; round < 24; round++ {
+			// Build sustained burst streak (< 10ms) on the single EventLoop right before client REJECT.
+			for k := 0; k < 4; k++ {
+				_ = scWarm.WriteOwned([]byte("burst-kick\n"), nil)
+				time.Sleep(300 * time.Microsecond)
+			}
+			cli, err := net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Fatalf("round %d dial: %v", round, err)
+			}
+			_ = cli.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := cli.Write([]byte("REJECT")); err != nil {
+				_ = cli.Close()
+				t.Fatalf("round %d write REJECT: %v", round, err)
+			}
+			got, err := io.ReadAll(cli)
+			_ = cli.Close()
+			if err != nil {
+				t.Fatalf("round %d ReadAll error: %v", round, err)
+			}
+			if string(got) != "CONNACK_AUTH_FAIL!" {
+				t.Fatalf("round %d client read %q before EOF, want %q", round, string(got), "CONNACK_AUTH_FAIL!")
+			}
 		}
 	})
 }

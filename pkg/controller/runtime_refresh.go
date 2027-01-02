@@ -120,10 +120,7 @@ func (r *Runtime) publishFromState(ctx context.Context) error {
 				r.smHashSlotsSeq = smHSSeq
 			}
 			r.state = st
-			r.signalWatchWake()
-			if r.shouldPublishStateEvents() {
-				publishLatestStateEvent(r.watch, st)
-			}
+			r.notifyStateWatchersLocked(st)
 			r.mu.Unlock()
 			return nil
 		}
@@ -142,10 +139,7 @@ func (r *Runtime) publishFromState(ctx context.Context) error {
 		r.smHashSlotsSeq = smHSSeq
 	}
 	r.state = st
-	r.signalWatchWake()
-	if r.shouldPublishStateEvents() {
-		publishLatestStateEvent(r.watch, st)
-	}
+	r.notifyStateWatchersLocked(st)
 	r.mu.Unlock()
 	return nil
 }
@@ -169,12 +163,18 @@ func (r *Runtime) publishOwnedState(owned ClusterState) error {
 	}
 	r.smHashSlotsSeq = 0
 	r.state = owned
-	r.signalWatchWake()
-	if r.shouldPublishStateEvents() {
-		publishLatestStateEvent(r.watch, owned)
-	}
+	r.notifyStateWatchersLocked(owned)
 	r.mu.Unlock()
 	return nil
+}
+
+func (r *Runtime) notifyStateWatchersLocked(st ClusterState) {
+	// gofail: var wkControllerStateEventDrop string
+	// if gofailDropControllerStateEvent(wkControllerStateEventDrop, st.Revision) { return }
+	r.signalWatchWake()
+	if r.shouldPublishStateEvents() {
+		publishLatestStateEvent(r.watch, st)
+	}
 }
 
 func equalHashSlotTable(a, b HashSlotTable) bool {
@@ -201,8 +201,6 @@ func publishLatestStateEvent(ch chan StateEvent, st ClusterState) {
 	if ch == nil {
 		return
 	}
-	// gofail: var wkControllerStateEventDrop string
-	// if gofailDropControllerStateEvent(wkControllerStateEventDrop, st.Revision) { return }
 	event := StateEvent{State: st.Clone()}
 	select {
 	case ch <- event:

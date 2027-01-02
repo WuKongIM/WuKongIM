@@ -82,3 +82,27 @@ func TestGofailDropControllerStateEventMatchesRevision(t *testing.T) {
 		t.Fatal("revision-specific failpoint dropped non-matching event")
 	}
 }
+
+func TestStage10AControllerStateEventDropCoversWatchWake(t *testing.T) {
+	data, err := os.ReadFile("runtime_refresh.go")
+	if err != nil {
+		t.Fatalf("read runtime_refresh.go: %v", err)
+	}
+	text := string(data)
+	idxHelper := strings.Index(text, "func (r *Runtime) notifyStateWatchersLocked(st ClusterState)")
+	if idxHelper < 0 {
+		t.Fatal("notifyStateWatchersLocked(st ClusterState) not found in runtime_refresh.go")
+	}
+	helperBody := text[idxHelper:]
+	idxMarker := strings.Index(helperBody, "// gofail: var wkControllerStateEventDrop string")
+	idxWake := strings.Index(helperBody, "r.signalWatchWake()")
+	if idxMarker < 0 || idxWake < 0 || idxMarker > idxWake {
+		t.Fatalf("wkControllerStateEventDrop must precede r.signalWatchWake() inside notifyStateWatchersLocked (marker=%d wake=%d)", idxMarker, idxWake)
+	}
+	if got := strings.Count(text, "r.notifyStateWatchersLocked("); got != 3 {
+		t.Fatalf("notifyStateWatchersLocked call sites = %d, want 3 (all publishFromState and publishOwnedState paths)", got)
+	}
+	if got := strings.Count(text, "r.signalWatchWake()"); got != 1 {
+		t.Fatalf("r.signalWatchWake() call sites = %d, want 1 (only inside notifyStateWatchersLocked)", got)
+	}
+}

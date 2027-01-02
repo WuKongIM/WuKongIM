@@ -6,6 +6,10 @@ move those entries into a version section named for that exact tag.
 
 ## [Unreleased]
 
+### 🐛 Bug Fixes / 问题修复
+
+- Flush burst-queued TCP outbound frames before graceful connection close in the `gnet` gateway transport (`pkg/gateway/transport/gnet`) and restore person-directory completion concurrency and Controller watch-wake fault-injection coverage (`pkg/cluster`, `pkg/controller`, #1245): prevents `stateConn.Close()` from closing the underlying TCP socket ahead of a micro-coalesced terminal frame (such as `CONNACK(ReasonAuthFail)` or `DISCONNECT`) during sustained EventLoop outbound bursts, keeps `CompletePersonDirectoryTasks` and `EnsureUserChannelMembership` waves strictly bounded at 10 concurrent Slot proposals while preserving 16-Slot `Admit` fanout, and ensures `wkControllerStateEventDrop` covers `WatchWake` notifications. / 修复 `gnet` 网关传输层在 EventLoop 出站微批合并突发期优雅关闭连接时可能提前关闭套接字导致尾帧（如 `CONNACK(ReasonAuthFail)` 或 `DISCONNECT`）丢失的问题，同时恢复目录完成阶段 10 并发上限与 Controller `WatchWake` 状态唤醒故障注入覆盖（`pkg/gateway/transport/gnet`、`pkg/cluster`、`pkg/controller`，#1245）。
+
 ### 📚 Documentation / 文档
 
 - Add bilingual (`zh`/`en`) HarmonyOS EasySDK (`@wukongim/easysdk@1.0.0`) quickstart (`/sdk/easy/harmonyos/getting-started`) and native AI streaming guide (`/sdk/easy/harmonyos/streaming`), update the EasySDK overview, official examples guide, release manifest (`docs-site/lib/easy-sdk-releases.json`), navigation, and documentation contracts. / 新增中英双语 HarmonyOS EasySDK（`@wukongim/easysdk@1.0.0`）快速接入教程（`/sdk/easy/harmonyos/getting-started`）与原生 AI 流消息指南（`/sdk/easy/harmonyos/streaming`），同步更新 EasySDK 总览、官方示例指南、版本清单（`docs-site/lib/easy-sdk-releases.json`）、导航配置与文档契约测试。
