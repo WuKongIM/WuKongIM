@@ -54,6 +54,7 @@ jobs as passing. `scripts/ci/changes.sh` maps changed paths to areas:
 | Chat demo | `demo/` changed | `wkcicheck demo` |
 | Documentation | docs, Changelog or any Go changed | `wkcicheck docs`; golden-path paths add `wkcicheck docs-integration` |
 | Native package | packaging, goreleaser or CLI entrypoints changed | deb/rpm snapshot build, metadata inspection, Ubuntu install |
+| Publish Codecov coverage | `main` pushes, nightly schedule or manual dispatch (never part of `ci-ok`) | OIDC upload of cross-package `unit`, `integration` and `GOCOVERDIR` `e2e` profiles (`codecov.yml` `carryforward: true`) |
 
 Documentation contracts compare the site with server routes, so every Go
 change runs them. Without this, a route change once broke documentation

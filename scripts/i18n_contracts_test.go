@@ -121,6 +121,17 @@ func TestDocsI18nREADMEParityAndLinks(t *testing.T) {
 		checkRelativeAttrs(htmlHrefAttrRe, "href")
 		checkRelativeAttrs(htmlSrcAttrRe, "src")
 
+		// Verify all 8 READMEs expose Go ecosystem quality links required by external Go directories.
+		for _, requiredBadgeTarget := range []string{
+			`href="https://pkg.go.dev/github.com/WuKongIM/WuKongIM"`,
+			`href="https://goreportcard.com/report/github.com/WuKongIM/WuKongIM"`,
+			`href="https://app.codecov.io/gh/WuKongIM/WuKongIM"`,
+		} {
+			if !strings.Contains(body, requiredBadgeTarget) {
+				t.Errorf("%s missing Go quality badge link %s", current.path, requiredBadgeTarget)
+			}
+		}
+
 		// Verify every demo.githubim.com link in non-English READMEs carries ?lang=<code>.
 		if current.code != "en" {
 			demoLinks := demoLinkRe.FindAllString(body, -1)

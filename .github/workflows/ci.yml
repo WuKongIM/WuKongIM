@@ -102,7 +102,23 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
-      - run: go test ./cmd/... ./internal/... ./pkg/... ./scripts/... ./docker/... -count=1
+      - name: Run Go unit tests
+        if: github.event_name == 'pull_request'
+        run: go test ./cmd/... ./internal/... ./pkg/... ./scripts/... ./docker/... -count=1
+      - name: Run Go unit tests with cross-package coverage
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "$RUNNER_TEMP/coverage-unit"
+          go test -covermode=atomic -coverpkg=./cmd/...,./internal/...,./pkg/... \
+            -coverprofile="$RUNNER_TEMP/coverage-unit/unit.cov" \
+            ./cmd/... ./internal/... ./pkg/... ./scripts/... ./docker/... -count=1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: github.event_name != 'pull_request'
+        with:
+          name: coverage-unit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage-unit/unit.cov
+          if-no-files-found: error
+          retention-days: 1
       - name: Reject tracked-tree mutation
         if: always()
         run: git diff --exit-code HEAD --
@@ -161,7 +177,15 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Build one E2E server binary
+        if: github.event_name == 'pull_request'
         run: go build -tags=e2e -o "$RUNNER_TEMP/wukongim-e2e" ./cmd/wukongim
+      - name: Build coverage-instrumented E2E server binary
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "$RUNNER_TEMP/e2e-covdata"
+          echo "GOCOVERDIR=$RUNNER_TEMP/e2e-covdata" >>"$GITHUB_ENV"
+          go build -cover -coverpkg=./cmd/...,./internal/...,./pkg/... -tags=e2e \
+            -o "$RUNNER_TEMP/wukongim-e2e" ./cmd/wukongim
       # WK_E2E_BINARY is set per step, never job-wide: the server rejects every
       # unknown WK_* variable as configuration.
       - name: Migration (all ordinary-history topologies)
@@ -191,6 +215,18 @@ jobs:
             --run-dir "$run_dir/artifacts" --base-port 15000 --ready-timeout 120 \
             --send-rate 500 --measure-seconds 90 --warmup-seconds 60 \
             --drain-timeout 90 --hot-sendack-p99-ms 1000
+      - name: Export E2E coverage profile
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "$RUNNER_TEMP/coverage-e2e"
+          go tool covdata textfmt -i="$RUNNER_TEMP/e2e-covdata" -o="$RUNNER_TEMP/coverage-e2e/e2e-smoke.cov"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: github.event_name != 'pull_request'
+        with:
+          name: coverage-e2e-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage-e2e/e2e-smoke.cov
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Keep three-node smoke logs on failure
         if: failure() && env.THREE_NODE_RUN_DIR != ''
         run: |
@@ -352,11 +388,37 @@ jobs:
           SUITE: ${{ matrix.suite }}
         run: |
           case "$SUITE" in
-            race) go test -race ./internal/app ./internal/runtime/... ./pkg/plugin/pluginhost ./pkg/wklog \
-                    ./pkg/gateway/... ./pkg/transport/... ./pkg/channel/... ./pkg/cluster/... ./pkg/slot/... -count=1 -p=1 -timeout=50m ;;
-            integration) go run ./cmd/wkcicheck integration ;;
-            e2e-shard-*|gofail-e2e) go run ./cmd/wkcicheck "$SUITE" ;;
+            race)
+              go test -race ./internal/app ./internal/runtime/... ./pkg/plugin/pluginhost ./pkg/wklog \
+                ./pkg/gateway/... ./pkg/transport/... ./pkg/channel/... ./pkg/cluster/... ./pkg/slot/... -count=1 -p=1 -timeout=50m
+              ;;
+            integration)
+              mkdir -p "$RUNNER_TEMP/coverage-nightly"
+              go test -tags=integration -covermode=atomic -coverpkg=./internal/...,./pkg/... \
+                -coverprofile="$RUNNER_TEMP/coverage-nightly/integration.cov" \
+                ./internal/... ./pkg/... -count=1 -p=1 -timeout=50m
+              ;;
+            e2e-shard-*)
+              mkdir -p "$RUNNER_TEMP/covdata-$SUITE" "$RUNNER_TEMP/coverage-nightly"
+              go build -cover -coverpkg=./cmd/...,./internal/...,./pkg/... -tags=e2e \
+                -o "$RUNNER_TEMP/wukongim-e2e" ./cmd/wukongim
+              GOCOVERDIR="$RUNNER_TEMP/covdata-$SUITE" WK_E2E_BINARY="$RUNNER_TEMP/wukongim-e2e" \
+                go run ./cmd/wkcicheck "$SUITE"
+              go tool covdata textfmt -i="$RUNNER_TEMP/covdata-$SUITE" \
+                -o="$RUNNER_TEMP/coverage-nightly/${SUITE}.cov"
+              ;;
+            gofail-e2e)
+              go run ./cmd/wkcicheck "$SUITE"
+              ;;
           esac
+      - name: Upload nightly coverage profile
+        if: matrix.suite == 'integration' || startsWith(matrix.suite, 'e2e-shard-')
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: coverage-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage-nightly/*.cov
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Upload gofail E2E evidence
         if: always() && matrix.suite == 'gofail-e2e'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -383,6 +445,74 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci/report-nightly-failure.sh "Nightly CI"
+
+  coverage:
+    name: Publish Codecov coverage
+    needs: [unit, e2e, nightly-full]
+    if: >-
+      always() &&
+      github.event_name != 'pull_request' &&
+      github.repository == 'WuKongIM/WuKongIM' &&
+      (needs.unit.result == 'success' || needs.e2e.result == 'success' || needs.nightly-full.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Download coverage profiles
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: coverage-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage-reports
+          merge-multiple: true
+      - name: Stage coverage profiles by flag
+        run: |
+          shopt -s nullglob
+          unit_files=("$RUNNER_TEMP/coverage-reports"/unit.cov)
+          integration_files=("$RUNNER_TEMP/coverage-reports"/integration.cov)
+          e2e_files=("$RUNNER_TEMP/coverage-reports"/e2e-*.cov)
+          if (( ${#unit_files[@]} > 0 )); then
+            echo "HAS_UNIT_COV=true" >>"$GITHUB_ENV"
+          fi
+          if (( ${#integration_files[@]} > 0 )); then
+            echo "HAS_INTEGRATION_COV=true" >>"$GITHUB_ENV"
+          fi
+          if (( ${#e2e_files[@]} > 0 )); then
+            IFS=,
+            echo "E2E_COV_FILES=${e2e_files[*]}" >>"$GITHUB_ENV"
+            echo "HAS_E2E_COV=true" >>"$GITHUB_ENV"
+          fi
+      - name: Upload unit coverage to Codecov
+        if: env.HAS_UNIT_COV == 'true'
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          use_oidc: true
+          disable_search: true
+          fail_ci_if_error: false
+          files: ${{ runner.temp }}/coverage-reports/unit.cov
+          flags: unit
+      - name: Upload integration coverage to Codecov
+        if: env.HAS_INTEGRATION_COV == 'true'
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          use_oidc: true
+          disable_search: true
+          fail_ci_if_error: false
+          files: ${{ runner.temp }}/coverage-reports/integration.cov
+          flags: integration
+      - name: Upload E2E coverage to Codecov
+        if: env.HAS_E2E_COV == 'true'
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          use_oidc: true
+          disable_search: true
+          fail_ci_if_error: false
+          files: ${{ env.E2E_COV_FILES }}
+          flags: e2e
 
   ci-ok:
     name: ci-ok
