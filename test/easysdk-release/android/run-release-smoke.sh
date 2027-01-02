@@ -2,7 +2,13 @@
 
 set -euo pipefail
 
-./gradlew :example:connectedDebugAndroidTest \
+./gradlew \
+  --no-daemon \
+  -Dorg.gradle.internal.http.connectionTimeout=60000 \
+  -Dorg.gradle.internal.http.socketTimeout=60000 \
+  -Dorg.gradle.internal.repository.max.tentatives=5 \
+  -Dorg.gradle.internal.repository.initial.backoff=2000 \
+  :example:connectedDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.class=com.githubim.easysdk.example.ReleaseSmokeTest \
   -Pandroid.testInstrumentationRunnerArguments.aliceUid="${ALICE_UID}" \
   -Pandroid.testInstrumentationRunnerArguments.aliceToken="${ALICE_TOKEN}" \
