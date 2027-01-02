@@ -51,6 +51,7 @@ private final class ReleaseSmokeState: ObservableObject {
 
     private func run() async {
         var sdk: WuKongEasySDK?
+        var stage = "config"
         do {
             let environment = ProcessInfo.processInfo.environment
             let aliceUid = try required("ALICE_UID", in: environment)
@@ -59,6 +60,7 @@ private final class ReleaseSmokeState: ObservableObject {
             let aliceToBobText = try required("ALICE_TO_BOB_TEXT", in: environment)
             let bobToAliceText = try required("BOB_TO_ALICE_TEXT", in: environment)
 
+            stage = "init"
             let client = try WuKongEasySDK.create(
                 serverUrl: "ws://127.0.0.1:5200",
                 uid: aliceUid,
@@ -75,14 +77,18 @@ private final class ReleaseSmokeState: ObservableObject {
                 waiter.receive(message)
             }
 
+            stage = "connect"
             try await client.connect()
+            stage = "send"
             let acknowledgment = try await client.send(
                 channelId: bobUid,
                 channelType: .person,
                 payload: MessagePayload(type: 1, content: aliceToBobText)
             )
+            stage = "reply"
             let reply = await waiter.wait()
 
+            stage = "disconnect"
             client.removeListener(listener)
             client.disconnect()
 
@@ -104,10 +110,11 @@ private final class ReleaseSmokeState: ObservableObject {
             sdk?.disconnect()
             try? writeReceipt([
                 "status": "FAIL",
+                "stage": stage,
                 "errorType": String(describing: type(of: error)),
             ])
             status = "FAIL"
-            print("IOS_RELEASE_SMOKE_FAIL error=\(type(of: error))")
+            print("IOS_RELEASE_SMOKE_FAIL stage=\(stage) error=\(type(of: error))")
         }
     }
 

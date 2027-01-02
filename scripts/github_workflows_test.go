@@ -295,6 +295,92 @@ func TestEasySDKFlutterReleaseSmokeIsBounded(t *testing.T) {
 	)
 }
 
+func TestEasySDKCompatibilityAntiFlakeContracts(t *testing.T) {
+	root := repoRoot(t)
+	rawCompat := readWorkflow(t, "compat.yml")
+
+	var workflow struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string            `yaml:"name"`
+				Uses string            `yaml:"uses"`
+				With map[string]string `yaml:"with"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(rawCompat, &workflow))
+
+	androidSteps := workflow.Jobs["android-release"].Steps
+	checkoutSDKIndex := -1
+	setupJavaIndex := -1
+	var setupJavaUses string
+	var setupJavaWith map[string]string
+	for idx, step := range androidSteps {
+		if step.With["repository"] == "WuKongIM/WuKongEasySDK-Android" && step.With["path"] == "release-sdk" {
+			checkoutSDKIndex = idx
+		}
+		if strings.HasPrefix(step.Uses, "actions/setup-java@") {
+			setupJavaIndex = idx
+			setupJavaUses = step.Uses
+			setupJavaWith = step.With
+		}
+	}
+	require.NotEqual(t, -1, checkoutSDKIndex, "Android SDK checkout step not found")
+	require.NotEqual(t, -1, setupJavaIndex, "setup-java step not found")
+	require.Less(
+		t,
+		checkoutSDKIndex,
+		setupJavaIndex,
+		"Android release SDK must be checked out before setup-java computes Gradle cache keys",
+	)
+	require.NotContains(
+		t,
+		setupJavaUses,
+		"cf277c60eb25467037889841efdb72551f06f6c3",
+		"setup-java v4 is deprecated on Node 20 and must be upgraded to v5",
+	)
+	require.Equal(t, "gradle", setupJavaWith["cache"])
+	for _, pattern := range []string{
+		"release-sdk/**/*.gradle*",
+		"release-sdk/**/gradle-wrapper.properties",
+		"test/easysdk-release/android/prepare-release-example.mjs",
+	} {
+		require.Contains(t, setupJavaWith["cache-dependency-path"], pattern)
+	}
+	require.Contains(
+		t,
+		string(rawCompat),
+		"test/easysdk-release/android/resolve-release-dependencies.sh",
+	)
+
+	for _, rel := range []string{
+		"test/easysdk-release/android/resolve-release-dependencies.sh",
+		"test/easysdk-release/android/run-release-smoke.sh",
+	} {
+		script := readFile(t, filepath.Join(root, rel))
+		require.Contains(t, script, "--no-daemon", rel)
+		require.Contains(t, script, "org.gradle.internal.repository.max.tentatives=", rel)
+	}
+
+	startRuntime := readFile(
+		t,
+		filepath.Join(root, "test", "easysdk-release", "start-runtime.sh"),
+	)
+	require.Contains(
+		t,
+		startRuntime,
+		`WK_GATEWAY_SEND_TIMEOUT="${WK_GATEWAY_SEND_TIMEOUT:-15s}"`,
+		"acceptance runtime must align gateway send_timeout with SDK 15s request timeout on hosted runners",
+	)
+
+	iosApp := readFile(
+		t,
+		filepath.Join(root, "test", "easysdk-release", "ios", "ReleaseSmoke", "ReleaseSmokeApp.swift"),
+	)
+	require.Contains(t, iosApp, `"stage": stage`)
+}
+
 func readWorkflow(t *testing.T, name string) []byte {
 	t.Helper()
 	path := filepath.Join(repoRoot(t), ".github", "workflows", name)

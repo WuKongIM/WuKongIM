@@ -201,12 +201,6 @@ jobs:
           cache: npm
           cache-dependency-path: test/easysdk-release/peer/package-lock.json
 
-      - name: Set up Java
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
       - name: Check out Android release source
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -215,16 +209,27 @@ jobs:
           ref: v1.0.5
           path: release-sdk
 
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            release-sdk/**/*.gradle*
+            release-sdk/**/gradle-wrapper.properties
+            test/easysdk-release/android/prepare-release-example.mjs
+
       - name: Point the official example at Maven Central
         run: |
           test/easysdk-release/android/prepare-release-example.sh release-sdk
           install -D \
             test/easysdk-release/android/ReleaseSmokeTest.kt \
             release-sdk/example/src/androidTest/java/com/githubim/easysdk/example/ReleaseSmokeTest.kt
-          release-sdk/gradlew -p release-sdk :example:dependencies \
-            --configuration debugRuntimeClasspath >"${RUNNER_TEMP}/android-dependencies.txt"
-          grep -F 'com.githubim:easysdk-android:1.0.5' \
-            "${RUNNER_TEMP}/android-dependencies.txt"
+          test/easysdk-release/android/resolve-release-dependencies.sh \
+            release-sdk \
+            "${RUNNER_TEMP}/android-dependencies.txt" \
+            'com.githubim:easysdk-android:1.0.5'
 
       - name: Start WuKongIM and released Web peer
         run: test/easysdk-release/start-runtime.sh android

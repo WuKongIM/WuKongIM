@@ -39,7 +39,8 @@ mkdir -p "${RECEIPT_ROOT}"
 GOWORK=off go build -o "${RECEIPT_ROOT}/wukongim" ./cmd/wukongim
 
 pushd "${RECEIPT_ROOT}" >/dev/null
-nohup "${RECEIPT_ROOT}/wukongim" \
+WK_GATEWAY_SEND_TIMEOUT="${WK_GATEWAY_SEND_TIMEOUT:-15s}" \
+  nohup "${RECEIPT_ROOT}/wukongim" \
   -config "${GITHUB_WORKSPACE}/wukongim.toml.example" \
   >"${RECEIPT_ROOT}/server.log" 2>&1 &
 server_pid=$!
