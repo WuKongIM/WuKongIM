@@ -1,12 +1,18 @@
 import { getMDXComponents } from '@/components/mdx';
 import { DocsMainContainer } from '@/components/docs-main-container';
 import { OpenAPIPage } from '@/components/openapi-page';
+import { loadCurrentReleaseVersion } from '@/lib/release-version';
 import {
   canonicalUrl,
   getDocumentationFeedbackUrl,
-  getRobotsMetadata,
   gitConfig,
 } from '@/lib/shared';
+import {
+  buildDocPageJsonLd,
+  loadCurrentReleaseDate,
+  resolveDocPageMetadata,
+  serializeJsonLd,
+} from '@/lib/structured-data';
 import {
   domains,
   getAllNavigationEntries,
@@ -119,6 +125,16 @@ export default async function DocumentationPage({
     pageTitle: page.data.title,
     pagePath: entry.url,
   });
+  const release = loadCurrentReleaseVersion();
+  const docJsonLd = buildDocPageJsonLd({
+    locale,
+    url: canonicalUrl(entry.url),
+    headline: page.data.seoTitle ?? page.data.title,
+    description: page.data.seoDescription ?? page.data.description ?? entry.description,
+    releaseTag: release.tag,
+    dateModified: loadCurrentReleaseDate(),
+    faq: page.data.faq,
+  });
 
   return (
     <DocsPage
@@ -127,6 +143,10 @@ export default async function DocumentationPage({
       footer={{ items: getPublishedFooterItems(locale, domain.key, entry.url) }}
       slots={{ container: DocsMainContainer }}
     >
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(docJsonLd) }}
+      />
       <DocsTitle>{page.data.title}</DocsTitle>
       <DocsDescription className="mb-0">{page.data.description}</DocsDescription>
       <div
@@ -186,27 +206,11 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const resolved = parseParams(await params);
   if (!resolved) notFound();
-  const { entry, locale } = resolved;
+  const { domain, entry, locale, slugs } = resolved;
+  const page =
+    entry.status === 'published'
+      ? source.getPage([domain.key, ...slugs], locale)
+      : undefined;
 
-  return {
-    title: entry.label,
-    description: entry.description,
-    alternates: {
-      canonical: canonicalUrl(entry.url),
-      languages: {
-        zh: canonicalUrl(entry.url.replace(`/${locale}/`, '/zh/')),
-        en: canonicalUrl(entry.url.replace(`/${locale}/`, '/en/')),
-      },
-    },
-    robots: getRobotsMetadata(entry.status === 'published'),
-    openGraph:
-      entry.status === 'published'
-        ? {
-            type: 'article',
-            url: canonicalUrl(entry.url),
-            title: entry.label,
-            description: entry.description,
-          }
-        : undefined,
-  };
+  return resolveDocPageMetadata(entry, page?.data);
 }

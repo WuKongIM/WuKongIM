@@ -92,12 +92,24 @@ describe('documentation navigation contract', () => {
 
     expect(
       productOverview?.children
-        .filter((page) => ['capabilities', 'use-cases', 'comparison'].includes(page.slug))
+        .filter((page) =>
+          [
+            'capabilities',
+            'use-cases',
+            'comparison',
+            'vs-openim',
+            'vs-centrifugo',
+            'durable-ai-streaming',
+          ].includes(page.slug),
+        )
         .map((page) => [page.slug, page.status]),
     ).toEqual([
       ['capabilities', 'published'],
       ['use-cases', 'published'],
       ['comparison', 'published'],
+      ['vs-openim', 'published'],
+      ['vs-centrifugo', 'published'],
+      ['durable-ai-streaming', 'published'],
     ]);
     expect(coreConcepts?.children.map((page) => [page.slug, page.status])).toEqual([
       ['messages', 'published'],
@@ -479,6 +491,9 @@ describe('documentation navigation contract', () => {
         `/${locale}/guide/product-overview/capabilities`,
         `/${locale}/guide/product-overview/use-cases`,
         `/${locale}/guide/product-overview/comparison`,
+        `/${locale}/guide/product-overview/vs-openim`,
+        `/${locale}/guide/product-overview/vs-centrifugo`,
+        `/${locale}/guide/product-overview/durable-ai-streaming`,
         `/${locale}/guide/quick-start`,
         `/${locale}/guide/quick-start/prerequisites`,
         `/${locale}/guide/quick-start/single-node-cluster`,
@@ -900,6 +915,12 @@ describe('documentation navigation contract', () => {
     expect(isPublishedContentPath('guide/product-overview/use-cases.en.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/product-overview/comparison.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/product-overview/comparison.en.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/product-overview/vs-openim.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/product-overview/vs-openim.en.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/product-overview/vs-centrifugo.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/product-overview/vs-centrifugo.en.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/product-overview/durable-ai-streaming.mdx')).toBe(true);
+    expect(isPublishedContentPath('guide/product-overview/durable-ai-streaming.en.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/core-concepts/messages.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/core-concepts/messages.en.mdx')).toBe(true);
     expect(isPublishedContentPath('guide/core-concepts/channels.mdx')).toBe(true);

@@ -1,6 +1,20 @@
 ---
 title: Technology Comparison
 description: Compare WuKongIM objectively against raw SSE/WebSocket, real-time pub/sub gateways, and multi-service IM stacks.
+seoTitle: "Real-Time Messaging & AI Streaming Comparison: WuKongIM vs OpenIM, Centrifugo, Socket.IO, Supabase & Raw SSE"
+seoDescription: "Objective architectural comparison of WuKongIM v3 (single Go binary with Pebble + 256-slot Multi-Raft) against raw HTTP SSE, Socket.IO, Centrifugo, Supabase Realtime, and OpenIM across durability, reconnect sync, DevOps cost, and AI streaming."
+keywords:
+  - WuKongIM comparison
+  - WuKongIM vs OpenIM
+  - WuKongIM vs Centrifugo
+  - Socket.IO vs Centrifugo vs WuKongIM
+  - durable AI streaming vs SSE
+  - self-hosted Go chat engine
+faq:
+  - question: "When should I choose WuKongIM v3 over raw SSE or an ephemeral pub/sub server?"
+    answer: "Choose WuKongIM v3 whenever your product needs per-channel monotonic persistence (message_seq), page-refresh and mobile-reconnect stream recovery, conversation unread state, multi-device session governance, or loop-safe multi-agent rooms (ChannelTypeAgentGroup = 12) in one self-hosted Go binary without operating Redis, Kafka, or MySQL."
+  - question: "When should I choose another tool instead of WuKongIM?"
+    answer: "Use Kafka, NATS JetStream, or RabbitMQ for backend microservice job queues and ETL; use ClickHouse, PostgreSQL, or vector databases for long-horizon analytics and search; and use a client-RLS BaaS when building a pure frontend app with no trusted backend server."
 ---
 
 When choosing real-time infrastructure for a product or AI application, the decisive questions are **whether you need per-channel ordered persistence, reconnect catch-up, multi-device sync, durable AI stream projections, and low self-hosted operational overhead**.
@@ -37,12 +51,12 @@ See the runnable walkthroughs in [Agent Streaming Replies](/en/sdk/easy/agent-st
 - **Centrifugo**: A strong real-time pub/sub server with optional short-term recovery windows. Choose Centrifugo when you only need live UI notifications or ephemeral pub/sub; choose WuKongIM when you also need **durable per-channel message logs, conversation lists, device-level session governance, and durable AI stream/AgentGroup primitives** without maintaining a second chat database.
 - **Supabase Realtime**: Ideal when your entire application already runs on Supabase Postgres and relies on Postgres Changes / Broadcast at moderate throughput. Choose WuKongIM when you need **dedicated high-throughput messaging (tens of thousands of Raft-fsynced messages/sec, up to a million concurrent sockets), zero database lock contention, or an independent self-hosted cluster deployment**.
 
-## 3. WuKongIM vs Multi-Service IM Stacks
+## 3. WuKongIM vs OpenIM and Multi-Service IM Stacks
 
-Some open-source IM suites bundle user registration, friend graphs, and UI templates on top of MySQL, Redis, Kafka, and Etcd.
+Open-source IM suites such as **OpenIM** bundle user registration, friend graphs, and microservice gateways on top of MongoDB/MySQL, Redis, Kafka, and ZooKeeper/Etcd.
 
-- **Choose an all-in-one social IM suite** if you want prebuilt social tables and are comfortable operating a multi-component middleware stack.
-- **Choose WuKongIM** if you **already have an application backend** (SaaS, AI copilot, customer support desk, marketplace, gaming, or IoT), want zero external middleware to operate, and want full ownership of your user identities and permissions.
+- **Choose an all-in-one social IM suite** if you have no existing user backend, want prebuilt social tables, and are comfortable operating a multi-component middleware stack (or evaluate **TangSengDaoDao**, an open-source enterprise messenger built on top of WuKongIM).
+- **Choose WuKongIM** if you **already have an application backend** (SaaS, AI copilot, customer support desk, marketplace, gaming, or IoT), want zero external middleware to operate, and want full ownership of your user identities and permissions. Dive deeper in [WuKongIM vs OpenIM & Multi-Service IM](/en/guide/product-overview/vs-openim).
 
 ## 4. When to Choose Something Else
 
@@ -53,6 +67,9 @@ WuKongIM intentionally stays focused on real-time user, device, agent, and chann
 - **Frontend-only apps with no backend server**: WuKongIM HTTP API endpoints must stay behind a **trusted backend** and must never be exposed directly to browsers; serverless frontend-only apps should use a BaaS with client-facing row-level auth.
 
 <Cards>
+  <Card title="vs OpenIM & Multi-Service IM" description="Single-binary zero-dependency Go engine vs MongoDB + Redis + Kafka microservice IM stacks." href="/en/guide/product-overview/vs-openim" />
+  <Card title="vs Centrifugo & Socket.IO" description="Built-in durable channel logs and conversation unread state vs ephemeral pub/sub gateways." href="/en/guide/product-overview/vs-centrifugo" />
+  <Card title="Durable AI Streaming vs Raw SSE" description="Solve refresh disconnects, mobile backgrounding, HITL tool approvals, and multi-agent loops." href="/en/guide/product-overview/durable-ai-streaming" />
   <Card title="Build with AI Coding Agents" description="Equip Claude Code, Cursor, and Codex with v3 contracts, zero-config sandboxes, and guardrails." href="/en/guide/integration/ai-agents" />
   <Card title="Benchmarks & Sizing" description="Inspect audited 1M-connection and 35,000 msg/s multi-host cloud benchmarks." href="/en/server/benchmarks" />
   <Card title="Integration Architecture" description="Design the boundary between client SDKs, your trusted backend, and WuKongIM." href="/en/guide/integration/architecture" />

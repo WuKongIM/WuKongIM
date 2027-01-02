@@ -1,6 +1,13 @@
 ---
 title: AI 编程接入指南
 description: 让 Claude Code、Codex、Cursor 等 AI 编程代理拿到准确的 WuKongIM v3 契约，在本机沙盒一次跑通实时消息与 AI 流式闭环。
+seoTitle: "AI 编程接入指南（Claude Code / Cursor / Codex）：官方 Skill、llms.txt 与 10 秒单节点集群沙盒"
+seoDescription: "为 Claude Code、Cursor、Codex 挂载官方 wukongim-dev Skill、Context7 索引、llms.txt 与 OpenAPI 3.1 契约，使用 wukongim dev 零配置拉起 256 槽单节点集群沙盒。"
+keywords:
+  - WuKongIM AI Skill
+  - Claude Code WuKongIM
+  - Cursor Context7 WuKongIM
+  - llms.txt 实时消息
 ---
 
 使用 AI 编程工具（Claude Code、Codex、Cursor、Antigravity 等）开发应用时，接入成败取决于两件事：**AI 能否读到最新的 v3 机器可读契约（避免预训练语料中的 v2 旧写法幻觉）**，以及 **AI 能否在无交互终端沙盒里秒级拉起单节点集群完成自验证**。

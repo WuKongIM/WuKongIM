@@ -613,6 +613,27 @@ export const domains: DocumentationDomain[] = [
             '对比裸 SSE / WebSocket、Socket.IO、Centrifugo、Supabase Realtime 与多组件 IM 栈的工程边界。',
             'Compares WuKongIM with raw SSE/WebSocket, Socket.IO, Centrifugo, Supabase Realtime, and multi-service IM stacks.',
           ),
+          publishedPage(
+            'vs-openim',
+            '对比 OpenIM 与多服务 IM',
+            'vs OpenIM & Multi-Service IM',
+            '对比单二进制零外部中间件引擎与 MongoDB + Redis + Kafka 微服务 IM 套件的运维账单、账号解耦与 AI 能力。',
+            'Compares WuKongIM single-binary Pebble + Multi-Raft with OpenIM and MongoDB/Redis/Kafka microservice IM suites.',
+          ),
+          publishedPage(
+            'vs-centrifugo',
+            '对比 Centrifugo 与 Socket.IO',
+            'vs Centrifugo & Socket.IO',
+            '对比内置频道持久化日志、会话未读与双模信令引擎与瞬态 Pub/Sub 网关的适用边界。',
+            'Compares built-in durable channel logs, conversation unread state, and dual-mode signaling with ephemeral pub/sub gateways.',
+          ),
+          publishedPage(
+            'durable-ai-streaming',
+            '持久化 AI 流式 vs 裸 SSE',
+            'Durable AI Streaming vs SSE',
+            '解决大模型流式回复在刷新页面、手机切后台、多端同步、工具审批与多 Agent 死循环下的生产瓶颈。',
+            'Solves interrupted LLM streams on refresh and mobile backgrounding, multi-device sync, HITL approvals, and multi-agent reply loops.',
+          ),
         ],
       ),
       publishedGroup(

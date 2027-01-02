@@ -1,5 +1,11 @@
 import { domains, parseLocale } from '@/lib/navigation';
+import { loadCurrentReleaseVersion } from '@/lib/release-version';
 import { canonicalUrl, getRobotsMetadata } from '@/lib/shared';
+import {
+  buildSoftwareApplicationJsonLd,
+  loadCurrentReleaseDate,
+  serializeJsonLd,
+} from '@/lib/structured-data';
 import { FullSearchTrigger } from 'fumadocs-ui/layouts/shared/slots/search-trigger';
 import {
   ArrowRight,
@@ -239,6 +245,42 @@ const copy = {
   },
 } as const;
 
+const homeSeo = {
+  zh: {
+    title: 'WuKongIM v3 文档 — 开源单二进制 Go 实时消息、持久化 AI 流式与多 Agent 引擎',
+    description:
+      'Apache-2.0 开源的自托管实时消息与持久化 AI 流式基础设施：内置 Pebble 存储与 256 哈希槽 Multi-Raft 复制，零 MySQL / Redis / Kafka / Etcd 外部依赖，覆盖聊天、AI Agent 流式断线恢复、多 Agent 群聊（ChannelType 12）与百万长连接部署。',
+    keywords: [
+      'WuKongIM',
+      '开源 IM',
+      '自托管即时通讯',
+      '单二进制 Go',
+      '持久化 AI 流式',
+      '多 Agent 群聊',
+      'Multi-Raft',
+      'OpenIM 替代方案',
+      'Centrifugo 替代方案',
+    ],
+  },
+  en: {
+    title:
+      'WuKongIM v3 Documentation — Open-Source Single-Binary Go Real-Time Messaging, Durable AI Streaming & Multi-Agent Engine',
+    description:
+      'Apache-2.0 self-hosted real-time messaging and durable AI streaming infrastructure in one Go binary — built-in Pebble storage and 256-hash-slot Multi-Raft with no MySQL, Redis, Kafka, or Etcd required.',
+    keywords: [
+      'WuKongIM',
+      'open-source chat server',
+      'self-hosted real-time messaging',
+      'single-binary Go',
+      'durable AI streaming',
+      'SSE alternative',
+      'multi-agent rooms',
+      'OpenIM alternative',
+      'Centrifugo alternative',
+    ],
+  },
+} as const;
+
 export async function generateMetadata({
   params,
 }: {
@@ -246,14 +288,23 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const locale = parseLocale((await params).lang);
   if (!locale) notFound();
+  const seo = homeSeo[locale];
+  const url = canonicalUrl(`/${locale}`);
   return {
-    title: locale === 'zh' ? 'WuKongIM v3 文档' : 'WuKongIM v3 Documentation',
-    description: copy[locale].description,
+    title: seo.title,
+    description: seo.description,
+    keywords: [...seo.keywords],
     alternates: {
-      canonical: canonicalUrl(`/${locale}`),
+      canonical: url,
       languages: { zh: canonicalUrl('/zh'), en: canonicalUrl('/en') },
     },
     robots: getRobotsMetadata(true),
+    openGraph: {
+      type: 'website',
+      url,
+      title: seo.title,
+      description: seo.description,
+    },
   };
 }
 
@@ -265,9 +316,19 @@ export default async function HomePage({
   const locale = parseLocale((await params).lang);
   if (!locale) notFound();
   const content = copy[locale];
+  const release = loadCurrentReleaseVersion();
+  const softwareJsonLd = buildSoftwareApplicationJsonLd({
+    locale,
+    releaseTag: release.tag,
+    dateModified: loadCurrentReleaseDate(),
+  });
 
   return (
     <div className="docs-home">
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(softwareJsonLd) }}
+      />
       <section
         className="home-hero home-container"
         aria-labelledby="home-title"

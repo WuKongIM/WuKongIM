@@ -1,0 +1,70 @@
+---
+title: WuKongIM vs OpenIM & Multi-Service IM
+description: Compare WuKongIM v3 against OpenIM and microservice IM stacks across runtime dependencies, cloud bills, schema coupling, and native AI streaming.
+seoTitle: "WuKongIM vs OpenIM: Single-Binary Go Messaging Engine vs Multi-Service (MongoDB + Redis + Kafka) IM Stack"
+seoDescription: "Objective engineering comparison of WuKongIM v3 (single Go binary with Pebble + 256-slot Multi-Raft) vs OpenIM (microservices + MongoDB + Redis + Kafka): DevOps overhead, audited 1M-connection benchmarks, schema decoupling, and durable AI streaming."
+keywords:
+  - WuKongIM vs OpenIM
+  - OpenIM alternative
+  - open-source chat server Go
+  - single-binary IM server
+  - self-hosted real-time messaging
+  - durable AI streaming
+faq:
+  - question: "What is the main architectural difference between WuKongIM and OpenIM?"
+    answer: "WuKongIM v3 is a dedicated real-time messaging and durable AI streaming engine packaged as one Go binary with built-in Pebble storage and 256-hash-slot Multi-Raft replication — requiring no MongoDB, MySQL, Redis, Kafka, or Etcd, and never taking over your user tables. OpenIM is a multi-microservice social IM suite built atop MongoDB, Redis, Kafka, and service discovery with built-in user and friend schemas."
+  - question: "What if we want a turnkey enterprise chat UI and contact server on top of WuKongIM?"
+    answer: "If you already have an application backend, pair the recommended thin WuKongEasySDK with your trusted backend calling the WuKongIM HTTP API. If you want a prebuilt enterprise messenger with ready-made contact tables and native UIs across iOS, Android, Web, and Desktop, use TangSengDaoDao, which runs on WuKongIM."
+  - question: "Can a single-binary Go engine match multi-service IM stacks at production scale?"
+    answer: "Yes. In audited Alibaba Cloud v3.4.5 benchmarks, a 3-node WuKongIM cluster sustained 1,000,000 TCP and 300,000 WebSocket concurrent connections with zero errors, 35,000.0 msg/s 3-replica Raft-fsynced throughput at 11.0 ms RECV P99, and 4.6-second kill -9 leader failover while cutting infrastructure costs by over 55%."
+---
+
+Teams evaluating self-hosted open-source chat infrastructure frequently compare **WuKongIM v3** with **OpenIM** (and similar microservice IM suites). Although both power real-time chat, they solve different layers of the stack: **WuKongIM gives you a zero-external-dependency messaging and durable AI streaming core that plugs cleanly into your own backend, whereas OpenIM bundles social/account microservices together with MongoDB, Redis, and Kafka**.
+
+## Architecture & Operational Footprint at a Glance
+
+| Dimension | OpenIM & Multi-Service IM Suites | WuKongIM v3 |
+| --- | --- | --- |
+| Process topology | 8+ separate RPC, gateway, and push microservices | **One Go binary** (a one-node deployment runs as a **256**-slot **single-node cluster** on the same Raft path as multi-node clusters) |
+| Required external middleware | MongoDB (or MySQL) + Redis + Kafka + ZooKeeper / Etcd | **Zero external databases, caches, or brokers** (embedded Pebble + **256**-hash-slot Multi-Raft) |
+| Local dev & AI coding sandbox | Multi-container Docker Compose stack; heavy RAM footprint | `wukongim dev` boots an isolated **single-node cluster** in seconds (`GET /readyz` probe) |
+| User, friend & permission schema | Built-in account/friend/group tables requiring two-way sync with your app DB | **100% owned by your backend**: zero duplicate user tables or dual-write drift |
+| Default client SDK ergonomics | Heavy client SDK tightly coupled to opinionated social models | Recommended thin [**WuKongEasySDK**](/en/sdk/easy) sharing 100% of server capabilities via your trusted backend + HTTP API (optional managed-DB `WuKongIMSDK` also available) |
+| Durable AI streaming & Multi-Agent rooms | Built around static human chat; streaming, cancel & loop guards need custom glue | Native durable stream anchors (`setting=2` + `POST /message/event`), reconnect hydration, and `ChannelTypeAgentGroup` (`12`) |
+| Typical 500k-DAU server bill | App microservices + dedicated MongoDB + Redis + Kafka clusters | 3 self-contained nodes handle production HA, saving **55%+** on cloud infrastructure |
+
+## 1. Operational Simplicity: 1 Binary vs 4 Middleware Clusters
+
+In self-hosted production—and especially in on-premise enterprise deliveries—operational cost is dominated by the number of stateful distributed systems your team must patch, back up, monitor, and debug under load:
+
+- **The multi-middleware blast radius**: Operating separate MongoDB, Redis, Kafka, and coordination clusters means consumer lag, connection-pool exhaustion, or leader elections in *any* dependency can stall message delivery.
+- **WuKongIM v3's converged engine**: The multicore `gnet` gateway, Pebble per-channel log/metadata engine, **256**-hash-slot Multi-Raft consensus, online backup/restore, embedded Web Manager, and Prometheus metrics ship inside a single `wukongim` binary. In audited Alibaba Cloud `v3.4.5` runs, a 3-node cluster sustained **`1,000,000` TCP + `300,000` WebSocket live connections**, **`35,000.0 msg/s`** 3-replica Raft-fsynced throughput (`11.0 ms` `RECV P99`), and **`4.6 s`** `kill -9` failover recovery with **0 committed messages lost** (see [Benchmarks & Server Sizing](/en/server/benchmarks)).
+
+## 2. Avoiding the "Dual-Write User Schema" Trap
+
+Most teams adding real-time messaging are **not** building an independent WeChat clone from scratch—they already have an authenticated SaaS product, AI assistant, customer support desk, marketplace, game, or IoT backend:
+
+- Adopting an IM suite with its own user, friend-graph, and group-approval database forces you to dual-write every profile update, role change, and ban across two databases.
+- **WuKongIM stays cleanly decoupled**: Your **trusted backend** keeps 100% authority over users, auth, and permissions, calling the internal **WuKongIM HTTP API** (`POST /user/token`, `/channel*`, `/message/*`, `/conversation/*`) while clients connect directly to the WuKongIM Gateway. And if you *do* want an open-source turnkey enterprise messenger with complete UIs built on WuKongIM, **TangSengDaoDao** provides that application layer out of the box.
+
+## 3. Built for AI Streaming & Multi-Agent Collaboration
+
+Legacy open-source IM protocols model every message as an immutable blob written once. Modern AI products stream incremental tokens for tens of seconds, mutate tool-approval cards in place, and coordinate multiple agents in shared rooms:
+
+- **Durable AI streams that survive refresh**: Commit a `setting=2` base message anchor and append chunks via `POST /message/event`; reconnecting browsers or mobile apps hydrate the latest snapshot in one `POST /channel/messagesync` (`event_summary_mode: "full"`) call.
+- **Native Multi-Agent rooms (`ChannelTypeAgentGroup` = `12`)**: Built-in `wake_uids` Selective Wakeup prevents broadcast token storms, derived Threads (`t1/12/...`) isolate sub-tasks, kernel-enforced **Chain Guard** (`reason_code = 31`) blocks infinite agent reply loops, and [`wkagentmcp`](/en/server/tools/wkagentmcp) bridges external MCP agents without custom socket code.
+
+## 4. Decision Guide: When to Choose OpenIM vs WuKongIM
+
+- **Choose OpenIM (or TangSengDaoDao on WuKongIM)** when you are launching a dedicated social/enterprise chat app with **no existing application backend**, want prebuilt friend-request and contact schemas, and already operate MongoDB, Redis, and Kafka.
+- **Choose WuKongIM v3** when:
+  1. You **already have an application backend** and want reliable chat, unread sync, and 100k-member groups without coupling user identities to a third-party IM database;
+  2. You are building **AI copilots, human-in-the-loop agent workflows, or multi-agent rooms** that need durable streaming and multi-device sync;
+  3. You want **zero external middleware** to operate in cloud, edge, CI sandboxes, or customer-hosted private deployments.
+
+<Cards>
+  <Card title="vs Centrifugo & Socket.IO" description="Compare built-in durable channel logs and conversation state against ephemeral pub/sub gateways." href="/en/guide/product-overview/vs-centrifugo" />
+  <Card title="Durable AI Streaming vs Raw SSE" description="See how durable stream anchors solve refresh disconnects, multi-device sync, and agent reply loops." href="/en/guide/product-overview/durable-ai-streaming" />
+  <Card title="Benchmarks & Server Sizing" description="Inspect audited 1,000,000-connection and 35,000 msg/s multi-host cloud results." href="/en/server/benchmarks" />
+  <Card title="Start with WuKongEasySDK" description="Integrate the recommended thin SDK with your trusted backend in minutes." href="/en/sdk/easy" />
+</Cards>

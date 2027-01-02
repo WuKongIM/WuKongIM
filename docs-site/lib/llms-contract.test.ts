@@ -31,6 +31,10 @@ describe('LLM machine-readable orientation contracts', () => {
     expect(preamble).toContain('ai-stream-backend-ts');
     expect(preamble).toContain('ai-stream-backend-python');
     expect(preamble).toContain('ai-streaming-web-quickstart');
+    expect(preamble).toContain('/en/guide/product-overview/comparison');
+    expect(preamble).toContain('/en/guide/product-overview/vs-openim');
+    expect(preamble).toContain('/en/guide/product-overview/vs-centrifugo');
+    expect(preamble).toContain('/en/guide/product-overview/durable-ai-streaming');
     expect(preamble).toContain('/en/guide/tutorials/vercel-ai-sdk');
     expect(preamble).toContain('/en/guide/tutorials/fastapi-langgraph');
     expect(preamble).toContain('never manually set `config.platform`');

@@ -1,0 +1,59 @@
+---
+title: 对比 Centrifugo、Socket.IO 与 Supabase
+description: 判断你的产品只需要瞬态 Pub/Sub 广播，还是需要 WuKongIM 内置的频道持久化日志、会话未读、多端治理与持久化 AI 流式。
+seoTitle: "WuKongIM 对比 Centrifugo、Socket.IO 与 Supabase Realtime：持久化实时消息引擎 vs 瞬态 Pub/Sub 网关"
+seoDescription: "对比 WuKongIM v3（内置 Pebble 单调 message_seq 落盘 + no_persist=1 信令双模、会话未读、多端互踢、持久化 AI 流式）与 Centrifugo、Socket.IO、Supabase Realtime 的适用边界。"
+keywords:
+  - WuKongIM vs Centrifugo
+  - Centrifugo 替代方案
+  - Socket.IO 替代方案
+  - Supabase Realtime 对比
+  - Go 实时消息服务器
+  - 持久化 WebSocket 网关
+faq:
+  - question: "WuKongIM 和 Centrifugo 的核心定位差异是什么？"
+    answer: "Centrifugo 是优秀的瞬态实时 Pub/Sub 网关（可配短期内存/Redis 历史窗口），但不负责长期聊天记录存储、最近会话列表与多端设备等级互踢；WuKongIM v3 在单个 Go 二进制内同时提供瞬态信令（no_persist=1 实测 94,557.9 msg/s）与基于 Pebble + 256 槽 Multi-Raft 的长期持久化频道日志、会话未读同步和原生 AI 流式/多 Agent 房间能力。"
+  - question: "只做实时光标、正在输入或直播弹幕等无需落盘的高频信令，WuKongIM 合适吗？"
+    answer: "合适。WuKongIM 支持在同一集群内混跑双模流量：对高频光标、音视频振铃或弹幕开启 no_persist=1 走纯内存转发（实测吞吐 94,557.9 msg/s），对正式消息、白板矢量操作或 AI 回复走 3 副本 Raft 落盘定序（message_seq），免去同时维护两套实时网关。"
+  - question: "什么时候应该直接选 Socket.IO、Centrifugo 或 Supabase Realtime？"
+    answer: "如果你只需要单进程内简单房间广播（Socket.IO）、无长期会话未读需求的仪表盘实时推送（Centrifugo），或者无独立业务后端、完全依赖前端直连 Supabase PostgreSQL RLS 的轻量应用（Supabase Realtime），这些工具更直接。"
+---
+
+许多团队在搭建实时功能时会先接触 **Socket.IO**、**Centrifugo** 或 **Supabase Realtime**。它们在「把一条实时事件推给当前在线连接」这件事上非常顺手；但一旦产品需求演进到**跨刷新/跨离线的完整历史对账、最近会话列表与未读数、多设备登录互踢、十万人大群扇出或持久化 AI 流式对话**，纯 Pub/Sub 网关就需要你在业务库里再手搓半套 IM 引擎。
+
+**WuKongIM v3** 填补的正是「纯瞬态 Pub/Sub 网关」与「重型多组件 IM」之间的空白：**同样是单个 Go 二进制部署，但原生内置了 Pebble 持久化频道日志、256 哈希槽 Multi-Raft 复制与双模信令通道**。
+
+## 能力矩阵客观对比
+
+| 关键维度 | Socket.IO | Centrifugo | Supabase Realtime | WuKongIM v3 |
+| --- | --- | --- | --- | --- |
+| 核心定位 | Node.js 应用内双向房间通信库 | 高性能独立实时 Pub/Sub 网关（Go） | 绑定 Supabase Postgres 的 BaaS 实时层 | **持久化实时消息、瞬态信令与 AI 流式合一引擎（Go）** |
+| 多节点横向扩展依赖 | 需外接 Redis / NATS Adapter | 多节点广播与短期恢复通常依赖 Redis | 依赖 Supabase PostgreSQL 集群套栈 | **零外部中间件**（内置 **256** 槽 Multi-Raft，单机即**单节点集群**） |
+| 长期频道历史与严格序号 | 无，需业务自建消息表与游标 | 仅短期缓存窗口（epoch/offset），长期存储需自建 | 需写回 Postgres 表并注意高并发写锁与 WAL 吞吐 | 内置每频道单调 `message_seq` Pebble 落盘（**`35,000.0 msg/s`** 3 副本） |
+| 高频免落盘瞬态信令 | 原生支持 | 原生支持 | Broadcast 模式支持 | 原生支持 `no_persist=1`（实测 **`94,557.9 msg/s`** 零落盘转发） |
+| 最近会话与未读计数 | 无内置语义 | 无内置语义 | 需自行设计 SQL 聚合与触发器 | 内置会话投影与未读体系（`POST /conversation/list` 等） |
+| 多设备同步与同端互踢 | 需手写 Socket 映射表 | 需业务自行管理设备会话策略 | 无原生 Master/Slave 设备等级治理 | 内置手机/电脑/多标签页同步及 Master/Slave 同类互踢 |
+| AI 流式增量与多 Agent 房间 | 仅字节/事件管道，无持久流快照或防循环语义 | 仅频道广播，断线续传与流合并需自研 | 无原生持久流锚点或多 Agent 唤醒护栏 | 原生 `setting=2` + `POST /message/event` + `ChannelTypeAgentGroup`（`12`） |
+
+## 1. 「Pub/Sub + 自己写消息表」隐含的工程坑
+
+用纯 Pub/Sub 网关加业务关系型数据库（MySQL / PostgreSQL）拼装聊天或 AI 会话时，团队很快会遇到三个经典一致性难题：
+
+1. **先写库还是先推流（乱序与漏消息窗口）**：客户端在拉取 HTTP 历史接口与建立 WebSocket 订阅之间的几十毫秒窗口内，极易丢消息或重复渲染；WuKongIM 为每个频道分配严格单调递增的 `message_seq`，重连后通过 `POST /channel/messagesync` 按序号精确补齐，天然无间隙。
+2. **高频流式写入打爆业务主库**：AI 流式生成每秒产生数十次 chunk，若直接频繁 `UPDATE` 业务主库会产生严重锁竞争，若只走内存广播又会在页面刷新时丢光内容；WuKongIM 将流式事件原生收敛进 Pebble 引擎并在 `event_summary_mode: "full"` 中自动聚合最新快照。
+3. **双模同集群复用**：以实时协同白板或音视频呼叫为例，鼠标轨迹/并发振铃走 `no_persist=1` 零落盘高速通道，落笔矢量/通话记录卡片走持久化 `message_seq` 通道，一套 [**WuKongEasySDK**](/zh/sdk/easy) 连接同时搞定。
+
+## 2. 各自的最佳适用场景（诚实选型建议）
+
+- **直接选 Socket.IO**：你的后端是单实例或小规模 Node.js 服务，只需要做轻量在线房间互动，不需要持久聊天记录、跨端未读数或高密度长连接优化。
+- **直接选 Centrifugo**：你的核心诉求是**纯实时通知或仪表盘状态推送**（例如比分刷新、行情跳动、后台任务完成提醒），业务数据库本来就是唯一真相源，完全不需要持久化聊天频道、会话列表或 AI 流式历史恢复。
+- **直接选 Supabase Realtime**：你正在构建**无独立后端（Serverless / 纯前端 + RLS）**的全栈 Supabase 应用，且并发连接与写入速率在常规 PostgreSQL WAL 承载范围内。（注意：WuKongIM HTTP API 必须置于**受信业务后端**之后，不适合无后端纯静态前端直连。）
+- **优先选 WuKongIM v3**：
+  - 你的产品需要**真正的持久化对话体验**（离线重连一字不差、多设备已读/未读同步、消息原地编辑乐观锁、十万人大群）；
+  - 你正在构建**生产级 AI 对话、客服坐席接管或多 Agent 协同工作台**，希望刷新不断流且不引入 Redis + Kafka 等外部基础设施。
+
+<Cards>
+  <Card title="对比 OpenIM 与多服务 IM" description="了解单二进制零依赖引擎与多微服务 IM 套件的运维与解耦差异。" href="/zh/guide/product-overview/vs-openim" />
+  <Card title="持久化 AI 流式 vs 裸 SSE" description="为什么生产级 AI 应用需要持久化流锚点与多 Agent 防循环护栏。" href="/zh/guide/product-overview/durable-ai-streaming" />
+  <Card title="完整能力接入（EasySDK + HTTP API）" description="用最薄的客户端 SDK 搭配受信后端解锁离线同步、会话与推送。" href="/zh/sdk/easy/full-capabilities" />
+</Cards>

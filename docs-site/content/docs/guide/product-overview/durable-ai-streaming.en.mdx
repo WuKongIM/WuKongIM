@@ -1,0 +1,80 @@
+---
+title: Durable AI Streaming vs Raw HTTP SSE
+description: Solve interrupted LLM streams on page refresh and mobile backgrounding, multi-device live sync, human-in-the-loop tool approvals, and multi-agent reply loops.
+seoTitle: "Durable AI Streaming Beyond Raw HTTP SSE: Survive Page Refresh, Mobile Background & Multi-Agent Loops"
+seoDescription: "Why stateful AI and Agent apps outgrow raw HTTP SSE: build refresh-safe LLM streaming, multi-device sync, human-in-the-loop tool approvals, and loop-safe multi-agent rooms on WuKongIM v3 with zero Redis or Kafka."
+keywords:
+  - durable AI streaming
+  - resume LLM SSE stream on refresh
+  - SSE vs WebSocket for AI agents
+  - persistent LLM streaming open source
+  - multi-agent chat infrastructure
+  - human-in-the-loop tool approval streaming
+faq:
+  - question: "Why does raw HTTP SSE break down in production AI chat and agent applications?"
+    answer: "Raw HTTP SSE ties token delivery to a single ephemeral HTTP request. Refreshing the tab, backgrounding a mobile app, or switching networks drops the in-flight stream; viewing the same agent run across desktop and mobile fails; human-in-the-loop tool approvals and cancel actions require separate REST state machines; and multi-agent rooms suffer broadcast token storms."
+  - question: "How does WuKongIM v3 make LLM streams survive page refreshes without Redis?"
+    answer: "Your trusted backend commits a durable base anchor message (setting=2) via POST /message/send and pipes chunks through POST /message/event (stream.open, stream.delta, and stream.finish with payload.snapshot) using WuKongBackendClient.pipeTextStream. Online clients render live CustomEvent frames, while reconnecting clients hydrate the latest snapshot in one POST /channel/messagesync call with event_summary_mode set to full."
+  - question: "How does WuKongIM prevent infinite agent-to-agent reply loops and token storms?"
+    answer: "ChannelTypeAgentGroup (channel_type = 12) enforces wake_uids Selective Wakeup (cutting redundant agent fanout by 98.0%), isolates sub-tasks in derived t1/12/... Threads, and blocks runaway agent handoffs at the cluster kernel via Chain Guard (reason_code = 31)."
+---
+
+For a stateless, single-turn text prompt where losing output on page reload does not matter, plain HTTP `SSE` (Server-Sent Events) is hard to beat. The moment an AI product becomes stateful—running **multi-step tool calls, surviving browser refreshes and mobile app backgrounding, syncing live across Web and Mobile, rendering human-in-the-loop approval cards, or coordinating multiple AI agents in one room**—raw `SSE` forces teams to hand-roll Redis chunk buffers, polling endpoints, and fragile distributed state machines.
+
+**WuKongIM v3** turns durable AI streaming, interactive message evolution, and multi-agent room governance into first-class primitives inside **one self-hosted Go binary** (built-in Pebble storage + **256**-hash-slot Multi-Raft, running identically from a **single-node cluster** to multi-node production clusters with zero Redis or Kafka).
+
+<SseVsWuKongComparison locale="en" />
+
+## 1. Four Production Failure Modes of Raw HTTP `SSE`
+
+| Production AI Requirement | Why Raw HTTP `SSE` Falls Short | Built-In WuKongIM v3 Primitive |
+| --- | --- | --- |
+| **Page refresh or mobile app backgrounding mid-generation** | Stream lifetime equals one HTTP socket; disconnect drops active tokens unless you build a separate Redis stream buffer | `setting=2` base message commits a durable anchor; chunks append via `POST /message/event`; reconnecting clients hydrate via `POST /channel/messagesync` (`event_summary_mode: "full"`) |
+| **Prompt on Desktop, watch live on Mobile** | Response bytes flow back only to the single originating HTTP tab | Every authenticated device of the user receives live `Message` and `CustomEvent` frames automatically via [**WuKongEasySDK**](/en/sdk/easy) |
+| **Human-in-the-loop (HITL) tool approval & Stop Generating** | `SSE` is strictly one-way; cancellation and in-place approval card state changes need separate REST + pub/sub glue | Bidirectional channel carries live stream deltas, `stream.cancel` termination, and optimistic-lock `POST /message/update` (`409` conflict safety) |
+| **Multi-agent group rooms (Swarm)** | Naïve broadcast wakes every bot on every turn, causing exponential token bills and A↔B infinite reply loops | `ChannelTypeAgentGroup` (`12`) enforces `wake_uids` Selective Wakeup (**98.0%** less redundant fanout), derived `t1/12/<root_message_id>/<base64url(parent_id)>` Threads, and **Chain Guard** (`reason_code = 31`) |
+
+## 2. End-to-End Flow: Pipe Any LLM SDK in One Call
+
+Keep your existing Vercel AI SDK, LangGraph, OpenAI Agents SDK, or custom model client unchanged. Wrap its async token generator inside your **trusted backend** using the zero-dependency `WuKongBackendClient` (`pipeTextStream` in TypeScript / `pipe_text_stream_async` in Python):
+
+```mermaid
+sequenceDiagram
+  participant UI as "Client (WuKongEasySDK)"
+  participant BFF as "Trusted Backend (WuKongBackendClient)"
+  participant WK as "WuKongIM Cluster (256 Hash Slots)"
+  participant LLM as "LLM / Agent Runtime"
+
+  UI->>BFF: "1. Submit prompt / trigger agent"
+  BFF->>WK: "2. POST /message/send (setting=2 durable stream anchor)"
+  BFF->>LLM: "3. Start streaming inference"
+  loop "40ms micro-batched deltas"
+    LLM-->>BFF: "token chunk"
+    BFF->>WK: "POST /message/event (stream.open / stream.delta)"
+    WK-->>UI: "Push live CustomEvent (all online devices)"
+  end
+  Note over UI,WK: "On page refresh or mobile foreground reconnect:"
+  UI->>BFF: "Request history sync"
+  BFF->>WK: "POST /channel/messagesync (event_summary_mode: full)"
+  WK-->>UI: "Return hydrated snapshot + resume live deltas"
+  LLM-->>BFF: "Generation complete / AbortSignal cancel"
+  BFF->>WK: "4. POST /message/event (stream.cancel? -> stream.finish + snapshot)"
+```
+
+- **Self-healing API diagnostics for coding agents**: If a backend caller forgets Base64 payload encoding or passes a malformed field, WuKongIM attaches an `X-WK-Error-Hint` header on HTTP `400` responses explaining the exact fix.
+- **Zero-socket MCP bridge for external agents**: The dedicated [`wkagentmcp`](/en/server/tools/wkagentmcp) server exposes stdio and Streamable HTTP MCP tools so external AI agents can join `ChannelTypeAgentGroup` (`12`) rooms and threads directly.
+
+## 3. When to Keep Raw `SSE` vs When to Adopt WuKongIM
+
+- **Keep raw HTTP `SSE`** when your feature is a stateless, one-shot text utility (inline autocomplete, one-off translation, stateless form helper) with no persistent conversation history, no multi-device session sync, and no background agent execution.
+- **Adopt WuKongIM v3** when:
+  1. You are building a **persistent AI chat product, coding/research copilot, or AI-to-human customer support desk**;
+  2. Your agent runs last more than a few seconds and **must never lose streamed progress or tool-approval state across refreshes, mobile network switches, or device handoffs**;
+  3. You want a single `wukongim dev` sandbox locally and a zero-external-middleware cluster in production.
+
+<Cards>
+  <Card title="Vercel AI SDK Durable Streaming" description="Wire Next.js App Router streamText into pipeTextStream with reload recovery and Stop Generating." href="/en/guide/tutorials/vercel-ai-sdk" />
+  <Card title="FastAPI + LangGraph Streaming" description="Bridge Python LangGraph / OpenAI Agents streams into durable WuKongIM channels." href="/en/guide/tutorials/fastapi-langgraph" />
+  <Card title="Multi-Agent Rooms & wkagentmcp" description="Coordinate humans and multiple agents with Selective Wakeup, Threads, and Chain Guard." href="/en/guide/tutorials/agent-groups" />
+  <Card title="Build with AI Coding Agents" description="Equip Claude Code, Codex, and Cursor with the official wukongim-dev Skill." href="/en/guide/integration/ai-agents" />
+</Cards>
