@@ -29,10 +29,12 @@ summary: Owns the bilingual static v3 documentation site, shared navigation, pub
 
 1. Navigation metadata generates locale-equal menus, tabs, static parameters,
    publication planning, and machine-readable inclusion.
-2. Published bilingual MDX feeds pages, search, sitemap, LLM output, and
-   per-page Markdown (`lib/llms-txt.ts` prepends a release- and SDK-manifest-resolved
-   v3 orientation header ahead of `/llms.txt` and `/llms-full.txt`). Planned and
-   unknown content fail closed.
+2. Published bilingual MDX feeds pages, search, sitemap, LLM output, per-page
+   Markdown (`lib/llms-txt.ts` prepends a release- and SDK-manifest-resolved
+   v3 orientation header ahead of `/llms.txt` and `/llms-full.txt`), decoupled
+   search-intent metadata (`seoTitle` / `seoDescription`), and Schema.org
+   `SoftwareApplication` / `TechArticle` / `FAQPage` JSON-LD
+   (`lib/structured-data.ts`). Planned and unknown content fail closed.
 3. The full SDK path starts at `/sdk`, explains shared concepts once, then uses
    the same task sequence for Android, iOS, JavaScript/Web, Flutter, and
    HarmonyOS: quickstart, connection, messages, conversations, channels,

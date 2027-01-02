@@ -24,15 +24,22 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
     ] as const) {
       expect(doc.startsWith('---\n')).toBe(true);
       for (const required of [
+        'seoTitle:',
+        'seoDescription:',
+        'faq:',
         'SSE',
         'WebSocket',
         'Socket.IO',
         'Centrifugo',
         'Supabase Realtime',
+        'OpenIM',
         '256',
         'POST /message/event',
         '/channel/messagesync',
         'ChannelTypeAgentGroup',
+        `/${locale}/guide/product-overview/vs-openim`,
+        `/${locale}/guide/product-overview/vs-centrifugo`,
+        `/${locale}/guide/product-overview/durable-ai-streaming`,
       ]) {
         expect(doc, `${locale} comparison missing ${required}`).toContain(required);
       }
@@ -41,6 +48,143 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
     expect(zh).toContain('单节点集群');
     expect(en).toContain('single-node cluster');
     expect(en.toLowerCase()).not.toContain('standalone');
+  });
+
+  test('ships dedicated high-intent bilingual selection guides (vs-openim, vs-centrifugo, durable-ai-streaming) with SEO metadata and FAQ', async () => {
+    const [
+      openimZh,
+      openimEn,
+      centrifugoZh,
+      centrifugoEn,
+      streamingZh,
+      streamingEn,
+      overviewZh,
+      overviewEn,
+      aiAgentsZh,
+      aiAgentsEn,
+      benchmarksZh,
+      benchmarksEn,
+      playbook,
+    ] = await Promise.all([
+      repoText('docs-site/content/docs/guide/product-overview/vs-openim.mdx'),
+      repoText('docs-site/content/docs/guide/product-overview/vs-openim.en.mdx'),
+      repoText('docs-site/content/docs/guide/product-overview/vs-centrifugo.mdx'),
+      repoText('docs-site/content/docs/guide/product-overview/vs-centrifugo.en.mdx'),
+      repoText('docs-site/content/docs/guide/product-overview/durable-ai-streaming.mdx'),
+      repoText('docs-site/content/docs/guide/product-overview/durable-ai-streaming.en.mdx'),
+      repoText('docs-site/content/docs/guide/product-overview/index.mdx'),
+      repoText('docs-site/content/docs/guide/product-overview/index.en.mdx'),
+      repoText('docs-site/content/docs/guide/integration/ai-agents.mdx'),
+      repoText('docs-site/content/docs/guide/integration/ai-agents.en.mdx'),
+      repoText('docs-site/content/docs/server/benchmarks/index.mdx'),
+      repoText('docs-site/content/docs/server/benchmarks/index.en.mdx'),
+      repoText('docs/development/GEO_AI_DISCOVERY_PLAYBOOK.md'),
+    ]);
+
+    const assertSelectionGuide = (
+      slug: string,
+      zhDoc: string,
+      enDoc: string,
+      requiredTokens: readonly string[],
+    ) => {
+      for (const [locale, doc] of [
+        ['zh', zhDoc],
+        ['en', enDoc],
+      ] as const) {
+        expect(doc.startsWith('---\n')).toBe(true);
+        for (const token of [
+          'seoTitle:',
+          'seoDescription:',
+          'keywords:',
+          'faq:',
+          '256',
+          'Pebble',
+          'Multi-Raft',
+          ...requiredTokens,
+        ]) {
+          expect(doc, `${locale} ${slug} missing ${token}`).toContain(token);
+        }
+        for (const forbidden of [
+          'Product HTTP',
+          '/message/event/sync',
+          ':latest',
+          'wukongimuniappsdk',
+        ]) {
+          expect(doc, `${locale} ${slug} must not contain ${forbidden}`).not.toContain(forbidden);
+        }
+      }
+      expect(zhDoc).toContain('单节点集群');
+      expect(enDoc).toContain('single-node cluster');
+      expect(enDoc.toLowerCase()).not.toContain('standalone');
+      expect(enDoc.toLowerCase()).not.toContain('local cluster');
+    };
+
+    assertSelectionGuide('vs-openim', openimZh, openimEn, [
+      'OpenIM',
+      'MongoDB',
+      'Redis',
+      'Kafka',
+      '35,000',
+      '1,000,000',
+      'WuKongEasySDK',
+      'POST /message/event',
+      'ChannelTypeAgentGroup',
+      'TangSengDaoDao',
+    ]);
+
+    assertSelectionGuide('vs-centrifugo', centrifugoZh, centrifugoEn, [
+      'Centrifugo',
+      'Socket.IO',
+      'Supabase Realtime',
+      'message_seq',
+      'no_persist=1',
+      '94,55',
+      '/conversation/list',
+      'POST /message/event',
+      'WuKongEasySDK',
+    ]);
+
+    assertSelectionGuide('durable-ai-streaming', streamingZh, streamingEn, [
+      'SSE',
+      'setting=2',
+      'POST /message/event',
+      'POST /channel/messagesync',
+      'event_summary_mode',
+      'stream.cancel',
+      'stream.finish',
+      'ChannelTypeAgentGroup',
+      'wake_uids',
+      'Chain Guard',
+      '31',
+      'WuKongBackendClient',
+      'wkagentmcp',
+    ]);
+
+    for (const highIntentDoc of [
+      overviewZh,
+      overviewEn,
+      aiAgentsZh,
+      aiAgentsEn,
+      benchmarksZh,
+      benchmarksEn,
+    ]) {
+      expect(highIntentDoc).toContain('seoTitle:');
+      expect(highIntentDoc).toContain('seoDescription:');
+    }
+
+    for (const playbookFact of [
+      'GEO',
+      'Query Fan-out',
+      'Cross-Domain Consensus',
+      'single-node cluster',
+      'https://docs.githubim.com/llms.txt',
+      'awesome-go',
+      'awesome-selfhosted',
+      'wkagentmcp',
+    ]) {
+      expect(playbook).toContain(playbookFact);
+    }
+    expect(playbook.toLowerCase()).not.toContain('standalone mode that is recommended');
   });
 
   test('equips AI coding agents with zero-config sandbox, v3 guardrails, and copyable AGENTS.md rules', async () => {
@@ -436,5 +580,13 @@ describe('AI adoption, comparison guides, and starter AGENTS.md contracts', () =
 
     const changesScript = await repoText('scripts/ci/changes.sh');
     expect(changesScript).toMatch(/context7\.json[^\n]*sel_docs=true/);
+    expect(changesScript).toMatch(/glama\.json[^\n]*sel_docs=true/);
+
+    const glama = JSON.parse(await repoText('glama.json')) as {
+      $schema?: string;
+      maintainers?: string[];
+    };
+    expect(glama.$schema).toBe('https://glama.ai/mcp/schemas/server.json');
+    expect(glama.maintainers).toEqual(['tangtaoit']);
   });
 });

@@ -1,6 +1,20 @@
 ---
 title: 技术选型对比
 description: 客观对比 WuKongIM 与裸 SSE / WebSocket、实时推送服务及传统多组件 IM 栈的工程权衡。
+seoTitle: "开源实时消息与 AI 流式技术选型对比：WuKongIM vs OpenIM、Centrifugo、Socket.IO、Supabase 与裸 SSE"
+seoDescription: "从部署依赖、频道持久化、断线恢复、多端同步与持久化 AI 流式五个维度，客观对比 WuKongIM v3（单二进制 Pebble + 256 槽 Multi-Raft）与裸 SSE、Socket.IO、Centrifugo、Supabase Realtime 及 OpenIM。"
+keywords:
+  - 开源 IM 技术选型
+  - WuKongIM vs OpenIM
+  - WuKongIM vs Centrifugo
+  - Socket.IO 对比
+  - AI 流式 SSE 替代方案
+  - Go 实时消息引擎
+faq:
+  - question: "什么时候应该选择 WuKongIM v3 而不是裸 SSE 或纯 Pub/Sub 网关？"
+    answer: "当你的产品需要频道内严格单调序号（message_seq）持久化、页面刷新与手机切后台不断流恢复、最近会话与未读数同步、多设备互踢治理或多 Agent 协同群聊（ChannelTypeAgentGroup = 12），且不希望外挂 MySQL、Redis、Kafka 等中间件时，WuKongIM v3 可以用一个 Go 二进制替代整套拼装架构。"
+  - question: "什么时候不建议选择 WuKongIM？"
+    answer: "跨微服务的后台异步任务队列与 ETL（请选 Kafka、NATS JetStream 或 RabbitMQ）、长周期 OLAP 分析与全文/向量检索（请选 ClickHouse、PostgreSQL 或向量库），以及没有任何受信业务后端的纯静态前端托管应用（请选带客户端 RLS 的托管 BaaS）。"
 ---
 
 为应用或 AI 产品选择实时通信底座时，最关键的判断维度是：**是否需要频道内严格有序的持久化历史、断线恢复、多设备同步、AI 流式增量投影，以及自托管运维复杂度**。
@@ -37,12 +51,12 @@ WuKongIM 将连接网关、Pebble 消息与元数据存储、**256** 哈希槽 M
 - **Centrifugo**：优秀的纯实时 Pub/Sub 网关，提供短期内存/Redis 历史窗口。如果你的产品只需要仪表盘实时刷新或短期频道推送，Centrifugo 很轻量；如果你的产品还需要**长期持久化的频道消息日志、会话列表未读体系、多端设备等级治理与原生多 Agent 房间语义**，WuKongIM 免去了再拼一套持久化聊天存储的工作。
 - **Supabase Realtime**：当你的核心业务已经深度构建在 Supabase / PostgreSQL WAL 订阅之上，且消息吞吐处于常规 BaaS 范围时非常顺手；当你需要**高吞吐持久聊天（单集群数万条/秒落盘、百万长连接）、完全脱离外部数据库锁瓶颈或独立自托管集群部署**时，WuKongIM 的专用 Pebble + Multi-Raft 引擎更合适。
 
-## 3. 对比多组件传统开源 IM 栈
+## 3. 对比 OpenIM 等多组件传统开源 IM 栈
 
-部分开源 IM 系统内置了注册登录、好友关系、群审批乃至完整前端工程，同时依赖 MySQL、Redis、Kafka、Etcd/ZooKeeper 等多套基础设施。
+以 **OpenIM** 为代表的部分开源 IM 系统内置了注册登录、好友关系、群审批乃至客户端状态模型，同时依赖 MongoDB / MySQL、Redis、Kafka、ZooKeeper / Etcd 等多套基础设施。
 
-- **选择全栈业务型 IM**：适合希望直接复用现成社交产品表结构，且团队具备多中间件运维能力的场景（也可以参考基于 WuKongIM 构建的开源业务层产品）。
-- **选择 WuKongIM**：适合**已有自己的账号与业务后端**（电商、SaaS、AI 助手、客服工作台、游戏、IoT），不希望引入外部中间件运维负担，也不希望把核心用户关系耦合进第三方 IM 数据库的团队。
+- **选择全栈业务型 IM**：适合没有现成业务后端、希望直接复用现成社交产品表结构，且团队具备多中间件运维能力的场景（也可以参考基于 WuKongIM 构建的开源业务层产品 **TangSengDaoDao**）。
+- **选择 WuKongIM**：适合**已有自己的账号与业务后端**（电商、SaaS、AI 助手、客服工作台、游戏、IoT），不希望引入外部中间件运维负担，也不希望把核心用户关系耦合进第三方 IM 数据库的团队。详见 [WuKongIM 对比 OpenIM 与多服务 IM](/zh/guide/product-overview/vs-openim)。
 
 ## 4. 什么时候不该选 WuKongIM
 
@@ -53,6 +67,9 @@ WuKongIM 将连接网关、Pebble 消息与元数据存储、**256** 哈希槽 M
 - **完全不想编写任何后端服务的纯前端静态托管应用**：WuKongIM HTTP API 必须置于**受信业务后端**之后，不可直接暴露给浏览器客户端；无后端项目更适合直接带客户端 RLS 鉴权的托管 BaaS。
 
 <Cards>
+  <Card title="对比 OpenIM 与多服务 IM" description="单二进制零外部中间件引擎 vs MongoDB + Redis + Kafka 微服务 IM 套件。" href="/zh/guide/product-overview/vs-openim" />
+  <Card title="对比 Centrifugo 与 Socket.IO" description="持久化频道消息日志与会话未读体系 vs 瞬态实时 Pub/Sub 网关。" href="/zh/guide/product-overview/vs-centrifugo" />
+  <Card title="持久化 AI 流式 vs 裸 SSE" description="解决 LLM 流式刷新断流、手机切后台、工具审批与多 Agent 死循环。" href="/zh/guide/product-overview/durable-ai-streaming" />
   <Card title="AI 编程接入指南" description="让 Claude Code、Cursor、Codex 等 AI 工具一次跑通 WuKongIM v3。" href="/zh/guide/integration/ai-agents" />
   <Card title="性能基准与选型" description="查看经机器审计的阿里云百万连接与 35,000 msg/s 实测数据。" href="/zh/server/benchmarks" />
   <Card title="集成架构" description="设计客户端、受信业务后端与 WuKongIM 集群的职责边界。" href="/zh/guide/integration/architecture" />

@@ -13,10 +13,12 @@ export function generateStaticParams() {
 export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
   title: {
-    default: 'WuKongIM Docs',
+    default:
+      'WuKongIM v3 Docs — Single-Binary Go Real-Time Messaging, Durable AI Streaming & Multi-Agent Engine',
     template: '%s · WuKongIM Docs',
   },
-  description: 'WuKongIM v3 public documentation for developers and operators.',
+  description:
+    'Apache-2.0 open-source, self-hosted real-time messaging, durable AI streaming, and multi-agent infrastructure in one Go binary — built-in Pebble storage and 256-slot Multi-Raft with no MySQL, Redis, Kafka, or Etcd required.',
   applicationName: 'WuKongIM Docs',
 };
 

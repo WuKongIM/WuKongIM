@@ -1,0 +1,59 @@
+---
+title: WuKongIM vs Centrifugo, Socket.IO & Supabase
+description: Decide when an ephemeral pub/sub gateway is enough and when WuKongIM's built-in durable channel logs, conversation state, and AI streaming save months of glue code.
+seoTitle: "WuKongIM vs Centrifugo, Socket.IO & Supabase Realtime: Durable Real-Time Messaging vs Ephemeral Pub/Sub"
+seoDescription: "Compare WuKongIM v3 (single Go binary with Pebble monotonic message_seq persistence, 94.5k msg/s no_persist=1 signaling, conversation unread sync, and durable AI streaming) against Centrifugo, Socket.IO, and Supabase Realtime."
+keywords:
+  - WuKongIM vs Centrifugo
+  - Centrifugo alternative
+  - Socket.IO alternative with persistence
+  - Supabase Realtime alternative
+  - Go WebSocket messaging server
+  - durable real-time messaging
+faq:
+  - question: "How does WuKongIM differ from Centrifugo?"
+    answer: "Centrifugo is an ephemeral real-time pub/sub gateway with optional short-term recovery windows (typically backed by Redis), leaving long-term chat storage, conversation unread lists, and multi-device session kick to your own database. WuKongIM v3 combines high-speed transient signaling (no_persist=1 at 94,557.9 msg/s) with built-in Pebble + 256-slot Multi-Raft durable channel logs, conversation unread tracking, and durable AI streaming in one Go binary."
+  - question: "Can WuKongIM handle high-frequency ephemeral events like live cursors or WebRTC ringing without disk writes?"
+    answer: "Yes. Set no_persist=1 for transient cursors, typing indicators, live barrage, or call ringing (audited at 94,557.9 msg/s with zero disk persistence) while sending durable chat messages and AI streams over ordered message_seq channels on the exact same cluster and client connection."
+  - question: "When should I choose Socket.IO, Centrifugo, or Supabase Realtime instead of WuKongIM?"
+    answer: "Choose Socket.IO for quick in-process Node.js room prototypes, Centrifugo for stateless dashboard live updates where no durable conversation history is needed, and Supabase Realtime for serverless frontend-only apps authenticating directly against Supabase PostgreSQL RLS (since the WuKongIM HTTP API always requires a trusted backend)."
+---
+
+Engineering teams adding real-time features often start by evaluating **Socket.IO**, **Centrifugo**, or **Supabase Realtime**. All three excel at pushing live events to currently connected sockets. However, as soon as your product needs **gapless offline history catch-up, conversation lists with unread counters, multi-device session governance, 100k-member group backpressure, or durable AI streaming**, a pure pub/sub pipe forces you to build and maintain a second persistence and sync engine on top of your primary database.
+
+**WuKongIM v3** bridges the gap between lightweight pub/sub gateways and heavy multi-service IM stacks: **it deploys as a single zero-dependency Go binary like Centrifugo, while embedding durable Pebble channel logs and 256-hash-slot Multi-Raft replication**.
+
+## Side-by-Side Capability Matrix
+
+| Capability | Socket.IO | Centrifugo | Supabase Realtime | WuKongIM v3 |
+| --- | --- | --- | --- | --- |
+| Primary design center | In-process Node.js bidirectional room library | Dedicated real-time pub/sub gateway (Go) | BaaS real-time layer tied to Supabase Postgres | **Converged durable messaging, transient signaling & AI streaming engine (Go)** |
+| Multi-node clustering dependencies | Requires external Redis / NATS adapter | Multi-node broker & cache recovery typically use Redis | Tied to the Supabase PostgreSQL stack | **Zero external middleware** (**256**-slot Multi-Raft; 1 node = **single-node cluster**) |
+| Durable channel history & strict sequence | None built in; DIY SQL tables & cursors | Short-term cache window only; long-term history is DIY | Stored in Postgres tables (subject to DB lock/WAL limits) | Built-in monotonic `message_seq` Pebble log (**`35,000.0 msg/s`** 3-replica Raft) |
+| Ephemeral zero-disk signaling | Supported | Supported | Supported (`Broadcast`) | Native `no_persist=1` (**`94,557.9 msg/s`** audited transient throughput) |
+| Conversation list & unread counters | None built in | None built in | Custom SQL views/triggers required | Built-in conversation projections (`POST /conversation/list`, unread state) |
+| Multi-device sync & Master/Slave kick | Custom socket registry required | Application-managed | No native device-level kick hierarchy | Native Phone + PC + multi-tab Web sync & per-device Master/Slave kick |
+| Durable AI streaming & Multi-Agent rooms | Raw event pipe; no snapshot recovery or loop guard | Raw pub/sub; chunk anchoring & dedup are DIY | No native stream anchors or selective agent wakeup | Native `setting=2` + `POST /message/event` + `ChannelTypeAgentGroup` (`12`) |
+
+## 1. The Hidden Cost of "Pub/Sub Gateway + DIY Chat Tables"
+
+Stitching a transient pub/sub server onto PostgreSQL or MySQL looks simple on day one, but introduces three classic distributed-systems bugs in production:
+
+1. **The subscribe-vs-fetch race window**: Between fetching `GET /messages` from SQL and opening a WebSocket subscription, in-flight messages are either missed or duplicated. WuKongIM assigns a strictly monotonic per-channel `message_seq` inside Raft so reconnecting clients catch up deterministically via `POST /channel/messagesync`.
+2. **Primary database write amplification during AI streaming**: Writing or updating 30–50 LLM token chunks per second per active user directly into transactional SQL tables creates severe row-lock and WAL contention. WuKongIM absorbs stream deltas in Pebble (`POST /message/event`) and serves hydrated snapshots on reconnect (`event_summary_mode: "full"`).
+3. **One connection for both ephemeral and durable traffic**: Features like collaborative whiteboards or VoIP signaling need *both* zero-disk live cursors/ringing (`no_persist=1`) and durable vector/call-card history (`message_seq`). [**WuKongEasySDK**](/en/sdk/easy) multiplexes both over one authenticated WebSocket/TCP connection.
+
+## 2. Honest Selection Guide: Which One Fits Your Stack?
+
+- **Choose Socket.IO** when you run a single-process or small Node.js app that only needs transient room events without persistent chat logs or multi-device unread state.
+- **Choose Centrifugo** when you only need **ephemeral pub/sub fanout or short-window live UI notifications** (live scores, tickers, dashboard toast events) and have zero need for durable chat history, conversation lists, or resumable AI streams.
+- **Choose Supabase Realtime** when your entire app is **serverless / frontend-only** on Supabase PostgreSQL with client-side Row-Level Security. *(WuKongIM HTTP API routes intentionally stay behind a **trusted backend** and must never be called directly from untrusted browsers.)*
+- **Choose WuKongIM v3** when:
+  - Your product needs **durable per-channel history, gapless offline sync, optimistic-lock message edits, conversation unread counts, or 100k-member groups**;
+  - You are shipping **production AI chat, human-agent support handoff, or multi-agent rooms** and want one self-hosted binary instead of operating Redis + a pub/sub server + custom SQL sync workers.
+
+<Cards>
+  <Card title="vs OpenIM & Multi-Service IM" description="Compare WuKongIM's single-binary footprint against MongoDB + Redis + Kafka microservice IM suites." href="/en/guide/product-overview/vs-openim" />
+  <Card title="Durable AI Streaming vs Raw SSE" description="Why stateful AI apps outgrow raw HTTP SSE on refresh recovery, multi-device sync, and multi-agent rooms." href="/en/guide/product-overview/durable-ai-streaming" />
+  <Card title="Full Capabilities with WuKongEasySDK" description="Pair the thin client SDK with your trusted backend for history, conversations, unread counts, and push." href="/en/sdk/easy/full-capabilities" />
+</Cards>

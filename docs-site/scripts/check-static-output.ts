@@ -232,6 +232,12 @@ export async function checkStaticOutput() {
       throw new Error(`${locale} home is missing the primary EasySDK Web entry`);
     }
     if (
+      !home.includes('type="application/ld+json"') ||
+      !home.includes('"@type":"SoftwareApplication"')
+    ) {
+      throw new Error(`${locale} home is missing SoftwareApplication JSON-LD`);
+    }
+    if (
       home.includes('phase-one') ||
       home.includes('Navigation ready · detailed content planned') ||
       home.includes('菜单骨架已就绪，正文规划中')
@@ -829,9 +835,33 @@ export async function checkStaticOutput() {
     const comparisonMarkdown = await text(
       `llms.mdx/${locale}/guide/product-overview/comparison/content.md`,
     );
-    for (const fact of ['SSE', 'Socket.IO', 'Centrifugo', 'Supabase Realtime', '256']) {
+    for (const fact of ['SSE', 'Socket.IO', 'Centrifugo', 'Supabase Realtime', 'OpenIM', '256']) {
       if (!comparisonMarkdown.includes(fact)) {
         throw new Error(`${locale} comparison Markdown is missing fact: ${fact}`);
+      }
+    }
+
+    for (const [selectionSlug, facts] of Object.entries({
+      'vs-openim': ['OpenIM', 'MongoDB', 'Pebble', 'Multi-Raft', '35,000'],
+      'vs-centrifugo': ['Centrifugo', 'Socket.IO', 'message_seq', 'no_persist=1'],
+      'durable-ai-streaming': ['SSE', 'setting=2', 'POST /message/event', 'ChannelTypeAgentGroup'],
+    })) {
+      const selectionMarkdown = await text(
+        `llms.mdx/${locale}/guide/product-overview/${selectionSlug}/content.md`,
+      );
+      const selectionHtml = await text(
+        `${locale}/guide/product-overview/${selectionSlug}/index.html`,
+      );
+      for (const fact of facts) {
+        if (!selectionMarkdown.includes(fact)) {
+          throw new Error(`${locale} ${selectionSlug} Markdown is missing fact: ${fact}`);
+        }
+      }
+      if (
+        !selectionHtml.includes('"@type":"TechArticle"') ||
+        !selectionHtml.includes('"@type":"FAQPage"')
+      ) {
+        throw new Error(`${locale} ${selectionSlug} HTML is missing TechArticle/FAQPage JSON-LD`);
       }
     }
 

@@ -1,0 +1,70 @@
+---
+title: 对比 OpenIM 与多服务开源 IM
+description: 从架构依赖、服务器账单、账号解耦与 AI 原生流式能力对比 WuKongIM v3 与 OpenIM 等微服务 IM 栈。
+seoTitle: "WuKongIM 对比 OpenIM：单二进制零依赖 Go 引擎 vs 多微服务（MongoDB + Redis + Kafka）开源 IM 选型"
+seoDescription: "客观对比 WuKongIM v3（内置 Pebble + 256 哈希槽 Multi-Raft 单二进制）与 OpenIM（多微服务 + MongoDB + Redis + Kafka）：部署运维成本、百万连接实测、业务账号解耦及持久化 AI 流式能力。"
+keywords:
+  - WuKongIM vs OpenIM
+  - OpenIM 替代方案
+  - 开源 IM 选型
+  - 单二进制 Go IM
+  - 自托管即时通讯
+  - 持久化 AI 流式
+faq:
+  - question: "WuKongIM 和 OpenIM 最大的架构区别是什么？"
+    answer: "WuKongIM v3 是纯粹的实时通信与持久化消息底座，将网关、Pebble 存储与 256 哈希槽 Multi-Raft 复制收敛进单个 Go 二进制，无需部署 MongoDB、MySQL、Redis、Kafka 或 Etcd，也不接管你的业务用户表；OpenIM 则是包含用户资料、好友关系与多套外部存储/消息队列的微服务业务型 IM 套件。"
+  - question: "如果团队想要开箱即用的完整聊天服务端和各端 UI，还能用 WuKongIM 吗？"
+    answer: "可以。若你已有自己的业务后端，直接用主推的轻量 WuKongEasySDK + 受信后端调用 WuKongIM HTTP API 最干净；若你需要现成的企业聊天/社交完整服务端与多端成品 UI，可直接使用基于 WuKongIM 构建的开源项目唐僧叨叨（TangSengDaoDao）。"
+  - question: "单二进制的 WuKongIM 能承受百万连接和高吞吐群聊吗？"
+    answer: "可以。在经机器审计的阿里云 v3.4.5 实测中，3 节点 WuKongIM 集群承载了 1,000,000 TCP 与 300,000 WebSocket 零报错并发长连接，三副本 Raft 落盘稳态吞吐达 35,000.0 msg/s（RECV P99 11.0 ms），同日活规模较传统多中间件栈节省 55% 以上服务器成本。"
+---
+
+技术团队在评估开源自托管 IM 时，最常把 **WuKongIM v3** 与 **OpenIM**（以及其他基于微服务 + 多外部中间件的开源 IM 系统）放在一起对比。两者的核心分水岭在于：**你需要的是「零外部中间件、与现有业务账号彻底解耦的实时通信与 AI 流式内核」，还是「自带账号好友表、依赖多套基础设施的全栈社交微服务套件」**。
+
+## 核心架构与运维账单对比
+
+| 评估维度 | OpenIM 及传统多服务开源 IM | WuKongIM v3 |
+| --- | --- | --- |
+| 运行时拓扑与组件数 | 8+ 个 RPC / API / 网关微服务进程 | **单个 Go 二进制进程**（单机即 **256** 哈希槽**单节点集群**，多机同构扩展） |
+| 必选外部基础设施 | MongoDB（或 MySQL）+ Redis + Kafka + ZooKeeper / Etcd | **零外部数据库、缓存或消息队列**（内置 Pebble 存储 + **256** 槽 Multi-Raft） |
+| 本机开发与 AI 沙盒验证 | 需拉起完整 Docker Compose 栈，容器内存占用高，沙盒易超时 | `wukongim dev` 一条命令秒级启动隔离**单节点集群**，`GET /readyz` 探针确认 |
+| 账号、好友与权限模型 | 内置用户注册、好友关系链与群资料表，需与现有业务库做双向同步 | **100% 留给你的业务后端**：不侵入现有用户表，无双写一致性包袱 |
+| 客户端 SDK 默认接入负担 | 客户端通常强制绑定厚状态 SDK 与固定会话模型 | 主推轻量 [**WuKongEasySDK**](/zh/sdk/easy)（共享 100% 服务端能力，薄连接层 + 受信后端 HTTP API）；亦可选托管本地库的 WuKongIMSDK |
+| 持久化 AI 流式与多 Agent 群聊 | 面向传统人工聊天设计，流式输出、中途打断与防死循环需业务侧外挂 | 内建流式锚点（`setting=2` + `POST /message/event`）、断线快照恢复及 `ChannelTypeAgentGroup`（`12`）选择性唤醒 |
+| 50 万日活典型服务器开销 | 应用微服务群 + 独立 Mongo/MySQL + Redis + Kafka 集群 | 3 台节点即可组成高可用生产集群，综合基础设施成本节省 **55%+** |
+
+## 1. 为什么「零外部中间件」直接决定中小团队与私有化交付成败？
+
+自托管 IM 上线后的真实痛点往往不在写代码阶段，而在半年后的运维与私有化交付：
+
+- **多组件栈的故障爆炸半径**：当一套 IM 同时依赖 MongoDB、Redis、Kafka 和服务注册中心时，任意一个中间件出现连接池耗尽、消费积压、主从切换或磁盘抖动，都会演变为跨组件排查事故；向政企或海外客户做私有化部署时，交付与巡检成本更是成倍放大。
+- **WuKongIM v3 的单二进制收敛**：连接网关（多核 `gnet`）、频道顺序日志（Pebble）、**256** 哈希槽复制与自动故障转移（Multi-Raft）、Web Manager 运维台与 Prometheus 指标全部内聚在同一个 `wukongim` 二进制内。在经机器审计的阿里云 `v3.4.5` 实测中，3 节点集群稳定承载 **`1,000,000` TCP + `300,000` WebSocket 并发长连接**、**`35,000.0 msg/s` 三副本强一致落盘吞吐**（`RECV P99 11.0 ms`），`kill -9` 杀主 **4.6 秒**自动恢复且 **0 已提交消息丢失**（详见[性能基准与服务器选型](/zh/server/benchmarks)）。
+
+## 2. 已有业务系统的「账号双写陷阱」
+
+如果你的产品是 **SaaS、AI 助手/Agent 平台、电商客服、游戏、企业协同或 IoT 平台**，你已经拥有成熟的用户中心、组织架构与权限系统：
+
+- 引入自带用户/好友/群组业务表的 IM 系统，意味着每次用户改名、组织架构变动、权限封禁都要在「你的业务数据库」和「IM 数据库」之间做双向同步与最终一致性对账。
+- **WuKongIM 坚持「通信归通信，业务归业务」**：所有身份鉴权、好友/群关系与发送权限由你的**受信后端**掌控，受信后端仅通过内网调用 **WuKongIM HTTP API** 签发连接 Token（`POST /user/token`）与管理频道订阅；如果你恰恰需要一套开箱即用的完整企业聊天业务层与全平台 UI，也可以直接采用基于 WuKongIM 构建的开源产品 **TangSengDaoDao（唐僧叨叨）**。
+
+## 3. AI 原生时代的差异：从「人聊」到「人 + 多 Agent 协同」
+
+传统开源 IM 的协议层假设每条消息都是一次性写完的静态文本或富媒体；而在 AI 产品中，回复是持续数十秒的增量 Token 流，且伴随着工具调用审批与多 Agent 接力：
+
+- **断线不丢字的持久化流**：受信后端先提交 `setting=2` 基础消息锚点，再通过 `POST /message/event` 持续追加增量；用户刷新网页或手机切后台重连后，调用 `POST /channel/messagesync`（`event_summary_mode: "full"`）即可原地恢复最新流快照。
+- **原生多 Agent 协同房间（`ChannelTypeAgentGroup` = `12`）**：支持 `wake_uids` 选择性唤醒（避免全群 Agent 同时被触发导致 Token 风暴）、派生子线程（`t1/12/...`）、内核级防死循环护栏 **Chain Guard**（`reason_code = 31`）以及直接挂载外部 MCP 工具链的 [`wkagentmcp`](/zh/server/tools/wkagentmcp)。
+
+## 4. 选型决策建议：什么时候选 OpenIM，什么时候选 WuKongIM？
+
+- **优先选择 OpenIM（或基于 WuKongIM 的业务层项目 TangSengDaoDao）**：当你要从零启动一个纯独立社交/企业聊天 App，目前**没有任何现成业务后端**，希望直接复用现成的好友申请、通讯录表结构，且运维团队熟悉 MongoDB + Redis + Kafka 多组件集群。
+- **优先选择 WuKongIM v3**：
+  1. 你**已有业务后端**（Web / App / AI 产品 / 客服 / 游戏 / IoT），希望在不改造现有账号体系的前提下接入高可靠实时消息；
+  2. 你正在构建 **AI Agent 流式对话、人机协同审批或多 Agent 群聊**，需要刷新不断流与多端实时同步；
+  3. 你追求**极简运维、高密度单机性能或低成本私有化交付**，不想为聊天功能额外维护四五套外部中间件。
+
+<Cards>
+  <Card title="对比 Centrifugo 与 Socket.IO" description="判断何时需要内置持久化频道日志与会话体系，而非纯瞬态 Pub/Sub。" href="/zh/guide/product-overview/vs-centrifugo" />
+  <Card title="持久化 AI 流式 vs 裸 SSE" description="了解刷新不断流、多端同步与多 Agent 防死循环的生产架构。" href="/zh/guide/product-overview/durable-ai-streaming" />
+  <Card title="性能基准与服务器选型" description="查看百万长连接与 35,000 msg/s 三副本落盘的阿里云审计实测。" href="/zh/server/benchmarks" />
+  <Card title="WuKongEasySDK 快速接入" description="使用默认推荐的轻量 SDK 搭配受信后端跑通完整消息能力。" href="/zh/sdk/easy" />
+</Cards>

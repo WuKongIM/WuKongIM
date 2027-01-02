@@ -1,0 +1,80 @@
+---
+title: 持久化 AI 流式架构 vs 裸 HTTP SSE
+description: 解决大模型流式输出在页面刷新、手机切后台、多端同时观看、人工工具审批与多 Agent 群聊死循环下的生产难题。
+seoTitle: "超越裸 HTTP SSE 的持久化 AI 流式架构：刷新不断流、多端同步、工具审批与多 Agent 防死循环"
+seoDescription: "为什么生产级 AI Agent 应用会遇到裸 HTTP SSE 断线丢流瓶颈？详解基于 WuKongIM v3（setting=2 流锚点、POST /message/event、断线快照恢复与 ChannelTypeAgentGroup 12）的零外部依赖架构。"
+keywords:
+  - AI 流式断线恢复
+  - LLM SSE 刷新不断流
+  - 持久化 AI 流式
+  - SSE vs WebSocket AI 对话
+  - 多 Agent 群聊架构
+  - Human-in-the-loop 工具审批
+faq:
+  - question: "为什么裸 HTTP SSE 在生产级 AI 对话与 Agent 应用中容易遇到瓶颈？"
+    answer: "裸 HTTP SSE 是绑定在单次 HTTP 请求上的单向瞬态字节流：一旦用户刷新浏览器、手机锁屏切后台或切换网络，正在生成的流就会中断且无法自动续接；同时单向连接无法原生支持多设备同步观看、中途停止生成、工具调用人工审批卡片原地更新，也无法防止多 Agent 群聊广播死循环。"
+  - question: "WuKongIM v3 如何在不引入 Redis 的情况下实现 AI 流式刷新不断流？"
+    answer: "受信后端先通过 POST /message/send 提交带 setting=2 的持久化锚点消息，再通过 POST /message/event 追加 stream.open、stream.delta 与携带完整快照的 stream.finish（可直接使用零依赖桥接器 WuKongBackendClient.pipeTextStream）。客户端实时接收 CustomEvent；刷新或重连后调用 POST /channel/messagesync（event_summary_mode: full）即可一次恢复最新流状态。"
+  - question: "多 Agent 群聊如何防止所有 Agent 同时抢答造成 Token 风暴和无限死循环？"
+    answer: "WuKongIM v3 提供专用的 ChannelTypeAgentGroup（12）频道：通过 wake_uids 实现选择性唤醒（仅被点名的 Agent 收到唤醒推送，减少 98% 冗余扇出），通过 t1/12/... 派生子线程隔离并行子任务，并由内核级 Chain Guard（达到轮次上限返回 reason_code = 31）在协议层阻断无限互回循环。"
+---
+
+做单轮无状态 AI 问答原型时，标准 HTTP `SSE`（Server-Sent Events）几乎零成本。但只要你的 AI 产品进入生产阶段——需要支持**长耗时深度推理/工具调用、用户刷新网页或手机切后台后继续看、手机与电脑多端同步、人工点击确认卡片（Human-in-the-loop）以及多 Agent 同群协作**——裸 `SSE` 就会迫使你在后端临时拼凑 Redis 流缓冲表、轮询补偿接口和复杂的分布式状态机。
+
+**WuKongIM v3** 把这套「持久化 AI 流式 + 人机协同 + 多 Agent 房间治理」做成了**单二进制零外部中间件**（内置 Pebble 存储与 **256** 哈希槽 Multi-Raft，单机即**单节点集群**）的原生原语。
+
+<SseVsWuKongComparison locale="zh" />
+
+## 1. 生产级 AI 应用必然撞上的 4 个裸 `SSE` 瓶颈
+
+| 真实生产场景 | 裸 HTTP `SSE` 的结构性缺陷 | WuKongIM v3 原生机制 |
+| --- | --- | --- |
+| **生成中途刷新页面 / 手机切后台断网** | 流生命周期与单条 HTTP 连接死绑，断开即丢失后续增量；自研需外挂 Redis Stream + 断点重放 API | `setting=2` 基础消息先落盘定序，增量走 `POST /message/event`；重连后通过 `POST /channel/messagesync`（`event_summary_mode: "full"`）一次拉回最新快照与终态 |
+| **电脑发提问，拿起手机实时接着看** | 单次请求只回写发起端那一个浏览器标签页，跨设备不可见 | 同一 UID 下的 Web、iOS、Android、桌面端通过 [**WuKongEasySDK**](/zh/sdk/easy) 自动同步接收 `Message` 与实时 `CustomEvent` |
+| **工具调用人工审批（HITL）与中途打断** | `SSE` 仅服务端向客户端单向推流；停止生成、审批点击与卡片状态变更需另建 REST 接口并手动广播 | 双向通道同时承载流式分片、`stream.cancel` 中断收尾与带 `409` 乐观锁保护的 `POST /message/update` 原地审批卡片状态演进 |
+| **多 Agent 群聊协作（Swarm）** | 群内广播每条消息都会唤醒全部 Agent，极易引发指数级 Token 消耗与 A↔B 无限互回死循环 | `ChannelTypeAgentGroup`（`12`）原生支持 `wake_uids` 选择性唤醒（实测削减 **98.0%** 冗余扇出）、派生 Thread（`t1/12/<root_message_id>/<base64url(parent_id)>`）与内核 **Chain Guard**（`reason_code = 31`） |
+
+## 2. 端到端数据流：一行桥接代码打通任意大模型 SDK
+
+无需改造你现有的 Vercel AI SDK、LangGraph、OpenAI Agents SDK 或自研推理管线——只需在**受信业务后端**用官方零依赖桥接器 `WuKongBackendClient`（TypeScript `pipeTextStream` / Python `pipe_text_stream_async`）包裹模型输出的文本流：
+
+```mermaid
+sequenceDiagram
+  participant UI as "客户端 (WuKongEasySDK)"
+  participant BFF as "受信业务后端 (WuKongBackendClient)"
+  participant WK as "WuKongIM 集群 (256 哈希槽)"
+  participant LLM as "LLM / Agent 运行时"
+
+  UI->>BFF: "1. 发送用户提问 / 触发 Agent"
+  BFF->>WK: "2. POST /message/send (setting=2 流式锚点落盘)"
+  BFF->>LLM: "3. 启动流式推理"
+  loop "40ms 微批流式增量"
+    LLM-->>BFF: "token chunk"
+    BFF->>WK: "POST /message/event (stream.open / stream.delta)"
+    WK-->>UI: "实时推送 CustomEvent (所有在线设备)"
+  end
+  Note over UI,WK: "若中途刷新或手机切回前台："
+  UI->>BFF: "请求历史补偿"
+  BFF->>WK: "POST /channel/messagesync (event_summary_mode: full)"
+  WK-->>UI: "返回已聚合快照 + 衔接后续实时分片"
+  LLM-->>BFF: "推理完成 / AbortSignal 取消"
+  BFF->>WK: "4. POST /message/event (stream.cancel? -> stream.finish + snapshot)"
+```
+
+- **出现参数或编码错误时自动自愈**：如果 AI 编程工具或后端误传了未做 Base64 编码的 `payload` 或非法字段，WuKongIM 会在 HTTP `400` 响应头返回 `X-WK-Error-Hint`，直接告诉调用方精确修复方式。
+- **外部 MCP Agent 零网关代码接入**：独立的 [`wkagentmcp`](/zh/server/tools/wkagentmcp) 二进制提供标准 stdio 与 Streamable HTTP MCP 工具集，让 Claude Code、Cursor 或自定义 Agent 直接加入 `ChannelTypeAgentGroup`（`12`）协同处理任务。
+
+## 3. 什么时候继续用裸 `SSE`，什么时候上 WuKongIM？
+
+- **继续使用裸 HTTP `SSE`**：你的场景是单页无状态的文本生成工具（如一次性翻译、文案改写小工具），不需要保存历史会话列表，刷新丢掉重来即可，也没有多端同步或多 Agent 协同需求。
+- **直接采用 WuKongIM v3**：
+  1. 你在构建 **ChatGPT / Claude 风格的持久化对话应用、企业 AI Copilot 或智能客服工作台**（AI 首轮接待 + 无缝转人工坐席）；
+  2. 你的 Agent 任务耗时超过数秒（Deep Research、代码生成、异步浏览器/工具执行），**绝不允许用户切个屏幕或刷个网页就丢失进度**；
+  3. 你希望在本机开发（`wukongim dev`）和生产环境使用同一套**零外部数据库/缓存依赖**的轻量基础设施。
+
+<Cards>
+  <Card title="Vercel AI SDK 持久化流教程" description="Next.js App Router + pipeTextStream 实现刷新不断流与中途停止。" href="/zh/guide/tutorials/vercel-ai-sdk" />
+  <Card title="FastAPI + LangGraph 流式教程" description="Python 异步图节点流式输出、中断取消与重连快照恢复。" href="/zh/guide/tutorials/fastapi-langgraph" />
+  <Card title="多 Agent 群聊与 wkagentmcp" description="实战 ChannelTypeAgentGroup (12) 选择性唤醒、派生线程与防死循环。" href="/zh/guide/tutorials/agent-groups" />
+  <Card title="AI 编程接入指南" description="让 Claude Code、Codex、Cursor 挂载官方 Skill 一次跑通闭环。" href="/zh/guide/integration/ai-agents" />
+</Cards>
